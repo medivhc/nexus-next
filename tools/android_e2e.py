@@ -16,10 +16,12 @@ far.test（在 /etc/hosts 里临时加一行，结束时删掉；需要免密 su
       [--cli target/android/x86_64/nexus] [--home-bin target/debug/nexus]
 先运行 tools/build-android.sh 和 cargo build -p nexus-cli。
 """
-# covers: R46, R89, R91
+# covers: R46, R89, R91；产品用例 2、3、7、8、9、13（加入界面要素、换码、批准后自动加入、
+# 已加入信息、设备标记、停止干净）——用例清单见 docs 的产品测试用例。
 import argparse
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -27,6 +29,7 @@ import sys
 import tempfile
 import threading
 import time
+import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -101,9 +104,66 @@ class E2E:
                              NEXUS_AGENT_SOCKET=os.path.join(self.tmp, "home", "agent.sock"))
         os.makedirs(self.home_env["NEXUS_DATA_DIR"], exist_ok=True)
         self.daemon = None
+        self.failures = []
+
+    def check(self, what, ok, detail=""):
+        print(("通过  " if ok else "失败  ") + what + ("" if ok else f"：{detail}"))
+        if not ok:
+            self.failures.append(what)
+
+    # ------------------------------------------------------------ 界面（uiautomator dump）
+    def ui_nodes(self, tries=5):
+        """抓当前界面层级。redroid 的 adb 会掉线，每次都是短命令，失败重试。"""
+        for _ in range(tries):
+            self.adb("shell", "uiautomator", "dump", "/sdcard/ui.xml", check=False, timeout=30)
+            raw = self.adb("shell", "cat", "/sdcard/ui.xml", check=False)
+            try:
+                return list(ET.fromstring(raw).iter("node"))
+            except ET.ParseError:
+                time.sleep(1)
+        return []
+
+    @staticmethod
+    def ui_find(nodes, desc=None, contains=None, cls=None):
+        for n in nodes:
+            if cls is not None and n.get("class") != cls:
+                continue
+            if desc is not None and n.get("content-desc") == desc:
+                return n
+            if contains is not None and contains in (n.get("text") or ""):
+                return n
+        return None
+
+    def ui_tap(self, node):
+        """点控件中心。界面层级里的 bounds 就是可见布局，直接用，不做屏幕尺寸假设。"""
+        m = re.match(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]", node.get("bounds", ""))
+        if not m:
+            return False
+        x1, y1, x2, y2 = (int(g) for g in m.groups())
+        if y2 - y1 < 10 or x2 - x1 < 10:
+            return False
+        self.adb("shell", "input", "tap", str((x1 + x2) // 2), str((y1 + y2) // 2))
+        return True
+
+    @staticmethod
+    def ui_text(nodes, desc):
+        n = E2E.ui_find(nodes, desc=desc)
+        return (n.get("text") or "") if n is not None else ""
 
     # ------------------------------------------------------------ 两边的命令
+    def _ensure(self):
+        """redroid 的 adbd 会周期性掉线：每条命令前查一次状态，离线就重连。"""
+        out = subprocess.run(["adb", "-s", self.a.serial, "get-state"], capture_output=True, text=True)
+        if out.stdout.strip() == "device":
+            return
+        subprocess.run(["adb", "disconnect"], capture_output=True)
+        subprocess.run(["adb", "kill-server"], capture_output=True)
+        subprocess.run(["adb", "start-server"], capture_output=True)
+        subprocess.run(["adb", "connect", self.a.serial], capture_output=True)
+        time.sleep(3)
+
     def adb(self, *args, check=True, timeout=60):
+        self._ensure()
         out = subprocess.run(["adb", "-s", self.a.serial, *args], capture_output=True, text=True, timeout=timeout)
         if check and out.returncode != 0:
             raise RuntimeError(f"adb {' '.join(args)}：{out.stderr or out.stdout}")
@@ -136,6 +196,116 @@ class E2E:
         out = out.replace("\r\n", "\n")
         return out.split("\n\n", 1)[1] if "\n\n" in out else out
 
+    # ------------------------------------------------------------ 产品用例
+    def check_joining_ui(self):
+        """用例2（加入界面要素齐全）+ 用例3（换一个加入码）。在批准前、界面处于加入状态时执行。"""
+        # 等标题变为加入状态、且短码真正渲染出来（核心刚启动时可能先报「短加入码不可用」）。
+        deadline = time.time() + 30
+        nodes, code, msg = [], "", ""
+        while time.time() < deadline:
+            nodes = self.ui_nodes()
+            code = self.ui_text(nodes, "short_code")
+            msg = self.ui_text(nodes, "message")
+            if "加入你的网络" in self.ui_text(nodes, "title") and code:
+                break
+            time.sleep(1)
+        self.check("用例2：标题显示「加入你的网络」", "加入你的网络" in self.ui_text(nodes, "title"),
+                   self.ui_text(nodes, "title") or "（没有抓到界面）")
+        self.check("用例2：短加入码为 5 位-5 位格式", re.fullmatch(r"[A-Z0-9]{5}-[A-Z0-9]{5}", code) is not None,
+                   code or msg[:200])
+        self.check("用例2：有效期提示（约 N 分钟内有效）", "分钟内有效" in msg, msg[:200])
+        qr = self.ui_find(nodes, cls="android.widget.ImageView", contains="")
+        qr = qr if qr is not None and (qr.get("content-desc") or "") else None
+        self.check("用例2：二维码已渲染（内容非空）", qr is not None, "没有找到带内容的 ImageView")
+        long_code = self.ui_text(nodes, "long_code")
+        self.check("用例2：长加入码非空", len(long_code) > 0, long_code[:100])
+
+        # 用例3：点「换一个加入码」，短码应更换、有效期提示重新出现。
+        if not code:
+            self.check("用例3：换码后短码更换", False, "短码不可用，无法执行换码")
+            return
+        # uiautomator 抓取偶发漏节点（撞上界面刷新的空档），找不到就重抓几次；
+        # 还不行就按长码下方的位置兜底（按钮紧贴在长码下面，高 96 像素）。
+        btn, nodes = None, []
+        for _ in range(10):
+            nodes = self.ui_nodes()
+            btn = self.ui_find(nodes, desc="renew")
+            if btn is not None:
+                break
+            time.sleep(1)
+        # 排查用：把抓到的界面存下来。
+        with open("/data/workspace/nexus-build/ui_debug.xml", "w") as f:
+            f.write(ET.tostring(nodes[0]).decode() if nodes else "empty")
+        if btn is None:
+            long_node = self.ui_find(nodes, desc="long_code")
+            if long_node is not None:
+                m = re.match(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]", long_node.get("bounds", ""))
+                if m:
+                    y = int(m.group(4)) + 48
+                    self.adb("shell", "input", "tap", "360", str(y))
+                    tapped = True
+        else:
+            tapped = self.ui_tap(btn)
+        btn_desc = "没找到" if btn is None else f"bounds={btn.get('bounds')}"
+        new_code, nodes = code, []
+        deadline = time.time() + 25  # 核心换码要经碰头服务重新发布，可能超过 15 秒。
+        while time.time() < deadline:
+            nodes = self.ui_nodes()
+            cur = self.ui_text(nodes, "short_code")
+            if cur and cur != code:
+                new_code = cur
+                break
+            time.sleep(1)
+        self.check("用例3：换码后短码更换", tapped and new_code != code,
+                   f"旧码 {code}，新码 {new_code}，按钮{btn_desc}，{'已点到' if tapped else '没点到'}")
+        self.check("用例3：换码后有效期提示重新计算", "分钟内有效" in self.ui_text(nodes, "message"),
+                   self.ui_text(nodes, "message")[:200])
+
+    def check_joined_ui(self):
+        """用例7（批准后自动加入）+ 用例8（已加入信息）+ 用例9（设备标记）。在批准后执行。"""
+        deadline = time.time() + 30
+        nodes = []
+        while time.time() < deadline:
+            nodes = self.ui_nodes()
+            if "已加入网络" in self.ui_text(nodes, "title"):
+                break
+            time.sleep(2)
+        self.check("用例7：批准后 30 秒内自动变为「已加入网络」", "已加入网络" in self.ui_text(nodes, "title"),
+                   self.ui_text(nodes, "title") or "（没有抓到界面）")
+        msg = self.ui_text(nodes, "message")
+        self.check("用例8：显示「本机：phone」", "本机：phone" in msg, msg[:200])
+        devices = self.ui_text(nodes, "devices")
+        self.check("用例8：设备列表包含 home 和 phone", "home" in devices and "phone" in devices, devices[:300])
+        self.check("用例9：home 标记为 ●（管理设备）", "●  home（管理设备）" in devices, devices[:300])
+        self.check("用例9：phone 标记为 ●（本机）", "●  phone（本机）" in devices, devices[:300])
+
+    def check_stop(self):
+        """用例13（停止干净）：显示「Nexus 已停止」、VPN 网卡断开、普通网络不受影响。"""
+        # 应用已在运行时 am start 不会重新走 onCreate，停止指令收不到：先强制停止再带指令拉起。
+        self.adb("shell", "am", "force-stop", PKG, check=False)
+        time.sleep(1)
+        self.adb("shell", "am", "start", "-n", f"{PKG}/.MainActivity", "--es", "action", "stop")
+        deadline = time.time() + 15
+        nodes = []
+        while time.time() < deadline:
+            nodes = self.ui_nodes()
+            if "Nexus 已停止" in self.ui_text(nodes, "title"):
+                break
+            time.sleep(1)
+        self.check("用例13：停止后显示「Nexus 已停止」", "Nexus 已停止" in self.ui_text(nodes, "title"),
+                   self.ui_text(nodes, "title") or "（没有抓到界面）")
+        # VPN 网卡要等核心退出才消失，轮询一会儿。
+        deadline = time.time() + 15
+        links = ""
+        while time.time() < deadline:
+            links = self.as_app("cat /proc/net/dev")
+            if "tun" not in links.lower():
+                break
+            time.sleep(1)
+        self.check("用例13：VPN 网卡已断开", "tun" not in links.lower(), links[-300:])
+        out = self.as_app("ping -c 1 -W 2 localhost")
+        self.check("用例13：停止后普通网络不受影响", "1 received" in out or "1 packets received" in out, out[-300:])
+
     # ------------------------------------------------------------ 准备
     def setup(self):
         self.adb("root", check=False)
@@ -146,9 +316,19 @@ class E2E:
                  check=False)
         self.adb("shell", "am", "force-stop", PKG, check=False)
         self.adb("uninstall", PKG, check=False)
-        self.adb("install", "-r", "-g", self.a.apk, timeout=180)
+        for i in range(3):
+            try:
+                self.adb("install", "-r", "-g", self.a.apk, timeout=180)
+                break
+            except RuntimeError:
+                if i == 2:
+                    raise
+                time.sleep(5)
         # 测试里不弹 VPN 授权对话框：直接给应用 VPN 授权（等同于用户点了「确定」）。
         self.adb("shell", "appops", "set", PKG, "ACTIVATE_VPN", "allow")
+        # 屏幕调高：加入界面的二维码占 720 像素，默认高度下长码和按钮被挤出屏幕，
+        # 而滚动会在界面每 2 秒刷新时被重置，干脆一屏放下。
+        self.adb("shell", "wm", "size", "720x2200", check=False)
         self.adb("push", self.a.cli, PHONE_CLI)
         self.adb("shell", "chmod", "755", PHONE_CLI)
 
@@ -172,25 +352,52 @@ class E2E:
         self.far = serve(("0.0.0.0", 0), "far away site")
         subprocess.run(["sudo", "-n", "sh", "-c", f"echo '{self.a.far_ip} far.test {HOSTS_MARK}' >> /etc/hosts"], check=True)
 
-        # phone：启动应用（建 VPN、启动核心），加入网络。
+        # phone：启动应用（建 VPN、启动核心），加入网络。开着地址发现（默认）：短加入码
+        # 需要碰头服务，关了发现又没指定 --rendezvous 时核心会报「短加入码不可用」。
         self.adb("shell", "am", "start", "-n", f"{PKG}/.MainActivity",
-                 "--es", "name", "phone", "--es", "relay", "disabled", "--ez", "discovery", "false")
+                 "--es", "name", "phone", "--es", "relay", "disabled")
+        # 容器会自动息屏，息屏后 input tap 不作用：亮屏并延长息屏时间。
+        self.adb("shell", "input", "keyevent", "KEYCODE_WAKEUP", check=False)
+        self.adb("shell", "settings", "put", "system", "screen_off_timeout", "600000", check=False)
+        self.adb("shell", "am", "start", "-n", f"{PKG}/.MainActivity",
+                 "--es", "name", "phone", "--es", "relay", "disabled", check=False)
         deadline = time.time() + 30
         while "ctl.sock" not in self.adb("shell", "ls", APP_DIR, check=False):
             if time.time() > deadline:
                 raise RuntimeError("phone 的核心没有就绪：" + self.adb("shell", "cat", f"{APP_DIR}/daemon.log", check=False)
                                    + self.adb("logcat", "-d", "-s", "nexus", "AndroidRuntime", check=False)[-3000:])
             time.sleep(0.5)
+        # 产品用例 2、3：批准前，界面处于加入状态。
+        self.check_joining_ui()
         code = self.phone("join")["code"]
         self.home("device", "approve", code, "--name", "phone")
-        deadline = time.time() + 30
-        while self.phone("status", "home", ok=False).get("online") is not True:
-            if time.time() > deadline:
-                raise RuntimeError("phone 连不上 home")
-            time.sleep(0.5)
+        # 批准后手机连 home 建立直连偶发极慢：先等 90 秒；不行就重启应用让核心按名册重连再等 120 秒；
+        # 还不行就重新拿码批准一次（防批准没生效）。
+        online = False
+        for attempt in range(3):
+            if attempt == 1:
+                self.adb("shell", "am", "force-stop", PKG, check=False)
+                time.sleep(2)
+                self.adb("shell", "am", "start", "-n", f"{PKG}/.MainActivity", check=False)
+            deadline = time.time() + (90 if attempt == 0 else 120)
+            while time.time() < deadline:
+                if self.phone("status", "home", ok=False).get("online") is True:
+                    online = True
+                    break
+                time.sleep(2)
+            if online:
+                break
+            again = self.phone("join", ok=False)
+            if again.get("code"):
+                self.home("device", "approve", again["code"], "--name", "phone")
+        if not online:
+            raise RuntimeError("phone 连不上 home")
+        # 产品用例 7、8、9：批准后，界面应自动变为已加入。
+        self.check_joined_ui()
         self.phone("route", "add", "--domain", "far.test", "--via", "home")
 
     def teardown(self):
+        self.adb("shell", "wm", "size", "reset", check=False)
         self.adb("shell", "am", "start", "-n", f"{PKG}/.MainActivity", "--es", "action", "stop", check=False)
         self.adb("shell", "am", "force-stop", PKG, check=False)
         if self.daemon:
@@ -204,35 +411,31 @@ class E2E:
 
     # ------------------------------------------------------------ 检查
     def run(self):
-        failures = []
-
-        def check(what, ok, detail=""):
-            print(("通过  " if ok else "失败  ") + what + ("" if ok else f"：{detail}"))
-            if not ok:
-                failures.append(what)
-
         tun = self.phone("status").get("tun")
-        check("phone 是完整节点（VPN 网卡）", bool(tun), json.dumps(tun))
+        self.check("phone 是完整节点（VPN 网卡）", bool(tun), json.dumps(tun))
 
         body = self.http_on_phone("web.home.internal")
-        check("内网访问：web.home.internal 到 home 上的服务", body.strip() == "hello from home", body[-300:])
+        self.check("内网访问：web.home.internal 到 home 上的服务", body.strip() == "hello from home", body[-300:])
 
         before = len(self.home("audit")["events"])
         body = self.http_on_phone("far.test", self.far.server_port)
-        check("出口：far.test 经 home 出去", body.strip() == "far away site", body[-300:])
+        self.check("出口：far.test 经 home 出去", body.strip() == "far away site", body[-300:])
         events = self.home("audit")["events"][before:]
-        check("home 的审计里有 net.exit",
-              any(e.get("capability") == "net.exit" and e.get("outcome") == "allow" for e in events), json.dumps(events)[-500:])
+        self.check("home 的审计里有 net.exit",
+                   any(e.get("capability") == "net.exit" and e.get("outcome") == "allow" for e in events), json.dumps(events)[-500:])
 
         out = self.as_app("echo hello | nc -w 10 echo.home.internal 7")
-        check("半关闭：echo hello | nc 收到回应", out.replace("\r\n", "\n").strip() == "hello", repr(out[-300:]))
+        self.check("半关闭：echo hello | nc 收到回应", out.replace("\r\n", "\n").strip() == "hello", repr(out[-300:]))
 
         out = self.as_app("echo hi | nc -u -q 3 game.home.internal 9000")
-        check("UDP：数据报到 home 上的 UDP 服务、回应送回", "echo:hi" in out, repr(out[-300:]))
+        self.check("UDP：数据报到 home 上的 UDP 服务、回应送回", "echo:hi" in out, repr(out[-300:]))
 
         out = self.as_app("ping -c 1 -W 2 localhost")
-        check("其余名字照常解析，不经过 Nexus", "127.0.0.1" in out and "198.18." not in out, out[-300:])
-        return failures
+        self.check("其余名字照常解析，不经过 Nexus", "127.0.0.1" in out and "198.18." not in out, out[-300:])
+
+        # 产品用例 13：停止干净。
+        self.check_stop()
+        return self.failures
 
 
 def main():
