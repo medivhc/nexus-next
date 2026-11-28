@@ -7,7 +7,7 @@
 
 ## 现在能做什么
 
-已完成路线的阶段 0–9（M7.0 真实网络验证除外），`FEATURES.md` 里的 75 条需求（R00–R74）都已实现并有测试：
+已完成路线的阶段 0–9（M7.0 真实网络验证除外），`FEATURES.md` 里的 105 条需求（R00–R77、R79–R94、R100–R106、R109–R112）都已实现并有测试；待实现的 8 条是 R78、R95–R99、R107、R108：
 
 | 阶段 | 内容 |
 | --- | --- |
@@ -47,7 +47,7 @@ nexus ssh-config >> ~/.ssh/config        # 之后 ssh/scp/git 用 home.nexus
 | 文档 | 内容 |
 | --- | --- |
 | [docs/manual.md](docs/manual.md) | 用户手册：怎么工作、从零开始的三台设备、所有命令、维护和排查 |
-| [FEATURES.md](FEATURES.md) | 需求（R00–R74）和实现状态 |
+| [FEATURES.md](FEATURES.md) | 需求（R00–R112）和实现状态 |
 | [docs/anchor.md](docs/anchor.md) | 在 VPS 上部署锚点 |
 | [docs/unified-entry.md](docs/unified-entry.md) | 统一入口、路由规则、出口、`nexus run`、完整节点的细节 |
 | [docs/android.md](docs/android.md) | Android 应用的构建、安装和加入 |
