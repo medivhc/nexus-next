@@ -938,6 +938,28 @@ pub struct ExitTagInfo {
     pub recorded_at: Timestamp,
 }
 
+/// 出口策略的决策（R107）。`nexus_net_core::policy::PolicyDecision` 是内部标记的枚举，
+/// 控制通道的编码（postcard）不支持，这里换成平铺的结构。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExitDecision {
+    /// selected、blocked
+    pub outcome: String,
+    pub device: Option<String>,
+    pub reason: String,
+    pub rejected: Vec<nexus_net_core::policy::RejectedCandidate>,
+}
+
+impl From<nexus_net_core::policy::PolicyDecision> for ExitDecision {
+    fn from(d: nexus_net_core::policy::PolicyDecision) -> Self {
+        use nexus_net_core::policy::PolicyDecision::*;
+        match d {
+            Selected { device, reason, rejected } => Self { outcome: "selected".into(), device: Some(device), reason, rejected },
+            Blocked { reason, rejected, .. } => Self { outcome: "blocked".into(), device: None, reason, rejected },
+            FallbackDirect { reason, rejected } => Self { outcome: "direct".into(), device: None, reason, rejected },
+        }
+    }
+}
+
 /// 一条出口策略（R107）。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExitPolicyInfo {
@@ -1020,7 +1042,7 @@ pub enum CtlResponse {
     ExitTags(Vec<ExitTagInfo>),
     ExitPolicies(Vec<ExitPolicyInfo>),
     /// 出口策略现在会怎么选（R107）。
-    ExitPolicyExplained { name: String, decision: nexus_net_core::policy::PolicyDecision },
+    ExitPolicyExplained { name: String, decision: ExitDecision },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

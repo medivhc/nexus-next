@@ -13,7 +13,7 @@ use std::io;
 use std::net::SocketAddr;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-enum UdpOutbound<Tcp, Remote> {
+pub(crate) enum UdpOutbound<Tcp, Remote> {
     Direct(UdpConn),
     Nexus(Remote),
     Socks5 {
@@ -50,7 +50,7 @@ impl<T: Transport, S: System> Node<T, S> {
         }
     }
 
-    async fn open_udp_outbound(
+    pub(crate) async fn open_udp_outbound(
         &self,
         target: &Target,
         decision: Decision,
@@ -71,6 +71,14 @@ impl<T: Transport, S: System> Node<T, S> {
                 self.open_exit_stream(&device, body)
                     .await
                     .map(UdpOutbound::Nexus)
+            }
+            // R107：和 TCP 同一段决策：先定出口身份，满足不了就阻断。
+            Outbound::Policy(name) => {
+                self.via_exit_policy(&name, |device| async move {
+                    let body = Request::ExitDatagram { target: target.to_string() };
+                    self.open_exit_stream(&device, body).await.map(UdpOutbound::Nexus)
+                })
+                .await
             }
             Outbound::Socks5(upstream) => tokio::time::timeout(
                 PROXY_HANDSHAKE_TIMEOUT,

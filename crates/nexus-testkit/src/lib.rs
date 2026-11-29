@@ -79,6 +79,26 @@ impl World {
         }
     }
 
+    /// 同一个「外面」的服务，从几个节点都连得到（R107：几台出口通往同一个目标）。
+    /// 仿真里在每个节点上用同一地址端口各开一份；真实后端里就是这台机器上的一个服务。
+    pub async fn serve_public_on(&self, nodes: &[&str], service: Service) -> (String, u16) {
+        match &self.inner {
+            Inner::Sim { services, next_port, .. } => {
+                let port = next_port.get();
+                next_port.set(port + 1);
+                let ip = std::net::IpAddr::from([198, 51, 100, 7]);
+                for node in nodes {
+                    services.get(*node).unwrap_or_else(|| panic!("没有节点 {node}")).add_public((ip, port).into(), service.clone());
+                }
+                (ip.to_string(), port)
+            }
+            Inner::Real(_) => {
+                let ip = public_ip();
+                (ip.to_string(), serve_on(std::net::SocketAddr::new(ip, 0), service))
+            }
+        }
+    }
+
     /// 节点的本机统一入口（SOCKS5 / HTTP 代理）。
     pub fn proxy(&self, node: &str) -> ProxyClient {
         match &self.inner {

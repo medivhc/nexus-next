@@ -9,7 +9,7 @@
 ## 需求追踪入口（2026-11-29）
 
 - **[完整需求矩阵](docs/requirements-matrix.md)**：逐 R 编号关联 Issue、PR 和验收限制；本文件每条 `- 状态：` 是唯一权威实现状态，矩阵不得独立变更其定义。
-- 现有 **113 条需求，110 条标为已实现，3 条待实现**（R78、R107、R108）；“已实现”不代表真实设备与所有 E2E 已完成。
+- 现有 **113 条需求，111 条标为已实现，2 条待实现**（R78、R108）；“已实现”不代表真实设备与所有 E2E 已完成。
 - **进行中的开发与验收**：[#43](https://github.com/medivhc/nexus-next/issues/43) Android 单 VPN / 真机验收；[#47](https://github.com/medivhc/nexus-next/issues/47) R107/R108 和无真机安全闭环；[#46](https://github.com/medivhc/nexus-next/pull/46) AOSP 模拟器双 App/切网测试已于 2026-11-29 合并（模拟器结果，不等于真机验收）。
 - **已知缺陷和未实现的入口**：[#50](https://github.com/medivhc/nexus-next/issues/50) R78 网页远程桌面；[#51](https://github.com/medivhc/nexus-next/issues/51) R95–R99 即时审批。
 - 新需求先注册 R 编号与验收行为，再关联开发 Issue、PR 和执行证据；不要仅凭 Issue 关闭或 PR 合并推断全量验收通过。
@@ -449,7 +449,7 @@
   不记录请求正文、Cookie 或令牌。Android 应用里也能看到。
 
 ### R107 出口的地域与固定约束
-- 状态：待实现（N3 仅有纯逻辑，运行时/CLI 未接入；Issue #47）
+- 状态：已实现（N3.1：`nexus exit tag`、`nexus exit policy`、`route add --policy`，统一入口与完整节点的 TCP/UDP 共用决策；地域为手工声明；Issue #47）
 - 可以要求某类流量只走某个地域的出口，或固定走某个出口；满足不了时阻断并说明原因，绝不换到别的地域或改成直连。
 
 ### R108 按实测自适应选路

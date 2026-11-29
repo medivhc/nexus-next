@@ -35,6 +35,7 @@ use nexus_wire::{
 mod approval;
 mod datagrams;
 mod drive;
+mod exit_policy;
 mod proxy_udp;
 mod share;
 mod vault;
@@ -642,6 +643,8 @@ pub struct Node<T, S: System> {
     roster_epoch: tokio::sync::watch::Sender<u64>,
     /// 随需审批（M12.1）：审批簿、挂起的请求和本机的审批设置。
     approvals: RefCell<approval::ApprovalState>,
+    /// 出口资料与出口策略（R107）。
+    exit_policy: RefCell<exit_policy::ExitPolicyState>,
 }
 
 impl<T: Transport, S: System> Node<T, S> {
@@ -675,8 +678,10 @@ impl<T: Transport, S: System> Node<T, S> {
         let vault = RefCell::new(vault::VaultStore::load(&system)?);
         let metered = RefCell::new(load(&system, KEY_METERED)?.unwrap_or_default());
         let approvals = RefCell::new(approval::ApprovalState::load(&system)?);
+        let exit_policy = RefCell::new(exit_policy::ExitPolicyState::load(&system)?);
         Ok(Self {
             approvals,
+            exit_policy,
             routes: RefCell::new(routes),
             dns_rules: RefCell::new(dns_rules),
             http_rules: RefCell::new(http_rules),
@@ -1461,6 +1466,12 @@ impl<T: Transport, S: System> Node<T, S> {
             }
             CtlRequest::RouteAdd { rule } => self.route_add(rule).map(|index| CtlResponse::RouteAdded { index }),
             CtlRequest::RouteRm { index } => self.route_rm(index).map(|()| CtlResponse::Ok),
+            CtlRequest::ExitTag { device, region, stable, clear } => self.ctl_exit_tag(device, region, stable, clear),
+            CtlRequest::ExitTags => Ok(self.ctl_exit_tags()),
+            CtlRequest::ExitPolicySet { name, constraint } => self.ctl_exit_policy_set(name, constraint),
+            CtlRequest::ExitPolicyRm { name } => self.ctl_exit_policy_rm(&name),
+            CtlRequest::ExitPolicyList => Ok(self.ctl_exit_policy_list()),
+            CtlRequest::ExitPolicyExplain { name } => self.ctl_exit_policy_explain(&name),
             CtlRequest::ExitSet { enabled } => {
                 self.exit_enabled.set(enabled);
                 save(&self.system, KEY_EXIT, &enabled).map_err(internal).map(|()| CtlResponse::Exit { enabled })
@@ -1529,6 +1540,9 @@ impl<T: Transport, S: System> Node<T, S> {
                 | CtlRequest::RouteAdd { .. }
                 | CtlRequest::RouteRm { .. }
                 | CtlRequest::ExitSet { .. }
+                | CtlRequest::ExitTag { .. }
+                | CtlRequest::ExitPolicySet { .. }
+                | CtlRequest::ExitPolicyRm { .. }
                 | CtlRequest::Interfaces { set: Some(_) }
         );
         if admin {
@@ -2824,6 +2838,9 @@ impl<T: Transport, S: System> Node<T, S> {
                         format!("{device} 就是本机：本机出去用 --direct"),
                     ));
                 }
+                Outbound::Policy(name) if !self.exit_policy.borrow().has_policy(name) => {
+                    return Err(err(ErrorCode::InvalidInput, format!("没有出口策略 {name}：先用 nexus exit policy set 建立")));
+                }
                 Outbound::Socks5(upstream)
                     if Target::parse(upstream)
                         .filter(|target| target.port != 0)
@@ -3248,6 +3265,7 @@ impl<T: Transport, S: System> Node<T, S> {
             }
             Outbound::Exit(device) => self.open_exit(&device, target).await,
             Outbound::Socks5(upstream) => self.open_upstream(&upstream, target).await,
+            Outbound::Policy(name) => self.via_exit_policy(&name, |device| async move { self.open_exit(&device, target).await }).await,
         }
     }
 
@@ -3960,6 +3978,9 @@ mod tests {
             Ok(false)
         }
         fn store_put(&self, key: &str, value: &[u8]) -> io::Result<()> {
+            if key == exit_policy::KEY_EXIT_POLICY {
+                return Ok(());
+            }
             assert_eq!(key, KEY_ROUTES);
             if self.0.fail_route_write.get() {
                 return Err(io::Error::other("写入失败"));

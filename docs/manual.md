@@ -674,6 +674,23 @@ nexus exit off
 开放后名册里你自己的设备默认可用；agent 和网页登录要有 `net.exit@vps/exit`。
 出口不替别人连出口设备自己的本机地址（要给别人用的本机程序应当发布成服务），出口设备所在局域网的地址可以连。
 
+### 出口策略：只走某个地域或固定的出口（R107）
+
+```sh
+nexus exit tag jp-vps --region JP --stable   # 记下出口的地域、是否有稳定公网身份（本机记录，手工声明）
+nexus exit tag us-vps --region US
+nexus exit tags
+nexus exit policy set claude --fixed jp-vps --stable   # 或 --region JP
+nexus route add --domain claude.ai --policy claude
+nexus exit policy explain claude                       # 现在会选哪台，其他为什么不用
+```
+
+- 命中 `--policy` 的连接（统一入口、完整节点的 TCP 和 UDP）只经满足全部约束的出口出去；连某台失败后 30 秒内视为不健康，
+  在仍满足约束的出口里重选。一台都没有时**阻断**并说明原因（SOCKS5 回应主机不可达，HTTP 代理 502），绝不换到别的地域、
+  不满足约束的出口或直连。
+- 地域和稳定性是你声明的（`exit tags` 里来源写 `manual`），Nexus 没有实测出口的公网地址和地域。
+- 还有规则在用的策略不能删；规则引用的策略必须已经存在。已经建立的连接不迁移。
+
 ## 10. 完整节点（虚拟网卡）
 
 ```sh
