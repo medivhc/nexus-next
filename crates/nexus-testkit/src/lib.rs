@@ -728,6 +728,29 @@ impl Browser {
         on_node!(node, n => n.status(device).await)
     }
 
+    /// 问遍能看到的设备：待审批单和连不上的设备（M12.2）。
+    pub async fn approvals(&self) -> (Vec<nexus_wire::ApprovalInfo>, Vec<String>) {
+        let node = self.node();
+        on_node!(node, n => n.approvals().await)
+    }
+
+    /// 一台设备上的待审批单（M12.2）。
+    pub async fn approval_list(&self, device: &str) -> Result<Vec<nexus_wire::ApprovalInfo>, nexus_wire::WireError> {
+        let node = self.node();
+        on_node!(node, n => n.approval_list(device).await)
+    }
+
+    /// 在网页上裁决一张审批单（M12.2）。
+    pub async fn approval_decide(
+        &self,
+        device: &str,
+        id: &str,
+        decision: nexus_core_proto::approval::Decision,
+    ) -> Result<nexus_core_proto::approval::Resolution, nexus_wire::WireError> {
+        let node = self.node();
+        on_node!(node, n => n.approval_decide(device, id, decision.clone()).await)
+    }
+
     /// 一台设备上会话的名字。
     pub async fn session_ls(&self, device: &str) -> Result<Vec<String>, nexus_wire::WireError> {
         let node = self.node();

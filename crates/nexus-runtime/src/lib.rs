@@ -1076,7 +1076,7 @@ impl<T: Transport, S: System> Node<T, S> {
             return Dispatch::Reply(Response::Error(err(ErrorCode::Denied, "本机还没有加入任何网络")));
         };
         let me = roster.device(self.me()).map(|d| d.name.clone()).unwrap_or_default();
-        // 审批接口（M12.1）：只认本机、管理设备和打开了审批资格的设备，agent 一律拒绝。
+        // 审批接口（M12.1、M12.2）：只认本机、管理设备、打开了审批资格的设备和有审批授权的网页登录，agent 一律拒绝。
         if let Some(resp) = self.handle_approval_rpc(&roster, peer, &header.principal, &body) {
             return Dispatch::Reply(resp);
         }

@@ -3287,6 +3287,7 @@ dependencies = [
 name = "nexus-web-core"
 version = "0.2.0"
 dependencies = [
+ "futures-util",
  "n0-future",
  "nexus-core-proto",
  "nexus-drive-core",

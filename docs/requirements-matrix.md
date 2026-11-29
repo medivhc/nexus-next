@@ -2,7 +2,7 @@
 
 > **需求定义和实现状态唯一来源：[FEATURES.md](../FEATURES.md)**。本页是截至 2026-11-29 的关联快照，基于 [main@`f777abe`](https://github.com/medivhc/nexus-next/commit/f777abe) 加上 M12.1 PR。Issue 与 PR 后续有变动时应同步更新本表。**“已实现”不等于所有平台的真实设备验收通过。**
 
-当前 **113 条需求：110 条已实现、3 条待实现**。待实现项：R78 ([#50](https://github.com/medivhc/nexus-next/issues/50))、R107–R108 ([#47](https://github.com/medivhc/nexus-next/issues/47))。R95–R99 的 M12.1（命令行、MCP）已实现；R96 的网页节点与 Android 审批卡片（M12.2、M12.3）仍由 [#51](https://github.com/medivhc/nexus-next/issues/51) 跟踪。跨平台/真机验收仍见 [#43](https://github.com/medivhc/nexus-next/issues/43)。
+当前 **113 条需求：110 条已实现、3 条待实现**。待实现项：R78 ([#50](https://github.com/medivhc/nexus-next/issues/50))、R107–R108 ([#47](https://github.com/medivhc/nexus-next/issues/47))。R95–R99 的 M12.1（命令行、MCP）与 M12.2（网页审批卡片）已实现；R96 的 Android 审批通知（M12.3）仍由 [#51](https://github.com/medivhc/nexus-next/issues/51) 跟踪。跨平台/真机验收仍见 [#43](https://github.com/medivhc/nexus-next/issues/43)。
 
 [PR #46](https://github.com/medivhc/nexus-next/pull/46) 报告在 Android 14 AOSP 模拟器完成双应用分流与切网 E2E，已于 2026-11-29 合入 `main`（`tools/android_proxy_e2e.py`）；这是模拟器结果，真机仍待验。代码完成、PR 合并、测试执行、实机通过是四件不同的事；不能互相替代。
 
@@ -58,7 +58,7 @@
 | R21 | 只凭帮助信息可用 | 已实现 | — | — | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
 | R76 | 完整能力 MCP 服务 | 已实现 | — | [#14](https://github.com/medivhc/nexus-next/pull/14) | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
 | R95 | `ask` 授权与审批单 | 已实现 | [#51](https://github.com/medivhc/nexus-next/issues/51) | [#35](https://github.com/medivhc/nexus-next/pull/35)（规格）、M12.1 PR | `approval.rs` 单元测试；`tests/approval.rs` PASS(sim)、PASS(real，本机多进程)；非真机 |
-| R96 | 在任一审批设备上裁决 | 已实现（命令行） | [#51](https://github.com/medivhc/nexus-next/issues/51) | [#35](https://github.com/medivhc/nexus-next/pull/35)（规格）、M12.1 PR | 命令行 PASS(sim)、PASS(real)；网页 M12.2、Android M12.3 审批卡片 NOT_RUN（未实现） |
+| R96 | 在任一审批设备上裁决 | 已实现（命令行、网页） | [#51](https://github.com/medivhc/nexus-next/issues/51) | [#35](https://github.com/medivhc/nexus-next/pull/35)（规格）、M12.1 PR | 命令行与网页节点核心（`tests/web_approval.rs`）PASS(sim)、PASS(real)；网页页面无浏览器自动化 NOT_RUN；Android M12.3 未实现 |
 | R97 | 限时放行与撤销联动 | 已实现 | [#51](https://github.com/medivhc/nexus-next/issues/51) | [#35](https://github.com/medivhc/nexus-next/pull/35)（规格）、M12.1 PR | PASS(sim)、PASS(real)；限时放行只在内存里，重启即失效 |
 | R98 | MCP 传递理由与区分拒绝原因 | 已实现 | [#51](https://github.com/medivhc/nexus-next/issues/51) | [#35](https://github.com/medivhc/nexus-next/pull/35)（规格）、M12.1 PR | 理由目前只有 `exec`/`nexus_exec` 能传；PASS(sim)、PASS(real) |
 | R99 | 审批的安全边界 | 已实现 | [#51](https://github.com/medivhc/nexus-next/issues/51) | [#35](https://github.com/medivhc/nexus-next/pull/35)（规格）、M12.1 PR | agent 调用审批接口 105 并审计；超时从不放行；PASS(sim)、PASS(real) |

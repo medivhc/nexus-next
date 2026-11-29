@@ -32,6 +32,11 @@
     <button id="login-go">用通行密钥登录</button>
   </section>
   <section id="devices" hidden>
+    <div id="approvals" hidden>
+      <h1>待你审批</h1>
+      <p class="muted">agent 请求的操作在这里等你裁决；没人裁决时到期自动拒绝。</p>
+      <ul id="approval-list"></ul>
+    </div>
     <h1>设备</h1>
     <ul id="device-list"></ul>
     <h1>本机硬件（需逐项明确同意）</h1>

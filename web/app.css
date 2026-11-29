@@ -28,6 +28,18 @@ button:disabled { opacity: 0.5; cursor: default; }
 .hw-cmd { white-space: pre-wrap; word-break: break-all; padding: 8px; background: var(--surface); border-radius: 6px; font-size: 12px; user-select: all; }
 .svc { color: var(--accent); text-decoration: none; padding: 2px 6px; }
 
+/* M12.2 审批卡片 */
+#approval-list { list-style: none; padding: 0; margin: 8px 0 16px; display: grid; gap: 10px; }
+.approval { padding: 12px 14px; border: 1px solid var(--warn); border-radius: 10px; background: var(--surface); }
+.approval-head { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; }
+.approval-what { font-weight: 600; }
+.approval-left { margin-left: auto; color: var(--warn); font-variant-numeric: tabular-nums; font-size: 13px; }
+.approval-detail { margin: 6px 0; padding: 6px 8px; background: var(--bg); border-radius: 6px; font: 13px ui-monospace, monospace; white-space: pre-wrap; word-break: break-all; }
+.approval-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 8px; }
+.approval-actions input { flex: 1; min-width: 10em; font: inherit; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg); color: var(--fg); }
+.approval-actions .secondary { background: none; color: var(--accent); }
+.approval-actions .deny { background: var(--danger); border-color: var(--danger); }
+
 /* M9.1 临时分享视图 */
 #share-view { max-width: 960px; margin: 0 auto; }
 .share-meta-list { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 14px; }

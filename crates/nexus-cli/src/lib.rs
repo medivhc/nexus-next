@@ -688,6 +688,7 @@ pub enum WebCmd {
     ///
     /// 默认权限是所有设备的终端会话和状态查看（term.session.*@**、node.info@**），
     /// 不能执行命令，也不能做管理操作；用 --grant 改为别的权限，格式同 nexus agent issue。
+    /// 要在网页上审批 agent 的请求，加 --grant 'approval.*@**'（M12.2）。
     Enroll {
         /// 通行密钥在网络里的名字，例如 phone
         #[arg(long)]

@@ -81,6 +81,113 @@ function devices(session) {
   }
   hardwareControls(session);
   workspaces(session);
+  approvals(session);
+}
+
+// ---- 随需审批（M12.2）：能审批的通行密钥在这里看到各设备的待审批单，放行或拒绝。 ----
+
+const APPROVAL_POLL_MS = 3000;
+const APPROVAL_TTL_MS = 10 * 60 * 1000;
+let approvalTimer = null;
+let approvalTick = null;
+// 每次重新开始刷新加一：旧的刷新循环看到代数变了就停下。
+let approvalGen = 0;
+// 正在处理的单子：裁决请求发出后到下一次刷新前，按钮保持禁用。
+const approvalBusy = new Set();
+
+function approvalsStop() {
+  approvalGen++;
+  clearTimeout(approvalTimer);
+  clearInterval(approvalTick);
+  approvalTimer = approvalTick = null;
+}
+
+function secondsLeft(deadlineMs) {
+  const s = Math.max(0, Math.round((deadlineMs - Date.now()) / 1000));
+  return s >= 60 ? `${Math.floor(s / 60)} 分 ${s % 60} 秒后自动拒绝` : `${s} 秒后自动拒绝`;
+}
+
+function approvalCard(session, a) {
+  const li = document.createElement("li");
+  li.className = "approval";
+  li.dataset.key = `${a.node}/${a.id}`;
+  const head = document.createElement("div");
+  head.className = "approval-head";
+  head.innerHTML =
+    `<span class="approval-what">${escapeHtml(a.agent)} 想在 ${escapeHtml(a.node)} 上 ${escapeHtml(a.capability)}</span>` +
+    `<span class="muted">经 ${escapeHtml(a.via)} · ${escapeHtml(a.resource)}</span>` +
+    `<span class="approval-left" data-deadline="${a.deadline_ms}">${secondsLeft(a.deadline_ms)}</span>`;
+  const detail = document.createElement("div");
+  detail.className = "approval-detail";
+  detail.textContent = a.detail || "（没有操作摘要）";
+  const reason = document.createElement("p");
+  reason.className = "muted";
+  reason.textContent = a.reason ? `理由：${a.reason}` : "未说明原因";
+  const actions = document.createElement("div");
+  actions.className = "approval-actions";
+  const once = document.createElement("button");
+  once.textContent = "放行一次";
+  const ttl = document.createElement("button");
+  ttl.className = "secondary";
+  ttl.textContent = "放行 10 分钟";
+  const note = document.createElement("input");
+  note.placeholder = "拒绝说明（可不填）";
+  note.maxLength = 256;
+  const deny = document.createElement("button");
+  deny.className = "deny";
+  deny.textContent = "拒绝";
+  const buttons = [once, ttl, deny];
+  const key = li.dataset.key;
+  const decide = async (kind) => {
+    approvalBusy.add(key);
+    buttons.forEach((b) => (b.disabled = true));
+    try {
+      await session.approval_decide(a.node, a.id, kind, APPROVAL_TTL_MS, note.value.trim());
+      li.remove();
+    } catch (e) {
+      fail(e);
+      buttons.forEach((b) => (b.disabled = false));
+    } finally {
+      approvalBusy.delete(key);
+      $("approvals").hidden = $("approval-list").children.length === 0;
+    }
+  };
+  once.onclick = () => decide("once");
+  ttl.onclick = () => decide("ttl");
+  deny.onclick = () => decide("deny");
+  actions.append(once, ttl, note, deny);
+  li.append(head, detail, reason, actions);
+  return li;
+}
+
+async function approvalsRefresh(session, gen) {
+  try {
+    const { approvals } = JSON.parse(await session.approvals());
+    if (gen !== approvalGen) return;
+    const list = $("approval-list");
+    const keep = new Set(approvals.map((a) => `${a.node}/${a.id}`));
+    // 已经有结局的卡片去掉；已经显示的卡片原样保留，免得打断正在写的拒绝说明。
+    for (const li of [...list.children]) {
+      if (!keep.has(li.dataset.key) && !approvalBusy.has(li.dataset.key)) li.remove();
+    }
+    const shown = new Set([...list.children].map((li) => li.dataset.key));
+    for (const a of approvals) {
+      if (!shown.has(`${a.node}/${a.id}`)) list.append(approvalCard(session, a));
+    }
+    $("approvals").hidden = list.children.length === 0;
+  } catch (e) { /* 连不上时下次再试 */ }
+  if (gen === approvalGen) approvalTimer = setTimeout(() => approvalsRefresh(session, gen), APPROVAL_POLL_MS);
+}
+
+function approvals(session) {
+  approvalsStop();
+  $("approval-list").innerHTML = "";
+  $("approvals").hidden = true;
+  approvalTick = setInterval(() => {
+    for (const el of document.querySelectorAll(".approval-left")) el.textContent = secondsLeft(Number(el.dataset.deadline));
+  }, 1000);
+  approvalsRefresh(session, approvalGen);
+  addEventListener("pagehide", approvalsStop, { once: true });
 }
 
 // ---- 本机硬件能力发布（M8.3）：默认关闭、逐项在浏览器中明确同意、页面显示谁在用、关闭即停止。 ----

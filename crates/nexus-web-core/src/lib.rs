@@ -4,6 +4,7 @@
 //! 通行密钥由软件认证器扮演。这里只做协议，不碰浏览器 API：通行密钥的创建和签名由调用方完成。
 #![forbid(unsafe_code)]
 
+mod approval;
 mod drive;
 mod handle;
 mod hardware;

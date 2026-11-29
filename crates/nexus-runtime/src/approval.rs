@@ -250,14 +250,22 @@ impl<T: Transport, S: System> Node<T, S> {
         self.audit(roster, &event);
     }
 
-    /// 谁能使用本机的审批接口（R96、R99）：本机、管理设备、在本机被显式打开的设备。
-    /// agent 凭据和网页登录一律拒绝，并记入审计。
+    /// 谁能使用本机的审批接口（R96、R99）：本机、管理设备、在本机被显式打开的设备，
+    /// 以及授权里含 `approval.*` 的网页登录（M12.2）。agent 凭据一律拒绝；被拒的尝试记入审计。
     pub(crate) fn approval_gate(&self, roster: &Roster, peer: NodeId, principal: &Principal, what: &str) -> Result<(), WireError> {
         let me = roster.device(self.me()).map(|d| d.name.clone()).unwrap_or_default();
         let action = approval_action(&me, what);
         let reason = match principal {
             Principal::Agent { .. } => Some(DenyReason::ApprovalForbidden),
-            Principal::Web { .. } => Some(DenyReason::NotApprover),
+            Principal::Web { .. } => {
+                let ctx = Context { roster, me: self.me(), now: self.system.now() };
+                match authz::decide(&ctx, peer, principal, &action).outcome {
+                    Outcome::Allow => None,
+                    Outcome::Deny(DenyReason::NoMatchingGrant) => Some(DenyReason::NotApprover),
+                    Outcome::Deny(other) => Some(other),
+                    Outcome::Ask | Outcome::Approved => Some(DenyReason::NotApprover),
+                }
+            }
             Principal::Device => match roster.device(peer) {
                 None => Some(DenyReason::PeerNotInRoster),
                 Some(d) if d.node_id == self.me() || d.role == DeviceRole::Admin => None,
@@ -269,6 +277,10 @@ impl<T: Transport, S: System> Node<T, S> {
         self.audit_agent(roster, peer, principal, &action, Outcome::Deny(reason.clone()));
         Err(match reason {
             DenyReason::ApprovalForbidden => err(ErrorCode::Denied, "访问被拒绝：agent 凭据不能使用审批接口"),
+            DenyReason::NotApprover if matches!(principal, Principal::Web { .. }) => err(
+                ErrorCode::Denied,
+                format!("访问被拒绝：这把通行密钥没有 {me} 的审批授权（登记时加 --grant 'approval.*@**'）"),
+            ),
             DenyReason::NotApprover => err(
                 ErrorCode::Denied,
                 format!("访问被拒绝：这台设备不是 {me} 的审批设备（在 {me} 上执行 nexus device set-approver <设备> on）"),
@@ -290,7 +302,7 @@ impl<T: Transport, S: System> Node<T, S> {
         }
         Some(match body {
             Request::ApprovalList => Response::Approvals(self.approval_list_local(roster)),
-            Request::ApprovalDecide { id, decision } => match self.approval_decide_local(roster, peer, id, decision.clone()) {
+            Request::ApprovalDecide { id, decision } => match self.approval_decide_local(roster, peer, principal, id, decision.clone()) {
                 Ok(outcome) => Response::ApprovalDecided { id: id.clone(), outcome },
                 Err(e) => Response::Error(e),
             },
@@ -327,7 +339,14 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     /// 裁决本机的一张审批单，把结局交给挂起的请求，并记下是谁裁决的。
-    pub(crate) fn approval_decide_local(&self, roster: &Roster, by: NodeId, id: &str, decision: Decision) -> Result<Resolution, WireError> {
+    pub(crate) fn approval_decide_local(
+        &self,
+        roster: &Roster,
+        by: NodeId,
+        principal: &Principal,
+        id: &str,
+        decision: Decision,
+    ) -> Result<Resolution, WireError> {
         let now = self.system.now();
         let result = {
             let mut st = self.approvals.borrow_mut();
@@ -346,7 +365,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 if let Ok(res) = ResourcePath::parse(&format!("{me}/approval/{id}")) {
                     action.resource = res;
                 }
-                self.audit_agent(roster, by, &Principal::Device, &action, Outcome::Allow);
+                self.audit_agent(roster, by, principal, &action, Outcome::Allow);
                 Ok(resolution)
             }
             Err(DecideError::NotFound) => Err(err(ErrorCode::NotFound, format!("没有审批单 {id}"))),
@@ -403,7 +422,7 @@ impl<T: Transport, S: System> Node<T, S> {
         let mut last = err(ErrorCode::NotFound, format!("在线的设备上都没有审批单 {id}"));
         for d in &devices {
             let reply = if d.node_id == self.me() {
-                match self.approval_decide_local(&roster, self.me(), id, decision.clone()) {
+                match self.approval_decide_local(&roster, self.me(), &Principal::Device, id, decision.clone()) {
                     Ok(outcome) => Response::ApprovalDecided { id: id.to_string(), outcome },
                     Err(e) => Response::Error(e),
                 }

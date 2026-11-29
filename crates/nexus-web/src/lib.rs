@@ -322,6 +322,44 @@ impl Session {
         })
     }
 
+    /// 各设备上的待审批单（M12.2）：Promise 的结果是 JSON 对象 `{ approvals: [...], unreachable: [...] }`，
+    /// 每张单子有 id、node、agent、via、capability、resource、detail、reason、created_at_ms、deadline_ms。
+    /// 这把通行密钥没有某台设备的审批授权时，那台设备略过。
+    pub fn approvals(&self) -> js_sys::Promise {
+        let node = self.node.clone();
+        future_to_promise(async move {
+            let (list, unreachable) = node.approvals().await;
+            let list: Vec<_> = list
+                .iter()
+                .map(|a| {
+                    serde_json::json!({
+                        "id": a.id, "node": a.node, "agent": a.agent_label, "via": a.via,
+                        "capability": a.capability, "resource": a.resource, "detail": a.detail, "reason": a.reason,
+                        "created_at_ms": a.created_at.0, "deadline_ms": a.deadline.0,
+                    })
+                })
+                .collect();
+            Ok(JsValue::from(serde_json::json!({ "approvals": list, "unreachable": unreachable }).to_string()))
+        })
+    }
+
+    /// 裁决一张审批单（M12.2）：`decision` 是 `once`、`ttl`（放行 `ttl_ms` 毫秒）或 `deny`（`note` 为说明，可为空）。
+    /// Promise 的结果是结局：approved_once、approved_ttl、denied_by_user 等。
+    pub fn approval_decide(&self, device: String, id: String, decision: String, ttl_ms: f64, note: String) -> js_sys::Promise {
+        use nexus_core_proto::approval::Decision;
+        let node = self.node.clone();
+        future_to_promise(async move {
+            let decision = match decision.as_str() {
+                "once" => Decision::Once,
+                "ttl" => Decision::Ttl { ttl_ms: ttl_ms.max(0.0) as u64 },
+                "deny" => Decision::Deny { note },
+                other => return Err(JsError::new(&format!("不认识的裁决 {other}")).into()),
+            };
+            let outcome = node.approval_decide(&device, &id, decision).await.map_err(js_err)?;
+            Ok(JsValue::from_str(outcome.kind()))
+        })
+    }
+
     /// 能读的工作区（M8.1）：Promise 的结果是 JSON 数组，每项有 name、device（保存它的存储设备）。
     pub fn workspaces(&self) -> js_sys::Promise {
         let node = self.node.clone();
