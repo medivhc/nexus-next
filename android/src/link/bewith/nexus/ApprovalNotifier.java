@@ -134,12 +134,9 @@ final class ApprovalNotifier {
             .setCategory(Notification.CATEGORY_REMINDER)
             .setAutoCancel(false)
             .setOngoing(true)
+            // 显示截止时刻。不用倒计时（chronometer）：它让界面一直在刷新，uiautomator 等不到空闲，也更耗电。
             .setWhen(a.optLong("deadline_ms"))
-            .setShowWhen(true)
-            .setUsesChronometer(true);
-        if (android.os.Build.VERSION.SDK_INT >= 24) {
-            b.setChronometerCountDown(true);
-        }
+            .setShowWhen(true);
         long left = a.optLong("deadline_ms") - System.currentTimeMillis();
         if (left > 0) {
             b.setTimeoutAfter(left + 5000);
