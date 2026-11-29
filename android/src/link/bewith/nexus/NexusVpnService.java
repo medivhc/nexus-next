@@ -76,6 +76,8 @@ public class NexusVpnService extends VpnService {
     private static native void nativeSetNetworks(String[] names, boolean[] metered);
 
     private ParcelFileDescriptor tun;
+    /** 审批通知（M12.3）：VPN 运行时轮询。 */
+    private ApprovalNotifier approvals;
     private final Handler main = new Handler(Looper.getMainLooper());
     private Runnable pendingStart;
     private volatile Map<String, String> appRoutes = Collections.emptyMap();
@@ -189,6 +191,10 @@ public class NexusVpnService extends VpnService {
                 fullCapture, false);
             sRunning = true;
             watchNetworks(powerMode);
+            if (approvals == null) {
+                approvals = new ApprovalNotifier(this);
+            }
+            approvals.start();
             Log.i(TAG, "已启动：" + name);
             return true;
         } catch (PackageManager.NameNotFoundException | RuntimeException e) {
@@ -473,6 +479,9 @@ public class NexusVpnService extends VpnService {
     private void shutdown() {
         cancelPendingStart();
         sRunning = false;
+        if (approvals != null) {
+            approvals.stop();
+        }
         if (cm != null) {
             for (ConnectivityManager.NetworkCallback cb : new ConnectivityManager.NetworkCallback[] {watch, keepCellular}) {
                 if (cb != null) {

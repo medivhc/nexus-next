@@ -61,6 +61,8 @@ import org.json.JSONObject;
  */
 public class MainActivity extends Activity {
     private static final int REQUEST_VPN = 1;
+    /** Android 13 起发通知要用户同意（M12.3 审批通知）。 */
+    private static final int REQUEST_NOTIFY = 2;
     private static final long REFRESH_MS = 2000;
 
     private static final int COLOR_BG = 0xFFF4F6F9;
@@ -229,8 +231,20 @@ public class MainActivity extends Activity {
         }
         start.putExtra("power_mode", powerMode);
         startForegroundService(start);
+        askForNotifications();
         updateVpnCardUi();
         main.postDelayed(ticker, 400);
+    }
+
+    /** 审批通知（M12.3）要通知权限：VPN 启动后问一次，拒绝也不影响其他功能。 */
+    private void askForNotifications() {
+        if (Build.VERSION.SDK_INT < 33) {
+            return;
+        }
+        String perm = "android.permission.POST_NOTIFICATIONS";
+        if (checkSelfPermission(perm) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[] {perm}, REQUEST_NOTIFY);
+        }
     }
 
     @Override

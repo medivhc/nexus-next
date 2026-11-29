@@ -528,6 +528,94 @@ fn route_audit_json(data_dir: &std::path::Path) -> String {
     }
 }
 
+// ---- 随需审批（M12.3）：通知栏里的审批单。 ----
+
+/// 一张审批单在通知栏里的样子：`key` 是 `<设备>/<单号>`，用作通知的标签。
+fn approval_notice(a: &nexus_wire::ApprovalInfo) -> serde_json::Value {
+    let mut text = if a.detail.is_empty() { a.resource.clone() } else { a.detail.clone() };
+    text.push('\n');
+    text.push_str(&match &a.reason {
+        Some(r) => format!("理由：{r}"),
+        None => "未说明原因".to_string(),
+    });
+    text.push_str(&format!("\n经 {}；没人裁决时到期自动拒绝", a.via));
+    serde_json::json!({
+        "key": format!("{}/{}", a.node, a.id),
+        "node": a.node,
+        "id": a.id,
+        "title": format!("{} 想在 {} 上 {}", a.agent_label, a.node, a.capability),
+        "text": text,
+        "deadline_ms": a.deadline.0,
+    })
+}
+
+fn approval_list_json(data_dir: &std::path::Path) -> String {
+    match ctl_request_sync(data_dir, nexus_wire::CtlRequest::ApprovalList { node: None }) {
+        Ok(nexus_wire::CtlResponse::Approvals { approvals, unreachable }) => {
+            let items: Vec<serde_json::Value> = approvals.iter().map(approval_notice).collect();
+            serde_json::json!({ "ok": true, "approvals": items, "unreachable": unreachable }).to_string()
+        }
+        Ok(nexus_wire::CtlResponse::Error(e)) => serde_json::json!({ "ok": false, "error": e.message }).to_string(),
+        Ok(other) => serde_json::json!({ "ok": false, "error": format!("未预期的回应：{other:?}") }).to_string(),
+        Err(e) => serde_json::json!({ "ok": false, "error": e }).to_string(),
+    }
+}
+
+/// 通知按钮对应的裁决：`once`、`ttl`（`ttl_ms` 毫秒）、`deny`（`note` 为说明，可为空）。
+fn approval_decision(kind: &str, ttl_ms: u64, note: &str) -> Result<nexus_core_proto::approval::Decision, String> {
+    use nexus_core_proto::approval::Decision;
+    match kind {
+        "once" => Ok(Decision::Once),
+        "ttl" => Ok(Decision::Ttl { ttl_ms }),
+        "deny" => Ok(Decision::Deny { note: note.trim().to_string() }),
+        other => Err(format!("不认识的裁决 {other}")),
+    }
+}
+
+fn approval_decide_json(data_dir: &std::path::Path, node: &str, id: &str, kind: &str, ttl_ms: u64, note: &str) -> String {
+    let decision = match approval_decision(kind, ttl_ms, note) {
+        Ok(d) => d,
+        Err(e) => return serde_json::json!({ "ok": false, "error": e }).to_string(),
+    };
+    let req = nexus_wire::CtlRequest::ApprovalDecide { node: Some(node.to_string()), id: id.to_string(), decision };
+    match ctl_request_sync(data_dir, req) {
+        Ok(nexus_wire::CtlResponse::ApprovalDecided { outcome, .. }) => {
+            serde_json::json!({ "ok": true, "outcome": outcome.kind() }).to_string()
+        }
+        Ok(nexus_wire::CtlResponse::Error(e)) => serde_json::json!({ "ok": false, "error": e.message }).to_string(),
+        Ok(other) => serde_json::json!({ "ok": false, "error": format!("未预期的回应：{other:?}") }).to_string(),
+        Err(e) => serde_json::json!({ "ok": false, "error": e }).to_string(),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeApprovalList(
+    mut env: JNIEnv,
+    _class: JClass,
+    data_dir: JString,
+) -> jstring {
+    let dir = string(&mut env, &data_dir);
+    let json = approval_list_json(std::path::Path::new(&dir));
+    env.new_string(json).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeApprovalDecide(
+    mut env: JNIEnv,
+    _class: JClass,
+    data_dir: JString,
+    node: JString,
+    id: JString,
+    kind: JString,
+    ttl_ms: jlong,
+    note: JString,
+) -> jstring {
+    let dir = string(&mut env, &data_dir);
+    let (node, id, kind, note) = (string(&mut env, &node), string(&mut env, &id), string(&mut env, &kind), string(&mut env, &note));
+    let json = approval_decide_json(std::path::Path::new(&dir), &node, &id, &kind, ttl_ms.max(0) as u64, &note);
+    env.new_string(json).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeRouteList(
     mut env: JNIEnv,
@@ -660,6 +748,44 @@ mod tests {
         assert_eq!(rendezvous_override("default"), None);
         assert_eq!(rendezvous_override("disabled"), Some(None));
         assert_eq!(rendezvous_override("http://10.0.0.1:8080/pkarr"), Some(Some("http://10.0.0.1:8080/pkarr".into())));
+    }
+
+    // FP-12.3-01：通知内容和按钮对应的裁决
+    #[test]
+    fn approval_notices_and_decisions() {
+        // covers: R96
+        use nexus_core_proto::approval::Decision;
+        let a = nexus_wire::ApprovalInfo {
+            id: "a1b2".into(),
+            node: "home".into(),
+            agent_label: "ci".into(),
+            agent_id: nexus_core_proto::PublicKey([3; 32]),
+            via: "laptop".into(),
+            capability: "term.exec".into(),
+            resource: "home".into(),
+            detail: "echo ok".into(),
+            reason: Some("部署".into()),
+            created_at: nexus_core_proto::Timestamp(1_000),
+            deadline: nexus_core_proto::Timestamp(46_000),
+        };
+        let n = approval_notice(&a);
+        assert_eq!(n["key"], "home/a1b2");
+        assert_eq!(n["title"], "ci 想在 home 上 term.exec");
+        assert_eq!(n["text"], "echo ok\n理由：部署\n经 laptop；没人裁决时到期自动拒绝");
+        assert_eq!(n["deadline_ms"], 46_000);
+        let n = approval_notice(&nexus_wire::ApprovalInfo { reason: None, detail: String::new(), ..a });
+        assert!(n["text"].as_str().unwrap().starts_with("home\n未说明原因"), "{n}");
+
+        assert_eq!(approval_decision("once", 0, "").unwrap(), Decision::Once);
+        assert_eq!(approval_decision("ttl", 600_000, "").unwrap(), Decision::Ttl { ttl_ms: 600_000 });
+        assert_eq!(approval_decision("deny", 0, " 先跑单测 ").unwrap(), Decision::Deny { note: "先跑单测".into() });
+        assert!(approval_decision("maybe", 0, "").is_err());
+        // 核心没起来时如实报错，不崩溃。
+        let dir = std::env::temp_dir().join(format!("nexus-android-approval-{}", std::process::id()));
+        let v: serde_json::Value = serde_json::from_str(&approval_list_json(&dir)).unwrap();
+        assert_eq!(v["ok"], false, "{v}");
+        let v: serde_json::Value = serde_json::from_str(&approval_decide_json(&dir, "home", "x", "maybe", 0, "")).unwrap();
+        assert_eq!(v["error"], "不认识的裁决 maybe", "{v}");
     }
 
     // FP-11.2-06：核心还没起来（没有控制套接字）时界面显示正在启动；交回的内容不对也不影响

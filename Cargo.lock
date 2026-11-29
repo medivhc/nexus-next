@@ -3059,6 +3059,7 @@ dependencies = [
  "log",
  "ndk-context",
  "nexus-cli",
+ "nexus-core-proto",
  "nexus-fabric-iroh",
  "nexus-net-core",
  "nexus-wire",

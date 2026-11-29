@@ -1,0 +1,173 @@
+package link.bewith.nexus;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.RemoteInput;
+import android.content.Context;
+import android.content.Intent;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.util.Log;
+import java.util.HashSet;
+import java.util.Set;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+/**
+ * 随需审批的通知（M12.3）：VPN 运行时每 3 秒问一次核心，每张待审批单一条通知，
+ * 上面有“放行一次”“放行 10 分钟”“拒绝”（可在通知里写说明）。单子有了结局后通知自动撤掉。
+ * 通知的文字由核心给出（nativeApprovalList），这里只负责显示。
+ */
+final class ApprovalNotifier {
+    static final String CHANNEL = "approvals";
+    static final String TAG = "NexusApproval";
+    static final String EXTRA_NODE = "node";
+    static final String EXTRA_ID = "id";
+    static final String EXTRA_KEY = "key";
+    static final String EXTRA_KIND = "kind";
+    static final String REMOTE_NOTE = "note";
+    static final long TTL_MS = 10 * 60 * 1000L;
+    private static final long POLL_MS = 3000;
+
+    private final Context context;
+    private final String dataDir;
+    private final NotificationManager nm;
+    private HandlerThread thread;
+    private Handler handler;
+    /** 现在通知栏里的单子（key）。只在轮询线程里读写。 */
+    private final Set<String> shown = new HashSet<>();
+
+    ApprovalNotifier(Context context) {
+        this.context = context.getApplicationContext();
+        this.dataDir = context.getFilesDir().getAbsolutePath();
+        this.nm = context.getSystemService(NotificationManager.class);
+    }
+
+    static void ensureChannel(Context context) {
+        NotificationManager nm = context.getSystemService(NotificationManager.class);
+        NotificationChannel ch = new NotificationChannel(CHANNEL, "待审批", NotificationManager.IMPORTANCE_HIGH);
+        ch.setDescription("agent 请求的操作等你放行或拒绝");
+        nm.createNotificationChannel(ch);
+    }
+
+    synchronized void start() {
+        if (thread != null) {
+            return;
+        }
+        ensureChannel(context);
+        thread = new HandlerThread("nexus-approvals");
+        thread.start();
+        handler = new Handler(thread.getLooper());
+        handler.post(new Runnable() {
+            @Override
+            public void run() {
+                poll();
+                Handler h = handler;
+                if (h != null) {
+                    h.postDelayed(this, POLL_MS);
+                }
+            }
+        });
+    }
+
+    synchronized void stop() {
+        if (thread == null) {
+            return;
+        }
+        final Handler h = handler;
+        handler = null;
+        h.removeCallbacksAndMessages(null);
+        h.post(new Runnable() {
+            @Override
+            public void run() {
+                for (String key : shown) {
+                    nm.cancel(key, 0);
+                }
+                shown.clear();
+            }
+        });
+        thread.quitSafely();
+        thread = null;
+    }
+
+    private void poll() {
+        String raw = NexusCore.nativeApprovalList(dataDir);
+        try {
+            JSONObject v = new JSONObject(raw);
+            if (!v.optBoolean("ok")) {
+                return; // 核心还没起来或暂时连不上：下次再试，已有的通知不动。
+            }
+            JSONArray list = v.getJSONArray("approvals");
+            Set<String> now = new HashSet<>();
+            for (int i = 0; i < list.length(); i++) {
+                JSONObject a = list.getJSONObject(i);
+                String key = a.getString("key");
+                now.add(key);
+                if (!shown.contains(key)) {
+                    nm.notify(key, 0, build(a));
+                    shown.add(key);
+                }
+            }
+            for (String key : new HashSet<>(shown)) {
+                if (!now.contains(key)) {
+                    nm.cancel(key, 0);
+                    shown.remove(key);
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "审批单解析失败：" + raw, e);
+        }
+    }
+
+    private Notification build(JSONObject a) throws org.json.JSONException {
+        String key = a.getString("key");
+        String node = a.getString("node");
+        String id = a.getString("id");
+        String text = a.getString("text");
+        Notification.Builder b = new Notification.Builder(context, CHANNEL)
+            .setSmallIcon(android.R.drawable.ic_dialog_alert)
+            .setContentTitle(a.getString("title"))
+            .setContentText(text.split("\n", 2)[0])
+            .setStyle(new Notification.BigTextStyle().bigText(text))
+            .setCategory(Notification.CATEGORY_REMINDER)
+            .setAutoCancel(false)
+            .setOngoing(true)
+            .setWhen(a.optLong("deadline_ms"))
+            .setShowWhen(true)
+            .setUsesChronometer(true);
+        if (android.os.Build.VERSION.SDK_INT >= 24) {
+            b.setChronometerCountDown(true);
+        }
+        long left = a.optLong("deadline_ms") - System.currentTimeMillis();
+        if (left > 0) {
+            b.setTimeoutAfter(left + 5000);
+        }
+        b.addAction(new Notification.Action.Builder(null, "放行一次", action(key, node, id, "once", false)).build());
+        b.addAction(new Notification.Action.Builder(null, "放行 10 分钟", action(key, node, id, "ttl", false)).build());
+        RemoteInput note = new RemoteInput.Builder(REMOTE_NOTE).setLabel("拒绝说明（可不填）").build();
+        b.addAction(new Notification.Action.Builder(null, "拒绝", action(key, node, id, "deny", true))
+            .addRemoteInput(note)
+            .setAllowGeneratedReplies(false)
+            .build());
+        return b.build();
+    }
+
+    private PendingIntent action(String key, String node, String id, String kind, boolean mutable) {
+        Intent i = new Intent(context, ApprovalReceiver.class)
+            .setAction("link.bewith.nexus.APPROVAL." + kind)
+            .putExtra(EXTRA_KEY, key)
+            .putExtra(EXTRA_NODE, node)
+            .putExtra(EXTRA_ID, id)
+            .putExtra(EXTRA_KIND, kind);
+        // 带输入框的按钮要可变（系统要把输入填进去）；其他按钮不可变。
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (android.os.Build.VERSION.SDK_INT >= 31) {
+            flags |= mutable ? PendingIntent.FLAG_MUTABLE : PendingIntent.FLAG_IMMUTABLE;
+        } else if (!mutable) {
+            flags |= PendingIntent.FLAG_IMMUTABLE;
+        }
+        return PendingIntent.getBroadcast(context, (key + "/" + kind).hashCode(), i, flags);
+    }
+}

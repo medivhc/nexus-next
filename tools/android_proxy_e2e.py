@@ -248,7 +248,7 @@ def run(args, work, upstream):
     mobile = emulator.shell("settings get global mobile_data")
     wifi = emulator.shell("cmd wifi status").startswith("Wifi is enabled")
     emulator.stop()
-    emulator.adb("install", "-r", args.apk, timeout=180)
+    emulator.adb("install", "-r", "-g", args.apk, timeout=180)
     backups = [(path, f"{emulator.remote}/original-{index}")
                for index, path in enumerate((PREFS, BYPASS_FILE, POWER_FILE))]
     emulator.shell(f"mkdir {emulator.remote}")

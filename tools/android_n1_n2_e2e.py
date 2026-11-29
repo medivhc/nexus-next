@@ -174,7 +174,7 @@ class Runner:
     def setup(self):
         self.adb("wait-for-device")
         if not self.a.skip_install:
-            self.adb("install", "-r", "--no-incremental", self.a.apk, timeout=180)
+            self.adb("install", "-r", "-g", "--no-incremental", self.a.apk, timeout=180)
         self.adb("push", self.a.cli, PHONE_CLI)
         self.adb("shell", "chmod", "+x", PHONE_CLI)
         self.adb("shell", "am", "force-stop", PKG, check=False)

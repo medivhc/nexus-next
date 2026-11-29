@@ -165,5 +165,10 @@ scenario! {
             events.iter().any(|e| e["reason"] == "not_approver" && e["principal"]["passkey"] == "kiosk"),
             "{events:?}"
         );
+        // 被拒的“列出”不记审计：页面每隔几秒问遍各设备，记下来会刷屏。
+        assert!(
+            !events.iter().any(|e| e["capability"] == "approval.list" && e["principal"]["passkey"] == "kiosk"),
+            "{events:?}"
+        );
     },
 }

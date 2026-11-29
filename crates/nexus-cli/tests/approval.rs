@@ -267,6 +267,9 @@ scenario! {
         // 成员设备默认不是审批设备。
         let out = w.cli("phone", &["approval", "ls", "--node", "home"]).await;
         assert_eq!(out.code, 105, "{}", out.stderr);
+        // 裁决的尝试记入审计（被拒的“列出”不记：网页和 Android 会定时问遍各设备，见 M12.2、M12.3）。
+        let out = w.cli("phone", &["approval", "approve", "no-such-id", "--node", "home"]).await;
+        assert_eq!(out.code, 105, "{}", out.stderr);
         let events: Vec<Value> = w.cli_ok("home", &["audit"]).await["events"].as_array().unwrap().clone();
         assert!(events.iter().any(|e| e["reason"] == "not_approver" && e["principal"]["device"] == "phone"), "{events:?}");
 

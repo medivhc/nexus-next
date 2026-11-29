@@ -274,7 +274,12 @@ impl<T: Transport, S: System> Node<T, S> {
             },
         };
         let Some(reason) = reason else { return Ok(()) };
-        self.audit_agent(roster, peer, principal, &action, Outcome::Deny(reason.clone()));
+        // 网页和 Android 每隔几秒问遍各设备（M12.2、M12.3）：设备和网页登录被拒的“列出”不记审计，免得刷屏；
+        // agent 的任何尝试、以及裁决和撤销照样记。
+        let polling = what == "approval.list" && !matches!(principal, Principal::Agent { .. });
+        if !polling {
+            self.audit_agent(roster, peer, principal, &action, Outcome::Deny(reason.clone()));
+        }
         Err(match reason {
             DenyReason::ApprovalForbidden => err(ErrorCode::Denied, "访问被拒绝：agent 凭据不能使用审批接口"),
             DenyReason::NotApprover if matches!(principal, Principal::Web { .. }) => err(
