@@ -146,3 +146,42 @@ scenario! {
         assert_eq!(name, "phone");
     },
 }
+
+scenario! {
+    name: approve_survives_the_ui_renewing_after_the_cli_join,
+    covers: "R79",
+    nodes: ["laptop", "phone"],
+    real: yes,
+    run: |w: World| async move {
+        w.cli_ok("laptop", &["init", "--name", "laptop"]).await;
+        // 界面先拿了一个码；命令行 join 又换了一个；界面的换码刷新落在命令行 join 之后
+        //（点「换一个加入码」后界面刷新与命令行交错）。管理设备批准的是命令行拿到的码。
+        let ui_a = joining(w.app_screen("phone", None, false, None).await);
+        let code_b = w.cli_ok("phone", &["join"]).await["code"].as_str().unwrap().to_string();
+        let _ui_renewed = joining(w.app_screen("phone", Some(ui_a.clone()), true, None).await);
+        // 修复前：这里报「加入码不匹配」（宽限期内的上一个码现在仍然接受）。
+        let ok = w.cli_ok("laptop", &["device", "approve", &code_b, "--name", "phone"]).await;
+        assert_eq!(ok["name"], "phone");
+        let (name, _) = joined(&w.app_screen("phone", None, false, None).await);
+        assert_eq!(name, "phone");
+    },
+}
+
+scenario! {
+    name: approve_survives_the_cli_joining_after_the_ui_renew,
+    covers: "R79",
+    nodes: ["laptop", "phone"],
+    real: yes,
+    run: |w: World| async move {
+        w.cli_ok("laptop", &["init", "--name", "laptop"]).await;
+        // 反过来：管理设备已经拿到界面换出的码，命令行 join 又换了一个。
+        // 宽限期内，界面换出的码仍然能批准。
+        let ui_a = joining(w.app_screen("phone", None, false, None).await);
+        let ui_renewed = joining(w.app_screen("phone", Some(ui_a.clone()), true, None).await);
+        let _code_b = w.cli_ok("phone", &["join"]).await["code"].as_str().unwrap().to_string();
+        let ok = w.cli_ok("laptop", &["device", "approve", &ui_renewed.code, "--name", "phone"]).await;
+        assert_eq!(ok["name"], "phone");
+        let (name, _) = joined(&w.app_screen("phone", None, false, None).await);
+        assert_eq!(name, "phone");
+    },
+}

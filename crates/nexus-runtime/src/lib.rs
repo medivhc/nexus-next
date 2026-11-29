@@ -289,6 +289,10 @@ enum OpenError {
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// 加入码的有效期。
 pub const JOIN_CODE_TTL_MS: u64 = 10 * 60 * 1000;
+/// 换出新码后，上一个加入码仍被接受的宽限期。
+/// 界面换码、命令行加入和应用重启都会发起加入，交错时管理设备手里拿着的可能正是刚被换下的码；
+/// 没有宽限的话，批准会在途中被「加入码不匹配」拒绝（2026-11-29 实测：点「换一个加入码」后批准新码失败）。
+pub const JOIN_CODE_GRACE_MS: u64 = 60 * 1000;
 
 const KEY_DEVICE: &str = "device_key";
 const KEY_ROOT_PUB: &str = "root_pub";
@@ -555,6 +559,9 @@ struct PendingJoin {
     expires_at: Timestamp,
     /// 短加入码在碰头服务上的位置（M6.1）。重新开始加入时让它失效。
     short_seed: Option<[u8; 32]>,
+    /// 上一个加入码的随机数，宽限期内（[`JOIN_CODE_GRACE_MS`]）仍然接受：
+    /// 界面换码、命令行加入和应用重启都会发起加入，管理设备可能正拿着刚被换下的码批准。
+    previous: Option<([u8; 16], Timestamp)>,
 }
 
 type Task<'a> = Pin<Box<dyn Future<Output = ()> + 'a>>;
@@ -1127,7 +1134,15 @@ impl<T: Transport, S: System> Node<T, S> {
                 return Err(err(ErrorCode::InvalidState, "加入码已过期"));
             }
             if pending.nonce != nonce {
-                return Err(err(ErrorCode::Denied, "加入码不匹配"));
+                // 刚被换下的码在宽限期内仍然接受：界面换码、命令行加入和应用重启都会发起加入，
+                // 管理设备可能正拿着刚被换下的码批准（JOIN_CODE_GRACE_MS）。
+                let graced = pending
+                    .previous
+                    .as_ref()
+                    .is_some_and(|(prev, exp)| *prev == nonce && self.system.now() < *exp);
+                if !graced {
+                    return Err(err(ErrorCode::Denied, "加入码不匹配"));
+                }
             }
             let root = roster.roster.root;
             let verified = roster.verify(&root).map_err(|e| err(ErrorCode::InvalidInput, e.to_string()))?;
@@ -3323,7 +3338,17 @@ impl<T: Transport, S: System> Node<T, S> {
         let mut nonce = [0u8; 16];
         self.system.random(&mut nonce);
         let expires_at = Timestamp(self.system.now().0 + JOIN_CODE_TTL_MS);
-        let previous = self.pending_join.borrow_mut().replace(PendingJoin { nonce, expires_at, short_seed: None });
+        let now = self.system.now();
+        let previous = self.pending_join.borrow_mut().take();
+        let grace = previous
+            .as_ref()
+            .map(|p| (p.nonce, Timestamp((now.0 + JOIN_CODE_GRACE_MS).min(p.expires_at.0))));
+        self.pending_join.borrow_mut().replace(PendingJoin {
+            nonce,
+            expires_at,
+            short_seed: None,
+            previous: grace,
+        });
         let code = JoinCode {
             node_id: self.me(),
             nonce,

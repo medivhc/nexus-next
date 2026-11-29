@@ -179,9 +179,9 @@ class E2E:
             raise RuntimeError(f"phone: nexus {' '.join(args)} 失败（{code.strip()}）：{body}")
         return json.loads(body) if body.strip() else {}
 
-    def home(self, *args):
+    def home(self, *args, ok=True):
         out = subprocess.run([self.a.home_bin, *args, "--json"], env=self.home_env, capture_output=True, text=True, timeout=60)
-        if out.returncode != 0:
+        if ok and out.returncode != 0:
             raise RuntimeError(f"home: nexus {' '.join(args)} 失败（{out.returncode}）：{out.stderr}")
         return json.loads(out.stdout) if out.stdout.strip() else {}
 
@@ -235,11 +235,10 @@ class E2E:
         self.check("用例2：长加入码非空", len(long_code) > 0, long_code[:100])
 
         # 用例3：点「换一个加入码」，短码应更换、有效期提示重新出现。
-        # 2026-11-29 实测（合并 2d06da9 后的新版）：真的点换码会污染 home 端状态，
-        # 之后即使批准新码，手机也永远连不上 home（online 一直 false）。
-        # 因此这里只验证按钮存在，不真点；换码行为留待该问题修复后再恢复。
+        # 2026-11-29 修复核心的换码竞态（上一个码在宽限期内仍接受）后，恢复真实点击：
+        # 点换码 → 短码更换 → 再用命令行拿码批准，应能正常入网（见 crates/nexus-cli/tests/app_join.rs 的回归场景）。
         if not code:
-            self.check("用例3：换码按钮存在（未点击）", False, "短码不可用，无法定位换码按钮")
+            self.check("用例3：换码后短码更换且仍能批准", False, "短码不可用，无法定位换码按钮")
             return
         # uiautomator 抓取偶发漏节点（撞上界面刷新的空档），找不到就重抓几次（最多 3 次）。
         btn = self.ui_find(nodes, desc="renew")
@@ -250,8 +249,36 @@ class E2E:
                 if btn is not None:
                     break
                 time.sleep(1)
-        self.check("用例3：换码按钮存在（未点击，见上注）", btn is not None,
-                   "没找到「换一个加入码」按钮")
+        self.check("用例3：换码按钮存在", btn is not None, "没找到「换一个加入码」按钮")
+        if btn is None:
+            return
+        old_code = code
+        self.ui_tap(btn)
+        # 等界面刷出新码（最多 10 次 dump）。
+        new_code = ""
+        for _ in range(10):
+            nodes = self.ui_nodes()
+            new_code = self.ui_text(nodes, "short_code")
+            if new_code and new_code != old_code:
+                break
+            time.sleep(1)
+        self.check("用例3：点换码后短码更换", new_code and new_code != old_code,
+                   f"旧码 {old_code}，新码 {new_code or '（空）'}")
+        msg2 = self.ui_text(nodes, "message")
+        self.check("用例3：换码后有效期提示重新出现", "分钟内有效" in msg2, msg2[:200])
+        # 换码后命令行拿码批准，应能正常入网（验证宽限期修复）。
+        # 全新实例的身份变了，先把第一次加入时名册里的旧 phone 移出去。
+        self.home("device", "revoke", "phone", ok=False)
+        code = self.phone("join")["code"]
+        self.home("device", "approve", code, "--name", "phone")
+        online = False
+        deadline = time.time() + 90
+        while time.time() < deadline:
+            if self.phone("status", "home", ok=False).get("online") is True:
+                online = True
+                break
+            time.sleep(2)
+        self.check("用例3：换码后批准仍能入网", online, "换码后批准 90 秒内未连上 home")
 
     def check_joined_ui(self):
         """用例7（批准后自动加入）+ 用例8（已加入信息）+ 用例9（设备标记）。在批准后执行。"""
