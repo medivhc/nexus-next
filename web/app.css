@@ -27,6 +27,16 @@ button:disabled { opacity: 0.5; cursor: default; }
 #error { color: #d33; white-space: pre-wrap; }
 .hw-cmd { white-space: pre-wrap; word-break: break-all; padding: 8px; background: var(--surface); border-radius: 6px; font-size: 12px; user-select: all; }
 .svc { color: var(--accent); text-decoration: none; padding: 2px 6px; }
+.desk { background: none; color: var(--accent); padding: 2px 8px; }
+
+/* M11.6 远程桌面 */
+#desktop { position: fixed; inset: 45px 0 0 0; display: flex; flex-direction: column; }
+#desktop[hidden] { display: none; }
+#desk-auth { display: flex; gap: 6px; }
+#desk-auth[hidden] { display: none; }
+#desk-auth input { font: inherit; padding: 2px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); color: var(--fg); }
+#desk-wrap { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; background: #000; }
+#desk-canvas { max-width: 100%; max-height: 100%; image-rendering: pixelated; cursor: default; outline: none; }
 
 /* M12.2 审批卡片 */
 #approval-list { list-style: none; padding: 0; margin: 8px 0 16px; display: grid; gap: 10px; }

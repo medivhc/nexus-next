@@ -9,9 +9,9 @@
 ## 需求追踪入口（2026-11-29）
 
 - **[完整需求矩阵](docs/requirements-matrix.md)**：逐 R 编号关联 Issue、PR 和验收限制；本文件每条 `- 状态：` 是唯一权威实现状态，矩阵不得独立变更其定义。
-- 现有 **113 条需求，112 条标为已实现，1 条待实现**（R78）；“已实现”不代表真实设备与所有 E2E 已完成。
+- 现有 **113 条需求，全部标为已实现**；“已实现”不代表真实设备与所有 E2E 已完成。
 - **进行中的开发与验收**：[#43](https://github.com/medivhc/nexus-next/issues/43) Android 单 VPN / 真机验收；[#47](https://github.com/medivhc/nexus-next/issues/47) R107/R108 和无真机安全闭环；[#46](https://github.com/medivhc/nexus-next/pull/46) AOSP 模拟器双 App/切网测试已于 2026-11-29 合并（模拟器结果，不等于真机验收）。
-- **已知缺陷和未实现的入口**：[#50](https://github.com/medivhc/nexus-next/issues/50) R78 网页远程桌面；[#51](https://github.com/medivhc/nexus-next/issues/51) R95–R99 即时审批。
+- **已知缺陷和未实现的入口**：目前没有待实现的需求；真机与异网验收见 [#43](https://github.com/medivhc/nexus-next/issues/43)。
 - 新需求先注册 R 编号与验收行为，再关联开发 Issue、PR 和执行证据；不要仅凭 Issue 关闭或 PR 合并推断全量验收通过。
 
 ## 节点与设备
@@ -158,8 +158,9 @@
 - 画面、输入、登录都由现成方案负责；Nexus 不改协议（远程桌面就是协议为 `vnc` 或 `rdp` 的服务）。
 
 ### R78 网页里看远程桌面
-- 状态：待实现（M11.6；Issue #50）
-- 登录后的页面里能打开设备上的远程桌面（VNC），画面和输入经 Nexus 到那台设备；需要网页服务支持 WebSocket。
+- 状态：已实现（M11.6；真实的 macOS 屏幕共享、wayvnc、x11vnc 待在用户的设备上验证；Issue #50）
+- 登录后的页面里能打开设备上的远程桌面（VNC），画面和输入经 Nexus 到那台设备。页面本身就是 Nexus 节点，
+  直接连发布的 VNC 服务，不需要 WebSocket 转发；授权、审计和撤销和别的服务连接一样由设备判定。
 ### R79 Android 应用内加入网络
 - 状态：已实现（M11.2；仿真和真实后端测核心，redroid 上实测界面）
 - 在 Android 上加入网络不再需要命令行和 root：打开应用、同意 VPN 授权后，还没加入网络的手机直接在屏幕上显示

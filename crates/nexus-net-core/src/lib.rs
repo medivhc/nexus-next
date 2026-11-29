@@ -11,6 +11,7 @@ pub mod import;
 pub mod path_selector;
 pub mod policy;
 pub mod power;
+pub mod rfb;
 
 use core::net::IpAddr;
 use serde::{Deserialize, Serialize};

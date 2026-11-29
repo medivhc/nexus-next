@@ -2,9 +2,10 @@
 // 不使用任何浏览器存储：临时身份和登录凭证只在内存里，关掉页面即消失。
 import init, { Browser } from "./pkg/nexus_web.js";
 import { classifyShareError, mountShareView, normalizeReplyHeaders, renderStateBox } from "./share.mjs";
+import { drawFrame, keysymFor, rfbButtons, toScreen, wheelButton } from "./desktop.mjs";
 
 const $ = (id) => document.getElementById(id);
-const show = (id) => { for (const s of ["enroll", "login", "share-view", "devices", "files", "terminal"]) $(s).hidden = s !== id; };
+const show = (id) => { for (const s of ["enroll", "login", "share-view", "devices", "files", "terminal", "desktop"]) $(s).hidden = s !== id; };
 const status = (text) => { $("status").textContent = text; };
 const fail = (e) => { $("error").textContent = String(e && e.message ? e.message : e); };
 const bytes = (buf) => new Uint8Array(buf);
@@ -382,8 +383,16 @@ if (navigator.serviceWorker) navigator.serviceWorker.onmessage = onForward;
 
 // 设备后面列出它上面的网页服务：每个是一个在新标签页打开的链接。
 async function webServices(session, device, li) {
-  let list;
-  try { list = JSON.parse(await session.services(device)).filter((s) => s.proto === "http"); } catch { return; }
+  let all;
+  try { all = JSON.parse(await session.services(device)); } catch { return; }
+  for (const s of all.filter((s) => s.proto === "vnc")) {
+    const b = document.createElement("button");
+    b.className = "desk";
+    b.textContent = `${s.name}（远程桌面）`;
+    b.onclick = () => desktop(session, device, s.name, "");
+    li.append(b);
+  }
+  const list = all.filter((s) => s.proto === "http");
   if (list.length === 0) return;
   try { await ensureForwarder(); } catch (e) { return fail(e); }
   for (const s of list) {
@@ -550,6 +559,90 @@ function terminal(session, device, name) {
   addEventListener("pagehide", leave);
   $("term-leave").onclick = leave;
   term.focus();
+}
+
+// ---- 远程桌面（M11.6）：画面画到画布上，键盘鼠标交给网页节点核心。密码只在内存里。 ----
+
+function desktop(session, device, name, password) {
+  show("desktop");
+  $("error").textContent = "";
+  $("desk-title").textContent = `${device} / ${name}`;
+  $("desk-auth").hidden = true;
+  const canvas = $("desk-canvas");
+  const ctx = canvas.getContext("2d");
+  canvas.width = 0;
+  canvas.height = 0;
+  let buttons = 0;
+  const d = session.desktop(device, name, password,
+    (ev) => {
+      if (ev.kind === "ready") status("");
+      if (ev.kind === "bell") return;
+      drawFrame(canvas, ctx, ev);
+    },
+    (notice) => status(notice === "reconnecting" ? "连接中断，正在重连…" : ""),
+    (code, message) => {
+      cleanup();
+      status("");
+      // 要密码或密码不对：在这里问，不离开。
+      if (code !== 0 && /密码|认证/.test(message)) {
+        fail(message);
+        const form = $("desk-auth");
+        form.hidden = false;
+        $("desk-password").value = "";
+        $("desk-password").focus();
+        form.onsubmit = (e) => { e.preventDefault(); desktop(session, device, name, $("desk-password").value); };
+        return;
+      }
+      if (code !== 0 || message) fail(message);
+      devices(session);
+    });
+  const point = (e) => toScreen(e.offsetX, e.offsetY, canvas.clientWidth, canvas.clientHeight, canvas.width || 1, canvas.height || 1);
+  const onMouse = (e) => {
+    e.preventDefault();
+    buttons = rfbButtons(e.buttons);
+    const [x, y] = point(e);
+    d.pointer(buttons, x, y);
+  };
+  const onWheel = (e) => {
+    e.preventDefault();
+    const bit = wheelButton(e.deltaY);
+    if (!bit) return;
+    const [x, y] = point(e);
+    d.pointer(buttons | bit, x, y);
+    d.pointer(buttons, x, y);
+  };
+  const onKey = (down) => (e) => {
+    const k = keysymFor(e);
+    if (k === null) return;
+    e.preventDefault();
+    d.key(k, down);
+  };
+  const keydown = onKey(true);
+  const keyup = onKey(false);
+  const menu = (e) => e.preventDefault();
+  canvas.addEventListener("mousemove", onMouse);
+  canvas.addEventListener("mousedown", onMouse);
+  canvas.addEventListener("mouseup", onMouse);
+  canvas.addEventListener("wheel", onWheel, { passive: false });
+  canvas.addEventListener("keydown", keydown);
+  canvas.addEventListener("keyup", keyup);
+  canvas.addEventListener("contextmenu", menu);
+  const leave = () => d.leave();
+  addEventListener("pagehide", leave);
+  $("desk-leave").onclick = leave;
+  function cleanup() {
+    canvas.removeEventListener("mousemove", onMouse);
+    canvas.removeEventListener("mousedown", onMouse);
+    canvas.removeEventListener("mouseup", onMouse);
+    canvas.removeEventListener("wheel", onWheel);
+    canvas.removeEventListener("keydown", keydown);
+    canvas.removeEventListener("keyup", keyup);
+    canvas.removeEventListener("contextmenu", menu);
+    removeEventListener("pagehide", leave);
+    $("desk-leave").onclick = () => devices(session);
+  }
+  status("正在连接远程桌面…");
+  canvas.focus();
 }
 
 function escapeHtml(s) {

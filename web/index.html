@@ -67,6 +67,13 @@
     <div class="bar"><button id="term-leave">离开</button><span id="term-title"></span></div>
     <div id="xterm"></div>
   </section>
+  <section id="desktop" hidden>
+    <div class="bar">
+      <button id="desk-leave">离开</button><span id="desk-title"></span>
+      <form id="desk-auth" hidden><input id="desk-password" type="password" placeholder="远程桌面的密码" autocomplete="off"><button>连接</button></form>
+    </div>
+    <div id="desk-wrap"><canvas id="desk-canvas" tabindex="0" aria-label="远程桌面"></canvas></div>
+  </section>
   <p id="error" role="alert"></p>
 </main>
 <script src="vendor/xterm.js"></script>

@@ -1,9 +1,9 @@
 # 网页节点的页面
 
-- `index.html`、`app.js`、`share.mjs`、`app.css`：页面本身（含 M9.1 临时分享访客视图 `#share=...`）。`sw.js`：打开网页服务时的转发程序（Service Worker，M8.2 & M9.1）。通行密钥用浏览器的 WebAuthn 接口；协议、会话、重连都在
+- `index.html`、`app.js`、`share.mjs`、`desktop.mjs`（M11.6 远程桌面的键码换算与绘制）、`app.css`：页面本身（含 M9.1 临时分享访客视图 `#share=...`）。`sw.js`：打开网页服务时的转发程序（Service Worker，M8.2 & M9.1）。通行密钥用浏览器的 WebAuthn 接口；协议、会话、重连都在
   WebAssembly 里的网页节点核心（`crates/nexus-web`，包装 `crates/nexus-web-core`）。
 - 构建：`tools/build-web.sh`，产物在 `web/dist`。
-- 前端单元测试：`node --test web/share.test.mjs`。
+- 前端单元测试：`node --test web/share.test.mjs web/desktop.test.mjs`。
 - 本机试用：管理设备以开发用的锚点运行
   `nexus daemon --anchor-dev 127.0.0.1:8080 --page-dir web/dist`（同一个端口上是页面和中继），
   `nexus anchor set http://localhost:8080`，然后 `nexus web enroll --label dev`，在浏览器里打开输出的链接；或用 `nexus share create` 生成 `#share=...` 临时分享链接在浏览器里免登录打开。

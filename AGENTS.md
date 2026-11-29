@@ -27,7 +27,7 @@
 
 - [#47](https://github.com/medivhc/nexus-next/issues/47)：R107 固定地域/出口约束及 R108 实测自适应选路的运行时闭环、无真机安全 E2E。
 - [#43](https://github.com/medivhc/nexus-next/issues/43)：Android 单 VPN 的功能与最终真机/异网验收；先检查 [PR #46](https://github.com/medivhc/nexus-next/pull/46) 是否已合并及其双应用/切网测试是否可复用，**不要重复从零编写同用途探针**。
-- [#50](https://github.com/medivhc/nexus-next/issues/50)：R78 网页远程桌面。
+- [#50](https://github.com/medivhc/nexus-next/issues/50)：R78 网页远程桌面（M11.6 已实现；真实 VNC 服务端兼容性待验）。
 - [#51](https://github.com/medivhc/nexus-next/issues/51)：R95–R99 随需审批，含 CLI、Web、Android 分阶段实现。
 - 上述号码只是导航，**不强制所有任务都从 #47 开始，也不能把本页的状态当成实时事实**。按用户明确指派的目标和当前优先级选择任务。
 

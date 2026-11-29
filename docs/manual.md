@@ -634,7 +634,13 @@ Windows 用 `mstsc`（RDP）或 `vncviewer`（VNC），Linux 依次试 `vncviewe
 `nexus open home/desktop` 遇到远程桌面也是一样。也可以不用 `nexus desktop share`，直接
 `nexus publish desktop --port 5900 --proto vnc`。
 
-远程桌面服务端自己的登录（VNC 密码、系统账户）照常要输；Nexus 只负责连通。网页里还不能看远程桌面。
+远程桌面服务端自己的登录（VNC 密码、系统账户）照常要输；Nexus 只负责连通。
+
+在网页里看（M11.6，只支持 VNC）：登录网页节点后，设备列表里协议是 `vnc` 的服务后面有「远程桌面」按钮，
+点开就在页面里显示画面，键盘鼠标直接送过去；要密码时页面上会问（只在内存里，不保存）。通行密钥要有
+`svc.connect` 的授权，例如登记时加 `--grant 'svc.connect@home/desktop'`。断网后自动重连；通行密钥被撤销后重连会被拒绝。
+网页里只支持 Raw 和 CopyRect 编码，弱网下比本机查看器费流量；macOS 屏幕共享要在共享设置里打开
+「VNC 查看器可以使用密码控制屏幕」。
 
 ## 9. 统一入口、路由与出口
 

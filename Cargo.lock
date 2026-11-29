@@ -3175,6 +3175,7 @@ dependencies = [
 name = "nexus-net-core"
 version = "0.2.0"
 dependencies = [
+ "des",
  "proptest",
  "serde",
 ]
@@ -3293,6 +3294,7 @@ dependencies = [
  "nexus-core-proto",
  "nexus-drive-core",
  "nexus-fabric",
+ "nexus-net-core",
  "nexus-wire",
  "tokio",
 ]

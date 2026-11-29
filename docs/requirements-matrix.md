@@ -2,7 +2,7 @@
 
 > **需求定义和实现状态唯一来源：[FEATURES.md](../FEATURES.md)**。本页是截至 2026-11-29 的关联快照，基于 [main@`f777abe`](https://github.com/medivhc/nexus-next/commit/f777abe) 加上 M12.1 PR。Issue 与 PR 后续有变动时应同步更新本表。**“已实现”不等于所有平台的真实设备验收通过。**
 
-当前 **113 条需求：112 条已实现、1 条待实现**。待实现项：R78 ([#50](https://github.com/medivhc/nexus-next/issues/50))。R95–R99（M12.1 命令行与 MCP、M12.2 网页、M12.3 Android）已实现，见 [#51](https://github.com/medivhc/nexus-next/issues/51)。跨平台/真机验收仍见 [#43](https://github.com/medivhc/nexus-next/issues/43)。
+当前 **113 条需求全部已实现**，没有待实现项。R95–R99（M12.1 命令行与 MCP、M12.2 网页、M12.3 Android）已实现，见 [#51](https://github.com/medivhc/nexus-next/issues/51)。跨平台/真机验收仍见 [#43](https://github.com/medivhc/nexus-next/issues/43)。
 
 [PR #46](https://github.com/medivhc/nexus-next/pull/46) 报告在 Android 14 AOSP 模拟器完成双应用分流与切网 E2E，已于 2026-11-29 合入 `main`（`tools/android_proxy_e2e.py`）；这是模拟器结果，真机仍待验。代码完成、PR 合并、测试执行、实机通过是四件不同的事；不能互相替代。
 
@@ -30,7 +30,7 @@
 | R93 | 临时分享列表显示到期与失效状态 | 已实现 | — | [#34](https://github.com/medivhc/nexus-next/pull/34) | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
 | R74 | Vault 凭据管理 | 已实现 | [#27](https://github.com/medivhc/nexus-next/issues/27) | [#12](https://github.com/medivhc/nexus-next/pull/12)、[#28](https://github.com/medivhc/nexus-next/pull/28) | 根轮换时重新加密全部条目（M10.1），[#27](https://github.com/medivhc/nexus-next/issues/27) 已关闭 |
 | R77 | 远程桌面（用现成方案） | 已实现 | — | [#29](https://github.com/medivhc/nexus-next/pull/29) | 本地 VNC/RDP 方式；真实 macOS/Windows 使用待验 |
-| R78 | 网页里看远程桌面 | 待实现 | [#50](https://github.com/medivhc/nexus-next/issues/50) | — | 网页端 WebSocket+VNC 尚未实现 |
+| R78 | 网页里看远程桌面 | 已实现 | [#50](https://github.com/medivhc/nexus-next/issues/50) | [#53](https://github.com/medivhc/nexus-next/pull/53) | M11.6：页面里的网页节点直接说 RFB（不经 WebSocket）；PASS(sim)、PASS(real)、浏览器 E2E 见 CI web 任务；真实 VNC 服务端兼容性 NOT_RUN |
 | R79 | Android 应用内加入网络 | 已实现 | [#43](https://github.com/medivhc/nexus-next/issues/43) | [#30](https://github.com/medivhc/nexus-next/pull/30) | 加入码竞态修复 main@a74c7ce，提交报告 AOSP 模拟器 29 项断言通过；真机待验 |
 | R80 | 扫码批准 | 已实现 | [#43](https://github.com/medivhc/nexus-next/issues/43) | [#30](https://github.com/medivhc/nexus-next/pull/30) | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
 | R03 | 列出设备 | 已实现 | — | — | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |

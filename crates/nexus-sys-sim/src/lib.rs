@@ -67,7 +67,13 @@ pub enum SimService {
     /// 一个上游 SOCKS5 代理（测试用）：不认证；目标名字以 `refuse.` 开头时回应「连接被拒绝」，
     /// 否则回应成功，再像 `Http` 那样回应正文 `via upstream to <目标>`。
     Socks5Upstream,
+    /// 一个 VNC 服务端（R78 测试用），见 [`nexus_net_core::rfb::TestServer`]：画面 [`VNC_SIZE`]，
+    /// 有密码时要 VNC 密码认证。
+    Vnc(Option<String>),
 }
+
+/// 测试用 VNC 服务端的画面尺寸。
+pub const VNC_SIZE: (u16, u16) = (64, 48);
 
 impl SimServices {
     pub fn add(&self, port: u16, service: SimService) {
@@ -138,7 +144,14 @@ impl System for SimSystem {
             self.services.public.borrow().get(&addr).cloned()
         };
         match service {
-            Some(service) => Ok(SimTcp { service, inbox: Vec::new(), outbox: VecDeque::new(), closed: false, stage: 0, reader: None, writer: None }),
+            Some(service) => {
+                let vnc = match &service {
+                    SimService::Vnc(password) => Some(Box::new(nexus_net_core::rfb::TestServer::new(password.clone(), VNC_SIZE.0, VNC_SIZE.1))),
+                    _ => None,
+                };
+                let outbox: VecDeque<u8> = if vnc.is_some() { nexus_net_core::rfb::TestServer::greeting().iter().copied().collect() } else { VecDeque::new() };
+                Ok(SimTcp { service, inbox: Vec::new(), outbox, closed: false, stage: 0, vnc, reader: None, writer: None })
+            }
             None => Err(io::Error::new(io::ErrorKind::ConnectionRefused, format!("{addr} 上没有服务"))),
         }
     }
@@ -707,6 +720,8 @@ pub struct SimTcp {
     closed: bool,
     /// 上游代理走到哪一步：0 问候，1 请求，2 之后是 HTTP。
     stage: u8,
+    /// VNC 服务端的状态。
+    vnc: Option<Box<nexus_net_core::rfb::TestServer>>,
     reader: Option<std::task::Waker>,
     writer: Option<std::task::Waker>,
 }
@@ -846,6 +861,15 @@ impl tokio::io::AsyncWrite for SimTcp {
                 std::task::Poll::Ready(Ok(data.len()))
             }
             SimService::Socks5Upstream => std::task::Poll::Ready(Ok(data.len())),
+            SimService::Vnc(_) => {
+                let reply = self.vnc.as_mut().map(|v| v.feed(data));
+                match reply {
+                    Some(Ok(bytes)) => self.outbox.extend(bytes),
+                    _ => self.closed = true,
+                }
+                self.wake_reader();
+                std::task::Poll::Ready(Ok(data.len()))
+            }
             SimService::HttpEcho => {
                 self.inbox.extend_from_slice(data);
                 if let Some(reply) = http_echo_reply(&self.inbox) {

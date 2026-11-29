@@ -4,7 +4,7 @@
 
 ## 需求与开发验收追踪（2026-11-29）
 
-以 [FEATURES.md](../FEATURES.md) 的 R 编号作为权威需求身份；[需求追踪矩阵](requirements-matrix.md) 同步 113 条需求、Issue、PR、验收限制。现有 112 条标为已实现，1 条待实现：R78 [#50](https://github.com/medivhc/nexus-next/issues/50)；R95–R99（M12.1 命令行与 MCP、M12.2 网页审批卡片、M12.3 Android 审批通知）已实现，见 [#51](https://github.com/medivhc/nexus-next/issues/51)。Android [#43](https://github.com/medivhc/nexus-next/issues/43) 仍待真机验收；PR [#46](https://github.com/medivhc/nexus-next/pull/46) 的 AOSP 模拟器回归已合入，真机与异网不因模拟器通过而算完成。
+以 [FEATURES.md](../FEATURES.md) 的 R 编号作为权威需求身份；[需求追踪矩阵](requirements-matrix.md) 同步 113 条需求、Issue、PR、验收限制。现有 113 条全部标为已实现；R95–R99（M12.1 命令行与 MCP、M12.2 网页审批卡片、M12.3 Android 审批通知）已实现，见 [#51](https://github.com/medivhc/nexus-next/issues/51)。Android [#43](https://github.com/medivhc/nexus-next/issues/43) 仍待真机验收；PR [#46](https://github.com/medivhc/nexus-next/pull/46) 的 AOSP 模拟器回归已合入，真机与异网不因模拟器通过而算完成。
 
 ## 现状
 
@@ -70,7 +70,7 @@ M7.1 要先定下兼容规则：请求和回应带能力列表或可忽略的扩
 | 编号 | 交付 |
 | --- | --- |
 | M11.1（完成） | `nexus desktop share/open/ls`：发布本机的 VNC / RDP 服务端，在看的设备上开端口、启动现成的查看器（R77） |
-| M11.6 | 网页里看远程桌面：网页服务支持 WebSocket，加一个 VNC 网页查看器（R78） |
+| M11.6（完成） | 网页里看远程桌面：页面里的网页节点直接连发布的 VNC 服务，画在画布上（R78，`docs/feature-points/M11.6.md`） |
 | M11.7 | 远程桌面的流量按交互调度（多路径冗余、批量让路），有延迟和帧率的测量；在用户的设备上验证 macOS 屏幕共享、Windows 远程桌面 |
 
 ## 跨设备随需审批（M12）

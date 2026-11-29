@@ -11,6 +11,8 @@ nexus-core-proto.workspace = true
 nexus-wire.workspace = true
 nexus-fabric.workspace = true
 nexus-drive-core.workspace = true
+# 网页里看远程桌面：RFB 的拼装与解析（R78）。
+nexus-net-core.workspace = true
 futures-util.workspace = true
 # 浏览器里没有操作系统的网络和线程：只用 tokio 的读写接口。
 tokio = { version = "1", default-features = false, features = ["io-util", "macros"] }

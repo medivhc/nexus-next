@@ -27,7 +27,8 @@ PURE = {
     "nexus-core-proto": {"serde", "postcard", "ed25519-dalek", "p256", "sha2", "serde_json", "argon2", "blake3"},
     "nexus-wire": {"nexus-core-proto", "nexus-term-proto", "nexus-net-core", "serde", "postcard"},
     "nexus-term-proto": {"serde", "vt100"},
-    "nexus-net-core": {"serde"},
+    # des：VNC 密码认证（R78），纯计算。
+    "nexus-net-core": {"serde", "des"},
     # 哈希和分块是纯计算：不读系统时间、不做 I/O。
     "nexus-drive-core": {"serde", "postcard", "blake3", "fastcdc"},
 }

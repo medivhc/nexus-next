@@ -875,6 +875,27 @@ impl Browser {
         on_node!(node, n => n.http(device, service, method, path, headers, body).await)
     }
 
+    /// 在页面里打开设备上的 VNC 远程桌面（M11.6，R78）。运行的是页面用的同一份网页节点核心；画面画进内存。
+    /// 第一次握手完成（或失败）后返回。
+    pub async fn desktop(&self, device: &str, service: &str, password: Option<&str>) -> Result<WebDesktop, nexus_wire::WireError> {
+        let node = self.node();
+        let state = Arc::new(Mutex::new(DesktopState::default()));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (first_tx, first_rx) = tokio::sync::oneshot::channel();
+        let (device, service, password) = (device.to_string(), service.to_string(), password.map(str::to_string));
+        let st = state.clone();
+        tokio::task::spawn_local(async move {
+            let mut ui = DesktopPage { state: st.clone(), input: rx, first: Some(first_tx) };
+            let result = on_node!(node, n => n.run_desktop(&device, &service, password.as_deref(), &mut ui).await);
+            if let Some(tx) = ui.first.take() {
+                let _ = tx.send(result.clone().map(|_| ()));
+            }
+            st.lock().unwrap().ended = Some(result);
+        });
+        first_rx.await.expect("页面远程桌面的任务提前结束")?;
+        Ok(WebDesktop { state, input: tx })
+    }
+
     /// 在页面里打开一台设备上的终端会话，80x24。运行的是网页节点核心里页面用的同一份终端代码。
     pub async fn term(&self, device: &str, session: &str) -> Result<Term, nexus_wire::WireError> {
         let node = self.node();
@@ -947,6 +968,103 @@ impl nexus_web_core::TerminalUi for PageUi {
                     nexus_web_core::UiEvent::Keys(data.to_vec())
                 }
             }
+        }
+    }
+}
+
+#[derive(Default)]
+struct DesktopState {
+    fb: nexus_web_core::rfb::Framebuffer,
+    name: String,
+    notices: Vec<nexus_web_core::Notice>,
+    ended: Option<Result<(), nexus_wire::WireError>>,
+}
+
+struct DesktopPage {
+    state: Arc<Mutex<DesktopState>>,
+    input: mpsc::UnboundedReceiver<nexus_web_core::DesktopInput>,
+    first: Option<tokio::sync::oneshot::Sender<Result<(), nexus_wire::WireError>>>,
+}
+
+impl nexus_web_core::DesktopUi for DesktopPage {
+    fn frame(&mut self, ev: nexus_web_core::rfb::RfbEvent) {
+        let mut st = self.state.lock().unwrap();
+        if let nexus_web_core::rfb::RfbEvent::Ready { name, .. } = &ev {
+            st.name = name.clone();
+        }
+        st.fb.apply(&ev);
+        // 第一次完整的画面到了才算打开。
+        if matches!(ev, nexus_web_core::rfb::RfbEvent::UpdateDone) {
+            if let Some(tx) = self.first.take() {
+                let _ = tx.send(Ok(()));
+            }
+        }
+    }
+    fn notice(&mut self, notice: nexus_web_core::Notice) {
+        self.state.lock().unwrap().notices.push(notice);
+    }
+    async fn event(&mut self) -> nexus_web_core::DesktopInput {
+        self.input.recv().await.unwrap_or(nexus_web_core::DesktopInput::Leave)
+    }
+}
+
+/// 页面里打开的远程桌面（[`Browser::desktop`]）。
+pub struct WebDesktop {
+    state: Arc<Mutex<DesktopState>>,
+    input: mpsc::UnboundedSender<nexus_web_core::DesktopInput>,
+}
+
+impl WebDesktop {
+    /// 画面尺寸和桌面名字。
+    pub fn info(&self) -> (u16, u16, String) {
+        let st = self.state.lock().unwrap();
+        (st.fb.width, st.fb.height, st.name.clone())
+    }
+
+    /// 一个点的颜色（RGB）。
+    pub fn pixel(&self, x: u16, y: u16) -> Option<[u8; 3]> {
+        self.state.lock().unwrap().fb.pixel(x, y).map(|p| [p[0], p[1], p[2]])
+    }
+
+    /// 按一下键（按下再松开）。
+    pub fn press(&self, keysym: u32) {
+        let _ = self.input.send(nexus_web_core::DesktopInput::Key { keysym, down: true });
+        let _ = self.input.send(nexus_web_core::DesktopInput::Key { keysym, down: false });
+    }
+
+    /// 在这个位置点一下左键。
+    pub fn click(&self, x: u16, y: u16) {
+        let _ = self.input.send(nexus_web_core::DesktopInput::Pointer { buttons: 1, x, y });
+        let _ = self.input.send(nexus_web_core::DesktopInput::Pointer { buttons: 0, x, y });
+    }
+
+    /// 离开（关掉页面里的远程桌面）。
+    pub fn leave(&self) {
+        let _ = self.input.send(nexus_web_core::DesktopInput::Leave);
+    }
+
+    pub fn reconnect_notices(&self) -> Vec<nexus_web_core::Notice> {
+        self.state.lock().unwrap().notices.clone()
+    }
+
+    /// 等到 `f` 成立，最多 `within`。
+    pub async fn wait_until(&self, what: &str, within: Duration, f: impl Fn(&WebDesktop) -> bool) {
+        let deadline = tokio::time::Instant::now() + within;
+        while !f(self) {
+            assert!(tokio::time::Instant::now() < deadline, "等不到：{what}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// 等它结束，返回结果。
+    pub async fn wait_end(&self, within: Duration) -> Result<(), nexus_wire::WireError> {
+        let deadline = tokio::time::Instant::now() + within;
+        loop {
+            if let Some(r) = self.state.lock().unwrap().ended.clone() {
+                return r;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "远程桌面没有结束");
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 }
@@ -2162,6 +2280,23 @@ fn public_ip() -> std::net::IpAddr {
 
 async fn run_test_service(service: Service, mut s: tokio::net::TcpStream) {
     match service {
+        Service::Vnc(password) => {
+            let mut server = nexus_net_core::rfb::TestServer::new(password, nexus_sys_sim::VNC_SIZE.0, nexus_sys_sim::VNC_SIZE.1);
+            if s.write_all(nexus_net_core::rfb::TestServer::greeting()).await.is_err() {
+                return;
+            }
+            let mut buf = vec![0u8; 16 * 1024];
+            loop {
+                let n = match s.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => n,
+                };
+                match server.feed(&buf[..n]) {
+                    Ok(reply) if s.write_all(&reply).await.is_ok() => {}
+                    _ => return,
+                }
+            }
+        }
         Service::Socks5Upstream => {
             use nexus_net_core::socks5;
             let mut buf = Vec::new();
