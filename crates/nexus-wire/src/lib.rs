@@ -918,6 +918,31 @@ pub enum CtlRequest {
     Approver { device: Option<String>, on: bool },
     /// 带理由执行（R98）：同 `Exec`。
     ExecWithReason { node: String, spec: ExecSpec, reason: String },
+    /// 出口资料（R107）：手工声明一台设备的地域和稳定公网身份；`clear` 删除这台设备的资料。
+    ExitTag { device: String, region: Option<String>, stable: bool, clear: bool },
+    ExitTags,
+    /// 出口策略（R107）：设置（同名覆盖）、删除、列出、说明当前会选哪台。
+    ExitPolicySet { name: String, constraint: nexus_net_core::policy::PolicyConstraint },
+    ExitPolicyRm { name: String },
+    ExitPolicyList,
+    ExitPolicyExplain { name: String },
+}
+
+/// 一台设备的出口资料（R107）。`source` 目前只有 `manual`（手工声明，未经实测）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExitTagInfo {
+    pub device: String,
+    pub region: Option<String>,
+    pub stable: bool,
+    pub source: String,
+    pub recorded_at: Timestamp,
+}
+
+/// 一条出口策略（R107）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExitPolicyInfo {
+    pub name: String,
+    pub constraint: nexus_net_core::policy::PolicyConstraint,
 }
 
 /// 最近一次升级（M7.3）。
@@ -992,6 +1017,10 @@ pub enum CtlResponse {
     ApprovalTimeout { ms: u64 },
     /// 本机的审批设备：管理设备之外，显式打开的设备名。
     Approvers(Vec<String>),
+    ExitTags(Vec<ExitTagInfo>),
+    ExitPolicies(Vec<ExitPolicyInfo>),
+    /// 出口策略现在会怎么选（R107）。
+    ExitPolicyExplained { name: String, decision: nexus_net_core::policy::PolicyDecision },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

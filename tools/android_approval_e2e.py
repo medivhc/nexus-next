@@ -16,6 +16,7 @@
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -29,6 +30,8 @@ from android_join_e2e import E2E as JoinE2E, ROOT  # noqa: E402
 class E2E(JoinE2E):
     def nodes(self):
         """通知栏（或当前界面）上所有带文字的控件：[(text, content-desc, bounds)]。"""
+        # 先删掉上一次的结果：dump 失败（界面一直不空闲）时不能读到旧的。
+        self.adb("shell", "rm", "-f", "/sdcard/nexus-ui.xml", check=False)
         self.adb("shell", "uiautomator", "dump", "/sdcard/nexus-ui.xml", check=False, timeout=30)
         xml = self.adb("shell", "cat", "/sdcard/nexus-ui.xml", check=False)
         out = []
@@ -57,11 +60,12 @@ class E2E(JoinE2E):
         raise RuntimeError(f"通知栏里等不到「{title}」：{[t for t, _, _ in nodes if t]}\n"
                            + self.adb("logcat", "-d", "-s", "NexusApproval", "nexus", "AndroidRuntime", check=False)[-3000:])
 
-    def notice_gone(self, title, limit=15):
+    def notice_gone(self, limit=15):
+        """以系统的通知记录为准：应用的审批通知（标签是 <设备>/<单号>）都撤掉了。"""
         deadline = time.time() + limit
         while time.time() < deadline:
-            self.adb("shell", "cmd", "statusbar", "expand-notifications", check=False)
-            if not any(title in t for t, _, _ in self.nodes()):
+            dump = self.adb("shell", "dumpsys", "notification", "--noredact", check=False)
+            if not re.search(r"pkg=link\.bewith\.nexus .*tag=home/", dump):
                 return True
             time.sleep(1)
         return False
@@ -105,7 +109,7 @@ class E2E(JoinE2E):
             self.tap(btn)
         out, err = p.communicate(timeout=60)
         check("放行后 agent 输出 ok", p.returncode == 0 and out == "ok\n", f"{p.returncode} {out!r} {err}")
-        check("放行后通知撤掉", self.notice_gone(title))
+        check("放行后通知撤掉", self.notice_gone())
 
         # 2. 拒绝（在通知里写说明）
         p = self.agent(cred, "exec", "home", "--", "echo", "ok")
@@ -130,7 +134,7 @@ class E2E(JoinE2E):
             e = {}
         check("拒绝后 agent 得到 105 / denied_by_user", p.returncode == 105 and e.get("error") == "denied_by_user", f"{p.returncode} {err}")
         check("拒绝说明传到 agent", e.get("note") == "run-tests-first", e)
-        check("拒绝后通知撤掉", self.notice_gone(title))
+        check("拒绝后通知撤掉", self.notice_gone())
         self.adb("shell", "cmd", "statusbar", "collapse", check=False)
         return failures
 
