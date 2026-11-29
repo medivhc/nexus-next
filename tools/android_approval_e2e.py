@@ -68,6 +68,7 @@ class E2E(JoinE2E):
 
     def join(self):
         """用界面上的短加入码加入，返回之后 home 与手机都在名册里。"""
+        self.adb("shell", "cmd", "statusbar", "collapse", check=False)
         has_code = lambda v: bool(v.get("short_code", ("", ""))[0])
         views = self.wait_ui("短加入码", has_code)
         self.home("device", "approve", views["short_code"][0], "--name", "phone")
