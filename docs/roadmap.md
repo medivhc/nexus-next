@@ -4,7 +4,7 @@
 
 ## 需求与开发验收追踪（2026-11-29）
 
-以 [FEATURES.md](../FEATURES.md) 的 R 编号作为权威需求身份；[需求追踪矩阵](requirements-matrix.md) 同步 113 条需求、Issue、PR、验收限制。现有 105 条标为已实现，8 条待实现：R78 [#50](https://github.com/medivhc/nexus-next/issues/50)、R95–R99 [#51](https://github.com/medivhc/nexus-next/issues/51)、R107/R108 [#47](https://github.com/medivhc/nexus-next/issues/47)。R74 的 Vault 已知缺陷由 [#27](https://github.com/medivhc/nexus-next/issues/27) 追踪。Android [#43](https://github.com/medivhc/nexus-next/issues/43) 与 PR [#46](https://github.com/medivhc/nexus-next/pull/46) 仍待完成，后者报告 AOSP 模拟器通过但**尚未合入**；真机与异网不因模拟器通过而算完成。
+以 [FEATURES.md](../FEATURES.md) 的 R 编号作为权威需求身份；[需求追踪矩阵](requirements-matrix.md) 同步 113 条需求、Issue、PR、验收限制。现有 110 条标为已实现，3 条待实现：R78 [#50](https://github.com/medivhc/nexus-next/issues/50)、R107/R108 [#47](https://github.com/medivhc/nexus-next/issues/47)；R95–R99 的 M12.1（命令行与 MCP）已实现，R96 的网页与 Android 审批卡片（M12.2、M12.3）仍由 [#51](https://github.com/medivhc/nexus-next/issues/51) 跟踪。R74 的 Vault 已知缺陷由 [#27](https://github.com/medivhc/nexus-next/issues/27) 追踪。Android [#43](https://github.com/medivhc/nexus-next/issues/43) 仍待真机验收；PR [#46](https://github.com/medivhc/nexus-next/pull/46) 的 AOSP 模拟器回归已合入，真机与异网不因模拟器通过而算完成。
 
 ## 现状
 
@@ -79,7 +79,7 @@ M7.1 要先定下兼容规则：请求和回应带能力列表或可忽略的扩
 
 | 编号 | 交付 |
 | --- | --- |
-| M12.1 | 审批状态机、协议次版本 +1（合入时取 main 当前值 +1）、目标设备挂起与审计、`nexus approval` 命令、`nexus mcp` 的 `reason` 和结构化错误（R95–R99，`docs/feature-points/M12.1.md`） |
+| M12.1 ✅ | 审批状态机、协议 19.7、目标设备挂起与审计、`nexus approval` 命令、`nexus mcp` 的 `reason` 和结构化错误（R95–R99，`docs/feature-points/M12.1.md`，`crates/nexus-cli/tests/approval.rs`） |
 | M12.2 | 网页节点上的审批卡片和倒计时（R96） |
 | M12.3 | Android 上的通知和一键放行、拒绝（R96） |
 

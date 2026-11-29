@@ -290,6 +290,9 @@ pub enum Cmd {
         /// 结束后输出一份 JSON，包含完整的输出、退出码和是否超时、是否截断
         #[arg(long)]
         json: bool,
+        /// 这次执行的理由（最长 256 字符）：需要本人即时批准时显示在审批单上
+        #[arg(long, value_name = "理由")]
+        reason: Option<String>,
         /// 要执行的程序及其参数
         #[arg(last = true, required = true, value_name = "命令")]
         command: Vec<String>,
@@ -317,6 +320,14 @@ pub enum Cmd {
     Agent {
         #[command(subcommand)]
         cmd: AgentCmd,
+    },
+    /// 随需审批：查看和裁决 agent 等待本人批准的请求
+    ///
+    /// agent 的请求命中 --ask 授权时，目标设备生成一张审批单并挂起请求，
+    /// 管理设备和被打开审批资格的设备可以查看、放行或拒绝；超时无人裁决按拒绝处理。
+    Approval {
+        #[command(subcommand)]
+        cmd: ApprovalCmd,
     },
     /// 查看本机的审计记录：经过本机的每次访问，包括被拒绝的
     Audit {
@@ -473,6 +484,66 @@ pub enum DeviceCmd {
     /// 把一台设备移出名册，它将无法再访问其他设备
     Revoke {
         name: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 在本机打开或关闭另一台设备裁决本机审批单的资格（管理设备默认就有）
+    SetApprover {
+        /// 设备的名字或标识
+        device: String,
+        /// on 或 off
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ApprovalCmd {
+    /// 列出等待裁决的审批单；不给 --node 时问遍所有在线设备
+    Ls {
+        #[arg(long, value_name = "设备")]
+        node: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 放行一张审批单；给 --ttl 时在有效期内同一 agent 对同一能力和资源的请求直接放行
+    Approve {
+        id: String,
+        #[arg(long, value_name = "设备")]
+        node: Option<String>,
+        /// 限时放行的有效期，例如 10m、1h
+        #[arg(long, value_name = "时长")]
+        ttl: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 拒绝一张审批单
+    Deny {
+        id: String,
+        #[arg(long, value_name = "设备")]
+        node: Option<String>,
+        /// 给 agent 的说明（最长 256 字符）
+        #[arg(long, value_name = "说明", default_value = "")]
+        note: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 清除一台设备（默认本机）内存里的限时放行
+    RevokeGrant {
+        #[arg(long, value_name = "设备")]
+        node: Option<String>,
+        /// 只清除这个 agent 的（名字或标识）；不给时清除全部
+        #[arg(value_name = "AGENT")]
+        who: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 查看或设置本机的审批超时（默认 45s，范围 1s 到 10m）
+    Timeout {
+        /// 新的超时，例如 30s、2m
+        value: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -949,8 +1020,11 @@ pub enum AgentCmd {
         #[arg(long)]
         label: String,
         /// 授权条目，格式 能力@资源，例如 term.exec@home；可重复
-        #[arg(long = "grant", value_name = "能力@资源", required = true)]
+        #[arg(long = "grant", value_name = "能力@资源", required_unless_present = "asks")]
         grants: Vec<String>,
+        /// 需本人即时批准的授权条目（M12.1），格式同 --grant；命中时生成审批单等待裁决，可重复
+        #[arg(long = "ask", value_name = "能力@资源")]
+        asks: Vec<String>,
         /// 有效期，例如 30m、4h、7d
         #[arg(long, value_name = "时长")]
         ttl: String,
@@ -1058,6 +1132,13 @@ pub fn fail<K: Sink>(sink: &mut K, code: i32, kind: &str, message: &str) -> i32 
 
 #[doc(hidden)]
 pub fn fail_wire<K: Sink>(sink: &mut K, e: &nexus_wire::WireError) -> i32 {
+    if e.code == ErrorCode::ApprovalDenied {
+        // 拒绝说明原样交给 agent（R98）：错误信息里只有说明本身。
+        let message = if e.message.is_empty() { "被本人拒绝".to_string() } else { format!("被本人拒绝：{}", e.message) };
+        let line = json!({ "error": "denied_by_user", "message": message, "note": e.message });
+        sink.err(format!("{line}\n").as_bytes());
+        return EXIT_DENIED;
+    }
     let (code, kind) = exit_for(e.code);
     fail(sink, code, kind, &e.message)
 }
@@ -1067,6 +1148,8 @@ fn exit_for(code: ErrorCode) -> (i32, &'static str) {
     match code {
         ErrorCode::UnknownNode => (EXIT_UNKNOWN_NODE, "unknown_node"),
         ErrorCode::Denied => (EXIT_DENIED, "denied"),
+        ErrorCode::ApprovalDenied => (EXIT_DENIED, "denied_by_user"),
+        ErrorCode::ApprovalTimeout => (EXIT_DENIED, "approval_timeout"),
         ErrorCode::InvalidState => (EXIT_INVALID_STATE, "invalid_state"),
         ErrorCode::InvalidInput => (EXIT_INVALID_INPUT, "invalid_input"),
         ErrorCode::Unreachable => (EXIT_UNREACHABLE, "unreachable"),
@@ -1112,7 +1195,7 @@ pub async fn call<C: Ctl>(ctl: &C, req: CtlRequest) -> io::Result<CtlResponse> {
 pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &C, stdin: &mut R, sink: &mut K) -> i32 {
     let (req, json) = match cmd {
         Cmd::Daemon { .. } => return fail(sink, EXIT_USAGE, "usage", "daemon 不是客户端命令"),
-        Cmd::Exec { node, timeout, max_output, cwd, env, json, command } => {
+        Cmd::Exec { node, timeout, max_output, cwd, env, json, reason, command } => {
             let mut pairs = Vec::new();
             for kv in env {
                 match kv.split_once('=') {
@@ -1131,7 +1214,11 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 timeout_ms: timeout.map(|t| (t * 1000.0).ceil() as u64),
                 max_output: *max_output,
             };
-            return exec(ctl, CtlRequest::Exec { node: node.clone(), spec }, *json, stdin, sink).await;
+            let req = match reason {
+                Some(reason) => CtlRequest::ExecWithReason { node: node.clone(), spec, reason: reason.clone() },
+                None => CtlRequest::Exec { node: node.clone(), spec },
+            };
+            return exec(ctl, req, *json, stdin, sink).await;
         }
         Cmd::Status { node: None, json } => (CtlRequest::Status, *json),
         Cmd::Doctor { json } => return doctor::run(ctl, *json, sink).await,
@@ -1365,11 +1452,48 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         Cmd::SshConfig | Cmd::SshProxy { .. } | Cmd::SessionHold { .. } | Cmd::ProtocolVersion | Cmd::Web { cmd: WebCmd::Serve { .. } } => {
             return fail(sink, EXIT_USAGE, "usage", "这条命令只能由 nexus 程序直接运行")
         }
-        Cmd::Agent { cmd: AgentCmd::Issue { label, grants, ttl, json, .. } } => {
+        Cmd::Agent { cmd: AgentCmd::Issue { label, grants, asks, ttl, json, .. } } => {
             let Some(ttl_ms) = parse_ttl(ttl) else {
                 return fail(sink, EXIT_USAGE, "usage", &format!("--ttl 的格式应为 数字加单位（s、m、h、d），例如 4h：{ttl}"));
             };
-            (CtlRequest::AgentIssue { label: label.clone(), grants: grants.clone(), ttl_ms }, *json)
+            // ask 授权写作 ask.<能力>@资源（M12.1）：证书格式不变，旧版本按不匹配拒绝。
+            let mut all = grants.clone();
+            all.extend(asks.iter().map(|a| match a.strip_prefix(nexus_core_proto::authz::ASK_PREFIX) {
+                Some(_) => a.clone(),
+                None => format!("{}{a}", nexus_core_proto::authz::ASK_PREFIX),
+            }));
+            (CtlRequest::AgentIssue { label: label.clone(), grants: all, ttl_ms }, *json)
+        }
+        Cmd::Approval { cmd: ApprovalCmd::Ls { node, json } } => (CtlRequest::ApprovalList { node: node.clone() }, *json),
+        Cmd::Approval { cmd: ApprovalCmd::Approve { id, node, ttl, json } } => {
+            let decision = match ttl {
+                None => nexus_core_proto::approval::Decision::Once,
+                Some(t) => match parse_ttl(t) {
+                    Some(ttl_ms) => nexus_core_proto::approval::Decision::Ttl { ttl_ms },
+                    None => return fail(sink, EXIT_USAGE, "usage", &format!("--ttl 的格式应为 数字加单位（s、m、h、d），例如 10m：{t}")),
+                },
+            };
+            (CtlRequest::ApprovalDecide { node: node.clone(), id: id.clone(), decision }, *json)
+        }
+        Cmd::Approval { cmd: ApprovalCmd::Deny { id, node, note, json } } => {
+            let decision = nexus_core_proto::approval::Decision::Deny { note: note.clone() };
+            (CtlRequest::ApprovalDecide { node: node.clone(), id: id.clone(), decision }, *json)
+        }
+        Cmd::Approval { cmd: ApprovalCmd::RevokeGrant { node, who, json } } => {
+            (CtlRequest::ApprovalRevokeGrants { node: node.clone(), agent: who.clone() }, *json)
+        }
+        Cmd::Approval { cmd: ApprovalCmd::Timeout { value, json } } => {
+            let ms = match value {
+                None => None,
+                Some(v) => match parse_ttl(v) {
+                    Some(ms) => Some(ms),
+                    None => return fail(sink, EXIT_USAGE, "usage", &format!("超时的格式应为 数字加单位（s、m），例如 45s：{v}")),
+                },
+            };
+            (CtlRequest::ApprovalTimeout { ms }, *json)
+        }
+        Cmd::Device { cmd: DeviceCmd::SetApprover { device, state, json } } => {
+            (CtlRequest::Approver { device: Some(device.clone()), on: state == "on" }, *json)
         }
         Cmd::Agent { cmd: AgentCmd::Revoke { who, json } } => (CtlRequest::AgentRevoke { agent: who.clone() }, *json),
         Cmd::Agent { cmd: AgentCmd::Ls { json } } => (CtlRequest::AgentList, *json),
@@ -1872,6 +1996,53 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 out
             }
         }
+        CtlResponse::Approvals { approvals, unreachable } => {
+            if json {
+                approvals_json(&approvals, &unreachable)
+            } else {
+                approvals_text(&approvals, &unreachable)
+            }
+        }
+        CtlResponse::ApprovalDecided { node, id, outcome } => {
+            if json {
+                let until = match &outcome {
+                    nexus_core_proto::approval::Resolution::ApprovedTtl { until } => Some(until.0),
+                    _ => None,
+                };
+                doc(json!({ "schema": JSON_SCHEMA, "node": node, "id": id, "outcome": outcome.kind(), "until_ms": until }))
+            } else {
+                match &outcome {
+                    nexus_core_proto::approval::Resolution::ApprovedOnce => format!("已放行 {node} 上的审批单 {id}（仅这一次）\n"),
+                    nexus_core_proto::approval::Resolution::ApprovedTtl { until } => {
+                        format!("已放行 {node} 上的审批单 {id}，限时放行到 {}\n", local_time(until.0))
+                    }
+                    _ => format!("已拒绝 {node} 上的审批单 {id}\n"),
+                }
+            }
+        }
+        CtlResponse::ApprovalGrantsRevoked { node, count } => {
+            if json {
+                doc(json!({ "schema": JSON_SCHEMA, "node": node, "revoked": count }))
+            } else {
+                format!("已清除 {node} 上的 {count} 条限时放行\n")
+            }
+        }
+        CtlResponse::ApprovalTimeout { ms } => {
+            if json {
+                doc(json!({ "schema": JSON_SCHEMA, "timeout_ms": ms }))
+            } else {
+                format!("本机的审批超时：{} 秒（超时无人裁决按拒绝处理）\n", ms / 1000)
+            }
+        }
+        CtlResponse::Approvers(names) => {
+            if json {
+                doc(json!({ "schema": JSON_SCHEMA, "approvers": names }))
+            } else if names.is_empty() {
+                "本机的审批设备：只有管理设备\n".to_string()
+            } else {
+                format!("本机的审批设备：管理设备，以及 {}\n", names.join("、"))
+            }
+        }
         CtlResponse::Exit { enabled } => {
             if json {
                 doc(json!({ "schema": JSON_SCHEMA, "exit": enabled }))
@@ -2277,6 +2448,11 @@ fn deny_kind(r: &nexus_core_proto::authz::DenyReason) -> &'static str {
         SessionTooLong => "session_too_long",
         WrongBrowser => "wrong_browser",
         WebKeyRevoked => "web_key_revoked",
+        ApprovalTimeout => "approval_timeout",
+        DeniedByUser => "denied_by_user",
+        ApprovalCancelled => "approval_cancelled",
+        ApprovalForbidden => "approval_forbidden",
+        NotApprover => "not_approver",
     }
 }
 
@@ -2294,6 +2470,8 @@ fn audit_json(records: &[AuditRecord]) -> String {
             let (outcome, reason) = match &e.outcome {
                 Outcome::Allow => ("allow", None),
                 Outcome::Deny(r) => ("deny", Some(deny_kind(r))),
+                Outcome::Ask => ("ask", None),
+                Outcome::Approved => ("approved", None),
             };
             json!({
                 "at_ms": e.at.0,
@@ -2335,6 +2513,8 @@ fn audit_text(records: &[AuditRecord]) -> String {
             let outcome = match &e.outcome {
                 Outcome::Allow => "允许".to_string(),
                 Outcome::Deny(reason) => format!("拒绝：{}", deny_kind(reason)),
+                Outcome::Ask => "等待本人批准".to_string(),
+                Outcome::Approved => "经本人批准放行".to_string(),
             };
             format!("{}  {}  {} {}  {}\n", local_time(e.at.0), who, e.capability, e.resource, outcome)
         })
@@ -2573,6 +2753,7 @@ fn mcp_tools() -> Value {
                     "cwd": { "type": "string", "description": "工作目录（默认是远端用户的主目录）" },
                     "env": { "type": "array", "items": { "type": "string" }, "description": "追加的环境变量，每项格式 名字=值" },
                     "timeout_s": { "type": "number", "description": "超过这么多秒就终止命令（默认 300）" },
+                    "reason": { "type": "string", "maxLength": 256, "description": "为什么要执行（可选，最长 256 字符）：需要本人即时批准时显示在审批单上" },
                 },
                 "required": ["node", "command"],
             },
@@ -2786,9 +2967,15 @@ fn mcp_b64_decode(input: &str) -> Result<Vec<u8>, &'static str> {
 
 fn mcp_parse_err(sink: &Captured, code: i32) -> (Value, bool) {
     let err = String::from_utf8_lossy(&sink.stderr);
-    let v = err.lines().last().and_then(|l| serde_json::from_str(l).ok()).unwrap_or_else(|| {
+    let mut v: Value = err.lines().last().and_then(|l| serde_json::from_str(l).ok()).unwrap_or_else(|| {
         json!({ "error": "internal", "message": err.trim(), "exit_code": code })
     });
+    // 结构化的错误种类（R98）：denied（没有授权）、denied_by_user（被本人拒绝，带 note）、approval_timeout。
+    if let Some(obj) = v.as_object_mut() {
+        if let Some(kind) = obj.get("error").cloned() {
+            obj.entry("code").or_insert(kind);
+        }
+    }
     (v, true)
 }
 
@@ -2835,6 +3022,7 @@ async fn mcp_call<C: Ctl>(ctl: &C, name: &str, args: &Value) -> (Value, bool) {
                     cwd: text("cwd"),
                     env,
                     json: true,
+                    reason: text("reason"),
                     command,
                 },
                 _ => return (json!({ "error": "usage", "message": "需要 node 和非空的 command 数组" }), true),
@@ -3428,6 +3616,53 @@ pub fn base64(bytes: &[u8]) -> String {
     out
 }
 
+
+fn approvals_json(list: &[nexus_wire::ApprovalInfo], unreachable: &[String]) -> String {
+    let approvals: Vec<Value> = list
+        .iter()
+        .map(|a| {
+            json!({
+                "id": a.id,
+                "node": a.node,
+                "agent": a.agent_label,
+                "agent_id": nexus_core_proto::NodeId(a.agent_id.0).to_string(),
+                "via": a.via,
+                "capability": a.capability,
+                "resource": a.resource,
+                "detail": a.detail,
+                "reason": a.reason,
+                "created_at_ms": a.created_at.0,
+                "deadline_ms": a.deadline.0,
+            })
+        })
+        .collect();
+    doc(json!({ "schema": JSON_SCHEMA, "approvals": approvals, "unreachable": unreachable }))
+}
+
+fn approvals_text(list: &[nexus_wire::ApprovalInfo], unreachable: &[String]) -> String {
+    let mut out = String::new();
+    if list.is_empty() {
+        out.push_str("没有等待裁决的审批单\n");
+    }
+    for a in list {
+        out.push_str(&format!(
+            "{}  {}  agent {}（经由 {}）  {} {}\n    操作：{}\n    理由：{}\n    截止：{}\n",
+            a.id,
+            a.node,
+            a.agent_label,
+            a.via,
+            a.capability,
+            a.resource,
+            a.detail,
+            a.reason.as_deref().unwrap_or("未说明原因"),
+            local_time(a.deadline.0),
+        ));
+    }
+    if !unreachable.is_empty() {
+        out.push_str(&format!("没能问到：{}\n", unreachable.join("、")));
+    }
+    out
+}
 
 fn doc(v: Value) -> String {
     format!("{v}\n")

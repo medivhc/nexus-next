@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 /// 规则见 docs/protocol.md。
 pub const WIRE_VERSION: u16 = 19;
 /// 次版本：同一主版本内只增加请求、回应和错误码，已有的编码不变（M7.1）。
-pub const WIRE_MINOR: u16 = 6;
+pub const WIRE_MINOR: u16 = 7;
 /// 单帧上限。超过即视为协议错误。
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -160,6 +160,34 @@ pub enum Request {
     /// 经对方出口转发公网 UDP 数据报（N1）：对方先检验出口开放、授权与非本机地址，
     /// 回应 `Response::Ok` 后使用与 `SvcDatagram` 相同的 2 字节大端长度前缀数据报帧。
     ExitDatagram { target: String },
+    /// 随需审批（M12.1，19.7）：列出这台设备上等待裁决的审批单。只有这台设备的审批设备能调用；
+    /// agent 凭据一律拒绝（R99）。回应 `Approvals`。
+    ApprovalList,
+    /// 随需审批：裁决一张审批单。回应 `ApprovalDecided`；已有结局时为 `InvalidState`（R96）。
+    ApprovalDecide { id: String, decision: nexus_core_proto::approval::Decision },
+    /// 随需审批：清除这台设备内存里的限时放行，某个 agent 的或全部（R97）。回应 `ApprovalGrantsRevoked`。
+    ApprovalRevokeGrants { agent: Option<nexus_core_proto::PublicKey> },
+    /// 带理由的执行（R98）：与 `Exec` 相同，理由显示在审批单上。旧版本不认识时调用方退回 `Exec`。
+    ExecWithReason { spec: ExecSpec, reason: String },
+}
+
+/// 一张审批单，给审批设备看（M12.1）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalInfo {
+    pub id: String,
+    /// 审批单所在的目标设备。
+    pub node: String,
+    pub agent_label: String,
+    pub agent_id: nexus_core_proto::PublicKey,
+    /// 承载请求的设备（agent 所在的设备）的名字。
+    pub via: String,
+    pub capability: String,
+    pub resource: String,
+    /// 具体操作：命令行、会话名、工作区等。
+    pub detail: String,
+    pub reason: Option<String>,
+    pub created_at: Timestamp,
+    pub deadline: Timestamp,
 }
 
 /// 临时分享的目标（M9.1）：全部为只读访问。
@@ -398,7 +426,11 @@ impl Request {
             | Request::SessionAttach { .. }
             | Request::SessionList
             | Request::SessionKill { .. }
-            | Request::SvcList => TrafficClass::Interactive,
+            | Request::SvcList
+            | Request::ApprovalList
+            | Request::ApprovalDecide { .. }
+            | Request::ApprovalRevokeGrants { .. } => TrafficClass::Interactive,
+            Request::ExecWithReason { .. } => TrafficClass::Normal,
         }
     }
 }
@@ -682,6 +714,12 @@ pub enum Response {
     ShareDriveEntries(Vec<ShareDriveEntry>),
     ShareDriveFile { size: u64, bytes: Vec<u8>, truncated: bool },
     VaultEntries(Vec<VaultCipherEntry>),
+    /// 随需审批（M12.1）：等待裁决的审批单。
+    Approvals(Vec<ApprovalInfo>),
+    /// 随需审批：裁决生效后的结局。
+    ApprovalDecided { id: String, outcome: nexus_core_proto::approval::Resolution },
+    /// 随需审批：清除了多少条限时放行。
+    ApprovalGrantsRevoked { count: u32 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -701,6 +739,10 @@ pub enum ErrorCode {
     SpawnFailed,
     /// 要操作的对象不存在，例如没有这个名字的会话。
     NotFound,
+    /// 审批人拒绝了这次请求（M12.1，R98）。`message` 就是拒绝时写的说明（可以为空），由调用方组织成给人看的文字。
+    ApprovalDenied,
+    /// 审批超时，按拒绝处理（M12.1，R95）。
+    ApprovalTimeout,
     /// 对方给的错误码本机不认识（对方版本较新，M7.1）。永远是最后一个：新的错误码加在它前面，它从不发出去。
     #[serde(other)]
     Unknown,
@@ -864,6 +906,18 @@ pub enum CtlRequest {
     Attach { node: String, session: String, size: Size, create: bool },
     SessionList { node: String },
     SessionKill { node: String, session: String },
+    /// 随需审批（M12.1）：列出审批单；`node` 为空时问遍所有在线设备。
+    ApprovalList { node: Option<String> },
+    /// 裁决一张审批单；`node` 为空时依次问各设备，直到找到这张单子。
+    ApprovalDecide { node: Option<String>, id: String, decision: nexus_core_proto::approval::Decision },
+    /// 清除某台设备（默认本机）上的限时放行：某个 agent 的（名字或标识）或全部。
+    ApprovalRevokeGrants { node: Option<String>, agent: Option<String> },
+    /// 查看（`None`）或设置本机的审批超时。
+    ApprovalTimeout { ms: Option<u64> },
+    /// 在本机打开或关闭另一台设备的审批资格；`device` 为空时只列出。
+    Approver { device: Option<String>, on: bool },
+    /// 带理由执行（R98）：同 `Exec`。
+    ExecWithReason { node: String, spec: ExecSpec, reason: String },
 }
 
 /// 最近一次升级（M7.3）。
@@ -931,6 +985,13 @@ pub enum CtlResponse {
     Drive(DriveResponse),
     Ok,
     Error(WireError),
+    /// 随需审批（M12.1）：审批单，以及没能问到的设备名。
+    Approvals { approvals: Vec<ApprovalInfo>, unreachable: Vec<String> },
+    ApprovalDecided { node: String, id: String, outcome: nexus_core_proto::approval::Resolution },
+    ApprovalGrantsRevoked { node: String, count: u32 },
+    ApprovalTimeout { ms: u64 },
+    /// 本机的审批设备：管理设备之外，显式打开的设备名。
+    Approvers(Vec<String>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

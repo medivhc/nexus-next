@@ -527,6 +527,36 @@ agent 一侧设置同样的 `NEXUS_AGENT_SOCKET` 和 `NEXUS_AGENT`。这个入�
 
 **审计**：`nexus audit` 列出经过本机的每次访问：时间、主体（设备、agent 或通行密钥的名字）、能力、资源和结果。
 
+### 随需审批（M12.1）
+
+把高危能力签成 `--ask`（需本人即时批准），agent 平时没有常驻权限，用到时由你当场放行：
+
+```sh
+nexus agent issue --label claude-code --grant 'drive.read@home/drive/work' --ask term.exec@home --ttl 4h
+```
+
+agent 的请求命中 `--ask` 时，目标设备（这里是 `home`）生成一张审批单并挂起这次请求。审批单上有 agent、经由的设备、
+能力、具体操作（例如完整的命令行）和 agent 给的理由（`nexus exec --reason "…"`，MCP 的 `nexus_exec` 的 `reason` 参数，最长 256 字符）。
+
+```sh
+nexus approval ls                         # 问遍在线设备；--node home 只问一台
+nexus approval approve <编号>             # 只放行这一次
+nexus approval approve <编号> --ttl 15m   # 放行，并在 15 分钟内对同一 agent、同一能力和资源直接放行
+nexus approval deny <编号> --note "先跑单测"
+nexus approval revoke-grant [agent] --node home   # 清除 home 内存里的限时放行
+nexus approval timeout 30s                # 在目标设备上设置审批超时（默认 45s，1s 到 10m）
+nexus device set-approver phone on        # 在目标设备上让 phone 也能裁决它的审批单
+```
+
+- 谁能裁决：目标设备本机、管理设备，以及在目标设备上用 `set-approver` 打开的设备。agent 凭据无论有什么授权都不能使用审批接口（105，记入审计）。
+- 第一个有效裁决生效，之后对同一张单子的裁决是状态冲突（106）。
+- 超时没人裁决按拒绝处理：agent 得到 105 和 `approval_timeout`；被拒绝是 105 和 `denied_by_user`（带 `note`）；没有授权仍是 `denied`。
+  `nexus mcp` 的结构化结果里同样有 `code` 区分这三种。
+- 审批单的生成（`ask`）、放行（`approved`）、拒绝和超时都记入目标设备的 `nexus audit`。
+- 审批单和限时放行只在目标设备的内存里，重启即失效；撤销 agent 后限时放行立即失效。
+- 等待审批的入口：节点间的请求（`exec`、终端会话、服务、出口、工作区同步等），以及 agent 在目标设备本机上的 `exec`、终端会话和服务。
+  本机的工作区读写和 Vault 读取暂不支持等待，命中 `--ask` 时直接拒绝并说明。网页和 Android 上的审批卡片在 M12.2、M12.3。
+
 ## 8. 发布和使用服务
 
 在服务所在的设备上发布（服务可以只监听本机）：
@@ -984,8 +1014,8 @@ nexus doctor --json
 | 102 | 用法错误 |
 | 103 | 不认识这台设备 |
 | 104 | 内部错误 |
-| 105 | 没有授权 |
-| 106 | 当前状态不允许（例如没有分叉时 merge、同步时分叉） |
+| 105 | 没有授权；需本人批准时被拒绝（`denied_by_user`）或审批超时（`approval_timeout`） |
+| 106 | 当前状态不允许（例如没有分叉时 merge、同步时分叉、审批单已经有结局） |
 | 107 | 输入不合法 |
 | 108 | 连不上目标设备或服务 |
 | 109 | 不存在（工作区、文件、服务、预读清单、接口、短加入码、分享、Vault 条目） |

@@ -11,6 +11,7 @@
 use nexus_core_proto::authz::{
     Action, AgentCert, Assertion, Grant, Principal, PrincipalRef, SignedWebSession, WebSession,
 };
+use nexus_core_proto::approval::{Decision, Resolution};
 use nexus_core_proto::crypto::SecretKey;
 use nexus_core_proto::path::{Capability, CapabilityPattern, ResourcePath, ResourcePattern};
 use nexus_core_proto::roster::{Device, DeviceRole, Roster, SignedRoster};
@@ -152,6 +153,20 @@ fn request_samples() -> Vec<(&'static str, Request)> {
         },
         Request::SvcDatagram { name: "dns".into() },
         Request::ExitDatagram { target: "203.0.113.7:3478".into() },
+        Request::ApprovalList,
+        Request::ApprovalDecide { id: "0a1b2c3d".into(), decision: Decision::Ttl { ttl_ms: 600_000 } },
+        Request::ApprovalRevokeGrants { agent: Some(key(8).public()) },
+        Request::ExecWithReason {
+            spec: ExecSpec {
+                program: "echo".into(),
+                args: vec!["ok".into()],
+                cwd: None,
+                env: vec![],
+                timeout_ms: None,
+                max_output: 1 << 20,
+            },
+            reason: "检查版本".into(),
+        },
     ];
     all.into_iter()
         .map(|r| {
@@ -188,6 +203,10 @@ fn request_samples() -> Vec<(&'static str, Request)> {
                 Request::RootRotate { .. } => "request.root_rotate",
                 Request::SvcDatagram { .. } => "request.svc_datagram",
                 Request::ExitDatagram { .. } => "request.exit_datagram",
+                Request::ApprovalList => "request.approval_list",
+                Request::ApprovalDecide { .. } => "request.approval_decide",
+                Request::ApprovalRevokeGrants { .. } => "request.approval_revoke_grants",
+                Request::ExecWithReason { .. } => "request.exec_with_reason",
             };
             (name, r)
         })
@@ -240,6 +259,21 @@ fn response_samples() -> Vec<(&'static str, Response)> {
             devices: vec!["home".into()],
             sealed: vec![1, 2, 3],
         }]),
+        Response::Approvals(vec![ApprovalInfo {
+            id: "0a1b2c3d".into(),
+            node: "home".into(),
+            agent_label: "ci".into(),
+            agent_id: key(8).public(),
+            via: "laptop".into(),
+            capability: "term.exec".into(),
+            resource: "home".into(),
+            detail: "echo ok".into(),
+            reason: Some("检查版本".into()),
+            created_at: Timestamp(100),
+            deadline: Timestamp(45_100),
+        }]),
+        Response::ApprovalDecided { id: "0a1b2c3d".into(), outcome: Resolution::Denied { note: "先跑单测".into() } },
+        Response::ApprovalGrantsRevoked { count: 2 },
     ];
     all.into_iter()
         .map(|r| {
@@ -262,6 +296,9 @@ fn response_samples() -> Vec<(&'static str, Response)> {
                 Response::ShareDriveEntries(_) => "response.share_drive_entries",
                 Response::ShareDriveFile { .. } => "response.share_drive_file",
                 Response::VaultEntries(_) => "response.vault_entries",
+                Response::Approvals(_) => "response.approvals",
+                Response::ApprovalDecided { .. } => "response.approval_decided",
+                Response::ApprovalGrantsRevoked { .. } => "response.approval_grants_revoked",
             };
             (name, r)
         })
@@ -280,6 +317,8 @@ fn error_code_samples() -> Vec<(&'static str, ErrorCode)> {
         ErrorCode::InvalidInput,
         ErrorCode::SpawnFailed,
         ErrorCode::NotFound,
+        ErrorCode::ApprovalDenied,
+        ErrorCode::ApprovalTimeout,
     ];
     all.into_iter()
         .filter_map(|c| {
@@ -294,6 +333,8 @@ fn error_code_samples() -> Vec<(&'static str, ErrorCode)> {
                 ErrorCode::InvalidInput => "error.invalid_input",
                 ErrorCode::SpawnFailed => "error.spawn_failed",
                 ErrorCode::NotFound => "error.not_found",
+                ErrorCode::ApprovalDenied => "error.approval_denied",
+                ErrorCode::ApprovalTimeout => "error.approval_timeout",
                 // 只在解码时出现，从不发出去。
                 ErrorCode::Unknown => return None,
             };

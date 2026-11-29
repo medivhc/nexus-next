@@ -1,10 +1,10 @@
 # Nexus Next 需求追踪矩阵
 
-> **需求定义和实现状态唯一来源：[FEATURES.md](../FEATURES.md)**。本页是截至 2026-11-29 的关联快照，基于 [main@`0f6fae1`](https://github.com/medivhc/nexus-next/commit/0f6fae1b35f66f5e67cf2abb14dbe2f5b9b39853)。Issue 与 PR 后续有变动时应同步更新本表。**“已实现”不等于所有平台的真实设备验收通过。**
+> **需求定义和实现状态唯一来源：[FEATURES.md](../FEATURES.md)**。本页是截至 2026-11-29 的关联快照，基于 [main@`f777abe`](https://github.com/medivhc/nexus-next/commit/f777abe) 加上 M12.1 PR。Issue 与 PR 后续有变动时应同步更新本表。**“已实现”不等于所有平台的真实设备验收通过。**
 
-当前 **113 条需求：105 条已实现、8 条待实现**。待实现项：R78 ([#50](https://github.com/medivhc/nexus-next/issues/50))、R95–R99 ([#51](https://github.com/medivhc/nexus-next/issues/51))、R107–R108 ([#47](https://github.com/medivhc/nexus-next/issues/47))。跨平台/真机验收仍见 [#43](https://github.com/medivhc/nexus-next/issues/43)；Vault 已知缺陷见 [#27](https://github.com/medivhc/nexus-next/issues/27)。
+当前 **113 条需求：110 条已实现、3 条待实现**。待实现项：R78 ([#50](https://github.com/medivhc/nexus-next/issues/50))、R107–R108 ([#47](https://github.com/medivhc/nexus-next/issues/47))。R95–R99 的 M12.1（命令行、MCP）已实现；R96 的网页节点与 Android 审批卡片（M12.2、M12.3）仍由 [#51](https://github.com/medivhc/nexus-next/issues/51) 跟踪。跨平台/真机验收仍见 [#43](https://github.com/medivhc/nexus-next/issues/43)；Vault 已知缺陷见 [#27](https://github.com/medivhc/nexus-next/issues/27)。
 
-[PR #46](https://github.com/medivhc/nexus-next/pull/46) 报告在 Android 14 AOSP 模拟器完成双应用分流与切网 E2E，但 **PR 目前仍开放**；相关测试脚本未纳入 `main`。代码完成、PR 合并、测试执行、实机通过是四件不同的事；不能互相替代。
+[PR #46](https://github.com/medivhc/nexus-next/pull/46) 报告在 Android 14 AOSP 模拟器完成双应用分流与切网 E2E，已于 2026-11-29 合入 `main`（`tools/android_proxy_e2e.py`）；这是模拟器结果，真机仍待验。代码完成、PR 合并、测试执行、实机通过是四件不同的事；不能互相替代。
 
 ## 完整 R 编号映射
 
@@ -57,11 +57,11 @@
 | R20 | 非交互认证 | 已实现 | — | — | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
 | R21 | 只凭帮助信息可用 | 已实现 | — | — | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
 | R76 | 完整能力 MCP 服务 | 已实现 | — | [#14](https://github.com/medivhc/nexus-next/pull/14) | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
-| R95 | `ask` 授权与审批单 | 待实现 | [#51](https://github.com/medivhc/nexus-next/issues/51) | [#35](https://github.com/medivhc/nexus-next/pull/35) | PR #35 仅合并 PRD 与规格，功能仍未实现 |
-| R96 | 在任一审批设备上裁决 | 待实现 | [#51](https://github.com/medivhc/nexus-next/issues/51) | [#35](https://github.com/medivhc/nexus-next/pull/35) | PR #35 仅合并 PRD 与规格，功能仍未实现 |
-| R97 | 限时放行与撤销联动 | 待实现 | [#51](https://github.com/medivhc/nexus-next/issues/51) | [#35](https://github.com/medivhc/nexus-next/pull/35) | PR #35 仅合并 PRD 与规格，功能仍未实现 |
-| R98 | MCP 传递理由与区分拒绝原因 | 待实现 | [#51](https://github.com/medivhc/nexus-next/issues/51) | [#35](https://github.com/medivhc/nexus-next/pull/35) | PR #35 仅合并 PRD 与规格，功能仍未实现 |
-| R99 | 审批的安全边界 | 待实现 | [#51](https://github.com/medivhc/nexus-next/issues/51) | [#35](https://github.com/medivhc/nexus-next/pull/35) | PR #35 仅合并 PRD 与规格，功能仍未实现 |
+| R95 | `ask` 授权与审批单 | 已实现 | [#51](https://github.com/medivhc/nexus-next/issues/51) | [#35](https://github.com/medivhc/nexus-next/pull/35)（规格）、M12.1 PR | `approval.rs` 单元测试；`tests/approval.rs` PASS(sim)、PASS(real，本机多进程)；非真机 |
+| R96 | 在任一审批设备上裁决 | 已实现（命令行） | [#51](https://github.com/medivhc/nexus-next/issues/51) | [#35](https://github.com/medivhc/nexus-next/pull/35)（规格）、M12.1 PR | 命令行 PASS(sim)、PASS(real)；网页 M12.2、Android M12.3 审批卡片 NOT_RUN（未实现） |
+| R97 | 限时放行与撤销联动 | 已实现 | [#51](https://github.com/medivhc/nexus-next/issues/51) | [#35](https://github.com/medivhc/nexus-next/pull/35)（规格）、M12.1 PR | PASS(sim)、PASS(real)；限时放行只在内存里，重启即失效 |
+| R98 | MCP 传递理由与区分拒绝原因 | 已实现 | [#51](https://github.com/medivhc/nexus-next/issues/51) | [#35](https://github.com/medivhc/nexus-next/pull/35)（规格）、M12.1 PR | 理由目前只有 `exec`/`nexus_exec` 能传；PASS(sim)、PASS(real) |
+| R99 | 审批的安全边界 | 已实现 | [#51](https://github.com/medivhc/nexus-next/issues/51) | [#35](https://github.com/medivhc/nexus-next/pull/35)（规格）、M12.1 PR | agent 调用审批接口 105 并审计；超时从不放行；PASS(sim)、PASS(real) |
 | R28 | 浏览器临时加入 | 已实现 | — | — | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
 | R29 | 登记通行密钥 | 已实现 | — | — | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
 | R30 | 网页终端 | 已实现 | — | — | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
@@ -77,7 +77,7 @@
 | R40 | 本机统一入口 | 已实现 | — | — | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
 | R41 | 路由规则 | 已实现 | — | — | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
 | R42 | 出口 | 已实现 | — | — | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
-| R111 | 经上游 SOCKS5 转发 UDP | 已实现 | [#43](https://github.com/medivhc/nexus-next/issues/43) | [#45](https://github.com/medivhc/nexus-next/pull/45)、[#46](https://github.com/medivhc/nexus-next/pull/46)（未合入） | SOCKS5 UDP 代码已合入；AOSP 端到端回归测试 PR #46 尚未合入 |
+| R111 | 经上游 SOCKS5 转发 UDP | 已实现 | [#43](https://github.com/medivhc/nexus-next/issues/43) | [#45](https://github.com/medivhc/nexus-next/pull/45)、[#46](https://github.com/medivhc/nexus-next/pull/46) | SOCKS5 UDP 代码已合入；AOSP 端到端回归（PR #46）已合入；真机待验 |
 | R43 | 完整节点 | 已实现 | — | — | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
 | R44 | 流量调度 | 已实现 | — | — | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
 | R45 | nexus run | 已实现 | — | — | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
@@ -87,7 +87,7 @@
 | R100 | 精确域名规则与规则审计 | 已实现 | — | [#38](https://github.com/medivhc/nexus-next/pull/38) | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
 | R101 | 导入 Clash / Mihomo 规则与回滚 | 已实现 | — | [#38](https://github.com/medivhc/nexus-next/pull/38) | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
 | R102 | 经出口转发公网 UDP | 已实现 | — | [#38](https://github.com/medivhc/nexus-next/pull/38) | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
-| R103 | Android 按应用绕过 | 已实现 | [#43](https://github.com/medivhc/nexus-next/issues/43) | [#38](https://github.com/medivhc/nexus-next/pull/38)、[#46](https://github.com/medivhc/nexus-next/pull/46)（未合入） | redroid 已有脚本；双独立 UID AOSP 回归 PR #46 尚未合入 |
+| R103 | Android 按应用绕过 | 已实现 | [#43](https://github.com/medivhc/nexus-next/issues/43) | [#38](https://github.com/medivhc/nexus-next/pull/38)、[#46](https://github.com/medivhc/nexus-next/pull/46) | redroid 已有脚本；双独立 UID AOSP 回归（PR #46）已合入；真机待验 |
 | R105 | DNS 改写与过滤 | 已实现 | — | [#42](https://github.com/medivhc/nexus-next/pull/42) | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
 | R106 | 脱敏的连接记录 | 已实现 | — | [#42](https://github.com/medivhc/nexus-next/pull/42) | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
 | R107 | 出口的地域与固定约束 | 待实现 | [#47](https://github.com/medivhc/nexus-next/issues/47) | [#42](https://github.com/medivhc/nexus-next/pull/42) | 仅纯逻辑算法；真实运行时未接入，PR #42 的合入不等于需求完成 |
@@ -115,7 +115,7 @@
 | R87 | Android 的多条网络 | 已实现 | [#43](https://github.com/medivhc/nexus-next/issues/43) | [#33](https://github.com/medivhc/nexus-next/pull/33) | 虚拟多路径已测；真实 Wi-Fi/蜂窝未验 |
 | R88 | Android 的计费网络识别 | 已实现 | [#43](https://github.com/medivhc/nexus-next/issues/43) | [#33](https://github.com/medivhc/nexus-next/pull/33) | 虚拟多路径已测；真实 Wi-Fi/蜂窝未验 |
 | R104 | Android 电源模式与一键停止 | 已实现 | [#43](https://github.com/medivhc/nexus-next/issues/43) | [#38](https://github.com/medivhc/nexus-next/pull/38) | 电源模式有测试，真实 8h 功耗 A/B 尚未验证 |
-| R112 | Android 按应用选择出口 | 已实现 | [#43](https://github.com/medivhc/nexus-next/issues/43)、[#47](https://github.com/medivhc/nexus-next/issues/47) | [#45](https://github.com/medivhc/nexus-next/pull/45)、[#46](https://github.com/medivhc/nexus-next/pull/46)（未合入） | 代码已合入；PR #46 报告 AOSP 双 App 通过但未合入；真机、AAAA 语义仍待验 |
+| R112 | Android 按应用选择出口 | 已实现 | [#43](https://github.com/medivhc/nexus-next/issues/43)、[#47](https://github.com/medivhc/nexus-next/issues/47) | [#45](https://github.com/medivhc/nexus-next/pull/45)、[#46](https://github.com/medivhc/nexus-next/pull/46) | 代码已合入；PR #46 的 AOSP 双 App 回归已合入；真机、AAAA 语义仍待验 |
 | R81 | macOS 版本 | 已实现 | — | [#31](https://github.com/medivhc/nexus-next/pull/31) | GitHub 平台 runner 验证，不等于真实用户设备验收 |
 | R82 | Windows 版本 | 已实现 | — | [#31](https://github.com/medivhc/nexus-next/pull/31) | GitHub 平台 runner 验证，不等于真实用户设备验收 |
 | R83 | Windows 的虚拟网卡 | 已实现 | — | [#31](https://github.com/medivhc/nexus-next/pull/31) | GitHub 平台 runner 验证，不等于真实用户设备验收 |
