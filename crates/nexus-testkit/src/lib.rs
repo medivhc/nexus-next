@@ -99,6 +99,35 @@ impl World {
         }
     }
 
+    /// 仿真里同一地址端口在各节点上开不同的服务（R108：从回应看出实际走的是哪条路径）。只在仿真里可用。
+    pub fn serve_public_each(&self, each: &[(&str, Service)]) -> (String, u16) {
+        let Inner::Sim { services, next_port, .. } = &self.inner else { panic!("serve_public_each 只在仿真里可用") };
+        let port = next_port.get();
+        next_port.set(port + 1);
+        let ip = std::net::IpAddr::from([198, 51, 100, 7]);
+        for (node, service) in each {
+            services.get(*node).unwrap_or_else(|| panic!("没有节点 {node}")).add_public((ip, port).into(), service.clone());
+        }
+        (ip.to_string(), port)
+    }
+
+    /// 仿真里让 `node` 直连这个地址变慢（建立连接前多等 `delay`）；`None` 恢复（R108）。
+    /// 真实后端里没法在一台机器上可靠注入延迟，调用会 panic：用例应当只在仿真里调用。
+    pub fn slow_connect(&self, node: &str, ip: &str, port: u16, delay: Option<Duration>) {
+        match &self.inner {
+            Inner::Sim { services, .. } => {
+                let addr = std::net::SocketAddr::new(ip.parse().expect("地址"), port);
+                services.get(node).unwrap_or_else(|| panic!("没有节点 {node}")).set_connect_delay(addr, delay);
+            }
+            Inner::Real(_) => panic!("slow_connect 只在仿真里可用"),
+        }
+    }
+
+    /// 是不是真实后端（多进程、真实网络）。
+    pub fn is_real(&self) -> bool {
+        matches!(self.inner, Inner::Real(_))
+    }
+
     /// 节点的本机统一入口（SOCKS5 / HTTP 代理）。
     pub fn proxy(&self, node: &str) -> ProxyClient {
         match &self.inner {

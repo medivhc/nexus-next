@@ -926,6 +926,32 @@ pub enum CtlRequest {
     ExitPolicyRm { name: String },
     ExitPolicyList,
     ExitPolicyExplain { name: String },
+    /// 自适应选路（R108）：各目标的当前路径与样本统计。
+    RoutePaths,
+}
+
+/// 自适应选路里的一个目标（R108）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathTargetInfo {
+    pub target: String,
+    /// `direct` 或 `via:<设备>`。
+    pub current: Option<String>,
+    pub dwell_secs: u64,
+    pub reason: String,
+    pub switches: u32,
+    pub candidates: Vec<PathCandidateInfo>,
+}
+
+/// 一条候选路径的样本统计（R108）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathCandidateInfo {
+    pub path: String,
+    pub p95_rtt_ms: u32,
+    pub jitter_ms: u32,
+    /// 失败率，万分比。
+    pub loss_bps: u16,
+    pub samples: u32,
+    pub age_secs: u64,
 }
 
 /// 一台设备的出口资料（R107）。`source` 目前只有 `manual`（手工声明，未经实测）。
@@ -1043,6 +1069,7 @@ pub enum CtlResponse {
     ExitPolicies(Vec<ExitPolicyInfo>),
     /// 出口策略现在会怎么选（R107）。
     ExitPolicyExplained { name: String, decision: ExitDecision },
+    RoutePaths(Vec<PathTargetInfo>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

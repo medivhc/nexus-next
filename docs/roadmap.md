@@ -4,7 +4,7 @@
 
 ## 需求与开发验收追踪（2026-11-29）
 
-以 [FEATURES.md](../FEATURES.md) 的 R 编号作为权威需求身份；[需求追踪矩阵](requirements-matrix.md) 同步 113 条需求、Issue、PR、验收限制。现有 111 条标为已实现，2 条待实现：R78 [#50](https://github.com/medivhc/nexus-next/issues/50)、R108 [#47](https://github.com/medivhc/nexus-next/issues/47)；R95–R99（M12.1 命令行与 MCP、M12.2 网页审批卡片、M12.3 Android 审批通知）已实现，见 [#51](https://github.com/medivhc/nexus-next/issues/51)。Android [#43](https://github.com/medivhc/nexus-next/issues/43) 仍待真机验收；PR [#46](https://github.com/medivhc/nexus-next/pull/46) 的 AOSP 模拟器回归已合入，真机与异网不因模拟器通过而算完成。
+以 [FEATURES.md](../FEATURES.md) 的 R 编号作为权威需求身份；[需求追踪矩阵](requirements-matrix.md) 同步 113 条需求、Issue、PR、验收限制。现有 112 条标为已实现，1 条待实现：R78 [#50](https://github.com/medivhc/nexus-next/issues/50)；R95–R99（M12.1 命令行与 MCP、M12.2 网页审批卡片、M12.3 Android 审批通知）已实现，见 [#51](https://github.com/medivhc/nexus-next/issues/51)。Android [#43](https://github.com/medivhc/nexus-next/issues/43) 仍待真机验收；PR [#46](https://github.com/medivhc/nexus-next/pull/46) 的 AOSP 模拟器回归已合入，真机与异网不因模拟器通过而算完成。
 
 ## 现状
 
@@ -94,7 +94,7 @@ M7.1 要先定下兼容规则：请求和回应带能力列表或可忽略的扩
 | N1（完成） | 精确域名规则与规则审计（R100）、Clash / Mihomo 规则导入与回滚（R101）、经出口转发公网 UDP（R102，协议 19.6）、Android 按应用绕过（R103） |
 | N2（完成） | Android 电源模式，默认不保持蜂窝网络，一键停止（R104）；耗电对比待真机实测 |
 | N3（完成） | DNS 改写与过滤（R105）、脱敏连接记录（R106）（`docs/feature-points/N3.md`）；N3.1 出口的地域与固定约束接入运行时（R107，`docs/feature-points/N3.1.md`，`crates/nexus-cli/tests/exit_policy.rs`） |
-| N5 | 按实测自适应选路（R108）只有纯逻辑，待接入运行时（`docs/feature-points/N5.md`） |
+| N5 | 按实测自适应选路（R108）：N5 纯逻辑，N5.1 接入运行时（`docs/feature-points/N5.md`、`N5.1.md`） |
 | N6（完成） | 显式 HTTP 代理的调试改写（R109）、agent 只读的网络诊断与策略模拟（R110）（`docs/feature-points/N6.md`） |
 
 ## 建议的顺序

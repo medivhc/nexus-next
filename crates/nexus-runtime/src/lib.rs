@@ -35,6 +35,7 @@ use nexus_wire::{
 mod approval;
 mod datagrams;
 mod drive;
+mod adaptive;
 mod exit_policy;
 mod proxy_udp;
 mod share;
@@ -645,6 +646,8 @@ pub struct Node<T, S: System> {
     approvals: RefCell<approval::ApprovalState>,
     /// 出口资料与出口策略（R107）。
     exit_policy: RefCell<exit_policy::ExitPolicyState>,
+    /// 自适应选路的测量和当前选择（R108，只在内存里）。
+    paths: RefCell<adaptive::PathMonitor>,
 }
 
 impl<T: Transport, S: System> Node<T, S> {
@@ -682,6 +685,7 @@ impl<T: Transport, S: System> Node<T, S> {
         Ok(Self {
             approvals,
             exit_policy,
+            paths: RefCell::new(adaptive::PathMonitor::default()),
             routes: RefCell::new(routes),
             dns_rules: RefCell::new(dns_rules),
             http_rules: RefCell::new(http_rules),
@@ -1472,6 +1476,7 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::ExitPolicyRm { name } => self.ctl_exit_policy_rm(&name),
             CtlRequest::ExitPolicyList => Ok(self.ctl_exit_policy_list()),
             CtlRequest::ExitPolicyExplain { name } => self.ctl_exit_policy_explain(&name),
+            CtlRequest::RoutePaths => Ok(CtlResponse::RoutePaths(self.path_report())),
             CtlRequest::ExitSet { enabled } => {
                 self.exit_enabled.set(enabled);
                 save(&self.system, KEY_EXIT, &enabled).map_err(internal).map(|()| CtlResponse::Exit { enabled })
@@ -2838,6 +2843,16 @@ impl<T: Transport, S: System> Node<T, S> {
                         format!("{device} 就是本机：本机出去用 --direct"),
                     ));
                 }
+                Outbound::Adaptive(exits) if exits.is_empty() => {
+                    return Err(err(ErrorCode::InvalidInput, "--adaptive 至少要有一个 --via 设备"));
+                }
+                Outbound::Adaptive(exits) => {
+                    for device in exits {
+                        if self.resolve(device)?.node_id == self.me() {
+                            return Err(err(ErrorCode::InvalidInput, format!("{device} 就是本机：直连已经是候选之一")));
+                        }
+                    }
+                }
                 Outbound::Policy(name) if !self.exit_policy.borrow().has_policy(name) => {
                     return Err(err(ErrorCode::InvalidInput, format!("没有出口策略 {name}：先用 nexus exit policy set 建立")));
                 }
@@ -3249,24 +3264,28 @@ impl<T: Transport, S: System> Node<T, S> {
         };
         match outbound {
             Outbound::Reject => Err(ProxyFail::Rejected),
-            Outbound::Direct => {
-                let ips = match &target.host {
-                    Host::Ip(ip) => vec![*ip],
-                    Host::Name(name) => self.system.resolve(name).await.map_err(|e| ProxyFail::Unreachable(format!("解析不了 {name}：{e}")))?,
-                };
-                let mut last = format!("{target} 没有地址");
-                for ip in ips {
-                    match self.system.tcp_connect(std::net::SocketAddr::new(ip, target.port)).await {
-                        Ok(c) => return Ok(Upstream::Tcp(c)),
-                        Err(e) => last = format!("连不上 {target}：{e}"),
-                    }
-                }
-                Err(ProxyFail::Refused(last))
-            }
+            Outbound::Direct => self.open_direct(target).await,
             Outbound::Exit(device) => self.open_exit(&device, target).await,
+            Outbound::Adaptive(exits) => self.open_adaptive(&exits, target).await,
             Outbound::Socks5(upstream) => self.open_upstream(&upstream, target).await,
             Outbound::Policy(name) => self.via_exit_policy(&name, |device| async move { self.open_exit(&device, target).await }).await,
         }
+    }
+
+    /// 本机直连目标。
+    async fn open_direct(&self, target: &Target) -> Result<Upstream<S::Tcp, <T::Conn as Connection>::Stream>, ProxyFail> {
+        let ips = match &target.host {
+            Host::Ip(ip) => vec![*ip],
+            Host::Name(name) => self.system.resolve(name).await.map_err(|e| ProxyFail::Unreachable(format!("解析不了 {name}：{e}")))?,
+        };
+        let mut last = format!("{target} 没有地址");
+        for ip in ips {
+            match self.system.tcp_connect(std::net::SocketAddr::new(ip, target.port)).await {
+                Ok(c) => return Ok(Upstream::Tcp(c)),
+                Err(e) => last = format!("连不上 {target}：{e}"),
+            }
+        }
+        Err(ProxyFail::Refused(last))
     }
 
     /// 经网络里的一台设备出去：对方判定授权、审计，再连到目标。

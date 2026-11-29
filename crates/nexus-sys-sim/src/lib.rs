@@ -50,6 +50,8 @@ pub struct SimServices {
     public: Rc<RefCell<BTreeMap<std::net::SocketAddr, SimService>>>,
     hosts: Rc<RefCell<BTreeMap<String, Vec<std::net::IpAddr>>>>,
     udp_echo: Rc<RefCell<BTreeMap<std::net::SocketAddr, usize>>>,
+    /// 建立连接前多等的时间（R108 测试用：模拟一条慢的直连）。
+    connect_delay: Rc<RefCell<BTreeMap<std::net::SocketAddr, std::time::Duration>>>,
 }
 
 /// 仿真里的本机服务。
@@ -75,6 +77,14 @@ impl SimServices {
     /// 一个从「外面」连得到的服务：只有用这个地址才连得上，本机地址连不上。
     pub fn add_public(&self, addr: std::net::SocketAddr, service: SimService) {
         self.public.borrow_mut().insert(addr, service);
+    }
+
+    /// 从本机连这个地址时，建立连接前多等这么久；`None` 取消（R108 测试用）。
+    pub fn set_connect_delay(&self, addr: std::net::SocketAddr, delay: Option<std::time::Duration>) {
+        match delay {
+            Some(d) => self.connect_delay.borrow_mut().insert(addr, d),
+            None => self.connect_delay.borrow_mut().remove(&addr),
+        };
     }
 
     /// 注册仿真主机名解析记录（N1 测试用）。
@@ -118,6 +128,10 @@ impl System for SimSystem {
     type Tcp = SimTcp;
 
     async fn tcp_connect(&self, addr: std::net::SocketAddr) -> io::Result<SimTcp> {
+        let delay = self.services.connect_delay.borrow().get(&addr).copied();
+        if let Some(d) = delay {
+            tokio::time::sleep(d).await;
+        }
         let service = if addr.ip().is_loopback() {
             self.services.local.borrow().get(&addr.port()).cloned()
         } else {

@@ -2,7 +2,7 @@
 
 > **需求定义和实现状态唯一来源：[FEATURES.md](../FEATURES.md)**。本页是截至 2026-11-29 的关联快照，基于 [main@`f777abe`](https://github.com/medivhc/nexus-next/commit/f777abe) 加上 M12.1 PR。Issue 与 PR 后续有变动时应同步更新本表。**“已实现”不等于所有平台的真实设备验收通过。**
 
-当前 **113 条需求：111 条已实现、2 条待实现**。待实现项：R78 ([#50](https://github.com/medivhc/nexus-next/issues/50))、R108 ([#47](https://github.com/medivhc/nexus-next/issues/47))。R95–R99（M12.1 命令行与 MCP、M12.2 网页、M12.3 Android）已实现，见 [#51](https://github.com/medivhc/nexus-next/issues/51)。跨平台/真机验收仍见 [#43](https://github.com/medivhc/nexus-next/issues/43)。
+当前 **113 条需求：112 条已实现、1 条待实现**。待实现项：R78 ([#50](https://github.com/medivhc/nexus-next/issues/50))。R95–R99（M12.1 命令行与 MCP、M12.2 网页、M12.3 Android）已实现，见 [#51](https://github.com/medivhc/nexus-next/issues/51)。跨平台/真机验收仍见 [#43](https://github.com/medivhc/nexus-next/issues/43)。
 
 [PR #46](https://github.com/medivhc/nexus-next/pull/46) 报告在 Android 14 AOSP 模拟器完成双应用分流与切网 E2E，已于 2026-11-29 合入 `main`（`tools/android_proxy_e2e.py`）；这是模拟器结果，真机仍待验。代码完成、PR 合并、测试执行、实机通过是四件不同的事；不能互相替代。
 
@@ -91,7 +91,7 @@
 | R105 | DNS 改写与过滤 | 已实现 | — | [#42](https://github.com/medivhc/nexus-next/pull/42) | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
 | R106 | 脱敏的连接记录 | 已实现 | — | [#42](https://github.com/medivhc/nexus-next/pull/42) | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
 | R107 | 出口的地域与固定约束 | 已实现（N3.1） | [#47](https://github.com/medivhc/nexus-next/issues/47) | [#42](https://github.com/medivhc/nexus-next/pull/42)（纯逻辑）、N3.1 PR | `tests/exit_policy.rs` PASS(sim)、PASS(real，本机多进程)；UDP 阻断单测 PASS；地域为手工声明，无公网地域实测；Android TUN 真机 NOT_RUN |
-| R108 | 按实测自适应选路 | 待实现 | [#47](https://github.com/medivhc/nexus-next/issues/47) | [#42](https://github.com/medivhc/nexus-next/pull/42) | 仅纯逻辑算法；真实运行时未接入，PR #42 的合入不等于需求完成 |
+| R108 | 按实测自适应选路 | 已实现 | [#47](https://github.com/medivhc/nexus-next/issues/47) | [#42](https://github.com/medivhc/nexus-next/pull/42)、[#53](https://github.com/medivhc/nexus-next/pull/53) | N5.1 接入统一入口与完整节点的 TCP：只测建立连接耗时；PASS(sim)，real 只跑配置校验，弱网实测 NOT_RUN |
 | R109 | 显式 HTTP 代理的调试改写 | 已实现 | — | [#42](https://github.com/medivhc/nexus-next/pull/42) | 实现显式明文 HTTP 规则及只读 MCP 范围；不代表完整脚本/MITM |
 | R110 | agent 只读的网络诊断与策略模拟 | 已实现 | — | [#42](https://github.com/medivhc/nexus-next/pull/42) | 实现显式明文 HTTP 规则及只读 MCP 范围；不代表完整脚本/MITM |
 | R47 | 工作区 | 已实现 | — | — | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |

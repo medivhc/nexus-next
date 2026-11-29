@@ -63,6 +63,14 @@ impl<T: Transport, S: System> Node<T, S> {
             Decision::Rule { outbound, .. } | Decision::Default(outbound) => outbound,
             Decision::BadInternalName => return Err(ProxyFail::Rejected),
         };
+        // R108：UDP 不参与自适应，走这个目标当前选中的路径，没有选过时直连。
+        let outbound = match outbound {
+            Outbound::Adaptive(_) => match self.adaptive_udp_path(target).strip_prefix("via:") {
+                Some(device) => Outbound::Exit(device.to_string()),
+                None => Outbound::Direct,
+            },
+            other => other,
+        };
         match outbound {
             Outbound::Exit(device) => {
                 let body = Request::ExitDatagram {

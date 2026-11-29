@@ -908,9 +908,12 @@ pub enum RouteCmd {
         /// 直连
         #[arg(long, group = "outbound")]
         direct: bool,
-        /// 经网络里的这台设备出去（它要先 nexus exit on）
+        /// 经网络里的这台设备出去（它要先 nexus exit on）；和 --adaptive 一起用时可以给几台
         #[arg(long, value_name = "设备", group = "outbound")]
-        via: Option<String>,
+        via: Vec<String>,
+        /// 按实测在直连和 --via 的设备之间自适应选路（R108），明显更好时才切换
+        #[arg(long, requires = "via")]
+        adaptive: bool,
         /// 交给这个上游 SOCKS5 代理，例如 127.0.0.1:7890
         #[arg(long, value_name = "主机:端口", group = "outbound")]
         socks5: Option<String>,
@@ -929,6 +932,11 @@ pub enum RouteCmd {
     },
     /// 列出规则
     Ls {
+        #[arg(long)]
+        json: bool,
+    },
+    /// 自适应选路（--adaptive）的现状：每个目标当前走哪条路径、为什么、各候选的实测
+    Paths {
         #[arg(long)]
         json: bool,
     },
@@ -1354,7 +1362,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 Some(addr) => connect_listen(ctl, node, name, addr, sink).await,
             };
         }
-        Cmd::Route { cmd: RouteCmd::Add { domain, domain_exact, cidr, reject, via, socks5, policy, json, .. } } => {
+        Cmd::Route { cmd: RouteCmd::Add { domain, domain_exact, cidr, reject, via, adaptive, socks5, policy, json, .. } } => {
             let matcher = match (domain, domain_exact, cidr) {
                 (Some(d), _, _) => route::Matcher::parse_domain(d),
                 (None, Some(d), _) => route::Matcher::parse_domain_exact(d),
@@ -1365,7 +1373,11 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 Ok(m) => m,
                 Err(msg) => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &msg),
             };
-            let outbound = match (via, socks5, policy) {
+            if via.len() > 1 && !*adaptive {
+                return fail(sink, EXIT_INVALID_INPUT, "invalid_input", "多个 --via 只能和 --adaptive 一起用");
+            }
+            let outbound = match (via.first(), socks5, policy) {
+                (Some(_), _, _) if *adaptive => route::Outbound::Adaptive(via.clone()),
                 (Some(device), _, _) => route::Outbound::Exit(device.clone()),
                 (None, Some(upstream), _) => route::Outbound::Socks5(upstream.clone()),
                 (None, None, Some(name)) => route::Outbound::Policy(name.clone()),
@@ -1396,6 +1408,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         }
         Cmd::Route { cmd: RouteCmd::Rm { index, json } } => (CtlRequest::RouteRm { index: *index }, *json),
         Cmd::Route { cmd: RouteCmd::Ls { json } } => (CtlRequest::RouteList, *json),
+        Cmd::Route { cmd: RouteCmd::Paths { json } } => (CtlRequest::RoutePaths, *json),
         Cmd::Route { cmd: RouteCmd::Explain { target, json } } => {
             if nexus_net_core::Target::parse(target).is_none() {
                 return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &format!("目标应当写成 主机:端口：{target}"));
@@ -2161,6 +2174,37 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 format!("没有路由规则：.{SERVICE_SUFFIX} 的名字去网络里的服务，其余直连\n")
             } else {
                 rules.iter().enumerate().map(|(i, r)| format!("{:>3}  {:<32} {}\n", i + 1, r.matcher.to_string(), r.outbound)).collect()
+            }
+        }
+        CtlResponse::RoutePaths(list) => {
+            if json {
+                let targets: Vec<Value> = list
+                    .iter()
+                    .map(|t| {
+                        let c: Vec<Value> = t
+                            .candidates
+                            .iter()
+                            .map(|c| json!({ "path": c.path, "p95_rtt_ms": c.p95_rtt_ms, "jitter_ms": c.jitter_ms, "loss_bps": c.loss_bps, "samples": c.samples, "age_secs": c.age_secs }))
+                            .collect();
+                        json!({ "target": t.target, "current": t.current, "dwell_secs": t.dwell_secs, "reason": t.reason, "switches": t.switches, "candidates": c })
+                    })
+                    .collect();
+                doc(json!({ "schema": JSON_SCHEMA, "targets": targets }))
+            } else if list.is_empty() {
+                "还没有经 --adaptive 规则的连接\n".to_string()
+            } else {
+                let mut out = String::new();
+                for t in &list {
+                    let cur = t.current.as_deref().unwrap_or("（未选）");
+                    out.push_str(&format!("{} → {cur}（{} 秒，切换 {} 次）：{}\n", t.target, t.dwell_secs, t.switches, t.reason));
+                    for c in &t.candidates {
+                        out.push_str(&format!(
+                            "  {}  p95 {} ms，抖动 {} ms，失败 {:.1}%，{} 个样本，{} 秒前\n",
+                            c.path, c.p95_rtt_ms, c.jitter_ms, f64::from(c.loss_bps) / 100.0, c.samples, c.age_secs
+                        ));
+                    }
+                }
+                out
             }
         }
         CtlResponse::ExitTags(tags) => {
@@ -3576,6 +3620,10 @@ fn outbound_json(o: &route::Outbound, mut v: Value) -> Value {
         route::Outbound::Exit(device) => ("exit", Some(("via", device))),
         route::Outbound::Socks5(upstream) => ("socks5", Some(("upstream", upstream))),
         route::Outbound::Policy(name) => ("policy", Some(("policy", name))),
+        route::Outbound::Adaptive(exits) => {
+            v["via"] = json!(exits);
+            ("adaptive", None)
+        }
     };
     v["outbound"] = json!(key);
     if let Some((k, x)) = extra {
