@@ -13,7 +13,6 @@ final class NexusCore {
      * 返回 {"state": "starting"|"joined"|"joining"|"failed", ...}，字段见 nexus_cli::app::Screen。
      */
     static native String nativeScreen(String dataDir, String held, boolean renew, long nowMs);
-
     /** N2：判断给定电源模式（balanced / powersave / realtime）是否需要在有 Wi-Fi 时保持蜂窝在线。 */
     static native boolean nativeShouldKeepCellular(String powerMode);
 
@@ -39,4 +38,10 @@ final class NexusCore {
 
     /** N1：对当前路由规则执行静态冲突/遮蔽/无效上游审计（JSON）。 */
     static native String nativeRouteAudit(String dataDir);
+
+    /** N3：解释域名在 DNS 改写与过滤管线中的命中结果（JSON）。 */
+    static native String nativeDnsExplain(String dataDir, String domain);
+
+    /** N3：查询本地脱敏流事件环形缓冲摘要（JSON）。 */
+    static native String nativeFlowRecent(String dataDir, int limit);
 }
