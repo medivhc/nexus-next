@@ -8,6 +8,7 @@ use core::fmt;
 use core::str::FromStr;
 use serde::{Deserialize, Serialize};
 
+pub mod approval;
 pub mod authz;
 pub mod crypto;
 pub mod joincode;

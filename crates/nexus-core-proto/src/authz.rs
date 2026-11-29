@@ -48,9 +48,26 @@ pub struct Grant {
     pub resource: ResourcePattern,
 }
 
+/// `ask` 授权（M12.1，R95）的能力前缀：`ask.term.exec@home` 表示 `term.exec@home` 需本人即时批准。
+///
+/// 写在能力模式里而不是新增字段，证书的签名格式与已有编码都不变；不认识 `ask` 的旧版本
+/// 把它当成名为 `ask.term.exec` 的能力，永远匹配不上真实请求，于是按不匹配拒绝（fail-closed）。
+pub const ASK_PREFIX: &str = "ask.";
+
 impl Grant {
     pub fn allows(&self, action: &Action) -> bool {
         self.capability.matches(&action.capability) && self.resource.matches(&action.resource)
+    }
+
+    /// 这条授权是 `ask` 授权。
+    pub fn is_ask(&self) -> bool {
+        self.capability.as_str().starts_with(ASK_PREFIX)
+    }
+
+    /// 这条 `ask` 授权覆盖 `action`：去掉前缀后的能力模式与资源都匹配。普通授权返回 `false`。
+    pub fn asks(&self, action: &Action) -> bool {
+        let Some(rest) = self.capability.as_str().strip_prefix(ASK_PREFIX) else { return false };
+        CapabilityPattern::parse(rest).is_ok_and(|p| p.matches(&action.capability)) && self.resource.matches(&action.resource)
     }
 }
 
@@ -172,12 +189,26 @@ pub enum DenyReason {
     WrongBrowser,
     /// 通行密钥已不在名册里。
     WebKeyRevoked,
+    /// 审批单在超时前没有人裁决（M12.1，R95）：超时一律按拒绝处理。
+    ApprovalTimeout,
+    /// 审批人拒绝了这张审批单（M12.1，R98）。
+    DeniedByUser,
+    /// 审批单在裁决前被取消：发起方断开、或凭据在等待期间失效（M12.1）。
+    ApprovalCancelled,
+    /// agent 凭据调用了审批接口：无论持有什么授权都不允许（M12.1，R99）。
+    ApprovalForbidden,
+    /// 发出裁决的设备不是这台设备的审批设备（M12.1，R96）。
+    NotApprover,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Outcome {
     Allow,
     Deny(DenyReason),
+    /// 命中 `ask` 授权：生成审批单，请求挂起等待本人裁决（M12.1，R95）。
+    Ask,
+    /// 经本人审批放行：单次放行、限时放行，或命中仍在有效期内的限时放行（M12.1，R97）。
+    Approved,
 }
 
 /// 审计记录里对主体的描述。
@@ -252,9 +283,13 @@ pub struct Context<'a> {
 }
 
 /// 判定一次访问。
+///
+/// agent 没有允许授权、但有覆盖这次访问的 `ask` 授权时结果是 [`Outcome::Ask`]：证书、签名、目标、
+/// 时间等检查都已经通过，只差本人批准。凭据本身有问题时仍是拒绝，不会进入审批。
 pub fn decide(ctx: &Context<'_>, peer: NodeId, principal: &Principal, action: &Action) -> Verdict {
     let outcome = match check(ctx, peer, principal, action) {
         Ok(()) => Outcome::Allow,
+        Err(DenyReason::NoMatchingGrant) if asks(principal, action) => Outcome::Ask,
         Err(reason) => Outcome::Deny(reason),
     };
     let principal = match principal {
@@ -273,6 +308,11 @@ pub fn decide(ctx: &Context<'_>, peer: NodeId, principal: &Principal, action: &A
         outcome: outcome.clone(),
     };
     Verdict { outcome, audit }
+}
+
+/// agent 的证书里有覆盖这次访问的 `ask` 授权。只对 agent 有意义：设备代表本人，网页登录在 M12.1 不支持 `ask`。
+fn asks(principal: &Principal, action: &Action) -> bool {
+    matches!(principal, Principal::Agent { cert, .. } if cert.cert.grants.iter().any(|g| g.asks(action)))
 }
 
 fn check(ctx: &Context<'_>, peer: NodeId, principal: &Principal, action: &Action) -> Result<(), DenyReason> {
@@ -387,6 +427,62 @@ mod tests {
         for stale in [-300_001, 300_001, -3_600_000] {
             assert_eq!(at(stale), Outcome::Deny(DenyReason::Stale), "偏差 {stale} 毫秒应当拒绝");
         }
+    }
+
+    /// `ask` 授权（M12.1）：只差本人批准时是 Ask；凭据本身有问题、或 ask 不覆盖这次访问时仍是拒绝；
+    /// 允许授权优先于 ask。
+    #[test]
+    fn ask_grant_suspends_instead_of_denying() {
+        // covers: R95
+        let root = SecretKey::from_seed([1; 32]);
+        let agent = SecretKey::from_seed([3; 32]);
+        let me = NodeId([11; 32]);
+        let peer = NodeId([10; 32]);
+        let mut roster = Roster {
+            root: root.public(),
+            version: 1,
+            devices: vec![Device { node_id: peer, name: "laptop".into(), role: DeviceRole::Member, added_at: Timestamp(0) }],
+            revoked_agents: vec![],
+            web_keys: vec![],
+            anchor: None,
+        };
+        let grant = |cap: &str, res: &str| Grant {
+            capability: CapabilityPattern::parse(cap).unwrap(),
+            resource: ResourcePattern::parse(res).unwrap(),
+        };
+        let action = |cap: &str, res: &str| Action {
+            capability: Capability::parse(cap).unwrap(),
+            resource: ResourcePath::parse(res).unwrap(),
+        };
+        let now = Timestamp(10_000_000);
+        let run = |roster: &Roster, grants: Vec<Grant>, a: &Action| {
+            let cert = AgentCert { agent: agent.public(), label: "t".into(), not_before: Timestamp(0), not_after: Timestamp(u64::MAX), grants }
+                .issue(&root);
+            let assertion = Assertion { target: me, action: a.clone(), issued_at: now, nonce: [0; 16] };
+            let signature = assertion.sign(&agent);
+            let p = Principal::Agent { cert, assertion, signature };
+            decide(&Context { roster, me, now }, peer, &p, a).outcome
+        };
+        let exec = action("term.exec", "home");
+        assert_eq!(run(&roster, vec![grant("ask.term.exec", "home")], &exec), Outcome::Ask);
+        assert_eq!(run(&roster, vec![grant("ask.term.*", "home")], &exec), Outcome::Ask, "ask 也支持通配");
+        assert_eq!(run(&roster, vec![grant("ask.term.exec", "home"), grant("term.exec", "home")], &exec), Outcome::Allow);
+        assert_eq!(
+            run(&roster, vec![grant("ask.term.exec", "nas")], &exec),
+            Outcome::Deny(DenyReason::NoMatchingGrant),
+            "资源不匹配"
+        );
+        assert_eq!(
+            run(&roster, vec![grant("ask.drive.write", "home/**")], &exec),
+            Outcome::Deny(DenyReason::NoMatchingGrant),
+            "能力不匹配"
+        );
+        // 不认识 ask 的旧逻辑把它当普通能力：永远匹配不上真实请求。
+        assert!(!grant("ask.term.exec", "home").allows(&exec), "ask 授权本身不是允许授权");
+        assert!(!grant("*", "**").asks(&exec), "普通授权不是 ask");
+        // 撤销后的 agent 不进入审批。
+        roster.revoked_agents.push(crate::roster::RevokedAgent { agent: agent.public(), revoked_at: Timestamp(1) });
+        assert_eq!(run(&roster, vec![grant("ask.term.exec", "home")], &exec), Outcome::Deny(DenyReason::AgentRevoked));
     }
 
     #[test]

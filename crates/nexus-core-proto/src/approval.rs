@@ -1,0 +1,368 @@
+//! 随需审批（M12.1，R95–R99）：审批簿是一台目标设备上的确定性状态机。
+//!
+//! agent 的请求命中 `ask` 授权时，目标设备在审批簿里开一张审批单并挂起请求；审批设备裁决后，
+//! 审批单进入终态，挂起的请求据此放行或拒绝。审批簿不读系统时间、不做 IO、不产生随机数：
+//! 当前时间和审批单编号都由调用方传入（R25、R26）。它只在内存里，重启即清空（R97）。
+//!
+//! 一张审批单的结局只有五种：单次放行、限时放行、拒绝、超时、取消。进入结局之后不再改变，
+//! 之后对它的裁决得到 [`DecideError::AlreadyResolved`]（R96：第一个有效裁决生效）。
+
+use crate::authz::Action;
+use crate::{NodeId, PublicKey, Timestamp};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// 默认的审批超时：45 秒（R95）。
+pub const DEFAULT_TIMEOUT_MS: u64 = 45_000;
+/// 可设置的审批超时下限与上限。
+pub const MIN_TIMEOUT_MS: u64 = 1_000;
+pub const MAX_TIMEOUT_MS: u64 = 10 * 60 * 1000;
+/// 限时放行的最长有效期：24 小时。
+pub const MAX_GRANT_TTL_MS: u64 = 24 * 3600 * 1000;
+/// agent 给出的理由最长 256 个字符（R98）。
+pub const MAX_REASON_CHARS: usize = 256;
+/// 拒绝时写的说明最长 256 个字符。
+pub const MAX_NOTE_CHARS: usize = 256;
+/// 同时挂起的审批单上限：超过时新的请求直接拒绝，不让 agent 靠刷请求占满内存。
+pub const MAX_PENDING: usize = 64;
+/// 记住多少张已经有结局的审批单，用来对重复裁决回应「状态冲突」而不是「找不到」。
+pub const MAX_RESOLVED: usize = 256;
+
+/// 一张审批单：谁、经由哪台设备、要做什么、为什么。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalRequest {
+    pub id: String,
+    pub agent: PublicKey,
+    pub agent_label: String,
+    /// 承载这次请求的设备（agent 所在的设备）。
+    pub via: NodeId,
+    pub action: Action,
+    /// 具体操作，给审批人看：命令行、会话名、工作区等。
+    pub detail: String,
+    /// agent 给出的理由；没有给时为 `None`。
+    pub reason: Option<String>,
+    pub created_at: Timestamp,
+    /// 到这个时间还没有裁决就按超时拒绝。
+    pub deadline: Timestamp,
+}
+
+/// 审批人的裁决。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Decision {
+    /// 只放行这一次请求。
+    Once,
+    /// 放行这一次，并在 `ttl_ms` 之内对同一 agent、同一能力和资源的请求直接放行（R97）。
+    Ttl { ttl_ms: u64 },
+    /// 拒绝，可以附一句说明给 agent（R98）。
+    Deny { note: String },
+}
+
+/// 审批单的结局。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Resolution {
+    ApprovedOnce,
+    ApprovedTtl { until: Timestamp },
+    Denied { note: String },
+    Expired,
+    Cancelled,
+}
+
+impl Resolution {
+    pub fn approved(&self) -> bool {
+        matches!(self, Resolution::ApprovedOnce | Resolution::ApprovedTtl { .. })
+    }
+
+    /// 结局的名字，用于命令行输出和审计。
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Resolution::ApprovedOnce => "approved_once",
+            Resolution::ApprovedTtl { .. } => "approved_ttl",
+            Resolution::Denied { .. } => "denied_by_user",
+            Resolution::Expired => "approval_timeout",
+            Resolution::Cancelled => "cancelled",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OpenError {
+    /// 已经有 [`MAX_PENDING`] 张审批单在等待。
+    TooMany,
+    /// 编号已被使用。
+    DuplicateId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DecideError {
+    /// 没有这张审批单（或者早已被遗忘）。
+    NotFound,
+    /// 这张审批单已经有结局：第一个有效裁决已经生效，或者已超时、已取消。
+    AlreadyResolved(Resolution),
+    /// 裁决的参数不合法：有效期为 0 或超过上限、说明太长。
+    Invalid(&'static str),
+}
+
+/// 一条限时放行：只在内存里。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TempGrant {
+    pub agent: PublicKey,
+    pub agent_label: String,
+    pub action: Action,
+    /// 失效时间（不含）。
+    pub until: Timestamp,
+}
+
+#[derive(Debug, Default)]
+pub struct ApprovalBook {
+    pending: BTreeMap<String, ApprovalRequest>,
+    /// 已有结局的审批单，按结局先后。只留最近 [`MAX_RESOLVED`] 张。
+    resolved: Vec<(String, Resolution)>,
+    grants: Vec<TempGrant>,
+}
+
+impl ApprovalBook {
+    /// 开一张审批单。
+    pub fn open(&mut self, request: ApprovalRequest) -> Result<(), OpenError> {
+        if self.pending.contains_key(&request.id) || self.resolved.iter().any(|(id, _)| *id == request.id) {
+            return Err(OpenError::DuplicateId);
+        }
+        if self.pending.len() >= MAX_PENDING {
+            return Err(OpenError::TooMany);
+        }
+        self.pending.insert(request.id.clone(), request);
+        Ok(())
+    }
+
+    /// 还在等待裁决、尚未超时的审批单，按截止时间先后。
+    pub fn pending(&self, now: Timestamp) -> Vec<ApprovalRequest> {
+        let mut out: Vec<ApprovalRequest> = self.pending.values().filter(|r| now < r.deadline).cloned().collect();
+        out.sort_by(|a, b| (a.deadline, &a.id).cmp(&(b.deadline, &b.id)));
+        out
+    }
+
+    /// 一张审批单的结局；还在等待时为 `None`。
+    pub fn resolution(&self, id: &str) -> Option<&Resolution> {
+        self.resolved.iter().rev().find(|(i, _)| i == id).map(|(_, r)| r)
+    }
+
+    /// 裁决一张审批单。截止时间已过的单子按超时结案，裁决得到 `AlreadyResolved(Expired)`：
+    /// 超时永远不会变成放行（R99）。
+    pub fn decide(&mut self, id: &str, decision: Decision, now: Timestamp) -> Result<Resolution, DecideError> {
+        if let Some(r) = self.resolution(id) {
+            return Err(DecideError::AlreadyResolved(r.clone()));
+        }
+        let Some(req) = self.pending.get(id) else { return Err(DecideError::NotFound) };
+        if now >= req.deadline {
+            self.finish(id, Resolution::Expired);
+            return Err(DecideError::AlreadyResolved(Resolution::Expired));
+        }
+        let resolution = match decision {
+            Decision::Once => Resolution::ApprovedOnce,
+            Decision::Ttl { ttl_ms } => {
+                if ttl_ms == 0 || ttl_ms > MAX_GRANT_TTL_MS {
+                    return Err(DecideError::Invalid("限时放行的有效期必须在 1 毫秒到 24 小时之间"));
+                }
+                Resolution::ApprovedTtl { until: Timestamp(now.0.saturating_add(ttl_ms)) }
+            }
+            Decision::Deny { note } => {
+                if note.chars().count() > MAX_NOTE_CHARS {
+                    return Err(DecideError::Invalid("拒绝说明最长 256 个字符"));
+                }
+                Resolution::Denied { note }
+            }
+        };
+        if let Resolution::ApprovedTtl { until } = &resolution {
+            let req = &self.pending[id];
+            self.grants.retain(|g| !(g.agent == req.agent && g.action == req.action));
+            self.grants.push(TempGrant { agent: req.agent, agent_label: req.agent_label.clone(), action: req.action.clone(), until: *until });
+        }
+        self.finish(id, resolution.clone());
+        Ok(resolution)
+    }
+
+    /// 把截止时间已到的审批单按超时结案，返回它们。
+    pub fn expire(&mut self, now: Timestamp) -> Vec<ApprovalRequest> {
+        let due: Vec<String> = self.pending.values().filter(|r| now >= r.deadline).map(|r| r.id.clone()).collect();
+        due.into_iter().filter_map(|id| self.finish(&id, Resolution::Expired)).collect()
+    }
+
+    /// 取消一张还在等待的审批单（发起方断开、凭据失效）。已有结局的不变。
+    pub fn cancel(&mut self, id: &str) -> Option<ApprovalRequest> {
+        self.finish(id, Resolution::Cancelled)
+    }
+
+    /// 是否有仍在有效期内的限时放行覆盖这次访问：同一 agent、同一能力和资源（R97）。
+    pub fn temp_allows(&mut self, agent: &PublicKey, action: &Action, now: Timestamp) -> bool {
+        self.grants.retain(|g| now < g.until);
+        self.grants.iter().any(|g| g.agent == *agent && g.action == *action)
+    }
+
+    /// 仍在有效期内的限时放行。
+    pub fn grants(&mut self, now: Timestamp) -> Vec<TempGrant> {
+        self.grants.retain(|g| now < g.until);
+        self.grants.clone()
+    }
+
+    /// 清除限时放行：某个 agent 的，或者全部（`None`）。返回清除的条数。
+    pub fn revoke_grants(&mut self, agent: Option<&PublicKey>) -> usize {
+        let before = self.grants.len();
+        self.grants.retain(|g| agent.is_some_and(|a| g.agent != *a));
+        before - self.grants.len()
+    }
+
+    /// 结案：从等待中移到已有结局。只对还在等待的单子生效。
+    fn finish(&mut self, id: &str, resolution: Resolution) -> Option<ApprovalRequest> {
+        let req = self.pending.remove(id)?;
+        self.resolved.push((id.to_string(), resolution));
+        if self.resolved.len() > MAX_RESOLVED {
+            let drop = self.resolved.len() - MAX_RESOLVED;
+            self.resolved.drain(..drop);
+        }
+        Some(req)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::SecretKey;
+    use crate::path::{Capability, ResourcePath};
+
+    fn agent(n: u8) -> PublicKey {
+        SecretKey::from_seed([n; 32]).public()
+    }
+
+    fn action(cap: &str, res: &str) -> Action {
+        Action { capability: Capability::parse(cap).unwrap(), resource: ResourcePath::parse(res).unwrap() }
+    }
+
+    fn req(id: &str, who: u8, at: u64) -> ApprovalRequest {
+        ApprovalRequest {
+            id: id.into(),
+            agent: agent(who),
+            agent_label: "ci".into(),
+            via: NodeId([2; 32]),
+            action: action("term.exec", "home"),
+            detail: "echo ok".into(),
+            reason: Some("检查版本".into()),
+            created_at: Timestamp(at),
+            deadline: Timestamp(at + DEFAULT_TIMEOUT_MS),
+        }
+    }
+
+    #[test]
+    fn first_decision_wins_and_later_ones_conflict() {
+        // covers: R95, R96
+        let mut b = ApprovalBook::default();
+        b.open(req("a1", 1, 0)).unwrap();
+        assert_eq!(b.pending(Timestamp(10)).len(), 1);
+        assert_eq!(b.decide("a1", Decision::Once, Timestamp(10)), Ok(Resolution::ApprovedOnce));
+        assert!(b.pending(Timestamp(10)).is_empty());
+        assert_eq!(
+            b.decide("a1", Decision::Deny { note: String::new() }, Timestamp(11)),
+            Err(DecideError::AlreadyResolved(Resolution::ApprovedOnce))
+        );
+        assert_eq!(b.decide("nope", Decision::Once, Timestamp(11)), Err(DecideError::NotFound));
+        // 单次放行不留下限时放行。
+        assert!(!b.temp_allows(&agent(1), &action("term.exec", "home"), Timestamp(12)));
+        assert_eq!(b.open(req("a1", 1, 20)), Err(OpenError::DuplicateId), "编号不能复用");
+    }
+
+    #[test]
+    fn timeout_is_always_a_denial() {
+        // covers: R95, R99
+        let mut b = ApprovalBook::default();
+        b.open(req("t1", 1, 0)).unwrap();
+        b.open(req("t2", 1, 1_000)).unwrap();
+        // 截止时间之前还在等待；恰好到截止时间就超时。
+        assert!(b.expire(Timestamp(DEFAULT_TIMEOUT_MS - 1)).is_empty());
+        let gone: Vec<String> = b.expire(Timestamp(DEFAULT_TIMEOUT_MS)).into_iter().map(|r| r.id).collect();
+        assert_eq!(gone, ["t1"]);
+        assert_eq!(b.resolution("t1"), Some(&Resolution::Expired));
+        assert_eq!(b.decide("t1", Decision::Once, Timestamp(DEFAULT_TIMEOUT_MS)), Err(DecideError::AlreadyResolved(Resolution::Expired)));
+        // 截止时间已过但还没扫到的单子，裁决同样按超时结案，不会放行。
+        assert!(b.pending(Timestamp(DEFAULT_TIMEOUT_MS + 1_000)).is_empty(), "过了截止时间的不再列出");
+        assert_eq!(
+            b.decide("t2", Decision::Ttl { ttl_ms: 60_000 }, Timestamp(DEFAULT_TIMEOUT_MS + 1_000)),
+            Err(DecideError::AlreadyResolved(Resolution::Expired))
+        );
+        assert!(!b.temp_allows(&agent(1), &action("term.exec", "home"), Timestamp(DEFAULT_TIMEOUT_MS + 1_001)));
+    }
+
+    #[test]
+    fn ttl_grant_covers_same_agent_capability_and_resource_until_it_lapses_or_is_revoked() {
+        // covers: R97
+        let mut b = ApprovalBook::default();
+        b.open(req("g1", 1, 0)).unwrap();
+        assert_eq!(b.decide("g1", Decision::Ttl { ttl_ms: 600_000 }, Timestamp(100)), Ok(Resolution::ApprovedTtl { until: Timestamp(600_100) }));
+        let exec = action("term.exec", "home");
+        assert!(b.temp_allows(&agent(1), &exec, Timestamp(600_099)));
+        assert!(!b.temp_allows(&agent(2), &exec, Timestamp(200)), "别的 agent");
+        assert!(!b.temp_allows(&agent(1), &action("term.exec", "nas"), Timestamp(200)), "别的资源");
+        assert!(!b.temp_allows(&agent(1), &action("term.session.kill", "home"), Timestamp(200)), "别的能力");
+        assert!(!b.temp_allows(&agent(1), &exec, Timestamp(600_100)), "到期失效");
+        assert!(b.grants(Timestamp(600_100)).is_empty());
+
+        // 撤销：按 agent 或全部。
+        b.open(req("g2", 1, 700_000)).unwrap();
+        b.decide("g2", Decision::Ttl { ttl_ms: 600_000 }, Timestamp(700_000)).unwrap();
+        b.open(req("g3", 2, 700_000)).unwrap();
+        b.decide("g3", Decision::Ttl { ttl_ms: 600_000 }, Timestamp(700_000)).unwrap();
+        assert_eq!(b.revoke_grants(Some(&agent(1))), 1);
+        assert!(!b.temp_allows(&agent(1), &exec, Timestamp(700_001)));
+        assert!(b.temp_allows(&agent(2), &exec, Timestamp(700_001)));
+        assert_eq!(b.revoke_grants(None), 1);
+        assert!(!b.temp_allows(&agent(2), &exec, Timestamp(700_001)));
+    }
+
+    #[test]
+    fn invalid_decisions_leave_the_request_pending() {
+        let mut b = ApprovalBook::default();
+        b.open(req("v1", 1, 0)).unwrap();
+        assert!(matches!(b.decide("v1", Decision::Ttl { ttl_ms: 0 }, Timestamp(1)), Err(DecideError::Invalid(_))));
+        assert!(matches!(b.decide("v1", Decision::Ttl { ttl_ms: MAX_GRANT_TTL_MS + 1 }, Timestamp(1)), Err(DecideError::Invalid(_))));
+        assert!(matches!(b.decide("v1", Decision::Deny { note: "长".repeat(257) }, Timestamp(1)), Err(DecideError::Invalid(_))));
+        assert_eq!(b.pending(Timestamp(1)).len(), 1);
+        assert_eq!(b.decide("v1", Decision::Deny { note: "先跑单测".into() }, Timestamp(1)), Ok(Resolution::Denied { note: "先跑单测".into() }));
+    }
+
+    #[test]
+    fn cancel_and_limits() {
+        let mut b = ApprovalBook::default();
+        b.open(req("c1", 1, 0)).unwrap();
+        assert_eq!(b.cancel("c1").map(|r| r.id), Some("c1".to_string()));
+        assert_eq!(b.cancel("c1"), None, "已有结局的不再变");
+        assert_eq!(b.decide("c1", Decision::Once, Timestamp(1)), Err(DecideError::AlreadyResolved(Resolution::Cancelled)));
+        for i in 0..MAX_PENDING {
+            b.open(req(&format!("p{i}"), 1, 0)).unwrap();
+        }
+        assert_eq!(b.open(req("over", 1, 0)), Err(OpenError::TooMany));
+        // 已有结局的只记住最近的一批。
+        for i in 0..MAX_PENDING {
+            b.cancel(&format!("p{i}"));
+        }
+        for i in 0..MAX_RESOLVED {
+            b.open(req(&format!("r{i}"), 1, 0)).unwrap();
+            b.cancel(&format!("r{i}"));
+        }
+        assert_eq!(b.resolution("c1"), None);
+        assert_eq!(b.resolution(&format!("r{}", MAX_RESOLVED - 1)), Some(&Resolution::Cancelled));
+    }
+
+    /// 同样的输入序列得到同样的结果（R26）：审批簿不依赖任何外部状态。
+    #[test]
+    fn deterministic() {
+        let run = || {
+            let mut b = ApprovalBook::default();
+            let mut log = Vec::new();
+            for i in 0..10u64 {
+                b.open(req(&format!("d{i}"), (i % 3) as u8 + 1, i * 10_000)).unwrap();
+            }
+            log.push(format!("{:?}", b.decide("d3", Decision::Ttl { ttl_ms: 5_000 }, Timestamp(35_000))));
+            log.push(format!("{:?}", b.expire(Timestamp(80_000)).into_iter().map(|r| r.id).collect::<Vec<_>>()));
+            log.push(format!("{:?}", b.pending(Timestamp(80_000)).into_iter().map(|r| r.id).collect::<Vec<_>>()));
+            log
+        };
+        assert_eq!(run(), run());
+    }
+}

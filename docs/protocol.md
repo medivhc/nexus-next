@@ -14,6 +14,10 @@ M7.1 起，同一协议主版本内的任何两个版本互相连得上（R65）
   19.4（M10.1）：加了 `RootRotate` 请求。
   19.5（M11.5）：加了 `SvcDatagram` 请求（转发 UDP 服务的数据报，之后的帧是 2 字节大端长度 + 数据报）。
   19.6（N1）：加了 `ExitDatagram` 请求（经出口转发公网 UDP，之后的帧和 `SvcDatagram` 相同）。
+  19.7（M12.1）：加了随需审批的 `ApprovalList`、`ApprovalDecide`、`ApprovalRevokeGrants` 和带理由的 `ExecWithReason` 请求，
+  `Approvals`、`ApprovalDecided`、`ApprovalGrantsRevoked` 回应，以及 `ApprovalDenied`（`message` 就是拒绝说明）、`ApprovalTimeout` 错误码。
+  `ask` 授权写在 agent 证书的能力模式里（`ask.term.exec@home`），证书格式不变；19.6 及更早的设备把它当成匹配不上的能力，按不匹配拒绝。
+  向 19.6 及更早的设备发 `ExecWithReason` 得到 `UnsupportedVersion` 时，调用方不带理由改发 `Exec`。
 - 软件版本（`Cargo.toml` 的 `version`，`nexus --version`）和协议版本是两回事：
   不改协议的发布不动 `WIRE_MINOR`。
 

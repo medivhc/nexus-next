@@ -32,6 +32,7 @@ use nexus_wire::{
     Input, JoinCode, SessionFrame, ListEntry, MembershipReport, Request, RequestHeader, Response, ServiceInfo, SessionInfo, Size, StatusReport,
     RouteExplanation, WireError, WIRE_VERSION,
 };
+mod approval;
 mod datagrams;
 mod drive;
 mod proxy_udp;
@@ -85,6 +86,8 @@ enum Dispatch {
     DrivePush { ws: String, head: [u8; 32], count: u32 },
     WebEnroll { token: [u8; 16], credential: NewCredential },
     ShareSession { name: String, size: Size, token: [u8; 16], expires_at: Timestamp },
+    /// 命中 `ask` 授权（M12.1）：等本人裁决之后再继续处理这个请求。
+    Ask { peer: NodeId, header: Box<RequestHeader>, body: Box<Request>, action: Action },
 }
 
 /// 终端连接的主体：名册变化时重新判定，凭据到期时断开。
@@ -116,7 +119,11 @@ impl SessionGuard {
                 && cert.validate(roster, now).is_ok()
                 && cert.cert.grants.iter().any(|g| g.allows(&self.action))
         } else {
-            authz::decide(&Context { roster, me, now }, self.peer, &self.principal, &self.action).allowed()
+            // 经审批连上的会话（M12.1）：凭据仍然有效、ask 授权仍在时保持连接；撤销或过期时断开。
+            matches!(
+                authz::decide(&Context { roster, me, now }, self.peer, &self.principal, &self.action).outcome,
+                Outcome::Allow | Outcome::Ask
+            )
         }
     }
 }
@@ -287,6 +294,14 @@ enum OpenError {
 
 /// 等待对端响应的上限。
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 发出请求之后等回应的时限：agent 的请求可能在对方挂起等待审批（M12.1），放宽到审批超时的上限。
+fn reply_wait(agent: Option<&AgentCredential>) -> Duration {
+    match agent {
+        Some(_) => REQUEST_TIMEOUT + Duration::from_millis(nexus_core_proto::approval::MAX_TIMEOUT_MS),
+        None => REQUEST_TIMEOUT,
+    }
+}
 /// 加入码的有效期。
 pub const JOIN_CODE_TTL_MS: u64 = 10 * 60 * 1000;
 /// 换出新码后，上一个加入码仍被接受的宽限期。
@@ -390,7 +405,7 @@ fn required_action(body: &Request, node: &str) -> Result<Option<Action>, WireErr
     let (capability, session) = match body {
         Request::NodeInfo => ("node.info", None),
         Request::RosterSync => ("roster.sync", None),
-        Request::Exec(_) => ("term.exec", None),
+        Request::Exec(_) | Request::ExecWithReason { .. } => ("term.exec", None),
         Request::SessionAttach { name, .. } => ("term.session.attach", Some(name)),
         Request::SessionList => ("term.session.list", None),
         Request::SessionKill { name } => ("term.session.kill", Some(name)),
@@ -438,7 +453,10 @@ fn required_action(body: &Request, node: &str) -> Result<Option<Action>, WireErr
         | Request::ShareDriveList { .. }
         | Request::ShareDriveRead { .. }
         | Request::ShareServiceConnect { .. }
-        | Request::ShareSessionWatch { .. } => {
+        | Request::ShareSessionWatch { .. }
+        | Request::ApprovalList
+        | Request::ApprovalDecide { .. }
+        | Request::ApprovalRevokeGrants { .. } => {
             return Ok(None)
         }
     };
@@ -455,6 +473,14 @@ fn required_action(body: &Request, node: &str) -> Result<Option<Action>, WireErr
         capability: Capability::parse(capability).expect("内置能力名合法"),
         resource: ResourcePath::parse(&resource).map_err(|_| internal("本机不在名册里"))?,
     }))
+}
+
+/// 执行请求：带理由时用 19.7 的 `ExecWithReason`（M12.1）。
+fn exec_body(spec: &ExecSpec, reason: Option<&str>) -> Request {
+    match reason {
+        Some(r) => Request::ExecWithReason { spec: spec.clone(), reason: r.to_string() },
+        None => Request::Exec(spec.clone()),
+    }
 }
 
 /// 拒绝原因的说明，给人看。
@@ -478,6 +504,11 @@ fn deny_text(reason: &DenyReason) -> &'static str {
         DenyReason::SessionTooLong => "网页登录凭证的有效期超过上限",
         DenyReason::WrongBrowser => "网页登录凭证属于另一个浏览器",
         DenyReason::WebKeyRevoked => "这个通行密钥已被撤销",
+        DenyReason::ApprovalTimeout => "审批超时，按拒绝处理",
+        DenyReason::DeniedByUser => "被本人拒绝",
+        DenyReason::ApprovalCancelled => "审批单已取消",
+        DenyReason::ApprovalForbidden => "agent 凭据不能使用审批接口",
+        DenyReason::NotApprover => "这台设备不是审批设备",
     }
 }
 
@@ -609,6 +640,8 @@ pub struct Node<T, S: System> {
     metered: RefCell<BTreeMap<String, bool>>,
     /// 名册每换一次加一：网页会话据此重新判定（例如通行密钥被撤销时立即断开）。
     roster_epoch: tokio::sync::watch::Sender<u64>,
+    /// 随需审批（M12.1）：审批簿、挂起的请求和本机的审批设置。
+    approvals: RefCell<approval::ApprovalState>,
 }
 
 impl<T: Transport, S: System> Node<T, S> {
@@ -641,7 +674,9 @@ impl<T: Transport, S: System> Node<T, S> {
         let shares = RefCell::new(share::ShareStore::load(&system)?);
         let vault = RefCell::new(vault::VaultStore::load(&system)?);
         let metered = RefCell::new(load(&system, KEY_METERED)?.unwrap_or_default());
+        let approvals = RefCell::new(approval::ApprovalState::load(&system)?);
         Ok(Self {
+            approvals,
             routes: RefCell::new(routes),
             dns_rules: RefCell::new(dns_rules),
             http_rules: RefCell::new(http_rules),
@@ -949,8 +984,23 @@ impl<T: Transport, S: System> Node<T, S> {
                 _ => Dispatch::Reply(Response::Error(err(ErrorCode::InvalidInput, "网页协议上不接受这个请求"))),
             },
         };
+        let dispatch = match dispatch {
+            Dispatch::Ask { peer, header, body, action } => {
+                let detail = approval::approval_detail(&body, &action);
+                let reason = approval::request_reason(&body);
+                match self.wait_approval(peer, &header.principal, &action, detail, reason).await {
+                    Ok(()) => match self.roster() {
+                        Some(roster) => self.dispatch_authorized(peer, *header, *body, &roster, action),
+                        None => Dispatch::Reply(Response::Error(err(ErrorCode::Denied, "本机已不在任何网络里"))),
+                    },
+                    Err(e) => Dispatch::Reply(Response::Error(e)),
+                }
+            }
+            d => d,
+        };
         let response = match dispatch {
             Dispatch::Reply(r) => r,
+            Dispatch::Ask { .. } => Response::Error(internal("审批之后不会再要求审批")),
             Dispatch::Exec(spec) => return self.serve_exec(stream, spec).await,
             Dispatch::Session { name, create, size, guard } => {
                 return self.serve_session(stream, &name, create, size, guard).await
@@ -1026,21 +1076,36 @@ impl<T: Transport, S: System> Node<T, S> {
             return Dispatch::Reply(Response::Error(err(ErrorCode::Denied, "本机还没有加入任何网络")));
         };
         let me = roster.device(self.me()).map(|d| d.name.clone()).unwrap_or_default();
+        // 审批接口（M12.1）：只认本机、管理设备和打开了审批资格的设备，agent 一律拒绝。
+        if let Some(resp) = self.handle_approval_rpc(&roster, peer, &header.principal, &body) {
+            return Dispatch::Reply(resp);
+        }
         let action = match required_action(&body, &me) {
             Ok(Some(action)) => action,
             Ok(None) => return Dispatch::Reply(Response::Error(err(ErrorCode::InvalidInput, "这个请求不能在此协议上使用"))),
             Err(e) => return Dispatch::Reply(Response::Error(e)),
         };
-        if let Err(e) = self.authorize(&roster, peer, &header.principal, &action) {
-            return Dispatch::Reply(Response::Error(e));
+        match self.gate(&roster, peer, &header.principal, &action) {
+            Err(e) => return Dispatch::Reply(Response::Error(e)),
+            Ok(approval::Gate::Ask) => return Dispatch::Ask { peer, header: Box::new(header), body: Box::new(body), action },
+            Ok(approval::Gate::Allow) => {}
         }
+        self.dispatch_authorized(peer, header, body, &roster, action)
+    }
+
+    /// 已经通过授权（或经本人批准）的请求：按种类处理。
+    fn dispatch_authorized(&self, peer: NodeId, header: RequestHeader, body: Request, roster: &Roster, action: Action) -> Dispatch {
+        let roster = roster.clone();
+        let me = roster.device(self.me()).map(|d| d.name.clone()).unwrap_or_default();
+        let mine = self.roster_version();
+        let web = matches!(header.principal, Principal::Web { .. });
         if !web && mine > header.roster_version {
             // 对方的名册旧了，稍后在后台推过去。
             let _ = self.push_tx.send(peer);
         }
         Dispatch::Reply(match body {
             Request::NodeInfo => Response::NodeInfo(self.info()),
-            Request::Exec(spec) => return Dispatch::Exec(spec),
+            Request::Exec(spec) | Request::ExecWithReason { spec, .. } => return Dispatch::Exec(spec),
             Request::SessionAttach { name, create, size } => {
                 let guard = Some(Box::new(SessionGuard::new(peer, header.principal.clone(), action)));
                 return Dispatch::Session { name, create, size, guard };
@@ -1199,21 +1264,22 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     /// 判定一次访问并记入审计。agent 的请求还要通过重放检测。
+    ///
+    /// 不能等待的入口（本机的工作区操作）用它：命中 `ask` 时拒绝并说明，不会挂起（M12.1）。
     fn authorize(&self, roster: &Roster, peer: NodeId, principal: &Principal, action: &Action) -> Result<(), WireError> {
-        let now = self.system.now();
-        let ctx = Context { roster, me: self.me(), now };
-        let mut verdict = authz::decide(&ctx, peer, principal, action);
-        if let (Outcome::Allow, Principal::Agent { cert, assertion, .. }) = (&verdict.outcome, principal) {
-            if !self.replay.borrow_mut().first_use(&cert.cert.agent, assertion, now) {
-                verdict.outcome = Outcome::Deny(DenyReason::Replayed);
-                verdict.audit.outcome = verdict.outcome.clone();
+        match self.gate(roster, peer, principal, action)? {
+            approval::Gate::Allow => Ok(()),
+            approval::Gate::Ask => {
+                self.audit_ask_unsupported(roster, peer, principal, action);
+                Err(err(ErrorCode::Denied, "访问被拒绝：这个操作需要本人即时批准，但这个入口不支持等待审批（经另一台设备访问，或改用允许授权）"))
             }
         }
+    }
+
+    fn audit_ask_unsupported(&self, roster: &Roster, peer: NodeId, principal: &Principal, action: &Action) {
+        let mut verdict = authz::decide(&Context { roster, me: self.me(), now: self.system.now() }, peer, principal, action);
+        verdict.audit.outcome = Outcome::Deny(DenyReason::ApprovalCancelled);
         self.audit(roster, &verdict.audit);
-        match verdict.outcome {
-            Outcome::Allow => Ok(()),
-            Outcome::Deny(reason) => Err(denied(&reason)),
-        }
     }
 
     fn audit(&self, roster: &Roster, event: &AuditEvent) {
@@ -1244,12 +1310,19 @@ impl<T: Transport, S: System> Node<T, S> {
         principal: Principal,
         body: Request,
     ) -> io::Result<(Response, Option<nexus_core_proto::PathKind>)> {
-        let conn = self.transport.connect(to, proto).await?;
-        let mut stream = conn.open_bi().await?;
-        conn.set_priority(&mut stream, body.class().priority());
-        let header = RequestHeader::new(self.roster_version(), principal, &body);
-        write_msg(&mut stream, &header).await?;
-        stream.shutdown().await?;
+        // 建连和发送有自己的时限；等回应的时限由调用方定（agent 的请求可能要等审批，M12.1）。
+        let send = async {
+            let conn = self.transport.connect(to, proto).await?;
+            let mut stream = conn.open_bi().await?;
+            conn.set_priority(&mut stream, body.class().priority());
+            let header = RequestHeader::new(self.roster_version(), principal, &body);
+            write_msg(&mut stream, &header).await?;
+            stream.shutdown().await?;
+            Ok::<_, io::Error>((conn, stream))
+        };
+        let (conn, mut stream) = tokio::time::timeout(REQUEST_TIMEOUT, send)
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "超时"))??;
         let resp = read_response(&mut stream).await?;
         drain(&mut stream).await;
         Ok((resp, conn.path_kind()))
@@ -1308,7 +1381,13 @@ impl<T: Transport, S: System> Node<T, S> {
         }
         let agent_ref = agent.as_ref();
         let result = match req {
-            CtlRequest::Exec { node, spec } => return self.exec(&node, spec, agent, server).await,
+            CtlRequest::Exec { node, spec } => return self.exec(&node, spec, agent, server, None).await,
+            CtlRequest::ExecWithReason { node, spec, reason } => return self.exec(&node, spec, agent, server, Some(reason)).await,
+            CtlRequest::ApprovalList { node } => self.ctl_approval_list(node.as_deref()).await,
+            CtlRequest::ApprovalDecide { node, id, decision } => self.ctl_approval_decide(node.as_deref(), &id, decision).await,
+            CtlRequest::ApprovalRevokeGrants { node, agent: who } => self.ctl_approval_revoke(node.as_deref(), who.as_deref()).await,
+            CtlRequest::ApprovalTimeout { ms } => self.ctl_approval_timeout(ms),
+            CtlRequest::Approver { device, on } => self.ctl_approver(device.as_deref(), on),
             CtlRequest::Drive(req) => return self.drive(req, agent, server).await,
             CtlRequest::Attach { node, session, size, create } => return self.attach(&node, session, size, create, agent, server).await,
             CtlRequest::Status => Ok(CtlResponse::Status(self.local_status())),
@@ -1455,6 +1534,21 @@ impl<T: Transport, S: System> Node<T, S> {
         if admin {
             return Err(err(ErrorCode::Denied, "agent 不能执行管理操作"));
         }
+        // 审批接口（M12.1，R99）：agent 凭据无论持有什么授权都不能用，尝试记入本机审计。
+        let approval_what = match req {
+            CtlRequest::ApprovalList { .. } => Some("approval.list"),
+            CtlRequest::ApprovalDecide { .. } => Some("approval.decide"),
+            CtlRequest::ApprovalRevokeGrants { .. } => Some("approval.revoke"),
+            CtlRequest::ApprovalTimeout { .. } | CtlRequest::Approver { .. } => Some("approval.config"),
+            _ => None,
+        };
+        if let Some(what) = approval_what {
+            let roster = self.roster().ok_or_else(|| err(ErrorCode::InvalidState, "本机还没有加入任何网络"))?;
+            let me = roster.device(self.me()).cloned().ok_or_else(|| internal("本机不在名册里"))?;
+            // 以 agent 自己签署的主体记审计：谁在尝试，一目了然。
+            let principal = self.principal_for(Some(agent), &me, &Request::NodeInfo)?;
+            return self.approval_gate(&roster, self.me(), &principal, what);
+        }
         if matches!(req, CtlRequest::Drive(_)) {
             // 工作区按每个请求判定（见 drive.rs 的 drive_allowed），这里只验证凭据本身。
             let roster = self.roster().ok_or_else(|| err(ErrorCode::InvalidState, "本机还没有加入任何网络"))?;
@@ -1482,6 +1576,22 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     /// agent 访问本机：和远端一样判定、审计、检测重放。
+    /// 同 [`Self::authorize_local`]，命中 `ask` 时在本机挂起等待审批（M12.1）。
+    async fn authorize_local_wait(&self, agent: Option<&AgentCredential>, body: &Request) -> Result<(), WireError> {
+        let Some(agent) = agent else { return Ok(()) };
+        let roster = self.roster().ok_or_else(|| err(ErrorCode::InvalidState, "本机还没有加入任何网络"))?;
+        let me = roster.device(self.me()).cloned().ok_or_else(|| internal("本机不在名册里"))?;
+        let principal = self.principal_for(Some(agent), &me, body)?;
+        let action = required_action(body, &me.name)?.ok_or_else(|| internal("这个请求不需要授权"))?;
+        match self.gate(&roster, self.me(), &principal, &action)? {
+            approval::Gate::Allow => Ok(()),
+            approval::Gate::Ask => {
+                let detail = approval::approval_detail(body, &action);
+                self.wait_approval(self.me(), &principal, &action, detail, approval::request_reason(body)).await
+            }
+        }
+    }
+
     fn authorize_local(&self, agent: Option<&AgentCredential>, body: &Request) -> Result<(), WireError> {
         let Some(agent) = agent else { return Ok(()) };
         let roster = self.roster().ok_or_else(|| err(ErrorCode::InvalidState, "本机还没有加入任何网络"))?;
@@ -1800,7 +1910,11 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     /// 命令行请求在某个节点上执行命令：打开执行，然后在命令行和执行之间转发。
-    async fn exec(&self, node: &str, spec: ExecSpec, agent: Option<AgentCredential>, server: CtlServer) {
+    async fn exec(&self, node: &str, spec: ExecSpec, agent: Option<AgentCredential>, server: CtlServer, reason: Option<String>) {
+        if reason.as_ref().is_some_and(|r| r.chars().count() > nexus_core_proto::approval::MAX_REASON_CHARS) {
+            let _ = server.tx.send(CtlResponse::Error(err(ErrorCode::InvalidInput, "理由最长 256 个字符"))).await;
+            return;
+        }
         let device = match self.resolve_for(node, agent.as_ref()) {
             Ok(d) => d,
             Err(e) => {
@@ -1809,7 +1923,7 @@ impl<T: Transport, S: System> Node<T, S> {
             }
         };
         if device.node_id == self.me() {
-            if let Err(e) = self.authorize_local(agent.as_ref(), &Request::Exec(spec.clone())) {
+            if let Err(e) = self.authorize_local_wait(agent.as_ref(), &exec_body(&spec, reason.as_deref())).await {
                 let _ = server.tx.send(CtlResponse::Error(e)).await;
                 return;
             }
@@ -1830,11 +1944,17 @@ impl<T: Transport, S: System> Node<T, S> {
             futures_util::future::join(self.serve_exec(far, spec), client).await;
             return;
         }
-        for attempt in 0..2 {
-            let failure = match self.open_stream(&device, Request::Exec(spec.clone()), agent.as_ref()).await {
+        let mut reason = reason;
+        for attempt in 0..3 {
+            let failure = match self.open_stream(&device, exec_body(&spec, reason.as_deref()), agent.as_ref()).await {
                 Ok(stream) => return self.pump_exec(stream, server).await,
-                Err(OpenError::StaleRoster) if attempt == 0 => {
+                Err(OpenError::StaleRoster) if attempt < 2 => {
                     let _ = self.push_roster(device.node_id).await;
+                    continue;
+                }
+                // 对方版本较旧，不认识带理由的执行（19.7 之前）：不带理由再发一次（M12.1）。
+                Err(OpenError::Remote(e)) if e.code == ErrorCode::UnsupportedVersion && reason.is_some() => {
+                    reason = None;
                     continue;
                 }
                 Err(OpenError::StaleRoster) => internal("对方的名册始终比本机旧"),
@@ -1861,13 +1981,13 @@ impl<T: Transport, S: System> Node<T, S> {
             conn.set_priority(&mut stream, priority);
             let header = RequestHeader::new(self.roster_version(), principal, &body);
             write_msg(&mut stream, &header).await?;
-            let resp: Response = read_response(&mut stream).await?;
-            Ok::<_, io::Error>((stream, resp))
+            Ok::<_, io::Error>(stream)
         };
-        let (stream, resp) = tokio::time::timeout(REQUEST_TIMEOUT, open)
-            .await
-            .map_err(|_| OpenError::Io(io::Error::new(io::ErrorKind::TimedOut, "超时")))?
-            .map_err(OpenError::Io)?;
+        let timed_out = || OpenError::Io(io::Error::new(io::ErrorKind::TimedOut, "超时"));
+        let mut stream = tokio::time::timeout(REQUEST_TIMEOUT, open).await.map_err(|_| timed_out())?.map_err(OpenError::Io)?;
+        // agent 的请求可能在对方挂起等待审批（M12.1）：等回应的时限放宽到审批超时的上限。
+        let resp: Response =
+            tokio::time::timeout(reply_wait(agent), read_response(&mut stream)).await.map_err(|_| timed_out())?.map_err(OpenError::Io)?;
         match resp {
             Response::Ok => Ok(stream),
             Response::Error(e) if e.code == ErrorCode::StaleRoster => Err(OpenError::StaleRoster),
@@ -2032,13 +2152,15 @@ impl<T: Transport, S: System> Node<T, S> {
         if device.node_id == self.me() {
             let body = Request::SessionAttach { name: name.clone(), create, size };
             // agent 的会话要一直接受复查：授权通过后为它建立守卫。
-            let check = required_action(&body, &device.name).and_then(|action| {
-                self.authorize_local(agent.as_ref(), &body)?;
+            let check = async {
+                let action = required_action(&body, &device.name)?;
+                self.authorize_local_wait(agent.as_ref(), &body).await?;
                 let Some(a) = agent.as_ref() else { return Ok(None) };
                 let action = action.ok_or_else(|| internal("会话请求应当需要授权"))?;
                 let principal = self.principal_for(Some(a), &device, &body)?;
-                Ok(Some(Box::new(SessionGuard::new(self.me(), principal, action))))
-            });
+                Ok::<_, WireError>(Some(Box::new(SessionGuard::new(self.me(), principal, action))))
+            }
+            .await;
             let guard = match check {
                 Ok(guard) => guard,
                 Err(e) => {
@@ -2411,7 +2533,7 @@ impl<T: Transport, S: System> Node<T, S> {
 
     /// 对一个节点发出一次普通请求，限时完成。
     async fn call_node(&self, device: &Device, body: Request, agent: Option<&AgentCredential>) -> Result<Response, WireError> {
-        match tokio::time::timeout(REQUEST_TIMEOUT, self.request(device, body, agent)).await {
+        match tokio::time::timeout(reply_wait(agent), self.request(device, body, agent)).await {
             Ok(Ok((Response::Error(e), _))) => Err(e),
             Ok(Ok((resp, _))) => Ok(resp),
             Ok(Err(e)) => Err(err(ErrorCode::Unreachable, format!("连不上 {}：{e}", device.name))),
@@ -2422,7 +2544,7 @@ impl<T: Transport, S: System> Node<T, S> {
     async fn remote_session_list(&self, node: &str, agent: Option<&AgentCredential>) -> Result<Vec<SessionInfo>, WireError> {
         let device = self.resolve_for(node, agent)?;
         if device.node_id == self.me() {
-            self.authorize_local(agent, &Request::SessionList)?;
+            self.authorize_local_wait(agent, &Request::SessionList).await?;
             return Ok(self.session_list(|p| agent.is_none_or(|a| a.cert.can_see(p))));
         }
         match self.call_node(&device, Request::SessionList, agent).await? {
@@ -2490,7 +2612,7 @@ impl<T: Transport, S: System> Node<T, S> {
     async fn remote_services(&self, node: &str, agent: Option<&AgentCredential>) -> Result<(String, Vec<ServiceInfo>), WireError> {
         let device = self.resolve_for(node, agent)?;
         if device.node_id == self.me() {
-            self.authorize_local(agent, &Request::SvcList)?;
+            self.authorize_local_wait(agent, &Request::SvcList).await?;
             let list = self.service_list(&device.name, |a| agent.is_none_or(|ag| ag.cert.cert.grants.iter().any(|g| g.allows(a))));
             return Ok((device.name, list));
         }
@@ -2604,7 +2726,10 @@ impl<T: Transport, S: System> Node<T, S> {
             }
         };
         if device.node_id == self.me() {
-            let check = required_action(&body, &device.name).and_then(|_| self.authorize_local(agent.as_ref(), &body));
+            let check = match required_action(&body, &device.name) {
+                Ok(_) => self.authorize_local_wait(agent.as_ref(), &body).await,
+                Err(e) => Err(e),
+            };
             let addr = check.and_then(|()| self.service_addr(name).ok_or_else(|| err(ErrorCode::NotFound, format!("本机没有发布服务 {name}"))));
             let addr = match addr {
                 Ok(a) => a,
@@ -3259,7 +3384,7 @@ impl<T: Transport, S: System> Node<T, S> {
         let body = Request::SessionKill { name: name.to_string() };
         if device.node_id == self.me() {
             required_action(&body, &device.name)?;
-            self.authorize_local(agent, &body)?;
+            self.authorize_local_wait(agent, &body).await?;
             return self.session_kill(name);
         }
         match self.call_node(&device, body, agent).await? {

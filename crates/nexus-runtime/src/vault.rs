@@ -163,6 +163,11 @@ impl<T: Transport, S: System> Node<T, S> {
         match verdict.outcome {
             Outcome::Allow => Ok(PrincipalRef::Agent { id: agent.cert.cert.agent, label: agent.cert.cert.label.clone() }),
             Outcome::Deny(r) => Err(crate::denied(&r)),
+            // 本机读取 Vault 是同步的控制调用，M12.1 不在这里挂起等待审批：明确拒绝。
+            Outcome::Ask | Outcome::Approved => Err(err(
+                ErrorCode::Denied,
+                "访问被拒绝：读取 Vault 条目需要本人即时批准，但 Vault 读取暂不支持等待审批（M12.1 只支持经节点间请求的操作）",
+            )),
         }
     }
 
