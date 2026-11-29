@@ -552,13 +552,15 @@ nexus device set-approver phone on        # 在目标设备上让 phone 也能�
 - 在网页上审批（M12.2）：登记通行密钥时加审批授权，例如 `nexus web enroll --label phone --grant 'approval.*@**' --grant 'term.session.*@**' --grant 'node.info@**'`
   （只给某台设备就写 `approval.*@home/**`）。登录后页面顶部出现“待你审批”卡片，显示 agent、设备、操作摘要、理由和倒计时，
   可以“放行一次”“放行 10 分钟”或“拒绝”（可写说明）。页面每 3 秒刷新一次，关掉页面就不再提醒。
+- 在 Android 上审批（M12.3）：手机是管理设备，或在目标设备上 `nexus device set-approver <手机> on` 之后，VPN 运行时每张单子都会发一条“待审批”通知，
+  按钮同上；拒绝时可以直接在通知里写说明。Android 13 起第一次启动 VPN 会请求通知权限，拒绝就收不到审批通知。
 - 第一个有效裁决生效，之后对同一张单子的裁决是状态冲突（106）。
 - 超时没人裁决按拒绝处理：agent 得到 105 和 `approval_timeout`；被拒绝是 105 和 `denied_by_user`（带 `note`）；没有授权仍是 `denied`。
   `nexus mcp` 的结构化结果里同样有 `code` 区分这三种。
 - 审批单的生成（`ask`）、放行（`approved`）、拒绝和超时都记入目标设备的 `nexus audit`。
 - 审批单和限时放行只在目标设备的内存里，重启即失效；撤销 agent 后限时放行立即失效。
 - 等待审批的入口：节点间的请求（`exec`、终端会话、服务、出口、工作区同步等），以及 agent 在目标设备本机上的 `exec`、终端会话和服务。
-  本机的工作区读写和 Vault 读取暂不支持等待，命中 `--ask` 时直接拒绝并说明。Android 上的审批通知在 M12.3。
+  本机的工作区读写和 Vault 读取暂不支持等待，命中 `--ask` 时直接拒绝并说明。
 
 ## 8. 发布和使用服务
 
