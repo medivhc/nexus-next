@@ -21,7 +21,7 @@
 | 8 | 网页节点补齐：浏览工作区、新标签页打开网页服务、逐项同意后开放摄像头/麦克风/位置 |
 | 9 | 分享与凭据：临时分享（文件/目录、网页服务、只读终端，访客免登录打开 `#share=...`）；Vault（秘密加密后只同步到授权设备，按条目授权，取用有记录） |
 
-还没做：远程桌面、Android 应用内加入、Windows 的虚拟网卡。已知限制见手册的第 19 节。
+未完成项是 R78 网页远程桌面、R95–R99 即时审批、R107/R108 运行时固定出口与自适应选路；Android 加入、本地 VNC/RDP 透传和 Windows 虚拟网卡已有实现，但真实设备/异网仍待验收。详情见 [需求追踪矩阵](docs/requirements-matrix.md) 与手册第 19 节。
 **还没有在两台不同网络的真实设备上验证过**，步骤见 `docs/real-network-check.md`。
 
 ## 上手
@@ -48,6 +48,7 @@ nexus ssh-config >> ~/.ssh/config        # 之后 ssh/scp/git 用 home.nexus
 | --- | --- |
 | [docs/manual.md](docs/manual.md) | 用户手册：怎么工作、从零开始的三台设备、所有命令、维护和排查 |
 | [FEATURES.md](FEATURES.md) | 需求（R00–R112）和实现状态 |
+| [docs/requirements-matrix.md](docs/requirements-matrix.md) | 113 条需求的 Issue、PR 和验收追踪快照 |
 | [docs/anchor.md](docs/anchor.md) | 在 VPS 上部署锚点 |
 | [docs/unified-entry.md](docs/unified-entry.md) | 统一入口、路由规则、出口、`nexus run`、完整节点的细节 |
 | [docs/android.md](docs/android.md) | Android 应用的构建、安装和加入 |

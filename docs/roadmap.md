@@ -2,6 +2,10 @@
 
 依据：产品文档 v0.4（第 11 节可靠性、第 15 节路线「之后」）、手册第 19 节「已知限制」。2026-11-21 整理，2026-11-25 更新现状。
 
+## 需求与开发验收追踪（2026-11-29）
+
+以 [FEATURES.md](../FEATURES.md) 的 R 编号作为权威需求身份；[需求追踪矩阵](requirements-matrix.md) 同步 113 条需求、Issue、PR、验收限制。现有 105 条标为已实现，8 条待实现：R78 [#50](https://github.com/medivhc/nexus-next/issues/50)、R95–R99 [#51](https://github.com/medivhc/nexus-next/issues/51)、R107/R108 [#47](https://github.com/medivhc/nexus-next/issues/47)。R74 的 Vault 已知缺陷由 [#27](https://github.com/medivhc/nexus-next/issues/27) 追踪。Android [#43](https://github.com/medivhc/nexus-next/issues/43) 与 PR [#46](https://github.com/medivhc/nexus-next/pull/46) 仍待完成，后者报告 AOSP 模拟器通过但**尚未合入**；真机与异网不因模拟器通过而算完成。
+
 ## 现状
 
 阶段 0–5 完成（R01–R61），阶段 6 完成两项易用性改进：短加入码（R62、R63）、恢复管理设备（R64）。
