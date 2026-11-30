@@ -234,6 +234,8 @@ enum ProxyFail {
     Denied(String),
     /// 服务或主机不可达。
     Unreachable(String),
+    /// 本机无法解析目标或上游代理的地址。
+    Dns(String),
     /// 直连时对方拒绝。
     Refused(String),
 }
@@ -242,7 +244,7 @@ impl std::fmt::Display for ProxyFail {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Rejected => f.write_str("路由规则拒绝访问"),
-            Self::Denied(why) | Self::Unreachable(why) | Self::Refused(why) => f.write_str(why),
+            Self::Denied(why) | Self::Unreachable(why) | Self::Refused(why) | Self::Dns(why) => f.write_str(why),
         }
     }
 }
@@ -3339,7 +3341,7 @@ impl<T: Transport, S: System> Node<T, S> {
             Err(fail) => {
                 let reply = match fail {
                     ProxyFail::Rejected | ProxyFail::Denied(_) => socks5::Reply::NotAllowed,
-                    ProxyFail::Unreachable(_) => socks5::Reply::HostUnreachable,
+                    ProxyFail::Unreachable(_) | ProxyFail::Dns(_) => socks5::Reply::HostUnreachable,
                     ProxyFail::Refused(_) => socks5::Reply::ConnectionRefused,
                 };
                 client.write_all(&socks5::reply(reply)).await?;
@@ -3394,7 +3396,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 let (status, reason, why) = match fail {
                     ProxyFail::Rejected => (403, "Forbidden", format!("路由规则不允许访问 {target}")),
                     ProxyFail::Denied(why) => (403, "Forbidden", why),
-                    ProxyFail::Unreachable(why) | ProxyFail::Refused(why) => (502, "Bad Gateway", why),
+                    ProxyFail::Unreachable(why) | ProxyFail::Refused(why) | ProxyFail::Dns(why) => (502, "Bad Gateway", why),
                 };
                 client.write_all(&http::response(status, reason, &why)).await?;
                 client.shutdown().await
@@ -3486,7 +3488,7 @@ impl<T: Transport, S: System> Node<T, S> {
     async fn open_direct(&self, target: &Target) -> Result<Upstream<S::Tcp, <T::Conn as Connection>::Stream>, ProxyFail> {
         let ips = match &target.host {
             Host::Ip(ip) => vec![*ip],
-            Host::Name(name) => self.system.resolve(name).await.map_err(|e| ProxyFail::Unreachable(format!("解析不了 {name}：{e}")))?,
+            Host::Name(name) => self.system.resolve(name).await.map_err(|e| ProxyFail::Dns(format!("解析不了 {name}：{e}")))?,
         };
         let mut last = format!("{target} 没有地址");
         for ip in ips {
@@ -3543,7 +3545,7 @@ impl<T: Transport, S: System> Node<T, S> {
             .ok_or_else(|| ProxyFail::Unreachable(format!("上游代理的地址不对：{upstream}")))?;
         let ips = match &up.host {
             Host::Ip(ip) => vec![*ip],
-            Host::Name(name) => self.system.resolve(name).await.map_err(|e| ProxyFail::Unreachable(format!("解析不了上游代理 {name}：{e}")))?,
+            Host::Name(name) => self.system.resolve(name).await.map_err(|e| ProxyFail::Dns(format!("解析不了上游代理 {name}：{e}")))?,
         };
         for ip in ips {
             if let Ok(c) = self

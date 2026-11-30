@@ -238,7 +238,7 @@ impl<T: Transport, S: System> Node<T, S> {
                     return Ok(value);
                 }
                 // 对方不允许（没开出口、没授权）：同样换一台满足约束的。
-                Err(ProxyFail::Unreachable(why) | ProxyFail::Denied(why) | ProxyFail::Refused(why)) => {
+                Err(ProxyFail::Unreachable(why) | ProxyFail::Denied(why) | ProxyFail::Refused(why) | ProxyFail::Dns(why)) => {
                     self.mark_exit_failed(&device);
                     trace.fallback("eligible_exit_failed");
                     last = Some(format!("{device}：{why}"));

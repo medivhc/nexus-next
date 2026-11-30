@@ -456,3 +456,25 @@ async fn exit_policy_edit_during_open_blocks_retry_under_a_new_revision() {
     assert_eq!(flow.error_code.as_deref(), Some("policy_changed_during_retry"));
     assert!(flow.path_kind.is_none());
 }
+
+#[tokio::test]
+async fn tun_flow_distinguishes_dns_failure_from_unattributed_application() {
+    let node = Node::new(TestTransport::default(), TestSystem(Rc::default()), "phone").unwrap();
+    let mut pool = FakePool::new([198, 18, 0, 0].into(), 16).unwrap();
+    let requested = "unavailable.test";
+    let dst = SocketAddr::new(pool.assign(requested).into(), 443);
+    node.enable_tun("test", pool);
+    let (_client, stream) = tokio::io::duplex(1024);
+    let routing = TunRouting::Application { outbound: None, app_id: Some("org.example.probe".into()) };
+    node.serve_tun_udp(Box::new(stream), dst, routing).await;
+    node.record_blocked_tun(dst, FlowProtocol::Udp, "unattributed_application");
+    let records = node.flow_records(0);
+    assert_eq!(records[0].outcome, FlowOutcome::Blocked);
+    assert_eq!(records[0].error_code.as_deref(), Some("unattributed_application"));
+    assert!(records[0].app_id.is_none());
+    assert_eq!(records[1].outcome, FlowOutcome::Failed);
+    assert_eq!(records[1].error_code.as_deref(), Some("dns_resolution_failed"));
+    assert_eq!(records[1].app_id.as_deref(), Some("org.example.probe"));
+    assert!(!records[1].target.contains(requested));
+    assert!(records.iter().all(|f| f.path_kind.is_none()));
+}

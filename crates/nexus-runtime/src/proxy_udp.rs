@@ -115,7 +115,7 @@ impl<T: Transport, S: System> Node<T, S> {
                         .system
                         .resolve(name)
                         .await
-                        .map_err(|e| ProxyFail::Unreachable(format!("解析不了 {name}：{e}")))?,
+                        .map_err(|e| ProxyFail::Dns(format!("解析不了 {name}：{e}")))?,
                 };
                 let mut last = format!("{target} 没有地址");
                 for ip in ips {

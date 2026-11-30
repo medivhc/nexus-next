@@ -123,6 +123,7 @@ impl FlowTrace {
             ProxyFail::Rejected => self.blocked("rule_rejected"),
             ProxyFail::Denied(_) => self.blocked("authorization_denied"),
             ProxyFail::Unreachable(_) => self.0.error_code = Some("unreachable".into()),
+            ProxyFail::Dns(_) => self.0.error_code = Some("dns_resolution_failed".into()),
             ProxyFail::Refused(_) => self.0.error_code = Some("connection_refused".into()),
         }
     }
