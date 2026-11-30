@@ -1870,7 +1870,8 @@ where
 #[macro_export]
 macro_rules! scenario {
     // 只适用于真实后端的场景（例如需要系统自带的程序）：仿真版本标为忽略并写明原因。
-    (name: $name:ident, covers: $covers:literal, nodes: [$($node:literal),+], sim: (pending $why:literal), real: yes, run: $body:expr $(,)?) => {
+    // 真实版本也可以标为 pending（例如要本机上另外装的服务端，只手动运行）。
+    (name: $name:ident, covers: $covers:literal, nodes: [$($node:literal),+], sim: (pending $why:literal), real: $real:tt, run: $body:expr $(,)?) => {
         mod $name {
             #[allow(unused_imports)]
             use super::*;
@@ -1879,7 +1880,7 @@ macro_rules! scenario {
             #[ignore = $why]
             fn sim() {}
 
-            $crate::__real_test!(yes, [$($node),+], $body);
+            $crate::__real_test!($real, [$($node),+], $body);
         }
     };
     (name: $name:ident, covers: $covers:literal, nodes: [$($node:literal),+], real: $real:tt, run: $body:expr $(,)?) => {

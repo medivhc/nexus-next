@@ -324,7 +324,7 @@ fn powershell(script: &str) -> io::Result<()> {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows, target_os = "android")))]
 fn configure_resolver(name: &str, pool: &FakePool) -> ResolverGuard {
     eprintln!("nexus daemon: 完整节点 {name}：名字服务在 {}，请把 .internal 的查询交给它", pool.dns());
     ResolverGuard { undo: None }

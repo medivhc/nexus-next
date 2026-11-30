@@ -146,6 +146,8 @@ class Runner:
         time.sleep(1.5)
         self.adb("logcat", "-c")
         self.adb("shell", "appops", "set", PKG, "ACTIVATE_VPN", "allow", check=False)
+        # Android 13 起应用一启动就问通知权限（审批通知要用），弹窗会挡住界面。
+        self.adb("shell", "pm", "grant", PKG, "android.permission.POST_NOTIFICATIONS", check=False)
         self.adb("shell", "test -c /dev/tun || (mknod /dev/tun c 10 200 && chmod 666 /dev/tun)", check=False)
         self.adb(
             "shell", "am", "start", "-S", "-n", f"{PKG}/.MainActivity",

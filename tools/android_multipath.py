@@ -113,6 +113,8 @@ class MP:
         self.adb("uninstall", PKG, check=False)
         self.adb("install", "-r", "-g", self.a.apk, timeout=180)
         self.adb("shell", "appops", "set", PKG, "ACTIVATE_VPN", "allow")
+        # Android 13 起应用一启动就问通知权限（审批通知要用），弹窗会挡住界面。
+        self.adb("shell", "pm", "grant", PKG, "android.permission.POST_NOTIFICATIONS", check=False)
         self.adb("push", self.a.cli, PHONE_CLI)
         self.adb("shell", "chmod", "755", PHONE_CLI)
         self.adb("logcat", "-c", check=False)

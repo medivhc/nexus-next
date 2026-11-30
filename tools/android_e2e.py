@@ -209,9 +209,18 @@ class E2E:
         time.sleep(1)
         self.adb("shell", "pm", "clear", PKG, check=False)
         self.adb("shell", "appops", "set", PKG, "ACTIVATE_VPN", "allow")
+        # Android 13 起应用一启动就问通知权限（审批通知要用），弹窗会挡住界面。
+        self.adb("shell", "pm", "grant", PKG, "android.permission.POST_NOTIFICATIONS", check=False)
         self.adb("shell", "input", "keyevent", "KEYCODE_WAKEUP", check=False)
+        # 短加入码要碰头服务：在本机起一个最简单的（同 android_join_e2e.py），手机经 adb reverse 连它，
+        # 不依赖手机能不能连到公共的碰头服务。
+        from android_join_e2e import rendezvous_server
+        rv = rendezvous_server()
+        port = rv.server_port
+        self.adb("reverse", f"tcp:{port}", f"tcp:{port}", check=False)
         self.adb("shell", "am", "start", "-n", f"{PKG}/.MainActivity",
-                 "--es", "name", "phone", "--es", "relay", "disabled")
+                 "--es", "name", "phone", "--es", "relay", "disabled",
+                 "--es", "rendezvous", f"http://127.0.0.1:{port}/pkarr")
         # 最多 10 次 dump：拿到加入标题+短码就停，绝不多抓。
         nodes, code, msg = [], "", ""
         for _ in range(10):
@@ -347,9 +356,11 @@ class E2E:
                 time.sleep(5)
         # 测试里不弹 VPN 授权对话框：直接给应用 VPN 授权（等同于用户点了「确定」）。
         self.adb("shell", "appops", "set", PKG, "ACTIVATE_VPN", "allow")
+        # Android 13 起应用一启动就问通知权限（审批通知要用），弹窗会挡住界面。
+        self.adb("shell", "pm", "grant", PKG, "android.permission.POST_NOTIFICATIONS", check=False)
         # 屏幕调高：加入界面的二维码占 720 像素，默认高度下长码和按钮被挤出屏幕，
-        # 而滚动会在界面每 2 秒刷新时被重置，干脆一屏放下。
-        self.adb("shell", "wm", "size", "720x2200", check=False)
+        # 而滚动会在界面每 2 秒刷新时被重置，干脆一屏放下。首页上面还有 VPN 和电源模式两张卡片，要 3000 高。
+        self.adb("shell", "wm", "size", "720x3000", check=False)
         self.adb("push", self.a.cli, PHONE_CLI)
         self.adb("shell", "chmod", "755", PHONE_CLI)
 
