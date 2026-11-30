@@ -424,3 +424,35 @@ async fn udp_exit_policy_blocks_instead_of_drifting_or_going_direct() {
     let explained = node.exit_policy_decide("jpo").unwrap();
     assert!(matches!(explained, nexus_net_core::policy::PolicyDecision::Blocked { .. }), "{explained:?}");
 }
+
+#[tokio::test]
+async fn exit_policy_edit_during_open_blocks_retry_under_a_new_revision() {
+    // covers: R120
+    let node = Node::new(TestTransport::default(), TestSystem(Rc::default()), "phone").unwrap();
+    let key = SecretKey::from_seed([3; 32]);
+    let devices = [("phone", node.me()), ("jp", NodeId([7; 32])), ("us", NodeId([8; 32]))]
+        .map(|(name, node_id)| Device { node_id, name: name.into(), role: DeviceRole::Member, added_at: Timestamp(0) });
+    let roster = Roster { root: key.public(), version: 1, anchor: None, web_keys: Vec::new(), revoked_agents: Vec::new(), devices: devices.into() };
+    node.trust.borrow_mut().roster = Some(roster.sign(&key));
+    let fixed = |device: &str| nexus_net_core::policy::PolicyConstraint { fixed_exit: Some(device.to_owned()), ..Default::default() };
+    node.ctl_exit_policy_set("fixed".into(), fixed("jp")).unwrap();
+    let target = Target::parse("192.0.2.20:443").unwrap();
+    let decision = route::Decision::Default(Outbound::Policy("fixed".into()));
+    let mut trace = node.flow_trace("tun", FlowProtocol::Udp, &target, None, &decision, false);
+
+    let mut attempted = Vec::new();
+    let result = node.via_exit_policy("fixed", &mut trace, |device| {
+        attempted.push(device);
+        node.ctl_exit_policy_set("fixed".into(), fixed("us")).unwrap();
+        std::future::ready(Err::<((), SelectedPath), _>(ProxyFail::Unreachable("fixture stopped".into())))
+    }).await;
+
+    assert!(matches!(result, Err(ProxyFail::Unreachable(_))));
+    assert_eq!(attempted, ["jp"]);
+    node.finish_flow(trace, None);
+    let flow = &node.flow_records(1)[0];
+    assert_eq!(flow.exit_device.as_deref(), Some("jp"));
+    assert_eq!(flow.outcome, FlowOutcome::Blocked);
+    assert_eq!(flow.error_code.as_deref(), Some("policy_changed_during_retry"));
+    assert!(flow.path_kind.is_none());
+}

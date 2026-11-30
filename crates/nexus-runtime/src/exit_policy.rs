@@ -211,7 +211,10 @@ impl<T: Transport, S: System> Node<T, S> {
                 trace.detail("出口重试前策略已更新，请重新连接以应用当前规则");
                 return Err(ProxyFail::Unreachable("出口重试前策略已更新".into()));
             }
-            let decision = self.exit_policy_decide(name).map_err(|e| ProxyFail::Unreachable(e.message))?;
+            let decision = self.exit_policy_decide(name).map_err(|e| {
+                trace.blocked("exit_policy_unavailable");
+                ProxyFail::Unreachable(e.message)
+            })?;
             let device = match decision {
                 PolicyDecision::Selected { device, reason, .. } => {
                     trace.detail(&reason);
