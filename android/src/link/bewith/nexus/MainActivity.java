@@ -540,7 +540,18 @@ public class MainActivity extends Activity {
         brand.setTextSize(20);
         brand.setTextColor(COLOR_TEXT);
         brand.setTypeface(Typeface.DEFAULT_BOLD);
-        topBar.addView(brand);
+        topBar.addView(brand, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Button management = new Button(this);
+        management.setText("设备与服务");
+        management.setAllCaps(false);
+        management.setContentDescription("device_management");
+        management.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View view) {
+                startActivity(new Intent(MainActivity.this, ManagementActivity.class));
+            }
+        });
+        topBar.addView(management);
         root.addView(topBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         // 中部内容容器（4 个 Tab 页）

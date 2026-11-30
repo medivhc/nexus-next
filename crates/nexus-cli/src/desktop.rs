@@ -323,7 +323,7 @@ fn spawn_detached(cmd: &mut std::process::Command) -> std::io::Result<()> {
 }
 
 /// 启动查看器：`$NEXUS_DESKTOP_VIEWER`（地址作为最后一个参数），否则按系统挑第一个能启动的。
-fn launch_viewer(proto: &str, port: u16) -> std::io::Result<()> {
+pub(crate) fn launch_viewer(proto: &str, port: u16) -> std::io::Result<()> {
     if let Some(v) = std::env::var("NEXUS_DESKTOP_VIEWER").ok().filter(|v| !v.trim().is_empty()) {
         return spawn_detached(std::process::Command::new(v).arg(format!("{proto}://127.0.0.1:{port}")));
     }
