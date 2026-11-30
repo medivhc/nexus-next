@@ -133,7 +133,7 @@
 
 | R119 | 已发布服务的可达性与响应延迟 | 待实现 | [#62](https://github.com/medivhc/nexus-next/issues/62) | 本文档 PR（仅规格） | 需服务级 connect/HTTP TTFB 分层指标，权限、限频及失败注入；真机 NOT_RUN |
 | R120 | 单条连接的规则、出口与实际路径追溯 | 待实现 | [#62](https://github.com/medivhc/nexus-next/issues/62)、[#47](https://github.com/medivhc/nexus-next/issues/47) | 本文档 PR（仅规格） | 必须通过出口端/目标端观察验证实际路径和 fail-closed，不能用 route explain 静态结果代替 |
-| R121 | 跨平台设备到服务的统一 UI | 待实现 | [#62](https://github.com/medivhc/nexus-next/issues/62) | 本文档 PR（仅规格） | Android+Windows/Linux 设备/路径/服务闭环、CLI 同源；真实异网设备 NOT_RUN |
+| R121 | 跨平台设备到服务的统一 UI | 待实现 | [#62](https://github.com/medivhc/nexus-next/issues/62) | 本文档 PR（仅规格） | Android+Windows/Linux 本机控制台与浏览器 WebNode 远程门户共用展示层和只读 DTO；Browser Passkey/WASM/Anchor 授权与路径差异必须保留；真实异网设备 NOT_RUN |
 
 ## 需求追踪规则
 
