@@ -34,6 +34,8 @@ scenario! {
         assert!(p["connect_ms"].is_number() && p["ttfb_ms"].is_number() && p["total_ms"].is_number(), "{p}");
         assert!(p["observed_at"].is_number(), "{p}");
         assert!(!p.to_string().contains("response body"));
+        let repeat = w.cli_ok("laptop", &["service", "health", "home/web", "--probe"]).await;
+        assert_eq!(repeat["error"], "rate_limited", "{repeat}");
         let read = w.cli_ok("laptop", &["service", "health", "home/web"]).await;
         assert_eq!(read, p);
         let publisher = w.cli_ok("home", &["service", "health", "home/web"]).await;
@@ -41,8 +43,6 @@ scenario! {
         assert_eq!(publisher["reachable"], true, "{publisher}");
         let denied = w.cli("laptop", &["--agent", cred, "service", "health", "home/web", "--json"]).await;
         assert_eq!(denied.code, 105, "{}", denied.stderr);
-        let repeat = w.cli_ok("laptop", &["service", "health", "home/web", "--probe"]).await;
-        assert_eq!(repeat["error"], "rate_limited", "{repeat}");
 
         w.cli_ok("home", &["service", "health-check", "web", "--http-path", "/ready"]).await;
         let changed = w.cli_ok("laptop", &["service", "health", "home/web"]).await;
