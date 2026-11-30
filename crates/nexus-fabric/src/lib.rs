@@ -66,6 +66,11 @@ pub trait Transport {
         let _ = node;
         Vec::new()
     }
+    /// The only advertised addresses use relays whose exact URLs have a recorded failure.
+    /// With incomplete observations, return false and let the caller report a generic connection failure.
+    fn known_relay_unavailable(&self, _node: NodeId) -> bool {
+        false
+    }
     /// 是否知道本机的网络接口（M5.2）。仿真不知道。
     fn has_interfaces(&self) -> bool {
         false

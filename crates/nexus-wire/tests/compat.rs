@@ -169,6 +169,7 @@ fn request_samples() -> Vec<(&'static str, Request)> {
         },
         Request::WithReason { reason: "清理卡住的构建".into(), body: Box::new(Request::SessionKill { name: "build".into() }) },
         Request::ApprovalRules,
+        Request::SvcHealth { name: "web".into(), probe: false },
     ];
     all.into_iter()
         .map(|r| {
@@ -211,10 +212,21 @@ fn request_samples() -> Vec<(&'static str, Request)> {
                 Request::ExecWithReason { .. } => "request.exec_with_reason",
                 Request::WithReason { .. } => "request.with_reason",
                 Request::ApprovalRules => "request.approval_rules",
+                Request::SvcHealth { .. } => "request.svc_health",
             };
             (name, r)
         })
         .collect()
+}
+
+fn service_health() -> ServiceHealth {
+    ServiceHealth {
+        device: "home".into(), service: "web".into(), protocol: Some("http".into()),
+        probe_type: Some(ServiceProbeType::HttpHead), reachable: Some(true),
+        connect_ms: Some(9), ttfb_ms: Some(99), total_ms: Some(107), http_status: Some(200),
+        observed_at: Some(Timestamp(123)), state: ServiceHealthState::Observed,
+        error: None, source: "laptop".into(), revision: Some([7; 16]),
+    }
 }
 
 fn response_samples() -> Vec<(&'static str, Response)> {
@@ -287,6 +299,8 @@ fn response_samples() -> Vec<(&'static str, Response)> {
             note: "今天别动 home".into(),
             until: Timestamp(600_100),
         }]),
+        Response::ServiceHealth(service_health()),
+        Response::ServiceHealthStarted(service_health()),
     ];
     all.into_iter()
         .map(|r| {
@@ -313,6 +327,8 @@ fn response_samples() -> Vec<(&'static str, Response)> {
                 Response::ApprovalDecided { .. } => "response.approval_decided",
                 Response::ApprovalGrantsRevoked { .. } => "response.approval_grants_revoked",
                 Response::ApprovalRules(_) => "response.approval_rules",
+                Response::ServiceHealth(_) => "response.service_health",
+                Response::ServiceHealthStarted(_) => "response.service_health_started",
             };
             (name, r)
         })
@@ -388,6 +404,13 @@ fn encoded_samples() -> BTreeMap<&'static str, Vec<u8>> {
     envelope.minor = 0;
     out.insert("envelope.response", postcard::to_allocvec(&envelope).unwrap());
     out.insert("frame.input_resize", postcard::to_allocvec(&Input::Resize(size())).unwrap());
+    for (name, event) in [
+        ("health.first_byte", ServiceHealthEvent::FirstByte),
+        ("health.success", ServiceHealthEvent::Finished(Ok(204))),
+        ("health.failure", ServiceHealthEvent::Finished(Err(ServiceHealthError::ResponseTimeout))),
+    ] {
+        out.insert(name, postcard::to_allocvec(&event).unwrap());
+    }
     let audit = PrincipalRef::Agent { id: key(8).public(), label: "ci".into() };
     out.insert("audit.principal_agent", postcard::to_allocvec(&audit).unwrap());
     out
@@ -405,6 +428,7 @@ fn round_trips(name: &str, bytes: &[u8]) -> bool {
         "principal" => rt::<RequestHeader>(bytes),
         "envelope" => rt::<ResponseEnvelope>(bytes),
         "frame" => rt::<Input>(bytes),
+        "health" => rt::<ServiceHealthEvent>(bytes),
         "audit" => rt::<PrincipalRef>(bytes),
         other => panic!("fixtures 里有不认识的种类 {other}"),
     }
