@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import { errorText, openService, query } from "./api";
 import type { Device, Flow, Path, Service, ServiceHealth } from "./api";
@@ -278,15 +278,35 @@ function Flows({ refresh }: { refresh: number }) {
   const state = useRequest(() => query("flows", {}), [refresh]);
   const [selection, setSelection] = useState<string>();
   const [filter, setFilter] = useState("");
+  const [group, setGroup] = useState<"app" | "target">("app");
   return (
     <section className="panel">
       <Response state={state}>
         {({ flows }) => {
           const matches = flows.filter((flow) => [flow.target, flow.app_id, flow.protocol].some((item) => String(item ?? "").toLowerCase().includes(filter.trim().toLowerCase())));
           const selected = matches.find((flow) => String(flow.flow_id) === selection) ?? matches[0];
+          const groups = new Map<string, number>();
+          for (const flow of matches) {
+            const name = group === "app" ? flow.app_id ?? "未知应用" : flow.target ?? "未知目标";
+            groups.set(name, (groups.get(name) ?? 0) + 1);
+          }
           return (
             <>
               <label className="field">按目标、应用或协议筛选<input value={filter} onChange={(event) => setFilter(event.target.value)} /></label>
+              {matches.length > 0 && (
+                <details>
+                  <summary>分组统计 · 最近 {matches.length} 条匹配记录</summary>
+                  <label className="field">统计依据
+                    <select value={group} onChange={(event) => setGroup(event.target.value === "target" ? "target" : "app")}>
+                      <option value="app">应用</option>
+                      <option value="target">脱敏目标</option>
+                    </select>
+                  </label>
+                  <dl className="facts flow-summary">
+                    {Array.from(groups).map(([name, count]) => <Fragment key={name}><dt>{name}</dt><dd>{count} 条</dd></Fragment>)}
+                  </dl>
+                </details>
+              )}
               <div className="flow-layout">
                 {matches.length > 0 ? (
                   <ul className="choices" aria-label="连接列表">
@@ -322,6 +342,7 @@ function FlowDetail({ flow }: { flow: Flow }) {
         <dt>策略版本</dt><dd>{flow.policy_version}</dd>
         <dt>策略决策</dt><dd>{flow.decision}</dd>
         <dt>授权出口</dt><dd>{flow.exit_device ?? flow.exit_identity ?? "未记录"}</dd>
+        {flow.exit_device && flow.exit_identity && <><dt>出口身份</dt><dd>{flow.exit_identity}</dd></>}
         <dt>实际路径</dt><dd>{pathKind(flow.path_kind)}{flow.path_id && <> · {flow.path_id}</>}</dd>
         <dt>路径观测范围</dt><dd>{flow.path_scope === "overlay" ? "Nexus 链路" : flow.path_scope === "target" ? "到目标" : "未记录"}</dd>
         <dt>路径采样时间</dt><dd>{observationTime(flow.path_observed_at)}</dd>

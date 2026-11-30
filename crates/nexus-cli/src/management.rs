@@ -284,7 +284,11 @@ pub async fn open_desktop_service(
 ) -> Result<OpenedService, Error> {
     let info = authorized_service(&ctl, &device, &service).await?;
     if info.proto == "udp" {
-        return Err(Error::new("udp_requires_tun", "UDP 服务请在完整节点中按设备和服务名访问"));
+        if matches!(call_local(&ctl, CtlRequest::TunShow).await?, CtlResponse::Tun(Some(_))) {
+            let address = format!("udp://{service}.{device}.internal");
+            return Ok(OpenedService { address, launched: false, note: None });
+        }
+        return Err(Error::new("udp_requires_tun", "请先启动 Nexus 完整节点，再通过服务地址访问 UDP"));
     }
     if !matches!(info.proto.as_str(), "tcp" | "http" | "vnc" | "rdp") {
         return Err(Error::new("unsupported_protocol", "本机管理界面不支持打开此协议"));
