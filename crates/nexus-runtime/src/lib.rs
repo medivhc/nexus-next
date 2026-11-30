@@ -38,6 +38,7 @@ mod drive;
 mod adaptive;
 mod exit_policy;
 mod proxy_udp;
+mod service_health;
 mod share;
 mod vault;
 
@@ -82,6 +83,7 @@ enum Dispatch {
     Session { name: String, create: bool, size: Size, guard: Option<Box<SessionGuard>> },
     Pipe { addr: std::net::SocketAddr, name: String },
     Datagram { addr: std::net::SocketAddr, name: String },
+    ServiceHealth { peer: NodeId, name: String },
     Exit { target: Target },
     ExitDatagram { target: Target },
     DriveGet { hashes: Vec<[u8; 32]> },
@@ -443,7 +445,7 @@ fn required_action(body: &Request, node: &str) -> Result<Option<Action>, WireErr
         Request::HardwareList | Request::HardwareCapture { .. } => {
             return Err(err(ErrorCode::Denied, "常驻设备不提供网页硬件能力"));
         }
-        Request::SvcConnect { name } | Request::SvcDatagram { name } => {
+        Request::SvcConnect { name } | Request::SvcDatagram { name } | Request::SvcHealth { name, .. } => {
             if !valid_segment(name) {
                 return Err(err(ErrorCode::InvalidInput, format!("服务名 {name:?} 不合法：只能用字母、数字、- 和 _")));
             }
@@ -652,6 +654,7 @@ pub struct Node<T, S: System> {
     web_enrolls: RefCell<HashMap<[u8; 16], PendingWebEnroll>>,
     /// 本机发布的服务（M3.1）。
     services: RefCell<Vec<PublishedService>>,
+    service_health: service_health::HealthState,
     /// 本机是否开放出口（M3.3）。
     exit_enabled: Cell<bool>,
     /// 本机的路由规则（M3.2）。
@@ -706,6 +709,7 @@ impl<T: Transport, S: System> Node<T, S> {
         let (push_tx, push_rx) = mpsc::unbounded_channel();
         let (spawn_tx, spawn_rx) = mpsc::unbounded_channel();
         let services = load::<_, Vec<PublishedService>>(&system, KEY_SERVICES)?.unwrap_or_default();
+        let service_health = service_health::HealthState::load(&system)?;
         let routes = load::<_, RouteTable>(&system, KEY_ROUTES)?.unwrap_or_default();
         let dns_rules = load::<_, DnsRuleTable>(&system, KEY_DNS_RULES)?.unwrap_or_default();
         let http_rules = load::<_, HttpRuleTable>(&system, KEY_HTTP_RULES)?.unwrap_or_default();
@@ -738,6 +742,7 @@ impl<T: Transport, S: System> Node<T, S> {
             tun_tx,
             tun_rx: RefCell::new(Some(tun_rx)),
             services: RefCell::new(services),
+            service_health,
             sessions: RefCell::default(),
             next_client: Cell::new(1),
             spawn_tx,
@@ -1064,6 +1069,7 @@ impl<T: Transport, S: System> Node<T, S> {
             }
             Dispatch::Pipe { addr, name } => return self.serve_pipe(stream, addr, &name).await,
             Dispatch::Datagram { addr, name } => return self.serve_datagram(stream, addr, &name).await,
+            Dispatch::ServiceHealth { peer, name } => return self.serve_health(stream, peer, &name).await,
             Dispatch::Exit { target } => return self.serve_exit(stream, target).await,
             Dispatch::ExitDatagram { target } => return self.serve_exit_datagram(stream, target).await,
             Dispatch::DriveGet { hashes } => return self.serve_drive_get(stream, hashes).await,
@@ -1200,6 +1206,18 @@ impl<T: Transport, S: System> Node<T, S> {
                 true => return Dispatch::DrivePush { ws, head, count },
                 false => Response::Error(err(ErrorCode::NotFound, format!("{me} 上没有工作区 {ws}"))),
             },
+            Request::SvcHealth { name, probe } => {
+                if probe {
+                    if web {
+                        return Dispatch::Reply(Response::Error(err(ErrorCode::Denied, "网页门户只查询已观测的健康结果")));
+                    }
+                    return Dispatch::ServiceHealth { peer, name };
+                }
+                match self.publisher_health(&name) {
+                    Ok(report) => Response::ServiceHealth(report),
+                    Err(e) => Response::Error(e),
+                }
+            }
             Request::SvcConnect { name } => match self.services.borrow().iter().find(|s| s.name == name).map(|s| (s.addr, s.proto == "udp")) {
                 Some((_, true)) => Response::Error(err(
                     ErrorCode::InvalidInput,
@@ -1541,6 +1559,15 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::Connect { node, name } => return self.connect(&node, &name, agent, server).await,
             CtlRequest::Publish { name, addr, proto, env } => self.publish(name, addr, proto, env).map(|path| CtlResponse::Published { path }),
             CtlRequest::Unpublish { name } => self.unpublish(&name).map(|()| CtlResponse::Ok),
+            CtlRequest::ServiceHealth { node, name, probe } => {
+                let cancelled = server.tx.clone();
+                let result = tokio::select! {
+                    _ = cancelled.closed() => return,
+                    result = self.ctl_service_health(&node, &name, probe, agent_ref) => result,
+                };
+                result.map(CtlResponse::ServiceHealth)
+            }
+            CtlRequest::ServiceHealthConfigure { name, check } => self.health_configure(&name, check).map(|()| CtlResponse::Ok),
             CtlRequest::Services { node } => {
                 self.remote_services(&node, agent_ref).await.map(|(node, services)| CtlResponse::Services { node, services })
             }
@@ -1618,6 +1645,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 | CtlRequest::AnchorShow
                 | CtlRequest::Publish { .. }
                 | CtlRequest::Unpublish { .. }
+                | CtlRequest::ServiceHealthConfigure { .. }
                 | CtlRequest::RouteAdd { .. }
                 | CtlRequest::RouteRm { .. }
                 | CtlRequest::ExitSet { .. }
@@ -2086,6 +2114,21 @@ impl<T: Transport, S: System> Node<T, S> {
         body: Request,
         agent: Option<&AgentCredential>,
     ) -> Result<<T::Conn as Connection>::Stream, OpenError> {
+        let (resp, stream) = self.open_stream_reply(to, body, agent).await?;
+        match resp {
+            Response::Ok => Ok(stream),
+            Response::Error(e) if e.code == ErrorCode::StaleRoster => Err(OpenError::StaleRoster),
+            Response::Error(e) => Err(OpenError::Remote(e)),
+            other => Err(OpenError::Remote(internal(format!("对方的回应无法理解：{other:?}")))),
+        }
+    }
+
+    async fn open_stream_reply(
+        &self,
+        to: &Device,
+        body: Request,
+        agent: Option<&AgentCredential>,
+    ) -> Result<(Response, <T::Conn as Connection>::Stream), OpenError> {
         let principal = self.principal_for(agent, to, &body).map_err(OpenError::Remote)?;
         let priority = body.class().priority();
         let open = async {
@@ -2101,12 +2144,7 @@ impl<T: Transport, S: System> Node<T, S> {
         // agent 的请求可能在对方挂起等待审批（M12.1）：等回应的时限放宽到审批超时的上限。
         let resp: Response =
             tokio::time::timeout(reply_wait(agent), read_response(&mut stream)).await.map_err(|_| timed_out())?.map_err(OpenError::Io)?;
-        match resp {
-            Response::Ok => Ok(stream),
-            Response::Error(e) if e.code == ErrorCode::StaleRoster => Err(OpenError::StaleRoster),
-            Response::Error(e) => Err(OpenError::Remote(e)),
-            other => Err(OpenError::Remote(internal(format!("对方的回应无法理解：{other:?}")))),
-        }
+        Ok((resp, stream))
     }
 
     /// 调用方一侧：把命令行的输入送到执行端，把执行事件送回命令行，直到命令结束。
@@ -2692,13 +2730,14 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     fn unpublish(&self, name: &str) -> Result<(), WireError> {
+        // Clear the publisher's opt-in before the name can be published again.
+        self.health_configure(name, None)?;
         let mut services = self.services.borrow_mut();
-        let before = services.len();
-        services.retain(|s| s.name != name);
-        if services.len() == before {
-            return Err(err(ErrorCode::NotFound, format!("没有发布服务 {name}")));
-        }
-        save(&self.system, KEY_SERVICES, &*services).map_err(internal)
+        let mut next = services.clone();
+        next.retain(|s| s.name != name);
+        save(&self.system, KEY_SERVICES, &next).map_err(internal)?;
+        *services = next;
+        Ok(())
     }
 
     fn my_name(&self) -> Result<String, WireError> {
