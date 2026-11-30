@@ -7,7 +7,7 @@ nexus service health home/web --probe
 nexus service health home/web --json
 ```
 
-查询已有观测不访问服务端口。调用通过既有 `svc.connect@home/svc/web` 权限校验，仍可随名册撤销而失效。浏览器可以读取被授权服务在发布节点的观测。设备离线或测不到时界面显示未知。
+查询已有观测不访问服务端口。调用通过既有 `svc.connect@home/svc/web` 权限校验，仍可随名册撤销而失效。浏览器可以读取被授权服务在发布节点的观测。设备离线或测不到时界面显示未知。只有连接失败且所有已知候选中继都有失败观测时，结果才标注中继不可用。
 
 HTTP 发布方在本机登记一个专门用于健康检查的 HEAD 路径。没有设置时只检查 TCP 建连。
 

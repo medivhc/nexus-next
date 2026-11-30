@@ -22,6 +22,7 @@ const MAX_IN_FLIGHT: usize = 4;
 const MAX_PROBES: usize = 24;
 const MAX_METERED_PROBES: usize = 6;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const PUBLISHER_PROBE_TIMEOUT: Duration = Duration::from_secs(11);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_UDP_PAYLOAD: usize = 256;
 const MAX_HTTP_HEAD: usize = 16 * 1024;
@@ -211,6 +212,14 @@ async fn http_head<St: AsyncRead + AsyncWrite + Unpin, W: AsyncWrite + Unpin>(
     .map_err(|_| Failure::ResponseTimeout)?
 }
 
+fn service_connection_error(error: io::Error) -> Failure {
+    if error.kind() == io::ErrorKind::ConnectionRefused {
+        Failure::ServiceRefused
+    } else {
+        Failure::ServiceUnreachable
+    }
+}
+
 fn health_host(report: &ServiceHealth) -> String {
     format!("{}.{}.internal", report.service, report.device)
 }
@@ -310,10 +319,10 @@ impl<T: Transport, S: System> Node<T, S> {
         let start = Instant::now();
         if let Some(ServiceHealthCheck::UdpExchange { request, expected }) = check {
             let result = timeout(RESPONSE_TIMEOUT, async {
-                let socket = self.system.udp_connect(addr).await.map_err(|_| Failure::ServiceRefused)?;
-                socket.send(&request).await.map_err(|_| Failure::ServiceRefused)?;
+                let socket = self.system.udp_connect(addr).await.map_err(service_connection_error)?;
+                socket.send(&request).await.map_err(service_connection_error)?;
                 let mut reply = [0; MAX_UDP_PAYLOAD + 1];
-                let count = socket.recv(&mut reply).await.map_err(|_| Failure::ServiceRefused)?;
+                let count = socket.recv(&mut reply).await.map_err(service_connection_error)?;
                 if reply[..count] != expected {
                     return Err(Failure::ReplyMismatch);
                 }
@@ -333,8 +342,8 @@ impl<T: Transport, S: System> Node<T, S> {
 
         let conn = match timeout(CONNECT_TIMEOUT, self.system.tcp_connect(addr)).await {
             Ok(Ok(conn)) => conn,
-            Ok(Err(_)) => {
-                observed(&mut report, self.system.now(), Some(false), Some(Failure::ServiceRefused));
+            Ok(Err(e)) => {
+                observed(&mut report, self.system.now(), Some(false), Some(service_connection_error(e)));
                 return Probe::Complete(report);
             }
             Err(_) => {
@@ -384,7 +393,11 @@ impl<T: Transport, S: System> Node<T, S> {
         let _ = stream.shutdown().await;
     }
 
-    pub(super) async fn serve_health<St: AsyncRead + AsyncWrite + Unpin>(&self, mut stream: St, peer: NodeId, name: &str) {
+    pub(super) async fn serve_health<St: AsyncRead + AsyncWrite + Unpin>(&self, stream: St, peer: NodeId, name: &str) {
+        let _ = timeout(PUBLISHER_PROBE_TIMEOUT, self.serve_health_inner(stream, peer, name)).await;
+    }
+
+    async fn serve_health_inner<St: AsyncRead + AsyncWrite + Unpin>(&self, mut stream: St, peer: NodeId, name: &str) {
         let endpoint = match self.health_endpoint(name) {
             Ok(endpoint) => endpoint,
             Err(e) => {
@@ -478,7 +491,13 @@ impl<T: Transport, S: System> Node<T, S> {
                 Err(OpenError::StaleRoster) => return Err(internal("对方的名册较旧")),
                 Err(OpenError::Io(e)) => {
                     let mut report = unknown(&device.name, name, &self.name());
-                    report.error = Some(if e.kind() == io::ErrorKind::TimedOut { Failure::ConnectTimeout } else { Failure::NodeUnreachable });
+                    report.error = Some(if self.transport.known_relay_unavailable(device.node_id) {
+                        Failure::RelayUnavailable
+                    } else if e.kind() == io::ErrorKind::TimedOut {
+                        Failure::ConnectTimeout
+                    } else {
+                        Failure::NodeUnreachable
+                    });
                     return Ok(report);
                 }
             }

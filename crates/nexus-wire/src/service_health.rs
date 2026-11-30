@@ -36,6 +36,8 @@ pub enum ServiceHealthError {
     InvalidResponse,
     HttpStatus,
     ReplyMismatch,
+    RelayUnavailable,
+    ServiceUnreachable,
 }
 
 /// Health observation from the named source. Unknown and stale metrics are absent.
