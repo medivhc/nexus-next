@@ -209,7 +209,7 @@ function ServiceDetail({ device, service, path }: { device: Device; service: Ser
     setFailure("");
     setOpened("");
     try {
-      const value = await openService(device.id, service.name);
+      const value = await openService(device.name, service.name);
       setOpened([value.launched ? "已交给本机应用" : "服务地址", value.address, value.note].filter(Boolean).join(" · "));
     } catch (error) {
       setFailure(errorText(error));
