@@ -20,6 +20,7 @@ scenario! {
         w.cli_ok("laptop", &["route", "add", "--cidr", &cidr, "--policy", "pin"]).await;
         let prediction = w.cli_ok("laptop", &["route", "explain", &target]).await;
         assert_eq!(prediction["rule"], 1, "{prediction}");
+        assert_eq!(prediction["source"], "prediction", "{prediction}");
 
         let proxy = w.proxy("laptop");
         assert_eq!(proxy.socks5_http_get(&ip, port, "/").await.as_deref(), Ok("fixture"));
@@ -60,6 +61,9 @@ scenario! {
         assert_eq!(rejected["flows"][0]["error_code"], "rule_rejected", "{rejected}");
         let historic = w.cli_ok("laptop", &["flow", "show", &id]).await;
         assert_eq!(&historic["flows"][0], flow, "{historic}");
+        let text = w.cli("laptop", &["flow", "show", &id]).await;
+        assert_eq!(text.code, 0, "{}", text.stderr);
+        assert!(text.stdout.contains("第 1 条规则") && text.stdout.contains("出口身份"), "{}", text.stdout);
     },
 }
 

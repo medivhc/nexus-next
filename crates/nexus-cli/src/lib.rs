@@ -2185,11 +2185,28 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                         nexus_wire::flow::FlowOutcome::Failed => "失败",
                     };
                     let error = flow.error_code.as_deref().map_or_else(String::new, |code| format!("（{code}）"));
-                    format!(
-                        "#{} [{}] {:?} {}：{outcome}{error}；{rule}，策略 {}，出口 {exit}，路径 {path}；{}\n",
-                        flow.flow_id, flow.ingress, flow.protocol, flow.target,
-                        flow.policy_version, flow.decision_reason,
-                    )
+                    let summary = format!(
+                        "#{} [{}] {:?} {} {outcome}{error}。{rule}，策略 {}，出口 {exit}，路径 {path}。\n",
+                        flow.flow_id, flow.ingress, flow.protocol, flow.target, flow.policy_version,
+                    );
+                    if matches!(cmd, Cmd::Flow { cmd: FlowCmd::Show { .. } }) {
+                        let app = flow.app_id.as_deref().unwrap_or("未归属");
+                        let identity = flow.exit_identity.as_deref().unwrap_or("未知");
+                        let path_id = flow.path_id.as_deref().unwrap_or("未知");
+                        let scope = match flow.path_scope.as_deref() {
+                            Some("overlay") => "到 Nexus 对端",
+                            Some("target") => "到目标",
+                            _ => "未观测",
+                        };
+                        let sampled = flow.path_observed_at.map_or_else(|| "未观测".to_owned(), |ms| ms.to_string());
+                        let fallback = flow.fallback_reason.as_deref().map(|reason| format!("，重选原因 {reason}")).unwrap_or_default();
+                        format!(
+                            "{summary}  应用 {app}，出口身份 {identity}\n  决策 {}，原因 {}{fallback}\n  路径 {scope}，标识 {path_id}，路径采样时间 {sampled}（毫秒）\n  记录时间 {}（Unix 毫秒）\n",
+                            flow.decision, flow.decision_reason, flow.observed_at,
+                        )
+                    } else {
+                        summary
+                    }
                 }).collect()
             }
         }
