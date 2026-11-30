@@ -46,7 +46,7 @@ def commands(case, args):
     binary = str(args.bin)
     if case == "netns":
         root = [] if os.geteuid() == 0 else ["sudo", "-n"]
-        return [root + fixture("adaptive_netem", "--bin", binary),
+        return [root + fixture("adaptive_netem", "--bin", binary, "--product-v1"),
                 root + fixture("multipath_check", "--bin", binary, "--require", "--delay-ms", "20",
                                "--only", "failover,redundancy,relay")]
     if case == "redroid":

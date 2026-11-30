@@ -740,6 +740,8 @@ impl<T: Transport, S: System> Node<T, S> {
         let metered = RefCell::new(load(&system, KEY_METERED)?.unwrap_or_default());
         let approvals = RefCell::new(approval::ApprovalState::load(&system)?);
         let exit_policy = RefCell::new(exit_policy::ExitPolicyState::load(&system)?);
+        let mut flow_salt = [0; 32];
+        system.random(&mut flow_salt);
         Ok(Self {
             approvals,
             exit_policy,
@@ -748,7 +750,7 @@ impl<T: Transport, S: System> Node<T, S> {
             dns_rules: RefCell::new(dns_rules),
             http_rules: RefCell::new(http_rules),
             flows: RefCell::new(FlowRing::new(256)),
-            flow_observations: RefCell::new(FlowObservations::default()),
+            flow_observations: RefCell::new(FlowObservations::new(flow_salt)),
             policy_revision: Cell::new(0),
             exit_enabled: Cell::new(exit_enabled),
             proxy_tx,

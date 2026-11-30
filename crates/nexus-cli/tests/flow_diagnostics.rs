@@ -85,7 +85,7 @@ scenario! {
         assert!(flow["matched_rule_id"].is_null(), "{flow}");
         assert!(flow["exit_identity"].is_null(), "{flow}");
 
-        let issued = w.cli_ok("laptop", &["agent", "issue", "--label", "reader", "--ttl", "1h", "--allow", "node.info@laptop"]).await;
+        let issued = w.cli_ok("laptop", &["agent", "issue", "--label", "reader", "--ttl", "1h", "--grant", "node.info@laptop"]).await;
         let credential = issued["credential"].as_str().unwrap();
         assert_eq!(w.cli("laptop", &["--agent", credential, "flow", "decisions"]).await.code, 105);
         assert_eq!(w.cli("laptop", &["--agent", credential, "flow", "show", "1"]).await.code, 105);

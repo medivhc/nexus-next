@@ -8,7 +8,7 @@ use nexus_net_core::{Host, Target};
 use nexus_sys::System;
 use nexus_wire::flow::{FlowDecision, FlowOutcome, FlowPathKind, FlowProtocol};
 use std::collections::VecDeque;
-use std::hash::{BuildHasher, RandomState};
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 const MAX_OBSERVATIONS: usize = 256;
 
@@ -17,23 +17,31 @@ pub(crate) type SelectedPath = (Option<PathKind>, Option<String>);
 /// The request carries its route snapshot while it awaits network I/O.
 pub(crate) struct FlowTrace(FlowDecision);
 
-#[derive(Default)]
 pub(crate) struct FlowObservations {
-    ids: RandomState,
+    salt: [u8; 32],
     last_id: u64,
     entries: VecDeque<FlowDecision>,
 }
 
 impl FlowObservations {
+    pub(crate) fn new(salt: [u8; 32]) -> Self {
+        Self { salt, last_id: 0, entries: VecDeque::new() }
+    }
+
     fn target(&self, target: &Target) -> String {
-        let (kind, id) = match &target.host {
-            Host::Name(name) => (
-                "host",
-                self.ids
-                    .hash_one(name.trim_end_matches('.').to_ascii_lowercase()),
-            ),
-            Host::Ip(ip) => ("ip", self.ids.hash_one(ip)),
+        let mut digest = DefaultHasher::new();
+        self.salt.hash(&mut digest);
+        let kind = match &target.host {
+            Host::Name(name) => {
+                name.trim_end_matches('.').to_ascii_lowercase().hash(&mut digest);
+                "host"
+            }
+            Host::Ip(ip) => {
+                ip.hash(&mut digest);
+                "ip"
+            }
         };
+        let id = digest.finish();
         format!("{kind}#{id:016x}:{}", target.port)
     }
 
@@ -284,11 +292,12 @@ mod tests {
 
     #[test]
     fn observations_keep_a_fixed_window_and_reuse_redacted_destination() {
-        let mut sink = FlowObservations::default();
+        let mut sink = FlowObservations::new([1; 32]);
         let target = Target::parse("sensitive.example:443").unwrap();
         let related = Target::parse("SENSITIVE.Example.:443").unwrap();
         let redacted = sink.target(&target);
         assert_eq!(sink.target(&related), redacted);
+        assert_ne!(FlowObservations::new([2; 32]).target(&target), redacted);
         assert!(redacted.starts_with("host#") && redacted.ends_with(":443"));
         assert!(!redacted.contains("sensitive"));
         let event = FlowDecision {
