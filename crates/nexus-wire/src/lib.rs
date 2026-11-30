@@ -10,11 +10,14 @@ pub use nexus_term_proto::{ClientMsg, Size};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+mod service_health;
+pub use service_health::{ServiceHealth, ServiceHealthCheck, ServiceHealthError, ServiceHealthState, ServiceProbeType};
+
 /// 节点间协议的主版本：变了才互不兼容（连接的协议名也跟着变，见 `nexus_fabric::Proto`）。
 /// 规则见 docs/protocol.md。
 pub const WIRE_VERSION: u16 = 19;
 /// 次版本：同一主版本内只增加请求、回应和错误码，已有的编码不变（M7.1）。
-pub const WIRE_MINOR: u16 = 8;
+pub const WIRE_MINOR: u16 = 9;
 /// 单帧上限。超过即视为协议错误。
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -174,6 +177,8 @@ pub enum Request {
     WithReason { reason: String, body: Box<Request> },
     /// 随需审批（M12.4，R117）：列出这台设备内存里记住的裁决（限时放行和记住的拒绝）。回应 `ApprovalRules`。
     ApprovalRules,
+    /// R119: query a publisher-local sample, or open an explicitly requested probe.
+    SvcHealth { name: String, probe: bool },
 }
 
 /// 一条记住的裁决（M12.4，R117）。
@@ -452,7 +457,7 @@ impl Request {
             | Request::ApprovalRevokeGrants { .. } => TrafficClass::Interactive,
             Request::ExecWithReason { .. } => TrafficClass::Normal,
             Request::WithReason { body, .. } => body.class(),
-            Request::ApprovalRules => TrafficClass::Interactive,
+            Request::ApprovalRules | Request::SvcHealth { .. } => TrafficClass::Interactive,
         }
     }
 }
@@ -744,6 +749,10 @@ pub enum Response {
     ApprovalGrantsRevoked { count: u32 },
     /// 随需审批（M12.4）：记住的裁决。
     ApprovalRules(Vec<ApprovalRuleInfo>),
+    /// R119: cached state, unsupported check, or completed UDP check.
+    ServiceHealth(ServiceHealth),
+    /// R119: the publisher opened the TCP connection; HTTP starts at its configured path.
+    ServiceHealthStarted { report: ServiceHealth, http_path: Option<String> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -956,6 +965,10 @@ pub enum CtlRequest {
     ExitPolicyExplain { name: String },
     /// 自适应选路（R108）：各目标的当前路径与样本统计。
     RoutePaths,
+    /// R119: retrieve a recent observation or start an explicit bounded probe.
+    ServiceHealth { node: String, name: String, probe: bool },
+    /// Install or remove the local publisher's HTTP/UDP health check.
+    ServiceHealthConfigure { name: String, check: Option<ServiceHealthCheck> },
 }
 
 /// 自适应选路里的一个目标（R108）。
@@ -1099,6 +1112,7 @@ pub enum CtlResponse {
     /// 出口策略现在会怎么选（R107）。
     ExitPolicyExplained { name: String, decision: ExitDecision },
     RoutePaths(Vec<PathTargetInfo>),
+    ServiceHealth(ServiceHealth),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

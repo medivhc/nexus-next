@@ -20,6 +20,8 @@ M7.1 起，同一协议主版本内的任何两个版本互相连得上（R65）
   向 19.6 及更早的设备发 `ExecWithReason` 得到 `UnsupportedVersion` 时，调用方不带理由改发 `Exec`。
   19.8（M12.4）：加了通用的带理由请求 `WithReason { reason, body }`（判定、审计都按 `body` 算，不能嵌套）、
   列出记住的裁决的 `ApprovalRules` 请求和回应，以及裁决 `Decision::DenyFor`（拒绝并记住一段时间）。
+  19.9（R119）：追加发布服务健康查询 `SvcHealth` 和相应的只读结果、连接已建立的回应，复用
+  `svc.connect` 授权。旧节点会拒绝无法识别的请求，调用方不降级为访问业务网址。
   向 19.7 及更早的设备发 `WithReason` 得到 `UnsupportedVersion` 时，调用方不带理由改发 `body`。
 - 软件版本（`Cargo.toml` 的 `version`，`nexus --version`）和协议版本是两回事：
   不改协议的发布不动 `WIRE_MINOR`。
