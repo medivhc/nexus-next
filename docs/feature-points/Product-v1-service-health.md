@@ -23,9 +23,9 @@ nexus service health-check game --udp-request-hex 70696e67 --udp-response-hex 70
 nexus service health-check game --clear
 ```
 
-- `connect_ms` 是从发起者视角建立授权服务连接的耗时。发布方自己的观测只包含本机服务连接。它和 `nexus path` 的节点 RTT 分开。
+- `connect_ms` 是从发起者视角建立授权服务连接的耗时。发起者等待名册同步或即时审批的时间也会计入。发布方自己的观测只包含本机服务连接。它和 `nexus path` 的节点 RTT 分开。
 - HTTP `ttfb_ms` 从发出检查请求到收到首字节事件；`total_ms` 到该次 HEAD 检查完成。对 UDP，只有发出已配置的探针并收到吻合的回应才产生往返时间。
 - `source` 是观测节点，`observed_at` 是 Unix 毫秒。成功或失败的观测保留五分钟，过期的测量值为空。配置更新、重新发布和发布节点重启使原有临时观测失效。
-- 每个发布节点按两秒单服务间隔、四条并发以及每分钟 24 次限制探测；从已知计费链路接收时预算为每分钟 6 次。未启动持续采样。旧版节点会返回版本错误。
+- 每个发布节点按两秒单服务间隔、四条并发以及每分钟 24 次限制探测；观测到计费链路时，发起侧和发布侧各按每分钟 6 次限制探测。未启动持续采样。旧版节点会返回版本错误。
 
 自动化入口为 `cargo test --locked -p nexus-cli --test service_health`，HTTP 时序、失效和预算的单元断言位于 `cargo test --locked -p nexus-runtime service_health`。

@@ -284,10 +284,22 @@ impl<T: Transport, S: System> Node<T, S> {
         Ok(self.service_health.latest(self.me(), endpoint.report, self.system.now()))
     }
 
-    fn publisher_probe_slot(&self, name: &str, peer: NodeId) -> Option<ProbeSlot<'_>> {
-        let paths = self.transport.paths(peer);
-        let metered = paths.iter().any(|p| p.metered);
-        self.service_health.acquire(name, self.system.now(), metered)
+    fn health_on_metered_path(&self, peer: NodeId) -> bool {
+        self.transport.paths(peer).iter().any(|path| path.metered)
+    }
+
+    fn publisher_probe_slot(&self, endpoint: &Endpoint, peer: NodeId) -> Option<ProbeSlot<'_>> {
+        endpoint.report.probe_type?;
+        self.service_health.acquire(&endpoint.report.service, self.system.now(), self.health_on_metered_path(peer))
+    }
+
+    fn record_publisher_sample(&self, report: &ServiceHealth) {
+        // A cancellation or publish edit may have changed the revision while the probe
+        // was waiting on IO. Keep samples from the current publication only.
+        let revision = self.service_health.revisions.borrow().get(&report.service).copied();
+        if revision == report.revision {
+            self.service_health.record((self.me(), report.service.clone()), report);
+        }
     }
 
     async fn prepare_probe(&self, endpoint: Endpoint) -> Probe<S::Tcp> {
@@ -367,7 +379,7 @@ impl<T: Transport, S: System> Node<T, S> {
         let host = health_host(&report);
         let result = http_head(&mut conn, &host, path, Some(&mut stream)).await;
         self.apply_http(&mut report, result);
-        self.service_health.record((self.me(), report.service.clone()), &report);
+        self.record_publisher_sample(&report);
         let _ = write_msg(&mut stream, &ServiceHealthEvent::Finished(result.map(|(status, _, _)| status))).await;
         let _ = stream.shutdown().await;
     }
@@ -381,18 +393,19 @@ impl<T: Transport, S: System> Node<T, S> {
                 return;
             }
         };
-        let Some(_slot) = self.publisher_probe_slot(name, peer) else {
+        let slot = self.publisher_probe_slot(&endpoint, peer);
+        if endpoint.report.probe_type.is_some() && slot.is_none() {
             let mut report = endpoint.report;
             report.error = Some(Failure::RateLimited);
             let _ = write_response(&mut stream, &Response::ServiceHealth(report)).await;
             let _ = stream.shutdown().await;
             return;
-        };
+        }
         let report = match self.prepare_probe(endpoint).await {
             Probe::Complete(report) => report,
             Probe::Http { conn, report, path } => return self.serve_health_http(stream, conn, report, &path).await,
         };
-        self.service_health.record((self.me(), name.to_string()), &report);
+        self.record_publisher_sample(&report);
         let _ = write_response(&mut stream, &Response::ServiceHealth(report)).await;
         let _ = stream.shutdown().await;
     }
@@ -409,11 +422,12 @@ impl<T: Transport, S: System> Node<T, S> {
                 return self.publisher_health(name);
             }
             let endpoint = self.health_endpoint(name)?;
-            let Some(_slot) = self.publisher_probe_slot(name, self.me()) else {
+            let slot = self.publisher_probe_slot(&endpoint, self.me());
+            if endpoint.report.probe_type.is_some() && slot.is_none() {
                 let mut report = endpoint.report;
                 report.error = Some(Failure::RateLimited);
                 return Ok(report);
-            };
+            }
             match self.prepare_probe(endpoint).await {
                 Probe::Complete(report) => report,
                 Probe::Http { mut conn, mut report, path } => {
@@ -426,13 +440,26 @@ impl<T: Transport, S: System> Node<T, S> {
         } else {
             return self.remote_health(&device, name, body, probe, agent).await;
         };
-        self.service_health.record((device.node_id, name.to_string()), &report);
+        self.record_publisher_sample(&report);
         Ok(report)
     }
 
     async fn remote_health(
         &self, device: &Device, name: &str, body: Request, probe: bool, agent: Option<&AgentCredential>,
     ) -> Result<ServiceHealth, WireError> {
+        let _slot = if probe && self.health_on_metered_path(device.node_id) {
+            let target = format!("{}/{}", device.node_id, name);
+            match self.service_health.acquire(&target, self.system.now(), true) {
+                None => {
+                    let mut report = unknown(&device.name, name, &self.name());
+                    report.error = Some(Failure::RateLimited);
+                    return Ok(report);
+                }
+                slot => slot,
+            }
+        } else {
+            None
+        };
         let start = Instant::now();
         let mut requested = crate::with_ctl_reason(&body, agent).unwrap_or_else(|| body.clone());
         let mut pushed = false;
