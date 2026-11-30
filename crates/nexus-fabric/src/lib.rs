@@ -95,6 +95,11 @@ pub trait Connection {
     fn remote(&self) -> NodeId;
     /// 这条连接当前使用的路径类型，未知时为 `None`。
     fn path_kind(&self) -> Option<PathKind>;
+    /// Snapshot of the path selected by this connection. The ID is scoped to this
+    /// connection and may be absent where the transport cannot attribute it.
+    fn selected_path(&self) -> (Option<PathKind>, Option<String>) {
+        (self.path_kind(), None)
+    }
     fn open_bi(&self) -> impl Future<Output = io::Result<Self::Stream>>;
     /// 对端关闭连接后返回 `Ok(None)`。
     fn accept_bi(&self) -> impl Future<Output = io::Result<Option<Self::Stream>>>;

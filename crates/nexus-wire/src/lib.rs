@@ -10,6 +10,8 @@ pub use nexus_term_proto::{ClientMsg, Size};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+pub mod flow;
+
 /// 节点间协议的主版本：变了才互不兼容（连接的协议名也跟着变，见 `nexus_fabric::Proto`）。
 /// 规则见 docs/protocol.md。
 pub const WIRE_VERSION: u16 = 19;
@@ -956,6 +958,9 @@ pub enum CtlRequest {
     ExitPolicyExplain { name: String },
     /// 自适应选路（R108）：各目标的当前路径与样本统计。
     RoutePaths,
+    /// R120: local forwarding observations. Agent credentials cannot query them.
+    FlowDecisions { limit: u32 },
+    FlowDecision { flow_id: u64 },
 }
 
 /// 自适应选路里的一个目标（R108）。
@@ -1099,6 +1104,7 @@ pub enum CtlResponse {
     /// 出口策略现在会怎么选（R107）。
     ExitPolicyExplained { name: String, decision: ExitDecision },
     RoutePaths(Vec<PathTargetInfo>),
+    FlowDecisions(Vec<flow::FlowDecision>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

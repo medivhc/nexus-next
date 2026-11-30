@@ -37,6 +37,9 @@ mod datagrams;
 mod drive;
 mod adaptive;
 mod exit_policy;
+mod flow_diagnostics;
+use flow_diagnostics::{FlowObservations, FlowTrace, SelectedPath};
+use nexus_wire::flow::{FlowOutcome, FlowProtocol};
 mod proxy_udp;
 mod share;
 mod vault;
@@ -340,7 +343,16 @@ pub type ProxyStream = Box<dyn ProxyIo + Send>;
 /// 原有临时地址引流，或 Android 按应用接管的连接。
 pub enum TunRouting {
     FakeIp,
-    Application { outbound: Option<Outbound> },
+    Application { outbound: Option<Outbound>, app_id: Option<String> },
+}
+
+impl TunRouting {
+    fn attribution(&self) -> (Option<String>, bool) {
+        match self {
+            Self::FakeIp => (None, false),
+            Self::Application { outbound, app_id } => (app_id.clone(), outbound.is_some()),
+        }
+    }
 }
 
 /// 完整节点的虚拟网卡上收到的东西，由常驻程序交给节点（M3.4）。
@@ -357,6 +369,8 @@ pub enum TunInbound {
         dst: std::net::SocketAddr,
         routing: TunRouting,
     },
+    /// 捕获的流因系统策略或未知应用归属被阻断，未发送到任何目标。
+    Denied { dst: std::net::SocketAddr, protocol: FlowProtocol, reason: &'static str },
     /// 一个发给名字服务的查询；回应从 `reply` 送回（为空时不回应）。
     Dns {
         query: Vec<u8>,
@@ -659,6 +673,8 @@ pub struct Node<T, S: System> {
     dns_rules: RefCell<DnsRuleTable>,
     http_rules: RefCell<HttpRuleTable>,
     flows: RefCell<FlowRing>,
+    flow_observations: RefCell<FlowObservations>,
+    policy_revision: Cell<u64>,
     proxy_tx: mpsc::UnboundedSender<ProxyStream>,
     proxy_rx: RefCell<Option<mpsc::UnboundedReceiver<ProxyStream>>>,
     /// 完整节点：虚拟网卡的名字和本机临时地址。
@@ -726,6 +742,8 @@ impl<T: Transport, S: System> Node<T, S> {
             dns_rules: RefCell::new(dns_rules),
             http_rules: RefCell::new(http_rules),
             flows: RefCell::new(FlowRing::new(256)),
+            flow_observations: RefCell::new(FlowObservations::default()),
+            policy_revision: Cell::new(0),
             exit_enabled: Cell::new(exit_enabled),
             proxy_tx,
             proxy_rx: RefCell::new(Some(proxy_rx)),
@@ -922,6 +940,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 Some(inbound) = tunneled.recv() => match inbound {
                     TunInbound::Tcp { stream, dst, routing } => tasks.push(Box::pin(self.serve_tun(stream, dst, routing))),
                     TunInbound::Udp { stream, dst, routing } => tasks.push(Box::pin(self.serve_tun_udp(stream, dst, routing))),
+                    TunInbound::Denied { dst, protocol, reason } => self.record_blocked_tun(dst, protocol, reason),
                     TunInbound::Dns { query, full_capture, reply } => tasks.push(Box::pin(async move {
                         let _ = reply.send(self.answer_dns(&query, full_capture).await);
                     })),
@@ -1575,6 +1594,10 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::DnsRuleList => Ok(CtlResponse::DnsRules(self.dns_rules.borrow().rules.clone())),
             CtlRequest::DnsExplain { domain } => Ok(CtlResponse::DnsExplained(dns_policy::evaluate_dns(&domain, &self.dns_rules.borrow().rules))),
             CtlRequest::FlowRecent { limit } => Ok(CtlResponse::Flows(self.flows.borrow().recent(limit as usize))),
+            CtlRequest::FlowDecisions { limit } => Ok(CtlResponse::FlowDecisions(self.flow_records(limit))),
+            CtlRequest::FlowDecision { flow_id } => self.flow_record(flow_id)
+                .map(|flow| CtlResponse::FlowDecisions(vec![flow]))
+                .ok_or_else(|| err(ErrorCode::NotFound, format!("没有本次启动内的流记录 #{flow_id}"))),
             CtlRequest::HttpRuleAdd { rule } => self.http_rule_add(rule).map(|()| CtlResponse::Ok),
             CtlRequest::HttpRuleRm { id } => self.http_rule_rm(&id).map(|()| CtlResponse::Ok),
             CtlRequest::HttpRuleList => Ok(CtlResponse::HttpRules(self.http_rules.borrow().rules.clone())),
@@ -1590,6 +1613,9 @@ impl<T: Transport, S: System> Node<T, S> {
 
     /// 带凭据的控制调用：凭据必须属于本网络，而且 agent 不能做管理操作。
     fn check_credential(&self, agent: &AgentCredential, req: &CtlRequest) -> Result<(), WireError> {
+        if matches!(req, CtlRequest::FlowDecisions { .. } | CtlRequest::FlowDecision { .. }) {
+            return Err(err(ErrorCode::Denied, "仅本机控制者可读取实际连接记录"));
+        }
         let admin = matches!(
             req,
             CtlRequest::Init { .. }
@@ -2070,22 +2096,31 @@ impl<T: Transport, S: System> Node<T, S> {
         body: Request,
         agent: Option<&AgentCredential>,
     ) -> Result<<T::Conn as Connection>::Stream, OpenError> {
-        // 这次命令带着理由（M12.4）：先带理由发；对方版本较旧不认识时不带理由再发一次。
-        if let Some(wrapped) = with_ctl_reason(&body, agent) {
-            match Box::pin(self.open_stream_plain(to, wrapped, agent)).await {
-                Err(OpenError::Remote(e)) if e.code == ErrorCode::UnsupportedVersion => {}
-                done => return done,
-            }
-        }
-        self.open_stream_plain(to, body, agent).await
+        self.open_observed_stream(to, body, agent).await.map(|(stream, _)| stream)
     }
 
-    async fn open_stream_plain(
+    async fn open_observed_stream(
         &self,
         to: &Device,
         body: Request,
         agent: Option<&AgentCredential>,
-    ) -> Result<<T::Conn as Connection>::Stream, OpenError> {
+    ) -> Result<(<T::Conn as Connection>::Stream, SelectedPath), OpenError> {
+        // 这次命令带着理由（M12.4）：先带理由发；对方版本较旧不认识时不带理由再发一次。
+        if let Some(wrapped) = with_ctl_reason(&body, agent) {
+            match Box::pin(self.open_observed_stream_plain(to, wrapped, agent)).await {
+                Err(OpenError::Remote(e)) if e.code == ErrorCode::UnsupportedVersion => {}
+                done => return done,
+            }
+        }
+        self.open_observed_stream_plain(to, body, agent).await
+    }
+
+    async fn open_observed_stream_plain(
+        &self,
+        to: &Device,
+        body: Request,
+        agent: Option<&AgentCredential>,
+    ) -> Result<(<T::Conn as Connection>::Stream, SelectedPath), OpenError> {
         let principal = self.principal_for(agent, to, &body).map_err(OpenError::Remote)?;
         let priority = body.class().priority();
         let open = async {
@@ -2094,15 +2129,15 @@ impl<T: Transport, S: System> Node<T, S> {
             conn.set_priority(&mut stream, priority);
             let header = RequestHeader::new(self.roster_version(), principal, &body);
             write_msg(&mut stream, &header).await?;
-            Ok::<_, io::Error>(stream)
+            Ok::<_, io::Error>((conn, stream))
         };
         let timed_out = || OpenError::Io(io::Error::new(io::ErrorKind::TimedOut, "超时"));
-        let mut stream = tokio::time::timeout(REQUEST_TIMEOUT, open).await.map_err(|_| timed_out())?.map_err(OpenError::Io)?;
+        let (conn, mut stream) = tokio::time::timeout(REQUEST_TIMEOUT, open).await.map_err(|_| timed_out())?.map_err(OpenError::Io)?;
         // agent 的请求可能在对方挂起等待审批（M12.1）：等回应的时限放宽到审批超时的上限。
         let resp: Response =
             tokio::time::timeout(reply_wait(agent), read_response(&mut stream)).await.map_err(|_| timed_out())?.map_err(OpenError::Io)?;
         match resp {
-            Response::Ok => Ok(stream),
+            Response::Ok => Ok((stream, conn.selected_path())),
             Response::Error(e) if e.code == ErrorCode::StaleRoster => Err(OpenError::StaleRoster),
             Response::Error(e) => Err(OpenError::Remote(e)),
             other => Err(OpenError::Remote(internal(format!("对方的回应无法理解：{other:?}")))),
@@ -2991,6 +3026,7 @@ impl<T: Transport, S: System> Node<T, S> {
         let last = routes.rules.len() as u32;
         save(&self.system, KEY_ROUTES, &routes).map_err(internal)?;
         *self.routes.borrow_mut() = routes;
+        self.bump_flow_policy_revision();
         Ok(last)
     }
 
@@ -3002,29 +3038,35 @@ impl<T: Transport, S: System> Node<T, S> {
         routes.rules.remove(index as usize - 1);
         save(&self.system, KEY_ROUTES, &routes).map_err(internal)?;
         *self.routes.borrow_mut() = routes;
+        self.bump_flow_policy_revision();
         Ok(())
     }
 
     fn route_import(&self, incoming: Vec<Rule>, replace: bool) -> Result<(u32, route::RuleAudit), WireError> {
-        let mut routes = self.routes.borrow_mut();
+        let mut routes = self.routes.borrow().clone();
         // 先保存上一份已验证规则作为 LKG 快照，确保随时可回滚。
-        save(&self.system, KEY_ROUTES_LKG, &*routes).map_err(internal)?;
+        save(&self.system, KEY_ROUTES_LKG, &routes).map_err(internal)?;
         if replace {
             routes.rules = incoming;
         } else {
             routes.rules.extend(incoming);
         }
         let audit = route::audit_rules(&routes.rules);
-        save(&self.system, KEY_ROUTES, &*routes).map_err(internal)?;
-        Ok((routes.rules.len() as u32, audit))
+        save(&self.system, KEY_ROUTES, &routes).map_err(internal)?;
+        let len = routes.rules.len() as u32;
+        *self.routes.borrow_mut() = routes;
+        self.bump_flow_policy_revision();
+        Ok((len, audit))
     }
 
     fn route_rollback(&self) -> Result<(), WireError> {
         let Some(lkg) = load::<_, RouteTable>(&self.system, KEY_ROUTES_LKG).map_err(internal)? else {
             return Err(err(ErrorCode::NotFound, "没有可回滚的上一版规则快照"));
         };
-        *self.routes.borrow_mut() = lkg.clone();
-        save(&self.system, KEY_ROUTES, &lkg).map_err(internal)
+        save(&self.system, KEY_ROUTES, &lkg).map_err(internal)?;
+        *self.routes.borrow_mut() = lkg;
+        self.bump_flow_policy_revision();
+        Ok(())
     }
 
     fn dns_rule_add(&self, rule: DnsRule) -> Result<(), WireError> {
@@ -3206,6 +3248,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 _,
                 TunRouting::Application {
                     outbound: Some(outbound),
+                    ..
                 },
             ) => Decision::Default(outbound),
             _ => decision,
@@ -3220,15 +3263,16 @@ impl<T: Transport, S: System> Node<T, S> {
         routing: TunRouting,
     ) {
         let Some(target) = self.tun_target(dst, &routing) else {
+            self.record_blocked_tun(dst, FlowProtocol::Tcp, "unavailable_tun_target");
             let _ = client.shutdown().await;
             return;
         };
-        match self
-            .open_outbound_decision(&target, self.tun_decision(&target, routing))
-            .await
-        {
-            Ok(up) => {
-                let _ = up.splice(client, Vec::new()).await;
+        let (app_id, app_override) = routing.attribution();
+        let decision = self.tun_decision(&target, routing);
+        let trace = self.flow_trace("tun", FlowProtocol::Tcp, &target, app_id, &decision, app_override);
+        match self.open_recorded_outbound(&target, decision, trace).await {
+            Ok((up, flow_id)) => {
+                let _ = self.record_splice(up, client, Vec::new(), flow_id).await;
             }
             Err(e) => {
                 eprintln!("nexus daemon: TCP {target}：{e}");
@@ -3289,7 +3333,7 @@ impl<T: Transport, S: System> Node<T, S> {
             Ok(Err(e)) => return Err(e),
             _ => return client.shutdown().await,
         };
-        match self.open_outbound(&target).await {
+        match self.open_outbound(&target, "socks5").await {
             Err(fail) => {
                 let reply = match fail {
                     ProxyFail::Rejected | ProxyFail::Denied(_) => socks5::Reply::NotAllowed,
@@ -3299,9 +3343,9 @@ impl<T: Transport, S: System> Node<T, S> {
                 client.write_all(&socks5::reply(reply)).await?;
                 client.shutdown().await
             }
-            Ok(up) => {
+            Ok((up, flow_id)) => {
                 client.write_all(&socks5::reply(socks5::Reply::Succeeded)).await?;
-                up.splice(client, buf).await
+                self.record_splice(up, client, buf, flow_id).await
             }
         }
     }
@@ -3332,6 +3376,7 @@ impl<T: Transport, S: System> Node<T, S> {
                     HttpRewriteOutcome::MockResponse { rule_id, bytes } => {
                         self.record_flow("http-proxy", &target.to_string(), &format!("http_mock:{rule_id}"), None, "mock", None);
                         client.write_all(&bytes).await?;
+                        self.record_local_http(&target);
                         return client.shutdown().await;
                     }
                     HttpRewriteOutcome::RewrittenForward { rule_id, target: new_target, head: new_head } => {
@@ -3342,7 +3387,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 }
             }
         };
-        match self.open_outbound(&target).await {
+        match self.open_outbound(&target, "http_proxy").await {
             Err(fail) => {
                 let (status, reason, why) = match fail {
                     ProxyFail::Rejected => (403, "Forbidden", format!("路由规则不允许访问 {target}")),
@@ -3352,40 +3397,86 @@ impl<T: Transport, S: System> Node<T, S> {
                 client.write_all(&http::response(status, reason, &why)).await?;
                 client.shutdown().await
             }
-            Ok(up) => {
+            Ok((up, flow_id)) => {
                 if connect {
                     client.write_all(http::CONNECT_OK).await?;
                 }
-                up.splice(client, first).await
+                self.record_splice(up, client, first, flow_id).await
             }
         }
     }
 
+    async fn record_splice(
+        &self,
+        upstream: Upstream<S::Tcp, <T::Conn as Connection>::Stream>,
+        client: ProxyStream,
+        first: Vec<u8>,
+        flow_id: u64,
+    ) -> io::Result<()> {
+        let result = upstream.splice(client, first).await;
+        if result.is_err() {
+            self.update_flow(flow_id, FlowOutcome::Failed, Some("transfer_failed"));
+        }
+        result
+    }
+
     /// 按路由接到出口。
-    async fn open_outbound(&self, target: &Target) -> Result<Upstream<S::Tcp, <T::Conn as Connection>::Stream>, ProxyFail> {
+    async fn open_outbound(
+        &self,
+        target: &Target,
+        ingress: &str,
+    ) -> Result<(Upstream<S::Tcp, <T::Conn as Connection>::Stream>, u64), ProxyFail> {
         let decision = route::decide(target, &self.routes.borrow().rules);
-        self.open_outbound_decision(target, decision).await
+        let trace = self.flow_trace(ingress, FlowProtocol::Tcp, target, None, &decision, false);
+        self.open_recorded_outbound(target, decision, trace).await
+    }
+
+    async fn open_recorded_outbound(
+        &self,
+        target: &Target,
+        decision: Decision,
+        mut trace: FlowTrace,
+    ) -> Result<(Upstream<S::Tcp, <T::Conn as Connection>::Stream>, u64), ProxyFail> {
+        match self.open_outbound_decision(target, decision, &mut trace).await {
+            Ok(upstream) => Ok((upstream, self.finish_flow(trace, Some(FlowOutcome::Established)))),
+            Err(error) => {
+                trace.failure(&error);
+                self.finish_flow(trace, None);
+                Err(error)
+            }
+        }
     }
 
     async fn open_outbound_decision(
         &self,
         target: &Target,
         decision: Decision,
+        trace: &mut FlowTrace,
     ) -> Result<Upstream<S::Tcp, <T::Conn as Connection>::Stream>, ProxyFail> {
         let outbound = match decision {
-            Decision::Service { device, service } => return self.open_service(&device, &service).await,
+            Decision::Service { device, service } => return self.open_service(&device, &service, trace).await,
             Decision::BadInternalName => {
+                trace.blocked("invalid_internal_target");
                 return Err(ProxyFail::Unreachable(format!("{target} 不是服务的名字：应当是 <服务>.<设备>.{SERVICE_SUFFIX}")))
             }
             Decision::Rule { outbound, .. } | Decision::Default(outbound) => outbound,
         };
         match outbound {
             Outbound::Reject => Err(ProxyFail::Rejected),
-            Outbound::Direct => self.open_direct(target).await,
-            Outbound::Exit(device) => self.open_exit(&device, target).await,
-            Outbound::Adaptive(exits) => self.open_adaptive(&exits, target).await,
+            Outbound::Direct => {
+                let up = self.open_direct(target).await?;
+                trace.direct(self.system.now().0);
+                Ok(up)
+            }
+            Outbound::Exit(device) => {
+                trace.select_exit(&device, self.resolve(&device).ok().as_ref());
+                let (up, path) = self.open_exit(&device, target).await?;
+                trace.overlay(self.system.now().0, path);
+                Ok(up)
+            }
+            Outbound::Adaptive(exits) => self.open_adaptive(&exits, target, trace).await,
             Outbound::Socks5(upstream) => self.open_upstream(&upstream, target).await,
-            Outbound::Policy(name) => self.via_exit_policy(&name, |device| async move { self.open_exit(&device, target).await }).await,
+            Outbound::Policy(name) => self.via_exit_policy(&name, trace, |device| async move { self.open_exit(&device, target).await }).await,
         }
     }
 
@@ -3410,25 +3501,25 @@ impl<T: Transport, S: System> Node<T, S> {
         &self,
         device: &str,
         target: &Target,
-    ) -> Result<Upstream<S::Tcp, <T::Conn as Connection>::Stream>, ProxyFail> {
+    ) -> Result<(Upstream<S::Tcp, <T::Conn as Connection>::Stream>, SelectedPath), ProxyFail> {
         let body = Request::ExitConnect {
             target: target.to_string(),
         };
         self.open_exit_stream(device, body)
             .await
-            .map(Upstream::Remote)
+            .map(|(stream, path)| (Upstream::Remote(stream), path))
     }
 
     async fn open_exit_stream(
         &self,
         device: &str,
         body: Request,
-    ) -> Result<<T::Conn as Connection>::Stream, ProxyFail> {
+    ) -> Result<(<T::Conn as Connection>::Stream, SelectedPath), ProxyFail> {
         let device = self
             .resolve(device)
             .map_err(|e| ProxyFail::Unreachable(e.message))?;
         for attempt in 0..2 {
-            match self.open_stream(&device, body.clone(), None).await {
+            match self.open_observed_stream(&device, body.clone(), None).await {
                 Ok(stream) => return Ok(stream),
                 Err(OpenError::StaleRoster) if attempt == 0 => {
                     let _ = self.push_roster(device.node_id).await;
@@ -3510,23 +3601,33 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     /// 网络里的服务：本机的直接连，别的设备的经 Nexus 连（对方判定授权并审计）。
-    async fn open_service(&self, device: &str, name: &str) -> Result<Upstream<S::Tcp, <T::Conn as Connection>::Stream>, ProxyFail> {
+    async fn open_service(&self, device: &str, name: &str, trace: &mut FlowTrace) -> Result<Upstream<S::Tcp, <T::Conn as Connection>::Stream>, ProxyFail> {
         let device = self.resolve(device).map_err(|e| ProxyFail::Unreachable(e.message))?;
         if device.node_id == self.me() {
             let addr = self.service_addr(name).ok_or_else(|| ProxyFail::Unreachable(format!("本机没有发布服务 {name}")))?;
-            return self.system.tcp_connect(addr).await.map(Upstream::Tcp).map_err(|e| {
+            let stream = self.system.tcp_connect(addr).await.map_err(|e| {
                 ProxyFail::Unreachable(format!("服务 {name} 的本机程序没有在运行（{e}）"))
-            });
+            })?;
+            trace.direct(self.system.now().0);
+            return Ok(Upstream::Tcp(stream));
         }
         let body = Request::SvcConnect { name: name.to_string() };
         for attempt in 0..2 {
-            match self.open_stream(&device, body.clone(), None).await {
-                Ok(stream) => return Ok(Upstream::Remote(stream)),
+            match self.open_observed_stream(&device, body.clone(), None).await {
+                Ok((stream, path)) => {
+                    trace.overlay(self.system.now().0, path);
+                    return Ok(Upstream::Remote(stream));
+                }
                 Err(OpenError::StaleRoster) if attempt == 0 => {
                     let _ = self.push_roster(device.node_id).await;
                 }
                 Err(OpenError::StaleRoster) => break,
-                Err(OpenError::Remote(e)) => return Err(ProxyFail::Unreachable(e.message)),
+                Err(OpenError::Remote(e)) => {
+                    if e.code == ErrorCode::Denied {
+                        trace.blocked("authorization_denied");
+                    }
+                    return Err(ProxyFail::Unreachable(e.message));
+                }
                 Err(OpenError::Io(e)) => return Err(ProxyFail::Unreachable(format!("连不上 {}：{e}", device.name))),
             }
         }

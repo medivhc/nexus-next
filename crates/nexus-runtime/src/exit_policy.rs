@@ -1,7 +1,7 @@
 //! 出口的地域与固定约束（R107，N3.1）：本机记录出口资料和出口策略，命中策略的连接
 //! 先用 `select_exit` 决定实际出口身份，再经它出去；没有满足约束的出口就阻断，绝不换地域或直连。
 
-use crate::{err, internal, load, save, Node, ProxyFail};
+use crate::{err, internal, load, save, FlowTrace, Node, ProxyFail, SelectedPath};
 use nexus_core_proto::Timestamp;
 use nexus_fabric::Transport;
 use nexus_net_core::policy::{select_exit, ExitCandidate, FailureAction, PolicyConstraint, PolicyDecision};
@@ -84,6 +84,7 @@ impl<T: Transport, S: System> Node<T, S> {
             self.exit_policy.borrow_mut().config.tags.insert(name, tag);
         }
         self.save_exit_policy()?;
+        self.bump_flow_policy_revision();
         Ok(self.ctl_exit_tags())
     }
 
@@ -120,6 +121,7 @@ impl<T: Transport, S: System> Node<T, S> {
         }
         self.exit_policy.borrow_mut().config.policies.insert(name, constraint);
         self.save_exit_policy()?;
+        self.bump_flow_policy_revision();
         Ok(self.ctl_exit_policy_list())
     }
 
@@ -133,6 +135,7 @@ impl<T: Transport, S: System> Node<T, S> {
         }
         self.exit_policy.borrow_mut().config.policies.remove(name);
         self.save_exit_policy()?;
+        self.bump_flow_policy_revision();
         Ok(self.ctl_exit_policy_list())
     }
 
@@ -190,10 +193,10 @@ impl<T: Transport, S: System> Node<T, S> {
 
     /// 命中出口策略的连接（TCP 和 UDP 共用）：选出口、经它出去；连不上就标为不健康，
     /// 在仍满足约束的候选里重选；没有可选的就阻断。`open` 是经某台设备出去的具体做法。
-    pub(crate) async fn via_exit_policy<R, F, Fut>(&self, name: &str, mut open: F) -> Result<R, ProxyFail>
+    pub(crate) async fn via_exit_policy<R, F, Fut>(&self, name: &str, trace: &mut FlowTrace, mut open: F) -> Result<R, ProxyFail>
     where
         F: FnMut(String) -> Fut,
-        Fut: std::future::Future<Output = Result<R, ProxyFail>>,
+        Fut: std::future::Future<Output = Result<(R, SelectedPath), ProxyFail>>,
     {
         let mut last = None;
         // 每台设备最多试一次：候选数有限，失败的设备在 30 秒内不会再被选中。
@@ -206,22 +209,27 @@ impl<T: Transport, S: System> Node<T, S> {
                         Some(l) => format!("出口策略 {name}：{reason}（最近一次：{l}）"),
                         None => format!("出口策略 {name}：{reason}"),
                     };
+                    trace.blocked("exit_policy_blocked");
                     return Err(ProxyFail::Unreachable(why));
                 }
             };
+            trace.select_exit(&device, self.resolve(&device).ok().as_ref());
             match open(device.clone()).await {
-                Ok(r) => {
+                Ok((value, path)) => {
                     self.mark_exit_ok(&device);
-                    return Ok(r);
+                    trace.overlay(self.system.now().0, path);
+                    return Ok(value);
                 }
                 // 对方不允许（没开出口、没授权）：同样换一台满足约束的。
                 Err(ProxyFail::Unreachable(why) | ProxyFail::Denied(why) | ProxyFail::Refused(why)) => {
                     self.mark_exit_failed(&device);
+                    trace.fallback("eligible_exit_failed");
                     last = Some(format!("{device}：{why}"));
                 }
                 Err(ProxyFail::Rejected) => return Err(ProxyFail::Rejected),
             }
         }
+        trace.blocked("exit_policy_blocked");
         Err(ProxyFail::Unreachable(format!("出口策略 {name}：没有可用的出口")))
     }
 }

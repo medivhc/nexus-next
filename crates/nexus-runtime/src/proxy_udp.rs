@@ -1,13 +1,14 @@
 //! Forward datagrams captured by the TUN to a private service or a selected exit.
 
 use super::{
-    datagrams, drain, err, Node, OpenError, ProxyFail, ProxyStream, TunRouting,
+    datagrams, drain, err, FlowTrace, Node, OpenError, ProxyFail, ProxyStream, TunRouting,
     PROXY_HANDSHAKE_TIMEOUT,
 };
 use nexus_fabric::{write_response, Connection, Transport};
 use nexus_net_core::route::{self, Decision, Outbound};
 use nexus_net_core::{socks5, Host, Target};
 use nexus_sys::{System, UdpConn};
+use nexus_wire::flow::{FlowOutcome, FlowProtocol};
 use nexus_wire::{ErrorCode, Request, Response, WireError};
 use std::io;
 use std::net::SocketAddr;
@@ -31,22 +32,27 @@ impl<T: Transport, S: System> Node<T, S> {
         routing: TunRouting,
     ) {
         let Some(target) = self.tun_target(dst, &routing) else {
+            self.record_blocked_tun(dst, FlowProtocol::Udp, "unavailable_tun_target");
             return;
         };
         let direct_allowed = matches!(routing, TunRouting::Application { .. });
+        let (app_id, app_override) = routing.attribution();
         let decision = self.tun_decision(&target, routing);
-        let result = match self
-            .open_udp_outbound(&target, decision, direct_allowed)
-            .await
-        {
-            Ok(outbound) => outbound
-                .forward(client, &target)
-                .await
-                .map_err(|e| ProxyFail::Unreachable(e.to_string())),
-            Err(e) => Err(e),
-        };
-        if let Err(e) = result {
-            eprintln!("nexus daemon: UDP {target}：{e}");
+        let mut trace = self.flow_trace("tun", FlowProtocol::Udp, &target, app_id, &decision, app_override);
+        match self.open_udp_outbound(&target, decision, direct_allowed, &mut trace).await {
+            Ok(outbound) => {
+                let flow_id = self.finish_flow(trace, Some(FlowOutcome::Forwarding));
+                let on_reply = || self.update_flow(flow_id, FlowOutcome::ReplyObserved, None);
+                if let Err(e) = outbound.forward(client, &target, on_reply).await {
+                    self.update_flow(flow_id, FlowOutcome::Failed, Some("transfer_failed"));
+                    eprintln!("nexus daemon: UDP {target}：{e}");
+                }
+            }
+            Err(e) => {
+                trace.failure(&e);
+                self.finish_flow(trace, None);
+                eprintln!("nexus daemon: UDP {target}：{e}");
+            }
         }
     }
 
@@ -55,13 +61,17 @@ impl<T: Transport, S: System> Node<T, S> {
         target: &Target,
         decision: Decision,
         direct_allowed: bool,
+        trace: &mut FlowTrace,
     ) -> Result<UdpOutbound<S::Tcp, <T::Conn as Connection>::Stream>, ProxyFail> {
         let outbound = match decision {
             Decision::Service { device, service } => {
-                return self.open_udp_service(&device, service).await
+                return self.open_udp_service(&device, service, trace).await
             }
             Decision::Rule { outbound, .. } | Decision::Default(outbound) => outbound,
-            Decision::BadInternalName => return Err(ProxyFail::Rejected),
+            Decision::BadInternalName => {
+                trace.blocked("invalid_internal_target");
+                return Err(ProxyFail::Rejected);
+            }
         };
         // R108：UDP 不参与自适应，走这个目标当前选中的路径，没有选过时直连。
         let outbound = match outbound {
@@ -76,15 +86,16 @@ impl<T: Transport, S: System> Node<T, S> {
                 let body = Request::ExitDatagram {
                     target: target.to_string(),
                 };
-                self.open_exit_stream(&device, body)
-                    .await
-                    .map(UdpOutbound::Nexus)
+                trace.select_exit(&device, self.resolve(&device).ok().as_ref());
+                let (stream, path) = self.open_exit_stream(&device, body).await?;
+                trace.overlay(self.system.now().0, path);
+                Ok(UdpOutbound::Nexus(stream))
             }
             // R107：和 TCP 同一段决策：先定出口身份，满足不了就阻断。
             Outbound::Policy(name) => {
-                self.via_exit_policy(&name, |device| async move {
+                self.via_exit_policy(&name, trace, |device| async move {
                     let body = Request::ExitDatagram { target: target.to_string() };
-                    self.open_exit_stream(&device, body).await.map(UdpOutbound::Nexus)
+                    self.open_exit_stream(&device, body).await.map(|(stream, path)| (UdpOutbound::Nexus(stream), path))
                 })
                 .await
             }
@@ -113,7 +124,10 @@ impl<T: Transport, S: System> Node<T, S> {
                         .udp_connect(SocketAddr::new(ip, target.port))
                         .await
                     {
-                        Ok(udp) => return Ok(UdpOutbound::Direct(udp)),
+                        Ok(udp) => {
+                            trace.direct(self.system.now().0);
+                            return Ok(UdpOutbound::Direct(udp));
+                        }
                         Err(e) => last = format!("打不开放往 {target} 的 UDP 套接字：{e}"),
                     }
                 }
@@ -121,7 +135,11 @@ impl<T: Transport, S: System> Node<T, S> {
             }
             // A cached Fake IP outlives a rule change. Legacy capture does not
             // send that packet directly if its proxy rule was removed.
-            _ => Err(ProxyFail::Rejected),
+            Outbound::Direct => {
+                trace.blocked("fake_ip_direct_forbidden");
+                Err(ProxyFail::Rejected)
+            }
+            Outbound::Reject | Outbound::Adaptive(_) => Err(ProxyFail::Rejected),
         }
     }
 
@@ -129,6 +147,7 @@ impl<T: Transport, S: System> Node<T, S> {
         &self,
         device: &str,
         name: String,
+        trace: &mut FlowTrace,
     ) -> Result<UdpOutbound<S::Tcp, <T::Conn as Connection>::Stream>, ProxyFail> {
         let device = self
             .resolve(device)
@@ -141,24 +160,29 @@ impl<T: Transport, S: System> Node<T, S> {
                 .find(|s| s.name == name && s.proto == "udp")
                 .map(|s| s.addr)
                 .ok_or_else(|| ProxyFail::Unreachable(format!("本机没有发布 UDP 服务 {name}")))?;
-            return self
-                .system
-                .udp_connect(addr)
-                .await
-                .map(UdpOutbound::Direct)
-                .map_err(|e| {
-                    ProxyFail::Unreachable(format!("服务 {name} 的 UDP 套接字打不开：{e}"))
-                });
+            let udp = self.system.udp_connect(addr).await.map_err(|e| {
+                ProxyFail::Unreachable(format!("服务 {name} 的 UDP 套接字打不开：{e}"))
+            })?;
+            trace.direct(self.system.now().0);
+            return Ok(UdpOutbound::Direct(udp));
         }
         let body = Request::SvcDatagram { name };
         for attempt in 0..2 {
-            match self.open_stream(&device, body.clone(), None).await {
-                Ok(stream) => return Ok(UdpOutbound::Nexus(stream)),
+            match self.open_observed_stream(&device, body.clone(), None).await {
+                Ok((stream, path)) => {
+                    trace.overlay(self.system.now().0, path);
+                    return Ok(UdpOutbound::Nexus(stream));
+                }
                 Err(OpenError::StaleRoster) if attempt == 0 => {
                     let _ = self.push_roster(device.node_id).await;
                 }
                 Err(OpenError::StaleRoster) => break,
-                Err(OpenError::Remote(e)) => return Err(ProxyFail::Unreachable(e.message)),
+                Err(OpenError::Remote(e)) => {
+                    if e.code == ErrorCode::Denied {
+                        trace.blocked("authorization_denied");
+                    }
+                    return Err(ProxyFail::Unreachable(e.message));
+                }
                 Err(OpenError::Io(e)) => {
                     return Err(ProxyFail::Unreachable(format!(
                         "连不上 {}：{e}",
@@ -329,11 +353,15 @@ async fn socks_associate(
 }
 
 impl<Tcp: AsyncRead + Unpin, Remote: AsyncRead + AsyncWrite + Unpin> UdpOutbound<Tcp, Remote> {
-    async fn forward(self, client: ProxyStream, target: &Target) -> io::Result<()> {
+    async fn forward(self, client: ProxyStream, target: &Target, on_reply: impl FnOnce()) -> io::Result<()> {
         // Each read from the TUN yields one packet. Preserve this boundary on every hop.
         let (mut rd, mut wr) = tokio::io::split(client);
+        let mut first_reply = Some(on_reply);
         let send = async |b: &[u8]| {
             wr.write_all(b).await?;
+            if let Some(reply_observed) = first_reply.take() {
+                reply_observed();
+            }
             Ok(b.len())
         };
         let recv = async |b: &mut [u8]| read_tun_datagram(&mut rd, b).await;

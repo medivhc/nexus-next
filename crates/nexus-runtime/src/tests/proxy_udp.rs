@@ -299,6 +299,7 @@ fn application_capture_selects_literal_ip_and_preserves_private_routes() {
         outbound: Outbound::Reject,
     });
     let forced = || TunRouting::Application {
+        app_id: Some("org.example.probe".into()),
         outbound: Some(Outbound::Exit("vps".into())),
     };
     for literal in ["192.0.2.10:443", "[2001:db8::1]:443"] {
@@ -387,11 +388,17 @@ async fn udp_exit_policy_blocks_instead_of_drifting_or_going_direct() {
 
     let target = Target { host: Host::Ip(direct_addr.ip()), port: direct_addr.port() };
     let decision = route::Decision::Rule { index: 0, outbound: Outbound::Policy("jpo".into()) };
-    match node.open_udp_outbound(&target, decision, true).await {
+    let mut trace = node.flow_trace("tun", FlowProtocol::Udp, &target, None, &decision, false);
+    match node.open_udp_outbound(&target, decision, true, &mut trace).await {
         Err(ProxyFail::Unreachable(why)) => assert!(why.contains("出口策略 jpo") && why.contains("阻断"), "{why}"),
         Err(other) => panic!("应当因出口策略阻断：{other}"),
         Ok(_) => panic!("不该连通：jp 不可用，us 地域不符，直连不允许"),
     }
+    node.finish_flow(trace, None);
+    let flow = &node.flow_records(1)[0];
+    assert_eq!(flow.outcome, FlowOutcome::Blocked);
+    assert_eq!(flow.error_code.as_deref(), Some("exit_policy_blocked"));
+    assert!(flow.path_kind.is_none());
     assert!(node.system.0.udp_targets.borrow().contains_key(&direct_addr), "没有改走直连");
     let explained = node.exit_policy_decide("jpo").unwrap();
     assert!(matches!(explained, nexus_net_core::policy::PolicyDecision::Blocked { .. }), "{explained:?}");
