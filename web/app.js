@@ -90,9 +90,11 @@ function devices(session) {
     detail.textContent = "设备详情";
     detail.className = "open-diagnostics";
     detail.onclick = () => deviceDiagnostics(session, name);
-    li.append(open, detail);
+    const serviceActions = document.createElement("span");
+    serviceActions.className = "device-services";
+    li.append(open, detail, serviceActions);
     list.append(li);
-    webServices(session, name, li);
+    webServices(session, name, serviceActions);
   }
   hardwareControls(session);
   workspaces(session);
@@ -355,8 +357,20 @@ function randomToken() {
 // 注册转发程序（只在有网页服务可开时）；离开页面时注销。
 async function ensureForwarder() {
   if (!("serviceWorker" in navigator)) throw new Error("这个浏览器不支持打开网页服务");
-  await navigator.serviceWorker.register("sw.js", { scope: "./" });
-  await navigator.serviceWorker.ready;
+  const workerUrl = new URL("sw.js", location.href).href;
+  const current = await navigator.serviceWorker.getRegistration("./");
+  if (current?.active?.scriptURL === workerUrl && current.active.state === "activated") return;
+  let deadline;
+  try {
+    await Promise.race([
+      navigator.serviceWorker.register("sw.js", { scope: "./" }).then(() => navigator.serviceWorker.ready),
+      new Promise((_, reject) => {
+        deadline = setTimeout(() => reject(new Error("网页服务转发器未能及时启动")), 7000);
+      }),
+    ]);
+  } finally {
+    clearTimeout(deadline);
+  }
 }
 
 // 清掉这个站点下的一切浏览器存储和转发程序：页面自己不用存储，网页服务的页面和它同源，可能用了。
@@ -489,20 +503,41 @@ function registerWebService(device, service) {
 }
 
 // 设备后面列出它上面的网页服务：每个是一个在新标签页打开的链接。
-async function webServices(session, device, li) {
-  let all;
-  try { all = JSON.parse(await session.services(device)); } catch { return; }
-  for (const s of all.filter((s) => s.proto === "vnc")) {
+async function webServices(session, device, actions) {
+  const current = () => currentSession === session && actions.isConnected;
+  const unavailable = (reason) => {
+    if (!current()) return;
+    const retry = document.createElement("button");
+    retry.className = "desk";
+    retry.textContent = `重试服务列表（${reason}）`;
+    retry.onclick = () => { actions.replaceChildren(); webServices(session, device, actions); };
+    actions.append(retry);
+  };
+  let report;
+  try {
+    report = JSON.parse(await session.diagnostic_services(device));
+    if (report.error === "unreachable" && current()) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      if (!current()) return;
+      report = JSON.parse(await session.diagnostic_services(device));
+    }
+  } catch {
+    return unavailable("查询失败");
+  }
+  if (!current()) return;
+  if (report.error === "denied") return;
+  if (!report.services) return unavailable("查询失败");
+  for (const s of report.services.filter((s) => s.proto === "vnc")) {
     const b = document.createElement("button");
     b.className = "desk";
     b.textContent = `${s.name}（远程桌面）`;
     b.onclick = () => desktop(session, device, s.name, "");
-    li.append(b);
+    actions.append(b);
   }
-  const list = all.filter((s) => s.proto === "http");
+  const list = report.services.filter((s) => s.proto === "http");
   if (list.length === 0) return;
-  try { await ensureForwarder(); } catch (e) { return fail(e); }
-  if (currentSession !== session || !li.isConnected) return;
+  try { await ensureForwarder(); } catch { return unavailable("转发器未就绪"); }
+  if (!current()) return;
   for (const s of list) {
     const a = document.createElement("a");
     a.className = "svc";
@@ -511,7 +546,7 @@ async function webServices(session, device, li) {
     a.rel = "noopener noreferrer";
     a.textContent = `${s.name} ↗`;
     a.title = `在新标签页打开 ${device}/${s.name}（这个页面要一直开着）`;
-    li.append(a);
+    actions.append(a);
   }
 }
 
