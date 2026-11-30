@@ -59,9 +59,30 @@
 
 ### P3（R121：统一 UI 的最小可用闭环）
 - 信息架构：**设备列表 → 设备详情 → 链路详情 / 服务列表 → 服务健康详情 → 打开服务**；另一路 **连接列表 → 命中规则 → 实际出口/路径 → 错误原因**。两种路径不能误认为同一概念。
-- Android 保留 `NexusVpnService`、系统授权、网络回调、前台通知、按应用出口；将目前手工 View 构建的单文件 Activity 拆为可测试的页面/状态/控制适配层。先评估统一 UI 框架（Tauri/Web 技术栈、Flutter、Rust 原生、Android 原生等），根据 Android VPN 接口代价、包体、性能、可访问性和桌面常驻需求定型，不预先锁定。
+- **UI 首选技术路线**：Tauri 2 + React + TypeScript；现有 Rust Runtime、CLI、Android `NexusVpnService` 继续复用。Tauri 通过受控命令/插件与本机核心通信，Android 的系统权限、UID 归属、网络回调、前台服务交由原生 Java/Kotlin 层负责；UI 只做呈现与用户交互。此项为**首选设计而非已验收的最终选型**，须先通过下面的 PoC 门禁。
+- **备选路线**：Slint（Rust 原生 UI）；Flutter + Rust FFI 可作对照但不优先。以同一个“设备列表 → 路径与延迟 → 服务打开”场景对比，不以语言偏好或纸面性能决定框架。Android 原有 `MainActivity` 的业务状态和界面控件逐步拆分，不先删除成熟的 VPN 生命周期逻辑。
 - Windows/Linux 提供可发现的桌面入口（托盘/面板/常驻进程管理），但运行时仍可独立作为 daemon/CLI 存在；展示状态需与 CLI 同源，避免前后端两套规则逻辑。
 - 首个端到端 UI 场景：Android 5G 点击家庭电脑 → 查看节点 RTT 与 direct/relay → 进入 `home/web` 看**单独的服务连接时间/HTTP 响应时间** → 打开服务；点击单条流可追溯具体策略/实际路径，未知指标不显示成 0。
+
+### P3a（UI 框架 PoC：Tauri 2 优先，Slint 备选；先于全量迁移）
+
+**推荐的模块边界**
+
+- `nexus-runtime` / `nexus-cli`：唯一的身份、连接、服务、策略和诊断逻辑，独立于窗口与 WebView 生命周期运行；UI 关闭不终止网络常驻程序。
+- 共享只读控制接口：复用/适度扩展现有 Rust `CtlRequest/CtlResponse` 及 DTO；`status/path/flow/route explain` 和新增服务健康数据与 CLI 同源。UI 不直接重实现路由算法，写操作必须权限校验并审计。
+- Android 原生适配：保留现有 `NexusVpnService`、JNI、通知、`ConnectivityManager`、按 App 路由、VPN 授权与恢复。Tauri 原生插件负责**调用**系统能力，不把 VPN 驱动或长生命周期连接放到 WebView/Javascript 中；确保 Activity 被销毁/旋转/切后台时 VPN 不丢。
+- Windows/Linux 桌面适配：Tauri UI 使用本机受保护 IPC 与独立 daemon 交互；窗口关闭/托盘/自动启动与 daemon 生命周期分离；TUN 提权仅在必要时明确申请，不因开启 UI 获得全局管理员权限。
+- React + TypeScript：设备、链路、规则、流量、服务页面及可视化；采取事件推送或可控频率轮询，避免 UI 查询驱动连续打洞、网络探测或耗电。
+
+**同一原型的最低验收（仅演示成功才确认框架）**
+
+1. Android 安装 Tauri 2 原型、正常发起已有系统 VPN 授权，加入已有 Nexus 网络，调用真实控制接口展示设备名/在线状态、`direct/relay`、当前路径 RTT 和采样时间。无 RTT 时显示“未测”，不能使用硬编码数据。
+2. Android 在关闭 UI、切后台、锁屏/旋转、重新打开 UI 后，VPN 的前台服务与网络连接按平台预期保留；UI 重建能够重新连接控制端，日志不出现重复 daemon/重复 VPN/TUN/权限弹窗风暴。
+3. 在实际网络条件允许时验证 Wi-Fi ↔ 蜂窝切换后可恢复；不具备物理 5G 或 Wi-Fi 测试环境则记 `NOT_RUN`，不能用模拟器当成真机。
+4. Windows 和 Linux 上使用同一套 React 页面，通过受限 IPC 查看相同设备/路径数据；关闭窗口后 daemon 保持运行。测试托盘、最小权限、异常退出和重连。无桌面环境则 `NOT_RUN`。
+5. 记录 Android 冷启动、前台/后台内存、包体、交互性能、空闲功耗和稳定性；建立可复现对照。**不要预设 Tauri 比 Flutter/Slint 性能更好**；若出现无法消除的 VPN 生命周期、WebView 驻留或性能问题，再用 Slint 对照实现同一场景。
+
+**验收结果及迁移策略**：PoC 通过后，先迁移“设备与链路详情”，接着迁移规则/诊断，再接入终端、文件和远程桌面；原 Java 界面与 CLI 在过渡期保持可用，直到自动化回归与真实设备验收覆盖对应功能。PoC 失败则记录失败点和限制，比较 Slint，不应修改或重写 Rust 网络核心来迁就 UI 框架。
 
 ### P4（独立验收与发布门禁）
 - CI：验证 DTO 契约/JSON 向后兼容、纯逻辑决策、模拟/netns 故障注入、Android redroid/AOSP UI 自动化、桌面基本启动和状态一致性；可复现记录 commit SHA/平台/原始失败原因。
@@ -81,6 +102,6 @@
 
 ## 6. 研发拆分与 DoD
 
-建议分成独立 PR：**PR-A** 本规划及 R119–R121 需求登记（只改文档）；**PR-B** 诊断 DTO/服务探针；**PR-C** Flow/Path/Policy 关联与安全测试；**PR-D** UI 框架试验、Android 页面重构及桌面 MVP；**PR-E** 真实异网与功耗证据回填。只在有证据时更新实现状态，且每个实现 PR 应有独立验收。
+建议分成独立 PR：**PR-A** 本规划及 R119–R121 需求登记（只改文档）；**PR-B** 诊断 DTO/服务探针；**PR-C** Flow/Path/Policy 关联与安全测试；**PR-D** Tauri 2/React PoC（与 Slint 对照）、Android 逐页迁移及桌面 MVP；**PR-E** 真实异网与功耗证据回填。只在有证据时更新实现状态，且每个实现 PR 应有独立验收。
 
 “完成”是指：需求行为可复现、CLI/UI 两端状态一致、日志脱敏、负向授权与出口测试通过；本次仅撰写文档，不等于实现了 P1–P4 的代码，也不声称真机已验收。
