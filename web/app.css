@@ -15,6 +15,7 @@ button:disabled { opacity: 0.5; cursor: default; }
 #device-list li, #ws-list li, #file-list li { display: flex; gap: 8px; align-items: center; padding: 6px 0; }
 #device-list .name, #ws-list .name { min-width: 8em; font-weight: 500; }
 #device-list li { flex-wrap: wrap; }
+.device-services { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 #file-list a { min-width: 16em; color: var(--accent); text-decoration: none; }
 .muted { color: var(--muted); font-size: 13px; }
 #preview { border-top: 1px solid var(--border); margin-top: 8px; }

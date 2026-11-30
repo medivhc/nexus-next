@@ -291,7 +291,10 @@ new EventSource("/events").onmessage = () => { n += 1; document.getElementById("
   log("硬件能力：开启、设备上取用、关闭");
 
   // 打开网页服务（R71，FP-8.2-03）：新标签页，相对路径的图片、绝对路径的脚本、绝对路径的链接都经 Nexus 到 home。
-  const link = await page.waitForSelector("#device-list li:has-text('home') a.svc:has-text('web')", { timeout: 20000 });
+  const link = await page.waitForSelector("#device-list li:has-text('home') a.svc:has-text('web')", { timeout: 20000 }).catch(async (error) => {
+    const state = await page.locator("#device-list li:has-text('home') .device-services").textContent({ timeout: 1000 }).catch(() => "设备行不可用");
+    throw new Error(`${error.message}\n服务入口状态：${state || "未收到授权服务列表"}`);
+  });
   const [svcPage] = await Promise.all([context.waitForEvent("page"), link.click()]);
   svcPage.on("pageerror", (e) => console.log("服务页面异常：", e.message));
   await svcPage.waitForSelector("#msg:has-text('script ran')", { timeout: 20000 });
