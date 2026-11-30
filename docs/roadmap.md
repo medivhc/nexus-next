@@ -4,7 +4,7 @@
 
 ## 需求与开发验收追踪（2026-11-29）
 
-以 [FEATURES.md](../FEATURES.md) 的 R 编号作为权威需求身份；[需求追踪矩阵](requirements-matrix.md) 同步 113 条需求、Issue、PR、验收限制。现有 113 条全部标为已实现；R95–R99（M12.1 命令行与 MCP、M12.2 网页审批卡片、M12.3 Android 审批通知）已实现，见 [#51](https://github.com/medivhc/nexus-next/issues/51)。Android [#43](https://github.com/medivhc/nexus-next/issues/43) 仍待真机验收；PR [#46](https://github.com/medivhc/nexus-next/pull/46) 的 AOSP 模拟器回归已合入，真机与异网不因模拟器通过而算完成。
+以 [FEATURES.md](../FEATURES.md) 的 R 编号作为权威需求身份；[需求追踪矩阵](requirements-matrix.md) 同步 116 条需求、Issue、PR、验收限制。现有 116 条全部标为已实现；R95–R99（M12.1 命令行与 MCP、M12.2 网页审批卡片、M12.3 Android 审批通知）已实现，见 [#51](https://github.com/medivhc/nexus-next/issues/51)。Android [#43](https://github.com/medivhc/nexus-next/issues/43) 仍待真机验收；PR [#46](https://github.com/medivhc/nexus-next/pull/46) 的 AOSP 模拟器回归已合入，真机与异网不因模拟器通过而算完成。
 
 ## 现状
 
@@ -82,6 +82,7 @@ M7.1 要先定下兼容规则：请求和回应带能力列表或可忽略的扩
 | M12.1 ✅ | 审批状态机、协议 19.7、目标设备挂起与审计、`nexus approval` 命令、`nexus mcp` 的 `reason` 和结构化错误（R95–R99，`docs/feature-points/M12.1.md`，`crates/nexus-cli/tests/approval.rs`） |
 | M12.2 ✅ | 网页节点上的审批卡片和倒计时，通行密钥按 `approval.*` 授权审批（R96，`docs/feature-points/M12.2.md`，`crates/nexus-cli/tests/web_approval.rs`） |
 | M12.3 ✅ | Android 上的通知和一键放行、拒绝（R96，`docs/feature-points/M12.3.md`，`tools/android_approval_e2e.py` 在 redroid 上通过） |
+| M12.4 ✅ | 所有可能触发审批的操作都能带理由（全局 `--reason`、MCP 工具的 `reason`、本机工作区与 Vault 读取也能等审批）、记住裁决一段时间（`deny --remember`、`approval rules`）、`nexus run --secret` 把 Vault 秘密注入进程，协议 19.8（R116–R118，`docs/feature-points/M12.4.md`，`crates/nexus-cli/tests/approval_reason.rs`） |
 
 ## 网络运行时：日常替代、省电与调试（N0–N6）
 

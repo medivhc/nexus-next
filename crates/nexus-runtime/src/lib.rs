@@ -408,6 +408,13 @@ fn required_action(body: &Request, node: &str) -> Result<Option<Action>, WireErr
         Request::NodeInfo => ("node.info", None),
         Request::RosterSync => ("roster.sync", None),
         Request::Exec(_) | Request::ExecWithReason { .. } => ("term.exec", None),
+        // 带理由的请求按里面的请求判定（M12.4）；嵌套的不接受。
+        Request::WithReason { body, .. } => {
+            if matches!(**body, Request::WithReason { .. }) {
+                return Err(err(ErrorCode::InvalidInput, "带理由的请求不能嵌套"));
+            }
+            return required_action(body, node);
+        }
         Request::SessionAttach { name, .. } => ("term.session.attach", Some(name)),
         Request::SessionList => ("term.session.list", None),
         Request::SessionKill { name } => ("term.session.kill", Some(name)),
@@ -458,7 +465,8 @@ fn required_action(body: &Request, node: &str) -> Result<Option<Action>, WireErr
         | Request::ShareSessionWatch { .. }
         | Request::ApprovalList
         | Request::ApprovalDecide { .. }
-        | Request::ApprovalRevokeGrants { .. } => {
+        | Request::ApprovalRevokeGrants { .. }
+        | Request::ApprovalRules => {
             return Ok(None)
         }
     };
@@ -475,6 +483,26 @@ fn required_action(body: &Request, node: &str) -> Result<Option<Action>, WireErr
         capability: Capability::parse(capability).expect("内置能力名合法"),
         resource: ResourcePath::parse(&resource).map_err(|_| internal("本机不在名册里"))?,
     }))
+}
+
+tokio::task_local! {
+    /// 这次本机控制命令带的理由（M12.4，R116）：`CtlRequest::WithReason` 处理期间有效。
+    static CTL_REASON: String;
+}
+
+/// 这次本机控制命令带的理由。
+fn ctl_reason() -> Option<String> {
+    CTL_REASON.try_with(|r| approval::clean_reason(r)).ok().flatten()
+}
+
+/// agent 的请求、这次命令带着理由、请求本身还没有理由时：包成带理由的请求（19.8）。
+fn with_ctl_reason(body: &Request, agent: Option<&AgentCredential>) -> Option<Request> {
+    agent?;
+    if matches!(body, Request::ExecWithReason { .. } | Request::WithReason { .. }) {
+        return None;
+    }
+    let reason = ctl_reason()?;
+    Some(Request::WithReason { reason, body: Box::new(body.clone()) })
 }
 
 /// 执行请求：带理由时用 19.7 的 `ExecWithReason`（M12.1）。
@@ -961,7 +989,15 @@ impl<T: Transport, S: System> Node<T, S> {
         } else {
             header.request(&self.describe_self())
         };
-        let body = match body {
+        // 带理由的请求（M12.4）：拆开，理由只留给审批单。
+        let body = body.and_then(|body| match body {
+            Request::WithReason { body, .. } if matches!(*body, Request::WithReason { .. }) => {
+                Err(err(ErrorCode::InvalidInput, "带理由的请求不能嵌套"))
+            }
+            Request::WithReason { reason, body } => Ok((*body, approval::clean_reason(&reason))),
+            body => Ok((body, None)),
+        });
+        let (body, carried_reason) = match body {
             Ok(body) => body,
             Err(e) => {
                 // 旧版本不认识新请求（M7.1）：回应说明，不断开。
@@ -996,7 +1032,7 @@ impl<T: Transport, S: System> Node<T, S> {
         let dispatch = match dispatch {
             Dispatch::Ask { peer, header, body, action } => {
                 let detail = approval::approval_detail(&body, &action);
-                let reason = approval::request_reason(&body);
+                let reason = approval::request_reason(&body).or(carried_reason);
                 match self.wait_approval(peer, &header.principal, &action, detail, reason).await {
                     Ok(()) => match self.roster() {
                         Some(roster) => self.dispatch_authorized(peer, *header, *body, &roster, action),
@@ -1250,6 +1286,17 @@ impl<T: Transport, S: System> Node<T, S> {
 
     /// 向另一个节点发起一次调用。对方的名册比本机旧时，先把名册推过去再重试一次。
     async fn request(&self, to: &Device, body: Request, agent: Option<&AgentCredential>) -> io::Result<(Response, Option<nexus_core_proto::PathKind>)> {
+        // 这次命令带着理由（M12.4）：先带理由发；对方版本较旧不认识时不带理由再发一次。
+        if let Some(wrapped) = with_ctl_reason(&body, agent) {
+            match Box::pin(self.request_plain(to, wrapped, agent)).await? {
+                (Response::Error(e), _) if e.code == ErrorCode::UnsupportedVersion => {}
+                done => return Ok(done),
+            }
+        }
+        self.request_plain(to, body, agent).await
+    }
+
+    async fn request_plain(&self, to: &Device, body: Request, agent: Option<&AgentCredential>) -> io::Result<(Response, Option<nexus_core_proto::PathKind>)> {
         // 每次发送都重新签署：agent 的请求不能重复使用。
         let principal = self.principal_for(agent, to, &body).map_err(|e| io::Error::other(e.message))?;
         let (resp, path) = self.request_once(to.node_id, Proto::Rpc, principal, body.clone()).await?;
@@ -1382,6 +1429,24 @@ impl<T: Transport, S: System> Node<T, S> {
 
     /// 处理一次本机控制调用。`agent` 不为空时，以该 agent 的身份执行，并且只能看到和做它被授权的事。
     pub async fn handle_ctl(&self, req: CtlRequest, agent: Option<AgentCredential>, server: CtlServer) {
+        // 带理由的命令（M12.4，R116）：检查理由，然后在理由有效的范围内处理里面的命令。
+        if let CtlRequest::WithReason { reason, request } = req {
+            let bad = if reason.chars().count() > nexus_core_proto::approval::MAX_REASON_CHARS {
+                Some("理由最长 256 个字符")
+            } else if matches!(*request, CtlRequest::WithReason { .. } | CtlRequest::ExecWithReason { .. }) {
+                Some("带理由的命令不能嵌套")
+            } else {
+                None
+            };
+            if let Some(why) = bad {
+                let _ = server.tx.send(CtlResponse::Error(err(ErrorCode::InvalidInput, why))).await;
+                return;
+            }
+            if let CtlRequest::Exec { node, spec } = *request {
+                return Box::pin(self.handle_ctl(CtlRequest::ExecWithReason { node, spec, reason }, agent, server)).await;
+            }
+            return CTL_REASON.scope(reason, Box::pin(self.handle_ctl(*request, agent, server))).await;
+        }
         if let Some(a) = &agent {
             if let Err(e) = self.check_credential(a, &req) {
                 let _ = server.tx.send(CtlResponse::Error(e)).await;
@@ -1395,6 +1460,8 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::ApprovalList { node } => self.ctl_approval_list(node.as_deref()).await,
             CtlRequest::ApprovalDecide { node, id, decision } => self.ctl_approval_decide(node.as_deref(), &id, decision).await,
             CtlRequest::ApprovalRevokeGrants { node, agent: who } => self.ctl_approval_revoke(node.as_deref(), who.as_deref()).await,
+            CtlRequest::ApprovalRules { node } => self.ctl_approval_rules(node.as_deref()).await,
+            CtlRequest::WithReason { .. } => Err(err(ErrorCode::InvalidInput, "带理由的命令不能嵌套")),
             CtlRequest::ApprovalTimeout { ms } => self.ctl_approval_timeout(ms),
             CtlRequest::Approver { device, on } => self.ctl_approver(device.as_deref(), on),
             CtlRequest::Drive(req) => return self.drive(req, agent, server).await,
@@ -1453,7 +1520,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 self.vault_put(name, value, devices, agent_ref).await.map(CtlResponse::VaultPut)
             }
             CtlRequest::VaultGet { name } => {
-                self.vault_get(&name, agent_ref).map(|value| CtlResponse::VaultValue { name, value })
+                self.vault_get(&name, agent_ref).await.map(|value| CtlResponse::VaultValue { name, value })
             }
             CtlRequest::VaultList => self.vault_list(agent_ref).map(CtlResponse::VaultList),
             CtlRequest::VaultRm { name } => self.vault_rm(&name, agent_ref).await.map(|()| CtlResponse::Ok),
@@ -1558,6 +1625,7 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::ApprovalList { .. } => Some("approval.list"),
             CtlRequest::ApprovalDecide { .. } => Some("approval.decide"),
             CtlRequest::ApprovalRevokeGrants { .. } => Some("approval.revoke"),
+            CtlRequest::ApprovalRules { .. } => Some("approval.list"),
             CtlRequest::ApprovalTimeout { .. } | CtlRequest::Approver { .. } => Some("approval.config"),
             _ => None,
         };
@@ -1606,7 +1674,8 @@ impl<T: Transport, S: System> Node<T, S> {
             approval::Gate::Allow => Ok(()),
             approval::Gate::Ask => {
                 let detail = approval::approval_detail(body, &action);
-                self.wait_approval(self.me(), &principal, &action, detail, approval::request_reason(body)).await
+                let reason = approval::request_reason(body).or_else(ctl_reason);
+                self.wait_approval(self.me(), &principal, &action, detail, reason).await
             }
         }
     }
@@ -1987,6 +2056,22 @@ impl<T: Transport, S: System> Node<T, S> {
 
     /// 向远端发出一个流式请求（执行、终端会话），对方接受后返回这条流。
     async fn open_stream(
+        &self,
+        to: &Device,
+        body: Request,
+        agent: Option<&AgentCredential>,
+    ) -> Result<<T::Conn as Connection>::Stream, OpenError> {
+        // 这次命令带着理由（M12.4）：先带理由发；对方版本较旧不认识时不带理由再发一次。
+        if let Some(wrapped) = with_ctl_reason(&body, agent) {
+            match Box::pin(self.open_stream_plain(to, wrapped, agent)).await {
+                Err(OpenError::Remote(e)) if e.code == ErrorCode::UnsupportedVersion => {}
+                done => return done,
+            }
+        }
+        self.open_stream_plain(to, body, agent).await
+    }
+
+    async fn open_stream_plain(
         &self,
         to: &Device,
         body: Request,

@@ -55,6 +55,8 @@ pub enum Decision {
     Ttl { ttl_ms: u64 },
     /// 拒绝，可以附一句说明给 agent（R98）。
     Deny { note: String },
+    /// 拒绝，并在 `ttl_ms` 之内对同一 agent、同一能力和资源的请求直接拒绝，不再开审批单（M12.4，R117）。
+    DenyFor { note: String, ttl_ms: u64 },
 }
 
 /// 审批单的结局。
@@ -112,12 +114,32 @@ pub struct TempGrant {
     pub until: Timestamp,
 }
 
+/// 一条记住的拒绝（M12.4，R117）：只在内存里。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TempDenial {
+    pub agent: PublicKey,
+    pub agent_label: String,
+    pub action: Action,
+    /// 拒绝时写的说明，之后每次直接拒绝都带上它。
+    pub note: String,
+    /// 失效时间（不含）。
+    pub until: Timestamp,
+}
+
+/// 一条记住的裁决，给人看（R117）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Remembered {
+    Allow(TempGrant),
+    Deny(TempDenial),
+}
+
 #[derive(Debug, Default)]
 pub struct ApprovalBook {
     pending: BTreeMap<String, ApprovalRequest>,
     /// 已有结局的审批单，按结局先后。只留最近 [`MAX_RESOLVED`] 张。
     resolved: Vec<(String, Resolution)>,
     grants: Vec<TempGrant>,
+    denials: Vec<TempDenial>,
 }
 
 impl ApprovalBook {
@@ -156,25 +178,45 @@ impl ApprovalBook {
             self.finish(id, Resolution::Expired);
             return Err(DecideError::AlreadyResolved(Resolution::Expired));
         }
-        let resolution = match decision {
+        let resolution = match &decision {
             Decision::Once => Resolution::ApprovedOnce,
             Decision::Ttl { ttl_ms } => {
+                let ttl_ms = *ttl_ms;
                 if ttl_ms == 0 || ttl_ms > MAX_GRANT_TTL_MS {
                     return Err(DecideError::Invalid("限时放行的有效期必须在 1 毫秒到 24 小时之间"));
                 }
                 Resolution::ApprovedTtl { until: Timestamp(now.0.saturating_add(ttl_ms)) }
             }
-            Decision::Deny { note } => {
+            Decision::Deny { note } | Decision::DenyFor { note, .. } => {
                 if note.chars().count() > MAX_NOTE_CHARS {
                     return Err(DecideError::Invalid("拒绝说明最长 256 个字符"));
                 }
-                Resolution::Denied { note }
+                if let Decision::DenyFor { ttl_ms, .. } = &decision {
+                    if *ttl_ms == 0 || *ttl_ms > MAX_GRANT_TTL_MS {
+                        return Err(DecideError::Invalid("记住拒绝的时长必须在 1 毫秒到 24 小时之间"));
+                    }
+                }
+                Resolution::Denied { note: note.clone() }
             }
         };
         if let Resolution::ApprovedTtl { until } = &resolution {
             let req = &self.pending[id];
             self.grants.retain(|g| !(g.agent == req.agent && g.action == req.action));
             self.grants.push(TempGrant { agent: req.agent, agent_label: req.agent_label.clone(), action: req.action.clone(), until: *until });
+            // 后来的裁决取代之前记住的相反裁决。
+            self.denials.retain(|d| !(d.agent == req.agent && d.action == req.action));
+        }
+        if let Decision::DenyFor { note, ttl_ms } = &decision {
+            let req = &self.pending[id];
+            self.denials.retain(|d| !(d.agent == req.agent && d.action == req.action));
+            self.grants.retain(|g| !(g.agent == req.agent && g.action == req.action));
+            self.denials.push(TempDenial {
+                agent: req.agent,
+                agent_label: req.agent_label.clone(),
+                action: req.action.clone(),
+                note: note.clone(),
+                until: Timestamp(now.0.saturating_add(*ttl_ms)),
+            });
         }
         self.finish(id, resolution.clone());
         Ok(resolution)
@@ -203,11 +245,29 @@ impl ApprovalBook {
         self.grants.clone()
     }
 
-    /// 清除限时放行：某个 agent 的，或者全部（`None`）。返回清除的条数。
+    /// 是否有仍在有效期内的记住的拒绝覆盖这次访问；有的话返回当时写的说明（R117）。
+    pub fn temp_denies(&mut self, agent: &PublicKey, action: &Action, now: Timestamp) -> Option<String> {
+        self.denials.retain(|d| now < d.until);
+        self.denials.iter().find(|d| d.agent == *agent && d.action == *action).map(|d| d.note.clone())
+    }
+
+    /// 仍在有效期内的记住的裁决：先放行后拒绝，各自按失效时间先后（R117）。
+    pub fn remembered(&mut self, now: Timestamp) -> Vec<Remembered> {
+        self.grants.retain(|g| now < g.until);
+        self.denials.retain(|d| now < d.until);
+        let mut grants = self.grants.clone();
+        grants.sort_by_key(|g| g.until);
+        let mut denials = self.denials.clone();
+        denials.sort_by_key(|d| d.until);
+        grants.into_iter().map(Remembered::Allow).chain(denials.into_iter().map(Remembered::Deny)).collect()
+    }
+
+    /// 清除记住的裁决（限时放行和记住的拒绝）：某个 agent 的，或者全部（`None`）。返回清除的条数。
     pub fn revoke_grants(&mut self, agent: Option<&PublicKey>) -> usize {
-        let before = self.grants.len();
+        let before = self.grants.len() + self.denials.len();
         self.grants.retain(|g| agent.is_some_and(|a| g.agent != *a));
-        before - self.grants.len()
+        self.denials.retain(|d| agent.is_some_and(|a| d.agent != *a));
+        before - self.grants.len() - self.denials.len()
     }
 
     /// 结案：从等待中移到已有结局。只对还在等待的单子生效。
@@ -316,12 +376,55 @@ mod tests {
     }
 
     #[test]
+    fn remembered_denial_covers_same_agent_capability_and_resource_until_it_lapses_or_is_revoked() {
+        // covers: R117
+        let mut b = ApprovalBook::default();
+        b.open(req("n1", 1, 0)).unwrap();
+        let decided = b.decide("n1", Decision::DenyFor { note: "今天别动 home".into(), ttl_ms: 600_000 }, Timestamp(100));
+        assert_eq!(decided, Ok(Resolution::Denied { note: "今天别动 home".into() }));
+        let exec = action("term.exec", "home");
+        assert_eq!(b.temp_denies(&agent(1), &exec, Timestamp(600_099)).as_deref(), Some("今天别动 home"));
+        assert!(!b.temp_allows(&agent(1), &exec, Timestamp(200)), "记住的拒绝不是放行");
+        assert_eq!(b.temp_denies(&agent(2), &exec, Timestamp(200)), None, "别的 agent");
+        assert_eq!(b.temp_denies(&agent(1), &action("term.exec", "nas"), Timestamp(200)), None, "别的资源");
+        assert_eq!(b.temp_denies(&agent(1), &action("term.session.kill", "home"), Timestamp(200)), None, "别的能力");
+        assert_eq!(b.temp_denies(&agent(1), &exec, Timestamp(600_100)), None, "到期失效");
+
+        // 列出记住的裁决：放行和拒绝都在，过期的不在。
+        b.open(req("n2", 1, 700_000)).unwrap();
+        b.decide("n2", Decision::DenyFor { note: String::new(), ttl_ms: 60_000 }, Timestamp(700_000)).unwrap();
+        b.open(req("n3", 2, 700_000)).unwrap();
+        b.decide("n3", Decision::Ttl { ttl_ms: 60_000 }, Timestamp(700_000)).unwrap();
+        let rules = b.remembered(Timestamp(700_001));
+        assert!(matches!(&rules[..], [Remembered::Allow(g), Remembered::Deny(d)] if g.agent == agent(2) && d.agent == agent(1)), "{rules:?}");
+        assert!(b.remembered(Timestamp(760_000)).is_empty());
+
+        // 后来的放行取代记住的拒绝；revoke_grants 一并清除。
+        b.open(req("n4", 1, 800_000)).unwrap();
+        b.decide("n4", Decision::DenyFor { note: "x".into(), ttl_ms: 60_000 }, Timestamp(800_000)).unwrap();
+        b.open(req("n5", 1, 800_000)).unwrap();
+        b.decide("n5", Decision::Ttl { ttl_ms: 60_000 }, Timestamp(800_000)).unwrap();
+        assert_eq!(b.temp_denies(&agent(1), &exec, Timestamp(800_001)), None);
+        assert!(b.temp_allows(&agent(1), &exec, Timestamp(800_001)));
+        b.open(req("n6", 1, 800_000)).unwrap();
+        b.decide("n6", Decision::DenyFor { note: "y".into(), ttl_ms: 60_000 }, Timestamp(800_000)).unwrap();
+        assert!(!b.temp_allows(&agent(1), &exec, Timestamp(800_001)), "后来的拒绝取代限时放行");
+        assert_eq!(b.revoke_grants(None), 1);
+        assert_eq!(b.temp_denies(&agent(1), &exec, Timestamp(800_001)), None);
+    }
+
+    #[test]
     fn invalid_decisions_leave_the_request_pending() {
         let mut b = ApprovalBook::default();
         b.open(req("v1", 1, 0)).unwrap();
         assert!(matches!(b.decide("v1", Decision::Ttl { ttl_ms: 0 }, Timestamp(1)), Err(DecideError::Invalid(_))));
         assert!(matches!(b.decide("v1", Decision::Ttl { ttl_ms: MAX_GRANT_TTL_MS + 1 }, Timestamp(1)), Err(DecideError::Invalid(_))));
         assert!(matches!(b.decide("v1", Decision::Deny { note: "长".repeat(257) }, Timestamp(1)), Err(DecideError::Invalid(_))));
+        assert!(matches!(b.decide("v1", Decision::DenyFor { note: String::new(), ttl_ms: 0 }, Timestamp(1)), Err(DecideError::Invalid(_))));
+        assert!(matches!(
+            b.decide("v1", Decision::DenyFor { note: String::new(), ttl_ms: MAX_GRANT_TTL_MS + 1 }, Timestamp(1)),
+            Err(DecideError::Invalid(_))
+        ));
         assert_eq!(b.pending(Timestamp(1)).len(), 1);
         assert_eq!(b.decide("v1", Decision::Deny { note: "先跑单测".into() }, Timestamp(1)), Ok(Resolution::Denied { note: "先跑单测".into() }));
     }

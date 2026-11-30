@@ -48,7 +48,7 @@ nexus ssh-config >> ~/.ssh/config        # 之后 ssh/scp/git 用 home.nexus
 | --- | --- |
 | [docs/manual.md](docs/manual.md) | 用户手册：怎么工作、从零开始的三台设备、所有命令、维护和排查 |
 | [FEATURES.md](FEATURES.md) | 需求（R00–R112）和实现状态 |
-| [docs/requirements-matrix.md](docs/requirements-matrix.md) | 113 条需求的 Issue、PR 和验收追踪快照 |
+| [docs/requirements-matrix.md](docs/requirements-matrix.md) | 116 条需求的 Issue、PR 和验收追踪快照 |
 | [docs/anchor.md](docs/anchor.md) | 在 VPS 上部署锚点 |
 | [docs/unified-entry.md](docs/unified-entry.md) | 统一入口、路由规则、出口、`nexus run`、完整节点的细节 |
 | [docs/android.md](docs/android.md) | Android 应用的构建、安装和加入 |

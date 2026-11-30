@@ -146,7 +146,7 @@ fn entry_info(name: String, e: &Entry) -> DriveEntryInfo {
 
 impl<T: Transport, S: System> Node<T, S> {
     pub(crate) async fn drive(&self, req: DriveRequest, agent: Option<AgentCredential>, mut server: CtlServer) {
-        if let Err(e) = self.drive_allowed(&req, agent.as_ref()) {
+        if let Err(e) = self.drive_allowed(&req, agent.as_ref()).await {
             let _ = server.tx.send(CtlResponse::Error(e)).await;
             return;
         }
@@ -283,7 +283,7 @@ impl<T: Transport, S: System> Node<T, S> {
         let all: Vec<(String, WsState)> = self.drive_state.borrow().workspaces.clone().into_iter().collect();
         let mut out = Vec::new();
         for (name, ws) in all {
-            if agent.is_some() && self.drive_agent_may(agent, &name, false).is_err() {
+            if agent.is_some() && self.authorize_local(agent, &Request::DriveGet { ws: name.clone(), hashes: Vec::new() }).is_err() {
                 continue;
             }
             let changes = self.changes(&ws)?.len() as u32;
@@ -542,7 +542,8 @@ impl<T: Transport, S: System> Node<T, S> {
 
 impl<T: Transport, S: System> Node<T, S> {
     /// agent 的本机请求：读要 drive.read，写要 drive.write（资源 `<本机>/drive/<工作区>`）；建工作区和 serve 是管理操作。
-    fn drive_allowed(&self, req: &DriveRequest, agent: Option<&AgentCredential>) -> Result<(), WireError> {
+    /// 命中 `ask` 时在本机挂起等待审批（M12.4，R116）。
+    async fn drive_allowed(&self, req: &DriveRequest, agent: Option<&AgentCredential>) -> Result<(), WireError> {
         if agent.is_none() {
             return Ok(());
         }
@@ -551,32 +552,32 @@ impl<T: Transport, S: System> Node<T, S> {
             DriveRequest::Create { .. } | DriveRequest::Serve { .. } => Err(err(ErrorCode::Denied, "agent 不能执行管理操作")),
             DriveRequest::List => Ok(()),
             DriveRequest::Ls { path, .. } | DriveRequest::Cat { path, .. } | DriveRequest::Where { path } => {
-                self.drive_agent_may(agent, &ws_of(path), false)
+                self.drive_agent_may(agent, &ws_of(path), false).await
             }
             DriveRequest::Status { ws } | DriveRequest::Log { ws } | DriveRequest::Stamp { ws } | DriveRequest::Prefetch { ws, .. } => {
-                self.drive_agent_may(agent, ws, false)
+                self.drive_agent_may(agent, ws, false).await
             }
-            DriveRequest::Record { ws, .. } => self.drive_agent_may(agent, ws, true),
+            DriveRequest::Record { ws, .. } => self.drive_agent_may(agent, ws, true).await,
             DriveRequest::Put { path, .. }
             | DriveRequest::Symlink { path, .. }
             | DriveRequest::Rm { path, .. }
             | DriveRequest::Mkdir { path }
-            | DriveRequest::Chmod { path, .. } => self.drive_agent_may(agent, &ws_of(path), true),
+            | DriveRequest::Chmod { path, .. } => self.drive_agent_may(agent, &ws_of(path), true).await,
             DriveRequest::Rename { from, to } => {
-                self.drive_agent_may(agent, &ws_of(from), true)?;
-                self.drive_agent_may(agent, &ws_of(to), true)
+                self.drive_agent_may(agent, &ws_of(from), true).await?;
+                self.drive_agent_may(agent, &ws_of(to), true).await
             }
-            DriveRequest::Commit { ws, .. } | DriveRequest::Merge { ws } | DriveRequest::Sync { ws } => self.drive_agent_may(agent, ws, true),
+            DriveRequest::Commit { ws, .. } | DriveRequest::Merge { ws } | DriveRequest::Sync { ws } => self.drive_agent_may(agent, ws, true).await,
         }
     }
 
-    fn drive_agent_may(&self, agent: Option<&AgentCredential>, ws: &str, write: bool) -> Result<(), WireError> {
+    async fn drive_agent_may(&self, agent: Option<&AgentCredential>, ws: &str, write: bool) -> Result<(), WireError> {
         let body = if write {
             Request::DrivePush { ws: ws.to_string(), head: [0; 32], count: 0 }
         } else {
             Request::DriveGet { ws: ws.to_string(), hashes: Vec::new() }
         };
-        self.authorize_local(agent, &body)
+        self.authorize_local_wait(agent, &body).await
     }
 
     /// 从 `head` 可以到达的对象（提交、树、清单，`chunks` 时还有块），以及其中本机没有的。
