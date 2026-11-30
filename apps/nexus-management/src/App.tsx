@@ -113,8 +113,8 @@ function Devices({ refresh }: { refresh: number }) {
 }
 
 function DeviceDetail({ device, refresh }: { device: Device; refresh: number }) {
-  const paths = useRequest<{ paths: Path[] }>(
-    () => device.isSelf ? Promise.resolve({ paths: [] }) : query("paths", { device: device.id }),
+  const paths = useRequest<{ paths: Path[]; readAt: number | null }>(
+    () => device.isSelf ? Promise.resolve({ paths: [], readAt: null }) : query("paths", { device: device.id }),
     [device.id, device.isSelf, refresh],
   );
   const services = useRequest(() => query("services", { device: device.id }), [device.id, refresh]);
@@ -140,8 +140,9 @@ function DeviceDetail({ device, refresh }: { device: Device; refresh: number }) 
       <section className="panel">
         <h2>链路详情</h2>
         <Response state={paths}>
-          {({ paths: records }) => records.length
+          {({ paths: records, readAt }) => records.length
             ? <>
+                <p className="metadata">读取时间 {observationTime(readAt)}</p>
                 <label className="field">
                   候选路径
                   <select value={selectedPath < records.length ? selectedPath : 0} onChange={(event) => setSelectedPath(Number(event.target.value))}>

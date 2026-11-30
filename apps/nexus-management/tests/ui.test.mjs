@@ -52,6 +52,10 @@ test("browses a device, reads only its observed flow, and probes on explicit req
         probe_type: "http_head", reachable: true, connect_ms: 55, ttfb_ms: 123, total_ms: 128,
         observed_at: 1733000000000, state: "observed", error: null, source: "phone",
       },
+      routes: { rules: [] },
+      rule_preview: { preview: "v1", canApply: true, index: 1, outbound: "拒绝", match: "exact:proof.test", issues: [] },
+      rule_apply: { total: 1 },
+      rule_rollback: { ok: true },
       flows: {
         source: "observed",
         flows: [{
@@ -78,6 +82,12 @@ test("browses a device, reads only its observed flow, and probes on explicit req
             reply.data = { health: request.probe ? data.health : { ...data.health, state: "unknown", observed_at: null, reachable: null } };
           } else if (request.operation === "services" && request.device === "laptop-id") {
             reply = { id, ok: false, error: { code: "unreachable", message: "设备离线" } };
+          } else if (request.operation === "rule_apply") {
+            data.routes.rules = [{ index: 1, match: "exact:proof.test", outbound: "拒绝" }];
+            reply.data = data.rule_apply;
+          } else if (request.operation === "rule_rollback") {
+            data.routes.rules = [];
+            reply.data = data.rule_rollback;
           } else {
             reply.data = data[request.operation];
           }
@@ -108,6 +118,17 @@ test("browses a device, reads only its observed flow, and probes on explicit req
     assert.match(await page.locator("main").innerText(), /实际路径\s+中继 · via-anchor/);
     await page.getByRole("textbox", { name: "按目标、应用或协议筛选" }).fill("udp");
     await page.getByText("没有匹配的连接。", { exact: true }).waitFor();
+    await page.getByRole("button", { name: "规则诊断" }).click();
+    await page.getByRole("textbox", { name: "匹配值" }).fill("proof.test");
+    await page.getByRole("button", { name: "预览新规则" }).click();
+    await page.getByText("新规则 1 · exact:proof.test → 拒绝", { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => testRequests.filter((entry) => entry.request.operation === "rule_apply").length), 0);
+    await page.getByRole("button", { name: "确认应用" }).click();
+    await page.getByText("exact:proof.test → 拒绝", { exact: true }).waitFor();
+    await page.getByRole("button", { name: "恢复上一版" }).click();
+    assert.equal(await page.evaluate(() => testRequests.filter((entry) => entry.request.operation === "rule_rollback").length), 0);
+    await page.getByRole("button", { name: "确认恢复" }).click();
+    await page.getByText("当前没有自定义规则。", { exact: true }).waitFor();
   } finally {
     if (browser) await browser.close();
     await new Promise((resolve) => server.close(resolve));
