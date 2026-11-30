@@ -14,6 +14,7 @@ button:disabled { opacity: 0.5; cursor: default; }
 #device-list, #ws-list, #file-list { list-style: none; padding: 0; }
 #device-list li, #ws-list li, #file-list li { display: flex; gap: 8px; align-items: center; padding: 6px 0; }
 #device-list .name, #ws-list .name { min-width: 8em; font-weight: 500; }
+#device-list li { flex-wrap: wrap; }
 #file-list a { min-width: 16em; color: var(--accent); text-decoration: none; }
 .muted { color: var(--muted); font-size: 13px; }
 #preview { border-top: 1px solid var(--border); margin-top: 8px; }
@@ -28,6 +29,16 @@ button:disabled { opacity: 0.5; cursor: default; }
 .hw-cmd { white-space: pre-wrap; word-break: break-all; padding: 8px; background: var(--surface); border-radius: 6px; font-size: 12px; user-select: all; }
 .svc { color: var(--accent); text-decoration: none; padding: 2px 6px; }
 .desk { background: none; color: var(--accent); padding: 2px 8px; }
+.open-diagnostics { background: none; color: var(--accent); }
+
+/* R121 设备与服务详情 */
+#diagnostics { max-width: 720px; }
+#diagnostics .bar { padding: 8px 0; flex-wrap: wrap; }
+.diagnostic-select label { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.diagnostic-select select { max-width: 100%; font: inherit; padding: 6px; }
+.service-diagnostics dl { display: grid; grid-template-columns: minmax(105px, auto) minmax(0, 1fr); gap: 6px 16px; }
+.service-diagnostics dt { color: var(--muted); }
+.service-diagnostics dd { margin: 0; overflow-wrap: anywhere; }
 
 /* M11.6 远程桌面 */
 #desktop { position: fixed; inset: 45px 0 0 0; display: flex; flex-direction: column; }

@@ -5,7 +5,16 @@ import { classifyShareError, mountShareView, normalizeReplyHeaders, renderStateB
 import { drawFrame, keysymFor, rfbButtons, toScreen, wheelButton } from "./desktop.mjs";
 
 const $ = (id) => document.getElementById(id);
-const show = (id) => { for (const s of ["enroll", "login", "share-view", "devices", "files", "terminal", "desktop"]) $(s).hidden = s !== id; };
+let disposeDiagnostics = null;
+let diagnosticsView = null;
+const show = (id) => {
+  diagnosticsView = null;
+  if (disposeDiagnostics) {
+    disposeDiagnostics();
+    disposeDiagnostics = null;
+  }
+  for (const s of ["enroll", "login", "share-view", "devices", "diagnostics", "files", "terminal", "desktop"]) $(s).hidden = s !== id;
+};
 const status = (text) => { $("status").textContent = text; };
 const fail = (e) => { $("error").textContent = String(e && e.message ? e.message : e); };
 const bytes = (buf) => new Uint8Array(buf);
@@ -75,14 +84,44 @@ function devices(session) {
     li.innerHTML = `<span class="name">${escapeHtml(name)}</span>`;
     const open = document.createElement("button");
     open.textContent = "终端";
+    open.className = "open-terminal";
     open.onclick = () => terminal(session, name, "main");
-    li.append(open);
+    const detail = document.createElement("button");
+    detail.textContent = "设备详情";
+    detail.className = "open-diagnostics";
+    detail.onclick = () => deviceDiagnostics(session, name);
+    li.append(open, detail);
     list.append(li);
     webServices(session, name, li);
   }
   hardwareControls(session);
   workspaces(session);
   approvals(session);
+}
+
+async function deviceDiagnostics(session, device) {
+  show("diagnostics");
+  const view = {};
+  diagnosticsView = view;
+  $("diagnostics-return").onclick = () => devices(session);
+  $("diagnostics-title").textContent = device;
+  const target = $("diagnostics-content");
+  target.textContent = "正在加载设备详情…";
+  try {
+    const { mountDiagnostics } = await import("./diagnostics.js");
+    if (diagnosticsView !== view || currentSession !== session) return;
+    disposeDiagnostics = mountDiagnostics(target, {
+      session, device, prepareOpening: async (service) => {
+        if (service.proto === "vnc") return { action: () => desktop(session, device, service.name, "") };
+        if (service.proto !== "http") return null;
+        await ensureForwarder();
+        if (diagnosticsView !== view || currentSession !== session) throw new Error("设备详情已关闭");
+        return { href: registerWebService(device, service.name) };
+      },
+    });
+  } catch {
+    if (diagnosticsView === view) target.textContent = "无法加载设备详情";
+  }
 }
 
 // ---- 随需审批（M12.2）：能审批的通行密钥在这里看到各设备的待审批单，放行或拒绝。 ----
@@ -443,6 +482,12 @@ function closeSockets() {
 }
 if (navigator.serviceWorker) navigator.serviceWorker.onmessage = onForward;
 
+function registerWebService(device, service) {
+  const token = randomToken();
+  services.set(token, { device, service, jar: new Map() });
+  return `svc/${token}/`;
+}
+
 // 设备后面列出它上面的网页服务：每个是一个在新标签页打开的链接。
 async function webServices(session, device, li) {
   let all;
@@ -457,12 +502,11 @@ async function webServices(session, device, li) {
   const list = all.filter((s) => s.proto === "http");
   if (list.length === 0) return;
   try { await ensureForwarder(); } catch (e) { return fail(e); }
+  if (currentSession !== session || !li.isConnected) return;
   for (const s of list) {
-    const token = randomToken();
-    services.set(token, { device, service: s.name, jar: new Map() });
     const a = document.createElement("a");
     a.className = "svc";
-    a.href = `svc/${token}/`;
+    a.href = registerWebService(device, s.name);
     a.target = "_blank";
     a.rel = "noopener noreferrer";
     a.textContent = `${s.name} ↗`;
@@ -791,6 +835,8 @@ async function openShare(link) {
 // 关闭页面：注销转发程序，清掉网页服务的页面可能留下的存储（R32）。
 addEventListener("pagehide", () => {
   if (shareCleanup) { shareCleanup(); shareCleanup = null; }
+  diagnosticsView = null;
+  if (disposeDiagnostics) { disposeDiagnostics(); disposeDiagnostics = null; }
   closeSockets();
   currentSession = null;
   services.clear();

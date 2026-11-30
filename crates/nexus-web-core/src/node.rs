@@ -1,9 +1,10 @@
 //! 登录之后的网页节点：带着网页会话凭证直接访问各设备。
 
-use crate::{call, unreachable};
+use crate::{call, call_with_path, unreachable};
+use n0_future::time::{timeout, Duration};
 use nexus_core_proto::authz::{Principal, SignedWebSession};
 use nexus_core_proto::webauthn::WebAuthnAssertion;
-use nexus_core_proto::{NodeId, NodeInfo, Timestamp};
+use nexus_core_proto::{NodeId, NodeInfo, PathKind, Timestamp};
 use nexus_fabric::{read_response, write_msg, Connection, FrameReader, Proto, Transport};
 use nexus_wire::{
     ErrorCode, Input, Request, RequestHeader, Response, SessionFrame, SessionInfo, Size, WebDevice, WireError,
@@ -112,6 +113,22 @@ impl<T: Transport> WebNode<T> {
         match self.rpc(device, Request::NodeInfo).await? {
             Response::NodeInfo(info) => Ok(info),
             other => Err(WireError::new(ErrorCode::Internal, format!("回应无法理解：{other:?}"))),
+        }
+    }
+
+    /// 观察网页节点到设备的授权连接。返回本次连接的路径类型，不代表设备的原生链路。
+    pub async fn diagnostic_path(&self, device: &str) -> Result<Option<PathKind>, WireError> {
+        let to = self.device(device)?;
+        let (reply, path) = timeout(
+            Duration::from_secs(5),
+            call_with_path(&self.transport, to, Proto::Rpc, self.principal(), Request::NodeInfo),
+        )
+        .await
+        .map_err(|_| WireError::new(ErrorCode::Unreachable, "设备状态查询超时"))??;
+        match reply {
+            Response::NodeInfo(info) if info.node_id == to => Ok(path),
+            Response::Error(e) => Err(e),
+            _ => Err(WireError::new(ErrorCode::Internal, "设备状态回应无法验证")),
         }
     }
 
