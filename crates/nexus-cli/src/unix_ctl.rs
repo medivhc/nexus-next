@@ -14,6 +14,8 @@ use tokio::sync::mpsc;
 pub struct UnixCtl {
     socket: PathBuf,
     agent: Option<AgentCredential>,
+    /// 命令行的 `--reason`（M12.4）：每个请求都带上它。
+    reason: Option<String>,
 }
 
 impl UnixCtl {
@@ -23,14 +25,21 @@ impl UnixCtl {
             None => data_dir.join("ctl.sock"),
             Some(_) => std::env::var_os("NEXUS_AGENT_SOCKET").map(PathBuf::from).unwrap_or_else(|| data_dir.join("agent.sock")),
         };
-        Self { socket, agent }
+        Self { socket, agent, reason: None }
+    }
+
+    /// 每个请求都带上这条理由（`--reason`，R116）。
+    pub fn with_reason(mut self, reason: Option<String>) -> Self {
+        self.reason = reason;
+        self
     }
 }
 
 impl Ctl for UnixCtl {
     async fn open(&self, req: CtlRequest) -> io::Result<CtlClient> {
         let mut stream = ctl_endpoint::connect(&self.socket).await?;
-        write_msg(&mut stream, &CtlHello { agent: self.agent.clone(), request: req }).await?;
+        let request = crate::with_reason(req, self.reason.as_deref());
+        write_msg(&mut stream, &CtlHello { agent: self.agent.clone(), request }).await?;
         let (rd, mut wr) = tokio::io::split(stream);
         let (in_tx, mut in_rx) = mpsc::channel::<Input>(16);
         let (resp_tx, resp_rx) = mpsc::channel::<CtlResponse>(16);

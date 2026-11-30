@@ -243,8 +243,9 @@ impl<T: Transport, S: System> Node<T, S> {
         }
         let snapshot = entry.clone();
         drop(store);
+        // 用掉的次数写不进磁盘就拒绝这次访问：否则重启后次数回退，`--max-uses` 形同虚设。
         if consume {
-            let _ = self.save_shares();
+            self.save_shares()?;
         }
         self.audit_share(peer, &id, capability, &res, Outcome::Allow);
         Ok(snapshot)

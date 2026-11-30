@@ -14,7 +14,8 @@ use nexus_core_proto::roster::{DeviceRole, Roster};
 use nexus_core_proto::{NodeId, PublicKey, Timestamp};
 use nexus_fabric::Transport;
 use nexus_sys::System;
-use nexus_wire::{hex_encode, ApprovalInfo, CtlResponse, ErrorCode, Request, Response, WireError};
+use nexus_core_proto::approval::Remembered;
+use nexus_wire::{hex_encode, ApprovalInfo, ApprovalRuleInfo, CtlResponse, ErrorCode, Request, Response, WireError};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::time::Duration;
@@ -74,6 +75,7 @@ pub(crate) fn approval_detail(body: &Request, action: &Action) -> String {
         std::iter::once(spec.program.as_str()).chain(spec.args.iter().map(String::as_str)).collect::<Vec<_>>().join(" ")
     };
     match body {
+        Request::WithReason { body, .. } => approval_detail(body, action),
         Request::Exec(spec) | Request::ExecWithReason { spec, .. } => argv(spec),
         Request::SessionAttach { name, .. } => format!("连上终端会话 {name}"),
         Request::SessionKill { name } => format!("结束终端会话 {name}"),
@@ -84,12 +86,17 @@ pub(crate) fn approval_detail(body: &Request, action: &Action) -> String {
     }
 }
 
-/// 请求里 agent 给出的理由（R98），超长时截断。
+/// 请求里 agent 给出的理由（R98、R116），超长时截断。
 pub(crate) fn request_reason(body: &Request) -> Option<String> {
     match body {
-        Request::ExecWithReason { reason, .. } if !reason.trim().is_empty() => Some(reason.chars().take(MAX_REASON_CHARS).collect()),
+        Request::ExecWithReason { reason, .. } | Request::WithReason { reason, .. } => clean_reason(reason),
         _ => None,
     }
+}
+
+/// 空白的理由等于没给；超长的截断。
+pub(crate) fn clean_reason(reason: &str) -> Option<String> {
+    (!reason.trim().is_empty()).then(|| reason.chars().take(MAX_REASON_CHARS).collect())
 }
 
 fn approval_action(me: &str, what: &str) -> Action {
@@ -134,6 +141,13 @@ impl<T: Transport, S: System> Node<T, S> {
                 verdict.audit.outcome = Outcome::Approved;
                 self.audit(roster, &verdict.audit);
                 return Ok(Gate::Allow);
+            }
+            // 记住的拒绝（R117）：不再开审批单，按本人拒绝处理，带上当时的说明。
+            let remembered = self.approvals.borrow_mut().book.temp_denies(&cert.cert.agent, action, now);
+            if let Some(note) = remembered {
+                verdict.audit.outcome = Outcome::Deny(DenyReason::DeniedByUser);
+                self.audit(roster, &verdict.audit);
+                return Err(err(ErrorCode::ApprovalDenied, note));
             }
             // 审批单生成时再记审计（带上编号之前没有可记的东西）。
             return Ok(Gate::Ask);
@@ -300,6 +314,7 @@ impl<T: Transport, S: System> Node<T, S> {
             Request::ApprovalList => "approval.list",
             Request::ApprovalDecide { .. } => "approval.decide",
             Request::ApprovalRevokeGrants { .. } => "approval.revoke",
+            Request::ApprovalRules => "approval.list",
             _ => return None,
         };
         if let Err(e) = self.approval_gate(roster, peer, principal, what) {
@@ -314,8 +329,61 @@ impl<T: Transport, S: System> Node<T, S> {
             Request::ApprovalRevokeGrants { agent } => {
                 Response::ApprovalGrantsRevoked { count: self.approvals.borrow_mut().book.revoke_grants(agent.as_ref()) as u32 }
             }
+            Request::ApprovalRules => Response::ApprovalRules(self.approval_rules_local()),
             _ => unreachable!("上面已经筛过"),
         })
+    }
+
+    /// 本机内存里记住的裁决（R117）。
+    pub(crate) fn approval_rules_local(&self) -> Vec<ApprovalRuleInfo> {
+        let now = self.system.now();
+        self.approvals
+            .borrow_mut()
+            .book
+            .remembered(now)
+            .into_iter()
+            .map(|r| match r {
+                Remembered::Allow(g) => ApprovalRuleInfo {
+                    allow: true,
+                    agent_label: g.agent_label,
+                    agent_id: g.agent,
+                    capability: g.action.capability.as_str().to_string(),
+                    resource: g.action.resource.as_str().to_string(),
+                    note: String::new(),
+                    until: g.until,
+                },
+                Remembered::Deny(d) => ApprovalRuleInfo {
+                    allow: false,
+                    agent_label: d.agent_label,
+                    agent_id: d.agent,
+                    capability: d.action.capability.as_str().to_string(),
+                    resource: d.action.resource.as_str().to_string(),
+                    note: d.note,
+                    until: d.until,
+                },
+            })
+            .collect()
+    }
+
+    /// `nexus approval rules`：一台设备（默认本机）上记住的裁决。
+    pub(crate) async fn ctl_approval_rules(&self, node: Option<&str>) -> Result<CtlResponse, WireError> {
+        let roster = self.roster().ok_or_else(|| err(ErrorCode::InvalidState, "本机还没有加入任何网络"))?;
+        let device = match node {
+            Some(n) => self.resolve(n)?,
+            None => roster.device(self.me()).cloned().ok_or_else(|| internal("本机不在名册里"))?,
+        };
+        if device.node_id == self.me() {
+            return Ok(CtlResponse::ApprovalRules { node: device.name, rules: self.approval_rules_local() });
+        }
+        let reply = tokio::time::timeout(REQUEST_TIMEOUT, self.request(&device, Request::ApprovalRules, None))
+            .await
+            .map_err(|_| err(ErrorCode::Unreachable, format!("连不上 {}", device.name)))?
+            .map_err(|e| err(ErrorCode::Unreachable, format!("连不上 {}：{e}", device.name)))?;
+        match reply.0 {
+            Response::ApprovalRules(rules) => Ok(CtlResponse::ApprovalRules { node: device.name, rules }),
+            Response::Error(e) => Err(e),
+            other => Err(internal(format!("{} 的回应无法理解：{other:?}", device.name))),
+        }
     }
 
     pub(crate) fn approval_list_local(&self, roster: &Roster) -> Vec<ApprovalInfo> {

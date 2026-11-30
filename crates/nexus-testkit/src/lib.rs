@@ -171,7 +171,7 @@ impl World {
                         }
                         Ok(agent) => {
                             let mut input = std::io::Cursor::new(stdin.to_vec());
-                            run_client(&cli.cmd, &ChanCtl(tx.clone(), agent), &mut input, &mut sink).await
+                            run_client(&cli.cmd, &nexus_cli::ReasonedCtl::new(&ChanCtl(tx.clone(), agent), cli.reason.clone()), &mut input, &mut sink).await
                         }
                     },
                 };

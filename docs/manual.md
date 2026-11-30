@@ -536,14 +536,18 @@ nexus agent issue --label claude-code --grant 'drive.read@home/drive/work' --ask
 ```
 
 agent 的请求命中 `--ask` 时，目标设备（这里是 `home`）生成一张审批单并挂起这次请求。审批单上有 agent、经由的设备、
-能力、具体操作（例如完整的命令行）和 agent 给的理由（`nexus exec --reason "…"`，MCP 的 `nexus_exec` 的 `reason` 参数，最长 256 字符）。
+能力、具体操作（例如完整的命令行）和 agent 给的理由，最长 256 字符。理由用全局参数 `--reason "…"`（或环境变量 `NEXUS_REASON`）给出，
+对执行、终端会话、服务、工作区和 Vault 读取都有效，例如 `nexus --reason "清理卡住的构建" session kill home build`；
+`nexus mcp` 里可能触发审批的工具（`nexus_exec`、`nexus_session_*`、`nexus_services`、`nexus_status` 和全部 `nexus_drive_*`）都接受 `reason` 参数（M12.4）。
 
 ```sh
 nexus approval ls                         # 问遍在线设备；--node home 只问一台
 nexus approval approve <编号>             # 只放行这一次
 nexus approval approve <编号> --ttl 15m   # 放行，并在 15 分钟内对同一 agent、同一能力和资源直接放行
 nexus approval deny <编号> --note "先跑单测"
-nexus approval revoke-grant [agent] --node home   # 清除 home 内存里的限时放行
+nexus approval deny <编号> --note "今天别动 home" --remember 1h   # 拒绝，并在 1 小时内对同一 agent、同一能力和资源直接拒绝
+nexus approval rules --node home          # 列出 home 上记住的裁决（限时放行和记住的拒绝）
+nexus approval revoke-grant [agent] --node home   # 清除 home 内存里记住的裁决
 nexus approval timeout 30s                # 在目标设备上设置审批超时（默认 45s，1s 到 10m）
 nexus device set-approver phone on        # 在目标设备上让 phone 也能裁决它的审批单
 ```
@@ -558,9 +562,11 @@ nexus device set-approver phone on        # 在目标设备上让 phone 也能�
 - 超时没人裁决按拒绝处理：agent 得到 105 和 `approval_timeout`；被拒绝是 105 和 `denied_by_user`（带 `note`）；没有授权仍是 `denied`。
   `nexus mcp` 的结构化结果里同样有 `code` 区分这三种。
 - 审批单的生成（`ask`）、放行（`approved`）、拒绝和超时都记入目标设备的 `nexus audit`。
-- 审批单和限时放行只在目标设备的内存里，重启即失效；撤销 agent 后限时放行立即失效。
-- 等待审批的入口：节点间的请求（`exec`、终端会话、服务、出口、工作区同步等），以及 agent 在目标设备本机上的 `exec`、终端会话和服务。
-  本机的工作区读写和 Vault 读取暂不支持等待，命中 `--ask` 时直接拒绝并说明。
+- 记住的拒绝（M12.4）期内不再弹审批单，agent 直接得到 105、`denied_by_user` 和当时写的说明，审计照常记录。`approve --remember` 等同 `--ttl`。
+  网页和 Android 的卡片上没有“记住拒绝”，要用命令行。
+- 审批单和记住的裁决只在目标设备的内存里，重启即失效；撤销 agent 后立即失效。
+- 等待审批的入口：节点间的请求（`exec`、终端会话、服务、出口、工作区同步等），以及 agent 在目标设备本机上的 `exec`、终端会话、服务、
+  工作区读写和 Vault 读取（后两项 M12.4 起）。
 
 ## 8. 发布和使用服务
 
@@ -600,6 +606,15 @@ nexus run --use home/llm -- sh -c 'echo $OPENAI_BASE_URL'   # 开好端口、按
 使用方不需要任何密钥：服务所在的设备按使用方的身份判定，密钥留在那台设备上。
 `nexus run` 还会设置 `NEXUS_SVC_<设备>_<服务>=127.0.0.1:<端口>`（名字转成大写，其他字符换成 `_`）；
 可以给多个 `--use`；程序退出后端口关闭，退出码就是程序的退出码。
+
+`--secret 变量名=vault:条目` 把本机 Vault 里的秘密（第 14 节）只放进这个程序的环境变量，可以写多次，也可以和 `--use` 一起用（M12.4）：
+
+```sh
+nexus run --secret OPENAI_API_KEY=vault:openai -- python app.py   # 在 home 上，条目要先授权给 home（第 14 节）
+```
+
+`nexus` 自己不在任何输出里打印秘密；条目不存在、没有授权或被拒绝时程序不启动。以 agent 身份运行时和 `nexus vault get` 一样
+按 `vault.read` 判定、可以即时审批（带上 `--reason`），每次取用都记入审计。程序自己把秘密打印出来不归 `nexus` 管。
 
 ### 远程桌面
 
@@ -723,7 +738,8 @@ curl http://web.home.internal/           # 不设代理，任何程序都能用
   `server=/internal/198.18.0.2`）。
 - 发给 `--proto udp` 服务的临时地址（任何端口）的 UDP 数据报转发到那个服务，回应原路送回；每个程序（源端口）
   各自一路，60 秒没有数据报就结束（M11.5）。数据报不超过一个包（约 1400 字节以内最稳）。
-- 规则里的域名（出口、上游代理）只转发 TCP；发给它们的 UDP 不转发。不接管默认路由。
+- 规则把域名分到出口设备时，发给它的 UDP 经那台设备转发到公网（R102）；分到上游 SOCKS5 时经代理的 `UDP ASSOCIATE` 转发（R111），
+  代理不支持 UDP 时丢弃并记录原因，不改成直连。不接管默认路由。
 - macOS：`sudo nexus daemon --tun nexus0`。网卡由系统分配成 `utunN`（`nexus status` 里看实际的名字）；
   `.internal` 的名字经 `/etc/resolver/internal` 交给名字服务，常驻程序正常退出时删掉。
 - Windows：以管理员身份运行 `nexus daemon --tun nexus0`，`wintun.dll` 要和 `nexus.exe` 在同一目录。
@@ -1072,7 +1088,8 @@ nexus doctor --json
 - **还没有在真实的跨网络设备上验证过**：自动化测试都在同一台机器上（回环地址或网络命名空间）。
 - 恢复后看不到原来签发的 agent 列表（第 2 节）。
 - 设备重启后终端会话会恢复，但里面原来运行的程序不保留（shell 重新启动，见第 6 节；只有 Linux 上会回到原来的工作目录）；在 Android 上，常驻程序重启时会话会结束。
-- 完整节点和 Android 只把 UDP 转发到发布成 `--proto udp` 的服务；出口和上游代理只转发 TCP；不接管全部流量。
+- 完整节点只接管 `.internal` 和规则里不直连的域名，不接管默认路由；Android 按应用全量接管时 IPv6（AAAA）、DNS 的 TCP 回退和加密 DNS 上游还没有做。
+- 自适应选路（R108）只比较建立连接的耗时，不测丢包、抖动和吞吐。
 - 挂载只支持 Linux；没有硬链接、扩展属性、文件锁。
 - 多路径和计费网络识别支持 Linux 和 Android；Android 上的多路径只在 redroid 里测过（两条 veth 链路），还没有在有 Wi-Fi 和 5G 的真机上测过。
 - 网页节点打开的网页服务里，Worker 发起的 WebSocket 不经过 Nexus，WebSocket 不压缩；页面里写死 `localhost:<端口>` 的普通链接到不了服务；临时分享打开的服务不支持 WebSocket 和流式回应（第 11 节）。
@@ -1082,4 +1099,5 @@ nexus doctor --json
   用恢复码换了管理设备后，「吊销后要轮换哪些条目」的记录留在原来的管理设备上，新的管理设备从收回的条目重新开始记。
 - 预编译版本有 Linux、macOS、Windows，但没有安装包，macOS 版没有签名；macOS 和 Windows 只在 CI 的 runner 上检查过，没在真机上用过。
   `nexus upgrade` 不会自己下载新版本（先下载到一台设备上，再用 `--to`/`--all` 送到其他设备），送的包要和那台设备的系统相同。
-- 远程桌面只是让现成的 VNC / RDP 经 Nexus 连通：网页里还不能看；没有在真实的 macOS 屏幕共享、Windows 远程桌面上验证过。
+- 远程桌面让现成的 VNC / RDP 经 Nexus 连通；网页里只能看 VNC（x11vnc、TigerVNC 实测过），没有在真实的 macOS 屏幕共享、
+  Windows 远程桌面和 wayvnc 上验证过。
