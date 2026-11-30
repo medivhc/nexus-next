@@ -11,6 +11,7 @@ pub mod import;
 pub mod path_selector;
 pub mod policy;
 pub mod power;
+pub mod rfb;
 
 use core::net::IpAddr;
 use serde::{Deserialize, Serialize};
@@ -427,6 +428,10 @@ pub mod route {
         Exit(String),
         /// 交给这个上游 SOCKS5 代理（主机:端口）。
         Socks5(String),
+        /// 按这条出口策略（R107）选出的设备出去；没有满足约束的出口时阻断。
+        Policy(String),
+        /// 在直连和经这几台设备出去之间按实测自适应选（R108）。
+        Adaptive(Vec<String>),
     }
 
     impl core::fmt::Display for Outbound {
@@ -436,6 +441,8 @@ pub mod route {
                 Outbound::Reject => write!(f, "拒绝"),
                 Outbound::Exit(device) => write!(f, "经 {device} 出去"),
                 Outbound::Socks5(upstream) => write!(f, "经上游代理 {upstream}"),
+                Outbound::Policy(name) => write!(f, "按出口策略 {name}"),
+                Outbound::Adaptive(exits) => write!(f, "按实测在直连和经 {} 之间自适应", exits.join("、")),
             }
         }
     }

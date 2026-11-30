@@ -4,7 +4,7 @@
 
 ## 需求与开发验收追踪（2026-11-29）
 
-以 [FEATURES.md](../FEATURES.md) 的 R 编号作为权威需求身份；[需求追踪矩阵](requirements-matrix.md) 同步 113 条需求、Issue、PR、验收限制。现有 110 条标为已实现，3 条待实现：R78 [#50](https://github.com/medivhc/nexus-next/issues/50)、R107/R108 [#47](https://github.com/medivhc/nexus-next/issues/47)；R95–R99 的 M12.1（命令行与 MCP）已实现，R96 的网页与 Android 审批卡片（M12.2、M12.3）仍由 [#51](https://github.com/medivhc/nexus-next/issues/51) 跟踪。R74 的 Vault 已知缺陷由 [#27](https://github.com/medivhc/nexus-next/issues/27) 追踪。Android [#43](https://github.com/medivhc/nexus-next/issues/43) 仍待真机验收；PR [#46](https://github.com/medivhc/nexus-next/pull/46) 的 AOSP 模拟器回归已合入，真机与异网不因模拟器通过而算完成。
+以 [FEATURES.md](../FEATURES.md) 的 R 编号作为权威需求身份；[需求追踪矩阵](requirements-matrix.md) 同步 113 条需求、Issue、PR、验收限制。现有 113 条全部标为已实现；R95–R99（M12.1 命令行与 MCP、M12.2 网页审批卡片、M12.3 Android 审批通知）已实现，见 [#51](https://github.com/medivhc/nexus-next/issues/51)。Android [#43](https://github.com/medivhc/nexus-next/issues/43) 仍待真机验收；PR [#46](https://github.com/medivhc/nexus-next/pull/46) 的 AOSP 模拟器回归已合入，真机与异网不因模拟器通过而算完成。
 
 ## 现状
 
@@ -70,7 +70,7 @@ M7.1 要先定下兼容规则：请求和回应带能力列表或可忽略的扩
 | 编号 | 交付 |
 | --- | --- |
 | M11.1（完成） | `nexus desktop share/open/ls`：发布本机的 VNC / RDP 服务端，在看的设备上开端口、启动现成的查看器（R77） |
-| M11.6 | 网页里看远程桌面：网页服务支持 WebSocket，加一个 VNC 网页查看器（R78） |
+| M11.6（完成） | 网页里看远程桌面：页面里的网页节点直接连发布的 VNC 服务，画在画布上（R78，`docs/feature-points/M11.6.md`） |
 | M11.7 | 远程桌面的流量按交互调度（多路径冗余、批量让路），有延迟和帧率的测量；在用户的设备上验证 macOS 屏幕共享、Windows 远程桌面 |
 
 ## 跨设备随需审批（M12）
@@ -80,8 +80,8 @@ M7.1 要先定下兼容规则：请求和回应带能力列表或可忽略的扩
 | 编号 | 交付 |
 | --- | --- |
 | M12.1 ✅ | 审批状态机、协议 19.7、目标设备挂起与审计、`nexus approval` 命令、`nexus mcp` 的 `reason` 和结构化错误（R95–R99，`docs/feature-points/M12.1.md`，`crates/nexus-cli/tests/approval.rs`） |
-| M12.2 | 网页节点上的审批卡片和倒计时（R96） |
-| M12.3 | Android 上的通知和一键放行、拒绝（R96） |
+| M12.2 ✅ | 网页节点上的审批卡片和倒计时，通行密钥按 `approval.*` 授权审批（R96，`docs/feature-points/M12.2.md`，`crates/nexus-cli/tests/web_approval.rs`） |
+| M12.3 ✅ | Android 上的通知和一键放行、拒绝（R96，`docs/feature-points/M12.3.md`，`tools/android_approval_e2e.py` 在 redroid 上通过） |
 
 ## 网络运行时：日常替代、省电与调试（N0–N6）
 
@@ -93,8 +93,8 @@ M7.1 要先定下兼容规则：请求和回应带能力列表或可忽略的扩
 | N0（完成） | 对照现有代码核实差距（路由、出口、完整节点、Android 单 VPN、多路径） |
 | N1（完成） | 精确域名规则与规则审计（R100）、Clash / Mihomo 规则导入与回滚（R101）、经出口转发公网 UDP（R102，协议 19.6）、Android 按应用绕过（R103） |
 | N2（完成） | Android 电源模式，默认不保持蜂窝网络，一键停止（R104）；耗电对比待真机实测 |
-| N3 | DNS 改写与过滤（R105）、脱敏连接记录（R106）完成；出口的地域与固定约束（R107）只有纯逻辑，待接入运行时（`docs/feature-points/N3.md`） |
-| N5 | 按实测自适应选路（R108）只有纯逻辑，待接入运行时（`docs/feature-points/N5.md`） |
+| N3（完成） | DNS 改写与过滤（R105）、脱敏连接记录（R106）（`docs/feature-points/N3.md`）；N3.1 出口的地域与固定约束接入运行时（R107，`docs/feature-points/N3.1.md`，`crates/nexus-cli/tests/exit_policy.rs`） |
+| N5 | 按实测自适应选路（R108）：N5 纯逻辑，N5.1 接入运行时（`docs/feature-points/N5.md`、`N5.1.md`） |
 | N6（完成） | 显式 HTTP 代理的调试改写（R109）、agent 只读的网络诊断与策略模拟（R110）（`docs/feature-points/N6.md`） |
 
 ## 建议的顺序

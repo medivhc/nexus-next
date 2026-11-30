@@ -4,6 +4,8 @@
 //! 通行密钥由软件认证器扮演。这里只做协议，不碰浏览器 API：通行密钥的创建和签名由调用方完成。
 #![forbid(unsafe_code)]
 
+mod approval;
+mod desktop;
 mod drive;
 mod handle;
 mod hardware;
@@ -11,11 +13,13 @@ mod http;
 mod node;
 mod share;
 mod terminal;
+pub use desktop::{is_web_desktop, DesktopInput, DesktopUi};
 pub use drive::{DriveEntry, DriveFile, DriveWorkspace};
 pub use http::{encode_request, parse_response, HttpResponse, WebHttpRequest, MAX_RESPONSE};
 pub use handle::{EntryHandle, MAX_USER_HANDLE};
 pub use hardware::{HardwareProvider, HardwareState, HardwareUsageEvent};
 pub use node::{challenge, WebNode, WebTerminal};
+pub use nexus_net_core::rfb;
 pub use nexus_wire::{HardwareCapture, HardwareKind};
 pub use share::{GuestShare, ShareLink};
 pub use terminal::{Notice, TerminalEnd, TerminalUi, UiEvent};

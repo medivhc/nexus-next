@@ -362,3 +362,37 @@ async fn application_capture_dns_keeps_private_names_local() {
     assert_eq!(answer[3] & 0xf, dns::NXDOMAIN);
     assert_eq!(&answer[6..8], &[0, 0]);
 }
+
+/// R107（FP-N3.1-03）：UDP 和 TCP 走同一段出口策略决策；满足约束的出口不可用时阻断，
+/// 不改走别的地域，也不直连（即使直连的目标就在那里）。
+#[tokio::test]
+async fn udp_exit_policy_blocks_instead_of_drifting_or_going_direct() {
+    // covers: R107
+    let node = Node::new(TestTransport::default(), TestSystem(Rc::default()), "phone").unwrap();
+    let key = SecretKey::from_seed([3; 32]);
+    let devices = [("phone", node.me()), ("jp", NodeId([7; 32])), ("us", NodeId([8; 32]))]
+        .map(|(name, node_id)| Device { node_id, name: name.into(), role: DeviceRole::Member, added_at: Timestamp(0) });
+    let roster = Roster { root: key.public(), version: 1, anchor: None, web_keys: Vec::new(), revoked_agents: Vec::new(), devices: devices.into() };
+    node.trust.borrow_mut().roster = Some(roster.sign(&key));
+    node.ctl_exit_tag("jp".into(), Some("jp".into()), false, false).unwrap();
+    node.ctl_exit_tag("us".into(), Some("US".into()), false, false).unwrap();
+    let constraint = nexus_net_core::policy::PolicyConstraint { region: Some("JP".into()), ..Default::default() };
+    node.ctl_exit_policy_set("jpo".into(), constraint).unwrap();
+    // 直连的目标确实存在：如果走了直连，就会用掉它。
+    let (_peer, direct) = datagram_pair();
+    let direct_addr = SocketAddr::from(([192, 0, 2, 20], 443));
+    node.system.0.udp_targets.borrow_mut().insert(direct_addr, direct);
+    // jp 刚刚连不上（30 秒内视为不健康）。
+    node.mark_exit_failed("jp");
+
+    let target = Target { host: Host::Ip(direct_addr.ip()), port: direct_addr.port() };
+    let decision = route::Decision::Rule { index: 0, outbound: Outbound::Policy("jpo".into()) };
+    match node.open_udp_outbound(&target, decision, true).await {
+        Err(ProxyFail::Unreachable(why)) => assert!(why.contains("出口策略 jpo") && why.contains("阻断"), "{why}"),
+        Err(other) => panic!("应当因出口策略阻断：{other}"),
+        Ok(_) => panic!("不该连通：jp 不可用，us 地域不符，直连不允许"),
+    }
+    assert!(node.system.0.udp_targets.borrow().contains_key(&direct_addr), "没有改走直连");
+    let explained = node.exit_policy_decide("jpo").unwrap();
+    assert!(matches!(explained, nexus_net_core::policy::PolicyDecision::Blocked { .. }), "{explained:?}");
+}

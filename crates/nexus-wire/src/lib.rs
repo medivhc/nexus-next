@@ -918,6 +918,79 @@ pub enum CtlRequest {
     Approver { device: Option<String>, on: bool },
     /// 带理由执行（R98）：同 `Exec`。
     ExecWithReason { node: String, spec: ExecSpec, reason: String },
+    /// 出口资料（R107）：手工声明一台设备的地域和稳定公网身份；`clear` 删除这台设备的资料。
+    ExitTag { device: String, region: Option<String>, stable: bool, clear: bool },
+    ExitTags,
+    /// 出口策略（R107）：设置（同名覆盖）、删除、列出、说明当前会选哪台。
+    ExitPolicySet { name: String, constraint: nexus_net_core::policy::PolicyConstraint },
+    ExitPolicyRm { name: String },
+    ExitPolicyList,
+    ExitPolicyExplain { name: String },
+    /// 自适应选路（R108）：各目标的当前路径与样本统计。
+    RoutePaths,
+}
+
+/// 自适应选路里的一个目标（R108）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathTargetInfo {
+    pub target: String,
+    /// `direct` 或 `via:<设备>`。
+    pub current: Option<String>,
+    pub dwell_secs: u64,
+    pub reason: String,
+    pub switches: u32,
+    pub candidates: Vec<PathCandidateInfo>,
+}
+
+/// 一条候选路径的样本统计（R108）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathCandidateInfo {
+    pub path: String,
+    pub p95_rtt_ms: u32,
+    pub jitter_ms: u32,
+    /// 失败率，万分比。
+    pub loss_bps: u16,
+    pub samples: u32,
+    pub age_secs: u64,
+}
+
+/// 一台设备的出口资料（R107）。`source` 目前只有 `manual`（手工声明，未经实测）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExitTagInfo {
+    pub device: String,
+    pub region: Option<String>,
+    pub stable: bool,
+    pub source: String,
+    pub recorded_at: Timestamp,
+}
+
+/// 出口策略的决策（R107）。`nexus_net_core::policy::PolicyDecision` 是内部标记的枚举，
+/// 控制通道的编码（postcard）不支持，这里换成平铺的结构。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExitDecision {
+    /// selected、blocked
+    pub outcome: String,
+    pub device: Option<String>,
+    pub reason: String,
+    pub rejected: Vec<nexus_net_core::policy::RejectedCandidate>,
+}
+
+impl From<nexus_net_core::policy::PolicyDecision> for ExitDecision {
+    fn from(d: nexus_net_core::policy::PolicyDecision) -> Self {
+        use nexus_net_core::policy::PolicyDecision::*;
+        match d {
+            Selected { device, reason, rejected } => Self { outcome: "selected".into(), device: Some(device), reason, rejected },
+            Blocked { reason, rejected, .. } => Self { outcome: "blocked".into(), device: None, reason, rejected },
+            FallbackDirect { reason, rejected } => Self { outcome: "direct".into(), device: None, reason, rejected },
+        }
+    }
+}
+
+/// 一条出口策略（R107）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExitPolicyInfo {
+    pub name: String,
+    pub constraint: nexus_net_core::policy::PolicyConstraint,
 }
 
 /// 最近一次升级（M7.3）。
@@ -992,6 +1065,11 @@ pub enum CtlResponse {
     ApprovalTimeout { ms: u64 },
     /// 本机的审批设备：管理设备之外，显式打开的设备名。
     Approvers(Vec<String>),
+    ExitTags(Vec<ExitTagInfo>),
+    ExitPolicies(Vec<ExitPolicyInfo>),
+    /// 出口策略现在会怎么选（R107）。
+    ExitPolicyExplained { name: String, decision: ExitDecision },
+    RoutePaths(Vec<PathTargetInfo>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -146,11 +146,12 @@ scenario! {
     real: yes,
     run: |w: World| async move {
         w.cli_ok("laptop", &["init", "--name", "laptop"]).await;
-        // Given home 先后生成了两个加入码
+        // Given home 先后生成了三个加入码（刚被换下的上一个码有宽限期，见 JOIN_CODE_GRACE_MS）
         let a = w.cli_ok("home", &["join"]).await["code"].as_str().unwrap().to_string();
+        let _graced = w.cli_ok("home", &["join"]).await["code"].as_str().unwrap().to_string();
         let b = w.cli_ok("home", &["join"]).await["code"].as_str().unwrap().to_string();
         assert_ne!(a, b);
-        // When 用旧的那个批准，Then 被 home 拒绝，名册不变
+        // When 用两代之前的那个批准，Then 被 home 拒绝，名册不变
         let old = w.cli("laptop", &["device", "approve", &a, "--name", "home", "--json"]).await;
         assert_eq!(old.code, 105, "stderr: {}", old.stderr);
         assert_eq!(devices(&w.cli_ok("laptop", &["ls"]).await), [("laptop".into(), true)]);

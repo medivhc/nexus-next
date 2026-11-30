@@ -40,5 +40,7 @@
             </intent-filter>
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="vpn" />
         </service>
+        <!-- 随需审批（M12.3）：审批通知上的按钮。 -->
+        <receiver android:name=".ApprovalReceiver" android:exported="false" />
     </application>
 </manifest>

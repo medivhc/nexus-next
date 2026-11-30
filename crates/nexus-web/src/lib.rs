@@ -10,7 +10,7 @@ use nexus_core_proto::Timestamp;
 use nexus_fabric::Transport;
 use nexus_fabric_iroh::{Config, IrohTransport, Relay};
 use nexus_web_core::{
-    EnrollLink, EntryHandle, GuestShare, HardwareCapture, HardwareKind, HardwareProvider, HardwareState, Notice, ShareLink, TerminalEnd,
+    rfb, DesktopInput, DesktopUi, EnrollLink, EntryHandle, GuestShare, HardwareCapture, HardwareKind, HardwareProvider, HardwareState, Notice, ShareLink, TerminalEnd,
     TerminalUi, UiEvent, WebHttpRequest, WebNode,
 };
 use nexus_wire::{ErrorCode, NewCredential, Size, WireError};
@@ -322,6 +322,44 @@ impl Session {
         })
     }
 
+    /// 各设备上的待审批单（M12.2）：Promise 的结果是 JSON 对象 `{ approvals: [...], unreachable: [...] }`，
+    /// 每张单子有 id、node、agent、via、capability、resource、detail、reason、created_at_ms、deadline_ms。
+    /// 这把通行密钥没有某台设备的审批授权时，那台设备略过。
+    pub fn approvals(&self) -> js_sys::Promise {
+        let node = self.node.clone();
+        future_to_promise(async move {
+            let (list, unreachable) = node.approvals().await;
+            let list: Vec<_> = list
+                .iter()
+                .map(|a| {
+                    serde_json::json!({
+                        "id": a.id, "node": a.node, "agent": a.agent_label, "via": a.via,
+                        "capability": a.capability, "resource": a.resource, "detail": a.detail, "reason": a.reason,
+                        "created_at_ms": a.created_at.0, "deadline_ms": a.deadline.0,
+                    })
+                })
+                .collect();
+            Ok(JsValue::from(serde_json::json!({ "approvals": list, "unreachable": unreachable }).to_string()))
+        })
+    }
+
+    /// 裁决一张审批单（M12.2）：`decision` 是 `once`、`ttl`（放行 `ttl_ms` 毫秒）或 `deny`（`note` 为说明，可为空）。
+    /// Promise 的结果是结局：approved_once、approved_ttl、denied_by_user 等。
+    pub fn approval_decide(&self, device: String, id: String, decision: String, ttl_ms: f64, note: String) -> js_sys::Promise {
+        use nexus_core_proto::approval::Decision;
+        let node = self.node.clone();
+        future_to_promise(async move {
+            let decision = match decision.as_str() {
+                "once" => Decision::Once,
+                "ttl" => Decision::Ttl { ttl_ms: ttl_ms.max(0.0) as u64 },
+                "deny" => Decision::Deny { note },
+                other => return Err(JsError::new(&format!("不认识的裁决 {other}")).into()),
+            };
+            let outcome = node.approval_decide(&device, &id, decision).await.map_err(js_err)?;
+            Ok(JsValue::from_str(outcome.kind()))
+        })
+    }
+
     /// 能读的工作区（M8.1）：Promise 的结果是 JSON 数组，每项有 name、device（保存它的存储设备）。
     pub fn workspaces(&self) -> js_sys::Promise {
         let node = self.node.clone();
@@ -388,6 +426,108 @@ impl Session {
             let _ = on_end.call2(&JsValue::NULL, &JsValue::from(code), &JsValue::from(message));
         });
         Terminal { tx }
+    }
+
+    /// 打开设备上的 VNC 远程桌面（M11.6，R78）。`password` 为空字符串表示不给密码。
+    ///
+    /// `on_frame(event)` 收到画面事件：`{kind: "ready", width, height, name}`、`{kind: "pixels", x, y, width, height, rgba}`
+    /// （rgba 是 Uint8ClampedArray，可以直接做成 ImageData）、`{kind: "copy", x, y, width, height, src_x, src_y}`、
+    /// `{kind: "resize", width, height}`、`{kind: "bell"}`、`{kind: "cut", text}`；`on_notice(string)` 同终端；
+    /// `on_end(code, message)` 结束时调用一次：用户离开时 code 是 0，出错时是 -1 并带原因。
+    pub fn desktop(&self, device: String, service: String, password: String, on_frame: Function, on_notice: Function, on_end: Function) -> Desktop {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let node = self.node.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let mut ui = JsDesktop { on_frame, on_notice, rx };
+            let password = (!password.is_empty()).then_some(password);
+            let (code, message) = match node.run_desktop(&device, &service, password.as_deref(), &mut ui).await {
+                Ok(()) => (0, String::new()),
+                Err(e) => (-1, e.message),
+            };
+            let _ = on_end.call2(&JsValue::NULL, &JsValue::from(code), &JsValue::from(message));
+        });
+        Desktop { tx }
+    }
+}
+
+/// 一个打开的远程桌面：把键盘、鼠标和离开送给网页节点核心。
+#[wasm_bindgen]
+pub struct Desktop {
+    tx: mpsc::UnboundedSender<DesktopInput>,
+}
+
+#[wasm_bindgen]
+impl Desktop {
+    /// X11 键码，按下或松开。
+    pub fn key(&self, keysym: u32, down: bool) {
+        let _ = self.tx.send(DesktopInput::Key { keysym, down });
+    }
+
+    /// 鼠标：按下的键（第 0 位左键，1 中键，2 右键，3、4 滚轮上下）和画面坐标。
+    pub fn pointer(&self, buttons: u8, x: u16, y: u16) {
+        let _ = self.tx.send(DesktopInput::Pointer { buttons, x, y });
+    }
+
+    pub fn leave(&self) {
+        let _ = self.tx.send(DesktopInput::Leave);
+    }
+}
+
+struct JsDesktop {
+    on_frame: Function,
+    on_notice: Function,
+    rx: mpsc::UnboundedReceiver<DesktopInput>,
+}
+
+fn js_object(fields: &[(&str, JsValue)]) -> JsValue {
+    let o = js_sys::Object::new();
+    for (k, v) in fields {
+        let _ = js_sys::Reflect::set(&o, &JsValue::from_str(k), v);
+    }
+    o.into()
+}
+
+impl DesktopUi for JsDesktop {
+    fn frame(&mut self, ev: rfb::RfbEvent) {
+        use rfb::RfbEvent as E;
+        let n = |v: u16| JsValue::from(v);
+        let obj = match ev {
+            E::Ready { width, height, name } => js_object(&[("kind", "ready".into()), ("width", n(width)), ("height", n(height)), ("name", name.into())]),
+            E::Pixels { x, y, width, height, rgba } => js_object(&[
+                ("kind", "pixels".into()),
+                ("x", n(x)),
+                ("y", n(y)),
+                ("width", n(width)),
+                ("height", n(height)),
+                ("rgba", js_sys::Uint8ClampedArray::from(rgba.as_slice()).into()),
+            ]),
+            E::Copy { x, y, width, height, src_x, src_y } => js_object(&[
+                ("kind", "copy".into()),
+                ("x", n(x)),
+                ("y", n(y)),
+                ("width", n(width)),
+                ("height", n(height)),
+                ("src_x", n(src_x)),
+                ("src_y", n(src_y)),
+            ]),
+            E::Resize { width, height } => js_object(&[("kind", "resize".into()), ("width", n(width)), ("height", n(height))]),
+            E::Bell => js_object(&[("kind", "bell".into())]),
+            E::CutText(text) => js_object(&[("kind", "cut".into()), ("text", text.into())]),
+            E::UpdateDone | E::Send(_) => return,
+        };
+        let _ = self.on_frame.call1(&JsValue::NULL, &obj);
+    }
+
+    fn notice(&mut self, notice: Notice) {
+        let text = match notice {
+            Notice::Reconnecting => "reconnecting",
+            Notice::Reconnected => "reconnected",
+        };
+        let _ = self.on_notice.call1(&JsValue::NULL, &JsValue::from_str(text));
+    }
+
+    async fn event(&mut self) -> DesktopInput {
+        self.rx.recv().await.unwrap_or(DesktopInput::Leave)
     }
 }
 

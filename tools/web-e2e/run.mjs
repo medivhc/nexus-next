@@ -1,16 +1,17 @@
 // 浏览器端到端测试（测试方案 L4）：真实的 Chromium + 虚拟认证器 + 两台设备的常驻程序。
 // laptop 同时是开发用的锚点（--anchor-dev）：在同一个端口上提供页面和中继，浏览器的一切流量都经它。
-// 只覆盖关键路径：登记、登录、进会话、输入输出、离开后会话还在、浏览工作区和下载、打开网页服务、硬件能力、临时分享、浏览器里不留存储。
+// 只覆盖关键路径：登记、登录、进会话、输入输出、离开后会话还在、浏览工作区和下载、打开网页服务、远程桌面、硬件能力、临时分享、浏览器里不留存储。
 //
 // 用法：node run.mjs --nexus <nexus 可执行文件> --dist <web/dist> [--chrome <路径>] [--page-port 8080]
 //
-// covers: R28, R29, R30, R32, R34, R35, R36, R70, R71, R72, R73
+// covers: R28, R29, R30, R32, R34, R35, R36, R70, R71, R72, R73, R78
 import { chromium } from "playwright-core";
 import { spawn, execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
+import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 
 const { values: opt } = parseArgs({
@@ -100,6 +101,16 @@ try {
   background("python3", ["-m", "http.server", sitePort, "--bind", "127.0.0.1", "--directory", site]);
   await waitFor("网站", () => fetch(`http://127.0.0.1:${sitePort}/`).then((r) => r.ok));
   nexus("home", ["publish", "web", "--port", sitePort, "--proto", "http", "--json"]);
+  // 远程桌面（R78）：home 上一个最小的 VNC 服务端。
+  const vncPort = String(Number(opt["page-port"]) + 2);
+  background("python3", [fileURLToPath(new URL("fake_vnc.py", import.meta.url)), vncPort]);
+  await waitFor("VNC 服务端", () => new Promise((ok) => {
+    import("node:net").then(({ connect }) => {
+      const s = connect(Number(vncPort), "127.0.0.1", () => { s.destroy(); ok(true); });
+      s.on("error", () => ok(false));
+    });
+  }));
+  nexus("home", ["publish", "desktop", "--port", vncPort, "--proto", "vnc", "--json"]);
   log("网络就绪");
 
   // 假的摄像头和麦克风，权限弹窗自动同意（硬件能力，R72）。
@@ -234,6 +245,36 @@ try {
   await stranger.close();
   await svcPage.close();
   log("打开网页服务");
+
+  // 远程桌面（R78，FP-11.6-01）：页面里的画布显示 home 的画面，键盘鼠标经 Nexus 到 VNC 服务端。
+  await page.click("#device-list li:has-text('home') button.desk:has-text('desktop')");
+  await page.waitForSelector("#desktop:not([hidden])");
+  const px = (x, y) => page.$eval("#desk-canvas", (c, [x, y]) => {
+    if (c.width === 0) return null;
+    return [...c.getContext("2d").getImageData(x, y, 1, 1).data.slice(0, 3)];
+  }, [x, y]);
+  await waitFor("远程桌面的画面", async () => JSON.stringify(await px(0, 0)) === "[0,0,255]", 20000);
+  const size = await page.$eval("#desk-canvas", (c) => [c.width, c.height]);
+  if (size.join("x") !== "64x48") throw new Error(`画面尺寸：${size}`);
+  await page.focus("#desk-canvas");
+  await page.keyboard.press("a");
+  // 'a' 的键码 0x61：颜色是 (0x61, 0x40, 0x80)。
+  await waitFor("按键改变画面", async () => JSON.stringify(await px(0, 0)) === "[97,64,128]");
+  const box = await (await page.$("#desk-canvas")).boundingBox();
+  // 点画面上的 (10, 20)：按画布显示的大小换算。
+  await page.mouse.click(box.x + (10.25 * box.width) / 64, box.y + (20.25 * box.height) / 48);
+  // 页面坐标到画面坐标有取整：白点应当在 (10, 20) 一个像素以内，而且只有一个。
+  const white = () => page.$eval("#desk-canvas", (c) => {
+    const d = c.getContext("2d").getImageData(0, 0, c.width, c.height).data;
+    const out = [];
+    for (let i = 0; i < d.length; i += 4) if (d[i] === 255 && d[i + 1] === 255 && d[i + 2] === 255) out.push([(i / 4) % c.width, Math.floor(i / 4 / c.width)]);
+    return out;
+  });
+  const dots = await waitFor("点击画出白点", async () => { const w = await white(); return w.length ? w : null; });
+  if (dots.length !== 1 || Math.abs(dots[0][0] - 10) > 1 || Math.abs(dots[0][1] - 20) > 1) throw new Error(`白点：${JSON.stringify(dots)}`);
+  await page.click("#desk-leave");
+  await page.waitForSelector("#device-list li");
+  log("远程桌面：画面、键盘、鼠标");
   await page.click("#device-list li:has-text('home') button");
   await waitFor("提示符", async () => (await screen()).includes("$"), 20000);
 

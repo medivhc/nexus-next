@@ -688,6 +688,7 @@ pub enum WebCmd {
     ///
     /// 默认权限是所有设备的终端会话和状态查看（term.session.*@**、node.info@**），
     /// 不能执行命令，也不能做管理操作；用 --grant 改为别的权限，格式同 nexus agent issue。
+    /// 要在网页上审批 agent 的请求，加 --grant 'approval.*@**'（M12.2）。
     Enroll {
         /// 通行密钥在网络里的名字，例如 phone
         #[arg(long)]
@@ -813,6 +814,74 @@ pub enum ExitCmd {
         #[arg(long)]
         json: bool,
     },
+    /// 记下一台设备作为出口的地域和稳定公网身份（R107，本机记录，来源为手工声明）
+    ///
+    /// 例：nexus exit tag jp-vps --region JP --stable
+    Tag {
+        /// 设备
+        device: String,
+        /// 地域：两个字母的代码，例如 JP
+        #[arg(long, value_name = "地域", conflicts_with = "clear")]
+        region: Option<String>,
+        /// 这台设备的公网出口身份是稳定的（固定公网地址）
+        #[arg(long, conflicts_with = "clear")]
+        stable: bool,
+        /// 删除这台设备的出口资料
+        #[arg(long)]
+        clear: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 列出本机记录的出口资料
+    Tags {
+        #[arg(long)]
+        json: bool,
+    },
+    /// 出口策略（R107）：按地域、固定出口、稳定身份选出口，满足不了就阻断
+    Policy {
+        #[command(subcommand)]
+        cmd: ExitPolicyCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ExitPolicyCmd {
+    /// 建立或改写一条出口策略，至少一项约束
+    ///
+    /// 例：nexus exit policy set jp --region JP
+    ///     nexus exit policy set claude --fixed jp-vps --stable
+    Set {
+        /// 策略名
+        name: String,
+        /// 只用这个地域的出口
+        #[arg(long, value_name = "地域")]
+        region: Option<String>,
+        /// 只用这台设备出去
+        #[arg(long, value_name = "设备")]
+        fixed: Option<String>,
+        /// 只用标为稳定公网身份的出口
+        #[arg(long)]
+        stable: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 删除一条出口策略（还有规则在用时不能删）
+    Rm {
+        name: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 列出出口策略
+    Ls {
+        #[arg(long)]
+        json: bool,
+    },
+    /// 说明这条策略现在会选哪台出口、其他出口为什么被淘汰
+    Explain {
+        name: String,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -839,12 +908,18 @@ pub enum RouteCmd {
         /// 直连
         #[arg(long, group = "outbound")]
         direct: bool,
-        /// 经网络里的这台设备出去（它要先 nexus exit on）
+        /// 经网络里的这台设备出去（它要先 nexus exit on）；和 --adaptive 一起用时可以给几台
         #[arg(long, value_name = "设备", group = "outbound")]
-        via: Option<String>,
+        via: Vec<String>,
+        /// 按实测在直连和 --via 的设备之间自适应选路（R108），明显更好时才切换
+        #[arg(long, requires = "via")]
+        adaptive: bool,
         /// 交给这个上游 SOCKS5 代理，例如 127.0.0.1:7890
         #[arg(long, value_name = "主机:端口", group = "outbound")]
         socks5: Option<String>,
+        /// 按出口策略选出口（见 nexus exit policy set）；没有满足约束的出口时阻断，不会改成直连
+        #[arg(long, value_name = "策略", group = "outbound")]
+        policy: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -857,6 +932,11 @@ pub enum RouteCmd {
     },
     /// 列出规则
     Ls {
+        #[arg(long)]
+        json: bool,
+    },
+    /// 自适应选路（--adaptive）的现状：每个目标当前走哪条路径、为什么、各候选的实测
+    Paths {
         #[arg(long)]
         json: bool,
     },
@@ -1282,7 +1362,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 Some(addr) => connect_listen(ctl, node, name, addr, sink).await,
             };
         }
-        Cmd::Route { cmd: RouteCmd::Add { domain, domain_exact, cidr, reject, via, socks5, json, .. } } => {
+        Cmd::Route { cmd: RouteCmd::Add { domain, domain_exact, cidr, reject, via, adaptive, socks5, policy, json, .. } } => {
             let matcher = match (domain, domain_exact, cidr) {
                 (Some(d), _, _) => route::Matcher::parse_domain(d),
                 (None, Some(d), _) => route::Matcher::parse_domain_exact(d),
@@ -1293,19 +1373,42 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 Ok(m) => m,
                 Err(msg) => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &msg),
             };
-            let outbound = match (via, socks5) {
-                (Some(device), _) => route::Outbound::Exit(device.clone()),
-                (None, Some(upstream)) => route::Outbound::Socks5(upstream.clone()),
-                (None, None) if *reject => route::Outbound::Reject,
-                (None, None) => route::Outbound::Direct,
+            if via.len() > 1 && !*adaptive {
+                return fail(sink, EXIT_INVALID_INPUT, "invalid_input", "多个 --via 只能和 --adaptive 一起用");
+            }
+            let outbound = match (via.first(), socks5, policy) {
+                (Some(_), _, _) if *adaptive => route::Outbound::Adaptive(via.clone()),
+                (Some(device), _, _) => route::Outbound::Exit(device.clone()),
+                (None, Some(upstream), _) => route::Outbound::Socks5(upstream.clone()),
+                (None, None, Some(name)) => route::Outbound::Policy(name.clone()),
+                (None, None, None) if *reject => route::Outbound::Reject,
+                (None, None, None) => route::Outbound::Direct,
             };
             (CtlRequest::RouteAdd { rule: route::Rule { matcher, outbound } }, *json)
         }
         Cmd::Exit { cmd: ExitCmd::On { json } } => (CtlRequest::ExitSet { enabled: true }, *json),
         Cmd::Exit { cmd: ExitCmd::Off { json } } => (CtlRequest::ExitSet { enabled: false }, *json),
         Cmd::Exit { cmd: ExitCmd::Status { json } } => (CtlRequest::ExitShow, *json),
+        Cmd::Exit { cmd: ExitCmd::Tag { device, region, stable, clear, json } } => {
+            (CtlRequest::ExitTag { device: device.clone(), region: region.clone(), stable: *stable, clear: *clear }, *json)
+        }
+        Cmd::Exit { cmd: ExitCmd::Tags { json } } => (CtlRequest::ExitTags, *json),
+        Cmd::Exit { cmd: ExitCmd::Policy { cmd: ExitPolicyCmd::Set { name, region, fixed, stable, json } } } => {
+            let constraint = nexus_net_core::policy::PolicyConstraint {
+                region: region.clone(),
+                fixed_exit: fixed.clone(),
+                require_stable_egress: *stable,
+            };
+            (CtlRequest::ExitPolicySet { name: name.clone(), constraint }, *json)
+        }
+        Cmd::Exit { cmd: ExitCmd::Policy { cmd: ExitPolicyCmd::Rm { name, json } } } => (CtlRequest::ExitPolicyRm { name: name.clone() }, *json),
+        Cmd::Exit { cmd: ExitCmd::Policy { cmd: ExitPolicyCmd::Ls { json } } } => (CtlRequest::ExitPolicyList, *json),
+        Cmd::Exit { cmd: ExitCmd::Policy { cmd: ExitPolicyCmd::Explain { name, json } } } => {
+            (CtlRequest::ExitPolicyExplain { name: name.clone() }, *json)
+        }
         Cmd::Route { cmd: RouteCmd::Rm { index, json } } => (CtlRequest::RouteRm { index: *index }, *json),
         Cmd::Route { cmd: RouteCmd::Ls { json } } => (CtlRequest::RouteList, *json),
+        Cmd::Route { cmd: RouteCmd::Paths { json } } => (CtlRequest::RoutePaths, *json),
         Cmd::Route { cmd: RouteCmd::Explain { target, json } } => {
             if nexus_net_core::Target::parse(target).is_none() {
                 return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &format!("目标应当写成 主机:端口：{target}"));
@@ -2071,6 +2174,90 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 format!("没有路由规则：.{SERVICE_SUFFIX} 的名字去网络里的服务，其余直连\n")
             } else {
                 rules.iter().enumerate().map(|(i, r)| format!("{:>3}  {:<32} {}\n", i + 1, r.matcher.to_string(), r.outbound)).collect()
+            }
+        }
+        CtlResponse::RoutePaths(list) => {
+            if json {
+                let targets: Vec<Value> = list
+                    .iter()
+                    .map(|t| {
+                        let c: Vec<Value> = t
+                            .candidates
+                            .iter()
+                            .map(|c| json!({ "path": c.path, "p95_rtt_ms": c.p95_rtt_ms, "jitter_ms": c.jitter_ms, "loss_bps": c.loss_bps, "samples": c.samples, "age_secs": c.age_secs }))
+                            .collect();
+                        json!({ "target": t.target, "current": t.current, "dwell_secs": t.dwell_secs, "reason": t.reason, "switches": t.switches, "candidates": c })
+                    })
+                    .collect();
+                doc(json!({ "schema": JSON_SCHEMA, "targets": targets }))
+            } else if list.is_empty() {
+                "还没有经 --adaptive 规则的连接\n".to_string()
+            } else {
+                let mut out = String::new();
+                for t in &list {
+                    let cur = t.current.as_deref().unwrap_or("（未选）");
+                    out.push_str(&format!("{} → {cur}（{} 秒，切换 {} 次）：{}\n", t.target, t.dwell_secs, t.switches, t.reason));
+                    for c in &t.candidates {
+                        out.push_str(&format!(
+                            "  {}  p95 {} ms，抖动 {} ms，失败 {:.1}%，{} 个样本，{} 秒前\n",
+                            c.path, c.p95_rtt_ms, c.jitter_ms, f64::from(c.loss_bps) / 100.0, c.samples, c.age_secs
+                        ));
+                    }
+                }
+                out
+            }
+        }
+        CtlResponse::ExitTags(tags) => {
+            if json {
+                let exits: Vec<Value> = tags
+                    .iter()
+                    .map(|t| json!({ "device": t.device, "region": t.region, "stable": t.stable, "source": t.source, "recorded_at_ms": t.recorded_at.0 }))
+                    .collect();
+                doc(json!({ "schema": JSON_SCHEMA, "exits": exits }))
+            } else if tags.is_empty() {
+                "还没有出口资料（nexus exit tag <设备> --region JP）\n".to_string()
+            } else {
+                tags.iter()
+                    .map(|t| {
+                        let region = t.region.as_deref().unwrap_or("地域未知");
+                        let stable = if t.stable { "，稳定公网身份" } else { "" };
+                        let source = if t.source == "manual" { "手工声明，未经实测" } else { t.source.as_str() };
+                        format!("{}  {region}{stable}（{source}）\n", t.device)
+                    })
+                    .collect()
+            }
+        }
+        CtlResponse::ExitPolicies(list) => {
+            if json {
+                let policies: Vec<Value> = list
+                    .iter()
+                    .map(|p| {
+                        json!({ "name": p.name, "region": p.constraint.region, "fixed": p.constraint.fixed_exit, "stable": p.constraint.require_stable_egress })
+                    })
+                    .collect();
+                doc(json!({ "schema": JSON_SCHEMA, "policies": policies }))
+            } else if list.is_empty() {
+                "还没有出口策略（nexus exit policy set <名字> --region JP）\n".to_string()
+            } else {
+                list.iter().map(|p| format!("{}  {}\n", p.name, constraint_text(&p.constraint))).collect()
+            }
+        }
+        CtlResponse::ExitPolicyExplained { name, decision } => {
+            if json {
+                let rejected: Vec<Value> = decision.rejected.iter().map(|r| json!({ "device": r.device, "reason": r.reason })).collect();
+                doc(json!({
+                    "schema": JSON_SCHEMA, "policy": name,
+                    "decision": { "outcome": decision.outcome, "device": decision.device, "reason": decision.reason, "rejected": rejected },
+                }))
+            } else {
+                let mut out = match &decision.device {
+                    Some(device) => format!("出口策略 {name} → 经 {device} 出去：{}\n", decision.reason),
+                    None => format!("出口策略 {name} → 阻断：{}\n", decision.reason),
+                };
+                for r in &decision.rejected {
+                    out.push_str(&format!("  不用 {}：{}\n", r.device, r.reason));
+                }
+                out
             }
         }
         CtlResponse::Explained(e) => {
@@ -3411,6 +3598,20 @@ async fn forward_forever<C: Ctl>(ctl: &C, listener: &tokio::net::TcpListener, no
     }
 }
 
+fn constraint_text(c: &nexus_net_core::policy::PolicyConstraint) -> String {
+    let mut parts = Vec::new();
+    if let Some(r) = &c.region {
+        parts.push(format!("地域 {r}"));
+    }
+    if let Some(f) = &c.fixed_exit {
+        parts.push(format!("固定经 {f}"));
+    }
+    if c.require_stable_egress {
+        parts.push("要求稳定公网身份".to_string());
+    }
+    parts.join("，")
+}
+
 /// 出口在 JSON 里的样子：`outbound`，出口设备另有 `via`，上游代理另有 `upstream`。
 fn outbound_json(o: &route::Outbound, mut v: Value) -> Value {
     let (key, extra) = match o {
@@ -3418,6 +3619,11 @@ fn outbound_json(o: &route::Outbound, mut v: Value) -> Value {
         route::Outbound::Reject => ("reject", None),
         route::Outbound::Exit(device) => ("exit", Some(("via", device))),
         route::Outbound::Socks5(upstream) => ("socks5", Some(("upstream", upstream))),
+        route::Outbound::Policy(name) => ("policy", Some(("policy", name))),
+        route::Outbound::Adaptive(exits) => {
+            v["via"] = json!(exits);
+            ("adaptive", None)
+        }
     };
     v["outbound"] = json!(key);
     if let Some((k, x)) = extra {

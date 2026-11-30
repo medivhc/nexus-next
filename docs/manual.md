@@ -549,13 +549,18 @@ nexus device set-approver phone on        # 在目标设备上让 phone 也能�
 ```
 
 - 谁能裁决：目标设备本机、管理设备，以及在目标设备上用 `set-approver` 打开的设备。agent 凭据无论有什么授权都不能使用审批接口（105，记入审计）。
+- 在网页上审批（M12.2）：登记通行密钥时加审批授权，例如 `nexus web enroll --label phone --grant 'approval.*@**' --grant 'term.session.*@**' --grant 'node.info@**'`
+  （只给某台设备就写 `approval.*@home/**`）。登录后页面顶部出现“待你审批”卡片，显示 agent、设备、操作摘要、理由和倒计时，
+  可以“放行一次”“放行 10 分钟”或“拒绝”（可写说明）。页面每 3 秒刷新一次，关掉页面就不再提醒。
+- 在 Android 上审批（M12.3）：手机是管理设备，或在目标设备上 `nexus device set-approver <手机> on` 之后，VPN 运行时每张单子都会发一条“待审批”通知，
+  按钮同上；拒绝时可以直接在通知里写说明。Android 13 起第一次启动 VPN 会请求通知权限，拒绝就收不到审批通知。
 - 第一个有效裁决生效，之后对同一张单子的裁决是状态冲突（106）。
 - 超时没人裁决按拒绝处理：agent 得到 105 和 `approval_timeout`；被拒绝是 105 和 `denied_by_user`（带 `note`）；没有授权仍是 `denied`。
   `nexus mcp` 的结构化结果里同样有 `code` 区分这三种。
 - 审批单的生成（`ask`）、放行（`approved`）、拒绝和超时都记入目标设备的 `nexus audit`。
 - 审批单和限时放行只在目标设备的内存里，重启即失效；撤销 agent 后限时放行立即失效。
 - 等待审批的入口：节点间的请求（`exec`、终端会话、服务、出口、工作区同步等），以及 agent 在目标设备本机上的 `exec`、终端会话和服务。
-  本机的工作区读写和 Vault 读取暂不支持等待，命中 `--ask` 时直接拒绝并说明。网页和 Android 上的审批卡片在 M12.2、M12.3。
+  本机的工作区读写和 Vault 读取暂不支持等待，命中 `--ask` 时直接拒绝并说明。
 
 ## 8. 发布和使用服务
 
@@ -629,7 +634,13 @@ Windows 用 `mstsc`（RDP）或 `vncviewer`（VNC），Linux 依次试 `vncviewe
 `nexus open home/desktop` 遇到远程桌面也是一样。也可以不用 `nexus desktop share`，直接
 `nexus publish desktop --port 5900 --proto vnc`。
 
-远程桌面服务端自己的登录（VNC 密码、系统账户）照常要输；Nexus 只负责连通。网页里还不能看远程桌面。
+远程桌面服务端自己的登录（VNC 密码、系统账户）照常要输；Nexus 只负责连通。
+
+在网页里看（M11.6，只支持 VNC）：登录网页节点后，设备列表里协议是 `vnc` 的服务后面有「远程桌面」按钮，
+点开就在页面里显示画面，键盘鼠标直接送过去；要密码时页面上会问（只在内存里，不保存）。通行密钥要有
+`svc.connect` 的授权，例如登记时加 `--grant 'svc.connect@home/desktop'`。断网后自动重连；通行密钥被撤销后重连会被拒绝。
+网页里只支持 Raw 和 CopyRect 编码，弱网下比本机查看器费流量；macOS 屏幕共享要在共享设置里打开
+「VNC 查看器可以使用密码控制屏幕」。
 
 ## 9. 统一入口、路由与出口
 
@@ -668,6 +679,36 @@ nexus exit off
 
 开放后名册里你自己的设备默认可用；agent 和网页登录要有 `net.exit@vps/exit`。
 出口不替别人连出口设备自己的本机地址（要给别人用的本机程序应当发布成服务），出口设备所在局域网的地址可以连。
+
+### 出口策略：只走某个地域或固定的出口（R107）
+
+```sh
+nexus exit tag jp-vps --region JP --stable   # 记下出口的地域、是否有稳定公网身份（本机记录，手工声明）
+nexus exit tag us-vps --region US
+nexus exit tags
+nexus exit policy set claude --fixed jp-vps --stable   # 或 --region JP
+nexus route add --domain claude.ai --policy claude
+nexus exit policy explain claude                       # 现在会选哪台，其他为什么不用
+```
+
+- 命中 `--policy` 的连接（统一入口、完整节点的 TCP 和 UDP）只经满足全部约束的出口出去；连某台失败后 30 秒内视为不健康，
+  在仍满足约束的出口里重选。一台都没有时**阻断**并说明原因（SOCKS5 回应主机不可达，HTTP 代理 502），绝不换到别的地域、
+  不满足约束的出口或直连。
+- 地域和稳定性是你声明的（`exit tags` 里来源写 `manual`），Nexus 没有实测出口的公网地址和地域。
+- 还有规则在用的策略不能删；规则引用的策略必须已经存在。已经建立的连接不迁移。
+
+### 按实测自适应选路（R108）
+
+```sh
+nexus route add --domain game.example --adaptive --via vps   # 候选：直连，和经 vps 出去（--via 可写多个）
+nexus route paths                                            # 每个目标的当前路径、驻留时间、原因和各候选的样本
+```
+
+- 按“目标 × 候选路径”记录最近建立连接的耗时和失败（只看 60 秒内的样本）；没被选中的候选样本旧于 5 秒时，
+  随新连接顺带探测一次（最多多等 1 秒，探测会出现在出口设备的审计里）。
+- 只有明显更好（至少改善 15%）、当前路径驻留满 30 秒、样本足够时才切换；样本不够时先直连。当前路径连不上时，
+  本次连接立刻改用其他候选里最好的一条。
+- 只测建立连接的耗时，不测吞吐；UDP 不参与比较，走该目标当前选中的路径。出口策略（`--policy`）的流量不参与自适应。
 
 ## 10. 完整节点（虚拟网卡）
 

@@ -108,5 +108,16 @@ scenario! {
         assert_eq!(w.cli("laptop", &["exec", "office", "--", "true"]).await.code, 0);
         w.cli_ok("office", &["vault", "sync"]).await;
         assert_eq!(w.cli_ok("office", &["vault", "get", "api_key"]).await["value"], "sk-before");
+
+        // 轮换之后新写入、改写的条目按新根加密，管理设备和成员都能读（Issue #27 第二段）
+        w.cli_ok("laptop", &["vault", "put", "db_pass", "--value", "pw-after", "--device", "home"]).await;
+        w.cli_ok("laptop", &["vault", "put", "api_key", "--value", "sk-after", "--device", "home", "--device", "office"]).await;
+        assert_eq!(w.cli_ok("laptop", &["vault", "get", "db_pass"]).await["value"], "pw-after");
+        assert_eq!(w.cli_ok("home", &["vault", "get", "db_pass"]).await["value"], "pw-after");
+        assert_eq!(w.cli_ok("office", &["vault", "get", "api_key"]).await["value"], "sk-after");
+        // 再轮换一次，旧条目与轮换后写入的条目都仍可读
+        w.cli_ok("laptop", &["rotate-root"]).await;
+        assert_eq!(w.cli_ok("home", &["vault", "get", "db_pass"]).await["value"], "pw-after");
+        assert_eq!(w.cli_ok("home", &["vault", "get", "api_key"]).await["value"], "sk-after");
     },
 }

@@ -200,6 +200,35 @@ pub(crate) async fn exchange<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + U
 }
 
 impl<T: Transport> WebNode<T> {
+    /// 服务说明里的协议。记下来，同一个服务的后续请求不用再问；问不到时 `None`。
+    pub(crate) async fn svc_proto(&self, device: &str, service: &str) -> Option<String> {
+        let key = (device.to_string(), service.to_string());
+        let known = self.svc_protos().borrow().get(&key).cloned();
+        if known.is_some() {
+            return known;
+        }
+        let list = self.services(device).await.ok()?;
+        let mut protos = self.svc_protos().borrow_mut();
+        for s in &list {
+            protos.insert((device.to_string(), s.name.clone()), s.proto.clone());
+        }
+        protos.get(&key).cloned()
+    }
+
+    /// 经 Nexus 接到设备上的服务：返回连接（要一直留着）和接到服务的流。设备按授权判定。
+    pub(crate) async fn svc_stream(&self, device: &str, service: &str) -> Result<(T::Conn, <T::Conn as Connection>::Stream), WireError> {
+        let to = self.device(device)?;
+        let conn = self.transport().connect(to, Proto::Rpc).await.map_err(unreachable)?;
+        let mut stream = conn.open_bi().await.map_err(unreachable)?;
+        let body_req = Request::SvcConnect { name: service.to_string() };
+        write_msg(&mut stream, &RequestHeader::new(0, self.principal(), &body_req)).await.map_err(unreachable)?;
+        match read_response(&mut stream).await.map_err(unreachable)? {
+            Response::Ok => Ok((conn, stream)),
+            Response::Error(e) => Err(e),
+            other => Err(WireError::new(ErrorCode::Internal, format!("回应无法理解：{other:?}"))),
+        }
+    }
+
     /// 设备上它能用的服务。
     pub async fn services(&self, device: &str) -> Result<Vec<ServiceInfo>, WireError> {
         match self.rpc(device, Request::SvcList).await? {
@@ -213,35 +242,10 @@ impl<T: Transport> WebNode<T> {
         // 先检查请求本身：不合法的不用连接。
         encode_request(method, path, headers, body)?;
         // 只对网页服务：说明里的协议不是 http 的不发（没有授权时列表里没有它，下面连接时由设备判定）。
-        // 协议记下来，同一个服务的后续请求不用再问。
-        let key = (device.to_string(), service.to_string());
-        let known = self.svc_protos().borrow().get(&key).cloned();
-        let proto = match known {
-            Some(p) => Some(p),
-            None => match self.services(device).await {
-                Ok(list) => {
-                    let mut protos = self.svc_protos().borrow_mut();
-                    for s in &list {
-                        protos.insert((device.to_string(), s.name.clone()), s.proto.clone());
-                    }
-                    protos.get(&key).cloned()
-                }
-                Err(_) => None,
-            },
-        };
-        if let Some(p) = proto.filter(|p| p != "http") {
+        if let Some(p) = self.svc_proto(device, service).await.filter(|p| p != "http") {
             return Err(invalid(format!("{device}/{service} 不是网页服务（协议 {p}），用 nexus connect 连接它")));
         }
-        let to = self.device(device)?;
-        let conn = self.transport().connect(to, Proto::Rpc).await.map_err(unreachable)?;
-        let mut stream = conn.open_bi().await.map_err(unreachable)?;
-        let body_req = Request::SvcConnect { name: service.to_string() };
-        write_msg(&mut stream, &RequestHeader::new(0, self.principal(), &body_req)).await.map_err(unreachable)?;
-        match read_response(&mut stream).await.map_err(unreachable)? {
-            Response::Ok => {}
-            Response::Error(e) => return Err(e),
-            other => return Err(WireError::new(ErrorCode::Internal, format!("回应无法理解：{other:?}"))),
-        }
+        let (_conn, mut stream) = self.svc_stream(device, service).await?;
         let req = WebHttpRequest { method: method.to_string(), path: path.to_string(), headers: headers.to_vec(), body: body.to_vec() };
         exchange(&mut stream, &req, &format!("{device}/{service}")).await
     }

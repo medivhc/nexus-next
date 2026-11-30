@@ -32,6 +32,11 @@
     <button id="login-go">用通行密钥登录</button>
   </section>
   <section id="devices" hidden>
+    <div id="approvals" hidden>
+      <h1>待你审批</h1>
+      <p class="muted">agent 请求的操作在这里等你裁决；没人裁决时到期自动拒绝。</p>
+      <ul id="approval-list"></ul>
+    </div>
     <h1>设备</h1>
     <ul id="device-list"></ul>
     <h1>本机硬件（需逐项明确同意）</h1>
@@ -61,6 +66,13 @@
   <section id="terminal" hidden>
     <div class="bar"><button id="term-leave">离开</button><span id="term-title"></span></div>
     <div id="xterm"></div>
+  </section>
+  <section id="desktop" hidden>
+    <div class="bar">
+      <button id="desk-leave">离开</button><span id="desk-title"></span>
+      <form id="desk-auth" hidden><input id="desk-password" type="password" placeholder="远程桌面的密码" autocomplete="off"><button>连接</button></form>
+    </div>
+    <div id="desk-wrap"><canvas id="desk-canvas" tabindex="0" aria-label="远程桌面"></canvas></div>
   </section>
   <p id="error" role="alert"></p>
 </main>

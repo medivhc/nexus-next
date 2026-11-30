@@ -44,4 +44,13 @@ final class NexusCore {
 
     /** N3：查询本地脱敏流事件环形缓冲摘要（JSON）。 */
     static native String nativeFlowRecent(String dataDir, int limit);
+
+    /**
+     * M12.3：问遍各设备的待审批单。返回 {"ok": true, "approvals": [{key, node, id, title, text, deadline_ms}], "unreachable": [...]}
+     * 或 {"ok": false, "error": "..."}。
+     */
+    static native String nativeApprovalList(String dataDir);
+
+    /** M12.3：裁决一张审批单。kind 是 once、ttl（ttlMs 毫秒）或 deny（note 为说明，可为空）。返回 {"ok", "outcome"|"error"}。 */
+    static native String nativeApprovalDecide(String dataDir, String node, String id, String kind, long ttlMs, String note);
 }
