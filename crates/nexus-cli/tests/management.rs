@@ -25,7 +25,7 @@ scenario! {
             "publish", "test", "--port", &port, "--proto", "tcp", "--env", "PRIVATE_HINT=test-secret",
         ]).await;
         let ctl = UnixCtl::new(&w.data_dir("laptop"), None);
-        let native = query(&ctl, Request::Devices).await.unwrap();
+        let native = query(&ctl, Request::Devices {}).await.unwrap();
         let cli = w.cli_ok("laptop", &["ls"]).await;
         for device in native["devices"].as_array().unwrap() {
             let cli_device = cli["devices"].as_array().unwrap().iter()
@@ -46,7 +46,7 @@ scenario! {
         let cli_health = w.cli_ok("laptop", &["service", "health", "home/test"]).await;
         assert_eq!(measured["health"]["connect_ms"], cli_health["connect_ms"]);
         assert_eq!(measured["health"]["observed_at"], cli_health["observed_at"]);
-        let flows = query(&ctl, Request::Flows).await.unwrap();
+        let flows = query(&ctl, Request::Flows {}).await.unwrap();
         assert_eq!(flows["source"], "observed");
         assert_eq!(flows["flows"], w.cli_ok("laptop", &["flow", "decisions", "--limit", "100"]).await["flows"]);
         let permit = Arc::new(tokio::sync::Semaphore::new(1)).acquire_owned().await.unwrap();
@@ -60,7 +60,7 @@ scenario! {
         let rule = json!({"match_kind":"domain_exact","value":"proof.test","action":{"kind":"reject"}});
         let preview = query(&ctl, request(json!({"operation":"rule_preview","rule":rule}))).await.unwrap();
         assert_eq!(preview["canApply"], true);
-        let routes = query(&ctl, Request::Routes).await.unwrap();
+        let routes = query(&ctl, Request::Routes {}).await.unwrap();
         assert!(routes["rules"].as_array().unwrap().is_empty());
         w.cli_ok("laptop", &["route", "add", "--domain-exact", "other.test", "--direct"]).await;
         let competing_write = CtlRequest::RouteAppendIfUnchanged {
@@ -74,8 +74,8 @@ scenario! {
         let preview = query(&ctl, request(json!({"operation":"rule_preview","rule":rule}))).await.unwrap();
         let current = request(json!({"operation":"rule_apply","rule":rule,"preview":preview["preview"]}));
         assert_eq!(query(&ctl, current).await.unwrap()["total"], 2);
-        query(&ctl, Request::RuleRollback).await.unwrap();
-        let routes = query(&ctl, Request::Routes).await.unwrap();
+        query(&ctl, Request::RuleRollback {}).await.unwrap();
+        let routes = query(&ctl, Request::Routes {}).await.unwrap();
         assert_eq!(routes["rules"].as_array().unwrap().len(), 1);
         assert!(!routes.to_string().contains("proof.test"));
 

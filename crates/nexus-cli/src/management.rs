@@ -26,17 +26,17 @@ pub fn default_data_dir() -> PathBuf {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
-    Devices,
+    Devices {},
     Paths { device: String },
     Services { device: String },
     ServiceHealth { device: String, service: String, probe: bool },
-    Flows,
+    Flows {},
     RoutePreview { target: String },
-    RouteAudit,
-    Routes,
+    RouteAudit {},
+    Routes {},
     RulePreview { rule: RuleDraft },
     RuleApply { rule: RuleDraft, preview: String },
-    RuleRollback,
+    RuleRollback {},
 }
 
 #[derive(Debug, Deserialize)]
@@ -58,8 +58,8 @@ enum MatchKind {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum RuleAction {
-    Reject,
-    Direct,
+    Reject {},
+    Direct {},
     Exit { destination: String },
     Policy { destination: String },
 }
@@ -75,8 +75,8 @@ impl RuleDraft {
             MatchKind::Cidr => Matcher::parse_cidr(&self.value),
         }.map_err(|message| Error::new("invalid_input", message))?;
         let outbound = match self.action {
-            RuleAction::Reject => Outbound::Reject,
-            RuleAction::Direct => Outbound::Direct,
+            RuleAction::Reject {} => Outbound::Reject,
+            RuleAction::Direct {} => Outbound::Direct,
             RuleAction::Exit { destination } => Outbound::Exit(identifier(destination)?),
             RuleAction::Policy { destination } => Outbound::Policy(identifier(destination)?),
         };
@@ -100,7 +100,7 @@ impl Error {
 /// use the daemon's audited import and last-known-good snapshot.
 pub async fn query<C: Ctl>(ctl: &C, request: Request) -> Result<Value, Error> {
     let request = match request {
-        Request::Devices => CtlRequest::List,
+        Request::Devices {} => CtlRequest::List,
         Request::Paths { device } => CtlRequest::Paths { device: Some(identifier(device)?) },
         Request::Services { device } => CtlRequest::Services { node: identifier(device)? },
         Request::ServiceHealth { device, service, probe } => CtlRequest::ServiceHealth {
@@ -108,15 +108,15 @@ pub async fn query<C: Ctl>(ctl: &C, request: Request) -> Result<Value, Error> {
             name: identifier(service)?,
             probe,
         },
-        Request::Flows => CtlRequest::FlowDecisions { limit: 100 },
+        Request::Flows {} => CtlRequest::FlowDecisions { limit: 100 },
         Request::RoutePreview { target } => {
             if target.len() > 512 || target.is_empty() || target.chars().any(char::is_control) {
                 return Err(Error::new("invalid_input", "目标应为主机名或地址及端口"));
             }
             CtlRequest::RouteExplain { target }
         }
-        Request::RouteAudit => CtlRequest::RouteAudit,
-        Request::Routes => CtlRequest::RouteList,
+        Request::RouteAudit {} => CtlRequest::RouteAudit,
+        Request::Routes {} => CtlRequest::RouteList,
         Request::RulePreview { rule } => return rule_preview(ctl, rule).await.map(|(_, _, value)| value),
         Request::RuleApply { rule, preview } => {
             let (rule, expected, current) = rule_preview(ctl, rule).await?;
@@ -125,7 +125,7 @@ pub async fn query<C: Ctl>(ctl: &C, request: Request) -> Result<Value, Error> {
             }
             CtlRequest::RouteAppendIfUnchanged { rule, expected }
         }
-        Request::RuleRollback => CtlRequest::RouteRollback,
+        Request::RuleRollback {} => CtlRequest::RouteRollback,
     };
     read(ctl, request).await
 }

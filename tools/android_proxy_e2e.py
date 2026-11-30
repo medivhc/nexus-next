@@ -45,6 +45,7 @@ def wait_for(description, ready, timeout=90):
             print(f"通过  {description}", flush=True)
             return result
         time.sleep(2)
+    print(f"失败  {description}：等待超时", flush=True)
     raise RuntimeError(f"等待超时：{description}")
 
 
@@ -176,6 +177,9 @@ class Emulator:
                  check=False) == "ready")
         return vpn_id
 
+    def top_activity(self):
+        return self.shell("dumpsys activity activities | grep topResumedActivity", check=False)
+
     def open_management(self):
         def button():
             dump = self.shell(f"uiautomator dump {self.remote}/management.xml >/dev/null && cat {self.remote}/management.xml",
@@ -194,8 +198,7 @@ class Emulator:
 
         x, y = wait_for("VPN 首页显示设备与服务入口", button)
         self.shell(f"input tap {x} {y}")
-        wait_for("设备与服务 Activity 已打开", lambda: "ManagementActivity" in
-                 self.shell("dumpsys activity activities | grep topResumedActivity", check=False))
+        wait_for("设备与服务 Activity 已打开", lambda: "ManagementActivity" in self.top_activity())
         wait_for("管理界面显示来自本机控制接口的节点", lambda: "proxy-e2e" in self.shell(
             f"uiautomator dump {self.remote}/management.xml >/dev/null && cat {self.remote}/management.xml",
             check=False,
@@ -204,15 +207,16 @@ class Emulator:
     def check_management_lifecycle(self, vpn):
         self.open_management()
         self.shell("input keyevent KEYCODE_HOME")
-        if self.vpn_id() != vpn:
-            raise RuntimeError("管理界面退到后台后 VPN 会话发生变化")
-        self.shell(f"am start -n {NEXUS}/.MainActivity")
-        wait_for("从后台回到 Nexus 首页", lambda: "MainActivity" in
-                 self.shell("dumpsys activity activities | grep topResumedActivity", check=False))
-        self.open_management()
+        wait_for("管理界面退到后台后 VPN 保持原会话", lambda: (top := self.top_activity()) and
+                 NEXUS not in top and self.vpn_id() == vpn)
+        # Mirror the launcher intent: NEW_TASK | RESET_TASK_IF_NEEDED resumes the existing task.
+        self.shell("am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "
+                   f"-f 0x10200000 -n {NEXUS}/.MainActivity")
+        wait_for("从后台恢复管理界面后 VPN 保持原会话", lambda: "ManagementActivity" in self.top_activity() and
+                 self.vpn_id() == vpn)
         self.shell("input keyevent KEYCODE_BACK")
         wait_for("管理界面退出后 VPN 保持原会话", lambda: self.vpn_id() == vpn and
-                 "MainActivity" in self.shell("dumpsys activity activities | grep topResumedActivity", check=False))
+                 "MainActivity" in self.top_activity())
 
     def probe(self, package, name, port, tcp, udp, host=GUEST_HOST, dns=None):
         token = f"{self.tag}-{name}"
