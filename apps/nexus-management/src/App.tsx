@@ -201,20 +201,30 @@ function ServiceDetail({ device, service, path }: { device: Device; service: Ser
     [device.id, service.name, probe],
   );
   const [opening, setOpening] = useState(false);
-  const [opened, setOpened] = useState("");
+  const [opened, setOpened] = useState<Awaited<ReturnType<typeof openService>>>();
+  const [copied, setCopied] = useState(false);
   const [failure, setFailure] = useState("");
   const result: ServiceHealth | undefined = health.value?.health;
   async function open() {
     setOpening(true);
     setFailure("");
-    setOpened("");
+    setOpened(undefined);
+    setCopied(false);
     try {
-      const value = await openService(device.name, service.name);
-      setOpened([value.launched ? "已交给本机应用" : "服务地址", value.address, value.note].filter(Boolean).join(" · "));
+      setOpened(await openService(device.name, service.name));
     } catch (error) {
       setFailure(errorText(error));
     } finally {
       setOpening(false);
+    }
+  }
+  async function copyAddress() {
+    if (!opened) return;
+    try {
+      await navigator.clipboard.writeText(opened.address);
+      setCopied(true);
+    } catch {
+      setFailure("无法访问剪贴板，可以选中服务地址后复制。");
     }
   }
   return (
@@ -251,7 +261,13 @@ function ServiceDetail({ device, service, path }: { device: Device; service: Ser
       </div>
       {health.error && <p className="notice" role="alert">{health.error}</p>}
       {failure && <p className="notice" role="alert">{failure}</p>}
-      {opened && <p className="service-address" role="status">{opened}</p>}
+      {opened && (
+        <div className="service-address">
+          <p role="status">{opened.launched ? "已交给本机应用" : "服务地址"} · <code>{opened.address}</code></p>
+          {opened.note && <p>{opened.note}</p>}
+          <button type="button" onClick={() => void copyAddress()}>{copied ? "已复制" : "复制地址"}</button>
+        </div>
+      )}
     </div>
   );
 }
@@ -300,12 +316,17 @@ function FlowDetail({ flow }: { flow: Flow }) {
         <dt>入口 / 协议</dt><dd>{flow.ingress} / {flow.protocol}</dd>
         <dt>应用</dt><dd>{flow.app_id ?? "未知"}</dd>
         <dt>命中规则</dt><dd>{flow.matched_rule_id ?? "未记录"}</dd>
+        <dt>匹配依据</dt><dd>{flow.matched_rule_kind ?? "未记录"}</dd>
         <dt>策略版本</dt><dd>{flow.policy_version}</dd>
         <dt>策略决策</dt><dd>{flow.decision}</dd>
         <dt>授权出口</dt><dd>{flow.exit_device ?? flow.exit_identity ?? "未记录"}</dd>
         <dt>实际路径</dt><dd>{pathKind(flow.path_kind)}{flow.path_id && <> · {flow.path_id}</>}</dd>
+        <dt>路径观测范围</dt><dd>{flow.path_scope === "overlay" ? "Nexus 链路" : flow.path_scope === "target" ? "到目标" : "未记录"}</dd>
+        <dt>路径采样时间</dt><dd>{observationTime(flow.path_observed_at)}</dd>
         <dt>结果</dt><dd>{flow.outcome}{flow.error_code && <> · {flow.error_code}</>}</dd>
         <dt>原因</dt><dd>{flow.decision_reason ?? "未记录"}</dd>
+        {flow.decision_detail && <><dt>决策说明</dt><dd>{flow.decision_detail}</dd></>}
+        {flow.fallback_reason && <><dt>回退原因</dt><dd>{flow.fallback_reason}</dd></>}
       </dl>
     </div>
   );

@@ -6,7 +6,8 @@
   "scripts": {
     "build": "tsc --noEmit && vite build",
     "dev": "vite --host 127.0.0.1 --port 1420 --strictPort",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "test": "npm run build && node --test tests/*.test.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.0.0",
@@ -17,6 +18,7 @@
     "@tauri-apps/cli": "^2.0.0",
     "@types/react": "^19.2.0",
     "@types/react-dom": "^19.2.0",
+    "playwright-core": "1.65.1",
     "typescript": "^5.9.0",
     "vite": "^7.3.0"
   }

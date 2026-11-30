@@ -46,13 +46,18 @@ export interface Flow {
   protocol: string;
   app_id: string | null;
   matched_rule_id: number | string | null;
+  matched_rule_kind: string | null;
   policy_version: number | string;
   decision: string;
   decision_reason: string | null;
+  decision_detail: string | null;
+  fallback_reason: string | null;
   exit_identity: string | null;
   exit_device: string | null;
   path_kind: string | null;
   path_id: string | null;
+  path_scope: string | null;
+  path_observed_at: number | null;
   outcome: string;
   error_code: string | null;
 }

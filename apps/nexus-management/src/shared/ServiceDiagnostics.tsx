@@ -48,12 +48,18 @@ export function pathKind(kind: string | null | undefined) {
 const errors: Record<string, string> = {
   denied: "没有访问权限",
   offline: "设备离线",
+  node_unreachable: "设备不可达",
   relay_unreachable: "中继不可达",
   service_refused: "服务拒绝连接",
   timeout: "检查超时",
+  connect_timeout: "服务连接超时",
   response_timeout: "服务响应超时",
   unreachable: "服务不可达",
+  check_unconfigured: "发布方未配置探测方式",
   unsupported_protocol: "该协议未配置有效的探测方式",
+  invalid_response: "服务返回了无法识别的响应",
+  http_status: "HTTP 健康端点返回失败状态",
+  reply_mismatch: "服务响应与探测配置不符",
   rate_limited: "检查过于频繁",
 };
 
