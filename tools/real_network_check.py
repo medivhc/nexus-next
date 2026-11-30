@@ -130,6 +130,45 @@ def nat_probe():
             "mapping": kind}
 
 
+def punch(args):
+    """不经 nexus 的打洞对照：自己的映射地址写进 --out，等对方的出现在 --peer-file，然后互发 30 秒。
+
+    在后台运行，期间每 5 秒问一次 STUN 让映射不过期；工作流在中间的步骤里上传、下载这两个文件。"""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(1)
+    sock.bind(("0.0.0.0", 0))
+    mine = stun_mapped(sock, *STUN_SERVERS[0])
+    with open(args.out, "w") as f:
+        json.dump({"addr": f"{mine[0]}:{mine[1]}" if mine else None}, f)
+    result = {"mine": mine and f"{mine[0]}:{mine[1]}", "peer": None, "sent": 0, "received": 0, "first_rx_s": None}
+    deadline = time.monotonic() + 900
+    while not os.path.exists(args.peer_file) and time.monotonic() < deadline:
+        stun_mapped(sock, *STUN_SERVERS[0])
+        time.sleep(5)
+    if os.path.exists(args.peer_file):
+        with open(args.peer_file) as f:
+            peer = json.load(f).get("addr")
+        result["peer"] = peer
+        if peer:
+            host, port = peer.rsplit(":", 1)
+            t0 = time.monotonic()
+            while time.monotonic() - t0 < 30:
+                sock.sendto(b"nexus-punch", (host, int(port)))
+                result["sent"] += 1
+                try:
+                    while True:
+                        data, src = sock.recvfrom(1024)
+                        if data == b"nexus-punch":
+                            result["received"] += 1
+                            if result["first_rx_s"] is None:
+                                result["first_rx_s"] = round(time.monotonic() - t0, 2)
+                except OSError:
+                    pass
+    with open(args.report, "w") as f:
+        json.dump(result, f)
+    log(f"打洞对照：{result}")
+
+
 # ---------------------------------------------------------------- member
 
 def member(node, step, args):
@@ -273,13 +312,18 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", required=True)
     ap.add_argument("--dir", required=True)
-    ap.add_argument("role", choices=["admin", "member"])
+    ap.add_argument("role", choices=["admin", "member", "punch"])
     ap.add_argument("step")
     ap.add_argument("--code-file", default="join-code.json")
     ap.add_argument("--done-file", default="admin-done")
     ap.add_argument("--report", default="report.json")
     ap.add_argument("--block-udp", action="store_true")
+    ap.add_argument("--out")
+    ap.add_argument("--peer-file")
     args = ap.parse_args()
+    if args.role == "punch":
+        punch(args)
+        return
     node = Node(args.bin, args.dir)
     (admin if args.role == "admin" else member)(node, args.step, args)
 

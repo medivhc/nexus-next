@@ -16,6 +16,10 @@ permissions:
   contents: read
   actions: read
 
+env:
+  # 排查为什么没有直连：iroh 的打洞和地址发现日志进 daemon.log（作为 artifact 上传）。
+  NEXUS_LOG: iroh=debug
+
 jobs:
   member:
     name: member (macOS)
@@ -29,6 +33,32 @@ jobs:
           key: platforms
       - name: Build nexus
         run: cargo build --release --locked -p nexus-cli --bin nexus
+      - name: UDP hole punch without nexus (start)
+        run: |
+          mkdir -p "$RUNNER_TEMP/peer"
+          nohup python3 tools/real_network_check.py --bin x --dir "$RUNNER_TEMP/punch" punch run --out "$RUNNER_TEMP/punch-member.json" --peer-file "$RUNNER_TEMP/peer/punch-admin.json" --report "$RUNNER_TEMP/punch-result.json" > "$RUNNER_TEMP/punch.log" 2>&1 &
+          for i in $(seq 1 30); do [ -s "$RUNNER_TEMP/punch-member.json" ] && break; sleep 1; done
+          cat "$RUNNER_TEMP/punch-member.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: punch-member
+          path: ${{ runner.temp }}/punch-member.json
+          retention-days: 1
+      - name: UDP hole punch without nexus (peer address)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for i in $(seq 1 240); do
+            id=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[] | select(.name=="punch-admin") | .id')
+            if [ -n "$id" ]; then
+              gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/punch-peer.zip"
+              unzip -o -q "$RUNNER_TEMP/punch-peer.zip" -d "$RUNNER_TEMP/peer"
+              break
+            fi
+            sleep 3
+          done
+          for i in $(seq 1 60); do [ -s "$RUNNER_TEMP/punch-result.json" ] && break; sleep 1; done
+          cat "$RUNNER_TEMP/punch.log"
       - name: Start daemon
         run: python3 tools/real_network_check.py --bin target/release/nexus --dir "$RUNNER_TEMP/nx" member start
       - name: Wait for admin to be ready
@@ -64,6 +94,14 @@ jobs:
           done
           touch "$RUNNER_TEMP/admin-done"
           wait $serve
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: member-log
+          path: |
+            ${{ runner.temp }}/nx/daemon.log
+            ${{ runner.temp }}/punch-result.json
+          retention-days: 30
 
   admin:
     name: admin (Linux)
@@ -77,6 +115,32 @@ jobs:
           key: real-network
       - name: Build nexus
         run: cargo build --release --locked -p nexus-cli --bin nexus
+      - name: UDP hole punch without nexus (start)
+        run: |
+          mkdir -p "$RUNNER_TEMP/peer"
+          nohup python3 tools/real_network_check.py --bin x --dir "$RUNNER_TEMP/punch" punch run --out "$RUNNER_TEMP/punch-admin.json" --peer-file "$RUNNER_TEMP/peer/punch-member.json" --report "$RUNNER_TEMP/punch-result.json" > "$RUNNER_TEMP/punch.log" 2>&1 &
+          for i in $(seq 1 30); do [ -s "$RUNNER_TEMP/punch-admin.json" ] && break; sleep 1; done
+          cat "$RUNNER_TEMP/punch-admin.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: punch-admin
+          path: ${{ runner.temp }}/punch-admin.json
+          retention-days: 1
+      - name: UDP hole punch without nexus (peer address)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for i in $(seq 1 240); do
+            id=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[] | select(.name=="punch-member") | .id')
+            if [ -n "$id" ]; then
+              gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/punch-peer.zip"
+              unzip -o -q "$RUNNER_TEMP/punch-peer.zip" -d "$RUNNER_TEMP/peer"
+              break
+            fi
+            sleep 3
+          done
+          for i in $(seq 1 60); do [ -s "$RUNNER_TEMP/punch-result.json" ] && break; sleep 1; done
+          cat "$RUNNER_TEMP/punch.log"
       - name: Start daemon
         run: python3 tools/real_network_check.py --bin target/release/nexus --dir "$RUNNER_TEMP/nx" admin start
       - name: Signal ready
@@ -111,6 +175,11 @@ jobs:
             echo '```json'
             cat "$RUNNER_TEMP/report.json" 2>/dev/null || echo '{"error": "没有报告"}'
             echo '```'
+            echo
+            echo '### UDP hole punch without nexus (admin side)'
+            echo '```json'
+            cat "$RUNNER_TEMP/punch-result.json" 2>/dev/null || echo '{"error": "没有结果"}'
+            echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
@@ -118,6 +187,7 @@ jobs:
           name: report
           path: |
             ${{ runner.temp }}/report.json
+            ${{ runner.temp }}/punch-result.json
             ${{ runner.temp }}/nx/daemon.log
           retention-days: 30
       - name: Signal done
