@@ -15,6 +15,7 @@ use nexus_fabric_sim::SimTransport;
 use nexus_runtime::{ctl_session, load_or_create_device_key, CtlCall, CtlClient, Node, ProxyStream};
 use nexus_sys_sim::{SimClock, SimDisk, SimServices, SimSystem};
 pub use nexus_sys_sim::SimService as Service;
+pub use nexus_web_core::{WsClosed, WsMessage};
 use nexus_wire::{AgentCredential, CtlRequest};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -875,6 +876,60 @@ impl Browser {
         on_node!(node, n => n.http(device, service, method, path, headers, body).await)
     }
 
+    /// 经 Nexus 向设备上的网页服务发一个 HTTP 请求，回应流式取（M13.1，R115）。
+    pub async fn http_stream(
+        &self,
+        device: &str,
+        service: &str,
+        method: &str,
+        path: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+    ) -> Result<WebStream, nexus_wire::WireError> {
+        let node = self.node();
+        Ok(match &*node {
+            BrowserNode::Sim(n) => WebStream::Sim(n.http_stream(device, service, method, path, headers, body).await?),
+            BrowserNode::Real(n) => WebStream::Real(n.http_stream(device, service, method, path, headers, body).await?),
+        })
+    }
+
+    /// 服务的页面经登录的页面打开一个 WebSocket（M13.1，R114）。运行的是页面用的同一份网页节点核心。
+    pub async fn websocket(
+        &self,
+        device: &str,
+        service: &str,
+        path: &str,
+        headers: &[(String, String)],
+        protocols: &[&str],
+    ) -> Result<WebWs, nexus_wire::WireError> {
+        let node = self.node();
+        let protocols: Vec<String> = protocols.iter().map(|p| p.to_string()).collect();
+        let seed = [0x5a; 16];
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (msg_tx, msg_rx) = mpsc::unbounded_channel();
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+        let mut ui = WsPage { messages: msg_tx, input: in_rx };
+        let protocol = match &*node {
+            BrowserNode::Sim(n) => {
+                let ws = n.websocket(device, service, path, headers, &protocols, seed).await?;
+                let protocol = ws.protocol.clone();
+                tokio::task::spawn_local(async move {
+                    let _ = closed_tx.send(ws.run(&mut ui).await);
+                });
+                protocol
+            }
+            BrowserNode::Real(n) => {
+                let ws = n.websocket(device, service, path, headers, &protocols, seed).await?;
+                let protocol = ws.protocol.clone();
+                tokio::task::spawn_local(async move {
+                    let _ = closed_tx.send(ws.run(&mut ui).await);
+                });
+                protocol
+            }
+        };
+        Ok(WebWs { protocol, input: in_tx, messages: msg_rx, closed: Some(closed_rx) })
+    }
+
     /// 在页面里打开设备上的 VNC 远程桌面（M11.6，R78）。运行的是页面用的同一份网页节点核心；画面画进内存。
     /// 第一次握手完成（或失败）后返回。
     pub async fn desktop(&self, device: &str, service: &str, password: Option<&str>) -> Result<WebDesktop, nexus_wire::WireError> {
@@ -1005,6 +1060,91 @@ impl nexus_web_core::DesktopUi for DesktopPage {
     }
     async fn event(&mut self) -> nexus_web_core::DesktopInput {
         self.input.recv().await.unwrap_or(nexus_web_core::DesktopInput::Leave)
+    }
+}
+
+/// 流式回应（[`Browser::http_stream`]）。
+pub enum WebStream {
+    Sim(nexus_web_core::WebHttpStream<<SimTransport as nexus_fabric::Transport>::Conn>),
+    Real(nexus_web_core::WebHttpStream<<nexus_fabric_iroh::IrohTransport as nexus_fabric::Transport>::Conn>),
+}
+
+impl WebStream {
+    pub fn head(&self) -> &nexus_web_core::HttpHead {
+        match self {
+            WebStream::Sim(s) => &s.head,
+            WebStream::Real(s) => &s.head,
+        }
+    }
+
+    /// 下一段正文；结束时为 `None`。
+    pub async fn next(&mut self) -> Result<Option<Vec<u8>>, nexus_wire::WireError> {
+        match self {
+            WebStream::Sim(s) => s.next().await,
+            WebStream::Real(s) => s.next().await,
+        }
+    }
+
+    /// 取完整个正文。
+    pub async fn collect(mut self) -> Result<Vec<u8>, nexus_wire::WireError> {
+        let mut out = Vec::new();
+        while let Some(part) = self.next().await? {
+            out.extend(part);
+        }
+        Ok(out)
+    }
+}
+
+struct WsPage {
+    messages: mpsc::UnboundedSender<nexus_web_core::WsMessage>,
+    input: mpsc::UnboundedReceiver<nexus_web_core::WsInput>,
+}
+
+impl nexus_web_core::WebSocketUi for WsPage {
+    fn message(&mut self, msg: nexus_web_core::WsMessage) {
+        let _ = self.messages.send(msg);
+    }
+
+    async fn event(&mut self) -> nexus_web_core::WsInput {
+        match self.input.recv().await {
+            Some(i) => i,
+            // 页面没了：离开。
+            None => nexus_web_core::WsInput::Close(1001, String::new()),
+        }
+    }
+}
+
+/// 服务的页面里打开的 WebSocket（[`Browser::websocket`]）。
+pub struct WebWs {
+    /// 服务选中的子协议。
+    pub protocol: String,
+    input: mpsc::UnboundedSender<nexus_web_core::WsInput>,
+    messages: mpsc::UnboundedReceiver<nexus_web_core::WsMessage>,
+    closed: Option<tokio::sync::oneshot::Receiver<nexus_web_core::WsClosed>>,
+}
+
+impl WebWs {
+    pub fn send_text(&self, text: &str) {
+        let _ = self.input.send(nexus_web_core::WsInput::Send(nexus_web_core::WsMessage::Text(text.to_string())));
+    }
+
+    pub fn send_binary(&self, data: &[u8]) {
+        let _ = self.input.send(nexus_web_core::WsInput::Send(nexus_web_core::WsMessage::Binary(data.to_vec())));
+    }
+
+    pub fn close(&self, code: u16, reason: &str) {
+        let _ = self.input.send(nexus_web_core::WsInput::Close(code, reason.to_string()));
+    }
+
+    /// 下一条收到的消息，最多等 30 秒；连接已经结束时为 `None`。
+    pub async fn recv(&mut self) -> Option<nexus_web_core::WsMessage> {
+        tokio::time::timeout(Duration::from_secs(30), self.messages.recv()).await.expect("30 秒内没有收到 WebSocket 消息")
+    }
+
+    /// 等连接结束（最多 30 秒）。
+    pub async fn closed(&mut self) -> nexus_web_core::WsClosed {
+        let rx = self.closed.take().expect("只能等一次");
+        tokio::time::timeout(Duration::from_secs(30), rx).await.expect("30 秒内 WebSocket 没有结束").expect("WebSocket 的任务提前结束")
     }
 }
 
@@ -2281,6 +2421,41 @@ fn public_ip() -> std::net::IpAddr {
 
 async fn run_test_service(service: Service, mut s: tokio::net::TcpStream) {
     match service {
+        Service::WsEcho => {
+            let mut server = nexus_net_core::ws::TestServer::new();
+            let mut buf = vec![0u8; 64 * 1024];
+            while !server.finished {
+                let n = match s.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => n,
+                };
+                let reply = server.feed(&buf[..n]);
+                if s.write_all(&reply).await.is_err() {
+                    return;
+                }
+            }
+            let _ = s.shutdown().await;
+        }
+        Service::Events => {
+            let mut head = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match s.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => head.extend_from_slice(&buf[..n]),
+                }
+            }
+            if s.write_all(nexus_sys_sim::events_head()).await.is_err() {
+                return;
+            }
+            // 一直发，直到对方关掉连接。
+            for n in 1.. {
+                if s.write_all(&nexus_sys_sim::event_chunk(n)).await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
         Service::Vnc(password) => {
             let mut server = nexus_net_core::rfb::TestServer::new(password, nexus_sys_sim::VNC_SIZE.0, nexus_sys_sim::VNC_SIZE.1);
             if s.write_all(nexus_net_core::rfb::TestServer::greeting()).await.is_err() {

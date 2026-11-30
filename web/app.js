@@ -349,35 +349,97 @@ function remember(jar, setCookie) {
   if (gone) jar.delete(name); else jar.set(name, value);
 }
 
+function svcHeaders(svc, headers) {
+  const out = headers.filter(([k]) => k.toLowerCase() !== "cookie");
+  if (svc.jar.size) out.push(["Cookie", [...svc.jar].map(([k, v]) => `${k}=${v}`).join("; ")]);
+  return out;
+}
+
+// 打开着的 WebSocket（R114）：登录的页面关闭或退出时都以 1001 关闭。
+const sockets = new Set();
+
 async function onForward(event) {
   const m = event.data;
   const port = event.ports[0];
-  if (!m || m.type !== "nexus-http" || !port) return;
+  if (!m || !port) return;
   const svc = services.get(m.token);
-  if (!svc || (!svc.guest && !currentSession)) { port.postMessage({ unknown: true }); return; }
-  const headers = m.headers.filter(([k]) => k.toLowerCase() !== "cookie");
-  if (svc.jar.size) headers.push(["Cookie", [...svc.jar].map(([k, v]) => `${k}=${v}`).join("; ")]);
+  const usable = svc && (svc.guest || currentSession);
+  if (m.type === "nexus-probe") { port.postMessage({ known: !!usable }); return; }
+  if (m.type === "nexus-ws") return openSocket(svc, usable, m, port);
+  if (m.type !== "nexus-http") return;
+  if (!usable) { port.postMessage({ unknown: true }); return; }
+  const headers = svcHeaders(svc, m.headers);
+  const label = svc.guest ? `分享/${svc.name}` : `${svc.device}/${svc.service}`;
   try {
-    let replyStatus, reason, replyHeaders, body;
     if (svc.guest) {
+      // 临时分享：回应读完再交回。
       const r = await svc.guest.http_fetch(m.method, m.path, JSON.stringify(headers), new Uint8Array(m.body));
-      replyStatus = r.status;
-      reason = r.reason || "";
-      replyHeaders = normalizeReplyHeaders(r.headers);
-      body = r.body.buffer.slice(r.body.byteOffset, r.body.byteOffset + r.body.byteLength);
-    } else {
-      const r = await currentSession.http(svc.device, svc.service, m.method, m.path, JSON.stringify(headers), new Uint8Array(m.body));
-      replyStatus = r.status();
-      reason = r.reason();
-      replyHeaders = JSON.parse(r.headers());
-      body = r.body().buffer;
+      const replyHeaders = normalizeReplyHeaders(r.headers);
+      const body = r.body.buffer.slice(r.body.byteOffset, r.body.byteOffset + r.body.byteLength);
+      for (const [k, v] of replyHeaders) if (k.toLowerCase() === "set-cookie") remember(svc.jar, v);
+      port.postMessage({ status: r.status, reason: r.reason || "", headers: replyHeaders, body }, [body]);
+      return;
     }
+    // 登录后打开的服务：头先交回，正文按转发程序的要求一段一段给（R115）。
+    const st = await currentSession.http_stream(svc.device, svc.service, m.method, m.path, JSON.stringify(headers), new Uint8Array(m.body));
+    const replyHeaders = JSON.parse(st.headers());
     for (const [k, v] of replyHeaders) if (k.toLowerCase() === "set-cookie") remember(svc.jar, v);
-    port.postMessage({ status: replyStatus, reason, headers: replyHeaders, body }, [body]);
+    port.onmessage = async (e) => {
+      if (!e.data || e.data.type === "cancel") { st.free(); port.close(); return; }
+      try {
+        const part = await st.next();
+        if (part === undefined) { port.postMessage({ done: true }); st.free(); port.close(); return; }
+        const chunk = part.buffer.slice(part.byteOffset, part.byteOffset + part.byteLength);
+        port.postMessage({ chunk }, [chunk]);
+      } catch (err) {
+        port.postMessage({ error: `${label}：${err && err.message ? err.message : err}` });
+        st.free();
+        port.close();
+      }
+    };
+    port.postMessage({ status: st.status(), reason: st.reason(), headers: replyHeaders, stream: true });
   } catch (e) {
-    const label = svc.guest ? `分享/${svc.name}` : `${svc.device}/${svc.service}`;
     port.postMessage({ error: `${label}：${e && e.message ? e.message : e}`, status: 502 });
   }
+}
+
+// 服务页面里的 WebSocket（svc-ws.js 经转发程序交来的端口）：用网页节点核心经 Nexus 接到服务（R114）。
+function openSocket(svc, usable, m, port) {
+  const closeWith = (code, reason) => { port.postMessage({ type: "close", code, reason, clean: false }); port.close(); };
+  if (!usable) return closeWith(1006, "登录的页面已经关闭或退出了：回到 Nexus 的页面重新登录，再打开这个服务");
+  if (svc.guest) return closeWith(1006, "临时分享打开的服务里不支持 WebSocket");
+  const headers = svcHeaders(svc, []);
+  const seed = crypto.getRandomValues(new Uint8Array(16));
+  let ended = false;
+  const entry = {};
+  const handle = currentSession.websocket(
+    svc.device, svc.service, m.path, JSON.stringify(headers), JSON.stringify(m.protocols || []), seed,
+    (protocol) => port.postMessage({ type: "open", protocol }),
+    (data, text) => {
+      if (text) port.postMessage({ type: "message", text: true, data });
+      else { const buf = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength); port.postMessage({ type: "message", text: false, data: buf }, [buf]); }
+    },
+    (code, reason, clean) => {
+      ended = true;
+      sockets.delete(entry);
+      port.postMessage({ type: "close", code, reason, clean });
+      port.close();
+      try { handle.free(); } catch { /* 已经释放 */ }
+    },
+  );
+  entry.close = (code, reason) => { if (!ended) handle.close(code, reason); };
+  sockets.add(entry);
+  port.onmessage = (e) => {
+    const d = e.data;
+    if (!d || ended) return;
+    if (d.type === "send") { if (d.text) handle.send_text(d.data); else handle.send_binary(new Uint8Array(d.data)); }
+    else if (d.type === "close") handle.close(d.code, d.reason || "");
+  };
+}
+
+function closeSockets() {
+  for (const s of [...sockets]) s.close(1001, "");
+  sockets.clear();
 }
 if (navigator.serviceWorker) navigator.serviceWorker.onmessage = onForward;
 
@@ -729,6 +791,7 @@ async function openShare(link) {
 // 关闭页面：注销转发程序，清掉网页服务的页面可能留下的存储（R32）。
 addEventListener("pagehide", () => {
   if (shareCleanup) { shareCleanup(); shareCleanup = null; }
+  closeSockets();
   currentSession = null;
   services.clear();
   wipe();

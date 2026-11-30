@@ -70,6 +70,22 @@ pub enum SimService {
     /// 一个 VNC 服务端（R78 测试用），见 [`nexus_net_core::rfb::TestServer`]：画面 [`VNC_SIZE`]，
     /// 有密码时要 VNC 密码认证。
     Vnc(Option<String>),
+    /// 一个 WebSocket 服务端（R114 测试用），见 [`nexus_net_core::ws::TestServer`]。
+    WsEcho,
+    /// 一个不结束的事件流（R115 测试用）：读完请求头后回应 `text/event-stream`（分块传输），
+    /// 然后一直发 `data: 1`、`data: 2`……，见 [`events_head`]、[`event_chunk`]。
+    Events,
+}
+
+/// [`SimService::Events`] 的回应头。
+pub fn events_head() -> &'static [u8] {
+    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\n\r\n"
+}
+
+/// [`SimService::Events`] 的第 `n` 个事件（一个分块）。
+pub fn event_chunk(n: u64) -> Vec<u8> {
+    let text = format!("data: {n}\n\n");
+    format!("{:x}\r\n{text}\r\n", text.len()).into_bytes()
 }
 
 /// 测试用 VNC 服务端的画面尺寸。
@@ -150,7 +166,8 @@ impl System for SimSystem {
                     _ => None,
                 };
                 let outbox: VecDeque<u8> = if vnc.is_some() { nexus_net_core::rfb::TestServer::greeting().iter().copied().collect() } else { VecDeque::new() };
-                Ok(SimTcp { service, inbox: Vec::new(), outbox, closed: false, stage: 0, vnc, reader: None, writer: None })
+                let ws = (service == SimService::WsEcho).then(|| Box::new(nexus_net_core::ws::TestServer::new()));
+                Ok(SimTcp { service, inbox: Vec::new(), outbox, closed: false, stage: 0, vnc, ws, events: 0, reader: None, writer: None })
             }
             None => Err(io::Error::new(io::ErrorKind::ConnectionRefused, format!("{addr} 上没有服务"))),
         }
@@ -722,6 +739,10 @@ pub struct SimTcp {
     stage: u8,
     /// VNC 服务端的状态。
     vnc: Option<Box<nexus_net_core::rfb::TestServer>>,
+    /// WebSocket 服务端的状态。
+    ws: Option<Box<nexus_net_core::ws::TestServer>>,
+    /// 事件流已经发了几个事件。
+    events: u64,
     reader: Option<std::task::Waker>,
     writer: Option<std::task::Waker>,
 }
@@ -736,6 +757,12 @@ impl SimTcp {
 
 impl tokio::io::AsyncRead for SimTcp {
     fn poll_read(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<io::Result<()>> {
+        // 事件流：对方读一次给一个事件，永远不结束。
+        if self.outbox.is_empty() && self.service == SimService::Events && self.stage == 1 && !self.closed {
+            self.events += 1;
+            let chunk = event_chunk(self.events);
+            self.outbox.extend(chunk);
+        }
         if self.outbox.is_empty() {
             if self.closed {
                 return std::task::Poll::Ready(Ok(()));
@@ -868,6 +895,26 @@ impl tokio::io::AsyncWrite for SimTcp {
                     _ => self.closed = true,
                 }
                 self.wake_reader();
+                std::task::Poll::Ready(Ok(data.len()))
+            }
+            SimService::WsEcho => {
+                let reply = self.ws.as_mut().map(|w| (w.feed(data), w.finished));
+                if let Some((bytes, finished)) = reply {
+                    self.outbox.extend(bytes);
+                    self.closed |= finished;
+                }
+                self.wake_reader();
+                std::task::Poll::Ready(Ok(data.len()))
+            }
+            SimService::Events => {
+                if self.stage == 0 {
+                    self.inbox.extend_from_slice(data);
+                    if self.inbox.windows(4).any(|w| w == b"\r\n\r\n") {
+                        self.outbox.extend(events_head());
+                        self.stage = 1;
+                        self.wake_reader();
+                    }
+                }
                 std::task::Poll::Ready(Ok(data.len()))
             }
             SimService::HttpEcho => {
