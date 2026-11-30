@@ -10,6 +10,7 @@ pub mod daemon;
 pub mod desktop;
 pub mod doctor;
 pub mod drive;
+pub mod management;
 pub mod tun;
 pub mod upgrade;
 mod push;

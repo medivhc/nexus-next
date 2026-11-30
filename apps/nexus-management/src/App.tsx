@@ -1,0 +1,338 @@
+import { useEffect, useState } from "react";
+import type { FormEvent, ReactNode } from "react";
+import { errorText, openService, query } from "./api";
+import type { Device, Flow, Path, Service, ServiceHealth } from "./api";
+import { milliseconds, observationTime, pathKind, ServiceDiagnostics } from "./shared/ServiceDiagnostics";
+
+type Load<T> = { value?: T; error?: string };
+type Tab = "devices" | "flows" | "rules";
+const tabs: { id: Tab; title: string }[] = [
+  { id: "devices", title: "设备与服务" },
+  { id: "flows", title: "实际连接" },
+  { id: "rules", title: "规则诊断" },
+];
+
+function useRequest<T>(load: () => Promise<T>, dependencies: React.DependencyList): Load<T> {
+  const [state, setState] = useState<Load<T>>({});
+  useEffect(() => {
+    let active = true;
+    setState({});
+    load().then(
+      (value) => { if (active) setState({ value }); },
+      (error: unknown) => { if (active) setState({ error: errorText(error) }); },
+    );
+    return () => { active = false; };
+  }, dependencies);
+  return state;
+}
+
+function Response<T>({ state, children }: { state: Load<T>; children: (value: T) => ReactNode }) {
+  if (state.error) return <p className="notice" role="alert">{state.error}</p>;
+  if (state.value === undefined) return <p className="muted" role="status">正在读取…</p>;
+  return children(state.value);
+}
+
+function formatBytes(bytes: number) {
+  return `${new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 1 }).format(bytes / 1024)} KiB`;
+}
+
+export function App() {
+  const [tab, setTab] = useState<Tab>("devices");
+  const [refresh, setRefresh] = useState(0);
+  const title = tabs.find((item) => item.id === tab)!.title;
+  return (
+    <div className="workspace">
+      <aside className="sidebar">
+        <p className="brand">Nexus<span>本机管理</span></p>
+        <nav aria-label="管理导航">
+          {tabs.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              aria-current={tab === item.id ? "page" : undefined}
+              onClick={() => setTab(item.id)}
+            >
+              {item.title}
+            </button>
+          ))}
+        </nav>
+      </aside>
+      <main>
+        <header className="page-heading">
+          <h1>{title}</h1>
+          {tab !== "rules" && <button type="button" onClick={() => setRefresh((n) => n + 1)}>刷新</button>}
+        </header>
+        {tab === "devices" && <Devices refresh={refresh} />}
+        {tab === "flows" && <Flows refresh={refresh} />}
+        {tab === "rules" && <Rules />}
+      </main>
+    </div>
+  );
+}
+
+function Devices({ refresh }: { refresh: number }) {
+  const state = useRequest(() => query("devices", {}), [refresh]);
+  const [selected, setSelected] = useState<string>();
+  return (
+    <Response state={state}>
+      {({ devices, readAt }) => {
+        if (!devices.length) return <p className="notice">当前网络没有设备。请先在 Nexus 中创建或加入网络。</p>;
+        const device = devices.find((item) => item.id === selected) ?? devices.find((item) => !item.isSelf) ?? devices[0];
+        return (
+          <>
+            <p className="metadata">读取时间 {observationTime(readAt)}</p>
+            <div className="device-layout">
+              <section className="panel" aria-label="设备列表">
+                <h2>设备</h2>
+                <ul className="choices">
+                  {devices.map((item) => (
+                    <li key={item.id}>
+                      <button
+                        type="button"
+                        className="choice"
+                        aria-pressed={item.id === device.id}
+                        onClick={() => setSelected(item.id)}
+                      >
+                        <strong>{item.name}</strong>
+                        <span className={item.online ? "online" : "muted"}>
+                          {item.online ? "在线" : "离线"}{item.isSelf ? " · 本机" : ""}
+                        </span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+              <DeviceDetail key={device.id} device={device} refresh={refresh} />
+            </div>
+          </>
+        );
+      }}
+    </Response>
+  );
+}
+
+function DeviceDetail({ device, refresh }: { device: Device; refresh: number }) {
+  const paths = useRequest<{ paths: Path[] }>(
+    () => device.isSelf ? Promise.resolve({ paths: [] }) : query("paths", { device: device.id }),
+    [device.id, device.isSelf, refresh],
+  );
+  const services = useRequest(() => query("services", { device: device.id }), [device.id, refresh]);
+  const [selectedPath, setSelectedPath] = useState(0);
+  const [selectedService, setSelectedService] = useState<string>();
+  const path = paths.value?.paths[selectedPath];
+  return (
+    <div className="detail-layout">
+      <section className="panel">
+        <h2>{device.name}</h2>
+        <div className="route-strip">
+          <span>本机</span>
+          <span className="route-link">{device.isSelf ? "本机设备" : pathKind(device.kind)}</span>
+          <span>{device.name}</span>
+        </div>
+        <dl className="facts">
+          <dt>状态</dt><dd>{device.online ? "在线" : "离线"}</dd>
+          <dt>当前路径</dt><dd>{device.isSelf ? "本机" : pathKind(device.kind)}</dd>
+          <dt>节点往返时间</dt><dd>{milliseconds(device.rttMs)}</dd>
+          <dt>链路采样时间</dt><dd>{observationTime(device.observedAt)}</dd>
+        </dl>
+      </section>
+      <section className="panel">
+        <h2>链路详情</h2>
+        <Response state={paths}>
+          {({ paths: records }) => records.length
+            ? <>
+                <label className="field">
+                  候选路径
+                  <select value={selectedPath < records.length ? selectedPath : 0} onChange={(event) => setSelectedPath(Number(event.target.value))}>
+                    {records.map((record, index) =>
+                      <option key={index} value={index}>{pathKind(record.kind)} · {record.remote}</option>,
+                    )}
+                  </select>
+                </label>
+                <PathDetail path={records[selectedPath] ?? records[0]} />
+              </>
+            : <p className="muted">{device.isSelf ? "本机没有对端路径。" : "尚无活动链路样本。"}</p>}
+        </Response>
+      </section>
+      <section className="panel">
+        <h2>已发布服务</h2>
+        <Response state={services}>
+          {({ services: records }) => {
+            const service = records.find((item) => item.name === selectedService) ?? records[0];
+            return service
+              ? <>
+                  <ul className="choices service-choices">
+                    {records.map((item) => (
+                      <li key={item.name}>
+                        <button type="button" className="choice" aria-pressed={item.name === service.name} onClick={() => setSelectedService(item.name)}>
+                          <strong>{item.name}</strong><span>{item.protocol.toUpperCase()}</span>
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                  <ServiceDetail key={service.name} device={device} service={service} path={path} />
+                </>
+              : <p className="muted">这台设备没有向当前身份发布可用服务。</p>;
+          }}
+        </Response>
+      </section>
+    </div>
+  );
+}
+
+function PathDetail({ path }: { path: Path }) {
+  return (
+    <dl className="facts">
+      <dt>本地接口地址</dt><dd>{path.local}</dd>
+      <dt>对端地址或中继</dt><dd>{path.remote}</dd>
+      <dt>路径往返时间</dt><dd>{milliseconds(path.rttMs)}</dd>
+      <dt>发送与接收</dt><dd>{formatBytes(path.txBytes)} / {formatBytes(path.rxBytes)}</dd>
+      <dt>计费网络</dt><dd>{path.metered ? "是" : "否"}</dd>
+      <dt>选择原因</dt><dd>当前传输接口未提供选路原因</dd>
+      <dt>路径采样时间</dt><dd>{observationTime(path.observedAt)}</dd>
+    </dl>
+  );
+}
+
+function ServiceDetail({ device, service, path }: { device: Device; service: Service; path?: Path }) {
+  const [probe, setProbe] = useState(0);
+  const health = useRequest(
+    () => query("service_health", { device: device.id, service: service.name, probe: probe > 0 }),
+    [device.id, service.name, probe],
+  );
+  const [opening, setOpening] = useState(false);
+  const [opened, setOpened] = useState("");
+  const [failure, setFailure] = useState("");
+  const result: ServiceHealth | undefined = health.value?.health;
+  async function open() {
+    setOpening(true);
+    setFailure("");
+    setOpened("");
+    try {
+      const value = await openService(device.id, service.name);
+      setOpened([value.launched ? "已交给本机应用" : "服务地址", value.address, value.note].filter(Boolean).join(" · "));
+    } catch (error) {
+      setFailure(errorText(error));
+    } finally {
+      setOpening(false);
+    }
+  }
+  return (
+    <div className="service-detail">
+      <ServiceDiagnostics data={{
+        device: device.name,
+        service: service.name,
+        protocol: service.protocol,
+        path: {
+          kind: path?.kind ?? device.kind,
+          source: "本机 daemon",
+          observedAt: path?.observedAt ?? device.observedAt,
+          rttMs: path?.rttMs ?? device.rttMs,
+        },
+        health: result && {
+          probeType: result.probe_type ?? "未知",
+          reachable: result.reachable,
+          connectMs: result.connect_ms,
+          ttfbMs: result.ttfb_ms,
+          totalMs: result.total_ms,
+          observedAt: result.observed_at,
+          state: result.state,
+          error: result.error,
+        },
+      }} />
+      <div className="actions">
+        <button type="button" onClick={() => setProbe((n) => n + 1)} disabled={health.value === undefined && health.error === undefined}>
+          检查服务
+        </button>
+        <button className="primary" type="button" disabled={opening || !device.online} onClick={() => void open()}>
+          {opening ? "连接中…" : "打开服务"}
+        </button>
+      </div>
+      {health.error && <p className="notice" role="alert">{health.error}</p>}
+      {failure && <p className="notice" role="alert">{failure}</p>}
+      {opened && <p className="service-address" role="status">{opened}</p>}
+    </div>
+  );
+}
+
+function Flows({ refresh }: { refresh: number }) {
+  const state = useRequest(() => query("flows", {}), [refresh]);
+  const [selection, setSelection] = useState<string>();
+  const [filter, setFilter] = useState("");
+  return (
+    <section className="panel">
+      <Response state={state}>
+        {({ flows }) => {
+          const matches = flows.filter((flow) => [flow.target, flow.app_id, flow.protocol].some((item) => String(item ?? "").toLowerCase().includes(filter.trim().toLowerCase())));
+          const selected = matches.find((flow) => String(flow.flow_id) === selection) ?? matches[0];
+          return (
+            <>
+              <label className="field">按目标、应用或协议筛选<input value={filter} onChange={(event) => setFilter(event.target.value)} /></label>
+              <div className="flow-layout">
+                {matches.length > 0 ? (
+                  <ul className="choices" aria-label="连接列表">
+                    {matches.map((flow) => (
+                      <li key={String(flow.flow_id)}>
+                        <button type="button" className="choice" aria-pressed={flow.flow_id === selected.flow_id} onClick={() => setSelection(String(flow.flow_id))}>
+                          <strong>{flow.target || "目标未记录"}</strong><span>{flow.protocol} · {flow.outcome}</span>
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                ) : <p className="muted">{flows.length ? "没有匹配的连接。" : "还没有可显示的连接记录。"}</p>}
+                {selected && <FlowDetail flow={selected} />}
+              </div>
+            </>
+          );
+        }}
+      </Response>
+    </section>
+  );
+}
+
+function FlowDetail({ flow }: { flow: Flow }) {
+  return (
+    <div>
+      <h2>连接 #{flow.flow_id}</h2>
+      <dl className="facts">
+        <dt>采样时间</dt><dd>{observationTime(flow.observed_at)}</dd>
+        <dt>入口 / 协议</dt><dd>{flow.ingress} / {flow.protocol}</dd>
+        <dt>应用</dt><dd>{flow.app_id ?? "未知"}</dd>
+        <dt>命中规则</dt><dd>{flow.matched_rule_id ?? "未记录"}</dd>
+        <dt>策略版本</dt><dd>{flow.policy_version}</dd>
+        <dt>策略决策</dt><dd>{flow.decision}</dd>
+        <dt>授权出口</dt><dd>{flow.exit_device ?? flow.exit_identity ?? "未记录"}</dd>
+        <dt>实际路径</dt><dd>{pathKind(flow.path_kind)}{flow.path_id && <> · {flow.path_id}</>}</dd>
+        <dt>结果</dt><dd>{flow.outcome}{flow.error_code && <> · {flow.error_code}</>}</dd>
+        <dt>原因</dt><dd>{flow.decision_reason ?? "未记录"}</dd>
+      </dl>
+    </div>
+  );
+}
+
+function Rules() {
+  const [target, setTarget] = useState("");
+  const [state, setState] = useState<Load<unknown>>({ value: null });
+  async function preview(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setState({});
+    try {
+      setState({ value: (await query("route_preview", { target })).explanation });
+    } catch (error) {
+      setState({ error: errorText(error) });
+    }
+  }
+  return (
+    <section className="panel">
+      <h2>预测匹配结果</h2>
+      <p className="muted">预测使用当前规则。实际传输结果可在「实际连接」查看。</p>
+      <form onSubmit={(event) => void preview(event)} className="actions rule-form">
+        <label className="field">目标<input required maxLength={512} placeholder="example.org:443" value={target} onChange={(event) => setTarget(event.target.value)} /></label>
+        <button type="submit">预览</button>
+      </form>
+      <Response state={state}>
+        {(value) => value === null ? null : <pre>{JSON.stringify(value, null, 2)}</pre>}
+      </Response>
+    </section>
+  );
+}
