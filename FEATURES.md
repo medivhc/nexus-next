@@ -10,8 +10,8 @@
 
 - **[完整需求矩阵](docs/requirements-matrix.md)**：逐 R 编号关联 Issue、PR 和验收限制；本文件每条 `- 状态：` 是唯一权威实现状态，矩阵不得独立变更其定义。
 - 现有 **121 条需求：118 条已实现，R119–R121 三条待实现**；“已实现”不代表真实设备与所有 E2E 已完成。
-- **进行中的开发与验收**：[#43](https://github.com/medivhc/nexus-next/issues/43) Android 单 VPN / 真机验收；[#47](https://github.com/medivhc/nexus-next/issues/47) R107/R108 和无真机安全闭环；[#46](https://github.com/medivhc/nexus-next/pull/46) AOSP 模拟器双 App/切网测试已于 2026-11-29 合并（模拟器结果，不等于真机验收）。
-- **下一阶段开发与未验收项**：Product V1 的服务级测量、连接归因与统一 UI 见 [开发方案](docs/feature-points/Product-v1-diagnostics.md) / [#62](https://github.com/medivhc/nexus-next/issues/62)；真机与异网验收仍见 [#43](https://github.com/medivhc/nexus-next/issues/43)；已有 R107/R108 的验证边界见 [#47](https://github.com/medivhc/nexus-next/issues/47)。
+- **已有自动化基线**：[#46](https://github.com/medivhc/nexus-next/pull/46) 的 Android AOSP 模拟器双 App/切网回归已于 2026-11-29 合入；[#47](https://github.com/medivhc/nexus-next/issues/47) 跟踪出口与自适应选路安全测试；后续优先复用 sim、Linux netns、redroid、AOSP、CI runner 及可选 VPS。
+- **下一阶段开发与验收**：Product V1 的服务级测量、连接归因与统一 UI 见 [开发方案](docs/feature-points/Product-v1-diagnostics.md) / [#62](https://github.com/medivhc/nexus-next/issues/62)；本期仅将可复现的模拟器、redroid、netns、CI runner 和可选 VPS 测试作为完成门槛，不安排实体设备测试。
 - 新需求先注册 R 编号与验收行为，再关联开发 Issue、PR 和执行证据；不要仅凭 Issue 关闭或 PR 合并推断全量验收通过。
 
 ## Product V1：服务访问、诊断与产品化（规划，2026-11-30）
@@ -36,8 +36,8 @@
 - Android 与 Windows/Linux **本机管理界面**至少可完成“设备列表 → 设备详情 → 路径详情 → 已发布服务列表 → 服务状态/打开服务”，另可从连接详情看到 R120 的路由解释；所见字段与 CLI/结构化控制接口同源、含采样时间。
 - **浏览器 Web 远程门户**保留现有 WebAuthn/WASM WebNode 的远程终端、工作区、HTTP 服务（含 WebSocket/流式响应）、VNC、审批与临时分享能力；逐步复用共同的设备/服务 UI 和只读诊断数据模型，但不要求浏览器具备本机 VPN、路由和出口的全部管理权限；授权边界和观察路径须明确。
 - Android 保留系统 VPN 授权、VpnService、按应用分流和通知；CLI/daemon 在没有 UI 时继续可用；平台差异通过适配层实现，不允许界面复制一套独立规则决策逻辑。
-- 验收：在真实异网中对同一设备、路径和服务，UI 与 CLI 的可比状态一致；浏览器须标明是经 Anchor 的 WebNode 访问而非冒充原生设备直连 RTT；权限不足、离线、无样本、仅中继等情况均有明确提示；不得声称未测量的丢包、抖动、带宽为 0。
-- 此 R 编号只登记新增用户可观察行为；实际 Android 5G、Wi-Fi 切换、后台恢复和功耗验收沿用 [#43](https://github.com/medivhc/nexus-next/issues/43)，不可用模拟器测试替代。
+- 验收：通过 redroid/AOSP emulator、Linux netns、Windows/Linux CI runner 和 headless Chromium，以同一受控设备、路径及服务对照 UI 与 CLI 状态；浏览器须标明经 Anchor 的 WebNode 路径，不冒充原生设备直连 RTT；权限不足、离线、无样本、仅中继等情况均有明确提示；不得把未测量的丢包、抖动、带宽显示成 0。
+- 本期可执行范围：Android 使用 redroid 双 veth 和 AOSP 网络状态模拟检查多路径故障/恢复、VPN 后台与 Activity 生命周期；Windows/Linux 使用 CI runner 测试窗口和 daemon 分离；可选 VPS 验证公网 Relay/Exit。全部保留真实测试环境标签，未在当前环境执行的用例记 `NOT_RUN`，不可把模拟器指标当作设备功耗或蜂窝无线链路数据。
 
 ## 节点与设备
 
