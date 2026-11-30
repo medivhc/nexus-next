@@ -20,6 +20,8 @@ import json
 import os
 import platform
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import time
@@ -84,6 +86,50 @@ def wait(what, fn, within=60, every=1.0):
     raise SystemExit(f"等不到：{what}（最后一次：{last!r}）")
 
 
+# ---------------------------------------------------------------- NAT
+
+STUN_SERVERS = [("stun.l.google.com", 19302), ("stun.cloudflare.com", 3478), ("stun1.l.google.com", 19302)]
+
+
+def stun_mapped(sock, host, port):
+    """一次 STUN Binding：返回本机在对方看来的 (ip, port)，失败返回 None。"""
+    tid = os.urandom(12)
+    try:
+        sock.sendto(b"\x00\x01\x00\x00\x21\x12\xa4\x42" + tid, (host, port))
+        data, _ = sock.recvfrom(1024)
+    except OSError:
+        return None
+    i = 20
+    while i + 4 <= len(data):
+        t, n = struct.unpack(">HH", data[i:i + 4])
+        v = data[i + 4:i + 4 + n]
+        if t == 0x20 and n >= 8 and v[1] == 1:  # XOR-MAPPED-ADDRESS，IPv4
+            mport = struct.unpack(">H", v[2:4])[0] ^ 0x2112
+            ip = bytes(b ^ m for b, m in zip(v[4:8], b"\x21\x12\xa4\x42"))
+            return socket.inet_ntoa(ip), mport
+        i += 4 + n + (-n % 4)
+    return None
+
+
+def nat_probe():
+    """同一个 UDP 端口问几个 STUN 服务：映射出的端口都一样是「与目标无关的映射」，能打洞；不一样是对称 NAT。"""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(3)
+    sock.bind(("0.0.0.0", 0))
+    seen = {}
+    for host, port in STUN_SERVERS:
+        seen[f"{host}:{port}"] = stun_mapped(sock, host, port)
+    got = [m for m in seen.values() if m]
+    if not got:
+        kind = "udp_blocked"
+    elif len({m[1] for m in got}) == 1:
+        kind = "endpoint_independent" if len(got) > 1 else "unknown_single_reply"
+    else:
+        kind = "symmetric"
+    return {"local_port": sock.getsockname()[1], "mapped": {k: (f"{v[0]}:{v[1]}" if v else None) for k, v in seen.items()},
+            "mapping": kind}
+
+
 # ---------------------------------------------------------------- member
 
 def member(node, step, args):
@@ -91,7 +137,9 @@ def member(node, step, args):
         node.start(MEMBER)
     elif step == "join":
         v, dt = node.run("join")
-        out = {"code": v["code"], "short_code": v.get("short_code"), "short_code_error": v.get("short_code_error")}
+        out = {"code": v["code"], "short_code": v.get("short_code"), "short_code_error": v.get("short_code_error"),
+               "member_os": platform.platform(), "member_nat": nat_probe()}
+        log(f"member 的 NAT：{out['member_nat']}")
         with open(args.code_file, "w") as f:
             json.dump(out, f)
         log(f"加入码已写出（{dt:.1f} 秒）；短码：{'有' if out['short_code'] else '没有，' + str(out['short_code_error'])}")
@@ -127,7 +175,9 @@ def admin(node, step, args):
     if step == "start":
         node.start("admin")
         return
-    report = {"started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "admin_os": platform.platform()}
+    report = {"started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "admin_os": platform.platform(),
+              "admin_nat": nat_probe()}
+    log(f"admin 的 NAT：{report['admin_nat']}")
     t_begin = time.monotonic()
     node.run("init")
     report["init_s"] = round(time.monotonic() - t_begin, 2)
@@ -136,6 +186,8 @@ def admin(node, step, args):
     with open(args.code_file) as f:
         codes = json.load(f)
     report["short_code_given"] = bool(codes.get("short_code"))
+    report["member_os"] = codes.get("member_os")
+    report["member_nat"] = codes.get("member_nat")
     approved = False
     if codes.get("short_code"):
         t0 = time.monotonic()
