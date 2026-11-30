@@ -973,6 +973,8 @@ pub enum CtlRequest {
     /// R120: local forwarding observations. Agent credentials cannot query them.
     FlowDecisions { limit: u32 },
     FlowDecision { flow_id: u64 },
+    /// Local UI acknowledgement of the exact rules which were shown during preview.
+    RouteAppendIfUnchanged { rule: nexus_net_core::route::Rule, expected: Vec<nexus_net_core::route::Rule> },
 }
 
 /// 自适应选路里的一个目标（R108）。

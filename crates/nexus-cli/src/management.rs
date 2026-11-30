@@ -103,11 +103,12 @@ pub async fn query<C: Ctl>(ctl: &C, request: Request) -> Result<Value, Error> {
         Request::Devices => CtlRequest::List,
         Request::Paths { device } => CtlRequest::Paths { device: Some(identifier(device)?) },
         Request::Services { device } => CtlRequest::Services { node: identifier(device)? },
-        Request::ServiceHealth { device, service, probe } => {
-            let _ = (identifier(device)?, identifier(service)?, probe);
-            return Err(Error::new("diagnostics_unavailable", "本机版本尚未提供服务检查"));
-        }
-        Request::Flows => return Err(Error::new("diagnostics_unavailable", "本机版本尚未提供连接归因")),
+        Request::ServiceHealth { device, service, probe } => CtlRequest::ServiceHealth {
+            node: identifier(device)?,
+            name: identifier(service)?,
+            probe,
+        },
+        Request::Flows => CtlRequest::FlowDecisions { limit: 100 },
         Request::RoutePreview { target } => {
             if target.len() > 512 || target.is_empty() || target.chars().any(char::is_control) {
                 return Err(Error::new("invalid_input", "目标应为主机名或地址及端口"));
@@ -116,13 +117,13 @@ pub async fn query<C: Ctl>(ctl: &C, request: Request) -> Result<Value, Error> {
         }
         Request::RouteAudit => CtlRequest::RouteAudit,
         Request::Routes => CtlRequest::RouteList,
-        Request::RulePreview { rule } => return rule_preview(ctl, rule).await.map(|(_, value)| value),
+        Request::RulePreview { rule } => return rule_preview(ctl, rule).await.map(|(_, _, value)| value),
         Request::RuleApply { rule, preview } => {
-            let (rule, current) = rule_preview(ctl, rule).await?;
+            let (rule, expected, current) = rule_preview(ctl, rule).await?;
             if current["preview"] != preview || current["canApply"] != true {
                 return Err(Error::new("preview_stale", "规则预览已失效或不可应用，请重新预览"));
             }
-            CtlRequest::RouteImport { rules: vec![rule], replace: false }
+            CtlRequest::RouteAppendIfUnchanged { rule, expected }
         }
         Request::RuleRollback => CtlRequest::RouteRollback,
     };
@@ -143,7 +144,7 @@ async fn call_local<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<CtlResponse,
     }
 }
 
-async fn rule_preview<C: Ctl>(ctl: &C, draft: RuleDraft) -> Result<(Rule, Value), Error> {
+async fn rule_preview<C: Ctl>(ctl: &C, draft: RuleDraft) -> Result<(Rule, Vec<Rule>, Value), Error> {
     let rule = draft.into_rule()?;
     match &rule.outbound {
         Outbound::Exit(name) => {
@@ -179,7 +180,8 @@ async fn rule_preview<C: Ctl>(ctl: &C, draft: RuleDraft) -> Result<(Rule, Value)
         "canApply": issues.is_empty(),
         "issues": issues,
     });
-    Ok((rule, value))
+    rules.pop();
+    Ok((rule, rules, value))
 }
 
 async fn read<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<Value, Error> {
@@ -226,6 +228,18 @@ async fn read<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<Value, Error> {
                 .collect();
             Ok(json!({ "device": node, "services": services, "readAt": read_at }))
         }
+        CtlResponse::ServiceHealth(report) => Ok(json!({ "health": {
+            "probe_type": report.probe_type,
+            "reachable": report.reachable,
+            "connect_ms": report.connect_ms,
+            "ttfb_ms": report.ttfb_ms,
+            "total_ms": report.total_ms,
+            "observed_at": report.observed_at.map(|time| time.0),
+            "state": report.state,
+            "error": report.error,
+            "source": report.source,
+        }})),
+        CtlResponse::FlowDecisions(flows) => Ok(json!({ "source": "observed", "flows": flows })),
         CtlResponse::Explained(explanation) => Ok(json!({ "source": "predicted", "explanation": explanation })),
         CtlResponse::RouteAudit(audit) => Ok(json!({ "source": "predicted", "audit": audit })),
         CtlResponse::Routes(rules) => {

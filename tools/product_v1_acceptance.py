@@ -56,7 +56,7 @@ def commands(case, args):
                 fixture("android_multipath", *device, "--container", args.container),
                 fixture("android_approval_e2e", *device)]
     if case == "aosp":
-        return [fixture("android_proxy_e2e", "--serial", args.serial, "--sdk", str(args.sdk))]
+        return [fixture("android_proxy_e2e", "--serial", args.serial, "--sdk", str(args.sdk), "--management-lifecycle")]
     if case == "browser":
         return [["node", "tools/web-e2e/run.mjs", "--nexus", binary,
                  "--dist", "web/dist", "--chrome", str(args.chrome)]]
@@ -93,7 +93,7 @@ def prerequisites(case, args, planned):
         device = ["adb", "-s", args.serial, "shell", "getprop"]
         product = probe(device + ["ro.product.name"])
         is_redroid = product.stdout.strip().lower().startswith("redroid")
-        emulated = None if case == "redroid" else probe(device + ["ro.kernel.qemu"])
+        emulated = None if case == "redroid" else probe(device + ["ro.boot.qemu"])
         matches = is_redroid if case == "redroid" else (
             not is_redroid and emulated.returncode == 0 and emulated.stdout.strip() == "1"
         )

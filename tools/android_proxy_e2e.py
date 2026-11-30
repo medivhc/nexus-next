@@ -176,6 +176,44 @@ class Emulator:
                  check=False) == "ready")
         return vpn_id
 
+    def open_management(self):
+        def button():
+            dump = self.shell(f"uiautomator dump {self.remote}/management.xml >/dev/null && cat {self.remote}/management.xml",
+                              check=False)
+            try:
+                root = ET.fromstring(dump)
+            except ET.ParseError:
+                return None
+            for node in root.iter("node"):
+                if node.get("text") == "设备与服务":
+                    bounds = re.findall(r"\d+", node.get("bounds", ""))
+                    if len(bounds) == 4:
+                        x1, y1, x2, y2 = map(int, bounds)
+                        return (x1 + x2) // 2, (y1 + y2) // 2
+            return None
+
+        x, y = wait_for("VPN 首页显示设备与服务入口", button)
+        self.shell(f"input tap {x} {y}")
+        wait_for("设备与服务 Activity 已打开", lambda: "ManagementActivity" in
+                 self.shell("dumpsys activity activities | grep topResumedActivity", check=False))
+        wait_for("管理界面显示来自本机控制接口的节点", lambda: "proxy-e2e" in self.shell(
+            f"uiautomator dump {self.remote}/management.xml >/dev/null && cat {self.remote}/management.xml",
+            check=False,
+        ))
+
+    def check_management_lifecycle(self, vpn):
+        self.open_management()
+        self.shell("input keyevent KEYCODE_HOME")
+        if self.vpn_id() != vpn:
+            raise RuntimeError("管理界面退到后台后 VPN 会话发生变化")
+        self.shell(f"am start -n {NEXUS}/.MainActivity")
+        wait_for("从后台回到 Nexus 首页", lambda: "MainActivity" in
+                 self.shell("dumpsys activity activities | grep topResumedActivity", check=False))
+        self.open_management()
+        self.shell("input keyevent KEYCODE_BACK")
+        wait_for("管理界面退出后 VPN 保持原会话", lambda: self.vpn_id() == vpn and
+                 "MainActivity" in self.shell("dumpsys activity activities | grep topResumedActivity", check=False))
+
     def probe(self, package, name, port, tcp, udp, host=GUEST_HOST, dns=None):
         token = f"{self.tag}-{name}"
         self.shell(f"am force-stop {package}; am start -n {package}/{PROBE_ACTIVITY} "
@@ -196,7 +234,7 @@ class Emulator:
         return token.encode("ascii")
 
 
-def check_scenarios(device, records, socks, refusal, echo):
+def check_scenarios(device, records, socks, refusal, echo, management_lifecycle):
     device.wifi_only()
     try:
         device.probe(PROXY, "wifi-preflight", echo, "direct-tcp", "direct-udp")
@@ -204,6 +242,8 @@ def check_scenarios(device, records, socks, refusal, echo):
         raise RuntimeError("VPN 启动前的 Wi-Fi 连通性失败，请检查 10.0.2.2 和模拟器宿主机 HTTP 代理配置") from error
 
     vpn = device.start_vpn(socks)
+    if management_lifecycle:
+        device.check_management_lifecycle(vpn)
     for name, host, dns in (("wifi-v4", GUEST_HOST, None), ("wifi-v6", "2001:db8::42", None),
                             ("wifi-domain", "proxy-e2e.test", "198.18.")):
         token = device.probe(PROXY, name, echo, "socks-tcp", "socks-udp", host, dns)
@@ -260,13 +300,13 @@ def run(args, work, upstream):
             emulator.adb("install", work / (package + ".apk"), timeout=180)
         socks, refusal, echo = range(args.port_base, args.port_base + 3)
         with fixtures(socks, refusal, echo, args.local_http_port, upstream) as records:
-            check_scenarios(emulator, records, socks, refusal, echo)
+            check_scenarios(emulator, records, socks, refusal, echo, args.management_lifecycle)
     finally:
         emulator.shell(f"am force-stop {NEXUS}", check=False)
         for path, backup in backups:
             emulator.shell(f"if [ -f {backup} ]; then cp -p {backup} {path} && restorecon {path} && rm {backup}; "
                            f"else rm -f {path}; fi", check=False)
-        emulator.shell(f"rm -f {emulator.remote}/vpn.xml; rmdir {emulator.remote}", check=False)
+        emulator.shell(f"rm -f {emulator.remote}/vpn.xml {emulator.remote}/management.xml; rmdir {emulator.remote}", check=False)
         emulator.shell(f"svc data {'enable' if mobile == '1' else 'disable'}; svc wifi {'enable' if wifi else 'disable'}",
                        check=False)
         for package in (PROXY, BYPASS):
@@ -281,6 +321,7 @@ def main():
     parser.add_argument("--wifi", default="AndroidWifi", help="模拟器内用于测试的开放 Wi-Fi SSID")
     parser.add_argument("--port-base", type=int, default=19180, help="三个连续的宿主机测试端口，默认 19180–19182")
     parser.add_argument("--local-http-port", type=int, help="为 netsimd 提供只放行本地测试端口的 HTTP 转发器")
+    parser.add_argument("--management-lifecycle", action="store_true", help="验证管理界面打开、后台、退出期间 VPN 会话保持")
     args = parser.parse_args()
     if not 1024 <= args.port_base <= 65533:
         parser.error("--port-base 必须在 1024–65533 之间")

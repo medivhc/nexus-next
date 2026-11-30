@@ -6,6 +6,7 @@ on:
       - .github/workflows/product-v1.yml
       - tools/product_v1_acceptance.py
       - tools/test_product_v1_acceptance.py
+      - tools/product_v1_desktop_check.py
       - crates/nexus-cli/tests/service_health.rs
       - crates/nexus-cli/tests/flow_diagnostics.rs
       - apps/nexus-management/**
@@ -85,13 +86,28 @@ jobs:
       - name: Run double-UID network checks on the test emulator
         run: |
           accel=()
-          if test -c /dev/kvm; then sudo chmod a+rw /dev/kvm; else accel=(-accel off); fi
+          if test -c /dev/kvm; then sudo chmod a+rw /dev/kvm; fi
+          if ! "$ANDROID_HOME/emulator/emulator" -accel-check; then
+            export ANDROID_I_WANT_MY_TCG=yes
+            accel=(-accel off)
+          fi
+          adb start-server
           "$ANDROID_HOME/emulator/emulator" -avd Nexus_API34 -port 5554 \
-            -no-window -no-snapshot -no-audio -gpu swiftshader_indirect "${accel[@]}" > target/product-v1-emulator.log 2>&1 &
+            -no-window -no-snapshot -no-audio -no-boot-anim -no-metrics -gpu swiftshader \
+            -memory 2048 -cores 2 "${accel[@]}" > target/product-v1-emulator.log 2>&1 &
           emulator_pid=$!
           trap 'kill "$emulator_pid" 2>/dev/null || true' EXIT
-          timeout 240 adb -s emulator-5554 wait-for-device
-          timeout 240 bash -c 'until test "$(adb -s emulator-5554 shell getprop sys.boot_completed | tr -d "\r")" = 1; do sleep 3; done'
+          boot_deadline=$((SECONDS + 900))
+          while true; do
+            if ! kill -0 "$emulator_pid" 2>/dev/null || (( SECONDS >= boot_deadline )); then
+              adb devices -l
+              tail -80 target/product-v1-emulator.log
+              exit 1
+            fi
+            if boot=$(timeout 5 adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null) &&
+                test "${boot//$'\r'/}" = 1; then break; fi
+            sleep 3
+          done
           python3 tools/product_v1_acceptance.py --case aosp --serial emulator-5554 \
             --sdk "$ANDROID_HOME" --report target/product-v1-aosp.json
       - name: Save Android evidence
@@ -100,3 +116,56 @@ jobs:
         with:
           name: product-v1-aosp
           path: target/product-v1-aosp.json
+
+  desktop:
+    name: Product V1 desktop window (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            extension: ""
+          - os: windows-2025
+            extension: ".exe"
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            apps/nexus-management/src-tauri -> target
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/nexus-management/package-lock.json
+      - name: Install Linux desktop dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libssl-dev libxdo-dev \
+            libayatana-appindicator3-dev librsvg2-dev xvfb openbox xdotool
+      - name: Build CLI and Tauri application
+        run: |
+          cargo build --locked --release -p nexus-cli --bin nexus
+          npm --prefix apps/nexus-management ci
+          npm --prefix apps/nexus-management run tauri build -- --no-bundle
+      - name: Check management interactions in Chromium
+        if: runner.os == 'Linux'
+        run: npm --prefix apps/nexus-management test
+      - name: Exercise the desktop window and independent daemon
+        run: |
+          check=(python tools/product_v1_desktop_check.py
+            --bin "target/release/nexus${{ matrix.extension }}"
+            --app "apps/nexus-management/src-tauri/target/release/nexus-management${{ matrix.extension }}")
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            xvfb-run -a "${check[@]}"
+          else
+            "${check[@]}"
+          fi

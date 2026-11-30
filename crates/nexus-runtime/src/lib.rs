@@ -1616,6 +1616,9 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::RouteImport { rules, replace } => {
                 self.route_import(rules, replace).map(|(total, audit)| CtlResponse::RouteImported { total, audit })
             }
+            CtlRequest::RouteAppendIfUnchanged { rule, expected } => {
+                self.route_append_if_unchanged(rule, expected).map(|(total, audit)| CtlResponse::RouteImported { total, audit })
+            }
             CtlRequest::RouteRollback => self.route_rollback().map(|()| CtlResponse::Ok),
             CtlRequest::RouteAudit => Ok(CtlResponse::RouteAudit(route::audit_rules(&self.routes.borrow().rules))),
             CtlRequest::DnsRuleAdd { rule } => self.dns_rule_add(rule).map(|()| CtlResponse::Ok),
@@ -1676,6 +1679,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 | CtlRequest::ServiceHealthConfigure { .. }
                 | CtlRequest::RouteAdd { .. }
                 | CtlRequest::RouteRm { .. }
+                | CtlRequest::RouteAppendIfUnchanged { .. }
                 | CtlRequest::ExitSet { .. }
                 | CtlRequest::ExitTag { .. }
                 | CtlRequest::ExitPolicySet { .. }
@@ -3102,6 +3106,27 @@ impl<T: Transport, S: System> Node<T, S> {
         *self.routes.borrow_mut() = routes;
         self.bump_flow_policy_revision();
         Ok((len, audit))
+    }
+
+    fn route_append_if_unchanged(&self, rule: Rule, mut expected: Vec<Rule>) -> Result<(u32, route::RuleAudit), WireError> {
+        if self.routes.borrow().rules != expected {
+            return Err(err(ErrorCode::InvalidState, "规则已变更，请重新预览"));
+        }
+        match &rule.outbound {
+            Outbound::Exit(device) if self.resolve(device)?.node_id == self.me() => {
+                return Err(err(ErrorCode::InvalidInput, "不能把本机设为出口，请选择直连"));
+            }
+            Outbound::Policy(name) if !self.exit_policy.borrow().has_policy(name) => {
+                return Err(err(ErrorCode::InvalidInput, "所选出口策略不存在"));
+            }
+            Outbound::Direct | Outbound::Reject | Outbound::Exit(_) | Outbound::Policy(_) => {}
+            _ => return Err(err(ErrorCode::InvalidInput, "管理界面不支持此类转发动作")),
+        }
+        expected.push(rule.clone());
+        if route::audit_rules(&expected).issues.iter().any(|issue| issue.rule_index == expected.len()) {
+            return Err(err(ErrorCode::InvalidInput, "新规则与现有规则冲突，请重新预览"));
+        }
+        self.route_import(vec![rule], false)
     }
 
     fn route_rollback(&self) -> Result<(), WireError> {
