@@ -70,21 +70,24 @@ fn policy_name(name: &str) -> Result<(), WireError> {
 }
 
 impl<T: Transport, S: System> Node<T, S> {
-    fn save_exit_policy(&self) -> Result<(), WireError> {
-        save(&self.system, KEY_EXIT_POLICY, &self.exit_policy.borrow().config).map_err(internal)
+    fn replace_exit_policy(&self, config: ExitPolicyConfig) -> Result<(), WireError> {
+        save(&self.system, KEY_EXIT_POLICY, &config).map_err(internal)?;
+        self.exit_policy.borrow_mut().config = config;
+        self.bump_flow_policy_revision();
+        Ok(())
     }
 
     pub(crate) fn ctl_exit_tag(&self, device: String, region: Option<String>, stable: bool, clear: bool) -> Result<CtlResponse, WireError> {
         let name = self.resolve(&device)?.name;
+        let mut config = self.exit_policy.borrow().config.clone();
         if clear {
-            self.exit_policy.borrow_mut().config.tags.remove(&name);
+            config.tags.remove(&name);
         } else {
             let region = region.as_deref().map(region_code).transpose()?;
             let tag = Tag { region, stable, source: SOURCE_MANUAL.into(), recorded_at: self.system.now() };
-            self.exit_policy.borrow_mut().config.tags.insert(name, tag);
+            config.tags.insert(name, tag);
         }
-        self.save_exit_policy()?;
-        self.bump_flow_policy_revision();
+        self.replace_exit_policy(config)?;
         Ok(self.ctl_exit_tags())
     }
 
@@ -119,9 +122,9 @@ impl<T: Transport, S: System> Node<T, S> {
             }
             constraint.fixed_exit = Some(device.name);
         }
-        self.exit_policy.borrow_mut().config.policies.insert(name, constraint);
-        self.save_exit_policy()?;
-        self.bump_flow_policy_revision();
+        let mut config = self.exit_policy.borrow().config.clone();
+        config.policies.insert(name, constraint);
+        self.replace_exit_policy(config)?;
         Ok(self.ctl_exit_policy_list())
     }
 
@@ -133,9 +136,9 @@ impl<T: Transport, S: System> Node<T, S> {
         if let Some(i) = used {
             return Err(err(ErrorCode::InvalidInput, format!("第 {} 条路由规则还在用出口策略 {name}，先删掉那条规则", i + 1)));
         }
-        self.exit_policy.borrow_mut().config.policies.remove(name);
-        self.save_exit_policy()?;
-        self.bump_flow_policy_revision();
+        let mut config = self.exit_policy.borrow().config.clone();
+        config.policies.remove(name);
+        self.replace_exit_policy(config)?;
         Ok(self.ctl_exit_policy_list())
     }
 
@@ -203,8 +206,12 @@ impl<T: Transport, S: System> Node<T, S> {
         for _ in 0..=self.roster().map_or(0, |r| r.devices.len()) {
             let decision = self.exit_policy_decide(name).map_err(|e| ProxyFail::Unreachable(e.message))?;
             let device = match decision {
-                PolicyDecision::Selected { device, .. } => device,
+                PolicyDecision::Selected { device, reason, .. } => {
+                    trace.detail(&reason);
+                    device
+                }
                 PolicyDecision::Blocked { reason, .. } | PolicyDecision::FallbackDirect { reason, .. } => {
+                    trace.detail(&reason);
                     let why = match last {
                         Some(l) => format!("出口策略 {name}：{reason}（最近一次：{l}）"),
                         None => format!("出口策略 {name}：{reason}"),
@@ -213,7 +220,7 @@ impl<T: Transport, S: System> Node<T, S> {
                     return Err(ProxyFail::Unreachable(why));
                 }
             };
-            trace.select_exit(&device, self.resolve(&device).ok().as_ref());
+            trace.select_exit(self.resolve(&device).ok().as_ref());
             match open(device.clone()).await {
                 Ok((value, path)) => {
                     self.mark_exit_ok(&device);

@@ -2199,9 +2199,10 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                             _ => "未观测",
                         };
                         let sampled = flow.path_observed_at.map_or_else(|| "未观测".to_owned(), |ms| ms.to_string());
+                        let detail = flow.decision_detail.as_deref().map(|reason| format!("，{reason}")).unwrap_or_default();
                         let fallback = flow.fallback_reason.as_deref().map(|reason| format!("，重选原因 {reason}")).unwrap_or_default();
                         format!(
-                            "{summary}  应用 {app}，出口身份 {identity}\n  决策 {}，原因 {}{fallback}\n  路径 {scope}，标识 {path_id}，路径采样时间 {sampled}（毫秒）\n  记录时间 {}（Unix 毫秒）\n",
+                            "{summary}  应用 {app}，出口身份 {identity}\n  决策 {}，原因 {}{detail}{fallback}\n  路径 {scope}，标识 {path_id}，路径采样时间 {sampled}（毫秒）\n  记录时间 {}（Unix 毫秒）\n",
                             flow.decision, flow.decision_reason, flow.observed_at,
                         )
                     } else {

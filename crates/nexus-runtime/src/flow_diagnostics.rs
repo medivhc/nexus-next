@@ -74,14 +74,18 @@ impl FlowTrace {
         self.0.path_observed_at = kind.map(|_| now);
     }
 
-    pub(crate) fn select_exit(&mut self, name: &str, device: Option<&Device>) {
-        self.0.exit_device = Some(device.map_or(name, |d| d.name.as_str()).to_owned());
+    pub(crate) fn select_exit(&mut self, device: Option<&Device>) {
+        self.0.exit_device = device.map(|d| d.name.clone());
         self.0.exit_identity = device.map(|d| d.node_id.to_string());
     }
 
     pub(crate) fn clear_exit(&mut self) {
         self.0.exit_device = None;
         self.0.exit_identity = None;
+    }
+
+    pub(crate) fn detail(&mut self, explanation: &str) {
+        self.0.decision_detail = Some(explanation.chars().take(240).collect());
     }
 
     pub(crate) fn fallback(&mut self, reason: &str) {
@@ -177,6 +181,7 @@ impl<T: Transport, S: System> Node<T, S> {
             policy_version: format!("{}:{}", self.started_at.0, self.policy_revision.get()),
             decision: kind.into(),
             decision_reason: reason.into(),
+            decision_detail: None,
             fallback_reason: None,
             exit_identity: None,
             exit_device: None,
@@ -256,6 +261,7 @@ mod tests {
             policy_version: "0:0".into(),
             decision: "reject".into(),
             decision_reason: "unattributed_application".into(),
+            decision_detail: None,
             fallback_reason: None,
             exit_identity: None,
             exit_device: None,

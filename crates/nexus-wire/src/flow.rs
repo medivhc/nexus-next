@@ -57,6 +57,8 @@ pub struct FlowDecision {
     pub policy_version: String,
     pub decision: String,
     pub decision_reason: String,
+    /// Safe routing explanation captured at the point where a policy or an adaptive path was selected.
+    pub decision_detail: Option<String>,
     pub fallback_reason: Option<String>,
     pub exit_identity: Option<String>,
     pub exit_device: Option<String>,

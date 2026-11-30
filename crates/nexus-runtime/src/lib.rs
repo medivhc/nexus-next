@@ -3469,7 +3469,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 Ok(up)
             }
             Outbound::Exit(device) => {
-                trace.select_exit(&device, self.resolve(&device).ok().as_ref());
+                trace.select_exit(self.resolve(&device).ok().as_ref());
                 let (up, path) = self.open_exit(&device, target).await?;
                 trace.overlay(self.system.now().0, path);
                 Ok(up)

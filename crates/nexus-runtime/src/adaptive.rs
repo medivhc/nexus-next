@@ -101,7 +101,7 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     /// 按样本为这次连接选路径，并更新当前选择。
-    fn choose_adaptive(&self, key: &str, candidates: &[String]) -> String {
+    fn choose_adaptive(&self, key: &str, candidates: &[String]) -> (String, String) {
         let now = self.system.now();
         let mut mon = self.paths.borrow_mut();
         if !mon.targets.contains_key(key) && mon.targets.len() >= MAX_TARGETS {
@@ -132,8 +132,8 @@ impl<T: Transport, S: System> Node<T, S> {
         if current.as_deref() != Some(chosen.as_str()) {
             t.current = Some((chosen.clone(), now));
         }
-        t.last_reason = reason;
-        chosen
+        t.last_reason = reason.clone();
+        (chosen, reason)
     }
 
     fn record_path(&self, key: &str, path: &str, started: Timestamp, ok: bool) {
@@ -168,7 +168,8 @@ impl<T: Transport, S: System> Node<T, S> {
     ) -> Result<Upstream<S::Tcp, <T::Conn as Connection>::Stream>, ProxyFail> {
         let key = target.to_string();
         let candidates = Self::path_candidates(exits);
-        let chosen = self.choose_adaptive(&key, &candidates);
+        let (chosen, reason) = self.choose_adaptive(&key, &candidates);
+        trace.detail(&reason);
         // 样本旧了的其他候选顺带探测一次（最多等 PROBE_WAIT），和真实连接同时进行。
         let now = self.system.now();
         let stale: Vec<String> = {
@@ -221,6 +222,7 @@ impl<T: Transport, S: System> Node<T, S> {
                     match self.try_path(&key, &p, target).await {
                         Ok((up, path)) => {
                             self.observe_adaptive_path(trace, path);
+                            trace.detail("原选路径失败，已通过策略允许的候选重新建立连接");
                             if let Some(t) = self.paths.borrow_mut().targets.get_mut(&key) {
                                 t.current = Some((p.clone(), self.system.now()));
                                 t.switches += 1;
@@ -238,7 +240,7 @@ impl<T: Transport, S: System> Node<T, S> {
 
     fn trace_adaptive_exit(&self, path: &str, trace: &mut crate::FlowTrace) {
         if let Some(device) = path.strip_prefix("via:") {
-            trace.select_exit(device, self.resolve(device).ok().as_ref());
+            trace.select_exit(self.resolve(device).ok().as_ref());
         } else {
             trace.clear_exit();
         }

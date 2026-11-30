@@ -47,6 +47,7 @@ scenario! {
         assert_eq!(failure["decision"], "exit_policy", "{failure}");
         assert_eq!(failure["outcome"], "blocked", "{failure}");
         assert_eq!(failure["error_code"], "exit_policy_blocked", "{failure}");
+        assert!(failure["decision_detail"].as_str().unwrap().contains("阻断"), "{failure}");
         assert!(failure["path_kind"].is_null(), "{failure}");
         let us_audit = w.cli_ok("us", &["audit"]).await;
         assert!(!us_audit["events"].as_array().unwrap().iter().any(|e| e["capability"] == "net.exit" && e["outcome"] == "allow"), "{us_audit}");

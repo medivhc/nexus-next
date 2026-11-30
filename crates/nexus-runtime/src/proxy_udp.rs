@@ -86,7 +86,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 let body = Request::ExitDatagram {
                     target: target.to_string(),
                 };
-                trace.select_exit(&device, self.resolve(&device).ok().as_ref());
+                trace.select_exit(self.resolve(&device).ok().as_ref());
                 let (stream, path) = self.open_exit_stream(&device, body).await?;
                 trace.overlay(self.system.now().0, path);
                 Ok(UdpOutbound::Nexus(stream))
