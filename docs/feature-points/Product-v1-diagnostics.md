@@ -1,0 +1,86 @@
+# Product V1：跨平台服务网络的诊断与产品化开发方案
+
+> 2026-11-30；状态：**规划 / 待实现**。需求定义和状态以 [FEATURES.md](../../FEATURES.md) 的 R119–R121 为准；本文件给出技术方案、问题边界、顺序和验收。关联 [#62](https://github.com/medivhc/nexus-next/issues/62)（产品化）、[#43](https://github.com/medivhc/nexus-next/issues/43)（Android/真机）、[#47](https://github.com/medivhc/nexus-next/issues/47)（出口与自适应选路）。**不要把文档规划当成代码已实现或设备验收通过。**
+
+## 1. 产品目标及非目标
+
+用户希望不必理解虚拟 IP 或端口映射，就能通过设备身份使用家中/办公室/云端的终端、已发布 HTTP/TCP/UDP 服务、文件、桌面及受限 Agent 能力，并且能看懂“连得上吗、现在走哪条链路、为什么、究竟是网络慢还是服务慢”。
+
+保留现有 iroh + QUIC Overlay、Nexus 身份/权限、按需服务访问、Android VpnService，以及 CLI。控制授权可以集中，设备流量优先 P2P，必要时 Relay；**不引入 EasyTier 的实现**。本阶段不把稳定虚拟 IP、完整 L3 Mesh、多跳动态路由、完整 Mihomo 协议订阅兼容当作上线阻塞项，也不重写已有的 NAT/QUIC 核心。
+
+边界：提供网络连接与已发布服务的可达性，不等于服务本身高可用；例如发布 JupyterLab 不意味着 Nexus 负责启动或修复 Jupyter 服务。VNC/RDP 仍依赖目标上的服务端。
+
+## 2. 当前能力（源码、文档已登记）与主要问题
+
+| 用户要做的事 | 当前入口/已实现基线 | 主要短板与证据状态 |
+| --- | --- | --- |
+| 加入/管理个人设备网络 | `nexus init/join/device approve/ls/status`；Android 加入码与 VPN UI | Linux/macOS GitHub **runner 异网**经公共 Relay 加入和 exec 有实测；家庭 Windows ↔ Android 5G 真机仍 `NOT_RUN` |
+| 看网络路径和延迟 | `nexus status <设备> --json`（online/path/rtt_ms），`nexus path <设备> --json`（路径、收发字节、RTT） | 是**节点/链路级 RTT**，不是 `home/web` 服务的连接耗时或 HTTP 响应；真实家庭链路直连打洞尚未证明 |
+| 使用远程服务/能力 | `publish`、`open`、`connect`、`run --use`、`ssh`、`desktop`、`drive`、`agent` | 缺面向**每个服务**的持续/按需可用性和延迟检查；Android 缺顺手的“设备 → 服务 → 打开”体验 |
+| 分流与诊断 | `route explain/paths/audit`、`flow`、`dns`、`doctor`；Android 规则/应用分流/诊断四标签 | 入口零散，尚缺一次连接的**实际流量 → 匹配规则 → 出口身份 → 真实路径 → 结果**的一致关联；不能把静态 explain 当作实测发包证据 |
+| 使用 Wi-Fi + 5G | Android 电源模式、系统网络回调、底层多路径 | redroid/veth 或 AOSP 模拟器回归不等于蜂窝真机成功；还缺切网、息屏、Doze/OEM、空闲功耗 A/B 证据 |
+| 端到端网络正确性 | R107 固定出口、R108 自适应选路已有实现与部分 netem 测试 | 出口 `region` 可手工标记，不能视为公网 IP/地域已验证；Android 全量按 App 接管的 AAAA/加密 DNS 语义仍有限；固定出口失败必须 fail-closed |
+| 跨平台统一管理 | Android Java `MainActivity` 四标签，Web 能做远程终端/文件/服务；桌面以 CLI 为主 | 现有 Android UI 全部堆在约 1,500 行 Activity，缺设备/链路/服务层级；Windows/Linux 缺可复用的常驻产品界面 |
+
+**证据基线**：[需求矩阵](../requirements-matrix.md)、[真机与异网记录](../real-network-check.md)、[Android 现状](../android.md)、[手册](../manual.md)。矩阵 118 条旧需求标为已实现，只表示需求层面的代码状态；不能替代上述缺口的验收。
+
+## 3. 诊断数据模型（新增功能，非现状）
+
+统一由核心的**结构化控制 API**输出，CLI 的 `--json` 和各平台 UI 共享语义；Android 原生层只提供系统网络、VPN、应用归属及界面。禁止 UI 解析 CLI 人类可读文本来反推业务状态。
+
+| 数据层 | 建议模型/字段 | 指标含义 / 不可混淆 |
+| --- | --- | --- |
+| 设备 `DeviceStatus` | `device_id`、`name`、`online`、`last_seen_at`、`selected_path_id` | 是否在线与上次更新，不意味着目标服务健康 |
+| 路径 `PathStatus` | `path_id`、`device_id`、`type=direct/relay`、`interface`、`metered`、`rtt_ms`、`tx_bytes/rx_bytes`、`sampled_at` | RTT 是节点间/路径往返观测；不可标成 HTTP 的 TTFB；无样本时 `unknown`，不可造 0 |
+| 服务 `ServiceHealth` | `service_id`、`protocol`、`probe_type`、`reachable`、`connect_ms`、`ttfb_ms?`、`total_ms?`、`error`、`observed_at` | `connect_ms` 代表经 Nexus 建立服务连接的耗时；HTTP `ttfb_ms` 是从请求发出到首字节的用户视角时间，包含网络+服务处理；非 HTTP 不假装有 TTFB |
+| 连接 `FlowDecision` | `flow_id`、`target`（脱敏）、`protocol`、`app_id?`、`matched_rule_id?`、`policy_version`、`exit_identity?`、`path_id?`、`decision_reason`、`outcome`、`observed_at` | 区分“策略允许的出口”（必须遵守）与“通向出口的实际路径”；`route explain` 是预测，`flow`/转发审计才可声明真实结果 |
+
+所有可展示指标带单位、样本时间、数据来源与采集状态 `observed/estimated/unknown`；只有确实测到才显示 RTT、丢包、抖动、带宽。聚合统计保留样本数量和采样窗口，不从偶然一次成功计算“100% 可用”。
+
+安全约束：默认不持久保存明文域名完整历史、请求正文、Cookie、Vault/Agent 凭据；UI/JSON 必须权限过滤与脱敏；跨设备服务探测按现有 `svc.connect` 授权。**未获授权的直连不是后备路径**：固定出口/地域约束、拒绝策略、未知 Android UID 均不得因网络故障被跳过。
+
+## 4. 下一阶段开发顺序、涉及模块与交付
+
+### P0（先做，测试与基线，不新增网络协议）
+1. 按 [real-network-check](../real-network-check.md) 在 Windows 家庭节点 + Android 蜂窝、可选 VPS 运行；捕获版本/SHA、网络环境、`status/path`、服务 HTTP/TCP/UDP 成功与失败、direct/relay、断网/切网恢复、后台异常。标签仅能是 `PASS(real-device)` / `FAIL` / `NOT_RUN`。
+2. 复用 `tools/android_e2e.py`、`android_proxy_e2e.py`、`android_multipath.py`、现有 GitHub runner 异网脚本、`tools/adaptive_netem.py`；先发现证据缺口，不从零重复写双 UID 或切网探针。
+3. 盘点 CLI / `CtlRequest` / Rust runtime / Android JNI 的可复用字段，完成字段来源和权限矩阵。只读 API 优先，不能因 UI 重构破坏 CLI、VPN 或已有自动化。
+
+### P1（R119：服务级可达性与延迟）
+- 为已发布的服务实现**按需探测**，协议感知：TCP 建连、HTTP GET/HEAD（仅明确约定的健康 URL，默认不访问可能有副作用的业务路径），UDP 只在显式配置了可验证请求/响应的协议上做检查；无合适探测则显示“未知”，不能仅靠发包猜存活。
+- 采集 `connect_ms`、HTTP `ttfb_ms` / `total_ms`、错误种类与时间；区分节点离线、Nexus 授权失败、Relay 不可达、服务端口拒绝、服务响应超时。
+- 探测限频、超时、取消、计费网络和省电约束；不主动在手机后台密集探测。建议优先人工触发 + 最近一次结果，持续采样必须显式开启与设预算。
+- CLI 和结构化接口能对同一服务给出相同结果；回归使用可控的 HTTP/TCP 测试服务、延迟注入、断连和权限拒绝。避免在文档里预设“已支持 service ping 命令”，命名待实现时确定。
+
+### P2（R120：实际连接、策略、出口与路径归因）
+- 在运行时转发决策处记录 `FlowDecision`，将策略版本、匹配规则（明确无匹配时的默认 DIRECT）、指定出口、实际 `path_id`、异常/回退原因与 `flow_id` 对齐，不依赖诊断时重新演算。
+- 以 `route explain` 和 `route paths` 作为辅助解释，**必须能对照实际目标端/出口端观测**；统一入口、Android 按 App TUN、TCP/UDP 至少覆盖基本组合；不认识 App 时如实标记或按当前安全语义拒绝。
+- 验收固定 JP 出口不可用时 TCP/UDP 没有偷跑 Direct/US；Relay/直连变化不改变策略指定的出口；采集界限和身份脱敏可审计。
+
+### P3（R121：统一 UI 的最小可用闭环）
+- 信息架构：**设备列表 → 设备详情 → 链路详情 / 服务列表 → 服务健康详情 → 打开服务**；另一路 **连接列表 → 命中规则 → 实际出口/路径 → 错误原因**。两种路径不能误认为同一概念。
+- Android 保留 `NexusVpnService`、系统授权、网络回调、前台通知、按应用出口；将目前手工 View 构建的单文件 Activity 拆为可测试的页面/状态/控制适配层。先评估统一 UI 框架（Tauri/Web 技术栈、Flutter、Rust 原生、Android 原生等），根据 Android VPN 接口代价、包体、性能、可访问性和桌面常驻需求定型，不预先锁定。
+- Windows/Linux 提供可发现的桌面入口（托盘/面板/常驻进程管理），但运行时仍可独立作为 daemon/CLI 存在；展示状态需与 CLI 同源，避免前后端两套规则逻辑。
+- 首个端到端 UI 场景：Android 5G 点击家庭电脑 → 查看节点 RTT 与 direct/relay → 进入 `home/web` 看**单独的服务连接时间/HTTP 响应时间** → 打开服务；点击单条流可追溯具体策略/实际路径，未知指标不显示成 0。
+
+### P4（独立验收与发布门禁）
+- CI：验证 DTO 契约/JSON 向后兼容、纯逻辑决策、模拟/netns 故障注入、Android redroid/AOSP UI 自动化、桌面基本启动和状态一致性；可复现记录 commit SHA/平台/原始失败原因。
+- 真机：Windows↔Android 5G/Wi-Fi/后台息屏和 VPN 启停、Direct↔Relay、丢包/恢复、耗电 A/B（详见 #43）；缺真机标 `NOT_RUN`。
+- 安全：权限撤销或审批拒绝时服务探测与真实访问均被阻断；固定出口失效时流量无直连泄露；日志无隐私敏感内容。
+
+## 5. 典型可复现验收场景（预期，不代表已通过）
+
+| 用例 | 操作 | 必须观察到的结果 |
+| --- | --- | --- |
+| A. 网络 RTT 与服务延迟区分 | `nexus path home --json` 后访问 `home/web` 的受控慢响应 HTTP 服务 | 分别出现节点/路径 RTT 与服务 `connect_ms`、`ttfb_ms`；服务侧延迟增加不被误报成“设备 RTT 上升” |
+| B. 服务进程停止 | 设备保持在线但关闭 `home/web` 监听进程 | 设备仍 online；服务健康失败且明确为连接/服务错误，不误判成全部网络中断 |
+| C. Relay 回退 | 断开直连 UDP，保留 Relay 并持续访问服务 | `path` 显示 Relay；服务成功或产生准确超时/失败状态，提供恢复耗时与观测时间 |
+| D. 策略 vs 实际连接 | 指定某域名固定 `vps` 出口，抓取出口流量；再断开 `vps` | 每条流有规则 ID、出口身份和路径；断开时 fail-closed，禁止绕过规则直连 |
+| E. Android 5G 真机 | 真实手机 Wi-Fi→5G→Wi-Fi 与息屏恢复 | 记录网络切换、耗时、路径、服务是否可用；未跑即 `NOT_RUN`，不引用模拟器通过充数 |
+| F. UI/CLI 一致性 | 对同一设备、路径、服务和目标，CLI 输出与 UI 展示对照 | 状态/指标来源一致；权限或数据不可用时显示 unavailable/unknown，不造数 |
+
+## 6. 研发拆分与 DoD
+
+建议分成独立 PR：**PR-A** 本规划及 R119–R121 需求登记（只改文档）；**PR-B** 诊断 DTO/服务探针；**PR-C** Flow/Path/Policy 关联与安全测试；**PR-D** UI 框架试验、Android 页面重构及桌面 MVP；**PR-E** 真实异网与功耗证据回填。只在有证据时更新实现状态，且每个实现 PR 应有独立验收。
+
+“完成”是指：需求行为可复现、CLI/UI 两端状态一致、日志脱敏、负向授权与出口测试通过；本次仅撰写文档，不等于实现了 P1–P4 的代码，也不声称真机已验收。
