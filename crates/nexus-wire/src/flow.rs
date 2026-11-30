@@ -23,6 +23,22 @@ pub enum FlowOutcome {
     Failed,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlowPathKind {
+    Direct,
+    Relay,
+}
+
+impl From<PathKind> for FlowPathKind {
+    fn from(kind: PathKind) -> Self {
+        match kind {
+            PathKind::Direct => Self::Direct,
+            PathKind::Relay => Self::Relay,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FlowDecision {
     /// Identification is scoped to the current daemon and retained only in memory.
@@ -44,7 +60,7 @@ pub struct FlowDecision {
     pub fallback_reason: Option<String>,
     pub exit_identity: Option<String>,
     pub exit_device: Option<String>,
-    pub path_kind: Option<PathKind>,
+    pub path_kind: Option<FlowPathKind>,
     /// Path ID in the observed transport connection, if the transport can identify it.
     pub path_id: Option<String>,
     /// `overlay` for the observed Nexus hop, `target` for a local direct connection.

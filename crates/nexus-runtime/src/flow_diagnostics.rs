@@ -6,7 +6,7 @@ use nexus_fabric::Transport;
 use nexus_net_core::route::{Decision, Matcher, Outbound};
 use nexus_net_core::{Host, Target};
 use nexus_sys::System;
-use nexus_wire::flow::{FlowDecision, FlowOutcome, FlowProtocol};
+use nexus_wire::flow::{FlowDecision, FlowOutcome, FlowPathKind, FlowProtocol};
 use std::collections::VecDeque;
 use std::hash::{BuildHasher, RandomState};
 
@@ -62,13 +62,13 @@ impl FlowObservations {
 
 impl FlowTrace {
     pub(crate) fn direct(&mut self, now: u64) {
-        self.0.path_kind = Some(PathKind::Direct);
+        self.0.path_kind = Some(FlowPathKind::Direct);
         self.0.path_scope = Some("target".into());
         self.0.path_observed_at = Some(now);
     }
 
     pub(crate) fn overlay(&mut self, now: u64, (kind, id): SelectedPath) {
-        self.0.path_kind = kind;
+        self.0.path_kind = kind.map(Into::into);
         self.0.path_id = id;
         self.0.path_scope = Some("overlay".into());
         self.0.path_observed_at = kind.map(|_| now);

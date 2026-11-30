@@ -2171,7 +2171,11 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                         |id| format!("第 {id} 条规则（{}）", flow.matched_rule_kind.as_deref().unwrap_or("匹配依据未知")),
                     );
                     let exit = flow.exit_device.as_deref().unwrap_or("无指定出口");
-                    let path = path_str(flow.path_kind).unwrap_or("未知");
+                    let path = match flow.path_kind {
+                        Some(nexus_wire::flow::FlowPathKind::Direct) => "直连",
+                        Some(nexus_wire::flow::FlowPathKind::Relay) => "中继",
+                        None => "未知",
+                    };
                     let outcome = match flow.outcome {
                         nexus_wire::flow::FlowOutcome::Established => "已建立连接",
                         nexus_wire::flow::FlowOutcome::Forwarding => "UDP 通道已打开（未观察到回包）",
