@@ -25,8 +25,8 @@
 | R69 | 在浏览器里打开网页服务 | 已实现 | — | — | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
 | R70 | 网页里浏览工作区 | 已实现 | — | — | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
 | R71 | 网页里打开已发布的网页服务 | 已实现 | — | [#28](https://github.com/medivhc/nexus-next/pull/28) | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
-| R114 | 网页服务里的 WebSocket | 已实现 | — | M13.1 | 仿真和真实后端验收场景、真实 Chromium（tools/web-e2e）；JupyterLab 实测见 PR；code-server、Home Assistant、Grafana NOT_RUN |
-| R115 | 网页服务的流式回应 | 已实现 | — | M13.1 | 同上；临时分享打开的服务仍是读完再显示 |
+| R114 | 网页服务里的 WebSocket | 已实现 | — | [#58](https://github.com/medivhc/nexus-next/pull/58) | 仿真和真实后端验收场景、真实 Chromium（tools/web-e2e）；JupyterLab 实测见 PR；code-server、Home Assistant、Grafana NOT_RUN |
+| R115 | 网页服务的流式回应 | 已实现 | — | [#58](https://github.com/medivhc/nexus-next/pull/58) | 同上；临时分享打开的服务仍是读完再显示 |
 | R72 | 网页节点发布硬件能力 | 已实现 | — | [#8](https://github.com/medivhc/nexus-next/pull/8)、[#28](https://github.com/medivhc/nexus-next/pull/28) | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
 | R73 | 临时分享 | 已实现 | — | [#10](https://github.com/medivhc/nexus-next/pull/10)、[#26](https://github.com/medivhc/nexus-next/pull/26) | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
 | R93 | 临时分享列表显示到期与失效状态 | 已实现 | — | [#34](https://github.com/medivhc/nexus-next/pull/34) | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
@@ -64,9 +64,9 @@
 | R97 | 限时放行与撤销联动 | 已实现 | [#51](https://github.com/medivhc/nexus-next/issues/51) | [#35](https://github.com/medivhc/nexus-next/pull/35)（规格）、M12.1 PR | PASS(sim)、PASS(real)；限时放行只在内存里，重启即失效 |
 | R98 | MCP 传递理由与区分拒绝原因 | 已实现 | [#51](https://github.com/medivhc/nexus-next/issues/51) | [#35](https://github.com/medivhc/nexus-next/pull/35)（规格）、M12.1 PR | 理由目前只有 `exec`/`nexus_exec` 能传；PASS(sim)、PASS(real) |
 | R99 | 审批的安全边界 | 已实现 | [#51](https://github.com/medivhc/nexus-next/issues/51) | [#35](https://github.com/medivhc/nexus-next/pull/35)（规格）、M12.1 PR | agent 调用审批接口 105 并审计；超时从不放行；PASS(sim)、PASS(real) |
-| R116 | 所有可能触发审批的操作都能带理由 | 已实现 | — | M12.4 PR | `tests/approval_reason.rs` PASS(sim)、PASS(real，本机多进程)；19.7 旧设备回退只有代码路径，未跨版本实测 |
-| R117 | 记住裁决一段时间 | 已实现 | — | M12.4 PR | `approval.rs` 单元测试；`tests/approval_reason.rs` PASS(sim)、PASS(real)；网页/Android 卡片没有「记住拒绝」 |
-| R118 | 把 Vault 秘密注入进程 | 已实现 | — | M12.4 PR | `tests/approval_reason.rs`：错误与拒绝路径 PASS(sim)、PASS(real)；启动程序的路径只在 real 后端跑 |
+| R116 | 所有可能触发审批的操作都能带理由 | 已实现 | — | [#57](https://github.com/medivhc/nexus-next/pull/57) | `tests/approval_reason.rs` PASS(sim)、PASS(real，本机多进程)；19.7 旧设备回退只有代码路径，未跨版本实测 |
+| R117 | 记住裁决一段时间 | 已实现 | — | [#57](https://github.com/medivhc/nexus-next/pull/57) | `approval.rs` 单元测试；`tests/approval_reason.rs` PASS(sim)、PASS(real)；网页/Android 卡片没有「记住拒绝」 |
+| R118 | 把 Vault 秘密注入进程 | 已实现 | — | [#57](https://github.com/medivhc/nexus-next/pull/57) | `tests/approval_reason.rs`：错误与拒绝路径 PASS(sim)、PASS(real)；启动程序的路径只在 real 后端跑 |
 | R28 | 浏览器临时加入 | 已实现 | — | — | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
 | R29 | 登记通行密钥 | 已实现 | — | — | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
 | R30 | 网页终端 | 已实现 | — | — | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
