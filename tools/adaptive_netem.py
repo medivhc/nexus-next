@@ -8,7 +8,7 @@
 target 上一个 HTTP 服务（地址 10.9.9.9，laptop 和 vps 各自经自己的链路连它）。laptop 开统一入口，
 规则 `route add --cidr 10.9.9.9/32 --adaptive --via vps`。每隔 2 秒经统一入口取一次页面，依次：
 
-1. 两边都快：一直直连（vps 只被探测）；
+1. 出口链路额外加 30 毫秒：一直直连（vps 只被探测）；
 2. 直连加 300 毫秒延迟：样本足够、驻留满 30 秒后切到 via:vps；
 3. 延迟去掉：再驻留满 30 秒后切回 direct；整个过程切换之间至少隔 30 秒。
 
@@ -32,6 +32,7 @@ DIRECT_PEER = "10.0.1.1"
 VPS_PEER = "10.0.2.1"
 PEER_PATHS = {DIRECT_PEER: "direct", VPS_PEER: "via:vps"}
 DELAY_MS = 300
+VPS_DELAY_MS = 30
 
 
 def sh(*args, check=True):
@@ -160,6 +161,8 @@ def main():
     with ExitStack() as cleanup:
         tmp = cleanup.enter_context(tempfile.TemporaryDirectory(prefix="nexus-netem-"))
         laptop, exit_node, target = setup(cleanup)
+        # 保证撤销直连延迟后确有可测的优势，切换结果不依赖宿主的调度噪声。
+        ns(exit_node, "tc", "qdisc", "add", "dev", "vps-tgt", "root", "netem", "delay", f"{VPS_DELAY_MS}ms")
         site = subprocess.Popen(["ip", "netns", "exec", target, sys.executable,
                                  os.path.abspath(__file__), "--serve-peer-address"],
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

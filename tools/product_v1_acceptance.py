@@ -121,6 +121,12 @@ def safe_evidence(output):
             lines.append(value)
         elif re.fullmatch(r"── 通过：切换时刻 \[[\d., ]+\] 秒，vps 出口放行 \d+ 次，慢的时候平均 [\d.]+ 秒/次", value):
             lines.append(value)
+        elif re.fullmatch(r"\d+(?:\.\d+)?s +实际路径 (?:direct|via:vps) +原因：[^\r\n]{1,120}", value):
+            lines.append(value.partition("原因：")[0].rstrip())
+        elif value in {
+            "两边都快时应当一直直连", "直连变慢后应当切到 via:vps", "直连恢复后应当切回 direct",
+        }:
+            lines.append(value)
         elif value.startswith(("通过  ", "失败  ", "跳过  ")):
             label = value.split("：", 1)[0]
             if re.fullmatch(r"(?:通过|失败|跳过) {2}[\w ()（）/、，。· +.-]{1,90}", label):
@@ -159,6 +165,8 @@ def check_case(case, args):
     for argv in planned:
         step = run_step(argv, args.timeout)
         result["steps"].append(step)
+        for line in step["evidence"]:
+            print(f"{case}: {line}", flush=True)
         if step["exit_code"] != 0:
             result["status"] = "FAIL"
             break
