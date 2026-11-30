@@ -1,9 +1,9 @@
 //! R119: bounded, explicitly authorized checks of published services.
-use crate::{err, internal, load, save, Connection, Device, Node, NodeId, OpenError, System, Timestamp, Transport};
-use nexus_fabric::write_response;
+use crate::{err, internal, load, save, Device, Node, NodeId, OpenError, System, Timestamp, Transport};
+use nexus_fabric::{read_msg, write_msg, write_response};
 use nexus_wire::{
     AgentCredential, ErrorCode, Request, Response, ServiceHealth, ServiceHealthCheck, ServiceHealthError as Failure,
-    ServiceHealthState, ServiceProbeType, WireError,
+    ServiceHealthEvent, ServiceHealthState, ServiceProbeType, WireError,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
@@ -28,8 +28,10 @@ const MAX_HTTP_HEAD: usize = 16 * 1024;
 
 type SampleKey = (NodeId, String);
 
+#[derive(Default)]
 pub(super) struct HealthState {
     checks: RefCell<BTreeMap<String, ServiceHealthCheck>>,
+    revisions: RefCell<BTreeMap<String, [u8; 16]>>,
     samples: RefCell<VecDeque<(SampleKey, ServiceHealth)>>,
     requests: RefCell<VecDeque<(String, Timestamp)>>,
     in_flight: Cell<usize>,
@@ -39,9 +41,7 @@ impl HealthState {
     pub(super) fn load<S: System>(system: &S) -> io::Result<Self> {
         Ok(Self {
             checks: RefCell::new(load(system, CHECKS_KEY)?.unwrap_or_default()),
-            samples: RefCell::default(),
-            requests: RefCell::default(),
-            in_flight: Cell::default(),
+            ..Self::default()
         })
     }
 
@@ -57,6 +57,14 @@ impl HealthState {
         save(system, CHECKS_KEY, &next)?;
         *self.checks.borrow_mut() = next;
         Ok(())
+    }
+
+    fn revision<S: System>(&self, system: &S, name: &str) -> [u8; 16] {
+        *self.revisions.borrow_mut().entry(name.to_string()).or_insert_with(|| {
+            let mut revision = [0; 16];
+            system.random(&mut revision);
+            revision
+        })
     }
 
     fn acquire(&self, service: &str, now: Timestamp, metered: bool) -> Option<ProbeSlot<'_>> {
@@ -91,11 +99,14 @@ impl HealthState {
         let Some((_, old)) = samples.iter().find(|((id, name), _)| *id == node && *name == report.service) else {
             return report;
         };
-        if old.protocol != report.protocol || old.probe_type != report.probe_type {
+        if old.revision != report.revision || old.protocol != report.protocol || old.probe_type != report.probe_type {
             return report;
         }
         if old.observed_at.is_some_and(|at| now.millis_since(at) < SAMPLE_TTL_MS) {
             return old.clone();
+        }
+        if report.state == ServiceHealthState::Observed {
+            return report;
         }
         report.state = ServiceHealthState::Stale;
         report.observed_at = old.observed_at;
@@ -104,6 +115,7 @@ impl HealthState {
     }
 
     fn forget(&self, node: NodeId, name: &str) {
+        self.revisions.borrow_mut().remove(name);
         self.samples.borrow_mut().retain(|((id, service), _)| *id != node || service != name);
     }
 }
@@ -131,7 +143,7 @@ fn unknown(device: &str, service: &str, source: &str) -> ServiceHealth {
     ServiceHealth {
         device: device.to_string(), service: service.to_string(), source: source.to_string(),
         protocol: None, probe_type: None, reachable: None, connect_ms: None, ttfb_ms: None,
-        total_ms: None, http_status: None, observed_at: None, state: ServiceHealthState::Unknown, error: None,
+        total_ms: None, http_status: None, observed_at: None, state: ServiceHealthState::Unknown, error: None, revision: None,
     }
 }
 
@@ -153,8 +165,8 @@ fn elapsed_ms(start: Instant) -> u64 {
     start.elapsed().as_millis() as u64
 }
 
-async fn http_head<St: AsyncRead + AsyncWrite + Unpin>(
-    stream: &mut St, host: &str, path: &str,
+async fn http_head<St: AsyncRead + AsyncWrite + Unpin, W: AsyncWrite + Unpin>(
+    stream: &mut St, host: &str, path: &str, mut notify: Option<&mut W>,
 ) -> Result<(u16, u64, u64), Failure> {
     let start = Instant::now();
     timeout(RESPONSE_TIMEOUT, async {
@@ -170,10 +182,16 @@ async fn http_head<St: AsyncRead + AsyncWrite + Unpin>(
             if count == 0 {
                 break;
             }
-            let ttfb = *ttfb.get_or_insert_with(|| elapsed_ms(start));
+            if ttfb.is_none() {
+                ttfb = Some(elapsed_ms(start));
+                if let Some(out) = notify.take() {
+                    write_msg(out, &ServiceHealthEvent::FirstByte).await.map_err(|_| Failure::InvalidResponse)?;
+                }
+            }
+
             head.extend_from_slice(&buf[..count]);
             if let Some(end) = head.windows(4).position(|w| w == b"\r\n\r\n") {
-                let status_line = head[..end].split(|b| *b == b'\n').next().unwrap_or_default();
+                let status_line = head[..end].split(|b| *b == b'\r').next().unwrap_or_default();
                 let mut parts = status_line.split(|b| *b == b' ');
                 let version = parts.next().unwrap_or_default();
                 let code = parts.next().unwrap_or_default();
@@ -182,12 +200,41 @@ async fn http_head<St: AsyncRead + AsyncWrite + Unpin>(
                 }
                 let status = std::str::from_utf8(code).ok().and_then(|s| s.parse::<u16>().ok());
                 if let Some(status) = status.filter(|c| (200..=599).contains(c)) {
-                    return Ok((status, ttfb, elapsed_ms(start)));
+                    return Ok((status, ttfb.expect("读取到了 HTTP 响应头"), elapsed_ms(start)));
                 }
                 break;
             }
         }
         Err(Failure::InvalidResponse)
+    })
+    .await
+    .map_err(|_| Failure::ResponseTimeout)?
+}
+
+fn health_host(report: &ServiceHealth) -> String {
+    format!("{}.{}.internal", report.service, report.device)
+}
+
+async fn measure_remote_http<St: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut St,
+) -> Result<(u16, u64, u64), Failure> {
+    let start = Instant::now();
+    timeout(RESPONSE_TIMEOUT + CONNECT_TIMEOUT, async {
+        stream.write_all(&[1]).await.map_err(|_| Failure::InvalidResponse)?;
+        stream.flush().await.map_err(|_| Failure::InvalidResponse)?;
+        match read_msg::<_, ServiceHealthEvent>(stream).await.map_err(|_| Failure::InvalidResponse)? {
+            ServiceHealthEvent::Finished(result) => {
+                // A successfully parsed response necessarily produced a first-byte event.
+                Err(result.err().unwrap_or(Failure::InvalidResponse))
+            }
+            ServiceHealthEvent::FirstByte => {
+                let ttfb = elapsed_ms(start);
+                match read_msg::<_, ServiceHealthEvent>(stream).await.map_err(|_| Failure::InvalidResponse)? {
+                    ServiceHealthEvent::Finished(result) => result.map(|status| (status, ttfb, elapsed_ms(start))),
+                    ServiceHealthEvent::FirstByte => Err(Failure::InvalidResponse),
+                }
+            }
+        }
     })
     .await
     .map_err(|_| Failure::ResponseTimeout)?
@@ -224,6 +271,7 @@ impl<T: Transport, S: System> Node<T, S> {
         };
         let mut report = unknown(&device, name, &device);
         report.protocol = Some(published.proto.clone());
+        report.revision = Some(self.service_health.revision(&self.system, name));
         report.probe_type = probe_type;
         if probe_type.is_none() {
             report.error = Some(Failure::CheckUnconfigured);
@@ -290,13 +338,8 @@ impl<T: Transport, S: System> Node<T, S> {
         Probe::Complete(report)
     }
 
-    async fn finish_http<St: AsyncRead + AsyncWrite + Unpin>(&self, stream: &mut St, report: &mut ServiceHealth, path: &str) {
-        if !valid_health_path(path) {
-            observed(report, self.system.now(), None, Some(Failure::InvalidResponse));
-            return;
-        }
-        let host = format!("{}.{}.internal", report.service, report.device);
-        match http_head(stream, &host, path).await {
+    fn apply_http(&self, report: &mut ServiceHealth, result: Result<(u16, u64, u64), Failure>) {
+        match result {
             Ok((status, ttfb, total)) => {
                 report.http_status = Some(status);
                 report.ttfb_ms = Some(ttfb);
@@ -306,6 +349,27 @@ impl<T: Transport, S: System> Node<T, S> {
             }
             Err(e) => observed(report, self.system.now(), None, Some(e)),
         }
+    }
+
+    async fn serve_health_http<St: AsyncRead + AsyncWrite + Unpin>(
+        &self, mut stream: St, mut conn: S::Tcp, mut report: ServiceHealth, path: &str,
+    ) {
+        // The publisher issues the registered request and forwards only timing events and the
+        // status code. The caller cannot set headers, a request body, or another destination.
+        let ready = Response::ServiceHealthStarted(report.clone());
+        if write_response(&mut stream, &ready).await.is_err() {
+            return;
+        }
+        let mut start = [0];
+        if !matches!(timeout(CONNECT_TIMEOUT, stream.read_exact(&mut start)).await, Ok(Ok(_))) || start != [1] {
+            return;
+        }
+        let host = health_host(&report);
+        let result = http_head(&mut conn, &host, path, Some(&mut stream)).await;
+        self.apply_http(&mut report, result);
+        self.service_health.record((self.me(), report.service.clone()), &report);
+        let _ = write_msg(&mut stream, &ServiceHealthEvent::Finished(result.map(|(status, _, _)| status))).await;
+        let _ = stream.shutdown().await;
     }
 
     pub(super) async fn serve_health<St: AsyncRead + AsyncWrite + Unpin>(&self, mut stream: St, peer: NodeId, name: &str) {
@@ -324,21 +388,12 @@ impl<T: Transport, S: System> Node<T, S> {
             let _ = stream.shutdown().await;
             return;
         };
-        let response = match self.prepare_probe(endpoint).await {
-            Probe::Complete(report) => Response::ServiceHealth(report),
-            Probe::Http { mut conn, mut report, path } => {
-                // A remote probe observes the full outgoing Nexus path. The publisher never labels
-                // this target-local open as a caller-side result.
-                report.connect_ms = None;
-                let response = Response::ServiceHealthStarted { report, http_path: Some(path) };
-                if write_response(&mut stream, &response).await.is_ok() {
-                    let _ = timeout(RESPONSE_TIMEOUT, tokio::io::copy_bidirectional(&mut stream, &mut conn)).await;
-                }
-                let _ = stream.shutdown().await;
-                return;
-            }
+        let report = match self.prepare_probe(endpoint).await {
+            Probe::Complete(report) => report,
+            Probe::Http { conn, report, path } => return self.serve_health_http(stream, conn, report, &path).await,
         };
-        let _ = write_response(&mut stream, &response).await;
+        self.service_health.record((self.me(), name.to_string()), &report);
+        let _ = write_response(&mut stream, &Response::ServiceHealth(report)).await;
         let _ = stream.shutdown().await;
     }
 
@@ -362,7 +417,9 @@ impl<T: Transport, S: System> Node<T, S> {
             match self.prepare_probe(endpoint).await {
                 Probe::Complete(report) => report,
                 Probe::Http { mut conn, mut report, path } => {
-                    self.finish_http(&mut conn, &mut report, &path).await;
+                    let host = health_host(&report);
+                    let result = http_head::<_, tokio::io::Sink>(&mut conn, &host, &path, None).await;
+                    self.apply_http(&mut report, result);
                     report
                 }
             }
@@ -400,7 +457,6 @@ impl<T: Transport, S: System> Node<T, S> {
             }
         };
         let connected_ms = elapsed_ms(start);
-        let _ = stream.flush().await;
         let mut report = match response {
             Response::ServiceHealth(report) if !probe => {
                 return Ok(self.service_health.latest(device.node_id, report, self.system.now()));
@@ -414,19 +470,83 @@ impl<T: Transport, S: System> Node<T, S> {
                 }
                 report
             }
-            Response::ServiceHealthStarted { mut report, http_path: Some(path) } if probe => {
+            Response::ServiceHealthStarted(mut report) if probe => {
                 report.connect_ms = Some(connected_ms);
-                self.finish_http(&mut stream, &mut report, &path).await;
+                let result = measure_remote_http(&mut stream).await;
+                self.apply_http(&mut report, result);
                 report
             }
             _ => return Err(internal("对方的服务检查回应无法理解")),
         };
         let _ = timeout(RESPONSE_TIMEOUT, stream.shutdown()).await;
+        report.device = device.name.clone();
+        report.service = name.to_string();
         report.source = self.name();
         if report.observed_at.is_some() {
             report.observed_at = Some(self.system.now());
         }
         self.service_health.record((device.node_id, name.to_string()), &report);
         Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn http_probe_uses_head_and_sends_only_a_first_byte_event() {
+        let (mut client, mut service) = tokio::io::duplex(512);
+        let (mut out, mut observer) = tokio::io::duplex(512);
+        let request = b"HEAD /health HTTP/1.1\r\nHost: web.home.internal\r\nConnection: close\r\n\r\n";
+        let fixture = async {
+            let mut received = vec![0; request.len()];
+            service.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, request);
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            service.write_all(b"H").await.unwrap();
+            assert_eq!(read_msg::<_, ServiceHealthEvent>(&mut observer).await.unwrap(), ServiceHealthEvent::FirstByte);
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            service.write_all(b"TTP/1.1 204\r\nSet-Cookie: private\r\n\r\nsecret").await.unwrap();
+        };
+        let (result, ()) = tokio::join!(http_head(&mut client, "web.home.internal", "/health", Some(&mut out)), fixture);
+        let (status, ttfb, total) = result.unwrap();
+        assert_eq!(status, 204);
+        assert!(ttfb >= 40 && total >= ttfb + 40, "{ttfb} {total}");
+        // No header or response body is forwarded by the health RPC.
+        drop(out);
+        let mut remainder = Vec::new();
+        observer.read_to_end(&mut remainder).await.unwrap();
+        assert!(remainder.is_empty());
+    }
+
+    #[test]
+    fn expired_sample_does_not_return_old_timings() {
+        let health = HealthState::default();
+        let node = NodeId([5; 32]);
+        let fresh = unknown("home", "web", "home");
+        let mut old = fresh.clone();
+        old.connect_ms = Some(15);
+        observed(&mut old, Timestamp(10), Some(true), None);
+        health.record((node, "web".into()), &old);
+        assert_eq!(health.latest(node, fresh.clone(), Timestamp(11)), old);
+        let stale = health.latest(node, fresh, Timestamp(SAMPLE_TTL_MS + 10));
+        assert_eq!(stale.state, ServiceHealthState::Stale);
+        assert_eq!(stale.observed_at, Some(Timestamp(10)));
+        assert!(stale.reachable.is_none() && stale.connect_ms.is_none());
+    }
+
+    #[test]
+    fn cancelled_probe_releases_concurrency_slot_without_refunding_budget() {
+        let health = HealthState::default();
+        let now = Timestamp(10);
+        let slots: Vec<_> = (0..MAX_IN_FLIGHT).map(|i| health.acquire(&i.to_string(), now, true).unwrap()).collect();
+        assert!(health.acquire("after", now, true).is_none());
+        drop(slots);
+        assert!(health.acquire("0", now, true).is_none());
+        assert!(health.acquire("after", now, true).is_some());
+        assert!(health.acquire("another", now, true).is_some());
+        assert!(health.acquire("too-many", now, true).is_none());
+        assert!(health.acquire("after", Timestamp(now.0 + PROBE_WINDOW_MS), true).is_some());
     }
 }

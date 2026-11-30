@@ -1,4 +1,4 @@
-//! 探测发布服务自身，不把设备在线或路径 RTT当作服务健康。详见 Product V1 P1。
+//! 探测发布服务自身，不把设备在线或路径 RTT 当作服务健康。详见 Product V1 P1。
 
 use nexus_testkit::{scenario, Service, World};
 
@@ -36,8 +36,18 @@ scenario! {
         assert!(!p.to_string().contains("response body"));
         let read = w.cli_ok("laptop", &["service", "health", "home/web"]).await;
         assert_eq!(read, p);
+        let publisher = w.cli_ok("home", &["service", "health", "home/web"]).await;
+        assert_eq!(publisher["source"], "home", "{publisher}");
+        assert_eq!(publisher["reachable"], true, "{publisher}");
+        let denied = w.cli("laptop", &["--agent", cred, "service", "health", "home/web", "--json"]).await;
+        assert_eq!(denied.code, 105, "{}", denied.stderr);
         let repeat = w.cli_ok("laptop", &["service", "health", "home/web", "--probe"]).await;
         assert_eq!(repeat["error"], "rate_limited", "{repeat}");
+
+        w.cli_ok("home", &["service", "health-check", "web", "--http-path", "/ready"]).await;
+        let changed = w.cli_ok("laptop", &["service", "health", "home/web"]).await;
+        assert_eq!(changed["state"], "unknown", "{changed}");
+        assert!(changed["ttfb_ms"].is_null(), "{changed}");
 
         let dead = w.unused_port().to_string();
         w.cli_ok("home", &["publish", "closed", "--port", &dead]).await;
@@ -63,5 +73,41 @@ scenario! {
         assert_eq!(p["protocol"], "udp", "{p}");
         assert_eq!(p["error"], "check_unconfigured", "{p}");
         assert!(p["observed_at"].is_null() && p["reachable"].is_null(), "{p}");
+    },
+}
+
+scenario! {
+    name: an_opted_in_udp_service_requires_the_configured_reply,
+    covers: "R119",
+    nodes: ["laptop", "home"],
+    sim: (pending "UDP 回应的验证由真实本机套接字场景测试"),
+    real: yes,
+    run: |w: World| async move {
+        w.network("laptop", &["home"]).await;
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = socket.local_addr().unwrap().port().to_string();
+        let responder = tokio::spawn(async move {
+            let mut request = [0; 16];
+            for _ in 0..2 {
+                let (count, source) = socket.recv_from(&mut request).await.unwrap();
+                assert_eq!(&request[..count], b"ping");
+                socket.send_to(b"pong", source).await.unwrap();
+            }
+        });
+        for (service, response, expected) in [("matching", "706f6e67", true), ("mismatch", "6e6f", false)] {
+            w.cli_ok("home", &["publish", service, "--port", &port, "--proto", "udp"]).await;
+            w.cli_ok("home", &["service", "health-check", service, "--udp-request-hex", "70696e67", "--udp-response-hex", response]).await;
+            let target = format!("home/{service}");
+            let result = w.cli_ok("laptop", &["service", "health", &target, "--probe"]).await;
+            assert_eq!(result["probe_type"], "udp_exchange", "{result}");
+            assert_eq!(result["reachable"], expected, "{result}");
+            assert!(result["connect_ms"].is_null() && result["ttfb_ms"].is_null(), "{result}");
+            if expected {
+                assert!(result["total_ms"].is_number(), "{result}");
+            } else {
+                assert_eq!(result["error"], "reply_mismatch", "{result}");
+            }
+        }
+        responder.await.unwrap();
     },
 }

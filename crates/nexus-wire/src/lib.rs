@@ -11,7 +11,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 mod service_health;
-pub use service_health::{ServiceHealth, ServiceHealthCheck, ServiceHealthError, ServiceHealthState, ServiceProbeType};
+pub use service_health::{ServiceHealth, ServiceHealthCheck, ServiceHealthError, ServiceHealthEvent, ServiceHealthState, ServiceProbeType};
 
 /// 节点间协议的主版本：变了才互不兼容（连接的协议名也跟着变，见 `nexus_fabric::Proto`）。
 /// 规则见 docs/protocol.md。
@@ -752,7 +752,7 @@ pub enum Response {
     /// R119: cached state, unsupported check, or completed UDP check.
     ServiceHealth(ServiceHealth),
     /// R119: the publisher opened the TCP connection; HTTP starts at its configured path.
-    ServiceHealthStarted { report: ServiceHealth, http_path: Option<String> },
+    ServiceHealthStarted(ServiceHealth),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

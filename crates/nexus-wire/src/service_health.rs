@@ -54,4 +54,14 @@ pub struct ServiceHealth {
     pub state: ServiceHealthState,
     pub error: Option<ServiceHealthError>,
     pub source: String,
+    /// Opaque publisher revision. Rotates on reconfiguration, republish, and daemon restart.
+    pub revision: Option<[u8; 16]>,
+}
+
+/// Events after the caller starts a publisher-approved HTTP HEAD check. Neither event carries
+/// HTTP headers, cookies, or a body.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ServiceHealthEvent {
+    FirstByte,
+    Finished(Result<u16, ServiceHealthError>),
 }
