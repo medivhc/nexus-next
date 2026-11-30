@@ -68,10 +68,10 @@ impl FlowTrace {
     }
 
     pub(crate) fn overlay(&mut self, now: u64, (kind, id): SelectedPath) {
+        self.0.path_observed_at = (kind.is_some() || id.is_some()).then_some(now);
         self.0.path_kind = kind.map(Into::into);
         self.0.path_id = id;
         self.0.path_scope = Some("overlay".into());
-        self.0.path_observed_at = kind.map(|_| now);
     }
 
     pub(crate) fn select_exit(&mut self, device: Option<&Device>) {

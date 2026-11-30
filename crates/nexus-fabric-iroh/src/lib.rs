@@ -457,8 +457,14 @@ impl Connection for IrohConn {
         let Some(selected) = paths.iter().find(|p| p.is_selected()) else {
             return (None, None);
         };
-        let kind = if selected.is_relay() { PathKind::Relay } else { PathKind::Direct };
-        (Some(kind), Some(selected.id().to_string()))
+        let kind = if selected.is_relay() {
+            Some(PathKind::Relay)
+        } else if selected.is_ip() {
+            Some(PathKind::Direct)
+        } else {
+            None
+        };
+        (kind, Some(selected.id().to_string()))
     }
 
     async fn open_bi(&self) -> io::Result<Self::Stream> {

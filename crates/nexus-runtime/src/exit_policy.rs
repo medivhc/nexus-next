@@ -202,8 +202,15 @@ impl<T: Transport, S: System> Node<T, S> {
         Fut: std::future::Future<Output = Result<(R, SelectedPath), ProxyFail>>,
     {
         let mut last = None;
+        let revision = self.policy_revision.get();
         // 每台设备最多试一次：候选数有限，失败的设备在 30 秒内不会再被选中。
         for _ in 0..=self.roster().map_or(0, |r| r.devices.len()) {
+            // 重选时保证同一条流沿用同一版策略。重试和并发编辑冲突时保持阻断。
+            if self.policy_revision.get() != revision {
+                trace.blocked("policy_changed_during_retry");
+                trace.detail("出口重试前策略已更新，请重新连接以应用当前规则");
+                return Err(ProxyFail::Unreachable("出口重试前策略已更新".into()));
+            }
             let decision = self.exit_policy_decide(name).map_err(|e| ProxyFail::Unreachable(e.message))?;
             let device = match decision {
                 PolicyDecision::Selected { device, reason, .. } => {

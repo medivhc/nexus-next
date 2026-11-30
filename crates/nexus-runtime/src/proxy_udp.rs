@@ -168,7 +168,7 @@ impl<T: Transport, S: System> Node<T, S> {
         }
         let body = Request::SvcDatagram { name };
         for attempt in 0..2 {
-            match self.open_observed_stream(&device, body.clone(), None).await {
+            match self.open_stream_with_path(&device, body.clone(), None, true).await {
                 Ok((stream, path)) => {
                     trace.overlay(self.system.now().0, path);
                     return Ok(UdpOutbound::Nexus(stream));

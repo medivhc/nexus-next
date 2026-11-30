@@ -2096,30 +2096,32 @@ impl<T: Transport, S: System> Node<T, S> {
         body: Request,
         agent: Option<&AgentCredential>,
     ) -> Result<<T::Conn as Connection>::Stream, OpenError> {
-        self.open_observed_stream(to, body, agent).await.map(|(stream, _)| stream)
+        self.open_stream_with_path(to, body, agent, false).await.map(|(stream, _)| stream)
     }
 
-    async fn open_observed_stream(
+    async fn open_stream_with_path(
         &self,
         to: &Device,
         body: Request,
         agent: Option<&AgentCredential>,
+        observe: bool,
     ) -> Result<(<T::Conn as Connection>::Stream, SelectedPath), OpenError> {
         // 这次命令带着理由（M12.4）：先带理由发；对方版本较旧不认识时不带理由再发一次。
         if let Some(wrapped) = with_ctl_reason(&body, agent) {
-            match Box::pin(self.open_observed_stream_plain(to, wrapped, agent)).await {
+            match Box::pin(self.open_stream_plain(to, wrapped, agent, observe)).await {
                 Err(OpenError::Remote(e)) if e.code == ErrorCode::UnsupportedVersion => {}
                 done => return done,
             }
         }
-        self.open_observed_stream_plain(to, body, agent).await
+        self.open_stream_plain(to, body, agent, observe).await
     }
 
-    async fn open_observed_stream_plain(
+    async fn open_stream_plain(
         &self,
         to: &Device,
         body: Request,
         agent: Option<&AgentCredential>,
+        observe: bool,
     ) -> Result<(<T::Conn as Connection>::Stream, SelectedPath), OpenError> {
         let principal = self.principal_for(agent, to, &body).map_err(OpenError::Remote)?;
         let priority = body.class().priority();
@@ -2137,7 +2139,7 @@ impl<T: Transport, S: System> Node<T, S> {
         let resp: Response =
             tokio::time::timeout(reply_wait(agent), read_response(&mut stream)).await.map_err(|_| timed_out())?.map_err(OpenError::Io)?;
         match resp {
-            Response::Ok => Ok((stream, conn.selected_path())),
+            Response::Ok => Ok((stream, if observe { conn.selected_path() } else { (None, None) })),
             Response::Error(e) if e.code == ErrorCode::StaleRoster => Err(OpenError::StaleRoster),
             Response::Error(e) => Err(OpenError::Remote(e)),
             other => Err(OpenError::Remote(internal(format!("对方的回应无法理解：{other:?}")))),
@@ -3519,7 +3521,7 @@ impl<T: Transport, S: System> Node<T, S> {
             .resolve(device)
             .map_err(|e| ProxyFail::Unreachable(e.message))?;
         for attempt in 0..2 {
-            match self.open_observed_stream(&device, body.clone(), None).await {
+            match self.open_stream_with_path(&device, body.clone(), None, true).await {
                 Ok(stream) => return Ok(stream),
                 Err(OpenError::StaleRoster) if attempt == 0 => {
                     let _ = self.push_roster(device.node_id).await;
@@ -3613,7 +3615,7 @@ impl<T: Transport, S: System> Node<T, S> {
         }
         let body = Request::SvcConnect { name: name.to_string() };
         for attempt in 0..2 {
-            match self.open_observed_stream(&device, body.clone(), None).await {
+            match self.open_stream_with_path(&device, body.clone(), None, true).await {
                 Ok((stream, path)) => {
                     trace.overlay(self.system.now().0, path);
                     return Ok(Upstream::Remote(stream));
