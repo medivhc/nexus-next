@@ -477,16 +477,16 @@ impl<T: Transport, S: System> Node<T, S> {
         let mut requested = crate::with_ctl_reason(&body, agent).unwrap_or_else(|| body.clone());
         let mut pushed = false;
         let (response, mut stream) = loop {
-            match self.open_stream_reply(device, requested.clone(), agent).await {
-                Ok((Response::Error(e), _)) if e.code == ErrorCode::StaleRoster && !pushed => {
+            match self.open_stream_reply(device, requested.clone(), agent, false).await {
+                Ok((Response::Error(e), _, _)) if e.code == ErrorCode::StaleRoster && !pushed => {
                     let _ = timeout(crate::REQUEST_TIMEOUT, self.push_roster(device.node_id)).await;
                     pushed = true;
                 }
-                Ok((Response::Error(e), _)) if e.code == ErrorCode::UnsupportedVersion && requested != body => {
+                Ok((Response::Error(e), _, _)) if e.code == ErrorCode::UnsupportedVersion && requested != body => {
                     requested = body.clone();
                 }
-                Ok((Response::Error(e), _)) => return Err(e),
-                Ok(opened) => break opened,
+                Ok((Response::Error(e), _, _)) => return Err(e),
+                Ok((response, stream, _)) => break (response, stream),
                 Err(OpenError::Remote(e)) => return Err(e),
                 Err(OpenError::StaleRoster) => return Err(internal("对方的名册较旧")),
                 Err(OpenError::Io(e)) => {

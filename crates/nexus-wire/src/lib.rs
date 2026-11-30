@@ -10,6 +10,7 @@ pub use nexus_term_proto::{ClientMsg, Size};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+pub mod flow;
 mod service_health;
 pub use service_health::{ServiceHealth, ServiceHealthCheck, ServiceHealthError, ServiceHealthEvent, ServiceHealthState, ServiceProbeType};
 
@@ -969,6 +970,9 @@ pub enum CtlRequest {
     ServiceHealth { node: String, name: String, probe: bool },
     /// Install or remove the local publisher's HTTP/UDP health check.
     ServiceHealthConfigure { name: String, check: Option<ServiceHealthCheck> },
+    /// R120: local forwarding observations. Agent credentials cannot query them.
+    FlowDecisions { limit: u32 },
+    FlowDecision { flow_id: u64 },
 }
 
 /// 自适应选路里的一个目标（R108）。
@@ -1113,6 +1117,7 @@ pub enum CtlResponse {
     ExitPolicyExplained { name: String, decision: ExitDecision },
     RoutePaths(Vec<PathTargetInfo>),
     ServiceHealth(ServiceHealth),
+    FlowDecisions(Vec<flow::FlowDecision>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

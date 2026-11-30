@@ -465,6 +465,21 @@ impl Connection for IrohConn {
         Some(if selected.is_relay() { PathKind::Relay } else { PathKind::Direct })
     }
 
+    fn selected_path(&self) -> (Option<PathKind>, Option<String>) {
+        let paths = self.conn.paths();
+        let Some(selected) = paths.iter().find(|p| p.is_selected()) else {
+            return (None, None);
+        };
+        let kind = if selected.is_relay() {
+            Some(PathKind::Relay)
+        } else if selected.is_ip() {
+            Some(PathKind::Direct)
+        } else {
+            None
+        };
+        (kind, Some(selected.id().to_string()))
+    }
+
     async fn open_bi(&self) -> io::Result<Self::Stream> {
         let (send, recv) = self.conn.open_bi().await.map_err(io_err)?;
         Ok(tokio::io::join(recv, send))

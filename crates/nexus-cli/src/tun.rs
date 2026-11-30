@@ -4,6 +4,7 @@
 use nexus_net_core::fakeip::FakePool;
 use nexus_runtime::TunInbound;
 pub use nexus_runtime::TunRouting;
+use nexus_wire::flow::FlowProtocol;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
@@ -91,10 +92,14 @@ pub fn run_stack(
                 }
                 Ok(ipstack::IpStackStream::Tcp(tcp)) => {
                     let dst = tcp.peer_addr();
-                    let Some(routing) = classify_flow(&router, 6, tcp.local_addr(), dst).await
-                    else {
-                        // ipstack resets active connections when the stream is dropped.
-                        continue;
+                    let routing = match classify_flow(&router, 6, tcp.local_addr(), dst).await {
+                        Ok(routing) => routing,
+                        Err(reason) => {
+                            if entry.send(TunInbound::Denied { dst, protocol: FlowProtocol::Tcp, reason }).is_err() {
+                                return;
+                            }
+                            continue;
+                        }
                     };
                     if entry
                         .send(TunInbound::Tcp {
@@ -113,9 +118,14 @@ pub fn run_stack(
                 // 其余的 UDP：交给节点按目标转发到已发布服务或出口。
                 Ok(ipstack::IpStackStream::Udp(udp)) => {
                     let dst = udp.peer_addr();
-                    let Some(routing) = classify_flow(&router, 17, udp.local_addr(), dst).await
-                    else {
-                        continue;
+                    let routing = match classify_flow(&router, 17, udp.local_addr(), dst).await {
+                        Ok(routing) => routing,
+                        Err(reason) => {
+                            if entry.send(TunInbound::Denied { dst, protocol: FlowProtocol::Udp, reason }).is_err() {
+                                return;
+                            }
+                            continue;
+                        }
                     };
                     if entry
                         .send(TunInbound::Udp {
@@ -144,14 +154,14 @@ async fn classify_flow(
     protocol: u8,
     src: SocketAddr,
     dst: SocketAddr,
-) -> Option<TunRouting> {
+) -> Result<TunRouting, &'static str> {
     let Some(router) = router.clone() else {
-        return Some(TunRouting::FakeIp);
+        return Ok(TunRouting::FakeIp);
     };
     let transport = if protocol == 6 { "TCP" } else { "UDP" };
     if dst.port() == 853 {
         eprintln!("nexus daemon: {transport} {dst}：按应用接管时使用 VPN 的受控 DNS");
-        return None;
+        return Err("controlled_dns_required");
     }
     let routing = tokio::task::spawn_blocking(move || router(protocol, src, dst))
         .await
@@ -160,7 +170,7 @@ async fn classify_flow(
     if routing.is_none() {
         eprintln!("nexus daemon: {transport} {dst}：无法确认应用归属或共享 UID 的策略冲突");
     }
-    routing
+    routing.ok_or("unattributed_application")
 }
 
 async fn dns_reply(

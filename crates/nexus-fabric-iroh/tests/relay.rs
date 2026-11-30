@@ -14,6 +14,7 @@ async fn local_relay() -> (iroh_relay::server::Server, String) {
     (server, url)
 }
 
+// covers: R120
 #[tokio::test]
 async fn relay_only_node_reaches_a_daemon_through_a_local_relay() {
     let (_relay, url) = local_relay().await;
@@ -50,6 +51,9 @@ async fn relay_only_node_reaches_a_daemon_through_a_local_relay() {
         s.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"hello");
         assert_eq!(conn.path_kind(), Some(PathKind::Relay), "只能经中继");
+        let (observed_kind, observed_id) = conn.selected_path();
+        assert_eq!(observed_kind, Some(PathKind::Relay));
+        assert!(observed_id.is_some_and(|id| id.parse::<u32>().is_ok()), "实际经选中中继路径应当有标识");
         // 刚启动的设备也要马上经自建中继可达（FP-2.5-01）：自建中继不提供 QUIC 地址探测，
         // 不能等探测超时（3 秒）之后才连上它。
         let took = started.elapsed();
