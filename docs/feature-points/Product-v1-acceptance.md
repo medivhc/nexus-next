@@ -45,6 +45,8 @@ python3 tools/product_v1_acceptance.py --case cli-network --case netns \
 
 ## 基线证据
 
+- 本地在集成基线 `7723794` 通过结构、需求追溯、许可证和检查脚本自检。核心测试 `cargo test --locked -p nexus-net-core -p nexus-wire -p nexus-web-core` 通过 66 项，含协议兼容性断言。该运行早于 R119–R121 的实现。
+- [Product V1 验收 workflow](../../.github/workflows/product-v1.yml) 提供 Linux netns 与专用 AOSP emulator 的执行环境，发布独立 JSON 证据。原浏览器和本机 CLI 测试仍由现有 CI 执行。
 - [PR #64 的文档检查](https://github.com/medivhc/nexus-next/actions/runs/46432582460) 通过。该运行跳过了实现和平台测试。
 - [已有跨 runner 网络检查](https://github.com/medivhc/nexus-next/actions/runs/46426337524) 在 `d30c4c6` 通过，作为已有能力的历史基线。
 - `3b7f469` 的 InstaBox 历史运行证实 CLI 与 APK 构建、40 秒直连及命名空间清理。该主机内核没有 netem。redroid 完整回归在设备入网阶段失败。新功能的 P4 结论以实现后的对应报告为准。

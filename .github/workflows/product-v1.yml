@@ -1,0 +1,82 @@
+name: Product V1 acceptance
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/product-v1.yml
+      - tools/product_v1_acceptance.py
+      - tools/test_product_v1_acceptance.py
+      - crates/nexus-cli/tests/service_health.rs
+      - crates/nexus-cli/tests/flow_diagnostics.rs
+      - apps/nexus-management/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: product-v1-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  netns:
+    name: Product V1 Linux network fixtures
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build CLI and relay fixture
+        run: |
+          cargo build --locked --release -p nexus-cli --bin nexus
+          cargo build --locked --release -p nexus-fabric-iroh --example local_relay
+      - name: Check report tool and run network fixtures
+        run: |
+          python3 -m unittest discover -s tools -p test_product_v1_acceptance.py
+          python3 tools/product_v1_acceptance.py --case sanity --case netns \
+            --bin target/release/nexus --report target/product-v1-netns.json
+      - name: Save network evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: product-v1-netns
+          path: target/product-v1-netns.json
+
+  aosp:
+    name: Product V1 Android AOSP network fixtures
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - name: Prepare Android 14 SDK
+        run: |
+          sdkmanager 'platforms;android-34' 'build-tools;34.0.0' 'ndk;27.3.13750724' \
+            'emulator' 'system-images;android-34;default;x86_64'
+          printf 'no\n' | avdmanager create avd -n Nexus_API34 -k 'system-images;android-34;default;x86_64'
+      - name: Build Android x86_64 APK
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.3.13750724"
+          export ANDROID_BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
+          tools/build-android.sh x86_64
+      - name: Run double-UID network checks on the test emulator
+        run: |
+          if test -c /dev/kvm; then sudo chmod a+rw /dev/kvm; fi
+          "$ANDROID_HOME/emulator/emulator" -avd Nexus_API34 -port 5554 \
+            -no-window -no-snapshot -no-audio -gpu swiftshader_indirect > target/product-v1-emulator.log 2>&1 &
+          emulator_pid=$!
+          trap 'kill "$emulator_pid" 2>/dev/null || true' EXIT
+          timeout 240 adb -s emulator-5554 wait-for-device
+          timeout 240 bash -c 'until test "$(adb -s emulator-5554 shell getprop sys.boot_completed | tr -d "\r")" = 1; do sleep 3; done'
+          python3 tools/product_v1_acceptance.py --case aosp --serial emulator-5554 \
+            --sdk "$ANDROID_HOME" --report target/product-v1-aosp.json
+      - name: Save Android evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: product-v1-aosp
+          path: target/product-v1-aosp.json

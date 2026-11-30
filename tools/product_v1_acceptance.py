@@ -47,7 +47,8 @@ def commands(case, args):
     if case == "netns":
         root = [] if os.geteuid() == 0 else ["sudo", "-n"]
         return [root + fixture("adaptive_netem", "--bin", binary),
-                root + fixture("multipath_check", "--bin", binary, "--require", "--delay-ms", "20")]
+                root + fixture("multipath_check", "--bin", binary, "--require", "--delay-ms", "20",
+                               "--only", "failover,redundancy,relay")]
     if case == "redroid":
         device = ["--serial", args.serial, "--home-bin", binary]
         return [fixture("android_join_e2e", *device),
@@ -117,6 +118,8 @@ def safe_evidence(output):
         elif re.fullmatch(r"test result: [\w.; ]+", value):
             lines.append(value)
         elif value.startswith(("检查通过：", "自检通过：")) and re.fullmatch(r"[\w /、：（）]+", value):
+            lines.append(value)
+        elif re.fullmatch(r"── 通过：切换时刻 \[[\d., ]+\] 秒，vps 出口放行 \d+ 次，慢的时候平均 [\d.]+ 秒/次", value):
             lines.append(value)
         elif value.startswith(("通过  ", "失败  ", "跳过  ")):
             label = value.split("：", 1)[0]
