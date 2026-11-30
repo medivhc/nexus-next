@@ -131,9 +131,9 @@
 
 ## Product V1 新需求（2026-11-30）
 
-| R119 | 已发布服务的可达性与响应延迟 | 待实现 | [#62](https://github.com/medivhc/nexus-next/issues/62) | 本文档 PR（仅规格） | 需服务级 connect/HTTP TTFB 分层指标，权限、限频及失败注入；真机 NOT_RUN |
-| R120 | 单条连接的规则、出口与实际路径追溯 | 待实现 | [#62](https://github.com/medivhc/nexus-next/issues/62)、[#47](https://github.com/medivhc/nexus-next/issues/47) | 本文档 PR（仅规格） | 必须通过出口端/目标端观察验证实际路径和 fail-closed，不能用 route explain 静态结果代替 |
-| R121 | 跨平台设备到服务的统一 UI | 待实现 | [#62](https://github.com/medivhc/nexus-next/issues/62) | 本文档 PR（仅规格） | Android+Windows/Linux 本机控制台与浏览器 WebNode 远程门户共用展示层和只读 DTO；Browser Passkey/WASM/Anchor 授权与路径差异必须保留；真实异网设备 NOT_RUN |
+| R119 | 已发布服务的可达性与响应延迟 | 待实现 | [#62](https://github.com/medivhc/nexus-next/issues/62) | 本文档 PR（仅规格） | Rust sim + Linux netns 延迟/断连/授权注入；测 connect、HTTP TTFB 与路径 RTT 分离；记录 PASS(sim/netns)/FAIL |
+| R120 | 单条连接的规则、出口与实际路径追溯 | 待实现 | [#62](https://github.com/medivhc/nexus-next/issues/62)、[#47](https://github.com/medivhc/nexus-next/issues/47) | 本文档 PR（仅规格） | Linux netns/veth/netem、AOSP 双 UID、redroid 与可选 VPS 出口端抓包和审计交叉核实，出口失效保持 fail-closed，不能仅用静态 explain |
+| R121 | 跨平台设备到服务的统一 UI | 待实现 | [#62](https://github.com/medivhc/nexus-next/issues/62) | 本文档 PR（仅规格） | Tauri 2 + React PoC：redroid/AOSP 管 VPN 生命周期，Windows/Linux CI runner 管窗口/IPC，headless Chromium 管 WebNode 与 WebAuthn/WASM；可选 VPS，不要求实体设备 |
 
 ## 需求追踪规则
 
