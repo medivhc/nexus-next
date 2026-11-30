@@ -18,6 +18,9 @@ M7.1 起，同一协议主版本内的任何两个版本互相连得上（R65）
   `Approvals`、`ApprovalDecided`、`ApprovalGrantsRevoked` 回应，以及 `ApprovalDenied`（`message` 就是拒绝说明）、`ApprovalTimeout` 错误码。
   `ask` 授权写在 agent 证书的能力模式里（`ask.term.exec@home`），证书格式不变；19.6 及更早的设备把它当成匹配不上的能力，按不匹配拒绝。
   向 19.6 及更早的设备发 `ExecWithReason` 得到 `UnsupportedVersion` 时，调用方不带理由改发 `Exec`。
+  19.8（M12.4）：加了通用的带理由请求 `WithReason { reason, body }`（判定、审计都按 `body` 算，不能嵌套）、
+  列出记住的裁决的 `ApprovalRules` 请求和回应，以及裁决 `Decision::DenyFor`（拒绝并记住一段时间）。
+  向 19.7 及更早的设备发 `WithReason` 得到 `UnsupportedVersion` 时，调用方不带理由改发 `body`。
 - 软件版本（`Cargo.toml` 的 `version`，`nexus --version`）和协议版本是两回事：
   不改协议的发布不动 `WIRE_MINOR`。
 
