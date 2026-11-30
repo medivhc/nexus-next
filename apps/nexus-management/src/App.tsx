@@ -3,6 +3,7 @@ import type { FormEvent, ReactNode } from "react";
 import { errorText, openService, query } from "./api";
 import type { Device, Flow, Path, Service, ServiceHealth } from "./api";
 import { milliseconds, observationTime, pathKind, ServiceDiagnostics } from "./shared/ServiceDiagnostics";
+import { RouteEditor } from "./RouteEditor";
 
 type Load<T> = { value?: T; error?: string };
 type Tab = "devices" | "flows" | "rules";
@@ -345,16 +346,19 @@ function Rules() {
     }
   }
   return (
-    <section className="panel">
-      <h2>预测匹配结果</h2>
-      <p className="muted">预测使用当前规则。实际传输结果可在「实际连接」查看。</p>
-      <form onSubmit={(event) => void preview(event)} className="actions rule-form">
-        <label className="field">目标<input required maxLength={512} placeholder="example.org:443" value={target} onChange={(event) => setTarget(event.target.value)} /></label>
-        <button type="submit">预览</button>
-      </form>
-      <Response state={state}>
-        {(value) => value === null ? null : <pre>{JSON.stringify(value, null, 2)}</pre>}
-      </Response>
-    </section>
+    <div className="detail-layout">
+      <section className="panel">
+        <h2>预测匹配结果</h2>
+        <p className="muted">预测使用当前规则。实际传输结果可在「实际连接」查看。</p>
+        <form onSubmit={(event) => void preview(event)} className="actions rule-form">
+          <label className="field">目标<input required maxLength={512} placeholder="example.org:443" value={target} onChange={(event) => setTarget(event.target.value)} /></label>
+          <button type="submit">预览</button>
+        </form>
+        <Response state={state}>
+          {(value) => value === null ? null : <pre>{JSON.stringify(value, null, 2)}</pre>}
+        </Response>
+      </section>
+      <RouteEditor />
+    </div>
   );
 }

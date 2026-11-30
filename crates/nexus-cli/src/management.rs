@@ -1,9 +1,11 @@
 //! Owner-facing, allowlisted view of the local daemon for the native UI.
 
 use crate::{call, exit_for, path_str, Ctl, UnixCtl};
+use nexus_net_core::route::{audit_rules, Matcher, Outbound, Rule};
 use nexus_wire::{CtlRequest, CtlResponse, ServiceInfo};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -31,6 +33,55 @@ pub enum Request {
     Flows,
     RoutePreview { target: String },
     RouteAudit,
+    Routes,
+    RulePreview { rule: RuleDraft },
+    RuleApply { rule: RuleDraft, preview: String },
+    RuleRollback,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuleDraft {
+    match_kind: MatchKind,
+    value: String,
+    action: RuleAction,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum MatchKind {
+    Domain,
+    DomainExact,
+    Cidr,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum RuleAction {
+    Reject,
+    Direct,
+    Exit { destination: String },
+    Policy { destination: String },
+}
+
+impl RuleDraft {
+    fn into_rule(self) -> Result<Rule, Error> {
+        if self.value.is_empty() || self.value.len() > 512 || self.value.chars().any(char::is_control) {
+            return Err(Error::new("invalid_input", "请输入域名或网络地址段"));
+        }
+        let matcher = match self.match_kind {
+            MatchKind::Domain => Matcher::parse_domain(&self.value),
+            MatchKind::DomainExact => Matcher::parse_domain_exact(&self.value),
+            MatchKind::Cidr => Matcher::parse_cidr(&self.value),
+        }.map_err(|message| Error::new("invalid_input", message))?;
+        let outbound = match self.action {
+            RuleAction::Reject => Outbound::Reject,
+            RuleAction::Direct => Outbound::Direct,
+            RuleAction::Exit { destination } => Outbound::Exit(identifier(destination)?),
+            RuleAction::Policy { destination } => Outbound::Policy(identifier(destination)?),
+        };
+        Ok(Rule { matcher, outbound })
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -45,8 +96,8 @@ impl Error {
     }
 }
 
-/// Requests are read-only except for the explicitly user-triggered service probe.
-/// Sample times remain null if the transport does not provide one.
+/// Sample times remain null if the transport does not provide one. Rule writes
+/// use the daemon's audited import and last-known-good snapshot.
 pub async fn query<C: Ctl>(ctl: &C, request: Request) -> Result<Value, Error> {
     let request = match request {
         Request::Devices => CtlRequest::List,
@@ -64,15 +115,75 @@ pub async fn query<C: Ctl>(ctl: &C, request: Request) -> Result<Value, Error> {
             CtlRequest::RouteExplain { target }
         }
         Request::RouteAudit => CtlRequest::RouteAudit,
+        Request::Routes => CtlRequest::RouteList,
+        Request::RulePreview { rule } => return rule_preview(ctl, rule).await.map(|(_, value)| value),
+        Request::RuleApply { rule, preview } => {
+            let (rule, current) = rule_preview(ctl, rule).await?;
+            if current["preview"] != preview || current["canApply"] != true {
+                return Err(Error::new("preview_stale", "规则预览已失效或不可应用，请重新预览"));
+            }
+            CtlRequest::RouteImport { rules: vec![rule], replace: false }
+        }
+        Request::RuleRollback => CtlRequest::RouteRollback,
     };
     read(ctl, request).await
 }
 
-async fn read<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<Value, Error> {
+async fn call_local<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<CtlResponse, Error> {
     let response = tokio::time::timeout(Duration::from_secs(20), call(ctl, request))
         .await
         .map_err(|_| Error::new("timeout", "本机常驻程序没有及时回应"))?
         .map_err(|_| Error::new("daemon_unreachable", "连不上本机常驻程序，请确认 Nexus 已启动"))?;
+    match response {
+        CtlResponse::Error(err) => {
+            let (_, code) = exit_for(err.code);
+            Err(Error::new(code, err.message))
+        }
+        response => Ok(response),
+    }
+}
+
+async fn rule_preview<C: Ctl>(ctl: &C, draft: RuleDraft) -> Result<(Rule, Value), Error> {
+    let rule = draft.into_rule()?;
+    match &rule.outbound {
+        Outbound::Exit(name) => {
+            let CtlResponse::List(devices) = call_local(ctl, CtlRequest::List).await? else {
+                return Err(Error::new("unsupported_response", "本机常驻程序没有返回设备列表"));
+            };
+            if !devices.iter().any(|device| device.report.name == *name) {
+                return Err(Error::new("exit_not_found", "出口设备不在当前网络中"));
+            }
+        }
+        Outbound::Policy(name) => {
+            let CtlResponse::ExitPolicies(policies) = call_local(ctl, CtlRequest::ExitPolicyList).await? else {
+                return Err(Error::new("unsupported_response", "本机常驻程序没有返回出口策略"));
+            };
+            if !policies.iter().any(|policy| policy.name == *name) {
+                return Err(Error::new("exit_policy_not_found", "所选出口策略不存在"));
+            }
+        }
+        _ => (),
+    }
+    let CtlResponse::Routes(mut rules) = call_local(ctl, CtlRequest::RouteList).await? else {
+        return Err(Error::new("unsupported_response", "本机常驻程序没有返回规则"));
+    };
+    rules.push(rule.clone());
+    let issues: Vec<_> = audit_rules(&rules).issues.into_iter().filter(|issue| issue.rule_index == rules.len()).collect();
+    let mut hasher = DefaultHasher::new();
+    serde_json::to_vec(&rules).map_err(|_| Error::new("internal", "无法生成规则预览"))?.hash(&mut hasher);
+    let value = json!({
+        "preview": format!("{:016x}", hasher.finish()),
+        "index": rules.len(),
+        "match": rule.matcher.to_string(),
+        "outbound": rule.outbound.to_string(),
+        "canApply": issues.is_empty(),
+        "issues": issues,
+    });
+    Ok((rule, value))
+}
+
+async fn read<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<Value, Error> {
+    let response = call_local(ctl, request).await?;
     let read_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()
@@ -117,10 +228,14 @@ async fn read<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<Value, Error> {
         }
         CtlResponse::Explained(explanation) => Ok(json!({ "source": "predicted", "explanation": explanation })),
         CtlResponse::RouteAudit(audit) => Ok(json!({ "source": "predicted", "audit": audit })),
-        CtlResponse::Error(err) => {
-            let (_, code) = exit_for(err.code);
-            Err(Error::new(code, err.message))
+        CtlResponse::Routes(rules) => {
+            let rules: Vec<_> = rules.iter().enumerate()
+                .map(|(index, rule)| json!({ "index": index + 1, "match": rule.matcher.to_string(), "outbound": rule.outbound.to_string() }))
+                .collect();
+            Ok(json!({ "rules": rules }))
         }
+        CtlResponse::RouteImported { total, audit } => Ok(json!({ "total": total, "audit": audit })),
+        CtlResponse::Ok => Ok(json!({ "ok": true })),
         _ => Err(Error::new("unsupported_response", "本机常驻程序不支持这一诊断请求")),
     }
 }
@@ -213,5 +328,18 @@ mod tests {
         assert!(serde_json::from_str::<Request>(r#"{"operation":"devices","agent":"key"}"#).is_err());
         assert!(identifier("home-NAS".into()).is_ok());
         assert!(identifier("home/other".into()).is_err());
+    }
+
+    #[test]
+    fn route_drafts_have_an_explicit_action_and_destination() {
+        let draft: RuleDraft = serde_json::from_str(
+            r#"{"match_kind":"domain_exact","value":"foo.test","action":{"kind":"exit","destination":"jp"}}"#,
+        ).unwrap();
+        let rule = draft.into_rule().unwrap();
+        assert_eq!(rule.matcher.to_string(), "exact:foo.test");
+        assert_eq!(rule.outbound, Outbound::Exit("jp".into()));
+        assert!(serde_json::from_str::<RuleDraft>(
+            r#"{"match_kind":"domain","value":"foo.test","action":{"kind":"direct","destination":"elsewhere"}}"#,
+        ).is_err());
     }
 }

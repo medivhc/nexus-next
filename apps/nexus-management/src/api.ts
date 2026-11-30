@@ -62,6 +62,29 @@ export interface Flow {
   error_code: string | null;
 }
 
+export interface RouteRule {
+  index: number;
+  match: string;
+  outbound: string;
+}
+
+export interface RuleDraft {
+  match_kind: "domain" | "domain_exact" | "cidr";
+  value: string;
+  action: { kind: "reject" | "direct" } | { kind: "exit" | "policy"; destination: string };
+}
+
+export interface RuleIssue {
+  rule_index: number;
+  message: string;
+}
+
+export interface RulePreview extends RouteRule {
+  preview: string;
+  canApply: boolean;
+  issues: RuleIssue[];
+}
+
 type Commands = {
   devices: { args: {}; result: { devices: Device[]; readAt: number | null } };
   paths: { args: { device: string }; result: { paths: Path[]; readAt: number | null } };
@@ -72,7 +95,11 @@ type Commands = {
   };
   flows: { args: {}; result: { source: "observed"; flows: Flow[] } };
   route_preview: { args: { target: string }; result: { source: "predicted"; explanation: unknown } };
-  route_audit: { args: {}; result: { source: "predicted"; audit: unknown } };
+  route_audit: { args: {}; result: { source: "predicted"; audit: { issues: RuleIssue[] } } };
+  routes: { args: {}; result: { rules: RouteRule[] } };
+  rule_preview: { args: { rule: RuleDraft }; result: RulePreview };
+  rule_apply: { args: { rule: RuleDraft; preview: string }; result: { total: number } };
+  rule_rollback: { args: {}; result: { ok: true } };
 };
 
 type Message = { kind: "query" | "open"; request: object; id?: number };
