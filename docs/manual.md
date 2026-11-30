@@ -780,8 +780,10 @@ nexus web ls
 
 **网页服务**：设备后面列出它上面用 `--proto http` 发布的服务，点开在新标签页里打开（地址是 `/svc/<随机令牌>/`），
 页面里的请求都经 Nexus 到那个服务；登录的页面要一直开着。服务设置的 cookie 只记在登录页面的内存里，
-服务的页面在浏览器里存的东西在登录页面关闭时清掉。不支持 WebSocket 和流式回应（回应读完才显示），
-页面里写死 `http://localhost:<端口>/…` 的完整网址也到不了服务。需要授权 `svc.connect`（例如 `--grant 'svc.connect@home/svc/web'`）。
+服务的页面在浏览器里存的东西在登录页面关闭时清掉。服务的页面可以用 WebSocket 连回服务自己（Jupyter 的内核、
+Home Assistant、Grafana 的实时刷新这类），回应边收边显示（事件流、长轮询、大文件下载都可以，没有大小上限）；
+页面关掉时这些连接也关掉。页面里写死 `http://localhost:<端口>/…` 的普通链接到不了服务（WebSocket 和跳转除外）；
+服务页面里的 Worker 发起的 WebSocket 不经过 Nexus；临时分享打开的服务不支持 WebSocket，回应读完才显示。需要授权 `svc.connect`（例如 `--grant 'svc.connect@home/svc/web'`）。
 
 页面里看到的工作区是存储设备（`nexus drive serve on`，第 12 节）上最近同步的提交，还没提交或同步的改动看不到。
 默认权限不含读工作区，登记时要明确给出，例如：
@@ -1073,7 +1075,7 @@ nexus doctor --json
 - 完整节点和 Android 只把 UDP 转发到发布成 `--proto udp` 的服务；出口和上游代理只转发 TCP；不接管全部流量。
 - 挂载只支持 Linux；没有硬链接、扩展属性、文件锁。
 - 多路径和计费网络识别支持 Linux 和 Android；Android 上的多路径只在 redroid 里测过（两条 veth 链路），还没有在有 Wi-Fi 和 5G 的真机上测过。
-- 网页节点打开网页服务时不支持 WebSocket 和流式回应，页面里写死 `localhost:<端口>` 的完整网址到不了服务（第 11 节）。
+- 网页节点打开的网页服务里，Worker 发起的 WebSocket 不经过 Nexus，WebSocket 不压缩；页面里写死 `localhost:<端口>` 的普通链接到不了服务；临时分享打开的服务不支持 WebSocket 和流式回应（第 11 节）。
 - 网页节点的硬件能力：开了的那一项名册里的任何设备都能取用，没有再按设备细分；只能拍照、录一小段、取一次位置，没有连续的视频或音频流。
 - 临时分享只读，只能分享本机上的东西。
 - Vault 只能在管理设备上写入，写入时不在线的设备要等管理设备在线时 `nexus vault sync`。

@@ -207,7 +207,7 @@ impl Decoder {
     }
 
     /// 下一条完整的消息；还要更多字节时为 `None`。出错以后不应再用。
-    pub fn next(&mut self) -> Result<Option<Message>, WsError> {
+    pub fn next_message(&mut self) -> Result<Option<Message>, WsError> {
         loop {
             let Some((fin, opcode, start, len, mask)) = self.header()? else { return Ok(None) };
             let control = opcode >= 8;
@@ -359,7 +359,7 @@ impl TestServer {
             self.decoder.feed(data);
         }
         loop {
-            let msg = match self.decoder.next() {
+            let msg = match self.decoder.next_message() {
                 Ok(Some(m)) => m,
                 Ok(None) => return out,
                 Err(e) => {
@@ -448,20 +448,20 @@ mod tests {
             let mut d = Decoder::server();
             for b in &frame[..frame.len() - 1] {
                 d.feed(&[*b]);
-                assert_eq!(d.next().unwrap(), None, "长度 {len}");
+                assert_eq!(d.next_message().unwrap(), None, "长度 {len}");
             }
             d.feed(&frame[frame.len() - 1..]);
-            assert_eq!(d.next().unwrap(), Some(Message::Binary(data)), "长度 {len}");
+            assert_eq!(d.next_message().unwrap(), Some(Message::Binary(data)), "长度 {len}");
         }
         // 客户端解析服务端（无掩码）的帧；一次喂几条。
         let mut d = Decoder::client();
         d.feed(&encode(&Message::Text("你好".into()), None));
         d.feed(&encode(&Message::Ping(b"p".to_vec()), None));
         d.feed(&encode(&Message::Close(Some(CloseFrame { code: 4000, reason: "bye".into() })), None));
-        assert_eq!(d.next().unwrap(), Some(Message::Text("你好".into())));
-        assert_eq!(d.next().unwrap(), Some(Message::Ping(b"p".to_vec())));
-        assert_eq!(d.next().unwrap(), Some(Message::Close(Some(CloseFrame { code: 4000, reason: "bye".into() }))));
-        assert_eq!(d.next().unwrap(), None);
+        assert_eq!(d.next_message().unwrap(), Some(Message::Text("你好".into())));
+        assert_eq!(d.next_message().unwrap(), Some(Message::Ping(b"p".to_vec())));
+        assert_eq!(d.next_message().unwrap(), Some(Message::Close(Some(CloseFrame { code: 4000, reason: "bye".into() }))));
+        assert_eq!(d.next_message().unwrap(), None);
     }
 
     #[test]
@@ -473,8 +473,8 @@ mod tests {
         let hao = "好".as_bytes();
         d.feed(&encode_frame(false, OP_CONT, &hao[..1], None));
         d.feed(&encode_frame(true, OP_CONT, &hao[1..], None));
-        assert_eq!(d.next().unwrap(), Some(Message::Ping(b"x".to_vec())));
-        assert_eq!(d.next().unwrap(), Some(Message::Text("你好".into())));
+        assert_eq!(d.next_message().unwrap(), Some(Message::Ping(b"x".to_vec())));
+        assert_eq!(d.next_message().unwrap(), Some(Message::Text("你好".into())));
     }
 
     #[test]
@@ -482,7 +482,7 @@ mod tests {
         let bad = |bytes: Vec<u8>, masked_side: bool| {
             let mut d = if masked_side { Decoder::server() } else { Decoder::client() };
             d.feed(&bytes);
-            d.next().unwrap_err()
+            d.next_message().unwrap_err()
         };
         // 掩码方向不对
         assert_eq!(bad(encode(&Message::Text("a".into()), None), true).close_code(), CLOSE_PROTOCOL);
@@ -507,7 +507,7 @@ mod tests {
         let mut d = Decoder::client().with_max(4);
         d.feed(&encode_frame(false, OP_BINARY, b"abc", None));
         d.feed(&encode_frame(true, OP_CONT, b"de", None));
-        assert_eq!(d.next().unwrap_err(), WsError::TooBig);
+        assert_eq!(d.next_message().unwrap_err(), WsError::TooBig);
     }
 
     #[test]
@@ -516,7 +516,7 @@ mod tests {
         let frame = encode(&Message::Close(Some(CloseFrame { code: 1000, reason: long })), None);
         let mut d = Decoder::client();
         d.feed(&frame);
-        let Some(Message::Close(Some(c))) = d.next().unwrap() else { panic!("应当是关闭帧") };
+        let Some(Message::Close(Some(c))) = d.next_message().unwrap() else { panic!("应当是关闭帧") };
         assert!(c.reason.len() <= 123 && c.reason.chars().all(|ch| ch == '关'), "{}", c.reason);
     }
 
@@ -537,17 +537,17 @@ mod tests {
         let end = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
         let mut d = Decoder::client();
         d.feed(&out[end..]);
-        assert_eq!(d.next().unwrap(), Some(Message::Text("hello /chat?room=1 cookie=visited=yes origin=-".into())));
+        assert_eq!(d.next_message().unwrap(), Some(Message::Text("hello /chat?room=1 cookie=visited=yes origin=-".into())));
 
         let big = vec![9u8; 100 * 1024];
         d.feed(&s.feed(&client_frames(&[Message::Text("hi".into()), Message::Binary(big.clone()), Message::Text("ping-me".into())])));
-        assert_eq!(d.next().unwrap(), Some(Message::Text("hi".into())));
-        assert_eq!(d.next().unwrap(), Some(Message::Binary(big)));
-        assert_eq!(d.next().unwrap(), Some(Message::Ping(b"probe".to_vec())));
+        assert_eq!(d.next_message().unwrap(), Some(Message::Text("hi".into())));
+        assert_eq!(d.next_message().unwrap(), Some(Message::Binary(big)));
+        assert_eq!(d.next_message().unwrap(), Some(Message::Ping(b"probe".to_vec())));
         d.feed(&s.feed(&client_frames(&[Message::Pong(b"probe".to_vec())])));
-        assert_eq!(d.next().unwrap(), Some(Message::Text("pong ok".into())));
+        assert_eq!(d.next_message().unwrap(), Some(Message::Text("pong ok".into())));
         d.feed(&s.feed(&client_frames(&[Message::Text("close-me".into())])));
-        assert_eq!(d.next().unwrap(), Some(Message::Close(Some(CloseFrame { code: 4000, reason: "bye".into() }))));
+        assert_eq!(d.next_message().unwrap(), Some(Message::Close(Some(CloseFrame { code: 4000, reason: "bye".into() }))));
         assert!(s.finished);
 
         // 不是 WebSocket 握手：400。

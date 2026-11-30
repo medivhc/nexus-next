@@ -122,7 +122,7 @@ impl<C: Connection> WebSocketConn<C> {
         let mut buf = vec![0u8; 64 * 1024];
         loop {
             loop {
-                match self.decoder.next() {
+                match self.decoder.next_message() {
                     Ok(None) => break,
                     Ok(Some(Message::Text(t))) => ui.message(WsMessage::Text(t)),
                     Ok(Some(Message::Binary(b))) => ui.message(WsMessage::Binary(b)),
@@ -171,7 +171,7 @@ impl<C: Connection> WebSocketConn<C> {
         let mut buf = vec![0u8; 64 * 1024];
         let wait = async {
             loop {
-                match self.decoder.next() {
+                match self.decoder.next_message() {
                     Ok(Some(Message::Close(c))) => return Some(c),
                     Ok(Some(_)) => continue,
                     Ok(None) => {}

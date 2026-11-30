@@ -83,6 +83,12 @@ M7.1 要先定下兼容规则：请求和回应带能力列表或可忽略的扩
 | M12.2 ✅ | 网页节点上的审批卡片和倒计时，通行密钥按 `approval.*` 授权审批（R96，`docs/feature-points/M12.2.md`，`crates/nexus-cli/tests/web_approval.rs`） |
 | M12.3 ✅ | Android 上的通知和一键放行、拒绝（R96，`docs/feature-points/M12.3.md`，`tools/android_approval_e2e.py` 在 redroid 上通过） |
 
+## 网页服务补齐（M13.1）
+
+| 编号 | 交付 |
+| --- | --- |
+| M13.1 ✅ | 网页里打开的服务支持 WebSocket（R114）和流式回应（R115），Jupyter 一类的服务能在浏览器里用；协议不变（`docs/feature-points/M13.1.md`，`crates/nexus-cli/tests/web_live.rs`，`tools/web-e2e`） |
+
 ## 网络运行时：日常替代、省电与调试（N0–N6）
 
 设计见 `docs/design/network-runtime-n0-n2.md`，功能点见 `docs/feature-points/N1.md`、`N2.md`，测试用例见 `docs/test-cases/network-runtime-n0-n2-test-cases.md`。
