@@ -230,3 +230,47 @@ impl<T: Transport, S: System> Node<T, S> {
         self.finish_flow(trace, Some(FlowOutcome::RespondedLocally));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn observations_keep_a_fixed_window_and_reuse_redacted_destination() {
+        let mut sink = FlowObservations::default();
+        let target = Target::parse("sensitive.example:443").unwrap();
+        let related = Target::parse("SENSITIVE.Example.:443").unwrap();
+        let redacted = sink.target(&target);
+        assert_eq!(sink.target(&related), redacted);
+        assert!(redacted.starts_with("host#") && redacted.ends_with(":443"));
+        assert!(!redacted.contains("sensitive"));
+        let event = FlowDecision {
+            flow_id: 0,
+            observed_at: 0,
+            ingress: "tun".into(),
+            target: redacted,
+            protocol: FlowProtocol::Udp,
+            app_id: None,
+            matched_rule_id: None,
+            matched_rule_kind: None,
+            policy_version: "0:0".into(),
+            decision: "reject".into(),
+            decision_reason: "unattributed_application".into(),
+            fallback_reason: None,
+            exit_identity: None,
+            exit_device: None,
+            path_kind: None,
+            path_id: None,
+            path_scope: None,
+            path_observed_at: None,
+            outcome: FlowOutcome::Blocked,
+            error_code: Some("unattributed_application".into()),
+        };
+        for _ in 0..=MAX_OBSERVATIONS {
+            sink.record(event.clone());
+        }
+        assert!(sink.get(1).is_none());
+        assert_eq!(sink.recent(0).len(), MAX_OBSERVATIONS);
+        assert_eq!(sink.recent(1)[0].flow_id, MAX_OBSERVATIONS as u64 + 1);
+    }
+}

@@ -1,4 +1,4 @@
-// covers: R91, R111, R112
+// covers: R91, R111, R112, R120
 use super::*;
 use nexus_sys::{Datagram, UdpConn};
 use std::net::{IpAddr, SocketAddr};
@@ -164,7 +164,11 @@ async fn public_udp_exit_coexists_with_tcp_and_private_udp() {
             echo_udp(&public, 1200),
             echo_udp(&private, 7),
             source.serve_tun(Box::new(tcp_tun), public_fake, TunRouting::FakeIp),
-            source.serve_tun_udp(Box::new(udp_tun), public_fake, TunRouting::FakeIp),
+            source.serve_tun_udp(
+                Box::new(udp_tun),
+                public_fake,
+                TunRouting::Application { outbound: None, app_id: Some("org.example.probe".into()) },
+            ),
             source.serve_tun_udp(Box::new(private_tun), private_fake, TunRouting::FakeIp),
             ask(tcp_client, b"tcp"),
             ask(udp_client, &[42; 1200]),
@@ -173,6 +177,23 @@ async fn public_udp_exit_coexists_with_tcp_and_private_udp() {
     })
     .await
     .unwrap();
+
+    let records = source.flow_records(0);
+    assert_eq!(records.len(), 3, "{records:?}");
+    assert!(records.iter().all(|f| !f.target.contains("public.test") && !f.target.contains("private.exit.internal")));
+    let tcp = records.iter().find(|f| f.protocol == FlowProtocol::Tcp).unwrap();
+    assert_eq!(tcp.matched_rule_id, Some(1));
+    assert_eq!(tcp.exit_identity, Some(exit.me().to_string()));
+    assert_eq!(tcp.path_scope.as_deref(), Some("overlay"));
+    assert_eq!(tcp.path_kind, None, "transport does not report a physical path");
+    let udp = records.iter().find(|f| f.app_id.as_deref() == Some("org.example.probe")).unwrap();
+    assert_eq!(udp.protocol, FlowProtocol::Udp);
+    assert_eq!(udp.outcome, FlowOutcome::ReplyObserved);
+    assert_eq!(udp.target, tcp.target, "same destination is grouped without the raw name");
+    assert_eq!(udp.exit_identity, tcp.exit_identity);
+    let service = records.iter().find(|f| f.decision == "published_service").unwrap();
+    assert_eq!(service.outcome, FlowOutcome::ReplyObserved);
+    assert!(service.exit_identity.is_none(), "reaching a service device is not using it as an exit");
 
     exit.exit_enabled.set(false);
     let request = Request::ExitDatagram {

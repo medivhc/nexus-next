@@ -447,7 +447,9 @@ impl Connection for IrohConn {
     }
 
     fn path_kind(&self) -> Option<PathKind> {
-        self.selected_path().0
+        let paths = self.conn.paths();
+        let selected = paths.iter().find(|p| p.is_selected())?;
+        Some(if selected.is_relay() { PathKind::Relay } else { PathKind::Direct })
     }
 
     fn selected_path(&self) -> (Option<PathKind>, Option<String>) {
