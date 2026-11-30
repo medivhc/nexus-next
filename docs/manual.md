@@ -738,7 +738,8 @@ curl http://web.home.internal/           # 不设代理，任何程序都能用
   `server=/internal/198.18.0.2`）。
 - 发给 `--proto udp` 服务的临时地址（任何端口）的 UDP 数据报转发到那个服务，回应原路送回；每个程序（源端口）
   各自一路，60 秒没有数据报就结束（M11.5）。数据报不超过一个包（约 1400 字节以内最稳）。
-- 规则里的域名（出口、上游代理）只转发 TCP；发给它们的 UDP 不转发。不接管默认路由。
+- 规则把域名分到出口设备时，发给它的 UDP 经那台设备转发到公网（R102）；分到上游 SOCKS5 时经代理的 `UDP ASSOCIATE` 转发（R111），
+  代理不支持 UDP 时丢弃并记录原因，不改成直连。不接管默认路由。
 - macOS：`sudo nexus daemon --tun nexus0`。网卡由系统分配成 `utunN`（`nexus status` 里看实际的名字）；
   `.internal` 的名字经 `/etc/resolver/internal` 交给名字服务，常驻程序正常退出时删掉。
 - Windows：以管理员身份运行 `nexus daemon --tun nexus0`，`wintun.dll` 要和 `nexus.exe` 在同一目录。
@@ -1085,7 +1086,8 @@ nexus doctor --json
 - **还没有在真实的跨网络设备上验证过**：自动化测试都在同一台机器上（回环地址或网络命名空间）。
 - 恢复后看不到原来签发的 agent 列表（第 2 节）。
 - 设备重启后终端会话会恢复，但里面原来运行的程序不保留（shell 重新启动，见第 6 节；只有 Linux 上会回到原来的工作目录）；在 Android 上，常驻程序重启时会话会结束。
-- 完整节点和 Android 只把 UDP 转发到发布成 `--proto udp` 的服务；出口和上游代理只转发 TCP；不接管全部流量。
+- 完整节点只接管 `.internal` 和规则里不直连的域名，不接管默认路由；Android 按应用全量接管时 IPv6（AAAA）、DNS 的 TCP 回退和加密 DNS 上游还没有做。
+- 自适应选路（R108）只比较建立连接的耗时，不测丢包、抖动和吞吐。
 - 挂载只支持 Linux；没有硬链接、扩展属性、文件锁。
 - 多路径和计费网络识别支持 Linux 和 Android；Android 上的多路径只在 redroid 里测过（两条 veth 链路），还没有在有 Wi-Fi 和 5G 的真机上测过。
 - 网页节点打开网页服务时不支持 WebSocket 和流式回应，页面里写死 `localhost:<端口>` 的完整网址到不了服务（第 11 节）。
@@ -1095,4 +1097,5 @@ nexus doctor --json
   用恢复码换了管理设备后，「吊销后要轮换哪些条目」的记录留在原来的管理设备上，新的管理设备从收回的条目重新开始记。
 - 预编译版本有 Linux、macOS、Windows，但没有安装包，macOS 版没有签名；macOS 和 Windows 只在 CI 的 runner 上检查过，没在真机上用过。
   `nexus upgrade` 不会自己下载新版本（先下载到一台设备上，再用 `--to`/`--all` 送到其他设备），送的包要和那台设备的系统相同。
-- 远程桌面只是让现成的 VNC / RDP 经 Nexus 连通：网页里还不能看；没有在真实的 macOS 屏幕共享、Windows 远程桌面上验证过。
+- 远程桌面让现成的 VNC / RDP 经 Nexus 连通；网页里只能看 VNC（x11vnc、TigerVNC 实测过），没有在真实的 macOS 屏幕共享、
+  Windows 远程桌面和 wayvnc 上验证过。
