@@ -609,8 +609,8 @@ nexus run --use home/llm -- sh -c 'echo $OPENAI_BASE_URL'   # 开好端口、按
 
 `--secret 变量名=vault:条目` 把本机 Vault 里的秘密（第 14 节）只放进这个程序的环境变量，可以写多次，也可以和 `--use` 一起用（M12.4）：
 
-```sh home
-nexus run --secret OPENAI_API_KEY=vault:openai -- python app.py
+```sh
+nexus run --secret OPENAI_API_KEY=vault:openai -- python app.py   # 在 home 上，条目要先授权给 home（第 14 节）
 ```
 
 `nexus` 自己不在任何输出里打印秘密；条目不存在、没有授权或被拒绝时程序不启动。以 agent 身份运行时和 `nexus vault get` 一样
