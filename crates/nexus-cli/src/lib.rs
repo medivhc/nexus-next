@@ -131,7 +131,7 @@ pub enum Cmd {
         #[arg(long, value_name = "地址/前缀", requires = "tun", default_value = "198.18.0.0/16")]
         tun_net: String,
         #[command(flatten)]
-        anchor: AnchorArgs,
+        anchor: Box<AnchorArgs>,
     },
     /// 在第一台设备上建立你的网络
     Init {
