@@ -23,6 +23,13 @@ lock = threading.Lock()
 class Handler(http.server.SimpleHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
+    def do_HEAD(self):
+        if self.path != "/health":
+            return super().do_HEAD()
+        time.sleep(0.12)
+        self.send_response(204)
+        self.end_headers()
+
     def do_GET(self):
         path = self.path.split("?")[0]
         if path == "/ws" and self.headers.get("Upgrade", "").lower() == "websocket":

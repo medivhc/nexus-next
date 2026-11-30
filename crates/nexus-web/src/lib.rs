@@ -339,6 +339,46 @@ impl Session {
         })
     }
 
+    /// 同设备列表的授权服务，查询失败或超时时以可展示的错误返回。
+    pub fn diagnostic_services(&self, device: String) -> js_sys::Promise {
+        let node = self.node.clone();
+        future_to_promise(async move {
+            let report = match node.diagnostic_services(&device).await {
+                Ok(list) => {
+                    let list: Vec<_> = list.iter().map(|s| serde_json::json!({ "name": s.name, "proto": s.proto })).collect();
+                    serde_json::json!({ "services": list, "error": null })
+                }
+                Err(e) => serde_json::json!({ "services": null, "error": diagnostic_error(e.code) }),
+            };
+            Ok(JsValue::from(report.to_string()))
+        })
+    }
+
+    /// 获取发布设备上已存在的服务观测。只给页面呈现字段，不返回协议状态或探测配置。
+    pub fn service_health(&self, device: String, service: String) -> js_sys::Promise {
+        let node = self.node.clone();
+        future_to_promise(async move {
+            let report = match node.service_health(&device, &service).await {
+                Ok(health) => serde_json::json!({
+                    "health": {
+                        "probe_type": health.probe_type,
+                        "reachable": health.reachable,
+                        "connect_ms": health.connect_ms,
+                        "ttfb_ms": health.ttfb_ms,
+                        "total_ms": health.total_ms,
+                        "observed_at": health.observed_at.map(|at| at.0),
+                        "state": health.state,
+                        "error": health.error,
+                        "source": health.source,
+                    },
+                    "error": null,
+                }),
+                Err(e) => serde_json::json!({ "health": null, "error": diagnostic_error(e.code) }),
+            };
+            Ok(JsValue::from(report.to_string()))
+        })
+    }
+
     /// 一台设备上的会话：Promise 的结果是 JSON 数组，每项有 name、clients。
     pub fn sessions(&self, device: String) -> js_sys::Promise {
         let node = self.node.clone();

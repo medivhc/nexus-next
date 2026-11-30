@@ -207,11 +207,29 @@ new EventSource("/events").onmessage = () => { n += 1; document.getElementById("
   const opener = diagnostics.getByRole("link", { name: "打开服务 ↗" });
   await opener.waitFor();
   if (await diagnosticValue("HTTP 首字节耗时") !== "未测") throw new Error("没有测量的服务耗时必须显示未测");
+  nexus("home", ["service", "health-check", "web", "--http-path", "/health", "--json"]);
+  nexus("laptop", ["service", "health", "home/web", "--probe", "--json"]);
+  const refreshDiagnostics = diagnostics.getByRole("button", { name: "刷新" });
+  await refreshDiagnostics.click();
+  await diagnostics.getByText("服务观测来源：发布设备 home", { exact: true }).waitFor({ timeout: 15000 });
+  const report = nexus("home", ["service", "health", "home/web", "--json"]);
+  if (await diagnosticValue("服务状态") !== "可达" || report.source !== "home" || report.ttfb_ms < 100) {
+    throw new Error("发布节点未记录有效的 HTTP 健康观测");
+  }
+  const pretty = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 2 });
+  for (const [title, raw] of [["服务连接耗时", report.connect_ms], ["HTTP 首字节耗时", report.ttfb_ms], ["HTTP 总耗时", report.total_ms]]) {
+    if (typeof raw !== "number" || await diagnosticValue(title) !== `${pretty.format(raw)} 毫秒`) throw new Error(`界面与发布设备的 ${title} 不同`);
+  }
+  if (await diagnosticValue("节点往返时间") !== "未测") throw new Error("服务样本不属于路径 RTT");
   const [fromDiagnostics] = await Promise.all([context.waitForEvent("page"), opener.click()]);
   await fromDiagnostics.waitForSelector("#msg:has-text('script ran')", { timeout: 20000 });
   await fromDiagnostics.close();
+  nexus("home", ["service", "health-check", "web", "--clear", "--json"]);
+  await refreshDiagnostics.click();
+  await waitFor("取消健康配置后样本失效", async () => (await diagnosticValue("HTTP 首字节耗时")) === "未测");
+  if (await diagnostics.getByText("服务观测来源：发布设备 home", { exact: true }).isVisible()) throw new Error("界面保留了已失效的采样来源");
   await page.click("#diagnostics-return");
-  log("网页诊断：授权服务、中继路径、未知 RTT、打开服务");
+  log("网页诊断：授权服务、中继路径、发布设备的健康观测与失效、打开服务");
 
   // 页面被冻结 20 秒（超过设备判定断线的 15 秒）后自动恢复（R34，FP-2.5-03）。
   await homeRow.locator(".open-terminal").click();

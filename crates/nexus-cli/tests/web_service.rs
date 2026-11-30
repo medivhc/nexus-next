@@ -3,7 +3,7 @@
 
 use nexus_core_proto::webauthn::soft::SoftAuthenticator;
 use nexus_testkit::{scenario, Service, World};
-use nexus_wire::ErrorCode;
+use nexus_wire::{ErrorCode, ServiceHealthState};
 
 fn passkey(seed: u8) -> SoftAuthenticator {
     SoftAuthenticator::new([seed; 32], "bewith.link", "https://bewith.link")
@@ -36,7 +36,7 @@ async fn setup(w: &World) {
 
 scenario! {
     name: web_reaches_a_published_web_service,
-    covers: "R71",
+    covers: "R71, R121",
     nodes: ["laptop", "home"],
     real: yes,
     run: |w: World| async move {
@@ -70,12 +70,32 @@ scenario! {
         assert_eq!(browser.http("home", "echo", "GET", "/", &[], b"").await.unwrap_err().code, ErrorCode::InvalidInput);
         assert_eq!(browser.http("home", "nope", "GET", "/", &[], b"").await.unwrap_err().code, ErrorCode::NotFound);
         assert_eq!(browser.http("home", "dead", "GET", "/", &[], b"").await.unwrap_err().code, ErrorCode::Unreachable);
+
+        assert!(browser.diagnostic_path("home").await.is_ok());
+        let before = browser.service_health("home", "web").await.unwrap();
+        assert_eq!((before.state, before.connect_ms, before.observed_at), (ServiceHealthState::Unknown, None, None));
+
+        w.cli_ok("home", &["service", "health-check", "web", "--http-path", "/health"]).await;
+        w.cli_ok("laptop", &["service", "health", "home/web", "--probe"]).await;
+        let observed = browser.service_health("home", "web").await.unwrap();
+        assert_eq!(observed.source, "home");
+        assert_eq!(observed.state, ServiceHealthState::Observed);
+        assert_eq!(observed.reachable, Some(true));
+        assert!(observed.connect_ms.is_some() && observed.ttfb_ms.is_some() && observed.total_ms.is_some() && observed.observed_at.is_some());
+        assert_eq!(browser.service_health("home", "web").await.unwrap(), observed, "查询不会重新探测服务");
+
+        w.cli_ok("home", &["service", "health-check", "web", "--http-path", "/ready"]).await;
+        let revised = browser.service_health("home", "web").await.unwrap();
+        assert_eq!((revised.state, revised.ttfb_ms), (ServiceHealthState::Unknown, None));
+        w.cli_ok("laptop", &["web", "revoke", "phone"]).await;
+        assert_eq!(browser.service_health("home", "web").await.unwrap_err().code, ErrorCode::Denied);
+        assert_eq!(browser.diagnostic_path("home").await.unwrap_err().code, ErrorCode::Denied);
     },
 }
 
 scenario! {
     name: web_service_needs_a_grant,
-    covers: "R71",
+    covers: "R71, R121",
     nodes: ["laptop", "home"],
     real: yes,
     run: |w: World| async move {
@@ -86,6 +106,7 @@ scenario! {
         browser.login(&w, &entry, &mut plain).await.unwrap();
         // FP-8.2-02：默认授权
         assert!(browser.services("home").await.unwrap().is_empty());
+        assert_eq!(browser.service_health("home", "web").await.unwrap_err().code, ErrorCode::Denied);
         assert_eq!(browser.http("home", "web", "GET", "/", &[], b"").await.unwrap_err().code, ErrorCode::Denied);
         let audit = w.cli_ok("home", &["audit"]).await;
         assert!(
