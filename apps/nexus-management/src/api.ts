@@ -35,6 +35,7 @@ export interface ServiceHealth {
   observed_at: number | null;
   state: string;
   error: string | null;
+  source?: string | null;
 }
 
 export interface Flow {

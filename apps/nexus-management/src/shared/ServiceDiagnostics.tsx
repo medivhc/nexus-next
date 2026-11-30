@@ -11,7 +11,7 @@ export type ServiceDiagnosticsData = {
     rttMs: number | null;
   };
   health?: {
-    probeType: string;
+    probeType: string | null;
     reachable: boolean | null;
     connectMs: number | null;
     ttfbMs: number | null;
@@ -19,6 +19,7 @@ export type ServiceDiagnosticsData = {
     observedAt: number | null;
     state: string;
     error: string | null;
+    source?: string | null;
   };
 };
 
@@ -97,6 +98,12 @@ export function ServiceDiagnostics({ data }: { data: ServiceDiagnosticsData }) {
             )}
             <dt>服务检查时间</dt>
             <dd>{observationTime(health?.observedAt)}</dd>
+            {health?.source && (
+              <>
+                <dt>服务观测设备</dt>
+                <dd>{health.source}</dd>
+              </>
+            )}
             {health?.error && (
               <>
                 <dt>检查结果</dt>

@@ -230,7 +230,7 @@ function ServiceDetail({ device, service, path }: { device: Device; service: Ser
           rttMs: path?.rttMs ?? device.rttMs,
         },
         health: result && {
-          probeType: result.probe_type ?? "未知",
+          probeType: result.probe_type,
           reachable: result.reachable,
           connectMs: result.connect_ms,
           ttfbMs: result.ttfb_ms,
@@ -238,6 +238,7 @@ function ServiceDetail({ device, service, path }: { device: Device; service: Ser
           observedAt: result.observed_at,
           state: result.state,
           error: result.error,
+          source: result.source,
         },
       }} />
       <div className="actions">
