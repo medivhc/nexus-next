@@ -32,6 +32,7 @@ import tempfile
 import threading
 import time
 import xml.etree.ElementTree as ET
+from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -215,9 +216,16 @@ class E2E:
         # 短加入码要碰头服务：在本机起一个最简单的（同 android_join_e2e.py），手机经 adb reverse 连它，
         # 不依赖手机能不能连到公共的碰头服务。
         from android_join_e2e import rendezvous_server
-        rv = rendezvous_server()
-        port = rv.server_port
-        self.adb("reverse", f"tcp:{port}", f"tcp:{port}", check=False)
+        with ExitStack() as cleanup:
+            rv = rendezvous_server()
+            cleanup.callback(rv.server_close)
+            cleanup.callback(rv.shutdown)
+            endpoint = f"tcp:{rv.server_port}"
+            self.adb("reverse", "--no-rebind", endpoint, endpoint)
+            cleanup.callback(self.adb, "reverse", "--remove", endpoint, check=False)
+            self.check_joining_ui_with_rendezvous(rv.server_port)
+
+    def check_joining_ui_with_rendezvous(self, port):
         self.adb("shell", "am", "start", "-n", f"{PKG}/.MainActivity",
                  "--es", "name", "phone", "--es", "relay", "disabled",
                  "--es", "rendezvous", f"http://127.0.0.1:{port}/pkarr")
