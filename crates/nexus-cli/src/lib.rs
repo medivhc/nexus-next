@@ -83,6 +83,9 @@ pub struct Cli {
 
 // 命令行只解析一次，变体大小不重要。
 #[allow(clippy::large_enum_variant)]
+mod service_health;
+pub use service_health::ServiceCmd;
+
 #[derive(Subcommand, Debug)]
 pub enum Cmd {
     /// 运行常驻程序
@@ -163,6 +166,11 @@ pub enum Cmd {
         node: Option<String>,
         #[arg(long)]
         json: bool,
+    },
+    /// 查询已发布服务的可达性与响应时间
+    Service {
+        #[command(subcommand)]
+        cmd: ServiceCmd,
     },
     /// 把本机的一个服务发布给网络里的其他设备（只监听本机的服务也可以）
     ///
@@ -1395,6 +1403,10 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         Cmd::Device { cmd: DeviceCmd::Revoke { name, json } } => (CtlRequest::Revoke { name: name.clone() }, *json),
         Cmd::Ls { node: None, json } => (CtlRequest::List, *json),
         Cmd::Ls { node: Some(node), json } => (CtlRequest::Services { node: node.clone() }, *json),
+        Cmd::Service { cmd } => match cmd.request() {
+            Ok(request) => request,
+            Err(message) => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", message),
+        },
         Cmd::Publish { name, port, host, proto, env, json } => {
             let mut pairs = Vec::new();
             for kv in env {
@@ -2387,6 +2399,15 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                     }
                     RouteExplanation::Default { outbound } => format!("{target} → {outbound}（没有规则匹配）\n"),
                 }
+            }
+        }
+        CtlResponse::ServiceHealth(report) => {
+            if json {
+                let mut value = json!(report);
+                value["schema"] = json!(JSON_SCHEMA);
+                doc(value)
+            } else {
+                service_health::describe(&report)
             }
         }
         CtlResponse::Published { path } => {
