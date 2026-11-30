@@ -68,9 +68,19 @@ def host_non_loopback_ip():
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         s.connect(("8.8.8.8", 80))
-        return s.getsockname()[0]
+        ip = s.getsockname()[0]
+        if not ip.startswith("169.254."):
+            return ip
+    except OSError:
+        pass  # 没有默认路由（例如只经代理上网的机器）
     finally:
         s.close()
+    # 出口不连链路本地地址（R102），所以跳过 169.254.*。
+    out = subprocess.run(["hostname", "-I"], capture_output=True, text=True).stdout.split()
+    for ip in out:
+        if "." in ip and not ip.startswith(("127.", "169.254.")):
+            return ip
+    raise SystemExit("找不到本机可用的 IPv4 地址")
 
 
 class Runner:
@@ -142,7 +152,7 @@ class Runner:
 
     def start_phone_vpn(self):
         self.adb("wait-for-device")
-        self.adb("shell", "am", "start", "-f", "0x20000000", "-n", f"{PKG}/.MainActivity", "--es", "action", "stop", check=False)
+        self.adb("shell", "am", "start", "-f", "0x20000000", "-n", f"{PKG}/.Automation", "--es", "action", "stop", check=False)
         time.sleep(1.5)
         self.adb("logcat", "-c")
         self.adb("shell", "appops", "set", PKG, "ACTIVATE_VPN", "allow", check=False)
@@ -150,7 +160,7 @@ class Runner:
         self.adb("shell", "pm", "grant", PKG, "android.permission.POST_NOTIFICATIONS", check=False)
         self.adb("shell", "test -c /dev/tun || (mknod /dev/tun c 10 200 && chmod 666 /dev/tun)", check=False)
         self.adb(
-            "shell", "am", "start", "-S", "-n", f"{PKG}/.MainActivity",
+            "shell", "am", "start", "-S", "-n", f"{PKG}/.Automation",
             "--es", "name", "phone", "--es", "relay", "disabled", "--ez", "discovery", "false",
         )
         deadline = time.time() + 25
@@ -188,6 +198,8 @@ class Runner:
             [self.a.home_bin, "--data-dir", self.home_dir, "daemon", "--name", "home", "--relay", "disabled", "--no-discovery"],
             stdout=subprocess.DEVNULL,
             stderr=open(os.path.join(self.tmp, "home.log"), "w"),
+            # 「外面」的服务开在这台机器的网卡地址上，出口默认不连本机地址（R102）。
+            env=dict(os.environ, NEXUS_EXIT_TO_OWN_ADDRESSES="1"),
         )
         deadline = time.time() + 20
         while not os.path.exists(os.path.join(self.home_dir, "ctl.sock")):
@@ -316,9 +328,9 @@ class Runner:
         self.check("hello-internal-web" in restored, "U02/N1 移除绕过后恢复正常访问内网服务", repr(restored))
 
         # 5. N2：热切换 realtime <-> balanced 与 5 秒内快速停止回退
-        self.adb("shell", "am", "start", "-f", "0x20000000", "-n", f"{PKG}/.MainActivity", "--es", "power_mode", "realtime")
+        self.adb("shell", "am", "start", "-f", "0x20000000", "-n", f"{PKG}/.Automation", "--es", "power_mode", "realtime")
         time.sleep(1.5)
-        self.adb("shell", "am", "start", "-f", "0x20000000", "-n", f"{PKG}/.MainActivity", "--es", "power_mode", "balanced")
+        self.adb("shell", "am", "start", "-f", "0x20000000", "-n", f"{PKG}/.Automation", "--es", "power_mode", "balanced")
         time.sleep(1.5)
         log2 = self.adb("logcat", "-d", "-s", "nexus:V")
         self.check(
@@ -327,7 +339,7 @@ class Runner:
             log2[-400:],
         )
 
-        self.adb("shell", "am", "start", "-f", "0x20000000", "-n", f"{PKG}/.MainActivity", "--es", "action", "stop")
+        self.adb("shell", "am", "start", "-f", "0x20000000", "-n", f"{PKG}/.Automation", "--es", "action", "stop")
         time.sleep(2.5)
         dlog = self.adb("shell", f"su 0 tail -n 5 {APP_DIR}/daemon.log", check=False)
         self.check("nexus: 已停止" in dlog, "U12/N2 快速停止 VPN 回退成功（<5 秒）", repr(dlog))
@@ -337,7 +349,7 @@ class Runner:
 
     def cleanup(self):
         self.clean_hosts()
-        self.adb("shell", "am", "start", "-f", "0x20000000", "-n", f"{PKG}/.MainActivity", "--es", "action", "stop", check=False)
+        self.adb("shell", "am", "start", "-f", "0x20000000", "-n", f"{PKG}/.Automation", "--es", "action", "stop", check=False)
         self.adb("shell", "am", "force-stop", PKG, check=False)
         if self.daemon:
             self.daemon.terminate()

@@ -150,7 +150,7 @@ class E2E:
                 raise RuntimeError("home 没有就绪")
             time.sleep(0.05)
         self.home("init", "--name", "home")
-        start = ["shell", "am", "start", "-n", f"{PKG}/.MainActivity", "--es", "name", "phone", "--es", "relay", "disabled",
+        start = ["shell", "am", "start", "-n", f"{PKG}/.Automation", "--es", "name", "phone", "--es", "relay", "disabled",
                  "--es", "rendezvous", phone_rv]
         if not self.a.public_rendezvous:
             start += ["--ez", "discovery", "false"]
@@ -158,7 +158,7 @@ class E2E:
 
     def teardown(self):
         self.adb("shell", "wm", "size", "reset", check=False)
-        self.adb("shell", "am", "start", "-n", f"{PKG}/.MainActivity", "--es", "action", "stop", check=False)
+        self.adb("shell", "am", "start", "-n", f"{PKG}/.Automation", "--es", "action", "stop", check=False)
         self.adb("shell", "am", "force-stop", PKG, check=False)
         self.adb("reverse", "--remove-all", check=False)
         if self.daemon:

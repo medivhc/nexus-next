@@ -1749,6 +1749,8 @@ impl RealWorld {
             // 终端会话里用一个行为确定的 shell，提示符和仿真里一样是 `$ `。
             .env("SHELL", "/bin/sh")
             .env("PS1", "$ ")
+            // 一台机器上的几个节点：serve_public 的「外面」就是本机网卡地址，出口要能连到（R102 默认不连）。
+            .env("NEXUS_EXIT_TO_OWN_ADDRESSES", "1")
             .env_remove("ENV")
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())

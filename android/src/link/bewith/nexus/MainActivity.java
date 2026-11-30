@@ -5,6 +5,7 @@ import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.DialogInterface;
+import android.content.ComponentName;
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
@@ -57,7 +58,8 @@ import org.json.JSONObject;
  *   3. 规则：查看当前生效规则、导入 Clash/Mihomo 规则子集（先预检审计再确认导入）、一键回滚（LKG）。
  *   4. 诊断：路由去向解释（route explain）、规则静态审计（route audit）、核心日志查看。
  *
- * 兼容自动化测试：通过 Intent 传入 name/relay/discovery/power_mode/action=stop 时保留既有自动启停行为。
+ * 兼容自动化测试：经 {@code .Automation} 入口（只有 adb shell 等持有 DUMP 权限的调用方能用）传入
+ * name/relay/discovery/power_mode/action=stop 时保留既有自动启停行为；从图标或其他应用进来的这些参数一律忽略。
  */
 public class MainActivity extends Activity {
     private static final int REQUEST_VPN = 1;
@@ -163,8 +165,11 @@ public class MainActivity extends Activity {
     }
 
     private void handleIncomingIntent(Intent intent, boolean isInitialCreate) {
-        if (intent == null) {
+        if (intent == null || !fromAutomation(intent)) {
             updateVpnCardUi();
+            if (NexusVpnService.isVpnRunning()) {
+                tick();
+            }
             return;
         }
         if ("stop".equals(intent.getStringExtra("action"))) {
@@ -194,6 +199,12 @@ public class MainActivity extends Activity {
                 tick();
             }
         }
+    }
+
+    /** 是否经 {@code .Automation} 入口启动（清单里要求 DUMP 权限，第三方应用拿不到）。 */
+    private boolean fromAutomation(Intent intent) {
+        ComponentName c = intent.getComponent();
+        return c != null && (getPackageName() + ".Automation").equals(c.getClassName());
     }
 
     private void loadSavedPowerMode() {

@@ -266,13 +266,18 @@ impl<A: AsyncRead + AsyncWrite + Unpin, B: AsyncRead + AsyncWrite + Unpin> Upstr
     }
 }
 
-/// 出口设备自己的本机地址。
-fn is_own_address(ip: &std::net::IpAddr) -> bool {
+/// 出口设备自己的本机地址：回环、未指定、链路本地（含云主机元数据地址 169.254.169.254），
+/// 以及 `own`（本机网卡上的地址）。
+fn is_own_address(ip: &std::net::IpAddr, own: &[std::net::IpAddr]) -> bool {
     let ip = match ip {
         std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map(std::net::IpAddr::V4).unwrap_or(*ip),
         v4 => *v4,
     };
-    ip.is_loopback() || ip.is_unspecified()
+    let link_local = match ip {
+        std::net::IpAddr::V4(v4) => v4.is_link_local(),
+        std::net::IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
+    };
+    ip.is_loopback() || ip.is_unspecified() || link_local || own.contains(&ip)
 }
 
 /// 再读一些到 `buf` 末尾；连接结束或出错时返回 false。
@@ -668,6 +673,9 @@ pub struct Node<T, S: System> {
     vault: RefCell<vault::VaultStore>,
     /// 用户对网络接口是否计费的设置（M5.2）。
     metered: RefCell<BTreeMap<String, bool>>,
+    /// 出口可以连本机网卡上的地址（只用于在一台机器上跑多个节点的测试，见 `nexus daemon` 的
+    /// `NEXUS_EXIT_TO_OWN_ADDRESSES`）。回环和链路本地地址始终不连。
+    exit_to_own_addresses: Cell<bool>,
     /// 名册每换一次加一：网页会话据此重新判定（例如通行密钥被撤销时立即断开）。
     roster_epoch: tokio::sync::watch::Sender<u64>,
     /// 随需审批（M12.1）：审批簿、挂起的请求和本机的审批设置。
@@ -726,6 +734,7 @@ impl<T: Transport, S: System> Node<T, S> {
             shares,
             vault,
             metered,
+            exit_to_own_addresses: Cell::new(false),
             tun_tx,
             tun_rx: RefCell::new(Some(tun_rx)),
             services: RefCell::new(services),
@@ -2767,6 +2776,28 @@ impl<T: Transport, S: System> Node<T, S> {
         .await;
     }
 
+    /// 让出口可以连本机网卡上的地址（测试用：一台机器上的几个节点把本机地址当「外面」）。
+    pub fn allow_exit_to_own_addresses(&self) {
+        self.exit_to_own_addresses.set(true);
+    }
+
+    /// 本机网卡上的地址（仿真里没有）。
+    fn own_addresses(&self) -> Vec<std::net::IpAddr> {
+        if self.exit_to_own_addresses.get() {
+            return Vec::new();
+        }
+        let overrides = self.metered.borrow().clone();
+        self.transport
+            .interfaces(&overrides)
+            .iter()
+            .flat_map(|i| i.addrs.iter().filter_map(|a| a.parse::<std::net::IpAddr>().ok()))
+            .map(|ip| match ip {
+                std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map(std::net::IpAddr::V4).unwrap_or(ip),
+                v4 => v4,
+            })
+            .collect()
+    }
+
     async fn exit_addresses(
         &self,
         target: &Target,
@@ -2778,9 +2809,10 @@ impl<T: Transport, S: System> Node<T, S> {
                     self.system.resolve(name).await.map_err(|e| err(ErrorCode::Unreachable, format!("出口解析不了 {name}：{e}")))?
                 }
             };
+        let own = self.own_addresses();
         let addrs: Vec<_> = ips
             .into_iter()
-            .filter(|ip| !is_own_address(ip))
+            .filter(|ip| !is_own_address(ip, &own))
             .map(|ip| std::net::SocketAddr::new(ip, target.port))
             .collect();
         if addrs.is_empty() {
@@ -4082,7 +4114,7 @@ mod tests {
             Ok(false)
         }
         fn store_put(&self, key: &str, value: &[u8]) -> io::Result<()> {
-            if key == exit_policy::KEY_EXIT_POLICY {
+            if key == exit_policy::KEY_EXIT_POLICY || key == share::KEY_SHARES {
                 return Ok(());
             }
             assert_eq!(key, KEY_ROUTES);
@@ -4106,6 +4138,55 @@ mod tests {
         }
         fn spawn_pty(&self, _: &str, _: Size, _: Timestamp) -> io::Result<TestPty> {
             unreachable!()
+        }
+    }
+
+    // covers: R73
+    /// 有 `--max-uses` 的分享：没打开过（没扣过次数）的访客不能跳过打开直接读取；打开过的可以。
+    #[tokio::test]
+    async fn limited_share_requires_open_before_use() {
+        let node = Node::new(TestTransport::default(), TestSystem(Rc::default()), "home").unwrap();
+        let token = [7u8; 16];
+        node.shares.borrow_mut().entries.insert(
+            "s1".into(),
+            share::StoredShare {
+                id: "s1".into(),
+                token,
+                target: nexus_wire::ShareTarget::Service { name: "web".into() },
+                created_at: Timestamp(0),
+                expires_at: Timestamp(u64::MAX),
+                max_uses: Some(1),
+                uses: 0,
+                revoked: false,
+                opened: Vec::new(),
+            },
+        );
+        let guest = NodeId([1; 32]);
+        let sneaky = NodeId([2; 32]);
+        let code = |r: Response| match r {
+            Response::Error(e) => Some(e.code),
+            _ => None,
+        };
+        // 跳过打开：拒绝。
+        assert_eq!(code(node.handle_share_drive_list(sneaky, token, "")), Some(ErrorCode::Denied));
+        assert!(matches!(node.handle_share_open(guest, token), Response::ShareOpened(_)));
+        // 打开过的访客通过校验（这项分享不是目录，所以是 InvalidInput 而不是 Denied）。
+        assert_eq!(code(node.handle_share_drive_list(guest, token, "")), Some(ErrorCode::InvalidInput));
+        // 次数用完后，没打开过的仍然被拒绝。
+        assert_eq!(code(node.handle_share_open(sneaky, token)), Some(ErrorCode::Denied));
+        assert_eq!(code(node.handle_share_drive_list(sneaky, token, "")), Some(ErrorCode::Denied));
+    }
+
+    // covers: R102
+    #[test]
+    fn exit_refuses_its_own_and_link_local_addresses() {
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        let own = [ip("192.168.1.20"), ip("2001:db8::20")];
+        for blocked in ["127.0.0.1", "::1", "0.0.0.0", "::", "169.254.169.254", "fe80::1", "192.168.1.20", "::ffff:192.168.1.20", "2001:db8::20"] {
+            assert!(is_own_address(&ip(blocked), &own), "{blocked} 应当被拦下");
+        }
+        for allowed in ["192.168.1.21", "93.184.216.34", "2001:db8::21", "fec0::1"] {
+            assert!(!is_own_address(&ip(allowed), &own), "{allowed} 不该被拦下");
         }
     }
 

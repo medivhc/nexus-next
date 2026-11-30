@@ -153,6 +153,9 @@ fn main() {
                     config,
                     proxy,
                     tun: tun.map(|(name, pool)| daemon::Tun::Named { name, pool }),
+                    // 测试在一台机器上跑几个节点，「外面」的服务就在本机网卡地址上。用环境变量而不是参数：
+                    // 版本互通测试里的旧版本不认识新参数。
+                    exit_to_own_addresses: std::env::var_os("NEXUS_EXIT_TO_OWN_ADDRESSES").is_some_and(|v| v == "1"),
                 };
                 match daemon::run(opts, daemon::signalled()).await {
                     Ok(()) => 0,

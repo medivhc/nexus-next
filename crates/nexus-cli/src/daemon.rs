@@ -57,11 +57,13 @@ pub struct Options {
     /// 已经在监听的统一入口。
     pub proxy: Option<tokio::net::TcpListener>,
     pub tun: Option<Tun>,
+    /// 出口可以连本机网卡上的地址（只用于测试）。
+    pub exit_to_own_addresses: bool,
 }
 
 /// 运行常驻程序，直到节点停止或 `stop` 完成。
 pub async fn run(opts: Options, stop: impl std::future::Future<Output = ()>) -> io::Result<()> {
-    let Options { data_dir, agent_socket, name, config, proxy, tun } = opts;
+    let Options { data_dir, agent_socket, name, config, proxy, tun, exit_to_own_addresses } = opts;
     let (data_dir, agent_socket) = (data_dir.as_path(), agent_socket.as_path());
     // 终端会话交给独立的持有进程（M7.2）：常驻程序重启后会话还在。
     // 执行的命令带着本机的二进制和数据目录（M7.3b）：在这台设备上执行的 `nexus` 找得到这里的常驻程序。
@@ -83,6 +85,9 @@ pub async fn run(opts: Options, stop: impl std::future::Future<Output = ()>) -> 
     let name = if name.is_empty() { "node".to_string() } else { name };
     let transport = IrohTransport::bind(key.to_seed(), config).await?;
     let node = Node::new(transport, system, &name)?;
+    if exit_to_own_addresses {
+        node.allow_exit_to_own_addresses();
+    }
 
     // 虚拟网卡先于控制套接字：控制套接字出现时完整节点已经可用。
     // 名字解析配置（macOS、Windows）在常驻程序正常退出时撤掉：守卫活到本函数结束。
