@@ -1,5 +1,6 @@
 //! Actual routing observations are captured from the connection, not from a later rule lookup.
 
+use nexus_cli::EXIT_NOT_FOUND;
 use nexus_testkit::{scenario, ProxyError, Service, World};
 
 scenario! {
@@ -89,6 +90,6 @@ scenario! {
         let credential = issued["credential"].as_str().unwrap();
         assert_eq!(w.cli("laptop", &["--agent", credential, "flow", "decisions"]).await.code, 105);
         assert_eq!(w.cli("laptop", &["--agent", credential, "flow", "show", "1"]).await.code, 105);
-        assert_eq!(w.cli("laptop", &["flow", "show", "1000"]).await.code, 103);
+        assert_eq!(w.cli("laptop", &["flow", "show", "1000"]).await.code, EXIT_NOT_FOUND);
     },
 }

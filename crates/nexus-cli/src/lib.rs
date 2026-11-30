@@ -2054,6 +2054,15 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         }
         CtlResponse::Audit(records) => if json { audit_json(&records) } else { audit_text(&records) },
         CtlResponse::Ok => match cmd {
+            Cmd::Service { cmd: ServiceCmd::HealthCheck { name, clear, .. } } => {
+                if json {
+                    doc(json!({ "schema": JSON_SCHEMA, "service": name, "configured": !clear }))
+                } else if *clear {
+                    format!("已移除 {name} 的应用层健康检查配置\n")
+                } else {
+                    format!("已配置 {name} 的健康检查\n")
+                }
+            }
             Cmd::Route { cmd: RouteCmd::Rollback { .. } } => {
                 if json {
                     doc(json!({ "schema": JSON_SCHEMA, "rolled_back": true }))
