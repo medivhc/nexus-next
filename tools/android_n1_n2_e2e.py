@@ -68,9 +68,19 @@ def host_non_loopback_ip():
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         s.connect(("8.8.8.8", 80))
-        return s.getsockname()[0]
+        ip = s.getsockname()[0]
+        if not ip.startswith("169.254."):
+            return ip
+    except OSError:
+        pass  # 没有默认路由（例如只经代理上网的机器）
     finally:
         s.close()
+    # 出口不连链路本地地址（R102），所以跳过 169.254.*。
+    out = subprocess.run(["hostname", "-I"], capture_output=True, text=True).stdout.split()
+    for ip in out:
+        if "." in ip and not ip.startswith(("127.", "169.254.")):
+            return ip
+    raise SystemExit("找不到本机可用的 IPv4 地址")
 
 
 class Runner:
