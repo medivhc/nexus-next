@@ -84,6 +84,58 @@
 
 **验收结果及迁移策略**：PoC 通过后，先迁移“设备与链路详情”，接着迁移规则/诊断，再接入终端、文件和远程桌面；原 Java 界面与 CLI 在过渡期保持可用，直到自动化回归与真实设备验收覆盖对应功能。PoC 失败则记录失败点和限制，比较 Slint，不应修改或重写 Rust 网络核心来迁就 UI 框架。
 
+## 4a. Web 端现状、角色与统一接口方案（2026-11-30 复核源码）
+
+### 现有 Web 已实现什么
+
+现有代码并非“待开发的 Web UI”，而是一个**浏览器网页节点/远程访问门户**：
+
+- `web/index.html`、`web/app.js`、`web/app.css` 是目前的单页 UI，使用原生 JS + xterm.js；`crates/nexus-web`（wasm-bindgen）和 `crates/nexus-web-core` 把浏览器变成可登录的 WebNode，通过浏览器支持的 iroh/Relay 通道访问设备，不是管理本机的 daemon。
+- 已有 **WebAuthn / Passkey** 的设备登记与网页登录；入口由 `nexus web enroll` 及已部署的 **Anchor** 提供，登录凭据/临时会话仅在内存，页面关闭即结束。锚点同时服务网页与中继（`docs/anchor.md`）。
+- 登录后列出已授权的设备、打开**远程终端**（xterm.js，断线重连）、浏览远程存储设备上已提交的 **Workspace**（目录、文本/图片预览、下载）、打开已发布 **HTTP 网页服务**（包括网页中的 WebSocket 和流式回应/EventSource）；HTTP 服务依靠 `web/sw.js` / `web/svc-ws.js` / 页面内存令牌完成请求代理；网页服务打开期间登录页需保持开启。
+- 已有**浏览器内 VNC 远程桌面**（Canvas、键盘鼠标、密码与断线恢复；**不支持网页 RDP**），**限权限的 Agent 请求审批**（轮询、放行一次或十分钟、拒绝）、**临时只读分享链接**（文件/网页服务/只读终端），以及需用户明确许可的浏览器本机**摄像头、麦克风、位置**能力供远端设备调用。
+- 已有 WebAssembly 核心、网页单测与 Chromium Web E2E；JupyterLab 4（WebSocket/流式 HTTP）在 Chromium 验证，code-server、Home Assistant、Grafana 尚未验收。**不能把已有 Web 权限视为管理员权限**。
+
+### Web 目前不具备什么
+
+- 当前页面 `session.devices()` 主要返回**设备名数组**，不是设备状态/RTT/物理路径拓扑，也没有可钻取的路由命中/单流归因/服务级延迟仪表盘。
+- 当前浏览器页面**没有**统一的本机 VPN 开关、Android 按应用分流、出口和路由规则的全量管理 UI；没有等价于 `nexus status/path/route explain/flow` 的管理体验。浏览器的 OS 权限、IP/UDP 访问和路由能力与原生 App 不同。
+- WebNode 是远程客户端，文档约定其流量经 **Anchor/Relay**：**浏览器→锚点→目标设备** 的观察不可冒充 **Android→家庭设备** 或 **设备间原生 P2P** 的延迟/路径。若将来查看目标设备自报链路质量，明确标记数据来自哪台设备、在哪个时刻采样、采样目标是谁。
+- 现有 `web/` 是原生 JS/WASM 页面，不是可直接原样嵌入 Tauri 的 React 本地管理 App。服务转发的 Service Worker、内存令牌、Cookie 隔离和 WebAuthn 的 origin/RP-ID 绑定，都不应在迁移时破坏。
+
+### 推荐统一架构：共用 React 表现层，不强制三端使用同一种后端
+
+```text
+             React + TypeScript 页面/组件（设备、链路、服务、连接、诊断）
+                                  │
+                  类型化 Use-Case / Capability API
+                         ┌────────┴────────┐
+                         │                 │
+              LocalControlAdapter   BrowserWebNodeAdapter
+                Tauri 2 + IPC        WASM + WebAuthn
+                         │                 │
+                   本机 Rust daemon   浏览器 WebNode 核心
+                         │                 │
+                 Rust runtime / Nexus 身份与授权 / iroh QUIC
+                         │                 │
+              Android VpnService       Anchor / Relay
+                  (原生插件)           (浏览器远程接入)
+```
+
+- **本机管理端**（Android/Windows/Linux）：本地已授权控制接口可配置 VPN/系统网络、规则、出口、设备，操作和 CLI 一致。保留 `NexusVpnService` 与 daemon 的独立生命周期，UI 不能自行维护另一份核心状态。
+- **浏览器远程门户**（现有 Web）：继续用现有 `WebNode` / WebAuthn / Relay、`svc.connect` 和其他细粒度授权完成远程终端、文件、服务、VNC 与审批；后续按需新增**只读**设备在线、链路来源/时效、服务健康与连接诊断。每项新查询必须走可审计的协议授权；不从网页暴露拥有机器管理权限的通用 RPC。
+- **可选本地浏览器管理页面**（未来另议，不是现状）：若要在桌面用浏览器管理本机 daemon，可复用相同 React UI 及 `LocalControlAdapter`，但必须设计 loopback 限制、身份验证、Origin/CSRF 和敏感操作授权；不能把本地管理套在公开 Anchor 上或以裸 HTTP 管理 API 暴露公网。
+- 前端 API 建议按 `Devices` / `Paths` / `Services` / `Flows` / `Policies` / `SystemNetwork` 分能力，浏览器不支持的写操作/本机 VPN 控制应在 capability 协商中缺席，而非静默失败；数据结构通过共享 Rust DTO/版本化 JSON schema（或类型生成）对齐，不能由 UI 反向解析 CLI 输出。
+- 渐进迁移：先把 Web 的 Passkey、远程终端、工作区、Service Worker、VNC、审批与分享作为回归基线；先抽出共同的设备/服务列表 UI，再逐步引入 React，不要求在首个 Tauri PoC 中重写 Web/WASM/Service Worker。
+
+### Web 专项验收（纳入 R121）
+
+1. 现有 WebAuthn 注册/登录、remote terminal、Workspace 只读、HTTP（含 WebSocket/SSE）、VNC、审批、临时分享和浏览器硬件权限回归通过；保持登录后无持久敏感存储，关闭页能释放会话。
+2. 使用同一 React 展示层在 Tauri 显示**本地控制数据**，在浏览器显示**被授权 WebNode 数据**；对一台设备的名称、服务与只读状态使用统一 DTO，但如实保留数据来源、权限和网络路径差异。
+3. 从浏览器远程门户看到新增的节点/服务健康时，区分浏览器经 Anchor 的访问路径、被访设备观测到的 P2P 路径，以及具体服务的连接/HTTP 响应时间；没有测量时明确“未测”。
+4. 浏览器不能未授权修改本机 VPN、路由或出口；权限撤销后远程读写访问失败并留审计证据。跨域服务 Cookie/Worker/Passkey 回归无越权和数据持久化。
+5. 若没有可接入的正式 Anchor / 支持 WebAuthn 的环境，相关真实浏览器/真实设备项目 `NOT_RUN`，不从单元测试推断全部通过。
+
 ### P4（独立验收与发布门禁）
 - CI：验证 DTO 契约/JSON 向后兼容、纯逻辑决策、模拟/netns 故障注入、Android redroid/AOSP UI 自动化、桌面基本启动和状态一致性；可复现记录 commit SHA/平台/原始失败原因。
 - 真机：Windows↔Android 5G/Wi-Fi/后台息屏和 VPN 启停、Direct↔Relay、丢包/恢复、耗电 A/B（详见 #43）；缺真机标 `NOT_RUN`。
