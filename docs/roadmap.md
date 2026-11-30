@@ -84,6 +84,12 @@ M7.1 要先定下兼容规则：请求和回应带能力列表或可忽略的扩
 | M12.3 ✅ | Android 上的通知和一键放行、拒绝（R96，`docs/feature-points/M12.3.md`，`tools/android_approval_e2e.py` 在 redroid 上通过） |
 | M12.4 ✅ | 所有可能触发审批的操作都能带理由（全局 `--reason`、MCP 工具的 `reason`、本机工作区与 Vault 读取也能等审批）、记住裁决一段时间（`deny --remember`、`approval rules`）、`nexus run --secret` 把 Vault 秘密注入进程，协议 19.8（R116–R118，`docs/feature-points/M12.4.md`，`crates/nexus-cli/tests/approval_reason.rs`） |
 
+## 网页服务补齐（M13.1）
+
+| 编号 | 交付 |
+| --- | --- |
+| M13.1 ✅ | 网页里打开的服务支持 WebSocket（R114）和流式回应（R115），Jupyter 一类的服务能在浏览器里用；协议不变（`docs/feature-points/M13.1.md`，`crates/nexus-cli/tests/web_live.rs`，`tools/web-e2e`） |
+
 ## 网络运行时：日常替代、省电与调试（N0–N6）
 
 设计见 `docs/design/network-runtime-n0-n2.md`，功能点见 `docs/feature-points/N1.md`、`N2.md`，测试用例见 `docs/test-cases/network-runtime-n0-n2-test-cases.md`。

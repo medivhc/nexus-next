@@ -2,9 +2,10 @@
 // laptop 同时是开发用的锚点（--anchor-dev）：在同一个端口上提供页面和中继，浏览器的一切流量都经它。
 // 只覆盖关键路径：登记、登录、进会话、输入输出、离开后会话还在、浏览工作区和下载、打开网页服务、远程桌面、硬件能力、临时分享、浏览器里不留存储。
 //
-// 用法：node run.mjs --nexus <nexus 可执行文件> --dist <web/dist> [--chrome <路径>] [--page-port 8080]
+// 用法：node run.mjs --nexus <nexus 可执行文件> --dist <web/dist> [--chrome <路径>] [--page-port 8080] [--jupyter <jupyter 命令>]
+// 给了 --jupyter 时另外在 home 上发布一个 JupyterLab，在页面里打开它、经 WebSocket 让内核执行代码（FP-13.1-05，手动）。
 //
-// covers: R28, R29, R30, R32, R34, R35, R36, R70, R71, R72, R73, R78
+// covers: R28, R29, R30, R32, R34, R35, R36, R70, R71, R72, R73, R78, R114, R115
 import { chromium } from "playwright-core";
 import { spawn, execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
@@ -20,6 +21,7 @@ const { values: opt } = parseArgs({
     dist: { type: "string" },
     chrome: { type: "string", default: "/usr/bin/google-chrome" },
     "page-port": { type: "string", default: "8080" },
+    jupyter: { type: "string" },
   },
 });
 for (const k of ["nexus", "dist"]) if (!opt[k]) throw new Error(`缺少 --${k}`);
@@ -96,9 +98,18 @@ try {
 <script src="/static/app.js"></script>`);
   writeFileSync(join(site, "static", "app.js"), `document.getElementById("msg").textContent = "script ran";`);
   writeFileSync(join(site, "dot.svg"), '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><circle cx="4" cy="4" r="4"/></svg>');
-  writeFileSync(join(site, "about.html"), `<!doctype html><title>about</title><p id="about-text">about page</p>`);
+  writeFileSync(join(site, "about.html"), `<!doctype html><title>about</title><p id="about-text">about page</p><a id="live" href="/live.html">live</a>`);
+  // WebSocket 和事件流（R114、R115，FP-13.1-04）。
+  writeFileSync(join(site, "live.html"), `<!doctype html><title>live</title><p id="ws">waiting</p><p id="sse">no events</p>
+<script>
+const ws = new WebSocket("ws://" + location.host + "/ws");
+ws.onopen = () => ws.send("hi");
+ws.onmessage = (e) => { document.getElementById("ws").textContent = "echo:" + e.data; };
+let n = 0;
+new EventSource("/events").onmessage = () => { n += 1; document.getElementById("sse").textContent = "events:" + n; };
+</script>`);
   const sitePort = String(Number(opt["page-port"]) + 1);
-  background("python3", ["-m", "http.server", sitePort, "--bind", "127.0.0.1", "--directory", site]);
+  background("python3", [fileURLToPath(new URL("live_site.py", import.meta.url)), sitePort, site]);
   await waitFor("网站", () => fetch(`http://127.0.0.1:${sitePort}/`).then((r) => r.ok));
   nexus("home", ["publish", "web", "--port", sitePort, "--proto", "http", "--json"]);
   // 远程桌面（R78）：home 上一个最小的 VNC 服务端。
@@ -111,6 +122,14 @@ try {
     });
   }));
   nexus("home", ["publish", "desktop", "--port", vncPort, "--proto", "vnc", "--json"]);
+  const jupyterPort = String(Number(opt["page-port"]) + 3);
+  if (opt.jupyter) {
+    mkdirSync(join(root, "notebooks"), { recursive: true });
+    background(opt.jupyter, ["lab", "--no-browser", "--ip", "127.0.0.1", "--port", jupyterPort,
+      "--allow-root", "--IdentityProvider.token=e2e-token", `--ServerApp.root_dir=${join(root, "notebooks")}`]);
+    await waitFor("JupyterLab", () => fetch(`http://127.0.0.1:${jupyterPort}/api/status?token=e2e-token`).then((r) => r.ok), 60000);
+    nexus("home", ["publish", "jlab", "--port", jupyterPort, "--proto", "http", "--json"]);
+  }
   log("网络就绪");
 
   // 假的摄像头和麦克风，权限弹窗自动同意（硬件能力，R72）。
@@ -238,13 +257,52 @@ try {
   await svcPage.click("#about");
   await svcPage.waitForSelector("#about-text", { timeout: 20000 });
   if (!svcPage.url().includes("/svc/") || !svcPage.url().endsWith("/about.html")) throw new Error(`绝对路径的链接没有留在服务里：${svcPage.url()}`);
+  // 服务页面里的 WebSocket 和事件流（R114、R115）：回声显示出来，事件流还没结束时已经显示了 3 条。
+  await svcPage.click("#live");
+  await svcPage.waitForSelector("#ws:has-text('echo:hi')", { timeout: 20000 });
+  await svcPage.waitForSelector("#sse:has-text('events:3')", { timeout: 20000 });
+  const wsCount = () => fetch(`http://127.0.0.1:${sitePort}/ws-count`).then((r) => r.text()).then(Number);
+  if (await wsCount() !== 1) throw new Error(`网站上应当开着 1 个 WebSocket，实际 ${await wsCount()}`);
+  log("服务页面里的 WebSocket 和事件流");
   // 不认得的令牌：不转发。
   const stranger = await context.newPage();
   const resp = await stranger.goto(`${pageUrl}/svc/${"0".repeat(32)}/`);
   if (resp.status() !== 503) throw new Error(`不认得的令牌应当是 503，实际 ${resp.status()}`);
   await stranger.close();
   await svcPage.close();
+  await waitFor("服务的页面关掉后 WebSocket 关闭", () => wsCount().then((n) => n === 0));
   log("打开网页服务");
+
+  if (opt.jupyter) {
+    // 真实服务（FP-13.1-05）：JupyterLab 整个界面经 Nexus 加载；在它的页面里建内核，经 WebSocket 执行代码。
+    const jl = await page.waitForSelector("#device-list li:has-text('home') a.svc:has-text('jlab')", { timeout: 20000 });
+    const href = await jl.getAttribute("href");
+    const lab = await context.newPage();
+    lab.on("pageerror", (e) => console.log("JupyterLab 页面异常：", e.message));
+    await lab.goto(new URL(`${href}lab?token=e2e-token`, pageUrl).href);
+    await lab.waitForSelector(".jp-LabShell", { timeout: 60000 });
+    const output = await lab.evaluate(async () => {
+      const auth = { Authorization: "token e2e-token", "Content-Type": "application/json" };
+      const kernel = await (await fetch("/api/kernels", { method: "POST", headers: auth, body: "{}" })).json();
+      const ws = new WebSocket(`ws://${location.host}/api/kernels/${kernel.id}/channels?token=e2e-token`);
+      return await new Promise((resolve, reject) => {
+        setTimeout(() => reject(new Error("内核 30 秒没有输出")), 30000);
+        ws.onerror = () => reject(new Error("WebSocket 出错"));
+        ws.onmessage = (e) => {
+          const m = JSON.parse(e.data);
+          if (m.msg_type === "stream") { resolve(m.content.text); ws.close(); }
+        };
+        ws.onopen = () => ws.send(JSON.stringify({
+          header: { msg_id: crypto.randomUUID(), username: "e2e", session: crypto.randomUUID(), msg_type: "execute_request", version: "5.3", date: new Date().toISOString() },
+          parent_header: {}, metadata: {}, channel: "shell", buffers: [],
+          content: { code: "print(6 * 7)", silent: false, store_history: false, user_expressions: {}, allow_stdin: false, stop_on_error: true },
+        }));
+      });
+    });
+    if (output.trim() !== "42") throw new Error(`内核的输出：${JSON.stringify(output)}`);
+    await lab.close();
+    log("JupyterLab：界面加载、内核经 WebSocket 执行代码");
+  }
 
   // 远程桌面（R78，FP-11.6-01）：页面里的画布显示 home 的画面，键盘鼠标经 Nexus 到 VNC 服务端。
   await page.click("#device-list li:has-text('home') button.desk:has-text('desktop')");
