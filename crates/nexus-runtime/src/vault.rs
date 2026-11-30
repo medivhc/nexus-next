@@ -163,7 +163,9 @@ impl<T: Transport, S: System> Node<T, S> {
         match verdict.outcome {
             Outcome::Allow => Ok(PrincipalRef::Agent { id: agent.cert.cert.agent, label: agent.cert.cert.label.clone() }),
             Outcome::Deny(r) => Err(crate::denied(&r)),
-            // 本机读取 Vault 是同步的控制调用，M12.1 不在这里挂起等待审批：明确拒绝。
+            // 列出时：需要即时批准的条目也列出来（读取时再审批，M12.4）。
+            Outcome::Ask if !record_audit => Ok(PrincipalRef::Agent { id: agent.cert.cert.agent, label: agent.cert.cert.label.clone() }),
+            // 读取走 vault_read_gate；这里只剩列出之外的同步调用，不挂起：明确拒绝。
             Outcome::Ask | Outcome::Approved => Err(err(
                 ErrorCode::Denied,
                 "访问被拒绝：读取 Vault 条目需要本人即时批准，但 Vault 读取暂不支持等待审批（M12.1 只支持经节点间请求的操作）",
@@ -254,18 +256,45 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     /// 读取并解密一条秘密；每次调用都记入审计日志。
-    pub(crate) fn vault_get(&self, name: &str, agent: Option<&AgentCredential>) -> Result<Vec<u8>, WireError> {
+    /// 读取一个条目前的判定：和远端请求一样经过重放检测、记住的裁决与审计，
+    /// 命中 `ask` 时在本机挂起等待审批（M12.4，R118）。
+    async fn vault_read_gate(&self, name: &str, agent: Option<&AgentCredential>) -> Result<PrincipalRef, WireError> {
+        let Some(agent) = agent else { return self.check_local_vault_read(name, None, true) };
+        let roster = self.roster().ok_or_else(|| err(ErrorCode::InvalidState, "本机还没有加入任何网络"))?;
+        let me_name = self.me_name();
+        let action = Action {
+            capability: Capability::parse("vault.read").expect("内置能力名合法"),
+            resource: ResourcePath::parse(&format!("{me_name}/vault/{name}"))
+                .map_err(|_| err(ErrorCode::InvalidInput, format!("条目名不合法：{name}")))?,
+        };
+        let mut nonce = [0u8; 16];
+        self.system.random(&mut nonce);
+        let assertion = Assertion { target: self.me(), action: action.clone(), issued_at: self.system.now(), nonce };
+        let signature = assertion.sign(&SecretKey::from_seed(agent.secret));
+        let principal = Principal::Agent { cert: agent.cert.clone(), assertion, signature };
+        match self.gate(&roster, self.me(), &principal, &action)? {
+            crate::approval::Gate::Allow => {}
+            crate::approval::Gate::Ask => {
+                let detail = format!("读取 Vault 条目 {name}");
+                self.wait_approval(self.me(), &principal, &action, detail, crate::ctl_reason()).await?;
+            }
+        }
+        Ok(PrincipalRef::Agent { id: agent.cert.cert.agent, label: agent.cert.cert.label.clone() })
+    }
+
+    pub(crate) async fn vault_get(&self, name: &str, agent: Option<&AgentCredential>) -> Result<Vec<u8>, WireError> {
         if !valid_segment(name) {
             return Err(err(ErrorCode::InvalidInput, format!("条目名 {name:?} 不合法")));
         }
         let roster = self.roster().ok_or_else(|| err(ErrorCode::InvalidState, "本机还没有加入任何网络"))?;
         let me_name = self.me_name();
+        // 先做授权判定并记审计（无论允许或拒绝都会记录一条 vault.read 审计）。
+        let principal_ref = self.vault_read_gate(name, agent).await?;
+        // 等待审批期间条目可能被轮换或擦除：判定之后再取。
         let entry = {
             let store = self.vault.borrow();
             store.entries.get(name).cloned()
         };
-        // 先做授权判定并记审计（无论允许或拒绝都会记录一条 vault.read 审计）。
-        let principal_ref = self.check_local_vault_read(name, agent, true)?;
         let Some(entry) = entry else {
             return Err(err(ErrorCode::NotFound, format!("本机没有被授权的 Vault 条目 {name}")));
         };

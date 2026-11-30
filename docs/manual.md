@@ -536,14 +536,18 @@ nexus agent issue --label claude-code --grant 'drive.read@home/drive/work' --ask
 ```
 
 agent 的请求命中 `--ask` 时，目标设备（这里是 `home`）生成一张审批单并挂起这次请求。审批单上有 agent、经由的设备、
-能力、具体操作（例如完整的命令行）和 agent 给的理由（`nexus exec --reason "…"`，MCP 的 `nexus_exec` 的 `reason` 参数，最长 256 字符）。
+能力、具体操作（例如完整的命令行）和 agent 给的理由，最长 256 字符。理由用全局参数 `--reason "…"`（或环境变量 `NEXUS_REASON`）给出，
+对执行、终端会话、服务、工作区和 Vault 读取都有效，例如 `nexus --reason "清理卡住的构建" session kill home build`；
+`nexus mcp` 里可能触发审批的工具（`nexus_exec`、`nexus_session_*`、`nexus_services`、`nexus_status` 和全部 `nexus_drive_*`）都接受 `reason` 参数（M12.4）。
 
 ```sh
 nexus approval ls                         # 问遍在线设备；--node home 只问一台
 nexus approval approve <编号>             # 只放行这一次
 nexus approval approve <编号> --ttl 15m   # 放行，并在 15 分钟内对同一 agent、同一能力和资源直接放行
 nexus approval deny <编号> --note "先跑单测"
-nexus approval revoke-grant [agent] --node home   # 清除 home 内存里的限时放行
+nexus approval deny <编号> --note "今天别动 home" --remember 1h   # 拒绝，并在 1 小时内对同一 agent、同一能力和资源直接拒绝
+nexus approval rules --node home          # 列出 home 上记住的裁决（限时放行和记住的拒绝）
+nexus approval revoke-grant [agent] --node home   # 清除 home 内存里记住的裁决
 nexus approval timeout 30s                # 在目标设备上设置审批超时（默认 45s，1s 到 10m）
 nexus device set-approver phone on        # 在目标设备上让 phone 也能裁决它的审批单
 ```
@@ -558,9 +562,11 @@ nexus device set-approver phone on        # 在目标设备上让 phone 也能�
 - 超时没人裁决按拒绝处理：agent 得到 105 和 `approval_timeout`；被拒绝是 105 和 `denied_by_user`（带 `note`）；没有授权仍是 `denied`。
   `nexus mcp` 的结构化结果里同样有 `code` 区分这三种。
 - 审批单的生成（`ask`）、放行（`approved`）、拒绝和超时都记入目标设备的 `nexus audit`。
-- 审批单和限时放行只在目标设备的内存里，重启即失效；撤销 agent 后限时放行立即失效。
-- 等待审批的入口：节点间的请求（`exec`、终端会话、服务、出口、工作区同步等），以及 agent 在目标设备本机上的 `exec`、终端会话和服务。
-  本机的工作区读写和 Vault 读取暂不支持等待，命中 `--ask` 时直接拒绝并说明。
+- 记住的拒绝（M12.4）期内不再弹审批单，agent 直接得到 105、`denied_by_user` 和当时写的说明，审计照常记录。`approve --remember` 等同 `--ttl`。
+  网页和 Android 的卡片上没有“记住拒绝”，要用命令行。
+- 审批单和记住的裁决只在目标设备的内存里，重启即失效；撤销 agent 后立即失效。
+- 等待审批的入口：节点间的请求（`exec`、终端会话、服务、出口、工作区同步等），以及 agent 在目标设备本机上的 `exec`、终端会话、服务、
+  工作区读写和 Vault 读取（后两项 M12.4 起）。
 
 ## 8. 发布和使用服务
 
@@ -600,6 +606,15 @@ nexus run --use home/llm -- sh -c 'echo $OPENAI_BASE_URL'   # 开好端口、按
 使用方不需要任何密钥：服务所在的设备按使用方的身份判定，密钥留在那台设备上。
 `nexus run` 还会设置 `NEXUS_SVC_<设备>_<服务>=127.0.0.1:<端口>`（名字转成大写，其他字符换成 `_`）；
 可以给多个 `--use`；程序退出后端口关闭，退出码就是程序的退出码。
+
+`--secret 变量名=vault:条目` 把本机 Vault 里的秘密（第 14 节）只放进这个程序的环境变量，可以写多次，也可以和 `--use` 一起用（M12.4）：
+
+```sh
+nexus run --secret OPENAI_API_KEY=vault:openai -- python app.py   # 在 home 上，条目要先授权给 home（第 14 节）
+```
+
+`nexus` 自己不在任何输出里打印秘密；条目不存在、没有授权或被拒绝时程序不启动。以 agent 身份运行时和 `nexus vault get` 一样
+按 `vault.read` 判定、可以即时审批（带上 `--reason`），每次取用都记入审计。程序自己把秘密打印出来不归 `nexus` 管。
 
 ### 远程桌面
 
@@ -781,8 +796,10 @@ nexus web ls
 
 **网页服务**：设备后面列出它上面用 `--proto http` 发布的服务，点开在新标签页里打开（地址是 `/svc/<随机令牌>/`），
 页面里的请求都经 Nexus 到那个服务；登录的页面要一直开着。服务设置的 cookie 只记在登录页面的内存里，
-服务的页面在浏览器里存的东西在登录页面关闭时清掉。不支持 WebSocket 和流式回应（回应读完才显示），
-页面里写死 `http://localhost:<端口>/…` 的完整网址也到不了服务。需要授权 `svc.connect`（例如 `--grant 'svc.connect@home/svc/web'`）。
+服务的页面在浏览器里存的东西在登录页面关闭时清掉。服务的页面可以用 WebSocket 连回服务自己（Jupyter 的内核、
+Home Assistant、Grafana 的实时刷新这类），回应边收边显示（事件流、长轮询、大文件下载都可以，没有大小上限）；
+页面关掉时这些连接也关掉。页面里写死 `http://localhost:<端口>/…` 的普通链接到不了服务（WebSocket 和跳转除外）；
+服务页面里的 Worker 发起的 WebSocket 不经过 Nexus；临时分享打开的服务不支持 WebSocket，回应读完才显示。需要授权 `svc.connect`（例如 `--grant 'svc.connect@home/svc/web'`）。
 
 页面里看到的工作区是存储设备（`nexus drive serve on`，第 12 节）上最近同步的提交，还没提交或同步的改动看不到。
 默认权限不含读工作区，登记时要明确给出，例如：
@@ -1075,7 +1092,7 @@ nexus doctor --json
 - 自适应选路（R108）只比较建立连接的耗时，不测丢包、抖动和吞吐。
 - 挂载只支持 Linux；没有硬链接、扩展属性、文件锁。
 - 多路径和计费网络识别支持 Linux 和 Android；Android 上的多路径只在 redroid 里测过（两条 veth 链路），还没有在有 Wi-Fi 和 5G 的真机上测过。
-- 网页节点打开网页服务时不支持 WebSocket 和流式回应，页面里写死 `localhost:<端口>` 的完整网址到不了服务（第 11 节）。
+- 网页节点打开的网页服务里，Worker 发起的 WebSocket 不经过 Nexus，WebSocket 不压缩；页面里写死 `localhost:<端口>` 的普通链接到不了服务；临时分享打开的服务不支持 WebSocket 和流式回应（第 11 节）。
 - 网页节点的硬件能力：开了的那一项名册里的任何设备都能取用，没有再按设备细分；只能拍照、录一小段、取一次位置，没有连续的视频或音频流。
 - 临时分享只读，只能分享本机上的东西。
 - Vault 只能在管理设备上写入，写入时不在线的设备要等管理设备在线时 `nexus vault sync`。

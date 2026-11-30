@@ -73,6 +73,10 @@ pub struct Cli {
     /// agent 只能看到和做凭据里授权的事，不能做管理操作
     #[arg(long, global = true, env = "NEXUS_AGENT", value_name = "凭据或文件", hide_env_values = true)]
     pub agent: Option<String>,
+    /// 这次操作的理由（最长 256 字符）：以 agent 身份发起、需要本人即时批准时显示在审批单上。
+    /// 对执行、终端会话、服务、工作区和 Vault 读取都有效；也可以用环境变量 NEXUS_REASON 给出
+    #[arg(long, global = true, env = "NEXUS_REASON", value_name = "理由")]
+    pub reason: Option<String>,
     #[command(subcommand)]
     pub cmd: Cmd,
 }
@@ -262,8 +266,11 @@ pub enum Cmd {
     /// 退出码与程序相同；用到的服务不存在或没有授权时程序不启动，退出码同 nexus connect。
     Run {
         /// 用到的服务 <设备>/<服务>，可以写多次
-        #[arg(long = "use", value_name = "设备/服务", required = true)]
+        #[arg(long = "use", value_name = "设备/服务", required_unless_present = "secrets")]
         uses: Vec<String>,
+        /// 把本机 Vault 里的一个条目放进程序的环境变量，可以写多次。秘密不会出现在 nexus 的任何输出里
+        #[arg(long = "secret", value_name = "变量名=vault:条目")]
+        secrets: Vec<String>,
         /// 要运行的程序及其参数
         #[arg(last = true, required = true, value_name = "命令")]
         command: Vec<String>,
@@ -290,9 +297,6 @@ pub enum Cmd {
         /// 结束后输出一份 JSON，包含完整的输出、退出码和是否超时、是否截断
         #[arg(long)]
         json: bool,
-        /// 这次执行的理由（最长 256 字符）：需要本人即时批准时显示在审批单上
-        #[arg(long, value_name = "理由")]
-        reason: Option<String>,
         /// 要执行的程序及其参数
         #[arg(last = true, required = true, value_name = "命令")]
         command: Vec<String>,
@@ -513,8 +517,8 @@ pub enum ApprovalCmd {
         id: String,
         #[arg(long, value_name = "设备")]
         node: Option<String>,
-        /// 限时放行的有效期，例如 10m、1h
-        #[arg(long, value_name = "时长")]
+        /// 限时放行的有效期，例如 10m、1h（也可以写 --remember）
+        #[arg(long, visible_alias = "remember", value_name = "时长")]
         ttl: Option<String>,
         #[arg(long)]
         json: bool,
@@ -527,6 +531,16 @@ pub enum ApprovalCmd {
         /// 给 agent 的说明（最长 256 字符）
         #[arg(long, value_name = "说明", default_value = "")]
         note: String,
+        /// 记住这次拒绝，例如 10m：期内同一 agent 对同一能力和资源的请求直接拒绝，不再弹审批单
+        #[arg(long, value_name = "时长")]
+        remember: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 列出一台设备（默认本机）上记住的裁决：限时放行和记住的拒绝
+    Rules {
+        #[arg(long, value_name = "设备")]
+        node: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -1159,6 +1173,50 @@ pub trait Ctl {
     fn open(&self, req: CtlRequest) -> impl Future<Output = io::Result<CtlClient>>;
 }
 
+tokio::task_local! {
+    /// MCP 工具调用带的 `reason`（R116）：在这次调用发出的控制请求上生效。
+    static TOOL_REASON: String;
+}
+
+/// 给一个本机控制请求带上理由（M12.4，R116）：当前 MCP 工具调用的理由优先，否则用 `reason`（命令行的 `--reason`）。
+/// 没有理由、已经带了理由、或是由常驻程序外壳处理的升级请求时原样返回。
+pub fn with_reason(req: CtlRequest, reason: Option<&str>) -> CtlRequest {
+    let tool = TOOL_REASON.try_with(Clone::clone).ok();
+    match tool.as_deref().or(reason) {
+        Some(r)
+            if !matches!(
+                req,
+                CtlRequest::WithReason { .. }
+                    | CtlRequest::ExecWithReason { .. }
+                    | CtlRequest::Upgrade { .. }
+                    | CtlRequest::UpgradeStatus
+                    | CtlRequest::UpgradeRollback
+            ) =>
+        {
+            CtlRequest::WithReason { reason: r.to_string(), request: Box::new(req) }
+        }
+        _ => req,
+    }
+}
+
+/// 把每个请求都带上同一条理由的控制通道（命令行的 `--reason`、MCP 工具的 `reason`）。
+pub struct ReasonedCtl<'a, C> {
+    inner: &'a C,
+    reason: Option<String>,
+}
+
+impl<'a, C: Ctl> ReasonedCtl<'a, C> {
+    pub fn new(inner: &'a C, reason: Option<String>) -> Self {
+        Self { inner, reason }
+    }
+}
+
+impl<C: Ctl> Ctl for ReasonedCtl<'_, C> {
+    async fn open(&self, req: CtlRequest) -> io::Result<CtlClient> {
+        self.inner.open(with_reason(req, self.reason.as_deref())).await
+    }
+}
+
 /// 命令的输出去处。真实的命令行写到终端，测试里收集起来。
 pub trait Sink {
     fn out(&mut self, bytes: &[u8]);
@@ -1275,7 +1333,7 @@ pub async fn call<C: Ctl>(ctl: &C, req: CtlRequest) -> io::Result<CtlResponse> {
 pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &C, stdin: &mut R, sink: &mut K) -> i32 {
     let (req, json) = match cmd {
         Cmd::Daemon { .. } => return fail(sink, EXIT_USAGE, "usage", "daemon 不是客户端命令"),
-        Cmd::Exec { node, timeout, max_output, cwd, env, json, reason, command } => {
+        Cmd::Exec { node, timeout, max_output, cwd, env, json, command } => {
             let mut pairs = Vec::new();
             for kv in env {
                 match kv.split_once('=') {
@@ -1294,11 +1352,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 timeout_ms: timeout.map(|t| (t * 1000.0).ceil() as u64),
                 max_output: *max_output,
             };
-            let req = match reason {
-                Some(reason) => CtlRequest::ExecWithReason { node: node.clone(), spec, reason: reason.clone() },
-                None => CtlRequest::Exec { node: node.clone(), spec },
-            };
-            return exec(ctl, req, *json, stdin, sink).await;
+            return exec(ctl, CtlRequest::Exec { node: node.clone(), spec }, *json, stdin, sink).await;
         }
         Cmd::Status { node: None, json } => (CtlRequest::Status, *json),
         Cmd::Doctor { json } => return doctor::run(ctl, *json, sink).await,
@@ -1534,7 +1588,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         }
         Cmd::Http { cmd: HttpCmd::Rm { id, json } } => (CtlRequest::HttpRuleRm { id: id.clone() }, *json),
         Cmd::Http { cmd: HttpCmd::Ls { json } } => (CtlRequest::HttpRuleList, *json),
-        Cmd::Run { uses, command } => return run_with_services(ctl, uses, command, sink).await,
+        Cmd::Run { uses, secrets, command } => return run_with_services(ctl, uses, secrets, command, sink).await,
         Cmd::Open { target, port, no_browser } => return open_in_browser(ctl, target, *port, !*no_browser, sink).await,
         Cmd::Drive { cmd } => return drive::run(cmd, ctl, stdin, sink).await,
         Cmd::Desktop { cmd } => return desktop::run(cmd, ctl, sink).await,
@@ -1578,10 +1632,17 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             };
             (CtlRequest::ApprovalDecide { node: node.clone(), id: id.clone(), decision }, *json)
         }
-        Cmd::Approval { cmd: ApprovalCmd::Deny { id, node, note, json } } => {
-            let decision = nexus_core_proto::approval::Decision::Deny { note: note.clone() };
+        Cmd::Approval { cmd: ApprovalCmd::Deny { id, node, note, remember, json } } => {
+            let decision = match remember {
+                None => nexus_core_proto::approval::Decision::Deny { note: note.clone() },
+                Some(t) => match parse_ttl(t) {
+                    Some(ttl_ms) => nexus_core_proto::approval::Decision::DenyFor { note: note.clone(), ttl_ms },
+                    None => return fail(sink, EXIT_USAGE, "usage", &format!("--remember 的格式应为 数字加单位（s、m、h），例如 10m：{t}")),
+                },
+            };
             (CtlRequest::ApprovalDecide { node: node.clone(), id: id.clone(), decision }, *json)
         }
+        Cmd::Approval { cmd: ApprovalCmd::Rules { node, json } } => (CtlRequest::ApprovalRules { node: node.clone() }, *json),
         Cmd::Approval { cmd: ApprovalCmd::RevokeGrant { node, who, json } } => {
             (CtlRequest::ApprovalRevokeGrants { node: node.clone(), agent: who.clone() }, *json)
         }
@@ -2127,7 +2188,42 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             if json {
                 doc(json!({ "schema": JSON_SCHEMA, "node": node, "revoked": count }))
             } else {
-                format!("已清除 {node} 上的 {count} 条限时放行\n")
+                format!("已清除 {node} 上的 {count} 条记住的裁决（限时放行和记住的拒绝）\n")
+            }
+        }
+        CtlResponse::ApprovalRules { node, rules } => {
+            if json {
+                let list: Vec<Value> = rules
+                    .iter()
+                    .map(|r| {
+                        json!({
+                            "decision": if r.allow { "allow" } else { "deny" },
+                            "agent": r.agent_label,
+                            "agent_id": nexus_core_proto::NodeId(r.agent_id.0).to_string(),
+                            "capability": r.capability,
+                            "resource": r.resource,
+                            "note": r.note,
+                            "until_ms": r.until.0,
+                        })
+                    })
+                    .collect();
+                doc(json!({ "schema": JSON_SCHEMA, "node": node, "rules": list }))
+            } else if rules.is_empty() {
+                format!("{node} 上没有记住的裁决\n")
+            } else {
+                let mut out = String::new();
+                for r in &rules {
+                    let what = if r.allow { "放行" } else { "拒绝" };
+                    let note = if r.note.is_empty() { String::new() } else { format!("（{}）", r.note) };
+                    out.push_str(&format!(
+                        "{what} {} 的 {} {}，到 {}{note}\n",
+                        r.agent_label,
+                        r.capability,
+                        r.resource,
+                        local_time(r.until.0)
+                    ));
+                }
+                out
             }
         }
         CtlResponse::ApprovalTimeout { ms } => {
@@ -2909,7 +3005,46 @@ pub async fn ssh<C: Ctl, R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 
 const MCP_PROTOCOL: &str = "2025-06-18";
 
+/// 可能触发即时审批、因而接受 `reason` 的 MCP 工具（R116）。
+pub const MCP_REASON_TOOLS: &[&str] = &[
+    "nexus_status",
+    "nexus_services",
+    "nexus_exec",
+    "nexus_session_ls",
+    "nexus_session_kill",
+    "nexus_drive_ls",
+    "nexus_drive_read",
+    "nexus_drive_write",
+    "nexus_drive_rm",
+    "nexus_drive_status",
+    "nexus_drive_commit",
+    "nexus_drive_where",
+];
+
 fn mcp_tools() -> Value {
+    let mut tools = mcp_tool_list();
+    // 给可能触发审批的工具统一加上可选的 reason（R116）。
+    if let Some(list) = tools.as_array_mut() {
+        for tool in list {
+            let name = tool["name"].as_str().unwrap_or_default().to_string();
+            if !MCP_REASON_TOOLS.contains(&name.as_str()) {
+                continue;
+            }
+            if let Some(props) = tool["inputSchema"]["properties"].as_object_mut() {
+                props.entry("reason").or_insert_with(|| {
+                    json!({
+                        "type": "string",
+                        "maxLength": 256,
+                        "description": "为什么要这样做（可选，最长 256 字符）：需要本人即时批准时显示在审批单上",
+                    })
+                });
+            }
+        }
+    }
+    tools
+}
+
+fn mcp_tool_list() -> Value {
     let node = json!({ "type": "string", "description": "设备的名字或标识" });
     let drive_path = json!({ "type": "string", "description": "工作区路径，格式 <工作区>:/<路径>，例如 work:/src/main.rs" });
     let ws = json!({ "type": "string", "description": "工作区名" });
@@ -3209,7 +3344,6 @@ async fn mcp_call<C: Ctl>(ctl: &C, name: &str, args: &Value) -> (Value, bool) {
                     cwd: text("cwd"),
                     env,
                     json: true,
-                    reason: text("reason"),
                     command,
                 },
                 _ => return (json!({ "error": "usage", "message": "需要 node 和非空的 command 数组" }), true),
@@ -3320,13 +3454,26 @@ async fn mcp_call<C: Ctl>(ctl: &C, name: &str, args: &Value) -> (Value, bool) {
         _ => return (json!({ "error": "usage", "message": format!("没有工具 {name}") }), true),
     };
     let mut sink = Captured::default();
+    // 理由（R116）：可能触发审批的工具都接受 reason，带到这次调用的每个请求上。
+    if text("reason").is_some_and(|r| r.chars().count() > nexus_core_proto::approval::MAX_REASON_CHARS) {
+        return (json!({ "error": "invalid_input", "code": "invalid_input", "message": "reason 最长 256 个字符" }), true);
+    }
+    let reason = if MCP_REASON_TOOLS.contains(&name) { text("reason") } else { None };
     // run_client 里也会调用到这里（nexus mcp），装箱以打断异步函数的递归。
     let code = if let Some(bytes) = stdin_bytes {
         let mut input = std::io::Cursor::new(bytes);
-        Box::pin(run_client(&cmd, ctl, &mut input, &mut sink)).await
+        let run = Box::pin(run_client(&cmd, ctl, &mut input, &mut sink));
+        match reason {
+            Some(r) => TOOL_REASON.scope(r, run).await,
+            None => run.await,
+        }
     } else {
         let mut empty = tokio::io::empty();
-        Box::pin(run_client(&cmd, ctl, &mut empty, &mut sink)).await
+        let run = Box::pin(run_client(&cmd, ctl, &mut empty, &mut sink));
+        match reason {
+            Some(r) => TOOL_REASON.scope(r, run).await,
+            None => run.await,
+        }
     };
     if let Some(path) = raw_read_path {
         if code != 0 {
@@ -3633,9 +3780,50 @@ fn outbound_json(o: &route::Outbound, mut v: Value) -> Value {
 }
 
 /// `nexus run`：为每个用到的服务在本机开一个临时端口，设置环境变量，运行程序，程序退出后关闭端口。
-async fn run_with_services<C: Ctl, K: Sink>(ctl: &C, uses: &[String], command: &[String], sink: &mut K) -> i32 {
+/// `--secret 变量名=vault:条目`（R118）：变量名只能是字母、数字和下划线，不以数字开头。
+pub fn parse_secret_spec(spec: &str) -> Result<(String, String), String> {
+    let bad = || format!("--secret 的格式应为 变量名=vault:条目，例如 OPENAI_API_KEY=vault:openai：{spec}");
+    let (var, source) = spec.split_once('=').ok_or_else(bad)?;
+    let entry = source.strip_prefix("vault:").ok_or_else(bad)?;
+    let valid_var = var.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && var.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !valid_var {
+        return Err(format!("--secret 的变量名 {var:?} 不合法：只能用字母、数字和下划线，不能以数字开头"));
+    }
+    if entry.is_empty() {
+        return Err(bad());
+    }
+    Ok((var.to_string(), entry.to_string()))
+}
+
+async fn run_with_services<C: Ctl, K: Sink>(ctl: &C, uses: &[String], secrets: &[String], command: &[String], sink: &mut K) -> i32 {
     let mut env: Vec<(String, String)> = Vec::new();
     let mut listeners = Vec::new();
+    // 先检查全部 --secret 的格式，再逐个从本机 Vault 读出（R118）：任何一个失败都不启动程序。
+    let mut wanted = Vec::new();
+    for spec in secrets {
+        match parse_secret_spec(spec) {
+            Ok(pair) => wanted.push(pair),
+            Err(msg) => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &msg),
+        }
+    }
+    for (var, entry) in wanted {
+        let value = match call(ctl, CtlRequest::VaultGet { name: entry.clone() }).await {
+            Ok(CtlResponse::VaultValue { value, .. }) => value,
+            Ok(CtlResponse::Error(e)) => return fail_wire(sink, &e),
+            Ok(_) => return fail(sink, EXIT_INTERNAL, "internal", "常驻程序的回应无法理解"),
+            Err(e) => {
+                return fail(sink, EXIT_DAEMON_UNREACHABLE, "daemon_unreachable", &format!("连不上本机的常驻程序（{e}）{DAEMON_HINT}"))
+            }
+        };
+        // 秘密只进子进程的环境变量：错误信息里只写条目名和变量名，绝不带值。
+        match String::from_utf8(value) {
+            Ok(text) => env.push((var, text)),
+            Err(_) => {
+                return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &format!("Vault 条目 {entry} 不是文本，不能放进环境变量 {var}"))
+            }
+        }
+    }
     for target in uses {
         let Some((node, name)) = target.split_once('/').filter(|(n, s)| !n.is_empty() && !s.is_empty()) else {
             return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &format!("服务的路径应为 <设备>/<服务>：{target}"));
@@ -3704,7 +3892,8 @@ async fn run_with_services<C: Ctl, K: Sink>(ctl: &C, uses: &[String], command: &
             }
             Err(e) => fail(sink, EXIT_INTERNAL, "internal", &format!("等待程序结束时出错：{e}")),
         },
-        _ = serve => EXIT_INTERNAL,
+        // 只有 --secret、没有 --use 时没有要转发的端口：只等程序结束。
+        _ = serve, if !listeners.is_empty() => EXIT_INTERNAL,
     }
 }
 

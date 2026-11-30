@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 /// 规则见 docs/protocol.md。
 pub const WIRE_VERSION: u16 = 19;
 /// 次版本：同一主版本内只增加请求、回应和错误码，已有的编码不变（M7.1）。
-pub const WIRE_MINOR: u16 = 7;
+pub const WIRE_MINOR: u16 = 8;
 /// 单帧上限。超过即视为协议错误。
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -169,6 +169,26 @@ pub enum Request {
     ApprovalRevokeGrants { agent: Option<nexus_core_proto::PublicKey> },
     /// 带理由的执行（R98）：与 `Exec` 相同，理由显示在审批单上。旧版本不认识时调用方退回 `Exec`。
     ExecWithReason { spec: ExecSpec, reason: String },
+    /// 带理由的任意请求（M12.4，19.8，R116）：判定、审计和审批单的能力与资源都按 `body` 算，理由只显示在审批单上。
+    /// `body` 不能再是 `WithReason`。旧版本不认识时调用方不带理由改发 `body`。
+    WithReason { reason: String, body: Box<Request> },
+    /// 随需审批（M12.4，R117）：列出这台设备内存里记住的裁决（限时放行和记住的拒绝）。回应 `ApprovalRules`。
+    ApprovalRules,
+}
+
+/// 一条记住的裁决（M12.4，R117）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalRuleInfo {
+    /// `true` 为放行（限时放行），`false` 为记住的拒绝。
+    pub allow: bool,
+    pub agent_label: String,
+    pub agent_id: nexus_core_proto::PublicKey,
+    pub capability: String,
+    pub resource: String,
+    /// 记住的拒绝的说明；放行时为空。
+    pub note: String,
+    /// 失效时间（不含）。
+    pub until: Timestamp,
 }
 
 /// 一张审批单，给审批设备看（M12.1）。
@@ -431,6 +451,8 @@ impl Request {
             | Request::ApprovalDecide { .. }
             | Request::ApprovalRevokeGrants { .. } => TrafficClass::Interactive,
             Request::ExecWithReason { .. } => TrafficClass::Normal,
+            Request::WithReason { body, .. } => body.class(),
+            Request::ApprovalRules => TrafficClass::Interactive,
         }
     }
 }
@@ -720,6 +742,8 @@ pub enum Response {
     ApprovalDecided { id: String, outcome: nexus_core_proto::approval::Resolution },
     /// 随需审批：清除了多少条限时放行。
     ApprovalGrantsRevoked { count: u32 },
+    /// 随需审批（M12.4）：记住的裁决。
+    ApprovalRules(Vec<ApprovalRuleInfo>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -918,6 +942,10 @@ pub enum CtlRequest {
     Approver { device: Option<String>, on: bool },
     /// 带理由执行（R98）：同 `Exec`。
     ExecWithReason { node: String, spec: ExecSpec, reason: String },
+    /// 带理由的任意请求（M12.4，R116）：理由带到这次命令发出的每个节点间请求上，以及本机的审批单上。
+    WithReason { reason: String, request: Box<CtlRequest> },
+    /// 列出一台设备（默认本机）内存里记住的裁决（R117）。
+    ApprovalRules { node: Option<String> },
     /// 出口资料（R107）：手工声明一台设备的地域和稳定公网身份；`clear` 删除这台设备的资料。
     ExitTag { device: String, region: Option<String>, stable: bool, clear: bool },
     ExitTags,
@@ -1062,6 +1090,7 @@ pub enum CtlResponse {
     Approvals { approvals: Vec<ApprovalInfo>, unreachable: Vec<String> },
     ApprovalDecided { node: String, id: String, outcome: nexus_core_proto::approval::Resolution },
     ApprovalGrantsRevoked { node: String, count: u32 },
+    ApprovalRules { node: String, rules: Vec<ApprovalRuleInfo> },
     ApprovalTimeout { ms: u64 },
     /// 本机的审批设备：管理设备之外，显式打开的设备名。
     Approvers(Vec<String>),

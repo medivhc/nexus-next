@@ -167,6 +167,8 @@ fn request_samples() -> Vec<(&'static str, Request)> {
             },
             reason: "检查版本".into(),
         },
+        Request::WithReason { reason: "清理卡住的构建".into(), body: Box::new(Request::SessionKill { name: "build".into() }) },
+        Request::ApprovalRules,
     ];
     all.into_iter()
         .map(|r| {
@@ -207,6 +209,8 @@ fn request_samples() -> Vec<(&'static str, Request)> {
                 Request::ApprovalDecide { .. } => "request.approval_decide",
                 Request::ApprovalRevokeGrants { .. } => "request.approval_revoke_grants",
                 Request::ExecWithReason { .. } => "request.exec_with_reason",
+                Request::WithReason { .. } => "request.with_reason",
+                Request::ApprovalRules => "request.approval_rules",
             };
             (name, r)
         })
@@ -274,6 +278,15 @@ fn response_samples() -> Vec<(&'static str, Response)> {
         }]),
         Response::ApprovalDecided { id: "0a1b2c3d".into(), outcome: Resolution::Denied { note: "先跑单测".into() } },
         Response::ApprovalGrantsRevoked { count: 2 },
+        Response::ApprovalRules(vec![nexus_wire::ApprovalRuleInfo {
+            allow: false,
+            agent_label: "ci".into(),
+            agent_id: key(8).public(),
+            capability: "term.exec".into(),
+            resource: "home".into(),
+            note: "今天别动 home".into(),
+            until: Timestamp(600_100),
+        }]),
     ];
     all.into_iter()
         .map(|r| {
@@ -299,6 +312,7 @@ fn response_samples() -> Vec<(&'static str, Response)> {
                 Response::Approvals(_) => "response.approvals",
                 Response::ApprovalDecided { .. } => "response.approval_decided",
                 Response::ApprovalGrantsRevoked { .. } => "response.approval_grants_revoked",
+                Response::ApprovalRules(_) => "response.approval_rules",
             };
             (name, r)
         })
@@ -349,6 +363,9 @@ fn encoded_samples() -> BTreeMap<&'static str, Vec<u8>> {
     for (n, r) in request_samples() {
         out.insert(n, postcard::to_allocvec(&r).unwrap());
     }
+    // 19.8（M12.4）：裁决多了「记住拒绝」。
+    let deny_for = Request::ApprovalDecide { id: "0a1b2c3d".into(), decision: Decision::DenyFor { note: "今天别动 home".into(), ttl_ms: 600_000 } };
+    out.insert("request.approval_decide_deny_for", postcard::to_allocvec(&deny_for).unwrap());
     for (n, r) in response_samples() {
         out.insert(n, postcard::to_allocvec(&r).unwrap());
     }

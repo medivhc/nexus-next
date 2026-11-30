@@ -2,7 +2,7 @@
 
 > **需求定义和实现状态唯一来源：[FEATURES.md](../FEATURES.md)**。本页是截至 2026-11-29 的关联快照，基于 [main@`f777abe`](https://github.com/medivhc/nexus-next/commit/f777abe) 加上 M12.1 PR。Issue 与 PR 后续有变动时应同步更新本表。**“已实现”不等于所有平台的真实设备验收通过。**
 
-当前 **113 条需求全部已实现**，没有待实现项。R95–R99（M12.1 命令行与 MCP、M12.2 网页、M12.3 Android）已实现，见 [#51](https://github.com/medivhc/nexus-next/issues/51)。跨平台/真机验收仍见 [#43](https://github.com/medivhc/nexus-next/issues/43)。
+当前 **116 条需求全部已实现**，没有待实现项。R95–R99（M12.1 命令行与 MCP、M12.2 网页、M12.3 Android）已实现，见 [#51](https://github.com/medivhc/nexus-next/issues/51)；R116–R118（M12.4 审批补齐与 Vault 注入进程）见 M12.4 PR。跨平台/真机验收仍见 [#43](https://github.com/medivhc/nexus-next/issues/43)。
 
 [PR #46](https://github.com/medivhc/nexus-next/pull/46) 报告在 Android 14 AOSP 模拟器完成双应用分流与切网 E2E，已于 2026-11-29 合入 `main`（`tools/android_proxy_e2e.py`）；这是模拟器结果，真机仍待验。代码完成、PR 合并、测试执行、实机通过是四件不同的事；不能互相替代。
 
@@ -25,6 +25,8 @@
 | R69 | 在浏览器里打开网页服务 | 已实现 | — | — | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
 | R70 | 网页里浏览工作区 | 已实现 | — | — | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
 | R71 | 网页里打开已发布的网页服务 | 已实现 | — | [#28](https://github.com/medivhc/nexus-next/pull/28) | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
+| R114 | 网页服务里的 WebSocket | 已实现 | — | M13.1 | 仿真和真实后端验收场景、真实 Chromium（tools/web-e2e）；JupyterLab 实测见 PR；code-server、Home Assistant、Grafana NOT_RUN |
+| R115 | 网页服务的流式回应 | 已实现 | — | M13.1 | 同上；临时分享打开的服务仍是读完再显示 |
 | R72 | 网页节点发布硬件能力 | 已实现 | — | [#8](https://github.com/medivhc/nexus-next/pull/8)、[#28](https://github.com/medivhc/nexus-next/pull/28) | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
 | R73 | 临时分享 | 已实现 | — | [#10](https://github.com/medivhc/nexus-next/pull/10)、[#26](https://github.com/medivhc/nexus-next/pull/26) | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
 | R93 | 临时分享列表显示到期与失效状态 | 已实现 | — | [#34](https://github.com/medivhc/nexus-next/pull/34) | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
@@ -62,6 +64,9 @@
 | R97 | 限时放行与撤销联动 | 已实现 | [#51](https://github.com/medivhc/nexus-next/issues/51) | [#35](https://github.com/medivhc/nexus-next/pull/35)（规格）、M12.1 PR | PASS(sim)、PASS(real)；限时放行只在内存里，重启即失效 |
 | R98 | MCP 传递理由与区分拒绝原因 | 已实现 | [#51](https://github.com/medivhc/nexus-next/issues/51) | [#35](https://github.com/medivhc/nexus-next/pull/35)（规格）、M12.1 PR | 理由目前只有 `exec`/`nexus_exec` 能传；PASS(sim)、PASS(real) |
 | R99 | 审批的安全边界 | 已实现 | [#51](https://github.com/medivhc/nexus-next/issues/51) | [#35](https://github.com/medivhc/nexus-next/pull/35)（规格）、M12.1 PR | agent 调用审批接口 105 并审计；超时从不放行；PASS(sim)、PASS(real) |
+| R116 | 所有可能触发审批的操作都能带理由 | 已实现 | — | M12.4 PR | `tests/approval_reason.rs` PASS(sim)、PASS(real，本机多进程)；19.7 旧设备回退只有代码路径，未跨版本实测 |
+| R117 | 记住裁决一段时间 | 已实现 | — | M12.4 PR | `approval.rs` 单元测试；`tests/approval_reason.rs` PASS(sim)、PASS(real)；网页/Android 卡片没有「记住拒绝」 |
+| R118 | 把 Vault 秘密注入进程 | 已实现 | — | M12.4 PR | `tests/approval_reason.rs`：错误与拒绝路径 PASS(sim)、PASS(real)；启动程序的路径只在 real 后端跑 |
 | R28 | 浏览器临时加入 | 已实现 | — | — | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
 | R29 | 登记通行密钥 | 已实现 | — | — | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
 | R30 | 网页终端 | 已实现 | — | — | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |

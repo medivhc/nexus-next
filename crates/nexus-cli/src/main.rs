@@ -169,7 +169,7 @@ fn main() {
                 0
             }
             Cmd::SshProxy { host } => {
-                let ctl = UnixCtl::new(&data_dir, agent.clone());
+                let ctl = UnixCtl::new(&data_dir, agent.clone()).with_reason(cli.reason.clone());
                 ssh_proxy::run(ctl, host).await
             }
             Cmd::Web { cmd: nexus_cli::WebCmd::Serve { dir, listen } } => web_serve::run(&mut Terminal, dir, listen).await,
@@ -190,14 +190,14 @@ fn main() {
             }
             #[cfg(target_os = "linux")]
             Cmd::Drive { cmd: nexus_cli::drive::DriveCmd::Mount { path, dir, record } } => {
-                mount::run(path, dir, record.as_deref(), &data_dir, UnixCtl::new(&data_dir, agent.clone()), &mut Terminal).await
+                mount::run(path, dir, record.as_deref(), &data_dir, UnixCtl::new(&data_dir, agent.clone()).with_reason(cli.reason.clone()), &mut Terminal).await
             }
             cmd @ Cmd::Ssh { .. } if io::stdin().is_terminal() && io::stdout().is_terminal() => {
-                let ctl = UnixCtl::new(&data_dir, agent.clone());
+                let ctl = UnixCtl::new(&data_dir, agent.clone()).with_reason(cli.reason.clone());
                 interactive_ssh(cmd, &ctl).await
             }
             cmd => {
-                let ctl = UnixCtl::new(&data_dir, agent.clone());
+                let ctl = UnixCtl::new(&data_dir, agent.clone()).with_reason(cli.reason.clone());
                 run_client(cmd, &ctl, &mut tokio::io::stdin(), &mut Terminal).await
             }
         }

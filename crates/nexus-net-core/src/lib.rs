@@ -1,4 +1,4 @@
-//! 纯逻辑：本机统一入口的协议解析（SOCKS5、HTTP 代理）与路由判定。
+//! 纯逻辑：本机统一入口的协议解析（SOCKS5、HTTP 代理）与路由判定；网页节点用的 RFB、WebSocket。
 //!
 //! 这里只处理字节和规则，不碰网络：读写由运行时负责，所以同一份代码在仿真和真实环境里一样。
 #![forbid(unsafe_code)]
@@ -12,6 +12,7 @@ pub mod path_selector;
 pub mod policy;
 pub mod power;
 pub mod rfb;
+pub mod ws;
 
 use core::net::IpAddr;
 use serde::{Deserialize, Serialize};
