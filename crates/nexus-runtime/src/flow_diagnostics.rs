@@ -27,7 +27,11 @@ pub(crate) struct FlowObservations {
 impl FlowObservations {
     fn target(&self, target: &Target) -> String {
         let (kind, id) = match &target.host {
-            Host::Name(name) => ("host", self.ids.hash_one(name.trim_end_matches('.').to_ascii_lowercase())),
+            Host::Name(name) => (
+                "host",
+                self.ids
+                    .hash_one(name.trim_end_matches('.').to_ascii_lowercase()),
+            ),
             Host::Ip(ip) => ("ip", self.ids.hash_one(ip)),
         };
         format!("{kind}#{id:016x}:{}", target.port)
@@ -44,16 +48,29 @@ impl FlowObservations {
     }
 
     pub(crate) fn recent(&self, limit: u32) -> Vec<FlowDecision> {
-        let limit = if limit == 0 { MAX_OBSERVATIONS } else { limit as usize };
+        let limit = if limit == 0 {
+            MAX_OBSERVATIONS
+        } else {
+            limit as usize
+        };
         self.entries.iter().rev().take(limit).cloned().collect()
     }
 
     pub(crate) fn get(&self, id: u64) -> Option<FlowDecision> {
-        self.entries.iter().rev().find(|flow| flow.flow_id == id).cloned()
+        self.entries
+            .iter()
+            .rev()
+            .find(|flow| flow.flow_id == id)
+            .cloned()
     }
 
     fn update(&mut self, id: u64, outcome: FlowOutcome, error: Option<&str>) {
-        if let Some(flow) = self.entries.iter_mut().rev().find(|flow| flow.flow_id == id) {
+        if let Some(flow) = self
+            .entries
+            .iter_mut()
+            .rev()
+            .find(|flow| flow.flow_id == id)
+        {
             flow.outcome = outcome;
             flow.error_code = error.map(str::to_owned);
         }
@@ -144,7 +161,9 @@ impl<T: Transport, S: System> Node<T, S> {
             Decision::Service { .. } => ("published_service", "published_service"),
             Decision::BadInternalName => ("reject", "invalid_internal_target"),
             Decision::Rule { outbound, .. } => (outbound_kind(outbound), "matched_rule"),
-            Decision::Default(outbound) if app_override => (outbound_kind(outbound), "android_application_policy"),
+            Decision::Default(outbound) if app_override => {
+                (outbound_kind(outbound), "android_application_policy")
+            }
             Decision::Default(outbound) => (outbound_kind(outbound), "no_matching_rule"),
         };
         let rule_index = match decision {
@@ -152,7 +171,11 @@ impl<T: Transport, S: System> Node<T, S> {
             _ => None,
         };
         let matched_rule_kind = rule_index.and_then(|index| {
-            self.routes.borrow().rules.get(index).map(|r| matcher_kind(&r.matcher).to_owned())
+            self.routes
+                .borrow()
+                .rules
+                .get(index)
+                .map(|r| matcher_kind(&r.matcher).to_owned())
         });
         let mut trace = self.new_flow(target, protocol, ingress, app_id, kind, reason);
         trace.0.matched_rule_id = rule_index.map(|i| (i + 1) as u32);
@@ -175,7 +198,12 @@ impl<T: Transport, S: System> Node<T, S> {
             ingress: ingress.into(),
             target: self.flow_observations.borrow().target(target),
             protocol,
-            app_id: app_id.filter(|s| !s.is_empty() && s.len() <= 255 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_')),
+            app_id: app_id.filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 255
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_')
+            }),
             matched_rule_id: None,
             matched_rule_kind: None,
             policy_version: format!("{}:{}", self.started_at.0, self.policy_revision.get()),
@@ -195,7 +223,8 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     pub(crate) fn bump_flow_policy_revision(&self) {
-        self.policy_revision.set(self.policy_revision.get().saturating_add(1));
+        self.policy_revision
+            .set(self.policy_revision.get().saturating_add(1));
     }
 
     pub(crate) fn flow_records(&self, limit: u32) -> Vec<FlowDecision> {
@@ -215,7 +244,9 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     pub(crate) fn update_flow(&self, id: u64, outcome: FlowOutcome, error: Option<&str>) {
-        self.flow_observations.borrow_mut().update(id, outcome, error);
+        self.flow_observations
+            .borrow_mut()
+            .update(id, outcome, error);
     }
 
     pub(crate) fn record_blocked_tun(
@@ -224,14 +255,24 @@ impl<T: Transport, S: System> Node<T, S> {
         protocol: FlowProtocol,
         reason: &str,
     ) {
-        let target = Target { host: Host::Ip(dst.ip()), port: dst.port() };
+        let target = Target {
+            host: Host::Ip(dst.ip()),
+            port: dst.port(),
+        };
         let mut trace = self.new_flow(&target, protocol, "tun", None, "reject", reason);
         trace.blocked(reason);
         self.finish_flow(trace, None);
     }
 
     pub(crate) fn record_local_http(&self, target: &Target) {
-        let trace = self.new_flow(target, FlowProtocol::Tcp, "http_proxy", None, "local_response", "matched_http_rule");
+        let trace = self.new_flow(
+            target,
+            FlowProtocol::Tcp,
+            "http_proxy",
+            None,
+            "local_response",
+            "matched_http_rule",
+        );
         self.finish_flow(trace, Some(FlowOutcome::RespondedLocally));
     }
 }
