@@ -11,7 +11,7 @@ use nexus_fabric::Transport;
 use nexus_fabric_iroh::{Config, IrohTransport, Relay};
 use nexus_web_core::{
     rfb, DesktopInput, DesktopUi, EnrollLink, EntryHandle, GuestShare, HardwareCapture, HardwareKind, HardwareProvider, HardwareState, Notice, ShareLink, TerminalEnd,
-    TerminalUi, UiEvent, WebHttpRequest, WebNode,
+    TerminalUi, UiEvent, WebHttpRequest, WebHttpStream, WebNode, WebSocketUi, WsInput, WsMessage,
 };
 use nexus_wire::{ErrorCode, NewCredential, Size, WireError};
 use std::cell::RefCell;
@@ -411,6 +411,59 @@ impl Session {
         })
     }
 
+    /// 同 [`Session::http`]，但回应流式取（M13.1，R115）：Promise 的结果是 [`HttpStream`]，头已经到了，
+    /// 正文用 `next()` 一段一段取。不再取时调用 `free()` 关掉到服务的连接。
+    pub fn http_stream(&self, device: String, service: String, method: String, path: String, headers: String, body: Vec<u8>) -> js_sys::Promise {
+        let node = self.node.clone();
+        future_to_promise(async move {
+            let headers = parse_http_headers(&headers).map_err(|e| JsValue::from_str(&e))?;
+            let s = node.http_stream(&device, &service, &method, &path, &headers, &body).await.map_err(js_err)?;
+            Ok(JsValue::from(HttpStream { inner: Rc::new(RefCell::new(Some(s))) }))
+        })
+    }
+
+    /// 打开设备上网页服务的一个 WebSocket（M13.1，R114）。`headers`、`protocols` 是 JSON；`seed` 是 16 字节随机数。
+    ///
+    /// `on_open(protocol)` 打开时调用；`on_message(data, is_text)` 收到消息时调用（文字是字符串，二进制是 Uint8Array）；
+    /// `on_close(code, reason, clean)` 结束时调用一次（打不开时 code 是 1006，reason 是原因）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn websocket(
+        &self,
+        device: String,
+        service: String,
+        path: String,
+        headers: String,
+        protocols: String,
+        seed: Vec<u8>,
+        on_open: Function,
+        on_message: Function,
+        on_close: Function,
+    ) -> WebSocketHandle {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let node = self.node.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let close = |code: u16, reason: &str, clean: bool| {
+                let _ = on_close.call3(&JsValue::NULL, &JsValue::from(code), &JsValue::from_str(reason), &JsValue::from(clean));
+            };
+            let headers = match parse_http_headers(&headers) {
+                Ok(h) => h,
+                Err(e) => return close(1006, &e, false),
+            };
+            let protocols: Vec<String> = serde_json::from_str(&protocols).unwrap_or_default();
+            let Ok(seed) = <[u8; 16]>::try_from(seed.as_slice()) else { return close(1006, "随机种子应当是 16 字节", false) };
+            match node.websocket(&device, &service, &path, &headers, &protocols, seed).await {
+                Err(e) => close(1006, &e.message, false),
+                Ok(ws) => {
+                    let _ = on_open.call1(&JsValue::NULL, &JsValue::from_str(&ws.protocol));
+                    let mut ui = JsWebSocket { on_message, rx };
+                    let end = ws.run(&mut ui).await;
+                    close(end.code, &end.reason, end.clean);
+                }
+            }
+        });
+        WebSocketHandle { tx }
+    }
+
     /// 打开一台设备上的终端会话（不存在时创建）。
     ///
     /// `on_output(Uint8Array)` 显示输出；`on_notice(string)` 在连接中断（"reconnecting"）和恢复（"reconnected"）时调用；
@@ -528,6 +581,90 @@ impl DesktopUi for JsDesktop {
 
     async fn event(&mut self) -> DesktopInput {
         self.rx.recv().await.unwrap_or(DesktopInput::Leave)
+    }
+}
+
+/// 流式回应（M13.1，R115）。
+#[wasm_bindgen]
+pub struct HttpStream {
+    inner: Rc<RefCell<Option<WebHttpStream<<IrohTransport as Transport>::Conn>>>>,
+}
+
+#[wasm_bindgen]
+impl HttpStream {
+    pub fn status(&self) -> u16 {
+        self.inner.borrow().as_ref().map_or(0, |s| s.head.status)
+    }
+
+    pub fn reason(&self) -> String {
+        self.inner.borrow().as_ref().map_or_else(String::new, |s| s.head.reason.clone())
+    }
+
+    /// JSON 的 [[名字, 值], ...]。
+    pub fn headers(&self) -> String {
+        self.inner.borrow().as_ref().map_or_else(|| "[]".into(), |s| serde_json::to_string(&s.head.headers).unwrap_or_else(|_| "[]".into()))
+    }
+
+    /// 下一段正文：Promise 的结果是 Uint8Array，正文结束时是 undefined。不要同时调用两次。
+    pub fn next(&self) -> js_sys::Promise {
+        let inner = self.inner.clone();
+        future_to_promise(async move {
+            let Some(mut s) = inner.borrow_mut().take() else { return Ok(JsValue::UNDEFINED) };
+            let r = s.next().await;
+            match r {
+                Ok(Some(part)) => {
+                    *inner.borrow_mut() = Some(s);
+                    Ok(js_sys::Uint8Array::from(part.as_slice()).into())
+                }
+                Ok(None) => Ok(JsValue::UNDEFINED),
+                Err(e) => Err(js_err(e).into()),
+            }
+        })
+    }
+
+    /// 不再取：关掉到服务的连接。
+    pub fn cancel(&self) {
+        self.inner.borrow_mut().take();
+    }
+}
+
+/// 一个打开的 WebSocket：把要发的消息和关闭交给网页节点核心。丢掉它（`free()`）相当于以 1001 关闭。
+#[wasm_bindgen]
+pub struct WebSocketHandle {
+    tx: mpsc::UnboundedSender<WsInput>,
+}
+
+#[wasm_bindgen]
+impl WebSocketHandle {
+    pub fn send_text(&self, text: String) {
+        let _ = self.tx.send(WsInput::Send(WsMessage::Text(text)));
+    }
+
+    pub fn send_binary(&self, data: Vec<u8>) {
+        let _ = self.tx.send(WsInput::Send(WsMessage::Binary(data)));
+    }
+
+    pub fn close(&self, code: u16, reason: String) {
+        let _ = self.tx.send(WsInput::Close(code, reason));
+    }
+}
+
+struct JsWebSocket {
+    on_message: Function,
+    rx: mpsc::UnboundedReceiver<WsInput>,
+}
+
+impl WebSocketUi for JsWebSocket {
+    fn message(&mut self, msg: WsMessage) {
+        let (data, is_text): (JsValue, bool) = match msg {
+            WsMessage::Text(t) => (JsValue::from_str(&t), true),
+            WsMessage::Binary(b) => (js_sys::Uint8Array::from(b.as_slice()).into(), false),
+        };
+        let _ = self.on_message.call2(&JsValue::NULL, &data, &JsValue::from(is_text));
+    }
+
+    async fn event(&mut self) -> WsInput {
+        self.rx.recv().await.unwrap_or(WsInput::Close(1001, String::new()))
     }
 }
 

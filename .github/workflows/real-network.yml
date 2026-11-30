@@ -1,0 +1,201 @@
+name: Real network check
+
+# M7.0：两台不在同一网络的机器（GitHub 的 Linux 和 macOS runner）经公共中继和地址发现组网，
+# 走一遍 docs/real-network-check.md，结果写进运行摘要和 report artifact。只手动触发。
+# 两个 job 同时跑，经本次运行的 artifact 交换加入码（join-code）和完成信号（admin-done）。
+
+on:
+  workflow_dispatch:
+  # 手动触发要求工作流已经在默认分支上；改了这次检查本身时也在那个分支上跑一次。
+  push:
+    paths:
+      - .github/workflows/real-network.yml
+      - tools/real_network_check.py
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  # 排查为什么没有直连：iroh 的打洞和地址发现日志进 daemon.log（作为 artifact 上传）。
+  NEXUS_LOG: iroh=debug
+
+jobs:
+  member:
+    name: member (macOS)
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: platforms
+      - name: Build nexus
+        run: cargo build --release --locked -p nexus-cli --bin nexus
+      - name: UDP hole punch without nexus (start)
+        run: |
+          mkdir -p "$RUNNER_TEMP/peer"
+          nohup python3 tools/real_network_check.py --bin x --dir "$RUNNER_TEMP/punch" punch run --out "$RUNNER_TEMP/punch-member.json" --peer-file "$RUNNER_TEMP/peer/punch-admin.json" --report "$RUNNER_TEMP/punch-result.json" > "$RUNNER_TEMP/punch.log" 2>&1 &
+          for i in $(seq 1 30); do [ -s "$RUNNER_TEMP/punch-member.json" ] && break; sleep 1; done
+          cat "$RUNNER_TEMP/punch-member.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: punch-member
+          path: ${{ runner.temp }}/punch-member.json
+          retention-days: 1
+      - name: UDP hole punch without nexus (peer address)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for i in $(seq 1 240); do
+            id=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[] | select(.name=="punch-admin") | .id')
+            if [ -n "$id" ]; then
+              gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/punch-peer.zip"
+              unzip -o -q "$RUNNER_TEMP/punch-peer.zip" -d "$RUNNER_TEMP/peer"
+              break
+            fi
+            sleep 3
+          done
+          for i in $(seq 1 60); do [ -s "$RUNNER_TEMP/punch-result.json" ] && break; sleep 1; done
+          cat "$RUNNER_TEMP/punch.log"
+      - name: Start daemon
+        run: python3 tools/real_network_check.py --bin target/release/nexus --dir "$RUNNER_TEMP/nx" member start
+      - name: Wait for admin to be ready
+        # 加入码 10 分钟内有效：等管理设备的常驻程序起来再生成。
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for i in $(seq 1 240); do
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[].name' | grep -qx admin-ready && exit 0
+            sleep 5
+          done
+          echo "等不到 admin 起来"; exit 1
+      - name: Join
+        run: python3 tools/real_network_check.py --bin target/release/nexus --dir "$RUNNER_TEMP/nx" member join --code-file "$RUNNER_TEMP/join-code.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: join-code
+          path: ${{ runner.temp }}/join-code.json
+          retention-days: 1
+      - name: Wait for admin while serving
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 tools/real_network_check.py --bin target/release/nexus --dir "$RUNNER_TEMP/nx" member serve --done-file "$RUNNER_TEMP/admin-done" &
+          serve=$!
+          # 管理设备上传 admin-done 之后，写出 done 文件，让 serve 结束。
+          for i in $(seq 1 360); do
+            if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[].name' | grep -qx admin-done; then
+              touch "$RUNNER_TEMP/admin-done"; break
+            fi
+            kill -0 $serve 2>/dev/null || break
+            sleep 5
+          done
+          touch "$RUNNER_TEMP/admin-done"
+          wait $serve
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: member-log
+          path: |
+            ${{ runner.temp }}/nx/daemon.log
+            ${{ runner.temp }}/punch-result.json
+          retention-days: 30
+
+  admin:
+    name: admin (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: real-network
+      - name: Build nexus
+        run: cargo build --release --locked -p nexus-cli --bin nexus
+      - name: UDP hole punch without nexus (start)
+        run: |
+          mkdir -p "$RUNNER_TEMP/peer"
+          nohup python3 tools/real_network_check.py --bin x --dir "$RUNNER_TEMP/punch" punch run --out "$RUNNER_TEMP/punch-admin.json" --peer-file "$RUNNER_TEMP/peer/punch-member.json" --report "$RUNNER_TEMP/punch-result.json" > "$RUNNER_TEMP/punch.log" 2>&1 &
+          for i in $(seq 1 30); do [ -s "$RUNNER_TEMP/punch-admin.json" ] && break; sleep 1; done
+          cat "$RUNNER_TEMP/punch-admin.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: punch-admin
+          path: ${{ runner.temp }}/punch-admin.json
+          retention-days: 1
+      - name: UDP hole punch without nexus (peer address)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for i in $(seq 1 240); do
+            id=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[] | select(.name=="punch-member") | .id')
+            if [ -n "$id" ]; then
+              gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/punch-peer.zip"
+              unzip -o -q "$RUNNER_TEMP/punch-peer.zip" -d "$RUNNER_TEMP/peer"
+              break
+            fi
+            sleep 3
+          done
+          for i in $(seq 1 60); do [ -s "$RUNNER_TEMP/punch-result.json" ] && break; sleep 1; done
+          cat "$RUNNER_TEMP/punch.log"
+      - name: Start daemon
+        run: python3 tools/real_network_check.py --bin target/release/nexus --dir "$RUNNER_TEMP/nx" admin start
+      - name: Signal ready
+        run: echo ready > "$RUNNER_TEMP/admin-ready"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: admin-ready
+          path: ${{ runner.temp }}/admin-ready
+          retention-days: 1
+      - name: Wait for the join code
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for i in $(seq 1 240); do
+            id=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[] | select(.name=="join-code") | .id')
+            if [ -n "$id" ]; then
+              gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/code.zip"
+              unzip -o -q "$RUNNER_TEMP/code.zip" -d "$RUNNER_TEMP"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "等不到 member 的加入码"; exit 1
+      - name: Approve and measure
+        run: python3 tools/real_network_check.py --bin target/release/nexus --dir "$RUNNER_TEMP/nx" admin approve --code-file "$RUNNER_TEMP/join-code.json" --report "$RUNNER_TEMP/report.json" --block-udp
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '## Real network check (M7.0)'
+            echo
+            echo '```json'
+            cat "$RUNNER_TEMP/report.json" 2>/dev/null || echo '{"error": "没有报告"}'
+            echo '```'
+            echo
+            echo '### UDP hole punch without nexus (admin side)'
+            echo '```json'
+            cat "$RUNNER_TEMP/punch-result.json" 2>/dev/null || echo '{"error": "没有结果"}'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: report
+          path: |
+            ${{ runner.temp }}/report.json
+            ${{ runner.temp }}/punch-result.json
+            ${{ runner.temp }}/nx/daemon.log
+          retention-days: 30
+      - name: Signal done
+        if: always()
+        run: echo done > "$RUNNER_TEMP/admin-done"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: admin-done
+          path: ${{ runner.temp }}/admin-done
+          retention-days: 1

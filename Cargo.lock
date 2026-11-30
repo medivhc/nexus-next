@@ -3178,6 +3178,7 @@ dependencies = [
  "des",
  "proptest",
  "serde",
+ "sha1",
 ]
 
 [[package]]

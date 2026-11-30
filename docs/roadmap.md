@@ -31,7 +31,7 @@
 
 | 编号 | 交付 | 完成时能演示的 |
 | --- | --- | --- |
-| M7.0 | 真实网络验证（需要两台不同网络的设备，用户配合） | 按清单在家里和公司/手机热点之间走一遍，记录直连/中继、上手时间、断网恢复；发现的问题进 M7.x |
+| M7.0（部分） | 真实网络验证：2026-11-30 在 GitHub 的 Linux、macOS runner 之间完成（经中继，见 docs/real-network-check.md）；直连打洞、家庭网络与蜂窝待真实设备 | 按清单在家里和公司/手机热点之间走一遍，记录直连/中继、上手时间、断网恢复；发现的问题进 M7.x |
 | M7.1（完成） | 相邻版本互通 | 一台设备升级到新版本，另一台还是旧版本，`ls`、`ssh`、`exec`、`drive sync` 照常；旧版本遇到不认识的请求明确报「对方版本较新，这项功能要升级」而不是断开 |
 | M7.2（完成） | 终端会话在常驻程序重启后保留 | 会话由独立的持有进程管理；`nexus ssh home` 里跑着 `top`，home 上重启常驻程序，客户端几秒内自动接回，屏幕内容还在 |
 | M7.3（完成） | 升级与回滚 | `nexus upgrade --file` 校验、替换、重启（下载交给浏览器或 curl：仓库是私有的）；新版本限定时间内连不上网络就退回上一版；会话不断（依赖 M7.2） |
@@ -83,6 +83,12 @@ M7.1 要先定下兼容规则：请求和回应带能力列表或可忽略的扩
 | M12.2 ✅ | 网页节点上的审批卡片和倒计时，通行密钥按 `approval.*` 授权审批（R96，`docs/feature-points/M12.2.md`，`crates/nexus-cli/tests/web_approval.rs`） |
 | M12.3 ✅ | Android 上的通知和一键放行、拒绝（R96，`docs/feature-points/M12.3.md`，`tools/android_approval_e2e.py` 在 redroid 上通过） |
 | M12.4 ✅ | 所有可能触发审批的操作都能带理由（全局 `--reason`、MCP 工具的 `reason`、本机工作区与 Vault 读取也能等审批）、记住裁决一段时间（`deny --remember`、`approval rules`）、`nexus run --secret` 把 Vault 秘密注入进程，协议 19.8（R116–R118，`docs/feature-points/M12.4.md`，`crates/nexus-cli/tests/approval_reason.rs`） |
+
+## 网页服务补齐（M13.1）
+
+| 编号 | 交付 |
+| --- | --- |
+| M13.1 ✅ | 网页里打开的服务支持 WebSocket（R114）和流式回应（R115），Jupyter 一类的服务能在浏览器里用；协议不变（`docs/feature-points/M13.1.md`，`crates/nexus-cli/tests/web_live.rs`，`tools/web-e2e`） |
 
 ## 网络运行时：日常替代、省电与调试（N0–N6）
 

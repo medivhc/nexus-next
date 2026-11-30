@@ -1,5 +1,6 @@
 //! 网页里打开已发布的网页服务（M8.2，R71）：经 Nexus 连到服务，发一个 HTTP/1.1 请求，读完回应。
-//! 功能点见 docs/feature-points/M8.2.md。拼装和解析是纯函数，单独测试。
+//! 流式回应（M13.1，R115）：头一到就返回，正文一段一段取。
+//! 功能点见 docs/feature-points/M8.2.md、M13.1.md。拼装和解析是纯函数，单独测试。
 
 use crate::node::WebNode;
 use crate::unreachable;
@@ -31,14 +32,14 @@ pub struct HttpResponse {
 }
 
 /// 逐跳的头：只对一段连接有意义，不转发。
-fn hop_by_hop(name: &str) -> bool {
+pub(crate) fn hop_by_hop(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
         "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "te" | "trailer" | "upgrade" | "host" | "content-length"
     )
 }
 
-fn invalid(msg: impl Into<String>) -> WireError {
+pub(crate) fn invalid(msg: impl Into<String>) -> WireError {
     WireError::new(ErrorCode::InvalidInput, msg)
 }
 
@@ -70,10 +71,10 @@ pub fn encode_request(method: &str, path: &str, headers: &[(String, String)], bo
 }
 
 /// 回应的头：状态码、说明、头，和正文从哪里开始。
-type Head = (u16, String, Vec<(String, String)>, usize);
+pub(crate) type Head = (u16, String, Vec<(String, String)>, usize);
 
 /// 解析回应的头；还没到齐时为 `None`。
-fn parse_head(buf: &[u8]) -> Result<Option<Head>, String> {
+pub(crate) fn parse_head(buf: &[u8]) -> Result<Option<Head>, String> {
     let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
         return if buf.len() > 64 * 1024 { Err("回应头太长".into()) } else { Ok(None) };
     };
@@ -95,7 +96,7 @@ fn parse_head(buf: &[u8]) -> Result<Option<Head>, String> {
     Ok(Some((status, reason, headers, end + 4)))
 }
 
-fn get<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+pub(crate) fn get<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
     headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
 }
 
@@ -199,6 +200,174 @@ pub(crate) async fn exchange<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + U
     }
 }
 
+/// 流式回应的头（R115）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpHead {
+    pub status: u16,
+    pub reason: String,
+    /// 去掉了逐跳的头。
+    pub headers: Vec<(String, String)>,
+}
+
+/// 分块传输解析到哪里了。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Chunk {
+    /// 等分块大小那一行。
+    Size,
+    /// 这一块还剩多少字节。
+    Data(u64),
+    /// 一块之后的换行。
+    End,
+    /// 最后一块之后的附加头，到空行为止。
+    Trailer,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Framing {
+    /// 还剩多少字节。
+    Length(u64),
+    Chunked(Chunk),
+    /// 读到连接结束。
+    Close,
+    Done,
+}
+
+/// 流式回应的正文：逐段喂入读到的字节，得到解出的正文。没有大小上限（R115）。
+#[derive(Clone, Debug)]
+pub struct BodyDecoder {
+    framing: Framing,
+    /// 分块传输里还没解析完的一行。
+    line: Vec<u8>,
+}
+
+impl BodyDecoder {
+    /// 按回应的头决定正文怎么结束。`head_only`：请求是 HEAD。
+    pub fn new(head_only: bool, status: u16, headers: &[(String, String)]) -> Result<Self, String> {
+        let framing = if head_only || status == 204 || status == 304 || (100..200).contains(&status) {
+            Framing::Done
+        } else if get(headers, "transfer-encoding").is_some_and(|t| t.to_ascii_lowercase().contains("chunked")) {
+            Framing::Chunked(Chunk::Size)
+        } else if let Some(len) = get(headers, "content-length") {
+            let len: u64 = len.parse().map_err(|_| format!("Content-Length 不合法：{len:?}"))?;
+            if len == 0 { Framing::Done } else { Framing::Length(len) }
+        } else {
+            Framing::Close
+        };
+        Ok(Self { framing, line: Vec::new() })
+    }
+
+    /// 正文已经完整。
+    pub fn done(&self) -> bool {
+        self.framing == Framing::Done
+    }
+
+    /// 喂入读到的字节，返回解出的正文（可能是空的）。正文完整以后多出来的字节丢掉。
+    pub fn feed(&mut self, mut input: &[u8]) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        while !input.is_empty() {
+            match self.framing {
+                Framing::Done => break,
+                Framing::Close => {
+                    out.extend_from_slice(input);
+                    break;
+                }
+                Framing::Length(left) => {
+                    let n = (left as usize).min(input.len());
+                    out.extend_from_slice(&input[..n]);
+                    input = &input[n..];
+                    self.framing = if left == n as u64 { Framing::Done } else { Framing::Length(left - n as u64) };
+                }
+                Framing::Chunked(Chunk::Data(left)) => {
+                    let n = (left as usize).min(input.len());
+                    out.extend_from_slice(&input[..n]);
+                    input = &input[n..];
+                    self.framing = Framing::Chunked(if left == n as u64 { Chunk::End } else { Chunk::Data(left - n as u64) });
+                }
+                Framing::Chunked(state) => {
+                    // 按行处理：大小、块后的换行、附加头。
+                    let Some(nl) = input.iter().position(|&b| b == b'\n') else {
+                        self.line.extend_from_slice(input);
+                        if self.line.len() > 8 * 1024 {
+                            return Err("分块传输的一行太长".into());
+                        }
+                        break;
+                    };
+                    self.line.extend_from_slice(&input[..nl]);
+                    input = &input[nl + 1..];
+                    let line = std::mem::take(&mut self.line);
+                    let line = line.strip_suffix(b"\r").unwrap_or(&line);
+                    self.framing = match state {
+                        Chunk::Size => {
+                            let text = std::str::from_utf8(line).map_err(|_| "分块大小不合法".to_string())?;
+                            let hex = text.split(';').next().unwrap_or_default().trim();
+                            let size = u64::from_str_radix(hex, 16).map_err(|_| format!("分块大小不合法：{text:?}"))?;
+                            Framing::Chunked(if size == 0 { Chunk::Trailer } else { Chunk::Data(size) })
+                        }
+                        Chunk::End if line.is_empty() => Framing::Chunked(Chunk::Size),
+                        Chunk::End => return Err("分块后面缺少换行".into()),
+                        Chunk::Trailer if line.is_empty() => Framing::Done,
+                        Chunk::Trailer => Framing::Chunked(Chunk::Trailer),
+                        Chunk::Data(_) => unreachable!("上面处理了"),
+                    };
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// 连接结束了：只有读到结束为止的正文，或已经完整的，才算正常结束。
+    pub fn eof(&self) -> Result<(), String> {
+        match self.framing {
+            Framing::Done | Framing::Close => Ok(()),
+            Framing::Length(_) => Err("正文还没读完连接就结束了".into()),
+            Framing::Chunked(_) => Err("分块传输还没结束连接就结束了".into()),
+        }
+    }
+}
+
+/// 一个流式回应（R115）：头已经到了，正文用 [`WebHttpStream::next`] 一段一段取。丢掉它就关闭到服务的连接。
+pub struct WebHttpStream<C: Connection> {
+    pub head: HttpHead,
+    _conn: C,
+    stream: C::Stream,
+    decoder: BodyDecoder,
+    /// 和头一起读到的正文。
+    first: Vec<u8>,
+    what: String,
+    ended: bool,
+}
+
+impl<C: Connection> WebHttpStream<C> {
+    /// 下一段正文；正文结束时为 `None`。
+    pub async fn next(&mut self) -> Result<Option<Vec<u8>>, WireError> {
+        if !self.first.is_empty() {
+            return Ok(Some(std::mem::take(&mut self.first)));
+        }
+        let mut chunk = vec![0u8; 64 * 1024];
+        loop {
+            if self.ended || self.decoder.done() {
+                if !self.ended {
+                    self.ended = true;
+                    let _ = self.stream.shutdown().await;
+                }
+                return Ok(None);
+            }
+            let n = self.stream.read(&mut chunk).await.map_err(unreachable)?;
+            if n == 0 {
+                self.ended = true;
+                return match self.decoder.eof() {
+                    Ok(()) => Ok(None),
+                    Err(m) => Err(WireError::new(ErrorCode::Unreachable, format!("{} 的回应：{m}", self.what))),
+                };
+            }
+            let out = self.decoder.feed(&chunk[..n]).map_err(|m| WireError::new(ErrorCode::Unreachable, format!("{} 的回应：{m}", self.what)))?;
+            if !out.is_empty() {
+                return Ok(Some(out));
+            }
+        }
+    }
+}
+
 impl<T: Transport> WebNode<T> {
     /// 服务说明里的协议。记下来，同一个服务的后续请求不用再问；问不到时 `None`。
     pub(crate) async fn svc_proto(&self, device: &str, service: &str) -> Option<String> {
@@ -241,13 +410,60 @@ impl<T: Transport> WebNode<T> {
     pub async fn http(&self, device: &str, service: &str, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<HttpResponse, WireError> {
         // 先检查请求本身：不合法的不用连接。
         encode_request(method, path, headers, body)?;
-        // 只对网页服务：说明里的协议不是 http 的不发（没有授权时列表里没有它，下面连接时由设备判定）。
-        if let Some(p) = self.svc_proto(device, service).await.filter(|p| p != "http") {
-            return Err(invalid(format!("{device}/{service} 不是网页服务（协议 {p}），用 nexus connect 连接它")));
-        }
+        self.check_web_service(device, service).await?;
         let (_conn, mut stream) = self.svc_stream(device, service).await?;
         let req = WebHttpRequest { method: method.to_string(), path: path.to_string(), headers: headers.to_vec(), body: body.to_vec() };
         exchange(&mut stream, &req, &format!("{device}/{service}")).await
+    }
+}
+
+impl<T: Transport> WebNode<T> {
+    /// 经 Nexus 向设备上的网页服务发一个 HTTP 请求，回应的头一到就返回，正文由调用方一段一段取（R115）。不跟随跳转。
+    pub async fn http_stream(
+        &self,
+        device: &str,
+        service: &str,
+        method: &str,
+        path: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+    ) -> Result<WebHttpStream<T::Conn>, WireError> {
+        let request = encode_request(method, path, headers, body)?;
+        self.check_web_service(device, service).await?;
+        let (conn, mut stream) = self.svc_stream(device, service).await?;
+        let what = format!("{device}/{service}");
+        stream.write_all(&request).await.map_err(unreachable)?;
+        let bad = |m: String| WireError::new(ErrorCode::Unreachable, format!("{what} 的回应：{m}"));
+        let mut buf = Vec::new();
+        let mut chunk = vec![0u8; 64 * 1024];
+        let (status, reason, raw_headers, rest) = loop {
+            match parse_head(&buf).map_err(bad)? {
+                // 中间的 1xx 回应跳过。
+                Some((status, _, _, start)) if (100..200).contains(&status) && status != 101 => {
+                    buf.drain(..start);
+                    continue;
+                }
+                Some((status, reason, headers, start)) => break (status, reason, headers, buf.split_off(start)),
+                None => {}
+            }
+            let n = stream.read(&mut chunk).await.map_err(unreachable)?;
+            if n == 0 {
+                return Err(bad("回应还没读完连接就结束了".into()));
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        };
+        let mut decoder = BodyDecoder::new(method.eq_ignore_ascii_case("HEAD"), status, &raw_headers).map_err(bad)?;
+        let first = decoder.feed(&rest).map_err(bad)?;
+        let headers = raw_headers.into_iter().filter(|(k, _)| !hop_by_hop(k)).collect();
+        Ok(WebHttpStream { head: HttpHead { status, reason, headers }, _conn: conn, stream, decoder, first, what, ended: false })
+    }
+
+    /// 只对网页服务：说明里的协议不是 http 的不发（没有授权时列表里没有它，连接时由设备判定）。
+    pub(crate) async fn check_web_service(&self, device: &str, service: &str) -> Result<(), WireError> {
+        match self.svc_proto(device, service).await.filter(|p| p != "http") {
+            Some(p) => Err(invalid(format!("{device}/{service} 不是网页服务（协议 {p}），用 nexus connect 连接它"))),
+            None => Ok(()),
+        }
     }
 }
 
@@ -295,5 +511,57 @@ mod tests {
         assert_eq!(parse_response(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n", false, true).unwrap().unwrap().body, b"");
         assert!(parse_response(b"SSH-2.0-OpenSSH\r\n\r\n", true, false).is_err());
         assert!(parse_response(b"HTTP/1.1 200 OK\r\nContent-Length: 99999999999\r\n\r\n", false, false).unwrap_err().contains("MiB"));
+    }
+
+    fn decode_all(head: &str, body: &[u8], step: usize) -> Result<(Vec<u8>, bool), String> {
+        let raw = format!("HTTP/1.1 200 OK\r\n{head}\r\n");
+        let (status, _, headers, _) = parse_head(raw.as_bytes()).unwrap().unwrap();
+        let mut d = BodyDecoder::new(false, status, &headers)?;
+        let mut out = Vec::new();
+        for part in body.chunks(step.max(1)) {
+            out.extend(d.feed(part)?);
+        }
+        Ok((out, d.done()))
+    }
+
+    #[test]
+    fn streamed_bodies_decode_byte_by_byte() {
+        let chunked = b"3\r\nabc\r\n2;ext=1\r\nde\r\n0\r\nX-T: 1\r\n\r\nEXTRA";
+        for step in [1, 2, 5, 100] {
+            assert_eq!(decode_all("Transfer-Encoding: chunked\r\n", chunked, step).unwrap(), (b"abcde".to_vec(), true), "step {step}");
+            assert_eq!(decode_all("Content-Length: 5\r\n", b"helloEXTRA", step).unwrap(), (b"hello".to_vec(), true));
+            assert_eq!(decode_all("", b"until close", step).unwrap(), (b"until close".to_vec(), false));
+        }
+        // 还没结束：已经到的部分先交出来。
+        assert_eq!(decode_all("Transfer-Encoding: chunked\r\n", b"5\r\nhel", 1).unwrap(), (b"hel".to_vec(), false));
+        let mut d = BodyDecoder::new(false, 200, &[("Transfer-Encoding".into(), "chunked".into())]).unwrap();
+        d.feed(b"5\r\nhel").unwrap();
+        assert!(d.eof().is_err());
+        assert!(BodyDecoder::new(false, 200, &[]).unwrap().eof().is_ok());
+        assert!(decode_all("Transfer-Encoding: chunked\r\n", b"zz\r\n", 1).is_err());
+        assert!(decode_all("Transfer-Encoding: chunked\r\n", b"1\r\nab\r\n", 1).is_err());
+        // 没有正文的回应
+        assert!(BodyDecoder::new(true, 200, &[("Content-Length".into(), "9".into())]).unwrap().done());
+        assert!(BodyDecoder::new(false, 304, &[]).unwrap().done());
+        assert!(BodyDecoder::new(false, 200, &[("Content-Length".into(), "0".into())]).unwrap().done());
+    }
+
+    #[test]
+    fn streamed_bodies_have_no_size_limit() {
+        let len = MAX_RESPONSE as u64 + 10;
+        let mut d = BodyDecoder::new(false, 200, &[("Content-Length".into(), len.to_string())]).unwrap();
+        let block = vec![0u8; 1 << 20];
+        let mut total = 0u64;
+        while !d.done() {
+            total += d.feed(&block).unwrap().len() as u64;
+        }
+        assert_eq!(total, len);
+        let mut d = BodyDecoder::new(false, 200, &[("Transfer-Encoding".into(), "chunked".into())]).unwrap();
+        let mut got = d.feed(format!("{:x}\r\n", len).as_bytes()).unwrap().len() as u64;
+        while got < len {
+            got += d.feed(&block[..block.len().min((len - got) as usize)]).unwrap().len() as u64;
+        }
+        assert_eq!(d.feed(b"\r\n0\r\n\r\n").unwrap(), b"");
+        assert!(d.done());
     }
 }

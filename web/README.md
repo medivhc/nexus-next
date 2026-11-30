@@ -1,6 +1,6 @@
 # 网页节点的页面
 
-- `index.html`、`app.js`、`share.mjs`、`desktop.mjs`（M11.6 远程桌面的键码换算与绘制）、`app.css`：页面本身（含 M9.1 临时分享访客视图 `#share=...`）。`sw.js`：打开网页服务时的转发程序（Service Worker，M8.2 & M9.1）。通行密钥用浏览器的 WebAuthn 接口；协议、会话、重连都在
+- `index.html`、`app.js`、`share.mjs`、`desktop.mjs`（M11.6 远程桌面的键码换算与绘制）、`app.css`：页面本身（含 M9.1 临时分享访客视图 `#share=...`）。`sw.js`：打开网页服务时的转发程序（Service Worker，M8.2 & M9.1；M13.1 起回应流式交回）。`svc-ws.js`：注入到服务页面里的 WebSocket（M13.1）。通行密钥用浏览器的 WebAuthn 接口；协议、会话、重连都在
   WebAssembly 里的网页节点核心（`crates/nexus-web`，包装 `crates/nexus-web-core`）。
 - 构建：`tools/build-web.sh`，产物在 `web/dist`。
 - 前端单元测试：`node --test web/share.test.mjs web/desktop.test.mjs`。
@@ -24,7 +24,7 @@ node run.mjs --nexus ../../target/release/nexus --dist ../../web/dist
 ```
 
 laptop 以开发用的锚点运行，浏览器经它取页面、经它的中继连 laptop 和 home。
-覆盖：登记、登录、进会话、离开后会话还在、浏览工作区（目录、文本和图片预览、下载）、打开网页服务（新标签页、图片、绝对路径的脚本和链接、不认得的令牌）、页面冻结 20 秒后自动恢复、关闭后不留存储且设备上的客户端离开、临时分享（免登录打开 `#share=...` 浏览目录与预览文件、页内打开网页服务、只读观看终端、撤销后失效提示）、
+覆盖：登记、登录、进会话、离开后会话还在、浏览工作区（目录、文本和图片预览、下载）、打开网页服务（新标签页、图片、绝对路径的脚本和链接、不认得的令牌、服务页面里的 WebSocket 和事件流）、页面冻结 20 秒后自动恢复、关闭后不留存储且设备上的客户端离开、临时分享（免登录打开 `#share=...` 浏览目录与预览文件、页内打开网页服务、只读观看终端、撤销后失效提示）、
 WebAssembly 体积预算（gzip ≤ 1.2 MB）、上手步骤和耗时。
 
 | 日期 | 结果（云端机器 Ubuntu 24.04，Chrome 无头模式，每次连续 3 次） |
