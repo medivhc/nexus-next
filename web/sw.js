@@ -91,8 +91,9 @@ self.addEventListener("fetch", (event) => {
     const target = await targetOf(event);
     if (!target) return fetch(event.request);
     // 服务的页面里点了绝对路径的链接：地址换到 /svc/<令牌>/ 下面，之后刷新、再点链接都还在这个服务里。
+    // 用 307：表单的 POST 跳转后仍是 POST、请求体不丢（302 会被浏览器改成 GET）。
     if (event.request.mode === "navigate" && !split(event.request.url)) {
-      return Response.redirect(new URL(`${PREFIX}${target.token}${target.path}`, self.location.origin).href, 302);
+      return Response.redirect(new URL(`${PREFIX}${target.token}${target.path}`, self.location.origin).href, 307);
     }
     try { return await forward(event, target); } catch (e) { return plain(502, String(e && e.message ? e.message : e)); }
   })());

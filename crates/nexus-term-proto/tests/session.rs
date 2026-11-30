@@ -441,3 +441,29 @@ fn split_characters_lose_nothing() {
     assert_eq!(snapshot(h.session.screen()), snapshot(reference.screen()));
     assert_eq!(snapshot(h.peer(1).term.screen()), snapshot(reference.screen()));
 }
+
+/// 没有客户端时，会话自己回答光标位置的查询（`ESC[6n`）：Windows 的 ConPTY 启动时先问，得不到回答就不输出。
+#[test]
+fn cursor_query_without_clients_is_answered() {
+    let mut h = Harness::new(1 << 20);
+    h.apply(Event::PtyOutput(b"ab\r\ncd\x1b[6n".to_vec()));
+    assert_eq!(h.pty_input, b"\x1b[2;3R".to_vec());
+}
+
+/// 查询被拆在两块输出里也只回答一次，位置是查询那一刻的。
+#[test]
+fn split_cursor_query_is_answered_once() {
+    let mut h = Harness::new(1 << 20);
+    h.apply(Event::PtyOutput(b"x\x1b[".to_vec()));
+    h.apply(Event::PtyOutput(b"6nyz".to_vec()));
+    assert_eq!(h.pty_input, b"\x1b[1;2R".to_vec());
+}
+
+/// 有客户端连着时由客户端的终端回答，会话不重复回答。
+#[test]
+fn cursor_query_with_a_client_is_left_to_the_client() {
+    let mut h = Harness::new(1 << 20);
+    h.apply(Event::Attach { client: 1, size: SIZE });
+    h.apply(Event::PtyOutput(b"\x1b[6n".to_vec()));
+    assert!(h.pty_input.is_empty());
+}

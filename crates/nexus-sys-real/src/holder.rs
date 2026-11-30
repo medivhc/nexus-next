@@ -309,8 +309,17 @@ async fn hold(data_dir: &Path, name: &str, size: Size, created_at: Timestamp, re
             }
             event = pty.next_event() => match event {
                 PtyEvent::Output(bytes) => {
-                    let _ = screen.handle(nexus_term_proto::Event::PtyOutput(bytes.clone()));
+                    let actions = screen.handle(nexus_term_proto::Event::PtyOutput(bytes.clone()));
                     dirty = true;
+                    // 还没有常驻程序连上来：替它回答光标位置的查询（Windows 的 ConPTY 启动时先问，
+                    // 得不到回答就不输出；这时的输出只进屏幕，查询转不出去）。连着时由常驻程序那边回答。
+                    if conn.is_none() {
+                        for action in actions {
+                            if let nexus_term_proto::Action::WritePty(reply) = action {
+                                pty.write(reply);
+                            }
+                        }
+                    }
                     if let Some((_, up_tx, _)) = conn.as_ref() {
                         // 缓冲满时先等一会儿（正常的背压，比如一次输出很多），对端断开或长时间不读才丢弃连接，
                         // 这样既不会因为一阵大输出断开，也不会被卡死的常驻程序永远挡住 PTY 读取与新常驻程序接管。

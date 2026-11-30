@@ -240,7 +240,22 @@ impl Session {
     }
 
     fn broadcast(&mut self, bytes: Vec<u8>, actions: &mut Vec<Action>) {
-        self.parser.process(&bytes);
+        if self.clients.is_empty() {
+            // 没有客户端的终端替它回答光标位置的查询（DSR 6）：Windows 的 ConPTY 启动时先问，
+            // 得不到回答就一直不输出。有客户端时由客户端的终端回答，这里不重复。
+            // `pending` 保证查询不会被拆在两块里。
+            let mut rest = &bytes[..];
+            while let Some(i) = find(rest, CURSOR_QUERY) {
+                let (upto, after) = rest.split_at(i + CURSOR_QUERY.len());
+                self.parser.process(upto);
+                let (row, col) = self.parser.screen().cursor_position();
+                actions.push(Action::WritePty(format!("\x1b[{};{}R", row + 1, col + 1).into_bytes()));
+                rest = after;
+            }
+            self.parser.process(rest);
+        } else {
+            self.parser.process(&bytes);
+        }
         let ids: Vec<ClientId> = self.clients.keys().copied().collect();
         for id in ids {
             self.send(id, ClientMsg::Output(bytes.clone()), actions);
@@ -281,6 +296,13 @@ impl Session {
         self.parser.screen_mut().set_size(nz(size.rows), nz(size.cols));
         actions.push(Action::ResizePty(size));
     }
+}
+
+/// 终端程序询问光标位置（DSR 6）。
+const CURSOR_QUERY: &[u8] = b"\x1b[6n";
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
 /// 输出里最长的、不在转义序列或多字节字符中间结束的前缀长度。
