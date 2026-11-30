@@ -167,7 +167,7 @@ class Emulator:
                    f'cat {self.remote}/vpn.xml > {PREFS}; chown "$owner" {PREFS}; chmod 660 {PREFS}; '
                    f'printf "%s\\n" {BYPASS} > {BYPASS_FILE}; chown "$owner" {BYPASS_FILE}; chmod 660 {BYPASS_FILE}; '
                    f'restorecon -R {APP}/shared_prefs {APP}/files; appops set {NEXUS} ACTIVATE_VPN allow; '
-                   f'am start -n {NEXUS}/.MainActivity --es name proxy-e2e --es relay disabled '
+                   f'am start -n {NEXUS}/.Automation --es name proxy-e2e --es relay disabled '
                    '--ez discovery false --es power_mode balanced')
         vpn_id = wait_for("Nexus VPN 已启动", self.vpn_id)
         wait_for("VPN 接管 IPv4 和 IPv6", lambda: "0.0.0.0/0 ->" in (agent := self.vpn_agent())
@@ -234,7 +234,7 @@ def check_refusal_and_stop(device, records, refusal, echo):
         raise RuntimeError("测试上游未拒绝 UDP，或目标端收到回退直连的数据报")
     print("UDP 被上游拒绝后，目标端没有收到回退流量", flush=True)
     # NEW_TASK | CLEAR_TASK ensures MainActivity.onCreate receives the stop intent.
-    device.shell(f"am start -f 0x10008000 -n {NEXUS}/.MainActivity --es action stop")
+    device.shell(f"am start -f 0x10008000 -n {NEXUS}/.Automation --es action stop")
     wait_for("停用 Nexus VPN 后系统释放了会话", lambda: not device.vpn_id())
     device.probe(PROXY, "after-stop", echo, "direct-tcp", "direct-udp")
 

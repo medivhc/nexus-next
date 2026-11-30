@@ -226,7 +226,7 @@ class E2E:
             self.check_joining_ui_with_rendezvous(rv.server_port)
 
     def check_joining_ui_with_rendezvous(self, port):
-        self.adb("shell", "am", "start", "-n", f"{PKG}/.MainActivity",
+        self.adb("shell", "am", "start", "-n", f"{PKG}/.Automation",
                  "--es", "name", "phone", "--es", "relay", "disabled",
                  "--es", "rendezvous", f"http://127.0.0.1:{port}/pkarr")
         # 最多 10 次 dump：拿到加入标题+短码就停，绝不多抓。
@@ -320,7 +320,7 @@ class E2E:
         # 应用已在运行时 am start 不会重新走 onCreate，停止指令收不到：先强制停止再带指令拉起。
         self.adb("shell", "am", "force-stop", PKG, check=False)
         time.sleep(1)
-        self.adb("shell", "am", "start", "-n", f"{PKG}/.MainActivity", "--es", "action", "stop")
+        self.adb("shell", "am", "start", "-n", f"{PKG}/.Automation", "--es", "action", "stop")
         deadline = time.time() + 15
         nodes = []
         while time.time() < deadline:
@@ -398,7 +398,7 @@ class E2E:
         # 界面与核心状态错位（界面一直显示「点击启动 VPN」，实际 VPN 已建好）。
         self.adb("shell", "input", "keyevent", "KEYCODE_WAKEUP", check=False)
         self.adb("shell", "settings", "put", "system", "screen_off_timeout", "600000", check=False)
-        self.adb("shell", "am", "start", "-n", f"{PKG}/.MainActivity",
+        self.adb("shell", "am", "start", "-n", f"{PKG}/.Automation",
                  "--es", "name", "phone", "--es", "relay", "disabled")
         deadline = time.time() + 30
         while "ctl.sock" not in self.adb("shell", "ls", APP_DIR, check=False):
@@ -427,7 +427,7 @@ class E2E:
             if attempt == 1:
                 self.adb("shell", "am", "force-stop", PKG, check=False)
                 time.sleep(2)
-                self.adb("shell", "am", "start", "-n", f"{PKG}/.MainActivity", check=False)
+                self.adb("shell", "am", "start", "-n", f"{PKG}/.Automation", check=False)
             deadline = time.time() + (90 if attempt == 0 else 120)
             while time.time() < deadline:
                 if self.phone("status", "home", ok=False).get("online") is True:
@@ -447,7 +447,7 @@ class E2E:
 
     def teardown(self):
         self.adb("shell", "wm", "size", "reset", check=False)
-        self.adb("shell", "am", "start", "-n", f"{PKG}/.MainActivity", "--es", "action", "stop", check=False)
+        self.adb("shell", "am", "start", "-n", f"{PKG}/.Automation", "--es", "action", "stop", check=False)
         self.adb("shell", "am", "force-stop", PKG, check=False)
         if self.daemon:
             self.daemon.send_signal(signal.SIGTERM)

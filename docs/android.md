@@ -18,7 +18,7 @@ ANDROID_HOME=~/android-sdk tools/build-android.sh arm64-v8a          # 真机；
 
 ```sh
 adb install -r target/android/nexus.apk
-adb shell am start -n link.bewith.nexus/.MainActivity --es name phone   # 第一次会弹出 VPN 授权
+adb shell am start -n link.bewith.nexus/.Automation --es name phone   # 第一次会弹出 VPN 授权
 ```
 
 打开应用、同意 VPN 授权后，还没加入网络的手机直接在屏幕上显示加入码（M11.2，`docs/feature-points/M11.2.md`）：
@@ -46,7 +46,9 @@ DNS 引流的公网域名同时支持 TCP 和 UDP。设备出口的 UDP 要求�
 启动时的参数：`--es name <设备名>`、`--es relay default|disabled|<中继地址>`、`--ez discovery true|false`、
 `--ez multipath true|false`（默认 true：请求蜂窝网络在有 Wi-Fi 时也保持在线，见下）。
 `--es rendezvous default|disabled|<碰头服务地址>`（短加入码用；自建网络里是 `https://<锚点>/pkarr`）。
-停止：`adb shell am start -n link.bewith.nexus/.MainActivity --es action stop`。
+停止：`adb shell am start -n link.bewith.nexus/.Automation --es action stop`。
+这些参数只从 `.Automation` 入口生效：它要求 `android.permission.DUMP`，adb shell 有、第三方应用没有。
+从图标或其他应用打开 `MainActivity` 时带的这些参数一律忽略，别的应用不能停掉 VPN、改电源模式或换中继。
 核心的日志在 `/data/data/link.bewith.nexus/files/daemon.log`；数据目录里放一个名为 `trace` 的文件，
 下次启动时各个库的调试日志也会写进去。
 

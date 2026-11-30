@@ -75,7 +75,7 @@
 - **TC-N1-11 & TC-N2-02/03/04**：
   1. 执行 `tools/build-android.sh x86_64` 编译 `target/android/nexus.apk`（验证 Rust JNI + Java `javac/d8/aapt2/apksigner` 无报错）。
   2. `adb install -r target/android/nexus.apk` 安装到 InstaBox `redroid` (`Android 14`)。
-  3. 默认启动 `am start -n link.bewith.nexus/.MainActivity --es name phone-n1 --es relay disabled --ez discovery false`，验证 `logcat` 输出 `电源模式：balanced（不主动保持蜂窝）`，且核心套接字 `ctl.sock` 正常就绪。
+  3. 默认启动 `am start -n link.bewith.nexus/.Automation --es name phone-n1 --es relay disabled --ez discovery false`，验证 `logcat` 输出 `电源模式：balanced（不主动保持蜂窝）`，且核心套接字 `ctl.sock` 正常就绪。
   4. 发送 `--es power_mode realtime` 切换电源模式，验证日志切换至 `realtime` 且应用无崩溃；再切回 `balanced` 验证回调释放。
   5. 发送 `--es action stop`，验证 5 秒内 VPN 停止、`daemon.log` 记录 `nexus: 已停止`。
 

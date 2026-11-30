@@ -27,6 +27,10 @@ pub(crate) struct StoredShare {
     pub max_uses: Option<u32>,
     pub uses: u32,
     pub revoked: bool,
+    /// 有次数上限时，打开过这项分享（扣过次数）的访客。后续的读取、连接、观看只认这些访客，
+    /// 否则拿到令牌的人跳过打开就不受 `--max-uses` 限制。
+    #[serde(default)]
+    pub opened: Vec<NodeId>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -139,6 +143,7 @@ impl<T: Transport, S: System> Node<T, S> {
             max_uses,
             uses: 0,
             revoked: false,
+            opened: Vec::new(),
         };
         self.shares.borrow_mut().entries.insert(id.clone(), stored);
         self.save_shares()?;
@@ -232,14 +237,17 @@ impl<T: Transport, S: System> Node<T, S> {
                 self.audit_share(peer, &id, capability, &res, Outcome::Deny(DenyReason::NoMatchingGrant));
                 return Err(err(ErrorCode::Denied, "这项分享的使用次数已用完"));
             }
-            if !consume && entry.uses > max {
+            if !consume && !entry.opened.contains(&peer) {
                 drop(store);
                 self.audit_share(peer, &id, capability, &res, Outcome::Deny(DenyReason::NoMatchingGrant));
-                return Err(err(ErrorCode::Denied, "这项分享的使用次数已用完"));
+                return Err(err(ErrorCode::Denied, "这项分享有次数限制，要先打开分享链接"));
             }
         }
         if consume {
             entry.uses = entry.uses.saturating_add(1);
+            if entry.max_uses.is_some() && !entry.opened.contains(&peer) {
+                entry.opened.push(peer);
+            }
         }
         let snapshot = entry.clone();
         drop(store);

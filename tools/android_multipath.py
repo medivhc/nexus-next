@@ -135,7 +135,7 @@ class MP:
             self.root("chmod", "-R", "a+rwX", self.home_dir)
         self.home("init", "--name", "home")
 
-        self.adb("shell", "am", "start", "-n", f"{PKG}/.MainActivity",
+        self.adb("shell", "am", "start", "-n", f"{PKG}/.Automation",
                  "--es", "name", "phone", "--es", "relay", "disabled", "--ez", "discovery", "false")
         deadline = time.time() + 30
         while "ctl.sock" not in self.adb("shell", "ls", APP_DIR, check=False):
@@ -154,7 +154,7 @@ class MP:
         if self.ticker:
             self.ticker.kill()
         self.adb("shell", "pkill -f 'nexus.*exec home'", check=False)
-        self.adb("shell", "am", "start", "-n", f"{PKG}/.MainActivity", "--es", "action", "stop", check=False)
+        self.adb("shell", "am", "start", "-n", f"{PKG}/.Automation", "--es", "action", "stop", check=False)
         self.adb("shell", "am", "force-stop", PKG, check=False)
         if self.daemon:
             self.root("pkill", "-f", f"daemon --name home --relay disabled", check=False)

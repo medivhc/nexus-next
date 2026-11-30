@@ -424,7 +424,9 @@ impl AsyncRead for PacketPipe {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         match self.rx.poll_recv(cx) {
             Poll::Ready(Some(p)) => {
-                buf.put_slice(&p);
+                // 一次读一个包；缓冲区装不下（比 MTU 还大的包）就只放得下的部分，不 panic。
+                let n = p.len().min(buf.remaining());
+                buf.put_slice(&p[..n]);
                 Poll::Ready(Ok(()))
             }
             Poll::Ready(None) => Poll::Ready(Ok(())),
