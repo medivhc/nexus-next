@@ -5,7 +5,7 @@
 // 用法：node run.mjs --nexus <nexus 可执行文件> --dist <web/dist> [--chrome <路径>] [--page-port 8080] [--jupyter <jupyter 命令>]
 // 给了 --jupyter 时另外在 home 上发布一个 JupyterLab，在页面里打开它、经 WebSocket 让内核执行代码（FP-13.1-05，手动）。
 //
-// covers: R28, R29, R30, R32, R34, R35, R36, R70, R71, R72, R73, R78, R114, R115
+// covers: R28, R29, R30, R32, R34, R35, R36, R70, R71, R72, R73, R78, R114, R115, R121
 import { chromium } from "playwright-core";
 import { spawn, execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
@@ -112,6 +112,7 @@ new EventSource("/events").onmessage = () => { n += 1; document.getElementById("
   background("python3", [fileURLToPath(new URL("live_site.py", import.meta.url)), sitePort, site]);
   await waitFor("网站", () => fetch(`http://127.0.0.1:${sitePort}/`).then((r) => r.ok));
   nexus("home", ["publish", "web", "--port", sitePort, "--proto", "http", "--json"]);
+  nexus("home", ["publish", "ungranted", "--port", sitePort, "--proto", "http", "--json"]);
   // 远程桌面（R78）：home 上一个最小的 VNC 服务端。
   const vncPort = String(Number(opt["page-port"]) + 2);
   background("python3", [fileURLToPath(new URL("fake_vnc.py", import.meta.url)), vncPort]);
@@ -149,7 +150,8 @@ new EventSource("/events").onmessage = () => { n += 1; document.getElementById("
   // 登记（R29）。
   // 不给 --page：登记链接指向名册里的锚点。
   const { url } = nexus("laptop", ["web", "enroll", "--label", "phone", "--grant", "term.session.*@**",
-    "--grant", "node.info@**", "--grant", "drive.read@**", "--grant", "svc.connect@**", "--json"]);
+    "--grant", "node.info@**", "--grant", "drive.read@**", "--grant", "svc.connect@home/svc/web",
+    "--grant", "svc.connect@home/svc/desktop", "--grant", "svc.connect@home/svc/jlab", "--json"]);
   if (!url.startsWith(`${pageUrl}/#enroll=`)) throw new Error(`登记链接没有指向锚点：${url}`);
   await page.goto(url);
   await page.click("#enroll-go");
@@ -172,7 +174,8 @@ new EventSource("/events").onmessage = () => { n += 1; document.getElementById("
   const devices = await page.$$eval("#device-list .name", (els) => els.map((e) => e.textContent));
   if ([...devices].sort().join() !== "home,laptop") throw new Error(`设备列表：${devices}`);
   const loginMs = Date.now() - loginStart;
-  await page.click("#device-list li:has-text('home') button");
+  const homeRow = page.locator("#device-list li:has-text('home')");
+  await homeRow.locator(".open-terminal").click();
   const screen = () => page.$eval(".xterm-rows", (e) => e.innerText);
   await waitFor("提示符", async () => (await screen()).includes("$"), 20000);
   step("点 home 的「终端」");
@@ -188,8 +191,48 @@ new EventSource("/events").onmessage = () => { n += 1; document.getElementById("
   const clientsOf = (name) => (nexus("home", ["session", "ls", "home", "--json"]).sessions || []).find((s) => s.name === name);
   if (!clientsOf("main")) throw new Error("离开后 home 上应当还有会话 main");
 
+  // R121：真实 WebNode 查询经过锚点，服务授权与服务转发使用同一通行密钥。
+  await homeRow.locator(".open-diagnostics").click();
+  const diagnostics = page.locator("#diagnostics");
+  await diagnostics.getByText("网页门户可达", { exact: true }).waitFor({ timeout: 15000 });
+  await diagnostics.getByText("中继 · 网页节点经锚点访问", { exact: true }).waitFor();
+  const diagnosticValue = (label) => diagnostics.getByText(label, { exact: true }).locator("xpath=following-sibling::dd[1]").textContent();
+  if (await diagnosticValue("节点往返时间") !== "未测") throw new Error("网页节点不应当报告原生 RTT");
+  const serviceSelect = diagnostics.getByLabel("已授权服务");
+  await serviceSelect.waitFor();
+  const serviceNames = await serviceSelect.locator("option").evaluateAll((items) => items.map(({ value }) => value).filter(Boolean).sort());
+  const expectedServices = opt.jupyter ? ["desktop", "jlab", "web"] : ["desktop", "web"];
+  if (serviceNames.join() !== expectedServices.join()) throw new Error(`诊断列出了超出授权的服务：${serviceNames}`);
+  await serviceSelect.selectOption("web");
+  const opener = diagnostics.getByRole("link", { name: "打开服务 ↗" });
+  await opener.waitFor();
+  if (await diagnosticValue("HTTP 首字节耗时") !== "未测") throw new Error("没有测量的服务耗时必须显示未测");
+  nexus("home", ["service", "health-check", "web", "--http-path", "/health", "--json"]);
+  nexus("laptop", ["service", "health", "home/web", "--probe", "--json"]);
+  const refreshDiagnostics = diagnostics.getByRole("button", { name: "刷新" });
+  await refreshDiagnostics.click();
+  await diagnostics.getByText("服务观测来源：发布设备 home", { exact: true }).waitFor({ timeout: 15000 });
+  const report = nexus("home", ["service", "health", "home/web", "--json"]);
+  if (await diagnosticValue("服务状态") !== "可达" || report.source !== "home" || report.ttfb_ms < 100) {
+    throw new Error("发布节点未记录有效的 HTTP 健康观测");
+  }
+  const pretty = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 2 });
+  for (const [title, raw] of [["服务连接耗时", report.connect_ms], ["HTTP 首字节耗时", report.ttfb_ms], ["HTTP 总耗时", report.total_ms]]) {
+    if (typeof raw !== "number" || await diagnosticValue(title) !== `${pretty.format(raw)} 毫秒`) throw new Error(`界面与发布设备的 ${title} 不同`);
+  }
+  if (await diagnosticValue("节点往返时间") !== "未测") throw new Error("服务样本不属于路径 RTT");
+  const [fromDiagnostics] = await Promise.all([context.waitForEvent("page"), opener.click()]);
+  await fromDiagnostics.waitForSelector("#msg:has-text('script ran')", { timeout: 20000 });
+  await fromDiagnostics.close();
+  nexus("home", ["service", "health-check", "web", "--clear", "--json"]);
+  await refreshDiagnostics.click();
+  await waitFor("取消健康配置后样本失效", async () => (await diagnosticValue("HTTP 首字节耗时")) === "未测");
+  if (await diagnostics.getByText("服务观测来源：发布设备 home", { exact: true }).isVisible()) throw new Error("界面保留了已失效的采样来源");
+  await page.click("#diagnostics-return");
+  log("网页诊断：授权服务、中继路径、发布设备的健康观测与失效、打开服务");
+
   // 页面被冻结 20 秒（超过设备判定断线的 15 秒）后自动恢复（R34，FP-2.5-03）。
-  await page.click("#device-list li:has-text('home') button");
+  await homeRow.locator(".open-terminal").click();
   await waitFor("提示符", async () => (await screen()).includes("$"), 20000);
   const cdpPage = await context.newCDPSession(page);
   await cdpPage.send("Page.setWebLifecycleState", { state: "frozen" });
@@ -333,7 +376,7 @@ new EventSource("/events").onmessage = () => { n += 1; document.getElementById("
   await page.click("#desk-leave");
   await page.waitForSelector("#device-list li");
   log("远程桌面：画面、键盘、鼠标");
-  await page.click("#device-list li:has-text('home') button");
+  await homeRow.locator(".open-terminal").click();
   await waitFor("提示符", async () => (await screen()).includes("$"), 20000);
 
   // 关闭即离开（R32，FP-2.5-02）：关掉页面，同一个浏览器里不留任何东西，home 上的客户端离开。

@@ -1,14 +1,17 @@
 //! 登录之后的网页节点：带着网页会话凭证直接访问各设备。
 
-use crate::{call, unreachable};
+use crate::{call, call_with_path, unreachable};
+use n0_future::time::{timeout, Duration};
 use nexus_core_proto::authz::{Principal, SignedWebSession};
 use nexus_core_proto::webauthn::WebAuthnAssertion;
-use nexus_core_proto::{NodeId, NodeInfo, Timestamp};
+use nexus_core_proto::{NodeId, NodeInfo, PathKind, Timestamp};
 use nexus_fabric::{read_response, write_msg, Connection, FrameReader, Proto, Transport};
 use nexus_wire::{
-    ErrorCode, Input, Request, RequestHeader, Response, SessionFrame, SessionInfo, Size, WebDevice, WireError,
+    ErrorCode, Input, Request, RequestHeader, Response, ServiceHealth, ServiceInfo, SessionFrame, SessionInfo, Size, WebDevice, WireError,
 };
 use tokio::io::{ReadHalf, WriteHalf};
+
+const DIAGNOSTIC_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 浏览器这次要签名的挑战。
 pub fn challenge<T: Transport>(transport: &T, issued_at: Timestamp) -> [u8; 32] {
@@ -112,6 +115,41 @@ impl<T: Transport> WebNode<T> {
         match self.rpc(device, Request::NodeInfo).await? {
             Response::NodeInfo(info) => Ok(info),
             other => Err(WireError::new(ErrorCode::Internal, format!("回应无法理解：{other:?}"))),
+        }
+    }
+
+    /// 观察网页节点到设备的授权连接。返回本次连接的路径类型，不代表设备的原生链路。
+    pub async fn diagnostic_path(&self, device: &str) -> Result<Option<PathKind>, WireError> {
+        let to = self.device(device)?;
+        let (reply, path) = timeout(
+            DIAGNOSTIC_TIMEOUT,
+            call_with_path(&self.transport, to, Proto::Rpc, self.principal(), Request::NodeInfo),
+        )
+        .await
+        .map_err(|_| WireError::new(ErrorCode::Unreachable, "设备状态查询超时"))??;
+        match reply {
+            Response::NodeInfo(info) if info.node_id == to => Ok(path),
+            Response::Error(e) => Err(e),
+            _ => Err(WireError::new(ErrorCode::Internal, "设备状态回应无法验证")),
+        }
+    }
+
+    /// 列出设备授权给当前网页登录的服务，并给详情查询设截止时间。
+    pub async fn diagnostic_services(&self, device: &str) -> Result<Vec<ServiceInfo>, WireError> {
+        timeout(DIAGNOSTIC_TIMEOUT, self.services(device))
+            .await
+            .map_err(|_| WireError::new(ErrorCode::Unreachable, "服务列表查询超时"))?
+    }
+
+    /// 读取发布节点已有的授权服务观测。浏览器不会触发探测，也不指定探测路径。
+    pub async fn service_health(&self, device: &str, service: &str) -> Result<ServiceHealth, WireError> {
+        let req = Request::SvcHealth { name: service.to_string(), probe: false };
+        match timeout(DIAGNOSTIC_TIMEOUT, self.rpc(device, req))
+            .await
+            .map_err(|_| WireError::new(ErrorCode::Unreachable, "服务健康查询超时"))??
+        {
+            Response::ServiceHealth(report) if report.device == device && report.service == service && report.source == device => Ok(report),
+            _ => Err(WireError::new(ErrorCode::Internal, "服务健康回应无法验证")),
         }
     }
 

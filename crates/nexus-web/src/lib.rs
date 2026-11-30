@@ -6,7 +6,7 @@
 
 use js_sys::Function;
 use nexus_core_proto::webauthn::WebAuthnAssertion;
-use nexus_core_proto::Timestamp;
+use nexus_core_proto::{PathKind, Timestamp};
 use nexus_fabric::Transport;
 use nexus_fabric_iroh::{Config, IrohTransport, Relay};
 use nexus_web_core::{
@@ -22,6 +22,16 @@ use wasm_bindgen_futures::future_to_promise;
 
 fn js_err(e: WireError) -> JsError {
     JsError::new(&e.message)
+}
+
+fn diagnostic_error(code: ErrorCode) -> &'static str {
+    match code {
+        ErrorCode::Denied | ErrorCode::ApprovalDenied | ErrorCode::ApprovalTimeout => "denied",
+        ErrorCode::UnknownNode | ErrorCode::NotFound => "unavailable",
+        ErrorCode::Unreachable => "unreachable",
+        ErrorCode::UnsupportedVersion => "unsupported_version",
+        _ => "unknown",
+    }
 }
 
 fn share_relay(hint: &str, default_relay: String) -> String {
@@ -310,6 +320,63 @@ impl Session {
     pub fn devices(&self) -> String {
         let names: Vec<&str> = self.node.devices().iter().map(|d| d.name.as_str()).collect();
         serde_json::to_string(&names).expect("名字总能编码")
+    }
+
+    /// 只查询已获授权的设备。路径来自网页节点这次连接，不提供原生设备的 RTT。
+    pub fn diagnostic_path(&self, device: String) -> js_sys::Promise {
+        let node = self.node.clone();
+        future_to_promise(async move {
+            let report = match node.diagnostic_path(&device).await {
+                Ok(path) => serde_json::json!({
+                    "reachable": true,
+                    "kind": path.map(|p| match p { PathKind::Direct => "direct", PathKind::Relay => "relay" }),
+                    "observed_at": js_sys::Date::now(),
+                    "error": null,
+                }),
+                Err(e) => serde_json::json!({ "reachable": null, "kind": null, "observed_at": null, "error": diagnostic_error(e.code) }),
+            };
+            Ok(JsValue::from(report.to_string()))
+        })
+    }
+
+    /// 同设备列表的授权服务，查询失败或超时时以可展示的错误返回。
+    pub fn diagnostic_services(&self, device: String) -> js_sys::Promise {
+        let node = self.node.clone();
+        future_to_promise(async move {
+            let report = match node.diagnostic_services(&device).await {
+                Ok(list) => {
+                    let list: Vec<_> = list.iter().map(|s| serde_json::json!({ "name": s.name, "proto": s.proto })).collect();
+                    serde_json::json!({ "services": list, "error": null })
+                }
+                Err(e) => serde_json::json!({ "services": null, "error": diagnostic_error(e.code) }),
+            };
+            Ok(JsValue::from(report.to_string()))
+        })
+    }
+
+    /// 获取发布设备上已存在的服务观测。只给页面呈现字段，不返回协议状态或探测配置。
+    pub fn service_health(&self, device: String, service: String) -> js_sys::Promise {
+        let node = self.node.clone();
+        future_to_promise(async move {
+            let report = match node.service_health(&device, &service).await {
+                Ok(health) => serde_json::json!({
+                    "health": {
+                        "probe_type": health.probe_type,
+                        "reachable": health.reachable,
+                        "connect_ms": health.connect_ms,
+                        "ttfb_ms": health.ttfb_ms,
+                        "total_ms": health.total_ms,
+                        "observed_at": health.observed_at.map(|at| at.0),
+                        "state": health.state,
+                        "error": health.error,
+                        "source": health.source,
+                    },
+                    "error": null,
+                }),
+                Err(e) => serde_json::json!({ "health": null, "error": diagnostic_error(e.code) }),
+            };
+            Ok(JsValue::from(report.to_string()))
+        })
     }
 
     /// 一台设备上的会话：Promise 的结果是 JSON 数组，每项有 name、clients。

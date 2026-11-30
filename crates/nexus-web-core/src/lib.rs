@@ -27,7 +27,7 @@ pub use terminal::{Notice, TerminalEnd, TerminalUi, UiEvent};
 pub use websocket::{check_upgrade, encode_upgrade, WebSocketConn, WebSocketUi, WsClosed, WsInput, WsMessage};
 
 use nexus_core_proto::authz::Principal;
-use nexus_core_proto::NodeId;
+use nexus_core_proto::{NodeId, PathKind};
 use nexus_fabric::{read_response, write_msg, Connection, Proto, Transport};
 use nexus_wire::{hex_decode, ErrorCode, NewCredential, Request, RequestHeader, Response, WireError};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -71,6 +71,22 @@ pub(crate) async fn call<T: Transport>(
     body: Request,
 ) -> Result<Response, WireError> {
     let conn = transport.connect(to, proto).await.map_err(unreachable)?;
+    call_on_connection(&conn, principal, body).await
+}
+
+async fn call_with_path<T: Transport>(
+    transport: &T,
+    to: NodeId,
+    proto: Proto,
+    principal: Principal,
+    body: Request,
+) -> Result<(Response, Option<PathKind>), WireError> {
+    let conn = transport.connect(to, proto).await.map_err(unreachable)?;
+    let response = call_on_connection(&conn, principal, body).await?;
+    Ok((response, conn.path_kind()))
+}
+
+async fn call_on_connection<C: Connection>(conn: &C, principal: Principal, body: Request) -> Result<Response, WireError> {
     let mut stream = conn.open_bi().await.map_err(unreachable)?;
     let header = RequestHeader::new(0, principal, &body);
     write_msg(&mut stream, &header).await.map_err(unreachable)?;
