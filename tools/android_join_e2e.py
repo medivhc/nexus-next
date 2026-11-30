@@ -124,6 +124,11 @@ class E2E:
         self.adb("uninstall", PKG, check=False)  # 数据目录一起清掉：手机是一台全新的、没加入过的设备
         self.adb("install", "-r", "-g", self.a.apk, timeout=180)
         self.adb("shell", "appops", "set", PKG, "ACTIVATE_VPN", "allow")
+        # Android 13 起应用一启动就问通知权限（审批通知要用），弹窗会挡住界面。
+        self.adb("shell", "pm", "grant", PKG, "android.permission.POST_NOTIFICATIONS", check=False)
+        # 屏幕调高：首页上面有 VPN 和电源模式两张卡片，加入卡片里的「换一个加入码」在默认高度下被挤出屏幕
+        # （uiautomator 抓不到屏幕外的控件，滚动又会被界面刷新重置）。
+        self.adb("shell", "wm", "size", "720x3000", check=False)
         log = open(os.path.join(self.tmp, "home.log"), "w")
         args = [self.a.home_bin, "daemon", "--name", "home", "--relay", "disabled"]
         phone_rv = "default"
@@ -152,6 +157,7 @@ class E2E:
         self.adb(*start)
 
     def teardown(self):
+        self.adb("shell", "wm", "size", "reset", check=False)
         self.adb("shell", "am", "start", "-n", f"{PKG}/.MainActivity", "--es", "action", "stop", check=False)
         self.adb("shell", "am", "force-stop", PKG, check=False)
         self.adb("reverse", "--remove-all", check=False)

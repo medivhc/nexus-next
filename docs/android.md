@@ -67,6 +67,13 @@ Android 10 及以后可通过「按应用选择出口」为指定应用设置设
 `tools/android_e2e.py` 在 adb 连着的设备（默认 redroid 的 `127.0.0.1:5555`）上装应用，
 让本机当 home，检查内网访问、出口和其余流量。需要免密 sudo（临时改 `/etc/hosts`）。
 
+脚本会把屏幕调成 720×3000：首页上面有 VPN 和电源模式两张卡片，默认高度下加入卡片的长加入码和「换一个加入码」在屏幕外，
+uiautomator 抓不到；装好后还要 `pm grant` 通知权限（Android 13 起一启动就问，弹窗挡住界面）。
+
+2026-11-30 在 main（b868d5a 加本分支的脚本修复）上，redroid（Android 13，x86_64）重跑：`android_e2e.py` 29 项、
+`android_join_e2e.py` 12 项、`android_approval_e2e.py` 8 项全部通过：PASS(redroid)。`android_proxy_e2e.py` 要 AOSP 模拟器
+（切 Wi-Fi 和蜂窝），这个环境只有 redroid：NOT_RUN。
+
 ### 模拟器代理和切网回归
 
 在独立 Linux 沙箱检出包含 `tools/android_proxy_e2e.py` 的同一个提交。安装 JDK 17、rustup 和

@@ -117,8 +117,14 @@ class E2E(JoinE2E):
         btn = self.find(nodes, "拒绝")
         check("通知上有「拒绝」", btn is not None, [t for t, _, _ in nodes if t])
         if btn:
-            self.tap(btn)
-            time.sleep(1.5)
+            # 新通知刚出来时还在动画里，点的位置可能落空：点完要看到按钮让位给输入框（「放行一次」不见了），否则重新读位置再点。
+            for _ in range(3):
+                time.sleep(1)
+                btn = self.find(self.nodes(), "拒绝") or btn
+                self.tap(btn)
+                time.sleep(1.5)
+                if self.find(self.nodes(), "放行一次") is None:
+                    break
             self.adb("shell", "input", "text", "run-tests-first")
             nodes = self.nodes()
             send = self.find(nodes, "发送") or self.find(nodes, "Send")
