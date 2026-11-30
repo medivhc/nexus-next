@@ -111,7 +111,7 @@
 | R60 | 计费网络 | 已实现 | — | — | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
 | R61 | 多路径的衡量 | 已实现 | — | — | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
 | R85 | 批量接近两倍 | 已实现 | — | [#33](https://github.com/medivhc/nexus-next/pull/33) | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
-| R86 | 经中继的路径 | 已实现 | — | [#33](https://github.com/medivhc/nexus-next/pull/33) | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
+| R86 | 经中继的路径 | 已实现 | — | [#33](https://github.com/medivhc/nexus-next/pull/33) | 跨网络 runner 经公共中继 PASS(real)（RTT 28–60 ms）；直连打洞在 runner 上做不到（纯 UDP 对照也不通），NOT_RUN |
 | R87 | Android 的多条网络 | 已实现 | [#43](https://github.com/medivhc/nexus-next/issues/43) | [#33](https://github.com/medivhc/nexus-next/pull/33) | 虚拟多路径已测；真实 Wi-Fi/蜂窝未验 |
 | R88 | Android 的计费网络识别 | 已实现 | [#43](https://github.com/medivhc/nexus-next/issues/43) | [#33](https://github.com/medivhc/nexus-next/pull/33) | 虚拟多路径已测；真实 Wi-Fi/蜂窝未验 |
 | R104 | Android 电源模式与一键停止 | 已实现 | [#43](https://github.com/medivhc/nexus-next/issues/43) | [#38](https://github.com/medivhc/nexus-next/pull/38) | 电源模式有测试，真实 8h 功耗 A/B 尚未验证 |
@@ -122,7 +122,7 @@
 | R84 | Windows 的升级与会话保持 | 已实现 | — | [#31](https://github.com/medivhc/nexus-next/pull/31) | GitHub 平台 runner 验证，不等于真实用户设备验收 |
 | R25 | 核心与系统解耦 | 已实现 | — | — | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
 | R26 | 可复现的测试 | 已实现 | — | — | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
-| R27 | 上手成本有记录 | 已实现 | [#43](https://github.com/medivhc/nexus-next/issues/43) | — | 真实异网设备上手与计时尚待验 |
+| R27 | 上手成本有记录 | 已实现 | [#43](https://github.com/medivhc/nexus-next/issues/43) | — | 跨网络 runner 实测 PASS(real)（短码加入约 1 秒，见 docs/real-network-check.md）；家庭网络、蜂窝真机待验 |
 
 ## 需求追踪规则
 

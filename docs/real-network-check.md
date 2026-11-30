@@ -56,3 +56,29 @@
 | Wi-Fi → 蜂窝 → Wi-Fi 及息屏后唤醒 | 记录现有连接的恢复时间、新连接的结果、`nexus path` 输出及失败日志 |
 | 停用 VPN | 记录原系统 DNS 和网络路由的恢复情况 |
 | 分别运行常开和按需蜂窝备用链路 | 在同一手机、同等负载和相同时间窗口下记录耗电、恢复时间、后台稳定性及空闲时是否释放蜂窝请求 |
+
+## 2026-11-30：GitHub runner 之间的实测（M7.0 部分）
+
+没有第二台真实设备，用 `.github/workflows/real-network.yml`（手动触发）让两个 runner 当两台设备：
+管理设备是 Linux（ubuntu-24.04），新设备是 macOS（macos-15，arm64），两边各在自己的云网络里，
+用默认的公共中继、地址发现和碰头服务，和真实用户一样。脚本是 `tools/real_network_check.py`，
+两边经同一次运行的 artifact 交换加入码。三次运行：
+[46411013489](https://github.com/medivhc/nexus-next/actions/runs/46411013489)、
+[46412626251](https://github.com/medivhc/nexus-next/actions/runs/46412626251)、
+[46413789039](https://github.com/medivhc/nexus-next/actions/runs/46413789039)。
+
+| 步 | 结果 |
+|---|---|
+| 3 `join` | 三次都给出短码（经公共碰头服务），0.5–0.7 秒 |
+| 4 `device approve <短码>` | 三次都成功，0.64–0.97 秒 |
+| 5 `status` | 在线，`path` 是 relay（公共中继 `usw1-1.relay.n0.iroh.link` 等），RTT 28–60 ms |
+| 7 `exec` | 从 init 到第一次成功 0.73–1.17 秒；之后每次 41–70 ms |
+| 8 等 1 分钟 | 仍是 relay，没有升级为直连 |
+| 9（替代） | 管理设备挡住 UDP 30 秒：本来就在中继上，`exec` 照常；放开后仍是中继 |
+
+**为什么没有直连**：两边用 STUN 看到的映射多数是「与目标无关」（理论上能打洞），有一次管理设备是对称映射。
+不经 nexus 的对照（两边拿到对方的 STUN 映射地址后互发 UDP 30 秒）也是双向 0 个包，
+说明 runner 所在的云网络挡住了入站的点对点 UDP，不是 nexus 的问题。nexus 在这种网络里按设计留在中继上，可以正常使用。
+
+**结论**：跨网络加入、短码、中继路径、exec PASS(real)；直连打洞、断网恢复、家庭网络和蜂窝网络 NOT_RUN，
+仍需两台真实设备按上面的步骤走一遍。
