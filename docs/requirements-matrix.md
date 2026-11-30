@@ -30,7 +30,7 @@
 | R93 | 临时分享列表显示到期与失效状态 | 已实现 | — | [#34](https://github.com/medivhc/nexus-next/pull/34) | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
 | R74 | Vault 凭据管理 | 已实现 | [#27](https://github.com/medivhc/nexus-next/issues/27) | [#12](https://github.com/medivhc/nexus-next/pull/12)、[#28](https://github.com/medivhc/nexus-next/pull/28) | 根轮换时重新加密全部条目（M10.1），[#27](https://github.com/medivhc/nexus-next/issues/27) 已关闭 |
 | R77 | 远程桌面（用现成方案） | 已实现 | — | [#29](https://github.com/medivhc/nexus-next/pull/29) | 本地 VNC/RDP 方式；真实 macOS/Windows 使用待验 |
-| R78 | 网页里看远程桌面 | 已实现 | [#50](https://github.com/medivhc/nexus-next/issues/50) | [#53](https://github.com/medivhc/nexus-next/pull/53) | M11.6：页面里的网页节点直接说 RFB（不经 WebSocket）；PASS(sim)、PASS(real)、浏览器 E2E 见 CI web 任务；真实 VNC 服务端兼容性 NOT_RUN |
+| R78 | 网页里看远程桌面 | 已实现 | [#50](https://github.com/medivhc/nexus-next/issues/50) | [#53](https://github.com/medivhc/nexus-next/pull/53) | M11.6：页面里的网页节点直接说 RFB（不经 WebSocket）；PASS(sim)、PASS(real)、浏览器 E2E 见 CI web 任务；真实 VNC 服务端兼容性：x11vnc 0.9.16、TigerVNC 1.13.1 PASS(real)（不认证、VNC 密码；tools/vnc_compat.sh），macOS 屏幕共享、wayvnc NOT_RUN |
 | R79 | Android 应用内加入网络 | 已实现 | [#43](https://github.com/medivhc/nexus-next/issues/43) | [#30](https://github.com/medivhc/nexus-next/pull/30) | 加入码竞态修复 main@a74c7ce，提交报告 AOSP 模拟器 29 项断言通过；真机待验 |
 | R80 | 扫码批准 | 已实现 | [#43](https://github.com/medivhc/nexus-next/issues/43) | [#30](https://github.com/medivhc/nexus-next/pull/30) | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
 | R03 | 列出设备 | 已实现 | — | — | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
@@ -91,7 +91,7 @@
 | R105 | DNS 改写与过滤 | 已实现 | — | [#42](https://github.com/medivhc/nexus-next/pull/42) | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
 | R106 | 脱敏的连接记录 | 已实现 | — | [#42](https://github.com/medivhc/nexus-next/pull/42) | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
 | R107 | 出口的地域与固定约束 | 已实现（N3.1） | [#47](https://github.com/medivhc/nexus-next/issues/47) | [#42](https://github.com/medivhc/nexus-next/pull/42)（纯逻辑）、N3.1 PR | `tests/exit_policy.rs` PASS(sim)、PASS(real，本机多进程)；UDP 阻断单测 PASS；地域为手工声明，无公网地域实测；Android TUN 真机 NOT_RUN |
-| R108 | 按实测自适应选路 | 已实现 | [#47](https://github.com/medivhc/nexus-next/issues/47) | [#42](https://github.com/medivhc/nexus-next/pull/42)、[#53](https://github.com/medivhc/nexus-next/pull/53) | N5.1 接入统一入口与完整节点的 TCP：只测建立连接耗时；PASS(sim)，real 只跑配置校验，弱网实测 NOT_RUN |
+| R108 | 按实测自适应选路 | 已实现 | [#47](https://github.com/medivhc/nexus-next/issues/47) | [#42](https://github.com/medivhc/nexus-next/pull/42)、[#53](https://github.com/medivhc/nexus-next/pull/53) | N5.1 接入统一入口与完整节点的 TCP：只测建立连接耗时；PASS(sim)，real 场景只跑配置校验；tc netem 弱网实测 PASS(real)（网络命名空间，直连加 300 毫秒后切到 via:vps、恢复后切回，tools/adaptive_netem.py） |
 | R109 | 显式 HTTP 代理的调试改写 | 已实现 | — | [#42](https://github.com/medivhc/nexus-next/pull/42) | 实现显式明文 HTTP 规则及只读 MCP 范围；不代表完整脚本/MITM |
 | R110 | agent 只读的网络诊断与策略模拟 | 已实现 | — | [#42](https://github.com/medivhc/nexus-next/pull/42) | 实现显式明文 HTTP 规则及只读 MCP 范围；不代表完整脚本/MITM |
 | R47 | 工作区 | 已实现 | — | — | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |

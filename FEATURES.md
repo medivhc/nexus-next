@@ -158,7 +158,7 @@
 - 画面、输入、登录都由现成方案负责；Nexus 不改协议（远程桌面就是协议为 `vnc` 或 `rdp` 的服务）。
 
 ### R78 网页里看远程桌面
-- 状态：已实现（M11.6；真实的 macOS 屏幕共享、wayvnc、x11vnc 待在用户的设备上验证；Issue #50）
+- 状态：已实现（M11.6；x11vnc 0.9.16、TigerVNC 1.13.1 兼容性 PASS(real)，tools/vnc_compat.sh；macOS 屏幕共享、wayvnc 待在用户的设备上验证；Issue #50）
 - 登录后的页面里能打开设备上的远程桌面（VNC），画面和输入经 Nexus 到那台设备。页面本身就是 Nexus 节点，
   直接连发布的 VNC 服务，不需要 WebSocket 转发；授权、审计和撤销和别的服务连接一样由设备判定。
 ### R79 Android 应用内加入网络
@@ -454,7 +454,7 @@
 - 可以要求某类流量只走某个地域的出口，或固定走某个出口；满足不了时阻断并说明原因，绝不换到别的地域或改成直连。
 
 ### R108 按实测自适应选路
-- 状态：已实现（N5.1：`route add --adaptive --via`、`route paths`；只测建立连接的耗时，sim 验收，真实后端延迟注入 NOT_RUN；Issue #47）
+- 状态：已实现（N5.1：`route add --adaptive --via`、`route paths`；只测建立连接的耗时，sim 验收；tc netem 弱网实测 PASS(real)，tools/adaptive_netem.py；Issue #47）
 - 直连和经自有 VPS 中继等候选路径按实测的延迟、抖动和丢包比较，只有明显更好时才切换，避免来回震荡。
 
 ### R109 显式 HTTP 代理的调试改写

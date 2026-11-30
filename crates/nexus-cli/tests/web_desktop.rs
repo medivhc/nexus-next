@@ -143,3 +143,63 @@ scenario! {
         assert_eq!(e.code, ErrorCode::Denied, "{e:?}");
     },
 }
+
+// 和真实 VNC 服务端的兼容性（M11.6 实现边界）：要本机上有一个在运行的服务端，只手动运行。
+// `NEXUS_VNC_COMPAT=<端口>[:<密码>]`；`NEXUS_VNC_COLOR=RRGGBB` 是画面左上角应有的颜色（例如用 xsetroot 设的根窗口颜色）；
+// `NEXUS_VNC_POINTER_CMD` 是输出服务端那边鼠标位置的命令（例如 `xdotool getmouselocation`），用来确认鼠标事件到了。
+// 见 tools/vnc_compat.sh。
+scenario! {
+    name: web_desktop_works_with_a_real_vnc_server,
+    covers: "R78",
+    nodes: ["laptop", "home"],
+    sim: (pending "要本机上真实的 VNC 服务端"),
+    real: (pending "要本机上真实的 VNC 服务端：tools/vnc_compat.sh 设好环境变量后用 --ignored 运行"),
+    run: |w: World| async move {
+        let spec = std::env::var("NEXUS_VNC_COMPAT").expect("设置 NEXUS_VNC_COMPAT=<端口>[:<密码>]");
+        let (port, password) = match spec.split_once(':') {
+            Some((p, pw)) => (p.to_string(), Some(pw.to_string())),
+            None => (spec.clone(), None),
+        };
+        w.network("laptop", &["home"]).await;
+        w.cli_ok("home", &["publish", "desktop", "--port", &port, "--proto", "vnc"]).await;
+        let browser = login(&w, "phone", ALL, 66).await;
+        if password.is_some() {
+            assert_eq!(browser.desktop("home", "desktop", None).await.err().map(|e| e.code), Some(ErrorCode::InvalidInput), "不给密码");
+            assert_eq!(browser.desktop("home", "desktop", Some("not-the-password")).await.err().map(|e| e.code), Some(ErrorCode::Denied), "密码不对");
+        }
+        let d = browser.desktop("home", "desktop", password.as_deref()).await.expect("应当打开真实的远程桌面");
+        let (width, height, name) = d.info();
+        eprintln!("真实 VNC 服务端：{width}x{height}，名字 {name:?}");
+        assert!(width > 0 && height > 0);
+        if let Ok(hex) = std::env::var("NEXUS_VNC_COLOR") {
+            let v = u32::from_str_radix(&hex, 16).expect("颜色是 RRGGBB");
+            let want = [(v >> 16) as u8, (v >> 8) as u8, v as u8];
+            let mut seen = None;
+            for _ in 0..100 {
+                seen = d.pixel(0, 0);
+                if seen == Some(want) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert_eq!(seen, Some(want), "画面左上角应当是根窗口的颜色");
+        }
+        if let Ok(cmd) = std::env::var("NEXUS_VNC_POINTER_CMD") {
+            let (x, y) = (width / 3, height / 4);
+            d.click(x, y);
+            let want = format!("x:{x} y:{y}");
+            let mut last = String::new();
+            for _ in 0..100 {
+                let out = std::process::Command::new("sh").arg("-c").arg(&cmd).output().expect("运行鼠标位置命令");
+                last = String::from_utf8_lossy(&out.stdout).to_string();
+                if last.contains(&want) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert!(last.contains(&want), "服务端那边的鼠标应当在 {want}：{last}");
+        }
+        d.leave();
+        assert_eq!(d.wait_end(Duration::from_secs(10)).await, Ok(()));
+    },
+}
