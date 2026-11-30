@@ -2,7 +2,7 @@
 
 > **需求定义和实现状态唯一来源：[FEATURES.md](../FEATURES.md)**。本页是截至 2026-11-29 的关联快照，基于 [main@`f777abe`](https://github.com/medivhc/nexus-next/commit/f777abe) 加上 M12.1 PR。Issue 与 PR 后续有变动时应同步更新本表。**“已实现”不等于所有平台的真实设备验收通过。**
 
-当前 **116 条需求全部已实现**，没有待实现项。R95–R99（M12.1 命令行与 MCP、M12.2 网页、M12.3 Android）已实现，见 [#51](https://github.com/medivhc/nexus-next/issues/51)；R116–R118（M12.4 审批补齐与 Vault 注入进程）见 M12.4 PR。跨平台/真机验收仍见 [#43](https://github.com/medivhc/nexus-next/issues/43)。
+当前 **118 条需求全部已实现**，没有待实现项。R95–R99（M12.1 命令行与 MCP、M12.2 网页、M12.3 Android）已实现，见 [#51](https://github.com/medivhc/nexus-next/issues/51)；R116–R118（M12.4 审批补齐与 Vault 注入进程）见 [#57](https://github.com/medivhc/nexus-next/pull/57)；R114、R115（M13.1 网页服务的 WebSocket 和流式回应）见 [#58](https://github.com/medivhc/nexus-next/pull/58)；R113 没有使用。跨平台/真机验收仍见 [#43](https://github.com/medivhc/nexus-next/issues/43)。
 
 [PR #46](https://github.com/medivhc/nexus-next/pull/46) 报告在 Android 14 AOSP 模拟器完成双应用分流与切网 E2E，已于 2026-11-29 合入 `main`（`tools/android_proxy_e2e.py`）；这是模拟器结果，真机仍待验。代码完成、PR 合并、测试执行、实机通过是四件不同的事；不能互相替代。
 
