@@ -104,7 +104,9 @@ class E2E:
         self.a = a
         self.tmp = tempfile.mkdtemp(prefix="nexus-android-")
         self.home_env = dict(os.environ, NEXUS_DATA_DIR=os.path.join(self.tmp, "home"),
-                             NEXUS_AGENT_SOCKET=os.path.join(self.tmp, "home", "agent.sock"))
+                             NEXUS_AGENT_SOCKET=os.path.join(self.tmp, "home", "agent.sock"),
+                             # 「外面」的服务就开在这台机器的网卡地址上，出口默认不连本机地址（R102）。
+                             NEXUS_EXIT_TO_OWN_ADDRESSES="1")
         os.makedirs(self.home_env["NEXUS_DATA_DIR"], exist_ok=True)
         self.daemon = None
         self.failures = []

@@ -673,6 +673,9 @@ pub struct Node<T, S: System> {
     vault: RefCell<vault::VaultStore>,
     /// 用户对网络接口是否计费的设置（M5.2）。
     metered: RefCell<BTreeMap<String, bool>>,
+    /// 出口可以连本机网卡上的地址（只用于在一台机器上跑多个节点的测试，见 `nexus daemon` 的
+    /// `NEXUS_EXIT_TO_OWN_ADDRESSES`）。回环和链路本地地址始终不连。
+    exit_to_own_addresses: Cell<bool>,
     /// 名册每换一次加一：网页会话据此重新判定（例如通行密钥被撤销时立即断开）。
     roster_epoch: tokio::sync::watch::Sender<u64>,
     /// 随需审批（M12.1）：审批簿、挂起的请求和本机的审批设置。
@@ -731,6 +734,7 @@ impl<T: Transport, S: System> Node<T, S> {
             shares,
             vault,
             metered,
+            exit_to_own_addresses: Cell::new(false),
             tun_tx,
             tun_rx: RefCell::new(Some(tun_rx)),
             services: RefCell::new(services),
@@ -2772,8 +2776,16 @@ impl<T: Transport, S: System> Node<T, S> {
         .await;
     }
 
+    /// 让出口可以连本机网卡上的地址（测试用：一台机器上的几个节点把本机地址当「外面」）。
+    pub fn allow_exit_to_own_addresses(&self) {
+        self.exit_to_own_addresses.set(true);
+    }
+
     /// 本机网卡上的地址（仿真里没有）。
     fn own_addresses(&self) -> Vec<std::net::IpAddr> {
+        if self.exit_to_own_addresses.get() {
+            return Vec::new();
+        }
         let overrides = self.metered.borrow().clone();
         self.transport
             .interfaces(&overrides)

@@ -81,6 +81,7 @@ fn start(
                                 app_router,
                                 on_traffic,
                             }),
+                            exit_to_own_addresses: false,
                         };
                         daemon::run(opts, async {
                             let _ = rx.await;

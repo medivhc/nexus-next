@@ -188,6 +188,8 @@ class Runner:
             [self.a.home_bin, "--data-dir", self.home_dir, "daemon", "--name", "home", "--relay", "disabled", "--no-discovery"],
             stdout=subprocess.DEVNULL,
             stderr=open(os.path.join(self.tmp, "home.log"), "w"),
+            # 「外面」的服务开在这台机器的网卡地址上，出口默认不连本机地址（R102）。
+            env=dict(os.environ, NEXUS_EXIT_TO_OWN_ADDRESSES="1"),
         )
         deadline = time.time() + 20
         while not os.path.exists(os.path.join(self.home_dir, "ctl.sock")):
