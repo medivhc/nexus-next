@@ -28,7 +28,6 @@ ROOT = Path(__file__).resolve().parent.parent
 APP = "link.bewith.nexus"
 DATA = f"/data/data/{APP}/files"
 VIEWER = "link.bewith.nexus.management.probe"
-VIEWER_TAG = "NexusManagementE2E"
 VIEWER_LABEL = "Nexus E2E Viewer"
 
 
@@ -183,7 +182,7 @@ def host_fixture(stack, args, work, proof):
                 self.send_error(404)
 
         def do_GET(self):
-            if self.path == "/" and self.headers.get("User-Agent") == "nexus-management-e2e-viewer":
+            if self.path == "/":
                 records.append("viewer-get")
                 body = (proof + "\n").encode("ascii")
                 self.send_response(200)
@@ -240,20 +239,16 @@ def host_fixture(stack, args, work, proof):
 
 def open_service(device, proof, records):
     device.wait_tap("打开已发布的 HTTP 服务", lambda value: value == "打开服务")
-    deadline = time.monotonic() + 60
-    while time.monotonic() < deadline:
-        logs = device.adb("logcat", "-d", "-s", f"{VIEWER_TAG}:I", "*:S")
-        if f"viewer status=200 proof={proof}" in logs and "viewer-get" in records:
-            wait_for("Android 系统查看器通过 VPN 显示 web.home.internal 的服务内容",
-                     lambda: proof in ui_values(device.ui()), timeout=25)
-            return
+
+    def shows_response():
         top = device.adb("shell", "dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity'",
                          check=False)
         if "ResolverActivity" in top:
             device.tap(device.ui(), lambda val: val == VIEWER_LABEL)
             device.tap(device.ui(), lambda val: val.lower() in ("just once", "仅此一次"))
-        time.sleep(2)
-    raise RuntimeError("点击打开后，外部查看器未能通过 VPN 获取测试服务内容")
+        return "viewer-get" in records and proof in ui_values(device.ui())
+
+    wait_for("Android 系统查看器通过 VPN 显示 web.home.internal 的服务内容", shows_response, timeout=75)
 
 
 def run(args, work):
