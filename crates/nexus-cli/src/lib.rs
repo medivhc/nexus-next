@@ -10,6 +10,7 @@ pub mod daemon;
 pub mod desktop;
 pub mod doctor;
 pub mod drive;
+pub mod enrollment;
 pub mod management;
 pub mod tun;
 pub mod upgrade;
@@ -158,6 +159,16 @@ pub enum Cmd {
     Device {
         #[command(subcommand)]
         cmd: DeviceCmd,
+    },
+    /// 设备审批入网：生成邀请、主动申请、查看待审批队列并批准/拒绝/撤销（R122）
+    Enroll {
+        #[command(subcommand)]
+        cmd: enrollment::EnrollCmd,
+    },
+    /// 发现服务管理：查看配置、平滑迁移提供方、启动官方兼容/自建发现服务（R123）
+    Discovery {
+        #[command(subcommand)]
+        cmd: enrollment::DiscoveryCmd,
     },
     /// 列出你的所有设备及其状态；给出设备名时，列出那台设备上你能用的服务
     ///
@@ -1758,6 +1769,62 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         Cmd::Session { cmd: SessionCmd::Kill { node, session, json } } => {
             (CtlRequest::SessionKill { node: node.clone(), session: session.clone() }, *json)
         }
+        Cmd::Enroll { cmd: enrollment::EnrollCmd::Invite { ttl, discovery, json } } => (
+            CtlRequest::EnrollmentInvite {
+                ttl_secs: *ttl,
+                discovery_url: discovery.clone(),
+            },
+            *json,
+        ),
+        Cmd::Enroll { cmd: enrollment::EnrollCmd::Request { invite, name, platform, discovery, json } } => (
+            CtlRequest::EnrollmentRequest {
+                invite: invite.clone(),
+                name: name.clone(),
+                platform: platform.clone(),
+                discovery_url: discovery.clone(),
+            },
+            *json,
+        ),
+        Cmd::Enroll { cmd: enrollment::EnrollCmd::Status { request_id, wait: true, timeout, json } } => {
+            return enrollment::run_enroll_status_wait(ctl, request_id.clone(), *timeout, *json, sink).await;
+        }
+        Cmd::Enroll { cmd: enrollment::EnrollCmd::Status { request_id, wait: false, json, .. } } => (
+            CtlRequest::EnrollmentStatus { request_id: request_id.clone() },
+            *json,
+        ),
+        Cmd::Enroll { cmd: enrollment::EnrollCmd::List { json } } => (CtlRequest::EnrollmentList, *json),
+        Cmd::Enroll { cmd: enrollment::EnrollCmd::Approve { request_id, name, json } } => (
+            CtlRequest::EnrollmentApprove {
+                request_id: request_id.clone(),
+                name: name.clone(),
+            },
+            *json,
+        ),
+        Cmd::Enroll { cmd: enrollment::EnrollCmd::Reject { request_id, reason, json } } => (
+            CtlRequest::EnrollmentReject {
+                request_id: request_id.clone(),
+                reason: reason.clone(),
+            },
+            *json,
+        ),
+        Cmd::Enroll { cmd: enrollment::EnrollCmd::Revoke { device, reason, json } } => (
+            CtlRequest::EnrollmentRevoke {
+                device: device.clone(),
+                reason: reason.clone(),
+            },
+            *json,
+        ),
+        Cmd::Discovery { cmd: enrollment::DiscoveryCmd::Status { json } } => (CtlRequest::DiscoveryStatus, *json),
+        Cmd::Discovery { cmd: enrollment::DiscoveryCmd::Migrate { url, pin_sha256, json } } => (
+            CtlRequest::DiscoveryMigrate {
+                url: url.clone(),
+                pinned_ca_sha256: pin_sha256.clone(),
+            },
+            *json,
+        ),
+        Cmd::Discovery { cmd: enrollment::DiscoveryCmd::Serve { .. } } => {
+            return fail(sink, EXIT_USAGE, "usage", "discovery serve 需由 nexus 可执行文件直接运行");
+        }
     };
     let resp = match call(ctl, req).await {
         Err(e) => {
@@ -1776,6 +1843,11 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         | CtlResponse::Drive(_) => {
             return fail(sink, EXIT_INTERNAL, "internal", "常驻程序的回应无法理解")
         }
+        CtlResponse::EnrollmentInvite(r) => enrollment::invite_output(&r, json),
+        CtlResponse::EnrollmentRequest(r) => enrollment::request_output(&r, json),
+        CtlResponse::EnrollmentList(r) => enrollment::list_output(&r, json),
+        CtlResponse::EnrollmentDecision(r) => enrollment::decision_output(&r, json),
+        CtlResponse::DiscoveryConfig(r) => enrollment::discovery_output(&r, json),
         CtlResponse::Sessions(list) => if json { sessions_json(&list) } else { sessions_text(&list) },
         CtlResponse::AgentIssued(r) => {
             let out = match cmd {
@@ -2698,7 +2770,11 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 if !m.unreachable.is_empty() {
                     s.push_str(&format!("暂时没联系上：{}。它们会在下次与已更新的设备通信时得到新名册。\n", m.unreachable.join("、")));
                 }
-                if matches!(cmd, Cmd::Device { cmd: DeviceCmd::Revoke { .. } }) {
+                if matches!(
+                    cmd,
+                    Cmd::Device { cmd: DeviceCmd::Revoke { .. } }
+                        | Cmd::Enroll { cmd: enrollment::EnrollCmd::Revoke { .. } }
+                ) {
                     if let Ok(CtlResponse::VaultRotateNeeded(items)) =
                         call(ctl, CtlRequest::VaultRotateNeeded { device: Some(m.name.clone()) }).await
                     {

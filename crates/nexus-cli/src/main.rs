@@ -176,6 +176,9 @@ fn main() {
                 ssh_proxy::run(ctl, host).await
             }
             Cmd::Web { cmd: nexus_cli::WebCmd::Serve { dir, listen } } => web_serve::run(&mut Terminal, dir, listen).await,
+            Cmd::Discovery { cmd: nexus_cli::enrollment::DiscoveryCmd::Serve { listen, mode } } => {
+                nexus_cli::enrollment::run_discovery_serve(&mut Terminal, listen, mode).await
+            }
             Cmd::SshConfig => {
                 let exe = std::env::current_exe().unwrap_or_else(|_| "nexus".into());
                 let dir = std::fs::canonicalize(&data_dir).unwrap_or(data_dir.clone());

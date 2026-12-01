@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 pub mod approval;
 pub mod authz;
 pub mod crypto;
+pub mod enrollment;
 pub mod joincode;
 pub mod path;
 pub mod roster;

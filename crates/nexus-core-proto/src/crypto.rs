@@ -16,6 +16,16 @@ pub enum Purpose {
     WebSession,
     /// 旧根私钥签署的根密钥轮换交接证书（M10.1）。
     RootRotation,
+    /// 管理员签发的私有网络入网邀请（R122）。
+    EnrollmentInvite,
+    /// 新设备签署的入网申请，证明设备私钥持有（R122）。
+    EnrollmentRequest,
+    /// 管理员签署的入网审批/拒绝裁决（R122）。
+    EnrollmentDecision,
+    /// 管理员签发的设备绑定成员授权凭证（R122）。
+    MembershipGrant,
+    /// 发现服务接口的 PoP 鉴权与网络碰头记录签名（R123）。
+    DiscoveryAuth,
 }
 
 impl Purpose {
@@ -27,6 +37,11 @@ impl Purpose {
             Purpose::SshHostKey => b"nexus/v1/ssh-host-key\0",
             Purpose::WebSession => b"nexus/v1/web-session\0",
             Purpose::RootRotation => b"nexus/v1/root-rotation\0",
+            Purpose::EnrollmentInvite => b"nexus/v1/enrollment-invite\0",
+            Purpose::EnrollmentRequest => b"nexus/v1/enrollment-request\0",
+            Purpose::EnrollmentDecision => b"nexus/v1/enrollment-decision\0",
+            Purpose::MembershipGrant => b"nexus/v1/membership-grant\0",
+            Purpose::DiscoveryAuth => b"nexus/v1/discovery-auth\0",
         }
     }
 }

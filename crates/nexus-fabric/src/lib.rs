@@ -91,6 +91,65 @@ pub trait Transport {
         let _ = seed;
         std::future::ready(Err(io::Error::new(io::ErrorKind::Unsupported, "这个传输没有碰头服务")))
     }
+    /// 发现服务（R122/R123）：发布已签名的私有网络碰头记录。
+    fn discovery_publish_record(
+        &self,
+        provider_url: &str,
+        record: &nexus_core_proto::enrollment::SignedNetworkRendezvousRecord,
+        auth: &nexus_core_proto::enrollment::SignedDiscoveryAuth,
+    ) -> impl Future<Output = io::Result<()>> {
+        let _ = (provider_url, record, auth);
+        std::future::ready(Err(io::Error::new(io::ErrorKind::Unsupported, "这个传输没有发现服务客户端")))
+    }
+    /// 发现服务（R122/R123）：按 network_id 解析私有网络碰头记录。
+    fn discovery_resolve_record(
+        &self,
+        provider_url: &str,
+        network_id: nexus_core_proto::PublicKey,
+    ) -> impl Future<Output = io::Result<Option<nexus_core_proto::enrollment::SignedNetworkRendezvousRecord>>> {
+        let _ = (provider_url, network_id);
+        std::future::ready(Err(io::Error::new(io::ErrorKind::Unsupported, "这个传输没有发现服务客户端")))
+    }
+    /// 发现服务（R122/R123）：设备提交已签名的入网申请（返回 true 表示新建，false 表示幂等重复）。
+    fn discovery_submit_request(
+        &self,
+        provider_url: &str,
+        request: &nexus_core_proto::enrollment::SignedEnrollmentRequest,
+    ) -> impl Future<Output = io::Result<bool>> {
+        let _ = (provider_url, request);
+        std::future::ready(Err(io::Error::new(io::ErrorKind::Unsupported, "这个传输没有发现服务客户端")))
+    }
+    /// 发现服务（R122/R123）：管理员拉取待审批入网申请。
+    fn discovery_poll_requests(
+        &self,
+        provider_url: &str,
+        network_id: nexus_core_proto::PublicKey,
+        auth: &nexus_core_proto::enrollment::SignedDiscoveryAuth,
+    ) -> impl Future<Output = io::Result<Vec<nexus_core_proto::enrollment::SignedEnrollmentRequest>>> {
+        let _ = (provider_url, network_id, auth);
+        std::future::ready(Err(io::Error::new(io::ErrorKind::Unsupported, "这个传输没有发现服务客户端")))
+    }
+    /// 发现服务（R122/R123）：管理员投递已签名的审批/拒绝裁决。
+    fn discovery_deliver_decision(
+        &self,
+        provider_url: &str,
+        decision: &nexus_core_proto::enrollment::SignedEnrollmentDecision,
+        auth: &nexus_core_proto::enrollment::SignedDiscoveryAuth,
+    ) -> impl Future<Output = io::Result<()>> {
+        let _ = (provider_url, decision, auth);
+        std::future::ready(Err(io::Error::new(io::ErrorKind::Unsupported, "这个传输没有发现服务客户端")))
+    }
+    /// 发现服务（R122/R123）：申请设备轮询自己的入网裁决。
+    fn discovery_poll_decision(
+        &self,
+        provider_url: &str,
+        network_id: nexus_core_proto::PublicKey,
+        request_id: nexus_core_proto::enrollment::RequestId,
+        auth: &nexus_core_proto::enrollment::SignedDiscoveryAuth,
+    ) -> impl Future<Output = io::Result<Option<nexus_core_proto::enrollment::SignedEnrollmentDecision>>> {
+        let _ = (provider_url, network_id, request_id, auth);
+        std::future::ready(Err(io::Error::new(io::ErrorKind::Unsupported, "这个传输没有发现服务客户端")))
+    }
 }
 
 pub trait Connection {

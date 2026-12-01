@@ -1,0 +1,449 @@
+#!/usr/bin/env python3
+"""Android 14 容器（redroid）审批入网、WebView 管理界面与撤销 fail-closed 实测（R122、R123）。
+
+验证范围：
+  - 宿主机运行真实 `nexus discovery serve --mode self-hosted`、`local_relay`、以及 Linux `admin` 常驻程序；
+  - Android 14 容器安装最新编译的 `nexus.apk`（内嵌含“入网审批”标签页的 React 管理界面与 `libnexus_android.so`）；
+  - Android 节点提交 PoP 入网申请（`--platform android`）；
+  - 在 Android 真实 WebView（`ManagementActivity`）打开“入网审批”标签页，确认展示“官方生产默认服务尚未部署”，
+    点击“检查本机审批状态”经 WebMessagePort + JNI 读出本机待审批的 SAS 校验串与公钥指纹；
+  - 宿主机管理员拉取队列核对 SAS/指纹后批准；
+  - 在 Android WebView 再次点击“检查本机审批状态”自动校验授权并加入网络；
+  - 验证 Android 与宿主机 admin 跨容器连通并完成真实 HTTP 服务探测；
+  - 宿主机管理员撤销 Android 设备，验证 Android 立即 fail-closed（返回 105 / denied）。
+
+注：本测试运行于 Android 14 容器（redroid），标注为 PASS(android-container)，不等同于真机实测。
+用法：python3 tools/android_enrollment_e2e.py --serial 127.0.0.1:5555 --relay-host <宿主机可达IP>
+      --apk target/android/nexus.apk --bin /var/tmp/nexus-target/debug/nexus
+      --android-bin target/android/x86_64/nexus --relay-bin /var/tmp/nexus-target/debug/examples/local_relay
+"""
+# covers: R122, R123
+import argparse
+from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from ipaddress import IPv4Address
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from urllib.parse import urlsplit
+import urllib.request
+import xml.etree.ElementTree as ET
+
+ROOT = Path(__file__).resolve().parent.parent
+APP = "link.bewith.nexus"
+DATA = f"/data/data/{APP}/files"
+
+
+def command(*args, check=True, timeout=60):
+    res = subprocess.run(list(map(str, args)), capture_output=True, text=True, timeout=timeout)
+    if check and res.returncode != 0:
+        raise RuntimeError(
+            f"命令失败（{res.returncode}）：{' '.join(map(str, args))}\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}"
+        )
+    return res.stdout.strip()
+
+
+def wait_for(what, pred, timeout=60.0, interval=0.5):
+    deadline = time.monotonic() + timeout
+    last_err = None
+    while True:
+        try:
+            v = pred()
+            if v:
+                return v
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+        if time.monotonic() > deadline:
+            raise RuntimeError(f"超时未就绪：{what}（最后错误：{last_err}）")
+        time.sleep(interval)
+
+
+def stop_process(proc):
+    if proc is None or proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
+def pick_free_port(host):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind((host, 0))
+        return s.getsockname()[1]
+
+
+class Device:
+    def __init__(self, adb, serial, remote):
+        self.adb_bin = str(adb)
+        self.serial = serial
+        self.remote = remote
+
+    def adb(self, *args, check=True, timeout=60):
+        return command(self.adb_bin, "-s", self.serial, *args, check=check, timeout=timeout)
+
+    def shell(self, *args, check=True, timeout=60):
+        return self.adb("shell", shlex.join(map(str, args)), check=check, timeout=timeout)
+
+    def nexus_raw(self, *args, timeout=45):
+        return subprocess.run(
+            [
+                self.adb_bin, "-s", self.serial, "shell",
+                shlex.join(["env", f"NEXUS_DATA_DIR={DATA}", f"{self.remote}/nexus", *args, "--json"]),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+
+    def nexus(self, *args, check=True, timeout=45):
+        p = self.nexus_raw(*args, timeout=timeout)
+        if check and p.returncode != 0:
+            raise RuntimeError(
+                f"Android nexus {' '.join(args)} 失败（{p.returncode}）\nSTDOUT: {p.stdout}\nSTDERR: {p.stderr}"
+            )
+        raw = p.stdout.strip()
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            if check:
+                raise RuntimeError(f"Android nexus 未返回有效 JSON：{raw}\nSTDERR: {p.stderr}") from None
+            return {}
+
+    def ui(self):
+        try:
+            dump = self.adb(
+                "shell",
+                f"uiautomator dump {self.remote}/ui.xml >/dev/null && cat {self.remote}/ui.xml",
+                timeout=20,
+                check=False,
+            )
+            idx = dump.find("<")
+            if idx < 0:
+                return None
+            return ET.fromstring(dump[idx:])
+        except (ET.ParseError, subprocess.TimeoutExpired):
+            return None
+
+    def ui_values(self):
+        tree = self.ui()
+        if tree is None:
+            return []
+        return [
+            value.strip()
+            for node in tree.iter("node")
+            for value in (node.get("text", ""), node.get("content-desc", ""))
+            if value.strip()
+        ]
+
+    def tap(self, tree, predicate):
+        if tree is None:
+            return False
+        parents = {child: parent for parent in tree.iter() for child in parent}
+        for node in tree.iter("node"):
+            if not any(predicate(value.strip()) for value in (node.get("text", ""), node.get("content-desc", ""))):
+                continue
+            clickable = node
+            while clickable is not None and clickable.attrib.get("clickable") != "true":
+                clickable = parents.get(clickable)
+            target = clickable if clickable is not None else node
+            if target.get("enabled", "true") != "true":
+                continue
+            bounds = re.findall(r"\d+", target.get("bounds", ""))
+            if len(bounds) == 4:
+                x1, y1, x2, y2 = map(int, bounds)
+                if x2 > x1 and y2 > y1:
+                    self.shell("input", "tap", (x1 + x2) // 2, (y1 + y2) // 2)
+                    return True
+        return False
+
+    def wait_tap(self, what, predicate, timeout=60):
+        wait_for(what, lambda: self.tap(self.ui(), predicate), timeout=timeout, interval=1.0)
+
+
+def host_fixture(stack, args, work, proof):
+    records = []
+
+    class Service(BaseHTTPRequestHandler):
+        def do_HEAD(self):
+            if self.path == "/health":
+                records.append("head-health")
+                self.send_response(200)
+                self.end_headers()
+            else:
+                self.send_error(404)
+
+        def do_GET(self):
+            if self.path == "/":
+                records.append("get-root")
+                body = (proof + "\n").encode("ascii")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_error(404)
+
+        def log_message(self, _fmt, *_args):
+            return
+
+    http = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Service))
+    threading.Thread(target=http.serve_forever, daemon=True).start()
+    stack.callback(http.shutdown)
+
+    relay_host = str(args.relay_host)
+    relay_log = work / "relay.log"
+    with relay_log.open("w") as log:
+        relay = subprocess.Popen([str(args.relay_bin), f"{relay_host}:0"], stdout=log, stderr=log)
+    stack.callback(stop_process, relay)
+
+    def relay_url():
+        if relay.poll() is not None:
+            raise RuntimeError("local_relay 提前退出")
+        for line in relay_log.read_text(encoding="utf-8").splitlines():
+            if line.startswith(f"http://{relay_host}:") and urlsplit(line).port:
+                return line
+        return None
+
+    r_url = wait_for("宿主机 local_relay 监听", relay_url, timeout=20)
+
+    disc_port = pick_free_port(relay_host)
+    disc_url = f"http://{relay_host}:{disc_port}"
+    disc_log = work / "discovery.log"
+    with disc_log.open("w") as log:
+        disc = subprocess.Popen(
+            [str(args.bin), "discovery", "serve", "--listen", f"{relay_host}:{disc_port}", "--mode", "self-hosted"],
+            stdout=log,
+            stderr=log,
+        )
+    stack.callback(stop_process, disc)
+    wait_for(
+        "宿主机自建发现服务就绪",
+        lambda: urllib.request.urlopen(f"{disc_url}/v1/health", timeout=3).status == 200,
+        timeout=20,
+    )
+
+    data_dir = work / "admin"
+    base = [str(args.bin), "--data-dir", str(data_dir)]
+    env = {k: v for k, v in os.environ.items() if k not in ("NEXUS_AGENT", "NEXUS_AGENT_SOCKET")}
+    with (work / "admin.log").open("w") as log:
+        admin_proc = subprocess.Popen(
+            [*base, "daemon", "--name", "admin", "--relay", r_url, "--no-discovery", "--rendezvous", "disabled"],
+            env=env,
+            stdout=log,
+            stderr=log,
+        )
+    stack.callback(stop_process, admin_proc)
+    wait_for("admin 常驻程序就绪", lambda: (data_dir / "ctl.sock").is_socket(), timeout=30)
+
+    def admin(*cmd):
+        p = subprocess.run([*base, *cmd, "--json"], env=env, capture_output=True, text=True, timeout=45)
+        if p.returncode != 0:
+            raise RuntimeError(f"admin {' '.join(cmd)} 失败（{p.returncode}）：{p.stdout}{p.stderr}")
+        return json.loads(p.stdout)
+
+    admin("init", "--name", "admin")
+    admin("publish", "web", "--port", str(http.server_port), "--proto", "http")
+    admin("service", "health-check", "web", "--http-path", "/health")
+    return r_url, disc_url, admin, records
+
+
+def run(args, work):
+    proof = "nexus-android-enroll-" + secrets.token_hex(6)
+    remote = "/data/local/tmp/" + proof
+    device = Device(args.adb, args.serial, remote)
+
+    if device.adb("get-state") != "device":
+        raise RuntimeError("ADB 测试设备未就绪")
+    if device.shell("id", "-u") != "0":
+        device.adb("root")
+        device.adb("wait-for-device")
+    device.adb(
+        "shell",
+        "[ -e /dev/tun ] || { mknod /dev/tun c 10 200 && chmod 666 /dev/tun && chcon u:object_r:tun_device:s0 /dev/tun; }",
+        check=False,
+    )
+    device.shell("am", "force-stop", APP, check=False)
+    device.adb("uninstall", APP, check=False)
+
+    with ExitStack() as stack:
+        r_url, disc_url, admin, records = host_fixture(stack, args, work, proof)
+        device.shell("mkdir", "-p", remote)
+        stack.callback(device.shell, "rm", "-rf", remote, check=False)
+
+        device.adb("install", "-r", "-g", str(args.apk), timeout=180)
+        stack.callback(device.adb, "uninstall", APP, check=False)
+        stack.callback(device.shell, "am", "force-stop", APP, check=False)
+
+        device.adb("push", str(args.android_bin), f"{remote}/nexus")
+        device.shell("chmod", "755", f"{remote}/nexus")
+
+        prev_size = re.search(r"Override size:\s*(\d+x\d+)", device.shell("wm", "size", check=False))
+        device.shell("wm", "size", "720x4800", check=False)
+        stack.callback(device.shell, "wm", "size", prev_size[1] if prev_size else "reset", check=False)
+        device.shell("input", "keyevent", "KEYCODE_WAKEUP", check=False)
+        device.shell("wm", "dismiss-keyguard", check=False)
+        device.shell("appops", "set", APP, "ACTIVATE_VPN", "allow")
+        device.shell("pm", "grant", APP, "android.permission.POST_NOTIFICATIONS", check=False)
+
+        device.shell(
+            "am", "start", "-n", f"{APP}/.Automation",
+            "--es", "name", "phone",
+            "--es", "relay", r_url,
+            "--ez", "discovery", "false",
+            "--es", "rendezvous", "disabled",
+        )
+        wait_for("Android VPN 常驻核心已启动", lambda: bool(device.nexus("status", check=False).get("name")), timeout=45)
+        print("通过  1. Android 14 容器安装最新 nexus.apk 并启动 VPN 核心")
+
+        # 1. 宿主机管理员生成签名邀请
+        inv = admin("enroll", "invite", "--discovery", disc_url)
+        assert inv["invite"].startswith("nxi1-") and inv["discovery_url"] == disc_url, inv
+
+        # 2. Android 端提交 PoP 入网申请
+        req = device.nexus("enroll", "request", inv["invite"], "--name", "phone", "--platform", "android")
+        rec = req["record"]
+        assert rec["status"] == "pending" and rec["platform"] == "android", rec
+        sas = rec["challenge_sas"]
+        fp = rec["fingerprint"]
+        req_id = rec["request_id"]
+        print(f"通过  2. Android 提交 PoP 入网申请（SAS={sas}，platform=android）")
+
+        # 3. 打开 Android 真实 WebView ManagementActivity -> 点击“入网审批”标签页并经 JNI 查询状态
+        device.wait_tap("从首页打开 ManagementActivity（设备与服务）", lambda v: v == "设备与服务", timeout=60)
+        device.wait_tap("在 Android WebView 切换到“入网审批”标签页", lambda v: v == "入网审批", timeout=60)
+
+        def shows_enrollment_page():
+            vals = device.ui_values()
+            joined = "\n".join(vals)
+            return ("提交入网申请" in joined and "尚未部署" in joined)
+
+        wait_for("Android WebView 渲染“入网审批”界面及官方默认服务未部署提示", shows_enrollment_page, timeout=60, interval=1.0)
+        print("通过  3. Android WebView 渲染“入网审批”界面并展示官方默认发现服务未部署说明")
+
+        # 点击“检查本机审批状态”按钮，验证 WebView -> WebMessagePort -> JNI -> 守护进程闭环显示真实 SAS 与待审批状态
+        device.wait_tap("点击 WebView 中“检查本机审批状态”", lambda v: v == "检查本机审批状态", timeout=60)
+
+        def shows_pending_sas():
+            vals = device.ui_values()
+            joined = "\n".join(vals)
+            return sas in joined and "待审批" in joined
+
+        wait_for("Android WebView 显示与本机一致的 SAS 校验串与待审批状态", shows_pending_sas, timeout=45, interval=1.0)
+        print(f"通过  4. Android WebView 经 JNI 展示真实待审批 SAS（{sas}）")
+
+        # 4. 宿主机管理员拉取队列、核对 SAS/指纹并批准
+        listed = admin("enroll", "list")
+        matched = [r for r in listed["records"] if r["request_id"] == req_id]
+        assert len(matched) == 1, listed
+        assert matched[0]["challenge_sas"] == sas and matched[0]["fingerprint"] == fp, matched
+        assert matched[0]["platform"] == "android", matched
+        approved = admin("enroll", "approve", req_id)
+        assert approved["record"]["status"] == "approved" and approved["delivered"] is True, approved
+        print("通过  5. 宿主机管理员核对 Android SAS/指纹并批准入网")
+
+        # 5. 在 Android WebView 再次点击“检查本机审批状态”，触发 WebView 侧自动校验授权并加入网络
+        device.wait_tap("批准后再次点击 WebView“检查本机审批状态”", lambda v: v == "检查本机审批状态", timeout=45)
+
+        def shows_joined_ui():
+            vals = device.ui_values()
+            joined = "\n".join(vals)
+            return "已批准" in joined and "已加入" in joined
+
+        wait_for("Android WebView 自动完成入网并显示“已批准/已加入”", shows_joined_ui, timeout=60, interval=1.0)
+        print("通过  6. Android WebView 一键轮询自动校验授权并加入网络")
+
+        # 6. 验证 Android 与宿主机 admin 实际连通并成功探测已发布服务
+        last_diag = {}
+
+        def admin_online():
+            st = device.nexus("status", "admin", check=False)
+            last_diag["phone_status_admin"] = st
+            if st.get("online") and st.get("path") in ("direct", "relay") and isinstance(st.get("rtt_ms"), int):
+                return st
+            return None
+
+        try:
+            st = wait_for("Android 观测到 admin 在线链路", admin_online, timeout=25, interval=1.0)
+        except RuntimeError as e:
+            last_diag["phone_ls"] = device.nexus("ls", check=False)
+            p_exec = device.nexus_raw("exec", "admin", "--", "echo", "hi")
+            last_diag["phone_exec_admin"] = {"rc": p_exec.returncode, "out": p_exec.stdout, "err": p_exec.stderr}
+            p_health = device.nexus_raw("service", "health", "admin/web", "--probe")
+            last_diag["phone_probe_web"] = {"rc": p_health.returncode, "out": p_health.stdout, "err": p_health.stderr}
+            last_diag["phone_daemon_log"] = device.shell("cat", f"{DATA}/daemon.log", check=False)[-1500:]
+            last_diag["phone_addrs_ls"] = device.shell("ls", "-la", DATA, check=False)
+            last_diag["phone_addrs_b64"] = device.shell("base64", f"{DATA}/addrs", check=False)
+            last_diag["admin_ls"] = admin("ls")
+            last_diag["admin_status_phone"] = admin("status", "phone")
+            last_diag["phone_status_admin_after_admin_ping"] = device.nexus("status", "admin", check=False)
+            last_diag["relay_log"] = (work / "relay.log").read_text(encoding="utf-8", errors="replace")[-1000:]
+            last_diag["admin_log"] = (work / "admin.log").read_text(encoding="utf-8", errors="replace")[-1000:]
+            raise RuntimeError(f"{e}\nDIAG={json.dumps(last_diag, ensure_ascii=False)}") from None
+        health = wait_for(
+            "Android 跨网探测宿主机 admin/web 服务健康",
+            lambda: (lambda h: h if h.get("reachable") is True else None)(
+                device.nexus("service", "health", "admin/web", "--probe", check=False)
+            ),
+            timeout=45,
+            interval=1.0,
+        )
+        assert "head-health" in records, records
+        print(f"通过  7. Android 入网后与 admin 跨容器连通（path={st['path']}, rtt={st['rtt_ms']}ms, ttfb={health.get('ttfb_ms')}ms）")
+
+        # 7. 宿主机管理员撤销 Android 设备 -> 验证 Android fail-closed
+        rev = admin("enroll", "revoke", "phone", "--reason", "Android 容器验收撤销")
+        assert rev["name"] == "phone" and rev["roster_version"] >= 2, rev
+        after_list = admin("enroll", "list")
+        rev_rec = [r for r in after_list["records"] if r["request_id"] == req_id]
+        assert len(rev_rec) == 1 and rev_rec[0]["status"] == "revoked", after_list
+
+        def android_fail_closed():
+            p = device.nexus_raw("service", "health", "admin/web", "--probe")
+            combined = (p.stdout + p.stderr).lower()
+            return p.returncode == 105 or '"code": "denied"' in combined or '"code":"denied"' in combined
+
+        wait_for("Android 被撤销后 fail-closed（denied / 105）", android_fail_closed, timeout=30, interval=1.0)
+        print("通过  8. Android 被撤销后严格 fail-closed（denied / 105）且入网记录标记 revoked")
+
+    print("PASS(android-container): R122/R123 Android 14 容器全栈验收全部通过")
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--serial", default="127.0.0.1:5555", help="ADB 设备序列号")
+    parser.add_argument("--relay-host", required=True, type=IPv4Address, help="宿主机且 Android 容器可达的 IPv4 地址")
+    parser.add_argument("--adb", type=Path, help="ADB 路径")
+    parser.add_argument("--apk", type=Path, default=ROOT / "target/android/nexus.apk")
+    parser.add_argument("--bin", type=Path, default=ROOT / "target/debug/nexus")
+    parser.add_argument("--android-bin", type=Path, default=ROOT / "target/android/x86_64/nexus")
+    parser.add_argument("--relay-bin", type=Path, default=ROOT / "target/debug/examples/local_relay")
+    args = parser.parse_args()
+    for key in ("apk", "bin", "android_bin", "relay_bin"):
+        setattr(args, key, getattr(args, key).resolve(strict=True))
+    if args.adb is None:
+        sdk = Path(os.environ.get("ANDROID_HOME", Path.home() / "android-sdk"))
+        sdk_adb = sdk / "platform-tools/adb"
+        args.adb = sdk_adb if sdk_adb.is_file() else Path(shutil.which("adb") or "")
+    if not args.adb or not Path(args.adb).is_file():
+        parser.error("找不到 adb，请用 --adb 指定")
+    with tempfile.TemporaryDirectory(prefix="nexus-android-enroll-") as d:
+        return run(args, Path(d))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

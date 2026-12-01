@@ -85,6 +85,84 @@ export interface RulePreview extends RouteRule {
   issues: RuleIssue[];
 }
 
+export type EnrollmentStatus = "pending" | "approved" | "rejected" | "expired" | "revoked";
+
+export interface EnrollmentRecord {
+  request_id: string;
+  network_id: string;
+  device_id: string;
+  fingerprint: string;
+  device_name: string;
+  platform: string;
+  provider_url: string;
+  challenge_sas: string;
+  created_at_ms: number;
+  expires_at_ms: number;
+  status: EnrollmentStatus;
+  decided_at_ms: number | null;
+  decided_by: string | null;
+  reason: string | null;
+  grant_id: string | null;
+}
+
+export interface EnrollmentAuditEntry {
+  timestamp_ms: number;
+  action: "requested" | "approved" | "rejected" | "expired" | "revoked" | "provider_migrated";
+  actor: string;
+  target_device: string | null;
+  target_name: string | null;
+  request_id: string | null;
+  detail: string;
+}
+
+export interface EnrollmentInviteResult {
+  invite: string;
+  network_id: string;
+  discovery_url: string | null;
+  expires_at_ms: number;
+}
+
+export interface EnrollmentRequestResult {
+  record: EnrollmentRecord;
+  joined: boolean;
+  roster_version: number | null;
+  note: string | null;
+}
+
+export interface EnrollmentListResult {
+  discovery_url: string | null;
+  sync_error: string | null;
+  records: EnrollmentRecord[];
+  audit: EnrollmentAuditEntry[];
+  readAt: number | null;
+}
+
+export interface EnrollmentDecisionResult {
+  record: EnrollmentRecord;
+  roster_version: number | null;
+  delivered: boolean;
+  delivery_error: string | null;
+}
+
+export interface EnrollmentRevokeResult {
+  name: string;
+  node_id: string;
+  roster_version: number;
+  pushed: number;
+  unreachable: string[];
+}
+
+export interface DiscoveryConfig {
+  discovery_url: string | null;
+  pinned_ca_sha256: string | null;
+  official_default_deployed: boolean;
+  revision: number;
+  published: boolean;
+  publish_error: string | null;
+  peers_notified: number;
+  peers_unreachable: string[];
+}
+
 type Commands = {
   devices: { args: {}; result: { devices: Device[]; readAt: number | null } };
   paths: { args: { device: string }; result: { paths: Path[]; readAt: number | null } };
@@ -100,6 +178,21 @@ type Commands = {
   rule_preview: { args: { rule: RuleDraft }; result: RulePreview };
   rule_apply: { args: { rule: RuleDraft; preview: string }; result: { total: number } };
   rule_rollback: { args: {}; result: { ok: true } };
+  enrollment_invite: {
+    args: { ttl_secs?: number | null; discovery_url?: string | null };
+    result: EnrollmentInviteResult;
+  };
+  enrollment_request: {
+    args: { invite: string; name?: string | null; platform?: string | null; discovery_url?: string | null };
+    result: EnrollmentRequestResult;
+  };
+  enrollment_status: { args: { request_id?: string | null }; result: EnrollmentRequestResult };
+  enrollment_list: { args: {}; result: EnrollmentListResult };
+  enrollment_approve: { args: { request_id: string; name?: string | null }; result: EnrollmentDecisionResult };
+  enrollment_reject: { args: { request_id: string; reason?: string | null }; result: EnrollmentDecisionResult };
+  enrollment_revoke: { args: { device: string; reason?: string | null }; result: EnrollmentRevokeResult };
+  discovery_status: { args: {}; result: DiscoveryConfig };
+  discovery_migrate: { args: { url: string; pinned_ca_sha256?: string | null }; result: DiscoveryConfig };
 };
 
 type Message = { kind: "query" | "open"; request: object; id?: number };

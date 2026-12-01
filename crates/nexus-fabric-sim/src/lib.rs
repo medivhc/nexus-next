@@ -122,6 +122,237 @@ impl Transport for SimTransport {
         s.read_exact(&mut data).await?;
         Ok((!data.is_empty()).then_some(data))
     }
+
+    async fn discovery_publish_record(
+        &self,
+        provider_url: &str,
+        record: &nexus_core_proto::enrollment::SignedNetworkRendezvousRecord,
+        auth: &nexus_core_proto::enrollment::SignedDiscoveryAuth,
+    ) -> io::Result<()> {
+        sim_discovery_publish(provider_url, record, auth)
+    }
+
+    async fn discovery_resolve_record(
+        &self,
+        provider_url: &str,
+        network_id: nexus_core_proto::PublicKey,
+    ) -> io::Result<Option<nexus_core_proto::enrollment::SignedNetworkRendezvousRecord>> {
+        sim_discovery_resolve(provider_url, network_id)
+    }
+
+    async fn discovery_submit_request(
+        &self,
+        provider_url: &str,
+        request: &nexus_core_proto::enrollment::SignedEnrollmentRequest,
+    ) -> io::Result<bool> {
+        sim_discovery_submit(provider_url, request)
+    }
+
+    async fn discovery_poll_requests(
+        &self,
+        provider_url: &str,
+        network_id: nexus_core_proto::PublicKey,
+        auth: &nexus_core_proto::enrollment::SignedDiscoveryAuth,
+    ) -> io::Result<Vec<nexus_core_proto::enrollment::SignedEnrollmentRequest>> {
+        sim_discovery_poll_requests(provider_url, network_id, auth)
+    }
+
+    async fn discovery_deliver_decision(
+        &self,
+        provider_url: &str,
+        decision: &nexus_core_proto::enrollment::SignedEnrollmentDecision,
+        auth: &nexus_core_proto::enrollment::SignedDiscoveryAuth,
+    ) -> io::Result<()> {
+        sim_discovery_deliver_decision(provider_url, decision, auth)
+    }
+
+    async fn discovery_poll_decision(
+        &self,
+        provider_url: &str,
+        network_id: nexus_core_proto::PublicKey,
+        request_id: nexus_core_proto::enrollment::RequestId,
+        auth: &nexus_core_proto::enrollment::SignedDiscoveryAuth,
+    ) -> io::Result<Option<nexus_core_proto::enrollment::SignedEnrollmentDecision>> {
+        sim_discovery_poll_decision(provider_url, network_id, request_id, auth)
+    }
+}
+
+#[derive(Default)]
+struct SimDiscoveryBucket {
+    record: Option<nexus_core_proto::enrollment::SignedNetworkRendezvousRecord>,
+    requests: std::collections::BTreeMap<nexus_core_proto::enrollment::RequestId, nexus_core_proto::enrollment::SignedEnrollmentRequest>,
+    decisions: std::collections::BTreeMap<nexus_core_proto::enrollment::RequestId, nexus_core_proto::enrollment::SignedEnrollmentDecision>,
+}
+
+#[derive(Default)]
+struct SimDiscoveryProviderState {
+    offline: bool,
+    networks: std::collections::BTreeMap<[u8; 32], SimDiscoveryBucket>,
+}
+
+thread_local! {
+    static SIM_DISCOVERY_REGISTRY: RefCell<std::collections::BTreeMap<String, SimDiscoveryProviderState>> =
+        const { RefCell::new(std::collections::BTreeMap::new()) };
+}
+
+/// 测试辅助：清空当前线程的仿真发现服务状态（每次仿真运行独立，避免并发测试串扰并保证 R26 确定性）。
+pub fn sim_discovery_reset() {
+    SIM_DISCOVERY_REGISTRY.with(|reg| reg.borrow_mut().clear());
+}
+
+/// 测试辅助：模拟某个发现服务提供方不可用或恢复。
+pub fn sim_discovery_set_offline(provider_url: &str, offline: bool) {
+    let key = nexus_core_proto::enrollment::normalize_discovery_url(provider_url);
+    SIM_DISCOVERY_REGISTRY.with(|reg| {
+        reg.borrow_mut().entry(key).or_default().offline = offline;
+    });
+}
+
+fn sim_provider_key(url: &str) -> String {
+    nexus_core_proto::enrollment::normalize_discovery_url(url)
+}
+
+fn sim_discovery_publish(
+    provider_url: &str,
+    record: &nexus_core_proto::enrollment::SignedNetworkRendezvousRecord,
+    auth: &nexus_core_proto::enrollment::SignedDiscoveryAuth,
+) -> io::Result<()> {
+    let key = sim_provider_key(provider_url);
+    SIM_DISCOVERY_REGISTRY.with(|reg| {
+        let mut reg = reg.borrow_mut();
+        let state = reg.entry(key).or_default();
+        if state.offline {
+            return Err(io::Error::new(io::ErrorKind::ConnectionRefused, "发现服务不可用（仿真故障注入）"));
+        }
+        let path = format!("/v1/networks/{}/record", NodeId(record.record.network_id.0));
+        auth.verify(&record.record.network_id, &record.record.network_id, "PUT", &path, auth.payload.timestamp)
+            .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()))?;
+        record.verify(&record.record.network_id).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        state.networks.entry(record.record.network_id.0).or_default().record = Some(record.clone());
+        Ok(())
+    })
+}
+
+fn sim_discovery_resolve(
+    provider_url: &str,
+    network_id: nexus_core_proto::PublicKey,
+) -> io::Result<Option<nexus_core_proto::enrollment::SignedNetworkRendezvousRecord>> {
+    let key = sim_provider_key(provider_url);
+    SIM_DISCOVERY_REGISTRY.with(|reg| {
+        let reg = reg.borrow();
+        let Some(state) = reg.get(&key) else { return Ok(None) };
+        if state.offline {
+            return Err(io::Error::new(io::ErrorKind::ConnectionRefused, "发现服务不可用（仿真故障注入）"));
+        }
+        Ok(state.networks.get(&network_id.0).and_then(|b| b.record.clone()))
+    })
+}
+
+fn sim_discovery_submit(
+    provider_url: &str,
+    request: &nexus_core_proto::enrollment::SignedEnrollmentRequest,
+) -> io::Result<bool> {
+    let key = sim_provider_key(provider_url);
+    SIM_DISCOVERY_REGISTRY.with(|reg| {
+        let mut reg = reg.borrow_mut();
+        let state = reg.entry(key).or_default();
+        if state.offline {
+            return Err(io::Error::new(io::ErrorKind::ConnectionRefused, "发现服务不可用（仿真故障注入）"));
+        }
+        request
+            .verify(&request.request.network_id, request.request.created_at)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        let bucket = state.networks.entry(request.request.network_id.0).or_default();
+        if let Some(existing) = bucket.requests.get(&request.request.request_id) {
+            if existing.request.device_id != request.request.device_id {
+                return Err(io::Error::new(io::ErrorKind::AlreadyExists, "request id belongs to another device"));
+            }
+            return Ok(false);
+        }
+        bucket.requests.insert(request.request.request_id, request.clone());
+        Ok(true)
+    })
+}
+
+fn sim_discovery_poll_requests(
+    provider_url: &str,
+    network_id: nexus_core_proto::PublicKey,
+    auth: &nexus_core_proto::enrollment::SignedDiscoveryAuth,
+) -> io::Result<Vec<nexus_core_proto::enrollment::SignedEnrollmentRequest>> {
+    let key = sim_provider_key(provider_url);
+    SIM_DISCOVERY_REGISTRY.with(|reg| {
+        let reg = reg.borrow();
+        let Some(state) = reg.get(&key) else { return Ok(Vec::new()) };
+        if state.offline {
+            return Err(io::Error::new(io::ErrorKind::ConnectionRefused, "发现服务不可用（仿真故障注入）"));
+        }
+        let path = format!("/v1/networks/{}/requests", NodeId(network_id.0));
+        auth.verify(&network_id, &network_id, "GET", &path, auth.payload.timestamp)
+            .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()))?;
+        Ok(state
+            .networks
+            .get(&network_id.0)
+            .map(|b| {
+                b.requests
+                    .iter()
+                    .filter(|(id, _)| !b.decisions.contains_key(id))
+                    .map(|(_, r)| r.clone())
+                    .collect()
+            })
+            .unwrap_or_default())
+    })
+}
+
+fn sim_discovery_deliver_decision(
+    provider_url: &str,
+    decision: &nexus_core_proto::enrollment::SignedEnrollmentDecision,
+    auth: &nexus_core_proto::enrollment::SignedDiscoveryAuth,
+) -> io::Result<()> {
+    let key = sim_provider_key(provider_url);
+    SIM_DISCOVERY_REGISTRY.with(|reg| {
+        let mut reg = reg.borrow_mut();
+        let state = reg.entry(key).or_default();
+        if state.offline {
+            return Err(io::Error::new(io::ErrorKind::ConnectionRefused, "发现服务不可用（仿真故障注入）"));
+        }
+        let net = decision.decision.network_id;
+        let req_id = decision.decision.request_id;
+        let path = format!("/v1/networks/{}/requests/{}/decision", NodeId(net.0), req_id);
+        auth.verify(&net, &net, "POST", &path, auth.payload.timestamp)
+            .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()))?;
+        decision
+            .verify(&net, &req_id, &decision.decision.device_id, decision.decision.decided_at)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        state.networks.entry(net.0).or_default().decisions.insert(req_id, decision.clone());
+        Ok(())
+    })
+}
+
+fn sim_discovery_poll_decision(
+    provider_url: &str,
+    network_id: nexus_core_proto::PublicKey,
+    request_id: nexus_core_proto::enrollment::RequestId,
+    auth: &nexus_core_proto::enrollment::SignedDiscoveryAuth,
+) -> io::Result<Option<nexus_core_proto::enrollment::SignedEnrollmentDecision>> {
+    let key = sim_provider_key(provider_url);
+    SIM_DISCOVERY_REGISTRY.with(|reg| {
+        let reg = reg.borrow();
+        let Some(state) = reg.get(&key) else { return Ok(None) };
+        if state.offline {
+            return Err(io::Error::new(io::ErrorKind::ConnectionRefused, "发现服务不可用（仿真故障注入）"));
+        }
+        let Some(bucket) = state.networks.get(&network_id.0) else { return Ok(None) };
+        let expected_dev = bucket
+            .requests
+            .get(&request_id)
+            .map(|r| r.request.device_id.public_key())
+            .or_else(|| bucket.decisions.get(&request_id).map(|d| d.decision.device_id.public_key()));
+        let Some(dev_pk) = expected_dev else { return Ok(None) };
+        let path = format!("/v1/networks/{}/requests/{}/decision", NodeId(network_id.0), request_id);
+        auth.verify(&dev_pk, &network_id, "GET", &path, auth.payload.timestamp)
+            .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()))?;
+        Ok(bucket.decisions.get(&request_id).cloned())
+    })
 }
 
 /// 仿真里的碰头服务所在的虚拟主机。

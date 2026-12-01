@@ -135,3 +135,289 @@ test("browses a device, reads only its observed flow, and probes on explicit req
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test("manages enrollment invite, request, five-state queue, approve/reject/revoke, audit, and discovery migration", async () => {
+  const server = createServer(async (request, response) => {
+    const path = new URL(request.url, "http://127.0.0.1").pathname;
+    const file = path === "/" ? "index.html" : path.slice(1);
+    if (!/^(index\.html|assets\/[0-9a-zA-Z_-]+\.(js|css))$/.test(file)) {
+      response.writeHead(404).end();
+      return;
+    }
+    try {
+      const body = await readFile(new URL(file, origin));
+      response.writeHead(200, { "Content-Type": contentTypes[file.slice(file.lastIndexOf("."))] }).end(body);
+    } catch {
+      response.writeHead(404).end();
+    }
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  let browser;
+  try {
+    browser = await chromium.launch({
+      executablePath: process.env.CHROMIUM || "/usr/bin/chromium",
+      headless: true,
+      args: ["--no-sandbox"],
+    });
+    const page = await browser.newPage({ viewport: { width: 1024, height: 900 } });
+    const fixture = {
+      devices: { readAt: 1733000000000, devices: [] },
+      enrollment_list: {
+        discovery_url: "http://127.0.0.1:8080",
+        sync_error: null,
+        readAt: 1733000000000,
+        records: [
+          {
+            request_id: "11111111111111111111111111111111",
+            network_id: "net-root-01",
+            device_id: "dev-pixel",
+            fingerprint: "AA:BB:CC:DD:11:22:33:44",
+            device_name: "pixel-9",
+            platform: "android",
+            provider_url: "http://127.0.0.1:8080",
+            challenge_sas: "7KQ4-9XZ2",
+            created_at_ms: 1733000000000,
+            expires_at_ms: 1733000600000,
+            status: "pending",
+            decided_at_ms: null,
+            decided_by: null,
+            reason: null,
+            grant_id: null,
+          },
+          {
+            request_id: "22222222222222222222222222222222",
+            network_id: "net-root-01",
+            device_id: "dev-stranger",
+            fingerprint: "55:66:77:88:99:AA:BB:CC",
+            device_name: "stranger-box",
+            platform: "linux",
+            provider_url: "http://127.0.0.1:8080",
+            challenge_sas: "ABCD-EFGH",
+            created_at_ms: 1732999900000,
+            expires_at_ms: 1733000500000,
+            status: "pending",
+            decided_at_ms: null,
+            decided_by: null,
+            reason: null,
+            grant_id: null,
+          },
+          {
+            request_id: "33333333333333333333333333333333",
+            network_id: "net-root-01",
+            device_id: "dev-old",
+            fingerprint: "01:02:03:04:05:06:07:08",
+            device_name: "expired-pc",
+            platform: "windows",
+            provider_url: "http://127.0.0.1:8080",
+            challenge_sas: "1111-2222",
+            created_at_ms: 1732990000000,
+            expires_at_ms: 1732990600000,
+            status: "expired",
+            decided_at_ms: 1732990600000,
+            decided_by: "admin",
+            reason: "申请超时未审批",
+            grant_id: null,
+          },
+        ],
+        audit: [
+          {
+            timestamp_ms: 1733000000000,
+            action: "requested",
+            actor: "dev-pixel",
+            target_device: "dev-pixel",
+            target_name: "pixel-9",
+            request_id: "11111111111111111111111111111111",
+            detail: "通过 http://127.0.0.1:8080 提交入网申请（SAS 7KQ4-9XZ2）",
+          },
+        ],
+      },
+      discovery_status: {
+        discovery_url: "http://127.0.0.1:8080",
+        pinned_ca_sha256: null,
+        official_default_deployed: false,
+        revision: 1,
+        published: true,
+        publish_error: null,
+        peers_notified: 0,
+        peers_unreachable: [],
+      },
+    };
+
+    await page.addInitScript((data) => {
+      window.testRequests = [];
+      window.addEventListener("DOMContentLoaded", () => {
+        const channel = new MessageChannel();
+        channel.port1.onmessage = ({ data: raw }) => {
+          const envelope = JSON.parse(raw);
+          const { request, id } = envelope;
+          window.testRequests.push(envelope);
+          const reply = { id, ok: true, data: null };
+          if (request.operation === "enrollment_invite") {
+            reply.data = {
+              invite: "nxi1-mockinvitecode",
+              network_id: "net-root-01",
+              discovery_url: request.discovery_url || data.discovery_status.discovery_url,
+              expires_at_ms: 1733086400000,
+            };
+          } else if (request.operation === "enrollment_request") {
+            reply.data = {
+              record: {
+                request_id: "44444444444444444444444444444444",
+                network_id: "net-root-01",
+                device_id: "dev-new",
+                fingerprint: "DE:AD:BE:EF:00:11:22:33",
+                device_name: request.name || "my-laptop",
+                platform: request.platform || "linux",
+                provider_url: request.discovery_url || "http://127.0.0.1:8080",
+                challenge_sas: "MNPQ-RSTV",
+                created_at_ms: 1733000100000,
+                expires_at_ms: 1733000700000,
+                status: "pending",
+                decided_at_ms: null,
+                decided_by: null,
+                reason: null,
+                grant_id: null,
+              },
+              joined: false,
+              roster_version: null,
+              note: "已提交入网申请，等待管理员核对短认证串（SAS）后批准",
+            };
+          } else if (request.operation === "enrollment_approve") {
+            const rec = data.enrollment_list.records.find((r) => r.request_id === request.request_id);
+            rec.status = "approved";
+            if (request.name) rec.device_name = request.name;
+            data.enrollment_list.audit.push({
+              timestamp_ms: 1733000200000,
+              action: "approved",
+              actor: "admin",
+              target_device: rec.device_id,
+              target_name: rec.device_name,
+              request_id: rec.request_id,
+              detail: "批准入网并签发授权 grant-01",
+            });
+            reply.data = { record: rec, roster_version: 2, delivered: true, delivery_error: null };
+          } else if (request.operation === "enrollment_reject") {
+            const rec = data.enrollment_list.records.find((r) => r.request_id === request.request_id);
+            rec.status = "rejected";
+            rec.reason = request.reason || "管理员拒绝入网";
+            data.enrollment_list.audit.push({
+              timestamp_ms: 1733000250000,
+              action: "rejected",
+              actor: "admin",
+              target_device: rec.device_id,
+              target_name: rec.device_name,
+              request_id: rec.request_id,
+              detail: `拒绝入网：${rec.reason}`,
+            });
+            reply.data = { record: rec, roster_version: null, delivered: true, delivery_error: null };
+          } else if (request.operation === "enrollment_revoke") {
+            const rec = data.enrollment_list.records.find((r) => r.device_name === request.device);
+            if (rec) {
+              rec.status = "revoked";
+              rec.reason = request.reason || "管理员撤销访问";
+            }
+            data.enrollment_list.audit.push({
+              timestamp_ms: 1733000300000,
+              action: "revoked",
+              actor: "admin",
+              target_device: rec?.device_id ?? null,
+              target_name: request.device,
+              request_id: null,
+              detail: `撤销设备访问：${request.reason || "管理员撤销访问"}`,
+            });
+            reply.data = { name: request.device, node_id: "dev-pixel", roster_version: 3, pushed: 1, unreachable: [] };
+          } else if (request.operation === "discovery_migrate") {
+            data.discovery_status = {
+              discovery_url: request.url,
+              pinned_ca_sha256: request.pinned_ca_sha256 || null,
+              official_default_deployed: false,
+              revision: 2,
+              published: true,
+              publish_error: null,
+              peers_notified: 1,
+              peers_unreachable: [],
+            };
+            data.enrollment_list.discovery_url = request.url;
+            data.enrollment_list.audit.push({
+              timestamp_ms: 1733000400000,
+              action: "provider_migrated",
+              actor: "admin",
+              target_device: null,
+              target_name: null,
+              request_id: null,
+              detail: `发现服务迁移至 ${request.url}`,
+            });
+            reply.data = data.discovery_status;
+          } else {
+            reply.data = data[request.operation];
+          }
+          channel.port1.postMessage(JSON.stringify(reply));
+        };
+        window.postMessage("nexus-management-port", location.origin, [channel.port2]);
+      });
+    }, fixture);
+
+    await page.goto(`http://127.0.0.1:${server.address().port}`);
+    await page.getByRole("button", { name: "入网审批" }).click();
+
+    // Queue shows device name, platform, fingerprint, provider, SAS
+    const queue = page.getByRole("region", { name: "入网审批队列" });
+    await queue.getByText("AA:BB:CC:DD:11:22:33:44", { exact: true }).waitFor();
+    assert.match(await queue.innerText(), /SAS 校验串\s+7KQ4-9XZ2/);
+    assert.match(await queue.innerText(), /平台\s+android/);
+    assert.match(await queue.innerText(), /发现提供方\s+http:\/\/127\.0\.0\.1:8080/);
+
+    // Approve pixel-9
+    await queue.getByRole("button", { name: "批准入网" }).click();
+    await page.getByRole("status").filter({ hasText: "已批准 pixel-9 入网" }).waitFor();
+
+    // Reject stranger-box with explicit reason
+    await queue.getByRole("button", { name: /stranger-box/ }).click();
+    await queue.getByRole("textbox", { name: "拒绝原因（可选）" }).fill("未核对 SAS");
+    await queue.getByRole("button", { name: "拒绝申请" }).click();
+    await page.getByRole("status").filter({ hasText: "已拒绝 stranger-box" }).waitFor();
+
+    // Revoke approved pixel-9 with confirmation
+    await queue.getByRole("button", { name: /已批准 \(1\)/ }).click();
+    await queue.getByRole("textbox", { name: "撤销原因（可选）" }).fill("测试撤销");
+    await queue.getByRole("button", { name: "撤销该设备" }).click();
+    await queue.getByRole("button", { name: "确认撤销设备" }).click();
+    await page.getByRole("status").filter({ hasText: "已撤销设备 pixel-9" }).waitFor();
+    await queue.getByRole("button", { name: /已撤销 \(1\)/ }).click();
+    await queue.getByRole("button", { name: /已拒绝 \(1\)/ }).click();
+    await queue.getByRole("button", { name: /已过期 \(1\)/ }).click();
+
+    // Generate invite
+    const inviteSection = page.getByRole("region", { name: "生成入网邀请" });
+    await inviteSection.getByRole("button", { name: "生成邀请" }).click();
+    await inviteSection.getByText("nxi1-mockinvitecode", { exact: true }).waitFor();
+
+    // Submit enrollment request with custom discovery URL
+    const reqSection = page.getByRole("region", { name: "提交入网申请" });
+    await reqSection.getByRole("textbox", { name: "邀请码" }).fill("nxi1-mockinvitecode");
+    await reqSection.getByRole("textbox", { name: "设备名（可选）" }).fill("workstation");
+    await reqSection.getByRole("combobox", { name: "发现服务来源" }).selectOption("custom");
+    await reqSection.getByRole("textbox", { name: "自定义发现地址" }).fill("https://self-disc.example.com");
+    await reqSection.getByRole("button", { name: "提交入网申请" }).click();
+    await reqSection.getByText("MNPQ-RSTV", { exact: true }).waitFor();
+
+    // Check discovery status (official default not deployed) and execute migration
+    const discSection = page.getByRole("region", { name: "发现服务状态与迁移" });
+    assert.match(await discSection.innerText(), /尚未部署/);
+    await discSection.getByRole("textbox", { name: "新发现服务地址" }).fill("https://disc-new.example.com");
+    await discSection.getByRole("textbox", { name: "固定 CA SHA-256 指纹（可选）" }).fill("a".repeat(64));
+    await discSection.getByRole("button", { name: "执行迁移" }).click();
+    await page.getByRole("status").filter({ hasText: "发现服务已迁移至 https://disc-new.example.com" }).waitFor();
+
+    // Audit log reflects approval, rejection, revocation, and migration
+    const auditSection = page.getByRole("region", { name: "入网与发现审计日志" });
+    const auditText = await auditSection.innerText();
+    assert.match(auditText, /批准入网/);
+    assert.match(auditText, /拒绝申请/);
+    assert.match(auditText, /撤销访问/);
+    assert.match(auditText, /发现迁移/);
+  } finally {
+    if (browser) await browser.close();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});

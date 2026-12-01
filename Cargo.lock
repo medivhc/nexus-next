@@ -3256,6 +3256,7 @@ dependencies = [
  "nexus-net-core",
  "nexus-runtime",
  "nexus-sys",
+ "nexus-sys-real",
  "nexus-sys-sim",
  "nexus-term-proto",
  "nexus-web-core",

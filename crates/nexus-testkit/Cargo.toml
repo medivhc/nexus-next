@@ -24,3 +24,6 @@ serde_json.workspace = true
 nexus-term-proto.workspace = true
 vt100.workspace = true
 nix.workspace = true
+
+[dev-dependencies]
+nexus-sys-real.workspace = true
