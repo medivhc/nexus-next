@@ -1,6 +1,13 @@
 # Device Enrollment Approval and Discovery Providers
 
-Status: Design proposal (not implemented). Scope: Nexus Next, separate from existing long/short code enrollment.
+Status: Design proposal (R122–R123, not implemented). Baseline: main FEATURES.md R01/R02/R62/R63/R121, as inspected 2026-12-01. Scope: Nexus Next, separate from existing long/short code enrollment.
+
+## Existing main baseline and incremental scope
+- R01 initializes first device; R02 already supports administrator-approved enrollment through the existing flow.
+- R62 already provides a 10-character short join code with a public rendezvous service, a self-hosted rendezvous option and anchor-hosted rendezvous; R63 provides an offline long code. **Do not rebuild or mislabel this discovery infrastructure as absent.**
+- R121 already specifies cross-platform local management UI, and M12 provides resource-level just-in-time approval, which is a different authorization scope.
+- R122 adds a pending-device queue and explicit approve/reject UI/CLI path without requiring the administrator to type a join code; R123 extends existing rendezvous to provider-independent request notification, deployment and migration semantics. Existing rendezvous must be audited before selecting APIs.
+- Hosted discovery does not mean an official production service is already deployed; confirm actual endpoint and operator before defaulting to it.
 
 ## Product goals
 - First device creates a private network and becomes initial administrator.
