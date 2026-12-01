@@ -46,6 +46,10 @@ test("selects a remote app and confirms a VPN rebuild only on the target device"
           const { id, request } = JSON.parse(raw);
           const { operation: name, device } = request;
           window.requests.push(request);
+          if (window.simulatedUnreachable && device === phone && name.startsWith("managed_")) {
+            channel.port1.postMessage(JSON.stringify({ id, ok: false, error: { code: "unreachable", message: "设备离线" } }));
+            return;
+          }
           const data = {
             devices: { readAt: now, devices: [
               { id: "local-id", name: "本机", online: true, isSelf: true, kind: null, rttMs: null, observedAt: now },
@@ -111,6 +115,10 @@ test("selects a remote app and confirms a VPN rebuild only on the target device"
     await page.getByRole("button", { name: "停止跟随日志" }).click();
     assert.match(await page.getByRole("region", { name: "日志与服务探测" }).innerText(), /event-1/);
     assert.equal(await page.evaluate(() => requests.find(({ cursor }) => cursor)?.cursor), "1:1");
+    await page.evaluate(() => { window.simulatedUnreachable = true; });
+    await page.getByRole("button", { name: "刷新状态" }).click();
+    await page.getByText(/目标暂不可达/).waitFor();
+    await page.getByText(/最近目标采样/).waitFor();
     await page.getByRole("button", { name: /本机.*在线/ }).click();
     const local = page.getByRole("region", { name: "本机 VPN 确认" });
     await local.getByRole("button", { name: "批准重建 VPN" }).click();

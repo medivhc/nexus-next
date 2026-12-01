@@ -53,6 +53,15 @@ export function ManagedNode({ device, devices }: { device: Device; devices: Devi
   const capabilities = useRequest(() => query("managed_capabilities", { device: target }), [target, refresh]);
   const observed = useRequest(() => query("managed_state", { device: target, view, limit: 50 }), [target, view, refresh]);
   const advertised = capabilities.value?.capabilities;
+  const [lastObservedAt, setLastObservedAt] = useState<number>();
+  useEffect(() => {
+    const sample = observed.value?.state;
+    if (!sample) return;
+    const at = "summary" in sample ? sample.summary.info.now : Object.values(sample)[0]?.observed_at;
+    if (at != null) setLastObservedAt((previous) => Math.max(previous ?? at, at));
+  }, [observed.value]);
+  const unreachable = observed.errorCode === "unreachable" || capabilities.errorCode === "unreachable";
+  const online = !unreachable && (observed.value != null || device.online);
   return (
     <div className="detail-layout">
       <section className="panel" aria-label="目标与能力">
@@ -60,7 +69,12 @@ export function ManagedNode({ device, devices }: { device: Device; devices: Devi
           <h2>{device.name}</h2>
           <button type="button" onClick={() => setRefresh((n) => n + 1)}>刷新状态</button>
         </div>
-        <p className={device.online ? "online" : "muted"}>{device.online ? "在线" : "上次读取时离线"}{device.isSelf ? " · 本机" : ` · 节点 RPC 往返 ${milliseconds(device.rttMs)}`}</p>
+        <p className={online ? "online" : "muted"}>
+          {unreachable ? "目标暂不可达" : online ? "在线" : "上次读取时离线"}
+          {device.isSelf ? " · 本机" : ` · 节点 RPC 往返 ${milliseconds(device.rttMs)}`}
+        </p>
+        {!online && (lastObservedAt ?? device.observedAt) != null &&
+          <p className="metadata">最近目标采样 {observationTime(lastObservedAt ?? device.observedAt)}</p>}
         <Response state={capabilities}>{({ capabilities: caps }) => <Capabilities capabilities={caps} />}</Response>
       </section>
       <section className="panel" aria-label="远程诊断">
