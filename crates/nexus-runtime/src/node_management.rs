@@ -351,7 +351,7 @@ impl<T: Transport, S: System> Node<T, S> {
             }
         };
         let grant = self.require_management_scope(peer, scope)?;
-        let active_revision = self.policy_revision.get();
+        let active_revision = self.managed_policy_revision();
         match request {
             ManagedRequest::GetCapabilities => {
                 let snapshot = self.managed_platform_snapshot();
@@ -391,7 +391,24 @@ impl<T: Transport, S: System> Node<T, S> {
                 }
                 Ok(ManagedResponse::Probe(sample))
             }
-            _ => Err(err(ErrorCode::UnsupportedVersion, "此设备管理接口尚未启用")),
+            ManagedRequest::GetPolicy { previous } => self
+                .managed_policy_get(previous)
+                .map(ManagedResponse::Policy),
+            ManagedRequest::PreviewPolicy {
+                expected_revision,
+                candidate,
+            } => self
+                .managed_policy_preview(peer, grant.revision, expected_revision, &candidate)
+                .map(ManagedResponse::Preview),
+            ManagedRequest::ApplyPolicy(signed) => self
+                .managed_policy_apply(peer, grant.revision, &signed)
+                .map(ManagedResponse::Operation),
+            ManagedRequest::GetPolicyOperation { operation_id } => self
+                .managed_policy_operation(operation_id, peer)
+                .map(ManagedResponse::Operation),
+            ManagedRequest::PullPolicy | ManagedRequest::ReportPolicyOperation(_) => {
+                Err(internal("策略邮箱请求没有走专用授权路径"))
+            }
         }
     }
 }

@@ -151,6 +151,9 @@ impl<T: Transport, S: System> Node<T, S> {
         } else {
             self.resolve(node)?
         };
+        if preview.target != device.node_id {
+            return Err(err(ErrorCode::InvalidInput, "预检来源与目标设备不匹配"));
+        }
         let roster = self.management_roster(self.me())?;
         let size = postcard::to_allocvec(&candidate).map_err(internal)?.len();
         if size > MAX_POLICY_BYTES {

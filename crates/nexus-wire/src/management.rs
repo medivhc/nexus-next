@@ -297,6 +297,7 @@ pub struct PolicySnapshot {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyPreview {
+    pub target: NodeId,
     pub expected_revision: u64,
     pub config_digest: [u8; 32],
     pub grant_revision: u64,
@@ -376,6 +377,7 @@ mod tests {
             target: NodeId([4; 32]),
             operation_id: [5; 16],
             preview: PolicyPreview {
+                target: NodeId([4; 32]),
                 expected_revision: 2,
                 config_digest: [6; 32],
                 expires_at: Timestamp(1_000),
