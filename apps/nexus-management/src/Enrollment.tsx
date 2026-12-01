@@ -146,10 +146,15 @@ export function Enrollment({ refresh }: { refresh: number }) {
       return;
     }
     void perform(async () => {
-      const { request } = await query("enroll_request", { invitation: link, name: name.trim() || null });
-      setInput("");
-      source.setStatus({ joined: false, can_manage: false, request });
-      source.refreshNow();
+      try {
+        const { request } = await query("enroll_request", { invitation: link, name: name.trim() || null });
+        setInput("");
+        source.setStatus({ joined: false, can_manage: false, request });
+      } finally {
+        // The native daemon can persist a pending application even if its
+        // first attempt to reach the discovery service fails.
+        source.refreshNow();
+      }
     });
   }
 
@@ -259,7 +264,7 @@ export function Enrollment({ refresh }: { refresh: number }) {
             {provider?.source === "unconfigured" && <p>当前没有可用的官方默认地址。可以设置自建服务，或为本次邀请单独指定地址。</p>}
             <form className="enrollment-form" onSubmit={configure}>
               <label className="field">网络发现服务
-                <select value={providerMode} onChange={(event) => setProviderMode(event.target.value === "official" ? "official" : "custom")}>
+                <select aria-label="网络发现服务" value={providerMode} onChange={(event) => setProviderMode(event.target.value === "official" ? "official" : "custom")}>
                   <option value="custom">自建发现服务</option>
                   <option value="official">官方默认地址（如已配置）</option>
                 </select>
@@ -274,7 +279,7 @@ export function Enrollment({ refresh }: { refresh: number }) {
             <h2>创建入网邀请</h2>
             <form className="enrollment-form" onSubmit={makeInvitation}>
               <label className="field">本次邀请的发现服务
-                <select value={inviteMode} onChange={(event) => setInviteMode(event.target.value === "custom" ? "custom" : "current")}>
+                <select aria-label="本次邀请的发现服务" value={inviteMode} onChange={(event) => setInviteMode(event.target.value === "custom" ? "custom" : "current")}>
                   <option value="current">当前网络配置</option>
                   <option value="custom">为本次邀请指定自建地址</option>
                 </select>
@@ -283,7 +288,7 @@ export function Enrollment({ refresh }: { refresh: number }) {
                 <input type="url" value={inviteUrl} required onChange={(event) => setInviteUrl(event.target.value)} />
               </label>}
               <label className="field">有效期
-                <select value={minutes} onChange={(event) => setMinutes(Number(event.target.value))}>
+                <select aria-label="有效期" value={minutes} onChange={(event) => setMinutes(Number(event.target.value))}>
                   <option value={15}>15 分钟</option>
                   <option value={60}>1 小时</option>
                   <option value={1440}>24 小时</option>

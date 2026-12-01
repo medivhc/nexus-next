@@ -153,6 +153,7 @@ pub async fn query<C: Ctl>(ctl: &C, request: Request) -> Result<Value, Error> {
 }
 
 async fn enroll<C: Ctl>(ctl: &C, command: EnrollmentCommand) -> Result<Value, Error> {
+    let applying = matches!(&command, EnrollmentCommand::Request { .. });
     let response = call_local(ctl, CtlRequest::Enrollment(command)).await.map_err(|error| {
         // A relay error can refer to private request metadata. Return only safe,
         // actionable text and preserve the code for presentation.
@@ -160,6 +161,7 @@ async fn enroll<C: Ctl>(ctl: &C, command: EnrollmentCommand) -> Result<Value, Er
             "daemon_unreachable" => "连不上本机 Nexus 常驻程序，请先启动 Nexus",
             "timeout" | "unreachable" => "发现服务暂时不可用。请稍后刷新或检查所用的服务地址",
             "denied" => "当前设备没有执行此操作的权限",
+            "invalid_input" if applying => "邀请链接无效或已过期，或者设备名称不合法",
             "invalid_input" => "邀请、设备名称或发现服务地址不符合要求",
             "invalid_state" => "当前设备状态不支持此操作，或邀请已失效",
             "not_found" => "这条申请或设备已不存在，请刷新",
