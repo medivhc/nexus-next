@@ -44,7 +44,16 @@ public final class NexusE2eLockdown {
                 .getMethod("asInterface", IBinder.class).invoke(null, binder);
         java.lang.reflect.Method getPackage = manager.getMethod("getAlwaysOnVpnPackage", int.class);
         java.lang.reflect.Method getLockdown = manager.getMethod("isVpnLockdownEnabled", int.class);
+        java.lang.reflect.Method getAllowlist = manager.getMethod("getVpnLockdownAllowlist", int.class);
         String current = (String) getPackage.invoke(vpn, user);
+        if (args[2].equals("check")) {
+            if (!packageName.equals(current) || !(boolean) getLockdown.invoke(vpn, user)
+                    || !Collections.emptyList().equals(getAllowlist.invoke(vpn, user))) {
+                throw new IllegalStateException("VPN lockdown must be active with an empty exemption list");
+            }
+            System.out.println("lockdown verified");
+            return;
+        }
         if (enable && (current != null || (boolean) getLockdown.invoke(vpn, user))) {
             throw new IllegalStateException("Test requires a device without an existing always-on VPN");
         }
@@ -58,8 +67,7 @@ public final class NexusE2eLockdown {
                 || enable != (boolean) getLockdown.invoke(vpn, user)) {
             throw new IllegalStateException("VPN manager did not apply the requested lockdown state");
         }
-        if (enable && !Collections.emptyList().equals(manager
-                .getMethod("getVpnLockdownAllowlist", int.class).invoke(vpn, user))) {
+        if (enable && !Collections.emptyList().equals(getAllowlist.invoke(vpn, user))) {
             throw new IllegalStateException("VPN lockdown must have an empty exemption list");
         }
     }
@@ -162,14 +170,18 @@ def enable_lockdown(stack, device, sdk, work):
     src.write_text(LOCKDOWN_CONTROLLER, encoding="utf-8")
     command("javac", "-source", "8", "-target", "8", "-bootclasspath", platform, "-d", work, src)
     archive = work / "nexus-e2e-lockdown.jar"
-    command(sdk / "build-tools/34.0.0/d8", "--min-api", "31", "--lib", platform, "--output", archive,
-            work / "NexusE2eLockdown.class")
+    tools = Path(os.environ.get("ANDROID_BUILD_TOOLS", sdk / "build-tools/34.0.0"))
+    command(tools / "d8", "--min-api", "31", "--lib", platform, "--output", archive, work / "NexusE2eLockdown.class")
     remote = f"{device.remote}/{archive.name}"
     device.adb("push", str(archive), remote)
     user = str(int(device.shell("am", "get-current-user")))
     control = ("env", f"CLASSPATH={remote}", "app_process", "/system/bin", "NexusE2eLockdown", user, APP)
-    stack.callback(device.shell, *control, "false")
-    device.shell(*control, "true")
+    stack.callback(device.shell, *control, "false", check=False)
+    # Lockdown may briefly interrupt the redroid ADB TCP connection. Verify
+    # the persisted state after it reconnects instead of trusting the setter.
+    device.shell(*control, "true", check=False)
+    wait_for("Android system confirmed VPN lockdown", lambda: device.shell(*control, "check") == "lockdown verified",
+             timeout=30)
 
 
 def app_config(config, host, first_socks, second_socks):
