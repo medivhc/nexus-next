@@ -1011,6 +1011,12 @@ pub enum CtlRequest {
         candidate: management::PolicyConfig,
         queue: bool,
     },
+    ManagedPolicyPending,
+    ManagedPolicyConfirm {
+        publisher: NodeId,
+        operation_id: [u8; 16],
+        approve: bool,
+    },
 }
 
 /// 自适应选路里的一个目标（R108）。
@@ -1163,6 +1169,7 @@ pub enum CtlResponse {
     DiscoveryConfig(DiscoveryConfigReport),
     Managed(management::ManagedResponse),
     ManagedGrants(Vec<management::ManagementGrant>),
+    ManagedPolicyPending(Option<management::PendingPolicyConfirmation>),
 }
 
 /// 生成的私有网络入网邀请报告（R122、R123）。

@@ -350,6 +350,13 @@ pub struct PolicyPublication {
     pub candidate: PolicyConfig,
 }
 
+/// Target-local view of a capture change awaiting the device owner's decision.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingPolicyConfirmation {
+    pub publication: PolicyPublication,
+    pub confirmed: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedPolicyPublication {
     pub publication: PolicyPublication,
