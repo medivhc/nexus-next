@@ -10,6 +10,7 @@ pub use nexus_term_proto::{ClientMsg, Size};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+pub mod enrollment;
 pub mod flow;
 mod service_health;
 pub use service_health::{ServiceHealth, ServiceHealthCheck, ServiceHealthError, ServiceHealthEvent, ServiceHealthState, ServiceProbeType};
@@ -975,6 +976,8 @@ pub enum CtlRequest {
     FlowDecision { flow_id: u64 },
     /// Local UI acknowledgement of the exact rules which were shown during preview.
     RouteAppendIfUnchanged { rule: nexus_net_core::route::Rule, expected: Vec<nexus_net_core::route::Rule> },
+    /// Owner-only enrollment control. Appended to keep the existing IPC encodings stable.
+    Enrollment(enrollment::EnrollmentCommand),
 }
 
 /// 自适应选路里的一个目标（R108）。
@@ -1120,6 +1123,7 @@ pub enum CtlResponse {
     RoutePaths(Vec<PathTargetInfo>),
     ServiceHealth(ServiceHealth),
     FlowDecisions(Vec<flow::FlowDecision>),
+    Enrollment(enrollment::EnrollmentReport),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
