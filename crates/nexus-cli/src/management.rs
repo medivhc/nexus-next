@@ -37,6 +37,20 @@ pub enum Request {
     RulePreview { rule: RuleDraft },
     RuleApply { rule: RuleDraft, preview: String },
     RuleRollback {},
+    EnrollmentInvite { ttl_secs: Option<u64>, discovery_url: Option<String> },
+    EnrollmentRequest {
+        invite: String,
+        name: Option<String>,
+        platform: Option<String>,
+        discovery_url: Option<String>,
+    },
+    EnrollmentStatus { request_id: Option<String> },
+    EnrollmentList {},
+    EnrollmentApprove { request_id: String, name: Option<String> },
+    EnrollmentReject { request_id: String, reason: Option<String> },
+    EnrollmentRevoke { device: String, reason: Option<String> },
+    DiscoveryStatus {},
+    DiscoveryMigrate { url: String, pinned_ca_sha256: Option<String> },
 }
 
 #[derive(Debug, Deserialize)]
@@ -126,8 +140,96 @@ pub async fn query<C: Ctl>(ctl: &C, request: Request) -> Result<Value, Error> {
             CtlRequest::RouteAppendIfUnchanged { rule, expected }
         }
         Request::RuleRollback {} => CtlRequest::RouteRollback,
+        Request::EnrollmentInvite { ttl_secs, discovery_url } => {
+            let discovery_url = match discovery_url {
+                Some(u) if !u.trim().is_empty() => Some(validated_url(u)?),
+                _ => None,
+            };
+            CtlRequest::EnrollmentInvite { ttl_secs, discovery_url }
+        }
+        Request::EnrollmentRequest { invite, name, platform, discovery_url } => {
+            let invite = validated_text(invite, 2048, "请输入有效的入网邀请码")?;
+            let name = match name {
+                Some(n) if !n.trim().is_empty() => Some(identifier(n.trim().to_string())?),
+                _ => None,
+            };
+            let platform = match platform {
+                Some(p) if !p.trim().is_empty() => Some(validated_text(p, 64, "平台标识不合法")?),
+                _ => None,
+            };
+            let discovery_url = match discovery_url {
+                Some(u) if !u.trim().is_empty() => Some(validated_url(u)?),
+                _ => None,
+            };
+            CtlRequest::EnrollmentRequest { invite, name, platform, discovery_url }
+        }
+        Request::EnrollmentStatus { request_id } => {
+            let request_id = match request_id {
+                Some(id) if !id.trim().is_empty() => Some(validated_request_id(id)?),
+                _ => None,
+            };
+            CtlRequest::EnrollmentStatus { request_id }
+        }
+        Request::EnrollmentList {} => CtlRequest::EnrollmentList,
+        Request::EnrollmentApprove { request_id, name } => {
+            let request_id = validated_request_id(request_id)?;
+            let name = match name {
+                Some(n) if !n.trim().is_empty() => Some(identifier(n.trim().to_string())?),
+                _ => None,
+            };
+            CtlRequest::EnrollmentApprove { request_id, name }
+        }
+        Request::EnrollmentReject { request_id, reason } => {
+            let request_id = validated_request_id(request_id)?;
+            let reason = match reason {
+                Some(r) if !r.trim().is_empty() => Some(validated_text(r, 256, "拒绝原因过长或包含非法字符")?),
+                _ => None,
+            };
+            CtlRequest::EnrollmentReject { request_id, reason }
+        }
+        Request::EnrollmentRevoke { device, reason } => {
+            let device = identifier(device.trim().to_string())?;
+            let reason = match reason {
+                Some(r) if !r.trim().is_empty() => Some(validated_text(r, 256, "撤销原因过长或包含非法字符")?),
+                _ => None,
+            };
+            CtlRequest::EnrollmentRevoke { device, reason }
+        }
+        Request::DiscoveryStatus {} => CtlRequest::DiscoveryStatus,
+        Request::DiscoveryMigrate { url, pinned_ca_sha256 } => {
+            let url = validated_url(url)?;
+            let pinned_ca_sha256 = match pinned_ca_sha256 {
+                Some(p) if !p.trim().is_empty() => Some(validated_text(p, 128, "证书指纹不合法")?),
+                _ => None,
+            };
+            CtlRequest::DiscoveryMigrate { url, pinned_ca_sha256 }
+        }
     };
     read(ctl, request).await
+}
+
+fn validated_text(value: String, max_len: usize, msg: &'static str) -> Result<String, Error> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.len() > max_len || trimmed.chars().any(char::is_control) {
+        return Err(Error::new("invalid_input", msg));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validated_url(value: String) -> Result<String, Error> {
+    let trimmed = value.trim();
+    if !nexus_core_proto::enrollment::valid_discovery_url(trimmed) {
+        return Err(Error::new("invalid_input", "发现服务地址应为 http:// 或 https:// 地址"));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validated_request_id(value: String) -> Result<String, Error> {
+    let trimmed = value.trim();
+    if nexus_core_proto::enrollment::RequestId::from_hex(trimmed).is_none() {
+        return Err(Error::new("invalid_input", "request_id 应为 32 位十六进制字符"));
+    }
+    Ok(trimmed.to_ascii_lowercase())
 }
 
 async fn call_local<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<CtlResponse, Error> {
@@ -249,6 +351,48 @@ async fn read<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<Value, Error> {
             Ok(json!({ "rules": rules }))
         }
         CtlResponse::RouteImported { total, audit } => Ok(json!({ "total": total, "audit": audit })),
+        CtlResponse::EnrollmentInvite(rep) => Ok(json!({
+            "invite": rep.invite,
+            "network_id": rep.network_id,
+            "discovery_url": rep.discovery_url,
+            "expires_at_ms": rep.expires_at.0,
+        })),
+        CtlResponse::EnrollmentRequest(rep) => Ok(json!({
+            "record": crate::enrollment::record_json(&rep.record),
+            "joined": rep.joined,
+            "roster_version": rep.roster_version,
+            "note": rep.note,
+        })),
+        CtlResponse::EnrollmentList(rep) => Ok(json!({
+            "discovery_url": rep.discovery_url,
+            "sync_error": rep.sync_error,
+            "records": rep.records.iter().map(crate::enrollment::record_json).collect::<Vec<_>>(),
+            "audit": rep.audit.iter().map(crate::enrollment::audit_json).collect::<Vec<_>>(),
+            "readAt": read_at,
+        })),
+        CtlResponse::EnrollmentDecision(rep) => Ok(json!({
+            "record": crate::enrollment::record_json(&rep.record),
+            "roster_version": rep.roster_version,
+            "delivered": rep.delivered,
+            "delivery_error": rep.delivery_error,
+        })),
+        CtlResponse::Membership(m) => Ok(json!({
+            "name": m.name,
+            "node_id": m.node_id.to_string(),
+            "roster_version": m.roster_version,
+            "pushed": m.pushed,
+            "unreachable": m.unreachable,
+        })),
+        CtlResponse::DiscoveryConfig(rep) => Ok(json!({
+            "discovery_url": rep.discovery_url,
+            "pinned_ca_sha256": rep.pinned_ca_sha256,
+            "official_default_deployed": rep.official_default_deployed,
+            "revision": rep.revision,
+            "published": rep.published,
+            "publish_error": rep.publish_error,
+            "peers_notified": rep.peers_notified,
+            "peers_unreachable": rep.peers_unreachable,
+        })),
         CtlResponse::Ok => Ok(json!({ "ok": true })),
         _ => Err(Error::new("unsupported_response", "本机常驻程序不支持这一诊断请求")),
     }
@@ -342,10 +486,22 @@ mod tests {
     #[test]
     fn accepts_only_explicit_management_actions() {
         assert!(serde_json::from_str::<Request>(r#"{"operation":"devices"}"#).is_ok());
+        assert!(serde_json::from_str::<Request>(r#"{"operation":"enrollment_list"}"#).is_ok());
+        assert!(serde_json::from_str::<Request>(r#"{"operation":"discovery_status"}"#).is_ok());
+        assert!(serde_json::from_str::<Request>(r#"{"operation":"enrollment_invite","ttl_secs":3600,"discovery_url":"http://127.0.0.1:8080"}"#).is_ok());
+        assert!(serde_json::from_str::<Request>(r#"{"operation":"enrollment_approve","request_id":"00112233445566778899aabbccddeeff","name":"phone"}"#).is_ok());
+        assert!(serde_json::from_str::<Request>(r#"{"operation":"enrollment_reject","request_id":"00112233445566778899aabbccddeeff","reason":"unknown"}"#).is_ok());
+        assert!(serde_json::from_str::<Request>(r#"{"operation":"enrollment_revoke","device":"phone","reason":"lost"}"#).is_ok());
+        assert!(serde_json::from_str::<Request>(r#"{"operation":"discovery_migrate","url":"https://disc.example.com","pinned_ca_sha256":null}"#).is_ok());
+        assert!(serde_json::from_str::<Request>(r#"{"operation":"enrollment_list","extra":true}"#).is_err());
         assert!(serde_json::from_str::<Request>(r#"{"operation":"exec","command":"id"}"#).is_err());
         assert!(serde_json::from_str::<Request>(r#"{"operation":"devices","agent":"key"}"#).is_err());
         assert!(identifier("home-NAS".into()).is_ok());
         assert!(identifier("home/other".into()).is_err());
+        assert!(validated_request_id("00112233445566778899aabbccddeeff".into()).is_ok());
+        assert!(validated_request_id("not-hex".into()).is_err());
+        assert!(validated_url("http://127.0.0.1:8080".into()).is_ok());
+        assert!(validated_url("ftp://bad.example.com".into()).is_err());
     }
 
     #[test]

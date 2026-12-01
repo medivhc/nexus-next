@@ -4,11 +4,13 @@ import { errorText, openService, query } from "./api";
 import type { Device, Flow, Path, Service, ServiceHealth } from "./api";
 import { milliseconds, observationTime, pathKind, ServiceDiagnostics } from "./shared/ServiceDiagnostics";
 import { RouteEditor } from "./RouteEditor";
+import { EnrollmentPanel } from "./EnrollmentPanel";
 
 type Load<T> = { value?: T; error?: string };
-type Tab = "devices" | "flows" | "rules";
+type Tab = "devices" | "enrollment" | "flows" | "rules";
 const tabs: { id: Tab; title: string }[] = [
   { id: "devices", title: "设备与服务" },
+  { id: "enrollment", title: "入网审批" },
   { id: "flows", title: "实际连接" },
   { id: "rules", title: "规则诊断" },
 ];
@@ -64,6 +66,7 @@ export function App() {
           {tab !== "rules" && <button type="button" onClick={() => setRefresh((n) => n + 1)}>刷新</button>}
         </header>
         {tab === "devices" && <Devices refresh={refresh} />}
+        {tab === "enrollment" && <EnrollmentPanel refresh={refresh} />}
         {tab === "flows" && <Flows refresh={refresh} />}
         {tab === "rules" && <Rules />}
       </main>

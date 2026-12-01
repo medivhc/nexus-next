@@ -71,6 +71,14 @@ details .field { margin-top: 8px; }
 .rule-list { margin: 0; padding-left: 25px; max-height: 240px; overflow: auto; }
 fieldset { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); align-items: end; gap: 12px; border: 1px solid var(--line); border-radius: 6px; margin: 18px 0 0; }
 pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; }
+h3 { font-size: 15px; margin: 0 0 10px; }
+.filter-bar { margin-top: 4px; }
+.filter-bar button[aria-pressed="true"] { background: #e7f1ed; border-color: #83ab9a; font-weight: 600; }
+.enrollment-actions { display: grid; gap: 10px; margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--line); }
+.badge-pending { color: #8c5308; }
+.badge-approved { color: var(--accent); }
+.badge-rejected, .badge-revoked { color: #9a2f20; }
+.badge-expired { color: var(--muted); }
 
 @media (max-width: 720px) {
   .workspace { display: block; }

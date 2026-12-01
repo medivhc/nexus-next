@@ -1,4 +1,5 @@
 //! 双后端（sim / real）运行时集成测试：覆盖设备审批入网与官方兼容/自建发现服务闭环。
+// covers: R122, R123
 
 use nexus_core_proto::enrollment::{
     EnrollmentAuditAction, EnrollmentDecision, EnrollmentDecisionKind, EnrollmentQueue,

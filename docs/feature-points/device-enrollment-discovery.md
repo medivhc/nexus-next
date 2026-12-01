@@ -1,13 +1,14 @@
 # Device Enrollment Approval and Discovery Providers
 
-Status: In implementation (R122–R123). Baseline: main FEATURES.md R01/R02/R62/R63/R121, as inspected 2026-12-01. Scope: Nexus Next, separate from existing long/short code enrollment.
+Status: Implemented on feature branch `feat/r122-r123-device-enrollment-discovery` (R122–R123, PR #66). Baseline: `main@b65222c` (FEATURES.md R01/R02/R62/R63/R121). **Official production hosted discovery service is NOT yet deployed**; `hosted` mode is verified via official-compatible server instances alongside `self-hosted` deployments (`nexus discovery serve --mode hosted|self-hosted` and `deploy/discovery/`), and `discovery_status.official_default_deployed` explicitly reports `false`.
 
 ## Existing main baseline and incremental scope
 - R01 initializes first device; R02 already supports administrator-approved enrollment through the existing flow.
-- R62 already provides a 10-character short join code with a public rendezvous service, a self-hosted rendezvous option and anchor-hosted rendezvous; R63 provides an offline long code. **Do not rebuild or mislabel this discovery infrastructure as absent.**
+- R62 already provides a 10-character short join code with a public rendezvous service, a self-hosted rendezvous option and anchor-hosted rendezvous; R63 provides an offline long code. **Do not rebuild or mislabel this discovery infrastructure as absent.** Both R62 and R63 remain fully intact and regression-tested, and `nexus discovery serve` continues serving `/pkarr/*` on the same port.
 - R121 already specifies cross-platform local management UI, and M12 provides resource-level just-in-time approval, which is a different authorization scope.
-- R122 adds a pending-device queue and explicit approve/reject UI/CLI path without requiring the administrator to type a join code; R123 extends existing rendezvous to provider-independent request notification, deployment and migration semantics. Existing rendezvous must be audited before selecting APIs.
-- Hosted discovery does not mean an official production service is already deployed; confirm actual endpoint and operator before defaulting to it.
+- R122 adds a pending-device queue (`EnrollmentQueue`), PoP requests, 8-char SAS verification, device-bound `MembershipGrant` (reusing `Roster` + network root Ed25519 key + `crypto::Purpose` domain separation), and explicit approve/reject/revoke UI (`apps/nexus-management` "入网审批" tab via `nexus-cli::management`) and CLI (`nexus enroll ...`) sharing one backend.
+- R123 adds a provider-independent discovery HTTP protocol & `Transport` trait abstraction (`nexus-fabric`, `nexus-fabric-sim`, `nexus-fabric-iroh::discovery`), unified hosted-compatible & self-hosted server, Docker deployment, pinned CA SHA-256 metadata, and provider migration without changing `network_id` or invalidating existing grants.
+- **Official production hosted discovery service is NOT deployed yet**; do not claim online default hosted availability until a real production endpoint is provisioned and independently verified.
 
 ## Product goals
 - First device creates a private network and becomes initial administrator.

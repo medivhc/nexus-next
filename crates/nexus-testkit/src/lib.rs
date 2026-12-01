@@ -11,6 +11,7 @@ pub use nexus_web_core;
 pub use nexus_cli::Output;
 
 use nexus_cli::{load_agent, parse, run_client, ssh, ssh_args, ssh_fail, Captured, Ctl, Sink, SshArgs, EXIT_USAGE};
+pub use nexus_fabric_sim::{sim_discovery_reset, sim_discovery_set_offline};
 use nexus_fabric_sim::SimTransport;
 use nexus_runtime::{ctl_session, load_or_create_device_key, CtlCall, CtlClient, Node, ProxyStream};
 use nexus_sys_sim::{SimClock, SimDisk, SimServices, SimSystem};
@@ -1589,6 +1590,7 @@ where
     F: Fn(World) -> Fut,
     Fut: Future<Output = ()> + 'static,
 {
+    sim_discovery_reset();
     let mut builder = turmoil::Builder::new();
     builder
         .rng_seed(seed)

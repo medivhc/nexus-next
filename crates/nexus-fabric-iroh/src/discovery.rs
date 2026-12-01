@@ -700,6 +700,7 @@ pub async fn poll_decision(
 
 #[cfg(test)]
 mod tests {
+    // covers: R122, R123
     use super::*;
     use nexus_core_proto::crypto::SecretKey;
     use nexus_core_proto::enrollment::{
