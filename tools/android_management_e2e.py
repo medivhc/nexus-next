@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import secrets
 import shlex
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -259,7 +260,7 @@ def open_service(device, proof, records):
 def run(args, work):
     proof = "nexus-management-" + secrets.token_hex(8)
     remote = "/data/local/tmp/" + proof
-    device = Device(args.sdk / "platform-tools/adb", args.serial, remote)
+    device = Device(args.adb, args.serial, remote)
     device.require_clean_fixture()
     viewer = build_viewer(args.sdk, work)
     with ExitStack() as stack:
@@ -336,6 +337,7 @@ def main():
     parser.add_argument("--relay-host", required=True, type=IPv4Address,
                         help="宿主机所绑定且 Android 来宾可直接访问的同一 IPv4 地址")
     parser.add_argument("--sdk", type=Path, default=os.environ.get("ANDROID_HOME", Path.home() / "android-sdk"))
+    parser.add_argument("--adb", type=Path, help="ADB 可执行文件，默认优先使用 Android SDK 中的版本")
     parser.add_argument("--apk", type=Path, default=ROOT / "target/android/nexus.apk")
     parser.add_argument("--bin", type=Path, default=ROOT / "target/release/nexus")
     parser.add_argument("--android-bin", type=Path, default=ROOT / "target/android/x86_64/nexus")
@@ -343,6 +345,11 @@ def main():
     args = parser.parse_args()
     for key in ("apk", "bin", "android_bin", "relay_bin", "sdk"):
         setattr(args, key, getattr(args, key).resolve(strict=True))
+    if args.adb is None:
+        sdk_adb = args.sdk / "platform-tools/adb"
+        args.adb = sdk_adb if sdk_adb.is_file() else shutil.which("adb")
+    if args.adb is None:
+        parser.error("找不到 adb，请用 --adb 指定位置")
     if args.relay_host.is_loopback or args.relay_host.is_unspecified or args.relay_host.is_multicast:
         parser.error("--relay-host 必须是 Android 可以访问的宿主机单播地址")
     with tempfile.TemporaryDirectory(prefix="nexus-android-management-") as directory:
