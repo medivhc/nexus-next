@@ -38,6 +38,7 @@ mod drive;
 mod enrollment;
 mod adaptive;
 mod exit_policy;
+mod managed_observations;
 pub mod node_management;
 mod flow_diagnostics;
 use flow_diagnostics::{FlowObservations, FlowTrace, SelectedPath};
@@ -685,6 +686,7 @@ pub struct Node<T, S: System> {
     flow_observations: RefCell<FlowObservations>,
     policy_revision: Cell<u64>,
     management_access: RefCell<node_management::ManagementAccess>,
+    managed_observations: managed_observations::ManagedObservations,
     managed_platform: RefCell<Option<node_management::ManagedPlatform>>,
     proxy_tx: mpsc::UnboundedSender<ProxyStream>,
     proxy_rx: RefCell<Option<mpsc::UnboundedReceiver<ProxyStream>>>,
@@ -750,6 +752,7 @@ impl<T: Transport, S: System> Node<T, S> {
         let exit_policy = RefCell::new(exit_policy::ExitPolicyState::load(&system)?);
         let enrollment = RefCell::new(enrollment::EnrollmentState::load(&system)?);
         let management_access = RefCell::new(node_management::ManagementAccess::load(&system)?);
+        let managed_observations = managed_observations::ManagedObservations::new(&system);
         let mut flow_salt = [0; 32];
         system.random(&mut flow_salt);
         Ok(Self {
@@ -764,6 +767,7 @@ impl<T: Transport, S: System> Node<T, S> {
             flow_observations: RefCell::new(FlowObservations::new(flow_salt)),
             policy_revision: Cell::new(0),
             management_access,
+            managed_observations,
             managed_platform: RefCell::new(None),
             exit_enabled: Cell::new(exit_enabled),
             proxy_tx,
@@ -975,7 +979,8 @@ impl<T: Transport, S: System> Node<T, S> {
     async fn follow_interfaces(&self) {
         loop {
             let overrides = self.metered.borrow().clone();
-            self.transport.interfaces(&overrides);
+            let interfaces = self.transport.interfaces(&overrides);
+            self.observe_managed_interfaces(&interfaces);
             tokio::time::sleep(INTERFACES_EVERY).await;
         }
     }

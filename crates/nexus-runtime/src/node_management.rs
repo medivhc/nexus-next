@@ -6,8 +6,8 @@ use nexus_fabric::Transport;
 use nexus_sys::System;
 use nexus_wire::management::{
     Activation, AppSelector, ApplicationCapability, ManagedAppRule, ManagedCapabilities,
-    ManagedRequest, ManagedResponse, ManagedState, ManagementGrant, ManagementScope, NetworkLink,
-    Platform, Readiness, StateView, SCHEMA_VERSION,
+    ManagedRequest, ManagedResponse, ManagementGrant, ManagementScope, NetworkLink, Platform,
+    Readiness, SCHEMA_VERSION,
 };
 use nexus_wire::{CtlResponse, ErrorCode, Request, Response, WireError};
 use serde::{Deserialize, Serialize};
@@ -308,25 +308,33 @@ impl<T: Transport, S: System> Node<T, S> {
                     active_revision,
                 }))
             }
-            ManagedRequest::GetState {
-                view: StateView::Summary,
-                ..
-            } => {
-                let snapshot = self.managed_platform_snapshot();
-                Ok(ManagedResponse::State(ManagedState::Summary {
-                    info: self.info(),
-                    platform: snapshot.platform,
+            ManagedRequest::GetState { view, limit } => {
+                let platform = self.managed_platform_snapshot().platform;
+                Ok(ManagedResponse::State(self.managed_state(
+                    view,
+                    limit,
                     active_revision,
-                    vpn_active: snapshot.vpn_active,
-                }))
+                    platform,
+                )))
             }
-            ManagedRequest::GetState {
-                view: StateView::Flows,
+            ManagedRequest::GetEvents {
+                cursor,
                 limit,
-            } => Ok(ManagedResponse::State(ManagedState::Flows {
-                observed_at: self.system.now(),
-                flows: self.flow_observations.borrow().recent(limit.min(128)),
-            })),
+                level,
+                module,
+            } => Ok(ManagedResponse::Events(self.managed_events(
+                cursor,
+                limit,
+                level,
+                module.as_deref(),
+            ))),
+            ManagedRequest::RunProbe { service } => {
+                let sample = self.managed_probe(peer, &service).await?;
+                if self.require_management_scope(peer, scope)?.revision != grant.revision {
+                    return Err(err(ErrorCode::Denied, "探测期间管理授权已变更"));
+                }
+                Ok(ManagedResponse::Probe(sample))
+            }
             _ => Err(err(ErrorCode::UnsupportedVersion, "此设备管理接口尚未启用")),
         }
     }
