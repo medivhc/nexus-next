@@ -1,11 +1,11 @@
 // 浏览器端到端测试（测试方案 L4）：真实的 Chromium + 虚拟认证器 + 两台设备的常驻程序。
 // laptop 同时是开发用的锚点（--anchor-dev）：在同一个端口上提供页面和中继，浏览器的一切流量都经它。
-// 只覆盖关键路径：登记、登录、进会话、输入输出、离开后会话还在、浏览工作区和下载、打开网页服务、远程桌面、硬件能力、临时分享、浏览器里不留存储。
+// 只覆盖关键路径：登记、登录、进会话、输入输出、离开后会话还在、随需审批、浏览工作区和下载、打开网页服务、远程桌面、硬件能力、临时分享、浏览器里不留存储。
 //
 // 用法：node run.mjs --nexus <nexus 可执行文件> --dist <web/dist> [--chrome <路径>] [--page-port 8080] [--jupyter <jupyter 命令>]
 // 给了 --jupyter 时另外在 home 上发布一个 JupyterLab，在页面里打开它、经 WebSocket 让内核执行代码（FP-13.1-05，手动）。
 //
-// covers: R28, R29, R30, R32, R34, R35, R36, R70, R71, R72, R73, R78, R114, R115, R121
+// covers: R28, R29, R30, R32, R34, R35, R36, R70, R71, R72, R73, R78, R96, R114, R115, R121
 import { chromium } from "playwright-core";
 import { spawn, execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
@@ -42,9 +42,10 @@ function background(cmd, args, env = {}) {
 }
 
 const dataDir = (n) => join(root, n, "data");
+const nexusEnv = (node) => ({ ...process.env, NEXUS_AGENT_SOCKET: join(root, node, "agent.sock"), HOME: join(root, node) });
 function nexus(node, args, input) {
   const out = execFileSync(opt.nexus, ["--data-dir", dataDir(node), ...args], {
-    env: { ...process.env, NEXUS_AGENT_SOCKET: join(root, node, "agent.sock"), HOME: join(root, node) },
+    env: nexusEnv(node),
     encoding: "utf8",
     input,
   });
@@ -151,7 +152,8 @@ new EventSource("/events").onmessage = () => { n += 1; document.getElementById("
   // 不给 --page：登记链接指向名册里的锚点。
   const { url } = nexus("laptop", ["web", "enroll", "--label", "phone", "--grant", "term.session.*@**",
     "--grant", "node.info@**", "--grant", "drive.read@**", "--grant", "svc.connect@home/svc/web",
-    "--grant", "svc.connect@home/svc/desktop", "--grant", "svc.connect@home/svc/jlab", "--json"]);
+    "--grant", "svc.connect@home/svc/desktop", "--grant", "svc.connect@home/svc/jlab",
+    "--grant", "approval.*@home/**", "--json"]);
   if (!url.startsWith(`${pageUrl}/#enroll=`)) throw new Error(`登记链接没有指向锚点：${url}`);
   await page.goto(url);
   await page.click("#enroll-go");
@@ -190,6 +192,36 @@ new EventSource("/events").onmessage = () => { n += 1; document.getElementById("
   await page.waitForSelector("#device-list li");
   const clientsOf = (name) => (nexus("home", ["session", "ls", "home", "--json"]).sessions || []).find((s) => s.name === name);
   if (!clientsOf("main")) throw new Error("离开后 home 上应当还有会话 main");
+
+  // R96：有权限的通行密钥在浏览器里放行一次，正在等待裁决的命令才执行。
+  const { credential } = nexus("laptop", ["agent", "issue", "--label", "browser-approval", "--ttl", "10m", "--ask", "term.exec@home", "--json"]);
+  if (typeof credential !== "string" || !credential.startsWith("nxa1-")) throw new Error("未取得审批测试所需的 agent 凭据");
+  const marker = "approved-in-browser";
+  const agent = spawn(opt.nexus, ["--data-dir", dataDir("laptop"), "exec", "home", "--", "echo", marker], {
+    env: { ...nexusEnv("laptop"), NEXUS_AGENT: credential },
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  children.push(agent);
+  let stdout = "";
+  let closed = false;
+  agent.stdout.setEncoding("utf8");
+  agent.stdout.on("data", (chunk) => { stdout += chunk; });
+  agent.once("error", () => { closed = true; });
+  agent.once("close", () => { closed = true; });
+  const approval = page.locator("#approval-list .approval").filter({
+    has: page.getByText("browser-approval 想在 home 上 term.exec", { exact: true }),
+  });
+  await approval.getByText(`echo ${marker}`, { exact: true }).waitFor({ timeout: 15000 });
+  if (closed || stdout) throw new Error("命令应当在网页裁决之前保持等待");
+  await approval.getByRole("button", { name: "放行一次", exact: true }).click();
+  await waitFor("裁决后命令退出", () => closed, 15000);
+  if (agent.exitCode !== 0 || stdout !== `${marker}\n`) throw new Error("放行后命令没有返回预期的完整输出");
+  await approval.waitFor({ state: "detached", timeout: 10000 });
+  const events = nexus("home", ["audit", "--json"]).events;
+  if (!events.some((entry) => entry.capability === "approval.decide" && entry.outcome === "allow" && entry.principal?.passkey === "phone")) {
+    throw new Error("目标设备缺少通行密钥放行的审计记录");
+  }
+  log("通行密钥审批：请求等待、放行一次、执行结果和目标设备审计");
 
   // R121：真实 WebNode 查询经过锚点，服务授权与服务转发使用同一通行密钥。
   await homeRow.locator(".open-diagnostics").click();
