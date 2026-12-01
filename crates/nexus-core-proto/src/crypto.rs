@@ -26,6 +26,8 @@ pub enum Purpose {
     MembershipGrant,
     /// 发现服务接口的 PoP 鉴权与网络碰头记录签名（R123）。
     DiscoveryAuth,
+    /// A target-bound publication of an approved management policy (R125).
+    ManagedPolicy,
 }
 
 impl Purpose {
@@ -42,6 +44,7 @@ impl Purpose {
             Purpose::EnrollmentDecision => b"nexus/v1/enrollment-decision\0",
             Purpose::MembershipGrant => b"nexus/v1/membership-grant\0",
             Purpose::DiscoveryAuth => b"nexus/v1/discovery-auth\0",
+            Purpose::ManagedPolicy => b"nexus/v1/managed-policy\0",
         }
     }
 }
