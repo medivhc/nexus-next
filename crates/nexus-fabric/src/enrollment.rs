@@ -218,6 +218,11 @@ impl EnrollmentStore {
         Ok(entry)
     }
 
+    /// Discard expired payloads independently of incoming requests.
+    pub fn expire(&mut self, now: u64) {
+        self.prune(now);
+    }
+
     fn prune(&mut self, now: u64) {
         self.mailboxes.retain(|_, mailbox| mailbox.expires_at > now);
         for mailbox in self.mailboxes.values_mut() {
@@ -281,4 +286,87 @@ fn authorize(token: &str, expected: &TokenHash) -> Result<(), EnrollmentError> {
         return Ok(());
     }
     Err(EnrollmentError::Unauthorized)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn capability(value: u8) -> String {
+        format!("{value:02x}").repeat(32)
+    }
+
+    fn create() -> EnrollmentOperation {
+        EnrollmentOperation::Create { mailbox: capability(1), admin_token: capability(2), client_token: capability(3), expires_at: 1_000 }
+    }
+
+    fn submit(id: u8, body: &str) -> EnrollmentOperation {
+        EnrollmentOperation::Submit { mailbox: capability(1), client_token: capability(3), id: format!("{id:02x}").repeat(16),
+            watch_token: capability(4), expires_at: 501, body: body.to_string() }
+    }
+
+    fn pending(admin: u8) -> EnrollmentOperation {
+        EnrollmentOperation::Pending { mailbox: capability(1), admin_token: capability(admin) }
+    }
+
+    fn outcome(id: u8, watch: u8) -> EnrollmentOperation {
+        EnrollmentOperation::Outcome { mailbox: capability(1), id: format!("{id:02x}").repeat(16), watch_token: capability(watch) }
+    }
+
+    fn decide(id: u8, admin: u8, body: &str) -> EnrollmentOperation {
+        EnrollmentOperation::Decide { mailbox: capability(1), admin_token: capability(admin),
+            id: format!("{id:02x}").repeat(16), body: body.to_string() }
+    }
+
+    #[test]
+    // covers: R123
+    fn independent_roles_and_idempotent_state_transitions() {
+        use EnrollmentError as E;
+        use EnrollmentReply as R;
+        let mut store = EnrollmentStore::default();
+        assert!(matches!(store.exchange(100, create()), Ok(R::Created)));
+        assert!(matches!(store.exchange(100, create()), Ok(R::Created)));
+        assert!(matches!(store.exchange(100, submit(8, "ciphertext")), Ok(R::Submitted)));
+        assert!(matches!(store.exchange(100, submit(8, "ciphertext")), Ok(R::Submitted)));
+        assert!(matches!(store.exchange(100, submit(8, "replacement")), Err(E::Conflict)));
+        assert!(matches!(store.exchange(100, pending(3)), Err(E::Unauthorized)));
+        assert!(matches!(store.exchange(100, decide(8, 3, "response")), Err(E::Unauthorized)));
+        assert!(matches!(store.exchange(100, outcome(8, 2)), Err(E::Unauthorized)));
+        assert!(matches!(store.exchange(100, outcome(8, 4)), Ok(R::Outcome { body: None })));
+        let Ok(R::Pending { requests }) = store.exchange(100, pending(2)) else { panic!("pending response expected") };
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].body, "ciphertext");
+        assert!(matches!(store.exchange(100, decide(8, 2, "response")), Ok(R::Decided)));
+        assert!(matches!(store.exchange(100, submit(8, "ciphertext")), Ok(R::Submitted)));
+        assert!(matches!(store.exchange(100, decide(8, 2, "response")), Ok(R::Decided)));
+        assert!(matches!(store.exchange(100, decide(8, 2, "replacement")), Err(E::Conflict)));
+        assert!(matches!(store.exchange(100, pending(2)), Ok(R::Pending { requests }) if requests.is_empty()));
+        assert!(matches!(store.exchange(100, outcome(8, 4)), Ok(R::Outcome { body: Some(body) }) if body == "response"));
+    }
+
+    #[test]
+    // covers: R123
+    fn expiry_prunes_payloads_without_allowing_a_replayed_request() {
+        use EnrollmentError as E;
+        use EnrollmentReply as R;
+        let mut store = EnrollmentStore::default();
+        assert!(matches!(store.exchange(100, create()), Ok(R::Created)));
+        for id in 0..MAX_PENDING as u8 {
+            assert!(matches!(store.exchange(100, submit(id, "ciphertext")), Ok(R::Submitted)));
+        }
+        assert!(matches!(store.exchange(100, submit(255, "ciphertext")), Err(E::Full)));
+        assert!(matches!(store.exchange(100, submit(255, &"x".repeat(MAX_OPAQUE_BYTES + 1))), Err(E::Invalid)));
+        store.expire(501);
+        assert_eq!(store.used_bytes(), 0);
+        assert!(matches!(store.exchange(501, outcome(0, 4)), Err(E::Expired)));
+        assert!(matches!(store.exchange(501, pending(2)), Ok(R::Pending { requests }) if requests.is_empty()));
+        let mut replay = submit(0, "ciphertext");
+        if let EnrollmentOperation::Submit { expires_at, .. } = &mut replay {
+            *expires_at = 900;
+        }
+        assert!(matches!(store.exchange(501, replay), Err(E::Expired)));
+        assert!(matches!(store.exchange(1_001, pending(2)), Err(E::Expired)));
+        store.expire(1_001);
+        assert!(matches!(store.exchange(1_001, pending(2)), Err(E::NotFound)));
+    }
 }

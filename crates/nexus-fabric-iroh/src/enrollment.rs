@@ -22,6 +22,7 @@ const MAX_RATE_ENTRIES: usize = 1_024;
 const MAX_REQUESTS_PER_IP: u32 = 240;
 const REQUEST_WINDOW: Duration = Duration::from_secs(60);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(8);
+const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
 type Exchange = Result<EnrollmentReply, EnrollmentError>;
 
@@ -189,10 +190,13 @@ impl Server {
             Ok(op) => op,
             Err(_) => return Ok(exchange_response(Err(EnrollmentError::Invalid))),
         };
-        let millis = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_millis() as u64);
-        let result = self.store.lock().map_or(Err(EnrollmentError::Unavailable), |mut store| store.exchange(millis, operation));
+        let result = self.store.lock().map_or(Err(EnrollmentError::Unavailable), |mut store| store.exchange(now_millis(), operation));
         Ok(exchange_response(result))
     }
+}
+
+fn now_millis() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_millis() as u64)
 }
 
 fn response(status: StatusCode, body: Bytes) -> Response<Full<Bytes>> {
@@ -215,8 +219,18 @@ fn exchange_response(result: Exchange) -> Response<Full<Bytes>> {
 pub async fn serve(listener: TcpListener) -> io::Result<()> {
     let server = Arc::new(Server::default());
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let mut sweep = tokio::time::interval(SWEEP_INTERVAL);
+    sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let (stream, peer) = tokio::select! {
+            result = listener.accept() => result?,
+            _ = sweep.tick() => {
+                if let Ok(mut store) = server.store.lock() {
+                    store.expire(now_millis());
+                }
+                continue;
+            }
+        };
         let Ok(permit) = permits.clone().try_acquire_owned() else { continue };
         let server = server.clone();
         tokio::spawn(async move {
@@ -230,5 +244,80 @@ pub async fn serve(listener: TcpListener) -> io::Result<()> {
                 .serve_connection(TokioIo::new(stream), service);
             let _ = tokio::time::timeout(HTTP_TIMEOUT, conn).await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Config, IrohTransport};
+    use nexus_fabric::Transport;
+
+    #[test]
+    // covers: R123
+    fn only_https_or_literal_loopback_can_carry_secrets() {
+        assert_eq!(endpoint_url("http://127.0.0.1:8080").unwrap().path(), ENROLLMENT_PATH);
+        assert_eq!(endpoint_url("http://[::1]:8080/").unwrap().path(), ENROLLMENT_PATH);
+        assert_eq!(endpoint_url("https://discovery.example.test/private/").unwrap().path(), "/private/v1/enrollment");
+        for invalid in [
+            "http://discovery.example.test", "http://localhost", "http://192.0.2.1",
+            "https://user@discovery.example.test", "https://discovery.example.test/?token=a",
+            "https://discovery.example.test/#fragment", "file:///tmp/socket",
+        ] {
+            assert!(matches!(endpoint_url(invalid), Err(EnrollmentError::Invalid)), "{invalid}");
+        }
+    }
+
+    #[test]
+    // covers: R123
+    fn rate_budget_resets_after_the_window() {
+        let server = Server::default();
+        let ip = "127.0.0.1".parse().unwrap();
+        let start = Instant::now();
+        for _ in 0..MAX_REQUESTS_PER_IP {
+            assert!(server.allow(ip, start));
+        }
+        assert!(!server.allow(ip, start));
+        assert!(server.allow(ip, start + REQUEST_WINDOW));
+    }
+
+    #[tokio::test]
+    // covers: R123
+    async fn native_transport_and_self_hosted_provider_share_the_contract() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let service = tokio::spawn(serve(listener));
+        let transport = IrohTransport::bind([65; 32], Config::local_only()).await.unwrap();
+        let mailbox = "a".repeat(64);
+        let admin = "1".repeat(64);
+        let client = "2".repeat(64);
+        let watch = "3".repeat(64);
+        let id = "d".repeat(32);
+        let expires_at = now_millis() + 60_000;
+        use EnrollmentError as E;
+        use EnrollmentOperation as O;
+        use EnrollmentReply as R;
+
+        let creation = O::Create { mailbox: mailbox.clone(), admin_token: admin.clone(), client_token: client.clone(), expires_at };
+        let submitted = O::Submit { mailbox: mailbox.clone(), client_token: client.clone(), id: id.clone(), watch_token: watch.clone(),
+            expires_at, body: "opaque-request".into() };
+        let decision = O::Decide { mailbox: mailbox.clone(), admin_token: admin.clone(), id: id.clone(), body: "opaque-decision".into() };
+        let result = O::Outcome { mailbox: mailbox.clone(), id, watch_token: watch };
+        assert!(matches!(transport.enrollment_exchange(&base, creation.clone()).await, Ok(R::Created)));
+        assert!(matches!(transport.enrollment_exchange(&base, creation).await, Ok(R::Created)));
+        assert!(matches!(transport.enrollment_exchange(&base, submitted).await, Ok(R::Submitted)));
+        assert!(matches!(transport.enrollment_exchange(&base, result.clone()).await, Ok(R::Outcome { body: None })));
+        assert!(matches!(transport.enrollment_exchange(&base, O::Pending {
+            mailbox: mailbox.clone(), admin_token: client,
+        }).await, Err(E::Unauthorized)));
+        assert!(matches!(transport.enrollment_exchange(&base, O::Pending {
+            mailbox, admin_token: admin,
+        }).await, Ok(R::Pending { requests }) if requests.len() == 1 && requests[0].body == "opaque-request"));
+        assert!(matches!(transport.enrollment_exchange(&base, decision).await, Ok(R::Decided)));
+        assert!(matches!(transport.enrollment_exchange(&base, result.clone()).await, Ok(R::Outcome { body: Some(body) }) if body == "opaque-decision"));
+
+        service.abort();
+        let _ = service.await;
+        assert!(matches!(transport.enrollment_exchange(&base, result).await, Err(E::Unavailable)));
     }
 }
