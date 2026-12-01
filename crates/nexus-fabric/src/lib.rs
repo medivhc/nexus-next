@@ -11,6 +11,8 @@ use std::future::Future;
 use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+pub mod enrollment;
+
 /// 连接上承载的协议。真实传输里对应不同的 ALPN。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Proto {
@@ -79,6 +81,12 @@ pub trait Transport {
     fn interfaces(&self, overrides: &std::collections::BTreeMap<String, bool>) -> Vec<nexus_wire::IfaceInfo> {
         let _ = overrides;
         Vec::new()
+    }
+    /// Exchange an opaque device enrollment message with a configured provider.
+    fn enrollment_exchange(
+        &self, _base: &str, _operation: enrollment::EnrollmentOperation,
+    ) -> impl Future<Output = Result<enrollment::EnrollmentReply, enrollment::EnrollmentError>> {
+        std::future::ready(Err(enrollment::EnrollmentError::Unsupported))
     }
     /// 碰头服务（短加入码，M6.1）：把 `data` 放在 `seed` 对应的位置（用它派生的签名密钥签名）。
     /// 空的 `data` 让之前放的失效。没有碰头服务时返回 `Unsupported`，原因在错误信息里。

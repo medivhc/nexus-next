@@ -16,6 +16,8 @@ use std::net::SocketAddr;
 use tokio::io::Join;
 
 #[cfg(not(target_arch = "wasm32"))]
+pub mod enrollment;
+#[cfg(not(target_arch = "wasm32"))]
 mod metered;
 #[cfg(not(target_arch = "wasm32"))]
 pub use metered::set_system_networks;
@@ -99,6 +101,8 @@ pub struct IrohTransport {
     metered_ips: RefCell<std::collections::BTreeSet<std::net::IpAddr>>,
     #[cfg(not(target_arch = "wasm32"))]
     rendezvous: Option<rendezvous::Client>,
+    #[cfg(not(target_arch = "wasm32"))]
+    enrollment_client: std::cell::OnceCell<reqwest::Client>,
 }
 
 fn io_err(e: impl std::fmt::Display) -> io::Error {
@@ -173,6 +177,8 @@ impl IrohTransport {
             metered_ips: RefCell::default(),
             #[cfg(not(target_arch = "wasm32"))]
             rendezvous,
+            #[cfg(not(target_arch = "wasm32"))]
+            enrollment_client: std::cell::OnceCell::new(),
         })
     }
 
@@ -364,6 +370,20 @@ impl Transport for IrohTransport {
         iroh::nexus_set_metered_ips(ips.iter().copied());
         *self.metered_ips.borrow_mut() = ips;
         out
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn enrollment_exchange(
+        &self, base: &str, operation: nexus_fabric::enrollment::EnrollmentOperation,
+    ) -> Result<nexus_fabric::enrollment::EnrollmentReply, nexus_fabric::enrollment::EnrollmentError> {
+        if self.offline {
+            return Err(nexus_fabric::enrollment::EnrollmentError::Unavailable);
+        }
+        if self.enrollment_client.get().is_none() {
+            let _ = self.enrollment_client.set(enrollment::client(&self.ep)?);
+        }
+        let http = self.enrollment_client.get().expect("enrollment client initialized");
+        enrollment::exchange(http, base, operation).await
     }
 
     #[cfg(not(target_arch = "wasm32"))]
