@@ -13,10 +13,13 @@ nexus-cli = { path = "../nexus-cli" }
 nexus-fabric-iroh.workspace = true
 nexus-net-core.workspace = true
 nexus-core-proto.workspace = true
+nexus-runtime.workspace = true
+nexus-sys-real.workspace = true
 nexus-wire.workspace = true
 tun-rs.workspace = true
 tokio.workspace = true
 serde_json.workspace = true
+serde.workspace = true
 jni = { version = "0.21", default-features = false }
 libc = "0.2"
 log = "0.4"

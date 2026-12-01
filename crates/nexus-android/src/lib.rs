@@ -7,13 +7,15 @@
 //! 这里有 unsafe：JNI 导出函数要求不改名（`no_mangle`），网卡来自一个原始文件描述符。
 
 mod management;
+mod managed_platform;
 
 use jni::objects::{JBooleanArray, JClass, JObject, JObjectArray, JString, JValue};
-use jni::sys::{jboolean, jint, jlong, jstring};
+use jni::sys::{jboolean, jint, jlong, jobjectArray, jstring};
 use jni::JNIEnv;
 use nexus_cli::daemon;
 use nexus_cli::tun::{AppRouter, TrafficObserver, TunRouting};
 use nexus_net_core::{route::Outbound, Target};
+use nexus_runtime::node_management::ManagedPlatform;
 use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -38,7 +40,7 @@ fn start(
     relay: String,
     discovery: bool,
     rendezvous: String,
-    (app_router, on_traffic): (Option<AppRouter>, Option<TrafficObserver>),
+    (app_router, on_traffic, platform): (Option<AppRouter>, Option<TrafficObserver>, ManagedPlatform),
 ) -> Result<(), String> {
     let mut stop = STOP.lock().map_err(|_| "状态损坏".to_string())?;
     if stop.is_some() {
@@ -85,9 +87,9 @@ fn start(
                             }),
                             exit_to_own_addresses: false,
                         };
-                        daemon::run(opts, async {
+                        daemon::run_with_managed_platform(opts, async {
                             let _ = rx.await;
-                        })
+                        }, platform)
                         .await
                         .map_err(|e| e.to_string())
                     })
@@ -291,7 +293,7 @@ pub extern "system" fn Java_link_bewith_nexus_NexusVpnService_nativeStart(
         let traffic = (adaptive_cellular != 0)
             .then(|| traffic_observer(&mut env, &_this))
             .transpose()?;
-        Ok((router, traffic))
+        Ok((router, traffic, managed_platform::platform(&mut env, &_this)?))
     })();
     let observers = match observers {
         Ok(observers) => observers,
@@ -329,6 +331,42 @@ pub extern "system" fn Java_link_bewith_nexus_NexusVpnService_nativeStopping(
 ) -> jboolean {
     STOP.lock()
         .is_ok_and(|s| s.as_ref().is_some_and(|daemon| daemon.signal.is_none())) as jboolean
+}
+
+/// Read the currently committed managed policy before establishing a new Android TUN.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_link_bewith_nexus_NexusVpnService_nativeManagedCapturePackages(
+    mut env: JNIEnv,
+    _class: JClass,
+    data_dir: JString,
+) -> jobjectArray {
+    let data_dir = string(&mut env, &data_dir);
+    let packages = nexus_sys_real::RealSystem::new(std::path::Path::new(&data_dir))
+        .and_then(|system| nexus_runtime::managed_android_capture(&system));
+    let packages = match packages {
+        Ok(packages) => packages,
+        Err(e) => {
+            let _ = env.throw_new("java/lang/IllegalStateException", format!("无法读取受管应用：{e}"));
+            return std::ptr::null_mut();
+        }
+    };
+    let result = (|| -> jni::errors::Result<JObjectArray> {
+        let apps = env.new_object_array(packages.len() as i32, "java/lang/String", JObject::null())?;
+        for (index, name) in packages.into_iter().enumerate() {
+            let name = env.auto_local(env.new_string(name)?);
+            env.set_object_array_element(&apps, index as i32, &name)?;
+        }
+        Ok(apps)
+    })();
+    match result {
+        Ok(apps) => apps.into_raw(),
+        Err(e) => {
+            if !env.exception_check().unwrap_or(true) {
+                let _ = env.throw_new("java/lang/IllegalStateException", e.to_string());
+            }
+            std::ptr::null_mut()
+        }
+    }
 }
 
 /// 系统的网络变化时（M11.4）：应用把当前每个网络的接口名和是否计费交过来，下一次查看接口（5 秒内）时生效。

@@ -1,0 +1,189 @@
+//! Android's observation and application-binding hooks for the shared management runtime.
+
+use jni::objects::{GlobalRef, JObject, JObjectArray, JString, JValue};
+use jni::{JNIEnv, JavaVM};
+use nexus_core_proto::Timestamp;
+use nexus_runtime::node_management::{ManagedPlatform, ManagedPlatformSnapshot};
+use nexus_wire::management::{
+    Activation, AppAction, AppSelector, AppSelectorKind, ApplicationCapability, ManagedAppRule,
+    NetworkLink, Platform, Readiness,
+};
+use nexus_wire::{ErrorCode, WireError};
+use serde::Deserialize;
+use std::sync::Arc;
+
+#[derive(Deserialize)]
+struct Snapshot {
+    vpn_active: bool,
+    full_capture: bool,
+    api_level: u32,
+    network_observed_at: Option<u64>,
+    links: Vec<NetworkLink>,
+    apps: Vec<String>,
+}
+
+impl Snapshot {
+    fn into_platform(self) -> ManagedPlatformSnapshot {
+        let (readiness, selectors) = if self.api_level < 29 {
+            (Readiness::Unsupported, Vec::new())
+        } else if self.vpn_active && self.full_capture {
+            (Readiness::Ready, vec![AppSelectorKind::AndroidPackage])
+        } else {
+            (Readiness::PrerequisiteMissing, vec![AppSelectorKind::AndroidPackage])
+        };
+        let full_capture = self.vpn_active && self.full_capture;
+        let activation = if readiness == Readiness::Unsupported {
+            Vec::new()
+        } else if full_capture {
+            vec![Activation::HotUpdate, Activation::VpnRebuild]
+        } else {
+            vec![Activation::VpnRebuild]
+        };
+        ManagedPlatformSnapshot {
+            platform: Platform::Android,
+            vpn_active: Some(self.vpn_active),
+            network_links: self.links,
+            network_observed_at: self.network_observed_at.map(Timestamp),
+            apps: self.apps.into_iter().map(AppSelector::AndroidPackage).collect(),
+            app_routing: ApplicationCapability {
+                readiness,
+                selectors,
+                capture_scope: if full_capture {
+                    "vpn_captured_apps"
+                } else if self.vpn_active {
+                    "fake_ip"
+                } else {
+                    "none"
+                }
+                .into(),
+                tcp: full_capture && self.api_level >= 29,
+                udp: full_capture && self.api_level >= 29,
+                activation,
+            },
+        }
+    }
+}
+
+struct AndroidService {
+    vm: JavaVM,
+    service: GlobalRef,
+}
+
+impl AndroidService {
+    fn with_service<T>(
+        &self,
+        f: impl FnOnce(&mut JNIEnv<'_>, &JObject<'_>) -> jni::errors::Result<T>,
+    ) -> Option<T> {
+        let mut env = self.vm.attach_current_thread().ok()?;
+        let result = env.with_local_frame(10, |env| f(env, self.service.as_obj()));
+        if result.is_err() && env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+        result.ok()
+    }
+
+    fn snapshot(&self) -> ManagedPlatformSnapshot {
+        let raw: Option<String> = self.with_service(|env, service| {
+            let raw = env
+                .call_method(service, "managementSnapshot", "()Ljava/lang/String;", &[])?
+                .l()?;
+            let raw = JString::from(raw);
+            Ok(env.get_string(&raw)?.into())
+        });
+        raw.as_deref()
+            .and_then(|raw| serde_json::from_str::<Snapshot>(raw).ok())
+            .map_or_else(
+                || ManagedPlatformSnapshot { platform: Platform::Android, ..Default::default() },
+                Snapshot::into_platform,
+            )
+    }
+
+    fn validate(&self, rule: &ManagedAppRule) -> Result<Activation, WireError> {
+        let AppSelector::AndroidPackage(name) = &rule.selector else {
+            return Err(WireError::new(ErrorCode::InvalidInput, "此节点按 Android 包名识别应用"));
+        };
+        let bypass = matches!(rule.action, AppAction::BypassCapture);
+        let decision: Option<(String, String)> = self.with_service(|env, service| {
+            let name = env.new_string(name)?;
+            let result = env
+                .call_method(
+                    service,
+                    "validateManagedApp",
+                    "(Ljava/lang/String;Z)[Ljava/lang/String;",
+                    &[JValue::Object(name.as_ref()), JValue::Bool(u8::from(bypass))],
+                )?
+                .l()?;
+            let result = JObjectArray::from(result);
+            let status = JString::from(env.get_object_array_element(&result, 0)?);
+            let reason = JString::from(env.get_object_array_element(&result, 1)?);
+            Ok((env.get_string(&status)?.into(), env.get_string(&reason)?.into()))
+        });
+        match decision {
+            Some((status, reason)) => match status.as_str() {
+                "hot_update" => Ok(Activation::HotUpdate),
+                "vpn_rebuild" => Ok(Activation::VpnRebuild),
+                "invalid_input" => Err(WireError::new(ErrorCode::InvalidInput, reason)),
+                "unsupported" => Err(WireError::new(ErrorCode::UnsupportedVersion, reason)),
+                _ => Err(WireError::new(ErrorCode::InvalidState, reason)),
+            },
+            None => Err(WireError::new(ErrorCode::InvalidState, "无法确认 Android 应用接管状态")),
+        }
+    }
+}
+
+pub(super) fn platform(env: &mut JNIEnv<'_>, service: &JObject<'_>) -> jni::errors::Result<ManagedPlatform> {
+    let observer = Arc::new(AndroidService {
+        vm: env.get_java_vm()?,
+        service: env.new_global_ref(service)?,
+    });
+    let validator = observer.clone();
+    Ok(ManagedPlatform::new(move || observer.snapshot(), move |rule| validator.validate(rule)))
+}
+
+#[cfg(test)]
+mod tests {
+    // covers: R124, R125
+    use super::*;
+
+    #[test]
+    fn snapshot_preserves_network_age_and_unknown_active_link() {
+        let snapshot: Snapshot = serde_json::from_str(r#"{
+            "vpn_active": true,
+            "full_capture": true,
+            "api_level": 34,
+            "network_observed_at": 1700000000000,
+            "links": [{"name": "wlan0", "transport": "wifi", "metered": false, "validated": true}],
+            "apps": ["com.example.work"]
+        }"#).unwrap();
+        let observed = snapshot.into_platform();
+        assert_eq!(observed.network_observed_at, Some(Timestamp(1_700_000_000_000)));
+        let network = &observed.network_links[0];
+        assert_eq!(network.transport, Some(nexus_wire::management::NetworkType::Wifi));
+        assert_eq!(network.metered, Some(false));
+        assert_eq!(network.validated, Some(true));
+        assert_eq!(network.active, None);
+        assert_eq!(observed.apps, vec![AppSelector::AndroidPackage("com.example.work".into())]);
+        assert_eq!(observed.app_routing.readiness, Readiness::Ready);
+        assert!(observed.app_routing.activation.contains(&Activation::HotUpdate));
+    }
+
+    #[test]
+    fn fake_ip_or_old_android_never_advertises_app_hot_update() {
+        for (api_level, full_capture, readiness) in [
+            (34, false, Readiness::PrerequisiteMissing),
+            (28, true, Readiness::Unsupported),
+        ] {
+            let snapshot = Snapshot {
+                vpn_active: true,
+                full_capture,
+                api_level,
+                network_observed_at: None,
+                links: Vec::new(),
+                apps: Vec::new(),
+            }.into_platform();
+            assert_eq!(snapshot.app_routing.readiness, readiness);
+            assert!(!snapshot.app_routing.tcp && !snapshot.app_routing.udp);
+            assert!(!snapshot.app_routing.activation.contains(&Activation::HotUpdate));
+        }
+    }
+}
