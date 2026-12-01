@@ -205,7 +205,7 @@ export function EnrollmentPanel({ refresh }: { refresh: number }) {
       setFeedback(
         res.delivered
           ? `已批准 ${res.record.device_name} 入网（名册版本 ${res.roster_version ?? "-"}）。`
-          : `已批准 ${res.record.device_name}，但裁决投递失败：${res.delivery_error ?? "未知错误"}`,
+          : `已批准 ${res.record.device_name}，裁决投递暂未成功，常驻程序会自动重试：${res.delivery_error ?? "未知错误"}`,
       );
       bumpReload();
     });
@@ -218,7 +218,11 @@ export function EnrollmentPanel({ refresh }: { refresh: number }) {
         reason: rejectReason.trim() || null,
       });
       setRejectReason("");
-      setFeedback(`已拒绝 ${res.record.device_name} 的入网申请。`);
+      setFeedback(
+        res.delivered
+          ? `已拒绝 ${res.record.device_name} 的入网申请。`
+          : `已拒绝 ${res.record.device_name} 的申请。裁决投递暂未成功，常驻程序会自动重试：${res.delivery_error ?? "未知错误"}`,
+      );
       bumpReload();
     });
   }
@@ -247,7 +251,7 @@ export function EnrollmentPanel({ refresh }: { refresh: number }) {
       setFeedback(
         res.published
           ? `发现服务已迁移至 ${res.discovery_url}（修订 ${res.revision}，已通知 ${res.peers_notified} 台节点；network_id 与现有授权保持不变）。`
-          : `已保存新发现服务地址 ${res.discovery_url}，但发布碰头记录失败：${res.publish_error ?? "未知错误"}`,
+          : `迁移未生效，当前发现服务为 ${res.discovery_url ?? "未配置"}。发布失败：${res.publish_error ?? "未知错误"}`,
       );
       bumpReload();
     });
@@ -677,7 +681,7 @@ export function EnrollmentPanel({ refresh }: { refresh: number }) {
               />
             </label>
             <label className="field">
-              固定 CA SHA-256 指纹（可选）
+              固定 TLS 证书 SHA-256 指纹（可选）
               <input
                 maxLength={128}
                 placeholder="64 位十六进制指纹"

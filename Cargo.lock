@@ -3148,6 +3148,9 @@ name = "nexus-fabric-iroh"
 version = "0.2.0"
 dependencies = [
  "getrandom 0.3.4",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "iroh",
  "iroh-dns",
  "iroh-relay",
@@ -3157,8 +3160,13 @@ dependencies = [
  "nix 0.31.3",
  "noq-proto",
  "postcard",
+ "rcgen",
+ "rustls",
  "rustls-pki-types",
+ "sha2 0.10.9",
  "tokio",
+ "tokio-rustls",
+ "url",
 ]
 
 [[package]]

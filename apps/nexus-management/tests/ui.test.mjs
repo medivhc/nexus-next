@@ -415,7 +415,7 @@ test("manages enrollment invite, request, five-state queue, approve/reject/revok
     const discSection = page.getByRole("region", { name: "发现服务状态与迁移" });
     assert.match(await discSection.innerText(), /尚未部署/);
     await discSection.getByRole("textbox", { name: "新发现服务地址" }).fill("https://disc-new.example.com");
-    await discSection.getByRole("textbox", { name: "固定 CA SHA-256 指纹（可选）" }).fill("a".repeat(64));
+    await discSection.getByRole("textbox", { name: "固定 TLS 证书 SHA-256 指纹（可选）" }).fill("a".repeat(64));
     await discSection.getByRole("button", { name: "执行迁移" }).click();
     await page.getByRole("status").filter({ hasText: "发现服务已迁移至 https://disc-new.example.com" }).waitFor();
 

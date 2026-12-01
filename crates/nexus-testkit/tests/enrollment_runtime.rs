@@ -44,7 +44,8 @@ fn sim_full_enrollment_lifecycle_outage_expiry_revocation_migration_and_security
         .simulation_duration(Duration::from_secs(600))
         .build();
 
-    let (admin_tx_out, mut admin_rx_out) = mpsc::channel::<mpsc::Sender<CtlCall>>(1);
+    let (admin_tx_out, mut admin_rx_out) = mpsc::channel::<mpsc::Sender<CtlCall>>(2);
+    let (admin_stop_tx, admin_stop_rx) = mpsc::channel::<()>(2);
     let (dev_a_tx_out, mut dev_a_rx_out) = mpsc::channel::<mpsc::Sender<CtlCall>>(2);
     let (dev_a_stop_tx, dev_a_stop_rx) = mpsc::channel::<()>(2);
     let (dev_b_tx_out, mut dev_b_rx_out) = mpsc::channel::<mpsc::Sender<CtlCall>>(1);
@@ -69,30 +70,24 @@ fn sim_full_enrollment_lifecycle_outage_expiry_revocation_migration_and_security
         Ok::<(), Box<dyn std::error::Error>>(())
     };
 
-    {
-        let disk = admin_disk.clone();
+    for (host, disk, seed, tx_out, stop_rx) in [
+        ("admin", admin_disk.clone(), 101, admin_tx_out, admin_stop_rx),
+        ("dev-a", dev_a_disk.clone(), 202, dev_a_tx_out, dev_a_stop_rx),
+    ] {
         let clk = clock.clone();
-        sim.host("admin", move || {
-            spawn_sim_node(disk.clone(), clk.clone(), "admin", "admin", 101, admin_tx_out.clone())
-        });
-    }
-    {
-        // dev-a supports simulated restart with persisted SimDisk.
-        let disk = dev_a_disk.clone();
-        let clk = clock.clone();
-        let stop_rx = Rc::new(tokio::sync::Mutex::new(dev_a_stop_rx));
-        sim.host("dev-a", move || {
+        let stop_rx = Rc::new(tokio::sync::Mutex::new(stop_rx));
+        sim.host(host, move || {
             let disk = disk.clone();
             let clk = clk.clone();
-            let tx_out = dev_a_tx_out.clone();
+            let tx_out = tx_out.clone();
             let stop_rx = stop_rx.clone();
             async move {
                 for generation in 0..2u64 {
-                    let sys = SimSystem::new(disk.clone(), 202 + generation, clk.clone());
+                    let sys = SimSystem::new(disk.clone(), seed + generation, clk.clone());
                     let key = load_or_create_device_key(&sys).unwrap();
                     let me = NodeId(key.public().0);
-                    let tr = SimTransport::bind(me, "dev-a").await.unwrap();
-                    let node = Rc::new(Node::new(tr, sys, "dev-a").unwrap());
+                    let tr = SimTransport::bind(me, host).await.unwrap();
+                    let node = Rc::new(Node::new(tr, sys, host).unwrap());
                     let (ctl_tx, mut ctl_rx) = mpsc::channel(32);
                     let _ = tx_out.send(ctl_tx).await;
                     let mut guard = stop_rx.lock().await;
@@ -136,7 +131,7 @@ fn sim_full_enrollment_lifecycle_outage_expiry_revocation_migration_and_security
 
     let clk = clock.clone();
     sim.client("driver", async move {
-        let admin = admin_rx_out.recv().await.unwrap();
+        let mut admin = admin_rx_out.recv().await.unwrap();
         let mut dev_a = dev_a_rx_out.recv().await.unwrap();
         let dev_b = dev_b_rx_out.recv().await.unwrap();
         let dev_rej = dev_rej_rx_out.recv().await.unwrap();
@@ -279,7 +274,8 @@ fn sim_full_enrollment_lifecycle_outage_expiry_revocation_migration_and_security
             other => panic!("non-admin EnrollmentList must fail, got {other:?}"),
         }
 
-        // 5. Admin approves dev-a; its daemon completes enrollment without a status request.
+        // 5. Approval survives an offline provider and administrator restart.
+        sim_discovery_set_offline("http://disc-a.sim", true);
         let approve_a = match ctl(
             &admin,
             CtlRequest::EnrollmentApprove {
@@ -293,9 +289,15 @@ fn sim_full_enrollment_lifecycle_outage_expiry_revocation_migration_and_security
             CtlResponse::EnrollmentDecision(d) => d,
             other => panic!("expected EnrollmentDecision, got {other:?}"),
         };
-        assert!(approve_a.delivered);
+        assert!(!approve_a.delivered);
+        assert!(approve_a.delivery_error.is_some());
         assert_eq!(approve_a.record.status, EnrollmentStatus::Approved);
         assert_eq!(approve_a.roster_version, Some(2));
+
+        admin_stop_tx.send(()).await.unwrap();
+        admin = admin_rx_out.recv().await.unwrap();
+        sim_discovery_set_offline("http://disc-a.sim", false);
+        clk.jump(Duration::from_secs(4));
 
         // Re-approving same request must fail (replay / already decided).
         match ctl(
@@ -388,6 +390,8 @@ fn sim_full_enrollment_lifecycle_outage_expiry_revocation_migration_and_security
             CtlResponse::EnrollmentRequest(r) => r,
             other => panic!("expected EnrollmentRequest, got {other:?}"),
         };
+        let _ = ctl(&admin, CtlRequest::EnrollmentList, None).await;
+        sim_discovery_set_offline("http://disc-a.sim", true);
         let dec_rej = match ctl(
             &admin,
             CtlRequest::EnrollmentReject {
@@ -401,13 +405,21 @@ fn sim_full_enrollment_lifecycle_outage_expiry_revocation_migration_and_security
             CtlResponse::EnrollmentDecision(d) => d,
             other => panic!("expected reject decision, got {other:?}"),
         };
-        assert!(dec_rej.delivered);
+        assert!(!dec_rej.delivered);
         assert_eq!(dec_rej.record.status, EnrollmentStatus::Rejected);
+        sim_discovery_set_offline("http://disc-a.sim", false);
+        clk.jump(Duration::from_secs(4));
 
-        let st_rej = match ctl(&dev_rej, CtlRequest::EnrollmentStatus { request_id: None }, None).await {
-            CtlResponse::EnrollmentRequest(r) => r,
-            other => panic!("expected rejected status, got {other:?}"),
-        };
+        let st_rej = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match ctl(&dev_rej, CtlRequest::EnrollmentStatus { request_id: None }, None).await {
+                    CtlResponse::EnrollmentRequest(r) if r.record.status == EnrollmentStatus::Rejected => break r,
+                    CtlResponse::EnrollmentRequest(r) => assert_eq!(r.record.status, EnrollmentStatus::Pending),
+                    other => panic!("expected pending or rejected status, got {other:?}"),
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+        }).await.expect("original rejection is delivered after recovery");
         assert!(!st_rej.joined);
         assert_eq!(st_rej.record.status, EnrollmentStatus::Rejected);
         assert_eq!(st_rej.record.reason.as_deref(), Some("陌生设备"));
@@ -452,12 +464,53 @@ fn sim_full_enrollment_lifecycle_outage_expiry_revocation_migration_and_security
         }
 
         // 10. Discovery migration (provider A -> provider B): network_id & existing grants unchanged!
-        let pin = "ab".repeat(32);
+        let pin_on_http = ctl(
+            &admin,
+            CtlRequest::DiscoveryMigrate {
+                url: "http://disc-b.sim".into(),
+                pinned_ca_sha256: Some("ab".repeat(32)),
+            },
+            None,
+        )
+        .await;
+        assert!(matches!(pin_on_http, CtlResponse::Error(e) if e.code == ErrorCode::InvalidInput));
+
+        sim_discovery_set_offline("http://disc-b.sim", true);
+        let failed = match ctl(
+            &admin,
+            CtlRequest::DiscoveryMigrate {
+                url: "http://disc-b.sim".into(),
+                pinned_ca_sha256: None,
+            },
+            None,
+        )
+        .await {
+            CtlResponse::DiscoveryConfig(c) => c,
+            other => panic!("expected failed migration report, got {other:?}"),
+        };
+        assert!(!failed.published);
+        assert!(failed.publish_error.is_some());
+        assert_eq!(failed.discovery_url.as_deref(), Some("http://disc-a.sim"));
+        let active = match ctl(&admin, CtlRequest::DiscoveryStatus, None).await {
+            CtlResponse::DiscoveryConfig(c) => c,
+            other => panic!("expected active discovery configuration, got {other:?}"),
+        };
+        assert!(active.published);
+        assert_eq!(active.revision, failed.revision);
+        assert!(matches!(
+            ctl(&admin, CtlRequest::EnrollmentInvite {
+                ttl_secs: None,
+                discovery_url: Some("http://disc-b.sim".into()),
+            }, None).await,
+            CtlResponse::Error(e) if e.code == ErrorCode::Unreachable
+        ));
+        sim_discovery_set_offline("http://disc-b.sim", false);
+
         let mig = match ctl(
             &admin,
             CtlRequest::DiscoveryMigrate {
                 url: "http://disc-b.sim".into(),
-                pinned_ca_sha256: Some(pin.clone()),
+                pinned_ca_sha256: None,
             },
             None,
         )
@@ -468,9 +521,37 @@ fn sim_full_enrollment_lifecycle_outage_expiry_revocation_migration_and_security
         };
         assert!(mig.published);
         assert_eq!(mig.discovery_url.as_deref(), Some("http://disc-b.sim"));
-        assert_eq!(mig.pinned_ca_sha256.as_deref(), Some(pin.as_str()));
+        assert!(mig.pinned_ca_sha256.is_none());
         assert_eq!(mig.peers_notified, 1);
         assert!(mig.peers_unreachable.is_empty());
+
+        let old_invite_request = match ctl(
+            &dev_exp,
+            CtlRequest::EnrollmentRequest {
+                invite: invite_a.clone(),
+                name: None,
+                platform: None,
+                discovery_url: None,
+            },
+            None,
+        ).await {
+            CtlResponse::EnrollmentRequest(r) => r,
+            other => panic!("an outstanding invite can still submit to the old provider: {other:?}"),
+        };
+        let list_after_migration = match ctl(&admin, CtlRequest::EnrollmentList, None).await {
+            CtlResponse::EnrollmentList(list) => list,
+            other => panic!("expected queue after migration: {other:?}"),
+        };
+        assert!(list_after_migration.records.iter().any(|record| {
+            record.request_id == old_invite_request.record.request_id && record.status == EnrollmentStatus::Pending
+        }));
+        assert!(matches!(
+            ctl(&admin, CtlRequest::EnrollmentReject {
+                request_id: old_invite_request.record.request_id.to_hex(),
+                reason: None,
+            }, None).await,
+            CtlResponse::EnrollmentDecision(report) if report.delivered
+        ));
 
         // Kill provider A completely: dev-a keeps working, and new dev-b enrolls via provider B!
         sim_discovery_set_offline("http://disc-a.sim", true);
@@ -779,13 +860,12 @@ async fn real_iroh_enrollment_hosted_self_hosted_migration_outage_and_security()
                 other => panic!("real dev-a must survive discovery outage, got {other:?}"),
             }
 
-            // Migrate to SelfHosted provider B with pinned CA SHA-256 -> network_id & dev-a grant preserved!
-            let pin = "0123456789abcdef".repeat(4);
+            // Migrate to SelfHosted provider B and preserve network_id and the existing grant.
             let mig = match ctl(
                 &admin,
                 CtlRequest::DiscoveryMigrate {
                     url: url_b.clone(),
-                    pinned_ca_sha256: Some(pin.clone()),
+                    pinned_ca_sha256: None,
                 },
                 None,
             )
@@ -796,7 +876,7 @@ async fn real_iroh_enrollment_hosted_self_hosted_migration_outage_and_security()
             };
             assert!(mig.published);
             assert_eq!(mig.discovery_url.as_deref(), Some(url_b.as_str()));
-            assert_eq!(mig.pinned_ca_sha256.as_deref(), Some(pin.as_str()));
+            assert!(mig.pinned_ca_sha256.is_none());
 
             let invite_b = match ctl(
                 &admin,
