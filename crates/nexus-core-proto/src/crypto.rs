@@ -16,6 +16,9 @@ pub enum Purpose {
     WebSession,
     /// 旧根私钥签署的根密钥轮换交接证书（M10.1）。
     RootRotation,
+    EnrollmentInvite,
+    EnrollmentApplication,
+    EnrollmentOutcome,
 }
 
 impl Purpose {
@@ -27,6 +30,9 @@ impl Purpose {
             Purpose::SshHostKey => b"nexus/v1/ssh-host-key\0",
             Purpose::WebSession => b"nexus/v1/web-session\0",
             Purpose::RootRotation => b"nexus/v1/root-rotation\0",
+            Purpose::EnrollmentInvite => b"nexus/v1/enrollment-invite\0",
+            Purpose::EnrollmentApplication => b"nexus/v1/enrollment-application\0",
+            Purpose::EnrollmentOutcome => b"nexus/v1/enrollment-outcome\0",
         }
     }
 }
