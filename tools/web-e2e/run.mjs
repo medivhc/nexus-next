@@ -1,11 +1,11 @@
 // 浏览器端到端测试（测试方案 L4）：真实的 Chromium + 虚拟认证器 + 两台设备的常驻程序。
 // laptop 同时是开发用的锚点（--anchor-dev）：在同一个端口上提供页面和中继，浏览器的一切流量都经它。
-// 只覆盖关键路径：登记、登录、进会话、输入输出、离开后会话还在、浏览工作区和下载、打开网页服务、远程桌面、硬件能力、临时分享、浏览器里不留存储。
+// 只覆盖关键路径：登记、登录、进会话、输入输出、离开后会话还在、随需审批、浏览工作区和下载、打开网页服务、远程桌面、硬件能力、临时分享、浏览器里不留存储。
 //
 // 用法：node run.mjs --nexus <nexus 可执行文件> --dist <web/dist> [--chrome <路径>] [--page-port 8080] [--jupyter <jupyter 命令>]
 // 给了 --jupyter 时另外在 home 上发布一个 JupyterLab，在页面里打开它、经 WebSocket 让内核执行代码（FP-13.1-05，手动）。
 //
-// covers: R28, R29, R30, R32, R34, R35, R36, R70, R71, R72, R73, R78, R114, R115
+// covers: R28, R29, R30, R32, R34, R35, R36, R70, R71, R72, R73, R78, R96, R114, R115, R121
 import { chromium } from "playwright-core";
 import { spawn, execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
@@ -42,9 +42,10 @@ function background(cmd, args, env = {}) {
 }
 
 const dataDir = (n) => join(root, n, "data");
+const nexusEnv = (node) => ({ ...process.env, NEXUS_AGENT_SOCKET: join(root, node, "agent.sock"), HOME: join(root, node) });
 function nexus(node, args, input) {
   const out = execFileSync(opt.nexus, ["--data-dir", dataDir(node), ...args], {
-    env: { ...process.env, NEXUS_AGENT_SOCKET: join(root, node, "agent.sock"), HOME: join(root, node) },
+    env: nexusEnv(node),
     encoding: "utf8",
     input,
   });
@@ -112,6 +113,7 @@ new EventSource("/events").onmessage = () => { n += 1; document.getElementById("
   background("python3", [fileURLToPath(new URL("live_site.py", import.meta.url)), sitePort, site]);
   await waitFor("网站", () => fetch(`http://127.0.0.1:${sitePort}/`).then((r) => r.ok));
   nexus("home", ["publish", "web", "--port", sitePort, "--proto", "http", "--json"]);
+  nexus("home", ["publish", "ungranted", "--port", sitePort, "--proto", "http", "--json"]);
   // 远程桌面（R78）：home 上一个最小的 VNC 服务端。
   const vncPort = String(Number(opt["page-port"]) + 2);
   background("python3", [fileURLToPath(new URL("fake_vnc.py", import.meta.url)), vncPort]);
@@ -149,7 +151,9 @@ new EventSource("/events").onmessage = () => { n += 1; document.getElementById("
   // 登记（R29）。
   // 不给 --page：登记链接指向名册里的锚点。
   const { url } = nexus("laptop", ["web", "enroll", "--label", "phone", "--grant", "term.session.*@**",
-    "--grant", "node.info@**", "--grant", "drive.read@**", "--grant", "svc.connect@**", "--json"]);
+    "--grant", "node.info@**", "--grant", "drive.read@**", "--grant", "svc.connect@home/svc/web",
+    "--grant", "svc.connect@home/svc/desktop", "--grant", "svc.connect@home/svc/jlab",
+    "--grant", "approval.*@home/**", "--json"]);
   if (!url.startsWith(`${pageUrl}/#enroll=`)) throw new Error(`登记链接没有指向锚点：${url}`);
   await page.goto(url);
   await page.click("#enroll-go");
@@ -172,7 +176,8 @@ new EventSource("/events").onmessage = () => { n += 1; document.getElementById("
   const devices = await page.$$eval("#device-list .name", (els) => els.map((e) => e.textContent));
   if ([...devices].sort().join() !== "home,laptop") throw new Error(`设备列表：${devices}`);
   const loginMs = Date.now() - loginStart;
-  await page.click("#device-list li:has-text('home') button");
+  const homeRow = page.locator("#device-list li:has-text('home')");
+  await homeRow.locator(".open-terminal").click();
   const screen = () => page.$eval(".xterm-rows", (e) => e.innerText);
   await waitFor("提示符", async () => (await screen()).includes("$"), 20000);
   step("点 home 的「终端」");
@@ -188,8 +193,78 @@ new EventSource("/events").onmessage = () => { n += 1; document.getElementById("
   const clientsOf = (name) => (nexus("home", ["session", "ls", "home", "--json"]).sessions || []).find((s) => s.name === name);
   if (!clientsOf("main")) throw new Error("离开后 home 上应当还有会话 main");
 
+  // R96：有权限的通行密钥在浏览器里放行一次，正在等待裁决的命令才执行。
+  const { credential } = nexus("laptop", ["agent", "issue", "--label", "browser-approval", "--ttl", "10m", "--ask", "term.exec@home", "--json"]);
+  if (typeof credential !== "string" || !credential.startsWith("nxa1-")) throw new Error("未取得审批测试所需的 agent 凭据");
+  const marker = "approved-in-browser";
+  const agent = spawn(opt.nexus, ["--data-dir", dataDir("laptop"), "exec", "home", "--", "echo", marker], {
+    env: { ...nexusEnv("laptop"), NEXUS_AGENT: credential },
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  children.push(agent);
+  let stdout = "";
+  let closed = false;
+  agent.stdout.setEncoding("utf8");
+  agent.stdout.on("data", (chunk) => { stdout += chunk; });
+  agent.once("error", () => { closed = true; });
+  agent.once("close", () => { closed = true; });
+  const approval = page.locator("#approval-list .approval").filter({
+    has: page.getByText("browser-approval 想在 home 上 term.exec", { exact: true }),
+  });
+  await approval.getByText(`echo ${marker}`, { exact: true }).waitFor({ timeout: 15000 });
+  if (closed || stdout) throw new Error("命令应当在网页裁决之前保持等待");
+  await approval.getByRole("button", { name: "放行一次", exact: true }).click();
+  await waitFor("裁决后命令退出", () => closed, 15000);
+  if (agent.exitCode !== 0 || stdout !== `${marker}\n`) throw new Error("放行后命令没有返回预期的完整输出");
+  await approval.waitFor({ state: "detached", timeout: 10000 });
+  const events = nexus("home", ["audit", "--json"]).events;
+  if (!events.some((entry) => entry.capability === "approval.decide" && entry.outcome === "allow" && entry.principal?.passkey === "phone")) {
+    throw new Error("目标设备缺少通行密钥放行的审计记录");
+  }
+  log("通行密钥审批：请求等待、放行一次、执行结果和目标设备审计");
+
+  // R121：真实 WebNode 查询经过锚点，服务授权与服务转发使用同一通行密钥。
+  await homeRow.locator(".open-diagnostics").click();
+  const diagnostics = page.locator("#diagnostics");
+  await diagnostics.getByText("网页门户可达", { exact: true }).waitFor({ timeout: 15000 });
+  await diagnostics.getByText("中继 · 网页节点经锚点访问", { exact: true }).waitFor();
+  const diagnosticValue = (label) => diagnostics.getByText(label, { exact: true }).locator("xpath=following-sibling::dd[1]").textContent();
+  if (await diagnosticValue("节点往返时间") !== "未测") throw new Error("网页节点不应当报告原生 RTT");
+  const serviceSelect = diagnostics.getByLabel("已授权服务");
+  await serviceSelect.waitFor();
+  const serviceNames = await serviceSelect.locator("option").evaluateAll((items) => items.map(({ value }) => value).filter(Boolean).sort());
+  const expectedServices = opt.jupyter ? ["desktop", "jlab", "web"] : ["desktop", "web"];
+  if (serviceNames.join() !== expectedServices.join()) throw new Error(`诊断列出了超出授权的服务：${serviceNames}`);
+  await serviceSelect.selectOption("web");
+  const opener = diagnostics.getByRole("link", { name: "打开服务 ↗" });
+  await opener.waitFor();
+  if (await diagnosticValue("HTTP 首字节耗时") !== "未测") throw new Error("没有测量的服务耗时必须显示未测");
+  nexus("home", ["service", "health-check", "web", "--http-path", "/health", "--json"]);
+  nexus("laptop", ["service", "health", "home/web", "--probe", "--json"]);
+  const refreshDiagnostics = diagnostics.getByRole("button", { name: "刷新" });
+  await refreshDiagnostics.click();
+  await diagnostics.getByText("服务观测来源：发布设备 home", { exact: true }).waitFor({ timeout: 15000 });
+  const report = nexus("home", ["service", "health", "home/web", "--json"]);
+  if (await diagnosticValue("服务状态") !== "可达" || report.source !== "home" || report.ttfb_ms < 100) {
+    throw new Error("发布节点未记录有效的 HTTP 健康观测");
+  }
+  const pretty = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 2 });
+  for (const [title, raw] of [["服务连接耗时", report.connect_ms], ["HTTP 首字节耗时", report.ttfb_ms], ["HTTP 总耗时", report.total_ms]]) {
+    if (typeof raw !== "number" || await diagnosticValue(title) !== `${pretty.format(raw)} 毫秒`) throw new Error(`界面与发布设备的 ${title} 不同`);
+  }
+  if (await diagnosticValue("节点往返时间") !== "未测") throw new Error("服务样本不属于路径 RTT");
+  const [fromDiagnostics] = await Promise.all([context.waitForEvent("page"), opener.click()]);
+  await fromDiagnostics.waitForSelector("#msg:has-text('script ran')", { timeout: 20000 });
+  await fromDiagnostics.close();
+  nexus("home", ["service", "health-check", "web", "--clear", "--json"]);
+  await refreshDiagnostics.click();
+  await waitFor("取消健康配置后样本失效", async () => (await diagnosticValue("HTTP 首字节耗时")) === "未测");
+  if (await diagnostics.getByText("服务观测来源：发布设备 home", { exact: true }).isVisible()) throw new Error("界面保留了已失效的采样来源");
+  await page.click("#diagnostics-return");
+  log("网页诊断：授权服务、中继路径、发布设备的健康观测与失效、打开服务");
+
   // 页面被冻结 20 秒（超过设备判定断线的 15 秒）后自动恢复（R34，FP-2.5-03）。
-  await page.click("#device-list li:has-text('home') button");
+  await homeRow.locator(".open-terminal").click();
   await waitFor("提示符", async () => (await screen()).includes("$"), 20000);
   const cdpPage = await context.newCDPSession(page);
   await cdpPage.send("Page.setWebLifecycleState", { state: "frozen" });
@@ -248,7 +323,10 @@ new EventSource("/events").onmessage = () => { n += 1; document.getElementById("
   log("硬件能力：开启、设备上取用、关闭");
 
   // 打开网页服务（R71，FP-8.2-03）：新标签页，相对路径的图片、绝对路径的脚本、绝对路径的链接都经 Nexus 到 home。
-  const link = await page.waitForSelector("#device-list li:has-text('home') a.svc:has-text('web')", { timeout: 20000 });
+  const link = await page.waitForSelector("#device-list li:has-text('home') a.svc:has-text('web')", { timeout: 20000 }).catch(async (error) => {
+    const state = await page.locator("#device-list li:has-text('home') .device-services").textContent({ timeout: 1000 }).catch(() => "设备行不可用");
+    throw new Error(`${error.message}\n服务入口状态：${state || "未收到授权服务列表"}`);
+  });
   const [svcPage] = await Promise.all([context.waitForEvent("page"), link.click()]);
   svcPage.on("pageerror", (e) => console.log("服务页面异常：", e.message));
   await svcPage.waitForSelector("#msg:has-text('script ran')", { timeout: 20000 });
@@ -333,7 +411,7 @@ new EventSource("/events").onmessage = () => { n += 1; document.getElementById("
   await page.click("#desk-leave");
   await page.waitForSelector("#device-list li");
   log("远程桌面：画面、键盘、鼠标");
-  await page.click("#device-list li:has-text('home') button");
+  await homeRow.locator(".open-terminal").click();
   await waitFor("提示符", async () => (await screen()).includes("$"), 20000);
 
   // 关闭即离开（R32，FP-2.5-02）：关掉页面，同一个浏览器里不留任何东西，home 上的客户端离开。

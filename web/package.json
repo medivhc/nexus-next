@@ -1,0 +1,14 @@
+{
+  "name": "nexus-web-portal",
+  "private": true,
+  "scripts": {
+    "build:diagnostics": "NODE_PATH=./node_modules esbuild diagnostics.tsx --bundle --minify --format=esm --jsx=automatic --outfile=dist/diagnostics.js"
+  },
+  "dependencies": {
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

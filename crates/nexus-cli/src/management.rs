@@ -1,0 +1,363 @@
+//! Owner-facing, allowlisted view of the local daemon for the native UI.
+
+use crate::{call, exit_for, path_str, Ctl, UnixCtl};
+use nexus_net_core::route::{audit_rules, Matcher, Outbound, Rule};
+use nexus_wire::{CtlRequest, CtlResponse, ServiceInfo};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Uses the same data directory convention as the CLI.
+pub fn default_data_dir() -> PathBuf {
+    if let Some(path) = std::env::var_os("NEXUS_DATA_DIR") {
+        return path.into();
+    }
+    #[cfg(windows)]
+    if let Some(path) = std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("USERPROFILE")) {
+        return PathBuf::from(path).join("nexus");
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| ".".into());
+    home.join(".local/share/nexus")
+}
+
+/// UI code can send these requests, never an arbitrary control protocol message.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Request {
+    Devices {},
+    Paths { device: String },
+    Services { device: String },
+    ServiceHealth { device: String, service: String, probe: bool },
+    Flows {},
+    RoutePreview { target: String },
+    RouteAudit {},
+    Routes {},
+    RulePreview { rule: RuleDraft },
+    RuleApply { rule: RuleDraft, preview: String },
+    RuleRollback {},
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuleDraft {
+    match_kind: MatchKind,
+    value: String,
+    action: RuleAction,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum MatchKind {
+    Domain,
+    DomainExact,
+    Cidr,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum RuleAction {
+    Reject {},
+    Direct {},
+    Exit { destination: String },
+    Policy { destination: String },
+}
+
+impl RuleDraft {
+    fn into_rule(self) -> Result<Rule, Error> {
+        if self.value.is_empty() || self.value.len() > 512 || self.value.chars().any(char::is_control) {
+            return Err(Error::new("invalid_input", "请输入域名或网络地址段"));
+        }
+        let matcher = match self.match_kind {
+            MatchKind::Domain => Matcher::parse_domain(&self.value),
+            MatchKind::DomainExact => Matcher::parse_domain_exact(&self.value),
+            MatchKind::Cidr => Matcher::parse_cidr(&self.value),
+        }.map_err(|message| Error::new("invalid_input", message))?;
+        let outbound = match self.action {
+            RuleAction::Reject {} => Outbound::Reject,
+            RuleAction::Direct {} => Outbound::Direct,
+            RuleAction::Exit { destination } => Outbound::Exit(identifier(destination)?),
+            RuleAction::Policy { destination } => Outbound::Policy(identifier(destination)?),
+        };
+        Ok(Rule { matcher, outbound })
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct Error {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl Error {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self { code, message: message.into() }
+    }
+}
+
+/// Sample times remain null if the transport does not provide one. Rule writes
+/// use the daemon's audited import and last-known-good snapshot.
+pub async fn query<C: Ctl>(ctl: &C, request: Request) -> Result<Value, Error> {
+    let request = match request {
+        Request::Devices {} => CtlRequest::List,
+        Request::Paths { device } => CtlRequest::Paths { device: Some(identifier(device)?) },
+        Request::Services { device } => CtlRequest::Services { node: identifier(device)? },
+        Request::ServiceHealth { device, service, probe } => CtlRequest::ServiceHealth {
+            node: identifier(device)?,
+            name: identifier(service)?,
+            probe,
+        },
+        Request::Flows {} => CtlRequest::FlowDecisions { limit: 100 },
+        Request::RoutePreview { target } => {
+            if target.len() > 512 || target.is_empty() || target.chars().any(char::is_control) {
+                return Err(Error::new("invalid_input", "目标应为主机名或地址及端口"));
+            }
+            CtlRequest::RouteExplain { target }
+        }
+        Request::RouteAudit {} => CtlRequest::RouteAudit,
+        Request::Routes {} => CtlRequest::RouteList,
+        Request::RulePreview { rule } => return rule_preview(ctl, rule).await.map(|(_, _, value)| value),
+        Request::RuleApply { rule, preview } => {
+            let (rule, expected, current) = rule_preview(ctl, rule).await?;
+            if current["preview"] != preview || current["canApply"] != true {
+                return Err(Error::new("preview_stale", "规则预览已失效或不可应用，请重新预览"));
+            }
+            CtlRequest::RouteAppendIfUnchanged { rule, expected }
+        }
+        Request::RuleRollback {} => CtlRequest::RouteRollback,
+    };
+    read(ctl, request).await
+}
+
+async fn call_local<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<CtlResponse, Error> {
+    let response = tokio::time::timeout(Duration::from_secs(20), call(ctl, request))
+        .await
+        .map_err(|_| Error::new("timeout", "本机常驻程序没有及时回应"))?
+        .map_err(|_| Error::new("daemon_unreachable", "连不上本机常驻程序，请确认 Nexus 已启动"))?;
+    match response {
+        CtlResponse::Error(err) => {
+            let (_, code) = exit_for(err.code);
+            Err(Error::new(code, err.message))
+        }
+        response => Ok(response),
+    }
+}
+
+async fn rule_preview<C: Ctl>(ctl: &C, draft: RuleDraft) -> Result<(Rule, Vec<Rule>, Value), Error> {
+    let rule = draft.into_rule()?;
+    match &rule.outbound {
+        Outbound::Exit(name) => {
+            let CtlResponse::List(devices) = call_local(ctl, CtlRequest::List).await? else {
+                return Err(Error::new("unsupported_response", "本机常驻程序没有返回设备列表"));
+            };
+            if !devices.iter().any(|device| device.report.name == *name) {
+                return Err(Error::new("exit_not_found", "出口设备不在当前网络中"));
+            }
+        }
+        Outbound::Policy(name) => {
+            let CtlResponse::ExitPolicies(policies) = call_local(ctl, CtlRequest::ExitPolicyList).await? else {
+                return Err(Error::new("unsupported_response", "本机常驻程序没有返回出口策略"));
+            };
+            if !policies.iter().any(|policy| policy.name == *name) {
+                return Err(Error::new("exit_policy_not_found", "所选出口策略不存在"));
+            }
+        }
+        _ => (),
+    }
+    let CtlResponse::Routes(mut rules) = call_local(ctl, CtlRequest::RouteList).await? else {
+        return Err(Error::new("unsupported_response", "本机常驻程序没有返回规则"));
+    };
+    rules.push(rule.clone());
+    let issues: Vec<_> = audit_rules(&rules).issues.into_iter().filter(|issue| issue.rule_index == rules.len()).collect();
+    let mut hasher = DefaultHasher::new();
+    serde_json::to_vec(&rules).map_err(|_| Error::new("internal", "无法生成规则预览"))?.hash(&mut hasher);
+    let value = json!({
+        "preview": format!("{:016x}", hasher.finish()),
+        "index": rules.len(),
+        "match": rule.matcher.to_string(),
+        "outbound": rule.outbound.to_string(),
+        "canApply": issues.is_empty(),
+        "issues": issues,
+    });
+    rules.pop();
+    Ok((rule, rules, value))
+}
+
+async fn read<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<Value, Error> {
+    let response = call_local(ctl, request).await?;
+    let read_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| u64::try_from(duration.as_millis()).ok());
+    match response {
+        CtlResponse::List(entries) => {
+            let devices: Vec<_> = entries.into_iter().map(|entry| {
+                let report = entry.report;
+                json!({
+                    "id": report.node_id.to_string(),
+                    "name": report.name,
+                    "online": report.online,
+                    "isSelf": entry.is_self,
+                    "kind": path_str(report.path),
+                    "rttMs": report.online.then_some(report.rtt_ms).flatten(),
+                    "observedAt": null,
+                })
+            }).collect();
+            Ok(json!({ "devices": devices, "readAt": read_at }))
+        }
+        CtlResponse::Paths(entries) => {
+            let paths: Vec<_> = entries.into_iter().flat_map(|entry| entry.paths).map(|path| {
+                json!({
+                    "kind": path_str(Some(path.kind)),
+                    "local": path.local,
+                    "remote": path.remote,
+                    "rttMs": (path.rtt_us != 0).then_some(path.rtt_us as f64 / 1000.0),
+                    "txBytes": path.tx_bytes,
+                    "rxBytes": path.rx_bytes,
+                    "metered": path.metered,
+                    "observedAt": null,
+                })
+            }).collect();
+            Ok(json!({ "paths": paths, "readAt": read_at }))
+        }
+        CtlResponse::Services { node, services } => {
+            let services: Vec<_> = services
+                .into_iter()
+                .map(|service| json!({ "name": service.name, "protocol": service.proto }))
+                .collect();
+            Ok(json!({ "device": node, "services": services, "readAt": read_at }))
+        }
+        CtlResponse::ServiceHealth(report) => Ok(json!({ "health": {
+            "probe_type": report.probe_type,
+            "reachable": report.reachable,
+            "connect_ms": report.connect_ms,
+            "ttfb_ms": report.ttfb_ms,
+            "total_ms": report.total_ms,
+            "observed_at": report.observed_at.map(|time| time.0),
+            "state": report.state,
+            "error": report.error,
+            "source": report.source,
+        }})),
+        CtlResponse::FlowDecisions(flows) => Ok(json!({ "source": "observed", "flows": flows })),
+        CtlResponse::Explained(explanation) => Ok(json!({ "source": "predicted", "explanation": explanation })),
+        CtlResponse::RouteAudit(audit) => Ok(json!({ "source": "predicted", "audit": audit })),
+        CtlResponse::Routes(rules) => {
+            let rules: Vec<_> = rules.iter().enumerate()
+                .map(|(index, rule)| json!({ "index": index + 1, "match": rule.matcher.to_string(), "outbound": rule.outbound.to_string() }))
+                .collect();
+            Ok(json!({ "rules": rules }))
+        }
+        CtlResponse::RouteImported { total, audit } => Ok(json!({ "total": total, "audit": audit })),
+        CtlResponse::Ok => Ok(json!({ "ok": true })),
+        _ => Err(Error::new("unsupported_response", "本机常驻程序不支持这一诊断请求")),
+    }
+}
+
+pub fn identifier(value: String) -> Result<String, Error> {
+    if value.is_empty() || value.len() > 128 || !value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        return Err(Error::new("invalid_input", "设备或服务标识不合法"));
+    }
+    Ok(value)
+}
+
+pub async fn authorized_service<C: Ctl>(ctl: &C, device: &str, service: &str) -> Result<ServiceInfo, Error> {
+    let device = identifier(device.to_string())?;
+    let service = identifier(service.to_string())?;
+    let response = tokio::time::timeout(Duration::from_secs(20), call(ctl, CtlRequest::Services { node: device }))
+        .await
+        .map_err(|_| Error::new("timeout", "设备未及时返回服务列表"))?
+        .map_err(|_| Error::new("daemon_unreachable", "连不上本机常驻程序"))?;
+    match response {
+        CtlResponse::Services { services, .. } => services
+            .into_iter()
+            .find(|item| item.name == service)
+            .ok_or_else(|| Error::new("not_found", "未找到当前身份可用的服务")),
+        CtlResponse::Error(err) => {
+            let (_, code) = exit_for(err.code);
+            Err(Error::new(code, err.message))
+        }
+        _ => Err(Error::new("unsupported_response", "本机常驻程序没有返回服务列表")),
+    }
+}
+
+#[derive(Serialize)]
+pub struct OpenedService {
+    pub address: String,
+    pub launched: bool,
+    pub note: Option<String>,
+}
+
+/// Desktop transport for explicitly opened services. Only loopback listeners are
+/// created, and every accepted connection goes through the daemon's authorization.
+pub async fn open_desktop_service(
+    ctl: UnixCtl,
+    device: String,
+    service: String,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) -> Result<OpenedService, Error> {
+    let info = authorized_service(&ctl, &device, &service).await?;
+    if info.proto == "udp" {
+        if matches!(call_local(&ctl, CtlRequest::TunShow).await?, CtlResponse::Tun(Some(_))) {
+            let address = format!("udp://{service}.{device}.internal");
+            return Ok(OpenedService { address, launched: false, note: None });
+        }
+        return Err(Error::new("udp_requires_tun", "请先启动 Nexus 完整节点，再通过服务地址访问 UDP"));
+    }
+    if !matches!(info.proto.as_str(), "tcp" | "http" | "vnc" | "rdp") {
+        return Err(Error::new("unsupported_protocol", "本机管理界面不支持打开此协议"));
+    }
+    let probe = tokio::time::timeout(Duration::from_secs(20), crate::open_connect(&ctl, &device, &service))
+        .await
+        .map_err(|_| Error::new("timeout", "服务连接超时"))?
+        .map_err(|(_, code, message)| Error::new(code, message))?;
+    let _ = probe.tx.try_send(nexus_wire::Input::CloseStdin);
+    drop(probe);
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .map_err(|_| Error::new("local_listener", "无法建立本机服务转发"))?;
+    let local = listener.local_addr().map_err(|_| Error::new("local_listener", "无法读取本机服务地址"))?;
+    let address = format!("{}://{}", info.proto, local);
+    let launch = match info.proto.as_str() {
+        "http" => Some(crate::launch_browser(&address)),
+        "vnc" | "rdp" => Some(crate::desktop::launch_viewer(&info.proto, local.port())),
+        _ => None,
+    };
+    let launched = launch.as_ref().is_some_and(Result::is_ok);
+    let note = launch.and_then(Result::err).map(|_| "当前系统没有可用的查看器，可以复制服务地址。".to_string());
+    tokio::spawn(async move {
+        let _permit = permit;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(30 * 60),
+            crate::forward_forever(&ctl, &listener, &device, &service),
+        ).await;
+    });
+    Ok(OpenedService { address, launched, note })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_only_explicit_management_actions() {
+        assert!(serde_json::from_str::<Request>(r#"{"operation":"devices"}"#).is_ok());
+        assert!(serde_json::from_str::<Request>(r#"{"operation":"exec","command":"id"}"#).is_err());
+        assert!(serde_json::from_str::<Request>(r#"{"operation":"devices","agent":"key"}"#).is_err());
+        assert!(identifier("home-NAS".into()).is_ok());
+        assert!(identifier("home/other".into()).is_err());
+    }
+
+    #[test]
+    fn route_drafts_have_an_explicit_action_and_destination() {
+        let draft: RuleDraft = serde_json::from_str(
+            r#"{"match_kind":"domain_exact","value":"foo.test","action":{"kind":"exit","destination":"jp"}}"#,
+        ).unwrap();
+        let rule = draft.into_rule().unwrap();
+        assert_eq!(rule.matcher.to_string(), "exact:foo.test");
+        assert_eq!(rule.outbound, Outbound::Exit("jp".into()));
+        assert!(serde_json::from_str::<RuleDraft>(
+            r#"{"match_kind":"domain","value":"foo.test","action":{"kind":"direct","destination":"elsewhere"}}"#,
+        ).is_err());
+    }
+}

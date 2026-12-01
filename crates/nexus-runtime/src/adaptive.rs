@@ -101,7 +101,7 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     /// 按样本为这次连接选路径，并更新当前选择。
-    fn choose_adaptive(&self, key: &str, candidates: &[String]) -> String {
+    fn choose_adaptive(&self, key: &str, candidates: &[String]) -> (String, String) {
         let now = self.system.now();
         let mut mon = self.paths.borrow_mut();
         if !mon.targets.contains_key(key) && mon.targets.len() >= MAX_TARGETS {
@@ -132,8 +132,8 @@ impl<T: Transport, S: System> Node<T, S> {
         if current.as_deref() != Some(chosen.as_str()) {
             t.current = Some((chosen.clone(), now));
         }
-        t.last_reason = reason;
-        chosen
+        t.last_reason = reason.clone();
+        (chosen, reason)
     }
 
     fn record_path(&self, key: &str, path: &str, started: Timestamp, ok: bool) {
@@ -144,15 +144,15 @@ impl<T: Transport, S: System> Node<T, S> {
         }
     }
 
-    async fn open_path(&self, path: &str, target: &Target) -> Result<Upstream<S::Tcp, <T::Conn as Connection>::Stream>, ProxyFail> {
+    async fn open_path(&self, path: &str, target: &Target) -> Result<(Upstream<S::Tcp, <T::Conn as Connection>::Stream>, Option<crate::SelectedPath>), ProxyFail> {
         match path.strip_prefix("via:") {
-            Some(device) => self.open_exit(device, target).await,
-            None => self.open_direct(target).await,
+            Some(device) => self.open_exit(device, target).await.map(|(upstream, path)| (upstream, Some(path))),
+            None => self.open_direct(target).await.map(|upstream| (upstream, None)),
         }
     }
 
     /// 经一条路径建立一次连接并记下结果（真实连接和探测共用）。
-    async fn try_path(&self, key: &str, path: &str, target: &Target) -> Result<Upstream<S::Tcp, <T::Conn as Connection>::Stream>, ProxyFail> {
+    async fn try_path(&self, key: &str, path: &str, target: &Target) -> Result<(Upstream<S::Tcp, <T::Conn as Connection>::Stream>, Option<crate::SelectedPath>), ProxyFail> {
         let started = self.system.now();
         let r = self.open_path(path, target).await;
         self.record_path(key, path, started, r.is_ok());
@@ -164,10 +164,12 @@ impl<T: Transport, S: System> Node<T, S> {
         &self,
         exits: &[String],
         target: &Target,
+        trace: &mut crate::FlowTrace,
     ) -> Result<Upstream<S::Tcp, <T::Conn as Connection>::Stream>, ProxyFail> {
         let key = target.to_string();
         let candidates = Self::path_candidates(exits);
-        let chosen = self.choose_adaptive(&key, &candidates);
+        let (chosen, reason) = self.choose_adaptive(&key, &candidates);
+        trace.detail(&reason);
         // 样本旧了的其他候选顺带探测一次（最多等 PROBE_WAIT），和真实连接同时进行。
         let now = self.system.now();
         let stale: Vec<String> = {
@@ -188,9 +190,13 @@ impl<T: Transport, S: System> Node<T, S> {
                 self.record_path(key, p, started, ok);
             }
         }));
+        self.trace_adaptive_exit(&chosen, trace);
         let (first, _) = tokio::join!(self.try_path(&key, &chosen, target), probes);
         match first {
-            Ok(up) => Ok(up),
+            Ok((up, path)) => {
+                self.observe_adaptive_path(trace, path);
+                Ok(up)
+            }
             Err(e) => {
                 // 当前路径失败：本次改用样本最好的其他候选，不受驻留限制。
                 let now = self.system.now();
@@ -211,8 +217,12 @@ impl<T: Transport, S: System> Node<T, S> {
                 others.sort();
                 let mut last = e;
                 for (_, p) in others {
+                    self.trace_adaptive_exit(&p, trace);
+                    trace.fallback("adaptive_path_failed");
                     match self.try_path(&key, &p, target).await {
-                        Ok(up) => {
+                        Ok((up, path)) => {
+                            self.observe_adaptive_path(trace, path);
+                            trace.detail("原选路径失败，已通过策略允许的候选重新建立连接");
                             if let Some(t) = self.paths.borrow_mut().targets.get_mut(&key) {
                                 t.current = Some((p.clone(), self.system.now()));
                                 t.switches += 1;
@@ -225,6 +235,22 @@ impl<T: Transport, S: System> Node<T, S> {
                 }
                 Err(last)
             }
+        }
+    }
+
+    fn trace_adaptive_exit(&self, path: &str, trace: &mut crate::FlowTrace) {
+        if let Some(device) = path.strip_prefix("via:") {
+            trace.select_exit(self.resolve(device).ok().as_ref());
+        } else {
+            trace.clear_exit();
+        }
+    }
+
+    fn observe_adaptive_path(&self, trace: &mut crate::FlowTrace, path: Option<crate::SelectedPath>) {
+        let now = self.system.now().0;
+        match path {
+            Some(path) => trace.overlay(now, path),
+            None => trace.direct(now),
         }
     }
 

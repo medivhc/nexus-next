@@ -10,6 +10,7 @@ pub mod daemon;
 pub mod desktop;
 pub mod doctor;
 pub mod drive;
+pub mod management;
 pub mod tun;
 pub mod upgrade;
 mod push;
@@ -83,6 +84,9 @@ pub struct Cli {
 
 // 命令行只解析一次，变体大小不重要。
 #[allow(clippy::large_enum_variant)]
+mod service_health;
+pub use service_health::ServiceCmd;
+
 #[derive(Subcommand, Debug)]
 pub enum Cmd {
     /// 运行常驻程序
@@ -127,7 +131,7 @@ pub enum Cmd {
         #[arg(long, value_name = "地址/前缀", requires = "tun", default_value = "198.18.0.0/16")]
         tun_net: String,
         #[command(flatten)]
-        anchor: AnchorArgs,
+        anchor: Box<AnchorArgs>,
     },
     /// 在第一台设备上建立你的网络
     Init {
@@ -163,6 +167,11 @@ pub enum Cmd {
         node: Option<String>,
         #[arg(long)]
         json: bool,
+    },
+    /// 查询已发布服务的可达性与响应时间
+    Service {
+        #[command(subcommand)]
+        cmd: ServiceCmd,
     },
     /// 把本机的一个服务发布给网络里的其他设备（只监听本机的服务也可以）
     ///
@@ -1054,6 +1063,19 @@ pub enum FlowCmd {
         #[arg(long)]
         json: bool,
     },
+    /// 列出本次运行中实际转发的脱敏记录（R120）。
+    Decisions {
+        #[arg(long, default_value_t = 50)]
+        limit: u32,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 查一条本机流记录及其当时的规则、出口和路径。
+    Show {
+        flow_id: u64,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -1395,6 +1417,10 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         Cmd::Device { cmd: DeviceCmd::Revoke { name, json } } => (CtlRequest::Revoke { name: name.clone() }, *json),
         Cmd::Ls { node: None, json } => (CtlRequest::List, *json),
         Cmd::Ls { node: Some(node), json } => (CtlRequest::Services { node: node.clone() }, *json),
+        Cmd::Service { cmd } => match cmd.request() {
+            Ok(request) => request,
+            Err(message) => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", message),
+        },
         Cmd::Publish { name, port, host, proto, env, json } => {
             let mut pairs = Vec::new();
             for kv in env {
@@ -1543,6 +1569,8 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         Cmd::Dns { cmd: DnsCmd::Ls { json } } => (CtlRequest::DnsRuleList, *json),
         Cmd::Dns { cmd: DnsCmd::Explain { domain, json } } => (CtlRequest::DnsExplain { domain: domain.clone() }, *json),
         Cmd::Flow { cmd: FlowCmd::Ls { limit, json } } => (CtlRequest::FlowRecent { limit: *limit }, *json),
+        Cmd::Flow { cmd: FlowCmd::Decisions { limit, json } } => (CtlRequest::FlowDecisions { limit: *limit }, *json),
+        Cmd::Flow { cmd: FlowCmd::Show { flow_id, json } } => (CtlRequest::FlowDecision { flow_id: *flow_id }, *json),
         Cmd::Http { cmd: HttpCmd::Add { id, domain, domain_exact, path, mock_json, status, redirect, fault, json } } => {
             let host = match (domain, domain_exact) {
                 (Some(d), None) => route::Matcher::parse_domain(d),
@@ -2026,6 +2054,15 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         }
         CtlResponse::Audit(records) => if json { audit_json(&records) } else { audit_text(&records) },
         CtlResponse::Ok => match cmd {
+            Cmd::Service { cmd: ServiceCmd::HealthCheck { name, clear, .. } } => {
+                if json {
+                    doc(json!({ "schema": JSON_SCHEMA, "service": name, "configured": !clear }))
+                } else if *clear {
+                    format!("已移除 {name} 的应用层健康检查配置\n")
+                } else {
+                    format!("已配置 {name} 的健康检查\n")
+                }
+            }
             Cmd::Route { cmd: RouteCmd::Rollback { .. } } => {
                 if json {
                     doc(json!({ "schema": JSON_SCHEMA, "rolled_back": true }))
@@ -2142,6 +2179,58 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                     .iter()
                     .map(|e| format!("#{:<4} [{:<8}] {:<30} {:<24} {}\n", e.flow_id, e.ingress, e.target, e.decision, e.result))
                     .collect()
+            }
+        }
+        CtlResponse::FlowDecisions(flows) => {
+            if json {
+                doc(json!({ "schema": JSON_SCHEMA, "source": "observed", "flows": flows }))
+            } else if flows.is_empty() {
+                "暂无已观测的本机转发记录\n".into()
+            } else {
+                flows.iter().map(|flow| {
+                    let rule = flow.matched_rule_id.map_or_else(
+                        || "无全局路由规则".to_owned(),
+                        |id| format!("第 {id} 条规则（{}）", flow.matched_rule_kind.as_deref().unwrap_or("匹配依据未知")),
+                    );
+                    let exit = flow.exit_device.as_deref().unwrap_or("无指定出口");
+                    let path = match flow.path_kind {
+                        Some(nexus_wire::flow::FlowPathKind::Direct) => "直连",
+                        Some(nexus_wire::flow::FlowPathKind::Relay) => "中继",
+                        None => "未知",
+                    };
+                    let outcome = match flow.outcome {
+                        nexus_wire::flow::FlowOutcome::Established => "已建立连接",
+                        nexus_wire::flow::FlowOutcome::Forwarding => "UDP 通道已打开（未观察到回包）",
+                        nexus_wire::flow::FlowOutcome::ReplyObserved => "已观察到 UDP 回包",
+                        nexus_wire::flow::FlowOutcome::RespondedLocally => "已在本机响应",
+                        nexus_wire::flow::FlowOutcome::Blocked => "已阻断",
+                        nexus_wire::flow::FlowOutcome::Failed => "失败",
+                    };
+                    let error = flow.error_code.as_deref().map_or_else(String::new, |code| format!("（{code}）"));
+                    let summary = format!(
+                        "#{} [{}] {:?} {} {outcome}{error}。{rule}，策略 {}，出口 {exit}，路径 {path}。\n",
+                        flow.flow_id, flow.ingress, flow.protocol, flow.target, flow.policy_version,
+                    );
+                    if matches!(cmd, Cmd::Flow { cmd: FlowCmd::Show { .. } }) {
+                        let app = flow.app_id.as_deref().unwrap_or("未归属");
+                        let identity = flow.exit_identity.as_deref().unwrap_or("未知");
+                        let path_id = flow.path_id.as_deref().unwrap_or("未知");
+                        let scope = match flow.path_scope.as_deref() {
+                            Some("overlay") => "到 Nexus 对端",
+                            Some("target") => "到目标",
+                            _ => "未观测",
+                        };
+                        let sampled = flow.path_observed_at.map_or_else(|| "未观测".to_owned(), |ms| ms.to_string());
+                        let detail = flow.decision_detail.as_deref().map(|reason| format!("，{reason}")).unwrap_or_default();
+                        let fallback = flow.fallback_reason.as_deref().map(|reason| format!("，重选原因 {reason}")).unwrap_or_default();
+                        format!(
+                            "{summary}  应用 {app}，出口身份 {identity}\n  决策 {}，原因 {}{detail}{fallback}\n  路径 {scope}，标识 {path_id}，路径采样时间 {sampled}（毫秒）\n  记录时间 {}（Unix 毫秒）\n",
+                            flow.decision, flow.decision_reason, flow.observed_at,
+                        )
+                    } else {
+                        summary
+                    }
+                }).collect()
             }
         }
         CtlResponse::RouteAudit(audit) => {
@@ -2375,6 +2464,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 let mut v = v;
                 v["schema"] = json!(JSON_SCHEMA);
                 v["target"] = json!(target);
+                v["source"] = json!("prediction");
                 doc(v)
             } else {
                 match &e {
@@ -2387,6 +2477,15 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                     }
                     RouteExplanation::Default { outbound } => format!("{target} → {outbound}（没有规则匹配）\n"),
                 }
+            }
+        }
+        CtlResponse::ServiceHealth(report) => {
+            if json {
+                let mut value = json!(report);
+                value["schema"] = json!(JSON_SCHEMA);
+                doc(value)
+            } else {
+                service_health::describe(&report)
             }
         }
         CtlResponse::Published { path } => {

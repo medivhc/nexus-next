@@ -249,7 +249,7 @@ public class NexusVpnService extends VpnService {
     }
 
     /** JNI 查询连接的 UID。未知、缺少归属或共享 UID 策略冲突返回 null，核心关闭该流。 */
-    private String routeForConnection(int protocol, String src, int srcPort, String dst, int dstPort) {
+    private String[] routeForConnection(int protocol, String src, int srcPort, String dst, int dstPort) {
         if (Build.VERSION.SDK_INT < 29) {
             return null;
         }
@@ -272,7 +272,8 @@ public class NexusVpnService extends VpnService {
             if (configured != null && !configured.equals(route)) {
                 return null;
             }
-            return route;
+            // Multiple packages may share the same allowed route, but its exact owner is unknown.
+            return new String[] {route, packages.length == 1 ? packages[0] : null};
         } catch (RuntimeException | UnknownHostException e) {
             return null;
         }

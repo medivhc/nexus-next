@@ -778,6 +778,16 @@ impl Browser {
         on_node!(node, n => n.status(device).await)
     }
 
+    pub async fn diagnostic_path(&self, device: &str) -> Result<Option<nexus_core_proto::PathKind>, nexus_wire::WireError> {
+        let node = self.node();
+        on_node!(node, n => n.diagnostic_path(device).await)
+    }
+
+    pub async fn service_health(&self, device: &str, service: &str) -> Result<nexus_wire::ServiceHealth, nexus_wire::WireError> {
+        let node = self.node();
+        on_node!(node, n => n.service_health(device, service).await)
+    }
+
     /// 问遍能看到的设备：待审批单和连不上的设备（M12.2）。
     pub async fn approvals(&self) -> (Vec<nexus_wire::ApprovalInfo>, Vec<String>) {
         let node = self.node();

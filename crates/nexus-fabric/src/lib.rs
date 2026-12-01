@@ -66,6 +66,11 @@ pub trait Transport {
         let _ = node;
         Vec::new()
     }
+    /// The only advertised addresses use relays whose exact URLs have a recorded failure.
+    /// With incomplete observations, return false and let the caller report a generic connection failure.
+    fn known_relay_unavailable(&self, _node: NodeId) -> bool {
+        false
+    }
     /// 是否知道本机的网络接口（M5.2）。仿真不知道。
     fn has_interfaces(&self) -> bool {
         false
@@ -95,6 +100,11 @@ pub trait Connection {
     fn remote(&self) -> NodeId;
     /// 这条连接当前使用的路径类型，未知时为 `None`。
     fn path_kind(&self) -> Option<PathKind>;
+    /// Snapshot of the path selected by this connection. The ID is scoped to this
+    /// connection and may be absent where the transport cannot attribute it.
+    fn selected_path(&self) -> (Option<PathKind>, Option<String>) {
+        (self.path_kind(), None)
+    }
     fn open_bi(&self) -> impl Future<Output = io::Result<Self::Stream>>;
     /// 对端关闭连接后返回 `Ok(None)`。
     fn accept_bi(&self) -> impl Future<Output = io::Result<Option<Self::Stream>>>;

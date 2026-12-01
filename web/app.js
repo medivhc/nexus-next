@@ -5,7 +5,16 @@ import { classifyShareError, mountShareView, normalizeReplyHeaders, renderStateB
 import { drawFrame, keysymFor, rfbButtons, toScreen, wheelButton } from "./desktop.mjs";
 
 const $ = (id) => document.getElementById(id);
-const show = (id) => { for (const s of ["enroll", "login", "share-view", "devices", "files", "terminal", "desktop"]) $(s).hidden = s !== id; };
+let disposeDiagnostics = null;
+let diagnosticsView = null;
+const show = (id) => {
+  diagnosticsView = null;
+  if (disposeDiagnostics) {
+    disposeDiagnostics();
+    disposeDiagnostics = null;
+  }
+  for (const s of ["enroll", "login", "share-view", "devices", "diagnostics", "files", "terminal", "desktop"]) $(s).hidden = s !== id;
+};
 const status = (text) => { $("status").textContent = text; };
 const fail = (e) => { $("error").textContent = String(e && e.message ? e.message : e); };
 const bytes = (buf) => new Uint8Array(buf);
@@ -75,14 +84,46 @@ function devices(session) {
     li.innerHTML = `<span class="name">${escapeHtml(name)}</span>`;
     const open = document.createElement("button");
     open.textContent = "终端";
+    open.className = "open-terminal";
     open.onclick = () => terminal(session, name, "main");
-    li.append(open);
+    const detail = document.createElement("button");
+    detail.textContent = "设备详情";
+    detail.className = "open-diagnostics";
+    detail.onclick = () => deviceDiagnostics(session, name);
+    const serviceActions = document.createElement("span");
+    serviceActions.className = "device-services";
+    li.append(open, detail, serviceActions);
     list.append(li);
-    webServices(session, name, li);
+    webServices(session, name, serviceActions);
   }
   hardwareControls(session);
   workspaces(session);
   approvals(session);
+}
+
+async function deviceDiagnostics(session, device) {
+  show("diagnostics");
+  const view = {};
+  diagnosticsView = view;
+  $("diagnostics-return").onclick = () => devices(session);
+  $("diagnostics-title").textContent = device;
+  const target = $("diagnostics-content");
+  target.textContent = "正在加载设备详情…";
+  try {
+    const { mountDiagnostics } = await import("./diagnostics.js");
+    if (diagnosticsView !== view || currentSession !== session) return;
+    disposeDiagnostics = mountDiagnostics(target, {
+      session, device, prepareOpening: async (service) => {
+        if (service.proto === "vnc") return { action: () => desktop(session, device, service.name, "") };
+        if (service.proto !== "http") return null;
+        await ensureForwarder();
+        if (diagnosticsView !== view || currentSession !== session) throw new Error("设备详情已关闭");
+        return { href: registerWebService(device, service.name) };
+      },
+    });
+  } catch {
+    if (diagnosticsView === view) target.textContent = "无法加载设备详情";
+  }
 }
 
 // ---- 随需审批（M12.2）：能审批的通行密钥在这里看到各设备的待审批单，放行或拒绝。 ----
@@ -316,8 +357,20 @@ function randomToken() {
 // 注册转发程序（只在有网页服务可开时）；离开页面时注销。
 async function ensureForwarder() {
   if (!("serviceWorker" in navigator)) throw new Error("这个浏览器不支持打开网页服务");
-  await navigator.serviceWorker.register("sw.js", { scope: "./" });
-  await navigator.serviceWorker.ready;
+  const workerUrl = new URL("sw.js", location.href).href;
+  const current = await navigator.serviceWorker.getRegistration("./");
+  if (current?.active?.scriptURL === workerUrl && current.active.state === "activated") return;
+  let deadline;
+  try {
+    await Promise.race([
+      navigator.serviceWorker.register("sw.js", { scope: "./" }).then(() => navigator.serviceWorker.ready),
+      new Promise((_, reject) => {
+        deadline = setTimeout(() => reject(new Error("网页服务转发器未能及时启动")), 7000);
+      }),
+    ]);
+  } finally {
+    clearTimeout(deadline);
+  }
 }
 
 // 清掉这个站点下的一切浏览器存储和转发程序：页面自己不用存储，网页服务的页面和它同源，可能用了。
@@ -443,31 +496,57 @@ function closeSockets() {
 }
 if (navigator.serviceWorker) navigator.serviceWorker.onmessage = onForward;
 
+function registerWebService(device, service) {
+  const token = randomToken();
+  services.set(token, { device, service, jar: new Map() });
+  return `svc/${token}/`;
+}
+
 // 设备后面列出它上面的网页服务：每个是一个在新标签页打开的链接。
-async function webServices(session, device, li) {
-  let all;
-  try { all = JSON.parse(await session.services(device)); } catch { return; }
-  for (const s of all.filter((s) => s.proto === "vnc")) {
+async function webServices(session, device, actions) {
+  const current = () => currentSession === session && actions.isConnected;
+  const unavailable = (reason) => {
+    if (!current()) return;
+    const retry = document.createElement("button");
+    retry.className = "desk";
+    retry.textContent = `重试服务列表（${reason}）`;
+    retry.onclick = () => { actions.replaceChildren(); webServices(session, device, actions); };
+    actions.append(retry);
+  };
+  let report;
+  try {
+    report = JSON.parse(await session.diagnostic_services(device));
+    if (report.error === "unreachable" && current()) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      if (!current()) return;
+      report = JSON.parse(await session.diagnostic_services(device));
+    }
+  } catch {
+    return unavailable("查询失败");
+  }
+  if (!current()) return;
+  if (report.error === "denied") return;
+  if (!report.services) return unavailable("查询失败");
+  for (const s of report.services.filter((s) => s.proto === "vnc")) {
     const b = document.createElement("button");
     b.className = "desk";
     b.textContent = `${s.name}（远程桌面）`;
     b.onclick = () => desktop(session, device, s.name, "");
-    li.append(b);
+    actions.append(b);
   }
-  const list = all.filter((s) => s.proto === "http");
+  const list = report.services.filter((s) => s.proto === "http");
   if (list.length === 0) return;
-  try { await ensureForwarder(); } catch (e) { return fail(e); }
+  try { await ensureForwarder(); } catch { return unavailable("转发器未就绪"); }
+  if (!current()) return;
   for (const s of list) {
-    const token = randomToken();
-    services.set(token, { device, service: s.name, jar: new Map() });
     const a = document.createElement("a");
     a.className = "svc";
-    a.href = `svc/${token}/`;
+    a.href = registerWebService(device, s.name);
     a.target = "_blank";
     a.rel = "noopener noreferrer";
     a.textContent = `${s.name} ↗`;
     a.title = `在新标签页打开 ${device}/${s.name}（这个页面要一直开着）`;
-    li.append(a);
+    actions.append(a);
   }
 }
 
@@ -791,6 +870,8 @@ async function openShare(link) {
 // 关闭页面：注销转发程序，清掉网页服务的页面可能留下的存储（R32）。
 addEventListener("pagehide", () => {
   if (shareCleanup) { shareCleanup(); shareCleanup = null; }
+  diagnosticsView = null;
+  if (disposeDiagnostics) { disposeDiagnostics(); disposeDiagnostics = null; }
   closeSockets();
   currentSession = null;
   services.clear();

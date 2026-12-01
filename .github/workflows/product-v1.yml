@@ -1,0 +1,184 @@
+name: Product V1 acceptance
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/product-v1.yml
+      - tools/product_v1_acceptance.py
+      - tools/test_product_v1_acceptance.py
+      - tools/product_v1_desktop_check.py
+      - tools/adaptive_netem.py
+      - tools/android_proxy_e2e.py
+      - tools/android_proxy_fixtures.py
+      - tools/android_management_e2e.py
+      - android/**
+      - crates/nexus-cli/tests/service_health.rs
+      - crates/nexus-cli/tests/flow_diagnostics.rs
+      - apps/nexus-management/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: product-v1-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  netns:
+    name: Product V1 Linux network fixtures
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build CLI and relay fixture
+        run: |
+          cargo build --locked --release -p nexus-cli --bin nexus
+          cargo build --locked --release -p nexus-fabric-iroh --example local_relay
+      - name: Check report tool and run network fixtures
+        run: |
+          python3 -m unittest discover -s tools -p test_product_v1_acceptance.py
+          python3 tools/product_v1_acceptance.py --case sanity --case netns \
+            --bin target/release/nexus --report target/product-v1-netns.json
+      - name: Save network evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: product-v1-netns
+          path: target/product-v1-netns.json
+
+  aosp:
+    name: Product V1 Android AOSP network fixtures
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - name: Prepare Android 14 SDK
+        run: |
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$RUNNER_TEMP/android-sdk}}"
+          sdk_manager=
+          if test -d "$sdk_root/cmdline-tools"; then
+            sdk_manager=$(find -L "$sdk_root/cmdline-tools" -path '*/bin/sdkmanager' -type f | sort -V | tail -1)
+          fi
+          if test -z "$sdk_manager"; then
+            sdk_root="$RUNNER_TEMP/android-sdk"
+            mkdir -p "$sdk_root/cmdline-tools"
+            curl --fail --silent --show-error --retry 3 \
+              https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip \
+              --output "$RUNNER_TEMP/android-commandline-tools.zip"
+            unzip -q "$RUNNER_TEMP/android-commandline-tools.zip" -d "$RUNNER_TEMP/android-commandline-tools"
+            mv "$RUNNER_TEMP/android-commandline-tools/cmdline-tools" "$sdk_root/cmdline-tools/latest"
+            sdk_manager="$sdk_root/cmdline-tools/latest/bin/sdkmanager"
+          fi
+          (set +o pipefail; yes | "$sdk_manager" --sdk_root="$sdk_root" --licenses > /dev/null)
+          "$sdk_manager" --sdk_root="$sdk_root" 'platform-tools' 'platforms;android-34' \
+            'build-tools;34.0.0' 'ndk;27.3.13750724' 'emulator' 'system-images;android-34;default;x86_64'
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/product-v1-avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          ANDROID_HOME="$sdk_root" ANDROID_SDK_ROOT="$sdk_root" "${sdk_manager%/*}/avdmanager" \
+            create avd -n Nexus_API34 -p "$ANDROID_AVD_HOME/Nexus_API34.avd" \
+            -k 'system-images;android-34;default;x86_64' <<< no
+          "$sdk_root/emulator/emulator" -list-avds | grep -Fx Nexus_API34
+          printf 'ANDROID_HOME=%s\nANDROID_SDK_ROOT=%s\nANDROID_AVD_HOME=%s\n' \
+            "$sdk_root" "$sdk_root" "$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
+          printf '%s\n' "$sdk_root/platform-tools" >> "$GITHUB_PATH"
+      - name: Build Android x86_64 APK
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.3.13750724"
+          export ANDROID_BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
+          tools/build-android.sh x86_64
+      - name: Run double-UID network checks on the test emulator
+        run: |
+          accel=()
+          if test -c /dev/kvm; then sudo chmod a+rw /dev/kvm; fi
+          if ! "$ANDROID_HOME/emulator/emulator" -accel-check; then
+            export ANDROID_I_WANT_MY_TCG=yes
+            accel=(-accel off)
+          fi
+          adb start-server
+          "$ANDROID_HOME/emulator/emulator" -avd Nexus_API34 -port 5554 \
+            -no-window -no-snapshot -no-audio -no-boot-anim -no-metrics -gpu swiftshader \
+            -memory 2048 -cores 2 "${accel[@]}" > target/product-v1-emulator.log 2>&1 &
+          emulator_pid=$!
+          trap 'kill "$emulator_pid" 2>/dev/null || true' EXIT
+          boot_deadline=$((SECONDS + 900))
+          while true; do
+            if ! kill -0 "$emulator_pid" 2>/dev/null || (( SECONDS >= boot_deadline )); then
+              adb devices -l
+              tail -80 target/product-v1-emulator.log
+              exit 1
+            fi
+            if boot=$(timeout 5 adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null) &&
+                test "${boot//$'\r'/}" = 1; then break; fi
+            sleep 3
+          done
+          # The disposable AVD only needs local fixture traffic. Avoid relying on public Internet validation.
+          adb -s emulator-5554 shell settings put global captive_portal_mode 0
+          adb -s emulator-5554 shell settings put global mobile_data_always_on 1
+          python3 tools/product_v1_acceptance.py --case aosp --serial emulator-5554 \
+            --sdk "$ANDROID_HOME" --report target/product-v1-aosp.json
+      - name: Save Android evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: product-v1-aosp
+          path: target/product-v1-aosp.json
+
+  desktop:
+    name: Product V1 desktop window (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            extension: ""
+          - os: windows-2025
+            extension: ".exe"
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            apps/nexus-management/src-tauri -> target
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/nexus-management/package-lock.json
+      - name: Install Linux desktop dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libssl-dev libxdo-dev \
+            libayatana-appindicator3-dev librsvg2-dev xvfb openbox xdotool
+      - name: Build CLI and Tauri application
+        run: |
+          cargo build --locked --release -p nexus-cli --bin nexus
+          npm --prefix apps/nexus-management ci
+          npm --prefix apps/nexus-management run tauri build -- --no-bundle
+      - name: Check management interactions in Chromium
+        if: runner.os == 'Linux'
+        run: npm --prefix apps/nexus-management test
+      - name: Exercise the desktop window and independent daemon
+        run: |
+          check=(python tools/product_v1_desktop_check.py
+            --bin "target/release/nexus${{ matrix.extension }}"
+            --app "apps/nexus-management/src-tauri/target/release/nexus-management${{ matrix.extension }}")
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            xvfb-run -a "${check[@]}"
+          else
+            "${check[@]}"
+          fi

@@ -1,4 +1,4 @@
-// covers: R91, R111, R112
+// covers: R91, R111, R112, R120
 use super::*;
 use nexus_sys::{Datagram, UdpConn};
 use std::net::{IpAddr, SocketAddr};
@@ -164,7 +164,11 @@ async fn public_udp_exit_coexists_with_tcp_and_private_udp() {
             echo_udp(&public, 1200),
             echo_udp(&private, 7),
             source.serve_tun(Box::new(tcp_tun), public_fake, TunRouting::FakeIp),
-            source.serve_tun_udp(Box::new(udp_tun), public_fake, TunRouting::FakeIp),
+            source.serve_tun_udp(
+                Box::new(udp_tun),
+                public_fake,
+                TunRouting::Application { outbound: None, app_id: Some("org.example.probe".into()) },
+            ),
             source.serve_tun_udp(Box::new(private_tun), private_fake, TunRouting::FakeIp),
             ask(tcp_client, b"tcp"),
             ask(udp_client, &[42; 1200]),
@@ -173,6 +177,23 @@ async fn public_udp_exit_coexists_with_tcp_and_private_udp() {
     })
     .await
     .unwrap();
+
+    let records = source.flow_records(0);
+    assert_eq!(records.len(), 3, "{records:?}");
+    assert!(records.iter().all(|f| !f.target.contains("public.test") && !f.target.contains("private.exit.internal")));
+    let tcp = records.iter().find(|f| f.protocol == FlowProtocol::Tcp).unwrap();
+    assert_eq!(tcp.matched_rule_id, Some(1));
+    assert_eq!(tcp.exit_identity, Some(exit.me().to_string()));
+    assert_eq!(tcp.path_scope.as_deref(), Some("overlay"));
+    assert_eq!(tcp.path_kind, None, "transport does not report a physical path");
+    let udp = records.iter().find(|f| f.app_id.as_deref() == Some("org.example.probe")).unwrap();
+    assert_eq!(udp.protocol, FlowProtocol::Udp);
+    assert_eq!(udp.outcome, FlowOutcome::ReplyObserved);
+    assert_eq!(udp.target, tcp.target, "same destination is grouped without the raw name");
+    assert_eq!(udp.exit_identity, tcp.exit_identity);
+    let service = records.iter().find(|f| f.decision == "published_service").unwrap();
+    assert_eq!(service.outcome, FlowOutcome::ReplyObserved);
+    assert!(service.exit_identity.is_none(), "reaching a service device is not using it as an exit");
 
     exit.exit_enabled.set(false);
     let request = Request::ExitDatagram {
@@ -299,6 +320,7 @@ fn application_capture_selects_literal_ip_and_preserves_private_routes() {
         outbound: Outbound::Reject,
     });
     let forced = || TunRouting::Application {
+        app_id: Some("org.example.probe".into()),
         outbound: Some(Outbound::Exit("vps".into())),
     };
     for literal in ["192.0.2.10:443", "[2001:db8::1]:443"] {
@@ -387,12 +409,72 @@ async fn udp_exit_policy_blocks_instead_of_drifting_or_going_direct() {
 
     let target = Target { host: Host::Ip(direct_addr.ip()), port: direct_addr.port() };
     let decision = route::Decision::Rule { index: 0, outbound: Outbound::Policy("jpo".into()) };
-    match node.open_udp_outbound(&target, decision, true).await {
+    let mut trace = node.flow_trace("tun", FlowProtocol::Udp, &target, None, &decision, false);
+    match node.open_udp_outbound(&target, decision, true, &mut trace).await {
         Err(ProxyFail::Unreachable(why)) => assert!(why.contains("出口策略 jpo") && why.contains("阻断"), "{why}"),
         Err(other) => panic!("应当因出口策略阻断：{other}"),
         Ok(_) => panic!("不该连通：jp 不可用，us 地域不符，直连不允许"),
     }
+    node.finish_flow(trace, None);
+    let flow = &node.flow_records(1)[0];
+    assert_eq!(flow.outcome, FlowOutcome::Blocked);
+    assert_eq!(flow.error_code.as_deref(), Some("exit_policy_blocked"));
+    assert!(flow.path_kind.is_none());
     assert!(node.system.0.udp_targets.borrow().contains_key(&direct_addr), "没有改走直连");
     let explained = node.exit_policy_decide("jpo").unwrap();
     assert!(matches!(explained, nexus_net_core::policy::PolicyDecision::Blocked { .. }), "{explained:?}");
+}
+
+#[tokio::test]
+async fn exit_policy_edit_during_open_blocks_retry_under_a_new_revision() {
+    // covers: R120
+    let node = Node::new(TestTransport::default(), TestSystem(Rc::default()), "phone").unwrap();
+    let key = SecretKey::from_seed([3; 32]);
+    let devices = [("phone", node.me()), ("jp", NodeId([7; 32])), ("us", NodeId([8; 32]))]
+        .map(|(name, node_id)| Device { node_id, name: name.into(), role: DeviceRole::Member, added_at: Timestamp(0) });
+    let roster = Roster { root: key.public(), version: 1, anchor: None, web_keys: Vec::new(), revoked_agents: Vec::new(), devices: devices.into() };
+    node.trust.borrow_mut().roster = Some(roster.sign(&key));
+    let fixed = |device: &str| nexus_net_core::policy::PolicyConstraint { fixed_exit: Some(device.to_owned()), ..Default::default() };
+    node.ctl_exit_policy_set("fixed".into(), fixed("jp")).unwrap();
+    let target = Target::parse("192.0.2.20:443").unwrap();
+    let decision = route::Decision::Default(Outbound::Policy("fixed".into()));
+    let mut trace = node.flow_trace("tun", FlowProtocol::Udp, &target, None, &decision, false);
+
+    let mut attempted = Vec::new();
+    let result = node.via_exit_policy("fixed", &mut trace, |device| {
+        attempted.push(device);
+        node.ctl_exit_policy_set("fixed".into(), fixed("us")).unwrap();
+        std::future::ready(Err::<((), SelectedPath), _>(ProxyFail::Unreachable("fixture stopped".into())))
+    }).await;
+
+    assert!(matches!(result, Err(ProxyFail::Unreachable(_))));
+    assert_eq!(attempted, ["jp"]);
+    node.finish_flow(trace, None);
+    let flow = &node.flow_records(1)[0];
+    assert_eq!(flow.exit_device.as_deref(), Some("jp"));
+    assert_eq!(flow.outcome, FlowOutcome::Blocked);
+    assert_eq!(flow.error_code.as_deref(), Some("policy_changed_during_retry"));
+    assert!(flow.path_kind.is_none());
+}
+
+#[tokio::test]
+async fn tun_flow_distinguishes_dns_failure_from_unattributed_application() {
+    let node = Node::new(TestTransport::default(), TestSystem(Rc::default()), "phone").unwrap();
+    let mut pool = FakePool::new([198, 18, 0, 0].into(), 16).unwrap();
+    let requested = "unavailable.test";
+    let dst = SocketAddr::new(pool.assign(requested).into(), 443);
+    node.enable_tun("test", pool);
+    let (_client, stream) = tokio::io::duplex(1024);
+    let routing = TunRouting::Application { outbound: None, app_id: Some("org.example.probe".into()) };
+    node.serve_tun_udp(Box::new(stream), dst, routing).await;
+    node.record_blocked_tun(dst, FlowProtocol::Udp, "unattributed_application");
+    let records = node.flow_records(0);
+    assert_eq!(records[0].outcome, FlowOutcome::Blocked);
+    assert_eq!(records[0].error_code.as_deref(), Some("unattributed_application"));
+    assert!(records[0].app_id.is_none());
+    assert_eq!(records[1].outcome, FlowOutcome::Failed);
+    assert_eq!(records[1].error_code.as_deref(), Some("dns_resolution_failed"));
+    assert_eq!(records[1].app_id.as_deref(), Some("org.example.probe"));
+    assert!(!records[1].target.contains(requested));
+    assert!(records.iter().all(|f| f.path_kind.is_none()));
 }

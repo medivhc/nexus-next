@@ -157,7 +157,7 @@ class MP:
         self.adb("shell", "am", "start", "-n", f"{PKG}/.Automation", "--es", "action", "stop", check=False)
         self.adb("shell", "am", "force-stop", PKG, check=False)
         if self.daemon:
-            self.root("pkill", "-f", f"daemon --name home --relay disabled", check=False)
+            self.root("kill", "-TERM", str(self.daemon.pid), check=False)
             try:
                 self.daemon.wait(timeout=10)
             except subprocess.TimeoutExpired:

@@ -3,7 +3,7 @@
 # 用调试密钥签名。另外编译 Android 上的 nexus 命令行（测试时经 adb 运行）。
 #
 # 用法：tools/build-android.sh [x86_64|arm64-v8a ...]     默认 x86_64（redroid）
-# 需要：ANDROID_HOME（platforms;android-34、build-tools;34.0.0、ndk）、JDK 17、rustup 的 Android 目标。
+# 需要：ANDROID_HOME（platforms;android-34、build-tools;34.0.0、ndk）、JDK 17、rustup 的 Android 目标、Node.js 和 npm。
 # 产物：target/android/nexus.apk，target/android/<abi>/nexus
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -15,6 +15,9 @@ JAR=$SDK/platforms/android-34/android.jar
 API=26
 LLVM=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin
 OUT=target/android
+MANAGEMENT=apps/nexus-management
+npm --prefix "$MANAGEMENT" ci --prefer-offline --no-audit --no-fund
+npm --prefix "$MANAGEMENT" run build
 rm -rf "$OUT/apk" && mkdir -p "$OUT/apk/lib" "$OUT/classes"
 
 for abi in "${ABIS[@]}"; do
@@ -40,14 +43,18 @@ javac -nowarn -Xlint:-options -source 8 -target 8 -bootclasspath "$JAR" -classpa
 "$BT/aapt2" link -o "$OUT/unsigned.apk" --manifest android/AndroidManifest.xml -I "$JAR" \
   --min-sdk-version $API --target-sdk-version 34
 # 把 dex 和本地库加进 aapt2 给出的包（不依赖 zip 命令）。
-python3 - "$OUT/unsigned.apk" "$OUT/apk" <<'PY'
+python3 - "$OUT/unsigned.apk" "$OUT/apk" "$MANAGEMENT/dist" <<'PY'
 import os, sys, zipfile
-apk, root = sys.argv[1], sys.argv[2]
+apk, root, management = sys.argv[1:]
 with zipfile.ZipFile(apk, "a", zipfile.ZIP_DEFLATED) as z:
     for d, _, files in os.walk(root):
         for f in sorted(files):
             path = os.path.join(d, f)
             z.write(path, os.path.relpath(path, root))
+    for d, _, files in os.walk(management):
+        for f in sorted(files):
+            path = os.path.join(d, f)
+            z.write(path, f"assets/management/{os.path.relpath(path, management)}")
 PY
 "$BT/zipalign" -f -p 4 "$OUT/unsigned.apk" "$OUT/aligned.apk"
 KEY=$OUT/debug.keystore

@@ -2,9 +2,9 @@
 
 依据：产品文档 v0.4（第 11 节可靠性、第 15 节路线「之后」）、手册第 19 节「已知限制」。2026-11-21 整理，2026-11-25 更新现状。
 
-## 需求与开发验收追踪（2026-11-29）
+## 需求与开发验收追踪（2026-11-30）
 
-以 [FEATURES.md](../FEATURES.md) 的 R 编号作为权威需求身份；[需求追踪矩阵](requirements-matrix.md) 同步 118 条需求、Issue、PR、验收限制。现有 118 条全部标为已实现；R95–R99（M12.1 命令行与 MCP、M12.2 网页审批卡片、M12.3 Android 审批通知）已实现，见 [#51](https://github.com/medivhc/nexus-next/issues/51)。Android [#43](https://github.com/medivhc/nexus-next/issues/43) 仍待真机验收；PR [#46](https://github.com/medivhc/nexus-next/pull/46) 的 AOSP 模拟器回归已合入，真机与异网不因模拟器通过而算完成。
+以 [FEATURES.md](../FEATURES.md) 的 R 编号作为权威需求身份；[需求追踪矩阵](requirements-matrix.md) 同步 **121 条需求**、Issue、PR 与证据。Product V1 的 R119–R121 已在 [PR #65](https://github.com/medivhc/nexus-next/pull/65) 实现，环境验证见 [验收记录](feature-points/Product-v1-acceptance.md)。Product V1 开发及交付依据 [开发方案](feature-points/Product-v1-diagnostics.md) / [#62](https://github.com/medivhc/nexus-next/issues/62)，以已有 Linux netns/veth/tc、redroid、AOSP emulator、GitHub runner、headless Chromium 与可选 VPS 做自动化验收，**不将实体设备测试纳入本期交付计划**。R95–R99 的审批能力已实现，见 [#51](https://github.com/medivhc/nexus-next/issues/51)；[PR #46](https://github.com/medivhc/nexus-next/pull/46) 的 AOSP 双应用模拟器回归已合入，复用而非重复构建测试工具。
 
 ## 现状
 

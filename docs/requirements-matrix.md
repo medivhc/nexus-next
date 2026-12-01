@@ -1,8 +1,8 @@
 # Nexus Next 需求追踪矩阵
 
-> **需求定义和实现状态唯一来源：[FEATURES.md](../FEATURES.md)**。本页是截至 2026-11-29 的关联快照，基于 [main@`f777abe`](https://github.com/medivhc/nexus-next/commit/f777abe) 加上 M12.1 PR。Issue 与 PR 后续有变动时应同步更新本表。**“已实现”不等于所有平台的真实设备验收通过。**
+> **需求定义和实现状态唯一来源：[FEATURES.md](../FEATURES.md)**。本页原有需求关联快照截至 2026-11-29；Product V1 新需求于 2026-11-30 登记，基于 [main@`f777abe`](https://github.com/medivhc/nexus-next/commit/f777abe) 加上 M12.1 PR。Issue 与 PR 后续有变动时应同步更新本表。**“已实现”不等于所有平台的真实设备验收通过。**
 
-当前 **118 条需求全部已实现**，没有待实现项。R95–R99（M12.1 命令行与 MCP、M12.2 网页、M12.3 Android）已实现，见 [#51](https://github.com/medivhc/nexus-next/issues/51)；R116–R118（M12.4 审批补齐与 Vault 注入进程）见 [#57](https://github.com/medivhc/nexus-next/pull/57)；R114、R115（M13.1 网页服务的 WebSocket 和流式回应）见 [#58](https://github.com/medivhc/nexus-next/pull/58)；R113 没有使用。跨平台/真机验收仍见 [#43](https://github.com/medivhc/nexus-next/issues/43)。
+当前 **121 条需求**，其中 Product V1 的 R119–R121 已在 [PR #65](https://github.com/medivhc/nexus-next/pull/65) 实现。各环境的状态见 [验收记录](feature-points/Product-v1-acceptance.md)。R95–R99（M12.1 命令行与 MCP、M12.2 网页、M12.3 Android）已实现，见 [#51](https://github.com/medivhc/nexus-next/issues/51)；R116–R118（M12.4 审批补齐与 Vault 注入进程）见 [#57](https://github.com/medivhc/nexus-next/pull/57)；R114、R115（M13.1 网页服务的 WebSocket 和流式回应）见 [#58](https://github.com/medivhc/nexus-next/pull/58)；R113 没有使用。跨平台/真机验收仍见 [#43](https://github.com/medivhc/nexus-next/issues/43)。
 
 [PR #46](https://github.com/medivhc/nexus-next/pull/46) 报告在 Android 14 AOSP 模拟器完成双应用分流与切网 E2E，已于 2026-11-29 合入 `main`（`tools/android_proxy_e2e.py`）；这是模拟器结果，真机仍待验。代码完成、PR 合并、测试执行、实机通过是四件不同的事；不能互相替代。
 
@@ -128,6 +128,12 @@
 | R25 | 核心与系统解耦 | 已实现 | — | — | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
 | R26 | 可复现的测试 | 已实现 | — | — | 依据 FEATURES 状态及既有 covers 标记；本次未重跑测试 |
 | R27 | 上手成本有记录 | 已实现 | [#43](https://github.com/medivhc/nexus-next/issues/43) | — | 跨网络 runner 实测 PASS(real)（短码加入约 1 秒，见 docs/real-network-check.md）；家庭网络、蜂窝真机待验 |
+
+## Product V1 新需求（2026-11-30）
+
+| R119 | 已发布服务的可达性与响应延迟 | 已实现 | [#62](https://github.com/medivhc/nexus-next/issues/62) | [#65](https://github.com/medivhc/nexus-next/pull/65) | Rust 单测与真实套接字测试、Linux netns 的独立 HTTP 首字节延迟均已通过。 |
+| R120 | 单条连接的规则、出口与实际路径追溯 | 已实现 | [#62](https://github.com/medivhc/nexus-next/issues/62)、[#47](https://github.com/medivhc/nexus-next/issues/47) | [#65](https://github.com/medivhc/nexus-next/pull/65) | Rust 仿真与真实 CLI、Linux netns 的目标观测与固定出口故障已通过。Android 验收见 [记录](feature-points/Product-v1-acceptance.md)。 |
+| R121 | 跨平台设备到服务的统一 UI | 已实现 | [#62](https://github.com/medivhc/nexus-next/issues/62) | [#65](https://github.com/medivhc/nexus-next/pull/65) | Windows/Linux 原生窗口、实际 WebAuthn/WASM 浏览器用例已通过。Android 使用同一 React 界面与现有 VpnService，见 [验收记录](feature-points/Product-v1-acceptance.md)。 |
 
 ## 需求追踪规则
 

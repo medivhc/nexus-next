@@ -13,6 +13,10 @@ final class NexusCore {
      * 返回 {"state": "starting"|"joined"|"joining"|"failed", ...}，字段见 nexus_cli::app::Screen。
      */
     static native String nativeScreen(String dataDir, String held, boolean renew, long nowMs);
+    /** 管理界面只接收封闭的结构化请求。 */
+    static native String nativeManagement(String dataDir, String requestJson);
+    /** 根据已授权的服务说明构造系统应用的访问地址。 */
+    static native String nativeManagementService(String dataDir, String device, String service);
     /** N2：判断给定电源模式（balanced / powersave / realtime）是否需要在有 Wi-Fi 时保持蜂窝在线。 */
     static native boolean nativeShouldKeepCellular(String powerMode);
 

@@ -6,7 +6,7 @@
 #![forbid(unsafe_code)]
 
 use iroh::endpoint::{presets, Connection as IrohConnection, QuicTransportConfig, RecvStream, SendStream};
-use iroh::{Endpoint, EndpointAddr, RelayMode, RelayUrl, SecretKey};
+use iroh::{Endpoint, EndpointAddr, RelayMode, RelayUrl, SecretKey, Watcher};
 use nexus_core_proto::{NodeId, PathKind};
 use nexus_fabric::{Connection, Proto, Transport};
 use std::cell::RefCell;
@@ -323,6 +323,19 @@ impl Transport for IrohTransport {
             .collect()
     }
 
+    fn known_relay_unavailable(&self, node: NodeId) -> bool {
+        let hints = self.hints.borrow();
+        let Some(addr) = hints.get(&node) else { return false };
+        if self.offline || addr.addrs.is_empty() {
+            return false;
+        }
+        let statuses = self.ep.home_relay_status().get();
+        addr.addrs.iter().all(|candidate| {
+            let iroh::TransportAddr::Relay(url) = candidate else { return false };
+            statuses.iter().any(|status| status.url() == url && status.last_error().is_some())
+        })
+    }
+
     fn has_interfaces(&self) -> bool {
         cfg!(not(target_arch = "wasm32")) && !self.relay_only
     }
@@ -450,6 +463,21 @@ impl Connection for IrohConn {
         let paths = self.conn.paths();
         let selected = paths.iter().find(|p| p.is_selected())?;
         Some(if selected.is_relay() { PathKind::Relay } else { PathKind::Direct })
+    }
+
+    fn selected_path(&self) -> (Option<PathKind>, Option<String>) {
+        let paths = self.conn.paths();
+        let Some(selected) = paths.iter().find(|p| p.is_selected()) else {
+            return (None, None);
+        };
+        let kind = if selected.is_relay() {
+            Some(PathKind::Relay)
+        } else if selected.is_ip() {
+            Some(PathKind::Direct)
+        } else {
+            None
+        };
+        (kind, Some(selected.id().to_string()))
     }
 
     async fn open_bi(&self) -> io::Result<Self::Stream> {

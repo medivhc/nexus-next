@@ -6,6 +6,8 @@
 //!
 //! 这里有 unsafe：JNI 导出函数要求不改名（`no_mangle`），网卡来自一个原始文件描述符。
 
+mod management;
+
 use jni::objects::{JBooleanArray, JClass, JObject, JObjectArray, JString, JValue};
 use jni::sys::{jboolean, jint, jlong, jstring};
 use jni::JNIEnv;
@@ -188,7 +190,7 @@ fn app_router(env: &mut JNIEnv, service: &JObject) -> jni::errors::Result<AppRou
                 .call_method(
                     service.as_obj(),
                     "routeForConnection",
-                    "(ILjava/lang/String;ILjava/lang/String;I)Ljava/lang/String;",
+                    "(ILjava/lang/String;ILjava/lang/String;I)[Ljava/lang/String;",
                     &[
                         JValue::Int(protocol.into()),
                         JValue::Object(src_ip.as_ref()),
@@ -201,7 +203,14 @@ fn app_router(env: &mut JNIEnv, service: &JObject) -> jni::errors::Result<AppRou
             if result.is_null() {
                 return Ok(None);
             }
-            let route_string = JString::from(result);
+            let classification = JObjectArray::from(result);
+            let route_string = JString::from(env.get_object_array_element(&classification, 0)?);
+            let package_string = JString::from(env.get_object_array_element(&classification, 1)?);
+            let app_id = if package_string.is_null() {
+                None
+            } else {
+                Some(env.get_string(&package_string)?.into())
+            };
             let route: String = env.get_string(&route_string)?.into();
             let outbound = if route.is_empty() {
                 None
@@ -215,7 +224,7 @@ fn app_router(env: &mut JNIEnv, service: &JObject) -> jni::errors::Result<AppRou
             } else {
                 return Ok(None);
             };
-            Ok(Some(TunRouting::Application { outbound }))
+            Ok(Some(TunRouting::Application { outbound, app_id }))
         });
         if result.is_err() && env.exception_check().unwrap_or(false) {
             let _ = env.exception_clear();

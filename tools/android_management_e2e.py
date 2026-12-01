@@ -1,0 +1,367 @@
+#!/usr/bin/env python3
+# covers: R119, R121
+"""Open an authorized HTTP service from the Android management UI in an isolated guest."""
+
+import argparse
+from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from ipaddress import IPv4Address
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shlex
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+from urllib.parse import urlsplit
+import xml.etree.ElementTree as ET
+import zipfile
+
+from android_proxy_e2e import command, wait_for
+
+
+ROOT = Path(__file__).resolve().parent.parent
+APP = "link.bewith.nexus"
+DATA = f"/data/data/{APP}/files"
+VIEWER = "link.bewith.nexus.management.probe"
+VIEWER_LABEL = "Nexus E2E Viewer"
+
+
+def build_viewer(sdk, tools, work):
+    jar = sdk / "platforms/android-34/android.jar"
+    classes = work / "classes"
+    classes.mkdir()
+    command("javac", "-source", "8", "-target", "8", "-bootclasspath", jar, "-d", classes,
+            ROOT / "tools/android-management-probe/ViewerActivity.java")
+    dex = work / "dex"
+    dex.mkdir()
+    command(tools / "d8", "--min-api", "26", "--lib", jar, "--output", dex, *sorted(classes.rglob("*.class")))
+    manifest = work / "AndroidManifest.xml"
+    manifest.write_text(f'''<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="{VIEWER}">
+  <uses-permission android:name="android.permission.INTERNET" />
+  <application android:label="{VIEWER_LABEL}" android:allowBackup="false" android:usesCleartextTraffic="true">
+    <activity android:name=".ViewerActivity" android:exported="true">
+      <intent-filter>
+        <action android:name="android.intent.action.VIEW" />
+        <category android:name="android.intent.category.DEFAULT" />
+        <category android:name="android.intent.category.BROWSABLE" />
+        <data android:scheme="http" android:host="web.home.internal" />
+      </intent-filter>
+    </activity>
+  </application>
+</manifest>
+''', encoding="utf-8")
+    unsigned = work / "viewer-unsigned.apk"
+    aligned = work / "viewer-aligned.apk"
+    signed = work / "viewer.apk"
+    key = work / "viewer.keystore"
+    command(tools / "aapt2", "link", "--manifest", manifest, "-I", jar, "--min-sdk-version", "26",
+            "--target-sdk-version", "34", "-o", unsigned)
+    with zipfile.ZipFile(unsigned, "a") as apk:
+        apk.write(dex / "classes.dex", "classes.dex")
+    command(tools / "zipalign", "-f", "4", unsigned, aligned)
+    command("keytool", "-genkeypair", "-keystore", key, "-storepass", "android", "-keypass", "android",
+            "-alias", "viewer", "-keyalg", "RSA", "-keysize", "2048", "-validity", "14", "-dname", "CN=Nexus E2E")
+    command(tools / "apksigner", "sign", "--ks", key, "--ks-pass", "pass:android", "--out", signed, aligned)
+    return signed
+
+
+class Device:
+    def __init__(self, adb, serial, remote):
+        self.adb_bin = adb
+        self.serial = serial
+        self.remote = remote
+
+    def adb(self, *args, **options):
+        return command(self.adb_bin, "-s", self.serial, *args, **options)
+
+    def shell(self, *args, **options):
+        return self.adb("shell", shlex.join(map(str, args)), **options)
+
+    def require_clean_fixture(self):
+        if self.adb("get-state") != "device":
+            raise RuntimeError("ADB 测试设备未就绪")
+        qemu = self.shell("getprop", "ro.boot.qemu") == "1"
+        redroid = any("redroid" in self.shell("getprop", key).lower() for key in (
+            "ro.product.device", "ro.product.model",
+        ))
+        if not (qemu or redroid) or self.shell("getprop", "ro.build.type") not in ("userdebug", "eng"):
+            raise RuntimeError("需要一台专用 AOSP 或 redroid 测试设备")
+        if self.shell("id", "-u") != "0":
+            self.adb("root")
+            self.adb("wait-for-device")
+        if self.shell("id", "-u") != "0":
+            raise RuntimeError("需要 adb root 读取 APK 的本机控制套接字")
+        for package in (APP, VIEWER):
+            if self.shell("pm", "path", package, check=False).startswith("package:"):
+                raise RuntimeError("请使用未安装 Nexus 和测试查看器的专用实例")
+
+    def nexus(self, *args, check=True):
+        raw = self.shell("env", f"NEXUS_DATA_DIR={DATA}", f"{self.remote}/nexus", *args, "--json", check=check)
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            if check:
+                raise RuntimeError("Android Nexus 常驻程序未返回有效 JSON") from None
+            return {}
+
+    def ui(self):
+        try:
+            dump = self.adb("shell", f"uiautomator dump {self.remote}/ui.xml >/dev/null && cat {self.remote}/ui.xml",
+                            timeout=18, check=False)
+            return ET.fromstring(dump)
+        except (ET.ParseError, subprocess.TimeoutExpired):
+            return None
+
+    def tap(self, tree, predicate):
+        if tree is None:
+            return False
+        parents = {child: parent for parent in tree.iter() for child in parent}
+        for node in tree.iter("node"):
+            if not any(predicate(value.strip()) for value in (node.get("text", ""), node.get("content-desc", ""))):
+                continue
+            clickable = node
+            while clickable is not None and clickable.attrib.get("clickable") != "true":
+                clickable = parents.get(clickable)
+            if clickable is None or clickable.get("enabled", "true") != "true":
+                continue
+            bounds = re.findall(r"\d+", clickable.get("bounds", ""))
+            if len(bounds) == 4:
+                x1, y1, x2, y2 = map(int, bounds)
+                if x2 > x1 and y2 > y1:
+                    self.shell("input", "tap", (x1 + x2) // 2, (y1 + y2) // 2)
+                    return True
+        return False
+
+    def wait_tap(self, description, predicate):
+        wait_for(description, lambda: self.tap(self.ui(), predicate), timeout=75)
+
+
+def ui_values(tree):
+    if tree is None:
+        return []
+    return [value.strip() for node in tree.iter("node")
+            for value in (node.get("text", ""), node.get("content-desc", "")) if value.strip()]
+
+
+def matches_number(values, label, number):
+    rendered = f"{number:,} 毫秒"
+    raw = f"{number} 毫秒"
+    return any(
+        (value == label and any(item in (rendered, raw) for item in values[index + 1:index + 3]))
+        or value in (f"{label} {rendered}", f"{label} {raw}")
+        for index, value in enumerate(values)
+    )
+
+
+def stop_process(process):
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+
+
+def host_fixture(stack, args, work, proof):
+    records = []
+
+    class Service(BaseHTTPRequestHandler):
+        def do_HEAD(self):
+            if self.path == "/health":
+                records.append("head-health")
+                time.sleep(0.15)
+                self.send_response(200)
+                self.end_headers()
+            else:
+                self.send_error(404)
+
+        def do_GET(self):
+            if self.path == "/":
+                records.append("viewer-get")
+                body = (proof + "\n").encode("ascii")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_error(404)
+
+        def log_message(self, _format, *args):
+            return
+
+    http = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Service))
+    threading.Thread(target=http.serve_forever, daemon=True).start()
+    stack.callback(http.shutdown)
+
+    relay_log = work / "relay.log"
+    with relay_log.open("w") as log:
+        relay = subprocess.Popen([args.relay_bin, f"{args.relay_host}:0"], stdout=log, stderr=log)
+    stack.callback(stop_process, relay)
+
+    def relay_url():
+        if relay.poll() is not None:
+            raise RuntimeError("本地中继无法监听指定的公共测试地址")
+        for line in relay_log.read_text(encoding="utf-8").splitlines():
+            if line.startswith(f"http://{args.relay_host}:") and urlsplit(line).port:
+                return line
+        return None
+
+    url = wait_for("来宾和宿主共用的本地中继已监听", relay_url, timeout=20)
+    data_dir = work / "home"
+    base = [args.bin, "--data-dir", data_dir]
+    environment = {key: value for key, value in os.environ.items()
+                   if key not in ("NEXUS_AGENT", "NEXUS_AGENT_SOCKET")}
+    with (work / "home.log").open("w") as log:
+        home = subprocess.Popen([*base, "daemon", "--name", "home", "--relay", url,
+                                 "--no-discovery", "--rendezvous", "disabled"], env=environment, stdout=log, stderr=log)
+    stack.callback(stop_process, home)
+    wait_for("home 常驻程序已启动", lambda: (data_dir / "ctl.sock").is_socket(), timeout=30)
+
+    def control(*args):
+        # Join codes are transient credentials. Keep command arguments and stderr out of the evidence logs.
+        result = subprocess.run([*base, *args, "--json"], env=environment, capture_output=True, text=True, timeout=45)
+        if result.returncode:
+            raise RuntimeError(f"home 控制请求 {args[0]} 失败（退出码 {result.returncode}）")
+        return json.loads(result.stdout)
+
+    control("init", "--name", "home")
+    control("publish", "web", "--port", str(http.server_port), "--proto", "http")
+    control("service", "health-check", "web", "--http-path", "/health")
+    return url, control, records
+
+
+def open_service(device, proof, records):
+    device.wait_tap("打开已发布的 HTTP 服务", lambda value: value == "打开服务")
+
+    def shows_response():
+        top = device.adb("shell", "dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity'",
+                         check=False)
+        if "ResolverActivity" in top:
+            device.tap(device.ui(), lambda val: val == VIEWER_LABEL)
+            device.tap(device.ui(), lambda val: val.lower() in ("just once", "仅此一次"))
+        return "viewer-get" in records and proof in ui_values(device.ui())
+
+    wait_for("Android 系统查看器通过 VPN 显示 web.home.internal 的服务内容", shows_response, timeout=75)
+
+
+def run(args, work):
+    proof = "nexus-management-" + secrets.token_hex(8)
+    remote = "/data/local/tmp/" + proof
+    device = Device(args.adb, args.serial, remote)
+    device.require_clean_fixture()
+    viewer = build_viewer(args.sdk, args.build_tools, work)
+    with ExitStack() as stack:
+        relay, home, records = host_fixture(stack, args, work, proof)
+        device.shell("mkdir", remote)
+        stack.callback(device.shell, "rm", "-r", remote, check=False)
+        for apk, package in ((args.apk, APP), (viewer, VIEWER)):
+            device.adb("install", "-g", apk, timeout=180)
+            stack.callback(device.adb, "uninstall", package, check=False)
+        device.adb("push", args.android_bin, f"{remote}/nexus")
+        device.shell("chmod", "755", f"{remote}/nexus")
+        previous_size = re.search(r"Override size:\s*(\d+x\d+)", device.shell("wm", "size"))
+        device.shell("wm", "size", "720x3400")
+        stack.callback(device.shell, "wm", "size", previous_size[1] if previous_size else "reset", check=False)
+        device.shell("input", "keyevent", "KEYCODE_WAKEUP")
+        device.shell("wm", "dismiss-keyguard", check=False)
+        device.shell("appops", "set", APP, "ACTIVATE_VPN", "allow")
+        device.shell("am", "start", "-n", f"{APP}/.Automation", "--es", "name", "phone",
+                     "--es", "relay", relay, "--ez", "discovery", "false", "--es", "rendezvous", "disabled")
+        wait_for("Android VPN 核心已启动", lambda: bool(device.nexus("status", check=False).get("name")), timeout=45)
+
+        code = device.nexus("join")["code"]
+        home("device", "approve", code, "--name", "phone")
+
+        def observed_home():
+            status = device.nexus("status", "home", check=False)
+            return status if (status.get("online") and status.get("path") in ("direct", "relay")
+                              and isinstance(status.get("rtt_ms"), int)) else None
+
+        status = wait_for("Android 看到已授权的 home 和实际链路数据", observed_home, timeout=100)
+        device.wait_tap("进入真实的设备与服务界面", lambda value: value == "设备与服务")
+        device.wait_tap("选择远端 home", lambda value: value == "home" or value.startswith("home 在线"))
+        def matching_path():
+            labels = ui_values(device.ui())
+            sample = observed_home()
+            if not sample:
+                return None
+            kind = "直连" if sample["path"] == "direct" else "中继"
+            return sample if kind in labels and "链路详情" in labels else None
+
+        status = wait_for("界面显示与 CLI 一致的 home 传输类型和链路详情", matching_path, timeout=60)
+        device.wait_tap("选择 home/web", lambda value: value == "web" or value.startswith("web HTTP"))
+        # Scroll the service controls above the system navigation area before touching them.
+        device.shell("input", "swipe", 360, 2820, 360, 1620, 450)
+        assert "head-health" not in records, "页面读取缓存时不应发送探测请求"
+        device.wait_tap("用户触发服务健康检查", lambda value: value == "检查服务")
+
+        def health_observation():
+            health = device.nexus("service", "health", "home/web", check=False)
+            if health.get("state") != "observed":
+                return None
+            if health.get("reachable") is not True:
+                raise RuntimeError(f"健康检查报告失败（{health.get('error') or '未知'}）")
+            return health
+
+        health = wait_for("CLI 读到界面触发的健康检查", health_observation, timeout=45)
+        assert records.count("head-health") == 1, records
+        assert health["connect_ms"] is not None and health["ttfb_ms"] >= 100 and health["total_ms"] >= health["ttfb_ms"], health
+
+        def times():
+            values = ui_values(device.ui())
+            return all(matches_number(values, label, health[key]) for label, key in (
+                ("服务连接耗时", "connect_ms"), ("HTTP 首字节耗时", "ttfb_ms"), ("HTTP 总耗时", "total_ms"),
+            )) and any(
+                value == "节点往返时间" and any(re.fullmatch(r"[\d,.]+ 毫秒", item) for item in values[index + 1:index + 3])
+                or re.fullmatch(r"节点往返时间\s+[\d,.]+ 毫秒", value)
+                for index, value in enumerate(values)
+            )
+
+        wait_for("界面服务耗时与结构化 CLI 一致，并有独立的节点 RTT 字段", times, timeout=65)
+        print(json.dumps({"path": status["path"], "node_rtt_ms": status["rtt_ms"],
+                          **{key: health[key] for key in ("connect_ms", "ttfb_ms", "total_ms", "observed_at")}},
+                         ensure_ascii=False), flush=True)
+        open_service(device, proof, records)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--serial", required=True, help="未安装 Nexus 的专用 AOSP 或 redroid 实例")
+    parser.add_argument("--relay-host", required=True, type=IPv4Address,
+                        help="宿主机所绑定且 Android 来宾可直接访问的同一 IPv4 地址")
+    parser.add_argument("--sdk", type=Path, default=os.environ.get("ANDROID_HOME", Path.home() / "android-sdk"))
+    parser.add_argument("--build-tools", type=Path, default=os.environ.get("ANDROID_BUILD_TOOLS"))
+    parser.add_argument("--adb", type=Path, help="ADB 可执行文件，默认优先使用 Android SDK 中的版本")
+    parser.add_argument("--apk", type=Path, default=ROOT / "target/android/nexus.apk")
+    parser.add_argument("--bin", type=Path, default=ROOT / "target/release/nexus")
+    parser.add_argument("--android-bin", type=Path, default=ROOT / "target/android/x86_64/nexus")
+    parser.add_argument("--relay-bin", type=Path, default=ROOT / "target/release/examples/local_relay")
+    args = parser.parse_args()
+    for key in ("apk", "bin", "android_bin", "relay_bin", "sdk"):
+        setattr(args, key, getattr(args, key).resolve(strict=True))
+    if args.adb is None:
+        sdk_adb = args.sdk / "platform-tools/adb"
+        args.adb = sdk_adb if sdk_adb.is_file() else shutil.which("adb")
+    if args.adb is None:
+        parser.error("找不到 adb，请用 --adb 指定位置")
+    if args.build_tools is None:
+        installed = [path for path in (args.sdk / "build-tools").glob("*")
+                     if path.is_dir() and re.fullmatch(r"\d+\.\d+\.\d+", path.name)]
+        if not installed:
+            parser.error("找不到 Android Build Tools，请用 --build-tools 指定位置")
+        args.build_tools = max(installed, key=lambda path: tuple(map(int, path.name.split("."))))
+    if args.relay_host.is_loopback or args.relay_host.is_unspecified or args.relay_host.is_multicast:
+        parser.error("--relay-host 必须是 Android 可以访问的宿主机单播地址")
+    with tempfile.TemporaryDirectory(prefix="nexus-android-management-") as directory:
+        run(args, Path(directory))
+
+
+if __name__ == "__main__":
+    main()
