@@ -127,7 +127,7 @@ class Device:
             clickable = node
             while clickable is not None and clickable.attrib.get("clickable") != "true":
                 clickable = parents.get(clickable)
-            if clickable is None:
+            if clickable is None or clickable.get("enabled", "true") != "true":
                 continue
             bounds = re.findall(r"\d+", clickable.get("bounds", ""))
             if len(bounds) == 4:
@@ -302,7 +302,11 @@ def run(args, work):
 
         def health_observation():
             health = device.nexus("service", "health", "home/web", check=False)
-            return health if health.get("state") == "observed" and health.get("reachable") is True else None
+            if health.get("state") != "observed":
+                return None
+            if health.get("reachable") is not True:
+                raise RuntimeError(f"健康检查报告失败（{health.get('error') or '未知'}）")
+            return health
 
         health = wait_for("CLI 读到界面触发的健康检查", health_observation, timeout=45)
         assert records.count("head-health") == 1, records
