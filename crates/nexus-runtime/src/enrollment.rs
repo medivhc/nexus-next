@@ -540,11 +540,11 @@ impl<T: Transport, S: System> Node<T, S> {
     async fn enrollment_status(&self) -> Result<EnrollmentReport, WireError> {
         // Keep showing the cached request during a network interruption. A transport
         // failure is never treated as a decision.
-        match self.enrollment_poll().await {
-            Ok(()) => {}
-            Err(e) if matches!(e.code, ErrorCode::Unreachable | ErrorCode::NotFound) => {}
+        let provider_unavailable = match self.enrollment_poll().await {
+            Ok(()) => false,
+            Err(e) if matches!(e.code, ErrorCode::Unreachable | ErrorCode::NotFound) => true,
             Err(e) => return Err(e),
-        }
+        };
         let joined = self.roster().is_some_and(|r| r.device(self.me()).is_some());
         let can_manage = self.enrollment_admin().is_ok();
         let request = self
@@ -572,6 +572,7 @@ impl<T: Transport, S: System> Node<T, S> {
         Ok(EnrollmentReport::Status {
             joined,
             can_manage,
+            provider_unavailable,
             request,
         })
     }

@@ -257,6 +257,18 @@ async fn private_device_enrollment_recovers_offline_delivery_without_reissuing_m
     let version = admin.roster_version();
     assert!(admin.roster().unwrap().device(applicant.me()).is_some());
     assert!(applicant.roster().is_none());
+    let Report::Status {
+        joined,
+        provider_unavailable,
+        request: Some(cached),
+        ..
+    } = applicant.ctl_enrollment(Cmd::Status).await.unwrap()
+    else {
+        panic!("provider outage discarded a pending request");
+    };
+    assert!(!joined && provider_unavailable);
+    assert_eq!(cached.id, requested.id);
+    assert_eq!(cached.state, State::Pending);
 
     // Restart both processes and the provider. Restore from authenticated durable state.
     drop(admin);
