@@ -6,7 +6,7 @@ use crate::joincode::{self, RendezvousKeys};
 use crate::{NodeId, Timestamp};
 use serde::{Deserialize, Serialize};
 
-const INVITE_PREFIX: &str = "nxe1-";
+const INVITE_PREFIX: &str = "nexus-enroll:";
 const MAX_INVITE_TEXT: usize = 4096;
 const MAX_ENVELOPE: usize = 256 * 1024;
 const CLOCK_SKEW_MS: u64 = 60_000;
