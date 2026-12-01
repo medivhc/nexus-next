@@ -56,7 +56,7 @@ def commands(case, args):
                 fixture("android_multipath", *device, "--container", args.container),
                 fixture("android_approval_e2e", *device)]
     if case == "aosp":
-        return [fixture("android_proxy_e2e", "--serial", args.serial, "--sdk", str(args.sdk), "--management-lifecycle")]
+        return [fixture("android_proxy_e2e", "--serial", args.serial, "--sdk", str(args.sdk), "--product-v1")]
     if case == "browser":
         return [["node", "tools/web-e2e/run.mjs", "--nexus", binary,
                  "--dist", "web/dist", "--chrome", str(args.chrome)]]

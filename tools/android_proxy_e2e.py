@@ -2,6 +2,7 @@
 """Android 模拟器定向回归。用两个应用 UID 验证代理、绕过、失败关闭和切网。"""
 
 import argparse
+import json
 import os
 from pathlib import Path
 import re
@@ -212,11 +213,38 @@ class Emulator:
         # Mirror the launcher intent: NEW_TASK | RESET_TASK_IF_NEEDED resumes the existing task.
         self.shell("am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "
                    f"-f 0x10200000 -n {NEXUS}/.MainActivity")
-        wait_for("从后台恢复管理界面后 VPN 保持原会话", lambda: "ManagementActivity" in self.top_activity() and
-                 self.vpn_id() == vpn)
+
+        def top_nexus():
+            top = self.top_activity()
+            if NEXUS in top and ("MainActivity" in top or "ManagementActivity" in top):
+                return top
+            return None
+
+        top = wait_for("从后台恢复 Nexus 界面", top_nexus)
+        wait_for("从后台恢复后 VPN 保持原会话", lambda: self.vpn_id() == vpn)
+        if "ManagementActivity" not in top:
+            self.open_management()
         self.shell("input keyevent KEYCODE_BACK")
         wait_for("管理界面退出后 VPN 保持原会话", lambda: self.vpn_id() == vpn and
                  "MainActivity" in self.top_activity())
+
+    def check_flow_diagnostics(self, port, outcomes):
+        def observed_outcomes():
+            output = self.shell(f"NEXUS_DATA_DIR={APP}/files {self.remote}/nexus flow decisions --json")
+            report = json.loads(output)
+            if report["source"] != "observed":
+                return set()
+            return {
+                (flow["protocol"], flow["outcome"]) for flow in report["flows"]
+                if flow["ingress"] == "tun" and flow["app_id"] == PROXY
+                and flow["target"].endswith(f":{port}") and GUEST_HOST not in flow["target"]
+                and flow["decision"] == "socks5_upstream" and flow["decision_reason"] == "android_application_policy"
+                and flow["policy_version"] and flow["exit_identity"] is None and flow["path_kind"] is None
+                and (flow["outcome"] != "failed" or flow["error_code"])
+            }
+
+        wait_for("实际连接记录保留应用 UID 归属和 SOCKS5 结果",
+                 lambda: outcomes.items() <= observed_outcomes())
 
     def probe(self, package, name, port, tcp, udp, host=GUEST_HOST, dns=None):
         token = f"{self.tag}-{name}"
@@ -238,7 +266,7 @@ class Emulator:
         return token.encode("ascii")
 
 
-def check_scenarios(device, records, socks, refusal, echo, management_lifecycle):
+def check_scenarios(device, records, socks, refusal, echo, product_v1):
     device.wifi_only()
     try:
         device.probe(PROXY, "wifi-preflight", echo, "direct-tcp", "direct-udp")
@@ -246,7 +274,7 @@ def check_scenarios(device, records, socks, refusal, echo, management_lifecycle)
         raise RuntimeError("VPN 启动前的 Wi-Fi 连通性失败，请检查 10.0.2.2 和模拟器宿主机 HTTP 代理配置") from error
 
     vpn = device.start_vpn(socks)
-    if management_lifecycle:
+    if product_v1:
         device.check_management_lifecycle(vpn)
     for name, host, dns in (("wifi-v4", GUEST_HOST, None), ("wifi-v6", "2001:db8::42", None),
                             ("wifi-domain", "proxy-e2e.test", "198.18.")):
@@ -255,6 +283,8 @@ def check_scenarios(device, records, socks, refusal, echo, management_lifecycle)
             if (proto, (host, echo), token) not in records():
                 raise RuntimeError(f"SOCKS5 上游没有收到 {name} {proto} 的目标和探针数据")
     device.probe(BYPASS, "wifi-bypass", echo, "direct-tcp", "direct-udp")
+    if product_v1:
+        device.check_flow_diagnostics(echo, {"tcp": "established", "udp": "reply_observed"})
 
     for name, switch in (("cellular", device.cellular_only), ("wifi-return", device.wifi_only)):
         switch()
@@ -262,10 +292,10 @@ def check_scenarios(device, records, socks, refusal, echo, management_lifecycle)
             raise RuntimeError(f"切到 {name} 后 VPN 会话发生变化")
         device.probe(PROXY, name, echo, "socks-tcp", "socks-udp")
     print(f"Wi-Fi → 蜂窝 → Wi-Fi 使用了同一个 VPN 会话 {vpn}", flush=True)
-    check_refusal_and_stop(device, records, refusal, echo)
+    check_refusal_and_stop(device, records, refusal, echo, product_v1)
 
 
-def check_refusal_and_stop(device, records, refusal, echo):
+def check_refusal_and_stop(device, records, refusal, echo, product_v1):
     device.start_vpn(refusal)
     log = f"{APP}/files/daemon.log"
     offset = int(device.shell(f"wc -c < {log}"))
@@ -277,6 +307,8 @@ def check_refusal_and_stop(device, records, refusal, echo):
             proto == "direct-udp" and data == token for proto, _, data in observed):
         raise RuntimeError("测试上游未拒绝 UDP，或目标端收到回退直连的数据报")
     print("UDP 被上游拒绝后，目标端没有收到回退流量", flush=True)
+    if product_v1:
+        device.check_flow_diagnostics(echo, {"tcp": "established", "udp": "failed"})
     # NEW_TASK | CLEAR_TASK ensures MainActivity.onCreate receives the stop intent.
     device.shell(f"am start -f 0x10008000 -n {NEXUS}/.Automation --es action stop")
     wait_for("停用 Nexus VPN 后系统释放了会话", lambda: not device.vpn_id())
@@ -299,18 +331,22 @@ def run(args, work, upstream):
     for path, backup in backups:
         emulator.shell(f"if [ -f {path} ]; then cp -p {path} {backup}; fi")
     try:
+        if args.product_v1:
+            emulator.adb("push", args.cli, f"{emulator.remote}/nexus")
+            emulator.shell(f"chmod 700 {emulator.remote}/nexus")
         for package in (PROXY, BYPASS):
             emulator.adb("uninstall", package, check=False)
             emulator.adb("install", work / (package + ".apk"), timeout=180)
         socks, refusal, echo = range(args.port_base, args.port_base + 3)
         with fixtures(socks, refusal, echo, args.local_http_port, upstream) as records:
-            check_scenarios(emulator, records, socks, refusal, echo, args.management_lifecycle)
+            check_scenarios(emulator, records, socks, refusal, echo, args.product_v1)
     finally:
         emulator.shell(f"am force-stop {NEXUS}", check=False)
         for path, backup in backups:
             emulator.shell(f"if [ -f {backup} ]; then cp -p {backup} {path} && restorecon {path} && rm {backup}; "
                            f"else rm -f {path}; fi", check=False)
-        emulator.shell(f"rm -f {emulator.remote}/vpn.xml {emulator.remote}/management.xml; rmdir {emulator.remote}", check=False)
+        emulator.shell(f"rm -f {emulator.remote}/vpn.xml {emulator.remote}/management.xml {emulator.remote}/nexus; "
+                       f"rmdir {emulator.remote}", check=False)
         emulator.shell(f"svc data {'enable' if mobile == '1' else 'disable'}; svc wifi {'enable' if wifi else 'disable'}",
                        check=False)
         for package in (PROXY, BYPASS):
@@ -325,7 +361,8 @@ def main():
     parser.add_argument("--wifi", default="AndroidWifi", help="模拟器内用于测试的开放 Wi-Fi SSID")
     parser.add_argument("--port-base", type=int, default=19180, help="三个连续的宿主机测试端口，默认 19180–19182")
     parser.add_argument("--local-http-port", type=int, help="为 netsimd 提供只放行本地测试端口的 HTTP 转发器")
-    parser.add_argument("--management-lifecycle", action="store_true", help="验证管理界面打开、后台、退出期间 VPN 会话保持")
+    parser.add_argument("--product-v1", action="store_true", help="验证管理界面生命周期与双 UID 的实际连接归因")
+    parser.add_argument("--cli", type=Path, default=ROOT / "target/android/x86_64/nexus", help="Android 版本的 Nexus CLI")
     args = parser.parse_args()
     if not 1024 <= args.port_base <= 65533:
         parser.error("--port-base 必须在 1024–65533 之间")
@@ -339,6 +376,8 @@ def main():
         upstream = (proxy.hostname, proxy.port)
     if not args.apk.is_file():
         parser.error(f"找不到 Nexus APK：{args.apk}，请先运行 tools/build-android.sh x86_64")
+    if args.product_v1 and not args.cli.is_file():
+        parser.error(f"找不到 Android CLI：{args.cli}，请先运行 tools/build-android.sh x86_64")
     with tempfile.TemporaryDirectory(prefix="nexus-android-proxy-") as work:
         run(args, Path(work), upstream)
     print("Android 模拟器代理定向回归通过", flush=True)

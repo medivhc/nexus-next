@@ -4267,8 +4267,8 @@ mod tests {
         fn now(&self) -> Timestamp {
             Timestamp(0)
         }
-        fn random(&self, _: &mut [u8]) {
-            unreachable!()
+        fn random(&self, bytes: &mut [u8]) {
+            bytes.fill(0x42);
         }
         fn store_get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
             Ok(if key == KEY_ROUTES {
