@@ -11,7 +11,7 @@ use nexus_wire::management::{
 };
 use nexus_wire::{CtlResponse, ErrorCode, Request, Response, WireError};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 const ACCESS_KEY: &str = "node-management-access-v1";
@@ -61,10 +61,36 @@ impl Default for ManagedPlatformSnapshot {
 
 type AppValidator = dyn Fn(&ManagedAppRule) -> Result<Activation, WireError> + Send + Sync;
 
+/// Android's actual VPN route and exclusion scope. The Nexus app's own loop
+/// prevention exclusion is included in `bypass`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AndroidCapture {
+    pub full: bool,
+    pub bypass: BTreeSet<String>,
+}
+
+impl AndroidCapture {
+    pub(crate) fn covers(&self, required: &Self) -> bool {
+        (!required.full || self.full) && self.bypass.is_subset(&required.bypass)
+    }
+}
+
+/// Observation from the VPN service after Android has established its TUN.
+#[derive(Deserialize)]
+pub struct AndroidCaptureObservation {
+    pub scope: AndroidCapture,
+    pub protected: bool,
+    pub activating: bool,
+}
+
+type CaptureObserver = dyn Fn() -> Option<AndroidCaptureObservation> + Send + Sync;
+type CaptureRebuilder = dyn Fn(&AndroidCapture) -> Result<(), WireError> + Send + Sync;
+
 #[derive(Clone)]
 pub struct ManagedPlatform {
     snapshot: Arc<dyn Fn() -> ManagedPlatformSnapshot + Send + Sync>,
     validate: Arc<AppValidator>,
+    capture: Option<(Arc<CaptureObserver>, Arc<CaptureRebuilder>)>,
 }
 
 impl ManagedPlatform {
@@ -75,7 +101,29 @@ impl ManagedPlatform {
         Self {
             snapshot: Arc::new(snapshot),
             validate: Arc::new(validate),
+            capture: None,
         }
+    }
+
+    pub fn with_android_capture(
+        mut self,
+        observe: impl Fn() -> Option<AndroidCaptureObservation> + Send + Sync + 'static,
+        rebuild: impl Fn(&AndroidCapture) -> Result<(), WireError> + Send + Sync + 'static,
+    ) -> Self {
+        self.capture = Some((Arc::new(observe), Arc::new(rebuild)));
+        self
+    }
+
+    pub(crate) fn observe_capture(&self) -> Option<AndroidCaptureObservation> {
+        let (observe, _) = self.capture.as_ref()?;
+        observe()
+    }
+
+    pub(crate) fn rebuild_capture(&self, desired: &AndroidCapture) -> Result<(), WireError> {
+        let (_, rebuild) = self.capture.as_ref().ok_or_else(|| {
+            err(ErrorCode::UnsupportedVersion, "此平台不支持安全重建接管范围")
+        })?;
+        rebuild(desired)
     }
 }
 
@@ -224,7 +272,7 @@ impl<T: Transport, S: System> Node<T, S> {
             .ok_or_else(|| err(ErrorCode::Denied, "本机未向该设备授予管理权限"))
     }
 
-    fn require_management_scope(
+    pub(crate) fn require_management_scope(
         &self,
         peer: NodeId,
         scope: ManagementScope,

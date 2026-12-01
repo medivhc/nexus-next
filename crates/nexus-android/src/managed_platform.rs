@@ -3,7 +3,9 @@
 use jni::objects::{GlobalRef, JObject, JObjectArray, JString, JValue};
 use jni::{JNIEnv, JavaVM};
 use nexus_core_proto::Timestamp;
-use nexus_runtime::node_management::{ManagedPlatform, ManagedPlatformSnapshot};
+use nexus_runtime::node_management::{
+    AndroidCapture, AndroidCaptureObservation, ManagedPlatform, ManagedPlatformSnapshot,
+};
 use nexus_wire::management::{
     Activation, AppAction, AppSelector, AppSelectorKind, ApplicationCapability, ManagedAppRule,
     NetworkLink, Platform, Readiness,
@@ -16,6 +18,8 @@ use std::sync::Arc;
 struct Snapshot {
     vpn_active: bool,
     full_capture: bool,
+    #[serde(default)]
+    protected_rebuild: bool,
     api_level: u32,
     network_observed_at: Option<u64>,
     links: Vec<NetworkLink>,
@@ -32,13 +36,13 @@ impl Snapshot {
             (Readiness::PrerequisiteMissing, vec![AppSelectorKind::AndroidPackage])
         };
         let full_capture = self.vpn_active && self.full_capture;
-        let activation = if readiness == Readiness::Unsupported {
-            Vec::new()
-        } else if full_capture {
-            vec![Activation::HotUpdate, Activation::VpnRebuild]
-        } else {
-            vec![Activation::VpnRebuild]
-        };
+        let mut activation = Vec::new();
+        if full_capture && readiness != Readiness::Unsupported {
+            activation.push(Activation::HotUpdate);
+        }
+        if self.vpn_active && self.protected_rebuild && readiness != Readiness::Unsupported {
+            activation.push(Activation::VpnRebuild);
+        }
         ManagedPlatformSnapshot {
             platform: Platform::Android,
             vpn_active: Some(self.vpn_active),
@@ -64,7 +68,7 @@ impl Snapshot {
     }
 }
 
-struct AndroidService {
+pub(super) struct AndroidService {
     vm: JavaVM,
     service: GlobalRef,
 }
@@ -97,6 +101,53 @@ impl AndroidService {
                 || ManagedPlatformSnapshot { platform: Platform::Android, ..Default::default() },
                 Snapshot::into_platform,
             )
+    }
+
+    fn observe_capture(&self) -> Option<AndroidCaptureObservation> {
+        let raw: String = self.with_service(|env, service| {
+            let raw = env.call_method(service, "managedCaptureObservation", "()Ljava/lang/String;", &[])?.l()?;
+            let raw = JString::from(raw);
+            let value: String = env.get_string(&raw)?.into();
+            Ok(value)
+        })?;
+        serde_json::from_str(&raw).ok()
+    }
+
+    fn rebuild_capture(&self, desired: &AndroidCapture) -> Result<(), WireError> {
+        let result: Option<String> = self.with_service(|env, service| {
+            let exclusions = env.new_object_array(desired.bypass.len() as i32, "java/lang/String", JObject::null())?;
+            for (index, package) in desired.bypass.iter().enumerate() {
+                let name = env.auto_local(env.new_string(package)?);
+                env.set_object_array_element(&exclusions, index as i32, &name)?;
+            }
+            let result = env.call_method(
+                service,
+                "prepareManagedCapture",
+                "(Z[Ljava/lang/String;)Ljava/lang/String;",
+                &[JValue::Bool(u8::from(desired.full)), JValue::Object(exclusions.as_ref())],
+            )?.l()?;
+            let result = JString::from(result);
+            let message: String = env.get_string(&result)?.into();
+            Ok(message)
+        });
+        match result {
+            Some(message) if message.is_empty() => Ok(()),
+            Some(message) => Err(WireError::new(ErrorCode::InvalidState, message)),
+            None => Err(WireError::new(ErrorCode::InvalidState, "Android 无法准备新的 VPN 接管范围")),
+        }
+    }
+
+    pub(super) fn capture_start_failed(&self, generation: i64, error: &str) {
+        let _: Option<()> = self.with_service(|env, service| {
+            let message = env.new_string(error)?;
+            env.call_method(
+                service,
+                "managedCaptureStartFailed",
+                "(JLjava/lang/String;)V",
+                &[JValue::Long(generation), JValue::Object(message.as_ref())],
+            )?;
+            Ok(())
+        });
     }
 
     fn validate(&self, rule: &ManagedAppRule) -> Result<Activation, WireError> {
@@ -134,13 +185,21 @@ impl AndroidService {
     }
 }
 
-pub(super) fn platform(env: &mut JNIEnv<'_>, service: &JObject<'_>) -> jni::errors::Result<ManagedPlatform> {
-    let observer = Arc::new(AndroidService {
+pub(super) fn platform(
+    env: &mut JNIEnv<'_>,
+    service: &JObject<'_>,
+) -> jni::errors::Result<(ManagedPlatform, Arc<AndroidService>)> {
+    let service = Arc::new(AndroidService {
         vm: env.get_java_vm()?,
         service: env.new_global_ref(service)?,
     });
-    let validator = observer.clone();
-    Ok(ManagedPlatform::new(move || observer.snapshot(), move |rule| validator.validate(rule)))
+    let observer = service.clone();
+    let validator = service.clone();
+    let capture = service.clone();
+    let rebuild = service.clone();
+    let platform = ManagedPlatform::new(move || observer.snapshot(), move |rule| validator.validate(rule))
+        .with_android_capture(move || capture.observe_capture(), move |desired| rebuild.rebuild_capture(desired));
+    Ok((platform, service))
 }
 
 #[cfg(test)]
@@ -179,6 +238,7 @@ mod tests {
             let snapshot = Snapshot {
                 vpn_active: true,
                 full_capture,
+                protected_rebuild: false,
                 api_level,
                 network_observed_at: None,
                 links: Vec::new(),

@@ -43,7 +43,7 @@ mod management_publications;
 pub mod node_management;
 mod flow_diagnostics;
 mod managed_policy;
-pub use managed_policy::managed_android_capture;
+pub use managed_policy::{managed_android_capture, managed_android_capture_plan, AndroidCapturePlan};
 use flow_diagnostics::{FlowObservations, FlowTrace, SelectedPath};
 use nexus_wire::flow::{FlowOutcome, FlowProtocol};
 mod proxy_udp;
@@ -1703,6 +1703,10 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::ManagedNode { node, request } => self.ctl_managed_node(&node, request).await,
             CtlRequest::ManagedGrantSet { node, scopes } => self.ctl_managed_grant_set(&node, scopes),
             CtlRequest::ManagedGrantList => Ok(self.ctl_managed_grants()),
+            CtlRequest::ManagedPolicyPending => self.managed_policy_pending().map(CtlResponse::ManagedPolicyPending),
+            CtlRequest::ManagedPolicyConfirm { publisher, operation_id, approve } => self
+                .managed_policy_confirm(publisher, operation_id, approve)
+                .map(|operation| CtlResponse::Managed(nexus_wire::management::ManagedResponse::Operation(operation))),
             CtlRequest::ManagedApply { node, preview, operation_id, candidate, queue } => {
                 self.ctl_managed_apply(&node, preview, operation_id, candidate, queue).await
             }
@@ -1767,6 +1771,8 @@ impl<T: Transport, S: System> Node<T, S> {
                 | CtlRequest::ManagedGrantSet { .. }
                 | CtlRequest::ManagedGrantList
                 | CtlRequest::ManagedApply { .. }
+                | CtlRequest::ManagedPolicyPending
+                | CtlRequest::ManagedPolicyConfirm { .. }
                 | CtlRequest::DiscoveryStatus
                 | CtlRequest::DiscoveryMigrate { .. }
         );

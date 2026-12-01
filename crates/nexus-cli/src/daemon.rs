@@ -135,6 +135,8 @@ async fn run_inner(
     };
     if let Some(platform) = platform {
         node.set_managed_platform(platform);
+        node.reconcile_managed_capture_startup()
+            .map_err(|error| io::Error::other(error.message))?;
     }
 
     // 虚拟网卡先于控制套接字：控制套接字出现时完整节点已经可用。

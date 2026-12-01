@@ -30,6 +30,13 @@ struct DaemonStop {
 
 static STOP: Mutex<Option<DaemonStop>> = Mutex::new(None);
 
+struct StartAdapters {
+    router: Option<AppRouter>,
+    traffic: Option<TrafficObserver>,
+    platform: ManagedPlatform,
+    activation: Option<(i64, Arc<managed_platform::AndroidService>)>,
+}
+
 /// 启动常驻程序。返回 0 表示已经启动；之后的错误写到数据目录里的 daemon.log。
 /// `rendezvous` 和 `nexus daemon --rendezvous` 一样：空串或 `default` 跟随 `discovery`，`disabled` 不用，其余是地址
 /// （自建网络里用锚点的 `https://<锚点>/pkarr`）。
@@ -40,7 +47,7 @@ fn start(
     relay: String,
     discovery: bool,
     rendezvous: String,
-    (app_router, on_traffic, platform): (Option<AppRouter>, Option<TrafficObserver>, ManagedPlatform),
+    adapters: StartAdapters,
 ) -> Result<(), String> {
     let mut stop = STOP.lock().map_err(|_| "状态损坏".to_string())?;
     if stop.is_some() {
@@ -54,6 +61,7 @@ fn start(
     if let Err(e) = std::thread::Builder::new()
         .name("nexus".into())
         .spawn(move || {
+            let StartAdapters { router, traffic, platform, activation } = adapters;
             let log = data_dir.join("daemon.log");
             // ipstack closes active TCP flows with block_in_place.
             let result = tokio::runtime::Builder::new_multi_thread()
@@ -84,8 +92,8 @@ fn start(
                                 device,
                                 label: "android-vpn".into(),
                                 pool,
-                                app_router,
-                                on_traffic,
+                                app_router: router,
+                                on_traffic: traffic,
                             }),
                             exit_to_own_addresses: false,
                         };
@@ -96,13 +104,16 @@ fn start(
                         .map_err(|e| e.to_string())
                     })
                 });
-            let line = match result {
+            let line = match &result {
                 Ok(()) => "nexus: 已停止\n".to_string(),
                 Err(e) => format!("nexus: {e}\n"),
             };
             let _ = std::fs::OpenOptions::new().create(true).append(true).open(&log).and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
             if let Ok(mut s) = STOP.lock() {
                 *s = None;
+            }
+            if let (Err(error), Some((generation, service))) = (result, activation) {
+                service.capture_start_failed(generation, &error);
             }
         })
     {
@@ -265,6 +276,7 @@ pub extern "system" fn Java_link_bewith_nexus_NexusVpnService_nativeStart(
     rendezvous: JString,
     full_capture: jboolean,
     adaptive_cellular: jboolean,
+    activation_generation: jlong,
 ) -> jint {
     #[cfg(target_os = "android")]
     {
@@ -295,7 +307,13 @@ pub extern "system" fn Java_link_bewith_nexus_NexusVpnService_nativeStart(
         let traffic = (adaptive_cellular != 0)
             .then(|| traffic_observer(&mut env, &_this))
             .transpose()?;
-        Ok((router, traffic, managed_platform::platform(&mut env, &_this)?))
+        let (platform, service) = managed_platform::platform(&mut env, &_this)?;
+        Ok(StartAdapters {
+            router,
+            traffic,
+            platform,
+            activation: (activation_generation > 0).then_some((activation_generation, service)),
+        })
     })();
     let observers = match observers {
         Ok(observers) => observers,
@@ -333,6 +351,30 @@ pub extern "system" fn Java_link_bewith_nexus_NexusVpnService_nativeStopping(
 ) -> jboolean {
     STOP.lock()
         .is_ok_and(|s| s.as_ref().is_some_and(|daemon| daemon.signal.is_none())) as jboolean
+}
+
+/// Read the persisted capture plan before the Android VPN forwards traffic.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_link_bewith_nexus_NexusVpnService_nativeManagedCapturePlan(
+    mut env: JNIEnv,
+    _class: JClass,
+    data_dir: JString,
+    allow_activation: jboolean,
+) -> jstring {
+    let data_dir = string(&mut env, &data_dir);
+    let plan = nexus_sys_real::RealSystem::new(std::path::Path::new(&data_dir))
+        .and_then(|system| nexus_runtime::managed_android_capture_plan(&system, allow_activation != 0))
+        .and_then(|plan| serde_json::to_string(&plan).map_err(std::io::Error::other));
+    match plan {
+        Ok(plan) => match env.new_string(plan) {
+            Ok(plan) => plan.into_raw(),
+            Err(_) => std::ptr::null_mut(),
+        },
+        Err(e) => {
+            let _ = env.throw_new("java/lang/IllegalStateException", format!("无法读取 VPN 接管计划：{e}"));
+            std::ptr::null_mut()
+        }
+    }
 }
 
 /// Read the currently committed managed policy before establishing a new Android TUN.
