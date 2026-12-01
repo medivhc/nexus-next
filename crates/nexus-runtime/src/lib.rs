@@ -712,13 +712,19 @@ pub struct Node<T, S: System> {
 impl<T: Transport, S: System> Node<T, S> {
     pub fn new(transport: T, system: S, name: &str) -> io::Result<Self> {
         let enrollment = enrollment::EnrollmentLocal::load(&system)?;
+        let root = load(&system, KEY_ROOT_PUB)?;
         let trust = Trust {
-            root: load(&system, KEY_ROOT_PUB)?,
-            roster: match system.store_get(KEY_ROSTER)? {
+            root,
+            // An interrupted first enrollment can leave a verified roster staged
+            // on disk before its root is pinned. Only resume it via enrollment.
+            roster: match root {
                 None => None,
-                Some(bytes) => Some(SignedRoster::decode_stored(&bytes).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, format!("{KEY_ROSTER} 文件损坏"))
-                })?),
+                Some(_) => match system.store_get(KEY_ROSTER)? {
+                    None => None,
+                    Some(bytes) => Some(SignedRoster::decode_stored(&bytes).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, format!("{KEY_ROSTER} 文件损坏"))
+                    })?),
+                },
             },
             root_key: load(&system, KEY_ROOT_KEY)?,
             addrs: load::<_, Vec<(NodeId, String)>>(&system, KEY_ADDRS)?.unwrap_or_default().into_iter().collect(),

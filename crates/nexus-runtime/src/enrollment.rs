@@ -143,19 +143,41 @@ fn provider_url(value: &str) -> Result<String, WireError> {
         .next()
         .filter(|s| !s.is_empty() && !s.contains(['@', '%']))
         .ok_or_else(denied)?;
+    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let (host, suffix) = bracketed.split_once(']').ok_or_else(denied)?;
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(denied());
+        }
+        let port = if suffix.is_empty() {
+            None
+        } else {
+            Some(suffix.strip_prefix(':').ok_or_else(denied)?)
+        };
+        (host, port)
+    } else {
+        let (host, port) = authority
+            .split_once(':')
+            .map_or((authority, None), |(host, port)| (host, Some(port)));
+        if host.is_empty()
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        {
+            return Err(denied());
+        }
+        (host, port)
+    };
+    if port.is_some_and(|port| port.parse::<u16>().ok().is_none_or(|p| p == 0)) {
+        return Err(denied());
+    }
     match scheme {
         "https" => Ok(value.into()),
-        "http" => {
-            let host = if authority.starts_with('[') {
-                authority.split_once(']').map(|(host, _)| host)
-            } else {
-                authority.split(':').next()
-            };
-            if matches!(host, Some("127.0.0.1" | "localhost" | "[::1")) {
-                Ok(value.into())
-            } else {
-                Err(denied())
-            }
+        "http"
+            if host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback()) =>
+        {
+            Ok(value.into())
         }
         _ => Err(denied()),
     }
@@ -219,10 +241,9 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     fn enrollment_admin(&self) -> Result<SecretKey, WireError> {
-        let key = self.admin_key()?;
-        let roster = self
-            .roster()
-            .ok_or_else(|| err(ErrorCode::InvalidState, "本机没有名册"))?;
+        let denied = || err(ErrorCode::Denied, "当前名册未授权本机管理设备加入");
+        let key = self.admin_key().map_err(|_| denied())?;
+        let roster = self.roster().ok_or_else(denied)?;
         if roster.root != key.public()
             || !roster
                 .device(self.me())
@@ -632,11 +653,12 @@ impl<T: Transport, S: System> Node<T, S> {
                     // particular, do not reinstall enrollment after revocation.
                     return Err(err(ErrorCode::Denied, "本机已有名册，不能应用历史加入批准"));
                 }
-                // Save hints first. A crash after pinning the root can resume from
-                // the authenticated outcome persisted above.
+                // The authenticated outcome is already durable. Save the signed
+                // roster first and pin its root last, so a partial write cannot
+                // leave this device with a network root but without its roster.
                 self.learn_hints(&grant.addrs).map_err(internal)?;
-                save(&self.system, KEY_ROOT_PUB, &root).map_err(internal)?;
                 save(&self.system, KEY_ROSTER, &grant.roster).map_err(internal)?;
+                save(&self.system, KEY_ROOT_PUB, &root).map_err(internal)?;
                 {
                     let mut trust = self.trust.borrow_mut();
                     trust.root = Some(root);
