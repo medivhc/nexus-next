@@ -72,4 +72,5 @@ python3 tools/android_management_e2e.py --serial "$TEST_DEVICE" \
 | redroid 服务流程 | `7358f46` Android 核心与 `ce8cb19` React 界面在独立 Android 14 容器内运行。Android 点选 `home`、核对与 CLI 一致的直连类型、按需检查 `home/web`，再由系统查看器经 VPN 取得并显示服务正文。连接耗时 1 ms，HTTP 首字节及总耗时均为 152 ms。 | `PASS(redroid)`，`tools/android_management_e2e.py` |
 | redroid 双链路 | `7358f46` Android 核心和最新 React RTT 修正运行在独立 Android 14 容器。两条 veth 都显示直连。丢弃活跃链路后已有会话继续，观察到最长停顿 0.039 秒。 | `PASS(redroid)`，`tools/android_multipath.py` |
 | Linux / macOS 独立 runner | `7358f46` 通过已有跨网络加入、远程连接和线路回归。 | [异网运行](https://github.com/medivhc/nexus-next/actions/runs/46541440562) |
+| 完整 CI | `7d72380` 的必需门禁和完整回归通过，涵盖 Clippy、Rust 单测、仿真与真实网络、多路径、用户手册和新旧版本互通。此提交后的改动集中在验收脚本、runner 配置和证据文档。 | [Full CI](https://github.com/medivhc/nexus-next/actions/runs/46543471843) |
 | 公网 VPS | 本期可选补充。 | `NOT_RUN` |
