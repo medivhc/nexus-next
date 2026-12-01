@@ -4,10 +4,14 @@
 
 import argparse
 from contextlib import ExitStack
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import ssl
 import subprocess
+import sys
 import tempfile
 import time
 from urllib.parse import urlsplit
@@ -32,10 +36,51 @@ def stop(process):
             process.wait(timeout=5)
 
 
-def provider(stack, binary, work, label):
-    path = work / f"{label}.log"
+class Network:
+    def __init__(self, stack, work, isolated):
+        self.owner = []
+        self.applicant = []
+        self.certificate = None
+        if not isolated:
+            return
+        suffix = f"{os.getpid():x}"
+        owner, applicant = f"nxen-{suffix}-a", f"nxen-{suffix}-b"
+        left, right = f"nxe{suffix}a", f"nxe{suffix}b"
+        for namespace in (owner, applicant):
+            subprocess.run(["ip", "netns", "add", namespace], check=True)
+            stack.callback(subprocess.run, ["ip", "netns", "del", namespace], check=False)
+            subprocess.run(["ip", "-n", namespace, "link", "set", "lo", "up"], check=True)
+        self.owner = ["ip", "netns", "exec", owner]
+        self.applicant = ["ip", "netns", "exec", applicant]
+        subprocess.run(["ip", "link", "add", left, "type", "veth", "peer", "name", right], check=True)
+        stack.callback(subprocess.run, ["ip", "link", "del", left], stderr=subprocess.DEVNULL, check=False)
+        self.address = "10.193.41.1"
+        for link, address, namespace in ((left, self.address, owner), (right, "10.193.41.2", applicant)):
+            subprocess.run(["ip", "link", "set", link, "netns", namespace], check=True)
+            subprocess.run(["ip", "-n", namespace, "addr", "add", f"{address}/30", "dev", link], check=True)
+            subprocess.run(["ip", "-n", namespace, "link", "set", link, "up"], check=True)
+
+        self.certificate = work / "discovery-cert.pem"
+        self.key = work / "discovery-key.pem"
+        self.ca = work / "discovery-ca.pem"
+        ca_key = work / "ca-key.pem"
+        csr = work / "discovery.csr"
+        attrs = work / "discovery.ext"
+        attrs.write_text(f"subjectAltName=IP:{self.address}\nextendedKeyUsage=serverAuth\n")
+        for command in (
+            ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=Nexus Test CA",
+             "-keyout", ca_key, "-out", self.ca, "-addext", "basicConstraints=critical,CA:TRUE"],
+            ["req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=nexus-enrollment-fixture",
+             "-keyout", self.key, "-out", csr],
+            ["x509", "-req", "-in", csr, "-CA", self.ca, "-CAkey", ca_key, "-CAcreateserial", "-days", "1",
+             "-extfile", attrs, "-out", self.certificate],
+        ):
+            subprocess.run(["openssl", *command], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+
+
+def start_http(stack, command, path, scheme, host):
     with path.open("w") as log:
-        process = subprocess.Popen([binary, "--listen", "127.0.0.1:0"], stdout=log, stderr=subprocess.DEVNULL)
+        process = subprocess.Popen(command, stdout=log, stderr=subprocess.DEVNULL)
     stack.callback(stop, process)
 
     def endpoint():
@@ -44,30 +89,86 @@ def provider(stack, binary, work, label):
         value = path.read_text().strip()
         if value:
             address = urlsplit(value)
-            if address.scheme == "http" and address.hostname == "127.0.0.1" and address.port:
+            if address.scheme == scheme and address.hostname == host and address.port:
                 return value
         return None
 
     return process, wait_for("发现服务开始监听", endpoint)
 
 
+def provider(stack, binary, work, label, network):
+    relay, upstream = start_http(stack, [*network.owner, binary, "--listen", "127.0.0.1:0"],
+                                 work / f"{label}.log", "http", "127.0.0.1")
+    if network.certificate is None:
+        return relay, upstream
+    _, endpoint = start_http(stack, [
+        *network.owner, sys.executable, Path(__file__).resolve(), "--tls-proxy",
+        network.address, str(urlsplit(upstream).port), network.certificate, network.key,
+    ], work / f"{label}-tls.log", "https", network.address)
+    return relay, endpoint
+
+
+def serve_tls_proxy(host, upstream, cert, key):
+    """Fixture-only TLS frontend. Credentials and bodies are passed without logging."""
+    class Proxy(BaseHTTPRequestHandler):
+        def do_POST(self):
+            if self.path != "/v1/enrollment":
+                self.send_error(404)
+                return
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 1 <= size <= 262144:
+                self.send_error(413)
+                return
+            backend = HTTPConnection("127.0.0.1", int(upstream), timeout=5)
+            try:
+                backend.request("POST", self.path, self.rfile.read(size), {"Content-Type": "application/json"})
+                reply = backend.getresponse()
+                body = reply.read(1 << 20)
+            except OSError:
+                self.send_error(503)
+                return
+            finally:
+                backend.close()
+            self.send_response(reply.status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, _format, *_args):
+            pass
+
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+    with ThreadingHTTPServer((host, 0), Proxy) as server:
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        print(f"https://{host}:{server.server_port}", flush=True)
+        server.serve_forever()
+
+
 class Node:
-    def __init__(self, stack, binary, work, name, official=None):
+    def __init__(self, stack, binary, work, name, network, official=None, owner=False):
         self.stack = stack
         self.directory = work / name
         self.directory.mkdir()
-        self.command = [binary, "--data-dir", self.directory]
+        self.namespace = network.owner if owner else network.applicant
+        self.command = [*self.namespace, binary, "--data-dir", self.directory]
         self.environment = os.environ.copy()
         for variable in ("NEXUS_AGENT", "NEXUS_AGENT_SOCKET", "NEXUS_OFFICIAL_DISCOVERY_URL"):
             self.environment.pop(variable, None)
         self.environment["NEXUS_AGENT_SOCKET"] = str(self.directory / "agent.sock")
         if official is not None:
             self.environment["NEXUS_OFFICIAL_DISCOVERY_URL"] = official
+        if network.certificate is not None:
+            self.environment["SSL_CERT_FILE"] = str(network.ca)
+            for variable in ("NO_PROXY", "no_proxy"):
+                self.environment[variable] = ",".join(filter(None, (self.environment.get(variable), network.address)))
         self.name = name
         self.start()
 
     def start(self):
-        self.process = subprocess.Popen([*self.command, "daemon", "--name", self.name, "--local-only"],
+        network_args = ["--relay", "disabled", "--no-discovery"] if self.namespace else ["--local-only"]
+        self.process = subprocess.Popen([*self.command, "daemon", "--name", self.name, *network_args],
                                         env=self.environment, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.stack.callback(stop, self.process)
         wait_for(f"{self.name} daemon", lambda: self.possible("status"))
@@ -111,11 +212,12 @@ def verify_request(admin, applicant, mode, *invite_options):
     return offered["id"]
 
 
-def run_mode(binary, discovery, work, mode, record):
+def run_mode(binary, discovery, work, mode, isolated, record):
     with ExitStack() as stack:
-        relay, endpoint = provider(stack, discovery, work, mode)
-        admin = Node(stack, binary, work, "owner", endpoint if mode == "official" else None)
-        guest = Node(stack, binary, work, "phone")
+        network = Network(stack, work, isolated)
+        relay, endpoint = provider(stack, discovery, work, mode, network)
+        admin = Node(stack, binary, work, "owner", network, endpoint if mode == "official" else None, owner=True)
+        guest = Node(stack, binary, work, "phone", network)
         admin.run("init", "--name", "owner")
         if mode == "custom":
             admin.run("enroll", "configure", endpoint)
@@ -137,10 +239,10 @@ def run_mode(binary, discovery, work, mode, record):
             raise RuntimeError("发现服务停机后，新邀请被误报为成功")
         record("发现服务停机后，原设备仍持有名册并能重连")
 
-        _, replacement = provider(stack, discovery, work, "replacement")
+        _, replacement = provider(stack, discovery, work, "replacement", network)
         previous = admin.run("status")["node_id"]
         admin.run("enroll", "configure", replacement)
-        denied = Node(stack, binary, work, "denied")
+        denied = Node(stack, binary, work, "denied", network)
         request_id = verify_request(admin, denied, mode)
         admin.run("enroll", "reject", request_id)
 
@@ -153,7 +255,7 @@ def run_mode(binary, discovery, work, mode, record):
             raise RuntimeError("更换发现入口意外影响了既有身份或连接")
         record("切换入口保留网络身份和成员，拒绝通过同一协议送达")
 
-        expired = Node(stack, binary, work, "expired")
+        expired = Node(stack, binary, work, "expired", network)
         request_id = verify_request(admin, expired, mode, "--ttl", "10s")
 
         def expired_pending():
@@ -175,9 +277,16 @@ def main():
     parser.add_argument("--nexus", type=Path, default=Path("target/debug/nexus"))
     parser.add_argument("--discovery", type=Path, default=Path("target/debug/nexus-discovery"))
     parser.add_argument("--report", type=Path, default=Path("target/device-enrollment-e2e.json"))
+    parser.add_argument("--netns", action="store_true", help="让两个设备分别在 Linux 网络命名空间运行")
+    parser.add_argument("--tls-proxy", nargs=4, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.tls_proxy:
+        serve_tls_proxy(*args.tls_proxy)
+        return
+    if args.netns and (sys.platform != "linux" or os.geteuid() != 0):
+        parser.error("--netns 需要 Linux 和 root 权限")
     binary, discovery = args.nexus.resolve(strict=True), args.discovery.resolve(strict=True)
-    evidence = {"environment": "local real processes", "modes": {}}
+    evidence = {"environment": "Linux netns with TLS" if args.netns else "local real processes", "modes": {}}
     failures = []
     try:
         for mode in ("official", "custom"):
@@ -190,7 +299,7 @@ def main():
                     print(f"{mode}: {description}", flush=True)
 
                 try:
-                    run_mode(binary, discovery, Path(work), mode, record)
+                    run_mode(binary, discovery, Path(work), mode, args.netns, record)
                 except RuntimeError as error:
                     failures.append(f"{mode}: {error}")
                     print(failures[-1], flush=True)

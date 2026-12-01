@@ -1,0 +1,44 @@
+name: Device enrollment acceptance
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/enrollment.yml
+      - crates/nexus-cli/src/enrollment.rs
+      - crates/nexus-runtime/src/enrollment.rs
+      - crates/nexus-core-proto/src/enrollment.rs
+      - crates/nexus-wire/src/enrollment.rs
+      - crates/nexus-fabric*/**/*enrollment*
+      - crates/nexus-fabric-iroh/src/bin/nexus-discovery.rs
+      - tools/device_enrollment_e2e.py
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: device-enrollment-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  enrollment:
+    name: Official-compatible and self-hosted enrollment on Linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build real CLI and discovery service
+        run: cargo build --locked --release -p nexus-cli -p nexus-fabric-iroh --bin nexus --bin nexus-discovery
+      - name: Exercise both configurations in separate network namespaces
+        run: |
+          sudo -n python3 tools/device_enrollment_e2e.py --netns \
+            --nexus target/release/nexus --discovery target/release/nexus-discovery \
+            --report target/device-enrollment-netns.json
+      - name: Save sanitized enrollment evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: device-enrollment-netns
+          path: target/device-enrollment-netns.json
