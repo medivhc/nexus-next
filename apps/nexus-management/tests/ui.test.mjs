@@ -45,7 +45,7 @@ test("browses a device, reads only its observed flow, and probes on explicit req
         ],
       },
       paths: {
-        paths: [{ kind: "relay", local: "relay", remote: "anchor", rttMs: 25, txBytes: 1024, rxBytes: 2048, metered: false, observedAt: null }],
+        paths: [{ kind: "relay", local: "relay", remote: "anchor", rttMs: 39, txBytes: 1024, rxBytes: 2048, metered: false, observedAt: null }],
       },
       services: { services: [{ name: "web", protocol: "http" }] },
       health: {
@@ -100,6 +100,7 @@ test("browses a device, reads only its observed flow, and probes on explicit req
     const health = page.getByRole("region", { name: "服务诊断" });
     await health.waitFor();
     assert.match(await health.innerText(), /节点往返时间\s+25 毫秒/);
+    assert.match(await page.locator("main").innerText(), /路径往返时间估计\s+39 毫秒/);
     assert.match(await health.innerText(), /HTTP 首字节耗时\s+未测/);
     assert.equal(await page.evaluate(() => testRequests.filter((entry) => entry.request.probe).length), 0);
     await page.getByRole("button", { name: "检查服务" }).click();

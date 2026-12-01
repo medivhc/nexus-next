@@ -120,7 +120,6 @@ function DeviceDetail({ device, refresh }: { device: Device; refresh: number }) 
   const services = useRequest(() => query("services", { device: device.id }), [device.id, refresh]);
   const [selectedPath, setSelectedPath] = useState(0);
   const [selectedService, setSelectedService] = useState<string>();
-  const path = paths.value?.paths[selectedPath];
   return (
     <div className="detail-layout">
       <section className="panel">
@@ -172,7 +171,7 @@ function DeviceDetail({ device, refresh }: { device: Device; refresh: number }) 
                       </li>
                     ))}
                   </ul>
-                  <ServiceDetail key={service.name} device={device} service={service} path={path} />
+                  <ServiceDetail key={service.name} device={device} service={service} />
                 </>
               : <p className="muted">这台设备没有向当前身份发布可用服务。</p>;
           }}
@@ -187,7 +186,7 @@ function PathDetail({ path }: { path: Path }) {
     <dl className="facts">
       <dt>本地接口地址</dt><dd>{path.local}</dd>
       <dt>对端地址或中继</dt><dd>{path.remote}</dd>
-      <dt>路径往返时间</dt><dd>{milliseconds(path.rttMs)}</dd>
+      <dt>路径往返时间估计</dt><dd>{milliseconds(path.rttMs)}</dd>
       <dt>发送与接收</dt><dd>{formatBytes(path.txBytes)} / {formatBytes(path.rxBytes)}</dd>
       <dt>计费网络</dt><dd>{path.metered ? "是" : "否"}</dd>
       <dt>选择原因</dt><dd>当前传输接口未提供选路原因</dd>
@@ -196,7 +195,7 @@ function PathDetail({ path }: { path: Path }) {
   );
 }
 
-function ServiceDetail({ device, service, path }: { device: Device; service: Service; path?: Path }) {
+function ServiceDetail({ device, service }: { device: Device; service: Service }) {
   const [probe, setProbe] = useState(0);
   const health = useRequest(
     () => query("service_health", { device: device.id, service: service.name, probe: probe > 0 }),
@@ -236,10 +235,10 @@ function ServiceDetail({ device, service, path }: { device: Device; service: Ser
         service: service.name,
         protocol: service.protocol,
         path: {
-          kind: path?.kind ?? device.kind,
+          kind: device.kind,
           source: "本机 daemon",
-          observedAt: path?.observedAt ?? device.observedAt,
-          rttMs: path?.rttMs ?? device.rttMs,
+          observedAt: device.observedAt,
+          rttMs: device.rttMs,
         },
         health: result && {
           probeType: result.probe_type,
