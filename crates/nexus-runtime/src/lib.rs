@@ -37,6 +37,7 @@ mod datagrams;
 mod drive;
 mod adaptive;
 mod exit_policy;
+mod enrollment;
 mod flow_diagnostics;
 use flow_diagnostics::{FlowObservations, FlowTrace, SelectedPath};
 use nexus_wire::flow::{FlowOutcome, FlowProtocol};
@@ -659,6 +660,7 @@ pub struct Node<T, S: System> {
     started_at: Timestamp,
     trust: RefCell<Trust>,
     pending_join: RefCell<Option<PendingJoin>>,
+    enrollment: enrollment::EnrollmentLocal,
     /// 需要在后台把名册推过去的节点。
     push_tx: mpsc::UnboundedSender<NodeId>,
     push_rx: RefCell<Option<mpsc::UnboundedReceiver<NodeId>>>,
@@ -709,6 +711,7 @@ pub struct Node<T, S: System> {
 
 impl<T: Transport, S: System> Node<T, S> {
     pub fn new(transport: T, system: S, name: &str) -> io::Result<Self> {
+        let enrollment = enrollment::EnrollmentLocal::load(&system)?;
         let trust = Trust {
             root: load(&system, KEY_ROOT_PUB)?,
             roster: match system.store_get(KEY_ROSTER)? {
@@ -779,6 +782,7 @@ impl<T: Transport, S: System> Node<T, S> {
             configured_name: name.to_string(),
             trust: RefCell::new(trust),
             pending_join: RefCell::new(None),
+            enrollment,
             push_tx,
             push_rx: RefCell::new(Some(push_rx)),
         })
@@ -912,6 +916,7 @@ impl<T: Transport, S: System> Node<T, S> {
         self.adopt_sessions().await;
         let mut tasks: FuturesUnordered<Task<'_>> = FuturesUnordered::new();
         tasks.push(Box::pin(self.follow_anchor()));
+        tasks.push(Box::pin(self.follow_enrollment()));
         // 启动时把名册和本机现在的地址推给其他设备：重启后地址变了，它们才连得回来（M7.2）。
         tasks.push(Box::pin(async {
             if self.roster().is_some() {
@@ -1288,6 +1293,9 @@ impl<T: Transport, S: System> Node<T, S> {
             if self.trust.borrow().root.is_some() {
                 return Err(err(ErrorCode::InvalidState, "本机已经属于一个网络"));
             }
+            if self.enrollment.has_pending_application(self.system.now()) {
+                return Err(err(ErrorCode::Denied, "本机在等待已绑定网络的私密入网审批"));
+            }
             let pending = self.pending_join.borrow();
             let pending = pending.as_ref().ok_or_else(|| err(ErrorCode::InvalidState, "本机没有在等待加入"))?;
             if self.system.now() >= pending.expires_at {
@@ -1516,6 +1524,7 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::Approver { device, on } => self.ctl_approver(device.as_deref(), on),
             CtlRequest::Drive(req) => return self.drive(req, agent, server).await,
             CtlRequest::Attach { node, session, size, create } => return self.attach(&node, session, size, create, agent, server).await,
+            CtlRequest::Enrollment(command) => self.ctl_enrollment(command).await.map(CtlResponse::Enrollment),
             CtlRequest::Status => Ok(CtlResponse::Status(self.local_status())),
             CtlRequest::Paths { device } => self.paths(device.as_deref()).map(CtlResponse::Paths),
             CtlRequest::Upgrade { .. } | CtlRequest::UpgradeStatus | CtlRequest::UpgradeRollback => {
@@ -1647,6 +1656,9 @@ impl<T: Transport, S: System> Node<T, S> {
 
     /// 带凭据的控制调用：凭据必须属于本网络，而且 agent 不能做管理操作。
     fn check_credential(&self, agent: &AgentCredential, req: &CtlRequest) -> Result<(), WireError> {
+        if matches!(req, CtlRequest::Enrollment(_)) {
+            return Err(err(ErrorCode::Denied, "只有本机控制者可访问设备入网"));
+        }
         if matches!(req, CtlRequest::FlowDecisions { .. } | CtlRequest::FlowDecision { .. }) {
             return Err(err(ErrorCode::Denied, "仅本机控制者可读取实际连接记录"));
         }
@@ -3749,6 +3761,9 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     fn init(&self, name: Option<String>) -> Result<InitReport, WireError> {
+        if self.enrollment.has_pending_application(self.system.now()) {
+            return Err(err(ErrorCode::InvalidState, "本机正在等待私密入网审批"));
+        }
         if self.trust.borrow().root.is_some() {
             return Err(err(ErrorCode::InvalidState, "本机已经属于一个网络"));
         }
@@ -3784,6 +3799,9 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     async fn join_start(&self) -> Result<CtlResponse, WireError> {
+        if self.enrollment.has_pending_application(self.system.now()) {
+            return Err(err(ErrorCode::InvalidState, "本机正在等待私密入网审批"));
+        }
         if self.trust.borrow().root.is_some() {
             return Err(err(ErrorCode::InvalidState, "本机已经属于一个网络"));
         }
