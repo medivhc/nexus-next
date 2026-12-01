@@ -76,6 +76,8 @@ pub enum Request {
         queue: bool,
     },
     ManagedOperation { device: String, operation_id: String },
+    ManagedPolicyPending {},
+    ManagedPolicyConfirm { publisher: String, operation_id: String, approve: bool },
     ManagedGrants {},
     ManagedGrantSet { device: String, scopes: Vec<ManagementScope> },
 }
@@ -255,6 +257,10 @@ pub async fn query<C: Ctl>(ctl: &C, request: Request) -> Result<Value, Error> {
             device,
             ManagedRequest::GetPolicyOperation { operation_id: operation_id(&id)? },
         )?,
+        Request::ManagedPolicyPending {} => CtlRequest::ManagedPolicyPending,
+        Request::ManagedPolicyConfirm { publisher, operation_id, approve } => {
+            confirm_policy(&publisher, &operation_id, approve)?
+        }
         Request::ManagedGrants {} => CtlRequest::ManagedGrantList,
         Request::ManagedGrantSet { device, scopes } => CtlRequest::ManagedGrantSet {
             node: identifier(device)?,
@@ -346,6 +352,14 @@ pub(crate) fn policy_apply(
     Ok(CtlRequest::ManagedApply { node, preview, operation_id, candidate, queue })
 }
 
+pub(crate) fn confirm_policy(publisher: &str, id: &str, approve: bool) -> Result<CtlRequest, Error> {
+    Ok(CtlRequest::ManagedPolicyConfirm {
+        publisher: publisher.parse().map_err(|_| Error::new("invalid_input", "发布者设备标识无效"))?,
+        operation_id: operation_id(id)?,
+        approve,
+    })
+}
+
 pub(crate) fn managed_json(response: CtlResponse) -> Result<Value, Error> {
     let encode = |response| {
         serde_json::to_value(response).map_err(|_| Error::new("internal", "无法编码远程管理回应"))
@@ -377,6 +391,18 @@ pub(crate) fn managed_json(response: CtlResponse) -> Result<Value, Error> {
             json!({ "events": { "next_cursor": cursor, "gap": page.gap, "items": items } })
         }
         CtlResponse::Managed(response) => encode(response)?,
+        CtlResponse::ManagedPolicyPending(pending) => {
+            json!({ "pending": pending.map(|pending| {
+                let publication = pending.publication;
+                json!({
+                    "publisher": publication.publisher.to_string(),
+                    "operation_id": hex(&publication.operation_id),
+                    "preview": publication.preview,
+                    "candidate": publication.candidate,
+                    "confirmed": pending.confirmed,
+                })
+            }) })
+        }
         CtlResponse::ManagedGrants(grants) => {
             let grants: Vec<_> = grants.into_iter().map(|grant| json!({
                 "node": grant.node.to_string(), "revision": grant.revision, "scopes": grant.scopes,
@@ -573,7 +599,7 @@ async fn read<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<Value, Error> {
             "peers_notified": rep.peers_notified,
             "peers_unreachable": rep.peers_unreachable,
         })),
-        CtlResponse::Managed(_) | CtlResponse::ManagedGrants(_) => managed_json(response),
+        CtlResponse::Managed(_) | CtlResponse::ManagedGrants(_) | CtlResponse::ManagedPolicyPending(_) => managed_json(response),
         CtlResponse::Ok => Ok(json!({ "ok": true })),
         _ => Err(Error::new("unsupported_response", "本机常驻程序不支持这一诊断请求")),
     }

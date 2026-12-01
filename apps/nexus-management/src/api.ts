@@ -1,7 +1,7 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import type {
   EventLevel, ManagedCapabilities, ManagedEvents, ManagedServiceHealth, ManagedState, ManagementGrant,
-  ManagementScope, PolicyOperation, PolicyPreview, PolicySnapshot, StateView,
+  ManagementScope, PendingPolicyConfirmation, PolicyOperation, PolicyPreview, PolicySnapshot, StateView,
 } from "./managed-types";
 
 export interface Device {
@@ -199,6 +199,11 @@ type Commands = {
     result: { operation: PolicyOperation };
   };
   managed_operation: { args: { device: string; operation_id: string }; result: { operation: PolicyOperation } };
+  managed_policy_pending: { args: {}; result: { pending: PendingPolicyConfirmation | null } };
+  managed_policy_confirm: {
+    args: { publisher: string; operation_id: string; approve: boolean };
+    result: { operation: PolicyOperation };
+  };
   managed_grants: { args: {}; result: { grants: ManagementGrant[] } };
   managed_grant_set: { args: { device: string; scopes: ManagementScope[] }; result: { grants?: ManagementGrant[]; ok?: true } };
   enrollment_invite: {

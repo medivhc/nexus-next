@@ -66,6 +66,15 @@ pub enum ManageCmd {
     },
     /// 查询指定发布的实际生效状态
     Operation { node: String, operation_id: String },
+    /// 查看本机待确认的 VPN 接管变更
+    Pending,
+    /// 在本机批准或拒绝一次 VPN 接管变更
+    Confirm {
+        publisher: String,
+        operation_id: String,
+        #[arg(value_enum)]
+        decision: ConfirmationDecision,
+    },
     /// 设置本机对指定管理节点的授权范围
     Grant {
         node: String,
@@ -76,6 +85,12 @@ pub enum ManageCmd {
     Revoke { node: String },
     /// 查看本机已配置的管理节点
     Grants,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum ConfirmationDecision {
+    Approve,
+    Reject,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -201,6 +216,14 @@ impl ManageCmd {
             Self::Operation { node, operation_id } => (
                 node, R::GetPolicyOperation { operation_id: management::operation_id(operation_id)? },
             ),
+            Self::Pending => return Ok(CtlRequest::ManagedPolicyPending),
+            Self::Confirm { publisher, operation_id, decision } => {
+                return management::confirm_policy(
+                    publisher,
+                    operation_id,
+                    matches!(decision, ConfirmationDecision::Approve),
+                );
+            }
             Self::Grant { node, scope } => {
                 return Ok(CtlRequest::ManagedGrantSet {
                     node: management::identifier(node.clone())?,
@@ -228,9 +251,10 @@ pub(super) async fn run<C: Ctl, K: Sink>(cmd: &ManageCmd, json_output: bool, ctl
         Ok(response) => response,
         Err(e) => return fail(sink, EXIT_DAEMON_UNREACHABLE, "daemon_unreachable", &e.to_string()),
     };
+    let rejected_locally = matches!(cmd, ManageCmd::Confirm { decision: ConfirmationDecision::Reject, .. });
     let outcome = match &response {
         CtlResponse::Managed(nexus_wire::management::ManagedResponse::Operation(operation))
-            if operation.status == PolicyOperationStatus::Rejected => operation.error.clone(),
+            if operation.status == PolicyOperationStatus::Rejected && !rejected_locally => operation.error.clone(),
         _ => None,
     };
     let value = match management::managed_json(response) {

@@ -4,7 +4,7 @@ import { errorText, query } from "./api";
 import type { Device } from "./api";
 import type {
   AppSelector, EventLevel, ManagedCapabilities, ManagedEvents, ManagedServiceHealth, ManagedState,
-  ManagementScope, PolicyOperation, PolicyPreview, StateView,
+  ManagementScope, PolicyOperation, PolicyPreview, PolicySnapshot, StateView,
 } from "./managed-types";
 import { milliseconds, observationTime, pathKind, ServiceDiagnostics } from "./shared/ServiceDiagnostics";
 import { Response, useRequest } from "./shared/request";
@@ -70,6 +70,7 @@ export function ManagedNode({ device, devices }: { device: Device; devices: Devi
       </section>
       <Diagnostics device={target} displayName={device.name} capabilities={advertised} />
       <PolicyPanel device={target} capabilities={advertised} />
+      {device.isSelf && advertised?.platform === "android" && <LocalConfirmation />}
       {device.isSelf && <GrantPanel devices={devices.filter((item) => !item.isSelf)} />}
     </div>
   );
@@ -184,6 +185,36 @@ function LogPanel({ device }: { device: string }) {
   const [result, setResult] = useState<ManagedEvents>();
   const [failure, setFailure] = useState("");
   const [busy, setBusy] = useState(false);
+  const [followCursor, setFollowCursor] = useState<string>();
+  const following = followCursor !== undefined;
+
+  useEffect(() => {
+    if (followCursor === undefined) return;
+    let cursor = followCursor;
+    let stopped = false;
+    let timer: number;
+    async function follow() {
+      try {
+        const { events } = await query("managed_events", {
+          device, level: level || undefined, module: filter.trim() || undefined, limit: 50, cursor,
+        });
+        if (stopped) return;
+        cursor = events.next_cursor;
+        setResult((previous) => mergeEvents(previous, events));
+        timer = window.setTimeout(follow, 3000);
+      } catch (error) {
+        if (stopped) return;
+        setFailure(errorText(error));
+        setFollowCursor(undefined);
+      }
+    }
+    timer = window.setTimeout(follow, 3000);
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+    };
+  }, [device, filter, followCursor, level]);
+
   async function fetchPage(next: boolean) {
     setBusy(true);
     setFailure("");
@@ -192,7 +223,7 @@ function LogPanel({ device }: { device: string }) {
         device, level: level || undefined, module: filter.trim() || undefined, limit: 50,
         cursor: next ? result?.next_cursor : undefined,
       });
-      setResult(events);
+      setResult((previous) => next ? mergeEvents(previous, events) : events);
     } catch (error) {
       setFailure(errorText(error));
     } finally {
@@ -201,12 +232,16 @@ function LogPanel({ device }: { device: string }) {
   }
   return <>
     <div className="actions">
-      <label className="field">级别<select value={level} disabled={busy} onChange={(event) => { setLevel(event.target.value as EventLevel | ""); setResult(undefined); }}>
+      <label className="field">级别<select value={level} disabled={busy || following} onChange={(event) => { setLevel(event.target.value as EventLevel | ""); setResult(undefined); }}>
         <option value="">全部</option><option value="info">信息</option><option value="warning">警告</option><option value="error">错误</option>
       </select></label>
-      <label className="field">模块<input value={filter} disabled={busy} onChange={(event) => { setFilter(event.target.value); setResult(undefined); }} /></label>
-      <button type="button" disabled={busy} onClick={() => void fetchPage(false)}>读取日志</button>
-      <button type="button" disabled={busy || !result} onClick={() => void fetchPage(true)}>读取后续事件</button>
+      <label className="field">模块<input value={filter} disabled={busy || following} onChange={(event) => { setFilter(event.target.value); setResult(undefined); }} /></label>
+      <button type="button" disabled={busy || following} onClick={() => void fetchPage(false)}>读取日志</button>
+      <button type="button" disabled={busy || following || !result} onClick={() => void fetchPage(true)}>读取后续事件</button>
+      <button type="button" disabled={busy || !result} onClick={() => {
+        setFailure("");
+        setFollowCursor(following ? undefined : result?.next_cursor);
+      }}>{following ? "停止跟随日志" : "跟随日志"}</button>
     </div>
     {failure && <p role="alert" className="notice">{failure}</p>}
     {result?.gap && <p className="notice" role="status">事件记录有缺口，已显示仍可读取的记录。</p>}
@@ -218,6 +253,11 @@ function LogPanel({ device }: { device: string }) {
       </li>)}
     </ul> : <p className="muted">没有符合条件的事件。</p>)}
   </>;
+}
+
+function mergeEvents(previous: ManagedEvents | undefined, page: ManagedEvents): ManagedEvents {
+  if (!previous || page.gap) return page;
+  return { ...page, gap: previous.gap, items: [...previous.items, ...page.items].slice(-100) };
 }
 
 function ProbePanel({ device, displayName, disabled }: { device: string; displayName: string; disabled: boolean }) {
@@ -317,6 +357,8 @@ function PolicyPanel({ device, capabilities }: { device: string; capabilities?: 
       {!canWrite && <p className="muted">目标尚未授予发布权限。</p>}
     </>}</Response>
     {draft && <div className="managed-policy-editor">
+      {capabilities?.app_routing.selectors.length ? <AppRuleEditor device={device} text={draft.text}
+        disabled={busy || stale || !canWrite} onChange={(text) => loadDraft(text, draft.baseline)} /> : null}
       <label className="field">候选策略 JSON
         <textarea rows={10} spellCheck={false} value={draft.text} disabled={busy}
           onChange={(event) => loadDraft(event.target.value, draft.baseline)} />
@@ -359,6 +401,91 @@ function PolicyPanel({ device, capabilities }: { device: string; capabilities?: 
         </div>
       )}
     </div>}
+    {failure && <p className="notice" role="alert">{failure}</p>}
+  </section>;
+}
+
+function AppRuleEditor({ device, text, disabled, onChange }: {
+  device: string; text: string; disabled: boolean; onChange: (text: string) => void;
+}) {
+  const apps = useRequest(() => query("managed_state", { device, view: "applications", limit: 50 }), [device]);
+  const state = apps.value?.state;
+  const observed = state && "applications" in state ? state.applications.apps : [];
+  const [selected, setSelected] = useState("");
+  const [outbound, setOutbound] = useState("direct");
+  let config: PolicySnapshot["config"] | undefined;
+  try {
+    const candidate = JSON.parse(text) as PolicySnapshot["config"];
+    if (candidate?.exit_policies && (candidate.app_routes === null || Array.isArray(candidate.app_routes))) config = candidate;
+  } catch {
+    // The JSON field remains editable and target preview reports validation errors.
+  }
+  const selector = observed.find((app) => JSON.stringify(app.selector) === selected)?.selector;
+  const options = Object.keys(config?.exit_policies ?? {});
+  const canSet = config && selector && (outbound === "direct" || outbound === "reject" || options.includes(outbound.slice(7)));
+  return <div className="actions">
+    <label className="field">应用或受管服务
+      <select value={selected} disabled={disabled || !observed.length} onChange={(event) => setSelected(event.target.value)}>
+        <option value="">选择目标上的应用</option>
+        {observed.map((app) => <option key={JSON.stringify(app.selector)} value={JSON.stringify(app.selector)}>{appName(app.selector)}</option>)}
+      </select>
+    </label>
+    <label className="field">应用出口
+      <select value={outbound} disabled={disabled} onChange={(event) => setOutbound(event.target.value)}>
+        <option value="direct">直连</option>
+        <option value="reject">拒绝</option>
+        {options.map((option) => <option key={option} value={`policy:${option}`}>{option}</option>)}
+      </select>
+    </label>
+    <button type="button" disabled={disabled || !canSet} onClick={() => {
+      if (!config || !selector) return;
+      const route = outbound === "direct" ? "Direct" : outbound === "reject" ? "Reject" : { Policy: outbound.slice(7) };
+      const appRoutes = (config.app_routes ?? []).filter((rule) => JSON.stringify(rule.selector) !== selected);
+      appRoutes.push({ selector, action: { route } });
+      onChange(JSON.stringify({ ...config, app_routes: appRoutes }, null, 2));
+    }}>加入候选规则</button>
+  </div>;
+}
+
+function LocalConfirmation() {
+  const [reload, setReload] = useState(0);
+  const pending = useRequest(() => query("managed_policy_pending", {}), [reload]);
+  const [busy, setBusy] = useState(false);
+  const [failure, setFailure] = useState("");
+  const [result, setResult] = useState<PolicyOperation>();
+
+  return <section className="panel" aria-label="本机 VPN 确认">
+    <div className="managed-heading">
+      <h2>本机 VPN 确认</h2>
+      <button type="button" disabled={busy} onClick={() => setReload((n) => n + 1)}>读取待确认变更</button>
+    </div>
+    <Response state={pending}>{({ pending: request }) => request ? <>
+      <dl className="facts">
+        <dt>发布节点</dt><dd><code>{request.publisher}</code></dd>
+        <dt>操作标识</dt><dd><code>{request.operation_id}</code></dd>
+        <dt>基础版本</dt><dd>{request.preview.expected_revision}</dd>
+        <dt>接管变更</dt><dd>{request.confirmed ? "本机已批准，等待 VPN 生效" : "重建 VPN，扩大应用接管范围"}</dd>
+      </dl>
+      {request.preview.warnings.length > 0 && <ul>{request.preview.warnings.map((warning) => <li key={warning}>{warning}</li>)}</ul>}
+      <details><summary>查看候选配置</summary><pre>{JSON.stringify(request.candidate, null, 2)}</pre></details>
+      {!request.confirmed && <div className="actions">{[true, false].map((approve) =>
+        <button key={String(approve)} type="button" disabled={busy} onClick={async () => {
+          setBusy(true);
+          setFailure("");
+          try {
+            const { operation } = await query("managed_policy_confirm", {
+              publisher: request.publisher, operation_id: request.operation_id, approve,
+            });
+            setResult(operation);
+            setReload((n) => n + 1);
+          } catch (error) {
+            setFailure(errorText(error));
+          } finally {
+            setBusy(false);
+          }
+        }}>{approve ? "批准重建 VPN" : "拒绝本次变更"}</button>)}</div>}
+    </> : <p className="muted">没有待确认的 VPN 接管变更。</p>}</Response>
+    {result && <p role="status">{statuses[result.status]}{result.error && ` · ${result.error.message}`}</p>}
     {failure && <p className="notice" role="alert">{failure}</p>}
   </section>;
 }

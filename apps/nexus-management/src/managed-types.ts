@@ -85,7 +85,7 @@ export interface PolicySnapshot {
     routes: unknown[];
     dns_rules: unknown[];
     exit_policies: Record<string, unknown>;
-    app_routes: unknown[] | null;
+    app_routes: { selector: AppSelector; action: unknown }[] | null;
   };
 }
 
@@ -106,6 +106,14 @@ export interface PolicyOperation {
   active_revision: number;
   status: "queued" | "awaiting_local_confirmation" | "applied" | "rejected";
   error: { code: string; message: string } | null;
+}
+
+export interface PendingPolicyConfirmation {
+  publisher: string;
+  operation_id: string;
+  preview: PolicyPreview;
+  candidate: PolicySnapshot["config"];
+  confirmed: boolean;
 }
 
 export interface ManagementGrant {

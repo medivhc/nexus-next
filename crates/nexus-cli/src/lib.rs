@@ -1863,7 +1863,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         CtlResponse::EnrollmentList(r) => enrollment::list_output(&r, json),
         CtlResponse::EnrollmentDecision(r) => enrollment::decision_output(&r, json),
         CtlResponse::DiscoveryConfig(r) => enrollment::discovery_output(&r, json),
-        CtlResponse::Managed(_) | CtlResponse::ManagedGrants(_) => {
+        CtlResponse::Managed(_) | CtlResponse::ManagedGrants(_) | CtlResponse::ManagedPolicyPending(_) => {
             return fail(sink, EXIT_INTERNAL, "internal", "本机管理请求得到了不相符的回应");
         }
         CtlResponse::Sessions(list) => if json { sessions_json(&list) } else { sessions_text(&list) },
