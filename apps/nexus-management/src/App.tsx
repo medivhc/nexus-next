@@ -1,39 +1,21 @@
 import { Fragment, useEffect, useState } from "react";
-import type { FormEvent, ReactNode } from "react";
+import type { FormEvent } from "react";
 import { errorText, openService, query } from "./api";
 import type { Device, Flow, Path, Service, ServiceHealth } from "./api";
 import { milliseconds, observationTime, pathKind, ServiceDiagnostics } from "./shared/ServiceDiagnostics";
 import { RouteEditor } from "./RouteEditor";
 import { EnrollmentPanel } from "./EnrollmentPanel";
+import { ManagedNode } from "./ManagedNode";
+import { Response, useRequest } from "./shared/request";
 
-type Load<T> = { value?: T; error?: string };
-type Tab = "devices" | "enrollment" | "flows" | "rules";
+type Tab = "devices" | "managed" | "enrollment" | "flows" | "rules";
 const tabs: { id: Tab; title: string }[] = [
   { id: "devices", title: "设备与服务" },
+  { id: "managed", title: "跨节点管理" },
   { id: "enrollment", title: "入网审批" },
   { id: "flows", title: "实际连接" },
   { id: "rules", title: "规则诊断" },
 ];
-
-function useRequest<T>(load: () => Promise<T>, dependencies: React.DependencyList): Load<T> {
-  const [state, setState] = useState<Load<T>>({});
-  useEffect(() => {
-    let active = true;
-    setState({});
-    load().then(
-      (value) => { if (active) setState({ value }); },
-      (error: unknown) => { if (active) setState({ error: errorText(error) }); },
-    );
-    return () => { active = false; };
-  }, dependencies);
-  return state;
-}
-
-function Response<T>({ state, children }: { state: Load<T>; children: (value: T) => ReactNode }) {
-  if (state.error) return <p className="notice" role="alert">{state.error}</p>;
-  if (state.value === undefined) return <p className="muted" role="status">正在读取…</p>;
-  return children(state.value);
-}
 
 function formatBytes(bytes: number) {
   return `${new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 1 }).format(bytes / 1024)} KiB`;
@@ -63,9 +45,10 @@ export function App() {
       <main>
         <header className="page-heading">
           <h1>{title}</h1>
-          {tab !== "rules" && <button type="button" onClick={() => setRefresh((n) => n + 1)}>刷新</button>}
+          {tab !== "rules" && tab !== "managed" && <button type="button" onClick={() => setRefresh((n) => n + 1)}>刷新</button>}
         </header>
         {tab === "devices" && <Devices refresh={refresh} />}
+        {tab === "managed" && <Devices refresh={0} managed />}
         {tab === "enrollment" && <EnrollmentPanel refresh={refresh} />}
         {tab === "flows" && <Flows refresh={refresh} />}
         {tab === "rules" && <Rules />}
@@ -74,7 +57,7 @@ export function App() {
   );
 }
 
-function Devices({ refresh }: { refresh: number }) {
+function Devices({ refresh, managed }: { refresh: number; managed?: boolean }) {
   const state = useRequest(() => query("devices", {}), [refresh]);
   const [selected, setSelected] = useState<string>();
   return (
@@ -106,7 +89,9 @@ function Devices({ refresh }: { refresh: number }) {
                   ))}
                 </ul>
               </section>
-              <DeviceDetail key={device.id} device={device} refresh={refresh} />
+              {managed
+                ? <ManagedNode key={device.id} device={device} devices={devices} />
+                : <DeviceDetail key={device.id} device={device} refresh={refresh} />}
             </div>
           </>
         );

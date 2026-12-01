@@ -1,4 +1,8 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
+import type {
+  EventLevel, ManagedCapabilities, ManagedEvents, ManagedState, ManagementGrant,
+  ManagementScope, PolicyOperation, PolicyPreview, PolicySnapshot, StateView,
+} from "./managed-types";
 
 export interface Device {
   id: string;
@@ -178,6 +182,25 @@ type Commands = {
   rule_preview: { args: { rule: RuleDraft }; result: RulePreview };
   rule_apply: { args: { rule: RuleDraft; preview: string }; result: { total: number } };
   rule_rollback: { args: {}; result: { ok: true } };
+  managed_capabilities: { args: { device: string }; result: { capabilities: ManagedCapabilities } };
+  managed_state: { args: { device: string; view: StateView; limit: number }; result: { state: ManagedState } };
+  managed_events: {
+    args: { device: string; cursor?: string; limit: number; level?: EventLevel; module?: string };
+    result: { events: ManagedEvents };
+  };
+  managed_probe: { args: { device: string; service: string }; result: { probe: ServiceHealth } };
+  managed_policy: { args: { device: string; previous: boolean }; result: { policy: PolicySnapshot } };
+  managed_preview: {
+    args: { device: string; expected_revision: number; candidate: string };
+    result: { preview: PolicyPreview };
+  };
+  managed_apply: {
+    args: { device: string; candidate: string; preview: PolicyPreview; operation_id?: string; queue: boolean };
+    result: { operation: PolicyOperation };
+  };
+  managed_operation: { args: { device: string; operation_id: string }; result: { operation: PolicyOperation } };
+  managed_grants: { args: {}; result: { grants: ManagementGrant[] } };
+  managed_grant_set: { args: { device: string; scopes: ManagementScope[] }; result: { grants?: ManagementGrant[]; ok?: true } };
   enrollment_invite: {
     args: { ttl_secs?: number | null; discovery_url?: string | null };
     result: EnrollmentInviteResult;
