@@ -22,6 +22,13 @@ python3 tools/product_v1_acceptance.py --case cli-network --case netns \
     --bin target/release/nexus --report target/product-v1-netns.json
 ```
 
+Android 远程服务用独立的测试实例。先构建 `target/release/nexus`、`nexus-fabric-iroh` 的 `local_relay` 示例和 x86_64 APK，再执行下列命令。`--relay-host` 使用来宾能访问的宿主私网地址，例如 redroid 的 Docker 网桥网关。
+
+```sh
+python3 tools/android_management_e2e.py --serial "$TEST_DEVICE" \
+    --relay-host "$TEST_RELAY_HOST" --sdk "$ANDROID_HOME"
+```
+
 | 用例 | 环境与准备 | 现有入口 |
 | --- | --- | --- |
 | `sanity`、`core`、`cli-network` | Rust 和 Python。在目标提交检出后运行 | 仓库检查、协议和核心单测、CLI 仿真及本机多进程 |
@@ -50,3 +57,17 @@ python3 tools/product_v1_acceptance.py --case cli-network --case netns \
 - [PR #64 的文档检查](https://github.com/medivhc/nexus-next/actions/runs/46432582460) 通过。该运行跳过了实现和平台测试。
 - [已有跨 runner 网络检查](https://github.com/medivhc/nexus-next/actions/runs/46426337524) 在 `d30c4c6` 通过，作为已有能力的历史基线。
 - `3b7f469` 的 InstaBox 历史运行证实 CLI 与 APK 构建、40 秒直连及命名空间清理。该主机内核没有 netem。redroid 完整回归在设备入网阶段失败。新功能的 P4 结论以实现后的对应报告为准。
+
+## 集成交付证据
+
+[PR #65](https://github.com/medivhc/nexus-next/pull/65) 集成 R119–R121。桌面使用 Tauri 2、React 和本机 IPC。Android 使用随 APK 打包的同一 React 页面，通过原生 WebView 与 JNI 接入已有 VpnService。现有 iroh 路径接口提供 RTT 和收发计数，页面分别显示读取时间及采样时间的未知状态。
+
+| 环境 | 代码与实测结果 | 证据 |
+| --- | --- | --- |
+| 本机 Rust 仿真及真实套接字 | `2b6decb` 服务健康、流归因、Web 服务可见性通过。通过真实套接字验证 TCP 拒绝、HTTP 慢响应、权限和缓存，以及固定出口故障。`7358f46` 管理 CLI 的 27 项单测和真实 IPC 集成测试通过，核对授权服务、指标、流结果及规则预览、并发与回滚。 | `cargo test --locked -p nexus-cli --lib --test management --test service_health --test flow_diagnostics --test web_service` |
+| Linux netns | `7358f46` 通过。受控 HTTP 健康端点增加 120 ms 首字节延迟，指标单独记录。目标端观察和实际连接记录一致，路径在 43.1 秒切到 `via:vps`，172.4 秒恢复直连。固定出口关闭后目标不可达，记录保留指定出口。多路径故障恢复、冗余及 Relay 也通过。 | [netns 运行](https://github.com/medivhc/nexus-next/actions/runs/46540841862/job/142278777668) |
+| Linux / Windows 桌面 | `2b6decb` 在两个平台的实际窗口关闭后，独立 daemon 仍在线。`7358f46` Linux 上再次通过。共享 React 的受控浏览器测试检查设备、链路、服务详情、未测状态和规则确认。 | [Linux / Windows 运行](https://github.com/medivhc/nexus-next/actions/runs/46491511487) |
+| Chromium | `7358f46` 通过实际 Passkey 登录、WASM、已授权服务的诊断来源和健康样本、打开服务，以及终端、Workspace、HTTP/WS/SSE、VNC 和分享回归。 | [浏览器运行](https://github.com/medivhc/nexus-next/actions/runs/46540841858/job/142278876735) |
+| Android AOSP | `7358f46` 成功构建 x86_64 APK、打开管理页面、读取本机节点并验证后台期间 VPN 会话保持。该运行在从启动器回到界面的断言处失败，正复验恢复与退出以及双 UID TCP/UDP/DNS。 | [AOSP 运行](https://github.com/medivhc/nexus-next/actions/runs/46540841862/job/142278778714) |
+| redroid | 独立 Android 14 容器已启动。同提交 APK 构建中，远程服务界面和双链路验证待执行。 | `NOT_RUN` |
+| 公网 VPS | 本期可选补充。 | `NOT_RUN` |

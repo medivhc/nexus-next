@@ -3,36 +3,36 @@
 本文档只描述系统对外可观察的行为，不描述实现方式。每条需求有一个稳定的编号，
 测试用 `covers` 标注它验证了哪些编号，`tools/check.py` 检查两者是否对得上。
 
-范围：阶段 0–5（节点与设备、终端、agent、网页节点、统一网络、文件、多路径），以及之后的易用性改进（M6）、日常可用（M7）、网页节点补齐（M8：网页里浏览工作区、打开网页服务、硬件能力）、分享与凭据（M9：临时分享、Vault）、根密钥轮换与完整 MCP（M10）、远程桌面（M11.1）、Android 应用内加入（M11.2）、macOS / Windows 版本（M11.3）、多路径补齐（M11.4）和零散的已知限制（M11.5），跨设备随需审批（M12，R95–R99；M12.1 命令行、M12.2 网页、M12.3 Android 已实现；M12.4 审批补齐与 Vault 注入进程，R116–R118），网页服务里的 WebSocket 和流式回应（M13.1，R114、R115），网络运行时的日常替代与省电（N1、N2，R100–R104），DNS 改写、连接记录、HTTP 调试与选路（N3、N5、N6，R105–R110），以及经 SOCKS5 转发 UDP 和 Android 按应用选择出口（R111、R112），旧有 118 条需求（R00–R112、R114–R118；R113 没有使用）均已实现；Product V1 新增 3 条待实现需求（R119–R121），现共 121 条。状态里注明完成它的里程碑；
+范围：阶段 0–5（节点与设备、终端、agent、网页节点、统一网络、文件、多路径），以及之后的易用性改进（M6）、日常可用（M7）、网页节点补齐（M8：网页里浏览工作区、打开网页服务、硬件能力）、分享与凭据（M9：临时分享、Vault）、根密钥轮换与完整 MCP（M10）、远程桌面（M11.1）、Android 应用内加入（M11.2）、macOS / Windows 版本（M11.3）、多路径补齐（M11.4）和零散的已知限制（M11.5），跨设备随需审批（M12，R95–R99；M12.1 命令行、M12.2 网页、M12.3 Android 已实现；M12.4 审批补齐与 Vault 注入进程，R116–R118），网页服务里的 WebSocket 和流式回应（M13.1，R114、R115），网络运行时的日常替代与省电（N1、N2，R100–R104），DNS 改写、连接记录、HTTP 调试与选路（N3、N5、N6，R105–R110），经 SOCKS5 转发 UDP 和 Android 按应用选择出口（R111、R112），以及 Product V1 的服务健康、单流归因与跨平台管理（R119–R121），共 121 条需求。R113 没有使用。状态注明对应的里程碑。
 用法见 `docs/manual.md`，各里程碑的功能点见 `docs/feature-points/`。
 
 ## 需求追踪入口（2026-11-30）
 
 - **[完整需求矩阵](docs/requirements-matrix.md)**：逐 R 编号关联 Issue、PR 和验收限制；本文件每条 `- 状态：` 是唯一权威实现状态，矩阵不得独立变更其定义。
-- 现有 **121 条需求：118 条已实现，R119–R121 三条待实现**；“已实现”不代表真实设备与所有 E2E 已完成。
+- 本交付实现 **121 条需求**。Product V1 的 R119–R121 在 [PR #65](https://github.com/medivhc/nexus-next/pull/65) 集成，各环境结果见 [验收记录](docs/feature-points/Product-v1-acceptance.md)。
 - **已有自动化基线**：[#46](https://github.com/medivhc/nexus-next/pull/46) 的 Android AOSP 模拟器双 App/切网回归已于 2026-11-29 合入；[#47](https://github.com/medivhc/nexus-next/issues/47) 跟踪出口与自适应选路安全测试；后续优先复用 sim、Linux netns、redroid、AOSP、CI runner 及可选 VPS。
 - **下一阶段开发与验收**：Product V1 的服务级测量、连接归因与统一 UI 见 [开发方案](docs/feature-points/Product-v1-diagnostics.md) / [#62](https://github.com/medivhc/nexus-next/issues/62)；本期仅将可复现的模拟器、redroid、netns、CI runner 和可选 VPS 测试作为完成门槛，不安排实体设备测试。
 - 新需求先注册 R 编号与验收行为，再关联开发 Issue、PR 和执行证据；不要仅凭 Issue 关闭或 PR 合并推断全量验收通过。
 
-## Product V1：服务访问、诊断与产品化（规划，2026-11-30）
+## Product V1：服务访问、诊断与产品化
 
-目标：以设备身份和按需服务访问为核心，保留既有 iroh/QUIC、CLI、Android VpnService 和 P2P/Relay，不把完整三层 Mesh 设为本阶段门槛。下面是**新增待实现行为**，不是已有 R 编号的完成声明；技术路线、顺序、现状短板与验收矩阵见 [Product V1 开发方案](docs/feature-points/Product-v1-diagnostics.md)。
+目标是围绕设备身份和按需服务访问提供诊断，沿用 iroh/QUIC、CLI、Android VpnService 和 P2P/Relay。交付范围及各环境的执行证据见 [开发方案](docs/feature-points/Product-v1-diagnostics.md) 和 [验收记录](docs/feature-points/Product-v1-acceptance.md)。
 
 ### R119 已发布服务的可达性与响应延迟
-- 状态：待实现（Product V1 P1；[#62](https://github.com/medivhc/nexus-next/issues/62)）
+- 状态：已实现（Product V1 P1，[PR #65](https://github.com/medivhc/nexus-next/pull/65)）
 - 用户查询 `home/web` 等已发布服务时，可以看到最近一次**明确授权的服务级检查**及其结果：可达性、协议、建立连接耗时（毫秒）、检查时间与错误原因；HTTP 的约定健康端点另给出首字节和总耗时。
 - 节点/路径 RTT 与服务连接耗时、HTTP 首字节时间必须分开显示；未做过检查、协议没有有效探测方法、超时或样本过期时明确显示“未知/未测”，不得以节点在线或 0 毫秒冒充服务健康。
 - 检查必须受服务访问权限、超时与探测预算约束；默认按需，不能无条件高频唤醒 Android 蜂窝或对业务 URL 执行有副作用的请求；失败分清网络不可达、权限拒绝、服务拒绝和响应超时。
 - 验收：设备在线但服务进程已关闭时，路径 RTT 仍显示有效，服务检查单独报失败；可控 HTTP 延迟只改变服务响应指标而不假造链路 RTT。
 
 ### R120 单条连接的规则、出口与实际传输路径可追溯
-- 状态：待实现（Product V1 P2；[#62](https://github.com/medivhc/nexus-next/issues/62)、[#47](https://github.com/medivhc/nexus-next/issues/47)）
+- 状态：已实现（Product V1 P2，[PR #65](https://github.com/medivhc/nexus-next/pull/65)）
 - 对可观测的一条流量记录，能查询其连接标识、可用的应用归属/目标/协议、命中规则和策略版本、**被授权的出口身份**、实际路径（direct/relay、路径标识）、决策原因、结果及采样时间；信息不可得时明确留空或解释原因。
 - `route explain` 的规则预测与已发生连接的实际流量证据必须标明区别；路径故障恢复可以改变路径，不能静默突破拒绝规则、固定出口或地域约束去直连；查询结果需脱敏并遵循主体权限。
 - 验收：用受控目标同时对照 CLI、出口端审计和流量详情，验证指定出口、Relay 切换、规则拒绝、出口失联；TCP 和 UDP 出口失败不得泄漏至未授权路径。
 
 ### R121 设备到服务的统一跨平台可操作 UI
-- 状态：待实现（Product V1 P3；[#62](https://github.com/medivhc/nexus-next/issues/62)）
+- 状态：已实现（Product V1 P3，[PR #65](https://github.com/medivhc/nexus-next/pull/65)）
 - Android 与 Windows/Linux **本机管理界面**至少可完成“设备列表 → 设备详情 → 路径详情 → 已发布服务列表 → 服务状态/打开服务”，另可从连接详情看到 R120 的路由解释；所见字段与 CLI/结构化控制接口同源、含采样时间。
 - **浏览器 Web 远程门户**保留现有 WebAuthn/WASM WebNode 的远程终端、工作区、HTTP 服务（含 WebSocket/流式响应）、VNC、审批与临时分享能力；逐步复用共同的设备/服务 UI 和只读诊断数据模型，但不要求浏览器具备本机 VPN、路由和出口的全部管理权限；授权边界和观察路径须明确。
 - Android 保留系统 VPN 授权、VpnService、按应用分流和通知；CLI/daemon 在没有 UI 时继续可用；平台差异通过适配层实现，不允许界面复制一套独立规则决策逻辑。
