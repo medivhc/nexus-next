@@ -94,7 +94,8 @@ public final class ManagementActivity extends Activity {
             @Override
             public void onMessage(WebMessagePort port, WebMessage message) {
                 String data = message.getData();
-                if (data == null || data.length() > 4096) return;
+                // Enrollment accepts an 8 KiB invitation plus its JSON envelope.
+                if (data == null || data.length() > 16 * 1024) return;
                 try {
                     JSONObject input = new JSONObject(data);
                     final int id = input.getInt("id");

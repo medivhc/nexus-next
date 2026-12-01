@@ -4,13 +4,15 @@ import { errorText, openService, query } from "./api";
 import type { Device, Flow, Path, Service, ServiceHealth } from "./api";
 import { milliseconds, observationTime, pathKind, ServiceDiagnostics } from "./shared/ServiceDiagnostics";
 import { RouteEditor } from "./RouteEditor";
+import { Enrollment } from "./Enrollment";
 
 type Load<T> = { value?: T; error?: string };
-type Tab = "devices" | "flows" | "rules";
+type Tab = "devices" | "flows" | "rules" | "enrollment";
 const tabs: { id: Tab; title: string }[] = [
   { id: "devices", title: "设备与服务" },
   { id: "flows", title: "实际连接" },
   { id: "rules", title: "规则诊断" },
+  { id: "enrollment", title: "设备入网" },
 ];
 
 function useRequest<T>(load: () => Promise<T>, dependencies: React.DependencyList): Load<T> {
@@ -66,6 +68,7 @@ export function App() {
         {tab === "devices" && <Devices refresh={refresh} />}
         {tab === "flows" && <Flows refresh={refresh} />}
         {tab === "rules" && <Rules />}
+        {tab === "enrollment" && <Enrollment refresh={refresh} />}
       </main>
     </div>
   );

@@ -71,6 +71,21 @@ details .field { margin-top: 8px; }
 .rule-list { margin: 0; padding-left: 25px; max-height: 240px; overflow: auto; }
 fieldset { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); align-items: end; gap: 12px; border: 1px solid var(--line); border-radius: 6px; margin: 18px 0 0; }
 pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; }
+.enrollment-form { display: grid; gap: 12px; margin-top: 16px; max-width: 580px; }
+.enrollment-form button { justify-self: start; }
+.enrollment-form textarea {
+  min-height: 76px;
+  width: 100%;
+  padding: 8px;
+  resize: vertical;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  font: inherit;
+}
+.enrollment-form textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.enrollment-queue-item { padding: 14px 0; border-top: 1px solid var(--line); }
+.enrollment-details { margin-bottom: 12px; }
+.verification { color: var(--accent-hover); font-size: 1.1em; font-weight: 700; letter-spacing: .05em; }
 
 @media (max-width: 720px) {
   .workspace { display: block; }
