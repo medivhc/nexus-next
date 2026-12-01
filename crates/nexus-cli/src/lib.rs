@@ -86,6 +86,8 @@ pub struct Cli {
 #[allow(clippy::large_enum_variant)]
 mod service_health;
 pub use service_health::ServiceCmd;
+mod enrollment;
+pub use enrollment::EnrollmentCmd;
 
 #[derive(Subcommand, Debug)]
 pub enum Cmd {
@@ -153,6 +155,11 @@ pub enum Cmd {
     Join {
         #[arg(long)]
         json: bool,
+    },
+    /// 使用邀请申请入网并管理设备申请
+    Enroll {
+        #[command(subcommand)]
+        cmd: EnrollmentCmd,
     },
     /// 管理名册里的设备（只能在管理设备上执行）
     Device {
@@ -1351,7 +1358,7 @@ pub async fn call<C: Ctl>(ctl: &C, req: CtlRequest) -> io::Result<CtlResponse> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "常驻程序没有回应"))
 }
 
-/// 执行一条客户端命令，返回退出码。`stdin` 只有 `exec` 会读取。
+/// 执行一条客户端命令，返回退出码。
 pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &C, stdin: &mut R, sink: &mut K) -> i32 {
     let (req, json) = match cmd {
         Cmd::Daemon { .. } => return fail(sink, EXIT_USAGE, "usage", "daemon 不是客户端命令"),
@@ -1411,6 +1418,10 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         Cmd::Recover { code, json } => (CtlRequest::Recover { code: code.clone() }, *json),
         Cmd::RotateRoot { json } => (CtlRequest::RootRotate, *json),
         Cmd::Join { json } => (CtlRequest::JoinStart, *json),
+        Cmd::Enroll { cmd } => match cmd.request(stdin).await {
+            Ok(request) => request,
+            Err(message) => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", message),
+        },
         Cmd::Device { cmd: DeviceCmd::Approve { code, name, json } } => {
             (CtlRequest::Approve { code: code.clone(), name: name.clone() }, *json)
         }
@@ -1767,6 +1778,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
     };
     let text = match resp {
         CtlResponse::Error(e) => return fail_wire(sink, &e),
+        CtlResponse::Enrollment(report) => enrollment::render(report, json),
         CtlResponse::Exec(_)
         | CtlResponse::Session(_)
         | CtlResponse::SshHostKey(_)
