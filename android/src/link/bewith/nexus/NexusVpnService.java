@@ -259,13 +259,16 @@ public class NexusVpnService extends VpnService {
             return null;
         }
         JSONObject plan = new JSONObject(raw);
-        JSONObject scope = plan.getJSONObject("scope");
+        return parseCaptureScope(plan.getJSONObject("scope"), plan.getBoolean("activating"));
+    }
+
+    private static CaptureState parseCaptureScope(JSONObject scope, boolean activating) throws JSONException {
         Set<String> bypass = new HashSet<>();
         JSONArray packages = scope.getJSONArray("bypass");
         for (int i = 0; i < packages.length(); i++) {
             bypass.add(packages.getString(i));
         }
-        return new CaptureState(scope.getBoolean("full"), bypass, plan.getBoolean("activating"));
+        return new CaptureState(scope.getBoolean("full"), bypass, activating);
     }
 
     private EstablishedCapture establishCapture(CaptureState plan) throws PackageManager.NameNotFoundException {
@@ -317,28 +320,33 @@ public class NexusVpnService extends VpnService {
     }
 
     /** Called by the target-local confirmation handler, after its decision is durable. */
-    private synchronized String prepareManagedCapture(boolean full, String[] exclusions) {
+    private synchronized String prepareManagedCapture(String scopes) {
         CaptureState current = capture;
         if (!canRebuildManagedCapture() || current == null || !sRunning || stagedCapture != null || pendingStart != null) {
             return "系统持续 VPN 阻断不可用，或另一变更正在执行";
         }
-        Set<String> bypass = new HashSet<>();
-        Collections.addAll(bypass, exclusions);
-        if (!full || !bypass.contains(getPackageName()) || !current.bypass.containsAll(bypass)) {
-            return "新接管范围会放宽现有 VPN 保护";
-        }
         try {
-            stagedCapture = establishCapture(new CaptureState(full, bypass, true));
-        } catch (PackageManager.NameNotFoundException | RuntimeException e) {
+            JSONArray requested = new JSONArray(scopes);
+            CaptureState previous = parseCaptureScope(requested.getJSONObject(0), false);
+            CaptureState desired = parseCaptureScope(requested.getJSONObject(1), true);
+            if (previous.full != current.full || !previous.bypass.equals(current.bypass)) {
+                return "VPN 接管范围已变化，请重新预检";
+            }
+            if (!desired.full || !desired.bypass.contains(getPackageName()) || !current.bypass.containsAll(desired.bypass)) {
+                return "新接管范围会放宽现有 VPN 保护";
+            }
+            stagedCapture = establishCapture(desired);
+        } catch (JSONException | PackageManager.NameNotFoundException | RuntimeException e) {
             Log.w(TAG, "无法建立受管 VPN 接管范围", e);
             return "Android 无法建立新的 VPN 接管范围";
         }
-        main.post(new Runnable() {
+        // Give the owner control response time to flush before stopping its runtime.
+        main.postDelayed(new Runnable() {
             @Override
             public void run() {
                 restartForManagedCapture();
             }
-        });
+        }, 100);
         return "";
     }
 
@@ -374,9 +382,7 @@ public class NexusVpnService extends VpnService {
         pendingStart = null;
         try {
             startCaptureRuntime();
-            synchronized (ifaces) {
-                report();
-            }
+            report();
         } catch (IOException | RuntimeException e) {
             if (capture.activating) {
                 recoverManagedCapture(captureGeneration, e.toString());

@@ -105,7 +105,14 @@ impl AndroidService {
 
     fn observe_capture(&self) -> Option<AndroidCaptureObservation> {
         let raw: String = self.with_service(|env, service| {
-            let raw = env.call_method(service, "managedCaptureObservation", "()Ljava/lang/String;", &[])?.l()?;
+            let raw = env
+                .call_method(
+                    service,
+                    "managedCaptureObservation",
+                    "()Ljava/lang/String;",
+                    &[],
+                )?
+                .l()?;
             let raw = JString::from(raw);
             let value: String = env.get_string(&raw)?.into();
             Ok(value)
@@ -113,19 +120,23 @@ impl AndroidService {
         serde_json::from_str(&raw).ok()
     }
 
-    fn rebuild_capture(&self, desired: &AndroidCapture) -> Result<(), WireError> {
+    fn rebuild_capture(
+        &self,
+        previous: &AndroidCapture,
+        desired: &AndroidCapture,
+    ) -> Result<(), WireError> {
+        let scopes = serde_json::to_string(&[previous, desired])
+            .map_err(|error| WireError::new(ErrorCode::InvalidInput, error.to_string()))?;
         let result: Option<String> = self.with_service(|env, service| {
-            let exclusions = env.new_object_array(desired.bypass.len() as i32, "java/lang/String", JObject::null())?;
-            for (index, package) in desired.bypass.iter().enumerate() {
-                let name = env.auto_local(env.new_string(package)?);
-                env.set_object_array_element(&exclusions, index as i32, &name)?;
-            }
-            let result = env.call_method(
-                service,
-                "prepareManagedCapture",
-                "(Z[Ljava/lang/String;)Ljava/lang/String;",
-                &[JValue::Bool(u8::from(desired.full)), JValue::Object(exclusions.as_ref())],
-            )?.l()?;
+            let scopes = env.new_string(scopes)?;
+            let result = env
+                .call_method(
+                    service,
+                    "prepareManagedCapture",
+                    "(Ljava/lang/String;)Ljava/lang/String;",
+                    &[JValue::Object(scopes.as_ref())],
+                )?
+                .l()?;
             let result = JString::from(result);
             let message: String = env.get_string(&result)?.into();
             Ok(message)
@@ -133,7 +144,10 @@ impl AndroidService {
         match result {
             Some(message) if message.is_empty() => Ok(()),
             Some(message) => Err(WireError::new(ErrorCode::InvalidState, message)),
-            None => Err(WireError::new(ErrorCode::InvalidState, "Android 无法准备新的 VPN 接管范围")),
+            None => Err(WireError::new(
+                ErrorCode::InvalidState,
+                "Android 无法准备新的 VPN 接管范围",
+            )),
         }
     }
 
@@ -197,8 +211,14 @@ pub(super) fn platform(
     let validator = service.clone();
     let capture = service.clone();
     let rebuild = service.clone();
-    let platform = ManagedPlatform::new(move || observer.snapshot(), move |rule| validator.validate(rule))
-        .with_android_capture(move || capture.observe_capture(), move |desired| rebuild.rebuild_capture(desired));
+    let platform = ManagedPlatform::new(
+        move || observer.snapshot(),
+        move |rule| validator.validate(rule),
+    )
+    .with_android_capture(
+        move || capture.observe_capture(),
+        move |previous, desired| rebuild.rebuild_capture(previous, desired),
+    );
     Ok((platform, service))
 }
 

@@ -3,8 +3,9 @@
 use crate::{
     err,
     exit_policy::{ExitPolicyConfig, ExitPolicyState, Tag},
-    internal, load, save, Node, TunRouting, KEY_DNS_RULES, KEY_ROUTES, KEY_ROUTES_LKG,
+    internal, load,
     node_management::AndroidCapture,
+    save, Node, TunRouting, KEY_DNS_RULES, KEY_ROUTES, KEY_ROUTES_LKG,
 };
 use nexus_core_proto::{NodeId, Timestamp};
 use nexus_drive_core::Hash;
@@ -17,9 +18,9 @@ use nexus_net_core::{
 use nexus_sys::System;
 use nexus_wire::{
     management::{
-        Activation, AppAction, AppSelector, ManagementScope, PendingPolicyConfirmation, PolicyConfig,
-        PolicyOperation, PolicyOperationStatus, PolicyPreview, PolicySnapshot, SignedPolicyPublication,
-        MAX_POLICY_BYTES,
+        Activation, AppAction, AppSelector, ManagementScope, PendingPolicyConfirmation,
+        PolicyConfig, PolicyOperation, PolicyOperationStatus, PolicyPreview, PolicySnapshot,
+        SignedPolicyPublication, MAX_POLICY_BYTES,
     },
     ErrorCode, WireError,
 };
@@ -43,6 +44,13 @@ const PREVIEW_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 struct PreviewEntry {
     publisher: NodeId,
     preview: PolicyPreview,
+    capture: Option<AndroidCapture>,
+}
+
+#[derive(Deserialize)]
+struct LegacyPreviewEntry {
+    publisher: NodeId,
+    preview: PolicyPreview,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -56,6 +64,7 @@ struct Receipt {
 struct PendingCapture {
     signed: SignedPolicyPublication,
     publication_digest: [u8; 32],
+    expected_capture: AndroidCapture,
     approved: Option<ConfirmedCapture>,
 }
 
@@ -79,7 +88,7 @@ struct LegacyManagedPolicyState {
     exit_tags: BTreeMap<String, Tag>,
     previous: Option<PolicySnapshot>,
     route_lkg: Option<RouteTable>,
-    previews: VecDeque<PreviewEntry>,
+    previews: VecDeque<LegacyPreviewEntry>,
     receipts: VecDeque<Receipt>,
 }
 
@@ -103,14 +112,25 @@ impl ManagedPolicyState {
             return Ok(state);
         }
 
-        if let Some(legacy) = load::<_, LegacyManagedPolicyState>(system, KEY_LEGACY_MANAGED_POLICY)? {
+        if let Some(legacy) =
+            load::<_, LegacyManagedPolicyState>(system, KEY_LEGACY_MANAGED_POLICY)?
+        {
             return Ok(Self {
                 revision: legacy.revision,
                 current: legacy.current,
                 exit_tags: legacy.exit_tags,
                 previous: legacy.previous,
                 route_lkg: legacy.route_lkg,
-                previews: legacy.previews,
+                previews: legacy
+                    .previews
+                    .into_iter()
+                    .filter(|entry| entry.preview.activation == Activation::HotUpdate)
+                    .map(|entry| PreviewEntry {
+                        publisher: entry.publisher,
+                        preview: entry.preview,
+                        capture: None,
+                    })
+                    .collect(),
                 receipts: legacy.receipts,
                 ..Self::default()
             });
@@ -159,8 +179,15 @@ impl ManagedPolicyState {
     }
 
     fn replace(&mut self, candidate: PolicyConfig, remember_routes: bool) -> Result<(), WireError> {
-        if self.pending_capture.as_ref().is_some_and(|pending| pending.approved.is_some()) {
-            return Err(err(ErrorCode::InvalidState, "已确认的 VPN 接管变更正在执行"));
+        if self
+            .pending_capture
+            .as_ref()
+            .is_some_and(|pending| pending.approved.is_some())
+        {
+            return Err(err(
+                ErrorCode::InvalidState,
+                "已确认的 VPN 接管变更正在执行",
+            ));
         }
         let next_revision = self
             .revision
@@ -198,25 +225,39 @@ pub fn managed_android_capture_plan<S: System>(
 ) -> io::Result<Option<AndroidCapturePlan>> {
     let state = ManagedPolicyState::load(system)?;
     if let Some(scope) = state.restoring_capture {
-        return Ok(Some(AndroidCapturePlan { scope, activating: false }));
+        return Ok(Some(AndroidCapturePlan {
+            scope,
+            activating: false,
+        }));
     }
     if let Some(approved) = state.pending_capture.and_then(|pending| pending.approved) {
         return Ok(Some(AndroidCapturePlan {
-            scope: if allow_activation { approved.desired } else { approved.previous },
+            scope: if allow_activation {
+                approved.desired
+            } else {
+                approved.previous
+            },
             activating: allow_activation,
         }));
     }
     Ok(state
         .committed_capture
         .filter(|_| android_route_packages(&state.current).next().is_some())
-        .map(|scope| AndroidCapturePlan { scope, activating: false }))
+        .map(|scope| AndroidCapturePlan {
+            scope,
+            activating: false,
+        }))
 }
 
 fn android_route_packages(config: &PolicyConfig) -> impl Iterator<Item = &String> {
-    config.app_routes.iter().flatten().filter_map(|rule| match (&rule.selector, &rule.action) {
-        (AppSelector::AndroidPackage(package), AppAction::Route(_)) => Some(package),
-        _ => None,
-    })
+    config
+        .app_routes
+        .iter()
+        .flatten()
+        .filter_map(|rule| match (&rule.selector, &rule.action) {
+            (AppSelector::AndroidPackage(package), AppAction::Route(_)) => Some(package),
+            _ => None,
+        })
 }
 
 fn digest(value: &impl Serialize, max: usize) -> Result<[u8; 32], WireError> {
@@ -303,7 +344,9 @@ impl<T: Transport, S: System> Node<T, S> {
         }) {
             return Ok(self.awaiting_capture(pending));
         }
-        state.receipts.iter()
+        state
+            .receipts
+            .iter()
             .find(|saved| saved.publisher == peer && saved.operation.operation_id == operation_id)
             .map(|receipt| receipt.operation.clone())
             .ok_or_else(|| err(ErrorCode::NotFound, "找不到该配置操作"))
@@ -452,7 +495,17 @@ impl<T: Transport, S: System> Node<T, S> {
             ));
         }
         let config_digest = digest(candidate, MAX_POLICY_BYTES)?;
-        let (config, activation, warnings) = self.checked_policy(candidate)?;
+        let (config, activation, mut warnings) = self.checked_policy(candidate)?;
+        let capture = if activation == Activation::VpnRebuild {
+            let scope = self.protected_capture()?;
+            if !scope.full {
+                warnings.push("VPN 将接管所有未排除的应用流量".into());
+            }
+            warnings.push("设备所有者需要确认。VPN 重建期间活动连接可能中断".into());
+            Some(scope)
+        } else {
+            None
+        };
         let now = self.system.now();
         let preview = PolicyPreview {
             target: self.me(),
@@ -488,6 +541,7 @@ impl<T: Transport, S: System> Node<T, S> {
         state.previews.push_back(PreviewEntry {
             publisher: peer,
             preview: preview.clone(),
+            capture,
         });
         self.store_managed_policy(state)?;
         Ok(preview)
@@ -526,28 +580,46 @@ impl<T: Transport, S: System> Node<T, S> {
 
         let apply = || {
             let preview = &publication.preview;
-            if !state.previews.iter().any(|entry| entry.publisher == peer && &entry.preview == preview) {
-                return Err(err(ErrorCode::InvalidState, "目标节点的配置预检不存在或已过期"));
-            }
+            let entry = state
+                .previews
+                .iter()
+                .find(|entry| entry.publisher == peer && &entry.preview == preview)
+                .ok_or_else(|| err(ErrorCode::InvalidState, "目标节点的配置预检不存在或已过期"))?;
             let (candidate, activation) = self.recheck_candidate(publication)?;
             if activation != preview.activation {
                 return Err(err(ErrorCode::InvalidState, "配置影响已变化，请重新预检"));
             }
-            if activation == Activation::VpnRebuild && state.pending_capture.is_some() {
-                return Err(err(ErrorCode::InvalidState, "已有 VPN 接管变更等待本机处理"));
+            if activation == Activation::VpnRebuild {
+                if state.pending_capture.is_some() {
+                    return Err(err(
+                        ErrorCode::InvalidState,
+                        "已有 VPN 接管变更等待本机处理",
+                    ));
+                }
+                if entry.capture.as_ref() != Some(&self.protected_capture()?) {
+                    return Err(err(
+                        ErrorCode::InvalidState,
+                        "VPN 接管范围已变化，请重新预检",
+                    ));
+                }
             }
-            Ok((candidate, activation))
+            Ok((candidate, entry.capture.clone()))
         };
         let error = match apply() {
-            Ok((_, Activation::VpnRebuild)) => {
-                let pending = PendingCapture { signed: signed.clone(), publication_digest, approved: None };
+            Ok((_, Some(expected_capture))) => {
+                let pending = PendingCapture {
+                    signed: signed.clone(),
+                    publication_digest,
+                    expected_capture,
+                    approved: None,
+                };
                 let operation = self.awaiting_capture(&pending);
                 state.pending_capture = Some(pending);
                 self.store_managed_policy(state)?;
                 self.record_managed_policy_event(&operation);
                 return Ok(operation);
             }
-            Ok((candidate, Activation::HotUpdate)) => state.replace(candidate, true).err(),
+            Ok((candidate, None)) => state.replace(candidate, true).err(),
             Err(error) => Some(error),
         };
         self.save_policy_receipt(state, peer, operation_id, publication_digest, error)
@@ -569,7 +641,8 @@ impl<T: Transport, S: System> Node<T, S> {
             return Err(err(ErrorCode::Denied, "配置签名身份、目标或授权版本不匹配"));
         }
         if !signed.verifies_signature()
-            || publication.preview.config_digest != digest(&publication.candidate, MAX_POLICY_BYTES)?
+            || publication.preview.config_digest
+                != digest(&publication.candidate, MAX_POLICY_BYTES)?
         {
             return Err(err(ErrorCode::Denied, "配置签名或摘要无效"));
         }
@@ -582,7 +655,10 @@ impl<T: Transport, S: System> Node<T, S> {
     ) -> Result<(PolicyConfig, Activation), WireError> {
         let preview = &publication.preview;
         if self.managed_policy_revision() != preview.expected_revision {
-            return Err(err(ErrorCode::InvalidState, "基础配置版本已变化，请重新预检"));
+            return Err(err(
+                ErrorCode::InvalidState,
+                "基础配置版本已变化，请重新预检",
+            ));
         }
         if preview.expires_at.0 <= self.system.now().0 {
             return Err(err(ErrorCode::InvalidState, "目标节点的配置预检已过期"));
@@ -603,10 +679,36 @@ impl<T: Transport, S: System> Node<T, S> {
             return Err(err(ErrorCode::Denied, "待执行配置的签名摘要已变化"));
         }
         let preview = &pending.signed.publication.preview;
-        if preview.expires_at.0 <= self.system.now().0 || self.managed_policy_revision() != preview.expected_revision {
-            return Err(err(ErrorCode::InvalidState, "基础配置版本已变化或预检已过期"));
+        if preview.expires_at.0 <= self.system.now().0
+            || self.managed_policy_revision() != preview.expected_revision
+        {
+            return Err(err(
+                ErrorCode::InvalidState,
+                "基础配置版本已变化或预检已过期",
+            ));
         }
         Ok(())
+    }
+
+    fn protected_capture(&self) -> Result<AndroidCapture, WireError> {
+        let observation = self
+            .managed_platform
+            .borrow()
+            .as_ref()
+            .and_then(|adapter| adapter.observe_capture())
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::UnsupportedVersion,
+                    "无法确认当前 Android VPN 接管范围",
+                )
+            })?;
+        if !observation.protected {
+            return Err(err(
+                ErrorCode::InvalidState,
+                "VPN 重建需要系统始终开启 VPN 并阻止未使用 VPN 的连接",
+            ));
+        }
+        Ok(observation.scope)
     }
 
     fn awaiting_capture(&self, pending: &PendingCapture) -> PolicyOperation {
@@ -630,14 +732,19 @@ impl<T: Transport, S: System> Node<T, S> {
         Ok(())
     }
 
-    pub(crate) fn managed_policy_pending(&self) -> Result<Option<PendingPolicyConfirmation>, WireError> {
+    pub(crate) fn managed_policy_pending(
+        &self,
+    ) -> Result<Option<PendingPolicyConfirmation>, WireError> {
         self.refresh_unconfirmed_capture()?;
-        Ok(self.managed_policy.borrow().pending_capture.as_ref().map(|pending| {
-            PendingPolicyConfirmation {
+        Ok(self
+            .managed_policy
+            .borrow()
+            .pending_capture
+            .as_ref()
+            .map(|pending| PendingPolicyConfirmation {
                 publication: pending.signed.publication.clone(),
                 confirmed: pending.approved.is_some(),
-            }
-        }))
+            }))
     }
 
     pub(crate) fn managed_policy_confirm(
@@ -658,7 +765,10 @@ impl<T: Transport, S: System> Node<T, S> {
             return Ok(self.awaiting_capture(pending));
         }
         if !approve {
-            return self.reject_capture(state, err(ErrorCode::Denied, "目标设备所有者拒绝了 VPN 接管变更"));
+            return self.reject_capture(
+                state,
+                err(ErrorCode::Denied, "目标设备所有者拒绝了 VPN 接管变更"),
+            );
         }
 
         let platform = self.managed_platform.borrow().clone();
@@ -666,25 +776,41 @@ impl<T: Transport, S: System> Node<T, S> {
             self.recheck_capture_authorization(pending)?;
             let (candidate, activation) = self.recheck_candidate(&pending.signed.publication)?;
             if activation != Activation::VpnRebuild {
-                return Err(err(ErrorCode::InvalidState, "VPN 接管范围已经变化，请重新预检"));
+                return Err(err(
+                    ErrorCode::InvalidState,
+                    "VPN 接管范围已经变化，请重新预检",
+                ));
             }
-            if candidate.app_routes.iter().flatten().any(|rule| matches!(rule.action, AppAction::BypassCapture)) {
-                return Err(err(ErrorCode::UnsupportedVersion, "远程策略不能为 Android 应用取消 VPN 接管"));
+            if candidate
+                .app_routes
+                .iter()
+                .flatten()
+                .any(|rule| matches!(rule.action, AppAction::BypassCapture))
+            {
+                return Err(err(
+                    ErrorCode::UnsupportedVersion,
+                    "远程策略不能为 Android 应用取消 VPN 接管",
+                ));
             }
-            let Some(observation) = platform.as_ref().and_then(|adapter| adapter.observe_capture()) else {
-                return Err(err(ErrorCode::UnsupportedVersion, "无法确认当前 Android VPN 接管范围"));
-            };
-            if !observation.protected {
-                return Err(err(ErrorCode::InvalidState, "VPN 重建需要系统始终开启 VPN 并阻止未使用 VPN 的连接"));
+            let previous = self.protected_capture()?;
+            if previous != pending.expected_capture {
+                return Err(err(
+                    ErrorCode::InvalidState,
+                    "VPN 接管范围已变化，请重新预检",
+                ));
             }
-            let previous = observation.scope;
             let mut desired = previous.clone();
             desired.full = true;
-            for package in android_route_packages(&candidate).chain(android_route_packages(&state.current)) {
+            for package in
+                android_route_packages(&candidate).chain(android_route_packages(&state.current))
+            {
                 desired.bypass.remove(package);
             }
             if desired == previous {
-                return Err(err(ErrorCode::InvalidState, "实际 VPN 接管范围无需重建，请重新预检"));
+                return Err(err(
+                    ErrorCode::InvalidState,
+                    "实际 VPN 接管范围无需重建，请重新预检",
+                ));
             }
             Ok(ConfirmedCapture { previous, desired })
         })();
@@ -693,11 +819,18 @@ impl<T: Transport, S: System> Node<T, S> {
             Err(error) => return self.reject_capture(state, error),
         };
         let operation = self.awaiting_capture(pending);
-        state.pending_capture.as_mut().expect("matched pending capture").approved = Some(approved.clone());
+        state
+            .pending_capture
+            .as_mut()
+            .expect("matched pending capture")
+            .approved = Some(approved.clone());
         self.store_managed_policy(state.clone())?;
         // The adapter prepares a replacement TUN before stopping the existing one.
         // A synchronous failure means Android left the existing TUN in place.
-        if let Err(error) = platform.expect("required capture adapter").rebuild_capture(&approved.desired) {
+        if let Err(error) = platform
+            .expect("required capture adapter")
+            .rebuild_capture(&approved.previous, &approved.desired)
+        {
             return self.reject_capture(state, error);
         }
         Ok(operation)
@@ -707,13 +840,23 @@ impl<T: Transport, S: System> Node<T, S> {
     /// An error leaves the new TUN unopened by the forwarding runtime.
     pub fn reconcile_managed_capture_startup(&self) -> Result<(), WireError> {
         let mut state = self.managed_policy.borrow().clone();
-        let observed = self.managed_platform.borrow().as_ref().and_then(|adapter| adapter.observe_capture());
+        let observed = self
+            .managed_platform
+            .borrow()
+            .as_ref()
+            .and_then(|adapter| adapter.observe_capture());
         if let Some(restoring) = &state.restoring_capture {
-            if observed.as_ref().is_some_and(|actual| actual.scope.covers(restoring)) {
+            if observed
+                .as_ref()
+                .is_some_and(|actual| actual.scope.covers(restoring))
+            {
                 state.restoring_capture = None;
                 return self.store_managed_policy(state);
             }
-            return Err(err(ErrorCode::InvalidState, "Android 尚未恢复原有 VPN 接管范围"));
+            return Err(err(
+                ErrorCode::InvalidState,
+                "Android 尚未恢复原有 VPN 接管范围",
+            ));
         }
         let Some(pending) = state.pending_capture.take() else {
             return Ok(());
@@ -723,36 +866,67 @@ impl<T: Transport, S: System> Node<T, S> {
         };
         let activation = (|| {
             self.recheck_capture_authorization(&pending)?;
-            if !observed.as_ref().is_some_and(|actual| actual.activating && actual.protected
-                && actual.scope.covers(&approved.desired)) {
-                return Err(err(ErrorCode::InvalidState, "Android 无法确认新接管范围和持续阻断状态"));
+            if !observed.as_ref().is_some_and(|actual| {
+                actual.activating && actual.protected && actual.scope.covers(&approved.desired)
+            }) {
+                return Err(err(
+                    ErrorCode::InvalidState,
+                    "Android 无法确认新接管范围和持续阻断状态",
+                ));
             }
             let (candidate, method) = self.recheck_candidate(&pending.signed.publication)?;
             if method != Activation::HotUpdate {
-                return Err(err(ErrorCode::InvalidState, "Android 实际接管范围无法执行已确认配置"));
+                return Err(err(
+                    ErrorCode::InvalidState,
+                    "Android 实际接管范围无法执行已确认配置",
+                ));
             }
             state.replace(candidate, true)
         })();
         let error = activation.err();
-        let requires_restore = error.is_some() && !observed.as_ref()
-            .is_some_and(|actual| !actual.activating && actual.scope.covers(&approved.previous));
+        let requires_restore = error.is_some()
+            && !observed.as_ref().is_some_and(|actual| {
+                !actual.activating && actual.scope.covers(&approved.previous)
+            });
         if error.is_none() {
             state.committed_capture = Some(approved.desired.clone());
         } else if requires_restore {
             state.restoring_capture = Some(approved.previous.clone());
         }
         let publication = &pending.signed.publication;
-        self.save_policy_receipt(state, publication.publisher, publication.operation_id, pending.publication_digest, error)?;
+        self.save_policy_receipt(
+            state,
+            publication.publisher,
+            publication.operation_id,
+            pending.publication_digest,
+            error,
+        )?;
         if requires_restore {
-            return Err(err(ErrorCode::InvalidState, "接管变更未生效，正在恢复原有 VPN 接管范围"));
+            return Err(err(
+                ErrorCode::InvalidState,
+                "接管变更未生效，正在恢复原有 VPN 接管范围",
+            ));
         }
         Ok(())
     }
 
-    fn reject_capture(&self, mut state: ManagedPolicyState, error: WireError) -> Result<PolicyOperation, WireError> {
-        let pending = state.pending_capture.take().expect("stored pending capture");
+    fn reject_capture(
+        &self,
+        mut state: ManagedPolicyState,
+        error: WireError,
+    ) -> Result<PolicyOperation, WireError> {
+        let pending = state
+            .pending_capture
+            .take()
+            .expect("stored pending capture");
         let publication = &pending.signed.publication;
-        self.save_policy_receipt(state, publication.publisher, publication.operation_id, pending.publication_digest, Some(error))
+        self.save_policy_receipt(
+            state,
+            publication.publisher,
+            publication.operation_id,
+            pending.publication_digest,
+            Some(error),
+        )
     }
 
     fn save_policy_receipt(
@@ -767,7 +941,11 @@ impl<T: Transport, S: System> Node<T, S> {
             operation_id,
             target: self.me(),
             active_revision: state.revision,
-            status: if error.is_none() { PolicyOperationStatus::Applied } else { PolicyOperationStatus::Rejected },
+            status: if error.is_none() {
+                PolicyOperationStatus::Applied
+            } else {
+                PolicyOperationStatus::Rejected
+            },
             error,
         };
         state.record(Receipt {

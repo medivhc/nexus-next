@@ -84,7 +84,8 @@ pub struct AndroidCaptureObservation {
 }
 
 type CaptureObserver = dyn Fn() -> Option<AndroidCaptureObservation> + Send + Sync;
-type CaptureRebuilder = dyn Fn(&AndroidCapture) -> Result<(), WireError> + Send + Sync;
+type CaptureRebuilder =
+    dyn Fn(&AndroidCapture, &AndroidCapture) -> Result<(), WireError> + Send + Sync;
 
 #[derive(Clone)]
 pub struct ManagedPlatform {
@@ -108,7 +109,10 @@ impl ManagedPlatform {
     pub fn with_android_capture(
         mut self,
         observe: impl Fn() -> Option<AndroidCaptureObservation> + Send + Sync + 'static,
-        rebuild: impl Fn(&AndroidCapture) -> Result<(), WireError> + Send + Sync + 'static,
+        rebuild: impl Fn(&AndroidCapture, &AndroidCapture) -> Result<(), WireError>
+            + Send
+            + Sync
+            + 'static,
     ) -> Self {
         self.capture = Some((Arc::new(observe), Arc::new(rebuild)));
         self
@@ -119,11 +123,18 @@ impl ManagedPlatform {
         observe()
     }
 
-    pub(crate) fn rebuild_capture(&self, desired: &AndroidCapture) -> Result<(), WireError> {
+    pub(crate) fn rebuild_capture(
+        &self,
+        previous: &AndroidCapture,
+        desired: &AndroidCapture,
+    ) -> Result<(), WireError> {
         let (_, rebuild) = self.capture.as_ref().ok_or_else(|| {
-            err(ErrorCode::UnsupportedVersion, "此平台不支持安全重建接管范围")
+            err(
+                ErrorCode::UnsupportedVersion,
+                "此平台不支持安全重建接管范围",
+            )
         })?;
-        rebuild(desired)
+        rebuild(previous, desired)
     }
 }
 
