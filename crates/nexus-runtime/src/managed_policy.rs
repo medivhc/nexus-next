@@ -1,0 +1,595 @@
+//! Versioned, target-owned network policy (R125).
+
+use crate::{
+    err, exit_policy::{ExitPolicyConfig, ExitPolicyState, Tag}, internal, load, save, Node,
+    TunRouting, KEY_DNS_RULES, KEY_ROUTES, KEY_ROUTES_LKG,
+};
+use nexus_core_proto::{NodeId, Timestamp};
+use nexus_drive_core::Hash;
+use nexus_fabric::Transport;
+use nexus_net_core::{
+    dns_policy::{DnsAction, DnsRuleTable},
+    route::{self, Decision, Matcher, Outbound, Rule},
+    RouteTable, Target,
+};
+use nexus_sys::System;
+use nexus_wire::{
+    management::{
+        Activation, AppAction, AppSelector, PolicyConfig, PolicyOperation, PolicyOperationStatus,
+        PolicyPreview, PolicySnapshot, SignedPolicyPublication, MAX_POLICY_BYTES,
+    },
+    ErrorCode, WireError,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    io,
+};
+use tokio::sync::oneshot;
+
+pub(crate) const KEY_MANAGED_POLICY: &str = "managed-network-policy-v1";
+const MAX_POLICY_RULES: usize = 512;
+const MAX_PREVIEWS: usize = 64;
+const MAX_PREVIEWS_PER_PUBLISHER: usize = 8;
+const MAX_RECEIPTS: usize = 128;
+const PREVIEW_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+
+#[derive(Clone, Serialize, Deserialize)]
+struct PreviewEntry {
+    publisher: NodeId,
+    preview: PolicyPreview,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Receipt {
+    publisher: NodeId,
+    publication_digest: [u8; 32],
+    operation: PolicyOperation,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(crate) struct ManagedPolicyState {
+    pub(crate) revision: u64,
+    current: PolicyConfig,
+    exit_tags: BTreeMap<String, Tag>,
+    previous: Option<PolicySnapshot>,
+    route_lkg: Option<RouteTable>,
+    previews: VecDeque<PreviewEntry>,
+    receipts: VecDeque<Receipt>,
+}
+
+impl ManagedPolicyState {
+    pub(crate) fn load<S: System>(system: &S) -> io::Result<Self> {
+        if let Some(state) = load(system, KEY_MANAGED_POLICY)? {
+            return Ok(state);
+        }
+
+        let routes = load::<_, RouteTable>(system, KEY_ROUTES)?.unwrap_or_default();
+        let dns_rules = load::<_, DnsRuleTable>(system, KEY_DNS_RULES)?.unwrap_or_default();
+        let exit = ExitPolicyState::load(system)?.config;
+        Ok(Self {
+            current: PolicyConfig {
+                routes: routes.rules,
+                dns_rules: dns_rules.rules,
+                exit_policies: exit.policies,
+                app_routes: None,
+            },
+            exit_tags: exit.tags,
+            route_lkg: load(system, KEY_ROUTES_LKG)?,
+            ..Self::default()
+        })
+    }
+
+    pub(crate) fn routes(&self) -> RouteTable {
+        RouteTable { rules: self.current.routes.clone() }
+    }
+
+    pub(crate) fn dns_rules(&self) -> DnsRuleTable {
+        DnsRuleTable { rules: self.current.dns_rules.clone() }
+    }
+
+    pub(crate) fn exit_config(&self) -> ExitPolicyConfig {
+        ExitPolicyConfig {
+            tags: self.exit_tags.clone(),
+            policies: self.current.exit_policies.clone(),
+        }
+    }
+
+    fn snapshot(&self) -> PolicySnapshot {
+        PolicySnapshot { active_revision: self.revision, config: self.current.clone() }
+    }
+
+    fn replace(&mut self, candidate: PolicyConfig, remember_routes: bool) -> Result<(), WireError> {
+        let next_revision = self.revision.checked_add(1)
+            .ok_or_else(|| err(ErrorCode::InvalidState, "网络配置版本已耗尽"))?;
+        self.previous = Some(self.snapshot());
+        if remember_routes {
+            self.route_lkg = Some(self.routes());
+        }
+        self.current = candidate;
+        self.revision = next_revision;
+        self.previews.clear();
+        Ok(())
+    }
+
+    fn record(&mut self, receipt: Receipt) {
+        self.receipts.push_back(receipt);
+        if self.receipts.len() > MAX_RECEIPTS {
+            self.receipts.pop_front();
+        }
+    }
+}
+
+/// A managed Android route keeps the package in the full-capture VPN across restarts.
+pub fn managed_android_capture<S: System>(system: &S) -> io::Result<Vec<String>> {
+    let state = load::<_, ManagedPolicyState>(system, KEY_MANAGED_POLICY)?;
+    Ok(state.into_iter().flat_map(|state| state.current.app_routes.unwrap_or_default()).filter_map(|rule| {
+        match (rule.selector, rule.action) {
+            (AppSelector::AndroidPackage(package), AppAction::Route(_)) => Some(package),
+            _ => None,
+        }
+    }).collect())
+}
+
+fn digest(value: &impl Serialize, max: usize) -> Result<[u8; 32], WireError> {
+    let bytes = postcard::to_allocvec(value).map_err(internal)?;
+    if bytes.len() > max {
+        return Err(err(ErrorCode::InvalidInput, "配置超过大小限制"));
+    }
+    Ok(Hash::of(&bytes).0)
+}
+
+fn normalize_matcher(matcher: &Matcher) -> Result<Matcher, WireError> {
+    let normalized = match matcher {
+        Matcher::Domain(domain) => Matcher::parse_domain(domain),
+        Matcher::DomainExact(domain) => Matcher::parse_domain_exact(domain),
+        Matcher::Cidr { net, prefix } => Matcher::parse_cidr(&format!("{net}/{prefix}")),
+    }.map_err(|message| err(ErrorCode::InvalidInput, message))?;
+    if let Matcher::Domain(name) | Matcher::DomainExact(name) = &normalized {
+        if name.len() > 253 || name.split('.').any(|label| label.len() > 63) {
+            return Err(err(ErrorCode::InvalidInput, "规则中的域名过长"));
+        }
+    }
+    Ok(normalized)
+}
+
+pub(crate) fn normalize_route_matchers(rules: &mut [Rule]) -> Result<(), WireError> {
+    for rule in rules {
+        rule.matcher = normalize_matcher(&rule.matcher)?;
+    }
+    Ok(())
+}
+
+fn domains_overlap(left: &Matcher, right: &Matcher) -> bool {
+    fn contains(outer: &Matcher, inner: &Matcher) -> bool {
+        let inner = match inner {
+            Matcher::Domain(name) | Matcher::DomainExact(name) => name,
+            Matcher::Cidr { .. } => return false,
+        };
+        match outer {
+            Matcher::Domain(name) => inner == name || inner.strip_suffix(name).is_some_and(|prefix| prefix.ends_with('.')),
+            Matcher::DomainExact(name) => inner == name,
+            Matcher::Cidr { .. } => false,
+        }
+    }
+    contains(left, right) || contains(right, left)
+}
+
+fn hard_outbound(action: &Outbound) -> bool {
+    matches!(action, Outbound::Policy(_) | Outbound::Reject)
+}
+
+impl<T: Transport, S: System> Node<T, S> {
+    pub(crate) fn managed_policy_revision(&self) -> u64 {
+        self.managed_policy.borrow().revision
+    }
+
+    pub(crate) fn managed_policy_get(&self, previous: bool) -> Result<PolicySnapshot, WireError> {
+        let state = self.managed_policy.borrow();
+        if previous {
+            state.previous.clone().ok_or_else(|| err(ErrorCode::NotFound, "没有可回滚的网络配置"))
+        } else {
+            Ok(state.snapshot())
+        }
+    }
+
+    pub(crate) fn managed_policy_operation(&self, operation_id: [u8; 16], peer: NodeId) -> Result<PolicyOperation, WireError> {
+        self.managed_policy.borrow().receipts.iter()
+            .find(|saved| saved.publisher == peer && saved.operation.operation_id == operation_id)
+            .map(|receipt| receipt.operation.clone())
+            .ok_or_else(|| err(ErrorCode::NotFound, "找不到该配置操作"))
+    }
+
+    fn normalize_policy_outbound(&self, outbound: &mut Outbound, config: &PolicyConfig) -> Result<(), WireError> {
+        match outbound {
+            Outbound::Direct | Outbound::Reject => {}
+            Outbound::Exit(device) => *device = self.policy_exit_node(device)?.to_string(),
+            Outbound::Policy(name) if config.exit_policies.contains_key(name) => {}
+            Outbound::Policy(name) => return Err(err(ErrorCode::InvalidInput, format!("没有出口策略 {name}"))),
+            Outbound::Socks5(upstream) => {
+                if Target::parse(upstream).is_none_or(|target| target.port == 0) {
+                    return Err(err(ErrorCode::InvalidInput, "SOCKS5 上游必须包含合法主机和端口"));
+                }
+            }
+            Outbound::Adaptive(exits) => {
+                if exits.is_empty() || exits.len() > MAX_POLICY_RULES {
+                    return Err(err(ErrorCode::InvalidInput, "自适应规则缺少出口或出口过多"));
+                }
+                for exit in exits {
+                    *exit = self.policy_exit_node(exit)?.to_string();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn policy_exit_node(&self, name: &str) -> Result<NodeId, WireError> {
+        let device = self.resolve(name)?;
+        if device.node_id == self.me() {
+            return Err(err(ErrorCode::InvalidInput, "本机不能作为自身的 Nexus 出口"));
+        }
+        Ok(device.node_id)
+    }
+
+    fn checked_policy(&self, candidate: &PolicyConfig) -> Result<(PolicyConfig, Activation, Vec<String>), WireError> {
+        let count = candidate.routes.len() + candidate.dns_rules.len() + candidate.exit_policies.len()
+            + candidate.app_routes.as_ref().map_or(0, Vec::len);
+        if count > MAX_POLICY_RULES {
+            return Err(err(ErrorCode::InvalidInput, "网络配置规则过多"));
+        }
+        let mut config = candidate.clone();
+        for (name, constraint) in &mut config.exit_policies {
+            self.normalize_exit_constraint(name, constraint, true)?;
+        }
+        let mut routes = std::mem::take(&mut config.routes);
+        for route in &mut routes {
+            route.matcher = normalize_matcher(&route.matcher)?;
+            self.normalize_policy_outbound(&mut route.outbound, &config)?;
+        }
+        config.routes = routes;
+        let mut dns_ids = BTreeSet::new();
+        for rule in &mut config.dns_rules {
+            if rule.id.trim().is_empty() || rule.id.len() > 128 || !dns_ids.insert(&rule.id) {
+                return Err(err(ErrorCode::InvalidInput, "DNS 规则标识无效或重复"));
+            }
+            rule.matcher = normalize_matcher(&rule.matcher)?;
+            if matches!(rule.matcher, Matcher::Cidr { .. }) {
+                return Err(err(ErrorCode::InvalidInput, "DNS 规则需要域名选择器"));
+            }
+            if let DnsAction::Override { ips, .. } = &rule.action {
+                if ips.is_empty() || ips.len() > 32 {
+                    return Err(err(ErrorCode::InvalidInput, "DNS 改写需要 1 到 32 个地址"));
+                }
+                // Returning a real IP would erase the domain used for forwarding policy.
+                if config.routes.iter().any(|route| route.outbound != Outbound::Direct && domains_overlap(&rule.matcher, &route.matcher)) {
+                    return Err(err(ErrorCode::InvalidInput, "DNS 地址改写会绕过匹配域名的路由策略"));
+                }
+            }
+        }
+
+        let mut activation = Activation::HotUpdate;
+        if let Some(mut rules) = config.app_routes.take() {
+            let mut selectors = BTreeSet::new();
+            for rule in &mut rules {
+                if !selectors.insert(rule.selector.clone()) {
+                    return Err(err(ErrorCode::InvalidInput, "应用绑定重复"));
+                }
+                if let AppAction::Route(outbound) = &mut rule.action {
+                    self.normalize_policy_outbound(outbound, &config)?;
+                }
+                if self.validate_managed_app(rule)? == Activation::VpnRebuild {
+                    activation = Activation::VpnRebuild;
+                }
+                if matches!(rule.action, AppAction::BypassCapture) {
+                    activation = Activation::VpnRebuild;
+                }
+            }
+            config.app_routes = Some(rules);
+        }
+        let warnings = route::audit_rules(&config.routes).issues.into_iter()
+            .take(16).map(|issue| issue.message).collect();
+        Ok((config, activation, warnings))
+    }
+
+    fn closes_flows(&self, candidate: &PolicyConfig) -> bool {
+        let state = self.managed_policy.borrow();
+        let current = &state.current;
+        (candidate.routes != current.routes && candidate.routes.iter().any(|route| hard_outbound(&route.outbound)))
+            || candidate.exit_policies != current.exit_policies
+            || (candidate.app_routes != current.app_routes && candidate.app_routes.iter().flatten().any(|rule| {
+                matches!(&rule.action, AppAction::Route(outbound) if hard_outbound(outbound))
+            }))
+    }
+
+    pub(crate) fn managed_policy_preview(
+        &self, peer: NodeId, grant_revision: u64, expected_revision: u64, candidate: &PolicyConfig,
+    ) -> Result<PolicyPreview, WireError> {
+        let mut state = self.managed_policy.borrow().clone();
+        if state.revision != expected_revision {
+            return Err(err(ErrorCode::InvalidState, "基础配置版本已变化，请重新读取"));
+        }
+        let config_digest = digest(candidate, MAX_POLICY_BYTES)?;
+        let (config, activation, warnings) = self.checked_policy(candidate)?;
+        let now = self.system.now();
+        let preview = PolicyPreview {
+            expected_revision,
+            config_digest,
+            grant_revision,
+            expires_at: Timestamp(now.0.saturating_add(PREVIEW_TTL_MS)),
+            activation,
+            closes_disallowed_flows: self.closes_flows(&config),
+            warnings,
+        };
+        state.previews.retain(|entry| entry.preview.expires_at.0 > now.0);
+        if state.previews.iter().filter(|entry| entry.publisher == peer).count() == MAX_PREVIEWS_PER_PUBLISHER {
+            if let Some(index) = state.previews.iter().position(|entry| entry.publisher == peer) {
+                state.previews.remove(index);
+            }
+        }
+        if state.previews.len() == MAX_PREVIEWS {
+            state.previews.pop_front();
+        }
+        state.previews.push_back(PreviewEntry { publisher: peer, preview: preview.clone() });
+        self.store_managed_policy(state)?;
+        Ok(preview)
+    }
+
+    pub(crate) fn managed_policy_apply(
+        &self, peer: NodeId, grant_revision: u64, signed: &SignedPolicyPublication,
+    ) -> Result<PolicyOperation, WireError> {
+        let publication = &signed.publication;
+        if publication.publisher != peer || publication.target != self.me()
+            || Some(publication.network) != self.trust.borrow().root || publication.preview.grant_revision != grant_revision
+        {
+            return Err(err(ErrorCode::Denied, "配置签名身份、目标或授权版本不匹配"));
+        }
+        let config_digest = digest(&publication.candidate, MAX_POLICY_BYTES)?;
+        let publication_digest = digest(signed, MAX_POLICY_BYTES + 16 * 1024)?;
+        if !signed.verifies_signature() || publication.preview.config_digest != config_digest {
+            return Err(err(ErrorCode::Denied, "配置签名或摘要无效"));
+        }
+        let mut state = self.managed_policy.borrow().clone();
+        let operation_id = publication.operation_id;
+        if let Some(receipt) = state.receipts.iter().find(|entry| entry.publisher == peer && entry.operation.operation_id == operation_id) {
+            if receipt.publication_digest != publication_digest {
+                return Err(err(ErrorCode::InvalidState, "已使用的配置操作标识"));
+            }
+            return Ok(receipt.operation.clone());
+        }
+
+        let apply = || {
+            let preview = &publication.preview;
+            if state.revision != preview.expected_revision {
+                return Err(err(ErrorCode::InvalidState, "基础配置版本已变化，请重新预检"));
+            }
+            if preview.expires_at.0 <= self.system.now().0
+                || !state.previews.iter().any(|entry| entry.publisher == peer && &entry.preview == preview)
+            {
+                return Err(err(ErrorCode::InvalidState, "目标节点的配置预检不存在或已过期"));
+            }
+            let (candidate, activation, _) = self.checked_policy(&publication.candidate)?;
+            if activation != preview.activation || self.closes_flows(&candidate) != preview.closes_disallowed_flows {
+                return Err(err(ErrorCode::InvalidState, "配置影响已变化，请重新预检"));
+            }
+            if activation == Activation::VpnRebuild {
+                return Err(err(ErrorCode::InvalidState, "该变更需要在目标设备本机确认并重建 VPN"));
+            }
+            Ok(candidate)
+        };
+
+        let error = match apply() {
+            Ok(candidate) => state.replace(candidate, true).err(),
+            Err(error) => Some(error),
+        };
+        let operation = PolicyOperation {
+            operation_id,
+            target: self.me(),
+            active_revision: state.revision,
+            status: if error.is_none() { PolicyOperationStatus::Applied } else { PolicyOperationStatus::Rejected },
+            error,
+        };
+        state.record(Receipt { publisher: peer, publication_digest, operation: operation.clone() });
+        if operation.status == PolicyOperationStatus::Applied {
+            self.install_managed_policy(state)?;
+        } else {
+            self.store_managed_policy(state)?;
+        }
+        self.record_managed_policy_event(&operation);
+        Ok(operation)
+    }
+
+    fn store_managed_policy(&self, state: ManagedPolicyState) -> Result<(), WireError> {
+        save(&self.system, KEY_MANAGED_POLICY, &state).map_err(internal)?;
+        *self.managed_policy.borrow_mut() = state;
+        Ok(())
+    }
+
+    fn install_managed_policy(&self, state: ManagedPolicyState) -> Result<(), WireError> {
+        let routes = state.routes();
+        let dns = state.dns_rules();
+        let exit = state.exit_config();
+        let revision = state.revision;
+        self.store_managed_policy(state)?;
+        *self.routes.borrow_mut() = routes;
+        *self.dns_rules.borrow_mut() = dns;
+        self.exit_policy.borrow_mut().config = exit;
+        self.policy_revision.set(revision);
+        self.close_disallowed_policy_flows();
+        Ok(())
+    }
+
+    pub(crate) fn replace_local_routes(
+        &self, mut routes: RouteTable, remember_routes: bool,
+    ) -> Result<route::RuleAudit, WireError> {
+        normalize_route_matchers(&mut routes.rules)?;
+        let audit = if remember_routes { route::audit_rules(&routes.rules) } else { route::RuleAudit::default() };
+        let mut state = self.managed_policy.borrow().clone();
+        let mut candidate = state.current.clone();
+        candidate.routes = routes.rules;
+        state.replace(candidate, remember_routes)?;
+        self.install_managed_policy(state)?;
+        Ok(audit)
+    }
+
+    pub(crate) fn rollback_local_routes(&self) -> Result<(), WireError> {
+        let routes = self.managed_policy.borrow().route_lkg.clone()
+            .ok_or_else(|| err(ErrorCode::NotFound, "没有可回滚的上一版规则快照"))?;
+        for route in &routes.rules {
+            if let Outbound::Policy(name) = &route.outbound {
+                if !self.exit_policy.borrow().has_policy(name) {
+                    return Err(err(ErrorCode::InvalidState, "上一版规则引用了已删除的出口策略"));
+                }
+            }
+        }
+        self.replace_local_routes(routes, false).map(drop)
+    }
+
+    pub(crate) fn replace_local_dns(&self, dns: DnsRuleTable) -> Result<(), WireError> {
+        let mut state = self.managed_policy.borrow().clone();
+        let mut candidate = state.current.clone();
+        candidate.dns_rules = dns.rules;
+        state.replace(candidate, false)?;
+        self.install_managed_policy(state)
+    }
+
+    pub(crate) fn replace_local_exit_config(&self, exit: ExitPolicyConfig) -> Result<(), WireError> {
+        let mut state = self.managed_policy.borrow().clone();
+        let mut candidate = state.current.clone();
+        candidate.exit_policies = exit.policies;
+        state.exit_tags = exit.tags;
+        state.replace(candidate, false)?;
+        self.install_managed_policy(state)
+    }
+
+    pub(crate) fn managed_policy_uses_exit(&self, name: &str) -> bool {
+        self.managed_policy.borrow().current.app_routes.iter().flatten().any(|rule| {
+            matches!(&rule.action, AppAction::Route(Outbound::Policy(policy)) if policy == name)
+        })
+    }
+
+    pub(crate) fn managed_route_decision(&self, target: &Target, routing: &TunRouting) -> (Decision, bool) {
+        let decision = route::decide(target, &self.routes.borrow().rules);
+        if matches!(decision, Decision::Service { .. } | Decision::BadInternalName)
+            || matches!(&decision, Decision::Rule { outbound, .. } if hard_outbound(outbound))
+        {
+            return (decision, false);
+        }
+        let TunRouting::Application { outbound: legacy, app_id } = routing else {
+            return (decision, false);
+        };
+        let state = self.managed_policy.borrow();
+        let outbound = match &state.current.app_routes {
+            None => legacy.clone(),
+            Some(apps) => {
+                let Some(app) = app_id else {
+                    let outbound = if apps.is_empty() { return (decision, false) } else { Outbound::Reject };
+                    return (Decision::Default(outbound), true);
+                };
+                let selector = if cfg!(target_os = "android") {
+                    AppSelector::AndroidPackage(app.clone())
+                } else {
+                    AppSelector::LinuxService(app.clone())
+                };
+                apps.iter().find(|entry| entry.selector == selector).map(|entry| match &entry.action {
+                    AppAction::Route(outbound) => outbound.clone(),
+                    AppAction::BypassCapture => Outbound::Reject,
+                })
+            }
+        };
+        match outbound {
+            Some(outbound) => (Decision::Default(outbound), true),
+            None => (decision, false),
+        }
+    }
+
+    fn policy_flow_permitted(&self, target: &Target, routing: &TunRouting, actual_exit: Option<NodeId>) -> bool {
+        match self.managed_route_decision(target, routing).0 {
+            Decision::Rule { outbound, .. } | Decision::Default(outbound) => match outbound {
+                Outbound::Reject => false,
+                Outbound::Policy(policy) => actual_exit.is_some_and(|actual| self.exit_policy_allows_exit(&policy, actual)),
+                _ => true,
+            },
+            Decision::BadInternalName => false,
+            Decision::Service { .. } => true,
+        }
+    }
+
+    pub(crate) fn guard_policy_flow(
+        &self, id: u64, target: &Target, routing: TunRouting, actual_exit: Option<NodeId>,
+    ) -> Option<ManagedPolicyFlow<'_>> {
+        if !self.policy_flow_permitted(target, &routing, actual_exit) {
+            return None;
+        }
+        let (cancel, revoked) = oneshot::channel();
+        self.managed_policy_flows.borrow_mut().insert(id, ActiveFlow {
+            target: target.clone(), routing, actual_exit, _cancel: cancel,
+        });
+        Some(ManagedPolicyFlow { id, flows: &self.managed_policy_flows, revoked })
+    }
+
+    fn close_disallowed_policy_flows(&self) {
+        self.managed_policy_flows.borrow_mut().retain(|_, flow| {
+            // Dropping the sender wakes the data path. The target itself is kept
+            // only for the lifetime of the live forwarding socket.
+            self.policy_flow_permitted(&flow.target, &flow.routing, flow.actual_exit)
+        });
+    }
+}
+
+pub(crate) struct ActiveFlow {
+    target: Target,
+    routing: TunRouting,
+    actual_exit: Option<NodeId>,
+    _cancel: oneshot::Sender<()>,
+}
+
+pub(crate) struct ManagedPolicyFlow<'a> {
+    id: u64,
+    flows: &'a RefCell<BTreeMap<u64, ActiveFlow>>,
+    pub(crate) revoked: oneshot::Receiver<()>,
+}
+
+pub(crate) struct OpenedPolicyStream<'a, U> {
+    pub(crate) upstream: U,
+    pub(crate) id: u64,
+    pub(crate) policy: ManagedPolicyFlow<'a>,
+}
+
+impl Drop for ManagedPolicyFlow<'_> {
+    fn drop(&mut self) {
+        self.flows.borrow_mut().remove(&self.id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // covers: R125
+    use super::*;
+
+    #[test]
+    fn rejects_unrepresentable_prefix_and_detects_dns_route_overlap() {
+        let invalid = Matcher::Cidr { net: "192.0.2.0".parse().unwrap(), prefix: 255 };
+        assert_eq!(normalize_matcher(&invalid).unwrap_err().code, ErrorCode::InvalidInput);
+        let outer = Matcher::parse_domain("example.org").unwrap();
+        let inner = Matcher::parse_domain_exact("service.example.org").unwrap();
+        assert!(domains_overlap(&outer, &inner));
+        let unrelated = Matcher::parse_domain("unrelated.org").unwrap();
+        assert!(!domains_overlap(&inner, &unrelated));
+    }
+
+    #[test]
+    fn transaction_versions_are_monotonic_and_preserve_legacy_app_semantics() {
+        let mut state = ManagedPolicyState::default();
+        let app_rules = PolicyConfig { app_routes: Some(Vec::new()), ..PolicyConfig::default() };
+        state.replace(app_rules, true).unwrap();
+        let migrated = postcard::from_bytes::<ManagedPolicyState>(&postcard::to_allocvec(&state).unwrap()).unwrap();
+        assert_eq!(migrated.revision, 1);
+        assert_eq!(migrated.current.app_routes, Some(Vec::new()));
+        let rollback = migrated.previous.unwrap().config;
+        assert_eq!(rollback.app_routes, None);
+        state.replace(rollback, true).unwrap();
+        assert_eq!(state.revision, 2);
+        assert_eq!(state.current.app_routes, None);
+    }
+}

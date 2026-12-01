@@ -36,16 +36,24 @@ impl<T: Transport, S: System> Node<T, S> {
             return;
         };
         let direct_allowed = matches!(routing, TunRouting::Application { .. });
-        let (app_id, app_override) = routing.attribution();
-        let decision = self.tun_decision(&target, routing);
-        let mut trace = self.flow_trace("tun", FlowProtocol::Udp, &target, app_id, &decision, app_override);
+        let (decision, app_override) = self.managed_route_decision(&target, &routing);
+        let mut trace = self.flow_trace("tun", FlowProtocol::Udp, &target, routing.application_id(), &decision, app_override);
         match self.open_udp_outbound(&target, decision, direct_allowed, &mut trace).await {
             Ok(outbound) => {
+                let actual_exit = trace.policy_exit_identity();
                 let flow_id = self.finish_flow(trace, Some(FlowOutcome::Forwarding));
+                let Some(mut policy) = self.guard_policy_flow(flow_id, &target, routing, actual_exit) else {
+                    self.update_flow(flow_id, FlowOutcome::Blocked, Some("policy_changed"));
+                    return;
+                };
                 let on_reply = || self.update_flow(flow_id, FlowOutcome::ReplyObserved, None);
-                if let Err(e) = outbound.forward(client, &target, on_reply).await {
-                    self.update_flow(flow_id, FlowOutcome::Failed, Some("transfer_failed"));
-                    eprintln!("nexus daemon: UDP {target}：{e}");
+                tokio::select! {
+                    biased;
+                    _ = &mut policy.revoked => self.update_flow(flow_id, FlowOutcome::Blocked, Some("policy_changed")),
+                    result = outbound.forward(client, &target, on_reply) => if let Err(e) = result {
+                        self.update_flow(flow_id, FlowOutcome::Failed, Some("transfer_failed"));
+                        eprintln!("nexus daemon: UDP {target}：{e}");
+                    },
                 }
             }
             Err(e) => {
