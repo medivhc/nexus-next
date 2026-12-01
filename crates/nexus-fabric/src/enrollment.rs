@@ -53,7 +53,7 @@ use subtle::ConstantTimeEq;
 
 pub const MAX_OPAQUE_BYTES: usize = 512 * 1024;
 pub const MAX_PENDING: usize = 8;
-pub const MAX_HTTP_REQUEST_BYTES: usize = 6 * MAX_OPAQUE_BYTES + 2_048;
+pub const MAX_HTTP_REQUEST_BYTES: usize = 2 * MAX_OPAQUE_BYTES + 2_048;
 pub const MAX_HTTP_REPLY_BYTES: usize = MAX_PENDING * MAX_HTTP_REQUEST_BYTES + 2_048;
 const MAX_MAILBOXES: usize = 128;
 const MAX_REQUESTS_PER_MAILBOX: usize = 64;
