@@ -135,6 +135,11 @@
 | R120 | 单条连接的规则、出口与实际路径追溯 | 已实现 | [#62](https://github.com/medivhc/nexus-next/issues/62)、[#47](https://github.com/medivhc/nexus-next/issues/47) | [#65](https://github.com/medivhc/nexus-next/pull/65) | Rust 仿真与真实 CLI、Linux netns 的目标观测与固定出口故障已通过。Android 验收见 [记录](feature-points/Product-v1-acceptance.md)。 |
 | R121 | 跨平台设备到服务的统一 UI | 已实现 | [#62](https://github.com/medivhc/nexus-next/issues/62) | [#65](https://github.com/medivhc/nexus-next/pull/65) | Windows/Linux 原生窗口、实际 WebAuthn/WASM 浏览器用例已通过。Android 使用同一 React 界面与现有 VpnService，见 [验收记录](feature-points/Product-v1-acceptance.md)。 |
 
+## 设备审批入网与发现服务（2026-12-01）
+
+| R122 | 设备主动申请、管理员审批与自动入网 | 待实现 | — | [#66](https://github.com/medivhc/nexus-next/pull/66) | 文档阶段；容器、浏览器、Android 模拟器验收 NOT_RUN；复用 R02/R62/R63。 |
+| R123 | 官方与自建发现服务统一协议 | 待实现 | — | [#66](https://github.com/medivhc/nexus-next/pull/66) | R62 已有公共/自建碰头；审批通知与迁移待实现，官方部署待确认。 |
+
 ## 需求追踪规则
 
 1. 先在 [FEATURES.md](../FEATURES.md) 新增稳定的 R 编号、可观察行为及“已实现/待实现”；随后按需要创建开发 Issue，并在此表关联。
