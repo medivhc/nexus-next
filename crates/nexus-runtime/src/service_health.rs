@@ -423,38 +423,58 @@ impl<T: Transport, S: System> Node<T, S> {
         let _ = stream.shutdown().await;
     }
 
+    async fn probe_published_service(&self, peer: NodeId, name: &str) -> Result<ServiceHealth, WireError> {
+        let endpoint = self.health_endpoint(name)?;
+        let slot = self.publisher_probe_slot(&endpoint, peer);
+        if endpoint.report.probe_type.is_some() && slot.is_none() {
+            let mut report = endpoint.report;
+            report.error = Some(Failure::RateLimited);
+            return Ok(report);
+        }
+        let report = match self.prepare_probe(endpoint).await {
+            Probe::Complete(report) => report,
+            Probe::Http { mut conn, mut report, path } => {
+                let host = health_host(&report);
+                let result = http_head::<_, tokio::io::Sink>(&mut conn, &host, &path, None).await;
+                self.apply_http(&mut report, result);
+                report
+            }
+        };
+        self.record_publisher_sample(&report);
+        Ok(report)
+    }
+
+    /// The management ACL authorizes this separately from status reads. Only a locally
+    /// published service can be used, with the publisher's configured probe and budgets.
+    pub(crate) async fn managed_probe(&self, peer: NodeId, service: &str) -> Result<ServiceHealth, WireError> {
+        use nexus_wire::management::EventLevel;
+
+        let outcome = self.probe_published_service(peer, service).await;
+        let (level, kind) = match &outcome {
+            Ok(report) if report.error.is_none() => (EventLevel::Info, "service_probe_completed"),
+            Ok(_) => (EventLevel::Warning, "service_probe_failed"),
+            Err(_) => return outcome,
+        };
+        self.record_managed_event(level, "probe", kind, None, None);
+        outcome
+    }
+
     pub(super) async fn ctl_service_health(
         &self, node: &str, name: &str, probe: bool, agent: Option<&AgentCredential>,
     ) -> Result<ServiceHealth, WireError> {
         let device = self.resolve_for(node, agent)?;
         let body = Request::SvcHealth { name: name.to_string(), probe };
         crate::required_action(&body, &device.name)?;
-        let report = if device.node_id == self.me() {
+        if device.node_id == self.me() {
             self.authorize_local_wait(agent, &body).await?;
-            if !probe {
-                return self.publisher_health(name);
-            }
-            let endpoint = self.health_endpoint(name)?;
-            let slot = self.publisher_probe_slot(&endpoint, self.me());
-            if endpoint.report.probe_type.is_some() && slot.is_none() {
-                let mut report = endpoint.report;
-                report.error = Some(Failure::RateLimited);
-                return Ok(report);
-            }
-            match self.prepare_probe(endpoint).await {
-                Probe::Complete(report) => report,
-                Probe::Http { mut conn, mut report, path } => {
-                    let host = health_host(&report);
-                    let result = http_head::<_, tokio::io::Sink>(&mut conn, &host, &path, None).await;
-                    self.apply_http(&mut report, result);
-                    report
-                }
+            if probe {
+                self.probe_published_service(self.me(), name).await
+            } else {
+                self.publisher_health(name)
             }
         } else {
-            return self.remote_health(&device, name, body, probe, agent).await;
-        };
-        self.record_publisher_sample(&report);
-        Ok(report)
+            self.remote_health(&device, name, body, probe, agent).await
+        }
     }
 
     async fn remote_health(

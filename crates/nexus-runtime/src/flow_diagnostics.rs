@@ -1,7 +1,7 @@
 //! Local R120 forwarding evidence. Only classified metadata enters the bounded ring.
 
 use crate::{Device, Node, ProxyFail};
-use nexus_core_proto::PathKind;
+use nexus_core_proto::{NodeId, PathKind};
 use nexus_fabric::Transport;
 use nexus_net_core::route::{Decision, Matcher, Outbound};
 use nexus_net_core::{Host, Target};
@@ -102,6 +102,10 @@ impl FlowTrace {
     pub(crate) fn select_exit(&mut self, device: Option<&Device>) {
         self.0.exit_device = device.map(|d| d.name.clone());
         self.0.exit_identity = device.map(|d| d.node_id.to_string());
+    }
+
+    pub(crate) fn policy_exit_identity(&self) -> Option<NodeId> {
+        self.0.exit_identity.as_ref().and_then(|id| id.parse().ok())
     }
 
     pub(crate) fn clear_exit(&mut self) {
@@ -211,7 +215,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 !s.is_empty()
                     && s.len() <= 255
                     && s.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_')
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-' || b == b'@')
             }),
             matched_rule_id: None,
             matched_rule_kind: None,
@@ -249,10 +253,12 @@ impl<T: Transport, S: System> Node<T, S> {
             trace.0.outcome = outcome;
         }
         trace.0.observed_at = self.system.now().0;
+        self.record_managed_flow_event(trace.0.outcome);
         self.flow_observations.borrow_mut().record(trace.0)
     }
 
     pub(crate) fn update_flow(&self, id: u64, outcome: FlowOutcome, error: Option<&str>) {
+        self.record_managed_flow_event(outcome);
         self.flow_observations
             .borrow_mut()
             .update(id, outcome, error);
