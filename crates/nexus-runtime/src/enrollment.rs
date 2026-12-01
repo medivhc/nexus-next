@@ -22,6 +22,7 @@ use nexus_wire::{
     EnrollmentListReport, EnrollmentRequestReport, ErrorCode, MembershipReport, WireError,
 };
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 
 pub(crate) const KEY_ENROLLMENT: &str = "enrollment-v1";
 
@@ -239,6 +240,7 @@ impl<T: Transport, S: System> Node<T, S> {
         platform: Option<String>,
         discovery_override: Option<String>,
     ) -> Result<CtlResponse, WireError> {
+        let _request = self.enrollment_request_lock.lock().await;
         if self.trust.borrow().root.is_some() {
             return Err(err(ErrorCode::InvalidState, "本机已经属于一个网络"));
         }
@@ -378,10 +380,35 @@ impl<T: Transport, S: System> Node<T, S> {
         }))
     }
 
+    pub(crate) async fn follow_enrollment(&self) {
+        const POLL_INTERVAL: Duration = Duration::from_secs(2);
+        const MAX_BACKOFF: Duration = Duration::from_secs(15);
+        loop {
+            tokio::time::sleep(POLL_INTERVAL).await;
+            let pending = self.enrollment.borrow().outgoing.as_ref().and_then(|outgoing| {
+                (outgoing.record.status == EnrollmentStatus::Pending).then_some(outgoing.request_id)
+            });
+            if let Some(id) = pending.filter(|_| self.trust.borrow().root.is_none()) {
+                let mut backoff = POLL_INTERVAL;
+                while self.enrollment_status(Some(id.to_hex())).await.is_err() {
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                    let same_request = self.enrollment.borrow().outgoing.as_ref().is_some_and(|o| {
+                        o.request_id == id && o.record.status == EnrollmentStatus::Pending
+                    });
+                    if !same_request || self.trust.borrow().root.is_some() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) async fn enrollment_status(
         &self,
         request_id_override: Option<String>,
     ) -> Result<CtlResponse, WireError> {
+        let _request = self.enrollment_request_lock.lock().await;
         let outgoing = self
             .enrollment
             .borrow()
@@ -500,6 +527,9 @@ impl<T: Transport, S: System> Node<T, S> {
             EnrollmentDecisionKind::Approved { grant, roster, addrs } => {
                 let (grant, roster) = (*grant, *roster);
                 let _write = self.roster_write.lock().await;
+                if self.trust.borrow().root.is_some() {
+                    return Err(err(ErrorCode::InvalidState, "本机已经属于一个网络"));
+                }
                 let root_pub = roster.roster.root;
                 save(&self.system, KEY_ROOT_PUB, &root_pub).map_err(internal)?;
                 save(&self.system, KEY_ROSTER, &roster).map_err(internal)?;

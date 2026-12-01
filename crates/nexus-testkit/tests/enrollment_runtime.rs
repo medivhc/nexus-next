@@ -279,7 +279,7 @@ fn sim_full_enrollment_lifecycle_outage_expiry_revocation_migration_and_security
             other => panic!("non-admin EnrollmentList must fail, got {other:?}"),
         }
 
-        // 5. Admin approves dev-a; dev-a polls status and auto-joins.
+        // 5. Admin approves dev-a; its daemon completes enrollment without a status request.
         let approve_a = match ctl(
             &admin,
             CtlRequest::EnrollmentApprove {
@@ -312,7 +312,22 @@ fn sim_full_enrollment_lifecycle_outage_expiry_revocation_migration_and_security
             other => panic!("re-approve must fail, got {other:?}"),
         }
 
-        // dev-a polls status -> auto-joins.
+        // Ordinary network operations start working without an enrollment_status call.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if matches!(
+                    ctl(&dev_a, CtlRequest::RemoteStatus { node: "admin".into() }, None).await,
+                    CtlResponse::Status(s) if s.online
+                ) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+        })
+        .await
+        .expect("applicant joins in the background");
+
+        // Status reports the membership that the daemon already installed.
         let status_a = match ctl(&dev_a, CtlRequest::EnrollmentStatus { request_id: None }, None).await {
             CtlResponse::EnrollmentRequest(r) => r,
             other => panic!("expected EnrollmentRequest status, got {other:?}"),

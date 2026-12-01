@@ -45,7 +45,7 @@ export function EnrollmentPanel({ refresh }: { refresh: number }) {
   // 新设备入网申请
   const [reqInvite, setReqInvite] = useState("");
   const [reqName, setReqName] = useState("");
-  const [reqPlatform, setReqPlatform] = useState("linux");
+  const [reqPlatform, setReqPlatform] = useState("");
   const [reqDiscoveryMode, setReqDiscoveryMode] = useState<"invite" | "custom">("invite");
   const [reqCustomDiscovery, setReqCustomDiscovery] = useState("");
   const [reqResult, setReqResult] = useState<EnrollmentRequestResult>();
@@ -98,6 +98,45 @@ export function EnrollmentPanel({ refresh }: { refresh: number }) {
       active = false;
     };
   }, [refresh, reloadTick]);
+
+  useEffect(() => {
+    let active = true;
+    void query("enrollment_status", { request_id: null }).then(
+      (result) => {
+        if (active) setReqResult((previous) => previous ?? result);
+      },
+      () => {},
+    );
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const pendingId = reqResult?.record.status === "pending" ? reqResult.record.request_id : undefined;
+  useEffect(() => {
+    if (!pendingId) return;
+    let active = true;
+    let timer: number;
+    async function update() {
+      try {
+        const result = await query("enrollment_status", { request_id: pendingId });
+        if (!active) return;
+        setReqResult((previous) => previous?.record.request_id === pendingId ? result : previous);
+        if (result.record.status !== "pending") {
+          if (result.joined) setReloadTick((n) => n + 1);
+          return;
+        }
+      } catch {
+        // Keep the pending state visible while discovery or the local daemon is unavailable.
+      }
+      if (active) timer = window.setTimeout(update, 2500);
+    }
+    timer = window.setTimeout(update, 2500);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [pendingId]);
 
   async function runAction(action: () => Promise<void>) {
     setBusy(true);
@@ -527,6 +566,7 @@ export function EnrollmentPanel({ refresh }: { refresh: number }) {
             <label className="field">
               平台
               <select value={reqPlatform} onChange={(e) => setReqPlatform(e.target.value)}>
+                <option value="">本机平台（自动识别）</option>
                 <option value="linux">linux</option>
                 <option value="android">android</option>
                 <option value="windows">windows</option>

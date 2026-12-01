@@ -282,6 +282,15 @@ test("manages enrollment invite, request, five-state queue, approve/reject/revok
               roster_version: null,
               note: "已提交入网申请，等待管理员核对短认证串（SAS）后批准",
             };
+            data.enrollment_status = reply.data;
+          } else if (request.operation === "enrollment_status" && data.enrollment_status) {
+            reply.data = {
+              ...data.enrollment_status,
+              record: { ...data.enrollment_status.record, status: "approved" },
+              joined: true,
+              roster_version: 8,
+              note: "管理员已批准，本机已加入网络",
+            };
           } else if (request.operation === "enrollment_approve") {
             const rec = data.enrollment_list.records.find((r) => r.request_id === request.request_id);
             rec.status = "approved";
@@ -400,6 +409,7 @@ test("manages enrollment invite, request, five-state queue, approve/reject/revok
     await reqSection.getByRole("textbox", { name: "自定义发现地址" }).fill("https://self-disc.example.com");
     await reqSection.getByRole("button", { name: "提交入网申请" }).click();
     await reqSection.getByText("MNPQ-RSTV", { exact: true }).waitFor();
+    await reqSection.getByText(/已加入（名册版本 8）/).waitFor();
 
     // Check discovery status (official default not deployed) and execute migration
     const discSection = page.getByRole("region", { name: "发现服务状态与迁移" });
