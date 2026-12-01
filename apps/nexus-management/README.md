@@ -18,16 +18,22 @@ npm run tauri build -- --no-bundle
 
 实际连接页按目标、应用或协议筛选，分别显示授权出口和已观察到的传输路径。规则页可预览新规则、确认添加并恢复上一次可用规则。链路未提供采样时间时，界面只会显示读取时间和未记录状态。
 
+**入网审批页（R122、R123）**复用与 CLI 同一套白名单管理接口，支持：
+- 管理员生成私有网络签名邀请（`nxi1-...`），配置发现服务地址与有效期；
+- 新设备提交私钥持有证明（PoP）入网申请，可选沿用邀请中的发现地址或填写自定义自建发现地址，并一键检查本机审批状态自动完成入网；
+- 查看五态入网队列（`待审批`/`已批准`/`已拒绝`/`已过期`/`已撤销`），展示设备名、平台、公钥指纹、创建/过期时间、发现提供方与 8 位 SAS 校验串，执行批准、拒绝与二次确认撤销；
+- 查看发现服务状态（明确提示官方生产默认发现服务尚未部署）并执行发现迁移（可选固定 CA SHA-256 指纹，不改变 `network_id`），以及查看完整入网与迁移审计日志。
+
 ## Android
 
-运行仓库的 `tools/build-android.sh`，安装 APK，再从 Nexus 首页打开「设备与服务」。系统 VPN 授权、启停和按应用路由仍在原生界面。管理 Activity 只加载随 APK 打包的页面，退出页面会释放页面桥接，VPN 仍由前台服务持有。打开 HTTP 或远程桌面时交给 Android 上可用的系统应用。
+运行仓库的 `tools/build-android.sh`（如 `tools/build-android.sh arm64-v8a x86_64` 生成通用 APK），安装 APK，再从 Nexus 首页打开「设备与服务」。系统 VPN 授权、启停和按应用路由仍在原生界面。管理 Activity 只加载随 APK 打包的页面（含设备与服务、入网审批、实际连接与规则诊断四个标签页），退出页面会释放页面桥接，VPN 仍由前台服务持有。打开 HTTP 或远程桌面时交给 Android 上可用的系统应用。
 
 ## 验证
 
 ```sh
 npm --prefix apps/nexus-management ci
 npm --prefix apps/nexus-management test
-cargo test --locked -p nexus-cli --test management
+cargo test --locked -p nexus-cli --test management --test enrollment
 ```
 
-浏览器测试使用 Chromium 和受控消息数据检查移动布局、用户操作、未测状态、探测限于显式操作及规则确认。用 `CHROMIUM` 指定非默认浏览器路径。Rust 场景使用真实 OS 控制端点、两个节点和本机目标检查 CLI 与管理数据的一致性、服务授权、转发和规则回滚。
+浏览器测试使用 Chromium 和受控消息数据检查移动布局、用户操作、未测状态、探测限于显式操作、规则确认，以及入网审批五态队列、邀请/申请/审批/拒绝/撤销/审计与发现迁移。用 `CHROMIUM` 指定非默认浏览器路径。Rust 场景使用真实 OS 控制端点检查 CLI 与管理接口的一致性、服务授权、转发、规则回滚以及 R122/R123 审批入网闭环；Android 14 容器端到端测试见 `tools/android_management_e2e.py` 与 `tools/android_enrollment_e2e.py`。

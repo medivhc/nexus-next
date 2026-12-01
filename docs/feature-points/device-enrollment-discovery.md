@@ -1,6 +1,6 @@
 # Device Enrollment Approval and Discovery Providers
 
-Status: Implemented on feature branch `feat/r122-r123-device-enrollment-discovery` (R122–R123, PR #66). Baseline: `main@b65222c` (FEATURES.md R01/R02/R62/R63/R121). **Official production hosted discovery service is NOT yet deployed**; `hosted` mode is verified via official-compatible server instances alongside `self-hosted` deployments (`nexus discovery serve --mode hosted|self-hosted` and `deploy/discovery/`), and `discovery_status.official_default_deployed` explicitly reports `false`.
+Status: Implemented and merged into `main@c150f07` via [PR #67](https://github.com/medivhc/nexus-next/pull/67) (design in [PR #66](https://github.com/medivhc/nexus-next/pull/66); `main` Full CI run [#46589579653](https://github.com/medivhc/nexus-next/actions/runs/46589579653) green; R122–R123). **Official production hosted discovery service is NOT yet deployed**; `hosted` mode is verified via official-compatible server instances alongside `self-hosted` deployments (`nexus discovery serve --mode hosted|self-hosted` and `deploy/discovery/`), and `discovery_status.official_default_deployed` explicitly reports `false`.
 
 ## Existing main baseline and incremental scope
 - R01 initializes first device; R02 already supports administrator-approved enrollment through the existing flow.
@@ -66,9 +66,9 @@ Status: Implemented on feature branch `feat/r122-r123-device-enrollment-discover
 
 Out of scope: scanning devices without Nexus running, public directory of private networks, routing user payload through discovery service, production SLA for an unprovisioned official service.
 
-## Verification Evidence (PR #66, branch `feat/r122-r123-device-enrollment-discovery`, not merged to `main`)
+## Verification Evidence (PR #67, merged into `main@c150f07`)
 
-> Status distinction: **implemented & verified in simulated / real-iroh / netns / Docker container / Chromium / Android 14 container environments** on InstaBox (`android-761q`); **NOT merged to `main`**; **official production hosted discovery service is NOT deployed** (`official_default_deployed: false`).
+> Status distinction: **implemented, merged into `main@c150f07` ([PR #67](https://github.com/medivhc/nexus-next/pull/67), `main` Full CI run [#46589579653](https://github.com/medivhc/nexus-next/actions/runs/46589579653) green), and verified in simulated / real-iroh / netns / Docker container / Chromium / Android 14 container environments** on InstaBox (`android-761q`); **official production hosted discovery service is NOT deployed** (`official_default_deployed: false`); physical devices remain `NOT_RUN`.
 
 - `PASS(static)`: `python3 tools/check.py` (123/123 requirements traced, architecture & license gates pass), `python3 tools/check.py --self-test` (7/7), `cargo clippy --locked --all-targets -- -D warnings` (0 warnings).
 - `PASS(sim)` & `PASS(real)`:

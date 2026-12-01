@@ -9,9 +9,9 @@
 ## 需求追踪入口（2026-12-01）
 
 - **[完整需求矩阵](docs/requirements-matrix.md)**：逐 R 编号关联 Issue、PR 和验收限制；本文件每条 `- 状态：` 是唯一权威实现状态，矩阵不得独立变更其定义。
-- 本交付实现 **123 条需求**。Product V1 的 R119–R121 在 [PR #65](https://github.com/medivhc/nexus-next/pull/65) 集成，各环境结果见 [验收记录](docs/feature-points/Product-v1-acceptance.md)；R122–R123 在 [PR #66](https://github.com/medivhc/nexus-next/pull/66) 实施（官方生产托管发现服务尚未部署，验收基于官方兼容模拟实例与自建发现实例）。
+- 本交付实现 **123 条需求**。Product V1 的 R119–R121 在 [PR #65](https://github.com/medivhc/nexus-next/pull/65) 合入 `main`，各环境结果见 [验收记录](docs/feature-points/Product-v1-acceptance.md)；R122–R123 设计见 [PR #66](https://github.com/medivhc/nexus-next/pull/66)，实现与验收已在 [PR #67](https://github.com/medivhc/nexus-next/pull/67) 合入 `main@c150f07`（官方生产托管发现服务尚未部署，验收基于官方兼容模拟实例与自建发现实例）。
 - **已有自动化基线**：[#46](https://github.com/medivhc/nexus-next/pull/46) 的 Android AOSP 模拟器双 App/切网回归已于 2026-11-29 合入；[#47](https://github.com/medivhc/nexus-next/issues/47) 跟踪出口与自适应选路安全测试；后续优先复用 sim、Linux netns、redroid、AOSP、CI runner 及可选 VPS。
-- **下一阶段开发与验收**：Product V1 的服务级测量、连接归因与统一 UI 见 [开发方案](docs/feature-points/Product-v1-diagnostics.md) / [#62](https://github.com/medivhc/nexus-next/issues/62)；设备审批入网与发现服务见 [规格与验收](docs/feature-points/device-enrollment-discovery.md) / [PR #66](https://github.com/medivhc/nexus-next/pull/66)；本期仅将可复现的模拟器、redroid、netns、容器、CI runner 和可选 VPS 测试作为完成门槛，不安排实体设备测试。
+- **下一阶段开发与验收**：Product V1 的服务级测量、连接归因与统一 UI 见 [开发方案](docs/feature-points/Product-v1-diagnostics.md) / [#62](https://github.com/medivhc/nexus-next/issues/62)；设备审批入网与发现服务见 [规格与验收](docs/feature-points/device-enrollment-discovery.md) / [PR #67](https://github.com/medivhc/nexus-next/pull/67)；本期仅将可复现的模拟器、redroid、netns、容器、CI runner 和可选 VPS 测试作为完成门槛，不安排实体设备测试。
 - 新需求先注册 R 编号与验收行为，再关联开发 Issue、PR 和执行证据；不要仅凭 Issue 关闭或 PR 合并推断全量验收通过。
 
 ## Product V1：服务访问、诊断与产品化
@@ -40,13 +40,13 @@
 - 本期可执行范围：Android 使用 redroid 双 veth 和 AOSP 网络状态模拟检查多路径故障/恢复、VPN 后台与 Activity 生命周期；Windows/Linux 使用 CI runner 测试窗口和 daemon 分离；可选 VPS 验证公网 Relay/Exit。全部保留真实测试环境标签，未在当前环境执行的用例记 `NOT_RUN`，不可把模拟器指标当作设备功耗或蜂窝无线链路数据。
 
 ### R122 设备主动申请与管理员审批入网
-- 状态：已实现（[PR #66](https://github.com/medivhc/nexus-next/pull/66)；不替代原有 R62/R63 长短码入网；官方生产托管发现服务尚未部署）
+- 状态：已实现（设计 [PR #66](https://github.com/medivhc/nexus-next/pull/66)，实现合入 [PR #67](https://github.com/medivhc/nexus-next/pull/67)；不替代原有 R62/R63 长短码入网；官方生产托管发现服务尚未部署）
 - 管理员签发私有网络邀请（`nxi1-...`），新设备以本地持久化私钥提交带私钥持有证明（PoP）与 8 位短认证串（SAS）的入网申请；CLI 与跨平台本机管理界面复用同一后端查看待审批队列（设备名、平台、公钥指纹、创建/过期时间、提供方、SAS）并执行批准、拒绝与撤销。
 - 管理员批准时签发设备绑定、带网络 ID、有效期与唯一 ID 的成员授权（`MembershipGrant`）及最新签名名册；新设备自动校验签名、网络与公钥绑定后入网，后续重连在授权有效期内无需重复审批。
 - 维护五态生命周期（`pending`/`approved`/`rejected`/`expired`/`revoked`）与审计日志；拒绝错误网络、替换设备公钥、未授权审批人、重复授权重放和 agent 凭据调用；重复提交幂等；撤销或缓存授权过期时在执行点严格 fail-closed。
 
 ### R123 官方兼容与用户自建发现服务及迁移
-- 状态：已实现（[PR #66](https://github.com/medivhc/nexus-next/pull/66)；官方生产托管发现服务尚未部署，仅完成官方兼容 `hosted` 模拟模式与自建 `self-hosted` 服务端及部署验证）
+- 状态：已实现（设计 [PR #66](https://github.com/medivhc/nexus-next/pull/66)，实现合入 [PR #67](https://github.com/medivhc/nexus-next/pull/67)；官方生产托管发现服务尚未部署，仅完成官方兼容 `hosted` 模拟模式与自建 `self-hosted` 服务端及部署验证）
 - 发现服务仅承担入网信令与网络碰头记录中转，属于不可信组件（无法签发成员授权或修改名册，不承载用户数据面流量，不公开枚举私有网络）；官方兼容托管模式与用户自建模式共用同一协议与代码库（`nexus discovery serve --mode hosted|self-hosted` 与 Docker 部署），同端口继续兼容 `/pkarr/*`（R62 短加入码）。
 - 支持选择默认或自定义发现服务地址与可选固定 CA 指纹（`--pin-sha256`）；执行 `nexus discovery migrate` 只更新发现端点并发布新版签名碰头记录，不改变 `network_id` 也不作废现有成员授权，并如实报告可达/未可达节点。
 - 发现服务不可用时，已获批且授权未过期的设备可凭缓存授权继续连接与重连；过期或已撤销设备严格 fail-closed。
