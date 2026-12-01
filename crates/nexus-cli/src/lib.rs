@@ -12,6 +12,7 @@ pub mod doctor;
 pub mod drive;
 pub mod enrollment;
 pub mod management;
+mod managed_cli;
 pub mod tun;
 pub mod upgrade;
 mod push;
@@ -164,6 +165,13 @@ pub enum Cmd {
     Enroll {
         #[command(subcommand)]
         cmd: enrollment::EnrollCmd,
+    },
+    /// 读取已授权节点的诊断并发布联网策略（R124、R125）
+    Manage {
+        #[command(subcommand)]
+        cmd: managed_cli::ManageCmd,
+        #[arg(long, global = true)]
+        json: bool,
     },
     /// 发现服务管理：查看配置、平滑迁移提供方、启动官方兼容/自建发现服务（R123）
     Discovery {
@@ -1389,6 +1397,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         }
         Cmd::Status { node: None, json } => (CtlRequest::Status, *json),
         Cmd::Doctor { json } => return doctor::run(ctl, *json, sink).await,
+        Cmd::Manage { cmd, json } => return managed_cli::run(cmd, *json, ctl, sink).await,
         Cmd::Path { device, json } => (CtlRequest::Paths { device: device.clone() }, *json),
         Cmd::Upgrade { status: true, json, .. } => (CtlRequest::UpgradeStatus, *json),
         Cmd::Upgrade { rollback: true, json, .. } => (CtlRequest::UpgradeRollback, *json),
@@ -1848,6 +1857,9 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         CtlResponse::EnrollmentList(r) => enrollment::list_output(&r, json),
         CtlResponse::EnrollmentDecision(r) => enrollment::decision_output(&r, json),
         CtlResponse::DiscoveryConfig(r) => enrollment::discovery_output(&r, json),
+        CtlResponse::Managed(_) | CtlResponse::ManagedGrants(_) => {
+            return fail(sink, EXIT_INTERNAL, "internal", "本机管理请求得到了不相符的回应");
+        }
         CtlResponse::Sessions(list) => if json { sessions_json(&list) } else { sessions_text(&list) },
         CtlResponse::AgentIssued(r) => {
             let out = match cmd {
