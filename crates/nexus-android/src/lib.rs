@@ -73,6 +73,8 @@ fn start(
                         }
                         config.scheduling = true;
                         let opts = daemon::Options {
+                            #[cfg(target_os = "linux")]
+                            managed_services: Vec::new(),
                             data_dir: data_dir.clone(),
                             agent_socket: data_dir.join("agent.sock"),
                             name: Some(name),

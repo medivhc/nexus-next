@@ -235,10 +235,6 @@ impl<T: Transport, S: System> Node<T, S> {
         })
     }
 
-    pub(crate) fn bump_flow_policy_revision(&self) {
-        self.policy_revision
-            .set(self.policy_revision.get().saturating_add(1));
-    }
 
     pub(crate) fn flow_records(&self, limit: u32) -> Vec<FlowDecision> {
         self.flow_observations.borrow().recent(limit)

@@ -107,6 +107,8 @@ pub enum View {
     Flows,
     Peers,
     Traffic,
+    Services,
+    Exits,
 }
 
 impl From<View> for StateView {
@@ -118,6 +120,8 @@ impl From<View> for StateView {
             View::Flows => Self::Flows,
             View::Peers => Self::Peers,
             View::Traffic => Self::Traffic,
+            View::Services => Self::Services,
+            View::Exits => Self::Exits,
         }
     }
 }

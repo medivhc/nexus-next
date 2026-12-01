@@ -88,7 +88,8 @@ impl AndroidService {
                 .call_method(service, "managementSnapshot", "()Ljava/lang/String;", &[])?
                 .l()?;
             let raw = JString::from(raw);
-            Ok(env.get_string(&raw)?.into())
+            let value: String = env.get_string(&raw)?.into();
+            Ok(value)
         });
         raw.as_deref()
             .and_then(|raw| serde_json::from_str::<Snapshot>(raw).ok())
@@ -116,7 +117,9 @@ impl AndroidService {
             let result = JObjectArray::from(result);
             let status = JString::from(env.get_object_array_element(&result, 0)?);
             let reason = JString::from(env.get_object_array_element(&result, 1)?);
-            Ok((env.get_string(&status)?.into(), env.get_string(&reason)?.into()))
+            let code: String = env.get_string(&status)?.into();
+            let message: String = env.get_string(&reason)?.into();
+            Ok((code, message))
         });
         match decision {
             Some((status, reason)) => match status.as_str() {

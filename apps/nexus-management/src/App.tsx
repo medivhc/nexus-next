@@ -7,6 +7,7 @@ import { RouteEditor } from "./RouteEditor";
 import { EnrollmentPanel } from "./EnrollmentPanel";
 import { ManagedNode } from "./ManagedNode";
 import { Response, useRequest } from "./shared/request";
+import type { Load } from "./shared/request";
 
 type Tab = "devices" | "managed" | "enrollment" | "flows" | "rules";
 const tabs: { id: Tab; title: string }[] = [

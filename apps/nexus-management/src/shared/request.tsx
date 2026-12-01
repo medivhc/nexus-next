@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import type { DependencyList, ReactNode } from "react";
 import { errorText } from "../api";
 
-type Load<T> = { value?: T; error?: string };
+export type Load<T> = { value?: T; error?: string };
 export function useRequest<T>(load: () => Promise<T>, dependencies: DependencyList): Load<T> {
   const [state, setState] = useState<Load<T>>({});
   useEffect(() => {

@@ -8,14 +8,13 @@ use nexus_runtime::node_management::{ManagedPlatform, ManagedPlatformSnapshot};
 use nexus_runtime::TunInbound;
 use nexus_wire::management::{
     Activation, AppAction, AppSelector, AppSelectorKind, ApplicationCapability,
-    ApplicationObservation, ManagedAppRule, NetworkLink, NetworkType, Platform, Readiness,
+    ManagedAppRule, NetworkLink, NetworkType, Platform, Readiness,
 };
 use nexus_wire::{ErrorCode, WireError};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io;
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -265,11 +264,8 @@ struct Interface {
 }
 
 fn open_namespaced_device(namespace: &File, pool: &FakePool) -> io::Result<tun_rs::SyncDevice> {
-    // SAFETY: the owned descriptor stays open for this syscall. CLONE_NEWNET restricts
-    // the namespace type and the kernel checks the caller's capabilities.
-    if unsafe { libc::setns(namespace.as_raw_fd(), libc::CLONE_NEWNET) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
+    nix::sched::setns(namespace, nix::sched::CloneFlags::CLONE_NEWNET)
+        .map_err(io::Error::from)?;
     let interfaces: Vec<Interface> =
         serde_json::from_slice(&ip(&["-j", "link", "show"])?).map_err(io::Error::other)?;
     if interfaces.len() != 1 || interfaces[0].ifname != "lo" {

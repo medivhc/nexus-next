@@ -1,6 +1,6 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import type {
-  EventLevel, ManagedCapabilities, ManagedEvents, ManagedState, ManagementGrant,
+  EventLevel, ManagedCapabilities, ManagedEvents, ManagedServiceHealth, ManagedState, ManagementGrant,
   ManagementScope, PolicyOperation, PolicyPreview, PolicySnapshot, StateView,
 } from "./managed-types";
 
@@ -188,7 +188,7 @@ type Commands = {
     args: { device: string; cursor?: string; limit: number; level?: EventLevel; module?: string };
     result: { events: ManagedEvents };
   };
-  managed_probe: { args: { device: string; service: string }; result: { probe: ServiceHealth } };
+  managed_probe: { args: { device: string; service: string }; result: { probe: ManagedServiceHealth } };
   managed_policy: { args: { device: string; previous: boolean }; result: { policy: PolicySnapshot } };
   managed_preview: {
     args: { device: string; expected_revision: number; candidate: string };

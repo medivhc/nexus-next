@@ -1,9 +1,9 @@
 import { Fragment, useEffect, useState } from "react";
 import type { FormEvent } from "react";
 import { errorText, query } from "./api";
-import type { Device, ServiceHealth } from "./api";
+import type { Device } from "./api";
 import type {
-  AppSelector, EventLevel, ManagedCapabilities, ManagedEvents, ManagedState,
+  AppSelector, EventLevel, ManagedCapabilities, ManagedEvents, ManagedServiceHealth, ManagedState,
   ManagementScope, PolicyOperation, PolicyPreview, StateView,
 } from "./managed-types";
 import { milliseconds, observationTime, pathKind, ServiceDiagnostics } from "./shared/ServiceDiagnostics";
@@ -16,6 +16,8 @@ const views: { id: StateView; label: string }[] = [
   { id: "flows", label: "观测连接" },
   { id: "peers", label: "对等节点" },
   { id: "traffic", label: "流量" },
+  { id: "services", label: "服务样本" },
+  { id: "exits", label: "出口策略" },
 ];
 
 const scopes: { id: ManagementScope; label: string }[] = [
@@ -52,7 +54,7 @@ export function ManagedNode({ device, devices }: { device: Device; devices: Devi
           <h2>{device.name}</h2>
           <button type="button" onClick={() => setRefresh((n) => n + 1)}>刷新状态</button>
         </div>
-        <p className={device.online ? "online" : "muted"}>{device.online ? "在线" : "上次读取时离线"}{device.isSelf ? " · 本机" : ""}</p>
+        <p className={device.online ? "online" : "muted"}>{device.online ? "在线" : "上次读取时离线"}{device.isSelf ? " · 本机" : ` · 节点 RPC 往返 ${milliseconds(device.rttMs)}`}</p>
         <Response state={capabilities}>{({ capabilities: caps }) => <Capabilities capabilities={caps} />}</Response>
       </section>
       <section className="panel" aria-label="远程诊断">
@@ -121,13 +123,38 @@ function Observations({ value }: { value: ManagedState }) {
   if ("peers" in value) return <Samples at={value.peers.observed_at} empty={!value.peers.peers.length}>
     {value.peers.peers.map((peer) => <li key={peer.name}>
       <strong>{peer.name}</strong> · {pathKind(peer.path)}
-      <span className="muted">路径往返估计 {milliseconds(peer.transport_rtt_ms)}</span>
+      <span className="muted">路径 RTT {milliseconds(peer.transport_rtt_ms)}</span>
+      {peer.paths?.map((path, index) => <span key={`${path.path}-${index}`} className="muted">
+        {pathKind(path.path)}{path.selected ? " · 当前选用" : ""} · RTT {milliseconds(path.transport_rtt_ms)} · 丢包 {path.lost_packets}
+      </span>)}
     </li>)}
   </Samples>;
+  if ("services" in value) return <Samples at={value.services.observed_at} empty={!value.services.services.length}>
+    {value.services.services.map((sample) => <li key={sample.service}>
+      <strong>{sample.service}</strong> · {sample.protocol ?? "协议未知"} · {sample.state}
+      <span className="muted">建连 {milliseconds(sample.connect_ms)} · HTTP 首字节 {milliseconds(sample.ttfb_ms)} · {observationTime(sample.observed_at)}</span>
+      {sample.error && <span className="muted">{sample.error}</span>}
+    </li>)}
+  </Samples>;
+  if ("exits" in value) return <>
+    <p className="muted">本机提供出口 {yesNo(value.exits.local_enabled)}</p>
+    <Samples at={value.exits.observed_at} empty={!value.exits.tags.length && !value.exits.policies.length}>
+      {value.exits.tags.map((tag) => <li key={`tag-${tag.device}`}>
+        <strong>{tag.device}</strong> · {tag.region ?? "地域未知"} · 稳定出口 {yesNo(tag.stable)}
+      </li>)}
+      {value.exits.policies.map((policy) => <li key={`policy-${policy.name}`}>
+        <strong>{policy.name}</strong> · {policy.decision?.device ?? "无可用出口"}
+        {policy.decision && <span className="muted">{policy.decision.reason}</span>}
+      </li>)}
+    </Samples>
+  </>;
   return <Samples at={value.traffic.observed_at} empty={!value.traffic.counters.length}>
     {value.traffic.counters.map((counter, index) => <li key={`${counter.scope}-${index}`}>
       <strong>{counter.scope}</strong> · 发送 {bytes(counter.sent_bytes)} · 接收 {bytes(counter.received_bytes)}
       <span className="muted">累计起点 {observationTime(counter.started_at)}</span>
+      {counter.sample_interval_ms != null && <span className="muted">
+        最近 {counter.sample_interval_ms} ms 内 · 发送 {bytes(counter.sent_bytes_per_sec)}/秒 · 接收 {bytes(counter.received_bytes_per_sec)}/秒
+      </span>}
     </li>)}
   </Samples>;
 }
@@ -195,7 +222,7 @@ function LogPanel({ device }: { device: string }) {
 
 function ProbePanel({ device, displayName, disabled }: { device: string; displayName: string; disabled: boolean }) {
   const [service, setService] = useState("");
-  const [result, setResult] = useState<ServiceHealth>();
+  const [result, setResult] = useState<ManagedServiceHealth>();
   const [failure, setFailure] = useState("");
   const [busy, setBusy] = useState(false);
   async function probe(event: FormEvent) {

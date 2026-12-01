@@ -1,7 +1,7 @@
-import type { Flow } from "./api";
+import type { Flow, ServiceHealth } from "./api";
 
 export type ManagementScope = "read_state" | "read_diagnostics" | "probe" | "read_policy" | "write_policy";
-export type StateView = "summary" | "network" | "applications" | "flows" | "peers" | "traffic";
+export type StateView = "summary" | "network" | "applications" | "flows" | "peers" | "traffic" | "services" | "exits";
 export type EventLevel = "info" | "warning" | "error";
 type Platform = "android" | "linux" | "other";
 export type AppSelector = { android_package: string } | { linux_service: string };
@@ -23,6 +23,8 @@ export interface ManagedCapabilities {
   active_revision: number;
 }
 
+export type ManagedServiceHealth = ServiceHealth & { service: string; protocol: string | null };
+
 export type ManagedState =
   | { summary: {
     info: { name: string; version: string; now: number; started_at: number };
@@ -42,11 +44,23 @@ export type ManagedState =
   | { flows: { observed_at: number; flows: Flow[] } }
   | { peers: {
     observed_at: number;
-    peers: { name: string; transport_rtt_ms: number | null; path: string | null }[];
+    peers: {
+      name: string; transport_rtt_ms: number | null; path: string | null;
+      paths: { path: string; transport_rtt_ms: number | null; selected: boolean | null; lost_packets: number }[];
+    }[];
   } }
   | { traffic: {
     observed_at: number;
-    counters: { scope: string; started_at: number; sent_bytes: number | null; received_bytes: number | null }[];
+    counters: {
+      scope: string; started_at: number; sent_bytes: number | null; received_bytes: number | null;
+      sample_interval_ms: number | null; sent_bytes_per_sec: number | null; received_bytes_per_sec: number | null;
+    }[];
+  } }
+  | { services: { observed_at: number; services: ManagedServiceHealth[] } }
+  | { exits: {
+    observed_at: number; local_enabled: boolean;
+    tags: { device: string; region: string | null; stable: boolean }[];
+    policies: { name: string; decision: { device: string | null; reason: string } | null }[];
   } };
 
 export interface ManagedEvent {
@@ -77,6 +91,7 @@ export interface PolicySnapshot {
 
 type Activation = "hot_update" | "vpn_rebuild";
 export interface PolicyPreview {
+  target: number[];
   expected_revision: number;
   config_digest: number[];
   grant_revision: number;

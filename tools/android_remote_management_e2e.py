@@ -135,6 +135,7 @@ def run(args, work):
         invite = admin("enroll", "invite", "--discovery", discovery_url)
         pending = device.nexus("enroll", "request", invite["invite"], "--name", "phone", "--platform", "android")
         admin("enroll", "approve", pending["record"]["request_id"])
+        assert device.nexus("enroll", "status", "--wait", "--timeout", "30")["joined"]
         wait_for("手机已通过 Nexus 入网", lambda: admin("status", "phone").get("online"), timeout=60)
 
         env = {key: value for key, value in os.environ.items() if key not in ("NEXUS_AGENT", "NEXUS_AGENT_SOCKET")}

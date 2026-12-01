@@ -176,10 +176,6 @@ impl<T: Transport, S: System> Node<T, S> {
             })
     }
 
-    pub(crate) fn managed_app_capability(&self) -> ApplicationCapability {
-        self.managed_platform_snapshot().app_routing
-    }
-
     pub(crate) fn validate_managed_app(
         &self,
         rule: &ManagedAppRule,

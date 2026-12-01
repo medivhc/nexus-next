@@ -3093,6 +3093,7 @@ dependencies = [
  "nexus-sys-real",
  "nexus-testkit",
  "nexus-wire",
+ "nix 0.31.3",
  "qrcode",
  "rcgen",
  "rqrr",
