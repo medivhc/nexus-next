@@ -7,6 +7,11 @@ on:
       - tools/product_v1_acceptance.py
       - tools/test_product_v1_acceptance.py
       - tools/product_v1_desktop_check.py
+      - tools/adaptive_netem.py
+      - tools/android_proxy_e2e.py
+      - tools/android_proxy_fixtures.py
+      - tools/android_management_e2e.py
+      - android/**
       - crates/nexus-cli/tests/service_health.rs
       - crates/nexus-cli/tests/flow_diagnostics.rs
       - apps/nexus-management/**
@@ -113,6 +118,8 @@ jobs:
                 test "${boot//$'\r'/}" = 1; then break; fi
             sleep 3
           done
+          # The disposable AVD only needs local fixture traffic. Avoid relying on public Internet validation.
+          adb -s emulator-5554 shell settings put global captive_portal_mode 0
           python3 tools/product_v1_acceptance.py --case aosp --serial emulator-5554 \
             --sdk "$ANDROID_HOME" --report target/product-v1-aosp.json
       - name: Save Android evidence

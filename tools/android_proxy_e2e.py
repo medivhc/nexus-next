@@ -150,11 +150,20 @@ class Emulator:
                                     check=False) == str(expected), timeout=180)
 
     def cellular_only(self):
+        # Reassert the virtual modem's packet-data registration before requesting a bearer.
+        self.adb("emu", "gsm", "data", "home")
         wait_for("虚拟蜂窝已注册", lambda: "mDataRegState=0(IN_SERVICE)" in
                  self.shell("dumpsys telephony.registry | grep mServiceState", check=False), timeout=150)
         self.set_mobile_data("enable")
         self.shell("svc wifi disable")
-        wait_for("虚拟蜂窝成为默认网络", lambda: self.default_is("MOBILE"), timeout=150)
+        try:
+            wait_for("虚拟蜂窝成为默认网络", lambda: self.default_is("MOBILE"), timeout=150)
+        except RuntimeError:
+            if "ni{MOBILE" in self.connectivity():
+                print("失败  虚拟蜂窝有网络代理但未成为默认网络", flush=True)
+            else:
+                print("失败  虚拟蜂窝没有网络代理", flush=True)
+            raise
 
     def start_vpn(self, port):
         self.stop()
@@ -286,13 +295,17 @@ def check_scenarios(device, records, socks, refusal, echo, product_v1):
     if product_v1:
         device.check_flow_diagnostics(echo, {"tcp": "established", "udp": "reply_observed"})
 
-    for name, switch in (("cellular", device.cellular_only), ("wifi-return", device.wifi_only)):
-        switch()
-        if device.vpn_id() != vpn:
-            raise RuntimeError(f"切到 {name} 后 VPN 会话发生变化")
-        device.probe(PROXY, name, echo, "socks-tcp", "socks-udp")
-    print(f"Wi-Fi → 蜂窝 → Wi-Fi 使用了同一个 VPN 会话 {vpn}", flush=True)
-    check_refusal_and_stop(device, records, refusal, echo, product_v1)
+    try:
+        for name, switch in (("cellular", device.cellular_only), ("wifi-return", device.wifi_only)):
+            switch()
+            if device.vpn_id() != vpn:
+                raise RuntimeError(f"切到 {name} 后 VPN 会话发生变化")
+            device.probe(PROXY, name, echo, "socks-tcp", "socks-udp")
+        print("通过  Wi-Fi 与蜂窝切换使用同一个 VPN 会话", flush=True)
+    finally:
+        if not device.default_is("WIFI"):
+            device.wifi_only()
+        check_refusal_and_stop(device, records, refusal, echo, product_v1)
 
 
 def check_refusal_and_stop(device, records, refusal, echo, product_v1):
@@ -306,7 +319,7 @@ def check_refusal_and_stop(device, records, refusal, echo, product_v1):
     if not any(proto == "socks-udp-refused" for proto, _, _ in observed) or any(
             proto == "direct-udp" and data == token for proto, _, data in observed):
         raise RuntimeError("测试上游未拒绝 UDP，或目标端收到回退直连的数据报")
-    print("UDP 被上游拒绝后，目标端没有收到回退流量", flush=True)
+    print("通过  UDP 被上游拒绝后，目标端没有收到回退流量", flush=True)
     if product_v1:
         device.check_flow_diagnostics(echo, {"tcp": "established", "udp": "failed"})
     # NEW_TASK | CLEAR_TASK ensures MainActivity.onCreate receives the stop intent.
