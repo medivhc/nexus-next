@@ -14,10 +14,12 @@ import os
 from pathlib import Path
 import secrets
 import select
+from socketserver import StreamRequestHandler
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 from android_enrollment_e2e import command, host_fixture, stop_process, wait_for
 from android_proxy_fixtures import EchoTcp, EchoUdp, Socks5, TcpServer, UdpServer, read_exact, socks_address
@@ -101,6 +103,40 @@ def start_process(stack, args, **kwargs):
     process = stack.enter_context(subprocess.Popen(args, **kwargs))
     stack.callback(stop_process, process)
     return process
+
+
+class DelayedHttp(StreamRequestHandler):
+    def handle(self):
+        request = self.rfile.readline(256)
+        for line in self.rfile:
+            if line == b"\r\n":
+                break
+        self.server.record(request)
+        time.sleep(self.server.delay)
+        self.wfile.write(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+
+
+def verify_probe_timings(stack, admin, target):
+    observed = []
+    for name, delay in (("fast", 0), ("delayed", 0.4)):
+        requests = []
+        server = stack.enter_context(TcpServer((HOST, 0), DelayedHttp))
+        server.delay = delay
+        server.record = requests.append
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        stack.callback(server.shutdown)
+        target("publish", name, "--port", str(server.server_address[1]), "--proto", "http")
+        target("service", "health-check", name, "--http-path", "/health")
+        services = admin("manage", "state", TARGET, "--view", "services")["state"]["services"]["services"]
+        assert any(service["service"] == name and service["ttfb_ms"] is None for service in services), services
+        assert not requests, "reading service state caused a probe"
+        sample = admin("manage", "probe", TARGET, name)["probe"]
+        assert sample["reachable"] and sample["source"] == TARGET, sample
+        assert 0 <= sample["connect_ms"] <= sample["ttfb_ms"], sample
+        assert requests == [b"HEAD /health HTTP/1.1\r\n"], requests
+        observed.append(sample["ttfb_ms"])
+    assert observed[1] >= 380 and observed[1] - observed[0] >= 250, observed
+    print(f"PASS(Linux netns): remote HTTP TTFB fast={observed[0]}ms delayed={observed[1]}ms", flush=True)
 
 
 def read_line(process):
@@ -241,12 +277,13 @@ def run(args, work):
                                 capture_output=True, text=True, timeout=45)
         assert denied.returncode == 105, (denied.returncode, denied.stderr)
         target("manage", "grant", "admin", "--scope", "read-state", "--scope", "read-diagnostics",
-               "--scope", "read-policy", "--scope", "write-policy")
+               "--scope", "read-policy", "--scope", "write-policy", "--scope", "probe")
         features = admin("manage", "capabilities", TARGET)["capabilities"]
         capability = features["app_routing"]
         assert features["platform"] == "linux", features
         assert capability["selectors"] == ["linux_service"] and capability["readiness"] == "ready", capability
         assert capability["tcp"] and capability["udp"], capability
+        verify_probe_timings(stack, admin, target)
         apps = admin("manage", "state", TARGET, "--view", "applications")["state"]["applications"]["apps"]
         assert {app["selector"]["linux_service"] for app in apps if app["visible_or_managed"]} == set(SERVICES), apps
 
