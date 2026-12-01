@@ -314,7 +314,7 @@ scenario! {
     run: |w: World| async move {
         let relay = if w.is_real() {
             let mut config = iroh_relay::server::ServerConfig::default();
-            config.relay = Some(iroh_relay::server::RelayConfig::new(([127, 0, 0, 1], 0).into()));
+            config.relay = Some(iroh_relay::server::RelayConfig::new(([127, 0, 0, 1], 0)));
             Some(iroh_relay::server::Server::spawn(config).await.unwrap())
         } else {
             None
