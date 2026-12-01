@@ -1075,6 +1075,42 @@ Android 上是一个应用（`link.bewith.nexus`）：系统的 VPN 是入口，
 这样到别的设备的连接同时经过 Wi-Fi 和 5G。蜂窝网络按系统的判断计费（不限量的套餐不算），计费的 Wi-Fi 热点也计费；
 它们只承担交互流量和故障接管。不想让蜂窝网络一直在线时，启动时加 `--ez multipath false`（或在首页切换电源模式）。
 
+## 跨节点管理
+
+两台设备入网后，在目标设备上为管理设备授予所需权限。以下示例中 `phone` 是目标，`admin` 是管理设备。Linux 目标的用法相同。
+
+```bash
+# 在目标设备 phone 上授予权限
+nexus manage grant admin --scope read-state --scope read-diagnostics \
+  --scope read-policy --scope write-policy --scope probe
+
+# 在管理设备 admin 上查看目标
+nexus manage capabilities phone
+nexus manage state phone --view network
+nexus manage state phone --view applications
+nexus manage state phone --view flows
+nexus manage events phone
+nexus manage probe phone published-web
+```
+
+管理页的「跨节点管理」支持同一流程。节点往返、路径 RTT、服务建连和 HTTP 首字节时间分别显示。主动探测使用目标已经发布并配置检查的服务。日志按游标读取，可按级别或模块过滤并跟随后续记录。
+
+从目标配置开始编辑，保留本次无需修改的字段。应用规则中的 `selector` 可写成 `{"android_package":"com.example.work"}` 或 `{"linux_service":"work.service"}`。对应的 `action` 例如 `{"route":{"Policy":"jp-vps"}}`，其中 `jp-vps` 来自同一份配置的出口策略。Linux 目标的 daemon 可通过 `--managed-service work.service=/run/netns/work` 绑定服务专用的网络命名空间。daemon 需要创建 TUN 的权限，接管前命名空间仅含回环接口。应用观察页可核对可用标识和实际连接。
+
+```bash
+nexus manage policy phone --json > current.json
+# 复制 current.json 的 policy.config 至 candidate.json 并编辑
+nexus manage preview phone candidate.json --expected-revision 3 --json > preview.json
+nexus manage apply phone candidate.json --preview preview.json --queue --json
+nexus manage operation phone <返回的操作标识>
+```
+
+示例中的 `3` 应替换为目标当前生效版本。已预检的发布可用 `--queue` 保存在管理设备上，目标重连后会按授权和版本处理。变更失败后可读取失败原因和目标仍在使用的版本。回滚时执行 `nexus manage policy phone --previous --json`，对其中的配置使用当前版本重新预检和发布。
+
+Android 在已接管应用内可热换出口。扩大接管范围时，先在 Android 系统设置为 Nexus 开启「始终开启 VPN」和「阻止未使用 VPN 的连接」。在目标设备的「本机 VPN 确认」核对候选配置并批准。CLI 本机确认使用 `nexus manage pending` 读取候选，再执行 `nexus manage confirm <发布节点ID> <操作标识> approve` 或 `reject`。Android 的绕过名单由本机维护。
+
+用目标本机的 `nexus manage grants` 核对授权，用 `nexus manage revoke admin` 撤回权限。 [跨平台节点管理需求](feature-points/remote-node-management.md)
+
 ## 17. 排查问题
 
 先运行一键体检，汇总本机常驻程序、各设备在线状态、连接路径、版本兼容性和 `.internal` 名字解析，并直接给出下一步建议：
