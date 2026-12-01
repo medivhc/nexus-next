@@ -61,7 +61,12 @@ fn main() {
     };
     let code = rt.block_on(async {
         match &cli.cmd {
-            Cmd::Daemon { name, local_only, preflight, relay, relay_only, no_discovery, rendezvous, no_scheduling, agent_socket, proxy, tun, tun_net, anchor: anchor_args } => {
+            Cmd::Daemon {
+                name, local_only, preflight, relay, relay_only, no_discovery, rendezvous,
+                no_scheduling, agent_socket, proxy, tun, tun_net, anchor: anchor_args,
+                #[cfg(target_os = "linux")]
+                managed_services,
+            } => {
                 // 升级前检查新版本（M7.3）：读得了数据目录就行，不起网络。
                 if *preflight {
                     return match nexus_cli::daemon::preflight(&data_dir) {
@@ -153,6 +158,8 @@ fn main() {
                     config,
                     proxy,
                     tun: tun.map(|(name, pool)| daemon::Tun::Named { name, pool }),
+                    #[cfg(target_os = "linux")]
+                    managed_services: managed_services.clone(),
                     // 测试在一台机器上跑几个节点，「外面」的服务就在本机网卡地址上。用环境变量而不是参数：
                     // 版本互通测试里的旧版本不认识新参数。
                     exit_to_own_addresses: std::env::var_os("NEXUS_EXIT_TO_OWN_ADDRESSES").is_some_and(|v| v == "1"),

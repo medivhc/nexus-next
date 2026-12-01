@@ -77,16 +77,36 @@ pub fn run_stack(
     router: Option<AppRouter>,
     on_traffic: Option<TrafficObserver>,
 ) -> io::Result<()> {
+    spawn_stack(dev, pool, entry, router, on_traffic)?;
+    Ok(())
+}
+
+pub(crate) fn spawn_stack(
+    dev: tun_rs::AsyncDevice,
+    pool: &FakePool,
+    entry: mpsc::UnboundedSender<TunInbound>,
+    router: Option<AppRouter>,
+    on_traffic: Option<TrafficObserver>,
+) -> io::Result<tokio::task::JoinHandle<()>> {
     let mut config = ipstack::IpStackConfig::default();
     config.mtu(1500).map_err(io::Error::other)?;
     config.udp_timeout(Duration::from_secs(30));
-    let mut stack = ipstack::IpStack::new(config, PacketPipe::new(dev, on_traffic));
+    let (device, mut failed) = PacketPipe::new(dev, on_traffic);
+    let mut stack = ipstack::IpStack::new(config, device);
     let dns = std::net::IpAddr::V4(pool.dns());
     let full_capture = router.is_some();
     let is_dns = move |dst: SocketAddr| dst.port() == 53 && (full_capture || dst.ip() == dns);
-    tokio::spawn(async move {
+    Ok(tokio::spawn(async move {
         loop {
-            match stack.accept().await {
+            let next = tokio::select! {
+                biased;
+                _ = failed.recv() => {
+                    eprintln!("nexus daemon: 虚拟网卡的收发已停止");
+                    return;
+                }
+                next = stack.accept() => next,
+            };
+            match next {
                 Ok(ipstack::IpStackStream::Tcp(tcp)) if is_dns(tcp.peer_addr()) => {
                     tokio::spawn(serve_tcp_dns(TunTcp::new(tcp), entry.clone(), full_capture));
                 }
@@ -145,8 +165,7 @@ pub fn run_stack(
                 }
             }
         }
-    });
-    Ok(())
+    }))
 }
 
 async fn classify_flow(
@@ -392,15 +411,22 @@ impl AsyncWrite for TunTcp {
 struct PacketPipe {
     rx: mpsc::Receiver<Vec<u8>>,
     tx: mpsc::UnboundedSender<Vec<u8>>,
+    reader: tokio::task::JoinHandle<()>,
+    writer: tokio::task::JoinHandle<()>,
 }
 
 impl PacketPipe {
-    fn new(dev: tun_rs::AsyncDevice, on_traffic: Option<TrafficObserver>) -> Self {
+    fn new(
+        dev: tun_rs::AsyncDevice,
+        on_traffic: Option<TrafficObserver>,
+    ) -> (Self, mpsc::Receiver<()>) {
         let dev = Arc::new(dev);
         let (in_tx, rx) = mpsc::channel(1024);
         let (tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (fail_tx, failed) = mpsc::channel(1);
+        let read_failed = fail_tx.clone();
         let d = dev.clone();
-        tokio::spawn(async move {
+        let reader = tokio::spawn(async move {
             let mut buf = vec![0u8; 65536];
             let mut last_report = None;
             while let Ok(n) = d.recv(&mut buf).await {
@@ -415,18 +441,27 @@ impl PacketPipe {
                     }
                 }
                 if in_tx.send(buf[..n].to_vec()).await.is_err() {
-                    break;
+                    return;
                 }
             }
+            let _ = read_failed.try_send(());
         });
-        tokio::spawn(async move {
+        let writer = tokio::spawn(async move {
             while let Some(p) = out_rx.recv().await {
                 if dev.send(&p).await.is_err() {
+                    let _ = fail_tx.try_send(());
                     break;
                 }
             }
         });
-        Self { rx, tx }
+        (Self { rx, tx, reader, writer }, failed)
+    }
+}
+
+impl Drop for PacketPipe {
+    fn drop(&mut self) {
+        self.reader.abort();
+        self.writer.abort();
     }
 }
 
@@ -439,7 +474,7 @@ impl AsyncRead for PacketPipe {
                 buf.put_slice(&p[..n]);
                 Poll::Ready(Ok(()))
             }
-            Poll::Ready(None) => Poll::Ready(Ok(())),
+            Poll::Ready(None) => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
             Poll::Pending => Poll::Pending,
         }
     }

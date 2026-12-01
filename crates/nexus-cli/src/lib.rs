@@ -12,6 +12,8 @@ pub mod doctor;
 pub mod drive;
 pub mod enrollment;
 pub mod management;
+#[cfg(target_os = "linux")]
+mod linux_management;
 mod managed_cli;
 pub mod tun;
 pub mod upgrade;
@@ -132,6 +134,10 @@ pub enum Cmd {
         /// 完整节点的网段：本机临时地址从这里分配，第三个地址是名字服务
         #[arg(long, value_name = "地址/前缀", requires = "tun", default_value = "198.18.0.0/16")]
         tun_net: String,
+        /// 接管一个受管 Linux 服务的独立网络命名空间。可重复，每个服务需要独立的命名空间。
+        #[cfg(target_os = "linux")]
+        #[arg(long = "managed-service", value_name = "UNIT.service=/path/to/netns", value_parser = daemon::ManagedServiceBinding::parse)]
+        managed_services: Vec<daemon::ManagedServiceBinding>,
         #[command(flatten)]
         anchor: Box<AnchorArgs>,
     },

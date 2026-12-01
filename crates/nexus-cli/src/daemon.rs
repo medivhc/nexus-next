@@ -4,6 +4,7 @@ use crate::tun;
 use nexus_fabric::{read_msg, write_msg, FrameReader};
 use nexus_fabric_iroh::{Config, IrohTransport, Relay};
 use nexus_net_core::fakeip::FakePool;
+use nexus_runtime::node_management::ManagedPlatform;
 use nexus_runtime::{ctl_session, load_or_create_device_key, CtlCall, Node};
 use nexus_sys_real::RealSystem;
 use nexus_wire::{CtlHello, CtlRequest, CtlResponse, ErrorCode, Input, WireError};
@@ -14,6 +15,8 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 
 use crate::ctl_endpoint::{self, BoxedCtlStream, CtlKind};
+#[cfg(target_os = "linux")]
+pub use crate::linux_management::ServiceBinding as ManagedServiceBinding;
 
 /// 命令行参数对应的传输设置。
 pub fn transport_config(local_only: bool, relay: &str, no_discovery: bool) -> Config {
@@ -57,13 +60,36 @@ pub struct Options {
     /// 已经在监听的统一入口。
     pub proxy: Option<tokio::net::TcpListener>,
     pub tun: Option<Tun>,
+    #[cfg(target_os = "linux")]
+    pub managed_services: Vec<ManagedServiceBinding>,
     /// 出口可以连本机网卡上的地址（只用于测试）。
     pub exit_to_own_addresses: bool,
 }
 
 /// 运行常驻程序，直到节点停止或 `stop` 完成。
 pub async fn run(opts: Options, stop: impl std::future::Future<Output = ()>) -> io::Result<()> {
-    let Options { data_dir, agent_socket, name, config, proxy, tun, exit_to_own_addresses } = opts;
+    run_inner(opts, stop, None).await
+}
+
+/// Run with an application-owned platform adapter, such as Android's VpnService.
+pub async fn run_with_managed_platform(
+    opts: Options,
+    stop: impl std::future::Future<Output = ()>,
+    platform: ManagedPlatform,
+) -> io::Result<()> {
+    run_inner(opts, stop, Some(platform)).await
+}
+
+async fn run_inner(
+    opts: Options,
+    stop: impl std::future::Future<Output = ()>,
+    platform: Option<ManagedPlatform>,
+) -> io::Result<()> {
+    let Options {
+        data_dir, agent_socket, name, config, proxy, tun, exit_to_own_addresses,
+        #[cfg(target_os = "linux")]
+        managed_services,
+    } = opts;
     let (data_dir, agent_socket) = (data_dir.as_path(), agent_socket.as_path());
     // 终端会话交给独立的持有进程（M7.2）：常驻程序重启后会话还在。
     // 执行的命令带着本机的二进制和数据目录（M7.3b）：在这台设备上执行的 `nexus` 找得到这里的常驻程序。
@@ -87,6 +113,28 @@ pub async fn run(opts: Options, stop: impl std::future::Future<Output = ()>) -> 
     let node = Node::new(transport, system, &name)?;
     if exit_to_own_addresses {
         node.allow_exit_to_own_addresses();
+    }
+
+    #[cfg(target_os = "linux")]
+    let platform = {
+        let managed_tun = if managed_services.is_empty() {
+            None
+        } else {
+            let pool = match &tun {
+                Some(Tun::Named { pool, .. } | Tun::Device { pool, .. }) => pool.clone(),
+                None => parse_tun_net("198.18.0.0/16").expect("default FakeIP range"),
+            };
+            let entry = node.enable_tun("managed-services", pool.clone());
+            Some((pool, entry))
+        };
+        let local = crate::linux_management::platform(
+            managed_services,
+            managed_tun.as_ref().map(|(pool, entry)| (pool, entry.clone())),
+        )?;
+        Some(platform.unwrap_or(local))
+    };
+    if let Some(platform) = platform {
+        node.set_managed_platform(platform);
     }
 
     // 虚拟网卡先于控制套接字：控制套接字出现时完整节点已经可用。
