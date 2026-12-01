@@ -478,17 +478,13 @@ impl Drop for IpStackTcpStream {
             let tcb = self.tcb.lock().unwrap();
             _ = write_packet_to_device(&self.up_packet_sender, nt, &tcb, None, ACK | RST, None, None);
         }
-        if let Some(task_handle) = self.task_handle.take() {
-            if !task_handle.is_finished() {
-                if let Some(notifier) = self.exit_notifier.take() {
-                    _ = tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(notifier.send(())));
-                }
-                // synchronously wait for the task to finish
-                _ = tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(task_handle));
-            } else {
-                log::trace!("{nt} {state:?}: [drop] task already finished, no need to wait exiting");
-            }
+        if let Some(notifier) = self.exit_notifier.take() {
+            // The task removes the packet listener after it receives the notification.
+            // A full queue already contains a shutdown message.
+            _ = notifier.try_send(());
         }
+        // The receive task must be able to finish on the current-thread runtime.
+        drop(self.task_handle.take());
         let sessions = SESSION_COUNTER.fetch_sub(1, std::sync::atomic::Ordering::SeqCst).saturating_sub(1);
         log::debug!("{nt} {state:?}: [drop] session dropped, total TCP sessions: {sessions}");
     }
