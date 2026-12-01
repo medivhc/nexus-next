@@ -6,6 +6,10 @@
 
 以 [FEATURES.md](../FEATURES.md) 的 R 编号作为权威需求身份；[需求追踪矩阵](requirements-matrix.md) 同步 118 条需求、Issue、PR、验收限制。现有 118 条全部标为已实现；R95–R99（M12.1 命令行与 MCP、M12.2 网页审批卡片、M12.3 Android 审批通知）已实现，见 [#51](https://github.com/medivhc/nexus-next/issues/51)。Android [#43](https://github.com/medivhc/nexus-next/issues/43) 仍待真机验收；PR [#46](https://github.com/medivhc/nexus-next/pull/46) 的 AOSP 模拟器回归已合入，真机与异网不因模拟器通过而算完成。
 
+## 下一阶段：审批入网（R122–R123）
+
+[PR #66](https://github.com/medivhc/nexus-next/pull/66) 设计设备主动申请、管理员批准自动入网，默认官方发现与自建发现同版本支持；复用 R62 公共/自建碰头能力和 R121 管理 UI，资源即时审批 M12 与入网授权必须分离。官方服务尚未确认部署。仅以容器、netns、浏览器、redroid/AOSP、CI 为验收门槛，不要求实体设备。详见 [设计](feature-points/device-enrollment-discovery.md)。
+
 ## 现状
 
 阶段 0–5 完成（R01–R61），阶段 6 完成两项易用性改进：短加入码（R62、R63）、恢复管理设备（R64）。
