@@ -120,6 +120,7 @@ jobs:
           done
           # The disposable AVD only needs local fixture traffic. Avoid relying on public Internet validation.
           adb -s emulator-5554 shell settings put global captive_portal_mode 0
+          adb -s emulator-5554 shell settings put global mobile_data_always_on 1
           python3 tools/product_v1_acceptance.py --case aosp --serial emulator-5554 \
             --sdk "$ANDROID_HOME" --report target/product-v1-aosp.json
       - name: Save Android evidence

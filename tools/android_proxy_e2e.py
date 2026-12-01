@@ -155,15 +155,22 @@ class Emulator:
         wait_for("虚拟蜂窝已注册", lambda: "mDataRegState=0(IN_SERVICE)" in
                  self.shell("dumpsys telephony.registry | grep mServiceState", check=False), timeout=150)
         self.set_mobile_data("enable")
+        if self.shell("settings get global mobile_data_always_on") == "1":
+            # Give Telephony a chance to bring up the alternate network while Wi-Fi still works.
+            wait_for("虚拟蜂窝网络代理已就绪", self.mobile_network_ready, timeout=150)
         self.shell("svc wifi disable")
         try:
             wait_for("虚拟蜂窝成为默认网络", lambda: self.default_is("MOBILE"), timeout=150)
         except RuntimeError:
-            if "ni{MOBILE" in self.connectivity():
+            if self.mobile_network_ready():
                 print("失败  虚拟蜂窝有网络代理但未成为默认网络", flush=True)
             else:
                 print("失败  虚拟蜂窝没有网络代理", flush=True)
             raise
+
+    def mobile_network_ready(self):
+        return any(re.search(r"ni\{MOBILE(?:\[[^]]+\])? CONNECTED", line)
+                   for line in self.connectivity().splitlines())
 
     def start_vpn(self, port):
         self.stop()

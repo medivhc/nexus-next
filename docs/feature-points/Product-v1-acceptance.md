@@ -66,8 +66,10 @@ python3 tools/android_management_e2e.py --serial "$TEST_DEVICE" \
 | --- | --- | --- |
 | 本机 Rust 仿真及真实套接字 | `2b6decb` 服务健康、流归因、Web 服务可见性通过。通过真实套接字验证 TCP 拒绝、HTTP 慢响应、权限和缓存，以及固定出口故障。`7358f46` 管理 CLI 的 27 项单测和真实 IPC 集成测试通过，核对授权服务、指标、流结果及规则预览、并发与回滚。 | `cargo test --locked -p nexus-cli --lib --test management --test service_health --test flow_diagnostics --test web_service` |
 | Linux netns | `7358f46` 通过。受控 HTTP 健康端点增加 120 ms 首字节延迟，指标单独记录。目标端观察和实际连接记录一致，路径在 43.1 秒切到 `via:vps`，172.4 秒恢复直连。固定出口关闭后目标不可达，记录保留指定出口。多路径故障恢复、冗余及 Relay 也通过。 | [netns 运行](https://github.com/medivhc/nexus-next/actions/runs/46540841862/job/142278777668) |
-| Linux / Windows 桌面 | `2b6decb` 在两个平台的实际窗口关闭后，独立 daemon 仍在线。`7358f46` Linux 上再次通过。共享 React 的受控浏览器测试检查设备、链路、服务详情、未测状态和规则确认。 | [Linux / Windows 运行](https://github.com/medivhc/nexus-next/actions/runs/46491511487) |
-| Chromium | `7358f46` 通过实际 Passkey 登录、WASM、已授权服务的诊断来源和健康样本、打开服务，以及终端、Workspace、HTTP/WS/SSE、VNC 和分享回归。 | [浏览器运行](https://github.com/medivhc/nexus-next/actions/runs/46540841858/job/142278876735) |
-| Android AOSP | `7358f46` 成功构建 x86_64 APK、打开管理页面、读取本机节点并验证后台期间 VPN 会话保持。该运行在从启动器回到界面的断言处失败，正复验恢复与退出以及双 UID TCP/UDP/DNS。 | [AOSP 运行](https://github.com/medivhc/nexus-next/actions/runs/46540841862/job/142278778714) |
-| redroid | 独立 Android 14 容器已启动。同提交 APK 构建中，远程服务界面和双链路验证待执行。 | `NOT_RUN` |
+| Linux / Windows 桌面 | `7d72380` 在两个平台关闭实际窗口后，独立 daemon 仍在线。共享 React 的受控浏览器测试检查设备、链路、服务详情、未测状态和规则确认。 | [Linux / Windows 运行](https://github.com/medivhc/nexus-next/actions/runs/46543471576) |
+| Chromium | `7d72380` 通过实际 Passkey 登录和单次放行、WASM、已授权服务的诊断来源和健康样本、打开服务，以及终端、Workspace、HTTP/WS/SSE、VNC 和分享回归。 | [浏览器运行](https://github.com/medivhc/nexus-next/actions/runs/46543471843/job/142288148809) |
+| Android AOSP | `7d72380` 验证了界面打开、后台、回前台、退出均保持同一 VPN 会话。Wi-Fi 下的双 UID、IPv4/IPv6、域名、绕过、TCP/UDP 实际归因及上游拒绝 UDP 后无直连回退均通过。虚拟蜂窝注册成功后没有网络代理，切换失败，整项标为 `FAIL(AOSP)`。 | [AOSP 运行](https://github.com/medivhc/nexus-next/actions/runs/46543471576/job/142287939384) |
+| redroid 服务流程 | `7358f46` Android 核心与 `ce8cb19` React 界面在独立 Android 14 容器内运行。Android 点选 `home`、核对与 CLI 一致的直连类型、按需检查 `home/web`，再由系统查看器经 VPN 取得并显示服务正文。连接耗时 1 ms，HTTP 首字节及总耗时均为 152 ms。 | `PASS(redroid)`，`tools/android_management_e2e.py` |
+| redroid 双链路 | `7358f46` Android 核心和最新 React RTT 修正运行在独立 Android 14 容器。两条 veth 都显示直连。丢弃活跃链路后已有会话继续，观察到最长停顿 0.039 秒。 | `PASS(redroid)`，`tools/android_multipath.py` |
+| Linux / macOS 独立 runner | `7358f46` 通过已有跨网络加入、远程连接和线路回归。 | [异网运行](https://github.com/medivhc/nexus-next/actions/runs/46541440562) |
 | 公网 VPS | 本期可选补充。 | `NOT_RUN` |
