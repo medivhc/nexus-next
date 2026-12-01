@@ -66,7 +66,13 @@ pub struct EnrollmentRequest {
 pub enum EnrollmentReport {
     Provider { url: Option<String>, source: ProviderSource },
     Invitation { invitation: String, provider: String, expires_at: Timestamp },
-    Status { joined: bool, can_manage: bool, request: Option<EnrollmentRequest> },
+    Status {
+        joined: bool,
+        can_manage: bool,
+        request: Option<EnrollmentRequest>,
+        /// The locally cached request is still available during provider interruptions.
+        provider_unavailable: bool,
+    },
     Requests { requests: Vec<EnrollmentRequest> },
     Request(EnrollmentRequest),
     Revoked { name: String },
