@@ -4195,6 +4195,7 @@ mod tests {
     use nexus_sys::{ExitStatus, Size};
     use tokio::io::DuplexStream;
     use tokio::sync::Notify;
+    mod enrollment_state;
     mod proxy_udp;
 
     #[derive(Default)]
