@@ -240,13 +240,26 @@ pub fn managed_android_capture_plan<S: System>(
             activating: allow_activation,
         }));
     }
-    Ok(state
-        .committed_capture
-        .filter(|_| android_route_packages(&state.current).next().is_some())
-        .map(|scope| AndroidCapturePlan {
-            scope,
-            activating: false,
-        }))
+    Ok(state.committed_capture.map(|scope| AndroidCapturePlan {
+        scope,
+        activating: false,
+    }))
+}
+
+/// Revert to local Android capture preferences on an explicit device-owner
+/// rebuild. The caller must have stopped the daemon before writing its store.
+pub fn reset_managed_android_capture<S: System>(system: &S) -> io::Result<()> {
+    let mut state = ManagedPolicyState::load(system)?;
+    if android_route_packages(&state.current).next().is_some()
+        || state.restoring_capture.is_some()
+        || state.pending_capture.as_ref().is_some_and(|pending| pending.approved.is_some())
+    {
+        return Err(io::Error::other("VPN 正在执行或维持受管接管范围"));
+    }
+    if state.committed_capture.take().is_some() {
+        save(system, KEY_MANAGED_POLICY, &state)?;
+    }
+    Ok(())
 }
 
 fn android_route_packages(config: &PolicyConfig) -> impl Iterator<Item = &String> {

@@ -353,6 +353,27 @@ pub extern "system" fn Java_link_bewith_nexus_NexusVpnService_nativeStopping(
         .is_ok_and(|s| s.as_ref().is_some_and(|daemon| daemon.signal.is_none())) as jboolean
 }
 
+/// Clear the stored capture override after an explicit local rebuild request.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_link_bewith_nexus_NexusVpnService_nativeResetManagedCapture(
+    mut env: JNIEnv,
+    _class: JClass,
+    data_dir: JString,
+) {
+    let data_dir = string(&mut env, &data_dir);
+    let reset = (|| -> std::io::Result<()> {
+        let stop = STOP.lock().map_err(|_| std::io::Error::other("状态损坏"))?;
+        if stop.is_some() {
+            return Err(std::io::Error::other("VPN 仍在运行"));
+        }
+        let system = nexus_sys_real::RealSystem::new(std::path::Path::new(&data_dir))?;
+        nexus_runtime::reset_managed_android_capture(&system)
+    })();
+    if let Err(e) = reset {
+        let _ = env.throw_new("java/lang/IllegalStateException", format!("无法切换回本机 VPN 接管设置：{e}"));
+    }
+}
+
 /// Read the persisted capture plan before the Android VPN forwards traffic.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_link_bewith_nexus_NexusVpnService_nativeManagedCapturePlan(

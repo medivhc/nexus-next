@@ -43,7 +43,9 @@ mod management_publications;
 pub mod node_management;
 mod flow_diagnostics;
 mod managed_policy;
-pub use managed_policy::{managed_android_capture, managed_android_capture_plan, AndroidCapturePlan};
+pub use managed_policy::{
+    managed_android_capture, managed_android_capture_plan, reset_managed_android_capture,
+};
 use flow_diagnostics::{FlowObservations, FlowTrace, SelectedPath};
 use nexus_wire::flow::{FlowOutcome, FlowProtocol};
 mod proxy_udp;
@@ -4245,6 +4247,7 @@ mod tests {
     use nexus_sys::{ExitStatus, Size};
     use tokio::io::DuplexStream;
     use tokio::sync::Notify;
+    mod managed_capture;
     mod proxy_udp;
 
     #[derive(Default)]
@@ -4255,10 +4258,11 @@ mod tests {
         udp_targets: RefCell<BTreeMap<std::net::SocketAddr, nexus_sys::UdpConn>>,
         tcp_targets: RefCell<BTreeMap<std::net::SocketAddr, DuplexStream>>,
         dns: RefCell<BTreeMap<String, Vec<std::net::IpAddr>>>,
-        saved_routes: RefCell<Option<Vec<u8>>>,
+        store: RefCell<BTreeMap<String, Vec<u8>>>,
         fail_route_write: Cell<bool>,
     }
 
+    #[derive(Clone)]
     struct TestSystem(Rc<TestState>);
     struct TestProc {
         state: Rc<TestState>,
@@ -4345,11 +4349,7 @@ mod tests {
             bytes.fill(0x42);
         }
         fn store_get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
-            Ok(if key == KEY_ROUTES {
-                self.0.saved_routes.borrow().clone()
-            } else {
-                None
-            })
+            Ok(self.0.store.borrow().get(key).cloned())
         }
         fn cas_get(&self, _: &[u8; 32]) -> io::Result<Option<Vec<u8>>> {
             Ok(None)
@@ -4361,14 +4361,10 @@ mod tests {
             Ok(false)
         }
         fn store_put(&self, key: &str, value: &[u8]) -> io::Result<()> {
-            if key == exit_policy::KEY_EXIT_POLICY || key == share::KEY_SHARES {
-                return Ok(());
-            }
-            assert_eq!(key, KEY_ROUTES);
-            if self.0.fail_route_write.get() {
+            if key == managed_policy::KEY_MANAGED_POLICY && self.0.fail_route_write.get() {
                 return Err(io::Error::other("写入失败"));
             }
-            *self.0.saved_routes.borrow_mut() = Some(value.to_vec());
+            self.0.store.borrow_mut().insert(key.to_owned(), value.to_vec());
             Ok(())
         }
         fn append_log(&self, _: &str, _: &[u8], _: u64) -> io::Result<()> {
@@ -4459,8 +4455,10 @@ mod tests {
         assert!(node.route_add_many(vec![valid.clone()]).is_err());
         assert_eq!(*node.routes.borrow(), original);
         assert_eq!(
-            load::<_, RouteTable>(&node.system, KEY_ROUTES).unwrap(),
-            Some(original)
+            managed_policy::ManagedPolicyState::load(&node.system)
+                .unwrap()
+                .routes(),
+            original
         );
 
         node.system.0.fail_route_write.set(false);

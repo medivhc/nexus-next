@@ -82,6 +82,7 @@ public class NexusVpnService extends VpnService {
     private static native void nativeSetNetworks(String[] names, boolean[] metered);
     private static native String[] nativeManagedCapturePackages(String dataDir);
     private static native String nativeManagedCapturePlan(String dataDir, boolean allowActivation);
+    private static native void nativeResetManagedCapture(String dataDir);
 
     private ParcelFileDescriptor tun;
     /** 审批通知（M12.3）：VPN 运行时轮询。 */
@@ -163,12 +164,13 @@ public class NexusVpnService extends VpnService {
                 return START_STICKY;
             }
             shutdown();
-            try {
-                Thread.sleep(300);
-            } catch (InterruptedException ignored) {
-                Thread.currentThread().interrupt();
-            }
-            startTunnel(lastName != null ? lastName : defaultName(), lastRelay, lastDiscovery, sPowerMode, lastRendezvous);
+            pendingStart = new Runnable() {
+                @Override
+                public void run() {
+                    startLocalRebuildWhenReady();
+                }
+            };
+            main.post(pendingStart);
             return START_STICKY;
         }
         if (tun != null) {
@@ -205,6 +207,26 @@ public class NexusVpnService extends VpnService {
             return START_NOT_STICKY;
         }
         return START_STICKY;
+    }
+
+    private synchronized void startLocalRebuildWhenReady() {
+        if (pendingStart == null) {
+            return;
+        }
+        if (nativeStopping()) {
+            main.postDelayed(pendingStart, 100);
+            return;
+        }
+        pendingStart = null;
+        try {
+            nativeResetManagedCapture(getFilesDir().getAbsolutePath());
+        } catch (RuntimeException e) {
+            startError = e.getMessage();
+            Log.w(TAG, "保留现有受管 VPN 接管范围", e);
+        }
+        if (!startTunnel(lastName != null ? lastName : defaultName(), lastRelay, lastDiscovery, sPowerMode, lastRendezvous)) {
+            stopSelf();
+        }
     }
 
     private boolean startTunnel(String name, String relay, boolean discovery, String powerMode, String rendezvous) {
