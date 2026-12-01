@@ -32,8 +32,7 @@ VIEWER_TAG = "NexusManagementE2E"
 VIEWER_LABEL = "Nexus E2E Viewer"
 
 
-def build_viewer(sdk, work):
-    tools = sdk / "build-tools/34.0.0"
+def build_viewer(sdk, tools, work):
     jar = sdk / "platforms/android-34/android.jar"
     classes = work / "classes"
     classes.mkdir()
@@ -262,7 +261,7 @@ def run(args, work):
     remote = "/data/local/tmp/" + proof
     device = Device(args.adb, args.serial, remote)
     device.require_clean_fixture()
-    viewer = build_viewer(args.sdk, work)
+    viewer = build_viewer(args.sdk, args.build_tools, work)
     with ExitStack() as stack:
         relay, home, records = host_fixture(stack, args, work, proof)
         device.shell("mkdir", remote)
@@ -337,6 +336,7 @@ def main():
     parser.add_argument("--relay-host", required=True, type=IPv4Address,
                         help="宿主机所绑定且 Android 来宾可直接访问的同一 IPv4 地址")
     parser.add_argument("--sdk", type=Path, default=os.environ.get("ANDROID_HOME", Path.home() / "android-sdk"))
+    parser.add_argument("--build-tools", type=Path, default=os.environ.get("ANDROID_BUILD_TOOLS"))
     parser.add_argument("--adb", type=Path, help="ADB 可执行文件，默认优先使用 Android SDK 中的版本")
     parser.add_argument("--apk", type=Path, default=ROOT / "target/android/nexus.apk")
     parser.add_argument("--bin", type=Path, default=ROOT / "target/release/nexus")
@@ -350,6 +350,12 @@ def main():
         args.adb = sdk_adb if sdk_adb.is_file() else shutil.which("adb")
     if args.adb is None:
         parser.error("找不到 adb，请用 --adb 指定位置")
+    if args.build_tools is None:
+        installed = [path for path in (args.sdk / "build-tools").glob("*")
+                     if path.is_dir() and re.fullmatch(r"\d+\.\d+\.\d+", path.name)]
+        if not installed:
+            parser.error("找不到 Android Build Tools，请用 --build-tools 指定位置")
+        args.build_tools = max(installed, key=lambda path: tuple(map(int, path.name.split("."))))
     if args.relay_host.is_loopback or args.relay_host.is_unspecified or args.relay_host.is_multicast:
         parser.error("--relay-host 必须是 Android 可以访问的宿主机单播地址")
     with tempfile.TemporaryDirectory(prefix="nexus-android-management-") as directory:

@@ -35,19 +35,23 @@ def eventually(description, check, process, seconds=40):
 
 
 def run(command, env=None):
-    return subprocess.run(command, env=env, text=True, capture_output=True, timeout=8, check=False)
+    return subprocess.run(command, env=env, encoding="utf-8", errors="replace", capture_output=True,
+                          timeout=8, check=False)
 
 
 def close_window(app):
     if platform.system() == "Windows":
-        result = eventually(
-            "Windows management window",
-            lambda: run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-                         f'$p = Get-Process -Id {app.pid}; if ($p.MainWindowHandle -eq 0) {{ exit 1 }}; '
-                         'if (-not $p.CloseMainWindow()) { exit 1 }']).returncode == 0,
-            app,
-        )
-        return result
+        def close_main_window():
+            try:
+                result = run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                              f'$p = Get-Process -Id {app.pid}; if ($p.MainWindowHandle -eq 0) {{ exit 1 }}; '
+                              'if (-not $p.CloseMainWindow()) { exit 1 }'])
+            except subprocess.TimeoutExpired:
+                return False
+            return result.returncode == 0
+
+        eventually("Windows management window", close_main_window, app)
+        return
     window = eventually(
         "Linux management window",
         lambda: run(["xdotool", "search", "--onlyvisible", "--pid", str(app.pid)]).stdout.splitlines(),
