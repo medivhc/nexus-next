@@ -297,6 +297,8 @@ def run(args, work):
 
         status = wait_for("界面显示与 CLI 一致的 home 传输类型和链路详情", matching_path, timeout=60)
         device.wait_tap("选择 home/web", lambda value: value == "web" or value.startswith("web HTTP"))
+        # Scroll the service controls above the system navigation area before touching them.
+        device.shell("input", "swipe", 360, 2820, 360, 1620, 450)
         assert "head-health" not in records, "页面读取缓存时不应发送探测请求"
         device.wait_tap("用户触发服务健康检查", lambda value: value == "检查服务")
 
