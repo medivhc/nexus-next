@@ -11,8 +11,8 @@ use nexus_core_proto::enrollment::{
     normalize_discovery_url, valid_discovery_url, DiscoveryAuthPayload, EnrollmentDecisionKind,
     EnrollmentError, EnrollmentQueue, EnrollmentRecord, EnrollmentRequest, EnrollmentStatus,
     GrantId, NetworkInvite, NetworkRendezvousRecord, RequestId, SignedDiscoveryAuth,
-    SignedMembershipGrant, SignedNetworkInvite, DEFAULT_GRANT_TTL_MS, DEFAULT_INVITE_TTL_MS,
-    DEFAULT_REQUEST_TTL_MS,
+    SignedEnrollmentRequest, SignedMembershipGrant, SignedNetworkInvite, DEFAULT_GRANT_TTL_MS,
+    DEFAULT_INVITE_TTL_MS, DEFAULT_REQUEST_TTL_MS,
 };
 use nexus_core_proto::{NodeId, Timestamp};
 use nexus_fabric::Transport;
@@ -33,6 +33,8 @@ pub(crate) struct OutgoingEnrollment {
     pub admin_node_id: NodeId,
     pub admin_addr_hint: String,
     pub record: EnrollmentRecord,
+    #[serde(default)]
+    pub signed_request: Option<SignedEnrollmentRequest>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -78,6 +80,20 @@ fn net_hex(network_id: PublicKey) -> String {
     NodeId(network_id.0).to_string()
 }
 
+fn normalize_pin_sha256(pin: &str) -> Result<String, WireError> {
+    let cleaned: String = pin
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != ':')
+        .collect();
+    if cleaned.len() != 64 || !cleaned.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(err(
+            ErrorCode::InvalidInput,
+            "pinned_ca_sha256 应为 64 位十六进制 SHA-256 指纹",
+        ));
+    }
+    Ok(cleaned.to_ascii_lowercase())
+}
+
 impl<T: Transport, S: System> Node<T, S> {
     fn sign_discovery_auth(
         &self,
@@ -100,9 +116,14 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     fn device_secret_key(&self) -> Result<SecretKey, WireError> {
-        let seed: [u8; 32] = load(&self.system, super::KEY_DEVICE)
+        let bytes = self
+            .system
+            .store_get(super::KEY_DEVICE)
             .map_err(internal)?
             .ok_or_else(|| internal("缺少本机设备私钥"))?;
+        let seed: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| internal("本机设备私钥格式损坏"))?;
         Ok(SecretKey::from_seed(seed))
     }
 
@@ -113,12 +134,12 @@ impl<T: Transport, S: System> Node<T, S> {
         };
         let trust = self.trust.borrow();
         let Some(root) = trust.root else {
-            return Err(err(ErrorCode::InvalidState, "本机未绑定网络信任根"));
+            return Err(err(ErrorCode::Denied, "本机未绑定网络信任根，访问已拒绝"));
         };
         let roster = trust.roster.as_ref().map(|r| &r.roster);
         grant
             .verify(&root, &self.me(), self.system.now(), roster)
-            .map_err(map_enroll_err)
+            .map_err(|e| err(ErrorCode::Denied, e.to_string()))
     }
 
     pub(crate) async fn enrollment_invite(
@@ -249,61 +270,84 @@ impl<T: Transport, S: System> Node<T, S> {
             return Err(err(ErrorCode::InvalidInput, format!("设备名 {name:?} 不合法")));
         }
         let platform = platform.unwrap_or_else(|| std::env::consts::OS.to_string());
-        let dev_key = self.device_secret_key()?;
 
-        let mut req_id_bytes = [0u8; 16];
-        let mut challenge_nonce = [0u8; 16];
-        self.system.random(&mut req_id_bytes);
-        self.system.random(&mut challenge_nonce);
-        let request_id = RequestId(req_id_bytes);
-        let expires_at = Timestamp(now.0.saturating_add(DEFAULT_REQUEST_TTL_MS));
+        let existing_pending = self
+            .enrollment
+            .borrow()
+            .outgoing
+            .clone()
+            .filter(|o| {
+                o.record.status == EnrollmentStatus::Pending
+                    && now.0 < o.record.expires_at.0
+                    && o.network_id == signed_invite.invite.network_id
+                    && o.provider_url == provider_url
+                    && o.record.device_name == name
+                    && o.signed_request.is_some()
+            });
 
-        let req = EnrollmentRequest {
-            request_id,
-            network_id: signed_invite.invite.network_id,
-            device_id: self.me(),
-            device_name: name.clone(),
-            platform: platform.clone(),
-            addr_hint: self.transport.local_hint(),
-            challenge_nonce,
-            provider_url: provider_url.clone(),
-            created_at: now,
-            expires_at,
+        let (request_id, record, signed_req) = if let Some(prev) = existing_pending {
+            (
+                prev.request_id,
+                prev.record,
+                prev.signed_request.expect("checked is_some"),
+            )
+        } else {
+            let dev_key = self.device_secret_key()?;
+            let mut req_id_bytes = [0u8; 16];
+            let mut challenge_nonce = [0u8; 16];
+            self.system.random(&mut req_id_bytes);
+            self.system.random(&mut challenge_nonce);
+            let request_id = RequestId(req_id_bytes);
+            let expires_at = Timestamp(now.0.saturating_add(DEFAULT_REQUEST_TTL_MS));
+
+            let req = EnrollmentRequest {
+                request_id,
+                network_id: signed_invite.invite.network_id,
+                device_id: self.me(),
+                device_name: name.clone(),
+                platform: platform.clone(),
+                addr_hint: self.transport.local_hint(),
+                challenge_nonce,
+                provider_url: provider_url.clone(),
+                created_at: now,
+                expires_at,
+            };
+            let record = EnrollmentRecord {
+                request_id,
+                network_id: req.network_id,
+                device_id: req.device_id,
+                fingerprint: req.fingerprint(),
+                device_name: name,
+                platform,
+                addr_hint: req.addr_hint.clone(),
+                provider_url: provider_url.clone(),
+                challenge_sas: req.challenge_sas(),
+                created_at: now,
+                expires_at,
+                status: EnrollmentStatus::Pending,
+                decided_at: None,
+                decided_by: None,
+                reason: None,
+                grant_id: None,
+            };
+            let signed_req = req.sign(&dev_key);
+            (request_id, record, signed_req)
         };
-        let record = EnrollmentRecord {
-            request_id,
-            network_id: req.network_id,
-            device_id: req.device_id,
-            fingerprint: req.fingerprint(),
-            device_name: name,
-            platform,
-            addr_hint: req.addr_hint.clone(),
-            provider_url: provider_url.clone(),
-            challenge_sas: req.challenge_sas(),
-            created_at: now,
-            expires_at,
-            status: EnrollmentStatus::Pending,
-            decided_at: None,
-            decided_by: None,
-            reason: None,
-            grant_id: None,
-        };
-        let signed_req = req.sign(&dev_key);
 
-        match tokio::time::timeout(
+        let created = match tokio::time::timeout(
             REQUEST_TIMEOUT,
             self.transport.discovery_submit_request(&provider_url, &signed_req),
         )
         .await
         {
-            Ok(Ok(_created)) => {}
+            Ok(Ok(created)) => created,
             Ok(Err(e)) => {
                 return Err(err(ErrorCode::Unreachable, format!("向发现服务提交入网申请失败：{e}")));
             }
             Err(_) => {
                 return Err(err(ErrorCode::Unreachable, "向发现服务提交入网申请超时"));
             }
-        }
+        };
 
         {
             let mut st = self.enrollment.borrow_mut();
@@ -315,15 +359,22 @@ impl<T: Transport, S: System> Node<T, S> {
                 admin_node_id: signed_invite.invite.admin_node_id,
                 admin_addr_hint: signed_invite.invite.admin_addr_hint,
                 record: record.clone(),
+                signed_request: Some(signed_req),
             });
             st.save(&self.system)?;
         }
+
+        let note = if created {
+            "已提交入网申请，等待管理员核对短认证串（SAS）后批准"
+        } else {
+            "入网申请已存在（幂等重试），继续等待管理员审批"
+        };
 
         Ok(CtlResponse::EnrollmentRequest(EnrollmentRequestReport {
             record,
             joined: false,
             roster_version: None,
-            note: Some("已提交入网申请，等待管理员核对短认证串（SAS）后批准".into()),
+            note: Some(note.into()),
         }))
     }
 
@@ -608,7 +659,8 @@ impl<T: Transport, S: System> Node<T, S> {
 
         self.adopt_roster(&signed_roster)?;
         if !record.addr_hint.is_empty() {
-            let _ = self.learn_hints(&vec![(record.device_id, record.addr_hint.clone())]);
+            let hints = vec![(record.device_id, record.addr_hint.clone())];
+            let _ = self.learn_hints(&hints);
         }
         drop(_write);
 
@@ -655,6 +707,26 @@ impl<T: Transport, S: System> Node<T, S> {
             .ok_or_else(|| err(ErrorCode::InvalidState, "本机没有名册"))?;
         let req_id = RequestId::from_hex(request_id_str)
             .ok_or_else(|| err(ErrorCode::InvalidInput, "request_id 应为 32 位十六进制字符"))?;
+
+        let discovery_url = self.enrollment.borrow().discovery_url.clone();
+        if !self.enrollment.borrow().queue.records.contains_key(&req_id) {
+            if let Some(url) = &discovery_url {
+                let path = format!("/v1/networks/{}/requests", net_hex(roster.root));
+                let auth = self.sign_discovery_auth(&root, roster.root, "GET", &path);
+                if let Ok(Ok(incoming)) = tokio::time::timeout(
+                    REQUEST_TIMEOUT,
+                    self.transport.discovery_poll_requests(url, roster.root, &auth),
+                )
+                .await
+                {
+                    let mut st = self.enrollment.borrow_mut();
+                    let now = self.system.now();
+                    for req in incoming {
+                        let _ = st.queue.submit(&req, &roster.root, now);
+                    }
+                }
+            }
+        }
         let now = self.system.now();
 
         let (decision, record) = {
@@ -677,7 +749,7 @@ impl<T: Transport, S: System> Node<T, S> {
         let provider_url = if !record.provider_url.is_empty() {
             Some(record.provider_url.clone())
         } else {
-            self.enrollment.borrow().discovery_url.clone()
+            discovery_url
         };
         let (delivered, delivery_error) = if let Some(url) = provider_url {
             let path = format!("/v1/networks/{}/requests/{}/decision", net_hex(roster.root), req_id);
@@ -709,15 +781,7 @@ impl<T: Transport, S: System> Node<T, S> {
         device_name: &str,
         reason: Option<String>,
     ) -> Result<MembershipReport, WireError> {
-        let report = self.revoke(device_name).await?;
-        let reason_text = reason
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "管理员撤销访问".into());
-        let mut st = self.enrollment.borrow_mut();
-        st.queue
-            .mark_revoked(report.node_id, &report.name, self.me(), &reason_text, self.system.now());
-        st.save(&self.system)?;
-        Ok(report)
+        self.revoke_with_reason(device_name, reason).await
     }
 
     pub(crate) fn discovery_status(&self) -> CtlResponse {
@@ -747,6 +811,10 @@ impl<T: Transport, S: System> Node<T, S> {
             return Err(err(ErrorCode::InvalidInput, "发现服务地址不合法，应为 http:// 或 https:// 地址"));
         }
         let normalized = normalize_discovery_url(new_url);
+        let pinned_ca_sha256 = match pinned_ca_sha256 {
+            Some(pin) if !pin.trim().is_empty() => Some(normalize_pin_sha256(&pin)?),
+            _ => None,
+        };
         {
             let mut st = self.enrollment.borrow_mut();
             let old = st.discovery_url.clone();

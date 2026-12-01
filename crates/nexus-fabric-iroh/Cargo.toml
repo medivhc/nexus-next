@@ -16,6 +16,7 @@ postcard.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 iroh = { workspace = true, features = ["metrics", "portmapper", "fast-apple-datapath"] }
+tokio = { version = "1", default-features = false, features = ["net", "rt"] }
 # 碰头服务（M6.1：短加入码）：pkarr 的签名记录。
 iroh-dns = "1.4.1"
 # 网络接口（M5.2：计费网络）。

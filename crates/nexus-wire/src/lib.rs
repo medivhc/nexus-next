@@ -975,6 +975,29 @@ pub enum CtlRequest {
     FlowDecision { flow_id: u64 },
     /// Local UI acknowledgement of the exact rules which were shown during preview.
     RouteAppendIfUnchanged { rule: nexus_net_core::route::Rule, expected: Vec<nexus_net_core::route::Rule> },
+    /// 设备审批入网与发现服务（R122、R123）：生成签名邀请。
+    EnrollmentInvite { ttl_secs: Option<u64>, discovery_url: Option<String> },
+    /// 设备提交 PoP 签名入网申请。
+    EnrollmentRequest {
+        invite: String,
+        name: Option<String>,
+        platform: Option<String>,
+        discovery_url: Option<String>,
+    },
+    /// 申请设备查询自身入网状态并在获批后自动验证授权入网。
+    EnrollmentStatus { request_id: Option<String> },
+    /// 管理员拉取并列出待审批与历史入网记录及审计日志。
+    EnrollmentList,
+    /// 管理员批准一条入网申请。
+    EnrollmentApprove { request_id: String, name: Option<String> },
+    /// 管理员拒绝一条入网申请。
+    EnrollmentReject { request_id: String, reason: Option<String> },
+    /// 管理员撤销已入网设备并同步记录入网撤销状态与审计。
+    EnrollmentRevoke { device: String, reason: Option<String> },
+    /// 查看当前发现服务配置状态。
+    DiscoveryStatus,
+    /// 迁移发现服务地址（不改变 network_id，不作废现有成员授权）。
+    DiscoveryMigrate { url: String, pinned_ca_sha256: Option<String> },
 }
 
 /// 自适应选路里的一个目标（R108）。
@@ -1120,6 +1143,60 @@ pub enum CtlResponse {
     RoutePaths(Vec<PathTargetInfo>),
     ServiceHealth(ServiceHealth),
     FlowDecisions(Vec<flow::FlowDecision>),
+    EnrollmentInvite(EnrollmentInviteReport),
+    EnrollmentRequest(EnrollmentRequestReport),
+    EnrollmentList(EnrollmentListReport),
+    EnrollmentDecision(EnrollmentDecisionReport),
+    DiscoveryConfig(DiscoveryConfigReport),
+}
+
+/// 生成的私有网络入网邀请报告（R122、R123）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentInviteReport {
+    pub invite: String,
+    pub network_id: String,
+    pub discovery_url: Option<String>,
+    pub expires_at: Timestamp,
+}
+
+/// 设备侧提交入网申请或查询自身状态的结果（R122）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentRequestReport {
+    pub record: nexus_core_proto::enrollment::EnrollmentRecord,
+    pub joined: bool,
+    pub roster_version: Option<u64>,
+    pub note: Option<String>,
+}
+
+/// 管理员侧待审批/历史入网队列与审计日志报告（R122）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentListReport {
+    pub records: Vec<nexus_core_proto::enrollment::EnrollmentRecord>,
+    pub audit: Vec<nexus_core_proto::enrollment::EnrollmentAuditEntry>,
+    pub discovery_url: Option<String>,
+    pub sync_error: Option<String>,
+}
+
+/// 管理员批准或拒绝一条入网申请的裁决报告（R122）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentDecisionReport {
+    pub record: nexus_core_proto::enrollment::EnrollmentRecord,
+    pub roster_version: Option<u64>,
+    pub delivered: bool,
+    pub delivery_error: Option<String>,
+}
+
+/// 发现服务状态与迁移结果报告（R123）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveryConfigReport {
+    pub discovery_url: Option<String>,
+    pub pinned_ca_sha256: Option<String>,
+    pub official_default_deployed: bool,
+    pub revision: u64,
+    pub published: bool,
+    pub publish_error: Option<String>,
+    pub peers_notified: u32,
+    pub peers_unreachable: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1557,5 +1634,49 @@ mod tests {
         let revoked_expired_exhausted = make(2000, Some(1), 1, true);
         assert!(revoked_expired_exhausted.is_expired(Timestamp(2500)));
         assert_eq!(revoked_expired_exhausted.status_at(Timestamp(2500)), ShareStatus::Revoked);
+    }
+
+    #[test]
+    fn enrollment_ctl_messages_round_trip() {
+        let requests = vec![
+            CtlRequest::EnrollmentInvite { ttl_secs: Some(3600), discovery_url: Some("http://127.0.0.1:8080".into()) },
+            CtlRequest::EnrollmentRequest {
+                invite: "nxi1-test".into(),
+                name: Some("pixel".into()),
+                platform: Some("android".into()),
+                discovery_url: None,
+            },
+            CtlRequest::EnrollmentStatus { request_id: Some("00112233445566778899aabbccddeeff".into()) },
+            CtlRequest::EnrollmentList,
+            CtlRequest::EnrollmentApprove { request_id: "00112233445566778899aabbccddeeff".into(), name: Some("phone".into()) },
+            CtlRequest::EnrollmentReject { request_id: "00112233445566778899aabbccddeeff".into(), reason: Some("unknown".into()) },
+            CtlRequest::EnrollmentRevoke { device: "phone".into(), reason: Some("lost".into()) },
+            CtlRequest::DiscoveryStatus,
+            CtlRequest::DiscoveryMigrate {
+                url: "https://disc.example.com".into(),
+                pinned_ca_sha256: Some("a".repeat(64)),
+            },
+        ];
+        for req in requests {
+            let frame = encode(&req).unwrap();
+            let mut dec = FrameDecoder::default();
+            dec.push(&frame);
+            assert_eq!(dec.next_frame::<CtlRequest>().unwrap(), Some(req));
+        }
+
+        let resp = CtlResponse::DiscoveryConfig(DiscoveryConfigReport {
+            discovery_url: Some("https://disc.example.com".into()),
+            pinned_ca_sha256: Some("a".repeat(64)),
+            official_default_deployed: false,
+            revision: 2,
+            published: true,
+            publish_error: None,
+            peers_notified: 1,
+            peers_unreachable: vec!["offline-peer".into()],
+        });
+        let frame = encode(&resp).unwrap();
+        let mut dec = FrameDecoder::default();
+        dec.push(&frame);
+        assert_eq!(dec.next_frame::<CtlResponse>().unwrap(), Some(resp));
     }
 }

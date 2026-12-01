@@ -35,6 +35,7 @@ use nexus_wire::{
 mod approval;
 mod datagrams;
 mod drive;
+mod enrollment;
 mod adaptive;
 mod exit_policy;
 mod flow_diagnostics;
@@ -703,6 +704,8 @@ pub struct Node<T, S: System> {
     approvals: RefCell<approval::ApprovalState>,
     /// 出口资料与出口策略（R107）。
     exit_policy: RefCell<exit_policy::ExitPolicyState>,
+    /// 设备审批入网与发现服务状态（R122、R123）。
+    enrollment: RefCell<enrollment::EnrollmentState>,
     /// 自适应选路的测量和当前选择（R108，只在内存里）。
     paths: RefCell<adaptive::PathMonitor>,
 }
@@ -740,11 +743,13 @@ impl<T: Transport, S: System> Node<T, S> {
         let metered = RefCell::new(load(&system, KEY_METERED)?.unwrap_or_default());
         let approvals = RefCell::new(approval::ApprovalState::load(&system)?);
         let exit_policy = RefCell::new(exit_policy::ExitPolicyState::load(&system)?);
+        let enrollment = RefCell::new(enrollment::EnrollmentState::load(&system)?);
         let mut flow_salt = [0; 32];
         system.random(&mut flow_salt);
         Ok(Self {
             approvals,
             exit_policy,
+            enrollment,
             paths: RefCell::new(adaptive::PathMonitor::default()),
             routes: RefCell::new(routes),
             dns_rules: RefCell::new(dns_rules),
@@ -1158,6 +1163,9 @@ impl<T: Transport, S: System> Node<T, S> {
         let Some(roster) = self.roster() else {
             return Dispatch::Reply(Response::Error(err(ErrorCode::Denied, "本机还没有加入任何网络")));
         };
+        if let Err(e) = self.verify_cached_grant_if_present() {
+            return Dispatch::Reply(Response::Error(e));
+        }
         let me = roster.device(self.me()).map(|d| d.name.clone()).unwrap_or_default();
         // 审批接口（M12.1、M12.2）：只认本机、管理设备、打开了审批资格的设备和有审批授权的网页登录，agent 一律拒绝。
         if let Some(resp) = self.handle_approval_rpc(&roster, peer, &header.principal, &body) {
@@ -1347,6 +1355,9 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     async fn request_plain(&self, to: &Device, body: Request, agent: Option<&AgentCredential>) -> io::Result<(Response, Option<nexus_core_proto::PathKind>)> {
+        if let Err(e) = self.verify_cached_grant_if_present() {
+            return Ok((Response::Error(e), None));
+        }
         // 每次发送都重新签署：agent 的请求不能重复使用。
         let principal = self.principal_for(agent, to, &body).map_err(|e| io::Error::other(e.message))?;
         let (resp, path) = self.request_once(to.node_id, Proto::Rpc, principal, body.clone()).await?;
@@ -1641,6 +1652,23 @@ impl<T: Transport, S: System> Node<T, S> {
                 pushed: 0,
                 unreachable: vec![],
             })),
+            CtlRequest::EnrollmentInvite { ttl_secs, discovery_url } => {
+                self.enrollment_invite(ttl_secs, discovery_url).await
+            }
+            CtlRequest::EnrollmentRequest { invite, name, platform, discovery_url } => {
+                self.enrollment_request(&invite, name, platform, discovery_url).await
+            }
+            CtlRequest::EnrollmentStatus { request_id } => self.enrollment_status(request_id).await,
+            CtlRequest::EnrollmentList => self.enrollment_list().await,
+            CtlRequest::EnrollmentApprove { request_id, name } => self.enrollment_approve(&request_id, name).await,
+            CtlRequest::EnrollmentReject { request_id, reason } => self.enrollment_reject(&request_id, reason).await,
+            CtlRequest::EnrollmentRevoke { device, reason } => {
+                self.enrollment_revoke(&device, reason).await.map(CtlResponse::Membership)
+            }
+            CtlRequest::DiscoveryStatus => Ok(self.discovery_status()),
+            CtlRequest::DiscoveryMigrate { url, pinned_ca_sha256 } => {
+                self.discovery_migrate(&url, pinned_ca_sha256).await
+            }
         };
         let _ = server.tx.send(result.unwrap_or_else(CtlResponse::Error)).await;
     }
@@ -1687,6 +1715,15 @@ impl<T: Transport, S: System> Node<T, S> {
                 | CtlRequest::ExitPolicySet { .. }
                 | CtlRequest::ExitPolicyRm { .. }
                 | CtlRequest::Interfaces { set: Some(_) }
+                | CtlRequest::EnrollmentInvite { .. }
+                | CtlRequest::EnrollmentRequest { .. }
+                | CtlRequest::EnrollmentStatus { .. }
+                | CtlRequest::EnrollmentList
+                | CtlRequest::EnrollmentApprove { .. }
+                | CtlRequest::EnrollmentReject { .. }
+                | CtlRequest::EnrollmentRevoke { .. }
+                | CtlRequest::DiscoveryStatus
+                | CtlRequest::DiscoveryMigrate { .. }
         );
         if admin {
             return Err(err(ErrorCode::Denied, "agent 不能执行管理操作"));
@@ -2175,6 +2212,7 @@ impl<T: Transport, S: System> Node<T, S> {
         agent: Option<&AgentCredential>,
         observe: bool,
     ) -> Result<(Response, <T::Conn as Connection>::Stream, SelectedPath), OpenError> {
+        self.verify_cached_grant_if_present().map_err(OpenError::Remote)?;
         let principal = self.principal_for(agent, to, &body).map_err(OpenError::Remote)?;
         let priority = body.class().priority();
         let open = async {
@@ -3909,6 +3947,10 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     async fn revoke(&self, name: &str) -> Result<MembershipReport, WireError> {
+        self.revoke_with_reason(name, None).await
+    }
+
+    pub(crate) async fn revoke_with_reason(&self, name: &str, reason: Option<String>) -> Result<MembershipReport, WireError> {
         let _write = self.roster_write.lock().await;
         let root = self.admin_key()?;
         let mut roster = self.roster().ok_or_else(|| err(ErrorCode::InvalidState, "本机没有名册"))?;
@@ -3926,8 +3968,17 @@ impl<T: Transport, S: System> Node<T, S> {
         save(&self.system, KEY_ROSTER, &signed).map_err(internal)?;
         self.trust.borrow_mut().roster = Some(signed);
         self.roster_epoch.send_modify(|v| *v += 1);
+        {
+            let reason_text = reason
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "管理员撤销访问".into());
+            let mut st = self.enrollment.borrow_mut();
+            st.queue.mark_revoked(device.node_id, name, self.me(), &reason_text, self.system.now());
+            st.save(&self.system)?;
+        }
         drop(_write);
         let (pushed, unreachable) = self.broadcast_roster(None).await;
+        let _ = self.push_tx.send(device.node_id);
         Ok(MembershipReport { name: name.to_string(), node_id: device.node_id, roster_version: self.roster_version(), pushed, unreachable })
     }
 

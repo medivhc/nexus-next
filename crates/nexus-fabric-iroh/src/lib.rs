@@ -20,6 +20,8 @@ mod metered;
 #[cfg(not(target_arch = "wasm32"))]
 pub use metered::set_system_networks;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod discovery;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod rendezvous;
 
 /// 每条路径的心跳间隔。
@@ -380,6 +382,65 @@ impl Transport for IrohTransport {
             Some(c) => c.get(seed).await,
             None => Err(io::Error::new(io::ErrorKind::Unsupported, "启动时关闭了地址发现，也没有用 --rendezvous 指定")),
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn discovery_publish_record(
+        &self,
+        provider_url: &str,
+        record: &nexus_core_proto::enrollment::SignedNetworkRendezvousRecord,
+        auth: &nexus_core_proto::enrollment::SignedDiscoveryAuth,
+    ) -> io::Result<()> {
+        discovery::publish_record(provider_url, record, auth).await
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn discovery_resolve_record(
+        &self,
+        provider_url: &str,
+        network_id: nexus_core_proto::PublicKey,
+    ) -> io::Result<Option<nexus_core_proto::enrollment::SignedNetworkRendezvousRecord>> {
+        discovery::resolve_record(provider_url, network_id).await
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn discovery_submit_request(
+        &self,
+        provider_url: &str,
+        request: &nexus_core_proto::enrollment::SignedEnrollmentRequest,
+    ) -> io::Result<bool> {
+        discovery::submit_request(provider_url, request).await
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn discovery_poll_requests(
+        &self,
+        provider_url: &str,
+        network_id: nexus_core_proto::PublicKey,
+        auth: &nexus_core_proto::enrollment::SignedDiscoveryAuth,
+    ) -> io::Result<Vec<nexus_core_proto::enrollment::SignedEnrollmentRequest>> {
+        discovery::poll_requests(provider_url, network_id, auth).await
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn discovery_deliver_decision(
+        &self,
+        provider_url: &str,
+        decision: &nexus_core_proto::enrollment::SignedEnrollmentDecision,
+        auth: &nexus_core_proto::enrollment::SignedDiscoveryAuth,
+    ) -> io::Result<()> {
+        discovery::deliver_decision(provider_url, decision, auth).await
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn discovery_poll_decision(
+        &self,
+        provider_url: &str,
+        network_id: nexus_core_proto::PublicKey,
+        request_id: nexus_core_proto::enrollment::RequestId,
+        auth: &nexus_core_proto::enrollment::SignedDiscoveryAuth,
+    ) -> io::Result<Option<nexus_core_proto::enrollment::SignedEnrollmentDecision>> {
+        discovery::poll_decision(provider_url, network_id, request_id, auth).await
     }
 
     async fn use_relay(&self, url: &str) -> io::Result<()> {

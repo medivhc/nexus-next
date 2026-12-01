@@ -229,7 +229,6 @@ impl DiscoveryStore {
         if let Err(e) = req.verify(&network_id, now) {
             let status = match e {
                 EnrollmentError::Expired => 410,
-                EnrollmentError::WrongNetwork => 400,
                 _ => 400,
             };
             return (status, "text/plain", e.to_string().into_bytes());

@@ -1773,7 +1773,12 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         | CtlResponse::PipeData(_)
         | CtlResponse::PipeEnd
         | CtlResponse::Tun(_)
-        | CtlResponse::Drive(_) => {
+        | CtlResponse::Drive(_)
+        | CtlResponse::EnrollmentInvite(_)
+        | CtlResponse::EnrollmentRequest(_)
+        | CtlResponse::EnrollmentList(_)
+        | CtlResponse::EnrollmentDecision(_)
+        | CtlResponse::DiscoveryConfig(_) => {
             return fail(sink, EXIT_INTERNAL, "internal", "常驻程序的回应无法理解")
         }
         CtlResponse::Sessions(list) => if json { sessions_json(&list) } else { sessions_text(&list) },
