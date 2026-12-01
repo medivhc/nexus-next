@@ -278,7 +278,9 @@ def run(args, work):
         denied = subprocess.run([*manager, "events", TARGET, "--json"],
                                 capture_output=True, text=True, timeout=45)
         assert denied.returncode == 105, (denied.returncode, denied.stderr)
-        print("PASS(Linux netns): two managed services, TCP/UDP egress, live swap, selective rejection, and revocation")
+        stop_process(daemon)
+        assert daemon.returncode == 0, f"{TARGET} daemon exited with {daemon.returncode}"
+    print("PASS(Linux netns): two managed services, TCP/UDP egress, live swap, selective rejection, and revocation")
 
 
 def main():
