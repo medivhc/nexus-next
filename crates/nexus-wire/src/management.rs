@@ -154,6 +154,27 @@ pub struct ApplicationCapability {
     pub activation: Vec<Activation>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyField {
+    DomainRoute,
+    CidrRoute,
+    DnsRules,
+    ExitPolicies,
+    ApplicationRoutes,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteAction {
+    Direct,
+    Reject,
+    Exit,
+    Socks5,
+    Policy,
+    Adaptive,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagedCapabilities {
     pub schema_version: u16,
@@ -162,6 +183,8 @@ pub struct ManagedCapabilities {
     pub scopes: Vec<ManagementScope>,
     pub app_routing: ApplicationCapability,
     pub active_revision: u64,
+    pub policy_fields: Vec<PolicyField>,
+    pub route_actions: Vec<RouteAction>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

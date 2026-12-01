@@ -6,6 +6,8 @@ export type EventLevel = "info" | "warning" | "error";
 type Platform = "android" | "linux" | "other";
 export type AppSelector = { android_package: string } | { linux_service: string };
 type AppSelectorKind = "android_package" | "linux_service";
+export type PolicyField = "domain_route" | "cidr_route" | "dns_rules" | "exit_policies" | "application_routes";
+export type RouteAction = "direct" | "reject" | "exit" | "socks5" | "policy" | "adaptive";
 
 export interface ManagedCapabilities {
   schema_version: number;
@@ -21,6 +23,8 @@ export interface ManagedCapabilities {
     activation: Activation[];
   };
   active_revision: number;
+  policy_fields: PolicyField[];
+  route_actions: RouteAction[];
 }
 
 export type ManagedServiceHealth = ServiceHealth & { service: string; protocol: string | null };

@@ -7,7 +7,7 @@ use nexus_sys::System;
 use nexus_wire::management::{
     Activation, AppSelector, ApplicationCapability, ManagedAppRule, ManagedCapabilities,
     ManagedRequest, ManagedResponse, ManagementGrant, ManagementScope, NetworkLink, Platform,
-    Readiness, SCHEMA_VERSION,
+    PolicyField, Readiness, RouteAction, SCHEMA_VERSION,
 };
 use nexus_wire::{CtlResponse, ErrorCode, Request, Response, WireError};
 use serde::{Deserialize, Serialize};
@@ -406,6 +406,15 @@ impl<T: Transport, S: System> Node<T, S> {
         match request {
             ManagedRequest::GetCapabilities => {
                 let snapshot = self.managed_platform_snapshot();
+                let mut fields = vec![
+                    PolicyField::DomainRoute,
+                    PolicyField::CidrRoute,
+                    PolicyField::DnsRules,
+                    PolicyField::ExitPolicies,
+                ];
+                if !snapshot.app_routing.selectors.is_empty() {
+                    fields.push(PolicyField::ApplicationRoutes);
+                }
                 Ok(ManagedResponse::Capabilities(ManagedCapabilities {
                     schema_version: SCHEMA_VERSION,
                     platform: snapshot.platform,
@@ -413,6 +422,15 @@ impl<T: Transport, S: System> Node<T, S> {
                     scopes: grant.scopes,
                     app_routing: snapshot.app_routing,
                     active_revision,
+                    policy_fields: fields,
+                    route_actions: vec![
+                        RouteAction::Direct,
+                        RouteAction::Reject,
+                        RouteAction::Exit,
+                        RouteAction::Socks5,
+                        RouteAction::Policy,
+                        RouteAction::Adaptive,
+                    ],
                 }))
             }
             ManagedRequest::GetState { view, limit } => {

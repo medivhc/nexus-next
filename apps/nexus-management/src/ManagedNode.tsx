@@ -4,7 +4,7 @@ import { errorText, query } from "./api";
 import type { Device } from "./api";
 import type {
   AppSelector, EventLevel, ManagedCapabilities, ManagedEvents, ManagedServiceHealth, ManagedState,
-  ManagementScope, PolicyOperation, PolicyPreview, PolicySnapshot, StateView,
+  ManagementScope, PolicyField, PolicyOperation, PolicyPreview, PolicySnapshot, RouteAction, StateView,
 } from "./managed-types";
 import { milliseconds, observationTime, pathKind, ServiceDiagnostics } from "./shared/ServiceDiagnostics";
 import { Response, useRequest } from "./shared/request";
@@ -33,6 +33,12 @@ const statuses = { queued: "等待目标上线", awaiting_local_confirmation: "�
 const levels: Record<EventLevel, string> = { info: "信息", warning: "警告", error: "错误" };
 const platformNames = { linux: "Linux", android: "Android", other: "其他" };
 const transportTypes: Record<string, string> = { wifi: "Wi-Fi", cellular: "蜂窝", ethernet: "有线", other: "其他" };
+const policyFields: Record<PolicyField, string> = {
+  domain_route: "域名路由", cidr_route: "CIDR 路由", dns_rules: "DNS 规则", exit_policies: "出口约束", application_routes: "应用分流",
+};
+const routeActions: Record<RouteAction, string> = {
+  direct: "直连", reject: "拒绝", exit: "Nexus 出口", socks5: "SOCKS5 上游", policy: "出口策略", adaptive: "自适应选路",
+};
 const yesNo = (value: boolean | null) => value == null ? "未知" : value ? "是" : "否";
 const bytes = (value: number | null) => value == null ? "未记录" : `${new Intl.NumberFormat("zh-CN").format(value)} 字节`;
 
@@ -83,6 +89,8 @@ function Capabilities({ capabilities: caps }: { capabilities: ManagedCapabilitie
     <dt>平台</dt><dd>{platformNames[caps.platform]}</dd>
     <dt>生效版本</dt><dd>{caps.active_revision}</dd>
     <dt>已授权操作</dt><dd>{granted.join("、") || "无"}</dd>
+    <dt>规则类型</dt><dd>{caps.policy_fields.map((field) => policyFields[field]).join("、") || "未提供"}</dd>
+    <dt>路由动作</dt><dd>{caps.route_actions.map((action) => routeActions[action]).join("、") || "未提供"}</dd>
     <dt>应用分流</dt><dd>{readiness[app.readiness]}</dd>
     <dt>接管范围</dt><dd>{app.capture_scope || "未知"}</dd>
     <dt>应用标识</dt><dd>{app.selectors.map((kind) => kind === "android_package" ? "Android 包名" : "Linux 受管服务").join("、") || "未提供"}</dd>

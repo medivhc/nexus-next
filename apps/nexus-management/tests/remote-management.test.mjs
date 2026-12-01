@@ -55,6 +55,8 @@ test("selects a remote app and confirms a VPN rebuild only on the target device"
             services: { services: [] },
             managed_capabilities: { capabilities: {
               platform: "android", active_revision: 3, scopes: ["read_state", "read_diagnostics", "read_policy", "write_policy"],
+              policy_fields: ["domain_route", "cidr_route", "dns_rules", "exit_policies", "application_routes"],
+              route_actions: ["direct", "reject", "policy"],
               app_routing: { readiness: "ready", selectors: ["android_package"], capture_scope: "packages", tcp: true, udp: true },
             } },
             managed_state: { state: request.view === "applications"
