@@ -7,9 +7,9 @@
 
 ## 现在能做什么
 
-已完成路线的阶段 0–9（M7.0 真实网络验证除外），`FEATURES.md` 里的 105 条需求（R00–R77、R79–R94、R100–R106、R109–R112）都已实现并有测试；待实现的 8 条是 R78、R95–R99、R107、R108：
+`FEATURES.md` 中已登记的 **123 条需求**（R00–R112、R114–R123；R113 未使用）均已实现并有自动化测试覆盖，已合入 `main`：
 
-| 阶段 | 内容 |
+| 阶段 / 里程碑 | 内容 |
 | --- | --- |
 | 1 | 组网（加入码 + 管理设备批准）、常驻终端会话、结构化执行、agent 身份与授权、审计、对本机表现为 SSH、MCP |
 | 2 | 网页节点：浏览器用通行密钥登录后进入任一设备的终端；锚点（中继 + 页面 + 自动证书） |
@@ -20,13 +20,19 @@
 | 7 | 日常可用：新旧版本互通（设备可以一台一台升级）；终端会话在常驻程序重启后保留；`nexus upgrade`（自动换回、推给其他设备）；`nexus open` |
 | 8 | 网页节点补齐：浏览工作区、新标签页打开网页服务、逐项同意后开放摄像头/麦克风/位置 |
 | 9 | 分享与凭据：临时分享（文件/目录、网页服务、只读终端，访客免登录打开 `#share=...`）；Vault（秘密加密后只同步到授权设备，按条目授权，取用有记录） |
+| M10–M11 | 根密钥轮换（R75）、完整 MCP、`nexus desktop` 远程桌面（R77）与网页 VNC（R78）、Android 应用内扫码/短码加入与多路径（R79–R80、R85–R88）、macOS / Windows 构建与虚拟网卡（R81–R84）、一键体检 `nexus doctor`（R94） |
+| M12–M13.1 | 跨设备随需审批（R95–R99、R116–R118：CLI / MCP / 网页卡片 / Android 通知、操作理由、`nexus run --secret`）；网页服务支持 WebSocket 与流式回应（R114–R115） |
+| N1–N6 | 精确域名规则与审计、Clash/Mihomo 导入与回滚、经出口/SOCKS5 转发公网 UDP、Android 按应用绕过/按应用出口与电源模式、DNS 改写与脱敏连接记录、固定地域/出口约束（R107）、按实测自适应选路（R108）、HTTP 调试与 agent 只读网络诊断 |
+| Product V1 | 已发布服务可达性与首字节延迟检查（R119）、单条连接的规则/出口/路径追溯（R120）、跨平台本机管理界面 `apps/nexus-management`（R121，Linux / Windows / Android 复用） |
+| 审批入网与发现 | 设备主动提交 PoP 申请 + 8 位 SAS 校验 + 管理员审批自动入网与五态/审计（R122，保留 R62/R63 长短码）；官方兼容托管模式与用户自建发现服务及迁移（R123，同端口兼容 `/pkarr/*`） |
 
-未完成项是 R78 网页远程桌面、R95–R99 即时审批、R107/R108 运行时固定出口与自适应选路；Android 加入、本地 VNC/RDP 透传和 Windows 虚拟网卡已有实现，但真实设备/异网仍待验收。详情见 [需求追踪矩阵](docs/requirements-matrix.md) 与手册第 19 节。
-**还没有在两台不同网络的真实设备上验证过**，步骤见 `docs/real-network-check.md`。
+**当前仍未覆盖的环境与边界（诚实标注）：**
+- **官方生产托管发现服务尚未部署**（`official_default_deployed: false`）；R122/R123 当前使用自建或托管兼容实例验证（见 [自建发现服务指南](docs/discovery-self-hosted.md)）。
+- 跨网络仅在 GitHub Linux/macOS runner 之间经公共中继验证过（见 `docs/real-network-check.md`）；**真实用户硬件**（家庭宽带、蜂窝直连打洞、Android 真机功耗与后台驻留、macOS/Windows 真机与原生远程桌面）仍为 `NOT_RUN`。详情见 [需求追踪矩阵](docs/requirements-matrix.md) 与手册第 19 节。
 
 ## 上手
 
-预编译的 Linux 二进制（x86_64、aarch64）在 Releases 页面；或者从源码构建：
+预编译的 Linux / macOS / Windows 二进制在 Releases 页面；或者从源码构建：
 
 ```sh
 cargo build --release -p nexus-cli       # target/release/nexus
@@ -35,6 +41,11 @@ nexus daemon &                           # 每台设备
 nexus init --name laptop                 # 第一台设备（管理设备）
 nexus join                               # 新设备：输出短加入码，例如 7KQ4M-9XZ21
 nexus device approve <加入码> --name home # 管理设备：批准
+
+# 或使用审批入网 + 自建发现服务（R122/R123）：
+# nexus discovery serve --listen 0.0.0.0:8080 --mode self-hosted
+# nexus enroll invite --discovery http://<发现服务>:8080
+# nexus enroll request <邀请码> --name home && nexus enroll status --wait
 
 nexus ls                                 # 所有设备及状态
 nexus ssh home                           # 常驻终端，Ctrl-] 断开，会话继续运行
@@ -47,22 +58,24 @@ nexus ssh-config >> ~/.ssh/config        # 之后 ssh/scp/git 用 home.nexus
 | 文档 | 内容 |
 | --- | --- |
 | [docs/manual.md](docs/manual.md) | 用户手册：怎么工作、从零开始的三台设备、所有命令、维护和排查 |
-| [FEATURES.md](FEATURES.md) | 需求（R00–R112）和实现状态 |
-| [docs/requirements-matrix.md](docs/requirements-matrix.md) | 118 条需求的 Issue、PR 和验收追踪快照 |
+| [FEATURES.md](FEATURES.md) | 需求（共 123 条：R00–R112、R114–R123）和权威实现状态 |
+| [docs/requirements-matrix.md](docs/requirements-matrix.md) | 123 条需求的 Issue、PR 和环境验收追踪快照 |
+| [apps/nexus-management/README.md](apps/nexus-management/README.md) | 跨平台本机管理界面（桌面 Tauri 与 Android WebView，含设备/服务/入网审批/连接/规则） |
+| [docs/discovery-self-hosted.md](docs/discovery-self-hosted.md) | 自建发现服务部署（Docker Compose / CLI）、TLS 反代与迁移指南（R123） |
 | [docs/anchor.md](docs/anchor.md) | 在 VPS 上部署锚点 |
 | [docs/unified-entry.md](docs/unified-entry.md) | 统一入口、路由规则、出口、`nexus run`、完整节点的细节 |
-| [docs/android.md](docs/android.md) | Android 应用的构建、安装和加入 |
+| [docs/android.md](docs/android.md) | Android 应用的构建、安装、加入与模拟器实测 |
 | [docs/real-network-check.md](docs/real-network-check.md) | 在两台真实设备上验证的清单 |
-| [docs/roadmap.md](docs/roadmap.md) | 开发计划：和产品文档的差距、阶段 7–9 和之后 |
+| [docs/roadmap.md](docs/roadmap.md) | 开发计划与里程碑现状 |
 | [docs/protocol.md](docs/protocol.md) | 协议与版本兼容：改协议时的规则（开发者） |
 | [web/README.md](web/README.md) | 网页节点的页面：构建、本机试用、浏览器端到端测试 |
 | [vendor/README.md](vendor/README.md) | iroh 和 noq 的分支：改了什么、为什么（多路径） |
-| `docs/feature-points/` | 每个里程碑的功能点（Given / When / Then），开发时的规格 |
-| `docs/measurements/` | 测量记录：流量调度（M3.5）、文件（M4.4）、多路径（M5） |
+| `docs/feature-points/` | 每个里程碑的功能点（Given / When / Then）与验收记录 |
+| `docs/measurements/` | 测量记录：流量调度（M3.5）、文件（M4.4）、多路径（M5）、中继（M11.4） |
 
 ## 升级兼容性
 
-当前协议：主版本 19、次版本 0（连接的协议名 `nexus/rpc/5`、`nexus/join/5`、`nexus/web/4`）。
+当前协议：主版本 19、次版本 9（连接的协议名 `nexus/rpc/5`、`nexus/join/5`、`nexus/web/4`）。
 同一主版本内新旧版本互通，设备可以一台一台升级；改协议的规则见 [docs/protocol.md](docs/protocol.md)。
 升级保留已有的设备密钥、名册和工作区，浏览器需要重新登录。
 
@@ -79,11 +92,15 @@ NEXUS_SIM_SEED=7 cargo test --test scenarios node_sees_peer_status::sim   # 复�
 `tools/manual_check.py` 在本机起几台设备，照着用户手册里带设备名的代码块从上到下执行一遍（CI 的「L3 用户手册」）：
 改了命令的行为或输出，要同时改手册。
 
-真实网络的检查要 root（CI 里用 sudo）：`tools/sched_bench.py`（流量调度）、`tools/multipath_check.py`（多路径）、
-`tools/drive_bench.py`（文件的衡量）。浏览器端到端测试在 `tools/web-e2e`，Android 的在 `tools/android_e2e.py`。
+真实网络/容器端到端脚本位于 `tools/`（部分需 root / Docker / adb）：`tools/sched_bench.py`（流量调度）、
+`tools/multipath_check.py`（多路径）、`tools/adaptive_netem.py`（自适应选路）、`tools/drive_bench.py`（文件）、
+`tools/enrollment_netns_e2e.py` 与 `tools/enrollment_docker_e2e.py`（R122/R123 审批入网与发现服务）、
+`tools/web-e2e`（浏览器端到端）、`apps/nexus-management/tests/ui.test.mjs`（本机管理界面 Chromium 自动化），
+以及 `tools/android_e2e.py`、`tools/android_join_e2e.py`、`tools/android_proxy_e2e.py`、
+`tools/android_management_e2e.py`、`tools/android_enrollment_e2e.py`（Android 容器/模拟器验收）。
 
 发布：改根目录 `Cargo.toml` 的 `version`，CI 通过后打标签 `v<版本>` 并推送；`.github/workflows/release.yml` 构建
-Linux 的静态二进制（x86_64、aarch64）发布到 Releases。不带标签手动运行这个工作流只构建、不发布。
+Linux / macOS / Windows 预编译包发布到 Releases。不带标签手动运行这个工作流只构建、不发布。
 
 开发按「功能文档 → 功能点 → 验收场景 → 实现」的顺序：先在 `FEATURES.md` 写需求，在 `docs/feature-points/` 写功能点，
 再写失败的验收场景，最后实现。

@@ -5,11 +5,12 @@ Android 上的 Nexus 是一个应用（`link.bewith.nexus`）：系统的 VPN �
 
 ## 构建
 
-需要 JDK 17、Android SDK（`platforms;android-34`、`build-tools;34.0.0`、NDK）和 rustup 的 Android 目标：
+需要 JDK 17+（JDK 21 建议使用 `build-tools;35.0.0` 及以上）、Android SDK（`platforms;android-34`、`build-tools`、NDK）、Node.js 22+ / npm（用于构建内嵌的 `apps/nexus-management` 前端）以及 rustup 的 Android 目标：
 
 ```sh
 rustup target add aarch64-linux-android x86_64-linux-android
 ANDROID_HOME=~/android-sdk tools/build-android.sh arm64-v8a          # 真机；redroid / 模拟器用 x86_64
+ANDROID_HOME=~/android-sdk tools/build-android.sh arm64-v8a x86_64   # 同时包含真机与模拟器的通用 APK
 ```
 
 产物：`target/android/nexus.apk`（调试密钥签名），以及 `target/android/<abi>/nexus`（Android 上的命令行，调试用）。
@@ -21,13 +22,14 @@ adb install -r target/android/nexus.apk
 adb shell am start -n link.bewith.nexus/.Automation --es name phone   # 第一次会弹出 VPN 授权
 ```
 
-打开应用、同意 VPN 授权后，还没加入网络的手机直接在屏幕上显示加入码（M11.2，`docs/feature-points/M11.2.md`）：
+打开应用、同意 VPN 授权后，支持两种加入网络方式：
 
-- 短加入码（大字）和要在管理设备上运行的命令：`nexus device approve XXXXX-XXXXX`；
-- 加入码的二维码：里面是大写的长加入码，用任何扫码工具读出文字交给 `nexus device approve`，不依赖碰头服务；
-- 长加入码（点一下复制）和「换一个加入码」按钮。加入码快过期时自动换新。
-
-管理设备批准后，几秒内屏幕变成「已加入网络」，列出网络里的设备。不需要 root，也不需要在手机上运行命令行。
+1. **短加入码 / 二维码 / 长加入码（R62/R63/R79/R80，M11.2，`docs/feature-points/M11.2.md`）**：还没加入网络的手机直接在首页显示：
+   - 短加入码（大字）和要在管理设备上运行的命令：`nexus device approve XXXXX-XXXXX`；
+   - 加入码的二维码：里面是大写的长加入码，用任何扫码工具读出文字交给 `nexus device approve`，不依赖碰头服务；
+   - 长加入码（点一下复制）和「换一个加入码」按钮。加入码快过期时自动换新。
+   管理设备批准后，几秒内屏幕变成「已加入网络」，列出网络里的设备。不需要 root，也不需要在手机上运行命令行。
+2. **审批入网与发现服务（R122/R123）**：点击首页右上角 **「设备与服务」** 打开跨平台管理界面（`ManagementActivity`），切换到 **「入网审批」** 标签页，可粘贴管理员签发的私有网络邀请（`nxi1-...`）、选择邀请默认或自定义自建发现地址提交 PoP 申请，核对 8 位 SAS 校验串后点击「检查本机审批状态」自动校验授权并入网（亦可通过同页管理待审批队列、撤销设备与发现迁移；官方生产默认发现服务尚未部署）。管理界面详见 [apps/nexus-management/README.md](../apps/nexus-management/README.md)。
 
 调试时仍然可以用命令行（要 root 读应用的数据目录）：
 
@@ -63,18 +65,15 @@ Android 10 及以后可通过「按应用选择出口」为指定应用设置设
 
 ## 实测
 
-`tools/android_join_e2e.py` 只通过界面加入网络：从屏幕（uiautomator）读出短码、本机当管理设备批准，
-再从屏幕确认已加入；`--no-rendezvous` 改用二维码（有 `zbarimg` 时从截图里真的扫出来）。
+- `tools/android_join_e2e.py`：只通过原生界面加入网络（读短码或 `--no-rendezvous` 读二维码，管理员批准后确认已加入）。
+- `tools/android_e2e.py`：装应用并验证内网访问、出口和其余流量（需要免密 sudo 临时改 `/etc/hosts`）。
+- `tools/android_management_e2e.py`：验证 Android `ManagementActivity` WebView 打开已发布 HTTP 服务与服务健康诊断（R119/R121）。
+- `tools/android_enrollment_e2e.py`：验证 Android 14 容器（redroid）安装 APK 后提交 PoP 申请、在 WebView 「入网审批」页经 JNI 展示 SAS 并一键自动入网、跨容器服务探测与撤销 fail-closed（R122/R123，标记为 `PASS(android-container)`，不等同于真机实测）。
 
-`tools/android_e2e.py` 在 adb 连着的设备（默认 redroid 的 `127.0.0.1:5555`）上装应用，
-让本机当 home，检查内网访问、出口和其余流量。需要免密 sudo（临时改 `/etc/hosts`）。
+脚本会临时调高虚拟屏幕高度，确保加入卡片或管理 WebView 控件在 `uiautomator` 可视范围内；装好后还会 `pm grant` 通知权限（Android 13 起一启动就弹窗，会挡住界面）。
 
-脚本会把屏幕调成 720×3000：首页上面有 VPN 和电源模式两张卡片，默认高度下加入卡片的长加入码和「换一个加入码」在屏幕外，
-uiautomator 抓不到；装好后还要 `pm grant` 通知权限（Android 13 起一启动就问，弹窗挡住界面）。
-
-2026-11-30 在 main（b868d5a 加本分支的脚本修复）上，redroid（Android 13，x86_64）重跑：`android_e2e.py` 29 项、
-`android_join_e2e.py` 12 项、`android_approval_e2e.py` 8 项全部通过：PASS(redroid)。`android_proxy_e2e.py` 要 AOSP 模拟器
-（切 Wi-Fi 和蜂窝），这个环境只有 redroid：NOT_RUN。
+- 2026-11-30 在 `main@b868d5a` 上，redroid（Android 13，x86_64）重跑：`android_e2e.py` 29 项、`android_join_e2e.py` 12 项、`android_approval_e2e.py` 8 项全部通过（`PASS(redroid)`）。
+- 2026-12-01 在 `main@c150f07`（PR #67）上，redroid（Android 14，x86_64）运行 `tools/android_enrollment_e2e.py` 8/8 通过（`PASS(android-container)`，详见 `docs/feature-points/device-enrollment-discovery.md`）。真机功耗、真实蜂窝/Wi-Fi 切换与 Doze/OEM 后台仍为 `NOT_RUN`。
 
 ### 模拟器代理和切网回归
 

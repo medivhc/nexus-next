@@ -2,9 +2,16 @@
 
 依据：产品文档 v0.4（第 11 节可靠性、第 15 节路线「之后」）、手册第 19 节「已知限制」。2026-11-21 整理，2026-11-25 更新现状。
 
-## 需求与开发验收追踪（2026-11-30）
+## 需求与开发验收追踪（2026-12-01）
 
-以 [FEATURES.md](../FEATURES.md) 的 R 编号作为权威需求身份；[需求追踪矩阵](requirements-matrix.md) 同步 **121 条需求**、Issue、PR 与证据。Product V1 的 R119–R121 已在 [PR #65](https://github.com/medivhc/nexus-next/pull/65) 实现，环境验证见 [验收记录](feature-points/Product-v1-acceptance.md)。Product V1 开发及交付依据 [开发方案](feature-points/Product-v1-diagnostics.md) / [#62](https://github.com/medivhc/nexus-next/issues/62)，以已有 Linux netns/veth/tc、redroid、AOSP emulator、GitHub runner、headless Chromium 与可选 VPS 做自动化验收，**不将实体设备测试纳入本期交付计划**。R95–R99 的审批能力已实现，见 [#51](https://github.com/medivhc/nexus-next/issues/51)；[PR #46](https://github.com/medivhc/nexus-next/pull/46) 的 AOSP 双应用模拟器回归已合入，复用而非重复构建测试工具。
+以 [FEATURES.md](../FEATURES.md) 的 R 编号作为权威需求身份；[需求追踪矩阵](requirements-matrix.md) 同步 **123 条需求**、Issue、PR 与环境证据（基线 `main@c150f07`）。Product V1 的 R119–R121 已在 [PR #65](https://github.com/medivhc/nexus-next/pull/65) 合入 `main`，环境验证见 [验收记录](feature-points/Product-v1-acceptance.md)。设备审批入网与发现服务 R122–R123（设计见 [PR #66](https://github.com/medivhc/nexus-next/pull/66)）已在 [PR #67](https://github.com/medivhc/nexus-next/pull/67) 合入 `main` 且全量 CI 绿灯，环境验证见 [规格与验收](feature-points/device-enrollment-discovery.md)（**官方生产托管发现服务尚未部署**）。现阶段以 Linux netns/veth/tc、Docker 容器、redroid、AOSP emulator、GitHub runner、headless Chromium 与可选 VPS 做自动化验收，**真机硬件与生产托管发现服务仍为独立待验项**。R95–R99 的审批能力已实现，见 [#51](https://github.com/medivhc/nexus-next/issues/51)；[PR #46](https://github.com/medivhc/nexus-next/pull/46) 的 AOSP 双应用模拟器回归已合入，复用而非重复构建测试工具。
+
+## 审批入网与发现服务（R122–R123，已合入）
+
+| 编号 | 交付 |
+| --- | --- |
+| R122 ✅ | 设备主动提交 PoP 入网申请、8 位 SAS 短认证串、管理员待审批队列（CLI 与 `apps/nexus-management` “入网审批”标签页复用同一后端）、设备绑定 `MembershipGrant`、五态生命周期与审计、防重放与过期/撤销 fail-closed（[PR #67](https://github.com/medivhc/nexus-next/pull/67)，保留 R62/R63 长短码） |
+| R123 ✅ | 官方兼容 `hosted` 模拟模式与用户自建 `self-hosted` 发现服务共用同一协议与代码库（`nexus discovery serve`、同端口兼容 `/pkarr/*`、`deploy/discovery/` Docker 部署）、发现服务宕机缓存续连、发现迁移不改变 `network_id`；**官方生产托管发现服务尚未部署（`NOT_RUN`）** |
 
 ## 现状
 
@@ -58,9 +65,9 @@ M7.1 要先定下兼容规则：请求和回应带能力列表或可忽略的扩
 
 ## 更后面
 
-- 根密钥轮换（恢复码或管理设备泄露时不用重建网络）。
+- ~~根密钥轮换（恢复码或管理设备泄露时不用重建网络）~~（M10.1 完成，R75，[PR #13](https://github.com/medivhc/nexus-next/pull/13)）。
 - ~~Android：应用内加入、多路径和计费识别~~（M11.2、M11.4 完成）。
-- macOS / Windows 的二进制；Windows 的虚拟网卡：M11.3（R81–R84，docs/feature-points/M11.3.md）。
+- ~~macOS / Windows 的二进制；Windows 的虚拟网卡~~（M11.3 完成，R81–R84，`docs/feature-points/M11.3.md`；CI runner 验证，真机待验）。
 - ~~多路径批量吞吐接近两倍的调优；经中继的路径~~（M11.4 完成，`docs/feature-points/M11.4.md`）。
 
 ## 远程桌面（M11.1、M11.6、M11.7）
@@ -101,7 +108,7 @@ M7.1 要先定下兼容规则：请求和回应带能力列表或可忽略的扩
 | N1（完成） | 精确域名规则与规则审计（R100）、Clash / Mihomo 规则导入与回滚（R101）、经出口转发公网 UDP（R102，协议 19.6）、Android 按应用绕过（R103） |
 | N2（完成） | Android 电源模式，默认不保持蜂窝网络，一键停止（R104）；耗电对比待真机实测 |
 | N3（完成） | DNS 改写与过滤（R105）、脱敏连接记录（R106）（`docs/feature-points/N3.md`）；N3.1 出口的地域与固定约束接入运行时（R107，`docs/feature-points/N3.1.md`，`crates/nexus-cli/tests/exit_policy.rs`） |
-| N5 | 按实测自适应选路（R108）：N5 纯逻辑，N5.1 接入运行时（`docs/feature-points/N5.md`、`N5.1.md`） |
+| N5（完成） | 按实测自适应选路（R108）：N5 纯逻辑，N5.1 接入运行时（`docs/feature-points/N5.md`、`N5.1.md`、`tools/adaptive_netem.py` 弱网实测通过） |
 | N6（完成） | 显式 HTTP 代理的调试改写（R109）、agent 只读的网络诊断与策略模拟（R110）（`docs/feature-points/N6.md`） |
 
 ## 建议的顺序

@@ -25,11 +25,11 @@
 
 ## 3. 当前开发入口（只作导航，每次运行必须复核）
 
+- [#62](https://github.com/medivhc/nexus-next/issues/62)：Product V1 跨平台管理 UI、服务/链路诊断（R119–R121 已由 [PR #65](https://github.com/medivhc/nexus-next/pull/65) 合入 `main`，后续验收与收尾仍以当前 Issue 状态为准）。
 - [#47](https://github.com/medivhc/nexus-next/issues/47)：R107 固定地域/出口约束及 R108 实测自适应选路的运行时闭环、无真机安全 E2E。
-- [#43](https://github.com/medivhc/nexus-next/issues/43)：Android 单 VPN 的功能与最终真机/异网验收；先检查 [PR #46](https://github.com/medivhc/nexus-next/pull/46) 是否已合并及其双应用/切网测试是否可复用，**不要重复从零编写同用途探针**。
-- [#50](https://github.com/medivhc/nexus-next/issues/50)：R78 网页远程桌面（M11.6 已实现；真实 VNC 服务端兼容性待验）。
-- [#51](https://github.com/medivhc/nexus-next/issues/51)：R95–R99 随需审批，含 CLI、Web、Android 分阶段实现。
-- 上述号码只是导航，**不强制所有任务都从 #47 开始，也不能把本页的状态当成实时事实**。按用户明确指派的目标和当前优先级选择任务。
+- [#43](https://github.com/medivhc/nexus-next/issues/43)：Android 单 VPN 的最终真机/异网验收（[PR #46](https://github.com/medivhc/nexus-next/pull/46) 的 AOSP 双应用/切网回归已合入 `main`，**不要重复从零编写同用途探针**）。
+- R122–R123（审批入网与官方兼容/自建发现服务）已由 [PR #67](https://github.com/medivhc/nexus-next/pull/67) 合入 `main@c150f07`（设计稿见 [PR #66](https://github.com/medivhc/nexus-next/pull/66)）；**官方生产托管发现服务尚未部署**，上线前不可宣称线上默认可用。
+- 上述号码只是导航，**不强制所有任务都从某个 Issue 开始，也不能把本页的状态当成实时事实**。按用户明确指派的目标和当前优先级选择任务。
 
 ## 4. Lead Agent 与并行执行
 

@@ -3,7 +3,7 @@
 Nexus 把你的所有设备组成一个整体。每台设备上运行一个常驻程序，设备之间按名字互相访问；
 你和你的 agent 用同一套身份使用任何一台设备上的终端、服务、网络和文件。不需要配地址、端口或 SSH 密钥。
 
-本手册按当前实现（阶段 0–9，到 M9.2 为止，见 `FEATURES.md` 和 `docs/roadmap.md`）写成。第一次用，先读第 2 节（怎么工作）和第 3 节（从零开始），
+本手册覆盖当前已合入 `main` 的全部功能（共 123 条需求，包含阶段 0–9、M10–M13.1、N1–N6、Product V1（R119–R121）以及设备审批入网与发现服务（R122–R123），见 `FEATURES.md` 和 `docs/roadmap.md`）。第一次用，先读第 2 节（怎么工作）和第 3 节（从零开始），
 之后的章节是按功能的参考。每条命令都有 `--help`，加 `--json` 得到结构化输出。
 
 > 手册里写成 ` ```sh laptop ` 这类带设备名的代码块，CI 每次都会在本机起几台设备、照着从上到下执行一遍
@@ -38,10 +38,11 @@ Nexus 把你的所有设备组成一个整体。每台设备上运行一个常�
 | 概念 | 含义 |
 | --- | --- |
 | 网络 | 你的所有设备。第一台执行 `nexus init` 的设备建立它 |
-| 管理设备 | 有网络根密钥的那台：执行过 `nexus init` 的，或者用恢复码 `nexus recover` 过的。只有它能批准和移除设备、签发 agent 凭据、登记网页通行密钥、设置锚点 |
+| 管理设备 | 有网络根密钥的那台：执行过 `nexus init` 的，或者用恢复码 `nexus recover` 过的。只有它能批准和移除设备、签发 agent 凭据、登记网页通行密钥、设置锚点、签发入网邀请与迁移发现服务 |
 | 名册 | 网络里有哪些设备、哪些 agent 被撤销、哪些通行密钥、锚点在哪。由管理设备签名，推送到每台设备 |
-| 常驻程序 | `nexus daemon`。每台设备一个；`nexus` 的其他命令都是通过本机的控制套接字让它去做 |
+| 常驻程序 | `nexus daemon`。每台设备一个；`nexus` 的其他命令与本机管理界面（`apps/nexus-management`）都通过本机控制端点让它去做 |
 | 锚点 | 一台常开、有公网地址和域名的设备（通常是 VPS）：提供中继、托管网页节点的页面 |
+| 发现服务 | 可选的自建或官方兼容信令服务（`nexus discovery serve`），仅中转私有网络碰头记录与审批入网信令，不可签发成员授权也不承载用户数据面流量；同端口兼容 `/pkarr/*` 短加入码。**官方生产托管实例尚未部署** |
 | 存储设备 | 执行过 `nexus drive serve on` 的设备，保存工作区的完整副本。锚点通常兼做存储设备 |
 | agent | 由管理设备签发的身份，有范围和期限，只能做凭据里授权的事 |
 | 网页节点 | 浏览器用通行密钥登录后成为的临时节点 |
@@ -441,6 +442,38 @@ nexus device revoke home                 # 把一台设备移出名册
 
 前提是**两边都能连上同一个中继**。默认的公共中继在有些网络里连不上，表现为批准时报「连不上这台设备」或超时。
 这时设一个锚点（第 11 节）当中继，或者所有设备都用 `--relay <自建中继地址>` 启动。
+
+### 审批入网与发现服务（R122、R123）
+
+除了上述短/长加入码，也可以由管理设备签发私有网络邀请（`nxi1-...`），新设备提交带私钥持有证明（PoP）与 8 位 SAS 校验串的入网申请，管理员在 CLI 或跨平台本机管理界面（`apps/nexus-management` 的「入网审批」页）核对后批准，新设备自动校验设备绑定授权（`MembershipGrant`）并入网。
+
+> **注意**：官方生产托管发现服务**尚未部署**（`nexus discovery status` 中 `official_default_deployed` 为 `false`）。当前使用自建或托管兼容发现服务，部署与 TLS 反代见 `docs/discovery-self-hosted.md`。
+
+```sh
+# 1. 启动自建发现服务（单二进制或 deploy/discovery Docker Compose，同端口兼容 /pkarr/*）
+nexus discovery serve --listen 0.0.0.0:8080 --mode self-hosted
+
+# 2. 管理设备生成私有网络邀请
+nexus enroll invite --discovery https://discovery.example.com --ttl 86400
+
+# 3. 新设备提交 PoP 入网申请并等待审批（核对输出的 8 位 SAS 与公钥指纹）
+nexus enroll request <邀请码> --name home --platform linux
+nexus enroll status --wait --timeout 60
+
+# 4. 管理设备拉取待审批队列、核对 SAS/指纹后批准、拒绝或撤销
+nexus enroll list
+nexus enroll approve <request_id>
+nexus enroll reject <request_id> --reason "未核对指纹"
+nexus enroll revoke home --reason "设备已停用"
+
+# 5. 查看发现服务配置或迁移到新的发现地址（不改变 network_id，不作废现有授权）
+nexus discovery status
+nexus discovery migrate https://discovery-new.example.com --pin-sha256 <64位十六进制指纹>
+```
+
+- 发现服务只中转信令，不能签发成员授权、不能修改名册，也不提供公开网络列表（防枚举）。
+- 发现服务宕机期间，已获批且授权未过期的设备仍可凭本地缓存授权继续连接与重连；缓存授权过期或设备被撤销后严格 fail-closed（退出码 `105`）。
+- 上述全部 9 项入网与发现管理操作均禁止 agent 凭据调用。
 
 ## 6. 终端与执行
 
@@ -1034,12 +1067,13 @@ nexus iface wlan0 --metered on           # 手动设置：on、off，或 auto �
 Android 上是一个应用（`link.bewith.nexus`）：系统的 VPN 是入口，手机上的任何应用都能按名字访问服务
 （`http://web.home.internal/`），规则里送去出口的域名经出口设备出去，其余流量照常走手机自己的网络。
 
-构建和安装见 `docs/android.md`。打开应用、同意 VPN 授权后，屏幕上显示短加入码和二维码，
-在管理设备上 `nexus device approve <短码>`（或扫二维码，把扫出的文字交给它）即可加入，屏幕随后显示已加入的设备。
+构建和安装见 `docs/android.md`。打开应用、同意 VPN 授权后，可通过两种方式加入网络：
+- 首页直接显示的短加入码与二维码（在管理设备上 `nexus device approve <短码>` 或扫二维码）；
+- 点右上角 **「设备与服务」** 打开跨平台管理界面（`apps/nexus-management`），进入 **「入网审批」** 页提交邀请申请、核对 SAS 并一键完成自动入网（同页也支持查看设备链路、服务健康检查、实际连接与规则诊断）。
 
-**多条网络**（第 13 节）：系统在连着 Wi-Fi 时通常会关掉移动数据，应用会请求蜂窝网络一直在线，
+**多条网络**（第 15 节）：系统在连着 Wi-Fi 时通常会关掉移动数据，应用会请求蜂窝网络一直在线，
 这样到别的设备的连接同时经过 Wi-Fi 和 5G。蜂窝网络按系统的判断计费（不限量的套餐不算），计费的 Wi-Fi 热点也计费；
-它们只承担交互流量和故障接管。不想让蜂窝网络一直在线时，启动时加 `--ez multipath false`。
+它们只承担交互流量和故障接管。不想让蜂窝网络一直在线时，启动时加 `--ez multipath false`（或在首页切换电源模式）。
 
 ## 17. 排查问题
 
@@ -1059,6 +1093,9 @@ nexus doctor --json
 | 短加入码报「找不到」（109） | 输错了、过了 10 分钟、已经用过，或新设备又执行了一次 `join`（只有最新的有效）；也可能两边用的不是同一个碰头服务 |
 | `join` 只给出长码 | 新设备没有碰头服务（`--no-discovery` 又没有 `--rendezvous`），或连不上它：原因在输出里；用长码 |
 | 管理设备报「连不上碰头服务」（108） | 用长码，或者让两边都用锚点的碰头服务 |
+| `enroll request` 提示未配置发现服务或连接失败 | 官方生产托管发现服务尚未部署：按 `docs/discovery-self-hosted.md` 启动自建服务，并在邀请或申请时用 `--discovery <地址>` 指定 |
+| `enroll request` 或 `enroll approve` 报 106 | 邀请/申请已过期、重复审批已被防重放拦截，或本机已加入网络；重新签发邀请或检查 `nexus enroll list` |
+| 设备被 `enroll revoke` 后报 105 | 设备已从名册移除或缓存 `MembershipGrant` 已过期（fail-closed）；需管理员重新批准入网 |
 | 一直走中继、延迟高 | `nexus status <设备>` 看路径；两边都是对称 NAT 时打洞会失败，把中继（锚点）放在离两边近的地方 |
 | 想知道连接走了哪条路 | `nexus path <设备>` |
 | agent 报「不认识节点」（103） | 凭据里没有这台设备的任何授权 |
@@ -1086,7 +1123,7 @@ nexus doctor --json
 | 103 | 不认识这台设备 |
 | 104 | 内部错误 |
 | 105 | 没有授权；需本人批准时被拒绝（`denied_by_user`）或审批超时（`approval_timeout`） |
-| 106 | 当前状态不允许（例如没有分叉时 merge、同步时分叉、审批单已经有结局） |
+| 106 | 当前状态不允许（例如没有分叉时 merge、同步时分叉、审批单/入网申请已过期或已有结局） |
 | 107 | 输入不合法 |
 | 108 | 连不上目标设备或服务 |
 | 109 | 不存在（工作区、文件、服务、预读清单、接口、短加入码、分享、Vault 条目） |
@@ -1097,13 +1134,14 @@ nexus doctor --json
 
 ## 19. 已知限制
 
+- **官方生产托管发现服务尚未部署**（`discovery_status.official_default_deployed` 固定为 `false`）：审批入网（R122/R123）目前需配合用户自建或托管兼容发现服务使用（见 `docs/discovery-self-hosted.md`），尚未提供线上默认托管端点。
 - **跨网络只在 GitHub 的两个 runner 之间测过**（经公共中继，见 `docs/real-network-check.md`）：没有在家庭网络、蜂窝网络和真实设备上验证过，直连打洞也还没在真实网络上测到。
 - 恢复后看不到原来签发的 agent 列表（第 2 节）。
 - 设备重启后终端会话会恢复，但里面原来运行的程序不保留（shell 重新启动，见第 6 节；只有 Linux 上会回到原来的工作目录）；在 Android 上，常驻程序重启时会话会结束。
 - 完整节点只接管 `.internal` 和规则里不直连的域名，不接管默认路由；Android 按应用全量接管时 IPv6（AAAA）、DNS 的 TCP 回退和加密 DNS 上游还没有做。
 - 自适应选路（R108）只比较建立连接的耗时，不测丢包、抖动和吞吐。
 - 挂载只支持 Linux；没有硬链接、扩展属性、文件锁。
-- 多路径和计费网络识别支持 Linux 和 Android；Android 上的多路径只在 redroid 里测过（两条 veth 链路），还没有在有 Wi-Fi 和 5G 的真机上测过。
+- 多路径和计费网络识别支持 Linux 和 Android；Android 上的多路径、本机管理界面与审批入网均只在 redroid / AOSP 模拟器中验证过，还没有在真实 Android 手机的 Wi-Fi/5G 与 Doze/OEM 后台下实测。
 - 网页节点打开的网页服务里，Worker 发起的 WebSocket 不经过 Nexus，WebSocket 不压缩；页面里写死 `localhost:<端口>` 的普通链接到不了服务；临时分享打开的服务不支持 WebSocket 和流式回应（第 11 节）。
 - 网页节点的硬件能力：开了的那一项名册里的任何设备都能取用，没有再按设备细分；只能拍照、录一小段、取一次位置，没有连续的视频或音频流。
 - 临时分享只读，只能分享本机上的东西。
