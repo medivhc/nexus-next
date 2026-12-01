@@ -39,6 +39,7 @@ mod enrollment;
 mod adaptive;
 mod exit_policy;
 mod managed_observations;
+mod management_publications;
 pub mod node_management;
 mod flow_diagnostics;
 use flow_diagnostics::{FlowObservations, FlowTrace, SelectedPath};
@@ -686,6 +687,7 @@ pub struct Node<T, S: System> {
     flow_observations: RefCell<FlowObservations>,
     policy_revision: Cell<u64>,
     management_access: RefCell<node_management::ManagementAccess>,
+    management_publications: RefCell<management_publications::ManagementPublications>,
     managed_observations: managed_observations::ManagedObservations,
     managed_platform: RefCell<Option<node_management::ManagedPlatform>>,
     proxy_tx: mpsc::UnboundedSender<ProxyStream>,
@@ -753,6 +755,7 @@ impl<T: Transport, S: System> Node<T, S> {
         let enrollment = RefCell::new(enrollment::EnrollmentState::load(&system)?);
         let management_access = RefCell::new(node_management::ManagementAccess::load(&system)?);
         let managed_observations = managed_observations::ManagedObservations::new(&system);
+        let management_publications = RefCell::new(management_publications::ManagementPublications::load(&system)?);
         let mut flow_salt = [0; 32];
         system.random(&mut flow_salt);
         Ok(Self {
@@ -767,6 +770,7 @@ impl<T: Transport, S: System> Node<T, S> {
             flow_observations: RefCell::new(FlowObservations::new(flow_salt)),
             policy_revision: Cell::new(0),
             management_access,
+            management_publications,
             managed_observations,
             managed_platform: RefCell::new(None),
             exit_enabled: Cell::new(exit_enabled),
@@ -929,6 +933,7 @@ impl<T: Transport, S: System> Node<T, S> {
         self.adopt_sessions().await;
         let mut tasks: FuturesUnordered<Task<'_>> = FuturesUnordered::new();
         tasks.push(Box::pin(self.follow_anchor()));
+        tasks.push(Box::pin(self.follow_managed_publications()));
         // 启动时把名册和本机现在的地址推给其他设备：重启后地址变了，它们才连得回来（M7.2）。
         tasks.push(Box::pin(async {
             if self.roster().is_some() {
@@ -1689,7 +1694,9 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::ManagedNode { node, request } => self.ctl_managed_node(&node, request).await,
             CtlRequest::ManagedGrantSet { node, scopes } => self.ctl_managed_grant_set(&node, scopes),
             CtlRequest::ManagedGrantList => Ok(self.ctl_managed_grants()),
-            CtlRequest::ManagedApply { .. } => Err(err(ErrorCode::UnsupportedVersion, "待发布策略邮箱尚未启用")),
+            CtlRequest::ManagedApply { node, preview, operation_id, candidate, queue } => {
+                self.ctl_managed_apply(&node, preview, operation_id, candidate, queue).await
+            }
             CtlRequest::DiscoveryStatus => Ok(self.discovery_status()),
             CtlRequest::DiscoveryMigrate { url, pinned_ca_sha256 } => {
                 self.discovery_migrate(&url, pinned_ca_sha256).await

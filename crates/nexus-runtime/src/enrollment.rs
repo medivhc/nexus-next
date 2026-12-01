@@ -115,7 +115,7 @@ impl<T: Transport, S: System> Node<T, S> {
         .sign(key)
     }
 
-    fn device_secret_key(&self) -> Result<SecretKey, WireError> {
+    pub(crate) fn device_secret_key(&self) -> Result<SecretKey, WireError> {
         let bytes = self
             .system
             .store_get(super::KEY_DEVICE)
