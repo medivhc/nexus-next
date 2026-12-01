@@ -312,6 +312,21 @@ scenario! {
     nodes: ["manager", "managed"],
     real: yes,
     run: |w: World| async move {
+        let relay = if w.is_real() {
+            let mut config = iroh_relay::server::ServerConfig::default();
+            config.relay = Some(iroh_relay::server::RelayConfig::new(([127, 0, 0, 1], 0).into()));
+            Some(iroh_relay::server::Server::spawn(config).await.unwrap())
+        } else {
+            None
+        };
+        let relay_url = relay.as_ref().map(|server| format!("http://{}", server.http_addr().unwrap()));
+        let relay_args = relay_url.as_deref().map(|url| ["--relay", url, "--no-discovery", "--relay-only"]);
+        if let Some(args) = &relay_args {
+            // Both processes are replaced in this test. The relay gives them a
+            // durable address while their direct listening ports change.
+            w.restart(MANAGER, args).await;
+            w.restart(TARGET, args).await;
+        }
         w.network(MANAGER, &[TARGET]).await;
         grant_all(&w).await;
         let initial = policy(&w).await;
@@ -322,10 +337,14 @@ scenario! {
         w.take_offline(TARGET);
         let receipt = apply(&w, &candidate, &preview_file, FIRST_OP, true).await;
         assert_eq!(receipt["status"], "queued", "{receipt}");
-        if w.is_real() {
-            w.restart(MANAGER, &["--local-only"]).await;
+        if let Some(args) = &relay_args {
+            w.restart(MANAGER, args).await;
+            let saved = w.cli_ok(MANAGER, &["manage", "operation", TARGET, FIRST_OP]).await;
+            assert_eq!(saved["operation"], receipt, "restart lost the queued publication");
+            w.restart(TARGET, args).await;
+        } else {
+            w.bring_online(TARGET);
         }
-        w.bring_online(TARGET);
         let mut applied = false;
         for _ in 0..40 {
             w.run_for(Duration::from_millis(500)).await;

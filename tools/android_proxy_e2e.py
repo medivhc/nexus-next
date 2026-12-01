@@ -52,7 +52,7 @@ def wait_for(description, ready, timeout=90):
 
 def build_probes(sdk, work):
     platform = sdk / "platforms/android-34/android.jar"
-    tools = sdk / "build-tools/34.0.0"
+    tools = Path(os.environ.get("ANDROID_BUILD_TOOLS", sdk / "build-tools/34.0.0"))
     classes = work / "classes"
     classes.mkdir()
     command("javac", "-source", "8", "-target", "8", "-bootclasspath", platform, "-d", classes,
