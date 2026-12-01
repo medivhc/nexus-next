@@ -38,6 +38,7 @@ mod drive;
 mod enrollment;
 mod adaptive;
 mod exit_policy;
+pub mod node_management;
 mod flow_diagnostics;
 use flow_diagnostics::{FlowObservations, FlowTrace, SelectedPath};
 use nexus_wire::flow::{FlowOutcome, FlowProtocol};
@@ -88,6 +89,7 @@ enum Dispatch {
     Pipe { addr: std::net::SocketAddr, name: String },
     Datagram { addr: std::net::SocketAddr, name: String },
     ServiceHealth { peer: NodeId, name: String },
+    Managed { peer: NodeId, request: nexus_wire::management::ManagedRequest },
     Exit { target: Target },
     ExitDatagram { target: Target },
     DriveGet { hashes: Vec<[u8; 32]> },
@@ -430,6 +432,7 @@ const AUDIT_LOG_MAX: u64 = 8 << 20;
 fn required_action(body: &Request, node: &str) -> Result<Option<Action>, WireError> {
     let (capability, session) = match body {
         Request::NodeInfo => ("node.info", None),
+        Request::Managed(_) => return Err(err(ErrorCode::Denied, "设备管理只允许设备身份和本机专门授权")),
         Request::RosterSync => ("roster.sync", None),
         Request::Exec(_) | Request::ExecWithReason { .. } => ("term.exec", None),
         // 带理由的请求按里面的请求判定（M12.4）；嵌套的不接受。
@@ -681,6 +684,8 @@ pub struct Node<T, S: System> {
     flows: RefCell<FlowRing>,
     flow_observations: RefCell<FlowObservations>,
     policy_revision: Cell<u64>,
+    management_access: RefCell<node_management::ManagementAccess>,
+    managed_platform: RefCell<Option<node_management::ManagedPlatform>>,
     proxy_tx: mpsc::UnboundedSender<ProxyStream>,
     proxy_rx: RefCell<Option<mpsc::UnboundedReceiver<ProxyStream>>>,
     /// 完整节点：虚拟网卡的名字和本机临时地址。
@@ -744,6 +749,7 @@ impl<T: Transport, S: System> Node<T, S> {
         let approvals = RefCell::new(approval::ApprovalState::load(&system)?);
         let exit_policy = RefCell::new(exit_policy::ExitPolicyState::load(&system)?);
         let enrollment = RefCell::new(enrollment::EnrollmentState::load(&system)?);
+        let management_access = RefCell::new(node_management::ManagementAccess::load(&system)?);
         let mut flow_salt = [0; 32];
         system.random(&mut flow_salt);
         Ok(Self {
@@ -757,6 +763,8 @@ impl<T: Transport, S: System> Node<T, S> {
             flows: RefCell::new(FlowRing::new(256)),
             flow_observations: RefCell::new(FlowObservations::new(flow_salt)),
             policy_revision: Cell::new(0),
+            management_access,
+            managed_platform: RefCell::new(None),
             exit_enabled: Cell::new(exit_enabled),
             proxy_tx,
             proxy_rx: RefCell::new(Some(proxy_rx)),
@@ -1098,6 +1106,8 @@ impl<T: Transport, S: System> Node<T, S> {
             Dispatch::Pipe { addr, name } => return self.serve_pipe(stream, addr, &name).await,
             Dispatch::Datagram { addr, name } => return self.serve_datagram(stream, addr, &name).await,
             Dispatch::ServiceHealth { peer, name } => return self.serve_health(stream, peer, &name).await,
+            Dispatch::Managed { peer, request } => self.handle_managed_request(peer, request).await
+                .map(Response::Managed).unwrap_or_else(Response::Error),
             Dispatch::Exit { target } => return self.serve_exit(stream, target).await,
             Dispatch::ExitDatagram { target } => return self.serve_exit_datagram(stream, target).await,
             Dispatch::DriveGet { hashes } => return self.serve_drive_get(stream, hashes).await,
@@ -1165,6 +1175,12 @@ impl<T: Transport, S: System> Node<T, S> {
         };
         if let Err(e) = self.verify_cached_grant_if_present() {
             return Dispatch::Reply(Response::Error(e));
+        }
+        if let Request::Managed(request) = body {
+            if !matches!(header.principal, Principal::Device) {
+                return Dispatch::Reply(Response::Error(err(ErrorCode::Denied, "设备管理要求设备身份")));
+            }
+            return Dispatch::Managed { peer, request };
         }
         let me = roster.device(self.me()).map(|d| d.name.clone()).unwrap_or_default();
         // 审批接口（M12.1、M12.2）：只认本机、管理设备、打开了审批资格的设备和有审批授权的网页登录，agent 一律拒绝。
@@ -1665,6 +1681,10 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::EnrollmentRevoke { device, reason } => {
                 self.enrollment_revoke(&device, reason).await.map(CtlResponse::Membership)
             }
+            CtlRequest::ManagedNode { node, request } => self.ctl_managed_node(&node, request).await,
+            CtlRequest::ManagedGrantSet { node, scopes } => self.ctl_managed_grant_set(&node, scopes),
+            CtlRequest::ManagedGrantList => Ok(self.ctl_managed_grants()),
+            CtlRequest::ManagedApply { .. } => Err(err(ErrorCode::UnsupportedVersion, "待发布策略邮箱尚未启用")),
             CtlRequest::DiscoveryStatus => Ok(self.discovery_status()),
             CtlRequest::DiscoveryMigrate { url, pinned_ca_sha256 } => {
                 self.discovery_migrate(&url, pinned_ca_sha256).await
@@ -1722,6 +1742,10 @@ impl<T: Transport, S: System> Node<T, S> {
                 | CtlRequest::EnrollmentApprove { .. }
                 | CtlRequest::EnrollmentReject { .. }
                 | CtlRequest::EnrollmentRevoke { .. }
+                | CtlRequest::ManagedNode { .. }
+                | CtlRequest::ManagedGrantSet { .. }
+                | CtlRequest::ManagedGrantList
+                | CtlRequest::ManagedApply { .. }
                 | CtlRequest::DiscoveryStatus
                 | CtlRequest::DiscoveryMigrate { .. }
         );

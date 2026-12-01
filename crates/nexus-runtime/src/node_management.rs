@@ -1,0 +1,358 @@
+//! Target-local device management authorization and platform adapter (R124, R125).
+
+use crate::{err, internal, load, save, Node, REQUEST_TIMEOUT};
+use nexus_core_proto::{NodeId, PublicKey, Timestamp};
+use nexus_fabric::Transport;
+use nexus_sys::System;
+use nexus_wire::management::{
+    Activation, AppSelector, ApplicationCapability, ManagedAppRule, ManagedCapabilities,
+    ManagedRequest, ManagedResponse, ManagedState, ManagementGrant, ManagementScope, NetworkLink,
+    Platform, Readiness, StateView, SCHEMA_VERSION,
+};
+use nexus_wire::{CtlResponse, ErrorCode, Request, Response, WireError};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+const ACCESS_KEY: &str = "node-management-access-v1";
+const MAX_GRANTS: usize = 128;
+const ALL_SCOPES: &[ManagementScope] = &[
+    ManagementScope::ReadState,
+    ManagementScope::ReadDiagnostics,
+    ManagementScope::Probe,
+    ManagementScope::ReadPolicy,
+    ManagementScope::WritePolicy,
+];
+
+/// A snapshot of the platform's actual capture and observation state.
+pub struct ManagedPlatformSnapshot {
+    pub platform: Platform,
+    pub vpn_active: Option<bool>,
+    pub network_links: Vec<NetworkLink>,
+    pub network_observed_at: Option<Timestamp>,
+    pub apps: Vec<AppSelector>,
+    pub app_routing: ApplicationCapability,
+}
+
+impl Default for ManagedPlatformSnapshot {
+    fn default() -> Self {
+        let platform = match std::env::consts::OS {
+            "linux" => Platform::Linux,
+            "android" => Platform::Android,
+            _ => Platform::Other,
+        };
+        Self {
+            platform,
+            vpn_active: None,
+            network_links: Vec::new(),
+            network_observed_at: None,
+            apps: Vec::new(),
+            app_routing: ApplicationCapability {
+                readiness: Readiness::Unsupported,
+                selectors: Vec::new(),
+                capture_scope: "none".into(),
+                tcp: false,
+                udp: false,
+                activation: Vec::new(),
+            },
+        }
+    }
+}
+
+type AppValidator = dyn Fn(&ManagedAppRule) -> Result<Activation, WireError> + Send + Sync;
+
+#[derive(Clone)]
+pub struct ManagedPlatform {
+    snapshot: Arc<dyn Fn() -> ManagedPlatformSnapshot + Send + Sync>,
+    validate: Arc<AppValidator>,
+}
+
+impl ManagedPlatform {
+    pub fn new(
+        snapshot: impl Fn() -> ManagedPlatformSnapshot + Send + Sync + 'static,
+        validate: impl Fn(&ManagedAppRule) -> Result<Activation, WireError> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            snapshot: Arc::new(snapshot),
+            validate: Arc::new(validate),
+        }
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(crate) struct ManagementAccess {
+    network: Option<PublicKey>,
+    latest_revision: u64,
+    entries: BTreeMap<NodeId, ManagementGrant>,
+}
+
+impl ManagementAccess {
+    pub(crate) fn load<S: System>(system: &S) -> std::io::Result<Self> {
+        Ok(load(system, ACCESS_KEY)?.unwrap_or_default())
+    }
+
+    fn grant(&self, network: PublicKey, peer: NodeId) -> Option<&ManagementGrant> {
+        (self.network == Some(network))
+            .then(|| self.entries.get(&peer))
+            .flatten()
+    }
+
+    fn with_grant(
+        &self,
+        network: PublicKey,
+        peer: NodeId,
+        mut scopes: Vec<ManagementScope>,
+    ) -> Result<Self, WireError> {
+        let mut updated = if self.network == Some(network) {
+            self.clone()
+        } else {
+            Self {
+                latest_revision: self.latest_revision,
+                ..Self::default()
+            }
+        };
+        updated.network = Some(network);
+        scopes.sort_unstable();
+        scopes.dedup();
+        if scopes.is_empty() {
+            updated.entries.remove(&peer);
+            return Ok(updated);
+        }
+        if updated
+            .entries
+            .get(&peer)
+            .is_some_and(|current| current.scopes == scopes)
+        {
+            return Ok(updated);
+        }
+        if updated.entries.len() >= MAX_GRANTS && !updated.entries.contains_key(&peer) {
+            return Err(err(ErrorCode::InvalidState, "本机的管理授权已达到上限"));
+        }
+        updated.latest_revision = updated
+            .latest_revision
+            .checked_add(1)
+            .ok_or_else(|| internal("管理授权版本溢出"))?;
+        updated.entries.insert(
+            peer,
+            ManagementGrant {
+                node: peer,
+                revision: updated.latest_revision,
+                scopes,
+            },
+        );
+        Ok(updated)
+    }
+}
+
+impl<T: Transport, S: System> Node<T, S> {
+    pub fn set_managed_platform(&self, platform: ManagedPlatform) {
+        self.managed_platform.replace(Some(platform));
+    }
+
+    pub(crate) fn managed_platform_snapshot(&self) -> ManagedPlatformSnapshot {
+        self.managed_platform
+            .borrow()
+            .as_ref()
+            .map_or_else(ManagedPlatformSnapshot::default, |platform| {
+                (platform.snapshot)()
+            })
+    }
+
+    pub(crate) fn managed_app_capability(&self) -> ApplicationCapability {
+        self.managed_platform_snapshot().app_routing
+    }
+
+    pub(crate) fn validate_managed_app(
+        &self,
+        rule: &ManagedAppRule,
+    ) -> Result<Activation, WireError> {
+        let platform = self.managed_platform.borrow();
+        let platform = platform
+            .as_ref()
+            .ok_or_else(|| err(ErrorCode::InvalidState, "目标设备没有启用应用流量接管"))?;
+        (platform.validate)(rule)
+    }
+
+    fn management_grant(&self, peer: NodeId) -> Result<ManagementGrant, WireError> {
+        let roster = self
+            .roster()
+            .ok_or_else(|| err(ErrorCode::Denied, "本机尚未入网"))?;
+        if roster.device(self.me()).is_none() || roster.device(peer).is_none() {
+            return Err(err(ErrorCode::Denied, "设备当前不在本机信任的名册内"));
+        }
+        if peer == self.me() {
+            return Ok(ManagementGrant {
+                node: peer,
+                revision: 0,
+                scopes: ALL_SCOPES.to_vec(),
+            });
+        }
+        self.management_access
+            .borrow()
+            .grant(roster.root, peer)
+            .cloned()
+            .ok_or_else(|| err(ErrorCode::Denied, "本机未向该设备授予管理权限"))
+    }
+
+    fn require_management_scope(
+        &self,
+        peer: NodeId,
+        scope: ManagementScope,
+    ) -> Result<ManagementGrant, WireError> {
+        let grant = self.management_grant(peer)?;
+        if !grant.scopes.contains(&scope) {
+            return Err(err(ErrorCode::Denied, "该设备缺少此项管理权限"));
+        }
+        Ok(grant)
+    }
+
+    pub(crate) fn ctl_managed_grant_set(
+        &self,
+        node: &str,
+        scopes: Vec<ManagementScope>,
+    ) -> Result<CtlResponse, WireError> {
+        let peer = self.resolve(node)?.node_id;
+        if peer == self.me() {
+            return Err(err(ErrorCode::InvalidInput, "本机控制者无需授予远程权限"));
+        }
+        let roster = self
+            .roster()
+            .ok_or_else(|| err(ErrorCode::InvalidState, "本机尚未入网"))?;
+        if roster.device(self.me()).is_none() {
+            return Err(err(ErrorCode::Denied, "设备当前不在本机信任的名册内"));
+        }
+        let mut current = self.management_access.borrow_mut();
+        let mut updated = current.with_grant(roster.root, peer, scopes)?;
+        updated
+            .entries
+            .retain(|node, _| roster.device(*node).is_some());
+        save(&self.system, ACCESS_KEY, &updated).map_err(internal)?;
+        *current = updated;
+        drop(current);
+        Ok(self.ctl_managed_grants())
+    }
+
+    pub(crate) fn ctl_managed_grants(&self) -> CtlResponse {
+        let mut grants = Vec::new();
+        if let Some(roster) = self.roster() {
+            let current = self.management_access.borrow();
+            if current.network == Some(roster.root) && roster.device(self.me()).is_some() {
+                grants.extend(
+                    current
+                        .entries
+                        .values()
+                        .filter(|grant| roster.device(grant.node).is_some())
+                        .cloned(),
+                );
+            }
+        }
+        CtlResponse::ManagedGrants(grants)
+    }
+
+    pub(crate) async fn ctl_managed_node(
+        &self,
+        node: &str,
+        request: ManagedRequest,
+    ) -> Result<CtlResponse, WireError> {
+        let response = if node == "." {
+            self.handle_managed_request(self.me(), request).await?
+        } else {
+            let peer = self.resolve(node)?;
+            if peer.node_id == self.me() {
+                self.handle_managed_request(self.me(), request).await?
+            } else {
+                self.request_managed(&peer, request).await?
+            }
+        };
+        Ok(CtlResponse::Managed(response))
+    }
+
+    async fn request_managed(
+        &self,
+        peer: &nexus_core_proto::roster::Device,
+        request: ManagedRequest,
+    ) -> Result<ManagedResponse, WireError> {
+        match tokio::time::timeout(
+            REQUEST_TIMEOUT,
+            self.request(peer, Request::Managed(request), None),
+        )
+        .await
+        {
+            Ok(Ok((Response::Managed(response), _))) => Ok(response),
+            Ok(Ok((Response::Error(error), _))) => Err(error),
+            Ok(Ok(_)) => Err(err(ErrorCode::UnsupportedVersion, "目标不支持设备管理协议")),
+            Ok(Err(error)) => Err(err(ErrorCode::Unreachable, error.to_string())),
+            Err(_) => Err(err(ErrorCode::Unreachable, "设备管理请求超时")),
+        }
+    }
+
+    pub(crate) async fn handle_managed_request(
+        &self,
+        peer: NodeId,
+        request: ManagedRequest,
+    ) -> Result<ManagedResponse, WireError> {
+        let scope = request
+            .required_scope()
+            .ok_or_else(|| err(ErrorCode::UnsupportedVersion, "待发布策略邮箱尚未启用"))?;
+        let grant = self.require_management_scope(peer, scope)?;
+        let active_revision = self.policy_revision.get();
+        match request {
+            ManagedRequest::GetCapabilities => {
+                let snapshot = self.managed_platform_snapshot();
+                Ok(ManagedResponse::Capabilities(ManagedCapabilities {
+                    schema_version: SCHEMA_VERSION,
+                    platform: snapshot.platform,
+                    node: self.me(),
+                    scopes: grant.scopes,
+                    app_routing: snapshot.app_routing,
+                    active_revision,
+                }))
+            }
+            ManagedRequest::GetState {
+                view: StateView::Summary,
+                ..
+            } => {
+                let snapshot = self.managed_platform_snapshot();
+                Ok(ManagedResponse::State(ManagedState::Summary {
+                    info: self.info(),
+                    platform: snapshot.platform,
+                    active_revision,
+                    vpn_active: snapshot.vpn_active,
+                }))
+            }
+            ManagedRequest::GetState {
+                view: StateView::Flows,
+                limit,
+            } => Ok(ManagedResponse::State(ManagedState::Flows {
+                observed_at: self.system.now(),
+                flows: self.flow_observations.borrow().recent(limit.min(128)),
+            })),
+            _ => Err(err(ErrorCode::UnsupportedVersion, "此设备管理接口尚未启用")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // covers: R124, R125
+    use super::*;
+
+    #[test]
+    fn grants_bind_the_network_and_advance_after_revocation() {
+        let network = PublicKey([1; 32]);
+        let peer = NodeId([2; 32]);
+        let scopes = vec![ManagementScope::ReadState];
+        let stored = ManagementAccess::default()
+            .with_grant(network, peer, scopes.clone())
+            .unwrap();
+        let generation = stored.grant(network, peer).unwrap().revision;
+        assert!(stored.grant(PublicKey([3; 32]), peer).is_none());
+        assert!(stored.grant(network, NodeId([3; 32])).is_none());
+        let unchanged = stored.with_grant(network, peer, scopes.clone()).unwrap();
+        assert_eq!(unchanged.grant(network, peer).unwrap().revision, generation);
+        let revoked = stored.with_grant(network, peer, Vec::new()).unwrap();
+        assert!(revoked.grant(network, peer).is_none());
+        let restored = revoked.with_grant(network, peer, scopes).unwrap();
+        assert!(restored.grant(network, peer).unwrap().revision > generation);
+    }
+}
