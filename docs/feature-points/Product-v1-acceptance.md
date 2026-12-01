@@ -68,7 +68,7 @@ python3 tools/android_management_e2e.py --serial "$TEST_DEVICE" \
 | Linux netns | `7358f46` 通过。受控 HTTP 健康端点增加 120 ms 首字节延迟，指标单独记录。目标端观察和实际连接记录一致，路径在 43.1 秒切到 `via:vps`，172.4 秒恢复直连。固定出口关闭后目标不可达，记录保留指定出口。多路径故障恢复、冗余及 Relay 也通过。 | [netns 运行](https://github.com/medivhc/nexus-next/actions/runs/46540841862/job/142278777668) |
 | Linux / Windows 桌面 | `7d72380` 在两个平台关闭实际窗口后，独立 daemon 仍在线。共享 React 的受控浏览器测试检查设备、链路、服务详情、未测状态和规则确认。 | [Linux / Windows 运行](https://github.com/medivhc/nexus-next/actions/runs/46543471576) |
 | Chromium | `7d72380` 通过实际 Passkey 登录和单次放行、WASM、已授权服务的诊断来源和健康样本、打开服务，以及终端、Workspace、HTTP/WS/SSE、VNC 和分享回归。 | [浏览器运行](https://github.com/medivhc/nexus-next/actions/runs/46543471843/job/142288148809) |
-| Android AOSP | `7d72380` 验证了界面打开、后台、回前台、退出均保持同一 VPN 会话。Wi-Fi 下的双 UID、IPv4/IPv6、域名、绕过、TCP/UDP 实际归因及上游拒绝 UDP 后无直连回退均通过。虚拟蜂窝注册成功后没有网络代理，切换失败，整项标为 `FAIL(AOSP)`。 | [AOSP 运行](https://github.com/medivhc/nexus-next/actions/runs/46543471576/job/142287939384) |
+| Android AOSP | `f3a8292` 在 Android 14 验证界面后台、恢复、退出和 Wi-Fi → 蜂窝 → Wi-Fi 全程保持同一 VPN 会话。双 UID、IPv4/IPv6、域名、绕过、TCP/UDP 实际归因、UDP 被上游拒绝后无直连回退均通过。上一轮虚拟蜂窝未就绪，已在切换前启用并等待备用蜂窝网络。 | [PASS(AOSP)](https://github.com/medivhc/nexus-next/actions/runs/46545946112/job/142296575967) |
 | redroid 服务流程 | `7358f46` Android 核心与 `ce8cb19` React 界面在独立 Android 14 容器内运行。Android 点选 `home`、核对与 CLI 一致的直连类型、按需检查 `home/web`，再由系统查看器经 VPN 取得并显示服务正文。连接耗时 1 ms，HTTP 首字节及总耗时均为 152 ms。 | `PASS(redroid)`，`tools/android_management_e2e.py` |
 | redroid 双链路 | `7358f46` Android 核心和最新 React RTT 修正运行在独立 Android 14 容器。两条 veth 都显示直连。丢弃活跃链路后已有会话继续，观察到最长停顿 0.039 秒。 | `PASS(redroid)`，`tools/android_multipath.py` |
 | Linux / macOS 独立 runner | `7358f46` 通过已有跨网络加入、远程连接和线路回归。 | [异网运行](https://github.com/medivhc/nexus-next/actions/runs/46541440562) |
