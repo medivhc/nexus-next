@@ -806,11 +806,25 @@ impl<T: Transport, S: System> Node<T, S> {
             };
             refreshed = true;
             for remote in requests.into_iter().take(MAX_PENDING) {
-                if state
+                if let Some(previous) = state
                     .requests
-                    .iter()
-                    .any(|r| r.application.binding.id == remote.id)
+                    .iter_mut()
+                    .find(|r| r.application.binding.id == remote.id)
                 {
+                    // The provider may have lost an acknowledged outcome. A replay
+                    // of the exact cached proof requests retransmission, never a
+                    // new vote or a new membership update.
+                    if previous.application.binding.mailbox == local.invite.mailbox
+                        && previous.application.expires_at.0 == remote.expires_at
+                        && previous.application.expires_at > self.system.now()
+                        && previous.original_body == remote.body
+                        && self.enrollment_request_view(previous).state != EnrollmentState::Revoked
+                    {
+                        if let Some(decision) = previous.decision.as_mut().filter(|d| d.delivered) {
+                            decision.delivered = false;
+                            changed = true;
+                        }
+                    }
                     continue;
                 }
                 let Some(body) = decode_body(&remote.body) else {

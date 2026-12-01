@@ -287,9 +287,26 @@ async fn private_device_enrollment_recovers_offline_delivery_without_reissuing_m
         "retry must not add a second member"
     );
     assert_eq!(
-        admin.ctl_enrollment(decide).await.unwrap(),
+        admin.ctl_enrollment(decide.clone()).await.unwrap(),
         Report::Request(approved)
     );
+
+    // An acknowledged outcome can be lost on the provider before the device
+    // polls it. The same serialized proof restores its decision, not another vote.
+    discovery.stores.borrow_mut().clear();
+    admin.ctl_enrollment(Cmd::List).await.unwrap();
+    let restored = applicant.ctl_enrollment(Cmd::Status).await.unwrap();
+    assert!(matches!(
+        restored,
+        Report::Status {
+            provider_unavailable: true,
+            ..
+        }
+    ));
+    applicant.ctl_enrollment(Cmd::Status).await.unwrap();
+    admin.ctl_enrollment(Cmd::List).await.unwrap();
+    admin.ctl_enrollment(decide).await.unwrap();
+    assert_eq!(admin.roster_version(), version);
     let Report::Status {
         joined,
         request: Some(status),
