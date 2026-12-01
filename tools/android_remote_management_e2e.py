@@ -118,7 +118,7 @@ def verify_egress(probe, events, echo, host, label, swapped):
 
 def run(args, work):
     host = str(args.relay_host)
-    adb = args.sdk / "platform-tools/adb"
+    adb = args.adb or args.sdk / "platform-tools/adb"
     probe = Emulator(adb, args.serial, work, "AndroidWifi")
     device = Device(adb, args.serial, probe.remote)
     build_probes(args.sdk, work)
@@ -180,11 +180,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--serial", required=True, help="专用且未安装测试应用的 Android 测试设备")
     parser.add_argument("--relay-host", required=True, type=IPv4Address, help="宿主机与测试设备均可访问的宿主机 IPv4")
+    parser.add_argument("--adb", type=Path, help="ADB 可执行文件，默认使用 Android SDK 中的版本")
     for flag in ("sdk", "apk", "bin", "android-bin", "relay-bin"):
         parser.add_argument(f"--{flag}", required=True, type=Path)
     args = parser.parse_args()
     for name in ("sdk", "apk", "bin", "android_bin", "relay_bin"):
         setattr(args, name, getattr(args, name).resolve(strict=True))
+    if args.adb:
+        args.adb = args.adb.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="nexus-android-remote-") as work:
         run(args, Path(work))
 

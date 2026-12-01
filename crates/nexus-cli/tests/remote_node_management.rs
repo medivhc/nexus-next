@@ -19,17 +19,18 @@ const THIRD_OP: &str = "03030303030303030303030303030303";
 struct PolicyFiles(PathBuf);
 
 impl PolicyFiles {
-    fn new() -> Self {
+    fn new(w: &World, scenario: &str) -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         loop {
+            // Simulation compares full traces, which include file arguments.
+            let instance = if w.is_sim() { 0 } else { NEXT.fetch_add(1, Ordering::Relaxed) + 1 };
             let path = std::env::temp_dir().join(format!(
-                "nexus-managed-e2e-{}-{}",
+                "nexus-managed-e2e-{}-{scenario}-{instance}",
                 std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
             ));
             match std::fs::create_dir(&path) {
                 Ok(()) => return Self(path),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) if !w.is_sim() && error.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(error) => panic!("failed to create policy fixture: {error}"),
             }
         }
@@ -164,7 +165,7 @@ scenario! {
         let port = w.serve(TARGET, Service::Http("private response body".into())).await.to_string();
         w.cli_ok(TARGET, &["publish", "web", "--port", &port, "--proto", "http"]).await;
         w.cli_ok(TARGET, &["service", "health-check", "web", "--http-path", "/health"]).await;
-        let current = w.cli_ok(TARGET, &["service", "health", "web"]).await;
+        let current = w.cli_ok(TARGET, &["service", "health", "managed/web"]).await;
         assert!(current["ttfb_ms"].is_null(), "{current}");
 
         let denied = w.cli("ordinary", &["manage", "capabilities", TARGET, "--json"]).await;
@@ -187,7 +188,7 @@ scenario! {
             let denied = w.cli(MANAGER, &args).await;
             assert_eq!(denied.code, EXIT_DENIED, "{args:?}: {}", denied.stderr);
         }
-        assert!(w.cli_ok(TARGET, &["service", "health", "web"]).await["ttfb_ms"].is_null());
+        assert!(w.cli_ok(TARGET, &["service", "health", "managed/web"]).await["ttfb_ms"].is_null());
 
         grant_all(&w).await;
         let probe = w.cli_ok(MANAGER, &["manage", "probe", TARGET, "web"]).await;
@@ -200,15 +201,16 @@ scenario! {
         assert!(!probe.to_string().contains("private response body"), "{probe}");
 
         let events = w.cli_ok(MANAGER, &["manage", "events", TARGET]).await;
-        let cursor = &events["events"]["next_cursor"];
+        let marker = events["events"]["next_cursor"].as_str().unwrap();
         assert!(events["events"]["items"].is_array(), "{events}");
-        let marker = format!("{}:{}", cursor["boot"].as_u64().unwrap(), cursor["sequence"].as_u64().unwrap());
-        let tail = w.cli_ok(MANAGER, &["manage", "events", TARGET, "--cursor", &marker]).await;
+        let (_, sequence) = marker.split_once(':').unwrap();
+        let sequence = sequence.parse::<u64>().unwrap();
+        let tail = w.cli_ok(MANAGER, &["manage", "events", TARGET, "--cursor", marker]).await;
         assert_eq!(tail["events"]["gap"], false, "{tail}");
-        assert!(tail["events"]["items"].as_array().unwrap().iter().all(|event| event["sequence"].as_u64() > cursor["sequence"].as_u64()), "{tail}");
+        assert!(tail["events"]["items"].as_array().unwrap().iter().all(|event| event["sequence"].as_u64().unwrap() > sequence), "{tail}");
 
         w.cli_ok(TARGET, &["manage", "revoke", MANAGER]).await;
-        let denied = w.cli(MANAGER, &["manage", "events", TARGET, "--cursor", &marker, "--json"]).await;
+        let denied = w.cli(MANAGER, &["manage", "events", TARGET, "--cursor", marker, "--json"]).await;
         assert_eq!(denied.code, EXIT_DENIED, "{}", denied.stderr);
         let baseline = w.cli_ok(MANAGER, &["status", TARGET]).await;
         assert_eq!(baseline["online"], true, "{baseline}");
@@ -228,7 +230,7 @@ scenario! {
         let (ip, port) = w.serve_public_on(&[TARGET, "jp", "us"], Service::Http("egress acceptance fixture".into())).await;
         let initial = policy(&w).await;
         let base = revision(&initial);
-        let files = PolicyFiles::new();
+        let files = PolicyFiles::new(&w, "active");
         let jp = files.write("jp.json", &one_route(&ip, Outbound::Exit("jp".into())));
         let us = files.write("us.json", &one_route(&ip, Outbound::Exit("us".into())));
         let preview_jp = files.write("preview-jp.json", &preview(&w, &jp, base).await);
@@ -314,7 +316,7 @@ scenario! {
         grant_all(&w).await;
         let initial = policy(&w).await;
         let base = revision(&initial);
-        let files = PolicyFiles::new();
+        let files = PolicyFiles::new(&w, "offline");
         let candidate = files.write("queued.json", &one_route("198.51.100.17", Outbound::Reject));
         let preview_file = files.write("preview.json", &preview(&w, &candidate, base).await);
         w.take_offline(TARGET);

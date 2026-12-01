@@ -298,7 +298,8 @@ impl<T: Transport, S: System> Node<T, S> {
             let peer = self.resolve(node)?;
             if let ManagedRequest::GetPolicyOperation { operation_id } = &request {
                 if let Some(result) = self.published_operation(peer.node_id, *operation_id) {
-                    return Ok(CtlResponse::Managed(ManagedResponse::Operation(result)));
+                    let operation = self.refresh_published_operation(&peer, result).await?;
+                    return Ok(CtlResponse::Managed(ManagedResponse::Operation(operation)));
                 }
             }
             if peer.node_id == self.me() {
@@ -346,7 +347,13 @@ impl<T: Transport, S: System> Node<T, S> {
                 }
             }
         };
-        let grant = self.require_management_scope(peer, scope)?;
+        let grant = if matches!(&request, ManagedRequest::GetPolicyOperation { .. }) {
+            // Receipts are looked up under the requesting publisher's identity.
+            self.require_management_scope(peer, scope)
+                .or_else(|_| self.require_management_scope(peer, ManagementScope::WritePolicy))?
+        } else {
+            self.require_management_scope(peer, scope)?
+        };
         let active_revision = self.managed_policy_revision();
         match request {
             ManagedRequest::GetCapabilities => {

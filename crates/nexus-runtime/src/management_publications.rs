@@ -138,6 +138,33 @@ impl<T: Transport, S: System> Node<T, S> {
             .map(|record| record.result.clone())
     }
 
+    pub(crate) async fn refresh_published_operation(
+        &self,
+        target: &nexus_core_proto::roster::Device,
+        cached: PolicyOperation,
+    ) -> Result<PolicyOperation, WireError> {
+        if cached.status != PolicyOperationStatus::AwaitingLocalConfirmation {
+            return Ok(cached);
+        }
+        let request = ManagedRequest::GetPolicyOperation {
+            operation_id: cached.operation_id,
+        };
+        match self.request_managed(target, request).await {
+            Ok(ManagedResponse::Operation(operation))
+                if operation.target == cached.target
+                    && operation.operation_id == cached.operation_id =>
+            {
+                self.handle_policy_ack(target.node_id, operation.clone())?;
+                Ok(self
+                    .published_operation(target.node_id, cached.operation_id)
+                    .unwrap_or(operation))
+            }
+            Err(error) if error.code == ErrorCode::Unreachable => Ok(cached),
+            Err(error) => Err(error),
+            Ok(_) => Err(err(ErrorCode::InvalidInput, "目标返回的策略回执不匹配")),
+        }
+    }
+
     pub(crate) async fn ctl_managed_apply(
         &self,
         node: &str,
