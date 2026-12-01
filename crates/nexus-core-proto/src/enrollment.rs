@@ -373,8 +373,8 @@ impl SignedMembershipGrant {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EnrollmentDecisionKind {
     Approved {
-        grant: SignedMembershipGrant,
-        roster: SignedRoster,
+        grant: Box<SignedMembershipGrant>,
+        roster: Box<SignedRoster>,
         addrs: Vec<(NodeId, String)>,
     },
     Rejected {
@@ -771,8 +771,8 @@ impl EnrollmentQueue {
             decided_at: now,
             decided_by: admin_node,
             kind: EnrollmentDecisionKind::Approved {
-                grant,
-                roster: signed_roster.clone(),
+                grant: Box::new(grant),
+                roster: Box::new(signed_roster.clone()),
                 addrs,
             },
         }

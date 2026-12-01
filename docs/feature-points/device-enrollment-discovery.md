@@ -65,3 +65,21 @@ Status: Implemented on feature branch `feat/r122-r123-device-enrollment-discover
 6. Execute simulated, container, browser and Android emulator E2E tests, capture evidence.
 
 Out of scope: scanning devices without Nexus running, public directory of private networks, routing user payload through discovery service, production SLA for an unprovisioned official service.
+
+## Verification Evidence (PR #66, branch `feat/r122-r123-device-enrollment-discovery`, not merged to `main`)
+
+> Status distinction: **implemented & verified in simulated / real-iroh / netns / Docker container / Chromium / Android 14 container environments** on InstaBox (`android-761q`); **NOT merged to `main`**; **official production hosted discovery service is NOT deployed** (`official_default_deployed: false`).
+
+- `PASS(static)`: `python3 tools/check.py` (123/123 requirements traced, architecture & license gates pass), `python3 tools/check.py --self-test` (7/7), `cargo clippy --locked --all-targets -- -D warnings` (0 warnings).
+- `PASS(sim)` & `PASS(real)`:
+  - `cargo test --locked -p nexus-core-proto` (66/66), `-p nexus-wire` (12/12 incl. `compat.rs`), `-p nexus-fabric-sim`, `-p nexus-fabric-iroh` (10/10, 1 external ignored), `-p nexus-runtime` (21/21).
+  - `cargo test --locked -p nexus-testkit --test enrollment_runtime` (2/2: `sim` + `real` iroh with hosted/self-hosted HTTP servers, outage, migration, expiry, revocation, wrong-network/substituted-key/unauthorized-approver/agent-deny).
+  - `cargo test --locked -p nexus-cli --lib --test enrollment --test join_short --test management --test agent --test root_rotate --test scenarios` (all passing; R62/R63 long/short join codes and R121 management UI regression intact).
+- `PASS(netns)`: `sudo python3 tools/enrollment_netns_e2e.py --bin /var/tmp/nexus-target/debug/nexus` (10/10 isolated Linux netns checks: dual `hosted`/`self-hosted` discovery servers, anti-enumeration 404/401, `/pkarr/*`, create/invite, idempotent request, SAS/fingerprint match, approve/auto-join, replay `106`, bidirectional cross-netns `exec`, restart/reconnect, reject + denied access, discovery outage live + restart cached grant, `hosted -> self-hosted` migration with `--pin-sha256` preserving `network_id` & `dev-a` connectivity, revoke fail-closed `105` + full audit log, real 60s wall-clock invite expiry `106`, R62 short-code coexistence on `/pkarr/*`).
+- `PASS(container)`: `python3 tools/enrollment_docker_e2e.py --bin /var/tmp/nexus-target/debug/nexus --image debian:trixie-slim` (`docker compose -f deploy/discovery/docker-compose.yml config -q` + 6/6 isolated Docker bridge container scenarios).
+- `PASS(chromium)`: `CHROMIUM=$(which chromium) npm --prefix apps/nexus-management test` (2/2 headless Chromium UI automation covering R121 + R122/R123 `"入网审批"` tab).
+- `PASS(android-container)`: `tools/build-android.sh x86_64` + `python3 tools/android_enrollment_e2e.py --serial emulator-5554 --relay-host 172.17.0.1 ...` (8/8 checks on Android 14 `redroid` container: newly built `nexus.apk` + VPN core + PoP enrollment `--platform android` + `ManagementActivity` WebView `"入网审批"` tab & unprovisioned official notice + JNI WebMessagePort SAS display + host approval + WebView one-tap auto-join + cross-container direct 1–2ms connectivity & HTTP service probe + revoke fail-closed `105`). Note: in 3 stability runs on `redroid`, 2 passed end-to-end and 1 hit intermittent `phone -> admin` cold-dial `connect_timeout` while `admin -> phone` succeeded at 1ms; recorded honestly for follow-up.
+- `NOT_RUN` / `BLOCKED(real-device)`:
+  - Official production hosted discovery service endpoint (not yet provisioned/deployed).
+  - Physical Android / Windows / macOS hardware devices, real Wi-Fi/cellular roaming, Doze/OEM background endurance, and production CA-signed TLS reverse proxy deployment.
+

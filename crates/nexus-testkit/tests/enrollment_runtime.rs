@@ -165,7 +165,7 @@ fn sim_full_enrollment_lifecycle_outage_expiry_revocation_migration_and_security
             CtlRequest::AgentIssue {
                 label: "ci-bot".into(),
                 grants: vec!["node.info@**".into()],
-                ttl_ms: 3600_000,
+                ttl_ms: 3_600_000,
             },
             None,
         )
@@ -926,8 +926,8 @@ async fn real_iroh_enrollment_hosted_self_hosted_migration_outage_and_security()
                 decided_at: now,
                 decided_by: NodeId(attacker_key.public().0),
                 kind: EnrollmentDecisionKind::Approved {
-                    grant: grant_for_dev.clone(),
-                    roster: signed_roster_a.clone(),
+                    grant: Box::new(grant_for_dev.clone()),
+                    roster: Box::new(signed_roster_a.clone()),
                     addrs: vec![],
                 },
             }

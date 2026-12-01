@@ -134,8 +134,8 @@
 | R119 | 已发布服务的可达性与响应延迟 | 已实现 | [#62](https://github.com/medivhc/nexus-next/issues/62) | [#65](https://github.com/medivhc/nexus-next/pull/65) | Rust 单测与真实套接字测试、Linux netns 的独立 HTTP 首字节延迟均已通过。 |
 | R120 | 单条连接的规则、出口与实际路径追溯 | 已实现 | [#62](https://github.com/medivhc/nexus-next/issues/62)、[#47](https://github.com/medivhc/nexus-next/issues/47) | [#65](https://github.com/medivhc/nexus-next/pull/65) | Rust 仿真与真实 CLI、Linux netns 的目标观测与固定出口故障已通过。Android 验收见 [记录](feature-points/Product-v1-acceptance.md)。 |
 | R121 | 跨平台设备到服务的统一 UI | 已实现 | [#62](https://github.com/medivhc/nexus-next/issues/62) | [#65](https://github.com/medivhc/nexus-next/pull/65) | Windows/Linux 原生窗口、实际 WebAuthn/WASM 浏览器用例已通过。Android 使用同一 React 界面与现有 VpnService，见 [验收记录](feature-points/Product-v1-acceptance.md)。 |
-| R122 | 设备主动申请与管理员审批入网 | 已实现 | — | [#66](https://github.com/medivhc/nexus-next/pull/66) | 复用现有根密钥与名册体系，保留 R62/R63 长短码流程；CLI、管理 UI 适配层、sim/real 集成测试与无头 Chromium UI 自动化覆盖五态、SAS、安全负向与 fail-closed；官方生产发现服务尚未部署。 |
-| R123 | 官方兼容与用户自建发现服务及迁移 | 已实现 | — | [#66](https://github.com/medivhc/nexus-next/pull/66) | 官方兼容 `hosted` 模拟模式与自建 `self-hosted` 服务端共用同一协议与代码库（同端口兼容 `/pkarr/*`）；支持 Docker 部署、发现宕机缓存续连与迁移不改 `network_id`；**官方生产托管发现服务尚未部署，不宣称线上默认可用**。 |
+| R122 | 设备主动申请与管理员审批入网 | 已实现 | — | [#66](https://github.com/medivhc/nexus-next/pull/66) | 特性分支已实现（未合入 `main`）；已获 `PASS(sim)`、`PASS(real)`、`PASS(netns)`、`PASS(container)`、`PASS(chromium)`、`PASS(android-container)`，R62/R63 长短码回归通过；官方生产发现服务与真机 `NOT_RUN`（见 [验收记录](feature-points/device-enrollment-discovery.md)）。 |
+| R123 | 官方兼容与用户自建发现服务及迁移 | 已实现 | — | [#66](https://github.com/medivhc/nexus-next/pull/66) | 特性分支已实现（未合入 `main`）；`hosted` 兼容模式与 `self-hosted` 共用同一服务端与 `/pkarr/*`；已获 `PASS(sim)`、`PASS(real)`、`PASS(netns)`、`PASS(container)`、`PASS(chromium)`、`PASS(android-container)`；**官方生产托管发现服务尚未部署（`NOT_RUN`），不宣称线上默认可用**。 |
 
 ## 需求追踪规则
 

@@ -192,7 +192,7 @@ struct SimDiscoveryProviderState {
 
 thread_local! {
     static SIM_DISCOVERY_REGISTRY: RefCell<std::collections::BTreeMap<String, SimDiscoveryProviderState>> =
-        RefCell::new(std::collections::BTreeMap::new());
+        const { RefCell::new(std::collections::BTreeMap::new()) };
 }
 
 /// 测试辅助：清空当前线程的仿真发现服务状态（每次仿真运行独立，避免并发测试串扰并保证 R26 确定性）。

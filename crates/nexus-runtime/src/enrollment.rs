@@ -498,6 +498,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 }))
             }
             EnrollmentDecisionKind::Approved { grant, roster, addrs } => {
+                let (grant, roster) = (*grant, *roster);
                 let _write = self.roster_write.lock().await;
                 let root_pub = roster.roster.root;
                 save(&self.system, KEY_ROOT_PUB, &root_pub).map_err(internal)?;
@@ -507,10 +508,11 @@ impl<T: Transport, S: System> Node<T, S> {
                     t.root = Some(root_pub);
                     t.roster = Some(roster.clone());
                 }
-                let mut all_addrs = addrs;
+                let mut all_addrs = Vec::with_capacity(addrs.len() + 1);
                 if !outgoing.admin_addr_hint.is_empty() {
                     all_addrs.push((outgoing.admin_node_id, outgoing.admin_addr_hint.clone()));
                 }
+                all_addrs.extend(addrs);
                 let _ = self.learn_hints(&all_addrs);
                 let _ = save(
                     &self.system,
