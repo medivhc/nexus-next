@@ -38,6 +38,16 @@ impl Proto {
     }
 }
 
+/// A transport-owned path sample for management diagnostics. Generation identifiers
+/// are only for local rate computation; they do not enter the remote wire response.
+#[derive(Clone, Debug)]
+pub struct ManagedTransportPath {
+    pub path: nexus_wire::PathInfo,
+    pub generation: Option<(u64, String)>,
+    /// Only the transport may tell us that this path is selected for application data.
+    pub selected: Option<bool>,
+}
+
 pub trait Transport {
     type Conn: Connection;
 
@@ -65,6 +75,12 @@ pub trait Transport {
     fn paths(&self, node: NodeId) -> Vec<nexus_wire::PathInfo> {
         let _ = node;
         Vec::new()
+    }
+    fn managed_paths(&self, node: NodeId) -> Vec<ManagedTransportPath> {
+        self.paths(node)
+            .into_iter()
+            .map(|path| ManagedTransportPath { path, generation: None, selected: None })
+            .collect()
     }
     /// The only advertised addresses use relays whose exact URLs have a recorded failure.
     /// With incomplete observations, return false and let the caller report a generic connection failure.

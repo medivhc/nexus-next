@@ -1,24 +1,32 @@
 //! R124 management reads. Every source is scoped to this target's own observations.
 
 use crate::{Node, System, Transport};
-use nexus_core_proto::Timestamp;
+use nexus_core_proto::{NodeId, Timestamp};
+use nexus_fabric::ManagedTransportPath;
 use nexus_wire::flow::FlowOutcome;
 use nexus_wire::management::{
-    AppSelector, ApplicationObservation, EventCursor, EventLevel, ManagedEvent, ManagedEventPage,
-    ManagedState, NetworkLink, PeerObservation, Platform, PolicyOperation, PolicyOperationStatus,
-    StateView, TrafficObservation,
+    AppSelector, ApplicationObservation, EventCursor, EventLevel, ExitPolicyObservation, ManagedEvent,
+    ManagedEventPage, ManagedState, NetworkLink, PeerObservation, PeerPathObservation, Platform,
+    PolicyOperation, PolicyOperationStatus, StateView, TrafficObservation,
 };
-use nexus_wire::{IfaceInfo, PathInfo};
+use nexus_wire::{CtlResponse, IfaceInfo, PathInfo};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
+use std::time::Duration;
+use tokio::time::Instant;
 
 const MAX_EVENTS: usize = 512;
 const MAX_PAGE: usize = 100;
 const DEFAULT_PAGE: usize = 50;
+const MAX_PEER_PATHS: usize = 16;
+const MAX_TRAFFIC_WINDOWS: usize = 256;
+const MIN_TRAFFIC_INTERVAL: Duration = Duration::from_millis(100);
+const MAX_TRAFFIC_INTERVAL: Duration = Duration::from_secs(30);
 
 pub(crate) struct ManagedObservations {
     events: RefCell<EventLog>,
     previous_network: RefCell<Option<Vec<NetworkLink>>>,
+    traffic_windows: RefCell<TrafficWindows>,
 }
 
 impl ManagedObservations {
@@ -28,6 +36,7 @@ impl ManagedObservations {
         Self {
             events: RefCell::new(EventLog::new(u64::from_le_bytes(boot))),
             previous_network: RefCell::new(None),
+            traffic_windows: RefCell::new(TrafficWindows::default()),
         }
     }
 }
@@ -99,6 +108,112 @@ impl EventLog {
             items,
         }
     }
+}
+
+/// Only local bookkeeping uses connection and path identities. Socket and relay
+/// addresses never enter management responses. Including them in the identity
+/// invalidates a rate window when one QUIC path ID migrates to another address.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct CounterIdentity {
+    connection: u64,
+    path: String,
+    local: String,
+    remote: String,
+}
+
+struct CounterWindow {
+    sampled_at: Instant,
+    counters: BTreeMap<CounterIdentity, (u64, u64)>,
+}
+
+#[derive(Default)]
+struct TrafficWindows(VecDeque<(NodeId, CounterWindow)>);
+
+impl TrafficWindows {
+    fn observe(
+        &mut self,
+        peer: NodeId,
+        started_at: Timestamp,
+        now: Instant,
+        paths: &[ManagedTransportPath],
+    ) -> TrafficObservation {
+        let mut result = TrafficObservation {
+            scope: "current_transport_paths".into(),
+            peer: Some(peer),
+            started_at,
+            sent_bytes: None,
+            received_bytes: None,
+            sample_interval_ms: None,
+            sent_bytes_per_sec: None,
+            received_bytes_per_sec: None,
+        };
+        let previous = self.0.iter().position(|(id, _)| *id == peer).and_then(|i| self.0.remove(i));
+        if paths.is_empty() {
+            return result;
+        }
+        let (sent, received) = paths.iter().fold((0u64, 0u64), |(tx, rx), p| {
+            (tx.saturating_add(p.path.tx_bytes), rx.saturating_add(p.path.rx_bytes))
+        });
+        result.sent_bytes = Some(sent);
+        result.received_bytes = Some(received);
+
+        if paths.len() > MAX_PEER_PATHS {
+            return result;
+        }
+        let counters: Option<BTreeMap<_, _>> = paths.iter().map(|p| {
+            let (connection, path) = p.generation.as_ref()?;
+            Some((
+                CounterIdentity {
+                    connection: *connection,
+                    path: path.clone(),
+                    local: p.path.local.clone(),
+                    remote: p.path.remote.clone(),
+                },
+                (p.path.tx_bytes, p.path.rx_bytes),
+            ))
+        }).collect();
+        let Some(counters) = counters.filter(|items| items.len() == paths.len()) else {
+            return result;
+        };
+
+        let mut window = CounterWindow { sampled_at: now, counters };
+        if let Some((_, previous)) = previous {
+            let elapsed = now.saturating_duration_since(previous.sampled_at);
+            if elapsed <= MAX_TRAFFIC_INTERVAL {
+                if let Some((sent, received)) = counter_delta(&previous.counters, &window.counters) {
+                    if elapsed < MIN_TRAFFIC_INTERVAL {
+                        // Keep the old baseline when callers poll faster than a useful sample.
+                        window = previous;
+                    } else {
+                        let bytes_per_sec = |bytes: u128| {
+                            u64::try_from(bytes * 1_000_000_000 / elapsed.as_nanos()).unwrap_or(u64::MAX)
+                        };
+                        result.sample_interval_ms = Some(elapsed.as_millis() as u64);
+                        result.sent_bytes_per_sec = Some(bytes_per_sec(sent));
+                        result.received_bytes_per_sec = Some(bytes_per_sec(received));
+                    }
+                }
+            }
+        }
+        if self.0.len() == MAX_TRAFFIC_WINDOWS {
+            self.0.pop_front();
+        }
+        self.0.push_back((peer, window));
+        result
+    }
+}
+
+fn counter_delta(
+    old: &BTreeMap<CounterIdentity, (u64, u64)>,
+    new: &BTreeMap<CounterIdentity, (u64, u64)>,
+) -> Option<(u128, u128)> {
+    if old.len() != new.len() {
+        return None;
+    }
+    new.iter().try_fold((0u128, 0u128), |(tx, rx), (key, (sent, received))| {
+        let (previous_sent, previous_received) = old.get(key)?;
+        Some((tx + u128::from(sent.checked_sub(*previous_sent)?), rx + u128::from(received.checked_sub(*previous_received)?)))
+    })
 }
 
 fn bounded_limit(limit: u32) -> usize {
@@ -204,17 +319,26 @@ impl<T: Transport, S: System> Node<T, S> {
                     .filter(|device| device.node_id != self.me())
                     .take(limit)
                     .map(|device| {
-                        let paths = self.transport.paths(device.node_id);
-                        // Path lists alone do not identify the active path when multipath is in use.
-                        let path = match paths.as_slice() {
-                            [only] => Some(only),
-                            _ => None,
-                        };
+                        let samples = self.transport.managed_paths(device.node_id);
+                        let mut selected_paths = samples.iter().filter(|p| p.selected == Some(true));
+                        let selected = selected_paths.next().filter(|_| selected_paths.next().is_none());
                         PeerObservation {
                             node: device.node_id,
                             name: device.name,
-                            path: path.map(|p| p.kind),
-                            transport_rtt_ms: path.and_then(sampled_rtt_ms),
+                            path: selected.map(|p| p.path.kind),
+                            transport_rtt_ms: selected.and_then(|p| sampled_rtt_ms(&p.path)),
+                            paths: samples.iter().take(MAX_PEER_PATHS).map(|sample| {
+                                let path = &sample.path;
+                                PeerPathObservation {
+                                    path: path.kind,
+                                    selected: sample.selected,
+                                    transport_rtt_ms: sampled_rtt_ms(path),
+                                    sent_bytes: path.tx_bytes,
+                                    received_bytes: path.rx_bytes,
+                                    lost_packets: path.lost_packets,
+                                    metered: path.metered,
+                                }
+                            }).collect(),
                         }
                     })
                     .collect();
@@ -228,24 +352,43 @@ impl<T: Transport, S: System> Node<T, S> {
                     .filter(|device| device.node_id != self.me())
                     .take(limit)
                     .map(|device| {
-                        let paths = self.transport.paths(device.node_id);
-                        let bytes = (!paths.is_empty()).then(|| {
-                            paths.iter().fold((0u64, 0u64), |(tx, rx), path| {
-                                (tx.saturating_add(path.tx_bytes), rx.saturating_add(path.rx_bytes))
-                            })
-                        });
-                        TrafficObservation {
-                            // Counters cover currently observed transport paths, which may change
-                            // during this daemon's lifetime when a peer reconnects.
-                            scope: "current_transport_paths".into(),
-                            peer: Some(device.node_id),
-                            started_at: self.started_at,
-                            sent_bytes: bytes.map(|(tx, _)| tx),
-                            received_bytes: bytes.map(|(_, rx)| rx),
-                        }
+                        let paths = self.transport.managed_paths(device.node_id);
+                        self.managed_observations.traffic_windows.borrow_mut().observe(
+                            device.node_id,
+                            self.started_at,
+                            Instant::now(),
+                            &paths,
+                        )
                     })
                     .collect();
                 ManagedState::Traffic { observed_at: now, counters }
+            }
+            StateView::Services => {
+                let services = self.services.borrow().iter().take(limit)
+                    .filter_map(|published| self.publisher_health(&published.name).ok())
+                    .collect();
+                ManagedState::Services { observed_at: now, services }
+            }
+            StateView::Exits => {
+                let tags = match self.ctl_exit_tags() {
+                    CtlResponse::ExitTags(tags) => tags.into_iter().take(limit).collect(),
+                    _ => Vec::new(),
+                };
+                let policies = match self.ctl_exit_policy_list() {
+                    CtlResponse::ExitPolicies(policies) => policies.into_iter().take(limit)
+                        .map(|policy| ExitPolicyObservation {
+                            decision: self.exit_policy_decide(&policy.name).ok().map(Into::into),
+                            name: policy.name,
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                ManagedState::Exits {
+                    observed_at: now,
+                    local_enabled: self.exit_enabled.get(),
+                    tags,
+                    policies,
+                }
             }
         }
     }

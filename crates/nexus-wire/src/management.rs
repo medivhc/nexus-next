@@ -1,6 +1,6 @@
 //! Cross-platform, device-authorized management messages (R124, R125).
 
-use crate::{flow::FlowDecision, ServiceHealth, WireError};
+use crate::{flow::FlowDecision, ExitDecision, ExitTagInfo, ServiceHealth, WireError};
 use nexus_core_proto::crypto::{PublicKey, Purpose, SecretKey, Signature};
 use nexus_core_proto::{NodeId, NodeInfo, PathKind, Timestamp};
 use nexus_net_core::dns_policy::DnsRule;
@@ -173,6 +173,8 @@ pub enum StateView {
     Flows,
     Peers,
     Traffic,
+    Services,
+    Exits,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -203,6 +205,16 @@ pub enum ManagedState {
     Traffic {
         observed_at: Timestamp,
         counters: Vec<TrafficObservation>,
+    },
+    Services {
+        observed_at: Timestamp,
+        services: Vec<ServiceHealth>,
+    },
+    Exits {
+        observed_at: Timestamp,
+        local_enabled: bool,
+        tags: Vec<ExitTagInfo>,
+        policies: Vec<ExitPolicyObservation>,
     },
 }
 
@@ -237,6 +249,24 @@ pub struct PeerObservation {
     pub name: String,
     pub path: Option<PathKind>,
     pub transport_rtt_ms: Option<u64>,
+    pub paths: Vec<PeerPathObservation>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerPathObservation {
+    pub path: PathKind,
+    pub selected: Option<bool>,
+    pub transport_rtt_ms: Option<u64>,
+    pub sent_bytes: u64,
+    pub received_bytes: u64,
+    pub lost_packets: u64,
+    pub metered: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExitPolicyObservation {
+    pub name: String,
+    pub decision: Option<ExitDecision>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -246,6 +276,9 @@ pub struct TrafficObservation {
     pub started_at: Timestamp,
     pub sent_bytes: Option<u64>,
     pub received_bytes: Option<u64>,
+    pub sample_interval_ms: Option<u64>,
+    pub sent_bytes_per_sec: Option<u64>,
+    pub received_bytes_per_sec: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
