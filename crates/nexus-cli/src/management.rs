@@ -2,6 +2,7 @@
 
 use crate::{call, exit_for, path_str, Ctl, UnixCtl};
 use nexus_net_core::route::{audit_rules, Matcher, Outbound, Rule};
+use nexus_wire::enrollment::{EnrollmentCommand, EnrollmentReport};
 use nexus_wire::{CtlRequest, CtlResponse, ServiceInfo};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -23,7 +24,7 @@ pub fn default_data_dir() -> PathBuf {
 }
 
 /// UI code can send these requests, never an arbitrary control protocol message.
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     Devices {},
@@ -37,6 +38,14 @@ pub enum Request {
     RulePreview { rule: RuleDraft },
     RuleApply { rule: RuleDraft, preview: String },
     RuleRollback {},
+    EnrollProvider {},
+    EnrollConfigure { provider: Option<String> },
+    EnrollInvite { provider: Option<String>, ttl_ms: u64 },
+    EnrollRequest { invitation: String, name: Option<String> },
+    EnrollStatus {},
+    EnrollList {},
+    EnrollDecide { id: String, approve: bool },
+    EnrollRevoke { name: String },
 }
 
 #[derive(Debug, Deserialize)]
@@ -126,8 +135,51 @@ pub async fn query<C: Ctl>(ctl: &C, request: Request) -> Result<Value, Error> {
             CtlRequest::RouteAppendIfUnchanged { rule, expected }
         }
         Request::RuleRollback {} => CtlRequest::RouteRollback,
+        Request::EnrollProvider {} => return enroll(ctl, EnrollmentCommand::Provider).await,
+        Request::EnrollConfigure { provider } => return enroll(ctl, EnrollmentCommand::Configure { provider }).await,
+        Request::EnrollInvite { provider, ttl_ms } => return enroll(ctl, EnrollmentCommand::Invite { provider, ttl_ms }).await,
+        Request::EnrollRequest { invitation, name } => {
+            if invitation.is_empty() || invitation.len() > 8192 || invitation.chars().any(char::is_control) {
+                return Err(Error::new("invalid_input", "邀请链接为空、过长或包含无效字符"));
+            }
+            return enroll(ctl, EnrollmentCommand::Request { invitation, name, platform: std::env::consts::OS.into() }).await;
+        }
+        Request::EnrollStatus {} => return enroll(ctl, EnrollmentCommand::Status).await,
+        Request::EnrollList {} => return enroll(ctl, EnrollmentCommand::List).await,
+        Request::EnrollDecide { id, approve } => return enroll(ctl, EnrollmentCommand::Decide { id, approve }).await,
+        Request::EnrollRevoke { name } => return enroll(ctl, EnrollmentCommand::Revoke { name }).await,
     };
     read(ctl, request).await
+}
+
+async fn enroll<C: Ctl>(ctl: &C, command: EnrollmentCommand) -> Result<Value, Error> {
+    let response = call_local(ctl, CtlRequest::Enrollment(command)).await.map_err(|error| {
+        // A relay error can refer to private request metadata. Return only safe,
+        // actionable text and preserve the code for presentation.
+        let message = match error.code {
+            "daemon_unreachable" => "连不上本机 Nexus 常驻程序，请先启动 Nexus",
+            "timeout" | "unreachable" => "发现服务暂时不可用。请稍后刷新或检查所用的服务地址",
+            "denied" => "当前设备没有执行此操作的权限",
+            "invalid_input" => "邀请、设备名称或发现服务地址不符合要求",
+            "invalid_state" => "当前设备状态不支持此操作，或邀请已失效",
+            "not_found" => "这条申请或设备已不存在，请刷新",
+            _ => "设备入网操作未完成，请刷新后再试",
+        };
+        Error::new(error.code, message)
+    })?;
+    match response {
+        CtlResponse::Enrollment(EnrollmentReport::Provider { url, source }) => Ok(json!({ "url": url, "source": source })),
+        CtlResponse::Enrollment(EnrollmentReport::Invitation { invitation, provider, expires_at }) => {
+            Ok(json!({ "invitation": invitation, "provider": provider, "expires_at": expires_at.0 }))
+        }
+        CtlResponse::Enrollment(EnrollmentReport::Status { joined, can_manage, request }) => {
+            Ok(json!({ "joined": joined, "can_manage": can_manage, "request": request }))
+        }
+        CtlResponse::Enrollment(EnrollmentReport::Requests { requests }) => Ok(json!({ "requests": requests })),
+        CtlResponse::Enrollment(EnrollmentReport::Request(request)) => Ok(json!({ "request": request })),
+        CtlResponse::Enrollment(EnrollmentReport::Revoked { name }) => Ok(json!({ "name": name })),
+        _ => Err(Error::new("unsupported_response", "本机常驻程序尚不支持此设备入网操作")),
+    }
 }
 
 async fn call_local<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<CtlResponse, Error> {

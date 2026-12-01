@@ -85,6 +85,35 @@ export interface RulePreview extends RouteRule {
   issues: RuleIssue[];
 }
 
+export interface EnrollmentProvider {
+  url: string | null;
+  source: "official" | "custom" | "unconfigured";
+}
+
+export interface EnrollmentInvitation {
+  invitation: string;
+  provider: string;
+  expires_at: number;
+}
+
+export interface EnrollmentRequest {
+  id: string;
+  name: string;
+  platform: string;
+  fingerprint: string;
+  verification: string;
+  provider: string;
+  created_at: number;
+  expires_at: number;
+  state: "pending" | "approved" | "rejected" | "expired" | "revoked";
+}
+
+export interface EnrollmentStatus {
+  joined: boolean;
+  can_manage: boolean;
+  request: EnrollmentRequest | null;
+}
+
 type Commands = {
   devices: { args: {}; result: { devices: Device[]; readAt: number | null } };
   paths: { args: { device: string }; result: { paths: Path[]; readAt: number | null } };
@@ -100,6 +129,14 @@ type Commands = {
   rule_preview: { args: { rule: RuleDraft }; result: RulePreview };
   rule_apply: { args: { rule: RuleDraft; preview: string }; result: { total: number } };
   rule_rollback: { args: {}; result: { ok: true } };
+  enroll_provider: { args: {}; result: EnrollmentProvider };
+  enroll_configure: { args: { provider: string | null }; result: EnrollmentProvider };
+  enroll_invite: { args: { provider: string | null; ttl_ms: number }; result: EnrollmentInvitation };
+  enroll_request: { args: { invitation: string; name: string | null }; result: { request: EnrollmentRequest } };
+  enroll_status: { args: {}; result: EnrollmentStatus };
+  enroll_list: { args: {}; result: { requests: EnrollmentRequest[] } };
+  enroll_decide: { args: { id: string; approve: boolean }; result: { request: EnrollmentRequest } };
+  enroll_revoke: { args: { name: string }; result: { name: string } };
 };
 
 type Message = { kind: "query" | "open"; request: object; id?: number };
