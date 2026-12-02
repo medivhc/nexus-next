@@ -11,9 +11,12 @@ on:
       - tools/android_proxy_e2e.py
       - tools/android_proxy_fixtures.py
       - tools/android_management_e2e.py
+      - tools/android_remote_management_e2e.py
+      - tools/linux_remote_management_e2e.py
       - android/**
       - crates/nexus-cli/tests/service_health.rs
       - crates/nexus-cli/tests/flow_diagnostics.rs
+      - crates/nexus-cli/tests/remote_node_management.rs
       - apps/nexus-management/**
   workflow_dispatch:
 
@@ -42,12 +45,20 @@ jobs:
           python3 -m unittest discover -s tools -p test_product_v1_acceptance.py
           python3 tools/product_v1_acceptance.py --case sanity --case netns \
             --bin target/release/nexus --report target/product-v1-netns.json
+      - name: Verify remote diagnostics and managed Linux services
+        run: |
+          set -o pipefail
+          sudo python3 -u tools/linux_remote_management_e2e.py \
+            --bin target/release/nexus --relay-bin target/release/examples/local_relay \
+            2>&1 | tee target/remote-management-netns.log
       - name: Save network evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: product-v1-netns
-          path: target/product-v1-netns.json
+          path: |
+            target/product-v1-netns.json
+            target/remote-management-netns.log
 
   aosp:
     name: Product V1 Android AOSP network fixtures

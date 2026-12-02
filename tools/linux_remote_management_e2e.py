@@ -139,6 +139,38 @@ def verify_probe_timings(stack, admin, target):
     print(f"PASS(Linux netns): remote HTTP TTFB fast={observed[0]}ms delayed={observed[1]}ms", flush=True)
 
 
+def verify_traffic_counters(stack, args, work, admin, target):
+    payload = secrets.token_bytes(64 * 1024)
+
+    class ServicePayload(StreamRequestHandler):
+        def handle(self):
+            self.wfile.write(payload)
+
+    server = stack.enter_context(TcpServer((HOST, 0), ServicePayload))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    stack.callback(server.shutdown)
+    target("publish", "counted-transfer", "--port", str(server.server_address[1]))
+
+    def counter():
+        state = admin("manage", "state", TARGET, "--view", "traffic")["state"]["traffic"]
+        measured = [row for row in state["counters"] if row["sent_bytes"] is not None]
+        assert len(measured) == 1 and measured[0]["scope"] == "current_transport_paths", state
+        return measured[0]
+
+    before = counter()
+    received = subprocess.run(
+        [str(args.bin), "--data-dir", str(work / "admin"), "connect", f"{TARGET}/counted-transfer"],
+        input=b"", check=True, capture_output=True, timeout=20,
+    )
+    assert received.stdout == payload, len(received.stdout)
+    time.sleep(0.15)
+    after = counter()
+    assert after["peer"] == before["peer"], (before, after)
+    assert after["sent_bytes"] - before["sent_bytes"] >= len(payload), (before, after)
+    assert after["sample_interval_ms"] and after["sent_bytes_per_sec"] > 0, after
+    print(f"PASS(Linux netns): {len(payload)} application bytes accounted for on the target's peer paths", flush=True)
+
+
 def read_line(process):
     if not select.select([process.stdout], [], [], 10)[0]:
         raise RuntimeError(f"no response from fixture process {process.pid}")
@@ -284,6 +316,7 @@ def run(args, work):
         assert capability["selectors"] == ["linux_service"] and capability["readiness"] == "ready", capability
         assert capability["tcp"] and capability["udp"], capability
         verify_probe_timings(stack, admin, target)
+        verify_traffic_counters(stack, args, work, admin, target)
         apps = admin("manage", "state", TARGET, "--view", "applications")["state"]["applications"]["apps"]
         assert {app["selector"]["linux_service"] for app in apps if app["visible_or_managed"]} == set(SERVICES), apps
 
