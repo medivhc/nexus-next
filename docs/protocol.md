@@ -23,6 +23,12 @@ M7.1 起，同一协议主版本内的任何两个版本互相连得上（R65）
   19.9（R119）：追加发布服务健康查询 `SvcHealth` 和相应的只读结果、连接已建立的回应，复用
   `svc.connect` 授权。旧节点会拒绝无法识别的请求，调用方不降级为访问业务网址。
   向 19.7 及更早的设备发 `WithReason` 得到 `UnsupportedVersion` 时，调用方不带理由改发 `body`。
+  19.11（R126–R135）：加了连通性请求 `Connectivity(ConnectivityRequest)` 和回应 `Connectivity(ConnectivityResponse)`
+  （根签名连接配置的推送与同步、成员中继的探测准入、`TransitDial`、可达性通告、远端连通性诊断、
+  经 LAN Gateway 入网的 `GatewayJoin`/`JoinPending`/`JoinForward`），以及本机控制通道的 `CtlRequest::Connectivity`。
+  签名用新的用途标签 `nexus/v1/connectivity-config`、`transit-capability`、`reachability`。
+  转接在 iroh 上是自定义传输（ALPN `nexus/transit/1`），A–C 之间仍是端到端的 QUIC 连接。
+  旧设备不认识这些请求，回应 `UnsupportedVersion`；连接配置推送失败的设备上线后会向管理设备补拉。
 - 软件版本（`Cargo.toml` 的 `version`，`nexus --version`）和协议版本是两回事：
   不改协议的发布不动 `WIRE_MINOR`。
 

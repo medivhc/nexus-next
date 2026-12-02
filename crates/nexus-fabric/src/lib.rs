@@ -48,6 +48,53 @@ pub struct ManagedTransportPath {
     pub selected: Option<bool>,
 }
 
+/// 一个中继候选在本机的运行时状态（R127）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RelayRuntime {
+    pub url: String,
+    /// 当前 home relay。
+    pub home: bool,
+    pub connected: bool,
+    pub last_error: Option<String>,
+}
+
+/// 一次探测的结果（R128、R130）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EndpointProbe {
+    pub ok: bool,
+    pub steps: Vec<nexus_wire::connectivity::ProbeStep>,
+    pub rtt_ms: Option<u32>,
+}
+
+/// 一个碰头服务在本机的运行时状态（R130）：距上次成功/失败的毫秒数。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RendezvousRuntime {
+    pub url: String,
+    pub ok_ago_ms: Option<u64>,
+    pub error: Option<(u64, String)>,
+}
+
+/// 本机作为转接节点的一条转接（R132）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransitRuntime {
+    pub requester: NodeId,
+    pub target: NodeId,
+    pub age_ms: u64,
+    pub ttl_left_ms: u64,
+    pub bytes: u64,
+}
+
+/// 传输层观察到的连通性事件（R134），由运行时取走、补上时间后记录。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FabricEvent {
+    pub kind: &'static str,
+    pub node: Option<NodeId>,
+    pub path: Option<&'static str>,
+    pub candidate: Option<String>,
+    pub result: &'static str,
+    pub detail: Option<String>,
+}
+
 pub trait Transport {
     type Conn: Connection;
 
@@ -167,6 +214,68 @@ pub trait Transport {
     ) -> impl Future<Output = io::Result<Option<nexus_core_proto::enrollment::SignedEnrollmentDecision>>> {
         let _ = (provider_url, network_id, request_id, auth);
         std::future::ready(Err(io::Error::new(io::ErrorKind::Unsupported, "这个传输没有发现服务客户端")))
+    }
+    /// 中继候选池（R127）：按优先级排列的全部可拨号中继。之后本机在其中选 home relay、故障时自动重选，
+    /// 地址提示里带上全部候选。不使用中继的传输（仿真）忽略。
+    fn set_relays(&self, urls: &[String]) -> impl Future<Output = io::Result<()>> {
+        let _ = urls;
+        std::future::ready(Ok(()))
+    }
+    /// 本机各中继的运行时状态。
+    fn relay_runtime(&self) -> Vec<RelayRuntime> {
+        Vec::new()
+    }
+    /// 探测中继（R128）：TCP/TLS 握手、两个临时端点经它分配和一次真实转发往返。
+    /// `probe_seeds` 是两个临时端点的私钥（成员中继要先准入它们）。
+    fn probe_relay(&self, url: &str, probe_seeds: [[u8; 32]; 2]) -> impl Future<Output = EndpointProbe> {
+        let _ = (url, probe_seeds);
+        std::future::ready(EndpointProbe { ok: false, steps: Vec::new(), rtt_ms: None })
+    }
+    /// 碰头服务候选池（R130）：短加入码发布到全部，查询任意一个返回有效记录即可。
+    fn set_rendezvous(&self, urls: &[String]) -> io::Result<()> {
+        let _ = urls;
+        Ok(())
+    }
+    fn rendezvous_runtime(&self) -> Vec<RendezvousRuntime> {
+        Vec::new()
+    }
+    /// 探测碰头服务（R130）：发布一条临时记录再查回来。
+    fn probe_rendezvous(&self, url: &str, seed: [u8; 32]) -> impl Future<Output = EndpointProbe> {
+        let _ = (url, seed);
+        std::future::ready(EndpointProbe { ok: false, steps: Vec::new(), rtt_ms: None })
+    }
+    /// 名册里的设备（R129、R132）：成员中继只准入它们，转接只在它们之间进行。
+    fn set_members(&self, members: &[NodeId]) {
+        let _ = members;
+    }
+    /// 成员中继临时准入探测端点（R128），`ttl_ms` 后失效。
+    fn admit_probe(&self, keys: &[NodeId], ttl_ms: u64) {
+        let _ = (keys, ttl_ms);
+    }
+    /// 本机转接服务的开关和资源上限（R132）。
+    fn transit_serve(&self, on: bool, limits: nexus_core_proto::connectivity::TransitLimits) {
+        let _ = (on, limits);
+    }
+    /// 授权 `requester` 经本机转接到 `target`，`ttl_ms` 后失效（R132）。超出资源上限时拒绝。
+    fn transit_authorize(&self, requester: NodeId, target: NodeId, ttl_ms: u64) -> io::Result<()> {
+        let _ = (requester, target, ttl_ms);
+        Err(io::Error::new(io::ErrorKind::Unsupported, "这个传输不支持转接"))
+    }
+    fn transit_sessions(&self) -> Vec<TransitRuntime> {
+        Vec::new()
+    }
+    /// 发起方：经 `via` 转接到 `target`（R132）。之后到 `target` 的连接多一条经 `via` 的路径。
+    fn transit_route(&self, target: NodeId, via: NodeId) -> impl Future<Output = io::Result<()>> {
+        let _ = (target, via);
+        std::future::ready(Err(io::Error::new(io::ErrorKind::Unsupported, "这个传输不支持转接")))
+    }
+    /// 当前有活跃连接的设备和它们的实际路径（R133）：(设备, direct/relay/transit, RTT 毫秒)。
+    fn active_peers(&self) -> Vec<(NodeId, &'static str, Option<u32>)> {
+        Vec::new()
+    }
+    /// 取走传输层记下的连通性事件（R134）。
+    fn take_events(&self) -> Vec<FabricEvent> {
+        Vec::new()
     }
 }
 

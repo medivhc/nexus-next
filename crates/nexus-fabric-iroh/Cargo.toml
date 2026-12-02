@@ -15,7 +15,14 @@ tokio = { version = "1", default-features = false, features = ["io-util", "time"
 postcard.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-iroh = { workspace = true, features = ["metrics", "portmapper", "fast-apple-datapath"] }
+iroh = { workspace = true, features = ["metrics", "portmapper", "fast-apple-datapath", "unstable-custom-transports"] }
+# Peer Transit（R132）：iroh 自定义传输用到的地址类型和本地地址观察器。
+iroh-base = "1.4.1"
+n0-watcher = "1"
+noq-udp = { version = "1.4", default-features = false }
+# 成员中继（R129）：daemon --serve-relay 的准入控制。
+iroh-relay.workspace = true
+futures-util.workspace = true
 tokio = { version = "1", default-features = false, features = ["net", "rt"] }
 # 碰头服务（M6.1：短加入码）：pkarr 的签名记录。
 iroh-dns = "1.4.1"

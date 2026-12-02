@@ -28,6 +28,12 @@ pub enum Purpose {
     DiscoveryAuth,
     /// A target-bound publication of an approved management policy (R125).
     ManagedPolicy,
+    /// 根密钥签名的网络连接配置：中继与碰头服务候选池、转接策略（R126）。
+    ConnectivityConfig,
+    /// 转接节点签给发起方的短期转接凭证（R132）。
+    TransitCapability,
+    /// 节点签名的可达性通告（R133）。
+    Reachability,
 }
 
 impl Purpose {
@@ -45,6 +51,9 @@ impl Purpose {
             Purpose::MembershipGrant => b"nexus/v1/membership-grant\0",
             Purpose::DiscoveryAuth => b"nexus/v1/discovery-auth\0",
             Purpose::ManagedPolicy => b"nexus/v1/managed-policy\0",
+            Purpose::ConnectivityConfig => b"nexus/v1/connectivity-config\0",
+            Purpose::TransitCapability => b"nexus/v1/transit-capability\0",
+            Purpose::Reachability => b"nexus/v1/reachability\0",
         }
     }
 }

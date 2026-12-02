@@ -10,6 +10,7 @@ pub use nexus_term_proto::{ClientMsg, Size};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+pub mod connectivity;
 pub mod flow;
 pub mod management;
 mod service_health;
@@ -19,7 +20,7 @@ pub use service_health::{ServiceHealth, ServiceHealthCheck, ServiceHealthError, 
 /// 规则见 docs/protocol.md。
 pub const WIRE_VERSION: u16 = 19;
 /// 次版本：同一主版本内只增加请求、回应和错误码，已有的编码不变（M7.1）。
-pub const WIRE_MINOR: u16 = 10;
+pub const WIRE_MINOR: u16 = 11;
 /// 单帧上限。超过即视为协议错误。
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -182,6 +183,8 @@ pub enum Request {
     /// R119: query a publisher-local sample, or open an explicitly requested probe.
     SvcHealth { name: String, probe: bool },
     Managed(management::ManagedRequest),
+    /// 连通性韧性（19.11，R126–R134）：连接配置、成员中继探测准入、转接、可达性和诊断。
+    Connectivity(connectivity::ConnectivityRequest),
 }
 
 /// 一条记住的裁决（M12.4，R117）。
@@ -460,7 +463,9 @@ impl Request {
             | Request::ApprovalRevokeGrants { .. } => TrafficClass::Interactive,
             Request::ExecWithReason { .. } => TrafficClass::Normal,
             Request::WithReason { body, .. } => body.class(),
-            Request::ApprovalRules | Request::SvcHealth { .. } | Request::Managed(_) => TrafficClass::Interactive,
+            Request::ApprovalRules | Request::SvcHealth { .. } | Request::Managed(_) | Request::Connectivity(_) => {
+                TrafficClass::Interactive
+            }
         }
     }
 }
@@ -757,6 +762,7 @@ pub enum Response {
     /// R119: the publisher opened the TCP connection; HTTP starts at its configured path.
     ServiceHealthStarted(ServiceHealth),
     Managed(management::ManagedResponse),
+    Connectivity(connectivity::ConnectivityResponse),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1017,6 +1023,8 @@ pub enum CtlRequest {
         operation_id: [u8; 16],
         approve: bool,
     },
+    /// 连通性韧性（R126–R134）。
+    Connectivity(connectivity::ConnectivityCtl),
 }
 
 /// 自适应选路里的一个目标（R108）。
@@ -1170,6 +1178,7 @@ pub enum CtlResponse {
     Managed(management::ManagedResponse),
     ManagedGrants(Vec<management::ManagementGrant>),
     ManagedPolicyPending(Option<management::PendingPolicyConfirmation>),
+    Connectivity(connectivity::ConnectivityCtlResponse),
 }
 
 /// 生成的私有网络入网邀请报告（R122、R123）。

@@ -23,6 +23,10 @@ pub use metered::set_system_networks;
 pub mod discovery;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod rendezvous;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod pool;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod transit;
 
 /// 每条路径的心跳间隔。
 const PATH_KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(1);
@@ -38,6 +42,8 @@ pub enum Relay {
     Disabled,
     /// 自己部署的中继。
     Custom(String),
+    /// 多个候选中继（R127）：按优先级排列，iroh 在其中选 home relay、故障时自动重选。
+    Pool(Vec<String>),
 }
 
 #[derive(Clone, Debug)]
@@ -89,8 +95,10 @@ struct CachedRpcConnection {
 pub struct IrohTransport {
     ep: Endpoint,
     me: NodeId,
-    /// 自建中继（启动时指定的，或网络的锚点）：它总在本节点的地址提示里，哪怕还没连上它。
-    relay: RefCell<Option<RelayUrl>>,
+    /// 自建中继（启动时指定的，或网络的锚点）：它们总在本节点的地址提示里，哪怕还没连上。
+    relay: RefCell<Vec<RelayUrl>>,
+    /// 连接配置下发的中继候选（R127）：随配置替换。
+    pool_relays: RefCell<Vec<RelayUrl>>,
     hints: RefCell<HashMap<NodeId, EndpointAddr>>,
     /// 复用到同一节点的连接，避免每次调用都重新握手。对方连过来的连接也放在这里：两台设备之间一条连接，
     /// 两个方向的请求都走它（M7.2：重启后地址变了的设备先连回来，另一边就不用再按新地址去连）。
@@ -106,8 +114,18 @@ pub struct IrohTransport {
     scheduling: bool,
     /// 按流量计费的本机地址（M5.2），最近一次查看接口时定下的。
     metered_ips: RefCell<std::collections::BTreeSet<std::net::IpAddr>>,
+    /// 碰头服务池（R130）：启动时指定的加上连接配置下发的。
     #[cfg(not(target_arch = "wasm32"))]
-    rendezvous: Option<rendezvous::Client>,
+    rendezvous: RefCell<pool::RendezvousPool>,
+    #[cfg(not(target_arch = "wasm32"))]
+    fixed_rendezvous: Vec<String>,
+    #[cfg(not(target_arch = "wasm32"))]
+    transit: transit::Transit,
+    #[cfg(not(target_arch = "wasm32"))]
+    admission: pool::Admission,
+    /// 中继候选的健康状态（R127），后台任务维护。
+    #[cfg(not(target_arch = "wasm32"))]
+    health: std::sync::Arc<std::sync::Mutex<pool::RelayHealth>>,
 }
 
 fn io_err(e: impl std::fmt::Display) -> io::Error {
@@ -132,9 +150,17 @@ impl IrohTransport {
         } else {
             Endpoint::builder(presets::Minimal)
         };
-        builder = builder
-            .secret_key(SecretKey::from_bytes(&seed))
-            .alpns(Proto::ALL.iter().map(|p| p.alpn().to_vec()).collect());
+        #[allow(unused_mut)]
+        let mut alpns: Vec<Vec<u8>> = Proto::ALL.iter().map(|p| p.alpn().to_vec()).collect();
+        #[cfg(not(target_arch = "wasm32"))]
+        alpns.push(transit::TRANSIT_ALPN.to_vec());
+        builder = builder.secret_key(SecretKey::from_bytes(&seed)).alpns(alpns);
+        #[cfg(not(target_arch = "wasm32"))]
+        let transit = transit::Transit::new();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            builder = builder.add_custom_transport(std::sync::Arc::new(transit.clone()));
+        }
         // 多路径（M5.1）：每条路径每秒一次心跳，5 秒没有回应就放弃这条路径。
         // 路径断了不靠它发现（丢的包在别的路径上重传），它让空闲的路径保持打开、让死掉的路径及时关掉。
         let mut quic = QuicTransportConfig::builder()
@@ -147,16 +173,31 @@ impl IrohTransport {
             quic = quic.congestion_controller_factory(std::sync::Arc::new(noq_proto::congestion::Bbr3Config::default()));
         }
         builder = builder.transport_config(quic.build());
-        let mut relay = None;
+        let mut relay = Vec::new();
         builder = match &config.relay {
             Relay::Default => builder.relay_mode(RelayMode::Default),
             Relay::Disabled => builder.relay_mode(RelayMode::Disabled),
             Relay::Custom(url) => {
                 let url: RelayUrl = url.parse().map_err(|e| io_err(format!("中继地址无效：{e}")))?;
-                relay = Some(url.clone());
+                relay.push(url.clone());
                 // 自建中继（锚点）不提供 QUIC 地址探测：不登记它，否则启动时要等探测超时（3 秒）
                 // 才选定它为本端的中继，这期间别人经它连不上本端。
                 builder.relay_mode(RelayMode::Custom(iroh::RelayMap::from(iroh::RelayConfig::new(url, None))))
+            }
+            Relay::Pool(urls) => {
+                let mut configs = Vec::new();
+                for url in urls {
+                    let url: RelayUrl = url.parse().map_err(|e| io_err(format!("中继地址无效：{e}")))?;
+                    if !relay.contains(&url) {
+                        relay.push(url.clone());
+                        configs.push(iroh::RelayConfig::new(url, None));
+                    }
+                }
+                if configs.is_empty() {
+                    builder.relay_mode(RelayMode::Disabled)
+                } else {
+                    builder.relay_mode(RelayMode::Custom(iroh::RelayMap::from_iter(configs)))
+                }
             }
         };
         // 浏览器里本来就只有中继。
@@ -177,11 +218,30 @@ impl IrohTransport {
         let me = NodeId(*ep.id().as_bytes());
         let (own_tx, own_rx) = tokio::sync::mpsc::unbounded_channel();
         #[cfg(not(target_arch = "wasm32"))]
-        let rendezvous = config.rendezvous.as_deref().map(|url| rendezvous::Client::new(url, &ep)).transpose()?;
+        let fixed_rendezvous: Vec<String> = config.rendezvous.iter().cloned().collect();
+        #[cfg(not(target_arch = "wasm32"))]
+        let rendezvous = {
+            let mut p = pool::RendezvousPool::default();
+            for url in &fixed_rendezvous {
+                p.slots.push(pool::RendezvousSlot { url: url.clone(), client: rendezvous::Client::new(url, &ep)?, ok_at: None, error: None });
+            }
+            RefCell::new(p)
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        transit.set_me(me);
+        #[cfg(not(target_arch = "wasm32"))]
+        let health = {
+            let h = std::sync::Arc::new(std::sync::Mutex::new(pool::RelayHealth { configured: relay.clone(), ..Default::default() }));
+            if tokio::runtime::Handle::try_current().is_ok() {
+                tokio::spawn(pool::monitor_relays(ep.clone(), h.clone()));
+            }
+            h
+        };
         Ok(Self {
             ep,
             me,
             relay: RefCell::new(relay),
+            pool_relays: RefCell::default(),
             hints: RefCell::default(),
             conns: RefCell::default(),
             next_connection_generation: Cell::new(0),
@@ -193,14 +253,87 @@ impl IrohTransport {
             metered_ips: RefCell::default(),
             #[cfg(not(target_arch = "wasm32"))]
             rendezvous,
+            #[cfg(not(target_arch = "wasm32"))]
+            fixed_rendezvous,
+            #[cfg(not(target_arch = "wasm32"))]
+            transit,
+            #[cfg(not(target_arch = "wasm32"))]
+            admission: pool::Admission::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            health,
         })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn sync_health(&self) {
+        let all: Vec<RelayUrl> = self.relay.borrow().iter().chain(self.pool_relays.borrow().iter()).cloned().collect();
+        self.health.lock().unwrap_or_else(|e| e.into_inner()).configured = all;
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn sync_health(&self) {}
+
+    /// 缓存的连接正经由一个已判定失败、移出候选的中继：丢掉它，重新拨号时走其余候选。
+    #[cfg(not(target_arch = "wasm32"))]
+    fn cached_path_dead(&self, conn: &IrohConnection) -> bool {
+        let paths = conn.paths();
+        let Some(selected) = paths.iter().find(|p| p.is_selected()) else { return false };
+        let iroh::TransportAddr::Relay(url) = selected.remote_addr() else { return false };
+        self.health.lock().unwrap_or_else(|e| e.into_inner()).is_quarantined(url)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn cached_path_dead(&self, _conn: &IrohConnection) -> bool {
+        false
+    }
+
+    /// 成员中继的准入名单（R129）：`daemon --serve-relay` 用它启动中继。
+    #[cfg(not(target_arch = "wasm32"))]
+    /// 启动参数里的额外碰头服务（`daemon --rendezvous` 给出多个时，R130）。
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn add_fixed_rendezvous(&mut self, url: &str) -> io::Result<()> {
+        if self.fixed_rendezvous.iter().any(|u| u == url) {
+            return Ok(());
+        }
+        self.fixed_rendezvous.push(url.to_string());
+        let client = rendezvous::Client::new(url, &self.ep)?;
+        self.rendezvous.borrow_mut().slots.push(pool::RendezvousSlot { url: url.to_string(), client, ok_at: None, error: None });
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn admission(&self) -> pool::Admission {
+        self.admission.clone()
+    }
+
+    /// 到 `node` 的转接连接（R132）：没有时用已知的地址提示建立。
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn ensure_transit_link(&self, node: NodeId) -> io::Result<()> {
+        if self.transit.has_link(node) {
+            return Ok(());
+        }
+        let id = iroh::EndpointId::from_bytes(&node.0).map_err(io_err)?;
+        let mut addr = self.hints.borrow().get(&node).cloned().unwrap_or_else(|| EndpointAddr::new(id));
+        // 转接连接本身不能再经转接（最多一个中间节点）。
+        addr.addrs.retain(|a| !matches!(a, iroh::TransportAddr::Custom(_)));
+        let conn = self.ep.connect(addr, transit::TRANSIT_ALPN).await.map_err(io_err)?;
+        let t = self.transit.clone();
+        tokio::spawn(t.run_link(conn, node, true));
+        for _ in 0..50 {
+            if self.transit.has_link(node) {
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        Err(io_err("转接连接没有建立"))
     }
 
     /// 本端点当前的完整地址。直连地址在没有外部服务时也包含绑定的本地套接字。
     fn current_addr(&self) -> EndpointAddr {
         let mut addr = self.ep.addr();
-        if let Some(url) = self.relay.borrow().clone() {
-            addr = addr.with_relay_url(url);
+        // 全部候选中继都放进地址提示：本端的 home relay 故障切换后，对端照样能在新的 home relay 上找到本端。
+        for url in self.relay.borrow().iter().chain(self.pool_relays.borrow().iter()) {
+            addr = addr.with_relay_url(url.clone());
         }
         #[cfg(not(target_arch = "wasm32"))]
         for sock in self.ep.bound_sockets() {
@@ -240,8 +373,11 @@ impl Transport for IrohTransport {
         if proto == Proto::Rpc {
             let cached = self.conns.borrow().get(&to).cloned();
             if let Some(cached) = cached {
-                if cached.conn.close_reason().is_none() {
+                if cached.conn.close_reason().is_none() && !self.cached_path_dead(&cached.conn) {
                     return Ok(IrohConn { conn: cached.conn, remote: to, scheduling: self.scheduling });
+                }
+                if cached.conn.close_reason().is_none() {
+                    cached.conn.close(0u32.into(), b"relay failed over");
                 }
                 self.conns.borrow_mut().remove(&to);
             }
@@ -282,6 +418,16 @@ impl Transport for IrohTransport {
                     }
                     // 单个连接握手失败不影响继续接受其他连接。
                     let Ok(conn) = incoming.await else { continue };
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if conn.alpn() == transit::TRANSIT_ALPN {
+                        let remote = NodeId(*conn.remote_id().as_bytes());
+                        if self.transit.is_member(remote) {
+                            tokio::spawn(self.transit.clone().run_link(conn, remote, false));
+                        } else {
+                            conn.close(1u32.into(), b"not a member");
+                        }
+                        continue;
+                    }
                     let Some(proto) = Proto::from_alpn(conn.alpn()) else { continue };
                     let remote = NodeId(*conn.remote_id().as_bytes());
                     if proto == Proto::Rpc {
@@ -395,18 +541,12 @@ impl Transport for IrohTransport {
 
     #[cfg(not(target_arch = "wasm32"))]
     async fn rendezvous_put(&self, seed: [u8; 32], data: Vec<u8>) -> io::Result<()> {
-        match &self.rendezvous {
-            Some(c) => c.put(seed, data).await,
-            None => Err(io::Error::new(io::ErrorKind::Unsupported, "启动时关闭了地址发现，也没有用 --rendezvous 指定")),
-        }
+        pool::pool_put(&self.rendezvous, seed, data).await
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     async fn rendezvous_get(&self, seed: [u8; 32]) -> io::Result<Option<Vec<u8>>> {
-        match &self.rendezvous {
-            Some(c) => c.get(seed).await,
-            None => Err(io::Error::new(io::ErrorKind::Unsupported, "启动时关闭了地址发现，也没有用 --rendezvous 指定")),
-        }
+        pool::pool_get(&self.rendezvous, seed).await
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -470,13 +610,188 @@ impl Transport for IrohTransport {
 
     async fn use_relay(&self, url: &str) -> io::Result<()> {
         let url: RelayUrl = url.parse().map_err(|e| io_err(format!("中继地址无效：{e}")))?;
-        if self.relay.borrow().as_ref() == Some(&url) {
+        if self.relay.borrow().contains(&url) {
             return Ok(());
         }
         // 锚点只提供中继，不提供 QUIC 地址发现。
         self.ep.insert_relay(url.clone(), std::sync::Arc::new(iroh::RelayConfig::new(url.clone(), None))).await;
-        *self.relay.borrow_mut() = Some(url);
+        self.relay.borrow_mut().push(url);
+        self.sync_health();
         Ok(())
+    }
+
+    async fn set_relays(&self, urls: &[String]) -> io::Result<()> {
+        let mut parsed = Vec::new();
+        for u in urls {
+            let url: RelayUrl = u.parse().map_err(|e| io_err(format!("中继地址无效：{e}")))?;
+            if !parsed.contains(&url) {
+                parsed.push(url);
+            }
+        }
+        let old = self.pool_relays.borrow().clone();
+        let fixed = self.relay.borrow().clone();
+        for url in &parsed {
+            if !old.contains(url) && !fixed.contains(url) {
+                self.ep.insert_relay(url.clone(), std::sync::Arc::new(iroh::RelayConfig::new(url.clone(), None))).await;
+            }
+        }
+        for url in &old {
+            if !parsed.contains(url) && !fixed.contains(url) {
+                self.ep.remove_relay(url).await;
+            }
+        }
+        *self.pool_relays.borrow_mut() = parsed;
+        self.sync_health();
+        Ok(())
+    }
+
+    fn relay_runtime(&self) -> Vec<nexus_fabric::RelayRuntime> {
+        let statuses = self.ep.home_relay_status().get();
+        let mut out: Vec<nexus_fabric::RelayRuntime> = Vec::new();
+        let configured: Vec<RelayUrl> = self.relay.borrow().iter().chain(self.pool_relays.borrow().iter()).cloned().collect();
+        for url in configured {
+            if out.iter().any(|r| r.url == url.to_string()) {
+                continue;
+            }
+            let status = statuses.iter().find(|s| s.url() == &url);
+            #[cfg(not(target_arch = "wasm32"))]
+            let quarantined = self.health.lock().unwrap_or_else(|e| e.into_inner()).is_quarantined(&url);
+            #[cfg(target_arch = "wasm32")]
+            let quarantined = false;
+            out.push(nexus_fabric::RelayRuntime {
+                url: url.to_string(),
+                home: status.is_some(),
+                connected: status.is_some_and(|s| s.is_connected()),
+                last_error: if quarantined {
+                    Some("持续失败，已暂时移出候选，正在退避探测".to_string())
+                } else {
+                    status.and_then(|s| s.last_error().map(|e| format!("{e:#}")))
+                },
+            });
+        }
+        for s in statuses.iter() {
+            if !out.iter().any(|r| r.url == s.url().to_string()) {
+                out.push(nexus_fabric::RelayRuntime {
+                    url: s.url().to_string(),
+                    home: true,
+                    connected: s.is_connected(),
+                    last_error: s.last_error().map(|e| format!("{e:#}")),
+                });
+            }
+        }
+        out
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn probe_relay(&self, url: &str, probe_seeds: [[u8; 32]; 2]) -> nexus_fabric::EndpointProbe {
+        pool::probe_relay(url, probe_seeds, &load_extra_ca_roots()).await
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn set_rendezvous(&self, urls: &[String]) -> io::Result<()> {
+        let mut wanted: Vec<String> = self.fixed_rendezvous.clone();
+        for u in urls {
+            if !wanted.contains(u) {
+                wanted.push(u.clone());
+            }
+        }
+        let mut pool = self.rendezvous.borrow_mut();
+        pool.slots.retain(|s| wanted.contains(&s.url));
+        for url in wanted {
+            if !pool.slots.iter().any(|s| s.url == url) {
+                pool.slots.push(pool::RendezvousSlot { client: rendezvous::Client::new(&url, &self.ep)?, url, ok_at: None, error: None });
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn rendezvous_runtime(&self) -> Vec<nexus_fabric::RendezvousRuntime> {
+        self.rendezvous.borrow().slots.iter().map(|s| s.runtime()).collect()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn probe_rendezvous(&self, url: &str, seed: [u8; 32]) -> nexus_fabric::EndpointProbe {
+        pool::probe_rendezvous(url, &self.ep, seed).await
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn set_members(&self, members: &[NodeId]) {
+        self.admission.set_members(members);
+        self.transit.set_members(members);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn admit_probe(&self, keys: &[NodeId], ttl_ms: u64) {
+        self.admission.admit_probe(keys, std::time::Duration::from_millis(ttl_ms));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn transit_serve(&self, on: bool, limits: nexus_core_proto::connectivity::TransitLimits) {
+        self.transit.serve(on, limits);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn transit_authorize(&self, requester: NodeId, target: NodeId, ttl_ms: u64) -> io::Result<()> {
+        self.transit.authorize(requester, target, std::time::Duration::from_millis(ttl_ms))?;
+        // 转接节点到目标也要有一条转接连接：在后台建立。
+        if !self.transit.has_link(target) {
+            let id = iroh::EndpointId::from_bytes(&target.0).map_err(io_err)?;
+            let mut addr = self.hints.borrow().get(&target).cloned().unwrap_or_else(|| EndpointAddr::new(id));
+            addr.addrs.retain(|a| !matches!(a, iroh::TransportAddr::Custom(_)));
+            let ep = self.ep.clone();
+            let t = self.transit.clone();
+            tokio::spawn(async move {
+                if let Ok(conn) = ep.connect(addr, transit::TRANSIT_ALPN).await {
+                    t.run_link(conn, target, true).await;
+                }
+            });
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn transit_sessions(&self) -> Vec<nexus_fabric::TransitRuntime> {
+        self.transit.sessions()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn transit_route(&self, target: NodeId, via: NodeId) -> io::Result<()> {
+        if via == target || via == self.me {
+            return Err(io_err("转接节点无效"));
+        }
+        self.ensure_transit_link(via).await?;
+        let id = iroh::EndpointId::from_bytes(&target.0).map_err(io_err)?;
+        let custom = iroh::TransportAddr::Custom(transit::transit_addr(via, target));
+        let mut hints = self.hints.borrow_mut();
+        let addr = hints.entry(target).or_insert_with(|| EndpointAddr::new(id));
+        addr.addrs.insert(custom);
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn take_events(&self) -> Vec<nexus_fabric::FabricEvent> {
+        let mut events = std::mem::take(&mut self.health.lock().unwrap_or_else(|e| e.into_inner()).events);
+        events.extend(self.transit.take_events());
+        events
+    }
+
+    fn active_peers(&self) -> Vec<(NodeId, &'static str, Option<u32>)> {
+        let conns: Vec<(NodeId, IrohConnection)> =
+            self.conns.borrow().iter().filter(|(_, c)| c.conn.close_reason().is_none()).map(|(n, c)| (*n, c.conn.clone())).collect();
+        conns
+            .into_iter()
+            .filter_map(|(node, conn)| {
+                let paths = conn.paths();
+                let selected = paths.iter().find(|p| p.is_selected())?;
+                let kind = match selected.remote_addr() {
+                    iroh::TransportAddr::Relay(_) => "relay",
+                    iroh::TransportAddr::Custom(_) => "transit",
+                    _ => "direct",
+                };
+                Some((node, kind, Some(selected.stats().rtt.as_millis().min(u32::MAX as u128) as u32)))
+            })
+            .collect()
     }
 }
 

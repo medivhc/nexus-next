@@ -3088,6 +3088,7 @@ dependencies = [
  "nexus-drive-core",
  "nexus-fabric",
  "nexus-fabric-iroh",
+ "nexus-fabric-sim",
  "nexus-net-core",
  "nexus-runtime",
  "nexus-sys-real",
@@ -3151,18 +3152,22 @@ dependencies = [
 name = "nexus-fabric-iroh"
 version = "0.3.0"
 dependencies = [
+ "futures-util",
  "getrandom 0.3.4",
  "http-body-util",
  "hyper",
  "hyper-util",
  "iroh",
+ "iroh-base",
  "iroh-dns",
  "iroh-relay",
+ "n0-watcher",
  "nexus-core-proto",
  "nexus-fabric",
  "nexus-wire",
  "nix 0.31.3",
  "noq-proto",
+ "noq-udp",
  "postcard",
  "rcgen",
  "rustls",
@@ -3179,6 +3184,7 @@ version = "0.3.0"
 dependencies = [
  "nexus-core-proto",
  "nexus-fabric",
+ "nexus-wire",
  "tokio",
  "turmoil",
 ]

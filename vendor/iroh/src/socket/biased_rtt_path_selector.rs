@@ -22,6 +22,9 @@ const IPV6_RTT_ADVANTAGE: Duration = Duration::from_millis(3);
 /// happens when its biased RTT is at least this much better than the current path's.
 const RTT_SWITCHING_MIN: Duration = Duration::from_millis(5);
 
+/// NEXUS: 转接路径相对中继的 RTT 劣势。
+const NEXUS_TRANSIT_RTT_PENALTY: Duration = Duration::from_millis(50);
+
 /// Whether a transport is a primary path or a backup.
 ///
 /// Primary paths are used preferentially.  Backup paths are only used when no primary
@@ -69,7 +72,6 @@ impl TransportBias {
     }
 
     /// Adds an RTT disadvantage to this transport, making it less preferred.
-    #[cfg(all(test, feature = "unstable-custom-transports"))]
     pub(crate) fn with_rtt_disadvantage(mut self, disadvantage: Duration) -> Self {
         self.rtt_bias += disadvantage.as_nanos() as i128;
         self
@@ -100,6 +102,12 @@ impl Default for BiasedRttPathSelector {
             TransportBias::primary().with_rtt_advantage(IPV6_RTT_ADVANTAGE),
         );
         map.insert(AddrKind::Relay, TransportBias::backup());
+        // NEXUS: Peer Transit（经另一台设备转接，R132）是最后一级兜底：和中继同为 backup，
+        // 再加 50ms 劣势，中继可用时优先中继，直连恢复后立刻回到直连。
+        map.insert(
+            AddrKind::Custom(crate::NEXUS_TRANSIT_TRANSPORT_ID),
+            TransportBias::backup().with_rtt_advantage(Duration::ZERO).with_rtt_disadvantage(NEXUS_TRANSIT_RTT_PENALTY),
+        );
         Self {
             biases: Arc::new(map),
         }

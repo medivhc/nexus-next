@@ -1,0 +1,47 @@
+# 连通性韧性：中继网格、Peer Transit 与诊断（R126–R135）
+
+设计见 [design-relay-mesh.md](../design-relay-mesh.md)。需求定义见 [FEATURES.md](../../FEATURES.md) 的 R126–R135。协议次版本 19.11。
+
+## 组成
+
+| 阶段 | 内容 | 需求 | 代码 |
+| --- | --- | --- | --- |
+| P1 | 根签名的连接配置；中继候选池、home relay 健康检查与切换；中继探测 | R126–R128 | `nexus-core-proto/src/connectivity.rs`、`nexus-fabric-iroh/src/pool.rs`、`nexus-runtime/src/connectivity.rs` |
+| P2 | 成员中继（`daemon --serve-relay`）准入；碰头服务池 | R129、R130 | `pool.rs` 的 `Admission`、`MemberRelay`、`RendezvousPool` |
+| P3 | 局域网候选只在所在网段拨号 | R131 | `nexus-runtime/src/connectivity.rs` 的 `relay_dialable` |
+| P4 | LAN Gateway、局域网广播、`join --via` | R135 | `nexus-cli/src/gateway_beacon.rs`、runtime 的 `gateway_accept`/`gateway_forward` |
+| P5 | Peer Transit（`TransitDial`、端到端、授权、上限、审计）；可达性通告 | R132、R133 | `nexus-fabric-iroh/src/transit.rs`、vendored iroh 的路径选择（transit 为备用层，+50ms） |
+| P6/P7 | `nexus doctor --node`、`--events` 结构化事件 | R134 | runtime 的 `local_diagnostics`、`observe_connectivity` |
+
+## 关键行为
+
+- **iroh 不会自己换 home relay。** Nexus 的健康检查每 1.5 秒对每个中继做一次 `/ping`，连续 2 次失败或断开超过 1.5 秒就把它移出 RelayMap，iroh 随即选下一个；故障中继按指数退避（最长 30 秒）探测，恢复后放回。经故障中继的缓存连接在下次使用时丢弃重连。home relay 变化后 runtime 重新通告名册和地址。
+- **成员中继准入**：名册成员加上管理设备为探测临时登记的端点（60 秒），每台设备最多 8 条连接。
+- **Peer Transit**：A 和 B、B 和 C 之间各有一条 `nexus/transit/1` 连接；A 的 QUIC 数据包装进 FORWARD 帧交给 B，B 只把 FORWARD 改成 DELIVER 转给 C，不会再次转发，所以路径最多一个中间节点。A–C 的 TLS 握手在两端完成。B 承担转接需要本机打开且管理策略授权；B 签发的短期凭证（最长 15 分钟）限定请求方、目标和上限。
+- **经网关入网**：新设备把自己的长加入码和短码密文交给网关（加入协议上的 `GatewayJoin`），网关代发短码、用 `JoinPending` 告诉管理设备；管理设备批准时用 `JoinForward` 请网关转交邀请。网关验证邀请由本网络根签名且包含新设备和网关自己，新设备只接受包含该网关的名册。
+
+## 验收
+
+标签：`PASS(sim)` 仿真；`PASS(real)` 本机真实后端（`--local-only` 的多个常驻程序）；`PASS(real-iroh-loopback)` 真实 iroh、本机回环上的真实中继服务；`NOT_RUN` 尚未在对应环境执行。
+
+| 用例 | 需求 | 测试 | 结果 |
+| --- | --- | --- | --- |
+| 管理设备增删中继候选，成员拿到同一份根签名配置；探测失败不入池；成员不能修改；http 需 `--insecure`；LAN 候选需网段且不在网段时不可拨号 | R126–R128、R131 | `crates/nexus-cli/tests/relay_mesh.rs::relay_pool_is_managed_by_the_admin_and_synced_to_members` | `PASS(sim)`；真实后端需要可达的中继，`NOT_RUN` |
+| 连接配置签名、篡改、版本回退 | R126 | `nexus-core-proto` 单元测试 | `PASS(unit)` |
+| home relay 进程退出后 10 秒内恢复 | R127 | `crates/nexus-fabric-iroh/tests/connectivity.rs::relay_pool_fails_over_when_the_home_relay_exits` | `PASS(real-iroh-loopback)`，约 3.2 秒 |
+| home relay 黑洞（TCP 不断、数据不通）后 10 秒内恢复 | R127 | `...::relay_pool_fails_over_when_the_home_relay_is_blackholed` | `PASS(real-iroh-loopback)`，约 6.4 秒 |
+| 中继探测分步报告 TCP、中继握手、真实转发 | R128 | `...::relay_probe_reports_each_step` | `PASS(real-iroh-loopback)` |
+| 成员中继只准入名册成员和探测端点 | R129 | `...::member_relay_only_admits_roster_members_and_probe_keys` | `PASS(real-iroh-loopback)` |
+| 碰头服务候选增删与同步、离线服务探测失败 | R130 | `relay_mesh.rs::rendezvous_pool_is_managed_by_the_admin` | `PASS(sim)` |
+| A 经 B 转接到 C，端到端 echo，路径为 transit，B 计字节、上限生效 | R132 | `connectivity.rs::peer_transit_carries_an_end_to_end_connection_through_one_member` | `PASS(real-iroh-loopback)` |
+| 转接需要本机打开和管理授权；撤销；agent 拒绝 | R132 | `relay_mesh.rs::transit_service_needs_local_opt_in_and_admin_policy` | `PASS(sim)`、`PASS(real)` |
+| 完整可达性矩阵只对管理设备；远端诊断需诊断权限；归因有证据 | R133、R134 | `relay_mesh.rs::reachability_matrix_and_remote_diagnostics_need_admin` | `PASS(sim)`、`PASS(real)` |
+| 新设备与管理设备断网、只连得上网关时经网关入网；网关未开被拒；已入网设备不能再入网 | R135 | `relay_mesh.rs::new_device_joins_through_a_lan_gateway_with_admin_approval` | `PASS(sim)`（断网隔离）、`PASS(real)`（流程） |
+| 局域网广播的票据解析 | R135 | `nexus-cli/src/gateway_beacon.rs` 单元测试 | `PASS(unit)` |
+| 公网多地域中继切换、真实 NAT 下的转接、多主机局域网广播 | R127、R132、R135 | — | `NOT_RUN`（需要第二台物理设备或多台 VPS） |
+
+## 已知限制
+
+- 局域网广播只是方便：票据里的节点标识由 QUIC 握手验证，但局域网里的恶意广播者可以冒充网关拿到加入码；在不可信的局域网里请用 `nexus gateway` 输出的票据明确指定网关。
+- 自动选择转接节点依赖可达性通告；通告不可用时用 `nexus transit connect <目标> --via <设备>` 明确指定。
+- 转接的带宽上限按一秒的窗口计量，突发可能短暂超出。

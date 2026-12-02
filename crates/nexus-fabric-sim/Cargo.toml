@@ -7,5 +7,6 @@ license.workspace = true
 [dependencies]
 nexus-core-proto.workspace = true
 nexus-fabric.workspace = true
+nexus-wire.workspace = true
 tokio.workspace = true
 turmoil.workspace = true

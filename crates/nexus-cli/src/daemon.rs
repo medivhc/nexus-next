@@ -18,15 +18,20 @@ use crate::ctl_endpoint::{self, BoxedCtlStream, CtlKind};
 #[cfg(target_os = "linux")]
 pub use crate::linux_management::ServiceBinding as ManagedServiceBinding;
 
-/// 命令行参数对应的传输设置。
-pub fn transport_config(local_only: bool, relay: &str, no_discovery: bool) -> Config {
+/// 命令行参数对应的传输设置。`relay` 可以给多个：多于一个时是中继候选池（R127），iroh 选 home relay，
+/// Nexus 在它故障时切换。
+pub fn transport_config(local_only: bool, relay: &[String], no_discovery: bool) -> Config {
     if local_only {
         return Config::local_only();
     }
     let relay = match relay {
-        "default" => Relay::Default,
-        "disabled" => Relay::Disabled,
-        url => Relay::Custom(url.to_string()),
+        [] => Relay::Default,
+        [one] => match one.as_str() {
+            "default" => Relay::Default,
+            "disabled" => Relay::Disabled,
+            url => Relay::Custom(url.to_string()),
+        },
+        many => Relay::Pool(many.iter().filter(|u| *u != "default" && *u != "disabled").cloned().collect()),
     };
     let rendezvous = (!no_discovery).then(|| nexus_fabric_iroh::rendezvous::DEFAULT_URL.to_string());
     Config { relay, discovery: !no_discovery, bind: None, direct: true, scheduling: true, rendezvous }
@@ -64,6 +69,19 @@ pub struct Options {
     pub managed_services: Vec<ManagedServiceBinding>,
     /// 出口可以连本机网卡上的地址（只用于测试）。
     pub exit_to_own_addresses: bool,
+    /// 连通性韧性（R127–R135）：额外的碰头服务、成员中继、LAN Gateway。
+    pub mesh: MeshOptions,
+}
+
+/// `daemon` 的连通性韧性参数（R127–R135）。
+#[derive(Clone, Debug, Default)]
+pub struct MeshOptions {
+    /// `--rendezvous` 给出的第二个及以后的碰头服务（第一个在 [`Config::rendezvous`]）。
+    pub extra_rendezvous: Vec<String>,
+    /// `--serve-relay`：在这个地址上提供只准入名册成员的中继（R129）。
+    pub serve_relay: Option<std::net::SocketAddr>,
+    /// `--gateway`：打开 LAN Gateway，在局域网里广播网关票据（R135）。
+    pub gateway: bool,
 }
 
 /// 运行常驻程序，直到节点停止或 `stop` 完成。
@@ -86,7 +104,7 @@ async fn run_inner(
     platform: Option<ManagedPlatform>,
 ) -> io::Result<()> {
     let Options {
-        data_dir, agent_socket, name, config, proxy, tun, exit_to_own_addresses,
+        data_dir, agent_socket, name, config, proxy, tun, exit_to_own_addresses, mesh,
         #[cfg(target_os = "linux")]
         managed_services,
     } = opts;
@@ -109,8 +127,25 @@ async fn run_inner(
         .unwrap_or_else(|| "node".to_string());
     let name: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(64).collect();
     let name = if name.is_empty() { "node".to_string() } else { name };
-    let transport = IrohTransport::bind(key.to_seed(), config).await?;
+    let mut transport = IrohTransport::bind(key.to_seed(), config).await?;
+    for url in &mesh.extra_rendezvous {
+        transport.add_fixed_rendezvous(url)?;
+    }
+    // 成员中继（R129）：只准入名册里的设备和管理设备临时登记的探测端点。
+    let _member_relay = match mesh.serve_relay {
+        None => None,
+        Some(bind) => {
+            let relay = nexus_fabric_iroh::pool::MemberRelay::spawn(bind, transport.admission()).await?;
+            if let Some(addr) = relay.addr() {
+                eprintln!("nexus daemon: 成员中继在 http://{addr}（只准入名册成员；用 nexus relay add --served-by 加入候选池）");
+            }
+            Some(relay)
+        }
+    };
     let node = Node::new(transport, system, &name)?;
+    if mesh.gateway {
+        node.enable_gateway();
+    }
     if exit_to_own_addresses {
         node.allow_exit_to_own_addresses();
     }
@@ -204,6 +239,7 @@ async fn run_inner(
     let (tx, mut rx) = mpsc::channel::<CtlCall>(64);
     let (reexec_tx, mut reexec_rx) = mpsc::channel::<PathBuf>(1);
     let agent_tx = tx.clone();
+    let ask_tx = tx.clone();
     // 刚升级过（M7.3）：确认新版本连得上网络，连不上就换回。
     tokio::spawn(confirm_upgrade(data_dir.to_path_buf(), tx.clone(), reexec_tx.clone()));
     let owner_dir = data_dir.to_path_buf();
@@ -234,6 +270,33 @@ async fn run_inner(
             }
         }
     });
+
+    // LAN Gateway 的局域网广播（R135）：只在网关打开时广播（daemon --gateway 或 nexus gateway on）。
+    {
+        let beacon_tx = ask_tx.clone();
+        let beacon_name = name.clone();
+        tokio::spawn(async move {
+            let mut sock = None;
+            loop {
+                tokio::time::sleep(crate::gateway_beacon::EVERY_BEACON).await;
+                let req = CtlRequest::Connectivity(nexus_wire::connectivity::ConnectivityCtl::GatewayTicket);
+                let Some(CtlResponse::Connectivity(nexus_wire::connectivity::ConnectivityCtlResponse::GatewayTicket {
+                    ticket,
+                    enabled: true,
+                    ..
+                })) = ask(&beacon_tx, req).await
+                else {
+                    continue;
+                };
+                if sock.is_none() {
+                    sock = crate::gateway_beacon::sender().await.ok();
+                }
+                if let Some(s) = &sock {
+                    crate::gateway_beacon::announce(s, &beacon_name, &ticket).await;
+                }
+            }
+        });
+    }
 
     let mut pending_reexec = None;
     let result = tokio::select! {

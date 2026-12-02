@@ -17,6 +17,12 @@
 
 R124 的目标能力、网络、应用、连接、日志、流量与延迟均可通过授权 RPC 查询。R125 支持目标预检、版本化策略、离线补发、回执、回滚，以及 Linux 受管服务和 Android 包级分流。Linux netns 与 Android redroid 已通过实际 TCP/UDP 验收。Android 实体机器的网络切换与 OEM 后台条件仍待验。 [PR #71](https://github.com/medivhc/nexus-next/pull/71) · [验收记录](feature-points/remote-node-management.md)
 
+## 连通性韧性（R126–R135）
+
+[设计](design-relay-mesh.md) 的 P1–P7 一起实现：签名连接配置、中继池与故障切换、中继探测、成员中继、碰头服务池、
+LAN Gateway 与 `join --via`、Peer Transit、可达性通告和 `nexus doctor --node`。功能点与验收见
+[feature-points/relay-mesh.md](feature-points/relay-mesh.md)。公网多地域中继、真实 NAT 下的转接和多主机局域网广播尚未实测。
+
 ## 现状
 
 阶段 0–5 完成（R01–R61），阶段 6 完成两项易用性改进：短加入码（R62、R63）、恢复管理设备（R64）。
