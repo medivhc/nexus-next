@@ -375,12 +375,26 @@ impl<T: Transport, S: System> Node<T, S> {
         peer: &nexus_core_proto::roster::Device,
         request: ManagedRequest,
     ) -> Result<ManagedResponse, WireError> {
-        match tokio::time::timeout(
-            REQUEST_TIMEOUT,
-            self.request(peer, Request::Managed(request), None),
+        let retry = matches!(
+            &request,
+            ManagedRequest::GetCapabilities
+                | ManagedRequest::GetState { .. }
+                | ManagedRequest::GetEvents { .. }
+                | ManagedRequest::GetPolicy { .. }
+                | ManagedRequest::GetPolicyOperation { .. }
         )
-        .await
-        {
+        .then(|| request.clone());
+        let exchange = async {
+            let result = self.request(peer, Request::Managed(request), None).await;
+            // A peer can replace a transport connection while a stream opens.
+            // Reads can reconnect once within the original request deadline.
+            if let Some(retry) = retry.filter(|_| result.is_err()) {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                return self.request(peer, Request::Managed(retry), None).await;
+            }
+            result
+        };
+        match tokio::time::timeout(REQUEST_TIMEOUT, exchange).await {
             Ok(Ok((Response::Managed(response), _))) => Ok(response),
             Ok(Ok((Response::Error(error), _))) => Err(error),
             Ok(Ok(_)) => Err(err(ErrorCode::UnsupportedVersion, "目标不支持设备管理协议")),
