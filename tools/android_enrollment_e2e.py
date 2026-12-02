@@ -8,7 +8,7 @@
   - 在 Android 真实 WebView（`ManagementActivity`）打开“入网审批”标签页，确认展示“官方生产默认服务尚未部署”，
     点击“检查本机审批状态”经 WebMessagePort + JNI 读出本机待审批的 SAS 校验串与公钥指纹；
   - 宿主机管理员拉取队列核对 SAS/指纹后批准；
-  - 在 Android WebView 再次点击“检查本机审批状态”自动校验授权并加入网络；
+  - 在 Android WebView 观察申请自动校验授权并加入网络；
   - 验证 Android 与宿主机 admin 跨容器连通并完成真实 HTTP 服务探测；
   - 宿主机管理员撤销 Android 设备，验证 Android 立即 fail-closed（返回 105 / denied）。
 
@@ -355,16 +355,14 @@ def run(args, work):
         assert approved["record"]["status"] == "approved" and approved["delivered"] is True, approved
         print("通过  5. 宿主机管理员核对 Android SAS/指纹并批准入网")
 
-        # 5. 在 Android WebView 再次点击“检查本机审批状态”，触发 WebView 侧自动校验授权并加入网络
-        device.wait_tap("批准后再次点击 WebView“检查本机审批状态”", lambda v: v == "检查本机审批状态", timeout=45)
-
+        # 5. 保持页面打开，观察守护进程自动入网和 WebView 状态更新。
         def shows_joined_ui():
             vals = device.ui_values()
             joined = "\n".join(vals)
             return "已批准" in joined and "已加入" in joined
 
         wait_for("Android WebView 自动完成入网并显示“已批准/已加入”", shows_joined_ui, timeout=60, interval=1.0)
-        print("通过  6. Android WebView 一键轮询自动校验授权并加入网络")
+        print("通过  6. Android 无需再次操作即可完成授权校验和入网")
 
         # 6. 验证 Android 与宿主机 admin 实际连通并成功探测已发布服务
         last_diag = {}

@@ -103,7 +103,7 @@ pub enum DiscoveryCmd {
     Migrate {
         /// 新的发现服务基地址（http:// 或 https://）
         url: String,
-        /// 可选：固定 TLS CA 证书 SHA-256 指纹（64 位十六进制）
+        /// 可选：固定服务端 TLS 证书 SHA-256 指纹（64 位十六进制）
         #[arg(long = "pin-sha256", value_name = "SHA256")]
         pin_sha256: Option<String>,
         #[arg(long)]
@@ -311,7 +311,7 @@ pub fn decision_output(r: &EnrollmentDecisionReport, json_mode: bool) -> String 
         if r.delivered {
             s.push_str("已投递裁决至发现服务。\n");
         } else if let Some(err) = &r.delivery_error {
-            s.push_str(&format!("投递提示：{err}\n"));
+            s.push_str(&format!("投递提示：{err}。常驻程序会在申请有效期内重试。\n"));
         }
         s
     }

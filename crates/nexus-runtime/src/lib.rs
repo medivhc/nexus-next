@@ -722,6 +722,9 @@ pub struct Node<T, S: System> {
     exit_policy: RefCell<exit_policy::ExitPolicyState>,
     /// 设备审批入网与发现服务状态（R122、R123）。
     enrollment: RefCell<enrollment::EnrollmentState>,
+    enrollment_request_lock: tokio::sync::Mutex<()>,
+    discovery_config_lock: tokio::sync::Mutex<()>,
+    enrollment_delivery_lock: tokio::sync::Mutex<()>,
     /// 自适应选路的测量和当前选择（R108，只在内存里）。
     paths: RefCell<adaptive::PathMonitor>,
 }
@@ -771,6 +774,9 @@ impl<T: Transport, S: System> Node<T, S> {
             approvals,
             exit_policy,
             enrollment,
+            enrollment_request_lock: tokio::sync::Mutex::new(()),
+            discovery_config_lock: tokio::sync::Mutex::new(()),
+            enrollment_delivery_lock: tokio::sync::Mutex::new(()),
             paths: RefCell::new(adaptive::PathMonitor::default()),
             routes: RefCell::new(routes),
             dns_rules: RefCell::new(dns_rules),
@@ -945,6 +951,8 @@ impl<T: Transport, S: System> Node<T, S> {
         let mut tasks: FuturesUnordered<Task<'_>> = FuturesUnordered::new();
         tasks.push(Box::pin(self.follow_anchor()));
         tasks.push(Box::pin(self.follow_managed_publications()));
+        tasks.push(Box::pin(self.follow_enrollment()));
+        tasks.push(Box::pin(self.retry_enrollment_deliveries()));
         // 启动时把名册和本机现在的地址推给其他设备：重启后地址变了，它们才连得回来（M7.2）。
         tasks.push(Box::pin(async {
             if self.roster().is_some() {

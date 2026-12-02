@@ -416,7 +416,7 @@ impl Transport for IrohTransport {
         record: &nexus_core_proto::enrollment::SignedNetworkRendezvousRecord,
         auth: &nexus_core_proto::enrollment::SignedDiscoveryAuth,
     ) -> io::Result<()> {
-        discovery::publish_record(provider_url, record, auth).await
+        discovery::publish_record(provider_url, Some(self.ep.tls_config()), record, auth).await
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -425,7 +425,7 @@ impl Transport for IrohTransport {
         provider_url: &str,
         network_id: nexus_core_proto::PublicKey,
     ) -> io::Result<Option<nexus_core_proto::enrollment::SignedNetworkRendezvousRecord>> {
-        discovery::resolve_record(provider_url, network_id).await
+        discovery::resolve_record(provider_url, Some(self.ep.tls_config()), network_id).await
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -434,7 +434,7 @@ impl Transport for IrohTransport {
         provider_url: &str,
         request: &nexus_core_proto::enrollment::SignedEnrollmentRequest,
     ) -> io::Result<bool> {
-        discovery::submit_request(provider_url, request).await
+        discovery::submit_request(provider_url, Some(self.ep.tls_config()), request).await
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -444,7 +444,7 @@ impl Transport for IrohTransport {
         network_id: nexus_core_proto::PublicKey,
         auth: &nexus_core_proto::enrollment::SignedDiscoveryAuth,
     ) -> io::Result<Vec<nexus_core_proto::enrollment::SignedEnrollmentRequest>> {
-        discovery::poll_requests(provider_url, network_id, auth).await
+        discovery::poll_requests(provider_url, Some(self.ep.tls_config()), network_id, auth).await
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -454,7 +454,7 @@ impl Transport for IrohTransport {
         decision: &nexus_core_proto::enrollment::SignedEnrollmentDecision,
         auth: &nexus_core_proto::enrollment::SignedDiscoveryAuth,
     ) -> io::Result<()> {
-        discovery::deliver_decision(provider_url, decision, auth).await
+        discovery::deliver_decision(provider_url, Some(self.ep.tls_config()), decision, auth).await
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -465,7 +465,7 @@ impl Transport for IrohTransport {
         request_id: nexus_core_proto::enrollment::RequestId,
         auth: &nexus_core_proto::enrollment::SignedDiscoveryAuth,
     ) -> io::Result<Option<nexus_core_proto::enrollment::SignedEnrollmentDecision>> {
-        discovery::poll_decision(provider_url, network_id, request_id, auth).await
+        discovery::poll_decision(provider_url, Some(self.ep.tls_config()), network_id, request_id, auth).await
     }
 
     async fn use_relay(&self, url: &str) -> io::Result<()> {

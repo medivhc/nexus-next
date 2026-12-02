@@ -1862,6 +1862,10 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         CtlResponse::EnrollmentRequest(r) => enrollment::request_output(&r, json),
         CtlResponse::EnrollmentList(r) => enrollment::list_output(&r, json),
         CtlResponse::EnrollmentDecision(r) => enrollment::decision_output(&r, json),
+        CtlResponse::DiscoveryConfig(r) if r.publish_error.is_some() => {
+            sink.out(enrollment::discovery_output(&r, json).as_bytes());
+            return EXIT_UNREACHABLE;
+        }
         CtlResponse::DiscoveryConfig(r) => enrollment::discovery_output(&r, json),
         CtlResponse::Managed(_) | CtlResponse::ManagedGrants(_) | CtlResponse::ManagedPolicyPending(_) => {
             return fail(sink, EXIT_INTERNAL, "internal", "本机管理请求得到了不相符的回应");

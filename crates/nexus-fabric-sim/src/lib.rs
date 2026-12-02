@@ -202,14 +202,14 @@ pub fn sim_discovery_reset() {
 
 /// 测试辅助：模拟某个发现服务提供方不可用或恢复。
 pub fn sim_discovery_set_offline(provider_url: &str, offline: bool) {
-    let key = nexus_core_proto::enrollment::normalize_discovery_url(provider_url);
+    let key = sim_provider_key(provider_url);
     SIM_DISCOVERY_REGISTRY.with(|reg| {
         reg.borrow_mut().entry(key).or_default().offline = offline;
     });
 }
 
 fn sim_provider_key(url: &str) -> String {
-    nexus_core_proto::enrollment::normalize_discovery_url(url)
+    nexus_core_proto::enrollment::discovery_url_with_pin(url, None)
 }
 
 fn sim_discovery_publish(
@@ -337,17 +337,18 @@ fn sim_discovery_poll_decision(
     let key = sim_provider_key(provider_url);
     SIM_DISCOVERY_REGISTRY.with(|reg| {
         let reg = reg.borrow();
-        let Some(state) = reg.get(&key) else { return Ok(None) };
+        let unknown_request = || io::Error::new(io::ErrorKind::NotFound, "发现服务尚未收到入网申请");
+        let state = reg.get(&key).ok_or_else(unknown_request)?;
         if state.offline {
             return Err(io::Error::new(io::ErrorKind::ConnectionRefused, "发现服务不可用（仿真故障注入）"));
         }
-        let Some(bucket) = state.networks.get(&network_id.0) else { return Ok(None) };
+        let bucket = state.networks.get(&network_id.0).ok_or_else(unknown_request)?;
         let expected_dev = bucket
             .requests
             .get(&request_id)
             .map(|r| r.request.device_id.public_key())
             .or_else(|| bucket.decisions.get(&request_id).map(|d| d.decision.device_id.public_key()));
-        let Some(dev_pk) = expected_dev else { return Ok(None) };
+        let dev_pk = expected_dev.ok_or_else(unknown_request)?;
         let path = format!("/v1/networks/{}/requests/{}/decision", NodeId(network_id.0), request_id);
         auth.verify(&dev_pk, &network_id, "GET", &path, auth.payload.timestamp)
             .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()))?;

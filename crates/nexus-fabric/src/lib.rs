@@ -156,6 +156,8 @@ pub trait Transport {
         std::future::ready(Err(io::Error::new(io::ErrorKind::Unsupported, "这个传输没有发现服务客户端")))
     }
     /// 发现服务（R122/R123）：申请设备轮询自己的入网裁决。
+    /// 已登记但未裁决返回 `Ok(None)`，服务丢失申请时返回 `io::ErrorKind::NotFound`，
+    /// 申请设备可以重投同一份签名请求。
     fn discovery_poll_decision(
         &self,
         provider_url: &str,

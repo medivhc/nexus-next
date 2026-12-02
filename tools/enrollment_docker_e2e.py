@@ -2,7 +2,7 @@
 """设备审批入网与自建发现服务的 Docker 容器隔离端到端验收（R122、R123）。
 
 在独立 Docker 网桥网络中启动完全隔离的容器：
-  - disc-1 / disc-2：运行 `nexus discovery serve --listen 0.0.0.0:8080 --mode self-hosted`
+  - disc-1 / disc-2：分别运行官方兼容 hosted 与自建 self-hosted 发现服务
   - admin          ：网络创建与管理员容器
   - joiner         ：待审批入网设备容器
 
@@ -47,17 +47,6 @@ def wait(what, pred, within=45.0, interval=0.4):
         if time.monotonic() > end:
             raise SystemExit(f"超时未就绪：{what}（最后错误：{last_err}）")
         time.sleep(interval)
-
-
-def container_ip(name, network):
-    out = sh(
-        "docker", "inspect", "-f",
-        f"{{{{(index .NetworkSettings.Networks \"{network}\").IPAddress}}}}",
-        name,
-    ).stdout.strip()
-    if not out:
-        raise RuntimeError(f"容器 {name} 尚未分配 IP")
-    return out
 
 
 def d_nexus_raw(container, *args, timeout=45):
@@ -131,7 +120,7 @@ def main():
             )
             stack.callback(sh, "docker", "rm", "-f", name, check=False)
 
-        start_container(disc1, "/usr/local/bin/nexus", "discovery", "serve", "--listen", "0.0.0.0:8080", "--mode", "self-hosted")
+        start_container(disc1, "/usr/local/bin/nexus", "discovery", "serve", "--listen", "0.0.0.0:8080", "--mode", "hosted")
         start_container(disc2, "/usr/local/bin/nexus", "discovery", "serve", "--listen", "0.0.0.0:8080", "--mode", "self-hosted")
         start_container(
             admin, "/usr/local/bin/nexus", "--data-dir", "/var/lib/nexus",
@@ -142,8 +131,8 @@ def main():
             "daemon", "--name", "joiner", "--relay", "disabled", "--no-discovery", "--rendezvous", "disabled",
         )
 
-        disc1_url = f"http://{container_ip(disc1, network)}:8080"
-        disc2_url = f"http://{container_ip(disc2, network)}:8080"
+        disc1_url = f"http://{disc1}:8080"
+        disc2_url = f"http://{disc2}:8080"
 
         for cname in (admin, joiner):
             wait(
@@ -152,22 +141,22 @@ def main():
                 within=30,
             )
 
-        # 用宿主机直接探活两个容器的发现服务端口（容器桥接地址对宿主直达）
-        import urllib.error
-        import urllib.request
+        # Probe from a client container, so the Docker daemon may run in another network namespace.
+        def http_status(host, path):
+            response = sh(
+                "docker", "exec", admin, "bash", "-ec",
+                'exec 3<>"/dev/tcp/$1/8080"; '
+                'printf "GET %s HTTP/1.1\\r\\nHost: %s\\r\\nConnection: close\\r\\n\\r\\n" "$2" "$1" >&3; '
+                'read -r protocol status reason <&3; printf "%s" "$status"',
+                "http-status", host, path, timeout=8,
+            )
+            return int(response.stdout)
 
-        def http_get(url):
-            try:
-                with urllib.request.urlopen(url, timeout=5) as r:
-                    return r.status, r.read().decode("utf-8", "replace")
-            except urllib.error.HTTPError as e:
-                return e.code, e.read().decode("utf-8", "replace")
-
-        wait("disc-1 /v1/health", lambda: http_get(f"{disc1_url}/v1/health")[0] == 200, within=20)
-        wait("disc-2 /v1/health", lambda: http_get(f"{disc2_url}/v1/health")[0] == 200, within=20)
-        assert http_get(f"{disc1_url}/v1/networks")[0] == 404
-        assert http_get(f"{disc1_url}/v1/networks/{'0' * 64}/requests")[0] == 401
-        print("通过  1. 双隔离发现容器（self-hosted）健康检查与防枚举通过")
+        wait("disc-1 /v1/health", lambda: http_status(disc1, "/v1/health") == 200, within=20)
+        wait("disc-2 /v1/health", lambda: http_status(disc2, "/v1/health") == 200, within=20)
+        assert http_status(disc1, "/v1/networks") == 404
+        assert http_status(disc1, f"/v1/networks/{'0' * 64}/requests") == 401
+        print("通过  1. 官方兼容与自建发现容器均通过健康检查及防枚举验证")
 
         # 建网 + 生成邀请 + 幂等申请 + 审批入网 + 防重放 + 双向 exec
         d_nexus(admin, "init", "--name", "admin")
@@ -187,7 +176,12 @@ def main():
         replay = d_nexus_raw(admin, "enroll", "approve", req_id)
         assert replay.returncode == 106, (replay.returncode, replay.stdout, replay.stderr)
 
-        st = d_nexus(joiner, "enroll", "status", "--wait", "--timeout", "20")
+        wait(
+            "joiner 无需查询审批状态即可自动入网",
+            lambda: d_nexus_raw(joiner, "status", "admin", timeout=10).returncode == 0,
+            within=25,
+        )
+        st = d_nexus(joiner, "enroll", "status")
         assert st["joined"] is True and st["record"]["status"] == "approved", st
         assert d_exec_peer(joiner, "admin", "echo", "docker-j2a").stdout.strip() == "docker-j2a"
         assert d_exec_peer(admin, "joiner", "echo", "docker-a2j").stdout.strip() == "docker-a2j"

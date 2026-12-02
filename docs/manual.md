@@ -458,7 +458,7 @@ nexus enroll invite --discovery https://discovery.example.com --ttl 86400
 
 # 3. 新设备提交 PoP 入网申请并等待审批（核对输出的 8 位 SAS 与公钥指纹）
 nexus enroll request <邀请码> --name home --platform linux
-nexus enroll status --wait --timeout 60
+nexus enroll status --wait --timeout 60  # 可选，查看自动入网进度
 
 # 4. 管理设备拉取待审批队列、核对 SAS/指纹后批准、拒绝或撤销
 nexus enroll list

@@ -48,7 +48,7 @@
 ### R123 官方兼容与用户自建发现服务及迁移
 - 状态：已实现（设计 [PR #66](https://github.com/medivhc/nexus-next/pull/66)，实现合入 [PR #67](https://github.com/medivhc/nexus-next/pull/67)；官方生产托管发现服务尚未部署，仅完成官方兼容 `hosted` 模拟模式与自建 `self-hosted` 服务端及部署验证）
 - 发现服务仅承担入网信令与网络碰头记录中转，属于不可信组件（无法签发成员授权或修改名册，不承载用户数据面流量，不公开枚举私有网络）；官方兼容托管模式与用户自建模式共用同一协议与代码库（`nexus discovery serve --mode hosted|self-hosted` 与 Docker 部署），同端口继续兼容 `/pkarr/*`（R62 短加入码）。
-- 支持选择默认或自定义发现服务地址与可选固定 CA 指纹（`--pin-sha256`）；执行 `nexus discovery migrate` 只更新发现端点并发布新版签名碰头记录，不改变 `network_id` 也不作废现有成员授权，并如实报告可达/未可达节点。
+- 支持选择默认或自定义发现服务地址与可选固定服务端 TLS 证书指纹（`--pin-sha256`）；执行 `nexus discovery migrate` 在新版签名碰头记录发布成功后切换端点，保留 `network_id` 和现有成员授权，并报告成员名册的通知情况。
 - 发现服务不可用时，已获批且授权未过期的设备可凭缓存授权继续连接与重连；过期或已撤销设备严格 fail-closed。
 
 ### R124 跨平台节点能力与远程诊断

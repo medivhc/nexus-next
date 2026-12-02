@@ -7,11 +7,17 @@
 //! - 同端口同时兼容 `/pkarr/*`（R62 短加入码）。
 
 use crate::rendezvous;
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::Bytes;
+use hyper::header::{CONNECTION, CONTENT_TYPE, HOST};
+use hyper::Request;
+use hyper_util::rt::TokioIo;
 use nexus_core_proto::enrollment::{
-    EnrollmentError, RequestId, SignedDiscoveryAuth, SignedEnrollmentDecision,
-    SignedEnrollmentRequest, SignedNetworkRendezvousRecord,
+    split_discovery_pin, valid_discovery_url, EnrollmentError, RequestId, SignedDiscoveryAuth, SignedEnrollmentDecision,
+    SignedEnrollmentRequest, SignedNetworkRendezvousRecord, DEFAULT_REQUEST_TTL_MS,
 };
 use nexus_core_proto::{NodeId, PublicKey, Timestamp};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io;
 use std::net::IpAddr;
@@ -19,6 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use url::{Position, Url};
 
 /// 单条 HTTP 请求体最大字节数（256 KiB）。
 pub const MAX_BODY_BYTES: usize = 256 * 1024;
@@ -62,6 +69,19 @@ struct NetworkBucket {
     record: Option<SignedNetworkRendezvousRecord>,
     requests: HashMap<RequestId, SignedEnrollmentRequest>,
     decisions: HashMap<RequestId, SignedEnrollmentDecision>,
+}
+
+impl NetworkBucket {
+    fn expire(&mut self, now: Timestamp) {
+        self.decisions.retain(|id, decision| {
+            let expires = self.requests.get(id).map_or_else(
+                || decision.decision.decided_at.0.saturating_add(DEFAULT_REQUEST_TTL_MS),
+                |request| request.request.expires_at.0,
+            );
+            now.0 < expires
+        });
+        self.requests.retain(|_, request| now.0 < request.request.expires_at.0);
+    }
 }
 
 struct StoreInner {
@@ -249,7 +269,7 @@ impl DiscoveryStore {
         }
 
         let bucket = inner.networks.entry(network_id).or_default();
-        bucket.requests.retain(|id, r| bucket.decisions.contains_key(id) || now.0 < r.request.expires_at.0);
+        bucket.expire(now);
 
         let req_id = req.request.request_id;
         if let Some(existing) = bucket.requests.get(&req_id) {
@@ -278,11 +298,11 @@ impl DiscoveryStore {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let list: Vec<SignedEnrollmentRequest> = match inner.networks.get_mut(&network_id) {
             Some(bucket) => {
-                bucket.requests.retain(|id, r| bucket.decisions.contains_key(id) || now.0 < r.request.expires_at.0);
+                bucket.expire(now);
                 bucket
                     .requests
                     .iter()
-                    .filter(|(id, r)| !bucket.decisions.contains_key(id) && now.0 < r.request.expires_at.0)
+                    .filter(|(id, _)| !bucket.decisions.contains_key(id))
                     .map(|(_, r)| r.clone())
                     .collect()
             }
@@ -321,10 +341,23 @@ impl DiscoveryStore {
         }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let bucket = inner.networks.entry(network_id).or_default();
+        bucket.expire(now);
+        if let Some(existing) = bucket.decisions.get(&req_id) {
+            return if existing == &decision {
+                (200, "application/octet-stream", Vec::new())
+            } else {
+                (409, "text/plain", b"request already decided".to_vec())
+            };
+        }
         if let Some(req) = bucket.requests.get(&req_id) {
             if req.request.device_id != decision.decision.device_id {
                 return (409, "text/plain", b"device key mismatch".to_vec());
             }
+        } else if now.0 >= decision.decision.decided_at.0.saturating_add(DEFAULT_REQUEST_TTL_MS) {
+            return (410, "text/plain", b"decision expired".to_vec());
+        }
+        if bucket.decisions.len() >= MAX_REQUESTS_PER_NETWORK {
+            return (429, "text/plain", b"queue full".to_vec());
         }
         bucket.decisions.insert(req_id, decision);
         (200, "application/octet-stream", Vec::new())
@@ -338,10 +371,11 @@ impl DiscoveryStore {
         auth_header: Option<&str>,
         now: Timestamp,
     ) -> (u16, &'static str, Vec<u8>) {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(bucket) = inner.networks.get(&network_id) else {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(bucket) = inner.networks.get_mut(&network_id) else {
             return (404, "text/plain", b"not found".to_vec());
         };
+        bucket.expire(now);
         let expected_device = bucket
             .requests
             .get(&req_id)
@@ -449,99 +483,83 @@ pub async fn serve(listener: TcpListener, store: DiscoveryStore) -> io::Result<(
     }
 }
 
-fn parse_http_url(url: &str) -> io::Result<(String, String)> {
-    let trimmed = url.trim().trim_end_matches('/');
-    let rest = if let Some(r) = trimmed.strip_prefix("http://") {
-        r
-    } else if trimmed.starts_with("https://") {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "当前内建 HTTP 客户端仅直连 http://（HTTPS 请在测试或自建环境经本地 TLS 代理转发）",
-        ));
-    } else {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "发现服务地址必须以 http:// 或 https:// 开头"));
-    };
-    let (host_port, prefix) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, ""),
-    };
-    let addr = if host_port.contains(':') {
-        host_port.to_string()
-    } else {
-        format!("{host_port}:80")
-    };
-    Ok((addr, prefix.to_string()))
-}
-
 async fn http_exchange_once(
     provider_url: &str,
+    tls: Option<&rustls::ClientConfig>,
     method: &str,
     path: &str,
     auth: Option<&SignedDiscoveryAuth>,
     body: &[u8],
 ) -> io::Result<(u16, Vec<u8>)> {
-    let (host_port, prefix) = parse_http_url(provider_url)?;
-    let full_path = format!("{prefix}{path}");
-    let mut stream = tokio::time::timeout(CLIENT_TIMEOUT, TcpStream::connect(&host_port))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("连接发现服务超时：{provider_url}")))?
-        .map_err(|e| io::Error::new(e.kind(), format!("连不上发现服务 {provider_url}：{e}")))?;
-
-    let mut req = format!(
-        "{method} {full_path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n",
-        body.len()
-    );
-    if let Some(a) = auth {
-        req.push_str("X-Nexus-Auth: ");
-        req.push_str(&a.to_header_value());
-        req.push_str("\r\n");
+    let invalid_url = || io::Error::new(io::ErrorKind::InvalidInput, "发现服务地址无效");
+    if !valid_discovery_url(provider_url) {
+        return Err(invalid_url());
     }
-    req.push_str("\r\n");
+    let (base, pin) = split_discovery_pin(provider_url.trim());
+    let url = Url::parse(base).map_err(|_| invalid_url())?;
+    let host = match url.host().ok_or_else(invalid_url)? {
+        url::Host::Ipv6(ip) => ip.to_string(),
+        host => host.to_string(),
+    };
+    let port = url.port_or_known_default().ok_or_else(invalid_url)?;
+    let target = format!("{}{path}", url.path().trim_end_matches('/'));
+    let mut request = Request::builder()
+        .method(method)
+        .uri(target)
+        .header(HOST, &url[Position::BeforeHost..Position::AfterPort])
+        .header(CONTENT_TYPE, "application/octet-stream")
+        .header(CONNECTION, "close");
+    if let Some(auth) = auth {
+        request = request.header("x-nexus-auth", auth.to_header_value());
+    }
+    let request = request.body(Full::new(Bytes::copy_from_slice(body))).map_err(io::Error::other)?;
 
     tokio::time::timeout(CLIENT_TIMEOUT, async {
-        stream.write_all(req.as_bytes()).await?;
-        if !body.is_empty() {
-            stream.write_all(body).await?;
+        let stream = TcpStream::connect((host.as_str(), port)).await?;
+        if url.scheme() == "http" {
+            return exchange_request(stream, request).await;
         }
-        stream.flush().await
+        let mut tls = tls.cloned().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "缺少发现服务 TLS 配置")
+        })?;
+        tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+        // Each connection must expose the actual peer certificate before any HTTP data is sent.
+        tls.resumption = rustls::client::Resumption::disabled();
+        tls.enable_early_data = false;
+        let server_name = rustls_pki_types::ServerName::try_from(host).map_err(|_| invalid_url())?;
+        let stream = tokio_rustls::TlsConnector::from(Arc::new(tls)).connect(server_name, stream).await?;
+        if let Some(pin) = pin {
+            let cert = stream.get_ref().1.peer_certificates().and_then(|chain| chain.first());
+            if !cert.is_some_and(|cert| format!("{:x}", Sha256::digest(cert.as_ref())).eq_ignore_ascii_case(pin)) {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "发现服务 TLS 证书指纹不匹配"));
+            }
+        }
+        exchange_request(stream, request).await
     })
     .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "发送发现服务请求超时"))??;
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "发现服务请求超时"))?
+}
 
-    let mut raw = Vec::new();
-    let mut buf = [0u8; 4096];
-    tokio::time::timeout(CLIENT_TIMEOUT, async {
-        loop {
-            let n = stream.read(&mut buf).await?;
-            if n == 0 {
-                break;
-            }
-            if raw.len() + n > MAX_BODY_BYTES + 16 * 1024 {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "发现服务响应体过大"));
-            }
-            raw.extend_from_slice(&buf[..n]);
-        }
-        Ok::<(), io::Error>(())
-    })
-    .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "读取发现服务响应超时"))??;
-
-    let end = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "发现服务返回无效 HTTP 响应"))?;
-    let head = String::from_utf8_lossy(&raw[..end]);
-    let status: u16 = head
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "发现服务返回无效状态码"))?;
-    Ok((status, raw[end + 4..].to_vec()))
+async fn exchange_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    stream: S,
+    request: Request<Full<Bytes>>,
+) -> io::Result<(u16, Vec<u8>)> {
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(io::Error::other)?;
+    tokio::spawn(connection);
+    let response = sender.send_request(request).await.map_err(io::Error::other)?;
+    let status = response.status().as_u16();
+    let body = Limited::new(response.into_body(), MAX_BODY_BYTES + 16 * 1024)
+        .collect()
+        .await
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    Ok((status, body.to_bytes().to_vec()))
 }
 
 async fn http_exchange(
     provider_url: &str,
+    tls: Option<&rustls::ClientConfig>,
     method: &str,
     path: &str,
     auth: Option<&SignedDiscoveryAuth>,
@@ -549,7 +567,7 @@ async fn http_exchange(
 ) -> io::Result<(u16, Vec<u8>)> {
     let mut last_err = None;
     for attempt in 0..MAX_RETRIES {
-        match http_exchange_once(provider_url, method, path, auth, body).await {
+        match http_exchange_once(provider_url, tls, method, path, auth, body).await {
             Ok((status, data)) if status < 500 => return Ok((status, data)),
             Ok((status, data)) => {
                 last_err = Some(io::Error::other(format!(
@@ -582,14 +600,15 @@ fn net_hex(network_id: PublicKey) -> String {
     NodeId(network_id.0).to_string()
 }
 
-pub async fn publish_record(
+pub(crate) async fn publish_record(
     provider_url: &str,
+    tls: Option<&rustls::ClientConfig>,
     record: &SignedNetworkRendezvousRecord,
     auth: &SignedDiscoveryAuth,
 ) -> io::Result<()> {
     let path = format!("/v1/networks/{}/record", net_hex(record.record.network_id));
     let body = postcard::to_allocvec(record).map_err(|e| io::Error::other(e.to_string()))?;
-    let (status, reply) = http_exchange(provider_url, "PUT", &path, Some(auth), &body).await?;
+    let (status, reply) = http_exchange(provider_url, tls, "PUT", &path, Some(auth), &body).await?;
     if status == 200 {
         Ok(())
     } else {
@@ -600,12 +619,13 @@ pub async fn publish_record(
     }
 }
 
-pub async fn resolve_record(
+pub(crate) async fn resolve_record(
     provider_url: &str,
+    tls: Option<&rustls::ClientConfig>,
     network_id: PublicKey,
 ) -> io::Result<Option<SignedNetworkRendezvousRecord>> {
     let path = format!("/v1/networks/{}/record", net_hex(network_id));
-    let (status, reply) = http_exchange(provider_url, "GET", &path, None, &[]).await?;
+    let (status, reply) = http_exchange(provider_url, tls, "GET", &path, None, &[]).await?;
     match status {
         200 => postcard::from_bytes(&reply)
             .map(Some)
@@ -618,13 +638,14 @@ pub async fn resolve_record(
     }
 }
 
-pub async fn submit_request(
+pub(crate) async fn submit_request(
     provider_url: &str,
+    tls: Option<&rustls::ClientConfig>,
     request: &SignedEnrollmentRequest,
 ) -> io::Result<bool> {
     let path = format!("/v1/networks/{}/requests", net_hex(request.request.network_id));
     let body = postcard::to_allocvec(request).map_err(|e| io::Error::other(e.to_string()))?;
-    let (status, reply) = http_exchange(provider_url, "POST", &path, None, &body).await?;
+    let (status, reply) = http_exchange(provider_url, tls, "POST", &path, None, &body).await?;
     match status {
         201 => Ok(true),
         200 => Ok(false),
@@ -635,13 +656,14 @@ pub async fn submit_request(
     }
 }
 
-pub async fn poll_requests(
+pub(crate) async fn poll_requests(
     provider_url: &str,
+    tls: Option<&rustls::ClientConfig>,
     network_id: PublicKey,
     auth: &SignedDiscoveryAuth,
 ) -> io::Result<Vec<SignedEnrollmentRequest>> {
     let path = format!("/v1/networks/{}/requests", net_hex(network_id));
-    let (status, reply) = http_exchange(provider_url, "GET", &path, Some(auth), &[]).await?;
+    let (status, reply) = http_exchange(provider_url, tls, "GET", &path, Some(auth), &[]).await?;
     if status == 200 {
         postcard::from_bytes(&reply).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     } else {
@@ -652,8 +674,9 @@ pub async fn poll_requests(
     }
 }
 
-pub async fn deliver_decision(
+pub(crate) async fn deliver_decision(
     provider_url: &str,
+    tls: Option<&rustls::ClientConfig>,
     decision: &SignedEnrollmentDecision,
     auth: &SignedDiscoveryAuth,
 ) -> io::Result<()> {
@@ -663,7 +686,7 @@ pub async fn deliver_decision(
         decision.decision.request_id
     );
     let body = postcard::to_allocvec(decision).map_err(|e| io::Error::other(e.to_string()))?;
-    let (status, reply) = http_exchange(provider_url, "POST", &path, Some(auth), &body).await?;
+    let (status, reply) = http_exchange(provider_url, tls, "POST", &path, Some(auth), &body).await?;
     if status == 200 {
         Ok(())
     } else {
@@ -674,8 +697,9 @@ pub async fn deliver_decision(
     }
 }
 
-pub async fn poll_decision(
+pub(crate) async fn poll_decision(
     provider_url: &str,
+    tls: Option<&rustls::ClientConfig>,
     network_id: PublicKey,
     request_id: RequestId,
     auth: &SignedDiscoveryAuth,
@@ -685,11 +709,12 @@ pub async fn poll_decision(
         net_hex(network_id),
         request_id
     );
-    let (status, reply) = http_exchange(provider_url, "GET", &path, Some(auth), &[]).await?;
+    let (status, reply) = http_exchange(provider_url, tls, "GET", &path, Some(auth), &[]).await?;
     match status {
         200 => postcard::from_bytes(&reply)
             .map(Some)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
+        404 if reply == b"not found" => Err(io::Error::new(io::ErrorKind::NotFound, "发现服务尚未收到入网申请")),
         404 => Ok(None),
         _ => Err(io::Error::other(format!(
             "查询入网裁决失败（HTTP {status}：{}）",
@@ -713,18 +738,77 @@ mod tests {
         SecretKey::from_seed([seed; 32])
     }
 
+    #[tokio::test]
+    async fn https_checks_name_and_pin_before_sending_http() {
+        use rustls_pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let leaf = cert.der().clone();
+        let pin = format!("{:x}", Sha256::digest(leaf.as_ref()));
+        let server = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![leaf.clone()],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(signing_key.serialize_der())),
+            )
+            .unwrap();
+        let mut trust = rustls::RootCertStore::empty();
+        trust.add(leaf).unwrap();
+        let client = rustls::ClientConfig::builder().with_root_certificates(trust).with_no_client_auth();
+        let untrusted = rustls::ClientConfig::builder()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let observed = requests.clone();
+        let srv = tokio::spawn(async move {
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+            while let Ok((stream, _)) = listener.accept().await {
+                if let Ok(mut stream) = acceptor.accept(stream).await {
+                    if let Ok(head) = rendezvous::read_head(&mut stream).await {
+                        let head = std::str::from_utf8(&head).unwrap();
+                        assert!(head.starts_with("GET /discovery/v1/health HTTP/1.1\r\n"));
+                        observed.fetch_add(1, Ordering::SeqCst);
+                        stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n").await.unwrap();
+                    }
+                    let _ = stream.shutdown().await;
+                }
+            }
+        });
+
+        let url = format!("https://localhost:{port}/discovery");
+        let pinned = nexus_core_proto::enrollment::discovery_url_with_pin(&url, Some(&pin));
+        let (status, body) = http_exchange(&pinned, Some(&client), "GET", "/v1/health", None, &[]).await.unwrap();
+        assert_eq!((status, body.as_slice()), (200, b"ok".as_slice()));
+
+        let bad_pin = nexus_core_proto::enrollment::discovery_url_with_pin(&url, Some(&"0".repeat(64)));
+        assert_eq!(
+            http_exchange(&bad_pin, Some(&client), "GET", "/v1/health", None, &[]).await.unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied,
+        );
+        assert!(http_exchange(&pinned, Some(&untrusted), "GET", "/v1/health", None, &[]).await.is_err());
+        let ip = pinned.replace("localhost", "127.0.0.1");
+        assert!(http_exchange(&ip, Some(&client), "GET", "/v1/health", None, &[]).await.is_err());
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        srv.abort();
+    }
+
     async fn run_discovery_contract_suite(mode: DiscoveryMode) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let url = format!("http://{addr}");
         let store = DiscoveryStore::new(mode);
-        let srv = tokio::spawn(serve(listener, store));
+        let srv = tokio::spawn(serve(listener, store.clone()));
 
-        let (st, health_body) = http_exchange(&url, "GET", "/v1/health", None, &[]).await.unwrap();
+        let (st, health_body) = http_exchange(&url, None, "GET", "/v1/health", None, &[]).await.unwrap();
         assert_eq!(st, 200);
         let health_str = String::from_utf8_lossy(&health_body);
         assert!(health_str.contains(mode.as_str()), "{health_str}");
-        let (st_enum, _) = http_exchange(&url, "GET", "/v1/networks", None, &[]).await.unwrap();
+        let (st_enum, _) = http_exchange(&url, None, "GET", "/v1/networks", None, &[]).await.unwrap();
         assert_eq!(st_enum, 404, "must never enumerate private networks");
 
         let root = key(1);
@@ -754,8 +838,8 @@ mod tests {
             nonce: [1; 16],
         }
         .sign(&root);
-        publish_record(&url, &rec, &auth_put).await.unwrap();
-        let resolved = resolve_record(&url, net_id).await.unwrap().unwrap();
+        publish_record(&url, None, &rec, &auth_put).await.unwrap();
+        let resolved = resolve_record(&url, None, net_id).await.unwrap().unwrap();
         assert_eq!(resolved, rec);
 
         let req_id = RequestId([9; 16]);
@@ -772,11 +856,11 @@ mod tests {
             expires_at: Timestamp(now.0 + DEFAULT_REQUEST_TTL_MS),
         }
         .sign(&dev);
-        assert!(submit_request(&url, &req).await.unwrap());
-        assert!(!submit_request(&url, &req).await.unwrap(), "duplicate submit must be idempotent");
+        assert!(submit_request(&url, None, &req).await.unwrap());
+        assert!(!submit_request(&url, None, &req).await.unwrap(), "duplicate submit must be idempotent");
 
         let list_path = format!("/v1/networks/{net_str}/requests");
-        let (st_no_auth, _) = http_exchange(&url, "GET", &list_path, None, &[]).await.unwrap();
+        let (st_no_auth, _) = http_exchange(&url, None, "GET", &list_path, None, &[]).await.unwrap();
         assert_eq!(st_no_auth, 401);
         let bad_auth = DiscoveryAuthPayload {
             signer: attacker.public(),
@@ -787,7 +871,7 @@ mod tests {
             nonce: [2; 16],
         }
         .sign(&attacker);
-        assert!(poll_requests(&url, net_id, &bad_auth).await.is_err());
+        assert!(poll_requests(&url, None, net_id, &bad_auth).await.is_err());
 
         let admin_auth = DiscoveryAuthPayload {
             signer: net_id,
@@ -798,7 +882,7 @@ mod tests {
             nonce: [3; 16],
         }
         .sign(&root);
-        let pending = poll_requests(&url, net_id, &admin_auth).await.unwrap();
+        let pending = poll_requests(&url, None, net_id, &admin_auth).await.unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].request.request_id, req_id);
 
@@ -840,7 +924,8 @@ mod tests {
             nonce: [4; 16],
         }
         .sign(&root);
-        deliver_decision(&url, &decision, &dec_auth).await.unwrap();
+        deliver_decision(&url, None, &decision, &dec_auth).await.unwrap();
+        deliver_decision(&url, None, &decision, &dec_auth).await.unwrap();
 
         let snoop_auth = DiscoveryAuthPayload {
             signer: attacker.public(),
@@ -851,7 +936,7 @@ mod tests {
             nonce: [5; 16],
         }
         .sign(&attacker);
-        assert!(poll_decision(&url, net_id, req_id, &snoop_auth).await.is_err());
+        assert!(poll_decision(&url, None, net_id, req_id, &snoop_auth).await.is_err());
 
         let dev_auth = DiscoveryAuthPayload {
             signer: dev.public(),
@@ -862,8 +947,20 @@ mod tests {
             nonce: [6; 16],
         }
         .sign(&dev);
-        let fetched = poll_decision(&url, net_id, req_id, &dev_auth).await.unwrap().unwrap();
+        let fetched = poll_decision(&url, None, net_id, req_id, &dev_auth).await.unwrap().unwrap();
         assert!(fetched.verify(&net_id, &req_id, &NodeId(dev.public().0), now).is_ok());
+        assert_eq!(fetched, decision);
+        {
+            let mut inner = store.inner.lock().unwrap();
+            let bucket = inner.networks.get_mut(&net_id).unwrap();
+            bucket.expire(req.request.expires_at);
+            assert!(bucket.requests.is_empty());
+            assert!(bucket.decisions.is_empty());
+        }
+        assert_eq!(
+            poll_decision(&url, None, net_id, req_id, &dev_auth).await.unwrap_err().kind(),
+            io::ErrorKind::NotFound,
+        );
 
         srv.abort();
     }

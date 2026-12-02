@@ -41,6 +41,7 @@ if [ "$(id -u)" != 0 ]; then
     FULLNODE=""
   fi
 fi
+step "设备审批入网与发现服务" cargo test --locked --quiet -p nexus-cli -p nexus-testkit --test enrollment --test enrollment_runtime
 step "L3 本机中继"             cargo test --quiet -p nexus-fabric-iroh --test relay
 step "Product V1 服务、流量与本机管理" cargo test --locked --quiet -p nexus-cli --test service_health --test flow_diagnostics --test management
 step "远程节点管理与策略发布"   cargo test --locked --quiet -p nexus-cli --test remote_node_management

@@ -27,7 +27,6 @@ HOSTED_IP = "10.77.0.20"
 SELF_IP = "10.77.0.21"
 HOSTED_URL = f"http://{HOSTED_IP}:8080"
 SELF_URL = f"http://{SELF_IP}:8080"
-PIN_SHA256 = "a" * 64
 
 
 def sh(*args, check=True, timeout=60):
@@ -346,9 +345,9 @@ def main():
         assert out5 == "netns-outage-restart", out5
         print("通过  6. 发现服务宕机期间 dev-a 在线与重启后均依靠本地缓存授权续连")
 
-        # 8. 发现服务迁移（hosted -> self-hosted + pin-sha256）：network_id 不变，老设备不停服，新设备通过自建入网
-        mig = admin.run("discovery", "migrate", SELF_URL, "--pin-sha256", PIN_SHA256)
-        assert mig["discovery_url"] == SELF_URL and mig["pinned_ca_sha256"] == PIN_SHA256, mig
+        # 8. 发现服务迁移（hosted -> self-hosted）：network_id 不变，老设备不停服，新设备通过自建入网
+        mig = admin.run("discovery", "migrate", SELF_URL)
+        assert mig["discovery_url"] == SELF_URL and mig["pinned_ca_sha256"] is None, mig
         assert mig["published"] is True, mig
         invite_self = admin.run("enroll", "invite")
         assert invite_self["network_id"] == network_id, (invite_self["network_id"], network_id)
