@@ -99,41 +99,45 @@
 
 ## 4. 19 屏三端设计蓝图与 Stitch 项目索引
 
-- **Stitch 项目名称**：`MIGRATED COPY of Nexus Next — Cross-Platform UI Blueprint (V0.3 → V2)`（`DESIGN_V2`）
-- **Stitch 项目链接**：https://stitch.withgoogle.com/projects/117699935736961151
-- **Stitch Project ID**：`projects/117699935736961151`
-- **Stitch Design System Asset**：`assets/canvas_node_node_assets_30acc5bf2f6a4185925ae17eb0d79852`（画布实例 `node_assets_30acc5bf2f6a4185925ae17eb0d79852`，由 [DESIGN.md](DESIGN.md) 迁移）
+- **浅色版 Stitch 项目（主关联，已迁移 V2）**：`MIGRATED COPY of Nexus Next — Cross-Platform UI Blueprint (V0.3 → V2)`（`DESIGN_V2`）
+  - 链接：https://stitch.withgoogle.com/projects/117699935736961151
+  - Project ID：`projects/117699935736961151`
+  - Design System Asset：`assets/canvas_node_node_assets_30acc5bf2f6a4185925ae17eb0d79852`（画布实例 `node_assets_30acc5bf2f6a4185925ae17eb0d79852`）
+- **暗夜版 Stitch 项目（配套暗色毛玻璃版）**：`Nexus Next — Cross-Platform UI Blueprint (Dark Mode · V0.3 → V2)`
+  - 链接：https://stitch.withgoogle.com/projects/7605134486142763498
+  - Project ID：`projects/7605134486142763498`
+  - Design System Asset：`assets/f27259b55a4e49aa9f91732a09ab7378`（严格对齐 [DESIGN.md](DESIGN.md) §2.2 暗色 Token，画布规范节点 `4405524006424132410`）
 
 ### 4.1 桌面管理端（Desktop，8 屏）
 
-| 编号 | 屏幕名称 | 覆盖需求（既有 + 未来） | 核心交互与状态验证点 | Stitch Screen ID（V2） |
-| --- | --- | --- | --- | --- |
-| **D1** | 总览与网络拓扑 | R00/R03/R56、A3、B3、B5、B6、D8 | 同机分组徽章、能力角色标签、Relay/Transit 拓扑图、守护方式、A3 2-of-3 分片状态、L2 待重启提示 | `node_9458da187d2c49b688b84f05a849fafc` |
-| **D2** | 设备、服务与分享中心 | R37/R69/R73/R93/R119/R121、A1、C5 | 四维诚实延迟（含 `未测` 态）、按需探测按钮、一键发布/撤销服务抽屉、分享四态列表与新建 TCP/SSH/VNC 分享 | `node_6dcbe69491d548cebb1827e75feedec0` |
-| **D3** | 路由、App×域名交叉分流与智能出口 | R41/R100/R101/R107/R108、A1、A4、E10 | 顶部锁定 `.internal`/全局硬约束区、App×域名交叉表（增删改+审计）、Clash 导入/LKG 回滚、R108/E10 计费标识、`route explain` 与 DoH 边界提示 | `node_04ddefcfc7194a129cc22164b26f2dd1` |
-| **D4** | DNS 改写、设备级 `.internal` 与 HTTP 调试 | R105、R109、C6b | DNS 改写/拦截/放行规则与 `dns explain`、`<设备>.internal` 多端口映射、HTTP Map Local/故障注入规则 | `node_9b15a613987946909da0239a456e55bc` |
-| **D5** | 实时连接归因与连通性体检（Doctor） | R94/R106/R120、B4 | 脱敏流列表+单流归因详情、R94+B4 `doctor [--node]` 分项探测（含 `原因未知/证据不足` 态）、`manage events` 增量日志 | `node_6e9cff6ea5db47f0b91718f38a07230b` |
-| **D6** | 跨节点管理与版本化策略下发 | R124/R125、A2 | 目标能力矩阵、8 视图遥测、`active_revision` 对比、表单化增量编辑、预检 `PreviewPolicy`、离线排队、回执与回滚、L2 参数只读 | `node_41634e71aa7b4351959de10f0dab6df7` |
-| **D7** | 安全、审批、Vault 与恢复中心 | R64/R74/R75/R95–R99/R116–R118/R122–R123、A1、A3 | 入网五态队列+8位 SAS+发现迁移、JIT 审批倒计时/理由/记住拒绝、Vault 授权矩阵与轮换清单、A3 恢复码回显校验与禁止入 Vault 警示 | `node_84ecb468fcc346ee884fa859e3cc049b` |
-| **D8** | 网络基建与系统设置 | R60、A1、B5、B6、D8 | Relay 池与 Rendezvous 池（探活准入/`insecure` 警示）、LAN 网关、Peer Transit 显式开关与限额审计、本机出口与计费接口、守护安装、无头 `nexus ui` 令牌安全区 | `node_53a5d8d0cf184dde91d89ce2628f116b` |
+| 编号 | 屏幕名称 | 覆盖需求（既有 + 未来） | 核心交互与状态验证点 | 浅色 V2 Screen ID | 暗夜版 Screen ID |
+| --- | --- | --- | --- | --- | --- |
+| **D1** | 总览与网络拓扑 | R00/R03/R56、A3、B3、B5、B6、D8 | 同机分组徽章、能力角色标签、Relay/Transit 拓扑图、守护方式、A3 2-of-3 分片状态、L2 待重启提示 | `node_9458da187d2c49b688b84f05a849fafc` | `13847270cba14db68e13c1c964083a01` |
+| **D2** | 设备、服务与分享中心 | R37/R69/R73/R93/R119/R121、A1、C5 | 四维诚实延迟（含 `未测` 态）、按需探测按钮、一键发布/撤销服务抽屉、分享四态列表与新建 TCP/SSH/VNC 分享 | `node_6dcbe69491d548cebb1827e75feedec0` | `354a7714dafb46cb9225b7e7c1bff29b` |
+| **D3** | 路由、App×域名交叉分流与智能出口 | R41/R100/R101/R107/R108、A1、A4、E10 | 顶部锁定 `.internal`/全局硬约束区、App×域名交叉表（增删改+审计）、Clash 导入/LKG 回滚、R108/E10 计费标识、`route explain` 与 DoH 边界提示 | `node_04ddefcfc7194a129cc22164b26f2dd1` | `fb152a1b783a45f582fbfbe020d3fcc8` |
+| **D4** | DNS 改写、设备级 `.internal` 与 HTTP 调试 | R105、R109、C6b | DNS 改写/拦截/放行规则与 `dns explain`、`<设备>.internal` 多端口映射、HTTP Map Local/故障注入规则 | `node_9b15a613987946909da0239a456e55bc` | `bfe655bb294b4de68cea1acaa5d58ff1` |
+| **D5** | 实时连接归因与连通性体检（Doctor） | R94/R106/R120、B4 | 脱敏流列表+单流归因详情、R94+B4 `doctor [--node]` 分项探测（含 `原因未知/证据不足` 态）、`manage events` 增量日志 | `node_6e9cff6ea5db47f0b91718f38a07230b` | `dd965c3960c543c4bb9dcc0c15c9de4a` |
+| **D6** | 跨节点管理与版本化策略下发 | R124/R125、A2 | 目标能力矩阵、8 视图遥测、`active_revision` 对比、表单化增量编辑、预检 `PreviewPolicy`、离线排队、回执与回滚、L2 参数只读 | `node_41634e71aa7b4351959de10f0dab6df7` | `1f29a40c778e4605b668cb44067e9e20` |
+| **D7** | 安全、审批、Vault 与恢复中心 | R64/R74/R75/R95–R99/R116–R118/R122–R123、A1、A3 | 入网五态队列+8位 SAS+发现迁移、JIT 审批倒计时/理由/记住拒绝、Vault 授权矩阵与轮换清单、A3 恢复码回显校验与禁止入 Vault 警示 | `node_84ecb468fcc346ee884fa859e3cc049b` | `8fd837fea4924089b2a9ae50a3398b1f` |
+| **D8** | 网络基建与系统设置 | R60、A1、B5、B6、D8 | Relay 池与 Rendezvous 池（探活准入/`insecure` 警示）、LAN 网关、Peer Transit 显式开关与限额审计、本机出口与计费接口、守护安装、无头 `nexus ui` 令牌安全区 | `node_53a5d8d0cf184dde91d89ce2628f116b` | `fad576537dac47f4b9dca12054755dd8` |
 
 ### 4.2 Android 移动端（Mobile，7 屏）
 
-| 编号 | 屏幕名称 | 覆盖需求（既有 + 未来） | 核心交互与状态验证点 | Stitch Screen ID（V2） |
-| --- | --- | --- | --- | --- |
-| **M1** | 移动首页总览与 VPN 管控 | R46/R79/R80/R104、B3、D9 | 真实 VPN 连接/重连态（修写死“已连接”）、电池优化白名单引导横幅、三档电源模式、应用内入网短码/二维码、待处理审批与策略角标 | `node_632d055323f64fb6835aa327f14f7d97` |
-| **M2** | 设备、服务与移动常驻终端 | R04–R08/R66/R119/R121、C7 | 设备路径与服务检查卡片、C7 内嵌 `xterm.js` 常驻终端会话、移动端快捷键栏（Ctrl/Tab/Esc/方向键）、多会话切换与断线接回状态 | `node_163ce856187d4c1787cd7c9ae40bac41` |
-| **M3** | 应用分流、App×域名规则与 DNS | R101/R103/R112、A4、C6a、E10 | 应用绕过（锁定 Nexus 自身）、按应用出口 + A4 应用内域名规则（含 DoH 提示）、Clash 导入/LKG 回滚、C6a DNS 解析探针（含 DoT 853 提示）、E10 蜂窝出口计费/功耗警示 | `node_6ca00133a92f4e5092e98e3aff47c2cf` |
-| **M4** | 移动连接归因、体检与日志 | R94/R106/R120、B4 | 脱敏连接流归因卡片、B4 链路/中继/DNS 体检归因、策略应用事件与核心日志跟随（`390px` 竖屏版） | `node_0552a65f093c423bb78f8e10df7c25e1` |
-| **M5** | 远程策略状态与 VPN 重建本机确认 | R125、A2 | 当前生效 `active_revision` 与发布来源卡片、底部弹出的高危 VPN 重建确认抽屉（校验 `始终开启 VPN` + `无 VPN 阻断`、变更摘要、批准/拒绝回执） | `node_05951e9fc0a54c8097372744d9c5a5fd` |
-| **M6** | 我的设备能力插件与 MCP 暴露 | R72/R76、C8 | `sensors`/`camera`/`mic`/`clipboard` 插件列表与开关、Android 14+ 前台服务权限状态、名册 `cap.*` 授权、逐次/会话/永久三档同意、实时隐私访问指示条与 MCP 审计 | `node_73a6fc1606554dbfb13ce7788cf51854` |
-| **M7** | 移动安全审批与系统设置 | R74/R96/R122–R123、D9 | R122 入网审批、R96 Agent JIT 审批卡片（同步展示系统通知栏快捷裁决态）、Vault 只读查看、电池保活/Always-on VPN/自建发现服务设置 | `node_f0dd8647a1a24096b967173afc085678` |
+| 编号 | 屏幕名称 | 覆盖需求（既有 + 未来） | 核心交互与状态验证点 | 浅色 V2 Screen ID | 暗夜版 Screen ID |
+| --- | --- | --- | --- | --- | --- |
+| **M1** | 移动首页总览与 VPN 管控 | R46/R79/R80/R104、B3、D9 | 真实 VPN 连接/重连态（修写死“已连接”）、电池优化白名单引导横幅、三档电源模式、应用内入网短码/二维码、待处理审批与策略角标 | `node_632d055323f64fb6835aa327f14f7d97` | `254277264c2b4459aca478ec168155bf` |
+| **M2** | 设备、服务与移动常驻终端 | R04–R08/R66/R119/R121、C7 | 设备路径与服务检查卡片、C7 内嵌 `xterm.js` 常驻终端会话、移动端快捷键栏（Ctrl/Tab/Esc/方向键）、多会话切换与断线接回状态 | `node_163ce856187d4c1787cd7c9ae40bac41` | `18e31b827c544429b827c137a07aac45` |
+| **M3** | 应用分流、App×域名规则与 DNS | R101/R103/R112、A4、C6a、E10 | 应用绕过（锁定 Nexus 自身）、按应用出口 + A4 应用内域名规则（含 DoH 提示）、Clash 导入/LKG 回滚、C6a DNS 解析探针（含 DoT 853 提示）、E10 蜂窝出口计费/功耗警示 | `node_6ca00133a92f4e5092e98e3aff47c2cf` | `2dbcd45ff9324fe1bfeb14db93b6e426` |
+| **M4** | 移动连接归因、体检与日志 | R94/R106/R120、B4 | 脱敏连接流归因卡片、B4 链路/中继/DNS 体检归因、策略应用事件与核心日志跟随（`390px` 竖屏版） | `node_0552a65f093c423bb78f8e10df7c25e1` | `e0dd5ddfdb404ba882859c1ce1221810` |
+| **M5** | 远程策略状态与 VPN 重建本机确认 | R125、A2 | 当前生效 `active_revision` 与发布来源卡片、底部弹出的高危 VPN 重建确认抽屉（校验 `始终开启 VPN` + `无 VPN 阻断`、变更摘要、批准/拒绝回执） | `node_05951e9fc0a54c8097372744d9c5a5fd` | `deb66cf9eb384114bed7316d12266e14` |
+| **M6** | 我的设备能力插件与 MCP 暴露 | R72/R76、C8 | `sensors`/`camera`/`mic`/`clipboard` 插件列表与开关、Android 14+ 前台服务权限状态、名册 `cap.*` 授权、逐次/会话/永久三档同意、实时隐私访问指示条与 MCP 审计 | `node_73a6fc1606554dbfb13ce7788cf51854` | `c108c5e49bcd42d190c1d9777f7772d9` |
+| **M7** | 移动安全审批与系统设置 | R74/R96/R122–R123、D9 | R122 入网审批、R96 Agent JIT 审批卡片（同步展示系统通知栏快捷裁决态）、Vault 只读查看、电池保活/Always-on VPN/自建发现服务设置 | `node_f0dd8647a1a24096b967173afc085678` | `9d64fcc0c56547eea3021fa172afc595` |
 
 ### 4.3 浏览器 WebNode 远程门户与访客分享端（Web & Guest，4 屏）
 
-| 编号 | 屏幕名称 | 覆盖需求（既有 + 未来） | 核心交互与状态验证点 | Stitch Screen ID（V2） |
-| --- | --- | --- | --- | --- |
-| **W1** | Passkey 零痕迹登录与登记 | R28/R29/R31/R32 | 通行密钥登录与登记双态、12 小时会话期限、关闭即清除凭据提示、浏览器授权边界说明 | `node_5440e6cd00a74d5d91f225f1839ea181` |
-| **W2** | 浏览器 WebNode 工作台 | R70/R71/R72/R96/R114–R115/R121 | 顶部醒目 `经锚点 WebNode 路径` 标识、待审批 Agent 卡片倒计时、设备与只读服务诊断、Web 服务列表、浏览器三项硬件同意开关与实时占用提示、Drive 入口 | `node_80b830202fe34e988991d7c3f82efbe3` |
-| **W3** | 浏览器远控与 Drive 工作区 | R30/R70/R78 | 浏览器常驻终端 / 原生 WASM RFB 远程桌面画布（标明端到端加密、无锚点桥、密码认证栏）/ Drive 只读目录树与文本图片预览下载 | `node_45b713b65f08442fa92ab4e72d005669` |
-| **W4** | 临时分享访客落地页（三档体验） | R73/R93、C5 | 只读分享有效期/剩余次数/端到端加密标识；零下载 WASM SSH/VNC/HTTP/Drive 入口；原始 TCP/UDP 服务展示桌面 CLI/`nexus://` 唤起与移动端 App 接管卡片 | `node_399bd6101f1d4088afbd3a646308f125` |
+| 编号 | 屏幕名称 | 覆盖需求（既有 + 未来） | 核心交互与状态验证点 | 浅色 V2 Screen ID | 暗夜版 Screen ID |
+| --- | --- | --- | --- | --- | --- |
+| **W1** | Passkey 零痕迹登录与登记 | R28/R29/R31/R32 | 通行密钥登录与登记双态、12 小时会话期限、关闭即清除凭据提示、浏览器授权边界说明 | `node_5440e6cd00a74d5d91f225f1839ea181` | `24965f90b9f74b7db993cba49340ae2c` |
+| **W2** | 浏览器 WebNode 工作台 | R70/R71/R72/R96/R114–R115/R121 | 顶部醒目 `经锚点 WebNode 路径` 标识、待审批 Agent 卡片倒计时、设备与只读服务诊断、Web 服务列表、浏览器三项硬件同意开关与实时占用提示、Drive 入口 | `node_80b830202fe34e988991d7c3f82efbe3` | `db8a074f2c6b46f0a48bd7c5fdbe41a4` |
+| **W3** | 浏览器远控与 Drive 工作区 | R30/R70/R78 | 浏览器常驻终端 / 原生 WASM RFB 远程桌面画布（标明端到端加密、无锚点桥、密码认证栏）/ Drive 只读目录树与文本图片预览下载 | `node_45b713b65f08442fa92ab4e72d005669` | `98491f0e3dfc4ac3b3b4545c78c9494f` |
+| **W4** | 临时分享访客落地页（三档体验） | R73/R93、C5 | 只读分享有效期/剩余次数/端到端加密标识；零下载 WASM SSH/VNC/HTTP/Drive 入口；原始 TCP/UDP 服务展示桌面 CLI/`nexus://` 唤起与移动端 App 接管卡片 | `node_399bd6101f1d4088afbd3a646308f125` | `d42d9b8ace9448bf8b83e0fa3265226a` |
