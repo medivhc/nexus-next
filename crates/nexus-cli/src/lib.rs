@@ -2935,9 +2935,11 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 if let Some(t) = &tun {
                     v["tun"] = json!({ "name": t.name, "net": t.net, "dns": t.dns });
                 }
-                if let Some((m, path)) = &supervisor {
-                    v["supervisor"] = json!(m);
-                    v["supervisor_definition"] = json!(path.as_ref().map(|p| p.display().to_string()));
+                if let Some(sup) = &supervisor {
+                    v["supervisor"] = json!(sup.manager);
+                    v["supervisor_definition"] = json!(sup.definition.as_ref().map(|p| p.display().to_string()));
+                    v["supervisor_linger"] = json!(sup.linger);
+                    v["supervisor_next_steps"] = json!(sup.next_steps);
                 }
                 doc(v)
             } else {
@@ -2945,10 +2947,14 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 if let Some(t) = &tun {
                     out.push_str(&format!("  完整节点：虚拟网卡 {}，网段 {}，名字服务 {}\n", t.name, t.net, t.dns));
                 }
-                match &supervisor {
-                    Some((m, Some(p))) => out.push_str(&format!("  守护方式：{m}（{}）\n", p.display())),
-                    Some((_, None)) => out.push_str("  守护方式：无（nexus daemon install 可安装开机自启）\n"),
-                    None => {}
+                if let Some(sup) = &supervisor {
+                    match &sup.definition {
+                        Some(p) => out.push_str(&format!("  守护方式：{}（{}）\n", sup.manager, p.display())),
+                        None => out.push_str("  守护方式：无（nexus daemon install 可安装开机自启）\n"),
+                    }
+                    for step in &sup.next_steps {
+                        out.push_str(&format!("  下一步：没有登录会话时也运行，请执行 {step}\n"));
+                    }
                 }
                 out
             }

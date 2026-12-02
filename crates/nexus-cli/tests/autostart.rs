@@ -285,7 +285,7 @@ async fn host_nexus(w: &World, units: &Path, extra: &[&str]) -> nexus_testkit::O
 
 scenario! {
     name: status_shows_supervisor,
-    covers: "R146",
+    covers: "R146, R94",
     nodes: ["home"],
     sim: (pending "守护方式由命令行读本机的服务定义文件，只在真实后端"),
     real: yes,
@@ -296,12 +296,48 @@ scenario! {
         assert_eq!(o.code, 0, "{} {}", o.stdout, o.stderr);
         let v: Value = serde_json::from_str(&o.stdout).unwrap();
         assert_eq!(v["supervisor"], "none", "{v}");
+        // FP-R146-11：前台的常驻程序还在运行，install 拒绝，不写文件
         let o = host_nexus(&w, &units, &["daemon", "install", "--json", "--name", "home"]).await;
+        assert_eq!(o.code, nexus_cli::EXIT_INVALID_STATE, "{} {}", o.stdout, o.stderr);
+        let err: Value = serde_json::from_str(o.stderr.trim()).unwrap();
+        assert_eq!(err["error"], "daemon_running", "{err}");
+        let msg = err["message"].as_str().unwrap();
+        assert!(msg.contains("--replace") && msg.contains("Ctrl+C"), "{msg}");
+        assert!(!units.join("user/nexus.service").exists());
+        assert_eq!(w.cli_ok("home", &["status"]).await["name"], "home", "前台常驻程序不受影响");
+        // --replace：请它退出（dry-run 只列出命令，不真的结束）
+        let o = host_nexus(&w, &units, &["daemon", "install", "--json", "--replace", "--name", "home"]).await;
         assert_eq!(o.code, 0, "{} {}", o.stdout, o.stderr);
+        let v: Value = serde_json::from_str(&o.stdout).unwrap();
+        let pid = v["replaced_pid"].as_u64().unwrap_or_else(|| panic!("没有 replaced_pid：{v}"));
+        assert_eq!(v["commands"][0], json!(["kill", "-TERM", pid.to_string()]), "{v}");
+        // FP-R146-05 / 12：守护方式与 linger 下一步
+        let step = v["next_steps"][0].as_str().unwrap_or_else(|| panic!("没有 linger 下一步：{v}")).to_string();
+        assert!(step.starts_with("loginctl enable-linger "), "{step}");
         let o = host_nexus(&w, &units, &["status", "--json"]).await;
         let v: Value = serde_json::from_str(&o.stdout).unwrap();
         assert_eq!(v["supervisor"], "systemd-user", "{v}");
+        assert_eq!(v["supervisor_linger"], false, "{v}");
+        assert_eq!(v["supervisor_next_steps"], json!([step]), "{v}");
         let o = host_nexus(&w, &units, &["status"]).await;
         assert!(o.stdout.contains("守护方式：systemd-user"), "{}", o.stdout);
+        assert!(o.stdout.contains(&step), "{}", o.stdout);
+        let o = host_nexus(&w, &units, &["daemon", "status", "--json"]).await;
+        let v: Value = serde_json::from_str(&o.stdout).unwrap();
+        assert_eq!(v["next_steps"], json!([step]), "{v}");
+        // doctor（R94）：守护方式检查是提示，不影响结论
+        let o = host_nexus(&w, &units, &["doctor", "--json"]).await;
+        let v: Value = serde_json::from_str(&o.stdout).unwrap();
+        let sup = v["checks"].as_array().unwrap().iter().find(|c| c["name"] == "supervisor").cloned().unwrap_or_else(|| panic!("{v}"));
+        assert_eq!(sup["status"], "info", "{sup}");
+        assert_eq!(sup["suggestion"], step.as_str(), "{sup}");
+        // 开了 linger 后不再提示
+        let user = step.trim_start_matches("loginctl enable-linger ");
+        std::fs::create_dir_all(units.join("linger")).unwrap();
+        std::fs::write(units.join("linger").join(user), "").unwrap();
+        let o = host_nexus(&w, &units, &["doctor", "--json"]).await;
+        let v: Value = serde_json::from_str(&o.stdout).unwrap();
+        let sup = v["checks"].as_array().unwrap().iter().find(|c| c["name"] == "supervisor").cloned().unwrap();
+        assert_eq!(sup["status"], "ok", "{sup}");
     },
 }

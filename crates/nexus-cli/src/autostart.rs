@@ -4,11 +4,12 @@
 //! `launchctl` / `schtasks` 的部分经 [`Runner`]，`NEXUS_SERVICE_MANAGER_DRY_RUN=1` 时只记录不执行。
 //! 功能点见 docs/feature-points/daemon-autostart.md。
 
-use crate::{fail, Cli, Cmd, Sink, EXIT_INTERNAL, EXIT_USAGE, JSON_SCHEMA};
+use crate::{fail, Cli, Cmd, Sink, EXIT_INTERNAL, EXIT_INVALID_STATE, EXIT_USAGE, JSON_SCHEMA};
 use clap::Subcommand;
 use serde_json::{json, Value};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// `nexus daemon` 的子命令。没有子命令时 `nexus daemon` 照旧在前台运行常驻程序。
 #[derive(Subcommand, Debug, Clone)]
@@ -25,6 +26,9 @@ pub enum DaemonAction {
         system: bool,
         #[arg(long)]
         json: bool,
+        /// 本机已有不受服务管理的常驻程序（例如前台运行的 nexus daemon）时，请它退出，再由服务接管
+        #[arg(long)]
+        replace: bool,
         /// 常驻程序的启动参数（同 `nexus daemon` 的选项）
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "常驻程序参数")]
         args: Vec<String>,
@@ -118,6 +122,10 @@ pub struct Env {
     pub is_root: bool,
     /// Windows 上登录触发器绑定的账号（`域\用户`）。
     pub win_user: Option<String>,
+    /// 当前系统账号名（linger 检查与提示用）。
+    pub user: Option<String>,
+    /// systemd 记录 linger 的目录：每个开了 linger 的账号一个同名文件。
+    pub linger_dir: PathBuf,
 }
 
 impl Env {
@@ -135,10 +143,18 @@ impl Env {
             (_, Some(u)) if !u.is_empty() => Some(u),
             _ => None,
         };
+        let dir_override = var("NEXUS_AUTOSTART_DIR").map(PathBuf::from);
+        let linger_dir = match &dir_override {
+            Some(d) => d.join("linger"),
+            None => PathBuf::from("/var/lib/systemd/linger"),
+        };
+        let user = std::env::var("USER").ok().or_else(|| std::env::var("LOGNAME").ok()).filter(|u| !u.is_empty()).or_else(current_user);
         Env {
             platform,
             dry_run,
-            dir_override: var("NEXUS_AUTOSTART_DIR").map(PathBuf::from),
+            dir_override,
+            user,
+            linger_dir,
             home: var("HOME").or_else(|| var("USERPROFILE")).map(PathBuf::from),
             xdg_config: var("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute()),
             appdata: var("APPDATA").map(PathBuf::from),
@@ -200,6 +216,30 @@ fn current_uid() -> (u32, bool) {
 #[cfg(not(unix))]
 fn current_uid() -> (u32, bool) {
     (0, false)
+}
+
+fn current_user() -> Option<String> {
+    if cfg!(windows) {
+        return None;
+    }
+    let out = std::process::Command::new("id").arg("-un").output().ok()?;
+    String::from_utf8(out.stdout).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// 用户级 systemd 服务所属账号是否开了 linger（没有登录会话时也运行）。不适用或不知道账号时为 `None`。
+pub fn linger(env: &Env) -> Option<bool> {
+    if env.platform != Platform::Linux {
+        return None;
+    }
+    Some(env.linger_dir.join(env.user.as_ref()?).exists())
+}
+
+/// 用户级 systemd 服务未开 linger 时，可复制执行的下一步。
+pub fn next_steps(env: &Env, scope: Scope) -> Vec<String> {
+    match (env.platform, scope, linger(env), &env.user) {
+        (Platform::Linux, Scope::User, Some(false), Some(u)) => vec![format!("loginctl enable-linger {u}")],
+        _ => Vec::new(),
+    }
 }
 
 /// 要安装的东西：可执行文件的绝对路径和它后面的完整参数。
@@ -327,6 +367,11 @@ pub fn render_launchd(spec: &Spec) -> String {
     )
 }
 
+/// 计划任务的看门狗触发器：每 5 分钟触发一次，任务还在运行时被 `IgnoreNew` 忽略，常驻程序没在运行时重新启动它。
+/// `RestartOnFailure` 只管任务启动失败，常驻程序被结束（无论退出码是不是 0）后靠它在 5 分钟内拉起。
+const WATCHDOG_TRIGGER: &str = "<TimeTrigger><Repetition><Interval>PT5M</Interval><StopAtDurationEnd>false</StopAtDurationEnd></Repetition>\
+<StartBoundary>2020-01-01T00:00:00</StartBoundary><Enabled>true</Enabled></TimeTrigger>";
+
 /// 按 Windows 命令行（CommandLineToArgvW）的规则给一个参数加引号。
 pub fn windows_quote(arg: &str) -> String {
     if !arg.is_empty() && !arg.chars().any(|c| matches!(c, ' ' | '\t' | '\n' | '\u{b}' | '"')) {
@@ -360,12 +405,12 @@ pub fn render_task_xml(spec: &Spec, user: Option<&str>) -> String {
         Scope::User => {
             let uid = user.map(|u| format!("<UserId>{}</UserId>", xml_escape(u))).unwrap_or_default();
             (
-                format!("<LogonTrigger><Enabled>true</Enabled>{uid}</LogonTrigger>"),
+                format!("<LogonTrigger><Enabled>true</Enabled>{uid}</LogonTrigger>{WATCHDOG_TRIGGER}"),
                 format!("<Principal id=\"Author\">{uid}<LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal>"),
             )
         }
         Scope::System => (
-            "<BootTrigger><Enabled>true</Enabled></BootTrigger>".to_string(),
+            format!("<BootTrigger><Enabled>true</Enabled></BootTrigger>{WATCHDOG_TRIGGER}"),
             "<Principal id=\"Author\"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal>".to_string(),
         ),
     };
@@ -621,11 +666,121 @@ pub fn detect(env: &Env) -> Vec<(&'static str, Scope, PathBuf)> {
         .collect()
 }
 
-/// `nexus status` 用：当前守护方式及其定义文件；没有为 `("none", None)`。
-pub fn supervisor() -> (&'static str, Option<PathBuf>) {
-    match detect(&Env::from_process()).into_iter().next() {
-        Some((m, _, p)) => (m, Some(p)),
-        None => ("none", None),
+/// 本机当前的守护方式（`nexus status`、`nexus doctor` 用）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Supervisor {
+    /// `systemd-user`、`systemd-system`、`launchd`、`schtasks` 或 `none`。
+    pub manager: &'static str,
+    pub definition: Option<PathBuf>,
+    /// 用户级 systemd 服务是否开了 linger；不适用时为 `None`。
+    pub linger: Option<bool>,
+    /// 可复制执行的下一步（例如 `loginctl enable-linger alice`）。
+    pub next_steps: Vec<String>,
+}
+
+pub fn supervisor_in(env: &Env) -> Supervisor {
+    match detect(env).into_iter().next() {
+        Some((m, scope, p)) => Supervisor {
+            manager: m,
+            definition: Some(p),
+            linger: if scope == Scope::User { linger(env) } else { None },
+            next_steps: next_steps(env, scope),
+        },
+        None => Supervisor { manager: "none", definition: None, linger: None, next_steps: Vec::new() },
+    }
+}
+
+/// 只读本机文件判断，不调用服务管理器、不经常驻程序。
+pub fn supervisor() -> Supervisor {
+    supervisor_in(&Env::from_process())
+}
+
+/// 本机控制通道上正在应答的常驻程序。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Running {
+    /// 对端进程号（Unix 上从控制套接字的对端凭据取；拿不到为 `None`）。
+    pub pid: Option<u32>,
+}
+
+/// 探测数据目录的控制通道上是否有常驻程序。只建立连接，不发请求。
+pub fn probe_running(data_dir: &Path) -> Option<Running> {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
+    let sock = data_dir.join("ctl.sock");
+    rt.block_on(async move {
+        #[cfg(unix)]
+        {
+            let s = tokio::time::timeout(Duration::from_secs(2), tokio::net::UnixStream::connect(&sock)).await.ok()?.ok()?;
+            let pid = s.peer_cred().ok().and_then(|c| c.pid()).and_then(|p| u32::try_from(p).ok());
+            Some(Running { pid })
+        }
+        #[cfg(not(unix))]
+        {
+            tokio::time::timeout(Duration::from_secs(2), crate::ctl_endpoint::connect(&sock)).await.ok()?.ok()?;
+            Some(Running { pid: None })
+        }
+    })
+}
+
+/// 服务管理器眼里这个服务的主进程号。
+fn main_pid(env: &Env, runner: &mut dyn Runner, scope: Scope, done: &mut Vec<Vec<String>>) -> Option<u32> {
+    let argv = match env.platform {
+        Platform::Linux => systemctl(scope, &["show", "-p", "MainPID", "--value", SYSTEMD_UNIT]),
+        Platform::Macos => vec!["launchctl".into(), "print".into(), format!("{}/{LAUNCHD_LABEL}", env.launchd_domain(scope))],
+        Platform::Windows => return None,
+    };
+    done.push(argv.clone());
+    let r = runner.run(&argv).ok().filter(|r| r.code == 0)?;
+    let pid = match env.platform {
+        Platform::Macos => r.stdout.lines().find_map(|l| l.trim().strip_prefix("pid = ").map(|v| v.trim().to_string()))?,
+        _ => r.stdout.trim().to_string(),
+    };
+    pid.parse::<u32>().ok().filter(|p| *p > 0)
+}
+
+/// 正在运行、却不归这个服务管的常驻程序（例如前台运行的 nexus daemon）。
+fn unmanaged(
+    env: &Env,
+    runner: &mut dyn Runner,
+    scope: Scope,
+    running: Option<Running>,
+    installed: bool,
+    done: &mut Vec<Vec<String>>,
+) -> Option<Running> {
+    let r = running?;
+    if !installed {
+        return Some(r);
+    }
+    // dry-run 不查询服务管理器：定义已在，就当作是它管的。
+    if !runner.executes() {
+        return None;
+    }
+    match (r.pid, main_pid(env, runner, scope, done)) {
+        (Some(p), Some(m)) => (p != m).then_some(r),
+        (None, Some(_)) => None,
+        (_, None) if env.platform == Platform::Windows => (query(env, runner, scope, done).0 != "active").then_some(r),
+        (_, None) => Some(r),
+    }
+}
+
+/// 把文件恢复成 `old`（没有就删除）。
+fn restore(path: &Path, old: Option<&[u8]>) -> io::Result<()> {
+    match old {
+        Some(b) => std::fs::write(path, b),
+        None => match std::fs::remove_file(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            r => r,
+        },
+    }
+}
+
+/// 恢复旧定义后让服务管理器重新读取（尽力而为）。
+fn reload_commands(env: &Env, scope: Scope, path: &Path, had_old: bool) -> Vec<SysCommand> {
+    let p = path.display().to_string();
+    match env.platform {
+        Platform::Linux => vec![SysCommand { argv: systemctl(scope, &["daemon-reload"]), ignore_failure: true }],
+        Platform::Macos if had_old => vec![sys_lenient(&["launchctl", "bootstrap", &env.launchd_domain(scope), &p])],
+        Platform::Windows if had_old => vec![sys_lenient(&["schtasks", "/Create", "/TN", TASK_NAME, "/XML", &p, "/F"])],
+        _ => vec![],
     }
 }
 
@@ -637,6 +792,9 @@ fn scope_of(user: bool, system: bool) -> Option<Scope> {
     }
 }
 
+/// 安装或更新。`running` 是控制通道上探测到的常驻程序；它不归这个服务管时，没有 `replace` 就拒绝，
+/// 有 `replace` 就请它退出（`wait_gone` 等它结束）后再交给服务。服务管理器命令失败时回滚定义与安装记录。
+#[allow(clippy::too_many_arguments)]
 pub fn install(
     env: &Env,
     runner: &mut dyn Runner,
@@ -644,24 +802,69 @@ pub fn install(
     exe: &Path,
     data_dir: &Path,
     daemon_args: &[String],
+    running: Option<Running>,
+    replace: bool,
+    wait_gone: &mut dyn FnMut() -> bool,
 ) -> Result<Value, Failure> {
     validate_daemon_args(daemon_args).map_err(usage)?;
     check_scope(env.platform, scope, env.is_root).map_err(usage)?;
     let spec = Spec { exe: exe.to_path_buf(), args: full_args(data_dir, daemon_args), scope, log: data_dir.join("daemon.log") };
     let path = env.definition_path(scope);
+    let manager = manager_name(env.platform, scope);
     let content = render(env, &spec);
-    let action = match std::fs::read(&path) {
-        Ok(old) if old == content => InstallAction::Unchanged,
-        Ok(_) => InstallAction::Updated,
-        Err(_) => InstallAction::Installed,
+    let old_def = std::fs::read(&path).ok();
+    let mut done = Vec::new();
+
+    // 已有不归服务管的常驻程序：两个抢同一个数据目录，服务里的那个会反复重启。
+    let mut replaced = None;
+    if let Some(r) = unmanaged(env, runner, scope, running, old_def.is_some(), &mut done) {
+        let who = match r.pid {
+            Some(p) => format!("进程号 {p}"),
+            None => "进程号未知".to_string(),
+        };
+        if !replace {
+            return Err(Failure {
+                code: EXIT_INVALID_STATE,
+                kind: "daemon_running",
+                message: format!(
+                    "本机已有一个不受 {manager} 管理的常驻程序在运行（{who}，数据目录 {}）。先结束它（在它的终端按 Ctrl+C{}）再安装，\
+                     或加 --replace 由 install 请它退出后交给服务",
+                    data_dir.display(),
+                    r.pid.map(|p| format!("，或 kill {p}")).unwrap_or_default()
+                ),
+            });
+        }
+        let Some(pid) = r.pid else {
+            return Err(Failure {
+                code: EXIT_INVALID_STATE,
+                kind: "daemon_running",
+                message: "拿不到前台常驻程序的进程号（Windows 上不支持 --replace）：请先手动结束它再安装".into(),
+            });
+        };
+        let kill = match env.platform {
+            Platform::Windows => sys(&["taskkill", "/PID", &pid.to_string()]),
+            _ => sys(&["kill", "-TERM", &pid.to_string()]),
+        };
+        run_all(runner, &[kill], &mut done)?;
+        if runner.executes() && !wait_gone() {
+            return Err(internal(format!("已请前台常驻程序（进程号 {pid}）退出，但它 15 秒内没有结束；未安装")));
+        }
+        replaced = Some(pid);
+    }
+
+    let action = match &old_def {
+        Some(old) if *old == content => InstallAction::Unchanged,
+        Some(_) => InstallAction::Updated,
+        None => InstallAction::Installed,
     };
+    let record_path = data_dir.join(RECORD_FILE);
+    let old_record = std::fs::read(&record_path).ok();
     if action != InstallAction::Unchanged {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| internal(format!("无法创建目录 {}：{e}", dir.display())))?;
         }
         std::fs::write(&path, &content).map_err(|e| internal(format!("无法写入 {}：{e}", path.display())))?;
     }
-    let manager = manager_name(env.platform, scope);
     let record = json!({
         "manager": manager,
         "scope": scope.as_str(),
@@ -671,16 +874,31 @@ pub fn install(
         "daemon_args": daemon_args,
     });
     let _ = std::fs::create_dir_all(data_dir);
-    if let Err(e) = std::fs::write(data_dir.join(RECORD_FILE), format!("{record:#}\n")) {
-        return Err(internal(format!("无法写入安装记录 {}：{e}", data_dir.join(RECORD_FILE).display())));
+    let wrote_record = std::fs::write(&record_path, format!("{record:#}\n"))
+        .map_err(|e| internal(format!("无法写入安装记录 {}：{e}", record_path.display())));
+    let result = wrote_record.and_then(|()| run_all(runner, &install_commands(env, scope, action, &path), &mut done));
+    if let Err(mut f) = result {
+        // 回滚：定义和安装记录恢复成安装前的样子，再让服务管理器重新读取。
+        let def_ok = restore(&path, old_def.as_deref()).is_ok();
+        let rec_ok = restore(&record_path, old_record.as_deref()).is_ok();
+        let mut ignored = Vec::new();
+        let _ = run_all(runner, &reload_commands(env, scope, &path, old_def.is_some()), &mut ignored);
+        let what = if old_def.is_some() { "恢复了原来的服务定义" } else { "删除了刚写入的服务定义" };
+        if def_ok && rec_ok {
+            f.message.push_str(&format!("；已回滚：{what}和安装记录（{}）", path.display()));
+        } else {
+            f.message.push_str(&format!("；回滚不完整，请检查 {} 与 {}", path.display(), record_path.display()));
+        }
+        if let Some(pid) = replaced {
+            f.message.push_str(&format!("；原来的前台常驻程序（进程号 {pid}）已结束，需要时请重新运行 nexus daemon"));
+        }
+        return Err(f);
     }
-    let mut done = Vec::new();
-    run_all(runner, &install_commands(env, scope, action, &path), &mut done)?;
+    let steps = next_steps(env, scope);
     let mut hints = Vec::new();
-    if env.platform == Platform::Linux && scope == Scope::User {
-        hints.push("没有登录会话时也要运行：loginctl enable-linger $USER".to_string());
+    if !steps.is_empty() {
+        hints.push(format!("用户级服务只在你登录期间运行；没有登录会话（无头服务器）时也要运行请执行：{}", steps.join("；")));
     }
-    hints.push("已经在前台运行的 nexus daemon 请先结束，否则服务里的常驻程序会因数据目录被占用而反复重启".to_string());
     Ok(json!({
         "schema": JSON_SCHEMA,
         "action": action.as_str(),
@@ -690,7 +908,10 @@ pub fn install(
         "exe": exe.display().to_string(),
         "args": spec.args,
         "daemon_args": daemon_args,
-        "restart": if env.platform == Platform::Windows { "on-failure" } else { "always" },
+        "restart": if env.platform == Platform::Windows { "watchdog-5m" } else { "always" },
+        "replaced_pid": replaced,
+        "linger": if scope == Scope::User { linger(env) } else { None },
+        "next_steps": steps,
         "dry_run": !runner.executes(),
         "commands": done,
         "hints": hints,
@@ -796,6 +1017,8 @@ pub fn status(env: &Env, runner: &mut dyn Runner, data_dir: &Path) -> Value {
         "manager": manager,
         "scope": scope.as_str(),
         "installed": true,
+        "linger": if scope == Scope::User { linger(env) } else { None },
+        "next_steps": next_steps(env, scope),
         "definition_path": path.display().to_string(),
         "active": active,
         "enabled": enabled,
@@ -820,7 +1043,13 @@ fn install_text(v: &Value) -> String {
         v["args"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" ")).unwrap_or_default(),
         v["restart"].as_str().unwrap_or_default(),
     );
+    if let Some(pid) = v["replaced_pid"].as_u64() {
+        s.push_str(&format!("  原来的前台常驻程序（进程号 {pid}）已请它退出，改由服务运行\n"));
+    }
     s.push_str(&commands_text(v));
+    for step in v["next_steps"].as_array().into_iter().flatten() {
+        s.push_str(&format!("下一步：{}\n", step.as_str().unwrap_or_default()));
+    }
     for h in v["hints"].as_array().into_iter().flatten() {
         s.push_str(&format!("提示：{}\n", h.as_str().unwrap_or_default()));
     }
@@ -860,6 +1089,9 @@ fn status_text(v: &Value) -> String {
             args.unwrap_or_default()
         ));
     }
+    for step in v["next_steps"].as_array().into_iter().flatten() {
+        s.push_str(&format!("  下一步：没有登录会话时也运行，请执行 {}\n", step.as_str().unwrap_or_default()));
+    }
     s
 }
 
@@ -871,15 +1103,16 @@ pub fn run<K: Sink>(action: &DaemonAction, data_dir: &Path, sink: &mut K) -> i32
     let runner: &mut dyn Runner = if env.dry_run { &mut dry } else { &mut real };
     let data_dir = std::path::absolute(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
     let (result, json) = match action {
-        DaemonAction::Install { user, system, json, args } => {
-            // 常驻程序没有 --json/--user/--system 选项：写在常驻程序参数之间的也算作 install 自己的。
-            let (mut user, mut system, mut json) = (*user, *system, *json);
+        DaemonAction::Install { user, system, json, replace, args } => {
+            // 常驻程序没有 --json/--user/--system/--replace 选项：写在常驻程序参数之间的也算作 install 自己的。
+            let (mut user, mut system, mut json, mut replace) = (*user, *system, *json, *replace);
             let mut daemon_args = Vec::new();
             for a in args {
                 match a.as_str() {
                     "--json" => json = true,
                     "--user" => user = true,
                     "--system" => system = true,
+                    "--replace" => replace = true,
                     _ => daemon_args.push(a.clone()),
                 }
             }
@@ -891,7 +1124,18 @@ pub fn run<K: Sink>(action: &DaemonAction, data_dir: &Path, sink: &mut K) -> i32
                 Err(e) => return fail(sink, EXIT_INTERNAL, "internal", &format!("找不到当前 nexus 可执行文件的路径：{e}")),
             };
             let scope = scope_of(user, system).unwrap_or(Scope::User);
-            (install(&env, runner, scope, &exe, &data_dir, &daemon_args).map(|v| (install_text(&v), v)), json)
+            let running = probe_running(&data_dir);
+            let mut wait_gone = || {
+                for _ in 0..75 {
+                    if probe_running(&data_dir).is_none() {
+                        return true;
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                false
+            };
+            let r = install(&env, runner, scope, &exe, &data_dir, &daemon_args, running, replace, &mut wait_gone);
+            (r.map(|v| (install_text(&v), v)), json)
         }
         DaemonAction::Uninstall { user, system, json } => {
             let r = uninstall(&env, runner, scope_of(*user, *system), &data_dir).map(|v| {
@@ -951,6 +1195,8 @@ mod tests {
             uid: 501,
             is_root: false,
             win_user: Some("PC\\u".into()),
+            user: Some("u".into()),
+            linger_dir: PathBuf::from("/nonexistent/linger"),
         }
     }
 
@@ -1046,5 +1292,124 @@ mod tests {
         let e = run_all(&mut r, &cmds, &mut done).unwrap_err();
         assert!(e.message.contains("b 失败") && e.message.contains("boom"), "{}", e.message);
         assert_eq!(r.0.len(), 2);
+    }
+
+    /// 按命令返回预设结果的执行器（真实执行模式）。
+    struct Scripted<F: FnMut(&[String]) -> RunResult> {
+        calls: Vec<Vec<String>>,
+        f: F,
+    }
+    impl<F: FnMut(&[String]) -> RunResult> Runner for Scripted<F> {
+        fn run(&mut self, argv: &[String]) -> io::Result<RunResult> {
+            self.calls.push(argv.to_vec());
+            Ok((self.f)(argv))
+        }
+        fn executes(&self) -> bool {
+            true
+        }
+    }
+
+    fn tmp_env(dir: &Path) -> Env {
+        Env { dir_override: Some(dir.join("units")), linger_dir: dir.join("units/linger"), ..env(Platform::Linux) }
+    }
+
+    fn args(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn failed_install_rolls_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = tmp_env(tmp.path());
+        let data = tmp.path().join("data");
+        let exe = Path::new("/usr/bin/nexus");
+        let fail_enable = |a: &[String]| RunResult {
+            code: if a.iter().any(|x| x == "enable") { 1 } else { 0 },
+            stdout: String::new(),
+            stderr: "Failed to connect to bus".into(),
+        };
+        // 新装失败：定义和记录都删掉
+        let mut r = Scripted { calls: vec![], f: fail_enable };
+        let e = install(&env, &mut r, Scope::User, exe, &data, &args(&["--name", "a"]), None, false, &mut || true).unwrap_err();
+        assert!(e.message.contains("已回滚") && e.message.contains("删除了刚写入的服务定义"), "{}", e.message);
+        assert!(!env.definition_path(Scope::User).exists());
+        assert!(!data.join(RECORD_FILE).exists());
+        assert_eq!(r.calls.last().unwrap(), &args(&["systemctl", "--user", "daemon-reload"]), "回滚后重新读取");
+        // 更新失败：恢复旧定义和旧记录
+        let mut ok = DryRunner::default();
+        install(&env, &mut ok, Scope::User, exe, &data, &args(&["--name", "a"]), None, false, &mut || true).unwrap();
+        let old_def = std::fs::read(env.definition_path(Scope::User)).unwrap();
+        let old_rec = std::fs::read(data.join(RECORD_FILE)).unwrap();
+        let mut r = Scripted { calls: vec![], f: fail_enable };
+        let e = install(&env, &mut r, Scope::User, exe, &data, &args(&["--name", "b"]), None, false, &mut || true).unwrap_err();
+        assert!(e.message.contains("恢复了原来的服务定义"), "{}", e.message);
+        assert_eq!(std::fs::read(env.definition_path(Scope::User)).unwrap(), old_def);
+        assert_eq!(std::fs::read(data.join(RECORD_FILE)).unwrap(), old_rec);
+    }
+
+    #[test]
+    fn unmanaged_daemon_is_refused_or_replaced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = tmp_env(tmp.path());
+        let data = tmp.path().join("data");
+        let exe = Path::new("/usr/bin/nexus");
+        let fg = Some(Running { pid: Some(42) });
+        let mut dry = DryRunner::default();
+        let e = install(&env, &mut dry, Scope::User, exe, &data, &[], fg, false, &mut || true).unwrap_err();
+        assert_eq!((e.code, e.kind), (EXIT_INVALID_STATE, "daemon_running"));
+        assert!(e.message.contains("--replace") && e.message.contains("kill 42"), "{}", e.message);
+        assert!(!env.definition_path(Scope::User).exists(), "拒绝时不写文件");
+        assert!(dry.calls.is_empty());
+        let v = install(&env, &mut dry, Scope::User, exe, &data, &[], fg, true, &mut || true).unwrap();
+        assert_eq!(v["replaced_pid"], 42);
+        assert_eq!(dry.calls[0], args(&["kill", "-TERM", "42"]));
+        // 真实执行：前台进程 15 秒内不退出 → 不安装
+        let tmp2 = tempfile::tempdir().unwrap();
+        let env2 = tmp_env(tmp2.path());
+        let mut r = Scripted { calls: vec![], f: |_: &[String]| RunResult::default() };
+        let e = install(&env2, &mut r, Scope::User, exe, &data, &[], fg, true, &mut || false).unwrap_err();
+        assert!(e.message.contains("没有结束"), "{}", e.message);
+        assert!(!env2.definition_path(Scope::User).exists());
+    }
+
+    #[test]
+    fn daemon_run_by_the_service_is_not_a_conflict() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = tmp_env(tmp.path());
+        let data = tmp.path().join("data");
+        let exe = Path::new("/usr/bin/nexus");
+        let mut dry = DryRunner::default();
+        install(&env, &mut dry, Scope::User, exe, &data, &[], None, false, &mut || true).unwrap();
+        let main = |a: &[String]| RunResult {
+            code: 0,
+            stdout: if a.iter().any(|x| x == "MainPID") { "42\n".into() } else { String::new() },
+            stderr: String::new(),
+        };
+        let mut r = Scripted { calls: vec![], f: main };
+        let v = install(&env, &mut r, Scope::User, exe, &data, &[], Some(Running { pid: Some(42) }), false, &mut || true).unwrap();
+        assert_eq!(v["action"], "unchanged");
+        let mut r = Scripted { calls: vec![], f: main };
+        let e = install(&env, &mut r, Scope::User, exe, &data, &[], Some(Running { pid: Some(7) }), false, &mut || true).unwrap_err();
+        assert_eq!(e.kind, "daemon_running", "服务在跑 42，控制通道上却是 7：另有前台进程");
+    }
+
+    #[test]
+    fn linger_next_step() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = tmp_env(tmp.path());
+        assert_eq!(next_steps(&env, Scope::User), vec!["loginctl enable-linger u".to_string()]);
+        assert!(next_steps(&env, Scope::System).is_empty());
+        std::fs::create_dir_all(&env.linger_dir).unwrap();
+        std::fs::write(env.linger_dir.join("u"), "").unwrap();
+        assert_eq!(linger(&env), Some(true));
+        assert!(next_steps(&env, Scope::User).is_empty());
+        assert!(next_steps(&Env { platform: Platform::Macos, ..tmp_env(tmp.path()) }, Scope::User).is_empty());
+    }
+
+    #[test]
+    fn task_has_watchdog_trigger() {
+        let x = render_task_xml(&spec(Scope::User), None);
+        assert!(x.contains("<TimeTrigger><Repetition><Interval>PT5M</Interval>"), "{x}");
+        assert!(x.contains("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"), "{x}");
     }
 }

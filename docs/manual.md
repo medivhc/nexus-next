@@ -353,21 +353,27 @@ nexus daemon uninstall                             # 停止并移除（装了两
 三个命令都支持 `--json`。安装时记录当前 `nexus` 可执行文件的绝对路径和数据目录（`--data-dir <绝对路径>`），
 所以先把 `nexus` 放到固定位置（例如 `/usr/local/bin`）再安装；`nexus upgrade` 原地换二进制，路径不变，不用重装。
 参数会先按 `nexus daemon` 的语法检查，不对就不安装。重复安装是安全的：参数没变时不重启正在运行的常驻程序，
-参数变了就更新定义并重启。已经在前台运行的 `nexus daemon` 要先结束，否则服务里的那个会因数据目录被占用而反复重启。
+参数变了就更新定义并重启。
+
+已经有一个前台运行的 `nexus daemon` 时（最常见：先手动跑起来试用，再决定装成服务），`install` 会拒绝并说明
+（退出码 106）：先在它的终端按 Ctrl+C 结束它，或者加 `--replace`，由 `install` 请它退出后交给服务
+（`nexus daemon install --replace --name home`；Windows 上要先手动结束）。服务管理器的命令失败时，
+`install` 把服务定义和安装记录恢复成安装前的样子，并在错误信息里写明“已回滚”。
 
 | 系统 | 守护方式 | 定义文件 | 重启策略 |
 | --- | --- | --- | --- |
 | Linux（默认） | `systemd-user` | `~/.config/systemd/user/nexus.service` | `Restart=always`，5 秒后重启 |
 | Linux `--system`（要 root） | `systemd-system` | `/etc/systemd/system/nexus.service` | 同上，开机启动 |
 | macOS | `launchd` | `~/Library/LaunchAgents/link.bewith.nexus.plist`（`--system`：`/Library/LaunchDaemons/`） | `KeepAlive`，日志写到数据目录的 `daemon.log` |
-| Windows | `schtasks` | 计划任务 `Nexus`（XML 在 `%APPDATA%\nexus\autostart\`） | 登录时启动（`--system`：开机、以 SYSTEM 运行，要管理员）；任务失败后每分钟重试 |
+| Windows | `schtasks` | 计划任务 `Nexus`（XML 在 `%APPDATA%\nexus\autostart\`） | 登录时启动（`--system`：开机、以 SYSTEM 运行，要管理员）；每 5 分钟检查一次，常驻程序没在运行就重新启动 |
 
 systemd 单元保留 `KillMode=process`：只结束常驻程序本身，终端会话的持有进程在重启服务时留下来。
-用户级 systemd 服务只在你登录期间运行，要开机就运行再执行一次 `loginctl enable-linger $USER`。
+用户级 systemd 服务只在你登录期间运行。无头服务器上没有登录会话，`install`、`nexus daemon status`、`nexus status`
+和 `nexus doctor` 会给出可以直接复制的下一步 `loginctl enable-linger <你的账号>`（不会自动执行）。
 用 `systemctl --user stop nexus` 这类服务管理器的命令主动停下的不会被拉起。
 
 `nexus status` 里的「守护方式」一行（JSON 的 `supervisor`）显示本机装的是哪一种：`systemd-user`、`systemd-system`、
-`launchd`、`schtasks`，或者没有。
+`launchd`、`schtasks`，或者没有。`nexus doctor` 里也有一项 `supervisor`：没有守护或没开 linger 时是提示（INFO），不影响结论。
 
 只想看会生成什么、不想动系统时：`NEXUS_SERVICE_MANAGER_DRY_RUN=1 nexus daemon install --name home` 照常写定义文件，
 但不调用 `systemctl`/`launchctl`/`schtasks`，只列出会执行的命令；再加 `NEXUS_AUTOSTART_DIR=<目录>` 把定义文件写到别处。
