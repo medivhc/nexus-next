@@ -156,11 +156,36 @@ class Emulator:
                  self.shell("dumpsys telephony.registry | grep mServiceState", check=False), timeout=150)
         self.set_mobile_data("enable")
         if self.shell("settings get global mobile_data_always_on") == "1":
-            # Give Telephony a chance to bring up the alternate network while Wi-Fi still works.
-            wait_for("虚拟蜂窝网络代理已就绪", self.mobile_network_ready, timeout=150)
+            # Give Telephony a chance to pre-warm the cellular bearer while Wi-Fi is still up,
+            # but do not abort here: on AOSP API 34 emulators Telephony may stay DISCONNECTED until
+            # Wi-Fi actually drops and the default network request shifts to cellular.
+            prewarm_deadline = time.monotonic() + 25
+            while time.monotonic() < prewarm_deadline:
+                if self.mobile_network_ready():
+                    print("通过  虚拟蜂窝网络代理已就绪", flush=True)
+                    break
+                time.sleep(2)
         self.shell("svc wifi disable")
         try:
-            wait_for("虚拟蜂窝成为默认网络", lambda: self.default_is("MOBILE"), timeout=150)
+            deadline = time.monotonic() + 180
+            next_kick = time.monotonic() + 25
+            kicks = 0
+            while time.monotonic() < deadline:
+                if self.default_is("MOBILE"):
+                    print("通过  虚拟蜂窝成为默认网络", flush=True)
+                    return
+                if not self.mobile_network_ready() and time.monotonic() >= next_kick and kicks < 3:
+                    kicks += 1
+                    # On AOSP API 34 emulators, cycling packet-data registration forces
+                    # DataNetworkController to re-evaluate SETUP_DATA_CALL without disturbing VpnService.
+                    self.adb("emu", "gsm", "data", "unregistered", check=False)
+                    time.sleep(2)
+                    self.adb("emu", "gsm", "data", "home", check=False)
+                    self.shell("svc data enable", check=False)
+                    next_kick = time.monotonic() + 35
+                time.sleep(2)
+            print("失败  虚拟蜂窝成为默认网络：等待超时", flush=True)
+            raise RuntimeError("等待超时：虚拟蜂窝成为默认网络")
         except RuntimeError:
             if self.mobile_network_ready():
                 print("失败  虚拟蜂窝有网络代理但未成为默认网络", flush=True)

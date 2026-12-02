@@ -229,7 +229,7 @@ jobs:
   build-android:
     name: Build Android APK (arm64-v8a + x86_64)
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - name: Resolve tag
         id: tag
@@ -242,6 +242,14 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ steps.tag.outputs.tag || github.sha }}
+
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker system prune -af || true
+          sudo apt-get clean || true
+          df -h /
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -269,11 +277,21 @@ jobs:
             "$SDK/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358"
           fi
 
+      - name: Build bundled clash-rs proxy engine (arm64-v8a + x86_64)
+        run: |
+          CLASH_RS_SRC_DIR="$RUNNER_TEMP/clash-rs-src" \
+            tools/build-clash-rs.sh android-arm64-v8a android-x86_64
+          rm -rf "$RUNNER_TEMP/clash-rs-src"
+          ls -lh target/clash-rs/arm64-v8a/libclashrs.so target/clash-rs/x86_64/libclashrs.so
+
       - name: Build Android APK
         run: |
           tools/build-android.sh arm64-v8a x86_64
+          unzip -l target/android/nexus.apk | grep -q 'lib/arm64-v8a/libclashrs.so'
+          unzip -l target/android/nexus.apk | grep -q 'lib/x86_64/libclashrs.so'
           mkdir -p dist
           cp target/android/nexus.apk "dist/nexus-${{ steps.tag.outputs.version }}-android.apk"
+          rm -rf target/clash-rs
           ls -lh dist
 
       - uses: actions/upload-artifact@v4
@@ -303,7 +321,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
-          notes="预编译的二进制：Linux（x86_64、aarch64，静态链接，任何发行版都能用）、macOS（Apple 芯片、Intel）、Windows（x86_64）、Android（APK，含 arm64-v8a 与 x86_64）。
+          notes="预编译的二进制：Linux（x86_64、aarch64，静态链接，任何发行版都能用）、macOS（Apple 芯片、Intel）、Windows（x86_64）、Android（APK，含 arm64-v8a 与 x86_64 及内置精简 clash-rs 本地代理引擎）。
 
           Linux、macOS：
               tar xzf nexus-<版本>-<系统>-<架构>.tar.gz
