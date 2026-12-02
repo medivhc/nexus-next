@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use nexus_cli::management::{default_data_dir, open_desktop_service, query, Error, OpenedService, Request};
+use nexus_cli::management::{default_data_dir, open_desktop_service, query_in_dir, Error, OpenedService, Request};
 use nexus_cli::UnixCtl;
 use serde_json::Value;
 use std::path::PathBuf;
@@ -15,7 +15,7 @@ struct LocalControl {
 
 #[tauri::command]
 async fn management_query(state: State<'_, LocalControl>, request: Request) -> Result<Value, Error> {
-    query(&UnixCtl::new(&state.data_dir, None), request).await
+    query_in_dir(&state.data_dir, &UnixCtl::new(&state.data_dir, None), request).await
 }
 
 #[tauri::command]

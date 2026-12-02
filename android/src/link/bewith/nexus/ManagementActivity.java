@@ -38,6 +38,10 @@ public final class ManagementActivity extends Activity {
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        String nativeLibDir = getApplicationInfo().nativeLibraryDir;
+        if (nativeLibDir != null && !nativeLibDir.isEmpty()) {
+            NexusCore.nativeSetNativeLibDir(nativeLibDir);
+        }
         view = new WebView(this);
         view.getSettings().setJavaScriptEnabled(true);
         view.getSettings().setAllowFileAccess(false);
@@ -94,7 +98,7 @@ public final class ManagementActivity extends Activity {
             @Override
             public void onMessage(WebMessagePort port, WebMessage message) {
                 String data = message.getData();
-                if (data == null || data.length() > 4096) return;
+                if (data == null || data.length() > 262144) return;
                 try {
                     JSONObject input = new JSONObject(data);
                     final int id = input.getInt("id");
@@ -121,6 +125,7 @@ public final class ManagementActivity extends Activity {
     private void runRequest(WebMessagePort port, int id, String kind, JSONObject request) {
         try {
             String dataDir = getFilesDir().getAbsolutePath();
+            final String operation = request.optString("operation", "");
             String raw;
             if ("query".equals(kind)) {
                 raw = NexusCore.nativeManagement(dataDir, request.toString());
@@ -136,6 +141,12 @@ public final class ManagementActivity extends Activity {
                 public void run() {
                     if (bridge != port) return;
                     if ("open".equals(kind) && reply.optBoolean("ok")) launchService(reply.optJSONObject("data"));
+                    if ("query".equals(kind) && "proxy_engine_toggle".equals(operation) && reply.optBoolean("ok")
+                            && NexusVpnService.isVpnRunning()) {
+                        Intent rebuild = new Intent(ManagementActivity.this, NexusVpnService.class);
+                        rebuild.setAction(NexusVpnService.ACTION_REBUILD);
+                        startService(rebuild);
+                    }
                     port.postMessage(new WebMessage(reply.toString()));
                 }
             });

@@ -76,7 +76,8 @@ public class NexusVpnService extends VpnService {
     }
 
     private native int nativeStart(String dataDir, String name, int tunFd, String relay, boolean discovery, String rendezvous,
-                                   boolean fullCapture, boolean adaptiveCellular, long activationGeneration);
+                                   boolean fullCapture, boolean strictAppMode, boolean adaptiveCellular,
+                                   long activationGeneration, String nativeLibDir);
     private static native void nativeStop();
     private static native boolean nativeStopping();
     private static native void nativeSetNetworks(String[] names, boolean[] metered);
@@ -110,11 +111,13 @@ public class NexusVpnService extends VpnService {
 
     private static final class CaptureState {
         final boolean full;
+        final boolean strictApps;
         final Set<String> bypass;
         final boolean activating;
 
-        CaptureState(boolean full, Set<String> bypass, boolean activating) {
+        CaptureState(boolean full, boolean strictApps, Set<String> bypass, boolean activating) {
             this.full = full;
+            this.strictApps = strictApps;
             this.bypass = Collections.unmodifiableSet(bypass);
             this.activating = activating;
         }
@@ -290,7 +293,8 @@ public class NexusVpnService extends VpnService {
         for (int i = 0; i < packages.length(); i++) {
             bypass.add(packages.getString(i));
         }
-        return new CaptureState(scope.getBoolean("full"), bypass, activating);
+        boolean full = scope.getBoolean("full");
+        return new CaptureState(full, full, bypass, activating);
     }
 
     private EstablishedCapture establishCapture(CaptureState plan) throws PackageManager.NameNotFoundException {
@@ -299,8 +303,10 @@ public class NexusVpnService extends VpnService {
         if (bypass.removeAll(managedPackages)) {
             Log.w(TAG, "保留受管应用的 VPN 接管，排除名单与生效策略冲突");
         }
-        boolean fullCapture = plan == null ? !appRoutes.isEmpty() || !managedPackages.isEmpty() : plan.full;
-        if (fullCapture && Build.VERSION.SDK_INT < 29) {
+        boolean strictApps = plan == null ? (!appRoutes.isEmpty() || !managedPackages.isEmpty()) : plan.strictApps;
+        boolean proxyEngine = NexusCore.nativeProxyEngineEnabled(getFilesDir().getAbsolutePath());
+        boolean fullCapture = plan == null ? (strictApps || proxyEngine) : (plan.full || proxyEngine);
+        if (strictApps && Build.VERSION.SDK_INT < 29) {
             throw new IllegalArgumentException("按应用选出口需要 Android 10 或更高版本");
         }
         validateAppRoutes(bypass);
@@ -320,7 +326,7 @@ public class NexusVpnService extends VpnService {
         if (fd == null) {
             throw new IllegalStateException("系统没有授予 VPN 权限");
         }
-        return new EstablishedCapture(fd, new CaptureState(fullCapture, appliedBypass, plan != null && plan.activating));
+        return new EstablishedCapture(fd, new CaptureState(fullCapture, strictApps, appliedBypass, plan != null && plan.activating));
     }
 
     private void selectCapture(EstablishedCapture next) {
@@ -335,9 +341,13 @@ public class NexusVpnService extends VpnService {
         // Keep one Java descriptor open. Packets on a replacement are held or dropped
         // while the native runtime validates the pending configuration or restores it.
         int ownedFd = tun.dup().detachFd();
-        // 蜂窝网络按电源模式保持（R104），不用核心的流量采样，所以最后一个布尔参数是 false。
+        String nativeLibDir = getApplicationInfo().nativeLibraryDir;
+        if (nativeLibDir == null) {
+            nativeLibDir = "";
+        }
+        // 蜂窝网络按电源模式保持（R104），不用核心的流量采样，所以 adaptiveCellular 为 false。
         nativeStart(getFilesDir().getAbsolutePath(), lastName, ownedFd, lastRelay, lastDiscovery, lastRendezvous,
-            capture.full, false, capture.activating ? captureGeneration : 0);
+            capture.full, capture.strictApps, false, capture.activating ? captureGeneration : 0, nativeLibDir);
         sRunning = true;
     }
 
@@ -923,9 +933,11 @@ public class NexusVpnService extends VpnService {
     private void foreground() {
         NotificationManager nm = getSystemService(NotificationManager.class);
         nm.createNotificationChannel(new NotificationChannel("nexus", "Nexus", NotificationManager.IMPORTANCE_LOW));
+        boolean proxyEngine = NexusCore.nativeProxyEngineEnabled(getFilesDir().getAbsolutePath());
+        String statusText = proxyEngine ? "已连接 · 本地代理引擎托管中" : "已连接";
         Notification n = new Notification.Builder(this, "nexus")
             .setContentTitle("Nexus")
-            .setContentText("已连接")
+            .setContentText(statusText)
             .setSmallIcon(android.R.drawable.stat_sys_upload_done)
             .build();
         if (Build.VERSION.SDK_INT >= 34) {

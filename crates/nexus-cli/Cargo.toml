@@ -35,6 +35,13 @@ iroh-relay.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-rustls-acme = "0.9"
+rustls-pki-types = "1"
+webpki-roots = "1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+url = "2"
+getrandom.workspace = true
 
 # 应用界面里加入码的二维码（M11.2）。纯计算。
 qrcode = { version = "0.14", default-features = false }
@@ -59,6 +66,7 @@ tokio.workspace = true
 serde_json.workspace = true
 crossterm.workspace = true
 russh.workspace = true
+tempfile.workspace = true
 rcgen = "0.14"
 # 验证生成的二维码能被独立的识读库读出来（M11.2）。
 rqrr = "0.10"

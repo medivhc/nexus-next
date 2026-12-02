@@ -11,6 +11,7 @@ pub mod import;
 pub mod path_selector;
 pub mod policy;
 pub mod power;
+pub mod proxy_engine;
 pub mod rfb;
 pub mod ws;
 
@@ -467,6 +468,11 @@ pub mod route {
     }
 
     pub fn decide(target: &Target, rules: &[Rule]) -> Decision {
+        decide_with_default(target, rules, &Outbound::Direct)
+    }
+
+    /// 路由判定（R41 / R142）：`.internal` 与显式规则始终优先，未命中任何规则时采用默认公网出站。
+    pub fn decide_with_default(target: &Target, rules: &[Rule], default: &Outbound) -> Decision {
         if let Host::Name(n) = &target.host {
             let n = normalize(n);
             if n == SERVICE_SUFFIX || n.ends_with(&format!(".{SERVICE_SUFFIX}")) {
@@ -482,7 +488,23 @@ pub mod route {
         }
         match rules.iter().position(|r| r.matcher.matches(target)) {
             Some(index) => Decision::Rule { index, outbound: rules[index].outbound.clone() },
-            None => Decision::Default(Outbound::Direct),
+            None => Decision::Default(default.clone()),
+        }
+    }
+
+    /// 校验可作为本机默认公网出站的动作。
+    pub fn validate_default_outbound(outbound: &Outbound) -> Result<(), String> {
+        match outbound {
+            Outbound::Direct | Outbound::Reject => Ok(()),
+            Outbound::Exit(device) if !device.trim().is_empty() => Ok(()),
+            Outbound::Exit(_) => Err("默认出口设备名不能为空".into()),
+            Outbound::Policy(name) if !name.trim().is_empty() => Ok(()),
+            Outbound::Policy(_) => Err("默认出口策略名不能为空".into()),
+            Outbound::Socks5(addr) => match Target::parse(addr) {
+                Some(t) if t.port != 0 => Ok(()),
+                _ => Err(format!("默认上游 SOCKS5 地址不合法：{addr}")),
+            },
+            Outbound::Adaptive(_) => Err("默认公网出站不支持自适应列表，请使用单出口、出口策略或上游 SOCKS5".into()),
         }
     }
 

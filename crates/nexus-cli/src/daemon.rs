@@ -238,6 +238,12 @@ async fn run_inner(
 
     let (tx, mut rx) = mpsc::channel::<CtlCall>(64);
     let (reexec_tx, mut reexec_rx) = mpsc::channel::<PathBuf>(1);
+    let (engine_stop_tx, engine_stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let engine_task = tokio::spawn(crate::proxy_engine::run_supervisor(
+        data_dir.to_path_buf(),
+        tx.clone(),
+        engine_stop_rx,
+    ));
     let agent_tx = tx.clone();
     let ask_tx = tx.clone();
     // 刚升级过（M7.3）：确认新版本连得上网络，连不上就换回。
@@ -307,6 +313,8 @@ async fn run_inner(
         }
         _ = stop => Ok(()),
     };
+    let _ = engine_stop_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(3), engine_task).await;
     let _ = std::fs::remove_file(&socket);
     let _ = std::fs::remove_file(agent_socket);
     if let Some(exe) = pending_reexec {

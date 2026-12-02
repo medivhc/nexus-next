@@ -345,6 +345,8 @@ const KEY_AGENTS: &str = "agents";
 const KEY_SERVICES: &str = "services";
 const KEY_ROUTES: &str = "routes";
 const KEY_ROUTES_LKG: &str = "routes_lkg";
+/// 未命中显式路由规则时的默认公网出站（R142）；缺省为直连。
+const KEY_DEFAULT_OUTBOUND: &str = "default-outbound-v1";
 const KEY_DNS_RULES: &str = "dns_rules";
 const KEY_HTTP_RULES: &str = "http_rules";
 const KEY_EXIT: &str = "exit";
@@ -356,16 +358,17 @@ const INTERFACES_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 /// 统一入口上的一条连接（SOCKS5 或 HTTP 代理），由常驻程序从本机监听的端口交给节点。
 pub type ProxyStream = Box<dyn ProxyIo + Send>;
 
-/// 原有临时地址引流，或 Android 按应用接管的连接。
+/// 原有临时地址引流、无按应用限制的全量接管（R142），或 Android 按应用接管的连接（R112/R125）。
 pub enum TunRouting {
     FakeIp,
+    FullCapture,
     Application { outbound: Option<Outbound>, app_id: Option<String> },
 }
 
 impl TunRouting {
     fn application_id(&self) -> Option<String> {
         match self {
-            Self::FakeIp => None,
+            Self::FakeIp | Self::FullCapture => None,
             Self::Application { app_id, .. } => app_id.clone(),
         }
     }
@@ -692,6 +695,8 @@ pub struct Node<T, S: System> {
     exit_enabled: Cell<bool>,
     /// 本机的路由规则（M3.2）。
     routes: RefCell<RouteTable>,
+    /// 未命中显式路由规则时的默认公网出站（R142）。
+    default_outbound: RefCell<Outbound>,
     dns_rules: RefCell<DnsRuleTable>,
     http_rules: RefCell<HttpRuleTable>,
     flows: RefCell<FlowRing>,
@@ -760,6 +765,9 @@ impl<T: Transport, S: System> Node<T, S> {
         let service_health = service_health::HealthState::load(&system)?;
         let managed_policy = managed_policy::ManagedPolicyState::load(&system)?;
         let routes = managed_policy.routes();
+        let default_outbound = load::<_, Outbound>(&system, KEY_DEFAULT_OUTBOUND)?
+            .filter(|o| route::validate_default_outbound(o).is_ok())
+            .unwrap_or(Outbound::Direct);
         let dns_rules = managed_policy.dns_rules();
         let policy_revision = managed_policy.revision;
         let http_rules = load::<_, HttpRuleTable>(&system, KEY_HTTP_RULES)?.unwrap_or_default();
@@ -788,6 +796,7 @@ impl<T: Transport, S: System> Node<T, S> {
             paths: RefCell::new(adaptive::PathMonitor::default()),
             connectivity: RefCell::new(connectivity::ConnectivityState::load(&system)?),
             routes: RefCell::new(routes),
+            default_outbound: RefCell::new(default_outbound),
             dns_rules: RefCell::new(dns_rules),
             http_rules: RefCell::new(http_rules),
             flows: RefCell::new(FlowRing::new(256)),
@@ -1761,6 +1770,8 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::DiscoveryMigrate { url, pinned_ca_sha256 } => {
                 self.discovery_migrate(&url, pinned_ca_sha256).await
             }
+            CtlRequest::RouteDefaultShow => Ok(CtlResponse::DefaultOutbound(self.default_outbound.borrow().clone())),
+            CtlRequest::RouteDefaultSet { outbound } => self.route_default_set(outbound).map(CtlResponse::DefaultOutbound),
         };
         let _ = server.tx.send(result.unwrap_or_else(CtlResponse::Error)).await;
     }
@@ -1803,6 +1814,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 | CtlRequest::RouteAdd { .. }
                 | CtlRequest::RouteRm { .. }
                 | CtlRequest::RouteAppendIfUnchanged { .. }
+                | CtlRequest::RouteDefaultSet { .. }
                 | CtlRequest::ExitSet { .. }
                 | CtlRequest::ExitTag { .. }
                 | CtlRequest::ExitPolicySet { .. }
@@ -3330,10 +3342,28 @@ impl<T: Transport, S: System> Node<T, S> {
         });
     }
 
+    pub(crate) fn decide_route(&self, target: &Target) -> Decision {
+        route::decide_with_default(
+            target,
+            &self.routes.borrow().rules,
+            &self.default_outbound.borrow(),
+        )
+    }
+
+    fn route_default_set(&self, outbound: Outbound) -> Result<Outbound, WireError> {
+        route::validate_default_outbound(&outbound)
+            .map_err(|msg| err(ErrorCode::InvalidInput, msg))?;
+        save(&self.system, KEY_DEFAULT_OUTBOUND, &outbound)
+            .map_err(|e| internal(format!("保存默认出站失败：{e}")))?;
+        *self.default_outbound.borrow_mut() = outbound.clone();
+        self.policy_revision.set(self.policy_revision.get().saturating_add(1));
+        Ok(outbound)
+    }
+
     fn route_explain(&self, target: &str) -> Result<RouteExplanation, WireError> {
         let t = Target::parse(target).ok_or_else(|| err(ErrorCode::InvalidInput, format!("目标应当写成 主机:端口：{target}")))?;
         let rules = self.routes.borrow().rules.clone();
-        Ok(match route::decide(&t, &rules) {
+        Ok(match self.decide_route(&t) {
             Decision::Service { device, service } => RouteExplanation::Service { device, service },
             Decision::BadInternalName => RouteExplanation::BadInternalName,
             Decision::Rule { index, .. } => RouteExplanation::Rule { index: index as u32 + 1, rule: rules[index].clone() },
@@ -3370,7 +3400,7 @@ impl<T: Transport, S: System> Node<T, S> {
             }
         }
         let target = Target { host: Host::Name(q.name.clone()), port: 0 };
-        let capture = match route::decide(&target, &self.routes.borrow().rules) {
+        let capture = match self.decide_route(&target) {
             Decision::Service { device, .. } => {
                 if self.resolve(&device).is_err() {
                     return dns::error(&q, dns::NXDOMAIN);
@@ -3412,7 +3442,7 @@ impl<T: Transport, S: System> Node<T, S> {
             {
                 Host::Name(pool.lookup(ip)?.to_string())
             }
-            ip if matches!(routing, TunRouting::Application { .. })
+            ip if matches!(routing, TunRouting::Application { .. } | TunRouting::FullCapture)
                 && !ip.is_unspecified()
                 && dst.port() != 0 =>
             {
@@ -3598,7 +3628,7 @@ impl<T: Transport, S: System> Node<T, S> {
 
     /// 按路由接到出口。
     async fn open_outbound(&self, target: &Target, ingress: &str) -> Result<OpenedProxy<'_, T, S>, ProxyFail> {
-        let decision = route::decide(target, &self.routes.borrow().rules);
+        let decision = self.decide_route(target);
         let trace = self.flow_trace(ingress, FlowProtocol::Tcp, target, None, &decision, false);
         self.open_recorded_outbound(target, decision, TunRouting::FakeIp, trace).await
     }
