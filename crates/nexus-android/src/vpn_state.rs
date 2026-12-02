@@ -266,13 +266,24 @@ pub fn view(facts: &ShellFacts, runtime: &Runtime, core: &Core) -> StatusView {
         text.push_str(" · 本地代理引擎托管中");
     }
     let alert = should_alert(facts.prev_state, state);
+    // 提醒的第一行用用户的话说清楚发生了什么、Nexus 在做什么；技术原因（截断、只取第一行）放第二行。
     let alert_text = alert.then(|| {
-        let reason = match runtime {
-            _ if !facts.has_network => "没有可用网络".to_string(),
-            Runtime::Exited { error } => short(error, 80),
-            _ => "核心运行时已停止".to_string(),
+        if !facts.has_network {
+            return "手机现在没有可用网络，Nexus 会在网络恢复后自动重新连接。".to_string();
+        }
+        let when = match action {
+            Action::Restart { delay_ms } if delay_ms >= 1_000 => format!("{} 秒后", delay_ms / 1_000),
+            _ => "马上重试".to_string(),
         };
-        format!("Nexus 连接已断开：{reason}。正在自动重连")
+        let mut text = format!("与个人网络的连接中断了，Nexus 正在自动重连（{when}）。重连期间流量暂停，不会绕过 VPN。");
+        if let Runtime::Exited { error } = runtime {
+            let first = error.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+            if !first.is_empty() {
+                text.push_str("\n详情：");
+                text.push_str(&short(first, 60));
+            }
+        }
+        text
     });
     StatusView {
         ok: true,
@@ -314,6 +325,8 @@ pub enum StartTrigger {
     Sticky,
     /// 开机广播。
     Boot,
+    /// 应用升级后（`MY_PACKAGE_REPLACED`）：升级会结束原进程和 VPN，规则与开机相同。
+    Upgrade,
 }
 
 impl StartTrigger {
@@ -323,6 +336,7 @@ impl StartTrigger {
             "always_on" => Some(StartTrigger::AlwaysOn),
             "sticky" => Some(StartTrigger::Sticky),
             "boot" => Some(StartTrigger::Boot),
+            "upgrade" => Some(StartTrigger::Upgrade),
             _ => None,
         }
     }
@@ -330,12 +344,12 @@ impl StartTrigger {
 
 /// 要不要自动启动 VPN。`pref` 是 `VPN_ENABLED` 偏好：没写过时为 `None`。
 /// 用户启动和系统 Always-on 总是启动；粘性重启只在用户明确停用后不启动（保持原有行为）；
-/// 开机只在用户上次开着 VPN 时启动。
+/// 开机和应用升级后只在用户上次开着 VPN 时启动。
 pub fn should_auto_start(trigger: StartTrigger, pref: Option<bool>) -> bool {
     match trigger {
         StartTrigger::User | StartTrigger::AlwaysOn => true,
         StartTrigger::Sticky => pref != Some(false),
-        StartTrigger::Boot => pref == Some(true),
+        StartTrigger::Boot | StartTrigger::Upgrade => pref == Some(true),
     }
 }
 
@@ -497,16 +511,36 @@ mod tests {
         let v = view(&ShellFacts { prev_state: Some(State::Connected), ..facts() }, &exited(), &Core::Unreachable);
         assert!(v.alert);
         let text = v.alert_text.unwrap();
-        assert!(text.contains("网卡：Bad file descriptor"), "{text}");
+        // 第一行用用户的话说清楚发生了什么、Nexus 在做什么；技术原因只放第二行。
+        let mut lines = text.lines();
+        assert_eq!(
+            lines.next(),
+            Some("与个人网络的连接中断了，Nexus 正在自动重连（1 秒后）。重连期间流量暂停，不会绕过 VPN。")
+        );
+        assert_eq!(lines.next(), Some("详情：网卡：Bad file descriptor"));
+        assert_eq!(lines.next(), None);
+        // 没有错误原因时只有一行。
+        let v = view(&ShellFacts { prev_state: Some(State::Connected), ..facts() }, &Runtime::Idle, &Core::Unreachable);
+        assert!(!v.alert_text.unwrap().contains('\n'));
         let v = view(&ShellFacts { prev_state: Some(State::Connected), ..facts() }, &Runtime::Running, &joined(1, 1, 1, 0));
         assert!(!v.alert && v.alert_text.is_none());
         // 很长的错误截断，避免把整段日志塞进通知。
         let long = Runtime::Exited { error: "x".repeat(500) };
         let v = view(&ShellFacts { prev_state: Some(State::Connected), ..facts() }, &long, &Core::Unreachable);
-        assert!(v.alert_text.unwrap().chars().count() < 160);
-        // 没网时的提醒说明原因。
+        let text = v.alert_text.unwrap();
+        let detail = text.lines().nth(1).unwrap();
+        assert!(detail.chars().count() <= 64 && detail.ends_with('…'), "{detail}");
+        // 多行的错误只取第一行。
+        let multi = Runtime::Exited { error: "连接被拒绝\n  at line 2\n  at line 3".into() };
+        let v = view(&ShellFacts { prev_state: Some(State::Connected), ..facts() }, &multi, &Core::Unreachable);
+        assert_eq!(v.alert_text.unwrap().lines().nth(1), Some("详情：连接被拒绝"));
+        // 没网时说清楚在等网络，不说“正在重连”。
         let v = view(&ShellFacts { prev_state: Some(State::Connected), has_network: false, ..facts() }, &Runtime::Running, &Core::Unreachable);
-        assert!(v.alert && v.alert_text.unwrap().contains("没有可用网络"));
+        assert!(v.alert);
+        assert_eq!(v.alert_text.unwrap(), "手机现在没有可用网络，Nexus 会在网络恢复后自动重新连接。");
+        // 网络刚恢复：马上重试。
+        let back = ShellFacts { prev_state: Some(State::Connected), trigger: Trigger::NetworkAvailable, ..facts() };
+        assert!(view(&back, &Runtime::Idle, &Core::Unreachable).alert_text.unwrap().contains("正在自动重连（马上重试）"));
     }
 
     // FP-R147-04：退避重连计划
@@ -566,6 +600,11 @@ mod tests {
         assert!(should_auto_start(Boot, Some(true)));
         assert!(!should_auto_start(Boot, None));
         assert!(!should_auto_start(Boot, Some(false)));
+        // 应用升级后（MY_PACKAGE_REPLACED）与开机同样的规则。
+        assert!(should_auto_start(Upgrade, Some(true)));
+        assert!(!should_auto_start(Upgrade, None));
+        assert!(!should_auto_start(Upgrade, Some(false)));
+        assert_eq!(StartTrigger::parse("upgrade"), Some(Upgrade));
         assert_eq!(StartTrigger::parse("boot"), Some(Boot));
         assert_eq!(StartTrigger::parse("always_on"), Some(AlwaysOn));
         assert_eq!(StartTrigger::parse("sticky"), Some(Sticky));

@@ -75,6 +75,6 @@ final class NexusCore {
      */
     static native String nativeVpnStatus(String dataDir, String factsJson);
 
-    /** R147：是否自动启动 VPN。trigger 是 user / always_on / sticky / boot；pref 是 VPN_ENABLED（没写过为 -1）。 */
+    /** R147：是否自动启动 VPN。trigger 是 user / always_on / sticky / boot / upgrade；pref 是 VPN_ENABLED（没写过为 -1）。 */
     static native boolean nativeShouldAutoStart(String trigger, int pref);
 }

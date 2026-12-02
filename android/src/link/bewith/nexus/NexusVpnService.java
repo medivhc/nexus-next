@@ -57,6 +57,8 @@ public class NexusVpnService extends VpnService {
     static final String POWER_MODE_FILE = "power_mode.txt";
     /** 开机广播（R147）：只有用户上次开着 VPN 时 BootReceiver 才发。 */
     static final String ACTION_BOOT = "link.bewith.nexus.BOOT";
+    /** ACTION_BOOT 的来源：boot（开机）或 upgrade（应用升级后）。 */
+    static final String EXTRA_AUTO_TRIGGER = "auto_trigger";
     /** 前台常驻通知与断连提醒（R147）。 */
     private static final String STATUS_CHANNEL = "nexus";
     private static final String ALERT_CHANNEL = "nexus_alert";
@@ -123,6 +125,7 @@ public class NexusVpnService extends VpnService {
     private HandlerThread statusThread;
     private volatile Handler statusHandler;
     private volatile String lastState;
+    private String lastText;
     private volatile int reconnectAttempt;
     private volatile boolean hadNetwork;
     private volatile boolean networkBack;
@@ -197,6 +200,9 @@ public class NexusVpnService extends VpnService {
             return START_STICKY;
         }
         String trigger = startTrigger(action, intent == null);
+        if ("boot".equals(trigger) && "upgrade".equals(intent.getStringExtra(EXTRA_AUTO_TRIGGER))) {
+            trigger = "upgrade";
+        }
         if ("user".equals(trigger) || "always_on".equals(trigger)) {
             settings(this).edit().putBoolean(VPN_ENABLED, true).apply();
         }
@@ -207,7 +213,7 @@ public class NexusVpnService extends VpnService {
             return START_STICKY;
         }
         if (!NexusCore.nativeShouldAutoStart(trigger, vpnEnabledPref(this))) {
-            if ("boot".equals(trigger)) {
+            if ("boot".equals(trigger) || "upgrade".equals(trigger)) {
                 // 经 startForegroundService 拉起：先满足前台要求再退出。
                 foreground();
                 stopForeground(true);
@@ -699,7 +705,7 @@ public class NexusVpnService extends VpnService {
         super.onDestroy();
     }
 
-    /** 服务被拉起的方式（R147）：user / always_on / sticky / boot。 */
+    /** 服务被拉起的方式（R147）：user / always_on / sticky / boot（升级后的 upgrade 由 extra 区分）。 */
     static String startTrigger(String action, boolean noIntent) {
         if (noIntent) {
             return "sticky";
@@ -1002,6 +1008,7 @@ public class NexusVpnService extends VpnService {
         boolean proxyEngine = NexusCore.nativeProxyEngineEnabled(getFilesDir().getAbsolutePath());
         String statusText = proxyEngine ? "正在连接… · 本地代理引擎托管中" : "正在连接…";
         Notification n = statusNotification(statusText, "info");
+        Log.i(TAG, "通知：" + statusText);
         if (Build.VERSION.SDK_INT >= 34) {
             startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
         } else {
@@ -1050,6 +1057,7 @@ public class NexusVpnService extends VpnService {
             pendingRestart = null;
         }
         lastState = null;
+        lastText = null;
         try {
             getSystemService(NotificationManager.class).cancel(ALERT_ID);
         } catch (RuntimeException ignored) {
@@ -1151,15 +1159,23 @@ public class NexusVpnService extends VpnService {
             reconnectAttempt = 0;
         }
         lastState = state;
+        String text = view.optString("text");
+        if (!text.equals(lastText)) {
+            // 自动化回归（tools/android_n1_n2_e2e.py）据此核对通知文字的变化。
+            Log.i(TAG, "通知：" + text);
+            lastText = text;
+        }
         NotificationManager nm = getSystemService(NotificationManager.class);
-        nm.notify(STATUS_ID, statusNotification(view.optString("text"), view.optString("level")));
+        nm.notify(STATUS_ID, statusNotification(text, view.optString("level")));
         if (view.optBoolean("alert")) {
             nm.createNotificationChannel(new NotificationChannel(ALERT_CHANNEL, "连接提醒", NotificationManager.IMPORTANCE_DEFAULT));
             Intent open = new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            String alertText = view.optString("alert_text");
+            Log.i(TAG, "断连提醒：" + alertText.replace('\n', ' '));
             nm.notify(ALERT_ID, new Notification.Builder(this, ALERT_CHANNEL)
                 .setContentTitle("Nexus 连接已断开")
-                .setContentText(view.optString("alert_text"))
-                .setStyle(new Notification.BigTextStyle().bigText(view.optString("alert_text")))
+                .setContentText(alertText.split("\n", 2)[0])
+                .setStyle(new Notification.BigTextStyle().bigText(alertText))
                 .setSmallIcon(android.R.drawable.stat_sys_warning)
                 .setAutoCancel(true)
                 .setContentIntent(PendingIntent.getActivity(this, 1, open, PendingIntent.FLAG_IMMUTABLE))

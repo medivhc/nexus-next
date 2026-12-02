@@ -423,7 +423,7 @@ pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeVpnStatus(
     env.new_string(json).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
 }
 
-/// 要不要自动启动 VPN（R147）：`trigger` 是 user / always_on / sticky / boot；`pref` 是 `VPN_ENABLED`，
+/// 要不要自动启动 VPN（R147）：`trigger` 是 user / always_on / sticky / boot / upgrade；`pref` 是 `VPN_ENABLED`，
 /// 没写过时为 -1，否则 0 / 1。不认识的触发不启动。
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeShouldAutoStart(

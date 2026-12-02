@@ -9,7 +9,7 @@
   之后不再更新：未入网、核心还没起来、网络断开、核心运行时异常退出时通知仍显示“已连接”。
 - 核心运行时（`nexus-android` 里的 `nexus` 线程）异常退出后，Java 侧的 `sRunning` 仍为 `true`，没有任何恢复动作；
   VPN 网卡保持建立，流量被黑洞（fail-closed），但用户看不到原因，也不会自动恢复。
-- `VPN_ENABLED` 只被读取（`START_STICKY` 无 intent 重启时），从来没有被写入，默认值 `true`；没有开机自启。
+- `VPN_ENABLED` 只被读取（`START_STICKY` 无 intent 重启时），从来没有被写入，默认值 `true`；没有开机自启，应用升级（会结束原进程和 VPN）后 VPN 也不会回来。
 - 系统 Always-on VPN 以 `android.net.VpnService` 动作拉起服务时走普通启动路径，可以工作，但与粘性重启没有区分。
 
 ## 模型
@@ -36,7 +36,13 @@
 启用本地代理引擎时，文字末尾附 ` · 本地代理引擎托管中`（R142/R143 原有提示保留）。
 
 **断连提示（alert）**：上一次状态为 `connected`、这一次为 `reconnecting` 时 `alert = true`，外壳另发一条会提醒的通知
-（“Nexus 连接已断开”+原因）；回到 `connected` 时撤掉。其他转换不提醒，避免刷屏。
+（标题“Nexus 连接已断开”）；回到 `connected` 时撤掉。其他转换不提醒，避免刷屏。提醒文字从用户角度写：
+
+- 第一行说清楚发生了什么、Nexus 在做什么：
+  - 有网络、运行时退出：`与个人网络的连接中断了，Nexus 正在自动重连（N 秒后 / 马上重试）。重连期间流量暂停，不会绕过 VPN。`
+  - 没有网络：`手机现在没有可用网络，Nexus 会在网络恢复后自动重新连接。`
+- 第二行（只在运行时报了错时有）：`详情：<错误的第一行，最多 60 字，超出以 … 结尾>`。不把多行错误或内部日志原样堆进通知。
+  通知折叠时只显示第一行。
 
 **自动重连动作（action）**：
 
@@ -65,9 +71,10 @@
 | `sticky`（`START_STICKY`，进程被杀后系统重建，intent 为空） | 未写过 / `true` | 启动（保持原有行为） |
 | `sticky` | `false` | 不启动 |
 | `boot`（`BOOT_COMPLETED`） | 只有 `true` | 启动；未写过（从没启动过）或 `false` 不启动 |
+| `upgrade`（`MY_PACKAGE_REPLACED`，应用升级后） | 只有 `true` | 同开机 |
 
 用户在应用里停用 VPN（`ACTION_STOP`）或 VPN 被系统撤销（另一个 VPN 接管，`onRevoke`）时写入 `VPN_ENABLED=false`。
-开机时还要求 `VpnService.prepare()` 返回空（已经授权过），否则不启动（开机广播里不能弹授权框）。
+开机与升级后还要求 `VpnService.prepare()` 返回空（已经授权过），否则不启动（广播里不能弹授权框）。两者都是受保护的系统广播，属于 Android 12+ 允许后台启动前台服务的例外。
 
 ## 功能点（Given / When / Then）
 
@@ -87,6 +94,7 @@
   - Given 上一次状态 `connected`。
   - When 这一次为 `reconnecting`。
   - Then `alert=true`；`connected→connected`、`connecting→reconnecting`、`reconnecting→reconnecting`、`connected→stopped` 都为 `false`。
+  - And 提醒第一行是上面的用户文案（含“正在自动重连（N 秒后/马上重试）”或“等待网络恢复”的意思）；错误原因只在第二行，取第一行并截断到 60 字。
 
 - **FP-R147-04 退避重连计划**
   - Given 运行时异常退出、网卡仍在、用户开启 VPN。
@@ -94,20 +102,23 @@
   - Then `restart` 延迟依次为 1、2、4、8、16、32、60、60 秒；网络刚恢复时延迟 500 ms；没有网络时 `wait_network`；
     用户已停用、网卡未建立、运行时仍在跑时 `none`。
 
-- **FP-R147-05 开机 / Always-on / 粘性重启的自动恢复决策**
+- **FP-R147-05 开机 / 应用升级 / Always-on / 粘性重启的自动恢复决策**
   - Given 上表的触发与偏好组合。
   - When 计算是否自动启动。
-  - Then 与上表一致：开机只在用户上次开着 VPN 时启动；Always-on 总是启动；粘性重启只在用户明确停用后不启动。
+  - Then 与上表一致：开机和应用升级后只在用户上次开着 VPN 时启动；Always-on 总是启动；粘性重启只在用户明确停用后不启动。
 
 - **FP-R147-06 Android 外壳接线（redroid / AOSP）**
   - Given 安装含本改动的 APK 并已入网的 Android 容器。
   - When ① 启动 VPN 后查看通知；② 人为让核心运行时以错误退出（核心线程不能单独被杀；例如 root 下让数据目录暂时不可写，
     使运行时报错退出，再恢复权限）；③ 切换容器网络（断开/恢复默认路由）；④ `am broadcast -a android.intent.action.BOOT_COMPLETED -p link.bewith.nexus`（需 root/adb）；
-    ⑤ 在应用里停用 VPN 后再发开机广播。
+    ⑤ 在应用里停用 VPN 后再发开机广播；⑥ 开着 VPN 时 `adb install -r` 升级应用。
   - Then ① `dumpsys notification` 里 Nexus 前台通知文字依次从“正在连接…”变为“已连接 · …”或“未入网 · …”；
     ② 通知变为“连接已断开，正在重连”并另发提醒，退避后恢复；③ 断网时显示“没有可用网络”，恢复后 15 秒内回到已连接；
-    ④ VPN 自动启动；⑤ 不启动。
-  - 状态：`NOT_RUN`（本次只在 Linux 容器内做了 Rust 单测，没有 Android SDK / redroid）。
+    ④ VPN 自动启动；⑤ 不启动；⑥ 升级后 VPN 自动启动。
+  - 自动化：`tools/android_n1_n2_e2e.py` 覆盖 ①（logcat 里“通知：正在连接…”先于“通知：已连接 · x/y 台设备在线”，
+    且 `dumpsys notification` 的常驻通知文字是真实状态而不是“已连接”）、④（先 `force-stop` 再发开机广播）、⑤、⑥（未加 `--skip-install` 时）；
+    ②③ 仍需手动。
+  - 状态：`NOT_RUN`（本次只在 Linux 容器内做了 Rust 单测和 Java 类型检查，没有 Android SDK / redroid）。
 
 - **FP-R147-07 真机 OEM / Doze**
   - 实体手机上 Always-on VPN、开机自启、蜂窝/Wi-Fi 切换、OEM 省电策略下的恢复。
@@ -119,7 +130,7 @@
 | --- | --- | --- | --- |
 | FP-R147-01～05 | Linux 单元测试 | `cargo test -p nexus-android --lib`（2026-12-02，基线 `main@640fe25`） | `PASS(sim)`：18/18（其中 R147 新增 12 项：`vpn_state::tests::*` 11 项与 `tests::vpn_status_without_a_core`） |
 | Java 外壳类型检查 | Linux javac + Robolectric `android-all-14` 作为 bootclasspath | `javac -source 8 -target 8 -classpath android-all-14.jar $(find android/src -name '*.java')` | 通过（仅类型检查；没有跑 d8/aapt2，没有打 APK） |
-| FP-R147-06 | redroid / AOSP 模拟器 | `tools/build-android.sh x86_64` 后按上面的步骤手动或扩展 `tools/android_n1_n2_e2e.py` | `NOT_RUN` |
+| FP-R147-06 | redroid / AOSP 模拟器 | `tools/build-android.sh x86_64 && cargo build -p nexus-cli && python3 tools/android_n1_n2_e2e.py --serial <设备>`（②③ 手动） | `NOT_RUN` |
 | FP-R147-07 | 实体手机 | — | `BLOCKED(real-device)` |
 
 ## 边界与不做的事
