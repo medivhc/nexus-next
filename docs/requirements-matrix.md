@@ -2,7 +2,7 @@
 
 > **需求定义和实现状态唯一来源：[FEATURES.md](../FEATURES.md)**。本页快照同步截至 2026-12-01，基于 [main@`c150f07`](https://github.com/medivhc/nexus-next/commit/c150f07)（[PR #65](https://github.com/medivhc/nexus-next/pull/65) 与 [PR #67](https://github.com/medivhc/nexus-next/pull/67) 均已合入且 `main` 全量 CI 绿灯）。Issue 与 PR 后续有变动时应同步更新本表。**“已实现/已合入”不等于所有平台的真实设备验收通过。**
 
-当前登记 **125 条需求**，其中 **125 条已实现**。R124–R125 的实现与验证见 [PR #71](https://github.com/medivhc/nexus-next/pull/71)。Product V1 的 R119–R121 已在 [PR #65](https://github.com/medivhc/nexus-next/pull/65) 合入，设备审批入网与发现服务 R122–R123 设计见 [PR #66](https://github.com/medivhc/nexus-next/pull/66)、实现与端到端验收已在 [PR #67](https://github.com/medivhc/nexus-next/pull/67) 合入 `main@c150f07`（官方生产托管发现服务尚未部署）。各环境的状态见 [Product V1 验收记录](feature-points/Product-v1-acceptance.md) 与 [设备审批入网规格与验收](feature-points/device-enrollment-discovery.md)。R95–R99（M12.1 命令行与 MCP、M12.2 网页、M12.3 Android）已实现，见 [#51](https://github.com/medivhc/nexus-next/issues/51)；R116–R118（M12.4 审批补齐与 Vault 注入进程）见 [#57](https://github.com/medivhc/nexus-next/pull/57)；R114、R115（M13.1 网页服务的 WebSocket 和流式回应）见 [#58](https://github.com/medivhc/nexus-next/pull/58)；R113 没有使用。跨平台/真机验收仍见 [#43](https://github.com/medivhc/nexus-next/issues/43)。
+当前登记 **135 条需求**，其中 **135 条已实现**。R126–R135（连通性韧性）见 [PR #72 设计](design-relay-mesh.md) 与 [功能点与验收](feature-points/relay-mesh.md)。R124–R125 的实现与验证见 [PR #71](https://github.com/medivhc/nexus-next/pull/71)。Product V1 的 R119–R121 已在 [PR #65](https://github.com/medivhc/nexus-next/pull/65) 合入，设备审批入网与发现服务 R122–R123 设计见 [PR #66](https://github.com/medivhc/nexus-next/pull/66)、实现与端到端验收已在 [PR #67](https://github.com/medivhc/nexus-next/pull/67) 合入 `main@c150f07`（官方生产托管发现服务尚未部署）。各环境的状态见 [Product V1 验收记录](feature-points/Product-v1-acceptance.md) 与 [设备审批入网规格与验收](feature-points/device-enrollment-discovery.md)。R95–R99（M12.1 命令行与 MCP、M12.2 网页、M12.3 Android）已实现，见 [#51](https://github.com/medivhc/nexus-next/issues/51)；R116–R118（M12.4 审批补齐与 Vault 注入进程）见 [#57](https://github.com/medivhc/nexus-next/pull/57)；R114、R115（M13.1 网页服务的 WebSocket 和流式回应）见 [#58](https://github.com/medivhc/nexus-next/pull/58)；R113 没有使用。跨平台/真机验收仍见 [#43](https://github.com/medivhc/nexus-next/issues/43)。
 
 [PR #46](https://github.com/medivhc/nexus-next/pull/46) 报告在 Android 14 AOSP 模拟器完成双应用分流与切网 E2E，已于 2026-11-29 合入 `main`（`tools/android_proxy_e2e.py`）；这是模拟器结果，真机仍待验。代码完成、PR 合并、测试执行、实机通过是四件不同的事；不能互相替代。
 
@@ -143,6 +143,21 @@
 | --- | --- | --- | --- | --- | --- |
 | R124 | 跨平台节点能力与远程诊断 | 已实现 | [#62](https://github.com/medivhc/nexus-next/issues/62) | [#71](https://github.com/medivhc/nexus-next/pull/71) | `PASS(real)`、`PASS(sim)`、`PASS(netns)`、`PASS(redroid)`、`PASS(chromium)`。Android 真机网络切换待验。[验收记录](feature-points/remote-node-management.md) |
 | R125 | 跨平台联网策略的下发、生效与回滚 | 已实现 | [#43](https://github.com/medivhc/nexus-next/issues/43) | [#71](https://github.com/medivhc/nexus-next/pull/71) | 真套接字和仿真已验证权限、预检、回滚和双端重启后的离线补发。Linux netns 与 Android redroid 已实测按应用 TCP/UDP、热更新及本机 VPN 确认。[验收记录](feature-points/remote-node-management.md) |
+
+## 连通性韧性（R126–R135）
+
+| 编号 | 需求 | 状态 | Issue | PR | 验收与限制 |
+| --- | --- | --- | --- | --- | --- |
+| R126 | 根签名的连接配置 | 已实现 | - | [#72](https://github.com/medivhc/nexus-next/pull/72) | `PASS(sim)`、`PASS(unit)`。[验收记录](feature-points/relay-mesh.md) |
+| R127 | 中继候选池与故障切换 | 已实现 | - | [#72](https://github.com/medivhc/nexus-next/pull/72) | `PASS(real-iroh-loopback)`：退出约 3 秒、黑洞约 6 秒恢复。公网多地域中继 `NOT_RUN`。 |
+| R128 | 中继探测 | 已实现 | - | [#72](https://github.com/medivhc/nexus-next/pull/72) | `PASS(real-iroh-loopback)`、`PASS(sim)`。 |
+| R129 | 成员中继只准入名册成员 | 已实现 | - | [#72](https://github.com/medivhc/nexus-next/pull/72) | `PASS(real-iroh-loopback)`。跨主机 `NOT_RUN`。 |
+| R130 | 碰头服务候选池 | 已实现 | - | [#72](https://github.com/medivhc/nexus-next/pull/72) | `PASS(sim)`。真实多服务 `NOT_RUN`。 |
+| R131 | 局域网候选不外泄 | 已实现 | - | [#72](https://github.com/medivhc/nexus-next/pull/72) | `PASS(unit)`、`PASS(sim)`。 |
+| R132 | Peer Transit | 已实现 | - | [#72](https://github.com/medivhc/nexus-next/pull/72) | `PASS(real-iroh-loopback)` 端到端转发与上限；`PASS(sim)`、`PASS(real)` 授权与 agent 拒绝。真实 NAT 环境 `NOT_RUN`。 |
+| R133 | 可达性通告 | 已实现 | - | [#72](https://github.com/medivhc/nexus-next/pull/72) | `PASS(sim)`、`PASS(real)`。 |
+| R134 | 连通性诊断与结构化事件 | 已实现 | - | [#72](https://github.com/medivhc/nexus-next/pull/72) | `PASS(sim)`、`PASS(real)`。 |
+| R135 | LAN Gateway 与经网关入网 | 已实现 | - | [#72](https://github.com/medivhc/nexus-next/pull/72) | `PASS(sim)`（断网隔离）、`PASS(real)`（流程）。多主机局域网广播 `NOT_RUN`。 |
 
 ## 需求追踪规则
 

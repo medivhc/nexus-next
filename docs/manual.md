@@ -1148,6 +1148,55 @@ nexus doctor --json
 
 跨网络的实际表现（直连还是中继、上手要多久）可以按 `docs/real-network-check.md` 的清单测一遍。
 
+### 连通性：中继池、转接、网关（R126–R135）
+
+查看本机的连通性诊断、最近的连通性事件、中继候选和转接状态：
+
+```sh laptop
+nexus doctor --node laptop
+nexus doctor --events 20
+nexus relay ls
+nexus rendezvous ls
+nexus transit status
+nexus gateway
+```
+
+`doctor --node <设备>` 也可以读别的设备（需要管理设备或管理诊断权限）：中继候选分已配置、可拨号、当前活跃和最近失败，到每台设备的路径都给出归因和证据，证据不足时说「证据不足」。
+
+管理设备维护网络的中继和碰头服务候选，修改后由根密钥签名下发给所有设备；`add` 先探测，探测失败的不入池：
+
+```sh
+nexus relay add https://relay-a.example.com --region sh
+nexus relay add https://relay-b.example.com --priority 50
+nexus relay probe relay-a.example.com     # TCP、中继握手、真实转发，逐步报告
+nexus relay add http://192.168.1.2:3340 --lan 192.168.1.0/24 --insecure   # 只在这个网段内使用
+nexus rendezvous add https://pkarr.example.com
+nexus daemon --relay https://relay-a.example.com --relay https://relay-b.example.com   # 启动参数里的中继池
+nexus daemon --serve-relay --relay-bind 0.0.0.0:3340   # 本机提供只准入名册成员的中继
+```
+
+home relay 故障（退出或不通）时设备在 10 秒内换到下一个候选，故障的中继在后台退避探测，恢复后放回。
+
+**转接（Peer Transit）**：直连和中继都不通时，可以经一台共同在线的设备转接，端到端加密不变，中间的设备只转发密文。承担转接的设备要自己打开，还要管理设备授权：
+
+```sh
+nexus transit enable --max-connections 4 --max-bandwidth 10MB/s   # 在 home 上
+nexus transit policy --servers home        # 在管理设备上；any 表示任何成员，disabled 关闭
+nexus transit policy --deny home           # 撤销 home 的转接服务权限
+nexus transit connect nas --via home       # 在 laptop 上；省略 --via 时按可达性通告自动选
+nexus transit reachability                 # 管理设备看全网可达性矩阵
+```
+
+**LAN Gateway**：新设备所在的局域网连不上管理设备时，让局域网里一台已入网的设备当网关：
+
+```sh
+nexus daemon --gateway          # 或在运行中的设备上 nexus gateway on
+nexus join --via lan            # 在新设备上：收听局域网里的网关广播；也可以给出 nexus gateway 输出的票据
+nexus device approve <加入码>   # 在管理设备上照常批准，邀请经网关转交
+```
+
+经网关入网仍然要管理设备批准；新设备只接受包含这个网关的名册。在不可信的局域网里请用票据明确指定网关。
+
 ## 18. 退出码
 
 | 码 | 含义 |
