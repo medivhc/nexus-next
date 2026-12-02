@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod approval;
 pub mod authz;
+pub mod connectivity;
 pub mod crypto;
 pub mod enrollment;
 pub mod joincode;

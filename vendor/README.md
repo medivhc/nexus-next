@@ -23,3 +23,4 @@ M11.5 起完整节点和 Android 的用户态协议栈 ipstack 1.0.1 也在这�
 | 直连都可疑时 Backup 路径（中继、计费的接口）也算健康路径：在途的数据马上转过去 | noq-proto `src/connection/mod.rs`（`nexus_has_healthy_path_besides`） | 直连都断时原来要等直连被放弃（5 秒）才在中继上重发（M11.4） |
 | BBR 的应用受限标记：上一段受限的数据送达时，现在仍受限就重新标记（原来是 `else if`） | noq-proto `src/congestion/bbr3/mod.rs`（`on_end_acks`） | 零星的交互流量被当成带宽到顶，起步阶段过早结束，批量传输开头几秒只有一半速度（M11.4） |
 | 收到对方的 FIN 只结束读方向、不替本端发 FIN；本端 shutdown 且在途数据都被确认后才发；FIN 可以带数据；去掉 CLOSE_WAIT 超时强行发 FIN；本端先关时对方的 FIN 立刻结束读方向；没 shutdown 就丢掉的连接发 RST | ipstack `src/stream/tcp.rs`（`HalfClose`） | TCP 半关闭：`echo ... \| nc` 收不到回应（M11.5，R89） |
+| Peer Transit 的自定义传输（`NEXUS_TRANSIT_TRANSPORT_ID`）按 backup 选择，再加 50ms 劣势；`with_rtt_disadvantage` 去掉测试限定 | iroh `src/lib.rs`、`src/socket/biased_rtt_path_selector.rs` | 经另一台设备转接是最后一级兜底：中继可用时优先中继，直连恢复后立刻回到直连（R132） |

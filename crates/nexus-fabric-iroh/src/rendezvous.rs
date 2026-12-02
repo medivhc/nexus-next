@@ -24,6 +24,7 @@ fn io_err(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
 
+#[derive(Clone)]
 pub(crate) struct Client {
     http: PkarrRelayClient,
 }

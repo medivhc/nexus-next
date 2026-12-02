@@ -305,6 +305,9 @@ pub mod unstable_net_report {
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_utils;
 
+/// NEXUS: Peer Transit（R132）自定义传输的标识。这种地址的路径按 backup 选择，排在中继之后。
+pub const NEXUS_TRANSIT_TRANSPORT_ID: u64 = 0x6e78_7472;
+
 /// NEXUS: 设置按流量计费的本机地址（整个进程）。从这些地址出去的直连路径只在没有别的直连路径时承担数据，
 /// 交互流量的冗余副本照样经过它们。几秒内（下一次检查连接时）生效。
 #[cfg(not(wasm_browser))]

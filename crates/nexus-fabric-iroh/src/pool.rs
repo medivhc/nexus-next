@@ -1,0 +1,442 @@
+//! 中继池与碰头服务池（R127–R130）：多候选中继的探测、成员中继的准入、多碰头服务的发布与查询。
+
+use crate::rendezvous;
+use iroh::endpoint::presets;
+use iroh::{Endpoint, EndpointAddr, RelayMode, RelayUrl, SecretKey, Watcher};
+use nexus_core_proto::NodeId;
+use nexus_fabric::{EndpointProbe, RendezvousRuntime};
+use nexus_wire::connectivity::ProbeStep;
+use std::collections::{HashMap, HashSet};
+use std::io;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const PROBE_ALPN: &[u8] = b"nexus/relay-probe/1";
+/// 单个探测步骤的上限。
+const PROBE_STEP_TIMEOUT: Duration = Duration::from_secs(8);
+/// 成员中继上每台设备的并发连接上限。
+pub const RELAY_MAX_CONNECTIONS_PER_NODE: usize = 8;
+
+fn io_err(e: impl std::fmt::Display) -> io::Error {
+    io::Error::other(e.to_string())
+}
+
+fn step(name: &str, ok: bool, started: Instant, detail: impl Into<String>) -> ProbeStep {
+    ProbeStep { name: name.into(), ok, elapsed_ms: Some(started.elapsed().as_millis().min(u32::MAX as u128) as u32), detail: detail.into() }
+}
+
+/// 中继地址的主机和端口（http 默认 80，https 默认 443）。
+fn host_port(url: &RelayUrl) -> Option<(String, u16)> {
+    let host = url.host_str()?.trim_start_matches('[').trim_end_matches(']').to_string();
+    let port = url.port_or_known_default()?;
+    Some((host, port))
+}
+
+/// 探测一个中继（R128）：
+/// 1. `tcp`：TCP 握手；
+/// 2. `relay_handshake`：两个临时端点以它为唯一中继完成 TLS（https 时）与中继握手、分配到它；
+/// 3. `relay_forward`：两个只经中继的临时端点之间一次真实的端到端加密往返。
+pub async fn probe_relay(url: &str, seeds: [[u8; 32]; 2], extra_roots: &[rustls_pki_types::CertificateDer<'static>]) -> EndpointProbe {
+    let mut steps = Vec::new();
+    let url: RelayUrl = match url.parse() {
+        Ok(u) => u,
+        Err(e) => {
+            steps.push(ProbeStep { name: "parse".into(), ok: false, elapsed_ms: None, detail: format!("地址无效：{e}") });
+            return EndpointProbe { ok: false, steps, rtt_ms: None };
+        }
+    };
+    let Some((host, port)) = host_port(&url) else {
+        steps.push(ProbeStep { name: "parse".into(), ok: false, elapsed_ms: None, detail: "地址里没有主机".into() });
+        return EndpointProbe { ok: false, steps, rtt_ms: None };
+    };
+    let started = Instant::now();
+    match tokio::time::timeout(PROBE_STEP_TIMEOUT, tokio::net::TcpStream::connect((host.as_str(), port))).await {
+        Ok(Ok(_)) => steps.push(step("tcp", true, started, format!("{host}:{port}"))),
+        Ok(Err(e)) => {
+            steps.push(step("tcp", false, started, format!("{host}:{port}：{e}")));
+            return EndpointProbe { ok: false, steps, rtt_ms: None };
+        }
+        Err(_) => {
+            steps.push(step("tcp", false, started, format!("{host}:{port}：超时（黑洞或被丢弃）")));
+            return EndpointProbe { ok: false, steps, rtt_ms: None };
+        }
+    }
+    let started = Instant::now();
+    let bind = |seed: [u8; 32]| {
+        let url = url.clone();
+        async move {
+            let mut b = Endpoint::builder(presets::Minimal)
+                .secret_key(SecretKey::from_bytes(&seed))
+                .alpns(vec![PROBE_ALPN.to_vec()])
+                .relay_mode(RelayMode::Custom(iroh::RelayMap::from(iroh::RelayConfig::new(url, None))))
+                .clear_ip_transports();
+            if !extra_roots.is_empty() {
+                b = b.ca_tls_config(iroh::tls::CaTlsConfig::embedded().with_extra_roots(extra_roots.to_vec()));
+            }
+            b.bind().await.map_err(io_err)
+        }
+    };
+    let (a, b) = match tokio::join!(bind(seeds[0]), bind(seeds[1])) {
+        (Ok(a), Ok(b)) => (a, b),
+        (Err(e), _) | (_, Err(e)) => {
+            steps.push(step("relay_handshake", false, started, format!("临时端点创建失败：{e}")));
+            return EndpointProbe { ok: false, steps, rtt_ms: None };
+        }
+    };
+    let homed = |ep: &Endpoint| {
+        let mut w = ep.home_relay_status();
+        async move {
+            loop {
+                let v = w.get();
+                if v.iter().any(|s| s.is_connected()) {
+                    return Ok(());
+                }
+                if let Some(err) = v.iter().find_map(|s| s.last_error().map(|e| format!("{e:#}"))) {
+                    return Err(err);
+                }
+                if w.updated().await.is_err() {
+                    return Err("端点已关闭".to_string());
+                }
+            }
+        }
+    };
+    let handshake = tokio::time::timeout(PROBE_STEP_TIMEOUT, async { tokio::try_join!(homed(&a), homed(&b)) }).await;
+    match handshake {
+        Ok(Ok(_)) => steps.push(step("relay_handshake", true, started, "两个临时端点都以它为 home relay")),
+        Ok(Err(e)) => {
+            steps.push(step("relay_handshake", false, started, e));
+            a.close().await;
+            b.close().await;
+            return EndpointProbe { ok: false, steps, rtt_ms: None };
+        }
+        Err(_) => {
+            steps.push(step("relay_handshake", false, started, "超时：中继没有完成握手（TLS 或中继协议）"));
+            a.close().await;
+            b.close().await;
+            return EndpointProbe { ok: false, steps, rtt_ms: None };
+        }
+    }
+    let started = Instant::now();
+    let server = async {
+        let incoming = b.accept().await.ok_or_else(|| io_err("端点关闭"))?;
+        let conn = incoming.await.map_err(io_err)?;
+        let (mut send, mut recv) = conn.accept_bi().await.map_err(io_err)?;
+        let mut buf = [0u8; 16];
+        recv.read_exact(&mut buf).await.map_err(io_err)?;
+        send.write_all(&buf).await.map_err(io_err)?;
+        send.finish().map_err(io_err)?;
+        conn.closed().await;
+        Ok::<_, io::Error>(())
+    };
+    let client = async {
+        let addr = EndpointAddr::new(b.id()).with_relay_url(url.clone());
+        let conn = a.connect(addr, PROBE_ALPN).await.map_err(io_err)?;
+        let (mut send, mut recv) = conn.open_bi().await.map_err(io_err)?;
+        let ping = Instant::now();
+        send.write_all(b"nexus-relay-prob").await.map_err(io_err)?;
+        let mut buf = [0u8; 16];
+        recv.read_exact(&mut buf).await.map_err(io_err)?;
+        let rtt = ping.elapsed();
+        conn.close(0u32.into(), b"done");
+        if &buf != b"nexus-relay-prob" {
+            return Err(io_err("回显内容不一致"));
+        }
+        Ok(rtt)
+    };
+    let forward = tokio::time::timeout(PROBE_STEP_TIMEOUT, async {
+        tokio::select! {
+            r = client => r,
+            r = server => r.and(Err(io_err("对端提前结束"))),
+        }
+    })
+    .await;
+    let result = match forward {
+        Ok(Ok(rtt)) => {
+            let ms = rtt.as_millis().min(u32::MAX as u128) as u32;
+            steps.push(step("relay_forward", true, started, format!("端到端加密往返 {ms}ms")));
+            EndpointProbe { ok: true, steps, rtt_ms: Some(ms) }
+        }
+        Ok(Err(e)) => {
+            steps.push(step("relay_forward", false, started, format!("转发失败：{e}")));
+            EndpointProbe { ok: false, steps, rtt_ms: None }
+        }
+        Err(_) => {
+            steps.push(step("relay_forward", false, started, "超时：中继没有转发数据（可能拒绝了未授权端点）"));
+            EndpointProbe { ok: false, steps, rtt_ms: None }
+        }
+    };
+    a.close().await;
+    b.close().await;
+    result
+}
+
+/// 成员中继的准入名单（R129）：名册里的设备和管理设备临时准入的探测端点。
+#[derive(Clone, Debug, Default)]
+pub struct Admission {
+    inner: Arc<Mutex<AdmissionInner>>,
+}
+
+#[derive(Debug, Default)]
+struct AdmissionInner {
+    members: HashSet<[u8; 32]>,
+    probes: HashMap<[u8; 32], Instant>,
+    connections: HashMap<[u8; 32], usize>,
+    denied: u64,
+    last_denied: Option<String>,
+}
+
+impl Admission {
+    pub fn set_members(&self, members: &[NodeId]) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.members = members.iter().map(|n| n.0).collect();
+    }
+
+    pub fn admit_probe(&self, keys: &[NodeId], ttl: Duration) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let until = Instant::now() + ttl;
+        let now = Instant::now();
+        g.probes.retain(|_, t| *t > now);
+        for k in keys {
+            g.probes.insert(k.0, until);
+        }
+    }
+
+    /// 是否准入 `id`：名册成员或未过期的探测端点，且没有超过每台设备的连接上限。
+    pub fn check(&self, id: [u8; 32]) -> Result<(), String> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let member = g.members.contains(&id);
+        let probe = g.probes.get(&id).is_some_and(|t| *t > now);
+        let result = if !member && !probe {
+            Err("不是本网络名册里的设备：成员中继不提供匿名转发".to_string())
+        } else if g.connections.get(&id).copied().unwrap_or(0) >= RELAY_MAX_CONNECTIONS_PER_NODE {
+            Err(format!("超过每台设备 {RELAY_MAX_CONNECTIONS_PER_NODE} 条中继连接的上限"))
+        } else {
+            *g.connections.entry(id).or_insert(0) += 1;
+            Ok(())
+        };
+        if let Err(e) = &result {
+            g.denied += 1;
+            g.last_denied = Some(format!("{}：{e}", NodeId(id).short()));
+        }
+        result
+    }
+
+    fn release(&self, id: [u8; 32]) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = g.connections.get_mut(&id) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                g.connections.remove(&id);
+            }
+        }
+    }
+
+    /// (拒绝次数, 最近一次拒绝)
+    pub fn denials(&self) -> (u64, Option<String>) {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (g.denied, g.last_denied.clone())
+    }
+}
+
+impl iroh_relay::server::AccessControl for Admission {
+    async fn on_connect(&self, request: &iroh_relay::server::ClientRequest) -> iroh_relay::server::Access {
+        match self.check(*request.endpoint_id().as_bytes()) {
+            Ok(()) => iroh_relay::server::Access::Allow,
+            Err(reason) => iroh_relay::server::Access::Deny { reason: Some(reason) },
+        }
+    }
+
+    fn on_disconnect(&self, endpoint_id: iroh::EndpointId, _connection_id: iroh_relay::server::ConnectionId) {
+        self.release(*endpoint_id.as_bytes());
+    }
+}
+
+/// 设备自己运行的成员中继（`daemon --serve-relay`，R129）。
+pub struct MemberRelay {
+    server: iroh_relay::server::Server,
+}
+
+impl MemberRelay {
+    /// 在 `bind` 上以 http 提供中继，只准入 `admission` 里的端点。
+    pub async fn spawn(bind: SocketAddr, admission: Admission) -> io::Result<Self> {
+        let mut relay = iroh_relay::server::RelayConfig::new(bind);
+        relay.access = Arc::new(admission);
+        let mut config = iroh_relay::server::ServerConfig::default();
+        config.relay = Some(relay);
+        let server = iroh_relay::server::Server::spawn(config).await.map_err(io_err)?;
+        Ok(Self { server })
+    }
+
+    pub fn addr(&self) -> Option<SocketAddr> {
+        self.server.http_addr()
+    }
+
+    pub async fn shutdown(self) {
+        let _ = self.server.shutdown().await;
+    }
+}
+
+/// 碰头服务池里的一个服务（R130）。
+pub(crate) struct RendezvousSlot {
+    pub(crate) url: String,
+    pub(crate) client: rendezvous::Client,
+    pub(crate) ok_at: Option<Instant>,
+    pub(crate) error: Option<(Instant, String)>,
+}
+
+impl RendezvousSlot {
+    pub(crate) fn runtime(&self) -> RendezvousRuntime {
+        RendezvousRuntime {
+            url: self.url.clone(),
+            ok_ago_ms: self.ok_at.map(|t| t.elapsed().as_millis() as u64),
+            error: self.error.as_ref().map(|(t, e)| (t.elapsed().as_millis() as u64, e.clone())),
+        }
+    }
+}
+
+/// 碰头服务池：短加入码发布到全部服务，查询时并行，任意一个返回有效记录即可。
+#[derive(Default)]
+pub(crate) struct RendezvousPool {
+    pub(crate) slots: Vec<RendezvousSlot>,
+}
+
+impl RendezvousPool {
+    fn record(&mut self, url: &str, result: Result<(), String>) {
+        if let Some(slot) = self.slots.iter_mut().find(|s| s.url == url) {
+            match result {
+                Ok(()) => slot.ok_at = Some(Instant::now()),
+                Err(e) => slot.error = Some((Instant::now(), e)),
+            }
+        }
+    }
+}
+
+/// 把 `data` 发布到池里的每个服务。至少一个成功即成功；全部失败时返回汇总的错误。
+pub(crate) async fn pool_put(pool: &std::cell::RefCell<RendezvousPool>, seed: [u8; 32], data: Vec<u8>) -> io::Result<()> {
+    let jobs: Vec<_> = {
+        let p = pool.borrow();
+        if p.slots.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "启动时关闭了地址发现，也没有用 --rendezvous 指定"));
+        }
+        p.slots.iter().map(|s| (s.url.clone(), s.client.clone())).collect()
+    };
+    let results = futures_util::future::join_all(jobs.into_iter().map(|(url, client)| {
+        let data = data.clone();
+        async move { (url, tokio::time::timeout(PROBE_STEP_TIMEOUT, client.put(seed, data)).await) }
+    }))
+    .await;
+    let mut errors = Vec::new();
+    let mut any = false;
+    let mut p = pool.borrow_mut();
+    for (url, r) in results {
+        match r {
+            Ok(Ok(())) => {
+                any = true;
+                p.record(&url, Ok(()));
+            }
+            Ok(Err(e)) => {
+                errors.push(format!("{url}：{e}"));
+                p.record(&url, Err(e.to_string()));
+            }
+            Err(_) => {
+                errors.push(format!("{url}：超时"));
+                p.record(&url, Err("超时".into()));
+            }
+        }
+    }
+    if any {
+        Ok(())
+    } else {
+        Err(io_err(format!("所有碰头服务都失败：{}", errors.join("；"))))
+    }
+}
+
+/// 并行查询池里的服务：第一个返回有效记录的即为结果；都没有记录时为 None；全部出错时报错。
+pub(crate) async fn pool_get(pool: &std::cell::RefCell<RendezvousPool>, seed: [u8; 32]) -> io::Result<Option<Vec<u8>>> {
+    let jobs: Vec<_> = {
+        let p = pool.borrow();
+        if p.slots.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "启动时关闭了地址发现，也没有用 --rendezvous 指定"));
+        }
+        p.slots.iter().map(|s| (s.url.clone(), s.client.clone())).collect()
+    };
+    let mut pending: futures_util::stream::FuturesUnordered<_> = jobs
+        .into_iter()
+        .map(|(url, client)| async move { (url, tokio::time::timeout(PROBE_STEP_TIMEOUT, client.get(seed)).await) })
+        .collect();
+    use futures_util::StreamExt;
+    let mut errors = Vec::new();
+    let mut none = false;
+    while let Some((url, r)) = pending.next().await {
+        match r {
+            Ok(Ok(Some(data))) => {
+                pool.borrow_mut().record(&url, Ok(()));
+                return Ok(Some(data));
+            }
+            Ok(Ok(None)) => {
+                pool.borrow_mut().record(&url, Ok(()));
+                none = true;
+            }
+            Ok(Err(e)) => {
+                pool.borrow_mut().record(&url, Err(e.to_string()));
+                errors.push(format!("{url}：{e}"));
+            }
+            Err(_) => {
+                pool.borrow_mut().record(&url, Err("超时".into()));
+                errors.push(format!("{url}：超时"));
+            }
+        }
+    }
+    if none {
+        Ok(None)
+    } else {
+        Err(io_err(format!("所有碰头服务都失败：{}", errors.join("；"))))
+    }
+}
+
+/// 探测碰头服务（R130）：发布一条临时记录再查回来。
+pub async fn probe_rendezvous(url: &str, ep: &Endpoint, seed: [u8; 32]) -> EndpointProbe {
+    let mut steps = Vec::new();
+    let client = match rendezvous::Client::new(url, ep) {
+        Ok(c) => c,
+        Err(e) => {
+            steps.push(ProbeStep { name: "parse".into(), ok: false, elapsed_ms: None, detail: e.to_string() });
+            return EndpointProbe { ok: false, steps, rtt_ms: None };
+        }
+    };
+    let token = seed[..8].to_vec();
+    let started = Instant::now();
+    match tokio::time::timeout(PROBE_STEP_TIMEOUT, client.put(seed, token.clone())).await {
+        Ok(Ok(())) => steps.push(step("publish", true, started, "发布临时签名记录")),
+        Ok(Err(e)) => {
+            steps.push(step("publish", false, started, e.to_string()));
+            return EndpointProbe { ok: false, steps, rtt_ms: None };
+        }
+        Err(_) => {
+            steps.push(step("publish", false, started, "超时"));
+            return EndpointProbe { ok: false, steps, rtt_ms: None };
+        }
+    }
+    let started = Instant::now();
+    match tokio::time::timeout(PROBE_STEP_TIMEOUT, client.get(seed)).await {
+        Ok(Ok(Some(back))) if back == token => {
+            let ms = started.elapsed().as_millis() as u32;
+            steps.push(step("resolve", true, started, "查回同一条记录"));
+            EndpointProbe { ok: true, steps, rtt_ms: Some(ms) }
+        }
+        Ok(Ok(_)) => {
+            steps.push(step("resolve", false, started, "查回的记录不一致或不存在"));
+            EndpointProbe { ok: false, steps, rtt_ms: None }
+        }
+        Ok(Err(e)) => {
+            steps.push(step("resolve", false, started, e.to_string()));
+            EndpointProbe { ok: false, steps, rtt_ms: None }
+        }
+        Err(_) => {
+            steps.push(step("resolve", false, started, "超时"));
+            EndpointProbe { ok: false, steps, rtt_ms: None }
+        }
+    }
+}

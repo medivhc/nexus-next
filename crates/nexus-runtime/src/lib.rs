@@ -33,6 +33,7 @@ use nexus_wire::{
     RouteExplanation, WireError, WIRE_VERSION,
 };
 mod approval;
+mod connectivity;
 mod datagrams;
 mod drive;
 mod enrollment;
@@ -487,6 +488,7 @@ fn required_action(body: &Request, node: &str) -> Result<Option<Action>, WireErr
             }));
         }
         Request::RosterPush { .. }
+        | Request::Connectivity(_)
         | Request::RootRotate { .. }
         | Request::JoinOffer { .. }
         | Request::WebEnroll { .. }
@@ -727,6 +729,8 @@ pub struct Node<T, S: System> {
     enrollment_delivery_lock: tokio::sync::Mutex<()>,
     /// 自适应选路的测量和当前选择（R108，只在内存里）。
     paths: RefCell<adaptive::PathMonitor>,
+    /// 连通性韧性（R126–R134）：连接配置、候选池状态、转接和事件。
+    connectivity: RefCell<connectivity::ConnectivityState>,
 }
 
 impl<T: Transport, S: System> Node<T, S> {
@@ -778,6 +782,7 @@ impl<T: Transport, S: System> Node<T, S> {
             discovery_config_lock: tokio::sync::Mutex::new(()),
             enrollment_delivery_lock: tokio::sync::Mutex::new(()),
             paths: RefCell::new(adaptive::PathMonitor::default()),
+            connectivity: RefCell::new(connectivity::ConnectivityState::load(&system)?),
             routes: RefCell::new(routes),
             dns_rules: RefCell::new(dns_rules),
             http_rules: RefCell::new(http_rules),
@@ -950,6 +955,7 @@ impl<T: Transport, S: System> Node<T, S> {
         self.adopt_sessions().await;
         let mut tasks: FuturesUnordered<Task<'_>> = FuturesUnordered::new();
         tasks.push(Box::pin(self.follow_anchor()));
+        tasks.push(Box::pin(self.follow_connectivity()));
         tasks.push(Box::pin(self.follow_managed_publications()));
         tasks.push(Box::pin(self.follow_enrollment()));
         tasks.push(Box::pin(self.retry_enrollment_deliveries()));
@@ -1192,6 +1198,10 @@ impl<T: Transport, S: System> Node<T, S> {
                 }
                 Err(e) => Response::Error(e),
             });
+        }
+        // 连通性请求（R126–R134）：配置推送只靠根签名，其余只接受名册里的设备身份。
+        if let Request::Connectivity(req) = body {
+            return Dispatch::Reply(self.handle_connectivity_rpc(peer, &header.principal, req));
         }
         let mine = self.roster_version();
         // 浏览器没有名册：不交换版本。
@@ -1504,7 +1514,11 @@ impl<T: Transport, S: System> Node<T, S> {
         let Some(roster) = roster else { return Ok(()) };
         let body = Request::RosterPush { roster, addrs };
         match self.request_once(to, Proto::Rpc, Principal::Device, body).await?.0 {
-            Response::Ok => Ok(()),
+            Response::Ok => {
+                // 连接配置跟着名册走：新加入或错过推送的设备也拿到（旧版本不认识，忽略）。
+                let _ = self.push_connectivity(to).await;
+                Ok(())
+            }
             other => Err(io::Error::other(format!("推送名册失败：{other:?}"))),
         }
     }
@@ -1635,6 +1649,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 self.vault_rotate_needed(device.as_deref()).map(CtlResponse::VaultRotateNeeded)
             }
             CtlRequest::AnchorSet { url } => self.anchor_set(url).await.map(CtlResponse::Anchor),
+            CtlRequest::Connectivity(req) => self.ctl_connectivity(req).await,
             CtlRequest::Connect { node, name } => return self.connect(&node, &name, agent, server).await,
             CtlRequest::Publish { name, addr, proto, env } => self.publish(name, addr, proto, env).map(|path| CtlResponse::Published { path }),
             CtlRequest::Unpublish { name } => self.unpublish(&name).map(|()| CtlResponse::Ok),
@@ -1759,6 +1774,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 | CtlRequest::VaultRotateNeeded { .. }
                 | CtlRequest::AnchorSet { .. }
                 | CtlRequest::AnchorShow
+                | CtlRequest::Connectivity(_)
                 | CtlRequest::Publish { .. }
                 | CtlRequest::Unpublish { .. }
                 | CtlRequest::ServiceHealthConfigure { .. }

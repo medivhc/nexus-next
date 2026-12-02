@@ -1,0 +1,1161 @@
+//! 连通性韧性（R126–R134）：根签名的连接配置、中继与碰头服务候选池、成员中继准入、Peer Transit、
+//! 可达性通告和连通性诊断。设计见 docs/design-relay-mesh.md。
+
+use super::*;
+use nexus_core_proto::connectivity::{
+    ipv4_in_prefix, parse_service_url, ConnectivityConfig, ReachabilityAdvertisement, ReachabilityEntry, RelayCandidate,
+    RelayCapability, RelayScope, RendezvousCandidate, SignedConnectivityConfig, SignedReachability, TransitCapability,
+    TransitLimits, TransitServers, REACHABILITY_MIN_PERIOD_MS, REACHABILITY_TTL_MS, TRANSIT_CAPABILITY_MAX_TTL_MS,
+};
+use nexus_wire::connectivity::{
+    ConnectivityCtl, ConnectivityCtlResponse, ConnectivityDiagnostics, ConnectivityEvent, ConnectivityRequest,
+    ConnectivityResponse, PeerConnectivity, ProbeReport, ReachabilityView, RelayAddSpec, RelayStatusInfo,
+    RendezvousAddSpec, RendezvousStatusInfo, TransitReport, TransitSessionInfo,
+};
+use std::collections::{BTreeSet, VecDeque};
+
+pub(crate) const KEY_CONNECTIVITY: &str = "connectivity-v1";
+const KEY_TRANSIT_LOCAL: &str = "transit-local-v1";
+const MAX_EVENTS: usize = 256;
+/// 探测端点在成员中继上的临时准入时长。
+const PROBE_ADMIT_MS: u64 = 60_000;
+/// 转接凭证默认有效期。
+const TRANSIT_TTL_MS: u64 = 10 * 60_000;
+/// 后台检查连通性状态的间隔。
+const FOLLOW_EVERY: Duration = Duration::from_secs(2);
+
+/// 本机的转接服务设置（只在本机，不进签名配置）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct TransitLocal {
+    pub enabled: bool,
+    pub limits: TransitLimits,
+}
+
+#[derive(Default)]
+pub(crate) struct ConnectivityState {
+    pub config: Option<SignedConnectivityConfig>,
+    pub transit: TransitLocal,
+    pub probes: HashMap<String, ProbeReport>,
+    pub events: VecDeque<ConnectivityEvent>,
+    /// 上次应用到传输层的 (中继, 碰头服务, 转接服务开关)。
+    applied: Option<(Vec<String>, Vec<String>, bool)>,
+    applied_members: Vec<NodeId>,
+    home: BTreeSet<String>,
+    unhealthy: BTreeSet<String>,
+    rendezvous_down: BTreeSet<String>,
+    peer_paths: HashMap<NodeId, &'static str>,
+    transit_denied: u64,
+    last_denial: Option<String>,
+    reachability: Option<SignedReachability>,
+    /// 本机经哪台设备转接到哪台设备（发起方）。
+    pub routes: HashMap<NodeId, NodeId>,
+}
+
+impl ConnectivityState {
+    pub(crate) fn load<S: System>(system: &S) -> io::Result<Self> {
+        Ok(Self {
+            config: load(system, KEY_CONNECTIVITY)?,
+            transit: load(system, KEY_TRANSIT_LOCAL)?.unwrap_or_default(),
+            ..Self::default()
+        })
+    }
+}
+
+fn candidate_id(url: &str) -> String {
+    let host = parse_service_url(url).map(|(_, h)| h).unwrap_or(url);
+    let mut id: String = host.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' }).collect();
+    id.truncate(48);
+    let id = id.trim_matches('-').to_string();
+    if id.is_empty() {
+        "relay".into()
+    } else {
+        id
+    }
+}
+
+fn probe_report(kind: &str, target: &str, url: &str, probe: nexus_fabric::EndpointProbe, at: Timestamp) -> ProbeReport {
+    ProbeReport { kind: kind.into(), target: target.into(), url: url.into(), ok: probe.ok, steps: probe.steps, rtt_ms: probe.rtt_ms, at }
+}
+
+fn probe_failure(report: &ProbeReport) -> String {
+    let failed = report.steps.iter().find(|s| !s.ok);
+    match failed {
+        Some(s) => format!("探测 {} 失败于 {}：{}", report.url, s.name, s.detail),
+        None => format!("探测 {} 失败", report.url),
+    }
+}
+
+impl<T: Transport, S: System> Node<T, S> {
+    fn signed_connectivity(&self) -> Option<SignedConnectivityConfig> {
+        self.connectivity.borrow().config.clone()
+    }
+
+    pub(crate) fn connectivity_revision(&self) -> Option<u64> {
+        self.connectivity.borrow().config.as_ref().map(|c| c.config.revision)
+    }
+
+    /// 本机当前有效的连接配置：签名、网络归属都验证过（根轮换之后旧配置不再有效）。
+    fn connectivity_config(&self) -> Option<ConnectivityConfig> {
+        let root = self.trust.borrow().root?;
+        let signed = self.signed_connectivity()?;
+        signed.verify(&root).ok().cloned()
+    }
+
+    pub(crate) fn record_connectivity_event(
+        &self,
+        kind: &str,
+        node: Option<NodeId>,
+        path: Option<&str>,
+        candidate: Option<String>,
+        result: &str,
+        detail: Option<String>,
+    ) {
+        let name = node.map(|n| self.roster().and_then(|r| r.device(n).map(|d| d.name.clone())).unwrap_or_else(|| n.short()));
+        let event = ConnectivityEvent {
+            at: self.system.now(),
+            kind: kind.into(),
+            node: name,
+            path: path.map(str::to_string),
+            candidate,
+            result: result.into(),
+            detail,
+        };
+        let level = match result {
+            "ok" | "established" | "recovered" | "changed" => nexus_wire::management::EventLevel::Info,
+            _ => nexus_wire::management::EventLevel::Warning,
+        };
+        let mut st = self.connectivity.borrow_mut();
+        if st.events.len() >= MAX_EVENTS {
+            st.events.pop_front();
+        }
+        st.events.push_back(event);
+        drop(st);
+        let kind: &'static str = match kind {
+            "relay.candidate.unhealthy" => "relay.candidate.unhealthy",
+            "relay.candidate.recovered" => "relay.candidate.recovered",
+            "relay.home.changed" => "relay.home.changed",
+            "rendezvous.unreachable" => "rendezvous.unreachable",
+            "rendezvous.recovered" => "rendezvous.recovered",
+            "transit.requested" => "transit.requested",
+            "transit.established" => "transit.established",
+            "transit.denied" => "transit.denied",
+            "path.changed" => "path.changed",
+            "config.applied" => "config.applied",
+            _ => "connectivity",
+        };
+        self.record_managed_event(level, "connectivity", kind, None, self.connectivity_revision());
+    }
+
+    /// 应用连接配置：中继和碰头服务候选池、转接服务开关。内容没变时不动传输层。
+    pub(crate) async fn apply_connectivity(&self) {
+        let config = self.connectivity_config();
+        let local_v4: Vec<[u8; 4]> = if self.transport.has_interfaces() {
+            let overrides = self.metered.borrow().clone();
+            self.transport
+                .interfaces(&overrides)
+                .iter()
+                .flat_map(|i| i.addrs.iter().filter_map(|a| a.parse::<std::net::Ipv4Addr>().ok().map(|ip| ip.octets())))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let (mut relays, mut rendezvous) = (Vec::new(), Vec::new());
+        let mut serve = false;
+        if let Some(cfg) = &config {
+            let mut cands: Vec<&RelayCandidate> = cfg.relay_candidates.iter().collect();
+            cands.sort_by_key(|c| c.priority);
+            for c in cands {
+                if relay_dialable(c, &local_v4).is_none() {
+                    relays.push(c.url.clone());
+                }
+            }
+            let mut rv: Vec<&RendezvousCandidate> = cfg.rendezvous_candidates.iter().collect();
+            rv.sort_by_key(|c| c.priority);
+            rendezvous = rv.into_iter().map(|c| c.url.clone()).collect();
+            serve = cfg.transit_policy.server_authorized(self.me());
+        }
+        let local = self.connectivity.borrow().transit.clone();
+        let serve = serve && local.enabled;
+        let wanted = (relays.clone(), rendezvous.clone(), serve);
+        if self.connectivity.borrow().applied.as_ref() == Some(&wanted) {
+            return;
+        }
+        if self.transport.set_relays(&relays).await.is_err() {
+            return;
+        }
+        let _ = self.transport.set_rendezvous(&rendezvous);
+        self.transport.transit_serve(serve, local.limits);
+        self.connectivity.borrow_mut().applied = Some(wanted);
+        let revision = config.map(|c| c.revision);
+        self.record_connectivity_event(
+            "config.applied",
+            None,
+            None,
+            None,
+            "ok",
+            Some(format!("revision {:?}：{} 个中继、{} 个碰头服务、转接服务{}", revision, relays.len(), rendezvous.len(), if serve { "开" } else { "关" })),
+        );
+    }
+
+    fn apply_members(&self) {
+        let members: Vec<NodeId> = self.roster().map(|r| r.devices.iter().map(|d| d.node_id).collect()).unwrap_or_default();
+        if self.connectivity.borrow().applied_members != members {
+            self.transport.set_members(&members);
+            self.connectivity.borrow_mut().applied_members = members;
+        }
+    }
+
+    /// 后台：应用配置、名册成员，观察中继/碰头服务/路径的变化并记事件。
+    pub(crate) async fn follow_connectivity(&self) {
+        // 启动时向管理设备要一次最新的连接配置（错过推送的设备补上）。
+        let mut synced = false;
+        loop {
+            self.apply_members();
+            self.apply_connectivity().await;
+            if !synced {
+                synced = self.sync_connectivity_from_admin().await;
+            }
+            self.observe_connectivity();
+            tokio::time::sleep(FOLLOW_EVERY).await;
+        }
+    }
+
+    async fn sync_connectivity_from_admin(&self) -> bool {
+        let Some(roster) = self.roster() else { return false };
+        let Some(admin) = roster.devices.iter().find(|d| d.role == DeviceRole::Admin && d.node_id != self.me()) else {
+            return true;
+        };
+        let body = Request::Connectivity(ConnectivityRequest::ConfigSync);
+        match tokio::time::timeout(REQUEST_TIMEOUT, self.request_once(admin.node_id, Proto::Rpc, Principal::Device, body)).await {
+            Ok(Ok((Response::Connectivity(ConnectivityResponse::Config(Some(cfg))), _))) => {
+                let _ = self.adopt_connectivity(&cfg);
+                true
+            }
+            Ok(Ok(_)) => true,
+            _ => false,
+        }
+    }
+
+    fn observe_connectivity(&self) {
+        for e in self.transport.take_events() {
+            self.record_connectivity_event(e.kind, e.node, e.path, e.candidate, e.result, e.detail);
+        }
+        let runtime = self.transport.relay_runtime();
+        let home: BTreeSet<String> = runtime.iter().filter(|r| r.home && r.connected).map(|r| r.url.clone()).collect();
+        let unhealthy: BTreeSet<String> = runtime.iter().filter(|r| r.last_error.is_some() && !r.connected).map(|r| r.url.clone()).collect();
+        let (old_home, old_unhealthy) = {
+            let st = self.connectivity.borrow();
+            (st.home.clone(), st.unhealthy.clone())
+        };
+        if home != old_home && !home.is_empty() {
+            self.record_connectivity_event(
+                "relay.home.changed",
+                None,
+                Some("relay"),
+                home.iter().next().cloned(),
+                "changed",
+                Some(format!("{} → {}", old_home.iter().cloned().collect::<Vec<_>>().join(","), home.iter().cloned().collect::<Vec<_>>().join(","))),
+            );
+        }
+        for url in unhealthy.difference(&old_unhealthy) {
+            let detail = runtime.iter().find(|r| &r.url == url).and_then(|r| r.last_error.clone());
+            self.record_connectivity_event("relay.candidate.unhealthy", None, Some("relay"), Some(url.clone()), "failed", detail);
+        }
+        for url in old_unhealthy.difference(&unhealthy) {
+            self.record_connectivity_event("relay.candidate.recovered", None, Some("relay"), Some(url.clone()), "recovered", None);
+        }
+        let rv = self.transport.rendezvous_runtime();
+        let down: BTreeSet<String> = rv
+            .iter()
+            .filter(|r| match (&r.error, r.ok_ago_ms) {
+                (Some((err_ago, _)), Some(ok_ago)) => *err_ago < ok_ago,
+                (Some(_), None) => true,
+                _ => false,
+            })
+            .map(|r| r.url.clone())
+            .collect();
+        let old_down = self.connectivity.borrow().rendezvous_down.clone();
+        for url in down.difference(&old_down) {
+            let detail = rv.iter().find(|r| &r.url == url).and_then(|r| r.error.as_ref().map(|e| e.1.clone()));
+            self.record_connectivity_event("rendezvous.unreachable", None, None, Some(url.clone()), "failed", detail);
+        }
+        for url in old_down.difference(&down) {
+            self.record_connectivity_event("rendezvous.recovered", None, None, Some(url.clone()), "recovered", None);
+        }
+        let peers: HashMap<NodeId, &'static str> = self.transport.active_peers().into_iter().map(|(n, k, _)| (n, k)).collect();
+        let old_peers = self.connectivity.borrow().peer_paths.clone();
+        for (node, kind) in &peers {
+            if let Some(old) = old_peers.get(node) {
+                if old != kind {
+                    self.record_connectivity_event("path.changed", Some(*node), Some(kind), None, "changed", Some(format!("{old} → {kind}")));
+                }
+            }
+        }
+        let mut st = self.connectivity.borrow_mut();
+        st.home = home;
+        st.unhealthy = unhealthy;
+        st.rendezvous_down = down;
+        st.peer_paths = peers;
+    }
+
+    /// 收到别的设备推来的连接配置：只靠根签名证明自己。
+    pub(crate) fn adopt_connectivity(&self, candidate: &SignedConnectivityConfig) -> Result<(), WireError> {
+        let root = self.trust.borrow().root.ok_or_else(|| err(ErrorCode::InvalidState, "本机还没有加入任何网络"))?;
+        let current = self.signed_connectivity();
+        candidate.accept_update(current.as_ref(), &root).map_err(|e| err(ErrorCode::InvalidInput, e.to_string()))?;
+        save(&self.system, KEY_CONNECTIVITY, candidate).map_err(internal)?;
+        self.connectivity.borrow_mut().config = Some(candidate.clone());
+        Ok(())
+    }
+
+    /// 管理设备：在当前配置上修改并签发新版本，推送给各设备。
+    async fn issue_connectivity(
+        &self,
+        change: impl FnOnce(&mut ConnectivityConfig) -> Result<(), WireError>,
+    ) -> Result<(u64, u32, Vec<String>), WireError> {
+        let root = self.admin_key()?;
+        let roster = self.roster().ok_or_else(|| err(ErrorCode::InvalidState, "本机没有名册"))?;
+        let mut config = self
+            .connectivity_config()
+            .unwrap_or_else(|| ConnectivityConfig::empty(root.public(), roster.version, self.system.now()));
+        change(&mut config)?;
+        config.revision += 1;
+        config.roster_version = roster.version;
+        config.issued_at = self.system.now();
+        config.network_root = root.public();
+        config.validate().map_err(|e| err(ErrorCode::InvalidInput, e.to_string()))?;
+        let signed = config.sign(&root);
+        save(&self.system, KEY_CONNECTIVITY, &signed).map_err(internal)?;
+        self.connectivity.borrow_mut().config = Some(signed);
+        self.apply_connectivity().await;
+        let (pushed, unreachable) = self.broadcast_connectivity().await;
+        Ok((self.connectivity_revision().unwrap_or(0), pushed, unreachable))
+    }
+
+    pub(crate) async fn push_connectivity(&self, to: NodeId) -> io::Result<()> {
+        let Some(config) = self.signed_connectivity() else { return Ok(()) };
+        let body = Request::Connectivity(ConnectivityRequest::ConfigPush { config });
+        match self.request_once(to, Proto::Rpc, Principal::Device, body).await?.0 {
+            Response::Ok => Ok(()),
+            Response::Error(e) if e.code == ErrorCode::InvalidInput && e.message.contains("不比当前") => Ok(()),
+            other => Err(io::Error::other(format!("推送连接配置失败：{other:?}"))),
+        }
+    }
+
+    async fn broadcast_connectivity(&self) -> (u32, Vec<String>) {
+        let Some(roster) = self.roster() else { return (0, vec![]) };
+        let targets: Vec<Device> = roster.devices.into_iter().filter(|d| d.node_id != self.me()).collect();
+        let results = join_all(targets.iter().map(|d| async move {
+            matches!(tokio::time::timeout(REQUEST_TIMEOUT, self.push_connectivity(d.node_id)).await, Ok(Ok(())))
+        }))
+        .await;
+        let mut pushed = 0;
+        let mut unreachable = Vec::new();
+        for (d, ok) in targets.iter().zip(results) {
+            if ok {
+                pushed += 1;
+            } else {
+                unreachable.push(d.name.clone());
+            }
+        }
+        (pushed, unreachable)
+    }
+
+    fn is_admin_device(&self, node: NodeId) -> bool {
+        self.roster().and_then(|r| r.device(node).map(|d| d.role == DeviceRole::Admin)).unwrap_or(false)
+    }
+
+    /// 管理诊断权限：管理设备，或被授予了 ReadDiagnostics 的设备（R124 的管理授权）。
+    fn may_read_diagnostics(&self, peer: NodeId) -> bool {
+        self.is_admin_device(peer)
+            || self.require_management_scope(peer, nexus_wire::management::ManagementScope::ReadDiagnostics).is_ok()
+    }
+
+    /// 节点间的连通性请求。
+    pub(crate) fn handle_connectivity_rpc(&self, peer: NodeId, principal: &Principal, req: ConnectivityRequest) -> Response {
+        // 连接配置推送只靠根签名证明自己（和名册推送一样）。
+        if let ConnectivityRequest::ConfigPush { config } = &req {
+            return match self.adopt_connectivity(config) {
+                Ok(()) => Response::Ok,
+                Err(e) => Response::Error(e),
+            };
+        }
+        let Some(roster) = self.roster() else {
+            return Response::Error(err(ErrorCode::Denied, "本机还没有加入任何网络"));
+        };
+        if roster.device(peer).is_none() {
+            return Response::Error(err(ErrorCode::Denied, "对方不在本机的名册里"));
+        }
+        // 转接、准入、诊断都是设备级权限：agent 凭据一律拒绝（设计 §6.3、§9.4）。
+        if !matches!(principal, Principal::Device) {
+            if let ConnectivityRequest::TransitDial { .. } = req {
+                self.note_transit_denial(peer, "agent 凭据不能发起转接");
+            }
+            return Response::Error(err(ErrorCode::Denied, "连通性请求只接受设备身份，agent 凭据不能使用"));
+        }
+        match req {
+            ConnectivityRequest::ConfigPush { .. } => Response::Error(internal("已处理")),
+            ConnectivityRequest::ConfigSync => Response::Connectivity(ConnectivityResponse::Config(self.signed_connectivity())),
+            ConnectivityRequest::RelayProbeAdmit { relay_id, keys, ttl_ms } => {
+                if !self.is_admin_device(peer) {
+                    return Response::Error(err(ErrorCode::Denied, "只有管理设备能请求探测准入"));
+                }
+                if keys.len() > 2 {
+                    return Response::Error(err(ErrorCode::InvalidInput, "最多准入两个探测端点"));
+                }
+                let ttl_ms = ttl_ms.min(PROBE_ADMIT_MS);
+                self.transport.admit_probe(&keys, ttl_ms);
+                self.record_connectivity_event("relay.probe.admitted", Some(peer), Some("relay"), Some(relay_id), "ok", None);
+                Response::Connectivity(ConnectivityResponse::ProbeAdmitted { until: Timestamp(self.system.now().0 + ttl_ms) })
+            }
+            ConnectivityRequest::TransitDial { target, ttl_ms } => self.serve_transit_dial(peer, target, ttl_ms),
+            ConnectivityRequest::Reachability { target } => {
+                if target.is_none() && !self.may_read_diagnostics(peer) {
+                    return Response::Error(err(ErrorCode::Denied, "完整可达性矩阵只对管理诊断权限开放"));
+                }
+                let ad = self.reachability_advertisement();
+                Response::Connectivity(ConnectivityResponse::Reachability(match (ad, target) {
+                    (Some(ad), Some(t)) => {
+                        // 普通成员只拿到与目标相关的最小候选集：重新签一份只含目标的。
+                        self.device_key().ok().map(|key| ad.advertisement.only(t).sign(&key))
+                    }
+                    (ad, None) => ad,
+                    (None, Some(_)) => None,
+                }))
+            }
+            ConnectivityRequest::Diagnostics => {
+                if !self.may_read_diagnostics(peer) {
+                    return Response::Error(err(ErrorCode::Denied, "读取连通性诊断需要管理诊断权限"));
+                }
+                Response::Connectivity(ConnectivityResponse::Diagnostics(Box::new(self.local_diagnostics())))
+            }
+        }
+    }
+
+    fn device_key(&self) -> io::Result<SecretKey> {
+        load_or_create_device_key(&self.system)
+    }
+
+    fn note_transit_denial(&self, peer: NodeId, why: &str) {
+        self.audit_transit(peer, self.me(), false);
+        {
+            let mut st = self.connectivity.borrow_mut();
+            st.transit_denied += 1;
+            st.last_denial = Some(why.to_string());
+        }
+        self.record_connectivity_event("transit.denied", Some(peer), Some("transit"), None, "denied", Some(why.to_string()));
+    }
+
+    /// 转接节点：验证请求方、目标、网络归属、管理策略和本机设置，签发短期凭证。
+    fn serve_transit_dial(&self, peer: NodeId, target: NodeId, ttl_ms: u64) -> Response {
+        self.record_connectivity_event("transit.requested", Some(peer), Some("transit"), Some(target.short()), "requested", None);
+        let Some(roster) = self.roster() else { return Response::Error(err(ErrorCode::Denied, "本机没有名册")) };
+        let deny = |why: &str| {
+            self.note_transit_denial(peer, why);
+            Response::Error(err(ErrorCode::Denied, why.to_string()))
+        };
+        if roster.device(target).is_none() {
+            return deny("目标不在本网络的名册里");
+        }
+        let Some(config) = self.connectivity_config() else { return deny("网络没有连接配置：转接未授权") };
+        if !config.transit_policy.requests_allowed {
+            return deny("网络策略不允许成员发起转接");
+        }
+        if !config.transit_policy.server_authorized(self.me()) {
+            return deny("管理策略没有授权本机承担转接");
+        }
+        let local = self.connectivity.borrow().transit.clone();
+        if !local.enabled {
+            return deny("本机没有打开转接服务（nexus transit enable）");
+        }
+        let ttl_ms = ttl_ms.clamp(1_000, TRANSIT_CAPABILITY_MAX_TTL_MS);
+        if let Err(e) = self.transport.transit_authorize(peer, target, ttl_ms) {
+            return deny(&e.to_string());
+        }
+        let Ok(key) = self.device_key() else { return Response::Error(internal("读不到本机设备密钥")) };
+        let mut nonce = [0u8; 16];
+        self.system.random(&mut nonce);
+        let now = self.system.now();
+        let capability = TransitCapability {
+            network_root: config.network_root,
+            requester: peer,
+            target,
+            transit: self.me(),
+            issued_at: now,
+            not_after: Timestamp(now.0 + ttl_ms),
+            nonce,
+            limits: local.limits,
+        }
+        .sign(&key);
+        self.audit_transit(peer, target, true);
+        self.record_connectivity_event("transit.established", Some(peer), Some("transit"), Some(target.short()), "established", None);
+        Response::Connectivity(ConnectivityResponse::TransitGranted { capability })
+    }
+
+    /// 转接审计：只记元数据（请求方、目标、转接节点、时间、结果），不含业务内容。
+    fn audit_transit(&self, requester: NodeId, target: NodeId, allowed: bool) {
+        let Some(roster) = self.roster() else { return };
+        let me = roster.device(self.me()).map(|d| d.name.clone()).unwrap_or_default();
+        let target_name = roster.device(target).map(|d| d.name.clone()).unwrap_or_else(|| target.short());
+        let event = nexus_core_proto::authz::AuditEvent {
+            at: self.system.now(),
+            peer: requester,
+            principal: nexus_core_proto::authz::PrincipalRef::Device(requester),
+            capability: "net.transit".into(),
+            resource: format!("{me}/transit/{target_name}"),
+            outcome: if allowed {
+                nexus_core_proto::authz::Outcome::Allow
+            } else {
+                nexus_core_proto::authz::Outcome::Deny(nexus_core_proto::authz::DenyReason::NoMatchingGrant)
+            },
+        };
+        self.audit(&roster, &event);
+    }
+
+    /// 本机的可达性通告：只基于实际活跃连接，周期不短于 30 秒，过期即失效。
+    fn reachability_advertisement(&self) -> Option<SignedReachability> {
+        let root = self.trust.borrow().root?;
+        let now = self.system.now();
+        if let Some(cached) = &self.connectivity.borrow().reachability {
+            if now.millis_since(cached.advertisement.observed_at) < REACHABILITY_MIN_PERIOD_MS && now < cached.advertisement.expires_at {
+                return Some(cached.clone());
+            }
+        }
+        let roster = self.roster()?;
+        let entries = self
+            .transport
+            .active_peers()
+            .into_iter()
+            .filter(|(n, _, _)| roster.device(*n).is_some())
+            .map(|(target, path, rtt_ms)| ReachabilityEntry { target, path: path.to_string(), rtt_ms })
+            .collect();
+        let transit_available = self.connectivity.borrow().applied.as_ref().is_some_and(|a| a.2);
+        let ad = ReachabilityAdvertisement {
+            network_root: root,
+            publisher: self.me(),
+            observed_at: now,
+            expires_at: Timestamp(now.0 + REACHABILITY_TTL_MS),
+            transit_available,
+            entries,
+        }
+        .sign(&self.device_key().ok()?);
+        self.connectivity.borrow_mut().reachability = Some(ad.clone());
+        Some(ad)
+    }
+
+    /// 发起方：向 `via`（或自动选的共同邻居）请求转接，然后经它连到 `target`。
+    pub(crate) async fn transit_to(&self, target: NodeId, via: Option<NodeId>) -> Result<NodeId, WireError> {
+        let roster = self.roster().ok_or_else(|| err(ErrorCode::InvalidState, "本机还没有加入任何网络"))?;
+        let root = self.trust.borrow().root.ok_or_else(|| err(ErrorCode::InvalidState, "本机没有根"))?;
+        if let Some(cfg) = self.connectivity_config() {
+            if !cfg.transit_policy.requests_allowed {
+                return Err(err(ErrorCode::Denied, "网络策略不允许成员发起转接"));
+            }
+        }
+        let candidates: Vec<NodeId> = match via {
+            Some(v) => vec![v],
+            None => self.transit_candidates(target, &roster, &root).await,
+        };
+        if candidates.is_empty() {
+            return Err(err(ErrorCode::Unreachable, "没有可以承担转接、且当前连着目标的共同邻居（可达性通告为空或已过期）"));
+        }
+        let mut last = None;
+        for b in candidates {
+            let body = Request::Connectivity(ConnectivityRequest::TransitDial { target, ttl_ms: TRANSIT_TTL_MS });
+            let resp = tokio::time::timeout(REQUEST_TIMEOUT, self.request_once(b, Proto::Rpc, Principal::Device, body)).await;
+            match resp {
+                Ok(Ok((Response::Connectivity(ConnectivityResponse::TransitGranted { capability }), _))) => {
+                    let now = self.system.now();
+                    match capability.verify(&root, now) {
+                        Ok(c) if c.transit == b && c.target == target && c.requester == self.me() => {}
+                        Ok(_) => {
+                            last = Some(err(ErrorCode::Denied, "转接凭证与请求不符"));
+                            continue;
+                        }
+                        Err(e) => {
+                            last = Some(err(ErrorCode::Denied, e.to_string()));
+                            continue;
+                        }
+                    }
+                    if let Err(e) = self.transport.transit_route(target, b).await {
+                        last = Some(err(ErrorCode::Unreachable, format!("到转接节点的连接失败：{e}")));
+                        continue;
+                    }
+                    self.connectivity.borrow_mut().routes.insert(target, b);
+                    self.record_connectivity_event("transit.established", Some(target), Some("transit"), Some(b.short()), "established", None);
+                    return Ok(b);
+                }
+                Ok(Ok((Response::Error(e), _))) => last = Some(e),
+                Ok(Ok((other, _))) => last = Some(internal(format!("转接节点的回应无法理解：{other:?}"))),
+                Ok(Err(e)) => last = Some(err(ErrorCode::Unreachable, e.to_string())),
+                Err(_) => last = Some(err(ErrorCode::Unreachable, "转接节点没有回应")),
+            }
+        }
+        let e = last.unwrap_or_else(|| err(ErrorCode::Unreachable, "转接失败"));
+        self.record_connectivity_event("transit.denied", Some(target), Some("transit"), None, "denied", Some(e.message.clone()));
+        Err(e)
+    }
+
+    /// 自动选转接节点：向在线的其他设备查询与目标相关的可达性通告，验证签名和有效期。
+    async fn transit_candidates(&self, target: NodeId, roster: &Roster, root: &PublicKey) -> Vec<NodeId> {
+        let others: Vec<NodeId> = roster.devices.iter().map(|d| d.node_id).filter(|n| *n != self.me() && *n != target).collect();
+        let results = join_all(others.iter().map(|b| async move {
+            let body = Request::Connectivity(ConnectivityRequest::Reachability { target: Some(target) });
+            let r = tokio::time::timeout(Duration::from_secs(5), self.request_once(*b, Proto::Rpc, Principal::Device, body)).await;
+            (*b, r)
+        }))
+        .await;
+        let now = self.system.now();
+        let mut out: Vec<(u32, NodeId)> = Vec::new();
+        for (b, r) in results {
+            if let Ok(Ok((Response::Connectivity(ConnectivityResponse::Reachability(Some(ad))), _))) = r {
+                if let Some(a) = ad.verify(root, now) {
+                    if a.publisher == b && a.transit_available {
+                        if let Some(e) = a.entries.iter().find(|e| e.target == target) {
+                            out.push((e.rtt_ms.unwrap_or(u32::MAX), b));
+                        }
+                    }
+                }
+            }
+        }
+        out.sort();
+        out.into_iter().map(|(_, b)| b).collect()
+    }
+
+    /// 本机的连通性诊断（R134）：配置、运行时状态、对端路径和有证据支持的归因。
+    pub(crate) fn local_diagnostics(&self) -> ConnectivityDiagnostics {
+        let now = self.system.now();
+        let interfaces = if self.transport.has_interfaces() {
+            let overrides = self.metered.borrow().clone();
+            self.transport.interfaces(&overrides).into_iter().map(|i| format!("{} {}", i.name, i.addrs.join(","))).collect()
+        } else {
+            Vec::new()
+        };
+        let relays = self.relay_status_list();
+        let rendezvous = self.rendezvous_status_list();
+        let transit = self.transit_report();
+        let active: HashMap<NodeId, (&'static str, Option<u32>)> =
+            self.transport.active_peers().into_iter().map(|(n, k, r)| (n, (k, r))).collect();
+        let relay_down = !relays.is_empty() && relays.iter().filter(|r| r.dialable).all(|r| !r.connected && r.last_error.is_some());
+        let rendezvous_down = !rendezvous.is_empty() && rendezvous.iter().all(|r| r.last_error.is_some() && r.last_ok.is_none());
+        let no_iface = self.transport.has_interfaces() && interfaces.iter().all(|i| i.trim_end().ends_with(' ') || !i.contains('.'));
+        let peers = self
+            .roster()
+            .map(|r| r.devices)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|d| d.node_id != self.me())
+            .map(|d| {
+                let paths = self.transport.paths(d.node_id);
+                let a = active.get(&d.node_id);
+                let (verdict, evidence) = if let Some((kind, rtt)) = a {
+                    ("ok".to_string(), format!("当前活跃路径 {kind}，RTT {}", rtt.map_or("未知".into(), |r| format!("{r}ms"))))
+                } else if no_iface {
+                    ("local_network".into(), "本机没有可用的 IPv4 网络接口".into())
+                } else if relay_down {
+                    ("relay_unreachable".into(), "全部可拨号中继都连接失败（见中继状态）".into())
+                } else if self.transport.known_relay_unavailable(d.node_id) {
+                    ("relay_unreachable".into(), "对端公布的中继在本机都有失败记录".into())
+                } else if rendezvous_down {
+                    ("rendezvous_unreachable".into(), "碰头服务全部不可达：短加入码不可用，已有连接不受影响".into())
+                } else if self.connectivity.borrow().last_denial.is_some() && self.connectivity.borrow().routes.contains_key(&d.node_id) {
+                    ("transit_unauthorized".into(), "转接被拒绝".into())
+                } else {
+                    ("unknown".into(), "证据不足：当前没有到它的活跃连接，单次失败不能断言对端宕机".into())
+                };
+                PeerConnectivity {
+                    name: d.name,
+                    online: a.is_some(),
+                    active_path: a.map(|(k, _)| k.to_string()),
+                    path_count: paths.len() as u32,
+                    rtt_ms: a.and_then(|(_, r)| *r),
+                    verdict,
+                    evidence,
+                }
+            })
+            .collect();
+        let events = self.connectivity.borrow().events.iter().rev().take(50).cloned().collect();
+        ConnectivityDiagnostics {
+            node: self.name(),
+            at: now,
+            interfaces,
+            relays,
+            rendezvous,
+            transit,
+            peers,
+            events,
+            config_revision: self.connectivity_revision(),
+        }
+    }
+
+    fn transit_report(&self) -> TransitReport {
+        let cfg = self.connectivity_config();
+        let st = self.connectivity.borrow();
+        let name = |n: NodeId| self.roster().and_then(|r| r.device(n).map(|d| d.name.clone())).unwrap_or_else(|| n.short());
+        let now = self.system.now();
+        TransitReport {
+            local_enabled: st.transit.enabled,
+            limits: st.transit.limits,
+            admin_authorized: cfg.as_ref().is_some_and(|c| c.transit_policy.server_authorized(self.me())),
+            requests_allowed: cfg.as_ref().is_none_or(|c| c.transit_policy.requests_allowed),
+            active: self
+                .transport
+                .transit_sessions()
+                .into_iter()
+                .map(|s| TransitSessionInfo {
+                    requester: name(s.requester),
+                    target: name(s.target),
+                    started_at: Timestamp(now.0.saturating_sub(s.age_ms)),
+                    expires_at: Timestamp(now.0 + s.ttl_left_ms),
+                    bytes: s.bytes,
+                })
+                .collect(),
+            denied: st.transit_denied,
+            last_denial: st.last_denial.clone(),
+        }
+    }
+
+    fn relay_status_list(&self) -> Vec<RelayStatusInfo> {
+        let runtime = self.transport.relay_runtime();
+        let cfg = self.connectivity_config();
+        let local_v4: Vec<[u8; 4]> = if self.transport.has_interfaces() {
+            let overrides = self.metered.borrow().clone();
+            self.transport
+                .interfaces(&overrides)
+                .iter()
+                .flat_map(|i| i.addrs.iter().filter_map(|a| a.parse::<std::net::Ipv4Addr>().ok().map(|ip| ip.octets())))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let name = |n: NodeId| self.roster().and_then(|r| r.device(n).map(|d| d.name.clone())).unwrap_or_else(|| n.short());
+        let st = self.connectivity.borrow();
+        let norm = |u: &str| u.trim_end_matches('/').to_string();
+        let mut out = Vec::new();
+        if let Some(cfg) = &cfg {
+            for c in &cfg.relay_candidates {
+                let rt = runtime.iter().find(|r| norm(&r.url) == norm(&c.url));
+                let excluded = relay_dialable(c, &local_v4);
+                out.push(RelayStatusInfo {
+                    id: c.id.clone(),
+                    url: c.url.clone(),
+                    region: c.region.clone(),
+                    scope: c.scope,
+                    insecure: c.insecure,
+                    priority: c.priority,
+                    source: "config".into(),
+                    served_by: c.served_by.map(name),
+                    dialable: excluded.is_none(),
+                    excluded,
+                    home: rt.is_some_and(|r| r.home),
+                    connected: rt.is_some_and(|r| r.connected),
+                    last_error: rt.and_then(|r| r.last_error.clone()),
+                    last_probe: st.probes.get(&c.id).cloned(),
+                });
+            }
+        }
+        let anchor = self.roster().and_then(|r| r.anchor).map(|a| norm(&a));
+        for r in &runtime {
+            if out.iter().any(|o: &RelayStatusInfo| norm(&o.url) == norm(&r.url)) {
+                continue;
+            }
+            let source = if anchor.as_deref() == Some(norm(&r.url).as_str()) { "anchor" } else { "cli" };
+            out.push(RelayStatusInfo {
+                id: candidate_id(&r.url),
+                url: r.url.clone(),
+                region: None,
+                scope: RelayScope::Wan,
+                insecure: r.url.starts_with("http://"),
+                priority: 0,
+                source: source.into(),
+                served_by: None,
+                dialable: true,
+                excluded: None,
+                home: r.home,
+                connected: r.connected,
+                last_error: r.last_error.clone(),
+                last_probe: st.probes.get(&r.url).cloned(),
+            });
+        }
+        out
+    }
+
+    fn rendezvous_status_list(&self) -> Vec<RendezvousStatusInfo> {
+        let now = self.system.now();
+        let runtime = self.transport.rendezvous_runtime();
+        let cfg = self.connectivity_config();
+        let mut out: Vec<RendezvousStatusInfo> = Vec::new();
+        let from_rt = |url: &str| runtime.iter().find(|r| r.url == url).cloned();
+        if let Some(cfg) = &cfg {
+            for c in &cfg.rendezvous_candidates {
+                let rt = from_rt(&c.url);
+                out.push(RendezvousStatusInfo {
+                    id: c.id.clone(),
+                    url: c.url.clone(),
+                    region: c.region.clone(),
+                    priority: c.priority,
+                    insecure: c.insecure,
+                    source: "config".into(),
+                    last_ok: rt.as_ref().and_then(|r| r.ok_ago_ms).map(|ms| Timestamp(now.0.saturating_sub(ms))),
+                    last_error: rt.as_ref().and_then(|r| r.error.as_ref().map(|e| e.1.clone())),
+                    last_error_at: rt.as_ref().and_then(|r| r.error.as_ref().map(|e| Timestamp(now.0.saturating_sub(e.0)))),
+                });
+            }
+        }
+        for r in &runtime {
+            if out.iter().any(|o| o.url == r.url) {
+                continue;
+            }
+            out.push(RendezvousStatusInfo {
+                id: candidate_id(&r.url),
+                url: r.url.clone(),
+                region: None,
+                priority: 0,
+                insecure: r.url.starts_with("http://"),
+                source: "cli".into(),
+                last_ok: r.ok_ago_ms.map(|ms| Timestamp(now.0.saturating_sub(ms))),
+                last_error: r.error.as_ref().map(|e| e.1.clone()),
+                last_error_at: r.error.as_ref().map(|e| Timestamp(now.0.saturating_sub(e.0))),
+            });
+        }
+        out
+    }
+
+    fn random_seed(&self) -> [u8; 32] {
+        let mut seed = [0u8; 32];
+        self.system.random(&mut seed);
+        seed
+    }
+
+    /// 探测一个中继；成员中继先请提供它的设备临时准入两个探测端点。
+    async fn probe_relay_candidate(&self, target: &str, url: &str, served_by: Option<NodeId>) -> ProbeReport {
+        let seeds = [self.random_seed(), self.random_seed()];
+        if let Some(server) = served_by.filter(|s| *s != self.me()) {
+            let keys = seeds.iter().map(|s| NodeId(SecretKey::from_seed(*s).public().0)).collect();
+            let body = Request::Connectivity(ConnectivityRequest::RelayProbeAdmit { relay_id: target.into(), keys, ttl_ms: PROBE_ADMIT_MS });
+            let _ = tokio::time::timeout(REQUEST_TIMEOUT, self.request_once(server, Proto::Rpc, Principal::Device, body)).await;
+        } else if served_by == Some(self.me()) {
+            let keys: Vec<NodeId> = seeds.iter().map(|s| NodeId(SecretKey::from_seed(*s).public().0)).collect();
+            self.transport.admit_probe(&keys, PROBE_ADMIT_MS);
+        }
+        let probe = self.transport.probe_relay(url, seeds).await;
+        let report = probe_report("relay", target, url, probe, self.system.now());
+        self.connectivity.borrow_mut().probes.insert(target.to_string(), report.clone());
+        if !report.ok {
+            self.record_connectivity_event("relay.candidate.unhealthy", None, Some("relay"), Some(target.into()), "failed", Some(probe_failure(&report)));
+        }
+        report
+    }
+
+    async fn probe_rendezvous_candidate(&self, target: &str, url: &str) -> ProbeReport {
+        let probe = self.transport.probe_rendezvous(url, self.random_seed()).await;
+        let report = probe_report("rendezvous", target, url, probe, self.system.now());
+        self.connectivity.borrow_mut().probes.insert(format!("rendezvous:{target}"), report.clone());
+        report
+    }
+
+    /// 本机控制命令。
+    pub(crate) async fn ctl_connectivity(&self, req: ConnectivityCtl) -> Result<CtlResponse, WireError> {
+        let ok = |r: ConnectivityCtlResponse| Ok(CtlResponse::Connectivity(r));
+        match req {
+            ConnectivityCtl::RelayAdd(spec) => self.ctl_relay_add(spec).await,
+            ConnectivityCtl::RelayRm { id } => {
+                self.admin_key()?;
+                let (revision, pushed, unreachable) = self
+                    .issue_connectivity(|c| {
+                        let before = c.relay_candidates.len();
+                        c.relay_candidates.retain(|r| r.id != id);
+                        if c.relay_candidates.len() == before {
+                            return Err(err(ErrorCode::NotFound, format!("没有标识为 {id} 的中继候选")));
+                        }
+                        Ok(())
+                    })
+                    .await?;
+                ok(ConnectivityCtlResponse::Changed { revision, pushed, unreachable, probe: None })
+            }
+            ConnectivityCtl::RelayList => ok(ConnectivityCtlResponse::Relays(self.relay_status_list())),
+            ConnectivityCtl::RelayProbe { target } => {
+                let cfg = self.connectivity_config();
+                let cand = cfg.as_ref().and_then(|c| c.relay(&target).cloned());
+                let report = match cand {
+                    Some(c) => self.probe_relay_candidate(&c.id, &c.url, c.served_by).await,
+                    None => {
+                        let url = self
+                            .relay_status_list()
+                            .into_iter()
+                            .find(|r| r.id == target)
+                            .map(|r| r.url)
+                            .unwrap_or_else(|| target.clone());
+                        if parse_service_url(&url).is_none() {
+                            return Err(err(ErrorCode::NotFound, format!("没有标识为 {target} 的中继候选，它也不是地址")));
+                        }
+                        self.probe_relay_candidate(&url, &url, None).await
+                    }
+                };
+                ok(ConnectivityCtlResponse::Probe(report))
+            }
+            ConnectivityCtl::RendezvousAdd(spec) => self.ctl_rendezvous_add(spec).await,
+            ConnectivityCtl::RendezvousRm { id } => {
+                self.admin_key()?;
+                let (revision, pushed, unreachable) = self
+                    .issue_connectivity(|c| {
+                        let before = c.rendezvous_candidates.len();
+                        c.rendezvous_candidates.retain(|r| r.id != id);
+                        if c.rendezvous_candidates.len() == before {
+                            return Err(err(ErrorCode::NotFound, format!("没有标识为 {id} 的碰头服务候选")));
+                        }
+                        Ok(())
+                    })
+                    .await?;
+                ok(ConnectivityCtlResponse::Changed { revision, pushed, unreachable, probe: None })
+            }
+            ConnectivityCtl::RendezvousList => ok(ConnectivityCtlResponse::Rendezvous(self.rendezvous_status_list())),
+            ConnectivityCtl::RendezvousProbe { target } => {
+                let cfg = self.connectivity_config();
+                let url = cfg
+                    .as_ref()
+                    .and_then(|c| c.rendezvous(&target).map(|r| r.url.clone()))
+                    .or_else(|| self.rendezvous_status_list().into_iter().find(|r| r.id == target).map(|r| r.url))
+                    .unwrap_or_else(|| target.clone());
+                if parse_service_url(&url).is_none() {
+                    return Err(err(ErrorCode::NotFound, format!("没有标识为 {target} 的碰头服务，它也不是地址")));
+                }
+                ok(ConnectivityCtlResponse::Probe(self.probe_rendezvous_candidate(&target, &url).await))
+            }
+            ConnectivityCtl::TransitStatus => ok(ConnectivityCtlResponse::Transit(self.transit_report())),
+            ConnectivityCtl::TransitEnable { limits } => {
+                let local = TransitLocal { enabled: true, limits };
+                save(&self.system, KEY_TRANSIT_LOCAL, &local).map_err(internal)?;
+                self.connectivity.borrow_mut().transit = local;
+                self.apply_connectivity().await;
+                ok(ConnectivityCtlResponse::Transit(self.transit_report()))
+            }
+            ConnectivityCtl::TransitDisable => {
+                let limits = self.connectivity.borrow().transit.limits;
+                let local = TransitLocal { enabled: false, limits };
+                save(&self.system, KEY_TRANSIT_LOCAL, &local).map_err(internal)?;
+                self.connectivity.borrow_mut().transit = local;
+                self.apply_connectivity().await;
+                ok(ConnectivityCtlResponse::Transit(self.transit_report()))
+            }
+            ConnectivityCtl::TransitPolicy { requests_allowed, servers, deny, undeny } => {
+                self.admin_key()?;
+                let resolve = |names: &[String]| -> Result<Vec<NodeId>, WireError> {
+                    names.iter().map(|n| self.resolve(n).map(|d| d.node_id)).collect()
+                };
+                let deny = resolve(&deny)?;
+                let undeny = resolve(&undeny)?;
+                let (revision, pushed, unreachable) = self
+                    .issue_connectivity(|c| {
+                        if let Some(r) = requests_allowed {
+                            c.transit_policy.requests_allowed = r;
+                        }
+                        if let Some(s) = servers {
+                            c.transit_policy.servers = s;
+                        }
+                        for d in deny {
+                            if !c.transit_policy.denied_servers.contains(&d) {
+                                c.transit_policy.denied_servers.push(d);
+                            }
+                        }
+                        c.transit_policy.denied_servers.retain(|d| !undeny.contains(d));
+                        Ok(())
+                    })
+                    .await?;
+                ok(ConnectivityCtlResponse::Changed { revision, pushed, unreachable, probe: None })
+            }
+            ConnectivityCtl::TransitConnect { target, via } => {
+                let target = self.resolve(&target)?;
+                if target.node_id == self.me() {
+                    return Err(err(ErrorCode::InvalidInput, "不能转接到本机"));
+                }
+                let via = via.map(|v| self.resolve(&v)).transpose()?;
+                let b = self.transit_to(target.node_id, via.map(|d| d.node_id)).await?;
+                // 经新路径拨一次，确认端到端连通（A–C 的握手在两端完成，B 只转发）。
+                let reply = tokio::time::timeout(REQUEST_TIMEOUT * 2, self.request(&target, Request::NodeInfo, None)).await;
+                match reply {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => return Err(err(ErrorCode::Unreachable, e.to_string())),
+                    Err(_) => return Err(err(ErrorCode::Unreachable, "经转接仍然连不上目标")),
+                }
+                let path = self
+                    .transport
+                    .active_peers()
+                    .into_iter()
+                    .find(|(n, _, _)| *n == target.node_id)
+                    .map(|(_, k, _)| k.to_string())
+                    .unwrap_or_else(|| "unknown".into());
+                let via_name = self.roster().and_then(|r| r.device(b).map(|d| d.name.clone())).unwrap_or_else(|| b.short());
+                ok(ConnectivityCtlResponse::TransitConnected { target: target.name, via: via_name, path })
+            }
+            ConnectivityCtl::Doctor { node: None } => ok(ConnectivityCtlResponse::Doctor(Box::new(self.local_diagnostics()))),
+            ConnectivityCtl::Doctor { node: Some(node) } => {
+                let device = self.resolve(&node)?;
+                if device.node_id == self.me() {
+                    return ok(ConnectivityCtlResponse::Doctor(Box::new(self.local_diagnostics())));
+                }
+                let body = Request::Connectivity(ConnectivityRequest::Diagnostics);
+                match self.request(&device, body, None).await.map_err(|e| err(ErrorCode::Unreachable, e.to_string()))?.0 {
+                    Response::Connectivity(ConnectivityResponse::Diagnostics(d)) => ok(ConnectivityCtlResponse::Doctor(d)),
+                    Response::Error(e) => Err(e),
+                    other => Err(internal(format!("对方的回应无法理解：{other:?}"))),
+                }
+            }
+            ConnectivityCtl::Events { limit } => {
+                let st = self.connectivity.borrow();
+                let n = (limit as usize).min(MAX_EVENTS);
+                let skip = st.events.len().saturating_sub(n);
+                ok(ConnectivityCtlResponse::Events(st.events.iter().skip(skip).cloned().collect()))
+            }
+            ConnectivityCtl::Reachability => {
+                self.admin_key().map_err(|_| err(ErrorCode::Denied, "完整可达性矩阵只有管理设备可以读取"))?;
+                self.ctl_reachability().await.map(ConnectivityCtlResponse::Reachability).map(CtlResponse::Connectivity)
+            }
+        }
+    }
+
+    async fn ctl_reachability(&self) -> Result<Vec<ReachabilityView>, WireError> {
+        let roster = self.roster().ok_or_else(|| err(ErrorCode::InvalidState, "本机还没有加入任何网络"))?;
+        let root = self.trust.borrow().root.ok_or_else(|| err(ErrorCode::InvalidState, "本机没有根"))?;
+        let others: Vec<NodeId> = roster.devices.iter().map(|d| d.node_id).filter(|n| *n != self.me()).collect();
+        let mut ads: Vec<SignedReachability> = self.reachability_advertisement().into_iter().collect();
+        let results = join_all(others.iter().map(|b| async move {
+            let body = Request::Connectivity(ConnectivityRequest::Reachability { target: None });
+            tokio::time::timeout(Duration::from_secs(5), self.request_once(*b, Proto::Rpc, Principal::Device, body)).await
+        }))
+        .await;
+        for r in results {
+            if let Ok(Ok((Response::Connectivity(ConnectivityResponse::Reachability(Some(ad))), _))) = r {
+                ads.push(ad);
+            }
+        }
+        let now = self.system.now();
+        let name = |n: NodeId| roster.device(n).map(|d| d.name.clone()).unwrap_or_else(|| n.short());
+        let mut out = Vec::new();
+        for ad in ads {
+            let Some(a) = ad.verify(&root, now) else { continue };
+            for e in &a.entries {
+                out.push(ReachabilityView {
+                    publisher: name(a.publisher),
+                    target: name(e.target),
+                    path: e.path.clone(),
+                    rtt_ms: e.rtt_ms,
+                    transit_available: a.transit_available,
+                    observed_at: a.observed_at,
+                    expires_at: a.expires_at,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    async fn ctl_relay_add(&self, spec: RelayAddSpec) -> Result<CtlResponse, WireError> {
+        self.admin_key()?;
+        let url = spec.url.trim_end_matches('/').to_string();
+        let id = spec.id.clone().unwrap_or_else(|| candidate_id(&url));
+        let served_by = spec.served_by.as_deref().map(|n| self.resolve(n).map(|d| d.node_id)).transpose()?;
+        let mut capabilities = vec![RelayCapability::Forward];
+        if served_by.is_some() {
+            capabilities.push(RelayCapability::MemberAdmission);
+        }
+        let candidate = RelayCandidate {
+            id: id.clone(),
+            url: url.clone(),
+            region: spec.region,
+            scope: spec.scope,
+            insecure: spec.insecure,
+            priority: spec.priority,
+            capabilities,
+            served_by,
+            lan_prefix: spec.lan_prefix,
+        };
+        if candidate.scope == RelayScope::Lan && candidate.lan_prefix.is_none() {
+            return Err(err(ErrorCode::InvalidInput, "局域网中继必须用 --lan-prefix 声明网段，否则不能限定它的可达范围"));
+        }
+        // 先校验格式（非 TLS 必须显式 insecure），再实测：探测失败的不进候选池。
+        let mut check = ConnectivityConfig::empty(PublicKey([0; 32]), 0, Timestamp(0));
+        check.relay_candidates.push(candidate.clone());
+        check.validate().map_err(|e| err(ErrorCode::InvalidInput, e.to_string()))?;
+        let report = self.probe_relay_candidate(&id, &url, served_by).await;
+        if !report.ok {
+            return Err(err(ErrorCode::Unreachable, format!("{}；没有加入候选池", probe_failure(&report))));
+        }
+        let (revision, pushed, unreachable) = self
+            .issue_connectivity(|c| {
+                c.relay_candidates.retain(|r| r.id != candidate.id);
+                c.relay_candidates.push(candidate);
+                Ok(())
+            })
+            .await?;
+        Ok(CtlResponse::Connectivity(ConnectivityCtlResponse::Changed { revision, pushed, unreachable, probe: Some(report) }))
+    }
+
+    async fn ctl_rendezvous_add(&self, spec: RendezvousAddSpec) -> Result<CtlResponse, WireError> {
+        self.admin_key()?;
+        let url = spec.url.trim_end_matches('/').to_string();
+        let id = spec.id.clone().unwrap_or_else(|| candidate_id(&url));
+        let candidate = RendezvousCandidate { id: id.clone(), url: url.clone(), region: spec.region, priority: spec.priority, insecure: spec.insecure };
+        let mut check = ConnectivityConfig::empty(PublicKey([0; 32]), 0, Timestamp(0));
+        check.rendezvous_candidates.push(candidate.clone());
+        check.validate().map_err(|e| err(ErrorCode::InvalidInput, e.to_string()))?;
+        let report = self.probe_rendezvous_candidate(&id, &url).await;
+        if !report.ok {
+            return Err(err(ErrorCode::Unreachable, format!("{}；没有加入候选池", probe_failure(&report))));
+        }
+        let (revision, pushed, unreachable) = self
+            .issue_connectivity(|c| {
+                c.rendezvous_candidates.retain(|r| r.id != candidate.id);
+                c.rendezvous_candidates.push(candidate);
+                Ok(())
+            })
+            .await?;
+        Ok(CtlResponse::Connectivity(ConnectivityCtlResponse::Changed { revision, pushed, unreachable, probe: Some(report) }))
+    }
+}
+
+/// 中继候选在本机是否可拨号：LAN 范围的只在本机地址处于声明网段时可用。返回不可拨号的原因。
+pub(crate) fn relay_dialable(c: &RelayCandidate, local_v4: &[[u8; 4]]) -> Option<String> {
+    if c.scope == RelayScope::Lan {
+        let Some(prefix) = &c.lan_prefix else { return Some("局域网中继没有声明网段".into()) };
+        if !local_v4.iter().any(|ip| ipv4_in_prefix(*ip, prefix)) {
+            return Some(format!("本机不在 {prefix} 网段"));
+        }
+    }
+    None
+}
+
+#[allow(dead_code)]
+fn _assert_servers(_: TransitServers) {}
+
+#[cfg(test)]
+mod tests {
+    // covers: R131
+    use super::*;
+
+    #[test]
+    fn lan_candidates_only_dial_inside_their_prefix() {
+        let mut c = RelayCandidate {
+            id: "gw".into(),
+            url: "http://192.168.1.5:3340".into(),
+            region: None,
+            scope: RelayScope::Lan,
+            insecure: true,
+            priority: 0,
+            capabilities: vec![],
+            served_by: None,
+            lan_prefix: Some("192.168.1.0/24".into()),
+        };
+        assert!(relay_dialable(&c, &[[192, 168, 1, 9]]).is_none());
+        assert!(relay_dialable(&c, &[[10, 0, 0, 2]]).is_some(), "LAN 候选不能给不在网段里的成员当可用路径");
+        c.lan_prefix = None;
+        assert!(relay_dialable(&c, &[[192, 168, 1, 9]]).is_some());
+        c.scope = RelayScope::Wan;
+        assert!(relay_dialable(&c, &[]).is_none());
+    }
+
+    #[test]
+    fn candidate_ids_derive_from_the_host() {
+        assert_eq!(candidate_id("https://relay.example.com:8443"), "relay-example-com");
+        assert_eq!(candidate_id("http://[::1]:3340"), "1");
+    }
+}
