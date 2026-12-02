@@ -107,6 +107,8 @@ pub struct IrohTransport {
     /// 两个方向的请求都走它（M7.2：重启后地址变了的设备先连回来，另一边就不用再按新地址去连）。
     conns: RefCell<HashMap<NodeId, CachedRpcConnection>>,
     next_connection_generation: Cell<u64>,
+    /// 缓存的 RPC 连接更新时递增：正在按旧地址拨号的调用可以立刻改走对方刚连回来的新连接。
+    conn_epoch: tokio::sync::watch::Sender<u64>,
     /// 本机连出去的连接：对方也会在上面发请求，交给 `accept` 一起服务。
     own_tx: tokio::sync::mpsc::UnboundedSender<IrohConnection>,
     own_rx: RefCell<Option<tokio::sync::mpsc::UnboundedReceiver<IrohConnection>>>,
@@ -143,7 +145,10 @@ impl IrohTransport {
         }
         let generation = self.next_connection_generation.get() + 1;
         self.next_connection_generation.set(generation);
-        connections.insert(peer, CachedRpcConnection { conn, generation })
+        let replaced = connections.insert(peer, CachedRpcConnection { conn, generation });
+        drop(connections);
+        self.conn_epoch.send_modify(|v| *v += 1);
+        replaced
     }
 
     /// `seed` 是设备私钥。
@@ -250,6 +255,7 @@ impl IrohTransport {
             hints: RefCell::default(),
             conns: RefCell::default(),
             next_connection_generation: Cell::new(0),
+            conn_epoch: tokio::sync::watch::channel(0).0,
             own_tx,
             own_rx: RefCell::new(Some(own_rx)),
             relay_only: !config.direct,
@@ -379,21 +385,52 @@ impl Transport for IrohTransport {
         if self.offline {
             return Err(io::Error::new(io::ErrorKind::NetworkUnreachable, "NEXUS_TEST_NO_NETWORK：不用网络"));
         }
-        if proto == Proto::Rpc {
+        let cached_live = || {
             let cached = self.conns.borrow().get(&to).cloned();
             if let Some(cached) = cached {
                 if cached.conn.close_reason().is_none() && !self.cached_path_dead(&cached.conn) {
-                    return Ok(IrohConn { conn: cached.conn, remote: to, scheduling: self.scheduling });
+                    return Some(IrohConn { conn: cached.conn, remote: to, scheduling: self.scheduling });
                 }
                 if cached.conn.close_reason().is_none() {
                     cached.conn.close(0u32.into(), b"relay failed over");
                 }
                 self.conns.borrow_mut().remove(&to);
             }
+            None
+        };
+        if let Some(conn) = (proto == Proto::Rpc).then(cached_live).flatten() {
+            return Ok(conn);
         }
         let id = iroh::EndpointId::from_bytes(&to.0).map_err(io_err)?;
         let addr = self.hints.borrow().get(&to).cloned().unwrap_or_else(|| EndpointAddr::new(id));
-        let conn = self.ep.connect(addr, proto.alpn()).await.map_err(io_err)?;
+        let conn = if proto == Proto::Rpc {
+            let mut epoch = self.conn_epoch.subscribe();
+            let dial = self.ep.connect(addr, proto.alpn());
+            tokio::pin!(dial);
+            loop {
+                tokio::select! {
+                    res = &mut dial => match res {
+                        Ok(conn) => break conn,
+                        Err(e) => {
+                            if let Some(incoming) = cached_live() {
+                                return Ok(incoming);
+                            }
+                            return Err(io_err(e));
+                        }
+                    },
+                    changed = epoch.changed() => {
+                        if changed.is_err() {
+                            break dial.await.map_err(io_err)?;
+                        }
+                        if let Some(incoming) = cached_live() {
+                            return Ok(incoming);
+                        }
+                    }
+                }
+            }
+        } else {
+            self.ep.connect(addr, proto.alpn()).await.map_err(io_err)?
+        };
         if proto == Proto::Rpc {
             self.cache_rpc_connection(to, conn.clone());
             let _ = self.own_tx.send(conn.clone());
@@ -458,6 +495,15 @@ impl Transport for IrohTransport {
         if let Some(old) = self.cache_rpc_connection(conn.remote, conn.conn.clone()) {
             old.conn.close(0u32.into(), b"peer restarted");
         }
+    }
+
+    fn connection_replaced(&self, peer: NodeId, conn: &IrohConn) -> bool {
+        conn.conn.close_reason().is_some()
+            && self.conns.borrow().get(&peer).is_some_and(|current| {
+                current.conn.stable_id() != conn.conn.stable_id()
+                    && current.conn.close_reason().is_none()
+                    && !self.cached_path_dead(&current.conn)
+            })
     }
 
     fn paths(&self, node: NodeId) -> Vec<nexus_wire::PathInfo> {

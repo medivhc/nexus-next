@@ -8,7 +8,10 @@ struct MemSystem {
     fail_put_key: Option<&'static str>,
 }
 
-struct DummyTransport;
+#[derive(Default)]
+struct DummyTransport {
+    hints: RefCell<Vec<(NodeId, String)>>,
+}
 struct DummyConn;
 struct DummyProc;
 struct DummyPty;
@@ -21,7 +24,9 @@ impl Transport for DummyTransport {
     fn local_hint(&self) -> String {
         String::new()
     }
-    fn add_hint(&self, _: NodeId, _: &str) {}
+    fn add_hint(&self, node: NodeId, hint: &str) {
+        self.hints.borrow_mut().push((node, hint.to_string()));
+    }
     async fn accept(&self) -> io::Result<(DummyConn, nexus_fabric::Proto)> {
         std::future::pending().await
     }
@@ -145,7 +150,7 @@ fn setup_rotation_fixture(
     save(&sys, KEY_ROSTER, &v1).unwrap();
 
     let sys = MemSystem { store: sys.store, fail_put_key };
-    let node = Node::new(DummyTransport, sys.clone(), "old-admin").unwrap();
+    let node = Node::new(DummyTransport::default(), sys.clone(), "old-admin").unwrap();
 
     let v2 = Roster {
         root: new_root.public(),
@@ -174,7 +179,7 @@ fn adopt_root_rotation_clears_root_key_when_no_longer_admin() {
     assert!(node.trust.borrow().root_key.is_none());
     assert!(sys.store_get(KEY_ROOT_KEY).unwrap().is_none());
     assert!(node.admin_key().is_err());
-    let reloaded = Node::new(DummyTransport, sys, "old-admin").unwrap();
+    let reloaded = Node::new(DummyTransport::default(), sys, "old-admin").unwrap();
     assert!(reloaded.trust.borrow().root_key.is_none());
 }
 
@@ -185,4 +190,28 @@ fn adopt_root_rotation_propagates_rotations_save_error() {
     assert_eq!(err.code, ErrorCode::Internal);
     assert_eq!(node.trust.borrow().root, Some(old_root_pub));
     assert!(node.trust.borrow().rotations.is_empty());
+}
+
+#[test]
+fn stale_root_roster_push_learns_only_peers_own_hint_and_enqueues_catchup() {
+    let (node, _sys, rot, v2, _) = setup_rotation_fixture(None);
+    let stale_roster = node.trust.borrow().roster.clone().unwrap();
+    node.adopt_root_rotation(&rot, &v2).expect("rotation should succeed");
+    let rotated_root = node.trust.borrow().root;
+
+    let member = NodeId([2; 32]);
+    let bystander = NodeId([9; 32]);
+    let body = Request::RosterPush {
+        roster: stale_roster,
+        addrs: vec![(member, "hint-member".into()), (bystander, "hint-bystander".into())],
+    };
+    let header = RequestHeader::new(1, Principal::Device, &body);
+    let Dispatch::Reply(Response::Ok) = node.handle_rpc(member, header, body) else {
+        panic!("stale-root RosterPush from member should reply Ok while preserving rotated root");
+    };
+    assert_eq!(node.trust.borrow().root, rotated_root);
+    assert_eq!(node.roster_version(), 2);
+    assert_eq!(*node.transport.hints.borrow(), vec![(member, "hint-member".to_string())]);
+    let mut pushes = node.push_rx.borrow_mut().take().unwrap();
+    assert_eq!(pushes.try_recv().ok(), Some(member));
 }

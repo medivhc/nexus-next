@@ -469,11 +469,11 @@ impl<T: Transport, S: System> Node<T, S> {
 
     /// 根密钥轮换（M10.1）之后：成员设备手里按旧根加密的条目已经解不开，按新根重新推送给被授权的设备。
     /// 连不上的设备之后用 `nexus vault sync` 取回。
-    pub(crate) async fn vault_repush_all(&self) {
+    pub(crate) async fn vault_repush_all(&self, skip: &[String]) {
         let (Ok(root), Some(roster)) = (self.admin_key(), self.roster()) else { return };
         let Ok(self_secret) = self.vault_shared_secret(&root, &PublicKey(self.me().0)) else { return };
         let entries: Vec<VaultCipherEntry> = self.vault.borrow().entries.values().cloned().collect();
-        for dev in roster.devices.iter().filter(|d| d.node_id != self.me()) {
+        for dev in roster.devices.iter().filter(|d| d.node_id != self.me() && !skip.iter().any(|s| s == &d.name)) {
             let Ok(peer_secret) = self.vault_shared_secret(&root, &PublicKey(dev.node_id.0)) else { continue };
             for e in entries.iter().filter(|e| e.devices.iter().any(|d| d == &dev.name)) {
                 let Some(plain) = crypto_vault::open(&self_secret, &e.name, &e.sealed) else { continue };
@@ -481,7 +481,11 @@ impl<T: Transport, S: System> Node<T, S> {
                 self.system.random(&mut salt);
                 let mut peer_entry = e.clone();
                 peer_entry.sealed = crypto_vault::seal(&peer_secret, &e.name, salt, &plain);
-                let _ = self.request(dev, Request::VaultPush { name: e.name.clone(), entry: Some(peer_entry) }, None).await;
+                let _ = tokio::time::timeout(
+                    crate::REQUEST_TIMEOUT,
+                    self.request(dev, Request::VaultPush { name: e.name.clone(), entry: Some(peer_entry) }, None),
+                )
+                .await;
             }
         }
     }

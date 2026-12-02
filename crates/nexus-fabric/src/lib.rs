@@ -118,6 +118,12 @@ pub trait Transport {
     fn peer_announced(&self, conn: &Self::Conn) {
         let _ = conn;
     }
+    /// `conn` 已经断开，且本机到 `peer` 的缓存连接已被更新的活跃连接取代（例如对方刚重启并连回来）。
+    /// 只在这种情况下，尚未收到回应的请求可以安全地在新连接上重发一次。
+    fn connection_replaced(&self, peer: NodeId, conn: &Self::Conn) -> bool {
+        let _ = (peer, conn);
+        false
+    }
     /// 到 `node` 的连接现在的路径（M5.1）。没有连接时为空；不区分路径的传输（仿真）给出一条。
     fn paths(&self, node: NodeId) -> Vec<nexus_wire::PathInfo> {
         let _ = node;
