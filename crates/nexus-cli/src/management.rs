@@ -1,6 +1,7 @@
 //! Owner-facing, allowlisted view of the local daemon for the native UI.
 
 use crate::{call, exit_for, path_str, Ctl, UnixCtl};
+use nexus_core_proto::host::HostAffinity;
 use nexus_net_core::route::{audit_rules, Matcher, Outbound, Rule};
 use nexus_wire::management::{
     EventCursor, EventLevel, ManagedRequest, ManagedResponse, ManagedState, ManagementScope, PolicyConfig,
@@ -584,8 +585,23 @@ async fn read<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<Value, Error> {
         .and_then(|duration| u64::try_from(duration.as_millis()).ok());
     match response {
         CtlResponse::List(entries) => {
-            let devices: Vec<_> = entries.into_iter().map(|entry| {
-                let report = entry.report;
+            // R148：信任角色与运行时能力标签分开；同机提示按节点自述的同机归属。
+            let devices: Vec<_> = entries.iter().map(|entry| {
+                let report = &entry.report;
+                let host = report.profile.as_ref().map(|p| match &p.host {
+                    HostAffinity::Manual(id) => json!({ "source": "manual", "id": id, "reason": null }),
+                    HostAffinity::Machine(id) => json!({ "source": "machine", "id": id, "reason": null }),
+                    HostAffinity::Unknown { reason } => json!({ "source": "unknown", "id": null, "reason": reason }),
+                });
+                let same_host_as: Vec<&str> = match &report.profile {
+                    None => Vec::new(),
+                    Some(mine) => entries
+                        .iter()
+                        .filter(|o| o.report.node_id != report.node_id)
+                        .filter(|o| o.report.profile.as_ref().is_some_and(|p| mine.host.same_host(&p.host)))
+                        .map(|o| o.report.name.as_str())
+                        .collect(),
+                };
                 json!({
                     "id": report.node_id.to_string(),
                     "name": report.name,
@@ -594,6 +610,13 @@ async fn read<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<Value, Error> {
                     "kind": path_str(report.path),
                     "rttMs": report.online.then_some(report.rtt_ms).flatten(),
                     "observedAt": null,
+                    "role": report.role.map(|r| match r {
+                        nexus_core_proto::roster::DeviceRole::Admin => "admin",
+                        nexus_core_proto::roster::DeviceRole::Member => "member",
+                    }),
+                    "host": host.unwrap_or_else(|| json!({ "source": "unknown", "id": null, "reason": if report.online { "对方没有上报（版本较旧）" } else { "设备离线" } })),
+                    "sameHostAs": same_host_as,
+                    "capabilities": report.profile.as_ref().map(|p| p.capabilities.clone()),
                 })
             }).collect();
             Ok(json!({ "devices": devices, "readAt": read_at }))

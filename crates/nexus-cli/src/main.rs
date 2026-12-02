@@ -63,7 +63,7 @@ fn main() {
         match &cli.cmd {
             Cmd::Daemon {
                 name, local_only, preflight, relay, relay_only, no_discovery, rendezvous, serve_relay, relay_bind, gateway,
-                no_scheduling, agent_socket, proxy, tun, tun_net, anchor: anchor_args,
+                no_scheduling, agent_socket, proxy, tun, tun_net, host_group, anchor: anchor_args,
                 #[cfg(target_os = "linux")]
                 managed_services,
             } => {
@@ -88,6 +88,11 @@ fn main() {
                         }
                     },
                 };
+                if let Some(label) = host_group.as_deref().filter(|l| !nexus_core_proto::host::valid_host_group(l)) {
+                    let msg = format!("--host-group 不合法：1–32 个字符，只能用字母、数字、-、_ 和 .：{label}");
+                    Terminal.err(format!("{}\n", serde_json::json!({ "error": "invalid_input", "message": msg })).as_bytes());
+                    return nexus_cli::EXIT_INVALID_INPUT;
+                }
                 // 统一入口只对本机开放：别的机器连得上就等于把网络借给了它。
                 let proxy = match proxy.as_deref().map(str::parse::<std::net::SocketAddr>) {
                     None => None,
@@ -185,6 +190,10 @@ fn main() {
                     // 版本互通测试里的旧版本不认识新参数。
                     exit_to_own_addresses: std::env::var_os("NEXUS_EXIT_TO_OWN_ADDRESSES").is_some_and(|v| v == "1"),
                     mesh,
+                    host: daemon::HostOptions {
+                        host_group: host_group.clone(),
+                        anchor_url: _anchor.as_ref().map(|a| a.url.clone()),
+                    },
                 };
                 match daemon::run(opts, daemon::signalled()).await {
                     Ok(()) => 0,

@@ -515,6 +515,7 @@ mod tests {
             rtt_ms,
             path,
             role: joined.then_some(DeviceRole::Member),
+            profile: None,
         }
     }
 

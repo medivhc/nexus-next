@@ -172,6 +172,7 @@ fn request_samples() -> Vec<(&'static str, Request)> {
         Request::SvcHealth { name: "web".into(), probe: false },
         Request::Managed(management::ManagedRequest::GetCapabilities),
         Request::Connectivity(connectivity::ConnectivityRequest::TransitDial { target: node(3), ttl_ms: 60_000 }),
+        Request::NodeProfile,
     ];
     all.into_iter()
         .map(|r| {
@@ -217,6 +218,7 @@ fn request_samples() -> Vec<(&'static str, Request)> {
                 Request::SvcHealth { .. } => "request.svc_health",
                 Request::Managed(_) => "request.managed",
                 Request::Connectivity(_) => "request.connectivity",
+                Request::NodeProfile => "request.node_profile",
             };
             (name, r)
         })
@@ -307,6 +309,12 @@ fn response_samples() -> Vec<(&'static str, Response)> {
         Response::ServiceHealthStarted(service_health()),
         Response::Managed(management::ManagedResponse::Ok),
         Response::Connectivity(connectivity::ConnectivityResponse::ProbeAdmitted { until: Timestamp(9_000) }),
+        Response::NodeProfile(NodeProfile {
+            node_id: node(3),
+            host: nexus_core_proto::host::HostAffinity::Manual("rack1".into()),
+            capabilities: vec!["exit".into(), "storage".into()],
+            observed_at: Timestamp(9_500),
+        }),
     ];
     all.into_iter()
         .map(|r| {
@@ -337,6 +345,7 @@ fn response_samples() -> Vec<(&'static str, Response)> {
                 Response::ServiceHealthStarted(_) => "response.service_health_started",
                 Response::Managed(_) => "response.managed",
                 Response::Connectivity(_) => "response.connectivity",
+                Response::NodeProfile(_) => "response.node_profile",
             };
             (name, r)
         })

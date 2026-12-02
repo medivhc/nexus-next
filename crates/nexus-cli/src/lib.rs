@@ -25,6 +25,7 @@ mod unix_ctl;
 pub use unix_ctl::UnixCtl;
 
 use clap::{Parser, Subcommand};
+use nexus_core_proto::host::HostAffinity;
 use nexus_core_proto::roster::DeviceRole;
 use nexus_core_proto::{PathKind, Timestamp};
 use nexus_net_core::route;
@@ -149,6 +150,10 @@ pub enum Cmd {
         /// 完整节点的网段：本机临时地址从这里分配，第三个地址是名字服务
         #[arg(long, value_name = "地址/前缀", requires = "tun", default_value = "198.18.0.0/16")]
         tun_net: String,
+        /// 同机标签（R148）：同一台物理主机上的几个常驻程序设同一个，nexus ls 会提示它们同机。
+        /// 启动时设置并保存，nexus host-group --clear 清除。不进名册
+        #[arg(long, value_name = "标签")]
+        host_group: Option<String>,
         /// 接管一个受管 Linux 服务的独立网络命名空间。可重复，每个服务需要独立的命名空间。
         #[cfg(target_os = "linux")]
         #[arg(long = "managed-service", value_name = "UNIT.service=/path/to/netns", value_parser = daemon::ManagedServiceBinding::parse)]
@@ -207,6 +212,19 @@ pub enum Cmd {
     ProxyEngine {
         #[command(subcommand)]
         cmd: ProxyEngineCmd,
+    },
+    /// 本机的同机标签（R148）：给出标签时设置，--clear 清除，省略时查看本机的同机归属与能力标签。
+    /// 同一台物理主机上的几个常驻程序设同一个标签，nexus ls 就会提示它们同机。标签不进名册
+    ///
+    /// 例：nexus host-group rack1
+    HostGroup {
+        /// 标签：1–32 个字符，字母、数字、-、_ 和 .
+        label: Option<String>,
+        /// 清除手工标签（Linux 上回到 machine-id 的加盐摘要，其他平台为未知）
+        #[arg(long, conflicts_with = "label")]
+        clear: bool,
+        #[arg(long)]
+        json: bool,
     },
     /// 列出你的所有设备及其状态；给出设备名时，列出那台设备上你能用的服务
     ///
@@ -1603,6 +1621,9 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             (CtlRequest::Approve { code: code.clone(), name: name.clone() }, *json)
         }
         Cmd::Device { cmd: DeviceCmd::Revoke { name, json } } => (CtlRequest::Revoke { name: name.clone() }, *json),
+        Cmd::HostGroup { label: Some(label), json, .. } => (CtlRequest::HostGroupSet { label: Some(label.clone()) }, *json),
+        Cmd::HostGroup { label: None, clear: true, json } => (CtlRequest::HostGroupSet { label: None }, *json),
+        Cmd::HostGroup { label: None, clear: false, json } => (CtlRequest::NodeProfile, *json),
         Cmd::Ls { node: None, json } => (CtlRequest::List, *json),
         Cmd::Ls { node: Some(node), json } => (CtlRequest::Services { node: node.clone() }, *json),
         Cmd::Service { cmd } => match cmd.request() {
@@ -2042,6 +2063,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         | CtlResponse::PipeData(_)
         | CtlResponse::PipeEnd
         | CtlResponse::Tun(_)
+        | CtlResponse::LocalNetwork(_)
         | CtlResponse::Drive(_) => {
             return fail(sink, EXIT_INTERNAL, "internal", "常驻程序的回应无法理解")
         }
@@ -2642,6 +2664,19 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 rules.iter().enumerate().map(|(i, r)| format!("{:>3}  {:<32} {}\n", i + 1, r.matcher.to_string(), r.outbound)).collect()
             }
         }
+        CtlResponse::NodeProfile(p) => {
+            if json {
+                let mut v = profile_json(&p);
+                v["schema"] = json!(JSON_SCHEMA);
+                v["node_id"] = json!(p.node_id.to_string());
+                doc(v)
+            } else {
+                let caps = if p.capabilities.is_empty() { "无".to_string() } else { badges(&p.capabilities) };
+                format!("同机归属：{}
+能力标签：{caps}
+", host_text(&p.host))
+            }
+        }
         CtlResponse::DefaultOutbound(outbound) => {
             if json {
                 doc(outbound_json(&outbound, json!({ "schema": JSON_SCHEMA, "default_outbound": outbound.to_string() })))
@@ -2920,16 +2955,30 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 },
                 _ => None,
             };
+            // 本机网段与监听端口自检（R149）：只在查看本机时。
+            let local = match cmd {
+                Cmd::Status { node: None, .. } => match call(ctl, CtlRequest::LocalNetwork).await {
+                    Ok(CtlResponse::LocalNetwork(l)) => Some(l),
+                    _ => None,
+                },
+                _ => None,
+            };
             if json {
                 let mut v = status_json(&r);
                 if let Some(t) = &tun {
                     v["tun"] = json!({ "name": t.name, "net": t.net, "dns": t.dns });
+                }
+                if let Some(l) = &local {
+                    v["local_network"] = local_network_json(l);
                 }
                 doc(v)
             } else {
                 let mut out = status_text(&r);
                 if let Some(t) = &tun {
                     out.push_str(&format!("  完整节点：虚拟网卡 {}，网段 {}，名字服务 {}\n", t.name, t.net, t.dns));
+                }
+                if let Some(l) = &local {
+                    out.push_str(&local_network_text(l));
                 }
                 out
             }
@@ -4481,10 +4530,108 @@ fn report_fields(r: &StatusReport) -> serde_json::Map<String, Value> {
         "rtt_ms": r.rtt_ms,
         "path": path_str(r.path),
     });
-    match v {
-        Value::Object(m) => m,
-        _ => unreachable!(),
+    let Value::Object(mut m) = v else { unreachable!() };
+    // 节点自述的补充（R148）：信任角色在 role，运行时能力在 capabilities，两者分开。
+    let profile = match &r.profile {
+        Some(p) => profile_json(p),
+        None => json!({
+            "host": { "source": "unknown", "id": null, "reason": unknown_profile_reason(r) },
+            "capabilities": null,
+            "profile_observed_at_ms": null,
+        }),
+    };
+    if let Value::Object(p) = profile {
+        m.extend(p);
     }
+    m
+}
+
+/// 没有节点自述补充的原因。
+fn unknown_profile_reason(r: &StatusReport) -> &'static str {
+    if r.online {
+        "对方没有上报同机归属（版本较旧，协议 19.12 起支持）"
+    } else {
+        "设备离线"
+    }
+}
+
+fn host_json(h: &HostAffinity) -> Value {
+    match h {
+        HostAffinity::Manual(id) => json!({ "source": "manual", "id": id, "reason": null }),
+        HostAffinity::Machine(id) => json!({ "source": "machine", "id": id, "reason": null }),
+        HostAffinity::Unknown { reason } => json!({ "source": "unknown", "id": null, "reason": reason }),
+    }
+}
+
+fn host_text(h: &HostAffinity) -> String {
+    match h {
+        HostAffinity::Manual(id) => format!("手工标签 {id}"),
+        HostAffinity::Machine(id) => format!("machine-id 摘要 {id}"),
+        HostAffinity::Unknown { reason } => format!("未知（{reason}）"),
+    }
+}
+
+fn badges(caps: &[String]) -> String {
+    caps.iter().map(|c| format!("[{c}]")).collect::<Vec<_>>().join(" ")
+}
+
+fn profile_json(p: &nexus_wire::NodeProfile) -> Value {
+    json!({
+        "host": host_json(&p.host),
+        "capabilities": p.capabilities,
+        "profile_observed_at_ms": p.observed_at.0,
+    })
+}
+
+/// 列表里与这台设备同机的其他设备名（R148）。
+fn same_host_as(e: &ListEntry, entries: &[ListEntry]) -> Vec<String> {
+    let Some(mine) = e.report.profile.as_ref().map(|p| &p.host) else { return Vec::new() };
+    entries
+        .iter()
+        .filter(|o| o.report.node_id != e.report.node_id)
+        .filter(|o| o.report.profile.as_ref().is_some_and(|p| mine.same_host(&p.host)))
+        .map(|o| o.report.name.clone())
+        .collect()
+}
+
+fn local_network_json(l: &nexus_wire::LocalNetworkReport) -> Value {
+    let tun = match &l.tun {
+        Some(t) => json!({ "enabled": true, "name": t.name, "net": t.net, "dns": t.dns }),
+        None => json!({ "enabled": false, "name": null, "net": null, "dns": null }),
+    };
+    let listeners: Vec<Value> =
+        l.listeners.iter().map(|x| json!({ "kind": x.kind, "addr": x.addr, "protocols": x.protocols })).collect();
+    json!({ "tun": tun, "listeners": listeners, "notes": l.notes })
+}
+
+fn listener_label(kind: &str) -> &str {
+    match kind {
+        "control" => "本人控制入口",
+        "agent" => "agent 入口",
+        "unified_entry" => "统一入口",
+        "member_relay" => "成员中继",
+        "anchor" => "锚点",
+        other => other,
+    }
+}
+
+fn local_network_text(l: &nexus_wire::LocalNetworkReport) -> String {
+    let mut out = String::from("本机网络自检\n");
+    match &l.tun {
+        Some(t) => out.push_str(&format!("  完整节点（TUN）：{}，网段 {}，名字服务 {}\n", t.name, t.net, t.dns)),
+        None => out.push_str("  完整节点（TUN）：未启用\n"),
+    }
+    if l.listeners.is_empty() {
+        out.push_str("  监听：无（或本机后端没有套接字）\n");
+    }
+    for x in &l.listeners {
+        let protos = if x.protocols.is_empty() { String::new() } else { format!("（{}）", x.protocols.join(" / ")) };
+        out.push_str(&format!("  监听：{} {}{protos}\n", listener_label(&x.kind), x.addr));
+    }
+    for n in &l.notes {
+        out.push_str(&format!("  说明：{n}\n"));
+    }
+    out
 }
 
 fn status_json(r: &StatusReport) -> Value {
@@ -4514,6 +4661,7 @@ fn list_json(entries: &[ListEntry]) -> String {
             let mut m = report_fields(&e.report);
             m.insert("self".into(), json!(e.is_self));
             m.insert("version_differs".into(), json!(version_differs(e, own)));
+            m.insert("same_host_as".into(), json!(same_host_as(e, entries)));
             Value::Object(m)
         })
         .collect();
@@ -4577,7 +4725,17 @@ fn list_text(entries: &[ListEntry]) -> String {
             Some(i) if version_differs(e, own) => format!("，版本 {}（和本机不同）", i.version),
             _ => String::new(),
         };
-        out.push_str(&format!("{:<16} {}  {:<8} {state}{version}\n", r.name, r.node_id.short(), role));
+        let mut extra = String::new();
+        if let Some(p) = &r.profile {
+            if !p.capabilities.is_empty() {
+                extra.push_str(&format!("  {}", badges(&p.capabilities)));
+            }
+        }
+        let same = same_host_as(e, entries);
+        if !same.is_empty() {
+            extra.push_str(&format!("  同机：{}", same.join("、")));
+        }
+        out.push_str(&format!("{:<16} {}  {:<8} {state}{version}{extra}\n", r.name, r.node_id.short(), role));
     }
     out
 }
@@ -4767,6 +4925,7 @@ mod tests {
                 rtt_ms: Some(3),
                 path: Some(PathKind::Direct),
                 role: Some(DeviceRole::Member),
+                profile: None,
             },
             is_self,
         };
@@ -4777,6 +4936,54 @@ mod tests {
         let v: Value = serde_json::from_str(&list_json(&entries)).unwrap();
         let differs: Vec<bool> = v["devices"].as_array().unwrap().iter().map(|d| d["version_differs"].as_bool().unwrap()).collect();
         assert_eq!(differs, [false, true, false, false]);
+    }
+
+    /// FP-R148-03：对方版本较旧（没有节点自述补充）或离线时，同机与能力都是未知，不与任何设备同机。
+    #[test]
+    fn list_marks_host_unknown_without_profile() {
+        use nexus_core_proto::host::HostAffinity;
+        let profile = |id: u8, host: HostAffinity, caps: &[&str]| nexus_wire::NodeProfile {
+            node_id: nexus_core_proto::NodeId([id; 32]),
+            host,
+            capabilities: caps.iter().map(|c| c.to_string()).collect(),
+            observed_at: Timestamp(7),
+        };
+        let entry = |name: &str, id: u8, online: bool, role: DeviceRole, profile: Option<nexus_wire::NodeProfile>| ListEntry {
+            report: StatusReport {
+                name: name.into(),
+                node_id: nexus_core_proto::NodeId([id; 32]),
+                info: None,
+                online,
+                rtt_ms: None,
+                path: None,
+                role: Some(role),
+                profile,
+            },
+            is_self: id == 1,
+        };
+        let entries = vec![
+            entry("laptop", 1, true, DeviceRole::Admin, Some(profile(1, HostAffinity::Machine("ab".into()), &[]))),
+            entry("anchor", 2, true, DeviceRole::Member, Some(profile(2, HostAffinity::Machine("ab".into()), &["anchor", "relay"]))),
+            entry("old", 3, true, DeviceRole::Member, None),
+            entry("away", 4, false, DeviceRole::Member, None),
+            entry("phone", 5, true, DeviceRole::Member, Some(profile(5, HostAffinity::Unknown { reason: "Android".into() }, &[]))),
+        ];
+        let v: Value = serde_json::from_str(&list_json(&entries)).unwrap();
+        let d = |n: &str| v["devices"].as_array().unwrap().iter().find(|e| e["name"] == n).unwrap().clone();
+        assert_eq!(d("laptop")["same_host_as"], json!(["anchor"]));
+        assert_eq!(d("anchor")["capabilities"], json!(["anchor", "relay"]));
+        assert_eq!(d("laptop")["role"], "admin");
+        for n in ["old", "away"] {
+            assert_eq!(d(n)["host"]["source"], "unknown", "{v}");
+            assert!(d(n)["host"]["reason"].as_str().is_some_and(|r| !r.is_empty()), "{v}");
+            assert!(d(n)["capabilities"].is_null(), "{v}");
+            assert_eq!(d(n)["same_host_as"], json!([]));
+        }
+        assert!(d("old")["host"]["reason"].as_str().unwrap().contains("较旧"), "{v}");
+        assert_eq!(d("phone")["same_host_as"], json!([]), "未知不与任何设备同机");
+        let text = list_text(&entries);
+        assert!(text.lines().any(|l| l.starts_with("anchor") && l.contains("[anchor] [relay]") && l.contains("同机：laptop")), "{text}");
+        assert!(!text.lines().any(|l| l.starts_with("phone") && l.contains("同机")), "{text}");
     }
 
     #[test]

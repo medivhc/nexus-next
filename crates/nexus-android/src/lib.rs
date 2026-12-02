@@ -97,6 +97,7 @@ fn start(
                             }),
                             exit_to_own_addresses: false,
                             mesh: Default::default(),
+                            host: Default::default(),
                         };
                         daemon::run_with_managed_platform(opts, async {
                             let _ = rx.await;
