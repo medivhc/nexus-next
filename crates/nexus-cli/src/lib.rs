@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+pub mod autostart;
 pub mod ctl_endpoint;
 pub mod daemon;
 pub mod desktop;
@@ -96,8 +97,12 @@ pub use service_health::ServiceCmd;
 
 #[derive(Subcommand, Debug)]
 pub enum Cmd {
-    /// 运行常驻程序
+    /// 运行常驻程序；`nexus daemon install/uninstall/status` 把它交给系统服务管理器托管（R146）
+    #[command(args_conflicts_with_subcommands = true)]
     Daemon {
+        /// 安装、卸载或查看系统级保活（R146）；不给时在前台运行常驻程序
+        #[command(subcommand)]
+        action: Option<autostart::DaemonAction>,
         /// 本节点的名字（默认取主机名）
         #[arg(long)]
         name: Option<String>,
@@ -2920,16 +2925,30 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 },
                 _ => None,
             };
+            // 本机的守护方式（R146）：命令行直接看本机的服务定义，不经常驻程序。
+            let supervisor = match cmd {
+                Cmd::Status { node: None, .. } => Some(autostart::supervisor()),
+                _ => None,
+            };
             if json {
                 let mut v = status_json(&r);
                 if let Some(t) = &tun {
                     v["tun"] = json!({ "name": t.name, "net": t.net, "dns": t.dns });
+                }
+                if let Some((m, path)) = &supervisor {
+                    v["supervisor"] = json!(m);
+                    v["supervisor_definition"] = json!(path.as_ref().map(|p| p.display().to_string()));
                 }
                 doc(v)
             } else {
                 let mut out = status_text(&r);
                 if let Some(t) = &tun {
                     out.push_str(&format!("  完整节点：虚拟网卡 {}，网段 {}，名字服务 {}\n", t.name, t.net, t.dns));
+                }
+                match &supervisor {
+                    Some((m, Some(p))) => out.push_str(&format!("  守护方式：{m}（{}）\n", p.display())),
+                    Some((_, None)) => out.push_str("  守护方式：无（nexus daemon install 可安装开机自启）\n"),
+                    None => {}
                 }
                 out
             }

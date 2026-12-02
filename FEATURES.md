@@ -3,13 +3,13 @@
 本文档只描述系统对外可观察的行为，不描述实现方式。每条需求有一个稳定的编号，
 测试用 `covers` 标注它验证了哪些编号，`tools/check.py` 检查两者是否对得上。
 
-范围：阶段 0–5（节点与设备、终端、agent、网页节点、统一网络、文件、多路径），以及之后的易用性改进（M6）、日常可用（M7）、网页节点补齐（M8：网页里浏览工作区、打开网页服务、硬件能力）、分享与凭据（M9：临时分享、Vault）、根密钥轮换与完整 MCP（M10）、远程桌面（M11.1）、Android 应用内加入（M11.2）、macOS / Windows 版本（M11.3）、多路径补齐（M11.4）和零散的已知限制（M11.5），跨设备随需审批（M12，R95–R99；M12.1 命令行、M12.2 网页、M12.3 Android 已实现；M12.4 审批补齐与 Vault 注入进程，R116–R118），网页服务里的 WebSocket 和流式回应（M13.1，R114、R115），网络运行时的日常替代与省电（N1、N2，R100–R104），DNS 改写、连接记录、HTTP 调试与选路（N3、N5、N6，R105–R110），经 SOCKS5 转发 UDP 和 Android 按应用选择出口（R111、R112），Product V1 的服务健康、单流归因与跨平台管理（R119–R121），设备审批入网与官方兼容/自建发现服务（R122–R123），跨平台节点管理与策略下发（R124–R125），连通性韧性：中继网格、Peer Transit、LAN Gateway 与连通性诊断（R126–R135），以及本地代理引擎与 Android 后台保活引导（R142–R143），共 137 条需求。R113 没有使用；R136–R141 为在途 PR #78 预留编号。状态注明对应的里程碑。
+范围：阶段 0–5（节点与设备、终端、agent、网页节点、统一网络、文件、多路径），以及之后的易用性改进（M6）、日常可用（M7）、网页节点补齐（M8：网页里浏览工作区、打开网页服务、硬件能力）、分享与凭据（M9：临时分享、Vault）、根密钥轮换与完整 MCP（M10）、远程桌面（M11.1）、Android 应用内加入（M11.2）、macOS / Windows 版本（M11.3）、多路径补齐（M11.4）和零散的已知限制（M11.5），跨设备随需审批（M12，R95–R99；M12.1 命令行、M12.2 网页、M12.3 Android 已实现；M12.4 审批补齐与 Vault 注入进程，R116–R118），网页服务里的 WebSocket 和流式回应（M13.1，R114、R115），网络运行时的日常替代与省电（N1、N2，R100–R104），DNS 改写、连接记录、HTTP 调试与选路（N3、N5、N6，R105–R110），经 SOCKS5 转发 UDP 和 Android 按应用选择出口（R111、R112），Product V1 的服务健康、单流归因与跨平台管理（R119–R121），设备审批入网与官方兼容/自建发现服务（R122–R123），跨平台节点管理与策略下发（R124–R125），连通性韧性：中继网格、Peer Transit、LAN Gateway 与连通性诊断（R126–R135），以及本地代理引擎与 Android 后台保活引导（R142–R143），实测需求补齐的 daemon 系统级保活安装（R146），共 138 条需求。R113 没有使用；R136–R141 为在途 PR #78 预留编号；R144、R145、R147 起由并行分支使用。状态注明对应的里程碑。
 用法见 `docs/manual.md`，各里程碑的功能点见 `docs/feature-points/`。
 
 ## 需求追踪入口（2026-12-02）
 
 - **[完整需求矩阵](docs/requirements-matrix.md)**：逐 R 编号关联 Issue、PR 和验收限制；本文件每条 `- 状态：` 是唯一权威实现状态，矩阵不得独立变更其定义。
-- 本交付实现 **137 条需求**。Product V1 的 R119–R121 在 [PR #65](https://github.com/medivhc/nexus-next/pull/65) 合入 `main`，各环境结果见 [验收记录](docs/feature-points/Product-v1-acceptance.md)；R122–R123 设计见 [PR #66](https://github.com/medivhc/nexus-next/pull/66)，实现与验收已在 [PR #67](https://github.com/medivhc/nexus-next/pull/67) 合入 `main@c150f07`（官方生产托管发现服务尚未部署，验收基于官方兼容模拟实例与自建发现实例）；R124–R125 在 [PR #71](https://github.com/medivhc/nexus-next/pull/71) 合入；R126–R135（连通性韧性）见 [PR #72 设计](docs/design-relay-mesh.md) 与 [功能点与验收](docs/feature-points/relay-mesh.md)；R142–R143 本地代理引擎（精简 `clash-rs`）与 Android 后台保活引导见 [需求与验收](docs/feature-points/local-proxy-engine.md)（实体手机 8h Doze/OEM 后台保活仍为 `BLOCKED(real-device)`）。
+- 本交付实现 **138 条需求**。Product V1 的 R119–R121 在 [PR #65](https://github.com/medivhc/nexus-next/pull/65) 合入 `main`，各环境结果见 [验收记录](docs/feature-points/Product-v1-acceptance.md)；R122–R123 设计见 [PR #66](https://github.com/medivhc/nexus-next/pull/66)，实现与验收已在 [PR #67](https://github.com/medivhc/nexus-next/pull/67) 合入 `main@c150f07`（官方生产托管发现服务尚未部署，验收基于官方兼容模拟实例与自建发现实例）；R124–R125 在 [PR #71](https://github.com/medivhc/nexus-next/pull/71) 合入；R126–R135（连通性韧性）见 [PR #72 设计](docs/design-relay-mesh.md) 与 [功能点与验收](docs/feature-points/relay-mesh.md)；R142–R143 本地代理引擎（精简 `clash-rs`）与 Android 后台保活引导见 [需求与验收](docs/feature-points/local-proxy-engine.md)（实体手机 8h Doze/OEM 后台保活仍为 `BLOCKED(real-device)`）。
 - **已有自动化基线**：[#46](https://github.com/medivhc/nexus-next/pull/46) 的 Android AOSP 模拟器双 App/切网回归已于 2026-11-29 合入；[#47](https://github.com/medivhc/nexus-next/issues/47) 跟踪出口与自适应选路安全测试；后续优先复用 sim、Linux netns、redroid、AOSP、CI runner 及可选 VPS。
 - **下一阶段开发与验收**：Product V1 的服务级测量、连接归因与统一 UI 见 [开发方案](docs/feature-points/Product-v1-diagnostics.md) / [#62](https://github.com/medivhc/nexus-next/issues/62)；设备审批入网与发现服务见 [规格与验收](docs/feature-points/device-enrollment-discovery.md) / [PR #67](https://github.com/medivhc/nexus-next/pull/67)；本期仅将可复现的模拟器、redroid、netns、容器、CI runner 和可选 VPS 测试作为完成门槛，不安排实体设备测试。
 - 新需求先注册 R 编号与验收行为，再关联开发 Issue、PR 和执行证据；不要仅凭 Issue 关闭或 PR 合并推断全量验收通过。
@@ -762,3 +762,14 @@
 - 状态：已实现（M1.6）
 - 新设备从安装到第一次进入另一台设备的终端，步骤数和耗时有记录。
 - 记录（2026-11-12，同一台机器上的两个进程）：5 步（两台设备各运行常驻程序；init；join；approve；ssh），从 init 到出现提示符约 0.03 秒。跨网络（2026-11-30，GitHub 的 Linux 与 macOS runner，公共中继和碰头服务，`tools/real_network_check.py`，三次运行）：短码批准 0.6–1.0 秒，从 init 到第一次 exec 成功 0.7–1.2 秒，PASS(real)；家庭网络、蜂窝网络待真实设备。
+
+## 实测需求补齐（R144 起）
+
+来源：[实测需求清单](docs/requirements-from-field-testing.md)。R144、R145、R147 起的编号由并行分支使用，以各自合入为准。
+
+### R146 daemon 系统级保活安装
+- 状态：已实现（实测需求 D8；Linux dry-run 生成与调用序列 `PASS(sim)`，macOS/Windows 生成内容经 Linux dry-run 验证、真机 `NOT_RUN`，见 [功能点与验收](docs/feature-points/daemon-autostart.md)）
+- `nexus daemon install [--user|--system] [常驻程序参数…]` 把常驻程序交给系统的服务管理器：Linux 生成并启用 systemd 单元（默认用户级，`--system` 需 root），macOS 生成 launchd plist（`KeepAlive`），Windows 注册计划任务（登录/开机启动、失败重启）；异常退出后自动重启，经服务管理器主动停止的不重启。
+- 安装记录当前 nexus 可执行文件的绝对路径、数据目录与传入的常驻程序参数（先按 `nexus daemon` 的语法校验）；重复安装幂等：参数相同不重启，参数变了更新定义并重启。`nexus daemon uninstall` 停止并移除，`nexus daemon status` 显示守护方式、定义文件与运行状态，三者都支持 `--json`。
+- `nexus status` 显示本机当前的守护方式（`systemd-user`、`systemd-system`、`launchd`、`schtasks` 或无）。不带子命令的 `nexus daemon [选项]` 照旧在前台运行。
+- 验收：dry-run（`NEXUS_SERVICE_MANAGER_DRY_RUN=1`、`NEXUS_AUTOSTART_DIR`）下核对三种平台生成的定义内容与调用序列；macOS、Windows 真机与真实服务管理器下的重启行为单独记录。
