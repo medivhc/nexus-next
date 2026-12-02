@@ -301,6 +301,7 @@ impl IrohTransport {
         Ok(())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn admission(&self) -> pool::Admission {
         self.admission.clone()
     }
