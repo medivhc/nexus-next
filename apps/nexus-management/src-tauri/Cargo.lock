@@ -3933,7 +3933,7 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "nexus-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "clap",
@@ -3952,6 +3952,7 @@ dependencies = [
  "nexus-runtime",
  "nexus-sys-real",
  "nexus-wire",
+ "nix 0.31.4",
  "qrcode",
  "russh",
  "rustls",
@@ -3969,7 +3970,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-core-proto"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "argon2",
  "blake3",
@@ -3983,7 +3984,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-drive-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "fastcdc",
@@ -3993,7 +3994,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-fabric"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "nexus-core-proto",
  "nexus-wire",
@@ -4003,8 +4004,11 @@ dependencies = [
 
 [[package]]
 name = "nexus-fabric-iroh"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "iroh",
  "iroh-dns",
  "nexus-core-proto",
@@ -4013,8 +4017,12 @@ dependencies = [
  "nix 0.31.4",
  "noq-proto",
  "postcard",
+ "rustls",
  "rustls-pki-types",
+ "sha2 0.10.9",
  "tokio",
+ "tokio-rustls",
+ "url",
 ]
 
 [[package]]
@@ -4030,7 +4038,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-net-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "des",
  "serde",
@@ -4039,7 +4047,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-runtime"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "futures-util",
  "nexus-core-proto",
@@ -4056,7 +4064,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-sys"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "nexus-core-proto",
  "nexus-term-proto",
@@ -4065,7 +4073,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-sys-real"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "getrandom 0.3.4",
  "nexus-core-proto",
@@ -4080,7 +4088,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-term-proto"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "vt100",
@@ -4088,7 +4096,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-wire"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "nexus-core-proto",
  "nexus-net-core",
