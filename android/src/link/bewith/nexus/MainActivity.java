@@ -2,6 +2,7 @@ package link.bewith.nexus;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.DialogInterface;
@@ -10,6 +11,7 @@ import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
+import android.net.Uri;
 import android.os.Build;
 import android.graphics.Bitmap;
 import android.graphics.Color;
@@ -19,6 +21,8 @@ import android.net.VpnService;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
+import android.provider.Settings;
 import android.text.Editable;
 import android.text.TextWatcher;
 import android.view.Gravity;
@@ -99,11 +103,14 @@ public class MainActivity extends Activity {
     // Tab 0：首页控件
     private TextView vpnBadge;
     private TextView vpnSubtext;
+    private TextView proxyEngineStatusText;
     private Button vpnToggleButton;
     private Button btnModeBalanced;
     private Button btnModePowerSave;
     private Button btnModeRealtime;
     private TextView modeHint;
+    private TextView batteryStatusText;
+    private Button batteryOptimizeButton;
     private TextView title;
     private TextView message;
     private TextView shortCode;
@@ -414,6 +421,10 @@ public class MainActivity extends Activity {
     }
 
     private void updateVpnCardUi() {
+        String nativeLibDir = getApplicationInfo().nativeLibraryDir;
+        if (nativeLibDir != null && !nativeLibDir.isEmpty()) {
+            NexusCore.nativeSetNativeLibDir(nativeLibDir);
+        }
         boolean running = NexusVpnService.isVpnRunning();
         if (running) {
             vpnBadge.setText("● VPN 运行中");
@@ -428,7 +439,69 @@ public class MainActivity extends Activity {
             vpnToggleButton.setText("启动 VPN");
             styleButton(vpnToggleButton, COLOR_PRIMARY, Color.WHITE);
         }
+        updateProxyEngineSummaryUi();
         updatePowerModeUi();
+        updateKeepaliveUi();
+    }
+
+    private void updateProxyEngineSummaryUi() {
+        if (proxyEngineStatusText == null) {
+            return;
+        }
+        try {
+            String raw = NexusCore.nativeProxyEngineSummary(getFilesDir().getAbsolutePath());
+            JSONObject info = new JSONObject(raw);
+            boolean enabled = info.optBoolean("enabled", false);
+            String state = info.optString("state", "stopped");
+            String subName = info.optString("subscription_name", "");
+            String err = info.optString("last_error", "");
+            if (!enabled) {
+                proxyEngineStatusText.setText("本地代理引擎：未启用（可在右上角「设备与服务 → 代理订阅」导入机场订阅）");
+                proxyEngineStatusText.setTextColor(COLOR_MUTED);
+            } else if ("running".equals(state)) {
+                String label = subName.isEmpty() ? "运行中" : ("运行中 · " + subName);
+                proxyEngineStatusText.setText("● 本地代理引擎：" + label + "（全量接管 · fail-closed）");
+                proxyEngineStatusText.setTextColor(COLOR_SUCCESS);
+            } else {
+                String detail = err.isEmpty() ? state : (state + " · " + err);
+                proxyEngineStatusText.setText("▲ 本地代理引擎：" + detail);
+                proxyEngineStatusText.setTextColor(COLOR_DANGER);
+            }
+        } catch (JSONException | RuntimeException e) {
+            proxyEngineStatusText.setText("本地代理引擎：状态读取失败");
+            proxyEngineStatusText.setTextColor(COLOR_MUTED);
+        }
+    }
+
+    private void updateKeepaliveUi() {
+        if (batteryStatusText == null || batteryOptimizeButton == null) {
+            return;
+        }
+        PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+        boolean ignoring = pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
+        if (ignoring) {
+            batteryStatusText.setText("● 后台保活：已豁免系统电池优化");
+            batteryStatusText.setTextColor(COLOR_SUCCESS);
+            batteryOptimizeButton.setVisibility(View.GONE);
+        } else {
+            batteryStatusText.setText("▲ 后台保活：未豁免电池优化，锁屏后系统可能终止 VPN");
+            batteryStatusText.setTextColor(COLOR_DANGER);
+            batteryOptimizeButton.setVisibility(View.VISIBLE);
+        }
+    }
+
+    private void requestBatteryExemption() {
+        try {
+            Intent intent = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+            intent.setData(Uri.parse("package:" + getPackageName()));
+            startActivity(intent);
+        } catch (ActivityNotFoundException | SecurityException e) {
+            try {
+                startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+            } catch (ActivityNotFoundException ignored) {
+                Toast.makeText(this, "请在系统电池设置中将 Nexus 设为不受限制", Toast.LENGTH_LONG).show();
+            }
+        }
     }
 
     private void updatePowerModeUi() {
@@ -632,6 +705,8 @@ public class MainActivity extends Activity {
         LinearLayout vpnCard = makeCard(col);
         vpnBadge = makeText(vpnCard, "vpn_badge", 18, true, COLOR_MUTED);
         vpnSubtext = makeText(vpnCard, "vpn_subtext", 13, false, COLOR_MUTED);
+        proxyEngineStatusText = makeText(vpnCard, "proxy_engine_status", 12, false, COLOR_MUTED);
+        proxyEngineStatusText.setPadding(0, 8, 0, 0);
         vpnToggleButton = new Button(this);
         vpnToggleButton.setAllCaps(false);
         vpnToggleButton.setContentDescription("vpn_toggle");
@@ -649,7 +724,7 @@ public class MainActivity extends Activity {
         btnLp.topMargin = 16;
         vpnCard.addView(vpnToggleButton, btnLp);
 
-        // 卡片 2：电源模式（N2）
+        // 卡片 2：电源模式与后台保活（N2 / R143）
         LinearLayout powerCard = makeCard(col);
         makeText(powerCard, "power_title", 15, true, COLOR_TEXT).setText("电源与多路径模式");
         LinearLayout modeRow = new LinearLayout(this);
@@ -662,6 +737,20 @@ public class MainActivity extends Activity {
         powerCard.addView(modeRow, rowLp);
         modeHint = makeText(powerCard, "mode_hint", 12, false, COLOR_MUTED);
         modeHint.setPadding(0, 12, 0, 0);
+        batteryStatusText = makeText(powerCard, "battery_keepalive_status", 12, false, COLOR_MUTED);
+        batteryStatusText.setPadding(0, 12, 0, 0);
+        batteryOptimizeButton = new Button(this);
+        batteryOptimizeButton.setText("忽略电池优化（防后台被杀）");
+        batteryOptimizeButton.setAllCaps(false);
+        batteryOptimizeButton.setContentDescription("battery_exemption_button");
+        styleButton(batteryOptimizeButton, 0xFFFFF4E5, COLOR_DANGER);
+        batteryOptimizeButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                requestBatteryExemption();
+            }
+        });
+        powerCard.addView(batteryOptimizeButton, btnLp);
 
         // 卡片 3：个人网络（加入 / 设备列表 / 重新加入）
         LinearLayout netCard = makeCard(col);

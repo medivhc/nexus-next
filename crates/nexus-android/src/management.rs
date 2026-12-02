@@ -34,7 +34,7 @@ pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeManagement(
         let request = serde_json::from_str::<Request>(&request)
             .map_err(|_| Error::new("invalid_input", "不支持的管理请求"))?;
         let (ctl, runtime) = controller(&dir);
-        runtime?.block_on(management::query(&ctl, request))
+        runtime?.block_on(management::query_in_dir(Path::new(&dir), &ctl, request))
     })();
     envelope(env, response)
 }

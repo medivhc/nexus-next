@@ -23,6 +23,10 @@ R124 的目标能力、网络、应用、连接、日志、流量与延迟均可
 LAN Gateway 与 `join --via`、Peer Transit、可达性通告和 `nexus doctor --node`。功能点与验收见
 [feature-points/relay-mesh.md](feature-points/relay-mesh.md)。公网多地域中继、真实 NAT 下的转接和多主机局域网广播尚未实测。
 
+## 本地代理引擎与 Android 后台保活（R142–R143）
+
+R142 在统一路由决策链引入默认公网出站与独立精简 `clash-rs`（Apache-2.0、无 TUN）子进程托管，支持机场 Clash/Mihomo 订阅安全清洗、策略组切换与测速、`.internal`/`Reject`/R107 绝对优先以及崩溃窗口零直连泄露（fail-closed）；Android 启用时自动切换为单 VPN 全量接管并通过同 UID 避免环路。R143 提供 Android 电池优化豁免检测与一键引导、前景通知状态及停用干净回收。Linux 真实 `clash-rs`、Chromium 管理 UI 与 InstaBox Android 14 容器 6 步 E2E 均已通过；实体手机公网机场节点与 8h Doze/OEM 保活仍为 `BLOCKED(real-device)`。[验收记录](feature-points/local-proxy-engine.md)
+
 ## 现状
 
 阶段 0–5 完成（R01–R61），阶段 6 完成两项易用性改进：短加入码（R62、R63）、恢复管理设备（R64）。

@@ -167,6 +167,53 @@ export interface DiscoveryConfig {
   peers_unreachable: string[];
 }
 
+export interface ProxyEngineStatus {
+  enabled: boolean;
+  state: string;
+  running: boolean;
+  pid: number | null;
+  socks_addr: string | null;
+  has_subscription: boolean;
+  has_subscription_url: boolean;
+  subscription_name: string | null;
+  subscription_url_redacted: string | null;
+  updated_at_ms: number | null;
+  started_at_ms: number | null;
+  restart_count: number;
+  binary_found: boolean;
+  binary_path: string | null;
+  stripped_keys: string[];
+  last_error: string | null;
+  fail_closed: boolean;
+}
+
+export interface ProxyEngineImportResult {
+  subscription_name: string | null;
+  subscription_url_redacted: string | null;
+  stripped_keys: string[];
+  has_proxies: boolean;
+  has_proxy_providers: boolean;
+  has_proxy_groups: boolean;
+  has_rules: boolean;
+  updated_at_ms: number;
+  status: ProxyEngineStatus;
+}
+
+export interface ProxyMember {
+  name: string;
+  kind: string | null;
+  delay_ms: number | null;
+  alive: boolean | null;
+}
+
+export interface ProxyGroup {
+  name: string;
+  kind: string;
+  now: string | null;
+  selectable: boolean;
+  members: ProxyMember[];
+}
+
 type Commands = {
   devices: { args: {}; result: { devices: Device[]; readAt: number | null } };
   paths: { args: { device: string }; result: { paths: Path[]; readAt: number | null } };
@@ -179,6 +226,7 @@ type Commands = {
   route_preview: { args: { target: string }; result: { source: "predicted"; explanation: unknown } };
   route_audit: { args: {}; result: { source: "predicted"; audit: { issues: RuleIssue[] } } };
   routes: { args: {}; result: { rules: RouteRule[] } };
+  route_default: { args: {}; result: { outbound: string; raw: unknown } };
   rule_preview: { args: { rule: RuleDraft }; result: RulePreview };
   rule_apply: { args: { rule: RuleDraft; preview: string }; result: { total: number } };
   rule_rollback: { args: {}; result: { ok: true } };
@@ -221,6 +269,21 @@ type Commands = {
   enrollment_revoke: { args: { device: string; reason?: string | null }; result: EnrollmentRevokeResult };
   discovery_status: { args: {}; result: DiscoveryConfig };
   discovery_migrate: { args: { url: string; pinned_ca_sha256?: string | null }; result: DiscoveryConfig };
+  proxy_engine_status: { args: {}; result: ProxyEngineStatus };
+  proxy_engine_import: {
+    args: { url?: string | null; yaml?: string | null; name?: string | null };
+    result: ProxyEngineImportResult;
+  };
+  proxy_engine_toggle: {
+    args: { enabled: boolean; binary_path?: string | null };
+    result: ProxyEngineStatus;
+  };
+  proxy_engine_groups: { args: {}; result: { groups: ProxyGroup[] } };
+  proxy_engine_select: { args: { group: string; proxy: string }; result: { ok: true; group: string; proxy: string } };
+  proxy_engine_delay: {
+    args: { target: string; is_group: boolean; url?: string | null; timeout_ms?: number | null };
+    result: { target: string; is_group: boolean; result: unknown };
+  };
 };
 
 type Message = { kind: "query" | "open"; request: object; id?: number };

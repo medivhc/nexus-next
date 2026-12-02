@@ -1029,6 +1029,10 @@ pub enum CtlRequest {
     },
     /// 连通性韧性（R126–R134）。
     Connectivity(connectivity::ConnectivityCtl),
+    /// 查看本机未命中显式规则时的默认公网出站（R142）。
+    RouteDefaultShow,
+    /// 设置本机未命中显式规则时的默认公网出站（R142）；仅本机控制者可用。
+    RouteDefaultSet { outbound: nexus_net_core::route::Outbound },
 }
 
 /// 自适应选路里的一个目标（R108）。
@@ -1183,6 +1187,8 @@ pub enum CtlResponse {
     ManagedGrants(Vec<management::ManagementGrant>),
     ManagedPolicyPending(Option<management::PendingPolicyConfirmation>),
     Connectivity(connectivity::ConnectivityCtlResponse),
+    /// 当前生效的默认公网出站（R142）。
+    DefaultOutbound(nexus_net_core::route::Outbound),
 }
 
 /// 生成的私有网络入网邀请报告（R122、R123）。

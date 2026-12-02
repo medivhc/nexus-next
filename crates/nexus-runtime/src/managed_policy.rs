@@ -1065,7 +1065,7 @@ impl<T: Transport, S: System> Node<T, S> {
         target: &Target,
         routing: &TunRouting,
     ) -> (Decision, bool) {
-        let decision = route::decide(target, &self.routes.borrow().rules);
+        let decision = self.decide_route(target);
         if matches!(
             decision,
             Decision::Service { .. } | Decision::BadInternalName
@@ -1073,12 +1073,21 @@ impl<T: Transport, S: System> Node<T, S> {
         {
             return (decision, false);
         }
-        let TunRouting::Application {
-            outbound: legacy,
-            app_id,
-        } = routing
-        else {
-            return (decision, false);
+        let (legacy, app_id) = match routing {
+            TunRouting::Application { outbound, app_id } => (outbound, app_id),
+            TunRouting::FullCapture => {
+                let state = self.managed_policy.borrow();
+                if state
+                    .current
+                    .app_routes
+                    .as_ref()
+                    .is_some_and(|apps| !apps.is_empty())
+                {
+                    return (Decision::Default(Outbound::Reject), true);
+                }
+                return (decision, false);
+            }
+            TunRouting::FakeIp => return (decision, false),
         };
         let state = self.managed_policy.borrow();
         let outbound = match &state.current.app_routes {

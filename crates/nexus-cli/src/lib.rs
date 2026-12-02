@@ -12,6 +12,7 @@ pub mod doctor;
 pub mod drive;
 pub mod enrollment;
 pub mod management;
+pub mod proxy_engine;
 #[cfg(target_os = "linux")]
 mod linux_management;
 mod managed_cli;
@@ -201,6 +202,11 @@ pub enum Cmd {
     Discovery {
         #[command(subcommand)]
         cmd: enrollment::DiscoveryCmd,
+    },
+    /// 本地代理引擎托管：导入/更新机场订阅、启停精简 clash-rs、查询与切换策略组节点（R142）
+    ProxyEngine {
+        #[command(subcommand)]
+        cmd: ProxyEngineCmd,
     },
     /// 列出你的所有设备及其状态；给出设备名时，列出那台设备上你能用的服务
     ///
@@ -1079,6 +1085,93 @@ pub enum RouteCmd {
         #[arg(long)]
         json: bool,
     },
+    /// 查看或设置未命中显式规则时的默认公网出站（R142）；不传动作参数时仅查看
+    #[command(group = clap::ArgGroup::new("default_outbound").required(false))]
+    Default {
+        /// 恢复默认直连
+        #[arg(long, group = "default_outbound")]
+        direct: bool,
+        /// 默认拒绝未命中规则的公网流量
+        #[arg(long, group = "default_outbound")]
+        reject: bool,
+        /// 默认经指定 Nexus 出口设备出去
+        #[arg(long, value_name = "设备", group = "default_outbound")]
+        via: Option<String>,
+        /// 默认按指定 R107 出口策略出去
+        #[arg(long, value_name = "策略", group = "default_outbound")]
+        policy: Option<String>,
+        /// 默认交给指定上游 SOCKS5 代理（主机:端口）
+        #[arg(long, value_name = "主机:端口", group = "default_outbound")]
+        socks5: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ProxyEngineCmd {
+    /// 查看本地代理引擎运行态与脱敏订阅信息
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// 从订阅 URL 或本地 YAML 文件导入/刷新机场订阅（强制安全清洗）
+    Import {
+        /// 订阅 URL（不传且未给 --file 时刷新已保存的订阅地址）
+        #[arg(long, value_name = "URL", conflicts_with = "file")]
+        url: Option<String>,
+        /// 本地 Clash/Mihomo YAML 文件路径
+        #[arg(long, value_name = "文件", conflicts_with = "url")]
+        file: Option<PathBuf>,
+        /// 订阅显示名称
+        #[arg(long, value_name = "名称")]
+        name: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 启用本地代理引擎并自动将默认公网出站绑定到其回环 SOCKS5（fail-closed）
+    Enable {
+        /// 可选：显式指定 clash-rs 二进制路径
+        #[arg(long, value_name = "路径")]
+        binary: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 停用本地代理引擎，停止子进程并将默认公网出站恢复为直连
+    Disable {
+        #[arg(long)]
+        json: bool,
+    },
+    /// 列出运行中代理引擎的策略组及当前选中节点
+    Groups {
+        #[arg(long)]
+        json: bool,
+    },
+    /// 切换策略组中的选中节点
+    Select {
+        /// 策略组名
+        group: String,
+        /// 目标节点名
+        proxy: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 测试节点或策略组延迟
+    Delay {
+        /// 节点名或策略组名
+        target: String,
+        /// 按策略组批量测速
+        #[arg(long)]
+        group: bool,
+        /// 测速 URL（默认 http://www.gstatic.com/generate_204）
+        #[arg(long, value_name = "URL")]
+        url: Option<String>,
+        /// 超时时间（毫秒，默认 5000）
+        #[arg(long)]
+        timeout_ms: Option<u32>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -1634,6 +1727,28 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         }
         Cmd::Route { cmd: RouteCmd::Rollback { json } } => (CtlRequest::RouteRollback, *json),
         Cmd::Route { cmd: RouteCmd::Audit { json } } => (CtlRequest::RouteAudit, *json),
+        Cmd::Route { cmd: RouteCmd::Default { direct, reject, via, policy, socks5, json } } => {
+            let outbound = if *direct {
+                Some(route::Outbound::Direct)
+            } else if *reject {
+                Some(route::Outbound::Reject)
+            } else if let Some(dev) = via {
+                Some(route::Outbound::Exit(dev.clone()))
+            } else if let Some(pol) = policy {
+                Some(route::Outbound::Policy(pol.clone()))
+            } else {
+                socks5.as_ref().map(|addr| route::Outbound::Socks5(addr.clone()))
+            };
+            match outbound {
+                None => (CtlRequest::RouteDefaultShow, *json),
+                Some(o) => {
+                    if let Err(msg) = route::validate_default_outbound(&o) {
+                        return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &msg);
+                    }
+                    (CtlRequest::RouteDefaultSet { outbound: o }, *json)
+                }
+            }
+        }
         Cmd::Dns { cmd: DnsCmd::Add { id, domain, domain_exact, block, nodata, allow, override_ip, ttl, json } } => {
             let matcher = match (domain, domain_exact) {
                 (Some(d), None) => route::Matcher::parse_domain(d),
@@ -1908,6 +2023,9 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         ),
         Cmd::Discovery { cmd: enrollment::DiscoveryCmd::Serve { .. } } => {
             return fail(sink, EXIT_USAGE, "usage", "discovery serve 需由 nexus 可执行文件直接运行");
+        }
+        Cmd::ProxyEngine { .. } => {
+            return fail(sink, EXIT_USAGE, "usage", "proxy-engine 需由 nexus 可执行文件直接运行");
         }
     };
     let resp = match call(ctl, req).await {
@@ -2522,6 +2640,13 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 format!("没有路由规则：.{SERVICE_SUFFIX} 的名字去网络里的服务，其余直连\n")
             } else {
                 rules.iter().enumerate().map(|(i, r)| format!("{:>3}  {:<32} {}\n", i + 1, r.matcher.to_string(), r.outbound)).collect()
+            }
+        }
+        CtlResponse::DefaultOutbound(outbound) => {
+            if json {
+                doc(outbound_json(&outbound, json!({ "schema": JSON_SCHEMA, "default_outbound": outbound.to_string() })))
+            } else {
+                format!("默认公网出站：{outbound}\n")
             }
         }
         CtlResponse::RoutePaths(list) => {
@@ -4455,6 +4580,160 @@ fn list_text(entries: &[ListEntry]) -> String {
         out.push_str(&format!("{:<16} {}  {:<8} {state}{version}\n", r.name, r.node_id.short(), role));
     }
     out
+}
+
+/// 本地代理引擎管理子命令（R142）。
+pub async fn run_proxy_engine(
+    data_dir: &std::path::Path,
+    cmd: &ProxyEngineCmd,
+    sink: &mut impl Sink,
+) -> i32 {
+    match cmd {
+        ProxyEngineCmd::Status { json } => {
+            let view = proxy_engine::status(data_dir);
+            if *json {
+                let mut val = serde_json::to_value(&view).unwrap_or_else(|_| json!({}));
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("schema".into(), json!(JSON_SCHEMA));
+                }
+                sink.out(doc(val).as_bytes());
+            } else {
+                let mut out = format!(
+                    "本地代理引擎：{}\n运行状态：{}\n",
+                    if view.enabled { "已启用（fail-closed）" } else { "未启用" },
+                    view.state
+                );
+                if let Some(addr) = &view.socks_addr {
+                    out.push_str(&format!("本地 SOCKS5：{addr}\n"));
+                }
+                if let Some(name) = &view.subscription_name {
+                    out.push_str(&format!("订阅名称：{name}\n"));
+                }
+                if let Some(url) = &view.subscription_url_redacted {
+                    out.push_str(&format!("订阅来源：{url}\n"));
+                }
+                out.push_str(&format!(
+                    "内核二进制：{}\n",
+                    view.binary_path.as_deref().unwrap_or("未找到（需 clash-rs / libclashrs.so）")
+                ));
+                if let Some(err) = &view.last_error {
+                    out.push_str(&format!("最近错误：{err}\n"));
+                }
+                sink.out(out.as_bytes());
+            }
+            0
+        }
+        ProxyEngineCmd::Import { url, file, name, json } => {
+            let result = if let Some(path) = file {
+                match std::fs::read_to_string(path) {
+                    Ok(raw) => proxy_engine::import_subscription_yaml(data_dir, &raw, name.clone(), None),
+                    Err(e) => Err(format!("无法读取订阅文件 {}：{e}", path.display())),
+                }
+            } else {
+                proxy_engine::import_subscription_url(data_dir, url.as_deref(), name.clone()).await
+            };
+            match result {
+                Ok(summary) => {
+                    if *json {
+                        let mut val = serde_json::to_value(&summary).unwrap_or_else(|_| json!({}));
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert("schema".into(), json!(JSON_SCHEMA));
+                        }
+                        sink.out(doc(val).as_bytes());
+                    } else {
+                        let stripped = if summary.stripped_keys.is_empty() {
+                            "无".to_string()
+                        } else {
+                            summary.stripped_keys.join(", ")
+                        };
+                        sink.out(
+                            format!("已导入并安全清洗订阅（已剥离字段：{stripped}）\n").as_bytes(),
+                        );
+                    }
+                    0
+                }
+                Err(msg) => fail(sink, EXIT_INVALID_INPUT, "invalid_input", &msg),
+            }
+        }
+        ProxyEngineCmd::Enable { binary, json } => {
+            match proxy_engine::set_enabled(data_dir, true, binary.clone()) {
+                Ok(view) => {
+                    if *json {
+                        let mut val = serde_json::to_value(&view).unwrap_or_else(|_| json!({}));
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert("schema".into(), json!(JSON_SCHEMA));
+                        }
+                        sink.out(doc(val).as_bytes());
+                    } else {
+                        sink.out("已启用本地代理引擎（默认公网出站将自动绑定到回环 SOCKS5，故障保持 fail-closed）\n".as_bytes());
+                    }
+                    0
+                }
+                Err(msg) => fail(sink, EXIT_INVALID_STATE, "invalid_state", &msg),
+            }
+        }
+        ProxyEngineCmd::Disable { json } => {
+            match proxy_engine::set_enabled(data_dir, false, None) {
+                Ok(view) => {
+                    if *json {
+                        let mut val = serde_json::to_value(&view).unwrap_or_else(|_| json!({}));
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert("schema".into(), json!(JSON_SCHEMA));
+                        }
+                        sink.out(doc(val).as_bytes());
+                    } else {
+                        sink.out("已停用本地代理引擎，默认公网出站将恢复直连\n".as_bytes());
+                    }
+                    0
+                }
+                Err(msg) => fail(sink, EXIT_INTERNAL, "internal", &msg),
+            }
+        }
+        ProxyEngineCmd::Groups { json } => match proxy_engine::list_groups(data_dir).await {
+            Ok(groups) => {
+                if *json {
+                    sink.out(doc(json!({ "schema": JSON_SCHEMA, "groups": groups })).as_bytes());
+                } else if groups.is_empty() {
+                    sink.out("当前没有可用策略组\n".as_bytes());
+                } else {
+                    let mut out = String::new();
+                    for g in &groups {
+                        let cur = g.now.as_deref().unwrap_or("-");
+                        out.push_str(&format!("{} [{}] → {} ({} 项)\n", g.name, g.kind, cur, g.members.len()));
+                    }
+                    sink.out(out.as_bytes());
+                }
+                0
+            }
+            Err(msg) => fail(sink, EXIT_INVALID_STATE, "proxy_engine", &msg),
+        },
+        ProxyEngineCmd::Select { group, proxy, json } => {
+            match proxy_engine::select_proxy(data_dir, group, proxy).await {
+                Ok(()) => {
+                    if *json {
+                        sink.out(doc(json!({ "schema": JSON_SCHEMA, "ok": true, "group": group, "proxy": proxy })).as_bytes());
+                    } else {
+                        sink.out(format!("已将策略组 {group} 切换到 {proxy}\n").as_bytes());
+                    }
+                    0
+                }
+                Err(msg) => fail(sink, EXIT_INVALID_STATE, "proxy_engine", &msg),
+            }
+        }
+        ProxyEngineCmd::Delay { target, group, url, timeout_ms, json } => {
+            match proxy_engine::test_delay(data_dir, target, *group, url.as_deref(), *timeout_ms).await {
+                Ok(result) => {
+                    if *json {
+                        sink.out(doc(json!({ "schema": JSON_SCHEMA, "target": target, "is_group": group, "result": result })).as_bytes());
+                    } else {
+                        sink.out(format!("{target} 测速结果：{result}\n").as_bytes());
+                    }
+                    0
+                }
+                Err(msg) => fail(sink, EXIT_INVALID_STATE, "proxy_engine", &msg),
+            }
+        }
+    }
 }
 
 #[cfg(test)]
