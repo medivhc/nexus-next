@@ -289,6 +289,18 @@ impl IrohTransport {
 
     /// 成员中继的准入名单（R129）：`daemon --serve-relay` 用它启动中继。
     #[cfg(not(target_arch = "wasm32"))]
+    /// 启动参数里的额外碰头服务（`daemon --rendezvous` 给出多个时，R130）。
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn add_fixed_rendezvous(&mut self, url: &str) -> io::Result<()> {
+        if self.fixed_rendezvous.iter().any(|u| u == url) {
+            return Ok(());
+        }
+        self.fixed_rendezvous.push(url.to_string());
+        let client = rendezvous::Client::new(url, &self.ep)?;
+        self.rendezvous.borrow_mut().slots.push(pool::RendezvousSlot { url: url.to_string(), client, ok_at: None, error: None });
+        Ok(())
+    }
+
     pub fn admission(&self) -> pool::Admission {
         self.admission.clone()
     }

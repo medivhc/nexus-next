@@ -101,6 +101,15 @@ impl Transport for SimTransport {
         }
     }
 
+    /// 仿真里的中继/碰头服务探测：用 [`sim_discovery_set_offline`] 标成离线的地址探测失败，其余成功。
+    async fn probe_relay(&self, url: &str, _probe_seeds: [[u8; 32]; 2]) -> nexus_fabric::EndpointProbe {
+        sim_probe(url, "relay_forward")
+    }
+
+    async fn probe_rendezvous(&self, url: &str, _seed: [u8; 32]) -> nexus_fabric::EndpointProbe {
+        sim_probe(url, "resolve")
+    }
+
     async fn rendezvous_put(&self, seed: [u8; 32], data: Vec<u8>) -> io::Result<()> {
         let mut s = TcpStream::connect((turmoil::lookup(RENDEZVOUS_HOST), RENDEZVOUS_PORT)).await?;
         s.write_all(&[1]).await?;
@@ -206,6 +215,18 @@ pub fn sim_discovery_set_offline(provider_url: &str, offline: bool) {
     SIM_DISCOVERY_REGISTRY.with(|reg| {
         reg.borrow_mut().entry(key).or_default().offline = offline;
     });
+}
+
+fn sim_probe(url: &str, last: &str) -> nexus_fabric::EndpointProbe {
+    let key = sim_provider_key(url);
+    let offline = SIM_DISCOVERY_REGISTRY.with(|reg| reg.borrow().get(&key).map(|p| p.offline).unwrap_or(false));
+    let step = nexus_wire::connectivity::ProbeStep {
+        name: last.to_string(),
+        ok: !offline,
+        elapsed_ms: Some(1),
+        detail: if offline { "仿真：服务离线".into() } else { "仿真".into() },
+    };
+    nexus_fabric::EndpointProbe { ok: !offline, steps: vec![step], rtt_ms: (!offline).then_some(1) }
 }
 
 fn sim_provider_key(url: &str) -> String {

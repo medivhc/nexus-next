@@ -62,7 +62,7 @@ fn main() {
     let code = rt.block_on(async {
         match &cli.cmd {
             Cmd::Daemon {
-                name, local_only, preflight, relay, relay_only, no_discovery, rendezvous,
+                name, local_only, preflight, relay, relay_only, no_discovery, rendezvous, serve_relay, relay_bind, gateway,
                 no_scheduling, agent_socket, proxy, tun, tun_net, anchor: anchor_args,
                 #[cfg(target_os = "linux")]
                 managed_services,
@@ -114,12 +114,33 @@ fn main() {
                     config.direct = false;
                 }
                 config.scheduling = !*no_scheduling;
-                match rendezvous.as_deref() {
-                    None => {}
-                    Some("disabled") => config.rendezvous = None,
-                    Some("default") => config.rendezvous = Some(nexus_fabric_iroh::rendezvous::DEFAULT_URL.to_string()),
-                    Some(url) => config.rendezvous = Some(url.to_string()),
+                let mut extra_rendezvous = Vec::new();
+                for (i, r) in rendezvous.iter().enumerate() {
+                    let url = match r.as_str() {
+                        "disabled" => None,
+                        "default" => Some(nexus_fabric_iroh::rendezvous::DEFAULT_URL.to_string()),
+                        url => Some(url.to_string()),
+                    };
+                    if i == 0 {
+                        config.rendezvous = url;
+                    } else if let Some(url) = url {
+                        extra_rendezvous.push(url);
+                    }
                 }
+                // 成员中继（R129）、LAN Gateway（R135）。
+                let serve_relay = if *serve_relay {
+                    match relay_bind.parse::<std::net::SocketAddr>() {
+                        Ok(a) => Some(a),
+                        Err(_) => {
+                            let msg = format!("--relay-bind 应当是 地址:端口：{relay_bind}");
+                            Terminal.err(format!("{}\n", serde_json::json!({ "error": "invalid_input", "message": msg })).as_bytes());
+                            return nexus_cli::EXIT_INVALID_INPUT;
+                        }
+                    }
+                } else {
+                    None
+                };
+                let mesh = daemon::MeshOptions { extra_rendezvous, serve_relay, gateway: *gateway };
                 // 锚点：先起中继和页面，本机也用自己的中继。
                 let _anchor = if anchor_args.enabled() {
                     if let Err(e) = std::fs::create_dir_all(&data_dir) {
@@ -137,7 +158,7 @@ fn main() {
                         }
                         Ok(Ok(a)) => {
                             eprintln!("nexus daemon: 锚点 {}（页面和中继）", a.url);
-                            if relay == "default" && !*local_only {
+                            if relay.len() == 1 && relay[0] == "default" && !*local_only {
                                 config.relay = Relay::Custom(a.url.clone());
                             }
                             Some(a)
@@ -163,6 +184,7 @@ fn main() {
                     // 测试在一台机器上跑几个节点，「外面」的服务就在本机网卡地址上。用环境变量而不是参数：
                     // 版本互通测试里的旧版本不认识新参数。
                     exit_to_own_addresses: std::env::var_os("NEXUS_EXIT_TO_OWN_ADDRESSES").is_some_and(|v| v == "1"),
+                    mesh,
                 };
                 match daemon::run(opts, daemon::signalled()).await {
                     Ok(()) => 0,

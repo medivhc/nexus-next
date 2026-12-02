@@ -15,6 +15,8 @@ pub mod management;
 #[cfg(target_os = "linux")]
 mod linux_management;
 mod managed_cli;
+mod connectivity_cli;
+pub mod gateway_beacon;
 pub mod tun;
 pub mod upgrade;
 mod push;
@@ -104,9 +106,10 @@ pub enum Cmd {
         /// 只检查能不能读数据目录，然后退出（升级时检查新版本用）
         #[arg(long, hide = true)]
         preflight: bool,
-        /// 中继：default（公共中继）、disabled，或自建中继的地址
+        /// 中继：default（公共中继）、disabled，或自建中继的地址。可重复：给出多个地址时组成中继候选池，
+        /// home relay 故障时自动切换到下一个（R127）
         #[arg(long, default_value = "default")]
-        relay: String,
+        relay: Vec<String>,
         /// 只经中继通信，不打开 UDP 直连套接字（适用于禁用 UDP 的沙箱或受限网络）
         #[arg(long)]
         relay_only: bool,
@@ -115,8 +118,19 @@ pub enum Cmd {
         no_discovery: bool,
         /// 碰头服务（短加入码用）：default（公共的地址发现服务）、disabled，或自建的地址，例如锚点的
         /// https://<锚点>/pkarr。默认：用了地址发现时是 default，否则 disabled
+        /// 可重复：短加入码发布到全部，查询任意一个返回有效记录即可（R130）
         #[arg(long, value_name = "地址")]
-        rendezvous: Option<String>,
+        rendezvous: Vec<String>,
+        /// 在本机提供成员中继，只准入名册里的设备（R129）；管理设备再用 nexus relay add --served-by 加入候选池
+        #[arg(long)]
+        serve_relay: bool,
+        /// 成员中继的监听地址
+        #[arg(long, value_name = "地址:端口", default_value = "0.0.0.0:3340")]
+        relay_bind: String,
+        /// 打开 LAN Gateway（R135）：在局域网里广播网关票据，帮局域网里的新设备经本机入网。
+        /// 要让局域网设备经本机中转，再加 --serve-relay
+        #[arg(long)]
+        gateway: bool,
         /// 关掉流量调度（只用于对比测量）
         #[arg(long, hide = true)]
         no_scheduling: bool,
@@ -159,6 +173,10 @@ pub enum Cmd {
     /// 让这台设备准备加入网络：输出短加入码（例如 7KQ4M-9XZ21）和长加入码，10 分钟内有效，
     /// 在管理设备上用 `nexus device approve` 批准。短码要经碰头服务（见 daemon --rendezvous），长码不需要
     Join {
+        /// 经 LAN Gateway 入网（R135）：网关票据（`nexus gateway` 输出），或 lan（收听局域网里的网关广播）。
+        /// 只改变加入请求的传递路径，仍然要管理设备批准
+        #[arg(long, value_name = "票据|lan")]
+        via: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -443,9 +461,42 @@ pub enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// 一键体检：汇总本机常驻程序、设备在线状态、连接路径、版本兼容性与名字解析，并给出下一步建议
+    /// 一键体检：汇总本机常驻程序、设备在线状态、连接路径、版本兼容性与名字解析，并给出下一步建议。
+    /// 给出 --node 时读那台设备的连通性诊断（需要管理诊断权限）
     Doctor {
+        /// 读取这台设备的连通性诊断：中继、碰头服务、转接和到各设备路径的归因（R134）
+        #[arg(long, value_name = "设备")]
+        node: Option<String>,
+        /// 只看最近的连通性事件
+        #[arg(long, value_name = "条数", num_args = 0..=1, default_missing_value = "50")]
+        events: Option<u32>,
         /// 以 JSON 输出
+        #[arg(long)]
+        json: bool,
+    },
+    /// 中继候选池（R126–R129）：add、ls、rm、probe
+    Relay {
+        #[command(subcommand)]
+        cmd: connectivity_cli::RelayCmd,
+        #[arg(long, global = true)]
+        json: bool,
+    },
+    /// 碰头服务候选池（R130）：add、ls、rm、probe
+    Rendezvous {
+        #[command(subcommand)]
+        cmd: connectivity_cli::RendezvousCmd,
+        #[arg(long, global = true)]
+        json: bool,
+    },
+    /// Peer Transit（R132、R133）：经一台受信任的设备转接到另一台设备
+    Transit {
+        #[command(subcommand)]
+        cmd: connectivity_cli::TransitCmd,
+        #[arg(long, global = true)]
+        json: bool,
+    },
+    /// 本机的 LAN Gateway 状态和网关票据（R135）
+    Gateway {
         #[arg(long)]
         json: bool,
     },
@@ -1402,7 +1453,20 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             return exec(ctl, CtlRequest::Exec { node: node.clone(), spec }, *json, stdin, sink).await;
         }
         Cmd::Status { node: None, json } => (CtlRequest::Status, *json),
-        Cmd::Doctor { json } => return doctor::run(ctl, *json, sink).await,
+        Cmd::Doctor { node: None, events: None, json } => return doctor::run(ctl, *json, sink).await,
+        Cmd::Doctor { node, events, json } => {
+            let op = connectivity_cli::Op::Doctor { node: node.clone(), events: *events };
+            return connectivity_cli::run(op, *json, ctl, sink).await;
+        }
+        Cmd::Relay { cmd, json } => return connectivity_cli::run(connectivity_cli::Op::Relay(cmd), *json, ctl, sink).await,
+        Cmd::Rendezvous { cmd, json } => {
+            return connectivity_cli::run(connectivity_cli::Op::Rendezvous(cmd), *json, ctl, sink).await
+        }
+        Cmd::Transit { cmd, json } => return connectivity_cli::run(connectivity_cli::Op::Transit(cmd), *json, ctl, sink).await,
+        Cmd::Gateway { json } => return connectivity_cli::run(connectivity_cli::Op::Gateway, *json, ctl, sink).await,
+        Cmd::Join { via: Some(via), json } => {
+            return connectivity_cli::run(connectivity_cli::Op::JoinVia(via.clone()), *json, ctl, sink).await
+        }
         Cmd::Manage { cmd, json } => return managed_cli::run(cmd, *json, ctl, sink).await,
         Cmd::Path { device, json } => (CtlRequest::Paths { device: device.clone() }, *json),
         Cmd::Upgrade { status: true, json, .. } => (CtlRequest::UpgradeStatus, *json),
@@ -1436,7 +1500,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         Cmd::Init { name, json } => (CtlRequest::Init { name: name.clone() }, *json),
         Cmd::Recover { code, json } => (CtlRequest::Recover { code: code.clone() }, *json),
         Cmd::RotateRoot { json } => (CtlRequest::RootRotate, *json),
-        Cmd::Join { json } => (CtlRequest::JoinStart, *json),
+        Cmd::Join { via: None, json } => (CtlRequest::JoinStart, *json),
         Cmd::Device { cmd: DeviceCmd::Approve { code, name, json } } => {
             (CtlRequest::Approve { code: code.clone(), name: name.clone() }, *json)
         }
@@ -1867,7 +1931,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             return EXIT_UNREACHABLE;
         }
         CtlResponse::DiscoveryConfig(r) => enrollment::discovery_output(&r, json),
-        CtlResponse::Managed(_) | CtlResponse::ManagedGrants(_) | CtlResponse::ManagedPolicyPending(_) => {
+        CtlResponse::Connectivity(_) | CtlResponse::Managed(_) | CtlResponse::ManagedGrants(_) | CtlResponse::ManagedPolicyPending(_) => {
             return fail(sink, EXIT_INTERNAL, "internal", "本机管理请求得到了不相符的回应");
         }
         CtlResponse::Sessions(list) => if json { sessions_json(&list) } else { sessions_text(&list) },

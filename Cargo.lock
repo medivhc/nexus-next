@@ -3183,6 +3183,7 @@ version = "0.3.0"
 dependencies = [
  "nexus-core-proto",
  "nexus-fabric",
+ "nexus-wire",
  "tokio",
  "turmoil",
 ]

@@ -97,6 +97,8 @@ enum Dispatch {
     Datagram { addr: std::net::SocketAddr, name: String },
     ServiceHealth { peer: NodeId, name: String },
     Managed { peer: NodeId, request: nexus_wire::management::ManagedRequest },
+    /// 要联网才能回答的连通性请求（经网关入网，R135）。
+    ConnectivityAsync { peer: NodeId, request: nexus_wire::connectivity::ConnectivityRequest },
     Exit { target: Target },
     ExitDatagram { target: Target },
     DriveGet { hashes: Vec<[u8; 32]> },
@@ -658,6 +660,8 @@ struct PendingJoin {
     /// 上一个加入码的随机数，宽限期内（[`JOIN_CODE_GRACE_MS`]）仍然接受：
     /// 界面换码、命令行加入和应用重启都会发起加入，管理设备可能正拿着刚被换下的码批准。
     previous: Option<([u8; 16], Timestamp)>,
+    /// 经这个网关入网（R135）：邀请的名册里必须有它。
+    via: Option<NodeId>,
 }
 
 type Task<'a> = Pin<Box<dyn Future<Output = ()> + 'a>>;
@@ -1102,7 +1106,13 @@ impl<T: Transport, S: System> Node<T, S> {
         }
         let dispatch = match proto {
             Proto::Rpc => self.handle_rpc(peer, header, body),
-            Proto::Join => Dispatch::Reply(self.handle_join(body)),
+            Proto::Join => match body {
+                // 经 LAN Gateway 入网（R135）：新设备还没有名册，只能走加入协议。
+                Request::Connectivity(request @ nexus_wire::connectivity::ConnectivityRequest::GatewayJoin { .. }) => {
+                    Dispatch::ConnectivityAsync { peer, request }
+                }
+                body => Dispatch::Reply(self.handle_join(body)),
+            },
             Proto::Web => match body {
                 Request::WebEnroll { token, credential } => Dispatch::WebEnroll { token, credential },
                 Request::WebLogin { issued_at, assertion } => Dispatch::Reply(self.web_login(peer, issued_at, &assertion)),
@@ -1143,6 +1153,7 @@ impl<T: Transport, S: System> Node<T, S> {
             Dispatch::ServiceHealth { peer, name } => return self.serve_health(stream, peer, &name).await,
             Dispatch::Managed { peer, request } => self.handle_managed_request(peer, request).await
                 .map(Response::Managed).unwrap_or_else(Response::Error),
+            Dispatch::ConnectivityAsync { peer, request } => self.handle_connectivity_async(peer, request).await,
             Dispatch::Exit { target } => return self.serve_exit(stream, target).await,
             Dispatch::ExitDatagram { target } => return self.serve_exit_datagram(stream, target).await,
             Dispatch::DriveGet { hashes } => return self.serve_drive_get(stream, hashes).await,
@@ -1201,6 +1212,11 @@ impl<T: Transport, S: System> Node<T, S> {
         }
         // 连通性请求（R126–R134）：配置推送只靠根签名，其余只接受名册里的设备身份。
         if let Request::Connectivity(req) = body {
+            if matches!(req, nexus_wire::connectivity::ConnectivityRequest::JoinForward { .. })
+                && matches!(header.principal, Principal::Device)
+            {
+                return Dispatch::ConnectivityAsync { peer, request: req };
+            }
             return Dispatch::Reply(self.handle_connectivity_rpc(peer, &header.principal, req));
         }
         let mine = self.roster_version();
@@ -1371,6 +1387,12 @@ impl<T: Transport, S: System> Node<T, S> {
             let verified = roster.verify(&root).map_err(|e| err(ErrorCode::InvalidInput, e.to_string()))?;
             if verified.device(self.me()).is_none() {
                 return Err(err(ErrorCode::InvalidInput, "邀请的名册里没有本机"));
+            }
+            // 经网关入网（R135）：邀请必须来自网关所在的网络。
+            if let Some(via) = pending.via {
+                if verified.device(via).is_none() {
+                    return Err(err(ErrorCode::Denied, "邀请的名册里没有本机经过的网关"));
+                }
             }
             Ok(root)
         })();
@@ -3871,6 +3893,28 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     async fn join_start(&self) -> Result<CtlResponse, WireError> {
+        let (code, short, keys, sealed, expires_at) = self.prepare_join(None).await?;
+        let nonce = code.nonce;
+        let put = tokio::time::timeout(REQUEST_TIMEOUT, self.transport.rendezvous_put(keys.seed, sealed)).await;
+        let (short_code, short_code_error) = match put {
+            Ok(Ok(())) => {
+                if let Some(p) = self.pending_join.borrow_mut().as_mut().filter(|p| p.nonce == nonce) {
+                    p.short_seed = Some(keys.seed);
+                }
+                (Some(short.display()), None)
+            }
+            Ok(Err(e)) if e.kind() == io::ErrorKind::Unsupported => (None, Some(format!("没有碰头服务（{e}）"))),
+            Ok(Err(e)) => (None, Some(format!("连不上碰头服务：{e}"))),
+            Err(_) => (None, Some("连接碰头服务超时".to_string())),
+        };
+        Ok(CtlResponse::JoinCode { code: code.encode(), short_code, short_code_error, expires_at })
+    }
+
+    /// 开始等待加入：新的加入码和短码的密文（还没发布）。
+    async fn prepare_join(
+        &self,
+        via: Option<NodeId>,
+    ) -> Result<(JoinCode, ShortCode, joincode::RendezvousKeys, Vec<u8>, Timestamp), WireError> {
         if self.trust.borrow().root.is_some() {
             return Err(err(ErrorCode::InvalidState, "本机已经属于一个网络"));
         }
@@ -3887,6 +3931,7 @@ impl<T: Transport, S: System> Node<T, S> {
             expires_at,
             short_seed: None,
             previous: grace,
+            via,
         });
         let code = JoinCode {
             node_id: self.me(),
@@ -3906,19 +3951,7 @@ impl<T: Transport, S: System> Node<T, S> {
         let mut salt = [0u8; 16];
         self.system.random(&mut salt);
         let sealed = joincode::seal(&keys, salt, &code.to_bytes());
-        let put = tokio::time::timeout(REQUEST_TIMEOUT, self.transport.rendezvous_put(keys.seed, sealed)).await;
-        let (short_code, short_code_error) = match put {
-            Ok(Ok(())) => {
-                if let Some(p) = self.pending_join.borrow_mut().as_mut().filter(|p| p.nonce == nonce) {
-                    p.short_seed = Some(keys.seed);
-                }
-                (Some(short.display()), None)
-            }
-            Ok(Err(e)) if e.kind() == io::ErrorKind::Unsupported => (None, Some(format!("没有碰头服务（{e}）"))),
-            Ok(Err(e)) => (None, Some(format!("连不上碰头服务：{e}"))),
-            Err(_) => (None, Some("连接碰头服务超时".to_string())),
-        };
-        Ok(CtlResponse::JoinCode { code: code.encode(), short_code, short_code_error, expires_at })
+        Ok((code, short, keys, sealed, expires_at))
     }
 
     /// 管理设备拿到的加入码：长码直接解码；短码到碰头服务上取回、解密（M6.1）。
@@ -3974,8 +4007,22 @@ impl<T: Transport, S: System> Node<T, S> {
         let signed = roster.sign(&root);
 
         self.transport.add_hint(code.node_id, &code.addr);
-        let offer = Request::JoinOffer { nonce: code.nonce, roster: signed.clone(), addrs: self.addr_hints() };
-        let reply = tokio::time::timeout(REQUEST_TIMEOUT * 2, self.request_once(code.node_id, Proto::Join, Principal::Device, offer)).await;
+        // 新设备经网关入网时（R135），邀请由网关转交：本机多半连不上它的局域网地址。
+        let reply = match self.join_gateway_for(code.node_id) {
+            Some(gateway) if gateway != self.me() => {
+                let forward = Request::Connectivity(nexus_wire::connectivity::ConnectivityRequest::JoinForward {
+                    target: code.node_id,
+                    nonce: code.nonce,
+                    roster: signed.clone(),
+                    addrs: self.addr_hints(),
+                });
+                tokio::time::timeout(REQUEST_TIMEOUT * 3, self.request_once(gateway, Proto::Rpc, Principal::Device, forward)).await
+            }
+            _ => {
+                let offer = Request::JoinOffer { nonce: code.nonce, roster: signed.clone(), addrs: self.addr_hints() };
+                tokio::time::timeout(REQUEST_TIMEOUT * 2, self.request_once(code.node_id, Proto::Join, Principal::Device, offer)).await
+            }
+        };
         match reply {
             Ok(Ok((Response::Ok, _))) => {}
             Ok(Ok((Response::Error(e), _))) => return Err(err(e.code, format!("对方拒绝加入：{}", e.message))),
@@ -3985,6 +4032,7 @@ impl<T: Transport, S: System> Node<T, S> {
         }
         // 只有对方确认之后才更新本机名册，避免出现半加入的状态。
         self.adopt_roster(&signed)?;
+        self.join_via_done(code.node_id);
         let _ = self.learn_hints(&vec![(code.node_id, code.addr.clone())]);
         drop(_write);
         // 用过的短码立即失效。

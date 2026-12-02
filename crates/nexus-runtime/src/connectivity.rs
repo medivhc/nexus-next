@@ -49,6 +49,25 @@ pub(crate) struct ConnectivityState {
     reachability: Option<SignedReachability>,
     /// 本机经哪台设备转接到哪台设备（发起方）。
     pub routes: HashMap<NodeId, NodeId>,
+    /// 本机是 LAN Gateway（`daemon --gateway`，R135）。
+    pub gateway: bool,
+    /// 网关：经本机入网、还在等批准的新设备和过期时间。
+    gateway_pending: HashMap<NodeId, Timestamp>,
+    /// 管理设备：新设备的加入请求在哪个网关等着。
+    join_via: HashMap<NodeId, (NodeId, Timestamp)>,
+}
+
+/// 网关票据（R135）：`nxgw1-<网关节点标识>@<网关的地址提示>`。
+pub const GATEWAY_TICKET_PREFIX: &str = "nxgw1-";
+
+pub fn gateway_ticket(node: NodeId, hint: &str) -> String {
+    format!("{GATEWAY_TICKET_PREFIX}{node}@{hint}")
+}
+
+pub fn parse_gateway_ticket(text: &str) -> Option<(NodeId, String)> {
+    let rest = text.trim().strip_prefix(GATEWAY_TICKET_PREFIX)?;
+    let (node, hint) = rest.split_once('@')?;
+    Some((node.parse().ok()?, hint.to_string()))
 }
 
 impl ConnectivityState {
@@ -215,7 +234,10 @@ impl<T: Transport, S: System> Node<T, S> {
             if !synced {
                 synced = self.sync_connectivity_from_admin().await;
             }
-            self.observe_connectivity();
+            if self.observe_connectivity() {
+                // home relay 换了：重新通告名册，对端借此丢掉经旧中继的连接、按新提示重连（R127）。
+                let _ = self.broadcast_roster(None).await;
+            }
             tokio::time::sleep(FOLLOW_EVERY).await;
         }
     }
@@ -236,7 +258,8 @@ impl<T: Transport, S: System> Node<T, S> {
         }
     }
 
-    fn observe_connectivity(&self) {
+    /// 返回 home relay 是否换了。
+    fn observe_connectivity(&self) -> bool {
         for e in self.transport.take_events() {
             self.record_connectivity_event(e.kind, e.node, e.path, e.candidate, e.result, e.detail);
         }
@@ -247,6 +270,7 @@ impl<T: Transport, S: System> Node<T, S> {
             let st = self.connectivity.borrow();
             (st.home.clone(), st.unhealthy.clone())
         };
+        let home_changed = home != old_home && !home.is_empty() && !old_home.is_empty();
         if home != old_home && !home.is_empty() {
             self.record_connectivity_event(
                 "relay.home.changed",
@@ -296,6 +320,7 @@ impl<T: Transport, S: System> Node<T, S> {
         st.unhealthy = unhealthy;
         st.rendezvous_down = down;
         st.peer_paths = peers;
+        home_changed
     }
 
     /// 收到别的设备推来的连接配置：只靠根签名证明自己。
@@ -429,7 +454,163 @@ impl<T: Transport, S: System> Node<T, S> {
                 }
                 Response::Connectivity(ConnectivityResponse::Diagnostics(Box::new(self.local_diagnostics())))
             }
+            ConnectivityRequest::JoinPending { node } => {
+                if roster.device(node).is_some() {
+                    return Response::Ok;
+                }
+                let expires = Timestamp(self.system.now().0 + JOIN_CODE_TTL_MS);
+                self.connectivity.borrow_mut().join_via.insert(node, (peer, expires));
+                self.record_connectivity_event("gateway.join.pending", Some(node), None, Some(peer.to_string()), "pending", None);
+                Response::Ok
+            }
+            ConnectivityRequest::GatewayJoin { .. } => {
+                Response::Error(err(ErrorCode::InvalidInput, "经网关入网的请求只走加入协议"))
+            }
+            ConnectivityRequest::JoinForward { .. } => Response::Error(internal("转交邀请在异步路径处理")),
         }
+    }
+
+    /// 要联网才能回答的连通性请求：网关收下新设备的加入请求、把管理设备的邀请转交给它（R135）。
+    pub(crate) async fn handle_connectivity_async(&self, peer: NodeId, req: ConnectivityRequest) -> Response {
+        let result = match req {
+            ConnectivityRequest::GatewayJoin { code, short } => self.gateway_accept(peer, &code, short).await,
+            ConnectivityRequest::JoinForward { target, nonce, roster, addrs } => {
+                self.gateway_forward(peer, target, nonce, roster, addrs).await
+            }
+            _ => Err(err(ErrorCode::InvalidInput, "这个连通性请求不走异步路径")),
+        };
+        result.unwrap_or_else(Response::Error)
+    }
+
+    async fn gateway_accept(&self, peer: NodeId, code: &str, short: Option<([u8; 32], Vec<u8>)>) -> Result<Response, WireError> {
+        if !self.connectivity.borrow().gateway {
+            return Err(err(ErrorCode::Denied, "这台设备没有打开 LAN Gateway（daemon --gateway）"));
+        }
+        let roster = self.roster().ok_or_else(|| err(ErrorCode::InvalidState, "网关还没有加入任何网络"))?;
+        let code = JoinCode::decode(code).ok_or_else(|| err(ErrorCode::InvalidInput, "加入码格式不对"))?;
+        // 只转交新设备自己的加入码：不能借网关替别人发起加入。
+        if code.node_id != peer {
+            return Err(err(ErrorCode::Denied, "加入码不是发起连接的这台设备的"));
+        }
+        if roster.device(peer).is_some() {
+            return Err(err(ErrorCode::InvalidState, "这台设备已经在网络里"));
+        }
+        let expires = Timestamp(self.system.now().0 + JOIN_CODE_TTL_MS);
+        self.connectivity.borrow_mut().gateway_pending.insert(peer, expires);
+        self.transport.add_hint(peer, &code.addr);
+        let short_code_error = match short {
+            None => None,
+            Some((seed, sealed)) => match tokio::time::timeout(REQUEST_TIMEOUT, self.transport.rendezvous_put(seed, sealed)).await {
+                Ok(Ok(())) => None,
+                Ok(Err(e)) => Some(format!("网关连不上碰头服务：{e}")),
+                Err(_) => Some("网关连接碰头服务超时".to_string()),
+            },
+        };
+        // 告诉管理设备新设备在这里等着；管理设备就是本机时直接记下。
+        let mut told = 0;
+        for admin in roster.devices.iter().filter(|d| d.role == DeviceRole::Admin) {
+            if admin.node_id == self.me() {
+                self.connectivity.borrow_mut().join_via.insert(peer, (self.me(), expires));
+                told += 1;
+                continue;
+            }
+            let body = Request::Connectivity(ConnectivityRequest::JoinPending { node: peer });
+            if let Ok(Ok((Response::Ok, _))) =
+                tokio::time::timeout(REQUEST_TIMEOUT, self.request_once(admin.node_id, Proto::Rpc, Principal::Device, body)).await
+            {
+                told += 1;
+            }
+        }
+        let detail = format!("名字 {}，已通知 {told} 台管理设备", code.name);
+        self.record_connectivity_event("gateway.join.accepted", Some(peer), None, None, "ok", Some(detail));
+        Ok(Response::Connectivity(ConnectivityResponse::GatewayAccepted { short_code_error }))
+    }
+
+    async fn gateway_forward(
+        &self,
+        peer: NodeId,
+        target: NodeId,
+        nonce: [u8; 16],
+        roster: nexus_core_proto::roster::SignedRoster,
+        addrs: AddrHints,
+    ) -> Result<Response, WireError> {
+        if !self.is_admin_device(peer) {
+            return Err(err(ErrorCode::Denied, "只有管理设备能经网关转交邀请"));
+        }
+        let pending = self.connectivity.borrow().gateway_pending.get(&target).copied();
+        if !pending.is_some_and(|exp| self.system.now() < exp) {
+            return Err(err(ErrorCode::NotFound, "这台设备没有经本网关等待入网，或者已经过期"));
+        }
+        // 网关也验证一遍：邀请必须是本网络根签名的、包含新设备和网关自己的名册。
+        let root = self.trust.borrow().root.ok_or_else(|| err(ErrorCode::InvalidState, "网关没有网络根"))?;
+        let verified = roster.verify(&root).map_err(|e| err(ErrorCode::InvalidInput, e.to_string()))?;
+        if verified.device(target).is_none() || verified.device(self.me()).is_none() {
+            return Err(err(ErrorCode::InvalidInput, "邀请的名册里没有新设备或网关"));
+        }
+        let offer = Request::JoinOffer { nonce, roster, addrs };
+        let reply = tokio::time::timeout(REQUEST_TIMEOUT * 2, self.request_once(target, Proto::Join, Principal::Device, offer)).await;
+        let response = match reply {
+            Ok(Ok((r, _))) => r,
+            Ok(Err(e)) => return Err(err(ErrorCode::Unreachable, format!("网关连不上新设备：{e}"))),
+            Err(_) => return Err(err(ErrorCode::Unreachable, "网关连接新设备超时")),
+        };
+        let ok = matches!(response, Response::Ok);
+        if ok {
+            self.connectivity.borrow_mut().gateway_pending.remove(&target);
+        }
+        self.record_connectivity_event("gateway.join.forwarded", Some(target), None, None, if ok { "ok" } else { "failed" }, None);
+        Ok(response)
+    }
+
+    /// 管理设备：新设备在哪个网关等着（R135）。
+    pub(crate) fn join_gateway_for(&self, node: NodeId) -> Option<NodeId> {
+        let now = self.system.now();
+        self.connectivity.borrow().join_via.get(&node).filter(|(_, exp)| now < *exp).map(|(gw, _)| *gw)
+    }
+
+    pub(crate) fn join_via_done(&self, node: NodeId) {
+        self.connectivity.borrow_mut().join_via.remove(&node);
+    }
+
+    /// 本机打开 LAN Gateway（`daemon --gateway`，R135）。
+    pub fn enable_gateway(&self) {
+        self.connectivity.borrow_mut().gateway = true;
+    }
+
+    /// 本机的网关票据。
+    pub fn gateway_ticket(&self) -> String {
+        gateway_ticket(self.me(), &self.transport.local_hint())
+    }
+
+    /// 新设备经网关入网（R135）：加入码交给网关，短码由网关代发到碰头服务。
+    /// 之后的批准、名册验证和直接加入完全一样，只是邀请由网关转交。
+    async fn join_via(&self, via: &str) -> Result<CtlResponse, WireError> {
+        let (gateway, hint) = parse_gateway_ticket(via)
+            .ok_or_else(|| err(ErrorCode::InvalidInput, format!("网关票据格式不对（应以 {GATEWAY_TICKET_PREFIX} 开头）")))?;
+        if gateway == self.me() {
+            return Err(err(ErrorCode::InvalidInput, "不能经本机自己入网"));
+        }
+        self.transport.add_hint(gateway, &hint);
+        let (code, short, keys, sealed, expires_at) = self.prepare_join(Some(gateway)).await?;
+        let body = Request::Connectivity(ConnectivityRequest::GatewayJoin { code: code.encode(), short: Some((keys.seed, sealed)) });
+        let reply = tokio::time::timeout(REQUEST_TIMEOUT * 2, self.request_once(gateway, Proto::Join, Principal::Device, body)).await;
+        let short_code_error = match reply {
+            Ok(Ok((Response::Connectivity(ConnectivityResponse::GatewayAccepted { short_code_error }), _))) => short_code_error,
+            Ok(Ok((Response::Error(e), _))) => return Err(err(e.code, format!("网关拒绝：{}", e.message))),
+            Ok(Ok((other, _))) => return Err(internal(format!("网关的回应无法理解：{other:?}"))),
+            Ok(Err(e)) => return Err(err(ErrorCode::Unreachable, format!("连不上网关：{e}"))),
+            Err(_) => return Err(err(ErrorCode::Unreachable, "连接网关超时")),
+        };
+        let short_code = match short_code_error {
+            None => {
+                if let Some(p) = self.pending_join.borrow_mut().as_mut().filter(|p| p.nonce == code.nonce) {
+                    p.short_seed = Some(keys.seed);
+                }
+                Some(short.display())
+            }
+            Some(_) => None,
+        };
+        Ok(CtlResponse::JoinCode { code: code.encode(), short_code, short_code_error, expires_at })
     }
 
     fn device_key(&self) -> io::Result<SecretKey> {
@@ -858,6 +1039,12 @@ impl<T: Transport, S: System> Node<T, S> {
     pub(crate) async fn ctl_connectivity(&self, req: ConnectivityCtl) -> Result<CtlResponse, WireError> {
         let ok = |r: ConnectivityCtlResponse| Ok(CtlResponse::Connectivity(r));
         match req {
+            ConnectivityCtl::JoinVia { via } => self.join_via(&via).await,
+            ConnectivityCtl::GatewayTicket => ok(ConnectivityCtlResponse::GatewayTicket {
+                ticket: self.gateway_ticket(),
+                enabled: self.connectivity.borrow().gateway,
+                name: self.configured_name.clone(),
+            }),
             ConnectivityCtl::RelayAdd(spec) => self.ctl_relay_add(spec).await,
             ConnectivityCtl::RelayRm { id } => {
                 self.admin_key()?;
@@ -945,6 +1132,12 @@ impl<T: Transport, S: System> Node<T, S> {
                 };
                 let deny = resolve(&deny)?;
                 let undeny = resolve(&undeny)?;
+                let servers = match servers {
+                    None => None,
+                    Some(nexus_wire::connectivity::TransitServersSpec::Disabled) => Some(TransitServers::Disabled),
+                    Some(nexus_wire::connectivity::TransitServersSpec::AnyMember) => Some(TransitServers::AnyMember),
+                    Some(nexus_wire::connectivity::TransitServersSpec::Listed(names)) => Some(TransitServers::Listed(resolve(&names)?)),
+                };
                 let (revision, pushed, unreachable) = self
                     .issue_connectivity(|c| {
                         if let Some(r) = requests_allowed {

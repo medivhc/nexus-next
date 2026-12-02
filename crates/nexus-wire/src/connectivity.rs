@@ -4,7 +4,7 @@
 //! 本机控制通道新增 [`crate::CtlRequest::Connectivity`]。
 
 use nexus_core_proto::connectivity::{
-    RelayScope, SignedConnectivityConfig, SignedReachability, SignedTransitCapability, TransitLimits, TransitServers,
+    RelayScope, SignedConnectivityConfig, SignedReachability, SignedTransitCapability, TransitLimits,
 };
 use nexus_core_proto::{NodeId, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -24,6 +24,13 @@ pub enum ConnectivityRequest {
     Reachability { target: Option<NodeId> },
     /// 读取对方的连通性诊断（R134），只对管理诊断权限开放。
     Diagnostics,
+    /// 新设备经 LAN Gateway 入网（R135）：在加入协议上交给网关。`code` 是长加入码；
+    /// `short` 是短加入码在碰头服务上的位置和密文，由网关代为发布。
+    GatewayJoin { code: String, short: Option<([u8; 32], Vec<u8>)> },
+    /// 网关告诉管理设备：这台新设备的加入请求在本网关等着（R135）。
+    JoinPending { node: NodeId },
+    /// 管理设备批准后，请网关把邀请转交给经它入网的新设备（R135）。邀请本身照旧由新设备验证。
+    JoinForward { target: NodeId, nonce: [u8; 16], roster: nexus_core_proto::roster::SignedRoster, addrs: Vec<(NodeId, String)> },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,6 +40,8 @@ pub enum ConnectivityResponse {
     TransitGranted { capability: SignedTransitCapability },
     Reachability(Option<SignedReachability>),
     Diagnostics(Box<ConnectivityDiagnostics>),
+    /// 网关收下了新设备的加入请求；`short_code_error` 是代发短码失败的原因。
+    GatewayAccepted { short_code_error: Option<String> },
 }
 
 /// 本机控制通道的连通性命令。
@@ -53,7 +62,7 @@ pub enum ConnectivityCtl {
     TransitEnable { limits: TransitLimits },
     TransitDisable,
     /// 管理设备修改网络的转接策略（R132）。
-    TransitPolicy { requests_allowed: Option<bool>, servers: Option<TransitServers>, deny: Vec<String>, undeny: Vec<String> },
+    TransitPolicy { requests_allowed: Option<bool>, servers: Option<TransitServersSpec>, deny: Vec<String>, undeny: Vec<String> },
     /// 经某台设备转接到另一台设备（R132）；`via` 为空时自动选共同邻居。
     TransitConnect { target: String, via: Option<String> },
     /// 连通性诊断（R134）：`node` 为空时是本机，否则经管理通道读远端。
@@ -62,6 +71,18 @@ pub enum ConnectivityCtl {
     Events { limit: u32 },
     /// 可达性矩阵（R133）：只有管理设备可以读全部。
     Reachability,
+    /// 本机的网关票据（R135）：新设备用 `nexus join --via <票据>` 经本机入网。
+    GatewayTicket,
+    /// 经网关入网（R135），`via` 是网关票据。回应是 [`crate::CtlResponse::JoinCode`]。
+    JoinVia { via: String },
+}
+
+/// 命令行给出的转接服务授权：设备用名字。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TransitServersSpec {
+    Disabled,
+    AnyMember,
+    Listed(Vec<String>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +119,7 @@ pub enum ConnectivityCtlResponse {
     Doctor(Box<ConnectivityDiagnostics>),
     Events(Vec<ConnectivityEvent>),
     Reachability(Vec<ReachabilityView>),
+    GatewayTicket { ticket: String, enabled: bool, name: String },
 }
 
 /// 一个探测步骤（TCP/TLS 握手、中继分配、真实转发、发布、查询）。

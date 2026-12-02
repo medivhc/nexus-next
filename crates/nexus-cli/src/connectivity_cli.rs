@@ -1,0 +1,475 @@
+//! 连通性韧性的命令（R126–R135）：中继与碰头服务候选池、Peer Transit、LAN Gateway 和连通性诊断。
+//! 设计见 docs/design-relay-mesh.md。
+
+use crate::{call, fail, fail_wire, parse_ttl, Ctl, Sink, EXIT_DAEMON_UNREACHABLE, EXIT_INVALID_INPUT, JSON_SCHEMA};
+use clap::Subcommand;
+use nexus_core_proto::connectivity::{RelayScope, TransitLimits};
+use nexus_wire::connectivity::{
+    ConnectivityCtl, ConnectivityCtlResponse, ConnectivityDiagnostics, ConnectivityEvent, ProbeReport, RelayAddSpec,
+    RendezvousAddSpec, TransitServersSpec,
+};
+use nexus_wire::{CtlRequest, CtlResponse};
+use serde_json::{json, Value};
+
+#[derive(Debug, Subcommand)]
+pub enum RelayCmd {
+    /// 探测并把中继加入网络的候选池（只能在管理设备上执行）。探测失败的中继不会入池
+    Add {
+        /// 中继地址，例如 https://relay.example.com
+        url: String,
+        /// 候选标识，默认取主机名
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        region: Option<String>,
+        /// 只在这个局域网段内可达（LAN Gateway 的中继），例如 192.168.1.0/24。不会作为公网地址分发
+        #[arg(long, value_name = "网段")]
+        lan: Option<String>,
+        /// 允许 http 或不校验证书的中继（只用于测试和内网，流量仍由 QUIC 端到端加密）
+        #[arg(long)]
+        insecure: bool,
+        /// 优先级，越小越优先
+        #[arg(long, default_value_t = 100)]
+        priority: u8,
+        /// 由哪台设备提供（`daemon --serve-relay` 的成员中继）
+        #[arg(long, value_name = "设备")]
+        served_by: Option<String>,
+    },
+    /// 列出中继候选和它们的状态：已配置、已探测、可拨号、当前活跃、最近失败
+    Ls,
+    /// 把中继移出候选池（只能在管理设备上执行）
+    Rm { id: String },
+    /// 探测一个中继候选（标识）或任意中继地址：TCP、TLS 握手、中继分配、真实转发
+    Probe { target: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RendezvousCmd {
+    /// 探测并把碰头服务加入网络的候选池（只能在管理设备上执行）
+    Add {
+        url: String,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        region: Option<String>,
+        #[arg(long)]
+        insecure: bool,
+        #[arg(long, default_value_t = 100)]
+        priority: u8,
+    },
+    Ls,
+    Rm { id: String },
+    /// 探测一个碰头服务：发布一条临时记录再查回来
+    Probe { target: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TransitCmd {
+    /// 本机转接服务的状态、管理授权和当前转接
+    Status,
+    /// 本机打开转接服务（还需要管理策略授权本机承担转接）
+    Enable {
+        /// 同时转接的最大数量，0 表示不限
+        #[arg(long, default_value_t = 8)]
+        max_connections: u32,
+        /// 带宽上限，例如 10MB/s、50Mbit；0 表示不限
+        #[arg(long, default_value = "0")]
+        max_bandwidth: String,
+        /// 每次转接的流量上限，例如 1GB；0 表示不限
+        #[arg(long, default_value = "0")]
+        max_bytes: String,
+        /// 每次转接的最长时长，例如 30m、2h；省略表示不限
+        #[arg(long)]
+        max_duration: Option<String>,
+    },
+    /// 本机关闭转接服务，立即拒绝新的转接
+    Disable,
+    /// 修改网络的转接策略（只能在管理设备上执行）
+    Policy {
+        /// 成员能否发起转接
+        #[arg(long, value_parser = ["allow", "deny"])]
+        requests: Option<String>,
+        /// 谁可以承担转接：disabled、any，或逗号分隔的设备名
+        #[arg(long)]
+        servers: Option<String>,
+        /// 撤销这台设备的转接服务权限（可重复）
+        #[arg(long)]
+        deny: Vec<String>,
+        /// 恢复这台设备的转接服务权限（可重复）
+        #[arg(long)]
+        undeny: Vec<String>,
+    },
+    /// 经另一台设备转接到目标设备；省略 --via 时按可达性通告自动选共同邻居
+    Connect {
+        target: String,
+        #[arg(long)]
+        via: Option<String>,
+    },
+    /// 全网可达性矩阵（只有管理设备可以读）
+    Reachability,
+}
+
+pub(crate) enum Op<'a> {
+    Relay(&'a RelayCmd),
+    Rendezvous(&'a RendezvousCmd),
+    Transit(&'a TransitCmd),
+    Gateway,
+    Doctor { node: Option<String>, events: Option<u32> },
+    JoinVia(String),
+}
+
+/// 带宽、流量：数字加可选单位（B、KB、MB、GB，或 Kbit、Mbit、Gbit），可以带 /s。
+pub fn parse_amount(text: &str) -> Option<u64> {
+    let t = text.trim().trim_end_matches("/s").trim();
+    let split = t.find(|c: char| !c.is_ascii_digit()).unwrap_or(t.len());
+    let (num, unit) = t.split_at(split);
+    let n: u64 = num.parse().ok()?;
+    let mul = match unit.trim().to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" | "kb" => 1_000,
+        "m" | "mb" => 1_000_000,
+        "g" | "gb" => 1_000_000_000,
+        "kbit" | "kbps" => 1_000 / 8,
+        "mbit" | "mbps" => 1_000_000 / 8,
+        "gbit" | "gbps" => 1_000_000_000 / 8,
+        _ => return None,
+    };
+    n.checked_mul(mul)
+}
+
+fn request(op: &Op<'_>) -> Result<ConnectivityCtl, String> {
+    Ok(match op {
+        Op::Relay(RelayCmd::Add { url, id, region, lan, insecure, priority, served_by }) => ConnectivityCtl::RelayAdd(RelayAddSpec {
+            url: url.clone(),
+            id: id.clone(),
+            region: region.clone(),
+            scope: if lan.is_some() { RelayScope::Lan } else { RelayScope::Wan },
+            lan_prefix: lan.clone(),
+            insecure: *insecure,
+            priority: *priority,
+            served_by: served_by.clone(),
+        }),
+        Op::Relay(RelayCmd::Ls) => ConnectivityCtl::RelayList,
+        Op::Relay(RelayCmd::Rm { id }) => ConnectivityCtl::RelayRm { id: id.clone() },
+        Op::Relay(RelayCmd::Probe { target }) => ConnectivityCtl::RelayProbe { target: target.clone() },
+        Op::Rendezvous(RendezvousCmd::Add { url, id, region, insecure, priority }) => {
+            ConnectivityCtl::RendezvousAdd(RendezvousAddSpec {
+                url: url.clone(),
+                id: id.clone(),
+                region: region.clone(),
+                insecure: *insecure,
+                priority: *priority,
+            })
+        }
+        Op::Rendezvous(RendezvousCmd::Ls) => ConnectivityCtl::RendezvousList,
+        Op::Rendezvous(RendezvousCmd::Rm { id }) => ConnectivityCtl::RendezvousRm { id: id.clone() },
+        Op::Rendezvous(RendezvousCmd::Probe { target }) => ConnectivityCtl::RendezvousProbe { target: target.clone() },
+        Op::Transit(TransitCmd::Status) => ConnectivityCtl::TransitStatus,
+        Op::Transit(TransitCmd::Enable { max_connections, max_bandwidth, max_bytes, max_duration }) => {
+            let max_bandwidth = parse_amount(max_bandwidth).ok_or_else(|| format!("--max-bandwidth 的格式不对：{max_bandwidth}（例如 10MB/s、50Mbit）"))?;
+            let max_bytes = parse_amount(max_bytes).ok_or_else(|| format!("--max-bytes 的格式不对：{max_bytes}（例如 1GB）"))?;
+            let max_duration_ms = match max_duration {
+                None => 0,
+                Some(d) => parse_ttl(d).ok_or_else(|| format!("--max-duration 的格式不对：{d}（例如 30m、2h）"))?,
+            };
+            ConnectivityCtl::TransitEnable { limits: TransitLimits { max_connections: *max_connections, max_bandwidth, max_bytes, max_duration_ms } }
+        }
+        Op::Transit(TransitCmd::Disable) => ConnectivityCtl::TransitDisable,
+        Op::Transit(TransitCmd::Policy { requests, servers, deny, undeny }) => {
+            let servers = servers.as_deref().map(|s| match s {
+                "disabled" => TransitServersSpec::Disabled,
+                "any" => TransitServersSpec::AnyMember,
+                list => TransitServersSpec::Listed(list.split(',').map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).collect()),
+            });
+            if requests.is_none() && servers.is_none() && deny.is_empty() && undeny.is_empty() {
+                return Err("至少给出 --requests、--servers、--deny、--undeny 之一".into());
+            }
+            ConnectivityCtl::TransitPolicy {
+                requests_allowed: requests.as_deref().map(|r| r == "allow"),
+                servers,
+                deny: deny.clone(),
+                undeny: undeny.clone(),
+            }
+        }
+        Op::Transit(TransitCmd::Connect { target, via }) => ConnectivityCtl::TransitConnect { target: target.clone(), via: via.clone() },
+        Op::Transit(TransitCmd::Reachability) => ConnectivityCtl::Reachability,
+        Op::Gateway => ConnectivityCtl::GatewayTicket,
+        Op::Doctor { events: Some(limit), .. } => ConnectivityCtl::Events { limit: *limit },
+        Op::Doctor { node, events: None } => ConnectivityCtl::Doctor { node: node.clone() },
+        Op::JoinVia(via) => ConnectivityCtl::JoinVia { via: via.clone() },
+    })
+}
+
+pub(crate) async fn run<C: Ctl, K: Sink>(op: Op<'_>, json_out: bool, ctl: &C, sink: &mut K) -> i32 {
+    let mut req = match request(&op) {
+        Ok(r) => r,
+        Err(msg) => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &msg),
+    };
+    if let ConnectivityCtl::JoinVia { via } = &mut req {
+        if via == "lan" || via == "auto" {
+            match crate::gateway_beacon::listen(std::time::Duration::from_secs(6)).await {
+                Ok(Some(ticket)) => *via = ticket,
+                Ok(None) => return fail(sink, crate::EXIT_NOT_FOUND, "not_found", "局域网里没有发现 LAN Gateway（daemon --gateway）；可以直接给出网关票据"),
+                Err(e) => return fail(sink, crate::EXIT_INTERNAL, "internal", &format!("无法监听局域网网关广播：{e}")),
+            }
+        }
+    }
+    if let ConnectivityCtl::RelayAdd(spec) = &req {
+        if spec.insecure && !json_out {
+            sink.err("注意：--insecure 允许 http 或不校验证书的中继，只适合测试和内网；Nexus 的业务流量仍然端到端加密。\n".as_bytes());
+        }
+    }
+    let response = match call(ctl, CtlRequest::Connectivity(req)).await {
+        Ok(CtlResponse::Error(e)) => return fail_wire(sink, &e),
+        Ok(r) => r,
+        Err(e) => return fail(sink, EXIT_DAEMON_UNREACHABLE, "daemon_unreachable", &e.to_string()),
+    };
+    let r = match response {
+        CtlResponse::Connectivity(r) => r,
+        // join --via 的回应和 nexus join 一样。
+        CtlResponse::JoinCode { code, short_code, short_code_error, expires_at } => {
+            let out = if json_out {
+                json!({
+                    "schema": JSON_SCHEMA, "code": code, "short_code": short_code, "short_code_error": short_code_error,
+                    "expires_at_ms": expires_at.0, "via_gateway": true,
+                })
+                .to_string()
+                    + "\n"
+            } else {
+                match (short_code, short_code_error) {
+                    (Some(short), _) => format!(
+                        "加入请求已交给网关。加入码（10 分钟内有效）：\n\n    {short}\n\n在管理设备上运行：nexus device approve {short}\n\n\
+                         管理设备连不上碰头服务时，改用长加入码：\n{code}\n"
+                    ),
+                    (None, why) => format!(
+                        "加入请求已交给网关。加入码（10 分钟内有效）：\n\n{code}\n\n在管理设备上运行：nexus device approve <加入码>\n\n\
+                         只能用长加入码：{}\n",
+                        why.unwrap_or_default()
+                    ),
+                }
+            };
+            sink.out(out.as_bytes());
+            return 0;
+        }
+        other => return fail(sink, crate::EXIT_INTERNAL, "internal", &format!("常驻程序的回应无法理解：{other:?}")),
+    };
+    let failed_probe = matches!(&r, ConnectivityCtlResponse::Probe(p) if !p.ok);
+    if json_out {
+        let mut v = serde_json::to_value(&r).unwrap_or(Value::Null);
+        if let Value::Object(m) = &mut v {
+            m.insert("schema".into(), json!(JSON_SCHEMA));
+        } else {
+            v = json!({ "schema": JSON_SCHEMA, "result": v });
+        }
+        sink.out(format!("{v}\n").as_bytes());
+    } else {
+        sink.out(human(&r).as_bytes());
+    }
+    if failed_probe {
+        crate::EXIT_UNREACHABLE
+    } else {
+        0
+    }
+}
+
+fn opt<T: std::fmt::Display>(v: &Option<T>) -> String {
+    v.as_ref().map(|v| v.to_string()).unwrap_or_else(|| "-".into())
+}
+
+fn probe_text(p: &ProbeReport) -> String {
+    let mut out = format!("{} {}（{}）：{}\n", p.kind, p.target, p.url, if p.ok { "通过" } else { "失败" });
+    for s in &p.steps {
+        let ms = s.elapsed_ms.map(|m| format!(" {m}ms")).unwrap_or_default();
+        out.push_str(&format!("  [{}] {}{ms} {}\n", if s.ok { "OK" } else { "FAIL" }, s.name, s.detail));
+    }
+    if let Some(rtt) = p.rtt_ms {
+        out.push_str(&format!("  真实转发往返：{rtt}ms\n"));
+    }
+    out
+}
+
+fn events_text(events: &[ConnectivityEvent]) -> String {
+    let mut out = String::new();
+    for e in events {
+        out.push_str(&format!(
+            "{} {} {} node={} path={} candidate={}{}\n",
+            e.at.0,
+            e.kind,
+            e.result,
+            opt(&e.node),
+            opt(&e.path),
+            opt(&e.candidate),
+            e.detail.as_ref().map(|d| format!(" {d}")).unwrap_or_default()
+        ));
+    }
+    if events.is_empty() {
+        out.push_str("没有连通性事件\n");
+    }
+    out
+}
+
+fn diagnostics_text(d: &ConnectivityDiagnostics) -> String {
+    let mut out = format!("连通性诊断：{}（连接配置版本 {}）\n", d.node, opt(&d.config_revision));
+    out.push_str(&format!("网络接口：{}\n", if d.interfaces.is_empty() { "-".into() } else { d.interfaces.join(", ") }));
+    out.push_str("中继候选：\n");
+    for r in &d.relays {
+        out.push_str(&format!(
+            "  {} {} 来源={} 可拨号={} 活跃={} 已连接={}{}\n",
+            r.id,
+            r.url,
+            r.source,
+            r.dialable,
+            r.home,
+            r.connected,
+            r.last_error.as_ref().map(|e| format!(" 最近失败：{e}")).unwrap_or_default()
+        ));
+    }
+    out.push_str("碰头服务：\n");
+    for r in &d.rendezvous {
+        out.push_str(&format!("  {} {}{}\n", r.id, r.url, r.last_error.as_ref().map(|e| format!(" 最近失败：{e}")).unwrap_or_default()));
+    }
+    out.push_str(&format!(
+        "转接：本机{}，管理授权{}，活跃 {}，拒绝 {}\n",
+        if d.transit.local_enabled { "已打开" } else { "未打开" },
+        if d.transit.admin_authorized { "有" } else { "无" },
+        d.transit.active.len(),
+        d.transit.denied
+    ));
+    out.push_str("设备：\n");
+    for p in &d.peers {
+        out.push_str(&format!(
+            "  {} {} 路径={} RTT={} 判断={}：{}\n",
+            p.name,
+            if p.online { "在线" } else { "离线" },
+            opt(&p.active_path),
+            opt(&p.rtt_ms),
+            p.verdict,
+            p.evidence
+        ));
+    }
+    if !d.events.is_empty() {
+        out.push_str("最近事件：\n");
+        out.push_str(&events_text(&d.events));
+    }
+    out
+}
+
+fn human(r: &ConnectivityCtlResponse) -> String {
+    match r {
+        ConnectivityCtlResponse::Relays(list) => {
+            let mut out = String::new();
+            for r in list {
+                let state = if r.home && r.connected {
+                    "当前活跃"
+                } else if r.last_error.is_some() {
+                    "最近失败"
+                } else if r.dialable {
+                    "可拨号"
+                } else {
+                    "已配置"
+                };
+                out.push_str(&format!(
+                    "{} {} {:?} 优先级={} 来源={} 状态={}{}{}\n",
+                    r.id,
+                    r.url,
+                    r.scope,
+                    r.priority,
+                    r.source,
+                    state,
+                    r.excluded.as_ref().map(|e| format!("（{e}）")).unwrap_or_default(),
+                    r.last_probe.as_ref().map(|p| format!(" 上次探测：{}", if p.ok { "通过" } else { "失败" })).unwrap_or_default(),
+                ));
+            }
+            if list.is_empty() {
+                out.push_str("没有中继候选\n");
+            }
+            out
+        }
+        ConnectivityCtlResponse::Rendezvous(list) => {
+            let mut out = String::new();
+            for r in list {
+                out.push_str(&format!(
+                    "{} {} 优先级={} 来源={}{}\n",
+                    r.id,
+                    r.url,
+                    r.priority,
+                    r.source,
+                    r.last_error.as_ref().map(|e| format!(" 最近失败：{e}")).unwrap_or_default()
+                ));
+            }
+            if list.is_empty() {
+                out.push_str("没有碰头服务\n");
+            }
+            out
+        }
+        ConnectivityCtlResponse::Probe(p) => probe_text(p),
+        ConnectivityCtlResponse::Changed { revision, pushed, unreachable, probe } => {
+            let mut out = probe.as_ref().map(probe_text).unwrap_or_default();
+            out.push_str(&format!("连接配置已更新到版本 {revision}，已下发 {pushed} 台设备"));
+            if !unreachable.is_empty() {
+                out.push_str(&format!("；暂时连不上：{}（它们上线后会同步）", unreachable.join(", ")));
+            }
+            out.push('\n');
+            out
+        }
+        ConnectivityCtlResponse::Transit(t) => {
+            let mut out = format!(
+                "本机转接服务：{}\n管理策略授权本机承担转接：{}\n网络允许成员发起转接：{}\n",
+                if t.local_enabled { "已打开" } else { "未打开" },
+                if t.admin_authorized { "是" } else { "否" },
+                if t.requests_allowed { "是" } else { "否" },
+            );
+            out.push_str(&format!(
+                "上限：连接 {}，带宽 {} B/s，流量 {} B，时长 {} ms（0 表示不限）\n",
+                t.limits.max_connections, t.limits.max_bandwidth, t.limits.max_bytes, t.limits.max_duration_ms
+            ));
+            for s in &t.active {
+                out.push_str(&format!("  {} → {} 已转发 {} 字节\n", s.requester, s.target, s.bytes));
+            }
+            out.push_str(&format!("已拒绝 {} 次{}\n", t.denied, t.last_denial.as_ref().map(|d| format!("，最近：{d}")).unwrap_or_default()));
+            out
+        }
+        ConnectivityCtlResponse::TransitConnected { target, via, path } => format!("已经经 {via} 转接到 {target}（路径 {path}）\n"),
+        ConnectivityCtlResponse::Doctor(d) => diagnostics_text(d),
+        ConnectivityCtlResponse::Events(e) => events_text(e),
+        ConnectivityCtlResponse::Reachability(rows) => {
+            let mut out = String::new();
+            for r in rows {
+                out.push_str(&format!(
+                    "{} → {} 路径={} RTT={} 可转接={}\n",
+                    r.publisher,
+                    r.target,
+                    r.path,
+                    opt(&r.rtt_ms),
+                    if r.transit_available { "是" } else { "否" }
+                ));
+            }
+            if rows.is_empty() {
+                out.push_str("没有有效的可达性通告\n");
+            }
+            out
+        }
+        ConnectivityCtlResponse::GatewayTicket { ticket, enabled, name } => {
+            if *enabled {
+                format!("{name} 是 LAN Gateway。新设备在局域网里运行：\n\n    nexus join --via lan\n\n或者直接给出网关票据：\n\n    nexus join --via {ticket}\n")
+            } else {
+                format!("{name} 没有打开 LAN Gateway（用 nexus daemon --gateway 启动）。网关票据：\n{ticket}\n")
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // covers: R132
+    use super::*;
+
+    #[test]
+    fn amounts_accept_bytes_and_bits() {
+        assert_eq!(parse_amount("0"), Some(0));
+        assert_eq!(parse_amount("10MB/s"), Some(10_000_000));
+        assert_eq!(parse_amount("50Mbit"), Some(6_250_000));
+        assert_eq!(parse_amount("1GB"), Some(1_000_000_000));
+        assert_eq!(parse_amount("1 parsec"), None);
+    }
+}
