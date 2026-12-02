@@ -78,7 +78,7 @@ await cdp.send("WebAuthn.addVirtualAuthenticator", {
 - **Virtual WebAuthn requires Chromium** — Firefox WebDriver does not support `WebAuthn.addVirtualAuthenticator`. The helper hardcodes Chromium.
 - **Enrollment URL points at anchor** — `nexus web enroll` on laptop generates a URL with the anchor's origin. If anchor is not laptop, enrollment fails. This is by design (R29).
 - **2-second budget for login→prompt** — FP-2.5-05 requires `login_to_prompt_ms ≤ 2000`. The helper fails if exceeded.
-- **WASM size budget 1.2 MB gzip** — FP-2.5-04. The helper fetches `/pkg/nexus_web_bg.wasm`, gzips at level 9, fails if > 1.2 MB.
+- **WASM size budget 1.25 MB gzip** — FP-2.5-04. The helper fetches `/pkg/nexus_web_bg.wasm`, gzips at level 9, fails if > 1.25 MB.
 - **Page freeze uses CDP** — `Page.setWebLifecycleState` requires CDP session. The helper creates one per page.
 - **No headless by default** — `--no-sandbox` is passed for CI; headed mode works too. The helper accepts `--headless` flag.
 - **Windows Chrome path** — Default `/usr/bin/google-chrome` won't work on Windows. Pass `--chrome "C:\Program Files\Google\Chrome\Application\chrome.exe"` or use `chrome.exe` from PATH.

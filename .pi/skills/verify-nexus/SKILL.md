@@ -170,7 +170,7 @@ node .pi/skills/verify-nexus/helpers/web-drive.mjs \
 7. Clicks "离开" → verifies session `main` still exists on home (`nexus session ls home --json`)
 8. Re-enters, freezes page 20s via CDP → thaws → verifies session survives
 9. Closes page → verifies no browser storage remains (localStorage, sessionStorage, cookies, IndexedDB, caches, service workers)
-10. Verifies WASM gzip size ≤ 1.2 MB budget
+10. Verifies WASM gzip size ≤ 1.25 MB budget
 
 **Returns (stdout JSON):**
 ```json

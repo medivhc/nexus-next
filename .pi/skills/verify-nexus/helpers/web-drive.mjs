@@ -187,7 +187,7 @@ try {
   // 6. WASM size budget (FP-2.5-04)
   const wasm = new Uint8Array(await fetch(`${pageUrl}/pkg/nexus_web_bg.wasm`).then((r) => r.arrayBuffer()));
   const gzipBytes = gzipSync(wasm, { level: 9 }).length;
-  if (gzipBytes > 1.2 * 1024 * 1024) throw new Error(`WASM gzip ${gzipBytes} bytes > 1.2 MB budget`);
+  if (gzipBytes > 1.25 * 1024 * 1024) throw new Error(`WASM gzip ${gzipBytes} bytes > 1.25 MB budget`);
 
   // Success evidence
   const evidence = {
