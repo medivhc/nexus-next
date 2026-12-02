@@ -3,6 +3,7 @@ package link.bewith.nexus;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.content.Intent;
 import android.content.Context;
 import android.content.SharedPreferences;
@@ -17,6 +18,7 @@ import android.net.NetworkRequest;
 import android.net.VpnService;
 import android.os.Build;
 import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
@@ -53,6 +55,13 @@ public class NexusVpnService extends VpnService {
     static final String ACTION_POWER_MODE = "link.bewith.nexus.POWER_MODE";
     static final String BYPASS_FILE = "app_bypass.txt";
     static final String POWER_MODE_FILE = "power_mode.txt";
+    /** 开机广播（R147）：只有用户上次开着 VPN 时 BootReceiver 才发。 */
+    static final String ACTION_BOOT = "link.bewith.nexus.BOOT";
+    /** 前台常驻通知与断连提醒（R147）。 */
+    private static final String STATUS_CHANNEL = "nexus";
+    private static final String ALERT_CHANNEL = "nexus_alert";
+    private static final int STATUS_ID = 1;
+    private static final int ALERT_ID = 2;
     private static final String TAG = "nexus";
     static volatile String startError;
 
@@ -84,6 +93,8 @@ public class NexusVpnService extends VpnService {
     private static native String[] nativeManagedCapturePackages(String dataDir);
     private static native String nativeManagedCapturePlan(String dataDir, boolean allowActivation);
     private static native void nativeResetManagedCapture(String dataDir);
+    /** R147：核心运行时是否还在（重启前再确认一次）。 */
+    private static native boolean nativeRuntimeAlive();
 
     private ParcelFileDescriptor tun;
     /** 审批通知（M12.3）：VPN 运行时轮询。 */
@@ -108,6 +119,14 @@ public class NexusVpnService extends VpnService {
     private Long networksObservedAt;
     private volatile ConnectivityManager.NetworkCallback watch;
     private ConnectivityManager.NetworkCallback keepCellular;
+    /** R147：状态刷新线程。状态的含义与重连决策都由核心给出（NexusCore.nativeVpnStatus），这里只收集事实、显示、执行。 */
+    private HandlerThread statusThread;
+    private volatile Handler statusHandler;
+    private volatile String lastState;
+    private volatile int reconnectAttempt;
+    private volatile boolean hadNetwork;
+    private volatile boolean networkBack;
+    private Runnable pendingRestart;
 
     private static final class CaptureState {
         final boolean full;
@@ -137,6 +156,7 @@ public class NexusVpnService extends VpnService {
     public synchronized int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
         if (ACTION_STOP.equals(action)) {
+            settings(this).edit().putBoolean(VPN_ENABLED, false).apply();
             shutdown();
             stopSelf();
             return START_NOT_STICKY;
@@ -176,13 +196,22 @@ public class NexusVpnService extends VpnService {
             main.post(pendingStart);
             return START_STICKY;
         }
+        String trigger = startTrigger(action, intent == null);
+        if ("user".equals(trigger) || "always_on".equals(trigger)) {
+            settings(this).edit().putBoolean(VPN_ENABLED, true).apply();
+        }
         if (tun != null) {
             if (intent != null && intent.hasExtra("power_mode")) {
                 applyPowerMode(intent.getStringExtra("power_mode"), true);
             }
             return START_STICKY;
         }
-        if (intent == null && !settings(this).getBoolean(VPN_ENABLED, true)) {
+        if (!NexusCore.nativeShouldAutoStart(trigger, vpnEnabledPref(this))) {
+            if ("boot".equals(trigger)) {
+                // 经 startForegroundService 拉起：先满足前台要求再退出。
+                foreground();
+                stopForeground(true);
+            }
             stopSelf();
             return START_NOT_STICKY;
         }
@@ -264,6 +293,7 @@ public class NexusVpnService extends VpnService {
                 approvals = new ApprovalNotifier(this);
             }
             approvals.start();
+            startStatus();
             Log.i(TAG, "已启动：" + name);
             return true;
         } catch (IOException | JSONException | PackageManager.NameNotFoundException | RuntimeException e) {
@@ -651,6 +681,8 @@ public class NexusVpnService extends VpnService {
 
     @Override
     public void onRevoke() {
+        // 另一个 VPN 接管或用户在系统里断开：不再自动启动（R147）。
+        settings(this).edit().putBoolean(VPN_ENABLED, false).apply();
         shutdown();
         super.onRevoke();
     }
@@ -658,7 +690,36 @@ public class NexusVpnService extends VpnService {
     @Override
     public void onDestroy() {
         shutdown();
+        synchronized (this) {
+            if (statusThread != null) {
+                statusThread.quitSafely();
+                statusThread = null;
+            }
+        }
         super.onDestroy();
+    }
+
+    /** 服务被拉起的方式（R147）：user / always_on / sticky / boot。 */
+    static String startTrigger(String action, boolean noIntent) {
+        if (noIntent) {
+            return "sticky";
+        }
+        if (VpnService.SERVICE_INTERFACE.equals(action)) {
+            return "always_on";
+        }
+        if (ACTION_BOOT.equals(action)) {
+            return "boot";
+        }
+        return "user";
+    }
+
+    /** VPN_ENABLED 偏好：没写过为 -1，否则 0 / 1。 */
+    static int vpnEnabledPref(Context context) {
+        SharedPreferences prefs = settings(context);
+        if (!prefs.contains(VPN_ENABLED)) {
+            return -1;
+        }
+        return prefs.getBoolean(VPN_ENABLED, false) ? 1 : 0;
     }
 
     private String resolvePowerMode(Intent intent) {
@@ -746,6 +807,7 @@ public class NexusVpnService extends VpnService {
                     networksObservedAt = System.currentTimeMillis();
                 }
                 report();
+                onNetworkEvent();
             }
 
             @Override
@@ -762,6 +824,7 @@ public class NexusVpnService extends VpnService {
                     networksObservedAt = System.currentTimeMillis();
                 }
                 report();
+                onNetworkEvent();
             }
 
             @Override
@@ -777,6 +840,7 @@ public class NexusVpnService extends VpnService {
                     networksObservedAt = System.currentTimeMillis();
                 }
                 report();
+                onNetworkEvent();
             }
         };
         cm.registerNetworkCallback(all, watch);
@@ -869,6 +933,7 @@ public class NexusVpnService extends VpnService {
 
     private synchronized void shutdown() {
         cancelPendingStart();
+        stopStatus();
         sRunning = false;
         capture = null;
         if (approvals != null) {
@@ -932,19 +997,213 @@ public class NexusVpnService extends VpnService {
 
     private void foreground() {
         NotificationManager nm = getSystemService(NotificationManager.class);
-        nm.createNotificationChannel(new NotificationChannel("nexus", "Nexus", NotificationManager.IMPORTANCE_LOW));
+        nm.createNotificationChannel(new NotificationChannel(STATUS_CHANNEL, "Nexus", NotificationManager.IMPORTANCE_LOW));
+        // 刚启动时还不知道连没连上（R147）：之后由状态刷新改成真实状态。
         boolean proxyEngine = NexusCore.nativeProxyEngineEnabled(getFilesDir().getAbsolutePath());
-        String statusText = proxyEngine ? "已连接 · 本地代理引擎托管中" : "已连接";
-        Notification n = new Notification.Builder(this, "nexus")
-            .setContentTitle("Nexus")
-            .setContentText(statusText)
-            .setSmallIcon(android.R.drawable.stat_sys_upload_done)
-            .build();
+        String statusText = proxyEngine ? "正在连接… · 本地代理引擎托管中" : "正在连接…";
+        Notification n = statusNotification(statusText, "info");
         if (Build.VERSION.SDK_INT >= 34) {
             startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
         } else {
             startForeground(1, n);
         }
+    }
+
+    private Notification statusNotification(String text, String level) {
+        Intent open = new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        PendingIntent tap = PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_IMMUTABLE);
+        return new Notification.Builder(this, STATUS_CHANNEL)
+            .setContentTitle("Nexus")
+            .setContentText(text)
+            .setSmallIcon("warn".equals(level) ? android.R.drawable.stat_sys_warning : android.R.drawable.stat_sys_upload_done)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setContentIntent(tap)
+            .build();
+    }
+
+    // ---- R147：真实连接状态与自动恢复 ----
+
+    private synchronized void startStatus() {
+        if (statusThread == null) {
+            statusThread = new HandlerThread("nexus-status");
+            statusThread.start();
+        }
+        statusHandler = new Handler(statusThread.getLooper());
+        reconnectAttempt = 0;
+        lastState = null;
+        synchronized (ifaces) {
+            hadNetwork = !ifaces.isEmpty();
+        }
+        // 等网络回调先到一轮，免得第一次把“还没收到回调”当成没有网络。
+        requestStatus("start", 1000);
+    }
+
+    private synchronized void stopStatus() {
+        Handler h = statusHandler;
+        statusHandler = null;
+        if (h != null) {
+            h.removeCallbacksAndMessages(null);
+        }
+        if (pendingRestart != null) {
+            main.removeCallbacks(pendingRestart);
+            pendingRestart = null;
+        }
+        lastState = null;
+        try {
+            getSystemService(NotificationManager.class).cancel(ALERT_ID);
+        } catch (RuntimeException ignored) {
+            // 没有通知可撤
+        }
+    }
+
+    /** 网络回调之后：网络从无到有时记下，下一次刷新按“网络恢复”处理（马上重试，退避清零）。 */
+    private void onNetworkEvent() {
+        boolean now;
+        synchronized (ifaces) {
+            now = !ifaces.isEmpty();
+        }
+        if (now && !hadNetwork) {
+            networkBack = true;
+            reconnectAttempt = 0;
+        }
+        hadNetwork = now;
+        // 回调往往一批到达：合并成一次刷新。
+        requestStatus("network_changed", 500);
+    }
+
+    private void requestStatus(final String trigger, long delayMs) {
+        final Handler h = statusHandler;
+        if (h == null) {
+            return;
+        }
+        h.removeCallbacksAndMessages(null);
+        h.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                pollStatus(h, trigger);
+            }
+        }, delayMs);
+    }
+
+    /** 在状态线程里：交出外壳的事实，拿回核心给出的状态，交给主线程显示和执行。 */
+    private void pollStatus(Handler h, String trigger) {
+        if (h != statusHandler) {
+            return;
+        }
+        long next = 15000;
+        try {
+            CaptureState current = capture;
+            boolean hasNetwork;
+            synchronized (ifaces) {
+                hasNetwork = !ifaces.isEmpty();
+            }
+            if (networkBack) {
+                networkBack = false;
+                trigger = "network_available";
+            }
+            String dataDir = getFilesDir().getAbsolutePath();
+            JSONObject facts = new JSONObject()
+                .put("user_enabled", settings(this).getBoolean(VPN_ENABLED, true))
+                .put("service_active", current != null)
+                .put("has_network", hasNetwork)
+                .put("proxy_engine", NexusCore.nativeProxyEngineEnabled(dataDir))
+                .put("managed_activating", current != null && current.activating)
+                .put("attempt", reconnectAttempt)
+                .put("trigger", trigger)
+                .put("power_mode", sPowerMode);
+            String prev = lastState;
+            if (prev != null) {
+                facts.put("prev_state", prev);
+            }
+            final JSONObject view = new JSONObject(NexusCore.nativeVpnStatus(dataDir, facts.toString()));
+            if (view.optBoolean("ok")) {
+                next = view.optLong("next_poll_ms", next);
+                main.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        applyStatus(view);
+                    }
+                });
+            } else {
+                Log.w(TAG, "状态查询失败：" + view.optString("error"));
+            }
+        } catch (JSONException | RuntimeException e) {
+            Log.w(TAG, "状态查询失败", e);
+        }
+        if (h == statusHandler) {
+            final Handler again = h;
+            h.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    pollStatus(again, "tick");
+                }
+            }, next);
+        }
+    }
+
+    private synchronized void applyStatus(JSONObject view) {
+        if (capture == null || statusHandler == null) {
+            return; // 已经停了
+        }
+        String state = view.optString("state");
+        if ("connected".equals(state) || "not_joined".equals(state)) {
+            reconnectAttempt = 0;
+        }
+        lastState = state;
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        nm.notify(STATUS_ID, statusNotification(view.optString("text"), view.optString("level")));
+        if (view.optBoolean("alert")) {
+            nm.createNotificationChannel(new NotificationChannel(ALERT_CHANNEL, "连接提醒", NotificationManager.IMPORTANCE_DEFAULT));
+            Intent open = new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            nm.notify(ALERT_ID, new Notification.Builder(this, ALERT_CHANNEL)
+                .setContentTitle("Nexus 连接已断开")
+                .setContentText(view.optString("alert_text"))
+                .setStyle(new Notification.BigTextStyle().bigText(view.optString("alert_text")))
+                .setSmallIcon(android.R.drawable.stat_sys_warning)
+                .setAutoCancel(true)
+                .setContentIntent(PendingIntent.getActivity(this, 1, open, PendingIntent.FLAG_IMMUTABLE))
+                .build());
+        } else if ("connected".equals(state)) {
+            nm.cancel(ALERT_ID);
+        }
+        JSONObject action = view.optJSONObject("action");
+        if (action != null && "restart".equals(action.optString("kind"))) {
+            scheduleRestart(action.optLong("delay_ms", 1000));
+        }
+    }
+
+    private void scheduleRestart(long delayMs) {
+        if (pendingRestart != null) {
+            return;
+        }
+        pendingRestart = new Runnable() {
+            @Override
+            public void run() {
+                restartRuntime();
+            }
+        };
+        main.postDelayed(pendingRestart, delayMs);
+    }
+
+    /** 核心运行时退出后重启它（VPN 网卡保留，重启期间流量不转发也不外漏）。 */
+    private synchronized void restartRuntime() {
+        pendingRestart = null;
+        CaptureState current = capture;
+        if (tun == null || current == null || current.activating || pendingStart != null || stagedCapture != null) {
+            return;
+        }
+        if (nativeRuntimeAlive()) {
+            return;
+        }
+        reconnectAttempt++;
+        try {
+            Log.i(TAG, "重启核心运行时（第 " + reconnectAttempt + " 次）");
+            startCaptureRuntime();
+        } catch (IOException | RuntimeException e) {
+            Log.w(TAG, "重启核心运行时失败", e);
+        }
+        requestStatus("tick", 2000);
     }
 
     private static String defaultName() {

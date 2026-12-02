@@ -8,6 +8,7 @@
 
 mod management;
 mod managed_platform;
+pub mod vpn_state;
 
 use jni::objects::{JBooleanArray, JClass, JObject, JObjectArray, JString, JValue};
 use jni::sys::{jboolean, jint, jlong, jobjectArray, jstring};
@@ -29,6 +30,8 @@ struct DaemonStop {
 }
 
 static STOP: Mutex<Option<DaemonStop>> = Mutex::new(None);
+/// 核心运行时上一次异常退出的原因（R147）：重新启动时清掉。
+static LAST_EXIT: Mutex<Option<String>> = Mutex::new(None);
 
 struct StartAdapters {
     router: Option<AppRouter>,
@@ -58,6 +61,9 @@ fn start(
     let pool = daemon::parse_tun_net(TUN_NET).ok_or("网段不合法")?;
     let (tx, rx) = oneshot::channel();
     *stop = Some(DaemonStop { signal: Some(tx) });
+    if let Ok(mut last) = LAST_EXIT.lock() {
+        *last = None;
+    }
     if let Err(e) = std::thread::Builder::new()
         .name("nexus".into())
         .spawn(move || {
@@ -111,6 +117,14 @@ fn start(
             };
             let _ = std::fs::OpenOptions::new().create(true).append(true).open(&log).and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
             if let Ok(mut s) = STOP.lock() {
+                // 没有被要求停止就退出了：记下原因，外壳据此显示“断开重连中”并按退避重启（R147）。
+                let requested = s.as_ref().is_some_and(|daemon| daemon.signal.is_none());
+                if let (Ok(mut last), false) = (LAST_EXIT.lock(), requested) {
+                    *last = Some(match &result {
+                        Ok(()) => "核心运行时意外停止".to_string(),
+                        Err(e) => e.clone(),
+                    });
+                }
                 *s = None;
             }
             if let (Err(error), Some((generation, service))) = (result, activation) {
@@ -357,6 +371,72 @@ pub extern "system" fn Java_link_bewith_nexus_NexusVpnService_nativeStop(_env: J
     stop();
 }
 
+/// 核心运行时现在的状况（R147）。
+pub fn runtime_state() -> vpn_state::Runtime {
+    let (present, pending) = match STOP.lock() {
+        Ok(s) => (s.is_some(), s.as_ref().is_some_and(|daemon| daemon.signal.is_some())),
+        Err(_) => (false, false),
+    };
+    let last = LAST_EXIT.lock().ok().and_then(|l| l.clone());
+    vpn_state::runtime_from(present, pending, last.as_deref())
+}
+
+/// 只读的 VPN 状态查询（R147）：`facts` 是外壳的 [`vpn_state::ShellFacts`] JSON；
+/// 只在运行时在跑时经控制套接字发只读的 `List`（3 秒超时），不会生成加入码，也不写数据目录。
+pub fn vpn_status_json(data_dir: &std::path::Path, facts: &str) -> String {
+    let facts: vpn_state::ShellFacts = match serde_json::from_str(facts) {
+        Ok(facts) => facts,
+        Err(e) => return serde_json::json!({ "ok": false, "error": format!("外壳状态不合法：{e}") }).to_string(),
+    };
+    let runtime = runtime_state();
+    let core = if facts.service_active && runtime == vpn_state::Runtime::Running && data_dir.exists() {
+        match ctl_request_timeout(data_dir, nexus_wire::CtlRequest::List, std::time::Duration::from_secs(3)) {
+            Ok(nexus_wire::CtlResponse::List(entries)) => vpn_state::core_from_entries(&entries),
+            Ok(nexus_wire::CtlResponse::Error(e)) => vpn_state::Core::Failed(e.message),
+            Ok(_) => vpn_state::Core::Failed("核心的回应无法理解".into()),
+            Err(_) => vpn_state::Core::Unreachable,
+        }
+    } else {
+        vpn_state::Core::Unreachable
+    };
+    serde_json::to_string(&vpn_state::view(&facts, &runtime, &core)).unwrap_or_else(|_| "{}".into())
+}
+
+/// 运行时是否还在（R147）：外壳重启运行时前再确认一次，避免重复启动。
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_link_bewith_nexus_NexusVpnService_nativeRuntimeAlive(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jboolean {
+    STOP.lock().is_ok_and(|s| s.is_some()) as jboolean
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeVpnStatus(
+    mut env: JNIEnv,
+    _class: JClass,
+    data_dir: JString,
+    facts: JString,
+) -> jstring {
+    let (dir, facts) = (string(&mut env, &data_dir), string(&mut env, &facts));
+    let json = vpn_status_json(std::path::Path::new(&dir), &facts);
+    env.new_string(json).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
+}
+
+/// 要不要自动启动 VPN（R147）：`trigger` 是 user / always_on / sticky / boot；`pref` 是 `VPN_ENABLED`，
+/// 没写过时为 -1，否则 0 / 1。不认识的触发不启动。
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeShouldAutoStart(
+    mut env: JNIEnv,
+    _class: JClass,
+    trigger: JString,
+    pref: jint,
+) -> jboolean {
+    let trigger = string(&mut env, &trigger);
+    let pref = if pref < 0 { None } else { Some(pref != 0) };
+    vpn_state::StartTrigger::parse(&trigger).is_some_and(|t| vpn_state::should_auto_start(t, pref)) as jboolean
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_link_bewith_nexus_NexusVpnService_nativeStopping(
     _env: JNIEnv,
@@ -516,13 +596,21 @@ pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeEffectiveBypass(
 
 
 fn ctl_request_sync(data_dir: &std::path::Path, req: nexus_wire::CtlRequest) -> Result<nexus_wire::CtlResponse, String> {
+    ctl_request_timeout(data_dir, req, std::time::Duration::from_secs(10))
+}
+
+fn ctl_request_timeout(
+    data_dir: &std::path::Path,
+    req: nexus_wire::CtlRequest,
+    timeout: std::time::Duration,
+) -> Result<nexus_wire::CtlResponse, String> {
     let ctl = nexus_cli::UnixCtl::new(data_dir, None);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
     rt.block_on(async {
-        tokio::time::timeout(std::time::Duration::from_secs(10), nexus_cli::call(&ctl, req))
+        tokio::time::timeout(timeout, nexus_cli::call(&ctl, req))
             .await
             .map_err(|_| "核心没有回应（请确认 VPN 已启动）".to_string())?
             .map_err(|e| format!("无法连接核心：{e}"))
@@ -903,8 +991,33 @@ pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeProxyEngineSummary
 
 #[cfg(test)]
 mod tests {
-    // covers: R79, R142, R143
+    // covers: R79, R142, R143, R147
     use super::*;
+
+    // FP-R147-02：核心没起来时的只读状态查询
+    #[test]
+    fn vpn_status_without_a_core() {
+        let dir = std::env::temp_dir().join(format!("nexus-android-vpn-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // 网卡已建立、运行时没在跑：断开重连中，按退避重启。
+        let facts = r#"{"user_enabled":true,"service_active":true,"has_network":true,"power_mode":"balanced"}"#;
+        let v: serde_json::Value = serde_json::from_str(&vpn_status_json(&dir, facts)).unwrap();
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["state"], "reconnecting", "{v}");
+        assert_eq!(v["runtime"], "idle", "{v}");
+        assert_eq!(v["action"]["kind"], "restart", "{v}");
+        assert!(!v["text"].as_str().unwrap().contains("已连接"), "{v}");
+        // 网卡没建立：已停止，不去问核心。
+        let v: serde_json::Value = serde_json::from_str(&vpn_status_json(&dir, "{}")).unwrap();
+        assert_eq!(v["state"], "stopped", "{v}");
+        assert_eq!(v["action"]["kind"], "none", "{v}");
+        // 外壳的事实不合法：如实报错，不崩溃。
+        let v: serde_json::Value = serde_json::from_str(&vpn_status_json(&dir, "{")).unwrap();
+        assert_eq!(v["ok"], false, "{v}");
+        assert!(v["error"].as_str().is_some(), "{v}");
+        // 只读：不创建数据目录。
+        assert!(!dir.exists());
+    }
 
     #[test]
     fn proxy_engine_summary_reports_safe_defaults_without_secrets() {

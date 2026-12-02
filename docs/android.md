@@ -54,6 +54,12 @@ DNS 引流的公网域名同时支持 TCP 和 UDP。设备出口的 UDP 要求�
 核心的日志在 `/data/data/link.bewith.nexus/files/daemon.log`；数据目录里放一个名为 `trace` 的文件，
 下次启动时各个库的调试日志也会写进去。
 
+通知栏里的 Nexus 常驻通知显示真实连接状态（R147，`docs/feature-points/android-vpn-state.md`）：正在连接、未入网、已连接（其他设备在线数，直连/中继各几台）、
+没有可用网络或连接已断开正在重连；从已连接变为断开时另发一条提醒。核心运行时异常退出后 VPN 网卡保留（流量不外漏），
+按 1、2、4…60 秒退避自动重启运行时，网络恢复时马上重试。系统设置里开了“始终开启的 VPN”时由系统拉起；
+开机时只在上次停在“已启用”且已授权 VPN 时自动启动；在应用里停用或被其他 VPN 取代后不再自启。
+手动验证开机自启：`adb shell am broadcast -a android.intent.action.BOOT_COMPLETED -p link.bewith.nexus`（需要 root 的 adb）。
+
 手机上可用「停用 VPN」恢复系统原来的网络，再用「启用 VPN」连接。停用状态和「绕过 VPN 的应用」列表会保存。绕过设置在下次启用时生效。Android 用系统网络处理被排除应用的连接和 DNS，这些应用无法通过 Nexus VPN 访问 `.internal` 服务。
 「代理失败记录」显示核心最近记录的 TCP 和 UDP 转发失败。默认仅接管 `198.18.0.0/16` 临时地址。
 
