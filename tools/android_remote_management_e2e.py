@@ -243,8 +243,14 @@ def verify_capture_confirmation(stack, args, work, device, probe, admin, snapsho
     assert admin("manage", "policy", "phone")["policy"]["active_revision"] == revision
     assert probe.vpn_id() == locked_vpn, "pending publication changed the VPN"
 
-    confirmed = device.nexus("manage", "confirm", pending["publisher"], operation_id, "approve")["operation"]
-    assert confirmed == waiting, confirmed
+    confirmation = device.nexus_raw("manage", "confirm", pending["publisher"], operation_id, "approve")
+    if confirmation.returncode == 0:
+        assert json.loads(confirmation.stdout)["operation"] == waiting, confirmation.stdout
+    else:
+        # The TUN handover can close the redroid ADB connection after the
+        # owner command arrives. A terminal target receipt is still required.
+        assert confirmation.returncode == 255 and not confirmation.stdout.strip(), confirmation
+        print("ADB disconnected during the VPN handover. Waiting for the target receipt.", flush=True)
 
     def applied():
         operation = admin("manage", "operation", "phone", operation_id)["operation"]
@@ -252,6 +258,7 @@ def verify_capture_confirmation(stack, args, work, device, probe, admin, snapsho
 
     receipt = wait_for("manager received the confirmed capture result", applied, timeout=90)
     assert receipt["status"] == "applied" and receipt["active_revision"] == revision + 1, receipt
+    wait_for("ADB reconnected after VPN handover", lambda: device.shell("id", "-u") == "0", timeout=30)
     assert device.nexus("manage", "pending")["pending"] is None
     rebuilt_vpn = probe.vpn_id()
     assert rebuilt_vpn and rebuilt_vpn != locked_vpn, "confirmed publication did not replace the VPN"
