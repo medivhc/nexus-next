@@ -67,3 +67,4 @@ rqrr = "0.10"
 # tools/platform_check.py（M11.3）。
 [target.'cfg(unix)'.dev-dependencies]
 nexus-testkit.workspace = true
+nexus-fabric-sim.workspace = true

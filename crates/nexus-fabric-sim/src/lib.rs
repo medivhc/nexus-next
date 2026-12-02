@@ -22,24 +22,29 @@ pub struct SimTransport {
     hints: RefCell<HashMap<NodeId, String>>,
     /// 只发起连接的一方（浏览器）没有监听。
     listener: Option<TcpListener>,
+    /// 最近连进来的节点（R133 的可达性通告只发布有实际连接背书的条目）。
+    seen: RefCell<HashMap<NodeId, tokio::time::Instant>>,
 }
+
+/// 仿真里「当前有活跃连接」的窗口。
+const SEEN_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
 
 impl SimTransport {
     /// 必须在 turmoil 的主机上下文里调用，`host` 是本主机的名字。
     pub async fn bind(me: NodeId, host: &str) -> io::Result<Self> {
         let listener = TcpListener::bind(("0.0.0.0", PORT)).await?;
-        Ok(Self { me, host: host.to_string(), hints: RefCell::default(), listener: Some(listener) })
+        Ok(Self { me, host: host.to_string(), hints: RefCell::default(), listener: Some(listener), seen: RefCell::default() })
     }
 
     /// 绑定到指定端口（用于同一仿真主机上的多个可接收连接的节点，例如浏览器发布硬件能力）。
     pub async fn bind_port(me: NodeId, host: &str, port: u16) -> io::Result<Self> {
         let listener = TcpListener::bind(("0.0.0.0", port)).await?;
-        Ok(Self { me, host: format!("{host}:{port}"), hints: RefCell::default(), listener: Some(listener) })
+        Ok(Self { me, host: format!("{host}:{port}"), hints: RefCell::default(), listener: Some(listener), seen: RefCell::default() })
     }
 
     /// 只发起连接、不接受连接的一方，例如浏览器。同一台仿真主机上可以有任意多个。
     pub fn client(me: NodeId) -> Self {
-        Self { me, host: String::new(), hints: RefCell::default(), listener: None }
+        Self { me, host: String::new(), hints: RefCell::default(), listener: None, seen: RefCell::default() }
     }
 }
 
@@ -96,9 +101,23 @@ impl Transport for SimTransport {
             };
             let mut id = [0u8; 32];
             id.copy_from_slice(&head[..32]);
+            self.seen.borrow_mut().insert(NodeId(id), tokio::time::Instant::now());
             let conn = SimConn::Incoming { remote: NodeId(id), stream: RefCell::new(Some(stream)) };
             return Ok((conn, proto));
         }
+    }
+
+    fn active_peers(&self) -> Vec<(NodeId, &'static str, Option<u32>)> {
+        let now = tokio::time::Instant::now();
+        let mut peers: Vec<_> = self
+            .seen
+            .borrow()
+            .iter()
+            .filter(|(_, at)| now.duration_since(**at) < SEEN_WINDOW)
+            .map(|(n, _)| (*n, "direct", None))
+            .collect();
+        peers.sort_by_key(|p| p.0 .0);
+        peers
     }
 
     /// 仿真里的中继/碰头服务探测：用 [`sim_discovery_set_offline`] 标成离线的地址探测失败，其余成功。

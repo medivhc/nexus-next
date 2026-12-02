@@ -73,6 +73,8 @@ pub enum ConnectivityCtl {
     Reachability,
     /// 本机的网关票据（R135）：新设备用 `nexus join --via <票据>` 经本机入网。
     GatewayTicket,
+    /// 打开或关闭本机的 LAN Gateway（R135）。回应是 [`ConnectivityCtlResponse::GatewayTicket`]。
+    GatewaySet { on: bool },
     /// 经网关入网（R135），`via` 是网关票据。回应是 [`crate::CtlResponse::JoinCode`]。
     JoinVia { via: String },
 }

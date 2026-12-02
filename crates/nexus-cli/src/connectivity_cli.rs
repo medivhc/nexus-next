@@ -113,7 +113,7 @@ pub(crate) enum Op<'a> {
     Relay(&'a RelayCmd),
     Rendezvous(&'a RendezvousCmd),
     Transit(&'a TransitCmd),
-    Gateway,
+    Gateway(Option<bool>),
     Doctor { node: Option<String>, events: Option<u32> },
     JoinVia(String),
 }
@@ -193,7 +193,8 @@ fn request(op: &Op<'_>) -> Result<ConnectivityCtl, String> {
         }
         Op::Transit(TransitCmd::Connect { target, via }) => ConnectivityCtl::TransitConnect { target: target.clone(), via: via.clone() },
         Op::Transit(TransitCmd::Reachability) => ConnectivityCtl::Reachability,
-        Op::Gateway => ConnectivityCtl::GatewayTicket,
+        Op::Gateway(None) => ConnectivityCtl::GatewayTicket,
+        Op::Gateway(Some(on)) => ConnectivityCtl::GatewaySet { on: *on },
         Op::Doctor { events: Some(limit), .. } => ConnectivityCtl::Events { limit: *limit },
         Op::Doctor { node, events: None } => ConnectivityCtl::Doctor { node: node.clone() },
         Op::JoinVia(via) => ConnectivityCtl::JoinVia { via: via.clone() },

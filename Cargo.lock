@@ -3088,6 +3088,7 @@ dependencies = [
  "nexus-drive-core",
  "nexus-fabric",
  "nexus-fabric-iroh",
+ "nexus-fabric-sim",
  "nexus-net-core",
  "nexus-runtime",
  "nexus-sys-real",

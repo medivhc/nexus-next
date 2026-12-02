@@ -271,19 +271,29 @@ async fn run_inner(
         }
     });
 
-    if mesh.gateway {
+    // LAN Gateway 的局域网广播（R135）：只在网关打开时广播（daemon --gateway 或 nexus gateway on）。
+    {
         let beacon_tx = ask_tx.clone();
         let beacon_name = name.clone();
         tokio::spawn(async move {
-            let Ok(sock) = crate::gateway_beacon::sender().await else { return };
+            let mut sock = None;
             loop {
-                let req = CtlRequest::Connectivity(nexus_wire::connectivity::ConnectivityCtl::GatewayTicket);
-                if let Some(CtlResponse::Connectivity(nexus_wire::connectivity::ConnectivityCtlResponse::GatewayTicket { ticket, .. })) =
-                    ask(&beacon_tx, req).await
-                {
-                    crate::gateway_beacon::announce(&sock, &beacon_name, &ticket).await;
-                }
                 tokio::time::sleep(crate::gateway_beacon::EVERY_BEACON).await;
+                let req = CtlRequest::Connectivity(nexus_wire::connectivity::ConnectivityCtl::GatewayTicket);
+                let Some(CtlResponse::Connectivity(nexus_wire::connectivity::ConnectivityCtlResponse::GatewayTicket {
+                    ticket,
+                    enabled: true,
+                    ..
+                })) = ask(&beacon_tx, req).await
+                else {
+                    continue;
+                };
+                if sock.is_none() {
+                    sock = crate::gateway_beacon::sender().await.ok();
+                }
+                if let Some(s) = &sock {
+                    crate::gateway_beacon::announce(s, &beacon_name, &ticket).await;
+                }
             }
         });
     }

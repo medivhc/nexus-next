@@ -495,8 +495,10 @@ pub enum Cmd {
         #[arg(long, global = true)]
         json: bool,
     },
-    /// 本机的 LAN Gateway 状态和网关票据（R135）
+    /// 本机的 LAN Gateway 状态和网关票据（R135）；on/off 打开或关闭（daemon --gateway 启动时就打开）
     Gateway {
+        #[arg(value_parser = ["on", "off"])]
+        set: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -1463,7 +1465,10 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             return connectivity_cli::run(connectivity_cli::Op::Rendezvous(cmd), *json, ctl, sink).await
         }
         Cmd::Transit { cmd, json } => return connectivity_cli::run(connectivity_cli::Op::Transit(cmd), *json, ctl, sink).await,
-        Cmd::Gateway { json } => return connectivity_cli::run(connectivity_cli::Op::Gateway, *json, ctl, sink).await,
+        Cmd::Gateway { set, json } => {
+            let op = connectivity_cli::Op::Gateway(set.as_deref().map(|s| s == "on"));
+            return connectivity_cli::run(op, *json, ctl, sink).await;
+        }
         Cmd::Join { via: Some(via), json } => {
             return connectivity_cli::run(connectivity_cli::Op::JoinVia(via.clone()), *json, ctl, sink).await
         }

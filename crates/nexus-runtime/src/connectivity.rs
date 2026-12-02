@@ -958,6 +958,8 @@ impl<T: Transport, S: System> Node<T, S> {
                 last_probe: st.probes.get(&r.url).cloned(),
             });
         }
+        // 签名配置里的候选按优先级排在前面，启动参数和锚点的在后面。
+        out.sort_by(|a, b| (a.source != "config", a.priority, &a.id).cmp(&(b.source != "config", b.priority, &b.id)));
         out
     }
 
@@ -1040,6 +1042,18 @@ impl<T: Transport, S: System> Node<T, S> {
         let ok = |r: ConnectivityCtlResponse| Ok(CtlResponse::Connectivity(r));
         match req {
             ConnectivityCtl::JoinVia { via } => self.join_via(&via).await,
+            ConnectivityCtl::GatewaySet { on } => {
+                self.connectivity.borrow_mut().gateway = on;
+                if !on {
+                    self.connectivity.borrow_mut().gateway_pending.clear();
+                }
+                self.record_connectivity_event("gateway.changed", None, None, None, if on { "on" } else { "off" }, None);
+                ok(ConnectivityCtlResponse::GatewayTicket {
+                    ticket: self.gateway_ticket(),
+                    enabled: on,
+                    name: self.configured_name.clone(),
+                })
+            }
             ConnectivityCtl::GatewayTicket => ok(ConnectivityCtlResponse::GatewayTicket {
                 ticket: self.gateway_ticket(),
                 enabled: self.connectivity.borrow().gateway,
