@@ -1,156 +1,396 @@
-# 设计文档：动态中继池、网关模式与 Peer Transit（B5 / B6 / B4）
+# Nexus Connectivity Resilience：Relay Pool、Rendezvous HA、LAN Gateway 与 Peer Transit
 
-> 状态：待审核（draft，未实施）
-> 来源：需求清单 `docs/requirements-from-field-testing.md` B5/B6/B4，2026-12-02 v0.3.0 全网升级与手机分流实测中暴露的连通性短板。
-> 一句话目标：让 Nexus 拥有 EasyTier 式的"节点天生即中继、拓扑自愈、零配置容错"，同时保持端到端加密与身份授权模型不变。
+> 设计状态：定稿
+> 适用范围：B5 Dynamic Relay Pool、B6 Peer Transit、B4 Connectivity Diagnostics
+> 本文定义目标架构、协议约束和验收标准；功能是否交付以代码和自动化验收结果为准。
 
----
+## 1. 目标与架构原则
 
-## 0. 实测暴露的问题（为什么现在做）
+Nexus 提供稳定、可诊断、可自愈的跨设备连接能力，在保持设备身份、端到端加密和最小权限授权模型不变的前提下，消除单一 Relay 和单一 Rendezvous 服务带来的可用性单点，并在直连和基础设施中继均不可用时，允许经过受信任设备转接。
 
-2026-12-02 v0.3.0 升级 + 手机入网排障，单中继架构的四个故障形态全部实测命中：
+架构由四个相互独立的部分组成：
 
-| # | 故障 | 现象 | 根因 |
-|---|------|------|------|
-| 1 | 中继链路抖动 | 大陆↔racknerd(192.3.53.155) 反复断，全网部分节点"离线"，误判过"服务器宕机" | relay/rendezvous 单点写死，无候选、无切换 |
-| 2 | 碰头服务不可达 | 手机 join 短码批准 6 连败（"连接碰头服务超时"），短码过期作废 | approve 依赖单 rendezvous |
-| 3 | 手工应急 | 手工起 VPS 备胎锚点（socat 3341）+ 跳板桥接（VPS:3342→racknerd:3342），手机中继延迟 600ms→20ms | 无自动切换，全靠人肉 |
-| 4 | 故障不可归因 | `nexus ls` 只显示"离线"，无法区分"对端死"vs"中继死"vs"链路死" | 无中继健康度观测 |
+~~~text
+Identity & Policy
+  ├── Signed Roster
+  └── Signed Connectivity Config
+          │
+          ├── Discovery Plane
+          │     └── Rendezvous Pool
+          │
+          ├── Data Plane
+          │     ├── Direct P2P
+          │     ├── Relay Pool
+          │     └── Peer Transit（单中间节点）
+          │
+          └── Diagnostics
+                ├── Relay / Rendezvous Health
+                ├── Peer Reachability
+                └── Path Events
+~~~
 
-经验证的原型事实：VPS 备胎锚点（`nexus daemon --anchor-dev 127.0.0.1:3340` + socat 公网转发）与 racknerd 锚点双活期间，手机与两端均保持连接——**多中继拓扑有效，缺的只是自动化**。
+必须遵守以下原则：
 
----
+1. 设备身份和授权以网络根密钥及签名配置为准；发现结果、在线状态和链路测量不能替代身份认证。
+2. Rendezvous 负责发现和引导，不承载设备间业务数据；Relay 负责转发，不解密端到端业务内容。
+3. 直连优先，Relay Pool 提供基础设施级容灾，Peer Transit 作为最后一级可达性兜底。
+4. Relay、Rendezvous、LAN Gateway 和 Internet Exit 是不同能力，不得混为一个开关或一种节点角色。
+5. 动态 RTT、健康状态和可达性属于运行时数据，不写入长期有效的身份名册签名内容。
+6. 所有自动切换都必须有可观测事件、明确的失败原因和可重复的验收测试。
 
-## 1. 现状代码事实（v0.3.0）
+## 2. 身份、配置与兼容性
 
-- `crates/nexus-fabric-iroh/src/lib.rs`：`Relay::Custom(url)` → `RelayMode::Custom(RelayMap::from(RelayConfig::new(url)))`——**单 URL 构造 RelayMap**。iroh 的 `RelayMap` 本身支持多 `RelayConfig`（RTT 选 home relay、断线重选），CLI/名册层只透传了一个。
-- `daemon --relay <url> --rendezvous <url> --anchor <域名> --anchor-dev <addr>`：中继与发现是两个独立手工配置项。
-- `iroh-relay` server 特性已在编译产物中（`--anchor-dev` 即用它），普通节点开中继**不需要新依赖**。
-- 连接拨号：`Transport::connect(to)` 直连失败仅回退配置的单 relay；邻居间无转接（B6 缺口）。
-- 名册（roster v2 schema）：广播在线/服务/版本，无 relay 能力、无可达性信息。
-- R108 自适应选路已实现（实测 15% 阈值 + 30s 驻留），目前只比较直连候选。
+### 2.1 Signed Roster
 
-## 2. 设计总览
+Signed Roster 继续负责网络身份和成员关系，包括根公钥、设备 NodeId、设备名称、角色、撤销信息、网页登录凭证以及现有 Anchor 配置。
 
-```
-                 ┌──────────── 名册（roster v3）────────────┐
-                 │  relay_candidates: [{url, region, rtt}]  │
-                 │  reachable_via: A→[B,C], C→[B] (可达性通告) │
-                 └──────────────────────────────────────────┘
-   节点 A 连 C：
-   ① 直连（毫秒级快速失败，零探测成本）
-   ② relay 池：RelayMap 全体候选，RTT 选家，故障自动重选   ← B5
-   ③ peer transit：向共同邻居 TransitDial，≤2 跳          ← B6
-   稳态：R108 扩展，把 relay/transit 候选纳入实测竞争      ← 两阶段选路
-   观测：doctor 输出中继健康度、可达性矩阵                 ← B4
-```
+现有 Roster 的规范化签名内容和历史格式兼容规则必须保持有效。不得通过直接向旧签名结构追加字段的方式引入 Relay Pool、Rendezvous Pool 或动态链路状态。
 
-## 3. B5：动态中继池 + 内网网关模式
+### 2.2 Signed Connectivity Config
 
-### 3.1 中继池（自动选家与故障切换）
+新增独立的根密钥签名配置，用于分发网络连接策略。配置至少包含：
 
-**名册 schema v3**：新增字段（管理设备签名，随名册同步分发）：
-```toml
-relay_candidates = [
-  { url = "https://signal.bewith.link",  role = "anchor",  region = "US" },
-  { url = "http://124.221.50.187:3341",  role = "relay",   region = "CN" },
-]
-```
-- 谁能进池：名册内节点自申报 `relay-capable`（`daemon --serve-relay`），管理设备签发确认；防公网白嫖：relay 服务仅对名册内节点做身份认证后转发
-- 客户端行为：`Endpoint` 构造时 `RelayMap` 填**全体候选**（替换现在的单 `RelayConfig`），iroh 原生按 RTT 选 home relay、断线自动重选
-- 滞回策略移植 R108：新 relay 实测 RTT 比当前 home 好 ≥15% 且驻留 30s 才迁移；当前 home 失效立即切换
-- **锚点降级**：锚点仍是"网页访客/passkey 入口"专用角色，不再是连通性单点（`--anchor` 语义不变）
+~~~text
+ConnectivityConfig {
+  schema_version
+  revision
+  network_root
+  roster_version
+  relay_candidates[]
+  rendezvous_candidates[]
+  transit_policy
+}
+~~~
 
-**CLI 变更**：
-- `daemon --relay` 改为可重复参数（池）；`--serve-relay [--relay-bind <addr>]` 开放本机中继
-- 管理设备 `nexus relay add/remove <url>` 维护名册池；成员自动跟随，无需逐台配置
-- 兼容：roster v2 客户端忽略新字段；单 relay 场景行为不变
+Relay Candidate 的稳定配置字段：
 
-### 3.2 内网网关模式（LAN 气闸）
+| 字段 | 含义 |
+|---|---|
+| id | 网络内唯一标识 |
+| url | Relay 服务地址 |
+| region | 管理侧声明的区域标签 |
+| scope | wan 或 lan |
+| insecure | 是否显式允许非 TLS 传输 |
+| priority | 管理侧配置的优先级 |
+| capabilities | Relay 支持的能力 |
 
-```
-nexus daemon --gateway            # = --serve-relay + 内嵌 pkarr + LAN 发现 + 名册标记 gateway
-nexus join --via <网关节点名>      # 未经锚点，直接向 LAN 内网关申请入网
-```
-- 场景："局域网里只要有一台能连公网，其他设备把它作为 peer 就都联网了（不要求 peer 有公网 IP）"
-- 实现：内嵌 `iroh-relay` server + `discovery-local-network`（均 iroh 现成特性）；网关把自己登记为 relay 候选（经管理设备同步）；LAN 内设备 mDNS 发现网关后经其中继/发现入网
-- 网关不开公网端口时（纯 LAN），relay URL 用 LAN 地址，仅本网段可达——名册候选带 `scope = lan` 标记，出网段的节点自动忽略
+Rendezvous Candidate 至少包含唯一标识、服务地址、区域、优先级和安全传输属性。
 
-### 3.3 验收
+Connectivity Config 必须由网络根密钥签名，并绑定 network_root、roster_version 和单调递增的 revision。客户端验证签名、网络归属和版本后才能应用配置；旧客户端忽略独立配置对象并继续使用其支持的连接配置，不要求旧客户端解析新字段。
 
-- [ ] 名册含 ≥2 relay 候选时，手工 kill 主 relay 进程，成员连接 ≤10s 自动切到备用（无手工干预）
-- [ ] 手机仅配置 VPS 锚点 URL 即可入网（不再依赖 racknerd 可达）
-- [ ] `--gateway` 节点在无公网 IP 的 LAN 内，LAN 中其他设备经它入网成功
-- [ ] relay 服务拒绝名册外节点的转发请求（认证测试）
+### 2.3 配置与运行时状态分离
 
-## 4. B6：Peer Transit（同伴转接）
+以下信息不得作为管理侧静态配置写入 Signed Roster 或长期有效的 Connectivity Config：
 
-### 4.1 协议
+- 当前 RTT、丢包率、抖动和带宽测量值；
+- 当前 home relay、当前活跃路径；
+- Relay 健康状态和最近一次探测结果；
+- 临时 Peer Reachability；
+- 临时在线状态和连接计数。
 
-- 新 RPC：`TransitDial(target: NodeId)`。A 直连+relay 均失败后，向名册内与 C 均在线的共同邻居 B 请求转接；B `connect(C)` 后把 A-B、B-C 两条流逐包对接
-- **端到端加密保持**：管道内 A↔C 用各自 NodeId 密钥重新握手，B 只见密文、只见元数据（两端的节点名/时长/字节数），转接入 B 的 audit
-- **跳数 ≤2**：不做 relay 链（延迟倍增、审计断链、故障域耦合）
-- 滥用防护：B 默认拒绝转接（opt-in `--allow-transit`，或管理策略授权 `transit.allow@<设备>`）；单 B 同时转接流数上限
+这些信息由节点本地测量，或由经过身份验证的管理诊断通道汇总。运行时报告必须带有报告者、测量时间和有效期，过期数据不得继续作为可达性事实使用。
 
-### 4.2 可达性通告（冷启动优化）
+## 3. B5：Dynamic Relay Pool
 
-- 名册/邻居连接周期性宣告"我能直达哪些节点"（学习 EasyTier 的路由传播）：A 在拨号前就知道"C 可经 B"
-- 建立连接时**并行**发起直连 + transit，首包延迟从"串行穷举失败后转接"的秒级压到 ~1 RTT
-- 通告由实际活跃连接背书（不是猜测转发），防通告风暴：每节点通告表 ≤ 名册大小，发布周期 ≥30s
+### 3.1 Relay 候选管理
 
-### 4.3 两阶段选路（与 R108 的关系）
+每个节点从已验证的 Signed Connectivity Config 获取 Relay 候选集合。候选集合允许包含公网 Relay 和受限于特定 LAN 的 Relay。
 
-- **建立时**：固定顺序 直连 → relay 池 → transit。直连毫秒级快速失败，零探测成本拿到默认可用路径
-- **稳态**：R108 自适应扩展——候选集从{直连}扩为{直连, 各 relay, 各 transit 路径}，后台实测 RTT/丢包，≥15% 改善且驻留 30s 才迁移主路径；当前路径失效立即切换
-- 即 transit 不永久垫底：进入候选池后靠实测竞争，但"劣化到需要转接"本身是常态兜底而非目标路径
+Relay 进入网络候选池必须满足：
 
-### 4.4 性能预算（诚实版）
+1. 节点以设备身份申报 Relay 能力，例如启用 --serve-relay。
+2. 管理设备确认该设备具有相应的 Relay 服务权限。
+3. 管理设备通过 R124 探测通道完成 TCP/TLS 握手、Relay 分配检查和一次真实端到端转发探测。
+4. 探测通过后，管理设备签发新的 Connectivity Config，将该 Relay 加入候选池。
+5. 探测失败的节点不得进入可用候选池；已经入池的节点在持续健康检查失败后标记为不可用。
 
-单包路径：A 加密 → B 解密 → B 用户态拷贝 → B 加密 → C 解密。比 EasyTier 单进程 TUN 转发多一层 AEAD + 1-2 次用户态拷贝，**两者都不是零拷贝**（EasyTier TUN 同样走用户态且每跳加密）。现代 CPU 上 ~µs 级/包，SSH/串流（几十 Mbps）无感知瓶颈；代价集中在转接节点 CPU/带宽。这是"身份与授权"的常数值安全税，仅兜底路径支付。
+自申报只代表候选意愿，不代表服务已经可用，也不自动获得转发授权。
 
-### 4.5 验收
+### 3.2 客户端选择与故障切换
 
-- [ ] A↔C 无直连路径、relay 池全断时，经共同邻居 B 自动转接连通（端到端 curl 通）
-- [ ] B 侧 audit 记录转接元数据；B 上无法还原 A↔C 明文
-- [ ] B 拒绝未授权转接（默认 opt-in 测试）
-- [ ] 可达性通告使 A 首次连 C（经 transit）的首包 RTT ≤ 2×直连 RTT
-- [ ] 稳态下 transit 路径与直连实测竞争，直连恢复后主路径迁回
+客户端将所有当前有效且本地可达的候选配置到 iroh RelayMap，由 iroh 的 home-relay 机制选择和管理具体 Relay。Nexus 不重复实现一套与 iroh 冲突的单 Relay RTT 选择器。
 
-## 5. B4：中继健康度与链路诊断（doctor）
+路径层复用 R108 自适应策略：
 
-`nexus doctor [--node <远端>]` 输出（远端经 R124 诊断通道读取）：
-- relay 候选逐一探测：TCP/TLS 握手时间、当前是否 home、最近失败时刻
-- rendezvous 可达性、pkarr 发布/查询最近成功时间
-- 对每 peer：当前路径、候选路径数、最近 5 分钟丢包率、连接成功率
-- DNS：`.internal` 解析测试、pkarr 域名解析测试
-- 结论行：把"节点离线"归因为 中继不可达 / 链路抖动 / 对端宕机 / 本机 VPN 未激活 四类
-- 事件源：`manage events` 增加中继连接/断开/切换事件类型（`relay.home.changed` 等）
+- 新候选路径比当前路径的实测 RTT 改善至少 15%，并持续满足条件 30 秒，才允许主动迁移。
+- 当前路径明确失效时立即启动故障切换，不等待滞回窗口。
+- Relay 不可用时对该候选执行退避探测；恢复并通过健康检查后重新进入候选集合。
+- 对同一网络中的不同对端，允许选择不同的 home relay，不要求全网固定使用同一台 Relay。
+- LAN scope 候选只允许在其声明的可达范围内参与选择。
 
-## 6. 实施拆分（PR 粒度，按依赖排序）
+Relay 故障不承诺底层 QUIC 连接一定无缝迁移。故障后必须自动重新拨号和恢复控制连接；SSH 会话、文件传输等上层业务是否能够无感恢复，取决于对应应用的会话保持或断点续传能力，必须单独验收，不能把 Relay 切换等同于应用会话迁移。
 
-| PR | 内容 | 依赖 | 规模预估 |
-|----|------|------|----------|
-| P1 | 名册 v3 relay_candidates 字段 + 管理端 `nexus relay add/ls/rm` | 无 | 小（wire + roster + CLI） |
-| P2 | fabric-iroh：RelayMap 多候选构造 + home 切换事件 + R108 滞回复用 | P1 | 中 |
-| P3 | `daemon --serve-relay` + relay 节点认证（名册内成员才能转发） | P1 | 小（iroh-relay 特性已编译） |
-| P4 | `--gateway` 模式 + LAN 发现 + `join --via` | P3 | 中 |
-| P5 | TransitDial RPC + 管道对接 + opt-in 授权 + audit | P2 | 中大（协议新增） |
-| P6 | 可达性通告（名册 + 邻居连接信令） | P5 | 中 |
-| P7 | `nexus doctor` + manage events 事件类型扩展 | P2 | 小 |
+### 3.3 Relay 接入授权与安全
 
-里程碑：P1-P3 落地即可消除"单中继单点"（今天的三个故障形态 1/2/3 全部闭环）；P5-P6 完成 EasyTier 式拓扑自愈；P7 让一切可归因。
+Relay 转发权限必须受网络身份和资源策略约束，不允许成为匿名公共代理。
 
-## 7. 明确不做（Non-Goals）
+Relay Admission Capability 至少绑定：
 
-- 不做 relay 链（>2 跳）——延迟、审计、故障域都不可接受
-- 不做带宽汇聚（MPTCP）——E10 已论证，Android 内核无 MPTCP
-- 不做 L3 mesh（全局 TUN 组网）——维持"L7 身份 overlay 默认 + `--tun` 兼容层可选"的既有架构决策
-- relay 不替名册外设备转发（防公网白嫖），不做匿名中继
+- network_root 和 relay_id；
+- 发起设备 NodeId；
+- 允许的操作范围；
+- 有效期、唯一 nonce 和撤销状态；
+- 连接数、速率或流量等资源限制。
 
-## 8. 决策记录（2026-12-02 定稿）
+Relay 入口必须实际验证 Admission Capability，或使用等效的受控接入机制。不能仅因为 iroh RelayMap 已配置候选，便声称 Relay Server 已完成名册成员认证。未实现入口授权前，不得将该 Relay 作为面向公网的受控成员 Relay 发布。
 
-1. **relay 进池条件：要求健康实测。** 流程 = 节点自申报 `--serve-relay` → 管理设备经 R124 探测通道实测（TCP 握手 + 一次真实转发探测）→ 通过后签发入池。实测结果进名册（region/rtt/healthy），失败退回候选池外。理由：中继是可用性关键路径，"能连上"必须是验证过的事实而非声明；探测是管理设备已有能力（P1 顺手实现），成本可忽略。
-2. **明文 HTTP relay：允许为低安全档。** 端到端加密（NodeId 握手 + AEAD）保证中继只见密文，明文 relay 不泄露内容，仅暴露"你在用它"的元数据。名册候选带 `insecure = true` 标记，CLI/管理 UI 首次使用提示一次；有域名的 relay 应上 TLS。正式发布版建议 TLS 化，但接受 IP 直连作为自建过渡档（今天 VPS 备胎即此形态）。
-3. **TransitDial 默认策略：名册成员默认允许，agent 凭据禁止，可全局关闭。** 理由：转接只见密文+元数据、入 audit，风险可控；默认允许才换来 EasyTier 式零配置体验（否则每个新节点都要手动 opt-in，体验倒退）。`--allow-transit false` 一键关闭；agent 凭据一律不可发起或承担转接（凭据授权最小化原则）。
-4. **roster v3 兼容：接受 optional 字段渐进升级。** 全部新字段 optional，0.2.0/0.3.0 忽略未知字段（实测混跑互通已验证）；管理设备签发 v3 名册时不要求全员升级，字段随成员版本灰度生效。
-5. **可达性通告隐私：分权可见。** 完整可达性矩阵仅管理设备可见（归因诊断用）；成员只接收"与自己相关的最小候选集"（自己要连谁，才推谁的可经路径），不广播全网拓扑给每个成员。通告仍由实际活跃连接背书，发布周期 ≥30s 不变。
+端到端加密保护设备间业务内容，但 Relay 仍可能观察到连接双方标识、源地址、连接时间、流量大小和持续时间等元数据。Relay 不得获得设备间业务明文。
+
+生产环境默认要求 TLS。非 TLS Relay 仅允许通过 insecure = true 显式配置；CLI 和管理 UI 必须明确提示其元数据暴露风险，不能静默降级。Anchor 网页和 Passkey 入口继续要求 HTTPS；浏览器临时访客权限与设备 Relay 权限相互隔离。
+
+### 3.4 CLI 与管理接口
+
+~~~text
+nexus relay add <url>
+nexus relay ls
+nexus relay rm <id>
+nexus relay probe <id>
+nexus daemon --serve-relay [--relay-bind <addr>]
+~~~
+
+daemon --relay 支持配置多个候选，管理侧的 Relay 变更通过 Signed Connectivity Config 分发。成员不需要逐台手工修改 Relay 地址。
+
+## 4. Rendezvous Pool：发现服务高可用
+
+Rendezvous Pool 与 Relay Pool 独立配置、独立探测和独立故障切换。一个服务可以同时部署 Relay 和 Rendezvous，但二者在协议、健康状态和故障归因上必须分开。
+
+客户端支持多个 Rendezvous Candidate：
+
+- 发布设备地址记录时，向所有当前健康的 Rendezvous 服务发布同一份经过设备签名的记录。
+- 查询时优先并行查询可用服务，验证记录签名、网络归属、版本和有效期后使用结果。
+- 任意一个返回有效且未过期记录的服务即可完成发现，不要求所有服务达成 quorum。
+- 单个 Rendezvous 故障不得阻断其他服务上的发布和查询。
+- 服务恢复后自动重新参与发布和查询。
+- Rendezvous 不可用不得导致已有直连或 Relay 数据通道被主动关闭。
+
+短加入码流程不得依赖单一 Rendezvous 地址。加入码记录必须具备明确有效期，并支持服务故障后的重试和备用服务查询。二维码或长加入码保留为不依赖短码服务的引导方式；Rendezvous 故障不得绕过管理设备审批、设备身份验证或名册签发。
+
+~~~text
+nexus daemon --rendezvous <url>   # 可重复指定多个服务
+nexus rendezvous ls
+nexus rendezvous probe <id>
+~~~
+
+## 5. LAN Gateway
+
+### 5.1 能力边界
+
+LAN Gateway 是局域网发现和局域网 Relay 能力的组合，不自动代表 Internet Exit Gateway。
+
+~~~text
+LAN
+  ├── Gateway
+  │     ├── Local Discovery
+  │     └── LAN Relay
+  ├── Device A
+  └── Device B
+
+WAN
+  └── 其他 Nexus 节点
+~~~
+
+LAN Gateway 可以帮助同一 LAN 内的设备发现彼此，并通过 Gateway 建立受控连接。它不能仅凭拥有 LAN 地址，就让公网节点访问该私有地址。
+
+如果需要让外部设备访问 Gateway 后方的 LAN 设备，Gateway 必须另外拥有可从外部到达的 Overlay 连接或可用的公网 Relay 路径；不得把私有 LAN 地址作为全网可用地址发布。
+
+### 5.2 发现与入网
+
+~~~text
+nexus daemon --gateway
+nexus join --via <gateway-node>
+~~~
+
+Gateway 通过 LAN Discovery 发布自身身份和 LAN scope 的连接能力。成员根据当前网络环境判断 LAN 候选是否可达；LAN 候选不得泄露给不在相应 LAN 范围内的成员作为可用路径。
+
+join --via 只指定入网请求的传递路径，不绕过根密钥信任、管理员审批、设备身份创建和 Signed Roster 验证。
+
+Internet Exit Gateway、默认路由接管和全局 TUN 出口属于独立功能，不包含在本设计的 LAN Gateway 中。
+
+## 6. B6：Peer Transit
+
+### 6.1 转接模型
+
+当 A 无法直接连接 C，且 A 当前可用的 Relay 路径也不可用时，A 可以请求共同在线的受信任设备 B 作为一个中间转接节点。
+
+~~~text
+A  ─────── B  ─────── C
+       A-B       B-C
+
+A 与 C 建立端到端加密会话；
+B 只转发加密后的数据，不终止 A-C 的身份握手和业务加密。
+~~~
+
+每条 Peer Transit 路径最多包含一个中间节点，即 A-B-C 两段连接。禁止递归转接和多级 Transit 链。
+
+B 必须是同一网络中已登记、当前在线且被授权承担转接的设备，并且能够分别连接 A 和 C。目标设备不在当前网络名册中时，Transit 必须拒绝。
+
+### 6.2 TransitDial 与端到端安全
+
+新增 TransitDial 请求，至少包含目标 NodeId、请求方身份、有效期和授权上下文。
+
+- A 向候选 B 发起 TransitDial，B 验证请求方、目标设备、网络归属和本机转接策略。
+- B 与 C 建立第二段连接后，建立 A 到 C 的端到端加密通道。
+- A 与 C 使用各自 NodeId 完成端到端身份验证；B 不持有 A-C 会话密钥，不解密业务内容。
+- B 的审计记录只包含必要的元数据：请求方、目标方、转接节点、时间、持续时间、字节数、策略结果和失败原因。
+- 转接连接必须绑定短期 Transit Capability，限制目标、转接节点、有效期和资源使用范围。
+
+### 6.3 授权与资源控制
+
+Transit 发起权限与 Transit 服务权限分开管理：
+
+- 已登记的普通成员可以按网络策略发起 Transit 请求。
+- 节点成为 Transit 服务节点，必须同时满足本机明确启用和管理策略授权；未启用时默认拒绝承担转发。
+- Agent 凭据不得发起 Transit，也不得使其宿主设备在 Agent 权限下承担 Transit。
+- 设备可按连接数、并发流数、带宽、总流量和运行时长设置上限。
+- 节点达到资源上限时拒绝新请求，不影响已有直连和 Relay 连接。
+- 管理员可按设备或设备组撤销 Transit 服务权限；本机可以随时关闭服务。
+
+建议 CLI：
+
+~~~text
+nexus transit status
+nexus transit enable --max-connections <n> --max-bandwidth <rate>
+nexus transit disable
+~~~
+
+### 6.4 Reachability Advertisement
+
+节点只发布由实际活跃连接背书的可达性信息，不发布推测出来的路由。
+
+- 通告由发布节点身份签名，并包含目标 NodeId、可经路径、观测时间和有效期。
+- 通告周期不得短于 30 秒；过期通告立即从候选路径中移除。
+- 成员只接收与自身连接需求相关的最小候选集，不接收全网拓扑。
+- 完整可达性矩阵仅对具备管理诊断权限的设备开放。
+- 通告不得改变设备身份、名册成员关系或 Transit 授权结果。
+- 通告不可用时，连接仍可通过实际拨号和健康探测完成，不得将通告作为唯一连通性依据。
+
+## 7. 统一路径选择策略
+
+单个对端的连接路径按以下优先级建立：
+
+1. **Direct P2P**：优先尝试直连，快速判定失败，不等待长超时。
+2. **Relay Pool**：直连未能在短窗口内建立时，使用当前有效的 Relay 候选；可利用 iroh RelayMap 的多候选选择和故障重选。
+3. **Peer Transit**：直连与 Relay 均不可用时，查询有效 Reachability Advertisement，向获准的共同邻居发起 TransitDial。
+
+已知可达路径时，可以采用带短暂启动间隔的并发拨号，减少串行失败带来的建连等待。无论采用串行还是并发，最终都必须经过身份验证和策略授权。
+
+稳态路径选择复用 R108：
+
+- 对直连、Relay 和 Transit 路径测量 RTT、丢包和抖动。
+- 候选路径相对当前路径至少改善 15%，并持续 30 秒，才触发主动迁移。
+- 当前路径失效时立即切换，不等待 30 秒。
+- Relay Pool 内部的 home-relay 选择由 iroh RelayMap 管理；R108 负责不同路径类型之间的选择，避免重复实现同一层的 Relay 选择器。
+- 直连恢复后，经过滞回确认再迁回直连，避免路径频繁抖动。
+
+路径状态必须明确区分：已配置、已探测、可拨号、当前活跃和最近失败。不能把配置存在、发现到地址或曾经连接成功视为当前可达。
+
+## 8. B4：Connectivity Diagnostics
+
+提供统一诊断入口：
+
+~~~text
+nexus doctor
+nexus doctor --node <device>
+nexus relay probe <id>
+nexus rendezvous probe <id>
+~~~
+
+诊断输出至少包含：
+
+| 维度 | 诊断信息 |
+|---|---|
+| 本机网络 | 网络接口、默认路由、DNS、VPN/TUN 状态 |
+| Direct | 对端地址候选、直连探测结果、RTT、丢包和最近失败时间 |
+| Relay | 每个候选的 TCP/TLS 握手、Relay 分配和真实转发探测、RTT、当前 home 状态 |
+| Rendezvous | 服务可达性、发布和查询结果、最近成功时间、记录有效期 |
+| Peer Transit | 候选转接节点、授权结果、资源限制、当前路径和拒绝原因 |
+| Peer | 当前活跃路径、候选路径数、连接成功率、最近路径切换事件 |
+| 事件 | Relay/Rendezvous 上下线、home relay 变化、Transit 建立/拒绝、路径迁移 |
+
+管理设备可以通过 R124 诊断通道读取远端节点的诊断数据，但必须遵守现有 Management Scope 授权。
+
+诊断结果应给出有证据支持的归因，例如本机网络异常、Rendezvous 不可达、Relay 不可达、直连失败、Transit 未授权或对端无响应。无法确定时必须显示“原因未知”或“证据不足”，不得仅凭单次连接失败断言远端设备宕机。
+
+manage events 增加结构化事件类型，包括但不限于：
+
+- relay.candidate.unhealthy
+- relay.home.changed
+- rendezvous.unreachable
+- rendezvous.recovered
+- transit.requested
+- transit.established
+- transit.denied
+- path.changed
+
+事件包含节点、时间、路径类型、候选标识、结果和可用的测量摘要，不记录业务明文或不必要的敏感数据。
+
+## 9. 安全与隐私约束
+
+1. 网络成员身份以根密钥签名的名册为准，任何发现服务、Relay 或 Transit 节点都不能自行扩展成员资格。
+2. Relay 和 Transit 只转发端到端加密数据，不终止其他设备之间的业务会话。
+3. Relay Admission Capability 和 Transit Capability 均须短期有效、目标绑定、可撤销，并具有资源约束。
+4. Agent 凭据不能获得设备级 Relay 或 Transit 服务权限。
+5. Relay 和 Transit 仅服务于授权网络成员，不提供匿名中继或任意公网转发。
+6. 完整拓扑仅向管理诊断权限开放；普通成员只获得完成自身连接所需的最小可达性信息。
+7. 非 TLS Relay 必须显式配置并展示风险；生产环境优先使用 TLS。
+8. 诊断和审计只保留连接元数据与必要的策略信息，不收集端到端业务明文。
+
+## 10. 验收标准
+
+### 10.1 Relay Pool
+
+- [ ] 至少两个独立故障域的 Relay 同时进入候选池，客户端能够建立 Relay 连接。
+- [ ] 主 Relay 进程退出、端口不可达和网络黑洞三种故障下，客户端均能自动切换到备用 Relay。
+- [ ] 故障检测到备用路径可用的时间不超过 10 秒。
+- [ ] Relay 恢复后重新通过健康检查并回到候选池，不发生持续来回切换。
+- [ ] 非 TLS Relay 未显式标记 insecure 时被拒绝；显式启用时 UI/CLI 给出风险提示。
+- [ ] 未授权设备不能使用受控 Relay；Relay 不读取端到端业务明文。
+
+### 10.2 Rendezvous Pool
+
+- [ ] 至少两个 Rendezvous 服务配置相同网络的签名记录。
+- [ ] 任意一个服务不可用时，设备仍能通过其他服务完成发布和查询。
+- [ ] 单个服务恢复后自动重新参与服务。
+- [ ] 短加入码在单服务故障时仍可完成加入；所有服务不可用时，长加入码或二维码流程仍可使用。
+- [ ] 过期、签名错误或网络归属不匹配的记录均被拒绝。
+
+### 10.3 Roster 与配置兼容
+
+- [ ] 现有 Roster 签名和历史存储格式仍能正确读取、验证和同步。
+- [ ] 新 Connectivity Config 可独立验证根签名、网络归属和 revision。
+- [ ] 旧客户端不因未知 Connectivity Config 而拒绝原有名册或连接流程。
+- [ ] 新客户端能够在旧节点未升级的情况下按能力协商使用兼容路径。
+
+### 10.4 LAN Gateway
+
+- [ ] 同一 LAN 内的设备能够发现 Gateway，并通过它完成受管理员控制的入网。
+- [ ] LAN scope 地址不会被错误地作为公网可达地址分发。
+- [ ] 没有公网可达路径的 LAN Gateway 不会被误判为公网 Relay。
+- [ ] join --via 不绕过设备审批和名册签名验证。
+- [ ] LAN Gateway 不会未经独立配置就接管 Internet 默认路由。
+
+### 10.5 Peer Transit
+
+- [ ] A 与 C 无直连、Relay 全部不可用时，可以经共同授权节点 B 建立 A-C 端到端加密连接。
+- [ ] B 无法解密 A-C 的业务内容，审计中能记录必要的转接元数据。
+- [ ] 未启用本机服务权限或未获得管理策略授权的 B 必须拒绝转接。
+- [ ] Agent 凭据不能发起 Transit 或授权宿主设备承担 Transit。
+- [ ] 超出连接数、带宽或流量限制时拒绝新请求。
+- [ ] 目标不在名册内、Capability 过期或被撤销时必须拒绝。
+- [ ] 直连恢复后，R108 能在滞回策略下迁回直连。
+
+### 10.6 Reachability 与 Diagnostics
+
+- [ ] 通告只基于真实活跃连接，过期信息不会继续参与选路。
+- [ ] 普通成员无法读取完整网络可达性矩阵。
+- [ ] 管理设备能够查看完整诊断信息和结构化路径事件。
+- [ ] 故障注入可以区分本机网络、Rendezvous、Relay、Direct 和 Transit 授权问题；证据不足时不输出确定性归因。
+
+## 11. Non-Goals
+
+- 不实现多级 Peer Transit；最多一个中间转接节点。
+- 不实现任意 Relay 链或匿名公共中继。
+- 不实现 L3 Mesh 或默认全局 TUN 组网；维持 L7 身份 Overlay 为默认架构，TUN 作为独立兼容能力。
+- 不实现 MPTCP 或多 Relay 带宽汇聚。
+- 不把 LAN Gateway 等同于 Internet Exit Gateway；互联网出口能力另行定义和授权。
+- 不承诺 Relay 故障时底层 QUIC 连接无损迁移；由传输重连和上层会话恢复共同保证业务连续性。
