@@ -2,9 +2,14 @@
 
 use crate::{call, exit_for, path_str, Ctl, UnixCtl};
 use nexus_net_core::route::{audit_rules, Matcher, Outbound, Rule};
+use nexus_wire::management::{
+    EventCursor, EventLevel, ManagedRequest, ManagedResponse, ManagedState, ManagementScope, PolicyConfig,
+    PolicyPreview, StateView, MAX_POLICY_BYTES,
+};
 use nexus_wire::{CtlRequest, CtlResponse, ServiceInfo};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -51,6 +56,32 @@ pub enum Request {
     EnrollmentRevoke { device: String, reason: Option<String> },
     DiscoveryStatus {},
     DiscoveryMigrate { url: String, pinned_ca_sha256: Option<String> },
+    ManagedCapabilities { device: String },
+    ManagedState { device: String, view: StateView, limit: u32, cursor: Option<String> },
+    ManagedEvents {
+        device: String,
+        cursor: Option<String>,
+        limit: u32,
+        level: Option<EventLevel>,
+        module: Option<String>,
+        since: Option<nexus_core_proto::Timestamp>,
+        until: Option<nexus_core_proto::Timestamp>,
+    },
+    ManagedProbe { device: String, service: String },
+    ManagedPolicy { device: String, previous: bool },
+    ManagedPreview { device: String, expected_revision: u64, candidate: String },
+    ManagedApply {
+        device: String,
+        candidate: String,
+        preview: PolicyPreview,
+        operation_id: Option<String>,
+        queue: bool,
+    },
+    ManagedOperation { device: String, operation_id: String },
+    ManagedPolicyPending {},
+    ManagedPolicyConfirm { publisher: String, operation_id: String, approve: bool },
+    ManagedGrants {},
+    ManagedGrantSet { device: String, scopes: Vec<ManagementScope> },
 }
 
 #[derive(Debug, Deserialize)]
@@ -195,6 +226,52 @@ pub async fn query<C: Ctl>(ctl: &C, request: Request) -> Result<Value, Error> {
             };
             CtlRequest::EnrollmentRevoke { device, reason }
         }
+        Request::ManagedCapabilities { device } => {
+            managed_request(device, ManagedRequest::GetCapabilities)?
+        }
+        Request::ManagedState { device, view, limit, cursor } => {
+            managed_request(device, ManagedRequest::GetState {
+                view, limit, flow_cursor: cursor.as_deref().map(event_cursor).transpose()?,
+            })?
+        }
+        Request::ManagedEvents { device, cursor, limit, level, module, since, until } => managed_request(
+            device,
+            ManagedRequest::GetEvents {
+                cursor: cursor.as_deref().map(event_cursor).transpose()?,
+                limit,
+                level,
+                module,
+                since,
+                until,
+            },
+        )?,
+        Request::ManagedProbe { device, service } => managed_request(
+            device,
+            ManagedRequest::RunProbe { service: identifier(service)? },
+        )?,
+        Request::ManagedPolicy { device, previous } => {
+            managed_request(device, ManagedRequest::GetPolicy { previous })?
+        }
+        Request::ManagedPreview { device, expected_revision, candidate } => managed_request(
+            device,
+            ManagedRequest::PreviewPolicy { expected_revision, candidate: policy_config(&candidate)? },
+        )?,
+        Request::ManagedApply { device, candidate, preview, operation_id, queue } => {
+            policy_apply(device, policy_config(&candidate)?, preview, operation_id.as_deref(), queue)?
+        }
+        Request::ManagedOperation { device, operation_id: id } => managed_request(
+            device,
+            ManagedRequest::GetPolicyOperation { operation_id: operation_id(&id)? },
+        )?,
+        Request::ManagedPolicyPending {} => CtlRequest::ManagedPolicyPending,
+        Request::ManagedPolicyConfirm { publisher, operation_id, approve } => {
+            confirm_policy(&publisher, &operation_id, approve)?
+        }
+        Request::ManagedGrants {} => CtlRequest::ManagedGrantList,
+        Request::ManagedGrantSet { device, scopes } => CtlRequest::ManagedGrantSet {
+            node: identifier(device)?,
+            scopes,
+        },
         Request::DiscoveryStatus {} => CtlRequest::DiscoveryStatus,
         Request::DiscoveryMigrate { url, pinned_ca_sha256 } => {
             let url = validated_url(url)?;
@@ -206,6 +283,145 @@ pub async fn query<C: Ctl>(ctl: &C, request: Request) -> Result<Value, Error> {
         }
     };
     read(ctl, request).await
+}
+
+fn managed_request(node: String, request: ManagedRequest) -> Result<CtlRequest, Error> {
+    Ok(CtlRequest::ManagedNode { node: managed_node(node)?, request })
+}
+
+pub(crate) fn managed_node(node: String) -> Result<String, Error> {
+    if node == "." { Ok(node) } else { identifier(node) }
+}
+
+pub(crate) fn policy_config(raw: &str) -> Result<PolicyConfig, Error> {
+    if raw.len() > MAX_POLICY_BYTES {
+        return Err(Error::new("invalid_input", "策略文件超过大小上限"));
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Config {
+        routes: Vec<Rule>,
+        dns_rules: Vec<nexus_net_core::dns_policy::DnsRule>,
+        exit_policies: std::collections::BTreeMap<String, nexus_net_core::policy::PolicyConstraint>,
+        app_routes: Option<Vec<nexus_wire::management::ManagedAppRule>>,
+    }
+    let Config { routes, dns_rules, exit_policies, app_routes } =
+        serde_json::from_str(raw).map_err(|e| Error::new("invalid_input", format!("策略 JSON 格式有误（{e}）")))?;
+    Ok(PolicyConfig { routes, dns_rules, exit_policies, app_routes })
+}
+
+pub(crate) fn event_cursor(value: &str) -> Result<EventCursor, Error> {
+    let parse = |(boot, sequence): (&str, &str)| {
+        Some(EventCursor { boot: boot.parse().ok()?, sequence: sequence.parse().ok()? })
+    };
+    value.split_once(':').and_then(parse)
+        .ok_or_else(|| Error::new("invalid_input", "事件游标应为启动编号:事件序号"))
+}
+
+pub(crate) fn operation_id(value: &str) -> Result<[u8; 16], Error> {
+    let invalid = || Error::new("invalid_input", "操作 ID 应为 32 位十六进制字符");
+    if value.len() != 32 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(invalid());
+    }
+    let mut id = [0u8; 16];
+    for (index, byte) in id.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16).map_err(|_| invalid())?;
+    }
+    Ok(id)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    bytes.iter().fold(String::with_capacity(bytes.len() * 2), |mut text, byte| {
+        let _ = write!(&mut text, "{byte:02x}");
+        text
+    })
+}
+
+pub(crate) fn policy_apply(
+    node: String, candidate: PolicyConfig, preview: PolicyPreview, id: Option<&str>, queue: bool,
+) -> Result<CtlRequest, Error> {
+    let node = managed_node(node)?;
+    let operation_id = if let Some(id) = id {
+        operation_id(id)?
+    } else {
+        // Repeating the same reviewed submission reuses its operation ID.
+        let encoded = serde_json::to_vec(&(&node, &preview, &candidate))
+            .map_err(|_| Error::new("invalid_input", "无法编码预检策略"))?;
+        let mut hash = Sha256::new();
+        hash.update(b"nexus remote management operation v1\0");
+        hash.update(encoded);
+        let mut id = [0; 16];
+        id.copy_from_slice(&hash.finalize()[..16]);
+        id
+    };
+    Ok(CtlRequest::ManagedApply { node, preview, operation_id, candidate, queue })
+}
+
+pub(crate) fn confirm_policy(publisher: &str, id: &str, approve: bool) -> Result<CtlRequest, Error> {
+    Ok(CtlRequest::ManagedPolicyConfirm {
+        publisher: publisher.parse().map_err(|_| Error::new("invalid_input", "发布者设备标识无效"))?,
+        operation_id: operation_id(id)?,
+        approve,
+    })
+}
+
+pub(crate) fn managed_json(response: CtlResponse) -> Result<Value, Error> {
+    let encode = |response| {
+        serde_json::to_value(response).map_err(|_| Error::new("internal", "无法编码远程管理回应"))
+    };
+    let value = match response {
+        CtlResponse::Managed(ManagedResponse::Ok) | CtlResponse::Ok => json!({ "ok": true }),
+        CtlResponse::Managed(ManagedResponse::Publication(_)) => {
+            return Err(Error::new("unsupported_response", "本机常驻程序返回了意外的策略发布"));
+        }
+        CtlResponse::Managed(ManagedResponse::Operation(operation)) => {
+            let id = hex(&operation.operation_id);
+            let target = operation.target.to_string();
+            let mut value = encode(ManagedResponse::Operation(operation))?;
+            value["operation"]["operation_id"] = Value::String(id);
+            value["operation"]["target"] = Value::String(target);
+            value
+        }
+        CtlResponse::Managed(ManagedResponse::Events(page)) => {
+            let cursor = format!("{}:{}", page.next_cursor.boot, page.next_cursor.sequence);
+            let items: Vec<_> = page.items.into_iter().map(|event| json!({
+                "sequence": event.sequence,
+                "observed_at": event.observed_at,
+                "level": event.level,
+                "module": event.module,
+                "kind": event.kind,
+                "operation_id": event.operation_id.map(|id| hex(&id)),
+                "active_revision": event.active_revision,
+            })).collect();
+            json!({ "events": { "next_cursor": cursor, "gap": page.gap, "items": items } })
+        }
+        CtlResponse::Managed(ManagedResponse::State(ManagedState::Flows { observed_at, flows, next_cursor, gap })) => {
+            let cursor = format!("{}:{}", next_cursor.boot, next_cursor.sequence);
+            json!({ "state": { "flows": { "observed_at": observed_at, "flows": flows, "next_cursor": cursor, "gap": gap } } })
+        }
+        CtlResponse::Managed(response) => encode(response)?,
+        CtlResponse::ManagedPolicyPending(pending) => {
+            json!({ "pending": pending.map(|pending| {
+                let publication = pending.publication;
+                json!({
+                    "publisher": publication.publisher.to_string(),
+                    "operation_id": hex(&publication.operation_id),
+                    "preview": publication.preview,
+                    "candidate": publication.candidate,
+                    "confirmed": pending.confirmed,
+                })
+            }) })
+        }
+        CtlResponse::ManagedGrants(grants) => {
+            let grants: Vec<_> = grants.into_iter().map(|grant| json!({
+                "node": grant.node.to_string(), "revision": grant.revision, "scopes": grant.scopes,
+            })).collect();
+            json!({ "grants": grants })
+        }
+        _ => return Err(Error::new("unsupported_response", "本机常驻程序未返回远程管理回应")),
+    };
+    Ok(value)
 }
 
 fn validated_text(value: String, max_len: usize, msg: &'static str) -> Result<String, Error> {
@@ -393,6 +609,7 @@ async fn read<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<Value, Error> {
             "peers_notified": rep.peers_notified,
             "peers_unreachable": rep.peers_unreachable,
         })),
+        CtlResponse::Managed(_) | CtlResponse::ManagedGrants(_) | CtlResponse::ManagedPolicyPending(_) => managed_json(response),
         CtlResponse::Ok => Ok(json!({ "ok": true })),
         _ => Err(Error::new("unsupported_response", "本机常驻程序不支持这一诊断请求")),
     }

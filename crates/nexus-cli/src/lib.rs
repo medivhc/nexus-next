@@ -12,6 +12,9 @@ pub mod doctor;
 pub mod drive;
 pub mod enrollment;
 pub mod management;
+#[cfg(target_os = "linux")]
+mod linux_management;
+mod managed_cli;
 pub mod tun;
 pub mod upgrade;
 mod push;
@@ -131,6 +134,10 @@ pub enum Cmd {
         /// 完整节点的网段：本机临时地址从这里分配，第三个地址是名字服务
         #[arg(long, value_name = "地址/前缀", requires = "tun", default_value = "198.18.0.0/16")]
         tun_net: String,
+        /// 接管一个受管 Linux 服务的独立网络命名空间。可重复，每个服务需要独立的命名空间。
+        #[cfg(target_os = "linux")]
+        #[arg(long = "managed-service", value_name = "UNIT.service=/path/to/netns", value_parser = daemon::ManagedServiceBinding::parse)]
+        managed_services: Vec<daemon::ManagedServiceBinding>,
         #[command(flatten)]
         anchor: Box<AnchorArgs>,
     },
@@ -164,6 +171,13 @@ pub enum Cmd {
     Enroll {
         #[command(subcommand)]
         cmd: enrollment::EnrollCmd,
+    },
+    /// 读取已授权节点的诊断并发布联网策略（R124、R125）
+    Manage {
+        #[command(subcommand)]
+        cmd: managed_cli::ManageCmd,
+        #[arg(long, global = true)]
+        json: bool,
     },
     /// 发现服务管理：查看配置、平滑迁移提供方、启动官方兼容/自建发现服务（R123）
     Discovery {
@@ -1389,6 +1403,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         }
         Cmd::Status { node: None, json } => (CtlRequest::Status, *json),
         Cmd::Doctor { json } => return doctor::run(ctl, *json, sink).await,
+        Cmd::Manage { cmd, json } => return managed_cli::run(cmd, *json, ctl, sink).await,
         Cmd::Path { device, json } => (CtlRequest::Paths { device: device.clone() }, *json),
         Cmd::Upgrade { status: true, json, .. } => (CtlRequest::UpgradeStatus, *json),
         Cmd::Upgrade { rollback: true, json, .. } => (CtlRequest::UpgradeRollback, *json),
@@ -1852,6 +1867,9 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             return EXIT_UNREACHABLE;
         }
         CtlResponse::DiscoveryConfig(r) => enrollment::discovery_output(&r, json),
+        CtlResponse::Managed(_) | CtlResponse::ManagedGrants(_) | CtlResponse::ManagedPolicyPending(_) => {
+            return fail(sink, EXIT_INTERNAL, "internal", "本机管理请求得到了不相符的回应");
+        }
         CtlResponse::Sessions(list) => if json { sessions_json(&list) } else { sessions_text(&list) },
         CtlResponse::AgentIssued(r) => {
             let out = match cmd {

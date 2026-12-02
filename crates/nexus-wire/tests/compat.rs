@@ -170,6 +170,7 @@ fn request_samples() -> Vec<(&'static str, Request)> {
         Request::WithReason { reason: "清理卡住的构建".into(), body: Box::new(Request::SessionKill { name: "build".into() }) },
         Request::ApprovalRules,
         Request::SvcHealth { name: "web".into(), probe: false },
+        Request::Managed(management::ManagedRequest::GetCapabilities),
     ];
     all.into_iter()
         .map(|r| {
@@ -213,6 +214,7 @@ fn request_samples() -> Vec<(&'static str, Request)> {
                 Request::WithReason { .. } => "request.with_reason",
                 Request::ApprovalRules => "request.approval_rules",
                 Request::SvcHealth { .. } => "request.svc_health",
+                Request::Managed(_) => "request.managed",
             };
             (name, r)
         })
@@ -301,6 +303,7 @@ fn response_samples() -> Vec<(&'static str, Response)> {
         }]),
         Response::ServiceHealth(service_health()),
         Response::ServiceHealthStarted(service_health()),
+        Response::Managed(management::ManagedResponse::Ok),
     ];
     all.into_iter()
         .map(|r| {
@@ -329,6 +332,7 @@ fn response_samples() -> Vec<(&'static str, Response)> {
                 Response::ApprovalRules(_) => "response.approval_rules",
                 Response::ServiceHealth(_) => "response.service_health",
                 Response::ServiceHealthStarted(_) => "response.service_health_started",
+                Response::Managed(_) => "response.managed",
             };
             (name, r)
         })

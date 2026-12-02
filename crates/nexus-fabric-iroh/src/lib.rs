@@ -9,7 +9,7 @@ use iroh::endpoint::{presets, Connection as IrohConnection, QuicTransportConfig,
 use iroh::{Endpoint, EndpointAddr, RelayMode, RelayUrl, SecretKey, Watcher};
 use nexus_core_proto::{NodeId, PathKind};
 use nexus_fabric::{Connection, Proto, Transport};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
@@ -80,6 +80,12 @@ impl Default for Config {
     }
 }
 
+#[derive(Clone)]
+struct CachedRpcConnection {
+    conn: IrohConnection,
+    generation: u64,
+}
+
 pub struct IrohTransport {
     ep: Endpoint,
     me: NodeId,
@@ -88,7 +94,8 @@ pub struct IrohTransport {
     hints: RefCell<HashMap<NodeId, EndpointAddr>>,
     /// 复用到同一节点的连接，避免每次调用都重新握手。对方连过来的连接也放在这里：两台设备之间一条连接，
     /// 两个方向的请求都走它（M7.2：重启后地址变了的设备先连回来，另一边就不用再按新地址去连）。
-    conns: RefCell<HashMap<NodeId, IrohConnection>>,
+    conns: RefCell<HashMap<NodeId, CachedRpcConnection>>,
+    next_connection_generation: Cell<u64>,
     /// 本机连出去的连接：对方也会在上面发请求，交给 `accept` 一起服务。
     own_tx: tokio::sync::mpsc::UnboundedSender<IrohConnection>,
     own_rx: RefCell<Option<tokio::sync::mpsc::UnboundedReceiver<IrohConnection>>>,
@@ -108,6 +115,16 @@ fn io_err(e: impl std::fmt::Display) -> io::Error {
 }
 
 impl IrohTransport {
+    fn cache_rpc_connection(&self, peer: NodeId, conn: IrohConnection) -> Option<CachedRpcConnection> {
+        let mut connections = self.conns.borrow_mut();
+        if connections.get(&peer).is_some_and(|old| old.conn.stable_id() == conn.stable_id()) {
+            return None;
+        }
+        let generation = self.next_connection_generation.get() + 1;
+        self.next_connection_generation.set(generation);
+        connections.insert(peer, CachedRpcConnection { conn, generation })
+    }
+
     /// `seed` 是设备私钥。
     pub async fn bind(seed: [u8; 32], config: Config) -> io::Result<Self> {
         let mut builder = if config.discovery {
@@ -167,6 +184,7 @@ impl IrohTransport {
             relay: RefCell::new(relay),
             hints: RefCell::default(),
             conns: RefCell::default(),
+            next_connection_generation: Cell::new(0),
             own_tx,
             own_rx: RefCell::new(Some(own_rx)),
             relay_only: !config.direct,
@@ -221,9 +239,9 @@ impl Transport for IrohTransport {
         }
         if proto == Proto::Rpc {
             let cached = self.conns.borrow().get(&to).cloned();
-            if let Some(conn) = cached {
-                if conn.close_reason().is_none() {
-                    return Ok(IrohConn { conn, remote: to, scheduling: self.scheduling });
+            if let Some(cached) = cached {
+                if cached.conn.close_reason().is_none() {
+                    return Ok(IrohConn { conn: cached.conn, remote: to, scheduling: self.scheduling });
                 }
                 self.conns.borrow_mut().remove(&to);
             }
@@ -232,7 +250,7 @@ impl Transport for IrohTransport {
         let addr = self.hints.borrow().get(&to).cloned().unwrap_or_else(|| EndpointAddr::new(id));
         let conn = self.ep.connect(addr, proto.alpn()).await.map_err(io_err)?;
         if proto == Proto::Rpc {
-            self.conns.borrow_mut().insert(to, conn.clone());
+            self.cache_rpc_connection(to, conn.clone());
             let _ = self.own_tx.send(conn.clone());
         }
         Ok(IrohConn { conn, remote: to, scheduling: self.scheduling })
@@ -268,9 +286,9 @@ impl Transport for IrohTransport {
                     let remote = NodeId(*conn.remote_id().as_bytes());
                     if proto == Proto::Rpc {
                         // 对方连过来的：本机到它没有可用的连接时，之后的请求也走这条。
-                        let mut conns = self.conns.borrow_mut();
-                        if conns.get(&remote).is_none_or(|c| c.close_reason().is_some()) {
-                            conns.insert(remote, conn.clone());
+                        let replace = self.conns.borrow().get(&remote).is_none_or(|c| c.conn.close_reason().is_some());
+                        if replace {
+                            self.cache_rpc_connection(remote, conn.clone());
                         }
                     }
                     break Ok((IrohConn { conn, remote, scheduling: self.scheduling }, proto));
@@ -282,16 +300,19 @@ impl Transport for IrohTransport {
     }
 
     fn peer_announced(&self, conn: &IrohConn) {
-        let old = self.conns.borrow_mut().insert(conn.remote, conn.conn.clone());
-        if let Some(old) = old {
-            if old.stable_id() != conn.conn.stable_id() {
-                old.close(0u32.into(), b"peer restarted");
-            }
+        if let Some(old) = self.cache_rpc_connection(conn.remote, conn.conn.clone()) {
+            old.conn.close(0u32.into(), b"peer restarted");
         }
     }
 
     fn paths(&self, node: NodeId) -> Vec<nexus_wire::PathInfo> {
-        let Some(conn) = self.conns.borrow().get(&node).cloned() else { return Vec::new() };
+        self.managed_paths(node).into_iter().map(|sample| sample.path).collect()
+    }
+
+    fn managed_paths(&self, node: NodeId) -> Vec<nexus_fabric::ManagedTransportPath> {
+        let Some(CachedRpcConnection { conn, generation }) = self.conns.borrow().get(&node).cloned() else {
+            return Vec::new();
+        };
         if conn.close_reason().is_some() {
             return Vec::new();
         }
@@ -311,15 +332,19 @@ impl Transport for IrohTransport {
                     other => other.to_string(),
                 };
                 let metered = local.parse::<std::net::IpAddr>().is_ok_and(|ip| self.metered_ips.borrow().contains(&ip));
-                nexus_wire::PathInfo {
-                    local,
-                    remote,
-                    kind: if p.is_relay() { PathKind::Relay } else { PathKind::Direct },
-                    rtt_us: p.rtt().as_micros() as u64,
-                    tx_bytes: stats.udp_tx.bytes,
-                    rx_bytes: stats.udp_rx.bytes,
-                    lost_packets: stats.lost_packets,
-                    metered,
+                nexus_fabric::ManagedTransportPath {
+                    path: nexus_wire::PathInfo {
+                        local,
+                        remote,
+                        kind: if p.is_relay() { PathKind::Relay } else { PathKind::Direct },
+                        rtt_us: stats.rtt.as_micros() as u64,
+                        tx_bytes: stats.udp_tx.bytes,
+                        rx_bytes: stats.udp_rx.bytes,
+                        lost_packets: stats.lost_packets,
+                        metered,
+                    },
+                    generation: Some((generation, p.id().to_string())),
+                    selected: Some(p.is_selected()),
                 }
             })
             .collect()

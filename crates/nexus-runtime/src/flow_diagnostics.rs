@@ -1,12 +1,13 @@
 //! Local R120 forwarding evidence. Only classified metadata enters the bounded ring.
 
 use crate::{Device, Node, ProxyFail};
-use nexus_core_proto::PathKind;
+use nexus_core_proto::{NodeId, PathKind};
 use nexus_fabric::Transport;
 use nexus_net_core::route::{Decision, Matcher, Outbound};
 use nexus_net_core::{Host, Target};
 use nexus_sys::System;
 use nexus_wire::flow::{FlowDecision, FlowOutcome, FlowPathKind, FlowProtocol};
+use nexus_wire::management::EventCursor;
 use std::collections::VecDeque;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -64,6 +65,23 @@ impl FlowObservations {
         self.entries.iter().rev().take(limit).cloned().collect()
     }
 
+    pub(crate) fn page(&self, cursor: Option<EventCursor>, boot: u64, limit: usize)
+        -> (Vec<FlowDecision>, EventCursor, bool)
+    {
+        let oldest = self.entries.front().map_or(self.last_id, |flow| flow.flow_id - 1);
+        let gap = cursor.is_some_and(|c| c.boot != boot || c.sequence < oldest || c.sequence > self.last_id);
+        let (flows, sequence) = if let Some(after) = cursor.filter(|_| !gap) {
+            let flows = self.entries.iter()
+                .filter(|flow| flow.flow_id > after.sequence)
+                .take(limit).cloned().collect::<Vec<_>>();
+            let sequence = flows.last().map_or(self.last_id, |flow| flow.flow_id);
+            (flows, sequence)
+        } else {
+            (self.recent(limit as u32), self.last_id)
+        };
+        (flows, EventCursor { boot, sequence }, gap)
+    }
+
     pub(crate) fn get(&self, id: u64) -> Option<FlowDecision> {
         self.entries
             .iter()
@@ -102,6 +120,10 @@ impl FlowTrace {
     pub(crate) fn select_exit(&mut self, device: Option<&Device>) {
         self.0.exit_device = device.map(|d| d.name.clone());
         self.0.exit_identity = device.map(|d| d.node_id.to_string());
+    }
+
+    pub(crate) fn policy_exit_identity(&self) -> Option<NodeId> {
+        self.0.exit_identity.as_ref().and_then(|id| id.parse().ok())
     }
 
     pub(crate) fn clear_exit(&mut self) {
@@ -211,7 +233,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 !s.is_empty()
                     && s.len() <= 255
                     && s.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_')
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-' || b == b'@')
             }),
             matched_rule_id: None,
             matched_rule_kind: None,
@@ -231,10 +253,6 @@ impl<T: Transport, S: System> Node<T, S> {
         })
     }
 
-    pub(crate) fn bump_flow_policy_revision(&self) {
-        self.policy_revision
-            .set(self.policy_revision.get().saturating_add(1));
-    }
 
     pub(crate) fn flow_records(&self, limit: u32) -> Vec<FlowDecision> {
         self.flow_observations.borrow().recent(limit)
@@ -249,10 +267,12 @@ impl<T: Transport, S: System> Node<T, S> {
             trace.0.outcome = outcome;
         }
         trace.0.observed_at = self.system.now().0;
+        self.record_managed_flow_event(trace.0.outcome);
         self.flow_observations.borrow_mut().record(trace.0)
     }
 
     pub(crate) fn update_flow(&self, id: u64, outcome: FlowOutcome, error: Option<&str>) {
+        self.record_managed_flow_event(outcome);
         self.flow_observations
             .borrow_mut()
             .update(id, outcome, error);

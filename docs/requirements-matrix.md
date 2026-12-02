@@ -2,7 +2,7 @@
 
 > **需求定义和实现状态唯一来源：[FEATURES.md](../FEATURES.md)**。本页快照同步截至 2026-12-01，基于 [main@`c150f07`](https://github.com/medivhc/nexus-next/commit/c150f07)（[PR #65](https://github.com/medivhc/nexus-next/pull/65) 与 [PR #67](https://github.com/medivhc/nexus-next/pull/67) 均已合入且 `main` 全量 CI 绿灯）。Issue 与 PR 后续有变动时应同步更新本表。**“已实现/已合入”不等于所有平台的真实设备验收通过。**
 
-当前 **123 条需求**全部标为已实现：Product V1 的 R119–R121 已在 [PR #65](https://github.com/medivhc/nexus-next/pull/65) 合入，设备审批入网与发现服务 R122–R123 设计见 [PR #66](https://github.com/medivhc/nexus-next/pull/66)、实现与端到端验收已在 [PR #67](https://github.com/medivhc/nexus-next/pull/67) 合入 `main@c150f07`（官方生产托管发现服务尚未部署）。各环境的状态见 [Product V1 验收记录](feature-points/Product-v1-acceptance.md) 与 [设备审批入网规格与验收](feature-points/device-enrollment-discovery.md)。R95–R99（M12.1 命令行与 MCP、M12.2 网页、M12.3 Android）已实现，见 [#51](https://github.com/medivhc/nexus-next/issues/51)；R116–R118（M12.4 审批补齐与 Vault 注入进程）见 [#57](https://github.com/medivhc/nexus-next/pull/57)；R114、R115（M13.1 网页服务的 WebSocket 和流式回应）见 [#58](https://github.com/medivhc/nexus-next/pull/58)；R113 没有使用。跨平台/真机验收仍见 [#43](https://github.com/medivhc/nexus-next/issues/43)。
+当前登记 **125 条需求**，其中 **125 条已实现**。R124–R125 的实现与验证见 [PR #71](https://github.com/medivhc/nexus-next/pull/71)。Product V1 的 R119–R121 已在 [PR #65](https://github.com/medivhc/nexus-next/pull/65) 合入，设备审批入网与发现服务 R122–R123 设计见 [PR #66](https://github.com/medivhc/nexus-next/pull/66)、实现与端到端验收已在 [PR #67](https://github.com/medivhc/nexus-next/pull/67) 合入 `main@c150f07`（官方生产托管发现服务尚未部署）。各环境的状态见 [Product V1 验收记录](feature-points/Product-v1-acceptance.md) 与 [设备审批入网规格与验收](feature-points/device-enrollment-discovery.md)。R95–R99（M12.1 命令行与 MCP、M12.2 网页、M12.3 Android）已实现，见 [#51](https://github.com/medivhc/nexus-next/issues/51)；R116–R118（M12.4 审批补齐与 Vault 注入进程）见 [#57](https://github.com/medivhc/nexus-next/pull/57)；R114、R115（M13.1 网页服务的 WebSocket 和流式回应）见 [#58](https://github.com/medivhc/nexus-next/pull/58)；R113 没有使用。跨平台/真机验收仍见 [#43](https://github.com/medivhc/nexus-next/issues/43)。
 
 [PR #46](https://github.com/medivhc/nexus-next/pull/46) 报告在 Android 14 AOSP 模拟器完成双应用分流与切网 E2E，已于 2026-11-29 合入 `main`（`tools/android_proxy_e2e.py`）；这是模拟器结果，真机仍待验。代码完成、PR 合并、测试执行、实机通过是四件不同的事；不能互相替代。
 
@@ -136,6 +136,13 @@
 | R121 | 跨平台设备到服务的统一 UI | 已实现 | [#62](https://github.com/medivhc/nexus-next/issues/62) | [#65](https://github.com/medivhc/nexus-next/pull/65) | Windows/Linux 原生窗口、实际 WebAuthn/WASM 浏览器用例已通过。Android 使用同一 React 界面与现有 VpnService，见 [验收记录](feature-points/Product-v1-acceptance.md)。 |
 | R122 | 设备主动申请与管理员审批入网 | 已实现 | — | [#66](https://github.com/medivhc/nexus-next/pull/66)（设计）、[#67](https://github.com/medivhc/nexus-next/pull/67)（已合入） | 已合入 `main@c150f07`（Full CI [#46589579653](https://github.com/medivhc/nexus-next/actions/runs/46589579653) 绿灯）；已获 `PASS(sim)`、`PASS(real)`、`PASS(netns)`、`PASS(container)`、`PASS(chromium)`、`PASS(android-container)`，R62/R63 长短码回归通过；官方生产发现服务与真机 `NOT_RUN`（见 [验收记录](feature-points/device-enrollment-discovery.md)）。 |
 | R123 | 官方兼容与用户自建发现服务及迁移 | 已实现 | — | [#66](https://github.com/medivhc/nexus-next/pull/66)（设计）、[#67](https://github.com/medivhc/nexus-next/pull/67)（已合入） | 已合入 `main@c150f07`（Full CI [#46589579653](https://github.com/medivhc/nexus-next/actions/runs/46589579653) 绿灯）；`hosted` 兼容模式与 `self-hosted` 共用同一服务端与 `/pkarr/*`；已获 `PASS(sim)`、`PASS(real)`、`PASS(netns)`、`PASS(container)`、`PASS(chromium)`、`PASS(android-container)`；**官方生产托管发现服务尚未部署（`NOT_RUN`），不宣称线上默认可用**。 |
+
+## 跨平台节点管理
+
+| 编号 | 需求 | 状态 | Issue | PR | 验收与限制 |
+| --- | --- | --- | --- | --- | --- |
+| R124 | 跨平台节点能力与远程诊断 | 已实现 | [#62](https://github.com/medivhc/nexus-next/issues/62) | [#71](https://github.com/medivhc/nexus-next/pull/71) | `PASS(real)`、`PASS(sim)`、`PASS(netns)`、`PASS(redroid)`、`PASS(chromium)`。Android 真机网络切换待验。[验收记录](feature-points/remote-node-management.md) |
+| R125 | 跨平台联网策略的下发、生效与回滚 | 已实现 | [#43](https://github.com/medivhc/nexus-next/issues/43) | [#71](https://github.com/medivhc/nexus-next/pull/71) | 真套接字和仿真已验证权限、预检、回滚和双端重启后的离线补发。Linux netns 与 Android redroid 已实测按应用 TCP/UDP、热更新及本机 VPN 确认。[验收记录](feature-points/remote-node-management.md) |
 
 ## 需求追踪规则
 

@@ -84,7 +84,7 @@ class Socks5(socketserver.StreamRequestHandler):
 
     def associate(self):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as relay:
-            relay.bind(("127.0.0.1", 0))
+            relay.bind((self.server.server_address[0], 0))
             self.reply(0, relay.getsockname()[1])
             with selectors.DefaultSelector() as events:
                 events.register(relay, selectors.EVENT_READ)

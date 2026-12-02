@@ -38,7 +38,14 @@ mod drive;
 mod enrollment;
 mod adaptive;
 mod exit_policy;
+mod managed_observations;
+mod management_publications;
+pub mod node_management;
 mod flow_diagnostics;
+mod managed_policy;
+pub use managed_policy::{
+    managed_android_capture, managed_android_capture_plan, reset_managed_android_capture,
+};
 use flow_diagnostics::{FlowObservations, FlowTrace, SelectedPath};
 use nexus_wire::flow::{FlowOutcome, FlowProtocol};
 mod proxy_udp;
@@ -88,6 +95,7 @@ enum Dispatch {
     Pipe { addr: std::net::SocketAddr, name: String },
     Datagram { addr: std::net::SocketAddr, name: String },
     ServiceHealth { peer: NodeId, name: String },
+    Managed { peer: NodeId, request: nexus_wire::management::ManagedRequest },
     Exit { target: Target },
     ExitDatagram { target: Target },
     DriveGet { hashes: Vec<[u8; 32]> },
@@ -352,10 +360,10 @@ pub enum TunRouting {
 }
 
 impl TunRouting {
-    fn attribution(&self) -> (Option<String>, bool) {
+    fn application_id(&self) -> Option<String> {
         match self {
-            Self::FakeIp => (None, false),
-            Self::Application { outbound, app_id } => (app_id.clone(), outbound.is_some()),
+            Self::FakeIp => None,
+            Self::Application { app_id, .. } => app_id.clone(),
         }
     }
 }
@@ -430,6 +438,7 @@ const AUDIT_LOG_MAX: u64 = 8 << 20;
 fn required_action(body: &Request, node: &str) -> Result<Option<Action>, WireError> {
     let (capability, session) = match body {
         Request::NodeInfo => ("node.info", None),
+        Request::Managed(_) => return Err(err(ErrorCode::Denied, "设备管理只允许设备身份和本机专门授权")),
         Request::RosterSync => ("roster.sync", None),
         Request::Exec(_) | Request::ExecWithReason { .. } => ("term.exec", None),
         // 带理由的请求按里面的请求判定（M12.4）；嵌套的不接受。
@@ -650,6 +659,7 @@ struct PendingJoin {
 }
 
 type Task<'a> = Pin<Box<dyn Future<Output = ()> + 'a>>;
+type OpenedProxy<'a, T, S> = managed_policy::OpenedPolicyStream<'a, Upstream<<S as System>::Tcp, <<T as Transport>::Conn as Connection>::Stream>>;
 
 pub struct Node<T, S: System> {
     transport: T,
@@ -681,6 +691,12 @@ pub struct Node<T, S: System> {
     flows: RefCell<FlowRing>,
     flow_observations: RefCell<FlowObservations>,
     policy_revision: Cell<u64>,
+    management_access: RefCell<node_management::ManagementAccess>,
+    management_publications: RefCell<management_publications::ManagementPublications>,
+    managed_observations: managed_observations::ManagedObservations,
+    managed_platform: RefCell<Option<node_management::ManagedPlatform>>,
+    managed_policy: RefCell<managed_policy::ManagedPolicyState>,
+    managed_policy_flows: RefCell<BTreeMap<u64, managed_policy::ActiveFlow>>,
     proxy_tx: mpsc::UnboundedSender<ProxyStream>,
     proxy_rx: RefCell<Option<mpsc::UnboundedReceiver<ProxyStream>>>,
     /// 完整节点：虚拟网卡的名字和本机临时地址。
@@ -734,8 +750,10 @@ impl<T: Transport, S: System> Node<T, S> {
         let (spawn_tx, spawn_rx) = mpsc::unbounded_channel();
         let services = load::<_, Vec<PublishedService>>(&system, KEY_SERVICES)?.unwrap_or_default();
         let service_health = service_health::HealthState::load(&system)?;
-        let routes = load::<_, RouteTable>(&system, KEY_ROUTES)?.unwrap_or_default();
-        let dns_rules = load::<_, DnsRuleTable>(&system, KEY_DNS_RULES)?.unwrap_or_default();
+        let managed_policy = managed_policy::ManagedPolicyState::load(&system)?;
+        let routes = managed_policy.routes();
+        let dns_rules = managed_policy.dns_rules();
+        let policy_revision = managed_policy.revision;
         let http_rules = load::<_, HttpRuleTable>(&system, KEY_HTTP_RULES)?.unwrap_or_default();
         let exit_enabled = load::<_, bool>(&system, KEY_EXIT)?.unwrap_or(false);
         let (proxy_tx, proxy_rx) = mpsc::unbounded_channel();
@@ -745,8 +763,11 @@ impl<T: Transport, S: System> Node<T, S> {
         let vault = RefCell::new(vault::VaultStore::load(&system)?);
         let metered = RefCell::new(load(&system, KEY_METERED)?.unwrap_or_default());
         let approvals = RefCell::new(approval::ApprovalState::load(&system)?);
-        let exit_policy = RefCell::new(exit_policy::ExitPolicyState::load(&system)?);
+        let exit_policy = RefCell::new(exit_policy::ExitPolicyState::from_config(managed_policy.exit_config()));
         let enrollment = RefCell::new(enrollment::EnrollmentState::load(&system)?);
+        let management_access = RefCell::new(node_management::ManagementAccess::load(&system)?);
+        let managed_observations = managed_observations::ManagedObservations::new(&system);
+        let management_publications = RefCell::new(management_publications::ManagementPublications::load(&system)?);
         let mut flow_salt = [0; 32];
         system.random(&mut flow_salt);
         Ok(Self {
@@ -762,7 +783,13 @@ impl<T: Transport, S: System> Node<T, S> {
             http_rules: RefCell::new(http_rules),
             flows: RefCell::new(FlowRing::new(256)),
             flow_observations: RefCell::new(FlowObservations::new(flow_salt)),
-            policy_revision: Cell::new(0),
+            management_access,
+            management_publications,
+            managed_observations,
+            managed_platform: RefCell::new(None),
+            policy_revision: Cell::new(policy_revision),
+            managed_policy: RefCell::new(managed_policy),
+            managed_policy_flows: RefCell::default(),
             exit_enabled: Cell::new(exit_enabled),
             proxy_tx,
             proxy_rx: RefCell::new(Some(proxy_rx)),
@@ -923,6 +950,7 @@ impl<T: Transport, S: System> Node<T, S> {
         self.adopt_sessions().await;
         let mut tasks: FuturesUnordered<Task<'_>> = FuturesUnordered::new();
         tasks.push(Box::pin(self.follow_anchor()));
+        tasks.push(Box::pin(self.follow_managed_publications()));
         tasks.push(Box::pin(self.follow_enrollment()));
         tasks.push(Box::pin(self.retry_enrollment_deliveries()));
         // 启动时把名册和本机现在的地址推给其他设备：重启后地址变了，它们才连得回来（M7.2）。
@@ -975,7 +1003,8 @@ impl<T: Transport, S: System> Node<T, S> {
     async fn follow_interfaces(&self) {
         loop {
             let overrides = self.metered.borrow().clone();
-            self.transport.interfaces(&overrides);
+            let interfaces = self.transport.interfaces(&overrides);
+            self.observe_managed_interfaces(&interfaces);
             tokio::time::sleep(INTERFACES_EVERY).await;
         }
     }
@@ -1106,6 +1135,8 @@ impl<T: Transport, S: System> Node<T, S> {
             Dispatch::Pipe { addr, name } => return self.serve_pipe(stream, addr, &name).await,
             Dispatch::Datagram { addr, name } => return self.serve_datagram(stream, addr, &name).await,
             Dispatch::ServiceHealth { peer, name } => return self.serve_health(stream, peer, &name).await,
+            Dispatch::Managed { peer, request } => self.handle_managed_request(peer, request).await
+                .map(Response::Managed).unwrap_or_else(Response::Error),
             Dispatch::Exit { target } => return self.serve_exit(stream, target).await,
             Dispatch::ExitDatagram { target } => return self.serve_exit_datagram(stream, target).await,
             Dispatch::DriveGet { hashes } => return self.serve_drive_get(stream, hashes).await,
@@ -1173,6 +1204,12 @@ impl<T: Transport, S: System> Node<T, S> {
         };
         if let Err(e) = self.verify_cached_grant_if_present() {
             return Dispatch::Reply(Response::Error(e));
+        }
+        if let Request::Managed(request) = body {
+            if !matches!(header.principal, Principal::Device) {
+                return Dispatch::Reply(Response::Error(err(ErrorCode::Denied, "设备管理要求设备身份")));
+            }
+            return Dispatch::Managed { peer, request };
         }
         let me = roster.device(self.me()).map(|d| d.name.clone()).unwrap_or_default();
         // 审批接口（M12.1、M12.2）：只认本机、管理设备、打开了审批资格的设备和有审批授权的网页登录，agent 一律拒绝。
@@ -1673,6 +1710,16 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::EnrollmentRevoke { device, reason } => {
                 self.enrollment_revoke(&device, reason).await.map(CtlResponse::Membership)
             }
+            CtlRequest::ManagedNode { node, request } => self.ctl_managed_node(&node, request).await,
+            CtlRequest::ManagedGrantSet { node, scopes } => self.ctl_managed_grant_set(&node, scopes),
+            CtlRequest::ManagedGrantList => Ok(self.ctl_managed_grants()),
+            CtlRequest::ManagedPolicyPending => self.managed_policy_pending().map(CtlResponse::ManagedPolicyPending),
+            CtlRequest::ManagedPolicyConfirm { publisher, operation_id, approve } => self
+                .managed_policy_confirm(publisher, operation_id, approve)
+                .map(|operation| CtlResponse::Managed(nexus_wire::management::ManagedResponse::Operation(operation))),
+            CtlRequest::ManagedApply { node, preview, operation_id, candidate, queue } => {
+                self.ctl_managed_apply(&node, preview, operation_id, candidate, queue).await
+            }
             CtlRequest::DiscoveryStatus => Ok(self.discovery_status()),
             CtlRequest::DiscoveryMigrate { url, pinned_ca_sha256 } => {
                 self.discovery_migrate(&url, pinned_ca_sha256).await
@@ -1730,6 +1777,12 @@ impl<T: Transport, S: System> Node<T, S> {
                 | CtlRequest::EnrollmentApprove { .. }
                 | CtlRequest::EnrollmentReject { .. }
                 | CtlRequest::EnrollmentRevoke { .. }
+                | CtlRequest::ManagedNode { .. }
+                | CtlRequest::ManagedGrantSet { .. }
+                | CtlRequest::ManagedGrantList
+                | CtlRequest::ManagedApply { .. }
+                | CtlRequest::ManagedPolicyPending
+                | CtlRequest::ManagedPolicyConfirm { .. }
                 | CtlRequest::DiscoveryStatus
                 | CtlRequest::DiscoveryMigrate { .. }
         );
@@ -3121,9 +3174,7 @@ impl<T: Transport, S: System> Node<T, S> {
         let mut routes = self.routes.borrow().clone();
         routes.rules.extend(rules);
         let last = routes.rules.len() as u32;
-        save(&self.system, KEY_ROUTES, &routes).map_err(internal)?;
-        *self.routes.borrow_mut() = routes;
-        self.bump_flow_policy_revision();
+        self.replace_local_routes(routes, false)?;
         Ok(last)
     }
 
@@ -3133,26 +3184,18 @@ impl<T: Transport, S: System> Node<T, S> {
             return Err(err(ErrorCode::NotFound, format!("没有第 {index} 条规则")));
         }
         routes.rules.remove(index as usize - 1);
-        save(&self.system, KEY_ROUTES, &routes).map_err(internal)?;
-        *self.routes.borrow_mut() = routes;
-        self.bump_flow_policy_revision();
-        Ok(())
+        self.replace_local_routes(routes, false).map(drop)
     }
 
     fn route_import(&self, incoming: Vec<Rule>, replace: bool) -> Result<(u32, route::RuleAudit), WireError> {
         let mut routes = self.routes.borrow().clone();
-        // 先保存上一份已验证规则作为 LKG 快照，确保随时可回滚。
-        save(&self.system, KEY_ROUTES_LKG, &routes).map_err(internal)?;
         if replace {
             routes.rules = incoming;
         } else {
             routes.rules.extend(incoming);
         }
-        let audit = route::audit_rules(&routes.rules);
-        save(&self.system, KEY_ROUTES, &routes).map_err(internal)?;
         let len = routes.rules.len() as u32;
-        *self.routes.borrow_mut() = routes;
-        self.bump_flow_policy_revision();
+        let audit = self.replace_local_routes(routes, true)?;
         Ok((len, audit))
     }
 
@@ -3171,6 +3214,7 @@ impl<T: Transport, S: System> Node<T, S> {
             _ => return Err(err(ErrorCode::InvalidInput, "管理界面不支持此类转发动作")),
         }
         expected.push(rule.clone());
+        managed_policy::normalize_route_matchers(&mut expected)?;
         if route::audit_rules(&expected).issues.iter().any(|issue| issue.rule_index == expected.len()) {
             return Err(err(ErrorCode::InvalidInput, "新规则与现有规则冲突，请重新预览"));
         }
@@ -3178,26 +3222,20 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     fn route_rollback(&self) -> Result<(), WireError> {
-        let Some(lkg) = load::<_, RouteTable>(&self.system, KEY_ROUTES_LKG).map_err(internal)? else {
-            return Err(err(ErrorCode::NotFound, "没有可回滚的上一版规则快照"));
-        };
-        save(&self.system, KEY_ROUTES, &lkg).map_err(internal)?;
-        *self.routes.borrow_mut() = lkg;
-        self.bump_flow_policy_revision();
-        Ok(())
+        self.rollback_local_routes()
     }
 
     fn dns_rule_add(&self, rule: DnsRule) -> Result<(), WireError> {
         if rule.id.trim().is_empty() {
             return Err(err(ErrorCode::InvalidInput, "DNS 规则 ID 不能为空"));
         }
-        let mut table = self.dns_rules.borrow_mut();
+        let mut table = self.dns_rules.borrow().clone();
         if let Some(pos) = table.rules.iter().position(|r| r.id == rule.id) {
             table.rules[pos] = rule;
         } else {
             table.rules.push(rule);
         }
-        save(&self.system, KEY_DNS_RULES, &*table).map_err(internal)
+        self.replace_local_dns(table)
     }
 
     fn http_rule_add(&self, rule: HttpRule) -> Result<(), WireError> {
@@ -3224,13 +3262,13 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     fn dns_rule_rm(&self, id: &str) -> Result<(), WireError> {
-        let mut table = self.dns_rules.borrow_mut();
+        let mut table = self.dns_rules.borrow().clone();
         let before = table.rules.len();
         table.rules.retain(|r| r.id != id);
         if table.rules.len() == before {
             return Err(err(ErrorCode::NotFound, format!("没有找到 DNS 规则：{id}")));
         }
-        save(&self.system, KEY_DNS_RULES, &*table).map_err(internal)
+        self.replace_local_dns(table)
     }
 
     fn record_flow(
@@ -3350,29 +3388,6 @@ impl<T: Transport, S: System> Node<T, S> {
         })
     }
 
-    fn tun_decision(&self, target: &Target, routing: TunRouting) -> Decision {
-        let decision = route::decide(target, &self.routes.borrow().rules);
-        match (&decision, routing) {
-            (
-                Decision::Rule {
-                    outbound: Outbound::Reject,
-                    ..
-                }
-                | Decision::Service { .. }
-                | Decision::BadInternalName,
-                _,
-            ) => decision,
-            (
-                _,
-                TunRouting::Application {
-                    outbound: Some(outbound),
-                    ..
-                },
-            ) => Decision::Default(outbound),
-            _ => decision,
-        }
-    }
-
     /// Catch a literal IP or recover the original name from its temporary address.
     async fn serve_tun(
         &self,
@@ -3385,12 +3400,11 @@ impl<T: Transport, S: System> Node<T, S> {
             let _ = client.shutdown().await;
             return;
         };
-        let (app_id, app_override) = routing.attribution();
-        let decision = self.tun_decision(&target, routing);
-        let trace = self.flow_trace("tun", FlowProtocol::Tcp, &target, app_id, &decision, app_override);
-        match self.open_recorded_outbound(&target, decision, trace).await {
-            Ok((up, flow_id)) => {
-                let _ = self.record_splice(up, client, Vec::new(), flow_id).await;
+        let (decision, app_override) = self.managed_route_decision(&target, &routing);
+        let trace = self.flow_trace("tun", FlowProtocol::Tcp, &target, routing.application_id(), &decision, app_override);
+        match self.open_recorded_outbound(&target, decision, routing, trace).await {
+            Ok(opened) => {
+                let _ = self.record_splice(opened, client, Vec::new()).await;
             }
             Err(e) => {
                 eprintln!("nexus daemon: TCP {target}：{e}");
@@ -3461,9 +3475,9 @@ impl<T: Transport, S: System> Node<T, S> {
                 client.write_all(&socks5::reply(reply)).await?;
                 client.shutdown().await
             }
-            Ok((up, flow_id)) => {
+            Ok(opened) => {
                 client.write_all(&socks5::reply(socks5::Reply::Succeeded)).await?;
-                self.record_splice(up, client, buf, flow_id).await
+                self.record_splice(opened, client, buf).await
             }
         }
     }
@@ -3515,48 +3529,59 @@ impl<T: Transport, S: System> Node<T, S> {
                 client.write_all(&http::response(status, reason, &why)).await?;
                 client.shutdown().await
             }
-            Ok((up, flow_id)) => {
+            Ok(opened) => {
                 if connect {
                     client.write_all(http::CONNECT_OK).await?;
                 }
-                self.record_splice(up, client, first, flow_id).await
+                self.record_splice(opened, client, first).await
             }
         }
     }
 
     async fn record_splice(
         &self,
-        upstream: Upstream<S::Tcp, <T::Conn as Connection>::Stream>,
+        mut opened: OpenedProxy<'_, T, S>,
         client: ProxyStream,
         first: Vec<u8>,
-        flow_id: u64,
     ) -> io::Result<()> {
-        let result = upstream.splice(client, first).await;
+        let result = tokio::select! {
+            biased;
+            _ = &mut opened.policy.revoked => {
+                self.update_flow(opened.id, FlowOutcome::Blocked, Some("policy_changed"));
+                return Ok(());
+            }
+            result = opened.upstream.splice(client, first) => result,
+        };
         if result.is_err() {
-            self.update_flow(flow_id, FlowOutcome::Failed, Some("transfer_failed"));
+            self.update_flow(opened.id, FlowOutcome::Failed, Some("transfer_failed"));
         }
         result
     }
 
     /// 按路由接到出口。
-    async fn open_outbound(
-        &self,
-        target: &Target,
-        ingress: &str,
-    ) -> Result<(Upstream<S::Tcp, <T::Conn as Connection>::Stream>, u64), ProxyFail> {
+    async fn open_outbound(&self, target: &Target, ingress: &str) -> Result<OpenedProxy<'_, T, S>, ProxyFail> {
         let decision = route::decide(target, &self.routes.borrow().rules);
         let trace = self.flow_trace(ingress, FlowProtocol::Tcp, target, None, &decision, false);
-        self.open_recorded_outbound(target, decision, trace).await
+        self.open_recorded_outbound(target, decision, TunRouting::FakeIp, trace).await
     }
 
     async fn open_recorded_outbound(
         &self,
         target: &Target,
         decision: Decision,
+        routing: TunRouting,
         mut trace: FlowTrace,
-    ) -> Result<(Upstream<S::Tcp, <T::Conn as Connection>::Stream>, u64), ProxyFail> {
+    ) -> Result<OpenedProxy<'_, T, S>, ProxyFail> {
         match self.open_outbound_decision(target, decision, &mut trace).await {
-            Ok(upstream) => Ok((upstream, self.finish_flow(trace, Some(FlowOutcome::Established)))),
+            Ok(upstream) => {
+                let actual_exit = trace.policy_exit_identity();
+                let id = self.finish_flow(trace, Some(FlowOutcome::Established));
+                let Some(policy) = self.guard_policy_flow(id, target, routing, actual_exit) else {
+                    self.update_flow(id, FlowOutcome::Blocked, Some("policy_changed"));
+                    return Err(ProxyFail::Rejected);
+                };
+                Ok(managed_policy::OpenedPolicyStream { upstream, id, policy })
+            }
             Err(error) => {
                 trace.failure(&error);
                 self.finish_flow(trace, None);
@@ -4230,6 +4255,7 @@ mod tests {
     use nexus_sys::{ExitStatus, Size};
     use tokio::io::DuplexStream;
     use tokio::sync::Notify;
+    mod managed_capture;
     mod proxy_udp;
 
     #[derive(Default)]
@@ -4240,10 +4266,11 @@ mod tests {
         udp_targets: RefCell<BTreeMap<std::net::SocketAddr, nexus_sys::UdpConn>>,
         tcp_targets: RefCell<BTreeMap<std::net::SocketAddr, DuplexStream>>,
         dns: RefCell<BTreeMap<String, Vec<std::net::IpAddr>>>,
-        saved_routes: RefCell<Option<Vec<u8>>>,
+        store: RefCell<BTreeMap<String, Vec<u8>>>,
         fail_route_write: Cell<bool>,
     }
 
+    #[derive(Clone)]
     struct TestSystem(Rc<TestState>);
     struct TestProc {
         state: Rc<TestState>,
@@ -4330,11 +4357,7 @@ mod tests {
             bytes.fill(0x42);
         }
         fn store_get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
-            Ok(if key == KEY_ROUTES {
-                self.0.saved_routes.borrow().clone()
-            } else {
-                None
-            })
+            Ok(self.0.store.borrow().get(key).cloned())
         }
         fn cas_get(&self, _: &[u8; 32]) -> io::Result<Option<Vec<u8>>> {
             Ok(None)
@@ -4346,14 +4369,10 @@ mod tests {
             Ok(false)
         }
         fn store_put(&self, key: &str, value: &[u8]) -> io::Result<()> {
-            if key == exit_policy::KEY_EXIT_POLICY || key == share::KEY_SHARES {
-                return Ok(());
-            }
-            assert_eq!(key, KEY_ROUTES);
-            if self.0.fail_route_write.get() {
+            if key == managed_policy::KEY_MANAGED_POLICY && self.0.fail_route_write.get() {
                 return Err(io::Error::other("写入失败"));
             }
-            *self.0.saved_routes.borrow_mut() = Some(value.to_vec());
+            self.0.store.borrow_mut().insert(key.to_owned(), value.to_vec());
             Ok(())
         }
         fn append_log(&self, _: &str, _: &[u8], _: u64) -> io::Result<()> {
@@ -4444,8 +4463,10 @@ mod tests {
         assert!(node.route_add_many(vec![valid.clone()]).is_err());
         assert_eq!(*node.routes.borrow(), original);
         assert_eq!(
-            load::<_, RouteTable>(&node.system, KEY_ROUTES).unwrap(),
-            Some(original)
+            managed_policy::ManagedPolicyState::load(&node.system)
+                .unwrap()
+                .routes(),
+            original
         );
 
         node.system.0.fail_route_write.set(false);

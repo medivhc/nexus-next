@@ -7,13 +7,15 @@
 //! 这里有 unsafe：JNI 导出函数要求不改名（`no_mangle`），网卡来自一个原始文件描述符。
 
 mod management;
+mod managed_platform;
 
 use jni::objects::{JBooleanArray, JClass, JObject, JObjectArray, JString, JValue};
-use jni::sys::{jboolean, jint, jlong, jstring};
+use jni::sys::{jboolean, jint, jlong, jobjectArray, jstring};
 use jni::JNIEnv;
 use nexus_cli::daemon;
 use nexus_cli::tun::{AppRouter, TrafficObserver, TunRouting};
 use nexus_net_core::{route::Outbound, Target};
+use nexus_runtime::node_management::ManagedPlatform;
 use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -28,6 +30,13 @@ struct DaemonStop {
 
 static STOP: Mutex<Option<DaemonStop>> = Mutex::new(None);
 
+struct StartAdapters {
+    router: Option<AppRouter>,
+    traffic: Option<TrafficObserver>,
+    platform: ManagedPlatform,
+    activation: Option<(i64, Arc<managed_platform::AndroidService>)>,
+}
+
 /// 启动常驻程序。返回 0 表示已经启动；之后的错误写到数据目录里的 daemon.log。
 /// `rendezvous` 和 `nexus daemon --rendezvous` 一样：空串或 `default` 跟随 `discovery`，`disabled` 不用，其余是地址
 /// （自建网络里用锚点的 `https://<锚点>/pkarr`）。
@@ -38,7 +47,7 @@ fn start(
     relay: String,
     discovery: bool,
     rendezvous: String,
-    (app_router, on_traffic): (Option<AppRouter>, Option<TrafficObserver>),
+    adapters: StartAdapters,
 ) -> Result<(), String> {
     let mut stop = STOP.lock().map_err(|_| "状态损坏".to_string())?;
     if stop.is_some() {
@@ -52,6 +61,7 @@ fn start(
     if let Err(e) = std::thread::Builder::new()
         .name("nexus".into())
         .spawn(move || {
+            let StartAdapters { router, traffic, platform, activation } = adapters;
             let log = data_dir.join("daemon.log");
             // ipstack closes active TCP flows with block_in_place.
             let result = tokio::runtime::Builder::new_multi_thread()
@@ -71,6 +81,8 @@ fn start(
                         }
                         config.scheduling = true;
                         let opts = daemon::Options {
+                            #[cfg(target_os = "linux")]
+                            managed_services: Vec::new(),
                             data_dir: data_dir.clone(),
                             agent_socket: data_dir.join("agent.sock"),
                             name: Some(name),
@@ -80,25 +92,28 @@ fn start(
                                 device,
                                 label: "android-vpn".into(),
                                 pool,
-                                app_router,
-                                on_traffic,
+                                app_router: router,
+                                on_traffic: traffic,
                             }),
                             exit_to_own_addresses: false,
                         };
-                        daemon::run(opts, async {
+                        daemon::run_with_managed_platform(opts, async {
                             let _ = rx.await;
-                        })
+                        }, platform)
                         .await
                         .map_err(|e| e.to_string())
                     })
                 });
-            let line = match result {
+            let line = match &result {
                 Ok(()) => "nexus: 已停止\n".to_string(),
                 Err(e) => format!("nexus: {e}\n"),
             };
             let _ = std::fs::OpenOptions::new().create(true).append(true).open(&log).and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
             if let Ok(mut s) = STOP.lock() {
                 *s = None;
+            }
+            if let (Err(error), Some((generation, service))) = (result, activation) {
+                service.capture_start_failed(generation, &error);
             }
         })
     {
@@ -261,6 +276,7 @@ pub extern "system" fn Java_link_bewith_nexus_NexusVpnService_nativeStart(
     rendezvous: JString,
     full_capture: jboolean,
     adaptive_cellular: jboolean,
+    activation_generation: jlong,
 ) -> jint {
     #[cfg(target_os = "android")]
     {
@@ -291,7 +307,13 @@ pub extern "system" fn Java_link_bewith_nexus_NexusVpnService_nativeStart(
         let traffic = (adaptive_cellular != 0)
             .then(|| traffic_observer(&mut env, &_this))
             .transpose()?;
-        Ok((router, traffic))
+        let (platform, service) = managed_platform::platform(&mut env, &_this)?;
+        Ok(StartAdapters {
+            router,
+            traffic,
+            platform,
+            activation: (activation_generation > 0).then_some((activation_generation, service)),
+        })
     })();
     let observers = match observers {
         Ok(observers) => observers,
@@ -329,6 +351,87 @@ pub extern "system" fn Java_link_bewith_nexus_NexusVpnService_nativeStopping(
 ) -> jboolean {
     STOP.lock()
         .is_ok_and(|s| s.as_ref().is_some_and(|daemon| daemon.signal.is_none())) as jboolean
+}
+
+/// Clear the stored capture override after an explicit local rebuild request.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_link_bewith_nexus_NexusVpnService_nativeResetManagedCapture(
+    mut env: JNIEnv,
+    _class: JClass,
+    data_dir: JString,
+) {
+    let data_dir = string(&mut env, &data_dir);
+    let reset = (|| -> std::io::Result<()> {
+        let stop = STOP.lock().map_err(|_| std::io::Error::other("状态损坏"))?;
+        if stop.is_some() {
+            return Err(std::io::Error::other("VPN 仍在运行"));
+        }
+        let system = nexus_sys_real::RealSystem::new(std::path::Path::new(&data_dir))?;
+        nexus_runtime::reset_managed_android_capture(&system)
+    })();
+    if let Err(e) = reset {
+        let _ = env.throw_new("java/lang/IllegalStateException", format!("无法切换回本机 VPN 接管设置：{e}"));
+    }
+}
+
+/// Read the persisted capture plan before the Android VPN forwards traffic.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_link_bewith_nexus_NexusVpnService_nativeManagedCapturePlan(
+    mut env: JNIEnv,
+    _class: JClass,
+    data_dir: JString,
+    allow_activation: jboolean,
+) -> jstring {
+    let data_dir = string(&mut env, &data_dir);
+    let plan = nexus_sys_real::RealSystem::new(std::path::Path::new(&data_dir))
+        .and_then(|system| nexus_runtime::managed_android_capture_plan(&system, allow_activation != 0))
+        .and_then(|plan| serde_json::to_string(&plan).map_err(std::io::Error::other));
+    match plan {
+        Ok(plan) => match env.new_string(plan) {
+            Ok(plan) => plan.into_raw(),
+            Err(_) => std::ptr::null_mut(),
+        },
+        Err(e) => {
+            let _ = env.throw_new("java/lang/IllegalStateException", format!("无法读取 VPN 接管计划：{e}"));
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Read the currently committed managed policy before establishing a new Android TUN.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_link_bewith_nexus_NexusVpnService_nativeManagedCapturePackages(
+    mut env: JNIEnv,
+    _class: JClass,
+    data_dir: JString,
+) -> jobjectArray {
+    let data_dir = string(&mut env, &data_dir);
+    let packages = nexus_sys_real::RealSystem::new(std::path::Path::new(&data_dir))
+        .and_then(|system| nexus_runtime::managed_android_capture(&system));
+    let packages = match packages {
+        Ok(packages) => packages,
+        Err(e) => {
+            let _ = env.throw_new("java/lang/IllegalStateException", format!("无法读取受管应用：{e}"));
+            return std::ptr::null_mut();
+        }
+    };
+    let result = (|| -> jni::errors::Result<JObjectArray> {
+        let apps = env.new_object_array(packages.len() as i32, "java/lang/String", JObject::null())?;
+        for (index, name) in packages.into_iter().enumerate() {
+            let name = env.auto_local(env.new_string(name)?);
+            env.set_object_array_element(&apps, index as i32, &name)?;
+        }
+        Ok(apps)
+    })();
+    match result {
+        Ok(apps) => apps.into_raw(),
+        Err(e) => {
+            if !env.exception_check().unwrap_or(true) {
+                let _ = env.throw_new("java/lang/IllegalStateException", e.to_string());
+            }
+            std::ptr::null_mut()
+        }
+    }
 }
 
 /// 系统的网络变化时（M11.4）：应用把当前每个网络的接口名和是否计费交过来，下一次查看接口（5 秒内）时生效。

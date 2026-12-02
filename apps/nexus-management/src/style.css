@@ -95,3 +95,11 @@ h3 { font-size: 15px; margin: 0 0 10px; }
   .flow-layout ul { max-height: 36vh; }
   .facts, .service-diagnostics dl { grid-template-columns: minmax(0, 1fr) minmax(0, 1.65fr); }
 }
+
+.managed-heading { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+.managed-observation { margin-top: 14px; }
+.managed-samples { list-style: none; margin: 12px 0 0; padding: 0; }
+.managed-samples li { padding: 8px 0; overflow-wrap: anywhere; border-top: 1px solid var(--line); }
+.managed-samples span { display: block; font-size: 13px; }
+.managed-policy-editor textarea { width: 100%; padding: 10px; border: 1px solid var(--line); border-radius: 6px; font: 13px ui-monospace, monospace; resize: vertical; }
+.managed-policy-editor, .managed-preview, .managed-operation { margin-top: 16px; }

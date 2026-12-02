@@ -329,7 +329,7 @@ fn application_capture_selects_literal_ip_and_preserves_private_routes() {
         let target = node.tun_target(address, &forced()).unwrap();
         assert_eq!(target.to_string(), literal);
         assert_eq!(
-            node.tun_decision(&target, forced()),
+            node.managed_route_decision(&target, &forced()).0,
             Decision::Default(Outbound::Exit("vps".into()))
         );
     }
@@ -338,12 +338,12 @@ fn application_capture_selects_literal_ip_and_preserves_private_routes() {
         .is_none());
     let private = node.tun_target(private, &forced()).unwrap();
     assert!(matches!(
-        node.tun_decision(&private, forced()),
+        node.managed_route_decision(&private, &forced()).0,
         Decision::Service { .. }
     ));
     let blocked = node.tun_target(blocked, &forced()).unwrap();
     assert!(matches!(
-        node.tun_decision(&blocked, forced()),
+        node.managed_route_decision(&blocked, &forced()).0,
         Decision::Rule {
             outbound: Outbound::Reject,
             ..

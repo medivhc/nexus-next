@@ -44,6 +44,7 @@ fi
 step "设备审批入网与发现服务" cargo test --locked --quiet -p nexus-cli -p nexus-testkit --test enrollment --test enrollment_runtime
 step "L3 本机中继"             cargo test --quiet -p nexus-fabric-iroh --test relay
 step "Product V1 服务、流量与本机管理" cargo test --locked --quiet -p nexus-cli --test service_health --test flow_diagnostics --test management
+step "远程节点管理与策略发布"   cargo test --locked --quiet -p nexus-cli --test remote_node_management
 step "L3 真实场景"             cargo test --quiet --test scenarios --test terminal --test agent --test ssh --test web --test anchor --test services --test proxy --test exit $FULLNODE --test drive --test drive_sync --test drive_mount --test drive_prefetch --test join_short --test recover --test root_rotate --test mcp --test versions --test session_restart --test upgrade --test open --test web_drive --test vault --test share --test web_service --test web_hardware --test network_runtime --test n3_dns_diag --test n6_http_rewrite --test approval --test web_approval --test web_desktop --test exit_policy --test adaptive_path -- real
 step "L3 用户手册"             python3 tools/manual_check.py
 step "L3 新旧混跑（自检）"     python3 tools/compat_check.py --old-bin target/debug/nexus

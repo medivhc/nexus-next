@@ -1,8 +1,8 @@
 //! 出口的地域与固定约束（R107，N3.1）：本机记录出口资料和出口策略，命中策略的连接
 //! 先用 `select_exit` 决定实际出口身份，再经它出去；没有满足约束的出口就阻断，绝不换地域或直连。
 
-use crate::{err, internal, load, save, FlowTrace, Node, ProxyFail, SelectedPath};
-use nexus_core_proto::Timestamp;
+use crate::{err, load, FlowTrace, Node, ProxyFail, SelectedPath};
+use nexus_core_proto::{NodeId, Timestamp};
 use nexus_fabric::Transport;
 use nexus_net_core::policy::{select_exit, ExitCandidate, FailureAction, PolicyConstraint, PolicyDecision};
 use nexus_net_core::route::Outbound;
@@ -20,13 +20,13 @@ const SOURCE_MANUAL: &str = "manual";
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct ExitPolicyConfig {
     /// 设备名 → 资料。
-    tags: BTreeMap<String, Tag>,
+    pub(crate) tags: BTreeMap<String, Tag>,
     /// 策略名 → 约束。
-    policies: BTreeMap<String, PolicyConstraint>,
+    pub(crate) policies: BTreeMap<String, PolicyConstraint>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct Tag {
+pub(crate) struct Tag {
     region: Option<String>,
     stable: bool,
     source: String,
@@ -35,14 +35,18 @@ struct Tag {
 
 #[derive(Default)]
 pub(crate) struct ExitPolicyState {
-    config: ExitPolicyConfig,
+    pub(crate) config: ExitPolicyConfig,
     /// 设备名 → 最近一次连接失败的时间（只在内存里）。
     failed_at: HashMap<String, Timestamp>,
 }
 
 impl ExitPolicyState {
     pub(crate) fn load<S: System>(sys: &S) -> std::io::Result<Self> {
-        Ok(Self { config: load(sys, KEY_EXIT_POLICY)?.unwrap_or_default(), failed_at: HashMap::new() })
+        Ok(Self::from_config(load(sys, KEY_EXIT_POLICY)?.unwrap_or_default()))
+    }
+
+    pub(crate) fn from_config(config: ExitPolicyConfig) -> Self {
+        Self { config, failed_at: HashMap::new() }
     }
 
     pub(crate) fn has_policy(&self, name: &str) -> bool {
@@ -70,13 +74,6 @@ fn policy_name(name: &str) -> Result<(), WireError> {
 }
 
 impl<T: Transport, S: System> Node<T, S> {
-    fn replace_exit_policy(&self, config: ExitPolicyConfig) -> Result<(), WireError> {
-        save(&self.system, KEY_EXIT_POLICY, &config).map_err(internal)?;
-        self.exit_policy.borrow_mut().config = config;
-        self.bump_flow_policy_revision();
-        Ok(())
-    }
-
     pub(crate) fn ctl_exit_tag(&self, device: String, region: Option<String>, stable: bool, clear: bool) -> Result<CtlResponse, WireError> {
         let name = self.resolve(&device)?.name;
         let mut config = self.exit_policy.borrow().config.clone();
@@ -87,7 +84,7 @@ impl<T: Transport, S: System> Node<T, S> {
             let tag = Tag { region, stable, source: SOURCE_MANUAL.into(), recorded_at: self.system.now() };
             config.tags.insert(name, tag);
         }
-        self.replace_exit_policy(config)?;
+        self.replace_local_exit_config(config)?;
         Ok(self.ctl_exit_tags())
     }
 
@@ -109,8 +106,8 @@ impl<T: Transport, S: System> Node<T, S> {
         CtlResponse::ExitTags(tags)
     }
 
-    pub(crate) fn ctl_exit_policy_set(&self, name: String, mut constraint: PolicyConstraint) -> Result<CtlResponse, WireError> {
-        policy_name(&name)?;
+    pub(crate) fn normalize_exit_constraint(&self, name: &str, constraint: &mut PolicyConstraint, use_id: bool) -> Result<(), WireError> {
+        policy_name(name)?;
         if !constraint.has_hard_constraint() {
             return Err(err(ErrorCode::InvalidInput, "出口策略至少要有一项约束：--region、--fixed 或 --stable"));
         }
@@ -120,11 +117,16 @@ impl<T: Transport, S: System> Node<T, S> {
             if device.node_id == self.me() {
                 return Err(err(ErrorCode::InvalidInput, format!("{fixed} 就是本机：本机出去用 --direct")));
             }
-            constraint.fixed_exit = Some(device.name);
+            constraint.fixed_exit = Some(if use_id { device.node_id.to_string() } else { device.name });
         }
+        Ok(())
+    }
+
+    pub(crate) fn ctl_exit_policy_set(&self, name: String, mut constraint: PolicyConstraint) -> Result<CtlResponse, WireError> {
+        self.normalize_exit_constraint(&name, &mut constraint, false)?;
         let mut config = self.exit_policy.borrow().config.clone();
         config.policies.insert(name, constraint);
-        self.replace_exit_policy(config)?;
+        self.replace_local_exit_config(config)?;
         Ok(self.ctl_exit_policy_list())
     }
 
@@ -136,9 +138,12 @@ impl<T: Transport, S: System> Node<T, S> {
         if let Some(i) = used {
             return Err(err(ErrorCode::InvalidInput, format!("第 {} 条路由规则还在用出口策略 {name}，先删掉那条规则", i + 1)));
         }
+        if self.managed_policy_uses_exit(name) {
+            return Err(err(ErrorCode::InvalidInput, "应用规则仍在使用该出口策略"));
+        }
         let mut config = self.exit_policy.borrow().config.clone();
         config.policies.remove(name);
-        self.replace_exit_policy(config)?;
+        self.replace_local_exit_config(config)?;
         Ok(self.ctl_exit_policy_list())
     }
 
@@ -164,7 +169,10 @@ impl<T: Transport, S: System> Node<T, S> {
         let roster = self.roster().ok_or_else(|| err(ErrorCode::InvalidState, "本机还没有加入任何网络"))?;
         let now = self.system.now();
         let st = self.exit_policy.borrow();
-        let constraint = st.config.policies.get(name).ok_or_else(|| err(ErrorCode::NotFound, format!("没有出口策略 {name}")))?;
+        let mut constraint = st.config.policies.get(name).cloned().ok_or_else(|| err(ErrorCode::NotFound, format!("没有出口策略 {name}")))?;
+        if let Some(fixed) = &constraint.fixed_exit {
+            constraint.fixed_exit = Some(self.resolve(fixed)?.name);
+        }
         let candidates: Vec<ExitCandidate> = roster
             .devices
             .iter()
@@ -182,7 +190,22 @@ impl<T: Transport, S: System> Node<T, S> {
                 }
             })
             .collect();
-        Ok(select_exit(constraint, &candidates, FailureAction::Block))
+        Ok(select_exit(&constraint, &candidates, FailureAction::Block))
+    }
+
+    pub(crate) fn exit_policy_allows_exit(&self, name: &str, actual: NodeId) -> bool {
+        let Some(roster) = self.roster() else { return false };
+        let Some(device) = roster.device(actual) else { return false };
+        let state = self.exit_policy.borrow();
+        let Some(constraint) = state.config.policies.get(name) else { return false };
+        let matches_fixed = constraint.fixed_exit.as_ref().is_none_or(|fixed| {
+            self.resolve(fixed).is_ok_and(|fixed_device| fixed_device.node_id == actual)
+        });
+        let tag = state.config.tags.get(&device.name);
+        let matches_region = constraint.region.as_ref().is_none_or(|region| {
+            tag.and_then(|tag| tag.region.as_ref()) == Some(region)
+        });
+        matches_fixed && matches_region && (!constraint.require_stable_egress || tag.is_some_and(|tag| tag.stable))
     }
 
     pub(crate) fn mark_exit_failed(&self, device: &str) {

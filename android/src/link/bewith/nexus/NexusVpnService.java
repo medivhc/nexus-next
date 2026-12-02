@@ -6,6 +6,7 @@ import android.app.NotificationManager;
 import android.content.Intent;
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.net.ConnectivityManager;
@@ -19,6 +20,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
+import android.os.UserHandle;
 import android.util.Log;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -28,11 +30,15 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Collections;
 import java.util.Map;
 import java.util.Set;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
 
 /**
  * Nexus 的入口：单 VpnService 接管完整节点的网段和名字服务，支持按应用绕过与 N2 省电策略。
@@ -70,10 +76,13 @@ public class NexusVpnService extends VpnService {
     }
 
     private native int nativeStart(String dataDir, String name, int tunFd, String relay, boolean discovery, String rendezvous,
-                                   boolean fullCapture, boolean adaptiveCellular);
+                                   boolean fullCapture, boolean adaptiveCellular, long activationGeneration);
     private static native void nativeStop();
     private static native boolean nativeStopping();
     private static native void nativeSetNetworks(String[] names, boolean[] metered);
+    private static native String[] nativeManagedCapturePackages(String dataDir);
+    private static native String nativeManagedCapturePlan(String dataDir, boolean allowActivation);
+    private static native void nativeResetManagedCapture(String dataDir);
 
     private ParcelFileDescriptor tun;
     /** 审批通知（M12.3）：VPN 运行时轮询。 */
@@ -82,6 +91,9 @@ public class NexusVpnService extends VpnService {
     private Runnable pendingStart;
     private volatile Map<String, String> appRoutes = Collections.emptyMap();
     private volatile Map<Integer, String> configuredUids = Collections.emptyMap();
+    private volatile CaptureState capture;
+    private EstablishedCapture stagedCapture;
+    private long captureGeneration;
     private ConnectivityManager cm;
     private String lastName;
     private String lastRelay = "default";
@@ -90,12 +102,36 @@ public class NexusVpnService extends VpnService {
     /** 系统的每个网络（不含 VPN）：接口名、是否计费。 */
     private final Map<Network, String> ifaces = new HashMap<>();
     private final Map<Network, Boolean> meteredNets = new HashMap<>();
-    private final Set<Network> wifi = new HashSet<>();
-    private ConnectivityManager.NetworkCallback watch;
+    private final Map<Network, String> networkTypes = new HashMap<>();
+    private final Map<Network, Boolean> validatedNets = new HashMap<>();
+    private Long networksObservedAt;
+    private volatile ConnectivityManager.NetworkCallback watch;
     private ConnectivityManager.NetworkCallback keepCellular;
 
+    private static final class CaptureState {
+        final boolean full;
+        final Set<String> bypass;
+        final boolean activating;
+
+        CaptureState(boolean full, Set<String> bypass, boolean activating) {
+            this.full = full;
+            this.bypass = Collections.unmodifiableSet(bypass);
+            this.activating = activating;
+        }
+    }
+
+    private static final class EstablishedCapture {
+        final ParcelFileDescriptor fd;
+        final CaptureState state;
+
+        EstablishedCapture(ParcelFileDescriptor fd, CaptureState state) {
+            this.fd = fd;
+            this.state = state;
+        }
+    }
+
     @Override
-    public int onStartCommand(Intent intent, int flags, int startId) {
+    public synchronized int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
         if (ACTION_STOP.equals(action)) {
             shutdown();
@@ -113,13 +149,28 @@ public class NexusVpnService extends VpnService {
             if (!sRunning) {
                 return START_NOT_STICKY;
             }
-            shutdown();
-            try {
-                Thread.sleep(300);
-            } catch (InterruptedException ignored) {
-                Thread.currentThread().interrupt();
+            if (stagedCapture != null || pendingStart != null) {
+                return START_STICKY;
             }
-            startTunnel(lastName != null ? lastName : defaultName(), lastRelay, lastDiscovery, sPowerMode, lastRendezvous);
+            try {
+                if (!managedCapturePackages().isEmpty()) {
+                    startError = "受管联网策略仍在使用此 VPN，请先在管理界面撤回它再重建接管范围";
+                    Log.w(TAG, startError);
+                    return START_STICKY;
+                }
+            } catch (RuntimeException e) {
+                startError = "无法校验当前受管策略，保留 VPN 接管范围";
+                Log.w(TAG, startError);
+                return START_STICKY;
+            }
+            shutdown();
+            pendingStart = new Runnable() {
+                @Override
+                public void run() {
+                    startLocalRebuildWhenReady();
+                }
+            };
+            main.post(pendingStart);
             return START_STICKY;
         }
         if (tun != null) {
@@ -158,38 +209,53 @@ public class NexusVpnService extends VpnService {
         return START_STICKY;
     }
 
+    private synchronized void startLocalRebuildWhenReady() {
+        if (pendingStart == null) {
+            return;
+        }
+        if (nativeStopping()) {
+            main.postDelayed(pendingStart, 100);
+            return;
+        }
+        pendingStart = null;
+        try {
+            nativeResetManagedCapture(getFilesDir().getAbsolutePath());
+        } catch (RuntimeException e) {
+            startError = e.getMessage();
+            Log.w(TAG, "保留现有受管 VPN 接管范围", e);
+        }
+        if (!startTunnel(lastName != null ? lastName : defaultName(), lastRelay, lastDiscovery, sPowerMode, lastRendezvous)) {
+            stopSelf();
+        }
+    }
+
     private boolean startTunnel(String name, String relay, boolean discovery, String powerMode, String rendezvous) {
         lastName = name;
         lastRelay = relay;
         lastDiscovery = discovery;
         lastRendezvous = rendezvous;
         try {
-            Set<String> bypass = bypassPackages();
             appRoutes = readAppRoutes(this);
-            boolean fullCapture = !appRoutes.isEmpty();
-            validateAppRoutes(bypass);
-            Builder b = new Builder()
-                .setSession("Nexus")
-                .setMtu(1500)
-                .addAddress("198.18.0.1", 16)
-                .addRoute("198.18.0.0", 16)
-                .addDnsServer("198.18.0.2");
-            if (fullCapture) {
-                // 有应用指定了出口时接管全部流量，按连接所属的应用分流（routeForConnection）。
-                b.addRoute("0.0.0.0", 0).addAddress("fd00:198:18::1", 64).addRoute("::", 0);
+            CaptureState plan = readManagedCapturePlan(canRebuildManagedCapture());
+            EstablishedCapture next;
+            try {
+                next = establishCapture(plan);
+            } catch (PackageManager.NameNotFoundException | RuntimeException e) {
+                if (plan == null || !plan.activating) {
+                    throw e;
+                }
+                Log.w(TAG, "无法建立新的受管 VPN 接管范围，保留原接管", e);
+                next = establishCapture(readManagedCapturePlan(false));
             }
-            applyDisallowedApps(b);
-            tun = b.establish();
-            if (tun == null) {
-                startError = "系统没有授予 VPN 权限";
-                Log.e(TAG, "VPN 没有授权");
-                sRunning = false;
-                return false;
+            selectCapture(next);
+            try {
+                startCaptureRuntime();
+            } catch (IOException | RuntimeException e) {
+                if (!capture.activating) {
+                    throw e;
+                }
+                recoverManagedCapture(captureGeneration, e.toString());
             }
-            // 蜂窝网络按电源模式保持（R104），不用核心的流量采样，所以最后一个参数是 false。
-            nativeStart(getFilesDir().getAbsolutePath(), name, tun.detachFd(), relay, discovery, rendezvous,
-                fullCapture, false);
-            sRunning = true;
             watchNetworks(powerMode);
             if (approvals == null) {
                 approvals = new ApprovalNotifier(this);
@@ -197,12 +263,199 @@ public class NexusVpnService extends VpnService {
             approvals.start();
             Log.i(TAG, "已启动：" + name);
             return true;
-        } catch (PackageManager.NameNotFoundException | RuntimeException e) {
+        } catch (IOException | JSONException | PackageManager.NameNotFoundException | RuntimeException e) {
             startError = e.getMessage() == null ? "无法启动 VPN" : e.getMessage();
             Log.e(TAG, "无法启动", e);
             shutdown();
             return false;
         }
+    }
+
+    private boolean canRebuildManagedCapture() {
+        return Build.VERSION.SDK_INT >= 29 && isAlwaysOn() && isLockdownEnabled();
+    }
+
+    private CaptureState readManagedCapturePlan(boolean allowActivation) throws JSONException {
+        String raw = nativeManagedCapturePlan(getFilesDir().getAbsolutePath(), allowActivation);
+        if (raw.equals("null")) {
+            return null;
+        }
+        JSONObject plan = new JSONObject(raw);
+        return parseCaptureScope(plan.getJSONObject("scope"), plan.getBoolean("activating"));
+    }
+
+    private static CaptureState parseCaptureScope(JSONObject scope, boolean activating) throws JSONException {
+        Set<String> bypass = new HashSet<>();
+        JSONArray packages = scope.getJSONArray("bypass");
+        for (int i = 0; i < packages.length(); i++) {
+            bypass.add(packages.getString(i));
+        }
+        return new CaptureState(scope.getBoolean("full"), bypass, activating);
+    }
+
+    private EstablishedCapture establishCapture(CaptureState plan) throws PackageManager.NameNotFoundException {
+        Set<String> managedPackages = managedCapturePackages();
+        Set<String> bypass = plan == null ? bypassPackages() : new HashSet<>(plan.bypass);
+        if (bypass.removeAll(managedPackages)) {
+            Log.w(TAG, "保留受管应用的 VPN 接管，排除名单与生效策略冲突");
+        }
+        boolean fullCapture = plan == null ? !appRoutes.isEmpty() || !managedPackages.isEmpty() : plan.full;
+        if (fullCapture && Build.VERSION.SDK_INT < 29) {
+            throw new IllegalArgumentException("按应用选出口需要 Android 10 或更高版本");
+        }
+        validateAppRoutes(bypass);
+        Builder b = new Builder()
+            .setSession("Nexus")
+            .setMtu(1500)
+            .addAddress("198.18.0.1", 16)
+            .addRoute("198.18.0.0", 16)
+            .addDnsServer("198.18.0.2");
+        if (fullCapture) {
+            b.addRoute("0.0.0.0", 0).addAddress("fd00:198:18::1", 64).addRoute("::", 0);
+        }
+        Set<String> appliedBypass = applyDisallowedApps(b, bypass);
+        // Android's seamless handover leaves the previous interface in place
+        // if establish fails, and switches routing directly to the replacement otherwise.
+        ParcelFileDescriptor fd = b.establish();
+        if (fd == null) {
+            throw new IllegalStateException("系统没有授予 VPN 权限");
+        }
+        return new EstablishedCapture(fd, new CaptureState(fullCapture, appliedBypass, plan != null && plan.activating));
+    }
+
+    private void selectCapture(EstablishedCapture next) {
+        ParcelFileDescriptor previous = tun;
+        tun = next.fd;
+        capture = next.state;
+        captureGeneration++;
+        closeTun(previous);
+    }
+
+    private void startCaptureRuntime() throws IOException {
+        // Keep one Java descriptor open. Packets on a replacement are held or dropped
+        // while the native runtime validates the pending configuration or restores it.
+        int ownedFd = tun.dup().detachFd();
+        // 蜂窝网络按电源模式保持（R104），不用核心的流量采样，所以最后一个布尔参数是 false。
+        nativeStart(getFilesDir().getAbsolutePath(), lastName, ownedFd, lastRelay, lastDiscovery, lastRendezvous,
+            capture.full, false, capture.activating ? captureGeneration : 0);
+        sRunning = true;
+    }
+
+    /** Called by the target-local confirmation handler, after its decision is durable. */
+    private synchronized String prepareManagedCapture(String scopes) {
+        CaptureState current = capture;
+        if (!canRebuildManagedCapture() || current == null || !sRunning || stagedCapture != null || pendingStart != null) {
+            return "系统持续 VPN 阻断不可用，或另一变更正在执行";
+        }
+        try {
+            JSONArray requested = new JSONArray(scopes);
+            CaptureState previous = parseCaptureScope(requested.getJSONObject(0), false);
+            CaptureState desired = parseCaptureScope(requested.getJSONObject(1), true);
+            if (previous.full != current.full || !previous.bypass.equals(current.bypass)) {
+                return "VPN 接管范围已变化，请重新预检";
+            }
+            if (!desired.full || !desired.bypass.contains(getPackageName()) || !current.bypass.containsAll(desired.bypass)) {
+                return "新接管范围会放宽现有 VPN 保护";
+            }
+            stagedCapture = establishCapture(desired);
+        } catch (JSONException | PackageManager.NameNotFoundException | RuntimeException e) {
+            Log.w(TAG, "无法建立受管 VPN 接管范围", e);
+            return "Android 无法建立新的 VPN 接管范围";
+        }
+        // Give the owner control response time to flush before stopping its runtime.
+        main.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                restartForManagedCapture();
+            }
+        }, 100);
+        return "";
+    }
+
+    private synchronized void restartForManagedCapture() {
+        if (stagedCapture == null) {
+            return;
+        }
+        EstablishedCapture next = stagedCapture;
+        stagedCapture = null;
+        selectCapture(next);
+        nativeStop();
+        scheduleManagedCaptureRuntime();
+    }
+
+    private void scheduleManagedCaptureRuntime() {
+        pendingStart = new Runnable() {
+            @Override
+            public void run() {
+                startManagedCaptureWhenReady();
+            }
+        };
+        main.post(pendingStart);
+    }
+
+    private synchronized void startManagedCaptureWhenReady() {
+        if (pendingStart == null || tun == null) {
+            return;
+        }
+        if (nativeStopping()) {
+            main.postDelayed(pendingStart, 100);
+            return;
+        }
+        pendingStart = null;
+        try {
+            startCaptureRuntime();
+            report();
+        } catch (IOException | RuntimeException e) {
+            if (capture.activating) {
+                recoverManagedCapture(captureGeneration, e.toString());
+            } else {
+                startError = "无法恢复原有 VPN 运行时";
+                Log.e(TAG, startError, e);
+            }
+        }
+    }
+
+    /** JNI schedules recovery only after the new runtime stopped without forwarding. */
+    private void managedCaptureStartFailed(long generation, String error) {
+        main.post(new Runnable() {
+            @Override
+            public void run() {
+                recoverManagedCapture(generation, error);
+            }
+        });
+    }
+
+    private synchronized void recoverManagedCapture(long generation, String error) {
+        if (tun == null || captureGeneration != generation || !capture.activating) {
+            return;
+        }
+        Log.w(TAG, "受管 VPN 生效失败，正在恢复原接管范围：" + error);
+        try {
+            selectCapture(establishCapture(readManagedCapturePlan(false)));
+            scheduleManagedCaptureRuntime();
+        } catch (JSONException | PackageManager.NameNotFoundException | RuntimeException e) {
+            // Keep the established descriptor open without a forwarding runtime.
+            startError = "无法恢复原有 VPN 接管范围，流量保持阻断";
+            Log.e(TAG, startError, e);
+        }
+    }
+
+    private String managedCaptureObservation() throws JSONException {
+        CaptureState current = capture;
+        if (current == null) {
+            return "null";
+        }
+        return new JSONObject()
+            .put("scope", new JSONObject().put("full", current.full).put("bypass", new JSONArray(current.bypass)))
+            .put("protected", canRebuildManagedCapture())
+            .put("activating", current.activating)
+            .toString();
+    }
+
+    private Set<String> managedCapturePackages() {
+        Set<String> result = new HashSet<>();
+        Collections.addAll(result, nativeManagedCapturePackages(getFilesDir().getAbsolutePath()));
+        return result;
     }
 
     static Map<String, String> readAppRoutes(Context context) {
@@ -272,11 +525,118 @@ public class NexusVpnService extends VpnService {
             if (configured != null && !configured.equals(route)) {
                 return null;
             }
-            // Multiple packages may share the same allowed route, but its exact owner is unknown.
-            return new String[] {route, packages.length == 1 ? packages[0] : null};
+            String packageName = packages.length == 1 ? attributedPackage(uid, packages[0]) : null;
+            // Shared UIDs and matches from another profile do not identify a unique local app.
+            return new String[] {route, packageName};
         } catch (RuntimeException | UnknownHostException e) {
             return null;
         }
+    }
+
+    private String attributedPackage(int uid, String name) {
+        if (!android.os.Process.myUserHandle().equals(UserHandle.getUserHandleForUid(uid))) {
+            return null;
+        }
+        try {
+            return getPackageManager().getApplicationInfo(name, 0).uid == uid ? name : null;
+        } catch (PackageManager.NameNotFoundException e) {
+            return null;
+        }
+    }
+
+    /** JNI 预检应用绑定，结果用于本次策略校验。 */
+    private String[] validateManagedApp(String packageName, boolean bypass) {
+        if (Build.VERSION.SDK_INT < 29) {
+            return new String[] {"unsupported", "按应用分流需要 Android 10 或更高版本"};
+        }
+        if (getPackageName().equals(packageName)) {
+            return new String[] {"invalid_input", "Nexus 自身必须保持 VPN 防环路排除"};
+        }
+        PackageManager manager = getPackageManager();
+        try {
+            ApplicationInfo app = manager.getApplicationInfo(packageName, 0);
+            String[] packages = manager.getPackagesForUid(app.uid);
+            if (packages == null || packages.length != 1 || !packageName.equals(packages[0])
+                    || attributedPackage(app.uid, packageName) == null) {
+                return new String[] {"invalid_input", "应用 UID 无法归属到本资料内的唯一包"};
+            }
+        } catch (PackageManager.NameNotFoundException e) {
+            return new String[] {"invalid_input", "本资料中没有可见的目标应用"};
+        } catch (RuntimeException e) {
+            return new String[] {"invalid_state", "无法读取本机应用信息"};
+        }
+        CaptureState current = capture;
+        if (current == null) {
+            return new String[] {"invalid_state", "Android VPN 尚未建立接管"};
+        }
+        if (bypass) {
+            return new String[] {"unsupported", "远程策略不能为 Android 应用取消 VPN 接管"};
+        }
+        if (!current.full || current.bypass.contains(packageName)) {
+            if (!canRebuildManagedCapture()) {
+                return new String[] {"invalid_state", "VPN 重建需要系统始终开启 VPN 并阻止未使用 VPN 的连接"};
+            }
+            return new String[] {"vpn_rebuild", ""};
+        }
+        return new String[] {"hot_update", ""};
+    }
+
+    /** JNI 获取当前接管情况，以及最近收到的系统网络回调数据。 */
+    private String managementSnapshot() throws JSONException {
+        JSONObject snapshot = new JSONObject();
+        CaptureState current = capture;
+        snapshot.put("vpn_active", current != null);
+        snapshot.put("full_capture", current != null && current.full);
+        snapshot.put("api_level", Build.VERSION.SDK_INT);
+        snapshot.put("protected_rebuild", current != null && canRebuildManagedCapture());
+
+        ConnectivityManager manager = getSystemService(ConnectivityManager.class);
+        Network active = null;
+        if (manager != null) {
+            try {
+                Network reported = manager.getActiveNetwork();
+                NetworkCapabilities caps = reported == null ? null : manager.getNetworkCapabilities(reported);
+                if (caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) {
+                    active = reported;
+                }
+            } catch (RuntimeException ignored) {
+                // VPN 或系统不给出实际接入链路时，将 active 留作未知。
+            }
+        }
+        JSONArray links = new JSONArray();
+        synchronized (ifaces) {
+            snapshot.put("network_observed_at", networksObservedAt);
+            for (Map.Entry<Network, String> link : ifaces.entrySet()) {
+                Network net = link.getKey();
+                JSONObject row = new JSONObject()
+                    .put("name", link.getValue())
+                    .put("transport", networkTypes.get(net))
+                    .put("metered", meteredNets.get(net))
+                    .put("validated", validatedNets.get(net));
+                if (active != null) {
+                    row.put("active", active.equals(net));
+                }
+                links.put(row);
+            }
+        }
+        snapshot.put("links", links);
+
+        JSONArray apps = new JSONArray();
+        try {
+            ArrayList<String> visible = new ArrayList<>();
+            for (ApplicationInfo app : getPackageManager().getInstalledApplications(0)) {
+                if (!getPackageName().equals(app.packageName)) {
+                    visible.add(app.packageName);
+                }
+            }
+            Collections.sort(visible);
+            for (int i = 0; i < Math.min(256, visible.size()); i++) {
+                apps.put(visible.get(i));
+            }
+        } catch (RuntimeException ignored) {
+            // 应用可见能力由系统决定。查询失败时仍可读取网络状态。
+        }
+        return snapshot.put("apps", apps).toString();
     }
 
     @Override
@@ -317,32 +677,22 @@ public class NexusVpnService extends VpnService {
         return out;
     }
 
-    private void applyDisallowedApps(Builder b) throws PackageManager.NameNotFoundException {
-        String raw = readSmallFile(new File(getFilesDir(), BYPASS_FILE));
-        String effective = NexusCore.nativeEffectiveBypass(getPackageName(), raw);
-        boolean selfExcluded = false;
-        if (effective != null && !effective.isEmpty()) {
-            for (String pkg : effective.split("\n")) {
-                String trimmed = pkg.trim();
-                if (trimmed.isEmpty()) {
-                    continue;
-                }
+    private Set<String> applyDisallowedApps(Builder b, Set<String> bypass) throws PackageManager.NameNotFoundException {
+        String self = getPackageName();
+        b.addDisallowedApplication(self);
+        Set<String> applied = new HashSet<>();
+        applied.add(self);
+        for (String name : bypass) {
+            if (!applied.contains(name)) {
                 try {
-                    b.addDisallowedApplication(trimmed);
-                    if (getPackageName().equals(trimmed)) {
-                        selfExcluded = true;
-                    }
+                    b.addDisallowedApplication(name);
+                    applied.add(name);
                 } catch (PackageManager.NameNotFoundException e) {
-                    if (getPackageName().equals(trimmed)) {
-                        throw e;
-                    }
-                    Log.w(TAG, "忽略未安装的绕过应用：" + trimmed);
+                    Log.w(TAG, "忽略未安装的绕过应用：" + name);
                 }
             }
         }
-        if (!selfExcluded) {
-            b.addDisallowedApplication(getPackageName());
-        }
+        return applied;
     }
 
     static String readSmallFile(File file) {
@@ -377,12 +727,13 @@ public class NexusVpnService extends VpnService {
             @Override
             public void onCapabilitiesChanged(Network net, NetworkCapabilities caps) {
                 synchronized (ifaces) {
-                    meteredNets.put(net, isMetered(caps));
-                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
-                        wifi.add(net);
-                    } else {
-                        wifi.remove(net);
+                    if (watch != this) {
+                        return;
                     }
+                    meteredNets.put(net, isMetered(caps));
+                    networkTypes.put(net, networkType(caps));
+                    validatedNets.put(net, caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED));
+                    networksObservedAt = System.currentTimeMillis();
                 }
                 report();
             }
@@ -390,9 +741,15 @@ public class NexusVpnService extends VpnService {
             @Override
             public void onLinkPropertiesChanged(Network net, LinkProperties lp) {
                 synchronized (ifaces) {
-                    if (lp.getInterfaceName() != null) {
+                    if (watch != this) {
+                        return;
+                    }
+                    if (lp.getInterfaceName() == null) {
+                        ifaces.remove(net);
+                    } else {
                         ifaces.put(net, lp.getInterfaceName());
                     }
+                    networksObservedAt = System.currentTimeMillis();
                 }
                 report();
             }
@@ -400,9 +757,14 @@ public class NexusVpnService extends VpnService {
             @Override
             public void onLost(Network net) {
                 synchronized (ifaces) {
+                    if (watch != this) {
+                        return;
+                    }
                     ifaces.remove(net);
                     meteredNets.remove(net);
-                    wifi.remove(net);
+                    networkTypes.remove(net);
+                    validatedNets.remove(net);
+                    networksObservedAt = System.currentTimeMillis();
                 }
                 report();
             }
@@ -455,6 +817,22 @@ public class NexusVpnService extends VpnService {
         return Build.VERSION.SDK_INT < 30 || !caps.hasCapability(25 /* NET_CAPABILITY_TEMPORARILY_NOT_METERED */);
     }
 
+    private static String networkType(NetworkCapabilities caps) {
+        boolean wifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
+        boolean cellular = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR);
+        boolean ethernet = caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET);
+        if ((wifi && (cellular || ethernet)) || (cellular && ethernet)) {
+            return null;
+        }
+        if (wifi) {
+            return "wifi";
+        }
+        if (cellular) {
+            return "cellular";
+        }
+        return ethernet ? "ethernet" : "other";
+    }
+
     private void report() {
         String[] names;
         boolean[] metered;
@@ -471,20 +849,25 @@ public class NexusVpnService extends VpnService {
         }
         StringBuilder sb = new StringBuilder("网络：");
         for (int i = 0; i < names.length; i++) {
-            sb.append(names[i]).append(metered[i] ? "（计费） " : " ");
+            if (names[i] != null) {
+                sb.append(names[i]).append(metered[i] ? "（计费） " : " ");
+            }
         }
         Log.i(TAG, sb.toString().trim());
         nativeSetNetworks(names, metered);
     }
 
-    private void shutdown() {
+    private synchronized void shutdown() {
         cancelPendingStart();
         sRunning = false;
+        capture = null;
         if (approvals != null) {
             approvals.stop();
         }
         if (cm != null) {
-            for (ConnectivityManager.NetworkCallback cb : new ConnectivityManager.NetworkCallback[] {watch, keepCellular}) {
+            ConnectivityManager.NetworkCallback previous = watch;
+            watch = null;
+            for (ConnectivityManager.NetworkCallback cb : new ConnectivityManager.NetworkCallback[] {previous, keepCellular}) {
                 if (cb != null) {
                     try {
                         cm.unregisterNetworkCallback(cb);
@@ -492,16 +875,32 @@ public class NexusVpnService extends VpnService {
                     }
                 }
             }
-            watch = null;
             keepCellular = null;
         }
         synchronized (ifaces) {
             ifaces.clear();
             meteredNets.clear();
-            wifi.clear();
+            networkTypes.clear();
+            validatedNets.clear();
+            networksObservedAt = null;
         }
         nativeStop();
+        closeTun(tun);
         tun = null;
+        if (stagedCapture != null) {
+            closeTun(stagedCapture.fd);
+            stagedCapture = null;
+        }
+    }
+
+    private static void closeTun(ParcelFileDescriptor fd) {
+        if (fd != null) {
+            try {
+                fd.close();
+            } catch (IOException ignored) {
+                // Native owns a separate descriptor while it drains the previous interface.
+            }
+        }
     }
 
     private void unregister(ConnectivityManager.NetworkCallback callback) {
