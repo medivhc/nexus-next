@@ -1,195 +1,224 @@
-# nexus-next 功能需求清单（来自 2026-11/12 实测讨论）
+# nexus-next 实测需求收集与现状对照（2026-11/12）
 
-> 背景：基于 v0.2.0 在 7 节点真实网络（沙箱×2、腾讯 VPS、racknerd 海外 VPS、Windows .3、Redmi 手机、锚点机）上的端到端实测，发现的能力缺口与改进点。按优先级排序。
+> **定位与基线说明**
+> - 本文档整理自多节点真实网络（云端沙箱、国内 VPS、海外 VPS、Windows 主机、Android 手机、锚点机）在 `v0.2.0` → `v0.3.0` 期间的端到端实测反馈，**仅作需求收集与差距对照记录，不作为权威需求定义**。
+> - 权威需求定义、稳定 `Rxx` 编号与实现状态以 [FEATURES.md](../FEATURES.md) 为准，验收快照见 [docs/requirements-matrix.md](requirements-matrix.md)。按 [AGENTS.md](../AGENTS.md) 规约，**任何条目在进入开发前，须先并入既有 `Rxx` 或在 `FEATURES.md` 新增 `R126+` 行为定义与 `docs/feature-points/` 验收标准**。
+> - 现状核对基线：`main@06ed89e`（`v0.3.0` 已合入 PR #65 / #67 / #69 / #70 / #71；开放中 [PR #72](https://github.com/medivhc/nexus-next/pull/72) 正在定稿 `docs/design-relay-mesh.md`）。个人测试环境中的公网 IP、域名与设备名均已脱敏为占位符；与本仓库无关的第三方运维记录（原 E12）已移除。
+
+---
+
+## 现状与 R 编号映射总览
+
+保留原讨论编号（`A1`–`E11`）以便与既有设计稿及讨论记录对应；部分条目在 `v0.3.0` 中已实现或进入设计评审，下文只保留真实剩余缺口。
+
+| 原编号 | 主题 | 关联 R / Issue / PR | 当前状态（`main@06ed89e`） | 真实剩余缺口 / 下一步 |
+| --- | --- | --- | --- | --- |
+| A1 | 本地管理 UI 补齐与无头入口 | R121、R124–R125 / [#62](https://github.com/medivhc/nexus-next/issues/62) / PR #65、#71 | **框架已实现**（桌面 Tauri + Android WebView） | 补齐删改规则、发布/撤销服务、Vault、网络设置页；评估带鉴权的无头 `nexus ui` |
+| A2 | 远程配置查看与下发增强 | R124–R125 / [#43](https://github.com/medivhc/nexus-next/issues/43)、[#62](https://github.com/medivhc/nexus-next/issues/62) / PR #71 | **核心已实现**（`v0.3.0`） | 增量 CLI 快捷命令、Android 策略到达轻提示、L2 启动参数远程只读/待重启状态 |
+| A3 | 管理身份高可用与 `init` 恢复改进 | R64、R75 | 待立项 | `init` 抄写校验与带外引导（1/3 小改）；2-of-3 分片/备用管理员（2 中长期） |
+| A4 | 规则引擎交叉匹配（App × 域名） | R41、R107、R112、R125 | 待立项（真实缺口） | 保持 `.internal` 与全局硬约束优先；在 `PolicyConfig` 兼容扩展 App×域名规则 |
+| B3 | 物理主机归属与运行时能力标签 | R03、R124 | 待立项 | 动态 IP/同机信息/能力标签放节点自述或 R124 诊断观测，不塞入签名名册 |
+| B5 | 动态中继池与内网网关模式 | [design-relay-mesh.md](design-relay-mesh.md)、[PR #72](https://github.com/medivhc/nexus-next/pull/72) | **设计评审中** | 以 PR #72 规范为准（独立 Signed Connectivity Config + Relay 准入认证 + mDNS 新 crate） |
+| B6 | Peer Transit（同伴转接） | [design-relay-mesh.md](design-relay-mesh.md)、[PR #72](https://github.com/medivhc/nexus-next/pull/72) | **设计评审中** | 以 PR #72 规范为准（显式启用 + 授权、≤2 跳、端到端加密、审计与资源限额） |
+| B4 | 连通性与中继健康诊断 | R94、R124 / [PR #72](https://github.com/medivhc/nexus-next/pull/72) | **基础已实现**（R94），增强项评审中 | 在 `nexus doctor`（R94）基础上增量扩展中继/rendezvous 探测、远端诊断与归因 |
+| C5 | 分享链接支持 TCP/UDP 服务 | R73、R78 | 待立项（真实缺口） | 延续 R78 浏览器 WASM 端到端加密架构（无锚点明文桥），补齐桌面/移动访客引导 |
+| C6 | Android DNS 诊断与设备级解析 | R43、R46、R105 / [#43](https://github.com/medivhc/nexus-next/issues/43) | 需拆分为两项 | C6a：Android DoT/DNS 诊断；C6b：`<设备>.internal` 稳定地址与多端口服务 |
+| C7 | Android App 终端会话 UI | R04–R08、R30、R66 | 待立项（真实缺口） | 在 `ManagementActivity` WebView 中复用 `xterm.js` 对接 `CtlRequest::Attach` |
+| C8 | Android 设备能力发布（插件化 + MCP） | R72、R76 | 待立项（大需求） | 分阶段立项，内置四层授权与 Android 14+ 前台服务类型声明 |
+| D8 | daemon 系统级保活安装 | — | 待立项（真实缺口） | 避开已占用的 `nexus service`（R119），采用 `nexus daemon install/uninstall/status` |
+| D9 | Android 后台保活与 VPN 状态准确展示 | R104 / [#43](https://github.com/medivhc/nexus-next/issues/43) | 部分已有（前台服务/`START_STICKY`） | 电池优化白名单引导、自动重连、修复通知栏写死“已连接”、真机 OEM 验收 |
+| E10 | 多出口分流与手机蜂窝出口 | R104、R107、R108 / [#47](https://github.com/medivhc/nexus-next/issues/47) | 暂缓 | 明确需 `Network.bindSocket` + 扩展 R108 吞吐/计费/UDP 维度 |
+| E11 | 大陆访客侧分享链接可达性 | — | 运维部署待办 | 更换可达的锚点域名/入口节点后部署验证 |
 
 ---
 
 ## A. 配置与管控类
 
-### A1. 本地管理 UI（"Nexus Verge"）—— 最高优先级
-**背景**：目前所有配置只能敲 CLI（`nexus route/publish/exit/vault`）。普通用户门槛高；Android 端连 CLI 都没有（W^X 禁止执行二进制），App 里只有 Tab1 的只读路由显示。用户明确表示"需要一个代替 CLI 的本地配置 UI"。
+### A1. 本地管理 UI 补齐与无头入口
+**现状核对（`v0.3.0`）**：
+- 跨平台 React 管理界面已落地于 `apps/nexus-management/`（R121、R124–R125，PR #65 / #67 / #71），以 **Tauri 桌面窗口**（Linux/Windows）与 **Android `ManagementActivity` 内嵌 WebView** 两种形态运行，通过白名单管理接口 `crates/nexus-cli/src/management.rs`（`management::Request`）访问本机 daemon（而非复用 `web/` 锚点门户，也不直接暴露原始 `CtlRequest` 全集）。
+- 当前已提供 5 个标签页：**设备与服务**、**跨节点管理**、**入网审批**、**实际连接**、**规则诊断**（含 `RouteEditor` 规则预览/新增/冲突检查/LKG 回滚）；Android 原生 `MainActivity` 另有 4 个 Tab（首页含 VPN/电源模式/入网/进入管理页按钮、应用分流、规则导入与回滚、诊断与日志）。
 
-**说明**：daemon 内置本地管理面板，`nexus ui` 或 `daemon --ui` 启动，监听 `127.0.0.1:<port>`。
-- 总览页：节点状态、连接路径（直连/中继/延迟）、版本
-- 路由页：规则列表增删改（替代 `route add/rm`）
-- 服务页：已发布服务卡片、一键发布/撤销（含 --proto 选择）
-- Vault 页：条目列表、授权矩阵、取用审计
-- 网络页：relay/rendezvous/锚点/出口（exit）设置；L2 变更标注"需重启生效"
-- 技术：复用 `web/` 现有 React 栈；后端走现成 ctl.sock 协议（CtlRequest 全集）；Android App 用 WebView 嵌入同一页面——**同时解决 Android 无配置入口的 M3.6 缺口**
-- 安全：只绑 127.0.0.1，本机用户=管理员，不出网不需密钥
+**剩余真实缺口**：
+1. **管理面板功能补齐**（基于现有 `apps/nexus-management/` 与白名单 `management::Request` 增量扩展）：
+   - 路由页：补齐已有规则的**删除与编辑**（当前 `RouteEditor.tsx` 仅支持新增、审计与回滚，尚未接入 `RouteRm`）；
+   - 服务页：支持本机服务一键发布/撤销（含 `--proto` 与 `--env`）；
+   - Vault 页：条目列表、授权矩阵、轮换清单与取用审计；
+   - 网络页：relay / rendezvous / 锚点 / 本机出口开关配置；涉及 daemon 启动参数的 L2 变更标注“需重启生效”。
+2. **无头主机本地 Web 入口（`nexus ui` / `daemon --ui`）**：
+   - 解决无桌面环境或未安装 Tauri 运行时的主机无法通过图形界面配置的问题。
+   - **安全红线**：监听 `127.0.0.1:<port>` 的本地 HTTP 界面**绝不可裸奔免鉴权**——必须强制启用每次启动生成的随机访问令牌（或登录凭据）、严格的 `Host`/`Origin` 校验（防范 DNS Rebinding 与 CSRF），并保持与 `--agent-socket` 的权限隔离（R16），防止同机低权限进程或 agent 越权调用管理接口。
 
-### A2. 远程配置查看与推送（管理设备 ↔ 任意设备，含 Android）
-**背景**：用户需求"所有设备都可以热更新配置 包括 linux Android 等等"。代码核对结论：**本机热应用已实现**——`route add/rm` 经 ctl.sock 内存热替换（`CtlRequest::RouteAdd`），含 LKG 快照回滚（N1）、冲突审计、Clash YAML 导入、自适应选路（R108 弱网实测 PASS）。**缺的是远程层**：`route add` 只作用于本机（无 `--device` 参数），其他设备（尤其 Android，无 CLI）无法由管理设备推送规则。名册/Vault 的签名推送机制已验证可到 Android，配置走同一条通道即可。
+### A2. 远程配置查看与下发增强（管理节点 ↔ Linux / Android）
+**现状核对（`v0.3.0`）**：
+- **读写双向的远程管理闭环已由 R124/R125（PR #71）实现**，具体包括：
+  - 类型化 RPC（`crates/nexus-wire/src/management.rs::ManagedRequest`）：`GetCapabilities`、`GetState`、`GetEvents`、`RunProbe`、`GetPolicy`、`PreviewPolicy`、`ApplyPolicy`、`GetPolicyOperation`、`PullPolicy`、`ReportPolicyOperation`；
+  - CLI 入口（`crates/nexus-cli/src/managed_cli.rs`）：`nexus manage capabilities/state/events/probe/policy/preview/apply/operation/pending/confirm/grant/revoke/grants`；
+  - UI 入口：`apps/nexus-management/src/ManagedNode.tsx`（含离线排队补发、版本对比回执、回滚与 Android 本机 VPN 重建确认）；
+  - 验收覆盖：`PASS(sim)`、`PASS(real)`、`PASS(netns)`、`PASS(redroid)`、`PASS(chromium)`（见 [remote-node-management.md](feature-points/remote-node-management.md)；Android 真机切网与 OEM 后台仍为 `NOT_RUN(real-device)`）。
+- **架构收敛说明**：R124/R125 采用**目标设备主权 + 独立管理 RPC + 细粒度 scope 授权（`nexus manage grant`）+ 单一版本化快照 `active_revision`**，不再把路由配置塞入全网广播的 `Roster`，也不引入 `config-pushed.bin` 与 `config-local.toml` 双层覆盖，避免策略权威分裂与越权下发。
 
-**说明**（读+写双向的远程配置面；热应用复用现有代码）：
-- **读（查看，前置能力）**：跨节点查询任意设备的完整配置与状态（route 规则、bypass、exit、daemon 参数、已应用版本）。现状完全没有——远端配置是纯本机 ctl 状态，名册只广播在线/服务。实现：已有 RPC 通道上加 `ConfigGet`（远端 ctl 只读查询）；默认仅管理设备可读，其他身份需显式 grant（`config.read@<设备>`），入审计。价值：排障免截图（本次 198.18/Clash 排查全靠日志猜）、push 前预检、漂移比对
-- **写（推送）**：名册报文扩展 `ConfigPush`：管理设备签名推送 route 规则/出口设置到指定设备；设备收到后**直接调用已有的 ctl 热应用逻辑**（无需新引擎）
-- CLI：`nexus config ls --device X`（读，看远端配置与已应用版本）、`nexus route add --device <设备> --set ...`（写，远端变体）
-- 存储：`config-pushed.bin`（签名，只读）+ `config-local.toml`（本机覆盖）+ 合并优先级 local > pushed；`config-state.bin` 记应用版本/来源（审计与漂移检测）；`rollback` 复用 N1 LKG
-- 分层生效：route 规则 = L0 即时（已有）；VPN bypass/TUN 路由 = L1 重建 VpnService（~1s）；daemon 启动参数 = L2 pending 标注"待重启"
-- 安全：仅管理设备可签发；agent 凭据不可触配置；危险变更需设备回执；diff 入审计
-- Android（完整支撑，不只是被动接收）：
-  - **接收**：daemon 收到 `ConfigPush` 即调用本机已有 ctl 热应用（VPN bypass/route 生效，无需 App 新逻辑）
-  - **可见**：App Tab1 展示当前生效的推送配置（来源/版本/时间），与已有的分应用路由显示（R103/R112）合并
-  - **提示**：推送到达时通知栏轻提示（可关）；L1 类变更（重建 VPN）前给用户确认选项
-  - **离线补拉**：手机离线期间错过的推送，上线（名册同步）后自动补齐，并按 config-state 版本去重
-  - **边界**：App 不提供本机覆盖编辑（local overlay），手机侧配置权威始终在管理设备——避免双入口冲突
+**剩余真实缺口**：
+1. **CLI 增量快捷语法糖**：当前 `nexus manage preview/apply` 需手工编辑完整策略 JSON 并分步提交；后续可提供面向单条规则的快捷子命令（内部仍走读取当前快照 → 合并候选 → `PreviewPolicy` → `ApplyPolicy` 事务流，不绕过预检、版本并发检查与本机确认）。
+2. **Android 端感知体验**：远程策略到达或需本机确认重建 VPN 时提供系统通知栏轻提示（可关闭），并在原生首页/应用分流页统一呈现当前生效的 `active_revision` 与管理来源。
+3. **L2 启动参数可观测**：在 R124 只读状态中补充 daemon 启动参数（relay/rendezvous/tun/proxy 等）及“待重启生效”标记（仅观测或按单独需求授权，不混入 `PolicyConfig` 热更新事务）。
 
-### A3. 管理身份高可用 + init 恢复流程改进
-**背景**：管理设备持有 root_key（全网唯一），挂掉时管理平面冻结（现有成员不受影响，但无法批准/撤销设备、签发凭据、改 Vault 授权）。现有恢复手段：init 时一次性显示恢复码 + `nexus recover`。两个问题：① 一次性闪显是真实 UX 陷阱（没抄下来就永久丢失）；② 把恢复码存进 Vault 的直觉方案**会削弱信任模型**——Vault 是 root_key 保护的系统的一部分，恢复码作为带外根锚放进去后，"单设备失陷"可升级为"全网失陷"（攻陷任一被授权设备 → 读出码 → 成为管理设备）。管理设备现状风险实测：hermes-wb 是租用沙箱，root_key 只在其本地。
+### A3. 管理身份高可用 + `init` 恢复流程改进
+**背景与现状**：管理设备持有 `root_key`（全网唯一），失联时管理平面冻结（现有成员数据面不受影响，但无法批准/撤销设备、签发凭据或修改 Vault 授权）。现有相关能力：**R64**（`nexus recover` 使用建网恢复码接管管理身份）与 **R75**（`nexus rotate-root` 双重签名平滑轮换根密钥并生成新恢复码）。但当前 `nexus init` 仍为一次性打印恢复码（`crates/nexus-cli/src/lib.rs`），缺少防误丢校验；且若把完整恢复码存入 Vault，会导致“单台被授权设备失陷”升级为“全网失陷”。
 
-**说明**（三部分）：
-1. **init 恢复流程改进**：生成恢复码 → 强制抄写校验（用户输入回显确认）→ 提供**可选**"存入 Vault"并明示风险（"单设备失陷可升级为全网失陷"）→ 强制引导带外副本（打印/密码管理器）。替代一次性闪显，不牺牲安全默认
-2. **管理身份高可用（正解）**：root_key 分片恢复（2-of-3 Shamir：管理设备 + 两台异地设备各持一分）或名册签名密钥轮换（备用管理设备可签发名册）。设计约束：任何单台设备失陷不能独自重建管理身份；分片不落同一故障域
-3. **运行时提醒**：`nexus status` 在管理设备上显示"恢复副本状态"（带外副本确认时间、分片就位数量），把恢复能力纳入可观测
-- 优先级：1 是 UX 小改可立即做；2 涉及信任模型是路线图项；3 随 1 顺手
-- 参考：本清单 B3 的角色标签落地后，`nexus ls` 应能看出哪台是管理设备、其恢复副本是否就绪
+**改进方向**：
+1. **`init` / `rotate-root` 恢复流程改进**（小改，优先）：交互式生成恢复码后增加**抄写回显校验**（支持非交互自动化模式显式 opt-out，守住 R20），强制引导带外离线保存（打印/密码管理器）。**默认禁止将完整恢复码存入 Vault**，维持根信任锚与数据面的故障域隔离。
+2. **管理身份高可用**（中长期，涉及信任模型变更）：`root_key` 门限分片恢复（如 2-of-3 Shamir 分片，分布于不同故障域设备）或备用管理员机制。硬约束：任何单台设备失陷不得独自重建管理身份。
+3. **恢复就绪可观测**（随 1 顺手落地）：`nexus status` 在管理设备上显示恢复副本确认状态 / 分片就位数量。
 
 ### A4. 规则引擎交叉匹配：App × 域名（按应用内的域名分流）
-**背景**：实测场景——"手机 Edge 浏览器里访问 Google 走 racknerd 出口，Edge 其他流量走本地"。检查 v0.3.0 策略结构（`nexus-wire/management.rs` 的 `PolicyConfig`）发现规则是两个**互不交叉的独立维度**：
-- `routes`：匹配器只有 `Domain / Cidr / DomainExact`（`nexus-net-core/route.rs::Matcher`），动作 Direct/Reject/Exit/Socks5/Policy/Adaptive——**全局生效，无法限定 App**
-- `app_routes`：选择器 `android_package / linux_service`，动作整包路由或 BypassCapture——**整 App 生效，无法限定域名**
+**背景与现状（`v0.3.0`）**：
+实测典型诉求是“手机浏览器访问特定域名走指定出口，该浏览器其他流量直连，同时不影响其他 App 访问该域名”。核对现有实现（`crates/nexus-wire/src/management.rs::PolicyConfig`、`crates/nexus-net-core/src/lib.rs` 的 `route` 模块与 `crates/nexus-runtime/src/managed_policy.rs::managed_route_decision`）：
+- `routes` 仅支持全局 `Matcher::{Domain, Cidr, DomainExact}`，无法限定应用；
+- `app_routes` 仅支持整应用粒度的 `AppSelector::{AndroidPackage, LinuxService}` → `AppAction::{Route, BypassCapture}`，无法在应用内再按域名/CIDR 细分。
 
-实际只能二选一：要么全局域名规则（影响所有 App），要么整 App 规则（Edge 全部流量出口）。"仅 Edge 内的 Google 走出口"无法表达。参考 Clash.Meta 的 `PROCESS-NAME`/包名维度规则与 Surge 的分应用+域名组合。
+**设计约束与实施要点**：
+1. **严格维持安全优先级（红线）**：现行 `managed_route_decision` 明确要求 **`.internal` 与全局硬约束（`Reject`、R107 `Policy` 固定出口/地域约束）优先于应用级规则**。扩展交叉匹配时必须保持四层清晰优先级且写进文档：
+   1. `.internal` 服务解析与全局硬约束（`Reject` / R107 固定出口与地域约束，不得被应用规则绕过）；
+   2. App × 域名/CIDR 交叉规则（同一维度内第一条匹配生效）；
+   3. 该 App 的 `app_routes` 默认动作（整应用兜底）；
+   4. 其余全局 `routes` → 默认 `Direct`。
+2. **存盘与线协议向后兼容**：`crates/nexus-net-core/src/lib.rs` 中的 `route::Rule` 与 `route::Matcher` 使用无自描述字段名的 `postcard` 位置编码存盘与传输，**不得直接向 `route::Rule` 结构体追加字段**（会破坏旧存盘与相邻版本互通 R65）。应在 `PolicyConfig` 中新增独立可选字段（或扩展 `AppAction` 的向后兼容版本化表示），并接入 R125 能力声明与 `PreviewPolicy` 预检。
+3. **平台与 DNS 前提（需写入验收边界）**：
+   - Android 依赖 Android 10+ 的 `ConnectivityManager.getConnectionOwnerUid`（R112 已有）与 `fullCapture` 接管；未知/共享 UID 冲突仍 fail-closed 拒绝；
+   - 域名匹配依赖系统 DNS 经 `198.18.0.2` 分配 FakeIP（当前 AAAA 返回空，仅 A 分配 FakeIP）；`crates/nexus-cli/src/tun.rs` 已阻断 853 端口 DoT，但**若目标浏览器自身启用了内置 DoH（HTTPS/443），域名不会经过 `198.18.0.2`**，客户端只能看到目标 IP 而无法按域名命中。验收与手册须明确该边界。
+4. **CLI / UI**：补充规则预览、冲突审计（扩展 R100 `route audit` 覆盖交叉规则遮蔽）与管理页规则列表的“应用”列。
 
-**说明**：
-1. **Matcher 扩展**：`route::Rule` 增加可选的 `app: Option<AppRef>` 字段（`android_package(...)` / `linux_service(...)`），app 维度与域名维度同时匹配才命中——保持"第一条匹配生效"语义不变
-2. **评估顺序**：App 维度先于域名维度（先判包名，再判域名），TUN 层在 VpnService 拿到的是 socket 归属 App（Android `ConnectivityManager.getConnectionOwner` / eBPF / `/proc/net` 归属查询，R103/R112 的分应用展示已有同源实现可复用）
-3. **推送面**：`app_routes` 动作扩展为可带域名集合的"包内分流"（或在 `routes` 里直接支持 app 限定，二选一，前者对现有热应用引擎改动更小）
-4. **UI/CLI**：`nexus route add --app com.microsoft.emmx --domain google.com --via racknerd-1e8245e`；管理 UI 路由页规则行增加"应用"列
-5. **兜底规则**：App 内未命中任何交叉规则的流量走该 App 的 `app_routes` 默认动作（整包规则），再兜底全局 routes——三层优先级要写进文档防止歧义
-
-**关联**：E10 多出口分流的选路表达力基础；A2 远程推送的规则 schema 变更需同步预检/回执链路
-**验收**：手机上 Edge 访问 google.com 走指定出口，Edge 访问其他域名直连，其他 App 访问 google.com 不受影响
+**验收目标**：受控环境下，指定 App（Android 包名或 Linux 受管服务）访问目标域名走指定出口，访问其他域名直连，其他 App 访问同一域名不受影响，且无法绕过全局 `Reject` 与 R107 出口约束。
 
 ---
 
-## B. 节点与元信息透明化
+## B. 节点与拓扑透明化、连通性自愈
 
-### B3. 名册增加"物理机器"维度与角色标签
-**背景**：实测三次误判均源于元数据不透明——① 198.18.x.x 误判为 Clash fake-ip（实为 Nexus TUN 网段）；② 误判 racknerd 服务器宕机（实为大陆链路抖动）；③ `anchor` 与 `racknerd-1e8245e` 实为同一台机器跑三个 daemon（锚点基建 + 自建 rendezvous + 普通成员），名册上完全看不出。
+### B3. 节点物理主机归属与运行时能力标签
+**背景**：实测中多次误判源于运行时元数据不透明——例如 `198.18.x.x` 误判为 Clash fake-ip（实为 Nexus TUN 默认网段）；同一台物理主机运行多个 daemon（锚点、自建发现服务、普通成员）时无法从 `nexus ls` 分辨同机关系。
 
-**说明**：
-- 入网登记时采集硬件指纹（machine-id）+ 公网出口 IP，名册携带；`nexus ls` 对同机多节点合并显示或标注"同机"
-- 节点角色标签：`管理` / `锚点` / `中继` / `存储设备` / `出口` / `成员`——现有仅 admin/member 两级，不够
-- `nexus status` 增加对自身网段/端口占用等自检信息说明（避免 198.18 这类"看起来像别的软件"的困惑）
+**架构修正与说明**：
+- **不将动态信息写入签名名册**：`crates/nexus-core-proto/src/roster.rs` 中的 `Roster` 由根密钥签名，适合保存低频信任身份与授权角色（`DeviceRole::{Admin, Member}`）。公网出口 IP 随网络切换高频变动，硬件指纹在 Android 非 root 与容器环境下亦不可稳定采集（Android 10+ 无法读 `/etc/machine-id` 或序列号）。
+- **改由节点自述与 R124 诊断状态上报**：
+  - 节点上报可选的同机归属标识（Linux 哈希化 `machine-id` / 手工 `--host-group` 标签；不可得时标明未知，不伪造）及带 `observed_at` 采样时间的观测出口信息；
+  - 区分“信任角色（Admin / Member）”与“运行时能力标签（`anchor` / `relay` / `gateway` / `storage` / `exit`）”，`nexus ls` 与管理页据此展示同机提示与角色徽章；
+  - `nexus status` 增加本机网段（如 TUN `198.18.0.0/16` 与 DNS `198.18.0.2`）与监听端口自检说明，减少排查歧义。
 
 ### B5. 动态中继池 + 内网网关模式
-**背景**：中继角色被锁死在锚点（公网+域名+443），普通节点只能"被中继"（`RelayMode::Custom(RelayMap::from(单个url))`，无候选集、无故障切换）。导致：① 批准设备 `unreachable`（两边必须连上同一中继）；② 受限内网里没有出口的设备永远无法入网；③ 公共中继被墙时全网自举失败。用户需求："节点天生可以做中继"+"局域网里只要有一台能连公网，其他设备把它作为 peer 就都联网了（不要求 peer 有公网 IP）"。
+> **权威设计稿**：见 [docs/design-relay-mesh.md](design-relay-mesh.md) 及评审中的 [PR #72](https://github.com/medivhc/nexus-next/pull/72)（本节仅作索引与事实对齐，不另起一套平行规格）。
 
-**说明**（两半互补）：
-1. **公网中继池**：名册广播 `relay-capable` 能力；`RelayMap` 填入全体候选（iroh 原生按 RTT 选 home relay + 故障重选）；选路滞回移植 R108 策略（15% 改善才切换、30s 驻留）。锚点降级为"面向浏览器访客"专用角色，不再是连通性单点
-2. **内网网关模式**：`nexus daemon --gateway` = 内嵌 relay+pkarr（`iroh-relay` server 特性已编译）+ 局域网发现（iroh `discovery-local-network`）+ 名册标记"网关"角色；`nexus join --via <网关>` 入网。有出口的 LAN 设备成为气闸，全网流量经它自举
-- 安全：relay 服务仅对名册内节点开放（节点身份认证），防公网白嫖；不做 relay 链（只一跳）
-- 工作量小：server 能力与本地发现均为 iroh 现成特性
+**核心方向与已核实的技术边界**：
+1. **配置载体分离**：Relay Pool 与 Rendezvous Pool 分离，由管理员签发独立的 **Signed Connectivity Config** 分发，不与 `Roster` 身份签名耦合；候选须经管理节点通过 R124 通道实测（TCP/TLS 握手、分配检查与真实转发探测）通过后方可入池。
+2. **中继选路分层**：`RelayMap` 内部 home-relay 选择与故障重选交由 iroh 管理；R108 滞回（改善 ≥15% 且驻留 ≥30s，当前路径失效立即切换）仅负责 Direct / Relay / Transit 跨路径类型选择，避免双层选择器冲突。
+3. **两项工程前置（修正早期“开箱即用”误判）**：
+   - **中继准入认证（Relay Admission）**：仓库虽已启用 `iroh-relay` `server` 特性（`Cargo.toml`），但当前 `crates/nexus-cli/src/anchor.rs` 的中继仅限速、无成员身份校验；实现“仅允许名册内成员使用转发、防公网白嫖”需要自建认证/准入控制层。
+   - **局域网发现（LAN Gateway）**：仓库 vendored `iroh 1.4.1`（`vendor/iroh/Cargo.toml`）**并无** `discovery-local-network` feature；mDNS 已拆为独立外部 crate `iroh-mdns-address-lookup`（尚未引入，引入须通过 `tools/check.py` 的依赖与许可证门禁）。且 LAN Gateway 仅提供局域网发现与受控 LAN Relay，不自动等同于公网出口（Exit Gateway），不得把私有 LAN 地址发布为全网公网候选。
 
-### B6. Peer Transit（同伴转接，mesh 精髓）
-**背景**：EasyTier 拓扑自愈：A↔B p2p、B↔C p2p ⇒ A↔C 自动连通（B 自动转发），无需任何显式中继。Nexus/iroh 连接是成对的：`Transport::connect(to)` 端到端拨号，直连失败只找配置里的单 relay；邻居 B 即使与 A、C 都有活连接也不会转发。用户原话："这个对我很有吸引力，目前可以做到吗？"
+### B6. Peer Transit（同伴转接）
+> **权威设计稿**：见 [docs/design-relay-mesh.md](design-relay-mesh.md) 及评审中的 [PR #72](https://github.com/medivhc/nexus-next/pull/72)。
 
-**说明**：传输层 peer transit——A 连 C 失败（直连+relay 池穷尽）后，向名册内与 C 在线的共同邻居请求转接：
-- 新 RPC `TransitDial(target)`：B 收到后 `connect(C)`，把 A-B、B-C 两条流对接
-- **端到端加密保持**：A↔C 在管道内用各自 NodeId 密钥重新握手，B 全程只见密文（安全模型与 relay 一致）
-- 拨号策略（两阶段）：**建立连接**用固定顺序直连→relay 池→transit（直连毫秒级快速失败，零探测成本拿到默认最优）；**稳态**扩展 R108 自适应算法——后台实测各候选（含 transit）RTT/丢包，明显更优（≥15%）且驻留满 30s 才迁移主路径，当前路径失效立即切换。即 transit 不是永久垫底，进候选池后靠实测竞争
-- 跳数限制 ≤2（不做 relay 链，避免延迟倍增、审计断链、故障域耦合）
-- 可达性通告（抹平冷启动差距）：名册/邻居连接周期性宣告"我能直达哪些节点"（学 EasyTier 路由传播）；A 提前得知"C 可经 B"后建立连接即并行发起直连+transit，首字节延迟从秒级压到 ~1 RTT
-- 审计：转接行为入 B 的 audit（可见元数据不可见内容）
-- 选路优先级：直连 → relay 池 → peer transit
+**核心要点与待收敛点**：
+- 当 A 无法直连 C 且 Relay 池不可用时，经同一网络中获准的共同在线邻居 B 发起 `TransitDial`（最多 1 个中间节点、≤2 跳，禁止多跳链）。
+- **端到端加密与审计**：A↔C 在转接管道内以各自 `NodeId` 密钥端到端握手加密，B 仅见密文与必要元数据并记入本机 audit；连接绑定短期 `Transit Capability` 与并发/带宽/流量上限。
+- **权限与默认策略（注意当前分支差异）**：`main` 上旧版 `design-relay-mesh.md` §8.3 曾记录“名册成员默认允许”，而 **PR #72 §6.3 已收敛为“节点成为 Transit 服务须本机明确启用 + 管理策略授权（默认拒绝），Agent 凭据一律禁止发起或承担转接”**；实施前以 PR #72 合入定稿为准。
+- **可达性通告（Reachability Advertisement）**：仅通告由实际活跃连接背书的可达路径（签名 + 有效期 + ≥30s 周期）；成员只接收最小相关候选集，完整可达性矩阵仅向具备管理诊断权限的设备开放。
+- **性能预算（诚实基线）**：A 加密 → B 解密/用户态拷贝/重加密 → C 解密，比单跳直连多一次 AEAD 与用户态拷贝（~µs/包量级），作为兜底路径在 SSH/常规串流场景可接受，代价集中在转接节点 CPU 与带宽。
 
-**性能对比备注（B6 决策依据）**：peer transit 单包路径 = A 加密→B 解密→B 用户态拷贝→B 加密→C 解密，比 EasyTier 的单进程 TUN 转发多一层 AEAD 加解密 + 一到两次用户态拷贝；**两者都不是零拷贝**（EasyTier TUN 同样走用户态且每跳加密，iroh QUIC 流对接无法零拷贝）。实测量级：多一跳约为额外一次 memcpy + 一次 AEAD（现代 CPU 上 ~µs 级/包），对 SSH/串流（几十 Mbps）无感知瓶颈；代价集中在转接节点的 CPU 与带宽。结论：可接受，收益（拓扑自愈免配置）远大于代价。
+### B4. 连通性与中继健康诊断（扩展 R94 `nexus doctor`）
+> **权威设计稿**：见 [PR #72](https://github.com/medivhc/nexus-next/pull/72) §8。
 
-### B4. 锚点/中继健康度与链路诊断
-**背景**：大陆 ↔ racknerd(192.3.53.155) 链路时通时断（66% 丢包），用户侧只能靠"连不上"猜原因。
+**现状核对**：`crates/nexus-cli/src/doctor.rs` 已实现 **R94 一键体检**（覆盖本机 daemon、已知设备在线状态、直连/中继多路径、版本兼容与 `.internal` 路由检查）。
 
-**说明**：`nexus doctor`（或 status 增强）输出：各 peer 的最近连接成功率/丢包、当前 rendezvous 可达性、锚点 relay 可达性、DNS 解析（.internal 与 pkarr）测试结果。让"掉线"能定位是链路、中心还是本机问题。
+**增量扩展范围**：
+- 在现有 `nexus doctor` 上增加 `--node <device>`（经 R124 诊断通道读取远端，遵守 Management Scope 授权），并新增 `nexus relay probe` / `nexus rendezvous probe`；
+- 扩展探测维度：逐候选 Relay（TCP/TLS 握手、分配、真实转发探测、home 状态）、Rendezvous/pkarr 可达与记录有效期、Peer 近期丢包/成功率、Peer Transit 授权与限额、`.internal` 与 pkarr DNS；
+- 扩展 `manage events` 结构化事件（`relay.home.changed`、`relay.candidate.unhealthy`、`rendezvous.unreachable`、`transit.*`、`path.changed` 等）；
+- 归因原则：给出有证据支持的归因（本机网络 / Rendezvous / Relay / 直连 / Transit 未授权 / 对端无响应），证据不足时明确显示“原因未知 / 证据不足”，**不得仅凭单次失败断言远端宕机**。
 
 ---
 
 ## C. 服务与访问类
 
-### C5. 分享链接支持 TCP/UDP 服务（SSH、串流端口）
-**背景**：`share create` 仅支持 http 服务 / drive 文件 / 终端只读观看。实测想分享 SSH（`win-xiangcui/ssh`）和 Sunshine 串流端口，无路可走。浏览器天生只说 HTTP/WebSocket：SSH/VNC 有成熟网页客户端（xterm.js+WASM / noVNC），Sunshine/数据库/自定义协议则必须有本地进程递原始 TCP/UDP 包。
+### C5. 分享链接支持 TCP/UDP 服务（SSH、VNC、串流、数据库）
+**背景**：`nexus share create`（R73）目前仅支持 Drive 文件/目录、`--proto http` 服务与只读终端观看；而登录后的网页节点已实现 **R78 浏览器看 VNC**（`web/desktop.mjs`：由浏览器 WASM WebNode 直接走端到端加密 iroh QUIC 说 RFB，**不依赖 noVNC，也不经锚点做 WebSocket→TCP 桥接**）。
 
-**说明**（三档访客体验，统一在"同一份 nexus 二进制 + agent 凭据"上，不新增软件形态）：
-1. **纯浏览器档（零下载）**：网页节点扩展——SSH 网页终端（xterm.js+WASM ssh 客户端）、VNC（noVNC）、网页服务；锚点提供 WebSocket→TCP 桥，按分享凭证授权
-2. **agent 凭据档（桌面）**：核心能力已存在——`nexus agent issue --grant 'svc.connect@*/sunshine-*'` + `NEXUS_AGENT=<凭证> nexus connect <设备>/<服务> --listen`，访客不入网、最小权限（白名单 grant + TTL + 可 revoke）。剩余工作是**链接页引导**：打开分享链接 → 检测本机有无 nexus → 有则直接显示复制即用的命令（零新增下载）；无则下载同一个安装包（装完即完整 CLI，无重复软件）。可选演进：常驻托盘壳（与 A1 本地 UI 收编）
-3. **手机档 = Link 客户端统一架构**：helper 式"下载单文件执行"在 Android 被 W^X 封死、iOS 不可能，手机上不另做 helper——**App 本身就是手机的常驻客户端**（VPN/TUN + 内置转发，进程内完成，不需要 exec）。三平台打包同源：桌面单文件（helper/托盘）、Android App、iOS App，一份核心（中继连接 + 凭证验证 + 端口转发），体验统一为"点链接 → 确认连接该服务 → 凭证进平台隔离存储"
-- 安全：分享凭证最小权限（单服务 + TTL + 限次 + revoke），访客只见被分享服务；转接/桥接流量全程端到端加密
-- 收益：SSH/VNC/串流/数据库全场景可分享；"临时给外人用"不再需要邀请入网
+**三档访客体验（严格保持端到端加密，不引入锚点明文桥）**：
+1. **纯浏览器档（零下载）**：延续 **R78** 的浏览器 WASM WebNode 端到端加密架构——将现有网页 VNC 扩展支持临时分享凭证（只读或按分享授权），并按同一模式在浏览器 WASM/JS 侧支持 SSH 网页终端（如 `xterm.js` + WASM SSH 客户端）与网页服务。**禁止在锚点提供明文 WebSocket→TCP 桥**，避免破坏端到端加密与最小信任边界。
+2. **agent 凭据档（桌面原始 TCP/UDP）**：复用现有 `nexus agent issue --grant 'svc.connect@...'` + `NEXUS_AGENT=... nexus connect <设备>/<服务> --listen`（最小权限 + TTL + 可 revoke）。补齐分享落地页引导：通过自定义协议（如 `nexus://`）或明确复制命令引导本机 CLI 连接（避免依赖易受浏览器 PNA/混合内容拦截的 localhost 无鉴权探活），未安装时引导下载同一份标准安装包。
+3. **手机档（App 统一客户端）**：受 Android W^X 与 iOS 限制，不另做独立 helper 二进制，由 Nexus App 统一承接分享链接确认、凭证隔离存储与进程内 VPN/转发。
 
-### C6. Android VPN 的 DNS 劫持与 .internal 全局解析
-**背景**：Android App VPN 已 `addDnsServer("198.18.0.2")`，但实测 Moonlight 解析 `win-xiangcui.internal` 报 no address（当时手机节点离线所致，但 DNS 链路未验证过完整闭环）。`.internal` 解析目前只保证跑 nexus CLI 的设备可用。
+### C6. Android VPN 的 DNS 诊断闭环与设备级 `.internal` 解析
+**实测根因澄清**：
+- 原实测中 Moonlight 解析 `<win-host>.internal`（两段式域名）报 no address，**并非仅仅因为节点离线**——核对 `crates/nexus-net-core/src/lib.rs::route::decide` 与 `crates/nexus-runtime/src/lib.rs::answer_dns`，当前仅支持三段式 `<服务>.<设备>.internal`，两段式 `<设备>.internal` 无论节点在线与否都会被判定为 `BadInternalName` 并直接返回 `NXDOMAIN`（[FEATURES.md](../FEATURES.md) R43 也注明“设备的稳定地址待按设备访问时再做”）。
+- 此外，`answer_dns` 已实现非接管域名调用 `self.system.resolve` 透传上游（解析失败返回 `NXDOMAIN`/`SERVFAIL`，并非静默丢弃）；但 Android 若启用系统 Private DNS（DoT 853）可能在非全接管模式下绕过 `198.18.0.2`，且 `.internal` 的 AAAA 查询目前返回空记录。
 
-**说明**：确保 VPN 模式下系统级 DNS 全部走 198.18.0.2，兜底：解析失败时透传上游而非丢弃；App 内增加"解析测试"诊断入口。验收标准：手机任意 App（Moonlight/Termius/浏览器）能直连 `<服务>.<设备>.internal`。
+**拆分为两项清晰需求**：
+1. **C6a — Android VPN DNS 闭环与诊断**：在现有 Android 诊断页补充真实的 DNS 解析探测入口（区分 `.internal` FakeIP 分配、上游透传结果、Private DNS 干扰提示），并在红蓝/模拟器及真机上端到端验证普通 App 访问 `<服务>.<设备>.internal`。
+2. **C6b — 设备级稳定虚拟地址 / 多端口服务（待立项）**：支持类似 Sunshine/Moonlight 这类单主机多端口（TCP+UDP）协议的访问模型——明确是否引入 `<设备>.internal` 设备级虚拟地址映射，或支持多端口服务组发布，同时守住服务级授权与审计边界（不得退化为无授权全端口裸放行）。
+
+### C7. Android App 终端会话 UI
+**背景**：核心网络层完整支持常驻终端会话（R04–R08、R66），但 Android App 目前无交互终端界面，手机端管理设备需额外安装 Termux。
+*(注：原稿标注“补 M3.6”不准确，M3.6 仅定义 R46 单 VPN 内网+出口共存。)*
+
+**说明**：在现有 `ManagementActivity` 的严格 CSP WebView 架构下新增终端标签页，复用仓库 `web/` 已用于 R30 的 `xterm.js` 终端渲染层，经本机桥接调用 daemon 的 `CtlRequest::Attach` / `SessionList` / `SessionKill`（无需 Android 本地 PTY/JNI PTY，终端 PTY 位于远端目标设备），并与 A1 的管理界面统一维护。
 
 ### C8. Android 设备能力发布——插件化 + MCP 暴露（摄像头/麦克风/传感器/剪贴板）
-**背景**：手册已有雏形（网页节点可经逐项同意开放浏览器设备的摄像头/麦克风/位置），但 Android App 应作为能力的原生持有者做得更深。用户需求："Android 端支持网页网关的功能，比如共享摄像头、传感器、麦克风"，并提议做成**插件**（对照 GitHub 的 Android MCP 项目——把设备能力包成 MCP tools 给 AI agent 用；但那些项目靠裸 ADB/无鉴权局域网，我们的身份/授权/隧道全是内建优势）。
+**背景**：网页节点已实现基础硬件能力发布（R72：摄像头/麦克风/位置，逐项同意）；Android App 作为原生设备持有者，可将传感器/摄像头/麦克风/剪贴板以统一授权模型同时暴露为 Nexus 服务与 MCP 工具（复用 R76 `nexus mcp` 与 agent 凭据/即时审批）。
 
-**说明**（双层插件架构，同一能力两种出口、一份授权）：
-- **① 设备端插件（App 内）**：`CapabilityProvider` 接口（Rust trait + JNI 注册）。内置插件：sensors / camera / mic / clipboard；后续可社区扩展：通知读取、OCR、通讯录、短信（验证码自动取回）等。每插件自带权限声明与 UI 描述；App 核心只含接口+授权框架，能力按需启用（学 Termux:API 插件模型）
-- **② 网络暴露层（一份授权两种出口）**：
-  - a. nexus 服务形态：`cam.<手机>.internal`（程序/浏览器消费），传输走 RPC 流（端到端加密，不经锚点）
-  - b. **MCP 工具形态**：`device_camera_snap` / `device_sensors_read` / `device_clipboard_get` —— 走现成 nexus mcp + agent 凭据 grant，**能力直接成为 AI agent 可调用的工具**（如 Hermes"看一眼冰箱"→ agent 拍照返回）。授权零新增：cap grant + TTL + 审计
-- **四层安全模型**（授权框架核心内置，不可插件化）：
-  1. Android 系统权限；App 须前台服务运行（Android 14 强制 = 能力在线开关）
-  2. Nexus 授权：写入名册签名（`cap.camera@<设备>` grant 模型）
-  3. 逐次同意三档：每次弹窗（敏感默认）/会话记住/永久；访问实时显示（Android 隐私指示器 + App 内日志）
-  4. 审计：谁/何时/什么能力/哪条连接，与 Vault 审计同级
-- **生命周期**：能力随前台服务启停；App 被杀自动下线；名册显示"能力离线"
-- **UI**：并入 A1 WebView 架构——"我的设备能力"页：插件列表、授权矩阵、实时指示、审计入口
-- **实施顺序**：sensors 插件 → MCP 暴露（先打通"agent 调用设备能力"闭环）→ camera 快照 → mic → clipboard → 第三方插件接口开放
-- **Android agent 宿主形态**（统一架构）：Android 上"起 agent 程序"的合法路径是**App 内嵌**——agent 代码打进 APK（W^X 只禁运行时下载执行，不禁 APK 自带代码），App = daemon（设备身份）+ agent 宿主（agent 凭据，Android Keystore 加密存储）。App 内组件/插件以凭据连接其他设备，与 PC 的 agent 程序（库内嵌 nexus-runtime）、CLI 三者共用同一 RPC 通道与 grant 模型。Termux 是当前跑第三方 agent 的替代路径。远期：App 作为本地 broker（localhost 接口/intent）让第三方 App 间接用网——即"Nexus 做成 Android 平台服务"
-
-### C7. Android App 终端会话 UI（补 M3.6）
-**背景**：Android 网络层支持终端会话（libnexus 核心完整），但 App 无 UI，用户原话"发布服务里面只有 http 没看到终端"。手机想看/管设备必须装 Termux。
-
-**说明**：App 增加终端标签页（Xterm.js WebView 或 JNI pty + 终端视图），连接 `nexus ssh` 同款会话；配合 A1 的本地 UI 一起做。
+**架构要点（大需求，实施前须拆分为阶段性 R 编号）**：
+- **① 设备端插件接口**：`CapabilityProvider`（Rust trait + JNI 注册），内置 `sensors` / `camera` / `mic` / `clipboard`，核心仅持接口与授权框架，能力按需启用。
+- **② 同一授权两种出口**：
+  - Nexus 服务形态（端到端加密 RPC 流，不经锚点）；
+  - MCP 工具形态（如 `device_sensors_read` / `device_camera_snap` / `device_clipboard_get`），直接复用 `nexus mcp` + agent grant + R95–R99 即时审批与审计。
+- **③ 四层安全模型（核心内置，不可插件化绕过）**：
+  1. Android 运行时权限 + Android 14+ 对应前台服务类型声明（`camera` / `microphone` / `location` 等须在 `AndroidManifest.xml` 显式声明并在运行时满足系统前台条件）；
+  2. Nexus 能力授权（签名 grant，如 `cap.camera@<设备>`）；
+  3. 逐次同意三档（敏感能力默认每次弹窗 / 会话记住 / 永久）+ 系统隐私指示器与 App 内实时状态；
+  4. 同 Vault 级别的访问审计日志。
+- **④ Android agent 宿主演进**：遵循 Android W^X 限制，App 内嵌组件以受限 agent 凭据（Android Keystore 保护）复用同一 RPC 与 grant 模型；远期再评估本地受控 broker 形态。
+- **建议顺序**：`sensors` 插件 → MCP 闭环验证 → `camera` 快照 → `mic` → `clipboard` → 第三方插件扩展。
 
 ---
 
 ## D. 稳定性与运维
 
-### D8. daemon 保活（管理设备自愈）
-**背景**：沙箱管理设备 daemon 曾被 SIGTERM 回收（exit 143）导致全网"群龙无首"片刻；用户多次感知"总是掉线"。
+### D8. daemon 系统级保活安装
+**背景**：无守护管理时，沙箱或服务器上的管理设备 daemon 一旦收到 `SIGTERM` 退出会导致管理平面中断。
 
-**说明**：提供 `nexus service install`（Linux systemd unit / Windows 计划任务或服务 / Android 前台服务保活），默认安装即自愈重启；`nexus status` 显示守护方式。
+**说明**：
+- 提供跨平台守护安装命令（Linux `systemd` user/system unit、Windows 计划任务/服务、macOS `launchd`），默认配置异常自动重启，并在 `nexus status` 中展示当前守护方式。
+- **命令命名约束**：`nexus service` 已被 R119 服务健康检查占用（`crates/nexus-cli/src/service_health.rs`：`nexus service health` / `health-check`）。为避免与“已发布服务”概念混淆，守护管理子命令应命名为 **`nexus daemon install / uninstall / status`**（或独立子命令如 `nexus autostart`）。
 
-### D9. 掉线根因：手机 VPN 被系统杀死
-**背景**：手机节点多次从名册消失（online:false），掉线主因是 Android 省电杀后台 + VPN 进程被回收。
-
-**说明**：App 检测自身被电池优化命中时，引导用户加白名单（首启弹一次说明）；VPN 断线自动重连 + 断连通知（通知栏常驻为 foreground service 已有，确认保活策略）。
-
----
-
-## E. 已讨论暂缓/待决策
-
-### E10. 多出口分流（升级原"出口节点实战"）
-**背景**：racknerd 可访问外网（google 200 已验证），`nexus exit on` + 路由 `--via` 可让全网设备经它出网。用户拍板"先不动"（大陆合规风险）。同时用户提出新场景：**家里 WiFi 慢时，把 PC 的一部分流量分给手机的蜂窝**——引出"多出口分流"的完整形态。
-
-**方案澄清（两种"提速"的本质区别）**：
-- **分流（可行 ✅）**：按规则把 PC 部分流量走手机蜂窝、其余走 WiFi——路由问题，Nexus 架构可承载
-- **汇聚（不现实 ❌）**：单连接叠加双路径带宽——需 MPTCP/QUIC multipath 两端支持，Android 内核基本无 MPTCP，协议层硬约束，不做
-
-**实现基础（三块，两块已存在）**：
-1. 手机已是完整节点；Android `VpnService.setUnderlyingNetworks()` 可指定"转发的流量走蜂窝"，手机自身流量继续走 WiFi——关键技术点，系统原生支持。**唯一的新代码**：App 的 exit 模式区分"自己的流量"与"替别人转发的流量"的底层网络选择
-2. PC 侧已有 exit/route 框架：`nexus route add --via 23078rkd5c`（R108 自适应选路自动在"WiFi 直连"与"经手机蜂窝"间实测择优）
-3. 出口节点声明：手机在名册里标记"cellular-exit 可用 + 流量套餐余量"，管理设备推送路由时可视情况选择
-
-**实际效果预期（诚实版）**：
-- ✅ 有效：多连接应用（BT/下载器/视频分段/多标签）分流后总体验明显提升
-- ❌ 无效：单连接大文件下载、单线程测速——不会变快
-- ⚠️ 代价：蜂窝流量消耗、手机发热耗电；蜂窝延迟高于宽带，交互式应用（游戏/会议）不分给蜂窝（R108 自适应会自动避开慢路径）
-
-**实施顺序**：racknerd 海外出口（E10 原内容，等合规时机）→ 手机蜂窝出口（App exit 模式 + underlying networks）→ 多出口自适应统一到 R108
-**关联**：R108 自适应选路（已实现）是分流体验的核心——多出口只是给它增加候选池
-
-### E11. 大陆访客侧分享链接可达性
-**背景**：bewith.link（锚点）被 GFW SNI 阻断，分享链接/网页节点大陆直连不可用；但 racknerd 上已有自建 relay+pkarr（127.0.0.1:3340），存在"换锚点域名/换 IP"解法。待用户提供新域名后部署。
-
-### E12. EasyTier 中心冗余（已实施）
-**背景**：原中心 192.3.53.155:11010 大陆链路不稳曾致全网离线。
-**现状**：已改为双中心（腾讯 VPS :18080 + racknerd :11010），全网 12 台恢复。此条关闭。
+### D9. Android 后台保活与 VPN 状态准确性
+**现状核对**：`android/src/link/bewith/nexus/NexusVpnService.java` 已使用 `START_STICKY`、前台服务（`FOREGROUND_SERVICE_TYPE_SPECIAL_USE`）与 `VPN_ENABLED` 持久化标记，但实测手机节点仍易被 OEM 省电策略杀死，且存在以下具体缺口：
+1. 缺少电池优化白名单检测与首次启动引导（`PowerManager.isIgnoringBatteryOptimizations`）；
+2. 前台常驻通知文案写死为 `"已连接"`（`NexusVpnService.java`），实际在断连、重连中或未入网状态下仍显示“已连接”，需改为反映真实连接状态并在异常断连时给出提示；
+3. 补齐开机/Always-on VPN 恢复自拉起与断线自动重连；
+4. 归入 [#43](https://github.com/medivhc/nexus-next/issues/43) 的真机 OEM/Doze 独立验收（不可用 redroid/AOSP 结果替代）。
 
 ---
 
-## 附：实测验证过的能力基线（不需要再做）
-组网 7 节点（直连 2ms～中继 1.9s）、exec、`nexus ssh --session` 常驻会话、publish（tcp/http/udp）、统一入口 `<svc>.<node>.internal`、share（http）、drive 版本化、Vault 按条目授权+审计、agent 凭据+MCP 20 工具、Android 推文件、Windows 一键部署（计划任务）。
+## E. 暂缓 / 待决策项
+
+### E10. 多出口分流与手机蜂窝出口（暂缓）
+**背景**：海外 VPS 出口功能（R42、R107）本身已可用，出于合规考量暂不在日常默认启用；另讨论过“家用 Wi-Fi 慢时，将 PC 部分多连接流量经手机蜂窝出口分流”的场景。
+
+**技术可行性与真实工作量澄清**：
+- **只做多连接分流，不做单连接汇聚**：不做 MPTCP / QUIC Multipath 带宽叠加（Android 内核普遍无 MPTCP）。分流只对多连接/多标签/并发下载有收益，单连接测速与单流大文件下载不会提速。
+- **Android 蜂窝出口的真实实现机制（修正原 API 误判）**：
+  - `VpnService.setUnderlyingNetworks()` 仅用于向系统声明整个 VPN 接口关联的底层网络，**无法**单独把“替他人转发的出口流量”导向蜂窝同时保持“手机自身流量走 Wi-Fi”。
+  - 实际需要：通过 `ConnectivityManager.requestNetwork(TRANSPORT_CELLULAR)` 获取蜂窝 `Network` 句柄（注意这与 R104 默认平衡模式“有 Wi-Fi 时不保持蜂窝”存在功耗冲突，需显式开启），并在 Rust/JNI 出口转发侧对**每一条替远端转发的 TCP/UDP 出站 socket** 调用 `cellularNetwork.bindSocket(fd)` 与 `VpnService.protect(fd)`。
+- **R108 自适应选路的真实前置缺口**：
+  - 当前 `crates/nexus-runtime/src/adaptive.rs`（R108）**仅测量 TCP 建连耗时**，且代码中 `goodput_kbps: 0` 与 `metered: false` 均为硬编码、UDP 尚未接入。要支撑多出口带宽分流并避免误把大流量切到计费蜂窝，必须先扩展 R108 的吞吐/计费感知与 UDP 选路，同时始终服从 R107 硬约束（先合法出口、再选路径）。
+
+### E11. 大陆访客侧分享链接可达性（运维部署待办）
+**背景**：原测试锚点域名 `<anchor-domain>` 在大陆直连受阻，导致分享链接与网页节点访客侧不可达；海外节点 `<overseas-vps>` 上已验证自建 relay + pkarr 可运行，待准备可达的新锚点域名与入口部署后再行验证。
+
+---
+
+## 附：实测验证过的能力基线（无需重做）
+
+- **截至 `v0.2.0` 实测确认**：多节点组网（直连与中继）、`exec`、`nexus ssh --session` 常驻会话、`publish`（`tcp`/`http`/`udp`）、统一入口 `<服务>.<设备>.internal`、`share`（`http`）、Drive 版本化同步、Vault 按条目授权与审计、agent 凭据 + MCP（20 个工具）、Android 文件同步、Windows 部署运行。
+- **截至 `v0.3.0`（`main@06ed89e`）新增已合入能力**：服务级可达性与延迟诊断（R119）、单连接路由/出口/路径归因（R120）、跨平台管理 UI 框架（R121）、审批入网与自建发现服务（R122–R123，官方生产托管发现尚未部署）、跨平台节点远程诊断与版本化联网策略下发/回滚（R124–R125）。
+- *注：上述“实测确认”仅记录个人网络验证经验；各环境正式自动化与真机验收状态一律以 [docs/requirements-matrix.md](requirements-matrix.md) 及 `docs/feature-points/` 中的验收记录为准。*
