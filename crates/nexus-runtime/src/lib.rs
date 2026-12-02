@@ -1210,9 +1210,18 @@ impl<T: Transport, S: System> Node<T, S> {
                     Response::Ok
                 }
                 Err(e) if matches!(e.code, ErrorCode::InvalidInput) => {
-                    // 不比本机新：名册不用更新，但名册里的设备重启后地址可能变了（M7.2），记下它给的地址。
+                    // 不比本机新或仍持有轮换前的旧根：名册不用更新，但名册里的设备重启后地址可能变了（M7.2）。
                     if self.roster().is_some_and(|r| r.device(peer).is_some()) {
-                        let _ = self.learn_hints(addrs);
+                        let same_root = self.trust.borrow().root == Some(roster.roster.root);
+                        if same_root {
+                            let _ = self.learn_hints(addrs);
+                        } else {
+                            let own: Vec<(NodeId, String)> = addrs.iter().filter(|(id, _)| *id == peer).cloned().collect();
+                            let _ = self.learn_hints(&own);
+                        }
+                        if !same_root || roster.roster.version < self.roster_version() {
+                            let _ = self.push_tx.send(peer);
+                        }
                     }
                     Response::Ok
                 }
@@ -1514,21 +1523,34 @@ impl<T: Transport, S: System> Node<T, S> {
         body: Request,
     ) -> io::Result<(Response, Option<nexus_core_proto::PathKind>)> {
         // 建连和发送有自己的时限；等回应的时限由调用方定（agent 的请求可能要等审批，M12.1）。
-        let send = async {
-            let conn = self.transport.connect(to, proto).await?;
-            let mut stream = conn.open_bi().await?;
-            conn.set_priority(&mut stream, body.class().priority());
-            let header = RequestHeader::new(self.roster_version(), principal, &body);
-            write_msg(&mut stream, &header).await?;
-            stream.shutdown().await?;
-            Ok::<_, io::Error>((conn, stream))
-        };
-        let (conn, mut stream) = tokio::time::timeout(REQUEST_TIMEOUT, send)
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "超时"))??;
-        let resp = read_response(&mut stream).await?;
-        drain(&mut stream).await;
-        Ok((resp, conn.path_kind()))
+        for retry_on_replace in [proto == Proto::Rpc, false] {
+            let conn = tokio::time::timeout(REQUEST_TIMEOUT, self.transport.connect(to, proto))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "超时"))??;
+            let send = async {
+                let mut stream = conn.open_bi().await?;
+                conn.set_priority(&mut stream, body.class().priority());
+                let header = RequestHeader::new(self.roster_version(), principal.clone(), &body);
+                write_msg(&mut stream, &header).await?;
+                stream.shutdown().await?;
+                Ok::<_, io::Error>(stream)
+            };
+            let mut stream = match tokio::time::timeout(REQUEST_TIMEOUT, send).await {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(_)) if retry_on_replace && self.transport.connection_replaced(to, &conn) => continue,
+                Ok(Err(e)) => return Err(e),
+                Err(_) if retry_on_replace && self.transport.connection_replaced(to, &conn) => continue,
+                Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "超时")),
+            };
+            let resp = match read_response(&mut stream).await {
+                Ok(resp) => resp,
+                Err(_) if retry_on_replace && self.transport.connection_replaced(to, &conn) => continue,
+                Err(e) => return Err(e),
+            };
+            drain(&mut stream).await;
+            return Ok((resp, conn.path_kind()));
+        }
+        unreachable!()
     }
 
     async fn push_roster(&self, to: NodeId) -> io::Result<()> {
@@ -2324,23 +2346,40 @@ impl<T: Transport, S: System> Node<T, S> {
         observe: bool,
     ) -> Result<(Response, <T::Conn as Connection>::Stream, SelectedPath), OpenError> {
         self.verify_cached_grant_if_present().map_err(OpenError::Remote)?;
-        let principal = self.principal_for(agent, to, &body).map_err(OpenError::Remote)?;
-        let priority = body.class().priority();
-        let open = async {
-            let conn = self.transport.connect(to.node_id, Proto::Rpc).await?;
-            let mut stream = conn.open_bi().await?;
-            conn.set_priority(&mut stream, priority);
-            let header = RequestHeader::new(self.roster_version(), principal, &body);
-            write_msg(&mut stream, &header).await?;
-            Ok::<_, io::Error>((conn, stream))
-        };
         let timed_out = || OpenError::Io(io::Error::new(io::ErrorKind::TimedOut, "超时"));
-        let (conn, mut stream) = tokio::time::timeout(REQUEST_TIMEOUT, open).await.map_err(|_| timed_out())?.map_err(OpenError::Io)?;
-        // agent 的请求可能在对方挂起等待审批（M12.1）：等回应的时限放宽到审批超时的上限。
-        let resp: Response =
-            tokio::time::timeout(reply_wait(agent), read_response(&mut stream)).await.map_err(|_| timed_out())?.map_err(OpenError::Io)?;
-        let path = if observe && matches!(&resp, Response::Ok) { conn.selected_path() } else { (None, None) };
-        Ok((resp, stream, path))
+        for retry_on_replace in [true, false] {
+            let principal = self.principal_for(agent, to, &body).map_err(OpenError::Remote)?;
+            let priority = body.class().priority();
+            let conn = tokio::time::timeout(REQUEST_TIMEOUT, self.transport.connect(to.node_id, Proto::Rpc))
+                .await
+                .map_err(|_| timed_out())?
+                .map_err(OpenError::Io)?;
+            let open = async {
+                let mut stream = conn.open_bi().await?;
+                conn.set_priority(&mut stream, priority);
+                let header = RequestHeader::new(self.roster_version(), principal, &body);
+                write_msg(&mut stream, &header).await?;
+                Ok::<_, io::Error>(stream)
+            };
+            let mut stream = match tokio::time::timeout(REQUEST_TIMEOUT, open).await {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(_)) if retry_on_replace && self.transport.connection_replaced(to.node_id, &conn) => continue,
+                Ok(Err(e)) => return Err(OpenError::Io(e)),
+                Err(_) if retry_on_replace && self.transport.connection_replaced(to.node_id, &conn) => continue,
+                Err(_) => return Err(timed_out()),
+            };
+            // agent 的请求可能在对方挂起等待审批（M12.1）：等回应的时限放宽到审批超时的上限。
+            let resp: Response = match tokio::time::timeout(reply_wait(agent), read_response(&mut stream)).await {
+                Ok(Ok(resp)) => resp,
+                Ok(Err(_)) if retry_on_replace && self.transport.connection_replaced(to.node_id, &conn) => continue,
+                Ok(Err(e)) => return Err(OpenError::Io(e)),
+                Err(_) if retry_on_replace && self.transport.connection_replaced(to.node_id, &conn) => continue,
+                Err(_) => return Err(timed_out()),
+            };
+            let path = if observe && matches!(&resp, Response::Ok) { conn.selected_path() } else { (None, None) };
+            return Ok((resp, stream, path));
+        }
+        unreachable!()
     }
 
     /// 调用方一侧：把命令行的输入送到执行端，把执行事件送回命令行，直到命令结束。
@@ -4153,7 +4192,7 @@ impl<T: Transport, S: System> Node<T, S> {
         self.roster_epoch.send_modify(|v| *v += 1);
         drop(_write);
         let (pushed, unreachable) = self.broadcast_roster(None).await;
-        self.vault_repush_all().await;
+        self.vault_repush_all(&unreachable).await;
         Ok(nexus_wire::RootRotateReport {
             old_root: old_pub,
             new_root: new_pub,
