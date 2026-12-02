@@ -13,6 +13,10 @@
 | R122 ✅ | 设备主动提交 PoP 入网申请、8 位 SAS 短认证串、管理员待审批队列（CLI 与 `apps/nexus-management` “入网审批”标签页复用同一后端）、设备绑定 `MembershipGrant`、五态生命周期与审计、防重放与过期/撤销 fail-closed（[PR #67](https://github.com/medivhc/nexus-next/pull/67)，保留 R62/R63 长短码） |
 | R123 ✅ | 官方兼容 `hosted` 模拟模式与用户自建 `self-hosted` 发现服务共用同一协议与代码库（`nexus discovery serve`、同端口兼容 `/pkarr/*`、`deploy/discovery/` Docker 部署）、发现服务宕机缓存续连、发现迁移不改变 `network_id`；**官方生产托管发现服务尚未部署（`NOT_RUN`）** |
 
+## 跨平台节点管理（R124–R125）
+
+R124 的目标能力、网络、应用、连接、日志、流量与延迟均可通过授权 RPC 查询。R125 支持目标预检、版本化策略、离线补发、回执、回滚，以及 Linux 受管服务和 Android 包级分流。Linux netns 与 Android redroid 已通过实际 TCP/UDP 验收。Android 实体机器的网络切换与 OEM 后台条件仍待验。 [PR #71](https://github.com/medivhc/nexus-next/pull/71) · [验收记录](feature-points/remote-node-management.md)
+
 ## 现状
 
 阶段 0–5 完成（R01–R61），阶段 6 完成两项易用性改进：短加入码（R62、R63）、恢复管理设备（R64）。

@@ -52,12 +52,12 @@
 - 发现服务不可用时，已获批且授权未过期的设备可凭缓存授权继续连接与重连；过期或已撤销设备严格 fail-closed。
 
 ### R124 跨平台节点能力与远程诊断
-- 状态：待实现（[需求与验收](docs/feature-points/remote-node-management.md)）
+- 状态：已实现（[PR #71](https://github.com/medivhc/nexus-next/pull/71)，[需求与验收](docs/feature-points/remote-node-management.md)）
 - 授权的管理节点可读取 Linux 和 Android 目标的能力、设备与网络状态、可共享的应用、连接和实际出口、日志、流量与延迟观测。目标节点按权限、平台支持及当前采集条件返回数据，标明采样点、时间和缺失原因。
 - 日志、连接及流量观测支持有界的增量读取。发起延迟探测需要单独授权，用户可以分辨节点 RPC 往返、路径 RTT、目标建连时间和 HTTP 首字节时间。
 
 ### R125 跨平台联网策略的下发、生效与回滚
-- 状态：待实现（[需求与验收](docs/feature-points/remote-node-management.md)）
+- 状态：已实现（[PR #71](https://github.com/medivhc/nexus-next/pull/71)，[需求与验收](docs/feature-points/remote-node-management.md)）
 - 授权的管理节点可为 Linux 和 Android 目标预检并下发版本化配置，包括路由、DNS、出口和按应用分流。目标验证身份、权限、版本、平台绑定和接管能力，报告是否允许热更新或需要 VPN 重建。
 - 管理端可查看每台设备的待下发版本、实际生效版本、失败原因和回滚结果。设备重连后补拉待应用版本，错误配置、权限撤销或过期版本不能覆盖有效配置。按应用分流以各平台实际验证的接管范围为准。
 
