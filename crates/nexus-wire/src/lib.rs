@@ -183,7 +183,9 @@ pub enum Request {
     /// R119: query a publisher-local sample, or open an explicitly requested probe.
     SvcHealth { name: String, probe: bool },
     Managed(management::ManagedRequest),
-    /// 连通性韧性（19.11，R126–R134）：连接配置、成员中继探测准入、转接、可达性和诊断。
+    /// 连通性韧性（19.11，R126–R135）：连接配置、成员中继探测准入、转接、可达性、诊断和经网关入网。
+    /// 网页节点（wasm32）不参与，也不编译它，省下页面体积（它是最后一个变体，编码不受影响）。
+    #[cfg(not(target_arch = "wasm32"))]
     Connectivity(connectivity::ConnectivityRequest),
 }
 
@@ -463,9 +465,9 @@ impl Request {
             | Request::ApprovalRevokeGrants { .. } => TrafficClass::Interactive,
             Request::ExecWithReason { .. } => TrafficClass::Normal,
             Request::WithReason { body, .. } => body.class(),
-            Request::ApprovalRules | Request::SvcHealth { .. } | Request::Managed(_) | Request::Connectivity(_) => {
-                TrafficClass::Interactive
-            }
+            Request::ApprovalRules | Request::SvcHealth { .. } | Request::Managed(_) => TrafficClass::Interactive,
+            #[cfg(not(target_arch = "wasm32"))]
+            Request::Connectivity(_) => TrafficClass::Interactive,
         }
     }
 }
@@ -762,6 +764,8 @@ pub enum Response {
     /// R119: the publisher opened the TCP connection; HTTP starts at its configured path.
     ServiceHealthStarted(ServiceHealth),
     Managed(management::ManagedResponse),
+    /// 见 [`Request::Connectivity`]：网页节点不编译。
+    #[cfg(not(target_arch = "wasm32"))]
     Connectivity(connectivity::ConnectivityResponse),
 }
 
