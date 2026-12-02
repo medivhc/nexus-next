@@ -557,6 +557,43 @@ async fn exchange_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     Ok((status, body.to_bytes().to_vec()))
 }
 
+/// 中继健康检查（R127）：GET `<中继>/ping`，在 `timeout` 内回 200 才算活着。
+pub(crate) async fn relay_ping(relay_url: &str, tls: &rustls::ClientConfig, timeout: Duration) -> io::Result<()> {
+    let invalid_url = || io::Error::new(io::ErrorKind::InvalidInput, "中继地址无效");
+    let url = Url::parse(relay_url).map_err(|_| invalid_url())?;
+    let host = match url.host().ok_or_else(invalid_url)? {
+        url::Host::Ipv6(ip) => ip.to_string(),
+        host => host.to_string(),
+    };
+    let port = url.port_or_known_default().ok_or_else(invalid_url)?;
+    let request = Request::builder()
+        .method("GET")
+        .uri("/ping")
+        .header(HOST, &url[Position::BeforeHost..Position::AfterPort])
+        .header(CONNECTION, "close")
+        .body(Full::new(Bytes::new()))
+        .map_err(io::Error::other)?;
+    let status = tokio::time::timeout(timeout, async {
+        let stream = TcpStream::connect((host.as_str(), port)).await?;
+        if url.scheme() == "http" {
+            return exchange_request(stream, request).await;
+        }
+        let mut tls = tls.clone();
+        tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let server_name = rustls_pki_types::ServerName::try_from(host).map_err(|_| invalid_url())?;
+        let stream = tokio_rustls::TlsConnector::from(Arc::new(tls)).connect(server_name, stream).await?;
+        exchange_request(stream, request).await
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "中继健康检查超时"))??
+    .0;
+    if status == 200 {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("中继健康检查回应 HTTP {status}")))
+    }
+}
+
 async fn http_exchange(
     provider_url: &str,
     tls: Option<&rustls::ClientConfig>,

@@ -440,3 +440,121 @@ pub async fn probe_rendezvous(url: &str, ep: &Endpoint, seed: [u8; 32]) -> Endpo
         }
     }
 }
+
+/// 中继候选的健康状态（R127）：home relay 持续失败时把它暂时移出 RelayMap，让 iroh 立刻在其余候选里重选；
+/// 被移出的候选按退避做 TCP 探测，恢复后放回。
+#[derive(Default)]
+pub(crate) struct RelayHealth {
+    /// 全部配置的候选（启动时的、锚点、连接配置下发的）。
+    pub(crate) configured: Vec<RelayUrl>,
+    pub(crate) failing_since: HashMap<RelayUrl, Instant>,
+    /// 被移出的候选 → (下次探测时间, 退避)。
+    pub(crate) quarantined: HashMap<RelayUrl, (Instant, Duration)>,
+    pub(crate) events: Vec<nexus_fabric::FabricEvent>,
+    /// 连着、但 `/ping` 连续失败的次数（网络黑洞：连接还在，什么也过不去）。
+    pub(crate) ping_failures: HashMap<RelayUrl, u32>,
+}
+
+impl RelayHealth {
+    pub(crate) fn is_quarantined(&self, url: &RelayUrl) -> bool {
+        self.quarantined.contains_key(url)
+    }
+}
+
+/// 中继持续失败多久后移出候选。
+const RELAY_FAIL_GRACE: Duration = Duration::from_millis(1500);
+const RELAY_BACKOFF_MAX: Duration = Duration::from_secs(30);
+/// home relay 的应用层健康检查间隔、超时和判定失败的连续次数。
+const RELAY_PING_EVERY: Duration = Duration::from_millis(1500);
+const RELAY_PING_TIMEOUT: Duration = Duration::from_millis(1500);
+const RELAY_PING_FAILURES: u32 = 2;
+
+fn health_event(kind: &'static str, url: &RelayUrl, result: &'static str, detail: Option<String>) -> nexus_fabric::FabricEvent {
+    nexus_fabric::FabricEvent { kind, node: None, path: Some("relay"), candidate: Some(url.to_string()), result, detail }
+}
+
+async fn tcp_alive(url: &RelayUrl) -> bool {
+    let Some((host, port)) = host_port(url) else { return false };
+    matches!(tokio::time::timeout(Duration::from_millis(800), tokio::net::TcpStream::connect((host.as_str(), port))).await, Ok(Ok(_)))
+}
+
+/// 后台检查中继健康，直到端点关闭。
+pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>) {
+    let mut tick = tokio::time::interval(Duration::from_millis(500));
+    let mut ping_due = Instant::now();
+    loop {
+        tokio::select! {
+            _ = ep.closed() => return,
+            _ = tick.tick() => {}
+        }
+        let statuses = ep.home_relay_status().get();
+        // 连着的 home relay 也做应用层健康检查：黑洞时 TCP 连接不断，iroh 发现不了。
+        if ping_due.elapsed() >= RELAY_PING_EVERY {
+            ping_due = Instant::now();
+            for s in statuses.iter().filter(|s| s.is_connected()) {
+                let url = s.url().clone();
+                let ok = crate::discovery::relay_ping(url.as_str(), ep.tls_config(), RELAY_PING_TIMEOUT).await.is_ok();
+                let mut h = health.lock().unwrap_or_else(|e| e.into_inner());
+                if ok {
+                    h.ping_failures.remove(&url);
+                } else {
+                    *h.ping_failures.entry(url).or_insert(0) += 1;
+                }
+            }
+        }
+        let now = Instant::now();
+        let mut to_remove = Vec::new();
+        {
+            let mut h = health.lock().unwrap_or_else(|e| e.into_inner());
+            for s in statuses.iter() {
+                let url = s.url().clone();
+                let ping_dead = h.ping_failures.get(&url).copied().unwrap_or(0) >= RELAY_PING_FAILURES;
+                if !ping_dead && (s.is_connected() || s.last_error().is_none()) {
+                    h.failing_since.remove(&url);
+                    continue;
+                }
+                let since = if ping_dead { now - RELAY_FAIL_GRACE } else { *h.failing_since.entry(url.clone()).or_insert(now) };
+                let alternatives = h.configured.iter().filter(|u| **u != url && !h.quarantined.contains_key(*u)).count();
+                if now.duration_since(since) >= RELAY_FAIL_GRACE && alternatives > 0 && h.configured.contains(&url) {
+                    let detail = if ping_dead {
+                        Some("连接还在但健康检查连续失败（网络黑洞）".to_string())
+                    } else {
+                        s.last_error().map(|e| format!("{e:#}"))
+                    };
+                    h.failing_since.remove(&url);
+                    h.ping_failures.remove(&url);
+                    h.quarantined.insert(url.clone(), (now + Duration::from_secs(1), Duration::from_secs(1)));
+                    h.events.push(health_event("relay.candidate.unhealthy", &url, "failed", detail));
+                    to_remove.push(url);
+                }
+            }
+        }
+        for url in to_remove {
+            ep.remove_relay(&url).await;
+        }
+        let due: Vec<RelayUrl> = {
+            let h = health.lock().unwrap_or_else(|e| e.into_inner());
+            h.quarantined.iter().filter(|(_, (next, _))| *next <= now).map(|(u, _)| u.clone()).collect()
+        };
+        for url in due {
+            let alive = tcp_alive(&url).await && crate::discovery::relay_ping(url.as_str(), ep.tls_config(), RELAY_PING_TIMEOUT).await.is_ok();
+            let still_configured = {
+                let mut h = health.lock().unwrap_or_else(|e| e.into_inner());
+                let configured = h.configured.contains(&url);
+                if alive || !configured {
+                    h.quarantined.remove(&url);
+                    if configured {
+                        h.events.push(health_event("relay.candidate.recovered", &url, "recovered", None));
+                    }
+                } else if let Some((next, backoff)) = h.quarantined.get_mut(&url) {
+                    *backoff = (*backoff * 2).min(RELAY_BACKOFF_MAX);
+                    *next = Instant::now() + *backoff;
+                }
+                configured
+            };
+            if alive && still_configured {
+                ep.insert_relay(url.clone(), Arc::new(iroh::RelayConfig::new(url, None))).await;
+            }
+        }
+    }
+}

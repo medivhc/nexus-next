@@ -123,6 +123,9 @@ pub struct IrohTransport {
     transit: transit::Transit,
     #[cfg(not(target_arch = "wasm32"))]
     admission: pool::Admission,
+    /// 中继候选的健康状态（R127），后台任务维护。
+    #[cfg(not(target_arch = "wasm32"))]
+    health: std::sync::Arc<std::sync::Mutex<pool::RelayHealth>>,
 }
 
 fn io_err(e: impl std::fmt::Display) -> io::Error {
@@ -226,6 +229,14 @@ impl IrohTransport {
         };
         #[cfg(not(target_arch = "wasm32"))]
         transit.set_me(me);
+        #[cfg(not(target_arch = "wasm32"))]
+        let health = {
+            let h = std::sync::Arc::new(std::sync::Mutex::new(pool::RelayHealth { configured: relay.clone(), ..Default::default() }));
+            if tokio::runtime::Handle::try_current().is_ok() {
+                tokio::spawn(pool::monitor_relays(ep.clone(), h.clone()));
+            }
+            h
+        };
         Ok(Self {
             ep,
             me,
@@ -248,7 +259,32 @@ impl IrohTransport {
             transit,
             #[cfg(not(target_arch = "wasm32"))]
             admission: pool::Admission::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            health,
         })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn sync_health(&self) {
+        let all: Vec<RelayUrl> = self.relay.borrow().iter().chain(self.pool_relays.borrow().iter()).cloned().collect();
+        self.health.lock().unwrap_or_else(|e| e.into_inner()).configured = all;
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn sync_health(&self) {}
+
+    /// 缓存的连接正经由一个已判定失败、移出候选的中继：丢掉它，重新拨号时走其余候选。
+    #[cfg(not(target_arch = "wasm32"))]
+    fn cached_path_dead(&self, conn: &IrohConnection) -> bool {
+        let paths = conn.paths();
+        let Some(selected) = paths.iter().find(|p| p.is_selected()) else { return false };
+        let iroh::TransportAddr::Relay(url) = selected.remote_addr() else { return false };
+        self.health.lock().unwrap_or_else(|e| e.into_inner()).is_quarantined(url)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn cached_path_dead(&self, _conn: &IrohConnection) -> bool {
+        false
     }
 
     /// 成员中继的准入名单（R129）：`daemon --serve-relay` 用它启动中继。
@@ -324,8 +360,11 @@ impl Transport for IrohTransport {
         if proto == Proto::Rpc {
             let cached = self.conns.borrow().get(&to).cloned();
             if let Some(cached) = cached {
-                if cached.conn.close_reason().is_none() {
+                if cached.conn.close_reason().is_none() && !self.cached_path_dead(&cached.conn) {
                     return Ok(IrohConn { conn: cached.conn, remote: to, scheduling: self.scheduling });
+                }
+                if cached.conn.close_reason().is_none() {
+                    cached.conn.close(0u32.into(), b"relay failed over");
                 }
                 self.conns.borrow_mut().remove(&to);
             }
@@ -564,6 +603,7 @@ impl Transport for IrohTransport {
         // 锚点只提供中继，不提供 QUIC 地址发现。
         self.ep.insert_relay(url.clone(), std::sync::Arc::new(iroh::RelayConfig::new(url.clone(), None))).await;
         self.relay.borrow_mut().push(url);
+        self.sync_health();
         Ok(())
     }
 
@@ -588,6 +628,7 @@ impl Transport for IrohTransport {
             }
         }
         *self.pool_relays.borrow_mut() = parsed;
+        self.sync_health();
         Ok(())
     }
 
@@ -600,11 +641,19 @@ impl Transport for IrohTransport {
                 continue;
             }
             let status = statuses.iter().find(|s| s.url() == &url);
+            #[cfg(not(target_arch = "wasm32"))]
+            let quarantined = self.health.lock().unwrap_or_else(|e| e.into_inner()).is_quarantined(&url);
+            #[cfg(target_arch = "wasm32")]
+            let quarantined = false;
             out.push(nexus_fabric::RelayRuntime {
                 url: url.to_string(),
                 home: status.is_some(),
                 connected: status.is_some_and(|s| s.is_connected()),
-                last_error: status.and_then(|s| s.last_error().map(|e| format!("{e:#}"))),
+                last_error: if quarantined {
+                    Some("持续失败，已暂时移出候选，正在退避探测".to_string())
+                } else {
+                    status.and_then(|s| s.last_error().map(|e| format!("{e:#}")))
+                },
             });
         }
         for s in statuses.iter() {
@@ -709,7 +758,9 @@ impl Transport for IrohTransport {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn take_events(&self) -> Vec<nexus_fabric::FabricEvent> {
-        self.transit.take_events()
+        let mut events = std::mem::take(&mut self.health.lock().unwrap_or_else(|e| e.into_inner()).events);
+        events.extend(self.transit.take_events());
+        events
     }
 
     fn active_peers(&self) -> Vec<(NodeId, &'static str, Option<u32>)> {
