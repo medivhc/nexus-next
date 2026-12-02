@@ -163,12 +163,12 @@
 
 | 需求 | 功能 | 实现状态 | 相关 Issue | 相关 PR | 验收边界与备注 |
 | --- | --- | --- | --- | --- | --- |
-| R136 | 审批与询问的推送唤醒 | 待实现 | — | — | 需求已定义。真实 FCM 送达需带 Google Play 服务的设备（redroid 无 GMS）；官方推送中继未部署。 |
-| R137 | 生物识别确认的硬件签名审批 | 待实现 | — | — | 需求已定义。StrongBox 需真机。 |
-| R138 | Vault 秘密按本人签名释放 | 待实现 | — | — | 需求已定义，依赖 R137。 |
-| R139 | `ask_human` 结构化询问 | 待实现 | — | — | 需求已定义。 |
-| R140 | Android 上的 agent 收件箱 | 待实现 | — | — | 需求已定义。 |
-| R141 | Android 按次调用的手机传感器 | 待实现 | — | — | 需求已定义。真实摄像头与麦克风需真机。 |
+| R136 | 审批与询问的推送唤醒 | 待实现 | [#77](https://github.com/medivhc/nexus-next/issues/77) | — | 需求已定义。真实 FCM 送达需带 Google Play 服务的设备（redroid 无 GMS）；官方推送中继未部署。 |
+| R137 | 生物识别确认的硬件签名审批 | 待实现 | [#77](https://github.com/medivhc/nexus-next/issues/77) | — | 需求已定义。StrongBox 需真机。 |
+| R138 | Vault 秘密按本人签名释放 | 待实现 | [#77](https://github.com/medivhc/nexus-next/issues/77) | — | 需求已定义，依赖 R137。 |
+| R139 | `ask_human` 结构化询问 | 待实现 | [#77](https://github.com/medivhc/nexus-next/issues/77) | — | 需求已定义。 |
+| R140 | Android 上的 agent 收件箱 | 待实现 | [#77](https://github.com/medivhc/nexus-next/issues/77) | — | 需求已定义。 |
+| R141 | Android 按次调用的手机传感器 | 待实现 | [#77](https://github.com/medivhc/nexus-next/issues/77) | — | 需求已定义。真实摄像头与麦克风需真机。 |
 
 ## 需求追踪规则
 
