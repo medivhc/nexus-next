@@ -7,13 +7,16 @@
   3. U07/U12 Clash 规则子集导入（DOMAIN 精确匹配 + REJECT 拦截 + 忽略 SCRIPT）、静态审计与 LKG 一键回滚
   4. U02 Android app_bypass.txt 应用绕过 VPN 真实流量生效（含防环路自排除）
   5. U10/N2 5 秒内快速停止 VPN 回退
+  6. R147 前台通知显示真实状态（正在连接… → 已连接 · x/y 台设备在线），不是写死的“已连接”；
+     用户停用后发开机广播不自启；开着 VPN 时开机广播与应用升级（install -r）后自启
 
 用法：python3 tools/android_n1_n2_e2e.py [--serial emulator-5554]
 """
-# covers: R41, R42, R43, R46, R87, R91, R101, R102, R103, R104
+# covers: R41, R42, R43, R46, R87, R91, R101, R102, R103, R104, R147
 import argparse
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -232,6 +235,36 @@ class Runner:
         self.home("device", "approve", join["code"], "--name", "phone")
         self.wait_home_online()
 
+    def nexus_notification_texts(self):
+        """通知栏里 Nexus 的通知文字（dumpsys notification 的 android.text）。"""
+        out = self.adb("shell", "dumpsys", "notification", "--noredact", check=False)
+        texts, inside = [], False
+        for line in out.splitlines():
+            if "NotificationRecord(" in line:
+                inside = f"pkg={PKG}" in line
+            elif inside:
+                m = re.search(r"android\.text=\S+ \((.*)\)\s*$", line)
+                if m:
+                    texts.append(m.group(1))
+        return texts
+
+    def wait_log(self, needle, timeout):
+        deadline = time.time() + timeout
+        log = ""
+        while time.time() < deadline:
+            log = self.adb("logcat", "-d", "-s", "nexus:V", check=False)
+            if needle in log:
+                return log
+            time.sleep(1)
+        return log
+
+    def vpn_service_running(self):
+        out = self.adb("shell", "dumpsys", "activity", "services", PKG, check=False)
+        return "NexusVpnService" in out
+
+    def send_boot(self):
+        self.adb("shell", f"su 0 am broadcast --include-stopped-packages -a android.intent.action.BOOT_COMPLETED -p {PKG}", check=False)
+
     def check(self, cond, label, detail=""):
         if cond:
             print(f"通过  {label}")
@@ -241,6 +274,29 @@ class Runner:
 
     def run(self):
         self.failures = 0
+
+        # 0. R147：通知文字随真实状态变化（setup 里已入网、home 在线）
+        connected = re.compile(r"通知：已连接 · (\d+)/(\d+) 台设备在线")
+        log0 = ""
+        deadline = time.time() + 40
+        while time.time() < deadline:
+            log0 = self.adb("logcat", "-d", "-s", "nexus:V", check=False)
+            if connected.search(log0):
+                break
+            time.sleep(1)
+        m = connected.search(log0)
+        first = log0.find("通知：正在连接…")
+        self.check(
+            first >= 0 and m is not None and first < m.start(),
+            "R147 通知先显示“正在连接…”，入网后变为“已连接 · x/y 台设备在线”",
+            log0[-600:],
+        )
+        texts = self.nexus_notification_texts()
+        self.check(
+            any(re.match(r"已连接 · \d+/\d+ 台设备在线", t) for t in texts) and "已连接" not in texts,
+            "R147 dumpsys notification 里的常驻通知是真实状态（不是写死的“已连接”）",
+            str(texts),
+        )
 
         # 1. N2/U10：默认启动为 balanced 省电模式，不主动请求蜂窝
         log = self.adb("logcat", "-d", "-s", "nexus:V")
@@ -343,6 +399,42 @@ class Runner:
         time.sleep(2.5)
         dlog = self.adb("shell", f"su 0 tail -n 5 {APP_DIR}/daemon.log", check=False)
         self.check("nexus: 已停止" in dlog, "U12/N2 快速停止 VPN 回退成功（<5 秒）", repr(dlog))
+
+        # 6. R147：用户停用后开机广播不自启
+        self.adb("logcat", "-c")
+        self.send_boot()
+        time.sleep(6)
+        log6 = self.adb("logcat", "-d", "-s", "nexus:V", check=False)
+        self.check(
+            "已启动：" not in log6 and "自启（boot）" not in log6 and not self.vpn_service_running(),
+            "R147 用户停用 VPN 后发 BOOT_COMPLETED 不自启",
+            log6[-400:],
+        )
+
+        # 7. R147：开着 VPN 时进程被杀，开机广播后自启
+        self.start_phone_vpn()
+        self.adb("shell", "am", "force-stop", PKG, check=False)
+        time.sleep(2)
+        self.adb("logcat", "-c")
+        self.send_boot()
+        log7 = self.wait_log("已启动：", 25)
+        self.check(
+            "自启（boot）" in log7 and "已启动：" in log7,
+            "R147 用户开着 VPN 时 BOOT_COMPLETED 后自动启动",
+            log7[-400:],
+        )
+
+        # 8. R147：开着 VPN 时升级应用（install -r 触发 MY_PACKAGE_REPLACED）后自启
+        if not self.a.skip_install and os.path.exists(self.a.apk):
+            self.adb("logcat", "-c")
+            self.adb("install", "-r", "-g", "--no-incremental", self.a.apk, timeout=180)
+            log8 = self.wait_log("已启动：", 40)
+            self.check(
+                "自启（upgrade）" in log8 and "已启动：" in log8,
+                "R147 用户开着 VPN 时升级应用后自动恢复",
+                log8[-400:],
+            )
+        self.adb("shell", "am", "start", "-f", "0x20000000", "-n", f"{PKG}/.Automation", "--es", "action", "stop", check=False)
 
         print("全部通过" if self.failures == 0 else f"共 {self.failures} 项失败")
         return self.failures
