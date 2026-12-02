@@ -195,12 +195,9 @@ impl fmt::Display for ConnectivityError {
 
 /// 解析 `http(s)://主机[:端口][/路径]`，返回 (是否 TLS, 主机)。
 pub fn parse_service_url(url: &str) -> Option<(bool, &str)> {
-    let (rest, tls) = if let Some(r) = url.strip_prefix("https://") {
-        (r, true)
-    } else if let Some(r) = url.strip_prefix("http://") {
-        (r, false)
-    } else {
-        return None;
+    let (rest, tls) = match url.strip_prefix("https://") {
+        Some(r) => (r, true),
+        None => (url.strip_prefix("http://")?, false),
     };
     let authority = rest.split('/').next().unwrap_or("");
     if authority.is_empty() || authority.contains(['?', '#', '@', ' ']) || rest.contains([' ', '#']) {

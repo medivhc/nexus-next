@@ -85,12 +85,14 @@ struct State {
     events: Vec<FabricEvent>,
 }
 
+type InboundRx = mpsc::Receiver<(CustomAddr, Vec<u8>)>;
+
 /// 转接的共享状态，传输层和自定义传输共用。
 #[derive(Clone)]
 pub struct Transit {
     state: Arc<Mutex<State>>,
     inbound_tx: mpsc::Sender<(CustomAddr, Vec<u8>)>,
-    inbound_rx: Arc<Mutex<Option<mpsc::Receiver<(CustomAddr, Vec<u8>)>>>>,
+    inbound_rx: Arc<Mutex<Option<InboundRx>>>,
 }
 
 impl std::fmt::Debug for Transit {

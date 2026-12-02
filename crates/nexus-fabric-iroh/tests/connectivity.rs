@@ -116,7 +116,7 @@ async fn failover_case(fail: &str) {
     let (r2, _) = local_relay().await;
     let (url1, hole1) = blackholable(r1.http_addr().unwrap()).await;
     let (url2, hole2) = blackholable(r2.http_addr().unwrap()).await;
-    let mut servers = vec![Some(r1), Some(r2)];
+    let mut servers = [Some(r1), Some(r2)];
     let b = std::rc::Rc::new(relay_only(2, vec![url1.clone(), url2.clone()]).await);
     let a = relay_only(1, vec![url1.clone(), url2.clone()]).await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
