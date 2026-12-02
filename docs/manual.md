@@ -1093,7 +1093,7 @@ nexus manage events phone
 nexus manage probe phone published-web
 ```
 
-管理页的「跨节点管理」支持同一流程。节点往返、路径 RTT、服务建连和 HTTP 首字节时间分别显示。主动探测使用目标已经发布并配置检查的服务。日志按游标读取，可按级别或模块过滤并跟随后续记录。
+管理页的「跨节点管理」支持同一流程。节点往返、路径 RTT、服务建连和 HTTP 首字节时间分别显示。主动探测使用目标已经发布并配置检查的服务。日志可以按级别、模块、时间过滤并跟随后续记录。CLI 可用采样结果的 `next_cursor` 继续读取日志或新连接。
 
 从目标配置开始编辑，保留本次无需修改的字段。应用规则中的 `selector` 可写成 `{"android_package":"com.example.work"}` 或 `{"linux_service":"work.service"}`。对应的 `action` 例如 `{"route":{"Policy":"jp-vps"}}`，其中 `jp-vps` 来自同一份配置的出口策略。Linux 目标的 daemon 可通过 `--managed-service work.service=/run/netns/work` 绑定服务专用的网络命名空间。daemon 需要创建 TUN 的权限，接管前命名空间仅含回环接口。应用观察页可核对可用标识和实际连接。
 

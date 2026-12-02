@@ -22,6 +22,9 @@ pub enum ManageCmd {
         view: View,
         #[arg(long, default_value_t = 50)]
         limit: u32,
+        /// 连接视图中，读取上一个连接游标之后的新连接
+        #[arg(long)]
+        cursor: Option<String>,
     },
     /// 按游标读取结构化 Nexus 日志
     Events {
@@ -35,6 +38,12 @@ pub enum ManageCmd {
         level: Option<Level>,
         #[arg(long)]
         module: Option<String>,
+        /// 只包含此 Unix 毫秒时间及之后的事件
+        #[arg(long)]
+        since: Option<u64>,
+        /// 只包含此 Unix 毫秒时间之前的事件
+        #[arg(long)]
+        until: Option<u64>,
     },
     /// 对目标本机已发布的服务发起一次检查
     Probe { node: String, service: String },
@@ -184,16 +193,20 @@ impl ManageCmd {
 
         let (node, request) = match self {
             Self::Capabilities { node } => (node, R::GetCapabilities),
-            Self::State { node, view, limit } => {
-                (node, R::GetState { view: (*view).into(), limit: *limit })
-            }
-            Self::Events { node, cursor, limit, level, module } => (
+            Self::State { node, view, limit, cursor } => (node, R::GetState {
+                view: (*view).into(),
+                limit: *limit,
+                flow_cursor: cursor.as_deref().map(management::event_cursor).transpose()?,
+            }),
+            Self::Events { node, cursor, limit, level, module, since, until } => (
                 node,
                 R::GetEvents {
                     cursor: cursor.as_deref().map(management::event_cursor).transpose()?,
                     limit: *limit,
                     level: level.map(Into::into),
                     module: module.clone(),
+                    since: since.map(nexus_core_proto::Timestamp),
+                    until: until.map(nexus_core_proto::Timestamp),
                 },
             ),
             Self::Probe { node, service } => (

@@ -7,6 +7,7 @@ use nexus_net_core::route::{Decision, Matcher, Outbound};
 use nexus_net_core::{Host, Target};
 use nexus_sys::System;
 use nexus_wire::flow::{FlowDecision, FlowOutcome, FlowPathKind, FlowProtocol};
+use nexus_wire::management::EventCursor;
 use std::collections::VecDeque;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -62,6 +63,23 @@ impl FlowObservations {
             limit as usize
         };
         self.entries.iter().rev().take(limit).cloned().collect()
+    }
+
+    pub(crate) fn page(&self, cursor: Option<EventCursor>, boot: u64, limit: usize)
+        -> (Vec<FlowDecision>, EventCursor, bool)
+    {
+        let oldest = self.entries.front().map_or(self.last_id, |flow| flow.flow_id - 1);
+        let gap = cursor.is_some_and(|c| c.boot != boot || c.sequence < oldest || c.sequence > self.last_id);
+        let (flows, sequence) = if let Some(after) = cursor.filter(|_| !gap) {
+            let flows = self.entries.iter()
+                .filter(|flow| flow.flow_id > after.sequence)
+                .take(limit).cloned().collect::<Vec<_>>();
+            let sequence = flows.last().map_or(self.last_id, |flow| flow.flow_id);
+            (flows, sequence)
+        } else {
+            (self.recent(limit as u32), self.last_id)
+        };
+        (flows, EventCursor { boot, sequence }, gap)
     }
 
     pub(crate) fn get(&self, id: u64) -> Option<FlowDecision> {

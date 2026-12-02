@@ -444,13 +444,17 @@ impl<T: Transport, S: System> Node<T, S> {
                     ],
                 }))
             }
-            ManagedRequest::GetState { view, limit } => {
+            ManagedRequest::GetState { view, limit, flow_cursor } => {
+                if flow_cursor.is_some() && view != nexus_wire::management::StateView::Flows {
+                    return Err(err(ErrorCode::InvalidInput, "连接游标仅适用于连接视图"));
+                }
                 let platform = self.managed_platform_snapshot().platform;
                 Ok(ManagedResponse::State(self.managed_state(
                     view,
                     limit,
                     active_revision,
                     platform,
+                    flow_cursor,
                 )))
             }
             ManagedRequest::GetEvents {
@@ -458,12 +462,16 @@ impl<T: Transport, S: System> Node<T, S> {
                 limit,
                 level,
                 module,
-            } => Ok(ManagedResponse::Events(self.managed_events(
-                cursor,
-                limit,
-                level,
-                module.as_deref(),
-            ))),
+                since,
+                until,
+            } => {
+                if since.zip(until).is_some_and(|(start, end)| start >= end) {
+                    return Err(err(ErrorCode::InvalidInput, "日志结束时间必须晚于开始时间"));
+                }
+                Ok(ManagedResponse::Events(self.managed_events(
+                    cursor, limit, level, module.as_deref(), since, until,
+                )))
+            }
             ManagedRequest::RunProbe { service } => {
                 let sample = self.managed_probe(peer, &service).await?;
                 if self.require_management_scope(peer, scope)?.revision != grant.revision {

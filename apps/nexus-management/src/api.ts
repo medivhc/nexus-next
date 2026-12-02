@@ -183,9 +183,9 @@ type Commands = {
   rule_apply: { args: { rule: RuleDraft; preview: string }; result: { total: number } };
   rule_rollback: { args: {}; result: { ok: true } };
   managed_capabilities: { args: { device: string }; result: { capabilities: ManagedCapabilities } };
-  managed_state: { args: { device: string; view: StateView; limit: number }; result: { state: ManagedState } };
+  managed_state: { args: { device: string; view: StateView; limit: number; cursor?: string }; result: { state: ManagedState } };
   managed_events: {
-    args: { device: string; cursor?: string; limit: number; level?: EventLevel; module?: string };
+    args: { device: string; cursor?: string; limit: number; level?: EventLevel; module?: string; since?: number; until?: number };
     result: { events: ManagedEvents };
   };
   managed_probe: { args: { device: string; service: string }; result: { probe: ManagedServiceHealth } };

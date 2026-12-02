@@ -3,7 +3,7 @@
 use crate::{call, exit_for, path_str, Ctl, UnixCtl};
 use nexus_net_core::route::{audit_rules, Matcher, Outbound, Rule};
 use nexus_wire::management::{
-    EventCursor, EventLevel, ManagedRequest, ManagedResponse, ManagementScope, PolicyConfig,
+    EventCursor, EventLevel, ManagedRequest, ManagedResponse, ManagedState, ManagementScope, PolicyConfig,
     PolicyPreview, StateView, MAX_POLICY_BYTES,
 };
 use nexus_wire::{CtlRequest, CtlResponse, ServiceInfo};
@@ -57,13 +57,15 @@ pub enum Request {
     DiscoveryStatus {},
     DiscoveryMigrate { url: String, pinned_ca_sha256: Option<String> },
     ManagedCapabilities { device: String },
-    ManagedState { device: String, view: StateView, limit: u32 },
+    ManagedState { device: String, view: StateView, limit: u32, cursor: Option<String> },
     ManagedEvents {
         device: String,
         cursor: Option<String>,
         limit: u32,
         level: Option<EventLevel>,
         module: Option<String>,
+        since: Option<nexus_core_proto::Timestamp>,
+        until: Option<nexus_core_proto::Timestamp>,
     },
     ManagedProbe { device: String, service: String },
     ManagedPolicy { device: String, previous: bool },
@@ -227,16 +229,20 @@ pub async fn query<C: Ctl>(ctl: &C, request: Request) -> Result<Value, Error> {
         Request::ManagedCapabilities { device } => {
             managed_request(device, ManagedRequest::GetCapabilities)?
         }
-        Request::ManagedState { device, view, limit } => {
-            managed_request(device, ManagedRequest::GetState { view, limit })?
+        Request::ManagedState { device, view, limit, cursor } => {
+            managed_request(device, ManagedRequest::GetState {
+                view, limit, flow_cursor: cursor.as_deref().map(event_cursor).transpose()?,
+            })?
         }
-        Request::ManagedEvents { device, cursor, limit, level, module } => managed_request(
+        Request::ManagedEvents { device, cursor, limit, level, module, since, until } => managed_request(
             device,
             ManagedRequest::GetEvents {
                 cursor: cursor.as_deref().map(event_cursor).transpose()?,
                 limit,
                 level,
                 module,
+                since,
+                until,
             },
         )?,
         Request::ManagedProbe { device, service } => managed_request(
@@ -389,6 +395,10 @@ pub(crate) fn managed_json(response: CtlResponse) -> Result<Value, Error> {
                 "active_revision": event.active_revision,
             })).collect();
             json!({ "events": { "next_cursor": cursor, "gap": page.gap, "items": items } })
+        }
+        CtlResponse::Managed(ManagedResponse::State(ManagedState::Flows { observed_at, flows, next_cursor, gap })) => {
+            let cursor = format!("{}:{}", next_cursor.boot, next_cursor.sequence);
+            json!({ "state": { "flows": { "observed_at": observed_at, "flows": flows, "next_cursor": cursor, "gap": gap } } })
         }
         CtlResponse::Managed(response) => encode(response)?,
         CtlResponse::ManagedPolicyPending(pending) => {

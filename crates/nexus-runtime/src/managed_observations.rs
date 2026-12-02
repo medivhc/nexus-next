@@ -71,6 +71,8 @@ impl EventLog {
         limit: u32,
         level: Option<EventLevel>,
         module: Option<&str>,
+        since: Option<Timestamp>,
+        until: Option<Timestamp>,
     ) -> ManagedEventPage {
         let limit = bounded_limit(limit);
         let earliest = self.entries.front().map_or(self.sequence, |e| e.sequence - 1);
@@ -80,6 +82,8 @@ impl EventLog {
         let matches = |item: &&ManagedEvent| {
             level.is_none_or(|minimum| item.level >= minimum)
                 && module.is_none_or(|name| item.module == name)
+                && since.is_none_or(|minimum| item.observed_at >= minimum)
+                && until.is_none_or(|maximum| item.observed_at < maximum)
         };
         let mut items = if let Some(cursor) = cursor.filter(|_| !gap) {
             self.entries
@@ -250,6 +254,7 @@ impl<T: Transport, S: System> Node<T, S> {
         limit: u32,
         active_revision: u64,
         platform: Platform,
+        flow_cursor: Option<EventCursor>,
     ) -> ManagedState {
         let now = self.system.now();
         let limit = bounded_limit(limit);
@@ -303,13 +308,14 @@ impl<T: Transport, S: System> Node<T, S> {
                 ManagedState::Applications { observed_at: now, apps }
             }
             StateView::Flows => {
-                let mut flows = self.flow_records(limit as u32);
+                let boot = self.managed_observations.events.borrow().boot;
+                let (mut flows, next_cursor, gap) = self.flow_observations.borrow().page(flow_cursor, boot, limit);
                 for flow in &mut flows {
                     // Explanatory strings can contain addresses supplied by a local policy.
                     flow.decision_detail = None;
                     flow.path_id = None;
                 }
-                ManagedState::Flows { observed_at: now, flows }
+                ManagedState::Flows { observed_at: now, flows, next_cursor, gap }
             }
             StateView::Peers => {
                 let peers = self
@@ -399,8 +405,10 @@ impl<T: Transport, S: System> Node<T, S> {
         limit: u32,
         level: Option<EventLevel>,
         module: Option<&str>,
+        since: Option<Timestamp>,
+        until: Option<Timestamp>,
     ) -> ManagedEventPage {
-        self.managed_observations.events.borrow().page(cursor, limit, level, module)
+        self.managed_observations.events.borrow().page(cursor, limit, level, module, since, until)
     }
 
     pub(crate) fn observe_managed_interfaces(&self, interfaces: &[IfaceInfo]) {
@@ -480,18 +488,29 @@ mod tests {
     #[test]
     fn filtered_pages_preserve_unread_matches_and_advance_past_filtered_tail() {
         let mut log = EventLog::new(7);
-        let cursor = Some(log.page(None, 0, None, None).next_cursor);
+        let cursor = Some(log.page(None, 0, None, None, None, None).next_cursor);
         log.push(event(EventLevel::Info, "forwarding"));
         log.push(event(EventLevel::Warning, "forwarding"));
         log.push(event(EventLevel::Error, "policy"));
         log.push(event(EventLevel::Error, "forwarding"));
         log.push(event(EventLevel::Info, "network"));
-        let first = log.page(cursor, 1, Some(EventLevel::Warning), Some("forwarding"));
+        let first = log.page(cursor, 1, Some(EventLevel::Warning), Some("forwarding"), None, None);
         assert_eq!(first.items[0].sequence, 2);
         assert_eq!(first.next_cursor.sequence, 2);
-        let second = log.page(Some(first.next_cursor), 1, Some(EventLevel::Warning), Some("forwarding"));
+        let second = log.page(Some(first.next_cursor), 1, Some(EventLevel::Warning), Some("forwarding"), None, None);
         assert_eq!(second.items[0].sequence, 4);
         assert_eq!(second.next_cursor.sequence, 5);
+    }
+
+    #[test]
+    fn time_window_includes_the_start_and_excludes_the_end() {
+        let mut log = EventLog::new(7);
+        for time in [99, 100, 110, 120] {
+            log.push(ManagedEvent { observed_at: Timestamp(time), ..event(EventLevel::Info, "network") });
+        }
+        let page = log.page(None, 10, None, None, Some(Timestamp(100)), Some(Timestamp(120)));
+        assert_eq!(page.items.iter().map(|item| item.sequence).collect::<Vec<_>>(), [2, 3]);
+        assert_eq!(page.next_cursor.sequence, 4);
     }
 
     #[test]
@@ -506,13 +525,13 @@ mod tests {
             EventCursor { boot: 9, sequence: 0 },
             EventCursor { boot: 9, sequence: u64::MAX },
         ] {
-            let page = log.page(Some(cursor), u32::MAX, None, None);
+            let page = log.page(Some(cursor), u32::MAX, None, None, None, None);
             assert!(page.gap);
             assert_eq!(page.items.len(), MAX_PAGE);
             assert_eq!(page.next_cursor, EventCursor { boot: 9, sequence: MAX_EVENTS as u64 + 1 });
             assert!(page.items.windows(2).all(|w| w[0].sequence + 1 == w[1].sequence));
         }
-        let empty = log.page(Some(EventCursor { boot: 9, sequence: 1 }), 5, Some(EventLevel::Error), None);
+        let empty = log.page(Some(EventCursor { boot: 9, sequence: 1 }), 5, Some(EventLevel::Error), None, None, None);
         assert!(!empty.gap);
         assert!(empty.items.is_empty());
         assert_eq!(empty.next_cursor.sequence, MAX_EVENTS as u64 + 1);

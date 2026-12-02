@@ -3,7 +3,7 @@ import type { FormEvent } from "react";
 import { errorText, query } from "./api";
 import type { Device } from "./api";
 import type {
-  AppSelector, EventLevel, ManagedCapabilities, ManagedEvents, ManagedServiceHealth, ManagedState,
+  AppSelector, EventLevel, FlowPage, ManagedCapabilities, ManagedEvents, ManagedServiceHealth, ManagedState,
   ManagementScope, PolicyField, PolicyOperation, PolicyPreview, PolicySnapshot, RouteAction, StateView,
 } from "./managed-types";
 import { milliseconds, observationTime, pathKind, ServiceDiagnostics } from "./shared/ServiceDiagnostics";
@@ -86,7 +86,9 @@ export function ManagedNode({ device, devices }: { device: Device; devices: Devi
             </button>
           ))}
         </div>
-        <Response state={observed}>{({ state }) => <Observations value={state} />}</Response>
+        <Response state={observed}>{({ state }) => "flows" in state
+          ? <FlowPanel device={target} initial={state.flows} />
+          : <Observations value={state} />}</Response>
       </section>
       <Diagnostics device={target} displayName={device.name} capabilities={advertised} />
       <PolicyPanel device={target} capabilities={advertised} />
@@ -133,6 +135,7 @@ function Observations({ value }: { value: ManagedState }) {
     {value.applications.apps.map((app) => <li key={appName(app.selector)}>
       <strong>{appName(app.selector)}</strong>{app.visible_or_managed && <> · 可见或受管</>}
       <span className="muted">最近观测到联网 {observationTime(app.last_flow_at)}</span>
+      <span className="muted">系统进程状态未提供</span>
     </li>)}
   </Samples>;
   if ("flows" in value) return <Samples at={value.flows.observed_at} empty={!value.flows.flows.length}>
@@ -189,6 +192,32 @@ function Samples({ at, empty, children }: { at: number; empty: boolean; children
   </>;
 }
 
+function FlowPanel({ device, initial }: { device: string; initial: FlowPage }) {
+  const [page, setPage] = useState(initial);
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState("");
+  return <>
+    <button type="button" disabled={busy} onClick={async () => {
+      setBusy(true);
+      setNotice("");
+      try {
+        const { state } = await query("managed_state", { device, view: "flows", limit: 50, cursor: page.next_cursor });
+        if (!("flows" in state)) return;
+        const next = state.flows;
+        setPage(next.gap ? next : { ...next, flows: [...next.flows.slice().reverse(), ...page.flows].slice(0, 100) });
+        if (next.gap) setNotice("部分旧连接记录已不可读取，已刷新为目标当前记录。");
+        else if (!next.flows.length) setNotice("暂无新连接。");
+      } catch (error) {
+        setNotice(errorText(error));
+      } finally {
+        setBusy(false);
+      }
+    }}>读取新连接</button>
+    {notice && <p className="muted" role="status">{notice}</p>}
+    <Observations value={{ flows: page }} />
+  </>;
+}
+
 function Diagnostics({ device, displayName, capabilities }: { device: string; displayName: string; capabilities?: ManagedCapabilities }) {
   const [mode, setMode] = useState<"logs" | "probe">("logs");
   return <section className="panel" aria-label="日志与服务探测">
@@ -204,11 +233,15 @@ function Diagnostics({ device, displayName, capabilities }: { device: string; di
 function LogPanel({ device }: { device: string }) {
   const [level, setLevel] = useState<EventLevel | "">("");
   const [filter, setFilter] = useState("");
+  const [after, setAfter] = useState("");
+  const [before, setBefore] = useState("");
   const [result, setResult] = useState<ManagedEvents>();
   const [failure, setFailure] = useState("");
   const [busy, setBusy] = useState(false);
   const [followCursor, setFollowCursor] = useState<string>();
   const following = followCursor !== undefined;
+  const since = after ? Date.parse(after) : undefined;
+  const until = before ? Date.parse(before) : undefined;
 
   useEffect(() => {
     if (followCursor === undefined) return;
@@ -218,7 +251,7 @@ function LogPanel({ device }: { device: string }) {
     async function follow() {
       try {
         const { events } = await query("managed_events", {
-          device, level: level || undefined, module: filter.trim() || undefined, limit: 50, cursor,
+          device, level: level || undefined, module: filter.trim() || undefined, limit: 50, cursor, since, until,
         });
         if (stopped) return;
         cursor = events.next_cursor;
@@ -235,14 +268,14 @@ function LogPanel({ device }: { device: string }) {
       stopped = true;
       window.clearTimeout(timer);
     };
-  }, [device, filter, followCursor, level]);
+  }, [device, filter, followCursor, level, since, until]);
 
   async function fetchPage(next: boolean) {
     setBusy(true);
     setFailure("");
     try {
       const { events } = await query("managed_events", {
-        device, level: level || undefined, module: filter.trim() || undefined, limit: 50,
+        device, level: level || undefined, module: filter.trim() || undefined, limit: 50, since, until,
         cursor: next ? result?.next_cursor : undefined,
       });
       setResult((previous) => next ? mergeEvents(previous, events) : events);
@@ -258,6 +291,10 @@ function LogPanel({ device }: { device: string }) {
         <option value="">全部</option><option value="info">信息</option><option value="warning">警告</option><option value="error">错误</option>
       </select></label>
       <label className="field">模块<input value={filter} disabled={busy || following} onChange={(event) => { setFilter(event.target.value); setResult(undefined); }} /></label>
+      <label className="field">开始时间<input type="datetime-local" value={after} disabled={busy || following}
+        onChange={(event) => { setAfter(event.target.value); setResult(undefined); }} /></label>
+      <label className="field">结束时间<input type="datetime-local" value={before} disabled={busy || following}
+        onChange={(event) => { setBefore(event.target.value); setResult(undefined); }} /></label>
       <button type="button" disabled={busy || following} onClick={() => void fetchPage(false)}>读取日志</button>
       <button type="button" disabled={busy || following || !result} onClick={() => void fetchPage(true)}>读取后续事件</button>
       <button type="button" disabled={busy || !result} onClick={() => {

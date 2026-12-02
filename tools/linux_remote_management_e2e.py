@@ -292,9 +292,15 @@ def run(args, work):
         config = snapshot["config"]
         first = publish(admin, config, socks, snapshot["active_revision"], work, "initial")
         verify_pair(probes, "initial", ("first", "second"), events)
+        flow_page = admin("manage", "state", TARGET, "--view", "flows")["state"]["flows"]
+        cursor = flow_page["next_cursor"]
         swapped = publish(admin, config, socks[::-1], first["active_revision"], work, "swap")
         verify_pair(probes, "initial", ("first", "second"), events)
         verify_pair(probes, "swapped", ("second", "first"), events)
+        incremental = admin("manage", "state", TARGET, "--view", "flows", "--cursor", cursor)["state"]["flows"]
+        assert not incremental["gap"] and incremental["flows"], incremental
+        previous_ids = {flow["flow_id"] for flow in flow_page["flows"]}
+        assert previous_ids.isdisjoint(flow["flow_id"] for flow in incremental["flows"]), incremental
         rejected = publish(admin, config, ("Reject", socks[0]), swapped["active_revision"], work, "reject",
                            closes_flows=True)
         verify_pair(probes, "initial", (None, "second"), events)

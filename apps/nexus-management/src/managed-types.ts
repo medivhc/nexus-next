@@ -29,6 +29,13 @@ export interface ManagedCapabilities {
 
 export type ManagedServiceHealth = ServiceHealth & { service: string; protocol: string | null };
 
+export interface FlowPage {
+  observed_at: number;
+  flows: Flow[];
+  next_cursor: string;
+  gap: boolean;
+}
+
 export type ManagedState =
   | { summary: {
     info: { name: string; version: string; now: number; started_at: number };
@@ -45,7 +52,7 @@ export type ManagedState =
     observed_at: number;
     apps: { selector: AppSelector; last_flow_at: number | null; visible_or_managed: boolean }[];
   } }
-  | { flows: { observed_at: number; flows: Flow[] } }
+  | { flows: FlowPage }
   | { peers: {
     observed_at: number;
     peers: {

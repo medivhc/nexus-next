@@ -36,12 +36,15 @@ pub enum ManagedRequest {
     GetState {
         view: StateView,
         limit: u32,
+        flow_cursor: Option<EventCursor>,
     },
     GetEvents {
         cursor: Option<EventCursor>,
         limit: u32,
         level: Option<EventLevel>,
         module: Option<String>,
+        since: Option<Timestamp>,
+        until: Option<Timestamp>,
     },
     RunProbe {
         service: String,
@@ -220,6 +223,8 @@ pub enum ManagedState {
     Flows {
         observed_at: Timestamp,
         flows: Vec<FlowDecision>,
+        next_cursor: EventCursor,
+        gap: bool,
     },
     Peers {
         observed_at: Timestamp,
