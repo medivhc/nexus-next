@@ -402,6 +402,40 @@ pub struct RootRotateReport {
     pub unreachable: Vec<String>,
 }
 
+/// 恢复码的抄写校验状态（R144、R145）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RecoveryCheck {
+    /// 没有与当前网络根对应的记录（例如旧版本建的网络）。
+    Unknown,
+    /// 生成后还没有确认也没有显式跳过。
+    Unconfirmed,
+    /// 生成时显式跳过了校验（`--skip-recovery-check`）。
+    Skipped,
+    /// 用户回填的恢复码与网络根一致。
+    Confirmed,
+}
+
+impl RecoveryCheck {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Unconfirmed => "unconfirmed",
+            Self::Skipped => "skipped",
+            Self::Confirmed => "confirmed",
+        }
+    }
+}
+
+/// 管理设备的恢复就绪（R145）：只有状态和时间，从不包含恢复码。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryReadiness {
+    pub state: RecoveryCheck,
+    /// 本机最近一次生成恢复码（init、rotate-root）的时间；经 recover 成为管理设备时未知。
+    pub generated_at: Option<Timestamp>,
+    /// 确认或跳过校验的时间。
+    pub checked_at: Option<Timestamp>,
+}
+
 /// 一条流承载的流量的类别。发送时交互优先：同一条连接上，批量流再满，终端和控制也先走。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TrafficClass {
@@ -1033,6 +1067,11 @@ pub enum CtlRequest {
     RouteDefaultShow,
     /// 设置本机未命中显式规则时的默认公网出站（R142）；仅本机控制者可用。
     RouteDefaultSet { outbound: nexus_net_core::route::Outbound },
+    /// 管理设备的恢复就绪（R145）：恢复码是否已确认抄写、最近一次生成时间。不是管理设备时为空。
+    RecoveryStatus,
+    /// 记录恢复码的抄写校验（R144）：`code` 为用户回填的恢复码，与本机根密钥一致才记为已确认；
+    /// 为空表示显式跳过校验。只在管理设备上可用，agent 不能用。
+    RecoveryAck { code: Option<String> },
 }
 
 /// 自适应选路里的一个目标（R108）。
@@ -1189,6 +1228,8 @@ pub enum CtlResponse {
     Connectivity(connectivity::ConnectivityCtlResponse),
     /// 当前生效的默认公网出站（R142）。
     DefaultOutbound(nexus_net_core::route::Outbound),
+    /// 恢复就绪（R144、R145）；不是管理设备时为空。
+    RecoveryReadiness(Option<RecoveryReadiness>),
 }
 
 /// 生成的私有网络入网邀请报告（R122、R123）。

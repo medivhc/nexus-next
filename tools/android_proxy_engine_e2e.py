@@ -423,7 +423,7 @@ rules:
         time.sleep(0.5)
 
         # 初始化节点、发布私有服务、配置显式拒绝规则
-        adb.nexus("init", "--name", "phone")
+        adb.nexus("init", "--skip-recovery-check", "--name", "phone")
         adb.nexus("publish", "web", "--port", "18888", "--proto", "http")
         adb.nexus("route", "add", "--domain", "blocked.test", "--reject")
 

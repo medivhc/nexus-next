@@ -187,6 +187,22 @@ impl World {
         out
     }
 
+    /// 像在终端里一样交互运行 `nexus init` / `nexus rotate-root`（R144）。`answer` 模拟看着屏幕的人：
+    /// 参数是到目前为止的输出，返回输入的一行，返回空表示输入结束。只用于仿真：真实后端的子进程没有伪终端。
+    pub async fn cli_interactive(&self, node: &str, args: &[&str], mut answer: impl FnMut(&str) -> Option<String>) -> Output {
+        let Inner::Sim { nodes, .. } = &self.inner else { panic!("cli_interactive 只能用于仿真") };
+        let tx = nodes.get(node).unwrap_or_else(|| panic!("场景里没有节点 {node}"));
+        let mut sink = Captured::default();
+        let code = match parse(args.iter().copied(), &mut sink) {
+            Err(code) => code,
+            Ok(cli) => nexus_cli::run_recovery_interactive(&cli.cmd, &ChanCtl(tx.clone(), None), &mut sink, &mut answer).await,
+        };
+        let out = Output::from_captured(code, sink);
+        let at = turmoil::sim_elapsed().map(|d| d.as_millis()).unwrap_or(0);
+        self.trace.borrow_mut().push(format!("{at}ms {node} {args:?} (interactive) -> {} {}{}", out.code, out.stdout, out.stderr));
+        out
+    }
+
     /// 节点上应用的界面刷新一次（M11.2）：和 Android 应用一样经控制通道调用 [`nexus_cli::app::refresh`]。
     /// `now_ms` 为空时用节点现在的时间。
     pub async fn app_screen(
@@ -248,7 +264,7 @@ impl World {
 
     /// 用户的操作流程：在 `admin` 上建立网络，再把 `members` 逐个加入。
     pub async fn network(&self, admin: &str, members: &[&str]) {
-        self.cli_ok(admin, &["init", "--name", admin]).await;
+        self.cli_ok(admin, &["init", "--skip-recovery-check", "--name", admin]).await;
         for m in members {
             let code = self.cli_ok(m, &["join"]).await;
             let code = code["code"].as_str().expect("join 应当输出加入码").to_string();

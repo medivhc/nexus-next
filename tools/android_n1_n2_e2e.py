@@ -206,7 +206,7 @@ class Runner:
             if time.time() > deadline:
                 raise RuntimeError("home daemon 启动超时")
             time.sleep(0.2)
-        self.home("init", "--name", "home")
+        self.home("init", "--skip-recovery-check", "--name", "home")
         self.home("exit", "on")
 
         # 启动宿主本地 HTTP 与非回环公网模拟服务（TCP + UDP）

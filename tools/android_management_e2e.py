@@ -231,7 +231,7 @@ def host_fixture(stack, args, work, proof):
             raise RuntimeError(f"home 控制请求 {args[0]} 失败（退出码 {result.returncode}）")
         return json.loads(result.stdout)
 
-    control("init", "--name", "home")
+    control("init", "--skip-recovery-check", "--name", "home")
     control("publish", "web", "--port", str(http.server_port), "--proto", "http")
     control("service", "health-check", "web", "--http-path", "/health")
     return url, control, records

@@ -80,7 +80,7 @@ try {
   }
   await waitFor("锚点", () => fetch(pageUrl).then((r) => r.ok));
   await waitFor("常驻程序", () => nexus("laptop", ["status", "--json"]) && nexus("home", ["status", "--json"]));
-  nexus("laptop", ["init", "--name", "laptop", "--json"]);
+  nexus("laptop", ["init", "--skip-recovery-check", "--name", "laptop", "--json"]);
   const { code } = nexus("home", ["join", "--json"]);
   nexus("laptop", ["device", "approve", code, "--name", "home", "--json"]);
   nexus("laptop", ["anchor", "set", pageUrl, "--json"]);

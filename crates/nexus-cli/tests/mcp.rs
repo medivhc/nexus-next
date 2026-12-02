@@ -264,7 +264,7 @@ scenario! {
     nodes: ["laptop"],
     real: yes,
     run: |w: World| async move {
-        w.cli_ok("laptop", &["init", "--name", "laptop"]).await;
+        w.cli_ok("laptop", &["init", "--skip-recovery-check", "--name", "laptop"]).await;
         w.cli_ok("laptop", &["route", "add", "--domain", "old.test", "--reject"]).await;
         w.cli_ok("laptop", &["dns", "add", "--id", "ads", "--domain", "ads.example.com", "--block"]).await;
         let replies = mcp(

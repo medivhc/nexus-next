@@ -130,8 +130,8 @@ scenario! {
     nodes: ["laptop", "stranger"],
     real: yes,
     run: |w: World| async move {
-        w.cli_ok("laptop", &["init"]).await;
-        w.cli_ok("stranger", &["init"]).await;
+        w.cli_ok("laptop", &["init", "--skip-recovery-check"]).await;
+        w.cli_ok("stranger", &["init", "--skip-recovery-check"]).await;
         let link = w.cli_ok("laptop", &["web", "enroll", "--label", "phone"]).await["url"].as_str().unwrap().to_string();
         let browser = w.browser().await;
         let mut auth = phone_passkey();
@@ -161,7 +161,7 @@ scenario! {
     nodes: ["laptop"],
     real: yes,
     run: |w: World| async move {
-        w.cli_ok("laptop", &["init"]).await;
+        w.cli_ok("laptop", &["init", "--skip-recovery-check"]).await;
         let link = w.cli_ok("laptop", &["web", "enroll", "--label", "phone"]).await["url"].as_str().unwrap().to_string();
         let browser = w.browser().await;
         let mut auth = phone_passkey();

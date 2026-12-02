@@ -50,6 +50,7 @@ pub use managed_policy::{
 use flow_diagnostics::{FlowObservations, FlowTrace, SelectedPath};
 use nexus_wire::flow::{FlowOutcome, FlowProtocol};
 mod proxy_udp;
+mod recovery;
 mod service_health;
 mod share;
 mod vault;
@@ -1772,6 +1773,8 @@ impl<T: Transport, S: System> Node<T, S> {
             }
             CtlRequest::RouteDefaultShow => Ok(CtlResponse::DefaultOutbound(self.default_outbound.borrow().clone())),
             CtlRequest::RouteDefaultSet { outbound } => self.route_default_set(outbound).map(CtlResponse::DefaultOutbound),
+            CtlRequest::RecoveryStatus => self.recovery_status().map(CtlResponse::RecoveryReadiness),
+            CtlRequest::RecoveryAck { code } => self.recovery_ack(code.as_deref()).map(CtlResponse::RecoveryReadiness),
         };
         let _ = server.tx.send(result.unwrap_or_else(CtlResponse::Error)).await;
     }
@@ -1835,6 +1838,8 @@ impl<T: Transport, S: System> Node<T, S> {
                 | CtlRequest::ManagedPolicyConfirm { .. }
                 | CtlRequest::DiscoveryStatus
                 | CtlRequest::DiscoveryMigrate { .. }
+                | CtlRequest::RecoveryStatus
+                | CtlRequest::RecoveryAck { .. }
         );
         if admin {
             return Err(err(ErrorCode::Denied, "agent 不能执行管理操作"));
@@ -3911,6 +3916,7 @@ impl<T: Transport, S: System> Node<T, S> {
             save(&self.system, KEY_ROOT_KEY, &seed)?;
             save(&self.system, KEY_ROOT_PUB, &root.public())?;
             save(&self.system, KEY_ROSTER, &roster)?;
+            self.recovery_record(root.public(), nexus_wire::RecoveryCheck::Unconfirmed, Some(self.system.now()))?;
             Ok(())
         };
         persist().map_err(internal)?;
@@ -4139,6 +4145,7 @@ impl<T: Transport, S: System> Node<T, S> {
             save(&self.system, KEY_ROSTER, &signed_roster)?;
             save(&self.system, KEY_ROTATIONS, &rotations)?;
             save(&self.system, vault::KEY_VAULT, &vault)?;
+            self.recovery_record(new_pub, nexus_wire::RecoveryCheck::Unconfirmed, Some(self.system.now()))?;
             Ok(())
         };
         persist().map_err(internal)?;
@@ -4175,9 +4182,7 @@ impl<T: Transport, S: System> Node<T, S> {
         if has_key {
             return Err(err(ErrorCode::InvalidState, "本机已经是管理设备"));
         }
-        let cleaned: String = code.chars().filter(|c| !c.is_whitespace() && *c != '-').collect::<String>().to_ascii_lowercase();
-        let seed: [u8; 32] = nexus_wire::hex_decode(&cleaned)
-            .and_then(|b| b.try_into().ok())
+        let seed: [u8; 32] = recovery::parse_code(code)
             .ok_or_else(|| err(ErrorCode::InvalidInput, "恢复码格式不对：应当是 64 个十六进制字符（nexus init 输出的）"))?;
         let root = SecretKey::from_seed(seed);
         if root.public() != root_pub {
@@ -4193,6 +4198,8 @@ impl<T: Transport, S: System> Node<T, S> {
         let persist = || -> io::Result<()> {
             save(&self.system, KEY_ROOT_KEY, &seed)?;
             save(&self.system, KEY_ROSTER, &signed)?;
+            // 输入恢复码本身证明手里有一份正确的副本；生成时间不知道。
+            self.recovery_record(root_pub, nexus_wire::RecoveryCheck::Confirmed, None)?;
             Ok(())
         };
         persist().map_err(internal)?;

@@ -149,7 +149,7 @@ class E2E:
             if time.time() > deadline:
                 raise RuntimeError("home 没有就绪")
             time.sleep(0.05)
-        self.home("init", "--name", "home")
+        self.home("init", "--skip-recovery-check", "--name", "home")
         start = ["shell", "am", "start", "-n", f"{PKG}/.Automation", "--es", "name", "phone", "--es", "relay", "disabled",
                  "--es", "rendezvous", phone_rv]
         if not self.a.public_rendezvous:
