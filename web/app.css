@@ -37,7 +37,12 @@ button:disabled { opacity: 0.5; cursor: default; }
 #diagnostics .bar { padding: 8px 0; flex-wrap: wrap; }
 .diagnostic-select label { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .diagnostic-select select { max-width: 100%; font: inherit; padding: 6px; }
-.service-diagnostics dl { display: grid; grid-template-columns: minmax(105px, auto) minmax(0, 1fr); gap: 6px 16px; }
+.service-diagnostics .latency-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(128px, 1fr)); gap: 8px; margin: 0 0 12px; }
+.service-diagnostics .metric-cell { padding: 8px 10px; border-radius: 8px; background: var(--surface); border: 1px solid var(--border); }
+.service-diagnostics .metric-cell dt { font-size: 12px; color: var(--muted); }
+.service-diagnostics .metric-cell dd { margin: 4px 0 0; font-weight: 600; font-variant-numeric: tabular-nums; }
+.service-diagnostics .metric-value.is-unmeasured { display: inline-block; padding: 1px 8px; border-radius: 999px; border: 1px dashed var(--muted); color: var(--muted); font-weight: 500; font-size: 12px; }
+.service-diagnostics dl.facts { display: grid; grid-template-columns: minmax(105px, auto) minmax(0, 1fr); gap: 6px 16px; }
 .service-diagnostics dt { color: var(--muted); }
 .service-diagnostics dd { margin: 0; overflow-wrap: anywhere; }
 

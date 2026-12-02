@@ -1,0 +1,139 @@
+import type { ReactNode } from "react";
+import type { ThemePreference } from "../theme";
+
+export type BadgeTone = "neutral" | "primary" | "teal" | "warn" | "transit" | "danger" | "unknown";
+
+export function Badge({
+  tone = "neutral",
+  dot = false,
+  mono = false,
+  children,
+}: {
+  tone?: BadgeTone;
+  dot?: boolean;
+  mono?: boolean;
+  children: ReactNode;
+}) {
+  const classes = ["pill", `pill-${tone}`, dot ? "pill-dot" : "", mono ? "mono" : ""].filter(Boolean).join(" ");
+  return <span className={classes}>{children}</span>;
+}
+
+export function ConfirmSurface({
+  tone = "warn",
+  title,
+  children,
+}: {
+  tone?: "warn" | "danger";
+  title?: string;
+  children: ReactNode;
+}) {
+  return (
+    <div className={`confirm-surface confirm-${tone}`} role="group" aria-label={title}>
+      {title && <p className="confirm-title">{title}</p>}
+      {children}
+    </div>
+  );
+}
+
+const THEME_OPTIONS: { id: ThemePreference; label: string }[] = [
+  { id: "light", label: "浅色" },
+  { id: "dark", label: "暗夜" },
+  { id: "system", label: "跟随系统" },
+];
+
+export function ThemeToggle({
+  preference,
+  onChange,
+}: {
+  preference: ThemePreference;
+  onChange: (next: ThemePreference) => void;
+}) {
+  return (
+    <div className="theme-toggle" role="group" aria-label="界面主题">
+      {THEME_OPTIONS.map((option) => (
+        <button
+          key={option.id}
+          type="button"
+          className="theme-option"
+          aria-pressed={preference === option.id}
+          onClick={() => onChange(option.id)}
+        >
+          {option.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+export function BrandMark() {
+  return (
+    <span className="brand-mark" aria-hidden="true">
+      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+        <circle cx="6" cy="6" r="2.5" />
+        <circle cx="18" cy="6" r="2.5" />
+        <circle cx="12" cy="18" r="2.5" />
+        <path d="M8.3 7.2 15.7 7.2M7.2 8.2 10.9 15.8M16.8 8.2 13.1 15.8" />
+      </svg>
+    </span>
+  );
+}
+
+export function NavIcon({ id }: { id: "devices" | "managed" | "enrollment" | "proxy" | "flows" | "rules" }) {
+  const paths: Record<typeof id, ReactNode> = {
+    devices: (
+      <>
+        <rect x="3" y="4" width="18" height="12" rx="2.2" />
+        <path d="M8 20h8M12 16v4" />
+      </>
+    ),
+    managed: (
+      <>
+        <rect x="3" y="3" width="7" height="7" rx="1.6" />
+        <rect x="14" y="3" width="7" height="7" rx="1.6" />
+        <rect x="8.5" y="14" width="7" height="7" rx="1.6" />
+        <path d="M10 6.5h4M12 10v4" />
+      </>
+    ),
+    enrollment: (
+      <>
+        <path d="M12 3 4.5 6.5V12c0 4.5 3.2 7.8 7.5 9 4.3-1.2 7.5-4.5 7.5-9V6.5L12 3Z" />
+        <path d="m9 12 2 2 4-4" />
+      </>
+    ),
+    proxy: (
+      <>
+        <circle cx="12" cy="12" r="8.5" />
+        <path d="M3.8 12h16.4M12 3.5c2.6 2.3 4 5.3 4 8.5s-1.4 6.2-4 8.5c-2.6-2.3-4-5.3-4-8.5s1.4-6.2 4-8.5Z" />
+      </>
+    ),
+    flows: (
+      <>
+        <path d="M4 12h3.5l2.2-5 3.6 10 2.2-5H20" />
+      </>
+    ),
+    rules: (
+      <>
+        <path d="M4 6h16M4 12h10M4 18h14" />
+        <circle cx="17.5" cy="12" r="2.2" />
+      </>
+    ),
+  };
+  return (
+    <span className="nav-icon" aria-hidden="true">
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+        {paths[id]}
+      </svg>
+    </span>
+  );
+}
+
+export function LockIcon() {
+  return (
+    <span className="inline-icon" aria-hidden="true">
+      <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+        <rect x="5" y="11" width="14" height="10" rx="2.2" />
+        <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+      </svg>
+    </span>
+  );
+}

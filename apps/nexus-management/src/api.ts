@@ -80,6 +80,8 @@ export interface RuleDraft {
 
 export interface RuleIssue {
   rule_index: number;
+  kind?: "duplicate" | "shadowed" | "invalid_upstream";
+  shadowed_by?: number | null;
   message: string;
 }
 
@@ -87,6 +89,13 @@ export interface RulePreview extends RouteRule {
   preview: string;
   canApply: boolean;
   issues: RuleIssue[];
+}
+
+export interface RuleRemovePreview extends RouteRule {
+  preview: string;
+  remainingCount: number;
+  remainingIssues: RuleIssue[];
+  resolvedIssueCount: number;
 }
 
 export type EnrollmentStatus = "pending" | "approved" | "rejected" | "expired" | "revoked";
@@ -228,7 +237,9 @@ type Commands = {
   routes: { args: {}; result: { rules: RouteRule[] } };
   route_default: { args: {}; result: { outbound: string; raw: unknown } };
   rule_preview: { args: { rule: RuleDraft }; result: RulePreview };
-  rule_apply: { args: { rule: RuleDraft; preview: string }; result: { total: number } };
+  rule_apply: { args: { rule: RuleDraft; preview: string }; result: { total: number; audit?: { issues: RuleIssue[] } } };
+  rule_remove_preview: { args: { index: number }; result: RuleRemovePreview };
+  rule_remove: { args: { index: number; preview: string }; result: { total: number; audit?: { issues: RuleIssue[] } } };
   rule_rollback: { args: {}; result: { ok: true } };
   managed_capabilities: { args: { device: string }; result: { capabilities: ManagedCapabilities } };
   managed_state: { args: { device: string; view: StateView; limit: number; cursor?: string }; result: { state: ManagedState } };

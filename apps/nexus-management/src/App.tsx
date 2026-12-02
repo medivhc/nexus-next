@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useState } from "react";
+import { Fragment, useState } from "react";
 import type { FormEvent } from "react";
 import { errorText, openService, query } from "./api";
 import type { Device, Flow, Path, Service, ServiceHealth } from "./api";
@@ -9,6 +9,8 @@ import { ManagedNode } from "./ManagedNode";
 import { ProxyEnginePanel } from "./ProxyEnginePanel";
 import { Response, useRequest } from "./shared/request";
 import type { Load } from "./shared/request";
+import { BrandMark, NavIcon, ThemeToggle } from "./shared/ui";
+import { useTheme } from "./theme";
 
 type Tab = "devices" | "managed" | "enrollment" | "proxy" | "flows" | "rules";
 const tabs: { id: Tab; title: string }[] = [
@@ -27,11 +29,15 @@ function formatBytes(bytes: number) {
 export function App() {
   const [tab, setTab] = useState<Tab>("devices");
   const [refresh, setRefresh] = useState(0);
+  const { preference, setPreference } = useTheme();
   const title = tabs.find((item) => item.id === tab)!.title;
   return (
     <div className="workspace">
       <aside className="sidebar">
-        <p className="brand">Nexus<span>本机管理</span></p>
+        <div className="brand-header">
+          <BrandMark />
+          <p className="brand">Nexus<span>本机管理</span></p>
+        </div>
         <nav aria-label="管理导航">
           {tabs.map((item) => (
             <button
@@ -40,10 +46,14 @@ export function App() {
               aria-current={tab === item.id ? "page" : undefined}
               onClick={() => setTab(item.id)}
             >
-              {item.title}
+              <NavIcon id={item.id} />
+              <span>{item.title}</span>
             </button>
           ))}
         </nav>
+        <div className="sidebar-footer">
+          <ThemeToggle preference={preference} onChange={setPreference} />
+        </div>
       </aside>
       <main>
         <header className="page-heading">
@@ -176,13 +186,13 @@ function DeviceDetail({ device, refresh }: { device: Device; refresh: number }) 
 function PathDetail({ path }: { path: Path }) {
   return (
     <dl className="facts">
-      <dt>本地接口地址</dt><dd>{path.local}</dd>
-      <dt>对端地址或中继</dt><dd>{path.remote}</dd>
-      <dt>路径往返时间估计</dt><dd>{milliseconds(path.rttMs)}</dd>
-      <dt>发送与接收</dt><dd>{formatBytes(path.txBytes)} / {formatBytes(path.rxBytes)}</dd>
+      <dt>本地接口地址</dt><dd className="mono">{path.local}</dd>
+      <dt>对端地址或中继</dt><dd className="mono">{path.remote}</dd>
+      <dt>路径往返时间估计</dt><dd className={path.rttMs == null ? "is-unmeasured-inline" : "mono"}>{milliseconds(path.rttMs)}</dd>
+      <dt>发送与接收</dt><dd className="mono">{formatBytes(path.txBytes)} / {formatBytes(path.rxBytes)}</dd>
       <dt>计费网络</dt><dd>{path.metered ? "是" : "否"}</dd>
       <dt>选择原因</dt><dd>当前传输接口未提供选路原因</dd>
-      <dt>路径采样时间</dt><dd>{observationTime(path.observedAt)}</dd>
+      <dt>路径采样时间</dt><dd className="mono">{observationTime(path.observedAt)}</dd>
     </dl>
   );
 }
@@ -256,7 +266,7 @@ function ServiceDetail({ device, service }: { device: Device; service: Service }
       {failure && <p className="notice" role="alert">{failure}</p>}
       {opened && (
         <div className="service-address">
-          <p role="status">{opened.launched ? "已交给本机应用" : "服务地址"} · <code>{opened.address}</code></p>
+          <p role="status">{opened.launched ? "已交给本机应用" : "服务地址"} · <code className="mono">{opened.address}</code></p>
           {opened.note && <p>{opened.note}</p>}
           <button type="button" onClick={() => void copyAddress()}>{copied ? "已复制" : "复制地址"}</button>
         </div>
@@ -294,7 +304,7 @@ function Flows({ refresh }: { refresh: number }) {
                     </select>
                   </label>
                   <dl className="facts flow-summary">
-                    {Array.from(groups).map(([name, count]) => <Fragment key={name}><dt>{name}</dt><dd>{count} 条</dd></Fragment>)}
+                    {Array.from(groups).map(([name, count]) => <Fragment key={name}><dt>{name}</dt><dd className="mono">{count} 条</dd></Fragment>)}
                   </dl>
                 </details>
               )}
@@ -304,7 +314,7 @@ function Flows({ refresh }: { refresh: number }) {
                     {matches.map((flow) => (
                       <li key={String(flow.flow_id)}>
                         <button type="button" className="choice" aria-pressed={flow.flow_id === selected.flow_id} onClick={() => setSelection(String(flow.flow_id))}>
-                          <strong>{flow.target || "目标未记录"}</strong><span>{flow.protocol} · {flow.outcome}</span>
+                          <strong className="mono">{flow.target || "目标未记录"}</strong><span>{flow.protocol} · {flow.outcome}</span>
                         </button>
                       </li>
                     ))}
@@ -322,21 +332,21 @@ function Flows({ refresh }: { refresh: number }) {
 
 function FlowDetail({ flow }: { flow: Flow }) {
   return (
-    <div>
+    <div className="flow-detail-card">
       <h2>连接 #{flow.flow_id}</h2>
       <dl className="facts">
-        <dt>采样时间</dt><dd>{observationTime(flow.observed_at)}</dd>
-        <dt>入口 / 协议</dt><dd>{flow.ingress} / {flow.protocol}</dd>
+        <dt>采样时间</dt><dd className="mono">{observationTime(flow.observed_at)}</dd>
+        <dt>入口 / 协议</dt><dd className="mono">{flow.ingress} / {flow.protocol}</dd>
         <dt>应用</dt><dd>{flow.app_id ?? "未知"}</dd>
-        <dt>命中规则</dt><dd>{flow.matched_rule_id ?? "未记录"}</dd>
+        <dt>命中规则</dt><dd className="mono">{flow.matched_rule_id ?? "未记录"}</dd>
         <dt>匹配依据</dt><dd>{flow.matched_rule_kind ?? "未记录"}</dd>
-        <dt>策略版本</dt><dd>{flow.policy_version}</dd>
+        <dt>策略版本</dt><dd className="mono">{flow.policy_version}</dd>
         <dt>策略决策</dt><dd>{flow.decision}</dd>
         <dt>授权出口</dt><dd>{flow.exit_device ?? flow.exit_identity ?? "未记录"}</dd>
-        {flow.exit_device && flow.exit_identity && <><dt>出口身份</dt><dd>{flow.exit_identity}</dd></>}
+        {flow.exit_device && flow.exit_identity && <><dt>出口身份</dt><dd className="mono">{flow.exit_identity}</dd></>}
         <dt>实际路径</dt><dd>{pathKind(flow.path_kind)}{flow.path_id && <> · {flow.path_id}</>}</dd>
         <dt>路径观测范围</dt><dd>{flow.path_scope === "overlay" ? "Nexus 链路" : flow.path_scope === "target" ? "到目标" : "未记录"}</dd>
-        <dt>路径采样时间</dt><dd>{observationTime(flow.path_observed_at)}</dd>
+        <dt>路径采样时间</dt><dd className="mono">{observationTime(flow.path_observed_at)}</dd>
         <dt>结果</dt><dd>{flow.outcome}{flow.error_code && <> · {flow.error_code}</>}</dd>
         <dt>原因</dt><dd>{flow.decision_reason ?? "未记录"}</dd>
         {flow.decision_detail && <><dt>决策说明</dt><dd>{flow.decision_detail}</dd></>}
@@ -359,19 +369,19 @@ function Rules() {
     }
   }
   return (
-    <div className="detail-layout">
-      <section className="panel">
+    <div className="rules-layout">
+      <RouteEditor />
+      <section className="panel rules-explain-panel">
         <h2>预测匹配结果</h2>
         <p className="muted">预测使用当前规则。实际传输结果可在「实际连接」查看。</p>
         <form onSubmit={(event) => void preview(event)} className="actions rule-form">
           <label className="field">目标<input required maxLength={512} placeholder="example.org:443" value={target} onChange={(event) => setTarget(event.target.value)} /></label>
-          <button type="submit">预览</button>
+          <button type="submit" className="primary">预览</button>
         </form>
         <Response state={state}>
-          {(value) => value === null ? null : <pre>{JSON.stringify(value, null, 2)}</pre>}
+          {(value) => value === null ? null : <pre className="mono">{JSON.stringify(value, null, 2)}</pre>}
         </Response>
       </section>
-      <RouteEditor />
     </div>
   );
 }

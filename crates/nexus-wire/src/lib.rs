@@ -1033,6 +1033,9 @@ pub enum CtlRequest {
     RouteDefaultShow,
     /// 设置本机未命中显式规则时的默认公网出站（R142）；仅本机控制者可用。
     RouteDefaultSet { outbound: nexus_net_core::route::Outbound },
+    /// Local UI acknowledgement of removing a 1-based rule index only if current rules still match `expected`.
+    /// Saves an LKG snapshot before replacing the table so `RouteRollback` can restore it.
+    RouteRemoveIfUnchanged { index: u32, expected: Vec<nexus_net_core::route::Rule> },
 }
 
 /// 自适应选路里的一个目标（R108）。
