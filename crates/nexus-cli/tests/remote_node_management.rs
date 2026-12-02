@@ -1,6 +1,6 @@
 //! Drive node management through the same CLI and transfer paths as a user.
 
-use nexus_cli::{Output, EXIT_DENIED, EXIT_INTERNAL, EXIT_USAGE};
+use nexus_cli::{Output, EXIT_DENIED, EXIT_INTERNAL, EXIT_UNREACHABLE, EXIT_USAGE};
 use nexus_net_core::route::{Matcher, Outbound, Rule};
 use nexus_testkit::{scenario, ProxyError, Service, World};
 use nexus_wire::management::PolicyConfig;
@@ -299,7 +299,19 @@ scenario! {
 
         if w.is_real() {
             w.restart(TARGET, &["--local-only"]).await;
-            assert_eq!(revision(&policy(&w).await), base + 4, "restart lost the effective policy");
+            // The new control socket is ready before peers have replaced the old
+            // transport connection and learned the new listening address.
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            let restored = loop {
+                let reply = w.cli(MANAGER, &["manage", "policy", TARGET, "--json"]).await;
+                if reply.code == 0 {
+                    break serde_json::from_str::<Value>(&reply.stdout).unwrap();
+                }
+                assert_eq!(reply.code, EXIT_UNREACHABLE, "{}", reply.stderr);
+                assert!(std::time::Instant::now() < deadline, "target did not reconnect: {}", reply.stderr);
+                w.run_for(Duration::from_millis(100)).await;
+            };
+            assert_eq!(revision(&restored["policy"]), base + 4, "restart lost the effective policy");
             let receipt = w.cli_ok(MANAGER, &["manage", "operation", TARGET, FIRST_OP]).await;
             assert_eq!(receipt["operation"], operation, "historical receipt must survive restart");
         }
