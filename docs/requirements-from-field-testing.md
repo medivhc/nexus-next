@@ -45,6 +45,23 @@
 - 优先级：1 是 UX 小改可立即做；2 涉及信任模型是路线图项；3 随 1 顺手
 - 参考：本清单 B3 的角色标签落地后，`nexus ls` 应能看出哪台是管理设备、其恢复副本是否就绪
 
+### A4. 规则引擎交叉匹配：App × 域名（按应用内的域名分流）
+**背景**：实测场景——"手机 Edge 浏览器里访问 Google 走 racknerd 出口，Edge 其他流量走本地"。检查 v0.3.0 策略结构（`nexus-wire/management.rs` 的 `PolicyConfig`）发现规则是两个**互不交叉的独立维度**：
+- `routes`：匹配器只有 `Domain / Cidr / DomainExact`（`nexus-net-core/route.rs::Matcher`），动作 Direct/Reject/Exit/Socks5/Policy/Adaptive——**全局生效，无法限定 App**
+- `app_routes`：选择器 `android_package / linux_service`，动作整包路由或 BypassCapture——**整 App 生效，无法限定域名**
+
+实际只能二选一：要么全局域名规则（影响所有 App），要么整 App 规则（Edge 全部流量出口）。"仅 Edge 内的 Google 走出口"无法表达。参考 Clash.Meta 的 `PROCESS-NAME`/包名维度规则与 Surge 的分应用+域名组合。
+
+**说明**：
+1. **Matcher 扩展**：`route::Rule` 增加可选的 `app: Option<AppRef>` 字段（`android_package(...)` / `linux_service(...)`），app 维度与域名维度同时匹配才命中——保持"第一条匹配生效"语义不变
+2. **评估顺序**：App 维度先于域名维度（先判包名，再判域名），TUN 层在 VpnService 拿到的是 socket 归属 App（Android `ConnectivityManager.getConnectionOwner` / eBPF / `/proc/net` 归属查询，R103/R112 的分应用展示已有同源实现可复用）
+3. **推送面**：`app_routes` 动作扩展为可带域名集合的"包内分流"（或在 `routes` 里直接支持 app 限定，二选一，前者对现有热应用引擎改动更小）
+4. **UI/CLI**：`nexus route add --app com.microsoft.emmx --domain google.com --via racknerd-1e8245e`；管理 UI 路由页规则行增加"应用"列
+5. **兜底规则**：App 内未命中任何交叉规则的流量走该 App 的 `app_routes` 默认动作（整包规则），再兜底全局 routes——三层优先级要写进文档防止歧义
+
+**关联**：E10 多出口分流的选路表达力基础；A2 远程推送的规则 schema 变更需同步预检/回执链路
+**验收**：手机上 Edge 访问 google.com 走指定出口，Edge 访问其他域名直连，其他 App 访问 google.com 不受影响
+
 ---
 
 ## B. 节点与元信息透明化
