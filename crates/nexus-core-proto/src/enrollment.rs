@@ -136,13 +136,40 @@ pub fn verification_challenge(
     format!("{}-{}", &chars[..4], &chars[4..])
 }
 
-/// 发现服务地址校验：允许 `https://` 或本机/容器测试用 `http://`（不含空白/控制字符）。
+const DISCOVERY_PIN_FRAGMENT: &str = "#nexus-pin-sha256=";
+
+/// URL 片段保留在已签名邀请中，连接发现服务时不发送给服务器。
+pub fn split_discovery_pin(url: &str) -> (&str, Option<&str>) {
+    match url.split_once(DISCOVERY_PIN_FRAGMENT) {
+        Some((base, pin)) => (base, Some(pin)),
+        None => (url, None),
+    }
+}
+
+pub fn discovery_url_with_pin(url: &str, pin: Option<&str>) -> String {
+    let base = split_discovery_pin(url).0.trim().trim_end_matches('/');
+    match pin {
+        Some(pin) => format!("{base}{DISCOVERY_PIN_FRAGMENT}{pin}"),
+        None => base.to_string(),
+    }
+}
+
+/// 发现服务地址校验，支持 HTTPS 证书指纹和测试用 HTTP。
 pub fn valid_discovery_url(url: &str) -> bool {
     let url = url.trim();
-    if url.is_empty() || url.len() > 512 || url.chars().any(char::is_control) || url.chars().any(char::is_whitespace) {
+    if url.is_empty() || url.len() > 512 || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return false;
     }
-    let Some(rest) = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) else {
+    let (base, pin) = split_discovery_pin(url);
+    if base.contains(['#', '?', '\\']) {
+        return false;
+    }
+    if let Some(pin) = pin {
+        if !base.starts_with("https://") || pin.len() != 64 || !pin.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return false;
+        }
+    }
+    let Some(rest) = base.strip_prefix("https://").or_else(|| base.strip_prefix("http://")) else {
         return false;
     };
     let host_part = rest.split('/').next().unwrap_or("");
@@ -151,7 +178,8 @@ pub fn valid_discovery_url(url: &str) -> bool {
 
 /// 规范化发现服务基地址（去除末尾 `/`）。
 pub fn normalize_discovery_url(url: &str) -> String {
-    url.trim().trim_end_matches('/').to_string()
+    let (base, pin) = split_discovery_pin(url.trim());
+    discovery_url_with_pin(base, pin)
 }
 
 /// 管理员签发的私有网络关联邀请（不含公开枚举能力，可放进链接或二维码）。

@@ -32,15 +32,20 @@ discovery.example.com {
     reverse_proxy 127.0.0.1:8080
 }
 ```
-若使用私有 CA 或自签证书，可在管理员执行迁移或配置时记录固定证书 SHA-256 指纹：
+客户端会校验 TLS 证书信任链、有效期和主机名。使用私有 CA 时，在各端常驻程序的环境中设置 `SSL_CERT_FILE` 指向信任的 PEM 证书包。可以在管理员配置发现端点时额外锁定服务端叶证书的 SHA-256 指纹。
 ```bash
-nexus discovery migrate https://discovery.example.com --pin-sha256 <64-hex-sha256>
+# 由服务端已知的证书文件计算指纹
+openssl x509 -in discovery-server.pem -noout -fingerprint -sha256
+nexus discovery migrate https://discovery.example.com --pin-sha256 <sha256>
 ```
 
+固定指纹会随签名邀请传给申请设备。续签或更换叶证书后，请更新管理员配置并重新签发仍需使用的邀请。容器或本机隔离测试可直接使用 HTTP。
+
 ## 发现服务迁移与离线行为
-- 执行 `nexus discovery migrate <new-url>` 只更新发现端点并发布新的已签名网络碰头记录，**不会改变 `network_id`（网络根公钥）**，也不会使现有 `MembershipGrant` 或 `SignedRoster` 失效。
-- 已有节点在收到新端点前仍可沿缓存授权与直连/中继保持会话；迁移命令会如实报告可达与暂不可达节点，不宣称无信令路径下的零接触迁移。
-- 发现服务不可用时，已获批且授权未过期的设备可继续连接与重连；过期授权或已被撤销设备在执行点严格 fail-closed。
+- `nexus discovery migrate <new-url>` 在新端点确认发布签名碰头记录后切换默认地址。发布失败时仍可使用原配置。迁移沿用原网络根、签名名册和设备授权。
+- 新邀请使用新端点。旧端点保持上线期间，管理员仍可处理已发邀请产生的申请。迁移命令同时报告现有成员的名册通知情况。
+- 申请在有效期内，申请端会重新检查审批状态，管理员端会重投已保存的裁决。发现服务重启时，待审设备会重新提交原签名申请。
+- 已获批且授权未过期的设备可继续连接与重连。过期授权或已被撤销设备会被执行点拒绝。
 
 ## 验收与参考
 - 完整规格与环境验收记录见 [docs/feature-points/device-enrollment-discovery.md](feature-points/device-enrollment-discovery.md)。

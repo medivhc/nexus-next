@@ -89,11 +89,10 @@ scenario! {
         assert_eq!(st_guest["record"]["reason"], "未知设备");
 
         // 发现服务迁移（不改 network_id，不作废 phone 授权）
-        let pin = "cd".repeat(32);
-        let mig = w.cli_ok("admin", &["discovery", "migrate", &url_b, "--pin-sha256", &pin]).await;
+        let mig = w.cli_ok("admin", &["discovery", "migrate", &url_b]).await;
         assert_eq!(mig["published"], true);
         assert_eq!(mig["discovery_url"], url_b);
-        assert_eq!(mig["pinned_ca_sha256"], pin);
+        assert!(mig["pinned_ca_sha256"].is_null());
         assert_eq!(w.cli_ok("phone", &["status", "admin"]).await["online"], true);
 
         // 新设备经自建发现服务 B 入网
@@ -123,7 +122,7 @@ scenario! {
             let ui_disc = query(&ctl, Request::DiscoveryStatus {}).await.unwrap();
             assert_eq!(ui_disc["discovery_url"], url_b);
             assert_eq!(ui_disc["official_default_deployed"], false);
-            assert_eq!(ui_disc["pinned_ca_sha256"], pin);
+            assert!(ui_disc["pinned_ca_sha256"].is_null());
 
             let mgmt_rev = query(
                 &ctl,
