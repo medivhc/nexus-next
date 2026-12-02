@@ -3,13 +3,13 @@
 本文档只描述系统对外可观察的行为，不描述实现方式。每条需求有一个稳定的编号，
 测试用 `covers` 标注它验证了哪些编号，`tools/check.py` 检查两者是否对得上。
 
-范围：阶段 0–5（节点与设备、终端、agent、网页节点、统一网络、文件、多路径），以及之后的易用性改进（M6）、日常可用（M7）、网页节点补齐（M8：网页里浏览工作区、打开网页服务、硬件能力）、分享与凭据（M9：临时分享、Vault）、根密钥轮换与完整 MCP（M10）、远程桌面（M11.1）、Android 应用内加入（M11.2）、macOS / Windows 版本（M11.3）、多路径补齐（M11.4）和零散的已知限制（M11.5），跨设备随需审批（M12，R95–R99；M12.1 命令行、M12.2 网页、M12.3 Android 已实现；M12.4 审批补齐与 Vault 注入进程，R116–R118），网页服务里的 WebSocket 和流式回应（M13.1，R114、R115），网络运行时的日常替代与省电（N1、N2，R100–R104），DNS 改写、连接记录、HTTP 调试与选路（N3、N5、N6，R105–R110），经 SOCKS5 转发 UDP 和 Android 按应用选择出口（R111、R112），Product V1 的服务健康、单流归因与跨平台管理（R119–R121），以及设备审批入网与官方兼容/自建发现服务（R122–R123），以及跨平台节点管理与策略下发（R124–R125），连通性韧性：中继网格、Peer Transit、LAN Gateway 与连通性诊断（R126–R135），以及 agent 增强：手机作为信任根、感官与遥控台（R136–R141，待实现），共 141 条需求。R113 没有使用。状态注明对应的里程碑。
+范围：阶段 0–5（节点与设备、终端、agent、网页节点、统一网络、文件、多路径），以及之后的易用性改进（M6）、日常可用（M7）、网页节点补齐（M8：网页里浏览工作区、打开网页服务、硬件能力）、分享与凭据（M9：临时分享、Vault）、根密钥轮换与完整 MCP（M10）、远程桌面（M11.1）、Android 应用内加入（M11.2）、macOS / Windows 版本（M11.3）、多路径补齐（M11.4）和零散的已知限制（M11.5），跨设备随需审批（M12，R95–R99；M12.1 命令行、M12.2 网页、M12.3 Android 已实现；M12.4 审批补齐与 Vault 注入进程，R116–R118），网页服务里的 WebSocket 和流式回应（M13.1，R114、R115），网络运行时的日常替代与省电（N1、N2，R100–R104），DNS 改写、连接记录、HTTP 调试与选路（N3、N5、N6，R105–R110），经 SOCKS5 转发 UDP 和 Android 按应用选择出口（R111、R112），Product V1 的服务健康、单流归因与跨平台管理（R119–R121），设备审批入网与官方兼容/自建发现服务（R122–R123），跨平台节点管理与策略下发（R124–R125），连通性韧性：中继网格、Peer Transit、LAN Gateway 与连通性诊断（R126–R135），本地代理引擎与 Android 后台保活引导（R142–R143），以及 agent 增强：手机作为信任根、感官与遥控台（R136–R141，待实现），共 143 条需求，其中 137 条已实现、6 条待实现。R113 没有使用。状态注明对应的里程碑。
 用法见 `docs/manual.md`，各里程碑的功能点见 `docs/feature-points/`。
 
-## 需求追踪入口（2026-12-01）
+## 需求追踪入口（2026-12-02）
 
 - **[完整需求矩阵](docs/requirements-matrix.md)**：逐 R 编号关联 Issue、PR 和验收限制；本文件每条 `- 状态：` 是唯一权威实现状态，矩阵不得独立变更其定义。
-- 本交付实现 **123 条需求**。Product V1 的 R119–R121 在 [PR #65](https://github.com/medivhc/nexus-next/pull/65) 合入 `main`，各环境结果见 [验收记录](docs/feature-points/Product-v1-acceptance.md)；R122–R123 设计见 [PR #66](https://github.com/medivhc/nexus-next/pull/66)，实现与验收已在 [PR #67](https://github.com/medivhc/nexus-next/pull/67) 合入 `main@c150f07`（官方生产托管发现服务尚未部署，验收基于官方兼容模拟实例与自建发现实例）。
+- 本交付实现 **137 条需求**。Product V1 的 R119–R121 在 [PR #65](https://github.com/medivhc/nexus-next/pull/65) 合入 `main`，各环境结果见 [验收记录](docs/feature-points/Product-v1-acceptance.md)；R122–R123 设计见 [PR #66](https://github.com/medivhc/nexus-next/pull/66)，实现与验收已在 [PR #67](https://github.com/medivhc/nexus-next/pull/67) 合入 `main@c150f07`（官方生产托管发现服务尚未部署，验收基于官方兼容模拟实例与自建发现实例）；R124–R125 在 [PR #71](https://github.com/medivhc/nexus-next/pull/71) 合入；R126–R135（连通性韧性）见 [PR #72 设计](docs/design-relay-mesh.md) 与 [功能点与验收](docs/feature-points/relay-mesh.md)；R142–R143 本地代理引擎（精简 `clash-rs`）与 Android 后台保活引导见 [需求与验收](docs/feature-points/local-proxy-engine.md)（实体手机 8h Doze/OEM 后台保活仍为 `BLOCKED(real-device)`）。
 - **已有自动化基线**：[#46](https://github.com/medivhc/nexus-next/pull/46) 的 Android AOSP 模拟器双 App/切网回归已于 2026-11-29 合入；[#47](https://github.com/medivhc/nexus-next/issues/47) 跟踪出口与自适应选路安全测试；后续优先复用 sim、Linux netns、redroid、AOSP、CI runner 及可选 VPS。
 - **下一阶段开发与验收**：Product V1 的服务级测量、连接归因与统一 UI 见 [开发方案](docs/feature-points/Product-v1-diagnostics.md) / [#62](https://github.com/medivhc/nexus-next/issues/62)；设备审批入网与发现服务见 [规格与验收](docs/feature-points/device-enrollment-discovery.md) / [PR #67](https://github.com/medivhc/nexus-next/pull/67)；本期仅将可复现的模拟器、redroid、netns、容器、CI runner 和可选 VPS 测试作为完成门槛，不安排实体设备测试。
 - 新需求先注册 R 编号与验收行为，再关联开发 Issue、PR 和执行证据；不要仅凭 Issue 关闭或 PR 合并推断全量验收通过。
@@ -161,6 +161,17 @@
 - 手机可以逐项向指定 agent 发布拍照、短录音和单次定位，默认全部关闭；agent 通过 MCP 工具按次调用。
 - 每次调用都在手机上生成审批单，不允许记住或限时放行；采集期间显示前台通知；结果只回传一次，手机不留副本。能力关闭、agent 被撤销或无法采集时立即失败并说明原因，不排队。
 - 不提供持续视频流、后台持续定位、读取短信/通讯录/通话记录或代操作其他 App。
+
+## 本地代理引擎与 Android 后台保活（R142–R143）
+
+### R142 本地代理引擎与默认公网分流
+- 状态：已实现（`PASS(sim)`、`PASS(real)`、`PASS(chromium)`、`PASS(linux-real)`、`PASS(android-container)`；实体真机与公网机场节点实测待验，见 [需求与验收](docs/feature-points/local-proxy-engine.md)）
+- 本机支持配置未命中显式规则时的默认公网出站（直连、Nexus 出口、R107 出口策略或上游 SOCKS5），统一驱动显式代理、完整节点 TUN（TCP/UDP/DNS）与 `route explain`；`.internal` 私有服务、`Reject` 与显式规则始终优先，默认出站不可达时严格 fail-closed，绝不静默降级直连。
+- 本机支持以独立子进程托管精简本地代理引擎（默认适配 `clash-rs`，兼容 Clash/Mihomo 订阅格式与本机 REST API），强制安全清洗订阅配置（禁用 `tun`/`allow-lan`/`script`/`mitm`/`dns` 监听并强制绑定 `127.0.0.1` 随机端口与随机 `secret`），通过统一 CLI 与跨平台管理界面完成订阅导入/更新、引擎启停、策略组查测与节点切换；Android 启用引擎时自动触发单 VPN 全量接管且同 UID 天然防环路。
+
+### R143 Android 后台保活与电池优化引导
+- 状态：已实现（`PASS(android-container)` 电池优化检测/白名单状态刷新/崩溃退避重启/停用干净释放；实体手机 8h Doze 与 OEM ROM 后台保活仍为 `BLOCKED(real-device)`，见 [需求与验收](docs/feature-points/local-proxy-engine.md)）
+- Android 应用检测本包是否已豁免系统电池优化，未豁免时在界面提示后台被杀风险并提供一键跳转系统电池优化豁免设置；前景通知栏与界面如实展示 VPN 与本地代理引擎状态，异常中断时按退避策略尝试恢复，主动停用 VPN 时干净释放网卡与全部托管子进程。
 
 ## 节点与设备
 

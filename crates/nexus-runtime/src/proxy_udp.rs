@@ -35,7 +35,7 @@ impl<T: Transport, S: System> Node<T, S> {
             self.record_blocked_tun(dst, FlowProtocol::Udp, "unavailable_tun_target");
             return;
         };
-        let direct_allowed = matches!(routing, TunRouting::Application { .. });
+        let direct_allowed = matches!(routing, TunRouting::Application { .. } | TunRouting::FullCapture);
         let (decision, app_override) = self.managed_route_decision(&target, &routing);
         let mut trace = self.flow_trace("tun", FlowProtocol::Udp, &target, routing.application_id(), &decision, app_override);
         match self.open_udp_outbound(&target, decision, direct_allowed, &mut trace).await {

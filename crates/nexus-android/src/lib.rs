@@ -276,8 +276,10 @@ pub extern "system" fn Java_link_bewith_nexus_NexusVpnService_nativeStart(
     discovery: jboolean,
     rendezvous: JString,
     full_capture: jboolean,
+    strict_app_mode: jboolean,
     adaptive_cellular: jboolean,
     activation_generation: jlong,
+    native_lib_dir: JString,
 ) -> jint {
     #[cfg(target_os = "android")]
     {
@@ -299,12 +301,22 @@ pub extern "system" fn Java_link_bewith_nexus_NexusVpnService_nativeStart(
     }
     let (data_dir, name, relay) = (string(&mut env, &data_dir), string(&mut env, &name), string(&mut env, &relay));
     let rendezvous = string(&mut env, &rendezvous);
+    let native_lib_dir = string(&mut env, &native_lib_dir);
+    if !native_lib_dir.trim().is_empty() {
+        nexus_cli::proxy_engine::set_native_lib_dir(PathBuf::from(native_lib_dir.trim()));
+    }
     // SAFETY: Java passes ownership of its open VPN descriptor via detachFd().
     let tun_fd = unsafe { OwnedFd::from_raw_fd(tun_fd) };
     let observers = (|| -> jni::errors::Result<_> {
-        let router = (full_capture != 0)
-            .then(|| app_router(&mut env, &_this))
-            .transpose()?;
+        let router = if full_capture != 0 {
+            if strict_app_mode != 0 {
+                Some(app_router(&mut env, &_this)?)
+            } else {
+                Some(Arc::new(|_, _, _| Some(TunRouting::FullCapture)) as AppRouter)
+            }
+        } else {
+            None
+        };
         let traffic = (adaptive_cellular != 0)
             .then(|| traffic_observer(&mut env, &_this))
             .transpose()?;
@@ -851,10 +863,60 @@ pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeFlowRecent(
     env.new_string(json).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
 }
 
+pub fn proxy_engine_summary_json(data_dir: &std::path::Path) -> String {
+    let view = nexus_cli::proxy_engine::status(data_dir);
+    serde_json::to_string(&view).unwrap_or_else(|_| "{}".into())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeSetNativeLibDir(
+    mut env: JNIEnv,
+    _class: JClass,
+    native_lib_dir: JString,
+) {
+    let dir = string(&mut env, &native_lib_dir);
+    if !dir.trim().is_empty() {
+        nexus_cli::proxy_engine::set_native_lib_dir(PathBuf::from(dir.trim()));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeProxyEngineEnabled(
+    mut env: JNIEnv,
+    _class: JClass,
+    data_dir: JString,
+) -> jboolean {
+    let dir = string(&mut env, &data_dir);
+    nexus_cli::proxy_engine::engine_enabled(std::path::Path::new(&dir)) as jboolean
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeProxyEngineSummary(
+    mut env: JNIEnv,
+    _class: JClass,
+    data_dir: JString,
+) -> jstring {
+    let dir = string(&mut env, &data_dir);
+    let json = proxy_engine_summary_json(std::path::Path::new(&dir));
+    env.new_string(json).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
+}
+
 #[cfg(test)]
 mod tests {
-    // covers: R79
+    // covers: R79, R142, R143
     use super::*;
+
+    #[test]
+    fn proxy_engine_summary_reports_safe_defaults_without_secrets() {
+        let dir = std::env::temp_dir().join(format!("nexus-android-pe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let raw = proxy_engine_summary_json(&dir);
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["enabled"], false);
+        assert_eq!(v["state"], "stopped");
+        assert!(v.get("secret").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn rendezvous_extra() {

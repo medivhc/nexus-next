@@ -35,6 +35,12 @@ for abi in "${ABIS[@]}"; do
   cp "target/$triple/release/libnexus_android.so" "$OUT/apk/lib/$abi/"
   cp "target/$triple/release/nexus" "$OUT/$abi/nexus"
   "$LLVM/llvm-strip" "$OUT/apk/lib/$abi/libnexus_android.so" "$OUT/$abi/nexus"
+  clash_bin="${CLASH_RS_DIR:-target/clash-rs}/$abi/libclashrs.so"
+  if [ -f "$clash_bin" ]; then
+    cp "$clash_bin" "$OUT/apk/lib/$abi/libclashrs.so"
+    "$LLVM/llvm-strip" "$OUT/apk/lib/$abi/libclashrs.so" 2>/dev/null || true
+    echo "已打包本地代理引擎：$clash_bin"
+  fi
 done
 
 javac -nowarn -Xlint:-options -source 8 -target 8 -bootclasspath "$JAR" -classpath "$JAR" -d "$OUT/classes" \

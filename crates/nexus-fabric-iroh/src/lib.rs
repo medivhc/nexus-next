@@ -42,7 +42,9 @@ pub enum Relay {
     Disabled,
     /// 自己部署的中继。
     Custom(String),
-    /// 多个候选中继（R127）：按优先级排列，iroh 在其中选 home relay、故障时自动重选。
+    /// 多个候选中继（R127）：按优先级排列，iroh 在其中选 home relay，Nexus 在它故障时切换。
+    /// 网页节点只用一个中继，不编译（页面体积）。
+    #[cfg(not(target_arch = "wasm32"))]
     Pool(Vec<String>),
 }
 
@@ -98,6 +100,7 @@ pub struct IrohTransport {
     /// 自建中继（启动时指定的，或网络的锚点）：它们总在本节点的地址提示里，哪怕还没连上。
     relay: RefCell<Vec<RelayUrl>>,
     /// 连接配置下发的中继候选（R127）：随配置替换。
+    #[cfg(not(target_arch = "wasm32"))]
     pool_relays: RefCell<Vec<RelayUrl>>,
     hints: RefCell<HashMap<NodeId, EndpointAddr>>,
     /// 复用到同一节点的连接，避免每次调用都重新握手。对方连过来的连接也放在这里：两台设备之间一条连接，
@@ -184,6 +187,7 @@ impl IrohTransport {
                 // 才选定它为本端的中继，这期间别人经它连不上本端。
                 builder.relay_mode(RelayMode::Custom(iroh::RelayMap::from(iroh::RelayConfig::new(url, None))))
             }
+            #[cfg(not(target_arch = "wasm32"))]
             Relay::Pool(urls) => {
                 let mut configs = Vec::new();
                 for url in urls {
@@ -241,6 +245,7 @@ impl IrohTransport {
             ep,
             me,
             relay: RefCell::new(relay),
+            #[cfg(not(target_arch = "wasm32"))]
             pool_relays: RefCell::default(),
             hints: RefCell::default(),
             conns: RefCell::default(),
@@ -332,7 +337,11 @@ impl IrohTransport {
     fn current_addr(&self) -> EndpointAddr {
         let mut addr = self.ep.addr();
         // 全部候选中继都放进地址提示：本端的 home relay 故障切换后，对端照样能在新的 home relay 上找到本端。
-        for url in self.relay.borrow().iter().chain(self.pool_relays.borrow().iter()) {
+        for url in self.relay.borrow().iter() {
+            addr = addr.with_relay_url(url.clone());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        for url in self.pool_relays.borrow().iter() {
             addr = addr.with_relay_url(url.clone());
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -620,6 +629,7 @@ impl Transport for IrohTransport {
         Ok(())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     async fn set_relays(&self, urls: &[String]) -> io::Result<()> {
         let mut parsed = Vec::new();
         for u in urls {
@@ -645,6 +655,7 @@ impl Transport for IrohTransport {
         Ok(())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn relay_runtime(&self) -> Vec<nexus_fabric::RelayRuntime> {
         let statuses = self.ep.home_relay_status().get();
         let mut out: Vec<nexus_fabric::RelayRuntime> = Vec::new();

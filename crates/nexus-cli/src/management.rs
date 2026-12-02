@@ -82,6 +82,28 @@ pub enum Request {
     ManagedPolicyConfirm { publisher: String, operation_id: String, approve: bool },
     ManagedGrants {},
     ManagedGrantSet { device: String, scopes: Vec<ManagementScope> },
+    RouteDefault {},
+    ProxyEngineStatus {},
+    ProxyEngineImport {
+        url: Option<String>,
+        yaml: Option<String>,
+        name: Option<String>,
+    },
+    ProxyEngineToggle {
+        enabled: bool,
+        binary_path: Option<String>,
+    },
+    ProxyEngineGroups {},
+    ProxyEngineSelect {
+        group: String,
+        proxy: String,
+    },
+    ProxyEngineDelay {
+        target: String,
+        is_group: bool,
+        url: Option<String>,
+        timeout_ms: Option<u32>,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -144,6 +166,51 @@ impl Error {
 /// Sample times remain null if the transport does not provide one. Rule writes
 /// use the daemon's audited import and last-known-good snapshot.
 pub async fn query<C: Ctl>(ctl: &C, request: Request) -> Result<Value, Error> {
+    query_in_dir(&default_data_dir(), ctl, request).await
+}
+
+pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: Request) -> Result<Value, Error> {
+    match request {
+        Request::ProxyEngineStatus {} => {
+            let view = crate::proxy_engine::status(data_dir);
+            return serde_json::to_value(view).map_err(|_| Error::new("internal", "无法编码代理引擎状态"));
+        }
+        Request::ProxyEngineImport { url, yaml, name } => {
+            let summary = if let Some(raw_yaml) = yaml.filter(|s| !s.trim().is_empty()) {
+                crate::proxy_engine::import_subscription_yaml(data_dir, &raw_yaml, name, url)
+                    .map_err(|msg| Error::new("invalid_input", msg))?
+            } else {
+                crate::proxy_engine::import_subscription_url(data_dir, url.as_deref(), name)
+                    .await
+                    .map_err(|msg| Error::new("proxy_engine", msg))?
+            };
+            return serde_json::to_value(summary).map_err(|_| Error::new("internal", "无法编码导入结果"));
+        }
+        Request::ProxyEngineToggle { enabled, binary_path } => {
+            let view = crate::proxy_engine::set_enabled(data_dir, enabled, binary_path)
+                .map_err(|msg| Error::new("invalid_state", msg))?;
+            return serde_json::to_value(view).map_err(|_| Error::new("internal", "无法编码代理引擎状态"));
+        }
+        Request::ProxyEngineGroups {} => {
+            let groups = crate::proxy_engine::list_groups(data_dir)
+                .await
+                .map_err(|msg| Error::new("proxy_engine", msg))?;
+            return Ok(json!({ "groups": groups }));
+        }
+        Request::ProxyEngineSelect { group, proxy } => {
+            crate::proxy_engine::select_proxy(data_dir, &group, &proxy)
+                .await
+                .map_err(|msg| Error::new("proxy_engine", msg))?;
+            return Ok(json!({ "ok": true, "group": group, "proxy": proxy }));
+        }
+        Request::ProxyEngineDelay { target, is_group, url, timeout_ms } => {
+            let delay = crate::proxy_engine::test_delay(data_dir, &target, is_group, url.as_deref(), timeout_ms)
+                .await
+                .map_err(|msg| Error::new("proxy_engine", msg))?;
+            return Ok(json!({ "target": target, "is_group": is_group, "result": delay }));
+        }
+        _ => {}
+    }
     let request = match request {
         Request::Devices {} => CtlRequest::List,
         Request::Paths { device } => CtlRequest::Paths { device: Some(identifier(device)?) },
@@ -162,6 +229,7 @@ pub async fn query<C: Ctl>(ctl: &C, request: Request) -> Result<Value, Error> {
         }
         Request::RouteAudit {} => CtlRequest::RouteAudit,
         Request::Routes {} => CtlRequest::RouteList,
+        Request::RouteDefault {} => CtlRequest::RouteDefaultShow,
         Request::RulePreview { rule } => return rule_preview(ctl, rule).await.map(|(_, _, value)| value),
         Request::RuleApply { rule, preview } => {
             let (rule, expected, current) = rule_preview(ctl, rule).await?;
@@ -281,6 +349,12 @@ pub async fn query<C: Ctl>(ctl: &C, request: Request) -> Result<Value, Error> {
             };
             CtlRequest::DiscoveryMigrate { url, pinned_ca_sha256 }
         }
+        Request::ProxyEngineStatus {}
+        | Request::ProxyEngineImport { .. }
+        | Request::ProxyEngineToggle { .. }
+        | Request::ProxyEngineGroups {}
+        | Request::ProxyEngineSelect { .. }
+        | Request::ProxyEngineDelay { .. } => unreachable!(),
     };
     read(ctl, request).await
 }
@@ -610,6 +684,7 @@ async fn read<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<Value, Error> {
             "peers_unreachable": rep.peers_unreachable,
         })),
         CtlResponse::Managed(_) | CtlResponse::ManagedGrants(_) | CtlResponse::ManagedPolicyPending(_) => managed_json(response),
+        CtlResponse::DefaultOutbound(outbound) => Ok(json!({ "outbound": outbound.to_string(), "raw": outbound })),
         CtlResponse::Ok => Ok(json!({ "ok": true })),
         _ => Err(Error::new("unsupported_response", "本机常驻程序不支持这一诊断请求")),
     }

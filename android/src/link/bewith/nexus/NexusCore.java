@@ -57,4 +57,13 @@ final class NexusCore {
 
     /** M12.3：裁决一张审批单。kind 是 once、ttl（ttlMs 毫秒）或 deny（note 为说明，可为空）。返回 {"ok", "outcome"|"error"}。 */
     static native String nativeApprovalDecide(String dataDir, String node, String id, String kind, long ttlMs, String note);
+
+    /** R142：登记本应用 nativeLibraryDir，供查找打包的 libclashrs.so。 */
+    static native void nativeSetNativeLibDir(String nativeLibDir);
+
+    /** R142：查询本地代理引擎是否已启用（启用时 VPN 自动开启全量接管）。 */
+    static native boolean nativeProxyEngineEnabled(String dataDir);
+
+    /** R142 / R143：返回脱敏后的本地代理引擎状态 JSON（供首页与通知栏展示）。 */
+    static native String nativeProxyEngineSummary(String dataDir);
 }

@@ -1,0 +1,1222 @@
+//! 本地代理引擎托管（R142）：独立精简子进程（默认 `clash-rs`）的订阅拉取、安全清洗、生命周期监督与本机 Clash REST API 代理。
+//!
+//! 安全边界：
+//! - 订阅 YAML 必须先通过 [`nexus_net_core::proxy_engine::sanitize_clash_subscription`] 强制清洗；
+//! - 代理引擎仅绑定 `127.0.0.1` 的随机 `socks-port` 与随机 `external-controller` + 随机 `secret`；
+//! - 控制器 `secret` 仅存本地 0600 文件，绝不写入状态 JSON、日志或返回前端；
+//! - 启用引擎时默认公网出站锁定到该本机 SOCKS5 端口，启动/重启/崩溃期间保持 fail-closed，绝不静默降级直连。
+
+use flate2::read::GzDecoder;
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::Bytes;
+use hyper::header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, HOST, LOCATION, USER_AGENT};
+use hyper::Request;
+use hyper_util::rt::TokioIo;
+use nexus_net_core::proxy_engine::{
+    redact_subscription_url, sanitize_clash_subscription, SanitizeOptions, MAX_SUBSCRIPTION_BYTES,
+};
+use nexus_net_core::route::Outbound;
+use nexus_runtime::{CtlCall, CtlServer};
+use nexus_wire::{CtlRequest, CtlResponse};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::Read;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
+use tokio::process::{Child, Command};
+use tokio::sync::{mpsc, oneshot, Notify};
+use url::{Position, Url};
+
+const ENGINE_DIR: &str = "proxy-engine";
+const CONFIG_FILE: &str = "config.json";
+const RAW_SUB_FILE: &str = "subscription.raw.yaml";
+const RUNTIME_YAML_FILE: &str = "runtime.yaml";
+const RUNTIME_STATE_FILE: &str = "runtime.json";
+const SECRET_FILE: &str = "controller.secret";
+const LOG_FILE: &str = "engine.log";
+
+const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
+const API_TIMEOUT: Duration = Duration::from_secs(16);
+const MAX_REDIRECTS: usize = 5;
+const DEFAULT_DELAY_URL: &str = "http://www.gstatic.com/generate_204";
+const DEFAULT_DELAY_TIMEOUT_MS: u32 = 5_000;
+const MAX_DELAY_TIMEOUT_MS: u32 = 15_000;
+
+/// 持久化在 `<data_dir>/proxy-engine/config.json` 的配置。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct EngineConfig {
+    pub enabled: bool,
+    pub generation: u64,
+    #[serde(default)]
+    pub subscription_url: Option<String>,
+    #[serde(default)]
+    pub subscription_name: Option<String>,
+    #[serde(default)]
+    pub binary_path: Option<String>,
+    #[serde(default)]
+    pub updated_at_ms: Option<u64>,
+    #[serde(default)]
+    pub allow_ipv6: bool,
+    #[serde(default)]
+    pub stripped_keys: Vec<String>,
+    #[serde(default)]
+    pub has_proxies: bool,
+    #[serde(default)]
+    pub has_proxy_providers: bool,
+    #[serde(default)]
+    pub has_proxy_groups: bool,
+    #[serde(default)]
+    pub has_rules: bool,
+}
+
+/// 持久化在 `<data_dir>/proxy-engine/runtime.json` 的运行态快照（不含 secret）。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct EngineRuntimeState {
+    pub state: String,
+    pub pid: Option<u32>,
+    pub socks_addr: Option<String>,
+    pub controller_addr: Option<String>,
+    pub started_at_ms: Option<u64>,
+    pub restart_count: u32,
+    pub generation: u64,
+    pub last_error: Option<String>,
+    pub binary_found: bool,
+    pub binary_path: Option<String>,
+}
+
+/// 对外（CLI / UI）返回的脱敏状态视图。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EngineStatusView {
+    pub enabled: bool,
+    pub state: String,
+    pub running: bool,
+    pub pid: Option<u32>,
+    pub socks_addr: Option<String>,
+    pub has_subscription: bool,
+    pub has_subscription_url: bool,
+    pub subscription_name: Option<String>,
+    pub subscription_url_redacted: Option<String>,
+    pub updated_at_ms: Option<u64>,
+    pub started_at_ms: Option<u64>,
+    pub restart_count: u32,
+    pub binary_found: bool,
+    pub binary_path: Option<String>,
+    pub stripped_keys: Vec<String>,
+    pub last_error: Option<String>,
+    pub fail_closed: bool,
+}
+
+/// 导入订阅返回摘要。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ImportSummary {
+    pub subscription_name: Option<String>,
+    pub subscription_url_redacted: Option<String>,
+    pub stripped_keys: Vec<String>,
+    pub has_proxies: bool,
+    pub has_proxy_providers: bool,
+    pub has_proxy_groups: bool,
+    pub has_rules: bool,
+    pub updated_at_ms: u64,
+    pub status: EngineStatusView,
+}
+
+/// 策略组中的一个可选节点。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProxyMemberView {
+    pub name: String,
+    pub kind: Option<String>,
+    pub delay_ms: Option<u32>,
+    pub alive: Option<bool>,
+}
+
+/// 策略组视图。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProxyGroupView {
+    pub name: String,
+    pub kind: String,
+    pub now: Option<String>,
+    pub selectable: bool,
+    pub members: Vec<ProxyMemberView>,
+}
+
+static NOTIFIERS: OnceLock<Mutex<HashMap<PathBuf, Arc<Notify>>>> = OnceLock::new();
+
+fn notifier_for(data_dir: &Path) -> Arc<Notify> {
+    let map = NOTIFIERS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(data_dir.to_path_buf())
+        .or_insert_with(|| Arc::new(Notify::new()))
+        .clone()
+}
+
+pub fn notify_dir(data_dir: &Path) {
+    notifier_for(data_dir).notify_one();
+}
+
+fn engine_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join(ENGINE_DIR)
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 快速读取本机是否已启用本地代理引擎（Android `NexusVpnService` 用此决定是否开启全量接管）。
+pub fn engine_enabled(data_dir: &Path) -> bool {
+    load_config(data_dir).is_some_and(|cfg| cfg.enabled)
+}
+
+pub fn load_config(data_dir: &Path) -> Option<EngineConfig> {
+    let bytes = std::fs::read(engine_dir(data_dir).join(CONFIG_FILE)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn save_config(data_dir: &Path, cfg: &EngineConfig) -> Result<(), String> {
+    let dir = engine_dir(data_dir);
+    create_private_dir(&dir)?;
+    let bytes = serde_json::to_vec_pretty(cfg).map_err(|e| format!("编码代理引擎配置失败：{e}"))?;
+    atomic_write_private(&dir.join(CONFIG_FILE), &bytes)
+}
+
+pub fn load_runtime_state(data_dir: &Path) -> EngineRuntimeState {
+    let path = engine_dir(data_dir).join(RUNTIME_STATE_FILE);
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<EngineRuntimeState>(&b).ok())
+        .unwrap_or_else(|| EngineRuntimeState {
+            state: "stopped".into(),
+            ..Default::default()
+        })
+}
+
+fn save_runtime_state(data_dir: &Path, state: &EngineRuntimeState) {
+    let dir = engine_dir(data_dir);
+    if create_private_dir(&dir).is_err() {
+        return;
+    }
+    if let Ok(bytes) = serde_json::to_vec_pretty(state) {
+        let _ = atomic_write_private(&dir.join(RUNTIME_STATE_FILE), &bytes);
+    }
+}
+
+fn create_private_dir(dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("创建目录失败：{e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, bytes).map_err(|e| format!("写入 {} 失败：{e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("保存 {} 失败：{e}", path.display())
+    })
+}
+
+static NATIVE_LIB_DIR: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+
+/// 记录 Android `nativeLibraryDir`，避免在多线程进程中调用不安全的环境变量写操作。
+pub fn set_native_lib_dir(path: PathBuf) {
+    if path.as_os_str().is_empty() {
+        return;
+    }
+    let slot = NATIVE_LIB_DIR.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(path);
+    }
+}
+
+fn registered_native_lib_dir() -> Option<PathBuf> {
+    NATIVE_LIB_DIR
+        .get()
+        .and_then(|slot| slot.lock().ok())
+        .and_then(|guard| guard.clone())
+}
+
+/// 按固定优先级查找可用的本地代理引擎二进制（默认 `clash-rs` / Android `libclashrs.so`）。
+pub fn discover_binary(data_dir: &Path, configured: Option<&str>) -> Option<PathBuf> {
+    if let Some(p) = configured.map(str::trim).filter(|s| !s.is_empty()) {
+        let path = PathBuf::from(p);
+        if is_usable_file(&path) {
+            return Some(path);
+        }
+    }
+    if let Ok(env_bin) = std::env::var("NEXUS_PROXY_ENGINE_BIN") {
+        let path = PathBuf::from(env_bin.trim());
+        if is_usable_file(&path) {
+            return Some(path);
+        }
+    }
+    if let Some(native_dir) = registered_native_lib_dir()
+        .or_else(|| std::env::var("NEXUS_ANDROID_NATIVE_LIB_DIR").ok().map(|s| PathBuf::from(s.trim())))
+    {
+        for name in ["libclashrs.so", "libclash_rs.so"] {
+            let path = native_dir.join(name);
+            if is_usable_file(&path) {
+                return Some(path);
+            }
+        }
+    }
+    for name in bin_names() {
+        let in_data = engine_dir(data_dir).join(name);
+        if is_usable_file(&in_data) {
+            return Some(in_data);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            for name in bin_names() {
+                let sibling = parent.join(name);
+                if is_usable_file(&sibling) {
+                    return Some(sibling);
+                }
+            }
+        }
+    }
+    if let Ok(path_env) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_env) {
+            for name in bin_names() {
+                let candidate = dir.join(name);
+                if is_usable_file(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn bin_names() -> &'static [&'static str] {
+    #[cfg(windows)]
+    {
+        &["clash-rs.exe", "clash.exe"]
+    }
+    #[cfg(not(windows))]
+    {
+        &["clash-rs", "libclashrs.so"]
+    }
+}
+
+fn is_usable_file(path: &Path) -> bool {
+    path.is_file()
+}
+
+/// 返回本机代理引擎的脱敏状态视图。
+pub fn status(data_dir: &Path) -> EngineStatusView {
+    let cfg = load_config(data_dir).unwrap_or_default();
+    let rt = load_runtime_state(data_dir);
+    let binary = discover_binary(data_dir, cfg.binary_path.as_deref());
+    let has_subscription = engine_dir(data_dir).join(RAW_SUB_FILE).is_file();
+    let running = rt.state == "running" && rt.socks_addr.is_some();
+    EngineStatusView {
+        enabled: cfg.enabled,
+        state: if rt.state.is_empty() { "stopped".into() } else { rt.state },
+        running,
+        pid: rt.pid,
+        socks_addr: rt.socks_addr,
+        has_subscription,
+        has_subscription_url: cfg.subscription_url.as_deref().is_some_and(|s| !s.is_empty()),
+        subscription_name: cfg.subscription_name,
+        subscription_url_redacted: cfg.subscription_url.as_deref().map(redact_subscription_url),
+        updated_at_ms: cfg.updated_at_ms,
+        started_at_ms: rt.started_at_ms,
+        restart_count: rt.restart_count,
+        binary_found: binary.is_some() || rt.binary_found,
+        binary_path: binary
+            .map(|p| p.display().to_string())
+            .or(rt.binary_path),
+        stripped_keys: cfg.stripped_keys,
+        last_error: rt.last_error,
+        fail_closed: cfg.enabled,
+    }
+}
+
+/// 验证并保存一份 Clash/Mihomo YAML 订阅（仅清洗校验通过后才覆盖缓存）。
+pub fn import_subscription_yaml(
+    data_dir: &Path,
+    raw_yaml: &str,
+    name: Option<String>,
+    source_url: Option<String>,
+) -> Result<ImportSummary, String> {
+    let dry_opts = SanitizeOptions {
+        socks_port: 17891,
+        controller_port: 19091,
+        controller_secret: "0123456789abcdef0123456789abcdef".into(),
+        allow_ipv6: false,
+    };
+    let report = sanitize_clash_subscription(raw_yaml, &dry_opts)?;
+
+    let dir = engine_dir(data_dir);
+    create_private_dir(&dir)?;
+    atomic_write_private(&dir.join(RAW_SUB_FILE), raw_yaml.as_bytes())?;
+
+    let mut cfg = load_config(data_dir).unwrap_or_default();
+    let ts = now_ms();
+    cfg.generation = cfg.generation.saturating_add(1);
+    cfg.updated_at_ms = Some(ts);
+    if let Some(n) = name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        cfg.subscription_name = Some(n);
+    }
+    if let Some(u) = source_url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        cfg.subscription_url = Some(u);
+    }
+    cfg.stripped_keys = report.stripped_keys.clone();
+    cfg.has_proxies = report.has_proxies;
+    cfg.has_proxy_providers = report.has_proxy_providers;
+    cfg.has_proxy_groups = report.has_proxy_groups;
+    cfg.has_rules = report.has_rules;
+    save_config(data_dir, &cfg)?;
+    notify_dir(data_dir);
+
+    Ok(ImportSummary {
+        subscription_name: cfg.subscription_name.clone(),
+        subscription_url_redacted: cfg.subscription_url.as_deref().map(redact_subscription_url),
+        stripped_keys: report.stripped_keys,
+        has_proxies: report.has_proxies,
+        has_proxy_providers: report.has_proxy_providers,
+        has_proxy_groups: report.has_proxy_groups,
+        has_rules: report.has_rules,
+        updated_at_ms: ts,
+        status: status(data_dir),
+    })
+}
+
+/// 从 HTTP/HTTPS 订阅 URL 拉取 Clash/Mihomo YAML（支持重定向与 gzip），清洗校验后缓存。
+pub async fn import_subscription_url(
+    data_dir: &Path,
+    url: Option<&str>,
+    name: Option<String>,
+) -> Result<ImportSummary, String> {
+    let target_url = match url.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(u) => u.to_string(),
+        None => load_config(data_dir)
+            .and_then(|c| c.subscription_url)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "尚未保存订阅地址，请提供订阅 URL 或粘贴 Clash YAML".to_string())?,
+    };
+    validate_http_url(&target_url)?;
+    let raw_bytes = fetch_url(&target_url).await?;
+    let raw_text = String::from_utf8(raw_bytes)
+        .map_err(|_| "订阅响应不是有效的 UTF-8 文本（如为 base64 节点列表，请使用机场提供的 Clash 订阅链接）".to_string())?;
+    let inferred_name = name.or_else(|| {
+        Url::parse(&target_url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+    });
+    import_subscription_yaml(data_dir, &raw_text, inferred_name, Some(target_url))
+}
+
+/// 开启或关闭本机代理引擎（并通知正在运行的 daemon 立即生效）。
+pub fn set_enabled(
+    data_dir: &Path,
+    enabled: bool,
+    binary_path: Option<String>,
+) -> Result<EngineStatusView, String> {
+    let mut cfg = load_config(data_dir).unwrap_or_default();
+    if let Some(p) = binary_path {
+        let trimmed = p.trim();
+        cfg.binary_path = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    }
+    if enabled {
+        if !engine_dir(data_dir).join(RAW_SUB_FILE).is_file() {
+            return Err("尚未导入有效订阅，请先导入 Clash/Mihomo 订阅后再启用代理引擎".into());
+        }
+        if discover_binary(data_dir, cfg.binary_path.as_deref()).is_none() {
+            return Err("未找到可用的本地代理引擎二进制（clash-rs / libclashrs.so）；请安装或构建后重试".into());
+        }
+    }
+    cfg.enabled = enabled;
+    cfg.generation = cfg.generation.saturating_add(1);
+    save_config(data_dir, &cfg)?;
+    notify_dir(data_dir);
+    Ok(status(data_dir))
+}
+
+/// 列出本地代理引擎中的策略组与节点状态。
+pub async fn list_groups(data_dir: &Path) -> Result<Vec<ProxyGroupView>, String> {
+    let (addr, secret) = controller_endpoint(data_dir)?;
+    let (status_code, body) = local_api_request(&addr, &secret, "GET", "/proxies", None).await?;
+    if status_code >= 400 {
+        return Err(format!("查询代理节点失败（HTTP {status_code}）"));
+    }
+    let root: Value = serde_json::from_slice(&body)
+        .map_err(|e| format!("解析代理引擎节点列表失败：{e}"))?;
+    let proxies = root
+        .get("proxies")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "代理引擎返回数据缺少 proxies 字段".to_string())?;
+
+    let mut groups = Vec::new();
+    for (name, item) in proxies {
+        let kind = item
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let Some(all) = item.get("all").and_then(Value::as_array) else {
+            continue;
+        };
+        if all.is_empty() {
+            continue;
+        }
+        let selectable = kind.eq_ignore_ascii_case("Selector");
+        let now = item.get("now").and_then(Value::as_str).map(str::to_string);
+        let mut members = Vec::with_capacity(all.len());
+        for member in all {
+            let Some(m_name) = member.as_str() else { continue };
+            let detail = proxies.get(m_name);
+            let m_kind = detail
+                .and_then(|d| d.get("type"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let alive = detail.and_then(|d| d.get("alive")).and_then(Value::as_bool);
+            let delay_ms = detail
+                .and_then(|d| d.get("history"))
+                .and_then(Value::as_array)
+                .and_then(|h| h.last())
+                .and_then(|entry| entry.get("delay"))
+                .and_then(Value::as_u64)
+                .and_then(|d| (d > 0 && d <= u32::MAX as u64).then_some(d as u32));
+            members.push(ProxyMemberView {
+                name: m_name.to_string(),
+                kind: m_kind,
+                delay_ms,
+                alive,
+            });
+        }
+        groups.push(ProxyGroupView {
+            name: name.clone(),
+            kind,
+            now,
+            selectable,
+            members,
+        });
+    }
+    // 将非 GLOBAL 的可手动选择组排前面，GLOBAL 放最后。
+    groups.sort_by(|a, b| {
+        let a_global = a.name == "GLOBAL";
+        let b_global = b.name == "GLOBAL";
+        a_global
+            .cmp(&b_global)
+            .then_with(|| b.selectable.cmp(&a.selectable))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    Ok(groups)
+}
+
+/// 切换策略组的当前选中节点。
+pub async fn select_proxy(data_dir: &Path, group: &str, proxy: &str) -> Result<(), String> {
+    let group = group.trim();
+    let proxy = proxy.trim();
+    if group.is_empty() || proxy.is_empty() || group.len() > 256 || proxy.len() > 256 {
+        return Err("策略组名或节点名无效".into());
+    }
+    let (addr, secret) = controller_endpoint(data_dir)?;
+    let path = format!("/proxies/{}", percent_encode(group));
+    let payload = serde_json::to_vec(&json!({ "name": proxy }))
+        .map_err(|e| format!("编码切换请求失败：{e}"))?;
+    let (code, body) = local_api_request(&addr, &secret, "PUT", &path, Some(&payload)).await?;
+    if code >= 400 {
+        let detail = String::from_utf8_lossy(&body);
+        return Err(format!("切换节点失败（HTTP {code}）：{}", detail.trim()));
+    }
+    Ok(())
+}
+
+/// 测试单个节点或策略组的真实连通延迟（毫秒）。
+pub async fn test_delay(
+    data_dir: &Path,
+    name: &str,
+    is_group: bool,
+    test_url: Option<&str>,
+    timeout_ms: Option<u32>,
+) -> Result<Value, String> {
+    let name = name.trim();
+    if name.is_empty() || name.len() > 256 {
+        return Err("节点或策略组名称无效".into());
+    }
+    let url = test_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_DELAY_URL);
+    validate_http_url(url)?;
+    let timeout = timeout_ms
+        .unwrap_or(DEFAULT_DELAY_TIMEOUT_MS)
+        .clamp(500, MAX_DELAY_TIMEOUT_MS);
+    let (addr, secret) = controller_endpoint(data_dir)?;
+    let prefix = if is_group { "/group/" } else { "/proxies/" };
+    let path = format!(
+        "{prefix}{}/delay?timeout={timeout}&url={}",
+        percent_encode(name),
+        percent_encode(url)
+    );
+    let (code, body) = local_api_request(&addr, &secret, "GET", &path, None).await?;
+    if code >= 400 {
+        let detail = String::from_utf8_lossy(&body);
+        return Err(format!("延迟测试失败（HTTP {code}）：{}", detail.trim()));
+    }
+    let parsed: Value = serde_json::from_slice(&body)
+        .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&body) }));
+    Ok(parsed)
+}
+
+/// 随 daemon 运行的本地代理引擎监督循环。
+pub async fn run_supervisor(
+    data_dir: PathBuf,
+    ctl_tx: mpsc::Sender<CtlCall>,
+    mut stop: oneshot::Receiver<()>,
+) {
+    let notify = notifier_for(&data_dir);
+    let mut managed: Option<ManagedChild> = None;
+    let mut last_generation: Option<u64> = None;
+    let mut active_ports: Option<(u16, u16)> = None;
+    let mut restart_count: u32 = 0;
+    let mut backoff_secs: u64 = 1;
+    let mut retry_after: Option<tokio::time::Instant> = None;
+
+    loop {
+        let cfg = load_config(&data_dir).unwrap_or_default();
+        if !cfg.enabled {
+            if let Some(child) = managed.take() {
+                stop_child(child).await;
+            }
+            if active_ports.take().is_some() || last_generation.is_some_and(|g| g != cfg.generation) {
+                let _ = set_daemon_default_outbound(&ctl_tx, Outbound::Direct).await;
+            }
+            let _ = std::fs::remove_file(engine_dir(&data_dir).join(SECRET_FILE));
+            let bin = discover_binary(&data_dir, cfg.binary_path.as_deref());
+            save_runtime_state(
+                &data_dir,
+                &EngineRuntimeState {
+                    state: "stopped".into(),
+                    pid: None,
+                    socks_addr: None,
+                    controller_addr: None,
+                    started_at_ms: None,
+                    restart_count: 0,
+                    generation: cfg.generation,
+                    last_error: None,
+                    binary_found: bin.is_some(),
+                    binary_path: bin.map(|p| p.display().to_string()),
+                },
+            );
+            last_generation = Some(cfg.generation);
+            restart_count = 0;
+            backoff_secs = 1;
+            retry_after = None;
+        } else {
+            // 只要用户启用了本地代理引擎，就锁定回环 SOCKS5 端口并确保默认出站指向它（fail-closed）。
+            let (socks_port, controller_port) = match active_ports {
+                Some(ports) => ports,
+                None => match allocate_loopback_ports() {
+                    Ok(ports) => {
+                        active_ports = Some(ports);
+                        ports
+                    }
+                    Err(e) => {
+                        save_runtime_state(
+                            &data_dir,
+                            &EngineRuntimeState {
+                                state: "error".into(),
+                                last_error: Some(e),
+                                generation: cfg.generation,
+                                restart_count,
+                                ..Default::default()
+                            },
+                        );
+                        tokio::select! {
+                            _ = &mut stop => break,
+                            _ = notify.notified() => continue,
+                            _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
+                        }
+                    }
+                },
+            };
+            let socks_addr = format!("127.0.0.1:{socks_port}");
+            let controller_addr = format!("127.0.0.1:{controller_port}");
+            let _ = set_daemon_default_outbound(&ctl_tx, Outbound::Socks5(socks_addr.clone())).await;
+
+            // 先检查已有子进程是否已经退出。
+            if let Some(ref mut m) = managed {
+                if let Ok(Some(exit)) = m.child.try_wait() {
+                    let exited_msg = format!(
+                        "代理引擎异常退出（状态：{exit}），{} 秒后自动重启；重启期间默认出站保持阻断（fail-closed）",
+                        backoff_secs
+                    );
+                    eprintln!("nexus proxy-engine: {exited_msg}");
+                    managed = None;
+                    restart_count = restart_count.saturating_add(1);
+                    retry_after = Some(tokio::time::Instant::now() + Duration::from_secs(backoff_secs));
+                    backoff_secs = (backoff_secs * 2).min(15);
+                    save_runtime_state(
+                        &data_dir,
+                        &EngineRuntimeState {
+                            state: "restarting".into(),
+                            pid: None,
+                            socks_addr: Some(socks_addr.clone()),
+                            controller_addr: Some(controller_addr.clone()),
+                            started_at_ms: None,
+                            restart_count,
+                            generation: cfg.generation,
+                            last_error: Some(exited_msg),
+                            binary_found: true,
+                            binary_path: discover_binary(&data_dir, cfg.binary_path.as_deref())
+                                .map(|p| p.display().to_string()),
+                        },
+                    );
+                }
+            }
+
+            let config_changed = last_generation != Some(cfg.generation);
+            let ready_to_spawn = managed.is_none()
+                && retry_after.is_none_or(|deadline| tokio::time::Instant::now() >= deadline || config_changed);
+
+            if let Some(ref mut m) = managed {
+                if config_changed {
+                    match write_runtime_config(&data_dir, &cfg, socks_port, controller_port, &m.secret) {
+                        Ok(runtime_yaml) => {
+                            let reloaded = reload_running_config(&controller_addr, &m.secret, &runtime_yaml).await;
+                            if reloaded.is_ok() {
+                                last_generation = Some(cfg.generation);
+                                save_runtime_state(
+                                    &data_dir,
+                                    &EngineRuntimeState {
+                                        state: "running".into(),
+                                        pid: m.child.id(),
+                                        socks_addr: Some(socks_addr.clone()),
+                                        controller_addr: Some(controller_addr.clone()),
+                                        started_at_ms: Some(m.started_at_ms),
+                                        restart_count,
+                                        generation: cfg.generation,
+                                        last_error: None,
+                                        binary_found: true,
+                                        binary_path: Some(m.binary.display().to_string()),
+                                    },
+                                );
+                            } else {
+                                // 热重载失败时改为干净重启子进程。
+                                let old = managed.take().unwrap();
+                                stop_child(old).await;
+                                retry_after = None;
+                                continue;
+                            }
+                        }
+                        Err(e) => {
+                            last_generation = Some(cfg.generation);
+                            save_runtime_state(
+                                &data_dir,
+                                &EngineRuntimeState {
+                                    state: "running".into(),
+                                    pid: m.child.id(),
+                                    socks_addr: Some(socks_addr.clone()),
+                                    controller_addr: Some(controller_addr.clone()),
+                                    started_at_ms: Some(m.started_at_ms),
+                                    restart_count,
+                                    generation: cfg.generation,
+                                    last_error: Some(format!("新订阅应用失败，保留旧配置运行：{e}")),
+                                    binary_found: true,
+                                    binary_path: Some(m.binary.display().to_string()),
+                                },
+                            );
+                        }
+                    }
+                }
+            } else if ready_to_spawn {
+                retry_after = None;
+                match spawn_engine(&data_dir, &cfg, socks_port, controller_port, restart_count).await {
+                    Ok(m) => {
+                        backoff_secs = 1;
+                        last_generation = Some(cfg.generation);
+                        save_runtime_state(
+                            &data_dir,
+                            &EngineRuntimeState {
+                                state: "running".into(),
+                                pid: m.child.id(),
+                                socks_addr: Some(socks_addr.clone()),
+                                controller_addr: Some(controller_addr.clone()),
+                                started_at_ms: Some(m.started_at_ms),
+                                restart_count,
+                                generation: cfg.generation,
+                                last_error: None,
+                                binary_found: true,
+                                binary_path: Some(m.binary.display().to_string()),
+                            },
+                        );
+                        managed = Some(m);
+                    }
+                    Err(e) => {
+                        eprintln!("nexus proxy-engine: 启动失败：{e}");
+                        restart_count = restart_count.saturating_add(1);
+                        retry_after = Some(tokio::time::Instant::now() + Duration::from_secs(backoff_secs));
+                        backoff_secs = (backoff_secs * 2).min(15);
+                        last_generation = Some(cfg.generation);
+                        let bin = discover_binary(&data_dir, cfg.binary_path.as_deref());
+                        save_runtime_state(
+                            &data_dir,
+                            &EngineRuntimeState {
+                                state: "error".into(),
+                                pid: None,
+                                socks_addr: Some(socks_addr.clone()),
+                                controller_addr: Some(controller_addr.clone()),
+                                started_at_ms: None,
+                                restart_count,
+                                generation: cfg.generation,
+                                last_error: Some(e),
+                                binary_found: bin.is_some(),
+                                binary_path: bin.map(|p| p.display().to_string()),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        tokio::select! {
+            _ = &mut stop => break,
+            _ = notify.notified() => {}
+            _ = tokio::time::sleep(Duration::from_millis(300)) => {}
+        }
+    }
+
+    if let Some(child) = managed.take() {
+        stop_child(child).await;
+    }
+    let _ = std::fs::remove_file(engine_dir(&data_dir).join(SECRET_FILE));
+    let mut rt = load_runtime_state(&data_dir);
+    rt.state = "stopped".into();
+    rt.pid = None;
+    save_runtime_state(&data_dir, &rt);
+}
+
+struct ManagedChild {
+    child: Child,
+    binary: PathBuf,
+    secret: String,
+    started_at_ms: u64,
+}
+
+async fn stop_child(mut managed: ManagedChild) {
+    let _ = managed.child.start_kill();
+    let _ = tokio::time::timeout(Duration::from_secs(2), managed.child.wait()).await;
+}
+
+async fn spawn_engine(
+    data_dir: &Path,
+    cfg: &EngineConfig,
+    socks_port: u16,
+    controller_port: u16,
+    restart_count: u32,
+) -> Result<ManagedChild, String> {
+    let binary = discover_binary(data_dir, cfg.binary_path.as_deref())
+        .ok_or_else(|| "未找到可用的本地代理引擎二进制（clash-rs / libclashrs.so）".to_string())?;
+    let secret = random_secret()?;
+    let runtime_yaml = write_runtime_config(data_dir, cfg, socks_port, controller_port, &secret)?;
+    let dir = engine_dir(data_dir);
+    atomic_write_private(&dir.join(SECRET_FILE), secret.as_bytes())?;
+
+    let socks_addr = format!("127.0.0.1:{socks_port}");
+    let controller_addr = format!("127.0.0.1:{controller_port}");
+    save_runtime_state(
+        data_dir,
+        &EngineRuntimeState {
+            state: "starting".into(),
+            pid: None,
+            socks_addr: Some(socks_addr.clone()),
+            controller_addr: Some(controller_addr.clone()),
+            started_at_ms: None,
+            restart_count,
+            generation: cfg.generation,
+            last_error: None,
+            binary_found: true,
+            binary_path: Some(binary.display().to_string()),
+        },
+    );
+
+    let log_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(LOG_FILE))
+        .map_err(|e| format!("打开代理引擎日志失败：{e}"))?;
+    let log_err = log_file
+        .try_clone()
+        .map_err(|e| format!("复制日志文件描述符失败：{e}"))?;
+
+    let mut cmd = Command::new(&binary);
+    cmd.arg("-d")
+        .arg(&dir)
+        .arg("-f")
+        .arg(&runtime_yaml)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(log_file))
+        .stderr(std::process::Stdio::from(log_err))
+        .kill_on_drop(true);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("无法启动本地代理引擎 {}：{e}", binary.display()))?;
+
+    // 等待 SOCKS5 与控制端口就绪（最长 8 秒）。
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        if let Ok(Some(exit)) = child.try_wait() {
+            return Err(format!("本地代理引擎启动后立即退出（{exit}），请检查 engine.log"));
+        }
+        let socks_ready = TcpStream::connect(&socks_addr).await.is_ok();
+        let api_ready = local_api_request(&controller_addr, &secret, "GET", "/version", None)
+            .await
+            .is_ok_and(|(code, _)| code < 400);
+        if socks_ready && api_ready {
+            return Ok(ManagedChild {
+                child,
+                binary,
+                secret,
+                started_at_ms: now_ms(),
+            });
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            return Err("本地代理引擎启动超时（SOCKS5 或控制端口未就绪）".into());
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+}
+
+fn write_runtime_config(
+    data_dir: &Path,
+    cfg: &EngineConfig,
+    socks_port: u16,
+    controller_port: u16,
+    secret: &str,
+) -> Result<PathBuf, String> {
+    let dir = engine_dir(data_dir);
+    let raw = std::fs::read_to_string(dir.join(RAW_SUB_FILE))
+        .map_err(|_| "缺少缓存订阅文件 subscription.raw.yaml".to_string())?;
+    let report = sanitize_clash_subscription(
+        &raw,
+        &SanitizeOptions {
+            socks_port,
+            controller_port,
+            controller_secret: secret.to_string(),
+            allow_ipv6: cfg.allow_ipv6,
+        },
+    )?;
+    let path = dir.join(RUNTIME_YAML_FILE);
+    atomic_write_private(&path, report.sanitized_yaml.as_bytes())?;
+    Ok(path)
+}
+
+async fn reload_running_config(
+    controller_addr: &str,
+    secret: &str,
+    runtime_yaml: &Path,
+) -> Result<(), String> {
+    let payload = serde_json::to_vec(&json!({ "path": runtime_yaml.display().to_string() }))
+        .map_err(|e| e.to_string())?;
+    let (code, _) =
+        local_api_request(controller_addr, secret, "PUT", "/configs?force=true", Some(&payload))
+            .await?;
+    if code < 400 {
+        Ok(())
+    } else {
+        Err(format!("热重载返回 HTTP {code}"))
+    }
+}
+
+async fn set_daemon_default_outbound(
+    ctl_tx: &mpsc::Sender<CtlCall>,
+    outbound: Outbound,
+) -> Result<(), String> {
+    let (resp_tx, mut resp_rx) = mpsc::channel(4);
+    let (_in_tx, in_rx) = mpsc::channel(1);
+    ctl_tx
+        .send((
+            CtlRequest::RouteDefaultSet { outbound },
+            None,
+            CtlServer {
+                tx: resp_tx,
+                rx: in_rx,
+            },
+        ))
+        .await
+        .map_err(|_| "无法通知本机 daemon 更新默认出站".to_string())?;
+    match resp_rx.recv().await {
+        Some(CtlResponse::DefaultOutbound(_)) => Ok(()),
+        Some(CtlResponse::Error(e)) => Err(e.message),
+        _ => Err("daemon 未回应默认出站更新".into()),
+    }
+}
+
+fn allocate_loopback_ports() -> Result<(u16, u16), String> {
+    let l1 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .map_err(|e| format!("无法分配本地 SOCKS5 端口：{e}"))?;
+    let p1 = l1.local_addr().map_err(|e| e.to_string())?.port();
+    let l2 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .map_err(|e| format!("无法分配本地控制端口：{e}"))?;
+    let p2 = l2.local_addr().map_err(|e| e.to_string())?.port();
+    drop(l1);
+    drop(l2);
+    Ok((p1, p2))
+}
+
+fn random_secret() -> Result<String, String> {
+    let mut buf = [0u8; 24];
+    getrandom::fill(&mut buf).map_err(|e| format!("生成控制 secret 失败：{e}"))?;
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn controller_endpoint(data_dir: &Path) -> Result<(String, String), String> {
+    let rt = load_runtime_state(data_dir);
+    if rt.state != "running" {
+        return Err("本地代理引擎当前未处于运行状态".into());
+    }
+    let addr = rt
+        .controller_addr
+        .ok_or_else(|| "本地代理引擎缺少控制接口地址".to_string())?;
+    let parsed: SocketAddr = addr
+        .parse()
+        .map_err(|_| "本地代理引擎控制地址不合法".to_string())?;
+    if parsed.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST) {
+        return Err("拒绝连接非本机回环控制地址".into());
+    }
+    let secret = std::fs::read_to_string(engine_dir(data_dir).join(SECRET_FILE))
+        .map_err(|_| "无法读取本地代理引擎控制凭证".to_string())?
+        .trim()
+        .to_string();
+    if secret.is_empty() {
+        return Err("本地代理引擎控制凭证为空".into());
+    }
+    Ok((addr, secret))
+}
+
+fn validate_http_url(raw: &str) -> Result<(), String> {
+    let url = Url::parse(raw).map_err(|_| "请输入合法的 http:// 或 https:// 地址".to_string())?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err("仅允许 http:// 或 https:// 地址".into());
+    }
+    Ok(())
+}
+
+async fn local_api_request(
+    addr: &str,
+    secret: &str,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+) -> Result<(u16, Vec<u8>), String> {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(HOST, addr)
+        .header(AUTHORIZATION, format!("Bearer {secret}"))
+        .header("connection", "close");
+    if body.is_some() {
+        builder = builder.header(CONTENT_TYPE, "application/json");
+    }
+    let payload = body.map(Bytes::copy_from_slice).unwrap_or_default();
+    let req = builder
+        .body(Full::new(payload))
+        .map_err(|e| format!("构造本地控制请求失败：{e}"))?;
+
+    tokio::time::timeout(API_TIMEOUT, async {
+        let stream = TcpStream::connect(addr)
+            .await
+            .map_err(|e| format!("无法连接本地代理引擎控制端口：{e}"))?;
+        let (status, _, bytes) = exchange_http1(stream, req, 2 * 1024 * 1024).await?;
+        Ok((status, bytes))
+    })
+    .await
+    .map_err(|_| "本地代理引擎控制请求超时".to_string())?
+}
+
+async fn fetch_url(initial: &str) -> Result<Vec<u8>, String> {
+    let mut current = Url::parse(initial).map_err(|_| "订阅地址不合法".to_string())?;
+    for _ in 0..=MAX_REDIRECTS {
+        if !matches!(current.scheme(), "http" | "https") {
+            return Err("订阅地址仅支持 http:// 或 https://".into());
+        }
+        let host = match current.host().ok_or_else(|| "订阅地址缺少主机名".to_string())? {
+            url::Host::Ipv6(ip) => ip.to_string(),
+            other => other.to_string(),
+        };
+        let port = current
+            .port_or_known_default()
+            .ok_or_else(|| "订阅地址端口无效".to_string())?;
+        let mut target = current.path().to_string();
+        if target.is_empty() {
+            target.push('/');
+        }
+        if let Some(q) = current.query() {
+            target.push('?');
+            target.push_str(q);
+        }
+        let req = Request::builder()
+            .method("GET")
+            .uri(target)
+            .header(HOST, &current[Position::BeforeHost..Position::AfterPort])
+            .header(USER_AGENT, "ClashMeta/1.18 Nexus/0.3")
+            .header("accept-encoding", "gzip, identity")
+            .header("connection", "close")
+            .body(Full::new(Bytes::new()))
+            .map_err(|e| format!("构造订阅请求失败：{e}"))?;
+
+        let (status, headers, body) = tokio::time::timeout(FETCH_TIMEOUT, async {
+            let stream = TcpStream::connect((host.as_str(), port))
+                .await
+                .map_err(|e| format!("连接订阅服务器失败：{e}"))?;
+            if current.scheme() == "http" {
+                exchange_http1(stream, req, MAX_SUBSCRIPTION_BYTES).await
+            } else {
+                let tls = webpki_tls_config()?;
+                let server_name = rustls_pki_types::ServerName::try_from(host.clone())
+                    .map_err(|_| "订阅服务器主机名无效".to_string())?;
+                let tls_stream = tokio_rustls::TlsConnector::from(Arc::new(tls))
+                    .connect(server_name, stream)
+                    .await
+                    .map_err(|e| format!("订阅 HTTPS 握手失败：{e}"))?;
+                exchange_http1(tls_stream, req, MAX_SUBSCRIPTION_BYTES).await
+            }
+        })
+        .await
+        .map_err(|_| "拉取订阅超时".to_string())??;
+
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            let Some(loc) = headers.get("location") else {
+                return Err(format!("订阅重定向缺少 Location（HTTP {status}）"));
+            };
+            current = current
+                .join(loc)
+                .map_err(|_| "订阅重定向地址无效".to_string())?;
+            continue;
+        }
+        if status >= 400 {
+            return Err(format!("拉取订阅失败（HTTP {status}）"));
+        }
+        let is_gzip = headers
+            .get("content-encoding")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("gzip"));
+        if is_gzip {
+            let mut decoder = GzDecoder::new(&body[..]);
+            let mut out = Vec::new();
+            decoder
+                .by_ref()
+                .take((MAX_SUBSCRIPTION_BYTES + 1) as u64)
+                .read_to_end(&mut out)
+                .map_err(|e| format!("解压 gzip 订阅失败：{e}"))?;
+            if out.len() > MAX_SUBSCRIPTION_BYTES {
+                return Err("解压后的订阅内容超过大小上限".into());
+            }
+            return Ok(out);
+        }
+        return Ok(body);
+    }
+    Err("订阅重定向次数过多".into())
+}
+
+fn webpki_tls_config() -> Result<rustls::ClientConfig, String> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| format!("初始化 TLS 配置失败：{e}"))?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(cfg)
+}
+
+async fn exchange_http1<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    stream: S,
+    request: Request<Full<Bytes>>,
+    max_bytes: usize,
+) -> Result<(u16, HashMap<String, String>, Vec<u8>), String> {
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(|e| format!("HTTP 握手失败：{e}"))?;
+    tokio::spawn(conn);
+    let resp = sender
+        .send_request(request)
+        .await
+        .map_err(|e| format!("发送 HTTP 请求失败：{e}"))?;
+    let status = resp.status().as_u16();
+    let mut headers = HashMap::new();
+    for key in [LOCATION, CONTENT_ENCODING, CONTENT_TYPE] {
+        if let Some(val) = resp.headers().get(&key).and_then(|v| v.to_str().ok()) {
+            headers.insert(key.as_str().to_string(), val.to_string());
+        }
+    }
+    let collected = Limited::new(resp.into_body(), max_bytes)
+        .collect()
+        .await
+        .map_err(|e| format!("读取 HTTP 响应体失败（可能超过大小上限）：{e}"))?;
+    Ok((status, headers, collected.to_bytes().to_vec()))
+}
+
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 3);
+    for &b in input.as_bytes() {
+        let safe = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+        if safe {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_encode_handles_unicode_and_spaces() {
+        assert_eq!(percent_encode("HK 01"), "HK%2001");
+        assert_eq!(percent_encode("香港"), "%E9%A6%99%E6%B8%AF");
+        assert_eq!(percent_encode("Proxy-1_a.b~"), "Proxy-1_a.b~");
+    }
+
+    #[test]
+    fn import_and_status_redact_subscription_url_and_never_expose_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = "allow-lan: true\ntun:\n  enable: true\nproxies:\n  - name: p1\n    type: socks5\n    server: 127.0.0.1\n    port: 1080\n";
+        let summary = import_subscription_yaml(
+            dir.path(),
+            raw,
+            Some("MyAirport".into()),
+            Some("https://sub.example.com/clash?token=supersecret".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            summary.subscription_url_redacted.as_deref(),
+            Some("https://sub.example.com/clash?<redacted>")
+        );
+        assert!(summary.stripped_keys.contains(&"allow-lan".to_string()));
+        assert!(summary.stripped_keys.contains(&"tun".to_string()));
+        assert!(!serde_json::to_string(&summary).unwrap().contains("supersecret"));
+    }
+}
