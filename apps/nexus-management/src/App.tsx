@@ -28,6 +28,44 @@ const sections: Section[] = [
   { title: "网络设置", pages: [{ id: "connectivity", title: "连通韧性" }] },
 ];
 
+const DECISION_LABEL: Record<string, string> = {
+  direct: "直连",
+  reject: "拒绝阻断",
+  exit: "经出口设备转发",
+  policy: "按出口策略转发",
+  adaptive: "自适应选路",
+  socks5_upstream: "经上游 SOCKS5 代理",
+  service: "Nexus 私有服务直达",
+  dns_default: "DNS 默认解析",
+  dns_bad_internal_name: "非法 .internal 名称（需 服务.设备.internal 三段式）",
+  dns_unknown_internal_device: "未知 .internal 设备（名册中无此设备）",
+};
+
+const REASON_LABEL: Record<string, string> = {
+  no_matching_rule: "未命中自定义规则（走默认出站）",
+  matched_rule: "命中自定义路由规则",
+  internal_service: "命中 .internal 私有服务",
+  bad_internal_name: "非法 .internal 域名格式",
+  default_outbound: "按全局默认公网出站",
+  app_route: "命中按应用分流规则",
+  fail_closed: "触发 Fail-Closed 保护阻断",
+};
+
+function describeDecision(raw: string | null | undefined): string {
+  if (!raw) return "未记录";
+  if (DECISION_LABEL[raw]) return DECISION_LABEL[raw];
+  if (raw.startsWith("dns_block_nxdomain:")) return `DNS 规则阻断（NXDOMAIN · ${raw.slice(19)}）`;
+  if (raw.startsWith("dns_block_nodata:")) return `DNS 规则阻断（空应答 · ${raw.slice(17)}）`;
+  if (raw.startsWith("dns_override:")) return `DNS 规则覆写（${raw.slice(13)}）`;
+  if (raw.startsWith("dns_allow:")) return `DNS 规则放行（${raw.slice(10)}）`;
+  return `未知（${raw}）`;
+}
+
+function describeReason(raw: string | null | undefined): string {
+  if (!raw) return "未记录";
+  return REASON_LABEL[raw] ?? `未知（${raw}）`;
+}
+
 function formatBytes(bytes: number) {
   return `${new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 1 }).format(bytes / 1024)} KiB`;
 }
@@ -44,9 +82,17 @@ export function App() {
   // R153：Android“需要你确认”通知打开的是 #confirm，直接到本机确认区。
   const [confirmFocus, setConfirmFocus] = useState(() => location.hash === "#confirm");
   const [tab, setTab] = useState<Tab>(initialTab);
+  // F-1：首次访问时挂载，切换 tab 时用 hidden 保持表单状态不丢失。
+  const [visited, setVisited] = useState<Set<Tab>>(() => new Set([initialTab()]));
+  function selectTab(next: Tab) {
+    setConfirmFocus(false);
+    setVisited((prev) => (prev.has(next) ? prev : new Set(prev).add(next)));
+    setTab(next);
+  }
   useEffect(() => {
     const onHash = () => {
       if (location.hash === "#confirm") {
+        setVisited((prev) => (prev.has("managed") ? prev : new Set(prev).add("managed")));
         setTab("managed");
         setConfirmFocus(true);
       }
@@ -76,7 +122,7 @@ export function App() {
                     key={item.id}
                     type="button"
                     aria-current={tab === item.id ? "page" : undefined}
-                    onClick={() => { setConfirmFocus(false); setTab(item.id); }}
+                    onClick={() => selectTab(item.id)}
                   >
                     <NavIcon id={item.id} />
                     <span>{item.title}</span>
@@ -98,19 +144,19 @@ export function App() {
           </div>
           {tab !== "rules" && tab !== "managed" && <button type="button" onClick={() => setRefresh((n) => n + 1)}>刷新</button>}
         </header>
-        {tab === "overview" && <Overview refresh={refresh} onNavigate={setTab} />}
-        {tab === "devices" && <Devices refresh={refresh} />}
-        {tab === "terminal" && <TerminalPanel refresh={refresh} />}
+        {visited.has("overview") && <div hidden={tab !== "overview"}><Overview refresh={refresh} onNavigate={selectTab} /></div>}
+        {visited.has("devices") && <div hidden={tab !== "devices"}><Devices refresh={refresh} /></div>}
+        {visited.has("terminal") && <div hidden={tab !== "terminal"}><TerminalPanel refresh={refresh} /></div>}
         {tab === "managed" && confirmFocus && <>
           <LocalConfirmation />
           <button type="button" onClick={() => setConfirmFocus(false)}>查看跨节点管理</button>
         </>}
-        {tab === "managed" && !confirmFocus && <Devices refresh={0} managed />}
-        {tab === "enrollment" && <EnrollmentPanel refresh={refresh} />}
-        {tab === "connectivity" && <ConnectivityPanel refresh={refresh} />}
-        {tab === "proxy" && <ProxyEnginePanel refresh={refresh} />}
-        {tab === "flows" && <Flows refresh={refresh} />}
-        {tab === "rules" && <Rules />}
+        {visited.has("managed") && !confirmFocus && <div hidden={tab !== "managed"}><Devices refresh={0} managed /></div>}
+        {visited.has("enrollment") && <div hidden={tab !== "enrollment"}><EnrollmentPanel refresh={refresh} /></div>}
+        {visited.has("connectivity") && <div hidden={tab !== "connectivity"}><ConnectivityPanel refresh={refresh} /></div>}
+        {visited.has("proxy") && <div hidden={tab !== "proxy"}><ProxyEnginePanel refresh={refresh} /></div>}
+        {visited.has("flows") && <div hidden={tab !== "flows"}><Flows refresh={refresh} /></div>}
+        {visited.has("rules") && <div hidden={tab !== "rules"}><Rules /></div>}
       </main>
     </div>
   );
@@ -186,7 +232,7 @@ function DeviceDetail({ device, refresh }: { device: Device; refresh: number }) 
         <dl className="facts">
           <dt>状态</dt><dd>{device.online ? "在线" : "离线"}</dd>
           <dt>当前路径</dt><dd>{device.isSelf ? "本机" : pathKind(device.kind)}</dd>
-          <dt>节点往返时间</dt><dd>{milliseconds(device.rttMs)}</dd>
+          <dt>节点往返时间（daemon 采样）</dt><dd>{milliseconds(device.rttMs)}{!device.online && device.rttMs != null ? `（离线前样本 · ${observationTime(device.observedAt)}）` : ""}</dd>
           <dt>链路采样时间</dt><dd>{observationTime(device.observedAt)}</dd>
           <dt>信任角色</dt><dd>{device.role ? roleLabel(device.role) : "未知"}</dd>
           <dt>能力标签</dt><dd>{capabilitiesLabel(device.capabilities)}</dd>
@@ -343,7 +389,7 @@ function Flows({ refresh }: { refresh: number }) {
           const selected = matches.find((flow) => String(flow.flow_id) === selection) ?? matches[0];
           const groups = new Map<string, number>();
           for (const flow of matches) {
-            const name = group === "app" ? flow.app_id ?? "未知应用" : flow.target ?? "未知目标";
+            const name = group === "app" ? flow.app_id ?? "未归属（共享 UID / 系统流量）" : flow.target ?? "未知目标";
             groups.set(name, (groups.get(name) ?? 0) + 1);
           }
           return (
@@ -392,18 +438,18 @@ function FlowDetail({ flow }: { flow: Flow }) {
       <dl className="facts">
         <dt>采样时间</dt><dd className="mono">{observationTime(flow.observed_at)}</dd>
         <dt>入口 / 协议</dt><dd className="mono">{flow.ingress} / {flow.protocol}</dd>
-        <dt>应用</dt><dd>{flow.app_id ?? "未知"}</dd>
+        <dt>应用</dt><dd>{flow.app_id ?? "未归属（共享 UID / 系统流量）"}</dd>
         <dt>命中规则</dt><dd className="mono">{flow.matched_rule_id != null ? flow.matched_rule_id : formatUnmatchedRule(flow)}</dd>
         <dt>匹配依据</dt><dd>{formatRuleKind(flow.matched_rule_kind)}</dd>
         <dt>策略版本</dt><dd className="mono">{flow.policy_version}</dd>
-        <dt>策略决策</dt><dd>{flow.decision}</dd>
+        <dt>策略决策（单条连接观测）</dt><dd>{describeDecision(flow.decision)}</dd>
         <dt>授权出口</dt><dd>{flow.exit_device ?? flow.exit_identity ?? "未记录"}</dd>
         {flow.exit_device && flow.exit_identity && <><dt>出口身份</dt><dd className="mono">{flow.exit_identity}</dd></>}
         <dt>实际路径</dt><dd>{pathKind(flow.path_kind)}{flow.path_id && <> · {flow.path_id}</>}</dd>
         <dt>路径观测范围</dt><dd>{flow.path_scope === "overlay" ? "Nexus 链路" : flow.path_scope === "target" ? "到目标" : "未记录"}</dd>
-        <dt>路径采样时间</dt><dd className="mono">{observationTime(flow.path_observed_at)}</dd>
+        <dt>路径采样时间</dt><dd className="mono">{flow.path_observed_at ? observationTime(flow.path_observed_at) : "本路径不提供"}</dd>
         <dt>结果</dt><dd>{flow.outcome}{flow.error_code && <> · {flow.error_code}</>}</dd>
-        <dt>原因</dt><dd>{flow.decision_reason ?? "未记录"}</dd>
+        <dt>原因</dt><dd>{describeReason(flow.decision_reason)}</dd>
         {flow.decision_detail && <><dt>决策说明</dt><dd>{flow.decision_detail}</dd></>}
         {flow.fallback_reason && <><dt>回退原因</dt><dd>{flow.fallback_reason}</dd></>}
       </dl>
