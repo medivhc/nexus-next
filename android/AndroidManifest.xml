@@ -46,6 +46,8 @@
         <activity
             android:name=".ManagementActivity"
             android:exported="false"
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation"
             android:label="设备与服务" />
         <service android:name=".NexusVpnService"
             android:exported="false"

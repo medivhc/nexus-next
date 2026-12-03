@@ -7,12 +7,14 @@ import { RouteEditor } from "./RouteEditor";
 import { EnrollmentPanel } from "./EnrollmentPanel";
 import { ManagedNode } from "./ManagedNode";
 import { ProxyEnginePanel } from "./ProxyEnginePanel";
+import { TerminalPanel } from "./TerminalPanel";
 import { Response, useRequest } from "./shared/request";
 import type { Load } from "./shared/request";
 
-type Tab = "devices" | "managed" | "enrollment" | "proxy" | "flows" | "rules";
+type Tab = "devices" | "terminal" | "managed" | "enrollment" | "proxy" | "flows" | "rules";
 const tabs: { id: Tab; title: string }[] = [
   { id: "devices", title: "设备与服务" },
+  { id: "terminal", title: "终端" },
   { id: "managed", title: "跨节点管理" },
   { id: "enrollment", title: "入网审批" },
   { id: "proxy", title: "代理订阅" },
@@ -51,6 +53,7 @@ export function App() {
           {tab !== "rules" && tab !== "managed" && <button type="button" onClick={() => setRefresh((n) => n + 1)}>刷新</button>}
         </header>
         {tab === "devices" && <Devices refresh={refresh} />}
+        {tab === "terminal" && <TerminalPanel refresh={refresh} />}
         {tab === "managed" && <Devices refresh={0} managed />}
         {tab === "enrollment" && <EnrollmentPanel refresh={refresh} />}
         {tab === "proxy" && <ProxyEnginePanel refresh={refresh} />}

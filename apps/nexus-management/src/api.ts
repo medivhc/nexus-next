@@ -21,6 +21,21 @@ export interface Device {
   capabilities?: string[] | null;
 }
 
+/** 远端设备上的常驻终端会话（R156）。 */
+export interface TerminalSession {
+  name: string;
+  clients: number;
+  createdAt: number | null;
+  cols: number;
+  rows: number;
+}
+
+export interface TerminalEnd {
+  reason: "exited" | "session_ended" | "unreachable" | "overflow" | "closed" | "error";
+  code: number | null;
+  message: string;
+}
+
 export interface Path {
   kind: string | null;
   local: string;
@@ -287,6 +302,16 @@ type Commands = {
   };
   proxy_engine_groups: { args: {}; result: { groups: ProxyGroup[] } };
   proxy_engine_select: { args: { group: string; proxy: string }; result: { ok: true; group: string; proxy: string } };
+  session_list: { args: { device: string }; result: { sessions: TerminalSession[]; readAt: number | null } };
+  session_kill: { args: { device: string; session: string }; result: { ok: true } };
+  terminal_open: {
+    args: { device: string; session: string; cols: number; rows: number; create: boolean };
+    result: { handle: string; device: string; session: string };
+  };
+  terminal_read: { args: { handle: string; wait_ms: number }; result: { data: string; end: TerminalEnd | null } };
+  terminal_input: { args: { handle: string; data: string }; result: { ok: true } };
+  terminal_resize: { args: { handle: string; cols: number; rows: number }; result: { ok: true } };
+  terminal_close: { args: { handle: string }; result: { ok: true } };
   proxy_engine_delay: {
     args: { target: string; is_group: boolean; url?: string | null; timeout_ms?: number | null };
     result: { target: string; is_group: boolean; result: unknown };

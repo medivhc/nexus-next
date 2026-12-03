@@ -105,6 +105,14 @@ pub enum Request {
         url: Option<String>,
         timeout_ms: Option<u32>,
     },
+    /// 终端（R156）：只开放列出、附着、结束会话三类操作；附着后的读写只作用于本界面附着出的句柄。
+    SessionList { device: String },
+    SessionKill { device: String, session: String },
+    TerminalOpen { device: String, session: String, cols: u32, rows: u32, create: bool },
+    TerminalRead { handle: String, wait_ms: u32 },
+    TerminalInput { handle: String, data: String },
+    TerminalResize { handle: String, cols: u32, rows: u32 },
+    TerminalClose { handle: String },
 }
 
 #[derive(Debug, Deserialize)]
@@ -210,6 +218,17 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
                 .map_err(|msg| Error::new("proxy_engine", msg))?;
             return Ok(json!({ "target": target, "is_group": is_group, "result": delay }));
         }
+        Request::TerminalOpen { device, session, cols, rows, create } => {
+            return crate::terminal_bridge::hub()
+                .open(crate::UnixCtl::new(data_dir, None), device, session, cols, rows, create)
+                .await;
+        }
+        Request::TerminalRead { handle, wait_ms } => return crate::terminal_bridge::hub().read(&handle, wait_ms).await,
+        Request::TerminalInput { handle, data } => return crate::terminal_bridge::hub().input(&handle, data).await,
+        Request::TerminalResize { handle, cols, rows } => {
+            return crate::terminal_bridge::hub().resize(&handle, cols, rows).await;
+        }
+        Request::TerminalClose { handle } => return crate::terminal_bridge::hub().close(&handle).await,
         _ => {}
     }
     let request = match request {
@@ -355,7 +374,17 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
         | Request::ProxyEngineToggle { .. }
         | Request::ProxyEngineGroups {}
         | Request::ProxyEngineSelect { .. }
-        | Request::ProxyEngineDelay { .. } => unreachable!(),
+        | Request::ProxyEngineDelay { .. }
+        | Request::TerminalOpen { .. }
+        | Request::TerminalRead { .. }
+        | Request::TerminalInput { .. }
+        | Request::TerminalResize { .. }
+        | Request::TerminalClose { .. } => unreachable!(),
+        Request::SessionList { device } => CtlRequest::SessionList { node: identifier(device)? },
+        Request::SessionKill { device, session } => CtlRequest::SessionKill {
+            node: identifier(device)?,
+            session: identifier(session)?,
+        },
     };
     read(ctl, request).await
 }
@@ -654,6 +683,16 @@ async fn read<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<Value, Error> {
             "error": report.error,
             "source": report.source,
         }})),
+        CtlResponse::Sessions(sessions) => {
+            let sessions: Vec<_> = sessions.into_iter().map(|session| json!({
+                "name": session.name,
+                "clients": session.clients,
+                "createdAt": session.created_at.0,
+                "cols": session.size.cols,
+                "rows": session.size.rows,
+            })).collect();
+            Ok(json!({ "sessions": sessions, "readAt": read_at }))
+        }
         CtlResponse::FlowDecisions(flows) => Ok(json!({ "source": "observed", "flows": flows })),
         CtlResponse::Explained(explanation) => Ok(json!({ "source": "predicted", "explanation": explanation })),
         CtlResponse::RouteAudit(audit) => Ok(json!({ "source": "predicted", "audit": audit })),
@@ -817,6 +856,75 @@ mod tests {
         assert!(validated_request_id("not-hex".into()).is_err());
         assert!(validated_url("http://127.0.0.1:8080".into()).is_ok());
         assert!(validated_url("ftp://bad.example.com".into()).is_err());
+    }
+
+    #[test]
+    fn terminal_requests_are_limited_to_list_attach_and_kill() {
+        // covers: R156
+        let ok = [
+            r#"{"operation":"session_list","device":"home"}"#,
+            r#"{"operation":"session_kill","device":"home","session":"main"}"#,
+            r#"{"operation":"terminal_open","device":"home","session":"main","cols":80,"rows":24,"create":true}"#,
+            r#"{"operation":"terminal_read","handle":"00112233445566778899aabbccddeeff","wait_ms":5000}"#,
+            r#"{"operation":"terminal_input","handle":"00112233445566778899aabbccddeeff","data":"ls\r"}"#,
+            r#"{"operation":"terminal_resize","handle":"00112233445566778899aabbccddeeff","cols":100,"rows":30}"#,
+            r#"{"operation":"terminal_close","handle":"00112233445566778899aabbccddeeff"}"#,
+        ];
+        for raw in ok {
+            assert!(serde_json::from_str::<Request>(raw).is_ok(), "{raw}");
+        }
+        let refused = [
+            r#"{"operation":"session_list","device":"home","agent":"nxa1-key"}"#,
+            r#"{"operation":"terminal_open","device":"home","session":"main","cols":80,"rows":24,"create":true,"agent":"nxa1-key"}"#,
+            r#"{"operation":"terminal_exec","device":"home","command":"id"}"#,
+            r#"{"operation":"session_attach","device":"home","session":"main"}"#,
+            r#"{"operation":"terminal_open","device":"home","session":"main"}"#,
+        ];
+        for raw in refused {
+            assert!(serde_json::from_str::<Request>(raw).is_err(), "{raw}");
+        }
+    }
+
+    #[tokio::test]
+    async fn session_requests_map_to_session_control_requests_only() {
+        // covers: R156
+        struct Recorder(std::sync::Mutex<Vec<CtlRequest>>);
+        impl Ctl for Recorder {
+            async fn open(&self, req: CtlRequest) -> std::io::Result<nexus_runtime::CtlClient> {
+                let response = match &req {
+                    CtlRequest::SessionList { .. } => CtlResponse::Sessions(vec![nexus_wire::SessionInfo {
+                        name: "main".into(),
+                        clients: 1,
+                        created_at: nexus_core_proto::Timestamp(1_733_000_000_000),
+                        size: nexus_wire::Size { cols: 80, rows: 24 },
+                    }]),
+                    _ => CtlResponse::Ok,
+                };
+                self.0.lock().unwrap().push(req);
+                let (tx, _) = tokio::sync::mpsc::channel(1);
+                let (resp_tx, rx) = tokio::sync::mpsc::channel(1);
+                resp_tx.try_send(response).unwrap();
+                Ok(nexus_runtime::CtlClient { tx, rx })
+            }
+        }
+        let ctl = Recorder(Default::default());
+        let dir = std::path::Path::new("/nonexistent");
+        let list: Request = serde_json::from_str(r#"{"operation":"session_list","device":"home"}"#).unwrap();
+        let value = query_in_dir(dir, &ctl, list).await.unwrap();
+        assert_eq!(value["sessions"][0]["name"], "main");
+        assert_eq!(value["sessions"][0]["clients"], 1);
+        assert_eq!(value["sessions"][0]["cols"], 80);
+        let kill: Request = serde_json::from_str(r#"{"operation":"session_kill","device":"home","session":"main"}"#).unwrap();
+        assert_eq!(query_in_dir(dir, &ctl, kill).await.unwrap()["ok"], true);
+        let bad: Request = serde_json::from_str(r#"{"operation":"session_kill","device":"home","session":"a/b"}"#).unwrap();
+        assert_eq!(query_in_dir(dir, &ctl, bad).await.unwrap_err().code, "invalid_input");
+        assert_eq!(
+            *ctl.0.lock().unwrap(),
+            vec![
+                CtlRequest::SessionList { node: "home".into() },
+                CtlRequest::SessionKill { node: "home".into(), session: "main".into() },
+            ]
+        );
     }
 
     #[test]

@@ -14,6 +14,7 @@ pub mod drive;
 pub mod enrollment;
 pub mod management;
 pub mod proxy_engine;
+pub mod terminal_bridge;
 #[cfg(target_os = "linux")]
 mod linux_management;
 mod managed_cli;
