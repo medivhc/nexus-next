@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod app_policy;
+pub mod app_route;
 pub mod diag;
 pub mod dns_policy;
 pub mod http_rewrite;
@@ -518,6 +519,14 @@ pub mod route {
         Shadowed,
         /// 出口或上游代理配置无效。
         InvalidUpstream,
+        /// 应用交叉规则（R151）与同一应用的前序交叉规则完全重复。以下变体只能追加在最后（本机控制通道用 postcard 编码）。
+        AppDuplicate,
+        /// 应用交叉规则被同一应用更宽的前序交叉规则遮蔽。
+        AppShadowed,
+        /// 应用交叉规则被全局拒绝/出口策略规则完全遮蔽，永不生效。
+        AppMaskedByGlobal,
+        /// 应用交叉规则的一部分目标先被全局拒绝/出口策略规则处理。
+        AppPartiallyMasked,
     }
 
     /// 单条审计问题（规则编号为 1-based，与 `nexus route ls` 一致）。
@@ -590,7 +599,8 @@ pub mod route {
         RuleAudit { issues }
     }
 
-    fn matcher_covers(broad: &Matcher, narrow: &Matcher) -> bool {
+    /// `broad` 是否覆盖 `narrow`：域名后缀覆盖其下的域名与精确域名，地址段覆盖更小的地址段（相同也算）；两条相同的精确域名不算。
+    pub(crate) fn matcher_covers(broad: &Matcher, narrow: &Matcher) -> bool {
         match (broad, narrow) {
             (Matcher::Domain(b), Matcher::Domain(n)) | (Matcher::Domain(b), Matcher::DomainExact(n)) => {
                 n == b || n.ends_with(&format!(".{b}"))

@@ -1533,6 +1533,8 @@ details .field {
   .conn-kpi-strip {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+}
+
 .managed-heading { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; flex-wrap: wrap; }
 .managed-observation { margin-top: 14px; }
 .managed-samples { list-style: none; margin: 12px 0 0; padding: 0; }
@@ -1553,3 +1555,5 @@ details .field {
   .terminal-host { height: 46vh; }
   .terminal-panel h2 { font-size: 17px; }
 }
+.rule-table { width: 100%; border-collapse: collapse; display: block; max-height: 240px; overflow: auto; }
+.rule-table th, .rule-table td { text-align: left; padding: 4px 6px; vertical-align: top; overflow-wrap: anywhere; }

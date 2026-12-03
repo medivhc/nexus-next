@@ -35,7 +35,7 @@ const levels: Record<EventLevel, string> = { info: "信息", warning: "警告", 
 const platformNames = { linux: "Linux", android: "Android", other: "其他" };
 const transportTypes: Record<string, string> = { wifi: "Wi-Fi", cellular: "蜂窝", ethernet: "有线", other: "其他" };
 const policyFields: Record<PolicyField, string> = {
-  domain_route: "域名路由", cidr_route: "CIDR 路由", dns_rules: "DNS 规则", exit_policies: "出口约束", application_routes: "应用分流",
+  domain_route: "域名路由", cidr_route: "CIDR 路由", dns_rules: "DNS 规则", exit_policies: "出口约束", application_routes: "应用分流", app_domain_routes: "应用内按域名分流",
 };
 const routeActions: Record<RouteAction, string> = {
   direct: "直连", reject: "拒绝", exit: "Nexus 出口", socks5: "SOCKS5 上游", policy: "出口策略", adaptive: "自适应选路",
@@ -418,6 +418,7 @@ function PolicyPanel({ device, capabilities }: { device: string; capabilities?: 
     </>}</Response>
     {draft && <div className="managed-policy-editor">
       {capabilities?.app_routing.selectors.length ? <AppRuleEditor device={device} text={draft.text}
+        crossRules={capabilities.policy_fields.includes("app_domain_routes")}
         disabled={busy || stale || !canWrite} onChange={(text) => loadDraft(text, draft.baseline)} /> : null}
       <label className="field">候选策略 JSON
         <textarea rows={10} spellCheck={false} value={draft.text} disabled={busy}
@@ -465,9 +466,11 @@ function PolicyPanel({ device, capabilities }: { device: string; capabilities?: 
   </section>;
 }
 
-function AppRuleEditor({ device, text, disabled, onChange }: {
-  device: string; text: string; disabled: boolean; onChange: (text: string) => void;
+function AppRuleEditor({ device, text, crossRules, disabled, onChange }: {
+  device: string; text: string; crossRules: boolean; disabled: boolean; onChange: (text: string) => void;
 }) {
+  const [scope, setScope] = useState("");
+  const [exitDevice, setExitDevice] = useState("");
   const apps = useRequest(() => query("managed_state", { device, view: "applications", limit: 50 }), [device]);
   const state = apps.value?.state;
   const observed = state && "applications" in state ? state.applications.apps : [];
@@ -482,7 +485,9 @@ function AppRuleEditor({ device, text, disabled, onChange }: {
   }
   const selector = observed.find((app) => JSON.stringify(app.selector) === selected)?.selector;
   const options = Object.keys(config?.exit_policies ?? {});
-  const canSet = config && selector && (outbound === "direct" || outbound === "reject" || options.includes(outbound.slice(7)));
+  const target = scope.trim();
+  const canSet = config && selector && (!target || crossRules)
+    && (outbound === "direct" || outbound === "reject" || (outbound === "exit" && exitDevice.trim() !== "") || options.includes(outbound.slice(7)));
   return <div className="actions">
     <label className="field">应用或受管服务
       <select value={selected} disabled={disabled || !observed.length} onChange={(event) => setSelected(event.target.value)}>
@@ -490,16 +495,33 @@ function AppRuleEditor({ device, text, disabled, onChange }: {
         {observed.map((app) => <option key={JSON.stringify(app.selector)} value={JSON.stringify(app.selector)}>{appName(app.selector)}</option>)}
       </select>
     </label>
+    <label className="field">只对这些目标（可选）
+      <input value={scope} disabled={disabled || !crossRules} maxLength={253}
+        placeholder={crossRules ? "example.com 或 203.0.113.0/24，留空表示整个应用" : "目标版本较旧，不支持应用内按域名"}
+        onChange={(event) => setScope(event.target.value)} />
+    </label>
     <label className="field">应用出口
       <select value={outbound} disabled={disabled} onChange={(event) => setOutbound(event.target.value)}>
         <option value="direct">直连</option>
         <option value="reject">拒绝</option>
+        <option value="exit">指定出口设备</option>
         {options.map((option) => <option key={option} value={`policy:${option}`}>{option}</option>)}
       </select>
     </label>
+    {outbound === "exit" && <label className="field">出口设备
+      <input value={exitDevice} disabled={disabled} maxLength={128} onChange={(event) => setExitDevice(event.target.value)} />
+    </label>}
     <button type="button" disabled={disabled || !canSet} onClick={() => {
       if (!config || !selector) return;
-      const route = outbound === "direct" ? "Direct" : outbound === "reject" ? "Reject" : { Policy: outbound.slice(7) };
+      const route = outbound === "direct" ? "Direct" : outbound === "reject" ? "Reject"
+        : outbound === "exit" ? { Exit: exitDevice.trim() } : { Policy: outbound.slice(7) };
+      if (target) {
+        const [net, prefix] = target.split("/");
+        const matcher = prefix !== undefined ? { Cidr: { net, prefix: Number(prefix) } } : { Domain: target.toLowerCase() };
+        const cross = [...(config.app_domain_routes ?? []), { selector, matcher, outbound: route }];
+        onChange(JSON.stringify({ ...config, app_domain_routes: cross }, null, 2));
+        return;
+      }
       const appRoutes = (config.app_routes ?? []).filter((rule) => JSON.stringify(rule.selector) !== selected);
       appRoutes.push({ selector, action: { route } });
       onChange(JSON.stringify({ ...config, app_routes: appRoutes }, null, 2));

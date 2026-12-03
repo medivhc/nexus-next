@@ -748,6 +748,31 @@ nexus route rm 1
 按编号从小到大，第一条匹配的规则生效，都不匹配时直连。被拒绝时 SOCKS5 回应「规则不允许」，HTTP 代理回应 403。
 规则对本机的统一入口和完整节点生效。
 
+### 应用内按域名分流（R150、R151）
+
+只让某个应用访问某些域名/地址段时走指定出口，这个应用的其他流量和其他应用都不受影响：
+
+```sh
+nexus route app add browser.service --domain example.com --via home   # Linux 受管服务 browser.service
+nexus route app ls                                                    # captured=false 表示本机此刻没有接管它，暂不生效
+nexus route explain www.example.com:443 --app browser.service         # 命中哪条、第几层
+nexus route audit                                                     # 也检查被全局拒绝/出口策略挡住的应用规则
+nexus route app rm 1
+```
+
+优先级从高到低共四层：① `.internal` 服务与全局的拒绝/出口策略（R107）规则——应用规则绕不过；② 应用内规则（第一条匹配的生效）；
+③ 应用的整体出口（远程策略的 `app_routes`，Android 上还有应用里设的按应用出口）；④ 其余全局规则与默认出站。
+
+- 应用要能被认出来：Linux 上是用 `nexus daemon --managed-service browser.service=/run/netns/browser` 放进独占网络命名空间的受管服务；
+  Android 上（10 及以上）由管理设备远程下发策略里的 `app_domain_routes`（`nexus manage policy preview/apply`，或管理界面“联网策略”里
+  选应用后填“只对这些目标”），该应用会被按应用接管，首次需要在手机上确认重建 VPN。被接管却认不出归属的连接一律拒绝。
+- **域名规则依赖系统 DNS**：应用必须用 Nexus 的名字服务（`198.18.0.2`）解析才能按域名命中。浏览器打开了内置的“安全 DNS / DoH”时，
+  Nexus 只看得到目标 IP，域名规则命不中——请在浏览器里关闭安全 DNS，或改用 `--cidr` 地址段规则。
+- 目标设备版本较旧（协议 19.12 及以前）时，预检会说明要升级哪台设备，不会悄悄丢掉这些规则。
+- 改坏了用 `nexus route rollback`：每次 `route app add/rm`（以及 `route import`）之前都会自动保存全局规则和应用规则的上一版快照，
+  回滚两者一起恢复。远程下发的策略用 `nexus manage policy <设备> --previous` 取上一版重新发布（R125）。
+- `nexus route app` 出错时（没有 `--json`）标准错误上是一行“错误：说明”；加 `--json` 仍是下面的结构化 JSON。
+
 ### 查看实际连接（R120）
 
 运行 `nexus flow decisions` 查看本次常驻程序记录的最近连接，运行 `nexus flow show <流编号>` 查看单条详情。两条命令均支持 `--json`。
@@ -1246,7 +1271,7 @@ nexus device approve <加入码>   # 在管理设备上照常批准，邀请经�
 | 110 | 版本不够新：对方（或本机）不认识这个请求，说明里写着哪台设备要升级 |
 | 124 / 125 / 127 | `exec`：超时 / 输出超限 / 无法启动 |
 
-出错时，标准错误上是一行 JSON：`{"error": <类别>, "message": <说明>}`。
+出错时，标准错误上是一行 JSON：`{"error": <类别>, "message": <说明>}`。`nexus route app` 在没有 `--json` 时改为一行“错误：说明”，退出码不变。
 
 ## 19. 已知限制
 

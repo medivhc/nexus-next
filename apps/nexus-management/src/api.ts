@@ -107,6 +107,26 @@ export interface RuleIssue {
   message: string;
 }
 
+/** 应用内按域名/地址段的规则（R150）。 */
+export interface AppRouteRule {
+  index: number;
+  app: string;
+  label: string;
+  match: string;
+  outbound: string;
+  captured: boolean;
+}
+
+export interface AppRulePreview {
+  preview: string;
+  index: number;
+  app: string;
+  match: string;
+  outbound: string;
+  canApply: boolean;
+  issues: RuleIssue[];
+}
+
 export interface RulePreview extends RouteRule {
   preview: string;
   canApply: boolean;
@@ -390,6 +410,10 @@ type Commands = {
   rule_remove_preview: { args: { index: number }; result: RuleRemovePreview };
   rule_remove: { args: { index: number; preview: string }; result: { total: number; audit?: { issues: RuleIssue[] } } };
   rule_rollback: { args: {}; result: { ok: true } };
+  app_routes: { args: {}; result: { rules: AppRouteRule[] } };
+  app_rule_preview: { args: { app: string; rule: RuleDraft }; result: AppRulePreview };
+  app_rule_apply: { args: { app: string; rule: RuleDraft; preview: string }; result: { index: number; warnings: string[] } };
+  app_rule_remove: { args: { index: number; expected: string }; result: { ok: true } };
   managed_capabilities: { args: { device: string }; result: { capabilities: ManagedCapabilities } };
   managed_state: { args: { device: string; view: StateView; limit: number; cursor?: string }; result: { state: ManagedState } };
   managed_events: {

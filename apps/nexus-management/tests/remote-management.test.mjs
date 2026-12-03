@@ -59,7 +59,7 @@ test("selects a remote app and confirms a VPN rebuild only on the target device"
             services: { services: [] },
             managed_capabilities: { capabilities: {
               platform: "android", active_revision: 3, scopes: ["read_state", "read_diagnostics", "read_policy", "write_policy"],
-              policy_fields: ["domain_route", "cidr_route", "dns_rules", "exit_policies", "application_routes"],
+              policy_fields: ["domain_route", "cidr_route", "dns_rules", "exit_policies", "application_routes", "app_domain_routes"],
               route_actions: ["direct", "reject", "policy"],
               app_routing: { readiness: "ready", selectors: ["android_package"], capture_scope: "packages", tcp: true, udp: true },
             } },
@@ -98,6 +98,11 @@ test("selects a remote app and confirms a VPN rebuild only on the target device"
     await page.getByRole("combobox", { name: "应用或受管服务" }).selectOption({ label: "test.work.app" });
     await page.getByRole("combobox", { name: "应用出口" }).selectOption({ label: "jp" });
     await page.getByRole("button", { name: "加入候选规则" }).click();
+    // R150：同一个应用，只对 example.com 经出口设备 home。
+    await page.getByRole("textbox", { name: "只对这些目标（可选）" }).fill("Example.com");
+    await page.getByRole("combobox", { name: "应用出口" }).selectOption({ label: "指定出口设备" });
+    await page.getByRole("textbox", { name: "出口设备" }).fill("home");
+    await page.getByRole("button", { name: "加入候选规则" }).click();
     await page.getByRole("button", { name: "在目标预检" }).click();
     await page.getByText("重建 VPN，需目标本机确认").waitFor();
     assert.equal(await page.getByRole("button", { name: "批准重建 VPN" }).count(), 0);
@@ -107,6 +112,9 @@ test("selects a remote app and confirms a VPN rebuild only on the target device"
     assert.equal(publication.device, "phone-id");
     assert.deepEqual(JSON.parse(publication.candidate).app_routes, [
       { selector: { android_package: "test.work.app" }, action: { route: { Policy: "jp" } } },
+    ]);
+    assert.deepEqual(JSON.parse(publication.candidate).app_domain_routes, [
+      { selector: { android_package: "test.work.app" }, matcher: { Domain: "example.com" }, outbound: { Exit: "home" } },
     ]);
     await page.getByRole("button", { name: "读取日志", exact: true }).click();
     await page.getByText("event-1", { exact: false }).waitFor();

@@ -36,8 +36,9 @@ impl<T: Transport, S: System> Node<T, S> {
             return;
         };
         let direct_allowed = matches!(routing, TunRouting::Application { .. } | TunRouting::FullCapture);
-        let (decision, app_override) = self.managed_route_decision(&target, &routing);
-        let mut trace = self.flow_trace("tun", FlowProtocol::Udp, &target, routing.application_id(), &decision, app_override);
+        let layered = self.managed_route_layer(&target, &routing);
+        let mut trace = self.flow_trace_layered("tun", FlowProtocol::Udp, &target, routing.application_id(), &layered);
+        let decision = layered.decision;
         match self.open_udp_outbound(&target, decision, direct_allowed, &mut trace).await {
             Ok(outbound) => {
                 let actual_exit = trace.policy_exit_identity();

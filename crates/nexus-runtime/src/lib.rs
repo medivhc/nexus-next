@@ -99,7 +99,8 @@ enum Dispatch {
     Pipe { addr: std::net::SocketAddr, name: String },
     Datagram { addr: std::net::SocketAddr, name: String },
     ServiceHealth { peer: NodeId, name: String },
-    Managed { peer: NodeId, request: nexus_wire::management::ManagedRequest },
+    /// `minor` 是请求方的协议次版本：能力声明里新的字段只发给认识它的管理节点（R150）。
+    Managed { peer: NodeId, request: nexus_wire::management::ManagedRequest, minor: u16 },
     /// 要联网才能回答的连通性请求（经网关入网，R135）。
     ConnectivityAsync { peer: NodeId, request: nexus_wire::connectivity::ConnectivityRequest },
     Exit { target: Target },
@@ -1168,7 +1169,7 @@ impl<T: Transport, S: System> Node<T, S> {
             Dispatch::Pipe { addr, name } => return self.serve_pipe(stream, addr, &name).await,
             Dispatch::Datagram { addr, name } => return self.serve_datagram(stream, addr, &name).await,
             Dispatch::ServiceHealth { peer, name } => return self.serve_health(stream, peer, &name).await,
-            Dispatch::Managed { peer, request } => self.handle_managed_request(peer, request).await
+            Dispatch::Managed { peer, request, minor } => self.handle_managed_request_from(peer, request, minor).await
                 .map(Response::Managed).unwrap_or_else(Response::Error),
             Dispatch::ConnectivityAsync { peer, request } => self.handle_connectivity_async(peer, request).await,
             Dispatch::Exit { target } => return self.serve_exit(stream, target).await,
@@ -1261,7 +1262,7 @@ impl<T: Transport, S: System> Node<T, S> {
             if !matches!(header.principal, Principal::Device) {
                 return Dispatch::Reply(Response::Error(err(ErrorCode::Denied, "设备管理要求设备身份")));
             }
-            return Dispatch::Managed { peer, request };
+            return Dispatch::Managed { peer, request, minor: header.minor };
         }
         let me = roster.device(self.me()).map(|d| d.name.clone()).unwrap_or_default();
         // 审批接口（M12.1、M12.2）：只认本机、管理设备、打开了审批资格的设备和有审批授权的网页登录，agent 一律拒绝。
@@ -1758,7 +1759,18 @@ impl<T: Transport, S: System> Node<T, S> {
                 self.route_remove_if_unchanged(index, expected).map(|(total, audit)| CtlResponse::RouteImported { total, audit })
             }
             CtlRequest::RouteRollback => self.route_rollback().map(|()| CtlResponse::Ok),
-            CtlRequest::RouteAudit => Ok(CtlResponse::RouteAudit(route::audit_rules(&self.routes.borrow().rules))),
+            CtlRequest::RouteAudit => {
+                // R151：全局规则的审计之后接上交叉规则的审计（编号是 nexus route app ls 的编号，种类以 app_ 开头）。
+                let mut audit = route::audit_rules(&self.routes.borrow().rules);
+                audit.issues.extend(managed_policy::audit_app_domain_routes(&self.managed_policy.borrow().current));
+                Ok(CtlResponse::RouteAudit(audit))
+            }
+            CtlRequest::RouteAppAdd { rule } => self
+                .route_app_add(rule)
+                .map(|(index, warnings)| CtlResponse::RouteAppAdded { index, warnings }),
+            CtlRequest::RouteAppRm { index } => self.route_app_rm(index).map(|()| CtlResponse::Ok),
+            CtlRequest::RouteAppList => Ok(CtlResponse::RouteApps(self.app_domain_routes())),
+            CtlRequest::RouteExplainApp { target, app } => self.route_explain_app(&target, &app).map(CtlResponse::Explained),
             CtlRequest::DnsRuleAdd { rule } => self.dns_rule_add(rule).map(|()| CtlResponse::Ok),
             CtlRequest::DnsRuleRm { id } => self.dns_rule_rm(&id).map(|()| CtlResponse::Ok),
             CtlRequest::DnsRuleList => Ok(CtlResponse::DnsRules(self.dns_rules.borrow().rules.clone())),
@@ -1860,6 +1872,8 @@ impl<T: Transport, S: System> Node<T, S> {
                 | CtlRequest::ServiceHealthConfigure { .. }
                 | CtlRequest::RouteAdd { .. }
                 | CtlRequest::RouteRm { .. }
+                | CtlRequest::RouteAppAdd { .. }
+                | CtlRequest::RouteAppRm { .. }
                 | CtlRequest::RouteAppendIfUnchanged { .. }
                 | CtlRequest::RouteRemoveIfUnchanged { .. }
                 | CtlRequest::RouteDefaultSet { .. }
@@ -3257,7 +3271,19 @@ impl<T: Transport, S: System> Node<T, S> {
             return Err(err(ErrorCode::InvalidInput, "一次可添加 1 到 256 条规则"));
         }
         for rule in &rules {
-            match &rule.outbound {
+            self.validate_local_outbound(&rule.outbound)?;
+        }
+        let mut routes = self.routes.borrow().clone();
+        routes.rules.extend(rules);
+        let last = routes.rules.len() as u32;
+        self.replace_local_routes(routes, false)?;
+        Ok(last)
+    }
+
+    /// 本机规则（含 R150 交叉规则）的动作检查：出口不能是本机，出口策略要已建立，上游地址要合法。
+    pub(crate) fn validate_local_outbound(&self, outbound: &Outbound) -> Result<(), WireError> {
+        {
+            match outbound {
                 Outbound::Exit(device) if self.resolve(device)?.node_id == self.me() => {
                     return Err(err(
                         ErrorCode::InvalidInput,
@@ -3290,11 +3316,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 _ => {}
             }
         }
-        let mut routes = self.routes.borrow().clone();
-        routes.rules.extend(rules);
-        let last = routes.rules.len() as u32;
-        self.replace_local_routes(routes, false)?;
-        Ok(last)
+        Ok(())
     }
 
     fn route_rm(&self, index: u32) -> Result<(), WireError> {
@@ -3641,8 +3663,9 @@ impl<T: Transport, S: System> Node<T, S> {
             let _ = client.shutdown().await;
             return;
         };
-        let (decision, app_override) = self.managed_route_decision(&target, &routing);
-        let trace = self.flow_trace("tun", FlowProtocol::Tcp, &target, routing.application_id(), &decision, app_override);
+        let layered = self.managed_route_layer(&target, &routing);
+        let trace = self.flow_trace_layered("tun", FlowProtocol::Tcp, &target, routing.application_id(), &layered);
+        let decision = layered.decision;
         match self.open_recorded_outbound(&target, decision, routing, trace).await {
             Ok(opened) => {
                 let _ = self.record_splice(opened, client, Vec::new()).await;
@@ -4548,6 +4571,7 @@ mod tests {
     use tokio::io::DuplexStream;
     use tokio::sync::Notify;
     mod dns_probe;
+    mod app_domain;
     mod managed_capture;
     mod proxy_udp;
 

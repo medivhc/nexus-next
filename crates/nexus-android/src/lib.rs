@@ -753,6 +753,13 @@ fn route_explain_json(data_dir: &std::path::Path, target: &str) -> String {
                 nexus_wire::RouteExplanation::Default { outbound } => {
                     format!("目标 {normalized} → 未命中规则，走默认动作：{outbound}")
                 }
+                // 这里的请求不带应用，按理不会回这两种；照实显示。
+                nexus_wire::RouteExplanation::AppDomain { app, index, rule, .. } => {
+                    format!("目标 {normalized} → {}（{app} 的应用规则第 {index} 条：{}）", rule.outbound, rule.matcher)
+                }
+                nexus_wire::RouteExplanation::AppDefault { app, outbound, .. } => {
+                    format!("目标 {normalized} → {outbound}（{app} 的整体出口）")
+                }
             };
             serde_json::json!({ "ok": true, "summary": summary }).to_string()
         }
