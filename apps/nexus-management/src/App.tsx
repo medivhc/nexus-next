@@ -393,8 +393,8 @@ function FlowDetail({ flow }: { flow: Flow }) {
         <dt>采样时间</dt><dd className="mono">{observationTime(flow.observed_at)}</dd>
         <dt>入口 / 协议</dt><dd className="mono">{flow.ingress} / {flow.protocol}</dd>
         <dt>应用</dt><dd>{flow.app_id ?? "未知"}</dd>
-        <dt>命中规则</dt><dd className="mono">{flow.matched_rule_id ?? "未记录"}</dd>
-        <dt>匹配依据</dt><dd>{flow.matched_rule_kind ?? "未记录"}</dd>
+        <dt>命中规则</dt><dd className="mono">{flow.matched_rule_id != null ? flow.matched_rule_id : formatUnmatchedRule(flow)}</dd>
+        <dt>匹配依据</dt><dd>{formatRuleKind(flow.matched_rule_kind)}</dd>
         <dt>策略版本</dt><dd className="mono">{flow.policy_version}</dd>
         <dt>策略决策</dt><dd>{flow.decision}</dd>
         <dt>授权出口</dt><dd>{flow.exit_device ?? flow.exit_identity ?? "未记录"}</dd>
@@ -456,4 +456,26 @@ function hostLabel(device: Device): string {
   const source = host.source === "manual" ? "手工标签" : "machine-id 摘要";
   const same = device.sameHostAs?.length ? `，同机：${device.sameHostAs.join("、")}` : "";
   return `${source} ${host.id}${same}`;
+}
+
+function formatUnmatchedRule(flow: Flow): string {
+  switch (flow.decision_reason) {
+    case "published_service": return "内部服务（.internal）";
+    case "no_matching_rule": return "未命中（默认出站）";
+    case "android_application_policy": return "按应用整体出口";
+    case "matched_http_rule": return "本地 HTTP 规则";
+    default: return "未命中自定义规则";
+  }
+}
+
+function formatRuleKind(kind: string | null): string {
+  if (!kind) return "—";
+  switch (kind) {
+    case "domain":
+    case "domain_suffix": return "域名后缀";
+    case "domain_exact": return "精确域名";
+    case "cidr": return "CIDR 网段";
+    case "app_domain": return "应用内规则";
+    default: return kind;
+  }
 }

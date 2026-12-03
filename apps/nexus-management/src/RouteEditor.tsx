@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
 import { errorText, query } from "./api";
 import type { AppRouteRule, AppRulePreview, RouteRule, RuleDraft, RuleIssue, RulePreview, RuleRemovePreview } from "./api";
+import { observationTime } from "./shared/ServiceDiagnostics";
 import { Badge, ConfirmSurface, LockIcon } from "./shared/ui";
 import type { BadgeTone } from "./shared/ui";
 
@@ -269,6 +270,11 @@ export function RouteEditor() {
                         <div className="rule-row-badges">
                           <Badge tone={matchMeta.tone}>{matchMeta.label}</Badge>
                           <Badge tone={outboundMeta.tone}>{outboundMeta.label}</Badge>
+                          <Badge tone={(rule.hitCount ?? 0) > 0 ? "teal" : "neutral"}>
+                            {(rule.hitCount ?? 0) > 0
+                              ? `命中 ${rule.hitCount} 次${rule.lastHitAt ? ` · ${observationTime(rule.lastHitAt)}` : ""}`
+                              : "暂无命中"}
+                          </Badge>
                           {rowIssues.map((issue, idx) => {
                             const issueMeta = describeIssueKind(issue);
                             return <Badge key={idx} tone={issueMeta.tone}>{issueMeta.label}</Badge>;
@@ -307,7 +313,7 @@ export function RouteEditor() {
                 {appRules.map((rule) => <tr key={`a${rule.index}`}>
                   <td className="mono">应用 {rule.index}</td>
                   <td>{rule.app}{!rule.captured && <span className="muted">（未接管，暂不生效）</span>}</td>
-                  <td className="mono">{rule.match}</td><td>{rule.outbound}</td>
+                  <td className="mono">{rule.match}</td><td>{rule.outbound}{(rule.hitCount ?? 0) > 0 && <span className="muted">（命中 {rule.hitCount} 次）</span>}</td>
                   <td><button type="button" className="btn-danger-ghost" disabled={busy} aria-label={`删除应用规则 ${rule.label}`} onClick={() => void removeAppRule(rule)}>删除</button></td>
                 </tr>)}
               </tbody>

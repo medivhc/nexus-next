@@ -304,7 +304,7 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
             CtlRequest::RouteExplain { target }
         }
         Request::RouteAudit {} => CtlRequest::RouteAudit,
-        Request::Routes {} => CtlRequest::RouteList,
+        Request::Routes {} => return list_routes_with_hits(ctl).await,
         Request::RouteDefault {} => CtlRequest::RouteDefaultShow,
         Request::RulePreview { rule } => return rule_preview(ctl, rule).await.map(|(_, _, value)| value),
         Request::RuleApply { rule, preview } => {
@@ -323,7 +323,7 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
             CtlRequest::RouteRemoveIfUnchanged { index, expected }
         }
         Request::RuleRollback {} => CtlRequest::RouteRollback,
-        Request::AppRoutes {} => CtlRequest::RouteAppList,
+        Request::AppRoutes {} => return list_app_routes_with_hits(ctl).await,
         Request::AppRulePreview { app, rule } => return app_rule_preview(ctl, &app, rule).await.map(|(_, value)| value),
         Request::AppRuleApply { app, rule, preview } => {
             let (rule, current) = app_rule_preview(ctl, &app, rule).await?;
@@ -861,6 +861,86 @@ async fn rule_remove_preview<C: Ctl>(ctl: &C, index: u32) -> Result<(Vec<Rule>, 
     Ok((rules, value))
 }
 
+/// 从最近流观测记录中聚合每条规则的命中次数与最近命中时间（E-01）。
+fn aggregate_rule_hits(flows: &[nexus_wire::flow::FlowDecision], app_rules: bool) -> std::collections::HashMap<u32, (u64, u64)> {
+    let mut stats: std::collections::HashMap<u32, (u64, u64)> = std::collections::HashMap::new();
+    for flow in flows {
+        let Some(rule_id) = flow.matched_rule_id else { continue };
+        let is_app = flow.matched_rule_kind.as_deref() == Some("app_domain");
+        if is_app != app_rules {
+            continue;
+        }
+        let entry = stats.entry(rule_id).or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(1);
+        if flow.observed_at > entry.1 {
+            entry.1 = flow.observed_at;
+        }
+    }
+    stats
+}
+
+async fn load_flow_hits<C: Ctl>(ctl: &C, app_rules: bool) -> std::collections::HashMap<u32, (u64, u64)> {
+    match call_local(ctl, CtlRequest::FlowDecisions { limit: 0 }).await {
+        Ok(CtlResponse::FlowDecisions(flows)) => aggregate_rule_hits(&flows, app_rules),
+        _ => std::collections::HashMap::new(),
+    }
+}
+
+async fn list_routes_with_hits<C: Ctl>(ctl: &C) -> Result<Value, Error> {
+    let CtlResponse::Routes(rules) = call_local(ctl, CtlRequest::RouteList).await? else {
+        return Err(Error::new("unsupported_response", "本机常驻程序没有返回规则"));
+    };
+    let hits = load_flow_hits(ctl, false).await;
+    let rules: Vec<_> = rules
+        .iter()
+        .enumerate()
+        .map(|(index, rule)| {
+            let id = (index + 1) as u32;
+            let (hit_count, last_hit_at) = hits
+                .get(&id)
+                .map(|&(c, ts)| (c, (ts > 0).then_some(ts)))
+                .unwrap_or((0, None));
+            json!({
+                "index": id,
+                "match": rule.matcher.to_string(),
+                "outbound": rule.outbound.to_string(),
+                "hitCount": hit_count,
+                "lastHitAt": last_hit_at,
+            })
+        })
+        .collect();
+    Ok(json!({ "rules": rules }))
+}
+
+async fn list_app_routes_with_hits<C: Ctl>(ctl: &C) -> Result<Value, Error> {
+    let CtlResponse::RouteApps(list) = call_local(ctl, CtlRequest::RouteAppList).await? else {
+        return Err(Error::new("unsupported_response", "本机常驻程序没有返回应用规则"));
+    };
+    let hits = load_flow_hits(ctl, true).await;
+    let rules: Vec<_> = list
+        .iter()
+        .enumerate()
+        .map(|(index, info)| {
+            let id = (index + 1) as u32;
+            let (hit_count, last_hit_at) = hits
+                .get(&id)
+                .map(|&(c, ts)| (c, (ts > 0).then_some(ts)))
+                .unwrap_or((0, None));
+            json!({
+                "index": id,
+                "app": info.rule.selector.name(),
+                "label": app_rule_label(&info.rule),
+                "match": info.rule.matcher.to_string(),
+                "outbound": info.rule.outbound.to_string(),
+                "captured": info.captured,
+                "hitCount": hit_count,
+                "lastHitAt": last_hit_at,
+            })
+        })
+        .collect();
+    Ok(json!({ "rules": rules }))
+}
+
 fn app_rule_label(rule: &AppDomainRule) -> String {
     format!("{} · {}", rule.selector, rule.matcher)
 }
@@ -1324,5 +1404,43 @@ mod tests {
         assert!(serde_json::from_str::<RuleDraft>(
             r#"{"match_kind":"domain","value":"foo.test","action":{"kind":"direct","destination":"elsewhere"}}"#,
         ).is_err());
+    }
+
+    #[test]
+    fn aggregate_rule_hits_separates_global_and_app_rules_with_latest_timestamp() {
+        let mk = |rule_id: Option<u32>, kind: Option<&str>, ts: u64| nexus_wire::flow::FlowDecision {
+            flow_id: 1,
+            observed_at: ts,
+            ingress: "tun".into(),
+            target: "host#abc:443".into(),
+            protocol: nexus_wire::flow::FlowProtocol::Tcp,
+            app_id: None,
+            matched_rule_id: rule_id,
+            matched_rule_kind: kind.map(str::to_string),
+            policy_version: "1:1".into(),
+            decision: "reject".into(),
+            decision_reason: "matched_rule".into(),
+            decision_detail: None,
+            fallback_reason: None,
+            exit_identity: None,
+            exit_device: None,
+            path_kind: None,
+            path_id: None,
+            path_scope: None,
+            path_observed_at: None,
+            outcome: nexus_wire::flow::FlowOutcome::Blocked,
+            error_code: None,
+        };
+        let flows = vec![
+            mk(Some(1), Some("domain"), 1000),
+            mk(Some(1), Some("domain"), 2500),
+            mk(Some(1), Some("app_domain"), 3000),
+            mk(None, None, 4000),
+        ];
+        let global = aggregate_rule_hits(&flows, false);
+        assert_eq!(global.get(&1), Some(&(2, 2500)));
+        assert_eq!(global.len(), 1);
+        let app = aggregate_rule_hits(&flows, true);
+        assert_eq!(app.get(&1), Some(&(1, 3000)));
     }
 }
