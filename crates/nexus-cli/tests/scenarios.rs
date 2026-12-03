@@ -101,7 +101,7 @@ scenario! {
         // When 在第一台设备上建立网络
         let init = w.cli_ok("laptop", &["init", "--skip-recovery-check", "--name", "laptop"]).await;
         // Then 得到根身份和一次性的恢复码
-        assert_eq!(keys(&init), ["name", "node_id", "recovery_code", "root", "schema"]);
+        assert_eq!(keys(&init), ["name", "node_id", "recovery_check", "recovery_code", "root", "schema"]);
         let rc = init["recovery_code"].as_str().unwrap();
         assert!(rc.len() == 64 && rc.bytes().all(|b| b.is_ascii_hexdigit()));
         assert_ne!(init["root"], init["node_id"], "根身份和设备身份必须是两把不同的密钥");

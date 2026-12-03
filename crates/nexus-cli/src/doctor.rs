@@ -68,6 +68,8 @@ pub struct DoctorSnapshot {
     pub paths: Option<Result<Vec<DevicePaths>, String>>,
     pub tun: Option<Result<Option<TunReport>, String>>,
     pub route_explain: Option<Result<RouteExplanation, String>>,
+    /// 管理设备上的恢复就绪（R144、R145）；不是管理设备时为空。
+    pub recovery: Option<nexus_wire::RecoveryReadiness>,
 }
 
 pub fn evaluate(snap: &DoctorSnapshot) -> DoctorReport {
@@ -149,8 +151,26 @@ pub fn evaluate(snap: &DoctorSnapshot) -> DoctorReport {
 
     checks.push(check_version(local_version, &online_peers));
     checks.push(check_name_resolution(&snap.tun, &snap.route_explain, online_peers.first().map(|p| p.report.name.as_str()).unwrap_or(&local.name)));
+    if let Some(r) = &snap.recovery {
+        checks.push(check_recovery(r));
+    }
 
     finish(checks)
+}
+
+/// 恢复就绪（R144、R145）：没有确认抄写记为警告，给出与 `nexus status` 相同的下一步。
+fn check_recovery(r: &nexus_wire::RecoveryReadiness) -> CheckItem {
+    use nexus_wire::RecoveryCheck;
+    let detail = match r.state {
+        RecoveryCheck::Confirmed => "恢复码已确认抄写",
+        RecoveryCheck::Skipped => "恢复码跳过了抄写校验，不确定是否已离线保存",
+        RecoveryCheck::Unconfirmed => "恢复码尚未确认抄写",
+        RecoveryCheck::Unknown => "不知道恢复码是否已保存（旧版本生成的）",
+    };
+    match crate::recovery_next_step(r.state) {
+        None => CheckItem::ok("recovery", detail),
+        Some(next) => CheckItem::warn("recovery", detail, next),
+    }
 }
 
 fn finish(checks: Vec<CheckItem>) -> DoctorReport {
@@ -436,6 +456,7 @@ pub async fn run<C: Ctl, K: Sink>(ctl: &C, json_out: bool, sink: &mut K) -> i32 
             paths: None,
             tun: None,
             route_explain: None,
+            recovery: None,
         },
         Ok(st) => {
             let list = match call(ctl, CtlRequest::List).await {
@@ -476,7 +497,12 @@ pub async fn run<C: Ctl, K: Sink>(ctl: &C, json_out: bool, sink: &mut K) -> i32 
                 Ok(_) => Err("常驻程序的回应无法理解".to_string()),
                 Err(e) => Err(e.to_string()),
             };
+            let recovery = match call(ctl, CtlRequest::RecoveryStatus).await {
+                Ok(CtlResponse::RecoveryReadiness(r)) => r,
+                _ => None,
+            };
             DoctorSnapshot {
+                recovery,
                 cli_version: env!("CARGO_PKG_VERSION").to_string(),
                 daemon: Ok(st),
                 list: Some(list),
@@ -531,6 +557,7 @@ mod tests {
             paths: Some(Ok(vec![DevicePaths { device: "home".into(), paths: vec![] }])),
             tun: Some(Ok(None)),
             route_explain: Some(Ok(RouteExplanation::Service { device: "home".into(), service: "probe".into() })),
+            recovery: None,
         }
     }
 
@@ -559,6 +586,7 @@ mod tests {
             paths: None,
             tun: None,
             route_explain: None,
+            recovery: None,
         };
         let report = evaluate(&snap);
         assert_eq!(report.overall, CheckStatus::Fail);
@@ -706,6 +734,26 @@ mod tests {
     }
 
     #[test]
+    fn recovery_readiness_warns_until_confirmed() {
+        use nexus_wire::{RecoveryCheck, RecoveryReadiness};
+        for state in [RecoveryCheck::Skipped, RecoveryCheck::Unconfirmed, RecoveryCheck::Unknown] {
+            let mut snap = healthy_snapshot();
+            snap.recovery = Some(RecoveryReadiness { state, generated_at: None, checked_at: None });
+            let r = evaluate(&snap);
+            let c = r.checks.iter().find(|c| c.name == "recovery").expect("管理设备应当有恢复就绪检查");
+            assert_eq!(c.status, CheckStatus::Warn, "{state:?}");
+            let next = c.suggestion.as_deref().unwrap();
+            assert!(next.contains("nexus recovery confirm") && next.contains("nexus rotate-root"), "{next}");
+            assert_eq!(exit_code(&r), 0, "警告不改变退出码");
+        }
+        let mut snap = healthy_snapshot();
+        snap.recovery = Some(RecoveryReadiness { state: RecoveryCheck::Confirmed, generated_at: None, checked_at: None });
+        let r = evaluate(&snap);
+        assert_eq!(r.checks.iter().find(|c| c.name == "recovery").unwrap().status, CheckStatus::Ok);
+        assert!(evaluate(&healthy_snapshot()).checks.iter().all(|c| c.name != "recovery"), "成员没有这一项");
+    }
+
+    #[test]
     fn unjoined_node_warns_instead_of_failing() {
         let local = status_report("laptop", Some("0.1.0"), true, None, None, false);
         let snap = DoctorSnapshot {
@@ -715,6 +763,7 @@ mod tests {
             paths: Some(Ok(vec![])),
             tun: Some(Ok(None)),
             route_explain: Some(Ok(RouteExplanation::Service { device: "laptop".into(), service: "probe".into() })),
+            recovery: None,
         };
         let report = evaluate(&snap);
         assert_eq!(report.overall, CheckStatus::Warn);

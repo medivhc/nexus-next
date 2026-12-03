@@ -1624,7 +1624,14 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         Cmd::Status { node: Some(n), json } => (CtlRequest::RemoteStatus { node: n.clone() }, *json),
         // 这里是非交互的入口（交互式见 run_recovery_interactive）：抄写校验必须显式跳过（R144）。
         Cmd::Init { skip_recovery_check: false, .. } | Cmd::RotateRoot { skip_recovery_check: false, .. } => {
-            return fail(sink, EXIT_USAGE, "recovery_check_required", RECOVERY_CHECK_REQUIRED);
+            let fix = skip_recovery_fix(cmd);
+            let line = json!({
+                "error": "recovery_check_required",
+                "message": format!("{RECOVERY_CHECK_REQUIRED}。修复：{fix}"),
+                "fix": fix,
+            });
+            sink.err(format!("{line}\n").as_bytes());
+            return EXIT_USAGE;
         }
         Cmd::Init { name, json, .. } => (CtlRequest::Init { name: name.clone() }, *json),
         Cmd::Recover { code, json } => (CtlRequest::Recover { code: code.clone() }, *json),
@@ -4551,6 +4558,24 @@ fn report_fields(r: &StatusReport) -> serde_json::Map<String, Value> {
 const RECOVERY_CHECK_REQUIRED: &str = "这条命令会生成只显示一次的恢复码。没有终端（或带 --json）时无法让你回填确认：\
 请在终端里直接运行；脚本或自动化里请显式加 --skip-recovery-check，并自行把输出里的 recovery_code 离线保存。本机没有任何改动";
 
+/// 缺 `--skip-recovery-check` 时可以直接复制运行的命令（R144）。
+fn skip_recovery_fix(cmd: &Cmd) -> String {
+    let mut fix = match cmd {
+        Cmd::Init { name, .. } => {
+            let mut f = "nexus init --skip-recovery-check".to_string();
+            if let Some(n) = name {
+                f.push_str(&format!(" --name {n}"));
+            }
+            f
+        }
+        _ => "nexus rotate-root --skip-recovery-check".to_string(),
+    };
+    if matches!(cmd, Cmd::Init { json: true, .. } | Cmd::RotateRoot { json: true, .. }) {
+        fix.push_str(" --json");
+    }
+    fix
+}
+
 const INIT_NEXT_STEP: &str = "在另一台设备上运行 `nexus join`，再回到这里用 `nexus device approve <加入码>` 批准它。\n";
 
 /// 带外离线保存的引导（R144）。
@@ -4575,19 +4600,38 @@ fn recovery_json(r: &nexus_wire::RecoveryReadiness) -> Value {
         "state": r.state.as_str(),
         "generated_at_ms": r.generated_at.map(|t| t.0),
         "checked_at_ms": r.checked_at.map(|t| t.0),
+        "next_step": recovery_next_step(r.state),
     })
+}
+
+/// 恢复码没有确认时的下一步（R144、R145）：`nexus status` 与 `nexus doctor` 共用。
+pub(crate) fn recovery_next_step(state: nexus_wire::RecoveryCheck) -> Option<&'static str> {
+    use nexus_wire::RecoveryCheck;
+    match state {
+        RecoveryCheck::Confirmed => None,
+        RecoveryCheck::Skipped => Some(
+            "确认已离线保存后运行 `nexus recovery confirm < 副本文件`（或运行后输入恢复码、按 Ctrl-D）；\
+             没有可靠的副本就立即运行 `nexus rotate-root` 生成新的恢复码",
+        ),
+        RecoveryCheck::Unconfirmed | RecoveryCheck::Unknown => Some(
+            "手里有抄写的副本就运行 `nexus recovery confirm < 副本文件`（或运行后输入恢复码、按 Ctrl-D）；\
+             没有可靠的副本就立即运行 `nexus rotate-root` 生成新的恢复码",
+        ),
+    }
 }
 
 fn recovery_text(r: &nexus_wire::RecoveryReadiness) -> String {
     use nexus_wire::RecoveryCheck;
     let generated = r.generated_at.map(|t| format!("，生成于 {}", local_time(t.0))).unwrap_or_default();
-    match r.state {
+    let state = match r.state {
         RecoveryCheck::Confirmed => format!("恢复码：已确认抄写{generated}"),
-        RecoveryCheck::Skipped => format!("恢复码：跳过了抄写校验{generated}；确认已离线保存后可运行 nexus recovery confirm"),
-        RecoveryCheck::Unconfirmed => {
-            format!("恢复码：尚未确认抄写{generated}；请运行 nexus recovery confirm，找不到副本时用 nexus rotate-root 换一个")
-        }
-        RecoveryCheck::Unknown => "恢复码：不知道是否已保存（旧版本生成的）；可运行 nexus recovery confirm 确认".to_string(),
+        RecoveryCheck::Skipped => format!("恢复码：跳过了抄写校验{generated}"),
+        RecoveryCheck::Unconfirmed => format!("恢复码：尚未确认抄写{generated}"),
+        RecoveryCheck::Unknown => "恢复码：不知道是否已保存（旧版本生成的）".to_string(),
+    };
+    match recovery_next_step(r.state) {
+        Some(next) => format!("{state}\n    下一步：{next}"),
+        None => state,
     }
 }
 
@@ -4622,31 +4666,45 @@ pub async fn run_recovery_interactive<C: Ctl, K: Sink>(
         sink.out(text.as_bytes());
         transcript.push_str(text);
     };
-    say(sink, &mut transcript, &shown);
-    say(sink, &mut transcript, "\n抄写好后按回车：恢复码会从屏幕上清除，然后请照着你的副本输入一遍确认。");
+    // 显示恢复码，抄好后按回车清屏（清掉回滚区：确认的是抄下来的副本，而不是屏幕）。输入结束时返回 false。
+    let show = |sink: &mut K, transcript: &mut String, ask: &mut dyn FnMut(&str) -> Option<String>| -> bool {
+        say(sink, transcript, &shown);
+        say(sink, transcript, "\n抄写好后按回车：恢复码会从屏幕上清除，然后请照着你的副本输入一遍确认。");
+        if ask(transcript).is_none() {
+            return false;
+        }
+        say(sink, transcript, "\x1b[2J\x1b[3J\x1b[H");
+        true
+    };
     let mut confirmed = false;
-    if ask(&transcript).is_some() {
-        // 清屏并清掉回滚区：确认的是抄下来的副本，而不是屏幕。
-        say(sink, &mut transcript, "\x1b[2J\x1b[3J\x1b[H");
-        for left in (0..ATTEMPTS).rev() {
-            say(sink, &mut transcript, "请输入恢复码（空格和 - 可有可无；直接回车放弃）：");
-            let Some(line) = ask(&transcript).filter(|l| !l.trim().is_empty()) else { break };
-            match call(ctl, CtlRequest::RecoveryAck { code: Some(line) }).await {
-                Ok(CtlResponse::RecoveryReadiness(_)) => {
-                    confirmed = true;
-                    break;
-                }
-                Ok(CtlResponse::Error(e)) if e.code == ErrorCode::InvalidInput && left > 0 => {
-                    say(sink, &mut transcript, &format!("\n不一致：{}。还可以再试 {left} 次。\n", e.message));
-                }
-                Ok(CtlResponse::Error(e)) if e.code == ErrorCode::InvalidInput => {
-                    say(sink, &mut transcript, &format!("\n不一致：{}。\n", e.message));
-                }
-                Ok(CtlResponse::Error(e)) => return fail_wire(sink, &e),
-                Ok(_) => return fail(sink, EXIT_INTERNAL, "internal", "常驻程序的回应无法理解"),
-                Err(e) => {
-                    return fail(sink, EXIT_DAEMON_UNREACHABLE, "daemon_unreachable", &format!("连不上本机的常驻程序（{e}）{DAEMON_HINT}"))
-                }
+    let mut left = ATTEMPTS;
+    let mut open = show(sink, &mut transcript, ask);
+    while open && left > 0 {
+        say(sink, &mut transcript, "请输入恢复码（空格和 - 可有可无；输入 show 重新显示恢复码；直接回车放弃）：");
+        let Some(line) = ask(&transcript).filter(|l| !l.trim().is_empty()) else { break };
+        if matches!(line.trim().to_ascii_lowercase().as_str(), "show" | "s" | "显示") {
+            // 重新显示不算一次尝试；仍然要回填正确才算确认。
+            open = show(sink, &mut transcript, ask);
+            continue;
+        }
+        match call(ctl, CtlRequest::RecoveryAck { code: Some(line) }).await {
+            Ok(CtlResponse::RecoveryReadiness(_)) => {
+                confirmed = true;
+                break;
+            }
+            Ok(CtlResponse::Error(e)) if e.code == ErrorCode::InvalidInput => {
+                left -= 1;
+                let more = if left > 0 {
+                    format!("还可以再试 {left} 次；副本可能抄错了的话，输入 show 重新显示恢复码并订正副本。")
+                } else {
+                    String::new()
+                };
+                say(sink, &mut transcript, &format!("\n不一致：{}。{more}\n", e.message));
+            }
+            Ok(CtlResponse::Error(e)) => return fail_wire(sink, &e),
+            Ok(_) => return fail(sink, EXIT_INTERNAL, "internal", "常驻程序的回应无法理解"),
+            Err(e) => {
+                return fail(sink, EXIT_DAEMON_UNREACHABLE, "daemon_unreachable", &format!("连不上本机的常驻程序（{e}）{DAEMON_HINT}"))
             }
         }
     }
@@ -4658,7 +4716,8 @@ pub async fn run_recovery_interactive<C: Ctl, K: Sink>(
             EXIT_INVALID_INPUT,
             "recovery_unconfirmed",
             &format!(
-                "{what}，但恢复码尚未确认抄写。找到副本后运行 `nexus recovery confirm` 补做确认；副本有误或丢了，用 `nexus rotate-root` 生成新的恢复码"
+                "{what}，但恢复码尚未确认抄写。下一步：{}",
+                recovery_next_step(nexus_wire::RecoveryCheck::Unconfirmed).unwrap_or_default()
             ),
         );
     }

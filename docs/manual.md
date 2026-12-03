@@ -121,9 +121,14 @@ agent 和网页登录只能用授权里写明的。经过一台设备的每次�
 否则任何一台被授权设备失陷都等于整个网络失陷。
 
 在终端里运行 `nexus init`（或 `nexus rotate-root`）时，显示恢复码后会请你抄好、按回车（屏幕清除），再照着抄写的副本输入一遍确认；
-不一致可以重试，放弃也不影响建网，之后用 `nexus recovery confirm`（从标准输入读）补做确认（R144）。
+不一致可以重试；怀疑副本抄错时在提示处输入 `show` 重新显示恢复码订正副本（仍要回填正确才算确认）。
+放弃也不影响建网：之后手里有副本就用 `nexus recovery confirm`（从标准输入读）补做确认，没有可靠副本就立即 `nexus rotate-root` 换一个新的恢复码（R144）。
 在脚本里或带 `--json` 运行时不会提示输入，必须显式加 `--skip-recovery-check` 并自己保存输出里的 `recovery_code`，否则拒绝运行、什么都不改。
-管理设备上的 `nexus status` 显示恢复码是否已确认抄写和最近一次生成时间。
+管理设备上的 `nexus status` 显示恢复码是否已确认抄写和最近一次生成时间，没有确认时给出下一步命令；`nexus doctor` 也把它列为一项检查（未确认为警告）。
+
+> **升级注意**：从这个版本起，脚本、CI、容器入口里没有终端（或带 `--json`）运行的 `nexus init` / `nexus rotate-root`
+> 必须加 `--skip-recovery-check`，否则以退出码 102 拒绝、什么都不改；错误信息里直接给出可复制的修复命令。
+> 旧版本不认识这个参数：要同时兼容新旧版本，可以先看 `nexus init --help` 里有没有它。
 
 ```sh
 nexus init --skip-recovery-check --json    # 自动化：显式跳过抄写校验

@@ -50,7 +50,13 @@ scenario! {
             assert_eq!(out.code, 102, "{args:?} stderr: {}", out.stderr);
             let e = json(&out.stderr);
             assert_eq!(e["error"], "recovery_check_required", "{e}");
-            assert!(e["message"].as_str().unwrap().contains("--skip-recovery-check"), "{e}");
+            let fix = if args.contains(&"--json") {
+                "nexus init --skip-recovery-check --name laptop --json"
+            } else {
+                "nexus init --skip-recovery-check --name laptop"
+            };
+            assert_eq!(e["fix"], fix, "{e}");
+            assert!(e["message"].as_str().unwrap().contains(fix), "错误信息要直接写出可复制的修复命令：{e}");
             assert!(out.stdout.is_empty(), "拒绝时不应当输出恢复码：{}", out.stdout);
         }
         let st = w.cli_ok("laptop", &["status"]).await;
@@ -76,6 +82,7 @@ scenario! {
         let out = w.cli("laptop", &["rotate-root", "--json"]).await;
         assert_eq!(out.code, 102, "stderr: {}", out.stderr);
         assert_eq!(json(&out.stderr)["error"], "recovery_check_required", "{}", out.stderr);
+        assert_eq!(json(&out.stderr)["fix"], "nexus rotate-root --skip-recovery-check --json", "{}", out.stderr);
         assert_eq!(w.cli_ok("laptop", &["status"]).await["roster_version"], before, "拒绝时不应当轮换");
         // 旧恢复码仍是当前的：Vault 仍然拒绝它
         assert_eq!(w.cli("laptop", &["vault", "put", "k", "--value", &old, "--json"]).await.code, 107);
@@ -91,22 +98,25 @@ scenario! {
     name: interactive_recovery_check,
     covers: "R144",
     nodes: ["laptop", "other"],
-    real: (pending "真实后端的命令行子进程没有伪终端；交互流程由同一函数在仿真里验证"),
+    real: (pending "testkit 的命令行子进程没有伪终端；真实伪终端由 tools/recovery_pty_check.py 覆盖"),
     run: |w: World| async move {
-        // FP-R144-03：回车继续 → 抄错 → 分组大写的正确恢复码。
+        // FP-R144-03：回车继续 → 抄错 → show 重新显示 → 回车 → 分组大写的正确恢复码。
         let asked = Cell::new(0);
         let out = w.cli_interactive("laptop", &["init", "--name", "laptop"], |shown: &str| {
             asked.set(asked.get() + 1);
             match asked.get() {
-                1 => Some(String::new()),
+                1 | 4 => Some(String::new()),
                 2 => Some("0".repeat(64)),
+                3 => Some("show\n".into()),
                 _ => Some(grouped(&code_in(shown))),
             }
         }).await;
         assert_eq!(out.code, 0, "stdout: {}\nstderr: {}", out.stdout, out.stderr);
-        assert_eq!(asked.get(), 3, "{}", out.stdout);
+        assert_eq!(asked.get(), 5, "{}", out.stdout);
         assert!(out.stdout.contains("离线"), "应当引导带外离线保存：{}", out.stdout);
-        assert!(out.stdout.contains("不一致"), "抄错时应当说明并允许重试：{}", out.stdout);
+        assert!(out.stdout.contains("不一致") && out.stdout.contains("show"), "抄错时应当说明并提示可以重新显示：{}", out.stdout);
+        let code = code_in(&out.stdout);
+        assert_eq!(out.stdout.matches(code.as_str()).count(), 2, "show 之后应当重新显示一次恢复码：{}", out.stdout);
         assert!(out.stdout.contains("已确认"), "{}", out.stdout);
         let r = recovery(&w, "laptop").await;
         assert_eq!(r["state"], "confirmed", "{r}");
@@ -132,7 +142,10 @@ scenario! {
             (asked.get() == 1).then(String::new)
         }).await;
         assert_eq!(out.code, 107, "stdout: {}\nstderr: {}", out.stdout, out.stderr);
-        assert_eq!(json(&out.stderr)["error"], "recovery_unconfirmed", "{}", out.stderr);
+        let e = json(&out.stderr);
+        assert_eq!(e["error"], "recovery_unconfirmed", "{e}");
+        let msg = e["message"].as_str().unwrap();
+        assert!(msg.contains("nexus recovery confirm") && msg.contains("nexus rotate-root"), "放弃时要给出后路：{msg}");
         assert_eq!(w.cli_ok("other", &["status"]).await["roster_version"], 1);
         assert_eq!(recovery(&w, "other").await["state"], "unconfirmed");
     },
@@ -211,7 +224,7 @@ scenario! {
 
 scenario! {
     name: status_shows_recovery_readiness_on_the_admin,
-    covers: "R145",
+    covers: "R145, R94",
     nodes: ["laptop", "home"],
     real: yes,
     run: |w: World| async move {
@@ -224,6 +237,18 @@ scenario! {
         let text = w.cli("laptop", &["status"]).await;
         assert_eq!(text.code, 0, "{}", text.stderr);
         assert!(text.stdout.contains("恢复码"), "{}", text.stdout);
+        assert!(text.stdout.contains("下一步") && text.stdout.contains("nexus recovery confirm") && text.stdout.contains("nexus rotate-root"),
+            "skipped 时要给出下一步命令：{}", text.stdout);
+        assert!(r["next_step"].as_str().unwrap().contains("nexus recovery confirm"), "{r}");
+        // nexus doctor（R94）在管理设备上也检查恢复就绪：skipped 记为警告，给出同样的下一步。
+        let doctor = w.cli("laptop", &["doctor", "--json"]).await;
+        let doctor = json(&doctor.stdout);
+        let check = doctor["checks"].as_array().unwrap().iter().find(|c| c["name"] == "recovery")
+            .unwrap_or_else(|| panic!("管理设备的 doctor 应当有恢复就绪检查：{doctor}"));
+        assert_eq!(check["status"], "warn", "{check}");
+        assert_eq!(check["suggestion"], r["next_step"], "{check}");
+        let member = json(&w.cli("home", &["doctor", "--json"]).await.stdout);
+        assert!(member["checks"].as_array().unwrap().iter().all(|c| c["name"] != "recovery"), "成员没有这一项：{member}");
         assert!(!text.stdout.contains(&code), "status 不应当显示恢复码：{}", text.stdout);
 
         assert!(w.cli_ok("home", &["status"]).await.get("recovery").is_none(), "成员不显示恢复就绪");
@@ -240,6 +265,10 @@ scenario! {
         let r = recovery(&w, "home").await;
         assert_eq!(r["state"], "confirmed", "{r}");
         assert!(r["generated_at_ms"].is_null(), "{r}");
+        assert!(r["next_step"].is_null(), "已确认时没有下一步：{r}");
+        let doctor = json(&w.cli("home", &["doctor", "--json"]).await.stdout);
+        let check = doctor["checks"].as_array().unwrap().iter().find(|c| c["name"] == "recovery").cloned().unwrap();
+        assert_eq!(check["status"], "ok", "{check}");
     },
 }
 
