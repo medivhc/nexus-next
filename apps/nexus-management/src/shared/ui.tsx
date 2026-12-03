@@ -78,8 +78,16 @@ export function BrandMark() {
   );
 }
 
-export function NavIcon({ id }: { id: "devices" | "managed" | "enrollment" | "connectivity" | "proxy" | "flows" | "rules" }) {
+export function NavIcon({ id }: { id: "overview" | "devices" | "managed" | "enrollment" | "connectivity" | "proxy" | "flows" | "rules" }) {
   const paths: Record<typeof id, ReactNode> = {
+    overview: (
+      <>
+        <rect x="3" y="3" width="8" height="8" rx="1.8" />
+        <rect x="13" y="3" width="8" height="5" rx="1.8" />
+        <rect x="13" y="10" width="8" height="11" rx="1.8" />
+        <rect x="3" y="13" width="8" height="8" rx="1.8" />
+      </>
+    ),
     devices: (
       <>
         <rect x="3" y="4" width="18" height="12" rx="2.2" />

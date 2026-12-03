@@ -139,6 +139,7 @@ def collect_covers(root):
         list((root / "crates").rglob("*.rs"))
         + list((root / "tools").glob("*.py"))
         + list((root / "tools").glob("*/*.mjs"))
+        + list((root / "apps").glob("*/tests/*.mjs"))
     )
     for path in files:
         if "target" in path.parts or "node_modules" in path.parts:
@@ -199,6 +200,8 @@ def self_test():
         tmp = pathlib.Path(tempfile.mkdtemp(prefix="nexus-check-"))
         shutil.copytree(ROOT / "crates", tmp / "crates", ignore=shutil.ignore_patterns("target"))
         shutil.copytree(ROOT / "tools", tmp / "tools")
+        for tests in (ROOT / "apps").glob("*/tests"):
+            shutil.copytree(tests, tmp / "apps" / tests.parent.name / "tests")
         shutil.copy(ROOT / "FEATURES.md", tmp / "FEATURES.md")
         return tmp
 
