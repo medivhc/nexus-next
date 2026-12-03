@@ -92,6 +92,8 @@ export interface RouteRule {
   index: number;
   match: string;
   outbound: string;
+  hitCount?: number;
+  lastHitAt?: number | null;
 }
 
 export interface RuleDraft {
@@ -115,6 +117,8 @@ export interface AppRouteRule {
   match: string;
   outbound: string;
   captured: boolean;
+  hitCount?: number;
+  lastHitAt?: number | null;
 }
 
 export interface AppRulePreview {
