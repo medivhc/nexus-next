@@ -29,7 +29,7 @@ R142 在统一路由决策链引入默认公网出站与独立精简 `clash-rs`�
 
 ## 实测需求补齐（R144 起）
 
-按 [实测需求清单](requirements-from-field-testing.md) 分批补齐缺口。第一批 R144–R149：恢复码抄写校验与恢复就绪（A3.1/A3.3）、`nexus daemon install` 保活（D8）、Android VPN 真实状态与自动恢复（D9）、同机归属/能力标签与本机网段自检（B3）。第二批：A4 App×域名交叉规则、A2 下发增强、C6a Android DNS 诊断、C7 Android 终端页。第三批：A1 管理页补齐与无头 `nexus ui`、C6b 设备级地址、C5 分享 TCP/UDP、A3.2 管理身份高可用。E10 暂缓，E11 为运维部署。
+按 [实测需求清单](requirements-from-field-testing.md) 分批补齐缺口。第一批 R144–R149：恢复码抄写校验与恢复就绪（A3.1/A3.3）、`nexus daemon install` 保活（D8）、Android VPN 真实状态与自动恢复（D9）、同机归属/能力标签与本机网段自检（B3）。第二批 R150–R156（已实现）：A4 App×域名交叉规则与遮蔽审计（R150–R151，协议 19.13）、A2 远程单条规则命令/Android 策略到达提示/启动参数可观测（R152–R154，协议 19.14）、C6a Android DNS 解析探测（R155）、C7 管理界面终端标签（R156）；Android 外壳待 redroid 回归与真机验收。第三批：A1 管理页补齐与无头 `nexus ui`、C6b 设备级地址、C5 分享 TCP/UDP、A3.2 管理身份高可用。E10 暂缓，E11 为运维部署。
 
 ## 现状
 
