@@ -34,6 +34,8 @@ function describeIssueKind(issue: RuleIssue): { label: string; tone: BadgeTone }
       return { label: issue.shadowed_by ? `被 #${issue.shadowed_by} 遮蔽` : "被遮蔽不可达", tone: "warn" };
     case "invalid_upstream":
       return { label: "无效上游", tone: "danger" };
+    case "overbroad":
+      return { label: "超广前缀告警", tone: "danger" };
     default:
       return { label: "规则冲突", tone: "warn" };
   }
@@ -52,6 +54,7 @@ export function RouteEditor() {
   const [removeCandidate, setRemoveCandidate] = useState<RuleRemovePreview>();
   const [issues, setIssues] = useState<RuleIssue[]>();
   const [confirmRollback, setConfirmRollback] = useState(false);
+  const [overbroadConfirmed, setOverbroadConfirmed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
   const [warnings, setWarnings] = useState<string[]>([]);
@@ -112,6 +115,7 @@ export function RouteEditor() {
     };
     const target = app.trim();
     setCandidate(undefined);
+    setOverbroadConfirmed(false);
     setRemoveCandidate(undefined);
     setConfirmRollback(false);
     void perform(async () => setCandidate(target
@@ -398,24 +402,54 @@ export function RouteEditor() {
                 <input required maxLength={128} value={destination} onChange={(event) => { setDestination(event.target.value); setCandidate(undefined); }} />
               </label>
             )}
-            <button type="submit" className="primary">预览新规则</button>
+            <button type="submit" className="primary" disabled={busy}>{busy ? "正在预检规则…" : "预览新规则"}</button>
           </fieldset>
         </form>
 
-        {candidate && (
-          <ConfirmSurface tone={candidate.result.canApply ? "warn" : "danger"} title="新增规则只读预览">
-            <p className="mono">{candidate.scope === "app"
-              ? `新应用规则 ${candidate.result.index} · ${candidate.result.app} · ${candidate.result.match} → ${candidate.result.outbound}`
-              : `新规则 ${candidate.result.index} · ${candidate.result.match} → ${candidate.result.outbound}`}</p>
-            {candidate.result.issues.length > 0 && (
-              <ul>{candidate.result.issues.map((issue, index) => <li key={index}>{issue.message}</li>)}</ul>
-            )}
-            <div className="actions">
-              <button type="button" disabled={busy} onClick={() => setCandidate(undefined)}>取消</button>
-              <button type="button" className="primary" disabled={busy || !candidate.result.canApply} onClick={() => void apply()}>确认应用</button>
-            </div>
-          </ConfirmSurface>
-        )}
+        {candidate && (() => {
+          const previewMatchMeta = describeMatchKind(candidate.result.match);
+          const previewOutboundMeta = describeOutbound(candidate.result.outbound);
+          const hasOverbroad = candidate.result.issues.some((i) => i.kind === "overbroad");
+          const displayMatch = candidate.result.match.startsWith("exact:")
+            ? candidate.result.match.slice("exact:".length)
+            : candidate.result.match;
+          return (
+            <ConfirmSurface tone={candidate.result.canApply && !hasOverbroad ? "warn" : "danger"} title="新增规则只读预览">
+              <div className="rule-row-badges">
+                <Badge tone={previewMatchMeta.tone}>{previewMatchMeta.label}</Badge>
+                <Badge tone={previewOutboundMeta.tone}>{previewOutboundMeta.label}</Badge>
+                {hasOverbroad && <Badge tone="danger">高风险 · 超广前缀</Badge>}
+              </div>
+              <p className="mono">{candidate.scope === "app"
+                ? `新应用规则 #${candidate.result.index} · ${candidate.result.app} · ${displayMatch} → ${candidate.result.outbound}`
+                : `新规则 #${candidate.result.index} · ${displayMatch} → ${candidate.result.outbound}`}</p>
+              {candidate.result.issues.length > 0 && (
+                <ul>{candidate.result.issues.map((issue, index) => <li key={index}>{issue.message}</li>)}</ul>
+              )}
+              {hasOverbroad && (
+                <label className="field">
+                  <input
+                    type="checkbox"
+                    checked={overbroadConfirmed}
+                    onChange={(e) => setOverbroadConfirmed(e.target.checked)}
+                  />
+                  我已确认该超广前缀规则的影响范围，仍要应用
+                </label>
+              )}
+              <div className="actions">
+                <button type="button" disabled={busy} onClick={() => setCandidate(undefined)}>取消</button>
+                <button
+                  type="button"
+                  className="primary"
+                  disabled={busy || !candidate.result.canApply || (hasOverbroad && !overbroadConfirmed)}
+                  onClick={() => void apply()}
+                >
+                  {busy ? "正在应用…" : "确认应用"}
+                </button>
+              </div>
+            </ConfirmSurface>
+          );
+        })()}
 
         {status && <p className="service-address" role="status">{status}</p>}
         {warnings.length > 0 && <ul aria-label="应用规则提示">{warnings.map((warning) => <li key={warning}>{warning}</li>)}</ul>}
