@@ -1745,6 +1745,9 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::RouteAppendIfUnchanged { rule, expected } => {
                 self.route_append_if_unchanged(rule, expected).map(|(total, audit)| CtlResponse::RouteImported { total, audit })
             }
+            CtlRequest::RouteRemoveIfUnchanged { index, expected } => {
+                self.route_remove_if_unchanged(index, expected).map(|(total, audit)| CtlResponse::RouteImported { total, audit })
+            }
             CtlRequest::RouteRollback => self.route_rollback().map(|()| CtlResponse::Ok),
             CtlRequest::RouteAudit => Ok(CtlResponse::RouteAudit(route::audit_rules(&self.routes.borrow().rules))),
             CtlRequest::DnsRuleAdd { rule } => self.dns_rule_add(rule).map(|()| CtlResponse::Ok),
@@ -1836,6 +1839,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 | CtlRequest::RouteAdd { .. }
                 | CtlRequest::RouteRm { .. }
                 | CtlRequest::RouteAppendIfUnchanged { .. }
+                | CtlRequest::RouteRemoveIfUnchanged { .. }
                 | CtlRequest::RouteDefaultSet { .. }
                 | CtlRequest::ExitSet { .. }
                 | CtlRequest::ExitTag { .. }
@@ -3308,6 +3312,21 @@ impl<T: Transport, S: System> Node<T, S> {
             return Err(err(ErrorCode::InvalidInput, "新规则与现有规则冲突，请重新预览"));
         }
         self.route_import(vec![rule], false)
+    }
+
+    fn route_remove_if_unchanged(
+        &self,
+        index: u32,
+        mut expected: Vec<Rule>,
+    ) -> Result<(u32, route::RuleAudit), WireError> {
+        if self.routes.borrow().rules != expected {
+            return Err(err(ErrorCode::InvalidState, "规则已变更，请重新预览"));
+        }
+        if index == 0 || index as usize > expected.len() {
+            return Err(err(ErrorCode::NotFound, format!("没有第 {index} 条规则")));
+        }
+        expected.remove(index as usize - 1);
+        self.route_import(expected, true)
     }
 
     fn route_rollback(&self) -> Result<(), WireError> {

@@ -41,6 +41,8 @@ pub enum Request {
     Routes {},
     RulePreview { rule: RuleDraft },
     RuleApply { rule: RuleDraft, preview: String },
+    RuleRemovePreview { index: u32 },
+    RuleRemove { index: u32, preview: String },
     RuleRollback {},
     EnrollmentInvite { ttl_secs: Option<u64>, discovery_url: Option<String> },
     EnrollmentRequest {
@@ -237,6 +239,14 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
                 return Err(Error::new("preview_stale", "规则预览已失效或不可应用，请重新预览"));
             }
             CtlRequest::RouteAppendIfUnchanged { rule, expected }
+        }
+        Request::RuleRemovePreview { index } => return rule_remove_preview(ctl, index).await.map(|(_, value)| value),
+        Request::RuleRemove { index, preview } => {
+            let (expected, current) = rule_remove_preview(ctl, index).await?;
+            if current["preview"] != preview {
+                return Err(Error::new("preview_stale", "删除预览已失效，请重新预览"));
+            }
+            CtlRequest::RouteRemoveIfUnchanged { index, expected }
         }
         Request::RuleRollback {} => CtlRequest::RouteRollback,
         Request::EnrollmentInvite { ttl_secs, discovery_url } => {
@@ -576,6 +586,34 @@ async fn rule_preview<C: Ctl>(ctl: &C, draft: RuleDraft) -> Result<(Rule, Vec<Ru
     Ok((rule, rules, value))
 }
 
+async fn rule_remove_preview<C: Ctl>(ctl: &C, index: u32) -> Result<(Vec<Rule>, Value), Error> {
+    let CtlResponse::Routes(rules) = call_local(ctl, CtlRequest::RouteList).await? else {
+        return Err(Error::new("unsupported_response", "本机常驻程序没有返回规则"));
+    };
+    let Some(target) = index.checked_sub(1).and_then(|idx| rules.get(idx as usize)) else {
+        return Err(Error::new("not_found", format!("没有第 {index} 条规则")));
+    };
+    let before_issues = audit_rules(&rules).issues.len();
+    let mut remaining = rules.clone();
+    remaining.remove(index as usize - 1);
+    let remaining_issues = audit_rules(&remaining).issues;
+    let resolved_issue_count = before_issues.saturating_sub(remaining_issues.len());
+    let mut hasher = DefaultHasher::new();
+    b"rule-remove-preview-v1".hash(&mut hasher);
+    index.hash(&mut hasher);
+    serde_json::to_vec(&rules).map_err(|_| Error::new("internal", "无法生成删除预览"))?.hash(&mut hasher);
+    let value = json!({
+        "preview": format!("{:016x}", hasher.finish()),
+        "index": index,
+        "match": target.matcher.to_string(),
+        "outbound": target.outbound.to_string(),
+        "remainingCount": remaining.len(),
+        "remainingIssues": remaining_issues,
+        "resolvedIssueCount": resolved_issue_count,
+    });
+    Ok((rules, value))
+}
+
 async fn read<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<Value, Error> {
     let response = call_local(ctl, request).await?;
     let read_at = SystemTime::now()
@@ -785,6 +823,9 @@ mod tests {
         assert!(serde_json::from_str::<Request>(r#"{"operation":"enrollment_reject","request_id":"00112233445566778899aabbccddeeff","reason":"unknown"}"#).is_ok());
         assert!(serde_json::from_str::<Request>(r#"{"operation":"enrollment_revoke","device":"phone","reason":"lost"}"#).is_ok());
         assert!(serde_json::from_str::<Request>(r#"{"operation":"discovery_migrate","url":"https://disc.example.com","pinned_ca_sha256":null}"#).is_ok());
+        assert!(serde_json::from_str::<Request>(r#"{"operation":"rule_remove_preview","index":1}"#).is_ok());
+        assert!(serde_json::from_str::<Request>(r#"{"operation":"rule_remove","index":1,"preview":"0011223344556677"}"#).is_ok());
+        assert!(serde_json::from_str::<Request>(r#"{"operation":"rule_remove","index":1,"preview":"0011223344556677","extra":true}"#).is_err());
         assert!(serde_json::from_str::<Request>(r#"{"operation":"enrollment_list","extra":true}"#).is_err());
         assert!(serde_json::from_str::<Request>(r#"{"operation":"exec","command":"id"}"#).is_err());
         assert!(serde_json::from_str::<Request>(r#"{"operation":"devices","agent":"key"}"#).is_err());
