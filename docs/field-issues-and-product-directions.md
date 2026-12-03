@@ -89,6 +89,25 @@
 - **现象**：relay add 显示"已下发 5 台"，但哪台真正收到未知（F4 死循环即因此难排查）。
 - **改进**：管理端聚合各设备的 config revision 到位表；滞后设备标黄。
 
+### F19. FakeIp 模式拒绝裸 IP 直连，写死 IP 的 App 全断
+- **现象**：Muse 等直连固定 IP（等距端口段，如 x3861×6）的 App 在 clash 全局模式、订阅正常的情况下仍连不上；flows 显示 `unavailable_tun_target`（在进 clash 之前被 tun 层拒绝）。
+- **根因**：`tun_target`（nexus-runtime/src/lib.rs）只在 `Application`/`FullCapture` 路由下接受 `Host::Ip`，`FakeIp` 路由（无 app_routes 时 Android 默认）一律拒绝裸 IP。
+- **修法**：FakeIp 模式放宽 `Host::Ip` 条件，裸 IP 流量交给默认出口（clash/直连），与 0.5.0 行为对齐。**改动一行，建议 P0。**
+
+### F20. app_routes 无兜底动作，"列一个 App = 杀掉其余全部"
+- **现象**：推送仅含 Edge（com.microsoft.emmx）的 app_routes 后，其余 App 流量（含 Google 推送 5228、MIUI 后台）被 `android_application_policy` 兜底 Reject，实测 21 条 blocked。
+- **根因**：`managed_route_decision` 对 app_id 缺失/未列出的流量走 `Default(Reject)`（nexus-runtime/src/managed_policy.rs:1095+）；selector 无通配符。
+- **修法**：①selector 支持 `"*"` 兜底；②PolicyConfig 加 `default_app_action`（如 Direct）；③文档明示"app_routes 非空 = 白名单模式"。**P0。**
+
+### F21. flows 不记录 application_id，管理端无法验证分流
+- **现象**：flow trace 的 `application_id` 恒为 null，推了 Edge 策略后管理端无法确认"Edge 是否真走了 Exit"。
+- **修法**：flow trace 带 App 包名（隐私：管理端可见即可，成员/分享前端不可见）。**P1。**
+
+### F22. 订阅无 rules 时 clash 引擎以 rule 模式运行，全部流量被丢
+- **现象**：手机 clash 引擎 running、订阅 52 节点正常、App 里选了节点，但所有连接失败——GLOBAL 选择器只作用于全局模式，而 runtime.yaml 是 `mode: rule` 且 rules 段为空 → 无任何流量匹配出去。
+- **根因**：R142 导入订阅时未检查 rules 是否为空（nexus-net-core/src/import.rs 清洗后 rules 丢失/订阅本身无规则），仍以 rule 模式启动。
+- **修法**：①导入时 rules 为空 → 自动 `mode: global`（或注入 `MATCH,GLOBAL` 兜底规则）；②App 代理页显示当前模式与规则数；③引擎状态（运行/模式/选中节点/最近错误）进 `manage state --view proxy`，管理端可远程诊断。**P0。** 实测救急：经控制器 `PATCH /configs {"mode":"global"}` 热切换成功（管理端经 `nexus exec` + 手机沙箱内 nc 完成——诊断链路过于黑客，见 F21/F17）。
+
 ## 优先级建议（P0→P2）
 
 | 级别 | 条目 |
