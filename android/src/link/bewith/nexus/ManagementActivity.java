@@ -72,7 +72,8 @@ public final class ManagementActivity extends Activity {
     }
 
     private static String pageFor(Intent intent) {
-        return intent != null && "confirm".equals(intent.getStringExtra(EXTRA_SECTION)) ? PAGE + "#confirm" : PAGE;
+        return intent != null && "confirm".equals(intent.getStringExtra(EXTRA_SECTION))
+            ? PAGE + "#confirm" : PAGE + "#devices";
     }
 
     @Override

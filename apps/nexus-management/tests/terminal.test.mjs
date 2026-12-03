@@ -116,7 +116,7 @@ test("terminal tab lists sessions, attaches, types, sends extra keys, detaches a
     const pageErrors = [];
     page.on("pageerror", (error) => pageErrors.push(error.message));
     await page.addInitScript(bridge, fixture);
-    await page.goto(`http://127.0.0.1:${server.address().port}`);
+    await page.goto(`http://127.0.0.1:${server.address().port}/#devices`);
     await page.getByRole("button", { name: "终端" }).click();
 
     // 默认选中第一台在线的远端设备，列出它的会话。

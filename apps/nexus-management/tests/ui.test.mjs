@@ -112,6 +112,7 @@ test("browses a device, reads only its observed flow, and probes on explicit req
       });
     }, fixture);
     await page.goto(`http://127.0.0.1:${server.address().port}`);
+    await page.getByRole("button", { name: "设备与服务" }).click();
     const health = page.getByRole("region", { name: "服务诊断" });
     await health.waitFor();
     assert.match(await health.innerText(), /节点往返时间\s+25 毫秒/);
@@ -408,6 +409,7 @@ test("manages enrollment invite, request, five-state queue, approve/reject/revok
     }, fixture);
 
     await page.goto(`http://127.0.0.1:${server.address().port}`);
+    await page.getByRole("button", { name: "设备与服务" }).click();
     await page.getByRole("button", { name: "入网审批" }).click();
 
     // Queue shows device name, platform, fingerprint, provider, SAS
@@ -566,6 +568,7 @@ test("toggles light/dark theme with persistence and completes D3 safe rule delet
     });
 
     await page.goto(`http://127.0.0.1:${server.address().port}`);
+    await page.getByRole("button", { name: "设备与服务" }).click();
 
     // Theme switching & persistence across reload
     const themeGroup = page.getByRole("group", { name: "界面主题" });

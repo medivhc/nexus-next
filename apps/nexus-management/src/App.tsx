@@ -9,31 +9,41 @@ import { LocalConfirmation, ManagedNode } from "./ManagedNode";
 import { ProxyEnginePanel } from "./ProxyEnginePanel";
 import { ConnectivityPanel } from "./ConnectivityPanel";
 import { TerminalPanel } from "./TerminalPanel";
+import { Overview } from "./Overview";
 import { Response, useRequest } from "./shared/request";
 import type { Load } from "./shared/request";
 import { BrandMark, NavIcon, ThemeToggle } from "./shared/ui";
 import { useTheme } from "./theme";
 
-type Tab = "devices" | "terminal" | "managed" | "enrollment" | "connectivity" | "proxy" | "flows" | "rules";
-const tabs: { id: Tab; title: string }[] = [
-  { id: "devices", title: "设备与服务" },
-  { id: "terminal", title: "终端" },
-  { id: "managed", title: "跨节点管理" },
-  { id: "enrollment", title: "入网审批" },
-  { id: "connectivity", title: "连通韧性" },
-  { id: "proxy", title: "代理订阅" },
-  { id: "flows", title: "实际连接" },
-  { id: "rules", title: "规则诊断" },
+type Tab = "overview" | "devices" | "terminal" | "managed" | "enrollment" | "connectivity" | "proxy" | "flows" | "rules";
+type Section = { title: string; pages: { id: Tab; title: string }[] };
+// R163：七大分区（docs/design/DESIGN.md §5.1），页面按钮名称沿用旧标签页。
+const sections: Section[] = [
+  { title: "总览与拓扑", pages: [{ id: "overview", title: "总览与拓扑" }] },
+  { title: "设备与服务", pages: [{ id: "devices", title: "设备与服务" }, { id: "terminal", title: "终端" }] },
+  { title: "路由与分流", pages: [{ id: "rules", title: "规则诊断" }, { id: "proxy", title: "代理订阅" }] },
+  { title: "连接与诊断", pages: [{ id: "flows", title: "实际连接" }] },
+  { title: "跨节点管理", pages: [{ id: "managed", title: "跨节点管理" }] },
+  { title: "安全与凭据", pages: [{ id: "enrollment", title: "入网审批" }] },
+  { title: "网络设置", pages: [{ id: "connectivity", title: "连通韧性" }] },
 ];
 
 function formatBytes(bytes: number) {
   return `${new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 1 }).format(bytes / 1024)} KiB`;
 }
 
+function initialTab(): Tab {
+  switch (location.hash) {
+    case "#confirm": return "managed";
+    case "#devices": return "devices";
+    default: return "overview";
+  }
+}
+
 export function App() {
   // R153：Android“需要你确认”通知打开的是 #confirm，直接到本机确认区。
   const [confirmFocus, setConfirmFocus] = useState(() => location.hash === "#confirm");
-  const [tab, setTab] = useState<Tab>(() => (location.hash === "#confirm" ? "managed" : "devices"));
+  const [tab, setTab] = useState<Tab>(initialTab);
   useEffect(() => {
     const onHash = () => {
       if (location.hash === "#confirm") {
@@ -46,7 +56,8 @@ export function App() {
   }, []);
   const [refresh, setRefresh] = useState(0);
   const { preference, setPreference } = useTheme();
-  const title = tabs.find((item) => item.id === tab)!.title;
+  const section = sections.find((item) => item.pages.some((page) => page.id === tab))!;
+  const title = section.pages.find((page) => page.id === tab)!.title;
   return (
     <div className="workspace">
       <aside className="sidebar">
@@ -55,17 +66,25 @@ export function App() {
           <p className="brand">Nexus<span>本机管理</span></p>
         </div>
         <nav aria-label="管理导航">
-          {tabs.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              aria-current={tab === item.id ? "page" : undefined}
-              onClick={() => { setConfirmFocus(false); setTab(item.id); }}
-            >
-              <NavIcon id={item.id} />
-              <span>{item.title}</span>
-            </button>
-          ))}
+          {sections.map((group) => {
+            const single = group.pages.length === 1 && group.pages[0].title === group.title;
+            return (
+              <div key={group.title} role="group" aria-label={group.title} className={single ? "nav-group" : "nav-group nav-group-nested"}>
+                {!single && <p className="nav-caption" aria-hidden="true">{group.title}</p>}
+                {group.pages.map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    aria-current={tab === item.id ? "page" : undefined}
+                    onClick={() => { setConfirmFocus(false); setTab(item.id); }}
+                  >
+                    <NavIcon id={item.id} />
+                    <span>{item.title}</span>
+                  </button>
+                ))}
+              </div>
+            );
+          })}
         </nav>
         <div className="sidebar-footer">
           <ThemeToggle preference={preference} onChange={setPreference} />
@@ -73,9 +92,13 @@ export function App() {
       </aside>
       <main>
         <header className="page-heading">
-          <h1>{title}</h1>
+          <div>
+            {section.title !== title && <p className="page-eyebrow">{section.title}</p>}
+            <h1>{title}</h1>
+          </div>
           {tab !== "rules" && tab !== "managed" && <button type="button" onClick={() => setRefresh((n) => n + 1)}>刷新</button>}
         </header>
+        {tab === "overview" && <Overview refresh={refresh} onNavigate={setTab} />}
         {tab === "devices" && <Devices refresh={refresh} />}
         {tab === "terminal" && <TerminalPanel refresh={refresh} />}
         {tab === "managed" && confirmFocus && <>
