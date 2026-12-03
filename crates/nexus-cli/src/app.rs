@@ -30,6 +30,12 @@ pub struct Device {
     pub online: bool,
     pub is_self: bool,
     pub admin: bool,
+    /// 连接路径（`direct` / `relay`），离线或本机时省略（B-01 / D-02）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// 节点往返延迟（毫秒），未知时省略（B-01 / D-02）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u64>,
 }
 
 /// 一个加入码，以及画它需要的一切。界面下次刷新时原样交回（[`refresh`] 的 `held`）。
@@ -122,6 +128,15 @@ fn joined(entries: &[nexus_wire::ListEntry]) -> Option<Screen> {
             online: e.is_self || e.report.online,
             is_self: e.is_self,
             admin: e.report.role == Some(nexus_core_proto::roster::DeviceRole::Admin),
+            path: if e.is_self || !e.report.online {
+                None
+            } else {
+                e.report.path.map(|k| match k {
+                    nexus_core_proto::PathKind::Direct => "direct".to_string(),
+                    nexus_core_proto::PathKind::Relay => "relay".to_string(),
+                })
+            },
+            rtt_ms: if e.is_self || !e.report.online { None } else { e.report.rtt_ms },
         })
         .collect();
     Some(Screen::Joined { name: me.report.name.clone(), devices })
@@ -218,5 +233,59 @@ mod tests {
         let v = serde_json::to_value(Screen::Joined { name: "phone".into(), devices: vec![] }).unwrap();
         assert_eq!(v["state"], "joined");
         assert_eq!(serde_json::to_value(Screen::Starting { message: "x".into() }).unwrap()["state"], "starting");
+    }
+
+    #[test]
+    fn joined_includes_path_and_rtt_for_online_peers_only() {
+        use nexus_core_proto::roster::DeviceRole;
+        use nexus_core_proto::{NodeId, PathKind};
+        use nexus_wire::{ListEntry, StatusReport};
+
+        let entries = vec![
+            ListEntry {
+                report: StatusReport {
+                    name: "phone".into(),
+                    node_id: NodeId([1; 32]),
+                    info: None,
+                    online: true,
+                    rtt_ms: Some(0),
+                    path: Some(PathKind::Direct),
+                    role: Some(DeviceRole::Member),
+                },
+                is_self: true,
+            },
+            ListEntry {
+                report: StatusReport {
+                    name: "home".into(),
+                    node_id: NodeId([2; 32]),
+                    info: None,
+                    online: true,
+                    rtt_ms: Some(15),
+                    path: Some(PathKind::Direct),
+                    role: Some(DeviceRole::Admin),
+                },
+                is_self: false,
+            },
+            ListEntry {
+                report: StatusReport {
+                    name: "vps".into(),
+                    node_id: NodeId([3; 32]),
+                    info: None,
+                    online: false,
+                    rtt_ms: Some(99),
+                    path: Some(PathKind::Relay),
+                    role: Some(DeviceRole::Member),
+                },
+                is_self: false,
+            },
+        ];
+        let Some(Screen::Joined { name, devices }) = joined(&entries) else {
+            panic!("expected Screen::Joined");
+        };
+        assert_eq!(name, "phone");
+        assert_eq!(devices.len(), 3);
+        assert_eq!((devices[0].path.as_deref(), devices[0].rtt_ms), (None, None));
+        assert_eq!((devices[1].path.as_deref(), devices[1].rtt_ms), (Some("direct"), Some(15)));
+        assert_eq!((devices[2].path.as_deref(), devices[2].rtt_ms), (None, None));
     }
 }
