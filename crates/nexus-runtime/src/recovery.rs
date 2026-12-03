@@ -136,7 +136,7 @@ mod tests {
         let mut other = s;
         other[0] ^= 1;
         assert!(!contains_recovery_code(nexus_wire::hex_encode(&other).as_bytes(), &s));
-        assert!(!contains_recovery_code(code[..63].as_bytes(), &s), "少一位不算");
+        assert!(!contains_recovery_code(&code.as_bytes()[..63], &s), "少一位不算");
         assert!(!contains_recovery_code(b"sk-secret-999", &s));
         assert!(!contains_recovery_code(b"", &s));
     }
