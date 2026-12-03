@@ -56,7 +56,11 @@ impl Target {
             let (host, port) = s.rsplit_once(':')?;
             (host_of(host)?, port)
         };
-        Some(Target { host, port: port.parse().ok()? })
+        let port: u16 = port.parse().ok()?;
+        if port == 0 {
+            return None;
+        }
+        Some(Target { host, port })
     }
 }
 
@@ -64,9 +68,29 @@ fn host_of(s: &str) -> Option<Host> {
     if s.is_empty() {
         return None;
     }
-    Some(match s.parse::<IpAddr>() {
-        Ok(ip) => Host::Ip(ip),
-        Err(_) => Host::Name(s.to_string()),
+    if let Ok(ip) = s.parse::<IpAddr>() {
+        return Some(Host::Ip(ip));
+    }
+    if !is_valid_host_name(s) {
+        return None;
+    }
+    Some(Host::Name(s.to_string()))
+}
+
+/// 校验主机名：符合 DNS 标签规则（允许单个尾点、每段 1..=63 字节、仅 `[A-Za-z0-9-_]` 且不以 `-` 起止、总长 ≤253）（B-2）。
+fn is_valid_host_name(s: &str) -> bool {
+    let trimmed = s.strip_suffix('.').unwrap_or(s);
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return false;
+    }
+    trimmed.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     })
 }
 
@@ -487,7 +511,17 @@ pub mod route {
                 };
             }
         }
-        match rules.iter().position(|r| r.matcher.matches(target)) {
+        let is_loopback = matches!(&target.host, Host::Ip(ip) if ip.is_loopback());
+        match rules.iter().position(|r| {
+            // B-3：防止过宽的 /0 REJECT 规则误杀本机回环（127.0.0.1 / ::1）导致管理端失联。
+            if is_loopback
+                && r.outbound == Outbound::Reject
+                && matches!(r.matcher, Matcher::Cidr { prefix: 0, .. })
+            {
+                return false;
+            }
+            r.matcher.matches(target)
+        }) {
             Some(index) => Decision::Rule { index, outbound: rules[index].outbound.clone() },
             None => Decision::Default(default.clone()),
         }
@@ -527,6 +561,8 @@ pub mod route {
         AppMaskedByGlobal,
         /// 应用交叉规则的一部分目标先被全局拒绝/出口策略规则处理。
         AppPartiallyMasked,
+        /// 规则前缀过宽（如 `/0`、`<= /8` IPv4、`<= /16` IPv6）或覆盖本机回环的 REJECT 规则（B-3，追加在末尾以兼容 postcard）。
+        Overbroad,
     }
 
     /// 单条审计问题（规则编号为 1-based，与 `nexus route ls` 一致）。
@@ -573,6 +609,36 @@ pub mod route {
                     });
                 }
                 _ => {}
+            }
+            // B-3：检查超广 CIDR 前缀及覆盖回环地址的 REJECT 规则。
+            if let Matcher::Cidr { net, prefix } = &rule.matcher {
+                let covers_loopback = rule.outbound == Outbound::Reject
+                    && match net {
+                        IpAddr::V4(_) => mask(IpAddr::V4(core::net::Ipv4Addr::LOCALHOST), *prefix) == *net,
+                        IpAddr::V6(_) => mask(IpAddr::V6(core::net::Ipv6Addr::LOCALHOST), *prefix) == *net,
+                    };
+                let is_too_broad = (net.is_ipv4() && *prefix <= 8) || (net.is_ipv6() && *prefix <= 16);
+                if covers_loopback {
+                    issues.push(AuditIssue {
+                        rule_index: idx,
+                        kind: AuditKind::Overbroad,
+                        shadowed_by: None,
+                        message: format!(
+                            "第 {idx} 条规则（{}）为 REJECT 且覆盖本机回环地址，可能导致管理端或本机通信异常",
+                            rule.matcher
+                        ),
+                    });
+                } else if is_too_broad {
+                    issues.push(AuditIssue {
+                        rule_index: idx,
+                        kind: AuditKind::Overbroad,
+                        shadowed_by: None,
+                        message: format!(
+                            "第 {idx} 条规则（{}）前缀过宽，将影响大范围公网/私网流量，请二次确认",
+                            rule.matcher
+                        ),
+                    });
+                }
             }
             for (j, prev) in rules[..i].iter().enumerate() {
                 let prev_idx = j + 1;

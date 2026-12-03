@@ -103,7 +103,7 @@ fn build(kind: Kind, shape: &[(&str, &str)], act: &Action) -> (NodeId, Principal
         grants: grants(shape),
     };
     match kind {
-        AgentNotYetValid => cert.not_before = Timestamp(NOW.0 + 1),
+        AgentNotYetValid => cert.not_before = Timestamp(NOW.0 + nexus_core_proto::authz::CERT_NOT_BEFORE_SKEW_MS + 1),
         AgentExpiredExactly => cert.not_after = NOW,
         AgentStartsNow => cert.not_before = NOW,
         _ => {}

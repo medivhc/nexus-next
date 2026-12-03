@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 /// agent 请求的签署时间与当前时间允许相差的最大毫秒数。
 pub const MAX_CLOCK_SKEW_MS: u64 = 5 * 60 * 1000;
 
+/// agent 凭据生效时间（not_before）的时钟容差（30 秒，B-6）。
+pub const CERT_NOT_BEFORE_SKEW_MS: u64 = 30 * 1000;
+
 /// 一次网页登录最长的有效期：12 小时。
 pub const MAX_WEB_SESSION_MS: u64 = 12 * 3600 * 1000;
 
@@ -104,7 +107,7 @@ impl SignedAgentCert {
         if !roster.root.verify(Purpose::AgentCert, &canonical(c), &self.signature) {
             return Err(CertBadSignature);
         }
-        if now < c.not_before {
+        if now.0.saturating_add(CERT_NOT_BEFORE_SKEW_MS) < c.not_before.0 {
             return Err(CertNotYetValid);
         }
         if now >= c.not_after {

@@ -72,12 +72,21 @@ pub(crate) fn looks_metered(name: &str) -> bool {
     if PREFIXES.iter().any(|p| name.starts_with(p)) {
         return true;
     }
-    let sys = format!("/sys/class/net/{name}");
-    if std::fs::read_to_string(format!("{sys}/uevent")).is_ok_and(|u| u.lines().any(|l| l.trim() == "DEVTYPE=wwan")) {
-        return true;
+    // I-5：Android 上 SELinux 拒绝读取 sysfs_net，且系统网络计费状态已由 ConnectivityManager 通过 set_system_networks 提供，
+    // 跳过 /sys/class/net 读取以消除每 5 秒一次的 avc: denied 日志刷屏。
+    #[cfg(target_os = "android")]
+    {
+        false
     }
-    // ARPHRD_RAWIP（519）：蜂窝调制解调器的原始 IP 接口。
-    std::fs::read_to_string(format!("{sys}/type")).is_ok_and(|t| t.trim() == "519")
+    #[cfg(not(target_os = "android"))]
+    {
+        let sys = format!("/sys/class/net/{name}");
+        if std::fs::read_to_string(format!("{sys}/uevent")).is_ok_and(|u| u.lines().any(|l| l.trim() == "DEVTYPE=wwan")) {
+            return true;
+        }
+        // ARPHRD_RAWIP（519）：蜂窝调制解调器的原始 IP 接口。
+        std::fs::read_to_string(format!("{sys}/type")).is_ok_and(|t| t.trim() == "519")
+    }
 }
 
 #[cfg(test)]
