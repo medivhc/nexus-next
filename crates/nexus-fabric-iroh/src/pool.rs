@@ -447,6 +447,9 @@ pub async fn probe_rendezvous(url: &str, ep: &Endpoint, seed: [u8; 32]) -> Endpo
 pub(crate) struct RelayHealth {
     /// 全部配置的候选（启动时的、锚点、连接配置下发的）。
     pub(crate) configured: Vec<RelayUrl>,
+    pub(crate) hot_standby: bool,
+    // A connection can use its peer's home, not our local home relay.
+    pub(crate) connections: HashMap<usize, iroh::endpoint::WeakConnectionHandle>,
     pub(crate) failing_since: HashMap<RelayUrl, Instant>,
     /// 被移出的候选 → (下次探测时间, 退避)。
     pub(crate) quarantined: HashMap<RelayUrl, (Instant, Duration)>,
@@ -482,23 +485,50 @@ async fn tcp_alive(url: &RelayUrl) -> bool {
 pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>) {
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     let mut ping_due = Instant::now();
+    let mut applied_assist: Option<(Option<RelayUrl>, Option<RelayUrl>, Vec<RelayUrl>)> = None;
     loop {
         tokio::select! {
             _ = ep.closed() => return,
             _ = tick.tick() => {}
         }
         let statuses = ep.home_relay_status().get();
-        // 连着的 home relay 也做应用层健康检查：黑洞时 TCP 连接不断，iroh 发现不了。
+        // Home is where peers are told to find us, not necessarily where a
+        // live connection sends. Track the actual selected relay on each active
+        // connection, even if we never observed it as our own home.
+        let mut monitored: HashSet<RelayUrl> = statuses.iter().map(|s| s.url().clone()).collect();
+        {
+            let mut h = health.lock().unwrap_or_else(|e| e.into_inner());
+            h.connections.retain(|_, weak| {
+                let Some(conn) = weak.upgrade() else { return false };
+                if conn.close_reason().is_some() {
+                    return false;
+                }
+                for path in conn.paths().iter().filter(|p| p.is_selected()) {
+                    if let iroh::TransportAddr::Relay(url) = path.remote_addr() {
+                        monitored.insert(url.clone());
+                    }
+                }
+                true
+            });
+            monitored.retain(|url| h.configured.contains(url) && !h.quarantined.contains_key(url));
+        }
+        if let Some((Some(pinned), Some(_), _)) = applied_assist.as_ref() {
+            monitored.insert(pinned.clone());
+        }
         if ping_due.elapsed() >= RELAY_PING_EVERY {
             ping_due = Instant::now();
-            for s in statuses.iter().filter(|s| s.is_connected()) {
-                let url = s.url().clone();
-                let ok = crate::discovery::relay_ping(url.as_str(), ep.tls_config(), RELAY_PING_TIMEOUT).await.is_ok();
-                let mut h = health.lock().unwrap_or_else(|e| e.into_inner());
+            let tls = ep.tls_config();
+            let results = futures_util::future::join_all(monitored.iter().filter(|url|
+                !statuses.iter().any(|s| s.url() == *url && !s.is_connected())
+            ).map(|url| async move {
+                (url, crate::discovery::relay_ping(url.as_str(), tls, RELAY_PING_TIMEOUT).await.is_ok())
+            })).await;
+            let mut h = health.lock().unwrap_or_else(|e| e.into_inner());
+            for (url, ok) in results {
                 if ok {
-                    h.ping_failures.remove(&url);
+                    h.ping_failures.remove(url);
                 } else {
-                    *h.ping_failures.entry(url).or_insert(0) += 1;
+                    *h.ping_failures.entry(url.clone()).or_insert(0) += 1;
                 }
             }
         }
@@ -506,10 +536,13 @@ pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>
         let mut to_remove = Vec::new();
         {
             let mut h = health.lock().unwrap_or_else(|e| e.into_inner());
-            for s in statuses.iter() {
-                let url = s.url().clone();
+            for url in monitored {
+                if h.quarantined.contains_key(&url) {
+                    continue;
+                }
+                let status = statuses.iter().find(|s| s.url() == &url);
                 let ping_dead = h.ping_failures.get(&url).copied().unwrap_or(0) >= RELAY_PING_FAILURES;
-                if !ping_dead && (s.is_connected() || s.last_error().is_none()) {
+                if !ping_dead && status.is_none_or(|s| s.is_connected() || s.last_error().is_none()) {
                     h.failing_since.remove(&url);
                     continue;
                 }
@@ -517,9 +550,9 @@ pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>
                 let alternatives = h.configured.iter().filter(|u| **u != url && !h.quarantined.contains_key(*u)).count();
                 if now.duration_since(since) >= RELAY_FAIL_GRACE && alternatives > 0 && h.configured.contains(&url) {
                     let detail = if ping_dead {
-                        Some("连接还在但健康检查连续失败（网络黑洞）".to_string())
+                        Some("中继应用层探测连续失败（可能是网络黑洞）".to_string())
                     } else {
-                        s.last_error().map(|e| format!("{e:#}"))
+                        status.and_then(|s| s.last_error()).map(|e| format!("{e:#}"))
                     };
                     h.failing_since.remove(&url);
                     h.ping_failures.remove(&url);
@@ -531,6 +564,33 @@ pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>
         }
         for url in to_remove {
             ep.remove_relay(&url).await;
+        }
+        let assist = {
+            let h = health.lock().unwrap_or_else(|e| e.into_inner());
+            let mut failed: Vec<_> = h.quarantined.keys().cloned().collect();
+            failed.sort();
+            let standby = if !failed.is_empty() {
+                // Both endpoints know the pool; after a failure probe the first
+                // allowed alternate on the same QUIC connection.
+                h.configured.iter().find(|u| !h.quarantined.contains_key(*u)).cloned()
+            } else if h.hot_standby {
+                h.configured.iter().find(|u| !statuses.iter().any(|s| s.url() == *u)).cloned()
+            } else {
+                None
+            };
+            // The already-registered home may be an alternate for a specific
+            // established connection: it need not match that connection's
+            // incumbent. Probe it in addition to the pinned alternate.
+            let hot_home = if h.hot_standby && failed.is_empty() && h.configured.len() > 1 {
+                statuses.iter().find(|s| s.is_connected() && h.configured.contains(s.url())).map(|s| s.url().clone())
+            } else {
+                None
+            };
+            (standby, hot_home, failed)
+        };
+        if applied_assist.as_ref() != Some(&assist) {
+            ep.nexus_relay_continuity(assist.0.clone(), assist.1.clone(), assist.2.clone()).await;
+            applied_assist = Some(assist);
         }
         let due: Vec<RelayUrl> = {
             let h = health.lock().unwrap_or_else(|e| e.into_inner());

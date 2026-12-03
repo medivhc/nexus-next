@@ -1006,6 +1006,12 @@ impl Endpoint {
         self.inner.insert_relay(relay, config).await
     }
 
+    /// NEXUS: register a standby relay and probe it on existing multipath connections.
+    /// Failed relay URLs are local knowledge, not a peer revocation.
+    pub async fn nexus_relay_continuity(&self, standby: Option<RelayUrl>, hot_home: Option<RelayUrl>, failed: Vec<RelayUrl>) {
+        self.inner.nexus_relay_continuity(standby, hot_home, failed).await;
+    }
+
     /// Removes the configuration from the [`RelayMap`] for the provided [`RelayUrl`].
     ///
     /// Returns any existing configuration if it exists. Will also return `None` if the endpoint is closed.

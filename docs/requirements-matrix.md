@@ -148,11 +148,11 @@
 
 | 编号 | 需求 | 状态 | Issue | PR | 验收与限制 |
 | --- | --- | --- | --- | --- | --- |
-| R126 | 根签名的连接配置 | 已实现 | - | [#72](https://github.com/medivhc/nexus-next/pull/72)（设计）、[#75](https://github.com/medivhc/nexus-next/pull/75)（实现） | `PASS(sim)`、`PASS(unit)`。[验收记录](feature-points/relay-mesh.md) |
-| R127 | 中继候选池与故障切换 | 已实现 | - | [#72](https://github.com/medivhc/nexus-next/pull/72)（设计）、[#75](https://github.com/medivhc/nexus-next/pull/75)（实现） | `PASS(real-iroh-loopback)`：退出约 3 秒、黑洞约 6 秒恢复。公网多地域中继 `NOT_RUN`。 |
+| R126 | 根签名的连接配置 | 已实现 | - | [#72](https://github.com/medivhc/nexus-next/pull/72)（设计）、[#75](https://github.com/medivhc/nexus-next/pull/75)（实现） | `PASS(sim)`、`PASS(unit)`；覆盖首选管理员离线、其他成员提供新修订。[验收记录](feature-points/relay-mesh.md) |
+| R127 | 中继候选池与故障切换 | 已实现 | - | [#72](https://github.com/medivhc/nexus-next/pull/72)（设计）、[#75](https://github.com/medivhc/nexus-next/pull/75)（实现） | `PASS(real-iroh-loopback)`：已有新流恢复基线，另见按需/热备的原流连续性测试。公网多地域中继 `NOT_RUN`。 |
 | R128 | 中继探测 | 已实现 | - | [#72](https://github.com/medivhc/nexus-next/pull/72)（设计）、[#75](https://github.com/medivhc/nexus-next/pull/75)（实现） | `PASS(real-iroh-loopback)`、`PASS(sim)`。 |
 | R129 | 成员中继只准入名册成员 | 已实现 | - | [#72](https://github.com/medivhc/nexus-next/pull/72)（设计）、[#75](https://github.com/medivhc/nexus-next/pull/75)（实现） | `PASS(real-iroh-loopback)`。跨主机 `NOT_RUN`。 |
-| R130 | 碰头服务候选池 | 已实现 | - | [#72](https://github.com/medivhc/nexus-next/pull/72)（设计）、[#75](https://github.com/medivhc/nexus-next/pull/75)（实现） | `PASS(sim)`。真实多服务 `NOT_RUN`。 |
+| R130 | 碰头服务候选池 | 已实现 | - | [#72](https://github.com/medivhc/nexus-next/pull/72)（设计）、[#75](https://github.com/medivhc/nexus-next/pull/75)（实现） | `PASS(sim)`（短码候选）；原生已入网设备另有备用 PKARR 重新发现的真实回环测试。公网多服务 `NOT_RUN`。 |
 | R131 | 局域网候选不外泄 | 已实现 | - | [#72](https://github.com/medivhc/nexus-next/pull/72)（设计）、[#75](https://github.com/medivhc/nexus-next/pull/75)（实现） | `PASS(unit)`、`PASS(sim)`。 |
 | R132 | Peer Transit | 已实现 | - | [#72](https://github.com/medivhc/nexus-next/pull/72)（设计）、[#75](https://github.com/medivhc/nexus-next/pull/75)（实现） | `PASS(real-iroh-loopback)` 端到端转发与上限；`PASS(sim)`、`PASS(real)` 授权与 agent 拒绝。真实 NAT 环境 `NOT_RUN`。 |
 | R133 | 可达性通告 | 已实现 | - | [#72](https://github.com/medivhc/nexus-next/pull/72)（设计）、[#75](https://github.com/medivhc/nexus-next/pull/75)（实现） | `PASS(sim)`、`PASS(real)`。 |

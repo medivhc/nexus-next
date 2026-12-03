@@ -3329,6 +3329,23 @@ impl Connection {
         })
     }
 
+    /// Apply a locally confirmed path failure after another validated path is available.
+    ///
+    /// Reschedule pending reliable data immediately rather than waiting for the
+    /// old path's exponential PTO backoff. The connection and its streams remain open.
+    pub fn nexus_fail_over_path(&mut self, path_id: PathId, now: Instant) {
+        if self.state.is_established()
+            && self.paths.contains_key(&path_id)
+            && !self.abandoned_paths.contains(&path_id)
+            && self.nexus_has_healthy_path_besides(path_id)
+        {
+            let path = self.path_data_mut(path_id);
+            path.pto_count = path.pto_count.max(1);
+            self.nexus_fail_over(path_id, now);
+            self.set_loss_detection_timer(now, path_id);
+        }
+    }
+
     /// NEXUS: 把 `path_id` 上所有在途的包算作丢失（数据回到待发队列，由别的路径发出）。
     fn nexus_fail_over(&mut self, path_id: PathId, now: Instant) {
         let in_flight_mtu_probe = self.path_data(path_id).mtud.in_flight_mtu_probe();
