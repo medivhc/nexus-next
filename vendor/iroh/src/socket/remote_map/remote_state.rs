@@ -274,7 +274,7 @@ impl RemoteStateActor {
         let check_connections = time::interval(if NEXUS_SINGLE_IP_PATH { UPGRADE_INTERVAL } else { NEXUS_CHECK_INTERVAL });
         n0_future::pin!(check_connections);
         let mut nexus_retry = time::interval(Duration::from_millis(500));
-        nexus_retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        nexus_retry.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
 
         loop {
             let scheduled_path_open = match self.state.scheduled_open_path {
