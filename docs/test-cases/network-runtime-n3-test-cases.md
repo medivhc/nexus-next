@@ -8,7 +8,7 @@
 | TC-N3-04 | FP-N3-03/04 | L1 纯逻辑 | `crates/nexus-net-core/tests/n3_policy_dns_diag.rs::dns_policy_allowlist_overrides_block_and_protects_internal` |
 | TC-N3-05 | FP-N3-05 | L1 纯逻辑 | `crates/nexus-net-core/tests/n3_policy_dns_diag.rs::service_health_does_not_misclassify_403_as_ip_ban` |
 | TC-N3-06 | FP-N3-06 | L1 纯逻辑 | `crates/nexus-net-core/tests/n3_policy_dns_diag.rs::flow_ring_evicts_oldest_and_preserves_order` |
-| TC-N3-07 | FP-N3-03/04 | L2 运行时仿真 | `crates/nexus-testkit/tests/n3_dns_runtime.rs::tun_dns_applies_override_block_nodata_and_allowlist` |
-| TC-N3-08 | FP-N3-06 | L2 运行时仿真 | `crates/nexus-testkit/tests/n3_dns_runtime.rs::tun_dns_records_redacted_flow_events` |
-| TC-N3-09 | FP-N3-03/04 | L2 CLI 仿真+真实 | `crates/nexus-cli/tests/n3_dns_diag.rs::dns_rules_add_explain_list_and_rm` |
-| TC-N3-10 | FP-N3-06 | L2 CLI 仿真+真实 | `crates/nexus-cli/tests/n3_dns_diag.rs::flow_ls_returns_recent_events` |
+| TC-N3-07 | FP-N3-03/04 | L2 运行时仿真 | `crates/nexus-testkit/tests/n3_dns_runtime.rs::tun_dns_applies_override_block_nodata_allowlist_and_records_flows` |
+| TC-N3-08 | FP-N3-06 | L2 运行时仿真 | `crates/nexus-testkit/tests/n3_dns_runtime.rs::tun_dns_applies_override_block_nodata_allowlist_and_records_flows` |
+| TC-N3-09 | FP-N3-03/04 | L2 CLI 仿真+真实 | `crates/nexus-cli/tests/n3_dns_diag.rs::dns_rules_add_explain_list_rm_and_flow_ls` |
+| TC-N3-10 | FP-N3-06 | L2 CLI 仿真+真实 | `crates/nexus-cli/tests/n3_dns_diag.rs::dns_rules_add_explain_list_rm_and_flow_ls` |
