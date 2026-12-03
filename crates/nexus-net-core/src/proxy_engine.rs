@@ -382,14 +382,14 @@ fn process_inline_proxies_line(line: &str, after_colon: &str) -> (usize, String)
     // 统计 flow sequence 内顶层 `{...}` 对象数量，并对 hysteria2 对象补默认值。
     let mut count = 0usize;
     let mut result = String::with_capacity(line.len() + 32);
-    let mut chars = line.char_indices().peekable();
+    let chars = line.char_indices().peekable();
     let mut in_single = false;
     let mut in_double = false;
     let mut brace_depth = 0usize;
     let mut obj_start: Option<usize> = None;
     let mut last_copied = 0usize;
 
-    while let Some((idx, ch)) = chars.next() {
+    for (idx, ch) in chars {
         if ch == '\'' && !in_double {
             in_single = !in_single;
             continue;
