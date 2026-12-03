@@ -28,6 +28,11 @@ import sys
 import tempfile
 import time
 
+# Windows runner 的控制台默认 cp1252：输出中文前统一成 UTF-8。
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+
 EXIT_INVALID_STATE = 106
 SYSTEM = platform.system()
 
@@ -44,7 +49,7 @@ class Check:
 
     def nexus(self, *args, timeout=60):
         cmd = [self.bin, "--data-dir", self.data, *args]
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
         return p.returncode, p.stdout, p.stderr
 
     def nexus_json(self, *args):
@@ -75,7 +80,7 @@ def wait_until(what, pred, timeout):
 
 
 def sh(*cmd, check=False):
-    p = subprocess.run(list(cmd), capture_output=True, text=True)
+    p = subprocess.run(list(cmd), capture_output=True, text=True, encoding="utf-8", errors="replace")
     if check and p.returncode != 0:
         raise AssertionError(f"{' '.join(cmd)} 失败（{p.returncode}）：{p.stdout}{p.stderr}")
     return p
