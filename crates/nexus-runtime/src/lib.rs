@@ -43,6 +43,8 @@ mod managed_observations;
 mod management_publications;
 pub mod node_management;
 mod flow_diagnostics;
+mod host_labels;
+pub use host_labels::RouteSource;
 mod managed_policy;
 pub use managed_policy::{
     managed_android_capture, managed_android_capture_plan, reset_managed_android_capture,
@@ -444,7 +446,7 @@ const AUDIT_LOG_MAX: u64 = 8 << 20;
 /// 调用方和被调用方用同一个函数算，agent 签署的动作因此与被调用方判定的动作一致。
 fn required_action(body: &Request, node: &str) -> Result<Option<Action>, WireError> {
     let (capability, session) = match body {
-        Request::NodeInfo => ("node.info", None),
+        Request::NodeInfo | Request::NodeProfile => ("node.info", None),
         Request::Managed(_) => return Err(err(ErrorCode::Denied, "设备管理只允许设备身份和本机专门授权")),
         Request::RosterSync => ("roster.sync", None),
         Request::Exec(_) | Request::ExecWithReason { .. } => ("term.exec", None),
@@ -741,6 +743,8 @@ pub struct Node<T, S: System> {
     paths: RefCell<adaptive::PathMonitor>,
     /// 连通性韧性（R126–R134）：连接配置、候选池状态、转接和事件。
     connectivity: RefCell<connectivity::ConnectivityState>,
+    /// 同机归属、运行时能力标签与本机入口（R148、R149）。
+    host_labels: RefCell<host_labels::HostLabels>,
 }
 
 impl<T: Transport, S: System> Node<T, S> {
@@ -796,6 +800,7 @@ impl<T: Transport, S: System> Node<T, S> {
             enrollment_delivery_lock: tokio::sync::Mutex::new(()),
             paths: RefCell::new(adaptive::PathMonitor::default()),
             connectivity: RefCell::new(connectivity::ConnectivityState::load(&system)?),
+            host_labels: RefCell::new(host_labels::HostLabels::load(&system)?),
             routes: RefCell::new(routes),
             default_outbound: RefCell::new(default_outbound),
             dns_rules: RefCell::new(dns_rules),
@@ -1286,6 +1291,7 @@ impl<T: Transport, S: System> Node<T, S> {
         }
         Dispatch::Reply(match body {
             Request::NodeInfo => Response::NodeInfo(self.info()),
+            Request::NodeProfile => Response::NodeProfile(self.node_profile()),
             Request::Exec(spec) | Request::ExecWithReason { spec, .. } => return Dispatch::Exec(spec),
             Request::SessionAttach { name, create, size } => {
                 let guard = Some(Box::new(SessionGuard::new(peer, header.principal.clone(), action)));
@@ -1797,6 +1803,9 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::RouteDefaultSet { outbound } => self.route_default_set(outbound).map(CtlResponse::DefaultOutbound),
             CtlRequest::RecoveryStatus => self.recovery_status().map(CtlResponse::RecoveryReadiness),
             CtlRequest::RecoveryAck { code } => self.recovery_ack(code.as_deref()).map(CtlResponse::RecoveryReadiness),
+            CtlRequest::NodeProfile => Ok(CtlResponse::NodeProfile(self.node_profile())),
+            CtlRequest::HostGroupSet { label } => self.ctl_host_group_set(label),
+            CtlRequest::LocalNetwork => Ok(CtlResponse::LocalNetwork(self.local_network())),
         };
         let _ = server.tx.send(result.unwrap_or_else(CtlResponse::Error)).await;
     }
@@ -1840,6 +1849,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 | CtlRequest::RouteRm { .. }
                 | CtlRequest::RouteAppendIfUnchanged { .. }
                 | CtlRequest::RouteDefaultSet { .. }
+                | CtlRequest::HostGroupSet { .. }
                 | CtlRequest::ExitSet { .. }
                 | CtlRequest::ExitTag { .. }
                 | CtlRequest::ExitPolicySet { .. }
@@ -3928,6 +3938,7 @@ impl<T: Transport, S: System> Node<T, S> {
             rtt_ms: None,
             path: None,
             role,
+            profile: Some(self.node_profile()),
         }
     }
 
@@ -4272,6 +4283,17 @@ impl<T: Transport, S: System> Node<T, S> {
         // 探测总是以本机设备的身份进行；agent 能看到什么，由调用方按授权过滤。
         let reply = tokio::time::timeout(REQUEST_TIMEOUT, self.request(device, Request::NodeInfo, None)).await;
         let rtt_ms = self.system.now().millis_since(started);
+        // 节点自述的补充（R148）：在线时在已建好的连接上再问一次（不计入往返时间），只等一个按往返时间算的短超时：
+        // 旧版本立即回应「不认识」，慢的对方最多拖 PROFILE_TIMEOUT_MAX，都当作没有上报。
+        let profile = match &reply {
+            Ok(Ok((Response::NodeInfo(info), _))) if info.node_id == device.node_id => {
+                match tokio::time::timeout(profile_timeout(rtt_ms), self.request(device, Request::NodeProfile, None)).await {
+                    Ok(Ok((Response::NodeProfile(p), _))) if p.node_id == device.node_id => Some(p),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
         let offline = StatusReport {
             name: device.name.clone(),
             node_id: device.node_id,
@@ -4280,6 +4302,7 @@ impl<T: Transport, S: System> Node<T, S> {
             rtt_ms: None,
             path: None,
             role: Some(device.role),
+            profile: None,
         };
         match reply {
             Ok(Ok((Response::NodeInfo(info), path))) if info.node_id == device.node_id => Ok(StatusReport {
@@ -4287,6 +4310,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 online: true,
                 rtt_ms: Some(rtt_ms),
                 path,
+                profile,
                 ..offline
             }),
             Ok(Ok((Response::Error(e), _))) if e.code == ErrorCode::Denied => Err(err(
@@ -4323,12 +4347,21 @@ impl<T: Transport, S: System> Node<T, S> {
                 rtt_ms: None,
                 path: None,
                 role: Some(d.role),
+                profile: None,
             });
             ListEntry { report, is_self: false }
         }))
         .await;
         reports
     }
+}
+
+/// 问节点自述补充（R148）最多等多久：四倍往返时间加 300 毫秒，限在 0.5–1.5 秒。
+/// `ls` 对各设备并发探测，所以整条命令最多比以前多 1.5 秒（对方慢或卡住时），通常只多一个往返。
+const PROFILE_TIMEOUT_MIN: Duration = Duration::from_millis(500);
+const PROFILE_TIMEOUT_MAX: Duration = Duration::from_millis(1500);
+fn profile_timeout(rtt_ms: u64) -> Duration {
+    Duration::from_millis(rtt_ms.saturating_mul(4).saturating_add(300)).clamp(PROFILE_TIMEOUT_MIN, PROFILE_TIMEOUT_MAX)
 }
 
 /// agent 的授权是否让它能看到这台设备（或设备之下的东西）。
@@ -4579,6 +4612,69 @@ mod tests {
         for allowed in ["192.168.1.21", "93.184.216.34", "2001:db8::21", "fec0::1"] {
             assert!(!is_own_address(&ip(allowed), &own), "{allowed} 不该被拦下");
         }
+    }
+
+    // covers: R148
+    #[test]
+    fn profile_request_waits_only_briefly() {
+        assert_eq!(profile_timeout(0), PROFILE_TIMEOUT_MIN);
+        assert_eq!(profile_timeout(100), Duration::from_millis(700));
+        assert_eq!(profile_timeout(10_000), PROFILE_TIMEOUT_MAX);
+        assert!(PROFILE_TIMEOUT_MAX < REQUEST_TIMEOUT);
+    }
+
+    // covers: R148, R149
+    #[test]
+    fn node_profile_and_local_network_self_check() {
+        use nexus_core_proto::host::HostAffinity;
+        let node = Node::new(TestTransport::default(), TestSystem(Rc::default()), "test").unwrap();
+        // 没有 machine-id：未知且有原因。
+        assert!(matches!(node.node_profile().host, HostAffinity::Unknown { ref reason } if !reason.is_empty()));
+        // 有 machine-id 但还没加入网络：仍是未知（摘要要以网络根公钥加盐）。
+        node.set_machine_id(Ok("0123456789abcdef\n".into()));
+        assert!(matches!(node.node_profile().host, HostAffinity::Unknown { .. }));
+        node.trust.borrow_mut().root = Some(PublicKey([7; 32]));
+        let expected = nexus_core_proto::host::machine_host_id(&PublicKey([7; 32]), "0123456789abcdef");
+        assert_eq!(node.node_profile().host, HostAffinity::Machine(expected));
+        // 手工标签优先，不合法的拒绝且不改变。
+        node.set_host_group("rack1").unwrap();
+        assert_eq!(node.node_profile().host, HostAffinity::Manual("rack1".into()));
+        assert_eq!(node.ctl_host_group_set(Some("bad label".into())).unwrap_err().code, ErrorCode::InvalidInput);
+        assert_eq!(node.node_profile().host, HostAffinity::Manual("rack1".into()));
+        // 能力标签按实际开启的功能推导。
+        assert!(node.node_profile().capabilities.is_empty());
+        node.exit_enabled.set(true);
+        node.enable_gateway();
+        node.mark_member_relay("0.0.0.0:3340");
+        node.mark_anchor("http://localhost:3340");
+        assert_eq!(node.node_profile().capabilities, ["anchor", "relay", "gateway", "exit"]);
+
+        // R149：未启用 TUN 时说明 198.18 不是本机 Nexus 分配的。
+        let report = node.local_network();
+        assert!(report.tun.is_none());
+        assert!(report.notes.iter().any(|n| n.contains("198.18")), "{:?}", report.notes);
+        assert!(report.listeners.iter().any(|l| l.kind == "member_relay"));
+        node.add_listener("unified_entry", "127.0.0.1:1080", &["socks5", "http"]);
+        node.enable_tun("nexus0", FakePool::new("198.18.0.0".parse().unwrap(), 16).unwrap());
+        let report = node.local_network();
+        let tun = report.tun.as_ref().unwrap();
+        assert_eq!((tun.net.as_str(), tun.dns.as_str()), ("198.18.0.0/16", "198.18.0.2"));
+        assert!(report.notes.iter().any(|n| n.contains("198.18.0.0/16") && n.contains("不是 Clash")), "{:?}", report.notes);
+        assert!(report.listeners.iter().any(|l| l.kind == "unified_entry" && l.addr == "127.0.0.1:1080"));
+        assert!(report.conflicts.is_empty());
+        // 系统里另有 Clash 的 TUN 路由 198.18.0.0/15：报告重叠；Nexus 自己网卡上的路由不算。
+        node.set_route_source(Box::new(|| {
+            vec![
+                ("Meta".to_string(), "198.18.0.0".parse().unwrap(), 15),
+                ("nexus0".to_string(), "198.18.0.0".parse().unwrap(), 16),
+                ("eth0".to_string(), "10.0.0.0".parse().unwrap(), 8),
+                ("eth0".to_string(), "0.0.0.0".parse().unwrap(), 0),
+            ]
+        }));
+        let report = node.local_network();
+        assert_eq!(report.conflicts.len(), 1, "{:?}", report.conflicts);
+        assert_eq!((report.conflicts[0].iface.as_str(), report.conflicts[0].net.as_str()), ("Meta", "198.18.0.0/15"));
+        assert!(report.notes.iter().any(|n| n.contains("Meta 198.18.0.0/15") && n.contains("--tun-net")), "{:?}", report.notes);
     }
 
     #[test]

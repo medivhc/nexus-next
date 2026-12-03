@@ -1,7 +1,7 @@
 use crate::{call, doc, fail_wire, Ctl, Sink, JSON_SCHEMA};
 use nexus_core_proto::PathKind;
 use nexus_wire::{
-    CtlRequest, CtlResponse, DevicePaths, ErrorCode, ListEntry, PathInfo, RouteExplanation, StatusReport, TunReport,
+    CtlRequest, CtlResponse, DevicePaths, ErrorCode, ListEntry, LocalNetworkReport, PathInfo, RouteExplanation, StatusReport, TunReport,
     WIRE_MINOR, WIRE_VERSION,
 };
 use serde_json::{json, Value};
@@ -80,6 +80,8 @@ pub struct DoctorSnapshot {
     pub supervisor: Option<crate::autostart::Supervisor>,
     /// 管理设备上的恢复就绪（R144、R145）；不是管理设备时为空。
     pub recovery: Option<nexus_wire::RecoveryReadiness>,
+    /// 本机网段自检（R149）：与 Nexus 网段重叠的其他接口和路由。
+    pub local_network: Option<Result<LocalNetworkReport, String>>,
 }
 
 pub fn evaluate(snap: &DoctorSnapshot) -> DoctorReport {
@@ -166,6 +168,7 @@ pub fn evaluate(snap: &DoctorSnapshot) -> DoctorReport {
     if let Some(r) = &snap.recovery {
         checks.push(check_recovery(r));
     }
+    checks.push(check_tun_net(&snap.local_network));
 
     finish(checks)
 }
@@ -414,6 +417,32 @@ fn check_name_resolution(
     }
 }
 
+/// Nexus 的 TUN 网段与系统里其他接口、路由（例如 Clash/Mihomo TUN 的 198.18.0.0/15）是否重叠（R149）。
+fn check_tun_net(local: &Option<Result<LocalNetworkReport, String>>) -> CheckItem {
+    const NAME: &str = "tun_net";
+    let l = match local {
+        Some(Ok(l)) => l,
+        Some(Err(err)) => {
+            return CheckItem::warn(NAME, format!("无法读取本机网段自检（{err}）"), "运行 nexus status 查看本机网络自检；常驻程序较旧时先升级");
+        }
+        None => return CheckItem::warn(NAME, "未获取到本机网段自检", "运行 nexus status 查看本机网络自检"),
+    };
+    let who = l.conflicts.iter().map(|c| format!("{} {}", c.iface, c.net)).collect::<Vec<_>>().join("、");
+    match (&l.tun, l.conflicts.is_empty()) {
+        (Some(t), true) => CheckItem::ok(NAME, format!("完整节点网段 {}（名字服务 {}）没有与系统里其他接口或路由重叠", t.net, t.dns)),
+        (Some(t), false) => CheckItem::warn(
+            NAME,
+            format!("完整节点网段 {} 与系统里其他接口或路由重叠：{who}（常见于 Clash/Mihomo 的 TUN 与 fake-ip）", t.net),
+            "给 Nexus 换一个不重叠的网段后重启常驻程序（daemon --tun-net，例如 10.233.0.0/16），或调整 Clash 的 fake-ip-range；不要同时让两者接管 198.18.0.0/15",
+        ),
+        (None, true) => CheckItem::ok(NAME, "未启用完整节点（TUN）；默认网段 198.18.0.0/16 没有被其他接口或路由占用"),
+        (None, false) => CheckItem::ok(
+            NAME,
+            format!("未启用完整节点（TUN）；本机的 198.18.x.x 来自 {who}，不是 Nexus 分配的（启用完整节点时用 --tun-net 避开）"),
+        ),
+    }
+}
+
 fn parse_semver(s: &str) -> Option<(u64, u64, u64)> {
     let core = s.trim().trim_start_matches('v').split(['-', '+']).next()?;
     let mut parts = core.split('.');
@@ -493,6 +522,7 @@ pub async fn run<C: Ctl, K: Sink>(ctl: &C, json_out: bool, sink: &mut K) -> i32 
             route_explain: None,
             supervisor: Some(crate::autostart::supervisor()),
             recovery: None,
+            local_network: None,
         },
         Ok(st) => {
             let list = match call(ctl, CtlRequest::List).await {
@@ -537,8 +567,15 @@ pub async fn run<C: Ctl, K: Sink>(ctl: &C, json_out: bool, sink: &mut K) -> i32 
                 Ok(CtlResponse::RecoveryReadiness(r)) => r,
                 _ => None,
             };
-            DoctorSnapshot {
+                        let local_network = match call(ctl, CtlRequest::LocalNetwork).await {
+                Ok(CtlResponse::LocalNetwork(l)) => Ok(l),
+                Ok(CtlResponse::Error(e)) => Err(e.message),
+                Ok(_) => Err("常驻程序的回应无法理解".to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+                        DoctorSnapshot {
                 recovery,
+                local_network: Some(local_network),
                 cli_version: env!("CARGO_PKG_VERSION").to_string(),
                 daemon: Ok(st),
                 list: Some(list),
@@ -578,6 +615,7 @@ mod tests {
             rtt_ms,
             path,
             role: joined.then_some(DeviceRole::Member),
+            profile: None,
         }
     }
 
@@ -596,6 +634,7 @@ mod tests {
             route_explain: Some(Ok(RouteExplanation::Service { device: "home".into(), service: "probe".into() })),
             supervisor: None,
             recovery: None,
+            local_network: Some(Ok(LocalNetworkReport { tun: None, listeners: vec![], notes: vec![], conflicts: vec![] })),
         }
     }
 
@@ -609,10 +648,10 @@ mod tests {
         let json: Value = serde_json::from_str(&format_json(&report)).unwrap();
         assert_eq!(json["schema"], JSON_SCHEMA);
         assert_eq!(json["overall"], "ok");
-        assert_eq!(json["checks"].as_array().unwrap().len(), 5);
+        assert_eq!(json["checks"].as_array().unwrap().len(), 6);
 
         let text = format_text(&report);
-        assert!(text.contains("汇总：ok（通过 5，警告 0，失败 0）"), "{text}");
+        assert!(text.contains("汇总：ok（通过 6，警告 0，失败 0）"), "{text}");
     }
 
     #[test]
@@ -626,6 +665,7 @@ mod tests {
             route_explain: None,
             supervisor: None,
             recovery: None,
+            local_network: None,
         };
         let report = evaluate(&snap);
         assert_eq!(report.overall, CheckStatus::Fail);
@@ -772,6 +812,33 @@ mod tests {
         assert_eq!(r.checks.iter().find(|c| c.name == "name_resolution").unwrap().status, CheckStatus::Fail);
     }
 
+    /// R149：本机 TUN 网段与 Clash 的 TUN 路由重叠时警告并给出下一步；未启用 TUN 时只说明来源。
+    #[test]
+    fn tun_net_overlap_warns_with_next_step() {
+        use nexus_wire::NetConflict;
+        let clash = vec![NetConflict { source: "route".into(), iface: "Meta".into(), net: "198.18.0.0/15".into() }];
+        let tun = Some(TunReport { name: "nexus0".into(), net: "198.18.0.0/16".into(), dns: "198.18.0.2".into() });
+        let mut snap = healthy_snapshot();
+        snap.local_network = Some(Ok(LocalNetworkReport { tun: tun.clone(), listeners: vec![], notes: vec![], conflicts: clash.clone() }));
+        let r = evaluate(&snap);
+        let item = r.checks.iter().find(|c| c.name == "tun_net").unwrap();
+        assert_eq!(item.status, CheckStatus::Warn);
+        assert!(item.detail.contains("Meta 198.18.0.0/15"), "{item:?}");
+        assert!(item.suggestion.as_deref().unwrap().contains("--tun-net"), "{item:?}");
+        assert_eq!(exit_code(&r), 0);
+
+        snap.local_network = Some(Ok(LocalNetworkReport { tun, listeners: vec![], notes: vec![], conflicts: vec![] }));
+        assert_eq!(evaluate(&snap).checks.iter().find(|c| c.name == "tun_net").unwrap().status, CheckStatus::Ok);
+
+        snap.local_network = Some(Ok(LocalNetworkReport { tun: None, listeners: vec![], notes: vec![], conflicts: clash }));
+        let item = evaluate(&snap).checks.into_iter().find(|c| c.name == "tun_net").unwrap();
+        assert_eq!(item.status, CheckStatus::Ok);
+        assert!(item.detail.contains("不是 Nexus 分配的"), "{item:?}");
+
+        snap.local_network = Some(Err("old daemon".into()));
+        assert_eq!(evaluate(&snap).checks.iter().find(|c| c.name == "tun_net").unwrap().status, CheckStatus::Warn);
+    }
+
     #[test]
     fn recovery_readiness_warns_until_confirmed() {
         use nexus_wire::{RecoveryCheck, RecoveryReadiness};
@@ -804,6 +871,7 @@ mod tests {
             route_explain: Some(Ok(RouteExplanation::Service { device: "laptop".into(), service: "probe".into() })),
             supervisor: None,
             recovery: None,
+            local_network: Some(Ok(LocalNetworkReport { tun: None, listeners: vec![], notes: vec![], conflicts: vec![] })),
         };
         let report = evaluate(&snap);
         assert_eq!(report.overall, CheckStatus::Warn);

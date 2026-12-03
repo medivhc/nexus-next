@@ -71,6 +71,58 @@ pub struct Options {
     pub exit_to_own_addresses: bool,
     /// 连通性韧性（R127–R135）：额外的碰头服务、成员中继、LAN Gateway。
     pub mesh: MeshOptions,
+    /// 同机归属与能力标签（R148）。
+    pub host: HostOptions,
+}
+
+/// `daemon` 的同机归属与能力标签参数（R148）。
+#[derive(Clone, Debug, Default)]
+pub struct HostOptions {
+    /// `--host-group`：手工同机标签（启动时设置并保存）。
+    pub host_group: Option<String>,
+    /// 本机作为锚点运行时的锚点地址。
+    pub anchor_url: Option<String>,
+}
+
+/// 系统的 IPv4 路由（接口名、目的网段、前缀长度）。Linux 读 /proc/net/route，其他平台暂不提供。
+fn system_routes() -> Vec<(String, std::net::Ipv4Addr, u8)> {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(text) = std::fs::read_to_string("/proc/net/route") else { return Vec::new() };
+        text.lines()
+            .skip(1)
+            .filter_map(|line| {
+                let f: Vec<&str> = line.split_whitespace().collect();
+                let dest = u32::from_str_radix(f.get(1)?, 16).ok()?;
+                let mask = u32::from_str_radix(f.get(7)?, 16).ok()?;
+                // 内核把网络字节序的地址当作本机整数打印：按本机字节序还原成字节就是地址。
+                Some((f[0].to_string(), std::net::Ipv4Addr::from(dest.to_ne_bytes()), mask.count_ones() as u8))
+            })
+            .collect()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
+}
+
+/// 本机的 machine-id（R148）：只在 Linux 上读，原始值只在内存里，发给别的设备的是以网络根公钥加盐的摘要。
+fn machine_id() -> Result<String, String> {
+    #[cfg(target_os = "linux")]
+    {
+        for path in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
+            if let Ok(s) = std::fs::read_to_string(path) {
+                if !s.trim().is_empty() {
+                    return Ok(s.trim().to_string());
+                }
+            }
+        }
+        Err("读不到 /etc/machine-id（容器里常见；可用 nexus host-group <标签> 手工设置）".into())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err("本平台不读取机器标识（可用 nexus host-group <标签> 手工设置）".into())
+    }
 }
 
 /// `daemon` 的连通性韧性参数（R127–R135）。
@@ -104,7 +156,7 @@ async fn run_inner(
     platform: Option<ManagedPlatform>,
 ) -> io::Result<()> {
     let Options {
-        data_dir, agent_socket, name, config, proxy, tun, exit_to_own_addresses, mesh,
+        data_dir, agent_socket, name, config, proxy, tun, exit_to_own_addresses, mesh, host,
         #[cfg(target_os = "linux")]
         managed_services,
     } = opts;
@@ -132,17 +184,32 @@ async fn run_inner(
         transport.add_fixed_rendezvous(url)?;
     }
     // 成员中继（R129）：只准入名册里的设备和管理设备临时登记的探测端点。
+    let mut member_relay_addr = None;
     let _member_relay = match mesh.serve_relay {
         None => None,
         Some(bind) => {
             let relay = nexus_fabric_iroh::pool::MemberRelay::spawn(bind, transport.admission()).await?;
             if let Some(addr) = relay.addr() {
                 eprintln!("nexus daemon: 成员中继在 http://{addr}（只准入名册成员；用 nexus relay add --served-by 加入候选池）");
+                member_relay_addr = Some(addr.to_string());
             }
             Some(relay)
         }
     };
     let node = Node::new(transport, system, &name)?;
+    // 同机归属与能力标签（R148）：不进名册，只在节点自述里。
+    node.set_machine_id(machine_id());
+    if let Some(label) = &host.host_group {
+        node.set_host_group(label).map_err(|e| io::Error::other(e.message))?;
+    }
+    if let Some(url) = &host.anchor_url {
+        node.mark_anchor(url);
+    }
+    if let Some(addr) = &member_relay_addr {
+        node.mark_member_relay(addr);
+    }
+    // 本机网段自检（R149）：读系统路由表，找出与 Nexus 网段重叠的路由（例如 Clash 的 TUN）。
+    node.set_route_source(Box::new(system_routes));
     if mesh.gateway {
         node.enable_gateway();
     }
@@ -209,14 +276,18 @@ async fn run_inner(
     // 本人入口：只有数据目录的主人能连。
     let socket = data_dir.join("ctl.sock");
     let mut listener = ctl_endpoint::bind(&socket, CtlKind::Owner).await?;
+    let abs = |p: &std::path::Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()).display().to_string();
+    node.add_listener("control", &abs(&socket), &["nexus-ctl"]);
 
     // agent 入口：本机任何账号都能连上，但只接受 agent 凭据。
     let mut agent_listener = ctl_endpoint::bind(agent_socket, CtlKind::Agent).await?;
+    node.add_listener("agent", &abs(agent_socket), &["nexus-ctl"]);
 
     if let Some(listener) = proxy {
         let entry = node.proxy_entry();
         if let Ok(a) = listener.local_addr() {
             eprintln!("nexus daemon: 统一入口 {a}（SOCKS5 / HTTP 代理）");
+            node.add_listener("unified_entry", &a.to_string(), &["socks5", "http"]);
         }
         tokio::spawn(async move {
             loop {

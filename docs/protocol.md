@@ -29,6 +29,10 @@ M7.1 起，同一协议主版本内的任何两个版本互相连得上（R65）
   签名用新的用途标签 `nexus/v1/connectivity-config`、`transit-capability`、`reachability`。
   转接在 iroh 上是自定义传输（ALPN `nexus/transit/1`），A–C 之间仍是端到端的 QUIC 连接。
   旧设备不认识这些请求，回应 `UnsupportedVersion`；连接配置推送失败的设备上线后会向管理设备补拉。
+  19.12（R148）：加了节点自述的补充 `NodeProfile` 请求和回应（同机归属、运行时能力标签，授权同 `NodeInfo`），
+  不进名册、不签名。`nexus ls` 在 `NodeInfo` 成功后再问它；旧设备回应 `UnsupportedVersion` 时同机与能力显示为未知。
+  它和 `Connectivity` 一样 `#[cfg(not(target_arch = "wasm32"))]`：`Connectivity` 在网页节点上不存在，排在它后面的变体
+  在网页节点上序号会少一。**之后在 `Request`/`Response` 末尾追加的变体都要同样 cfg 掉**（或给网页节点放占位变体）。
 - 软件版本（`Cargo.toml` 的 `version`，`nexus --version`）和协议版本是两回事：
   不改协议的发布不动 `WIRE_MINOR`。
 

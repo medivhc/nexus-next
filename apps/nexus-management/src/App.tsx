@@ -87,7 +87,14 @@ function Devices({ refresh, managed }: { refresh: number; managed?: boolean }) {
                         <strong>{item.name}</strong>
                         <span className={item.online ? "online" : "muted"}>
                           {item.online ? "在线" : "离线"}{item.isSelf ? " · 本机" : ""}
+                          {item.role ? ` · ${roleLabel(item.role)}` : ""}
                         </span>
+                        {(item.capabilities?.length || item.sameHostAs?.length) ? (
+                          <span className="muted">
+                            {(item.capabilities ?? []).map((c) => `[${c}]`).join(" ")}
+                            {item.sameHostAs?.length ? ` 同机：${item.sameHostAs.join("、")}` : ""}
+                          </span>
+                        ) : null}
                       </button>
                     </li>
                   ))}
@@ -126,6 +133,9 @@ function DeviceDetail({ device, refresh }: { device: Device; refresh: number }) 
           <dt>当前路径</dt><dd>{device.isSelf ? "本机" : pathKind(device.kind)}</dd>
           <dt>节点往返时间</dt><dd>{milliseconds(device.rttMs)}</dd>
           <dt>链路采样时间</dt><dd>{observationTime(device.observedAt)}</dd>
+          <dt>信任角色</dt><dd>{device.role ? roleLabel(device.role) : "未知"}</dd>
+          <dt>能力标签</dt><dd>{capabilitiesLabel(device.capabilities)}</dd>
+          <dt>同机归属</dt><dd>{hostLabel(device)}</dd>
         </dl>
       </section>
       <section className="panel">
@@ -374,4 +384,21 @@ function Rules() {
       <RouteEditor />
     </div>
   );
+}
+
+function roleLabel(role: "admin" | "member"): string {
+  return role === "admin" ? "管理设备" : "成员";
+}
+
+function capabilitiesLabel(caps: string[] | null | undefined): string {
+  if (caps == null) return "未知";
+  return caps.length ? caps.map((c) => `[${c}]`).join(" ") : "无";
+}
+
+function hostLabel(device: Device): string {
+  const host = device.host;
+  if (!host || host.source === "unknown") return `未知${host?.reason ? `（${host.reason}）` : ""}`;
+  const source = host.source === "manual" ? "手工标签" : "machine-id 摘要";
+  const same = device.sameHostAs?.length ? `，同机：${device.sameHostAs.join("、")}` : "";
+  return `${source} ${host.id}${same}`;
 }

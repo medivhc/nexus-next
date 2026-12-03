@@ -13,7 +13,7 @@ fn find_check<'a>(checks: &'a [Value], name: &str) -> &'a Value {
 
 scenario! {
     name: doctor_reports_ok_when_network_is_healthy,
-    covers: "R94, R19, R145",
+    covers: "R94, R19, R145, R149",
     nodes: ["laptop", "home"],
     real: yes,
     run: |w: World| async move {
@@ -34,7 +34,7 @@ scenario! {
         assert_eq!(v["overall"], "ok", "{v}");
 
         let checks = v["checks"].as_array().expect("checks 应当是数组");
-        for name in ["daemon", "device:home", "path:home", "version", "name_resolution", "recovery"] {
+        for name in ["daemon", "device:home", "path:home", "version", "name_resolution", "recovery", "tun_net"] {
             let item = find_check(checks, name);
             assert_eq!(item["status"], "ok", "{item}");
             assert!(!item["detail"].as_str().unwrap_or("").is_empty(), "{item}");

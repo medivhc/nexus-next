@@ -12,6 +12,13 @@ export interface Device {
   kind: string | null;
   rttMs: number | null;
   observedAt: number | null;
+  /** 信任角色（名册里的），与运行时能力标签分开（R148）。 */
+  role?: "admin" | "member" | null;
+  /** 同机归属：节点自己的说法，不进名册（R148）。 */
+  host?: { source: "manual" | "machine" | "unknown"; id: string | null; reason: string | null };
+  sameHostAs?: string[];
+  /** 运行时能力标签；null 为未知（对方版本较旧或离线）。 */
+  capabilities?: string[] | null;
 }
 
 export interface Path {

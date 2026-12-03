@@ -20,7 +20,7 @@ pub use service_health::{ServiceHealth, ServiceHealthCheck, ServiceHealthError, 
 /// 规则见 docs/protocol.md。
 pub const WIRE_VERSION: u16 = 19;
 /// 次版本：同一主版本内只增加请求、回应和错误码，已有的编码不变（M7.1）。
-pub const WIRE_MINOR: u16 = 11;
+pub const WIRE_MINOR: u16 = 12;
 /// 单帧上限。超过即视为协议错误。
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -187,6 +187,55 @@ pub enum Request {
     /// 网页节点（wasm32）不参与，也不编译它，省下页面体积（它是最后一个变体，编码不受影响）。
     #[cfg(not(target_arch = "wasm32"))]
     Connectivity(connectivity::ConnectivityRequest),
+    /// 节点自述的补充（19.12，R148）：同机归属与运行时能力标签。授权与 `NodeInfo` 相同。回应 `NodeProfile`。
+    /// 网页节点同样不编译：它前面的 `Connectivity` 在 wasm32 上不存在，放在后面的变体在网页节点上序号会少一，
+    /// 所以之后追加的变体都要同样 cfg 掉（或给网页节点放占位变体）。
+    #[cfg(not(target_arch = "wasm32"))]
+    NodeProfile,
+}
+
+/// 节点自述的补充（R148）：节点对自己的说法，不签名、不进名册。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeProfile {
+    pub node_id: NodeId,
+    /// 同机归属：手工标签、machine-id 的加盐摘要，或未知及原因。
+    pub host: nexus_core_proto::host::HostAffinity,
+    /// 按本机实际开启的功能推导的能力标签（`anchor`、`relay`、`gateway`、`storage`、`exit`）。
+    pub capabilities: Vec<String>,
+    /// 生成这份说法时节点自己的时钟。
+    pub observed_at: Timestamp,
+}
+
+/// 常驻程序实际监听的一个入口（R149）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListenerInfo {
+    /// `control`、`agent`、`unified_entry`、`member_relay`、`anchor`。
+    pub kind: String,
+    /// 地址或套接字路径。
+    pub addr: String,
+    /// 这个入口说的协议，例如 `socks5`、`http`。
+    pub protocols: Vec<String>,
+}
+
+/// 本机网段与监听端口自检（R149）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalNetworkReport {
+    /// 完整节点的虚拟网卡；没有启用时为 `None`。
+    pub tun: Option<TunReport>,
+    pub listeners: Vec<ListenerInfo>,
+    pub notes: Vec<String>,
+    /// 与 Nexus 网段（启用时是本机网段，未启用时是默认 198.18.0.0/16）重叠的其他接口地址或路由。
+    pub conflicts: Vec<NetConflict>,
+}
+
+/// 与 Nexus 网段重叠的一个接口地址或路由（R149）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetConflict {
+    /// `interface` 或 `route`。
+    pub source: String,
+    pub iface: String,
+    /// 地址或网段。
+    pub net: String,
 }
 
 /// 一条记住的裁决（M12.4，R117）。
@@ -501,7 +550,7 @@ impl Request {
             Request::WithReason { body, .. } => body.class(),
             Request::ApprovalRules | Request::SvcHealth { .. } | Request::Managed(_) => TrafficClass::Interactive,
             #[cfg(not(target_arch = "wasm32"))]
-            Request::Connectivity(_) => TrafficClass::Interactive,
+            Request::Connectivity(_) | Request::NodeProfile => TrafficClass::Interactive,
         }
     }
 }
@@ -801,6 +850,9 @@ pub enum Response {
     /// 见 [`Request::Connectivity`]：网页节点不编译。
     #[cfg(not(target_arch = "wasm32"))]
     Connectivity(connectivity::ConnectivityResponse),
+    /// 见 [`Request::NodeProfile`]（19.12，R148）：网页节点不编译。
+    #[cfg(not(target_arch = "wasm32"))]
+    NodeProfile(NodeProfile),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1072,6 +1124,12 @@ pub enum CtlRequest {
     /// 记录恢复码的抄写校验（R144）：`code` 为用户回填的恢复码，与本机根密钥一致才记为已确认；
     /// 为空表示显式跳过校验。只在管理设备上可用，agent 不能用。
     RecoveryAck { code: Option<String> },
+    /// 查看本机的节点自述补充（R148）。回应 `NodeProfile`。
+    NodeProfile,
+    /// 设置（`Some`）或清除（`None`）本机的手工同机标签（R148）；仅本机控制者可用。回应 `NodeProfile`。
+    HostGroupSet { label: Option<String> },
+    /// 本机网段与监听端口自检（R149）。回应 `LocalNetwork`。
+    LocalNetwork,
 }
 
 /// 自适应选路里的一个目标（R108）。
@@ -1230,6 +1288,8 @@ pub enum CtlResponse {
     DefaultOutbound(nexus_net_core::route::Outbound),
     /// 恢复就绪（R144、R145）；不是管理设备时为空。
     RecoveryReadiness(Option<RecoveryReadiness>),
+    NodeProfile(NodeProfile),
+    LocalNetwork(LocalNetworkReport),
 }
 
 /// 生成的私有网络入网邀请报告（R122、R123）。
@@ -1292,6 +1352,8 @@ pub struct StatusReport {
     pub path: Option<PathKind>,
     /// 这台设备在本机名册中的角色；不在名册中时为 `None`。
     pub role: Option<DeviceRole>,
+    /// 节点自述的补充（R148）；离线、对方版本较旧或没回应时为 `None`。
+    pub profile: Option<NodeProfile>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
