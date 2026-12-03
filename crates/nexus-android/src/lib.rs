@@ -626,6 +626,21 @@ pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeEffectiveBypass(
 }
 
 
+
+/// 将底层 OS errno 转为可读中文提示，同时保留精简技术细节（C-3）。
+fn format_core_connect_error(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("os error 13") || lower.contains("permission denied") {
+        format!("核心连接权限不足，请检查应用安装来源与运行权限（详情：{raw}）")
+    } else if lower.contains("os error 111") || lower.contains("connection refused") {
+        format!("核心服务未启动，请先开启 VPN 或稍后重试（详情：{raw}）")
+    } else if lower.contains("os error 2") || lower.contains("no such file") {
+        format!("核心控制通道尚未就绪，请先开启 VPN（详情：{raw}）")
+    } else {
+        format!("无法连接核心：{raw}")
+    }
+}
+
 fn ctl_request_sync(data_dir: &std::path::Path, req: nexus_wire::CtlRequest) -> Result<nexus_wire::CtlResponse, String> {
     ctl_request_timeout(data_dir, req, std::time::Duration::from_secs(10))
 }
@@ -644,7 +659,7 @@ fn ctl_request_timeout(
         tokio::time::timeout(timeout, nexus_cli::call(&ctl, req))
             .await
             .map_err(|_| "核心没有回应（请确认 VPN 已启动）".to_string())?
-            .map_err(|e| format!("无法连接核心：{e}"))
+            .map_err(|e| format_core_connect_error(&e.to_string()))
     })
 }
 

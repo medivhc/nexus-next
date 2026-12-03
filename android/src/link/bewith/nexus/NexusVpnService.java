@@ -882,7 +882,17 @@ public class NexusVpnService extends VpnService {
                     .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
                     .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                     .build();
-                keepCellular = new ConnectivityManager.NetworkCallback();
+                keepCellular = new ConnectivityManager.NetworkCallback() {
+                    @Override
+                    public void onAvailable(android.net.Network network) {
+                        updateUnderlyingNetworks(network);
+                    }
+
+                    @Override
+                    public void onLost(android.net.Network network) {
+                        updateUnderlyingNetworks(null);
+                    }
+                };
                 try {
                     cm.requestNetwork(cellular, keepCellular);
                 } catch (RuntimeException e) {
@@ -899,7 +909,30 @@ public class NexusVpnService extends VpnService {
                 }
                 keepCellular = null;
             }
+            updateUnderlyingNetworks(null);
             Log.i(TAG, "电源模式：" + sPowerMode + "（不主动保持蜂窝）");
+        }
+    }
+
+
+    /** D-2：实时多路径模式下向 VpnService 声明底层网络（含蜂窝网络），避免仅保活却不绑定底层网络。 */
+    private void updateUnderlyingNetworks(android.net.Network extraCellular) {
+        if (cm == null) {
+            return;
+        }
+        try {
+            if (extraCellular == null) {
+                setUnderlyingNetworks(null);
+                return;
+            }
+            android.net.Network active = cm.getActiveNetwork();
+            if (active != null && !active.equals(extraCellular)) {
+                setUnderlyingNetworks(new android.net.Network[] {active, extraCellular});
+            } else {
+                setUnderlyingNetworks(new android.net.Network[] {extraCellular});
+            }
+        } catch (RuntimeException e) {
+            Log.w(TAG, "更新 VPN 底层网络失败", e);
         }
     }
 

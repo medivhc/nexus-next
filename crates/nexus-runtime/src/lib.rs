@@ -1370,7 +1370,7 @@ impl<T: Transport, S: System> Node<T, S> {
                             return Dispatch::ExitDatagram { target };
                         }
                         Some(target) => return Dispatch::Exit { target },
-                        None => Response::Error(err(ErrorCode::InvalidInput, format!("目标应当写成 主机:端口：{target}"))),
+                        None => Response::Error(err(ErrorCode::InvalidInput, format!("目标应当写成 主机:端口：{}", sanitize_error_echo(target)))),
                     }
                 }
             }
@@ -3467,7 +3467,7 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     fn route_explain(&self, target: &str) -> Result<RouteExplanation, WireError> {
-        let t = Target::parse(target).ok_or_else(|| err(ErrorCode::InvalidInput, format!("目标应当写成 主机:端口：{target}")))?;
+        let t = Target::parse(target).ok_or_else(|| err(ErrorCode::InvalidInput, format!("目标应当写成 主机:端口：{}", sanitize_error_echo(target))))?;
         let rules = self.routes.borrow().rules.clone();
         Ok(match self.decide_route(&t) {
             Decision::Service { device, service } => RouteExplanation::Service { device, service },
@@ -3598,11 +3598,31 @@ impl<T: Transport, S: System> Node<T, S> {
         let capture = match self.decide_route(&target) {
             Decision::Service { device, .. } => {
                 if self.resolve(&device).is_err() {
+                    // C-4：记录可区分的诊断决策原因，避免与非法 .internal 名称混淆。
+                    self.record_flow(
+                        "dns",
+                        &q.name,
+                        "dns_unknown_internal_device",
+                        None,
+                        "nxdomain",
+                        Some(FailureClass::Dns),
+                    );
                     return dns::error(&q, dns::NXDOMAIN);
                 }
                 true
             }
-            Decision::BadInternalName => return dns::error(&q, dns::NXDOMAIN),
+            Decision::BadInternalName => {
+                // C-4：非法 .internal 格式（需为 服务.设备.internal 三段式）单独记录诊断原因。
+                self.record_flow(
+                    "dns",
+                    &q.name,
+                    "dns_bad_internal_name",
+                    None,
+                    "nxdomain",
+                    Some(FailureClass::Dns),
+                );
+                return dns::error(&q, dns::NXDOMAIN);
+            }
             Decision::Rule { outbound, .. } | Decision::Default(outbound) => {
                 full_capture || outbound != Outbound::Direct
             }
@@ -4987,3 +5007,14 @@ mod tests {
 
 #[cfg(test)]
 mod root_rotation_tests;
+
+/// 报错回显输入前转义控制字符并截断到 64 字节（B-4）。
+fn sanitize_error_echo(raw: &str) -> String {
+    let escaped: String = raw.chars().flat_map(char::escape_default).collect();
+    if escaped.chars().count() > 64 {
+        let prefix: String = escaped.chars().take(64).collect();
+        format!("{prefix}…")
+    } else {
+        escaped
+    }
+}
