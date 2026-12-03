@@ -13,11 +13,17 @@ fn find_check<'a>(checks: &'a [Value], name: &str) -> &'a Value {
 
 scenario! {
     name: doctor_reports_ok_when_network_is_healthy,
-    covers: "R94, R19",
+    covers: "R94, R19, R145",
     nodes: ["laptop", "home"],
     real: yes,
     run: |w: World| async move {
-        w.network("laptop", &["home"]).await;
+        // 健康的网络包括恢复码已确认抄写（R144）：否则管理设备上的恢复就绪检查是警告。
+        let init = w.cli_ok("laptop", &["init", "--skip-recovery-check", "--name", "laptop"]).await;
+        let code = init["recovery_code"].as_str().unwrap().to_string();
+        let confirmed = w.cli_with_stdin("laptop", &["recovery", "confirm", "--json"], code.as_bytes()).await;
+        assert_eq!(confirmed.code, 0, "{}", confirmed.stderr);
+        let join = w.cli_ok("home", &["join"]).await;
+        w.cli_ok("laptop", &["device", "approve", join["code"].as_str().unwrap(), "--name", "home"]).await;
 
         let out = w.cli("laptop", &["doctor", "--json"]).await;
         assert_eq!(out.code, 0, "stderr: {}\nstdout: {}", out.stderr, out.stdout);
@@ -28,7 +34,7 @@ scenario! {
         assert_eq!(v["overall"], "ok", "{v}");
 
         let checks = v["checks"].as_array().expect("checks 应当是数组");
-        for name in ["daemon", "device:home", "path:home", "version", "name_resolution"] {
+        for name in ["daemon", "device:home", "path:home", "version", "name_resolution", "recovery"] {
             let item = find_check(checks, name);
             assert_eq!(item["status"], "ok", "{item}");
             assert!(!item["detail"].as_str().unwrap_or("").is_empty(), "{item}");

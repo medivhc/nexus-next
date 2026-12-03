@@ -159,7 +159,7 @@ def main():
         print("通过  1. 官方兼容与自建发现容器均通过健康检查及防枚举验证")
 
         # 建网 + 生成邀请 + 幂等申请 + 审批入网 + 防重放 + 双向 exec
-        d_nexus(admin, "init", "--name", "admin")
+        d_nexus(admin, "init", "--skip-recovery-check", "--name", "admin")
         inv = d_nexus(admin, "enroll", "invite", "--discovery", disc1_url)
         net_id = inv["network_id"]
         r1 = d_nexus(joiner, "enroll", "request", inv["invite"], "--name", "joiner", "--platform", "linux")

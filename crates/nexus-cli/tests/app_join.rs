@@ -40,7 +40,7 @@ scenario! {
     nodes: ["laptop", "phone"],
     real: yes,
     run: |w: World| async move {
-        w.cli_ok("laptop", &["init", "--name", "laptop"]).await;
+        w.cli_ok("laptop", &["init", "--skip-recovery-check", "--name", "laptop"]).await;
         // FP-11.2-01：还没加入的手机显示加入码
         let view = joining(w.app_screen("phone", None, false, None).await);
         let code = short(&view);
@@ -65,7 +65,7 @@ scenario! {
     nodes: ["laptop", "phone"],
     real: yes,
     run: |w: World| async move {
-        w.cli_ok("laptop", &["init", "--name", "laptop"]).await;
+        w.cli_ok("laptop", &["init", "--skip-recovery-check", "--name", "laptop"]).await;
         // FP-11.2-02：带着 A 刷新几次，一直是 A
         let a = joining(w.app_screen("phone", None, false, None).await);
         for _ in 0..3 {
@@ -88,7 +88,7 @@ scenario! {
     nodes: ["laptop", "phone"],
     real: yes,
     run: |w: World| async move {
-        w.cli_ok("laptop", &["init", "--name", "laptop"]).await;
+        w.cli_ok("laptop", &["init", "--skip-recovery-check", "--name", "laptop"]).await;
         // FP-11.2-03：点「换一个加入码」
         let a = joining(w.app_screen("phone", None, false, None).await);
         let b = joining(w.app_screen("phone", Some(a.clone()), true, None).await);
@@ -132,7 +132,7 @@ scenario! {
     sim: (pending "仿真里碰头服务总在：在真实后端用 --rendezvous disabled 测"),
     real: yes,
     run: |w: World| async move {
-        w.cli_ok("laptop", &["init", "--name", "laptop"]).await;
+        w.cli_ok("laptop", &["init", "--skip-recovery-check", "--name", "laptop"]).await;
         // FP-11.2-05：没有碰头服务，只有长码和二维码
         w.restart("phone", &["--local-only", "--rendezvous", "disabled"]).await;
         let view = joining(w.app_screen("phone", None, false, None).await);
@@ -153,7 +153,7 @@ scenario! {
     nodes: ["laptop", "phone"],
     real: yes,
     run: |w: World| async move {
-        w.cli_ok("laptop", &["init", "--name", "laptop"]).await;
+        w.cli_ok("laptop", &["init", "--skip-recovery-check", "--name", "laptop"]).await;
         // 界面先拿了一个码；命令行 join 又换了一个；界面的换码刷新落在命令行 join 之后
         //（点「换一个加入码」后界面刷新与命令行交错）。管理设备批准的是命令行拿到的码。
         let ui_a = joining(w.app_screen("phone", None, false, None).await);
@@ -173,7 +173,7 @@ scenario! {
     nodes: ["laptop", "phone"],
     real: yes,
     run: |w: World| async move {
-        w.cli_ok("laptop", &["init", "--name", "laptop"]).await;
+        w.cli_ok("laptop", &["init", "--skip-recovery-check", "--name", "laptop"]).await;
         // 反过来：管理设备已经拿到界面换出的码，命令行 join 又换了一个。
         // 宽限期内，界面换出的码仍然能批准。
         let ui_a = joining(w.app_screen("phone", None, false, None).await);

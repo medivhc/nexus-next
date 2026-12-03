@@ -80,7 +80,9 @@ def round_(tmp, admin_bin, member_bin, label):
     for d in (a, b):
         d.start()
     try:
-        a.run("init")
+        # 新版本的 init 在非交互时必须显式跳过恢复码抄写校验（R144）；旧版本不认识这个参数。
+        init_help = subprocess.run([a.bin, "init", "--help"], capture_output=True, text=True).stdout
+        a.run("init", *(["--skip-recovery-check"] if "--skip-recovery-check" in init_help else []))
         code = b.run("join")["code"]
         a.run("device", "approve", code, "--name", "home")
         for d in (a, b):

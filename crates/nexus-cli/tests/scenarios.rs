@@ -71,7 +71,7 @@ scenario! {
     real: yes,
     run: |w: World| async move {
         let a = w.cli_ok("laptop", &["status"]).await;
-        w.cli_ok("laptop", &["init"]).await;
+        w.cli_ok("laptop", &["init", "--skip-recovery-check"]).await;
         let b = w.cli_ok("laptop", &["status"]).await;
         // 标识和启动时间不因查询或建立网络而改变
         assert_eq!(a["node_id"], b["node_id"]);
@@ -99,9 +99,9 @@ scenario! {
     real: yes,
     run: |w: World| async move {
         // When 在第一台设备上建立网络
-        let init = w.cli_ok("laptop", &["init", "--name", "laptop"]).await;
+        let init = w.cli_ok("laptop", &["init", "--skip-recovery-check", "--name", "laptop"]).await;
         // Then 得到根身份和一次性的恢复码
-        assert_eq!(keys(&init), ["name", "node_id", "recovery_code", "root", "schema"]);
+        assert_eq!(keys(&init), ["name", "node_id", "recovery_check", "recovery_code", "root", "schema"]);
         let rc = init["recovery_code"].as_str().unwrap();
         assert!(rc.len() == 64 && rc.bytes().all(|b| b.is_ascii_hexdigit()));
         assert_ne!(init["root"], init["node_id"], "根身份和设备身份必须是两把不同的密钥");
@@ -111,7 +111,7 @@ scenario! {
         assert_eq!(me["roster_version"], 1);
         assert_eq!(devices(&w.cli_ok("laptop", &["ls"]).await), [("laptop".into(), true)]);
         // And 不能再建一次
-        let again = w.cli("laptop", &["init", "--json"]).await;
+        let again = w.cli("laptop", &["init", "--skip-recovery-check", "--json"]).await;
         assert_eq!(again.code, 106);
         assert_eq!(error_kind(&again.stderr), "invalid_state");
     },
@@ -145,7 +145,7 @@ scenario! {
     nodes: ["laptop", "home"],
     real: yes,
     run: |w: World| async move {
-        w.cli_ok("laptop", &["init", "--name", "laptop"]).await;
+        w.cli_ok("laptop", &["init", "--skip-recovery-check", "--name", "laptop"]).await;
         // Given home 先后生成了三个加入码（刚被换下的上一个码有宽限期，见 JOIN_CODE_GRACE_MS）
         let a = w.cli_ok("home", &["join"]).await["code"].as_str().unwrap().to_string();
         let _graced = w.cli_ok("home", &["join"]).await["code"].as_str().unwrap().to_string();
@@ -481,7 +481,7 @@ scenario! {
     nodes: ["laptop"],
     real: yes,
     run: |w: World| async move {
-        w.cli_ok("laptop", &["init", "--name", "laptop"]).await;
+        w.cli_ok("laptop", &["init", "--skip-recovery-check", "--name", "laptop"]).await;
         let out = w.cli("laptop", &["exec", "laptop", "--", "echo", "hi"]).await;
         assert_eq!((out.code, out.stdout.as_str()), (0, "hi\n"), "stderr: {}", out.stderr);
     },
@@ -532,7 +532,7 @@ scenario! {
     nodes: ["laptop", "home", "office"],
     real: yes,
     run: |w: World| async move {
-        w.cli_ok("laptop", &["init"]).await;
+        w.cli_ok("laptop", &["init", "--skip-recovery-check"]).await;
         let home = w.cli_ok("home", &["join"]).await;
         let office = w.cli_ok("office", &["join"]).await;
         let home_args = ["device", "approve", home["code"].as_str().unwrap(), "--name", "home"];

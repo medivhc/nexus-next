@@ -35,7 +35,7 @@ scenario! {
             ("http://disc-cli-a.sim".to_string(), None, "http://disc-cli-b.sim".to_string(), None)
         };
 
-        let init = w.cli_ok("admin", &["init", "--name", "admin"]).await;
+        let init = w.cli_ok("admin", &["init", "--skip-recovery-check", "--name", "admin"]).await;
         let net_id = init["root"].as_str().unwrap().to_string();
 
         // 默认官方生产发现服务尚未部署
@@ -151,7 +151,7 @@ scenario! {
     nodes: ["admin", "late"],
     real: (pending "推进时间 11 分钟验证过期：只在仿真里测"),
     run: |w: World| async move {
-        w.cli_ok("admin", &["init", "--name", "admin"]).await;
+        w.cli_ok("admin", &["init", "--skip-recovery-check", "--name", "admin"]).await;
         let inv = w.cli_ok("admin", &["enroll", "invite", "--discovery", "http://disc-exp.sim"]).await;
         let invite = inv["invite"].as_str().unwrap().to_string();
 

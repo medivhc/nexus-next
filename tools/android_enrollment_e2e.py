@@ -255,7 +255,7 @@ def host_fixture(stack, args, work, proof):
             raise RuntimeError(f"admin {' '.join(cmd)} 失败（{p.returncode}）：{p.stdout}{p.stderr}")
         return json.loads(p.stdout)
 
-    admin("init", "--name", "admin")
+    admin("init", "--skip-recovery-check", "--name", "admin")
     admin("publish", "web", "--port", str(http.server_port), "--proto", "http")
     admin("service", "health-check", "web", "--http-path", "/health")
     return r_url, disc_url, admin, records

@@ -233,6 +233,22 @@ fn main() {
             Cmd::Drive { cmd: nexus_cli::drive::DriveCmd::Mount { path, dir, record } } => {
                 mount::run(path, dir, record.as_deref(), &data_dir, UnixCtl::new(&data_dir, agent.clone()).with_reason(cli.reason.clone()), &mut Terminal).await
             }
+            // 恢复码的抄写校验（R144）：只在终端里、没有 --json、也没有显式跳过时交互；其他情况由 run_client 处理。
+            cmd @ (Cmd::Init { skip_recovery_check: false, json: false, .. }
+            | Cmd::RotateRoot { skip_recovery_check: false, json: false })
+                if io::stdin().is_terminal() && io::stdout().is_terminal() =>
+            {
+                let ctl = UnixCtl::new(&data_dir, agent.clone()).with_reason(cli.reason.clone());
+                let mut ask = |_: &str| {
+                    let _ = io::stdout().flush();
+                    let mut line = String::new();
+                    match io::stdin().read_line(&mut line) {
+                        Ok(0) | Err(_) => None,
+                        Ok(_) => Some(line),
+                    }
+                };
+                nexus_cli::run_recovery_interactive(cmd, &ctl, &mut Terminal, &mut ask).await
+            }
             cmd @ Cmd::Ssh { .. } if io::stdin().is_terminal() && io::stdout().is_terminal() => {
                 let ctl = UnixCtl::new(&data_dir, agent.clone()).with_reason(cli.reason.clone());
                 interactive_ssh(cmd, &ctl).await

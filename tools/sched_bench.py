@@ -154,7 +154,7 @@ class Bench:
         return p
 
     def build_network(self):
-        self.cli("home", "init", "--name", "home")
+        self.cli("home", "init", "--skip-recovery-check", "--name", "home")
         code = self.cli("laptop", "join")["code"]
         self.cli("home", "device", "approve", code, "--name", "laptop")
         self.in_ns("home", SOURCE, 9100)

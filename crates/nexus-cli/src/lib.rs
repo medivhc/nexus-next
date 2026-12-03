@@ -162,10 +162,16 @@ pub enum Cmd {
         anchor: Box<AnchorArgs>,
     },
     /// 在第一台设备上建立你的网络
+    ///
+    /// 在终端里运行时，显示恢复码后要求你回填一遍确认抄对了（R144）。脚本或带 --json 运行时不会提示输入，
+    /// 必须显式加 --skip-recovery-check 并自行把输出里的 recovery_code 离线保存，否则拒绝运行、什么都不改。
     Init {
         /// 这台设备在网络中的名字
         #[arg(long)]
         name: Option<String>,
+        /// 不做恢复码的抄写校验（非交互/自动化运行时必须显式给出）；之后可以用 `nexus recovery confirm` 补做
+        #[arg(long)]
+        skip_recovery_check: bool,
         #[arg(long)]
         json: bool,
     },
@@ -425,9 +431,19 @@ pub enum Cmd {
         cmd: VaultCmd,
     },
     /// 在管理设备上轮换网络的根密钥并生成新恢复码（无需重建网络，旧恢复码与旧根签发的 agent 立即失效）
+    ///
+    /// 和 init 一样：终端里要求回填新恢复码确认；脚本或带 --json 运行时必须显式加 --skip-recovery-check。
     RotateRoot {
+        /// 不做新恢复码的抄写校验（非交互/自动化运行时必须显式给出）
+        #[arg(long)]
+        skip_recovery_check: bool,
         #[arg(long)]
         json: bool,
+    },
+    /// 恢复码的抄写校验（R144）：在管理设备上补做确认
+    Recovery {
+        #[command(subcommand)]
+        cmd: RecoveryCmd,
     },
     /// 登记、列出、撤销用于网页登录的通行密钥
     Web {
@@ -738,6 +754,17 @@ pub enum ShareCmd {
     Revoke {
         /// 分享编号（8 位十六进制）
         id: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum RecoveryCmd {
+    /// 从标准输入读你抄下的恢复码，与本网络当前的恢复码一致则记为已确认（`nexus status` 里可见）。
+    ///
+    /// 恢复码不放在命令行参数里，免得进入 shell 历史：例如 `nexus recovery confirm < 抄写.txt`，或运行后输入再按 Ctrl-D。
+    Confirm {
         #[arg(long)]
         json: bool,
     },
@@ -1600,9 +1627,25 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             (CtlRequest::Interfaces { set }, *json)
         }
         Cmd::Status { node: Some(n), json } => (CtlRequest::RemoteStatus { node: n.clone() }, *json),
-        Cmd::Init { name, json } => (CtlRequest::Init { name: name.clone() }, *json),
+        // 这里是非交互的入口（交互式见 run_recovery_interactive）：抄写校验必须显式跳过（R144）。
+        Cmd::Init { skip_recovery_check: false, .. } | Cmd::RotateRoot { skip_recovery_check: false, .. } => {
+            let fix = skip_recovery_fix(cmd);
+            let line = json!({
+                "error": "recovery_check_required",
+                "message": format!("{RECOVERY_CHECK_REQUIRED}。修复：{fix}"),
+                "fix": fix,
+            });
+            sink.err(format!("{line}\n").as_bytes());
+            return EXIT_USAGE;
+        }
+        Cmd::Init { name, json, .. } => (CtlRequest::Init { name: name.clone() }, *json),
         Cmd::Recover { code, json } => (CtlRequest::Recover { code: code.clone() }, *json),
-        Cmd::RotateRoot { json } => (CtlRequest::RootRotate, *json),
+        Cmd::RotateRoot { json, .. } => (CtlRequest::RootRotate, *json),
+        Cmd::Recovery { cmd: RecoveryCmd::Confirm { json } } => {
+            let mut buf = Vec::new();
+            let _ = stdin.read_to_end(&mut buf).await;
+            (CtlRequest::RecoveryAck { code: Some(String::from_utf8_lossy(&buf).into_owned()) }, *json)
+        }
         Cmd::Join { via: None, json } => (CtlRequest::JoinStart, *json),
         Cmd::Device { cmd: DeviceCmd::Approve { code, name, json } } => {
             (CtlRequest::Approve { code: code.clone(), name: name.clone() }, *json)
@@ -2265,6 +2308,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             }
         }
         CtlResponse::RootRotated(r) => {
+            let _ = call(ctl, CtlRequest::RecoveryAck { code: None }).await;
             let v = json!({
                 "schema": JSON_SCHEMA,
                 "old_root": nexus_core_proto::NodeId(r.old_root.0).to_string(),
@@ -2273,16 +2317,22 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 "roster_version": r.roster_version,
                 "pushed": r.pushed,
                 "unreachable": r.unreachable,
+                "recovery_check": "skipped",
             });
             if json {
                 doc(v)
             } else {
                 format!(
-                    "已轮换网络根密钥（名册版本 {}，已通知 {} 台设备）。\n\n新恢复码（只显示这一次，请离线保存；旧恢复码已失效）：\n  {}\n",
-                    r.roster_version, r.pushed, r.recovery_code
+                    "{}\n已按 --skip-recovery-check 跳过抄写校验；保存好之后可以用 `nexus recovery confirm` 补做确认。\n",
+                    rotate_code_text(&r)
                 )
             }
         }
+        CtlResponse::RecoveryReadiness(r) => match r {
+            None => return fail(sink, EXIT_INVALID_STATE, "invalid_state", "本机不是管理设备"),
+            Some(r) if json => doc(json!({ "schema": JSON_SCHEMA, "recovery": recovery_json(&r) })),
+            Some(r) => format!("{}\n", recovery_text(&r)),
+        },
         CtlResponse::WebEnroll(r) => {
             if json {
                 doc(json!({ "schema": JSON_SCHEMA, "label": r.label, "url": r.url, "expires_at_ms": r.expires_at.0 }))
@@ -2930,6 +2980,14 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 Cmd::Status { node: None, .. } => Some(autostart::supervisor()),
                 _ => None,
             };
+            // 管理设备上的恢复就绪（R145）；成员、agent、旧版本常驻程序都没有。
+            let recovery = match cmd {
+                Cmd::Status { node: None, .. } => match call(ctl, CtlRequest::RecoveryStatus).await {
+                    Ok(CtlResponse::RecoveryReadiness(r)) => r,
+                    _ => None,
+                },
+                _ => None,
+            };
             if json {
                 let mut v = status_json(&r);
                 if let Some(t) = &tun {
@@ -2940,6 +2998,9 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                     v["supervisor_definition"] = json!(sup.definition.as_ref().map(|p| p.display().to_string()));
                     v["supervisor_linger"] = json!(sup.linger);
                     v["supervisor_next_steps"] = json!(sup.next_steps);
+                }
+                if let Some(rec) = &recovery {
+                    v["recovery"] = recovery_json(rec);
                 }
                 doc(v)
             } else {
@@ -2956,24 +3017,31 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                         out.push_str(&format!("  下一步：没有登录会话时也运行，请执行 {step}\n"));
                     }
                 }
+                if let Some(rec) = &recovery {
+                    out.push_str(&format!("  {}\n", recovery_text(rec)));
+                }
                 out
             }
         }
         CtlResponse::List(entries) => if json { list_json(&entries) } else { list_text(&entries) },
         CtlResponse::Init(r) => {
+            // 走到这里说明显式跳过了抄写校验（R144）：记下来，`nexus status` 里可见。
+            let _ = call(ctl, CtlRequest::RecoveryAck { code: None }).await;
             let v = json!({
                 "schema": JSON_SCHEMA,
                 "name": r.name,
                 "node_id": r.node_id.to_string(),
                 "root": nexus_core_proto::NodeId(r.root.0).to_string(),
                 "recovery_code": r.recovery_code,
+                "recovery_check": "skipped",
             });
             if json {
                 doc(v)
             } else {
                 format!(
-                    "已建立网络，本机 {} 是管理设备。\n\n恢复码（只显示这一次，请离线保存。管理设备丢了时，在任何一台还在的设备上 `nexus recover <恢复码>`）：\n  {}\n\n在另一台设备上运行 `nexus join`，再回到这里用 `nexus device approve <加入码>` 批准它。\n",
-                    r.name, r.recovery_code
+                    "{}\n已按 --skip-recovery-check 跳过抄写校验；保存好之后可以用 `nexus recovery confirm` 补做确认。\n\n{}",
+                    init_code_text(&r.name, &r.recovery_code),
+                    INIT_NEXT_STEP
                 )
             }
         }
@@ -4510,6 +4578,181 @@ fn report_fields(r: &StatusReport) -> serde_json::Map<String, Value> {
         Value::Object(m) => m,
         _ => unreachable!(),
     }
+}
+
+const RECOVERY_CHECK_REQUIRED: &str = "这条命令会生成只显示一次的恢复码。没有终端（或带 --json）时无法让你回填确认：\
+请在终端里直接运行；脚本或自动化里请显式加 --skip-recovery-check，并自行把输出里的 recovery_code 离线保存。本机没有任何改动";
+
+/// 缺 `--skip-recovery-check` 时可以直接复制运行的命令（R144）。
+fn skip_recovery_fix(cmd: &Cmd) -> String {
+    let mut fix = match cmd {
+        Cmd::Init { name, .. } => {
+            let mut f = "nexus init --skip-recovery-check".to_string();
+            if let Some(n) = name {
+                f.push_str(&format!(" --name {n}"));
+            }
+            f
+        }
+        _ => "nexus rotate-root --skip-recovery-check".to_string(),
+    };
+    if matches!(cmd, Cmd::Init { json: true, .. } | Cmd::RotateRoot { json: true, .. }) {
+        fix.push_str(" --json");
+    }
+    fix
+}
+
+const INIT_NEXT_STEP: &str = "在另一台设备上运行 `nexus join`，再回到这里用 `nexus device approve <加入码>` 批准它。\n";
+
+/// 带外离线保存的引导（R144）。
+const OFFLINE_SAVE_HINT: &str = "请现在就离线保存：写在纸上或打印出来，或存进离线的密码管理器。\
+不要截图同步到云、不要发到聊天里、也不要存进 Vault——任何拿到它的人都能接管整个网络。";
+
+fn init_code_text(name: &str, code: &str) -> String {
+    format!(
+        "已建立网络，本机 {name} 是管理设备。\n\n恢复码（只显示这一次。管理设备丢了时，在任何一台还在的设备上 `nexus recover <恢复码>`）：\n  {code}\n\n{OFFLINE_SAVE_HINT}\n"
+    )
+}
+
+fn rotate_code_text(r: &nexus_wire::RootRotateReport) -> String {
+    format!(
+        "已轮换网络根密钥（名册版本 {}，已通知 {} 台设备）。\n\n新恢复码（只显示这一次；旧恢复码已失效）：\n  {}\n\n{OFFLINE_SAVE_HINT}\n",
+        r.roster_version, r.pushed, r.recovery_code
+    )
+}
+
+fn recovery_json(r: &nexus_wire::RecoveryReadiness) -> Value {
+    json!({
+        "state": r.state.as_str(),
+        "generated_at_ms": r.generated_at.map(|t| t.0),
+        "checked_at_ms": r.checked_at.map(|t| t.0),
+        "next_step": recovery_next_step(r.state),
+    })
+}
+
+/// 恢复码没有确认时的下一步（R144、R145）：`nexus status` 与 `nexus doctor` 共用。
+pub(crate) fn recovery_next_step(state: nexus_wire::RecoveryCheck) -> Option<&'static str> {
+    use nexus_wire::RecoveryCheck;
+    match state {
+        RecoveryCheck::Confirmed => None,
+        RecoveryCheck::Skipped => Some(
+            "确认已离线保存后运行 `nexus recovery confirm < 副本文件`（或运行后输入恢复码、按 Ctrl-D）；\
+             没有可靠的副本就立即运行 `nexus rotate-root` 生成新的恢复码",
+        ),
+        RecoveryCheck::Unconfirmed | RecoveryCheck::Unknown => Some(
+            "手里有抄写的副本就运行 `nexus recovery confirm < 副本文件`（或运行后输入恢复码、按 Ctrl-D）；\
+             没有可靠的副本就立即运行 `nexus rotate-root` 生成新的恢复码",
+        ),
+    }
+}
+
+fn recovery_text(r: &nexus_wire::RecoveryReadiness) -> String {
+    use nexus_wire::RecoveryCheck;
+    let generated = r.generated_at.map(|t| format!("，生成于 {}", local_time(t.0))).unwrap_or_default();
+    let state = match r.state {
+        RecoveryCheck::Confirmed => format!("恢复码：已确认抄写{generated}"),
+        RecoveryCheck::Skipped => format!("恢复码：跳过了抄写校验{generated}"),
+        RecoveryCheck::Unconfirmed => format!("恢复码：尚未确认抄写{generated}"),
+        RecoveryCheck::Unknown => "恢复码：不知道是否已保存（旧版本生成的）".to_string(),
+    };
+    match recovery_next_step(r.state) {
+        Some(next) => format!("{state}\n    下一步：{next}"),
+        None => state,
+    }
+}
+
+/// 在终端里交互运行 `nexus init` / `nexus rotate-root`（R144）：显示恢复码与离线保存引导，
+/// 清屏后要求回填一遍确认，不一致可以重试。
+///
+/// `ask` 读一行用户输入，输入结束时返回空；参数是到目前为止输出的全部内容，
+/// 真实终端用不到它，测试用它模拟看着屏幕抄写的人。
+pub async fn run_recovery_interactive<C: Ctl, K: Sink>(
+    cmd: &Cmd,
+    ctl: &C,
+    sink: &mut K,
+    ask: &mut dyn FnMut(&str) -> Option<String>,
+) -> i32 {
+    const ATTEMPTS: usize = 5;
+    let req = match cmd {
+        Cmd::Init { name, .. } => CtlRequest::Init { name: name.clone() },
+        Cmd::RotateRoot { .. } => CtlRequest::RootRotate,
+        _ => return fail(sink, EXIT_USAGE, "usage", "只有 init 和 rotate-root 需要抄写校验"),
+    };
+    let shown = match call(ctl, req).await {
+        Err(e) => {
+            return fail(sink, EXIT_DAEMON_UNREACHABLE, "daemon_unreachable", &format!("连不上本机的常驻程序（{e}）{DAEMON_HINT}"))
+        }
+        Ok(CtlResponse::Error(e)) => return fail_wire(sink, &e),
+        Ok(CtlResponse::Init(r)) => init_code_text(&r.name, &r.recovery_code),
+        Ok(CtlResponse::RootRotated(r)) => rotate_code_text(&r),
+        Ok(_) => return fail(sink, EXIT_INTERNAL, "internal", "常驻程序的回应无法理解"),
+    };
+    let mut transcript = String::new();
+    let say = |sink: &mut K, transcript: &mut String, text: &str| {
+        sink.out(text.as_bytes());
+        transcript.push_str(text);
+    };
+    // 显示恢复码，抄好后按回车清屏（清掉回滚区：确认的是抄下来的副本，而不是屏幕）。输入结束时返回 false。
+    let show = |sink: &mut K, transcript: &mut String, ask: &mut dyn FnMut(&str) -> Option<String>| -> bool {
+        say(sink, transcript, &shown);
+        say(sink, transcript, "\n抄写好后按回车：恢复码会从屏幕上清除，然后请照着你的副本输入一遍确认。");
+        if ask(transcript).is_none() {
+            return false;
+        }
+        say(sink, transcript, "\x1b[2J\x1b[3J\x1b[H");
+        true
+    };
+    let mut confirmed = false;
+    let mut left = ATTEMPTS;
+    let mut open = show(sink, &mut transcript, ask);
+    while open && left > 0 {
+        say(sink, &mut transcript, "请输入恢复码（空格和 - 可有可无；输入 show 重新显示恢复码；直接回车放弃）：");
+        let Some(line) = ask(&transcript).filter(|l| !l.trim().is_empty()) else { break };
+        if matches!(line.trim().to_ascii_lowercase().as_str(), "show" | "s" | "显示") {
+            // 重新显示不算一次尝试；仍然要回填正确才算确认。
+            open = show(sink, &mut transcript, ask);
+            continue;
+        }
+        match call(ctl, CtlRequest::RecoveryAck { code: Some(line) }).await {
+            Ok(CtlResponse::RecoveryReadiness(_)) => {
+                confirmed = true;
+                break;
+            }
+            Ok(CtlResponse::Error(e)) if e.code == ErrorCode::InvalidInput => {
+                left -= 1;
+                let more = if left > 0 {
+                    format!("还可以再试 {left} 次；副本可能抄错了的话，输入 show 重新显示恢复码并订正副本。")
+                } else {
+                    String::new()
+                };
+                say(sink, &mut transcript, &format!("\n不一致：{}。{more}\n", e.message));
+            }
+            Ok(CtlResponse::Error(e)) => return fail_wire(sink, &e),
+            Ok(_) => return fail(sink, EXIT_INTERNAL, "internal", "常驻程序的回应无法理解"),
+            Err(e) => {
+                return fail(sink, EXIT_DAEMON_UNREACHABLE, "daemon_unreachable", &format!("连不上本机的常驻程序（{e}）{DAEMON_HINT}"))
+            }
+        }
+    }
+    if !confirmed {
+        sink.out(b"\n");
+        let what = if matches!(cmd, Cmd::Init { .. }) { "网络已经建立" } else { "新根密钥已经生效" };
+        return fail(
+            sink,
+            EXIT_INVALID_INPUT,
+            "recovery_unconfirmed",
+            &format!(
+                "{what}，但恢复码尚未确认抄写。下一步：{}",
+                recovery_next_step(nexus_wire::RecoveryCheck::Unconfirmed).unwrap_or_default()
+            ),
+        );
+    }
+    let mut done = "\n恢复码已确认，`nexus status` 里可以看到。请把副本放在与这台设备不同的地方。\n".to_string();
+    if matches!(cmd, Cmd::Init { .. }) {
+        done.push('\n');
+        done.push_str(INIT_NEXT_STEP);
+    }
+    sink.out(done.as_bytes());
+    0
 }
 
 fn status_json(r: &StatusReport) -> Value {

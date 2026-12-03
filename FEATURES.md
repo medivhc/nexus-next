@@ -767,6 +767,21 @@
 
 来源见 [docs/requirements-from-field-testing.md](docs/requirements-from-field-testing.md)。
 
+### R144 建网与轮换根密钥后的恢复码抄写校验
+- 状态：已实现（`PASS(sim)`、`PASS(real)`；交互式回填另在真实伪终端里驱动真实二进制验证 `PASS(real-pty)`，见 `tools/recovery_pty_check.py`）
+- 在终端里交互运行 `nexus init` / `nexus rotate-root` 时，显示恢复码和带外离线保存的引导（纸质或离线密码管理器，不截图同步、不发聊天、不存 Vault），
+  清屏后要求照着副本回填完整恢复码确认；不一致时说明并允许重试，可输入 `show` 重新显示恢复码订正副本（仍须回填正确）；
+  放弃时网络/新根已经生效，以退出码 107 提示恢复码尚未确认，并给出后路（有副本 `nexus recovery confirm`，没有可靠副本立即 `nexus rotate-root`）。
+- 非交互或带 `--json` 运行时不提示输入（R20）：必须显式带 `--skip-recovery-check`，否则在生成任何东西之前以退出码 102、错误 `recovery_check_required` 拒绝，并直接给出可复制的修复命令，本机状态不变（升级注意：脚本化的 init/rotate-root 要加这个参数）。
+- `nexus recovery confirm` 从标准输入读恢复码，补做确认；不一致或格式不对时失败（107）不改变记录，不是管理设备时失败（106）。
+- 验收与边界见 [需求与验收](docs/feature-points/recovery-readiness.md)。
+
+### R145 恢复码不进 Vault，管理设备显示恢复就绪
+- 状态：已实现（`PASS(sim)`、`PASS(real)`）
+- `nexus vault put` 的内容含有本网络当前的恢复码（忽略空白、`-` 和大小写）时拒绝写入（107）并说明原因，维持根信任锚与数据面的故障域隔离；没有绕过开关。
+- 管理设备上的 `nexus status`（含 `--json` 与 MCP）显示恢复就绪：恢复码是否已确认抄写（`confirmed` / `skipped` / `unconfirmed` / `unknown`）、最近一次生成时间与确认时间，未确认时给出下一步命令；`nexus doctor`（R94）在管理设备上同样检查，未确认记为警告；成员设备和查看其他设备时不显示。
+- 只记录状态与时间，不把恢复码明文或其片段写进恢复就绪记录。
+
 ### R146 daemon 系统级保活安装
 - 状态：已实现（实测需求 D8；Linux dry-run 生成与调用序列、前台冲突与回滚 `PASS(sim)`；真实 systemd/launchd/计划任务由 `.github/workflows/autostart.yml` 在 GitHub runner 上验证，结果以 CI 为准；实体 Mac/Windows `NOT_RUN`，见 [功能点与验收](docs/feature-points/daemon-autostart.md)）
 - `nexus daemon install [--user|--system] [常驻程序参数…]` 把常驻程序交给系统的服务管理器：Linux 生成并启用 systemd 单元（默认用户级，`--system` 需 root），macOS 生成 launchd plist（`KeepAlive`），Windows 注册计划任务（登录/开机启动，每 5 分钟看门狗：常驻程序没在运行就重新启动）；Linux/macOS 异常退出（含外部 `SIGTERM`）后自动重启，经服务管理器主动停止的不重启。

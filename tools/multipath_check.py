@@ -299,7 +299,7 @@ def main():
             n.start_relay()
         n.start("home")
         n.start("laptop")
-        n.cli("home", "init", "--name", "home")
+        n.cli("home", "init", "--skip-recovery-check", "--name", "home")
         code = n.cli("laptop", "join")["code"]
         n.cli("home", "device", "approve", code, "--name", "laptop")
 
