@@ -20,7 +20,7 @@ pub use service_health::{ServiceHealth, ServiceHealthCheck, ServiceHealthError, 
 /// 规则见 docs/protocol.md。
 pub const WIRE_VERSION: u16 = 19;
 /// 次版本：同一主版本内只增加请求、回应和错误码，已有的编码不变（M7.1）。
-pub const WIRE_MINOR: u16 = 12;
+pub const WIRE_MINOR: u16 = 14;
 /// 单帧上限。超过即视为协议错误。
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -1130,6 +1130,8 @@ pub enum CtlRequest {
     HostGroupSet { label: Option<String> },
     /// 本机网段与监听端口自检（R149）。回应 `LocalNetwork`。
     LocalNetwork,
+    /// 本机当前生效的策略版本、管理来源与待确认变更（R153）。回应 `ManagedPolicyStatus`。
+    ManagedPolicyStatus,
 }
 
 /// 自适应选路里的一个目标（R108）。
@@ -1290,6 +1292,7 @@ pub enum CtlResponse {
     RecoveryReadiness(Option<RecoveryReadiness>),
     NodeProfile(NodeProfile),
     LocalNetwork(LocalNetworkReport),
+    ManagedPolicyStatus(management::PolicyStatus),
 }
 
 /// 生成的私有网络入网邀请报告（R122、R123）。

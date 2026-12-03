@@ -399,6 +399,35 @@ fn encoded_samples() -> BTreeMap<&'static str, Vec<u8>> {
     // 19.8（M12.4）：裁决多了「记住拒绝」。
     let deny_for = Request::ApprovalDecide { id: "0a1b2c3d".into(), decision: Decision::DenyFor { note: "今天别动 home".into(), ttl_ms: 600_000 } };
     out.insert("request.approval_decide_deny_for", postcard::to_allocvec(&deny_for).unwrap());
+    // 19.14（R154）：R124 只读状态的启动参数视图，嵌套在 `Managed` 里，追加在 `StateView`/`ManagedState` 末尾。
+    let runtime = Request::Managed(management::ManagedRequest::GetState {
+        view: management::StateView::Runtime,
+        limit: 50,
+        flow_cursor: None,
+    });
+    out.insert("request.managed_state_runtime", postcard::to_allocvec(&runtime).unwrap());
+    let runtime = Response::Managed(management::ManagedResponse::State(management::ManagedState::Runtime {
+        observed_at: Timestamp(5_000),
+        launch: Some(management::DaemonLaunch {
+            started_at: Timestamp(4_000),
+            version: "0.5.0".into(),
+            supervisor: "systemd-user".into(),
+            params: vec![management::LaunchParam { key: "relay".into(), value: "https://relay.example/".into() }],
+            pending_restart: vec![management::PendingRestart {
+                kind: "supervisor_args".into(),
+                detail: "relay".into(),
+                next_step: Some("systemctl --user restart nexus.service".into()),
+            }],
+        }),
+        unavailable: None,
+    }));
+    out.insert("response.managed_state_runtime", postcard::to_allocvec(&runtime).unwrap());
+    let unavailable = Response::Managed(management::ManagedResponse::State(management::ManagedState::Runtime {
+        observed_at: Timestamp(5_000),
+        launch: None,
+        unavailable: Some("android".into()),
+    }));
+    out.insert("response.managed_state_runtime_unavailable", postcard::to_allocvec(&unavailable).unwrap());
     for (n, r) in response_samples() {
         out.insert(n, postcard::to_allocvec(&r).unwrap());
     }

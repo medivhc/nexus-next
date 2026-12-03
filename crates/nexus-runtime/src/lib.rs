@@ -1806,6 +1806,7 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::NodeProfile => Ok(CtlResponse::NodeProfile(self.node_profile())),
             CtlRequest::HostGroupSet { label } => self.ctl_host_group_set(label),
             CtlRequest::LocalNetwork => Ok(CtlResponse::LocalNetwork(self.local_network())),
+            CtlRequest::ManagedPolicyStatus => self.managed_policy_status().map(CtlResponse::ManagedPolicyStatus),
         };
         let _ = server.tx.send(result.unwrap_or_else(CtlResponse::Error)).await;
     }
@@ -1867,6 +1868,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 | CtlRequest::ManagedGrantList
                 | CtlRequest::ManagedApply { .. }
                 | CtlRequest::ManagedPolicyPending
+                | CtlRequest::ManagedPolicyStatus
                 | CtlRequest::ManagedPolicyConfirm { .. }
                 | CtlRequest::DiscoveryStatus
                 | CtlRequest::DiscoveryMigrate { .. }

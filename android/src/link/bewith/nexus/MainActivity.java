@@ -104,6 +104,10 @@ public class MainActivity extends Activity {
     private TextView vpnBadge;
     private TextView vpnSubtext;
     private TextView proxyEngineStatusText;
+    // R153：当前生效的策略版本与管理来源（首页、应用分流页同一行）与提醒开关
+    private TextView policyBannerHome;
+    private TextView policyBannerApps;
+    private CheckBox policyNoticeSwitch;
     private Button vpnToggleButton;
     private Button btnModeBalanced;
     private Button btnModePowerSave;
@@ -440,8 +444,25 @@ public class MainActivity extends Activity {
             styleButton(vpnToggleButton, COLOR_PRIMARY, Color.WHITE);
         }
         updateProxyEngineSummaryUi();
+        updatePolicyBanner(running);
         updatePowerModeUi();
         updateKeepaliveUi();
+    }
+
+    /** R153：横幅文字由核心给出（PolicyNotifier 每 5 秒刷新），这里只显示。 */
+    private void updatePolicyBanner(boolean running) {
+        String text = PolicyNotifier.banner;
+        if (!running) {
+            text = "联网策略：VPN 未启动时不接收远程下发";
+        } else if (text == null || text.isEmpty()) {
+            text = "联网策略：正在读取…";
+        }
+        if (policyBannerHome != null) {
+            policyBannerHome.setText(text);
+        }
+        if (policyBannerApps != null) {
+            policyBannerApps.setText(text);
+        }
     }
 
     private void updateProxyEngineSummaryUi() {
@@ -707,6 +728,20 @@ public class MainActivity extends Activity {
         vpnSubtext = makeText(vpnCard, "vpn_subtext", 13, false, COLOR_MUTED);
         proxyEngineStatusText = makeText(vpnCard, "proxy_engine_status", 12, false, COLOR_MUTED);
         proxyEngineStatusText.setPadding(0, 8, 0, 0);
+        policyBannerHome = makeText(vpnCard, "policy_banner", 12, false, COLOR_MUTED);
+        policyBannerHome.setPadding(0, 8, 0, 0);
+        policyNoticeSwitch = new CheckBox(this);
+        policyNoticeSwitch.setText("策略到达提醒（管理设备下发的策略生效或需要你确认时发通知）");
+        policyNoticeSwitch.setTextSize(12);
+        policyNoticeSwitch.setContentDescription("policy_notice_switch");
+        policyNoticeSwitch.setChecked(PolicyNotifier.enabled(this));
+        policyNoticeSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                PolicyNotifier.setEnabled(MainActivity.this, isChecked);
+            }
+        });
+        vpnCard.addView(policyNoticeSwitch);
         vpnToggleButton = new Button(this);
         vpnToggleButton.setAllCaps(false);
         vpnToggleButton.setContentDescription("vpn_toggle");
@@ -840,6 +875,8 @@ public class MainActivity extends Activity {
         makeText(routesCard, "app_routes_title", 16, true, COLOR_TEXT).setText("当前按应用出口配置（R112）");
         makeText(routesCard, "app_routes_desc", 12, false, COLOR_MUTED)
             .setText("为指定应用强制走某台设备出口或 SOCKS5 时，VPN 会接管未绕过应用的 IPv4/IPv6 并按应用分流；点击已有项可直接修改或恢复默认。");
+        policyBannerApps = makeText(routesCard, "policy_banner_apps", 12, true, COLOR_PRIMARY);
+        policyBannerApps.setPadding(0, 8, 0, 0);
         appRoutesListContainer = new LinearLayout(this);
         appRoutesListContainer.setOrientation(LinearLayout.VERTICAL);
         appRoutesListContainer.setPadding(0, 8, 0, 8);

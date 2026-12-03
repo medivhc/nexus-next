@@ -101,6 +101,7 @@ public class NexusVpnService extends VpnService {
     private ParcelFileDescriptor tun;
     /** 审批通知（M12.3）：VPN 运行时轮询。 */
     private ApprovalNotifier approvals;
+    private PolicyNotifier policyNotices;
     private final Handler main = new Handler(Looper.getMainLooper());
     private Runnable pendingStart;
     private volatile Map<String, String> appRoutes = Collections.emptyMap();
@@ -299,6 +300,10 @@ public class NexusVpnService extends VpnService {
                 approvals = new ApprovalNotifier(this);
             }
             approvals.start();
+            if (policyNotices == null) {
+                policyNotices = new PolicyNotifier(this);
+            }
+            policyNotices.start();
             startStatus();
             Log.i(TAG, "已启动：" + name);
             return true;
@@ -944,6 +949,9 @@ public class NexusVpnService extends VpnService {
         capture = null;
         if (approvals != null) {
             approvals.stop();
+        }
+        if (policyNotices != null) {
+            policyNotices.stop();
         }
         if (cm != null) {
             ConnectivityManager.NetworkCallback previous = watch;

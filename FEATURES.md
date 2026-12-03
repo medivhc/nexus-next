@@ -3,13 +3,13 @@
 本文档只描述系统对外可观察的行为，不描述实现方式。每条需求有一个稳定的编号，
 测试用 `covers` 标注它验证了哪些编号，`tools/check.py` 检查两者是否对得上。
 
-范围：阶段 0–5（节点与设备、终端、agent、网页节点、统一网络、文件、多路径），以及之后的易用性改进（M6）、日常可用（M7）、网页节点补齐（M8：网页里浏览工作区、打开网页服务、硬件能力）、分享与凭据（M9：临时分享、Vault）、根密钥轮换与完整 MCP（M10）、远程桌面（M11.1）、Android 应用内加入（M11.2）、macOS / Windows 版本（M11.3）、多路径补齐（M11.4）和零散的已知限制（M11.5），跨设备随需审批（M12，R95–R99；M12.1 命令行、M12.2 网页、M12.3 Android 已实现；M12.4 审批补齐与 Vault 注入进程，R116–R118），网页服务里的 WebSocket 和流式回应（M13.1，R114、R115），网络运行时的日常替代与省电（N1、N2，R100–R104），DNS 改写、连接记录、HTTP 调试与选路（N3、N5、N6，R105–R110），经 SOCKS5 转发 UDP 和 Android 按应用选择出口（R111、R112），Product V1 的服务健康、单流归因与跨平台管理（R119–R121），设备审批入网与官方兼容/自建发现服务（R122–R123），跨平台节点管理与策略下发（R124–R125），连通性韧性：中继网格、Peer Transit、LAN Gateway 与连通性诊断（R126–R135），本地代理引擎与 Android 后台保活引导（R142–R143），以及实测需求补齐（R144–R149：恢复码抄写校验与恢复就绪、daemon 保活安装、Android VPN 真实状态与自动恢复、同机归属与能力标签、本机网段自检），共 143 条需求。R113 没有使用；R136–R141 为在途 PR #78 预留编号。状态注明对应的里程碑。
+范围：阶段 0–5（节点与设备、终端、agent、网页节点、统一网络、文件、多路径），以及之后的易用性改进（M6）、日常可用（M7）、网页节点补齐（M8：网页里浏览工作区、打开网页服务、硬件能力）、分享与凭据（M9：临时分享、Vault）、根密钥轮换与完整 MCP（M10）、远程桌面（M11.1）、Android 应用内加入（M11.2）、macOS / Windows 版本（M11.3）、多路径补齐（M11.4）和零散的已知限制（M11.5），跨设备随需审批（M12，R95–R99；M12.1 命令行、M12.2 网页、M12.3 Android 已实现；M12.4 审批补齐与 Vault 注入进程，R116–R118），网页服务里的 WebSocket 和流式回应（M13.1，R114、R115），网络运行时的日常替代与省电（N1、N2，R100–R104），DNS 改写、连接记录、HTTP 调试与选路（N3、N5、N6，R105–R110），经 SOCKS5 转发 UDP 和 Android 按应用选择出口（R111、R112），Product V1 的服务健康、单流归因与跨平台管理（R119–R121），设备审批入网与官方兼容/自建发现服务（R122–R123），跨平台节点管理与策略下发（R124–R125），连通性韧性：中继网格、Peer Transit、LAN Gateway 与连通性诊断（R126–R135），本地代理引擎与 Android 后台保活引导（R142–R143），以及实测需求补齐（R144–R149：恢复码抄写校验与恢复就绪、daemon 保活安装、Android VPN 真实状态与自动恢复、同机归属与能力标签、本机网段自检；R152–R154：远程单条规则快捷命令、Android 策略到达提示、启动参数可观测），共 146 条需求。R113 没有使用；R136–R141 为在途 PR #78 预留编号。状态注明对应的里程碑。
 用法见 `docs/manual.md`，各里程碑的功能点见 `docs/feature-points/`。
 
 ## 需求追踪入口（2026-12-02）
 
 - **[完整需求矩阵](docs/requirements-matrix.md)**：逐 R 编号关联 Issue、PR 和验收限制；本文件每条 `- 状态：` 是唯一权威实现状态，矩阵不得独立变更其定义。
-- 本交付实现 **143 条需求**。Product V1 的 R119–R121 在 [PR #65](https://github.com/medivhc/nexus-next/pull/65) 合入 `main`，各环境结果见 [验收记录](docs/feature-points/Product-v1-acceptance.md)；R122–R123 设计见 [PR #66](https://github.com/medivhc/nexus-next/pull/66)，实现与验收已在 [PR #67](https://github.com/medivhc/nexus-next/pull/67) 合入 `main@c150f07`（官方生产托管发现服务尚未部署，验收基于官方兼容模拟实例与自建发现实例）；R124–R125 在 [PR #71](https://github.com/medivhc/nexus-next/pull/71) 合入；R126–R135（连通性韧性）见 [PR #72 设计](docs/design-relay-mesh.md) 与 [功能点与验收](docs/feature-points/relay-mesh.md)；R142–R143 本地代理引擎（精简 `clash-rs`）与 Android 后台保活引导见 [需求与验收](docs/feature-points/local-proxy-engine.md)（实体手机 8h Doze/OEM 后台保活仍为 `BLOCKED(real-device)`）；R147 Android VPN 真实连接状态与断线自动恢复见 [需求与验收](docs/feature-points/android-vpn-state.md)（Android 外壳接线 `NOT_RUN`，真机 `BLOCKED(real-device)`）。
+- 本交付实现 **146 条需求**。Product V1 的 R119–R121 在 [PR #65](https://github.com/medivhc/nexus-next/pull/65) 合入 `main`，各环境结果见 [验收记录](docs/feature-points/Product-v1-acceptance.md)；R122–R123 设计见 [PR #66](https://github.com/medivhc/nexus-next/pull/66)，实现与验收已在 [PR #67](https://github.com/medivhc/nexus-next/pull/67) 合入 `main@c150f07`（官方生产托管发现服务尚未部署，验收基于官方兼容模拟实例与自建发现实例）；R124–R125 在 [PR #71](https://github.com/medivhc/nexus-next/pull/71) 合入；R126–R135（连通性韧性）见 [PR #72 设计](docs/design-relay-mesh.md) 与 [功能点与验收](docs/feature-points/relay-mesh.md)；R142–R143 本地代理引擎（精简 `clash-rs`）与 Android 后台保活引导见 [需求与验收](docs/feature-points/local-proxy-engine.md)（实体手机 8h Doze/OEM 后台保活仍为 `BLOCKED(real-device)`）；R147 Android VPN 真实连接状态与断线自动恢复见 [需求与验收](docs/feature-points/android-vpn-state.md)（Android 外壳接线 `NOT_RUN`，真机 `BLOCKED(real-device)`）。
 - **已有自动化基线**：[#46](https://github.com/medivhc/nexus-next/pull/46) 的 Android AOSP 模拟器双 App/切网回归已于 2026-11-29 合入；[#47](https://github.com/medivhc/nexus-next/issues/47) 跟踪出口与自适应选路安全测试；后续优先复用 sim、Linux netns、redroid、AOSP、CI runner 及可选 VPS。
 - **下一阶段开发与验收**：Product V1 的服务级测量、连接归因与统一 UI 见 [开发方案](docs/feature-points/Product-v1-diagnostics.md) / [#62](https://github.com/medivhc/nexus-next/issues/62)；设备审批入网与发现服务见 [规格与验收](docs/feature-points/device-enrollment-discovery.md) / [PR #67](https://github.com/medivhc/nexus-next/pull/67)；本期仅将可复现的模拟器、redroid、netns、容器、CI runner 和可选 VPS 测试作为完成门槛，不安排实体设备测试。
 - 新需求先注册 R 编号与验收行为，再关联开发 Issue、PR 和执行证据；不要仅凭 Issue 关闭或 PR 合并推断全量验收通过。
@@ -810,3 +810,21 @@
 - 状态：已实现（`PASS(sim)`、`PASS(real)`；TUN 启用时的 198.18 说明由单测覆盖，真实 TUN 需 CAP_NET_ADMIN 未跑）
 - `nexus status`（本机）给出本机网络自检：完整节点（TUN）是否启用、网段（默认 `198.18.0.0/16`）与名字服务地址（默认 `198.18.0.2`），常驻程序实际监听的入口（本人控制入口、agent 入口、统一入口 SOCKS5/HTTP 代理、成员中继、锚点），以及“`198.18.x.x` 是 Nexus 自己的 TUN 网段，不是 Clash fake-ip”这类说明；`--json` 给出结构化的 `local_network`。查看其他设备的状态时不包含这一节。
 - 自检列出与 Nexus 网段重叠的其他接口地址或系统路由（例如 Clash/Mihomo TUN 的 `198.18.0.0/15`）；`nexus doctor` 的 `tun_net` 检查在启用完整节点且网段重叠时给出警告和换网段（`--tun-net`）的下一步。
+
+### R152 远程单条规则快捷命令
+- 状态：已实现（`PASS(sim)`、`PASS(real)`：真实常驻程序间的预览、提交、过期版本拒绝、删除、回滚与授权；产品路径验收见功能点文档）
+- 管理设备用 `nexus manage rule ls|add|rm <设备> …` 与 `nexus manage rollback <设备>` 查看、增删目标的单条路由规则或回滚到上一版，语法沿用 `nexus route add/rm/ls`；
+  内部仍是读取当前快照 → 合并候选（只改路由规则，DNS、出口策略、按应用分流原样保留）→ 目标预检 → 签名提交，不绕过预检、版本检查与目标本机确认。
+- 不带 `--yes` 只显示目标版本、差异与预检结论，什么都不提交；带 `--yes` 才提交，重试幂等。读取后目标配置被改过时以退出码 106、`stale_revision` 拒绝且不提交；
+  `--expect-revision N` 保证提交的正是看过的那一版。新规则被前面的规则遮蔽时预览给出警告与 `--at` 提示；删除时序号或匹配不存在、有歧义则列出候选并失败。
+- 文本输出给人看，`--json` 给脚本；需要目标本机确认（扩大 Android VPN 接管）时提示去目标确认。验收见 [需求与验收](docs/feature-points/managed-node-enhancements.md)。
+
+### R153 Android 策略到达提示与生效版本显示
+- 状态：已实现（本机来源判定与 `manage status` `PASS(sim)`、`PASS(real)`；提示决策与文案纯逻辑单测 `PASS(sim)`；管理页确认区 `PASS(chromium)`；Android 外壳通知/开关/横幅 `NOT_RUN`，redroid 回归命令见功能点文档，真机 `BLOCKED(real-device)`）
+- 目标设备本机可以看到当前生效的策略版本与管理来源（默认 / 本机修改 / 哪台管理设备发布），以及等待本机确认的 VPN 接管变更：`nexus manage status`，Android 首页与应用分流页显示同一行。
+- Android 在远程策略生效或出现需要本机确认的 VPN 重建时发系统通知（首次启动不为旧版本补发，本机修改不提示）；“需要你确认”点开进入管理页的本机确认区，处理后通知撤掉；首页可关闭这类提醒，关闭后横幅照常显示。
+
+### R154 常驻程序启动参数与待重启状态可观测
+- 状态：已实现（协议 19.14；`PASS(sim)`、`PASS(real)`：参数摘要、脱敏、待重启比较与授权；真实 systemd 下的替换二进制判定 `NOT_RUN`）
+- 授权（读详细诊断）的管理设备用 `nexus manage state <设备> --view runtime` 读取目标常驻程序的启动参数摘要（relay、rendezvous、地址发现、TUN、统一入口、锚点、成员中继、LAN Gateway 等，URL 里的口令与查询串、联系邮箱等敏感值脱敏）、软件版本、启动时间与守护方式。
+- 给出“待重启生效”标记：系统级保活（R146）安装的参数与运行中的不同，或运行中的可执行文件已被替换，并给出下一步命令。只观测，不提供远程改参数，不混入策略热更新；没有启动参数的运行环境（如 Android 应用）写明原因。

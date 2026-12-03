@@ -8,6 +8,7 @@
 
 mod management;
 mod managed_platform;
+pub mod policy_notice;
 pub mod vpn_state;
 
 use jni::objects::{JBooleanArray, JClass, JObject, JObjectArray, JString, JValue};
@@ -401,6 +402,34 @@ pub fn vpn_status_json(data_dir: &std::path::Path, facts: &str) -> String {
         vpn_state::Core::Unreachable
     };
     serde_json::to_string(&vpn_state::view(&facts, &runtime, &core)).unwrap_or_else(|_| "{}".into())
+}
+
+/// 策略到达提示与生效版本横幅（R153）：`memory` 是上次返回的 `memory`（第一次为空串），`enabled` 是首页的提醒开关。
+/// 只读：经控制套接字问一次 `ManagedPolicyStatus`（3 秒超时）。
+pub fn policy_notice_json(data_dir: &std::path::Path, memory: &str, enabled: bool) -> String {
+    let memory: policy_notice::Memory = serde_json::from_str(memory).unwrap_or_default();
+    match ctl_request_timeout(data_dir, nexus_wire::CtlRequest::ManagedPolicyStatus, std::time::Duration::from_secs(3)) {
+        Ok(nexus_wire::CtlResponse::ManagedPolicyStatus(status)) => {
+            let plan = policy_notice::plan(&status, &memory, enabled);
+            serde_json::json!({ "ok": true, "plan": plan }).to_string()
+        }
+        Ok(nexus_wire::CtlResponse::Error(e)) => serde_json::json!({ "ok": false, "error": e.message }).to_string(),
+        Ok(_) => serde_json::json!({ "ok": false, "error": "核心的回应无法理解" }).to_string(),
+        Err(e) => serde_json::json!({ "ok": false, "error": e }).to_string(),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativePolicyNotice(
+    mut env: JNIEnv,
+    _class: JClass,
+    data_dir: JString,
+    memory: JString,
+    enabled: jboolean,
+) -> jstring {
+    let (dir, memory) = (string(&mut env, &data_dir), string(&mut env, &memory));
+    let json = policy_notice_json(std::path::Path::new(&dir), &memory, enabled != 0);
+    env.new_string(json).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
 }
 
 /// 运行时是否还在（R147）：外壳重启运行时前再确认一次，避免重复启动。
@@ -1017,6 +1046,16 @@ mod tests {
         assert_eq!(v["ok"], false, "{v}");
         assert!(v["error"].as_str().is_some(), "{v}");
         // 只读：不创建数据目录。
+        assert!(!dir.exists());
+    }
+
+    // covers: R153
+    #[test]
+    fn policy_notice_without_a_core_reports_an_error() {
+        let dir = std::env::temp_dir().join(format!("nexus-android-policy-notice-{}", std::process::id()));
+        let v: serde_json::Value = serde_json::from_str(&policy_notice_json(&dir, "", true)).unwrap();
+        assert_eq!(v["ok"], false, "{v}");
+        assert!(v["error"].as_str().is_some_and(|e| !e.is_empty()), "{v}");
         assert!(!dir.exists());
     }
 
