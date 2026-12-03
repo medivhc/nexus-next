@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Android 模拟器定向回归。用两个应用 UID 验证代理、绕过、失败关闭和切网。"""
 
+# covers: R147
+
 import argparse
 import json
 import os
@@ -221,23 +223,25 @@ class Emulator:
     def top_activity(self):
         return self.shell("dumpsys activity activities | grep topResumedActivity", check=False)
 
-    def open_management(self):
-        def button():
-            dump = self.shell(f"uiautomator dump {self.remote}/management.xml >/dev/null && cat {self.remote}/management.xml",
-                              check=False)
-            try:
-                root = ET.fromstring(dump)
-            except ET.ParseError:
-                return None
-            for node in root.iter("node"):
-                if node.get("text") == "设备与服务":
-                    bounds = re.findall(r"\d+", node.get("bounds", ""))
-                    if len(bounds) == 4:
-                        x1, y1, x2, y2 = map(int, bounds)
-                        return (x1 + x2) // 2, (y1 + y2) // 2
+    def text_position(self, text, resource_id=None):
+        dump = self.shell(f"uiautomator dump {self.remote}/management.xml >/dev/null && cat {self.remote}/management.xml",
+                          check=False)
+        try:
+            root = ET.fromstring(dump)
+        except ET.ParseError:
             return None
+        for node in root.iter("node"):
+            if node.get("text") != text or (resource_id and node.get("resource-id") != resource_id):
+                continue
+            bounds = re.findall(r"\d+", node.get("bounds", ""))
+            if len(bounds) == 4:
+                x1, y1, x2, y2 = map(int, bounds)
+                if x2 > x1 and y2 > y1:
+                    return (x1 + x2) // 2, (y1 + y2) // 2
+        return None
 
-        x, y = wait_for("VPN 首页显示设备与服务入口", button)
+    def open_management(self):
+        x, y = wait_for("VPN 首页显示设备与服务入口", lambda: self.text_position("设备与服务"))
         self.shell(f"input tap {x} {y}")
         wait_for("设备与服务 Activity 已打开", lambda: "ManagementActivity" in self.top_activity())
         wait_for("管理界面显示来自本机控制接口的节点", lambda: "proxy-e2e" in self.shell(
@@ -250,18 +254,21 @@ class Emulator:
         self.shell("input keyevent KEYCODE_HOME")
         wait_for("管理界面退到后台后 VPN 保持原会话", lambda: (top := self.top_activity()) and
                  NEXUS not in top and self.vpn_id() == vpn)
-        # Mirror the launcher intent: NEW_TASK | RESET_TASK_IF_NEEDED resumes the existing task.
-        self.shell("am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "
-                   f"-f 0x10200000 -n {NEXUS}/.MainActivity")
-
         def top_nexus():
             top = self.top_activity()
             if NEXUS in top and ("MainActivity" in top or "ManagementActivity" in top):
                 return top
             return None
 
-        top = wait_for("从后台恢复 Nexus 界面", top_nexus)
-        wait_for("从后台恢复后 VPN 保持原会话", lambda: self.vpn_id() == vpn)
+        self.shell("cmd statusbar expand-notifications")
+        try:
+            x, y = wait_for("通知栏显示 Nexus 常驻通知",
+                            lambda: self.text_position("Nexus", "android:id/title"))
+            self.shell(f"input tap {x} {y}")
+            top = wait_for("点击常驻通知后 Nexus 回到前台", top_nexus)
+            wait_for("通过通知回到前台后 VPN 保持原会话", lambda: self.vpn_id() == vpn)
+        finally:
+            self.shell("cmd statusbar collapse", check=False)
         if "ManagementActivity" not in top:
             self.open_management()
         self.shell("input keyevent KEYCODE_BACK")
