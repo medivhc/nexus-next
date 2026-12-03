@@ -1,0 +1,18 @@
+diff --git a/clash-lib/src/proxy/utils/socket_helpers.rs b/clash-lib/src/proxy/utils/socket_helpers.rs
+index 1111111..2222222 100644
+--- a/clash-lib/src/proxy/utils/socket_helpers.rs
++++ b/clash-lib/src/proxy/utils/socket_helpers.rs
+@@ -370,6 +370,13 @@ pub async fn new_udp_socket(
+             }
+         }
+     }
++    #[cfg(target_os = "android")]
++    if let Some(src) = src {
++        if src.ip().is_loopback() {
++            socket.bind(&socket2::SockAddr::from(src))?;
++            trace!(src = ?src, "udp loopback socket bound on Android: {socket:?}");
++        }
++    }
+ 
+     #[cfg(target_os = "linux")]
+     if let Some(so_mark) = so_mark {

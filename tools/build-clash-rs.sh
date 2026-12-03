@@ -26,7 +26,22 @@ if [ ! -d "$SRC_DIR/.git" ]; then
   git clone --depth 1 --branch "$REF" "$REPO" "$SRC_DIR"
 else
   git -C "$SRC_DIR" fetch --depth 1 origin tag "$REF" 2>/dev/null || true
-  git -C "$SRC_DIR" checkout -q "$REF"
+  git -C "$SRC_DIR" checkout -q --force "$REF"
+fi
+
+# 应用仓库内置的 clash-rs 补丁（如 D-1 Android 回环 UDP bind 修复）。
+PATCH_DIR="$ROOT/tools/patches"
+if [ -d "$PATCH_DIR" ]; then
+  for patch in "$PATCH_DIR"/clash-rs-*.patch; do
+    [ -f "$patch" ] || continue
+    if git -C "$SRC_DIR" apply --reverse --check "$patch" 2>/dev/null; then
+      echo "补丁已应用：$(basename "$patch")"
+    else
+      echo "正在应用补丁：$(basename "$patch")"
+      git -C "$SRC_DIR" apply --check "$patch"
+      git -C "$SRC_DIR" apply "$patch"
+    fi
+  done
 fi
 
 # 精简版不走 clash-rs 锁死旧 toolchain 的配置，使用当前已安装的 rustc + RUSTC_BOOTSTRAP=1。
