@@ -201,6 +201,8 @@ pub enum StateView {
     Traffic,
     Services,
     Exits,
+    /// Daemon launch parameters and restart-pending markers (19.14, R154). Appended last.
+    Runtime,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -244,6 +246,67 @@ pub enum ManagedState {
         tags: Vec<ExitTagInfo>,
         policies: Vec<ExitPolicyObservation>,
     },
+    /// 19.14, R154. Appended last so earlier variants keep their encoding.
+    Runtime {
+        observed_at: Timestamp,
+        launch: Option<DaemonLaunch>,
+        /// Why no launch parameters are available (for example an in-app Android runtime).
+        unavailable: Option<String>,
+    },
+}
+
+/// Read-only summary of how the target's daemon was started (R154). Sensitive values are redacted
+/// by the target before they leave it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonLaunch {
+    pub started_at: Timestamp,
+    pub version: String,
+    /// `systemd-user`, `systemd-system`, `launchd`, `schtasks` or `none` (R146).
+    pub supervisor: String,
+    /// String keys keep future parameters representable without a protocol change.
+    pub params: Vec<LaunchParam>,
+    pub pending_restart: Vec<PendingRestart>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchParam {
+    pub key: String,
+    pub value: String,
+}
+
+/// A configuration that only takes effect after the daemon restarts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingRestart {
+    /// `supervisor_args` or `binary_replaced`.
+    pub kind: String,
+    pub detail: String,
+    pub next_step: Option<String>,
+}
+
+/// Where the target's effective policy revision came from (R153). Target-local only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicySource {
+    /// Revision 0: never edited or published.
+    Default,
+    /// Edited on the device itself (for example `nexus route add`).
+    Local,
+    /// Published by an authorized management device and applied.
+    Remote {
+        publisher: NodeId,
+        name: Option<String>,
+        operation_id: [u8; 16],
+    },
+}
+
+/// Target-local summary of the effective policy for status displays and notices (R153).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyStatus {
+    pub active_revision: u64,
+    pub source: PolicySource,
+    pub pending: Option<PendingPolicyConfirmation>,
+    /// Roster name of the pending publication's publisher, when known.
+    pub pending_publisher_name: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

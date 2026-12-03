@@ -24,7 +24,12 @@ pub(crate) struct HostLabels {
     listeners: Vec<ListenerInfo>,
     /// 读系统 IPv4 路由表（接口名、目的网段、前缀）；只有真实常驻程序提供。
     routes: Option<RouteSource>,
+    /// 常驻程序的启动参数摘要与待重启标记（R154）；只有命令行启动的常驻程序提供。
+    launch: Option<LaunchSource>,
 }
+
+/// 生成启动参数摘要的函数（R154）：每次读取时调用，待重启标记按当时的安装记录与可执行文件判断。
+pub type LaunchSource = Box<dyn Fn() -> nexus_wire::management::DaemonLaunch>;
 
 /// 读系统 IPv4 路由表的函数。
 pub type RouteSource = Box<dyn Fn() -> Vec<(String, Ipv4Addr, u8)>>;
@@ -38,6 +43,7 @@ impl HostLabels {
             member_relay: None,
             listeners: Vec::new(),
             routes: None,
+            launch: None,
         })
     }
 }
@@ -64,6 +70,16 @@ impl<T: Transport, S: System> Node<T, S> {
     /// 常驻程序提供读系统路由表的办法（R149：检查与 Nexus 网段重叠的路由）。
     pub fn set_route_source(&self, routes: RouteSource) {
         self.host_labels.borrow_mut().routes = Some(routes);
+    }
+
+    /// 常驻程序提供启动参数摘要（R154：R124 只读状态的 runtime 视图）。
+    pub fn set_launch_source(&self, launch: LaunchSource) {
+        self.host_labels.borrow_mut().launch = Some(launch);
+    }
+
+    /// 启动参数摘要；没有提供时为 `None`（例如 Android 应用内运行、测试用的内存后端）。
+    pub(crate) fn daemon_launch(&self) -> Option<nexus_wire::management::DaemonLaunch> {
+        self.host_labels.borrow().launch.as_ref().map(|f| f())
     }
 
     /// 常驻程序报告一个实际在监听的入口（R149）。

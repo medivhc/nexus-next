@@ -86,6 +86,8 @@ pub enum Request {
     },
     ManagedOperation { device: String, operation_id: String },
     ManagedPolicyPending {},
+    /// 本机当前生效的策略版本、管理来源与待确认变更（R153）。
+    ManagedPolicyStatus {},
     ManagedPolicyConfirm { publisher: String, operation_id: String, approve: bool },
     ManagedGrants {},
     ManagedGrantSet { device: String, scopes: Vec<ManagementScope> },
@@ -406,6 +408,7 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
             ManagedRequest::GetPolicyOperation { operation_id: operation_id(&id)? },
         )?,
         Request::ManagedPolicyPending {} => CtlRequest::ManagedPolicyPending,
+        Request::ManagedPolicyStatus {} => CtlRequest::ManagedPolicyStatus,
         Request::ManagedPolicyConfirm { publisher, operation_id, approve } => {
             confirm_policy(&publisher, &operation_id, approve)?
         }
@@ -692,6 +695,25 @@ pub(crate) fn managed_json(response: CtlResponse) -> Result<Value, Error> {
                 })
             }) })
         }
+        CtlResponse::ManagedPolicyStatus(status) => {
+            let source = match status.source {
+                nexus_wire::management::PolicySource::Default => json!({ "kind": "default" }),
+                nexus_wire::management::PolicySource::Local => json!({ "kind": "local" }),
+                nexus_wire::management::PolicySource::Remote { publisher, name, operation_id } => json!({
+                    "kind": "remote", "publisher": publisher.to_string(), "name": name, "operation_id": hex(&operation_id),
+                }),
+            };
+            let publisher_name = status.pending_publisher_name;
+            let pending = status.pending.map(|pending| json!({
+                "publisher": pending.publication.publisher.to_string(),
+                "publisher_name": publisher_name,
+                "operation_id": hex(&pending.publication.operation_id),
+                "expected_revision": pending.publication.preview.expected_revision,
+                "warnings": pending.publication.preview.warnings,
+                "confirmed": pending.confirmed,
+            }));
+            json!({ "policy_status": { "active_revision": status.active_revision, "source": source, "pending": pending } })
+        }
         CtlResponse::ManagedGrants(grants) => {
             let grants: Vec<_> = grants.into_iter().map(|grant| json!({
                 "node": grant.node.to_string(), "revision": grant.revision, "scopes": grant.scopes,
@@ -948,7 +970,10 @@ async fn read<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<Value, Error> {
             "peers_notified": rep.peers_notified,
             "peers_unreachable": rep.peers_unreachable,
         })),
-        CtlResponse::Managed(_) | CtlResponse::ManagedGrants(_) | CtlResponse::ManagedPolicyPending(_) => managed_json(response),
+        CtlResponse::Managed(_)
+        | CtlResponse::ManagedGrants(_)
+        | CtlResponse::ManagedPolicyPending(_)
+        | CtlResponse::ManagedPolicyStatus(_) => managed_json(response),
         CtlResponse::Connectivity(resp) => connectivity_json(resp, read_at),
         CtlResponse::DefaultOutbound(outbound) => Ok(json!({ "outbound": outbound.to_string(), "raw": outbound })),
         CtlResponse::Ok => Ok(json!({ "ok": true })),

@@ -198,6 +198,7 @@ fn main() {
                     host: daemon::HostOptions {
                         host_group: host_group.clone(),
                         anchor_url: _anchor.as_ref().map(|a| a.url.clone()),
+                        launch: nexus_cli::launch::params(&cli.cmd),
                     },
                 };
                 match daemon::run(opts, daemon::signalled()).await {

@@ -1815,6 +1815,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 .dns_probe(&name, full_capture, DNS_PROBE_TIMEOUT)
                 .await
                 .map(CtlResponse::DnsProbed),
+            CtlRequest::ManagedPolicyStatus => self.managed_policy_status().map(CtlResponse::ManagedPolicyStatus),
         };
         let _ = server.tx.send(result.unwrap_or_else(CtlResponse::Error)).await;
     }
@@ -1880,6 +1881,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 | CtlRequest::ManagedGrantList
                 | CtlRequest::ManagedApply { .. }
                 | CtlRequest::ManagedPolicyPending
+                | CtlRequest::ManagedPolicyStatus
                 | CtlRequest::ManagedPolicyConfirm { .. }
                 | CtlRequest::DiscoveryStatus
                 | CtlRequest::DiscoveryMigrate { .. }

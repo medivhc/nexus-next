@@ -5,6 +5,7 @@ import type { Device } from "./api";
 import type {
   AppSelector, EventLevel, FlowPage, ManagedCapabilities, ManagedEvents, ManagedServiceHealth, ManagedState,
   ManagementScope, PolicyField, PolicyOperation, PolicyPreview, PolicySnapshot, RouteAction, StateView,
+  PolicyStatus,
 } from "./managed-types";
 import { milliseconds, observationTime, pathKind, ServiceDiagnostics } from "./shared/ServiceDiagnostics";
 import { Response, useRequest } from "./shared/request";
@@ -506,9 +507,19 @@ function AppRuleEditor({ device, text, disabled, onChange }: {
   </div>;
 }
 
-function LocalConfirmation() {
+/** R153：本机当前生效的策略版本与管理来源。 */
+function policySourceText(status: PolicyStatus) {
+  const { source } = status;
+  if (source.kind === "default") return "默认策略（还没有修改或下发过）";
+  if (source.kind === "local") return "本机修改";
+  return `由管理设备 ${source.name ?? source.publisher.slice(0, 8)} 下发`;
+}
+
+export function LocalConfirmation() {
   const [reload, setReload] = useState(0);
   const pending = useRequest(() => query("managed_policy_pending", {}), [reload]);
+  const status = useRequest(() => query("managed_policy_status", {}), [reload]);
+  const publisherName = status.value?.policy_status.pending?.publisher_name;
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState("");
   const [result, setResult] = useState<PolicyOperation>();
@@ -518,9 +529,12 @@ function LocalConfirmation() {
       <h2>本机 VPN 确认</h2>
       <button type="button" disabled={busy} onClick={() => setReload((n) => n + 1)}>读取待确认变更</button>
     </div>
+    {status.value && <p className="muted" role="note">
+      当前生效：版本 {status.value.policy_status.active_revision} · {policySourceText(status.value.policy_status)}
+    </p>}
     <Response state={pending}>{({ pending: request }) => request ? <>
       <dl className="facts">
-        <dt>发布节点</dt><dd><code>{request.publisher}</code></dd>
+        <dt>发布节点</dt><dd>{publisherName ? <>{publisherName} <code>{request.publisher.slice(0, 8)}</code></> : <code>{request.publisher}</code>}</dd>
         <dt>操作标识</dt><dd><code>{request.operation_id}</code></dd>
         <dt>基础版本</dt><dd>{request.preview.expected_revision}</dd>
         <dt>接管变更</dt><dd>{request.confirmed ? "本机已批准，等待 VPN 生效" : "重建 VPN，扩大应用接管范围"}</dd>

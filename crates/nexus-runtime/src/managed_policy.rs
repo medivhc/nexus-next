@@ -20,6 +20,7 @@ use nexus_wire::{
     management::{
         Activation, AppAction, AppSelector, ManagementScope, PendingPolicyConfirmation,
         PolicyConfig, PolicyOperation, PolicyOperationStatus, PolicyPreview, PolicySnapshot,
+        PolicySource, PolicyStatus,
         SignedPolicyPublication, MAX_POLICY_BYTES,
     },
     ErrorCode, WireError,
@@ -758,6 +759,40 @@ impl<T: Transport, S: System> Node<T, S> {
                 publication: pending.signed.publication.clone(),
                 confirmed: pending.approved.is_some(),
             }))
+    }
+
+    /// Effective revision, who produced it and any pending local confirmation (R153).
+    /// The source is remote only when the current revision is exactly an applied receipt.
+    pub(crate) fn managed_policy_status(&self) -> Result<PolicyStatus, WireError> {
+        let pending = self.managed_policy_pending()?;
+        let state = self.managed_policy.borrow();
+        let source = if state.revision == 0 {
+            PolicySource::Default
+        } else {
+            match state.receipts.iter().rev().find(|receipt| {
+                receipt.operation.status == PolicyOperationStatus::Applied
+                    && receipt.operation.active_revision == state.revision
+            }) {
+                Some(receipt) => PolicySource::Remote {
+                    publisher: receipt.publisher,
+                    name: self
+                        .roster()
+                        .and_then(|roster| roster.device(receipt.publisher).map(|d| d.name.clone())),
+                    operation_id: receipt.operation.operation_id,
+                },
+                None => PolicySource::Local,
+            }
+        };
+        let pending_publisher_name = pending.as_ref().and_then(|p| {
+            self.roster()
+                .and_then(|roster| roster.device(p.publication.publisher).map(|d| d.name.clone()))
+        });
+        Ok(PolicyStatus {
+            active_revision: state.revision,
+            source,
+            pending,
+            pending_publisher_name,
+        })
     }
 
     pub(crate) fn managed_policy_confirm(

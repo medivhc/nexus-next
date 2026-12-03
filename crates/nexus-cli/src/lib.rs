@@ -12,6 +12,7 @@ pub mod desktop;
 pub mod doctor;
 pub mod drive;
 pub mod enrollment;
+pub mod launch;
 pub mod management;
 pub mod proxy_engine;
 pub mod terminal_bridge;
@@ -2126,7 +2127,8 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             return EXIT_UNREACHABLE;
         }
         CtlResponse::DiscoveryConfig(r) => enrollment::discovery_output(&r, json),
-        CtlResponse::Connectivity(_) | CtlResponse::Managed(_) | CtlResponse::ManagedGrants(_) | CtlResponse::ManagedPolicyPending(_) => {
+        CtlResponse::Connectivity(_) | CtlResponse::Managed(_) | CtlResponse::ManagedGrants(_) | CtlResponse::ManagedPolicyPending(_)
+        | CtlResponse::ManagedPolicyStatus(_) => {
             return fail(sink, EXIT_INTERNAL, "internal", "本机管理请求得到了不相符的回应");
         }
         CtlResponse::Sessions(list) => if json { sessions_json(&list) } else { sessions_text(&list) },
@@ -4295,7 +4297,7 @@ fn constraint_text(c: &nexus_net_core::policy::PolicyConstraint) -> String {
 }
 
 /// 出口在 JSON 里的样子：`outbound`，出口设备另有 `via`，上游代理另有 `upstream`。
-fn outbound_json(o: &route::Outbound, mut v: Value) -> Value {
+pub(crate) fn outbound_json(o: &route::Outbound, mut v: Value) -> Value {
     let (key, extra) = match o {
         route::Outbound::Direct => ("direct", None),
         route::Outbound::Reject => ("reject", None),

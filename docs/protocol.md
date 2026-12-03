@@ -36,6 +36,8 @@ M7.1 起，同一协议主版本内的任何两个版本互相连得上（R65）
   不进名册、不签名。`nexus ls` 在 `NodeInfo` 成功后再问它；旧设备回应 `UnsupportedVersion` 时同机与能力显示为未知。
   它和 `Connectivity` 一样 `#[cfg(not(target_arch = "wasm32"))]`：`Connectivity` 在网页节点上不存在，排在它后面的变体
   在网页节点上序号会少一。**之后在 `Request`/`Response` 末尾追加的变体都要同样 cfg 掉**（或给网页节点放占位变体）。
+  19.14（R154）：远程管理只读状态 `ManagedRequest::GetState` 新增视图 `StateView::Runtime` 与回应 `ManagedState::Runtime`（常驻程序启动参数摘要、待重启标记，
+  敏感值在目标上脱敏；授权 `read-diagnostics`），都追加在嵌套枚举末尾，网页节点同样编译。旧目标回应 `UnsupportedVersion`。19.13 留给并行的 A4。
 - 软件版本（`Cargo.toml` 的 `version`，`nexus --version`）和协议版本是两回事：
   不改协议的发布不动 `WIRE_MINOR`。
 

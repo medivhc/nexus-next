@@ -20,7 +20,7 @@ pub use service_health::{ServiceHealth, ServiceHealthCheck, ServiceHealthError, 
 /// 规则见 docs/protocol.md。
 pub const WIRE_VERSION: u16 = 19;
 /// 次版本：同一主版本内只增加请求、回应和错误码，已有的编码不变（M7.1）。
-pub const WIRE_MINOR: u16 = 12;
+pub const WIRE_MINOR: u16 = 14;
 /// 单帧上限。超过即视为协议错误。
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -1136,6 +1136,8 @@ pub enum CtlRequest {
     /// DNS 解析探测（R155）：把名字的 A 与 AAAA 查询交给完整节点的名字服务处理一遍，报告分类、规则、路由和结果。
     /// `full_capture` 是外壳给出的当前接管范围（与网卡上 DNS 的处理一致）。回应 `DnsProbed`；仅本机控制者可用。
     DnsProbe { name: String, full_capture: bool },
+    /// 本机当前生效的策略版本、管理来源与待确认变更（R153）。回应 `ManagedPolicyStatus`。
+    ManagedPolicyStatus,
 }
 
 /// 自适应选路里的一个目标（R108）。
@@ -1297,6 +1299,7 @@ pub enum CtlResponse {
     NodeProfile(NodeProfile),
     LocalNetwork(LocalNetworkReport),
     DnsProbed(DnsProbeReport),
+    ManagedPolicyStatus(management::PolicyStatus),
 }
 
 /// DNS 解析探测里名字的分类（R155），与路由判定同源。

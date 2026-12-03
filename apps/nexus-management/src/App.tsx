@@ -5,7 +5,7 @@ import type { Device, Flow, Path, Service, ServiceHealth } from "./api";
 import { milliseconds, observationTime, pathKind, ServiceDiagnostics } from "./shared/ServiceDiagnostics";
 import { RouteEditor } from "./RouteEditor";
 import { EnrollmentPanel } from "./EnrollmentPanel";
-import { ManagedNode } from "./ManagedNode";
+import { LocalConfirmation, ManagedNode } from "./ManagedNode";
 import { ProxyEnginePanel } from "./ProxyEnginePanel";
 import { ConnectivityPanel } from "./ConnectivityPanel";
 import { TerminalPanel } from "./TerminalPanel";
@@ -31,7 +31,19 @@ function formatBytes(bytes: number) {
 }
 
 export function App() {
-  const [tab, setTab] = useState<Tab>("devices");
+  // R153：Android“需要你确认”通知打开的是 #confirm，直接到本机确认区。
+  const [confirmFocus, setConfirmFocus] = useState(() => location.hash === "#confirm");
+  const [tab, setTab] = useState<Tab>(() => (location.hash === "#confirm" ? "managed" : "devices"));
+  useEffect(() => {
+    const onHash = () => {
+      if (location.hash === "#confirm") {
+        setTab("managed");
+        setConfirmFocus(true);
+      }
+    };
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, []);
   const [refresh, setRefresh] = useState(0);
   const { preference, setPreference } = useTheme();
   const title = tabs.find((item) => item.id === tab)!.title;
@@ -48,7 +60,7 @@ export function App() {
               key={item.id}
               type="button"
               aria-current={tab === item.id ? "page" : undefined}
-              onClick={() => setTab(item.id)}
+              onClick={() => { setConfirmFocus(false); setTab(item.id); }}
             >
               <NavIcon id={item.id} />
               <span>{item.title}</span>
@@ -66,7 +78,11 @@ export function App() {
         </header>
         {tab === "devices" && <Devices refresh={refresh} />}
         {tab === "terminal" && <TerminalPanel refresh={refresh} />}
-        {tab === "managed" && <Devices refresh={0} managed />}
+        {tab === "managed" && confirmFocus && <>
+          <LocalConfirmation />
+          <button type="button" onClick={() => setConfirmFocus(false)}>查看跨节点管理</button>
+        </>}
+        {tab === "managed" && !confirmFocus && <Devices refresh={0} managed />}
         {tab === "enrollment" && <EnrollmentPanel refresh={refresh} />}
         {tab === "connectivity" && <ConnectivityPanel refresh={refresh} />}
         {tab === "proxy" && <ProxyEnginePanel refresh={refresh} />}

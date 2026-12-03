@@ -28,6 +28,8 @@ public final class ManagementActivity extends Activity {
     private static final String HOST = "appassets.androidplatform.net";
     private static final Uri ORIGIN = Uri.parse("https://" + HOST);
     private static final String PAGE = ORIGIN + "/index.html";
+    /** R153：从“需要你确认”通知打开时直接到本机确认区（页面读 #confirm）。 */
+    static final String EXTRA_SECTION = "section";
     private static final String CSP = "default-src 'none'; script-src 'self'; style-src 'self'; "
         + "img-src 'self'; font-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'";
     private final ExecutorService worker = new ThreadPoolExecutor(
@@ -62,11 +64,24 @@ public final class ManagementActivity extends Activity {
 
             @Override
             public void onPageFinished(WebView web, String url) {
-                if (PAGE.equals(url) && bridge == null) attachBridge(web);
+                if (url != null && (PAGE.equals(url) || url.startsWith(PAGE + "#")) && bridge == null) attachBridge(web);
             }
         });
         setContentView(view);
-        view.loadUrl(PAGE);
+        view.loadUrl(pageFor(getIntent()));
+    }
+
+    private static String pageFor(Intent intent) {
+        return intent != null && "confirm".equals(intent.getStringExtra(EXTRA_SECTION)) ? PAGE + "#confirm" : PAGE;
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        // 已打开时再点通知：页面已有桥，只换锚点让页面跳到确认区。
+        if (view != null && "confirm".equals(intent.getStringExtra(EXTRA_SECTION))) {
+            view.evaluateJavascript("location.hash = 'confirm'", null);
+        }
     }
 
     private WebResourceResponse packagedAsset(WebResourceRequest request) {

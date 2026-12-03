@@ -82,6 +82,8 @@ pub struct HostOptions {
     pub host_group: Option<String>,
     /// 本机作为锚点运行时的锚点地址。
     pub anchor_url: Option<String>,
+    /// 启动参数摘要（R154）：命令行启动时由 `launch::params` 求得；嵌入式运行时（Android）为空。
+    pub launch: Option<Vec<nexus_wire::management::LaunchParam>>,
 }
 
 /// 系统的 IPv4 路由（接口名、目的网段、前缀长度）。Linux 读 /proc/net/route，其他平台暂不提供。
@@ -210,6 +212,14 @@ async fn run_inner(
     }
     // 本机网段自检（R149）：读系统路由表，找出与 Nexus 网段重叠的路由（例如 Clash 的 TUN）。
     node.set_route_source(Box::new(system_routes));
+    // 启动参数与待重启标记（R154）：每次读取时按安装记录与可执行文件判断。
+    if let Some(params) = host.launch.clone() {
+        let started = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        let source = crate::launch::source(params, abs_dir.clone(), nexus_core_proto::Timestamp(started));
+        node.set_launch_source(Box::new(source));
+    }
     if mesh.gateway {
         node.enable_gateway();
     }
