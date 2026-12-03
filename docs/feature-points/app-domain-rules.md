@@ -75,11 +75,12 @@ fail-closed 边界不变：被接管（Android 全量 VPN、Linux 受管服务�
 - **FP-R150-03** Given 同上，When 另一个应用 C（或没有归属的本机流量）访问 `www.example.com`，Then 按全局规则/默认出站（第 4 层），不经 home。
 - **FP-R150-04** Given 全局 `blocked.example.com → 拒绝`、`jp.example.com → 出口策略 jp-only`，When B 访问它们，Then 拒绝 / 按策略（第 1 层），交叉规则不能绕过；`.internal` 同样是第 1 层。
 - **FP-R150-05** Given 配置了交叉规则，When 被接管的连接认不出应用（`app_id` 为空）或是未分类的全量接管，Then 拒绝。
-- **FP-R150-06** Given 本机 CLI，When `route app add/ls/rm`，Then 规则按编号增删、`ls --json` 带 `captured`；未接管的应用给出“暂不生效”提示；非本平台选择器、不合法的应用名、不存在的出口策略报错并给下一步。
+- **FP-R150-06** Given 本机 CLI，When `route app add/ls/rm`，Then 规则按编号增删、`ls --json` 带 `captured`；未接管的应用给出“暂不生效”提示；非本平台选择器、不合法的应用名、不存在的出口策略报错并给下一步；没有 `--json` 时错误是一行“错误：说明”，`--json` 时是结构化 JSON。
 - **FP-R150-07** When `route explain <目标> --app <应用>`，Then 说明命中的规则与第几层（文本与 JSON 的 `layer`），与实际转发判定一致。
 - **FP-R150-08** Given 不带交叉规则的策略，Then 编码与 19.12 逐字节相同；带交叉规则时旧版本解码失败；JSON 缺省字段兼容旧文件。
 - **FP-R150-09** Given 目标没有声明 `app_domain_routes` 能力（旧版本或未启用按应用接管），When 管理节点预检带交叉规则的策略，Then 拒绝并说明升级哪台设备 / 先启用接管；19.12 的管理节点读能力时不会收到新变体。
 - **FP-R150-10** Given 远程下发交叉规则，Then 目标按整应用规则同样的方式校验接管能力（Linux 受管服务入口在运行；Android 包要全量接管，否则 VPN 重建需确认），Android 包进入接管名单。
+- **FP-R150-11** Given 本机改动过交叉规则（`route app add/rm`）或导入过全局规则，When `route rollback`，Then 全局规则与交叉规则一起回到改动前的快照；旧版本存下的快照按“没有交叉规则”读取。
 
 ### R151 交叉规则的审计与管理界面
 
@@ -106,7 +107,8 @@ fail-closed 边界不变：被接管（Android 全量 VPN、Linux 受管服务�
   实际连接由运行时测试在内存传输上验证（TUN 入口 → 出口节点 / 直连 / 拒绝）。
 - 浏览器内置 DoH 时域名规则命不中（见上）；IPv6 只有字面地址的地址段规则可以命中（AAAA 不分配 FakeIP）。
 - 本机 CLI 不支持 `--adaptive`；交叉规则至多 256 条。
-- `nexus route rollback` 只回滚全局规则（LKG 快照不含交叉规则）。
+- `nexus route rollback` 是一步撤销：快照在 `route import` 与 `route app add/rm` 之前保存（`route add/rm` 不保存，沿用 R101）。
+  远程策略的回滚由 R125 的 `--previous`（完整 `PolicyConfig`，含 `app_domain_routes`）覆盖。
 
 ## 产品验收
 
@@ -130,8 +132,15 @@ fail-closed 边界不变：被接管（Android 全量 VPN、Linux 受管服务�
 
 观察到但保持现状（与已有命令一致）：
 
-- 非 `--json` 模式下错误仍以 JSON 输出（CLI 既有行为）；`--via 不存在的节点` 报“不认识节点”，与 `route add` 一致。
+- `--via 不存在的节点` 报“不认识节点”，与 `route add` 一致。
 - 完全被遮蔽的规则仍允许添加并给出警告（与 `route add` 一致，不阻断）。
-- `route rollback` 只回滚全局规则，交叉规则需要 `route app rm`（已写进边界）。
+
+评审追加（第三轮）：
+
+5. **`route rollback` 不含交叉规则**：用户改坏应用规则后自然会去 rollback，原来只恢复全局规则。现在本机 LKG 快照同时保存全局规则与交叉规则，
+   `route app add/rm` 前也自动保存，回滚一起恢复（运行时测试 `rollback_restores_cross_rules_with_global_rules`、CLI 场景末尾）。
+   存盘编码沿用旧 `Option<RouteTable>` 的 0/1，新增第三态 2 带交叉规则；旧快照按“没有交叉规则”读取，没有交叉规则时与旧文件逐字节相同
+   （`managed_policy::tests::route_lkg_reads_old_snapshots_and_keeps_cross_rules`）。
+6. **没有 `--json` 时错误仍是 JSON**：`nexus route app add/ls/rm` 改为一行“错误：说明”（退出码不变），`--json` 保持结构化。
 
 结论：本机与远程两条路径满足需求；真实 netns 接管与 Android 真机按 UID 的实际连接仍需在具备条件的环境补验。

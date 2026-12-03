@@ -152,6 +152,34 @@ fn local_rules_validate_platform_and_outbound() {
     assert!(phone.app_domain_routes().is_empty());
 }
 
+/// FP-R150-11：改坏交叉规则后 `route rollback` 连同交叉规则一起恢复，快照存盘后重启仍在。
+#[test]
+fn rollback_restores_cross_rules_with_global_rules() {
+    let (phone, _home, _requests) = pair();
+    let rules = |node: &Node<TestTransport, TestSystem>| -> Vec<String> {
+        node.app_domain_routes().iter().map(|info| format!("{:?}", info.rule.matcher)).collect()
+    };
+    assert_eq!(phone.rollback_local_routes().unwrap_err().code, ErrorCode::NotFound);
+    phone.route_app_add(cross("example.com", Outbound::Direct)).unwrap();
+    let good = rules(&phone);
+    // 改坏：再加一条、删掉原来那条。
+    phone.route_app_add(cross("example.org", Outbound::Reject)).unwrap();
+    phone.route_app_rm(1).unwrap();
+    assert_ne!(rules(&phone), good);
+    phone.rollback_local_routes().unwrap();
+    assert_eq!(phone.app_domain_routes().len(), 2, "回到删除之前");
+    // 快照写进存盘，重新载入后仍带交叉规则。
+    let stored = managed_policy::ManagedPolicyState::load(&phone.system).unwrap();
+    assert_eq!(stored.current.app_domain_routes.len(), 2);
+    // 导入全局规则也一起保存交叉规则；回滚不会把交叉规则丢掉。
+    let before = phone.managed_policy.borrow().current.clone();
+    phone.route_import(vec![Rule { matcher: nexus_net_core::route::Matcher::parse_domain("blocked.test").unwrap(), outbound: Outbound::Reject }], false).unwrap();
+    phone.rollback_local_routes().unwrap();
+    let after = phone.managed_policy.borrow().current.clone();
+    assert_eq!(after.routes, before.routes);
+    assert_eq!(after.app_domain_routes, before.app_domain_routes);
+}
+
 /// FP-R150-01/03/04 的实际连接：TUN 上浏览器到 example.com 经 home 出去，其他应用直连，全局拒绝仍拒绝；连接记录写明命中应用规则。
 #[tokio::test]
 async fn tun_connections_follow_the_layers() {

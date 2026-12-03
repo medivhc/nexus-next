@@ -1136,7 +1136,7 @@ pub enum RouteCmd {
         #[arg(long)]
         json: bool,
     },
-    /// 回滚路由规则到上一份已验证的 LKG 快照（N1）
+    /// 回滚路由规则（含应用交叉规则）到上一份 LKG 快照：导入规则或改动应用规则前自动保存（N1、R150）
     Rollback {
         #[arg(long)]
         json: bool,
@@ -1587,6 +1587,33 @@ pub fn fail_wire<K: Sink>(sink: &mut K, e: &nexus_wire::WireError) -> i32 {
     fail(sink, code, kind, &e.message)
 }
 
+/// `nexus route app` 在没有 `--json` 时把错误写成人看的一行（R150）；`--json` 保留结构化错误。
+fn plain_errors(cmd: &Cmd) -> bool {
+    matches!(
+        cmd,
+        Cmd::Route {
+            cmd: RouteCmd::App {
+                cmd: RouteAppCmd::Add { json: false, .. } | RouteAppCmd::Ls { json: false } | RouteAppCmd::Rm { json: false, .. }
+            }
+        }
+    )
+}
+
+/// 人看的错误：一行“错误：说明”，退出码与结构化错误相同。
+fn fail_plain<K: Sink>(sink: &mut K, code: i32, message: &str) -> i32 {
+    sink.err(format!("错误：{message}\n").as_bytes());
+    code
+}
+
+/// 按命令选择错误的写法（见 `plain_errors`）。
+fn fail_for<K: Sink>(plain: bool, sink: &mut K, code: i32, kind: &str, message: &str) -> i32 {
+    if plain {
+        fail_plain(sink, code, message)
+    } else {
+        fail(sink, code, kind, message)
+    }
+}
+
 /// 错误码对应的退出码和错误种类。
 fn exit_for(code: ErrorCode) -> (i32, &'static str) {
     match code {
@@ -1824,7 +1851,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         Cmd::Route { cmd: RouteCmd::App { cmd: RouteAppCmd::Add { app, domain, domain_exact, cidr, via, socks5, policy, reject, json, .. } } } => {
             let selector = match nexus_wire::management::AppSelector::parse(app) {
                 Ok(s) => s,
-                Err(msg) => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &msg),
+                Err(msg) => return fail_for(!*json, sink, EXIT_INVALID_INPUT, "invalid_input", &msg),
             };
             let matcher = match (domain, domain_exact, cidr) {
                 (Some(d), _, _) => route::Matcher::parse_domain(d),
@@ -1834,7 +1861,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             };
             let matcher = match matcher {
                 Ok(m) => m,
-                Err(msg) => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &msg),
+                Err(msg) => return fail_for(!*json, sink, EXIT_INVALID_INPUT, "invalid_input", &msg),
             };
             let outbound = match (via, socks5, policy) {
                 (Some(device), _, _) => route::Outbound::Exit(device.clone()),
@@ -2193,13 +2220,16 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             return fail(sink, EXIT_USAGE, "usage", "proxy-engine 需由 nexus 可执行文件直接运行");
         }
     };
+    let plain = plain_errors(cmd);
     let resp = match call(ctl, req).await {
         Err(e) => {
-            return fail(sink, EXIT_DAEMON_UNREACHABLE, "daemon_unreachable", &format!("连不上本机的常驻程序（{e}）{DAEMON_HINT}"))
+            let message = format!("连不上本机的常驻程序（{e}）{DAEMON_HINT}");
+            return fail_for(plain, sink, EXIT_DAEMON_UNREACHABLE, "daemon_unreachable", &message);
         }
         Ok(r) => r,
     };
     let text = match resp {
+        CtlResponse::Error(e) if plain => return fail_plain(sink, exit_for(e.code).0, &e.message),
         CtlResponse::Error(e) => return fail_wire(sink, &e),
         CtlResponse::Exec(_)
         | CtlResponse::Session(_)

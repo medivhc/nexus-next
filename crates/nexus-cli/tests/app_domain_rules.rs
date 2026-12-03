@@ -76,13 +76,17 @@ scenario! {
         // 错误：非本平台的选择器、不合法的应用名、不存在的策略、越界编号。
         let android = w.cli("laptop", &["route", "app", "add", "com.android.chrome", "--domain", "example.com", "--direct", "--json"]).await;
         assert_ne!(android.code, 0);
-        assert!(android.stdout.contains("nexus manage policy") || android.stderr.contains("nexus manage policy"), "{android:?}");
+        let error: serde_json::Value = serde_json::from_str(android.stderr.trim()).expect("--json 时错误保持结构化");
+        assert_eq!(error["error"], "invalid_input", "{error}");
+        assert!(error["message"].as_str().unwrap().contains("nexus manage policy"), "{error}");
         let bad = w.cli("laptop", &["route", "app", "add", "chrome", "--domain", "example.com", "--direct"]).await;
         assert_ne!(bad.code, 0);
+        assert!(bad.stderr.starts_with("错误："), "没有 --json 时错误是人看的一行：{}", bad.stderr);
+        assert!(!bad.stderr.contains('{'), "{}", bad.stderr);
         assert!(bad.stderr.contains("browser.service"), "{}", bad.stderr);
         let missing = w.cli("laptop", &["route", "app", "add", "browser.service", "--domain", "example.com", "--policy", "nope"]).await;
         assert_ne!(missing.code, 0);
-        assert!(missing.stderr.contains("没有出口策略 nope"), "{}", missing.stderr);
+        assert!(missing.stderr.starts_with("错误：没有出口策略 nope"), "{}", missing.stderr);
         let none = w.cli("laptop", &["route", "app", "add", "browser.service", "--direct"]).await;
         assert_ne!(none.code, 0);
 
@@ -94,6 +98,13 @@ scenario! {
         assert_eq!(gone["layer"], 4, "{gone}");
         let rm = w.cli("laptop", &["route", "app", "rm", "9"]).await;
         assert_ne!(rm.code, 0);
-        assert!(rm.stderr.contains("nexus route app ls"), "{}", rm.stderr);
+        assert!(rm.stderr.starts_with("错误：") && rm.stderr.contains("nexus route app ls"), "{}", rm.stderr);
+
+        // 删错了：route rollback 连同应用规则一起恢复（LKG 含交叉规则）。
+        w.cli_ok("laptop", &["route", "rollback"]).await;
+        let ls = w.cli_ok("laptop", &["route", "app", "ls"]).await;
+        assert_eq!(ls["rules"].as_array().unwrap().len(), 3, "{ls}");
+        let back = w.cli_ok("laptop", &["route", "explain", "www.example.com:443", "--app", "browser.service"]).await;
+        assert_eq!(back["layer"], 2, "{back}");
     },
 }

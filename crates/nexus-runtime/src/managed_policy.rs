@@ -100,12 +100,65 @@ pub(crate) struct ManagedPolicyState {
     pub(crate) current: PolicyConfig,
     exit_tags: BTreeMap<String, Tag>,
     previous: Option<PolicySnapshot>,
-    route_lkg: Option<RouteTable>,
+    #[serde(with = "lkg_encoding")]
+    route_lkg: Option<RouteLkg>,
     previews: VecDeque<PreviewEntry>,
     receipts: VecDeque<Receipt>,
     pending_capture: Option<PendingCapture>,
     committed_capture: Option<AndroidCapture>,
     restoring_capture: Option<AndroidCapture>,
+}
+
+/// 本机规则的上一版快照（LKG）：全局规则与应用交叉规则（R150）一起保存、一起回滚。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct RouteLkg {
+    pub(crate) routes: RouteTable,
+    pub(crate) app_domain_routes: Vec<AppDomainRule>,
+}
+
+impl From<RouteTable> for RouteLkg {
+    /// 旧版快照只有全局规则：按“没有交叉规则”读取。
+    fn from(routes: RouteTable) -> Self {
+        Self { routes, app_domain_routes: Vec::new() }
+    }
+}
+
+/// 存盘编码：旧版是 `Option<RouteTable>`（0 = 无，1 = 有）。新增第三态 2 带上交叉规则，
+/// 没有交叉规则时仍写成 1，与旧文件逐字节相同；旧文件按“没有交叉规则”读取。
+mod lkg_encoding {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+
+    #[derive(Serialize)]
+    enum LkgRef<'a> {
+        None,
+        Some(&'a RouteTable),
+        Extended { routes: &'a RouteTable, app_domain_routes: &'a Vec<AppDomainRule> },
+    }
+
+    #[derive(Deserialize)]
+    enum Lkg {
+        None,
+        Some(RouteTable),
+        Extended { routes: RouteTable, app_domain_routes: Vec<AppDomainRule> },
+    }
+
+    pub(super) fn serialize<S: Serializer>(value: &Option<RouteLkg>, serializer: S) -> Result<S::Ok, S::Error> {
+        match value {
+            None => LkgRef::None,
+            Some(lkg) if lkg.app_domain_routes.is_empty() => LkgRef::Some(&lkg.routes),
+            Some(lkg) => LkgRef::Extended { routes: &lkg.routes, app_domain_routes: &lkg.app_domain_routes },
+        }
+        .serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<RouteLkg>, D::Error> {
+        Ok(match Lkg::deserialize(deserializer)? {
+            Lkg::None => None,
+            Lkg::Some(routes) => Some(RouteLkg::from(routes)),
+            Lkg::Extended { routes, app_domain_routes } => Some(RouteLkg { routes, app_domain_routes }),
+        })
+    }
 }
 
 impl ManagedPolicyState {
@@ -122,7 +175,7 @@ impl ManagedPolicyState {
                 current: legacy.current,
                 exit_tags: legacy.exit_tags,
                 previous: legacy.previous,
-                route_lkg: legacy.route_lkg,
+                route_lkg: legacy.route_lkg.map(RouteLkg::from),
                 previews: legacy
                     .previews
                     .into_iter()
@@ -150,7 +203,7 @@ impl ManagedPolicyState {
                 app_domain_routes: Vec::new(),
             },
             exit_tags: exit.tags,
-            route_lkg: load(system, KEY_ROUTES_LKG)?,
+            route_lkg: load::<_, RouteTable>(system, KEY_ROUTES_LKG)?.map(RouteLkg::from),
             ..Self::default()
         })
     }
@@ -198,7 +251,10 @@ impl ManagedPolicyState {
             .ok_or_else(|| err(ErrorCode::InvalidState, "网络配置版本已耗尽"))?;
         self.previous = Some(self.snapshot());
         if remember_routes {
-            self.route_lkg = Some(self.routes());
+            self.route_lkg = Some(RouteLkg {
+                routes: self.routes(),
+                app_domain_routes: self.current.app_domain_routes.clone(),
+            });
         }
         self.current = candidate;
         self.revision = next_revision;
@@ -1071,15 +1127,17 @@ impl<T: Transport, S: System> Node<T, S> {
         Ok(audit)
     }
 
+    /// 回滚到上一版快照：全局规则与应用交叉规则（R150）一起恢复。
     pub(crate) fn rollback_local_routes(&self) -> Result<(), WireError> {
-        let routes = self
+        let RouteLkg { mut routes, app_domain_routes } = self
             .managed_policy
             .borrow()
             .route_lkg
             .clone()
             .ok_or_else(|| err(ErrorCode::NotFound, "没有可回滚的上一版规则快照"))?;
-        for route in &routes.rules {
-            if let Outbound::Policy(name) = &route.outbound {
+        let outbounds = routes.rules.iter().map(|rule| &rule.outbound);
+        for outbound in outbounds.chain(app_domain_routes.iter().map(|rule| &rule.outbound)) {
+            if let Outbound::Policy(name) = outbound {
                 if !self.exit_policy.borrow().has_policy(name) {
                     return Err(err(
                         ErrorCode::InvalidState,
@@ -1088,7 +1146,13 @@ impl<T: Transport, S: System> Node<T, S> {
                 }
             }
         }
-        self.replace_local_routes(routes, false).map(drop)
+        normalize_route_matchers(&mut routes.rules)?;
+        let mut state = self.managed_policy.borrow().clone();
+        let mut candidate = state.current.clone();
+        candidate.routes = routes.rules;
+        candidate.app_domain_routes = app_domain_routes;
+        state.replace(candidate, false)?;
+        self.install_managed_policy(state)
     }
 
     pub(crate) fn replace_local_dns(&self, dns: DnsRuleTable) -> Result<(), WireError> {
@@ -1240,7 +1304,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 app = rule.selector
             ));
         }
-        state.replace(candidate, false)?;
+        state.replace(candidate, true)?;
         self.install_managed_policy(state)?;
         Ok((index as u32, warnings))
     }
@@ -1252,7 +1316,7 @@ impl<T: Transport, S: System> Node<T, S> {
             return Err(err(ErrorCode::NotFound, format!("没有第 {index} 条应用规则（见 nexus route app ls）")));
         }
         candidate.app_domain_routes.remove(index as usize - 1);
-        state.replace(candidate, false)?;
+        state.replace(candidate, true)?;
         self.install_managed_policy(state)
     }
 
@@ -1387,6 +1451,35 @@ mod tests {
         assert!(domains_overlap(&outer, &inner));
         let unrelated = Matcher::parse_domain("unrelated.org").unwrap();
         assert!(!domains_overlap(&inner, &unrelated));
+    }
+
+    /// covers: R150 —— 旧版 LKG（只有全局规则）按“没有交叉规则”读取；没有交叉规则时编码与旧版逐字节相同。
+    #[test]
+    fn route_lkg_reads_old_snapshots_and_keeps_cross_rules() {
+        #[derive(Serialize)]
+        struct Write<'a>(#[serde(with = "lkg_encoding")] &'a Option<RouteLkg>);
+        #[derive(Serialize, Deserialize)]
+        struct New(#[serde(with = "lkg_encoding")] Option<RouteLkg>);
+        let routes = RouteTable {
+            rules: vec![Rule { matcher: Matcher::parse_domain("example.com").unwrap(), outbound: Outbound::Reject }],
+        };
+        for old in [None, Some(routes.clone())] {
+            let bytes = postcard::to_allocvec(&old).unwrap();
+            let read: New = postcard::from_bytes(&bytes).unwrap();
+            assert_eq!(read.0, old.clone().map(RouteLkg::from));
+            assert_eq!(postcard::to_allocvec(&Write(&read.0)).unwrap(), bytes);
+        }
+        let with_cross = Some(RouteLkg {
+            routes,
+            app_domain_routes: vec![AppDomainRule {
+                selector: AppSelector::LinuxService("browser.service".into()),
+                matcher: Matcher::parse_domain("example.com").unwrap(),
+                outbound: Outbound::Direct,
+            }],
+        });
+        let bytes = postcard::to_allocvec(&Write(&with_cross)).unwrap();
+        assert_eq!(postcard::from_bytes::<New>(&bytes).unwrap().0, with_cross);
+        assert!(postcard::from_bytes::<Option<RouteTable>>(&bytes).is_err(), "旧版本读到新快照要报错而不是丢规则");
     }
 
     #[test]
