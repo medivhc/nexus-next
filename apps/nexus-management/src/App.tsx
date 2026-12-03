@@ -8,14 +8,16 @@ import { EnrollmentPanel } from "./EnrollmentPanel";
 import { ManagedNode } from "./ManagedNode";
 import { ProxyEnginePanel } from "./ProxyEnginePanel";
 import { ConnectivityPanel } from "./ConnectivityPanel";
+import { TerminalPanel } from "./TerminalPanel";
 import { Response, useRequest } from "./shared/request";
 import type { Load } from "./shared/request";
 import { BrandMark, NavIcon, ThemeToggle } from "./shared/ui";
 import { useTheme } from "./theme";
 
-type Tab = "devices" | "managed" | "enrollment" | "connectivity" | "proxy" | "flows" | "rules";
+type Tab = "devices" | "terminal" | "managed" | "enrollment" | "connectivity" | "proxy" | "flows" | "rules";
 const tabs: { id: Tab; title: string }[] = [
   { id: "devices", title: "设备与服务" },
+  { id: "terminal", title: "终端" },
   { id: "managed", title: "跨节点管理" },
   { id: "enrollment", title: "入网审批" },
   { id: "connectivity", title: "连通韧性" },
@@ -63,6 +65,7 @@ export function App() {
           {tab !== "rules" && tab !== "managed" && <button type="button" onClick={() => setRefresh((n) => n + 1)}>刷新</button>}
         </header>
         {tab === "devices" && <Devices refresh={refresh} />}
+        {tab === "terminal" && <TerminalPanel refresh={refresh} />}
         {tab === "managed" && <Devices refresh={0} managed />}
         {tab === "enrollment" && <EnrollmentPanel refresh={refresh} />}
         {tab === "connectivity" && <ConnectivityPanel refresh={refresh} />}

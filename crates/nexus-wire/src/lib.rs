@@ -1133,6 +1133,9 @@ pub enum CtlRequest {
     HostGroupSet { label: Option<String> },
     /// 本机网段与监听端口自检（R149）。回应 `LocalNetwork`。
     LocalNetwork,
+    /// DNS 解析探测（R155）：把名字的 A 与 AAAA 查询交给完整节点的名字服务处理一遍，报告分类、规则、路由和结果。
+    /// `full_capture` 是外壳给出的当前接管范围（与网卡上 DNS 的处理一致）。回应 `DnsProbed`；仅本机控制者可用。
+    DnsProbe { name: String, full_capture: bool },
 }
 
 /// 自适应选路里的一个目标（R108）。
@@ -1293,6 +1296,63 @@ pub enum CtlResponse {
     RecoveryReadiness(Option<RecoveryReadiness>),
     NodeProfile(NodeProfile),
     LocalNetwork(LocalNetworkReport),
+    DnsProbed(DnsProbeReport),
+}
+
+/// DNS 解析探测里名字的分类（R155），与路由判定同源。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+// 控制通道用 postcard 编码：不用 `#[serde(tag)]`（内部标签需要自描述格式）。
+#[serde(rename_all = "snake_case")]
+pub enum DnsProbeKind {
+    /// `<服务>.<设备>.internal`；`device_known`：设备在名册中。
+    Service { service: String, device: String, device_known: bool },
+    /// 两段式 `<设备>.internal`：Nexus 只按服务给名字，设备级地址尚未支持。
+    DeviceOnly { device: String, device_known: bool },
+    /// 其他以 `.internal` 结尾的写法。
+    BadInternal,
+    /// 不以 `.internal` 结尾的名字。
+    Public,
+}
+
+/// 一次查询的回应码（R155）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DnsProbeRcode {
+    Ok,
+    Nxdomain,
+    Servfail,
+    Timeout,
+    /// 其他回应码，或回应无法解析。
+    Other,
+}
+
+/// 一种记录类型（A / AAAA）的探测结果（R155）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsProbeAnswer {
+    pub rcode: DnsProbeRcode,
+    pub addrs: Vec<core::net::IpAddr>,
+    /// 地址都在 Nexus 网段里（临时地址，FakeIP）。没有地址时为假。
+    pub fake_ip: bool,
+}
+
+/// DNS 解析探测的报告（R155）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsProbeReport {
+    /// 归一化后的名字（小写、无末尾的点）。
+    pub name: String,
+    pub kind: DnsProbeKind,
+    /// 完整节点是否启用；没有时不探测（A/AAAA 为 `Servfail`）。
+    pub tun_enabled: bool,
+    /// Nexus 网段（如 `198.18.0.0/16`）与名字服务地址。
+    pub tun_net: Option<String>,
+    pub dns_server: Option<core::net::Ipv4Addr>,
+    pub full_capture: bool,
+    /// DNS 规则（R105）的判定：`default` / `private_internal` / `allow:<id>` / `block_nxdomain:<id>` / `block_nodata:<id>` / `override:<id>`。
+    pub dns_rule: String,
+    /// 路由判定：`service` / `bad_internal_name` / `rule:<序号从 1 开始>:<出站>` / `default:<出站>`。
+    pub route: String,
+    pub a: DnsProbeAnswer,
+    pub aaaa: DnsProbeAnswer,
 }
 
 /// 生成的私有网络入网邀请报告（R122、R123）。

@@ -82,6 +82,12 @@ public class NexusVpnService extends VpnService {
         return sRunning;
     }
 
+    /** R155：当前接管范围是否为全量（DNS 探测要按网卡上同样的方式回答）。 */
+    static boolean isFullCapture() {
+        CaptureState current = sCapture;
+        return current != null && current.full;
+    }
+
     static String getActivePowerMode() {
         return sPowerMode;
     }
@@ -106,6 +112,7 @@ public class NexusVpnService extends VpnService {
     private volatile Map<String, String> appRoutes = Collections.emptyMap();
     private volatile Map<Integer, String> configuredUids = Collections.emptyMap();
     private volatile CaptureState capture;
+    private static volatile CaptureState sCapture;
     private EstablishedCapture stagedCapture;
     private long captureGeneration;
     private ConnectivityManager cm;
@@ -369,6 +376,7 @@ public class NexusVpnService extends VpnService {
         ParcelFileDescriptor previous = tun;
         tun = next.fd;
         capture = next.state;
+        sCapture = next.state;
         captureGeneration++;
         closeTun(previous);
     }
@@ -942,6 +950,7 @@ public class NexusVpnService extends VpnService {
         stopStatus();
         sRunning = false;
         capture = null;
+        sCapture = null;
         if (approvals != null) {
             approvals.stop();
         }

@@ -14,6 +14,7 @@ pub mod drive;
 pub mod enrollment;
 pub mod management;
 pub mod proxy_engine;
+pub mod terminal_bridge;
 #[cfg(target_os = "linux")]
 mod linux_management;
 mod managed_cli;
@@ -2112,6 +2113,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         | CtlResponse::PipeEnd
         | CtlResponse::Tun(_)
         | CtlResponse::LocalNetwork(_)
+        | CtlResponse::DnsProbed(_)
         | CtlResponse::Drive(_) => {
             return fail(sink, EXIT_INTERNAL, "internal", "常驻程序的回应无法理解")
         }

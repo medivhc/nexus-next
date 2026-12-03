@@ -411,6 +411,8 @@ pub struct TunInfo {
 
 /// 名字服务给出的回答的有效期（秒）。
 const DNS_TTL: u32 = 30;
+/// DNS 解析探测（R155）里每种记录最多等这么久（上游透传可能很慢）。
+const DNS_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 pub trait ProxyIo: AsyncRead + AsyncWrite + Unpin {}
 impl<X: AsyncRead + AsyncWrite + Unpin> ProxyIo for X {}
 
@@ -1809,6 +1811,10 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::NodeProfile => Ok(CtlResponse::NodeProfile(self.node_profile())),
             CtlRequest::HostGroupSet { label } => self.ctl_host_group_set(label),
             CtlRequest::LocalNetwork => Ok(CtlResponse::LocalNetwork(self.local_network())),
+            CtlRequest::DnsProbe { name, full_capture } => self
+                .dns_probe(&name, full_capture, DNS_PROBE_TIMEOUT)
+                .await
+                .map(CtlResponse::DnsProbed),
         };
         let _ = server.tx.send(result.unwrap_or_else(CtlResponse::Error)).await;
     }
@@ -1817,6 +1823,9 @@ impl<T: Transport, S: System> Node<T, S> {
     fn check_credential(&self, agent: &AgentCredential, req: &CtlRequest) -> Result<(), WireError> {
         if matches!(req, CtlRequest::FlowDecisions { .. } | CtlRequest::FlowDecision { .. }) {
             return Err(err(ErrorCode::Denied, "仅本机控制者可读取实际连接记录"));
+        }
+        if matches!(req, CtlRequest::DnsProbe { .. }) {
+            return Err(err(ErrorCode::Denied, "仅本机控制者可做 DNS 解析探测"));
         }
         let admin = matches!(
             req,
@@ -3444,6 +3453,95 @@ impl<T: Transport, S: System> Node<T, S> {
         })
     }
 
+    /// DNS 解析探测（R155）：把名字的 A 与 AAAA 查询交给同一个名字服务（[`Self::answer_dns`]）处理，
+    /// 报告名字的分类、DNS 规则与路由判定、两种记录的回应码和地址。副作用与真实查询相同（分配临时地址、记一条脱敏 DNS 事件）。
+    pub(crate) async fn dns_probe(&self, name: &str, full_capture: bool, timeout: Duration) -> Result<nexus_wire::DnsProbeReport, WireError> {
+        use nexus_wire::{DnsProbeAnswer, DnsProbeKind, DnsProbeRcode, DnsProbeReport};
+        let name = name.trim().trim_end_matches('.').to_ascii_lowercase();
+        let valid = !name.is_empty()
+            && name.len() <= 253
+            && name.split('.').all(|l| !l.is_empty() && l.len() <= 63 && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+        if !valid {
+            return Err(err(ErrorCode::InvalidInput, "请输入一个域名，例如 web.home.internal（只能用字母、数字、-、_ 和点）"));
+        }
+        let decision = self.decide_route(&Target { host: Host::Name(name.clone()), port: 0 });
+        let known = |device: &str| self.resolve(device).is_ok();
+        let kind = match &decision {
+            Decision::Service { device, service } => {
+                DnsProbeKind::Service { service: service.clone(), device: device.clone(), device_known: known(device) }
+            }
+            Decision::BadInternalName => match name.split('.').collect::<Vec<_>>().as_slice() {
+                [device, _] => DnsProbeKind::DeviceOnly { device: device.to_string(), device_known: known(device) },
+                _ => DnsProbeKind::BadInternal,
+            },
+            _ => DnsProbeKind::Public,
+        };
+        let outbound_key = |outbound: &Outbound| match outbound {
+            Outbound::Direct => "direct".to_string(),
+            Outbound::Reject => "reject".to_string(),
+            Outbound::Exit(device) => format!("exit:{device}"),
+            Outbound::Socks5(upstream) => format!("socks5:{upstream}"),
+            Outbound::Policy(policy) => format!("policy:{policy}"),
+            Outbound::Adaptive(exits) => format!("adaptive:{}", exits.join(",")),
+        };
+        let route = match &decision {
+            Decision::Service { .. } => "service".to_string(),
+            Decision::BadInternalName => "bad_internal_name".to_string(),
+            Decision::Rule { index, outbound } => format!("rule:{}:{}", index + 1, outbound_key(outbound)),
+            Decision::Default(outbound) => format!("default:{}", outbound_key(outbound)),
+        };
+        let dns_rule = match dns_policy::evaluate_dns(&name, &self.dns_rules.borrow().rules) {
+            DnsDecision::PrivateInternal => "private_internal".to_string(),
+            DnsDecision::Default => "default".to_string(),
+            DnsDecision::Allowed { rule_id } => format!("allow:{rule_id}"),
+            DnsDecision::BlockedNxdomain { rule_id } => format!("block_nxdomain:{rule_id}"),
+            DnsDecision::BlockedNodata { rule_id } => format!("block_nodata:{rule_id}"),
+            DnsDecision::Overridden { rule_id, .. } => format!("override:{rule_id}"),
+        };
+        let pool = self.tun.borrow().as_ref().map(|(_, pool)| pool.clone());
+        let ask = |qtype: u16| {
+            let name = name.clone();
+            let pool = pool.clone();
+            async move {
+                let Some(query) = dns::query(0x4e58, &name, qtype) else {
+                    return DnsProbeAnswer { rcode: DnsProbeRcode::Other, addrs: Vec::new(), fake_ip: false };
+                };
+                let Ok(reply) = tokio::time::timeout(timeout, self.answer_dns(&query, full_capture)).await else {
+                    return DnsProbeAnswer { rcode: DnsProbeRcode::Timeout, addrs: Vec::new(), fake_ip: false };
+                };
+                let Some((rcode, addrs)) = dns::parse_answer(&reply) else {
+                    return DnsProbeAnswer { rcode: DnsProbeRcode::Other, addrs: Vec::new(), fake_ip: false };
+                };
+                let rcode = match rcode {
+                    0 => DnsProbeRcode::Ok,
+                    dns::NXDOMAIN => DnsProbeRcode::Nxdomain,
+                    dns::SERVFAIL => DnsProbeRcode::Servfail,
+                    _ => DnsProbeRcode::Other,
+                };
+                let fake_ip = !addrs.is_empty()
+                    && addrs.iter().all(|ip| matches!((ip, &pool), (std::net::IpAddr::V4(v4), Some(pool)) if pool.contains(*v4)));
+                DnsProbeAnswer { rcode, addrs, fake_ip }
+            }
+        };
+        let a = ask(dns::A).await;
+        let aaaa = ask(dns::AAAA).await;
+        Ok(DnsProbeReport {
+            name,
+            kind,
+            tun_enabled: pool.is_some(),
+            tun_net: pool.as_ref().map(|pool| {
+                let (net, prefix) = pool.network();
+                format!("{net}/{prefix}")
+            }),
+            dns_server: pool.as_ref().map(FakePool::dns),
+            full_capture,
+            dns_rule,
+            route,
+            a,
+            aaaa,
+        })
+    }
+
     /// 名字服务：服务的名字和规则里不直连的域名给本机临时地址，其余照常解析。
     async fn answer_dns(&self, raw: &[u8], full_capture: bool) -> Vec<u8> {
         let Some(q) = dns::parse_query(raw) else {
@@ -4447,6 +4545,7 @@ mod tests {
     use nexus_sys::{ExitStatus, Size};
     use tokio::io::DuplexStream;
     use tokio::sync::Notify;
+    mod dns_probe;
     mod managed_capture;
     mod proxy_udp;
 
@@ -4458,6 +4557,9 @@ mod tests {
         udp_targets: RefCell<BTreeMap<std::net::SocketAddr, nexus_sys::UdpConn>>,
         tcp_targets: RefCell<BTreeMap<std::net::SocketAddr, DuplexStream>>,
         dns: RefCell<BTreeMap<String, Vec<std::net::IpAddr>>>,
+        /// 解析时报其他错误（SERVFAIL）/ 一直不回应（超时）的名字（R155）。
+        dns_fail: RefCell<std::collections::BTreeSet<String>>,
+        dns_hang: RefCell<std::collections::BTreeSet<String>>,
         store: RefCell<BTreeMap<String, Vec<u8>>>,
         fail_route_write: Cell<bool>,
     }
@@ -4535,6 +4637,12 @@ mod tests {
                 .ok_or_else(|| io::ErrorKind::ConnectionRefused.into())
         }
         async fn resolve(&self, host: &str) -> io::Result<Vec<std::net::IpAddr>> {
+            if self.0.dns_hang.borrow().contains(host) {
+                std::future::pending::<()>().await;
+            }
+            if self.0.dns_fail.borrow().contains(host) {
+                return Err(io::ErrorKind::ConnectionRefused.into());
+            }
             self.0
                 .dns
                 .borrow()
