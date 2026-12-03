@@ -7,16 +7,18 @@ import { RouteEditor } from "./RouteEditor";
 import { EnrollmentPanel } from "./EnrollmentPanel";
 import { ManagedNode } from "./ManagedNode";
 import { ProxyEnginePanel } from "./ProxyEnginePanel";
+import { ConnectivityPanel } from "./ConnectivityPanel";
 import { Response, useRequest } from "./shared/request";
 import type { Load } from "./shared/request";
 import { BrandMark, NavIcon, ThemeToggle } from "./shared/ui";
 import { useTheme } from "./theme";
 
-type Tab = "devices" | "managed" | "enrollment" | "proxy" | "flows" | "rules";
+type Tab = "devices" | "managed" | "enrollment" | "connectivity" | "proxy" | "flows" | "rules";
 const tabs: { id: Tab; title: string }[] = [
   { id: "devices", title: "设备与服务" },
   { id: "managed", title: "跨节点管理" },
   { id: "enrollment", title: "入网审批" },
+  { id: "connectivity", title: "连通韧性" },
   { id: "proxy", title: "代理订阅" },
   { id: "flows", title: "实际连接" },
   { id: "rules", title: "规则诊断" },
@@ -63,6 +65,7 @@ export function App() {
         {tab === "devices" && <Devices refresh={refresh} />}
         {tab === "managed" && <Devices refresh={0} managed />}
         {tab === "enrollment" && <EnrollmentPanel refresh={refresh} />}
+        {tab === "connectivity" && <ConnectivityPanel refresh={refresh} />}
         {tab === "proxy" && <ProxyEnginePanel refresh={refresh} />}
         {tab === "flows" && <Flows refresh={refresh} />}
         {tab === "rules" && <Rules />}

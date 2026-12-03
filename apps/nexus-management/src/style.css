@@ -1288,7 +1288,8 @@ details .field {
     padding-top: 8px;
   }
 
-  .service-diagnostics .latency-strip {
+  .service-diagnostics .latency-strip,
+  .conn-kpi-strip {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
@@ -1312,7 +1313,224 @@ details .field {
     grid-template-columns: minmax(92px, 1fr) minmax(0, 1.65fr);
   }
 
-  .rule-row-main {
+  .rule-row-main,
+  .conn-item-main {
     flex-wrap: wrap;
+  }
+}
+
+/* Connectivity Resilience Panel (R126–R135) */
+.conn-node-picker {
+  min-width: 150px;
+}
+
+.conn-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin: 0 0 14px;
+}
+
+.conn-kpi-strip .metric-cell {
+  padding: 11px 13px;
+  border-radius: var(--radius-well);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-hairline);
+  display: grid;
+  gap: 6px;
+  align-content: start;
+}
+
+.conn-kpi-strip .metric-cell dt {
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--text-tertiary);
+}
+
+.conn-kpi-strip .metric-cell dd {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 650;
+  color: var(--text-primary);
+  line-height: 1.25;
+}
+
+.conn-interfaces {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+}
+
+.conn-two-col {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  align-items: start;
+}
+
+.conn-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 10px;
+}
+
+.conn-item {
+  padding: 12px 14px;
+  border-radius: var(--radius-well);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-hairline);
+}
+
+.conn-item.has-error {
+  border-color: var(--status-danger-border);
+  background: linear-gradient(90deg, var(--status-danger-soft), var(--surface-subtle) 65%);
+}
+
+.conn-item-main {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.conn-item-body {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+
+.conn-item-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.conn-url {
+  margin: 2px 0 0;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.conn-note {
+  margin: 2px 0 0;
+  font-size: 12.5px;
+}
+
+.conn-error {
+  margin: 2px 0 0;
+  font-size: 12.5px;
+  color: var(--status-danger);
+  font-weight: 500;
+}
+
+.conn-probe-card {
+  padding: 14px 16px;
+  border-radius: var(--radius-panel);
+  background: var(--surface-glass-strong);
+  box-shadow: var(--shadow-elevated);
+}
+
+.conn-probe-card.is-ok {
+  border: 1px solid var(--accent-teal-border);
+  background: linear-gradient(180deg, var(--accent-teal-soft), var(--surface-glass-strong));
+}
+
+.conn-probe-card.is-fail {
+  border: 1px solid var(--status-danger-border);
+  background: linear-gradient(180deg, var(--status-danger-soft), var(--surface-glass-strong));
+}
+
+.conn-probe-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 6px;
+}
+
+.btn-compact {
+  padding: 4px 10px;
+  font-size: 12.5px;
+}
+
+.conn-probe-steps {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+
+.conn-probe-steps li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-hairline);
+  font-size: 13px;
+}
+
+.conn-form {
+  margin-top: 10px;
+}
+
+.conn-form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  gap: 10px;
+}
+
+.conn-checkbox {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.conn-checkbox input {
+  width: auto;
+}
+
+.conn-transit-controls {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.conn-ticket-box {
+  margin-top: 14px;
+  padding: 12px 14px;
+  border-radius: var(--radius-well);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-hairline);
+}
+
+.conn-ticket {
+  margin: 6px 0 0;
+  font-size: 12px;
+  word-break: break-all;
+}
+
+@media (max-width: 1040px) {
+  .conn-two-col {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 720px) {
+  .conn-kpi-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
