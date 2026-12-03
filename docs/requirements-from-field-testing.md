@@ -14,19 +14,19 @@
 | 原编号 | 主题 | 关联 R / Issue / PR | 当前状态（`main@06ed89e`） | 真实剩余缺口 / 下一步 |
 | --- | --- | --- | --- | --- |
 | A1 | 本地管理 UI 补齐与无头入口 | R121、R124–R125 / [#62](https://github.com/medivhc/nexus-next/issues/62) / PR #65、#71 | **框架已实现**（桌面 Tauri + Android WebView） | 补齐删改规则、发布/撤销服务、Vault、网络设置页；评估带鉴权的无头 `nexus ui` |
-| A2 | 远程配置查看与下发增强 | R124–R125 / [#43](https://github.com/medivhc/nexus-next/issues/43)、[#62](https://github.com/medivhc/nexus-next/issues/62) / PR #71 | **核心已实现**（`v0.3.0`） | 增量 CLI 快捷命令、Android 策略到达轻提示、L2 启动参数远程只读/待重启状态 |
-| A3 | 管理身份高可用与 `init` 恢复改进 | R64、R75 | 待立项 | `init` 抄写校验与带外引导（1/3 小改）；2-of-3 分片/备用管理员（2 中长期） |
-| A4 | 规则引擎交叉匹配（App × 域名） | R41、R107、R112、R125 | 待立项（真实缺口） | 保持 `.internal` 与全局硬约束优先；在 `PolicyConfig` 兼容扩展 App×域名规则 |
-| B3 | 物理主机归属与运行时能力标签 | R03、R124 | 待立项 | 动态 IP/同机信息/能力标签放节点自述或 R124 诊断观测，不塞入签名名册 |
+| A2 | 远程配置查看与下发增强 | R124–R125 / [#43](https://github.com/medivhc/nexus-next/issues/43)、[#62](https://github.com/medivhc/nexus-next/issues/62) / PR #71 | **已实现**（R124–R125、R152–R154） | Android 外壳 redroid 回归与真机通知验收 |
+| A3 | 管理身份高可用与 `init` 恢复改进 | R64、R75、R144、R145 | **1/3 已实现**（R144–R145） | `init` 抄写校验与带外引导（1/3 小改）；2-of-3 分片/备用管理员（2 中长期） |
+| A4 | 规则引擎交叉匹配（App × 域名） | R41、R107、R112、R125、R150–R151 | **已实现**（R150–R151，协议 19.13） | Linux netns 受管服务真实接管、Android 真机验收 |
+| B3 | 物理主机归属与运行时能力标签 | R03、R124、R148、R149 | **已实现**（R148–R149，观测出口待后续） | 动态 IP/同机信息/能力标签放节点自述或 R124 诊断观测，不塞入签名名册 |
 | B5 | 动态中继池与内网网关模式 | [design-relay-mesh.md](design-relay-mesh.md)、[PR #72](https://github.com/medivhc/nexus-next/pull/72) | **设计评审中** | 以 PR #72 规范为准（独立 Signed Connectivity Config + Relay 准入认证 + mDNS 新 crate） |
 | B6 | Peer Transit（同伴转接） | [design-relay-mesh.md](design-relay-mesh.md)、[PR #72](https://github.com/medivhc/nexus-next/pull/72) | **设计评审中** | 以 PR #72 规范为准（显式启用 + 授权、≤2 跳、端到端加密、审计与资源限额） |
 | B4 | 连通性与中继健康诊断 | R94、R124 / [PR #72](https://github.com/medivhc/nexus-next/pull/72) | **基础已实现**（R94），增强项评审中 | 在 `nexus doctor`（R94）基础上增量扩展中继/rendezvous 探测、远端诊断与归因 |
 | C5 | 分享链接支持 TCP/UDP 服务 | R73、R78 | 待立项（真实缺口） | 延续 R78 浏览器 WASM 端到端加密架构（无锚点明文桥），补齐桌面/移动访客引导 |
-| C6 | Android DNS 诊断与设备级解析 | R43、R46、R105 / [#43](https://github.com/medivhc/nexus-next/issues/43) | 需拆分为两项 | C6a：Android DoT/DNS 诊断；C6b：`<设备>.internal` 稳定地址与多端口服务 |
-| C7 | Android App 终端会话 UI | R04–R08、R30、R66 | 待立项（真实缺口） | 在 `ManagementActivity` WebView 中复用 `xterm.js` 对接 `CtlRequest::Attach` |
+| C6 | Android DNS 诊断与设备级解析 | R43、R46、R105、R155 / [#43](https://github.com/medivhc/nexus-next/issues/43) | C6a **已实现**（R155）；C6b 待做（第三批） | C6b：`<设备>.internal` 稳定地址与多端口服务；C6a 真机验收 |
+| C7 | Android App 终端会话 UI | R04–R08、R30、R66、R156 | **已实现**（R156，管理界面终端标签） | Android 外壳 redroid 回归与真机验收 |
 | C8 | Android 设备能力发布（插件化 + MCP） | R72、R76 | 待立项（大需求） | 分阶段立项，内置四层授权与 Android 14+ 前台服务类型声明 |
-| D8 | daemon 系统级保活安装 | — | 待立项（真实缺口） | 避开已占用的 `nexus service`（R119），采用 `nexus daemon install/uninstall/status` |
-| D9 | Android 后台保活与 VPN 状态准确展示 | R104 / [#43](https://github.com/medivhc/nexus-next/issues/43) | 部分已有（前台服务/`START_STICKY`） | 电池优化白名单引导、自动重连、修复通知栏写死“已连接”、真机 OEM 验收 |
+| D8 | daemon 系统级保活安装 | R146 | **已实现**（真机待验） | 避开已占用的 `nexus service`（R119），采用 `nexus daemon install/uninstall/status` |
+| D9 | Android 后台保活与 VPN 状态准确展示 | R104、R143、R147 / [#43](https://github.com/medivhc/nexus-next/issues/43) | **已实现**（R143 电池引导、R147 状态/重连/自启；真机待验） | 电池优化白名单引导、自动重连、修复通知栏写死“已连接”、真机 OEM 验收 |
 | E10 | 多出口分流与手机蜂窝出口 | R104、R107、R108 / [#47](https://github.com/medivhc/nexus-next/issues/47) | 暂缓 | 明确需 `Network.bindSocket` + 扩展 R108 吞吐/计费/UDP 维度 |
 | E11 | 大陆访客侧分享链接可达性 | — | 运维部署待办 | 更换可达的锚点域名/入口节点后部署验证 |
 

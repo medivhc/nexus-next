@@ -43,6 +43,8 @@ mod managed_observations;
 mod management_publications;
 pub mod node_management;
 mod flow_diagnostics;
+mod host_labels;
+pub use host_labels::RouteSource;
 mod managed_policy;
 pub use managed_policy::{
     managed_android_capture, managed_android_capture_plan, reset_managed_android_capture,
@@ -50,6 +52,7 @@ pub use managed_policy::{
 use flow_diagnostics::{FlowObservations, FlowTrace, SelectedPath};
 use nexus_wire::flow::{FlowOutcome, FlowProtocol};
 mod proxy_udp;
+mod recovery;
 mod service_health;
 mod share;
 mod vault;
@@ -96,7 +99,8 @@ enum Dispatch {
     Pipe { addr: std::net::SocketAddr, name: String },
     Datagram { addr: std::net::SocketAddr, name: String },
     ServiceHealth { peer: NodeId, name: String },
-    Managed { peer: NodeId, request: nexus_wire::management::ManagedRequest },
+    /// `minor` 是请求方的协议次版本：能力声明里新的字段只发给认识它的管理节点（R150）。
+    Managed { peer: NodeId, request: nexus_wire::management::ManagedRequest, minor: u16 },
     /// 要联网才能回答的连通性请求（经网关入网，R135）。
     ConnectivityAsync { peer: NodeId, request: nexus_wire::connectivity::ConnectivityRequest },
     Exit { target: Target },
@@ -408,6 +412,8 @@ pub struct TunInfo {
 
 /// 名字服务给出的回答的有效期（秒）。
 const DNS_TTL: u32 = 30;
+/// DNS 解析探测（R155）里每种记录最多等这么久（上游透传可能很慢）。
+const DNS_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 pub trait ProxyIo: AsyncRead + AsyncWrite + Unpin {}
 impl<X: AsyncRead + AsyncWrite + Unpin> ProxyIo for X {}
 
@@ -443,7 +449,7 @@ const AUDIT_LOG_MAX: u64 = 8 << 20;
 /// 调用方和被调用方用同一个函数算，agent 签署的动作因此与被调用方判定的动作一致。
 fn required_action(body: &Request, node: &str) -> Result<Option<Action>, WireError> {
     let (capability, session) = match body {
-        Request::NodeInfo => ("node.info", None),
+        Request::NodeInfo | Request::NodeProfile => ("node.info", None),
         Request::Managed(_) => return Err(err(ErrorCode::Denied, "设备管理只允许设备身份和本机专门授权")),
         Request::RosterSync => ("roster.sync", None),
         Request::Exec(_) | Request::ExecWithReason { .. } => ("term.exec", None),
@@ -740,6 +746,8 @@ pub struct Node<T, S: System> {
     paths: RefCell<adaptive::PathMonitor>,
     /// 连通性韧性（R126–R134）：连接配置、候选池状态、转接和事件。
     connectivity: RefCell<connectivity::ConnectivityState>,
+    /// 同机归属、运行时能力标签与本机入口（R148、R149）。
+    host_labels: RefCell<host_labels::HostLabels>,
 }
 
 impl<T: Transport, S: System> Node<T, S> {
@@ -795,6 +803,7 @@ impl<T: Transport, S: System> Node<T, S> {
             enrollment_delivery_lock: tokio::sync::Mutex::new(()),
             paths: RefCell::new(adaptive::PathMonitor::default()),
             connectivity: RefCell::new(connectivity::ConnectivityState::load(&system)?),
+            host_labels: RefCell::new(host_labels::HostLabels::load(&system)?),
             routes: RefCell::new(routes),
             default_outbound: RefCell::new(default_outbound),
             dns_rules: RefCell::new(dns_rules),
@@ -1160,7 +1169,7 @@ impl<T: Transport, S: System> Node<T, S> {
             Dispatch::Pipe { addr, name } => return self.serve_pipe(stream, addr, &name).await,
             Dispatch::Datagram { addr, name } => return self.serve_datagram(stream, addr, &name).await,
             Dispatch::ServiceHealth { peer, name } => return self.serve_health(stream, peer, &name).await,
-            Dispatch::Managed { peer, request } => self.handle_managed_request(peer, request).await
+            Dispatch::Managed { peer, request, minor } => self.handle_managed_request_from(peer, request, minor).await
                 .map(Response::Managed).unwrap_or_else(Response::Error),
             Dispatch::ConnectivityAsync { peer, request } => self.handle_connectivity_async(peer, request).await,
             Dispatch::Exit { target } => return self.serve_exit(stream, target).await,
@@ -1253,7 +1262,7 @@ impl<T: Transport, S: System> Node<T, S> {
             if !matches!(header.principal, Principal::Device) {
                 return Dispatch::Reply(Response::Error(err(ErrorCode::Denied, "设备管理要求设备身份")));
             }
-            return Dispatch::Managed { peer, request };
+            return Dispatch::Managed { peer, request, minor: header.minor };
         }
         let me = roster.device(self.me()).map(|d| d.name.clone()).unwrap_or_default();
         // 审批接口（M12.1、M12.2）：只认本机、管理设备、打开了审批资格的设备和有审批授权的网页登录，agent 一律拒绝。
@@ -1285,6 +1294,7 @@ impl<T: Transport, S: System> Node<T, S> {
         }
         Dispatch::Reply(match body {
             Request::NodeInfo => Response::NodeInfo(self.info()),
+            Request::NodeProfile => Response::NodeProfile(self.node_profile()),
             Request::Exec(spec) | Request::ExecWithReason { spec, .. } => return Dispatch::Exec(spec),
             Request::SessionAttach { name, create, size } => {
                 let guard = Some(Box::new(SessionGuard::new(peer, header.principal.clone(), action)));
@@ -1749,7 +1759,18 @@ impl<T: Transport, S: System> Node<T, S> {
                 self.route_remove_if_unchanged(index, expected).map(|(total, audit)| CtlResponse::RouteImported { total, audit })
             }
             CtlRequest::RouteRollback => self.route_rollback().map(|()| CtlResponse::Ok),
-            CtlRequest::RouteAudit => Ok(CtlResponse::RouteAudit(route::audit_rules(&self.routes.borrow().rules))),
+            CtlRequest::RouteAudit => {
+                // R151：全局规则的审计之后接上交叉规则的审计（编号是 nexus route app ls 的编号，种类以 app_ 开头）。
+                let mut audit = route::audit_rules(&self.routes.borrow().rules);
+                audit.issues.extend(managed_policy::audit_app_domain_routes(&self.managed_policy.borrow().current));
+                Ok(CtlResponse::RouteAudit(audit))
+            }
+            CtlRequest::RouteAppAdd { rule } => self
+                .route_app_add(rule)
+                .map(|(index, warnings)| CtlResponse::RouteAppAdded { index, warnings }),
+            CtlRequest::RouteAppRm { index } => self.route_app_rm(index).map(|()| CtlResponse::Ok),
+            CtlRequest::RouteAppList => Ok(CtlResponse::RouteApps(self.app_domain_routes())),
+            CtlRequest::RouteExplainApp { target, app } => self.route_explain_app(&target, &app).map(CtlResponse::Explained),
             CtlRequest::DnsRuleAdd { rule } => self.dns_rule_add(rule).map(|()| CtlResponse::Ok),
             CtlRequest::DnsRuleRm { id } => self.dns_rule_rm(&id).map(|()| CtlResponse::Ok),
             CtlRequest::DnsRuleList => Ok(CtlResponse::DnsRules(self.dns_rules.borrow().rules.clone())),
@@ -1797,6 +1818,16 @@ impl<T: Transport, S: System> Node<T, S> {
             }
             CtlRequest::RouteDefaultShow => Ok(CtlResponse::DefaultOutbound(self.default_outbound.borrow().clone())),
             CtlRequest::RouteDefaultSet { outbound } => self.route_default_set(outbound).map(CtlResponse::DefaultOutbound),
+            CtlRequest::RecoveryStatus => self.recovery_status().map(CtlResponse::RecoveryReadiness),
+            CtlRequest::RecoveryAck { code } => self.recovery_ack(code.as_deref()).map(CtlResponse::RecoveryReadiness),
+            CtlRequest::NodeProfile => Ok(CtlResponse::NodeProfile(self.node_profile())),
+            CtlRequest::HostGroupSet { label } => self.ctl_host_group_set(label),
+            CtlRequest::LocalNetwork => Ok(CtlResponse::LocalNetwork(self.local_network())),
+            CtlRequest::DnsProbe { name, full_capture } => self
+                .dns_probe(&name, full_capture, DNS_PROBE_TIMEOUT)
+                .await
+                .map(CtlResponse::DnsProbed),
+            CtlRequest::ManagedPolicyStatus => self.managed_policy_status().map(CtlResponse::ManagedPolicyStatus),
         };
         let _ = server.tx.send(result.unwrap_or_else(CtlResponse::Error)).await;
     }
@@ -1805,6 +1836,9 @@ impl<T: Transport, S: System> Node<T, S> {
     fn check_credential(&self, agent: &AgentCredential, req: &CtlRequest) -> Result<(), WireError> {
         if matches!(req, CtlRequest::FlowDecisions { .. } | CtlRequest::FlowDecision { .. }) {
             return Err(err(ErrorCode::Denied, "仅本机控制者可读取实际连接记录"));
+        }
+        if matches!(req, CtlRequest::DnsProbe { .. }) {
+            return Err(err(ErrorCode::Denied, "仅本机控制者可做 DNS 解析探测"));
         }
         let admin = matches!(
             req,
@@ -1838,9 +1872,12 @@ impl<T: Transport, S: System> Node<T, S> {
                 | CtlRequest::ServiceHealthConfigure { .. }
                 | CtlRequest::RouteAdd { .. }
                 | CtlRequest::RouteRm { .. }
+                | CtlRequest::RouteAppAdd { .. }
+                | CtlRequest::RouteAppRm { .. }
                 | CtlRequest::RouteAppendIfUnchanged { .. }
                 | CtlRequest::RouteRemoveIfUnchanged { .. }
                 | CtlRequest::RouteDefaultSet { .. }
+                | CtlRequest::HostGroupSet { .. }
                 | CtlRequest::ExitSet { .. }
                 | CtlRequest::ExitTag { .. }
                 | CtlRequest::ExitPolicySet { .. }
@@ -1858,9 +1895,12 @@ impl<T: Transport, S: System> Node<T, S> {
                 | CtlRequest::ManagedGrantList
                 | CtlRequest::ManagedApply { .. }
                 | CtlRequest::ManagedPolicyPending
+                | CtlRequest::ManagedPolicyStatus
                 | CtlRequest::ManagedPolicyConfirm { .. }
                 | CtlRequest::DiscoveryStatus
                 | CtlRequest::DiscoveryMigrate { .. }
+                | CtlRequest::RecoveryStatus
+                | CtlRequest::RecoveryAck { .. }
         );
         if admin {
             return Err(err(ErrorCode::Denied, "agent 不能执行管理操作"));
@@ -3231,7 +3271,19 @@ impl<T: Transport, S: System> Node<T, S> {
             return Err(err(ErrorCode::InvalidInput, "一次可添加 1 到 256 条规则"));
         }
         for rule in &rules {
-            match &rule.outbound {
+            self.validate_local_outbound(&rule.outbound)?;
+        }
+        let mut routes = self.routes.borrow().clone();
+        routes.rules.extend(rules);
+        let last = routes.rules.len() as u32;
+        self.replace_local_routes(routes, false)?;
+        Ok(last)
+    }
+
+    /// 本机规则（含 R150 交叉规则）的动作检查：出口不能是本机，出口策略要已建立，上游地址要合法。
+    pub(crate) fn validate_local_outbound(&self, outbound: &Outbound) -> Result<(), WireError> {
+        {
+            match outbound {
                 Outbound::Exit(device) if self.resolve(device)?.node_id == self.me() => {
                     return Err(err(
                         ErrorCode::InvalidInput,
@@ -3264,11 +3316,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 _ => {}
             }
         }
-        let mut routes = self.routes.borrow().clone();
-        routes.rules.extend(rules);
-        let last = routes.rules.len() as u32;
-        self.replace_local_routes(routes, false)?;
-        Ok(last)
+        Ok(())
     }
 
     fn route_rm(&self, index: u32) -> Result<(), WireError> {
@@ -3429,6 +3477,95 @@ impl<T: Transport, S: System> Node<T, S> {
         })
     }
 
+    /// DNS 解析探测（R155）：把名字的 A 与 AAAA 查询交给同一个名字服务（[`Self::answer_dns`]）处理，
+    /// 报告名字的分类、DNS 规则与路由判定、两种记录的回应码和地址。副作用与真实查询相同（分配临时地址、记一条脱敏 DNS 事件）。
+    pub(crate) async fn dns_probe(&self, name: &str, full_capture: bool, timeout: Duration) -> Result<nexus_wire::DnsProbeReport, WireError> {
+        use nexus_wire::{DnsProbeAnswer, DnsProbeKind, DnsProbeRcode, DnsProbeReport};
+        let name = name.trim().trim_end_matches('.').to_ascii_lowercase();
+        let valid = !name.is_empty()
+            && name.len() <= 253
+            && name.split('.').all(|l| !l.is_empty() && l.len() <= 63 && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+        if !valid {
+            return Err(err(ErrorCode::InvalidInput, "请输入一个域名，例如 web.home.internal（只能用字母、数字、-、_ 和点）"));
+        }
+        let decision = self.decide_route(&Target { host: Host::Name(name.clone()), port: 0 });
+        let known = |device: &str| self.resolve(device).is_ok();
+        let kind = match &decision {
+            Decision::Service { device, service } => {
+                DnsProbeKind::Service { service: service.clone(), device: device.clone(), device_known: known(device) }
+            }
+            Decision::BadInternalName => match name.split('.').collect::<Vec<_>>().as_slice() {
+                [device, _] => DnsProbeKind::DeviceOnly { device: device.to_string(), device_known: known(device) },
+                _ => DnsProbeKind::BadInternal,
+            },
+            _ => DnsProbeKind::Public,
+        };
+        let outbound_key = |outbound: &Outbound| match outbound {
+            Outbound::Direct => "direct".to_string(),
+            Outbound::Reject => "reject".to_string(),
+            Outbound::Exit(device) => format!("exit:{device}"),
+            Outbound::Socks5(upstream) => format!("socks5:{upstream}"),
+            Outbound::Policy(policy) => format!("policy:{policy}"),
+            Outbound::Adaptive(exits) => format!("adaptive:{}", exits.join(",")),
+        };
+        let route = match &decision {
+            Decision::Service { .. } => "service".to_string(),
+            Decision::BadInternalName => "bad_internal_name".to_string(),
+            Decision::Rule { index, outbound } => format!("rule:{}:{}", index + 1, outbound_key(outbound)),
+            Decision::Default(outbound) => format!("default:{}", outbound_key(outbound)),
+        };
+        let dns_rule = match dns_policy::evaluate_dns(&name, &self.dns_rules.borrow().rules) {
+            DnsDecision::PrivateInternal => "private_internal".to_string(),
+            DnsDecision::Default => "default".to_string(),
+            DnsDecision::Allowed { rule_id } => format!("allow:{rule_id}"),
+            DnsDecision::BlockedNxdomain { rule_id } => format!("block_nxdomain:{rule_id}"),
+            DnsDecision::BlockedNodata { rule_id } => format!("block_nodata:{rule_id}"),
+            DnsDecision::Overridden { rule_id, .. } => format!("override:{rule_id}"),
+        };
+        let pool = self.tun.borrow().as_ref().map(|(_, pool)| pool.clone());
+        let ask = |qtype: u16| {
+            let name = name.clone();
+            let pool = pool.clone();
+            async move {
+                let Some(query) = dns::query(0x4e58, &name, qtype) else {
+                    return DnsProbeAnswer { rcode: DnsProbeRcode::Other, addrs: Vec::new(), fake_ip: false };
+                };
+                let Ok(reply) = tokio::time::timeout(timeout, self.answer_dns(&query, full_capture)).await else {
+                    return DnsProbeAnswer { rcode: DnsProbeRcode::Timeout, addrs: Vec::new(), fake_ip: false };
+                };
+                let Some((rcode, addrs)) = dns::parse_answer(&reply) else {
+                    return DnsProbeAnswer { rcode: DnsProbeRcode::Other, addrs: Vec::new(), fake_ip: false };
+                };
+                let rcode = match rcode {
+                    0 => DnsProbeRcode::Ok,
+                    dns::NXDOMAIN => DnsProbeRcode::Nxdomain,
+                    dns::SERVFAIL => DnsProbeRcode::Servfail,
+                    _ => DnsProbeRcode::Other,
+                };
+                let fake_ip = !addrs.is_empty()
+                    && addrs.iter().all(|ip| matches!((ip, &pool), (std::net::IpAddr::V4(v4), Some(pool)) if pool.contains(*v4)));
+                DnsProbeAnswer { rcode, addrs, fake_ip }
+            }
+        };
+        let a = ask(dns::A).await;
+        let aaaa = ask(dns::AAAA).await;
+        Ok(DnsProbeReport {
+            name,
+            kind,
+            tun_enabled: pool.is_some(),
+            tun_net: pool.as_ref().map(|pool| {
+                let (net, prefix) = pool.network();
+                format!("{net}/{prefix}")
+            }),
+            dns_server: pool.as_ref().map(FakePool::dns),
+            full_capture,
+            dns_rule,
+            route,
+            a,
+            aaaa,
+        })
+    }
+
     /// 名字服务：服务的名字和规则里不直连的域名给本机临时地址，其余照常解析。
     async fn answer_dns(&self, raw: &[u8], full_capture: bool) -> Vec<u8> {
         let Some(q) = dns::parse_query(raw) else {
@@ -3526,8 +3663,9 @@ impl<T: Transport, S: System> Node<T, S> {
             let _ = client.shutdown().await;
             return;
         };
-        let (decision, app_override) = self.managed_route_decision(&target, &routing);
-        let trace = self.flow_trace("tun", FlowProtocol::Tcp, &target, routing.application_id(), &decision, app_override);
+        let layered = self.managed_route_layer(&target, &routing);
+        let trace = self.flow_trace_layered("tun", FlowProtocol::Tcp, &target, routing.application_id(), &layered);
+        let decision = layered.decision;
         match self.open_recorded_outbound(&target, decision, routing, trace).await {
             Ok(opened) => {
                 let _ = self.record_splice(opened, client, Vec::new()).await;
@@ -3942,6 +4080,7 @@ impl<T: Transport, S: System> Node<T, S> {
             rtt_ms: None,
             path: None,
             role,
+            profile: Some(self.node_profile()),
         }
     }
 
@@ -3969,6 +4108,7 @@ impl<T: Transport, S: System> Node<T, S> {
             save(&self.system, KEY_ROOT_KEY, &seed)?;
             save(&self.system, KEY_ROOT_PUB, &root.public())?;
             save(&self.system, KEY_ROSTER, &roster)?;
+            self.recovery_record(root.public(), nexus_wire::RecoveryCheck::Unconfirmed, Some(self.system.now()))?;
             Ok(())
         };
         persist().map_err(internal)?;
@@ -4197,6 +4337,7 @@ impl<T: Transport, S: System> Node<T, S> {
             save(&self.system, KEY_ROSTER, &signed_roster)?;
             save(&self.system, KEY_ROTATIONS, &rotations)?;
             save(&self.system, vault::KEY_VAULT, &vault)?;
+            self.recovery_record(new_pub, nexus_wire::RecoveryCheck::Unconfirmed, Some(self.system.now()))?;
             Ok(())
         };
         persist().map_err(internal)?;
@@ -4233,9 +4374,7 @@ impl<T: Transport, S: System> Node<T, S> {
         if has_key {
             return Err(err(ErrorCode::InvalidState, "本机已经是管理设备"));
         }
-        let cleaned: String = code.chars().filter(|c| !c.is_whitespace() && *c != '-').collect::<String>().to_ascii_lowercase();
-        let seed: [u8; 32] = nexus_wire::hex_decode(&cleaned)
-            .and_then(|b| b.try_into().ok())
+        let seed: [u8; 32] = recovery::parse_code(code)
             .ok_or_else(|| err(ErrorCode::InvalidInput, "恢复码格式不对：应当是 64 个十六进制字符（nexus init 输出的）"))?;
         let root = SecretKey::from_seed(seed);
         if root.public() != root_pub {
@@ -4251,6 +4390,8 @@ impl<T: Transport, S: System> Node<T, S> {
         let persist = || -> io::Result<()> {
             save(&self.system, KEY_ROOT_KEY, &seed)?;
             save(&self.system, KEY_ROSTER, &signed)?;
+            // 输入恢复码本身证明手里有一份正确的副本；生成时间不知道。
+            self.recovery_record(root_pub, nexus_wire::RecoveryCheck::Confirmed, None)?;
             Ok(())
         };
         persist().map_err(internal)?;
@@ -4284,6 +4425,17 @@ impl<T: Transport, S: System> Node<T, S> {
         // 探测总是以本机设备的身份进行；agent 能看到什么，由调用方按授权过滤。
         let reply = tokio::time::timeout(REQUEST_TIMEOUT, self.request(device, Request::NodeInfo, None)).await;
         let rtt_ms = self.system.now().millis_since(started);
+        // 节点自述的补充（R148）：在线时在已建好的连接上再问一次（不计入往返时间），只等一个按往返时间算的短超时：
+        // 旧版本立即回应「不认识」，慢的对方最多拖 PROFILE_TIMEOUT_MAX，都当作没有上报。
+        let profile = match &reply {
+            Ok(Ok((Response::NodeInfo(info), _))) if info.node_id == device.node_id => {
+                match tokio::time::timeout(profile_timeout(rtt_ms), self.request(device, Request::NodeProfile, None)).await {
+                    Ok(Ok((Response::NodeProfile(p), _))) if p.node_id == device.node_id => Some(p),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
         let offline = StatusReport {
             name: device.name.clone(),
             node_id: device.node_id,
@@ -4292,6 +4444,7 @@ impl<T: Transport, S: System> Node<T, S> {
             rtt_ms: None,
             path: None,
             role: Some(device.role),
+            profile: None,
         };
         match reply {
             Ok(Ok((Response::NodeInfo(info), path))) if info.node_id == device.node_id => Ok(StatusReport {
@@ -4299,6 +4452,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 online: true,
                 rtt_ms: Some(rtt_ms),
                 path,
+                profile,
                 ..offline
             }),
             Ok(Ok((Response::Error(e), _))) if e.code == ErrorCode::Denied => Err(err(
@@ -4335,12 +4489,21 @@ impl<T: Transport, S: System> Node<T, S> {
                 rtt_ms: None,
                 path: None,
                 role: Some(d.role),
+                profile: None,
             });
             ListEntry { report, is_self: false }
         }))
         .await;
         reports
     }
+}
+
+/// 问节点自述补充（R148）最多等多久：四倍往返时间加 300 毫秒，限在 0.5–1.5 秒。
+/// `ls` 对各设备并发探测，所以整条命令最多比以前多 1.5 秒（对方慢或卡住时），通常只多一个往返。
+const PROFILE_TIMEOUT_MIN: Duration = Duration::from_millis(500);
+const PROFILE_TIMEOUT_MAX: Duration = Duration::from_millis(1500);
+fn profile_timeout(rtt_ms: u64) -> Duration {
+    Duration::from_millis(rtt_ms.saturating_mul(4).saturating_add(300)).clamp(PROFILE_TIMEOUT_MIN, PROFILE_TIMEOUT_MAX)
 }
 
 /// agent 的授权是否让它能看到这台设备（或设备之下的东西）。
@@ -4407,6 +4570,8 @@ mod tests {
     use nexus_sys::{ExitStatus, Size};
     use tokio::io::DuplexStream;
     use tokio::sync::Notify;
+    mod dns_probe;
+    mod app_domain;
     mod managed_capture;
     mod proxy_udp;
 
@@ -4418,6 +4583,9 @@ mod tests {
         udp_targets: RefCell<BTreeMap<std::net::SocketAddr, nexus_sys::UdpConn>>,
         tcp_targets: RefCell<BTreeMap<std::net::SocketAddr, DuplexStream>>,
         dns: RefCell<BTreeMap<String, Vec<std::net::IpAddr>>>,
+        /// 解析时报其他错误（SERVFAIL）/ 一直不回应（超时）的名字（R155）。
+        dns_fail: RefCell<std::collections::BTreeSet<String>>,
+        dns_hang: RefCell<std::collections::BTreeSet<String>>,
         store: RefCell<BTreeMap<String, Vec<u8>>>,
         fail_route_write: Cell<bool>,
     }
@@ -4495,6 +4663,12 @@ mod tests {
                 .ok_or_else(|| io::ErrorKind::ConnectionRefused.into())
         }
         async fn resolve(&self, host: &str) -> io::Result<Vec<std::net::IpAddr>> {
+            if self.0.dns_hang.borrow().contains(host) {
+                std::future::pending::<()>().await;
+            }
+            if self.0.dns_fail.borrow().contains(host) {
+                return Err(io::ErrorKind::ConnectionRefused.into());
+            }
             self.0
                 .dns
                 .borrow()
@@ -4591,6 +4765,69 @@ mod tests {
         for allowed in ["192.168.1.21", "93.184.216.34", "2001:db8::21", "fec0::1"] {
             assert!(!is_own_address(&ip(allowed), &own), "{allowed} 不该被拦下");
         }
+    }
+
+    // covers: R148
+    #[test]
+    fn profile_request_waits_only_briefly() {
+        assert_eq!(profile_timeout(0), PROFILE_TIMEOUT_MIN);
+        assert_eq!(profile_timeout(100), Duration::from_millis(700));
+        assert_eq!(profile_timeout(10_000), PROFILE_TIMEOUT_MAX);
+        assert!(PROFILE_TIMEOUT_MAX < REQUEST_TIMEOUT);
+    }
+
+    // covers: R148, R149
+    #[test]
+    fn node_profile_and_local_network_self_check() {
+        use nexus_core_proto::host::HostAffinity;
+        let node = Node::new(TestTransport::default(), TestSystem(Rc::default()), "test").unwrap();
+        // 没有 machine-id：未知且有原因。
+        assert!(matches!(node.node_profile().host, HostAffinity::Unknown { ref reason } if !reason.is_empty()));
+        // 有 machine-id 但还没加入网络：仍是未知（摘要要以网络根公钥加盐）。
+        node.set_machine_id(Ok("0123456789abcdef\n".into()));
+        assert!(matches!(node.node_profile().host, HostAffinity::Unknown { .. }));
+        node.trust.borrow_mut().root = Some(PublicKey([7; 32]));
+        let expected = nexus_core_proto::host::machine_host_id(&PublicKey([7; 32]), "0123456789abcdef");
+        assert_eq!(node.node_profile().host, HostAffinity::Machine(expected));
+        // 手工标签优先，不合法的拒绝且不改变。
+        node.set_host_group("rack1").unwrap();
+        assert_eq!(node.node_profile().host, HostAffinity::Manual("rack1".into()));
+        assert_eq!(node.ctl_host_group_set(Some("bad label".into())).unwrap_err().code, ErrorCode::InvalidInput);
+        assert_eq!(node.node_profile().host, HostAffinity::Manual("rack1".into()));
+        // 能力标签按实际开启的功能推导。
+        assert!(node.node_profile().capabilities.is_empty());
+        node.exit_enabled.set(true);
+        node.enable_gateway();
+        node.mark_member_relay("0.0.0.0:3340");
+        node.mark_anchor("http://localhost:3340");
+        assert_eq!(node.node_profile().capabilities, ["anchor", "relay", "gateway", "exit"]);
+
+        // R149：未启用 TUN 时说明 198.18 不是本机 Nexus 分配的。
+        let report = node.local_network();
+        assert!(report.tun.is_none());
+        assert!(report.notes.iter().any(|n| n.contains("198.18")), "{:?}", report.notes);
+        assert!(report.listeners.iter().any(|l| l.kind == "member_relay"));
+        node.add_listener("unified_entry", "127.0.0.1:1080", &["socks5", "http"]);
+        node.enable_tun("nexus0", FakePool::new("198.18.0.0".parse().unwrap(), 16).unwrap());
+        let report = node.local_network();
+        let tun = report.tun.as_ref().unwrap();
+        assert_eq!((tun.net.as_str(), tun.dns.as_str()), ("198.18.0.0/16", "198.18.0.2"));
+        assert!(report.notes.iter().any(|n| n.contains("198.18.0.0/16") && n.contains("不是 Clash")), "{:?}", report.notes);
+        assert!(report.listeners.iter().any(|l| l.kind == "unified_entry" && l.addr == "127.0.0.1:1080"));
+        assert!(report.conflicts.is_empty());
+        // 系统里另有 Clash 的 TUN 路由 198.18.0.0/15：报告重叠；Nexus 自己网卡上的路由不算。
+        node.set_route_source(Box::new(|| {
+            vec![
+                ("Meta".to_string(), "198.18.0.0".parse().unwrap(), 15),
+                ("nexus0".to_string(), "198.18.0.0".parse().unwrap(), 16),
+                ("eth0".to_string(), "10.0.0.0".parse().unwrap(), 8),
+                ("eth0".to_string(), "0.0.0.0".parse().unwrap(), 0),
+            ]
+        }));
+        let report = node.local_network();
+        assert_eq!(report.conflicts.len(), 1, "{:?}", report.conflicts);
+        assert_eq!((report.conflicts[0].iface.as_str(), report.conflicts[0].net.as_str()), ("Meta", "198.18.0.0/15"));
+        assert!(report.notes.iter().any(|n| n.contains("Meta 198.18.0.0/15") && n.contains("--tun-net")), "{:?}", report.notes);
     }
 
     #[test]

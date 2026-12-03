@@ -1,25 +1,26 @@
-import { Fragment, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import type { FormEvent } from "react";
 import { errorText, openService, query } from "./api";
 import type { Device, Flow, Path, Service, ServiceHealth } from "./api";
 import { milliseconds, observationTime, pathKind, ServiceDiagnostics } from "./shared/ServiceDiagnostics";
 import { RouteEditor } from "./RouteEditor";
 import { EnrollmentPanel } from "./EnrollmentPanel";
-import { ManagedNode } from "./ManagedNode";
+import { LocalConfirmation, ManagedNode } from "./ManagedNode";
 import { ProxyEnginePanel } from "./ProxyEnginePanel";
 import { ConnectivityPanel } from "./ConnectivityPanel";
+import { TerminalPanel } from "./TerminalPanel";
 import { Overview } from "./Overview";
 import { Response, useRequest } from "./shared/request";
 import type { Load } from "./shared/request";
 import { BrandMark, NavIcon, ThemeToggle } from "./shared/ui";
 import { useTheme } from "./theme";
 
-type Tab = "overview" | "devices" | "managed" | "enrollment" | "connectivity" | "proxy" | "flows" | "rules";
+type Tab = "overview" | "devices" | "terminal" | "managed" | "enrollment" | "connectivity" | "proxy" | "flows" | "rules";
 type Section = { title: string; pages: { id: Tab; title: string }[] };
 // R163：七大分区（docs/design/DESIGN.md §5.1），页面按钮名称沿用旧标签页。
 const sections: Section[] = [
   { title: "总览与拓扑", pages: [{ id: "overview", title: "总览与拓扑" }] },
-  { title: "设备与服务", pages: [{ id: "devices", title: "设备与服务" }] },
+  { title: "设备与服务", pages: [{ id: "devices", title: "设备与服务" }, { id: "terminal", title: "终端" }] },
   { title: "路由与分流", pages: [{ id: "rules", title: "规则诊断" }, { id: "proxy", title: "代理订阅" }] },
   { title: "连接与诊断", pages: [{ id: "flows", title: "实际连接" }] },
   { title: "跨节点管理", pages: [{ id: "managed", title: "跨节点管理" }] },
@@ -31,8 +32,28 @@ function formatBytes(bytes: number) {
   return `${new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 1 }).format(bytes / 1024)} KiB`;
 }
 
+function initialTab(): Tab {
+  switch (location.hash) {
+    case "#confirm": return "managed";
+    case "#devices": return "devices";
+    default: return "overview";
+  }
+}
+
 export function App() {
-  const [tab, setTab] = useState<Tab>("overview");
+  // R153：Android“需要你确认”通知打开的是 #confirm，直接到本机确认区。
+  const [confirmFocus, setConfirmFocus] = useState(() => location.hash === "#confirm");
+  const [tab, setTab] = useState<Tab>(initialTab);
+  useEffect(() => {
+    const onHash = () => {
+      if (location.hash === "#confirm") {
+        setTab("managed");
+        setConfirmFocus(true);
+      }
+    };
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, []);
   const [refresh, setRefresh] = useState(0);
   const { preference, setPreference } = useTheme();
   const section = sections.find((item) => item.pages.some((page) => page.id === tab))!;
@@ -55,7 +76,7 @@ export function App() {
                     key={item.id}
                     type="button"
                     aria-current={tab === item.id ? "page" : undefined}
-                    onClick={() => setTab(item.id)}
+                    onClick={() => { setConfirmFocus(false); setTab(item.id); }}
                   >
                     <NavIcon id={item.id} />
                     <span>{item.title}</span>
@@ -79,7 +100,12 @@ export function App() {
         </header>
         {tab === "overview" && <Overview refresh={refresh} onNavigate={setTab} />}
         {tab === "devices" && <Devices refresh={refresh} />}
-        {tab === "managed" && <Devices refresh={0} managed />}
+        {tab === "terminal" && <TerminalPanel refresh={refresh} />}
+        {tab === "managed" && confirmFocus && <>
+          <LocalConfirmation />
+          <button type="button" onClick={() => setConfirmFocus(false)}>查看跨节点管理</button>
+        </>}
+        {tab === "managed" && !confirmFocus && <Devices refresh={0} managed />}
         {tab === "enrollment" && <EnrollmentPanel refresh={refresh} />}
         {tab === "connectivity" && <ConnectivityPanel refresh={refresh} />}
         {tab === "proxy" && <ProxyEnginePanel refresh={refresh} />}
@@ -116,7 +142,14 @@ function Devices({ refresh, managed }: { refresh: number; managed?: boolean }) {
                         <strong>{item.name}</strong>
                         <span className={item.online ? "online" : "muted"}>
                           {item.online ? "在线" : "离线"}{item.isSelf ? " · 本机" : ""}
+                          {item.role ? ` · ${roleLabel(item.role)}` : ""}
                         </span>
+                        {(item.capabilities?.length || item.sameHostAs?.length) ? (
+                          <span className="muted">
+                            {(item.capabilities ?? []).map((c) => `[${c}]`).join(" ")}
+                            {item.sameHostAs?.length ? ` 同机：${item.sameHostAs.join("、")}` : ""}
+                          </span>
+                        ) : null}
                       </button>
                     </li>
                   ))}
@@ -155,6 +188,9 @@ function DeviceDetail({ device, refresh }: { device: Device; refresh: number }) 
           <dt>当前路径</dt><dd>{device.isSelf ? "本机" : pathKind(device.kind)}</dd>
           <dt>节点往返时间</dt><dd>{milliseconds(device.rttMs)}</dd>
           <dt>链路采样时间</dt><dd>{observationTime(device.observedAt)}</dd>
+          <dt>信任角色</dt><dd>{device.role ? roleLabel(device.role) : "未知"}</dd>
+          <dt>能力标签</dt><dd>{capabilitiesLabel(device.capabilities)}</dd>
+          <dt>同机归属</dt><dd>{hostLabel(device)}</dd>
         </dl>
       </section>
       <section className="panel">
@@ -403,4 +439,21 @@ function Rules() {
       </section>
     </div>
   );
+}
+
+function roleLabel(role: "admin" | "member"): string {
+  return role === "admin" ? "管理设备" : "成员";
+}
+
+function capabilitiesLabel(caps: string[] | null | undefined): string {
+  if (caps == null) return "未知";
+  return caps.length ? caps.map((c) => `[${c}]`).join(" ") : "无";
+}
+
+function hostLabel(device: Device): string {
+  const host = device.host;
+  if (!host || host.source === "unknown") return `未知${host?.reason ? `（${host.reason}）` : ""}`;
+  const source = host.source === "manual" ? "手工标签" : "machine-id 摘要";
+  const same = device.sameHostAs?.length ? `，同机：${device.sameHostAs.join("、")}` : "";
+  return `${source} ${host.id}${same}`;
 }

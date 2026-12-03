@@ -364,6 +364,16 @@ impl<T: Transport, S: System> Node<T, S> {
             if peer.node_id == self.me() {
                 self.handle_managed_request(self.me(), request).await?
             } else {
+                if let ManagedRequest::PreviewPolicy { candidate, .. } = &request {
+                    if !candidate.app_domain_routes.is_empty() {
+                        // R150：先看目标是否声明了交叉规则能力；旧版本的目标要说清楚升级哪台，而不是悄悄丢规则。
+                        let capabilities = match self.request_managed(&peer, ManagedRequest::GetCapabilities).await? {
+                            ManagedResponse::Capabilities(capabilities) => capabilities,
+                            _ => return Err(err(ErrorCode::UnsupportedVersion, "目标没有返回设备能力")),
+                        };
+                        require_app_domain_capability(&capabilities, &peer.name)?;
+                    }
+                }
                 self.request_managed(&peer, request).await?
             }
         };
@@ -408,6 +418,16 @@ impl<T: Transport, S: System> Node<T, S> {
         peer: NodeId,
         request: ManagedRequest,
     ) -> Result<ManagedResponse, WireError> {
+        self.handle_managed_request_from(peer, request, nexus_wire::WIRE_MINOR).await
+    }
+
+    /// `peer_minor`：请求方的协议次版本。
+    pub(crate) async fn handle_managed_request_from(
+        &self,
+        peer: NodeId,
+        request: ManagedRequest,
+        peer_minor: u16,
+    ) -> Result<ManagedResponse, WireError> {
         let scope = match request.required_scope() {
             Some(scope) => scope,
             None => {
@@ -439,6 +459,10 @@ impl<T: Transport, S: System> Node<T, S> {
                 ];
                 if !snapshot.app_routing.selectors.is_empty() {
                     fields.push(PolicyField::ApplicationRoutes);
+                    // 19.12 及更早的管理节点解不了这个变体，会连整份能力都读不出来。
+                    if peer_minor >= APP_DOMAIN_MINOR {
+                        fields.push(PolicyField::AppDomainRoutes);
+                    }
                 }
                 Ok(ManagedResponse::Capabilities(ManagedCapabilities {
                     schema_version: SCHEMA_VERSION,
@@ -515,10 +539,52 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 }
 
+/// 交叉规则（R150）从这个协议次版本起才有。
+pub(crate) const APP_DOMAIN_MINOR: u16 = 13;
+
+/// 管理节点下发带交叉规则的策略前检查目标的能力声明（R150）。
+pub(crate) fn require_app_domain_capability(
+    capabilities: &ManagedCapabilities,
+    device: &str,
+) -> Result<(), WireError> {
+    if capabilities.policy_fields.contains(&PolicyField::AppDomainRoutes) {
+        return Ok(());
+    }
+    let reason = if capabilities.policy_fields.contains(&PolicyField::ApplicationRoutes) {
+        format!("{device} 的版本较旧，不支持应用内按域名的规则（app_domain_routes，需要协议 19.13）：请先升级 {device}，或从候选策略里去掉这些规则")
+    } else {
+        format!("{device} 没有启用按应用接管（Android 需按应用接管的 VPN，Linux 需 daemon --managed-service），不能使用应用内按域名的规则")
+    };
+    Err(err(ErrorCode::UnsupportedVersion, reason))
+}
+
 #[cfg(test)]
 mod tests {
     // covers: R124, R125
     use super::*;
+
+    #[test]
+    fn app_domain_rules_require_the_declared_capability() {
+        // covers: R150
+        let mut capabilities = ManagedCapabilities {
+            schema_version: SCHEMA_VERSION,
+            platform: Platform::Android,
+            node: NodeId([1; 32]),
+            scopes: vec![],
+            app_routing: ManagedPlatformSnapshot::default().app_routing,
+            active_revision: 0,
+            policy_fields: vec![PolicyField::DomainRoute],
+            route_actions: vec![],
+        };
+        let none = require_app_domain_capability(&capabilities, "phone").unwrap_err();
+        assert_eq!(none.code, ErrorCode::UnsupportedVersion);
+        assert!(none.message.contains("没有启用按应用接管"), "{}", none.message);
+        capabilities.policy_fields.push(PolicyField::ApplicationRoutes);
+        let old = require_app_domain_capability(&capabilities, "phone").unwrap_err();
+        assert!(old.message.contains("请先升级 phone"), "{}", old.message);
+        capabilities.policy_fields.push(PolicyField::AppDomainRoutes);
+        require_app_domain_capability(&capabilities, "phone").unwrap();
+    }
 
     #[test]
     fn grants_bind_the_network_and_advance_after_revocation() {

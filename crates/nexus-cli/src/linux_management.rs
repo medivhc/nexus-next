@@ -33,6 +33,11 @@ pub struct ServiceBinding {
 }
 
 impl ServiceBinding {
+    /// `UNIT.service=/path/to/netns`, as given on the command line (R154 launch summary).
+    pub fn describe(&self) -> String {
+        format!("{}={}", self.name, self.namespace.display())
+    }
+
     pub fn parse(value: &str) -> Result<Self, String> {
         let usage = "受管服务应写成 UNIT.service=/绝对/路径/网络命名空间".to_owned();
         let (name, namespace) = value.split_once('=').ok_or_else(|| usage.clone())?;

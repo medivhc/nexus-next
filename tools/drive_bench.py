@@ -126,7 +126,7 @@ class Bench:
         return json.loads(out.stdout) if out.stdout.strip() else {}
 
     def build_network(self):
-        self.cli("home", "init", "--name", "home")
+        self.cli("home", "init", "--skip-recovery-check", "--name", "home")
         for node in ("fresh-a", "fresh-b"):
             code = self.cli(node, "join")["code"]
             self.cli("home", "device", "approve", code, "--name", node)

@@ -186,6 +186,14 @@ impl<T: Transport, S: System> Node<T, S> {
         }
         let root = self.admin_key()?;
         let roster = self.roster().ok_or_else(|| err(ErrorCode::InvalidState, "本机没有名册"))?;
+        // 恢复码不进 Vault（R145）：否则一台被授权设备失陷就等于整个网络的根密钥泄露。
+        if self.trust.borrow().root_key.is_some_and(|seed| crate::recovery::contains_recovery_code(&value, &seed)) {
+            return Err(err(
+                ErrorCode::InvalidInput,
+                "拒绝写入：内容含有本网络的恢复码（网络根密钥）。存进 Vault 会让任何一台被授权设备失陷都变成整个网络失陷；\
+                 请把恢复码离线保存（纸质或离线密码管理器）",
+            ));
+        }
         if !valid_segment(&name) {
             return Err(err(ErrorCode::InvalidInput, format!("条目名 {name:?} 不合法：只能用字母、数字、- 和 _")));
         }

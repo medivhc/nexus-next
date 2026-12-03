@@ -60,7 +60,7 @@ import org.json.JSONObject;
  *            已加入设备列表、以及「退出并重新加入其他网络」。
  *   2. 应用分流：列出已安装应用，勾选绕过 VPN，保存后经 Rust 防环路校验并热重建 VPN 生效。
  *   3. 规则：查看当前生效规则、导入 Clash/Mihomo 规则子集（先预检审计再确认导入）、一键回滚（LKG）。
- *   4. 诊断：路由去向解释（route explain）、规则静态审计（route audit）、核心日志查看。
+ *   4. 诊断：DNS 解析探测（R155）、路由去向解释（route explain）、规则静态审计（route audit）、核心日志查看。
  *
  * 兼容自动化测试：经 {@code .Automation} 入口（只有 adb shell 等持有 DUMP 权限的调用方能用）传入
  * name/relay/discovery/power_mode/action=stop 时保留既有自动启停行为；从图标或其他应用进来的这些参数一律忽略。
@@ -104,6 +104,10 @@ public class MainActivity extends Activity {
     private TextView vpnBadge;
     private TextView vpnSubtext;
     private TextView proxyEngineStatusText;
+    // R153：当前生效的策略版本与管理来源（首页、应用分流页同一行）与提醒开关
+    private TextView policyBannerHome;
+    private TextView policyBannerApps;
+    private CheckBox policyNoticeSwitch;
     private Button vpnToggleButton;
     private Button btnModeBalanced;
     private Button btnModePowerSave;
@@ -142,6 +146,8 @@ public class MainActivity extends Activity {
     // Tab 3：诊断控件
     private EditText explainInput;
     private TextView explainResultText;
+    private EditText dnsProbeInput;
+    private TextView dnsProbeResultText;
     private TextView auditResultText;
     private TextView flowEventsText;
     private TextView daemonLogText;
@@ -440,8 +446,25 @@ public class MainActivity extends Activity {
             styleButton(vpnToggleButton, COLOR_PRIMARY, Color.WHITE);
         }
         updateProxyEngineSummaryUi();
+        updatePolicyBanner(running);
         updatePowerModeUi();
         updateKeepaliveUi();
+    }
+
+    /** R153：横幅文字由核心给出（PolicyNotifier 每 5 秒刷新），这里只显示。 */
+    private void updatePolicyBanner(boolean running) {
+        String text = PolicyNotifier.banner;
+        if (!running) {
+            text = "联网策略：VPN 未启动时不接收远程下发";
+        } else if (text == null || text.isEmpty()) {
+            text = "联网策略：正在读取…";
+        }
+        if (policyBannerHome != null) {
+            policyBannerHome.setText(text);
+        }
+        if (policyBannerApps != null) {
+            policyBannerApps.setText(text);
+        }
     }
 
     private void updateProxyEngineSummaryUi() {
@@ -707,6 +730,20 @@ public class MainActivity extends Activity {
         vpnSubtext = makeText(vpnCard, "vpn_subtext", 13, false, COLOR_MUTED);
         proxyEngineStatusText = makeText(vpnCard, "proxy_engine_status", 12, false, COLOR_MUTED);
         proxyEngineStatusText.setPadding(0, 8, 0, 0);
+        policyBannerHome = makeText(vpnCard, "policy_banner", 12, false, COLOR_MUTED);
+        policyBannerHome.setPadding(0, 8, 0, 0);
+        policyNoticeSwitch = new CheckBox(this);
+        policyNoticeSwitch.setText("策略到达提醒（管理设备下发的策略生效或需要你确认时发通知）");
+        policyNoticeSwitch.setTextSize(12);
+        policyNoticeSwitch.setContentDescription("policy_notice_switch");
+        policyNoticeSwitch.setChecked(PolicyNotifier.enabled(this));
+        policyNoticeSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                PolicyNotifier.setEnabled(MainActivity.this, isChecked);
+            }
+        });
+        vpnCard.addView(policyNoticeSwitch);
         vpnToggleButton = new Button(this);
         vpnToggleButton.setAllCaps(false);
         vpnToggleButton.setContentDescription("vpn_toggle");
@@ -840,6 +877,8 @@ public class MainActivity extends Activity {
         makeText(routesCard, "app_routes_title", 16, true, COLOR_TEXT).setText("当前按应用出口配置（R112）");
         makeText(routesCard, "app_routes_desc", 12, false, COLOR_MUTED)
             .setText("为指定应用强制走某台设备出口或 SOCKS5 时，VPN 会接管未绕过应用的 IPv4/IPv6 并按应用分流；点击已有项可直接修改或恢复默认。");
+        policyBannerApps = makeText(routesCard, "policy_banner_apps", 12, true, COLOR_PRIMARY);
+        policyBannerApps.setPadding(0, 8, 0, 0);
         appRoutesListContainer = new LinearLayout(this);
         appRoutesListContainer.setOrientation(LinearLayout.VERTICAL);
         appRoutesListContainer.setPadding(0, 8, 0, 8);
@@ -1706,6 +1745,37 @@ public class MainActivity extends Activity {
         col.setOrientation(LinearLayout.VERTICAL);
         col.setPadding(24, 24, 24, 32);
 
+        // R155：DNS 解析探测卡（App 解析失败时先看这里）
+        LinearLayout dnsCard = makeCard(col);
+        makeText(dnsCard, "dns_probe_title", 16, true, COLOR_TEXT).setText("DNS 解析探测");
+        makeText(dnsCard, "dns_probe_hint", 12, false, COLOR_MUTED).setText(
+            "某个 App 连不上内网名字时，在这里输入它用的地址，看 Nexus 会怎样解析、原因和下一步。");
+        dnsProbeInput = new EditText(this);
+        dnsProbeInput.setHint("例如 web.home.internal，可直接粘贴 App 里的地址");
+        dnsProbeInput.setSingleLine(true);
+        dnsProbeInput.setContentDescription("dns_probe_input");
+        dnsProbeInput.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_URI
+            | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        dnsProbeInput.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_GO);
+        dnsProbeInput.setOnEditorActionListener(new TextView.OnEditorActionListener() {
+            @Override public boolean onEditorAction(TextView v, int actionId, android.view.KeyEvent event) {
+                runDnsProbe();
+                return true;
+            }
+        });
+        dnsCard.addView(dnsProbeInput);
+        LinearLayout dnsRow = new LinearLayout(this);
+        dnsRow.setOrientation(LinearLayout.HORIZONTAL);
+        makeActionBtn(dnsRow, "web.home.internal", COLOR_BG, COLOR_TEXT, new View.OnClickListener() {
+            @Override public void onClick(View v) { dnsProbeInput.setText("web.home.internal"); runDnsProbe(); }
+        });
+        makeActionBtn(dnsRow, "探测解析", COLOR_PRIMARY, Color.WHITE, new View.OnClickListener() {
+            @Override public void onClick(View v) { runDnsProbe(); }
+        });
+        dnsCard.addView(dnsRow);
+        dnsProbeResultText = makeText(dnsCard, "dns_probe_result", 13, false, COLOR_TEXT);
+        dnsProbeResultText.setTextIsSelectable(true);
+
         // 路由去向解释卡
         LinearLayout expCard = makeCard(col);
         makeText(expCard, "exp_title", 16, true, COLOR_TEXT).setText("路由去向解释（route explain）");
@@ -1807,6 +1877,85 @@ public class MainActivity extends Activity {
                 });
             }
         });
+    }
+
+    /** R155：读系统私人 DNS 设置（读不到时为空），连同 VPN 状态交给核心探测，显示结论、事实与下一步。 */
+    private void runDnsProbe() {
+        final String dir = getFilesDir().getAbsolutePath();
+        final String name = dnsProbeInput.getText().toString().trim();
+        if (name.isEmpty()) {
+            dnsProbeResultText.setText("请先输入要探测的地址，例如 web.home.internal");
+            return;
+        }
+        final String facts;
+        try {
+            facts = new JSONObject()
+                .put("vpn_running", NexusVpnService.isVpnRunning())
+                .put("full_capture", NexusVpnService.isFullCapture())
+                .put("private_dns_mode", readGlobalSetting("private_dns_mode"))
+                .put("private_dns_specifier", readGlobalSetting("private_dns_specifier"))
+                .toString();
+        } catch (JSONException e) {
+            dnsProbeResultText.setText("无法准备探测参数");
+            return;
+        }
+        dnsProbeResultText.setText("正在探测 " + name + "…（最多约 10 秒）");
+        worker.execute(new Runnable() {
+            @Override
+            public void run() {
+                final String raw = NexusCore.nativeDnsProbe(dir, name, facts);
+                main.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        dnsProbeResultText.setText(dnsProbeText(raw));
+                    }
+                });
+            }
+        });
+    }
+
+    private String readGlobalSetting(String key) {
+        try {
+            String value = Settings.Global.getString(getContentResolver(), key);
+            return value == null ? "" : value;
+        } catch (RuntimeException e) {
+            return "";
+        }
+    }
+
+    static String dnsProbeText(String raw) {
+        try {
+            JSONObject obj = new JSONObject(raw);
+            if (!obj.optBoolean("ok")) {
+                return "无法探测：" + obj.optString("error");
+            }
+            String level = obj.optString("level");
+            String mark = "ok".equals(level) ? "✓ " : "warn".equals(level) ? "! " : "✗ ";
+            StringBuilder sb = new StringBuilder(mark).append(obj.optString("title"));
+            if (obj.has("input_note")) {
+                sb.append("\n（").append(obj.optString("input_note")).append("）");
+            }
+            JSONArray details = obj.optJSONArray("details");
+            if (details != null) {
+                for (int i = 0; i < details.length(); i++) {
+                    sb.append("\n· ").append(details.optString(i));
+                }
+            }
+            JSONObject privateDns = obj.optJSONObject("private_dns");
+            if (privateDns != null) {
+                sb.append("\n· 系统私人 DNS：").append(privateDns.optString("text"));
+            }
+            JSONArray next = obj.optJSONArray("next_steps");
+            if (next != null && next.length() > 0) {
+                sb.append("\n\n下一步：");
+                for (int i = 0; i < next.length(); i++) {
+                    sb.append("\n").append(i + 1).append(". ").append(next.optString(i));
+                }
+            }
+            return sb.toString();
+        } catch (JSONException e) {
+            return raw;
+        }
     }
 
     private void runRouteAudit() {

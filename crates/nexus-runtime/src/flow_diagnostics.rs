@@ -214,6 +214,26 @@ impl<T: Transport, S: System> Node<T, S> {
         trace
     }
 
+    /// 带四层判定（R150）的连接记录：命中应用交叉规则时原因记为 `app_domain_rule`，规则编号是 `nexus route app ls` 的编号。
+    pub(crate) fn flow_trace_layered(
+        &self,
+        ingress: &str,
+        protocol: FlowProtocol,
+        target: &Target,
+        app_id: Option<String>,
+        layered: &nexus_net_core::app_route::Layered,
+    ) -> FlowTrace {
+        use nexus_net_core::app_route::Layer;
+        let app_override = matches!(layered.layer, Layer::AppDomain | Layer::AppDefault);
+        let mut trace = self.flow_trace(ingress, protocol, target, app_id, &layered.decision, app_override);
+        if let (Layer::AppDomain, Some(index)) = (layered.layer, layered.app_rule) {
+            trace.0.decision_reason = "app_domain_rule".into();
+            trace.0.matched_rule_id = Some(index as u32 + 1);
+            trace.0.matched_rule_kind = Some("app_domain".into());
+        }
+        trace
+    }
+
     fn new_flow(
         &self,
         target: &Target,

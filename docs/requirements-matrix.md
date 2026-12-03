@@ -2,7 +2,7 @@
 
 > **需求定义和实现状态唯一来源：[FEATURES.md](../FEATURES.md)**。本页快照同步截至 2026-12-02，基于 [main@`77c288c`](https://github.com/medivhc/nexus-next/commit/77c288c) 及特性分支 `feat/local-proxy-engine-clash-rs`。Issue 与 PR 后续有变动时应同步更新本表。**“已实现/已合入”不等于所有平台的真实设备验收通过。**
 
-当前登记 **138 条需求**，其中 **138 条已实现**（R113 未使用，R136–R141 为在途 PR #78 预留编号）。R163（管理端七大分区导航与总览）见 [规格与验收](feature-points/management-ui-shell.md)。R142–R143（本地代理引擎 `clash-rs` 托管与 Android 后台保活引导）验收记录见 [本地代理引擎规格与验收](feature-points/local-proxy-engine.md)。R126–R135（连通性韧性）见 [PR #72 设计](design-relay-mesh.md)、[PR #75 实现](https://github.com/medivhc/nexus-next/pull/75)（[#76](https://github.com/medivhc/nexus-next/pull/76) 修网页体积）与 [功能点与验收](feature-points/relay-mesh.md)。R124–R125 的实现与验证见 [PR #71](https://github.com/medivhc/nexus-next/pull/71)。Product V1 的 R119–R121 已在 [PR #65](https://github.com/medivhc/nexus-next/pull/65) 合入，设备审批入网与发现服务 R122–R123 设计见 [PR #66](https://github.com/medivhc/nexus-next/pull/66)、实现与端到端验收已在 [PR #67](https://github.com/medivhc/nexus-next/pull/67) 合入 `main@c150f07`（官方生产托管发现服务尚未部署）。各环境的状态见 [Product V1 验收记录](feature-points/Product-v1-acceptance.md) 与 [设备审批入网规格与验收](feature-points/device-enrollment-discovery.md)。R95–R99（M12.1 命令行与 MCP、M12.2 网页、M12.3 Android）已实现，见 [#51](https://github.com/medivhc/nexus-next/issues/51)；R116–R118（M12.4 审批补齐与 Vault 注入进程）见 [#57](https://github.com/medivhc/nexus-next/pull/57)；R114、R115（M13.1 网页服务的 WebSocket 和流式回应）见 [#58](https://github.com/medivhc/nexus-next/pull/58)；跨平台/真机验收仍见 [#43](https://github.com/medivhc/nexus-next/issues/43)。
+当前登记 **151 条需求**，其中 **151 条已实现**（R113 未使用，R136–R141 为在途 PR #78 预留编号）。R163（管理端七大分区导航与总览）见 [规格与验收](feature-points/management-ui-shell.md)。R142–R143（本地代理引擎 `clash-rs` 托管与 Android 后台保活引导）验收记录见 [本地代理引擎规格与验收](feature-points/local-proxy-engine.md)。R126–R135（连通性韧性）见 [PR #72 设计](design-relay-mesh.md)、[PR #75 实现](https://github.com/medivhc/nexus-next/pull/75)（[#76](https://github.com/medivhc/nexus-next/pull/76) 修网页体积）与 [功能点与验收](feature-points/relay-mesh.md)。R124–R125 的实现与验证见 [PR #71](https://github.com/medivhc/nexus-next/pull/71)。Product V1 的 R119–R121 已在 [PR #65](https://github.com/medivhc/nexus-next/pull/65) 合入，设备审批入网与发现服务 R122–R123 设计见 [PR #66](https://github.com/medivhc/nexus-next/pull/66)、实现与端到端验收已在 [PR #67](https://github.com/medivhc/nexus-next/pull/67) 合入 `main@c150f07`（官方生产托管发现服务尚未部署）。各环境的状态见 [Product V1 验收记录](feature-points/Product-v1-acceptance.md) 与 [设备审批入网规格与验收](feature-points/device-enrollment-discovery.md)。R95–R99（M12.1 命令行与 MCP、M12.2 网页、M12.3 Android）已实现，见 [#51](https://github.com/medivhc/nexus-next/issues/51)；R116–R118（M12.4 审批补齐与 Vault 注入进程）见 [#57](https://github.com/medivhc/nexus-next/pull/57)；R114、R115（M13.1 网页服务的 WebSocket 和流式回应）见 [#58](https://github.com/medivhc/nexus-next/pull/58)；跨平台/真机验收仍见 [#43](https://github.com/medivhc/nexus-next/issues/43)。
 
 [PR #46](https://github.com/medivhc/nexus-next/pull/46) 报告在 Android 14 AOSP 模拟器完成双应用分流与切网 E2E，已于 2026-11-29 合入 `main`（`tools/android_proxy_e2e.py`）；这是模拟器结果，真机仍待验。代码完成、PR 合并、测试执行、实机通过是四件不同的事；不能互相替代。
 
@@ -178,3 +178,30 @@
 2. Issue 管待办及验收缺口，PR 管代码变更；**已合入 PR 也不自动意味着目标环境已验收**。有真实结果才标记 `PASS(sim)`、`PASS(redroid)`、`PASS(AOSP)`、`PASS(real-device)`，保留运行 SHA/日志/断言/测试环境。
 3. 本表是需求状态与 GitHub 关联的快照，不创建第二份独立需求定义。修改 FEATURES 状态、Issue/PR 链接时在同一提交维护本表；无法确认的证据明确标注 `NOT_RUN` 或 `BLOCKED(real-device)`。
 4. 完整 IPv6 AAAA/FakeIPv6、DNS TCP fallback、DoH/DoQ、跨设备版本化策略等超出现有 R 定义范围的工作，应在明确可验收行为后新建 R 编号，不因相邻代码存在就写成已完成。
+
+## 实测需求补齐（R144–R149，第一批）
+
+来源：[实测需求清单](requirements-from-field-testing.md) 的 A3、D8、D9、B3。
+
+| R | 需求 | 状态 | 来源 | 分支 | 验收 |
+| --- | --- | --- | --- | --- | --- |
+| R144 | 建网/轮换根密钥后的恢复码抄写校验 | 已实现 | 实测 A3.1 | `claude/project-thread-n80jyi` | `PASS(sim)`、`PASS(real)`、`PASS(real-pty)`（`tools/recovery_pty_check.py`：正确回填、rotate-root、抄错重显、放弃四条路径）。[验收](feature-points/recovery-readiness.md) |
+| R145 | 恢复码不进 Vault；管理设备恢复就绪显示与 doctor 检查 | 已实现 | 实测 A3.1/A3.3 | 同上 | `PASS(sim)`、`PASS(real)`。[验收](feature-points/recovery-readiness.md) |
+| R146 | `nexus daemon install/uninstall/status` 系统级保活 | 已实现 | 实测 D8 | 同上 | dry-run 生成/调用序列、前台冲突与回滚 `PASS(sim)`；真实 systemd/launchd/计划任务由 `.github/workflows/autostart.yml` 验证（以 CI 结果为准）；实体 Mac/Windows `NOT_RUN`。[验收](feature-points/daemon-autostart.md) |
+| R147 | Android VPN 真实连接状态通知、断线自动重连、开机/升级/Always-on 自启 | 已实现 | 实测 D9、[#43](https://github.com/medivhc/nexus-next/issues/43) | 同上 | 纯逻辑 `PASS(sim)`；Java 外壳 redroid/AOSP `NOT_RUN`（`tools/android_n1_n2_e2e.py` 已加断言）；真机 `BLOCKED(real-device)`。[验收](feature-points/android-vpn-state.md) |
+| R148 | 节点同机归属与运行时能力标签（协议 19.12） | 已实现 | 实测 B3 | 同上 | `PASS(sim)`、`PASS(real)`（同机三进程实测）、管理页 `PASS(chromium)`；观测出口未做。[验收](feature-points/node-host-labels.md) |
+| R149 | 本机网段与监听端口自检、doctor 网段重叠检查 | 已实现 | 实测 B3 | 同上 | `PASS(sim)`、`PASS(real)`；真实 TUN 与 Clash TUN 共存 `NOT_RUN`。[验收](feature-points/node-host-labels.md) |
+
+## 实测需求补齐（R150–R156，第二批）
+
+来源：[实测需求清单](requirements-from-field-testing.md) 的 A4、A2、C6a、C7。
+
+| R | 需求 | 状态 | 来源 | 分支 | 验收 |
+| --- | --- | --- | --- | --- | --- |
+| R150 | 应用 × 域名/地址段交叉规则与四层优先级（协议 19.13） | 已实现 | 实测 A4 | `claude/project-thread-n80jyi` | `PASS(sim)`、`PASS(real)`；`route rollback` 连同交叉规则恢复；Linux netns 受管服务真实接管 `NOT_RUN`，Android 真机 `BLOCKED(real-device)`。[验收](feature-points/app-domain-rules.md) |
+| R151 | 交叉规则遮蔽审计与管理页应用内规则 | 已实现 | 实测 A4 | 同上 | `PASS(sim)`、`PASS(real)`、管理页 `PASS(chromium)`。[验收](feature-points/app-domain-rules.md) |
+| R152 | 远程单条规则快捷命令 `manage rule` / `manage rollback` | 已实现 | 实测 A2 | 同上 | `PASS(sim)`、`PASS(real)`。[验收](feature-points/managed-node-enhancements.md) |
+| R153 | Android 策略到达提示与生效版本/来源显示 | 已实现 | 实测 A2 | 同上 | 来源判定与 `manage status` `PASS(sim)`、`PASS(real)`；管理页确认区 `PASS(chromium)`；Android 外壳 `NOT_RUN`（redroid 断言已加），真机 `BLOCKED(real-device)`。[验收](feature-points/managed-node-enhancements.md) |
+| R154 | 常驻程序启动参数与待重启状态远程只读（协议 19.14） | 已实现 | 实测 A2 | 同上 | `PASS(sim)`、`PASS(real)`；真实 systemd 下替换二进制判定 `NOT_RUN`。[验收](feature-points/managed-node-enhancements.md) |
+| R155 | Android VPN DNS 解析探测（含私人 DNS 警告） | 已实现 | 实测 C6a | 同上 | 核心探测 `PASS(sim)`；Android 外壳 `NOT_RUN`，真机 `BLOCKED(real-device)`。[验收](feature-points/android-dns-terminal.md) |
+| R156 | 管理界面终端标签（Android 与桌面共用） | 已实现 | 实测 C7 | 同上 | 终端桥单测、管理页严格 CSP `PASS(chromium)`；Android 外壳 `NOT_RUN`，真机 `BLOCKED(real-device)`。[验收](feature-points/android-dns-terminal.md) |

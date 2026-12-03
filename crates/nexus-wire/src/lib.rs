@@ -20,7 +20,7 @@ pub use service_health::{ServiceHealth, ServiceHealthCheck, ServiceHealthError, 
 /// 规则见 docs/protocol.md。
 pub const WIRE_VERSION: u16 = 19;
 /// 次版本：同一主版本内只增加请求、回应和错误码，已有的编码不变（M7.1）。
-pub const WIRE_MINOR: u16 = 11;
+pub const WIRE_MINOR: u16 = 14;
 /// 单帧上限。超过即视为协议错误。
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -187,6 +187,55 @@ pub enum Request {
     /// 网页节点（wasm32）不参与，也不编译它，省下页面体积（它是最后一个变体，编码不受影响）。
     #[cfg(not(target_arch = "wasm32"))]
     Connectivity(connectivity::ConnectivityRequest),
+    /// 节点自述的补充（19.12，R148）：同机归属与运行时能力标签。授权与 `NodeInfo` 相同。回应 `NodeProfile`。
+    /// 网页节点同样不编译：它前面的 `Connectivity` 在 wasm32 上不存在，放在后面的变体在网页节点上序号会少一，
+    /// 所以之后追加的变体都要同样 cfg 掉（或给网页节点放占位变体）。
+    #[cfg(not(target_arch = "wasm32"))]
+    NodeProfile,
+}
+
+/// 节点自述的补充（R148）：节点对自己的说法，不签名、不进名册。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeProfile {
+    pub node_id: NodeId,
+    /// 同机归属：手工标签、machine-id 的加盐摘要，或未知及原因。
+    pub host: nexus_core_proto::host::HostAffinity,
+    /// 按本机实际开启的功能推导的能力标签（`anchor`、`relay`、`gateway`、`storage`、`exit`）。
+    pub capabilities: Vec<String>,
+    /// 生成这份说法时节点自己的时钟。
+    pub observed_at: Timestamp,
+}
+
+/// 常驻程序实际监听的一个入口（R149）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListenerInfo {
+    /// `control`、`agent`、`unified_entry`、`member_relay`、`anchor`。
+    pub kind: String,
+    /// 地址或套接字路径。
+    pub addr: String,
+    /// 这个入口说的协议，例如 `socks5`、`http`。
+    pub protocols: Vec<String>,
+}
+
+/// 本机网段与监听端口自检（R149）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalNetworkReport {
+    /// 完整节点的虚拟网卡；没有启用时为 `None`。
+    pub tun: Option<TunReport>,
+    pub listeners: Vec<ListenerInfo>,
+    pub notes: Vec<String>,
+    /// 与 Nexus 网段（启用时是本机网段，未启用时是默认 198.18.0.0/16）重叠的其他接口地址或路由。
+    pub conflicts: Vec<NetConflict>,
+}
+
+/// 与 Nexus 网段重叠的一个接口地址或路由（R149）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetConflict {
+    /// `interface` 或 `route`。
+    pub source: String,
+    pub iface: String,
+    /// 地址或网段。
+    pub net: String,
 }
 
 /// 一条记住的裁决（M12.4，R117）。
@@ -402,6 +451,40 @@ pub struct RootRotateReport {
     pub unreachable: Vec<String>,
 }
 
+/// 恢复码的抄写校验状态（R144、R145）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RecoveryCheck {
+    /// 没有与当前网络根对应的记录（例如旧版本建的网络）。
+    Unknown,
+    /// 生成后还没有确认也没有显式跳过。
+    Unconfirmed,
+    /// 生成时显式跳过了校验（`--skip-recovery-check`）。
+    Skipped,
+    /// 用户回填的恢复码与网络根一致。
+    Confirmed,
+}
+
+impl RecoveryCheck {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Unconfirmed => "unconfirmed",
+            Self::Skipped => "skipped",
+            Self::Confirmed => "confirmed",
+        }
+    }
+}
+
+/// 管理设备的恢复就绪（R145）：只有状态和时间，从不包含恢复码。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryReadiness {
+    pub state: RecoveryCheck,
+    /// 本机最近一次生成恢复码（init、rotate-root）的时间；经 recover 成为管理设备时未知。
+    pub generated_at: Option<Timestamp>,
+    /// 确认或跳过校验的时间。
+    pub checked_at: Option<Timestamp>,
+}
+
 /// 一条流承载的流量的类别。发送时交互优先：同一条连接上，批量流再满，终端和控制也先走。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TrafficClass {
@@ -467,7 +550,7 @@ impl Request {
             Request::WithReason { body, .. } => body.class(),
             Request::ApprovalRules | Request::SvcHealth { .. } | Request::Managed(_) => TrafficClass::Interactive,
             #[cfg(not(target_arch = "wasm32"))]
-            Request::Connectivity(_) => TrafficClass::Interactive,
+            Request::Connectivity(_) | Request::NodeProfile => TrafficClass::Interactive,
         }
     }
 }
@@ -628,6 +711,25 @@ pub enum RouteExplanation {
     Rule { index: u32, rule: nexus_net_core::route::Rule },
     /// 没有规则匹配。
     Default { outbound: nexus_net_core::route::Outbound },
+    /// 命中应用 `app` 的第 `index` 条交叉规则（从 1 开始，R150 第 2 层）。`captured` 为假时本机此刻没有接管这个应用，
+    /// 它的实际连接不会按应用判定。
+    AppDomain { app: String, index: u32, rule: management::AppDomainRule, captured: bool },
+    /// 按应用 `app` 的整应用动作（R150 第 3 层）。
+    AppDefault { app: String, outbound: nexus_net_core::route::Outbound, captured: bool },
+}
+
+impl RouteExplanation {
+    /// 落在四层里的哪一层（R150）。
+    pub fn layer(&self) -> nexus_net_core::app_route::Layer {
+        use nexus_net_core::app_route::{is_hard, Layer};
+        match self {
+            Self::Service { .. } | Self::BadInternalName => Layer::Hard,
+            Self::Rule { rule, .. } if is_hard(&rule.outbound) => Layer::Hard,
+            Self::Rule { .. } | Self::Default { .. } => Layer::Global,
+            Self::AppDomain { .. } => Layer::AppDomain,
+            Self::AppDefault { .. } => Layer::AppDefault,
+        }
+    }
 }
 
 /// 一个发布的服务，给使用方看的部分（不含发布方的本机地址）。
@@ -767,6 +869,9 @@ pub enum Response {
     /// 见 [`Request::Connectivity`]：网页节点不编译。
     #[cfg(not(target_arch = "wasm32"))]
     Connectivity(connectivity::ConnectivityResponse),
+    /// 见 [`Request::NodeProfile`]（19.12，R148）：网页节点不编译。
+    #[cfg(not(target_arch = "wasm32"))]
+    NodeProfile(NodeProfile),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1036,6 +1141,30 @@ pub enum CtlRequest {
     /// Local UI acknowledgement of removing a 1-based rule index only if current rules still match `expected`.
     /// Saves an LKG snapshot before replacing the table so `RouteRollback` can restore it.
     RouteRemoveIfUnchanged { index: u32, expected: Vec<nexus_net_core::route::Rule> },
+    /// 管理设备的恢复就绪（R145）：恢复码是否已确认抄写、最近一次生成时间。不是管理设备时为空。
+    RecoveryStatus,
+    /// 记录恢复码的抄写校验（R144）：`code` 为用户回填的恢复码，与本机根密钥一致才记为已确认；
+    /// 为空表示显式跳过校验。只在管理设备上可用，agent 不能用。
+    RecoveryAck { code: Option<String> },
+    /// 查看本机的节点自述补充（R148）。回应 `NodeProfile`。
+    NodeProfile,
+    /// 设置（`Some`）或清除（`None`）本机的手工同机标签（R148）；仅本机控制者可用。回应 `NodeProfile`。
+    HostGroupSet { label: Option<String> },
+    /// 本机网段与监听端口自检（R149）。回应 `LocalNetwork`。
+    LocalNetwork,
+    /// DNS 解析探测（R155）：把名字的 A 与 AAAA 查询交给完整节点的名字服务处理一遍，报告分类、规则、路由和结果。
+    /// `full_capture` 是外壳给出的当前接管范围（与网卡上 DNS 的处理一致）。回应 `DnsProbed`；仅本机控制者可用。
+    DnsProbe { name: String, full_capture: bool },
+    /// 本机当前生效的策略版本、管理来源与待确认变更（R153）。回应 `ManagedPolicyStatus`。
+    ManagedPolicyStatus,
+    /// 应用 × 域名/地址段交叉规则（R150）：加在最后。回应 `RouteAppAdded`。仅本机控制者可用。
+    RouteAppAdd { rule: management::AppDomainRule },
+    /// 删除第 `index` 条交叉规则（从 1 开始，与 `RouteAppList` 一致）。仅本机控制者可用。
+    RouteAppRm { index: u32 },
+    /// 列出交叉规则。回应 `RouteApps`。
+    RouteAppList,
+    /// 按某个应用说明 `target`（主机:端口）会走哪里、命中第几层（R150）。回应 `Explained`。
+    RouteExplainApp { target: String, app: management::AppSelector },
 }
 
 /// 自适应选路里的一个目标（R108）。
@@ -1192,6 +1321,81 @@ pub enum CtlResponse {
     Connectivity(connectivity::ConnectivityCtlResponse),
     /// 当前生效的默认公网出站（R142）。
     DefaultOutbound(nexus_net_core::route::Outbound),
+    /// 恢复就绪（R144、R145）；不是管理设备时为空。
+    RecoveryReadiness(Option<RecoveryReadiness>),
+    NodeProfile(NodeProfile),
+    LocalNetwork(LocalNetworkReport),
+    DnsProbed(DnsProbeReport),
+    ManagedPolicyStatus(management::PolicyStatus),
+    /// 交叉规则已加为第 `index` 条（R150）；`warnings` 是这条规则的审计问题与「暂未生效」之类的提示。
+    RouteAppAdded { index: u32, warnings: Vec<String> },
+    /// 全部交叉规则（R150），按编号顺序。
+    RouteApps(Vec<AppRouteInfo>),
+}
+
+/// 一条应用 × 域名/地址段交叉规则及其应用此刻是否被本机接管（R150）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppRouteInfo {
+    pub rule: management::AppDomainRule,
+    /// 本机此刻能识别并接管这个应用的流量（Linux 受管服务的入口在运行，或 Android 上按应用接管）。
+    /// `false` 时规则已保存但不会命中任何连接。
+    pub captured: bool,
+}
+
+/// DNS 解析探测里名字的分类（R155），与路由判定同源。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+// 控制通道用 postcard 编码：不用 `#[serde(tag)]`（内部标签需要自描述格式）。
+#[serde(rename_all = "snake_case")]
+pub enum DnsProbeKind {
+    /// `<服务>.<设备>.internal`；`device_known`：设备在名册中。
+    Service { service: String, device: String, device_known: bool },
+    /// 两段式 `<设备>.internal`：Nexus 只按服务给名字，设备级地址尚未支持。
+    DeviceOnly { device: String, device_known: bool },
+    /// 其他以 `.internal` 结尾的写法。
+    BadInternal,
+    /// 不以 `.internal` 结尾的名字。
+    Public,
+}
+
+/// 一次查询的回应码（R155）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DnsProbeRcode {
+    Ok,
+    Nxdomain,
+    Servfail,
+    Timeout,
+    /// 其他回应码，或回应无法解析。
+    Other,
+}
+
+/// 一种记录类型（A / AAAA）的探测结果（R155）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsProbeAnswer {
+    pub rcode: DnsProbeRcode,
+    pub addrs: Vec<core::net::IpAddr>,
+    /// 地址都在 Nexus 网段里（临时地址，FakeIP）。没有地址时为假。
+    pub fake_ip: bool,
+}
+
+/// DNS 解析探测的报告（R155）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsProbeReport {
+    /// 归一化后的名字（小写、无末尾的点）。
+    pub name: String,
+    pub kind: DnsProbeKind,
+    /// 完整节点是否启用；没有时不探测（A/AAAA 为 `Servfail`）。
+    pub tun_enabled: bool,
+    /// Nexus 网段（如 `198.18.0.0/16`）与名字服务地址。
+    pub tun_net: Option<String>,
+    pub dns_server: Option<core::net::Ipv4Addr>,
+    pub full_capture: bool,
+    /// DNS 规则（R105）的判定：`default` / `private_internal` / `allow:<id>` / `block_nxdomain:<id>` / `block_nodata:<id>` / `override:<id>`。
+    pub dns_rule: String,
+    /// 路由判定：`service` / `bad_internal_name` / `rule:<序号从 1 开始>:<出站>` / `default:<出站>`。
+    pub route: String,
+    pub a: DnsProbeAnswer,
+    pub aaaa: DnsProbeAnswer,
 }
 
 /// 生成的私有网络入网邀请报告（R122、R123）。
@@ -1254,6 +1458,8 @@ pub struct StatusReport {
     pub path: Option<PathKind>,
     /// 这台设备在本机名册中的角色；不在名册中时为 `None`。
     pub role: Option<DeviceRole>,
+    /// 节点自述的补充（R148）；离线、对方版本较旧或没回应时为 `None`。
+    pub profile: Option<NodeProfile>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

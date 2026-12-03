@@ -396,6 +396,17 @@ impl<T: Transport, S: System> Node<T, S> {
                     policies,
                 }
             }
+            StateView::Runtime => {
+                let launch = self.daemon_launch();
+                let unavailable = launch.is_none().then(|| {
+                    if platform == Platform::Android {
+                        "Android 应用内运行，没有命令行启动参数；VPN 与分流设置见应用首页".to_string()
+                    } else {
+                        "这个运行环境没有提供常驻程序启动参数（不是用 nexus daemon 命令行启动的）".to_string()
+                    }
+                });
+                ManagedState::Runtime { observed_at: now, launch, unavailable }
+            }
         }
     }
 

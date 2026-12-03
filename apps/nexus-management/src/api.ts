@@ -1,7 +1,7 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import type {
   EventLevel, ManagedCapabilities, ManagedEvents, ManagedServiceHealth, ManagedState, ManagementGrant,
-  ManagementScope, PendingPolicyConfirmation, PolicyOperation, PolicyPreview, PolicySnapshot, StateView,
+  ManagementScope, PendingPolicyConfirmation, PolicyStatus, PolicyOperation, PolicyPreview, PolicySnapshot, StateView,
 } from "./managed-types";
 
 export interface Device {
@@ -12,6 +12,28 @@ export interface Device {
   kind: string | null;
   rttMs: number | null;
   observedAt: number | null;
+  /** 信任角色（名册里的），与运行时能力标签分开（R148）。 */
+  role?: "admin" | "member" | null;
+  /** 同机归属：节点自己的说法，不进名册（R148）。 */
+  host?: { source: "manual" | "machine" | "unknown"; id: string | null; reason: string | null };
+  sameHostAs?: string[];
+  /** 运行时能力标签；null 为未知（对方版本较旧或离线）。 */
+  capabilities?: string[] | null;
+}
+
+/** 远端设备上的常驻终端会话（R156）。 */
+export interface TerminalSession {
+  name: string;
+  clients: number;
+  createdAt: number | null;
+  cols: number;
+  rows: number;
+}
+
+export interface TerminalEnd {
+  reason: "exited" | "session_ended" | "unreachable" | "overflow" | "closed" | "error";
+  code: number | null;
+  message: string;
 }
 
 export interface Path {
@@ -83,6 +105,26 @@ export interface RuleIssue {
   kind?: "duplicate" | "shadowed" | "invalid_upstream";
   shadowed_by?: number | null;
   message: string;
+}
+
+/** 应用内按域名/地址段的规则（R150）。 */
+export interface AppRouteRule {
+  index: number;
+  app: string;
+  label: string;
+  match: string;
+  outbound: string;
+  captured: boolean;
+}
+
+export interface AppRulePreview {
+  preview: string;
+  index: number;
+  app: string;
+  match: string;
+  outbound: string;
+  canApply: boolean;
+  issues: RuleIssue[];
 }
 
 export interface RulePreview extends RouteRule {
@@ -368,6 +410,10 @@ type Commands = {
   rule_remove_preview: { args: { index: number }; result: RuleRemovePreview };
   rule_remove: { args: { index: number; preview: string }; result: { total: number; audit?: { issues: RuleIssue[] } } };
   rule_rollback: { args: {}; result: { ok: true } };
+  app_routes: { args: {}; result: { rules: AppRouteRule[] } };
+  app_rule_preview: { args: { app: string; rule: RuleDraft }; result: AppRulePreview };
+  app_rule_apply: { args: { app: string; rule: RuleDraft; preview: string }; result: { index: number; warnings: string[] } };
+  app_rule_remove: { args: { index: number; expected: string }; result: { ok: true } };
   managed_capabilities: { args: { device: string }; result: { capabilities: ManagedCapabilities } };
   managed_state: { args: { device: string; view: StateView; limit: number; cursor?: string }; result: { state: ManagedState } };
   managed_events: {
@@ -386,6 +432,7 @@ type Commands = {
   };
   managed_operation: { args: { device: string; operation_id: string }; result: { operation: PolicyOperation } };
   managed_policy_pending: { args: {}; result: { pending: PendingPolicyConfirmation | null } };
+  managed_policy_status: { args: {}; result: { policy_status: PolicyStatus } };
   managed_policy_confirm: {
     args: { publisher: string; operation_id: string; approve: boolean };
     result: { operation: PolicyOperation };
@@ -418,6 +465,16 @@ type Commands = {
   };
   proxy_engine_groups: { args: {}; result: { groups: ProxyGroup[] } };
   proxy_engine_select: { args: { group: string; proxy: string }; result: { ok: true; group: string; proxy: string } };
+  session_list: { args: { device: string }; result: { sessions: TerminalSession[]; readAt: number | null } };
+  session_kill: { args: { device: string; session: string }; result: { ok: true } };
+  terminal_open: {
+    args: { device: string; session: string; cols: number; rows: number; create: boolean };
+    result: { handle: string; device: string; session: string };
+  };
+  terminal_read: { args: { handle: string; wait_ms: number }; result: { data: string; end: TerminalEnd | null } };
+  terminal_input: { args: { handle: string; data: string }; result: { ok: true } };
+  terminal_resize: { args: { handle: string; cols: number; rows: number }; result: { ok: true } };
+  terminal_close: { args: { handle: string }; result: { ok: true } };
   proxy_engine_delay: {
     args: { target: string; is_group: boolean; url?: string | null; timeout_ms?: number | null };
     result: { target: string; is_group: boolean; result: unknown };

@@ -151,7 +151,7 @@ scenario! {
         let mut run = |s: &str| steps.push(s.to_string());
 
         run("laptop: nexus init");
-        w.cli_ok("laptop", &["init", "--name", "laptop"]).await;
+        w.cli_ok("laptop", &["init", "--skip-recovery-check", "--name", "laptop"]).await;
         run("home: nexus join");
         let code = w.cli_ok("home", &["join"]).await["code"].as_str().unwrap().to_string();
         run("laptop: nexus device approve <加入码> --name home");

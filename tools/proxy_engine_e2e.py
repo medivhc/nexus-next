@@ -285,7 +285,7 @@ rules:
         )
 
         # 初始化单节点网络、发布私有服务、添加 Reject 与 R107 固定地域规则
-        run_cli(nexus_bin, data_dir, ["init", "--json"])
+        run_cli(nexus_bin, data_dir, ["init", "--skip-recovery-check", "--json"])
         run_cli(
             nexus_bin,
             data_dir,

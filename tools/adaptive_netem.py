@@ -232,7 +232,7 @@ def main():
         cleanup.callback(vps.stop)
         vps.start()
         wait("常驻程序", lambda: lap.run("status", check=False) and vps.run("status", check=False))
-        lap.run("init")
+        lap.run("init", "--skip-recovery-check")
         code = vps.run("join")["code"]
         lap.run("device", "approve", code, "--name", "vps")
         wait("看到 vps 在线", lambda: [d for d in lap.run("ls")["devices"] if d["name"] == "vps" and d["online"]])

@@ -130,7 +130,7 @@ scenario! {
 
 /// 建网并返回恢复码：laptop 是管理设备，members 依次加入。
 async fn network_with_code(w: &World, members: &[&str]) -> String {
-    let init = w.cli_ok("laptop", &["init", "--name", "laptop"]).await;
+    let init = w.cli_ok("laptop", &["init", "--skip-recovery-check", "--name", "laptop"]).await;
     let code = init["recovery_code"].as_str().unwrap().to_string();
     for m in members {
         let join = w.cli_ok(m, &["join"]).await;

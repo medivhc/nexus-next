@@ -32,6 +32,16 @@ M7.1 起，同一协议主版本内的任何两个版本互相连得上（R65）
   签名用新的用途标签 `nexus/v1/connectivity-config`、`transit-capability`、`reachability`。
   转接在 iroh 上是自定义传输（ALPN `nexus/transit/1`），A–C 之间仍是端到端的 QUIC 连接。
   旧设备不认识这些请求，回应 `UnsupportedVersion`；连接配置推送失败的设备上线后会向管理设备补拉。
+  19.12（R148）：加了节点自述的补充 `NodeProfile` 请求和回应（同机归属、运行时能力标签，授权同 `NodeInfo`），
+  不进名册、不签名。`nexus ls` 在 `NodeInfo` 成功后再问它；旧设备回应 `UnsupportedVersion` 时同机与能力显示为未知。
+  它和 `Connectivity` 一样 `#[cfg(not(target_arch = "wasm32"))]`：`Connectivity` 在网页节点上不存在，排在它后面的变体
+  在网页节点上序号会少一。**之后在 `Request`/`Response` 末尾追加的变体都要同样 cfg 掉**（或给网页节点放占位变体）。
+  19.13（R150）：联网策略 `PolicyConfig` 可以带应用 × 域名/地址段交叉规则 `app_domain_routes`，能力声明加了 `PolicyField::AppDomainRoutes`；
+  没有加 `Request`/`Response` 变体。`PolicyConfig` 里 `app_routes` 的位置编码成三选一：0/1 与 `Option` 的 None/Some 逐字节相同，
+  2 表示同时带交叉规则——没有交叉规则的配置与 19.12 编码相同，有交叉规则时旧设备解码失败、回应「版本较旧，请升级」。
+  目标只对协议 ≥ 19.13 的管理节点声明 `AppDomainRoutes`（旧管理节点解不了这个变体）；管理节点预检带交叉规则的策略前先读能力，没有时说明升级哪台设备。
+  19.14（R154）：远程管理只读状态 `ManagedRequest::GetState` 新增视图 `StateView::Runtime` 与回应 `ManagedState::Runtime`（常驻程序启动参数摘要、待重启标记，
+  敏感值在目标上脱敏；授权 `read-diagnostics`），都追加在嵌套枚举末尾，网页节点同样编译。旧目标回应 `UnsupportedVersion`。
 - 软件版本（`Cargo.toml` 的 `version`，`nexus --version`）和协议版本是两回事：
   不改协议的发布不动 `WIRE_MINOR`。
 

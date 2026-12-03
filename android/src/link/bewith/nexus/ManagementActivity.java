@@ -28,10 +28,15 @@ public final class ManagementActivity extends Activity {
     private static final String HOST = "appassets.androidplatform.net";
     private static final Uri ORIGIN = Uri.parse("https://" + HOST);
     private static final String PAGE = ORIGIN + "/index.html";
+    /** R153：从“需要你确认”通知打开时直接到本机确认区（页面读 #confirm）。 */
+    static final String EXTRA_SECTION = "section";
     private static final String CSP = "default-src 'none'; script-src 'self'; style-src 'self'; "
         + "img-src 'self'; font-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'";
     private final ExecutorService worker = new ThreadPoolExecutor(
         2, 2, 0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<Runnable>(16));
+    /** R156：终端输出的长轮询单独一个线程，不占用普通请求的两个工作线程。 */
+    private final ExecutorService terminalReader = new ThreadPoolExecutor(
+        1, 1, 0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<Runnable>(4));
     private WebView view;
     private WebMessagePort bridge;
 
@@ -59,11 +64,25 @@ public final class ManagementActivity extends Activity {
 
             @Override
             public void onPageFinished(WebView web, String url) {
-                if (PAGE.equals(url) && bridge == null) attachBridge(web);
+                if (url != null && (PAGE.equals(url) || url.startsWith(PAGE + "#")) && bridge == null) attachBridge(web);
             }
         });
         setContentView(view);
-        view.loadUrl(PAGE);
+        view.loadUrl(pageFor(getIntent()));
+    }
+
+    private static String pageFor(Intent intent) {
+        return intent != null && "confirm".equals(intent.getStringExtra(EXTRA_SECTION))
+            ? PAGE + "#confirm" : PAGE + "#devices";
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        // 已打开时再点通知：页面已有桥，只换锚点让页面跳到确认区。
+        if (view != null && "confirm".equals(intent.getStringExtra(EXTRA_SECTION))) {
+            view.evaluateJavascript("location.hash = 'confirm'", null);
+        }
     }
 
     private WebResourceResponse packagedAsset(WebResourceRequest request) {
@@ -104,8 +123,10 @@ public final class ManagementActivity extends Activity {
                     final int id = input.getInt("id");
                     final JSONObject request = input.getJSONObject("request");
                     final String kind = input.getString("kind");
+                    ExecutorService executor = "query".equals(kind)
+                        && "terminal_read".equals(request.optString("operation")) ? terminalReader : worker;
                     try {
-                        worker.execute(new Runnable() {
+                        executor.execute(new Runnable() {
                             @Override
                             public void run() {
                                 runRequest(port, id, kind, request);
@@ -201,6 +222,8 @@ public final class ManagementActivity extends Activity {
             bridge = null;
         }
         worker.shutdownNow();
+        // 附着的终端由核心里的终端桥在 60 秒没有读取后自动断开，远端会话继续运行（R05）。
+        terminalReader.shutdownNow();
         if (view != null) {
             view.destroy();
             view = null;

@@ -419,7 +419,7 @@ scenario! {
         assert_eq!(out.code, 107, "{}", out.stderr);
 
         // 用本机页面登记。
-        w.cli_ok("laptop", &["init", "--name", "laptop"]).await;
+        w.cli_ok("laptop", &["init", "--skip-recovery-check", "--name", "laptop"]).await;
         let page = format!("http://localhost:{port}");
         let v = w.cli_ok("laptop", &["web", "enroll", "--label", "dev", "--page", &page]).await;
         assert!(v["url"].as_str().unwrap().starts_with(&format!("{page}/#enroll=")), "{v}");

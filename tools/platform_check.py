@@ -143,7 +143,7 @@ def py_print(text):
 
 def network(a, b):
     step("组网：init、join、approve")
-    a.run("init")
+    a.run("init", "--skip-recovery-check")
     code = b.run("join")["code"]
     a.run("device", "approve", code, "--name", "home")
     for d in (a, b):

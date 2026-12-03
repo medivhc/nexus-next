@@ -218,7 +218,7 @@ def admin(node, step, args):
               "admin_nat": nat_probe()}
     log(f"admin 的 NAT：{report['admin_nat']}")
     t_begin = time.monotonic()
-    node.run("init")
+    node.run("init", "--skip-recovery-check")
     report["init_s"] = round(time.monotonic() - t_begin, 2)
     log(f"init：{report['init_s']} 秒")
 

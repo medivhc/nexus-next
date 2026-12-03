@@ -10,7 +10,7 @@ scenario! {
     nodes: ["laptop"],
     real: yes,
     run: |w: World| async move {
-        w.cli_ok("laptop", &["init", "--name", "laptop"]).await;
+        w.cli_ok("laptop", &["init", "--skip-recovery-check", "--name", "laptop"]).await;
         w.cli_ok("laptop", &["route", "add", "--domain", "old.test", "--reject"]).await;
 
         // 每个进程、每个线程一份，并行跑的测试（仿真和真实后端）不会互相覆盖。
@@ -80,7 +80,7 @@ scenario! {
     nodes: ["laptop"],
     real: yes,
     run: |w: World| async move {
-        w.cli_ok("laptop", &["init", "--name", "laptop"]).await;
+        w.cli_ok("laptop", &["init", "--skip-recovery-check", "--name", "laptop"]).await;
         w.cli_ok("laptop", &["route", "add", "--domain", "example.test", "--direct"]).await;
         w.cli_ok("laptop", &["route", "add", "--domain-exact", "api.example.test", "--reject"]).await;
 

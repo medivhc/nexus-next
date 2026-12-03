@@ -46,6 +46,12 @@ final class NexusCore {
     /** N3：解释域名在 DNS 改写与过滤管线中的命中结果（JSON）。 */
     static native String nativeDnsExplain(String dataDir, String domain);
 
+    /**
+     * R155：DNS 解析探测。factsJson 是外壳事实（vpn_running、full_capture、private_dns_mode、private_dns_specifier）；
+     * 返回 {ok, verdict, level, title, details[], next_steps[], private_dns{mode,text,warning}} 或 {ok:false, error}。只读。
+     */
+    static native String nativeDnsProbe(String dataDir, String name, String factsJson);
+
     /** N3：查询本地脱敏流事件环形缓冲摘要（JSON）。 */
     static native String nativeFlowRecent(String dataDir, int limit);
 
@@ -66,4 +72,18 @@ final class NexusCore {
 
     /** R142 / R143：返回脱敏后的本地代理引擎状态 JSON（供首页与通知栏展示）。 */
     static native String nativeProxyEngineSummary(String dataDir);
+
+    /**
+     * R147：只读的 VPN 状态查询。factsJson 是外壳知道的事实（user_enabled、service_active、has_network、proxy_engine、
+     * managed_activating、attempt、prev_state、trigger、power_mode）；返回 {ok, state, level, title, text, alert, alert_text,
+     * action: {kind: none|wait_network|restart, delay_ms}, next_poll_ms, runtime, others, online, direct, relay}。
+     * 只发只读的 List，不生成加入码。
+     */
+    static native String nativeVpnStatus(String dataDir, String factsJson);
+
+    /** R147：是否自动启动 VPN。trigger 是 user / always_on / sticky / boot / upgrade；pref 是 VPN_ENABLED（没写过为 -1）。 */
+    static native boolean nativeShouldAutoStart(String trigger, int pref);
+
+    /** R153：策略到达提示与生效版本横幅。memory 是上次返回的 plan.memory（第一次为空串）。 */
+    static native String nativePolicyNotice(String dataDir, String memory, boolean enabled);
 }

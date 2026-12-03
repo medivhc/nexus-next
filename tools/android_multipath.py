@@ -133,7 +133,7 @@ class MP:
             time.sleep(0.05)
         if self.sudo:
             self.root("chmod", "-R", "a+rwX", self.home_dir)
-        self.home("init", "--name", "home")
+        self.home("init", "--skip-recovery-check", "--name", "home")
 
         self.adb("shell", "am", "start", "-n", f"{PKG}/.Automation",
                  "--es", "name", "phone", "--es", "relay", "disabled", "--ez", "discovery", "false")

@@ -7,7 +7,7 @@ import { chromium } from "playwright-core";
 const origin = new URL("../dist/", import.meta.url);
 const contentTypes = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css" };
 
-async function withPage(viewport, failDoctor, run) {
+async function withPage(viewport, failDoctor, run, hash = "") {
   const server = createServer(async (request, response) => {
     const path = new URL(request.url, "http://127.0.0.1").pathname;
     const file = path === "/" ? "index.html" : path.slice(1);
@@ -85,7 +85,7 @@ async function withPage(viewport, failDoctor, run) {
         window.postMessage("nexus-management-port", location.origin, [channel.port2]);
       });
     }, failDoctor);
-    await page.goto(`http://127.0.0.1:${server.address().port}/`);
+    await page.goto(`http://127.0.0.1:${server.address().port}/${hash}`);
     await run(page, consoleErrors);
   } finally {
     if (browser) await browser.close();
@@ -95,13 +95,24 @@ async function withPage(viewport, failDoctor, run) {
 
 const sections = [
   ["总览与拓扑", ["总览与拓扑"]],
-  ["设备与服务", ["设备与服务"]],
+  ["设备与服务", ["设备与服务", "终端"]],
   ["路由与分流", ["规则诊断", "代理订阅"]],
   ["连接与诊断", ["实际连接"]],
   ["跨节点管理", ["跨节点管理"]],
   ["安全与凭据", ["入网审批"]],
   ["网络设置", ["连通韧性"]],
 ];
+
+// covers: R121, R163
+test("the Android device entry opens the device list while keeping the terminal reachable", async () => {
+  await withPage({ width: 390, height: 844 }, false, async (page) => {
+    const nav = page.getByRole("navigation", { name: "管理导航" });
+    await page.getByRole("heading", { level: 1, name: "设备与服务" }).waitFor();
+    assert.equal(await nav.getByRole("button", { name: "设备与服务" }).getAttribute("aria-current"), "page");
+    await nav.getByRole("button", { name: "终端" }).click();
+    await page.getByRole("heading", { level: 1, name: "终端" }).waitFor();
+  }, "#devices");
+});
 
 // covers: R163, R121
 test("groups pages into seven sections and opens on an honest overview", async () => {

@@ -1,12 +1,15 @@
 //! Owner-facing, allowlisted view of the local daemon for the native UI.
 
 use crate::{call, exit_for, path_str, Ctl, UnixCtl};
+use nexus_core_proto::host::HostAffinity;
 use nexus_core_proto::connectivity::{RelayScope, TransitLimits};
+use nexus_net_core::app_route::audit_app_rules;
 use nexus_net_core::route::{audit_rules, Matcher, Outbound, Rule};
 use nexus_wire::connectivity::{
     ConnectivityCtl, ConnectivityCtlResponse, RelayAddSpec, RendezvousAddSpec, TransitServersSpec,
 };
 use nexus_wire::management::{
+    AppDomainRule, AppSelector,
     EventCursor, EventLevel, ManagedRequest, ManagedResponse, ManagedState, ManagementScope, PolicyConfig,
     PolicyPreview, StateView, MAX_POLICY_BYTES,
 };
@@ -48,6 +51,12 @@ pub enum Request {
     RuleRemovePreview { index: u32 },
     RuleRemove { index: u32, preview: String },
     RuleRollback {},
+    /// R150：本机的应用内规则（应用 × 域名/地址段）。
+    AppRoutes {},
+    AppRulePreview { app: String, rule: RuleDraft },
+    AppRuleApply { app: String, rule: RuleDraft, preview: String },
+    /// 删除第 `index` 条；`expected` 是界面上显示的那条（应用 · 匹配），不一致时拒绝，防止删错。
+    AppRuleRemove { index: u32, expected: String },
     EnrollmentInvite { ttl_secs: Option<u64>, discovery_url: Option<String> },
     EnrollmentRequest {
         invite: String,
@@ -85,6 +94,8 @@ pub enum Request {
     },
     ManagedOperation { device: String, operation_id: String },
     ManagedPolicyPending {},
+    /// 本机当前生效的策略版本、管理来源与待确认变更（R153）。
+    ManagedPolicyStatus {},
     ManagedPolicyConfirm { publisher: String, operation_id: String, approve: bool },
     ManagedGrants {},
     ManagedGrantSet { device: String, scopes: Vec<ManagementScope> },
@@ -150,6 +161,14 @@ pub enum Request {
         undeny: Option<Vec<String>>,
     },
     ConnectivityReachability {},
+    /// 终端（R156）：只开放列出、附着、结束会话三类操作；附着后的读写只作用于本界面附着出的句柄。
+    SessionList { device: String },
+    SessionKill { device: String, session: String },
+    TerminalOpen { device: String, session: String, cols: u32, rows: u32, create: bool },
+    TerminalRead { handle: String, wait_ms: u32 },
+    TerminalInput { handle: String, data: String },
+    TerminalResize { handle: String, cols: u32, rows: u32 },
+    TerminalClose { handle: String },
 }
 
 #[derive(Debug, Deserialize)]
@@ -255,6 +274,17 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
                 .map_err(|msg| Error::new("proxy_engine", msg))?;
             return Ok(json!({ "target": target, "is_group": is_group, "result": delay }));
         }
+        Request::TerminalOpen { device, session, cols, rows, create } => {
+            return crate::terminal_bridge::hub()
+                .open(crate::UnixCtl::new(data_dir, None), device, session, cols, rows, create)
+                .await;
+        }
+        Request::TerminalRead { handle, wait_ms } => return crate::terminal_bridge::hub().read(&handle, wait_ms).await,
+        Request::TerminalInput { handle, data } => return crate::terminal_bridge::hub().input(&handle, data).await,
+        Request::TerminalResize { handle, cols, rows } => {
+            return crate::terminal_bridge::hub().resize(&handle, cols, rows).await;
+        }
+        Request::TerminalClose { handle } => return crate::terminal_bridge::hub().close(&handle).await,
         _ => {}
     }
     let request = match request {
@@ -293,6 +323,25 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
             CtlRequest::RouteRemoveIfUnchanged { index, expected }
         }
         Request::RuleRollback {} => CtlRequest::RouteRollback,
+        Request::AppRoutes {} => CtlRequest::RouteAppList,
+        Request::AppRulePreview { app, rule } => return app_rule_preview(ctl, &app, rule).await.map(|(_, value)| value),
+        Request::AppRuleApply { app, rule, preview } => {
+            let (rule, current) = app_rule_preview(ctl, &app, rule).await?;
+            if current["preview"] != preview {
+                return Err(Error::new("preview_stale", "规则预览已失效，请重新预览"));
+            }
+            CtlRequest::RouteAppAdd { rule }
+        }
+        Request::AppRuleRemove { index, expected } => {
+            let CtlResponse::RouteApps(list) = call_local(ctl, CtlRequest::RouteAppList).await? else {
+                return Err(Error::new("unsupported_response", "本机常驻程序没有返回应用规则"));
+            };
+            let shown = list.get((index as usize).wrapping_sub(1)).map(|info| app_rule_label(&info.rule));
+            if shown.as_deref() != Some(expected.as_str()) {
+                return Err(Error::new("preview_stale", "应用规则已变化，请刷新后再删除"));
+            }
+            CtlRequest::RouteAppRm { index }
+        }
         Request::EnrollmentInvite { ttl_secs, discovery_url } => {
             let discovery_url = match discovery_url {
                 Some(u) if !u.trim().is_empty() => Some(validated_url(u)?),
@@ -386,6 +435,7 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
             ManagedRequest::GetPolicyOperation { operation_id: operation_id(&id)? },
         )?,
         Request::ManagedPolicyPending {} => CtlRequest::ManagedPolicyPending,
+        Request::ManagedPolicyStatus {} => CtlRequest::ManagedPolicyStatus,
         Request::ManagedPolicyConfirm { publisher, operation_id, approve } => {
             confirm_policy(&publisher, &operation_id, approve)?
         }
@@ -529,7 +579,17 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
         | Request::ProxyEngineToggle { .. }
         | Request::ProxyEngineGroups {}
         | Request::ProxyEngineSelect { .. }
-        | Request::ProxyEngineDelay { .. } => unreachable!(),
+        | Request::ProxyEngineDelay { .. }
+        | Request::TerminalOpen { .. }
+        | Request::TerminalRead { .. }
+        | Request::TerminalInput { .. }
+        | Request::TerminalResize { .. }
+        | Request::TerminalClose { .. } => unreachable!(),
+        Request::SessionList { device } => CtlRequest::SessionList { node: identifier(device)? },
+        Request::SessionKill { device, session } => CtlRequest::SessionKill {
+            node: identifier(device)?,
+            session: identifier(session)?,
+        },
     };
     read(ctl, request).await
 }
@@ -553,10 +613,13 @@ pub(crate) fn policy_config(raw: &str) -> Result<PolicyConfig, Error> {
         dns_rules: Vec<nexus_net_core::dns_policy::DnsRule>,
         exit_policies: std::collections::BTreeMap<String, nexus_net_core::policy::PolicyConstraint>,
         app_routes: Option<Vec<nexus_wire::management::ManagedAppRule>>,
+        /// R150：应用 × 域名/地址段交叉规则，可省略。
+        #[serde(default)]
+        app_domain_routes: Vec<AppDomainRule>,
     }
-    let Config { routes, dns_rules, exit_policies, app_routes } =
+    let Config { routes, dns_rules, exit_policies, app_routes, app_domain_routes } =
         serde_json::from_str(raw).map_err(|e| Error::new("invalid_input", format!("策略 JSON 格式有误（{e}）")))?;
-    Ok(PolicyConfig { routes, dns_rules, exit_policies, app_routes })
+    Ok(PolicyConfig { routes, dns_rules, exit_policies, app_routes, app_domain_routes })
 }
 
 pub(crate) fn event_cursor(value: &str) -> Result<EventCursor, Error> {
@@ -661,6 +724,25 @@ pub(crate) fn managed_json(response: CtlResponse) -> Result<Value, Error> {
                     "confirmed": pending.confirmed,
                 })
             }) })
+        }
+        CtlResponse::ManagedPolicyStatus(status) => {
+            let source = match status.source {
+                nexus_wire::management::PolicySource::Default => json!({ "kind": "default" }),
+                nexus_wire::management::PolicySource::Local => json!({ "kind": "local" }),
+                nexus_wire::management::PolicySource::Remote { publisher, name, operation_id } => json!({
+                    "kind": "remote", "publisher": publisher.to_string(), "name": name, "operation_id": hex(&operation_id),
+                }),
+            };
+            let publisher_name = status.pending_publisher_name;
+            let pending = status.pending.map(|pending| json!({
+                "publisher": pending.publication.publisher.to_string(),
+                "publisher_name": publisher_name,
+                "operation_id": hex(&pending.publication.operation_id),
+                "expected_revision": pending.publication.preview.expected_revision,
+                "warnings": pending.publication.preview.warnings,
+                "confirmed": pending.confirmed,
+            }));
+            json!({ "policy_status": { "active_revision": status.active_revision, "source": source, "pending": pending } })
         }
         CtlResponse::ManagedGrants(grants) => {
             let grants: Vec<_> = grants.into_iter().map(|grant| json!({
@@ -779,6 +861,47 @@ async fn rule_remove_preview<C: Ctl>(ctl: &C, index: u32) -> Result<(Vec<Rule>, 
     Ok((rules, value))
 }
 
+fn app_rule_label(rule: &AppDomainRule) -> String {
+    format!("{} · {}", rule.selector, rule.matcher)
+}
+
+/// 应用内规则（R150）的预览：本机审计（与 nexus route audit 同一套，R151）后给出这条规则的问题。
+async fn app_rule_preview<C: Ctl>(ctl: &C, app: &str, draft: RuleDraft) -> Result<(AppDomainRule, Value), Error> {
+    let selector = AppSelector::parse(app).map_err(|message| Error::new("invalid_input", message))?;
+    let Rule { matcher, outbound } = draft.into_rule()?;
+    let rule = AppDomainRule { selector, matcher, outbound };
+    let CtlResponse::Routes(global) = call_local(ctl, CtlRequest::RouteList).await? else {
+        return Err(Error::new("unsupported_response", "本机常驻程序没有返回规则"));
+    };
+    let CtlResponse::RouteApps(list) = call_local(ctl, CtlRequest::RouteAppList).await? else {
+        return Err(Error::new("unsupported_response", "本机常驻程序没有返回应用规则"));
+    };
+    let mut labelled: Vec<(String, Rule)> = list
+        .iter()
+        .map(|info| (info.rule.selector.to_string(), Rule { matcher: info.rule.matcher.clone(), outbound: info.rule.outbound.clone() }))
+        .collect();
+    labelled.push((rule.selector.to_string(), Rule { matcher: rule.matcher.clone(), outbound: rule.outbound.clone() }));
+    let issues: Vec<_> = audit_app_rules(&global, &labelled)
+        .into_iter()
+        .filter(|issue| issue.rule_index == labelled.len())
+        .collect();
+    let mut hasher = DefaultHasher::new();
+    serde_json::to_vec(&(&global, &list.iter().map(|info| &info.rule).collect::<Vec<_>>(), &rule))
+        .map_err(|_| Error::new("internal", "无法生成规则预览"))?
+        .hash(&mut hasher);
+    let value = json!({
+        "preview": format!("{:016x}", hasher.finish()),
+        "index": labelled.len(),
+        "app": rule.selector.name(),
+        "match": rule.matcher.to_string(),
+        "outbound": rule.outbound.to_string(),
+        // 有问题也允许应用（例如部分被全局拒绝挡住是预期的），界面上把问题列出来。
+        "canApply": true,
+        "issues": issues,
+    });
+    Ok((rule, value))
+}
+
 async fn read<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<Value, Error> {
     let response = call_local(ctl, request).await?;
     let read_at = SystemTime::now()
@@ -787,8 +910,23 @@ async fn read<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<Value, Error> {
         .and_then(|duration| u64::try_from(duration.as_millis()).ok());
     match response {
         CtlResponse::List(entries) => {
-            let devices: Vec<_> = entries.into_iter().map(|entry| {
-                let report = entry.report;
+            // R148：信任角色与运行时能力标签分开；同机提示按节点自述的同机归属。
+            let devices: Vec<_> = entries.iter().map(|entry| {
+                let report = &entry.report;
+                let host = report.profile.as_ref().map(|p| match &p.host {
+                    HostAffinity::Manual(id) => json!({ "source": "manual", "id": id, "reason": null }),
+                    HostAffinity::Machine(id) => json!({ "source": "machine", "id": id, "reason": null }),
+                    HostAffinity::Unknown { reason } => json!({ "source": "unknown", "id": null, "reason": reason }),
+                });
+                let same_host_as: Vec<&str> = match &report.profile {
+                    None => Vec::new(),
+                    Some(mine) => entries
+                        .iter()
+                        .filter(|o| o.report.node_id != report.node_id)
+                        .filter(|o| o.report.profile.as_ref().is_some_and(|p| mine.host.same_host(&p.host)))
+                        .map(|o| o.report.name.as_str())
+                        .collect(),
+                };
                 json!({
                     "id": report.node_id.to_string(),
                     "name": report.name,
@@ -797,6 +935,13 @@ async fn read<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<Value, Error> {
                     "kind": path_str(report.path),
                     "rttMs": report.online.then_some(report.rtt_ms).flatten(),
                     "observedAt": null,
+                    "role": report.role.map(|r| match r {
+                        nexus_core_proto::roster::DeviceRole::Admin => "admin",
+                        nexus_core_proto::roster::DeviceRole::Member => "member",
+                    }),
+                    "host": host.unwrap_or_else(|| json!({ "source": "unknown", "id": null, "reason": if report.online { "对方没有上报（版本较旧）" } else { "设备离线" } })),
+                    "sameHostAs": same_host_as,
+                    "capabilities": report.profile.as_ref().map(|p| p.capabilities.clone()),
                 })
             }).collect();
             Ok(json!({ "devices": devices, "readAt": read_at }))
@@ -834,6 +979,16 @@ async fn read<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<Value, Error> {
             "error": report.error,
             "source": report.source,
         }})),
+        CtlResponse::Sessions(sessions) => {
+            let sessions: Vec<_> = sessions.into_iter().map(|session| json!({
+                "name": session.name,
+                "clients": session.clients,
+                "createdAt": session.created_at.0,
+                "cols": session.size.cols,
+                "rows": session.size.rows,
+            })).collect();
+            Ok(json!({ "sessions": sessions, "readAt": read_at }))
+        }
         CtlResponse::FlowDecisions(flows) => Ok(json!({ "source": "observed", "flows": flows })),
         CtlResponse::Explained(explanation) => Ok(json!({ "source": "predicted", "explanation": explanation })),
         CtlResponse::RouteAudit(audit) => Ok(json!({ "source": "predicted", "audit": audit })),
@@ -844,6 +999,18 @@ async fn read<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<Value, Error> {
             Ok(json!({ "rules": rules }))
         }
         CtlResponse::RouteImported { total, audit } => Ok(json!({ "total": total, "audit": audit })),
+        CtlResponse::RouteApps(list) => {
+            let rules: Vec<_> = list.iter().enumerate().map(|(index, info)| json!({
+                "index": index + 1,
+                "app": info.rule.selector.name(),
+                "label": app_rule_label(&info.rule),
+                "match": info.rule.matcher.to_string(),
+                "outbound": info.rule.outbound.to_string(),
+                "captured": info.captured,
+            })).collect();
+            Ok(json!({ "rules": rules }))
+        }
+        CtlResponse::RouteAppAdded { index, warnings } => Ok(json!({ "index": index, "warnings": warnings })),
         CtlResponse::EnrollmentInvite(rep) => Ok(json!({
             "invite": rep.invite,
             "network_id": rep.network_id,
@@ -886,7 +1053,10 @@ async fn read<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<Value, Error> {
             "peers_notified": rep.peers_notified,
             "peers_unreachable": rep.peers_unreachable,
         })),
-        CtlResponse::Managed(_) | CtlResponse::ManagedGrants(_) | CtlResponse::ManagedPolicyPending(_) => managed_json(response),
+        CtlResponse::Managed(_)
+        | CtlResponse::ManagedGrants(_)
+        | CtlResponse::ManagedPolicyPending(_)
+        | CtlResponse::ManagedPolicyStatus(_) => managed_json(response),
         CtlResponse::Connectivity(resp) => connectivity_json(resp, read_at),
         CtlResponse::DefaultOutbound(outbound) => Ok(json!({ "outbound": outbound.to_string(), "raw": outbound })),
         CtlResponse::Ok => Ok(json!({ "ok": true })),
@@ -1055,6 +1225,92 @@ mod tests {
         assert!(validated_request_id("not-hex".into()).is_err());
         assert!(validated_url("http://127.0.0.1:8080".into()).is_ok());
         assert!(validated_url("ftp://bad.example.com".into()).is_err());
+    }
+
+    #[test]
+    fn terminal_requests_are_limited_to_list_attach_and_kill() {
+        // covers: R156
+        let ok = [
+            r#"{"operation":"session_list","device":"home"}"#,
+            r#"{"operation":"session_kill","device":"home","session":"main"}"#,
+            r#"{"operation":"terminal_open","device":"home","session":"main","cols":80,"rows":24,"create":true}"#,
+            r#"{"operation":"terminal_read","handle":"00112233445566778899aabbccddeeff","wait_ms":5000}"#,
+            r#"{"operation":"terminal_input","handle":"00112233445566778899aabbccddeeff","data":"ls\r"}"#,
+            r#"{"operation":"terminal_resize","handle":"00112233445566778899aabbccddeeff","cols":100,"rows":30}"#,
+            r#"{"operation":"terminal_close","handle":"00112233445566778899aabbccddeeff"}"#,
+        ];
+        for raw in ok {
+            assert!(serde_json::from_str::<Request>(raw).is_ok(), "{raw}");
+        }
+        let refused = [
+            r#"{"operation":"session_list","device":"home","agent":"nxa1-key"}"#,
+            r#"{"operation":"terminal_open","device":"home","session":"main","cols":80,"rows":24,"create":true,"agent":"nxa1-key"}"#,
+            r#"{"operation":"terminal_exec","device":"home","command":"id"}"#,
+            r#"{"operation":"session_attach","device":"home","session":"main"}"#,
+            r#"{"operation":"terminal_open","device":"home","session":"main"}"#,
+        ];
+        for raw in refused {
+            assert!(serde_json::from_str::<Request>(raw).is_err(), "{raw}");
+        }
+    }
+
+    #[tokio::test]
+    async fn session_requests_map_to_session_control_requests_only() {
+        // covers: R156
+        struct Recorder(std::sync::Mutex<Vec<CtlRequest>>);
+        impl Ctl for Recorder {
+            async fn open(&self, req: CtlRequest) -> std::io::Result<nexus_runtime::CtlClient> {
+                let response = match &req {
+                    CtlRequest::SessionList { .. } => CtlResponse::Sessions(vec![nexus_wire::SessionInfo {
+                        name: "main".into(),
+                        clients: 1,
+                        created_at: nexus_core_proto::Timestamp(1_733_000_000_000),
+                        size: nexus_wire::Size { cols: 80, rows: 24 },
+                    }]),
+                    _ => CtlResponse::Ok,
+                };
+                self.0.lock().unwrap().push(req);
+                let (tx, _) = tokio::sync::mpsc::channel(1);
+                let (resp_tx, rx) = tokio::sync::mpsc::channel(1);
+                resp_tx.try_send(response).unwrap();
+                Ok(nexus_runtime::CtlClient { tx, rx })
+            }
+        }
+        let ctl = Recorder(Default::default());
+        let dir = std::path::Path::new("/nonexistent");
+        let list: Request = serde_json::from_str(r#"{"operation":"session_list","device":"home"}"#).unwrap();
+        let value = query_in_dir(dir, &ctl, list).await.unwrap();
+        assert_eq!(value["sessions"][0]["name"], "main");
+        assert_eq!(value["sessions"][0]["clients"], 1);
+        assert_eq!(value["sessions"][0]["cols"], 80);
+        let kill: Request = serde_json::from_str(r#"{"operation":"session_kill","device":"home","session":"main"}"#).unwrap();
+        assert_eq!(query_in_dir(dir, &ctl, kill).await.unwrap()["ok"], true);
+        let bad: Request = serde_json::from_str(r#"{"operation":"session_kill","device":"home","session":"a/b"}"#).unwrap();
+        assert_eq!(query_in_dir(dir, &ctl, bad).await.unwrap_err().code, "invalid_input");
+        assert_eq!(
+            *ctl.0.lock().unwrap(),
+            vec![
+                CtlRequest::SessionList { node: "home".into() },
+                CtlRequest::SessionKill { node: "home".into(), session: "main".into() },
+            ]
+        );
+    }
+
+    #[test]
+    fn policy_json_accepts_app_domain_routes_and_old_files() {
+        // covers: R150
+        let old = r#"{"routes":[],"dns_rules":[],"exit_policies":{},"app_routes":null}"#;
+        assert!(policy_config(old).unwrap().app_domain_routes.is_empty());
+        let new = r#"{"routes":[],"dns_rules":[],"exit_policies":{},"app_routes":null,
+            "app_domain_routes":[{"selector":{"android_package":"com.android.chrome"},"matcher":{"Domain":"example.com"},"outbound":{"Exit":"home"}}]}"#;
+        let config = policy_config(new).unwrap();
+        assert_eq!(config.app_domain_routes[0].selector, AppSelector::AndroidPackage("com.android.chrome".into()));
+        // 回读（nexus manage policy 的 JSON 输出）再提交得到同样的配置。
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(json.contains("\"app_domain_routes\""), "{json}");
+        assert_eq!(policy_config(&json).unwrap(), config);
+        assert!(policy_config(&new.replace("app_domain_routes", "app_domain_rules")).is_err());
+        assert!(serde_json::from_str::<Request>(r#"{"operation":"app_rule_remove","index":1,"expected":"a.service · example.com"}"#).is_ok());
     }
 
     #[test]

@@ -1535,6 +1535,21 @@ details .field {
   }
 }
 
+/* R156 终端 */
+.session-row { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; padding: 8px 0; border-bottom: 1px solid var(--border-hairline); overflow-wrap: anywhere; }
+.session-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.danger { background: #a3392b; color: #fff; border-color: #a3392b; }
+.terminal-panel { display: grid; gap: 10px; }
+.terminal-host { height: min(60vh, 560px); min-height: 180px; width: 100%; min-width: 0; overflow: hidden; background: #000; border-radius: 6px; padding: 4px; }
+.terminal-keys { display: flex; flex-wrap: wrap; gap: 6px; }
+.terminal-keys button { min-width: 44px; min-height: 40px; padding: 6px 10px; font-family: ui-monospace, monospace; }
+@media (max-width: 540px) {
+  .terminal-host { height: 46vh; }
+  .terminal-panel h2 { font-size: 17px; }
+}
+.rule-table { width: 100%; border-collapse: collapse; display: block; max-height: 240px; overflow: auto; }
+.rule-table th, .rule-table td { text-align: left; padding: 4px 6px; vertical-align: top; overflow-wrap: anywhere; }
+
 /* R163 分区导航与总览 */
 .nav-group {
   display: grid;
