@@ -38,6 +38,7 @@ import java.util.HashSet;
 import java.util.Collections;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -75,11 +76,79 @@ public class NexusVpnService extends VpnService {
         System.loadLibrary("nexus_android");
     }
 
+    static final int STATE_DISCONNECTED = 0;
+    static final int STATE_CONNECTING = 1;
+    static final int STATE_CONNECTED = 2;
+
+    interface StateListener {
+        void onVpnStateChanged(int state, long changedAtMs);
+    }
+
     private static volatile boolean sRunning = false;
+    private static volatile int sVpnState = STATE_DISCONNECTED;
+    private static volatile long sStateChangedAtMs = 0L;
+    private static volatile long sConnectedAtMs = 0L;
     private static volatile String sPowerMode = "balanced";
+    private static final CopyOnWriteArrayList<StateListener> sStateListeners = new CopyOnWriteArrayList<>();
+    private static final Handler sMainHandler = new Handler(Looper.getMainLooper());
 
     static boolean isVpnRunning() {
         return sRunning;
+    }
+
+    static int getVpnState() {
+        if (sVpnState == STATE_CONNECTED && sRunning) {
+            return STATE_CONNECTED;
+        }
+        if (sVpnState == STATE_CONNECTING) {
+            return STATE_CONNECTING;
+        }
+        return STATE_DISCONNECTED;
+    }
+
+    static long getConnectedAtMs() {
+        return sConnectedAtMs;
+    }
+
+    static long getStateChangedAtMs() {
+        return sStateChangedAtMs;
+    }
+
+    static void addStateListener(StateListener listener) {
+        if (listener != null) {
+            sStateListeners.addIfAbsent(listener);
+        }
+    }
+
+    static void removeStateListener(StateListener listener) {
+        if (listener != null) {
+            sStateListeners.remove(listener);
+        }
+    }
+
+    private static void setVpnState(final int next) {
+        final long now = System.currentTimeMillis();
+        int prev = sVpnState;
+        sVpnState = next;
+        if (prev != next || sStateChangedAtMs == 0L) {
+            sStateChangedAtMs = now;
+        }
+        if (next == STATE_CONNECTED) {
+            if (prev != STATE_CONNECTED || sConnectedAtMs == 0L) {
+                sConnectedAtMs = now;
+            }
+        } else if (next == STATE_DISCONNECTED) {
+            sConnectedAtMs = 0L;
+        }
+        final long changedAt = sStateChangedAtMs;
+        for (final StateListener listener : sStateListeners) {
+            sMainHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    listener.onVpnStateChanged(next, changedAt);
+                }
+            });
+        }
     }
 
     /** R155：当前接管范围是否为全量（DNS 探测要按网卡上同样的方式回答）。 */
@@ -232,6 +301,7 @@ public class NexusVpnService extends VpnService {
         if (pendingStart == null) {
             foreground();
         }
+        setVpnState(STATE_CONNECTING);
         cancelPendingStart();
         if (nativeStopping()) {
             pendingStart = new Runnable() {
@@ -398,6 +468,7 @@ public class NexusVpnService extends VpnService {
         nativeStart(getFilesDir().getAbsolutePath(), lastName, ownedFd, lastRelay, lastDiscovery, lastRendezvous,
             capture.full, capture.strictApps, false, capture.activating ? captureGeneration : 0, nativeLibDir);
         sRunning = true;
+        setVpnState(STATE_CONNECTED);
     }
 
     /** Called by the target-local confirmation handler, after its decision is durable. */
@@ -987,6 +1058,7 @@ public class NexusVpnService extends VpnService {
         cancelPendingStart();
         stopStatus();
         sRunning = false;
+        setVpnState(STATE_DISCONNECTED);
         capture = null;
         sCapture = null;
         if (approvals != null) {

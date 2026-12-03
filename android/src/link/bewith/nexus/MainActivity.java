@@ -39,6 +39,9 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 import java.io.File;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -76,6 +79,7 @@ public class MainActivity extends Activity {
     private static final int COLOR_PRIMARY = 0xFF1A73E8;
     private static final int COLOR_DANGER = 0xFFD93025;
     private static final int COLOR_SUCCESS = 0xFF188038;
+    private static final int COLOR_WARN = 0xFFE37400;
     private static final int COLOR_MUTED = 0xFF5F6368;
     private static final int COLOR_TEXT = 0xFF202124;
     private static final int COLOR_BORDER = 0xFFDADCE0;
@@ -88,6 +92,21 @@ public class MainActivity extends Activity {
     private int currentTab = 0;
     private String powerMode = "balanced";
     private Bundle launchExtras;
+    private String lastOnlineSummary = "";
+    private String lastJoinStateLabel = "";
+    private String logFilterMode = "core";
+    private final NexusVpnService.StateListener vpnStateListener = new NexusVpnService.StateListener() {
+        @Override
+        public void onVpnStateChanged(int state, long changedAtMs) {
+            if (isFinishing() || isDestroyed()) {
+                return;
+            }
+            updateVpnCardUi();
+            if (state == NexusVpnService.STATE_CONNECTED) {
+                tick();
+            }
+        }
+    };
 
     private final Runnable ticker = new Runnable() {
         @Override
@@ -114,12 +133,17 @@ public class MainActivity extends Activity {
     private Button btnModeRealtime;
     private TextView modeHint;
     private TextView batteryStatusText;
+    private TextView notifyPermStatusText;
     private Button batteryOptimizeButton;
     private TextView title;
     private TextView message;
     private TextView shortCode;
+    private LinearLayout shortCodeActionsRow;
+    private Button copyShortCodeBtn;
+    private Button copyApproveCmdBtn;
     private ImageView qr;
     private TextView longCode;
+    private Button copyLongCodeBtn;
     private Button renewButton;
     private TextView devices;
     private Button switchNetworkButton;
@@ -144,6 +168,11 @@ public class MainActivity extends Activity {
     private TextView importReportText;
 
     // Tab 3：诊断控件
+    private TextView healthCheckResultText;
+    private Button btnLogCore;
+    private Button btnLogWarn;
+    private Button btnLogError;
+    private Button btnLogAll;
     private EditText explainInput;
     private TextView explainResultText;
     private EditText dnsProbeInput;
@@ -207,7 +236,7 @@ public class MainActivity extends Activity {
             || intent.hasExtra("discovery")
             || intent.hasExtra("rendezvous");
         if (isInitialCreate && hasAutoStartExtra) {
-            requestStartVpn();
+            requestStartVpn(false);
         } else {
             updateVpnCardUi();
             if (NexusVpnService.isVpnRunning()) {
@@ -232,9 +261,29 @@ public class MainActivity extends Activity {
     }
 
     private void requestStartVpn() {
-        Intent consent = VpnService.prepare(this);
+        requestStartVpn(true);
+    }
+
+    private void requestStartVpn(boolean fromUser) {
+        final Intent consent = VpnService.prepare(this);
         if (consent != null) {
-            startActivityForResult(consent, REQUEST_VPN);
+            if (!fromUser) {
+                startActivityForResult(consent, REQUEST_VPN);
+                return;
+            }
+            new AlertDialog.Builder(this)
+                .setTitle("VPN 权限说明")
+                .setMessage("Nexus 需要系统 VPN 权限以建立个人私密网络隧道（虚拟网段 198.18.0.0/16 与 .internal 私有域名解析）。\n\n"
+                    + "• 未开启代理引擎或按应用出口时，公网流量继续直连原网络。\n"
+                    + "• 随时可在首页一键停止 VPN 或在「应用分流」中排除指定应用。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("继续授权", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        startActivityForResult(consent, REQUEST_VPN);
+                    }
+                })
+                .show();
         } else {
             onActivityResult(REQUEST_VPN, RESULT_OK, null);
         }
@@ -276,11 +325,12 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        NexusVpnService.addStateListener(vpnStateListener);
         updateVpnCardUi();
         if (currentTab == 1 && appsLoaded) {
             refreshAppRoutingState();
         }
-        if (NexusVpnService.isVpnRunning()) {
+        if (NexusVpnService.isVpnRunning() || NexusVpnService.getVpnState() == NexusVpnService.STATE_CONNECTING) {
             tick();
         }
     }
@@ -288,6 +338,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
+        NexusVpnService.removeStateListener(vpnStateListener);
         main.removeCallbacks(ticker);
     }
 
@@ -302,16 +353,18 @@ public class MainActivity extends Activity {
         main.removeCallbacks(ticker);
         startService(new Intent(this, NexusVpnService.class).setAction(NexusVpnService.ACTION_STOP));
         held = "";
+        lastOnlineSummary = "";
+        lastJoinStateLabel = "";
         hideNetworkViews();
         show(title, "VPN 已停止");
         show(message, "系统已恢复原有网络。随时点击上方「启动 VPN」重新连接，或切换到「应用分流」调整绕过名单。");
         updateVpnCardUi();
-        // A-2：延迟刷新一次状态，等待服务真正停止后同步 UI。
+        // B-05：延迟补刷一次状态，确保与服务停止状态完全一致。
         main.postDelayed(new Runnable() {
             @Override
             public void run() {
                 updateVpnCardUi();
-                updateProxyEngineCardUi();
+                updateProxyEngineSummaryUi();
             }
         }, 600);
     }
@@ -439,17 +492,38 @@ public class MainActivity extends Activity {
         if (nativeLibDir != null && !nativeLibDir.isEmpty()) {
             NexusCore.nativeSetNativeLibDir(nativeLibDir);
         }
-        boolean running = NexusVpnService.isVpnRunning();
-        if (running) {
-            vpnBadge.setText("● VPN 运行中");
+        int vpnState = NexusVpnService.getVpnState();
+        boolean running = vpnState == NexusVpnService.STATE_CONNECTED;
+        if (vpnState == NexusVpnService.STATE_CONNECTED) {
+            String uptime = formatDuration(NexusVpnService.getConnectedAtMs());
+            String badge = uptime.isEmpty() ? "● 已连接（VPN 运行中）" : ("● 已连接 · " + uptime);
+            vpnBadge.setText(badge);
             vpnBadge.setTextColor(COLOR_SUCCESS);
-            vpnSubtext.setText("虚拟网段 198.18.0.0/16 · 本地 DNS 198.18.0.2");
+            StringBuilder sub = new StringBuilder("虚拟网段 198.18.0.0/16 · DNS 198.18.0.2");
+            if (!lastJoinStateLabel.isEmpty()) {
+                sub.append(" · ").append(lastJoinStateLabel);
+            }
+            if (!lastOnlineSummary.isEmpty()) {
+                sub.append(" · ").append(lastOnlineSummary);
+            }
+            vpnSubtext.setText(sub.toString());
             vpnToggleButton.setText("停止 VPN（快速回退）");
             styleButton(vpnToggleButton, COLOR_DANGER, Color.WHITE);
+        } else if (vpnState == NexusVpnService.STATE_CONNECTING) {
+            vpnBadge.setText("◐ 连接中…");
+            vpnBadge.setTextColor(COLOR_WARN);
+            vpnSubtext.setText("正在建立虚拟网卡并同步节点状态，请稍候…");
+            vpnToggleButton.setText("取消连接");
+            styleButton(vpnToggleButton, COLOR_WARN, Color.WHITE);
         } else {
-            vpnBadge.setText("○ VPN 未启动");
+            vpnBadge.setText("○ 未连接（VPN 未启动）");
             vpnBadge.setTextColor(COLOR_MUTED);
-            vpnSubtext.setText("当前直连系统原网络，未接管任何流量");
+            String changed = formatClock(NexusVpnService.getStateChangedAtMs());
+            String sub = "当前直连系统原网络，未接管任何流量";
+            if (!changed.isEmpty()) {
+                sub = sub + " · 上次变更 " + changed;
+            }
+            vpnSubtext.setText(sub);
             vpnToggleButton.setText("启动 VPN");
             styleButton(vpnToggleButton, COLOR_PRIMARY, Color.WHITE);
         }
@@ -526,6 +600,22 @@ public class MainActivity extends Activity {
             batteryStatusText.setTextColor(COLOR_DANGER);
             batteryOptimizeButton.setVisibility(View.VISIBLE);
         }
+        if (notifyPermStatusText != null) {
+            if (Build.VERSION.SDK_INT < 33) {
+                notifyPermStatusText.setText("● 通知权限：系统默认允许（用于审批与断连提醒）");
+                notifyPermStatusText.setTextColor(COLOR_SUCCESS);
+            } else {
+                boolean granted = checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+                    == PackageManager.PERMISSION_GRANTED;
+                if (granted) {
+                    notifyPermStatusText.setText("● 通知权限：已授予（可接收审批与策略变更提醒）");
+                    notifyPermStatusText.setTextColor(COLOR_SUCCESS);
+                } else {
+                    notifyPermStatusText.setText("ℹ 通知权限：未授予（核心组网不受影响，可在系统设置开启以接收审批提醒）");
+                    notifyPermStatusText.setTextColor(COLOR_MUTED);
+                }
+            }
+        }
     }
 
     private void requestBatteryExemption() {
@@ -582,36 +672,68 @@ public class MainActivity extends Activity {
         hideNetworkViews();
         switch (state) {
             case "starting":
+                lastJoinStateLabel = "启动中";
                 show(title, "正在启动 Nexus…");
+                show(message, "正在初始化本地守护进程与节点身份，通常需要数秒。");
                 break;
             case "joined":
                 held = "";
+                JSONArray devArr = s.optJSONArray("devices");
+                int totalDev = devArr == null ? 0 : devArr.length();
+                int onlineDev = 0;
+                for (int i = 0; i < totalDev; i++) {
+                    JSONObject d = devArr.optJSONObject(i);
+                    if (d != null && d.optBoolean("online")) {
+                        onlineDev++;
+                    }
+                }
+                lastJoinStateLabel = "已入网";
+                lastOnlineSummary = "在线 " + onlineDev + "/" + totalDev + " 台";
+                updateVpnCardUi();
                 show(title, "已加入网络");
-                show(message, "本机：" + s.optString("name"));
-                show(devices, deviceList(s.optJSONArray("devices")));
+                show(message, "本机：" + s.optString("name") + " · 在线设备 " + onlineDev + "/" + totalDev + " 台");
+                show(devices, deviceList(devArr));
                 switchNetworkButton.setVisibility(View.VISIBLE);
                 break;
             case "joining":
+                lastJoinStateLabel = "待批准入网";
+                lastOnlineSummary = "";
                 held = json;
                 renderJoining(s);
                 break;
             default:
-                show(title, "核心状态异常");
-                show(message, s.optString("message", "核心的回应无法理解"));
+                lastJoinStateLabel = "状态异常";
+                String errMsg = s.optString("message", "核心的回应无法理解");
+                show(title, "入网或核心状态异常");
+                show(message, "原因：" + errMsg + "\n下一步：请检查网络连通性后点击下方「换一个加入码」重试，或前往「诊断」页运行一键体检。");
+                renewButton.setVisibility(View.VISIBLE);
         }
     }
 
     private void renderJoining(JSONObject s) {
         show(title, "加入个人网络");
         String shortText = s.isNull("short_code") ? null : s.optString("short_code");
-        long left = Math.max(0, (s.optLong("expires_at_ms") - System.currentTimeMillis()) / 60000);
-        if (shortText != null) {
+        long expiresAtMs = s.optLong("expires_at_ms", 0L);
+        long nowMs = System.currentTimeMillis();
+        boolean expired = expiresAtMs > 0L && nowMs >= expiresAtMs;
+        long left = Math.max(0, (expiresAtMs - nowMs) / 60000);
+        if (shortText != null && !shortText.isEmpty()) {
             show(shortCode, shortText);
-            show(message, "在管理设备上运行：\nnexus device approve " + shortText
-                + "\n或扫描下方二维码。约 " + (left + 1) + " 分钟内有效，到期前自动换新。");
+            shortCodeActionsRow.setVisibility(View.VISIBLE);
+            if (expired) {
+                show(message, "▲ 当前短码已过期，管理端批准会返回失败。请点击下方「换一个加入码」刷新后重新批准。");
+            } else {
+                show(message, "在管理设备上运行：\nnexus device approve " + shortText
+                    + "\n或扫描下方二维码。约 " + (left + 1) + " 分钟内有效（到期前自动换新，也可手动刷新）。");
+            }
         } else {
-            show(message, "离线/自建模式：扫描下方二维码，或点击下方长加入码复制后在管理设备执行 nexus device approve <加入码>。约 "
-                + (left + 1) + " 分钟内有效。");
+            shortCodeActionsRow.setVisibility(View.GONE);
+            if (expired) {
+                show(message, "▲ 当前长加入码已过期（未连接碰头服务），请点击下方「换一个加入码」重新生成。");
+            } else {
+                show(message, "离线/自建模式（未连接碰头服务）：扫描下方二维码，或复制下方长加入码后在管理设备执行 nexus device approve <加入码>。约 "
+                    + (left + 1) + " 分钟内有效。");
+            }
         }
         JSONObject q = s.optJSONObject("qr");
         if (q != null) {
@@ -619,12 +741,29 @@ public class MainActivity extends Activity {
             qr.setVisibility(View.VISIBLE);
             qr.setContentDescription(s.optString("qr_text"));
         }
-        show(longCode, s.optString("code"));
+        String codeText = s.optString("code");
+        show(longCode, codeText);
+        if (codeText != null && !codeText.isEmpty()) {
+            copyLongCodeBtn.setVisibility(View.VISIBLE);
+        }
         renewButton.setVisibility(View.VISIBLE);
+        if (expired) {
+            styleButton(renewButton, COLOR_PRIMARY, Color.WHITE);
+        } else {
+            styleButton(renewButton, COLOR_BG, COLOR_TEXT);
+        }
     }
 
     private static String deviceList(JSONArray list) {
-        StringBuilder b = new StringBuilder("网络里的设备：\n");
+        int total = list == null ? 0 : list.length();
+        int online = 0;
+        for (int i = 0; i < total; i++) {
+            JSONObject d = list.optJSONObject(i);
+            if (d != null && d.optBoolean("online")) {
+                online++;
+            }
+        }
+        StringBuilder b = new StringBuilder("网络里的设备（在线 " + online + "/" + total + " 台）：\n");
         for (int i = 0; list != null && i < list.length(); i++) {
             JSONObject d = list.optJSONObject(i);
             if (d == null) {
@@ -673,6 +812,21 @@ public class MainActivity extends Activity {
         brand.setTextColor(COLOR_TEXT);
         brand.setTypeface(Typeface.DEFAULT_BOLD);
         topBar.addView(brand, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Button helpBtn = new Button(this);
+        helpBtn.setText("使用说明");
+        helpBtn.setAllCaps(false);
+        helpBtn.setContentDescription("help_button");
+        styleButton(helpBtn, COLOR_BG, COLOR_TEXT);
+        helpBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View view) {
+                showHelpDialog();
+            }
+        });
+        LinearLayout.LayoutParams helpLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        helpLp.rightMargin = 12;
+        topBar.addView(helpBtn, helpLp);
         Button management = new Button(this);
         management.setText("设备与服务");
         management.setAllCaps(false);
@@ -781,10 +935,11 @@ public class MainActivity extends Activity {
         vpnToggleButton.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                if (NexusVpnService.isVpnRunning()) {
+                if (NexusVpnService.isVpnRunning()
+                    || NexusVpnService.getVpnState() == NexusVpnService.STATE_CONNECTING) {
                     stopVpn();
                 } else {
-                    requestStartVpn();
+                    requestStartVpn(true);
                 }
             }
         });
@@ -819,6 +974,23 @@ public class MainActivity extends Activity {
             }
         });
         powerCard.addView(batteryOptimizeButton, btnLp);
+        notifyPermStatusText = makeText(powerCard, "notify_perm_status", 12, false, COLOR_MUTED);
+        notifyPermStatusText.setPadding(0, 10, 0, 0);
+        LinearLayout permJumpRow = new LinearLayout(this);
+        permJumpRow.setOrientation(LinearLayout.HORIZONTAL);
+        makeActionBtn(permJumpRow, "系统 VPN 设置", COLOR_BG, COLOR_TEXT, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                openSystemVpnSettings();
+            }
+        });
+        makeActionBtn(permJumpRow, "应用权限设置", COLOR_BG, COLOR_TEXT, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                openAppDetailsSettings();
+            }
+        });
+        powerCard.addView(permJumpRow);
 
         // 卡片 3：个人网络（加入 / 设备列表 / 重新加入）
         LinearLayout netCard = makeCard(col);
@@ -826,6 +998,24 @@ public class MainActivity extends Activity {
         shortCode = makeText(netCard, "short_code", 32, true, COLOR_PRIMARY);
         shortCode.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         shortCode.setTextIsSelectable(true);
+        shortCodeActionsRow = new LinearLayout(this);
+        shortCodeActionsRow.setOrientation(LinearLayout.HORIZONTAL);
+        copyShortCodeBtn = makeActionBtn(shortCodeActionsRow, "复制短码", 0xFFE8F0FE, COLOR_PRIMARY, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                copyText(shortCode.getText().toString().trim(), "已复制短加入码");
+            }
+        });
+        copyShortCodeBtn.setContentDescription("copy_short_code");
+        copyApproveCmdBtn = makeActionBtn(shortCodeActionsRow, "复制批准命令", COLOR_BG, COLOR_TEXT, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                String code = shortCode.getText().toString().trim();
+                copyText("nexus device approve " + code, "已复制批准命令");
+            }
+        });
+        copyApproveCmdBtn.setContentDescription("copy_approve_cmd");
+        netCard.addView(shortCodeActionsRow);
         message = makeText(netCard, "message", 14, false, COLOR_MUTED);
         qr = new ImageView(this);
         qr.setAdjustViewBounds(true);
@@ -835,12 +1025,25 @@ public class MainActivity extends Activity {
         netCard.addView(qr, qrLp);
         longCode = makeText(netCard, "long_code", 11, false, COLOR_TEXT);
         longCode.setTypeface(Typeface.MONOSPACE);
+        longCode.setTextIsSelectable(true);
         longCode.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 copyText(longCode.getText().toString(), "已复制长加入码");
             }
         });
+        copyLongCodeBtn = new Button(this);
+        copyLongCodeBtn.setText("复制长加入码");
+        copyLongCodeBtn.setAllCaps(false);
+        copyLongCodeBtn.setContentDescription("copy_long_code");
+        styleButton(copyLongCodeBtn, COLOR_BG, COLOR_TEXT);
+        copyLongCodeBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                copyText(longCode.getText().toString().trim(), "已复制长加入码");
+            }
+        });
+        netCard.addView(copyLongCodeBtn, btnLp);
         renewButton = new Button(this);
         renewButton.setText("换一个加入码");
         renewButton.setAllCaps(false);
@@ -869,8 +1072,8 @@ public class MainActivity extends Activity {
         netCard.addView(switchNetworkButton, btnLp);
 
         hideNetworkViews();
-        show(title, "个人网络");
-        show(message, "点击上方「启动 VPN」后，即可查看本机加入码或已加入的个人设备。");
+        show(title, "个人设备网络");
+        show(message, "Nexus 可将手机与电脑组成加密私密网络，直接用 .internal 域名访问内网服务，并支持按应用分流与订阅代理。\n\n下一步：点击上方「启动 VPN」获取本机加入码，或在右上角点击「使用说明」查看引导。");
 
         scroll.addView(col);
         return scroll;
@@ -1813,6 +2016,26 @@ public class MainActivity extends Activity {
         col.setOrientation(LinearLayout.VERTICAL);
         col.setPadding(24, 24, 24, 32);
 
+        // G-01 / G-02：一键体检与诊断报告导出卡
+        LinearLayout healthCard = makeCard(col);
+        makeText(healthCard, "health_check_title", 16, true, COLOR_TEXT).setText("一键体检与诊断导出");
+        makeText(healthCard, "health_check_hint", 12, false, COLOR_MUTED).setText(
+            "综合检查 VPN 隧道、入网状态、代理引擎、规则静态审计与权限保活，逐项给出结论与下一步建议。");
+        LinearLayout healthBtnRow = new LinearLayout(this);
+        healthBtnRow.setOrientation(LinearLayout.HORIZONTAL);
+        Button runHealthBtn = makeActionBtn(healthBtnRow, "一键体检", COLOR_PRIMARY, Color.WHITE, new View.OnClickListener() {
+            @Override public void onClick(View v) { runHealthCheck(); }
+        });
+        runHealthBtn.setContentDescription("health_check_btn");
+        Button copyDiagBtn = makeActionBtn(healthBtnRow, "复制诊断报告", 0xFFE8F0FE, COLOR_PRIMARY, new View.OnClickListener() {
+            @Override public void onClick(View v) { copyDiagnosticReport(); }
+        });
+        copyDiagBtn.setContentDescription("copy_diag_btn");
+        healthCard.addView(healthBtnRow);
+        healthCheckResultText = makeText(healthCard, "health_check_result", 13, false, COLOR_TEXT);
+        healthCheckResultText.setText("点击「一键体检」查看当前节点健康状况。");
+        healthCheckResultText.setTextIsSelectable(true);
+
         // R155：DNS 解析探测卡（App 解析失败时先看这里）
         LinearLayout dnsCard = makeCard(col);
         makeText(dnsCard, "dns_probe_title", 16, true, COLOR_TEXT).setText("DNS 解析探测");
@@ -1917,7 +2140,23 @@ public class MainActivity extends Activity {
         });
         logHead.addView(refreshLogBtn);
         logCard.addView(logHead);
+        LinearLayout logFilterRow = new LinearLayout(this);
+        logFilterRow.setOrientation(LinearLayout.HORIZONTAL);
+        btnLogCore = makeActionBtn(logFilterRow, "仅核心", COLOR_PRIMARY, Color.WHITE, new View.OnClickListener() {
+            @Override public void onClick(View v) { setLogFilter("core"); }
+        });
+        btnLogWarn = makeActionBtn(logFilterRow, "WARN+", COLOR_BG, COLOR_TEXT, new View.OnClickListener() {
+            @Override public void onClick(View v) { setLogFilter("warn"); }
+        });
+        btnLogError = makeActionBtn(logFilterRow, "ERROR", COLOR_BG, COLOR_TEXT, new View.OnClickListener() {
+            @Override public void onClick(View v) { setLogFilter("error"); }
+        });
+        btnLogAll = makeActionBtn(logFilterRow, "全部", COLOR_BG, COLOR_TEXT, new View.OnClickListener() {
+            @Override public void onClick(View v) { setLogFilter("all"); }
+        });
+        logCard.addView(logFilterRow);
         daemonLogText = makeText(logCard, "daemon_log", 11, false, COLOR_MUTED);
+        daemonLogText.setTextIsSelectable(true);
         daemonLogText.setTypeface(Typeface.MONOSPACE);
 
         scroll.addView(col);
@@ -2101,6 +2340,17 @@ public class MainActivity extends Activity {
         });
     }
 
+    private void setLogFilter(String mode) {
+        logFilterMode = mode;
+        if (btnLogCore != null) {
+            styleSegment(btnLogCore, "core".equals(mode));
+            styleSegment(btnLogWarn, "warn".equals(mode));
+            styleSegment(btnLogError, "error".equals(mode));
+            styleSegment(btnLogAll, "all".equals(mode));
+        }
+        refreshDaemonLog();
+    }
+
     private void refreshDaemonLog() {
         String text = NexusVpnService.readSmallFile(new File(getFilesDir(), "daemon.log"));
         if (text.isEmpty()) {
@@ -2111,19 +2361,215 @@ public class MainActivity extends Activity {
         java.util.List<String> filtered = new java.util.ArrayList<>();
         for (String line : lines) {
             String t = line.trim();
-            // I-4：过滤 OpenGL 等系统噪声，优先保留 Nexus daemon / proxy-engine 日志行。
-            if (t.contains("nexus") || t.contains("Nexus") || t.contains("proxy-engine")
-                || t.startsWith("WARN") || t.startsWith("ERROR") || t.startsWith("INFO")) {
+            if (t.isEmpty()) {
+                continue;
+            }
+            if ("all".equals(logFilterMode)) {
                 filtered.add(line);
+            } else if ("error".equals(logFilterMode)) {
+                if (t.contains("ERROR") || t.contains(" E ") || t.contains("panic") || t.contains("失败")) {
+                    filtered.add(line);
+                }
+            } else if ("warn".equals(logFilterMode)) {
+                if (t.contains("WARN") || t.contains("ERROR") || t.contains(" W ") || t.contains(" E ")) {
+                    filtered.add(line);
+                }
+            } else {
+                // G-04 / I-4：过滤 OpenGL/GPU 等系统噪声，保留 Nexus daemon / proxy-engine 日志行。
+                if (t.contains("nexus") || t.contains("Nexus") || t.contains("proxy-engine")
+                    || t.startsWith("WARN") || t.startsWith("ERROR") || t.startsWith("INFO")) {
+                    filtered.add(line);
+                }
             }
         }
-        java.util.List<String> display = filtered.isEmpty() ? java.util.Arrays.asList(lines) : filtered;
-        int start = Math.max(0, display.size() - 25);
+        if (filtered.isEmpty()) {
+            daemonLogText.setText("（当前过滤条件「" + logFilterMode + "」下无匹配日志，可切换「全部」查看原始记录）");
+            return;
+        }
+        int start = Math.max(0, filtered.size() - 30);
         StringBuilder sb = new StringBuilder();
-        for (int i = start; i < display.size(); i++) {
-            sb.append(display.get(i)).append("\n");
+        for (int i = start; i < filtered.size(); i++) {
+            sb.append(filtered.get(i)).append("\n");
         }
         daemonLogText.setText(sb.toString().trim());
+    }
+
+    private void showHelpDialog() {
+        new AlertDialog.Builder(this)
+            .setTitle("Nexus Next 使用说明")
+            .setMessage("Nexus Next 将你的手机、电脑与服务器连成私密个人网络：\n\n"
+                + "1. 启动 VPN：在首页点击「启动 VPN」并同意系统授权。\n"
+                + "2. 加入网络：复制短码或扫描二维码，在管理设备执行 nexus device approve <短码>。\n"
+                + "3. 使用服务：浏览器直接访问 http://<服务>.<设备>.internal，无需记 IP 或端口。\n"
+                + "4. 分流与代理：可在「应用分流」「规则」或右上角「设备与服务」配置出口与订阅。\n"
+                + "5. 排查问题：前往「诊断」页运行「一键体检」或「DNS 解析探测」。")
+            .setPositiveButton("知道了", null)
+            .show();
+    }
+
+    private void openSystemVpnSettings() {
+        try {
+            startActivity(new Intent(Settings.ACTION_VPN_SETTINGS));
+        } catch (ActivityNotFoundException ignored) {
+            Toast.makeText(this, "请在系统「网络与互联网 → VPN」中查看 Nexus 设置", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void openAppDetailsSettings() {
+        try {
+            Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+            intent.setData(Uri.parse("package:" + getPackageName()));
+            startActivity(intent);
+        } catch (ActivityNotFoundException ignored) {
+            Toast.makeText(this, "请在系统「应用管理 → Nexus」中查看权限设置", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void runHealthCheck() {
+        final String dir = getFilesDir().getAbsolutePath();
+        healthCheckResultText.setText("正在执行一键体检…");
+        worker.execute(new Runnable() {
+            @Override
+            public void run() {
+                final String screenRaw = NexusVpnService.isVpnRunning()
+                    ? NexusCore.nativeScreen(dir, held, false, System.currentTimeMillis())
+                    : "";
+                final String proxyRaw = NexusCore.nativeProxyEngineSummary(dir);
+                final String auditRaw = NexusCore.nativeRouteAudit(dir);
+                main.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        StringBuilder sb = new StringBuilder();
+                        int vpnState = NexusVpnService.getVpnState();
+                        if (vpnState == NexusVpnService.STATE_CONNECTED) {
+                            String up = formatDuration(NexusVpnService.getConnectedAtMs());
+                            sb.append("✓ [OK] VPN 隧道：已连接").append(up.isEmpty() ? "" : ("（" + up + "）")).append("\n");
+                        } else if (vpnState == NexusVpnService.STATE_CONNECTING) {
+                            sb.append("! [WARN] VPN 隧道：正在连接中\n  下一步：等待数秒后重新体检。\n");
+                        } else {
+                            sb.append("✗ [FAIL] VPN 隧道：未启动\n  下一步：返回「首页」点击「启动 VPN」。\n");
+                        }
+
+                        if (!screenRaw.isEmpty()) {
+                            try {
+                                JSONObject s = new JSONObject(screenRaw);
+                                String st = s.optString("state", "failed");
+                                if ("joined".equals(st)) {
+                                    JSONArray devs = s.optJSONArray("devices");
+                                    int total = devs == null ? 0 : devs.length();
+                                    int online = 0;
+                                    for (int i = 0; i < total; i++) {
+                                        JSONObject d = devs.optJSONObject(i);
+                                        if (d != null && d.optBoolean("online")) {
+                                            online++;
+                                        }
+                                    }
+                                    sb.append("✓ [OK] 个人网络：已入网（本机 ").append(s.optString("name"))
+                                      .append("，在线 ").append(online).append("/").append(total).append(" 台）\n");
+                                } else if ("joining".equals(st)) {
+                                    sb.append("! [WARN] 个人网络：等待管理设备批准\n  下一步：返回「首页」复制短码并在管理设备执行 nexus device approve。\n");
+                                } else {
+                                    sb.append("✗ [FAIL] 个人网络：").append(s.optString("message", st))
+                                      .append("\n  下一步：检查网络连通性或在首页刷新加入码。\n");
+                                }
+                            } catch (JSONException e) {
+                                sb.append("! [WARN] 个人网络：状态解析异常\n");
+                            }
+                        } else {
+                            sb.append("! [WARN] 个人网络：VPN 未启动，暂无法检查在线设备\n");
+                        }
+
+                        try {
+                            JSONObject pInfo = new JSONObject(proxyRaw);
+                            boolean enabled = pInfo.optBoolean("enabled", false);
+                            String pState = pInfo.optString("state", "stopped");
+                            String pErr = pInfo.optString("last_error", "");
+                            if (!enabled) {
+                                sb.append("✓ [OK] 代理引擎：未启用（直连模式）\n");
+                            } else if ("running".equals(pState)) {
+                                sb.append("✓ [OK] 代理引擎：运行中\n");
+                            } else {
+                                sb.append("✗ [FAIL] 代理引擎：").append(pState)
+                                  .append(pErr.isEmpty() ? "" : (" · " + pErr))
+                                  .append("\n  下一步：进入右上角「设备与服务 → 代理订阅」查看原因并重启或回滚。\n");
+                            }
+                        } catch (JSONException | RuntimeException e) {
+                            sb.append("! [WARN] 代理引擎：状态读取失败\n");
+                        }
+
+                        try {
+                            JSONObject aInfo = new JSONObject(auditRaw);
+                            if (aInfo.optBoolean("ok") && aInfo.optBoolean("clean")) {
+                                sb.append("✓ [OK] 规则审计：无冲突、无遮蔽、无无效上游\n");
+                            } else if (aInfo.optBoolean("ok")) {
+                                JSONArray issues = aInfo.optJSONArray("issues");
+                                int cnt = issues == null ? 0 : issues.length();
+                                sb.append("! [WARN] 规则审计：发现 ").append(cnt)
+                                  .append(" 项告警\n  下一步：点击下方「执行静态审计」查看明细并修正规则。\n");
+                            } else {
+                                sb.append("! [WARN] 规则审计：").append(aInfo.optString("error", "暂不可用")).append("\n");
+                            }
+                        } catch (JSONException e) {
+                            sb.append("! [WARN] 规则审计：返回解析失败\n");
+                        }
+
+                        PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+                        boolean ignoring = pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
+                        if (ignoring) {
+                            sb.append("✓ [OK] 后台保活：已豁免系统电池优化\n");
+                        } else {
+                            sb.append("! [WARN] 后台保活：未豁免电池优化\n  下一步：在「首页」点击保活引导按钮或开启系统「始终开启的 VPN」。\n");
+                        }
+
+                        healthCheckResultText.setText(sb.toString().trim());
+                    }
+                });
+            }
+        });
+    }
+
+    private void copyDiagnosticReport() {
+        StringBuilder sb = new StringBuilder();
+        sb.append("=== Nexus Next 诊断报告 (").append(formatClock(System.currentTimeMillis())).append(") ===\n");
+        sb.append("VPN 状态：").append(vpnBadge == null ? "" : vpnBadge.getText()).append("\n");
+        sb.append("详情：").append(vpnSubtext == null ? "" : vpnSubtext.getText()).append("\n\n");
+        if (healthCheckResultText != null && healthCheckResultText.getText().length() > 0) {
+            sb.append("[一键体检]\n").append(healthCheckResultText.getText()).append("\n\n");
+        }
+        if (dnsProbeResultText != null && dnsProbeResultText.getText().length() > 0) {
+            sb.append("[DNS 探测]\n").append(dnsProbeResultText.getText()).append("\n\n");
+        }
+        if (explainResultText != null && explainResultText.getText().length() > 0) {
+            sb.append("[路由解释]\n").append(explainResultText.getText()).append("\n\n");
+        }
+        if (flowEventsText != null && flowEventsText.getText().length() > 0) {
+            sb.append("[最近流事件]\n").append(flowEventsText.getText()).append("\n\n");
+        }
+        if (daemonLogText != null && daemonLogText.getText().length() > 0) {
+            sb.append("[核心日志 (").append(logFilterMode).append(")]\n").append(daemonLogText.getText()).append("\n");
+        }
+        copyText(sb.toString().trim(), "已复制完整诊断报告到剪贴板");
+    }
+
+    private static String formatDuration(long startMs) {
+        if (startMs <= 0L) {
+            return "";
+        }
+        long secs = Math.max(0L, (System.currentTimeMillis() - startMs) / 1000L);
+        long h = secs / 3600L;
+        long m = (secs % 3600L) / 60L;
+        long s = secs % 60L;
+        if (h > 0L) {
+            return String.format(Locale.US, "%d:%02d:%02d", h, m, s);
+        }
+        return String.format(Locale.US, "%02d:%02d", m, s);
+    }
+
+    private static String formatClock(long tsMs) {
+        if (tsMs <= 0L) {
+            return "";
+        }
+        return new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date(tsMs));
     }
 
     // ==================== 通用 UI 辅助 ====================
@@ -2189,7 +2635,7 @@ public class MainActivity extends Activity {
     }
 
     private void hideNetworkViews() {
-        for (View v : new View[] {title, message, shortCode, qr, longCode, renewButton, devices, switchNetworkButton}) {
+        for (View v : new View[] {title, message, shortCode, shortCodeActionsRow, qr, longCode, copyLongCodeBtn, renewButton, devices, switchNetworkButton}) {
             v.setVisibility(View.GONE);
         }
     }
