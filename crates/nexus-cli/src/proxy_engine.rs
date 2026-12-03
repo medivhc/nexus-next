@@ -353,9 +353,18 @@ fn is_pid_alive(pid: u32) -> bool {
         }
         true
     }
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
     {
-        let _ = pid;
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(true)
+    }
+    #[cfg(not(unix))]
+    {
         true
     }
 }
@@ -1458,6 +1467,7 @@ mod tests {
         assert!(!serde_json::to_string(&summary).unwrap().contains("supersecret"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn status_downgrades_stale_running_pid_to_stopped() {
         let dir = tempfile::tempdir().unwrap();

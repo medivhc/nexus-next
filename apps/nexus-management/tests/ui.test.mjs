@@ -88,7 +88,7 @@ test("browses a device, reads only its observed flow, and probes on explicit req
           if (kind === "open") {
             reply.data = { address: "http://web.home.internal", launched: true };
           } else if (request.operation === "service_health") {
-            reply.data = { health: request.probe ? data.health : { ...data.health, state: "unknown", observed_at: null, reachable: null } };
+            reply.data = { health: request.probe ? data.health : { ...data.health, probe_type: "tcp_connect", state: "unknown", observed_at: null, reachable: null } };
           } else if (request.operation === "services" && request.device === "laptop-id") {
             reply = { id, ok: false, error: { code: "unreachable", message: "设备离线" } };
           } else if (request.operation === "rule_apply") {
@@ -123,6 +123,7 @@ test("browses a device, reads only its observed flow, and probes on explicit req
     assert.match(await page.getByRole("region", { name: "设备列表" }).innerText(), /同机：nas/);
     assert.match(await page.locator("main").innerText(), /路径往返时间估计\s+39 毫秒/);
     assert.match(await health.innerText(), /HTTP 首字节耗时\s+未测/);
+    assert.equal(await health.getByText("HTTP 首字节耗时", { exact: true }).locator("xpath=following-sibling::dd").getAttribute("title"), "仅 HTTP 探测提供");
     assert.equal(await page.evaluate(() => testRequests.filter((entry) => entry.request.probe).length), 0);
     await page.getByRole("button", { name: "检查服务" }).click();
     await health.getByText("123 毫秒", { exact: true }).waitFor();
@@ -143,7 +144,7 @@ test("browses a device, reads only its observed flow, and probes on explicit req
     await page.getByRole("button", { name: "规则诊断" }).click();
     await page.getByRole("textbox", { name: "匹配值" }).fill("proof.test");
     await page.getByRole("button", { name: "预览新规则" }).click();
-    await page.getByText("新规则 1 · exact:proof.test → 拒绝", { exact: true }).waitFor();
+    await page.getByText("新规则 #1 · proof.test → 拒绝", { exact: true }).waitFor();
     assert.equal(await page.evaluate(() => testRequests.filter((entry) => entry.request.operation === "rule_apply").length), 0);
     await page.getByRole("button", { name: "确认应用" }).click();
     await page.getByRole("region", { name: "本机规则管理" }).getByText("exact:proof.test → 拒绝", { exact: true }).waitFor();
@@ -154,7 +155,7 @@ test("browses a device, reads only its observed flow, and probes on explicit req
     await page.getByRole("combobox", { name: "操作" }).selectOption("exit");
     await page.getByRole("textbox", { name: "出口设备" }).fill("home");
     await page.getByRole("button", { name: "预览新规则" }).click();
-    await page.getByText("新应用规则 1 · browser.service · example.com → 经 home 出去", { exact: true }).waitFor();
+    await page.getByText("新应用规则 #1 · browser.service · example.com → 经 home 出去", { exact: true }).waitFor();
     assert.match(await page.locator("main").innerText(), /按全局硬约束处理/);
     const appPreview = (await page.evaluate(() => testRequests.filter((entry) => entry.request.operation === "app_rule_preview")))[0].request;
     assert.deepEqual(appPreview, { operation: "app_rule_preview", app: "browser.service", rule: { match_kind: "domain", value: "example.com", action: { kind: "exit", destination: "home" } } });
