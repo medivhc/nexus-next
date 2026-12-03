@@ -6,7 +6,7 @@ export type EventLevel = "info" | "warning" | "error";
 type Platform = "android" | "linux" | "other";
 export type AppSelector = { android_package: string } | { linux_service: string };
 type AppSelectorKind = "android_package" | "linux_service";
-export type PolicyField = "domain_route" | "cidr_route" | "dns_rules" | "exit_policies" | "application_routes";
+export type PolicyField = "domain_route" | "cidr_route" | "dns_rules" | "exit_policies" | "application_routes" | "app_domain_routes";
 export type RouteAction = "direct" | "reject" | "exit" | "socks5" | "policy" | "adaptive";
 
 export interface ManagedCapabilities {
@@ -97,6 +97,8 @@ export interface PolicySnapshot {
     dns_rules: unknown[];
     exit_policies: Record<string, unknown>;
     app_routes: { selector: AppSelector; action: unknown }[] | null;
+    /** R150：应用 × 域名/地址段交叉规则；较旧的目标没有这个字段。 */
+    app_domain_routes?: { selector: AppSelector; matcher: unknown; outbound: unknown }[];
   };
 }
 

@@ -58,6 +58,13 @@ test("browses a device, reads only its observed flow, and probes on explicit req
       rule_preview: { preview: "v1", canApply: true, index: 1, outbound: "拒绝", match: "exact:proof.test", issues: [] },
       rule_apply: { total: 1 },
       rule_rollback: { ok: true },
+      app_routes: { rules: [] },
+      app_rule_preview: {
+        preview: "a1", canApply: true, index: 1, app: "browser.service", match: "example.com", outbound: "经 home 出去",
+        issues: [{ rule_index: 1, message: "应用规则第 1 条（browser.service · example.com）与全局第 1 条规则（exact:proof.test → 拒绝）重叠的部分按全局硬约束处理，不按应用规则" }],
+      },
+      app_rule_apply: { index: 1, warnings: ["本机此刻没有接管 browser.service 的流量，规则已保存但暂不生效"] },
+      app_rule_remove: { ok: true },
       flows: {
         source: "observed",
         flows: [{
@@ -90,6 +97,12 @@ test("browses a device, reads only its observed flow, and probes on explicit req
           } else if (request.operation === "rule_rollback") {
             data.routes.rules = [];
             reply.data = data.rule_rollback;
+          } else if (request.operation === "app_rule_apply") {
+            data.app_routes.rules = [{ index: 1, app: "browser.service", label: "browser.service · example.com", match: "example.com", outbound: "经 home 出去", captured: false }];
+            reply.data = data.app_rule_apply;
+          } else if (request.operation === "app_rule_remove") {
+            data.app_routes.rules = [];
+            reply.data = data.app_rule_remove;
           } else {
             reply.data = data[request.operation];
           }
@@ -132,7 +145,29 @@ test("browses a device, reads only its observed flow, and probes on explicit req
     await page.getByText("新规则 1 · exact:proof.test → 拒绝", { exact: true }).waitFor();
     assert.equal(await page.evaluate(() => testRequests.filter((entry) => entry.request.operation === "rule_apply").length), 0);
     await page.getByRole("button", { name: "确认应用" }).click();
-    await page.getByText("exact:proof.test → 拒绝", { exact: true }).waitFor();
+    const table = page.getByRole("table", { name: "规则列表" });
+    await table.getByRole("cell", { name: "exact:proof.test", exact: true }).waitFor();
+    assert.match(await table.innerText(), /应用\s+匹配\s+出口/);
+    assert.match(await table.innerText(), /所有应用\s+exact:proof\.test\s+拒绝/);
+    // R150/R151：应用内规则——填了应用就是只对这个应用的规则，预览列出被全局硬约束挡住的部分。
+    await page.getByRole("textbox", { name: "应用（留空表示所有应用）" }).fill("browser.service");
+    await page.getByRole("combobox", { name: "匹配方式" }).selectOption("domain");
+    await page.getByRole("textbox", { name: "匹配值" }).fill("example.com");
+    await page.getByRole("combobox", { name: "操作" }).selectOption("exit");
+    await page.getByRole("textbox", { name: "出口设备" }).fill("home");
+    await page.getByRole("button", { name: "预览新规则" }).click();
+    await page.getByText("新应用规则 1 · browser.service · example.com → 经 home 出去", { exact: true }).waitFor();
+    assert.match(await page.locator("main").innerText(), /按全局硬约束处理/);
+    const appPreview = (await page.evaluate(() => testRequests.filter((entry) => entry.request.operation === "app_rule_preview")))[0].request;
+    assert.deepEqual(appPreview, { operation: "app_rule_preview", app: "browser.service", rule: { match_kind: "domain", value: "example.com", action: { kind: "exit", destination: "home" } } });
+    await page.getByRole("button", { name: "确认应用" }).click();
+    await page.getByText("已加为应用规则第 1 条。", { exact: true }).waitFor();
+    assert.match(await page.locator("main").innerText(), /暂不生效/);
+    assert.match(await table.innerText(), /应用 1\s+browser\.service（未接管，暂不生效）\s+example\.com\s+经 home 出去/);
+    await page.getByRole("button", { name: "删除应用规则 browser.service · example.com" }).click();
+    await page.getByText("已删除应用规则 browser.service · example.com。", { exact: true }).waitFor();
+    const removed = (await page.evaluate(() => testRequests.filter((entry) => entry.request.operation === "app_rule_remove")))[0].request;
+    assert.deepEqual(removed, { operation: "app_rule_remove", index: 1, expected: "browser.service · example.com" });
     await page.getByRole("button", { name: "恢复上一版" }).click();
     assert.equal(await page.evaluate(() => testRequests.filter((entry) => entry.request.operation === "rule_rollback").length), 0);
     await page.getByRole("button", { name: "确认恢复" }).click();

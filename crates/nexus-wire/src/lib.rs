@@ -20,7 +20,7 @@ pub use service_health::{ServiceHealth, ServiceHealthCheck, ServiceHealthError, 
 /// 规则见 docs/protocol.md。
 pub const WIRE_VERSION: u16 = 19;
 /// 次版本：同一主版本内只增加请求、回应和错误码，已有的编码不变（M7.1）。
-pub const WIRE_MINOR: u16 = 12;
+pub const WIRE_MINOR: u16 = 13;
 /// 单帧上限。超过即视为协议错误。
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -711,6 +711,25 @@ pub enum RouteExplanation {
     Rule { index: u32, rule: nexus_net_core::route::Rule },
     /// 没有规则匹配。
     Default { outbound: nexus_net_core::route::Outbound },
+    /// 命中应用 `app` 的第 `index` 条交叉规则（从 1 开始，R150 第 2 层）。`captured` 为假时本机此刻没有接管这个应用，
+    /// 它的实际连接不会按应用判定。
+    AppDomain { app: String, index: u32, rule: management::AppDomainRule, captured: bool },
+    /// 按应用 `app` 的整应用动作（R150 第 3 层）。
+    AppDefault { app: String, outbound: nexus_net_core::route::Outbound, captured: bool },
+}
+
+impl RouteExplanation {
+    /// 落在四层里的哪一层（R150）。
+    pub fn layer(&self) -> nexus_net_core::app_route::Layer {
+        use nexus_net_core::app_route::{is_hard, Layer};
+        match self {
+            Self::Service { .. } | Self::BadInternalName => Layer::Hard,
+            Self::Rule { rule, .. } if is_hard(&rule.outbound) => Layer::Hard,
+            Self::Rule { .. } | Self::Default { .. } => Layer::Global,
+            Self::AppDomain { .. } => Layer::AppDomain,
+            Self::AppDefault { .. } => Layer::AppDefault,
+        }
+    }
 }
 
 /// 一个发布的服务，给使用方看的部分（不含发布方的本机地址）。
@@ -1130,6 +1149,14 @@ pub enum CtlRequest {
     HostGroupSet { label: Option<String> },
     /// 本机网段与监听端口自检（R149）。回应 `LocalNetwork`。
     LocalNetwork,
+    /// 应用 × 域名/地址段交叉规则（R150）：加在最后。回应 `RouteAppAdded`。仅本机控制者可用。
+    RouteAppAdd { rule: management::AppDomainRule },
+    /// 删除第 `index` 条交叉规则（从 1 开始，与 `RouteAppList` 一致）。仅本机控制者可用。
+    RouteAppRm { index: u32 },
+    /// 列出交叉规则。回应 `RouteApps`。
+    RouteAppList,
+    /// 按某个应用说明 `target`（主机:端口）会走哪里、命中第几层（R150）。回应 `Explained`。
+    RouteExplainApp { target: String, app: management::AppSelector },
 }
 
 /// 自适应选路里的一个目标（R108）。
@@ -1290,6 +1317,19 @@ pub enum CtlResponse {
     RecoveryReadiness(Option<RecoveryReadiness>),
     NodeProfile(NodeProfile),
     LocalNetwork(LocalNetworkReport),
+    /// 交叉规则已加为第 `index` 条（R150）；`warnings` 是这条规则的审计问题与「暂未生效」之类的提示。
+    RouteAppAdded { index: u32, warnings: Vec<String> },
+    /// 全部交叉规则（R150），按编号顺序。
+    RouteApps(Vec<AppRouteInfo>),
+}
+
+/// 一条应用 × 域名/地址段交叉规则及其应用此刻是否被本机接管（R150）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppRouteInfo {
+    pub rule: management::AppDomainRule,
+    /// 本机此刻能识别并接管这个应用的流量（Linux 受管服务的入口在运行，或 Android 上按应用接管）。
+    /// `false` 时规则已保存但不会命中任何连接。
+    pub captured: bool,
 }
 
 /// 生成的私有网络入网邀请报告（R122、R123）。

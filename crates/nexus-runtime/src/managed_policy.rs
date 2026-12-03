@@ -12,13 +12,15 @@ use nexus_drive_core::Hash;
 use nexus_fabric::Transport;
 use nexus_net_core::{
     dns_policy::{DnsAction, DnsRuleTable},
+    app_route::{self, Layer},
     route::{self, Decision, Matcher, Outbound, Rule},
     RouteTable, Target,
 };
 use nexus_sys::System;
 use nexus_wire::{
     management::{
-        Activation, AppAction, AppSelector, ManagementScope, PendingPolicyConfirmation,
+        Activation, AppAction, AppDomainRule, AppSelector, ManagedAppRule, ManagementScope,
+        PendingPolicyConfirmation,
         PolicyConfig, PolicyOperation, PolicyOperationStatus, PolicyPreview, PolicySnapshot,
         SignedPolicyPublication, MAX_POLICY_BYTES,
     },
@@ -95,7 +97,7 @@ struct LegacyManagedPolicyState {
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct ManagedPolicyState {
     pub(crate) revision: u64,
-    current: PolicyConfig,
+    pub(crate) current: PolicyConfig,
     exit_tags: BTreeMap<String, Tag>,
     previous: Option<PolicySnapshot>,
     route_lkg: Option<RouteTable>,
@@ -145,6 +147,7 @@ impl ManagedPolicyState {
                 dns_rules: dns_rules.rules,
                 exit_policies: exit.policies,
                 app_routes: None,
+                app_domain_routes: Vec::new(),
             },
             exit_tags: exit.tags,
             route_lkg: load(system, KEY_ROUTES_LKG)?,
@@ -262,6 +265,8 @@ pub fn reset_managed_android_capture<S: System>(system: &S) -> io::Result<()> {
     Ok(())
 }
 
+/// 要按应用接管（全量 VPN、不绕过）的 Android 包：整应用指定了出口的，以及有交叉规则（R150）的——
+/// 交叉规则要先认出连接属于这个应用才能生效。
 fn android_route_packages(config: &PolicyConfig) -> impl Iterator<Item = &String> {
     config
         .app_routes
@@ -271,6 +276,34 @@ fn android_route_packages(config: &PolicyConfig) -> impl Iterator<Item = &String
             (AppSelector::AndroidPackage(package), AppAction::Route(_)) => Some(package),
             _ => None,
         })
+        .chain(config.app_domain_routes.iter().filter_map(|rule| match &rule.selector {
+            AppSelector::AndroidPackage(package) => Some(package),
+            AppSelector::LinuxService(_) => None,
+        }))
+}
+
+/// 本机平台上应用的选择器种类：Android 上是包名，其他平台是 Linux 受管服务。
+pub(crate) fn local_selector(app: &str) -> AppSelector {
+    if cfg!(target_os = "android") {
+        AppSelector::AndroidPackage(app.to_owned())
+    } else {
+        AppSelector::LinuxService(app.to_owned())
+    }
+}
+
+/// 交叉规则的审计（R151）：同一应用内的重复/遮蔽，以及被全局拒绝/出口策略挡住的。
+pub(crate) fn audit_app_domain_routes(config: &PolicyConfig) -> Vec<route::AuditIssue> {
+    let labelled: Vec<(String, Rule)> = config
+        .app_domain_routes
+        .iter()
+        .map(|rule| {
+            (
+                rule.selector.to_string(),
+                Rule { matcher: rule.matcher.clone(), outbound: rule.outbound.clone() },
+            )
+        })
+        .collect();
+    app_route::audit_app_rules(&config.routes, &labelled)
 }
 
 fn digest(value: &impl Serialize, max: usize) -> Result<[u8; 32], WireError> {
@@ -324,8 +357,11 @@ fn domains_overlap(left: &Matcher, right: &Matcher) -> bool {
 }
 
 fn hard_outbound(action: &Outbound) -> bool {
-    matches!(action, Outbound::Policy(_) | Outbound::Reject)
+    app_route::is_hard(action)
 }
+
+/// 交叉规则的上限（R150）。
+pub(crate) const MAX_APP_DOMAIN_RULES: usize = 256;
 
 impl<T: Transport, S: System> Node<T, S> {
     pub(crate) fn managed_policy_revision(&self) -> u64 {
@@ -415,7 +451,8 @@ impl<T: Transport, S: System> Node<T, S> {
         let count = candidate.routes.len()
             + candidate.dns_rules.len()
             + candidate.exit_policies.len()
-            + candidate.app_routes.as_ref().map_or(0, Vec::len);
+            + candidate.app_routes.as_ref().map_or(0, Vec::len)
+            + candidate.app_domain_routes.len();
         if count > MAX_POLICY_RULES {
             return Err(err(ErrorCode::InvalidInput, "网络配置规则过多"));
         }
@@ -474,9 +511,27 @@ impl<T: Transport, S: System> Node<T, S> {
             }
             config.app_routes = Some(rules);
         }
+        let mut cross = std::mem::take(&mut config.app_domain_routes);
+        if cross.len() > MAX_APP_DOMAIN_RULES {
+            return Err(err(ErrorCode::InvalidInput, "应用内按域名的规则过多"));
+        }
+        for rule in &mut cross {
+            rule.matcher = normalize_matcher(&rule.matcher)?;
+            self.normalize_policy_outbound(&mut rule.outbound, &config)?;
+            // 交叉规则要求目标能认出这个应用的连接：与整应用出口同样检查接管能力。
+            let probe = ManagedAppRule {
+                selector: rule.selector.clone(),
+                action: AppAction::Route(rule.outbound.clone()),
+            };
+            if self.validate_managed_app(&probe)? == Activation::VpnRebuild {
+                activation = Activation::VpnRebuild;
+            }
+        }
+        config.app_domain_routes = cross;
         let warnings = route::audit_rules(&config.routes)
             .issues
             .into_iter()
+            .chain(audit_app_domain_routes(&config))
             .take(16)
             .map(|issue| issue.message)
             .collect();
@@ -491,6 +546,8 @@ impl<T: Transport, S: System> Node<T, S> {
             || (candidate.app_routes != current.app_routes && candidate.app_routes.iter().flatten().any(|rule| {
                 matches!(&rule.action, AppAction::Route(outbound) if hard_outbound(outbound))
             }))
+            || (candidate.app_domain_routes != current.app_domain_routes
+                && candidate.app_domain_routes.iter().any(|rule| hard_outbound(&rule.outbound)))
     }
 
     pub(crate) fn managed_policy_preview(
@@ -1055,9 +1112,14 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     pub(crate) fn managed_policy_uses_exit(&self, name: &str) -> bool {
-        self.managed_policy.borrow().current.app_routes.iter().flatten().any(|rule| {
+        let state = self.managed_policy.borrow();
+        state.current.app_routes.iter().flatten().any(|rule| {
             matches!(&rule.action, AppAction::Route(Outbound::Policy(policy)) if policy == name)
-        })
+        }) || state
+            .current
+            .app_domain_routes
+            .iter()
+            .any(|rule| matches!(&rule.outbound, Outbound::Policy(policy) if policy == name))
     }
 
     pub(crate) fn managed_route_decision(
@@ -1065,63 +1127,167 @@ impl<T: Transport, S: System> Node<T, S> {
         target: &Target,
         routing: &TunRouting,
     ) -> (Decision, bool) {
-        let decision = self.decide_route(target);
-        if matches!(
-            decision,
-            Decision::Service { .. } | Decision::BadInternalName
-        ) || matches!(&decision, Decision::Rule { outbound, .. } if hard_outbound(outbound))
-        {
-            return (decision, false);
-        }
-        let (legacy, app_id) = match routing {
-            TunRouting::Application { outbound, app_id } => (outbound, app_id),
-            TunRouting::FullCapture => {
-                let state = self.managed_policy.borrow();
-                if state
-                    .current
-                    .app_routes
-                    .as_ref()
-                    .is_some_and(|apps| !apps.is_empty())
-                {
-                    return (Decision::Default(Outbound::Reject), true);
-                }
-                return (decision, false);
-            }
-            TunRouting::FakeIp => return (decision, false),
-        };
-        let state = self.managed_policy.borrow();
-        let outbound = match &state.current.app_routes {
-            None => legacy.clone(),
-            Some(apps) => {
-                let Some(app) = app_id else {
-                    let outbound = if apps.is_empty() {
-                        return (decision, false);
-                    } else {
-                        Outbound::Reject
-                    };
-                    return (Decision::Default(outbound), true);
-                };
-                let selector = if cfg!(target_os = "android") {
-                    AppSelector::AndroidPackage(app.clone())
-                } else {
-                    AppSelector::LinuxService(app.clone())
-                };
-                apps.iter()
-                    .find(|entry| entry.selector == selector)
-                    .map(|entry| match &entry.action {
-                        AppAction::Route(outbound) => outbound.clone(),
-                        AppAction::BypassCapture => Outbound::Reject,
-                    })
-                    .or_else(|| legacy.clone())
-            }
-        };
-        match outbound {
-            Some(outbound) => (Decision::Default(outbound), true),
-            None => (decision, false),
-        }
+        let layered = self.managed_route_layer(target, routing);
+        let app = matches!(layered.layer, Layer::AppDomain | Layer::AppDefault);
+        (layered.decision, app)
     }
 
-    fn policy_flow_permitted(
+    /// 四层判定（R150，见 `nexus_net_core::app_route`）：
+    /// 1. `.internal` 与全局拒绝/出口策略；2. 应用交叉规则；3. 整应用动作（受管 `app_routes`，没有时是本机按应用出口 R112）；
+    /// 4. 其余全局规则与默认出站。接管了但认不出归属的连接，只要配置了按应用的规则就拒绝（fail-closed）。
+    pub(crate) fn managed_route_layer(&self, target: &Target, routing: &TunRouting) -> app_route::Layered {
+        let decision = self.decide_route(target);
+        if app_route::global_is_hard(&decision) {
+            return app_route::Layered { layer: Layer::Hard, decision, app_rule: None };
+        }
+        let fixed = |layer, outbound| app_route::Layered { layer, decision: Decision::Default(outbound), app_rule: None };
+        let state = self.managed_policy.borrow();
+        let config = &state.current;
+        let has_app_policy = config.app_routes.as_ref().is_some_and(|apps| !apps.is_empty())
+            || !config.app_domain_routes.is_empty();
+        let (legacy, app_id) = match routing {
+            TunRouting::Application { outbound, app_id } => (outbound, app_id),
+            TunRouting::FullCapture if has_app_policy => return fixed(Layer::AppDefault, Outbound::Reject),
+            TunRouting::FullCapture | TunRouting::FakeIp => {
+                return app_route::Layered { layer: Layer::Global, decision, app_rule: None }
+            }
+        };
+        let Some(app) = app_id else {
+            if has_app_policy {
+                return fixed(Layer::AppDefault, Outbound::Reject);
+            }
+            return match (&config.app_routes, legacy) {
+                (None, Some(outbound)) => fixed(Layer::AppDefault, outbound.clone()),
+                _ => app_route::Layered { layer: Layer::Global, decision, app_rule: None },
+            };
+        };
+        let selector = local_selector(app);
+        let app_default = match &config.app_routes {
+            None => legacy.clone(),
+            Some(apps) => apps
+                .iter()
+                .find(|entry| entry.selector == selector)
+                .map(|entry| match &entry.action {
+                    AppAction::Route(outbound) => outbound.clone(),
+                    AppAction::BypassCapture => Outbound::Reject,
+                })
+                .or_else(|| legacy.clone()),
+        };
+        let rules: Vec<(usize, Rule)> = config
+            .app_domain_routes
+            .iter()
+            .enumerate()
+            .filter(|(_, rule)| rule.selector == selector)
+            .map(|(index, rule)| (index, Rule { matcher: rule.matcher.clone(), outbound: rule.outbound.clone() }))
+            .collect();
+        app_route::decide_layered(
+            target,
+            &self.routes.borrow().rules,
+            &self.default_outbound.borrow(),
+            rules.iter().map(|(index, rule)| (*index, rule)),
+            app_default.as_ref(),
+        )
+    }
+
+    /// 本机的交叉规则（R150）及应用此刻是否被接管。
+    pub(crate) fn app_domain_routes(&self) -> Vec<nexus_wire::AppRouteInfo> {
+        let captured = self.managed_platform_snapshot().apps;
+        self.managed_policy
+            .borrow()
+            .current
+            .app_domain_routes
+            .iter()
+            .map(|rule| nexus_wire::AppRouteInfo { captured: captured.contains(&rule.selector), rule: rule.clone() })
+            .collect()
+    }
+
+    /// 本机加一条交叉规则（R150）。应用此刻没被接管时照样保存，并在提示里说明规则暂不生效。
+    pub(crate) fn route_app_add(&self, mut rule: AppDomainRule) -> Result<(u32, Vec<String>), WireError> {
+        AppSelector::parse(rule.selector.name()).map_err(|message| err(ErrorCode::InvalidInput, message))?;
+        if local_selector(rule.selector.name()) != rule.selector {
+            let wanted = if cfg!(target_os = "android") { "Android 包名" } else { "Linux 受管服务（*.service）" };
+            return Err(err(
+                ErrorCode::InvalidInput,
+                format!(
+                    "本机只认 {wanted}，{} 在本机永远不会命中：手机上的应用请在管理设备上用 nexus manage policy 远程下发",
+                    rule.selector
+                ),
+            ));
+        }
+        rule.matcher = normalize_matcher(&rule.matcher)?;
+        self.validate_local_outbound(&rule.outbound)?;
+        let mut state = self.managed_policy.borrow().clone();
+        let mut candidate = state.current.clone();
+        if candidate.app_domain_routes.len() >= MAX_APP_DOMAIN_RULES {
+            return Err(err(ErrorCode::InvalidInput, format!("应用内按域名的规则最多 {MAX_APP_DOMAIN_RULES} 条")));
+        }
+        candidate.app_domain_routes.push(rule.clone());
+        let index = candidate.app_domain_routes.len();
+        let mut warnings: Vec<String> = audit_app_domain_routes(&candidate)
+            .into_iter()
+            .filter(|issue| issue.rule_index == index)
+            .map(|issue| issue.message)
+            .collect();
+        if !matches!(rule.matcher, Matcher::Cidr { .. }) {
+            warnings.push(
+                "域名规则要求该应用经 Nexus 的名字服务（198.18.0.2）解析：应用自带 DoH（例如浏览器的“安全 DNS”）时按域名命中不了，请关闭它或改用 --cidr"
+                    .into(),
+            );
+        }
+        if !self.managed_platform_snapshot().apps.contains(&rule.selector) {
+            warnings.push(format!(
+                "本机此刻没有接管 {app} 的流量，规则已保存但暂不生效：先用 nexus daemon --managed-service {app}=/run/netns/<名字> 把它放进受管入口",
+                app = rule.selector
+            ));
+        }
+        state.replace(candidate, false)?;
+        self.install_managed_policy(state)?;
+        Ok((index as u32, warnings))
+    }
+
+    pub(crate) fn route_app_rm(&self, index: u32) -> Result<(), WireError> {
+        let mut state = self.managed_policy.borrow().clone();
+        let mut candidate = state.current.clone();
+        if index == 0 || index as usize > candidate.app_domain_routes.len() {
+            return Err(err(ErrorCode::NotFound, format!("没有第 {index} 条应用规则（见 nexus route app ls）")));
+        }
+        candidate.app_domain_routes.remove(index as usize - 1);
+        state.replace(candidate, false)?;
+        self.install_managed_policy(state)
+    }
+
+    /// 按应用说明一个目标会走哪里（R150）：与实际转发用同一个判定（`managed_route_layer`）。
+    pub(crate) fn route_explain_app(
+        &self,
+        target: &str,
+        app: &AppSelector,
+    ) -> Result<nexus_wire::RouteExplanation, WireError> {
+        use nexus_wire::RouteExplanation as E;
+        let t = Target::parse(target)
+            .ok_or_else(|| err(ErrorCode::InvalidInput, format!("目标应当写成 主机:端口：{target}")))?;
+        let routing = TunRouting::Application { outbound: None, app_id: Some(app.name().to_owned()) };
+        let layered = self.managed_route_layer(&t, &routing);
+        let captured = self.managed_platform_snapshot().apps.contains(app);
+        let state = self.managed_policy.borrow();
+        Ok(match (layered.layer, layered.decision) {
+            (_, Decision::Service { device, service }) => E::Service { device, service },
+            (_, Decision::BadInternalName) => E::BadInternalName,
+            (_, Decision::Rule { index, .. }) => E::Rule { index: index as u32 + 1, rule: state.current.routes[index].clone() },
+            (Layer::AppDomain, Decision::Default(_)) => {
+                let index = layered.app_rule.unwrap_or_default();
+                E::AppDomain {
+                    app: app.name().to_owned(),
+                    index: index as u32 + 1,
+                    rule: state.current.app_domain_routes[index].clone(),
+                    captured,
+                }
+            }
+            (Layer::AppDefault, Decision::Default(outbound)) => E::AppDefault { app: app.name().to_owned(), outbound, captured },
+            (_, Decision::Default(outbound)) => E::Default { outbound },
+        })
+    }
+
+    pub(crate) fn policy_flow_permitted(
         &self,
         target: &Target,
         routing: &TunRouting,

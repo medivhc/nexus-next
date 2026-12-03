@@ -5,7 +5,7 @@ use nexus_core_proto::crypto::{PublicKey, Purpose, SecretKey, Signature};
 use nexus_core_proto::{NodeId, NodeInfo, PathKind, Timestamp};
 use nexus_net_core::dns_policy::DnsRule;
 use nexus_net_core::policy::PolicyConstraint;
-use nexus_net_core::route::{Outbound, Rule};
+use nexus_net_core::route::{Matcher, Outbound, Rule};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -118,6 +118,49 @@ pub enum AppSelector {
     LinuxService(String),
 }
 
+impl AppSelector {
+    /// 应用的名字（包名或服务单元名）。
+    pub fn name(&self) -> &str {
+        match self {
+            Self::AndroidPackage(name) | Self::LinuxService(name) => name,
+        }
+    }
+
+    /// 解析用户写的应用：以 `.service` 结尾的是 Linux 受管服务（systemd 单元名），其余按 Android 包名。
+    pub fn parse(value: &str) -> Result<Self, String> {
+        let value = value.trim();
+        let usage = || {
+            format!(
+                "应用应写成 Android 包名（例如 com.android.chrome）或 Linux 受管服务（例如 browser.service）：{value}"
+            )
+        };
+        if value.is_empty() || value.len() > 255 {
+            return Err(usage());
+        }
+        if let Some(stem) = value.strip_suffix(".service") {
+            let ok = !stem.is_empty()
+                && value.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_@".contains(&b));
+            return if ok { Ok(Self::LinuxService(value.into())) } else { Err(usage()) };
+        }
+        let ok = value.contains('.')
+            && value.split('.').all(|seg| {
+                seg.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+                    && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            });
+        if ok {
+            Ok(Self::AndroidPackage(value.into()))
+        } else {
+            Err(usage())
+        }
+    }
+}
+
+impl core::fmt::Display for AppSelector {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AppAction {
@@ -165,6 +208,9 @@ pub enum PolicyField {
     DnsRules,
     ExitPolicies,
     ApplicationRoutes,
+    /// 应用 × 域名/地址段交叉规则（R150，协议 19.13）。只对声明协议 19.13 及以上的管理节点声明，
+    /// 旧版本的管理节点解不了这个变体。
+    AppDomainRoutes,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -341,13 +387,134 @@ pub struct ManagedEventPage {
     pub items: Vec<ManagedEvent>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// 应用 × 域名/地址段交叉规则（R150）：只对 `selector` 这个应用、只对 `matcher` 匹配的目标生效。
+/// 优先级见 `nexus_net_core::app_route`：低于 `.internal` 与全局拒绝/出口策略，高于整应用动作和其余全局规则。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppDomainRule {
+    pub selector: AppSelector,
+    pub matcher: Matcher,
+    pub outbound: Outbound,
+}
+
+/// 下发的联网策略。
+///
+/// 编码：`app_domain_routes`（R150）不能作为第五个字段追加——postcard 按位置编码，`PolicyConfig` 后面还跟着签名等字段，
+/// 旧版本会把后面的字节读错。所以节点间编码里 `app_routes` 的位置换成一个三选一：前两种与 `Option` 的
+/// `None`（0）/`Some`（1）逐字节相同，交叉规则不为空时才用第三种（2）同时带上两者。
+/// 旧版本遇到 2 解码失败，回应「版本较旧，请升级」，不会悄悄丢掉交叉规则；没有交叉规则的配置编码与 19.12 完全一样。
+/// JSON（命令行、管理界面）里是普通的第五个字段 `app_domain_routes`，缺省为空。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PolicyConfig {
     pub routes: Vec<Rule>,
     pub dns_rules: Vec<DnsRule>,
     pub exit_policies: BTreeMap<String, PolicyConstraint>,
     /// None retains the platform's legacy assignments, Some replaces managed assignments.
     pub app_routes: Option<Vec<ManagedAppRule>>,
+    /// 应用 × 域名/地址段交叉规则（R150），按顺序第一条匹配的生效；空表示没有。
+    pub app_domain_routes: Vec<AppDomainRule>,
+}
+
+mod policy_encoding {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+
+    #[derive(Serialize)]
+    enum SlotRef<'a> {
+        Absent,
+        Present(&'a Vec<ManagedAppRule>),
+        Extended {
+            app_routes: &'a Option<Vec<ManagedAppRule>>,
+            app_domain_routes: &'a Vec<AppDomainRule>,
+        },
+    }
+
+    #[derive(Deserialize)]
+    enum Slot {
+        Absent,
+        Present(Vec<ManagedAppRule>),
+        Extended {
+            app_routes: Option<Vec<ManagedAppRule>>,
+            app_domain_routes: Vec<AppDomainRule>,
+        },
+    }
+
+    #[derive(Serialize)]
+    struct WireRef<'a> {
+        routes: &'a Vec<Rule>,
+        dns_rules: &'a Vec<DnsRule>,
+        exit_policies: &'a BTreeMap<String, PolicyConstraint>,
+        app_routes: SlotRef<'a>,
+    }
+
+    #[derive(Deserialize)]
+    struct Wire {
+        routes: Vec<Rule>,
+        dns_rules: Vec<DnsRule>,
+        exit_policies: BTreeMap<String, PolicyConstraint>,
+        app_routes: Slot,
+    }
+
+    #[derive(Serialize)]
+    struct JsonRef<'a> {
+        routes: &'a Vec<Rule>,
+        dns_rules: &'a Vec<DnsRule>,
+        exit_policies: &'a BTreeMap<String, PolicyConstraint>,
+        app_routes: &'a Option<Vec<ManagedAppRule>>,
+        app_domain_routes: &'a Vec<AppDomainRule>,
+    }
+
+    #[derive(Deserialize)]
+    struct Json {
+        routes: Vec<Rule>,
+        dns_rules: Vec<DnsRule>,
+        exit_policies: BTreeMap<String, PolicyConstraint>,
+        app_routes: Option<Vec<ManagedAppRule>>,
+        #[serde(default)]
+        app_domain_routes: Vec<AppDomainRule>,
+    }
+
+    impl Serialize for PolicyConfig {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            if serializer.is_human_readable() {
+                return JsonRef {
+                    routes: &self.routes,
+                    dns_rules: &self.dns_rules,
+                    exit_policies: &self.exit_policies,
+                    app_routes: &self.app_routes,
+                    app_domain_routes: &self.app_domain_routes,
+                }
+                .serialize(serializer);
+            }
+            let app_routes = match (&self.app_routes, self.app_domain_routes.is_empty()) {
+                (None, true) => SlotRef::Absent,
+                (Some(rules), true) => SlotRef::Present(rules),
+                (app_routes, false) => SlotRef::Extended { app_routes, app_domain_routes: &self.app_domain_routes },
+            };
+            WireRef {
+                routes: &self.routes,
+                dns_rules: &self.dns_rules,
+                exit_policies: &self.exit_policies,
+                app_routes,
+            }
+            .serialize(serializer)
+        }
+    }
+
+    impl<'de> Deserialize<'de> for PolicyConfig {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            if deserializer.is_human_readable() {
+                let Json { routes, dns_rules, exit_policies, app_routes, app_domain_routes } = Json::deserialize(deserializer)?;
+                return Ok(PolicyConfig { routes, dns_rules, exit_policies, app_routes, app_domain_routes });
+            }
+            let Wire { routes, dns_rules, exit_policies, app_routes } = Wire::deserialize(deserializer)?;
+            let (app_routes, app_domain_routes) = match app_routes {
+                Slot::Absent => (None, Vec::new()),
+                Slot::Present(rules) => (Some(rules), Vec::new()),
+                Slot::Extended { app_routes, app_domain_routes } => (app_routes, app_domain_routes),
+            };
+            Ok(PolicyConfig { routes, dns_rules, exit_policies, app_routes, app_domain_routes })
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -465,8 +632,80 @@ mod tests {
         let mut reordered = signed.clone();
         reordered.publication.preview.expected_revision += 1;
         assert!(!reordered.verifies_signature());
-        let mut modified = signed;
+        let mut modified = signed.clone();
         modified.publication.candidate.app_routes = Some(Vec::new());
         assert!(!modified.verifies_signature());
+        let mut crossed = signed;
+        crossed.publication.candidate.app_domain_routes.push(cross_rule());
+        assert!(!crossed.verifies_signature());
+    }
+
+    fn cross_rule() -> AppDomainRule {
+        AppDomainRule {
+            selector: AppSelector::AndroidPackage("com.android.chrome".into()),
+            matcher: Matcher::parse_domain("example.com").unwrap(),
+            outbound: Outbound::Exit("home".into()),
+        }
+    }
+
+    /// 19.12 的 `PolicyConfig`：四个字段，派生编码。
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct LegacyPolicyConfig {
+        routes: Vec<Rule>,
+        dns_rules: Vec<DnsRule>,
+        exit_policies: BTreeMap<String, PolicyConstraint>,
+        app_routes: Option<Vec<ManagedAppRule>>,
+    }
+
+    fn sample(app_routes: Option<Vec<ManagedAppRule>>) -> (PolicyConfig, LegacyPolicyConfig) {
+        let routes = vec![Rule { matcher: Matcher::parse_domain("example.com").unwrap(), outbound: Outbound::Reject }];
+        let mut exit_policies = BTreeMap::new();
+        exit_policies.insert("jp".into(), PolicyConstraint { region: Some("JP".into()), fixed_exit: None, require_stable_egress: false });
+        (
+            PolicyConfig {
+                routes: routes.clone(),
+                dns_rules: Vec::new(),
+                exit_policies: exit_policies.clone(),
+                app_routes: app_routes.clone(),
+                app_domain_routes: Vec::new(),
+            },
+            LegacyPolicyConfig { routes, dns_rules: Vec::new(), exit_policies, app_routes },
+        )
+    }
+
+    /// FP-R150-08：没有交叉规则时编码与 19.12 逐字节相同，双向可解；有交叉规则时旧版本解码失败（不会静默丢规则）。
+    #[test]
+    fn policy_encoding_is_compatible_with_the_previous_minor() {
+        // covers: R150
+        let app = ManagedAppRule {
+            selector: AppSelector::LinuxService("browser.service".into()),
+            action: AppAction::Route(Outbound::Direct),
+        };
+        for app_routes in [None, Some(Vec::new()), Some(vec![app.clone()])] {
+            let (new, legacy) = sample(app_routes);
+            let bytes = postcard::to_allocvec(&new).unwrap();
+            assert_eq!(bytes, postcard::to_allocvec(&legacy).unwrap());
+            assert_eq!(postcard::from_bytes::<PolicyConfig>(&bytes).unwrap(), new);
+            assert_eq!(postcard::from_bytes::<LegacyPolicyConfig>(&bytes).unwrap(), legacy);
+        }
+        for app_routes in [None, Some(vec![app])] {
+            let (mut new, _) = sample(app_routes);
+            new.app_domain_routes.push(cross_rule());
+            let bytes = postcard::to_allocvec(&new).unwrap();
+            assert_eq!(postcard::from_bytes::<PolicyConfig>(&bytes).unwrap(), new);
+            assert!(postcard::from_bytes::<LegacyPolicyConfig>(&bytes).is_err());
+        }
+        // JSON 的兼容（缺省字段、往返）在 nexus-cli 的 policy_config 测试里（本 crate 不依赖 JSON 库）。
+    }
+
+    #[test]
+    fn parses_android_packages_and_linux_services() {
+        // covers: R150
+        assert_eq!(AppSelector::parse("com.android.chrome"), Ok(AppSelector::AndroidPackage("com.android.chrome".into())));
+        assert_eq!(AppSelector::parse(" browser@blue.service "), Ok(AppSelector::LinuxService("browser@blue.service".into())));
+        for bad in ["", "chrome", ".service", "../x.service", "com..x", "1com.x", "com.android.chrome/", "a b.service"] {
+            assert!(AppSelector::parse(bad).is_err(), "{bad}");
+        }
+        assert!(AppSelector::parse("chrome").unwrap_err().contains("browser.service"));
     }
 }

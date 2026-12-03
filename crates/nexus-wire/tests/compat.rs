@@ -399,6 +399,43 @@ fn encoded_samples() -> BTreeMap<&'static str, Vec<u8>> {
     // 19.8（M12.4）：裁决多了「记住拒绝」。
     let deny_for = Request::ApprovalDecide { id: "0a1b2c3d".into(), decision: Decision::DenyFor { note: "今天别动 home".into(), ttl_ms: 600_000 } };
     out.insert("request.approval_decide_deny_for", postcard::to_allocvec(&deny_for).unwrap());
+    // 19.13（R150）：联网策略里的应用 × 域名交叉规则（编码见 management.rs 的 PolicyConfig），以及对应的能力声明。
+    let candidate = management::PolicyConfig {
+        routes: vec![nexus_net_core::route::Rule {
+            matcher: nexus_net_core::route::Matcher::Domain("ads.test".into()),
+            outbound: nexus_net_core::route::Outbound::Reject,
+        }],
+        app_routes: Some(vec![management::ManagedAppRule {
+            selector: management::AppSelector::AndroidPackage("com.android.chrome".into()),
+            action: management::AppAction::Route(nexus_net_core::route::Outbound::Direct),
+        }]),
+        app_domain_routes: vec![management::AppDomainRule {
+            selector: management::AppSelector::AndroidPackage("com.android.chrome".into()),
+            matcher: nexus_net_core::route::Matcher::Domain("example.com".into()),
+            outbound: nexus_net_core::route::Outbound::Exit("home".into()),
+        }],
+        ..Default::default()
+    };
+    let preview = Request::Managed(management::ManagedRequest::PreviewPolicy { expected_revision: 3, candidate });
+    out.insert("request.managed_preview_app_domain", postcard::to_allocvec(&preview).unwrap());
+    let capabilities = Response::Managed(management::ManagedResponse::Capabilities(management::ManagedCapabilities {
+        schema_version: management::SCHEMA_VERSION,
+        platform: management::Platform::Android,
+        node: node(3),
+        scopes: vec![management::ManagementScope::WritePolicy],
+        app_routing: management::ApplicationCapability {
+            readiness: management::Readiness::Ready,
+            selectors: vec![management::AppSelectorKind::AndroidPackage],
+            capture_scope: "full".into(),
+            tcp: true,
+            udp: true,
+            activation: vec![management::Activation::HotUpdate],
+        },
+        active_revision: 3,
+        policy_fields: vec![management::PolicyField::ApplicationRoutes, management::PolicyField::AppDomainRoutes],
+        route_actions: vec![management::RouteAction::Exit],
+    }));
+    out.insert("response.managed_capabilities_app_domain", postcard::to_allocvec(&capabilities).unwrap());
     for (n, r) in response_samples() {
         out.insert(n, postcard::to_allocvec(&r).unwrap());
     }

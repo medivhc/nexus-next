@@ -69,6 +69,8 @@ details { margin-top: 12px; }
 details .field { margin-top: 8px; }
 .rule-form .field { flex: 1; }
 .rule-list { margin: 0; padding-left: 25px; max-height: 240px; overflow: auto; }
+.rule-table { width: 100%; border-collapse: collapse; display: block; max-height: 240px; overflow: auto; }
+.rule-table th, .rule-table td { text-align: left; padding: 4px 6px; vertical-align: top; overflow-wrap: anywhere; }
 fieldset { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); align-items: end; gap: 12px; border: 1px solid var(--line); border-radius: 6px; margin: 18px 0 0; }
 pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; }
 h3 { font-size: 15px; margin: 0 0 10px; }

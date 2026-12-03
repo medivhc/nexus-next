@@ -1097,14 +1097,25 @@ pub enum RouteCmd {
         #[arg(long)]
         json: bool,
     },
-    /// 说明一个目标会走哪里
+    /// 说明一个目标会走哪里；带 --app 时按这个应用说明，并指出命中四层优先级里的第几层（R150）
     ///
     /// 例：nexus route explain web.home.internal:80
+    ///     nexus route explain www.example.com:443 --app browser.service
     Explain {
         /// 主机:端口
         target: String,
+        /// 按这个应用说明：Linux 受管服务（例如 browser.service）或 Android 包名
+        #[arg(long, value_name = "应用")]
+        app: Option<String>,
         #[arg(long)]
         json: bool,
+    },
+    /// 应用内按域名/地址段分流（R150）：只对某个应用、只对匹配的目标生效
+    ///
+    /// 优先级：.internal 与全局拒绝/出口策略 > 应用内规则 > 应用的整体出口 > 其余全局规则与默认出站。
+    App {
+        #[command(subcommand)]
+        cmd: RouteAppCmd,
     },
     /// 从 Clash / Mihomo YAML 规则子集导入并输出审计报告（N1）
     Import {
@@ -1153,6 +1164,58 @@ pub enum RouteCmd {
         /// 默认交给指定上游 SOCKS5 代理（主机:端口）
         #[arg(long, value_name = "主机:端口", group = "default_outbound")]
         socks5: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum RouteAppCmd {
+    /// 给一个应用加一条按域名/地址段的规则（加在最后）
+    ///
+    /// 例：nexus route app add browser.service --domain example.com --via home
+    ///     nexus route app add browser.service --cidr 203.0.113.0/24 --direct
+    #[command(group = clap::ArgGroup::new("app_outbound").required(true))]
+    Add {
+        /// 应用：Linux 受管服务（例如 browser.service，需 daemon --managed-service）；
+        /// Android 手机上的应用请在管理设备上用 nexus manage policy 下发 app_domain_routes
+        app: String,
+        /// 匹配这个域名和它的子域名
+        #[arg(long, value_name = "域名", conflicts_with_all = ["cidr", "domain_exact"])]
+        domain: Option<String>,
+        /// 仅精确匹配这个域名本身（不含子域名）
+        #[arg(long, value_name = "域名", conflicts_with_all = ["cidr", "domain"])]
+        domain_exact: Option<String>,
+        /// 匹配这个地址段，例如 203.0.113.0/24
+        #[arg(long, value_name = "地址/前缀")]
+        cidr: Option<String>,
+        /// 拒绝
+        #[arg(long, group = "app_outbound")]
+        reject: bool,
+        /// 直连
+        #[arg(long, group = "app_outbound")]
+        direct: bool,
+        /// 经网络里的这台设备出去（它要先 nexus exit on）
+        #[arg(long, value_name = "设备", group = "app_outbound")]
+        via: Option<String>,
+        /// 交给这个上游 SOCKS5 代理，例如 127.0.0.1:7890
+        #[arg(long, value_name = "主机:端口", group = "app_outbound")]
+        socks5: Option<String>,
+        /// 按出口策略选出口（见 nexus exit policy set）；没有满足约束的出口时阻断
+        #[arg(long, value_name = "策略", group = "app_outbound")]
+        policy: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 列出应用内规则（编号用于 rm，也是 route audit 里「应用规则第 N 条」的编号）
+    Ls {
+        #[arg(long)]
+        json: bool,
+    },
+    /// 删除一条应用内规则
+    Rm {
+        /// 规则的编号（见 nexus route app ls）
+        index: u32,
         #[arg(long)]
         json: bool,
     },
@@ -1746,12 +1809,45 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         Cmd::Route { cmd: RouteCmd::Rm { index, json } } => (CtlRequest::RouteRm { index: *index }, *json),
         Cmd::Route { cmd: RouteCmd::Ls { json } } => (CtlRequest::RouteList, *json),
         Cmd::Route { cmd: RouteCmd::Paths { json } } => (CtlRequest::RoutePaths, *json),
-        Cmd::Route { cmd: RouteCmd::Explain { target, json } } => {
+        Cmd::Route { cmd: RouteCmd::Explain { target, app, json } } => {
             if nexus_net_core::Target::parse(target).is_none() {
                 return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &format!("目标应当写成 主机:端口：{target}"));
             }
-            (CtlRequest::RouteExplain { target: target.clone() }, *json)
+            match app {
+                None => (CtlRequest::RouteExplain { target: target.clone() }, *json),
+                Some(app) => match nexus_wire::management::AppSelector::parse(app) {
+                    Ok(app) => (CtlRequest::RouteExplainApp { target: target.clone(), app }, *json),
+                    Err(msg) => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &msg),
+                },
+            }
         }
+        Cmd::Route { cmd: RouteCmd::App { cmd: RouteAppCmd::Add { app, domain, domain_exact, cidr, via, socks5, policy, reject, json, .. } } } => {
+            let selector = match nexus_wire::management::AppSelector::parse(app) {
+                Ok(s) => s,
+                Err(msg) => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &msg),
+            };
+            let matcher = match (domain, domain_exact, cidr) {
+                (Some(d), _, _) => route::Matcher::parse_domain(d),
+                (None, Some(d), _) => route::Matcher::parse_domain_exact(d),
+                (None, None, Some(c)) => route::Matcher::parse_cidr(c),
+                (None, None, None) => Err("需要 --domain、--domain-exact 或 --cidr（整应用的出口请用远程策略的 app_routes）".to_string()),
+            };
+            let matcher = match matcher {
+                Ok(m) => m,
+                Err(msg) => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &msg),
+            };
+            let outbound = match (via, socks5, policy) {
+                (Some(device), _, _) => route::Outbound::Exit(device.clone()),
+                (None, Some(upstream), _) => route::Outbound::Socks5(upstream.clone()),
+                (None, None, Some(name)) => route::Outbound::Policy(name.clone()),
+                (None, None, None) if *reject => route::Outbound::Reject,
+                (None, None, None) => route::Outbound::Direct,
+            };
+            let rule = nexus_wire::management::AppDomainRule { selector, matcher, outbound };
+            (CtlRequest::RouteAppAdd { rule }, *json)
+        }
+        Cmd::Route { cmd: RouteCmd::App { cmd: RouteAppCmd::Ls { json } } } => (CtlRequest::RouteAppList, *json),
+        Cmd::Route { cmd: RouteCmd::App { cmd: RouteAppCmd::Rm { index, json } } } => (CtlRequest::RouteAppRm { index: *index }, *json),
         Cmd::Route { cmd: RouteCmd::Import { file, via, socks5, replace, dry_run, json } } => {
             let text = match std::fs::read_to_string(file) {
                 Ok(t) => t,
@@ -2477,6 +2573,13 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                     format!("已删除第 {index} 条规则\n")
                 }
             }
+            Cmd::Route { cmd: RouteCmd::App { cmd: RouteAppCmd::Rm { index, .. } } } => {
+                if json {
+                    doc(json!({ "schema": JSON_SCHEMA, "removed": index }))
+                } else {
+                    format!("已删除第 {index} 条应用规则\n")
+                }
+            }
             Cmd::Unpublish { name, .. } => {
                 if json {
                     doc(json!({ "schema": JSON_SCHEMA, "unpublished": name }))
@@ -2698,6 +2801,53 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 "出口没有开放\n".to_string()
             }
         }
+        CtlResponse::RouteAppAdded { index, warnings } => {
+            if json {
+                doc(json!({ "schema": JSON_SCHEMA, "index": index, "warnings": warnings }))
+            } else {
+                let mut out = format!("已加为第 {index} 条应用规则\n");
+                for w in &warnings {
+                    out.push_str(&format!("  注意：{w}\n"));
+                }
+                out
+            }
+        }
+        CtlResponse::RouteApps(list) => {
+            if json {
+                let rules: Vec<Value> = list
+                    .iter()
+                    .enumerate()
+                    .map(|(i, info)| {
+                        outbound_json(
+                            &info.rule.outbound,
+                            json!({
+                                "index": i + 1,
+                                "app": info.rule.selector.name(),
+                                "app_kind": app_kind(&info.rule.selector),
+                                "match": info.rule.matcher.to_string(),
+                                "captured": info.captured,
+                            }),
+                        )
+                    })
+                    .collect();
+                doc(json!({ "schema": JSON_SCHEMA, "rules": rules }))
+            } else if list.is_empty() {
+                "没有应用内规则：各应用按整应用出口或全局规则走\n".to_string()
+            } else {
+                let mut out = String::new();
+                for (i, info) in list.iter().enumerate() {
+                    let note = if info.captured { "" } else { "  （本机此刻没有接管该应用，暂不生效）" };
+                    out.push_str(&format!(
+                        "{:>3}  {:<24} {:<32} {}{note}\n",
+                        i + 1,
+                        info.rule.selector.name(),
+                        info.rule.matcher.to_string(),
+                        info.rule.outbound
+                    ));
+                }
+                out
+            }
+        }
         CtlResponse::RouteAdded { index } => {
             if json {
                 doc(json!({ "schema": JSON_SCHEMA, "index": index }))
@@ -2824,10 +2974,11 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             }
         }
         CtlResponse::Explained(e) => {
-            let target = match cmd {
-                Cmd::Route { cmd: RouteCmd::Explain { target, .. } } => target.as_str(),
-                _ => "",
+            let (target, app) = match cmd {
+                Cmd::Route { cmd: RouteCmd::Explain { target, app, .. } } => (target.as_str(), app.as_deref()),
+                _ => ("", None),
             };
+            let layer = e.layer();
             if json {
                 let v = match &e {
                     RouteExplanation::Service { device, service } => {
@@ -2838,23 +2989,45 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                         outbound_json(&rule.outbound, json!({ "rule": index, "match": rule.matcher.to_string() }))
                     }
                     RouteExplanation::Default { outbound } => outbound_json(outbound, json!({ "rule": null })),
+                    RouteExplanation::AppDomain { index, rule, captured, .. } => outbound_json(
+                        &rule.outbound,
+                        json!({ "rule": null, "app_rule": index, "match": rule.matcher.to_string(), "captured": captured }),
+                    ),
+                    RouteExplanation::AppDefault { outbound, captured, .. } => {
+                        outbound_json(outbound, json!({ "rule": null, "captured": captured }))
+                    }
                 };
                 let mut v = v;
                 v["schema"] = json!(JSON_SCHEMA);
                 v["target"] = json!(target);
+                v["app"] = json!(app);
+                v["layer"] = json!(layer.number());
+                v["layer_name"] = json!(layer);
                 v["source"] = json!("prediction");
                 doc(v)
             } else {
-                match &e {
-                    RouteExplanation::Service { device, service } => format!("{target} → 经 Nexus 到 {device} 上的服务 {service}\n"),
+                let line = match &e {
+                    RouteExplanation::Service { device, service } => format!("{target} → 经 Nexus 到 {device} 上的服务 {service}"),
                     RouteExplanation::BadInternalName => {
-                        format!("{target} → 不可用：.{SERVICE_SUFFIX} 的名字应当是 <服务>.<设备>.{SERVICE_SUFFIX}\n")
+                        format!("{target} → 不可用：.{SERVICE_SUFFIX} 的名字应当是 <服务>.<设备>.{SERVICE_SUFFIX}")
                     }
                     RouteExplanation::Rule { index, rule } => {
-                        format!("{target} → {}（第 {index} 条规则：{}）\n", rule.outbound, rule.matcher)
+                        format!("{target} → {}（全局第 {index} 条规则：{}）", rule.outbound, rule.matcher)
                     }
-                    RouteExplanation::Default { outbound } => format!("{target} → {outbound}（没有规则匹配）\n"),
+                    RouteExplanation::Default { outbound } => format!("{target} → {outbound}（没有规则匹配，默认出站）"),
+                    RouteExplanation::AppDomain { app, index, rule, .. } => {
+                        format!("{target} → {}（{app} 的应用规则第 {index} 条：{}）", rule.outbound, rule.matcher)
+                    }
+                    RouteExplanation::AppDefault { app, outbound, .. } => format!("{target} → {outbound}（{app} 的整体出口）"),
+                };
+                let mut out = format!("{line}\n  第 {} 层：{}\n", layer.number(), layer.label());
+                if let RouteExplanation::AppDomain { app, captured: false, .. } | RouteExplanation::AppDefault { app, captured: false, .. } = &e {
+                    out.push_str(&format!("  注意：本机此刻没有接管 {app}，它现在的连接不会按应用判定（规则在接管后生效）\n"));
                 }
+                if app.is_some() && layer == nexus_net_core::app_route::Layer::Hard && matches!(e, RouteExplanation::Rule { .. }) {
+                    out.push_str("  全局拒绝与出口策略是硬约束，应用规则不能绕过\n");
+                }
+                out
             }
         }
         CtlResponse::ServiceHealth(report) => {
@@ -3710,11 +3883,12 @@ fn mcp_tool_list() -> Value {
         },
         {
             "name": "nexus_route_explain",
-            "description": "解释一个目标地址（主机:端口）经统一入口会被路由到哪里。",
+            "description": "解释一个目标地址（主机:端口）会被路由到哪里；给 app 时按这个应用说明，并给出命中四层优先级的第几层（layer）。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "target": { "type": "string", "description": "主机:端口，例如 web.home.internal:80" },
+                    "app": { "type": "string", "description": "可选：Linux 受管服务（例如 browser.service）或 Android 包名" },
                 },
                 "required": ["target"],
             },
@@ -3933,7 +4107,7 @@ async fn mcp_call<C: Ctl>(ctl: &C, name: &str, args: &Value) -> (Value, bool) {
         },
         "nexus_path" => Cmd::Path { device: text("device"), json: true },
         "nexus_route_explain" => match text("target") {
-            Some(target) => Cmd::Route { cmd: RouteCmd::Explain { target, json: true } },
+            Some(target) => Cmd::Route { cmd: RouteCmd::Explain { target, app: text("app"), json: true } },
             None => return (json!({ "error": "usage", "message": "缺少 target" }), true),
         },
         "nexus_audit" => {
@@ -4293,6 +4467,13 @@ fn constraint_text(c: &nexus_net_core::policy::PolicyConstraint) -> String {
 }
 
 /// 出口在 JSON 里的样子：`outbound`，出口设备另有 `via`，上游代理另有 `upstream`。
+fn app_kind(selector: &nexus_wire::management::AppSelector) -> &'static str {
+    match selector {
+        nexus_wire::management::AppSelector::AndroidPackage(_) => "android_package",
+        nexus_wire::management::AppSelector::LinuxService(_) => "linux_service",
+    }
+}
+
 fn outbound_json(o: &route::Outbound, mut v: Value) -> Value {
     let (key, extra) = match o {
         route::Outbound::Direct => ("direct", None),

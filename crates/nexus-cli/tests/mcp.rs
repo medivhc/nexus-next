@@ -179,12 +179,14 @@ scenario! {
 
 scenario! {
     name: mcp_services_diagnostics_and_agent_least_privilege,
-    covers: "R76",
+    covers: "R76, R150",
     nodes: ["laptop", "home"],
     real: yes,
     run: |w: World| async move {
         w.network("laptop", &["home"]).await;
         w.cli_ok("home", &["publish", "web", "--port", "8080", "--proto", "http"]).await;
+        w.cli_ok("home", &["exit", "on"]).await;
+        w.cli_ok("laptop", &["route", "app", "add", "browser.service", "--domain", "example.com", "--via", "home"]).await;
         w.cli_ok("laptop", &["drive", "create", "work"]).await;
         let put = w.cli_with_stdin("laptop", &["drive", "put", "work:/readme.md"], b"docs").await;
         assert_eq!(put.code, 0, "{}", put.stderr);
@@ -200,9 +202,15 @@ scenario! {
                 req_call(3, "nexus_path", serde_json::json!({ "device": "home" })),
                 req_call(4, "nexus_route_explain", serde_json::json!({ "target": "web.home.internal:80" })),
                 req_call(5, "nexus_audit", serde_json::json!({ "limit": 10 })),
+                // R150：按应用解释，给出第几层。
+                req_call(6, "nexus_route_explain", serde_json::json!({ "target": "www.example.com:443", "app": "browser.service" })),
             ],
         )
         .await;
+        let app = &replies[5]["result"]["structuredContent"];
+        assert_eq!(app["layer"], 2, "{}", replies[5]);
+        assert_eq!(app["app_rule"], 1, "{}", replies[5]);
+        assert_eq!(replies[3]["result"]["structuredContent"]["layer"], 1, "{}", replies[3]);
         assert_eq!(replies[1]["result"]["isError"], false, "{}", replies[1]);
         let svcs = replies[1]["result"]["structuredContent"]["services"].as_array().unwrap();
         assert!(svcs.iter().any(|s| s["name"] == "web"), "{}", replies[1]);

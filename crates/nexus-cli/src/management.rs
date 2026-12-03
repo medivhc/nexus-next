@@ -2,8 +2,10 @@
 
 use crate::{call, exit_for, path_str, Ctl, UnixCtl};
 use nexus_core_proto::host::HostAffinity;
+use nexus_net_core::app_route::audit_app_rules;
 use nexus_net_core::route::{audit_rules, Matcher, Outbound, Rule};
 use nexus_wire::management::{
+    AppDomainRule, AppSelector,
     EventCursor, EventLevel, ManagedRequest, ManagedResponse, ManagedState, ManagementScope, PolicyConfig,
     PolicyPreview, StateView, MAX_POLICY_BYTES,
 };
@@ -43,6 +45,12 @@ pub enum Request {
     RulePreview { rule: RuleDraft },
     RuleApply { rule: RuleDraft, preview: String },
     RuleRollback {},
+    /// R150：本机的应用内规则（应用 × 域名/地址段）。
+    AppRoutes {},
+    AppRulePreview { app: String, rule: RuleDraft },
+    AppRuleApply { app: String, rule: RuleDraft, preview: String },
+    /// 删除第 `index` 条；`expected` 是界面上显示的那条（应用 · 匹配），不一致时拒绝，防止删错。
+    AppRuleRemove { index: u32, expected: String },
     EnrollmentInvite { ttl_secs: Option<u64>, discovery_url: Option<String> },
     EnrollmentRequest {
         invite: String,
@@ -240,6 +248,25 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
             CtlRequest::RouteAppendIfUnchanged { rule, expected }
         }
         Request::RuleRollback {} => CtlRequest::RouteRollback,
+        Request::AppRoutes {} => CtlRequest::RouteAppList,
+        Request::AppRulePreview { app, rule } => return app_rule_preview(ctl, &app, rule).await.map(|(_, value)| value),
+        Request::AppRuleApply { app, rule, preview } => {
+            let (rule, current) = app_rule_preview(ctl, &app, rule).await?;
+            if current["preview"] != preview {
+                return Err(Error::new("preview_stale", "规则预览已失效，请重新预览"));
+            }
+            CtlRequest::RouteAppAdd { rule }
+        }
+        Request::AppRuleRemove { index, expected } => {
+            let CtlResponse::RouteApps(list) = call_local(ctl, CtlRequest::RouteAppList).await? else {
+                return Err(Error::new("unsupported_response", "本机常驻程序没有返回应用规则"));
+            };
+            let shown = list.get((index as usize).wrapping_sub(1)).map(|info| app_rule_label(&info.rule));
+            if shown.as_deref() != Some(expected.as_str()) {
+                return Err(Error::new("preview_stale", "应用规则已变化，请刷新后再删除"));
+            }
+            CtlRequest::RouteAppRm { index }
+        }
         Request::EnrollmentInvite { ttl_secs, discovery_url } => {
             let discovery_url = match discovery_url {
                 Some(u) if !u.trim().is_empty() => Some(validated_url(u)?),
@@ -379,10 +406,13 @@ pub(crate) fn policy_config(raw: &str) -> Result<PolicyConfig, Error> {
         dns_rules: Vec<nexus_net_core::dns_policy::DnsRule>,
         exit_policies: std::collections::BTreeMap<String, nexus_net_core::policy::PolicyConstraint>,
         app_routes: Option<Vec<nexus_wire::management::ManagedAppRule>>,
+        /// R150：应用 × 域名/地址段交叉规则，可省略。
+        #[serde(default)]
+        app_domain_routes: Vec<AppDomainRule>,
     }
-    let Config { routes, dns_rules, exit_policies, app_routes } =
+    let Config { routes, dns_rules, exit_policies, app_routes, app_domain_routes } =
         serde_json::from_str(raw).map_err(|e| Error::new("invalid_input", format!("策略 JSON 格式有误（{e}）")))?;
-    Ok(PolicyConfig { routes, dns_rules, exit_policies, app_routes })
+    Ok(PolicyConfig { routes, dns_rules, exit_policies, app_routes, app_domain_routes })
 }
 
 pub(crate) fn event_cursor(value: &str) -> Result<EventCursor, Error> {
@@ -577,6 +607,47 @@ async fn rule_preview<C: Ctl>(ctl: &C, draft: RuleDraft) -> Result<(Rule, Vec<Ru
     Ok((rule, rules, value))
 }
 
+fn app_rule_label(rule: &AppDomainRule) -> String {
+    format!("{} · {}", rule.selector, rule.matcher)
+}
+
+/// 应用内规则（R150）的预览：本机审计（与 nexus route audit 同一套，R151）后给出这条规则的问题。
+async fn app_rule_preview<C: Ctl>(ctl: &C, app: &str, draft: RuleDraft) -> Result<(AppDomainRule, Value), Error> {
+    let selector = AppSelector::parse(app).map_err(|message| Error::new("invalid_input", message))?;
+    let Rule { matcher, outbound } = draft.into_rule()?;
+    let rule = AppDomainRule { selector, matcher, outbound };
+    let CtlResponse::Routes(global) = call_local(ctl, CtlRequest::RouteList).await? else {
+        return Err(Error::new("unsupported_response", "本机常驻程序没有返回规则"));
+    };
+    let CtlResponse::RouteApps(list) = call_local(ctl, CtlRequest::RouteAppList).await? else {
+        return Err(Error::new("unsupported_response", "本机常驻程序没有返回应用规则"));
+    };
+    let mut labelled: Vec<(String, Rule)> = list
+        .iter()
+        .map(|info| (info.rule.selector.to_string(), Rule { matcher: info.rule.matcher.clone(), outbound: info.rule.outbound.clone() }))
+        .collect();
+    labelled.push((rule.selector.to_string(), Rule { matcher: rule.matcher.clone(), outbound: rule.outbound.clone() }));
+    let issues: Vec<_> = audit_app_rules(&global, &labelled)
+        .into_iter()
+        .filter(|issue| issue.rule_index == labelled.len())
+        .collect();
+    let mut hasher = DefaultHasher::new();
+    serde_json::to_vec(&(&global, &list.iter().map(|info| &info.rule).collect::<Vec<_>>(), &rule))
+        .map_err(|_| Error::new("internal", "无法生成规则预览"))?
+        .hash(&mut hasher);
+    let value = json!({
+        "preview": format!("{:016x}", hasher.finish()),
+        "index": labelled.len(),
+        "app": rule.selector.name(),
+        "match": rule.matcher.to_string(),
+        "outbound": rule.outbound.to_string(),
+        // 有问题也允许应用（例如部分被全局拒绝挡住是预期的），界面上把问题列出来。
+        "canApply": true,
+        "issues": issues,
+    });
+    Ok((rule, value))
+}
+
 async fn read<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<Value, Error> {
     let response = call_local(ctl, request).await?;
     let read_at = SystemTime::now()
@@ -664,6 +735,18 @@ async fn read<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<Value, Error> {
             Ok(json!({ "rules": rules }))
         }
         CtlResponse::RouteImported { total, audit } => Ok(json!({ "total": total, "audit": audit })),
+        CtlResponse::RouteApps(list) => {
+            let rules: Vec<_> = list.iter().enumerate().map(|(index, info)| json!({
+                "index": index + 1,
+                "app": info.rule.selector.name(),
+                "label": app_rule_label(&info.rule),
+                "match": info.rule.matcher.to_string(),
+                "outbound": info.rule.outbound.to_string(),
+                "captured": info.captured,
+            })).collect();
+            Ok(json!({ "rules": rules }))
+        }
+        CtlResponse::RouteAppAdded { index, warnings } => Ok(json!({ "index": index, "warnings": warnings })),
         CtlResponse::EnrollmentInvite(rep) => Ok(json!({
             "invite": rep.invite,
             "network_id": rep.network_id,
@@ -817,6 +900,23 @@ mod tests {
         assert!(validated_request_id("not-hex".into()).is_err());
         assert!(validated_url("http://127.0.0.1:8080".into()).is_ok());
         assert!(validated_url("ftp://bad.example.com".into()).is_err());
+    }
+
+    #[test]
+    fn policy_json_accepts_app_domain_routes_and_old_files() {
+        // covers: R150
+        let old = r#"{"routes":[],"dns_rules":[],"exit_policies":{},"app_routes":null}"#;
+        assert!(policy_config(old).unwrap().app_domain_routes.is_empty());
+        let new = r#"{"routes":[],"dns_rules":[],"exit_policies":{},"app_routes":null,
+            "app_domain_routes":[{"selector":{"android_package":"com.android.chrome"},"matcher":{"Domain":"example.com"},"outbound":{"Exit":"home"}}]}"#;
+        let config = policy_config(new).unwrap();
+        assert_eq!(config.app_domain_routes[0].selector, AppSelector::AndroidPackage("com.android.chrome".into()));
+        // 回读（nexus manage policy 的 JSON 输出）再提交得到同样的配置。
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(json.contains("\"app_domain_routes\""), "{json}");
+        assert_eq!(policy_config(&json).unwrap(), config);
+        assert!(policy_config(&new.replace("app_domain_routes", "app_domain_rules")).is_err());
+        assert!(serde_json::from_str::<Request>(r#"{"operation":"app_rule_remove","index":1,"expected":"a.service · example.com"}"#).is_ok());
     }
 
     #[test]
