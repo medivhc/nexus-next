@@ -3,7 +3,7 @@
 //! 遵循纯逻辑层约束：不接触文件系统、网络、系统时间或随机数源；端口与随机 secret 由运行时生成后传入。
 
 use serde::{Deserialize, Serialize};
-use std::net::IpAddr;
+use core::net::IpAddr;
 
 /// 单份订阅的最大允许字节数（8 MiB）。
 pub const MAX_SUBSCRIPTION_BYTES: usize = 8 * 1024 * 1024;

@@ -136,11 +136,10 @@ class Emulator:
                        for line in info.splitlines())
         return False
 
-    def wifi_only(self):
+    def wifi_default(self):
         self.shell(f"svc wifi enable; cmd wifi connect-network {shlex.quote(self.wifi)} open")
         wait_for("已连接虚拟 Wi-Fi", lambda: "Wifi is connected" in (status := self.shell("cmd wifi status"))
                  and self.wifi in status)
-        self.set_mobile_data("disable")
         wait_for("虚拟 Wi-Fi 成为默认网络", lambda: self.default_is("WIFI"))
 
     def set_mobile_data(self, mode):
@@ -308,7 +307,10 @@ class Emulator:
 
 
 def check_scenarios(device, records, socks, refusal, echo, product_v1):
-    device.wifi_only()
+    # Keep the alternate bearer enabled while Wi-Fi is the default. Cycling
+    # mobile data here tears it down before the switch on some API 34 emulators.
+    device.set_mobile_data("enable")
+    device.wifi_default()
     try:
         device.probe(PROXY, "wifi-preflight", echo, "direct-tcp", "direct-udp")
     except RuntimeError as error:
@@ -328,7 +330,7 @@ def check_scenarios(device, records, socks, refusal, echo, product_v1):
         device.check_flow_diagnostics(echo, {"tcp": "established", "udp": "reply_observed"})
 
     try:
-        for name, switch in (("cellular", device.cellular_only), ("wifi-return", device.wifi_only)):
+        for name, switch in (("cellular", device.cellular_only), ("wifi-return", device.wifi_default)):
             switch()
             if device.vpn_id() != vpn:
                 raise RuntimeError(f"切到 {name} 后 VPN 会话发生变化")
@@ -336,7 +338,7 @@ def check_scenarios(device, records, socks, refusal, echo, product_v1):
         print("通过  Wi-Fi 与蜂窝切换使用同一个 VPN 会话", flush=True)
     finally:
         if not device.default_is("WIFI"):
-            device.wifi_only()
+            device.wifi_default()
         check_refusal_and_stop(device, records, refusal, echo, product_v1)
 
 
