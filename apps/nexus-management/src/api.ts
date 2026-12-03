@@ -104,7 +104,7 @@ export interface RuleDraft {
 
 export interface RuleIssue {
   rule_index: number;
-  kind?: "duplicate" | "shadowed" | "invalid_upstream";
+  kind?: "duplicate" | "shadowed" | "invalid_upstream" | "overbroad";
   shadowed_by?: number | null;
   message: string;
 }
