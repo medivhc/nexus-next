@@ -1414,8 +1414,7 @@ mod tests {
     #[test]
     fn status_detects_dead_pid_and_never_falsely_reports_running() {
         let dir = tempfile::tempdir().unwrap();
-        let mut cfg = EngineConfig::default();
-        cfg.enabled = true;
+        let cfg = EngineConfig { enabled: true, ..Default::default() };
         save_config(dir.path(), &cfg).unwrap();
         // 写入一个肯定不存在的 PID，模拟 kill -9 / force-stop 后的残留 runtime.json。
         save_runtime_state(
