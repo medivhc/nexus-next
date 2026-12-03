@@ -6,6 +6,7 @@
 //!
 //! 这里有 unsafe：JNI 导出函数要求不改名（`no_mangle`），网卡来自一个原始文件描述符。
 
+mod dns_probe;
 mod management;
 mod managed_platform;
 pub mod vpn_state;
@@ -918,6 +919,44 @@ fn dns_explain_json(data_dir: &std::path::Path, domain: &str) -> String {
     }
 }
 
+/// DNS 解析探测（R155）：经控制套接字让核心按网卡上同样的方式回答一遍，再合成结论。只读：不改规则与配置。
+pub fn dns_probe_json(data_dir: &std::path::Path, name: &str, facts: &str) -> String {
+    let facts: dns_probe::Facts = match serde_json::from_str(facts) {
+        Ok(facts) => facts,
+        Err(e) => return serde_json::json!({ "ok": false, "error": format!("外壳事实不合法：{e}") }).to_string(),
+    };
+    let request = nexus_wire::CtlRequest::DnsProbe { name: name.to_string(), full_capture: facts.full_capture };
+    let value = match ctl_request_timeout(data_dir, request, std::time::Duration::from_secs(12)) {
+        Ok(nexus_wire::CtlResponse::DnsProbed(report)) => {
+            let mut value = dns_probe::explain(Ok(&report), &facts);
+            value["name"] = serde_json::Value::String(report.name.clone());
+            value
+        }
+        Ok(nexus_wire::CtlResponse::Error(e)) if e.code == nexus_wire::ErrorCode::InvalidInput => {
+            serde_json::json!({ "ok": false, "error": e.message })
+        }
+        Ok(nexus_wire::CtlResponse::Error(e)) => dns_probe::explain(Err(dns_probe::Failure::Unreachable(e.message)), &facts),
+        Ok(_) => dns_probe::explain(Err(dns_probe::Failure::Unreachable("核心版本不支持 DNS 探测".into())), &facts),
+        Err(e) => dns_probe::explain(Err(dns_probe::Failure::Unreachable(e)), &facts),
+    };
+    value.to_string()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeDnsProbe(
+    mut env: JNIEnv,
+    _class: JClass,
+    data_dir: JString,
+    name: JString,
+    facts: JString,
+) -> jstring {
+    let dir = string(&mut env, &data_dir);
+    let name = string(&mut env, &name);
+    let facts = string(&mut env, &facts);
+    let json = dns_probe_json(std::path::Path::new(&dir), &name, &facts);
+    env.new_string(json).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
+}
+
 fn flow_recent_json(data_dir: &std::path::Path, limit: u32) -> String {
     match ctl_request_sync(data_dir, nexus_wire::CtlRequest::FlowRecent { limit }) {
         Ok(nexus_wire::CtlResponse::Flows(events)) => serde_json::json!({ "ok": true, "events": events }).to_string(),
@@ -994,6 +1033,22 @@ pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeProxyEngineSummary
 mod tests {
     // covers: R79, R142, R143, R147
     use super::*;
+
+    // FP-R155-03：核心没起来时的 DNS 探测
+    #[test]
+    fn dns_probe_without_a_core() {
+        // covers: R155
+        let dir = std::env::temp_dir().join(format!("nexus-dns-probe-{}", std::process::id()));
+        let v: serde_json::Value = serde_json::from_str(&dns_probe_json(&dir, "web.home.internal", r#"{"vpn_running":false}"#)).unwrap();
+        assert_eq!(v["verdict"], "vpn_off");
+        let v: serde_json::Value =
+            serde_json::from_str(&dns_probe_json(&dir, "web.home.internal", r#"{"vpn_running":true,"private_dns_mode":"hostname"}"#)).unwrap();
+        assert_eq!(v["verdict"], "core_unreachable");
+        assert!(v["private_dns"]["warning"].is_string());
+        let v: serde_json::Value = serde_json::from_str(&dns_probe_json(&dir, "x", "not json")).unwrap();
+        assert_eq!(v["ok"], false);
+        assert!(!dir.exists(), "探测不写数据目录");
+    }
 
     // FP-R147-02：核心没起来时的只读状态查询
     #[test]

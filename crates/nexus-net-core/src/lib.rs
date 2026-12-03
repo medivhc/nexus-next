@@ -714,6 +714,74 @@ pub mod dns {
     pub fn error(q: &Query, rcode: u8) -> Vec<u8> {
         header(q, rcode, 0)
     }
+
+    /// 造一个要求递归的普通查询（R155 诊断用）。名字不合法（空、空标签、标签超过 63 字节、总长超过 253）时返回 `None`。
+    pub fn query(id: u16, name: &str, qtype: u16) -> Option<Vec<u8>> {
+        let name = name.trim().trim_end_matches('.');
+        if name.is_empty() || name.len() > 253 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(18 + name.len());
+        out.extend_from_slice(&id.to_be_bytes());
+        out.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
+        for label in name.split('.') {
+            if label.is_empty() || label.len() > 63 {
+                return None;
+            }
+            out.push(label.len() as u8);
+            out.extend(label.bytes().map(|b| b.to_ascii_lowercase()));
+        }
+        out.push(0);
+        out.extend_from_slice(&qtype.to_be_bytes());
+        out.extend_from_slice(&[0, 1]);
+        Some(out)
+    }
+
+    /// 读出一个回应的回应码和其中的 A/AAAA 地址（R155 诊断用）。不是回应、截断或格式不对时返回 `None`。
+    pub fn parse_answer(buf: &[u8]) -> Option<(u8, Vec<IpAddr>)> {
+        if buf.len() < 12 || buf[2] & 0x80 == 0 {
+            return None;
+        }
+        let rcode = buf[3] & 0x0f;
+        let questions = u16::from_be_bytes([buf[4], buf[5]]);
+        let answers = u16::from_be_bytes([buf[6], buf[7]]);
+        let skip_name = |mut pos: usize| -> Option<usize> {
+            loop {
+                let len = *buf.get(pos)?;
+                if len & 0xc0 == 0xc0 {
+                    buf.get(pos + 1)?;
+                    return Some(pos + 2);
+                }
+                pos += 1;
+                if len == 0 {
+                    return Some(pos);
+                }
+                pos += len as usize;
+            }
+        };
+        let mut pos = 12;
+        for _ in 0..questions {
+            pos = skip_name(pos)? + 4;
+        }
+        let mut addrs = Vec::new();
+        for _ in 0..answers {
+            pos = skip_name(pos)?;
+            let head = buf.get(pos..pos + 10)?;
+            let rtype = u16::from_be_bytes([head[0], head[1]]);
+            let len = u16::from_be_bytes([head[8], head[9]]) as usize;
+            let data = buf.get(pos + 10..pos + 10 + len)?;
+            match (rtype, len) {
+                (A, 4) => addrs.push(IpAddr::from(<[u8; 4]>::try_from(data).ok()?)),
+                (AAAA, 16) => addrs.push(IpAddr::from(<[u8; 16]>::try_from(data).ok()?)),
+                _ => {}
+            }
+            pos += 10 + len;
+        }
+        if pos > buf.len() {
+            return None;
+        }
+        Some((rcode, addrs))
+    }
 }
 
 /// 完整节点给名字分配的本机临时地址：同一个名字总是同一个地址，地址可以反查名字；

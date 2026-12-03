@@ -114,3 +114,30 @@ proptest! {
         }
     }
 }
+
+/// R155：诊断用的查询与回应解析——探测把自己造的查询交给名字服务，再读出回应码和地址。
+// covers: R155
+#[test]
+fn probe_queries_round_trip_through_the_answer_builder() {
+    let raw = dns::query(0x4242, "Web.Home.internal.", dns::AAAA).unwrap();
+    let q = dns::parse_query(&raw).unwrap();
+    assert_eq!((q.id, q.name.as_str(), q.qtype), (0x4242, "web.home.internal", dns::AAAA));
+    // 不合法的名字不造查询。
+    assert_eq!(dns::query(1, "", dns::A), None);
+    assert_eq!(dns::query(1, "a..b", dns::A), None);
+    assert_eq!(dns::query(1, &format!("{}.b", "x".repeat(64)), dns::A), None);
+
+    let q = dns::parse_query(&dns::query(7, "web.home.internal", dns::A).unwrap()).unwrap();
+    let ips = [IpAddr::V4(Ipv4Addr::new(198, 18, 0, 3)), IpAddr::V4(Ipv4Addr::new(198, 18, 0, 4))];
+    assert_eq!(dns::parse_answer(&dns::answer(&q, &ips, 60)), Some((0, ips.to_vec())));
+    assert_eq!(dns::parse_answer(&dns::answer(&q, &[], 60)), Some((0, vec![])));
+    assert_eq!(dns::parse_answer(&dns::error(&q, dns::NXDOMAIN)), Some((dns::NXDOMAIN, vec![])));
+    let q6 = dns::parse_query(&dns::query(8, "v6.test", dns::AAAA).unwrap()).unwrap();
+    let v6 = [IpAddr::V6(Ipv6Addr::LOCALHOST)];
+    assert_eq!(dns::parse_answer(&dns::answer(&q6, &v6, 60)), Some((0, v6.to_vec())));
+    // 不是回应、截断：读不出。
+    assert_eq!(dns::parse_answer(&dns::query(9, "a.b", dns::A).unwrap()), None);
+    let full = dns::answer(&q, &ips, 60);
+    assert_eq!(dns::parse_answer(&full[..full.len() - 2]), None);
+    assert_eq!(dns::parse_answer(&[]), None);
+}

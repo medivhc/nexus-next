@@ -46,6 +46,12 @@ final class NexusCore {
     /** N3：解释域名在 DNS 改写与过滤管线中的命中结果（JSON）。 */
     static native String nativeDnsExplain(String dataDir, String domain);
 
+    /**
+     * R155：DNS 解析探测。factsJson 是外壳事实（vpn_running、full_capture、private_dns_mode、private_dns_specifier）；
+     * 返回 {ok, verdict, level, title, details[], next_steps[], private_dns{mode,text,warning}} 或 {ok:false, error}。只读。
+     */
+    static native String nativeDnsProbe(String dataDir, String name, String factsJson);
+
     /** N3：查询本地脱敏流事件环形缓冲摘要（JSON）。 */
     static native String nativeFlowRecent(String dataDir, int limit);
 
