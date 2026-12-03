@@ -34,10 +34,11 @@ const STATUS_KEYS: [&str; 14] = [
     "capabilities", "host", "name", "node_id", "online", "path", "profile_observed_at_ms", "role", "roster_version", "rtt_ms", "schema",
     "started_at_ms", "uptime_ms", "version",
 ];
-// 查看本机时还有本机网段与监听端口自检（R149）。
-const LOCAL_STATUS_KEYS: [&str; 15] = [
+// 查看本机时还有本机网段与监听端口自检（R149）和守护方式（R146）。
+const LOCAL_STATUS_KEYS: [&str; 19] = [
     "capabilities", "host", "local_network", "name", "node_id", "online", "path", "profile_observed_at_ms", "role", "roster_version",
-    "rtt_ms", "schema", "started_at_ms", "uptime_ms", "version",
+    "rtt_ms", "schema", "started_at_ms", "supervisor", "supervisor_definition", "supervisor_linger", "supervisor_next_steps",
+    "uptime_ms", "version",
 ];
 
 scenario! {
