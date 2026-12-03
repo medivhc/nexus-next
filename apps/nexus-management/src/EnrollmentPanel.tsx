@@ -158,6 +158,10 @@ export function EnrollmentPanel({ refresh }: { refresh: number }) {
   function handleInvite(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const parsedTtl = inviteTtl.trim() ? Number(inviteTtl.trim()) : null;
+    if (parsedTtl !== null && (!Number.isFinite(parsedTtl) || parsedTtl < 60 || parsedTtl > 604800)) {
+      setFailure("邀请有效期必须在 60 到 604800 秒之间。");
+      return;
+    }
     void runAction(async () => {
       const result = await query("enrollment_invite", {
         ttl_secs: parsedTtl && Number.isFinite(parsedTtl) ? parsedTtl : null,
@@ -172,6 +176,14 @@ export function EnrollmentPanel({ refresh }: { refresh: number }) {
 
   function handleSubmitRequest(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (!reqInvite.trim()) {
+      setFailure("请填写邀请码后再提交入网申请。");
+      return;
+    }
+    if (reqDiscoveryMode === "custom" && !reqCustomDiscovery.trim()) {
+      setFailure("选择自定义发现服务时，必须填写发现服务地址。");
+      return;
+    }
     void runAction(async () => {
       const result = await query("enrollment_request", {
         invite: reqInvite.trim(),
@@ -489,7 +501,7 @@ export function EnrollmentPanel({ refresh }: { refresh: number }) {
         <p className="muted">
           邀请仅关联当前私有网络，不会公开枚举网络。官方生产发现服务尚未部署，请填写自建或托管兼容地址。
         </p>
-        <form onSubmit={handleInvite}>
+        <form onSubmit={handleInvite} noValidate>
           <fieldset disabled={busy}>
             <legend>邀请参数</legend>
             <label className="field">
@@ -545,7 +557,7 @@ export function EnrollmentPanel({ refresh }: { refresh: number }) {
         <p className="muted">
           使用本机持久化私钥提交私钥持有证明（PoP）申请，可沿用邀请默认发现地址或改用自定义发现地址。
         </p>
-        <form onSubmit={handleSubmitRequest}>
+        <form onSubmit={handleSubmitRequest} noValidate>
           <fieldset disabled={busy}>
             <legend>申请信息</legend>
             <label className="field">
