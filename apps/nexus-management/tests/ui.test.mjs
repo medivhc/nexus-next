@@ -39,8 +39,10 @@ test("browses a device, reads only its observed flow, and probes on explicit req
       devices: {
         readAt: 1733000000000,
         devices: [
-          { id: "phone-id", name: "phone", online: true, isSelf: true, kind: null, rttMs: null, observedAt: null },
-          { id: "home-id", name: "home", online: true, isSelf: false, kind: "relay", rttMs: 25, observedAt: null },
+          { id: "phone-id", name: "phone", online: true, isSelf: true, kind: null, rttMs: null, observedAt: null,
+            role: "admin", host: { source: "unknown", id: null, reason: "Android" }, sameHostAs: [], capabilities: [] },
+          { id: "home-id", name: "home", online: true, isSelf: false, kind: "relay", rttMs: 25, observedAt: null,
+            role: "member", host: { source: "manual", id: "rack1", reason: null }, sameHostAs: ["nas"], capabilities: ["exit", "storage"] },
           { id: "laptop-id", name: "laptop", online: false, isSelf: false, kind: null, rttMs: null, observedAt: null },
         ],
       },
@@ -100,6 +102,11 @@ test("browses a device, reads only its observed flow, and probes on explicit req
     const health = page.getByRole("region", { name: "服务诊断" });
     await health.waitFor();
     assert.match(await health.innerText(), /节点往返时间\s+25 毫秒/);
+    // R148：信任角色与能力标签分开显示，带同机提示。
+    assert.match(await page.locator("main").innerText(), /信任角色\s+成员/);
+    assert.match(await page.locator("main").innerText(), /能力标签\s+\[exit\] \[storage\]/);
+    assert.match(await page.locator("main").innerText(), /同机归属\s+手工标签 rack1，同机：nas/);
+    assert.match(await page.getByRole("region", { name: "设备列表" }).innerText(), /同机：nas/);
     assert.match(await page.locator("main").innerText(), /路径往返时间估计\s+39 毫秒/);
     assert.match(await health.innerText(), /HTTP 首字节耗时\s+未测/);
     assert.equal(await page.evaluate(() => testRequests.filter((entry) => entry.request.probe).length), 0);

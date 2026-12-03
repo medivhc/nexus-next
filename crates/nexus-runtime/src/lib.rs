@@ -44,6 +44,7 @@ mod management_publications;
 pub mod node_management;
 mod flow_diagnostics;
 mod host_labels;
+pub use host_labels::RouteSource;
 mod managed_policy;
 pub use managed_policy::{
     managed_android_capture, managed_android_capture_plan, reset_managed_android_capture,
@@ -4236,10 +4237,11 @@ impl<T: Transport, S: System> Node<T, S> {
         // 探测总是以本机设备的身份进行；agent 能看到什么，由调用方按授权过滤。
         let reply = tokio::time::timeout(REQUEST_TIMEOUT, self.request(device, Request::NodeInfo, None)).await;
         let rtt_ms = self.system.now().millis_since(started);
-        // 节点自述的补充（R148）：在线时再问一次（不计入往返时间）；旧版本回应「不认识」，当作没有上报。
+        // 节点自述的补充（R148）：在线时在已建好的连接上再问一次（不计入往返时间），只等一个按往返时间算的短超时：
+        // 旧版本立即回应「不认识」，慢的对方最多拖 PROFILE_TIMEOUT_MAX，都当作没有上报。
         let profile = match &reply {
             Ok(Ok((Response::NodeInfo(info), _))) if info.node_id == device.node_id => {
-                match tokio::time::timeout(REQUEST_TIMEOUT, self.request(device, Request::NodeProfile, None)).await {
+                match tokio::time::timeout(profile_timeout(rtt_ms), self.request(device, Request::NodeProfile, None)).await {
                     Ok(Ok((Response::NodeProfile(p), _))) if p.node_id == device.node_id => Some(p),
                     _ => None,
                 }
@@ -4306,6 +4308,14 @@ impl<T: Transport, S: System> Node<T, S> {
         .await;
         reports
     }
+}
+
+/// 问节点自述补充（R148）最多等多久：四倍往返时间加 300 毫秒，限在 0.5–1.5 秒。
+/// `ls` 对各设备并发探测，所以整条命令最多比以前多 1.5 秒（对方慢或卡住时），通常只多一个往返。
+const PROFILE_TIMEOUT_MIN: Duration = Duration::from_millis(500);
+const PROFILE_TIMEOUT_MAX: Duration = Duration::from_millis(1500);
+fn profile_timeout(rtt_ms: u64) -> Duration {
+    Duration::from_millis(rtt_ms.saturating_mul(4).saturating_add(300)).clamp(PROFILE_TIMEOUT_MIN, PROFILE_TIMEOUT_MAX)
 }
 
 /// agent 的授权是否让它能看到这台设备（或设备之下的东西）。
@@ -4558,6 +4568,15 @@ mod tests {
         }
     }
 
+    // covers: R148
+    #[test]
+    fn profile_request_waits_only_briefly() {
+        assert_eq!(profile_timeout(0), PROFILE_TIMEOUT_MIN);
+        assert_eq!(profile_timeout(100), Duration::from_millis(700));
+        assert_eq!(profile_timeout(10_000), PROFILE_TIMEOUT_MAX);
+        assert!(PROFILE_TIMEOUT_MAX < REQUEST_TIMEOUT);
+    }
+
     // covers: R148, R149
     #[test]
     fn node_profile_and_local_network_self_check() {
@@ -4596,6 +4615,20 @@ mod tests {
         assert_eq!((tun.net.as_str(), tun.dns.as_str()), ("198.18.0.0/16", "198.18.0.2"));
         assert!(report.notes.iter().any(|n| n.contains("198.18.0.0/16") && n.contains("不是 Clash")), "{:?}", report.notes);
         assert!(report.listeners.iter().any(|l| l.kind == "unified_entry" && l.addr == "127.0.0.1:1080"));
+        assert!(report.conflicts.is_empty());
+        // 系统里另有 Clash 的 TUN 路由 198.18.0.0/15：报告重叠；Nexus 自己网卡上的路由不算。
+        node.set_route_source(Box::new(|| {
+            vec![
+                ("Meta".to_string(), "198.18.0.0".parse().unwrap(), 15),
+                ("nexus0".to_string(), "198.18.0.0".parse().unwrap(), 16),
+                ("eth0".to_string(), "10.0.0.0".parse().unwrap(), 8),
+                ("eth0".to_string(), "0.0.0.0".parse().unwrap(), 0),
+            ]
+        }));
+        let report = node.local_network();
+        assert_eq!(report.conflicts.len(), 1, "{:?}", report.conflicts);
+        assert_eq!((report.conflicts[0].iface.as_str(), report.conflicts[0].net.as_str()), ("Meta", "198.18.0.0/15"));
+        assert!(report.notes.iter().any(|n| n.contains("Meta 198.18.0.0/15") && n.contains("--tun-net")), "{:?}", report.notes);
     }
 
     #[test]

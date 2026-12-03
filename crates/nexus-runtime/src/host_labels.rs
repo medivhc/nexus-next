@@ -4,8 +4,9 @@
 
 use crate::{err, internal, load, save, Node, System, Transport};
 use nexus_core_proto::host::{self, HostAffinity};
-use nexus_wire::{CtlResponse, ErrorCode, ListenerInfo, LocalNetworkReport, NodeProfile, TunReport, WireError};
+use nexus_wire::{CtlResponse, ErrorCode, ListenerInfo, LocalNetworkReport, NetConflict, NodeProfile, TunReport, WireError};
 use std::io;
+use std::net::Ipv4Addr;
 
 const KEY_HOST_GROUP: &str = "host-group-v1";
 
@@ -21,7 +22,12 @@ pub(crate) struct HostLabels {
     member_relay: Option<String>,
     /// 常驻程序实际监听的入口。
     listeners: Vec<ListenerInfo>,
+    /// 读系统 IPv4 路由表（接口名、目的网段、前缀）；只有真实常驻程序提供。
+    routes: Option<RouteSource>,
 }
+
+/// 读系统 IPv4 路由表的函数。
+pub type RouteSource = Box<dyn Fn() -> Vec<(String, Ipv4Addr, u8)>>;
 
 impl HostLabels {
     pub(crate) fn load<S: System>(system: &S) -> io::Result<Self> {
@@ -31,6 +37,7 @@ impl HostLabels {
             anchor: None,
             member_relay: None,
             listeners: Vec::new(),
+            routes: None,
         })
     }
 }
@@ -52,6 +59,11 @@ impl<T: Transport, S: System> Node<T, S> {
     /// 本机提供成员中继（`daemon --serve-relay`）。
     pub fn mark_member_relay(&self, addr: &str) {
         self.host_labels.borrow_mut().member_relay = Some(addr.to_string());
+    }
+
+    /// 常驻程序提供读系统路由表的办法（R149：检查与 Nexus 网段重叠的路由）。
+    pub fn set_route_source(&self, routes: RouteSource) {
+        self.host_labels.borrow_mut().routes = Some(routes);
     }
 
     /// 常驻程序报告一个实际在监听的入口（R149）。
@@ -132,41 +144,99 @@ impl<T: Transport, S: System> Node<T, S> {
 
     /// 本机网段与监听端口自检（R149）。
     pub(crate) fn local_network(&self) -> LocalNetworkReport {
-        let tun = self.tun_info().map(|t| TunReport {
-            name: t.name,
+        let info = self.tun_info();
+        let tun = info.as_ref().map(|t| TunReport {
+            name: t.name.clone(),
             net: format!("{}/{}", t.net.0, t.net.1),
             dns: t.dns.to_string(),
         });
         let mut listeners = self.host_labels.borrow().listeners.clone();
-        let labels = self.host_labels.borrow();
-        if let Some(addr) = &labels.member_relay {
-            listeners.push(ListenerInfo { kind: "member_relay".into(), addr: addr.clone(), protocols: vec!["https".into()] });
+        {
+            let labels = self.host_labels.borrow();
+            if let Some(addr) = &labels.member_relay {
+                listeners.push(ListenerInfo { kind: "member_relay".into(), addr: addr.clone(), protocols: vec!["http".into(), "relay".into()] });
+            }
+            if let Some(url) = &labels.anchor {
+                let scheme = url.split("://").next().unwrap_or("https").to_string();
+                listeners.push(ListenerInfo { kind: "anchor".into(), addr: url.clone(), protocols: vec![scheme, "relay".into(), "page".into()] });
+            }
         }
-        if let Some(url) = &labels.anchor {
-            listeners.push(ListenerInfo { kind: "anchor".into(), addr: url.clone(), protocols: vec!["https".into()] });
-        }
-        let mut notes = Vec::new();
-        match &tun {
-            Some(t) => {
-                notes.push(format!(
-                    "{} 是 Nexus 自己的完整节点（TUN）网段，{} 是 Nexus 的名字服务：本机上看到这个网段里的地址是 Nexus 分配的，不是 Clash 的 fake-ip。",
-                    t.net, t.dns
-                ));
-                if t.net.starts_with("198.18.") {
-                    notes.push(
-                        "198.18.0.0/16 也是 Clash/Mihomo fake-ip 的常见默认网段：同时运行它们的 TUN 时会冲突，用 daemon --tun-net 给 Nexus 换一个网段。"
-                            .into(),
-                    );
+        // 与 Nexus 网段重叠的其他接口和路由：启用时比本机网段，未启用时比默认网段 198.18.0.0/16。
+        let (net, own_iface) = match &info {
+            Some(t) => (t.net, Some(t.name.as_str())),
+            None => ((Ipv4Addr::new(198, 18, 0, 0), 16), None),
+        };
+        let mut conflicts = Vec::new();
+        let overrides = self.metered.borrow().clone();
+        for iface in self.transport.interfaces(&overrides) {
+            if Some(iface.name.as_str()) == own_iface {
+                continue;
+            }
+            for addr in &iface.addrs {
+                if let Ok(ip) = addr.parse::<Ipv4Addr>() {
+                    if overlaps((ip, 32), net) {
+                        conflicts.push(NetConflict { source: "interface".into(), iface: iface.name.clone(), net: format!("{ip}") });
+                    }
                 }
             }
-            None => notes.push(
-                "本机没有启用完整节点（TUN）：Nexus 在本机没有分配 198.18.x.x 地址；若看到 198.18.x.x，来自别的程序（例如 Clash 的 fake-ip）。启用时默认网段 198.18.0.0/16，名字服务 198.18.0.2。"
-                    .into(),
-            ),
+        }
+        let routes = self.host_labels.borrow().routes.as_ref().map(|f| f()).unwrap_or_default();
+        for (iface, dest, prefix) in routes {
+            if Some(iface.as_str()) == own_iface || prefix == 0 {
+                continue;
+            }
+            if overlaps((dest, prefix), net) {
+                conflicts.push(NetConflict { source: "route".into(), iface, net: format!("{dest}/{prefix}") });
+            }
+        }
+        let mut notes = vec![format!(
+            "198.18.x.x 是 Nexus 完整节点（TUN）的默认网段（{DEFAULT_TUN_NET}，名字服务 {DEFAULT_TUN_DNS}），由 Nexus 分配时不是 Clash fake-ip；Clash/Mihomo 的 fake-ip 默认也在 198.18.0.0/15，两者同时开 TUN 会冲突。"
+        )];
+        match &tun {
+            Some(t) => notes.push(format!(
+                "本机已启用完整节点：网卡 {}，网段 {}，名字服务 {}。本机上这个网段里的地址都是 Nexus 分配的。",
+                t.name, t.net, t.dns
+            )),
+            None => notes.push("本机没有启用完整节点（TUN）：此刻本机上出现的 198.18.x.x 不是 Nexus 分配的。".into()),
+        }
+        if !conflicts.is_empty() {
+            let who: Vec<String> = conflicts.iter().map(|c| format!("{} {}", c.iface, c.net)).collect();
+            notes.push(format!(
+                "系统里有别的接口或路由占用了 {}/{}：{}（常见于 Clash/Mihomo 的 TUN）。{}",
+                net.0,
+                net.1,
+                who.join("、"),
+                if tun.is_some() { "与 Nexus 的网段重叠，用 daemon --tun-net 换一个网段" } else { "以后启用完整节点时用 daemon --tun-net 换一个网段" }
+            ));
         }
         if !listeners.iter().any(|l| l.kind == "unified_entry") {
             notes.push("没有开统一入口（daemon --proxy 127.0.0.1:<端口>，SOCKS5 与 HTTP 代理同一端口）。".into());
         }
-        LocalNetworkReport { tun, listeners, notes }
+        LocalNetworkReport { tun, listeners, notes, conflicts }
+    }
+}
+
+const DEFAULT_TUN_NET: &str = "198.18.0.0/16";
+const DEFAULT_TUN_DNS: &str = "198.18.0.2";
+
+/// 两个 IPv4 网段是否重叠（一个包含另一个）。
+fn overlaps(a: (Ipv4Addr, u8), b: (Ipv4Addr, u8)) -> bool {
+    let p = a.1.min(b.1).min(32);
+    let mask = if p == 0 { 0 } else { u32::MAX << (32 - p as u32) };
+    u32::from(a.0) & mask == u32::from(b.0) & mask
+}
+
+#[cfg(test)]
+mod tests {
+    use super::overlaps;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn ipv4_overlap() {
+        let n = |a: [u8; 4], p| (Ipv4Addr::from(a), p);
+        assert!(overlaps(n([198, 18, 0, 0], 15), n([198, 18, 0, 0], 16)));
+        assert!(overlaps(n([198, 19, 255, 1], 32), n([198, 18, 0, 0], 15)));
+        assert!(!overlaps(n([198, 19, 0, 1], 32), n([198, 18, 0, 0], 16)));
+        assert!(!overlaps(n([10, 0, 0, 0], 8), n([198, 18, 0, 0], 16)));
     }
 }

@@ -224,6 +224,18 @@ pub struct LocalNetworkReport {
     pub tun: Option<TunReport>,
     pub listeners: Vec<ListenerInfo>,
     pub notes: Vec<String>,
+    /// 与 Nexus 网段（启用时是本机网段，未启用时是默认 198.18.0.0/16）重叠的其他接口地址或路由。
+    pub conflicts: Vec<NetConflict>,
+}
+
+/// 与 Nexus 网段重叠的一个接口地址或路由（R149）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetConflict {
+    /// `interface` 或 `route`。
+    pub source: String,
+    pub iface: String,
+    /// 地址或网段。
+    pub net: String,
 }
 
 /// 一条记住的裁决（M12.4，R117）。

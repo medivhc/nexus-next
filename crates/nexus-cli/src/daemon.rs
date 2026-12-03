@@ -84,6 +84,28 @@ pub struct HostOptions {
     pub anchor_url: Option<String>,
 }
 
+/// 系统的 IPv4 路由（接口名、目的网段、前缀长度）。Linux 读 /proc/net/route，其他平台暂不提供。
+fn system_routes() -> Vec<(String, std::net::Ipv4Addr, u8)> {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(text) = std::fs::read_to_string("/proc/net/route") else { return Vec::new() };
+        text.lines()
+            .skip(1)
+            .filter_map(|line| {
+                let f: Vec<&str> = line.split_whitespace().collect();
+                let dest = u32::from_str_radix(f.get(1)?, 16).ok()?;
+                let mask = u32::from_str_radix(f.get(7)?, 16).ok()?;
+                // 内核把网络字节序的地址当作本机整数打印：按本机字节序还原成字节就是地址。
+                Some((f[0].to_string(), std::net::Ipv4Addr::from(dest.to_ne_bytes()), mask.count_ones() as u8))
+            })
+            .collect()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
+}
+
 /// 本机的 machine-id（R148）：只在 Linux 上读，原始值只在内存里，发给别的设备的是以网络根公钥加盐的摘要。
 fn machine_id() -> Result<String, String> {
     #[cfg(target_os = "linux")]
@@ -186,6 +208,8 @@ async fn run_inner(
     if let Some(addr) = &member_relay_addr {
         node.mark_member_relay(addr);
     }
+    // 本机网段自检（R149）：读系统路由表，找出与 Nexus 网段重叠的路由（例如 Clash 的 TUN）。
+    node.set_route_source(Box::new(system_routes));
     if mesh.gateway {
         node.enable_gateway();
     }
@@ -252,11 +276,12 @@ async fn run_inner(
     // 本人入口：只有数据目录的主人能连。
     let socket = data_dir.join("ctl.sock");
     let mut listener = ctl_endpoint::bind(&socket, CtlKind::Owner).await?;
-    node.add_listener("control", &socket.display().to_string(), &["nexus-ctl"]);
+    let abs = |p: &std::path::Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()).display().to_string();
+    node.add_listener("control", &abs(&socket), &["nexus-ctl"]);
 
     // agent 入口：本机任何账号都能连上，但只接受 agent 凭据。
     let mut agent_listener = ctl_endpoint::bind(agent_socket, CtlKind::Agent).await?;
-    node.add_listener("agent", &agent_socket.display().to_string(), &["nexus-ctl"]);
+    node.add_listener("agent", &abs(agent_socket), &["nexus-ctl"]);
 
     if let Some(listener) = proxy {
         let entry = node.proxy_entry();

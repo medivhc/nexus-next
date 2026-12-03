@@ -82,7 +82,7 @@ scenario! {
         // 文本输出：同机提示与能力徽章。
         let text = w.cli("laptop", &["ls"]).await;
         assert_eq!(text.code, 0, "{}", text.stderr);
-        assert!(text.stdout.contains("同机：home"), "{}", text.stdout);
+        assert!(text.stdout.contains("同机：home（标签 rack1）"), "{}", text.stdout);
         assert!(text.stdout.contains("同机：laptop"), "{}", text.stdout);
         assert!(text.stdout.contains("[exit]"), "{}", text.stdout);
         assert!(text.stdout.contains("[gateway]"), "{}", text.stdout);
@@ -140,8 +140,9 @@ scenario! {
         assert_eq!(local["tun"]["enabled"], false, "{v}");
         let notes = strings(&local["notes"]);
         assert!(!notes.is_empty(), "{v}");
-        // FP-R149-02：说明 198.18 的来历。
-        assert!(notes.iter().any(|n| n.contains("198.18")), "{v}");
+        // FP-R149-02：未启用 TUN 时也给出网段说明：198.18.x.x 是 Nexus 的 TUN 网段，不是 Clash fake-ip。
+        assert!(notes.iter().any(|n| n.contains("198.18.0.0/16") && n.contains("不是 Clash fake-ip")), "{v}");
+        assert!(local["conflicts"].is_array(), "{v}");
         let listeners = local["listeners"].as_array().expect("listeners 应当是数组");
         for l in listeners {
             assert!(l["kind"].is_string() && l["addr"].is_string() && l["protocols"].is_array(), "{l}");

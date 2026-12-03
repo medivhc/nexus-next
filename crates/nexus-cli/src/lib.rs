@@ -4546,6 +4546,12 @@ fn report_fields(r: &StatusReport) -> serde_json::Map<String, Value> {
     m
 }
 
+/// 按显示宽度（中日韩字符占两列）在右边补空格。
+fn pad_width(s: &str, width: usize) -> String {
+    let w: usize = s.chars().map(|c| if (c as u32) < 0x1100 { 1 } else { 2 }).sum();
+    format!("{s}{}", " ".repeat(width.saturating_sub(w)))
+}
+
 /// 没有节点自述补充的原因。
 fn unknown_profile_reason(r: &StatusReport) -> &'static str {
     if r.online {
@@ -4601,7 +4607,9 @@ fn local_network_json(l: &nexus_wire::LocalNetworkReport) -> Value {
     };
     let listeners: Vec<Value> =
         l.listeners.iter().map(|x| json!({ "kind": x.kind, "addr": x.addr, "protocols": x.protocols })).collect();
-    json!({ "tun": tun, "listeners": listeners, "notes": l.notes })
+    let conflicts: Vec<Value> =
+        l.conflicts.iter().map(|c| json!({ "source": c.source, "iface": c.iface, "net": c.net })).collect();
+    json!({ "tun": tun, "listeners": listeners, "conflicts": conflicts, "notes": l.notes })
 }
 
 fn listener_label(kind: &str) -> &str {
@@ -4627,6 +4635,10 @@ fn local_network_text(l: &nexus_wire::LocalNetworkReport) -> String {
     for x in &l.listeners {
         let protos = if x.protocols.is_empty() { String::new() } else { format!("（{}）", x.protocols.join(" / ")) };
         out.push_str(&format!("  监听：{} {}{protos}\n", listener_label(&x.kind), x.addr));
+    }
+    for c in &l.conflicts {
+        let what = if c.source == "route" { "路由" } else { "接口地址" };
+        out.push_str(&format!("  重叠：{what} {} {}\n", c.iface, c.net));
     }
     for n in &l.notes {
         out.push_str(&format!("  说明：{n}\n"));
@@ -4697,6 +4709,11 @@ fn status_text(r: &StatusReport) -> String {
         }
         out.push('\n');
     }
+    // R148：运行时能力与同机归属（与上面的信任角色分开）。
+    if let Some(p) = &r.profile {
+        let caps = if p.capabilities.is_empty() { "无".to_string() } else { badges(&p.capabilities) };
+        out.push_str(&format!("  能力标签：{caps}；同机归属：{}\n", host_text(&p.host)));
+    }
     out
 }
 
@@ -4733,9 +4750,14 @@ fn list_text(entries: &[ListEntry]) -> String {
         }
         let same = same_host_as(e, entries);
         if !same.is_empty() {
-            extra.push_str(&format!("  同机：{}", same.join("、")));
+            let by = match r.profile.as_ref().map(|p| &p.host) {
+                Some(HostAffinity::Manual(id)) => format!("（标签 {id}）"),
+                Some(HostAffinity::Machine(_)) => "（machine-id）".to_string(),
+                _ => String::new(),
+            };
+            extra.push_str(&format!("  同机：{}{by}", same.join("、")));
         }
-        out.push_str(&format!("{:<16} {}  {:<8} {state}{version}{extra}\n", r.name, r.node_id.short(), role));
+        out.push_str(&format!("{:<16} {}  {} {state}{version}{extra}\n", r.name, r.node_id.short(), pad_width(role, 10)));
     }
     out
 }
