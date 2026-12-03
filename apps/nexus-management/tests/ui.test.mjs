@@ -431,3 +431,150 @@ test("manages enrollment invite, request, five-state queue, approve/reject/revok
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+// covers: R100, R101, R121
+test("toggles light/dark theme with persistence and completes D3 safe rule deletion, conflict highlighting, and LKG rollback", async () => {
+  const server = createServer(async (request, response) => {
+    const path = new URL(request.url, "http://127.0.0.1").pathname;
+    const file = path === "/" ? "index.html" : path.slice(1);
+    if (!/^(index\.html|assets\/[0-9a-zA-Z_-]+\.(js|css))$/.test(file)) {
+      response.writeHead(404).end();
+      return;
+    }
+    try {
+      const body = await readFile(new URL(file, origin));
+      response.writeHead(200, { "Content-Type": contentTypes[file.slice(file.lastIndexOf("."))] }).end(body);
+    } catch {
+      response.writeHead(404).end();
+    }
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  let browser;
+  try {
+    browser = await chromium.launch({
+      executablePath: process.env.CHROMIUM || "/usr/bin/chromium",
+      headless: true,
+      args: ["--no-sandbox"],
+    });
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    await page.addInitScript(() => {
+      window.testRequests = [];
+      let rules = [
+        { index: 1, match: "shadow.example", outbound: "直连" },
+        { index: 2, match: "exact:sub.shadow.example", outbound: "拒绝" },
+      ];
+      let lkg = null;
+      let staleOnce = true;
+      const computeIssues = (list) => {
+        if (list.length === 2 && list[0].match === "shadow.example" && list[1].match === "exact:sub.shadow.example") {
+          return [{
+            rule_index: 2,
+            kind: "shadowed",
+            shadowed_by: 1,
+            message: "第 2 条规则（exact:sub.shadow.example）被第 1 条（shadow.example）完全遮蔽，永不可达",
+          }];
+        }
+        return [];
+      };
+      window.addEventListener("DOMContentLoaded", () => {
+        const channel = new MessageChannel();
+        channel.port1.onmessage = ({ data: raw }) => {
+          const envelope = JSON.parse(raw);
+          const { request, id } = envelope;
+          window.testRequests.push(envelope);
+          let reply = { id, ok: true, data: {} };
+          if (request.operation === "devices") {
+            reply.data = { readAt: 1733000000000, devices: [] };
+          } else if (request.operation === "routes") {
+            reply.data = { rules };
+          } else if (request.operation === "route_default") {
+            reply.data = { outbound: "直连", raw: "Direct" };
+          } else if (request.operation === "route_audit") {
+            reply.data = { source: "predicted", audit: { issues: computeIssues(rules) } };
+          } else if (request.operation === "rule_remove_preview") {
+            const target = rules.find((r) => r.index === request.index);
+            const remaining = rules.filter((r) => r.index !== request.index).map((r, i) => ({ ...r, index: i + 1 }));
+            const before = computeIssues(rules).length;
+            const remainingIssues = computeIssues(remaining);
+            reply.data = {
+              preview: staleOnce ? "stale-token" : "fresh-token",
+              index: target.index,
+              match: target.match,
+              outbound: target.outbound,
+              remainingCount: remaining.length,
+              remainingIssues,
+              resolvedIssueCount: Math.max(0, before - remainingIssues.length),
+            };
+          } else if (request.operation === "rule_remove") {
+            if (request.preview === "stale-token") {
+              staleOnce = false;
+              reply = { id, ok: false, error: { code: "preview_stale", message: "删除预览已失效，请重新预览" } };
+            } else {
+              lkg = rules.map((r) => ({ ...r }));
+              rules = rules.filter((r) => r.index !== request.index).map((r, i) => ({ ...r, index: i + 1 }));
+              reply.data = { total: rules.length, audit: { issues: computeIssues(rules) } };
+            }
+          } else if (request.operation === "rule_rollback") {
+            if (lkg) rules = lkg;
+            reply.data = { ok: true };
+          }
+          channel.port1.postMessage(JSON.stringify(reply));
+        };
+        window.postMessage("nexus-management-port", location.origin, [channel.port2]);
+      });
+    });
+
+    await page.goto(`http://127.0.0.1:${server.address().port}`);
+
+    // Theme switching & persistence across reload
+    const themeGroup = page.getByRole("group", { name: "界面主题" });
+    await themeGroup.getByRole("button", { name: "暗夜" }).click();
+    assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), "dark");
+    await page.reload();
+    assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), "dark");
+    await page.getByRole("group", { name: "界面主题" }).getByRole("button", { name: "浅色" }).click();
+    assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), "light");
+
+    // Navigate to Rules & verify 4-layer stack
+    await page.getByRole("button", { name: "规则诊断" }).click();
+    await page.getByRole("region", { name: "系统内置硬约束" }).waitFor();
+    await page.getByRole("region", { name: "按应用分流说明" }).waitFor();
+    await page.getByRole("region", { name: "全局兜底出站" }).getByText("当前：直连").waitFor();
+
+    const editor = page.getByRole("region", { name: "本机规则管理" });
+    await editor.getByText("shadow.example → 直连", { exact: true }).waitFor();
+    await editor.getByText("exact:sub.shadow.example → 拒绝", { exact: true }).waitFor();
+
+    // Run conflict audit and verify inline shadowed highlight
+    await editor.getByRole("button", { name: "检查冲突" }).click();
+    await editor.getByText("被 #1 遮蔽", { exact: true }).waitFor();
+    await editor.getByText("1 项冲突", { exact: true }).waitFor();
+
+    // Trigger read-only delete preview on rule #1 (no rule_remove request yet)
+    await editor.getByRole("button", { name: "删除第 1 条规则" }).click();
+    const confirmBox = editor.getByRole("group", { name: "确认删除本机规则" });
+    await confirmBox.getByText("预计消除 1 项规则冲突", { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => testRequests.filter((e) => e.request.operation === "rule_remove").length), 0);
+
+    // First confirm hits stale preview rejection -> alert shown, rule remains intact
+    await confirmBox.getByRole("button", { name: "确认删除" }).click();
+    await editor.getByRole("alert").filter({ hasText: "删除预览已失效，请重新预览" }).waitFor();
+    await editor.getByText("shadow.example → 直连", { exact: true }).waitFor();
+
+    // Re-preview and confirm delete -> rule #1 removed, conflict cleared
+    await editor.getByRole("button", { name: "删除第 1 条规则" }).click();
+    await editor.getByRole("group", { name: "确认删除本机规则" }).getByRole("button", { name: "确认删除" }).click();
+    await editor.getByRole("status").filter({ hasText: "已删除规则。可以恢复删除前的规则。" }).waitFor();
+    assert.equal(await editor.getByText("shadow.example → 直连", { exact: true }).count(), 0);
+    await editor.getByText("0 冲突", { exact: true }).waitFor();
+
+    // Roll back via LKG restores deleted rule #1
+    await editor.getByRole("button", { name: "恢复上一版" }).click();
+    await editor.getByRole("button", { name: "确认恢复" }).click();
+    await editor.getByText("shadow.example → 直连", { exact: true }).waitFor();
+  } finally {
+    if (browser) await browser.close();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
