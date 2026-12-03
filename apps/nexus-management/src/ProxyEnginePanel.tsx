@@ -95,8 +95,8 @@ export function ProxyEnginePanel({ refresh }: { refresh: number }) {
       await query("proxy_engine_toggle", { enabled });
       setNotice(
         enabled
-          ? "已启用本地代理引擎；正在拉起精简内核并切换默认公网出站（故障严格 fail-closed）。"
-          : "已停用本地代理引擎，默认公网出站将恢复直连。",
+          ? "已提交启用本地代理引擎请求（故障严格 fail-closed）。"
+          : "已提交停用本地代理引擎请求（VPN 通道保持接管）。",
       );
       window.setTimeout(() => void reload(), 1200);
       await reload();
@@ -151,7 +151,10 @@ export function ProxyEnginePanel({ refresh }: { refresh: number }) {
   return (
     <div className="detail-layout">
       {error && <p className="error" role="alert">{error}</p>}
-      {notice && <p className="notice">{notice}</p>}
+      {status && status.enabled && !status.running && status.state !== "error" && (
+        <p className="notice" role="status">正在拉起精简内核并切换默认公网出站（故障严格 fail-closed）…</p>
+      )}
+      {notice && !(status?.running && notice.includes("启用本地代理引擎")) && <p className="notice">{notice}</p>}
 
       <section className="panel">
         <h2>引擎状态（R142 · clash-rs 托管）</h2>
@@ -166,8 +169,9 @@ export function ProxyEnginePanel({ refresh }: { refresh: number }) {
               <dt>当前默认公网出站</dt><dd>{defaultOutbound || "未知"}</dd>
               <dt>回环 SOCKS5</dt><dd>{status.socks_addr ?? "未分配"}</dd>
               <dt>内核二进制</dt><dd>{status.binary_found ? (status.binary_path ?? "已找到") : "未找到 clash-rs / libclashrs.so"}</dd>
-              <dt>订阅缓存</dt><dd>{status.has_subscription ? (status.subscription_name || "已缓存") : "未导入"}</dd>
-              <dt>订阅来源（脱敏）</dt><dd>{status.subscription_url_redacted ?? "仅本地粘贴"}</dd>
+              <dt>订阅名</dt><dd>{status.has_subscription ? (status.subscription_name || "未命名订阅") : "未导入"}</dd>
+              <dt>订阅缓存状态</dt><dd>{status.has_subscription ? "已缓存" : "未导入"}</dd>
+              <dt>订阅来源（已隐藏凭据）</dt><dd>{status.subscription_url_redacted ?? "仅本地粘贴"}</dd>
               <dt>更新时间</dt><dd>{observationTime(status.updated_at_ms)}</dd>
               <dt>自动重启次数</dt><dd>{status.restart_count}</dd>
               {status.stripped_keys.length > 0 && (
@@ -199,7 +203,7 @@ export function ProxyEnginePanel({ refresh }: { refresh: number }) {
                   disabled={busy}
                   onClick={() => void handleToggle(false)}
                 >
-                  停用并恢复直连
+                  停用代理引擎（VPN 保持接管）
                 </button>
               )}
               {status.has_subscription_url && (
@@ -269,6 +273,9 @@ export function ProxyEnginePanel({ refresh }: { refresh: number }) {
                   整组测速
                 </button>
               </div>
+              {!group.selectable && (
+                <p className="muted">此策略组（{group.kind}）由算法自动接管，不支持手动切换节点。</p>
+              )}
               <ul className="choices service-choices">
                 {group.members.map((member) => {
                   const selected = group.now === member.name;
