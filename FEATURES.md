@@ -3,13 +3,13 @@
 本文档只描述系统对外可观察的行为，不描述实现方式。每条需求有一个稳定的编号，
 测试用 `covers` 标注它验证了哪些编号，`tools/check.py` 检查两者是否对得上。
 
-范围：阶段 0–5（节点与设备、终端、agent、网页节点、统一网络、文件、多路径），以及之后的易用性改进（M6）、日常可用（M7）、网页节点补齐（M8：网页里浏览工作区、打开网页服务、硬件能力）、分享与凭据（M9：临时分享、Vault）、根密钥轮换与完整 MCP（M10）、远程桌面（M11.1）、Android 应用内加入（M11.2）、macOS / Windows 版本（M11.3）、多路径补齐（M11.4）和零散的已知限制（M11.5），跨设备随需审批（M12，R95–R99；M12.1 命令行、M12.2 网页、M12.3 Android 已实现；M12.4 审批补齐与 Vault 注入进程，R116–R118），网页服务里的 WebSocket 和流式回应（M13.1，R114、R115），网络运行时的日常替代与省电（N1、N2，R100–R104），DNS 改写、连接记录、HTTP 调试与选路（N3、N5、N6，R105–R110），经 SOCKS5 转发 UDP 和 Android 按应用选择出口（R111、R112），Product V1 的服务健康、单流归因与跨平台管理（R119–R121），设备审批入网与官方兼容/自建发现服务（R122–R123），跨平台节点管理与策略下发（R124–R125），连通性韧性：中继网格、Peer Transit、LAN Gateway 与连通性诊断（R126–R135），以及本地代理引擎与 Android 后台保活引导（R142–R143），共 137 条需求。R113 没有使用；R136–R141 为在途 PR #78 预留编号。状态注明对应的里程碑。
+范围：阶段 0–5（节点与设备、终端、agent、网页节点、统一网络、文件、多路径），以及之后的易用性改进（M6）、日常可用（M7）、网页节点补齐（M8：网页里浏览工作区、打开网页服务、硬件能力）、分享与凭据（M9：临时分享、Vault）、根密钥轮换与完整 MCP（M10）、远程桌面（M11.1）、Android 应用内加入（M11.2）、macOS / Windows 版本（M11.3）、多路径补齐（M11.4）和零散的已知限制（M11.5），跨设备随需审批（M12，R95–R99；M12.1 命令行、M12.2 网页、M12.3 Android 已实现；M12.4 审批补齐与 Vault 注入进程，R116–R118），网页服务里的 WebSocket 和流式回应（M13.1，R114、R115），网络运行时的日常替代与省电（N1、N2，R100–R104），DNS 改写、连接记录、HTTP 调试与选路（N3、N5、N6，R105–R110），经 SOCKS5 转发 UDP 和 Android 按应用选择出口（R111、R112），Product V1 的服务健康、单流归因与跨平台管理（R119–R121），设备审批入网与官方兼容/自建发现服务（R122–R123），跨平台节点管理与策略下发（R124–R125），连通性韧性：中继网格、Peer Transit、LAN Gateway 与连通性诊断（R126–R135），以及本地代理引擎与 Android 后台保活引导（R142–R143），管理端七大分区导航与总览（R163），共 138 条需求。R113 没有使用；R136–R141 为在途 PR #78 预留编号。状态注明对应的里程碑。
 用法见 `docs/manual.md`，各里程碑的功能点见 `docs/feature-points/`。
 
 ## 需求追踪入口（2026-12-02）
 
 - **[完整需求矩阵](docs/requirements-matrix.md)**：逐 R 编号关联 Issue、PR 和验收限制；本文件每条 `- 状态：` 是唯一权威实现状态，矩阵不得独立变更其定义。
-- 本交付实现 **137 条需求**。Product V1 的 R119–R121 在 [PR #65](https://github.com/medivhc/nexus-next/pull/65) 合入 `main`，各环境结果见 [验收记录](docs/feature-points/Product-v1-acceptance.md)；R122–R123 设计见 [PR #66](https://github.com/medivhc/nexus-next/pull/66)，实现与验收已在 [PR #67](https://github.com/medivhc/nexus-next/pull/67) 合入 `main@c150f07`（官方生产托管发现服务尚未部署，验收基于官方兼容模拟实例与自建发现实例）；R124–R125 在 [PR #71](https://github.com/medivhc/nexus-next/pull/71) 合入；R126–R135（连通性韧性）见 [PR #72 设计](docs/design-relay-mesh.md) 与 [功能点与验收](docs/feature-points/relay-mesh.md)；R142–R143 本地代理引擎（精简 `clash-rs`）与 Android 后台保活引导见 [需求与验收](docs/feature-points/local-proxy-engine.md)（实体手机 8h Doze/OEM 后台保活仍为 `BLOCKED(real-device)`）。
+- 本交付实现 **138 条需求**。Product V1 的 R119–R121 在 [PR #65](https://github.com/medivhc/nexus-next/pull/65) 合入 `main`，各环境结果见 [验收记录](docs/feature-points/Product-v1-acceptance.md)；R122–R123 设计见 [PR #66](https://github.com/medivhc/nexus-next/pull/66)，实现与验收已在 [PR #67](https://github.com/medivhc/nexus-next/pull/67) 合入 `main@c150f07`（官方生产托管发现服务尚未部署，验收基于官方兼容模拟实例与自建发现实例）；R124–R125 在 [PR #71](https://github.com/medivhc/nexus-next/pull/71) 合入；R126–R135（连通性韧性）见 [PR #72 设计](docs/design-relay-mesh.md) 与 [功能点与验收](docs/feature-points/relay-mesh.md)；R142–R143 本地代理引擎（精简 `clash-rs`）与 Android 后台保活引导见 [需求与验收](docs/feature-points/local-proxy-engine.md)（实体手机 8h Doze/OEM 后台保活仍为 `BLOCKED(real-device)`）。
 - **已有自动化基线**：[#46](https://github.com/medivhc/nexus-next/pull/46) 的 Android AOSP 模拟器双 App/切网回归已于 2026-11-29 合入；[#47](https://github.com/medivhc/nexus-next/issues/47) 跟踪出口与自适应选路安全测试；后续优先复用 sim、Linux netns、redroid、AOSP、CI runner 及可选 VPS。
 - **下一阶段开发与验收**：Product V1 的服务级测量、连接归因与统一 UI 见 [开发方案](docs/feature-points/Product-v1-diagnostics.md) / [#62](https://github.com/medivhc/nexus-next/issues/62)；设备审批入网与发现服务见 [规格与验收](docs/feature-points/device-enrollment-discovery.md) / [PR #67](https://github.com/medivhc/nexus-next/pull/67)；本期仅将可复现的模拟器、redroid、netns、容器、CI runner 和可选 VPS 测试作为完成门槛，不安排实体设备测试。
 - 新需求先注册 R 编号与验收行为，再关联开发 Issue、PR 和执行证据；不要仅凭 Issue 关闭或 PR 合并推断全量验收通过。
@@ -131,6 +131,15 @@
 ### R143 Android 后台保活与电池优化引导
 - 状态：已实现（`PASS(android-container)` 电池优化检测/白名单状态刷新/崩溃退避重启/停用干净释放；实体手机 8h Doze 与 OEM ROM 后台保活仍为 `BLOCKED(real-device)`，见 [需求与验收](docs/feature-points/local-proxy-engine.md)）
 - Android 应用检测本包是否已豁免系统电池优化，未豁免时在界面提示后台被杀风险并提供一键跳转系统电池优化豁免设置；前景通知栏与界面如实展示 VPN 与本地代理引擎状态，异常中断时按退避策略尝试恢复，主动停用 VPN 时干净释放网卡与全部托管子进程。
+
+## 管理端统一信息架构（R163）
+
+### R163 桌面管理端七大分区导航与总览页
+- 状态：已实现（`PASS(chromium)`；Android WebView 真机 `NOT_RUN`。UI 重构第 2 步，蓝图见 [UI/UX 需求](docs/design/ui-ux-requirements.md) §2.1 与 [DESIGN.md](docs/design/DESIGN.md) §5.1，规格见 [功能点与验收](docs/feature-points/management-ui-shell.md)）
+- 本机管理界面（Tauri 桌面与 Android 内嵌管理页共用）按七大分区组织导航：`总览与拓扑`、`设备与服务`、`路由与分流`、`连接与诊断`、`跨节点管理`、`安全与凭据`、`网络设置`；既有页面全部收编进对应分区且功能不变，当前所在分区与页面在导航与页头同时标明。
+- 打开管理界面默认进入 `总览与拓扑`：汇总本机节点、设备在线数、连通性（配置修订号、主中继、Peer Transit 状态）与待审批入网数，每张卡片独立读取、标注读取时间，单项读取失败只影响该卡片；待办卡片可一键跳到对应页面。
+- 未接入或未测量的数据（如守护方式、恢复就绪、同机分组）显示 `未接入` / `未测` 中性虚线标签，不显示 0 或伪造状态。
+- 验收：headless Chromium 端到端以受控假数据验证分区与页面映射、默认总览、跨页跳转、单卡失败隔离与诚实空态；窄屏（390px）与暗夜主题下导航可用。
 
 ## 节点与设备
 

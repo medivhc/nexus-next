@@ -1,0 +1,172 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { test } from "node:test";
+import { chromium } from "playwright-core";
+
+const origin = new URL("../dist/", import.meta.url);
+const contentTypes = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css" };
+
+async function withPage(viewport, failDoctor, run) {
+  const server = createServer(async (request, response) => {
+    const path = new URL(request.url, "http://127.0.0.1").pathname;
+    const file = path === "/" ? "index.html" : path.slice(1);
+    if (!/^(index\.html|assets\/[0-9a-zA-Z_-]+\.(js|css))$/.test(file)) {
+      response.writeHead(404).end();
+      return;
+    }
+    try {
+      const body = await readFile(new URL(file, origin));
+      response.writeHead(200, { "Content-Type": contentTypes[file.slice(file.lastIndexOf("."))] }).end(body);
+    } catch {
+      response.writeHead(404).end();
+    }
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  let browser;
+  try {
+    browser = await chromium.launch({
+      executablePath: process.env.CHROMIUM || "/usr/bin/chromium",
+      headless: true,
+      args: ["--no-sandbox"],
+    });
+    const page = await browser.newPage({ viewport });
+    const consoleErrors = [];
+    page.on("console", (message) => { if (message.type() === "error") consoleErrors.push(message.text()); });
+    page.on("pageerror", (error) => consoleErrors.push(String(error)));
+    await page.addInitScript((failDoctor) => {
+      const now = 1733000000000;
+      const data = {
+        devices: {
+          readAt: now,
+          devices: [
+            { id: "self-id", name: "home-linux", online: true, isSelf: true, kind: "linux", rttMs: null, observedAt: now },
+            { id: "vps-id", name: "sg-vps", online: true, isSelf: false, kind: "linux", rttMs: 41, observedAt: now },
+            { id: "phone-id", name: "pixel-9", online: false, isSelf: false, kind: "android", rttMs: null, observedAt: null },
+          ],
+        },
+        connectivity_doctor: {
+          node: "home-linux", at: now, interfaces: ["eth0"], config_revision: 7, readAt: now,
+          relays: [{
+            id: "sg-primary", url: "https://relay-sg.example.net", region: "sg", scope: "Wan", insecure: false, priority: 10,
+            source: "config", served_by: null, dialable: true, excluded: null, home: true, connected: true, last_error: null, last_probe: null,
+          }],
+          rendezvous: [],
+          transit: {
+            local_enabled: true, admin_authorized: false, requests_allowed: true, active: [], denied: 0, last_denial: null,
+            limits: { max_connections: 4, max_bandwidth: 0, max_bytes: 0, max_duration_ms: 0 },
+          },
+          peers: [], events: [],
+        },
+        enrollment_list: {
+          discovery_url: null, sync_error: null, audit: [], readAt: now,
+          records: [
+            { request_id: "req-1", network_id: "n", device_id: "d1", fingerprint: "f1", device_name: "work-win", platform: "windows",
+              provider_url: "x", challenge_sas: "AB12CD34", created_at_ms: now, expires_at_ms: now + 600000, status: "pending",
+              decided_at_ms: null, decided_by: null, reason: null, grant_id: null },
+            { request_id: "req-2", network_id: "n", device_id: "d2", fingerprint: "f2", device_name: "old", platform: "linux",
+              provider_url: "x", challenge_sas: "EF56GH78", created_at_ms: now, expires_at_ms: now, status: "approved",
+              decided_at_ms: now, decided_by: "self", reason: null, grant_id: "g" },
+          ],
+        },
+      };
+      window.addEventListener("DOMContentLoaded", () => {
+        const channel = new MessageChannel();
+        channel.port1.onmessage = ({ data: raw }) => {
+          const { request, id } = JSON.parse(raw);
+          let reply = data[request.operation]
+            ? { id, ok: true, data: data[request.operation] }
+            : { id, ok: false, error: { code: "unsupported", message: `测试后端未提供 ${request.operation}` } };
+          if (request.operation === "connectivity_doctor" && failDoctor) {
+            reply = { id, ok: false, error: { code: "unreachable", message: "本机连通性服务未响应" } };
+          }
+          channel.port1.postMessage(JSON.stringify(reply));
+        };
+        window.postMessage("nexus-management-port", location.origin, [channel.port2]);
+      });
+    }, failDoctor);
+    await page.goto(`http://127.0.0.1:${server.address().port}/`);
+    await run(page, consoleErrors);
+  } finally {
+    if (browser) await browser.close();
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+
+const sections = [
+  ["总览与拓扑", ["总览与拓扑"]],
+  ["设备与服务", ["设备与服务"]],
+  ["路由与分流", ["规则诊断", "代理订阅"]],
+  ["连接与诊断", ["实际连接"]],
+  ["跨节点管理", ["跨节点管理"]],
+  ["安全与凭据", ["入网审批"]],
+  ["网络设置", ["连通韧性"]],
+];
+
+// covers: R163, R121
+test("groups pages into seven sections and opens on an honest overview", async () => {
+  await withPage({ width: 1280, height: 900 }, false, async (page) => {
+    const nav = page.getByRole("navigation", { name: "管理导航" });
+    const groups = nav.getByRole("group");
+    assert.deepEqual(await groups.evaluateAll((items) => items.map((item) => item.getAttribute("aria-label"))), sections.map(([name]) => name));
+    for (const [section, pages] of sections) {
+      const group = nav.getByRole("group", { name: section });
+      assert.deepEqual(await group.getByRole("button").allInnerTexts(), pages);
+    }
+
+    // Default overview, current page marked in nav and heading.
+    assert.equal(await nav.getByRole("button", { name: "总览与拓扑" }).getAttribute("aria-current"), "page");
+    await page.getByRole("heading", { level: 1, name: "总览与拓扑" }).waitFor();
+
+    const self = page.getByRole("region", { name: "本机节点" });
+    await self.getByText("home-linux", { exact: true }).waitFor();
+    const devices = page.getByRole("region", { name: "设备概览" });
+    await devices.getByText("在线 2 / 共 3", { exact: true }).waitFor();
+    const connectivity = page.getByRole("region", { name: "连通性概览" });
+    await connectivity.getByText("rev #7", { exact: true }).waitFor();
+    await connectivity.getByText("sg-primary", { exact: true }).waitFor();
+    await connectivity.getByText("本机已开·待授权", { exact: true }).waitFor();
+    const todo = page.getByRole("region", { name: "待办" });
+    await todo.getByText("1 个入网申请待审批", { exact: true }).waitFor();
+    for (const card of [self, devices, connectivity, todo]) assert.match(await card.innerText(), /读取时间/);
+
+    // Not-yet-wired sources are labelled honestly.
+    const pending = page.getByRole("region", { name: "尚未接入" });
+    assert.equal(await pending.getByText("未接入", { exact: true }).count(), 3);
+
+    // Cross-page jumps keep nav and heading in sync.
+    await todo.getByRole("button", { name: "去审批" }).click();
+    await page.getByRole("heading", { level: 1, name: "入网审批" }).waitFor();
+    assert.match(await page.locator(".page-heading").innerText(), /安全与凭据/);
+    assert.equal(await nav.getByRole("button", { name: "入网审批" }).getAttribute("aria-current"), "page");
+
+    await nav.getByRole("button", { name: "总览与拓扑" }).click();
+    await page.getByRole("region", { name: "连通性概览" }).getByRole("button", { name: "打开中继与转接设置" }).click();
+    await page.getByRole("heading", { level: 1, name: "连通韧性" }).waitFor();
+    assert.match(await page.locator(".page-heading").innerText(), /网络设置/);
+  });
+});
+
+// covers: R163
+test("isolates a failed overview card and keeps every section reachable on a narrow dark screen", async () => {
+  await withPage({ width: 390, height: 844 }, true, async (page, consoleErrors) => {
+    const connectivity = page.getByRole("region", { name: "连通性概览" });
+    await connectivity.getByRole("alert").filter({ hasText: "本机连通性服务未响应" }).waitFor();
+    await page.getByRole("region", { name: "设备概览" }).getByText("在线 2 / 共 3", { exact: true }).waitFor();
+    await page.getByRole("region", { name: "待办" }).getByText("1 个入网申请待审批", { exact: true }).waitFor();
+    assert.equal(await page.getByRole("region", { name: "总览" }).getByText(/^0$/).count(), 0);
+
+    await page.getByRole("button", { name: "暗夜" }).click();
+    const nav = page.getByRole("navigation", { name: "管理导航" });
+    for (const [section, pages] of sections) {
+      for (const name of pages) {
+        await nav.getByRole("button", { name, exact: true }).click();
+        await page.getByRole("heading", { level: 1, name }).waitFor();
+        assert.match(await page.locator(".page-heading").innerText(), new RegExp(section));
+        const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+        assert.ok(overflow <= 0, `${name} 页横向溢出 ${overflow}px`);
+      }
+    }
+    assert.deepEqual(consoleErrors.filter((text) => !/本机连通性服务未响应|测试后端未提供|status of 404/.test(text)), []);
+  });
+});
