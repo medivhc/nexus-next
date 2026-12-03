@@ -190,3 +190,84 @@ fn redact_subscription_url_hides_tokens_and_credentials() {
     );
     assert_eq!(redact_subscription_url("not-a-url"), "<invalid-url>");
 }
+
+#[test]
+fn sanitize_counts_proxies_and_detects_empty_list() {
+    let empty_inline = "mode: rule\nproxies: []\nrules:\n  - MATCH,DIRECT\n";
+    let r = sanitize_clash_subscription(empty_inline, &opts()).expect("syntax valid");
+    assert!(r.has_proxies);
+    assert_eq!(r.proxy_count, 0);
+
+    let two_nodes = "\
+proxies:
+  - name: n1
+    type: socks5
+    server: 1.2.3.4
+    port: 1080
+    alpn:
+      - h3
+      - h2
+  - { name: n2, type: trojan, server: 5.6.7.8, port: 443 }
+";
+    let r2 = sanitize_clash_subscription(two_nodes, &opts()).expect("valid");
+    assert_eq!(r2.proxy_count, 2);
+}
+
+#[test]
+fn sanitize_injects_hysteria2_skip_cert_verify_default() {
+    let raw = "\
+proxies:
+  - name: hy2-block
+    type: hysteria2
+    server: hy2.example.com
+    port: 443
+    password: secret
+  - name: hy2-explicit
+    type: hysteria2
+    server: hy2b.example.com
+    port: 443
+    skip-cert-verify: true
+  - { name: hy2-inline, type: hysteria2, server: hy2c.example.com, port: 443 }
+  - name: trojan-node
+    type: trojan
+    server: tr.example.com
+    port: 443
+";
+    let r = sanitize_clash_subscription(raw, &opts()).expect("valid");
+    assert_eq!(r.proxy_count, 4);
+    assert!(r.sanitized_yaml.contains("    skip-cert-verify: false\n"));
+    assert!(r.sanitized_yaml.contains("    skip-cert-verify: true\n"));
+    assert!(r.sanitized_yaml.contains("name: hy2-inline, type: hysteria2, server: hy2c.example.com, port: 443, skip-cert-verify: false }"));
+    // trojan 节点不应被注入 skip-cert-verify
+    let trojan_section = r.sanitized_yaml.split("name: trojan-node").nth(1).unwrap();
+    assert!(!trojan_section.contains("skip-cert-verify"));
+}
+
+#[test]
+fn sanitize_rejects_proxy_providers() {
+    let raw = "\
+proxies: []
+proxy-providers:
+  airport:
+    type: http
+    url: https://example.com/sub.yaml
+";
+    let err = sanitize_clash_subscription(raw, &opts()).unwrap_err();
+    assert!(err.contains("proxy-providers"));
+}
+
+#[test]
+fn redact_subscription_url_hides_private_and_loopback_hosts() {
+    assert_eq!(
+        redact_subscription_url("http://192.168.1.10:8899/sub.yaml?token=abc"),
+        "http://<private-host>/sub.yaml?<redacted>"
+    );
+    assert_eq!(
+        redact_subscription_url("http://127.0.0.1:8080/clash.yaml"),
+        "http://<private-host>/clash.yaml"
+    );
+    assert_eq!(
+        redact_subscription_url("http://localhost:8080/clash.yaml"),
+        "http://<private-host>/clash.yaml"
+    );
+}
