@@ -2,7 +2,11 @@
 
 use crate::{call, exit_for, path_str, Ctl, UnixCtl};
 use nexus_core_proto::host::HostAffinity;
+use nexus_core_proto::connectivity::{RelayScope, TransitLimits};
 use nexus_net_core::route::{audit_rules, Matcher, Outbound, Rule};
+use nexus_wire::connectivity::{
+    ConnectivityCtl, ConnectivityCtlResponse, RelayAddSpec, RendezvousAddSpec, TransitServersSpec,
+};
 use nexus_wire::management::{
     EventCursor, EventLevel, ManagedRequest, ManagedResponse, ManagedState, ManagementScope, PolicyConfig,
     PolicyPreview, StateView, MAX_POLICY_BYTES,
@@ -42,6 +46,8 @@ pub enum Request {
     Routes {},
     RulePreview { rule: RuleDraft },
     RuleApply { rule: RuleDraft, preview: String },
+    RuleRemovePreview { index: u32 },
+    RuleRemove { index: u32, preview: String },
     RuleRollback {},
     EnrollmentInvite { ttl_secs: Option<u64>, discovery_url: Option<String> },
     EnrollmentRequest {
@@ -105,6 +111,46 @@ pub enum Request {
         url: Option<String>,
         timeout_ms: Option<u32>,
     },
+    ConnectivityDoctor { node: Option<String> },
+    ConnectivityGatewayStatus {},
+    ConnectivityGatewaySet { on: bool },
+    ConnectivityRelayProbe { target: String },
+    ConnectivityRelayAdd {
+        url: String,
+        id: Option<String>,
+        region: Option<String>,
+        lan_prefix: Option<String>,
+        #[serde(default)]
+        insecure: bool,
+        priority: Option<u8>,
+        served_by: Option<String>,
+    },
+    ConnectivityRelayRm { id: String },
+    ConnectivityRendezvousProbe { target: String },
+    ConnectivityRendezvousAdd {
+        url: String,
+        id: Option<String>,
+        region: Option<String>,
+        #[serde(default)]
+        insecure: bool,
+        priority: Option<u8>,
+    },
+    ConnectivityRendezvousRm { id: String },
+    ConnectivityTransitEnable {
+        max_connections: u32,
+        max_bandwidth: Option<String>,
+        max_bytes: Option<String>,
+        max_duration: Option<String>,
+    },
+    ConnectivityTransitDisable {},
+    ConnectivityTransitPolicy {
+        requests_allowed: Option<bool>,
+        servers_mode: Option<String>,
+        servers_list: Option<Vec<String>>,
+        deny: Option<Vec<String>>,
+        undeny: Option<Vec<String>>,
+    },
+    ConnectivityReachability {},
 }
 
 #[derive(Debug, Deserialize)]
@@ -239,6 +285,14 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
             }
             CtlRequest::RouteAppendIfUnchanged { rule, expected }
         }
+        Request::RuleRemovePreview { index } => return rule_remove_preview(ctl, index).await.map(|(_, value)| value),
+        Request::RuleRemove { index, preview } => {
+            let (expected, current) = rule_remove_preview(ctl, index).await?;
+            if current["preview"] != preview {
+                return Err(Error::new("preview_stale", "删除预览已失效，请重新预览"));
+            }
+            CtlRequest::RouteRemoveIfUnchanged { index, expected }
+        }
         Request::RuleRollback {} => CtlRequest::RouteRollback,
         Request::EnrollmentInvite { ttl_secs, discovery_url } => {
             let discovery_url = match discovery_url {
@@ -350,6 +404,127 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
             };
             CtlRequest::DiscoveryMigrate { url, pinned_ca_sha256 }
         }
+        Request::ConnectivityDoctor { node } => {
+            let node = match node {
+                Some(n) if !n.trim().is_empty() => Some(identifier(n.trim().to_string())?),
+                _ => None,
+            };
+            CtlRequest::Connectivity(ConnectivityCtl::Doctor { node })
+        }
+        Request::ConnectivityGatewayStatus {} => CtlRequest::Connectivity(ConnectivityCtl::GatewayTicket),
+        Request::ConnectivityGatewaySet { on } => CtlRequest::Connectivity(ConnectivityCtl::GatewaySet { on }),
+        Request::ConnectivityRelayProbe { target } => {
+            let target = validated_text(target, 512, "请输入中继标识或地址")?;
+            CtlRequest::Connectivity(ConnectivityCtl::RelayProbe { target })
+        }
+        Request::ConnectivityRelayAdd { url, id, region, lan_prefix, insecure, priority, served_by } => {
+            let url = validated_url(url)?;
+            let id = optional_identifier(id)?;
+            let region = optional_text(region, 64, "地域标签不合法")?;
+            let lan_prefix = optional_text(lan_prefix, 64, "局域网段格式不合法")?;
+            let served_by = optional_identifier(served_by)?;
+            let scope = if lan_prefix.is_some() { RelayScope::Lan } else { RelayScope::Wan };
+            CtlRequest::Connectivity(ConnectivityCtl::RelayAdd(RelayAddSpec {
+                url,
+                id,
+                region,
+                scope,
+                lan_prefix,
+                insecure,
+                priority: priority.unwrap_or(100),
+                served_by,
+            }))
+        }
+        Request::ConnectivityRelayRm { id } => {
+            let id = validated_text(id, 128, "中继标识不合法")?;
+            CtlRequest::Connectivity(ConnectivityCtl::RelayRm { id })
+        }
+        Request::ConnectivityRendezvousProbe { target } => {
+            let target = validated_text(target, 512, "请输入碰头服务标识或地址")?;
+            CtlRequest::Connectivity(ConnectivityCtl::RendezvousProbe { target })
+        }
+        Request::ConnectivityRendezvousAdd { url, id, region, insecure, priority } => {
+            let url = validated_url(url)?;
+            let id = optional_identifier(id)?;
+            let region = optional_text(region, 64, "地域标签不合法")?;
+            CtlRequest::Connectivity(ConnectivityCtl::RendezvousAdd(RendezvousAddSpec {
+                url,
+                id,
+                region,
+                insecure,
+                priority: priority.unwrap_or(100),
+            }))
+        }
+        Request::ConnectivityRendezvousRm { id } => {
+            let id = validated_text(id, 128, "碰头服务标识不合法")?;
+            CtlRequest::Connectivity(ConnectivityCtl::RendezvousRm { id })
+        }
+        Request::ConnectivityTransitEnable { max_connections, max_bandwidth, max_bytes, max_duration } => {
+            let max_bandwidth = match max_bandwidth {
+                Some(raw) if !raw.trim().is_empty() => crate::connectivity_cli::parse_amount(&raw)
+                    .ok_or_else(|| Error::new("invalid_input", "带宽上限格式不对（例如 10MB/s、50Mbit）"))?,
+                _ => 0,
+            };
+            let max_bytes = match max_bytes {
+                Some(raw) if !raw.trim().is_empty() => crate::connectivity_cli::parse_amount(&raw)
+                    .ok_or_else(|| Error::new("invalid_input", "单次流量上限格式不对（例如 1GB）"))?,
+                _ => 0,
+            };
+            let max_duration_ms = match max_duration {
+                Some(raw) if !raw.trim().is_empty() => crate::parse_ttl(&raw)
+                    .ok_or_else(|| Error::new("invalid_input", "最长时长格式不对（例如 30m、2h）"))?,
+                _ => 0,
+            };
+            CtlRequest::Connectivity(ConnectivityCtl::TransitEnable {
+                limits: TransitLimits { max_connections, max_bandwidth, max_bytes, max_duration_ms },
+            })
+        }
+        Request::ConnectivityTransitDisable {} => CtlRequest::Connectivity(ConnectivityCtl::TransitDisable),
+        Request::ConnectivityTransitPolicy { requests_allowed, servers_mode, servers_list, deny, undeny } => {
+            let servers = match servers_mode.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                None => None,
+                Some("disabled") => Some(TransitServersSpec::Disabled),
+                Some("any") => Some(TransitServersSpec::AnyMember),
+                Some("listed") => {
+                    let mut names = Vec::new();
+                    for raw in servers_list.unwrap_or_default() {
+                        let trimmed = raw.trim();
+                        if !trimmed.is_empty() {
+                            names.push(identifier(trimmed.to_string())?);
+                        }
+                    }
+                    if names.is_empty() {
+                        return Err(Error::new("invalid_input", "指定转接设备模式至少需要一个设备名"));
+                    }
+                    Some(TransitServersSpec::Listed(names))
+                }
+                Some(_) => return Err(Error::new("invalid_input", "转接服务授权模式应为 disabled、any 或 listed")),
+            };
+            let mut deny_clean = Vec::new();
+            for raw in deny.unwrap_or_default() {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    deny_clean.push(identifier(trimmed.to_string())?);
+                }
+            }
+            let mut undeny_clean = Vec::new();
+            for raw in undeny.unwrap_or_default() {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    undeny_clean.push(identifier(trimmed.to_string())?);
+                }
+            }
+            if requests_allowed.is_none() && servers.is_none() && deny_clean.is_empty() && undeny_clean.is_empty() {
+                return Err(Error::new("invalid_input", "请至少指定一项转接策略变更"));
+            }
+            CtlRequest::Connectivity(ConnectivityCtl::TransitPolicy {
+                requests_allowed,
+                servers,
+                deny: deny_clean,
+                undeny: undeny_clean,
+            })
+        }
+        Request::ConnectivityReachability {} => CtlRequest::Connectivity(ConnectivityCtl::Reachability),
         Request::ProxyEngineStatus {}
         | Request::ProxyEngineImport { .. }
         | Request::ProxyEngineToggle { .. }
@@ -577,6 +752,34 @@ async fn rule_preview<C: Ctl>(ctl: &C, draft: RuleDraft) -> Result<(Rule, Vec<Ru
     Ok((rule, rules, value))
 }
 
+async fn rule_remove_preview<C: Ctl>(ctl: &C, index: u32) -> Result<(Vec<Rule>, Value), Error> {
+    let CtlResponse::Routes(rules) = call_local(ctl, CtlRequest::RouteList).await? else {
+        return Err(Error::new("unsupported_response", "本机常驻程序没有返回规则"));
+    };
+    let Some(target) = index.checked_sub(1).and_then(|idx| rules.get(idx as usize)) else {
+        return Err(Error::new("not_found", format!("没有第 {index} 条规则")));
+    };
+    let before_issues = audit_rules(&rules).issues.len();
+    let mut remaining = rules.clone();
+    remaining.remove(index as usize - 1);
+    let remaining_issues = audit_rules(&remaining).issues;
+    let resolved_issue_count = before_issues.saturating_sub(remaining_issues.len());
+    let mut hasher = DefaultHasher::new();
+    b"rule-remove-preview-v1".hash(&mut hasher);
+    index.hash(&mut hasher);
+    serde_json::to_vec(&rules).map_err(|_| Error::new("internal", "无法生成删除预览"))?.hash(&mut hasher);
+    let value = json!({
+        "preview": format!("{:016x}", hasher.finish()),
+        "index": index,
+        "match": target.matcher.to_string(),
+        "outbound": target.outbound.to_string(),
+        "remainingCount": remaining.len(),
+        "remainingIssues": remaining_issues,
+        "resolvedIssueCount": resolved_issue_count,
+    });
+    Ok((rules, value))
+}
+
 async fn read<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<Value, Error> {
     let response = call_local(ctl, request).await?;
     let read_at = SystemTime::now()
@@ -707,9 +910,59 @@ async fn read<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<Value, Error> {
             "peers_unreachable": rep.peers_unreachable,
         })),
         CtlResponse::Managed(_) | CtlResponse::ManagedGrants(_) | CtlResponse::ManagedPolicyPending(_) => managed_json(response),
+        CtlResponse::Connectivity(resp) => connectivity_json(resp, read_at),
         CtlResponse::DefaultOutbound(outbound) => Ok(json!({ "outbound": outbound.to_string(), "raw": outbound })),
         CtlResponse::Ok => Ok(json!({ "ok": true })),
         _ => Err(Error::new("unsupported_response", "本机常驻程序不支持这一诊断请求")),
+    }
+}
+
+fn connectivity_json(resp: ConnectivityCtlResponse, read_at: Option<u64>) -> Result<Value, Error> {
+    match resp {
+        ConnectivityCtlResponse::Doctor(diag) => {
+            let mut value = serde_json::to_value(&*diag)
+                .map_err(|_| Error::new("internal", "无法编码连通性诊断"))?;
+            if let Value::Object(map) = &mut value {
+                map.insert("readAt".into(), json!(read_at));
+            }
+            Ok(value)
+        }
+        ConnectivityCtlResponse::Relays(relays) => Ok(json!({ "relays": relays, "readAt": read_at })),
+        ConnectivityCtlResponse::Rendezvous(rendezvous) => Ok(json!({ "rendezvous": rendezvous, "readAt": read_at })),
+        ConnectivityCtlResponse::Probe(probe) => Ok(json!({ "probe": probe })),
+        ConnectivityCtlResponse::Changed { revision, pushed, unreachable, probe } => Ok(json!({
+            "revision": revision,
+            "pushed": pushed,
+            "unreachable": unreachable,
+            "probe": probe,
+        })),
+        ConnectivityCtlResponse::Transit(transit) => Ok(json!({ "transit": transit, "readAt": read_at })),
+        ConnectivityCtlResponse::TransitConnected { target, via, path } => Ok(json!({
+            "target": target,
+            "via": via,
+            "path": path,
+        })),
+        ConnectivityCtlResponse::Events(events) => Ok(json!({ "events": events, "readAt": read_at })),
+        ConnectivityCtlResponse::Reachability(entries) => Ok(json!({ "entries": entries, "readAt": read_at })),
+        ConnectivityCtlResponse::GatewayTicket { ticket, enabled, name } => Ok(json!({
+            "ticket": ticket,
+            "enabled": enabled,
+            "name": name,
+        })),
+    }
+}
+
+fn optional_identifier(value: Option<String>) -> Result<Option<String>, Error> {
+    match value {
+        Some(v) if !v.trim().is_empty() => Ok(Some(identifier(v.trim().to_string())?)),
+        _ => Ok(None),
+    }
+}
+
+fn optional_text(value: Option<String>, max_len: usize, msg: &'static str) -> Result<Option<String>, Error> {
+    match value {
+        Some(v) if !v.trim().is_empty() => Ok(Some(validated_text(v, max_len, msg)?)),
+        _ => Ok(None),
     }
 }
 
@@ -808,6 +1061,14 @@ mod tests {
         assert!(serde_json::from_str::<Request>(r#"{"operation":"enrollment_reject","request_id":"00112233445566778899aabbccddeeff","reason":"unknown"}"#).is_ok());
         assert!(serde_json::from_str::<Request>(r#"{"operation":"enrollment_revoke","device":"phone","reason":"lost"}"#).is_ok());
         assert!(serde_json::from_str::<Request>(r#"{"operation":"discovery_migrate","url":"https://disc.example.com","pinned_ca_sha256":null}"#).is_ok());
+        assert!(serde_json::from_str::<Request>(r#"{"operation":"rule_remove_preview","index":1}"#).is_ok());
+        assert!(serde_json::from_str::<Request>(r#"{"operation":"rule_remove","index":1,"preview":"0011223344556677"}"#).is_ok());
+        assert!(serde_json::from_str::<Request>(r#"{"operation":"rule_remove","index":1,"preview":"0011223344556677","extra":true}"#).is_err());
+        assert!(serde_json::from_str::<Request>(r#"{"operation":"connectivity_doctor","node":null}"#).is_ok());
+        assert!(serde_json::from_str::<Request>(r#"{"operation":"connectivity_gateway_set","on":true}"#).is_ok());
+        assert!(serde_json::from_str::<Request>(r#"{"operation":"connectivity_relay_probe","target":"relay-a"}"#).is_ok());
+        assert!(serde_json::from_str::<Request>(r#"{"operation":"connectivity_transit_enable","max_connections":8,"max_bandwidth":"10MB/s"}"#).is_ok());
+        assert!(serde_json::from_str::<Request>(r#"{"operation":"connectivity_doctor","node":null,"extra":1}"#).is_err());
         assert!(serde_json::from_str::<Request>(r#"{"operation":"enrollment_list","extra":true}"#).is_err());
         assert!(serde_json::from_str::<Request>(r#"{"operation":"exec","command":"id"}"#).is_err());
         assert!(serde_json::from_str::<Request>(r#"{"operation":"devices","agent":"key"}"#).is_err());

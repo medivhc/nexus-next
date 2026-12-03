@@ -74,36 +74,62 @@ export function ServiceDiagnostics({ data }: { data: ServiceDiagnosticsData }) {
         : health.reachable
           ? "可达"
           : "不可达";
+  const statusTone =
+    health?.state === "stale"
+      ? "is-warn"
+      : !fresh || health?.reachable == null
+        ? "is-unmeasured"
+        : health.reachable
+          ? "is-healthy"
+          : "is-danger";
+
+  const isHttp = data.protocol?.toLowerCase() === "http";
+  const nodeRtt = milliseconds(path?.rttMs);
+  const connectMs = milliseconds(fresh ? health?.connectMs : null);
+  const ttfbMs = milliseconds(fresh ? health?.ttfbMs : null);
+  const totalMs = milliseconds(fresh ? health?.totalMs : null);
 
   return (
     <section className="service-diagnostics" aria-label={data.service ? "服务诊断" : "链路诊断"}>
-      <dl>
+      <dl className="latency-strip">
+        <div className="metric-cell">
+          <dt>节点往返时间</dt>
+          <dd className={nodeRtt === "未测" ? "metric-value is-unmeasured" : "metric-value mono"}>{nodeRtt}</dd>
+        </div>
+        {data.service && (
+          <div className="metric-cell">
+            <dt>服务连接耗时</dt>
+            <dd className={connectMs === "未测" ? "metric-value is-unmeasured" : "metric-value mono"}>{connectMs}</dd>
+          </div>
+        )}
+        {data.service && isHttp && (
+          <>
+            <div className="metric-cell">
+              <dt>HTTP 首字节耗时</dt>
+              <dd className={ttfbMs === "未测" ? "metric-value is-unmeasured" : "metric-value mono"}>{ttfbMs}</dd>
+            </div>
+            <div className="metric-cell">
+              <dt>HTTP 总耗时</dt>
+              <dd className={totalMs === "未测" ? "metric-value is-unmeasured" : "metric-value mono"}>{totalMs}</dd>
+            </div>
+          </>
+        )}
+      </dl>
+      <dl className="facts">
         <dt>设备</dt>
         <dd>{data.device}</dd>
         <dt>路径</dt>
         <dd>{pathKind(path?.kind)}{path && <> · {path.source}</>}</dd>
-        <dt>节点往返时间</dt>
-        <dd>{milliseconds(path?.rttMs)}</dd>
         <dt>链路采样时间</dt>
-        <dd>{observationTime(path?.observedAt)}</dd>
+        <dd className="mono">{observationTime(path?.observedAt)}</dd>
         {data.service && (
           <>
             <dt>服务</dt>
             <dd>{data.service}{data.protocol && <> · {data.protocol.toUpperCase()}</>}</dd>
             <dt>服务状态</dt>
-            <dd>{status}</dd>
-            <dt>服务连接耗时</dt>
-            <dd>{milliseconds(fresh ? health?.connectMs : null)}</dd>
-            {data.protocol?.toLowerCase() === "http" && (
-              <>
-                <dt>HTTP 首字节耗时</dt>
-                <dd>{milliseconds(fresh ? health?.ttfbMs : null)}</dd>
-                <dt>HTTP 总耗时</dt>
-                <dd>{milliseconds(fresh ? health?.totalMs : null)}</dd>
-              </>
-            )}
+            <dd className={`diag-status ${statusTone}`}>{status}</dd>
             <dt>服务检查时间</dt>
-            <dd>{observationTime(health?.observedAt)}</dd>
+            <dd className="mono">{observationTime(health?.observedAt)}</dd>
             {health?.source && (
               <>
                 <dt>服务观测设备</dt>
@@ -113,7 +139,7 @@ export function ServiceDiagnostics({ data }: { data: ServiceDiagnosticsData }) {
             {health?.error && (
               <>
                 <dt>检查结果</dt>
-                <dd>{errors[health.error] || health.error}</dd>
+                <dd className="diag-error">{errors[health.error] || health.error}</dd>
               </>
             )}
           </>

@@ -87,6 +87,8 @@ export interface RuleDraft {
 
 export interface RuleIssue {
   rule_index: number;
+  kind?: "duplicate" | "shadowed" | "invalid_upstream";
+  shadowed_by?: number | null;
   message: string;
 }
 
@@ -94,6 +96,13 @@ export interface RulePreview extends RouteRule {
   preview: string;
   canApply: boolean;
   issues: RuleIssue[];
+}
+
+export interface RuleRemovePreview extends RouteRule {
+  preview: string;
+  remainingCount: number;
+  remainingIssues: RuleIssue[];
+  resolvedIssueCount: number;
 }
 
 export type EnrollmentStatus = "pending" | "approved" | "rejected" | "expired" | "revoked";
@@ -221,6 +230,133 @@ export interface ProxyGroup {
   members: ProxyMember[];
 }
 
+export interface ProbeStep {
+  name: string;
+  ok: boolean;
+  elapsed_ms: number | null;
+  detail: string;
+}
+
+export interface ProbeReport {
+  kind: string;
+  target: string;
+  url: string;
+  ok: boolean;
+  steps: ProbeStep[];
+  rtt_ms: number | null;
+  at: number;
+}
+
+export interface RelayStatusInfo {
+  id: string;
+  url: string;
+  region: string | null;
+  scope: "Wan" | "Lan" | string;
+  insecure: boolean;
+  priority: number;
+  source: string;
+  served_by: string | null;
+  dialable: boolean;
+  excluded: string | null;
+  home: boolean;
+  connected: boolean;
+  last_error: string | null;
+  last_probe: ProbeReport | null;
+}
+
+export interface RendezvousStatusInfo {
+  id: string;
+  url: string;
+  region: string | null;
+  priority: number;
+  insecure: boolean;
+  source: string;
+  last_ok: number | null;
+  last_error: string | null;
+  last_error_at: number | null;
+}
+
+export interface TransitLimits {
+  max_connections: number;
+  max_bandwidth: number;
+  max_bytes: number;
+  max_duration_ms: number;
+}
+
+export interface TransitSessionInfo {
+  requester: string;
+  target: string;
+  started_at: number;
+  expires_at: number;
+  bytes: number;
+}
+
+export interface TransitReport {
+  local_enabled: boolean;
+  limits: TransitLimits;
+  admin_authorized: boolean;
+  requests_allowed: boolean;
+  active: TransitSessionInfo[];
+  denied: number;
+  last_denial: string | null;
+}
+
+export interface PeerConnectivity {
+  name: string;
+  online: boolean;
+  active_path: string | null;
+  path_count: number;
+  rtt_ms: number | null;
+  verdict: string;
+  evidence: string;
+}
+
+export interface ConnectivityEvent {
+  at: number;
+  kind: string;
+  node: string | null;
+  path: string | null;
+  candidate: string | null;
+  result: string;
+  detail: string | null;
+}
+
+export interface ConnectivityDiagnostics {
+  node: string;
+  at: number;
+  interfaces: string[];
+  relays: RelayStatusInfo[];
+  rendezvous: RendezvousStatusInfo[];
+  transit: TransitReport;
+  peers: PeerConnectivity[];
+  events: ConnectivityEvent[];
+  config_revision: number | null;
+  readAt?: number | null;
+}
+
+export interface ConnectivityChangedResult {
+  revision: number;
+  pushed: number;
+  unreachable: string[];
+  probe: ProbeReport | null;
+}
+
+export interface GatewayTicketInfo {
+  ticket: string;
+  enabled: boolean;
+  name: string;
+}
+
+export interface ReachabilityView {
+  publisher: string;
+  target: string;
+  path: string;
+  rtt_ms: number | null;
+  transit_available: boolean;
+  observed_at: number;
+  expires_at: number;
+}
+
 type Commands = {
   devices: { args: {}; result: { devices: Device[]; readAt: number | null } };
   paths: { args: { device: string }; result: { paths: Path[]; readAt: number | null } };
@@ -235,7 +371,9 @@ type Commands = {
   routes: { args: {}; result: { rules: RouteRule[] } };
   route_default: { args: {}; result: { outbound: string; raw: unknown } };
   rule_preview: { args: { rule: RuleDraft }; result: RulePreview };
-  rule_apply: { args: { rule: RuleDraft; preview: string }; result: { total: number } };
+  rule_apply: { args: { rule: RuleDraft; preview: string }; result: { total: number; audit?: { issues: RuleIssue[] } } };
+  rule_remove_preview: { args: { index: number }; result: RuleRemovePreview };
+  rule_remove: { args: { index: number; preview: string }; result: { total: number; audit?: { issues: RuleIssue[] } } };
   rule_rollback: { args: {}; result: { ok: true } };
   managed_capabilities: { args: { device: string }; result: { capabilities: ManagedCapabilities } };
   managed_state: { args: { device: string; view: StateView; limit: number; cursor?: string }; result: { state: ManagedState } };
@@ -291,6 +429,56 @@ type Commands = {
     args: { target: string; is_group: boolean; url?: string | null; timeout_ms?: number | null };
     result: { target: string; is_group: boolean; result: unknown };
   };
+  connectivity_doctor: { args: { node?: string | null }; result: ConnectivityDiagnostics };
+  connectivity_gateway_status: { args: {}; result: GatewayTicketInfo };
+  connectivity_gateway_set: { args: { on: boolean }; result: GatewayTicketInfo };
+  connectivity_relay_probe: { args: { target: string }; result: { probe: ProbeReport } };
+  connectivity_relay_add: {
+    args: {
+      url: string;
+      id?: string | null;
+      region?: string | null;
+      lan_prefix?: string | null;
+      insecure?: boolean;
+      priority?: number | null;
+      served_by?: string | null;
+    };
+    result: ConnectivityChangedResult;
+  };
+  connectivity_relay_rm: { args: { id: string }; result: ConnectivityChangedResult };
+  connectivity_rendezvous_probe: { args: { target: string }; result: { probe: ProbeReport } };
+  connectivity_rendezvous_add: {
+    args: {
+      url: string;
+      id?: string | null;
+      region?: string | null;
+      insecure?: boolean;
+      priority?: number | null;
+    };
+    result: ConnectivityChangedResult;
+  };
+  connectivity_rendezvous_rm: { args: { id: string }; result: ConnectivityChangedResult };
+  connectivity_transit_enable: {
+    args: {
+      max_connections: number;
+      max_bandwidth?: string | null;
+      max_bytes?: string | null;
+      max_duration?: string | null;
+    };
+    result: { transit: TransitReport; readAt?: number | null };
+  };
+  connectivity_transit_disable: { args: {}; result: { transit: TransitReport; readAt?: number | null } };
+  connectivity_transit_policy: {
+    args: {
+      requests_allowed?: boolean | null;
+      servers_mode?: "disabled" | "any" | "listed" | null;
+      servers_list?: string[] | null;
+      deny?: string[] | null;
+      undeny?: string[] | null;
+    };
+    result: ConnectivityChangedResult;
+  };
+  connectivity_reachability: { args: {}; result: { entries: ReachabilityView[]; readAt?: number | null } };
 };
 
 type Message = { kind: "query" | "open"; request: object; id?: number };

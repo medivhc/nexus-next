@@ -28,6 +28,11 @@ impl UnixCtl {
         Self { socket, agent, reason: None }
     }
 
+    /// 连接到指定的控制套接字路径（避免依赖进程全局环境变量）。
+    pub fn at_socket(socket: PathBuf, agent: Option<AgentCredential>) -> Self {
+        Self { socket, agent, reason: None }
+    }
+
     /// 每个请求都带上这条理由（`--reason`，R116）。
     pub fn with_reason(mut self, reason: Option<String>) -> Self {
         self.reason = reason;

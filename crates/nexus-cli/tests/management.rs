@@ -14,7 +14,7 @@ fn request(value: Value) -> Request {
 
 scenario! {
     name: management_reads_the_owner_endpoint_and_opens_an_authorized_service,
-    covers: "R121",
+    covers: "R100, R101, R121",
     nodes: ["laptop", "home"],
     sim: (pending "the native adapter opens an operating-system control endpoint and loopback listener"),
     real: yes,
@@ -79,8 +79,153 @@ scenario! {
         assert_eq!(routes["rules"].as_array().unwrap().len(), 1);
         assert!(!routes.to_string().contains("proof.test"));
 
+        // Safe rule deletion (R100, R101, R121): preview is read-only, reports conflict delta,
+        // rejects stale concurrent mutations, saves LKG snapshot, and blocks agent credentials.
+        assert_eq!(
+            query(&ctl, request(json!({"operation":"rule_remove_preview","index":0}))).await.unwrap_err().code,
+            "not_found"
+        );
+        assert_eq!(
+            query(&ctl, request(json!({"operation":"rule_remove_preview","index":99}))).await.unwrap_err().code,
+            "not_found"
+        );
+        // Add a broad rule followed by a shadowed rule so deleting the broad rule resolves 1 conflict.
+        w.cli_ok("laptop", &["route", "add", "--domain", "shadow.test", "--direct"]).await;
+        w.cli_ok("laptop", &["route", "add", "--domain-exact", "sub.shadow.test", "--reject"]).await;
+        let remove_preview = query(&ctl, request(json!({"operation":"rule_remove_preview","index":2}))).await.unwrap();
+        assert_eq!(remove_preview["index"], 2);
+        assert_eq!(remove_preview["match"], "shadow.test");
+        assert_eq!(remove_preview["remainingCount"], 2);
+        assert_eq!(remove_preview["resolvedIssueCount"], 1);
+        assert!(remove_preview["remainingIssues"].as_array().unwrap().is_empty());
+        // Preview is strictly read-only.
+        assert_eq!(query(&ctl, Request::Routes {}).await.unwrap()["rules"].as_array().unwrap().len(), 3);
+
+        // Concurrent CLI write invalidates the delete preview and raw CAS call.
+        w.cli_ok("laptop", &["route", "add", "--domain-exact", "extra.test", "--direct"]).await;
+        let stale_remove = request(json!({
+            "operation": "rule_remove",
+            "index": 2,
+            "preview": remove_preview["preview"]
+        }));
+        assert_eq!(query(&ctl, stale_remove).await.unwrap_err().code, "preview_stale");
+        let stale_cas = CtlRequest::RouteRemoveIfUnchanged { index: 2, expected: Vec::new() };
+        assert!(matches!(call(&ctl, stale_cas).await.unwrap(), CtlResponse::Error(error)
+            if error.code == ErrorCode::InvalidState));
+
+        // Agent credential must never invoke RouteRemoveIfUnchanged.
+        let agent = w.cli_ok("laptop", &["agent", "issue", "--label", "bot", "--ttl", "1h", "--grant", "node.info@**"]).await;
+        let agent_cred = nexus_wire::AgentCredential::decode(agent["credential"].as_str().unwrap()).unwrap();
+        let agent_ctl = UnixCtl::at_socket(w.agent_socket("laptop"), Some(agent_cred));
+        let agent_attempt = CtlRequest::RouteRemoveIfUnchanged { index: 1, expected: Vec::new() };
+        assert!(matches!(call(&agent_ctl, agent_attempt).await.unwrap(), CtlResponse::Error(error)
+            if error.code == ErrorCode::Denied));
+
+        // Re-preview and delete the broad rule, then roll back via LKG snapshot to restore it.
+        let fresh_preview = query(&ctl, request(json!({"operation":"rule_remove_preview","index":2}))).await.unwrap();
+        assert_eq!(fresh_preview["resolvedIssueCount"], 1);
+        let removed = query(&ctl, request(json!({
+            "operation": "rule_remove",
+            "index": 2,
+            "preview": fresh_preview["preview"]
+        }))).await.unwrap();
+        assert_eq!(removed["total"], 3);
+        assert!(removed["audit"]["issues"].as_array().unwrap().is_empty());
+        let after_rm = query(&ctl, Request::Routes {}).await.unwrap();
+        assert_eq!(after_rm["rules"].as_array().unwrap().len(), 3);
+        assert!(!after_rm["rules"].as_array().unwrap().iter().any(|r| r["match"] == "shadow.test"));
+
+        query(&ctl, Request::RuleRollback {}).await.unwrap();
+        let restored = query(&ctl, Request::Routes {}).await.unwrap();
+        assert_eq!(restored["rules"].as_array().unwrap().len(), 4);
+        assert_eq!(restored["rules"][1]["match"], "shadow.test");
+
         drop(ctl);
         // Disconnecting the management client cannot stop the independently running daemon.
         assert_eq!(w.cli_ok("laptop", &["status"]).await["online"], true);
+    },
+}
+
+scenario! {
+    name: management_connectivity_panel_controls_doctor_transit_and_gateway,
+    covers: "R121, R126, R132, R134, R135",
+    nodes: ["laptop", "home"],
+    sim: (pending "the native adapter opens an operating-system control endpoint"),
+    real: yes,
+    run: |w: World| async move {
+        w.network("laptop", &["home"]).await;
+        let admin_ctl = UnixCtl::new(&w.data_dir("laptop"), None);
+        let member_ctl = UnixCtl::new(&w.data_dir("home"), None);
+
+        // Doctor returns structured connectivity snapshot matching the local node.
+        let diag = query(&admin_ctl, request(json!({"operation":"connectivity_doctor","node":null}))).await.unwrap();
+        assert_eq!(diag["node"], "laptop");
+        assert!(diag["relays"].is_array());
+        assert!(diag["rendezvous"].is_array());
+        assert!(diag["peers"].as_array().unwrap().iter().any(|p| p["name"] == "home"));
+        assert_eq!(diag["transit"]["local_enabled"], false);
+        assert!(diag["readAt"].is_u64());
+
+        // Peer Transit two-key opt-in + admin authorization + disable.
+        let enabled = query(&member_ctl, request(json!({
+            "operation": "connectivity_transit_enable",
+            "max_connections": 4,
+            "max_bandwidth": "10MB/s",
+            "max_bytes": "1GB",
+            "max_duration": "30m"
+        }))).await.unwrap();
+        assert_eq!(enabled["transit"]["local_enabled"], true);
+        assert_eq!(enabled["transit"]["admin_authorized"], false);
+        assert_eq!(enabled["transit"]["limits"]["max_connections"], 4);
+        assert_eq!(enabled["transit"]["limits"]["max_bandwidth"], 10_000_000);
+        assert_eq!(enabled["transit"]["limits"]["max_bytes"], 1_000_000_000);
+        assert_eq!(enabled["transit"]["limits"]["max_duration_ms"], 1_800_000);
+
+        // Admin policy authorizes `home` to serve transit.
+        query(&admin_ctl, request(json!({
+            "operation": "connectivity_transit_policy",
+            "requests_allowed": true,
+            "servers_mode": "listed",
+            "servers_list": ["home"]
+        }))).await.unwrap();
+        let member_diag = query(&member_ctl, request(json!({"operation":"connectivity_doctor","node":null}))).await.unwrap();
+        assert_eq!(member_diag["transit"]["admin_authorized"], true);
+
+        let disabled = query(&member_ctl, request(json!({"operation":"connectivity_transit_disable"}))).await.unwrap();
+        assert_eq!(disabled["transit"]["local_enabled"], false);
+
+        // LAN Gateway toggle & ticket issuance.
+        let gw_before = query(&admin_ctl, request(json!({"operation":"connectivity_gateway_status"}))).await.unwrap();
+        assert_eq!(gw_before["enabled"], false);
+        let gw_on = query(&admin_ctl, request(json!({"operation":"connectivity_gateway_set","on":true}))).await.unwrap();
+        assert_eq!(gw_on["enabled"], true);
+        assert!(!gw_on["ticket"].as_str().unwrap_or_default().is_empty());
+        let gw_off = query(&admin_ctl, request(json!({"operation":"connectivity_gateway_set","on":false}))).await.unwrap();
+        assert_eq!(gw_off["enabled"], false);
+
+        // Negative input validation checks.
+        assert_eq!(
+            query(&admin_ctl, request(json!({
+                "operation": "connectivity_relay_add",
+                "url": "ftp://bad.example.com"
+            }))).await.unwrap_err().code,
+            "invalid_input"
+        );
+        assert_eq!(
+            query(&admin_ctl, request(json!({
+                "operation": "connectivity_transit_enable",
+                "max_connections": 2,
+                "max_bandwidth": "not-a-rate"
+            }))).await.unwrap_err().code,
+            "invalid_input"
+        );
+        assert_eq!(
+            query(&admin_ctl, request(json!({
+                "operation": "connectivity_transit_policy",
+                "servers_mode": "listed",
+                "servers_list": []
+            }))).await.unwrap_err().code,
+            "invalid_input"
+        );
     },
 }
