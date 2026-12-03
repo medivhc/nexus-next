@@ -22,7 +22,12 @@
     </queries>
     <!-- 应用分流（N1）：列出已安装应用供用户选择绕过 VPN。 -->
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
-    <application android:label="Nexus" android:extractNativeLibs="true" android:allowBackup="false">
+    <application
+        android:label="Nexus"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher"
+        android:extractNativeLibs="true"
+        android:allowBackup="false">
         <activity
             android:name=".MainActivity"
             android:exported="true"
