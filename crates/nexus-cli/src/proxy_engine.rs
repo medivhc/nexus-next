@@ -320,12 +320,151 @@ fn is_usable_file(path: &Path) -> bool {
     path.is_file()
 }
 
+/// 检查本地进程是否仍存活（Linux/Android 读 `/proc/<pid>/stat` 且排除僵尸态；无 unsafe）。
+pub(crate) fn pid_is_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let stat_path = format!("/proc/{pid}/stat");
+        match std::fs::read_to_string(&stat_path) {
+            Ok(stat) => {
+                // `/proc/<pid>/stat` 格式：`pid (comm) state ...`，取最后一个 `)` 后的状态字符。
+                let state = stat
+                    .rsplit_once(')')
+                    .and_then(|(_, rest)| rest.trim_start().chars().next());
+                !matches!(state, Some('Z' | 'X' | 'x'))
+            }
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        true
+    }
+}
+
+/// 将 `clash-rs` 启动失败的日志尾部翻译为可读中文原因与下一步操作（F-02 / US-07）。
+pub(crate) fn diagnose_engine_exit(exit_summary: &str, log_tail: &str) -> String {
+    let lines: Vec<&str> = log_tail
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let joined_lower = lines.join("\n").to_ascii_lowercase();
+
+    // 1. 缺字段（例如 `missing field \`skip-cert-verify\``）
+    if let Some(pos) = joined_lower.find("missing field") {
+        let joined = lines.join("\n");
+        let after = &joined[pos..];
+        let field = after
+            .split('`')
+            .nth(1)
+            .or_else(|| after.split('\'').nth(1))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(name) = field {
+            return format!(
+                "订阅节点缺少必填字段 `{name}`，代理引擎无法解析。下一步：在订阅中补全 `{name}` 或更换标准 Clash/Mihomo 订阅后重新导入，也可停用引擎回落直连。"
+            );
+        }
+        return "订阅节点缺少必填字段，代理引擎无法解析。下一步：检查订阅节点字段或更换标准 Clash/Mihomo 订阅后重新导入，也可停用引擎回落直连。".into();
+    }
+
+    // 2. YAML / 配置反序列化错误
+    if joined_lower.contains("unknown variant")
+        || joined_lower.contains("invalid type")
+        || joined_lower.contains("yaml")
+        || joined_lower.contains("parse config")
+        || joined_lower.contains("failed to parse")
+    {
+        let hint = pick_error_line(&lines);
+        return format!(
+            "订阅配置格式不被当前代理引擎支持（{hint}）。下一步：检查订阅 YAML 语法或更换标准 Clash/Mihomo 订阅后重新导入。"
+        );
+    }
+
+    // 3. 端口冲突
+    if joined_lower.contains("address already in use") || joined_lower.contains("bind") {
+        return "本地代理引擎监听端口被占用。下一步：重启 VPN 或稍后重试以重新分配回环端口。".into();
+    }
+
+    // 4. 权限或二进制缺失
+    if joined_lower.contains("permission denied") || joined_lower.contains("no such file") {
+        return "本地代理引擎可执行文件缺失或无执行权限。下一步：重新安装应用或检查二进制路径配置。".into();
+    }
+
+    // 5. 兜底：提取最后一条关键错误行，给出可执行下一步（不暴露裸“请检查 engine.log”）
+    let detail = pick_error_line(&lines);
+    if detail.is_empty() {
+        format!(
+            "本地代理引擎启动后异常退出（{exit_summary}）。下一步：重新导入有效 Clash 订阅后重试，或停用引擎回落直连。"
+        )
+    } else {
+        format!(
+            "本地代理引擎启动失败（{detail}）。下一步：检查订阅配置后重新导入，或停用引擎回落直连。"
+        )
+    }
+}
+
+fn pick_error_line(lines: &[&str]) -> String {
+    let chosen = lines
+        .iter()
+        .rev()
+        .find(|l| {
+            let low = l.to_ascii_lowercase();
+            low.contains("error") || low.contains("fail") || low.contains("panic") || low.contains("invalid")
+        })
+        .or_else(|| lines.last())
+        .copied()
+        .unwrap_or("");
+    // 截断并避免把任何 Bearer/secret 带进 UI
+    let sanitized = if chosen.to_ascii_lowercase().contains("secret")
+        || chosen.to_ascii_lowercase().contains("bearer")
+    {
+        "认证或配置参数异常"
+    } else {
+        chosen
+    };
+    let mut out: String = sanitized.chars().take(120).collect();
+    if sanitized.chars().count() > 120 {
+        out.push('…');
+    }
+    out
+}
+
+fn read_engine_log_tail(data_dir: &Path, max_lines: usize) -> String {
+    let path = engine_dir(data_dir).join(LOG_FILE);
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return String::new();
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].join("\n")
+}
+
 /// 返回本机代理引擎的脱敏状态视图。
 pub fn status(data_dir: &Path) -> EngineStatusView {
     let cfg = load_config(data_dir).unwrap_or_default();
-    let rt = load_runtime_state(data_dir);
+    let mut rt = load_runtime_state(data_dir);
     let binary = discover_binary(data_dir, cfg.binary_path.as_deref());
     let has_subscription = engine_dir(data_dir).join(RAW_SUB_FILE).is_file();
+
+    // 校验持久化的 running 状态是否与真实进程一致，避免 kill -9 / force-stop 后 UI 误报“运行中”（F-03 / H-06）。
+    if rt.state == "running" {
+        let alive = rt.pid.is_some_and(pid_is_alive);
+        if !alive {
+            rt.state = "stopped".into();
+            rt.pid = None;
+            if cfg.enabled && rt.last_error.is_none() {
+                rt.last_error = Some(
+                    "代理引擎进程已退出（可能被系统回收或强制停止）。下一步：启动/重启 VPN 或重新启用本地代理引擎以恢复。".into(),
+                );
+            }
+        }
+    }
+
     let running = rt.state == "running" && rt.socks_addr.is_some();
     EngineStatusView {
         enabled: cfg.enabled,
@@ -593,7 +732,9 @@ pub async fn run_supervisor(
     let mut managed: Option<ManagedChild> = None;
     let mut last_generation: Option<u64> = None;
     let mut active_ports: Option<(u16, u16)> = None;
+    const MAX_CONSECUTIVE_CRASHES: u32 = 5;
     let mut restart_count: u32 = 0;
+    let mut consecutive_crashes: u32 = 0;
     let mut backoff_secs: u64 = 1;
     let mut retry_after: Option<tokio::time::Instant> = None;
 
@@ -625,6 +766,7 @@ pub async fn run_supervisor(
             );
             last_generation = Some(cfg.generation);
             restart_count = 0;
+            consecutive_crashes = 0;
             backoff_secs = 1;
             retry_after = None;
         } else {
@@ -669,19 +811,32 @@ pub async fn run_supervisor(
                     eprintln!("nexus proxy-engine: {exited_msg}");
                     managed = None;
                     restart_count = restart_count.saturating_add(1);
-                    retry_after = Some(tokio::time::Instant::now() + Duration::from_secs(backoff_secs));
+                    consecutive_crashes = consecutive_crashes.saturating_add(1);
+                    let exhausted = consecutive_crashes >= MAX_CONSECUTIVE_CRASHES;
+                    let crash_msg = if exhausted {
+                        format!(
+                            "本地代理引擎已连续异常退出 {MAX_CONSECUTIVE_CRASHES} 次，已暂停自动重启（默认出站保持阻断以防泄露）。下一步：检查或更换 Clash 订阅后重新导入，或停用引擎回落直连。"
+                        )
+                    } else {
+                        exited_msg
+                    };
+                    retry_after = if exhausted {
+                        None
+                    } else {
+                        Some(tokio::time::Instant::now() + Duration::from_secs(backoff_secs))
+                    };
                     backoff_secs = (backoff_secs * 2).min(15);
                     save_runtime_state(
                         &data_dir,
                         &EngineRuntimeState {
-                            state: "restarting".into(),
+                            state: if exhausted { "error".into() } else { "restarting".into() },
                             pid: None,
                             socks_addr: Some(socks_addr.clone()),
                             controller_addr: Some(controller_addr.clone()),
                             started_at_ms: None,
                             restart_count,
                             generation: cfg.generation,
-                            last_error: Some(exited_msg),
+                            last_error: Some(crash_msg),
                             binary_found: true,
                             binary_path: discover_binary(&data_dir, cfg.binary_path.as_deref())
                                 .map(|p| p.display().to_string()),
@@ -691,7 +846,12 @@ pub async fn run_supervisor(
             }
 
             let config_changed = last_generation != Some(cfg.generation);
+            if config_changed {
+                consecutive_crashes = 0;
+                backoff_secs = 1;
+            }
             let ready_to_spawn = managed.is_none()
+                && (config_changed || consecutive_crashes < MAX_CONSECUTIVE_CRASHES)
                 && retry_after.is_none_or(|deadline| tokio::time::Instant::now() >= deadline || config_changed);
 
             if let Some(ref mut m) = managed {
@@ -770,7 +930,18 @@ pub async fn run_supervisor(
                     Err(e) => {
                         eprintln!("nexus proxy-engine: 启动失败：{e}");
                         restart_count = restart_count.saturating_add(1);
-                        retry_after = Some(tokio::time::Instant::now() + Duration::from_secs(backoff_secs));
+                        consecutive_crashes = consecutive_crashes.saturating_add(1);
+                        let exhausted = consecutive_crashes >= MAX_CONSECUTIVE_CRASHES;
+                        let err_text = if exhausted {
+                            format!("{e}（已连续失败 {MAX_CONSECUTIVE_CRASHES} 次，暂停自动重试；更新订阅后将自动重新尝试）")
+                        } else {
+                            e
+                        };
+                        retry_after = if exhausted {
+                            None
+                        } else {
+                            Some(tokio::time::Instant::now() + Duration::from_secs(backoff_secs))
+                        };
                         backoff_secs = (backoff_secs * 2).min(15);
                         last_generation = Some(cfg.generation);
                         let bin = discover_binary(&data_dir, cfg.binary_path.as_deref());
@@ -784,7 +955,7 @@ pub async fn run_supervisor(
                                 started_at_ms: None,
                                 restart_count,
                                 generation: cfg.generation,
-                                last_error: Some(e),
+                                last_error: Some(err_text),
                                 binary_found: bin.is_some(),
                                 binary_path: bin.map(|p| p.display().to_string()),
                             },
@@ -881,7 +1052,8 @@ async fn spawn_engine(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     loop {
         if let Ok(Some(exit)) = child.try_wait() {
-            return Err(format!("本地代理引擎启动后立即退出（{exit}），请检查 engine.log"));
+            let tail = read_engine_log_tail(data_dir, 32);
+            return Err(diagnose_engine_exit(&exit.to_string(), &tail));
         }
         let socks_ready = TcpStream::connect(&socks_addr).await.is_ok();
         let api_ready = local_api_request(&controller_addr, &secret, "GET", "/version", None)
@@ -1218,5 +1390,58 @@ mod tests {
         assert!(summary.stripped_keys.contains(&"allow-lan".to_string()));
         assert!(summary.stripped_keys.contains(&"tun".to_string()));
         assert!(!serde_json::to_string(&summary).unwrap().contains("supersecret"));
+    }
+
+    #[test]
+    fn diagnose_engine_exit_translates_missing_field_into_actionable_chinese() {
+        let log = "2026-12-03 ERROR clash_rs: invalid config: missing field `skip-cert-verify` at line 12\n";
+        let msg = diagnose_engine_exit("exit status: 1", log);
+        assert!(msg.contains("skip-cert-verify"), "{msg}");
+        assert!(msg.contains("下一步"), "{msg}");
+        assert!(!msg.contains("engine.log"), "不应只让用户去翻 engine.log：{msg}");
+    }
+
+    #[test]
+    fn diagnose_engine_exit_redacts_secrets_and_handles_port_conflict() {
+        let port_msg = diagnose_engine_exit("exit status: 1", "Error: Address already in use (os error 98)");
+        assert!(port_msg.contains("端口被占用") && port_msg.contains("下一步"), "{port_msg}");
+
+        let secret_msg = diagnose_engine_exit("exit status: 1", "ERROR Bearer super_secret_token_123");
+        assert!(!secret_msg.contains("super_secret_token_123"), "{secret_msg}");
+        assert!(secret_msg.contains("下一步"), "{secret_msg}");
+    }
+
+    #[test]
+    fn status_detects_dead_pid_and_never_falsely_reports_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = EngineConfig::default();
+        cfg.enabled = true;
+        save_config(dir.path(), &cfg).unwrap();
+        // 写入一个肯定不存在的 PID，模拟 kill -9 / force-stop 后的残留 runtime.json。
+        save_runtime_state(
+            dir.path(),
+            &EngineRuntimeState {
+                state: "running".into(),
+                pid: Some(999_999_999),
+                socks_addr: Some("127.0.0.1:17891".into()),
+                controller_addr: Some("127.0.0.1:19091".into()),
+                started_at_ms: Some(12345),
+                restart_count: 0,
+                generation: 1,
+                last_error: None,
+                binary_found: true,
+                binary_path: Some("/bin/clash-rs".into()),
+            },
+        );
+        let view = status(dir.path());
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            assert!(!view.running, "已退出进程不应被报成 running：{view:?}");
+            assert_eq!(view.state, "stopped");
+            assert!(view.pid.is_none());
+            assert!(view.last_error.as_deref().unwrap_or("").contains("下一步"), "{view:?}");
+        }
+        // 当前测试进程自身应当存活。
+        assert!(pid_is_alive(std::process::id()));
     }
 }
