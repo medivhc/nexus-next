@@ -6,6 +6,24 @@ use nexus_wire::{DnsProbeAnswer, DnsProbeKind, DnsProbeRcode, DnsProbeReport};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+/// 用户常把 App 里的完整地址贴进来（`http://web.home.internal:8080/x`、`win-host.internal:47989`）：只取主机名。
+pub fn host_of(input: &str) -> String {
+    let mut text = input.trim();
+    if let Some((_, rest)) = text.split_once("://") {
+        text = rest;
+    }
+    text = text.split(['/', '?', '#']).next().unwrap_or("");
+    if let Some((_, host)) = text.rsplit_once('@') {
+        text = host;
+    }
+    if let Some((host, port)) = text.rsplit_once(':') {
+        if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
+            text = host;
+        }
+    }
+    text.trim().to_string()
+}
+
 /// 外壳给出的事实。
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
@@ -73,7 +91,8 @@ fn private_dns_hint(facts: &Facts) -> (String, Option<(&'static str, String)>, O
             None,
         ),
         "off" => ("关闭".into(), None, None),
-        _ => ("读不到（部分系统不开放这项设置）".into(), None, None),
+        "" => ("系统默认（未改过，通常为“自动”）".into(), None, None),
+        other => (format!("未知模式 {other}"), None, None),
     }
 }
 
@@ -159,13 +178,17 @@ fn from_report(r: &DnsProbeReport, facts: &Facts) -> (&'static str, &'static str
     }
     match &r.kind {
         DnsProbeKind::DeviceOnly { device, device_known } => {
-            let mut next = vec![format!("把地址写成 <服务>.{device}.internal，例如 ssh.{device}.internal")];
+            let mut next = vec![format!(
+                "把地址写成 <服务>.{device}.internal：服务名是 {device} 用 nexus publish 发布的名字，这个地址只转发该服务的端口"
+            )];
             if *device_known {
-                next.push(format!("在“设备与服务”里选 {device}，查看它发布了哪些服务"));
+                next.push(format!("在“设备与服务”里选 {device}，查看它发布了哪些服务；没有合适的服务时先在 {device} 上发布"));
             } else {
                 details.push(format!("网络里也没有叫 {device} 的设备，请核对设备名"));
             }
-            next.push("Moonlight/Sunshine 这类一台主机多个端口的应用，目前还不能按设备访问（设备级地址尚未支持）".into());
+            next.push(
+                "注意：Moonlight/Sunshine 这类一台主机要用多个端口（TCP+UDP）的应用，目前还不能经 Nexus 按设备访问（设备级地址尚未支持）".into(),
+            );
             (
                 "device_name_only",
                 "fail",
@@ -333,7 +356,7 @@ mod tests {
         let title = v["title"].as_str().unwrap();
         assert!(title.contains("<服务>.win-host.internal") && title.contains("不是因为设备离线"), "{title}");
         let all = text(&v);
-        assert!(all.contains("ssh.win-host.internal") && all.contains("设备与服务") && all.contains("Moonlight"), "{all}");
+        assert!(all.contains("nexus publish") && all.contains("设备与服务") && all.contains("Moonlight"), "{all}");
         // NXDOMAIN 只作为事实出现，不是结论本身。
         assert!(!title.contains("NXDOMAIN"));
 
@@ -432,7 +455,22 @@ mod tests {
 
         let v = explain(Ok(&ok), &running());
         assert!(v["private_dns"]["warning"].is_null());
-        let unknown = Facts { vpn_running: true, ..Facts::default() };
-        assert!(explain(Ok(&ok), &unknown)["private_dns"]["text"].as_str().unwrap().contains("读不到"));
+        let unset = Facts { vpn_running: true, ..Facts::default() };
+        let v = explain(Ok(&ok), &unset);
+        assert!(v["private_dns"]["text"].as_str().unwrap().contains("系统默认"));
+        assert!(v["private_dns"]["warning"].is_null());
+    }
+
+    #[test]
+    fn pasted_addresses_are_reduced_to_the_host_name() {
+        for (input, host) in [
+            ("win-host.internal", "win-host.internal"),
+            (" win-host.internal:47989 ", "win-host.internal"),
+            ("http://web.home.internal:8080/path?q=1", "web.home.internal"),
+            ("ssh://me@shell.home.internal", "shell.home.internal"),
+            ("Web.Home.internal.", "Web.Home.internal."),
+        ] {
+            assert_eq!(host_of(input), host, "{input}");
+        }
     }
 }

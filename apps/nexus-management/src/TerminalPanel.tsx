@@ -174,6 +174,7 @@ function TerminalView({ device, session, create, onLeave }: { device: Device; se
   const host = useRef<HTMLDivElement>(null);
   const handleRef = useRef<string | undefined>(undefined);
   const sendRef = useRef<(data: string) => void>(() => {});
+  const focusRef = useRef<() => void>(() => {});
   const [state, setState] = useState<"connecting" | "attached" | "ended">("connecting");
   const [notice, setNotice] = useState("");
   const [ending, setEnding] = useState<TerminalEnd | null>(null);
@@ -187,6 +188,7 @@ function TerminalView({ device, session, create, onLeave }: { device: Device; se
     // 在严格 CSP 的 style-src 'self' 下被拦截）就不会被创建。没有画布时 xterm 自己退回默认渲染器。
     term.loadAddon(new CanvasAddon());
     term.open(host.current!);
+    focusRef.current = () => term.focus();
     const refit = () => { try { fit.fit(); } catch { /* 隐藏时没有尺寸 */ } };
     refit();
     // 输入按顺序发送，避免乱序；发送失败时提示一次。
@@ -267,6 +269,7 @@ function TerminalView({ device, session, create, onLeave }: { device: Device; se
       </div>
       <div className="terminal-host" ref={host} />
       <div className="terminal-keys" role="toolbar" aria-label="附加按键">
+        <button type="button" aria-label="弹出键盘" disabled={state !== "attached"} onClick={() => focusRef.current()}>键盘</button>
         {extraKeys.map((key) => (
           <button key={key.label} type="button" aria-label={key.name} disabled={state !== "attached"}
             onClick={() => sendRef.current(key.data)}>{key.label}</button>

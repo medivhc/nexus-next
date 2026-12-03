@@ -66,7 +66,7 @@
    选中设备后列出会话（名字、客户端数、尺寸、创建时间），可附着已有会话或新建（默认 `main`），可结束会话（二次确认）。
    终端用 xterm.js 5.5.0 + addon-fit + addon-canvas，作为 npm 依赖由 Vite 打进应用自己的 JS/CSS（不从 CDN 加载）；
    用画布渲染器避免 DOM 渲染器动态注入 `<style>`，在 `style-src 'self'` 的严格 CSP 下工作。
-   移动端：附加按键栏（Esc、Tab、Ctrl-C、Ctrl-D、方向键），软键盘弹出时随可视区域重新适配尺寸并通知会话。
+   移动端：附加按键栏（Esc、Tab、Ctrl-C、Ctrl-D、方向键）与“键盘”按钮，软键盘弹出时随可视区域重新适配尺寸并通知会话。
    错误按代码给出可执行的说明：离线/不可达、无权限、会话已结束、本机核心未启动。
 4. **Android 外壳**：`ManagementActivity` 把 `terminal_read` 放到独立的单线程执行器，不占用普通请求的两个工作线程；
    清单里给它加 `windowSoftInputMode="adjustResize"` 与 `configChanges`（旋转/键盘变化不重建 WebView，不丢终端）。
@@ -98,7 +98,7 @@
   - agent 凭据发 `DnsProbe` 被拒绝；名字不合法（空、超长、含空格/控制字符）返回 `invalid_input`；探测不改规则与配置。
 - **FP-R155-06 Android 外壳（redroid / AOSP）**
   - When 在诊断页依次探测 `home.internal` 与 `web.home.internal`。
-  - Then 第一项显示“需要写成 <服务>.home.internal”，第二项显示 `198.18.` 开头的地址。
+  - Then 第一项显示“需要写成 <服务>.home.internal”，第二项显示 `198.18.` 开头的地址；粘贴 `home.internal:47989` 与只输主机名结论相同。
   - 自动化：`tools/android_management_e2e.py --check-dns-probe`。状态：`NOT_RUN`。
 
 - **FP-R156-01 白名单只开放三类会话操作**
@@ -127,9 +127,74 @@
 
 ## 测试方式与验证环境
 
+基线 `claude/project-thread-n80jyi@a22f802`，2026-12-03，Linux 容器（4 核）。构建目录 `CARGO_TARGET_DIR=/home/user/cargo-target-android`。
+
 | 编号 | 环境 | 命令 | 结果 |
 | --- | --- | --- | --- |
-| （待填） | | | |
+| FP-R155-01～03 构造/解析 | Linux 单元测试 | `cargo test -p nexus-net-core --test names` | `PASS(sim)`：8/8（新增 `probe_queries_round_trip_through_the_answer_builder`） |
+| FP-R155-01～03、05 核心探测 | Linux 单元测试（运行时测试夹具，假系统解析） | `cargo test -p nexus-runtime --lib dns_probe` | `PASS(sim)`：4/4 |
+| FP-R155-01～04 结论合成、无核心时 | Linux 单元测试 | `cargo test -p nexus-android --lib` | `PASS(sim)`：全部通过（新增 `dns_probe::tests::*` 6 项与 `tests::dns_probe_without_a_core`） |
+| FP-R156-01、02 | Linux 单元测试 | `cargo test -p nexus-cli --lib -- management terminal_bridge` | `PASS(sim)`：12/12（新增 `terminal_bridge::tests::*` 6 项、`management::tests` 2 项） |
+| FP-R156-03 | 无头 Chrome（`CHROMIUM=/usr/bin/google-chrome`），严格 CSP 响应头，385×740 触屏视口 | `cd apps/nexus-management && npm ci && npm test` | `PASS(sim)`：5/5（新增 `tests/terminal.test.mjs`；原有 4 项不变） |
+| Java 外壳类型检查 | javac + Robolectric `android-all` 作 classpath | `javac -source 8 -target 8 -classpath android-all.jar android/src/link/bewith/nexus/*.java` | 通过（仅类型检查；没有 d8/aapt2/APK） |
+| Clippy | Linux | `cargo clippy -p nexus-net-core -p nexus-wire -p nexus-runtime -p nexus-cli -p nexus-android --all-targets -- -D warnings` | 通过（顺带修复基线 `nexus-runtime/src/recovery.rs` 测试里一处 `sliced_string_as_bytes`） |
+| 仓库检查 | Linux | `python3 tools/check.py`、`python3 tools/check.py --self-test` | 通过（145/145） |
+| FP-R155-06、FP-R156-04 | redroid / AOSP 模拟器 | `tools/build-android.sh x86_64 && cargo build --release -p nexus-cli --examples && python3 tools/android_management_e2e.py --serial <设备> --relay-host <宿主地址> --check-dns-probe --check-terminal` | `NOT_RUN`（本环境没有 Android SDK / redroid） |
+| 真机 | 实体手机（Moonlight、系统私人 DNS 指定服务器、软键盘/输入法） | — | `BLOCKED(real-device)` |
+
+桌面 Tauri：前端与 Android 共用，新标签经同一个 `management_query` 命令走 `query_in_dir`，`src-tauri` 代码未改；
+本环境没有编译 Tauri 外壳（`NOT_RUN`），前端构建与 5 项 UI 测试覆盖了原有 6 个标签不受影响。
+
+## 产品验收
+
+以手机用户身份按产品路径走查（依据：单测输出的结论文本、无头 Chrome 385×740 触屏视口下的管理页，以及 Android 外壳代码；没有真机/模拟器）。
+
+### 路径 a：Moonlight 解析 `<win-host>.internal` 失败 → 诊断
+
+第一遍走查发现的问题：
+
+1. 结论给的例子是 `ssh.win-host.internal`，对 Moonlight 用户是误导：他会以为随便加个 `ssh.` 就行；而且没说服务名从哪来。
+2. Moonlight 多端口的限制排在最后一条，又是在“照着写成服务名”之后，容易让人改完地址仍然失败而不知原因。
+3. 用户常把 App 里的完整地址（`win-host.internal:47989`、`http://web.home.internal:8080/`）直接粘进来，核心按名字校验会拒绝，只得到“请输入一个域名”。
+4. 没改过私人 DNS 的手机，`private_dns_mode` 读出来为空，原文案“读不到（部分系统不开放）”像是出错。
+5. 输入框是普通文本，软键盘会自动大写首字母并给联想。
+
+修复：
+
+1. 下一步改为“把地址写成 `<服务>.<设备>.internal`：服务名是该设备用 `nexus publish` 发布的名字，这个地址只转发该服务的端口”，
+   并引导到“设备与服务”查看/先发布服务；不再给 `ssh.` 示例。
+2. Moonlight/Sunshine 一条以“注意：”开头，明确是“目前还不能经 Nexus 按设备访问（设备级地址尚未支持）”。
+3. 新增 `host_of`：去掉协议、用户信息、端口、路径后再探测，结果里附“已按主机名 … 探测”；输入框提示“可直接粘贴 App 里的地址”。
+4. 空值显示“系统默认（未改过，通常为‘自动’）”，不报警；只有 `hostname`（指定 DoT 服务器）才警告并把“改私人 DNS 设置”放在下一步第一条。
+5. 输入框用 URI 输入类型并关联想，软键盘回车直接探测。
+
+第二遍走查：输入 `win-host.internal:47989` → 标题“win-host.internal 只写了设备名：需要写成 <服务>.win-host.internal（这不是因为设备离线）”，
+附“已按主机名探测”，事实列出 A/AAAA 为 NXDOMAIN 与 Nexus 网段，下一步依次是写法与服务名来源、去“设备与服务”看服务、多端口限制；
+开了指定服务器的私人 DNS 时，第一条下一步是改设置。用户能看懂原因和下一步。
+
+### 路径 b：手机上打开终端 → 附着 home 的 main → 输入 → 退出/结束
+
+第一遍走查发现的问题：
+
+1. 软键盘收起后没有办法再叫出来（终端区域之外没有入口），Esc/Tab/Ctrl/方向键在手机输入法上没有。
+2. `ManagementActivity` 没有 `adjustResize`，软键盘会盖住终端下半部；旋转屏幕会重建 WebView、丢掉已附着的终端。
+3. 终端输出长轮询和普通请求共用两个工作线程，长轮询占住一个后，列会话/结束会话这类请求排队变慢。
+4. 默认渲染器在严格 CSP 下被拦掉内联样式（UI 测试首次运行即捕获 CSP 违规），字符尺寸与颜色错乱。
+5. “断开”与“结束会话”容易混淆，误结束会话会杀掉远端程序。
+
+修复：
+
+1. 附加按键栏（Esc、Tab、Ctrl-C、Ctrl-D、↑↓←→，触控目标 ≥ 44×40）和“键盘”按钮（重新聚焦终端弹出软键盘）；xterm 的输入框已关闭自动大写与纠错。
+2. 清单加 `windowSoftInputMode="adjustResize"` 与 `configChanges`；终端随 `visualViewport` 与容器尺寸变化重新适配并通知会话。
+3. `terminal_read` 改走独立单线程执行器。
+4. 画布渲染器在 `term.open()` 之前装上，默认 DOM 渲染器不再创建；UI 测试在 CSP 响应头下断言没有违规。
+5. 终端页只有“断开（会话继续运行）”；结束会话只在会话列表里，需二次确认并说明“会终止会话里正在运行的程序，不能恢复”。
+
+异常路径（UI 测试覆盖）：离线设备不请求会话、附着按钮不可用并说明“设备上线后点刷新”；没有权限时说明需在管理设备上授予终端访问；
+附着已结束的会话时说明“已经结束或不存在，可以用‘附着或新建’重新开一个”；会话在远端退出时显示退出码，按键栏变为不可用；
+本机核心未启动时提示先在首页启动 VPN。第二遍走查：385×740 视口无横向滚动，按键栏在视口内，输入与按键按顺序送达，断开后会话仍在列表中。
+
+仍需真机确认：中文输入法组合输入、TalkBack 下的朗读量（开启了 xterm 的屏幕阅读器模式）、弱网下长轮询的延迟体验。
 
 ## 边界与不做的事
 

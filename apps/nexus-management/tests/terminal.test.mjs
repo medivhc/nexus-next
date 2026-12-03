@@ -157,6 +157,11 @@ test("terminal tab lists sessions, attaches, types, sends extra keys, detaches a
     await page.locator(".xterm-accessibility-tree").getByText(/^hi\s*$/).first().waitFor();
     assert.equal((await page.evaluate(() => terminalInputs)).join(""), "echo hi\r");
 
+    // 软键盘收起后可以用“键盘”重新聚焦终端。
+    await page.locator(".xterm-helper-textarea").blur();
+    await terminal.getByRole("button", { name: "弹出键盘" }).click();
+    assert.equal(await page.evaluate(() => document.activeElement?.classList.contains("xterm-helper-textarea")), true);
+
     // 附加按键栏：Ctrl-C、方向键。
     await terminal.getByRole("button", { name: "发送 Ctrl-C" }).click();
     await terminal.getByRole("button", { name: "上箭头" }).click();

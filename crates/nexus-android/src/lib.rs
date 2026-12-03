@@ -925,11 +925,16 @@ pub fn dns_probe_json(data_dir: &std::path::Path, name: &str, facts: &str) -> St
         Ok(facts) => facts,
         Err(e) => return serde_json::json!({ "ok": false, "error": format!("外壳事实不合法：{e}") }).to_string(),
     };
-    let request = nexus_wire::CtlRequest::DnsProbe { name: name.to_string(), full_capture: facts.full_capture };
+    let host = dns_probe::host_of(name);
+    let request = nexus_wire::CtlRequest::DnsProbe { name: host.clone(), full_capture: facts.full_capture };
     let value = match ctl_request_timeout(data_dir, request, std::time::Duration::from_secs(12)) {
         Ok(nexus_wire::CtlResponse::DnsProbed(report)) => {
             let mut value = dns_probe::explain(Ok(&report), &facts);
             value["name"] = serde_json::Value::String(report.name.clone());
+            if host != name.trim() {
+                // 贴进来的是完整地址：说明只探测了其中的主机名。
+                value["input_note"] = serde_json::Value::String(format!("已按主机名 {} 探测（端口与路径不影响解析）", report.name));
+            }
             value
         }
         Ok(nexus_wire::CtlResponse::Error(e)) if e.code == nexus_wire::ErrorCode::InvalidInput => {

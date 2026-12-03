@@ -1714,7 +1714,7 @@ public class MainActivity extends Activity {
         makeText(dnsCard, "dns_probe_hint", 12, false, COLOR_MUTED).setText(
             "某个 App 连不上内网名字时，在这里输入它用的地址，看 Nexus 会怎样解析、原因和下一步。");
         dnsProbeInput = new EditText(this);
-        dnsProbeInput.setHint("例如 web.home.internal");
+        dnsProbeInput.setHint("例如 web.home.internal，可直接粘贴 App 里的地址");
         dnsProbeInput.setSingleLine(true);
         dnsProbeInput.setContentDescription("dns_probe_input");
         dnsProbeInput.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_URI
@@ -1895,6 +1895,9 @@ public class MainActivity extends Activity {
             String level = obj.optString("level");
             String mark = "ok".equals(level) ? "✓ " : "warn".equals(level) ? "! " : "✗ ";
             StringBuilder sb = new StringBuilder(mark).append(obj.optString("title"));
+            if (obj.has("input_note")) {
+                sb.append("\n（").append(obj.optString("input_note")).append("）");
+            }
             JSONArray details = obj.optJSONArray("details");
             if (details != null) {
                 for (int i = 0; i < details.length(); i++) {

@@ -1327,7 +1327,7 @@ pub enum DnsProbeRcode {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DnsProbeAnswer {
     pub rcode: DnsProbeRcode,
-    pub addrs: Vec<std::net::IpAddr>,
+    pub addrs: Vec<core::net::IpAddr>,
     /// 地址都在 Nexus 网段里（临时地址，FakeIP）。没有地址时为假。
     pub fake_ip: bool,
 }
@@ -1342,7 +1342,7 @@ pub struct DnsProbeReport {
     pub tun_enabled: bool,
     /// Nexus 网段（如 `198.18.0.0/16`）与名字服务地址。
     pub tun_net: Option<String>,
-    pub dns_server: Option<std::net::Ipv4Addr>,
+    pub dns_server: Option<core::net::Ipv4Addr>,
     pub full_capture: bool,
     /// DNS 规则（R105）的判定：`default` / `private_internal` / `allow:<id>` / `block_nxdomain:<id>` / `block_nodata:<id>` / `override:<id>`。
     pub dns_rule: String,

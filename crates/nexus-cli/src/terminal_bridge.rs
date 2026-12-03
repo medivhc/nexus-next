@@ -293,8 +293,9 @@ fn deliver(term: &Term, msg: ClientMsg) -> bool {
         }
     };
     if overflow {
-        let _ = term.tx.try_send(Input::Detach);
+        // 先记下结束原因再断开：界面看到断开时一定能读到原因。
         term.finish(End { reason: "overflow", code: None, message: "界面跟不上输出，已断开；会话仍在运行，可以重新附着".into() });
+        let _ = term.tx.try_send(Input::Detach);
         return false;
     }
     term.notify.notify_one();
