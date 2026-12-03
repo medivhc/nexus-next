@@ -306,6 +306,14 @@ public class MainActivity extends Activity {
         show(title, "VPN 已停止");
         show(message, "系统已恢复原有网络。随时点击上方「启动 VPN」重新连接，或切换到「应用分流」调整绕过名单。");
         updateVpnCardUi();
+        // A-2：延迟刷新一次状态，等待服务真正停止后同步 UI。
+        main.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                updateVpnCardUi();
+                updateProxyEngineCardUi();
+            }
+        }, 600);
     }
 
     private void setPowerMode(String mode) {
@@ -476,7 +484,7 @@ public class MainActivity extends Activity {
             JSONObject info = new JSONObject(raw);
             boolean enabled = info.optBoolean("enabled", false);
             String state = info.optString("state", "stopped");
-            String subName = info.optString("subscription_name", "");
+            String subName = info.isNull("subscription_name") ? "" : info.optString("subscription_name", "");
             String err = info.optString("last_error", "");
             if (!enabled) {
                 proxyEngineStatusText.setText("本地代理引擎：未启用（可在右上角「设备与服务 → 代理订阅」导入机场订阅）");
@@ -502,18 +510,41 @@ public class MainActivity extends Activity {
         }
         PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
         boolean ignoring = pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
+        boolean dismissed = getSharedPreferences("nexus_ui", MODE_PRIVATE)
+            .getBoolean("battery_tip_dismissed", false);
         if (ignoring) {
-            batteryStatusText.setText("● 后台保活：已豁免系统电池优化");
+            batteryStatusText.setText("● 后台保活：已豁免系统电池优化（可在系统 VPN 设置中开启始终开启 VPN 防止强杀）");
             batteryStatusText.setTextColor(COLOR_SUCCESS);
             batteryOptimizeButton.setVisibility(View.GONE);
+        } else if (dismissed) {
+            batteryStatusText.setText("ℹ 后台保活：部分厂商系统（如 HyperOS）不回写白名单状态；如需强杀兜底，请在系统 VPN 设置开启「始终开启的 VPN」");
+            batteryStatusText.setTextColor(COLOR_MUTED);
+            batteryOptimizeButton.setText("打开系统 VPN 设置（始终开启）");
+            batteryOptimizeButton.setVisibility(View.VISIBLE);
         } else {
-            batteryStatusText.setText("▲ 后台保活：未豁免电池优化，锁屏后系统可能终止 VPN");
+            batteryStatusText.setText("▲ 后台保活：未豁免电池优化，锁屏后系统可能终止 VPN（强杀兜底需在系统 VPN 设置开启「始终开启」）");
             batteryStatusText.setTextColor(COLOR_DANGER);
             batteryOptimizeButton.setVisibility(View.VISIBLE);
         }
     }
 
     private void requestBatteryExemption() {
+        boolean dismissed = getSharedPreferences("nexus_ui", MODE_PRIVATE)
+            .getBoolean("battery_tip_dismissed", false);
+        if (dismissed) {
+            // E-1：引导进入系统级「始终开启的 VPN」设置（扛住 force-stop 的唯一系统级兜底）。
+            try {
+                startActivity(new Intent(Settings.ACTION_VPN_SETTINGS));
+            } catch (ActivityNotFoundException ignored) {
+                Toast.makeText(this, "请在系统「网络与互联网 → VPN」中将 Nexus 设为始终开启", Toast.LENGTH_LONG).show();
+            }
+            return;
+        }
+        // E-2：用户跳转一次后记录已引导，避免厂商 ROM（如 HyperOS）未写 doze 白名单导致死循环提示。
+        getSharedPreferences("nexus_ui", MODE_PRIVATE)
+            .edit()
+            .putBoolean("battery_tip_dismissed", true)
+            .apply();
         try {
             Intent intent = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
             intent.setData(Uri.parse("package:" + getPackageName()));
@@ -1008,7 +1039,6 @@ public class MainActivity extends Activity {
     }
 
     private void loadInstalledApps() {
-        appsLoaded = true;
         String initialBypass = NexusVpnService.readSmallFile(new File(getFilesDir(), NexusVpnService.BYPASS_FILE));
         selectedBypass.clear();
         for (String line : initialBypass.split("\n")) {
@@ -1025,40 +1055,62 @@ public class MainActivity extends Activity {
         worker.execute(new Runnable() {
             @Override
             public void run() {
-                String raw = NexusVpnService.readSmallFile(new File(getFilesDir(), NexusVpnService.BYPASS_FILE));
-                final Set<String> saved = new HashSet<>();
-                for (String line : raw.split("\n")) {
-                    String t = line.trim();
-                    if (!t.isEmpty() && !t.startsWith("#")) {
-                        saved.add(t);
+                try {
+                    String raw = NexusVpnService.readSmallFile(new File(getFilesDir(), NexusVpnService.BYPASS_FILE));
+                    final Set<String> saved = new HashSet<>();
+                    for (String line : raw.split("\n")) {
+                        String t = line.trim();
+                        if (!t.isEmpty() && !t.startsWith("#")) {
+                            saved.add(t);
+                        }
                     }
+                    final Map<String, String> savedRoutes = NexusVpnService.readAppRoutes(MainActivity.this);
+                    PackageManager pm = getPackageManager();
+                    List<ApplicationInfo> installed = pm.getInstalledApplications(0);
+                    android.util.Log.i("NexusMain", "I-1 loadInstalledApps: installed.size()=" + (installed == null ? -1 : installed.size()));
+                    final List<AppEntry> entries = new ArrayList<>();
+                    if (installed != null) {
+                        for (ApplicationInfo ai : installed) {
+                            if (ai == null || ai.packageName == null || getPackageName().equals(ai.packageName)) {
+                                continue;
+                            }
+                            String label = ai.packageName;
+                            try {
+                                CharSequence cs = pm.getApplicationLabel(ai);
+                                if (cs != null && cs.length() > 0) {
+                                    label = cs.toString();
+                                }
+                            } catch (RuntimeException labelErr) {
+                                android.util.Log.w("NexusMain", "loadInstalledApps label fallback for " + ai.packageName, labelErr);
+                            }
+                            boolean isSys = (ai.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
+                            entries.add(new AppEntry(label, ai.packageName, isSys));
+                        }
+                    }
+                    android.util.Log.i("NexusMain", "I-1 loadInstalledApps: posting entries.size()=" + entries.size());
+                    main.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            appsLoaded = true;
+                            selectedBypass.clear();
+                            selectedBypass.addAll(saved);
+                            configuredAppRoutes.clear();
+                            configuredAppRoutes.putAll(savedRoutes);
+                            allApps.clear();
+                            allApps.addAll(entries);
+                            sortAppEntries();
+                            renderAppList();
+                        }
+                    });
+                } catch (final Throwable t) {
+                    android.util.Log.e("NexusMain", "I-1/F-8 loadInstalledApps failed", t);
+                    main.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            appSummaryText.setText("读取已安装应用失败：" + t.getMessage());
+                        }
+                    });
                 }
-                final Map<String, String> savedRoutes = NexusVpnService.readAppRoutes(MainActivity.this);
-                PackageManager pm = getPackageManager();
-                List<ApplicationInfo> installed = pm.getInstalledApplications(0);
-                final List<AppEntry> entries = new ArrayList<>();
-                for (ApplicationInfo ai : installed) {
-                    if (getPackageName().equals(ai.packageName)) {
-                        continue;
-                    }
-                    CharSequence cs = pm.getApplicationLabel(ai);
-                    String label = cs == null ? ai.packageName : cs.toString();
-                    boolean isSys = (ai.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
-                    entries.add(new AppEntry(label, ai.packageName, isSys));
-                }
-                main.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        selectedBypass.clear();
-                        selectedBypass.addAll(saved);
-                        configuredAppRoutes.clear();
-                        configuredAppRoutes.putAll(savedRoutes);
-                        allApps.clear();
-                        allApps.addAll(entries);
-                        sortAppEntries();
-                        renderAppList();
-                    }
-                });
             }
         });
     }
@@ -1219,6 +1271,8 @@ public class MainActivity extends Activity {
             appListContainer.addView(row);
             shown++;
             if (shown >= 120) {
+                makeText(appListContainer, "apps_truncated", 12, false, COLOR_MUTED)
+                    .setText("仅显示前 120 个应用，请使用上方搜索框筛选。");
                 break;
             }
         }
@@ -1578,21 +1632,35 @@ public class MainActivity extends Activity {
         worker.execute(new Runnable() {
             @Override
             public void run() {
-                final String raw = NexusCore.nativeRouteImport(dir, yaml, via, socks5, true, dryRun);
-                main.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        renderImportReport(raw, dryRun);
-                        if (!dryRun) {
-                            refreshRulesList();
+                try {
+                    final String raw = NexusCore.nativeRouteImport(dir, yaml, via, socks5, true, dryRun);
+                    main.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            renderImportReport(raw, dryRun);
+                            if (!dryRun) {
+                                refreshRulesList();
+                            }
                         }
-                    }
-                });
+                    });
+                } catch (final Throwable t) {
+                    android.util.Log.e("NexusMain", "F-8/I-2 runRuleImport failed", t);
+                    main.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            importReportText.setText("预检/导入执行异常：" + t.getMessage());
+                        }
+                    });
+                }
             }
         });
     }
 
     private void renderImportReport(String raw, boolean dryRun) {
+        if (raw == null || raw.trim().isEmpty()) {
+            importReportText.setText("预检/导入未返回有效结果（核心返回空响应）");
+            return;
+        }
         try {
             JSONObject obj = new JSONObject(raw);
             if (!obj.optBoolean("ok")) {
@@ -2040,10 +2108,20 @@ public class MainActivity extends Activity {
             return;
         }
         String[] lines = text.split("\n");
-        int start = Math.max(0, lines.length - 25);
+        java.util.List<String> filtered = new java.util.ArrayList<>();
+        for (String line : lines) {
+            String t = line.trim();
+            // I-4：过滤 OpenGL 等系统噪声，优先保留 Nexus daemon / proxy-engine 日志行。
+            if (t.contains("nexus") || t.contains("Nexus") || t.contains("proxy-engine")
+                || t.startsWith("WARN") || t.startsWith("ERROR") || t.startsWith("INFO")) {
+                filtered.add(line);
+            }
+        }
+        java.util.List<String> display = filtered.isEmpty() ? java.util.Arrays.asList(lines) : filtered;
+        int start = Math.max(0, display.size() - 25);
         StringBuilder sb = new StringBuilder();
-        for (int i = start; i < lines.length; i++) {
-            sb.append(lines[i]).append("\n");
+        for (int i = start; i < display.size(); i++) {
+            sb.append(display.get(i)).append("\n");
         }
         daemonLogText.setText(sb.toString().trim());
     }
