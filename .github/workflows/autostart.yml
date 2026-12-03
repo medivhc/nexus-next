@@ -1,0 +1,82 @@
+# R146: nexus daemon install/uninstall against the real service managers.
+#
+# The unit and scenario tests only exercise a dry run (no systemctl / launchctl
+# / schtasks). This workflow runs tools/autostart_check.py on hosted runners,
+# which really register a service, SIGTERM it, assert it comes back, and
+# uninstall it. Hosted runners are disposable, so changing system services is
+# fine here; do not run the script on a machine you care about.
+#
+# Separate from ci.yml on purpose: the Required CI gate checks an exact job
+# set, and this only needs to run when the autostart code or its check changes.
+name: Daemon autostart (R146)
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/autostart.yml
+      - tools/autostart_check.py
+      - crates/nexus-cli/src/autostart.rs
+      - crates/nexus-cli/src/main.rs
+      - crates/nexus-cli/src/ctl_endpoint.rs
+      - crates/nexus-cli/tests/autostart.rs
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/autostart.yml
+      - tools/autostart_check.py
+      - crates/nexus-cli/src/autostart.rs
+      - crates/nexus-cli/src/main.rs
+      - crates/nexus-cli/src/ctl_endpoint.rs
+      - crates/nexus-cli/tests/autostart.rs
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: autostart-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  autostart:
+    name: ${{ matrix.name }} (daemon autostart)
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux systemd --system
+            os: ubuntu-24.04
+            exe: nexus
+          - name: macOS launchd (user)
+            os: macos-15
+            exe: nexus
+          - name: Windows scheduled task
+            os: windows-2022
+            exe: nexus.exe
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: autostart
+
+      - name: Build nexus
+        shell: bash
+        run: cargo build --release --locked -p nexus-cli --bin nexus
+
+      - name: Install, SIGTERM, restart, uninstall
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Linux) sudo python3 tools/autostart_check.py --bin "$PWD/target/release/${{ matrix.exe }}" --scope system ;;
+            macOS) python3 tools/autostart_check.py --bin "$PWD/target/release/${{ matrix.exe }}" --scope user ;;
+            Windows) python tools/autostart_check.py --bin "target/release/${{ matrix.exe }}" --scope system ;;
+          esac

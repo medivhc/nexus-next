@@ -338,32 +338,45 @@ nexus daemon --name home
 连中继和地址发现服务时，除了内置的根证书，还信任 `$SSL_CERT_FILE` 指的证书包（没设就用系统的，如 `/etc/ssl/certs/ca-certificates.crt`）：
 企业代理或沙箱的出站代理换了证书时也连得上。
 
-### 开机自启（systemd）
+### 开机自启与异常重启（`nexus daemon install`）
 
-以你自己的账号运行（终端会话里的 shell 是这个账号的）。`~/.config/systemd/user/nexus.service`：
-
-```ini
-[Unit]
-Description=Nexus
-After=network-online.target
-
-[Service]
-ExecStart=/usr/local/bin/nexus daemon --name home
-Restart=on-failure
-# 只结束常驻程序本身：终端会话的持有进程要在重启服务时留下来
-KillMode=process
-
-[Install]
-WantedBy=default.target
-```
+把常驻程序交给系统的服务管理器（R146）：开机或登录时启动，崩溃、被 `kill` 结束后自动拉起。
+`install` 后面的参数就是常驻程序的启动参数，和直接运行 `nexus daemon` 时一样：
 
 ```sh
-systemctl --user daemon-reload
-systemctl --user enable --now nexus
-loginctl enable-linger $USER            # 没有登录时也运行
+nexus daemon install --name home --relay-only      # 当前账号下（默认，等同 --user）
+sudo nexus --data-dir /var/lib/nexus daemon install --system --name vps --anchor bewith.link   # 系统级（锚点、完整节点）
+nexus daemon status                                # 守护方式、定义文件、运行状态与记录的启动命令
+nexus daemon uninstall                             # 停止并移除（装了两种时加 --user 或 --system）
 ```
 
-锚点和完整节点要 root，写成系统服务（`/etc/systemd/system/nexus.service`，`ExecStart` 里加 `--data-dir /var/lib/nexus`）。
+三个命令都支持 `--json`。安装时记录当前 `nexus` 可执行文件的绝对路径和数据目录（`--data-dir <绝对路径>`），
+所以先把 `nexus` 放到固定位置（例如 `/usr/local/bin`）再安装；`nexus upgrade` 原地换二进制，路径不变，不用重装。
+参数会先按 `nexus daemon` 的语法检查，不对就不安装。重复安装是安全的：参数没变时不重启正在运行的常驻程序，
+参数变了就更新定义并重启。
+
+已经有一个前台运行的 `nexus daemon` 时（最常见：先手动跑起来试用，再决定装成服务），`install` 会拒绝并说明
+（退出码 106）：先在它的终端按 Ctrl+C 结束它，或者加 `--replace`，由 `install` 请它退出后交给服务
+（`nexus daemon install --replace --name home`；Windows 上要先手动结束）。服务管理器的命令失败时，
+`install` 把服务定义和安装记录恢复成安装前的样子，并在错误信息里写明“已回滚”。
+
+| 系统 | 守护方式 | 定义文件 | 重启策略 |
+| --- | --- | --- | --- |
+| Linux（默认） | `systemd-user` | `~/.config/systemd/user/nexus.service` | `Restart=always`，5 秒后重启 |
+| Linux `--system`（要 root） | `systemd-system` | `/etc/systemd/system/nexus.service` | 同上，开机启动 |
+| macOS | `launchd` | `~/Library/LaunchAgents/link.bewith.nexus.plist`（`--system`：`/Library/LaunchDaemons/`） | `KeepAlive`，日志写到数据目录的 `daemon.log` |
+| Windows | `schtasks` | 计划任务 `Nexus`（XML 在 `%APPDATA%\nexus\autostart\`） | 登录时启动（`--system`：开机、以 SYSTEM 运行，要管理员）；每 5 分钟检查一次，常驻程序没在运行就重新启动 |
+
+systemd 单元保留 `KillMode=process`：只结束常驻程序本身，终端会话的持有进程在重启服务时留下来。
+用户级 systemd 服务只在你登录期间运行。无头服务器上没有登录会话，`install`、`nexus daemon status`、`nexus status`
+和 `nexus doctor` 会给出可以直接复制的下一步 `loginctl enable-linger <你的账号>`（不会自动执行）。
+用 `systemctl --user stop nexus` 这类服务管理器的命令主动停下的不会被拉起。
+
+`nexus status` 里的「守护方式」一行（JSON 的 `supervisor`）显示本机装的是哪一种：`systemd-user`、`systemd-system`、
+`launchd`、`schtasks`，或者没有。`nexus doctor` 里也有一项 `supervisor`：没有守护或没开 linger 时是提示（INFO），不影响结论。
+
+只想看会生成什么、不想动系统时：`NEXUS_SERVICE_MANAGER_DRY_RUN=1 nexus daemon install --name home` 照常写定义文件，
+但不调用 `systemctl`/`launchctl`/`schtasks`，只列出会执行的命令；再加 `NEXUS_AUTOSTART_DIR=<目录>` 把定义文件写到别处。
 
 ### 升级
 

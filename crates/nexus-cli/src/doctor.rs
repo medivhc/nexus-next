@@ -11,6 +11,8 @@ use std::collections::HashMap;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CheckStatus {
     Ok,
+    /// 提示：给出建议，但不影响总体结论和退出码（例如没有安装守护，R146）。
+    Info,
     Warn,
     Fail,
 }
@@ -19,6 +21,7 @@ impl CheckStatus {
     pub fn as_str(self) -> &'static str {
         match self {
             CheckStatus::Ok => "ok",
+            CheckStatus::Info => "info",
             CheckStatus::Warn => "warn",
             CheckStatus::Fail => "fail",
         }
@@ -27,6 +30,7 @@ impl CheckStatus {
     fn badge(self) -> &'static str {
         match self {
             CheckStatus::Ok => "OK",
+            CheckStatus::Info => "INFO",
             CheckStatus::Warn => "WARN",
             CheckStatus::Fail => "FAIL",
         }
@@ -44,6 +48,10 @@ pub struct CheckItem {
 impl CheckItem {
     fn ok(name: impl Into<String>, detail: impl Into<String>) -> Self {
         Self { name: name.into(), status: CheckStatus::Ok, detail: detail.into(), suggestion: None }
+    }
+
+    fn info(name: impl Into<String>, detail: impl Into<String>, suggestion: impl Into<String>) -> Self {
+        Self { name: name.into(), status: CheckStatus::Info, detail: detail.into(), suggestion: Some(suggestion.into()) }
     }
 
     fn warn(name: impl Into<String>, detail: impl Into<String>, suggestion: impl Into<String>) -> Self {
@@ -68,6 +76,8 @@ pub struct DoctorSnapshot {
     pub paths: Option<Result<Vec<DevicePaths>, String>>,
     pub tun: Option<Result<Option<TunReport>, String>>,
     pub route_explain: Option<Result<RouteExplanation, String>>,
+    /// 本机的守护方式（R146）；`None` 时不检查。
+    pub supervisor: Option<crate::autostart::Supervisor>,
 }
 
 pub fn evaluate(snap: &DoctorSnapshot) -> DoctorReport {
@@ -79,12 +89,14 @@ pub fn evaluate(snap: &DoctorSnapshot) -> DoctorReport {
                 format!("连不上本机常驻程序（{err}）"),
                 "启动本机常驻程序（nexus daemon &），或确认 --data-dir / NEXUS_DATA_DIR 与常驻程序一致",
             ));
+            checks.extend(snap.supervisor.as_ref().map(check_supervisor));
             return finish(checks);
         }
         Ok(st) => st,
     };
 
     checks.push(check_daemon(local, &snap.cli_version));
+    checks.extend(snap.supervisor.as_ref().map(check_supervisor));
 
     let local_version = local.info.as_ref().map(|i| i.version.as_str()).unwrap_or(snap.cli_version.as_str());
     let joined = local.info.as_ref().and_then(|i| i.roster_version).is_some();
@@ -154,8 +166,28 @@ pub fn evaluate(snap: &DoctorSnapshot) -> DoctorReport {
 }
 
 fn finish(checks: Vec<CheckItem>) -> DoctorReport {
-    let overall = checks.iter().map(|c| c.status).max().unwrap_or(CheckStatus::Ok);
+    let overall = match checks.iter().map(|c| c.status).max().unwrap_or(CheckStatus::Ok) {
+        CheckStatus::Info => CheckStatus::Ok,
+        s => s,
+    };
     DoctorReport { overall, checks }
+}
+
+/// 守护方式（R146）：没有守护、或用户级 systemd 没开 linger 时给出提示，不影响总体结论。
+fn check_supervisor(sup: &crate::autostart::Supervisor) -> CheckItem {
+    match &sup.definition {
+        None => CheckItem::info(
+            "supervisor",
+            "常驻程序没有交给系统服务管理器：退出或崩溃后不会自动重启，开机也不会自启",
+            "nexus daemon install（装在当前账号下；无头服务器或要 root 的功能用 sudo nexus daemon install --system）",
+        ),
+        Some(p) if !sup.next_steps.is_empty() => CheckItem::info(
+            "supervisor",
+            format!("守护方式 {}（{}），但这个账号没开 linger：没有登录会话时服务不运行", sup.manager, p.display()),
+            sup.next_steps.join("；"),
+        ),
+        Some(p) => CheckItem::ok("supervisor", format!("守护方式 {}（{}）", sup.manager, p.display())),
+    }
 }
 
 fn check_daemon(local: &StatusReport, cli_version: &str) -> CheckItem {
@@ -383,10 +415,12 @@ pub fn format_text(report: &DoctorReport) -> String {
     let mut ok = 0usize;
     let mut warn = 0usize;
     let mut fail = 0usize;
+    let mut info = 0usize;
 
     for item in &report.checks {
         match item.status {
             CheckStatus::Ok => ok += 1,
+            CheckStatus::Info => info += 1,
             CheckStatus::Warn => warn += 1,
             CheckStatus::Fail => fail += 1,
         }
@@ -395,7 +429,8 @@ pub fn format_text(report: &DoctorReport) -> String {
             out.push_str(&format!("       建议：{suggestion}\n"));
         }
     }
-    out.push_str(&format!("汇总：{}（通过 {ok}，警告 {warn}，失败 {fail}）\n", report.overall.as_str()));
+    let info = if info > 0 { format!("，提示 {info}") } else { String::new() };
+    out.push_str(&format!("汇总：{}（通过 {ok}，警告 {warn}，失败 {fail}{info}）\n", report.overall.as_str()));
     out
 }
 
@@ -436,6 +471,7 @@ pub async fn run<C: Ctl, K: Sink>(ctl: &C, json_out: bool, sink: &mut K) -> i32 
             paths: None,
             tun: None,
             route_explain: None,
+            supervisor: Some(crate::autostart::supervisor()),
         },
         Ok(st) => {
             let list = match call(ctl, CtlRequest::List).await {
@@ -483,6 +519,7 @@ pub async fn run<C: Ctl, K: Sink>(ctl: &C, json_out: bool, sink: &mut K) -> i32 
                 paths: Some(paths),
                 tun: Some(tun),
                 route_explain: Some(route_explain),
+                supervisor: Some(crate::autostart::supervisor()),
             }
         }
     };
@@ -531,6 +568,7 @@ mod tests {
             paths: Some(Ok(vec![DevicePaths { device: "home".into(), paths: vec![] }])),
             tun: Some(Ok(None)),
             route_explain: Some(Ok(RouteExplanation::Service { device: "home".into(), service: "probe".into() })),
+            supervisor: None,
         }
     }
 
@@ -559,6 +597,7 @@ mod tests {
             paths: None,
             tun: None,
             route_explain: None,
+            supervisor: None,
         };
         let report = evaluate(&snap);
         assert_eq!(report.overall, CheckStatus::Fail);
@@ -715,10 +754,49 @@ mod tests {
             paths: Some(Ok(vec![])),
             tun: Some(Ok(None)),
             route_explain: Some(Ok(RouteExplanation::Service { device: "laptop".into(), service: "probe".into() })),
+            supervisor: None,
         };
         let report = evaluate(&snap);
         assert_eq!(report.overall, CheckStatus::Warn);
         assert_eq!(exit_code(&report), 0);
         assert_eq!(report.checks.iter().find(|c| c.name == "devices").unwrap().status, CheckStatus::Warn);
+    }
+
+    // covers: R146
+    #[test]
+    fn supervisor_check_is_a_hint_not_a_failure() {
+        use crate::autostart::Supervisor;
+        let none = Supervisor { manager: "none", definition: None, linger: None, next_steps: vec![] };
+        let mut snap = healthy_snapshot();
+        snap.supervisor = Some(none);
+        let report = evaluate(&snap);
+        let item = report.checks.iter().find(|c| c.name == "supervisor").unwrap();
+        assert_eq!(item.status, CheckStatus::Info);
+        assert!(item.suggestion.as_deref().unwrap().contains("nexus daemon install"));
+        assert_eq!(report.overall, CheckStatus::Ok, "提示不影响总体结论");
+        assert_eq!(exit_code(&report), 0);
+        assert!(format_json(&report).contains("\"status\":\"info\""));
+
+        let no_linger = Supervisor {
+            manager: "systemd-user",
+            definition: Some("/home/u/.config/systemd/user/nexus.service".into()),
+            linger: Some(false),
+            next_steps: vec!["loginctl enable-linger u".into()],
+        };
+        snap.supervisor = Some(no_linger);
+        let report = evaluate(&snap);
+        let item = report.checks.iter().find(|c| c.name == "supervisor").unwrap();
+        assert_eq!(item.status, CheckStatus::Info);
+        assert_eq!(item.suggestion.as_deref(), Some("loginctl enable-linger u"));
+
+        let ok = Supervisor {
+            manager: "systemd-system",
+            definition: Some("/etc/systemd/system/nexus.service".into()),
+            linger: None,
+            next_steps: vec![],
+        };
+        snap.supervisor = Some(ok);
+        let report = evaluate(&snap);
+        assert_eq!(report.checks.iter().find(|c| c.name == "supervisor").unwrap().status, CheckStatus::Ok);
     }
 }

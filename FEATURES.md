@@ -767,6 +767,14 @@
 
 来源见 [docs/requirements-from-field-testing.md](docs/requirements-from-field-testing.md)。
 
+### R146 daemon 系统级保活安装
+- 状态：已实现（实测需求 D8；Linux dry-run 生成与调用序列、前台冲突与回滚 `PASS(sim)`；真实 systemd/launchd/计划任务由 `.github/workflows/autostart.yml` 在 GitHub runner 上验证，结果以 CI 为准；实体 Mac/Windows `NOT_RUN`，见 [功能点与验收](docs/feature-points/daemon-autostart.md)）
+- `nexus daemon install [--user|--system] [常驻程序参数…]` 把常驻程序交给系统的服务管理器：Linux 生成并启用 systemd 单元（默认用户级，`--system` 需 root），macOS 生成 launchd plist（`KeepAlive`），Windows 注册计划任务（登录/开机启动，每 5 分钟看门狗：常驻程序没在运行就重新启动）；Linux/macOS 异常退出（含外部 `SIGTERM`）后自动重启，经服务管理器主动停止的不重启。
+- 本机已有不受该服务管理的常驻程序（例如前台运行的 `nexus daemon`）时拒绝安装并说明下一步；`--replace` 请它退出后交给服务。服务管理器命令失败时回滚服务定义与安装记录。
+- 安装记录当前 nexus 可执行文件的绝对路径、数据目录与传入的常驻程序参数（先按 `nexus daemon` 的语法校验）；重复安装幂等：参数相同不重启，参数变了更新定义并重启。`nexus daemon uninstall` 停止并移除，`nexus daemon status` 显示守护方式、定义文件与运行状态，三者都支持 `--json`。
+- `nexus status` 显示本机当前的守护方式（`systemd-user`、`systemd-system`、`launchd`、`schtasks` 或无）；用户级 systemd 未开 linger 时，`install`、`daemon status`、`nexus status` 给出可复制的 `loginctl enable-linger <账号>`（不自动执行），`nexus doctor` 的守护方式检查在没有守护或未开 linger 时给出提示（不影响结论）。不带子命令的 `nexus daemon [选项]` 照旧在前台运行。
+- 验收：dry-run（`NEXUS_SERVICE_MANAGER_DRY_RUN=1`、`NEXUS_AUTOSTART_DIR`）下核对三种平台生成的定义内容与调用序列；macOS、Windows 真机与真实服务管理器下的重启行为单独记录。
+
 ### R147 Android VPN 真实连接状态与断线自动恢复
 - 状态：已实现（状态映射、退避与自启决策有纯逻辑测试 `PASS(sim)`；Android 外壳接线未在 redroid/AOSP 上跑（`NOT_RUN`），真机 Always-on/开机/切网/OEM 后台为 `BLOCKED(real-device)`，见 [需求与验收](docs/feature-points/android-vpn-state.md)）
 - Android 前台常驻通知如实显示 VPN 的连接状态，并随状态刷新：已停止、连接中、未入网、已连接（其他设备在线数，在线设备经直连/中继各几台）、

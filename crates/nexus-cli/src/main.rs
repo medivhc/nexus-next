@@ -51,6 +51,10 @@ fn main() {
         }
         std::process::exit(0);
     }
+    // 系统级保活安装（R146）：只动本机的服务定义，不需要运行时。
+    if let Cmd::Daemon { action: Some(action), .. } = &cli.cmd {
+        std::process::exit(nexus_cli::autostart::run(action, &data_dir, &mut Terminal));
+    }
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("无法启动运行时");
     let agent = match cli.agent.as_deref().map(load_agent).transpose() {
         Ok(a) => a,
@@ -62,6 +66,7 @@ fn main() {
     let code = rt.block_on(async {
         match &cli.cmd {
             Cmd::Daemon {
+                action: _,
                 name, local_only, preflight, relay, relay_only, no_discovery, rendezvous, serve_relay, relay_bind, gateway,
                 no_scheduling, agent_socket, proxy, tun, tun_net, anchor: anchor_args,
                 #[cfg(target_os = "linux")]
