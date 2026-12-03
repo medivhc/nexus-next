@@ -145,3 +145,87 @@ scenario! {
         assert_eq!(w.cli_ok("laptop", &["status"]).await["online"], true);
     },
 }
+
+scenario! {
+    name: management_connectivity_panel_controls_doctor_transit_and_gateway,
+    covers: "R121, R126, R132, R134, R135",
+    nodes: ["laptop", "home"],
+    sim: (pending "the native adapter opens an operating-system control endpoint"),
+    real: yes,
+    run: |w: World| async move {
+        w.network("laptop", &["home"]).await;
+        let admin_ctl = UnixCtl::new(&w.data_dir("laptop"), None);
+        let member_ctl = UnixCtl::new(&w.data_dir("home"), None);
+
+        // Doctor returns structured connectivity snapshot matching the local node.
+        let diag = query(&admin_ctl, request(json!({"operation":"connectivity_doctor","node":null}))).await.unwrap();
+        assert_eq!(diag["node"], "laptop");
+        assert!(diag["relays"].is_array());
+        assert!(diag["rendezvous"].is_array());
+        assert!(diag["peers"].as_array().unwrap().iter().any(|p| p["name"] == "home"));
+        assert_eq!(diag["transit"]["local_enabled"], false);
+        assert!(diag["readAt"].is_u64());
+
+        // Peer Transit two-key opt-in + admin authorization + disable.
+        let enabled = query(&member_ctl, request(json!({
+            "operation": "connectivity_transit_enable",
+            "max_connections": 4,
+            "max_bandwidth": "10MB/s",
+            "max_bytes": "1GB",
+            "max_duration": "30m"
+        }))).await.unwrap();
+        assert_eq!(enabled["transit"]["local_enabled"], true);
+        assert_eq!(enabled["transit"]["admin_authorized"], false);
+        assert_eq!(enabled["transit"]["limits"]["max_connections"], 4);
+        assert_eq!(enabled["transit"]["limits"]["max_bandwidth"], 10_000_000);
+        assert_eq!(enabled["transit"]["limits"]["max_bytes"], 1_000_000_000);
+        assert_eq!(enabled["transit"]["limits"]["max_duration_ms"], 1_800_000);
+
+        // Admin policy authorizes `home` to serve transit.
+        query(&admin_ctl, request(json!({
+            "operation": "connectivity_transit_policy",
+            "requests_allowed": true,
+            "servers_mode": "listed",
+            "servers_list": ["home"]
+        }))).await.unwrap();
+        let member_diag = query(&member_ctl, request(json!({"operation":"connectivity_doctor","node":null}))).await.unwrap();
+        assert_eq!(member_diag["transit"]["admin_authorized"], true);
+
+        let disabled = query(&member_ctl, request(json!({"operation":"connectivity_transit_disable"}))).await.unwrap();
+        assert_eq!(disabled["transit"]["local_enabled"], false);
+
+        // LAN Gateway toggle & ticket issuance.
+        let gw_before = query(&admin_ctl, request(json!({"operation":"connectivity_gateway_status"}))).await.unwrap();
+        assert_eq!(gw_before["enabled"], false);
+        let gw_on = query(&admin_ctl, request(json!({"operation":"connectivity_gateway_set","on":true}))).await.unwrap();
+        assert_eq!(gw_on["enabled"], true);
+        assert!(!gw_on["ticket"].as_str().unwrap_or_default().is_empty());
+        let gw_off = query(&admin_ctl, request(json!({"operation":"connectivity_gateway_set","on":false}))).await.unwrap();
+        assert_eq!(gw_off["enabled"], false);
+
+        // Negative input validation checks.
+        assert_eq!(
+            query(&admin_ctl, request(json!({
+                "operation": "connectivity_relay_add",
+                "url": "ftp://bad.example.com"
+            }))).await.unwrap_err().code,
+            "invalid_input"
+        );
+        assert_eq!(
+            query(&admin_ctl, request(json!({
+                "operation": "connectivity_transit_enable",
+                "max_connections": 2,
+                "max_bandwidth": "not-a-rate"
+            }))).await.unwrap_err().code,
+            "invalid_input"
+        );
+        assert_eq!(
+            query(&admin_ctl, request(json!({
+                "operation": "connectivity_transit_policy",
+                "servers_mode": "listed",
+                "servers_list": []
+            }))).await.unwrap_err().code,
+            "invalid_input"
+        );
+    },
+}
