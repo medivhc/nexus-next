@@ -389,6 +389,7 @@ mod tests {
                 rtt_ms: None,
                 path,
                 role,
+                profile: None,
             },
             is_self,
         }
