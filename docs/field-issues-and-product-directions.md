@@ -36,7 +36,7 @@
 - **现象**：racknerd 成员中继（`--serve-relay`，3344）拒绝一切探测，包括它自己所在网络的管理设备、甚至本机成员身份。
 - **根因**：`probe_relay_candidate` 先向中继提供方发 `RelayProbeAdmit` RPC 临时准入探测端点，但该 RPC **静默失败**（`let _ =`，nexus-runtime/src/connectivity.rs:1018），RPC 未送达时探测端点不在准入名单 → 握手被拒（nexus-fabric-iroh/src/pool.rs:212）。
 - **改进**：①admit RPC 失败时探测结果标注"准入失败"而非笼统"被拒"；②重试 admit；③把 `last_denied`（pool.rs Admission 已记录）暴露到 `relay ls`/管理端 events，拒绝原因可见；④回归测试：弱网（RPC 丢失）下成员中继探测仍可用。
-- **进展（2026-12-04）**：①② 已在 [PR #104](https://github.com/medivhc/nexus-next/pull/104)（`fix/field-issues-f6-f19-f20-f21`，待合入）实现（传输/超时失败重试 1 次，失败时返回独立 `admit` 步骤并写入 `relay.candidate.unhealthy` 事件）；③ `last_denied` 透出与 ④ 弱网回归测试仍待补齐，真机/公网验收 `NOT_RUN`。
+- **进展（2026-12-04）**：①② 经 [PR #104](https://github.com/medivhc/nexus-next/pull/104) 已合入 `main@be28052`（传输/超时失败重试 1 次，失败时返回独立 `admit` 步骤并写入 `relay.candidate.unhealthy` 事件）；③ `last_denied` 透出与 ④ 弱网回归测试仍待补齐，真机/公网验收 `NOT_RUN`。
 
 ### F7. `--serve-relay` 默认端口 3340 与同机锚点冲突
 - **现象**：同机跑锚点（`--anchor-dev 127.0.0.1:3340`）+ 成员中继时 daemon 起不来（Address in use），且报错后进程退出无提示。
@@ -96,19 +96,19 @@
 - **现象**：Muse 等直连固定 IP（等距端口段，如 x3861×6）的 App 在 clash 全局模式、订阅正常的情况下仍连不上；flows 显示 `unavailable_tun_target`（在进 clash 之前被 tun 层拒绝）。
 - **根因**：`tun_target`（nexus-runtime/src/lib.rs）只在 `Application`/`FullCapture` 路由下接受 `Host::Ip`，`FakeIp` 路由（无 app_routes 时 Android 默认）一律拒绝裸 IP。
 - **修法**：FakeIp 模式放宽 `Host::Ip` 条件，裸 IP 流量交给默认出口（clash/直连），与 0.5.0 行为对齐。**改动一行，建议 P0。**
-- **进展（2026-12-04）**：已在 [PR #104](https://github.com/medivhc/nexus-next/pull/104)（待合入）实现——`tun_target` 放行非 FakeIP 池的合法裸 IP（未分配 FakeIP 仍拒绝），UDP 侧对 `Host::Ip(_)` 放行直连并保留缓存 FakeIP 的 `fake_ip_direct_forbidden` 边界，单测已更新；待 CI 与真机验收。
+- **进展（2026-12-04）**：经 [PR #104](https://github.com/medivhc/nexus-next/pull/104) 已合入 `main@be28052`——`tun_target` 放行非 FakeIP 池的合法裸 IP（未分配 FakeIP 仍拒绝），UDP 侧对 `Host::Ip(_)` 放行直连并保留缓存 FakeIP 的 `fake_ip_direct_forbidden` 边界，单测已更新；待 CI 与真机验收。
 
 ### F20. app_routes 无兜底动作，"列一个 App = 杀掉其余全部"
 - **现象**：推送仅含 Edge（com.microsoft.emmx）的 app_routes 后，其余 App 流量（含 Google 推送 5228、MIUI 后台）被 `android_application_policy` 兜底 Reject，实测 21 条 blocked。
 - **根因**：①Android 侧开启本地代理引擎后处于 `capture.full = true, capture.strictApps = false`，`NexusVpnService.validateManagedApp` 未检查 `!current.strictApps`，导致推送受管 `app_routes` 时未触发 `vpn_rebuild`，全部连接持续以无 `app_id` 的 `TunRouting::FullCapture` 进入 `managed_route_layer` 触发全量 `Reject`（`nexus-runtime/src/managed_policy.rs:1249`）；②`managed_route_layer` 对共享 UID 等无 `app_id` 连接保持 fail-closed 拒绝，且 `selector` 尚无通配符兜底。
 - **修法**：①修复 Android `validateManagedApp` 在 `!current.strictApps` 时触发 `vpn_rebuild`；②selector 支持 `"*"` 兜底或 `PolicyConfig` 加 `default_app_action`；③文档明示"app_routes 非空且归属不明时 fail-closed"。**P0。**
-- **进展（2026-12-04）**：① Android `strictApps` 重建触发修复已在 [PR #104](https://github.com/medivhc/nexus-next/pull/104)（待合入）实现（保留未知/冲突 UID 的 fail-closed 红线）；② 通配符 `"*"` / `default_app_action` 策略扩展与真机验收仍待后续跟进。
+- **进展（2026-12-04）**：① Android `strictApps` 重建触发修复经 [PR #104](https://github.com/medivhc/nexus-next/pull/104) 已合入 `main@be28052`（保留未知/冲突 UID 的 fail-closed 红线）；② 通配符 `"*"` / `default_app_action` 策略扩展与真机验收仍待后续跟进。
 
 ### F21. flows 不记录 application_id，管理端无法验证分流
 - **现象**：flow trace 的 `application_id` 恒为 null，推了 Edge 策略后管理端无法确认"Edge 是否真走了 Exit"。
 - **根因**：`crates/nexus-android/src/lib.rs` 在 `full_capture = true && strict_app_mode = false` 时直接返回固定 `TunRouting::FullCapture`，未调用 `routeForConnection` 获取包名。
 - **修法**：flow trace 带 App 包名（隐私：管理端可见即可，成员/分享前端不可见）。**P1。**
-- **进展（2026-12-04）**：已在 [PR #104](https://github.com/medivhc/nexus-next/pull/104)（待合入）实现——Android `full_capture` 下始终调用 `app_router` 尽力归属 `app_id`（非严格模式下归属失败回退 `FullCapture` 不阻断流量）；待 CI 与真机验收。
+- **进展（2026-12-04）**：经 [PR #104](https://github.com/medivhc/nexus-next/pull/104) 已合入 `main@be28052`——Android `full_capture` 下始终调用 `app_router` 尽力归属 `app_id`（非严格模式下归属失败回退 `FullCapture` 不阻断流量）；待 CI 与真机验收。
 
 ### F22. 订阅无 rules 时 clash 引擎以 rule 模式运行，全部流量被丢
 - **现象**：手机 clash 引擎 running、订阅 52 节点正常、App 里选了节点，但所有连接失败——GLOBAL 选择器只作用于全局模式，而 runtime.yaml 是 `mode: rule` 且 rules 段为空 → 无任何流量匹配出去。
@@ -120,8 +120,8 @@
 
 | 级别 | 条目 | 当前状态（2026-12-04） |
 |---|---|---|
-| P0 | F4（池同步死循环+App 锚点入口）、F6（成员中继探测 bug）、F9/F10（升级原子性+服务化保活）、F19（FakeIp 裸 IP）、F20（app_routes 兜底/strictApps）、F22（空规则回退 global） | F22 核心已合入 `main`（#103）；F4 补拉/续流已合入 `main`（#102）；F6/F19/F20(Android)/F21 核心修复在 #104 待合入；F9/F10 与剩余增强项待实现 |
-| P1 | F1（长码优先）、F2（授权预授予+状态卡）、F5（异常中继告警）、F11（ssh 发现性）、F17（全网一屏）、F21（flows 记录 app_id） | F21 已在 #104 待合入；其余待实现 |
+| P0 | F4（池同步死循环+App 锚点入口）、F6（成员中继探测 bug）、F9/F10（升级原子性+服务化保活）、F19（FakeIp 裸 IP）、F20（app_routes 兜底/strictApps）、F22（空规则回退 global） | F22 核心已合入 `main`（#103）；F4 补拉/续流已合入 `main`（#102）；F6/F19/F20(Android)/F21 核心修复已合入 `main`（#104）；F9/F10 与剩余增强项待实现 |
+| P1 | F1（长码优先）、F2（授权预授予+状态卡）、F5（异常中继告警）、F11（ssh 发现性）、F17（全网一屏）、F21（flows 记录 app_id） | F21 已合入 `main`（#104）；其余待实现 |
 | P2 | F3、F7、F8、F12、F13、F14、F18 | F8 已通过显式双 `--relay` 缓解；其余待实现 |
 
 ## 正向确认（实测通过的能力）
