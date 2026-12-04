@@ -1311,6 +1311,19 @@ pub async fn open_desktop_service(
     Ok(OpenedService { address, launched, note })
 }
 
+fn approver_signer(signer: String) -> Result<String, Error> {
+    let signer = signer.trim();
+    if signer.is_empty() || signer.len() > 128 || signer.chars().any(char::is_control) {
+        return Err(Error::new("invalid_input", "请输入本网络的签发设备名"));
+    }
+    Ok(signer.to_owned())
+}
+
+fn valid_enrollment_confirmation(value: &str) -> bool {
+    value.len() == 9 && value.as_bytes()[4] == b'-' &&
+        value.bytes().enumerate().all(|(idx, byte)| idx == 4 || byte.is_ascii_alphanumeric())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1480,17 +1493,4 @@ mod tests {
         let app = aggregate_rule_hits(&flows, true);
         assert_eq!(app.get(&1), Some(&(1, 3000)));
     }
-}
-
-fn approver_signer(signer: String) -> Result<String, Error> {
-    let signer = signer.trim();
-    if signer.is_empty() || signer.len() > 128 || signer.chars().any(char::is_control) {
-        return Err(Error::new("invalid_input", "请输入本网络的签发设备名"));
-    }
-    Ok(signer.to_owned())
-}
-
-fn valid_enrollment_confirmation(value: &str) -> bool {
-    value.len() == 9 && value.as_bytes()[4] == b'-' &&
-        value.bytes().enumerate().all(|(idx, byte)| idx == 4 || byte.is_ascii_alphanumeric())
 }
