@@ -41,7 +41,7 @@ impl EnrollmentTransaction<'_> {
     fn audit(&self, queue: &mut EnrollmentQueue, request_id: RequestId) {
         if let Some(phone) = self.delegated_phone {
             if let Some(entry) = queue.audit.last_mut().filter(|entry| entry.request_id == Some(request_id)) {
-                entry.detail.push_str(&format!("；接受授权设备 {} 的签名裁决", phone.to_hex()));
+                entry.detail.push_str(&format!("；接受授权设备 {phone} 的签名裁决"));
             }
         }
     }
