@@ -78,6 +78,7 @@ test("browses a device, reads only its observed flow, and probes on explicit req
     };
     await page.addInitScript((data) => {
       window.testRequests = [];
+      window.flowFixture = data.flows;
       window.addEventListener("DOMContentLoaded", () => {
         const channel = new MessageChannel();
         channel.port1.onmessage = ({ data: raw }) => {
@@ -139,6 +140,20 @@ test("browses a device, reads only its observed flow, and probes on explicit req
     assert.match(await page.locator("main").innerText(), /命中规则\s+4/);
     assert.match(await page.locator("main").innerText(), /授权出口\s+jp/);
     assert.match(await page.locator("main").innerText(), /实际路径\s+中继 · via-anchor/);
+    const flowPanel = page.getByRole("region", { name: "实时连接归因" });
+    await page.getByRole("button", { name: /host~123:443/ }).click();
+    await page.evaluate(() => {
+      const original = window.flowFixture.flows[0];
+      window.flowFixture.flows.unshift({ ...original, flow_id: 18, target: "host~456:443" });
+    });
+    await page.getByRole("button", { name: /host~456:443/ }).waitFor();
+    assert.equal(await page.getByRole("heading", { name: "连接 #17" }).count(), 1);
+    await page.getByRole("button", { name: "暂停自动刷新" }).click();
+    await flowPanel.getByText(/自动刷新已暂停/).waitFor();
+    await page.evaluate(() => { window.flowFixture.flows.pop(); });
+    await page.getByRole("button", { name: "刷新连接" }).click();
+    await flowPanel.getByText("所选连接不在当前列表；请选择另一条连接。", { exact: true }).waitFor();
+    assert.equal(await page.getByRole("heading", { name: "连接 #18" }).count(), 0);
     await page.getByRole("textbox", { name: "按目标、应用或协议筛选" }).fill("udp");
     await page.getByText("没有匹配的连接。", { exact: true }).waitFor();
     await page.getByRole("button", { name: "规则诊断" }).click();

@@ -155,7 +155,7 @@ export function App() {
         {visited.has("enrollment") && <div hidden={tab !== "enrollment"}><EnrollmentPanel refresh={refresh} /></div>}
         {visited.has("connectivity") && <div hidden={tab !== "connectivity"}><ConnectivityPanel refresh={refresh} /></div>}
         {visited.has("proxy") && <div hidden={tab !== "proxy"}><ProxyEnginePanel refresh={refresh} /></div>}
-        {visited.has("flows") && <div hidden={tab !== "flows"}><Flows refresh={refresh} /></div>}
+        {visited.has("flows") && <div hidden={tab !== "flows"}><Flows refresh={refresh} active={tab === "flows"} onDoctor={() => selectTab("connectivity")} /></div>}
         {visited.has("rules") && <div hidden={tab !== "rules"}><Rules /></div>}
       </main>
     </div>
@@ -376,17 +376,47 @@ function ServiceDetail({ device, service }: { device: Device; service: Service }
   );
 }
 
-function Flows({ refresh }: { refresh: number }) {
-  const state = useRequest(() => query("flows", {}), [refresh]);
+function Flows({ refresh, active, onDoctor }: { refresh: number; active: boolean; onDoctor: () => void }) {
+  const [live, setLive] = useState(true);
+  const [visible, setVisible] = useState(() => !document.hidden);
+  const [poll, setPoll] = useState(0);
+  const state = useRequest(() => query("flows", {}), [refresh, poll]);
+  const [lastRead, setLastRead] = useState<number>();
+  useEffect(() => {
+    const update = () => setVisible(!document.hidden);
+    document.addEventListener("visibilitychange", update);
+    return () => document.removeEventListener("visibilitychange", update);
+  }, []);
+  useEffect(() => {
+    if (state.value !== undefined && !state.error && !state.refreshing) setLastRead(Date.now());
+  }, [state.value, state.error, state.refreshing]);
+  useEffect(() => {
+    if (!active || !visible || !live || state.refreshing || (!state.value && !state.error)) return;
+    // Schedule the next read after the last one settles to avoid stacking reads on a slow core.
+    const timer = window.setTimeout(() => setPoll((n) => n + 1), 3000);
+    return () => window.clearTimeout(timer);
+  }, [active, visible, live, state]);
   const [selection, setSelection] = useState<string>();
   const [filter, setFilter] = useState("");
   const [group, setGroup] = useState<"app" | "target">("app");
   return (
-    <section className="panel">
+    <section className="panel" aria-labelledby="flow-title">
+      <header className="flow-toolbar">
+        <div>
+          <h2 id="flow-title">实时连接归因</h2>
+          <p className="muted">本机最近的脱敏观测，不是规则预览或远端连接清单。</p>
+          <p className="muted">{state.error ? "刷新失败，保留上次数据" : live ? "约每 3 秒刷新" : "自动刷新已暂停"}{lastRead !== undefined && <> · 上次读取：{observationTime(lastRead)}</>}</p>
+        </div>
+        <div className="actions">
+          <button type="button" onClick={() => setLive((on) => !on)}>{live ? "暂停自动刷新" : "恢复自动刷新"}</button>
+          <button type="button" disabled={state.refreshing} onClick={() => setPoll((n) => n + 1)}>刷新连接</button>
+          <button type="button" onClick={onDoctor}>链路体检与事件</button>
+        </div>
+      </header>
       <Response state={state}>
         {({ flows }) => {
           const matches = flows.filter((flow) => [flow.target, flow.app_id, flow.protocol].some((item) => String(item ?? "").toLowerCase().includes(filter.trim().toLowerCase())));
-          const selected = matches.find((flow) => String(flow.flow_id) === selection) ?? matches[0];
+          const selected = selection === undefined ? matches[0] : matches.find((flow) => String(flow.flow_id) === selection);
           const groups = new Map<string, number>();
           for (const flow of matches) {
             const name = group === "app" ? flow.app_id ?? "未归属（共享 UID / 系统流量）" : flow.target ?? "未知目标";
@@ -414,14 +444,14 @@ function Flows({ refresh }: { refresh: number }) {
                   <ul className="choices" aria-label="连接列表">
                     {matches.map((flow) => (
                       <li key={String(flow.flow_id)}>
-                        <button type="button" className="choice" aria-pressed={flow.flow_id === selected.flow_id} onClick={() => setSelection(String(flow.flow_id))}>
+                        <button type="button" className="choice" aria-pressed={flow.flow_id === selected?.flow_id} onClick={() => setSelection(String(flow.flow_id))}>
                           <strong className="mono">{flow.target || "目标未记录"}</strong><span>{flow.protocol} · {flow.outcome}</span>
                         </button>
                       </li>
                     ))}
                   </ul>
                 ) : <p className="muted">{flows.length ? "没有匹配的连接。" : "还没有可显示的连接记录。"}</p>}
-                {selected && <FlowDetail flow={selected} />}
+                {selected ? <FlowDetail flow={selected} /> : selection !== undefined && <p className="muted">所选连接不在当前列表；请选择另一条连接。</p>}
               </div>
             </>
           );
