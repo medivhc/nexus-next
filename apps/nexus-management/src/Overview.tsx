@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { query } from "./api";
-import type { ConnectivityDiagnostics } from "./api";
+import type { ConnectivityDiagnostics, Device } from "./api";
 import { observationTime, pathKind } from "./shared/ServiceDiagnostics";
 import { Response, useRequest } from "./shared/request";
 import type { Load } from "./shared/request";
@@ -40,12 +40,7 @@ export function Overview({ refresh, onNavigate }: { refresh: number; onNavigate:
               <p className="overview-kpi">{`在线 ${online} / 共 ${all.length}`}</p>
               <ul className="overview-list">
                 {all.map((item) => (
-                  <li key={item.id}>
-                    <span className="mono">{item.name}</span>
-                    <Badge tone={item.online ? "teal" : "unknown"} dot>
-                      {item.online ? "在线" : "离线"}{item.isSelf ? " · 本机" : ""}
-                    </Badge>
-                  </li>
+                  <DeviceSummary key={item.id} device={item} />
                 ))}
               </ul>
               <ReadAt value={readAt} />
@@ -82,10 +77,34 @@ export function Overview({ refresh, onNavigate }: { refresh: number; onNavigate:
         <dl className="overview-pending">
           <dt>守护方式</dt><dd><Badge tone="unknown">未接入</Badge></dd>
           <dt>根身份恢复就绪</dt><dd><Badge tone="unknown">未接入</Badge></dd>
-          <dt>同机分组与能力标签</dt><dd><Badge tone="unknown">未接入</Badge></dd>
         </dl>
       </section>
     </section>
+  );
+}
+
+function DeviceSummary({ device }: { device: Device }) {
+  const host = device.host;
+  const same = device.sameHostAs ?? [];
+  const capabilities = device.capabilities;
+  const role = device.role === "admin" ? "管理员" : device.role === "member" ? "成员" : "未知";
+  const hostSource = host?.source === "manual" ? "手工标记" : host?.source === "machine" ? "设备上报" : null;
+  return (
+    <li className="overview-device">
+      <div className="overview-device-heading">
+        <span className="mono">{device.name}</span>
+        <Badge tone={device.online ? "teal" : "unknown"} dot>
+          {device.online ? "在线" : "离线"}{device.isSelf ? " · 本机" : ""}
+        </Badge>
+      </div>
+      <p className="metadata">
+        名册角色：{role}；能力：{capabilities == null ? "未知" : capabilities.join("、") || "无"}
+      </p>
+      <p className="metadata">
+        {hostSource && same.length ? `同机：${same.join("、")}（${hostSource}）`
+          : hostSource ? `未报告其他同机节点（${hostSource}）` : "同机归属：未知"}
+      </p>
+    </li>
   );
 }
 

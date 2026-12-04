@@ -40,8 +40,12 @@ async function withPage(viewport, failDoctor, run, hash = "", hasForwarding = fa
         devices: {
           readAt: now,
           devices: [
-            { id: "self-id", name: "home-linux", online: true, isSelf: true, kind: "linux", rttMs: null, observedAt: now },
-            { id: "vps-id", name: "sg-vps", online: true, isSelf: false, kind: "linux", rttMs: 41, observedAt: now },
+            { id: "self-id", name: "home-linux", online: true, isSelf: true, kind: "linux", rttMs: null, observedAt: now,
+              role: "admin", host: { source: "manual", id: "opaque-host-id", reason: null }, sameHostAs: ["sg-vps"],
+              capabilities: ["relay", "terminal"] },
+            { id: "vps-id", name: "sg-vps", online: true, isSelf: false, kind: "linux", rttMs: 41, observedAt: now,
+              role: "member", host: { source: "manual", id: "opaque-host-id", reason: null }, sameHostAs: ["home-linux"],
+              capabilities: [] },
             { id: "phone-id", name: "pixel-9", online: false, isSelf: false, kind: "android", rttMs: null, observedAt: null },
           ],
         },
@@ -142,6 +146,14 @@ test("groups pages into seven sections and opens on an honest overview", async (
     await self.getByText("home-linux", { exact: true }).waitFor();
     const devices = page.getByRole("region", { name: "设备概览" });
     await devices.getByText("在线 2 / 共 3", { exact: true }).waitFor();
+    const home = devices.getByRole("listitem").filter({ has: page.getByText("home-linux", { exact: true }) });
+    await home.getByText("名册角色：管理员；能力：relay、terminal").waitFor();
+    await home.getByText("同机：sg-vps（手工标记）").waitFor();
+    await devices.getByText("名册角色：成员；能力：无").waitFor();
+    const offline = devices.getByRole("listitem").filter({ has: page.getByText("pixel-9", { exact: true }) });
+    await offline.getByText("名册角色：未知；能力：未知").waitFor();
+    await offline.getByText("同机归属：未知").waitFor();
+    assert.equal(await devices.getByText("opaque-host-id", { exact: true }).count(), 0);
     const connectivity = page.getByRole("region", { name: "连通性概览" });
     await connectivity.getByText("rev #7", { exact: true }).waitFor();
     await connectivity.getByText("sg-primary", { exact: true }).waitFor();
@@ -162,7 +174,7 @@ test("groups pages into seven sections and opens on an honest overview", async (
 
     // Not-yet-wired sources are labelled honestly.
     const pending = page.getByRole("region", { name: "尚未接入" });
-    assert.equal(await pending.getByText("未接入", { exact: true }).count(), 3);
+    assert.equal(await pending.getByText("未接入", { exact: true }).count(), 2);
 
     // Cross-page jumps keep nav and heading in sync.
     await todo.getByRole("button", { name: "去审批" }).click();
