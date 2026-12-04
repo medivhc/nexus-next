@@ -57,7 +57,8 @@ jobs:
                   client.sendall(bytes(64))
                   assert stream.read(1) == b"", "unauthenticated request was not rejected"
           PY
-          target/debug/nexus init --name scout-ci
+          # This fixture creates a disposable off-network roster; never emit its recovery code.
+          target/debug/nexus init --skip-recovery-check --name scout-ci >/dev/null
           target/debug/nexus ls
       - name: Package Linux CI build
         run: |
