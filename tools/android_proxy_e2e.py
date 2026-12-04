@@ -369,6 +369,59 @@ def check_refusal_and_stop(device, records, refusal, echo, product_v1):
     device.probe(PROXY, "after-stop", echo, "direct-tcp", "direct-udp")
 
 
+def check_disconnected_network_selection(device):
+    """Exercise the actual settings button, service guard, and Android runtime directory."""
+    files = f"{APP}/files"
+    index = f"{files}/network-profiles.properties"
+    profile_id = "f17e0000-0000-4000-8000-000000000011"
+    directory = f"{files}/network-profiles/{profile_id}"
+    if device.shell(f"[ ! -e {index} ] && [ ! -e {directory} ] && echo clean", check=False) != "clean":
+        raise RuntimeError("多网络验收需要没有已保存档案的专用模拟器")
+
+    def tap(text):
+        x, y = wait_for(f"显示 {text}", lambda: device.text_position(text))
+        device.shell(f"input tap {x} {y}")
+
+    def active(profile):
+        return device.shell(f"grep -Fx {shlex.quote('active=' + profile)} {index}", check=False) == "active=" + profile
+
+    try:
+        content = (
+            f"version=1\nactive=legacy\nids=legacy,{profile_id}\n"
+            f"{profile_id}.network=Fixture\n{profile_id}.device=fixture-phone\n"
+        )
+        device.shell(f"mkdir -p {directory}; owner=$(stat -c '%u:%g' {files}); "
+                     f"printf %s {shlex.quote(content)} > {index}; "
+                     f"chown \"$owner\" {index} {directory} {files}/network-profiles; "
+                     f"chmod 700 {files}/network-profiles {directory}; chmod 600 {index}; "
+                     f"restorecon -R {files}/network-profiles {index}")
+        device.shell(f"am start -f 0x10008000 -n {NEXUS}/.MainActivity")
+        tap("已保存的网络")
+        tap("Fixture · fixture-phone")
+        tap("选择")
+        wait_for("已连接之前的网络保存为独立身份，选择 Fixture 不启动 VPN",
+                 lambda: active(profile_id) and not device.vpn_id())
+        device.shell(f"am start -f 0x10008000 -n {NEXUS}/.Automation "
+                     "--es name fixture-ignored --es relay off --ez discovery false")
+        wait_for("新档案的核心在独立目录就绪", lambda: device.vpn_id() and
+                 device.shell(f"[ -S {directory}/ctl.sock ] && echo ready", check=False) == "ready")
+        tap("已保存的网络")
+        tap("已有网络")
+        if not active(profile_id) or not device.vpn_id():
+            raise RuntimeError("运行中的 VPN 不允许切换档案")
+        device.shell(f"am start -f 0x10008000 -n {NEXUS}/.Automation --es action stop")
+        wait_for("已主动断开 Fixture", lambda: not device.vpn_id() and
+                 device.shell(f"[ ! -S {directory}/ctl.sock ] && echo stopped", check=False) == "stopped")
+        tap("已保存的网络")
+        tap("已有网络")
+        tap("选择")
+        wait_for("成功选择回原网络，保留两个数据目录", lambda: active("legacy") and
+                 device.shell(f"[ -d {directory} ] && echo kept", check=False) == "kept")
+    finally:
+        device.stop()
+        device.shell(f"rm -f {index}; rm -rf {directory}; rmdir {files}/network-profiles", check=False)
+
+
 def run(args, work, upstream):
     emulator = Emulator(args.sdk / "platform-tools/adb", args.serial, work, args.wifi)
     emulator.root()
@@ -394,6 +447,8 @@ def run(args, work, upstream):
         socks, refusal, echo = range(args.port_base, args.port_base + 3)
         with fixtures(socks, refusal, echo, args.local_http_port, upstream) as records:
             check_scenarios(emulator, records, socks, refusal, echo, args.product_v1)
+            if args.product_v1:
+                check_disconnected_network_selection(emulator)
     finally:
         emulator.shell(f"am force-stop {NEXUS}", check=False)
         for path, backup in backups:
