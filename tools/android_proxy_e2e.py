@@ -402,7 +402,7 @@ def check_disconnected_network_selection(device):
         wait_for("已连接之前的网络保存为独立身份，选择 Fixture 不启动 VPN",
                  lambda: active(profile_id) and not device.vpn_id())
         device.shell(f"am start -f 0x10008000 -n {NEXUS}/.Automation "
-                     "--es name fixture-ignored --es relay off --ez discovery false")
+                     "--es name fixture-ignored --es relay disabled --ez discovery false")
         wait_for("新档案的核心在独立目录就绪", lambda: device.vpn_id() and
                  device.shell(f"[ -S {directory}/ctl.sock ] && echo ready", check=False) == "ready")
         tap("已保存的网络")
