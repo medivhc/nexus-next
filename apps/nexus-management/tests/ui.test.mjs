@@ -204,7 +204,10 @@ test("manages enrollment invite, request, five-state queue, approve/reject/revok
     });
     const page = await browser.newPage({ viewport: { width: 1024, height: 900 } });
     const fixture = {
-      devices: { readAt: 1733000000000, devices: [] },
+      devices: { readAt: 1733000000000, devices: [
+        { id: "signer-id", name: "signer-fixture", role: "admin", online: false, isSelf: false },
+        { id: "member-id", name: "member-fixture", role: "member", online: true, isSelf: true },
+      ] },
       enrollment_list: {
         discovery_url: "http://127.0.0.1:8080",
         sync_error: null,
@@ -424,7 +427,11 @@ test("manages enrollment invite, request, five-state queue, approve/reject/revok
     // Queue shows device name, platform, fingerprint, provider, SAS
     const queue = page.getByRole("region", { name: "入网审批队列" });
     const delegated = page.getByRole("region", { name: "受委托审批普通设备" });
-    await delegated.getByLabel("签发设备").fill("signer-fixture");
+    const signer = delegated.getByLabel("签发设备");
+    await signer.getByRole("option", { name: "signer-fixture" }).waitFor({ state: "attached" });
+    assert.deepEqual(await signer.getByRole("option").allTextContents(), ["选择为本机授权的设备", "signer-fixture"]);
+    await signer.selectOption({ label: "signer-fixture" });
+    assert.equal(await page.evaluate(() => window.testRequests.filter((entry) => entry.request?.operation === "enrollment_approver_inbox").length), 0);
     await delegated.getByRole("button", { name: "查看委托收件箱" }).click();
     await delegated.getByText("delegated-fixture", { exact: true }).waitFor();
     await delegated.getByRole("button", { name: "核对并批准" }).click();

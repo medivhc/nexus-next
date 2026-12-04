@@ -1,13 +1,18 @@
 import { useState } from "react";
 import type { FormEvent } from "react";
 import { errorText, query } from "./api";
+import { Response, useRequest } from "./shared/request";
 import { observationTime } from "./shared/ServiceDiagnostics";
 
 type Inbox = Awaited<ReturnType<typeof readInbox>>;
 const readInbox = (signer: string) => query("enrollment_approver_inbox", { signer });
 
-export function DelegatedEnrollment() {
-  const [signer, setSigner] = useState("");
+export function DelegatedEnrollment({ refresh }: { refresh: number }) {
+  const devices = useRequest(() => query("devices", {}), [refresh]);
+  const administrators = (devices.value?.devices ?? []).filter((device) => device.role === "admin");
+  const [signerId, setSignerId] = useState("");
+  const signer = administrators.find((device) => device.id === signerId)?.name;
+  const [inboxSigner, setInboxSigner] = useState<string>();
   const [inbox, setInbox] = useState<Inbox>();
   const [selection, setSelection] = useState<{ id: string; approve: boolean }>();
   const [busy, setBusy] = useState(false);
@@ -16,14 +21,15 @@ export function DelegatedEnrollment() {
 
   async function load(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (busy || !signer.trim()) return;
+    if (busy || !signer) return;
     setBusy(true);
     setError("");
     setStatus("");
     setSelection(undefined);
     setInbox(undefined);
     try {
-      setInbox(await readInbox(signer.trim()));
+      setInbox(await readInbox(signer));
+      setInboxSigner(signer);
     } catch (e) {
       setError(errorText(e));
     } finally {
@@ -33,7 +39,7 @@ export function DelegatedEnrollment() {
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!selection || busy) return;
+    if (!selection || busy || !signer || signer !== inboxSigner) return;
     const row = inbox?.pending.find((item) => item.request_id === selection.id);
     if (!row) return;
     const sas = selection.approve ? String(new FormData(event.currentTarget).get("sas") ?? "").trim() : null;
@@ -47,7 +53,7 @@ export function DelegatedEnrollment() {
     setStatus("");
     try {
       const result = await query("enrollment_approver_submit", {
-        signer: signer.trim(), request_id: row.request_id, approve: selection.approve, sas,
+        signer, request_id: row.request_id, approve: selection.approve, sas,
       });
       setStatus(result.delivered
         ? (result.approved ? "签发设备已批准并送交发现服务。申请设备还需确认入网。" : "签发设备已拒绝并送交发现服务。")
@@ -64,16 +70,22 @@ export function DelegatedEnrollment() {
   return <section className="panel" aria-label="受委托审批普通设备">
     <h2>受委托审批普通设备</h2>
     <p className="muted">需先由管理员给本设备授权。由在线签发设备签发入网，手机不保存网络根密钥。</p>
-    <form onSubmit={(event) => void load(event)} className="actions rule-form">
-      <label className="field">签发设备<input required maxLength={128} value={signer} disabled={busy}
-        onChange={(event) => { setSigner(event.target.value); setInbox(undefined); setSelection(undefined); setError(""); setStatus(""); }} />
-      </label>
-      <button type="submit" disabled={busy}>查看委托收件箱</button>
-    </form>
+    <Response state={devices}>
+      {() => administrators.length ? <form onSubmit={(event) => void load(event)} className="actions rule-form">
+        <label className="field">签发设备
+          <select required value={signer ? signerId : ""} disabled={busy}
+            onChange={(event) => { setSignerId(event.target.value); setInbox(undefined); setSelection(undefined); setError(""); setStatus(""); }}>
+            <option value="">选择为本机授权的设备</option>
+            {administrators.map((device) => <option key={device.id} value={device.id}>{device.name}</option>)}
+          </select>
+        </label>
+        <button type="submit" disabled={busy || !signer}>查看委托收件箱</button>
+      </form> : <p className="muted">当前名册未报告管理员设备。</p>}
+    </Response>
     {busy && <p role="status">正在联系签发设备…</p>}
     {error && <p role="alert" className="notice">{error}</p>}
     {status && <p role="status">{status}</p>}
-    {inbox && <>
+    {inbox && signer && signer === inboxSigner && <>
       <p className="muted">本次授权有效至 {observationTime(inbox.grant_expires_at)}</p>
       {!inbox.pending.length && <p className="muted">没有待审批的普通设备。</p>}
       <ul className="rule-list">{inbox.pending.map((item) => <li key={item.request_id}>
