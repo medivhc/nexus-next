@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import { query } from "./api";
 import type { ConnectivityDiagnostics } from "./api";
-import { observationTime } from "./shared/ServiceDiagnostics";
+import { observationTime, pathKind } from "./shared/ServiceDiagnostics";
 import { Response, useRequest } from "./shared/request";
 import type { Load } from "./shared/request";
 import { Badge } from "./shared/ui";
@@ -57,6 +57,10 @@ export function Overview({ refresh, onNavigate }: { refresh: number; onNavigate:
 
       <Card title="连通性概览" state={doctor}>
         {(diag) => <ConnectivitySummary diag={diag} onOpen={() => onNavigate("connectivity")} />}
+      </Card>
+
+      <Card title="本机观测拓扑" state={doctor}>
+        {(diag) => <ObservedTopology diag={diag} />}
       </Card>
 
       <Card title="待办" state={enrollment}>
@@ -121,6 +125,49 @@ function ConnectivitySummary({ diag, onOpen }: { diag: ConnectivityDiagnostics; 
       </dl>
       <ReadAt value={diag.readAt ?? diag.at} />
       <button type="button" onClick={onOpen}>打开中继与转接设置</button>
+    </>
+  );
+}
+
+function ObservedTopology({ diag }: { diag: ConnectivityDiagnostics }) {
+  const active = (diag.peers ?? []).filter((peer) => peer.online && peer.active_path);
+  const relays = (diag.relays ?? []).filter((relay) => relay.connected);
+  const forwarding = diag.transit?.active ?? [];
+  return (
+    <>
+      <p className="muted">只显示本机观测到的路径，不代表全网拓扑。未观测到路径不等于设备离线。</p>
+      <h3>到对端的活跃路径</h3>
+      {!active.length ? <p className="muted">当前未观测到对端活跃路径。</p> : (
+        <ul className="overview-list overview-paths">
+          {active.map((peer) => (
+            <li key={peer.name}>
+              <span className="mono">{diag.node} → {peer.name}</span>
+              <Badge tone="teal">{peer.active_path === "transit" ? "同伴转接" : pathKind(peer.active_path)}</Badge>
+              <span className="metadata">RTT {peer.rtt_ms != null && Number.isFinite(peer.rtt_ms) && peer.rtt_ms >= 0
+                ? `${peer.rtt_ms} ms` : "未测"}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+      <h3>本机已连接的中继</h3>
+      <p className="muted">与某个中继相连，不代表上面的对端流量经过它。</p>
+      {!relays.length ? <p className="muted">当前未报告已连接的中继。</p> : (
+        <ul className="overview-list overview-paths">
+          {relays.map((relay) => <li key={relay.id}><span className="mono">{diag.node} → {relay.id}</span><Badge tone="teal">已连接</Badge></li>)}
+        </ul>
+      )}
+      <h3>本机承载的同伴转接</h3>
+      {!forwarding.length ? <p className="muted">当前没有报告经过本机的转接会话。</p> : (
+        <ul className="overview-list overview-paths">
+          {forwarding.map((session, index) => (
+            <li key={`${session.requester}:${session.target}:${session.started_at}:${index}`}>
+              <span className="mono">{session.requester} → {diag.node} → {session.target}</span>
+              <Badge tone="teal">承载中</Badge>
+            </li>
+          ))}
+        </ul>
+      )}
+      <ReadAt value={diag.readAt ?? diag.at} />
     </>
   );
 }

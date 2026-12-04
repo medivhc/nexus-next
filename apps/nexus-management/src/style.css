@@ -1624,6 +1624,17 @@ details .field {
   gap: 8px;
 }
 
+.overview-paths li {
+  justify-content: flex-start;
+  flex-wrap: wrap;
+}
+
+.overview-paths .mono {
+  flex: 1 1 12em;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .overview-facts,
 .overview-pending {
   display: grid;
