@@ -14,6 +14,7 @@ export function Overview({ refresh, onNavigate }: { refresh: number; onNavigate:
   const devices = useRequest(() => query("devices", {}), [refresh]);
   const doctor = useRequest(() => query("connectivity_doctor", { node: null }), [refresh]);
   const enrollment = useRequest(() => query("enrollment_list", {}), [refresh]);
+  const recovery = useRequest(() => query("local_recovery_readiness", {}), [refresh]);
   return (
     <section className="overview-grid" aria-label="总览">
       <Card title="本机节点" state={devices}>
@@ -71,12 +72,26 @@ export function Overview({ refresh, onNavigate }: { refresh: number; onNavigate:
         }}
       </Card>
 
+      <Card title="本机恢复就绪" state={recovery}>
+        {({ readiness }) => {
+          if (!readiness) return <p className="muted">本机没有网络签发身份，不适用。</p>;
+          const labels = { confirmed: "已核对恢复码", unconfirmed: "尚未核对恢复码", skipped: "已跳过核对", unknown: "未知" };
+          return <>
+            <Badge tone={readiness.state === "confirmed" ? "teal" : "unknown"}>{labels[readiness.state] ?? "未知"}</Badge>
+            <dl className="overview-facts">
+              <dt>最近生成</dt><dd>{observationTime(readiness.generated_at)}</dd>
+              <dt>最近核对</dt><dd>{observationTime(readiness.checked_at)}</dd>
+            </dl>
+            <p className="muted">这里只显示本机的恢复码核对记录，不代表分片备份或恢复演练已通过。</p>
+          </>;
+        }}
+      </Card>
+
       <section className="panel overview-card" aria-label="尚未接入">
         <h2>尚未接入</h2>
         <p className="muted">以下信息还没有后端数据源，接入前不显示任何推测值。</p>
         <dl className="overview-pending">
           <dt>守护方式</dt><dd><Badge tone="unknown">未接入</Badge></dd>
-          <dt>根身份恢复就绪</dt><dd><Badge tone="unknown">未接入</Badge></dd>
         </dl>
       </section>
     </section>

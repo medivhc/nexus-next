@@ -71,6 +71,9 @@ async function withPage(viewport, failDoctor, run, hash = "", hasForwarding = fa
             { name: "pixel-9", online: false, active_path: null, path_count: 1, rtt_ms: null, verdict: "unknown", evidence: "" },
           ], events: [],
         },
+        local_recovery_readiness: { readiness: failDoctor ? null : {
+          state: "unconfirmed", generated_at: now, checked_at: null,
+        } },
         enrollment_list: {
           discovery_url: null, sync_error: null, audit: [], readAt: now,
           records: [
@@ -127,7 +130,7 @@ test("the Android device entry opens the device list while keeping the terminal 
   }, "#devices");
 });
 
-// covers: R163, R121, R148
+// covers: R163, R121, R148, R145
 test("groups pages into seven sections and opens on an honest overview", async () => {
   await withPage({ width: 1280, height: 900 }, false, async (page) => {
     const nav = page.getByRole("navigation", { name: "管理导航" });
@@ -174,7 +177,10 @@ test("groups pages into seven sections and opens on an honest overview", async (
 
     // Not-yet-wired sources are labelled honestly.
     const pending = page.getByRole("region", { name: "尚未接入" });
-    assert.equal(await pending.getByText("未接入", { exact: true }).count(), 2);
+    assert.equal(await pending.getByText("未接入", { exact: true }).count(), 1);
+    const recovery = page.getByRole("region", { name: "本机恢复就绪" });
+    await recovery.getByText("尚未核对恢复码", { exact: true }).waitFor();
+    assert.match(await recovery.innerText(), /不代表分片备份或恢复演练已通过/);
 
     // Cross-page jumps keep nav and heading in sync.
     await todo.getByRole("button", { name: "去审批" }).click();
@@ -194,6 +200,7 @@ test("isolates a failed overview card and keeps every section reachable on a nar
   await withPage({ width: 390, height: 844 }, true, async (page, consoleErrors) => {
     const connectivity = page.getByRole("region", { name: "连通性概览" });
     await connectivity.getByRole("alert").filter({ hasText: "本机连通性服务未响应" }).waitFor();
+    await page.getByRole("region", { name: "本机恢复就绪" }).getByText("本机没有网络签发身份，不适用。").waitFor();
     await page.getByRole("region", { name: "设备概览" }).getByText("在线 2 / 共 3", { exact: true }).waitFor();
     await page.getByRole("region", { name: "待办" }).getByText("1 个入网申请待审批", { exact: true }).waitFor();
     assert.equal(await page.getByRole("region", { name: "总览" }).getByText(/^0$/).count(), 0);
