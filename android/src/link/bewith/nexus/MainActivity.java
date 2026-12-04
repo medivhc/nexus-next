@@ -550,10 +550,12 @@ public class MainActivity extends Activity {
         EditText network = new EditText(this);
         network.setSingleLine(true);
         network.setHint("给网络取一个本机显示名");
+        network.setContentDescription("staged_network_label");
         network.setFilters(new android.text.InputFilter[] {new android.text.InputFilter.LengthFilter(64)});
         EditText device = new EditText(this);
         device.setSingleLine(true);
         device.setHint("设备名（英文、数字、- 或 _）");
+        device.setContentDescription("staged_device_label");
         device.setFilters(new android.text.InputFilter[] {new android.text.InputFilter.LengthFilter(64)});
         if (pending != null) {
             network.setText(pending.profile.networkName);

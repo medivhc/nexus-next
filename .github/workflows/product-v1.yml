@@ -12,6 +12,7 @@ on:
       - tools/android_proxy_fixtures.py
       - tools/android_management_e2e.py
       - tools/android_remote_management_e2e.py
+      - tools/android_enrollment_e2e.py
       - tools/linux_remote_management_e2e.py
       - android/**
       - crates/nexus-cli/tests/service_health.rs
@@ -139,10 +140,18 @@ jobs:
           profiles=0
           python3 -u tools/android_proxy_e2e.py --profiles-only --serial emulator-5554 \
             --sdk "$ANDROID_HOME" 2>&1 | tee target/product-v1-profiles.log || profiles=$?
+          enrollment=0
+          cargo build --locked --release -p nexus-cli --bin nexus
+          cargo build --locked --release -p nexus-fabric-iroh --example local_relay
+          relay_host=$(ip -4 route get 192.0.2.1 | awk '{for(i=1;i<=NF;i++) if ($i=="src") {print $(i+1); exit}}')
+          test -n "$relay_host"
+          python3 -u tools/android_enrollment_e2e.py --profile-enrollment --serial emulator-5554 \
+            --relay-host "$relay_host" --bin target/release/nexus \
+            --relay-bin target/release/examples/local_relay 2>&1 | tee target/product-v1-profile-enrollment.log || enrollment=$?
           network=0
           python3 tools/product_v1_acceptance.py --case aosp --serial emulator-5554 \
             --sdk "$ANDROID_HOME" --report target/product-v1-aosp.json || network=$?
-          test "$profiles" -eq 0 && test "$network" -eq 0
+          test "$profiles" -eq 0 && test "$network" -eq 0 && test "$enrollment" -eq 0
       - name: Save Android evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -151,6 +160,7 @@ jobs:
           path: |
             target/product-v1-aosp.json
             target/product-v1-profiles.log
+            target/product-v1-profile-enrollment.log
 
   desktop:
     name: Product V1 desktop window (${{ matrix.os }})

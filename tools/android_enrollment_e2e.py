@@ -97,19 +97,19 @@ class Device:
     def shell(self, *args, check=True, timeout=60):
         return self.adb("shell", shlex.join(map(str, args)), check=check, timeout=timeout)
 
-    def nexus_raw(self, *args, timeout=45):
+    def nexus_raw(self, *args, timeout=45, data_dir=DATA):
         return subprocess.run(
             [
                 self.adb_bin, "-s", self.serial, "shell",
-                shlex.join(["env", f"NEXUS_DATA_DIR={DATA}", f"{self.remote}/nexus", *args, "--json"]),
+                shlex.join(["env", f"NEXUS_DATA_DIR={data_dir}", f"{self.remote}/nexus", *args, "--json"]),
             ],
             capture_output=True,
             text=True,
             timeout=timeout,
         )
 
-    def nexus(self, *args, check=True, timeout=45):
-        p = self.nexus_raw(*args, timeout=timeout)
+    def nexus(self, *args, check=True, timeout=45, data_dir=DATA):
+        p = self.nexus_raw(*args, timeout=timeout, data_dir=data_dir)
         if check and p.returncode != 0:
             raise RuntimeError(
                 f"Android nexus {' '.join(args)} 失败（{p.returncode}）\nSTDOUT: {p.stdout}\nSTDERR: {p.stderr}"
@@ -261,6 +261,100 @@ def host_fixture(stack, args, work, proof):
     return r_url, disc_url, admin, records
 
 
+def check_profile_enrollment(stack, args, work, device, old_admin, original_relay):
+    """A real second network, not a seeded profile or a fake joined report."""
+    directory = work / "second-network"
+    directory.mkdir()
+    relay, discovery, admin, _ = host_fixture(stack, args, directory, "profile-enrollment-fixture")
+    invite = admin("enroll", "invite", "--discovery", discovery)
+    old = device.shell("sha256sum", f"{DATA}/device_key", f"{DATA}/root_pub")
+    index = f"{DATA}/network-profiles.properties"
+    pending = f"{DATA}/network-profile-enrollment.properties"
+
+    def tap(text):
+        device.wait_tap(text, lambda v: v == text, timeout=40)
+
+    def shows(text):
+        return any(text in value for value in device.ui_values())
+
+    def no_vpn():
+        return not device.shell("sh", "-c", f"test -S {DATA}/ctl.sock && echo running", check=False)
+
+    device.shell("am", "start", "-W", "-f", "0x10008000", "-n", f"{APP}/.Automation", "--es", "action", "stop")
+    wait_for("先断开旧网络的 VPN", no_vpn, timeout=35)
+    tap("switch_network")
+    tap("验证入网邀请")
+    tap("preview_network_invite_input")
+    device.shell("input", "text", invite["invite"])
+    device.shell("input", "keyevent", "KEYCODE_BACK")
+    tap("验证")
+    wait_for("确认页显示签名发现服务", lambda: shows(discovery), timeout=25)
+    queue_before = len(admin("enroll", "list")["records"])
+    tap("继续申请")
+    tap("staged_network_label")
+    device.shell("input", "text", "SecondFixture")
+    tap("staged_device_label")
+    device.shell("input", "text", "second-phone")
+    device.shell("input", "keyevent", "KEYCODE_BACK")
+    assert len(admin("enroll", "list")["records"]) == queue_before, "only explicit submit may publish an enrollment"
+    tap("提交入网申请")
+    wait_for("Android 显示等待管理员审批", lambda: shows("等待管理员审批"), timeout=50)
+    record = next(row for row in admin("enroll", "list")["records"]
+                  if row["device_name"] == "second-phone" and row["status"] == "pending")
+    # Confirm the code locally and do not write it to CI logs.
+    assert shows(record["challenge_sas"])
+    assert not device.shell("cat", index, check=False), "an unapproved profile must not be indexed"
+    assert no_vpn() and device.shell("sha256sum", f"{DATA}/device_key", f"{DATA}/root_pub") == old
+    stage = device.shell("cat", pending)
+    match = re.search(r"(?m)^id=([a-f0-9-]{36})$", stage)
+    assert match, "missing staged profile identity"
+    profile = match.group(1)
+    staged_dir = f"{DATA}/network-profiles/{profile}"
+
+    tap("知道了")
+    signed = admin("enroll", "approve", record["request_id"])
+    assert signed["delivered"]
+    tap("switch_network")
+    tap("查看待入网申请")
+    wait_for("获批后 Android 验签并保存新网络", lambda: shows("新网络已保存"), timeout=50)
+    saved = device.shell("cat", index)
+    assert "active=legacy" in saved and profile in saved and no_vpn()
+    assert device.shell("sha256sum", f"{DATA}/device_key", f"{DATA}/root_pub") == old
+    assert device.shell("sha256sum", f"{staged_dir}/root_pub").split()[0] != old.splitlines()[1].split()[0]
+    assert len([r for r in old_admin("enroll", "list")["records"] if r["device_name"] == "second-phone"]) == 0
+
+    tap("知道了")
+    tap("switch_network")
+    tap("SecondFixture · second-phone")
+    tap("选择")
+    wait_for("只手动选网，不启动 VPN",
+             lambda: f"active={profile}" in device.shell("cat", index) and no_vpn(), timeout=35)
+    device.shell(
+        "am", "start", "-W", "-f", "0x10008000", "-n", f"{APP}/.Automation",
+        "--es", "name", "second-phone", "--es", "relay", relay,
+        "--ez", "discovery", "false", "--es", "rendezvous", "disabled",
+    )
+    received = wait_for("新档案真正连到第二个网络的管理员",
+                        lambda: (lambda status: status if status.get("online") else None)(
+                            device.nexus("status", "admin", data_dir=staged_dir, check=False)), timeout=55)
+    signed_admin = next(row for row in admin("ls")["devices"] if row["self"])
+    assert received["node_id"] == signed_admin["node_id"], "must connect to the new network, not the old admin"
+    device.shell("am", "start", "-W", "-f", "0x10008000", "-n", f"{APP}/.Automation", "--es", "action", "stop")
+    wait_for("断开第二个网络", lambda: not device.shell("sh", "-c", f"test -S {staged_dir}/ctl.sock && echo running", check=False), timeout=35)
+    tap("switch_network")
+    tap("已有网络")
+    tap("选择")
+    wait_for("切回旧档案", lambda: "active=legacy" in device.shell("cat", index), timeout=30)
+    device.shell(
+        "am", "start", "-W", "-f", "0x10008000", "-n", f"{APP}/.Automation",
+        "--es", "name", "phone", "--es", "relay", original_relay,
+        "--ez", "discovery", "false", "--es", "rendezvous", "disabled",
+    )
+    wait_for("旧档案身份仍正常运行", lambda: bool(device.nexus("status", check=False).get("name")), timeout=45)
+    assert device.shell("sha256sum", f"{DATA}/device_key", f"{DATA}/root_pub") == old
+    print("通过  多网络真入网：旧身份不变、已签名才保存、只手动切换并连接真实第二网络")
+
+
 def run(args, work):
     proof = "nexus-android-enroll-" + secrets.token_hex(6)
     remote = "/data/local/tmp/" + proof
@@ -402,6 +496,9 @@ def run(args, work):
         assert "head-health" in records, records
         print(f"通过  7. Android 入网后与 admin 跨容器连通（path={st['path']}, rtt={st['rtt_ms']}ms, ttfb={health.get('ttfb_ms')}ms）")
 
+        if args.profile_enrollment:
+            check_profile_enrollment(stack, args, work, device, admin, r_url)
+
         # 7. 宿主机管理员撤销 Android 设备 -> 验证 Android fail-closed
         rev = admin("enroll", "revoke", "phone", "--reason", "Android 容器验收撤销")
         assert rev["name"] == "phone" and rev["roster_version"] >= 2, rev
@@ -430,6 +527,7 @@ def main():
     parser.add_argument("--bin", type=Path, default=ROOT / "target/debug/nexus")
     parser.add_argument("--android-bin", type=Path, default=ROOT / "target/android/x86_64/nexus")
     parser.add_argument("--relay-bin", type=Path, default=ROOT / "target/debug/examples/local_relay")
+    parser.add_argument("--profile-enrollment", action="store_true", help="仅专用模拟器：验证第二个网络的真正入网")
     args = parser.parse_args()
     for key in ("apk", "bin", "android_bin", "relay_bin"):
         setattr(args, key, getattr(args, key).resolve(strict=True))
