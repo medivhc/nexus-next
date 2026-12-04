@@ -334,6 +334,8 @@ async fn relay_stream_continuity(mode: StandbyMode, fault: RelayFault) {
         }
     });
     let continuity = tokio::time::timeout(Duration::from_secs(14), async {
+        let mut consecutive_backup_acks = 0;
+        let mut first_backup_ack = None;
         for sequence in 2.. {
             echo_number(&mut original, sequence).await
                 .expect("单个中继故障后原流关闭，重拨不能算通过");
@@ -342,20 +344,41 @@ async fn relay_stream_continuity(mode: StandbyMode, fault: RelayFault) {
             let paths = a.managed_paths(target);
             assert!(paths.iter().any(|p| p.generation.as_ref().is_some_and(|(id, _)| *id == generation)),
                     "缓存已经换成新的 QUIC 连接");
-            if paths.iter().any(|p| p.selected == Some(true) && same_relay(&p.path.remote, &backup)) {
-                return injected_at.elapsed();
+            // The selected backup and the original generation must be the same
+            // record. A fresh connection on the backup is not continuity.
+            if paths.iter().any(|p|
+                p.selected == Some(true)
+                    && same_relay(&p.path.remote, &backup)
+                    && p.generation.as_ref().is_some_and(|(id, _)| *id == generation)
+            ) {
+                consecutive_backup_acks += 1;
+                let first = *first_backup_ack.get_or_insert_with(|| injected_at.elapsed());
+                if consecutive_backup_acks >= 3 {
+                    return (first, sequence);
+                }
+            } else {
+                consecutive_backup_acks = 0;
+                first_backup_ack = None;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         unreachable!()
     });
     let (original_result, fresh_result) = tokio::join!(continuity, fresh);
-    let original_recovery = original_result.expect("原流未在时限内由备用中继接管");
+    let (original_recovery, last_sequence) =
+        original_result.expect("原流未在时限内由备用中继稳定接管");
     let fresh_recovery = fresh_result.expect("新请求未恢复");
     assert!(a.managed_paths(target).iter().any(|p| p.generation.as_ref().is_some_and(|(id, _)| *id == generation)),
             "并发新 RPC 不得换掉原连接");
     assert!(fresh_recovery < Duration::from_secs(10), "新请求恢复超过 R127 门槛");
-    eprintln!("{mode:?}/{fault:?}: 原流恢复 {original_recovery:?}，最长回包间隔 {longest_gap:?}，新请求恢复 {fresh_recovery:?}");
+    eprintln!(
+        "R127_EVIDENCE environment=iroh-loopback mode={mode:?} fault={fault:?} \
+         same_connection=true same_stream=true consecutive_backup_acks=3 \
+         last_sequence={last_sequence} original_recovery_ms={} longest_ack_gap_ms={} fresh_recovery_ms={}",
+        original_recovery.as_millis(),
+        longest_gap.as_millis(),
+        fresh_recovery.as_millis()
+    );
     r2.shutdown().await.unwrap();
 }
 
