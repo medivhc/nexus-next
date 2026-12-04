@@ -35,7 +35,8 @@ impl<T: Transport, S: System> Node<T, S> {
             self.record_blocked_tun(dst, FlowProtocol::Udp, "unavailable_tun_target");
             return;
         };
-        let direct_allowed = matches!(routing, TunRouting::Application { .. } | TunRouting::FullCapture);
+        let direct_allowed = matches!(routing, TunRouting::Application { .. } | TunRouting::FullCapture)
+            || matches!(target.host, Host::Ip(_));
         let layered = self.managed_route_layer(&target, &routing);
         let mut trace = self.flow_trace_layered("tun", FlowProtocol::Udp, &target, routing.application_id(), &layered);
         let decision = layered.decision;
