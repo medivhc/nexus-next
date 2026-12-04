@@ -232,6 +232,7 @@ export interface ProxyEngineStatus {
   has_subscription_url: boolean;
   subscription_name: string | null;
   subscription_url_redacted: string | null;
+  has_custom_subscription_user_agent?: boolean;
   updated_at_ms: number | null;
   started_at_ms: number | null;
   restart_count: number;
@@ -460,7 +461,7 @@ type Commands = {
   discovery_migrate: { args: { url: string; pinned_ca_sha256?: string | null }; result: DiscoveryConfig };
   proxy_engine_status: { args: {}; result: ProxyEngineStatus };
   proxy_engine_import: {
-    args: { url?: string | null; yaml?: string | null; name?: string | null };
+    args: { url?: string | null; yaml?: string | null; name?: string | null; user_agent?: string | null };
     result: ProxyEngineImportResult;
   };
   proxy_engine_toggle: {

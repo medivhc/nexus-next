@@ -60,3 +60,7 @@ Android 从「设备与服务」入口打开时直接显示设备列表。从策
 | 管理端构建与 E2E | `CHROMIUM=<chromium> npm --prefix apps/nexus-management test` | `PASS(chromium)` 8/8（新增 `tests/shell.test.mjs` 2 例 + 既有回归 6 例） |
 | 需求追溯 | `python3 tools/check.py && python3 tools/check.py --self-test` | `PASS(local)` 138/138；`check.py` 现在也扫描 `apps/*/tests/*.mjs` 的 `covers` |
 | Android WebView 真机 | — | `NOT_RUN` |
+
+### 代理订阅下载兼容性
+
+Android「设备与服务 → 代理订阅 → 订阅下载高级选项」可为当前订阅 URL 指定服务商支持的 User-Agent，也可恢复 Nexus 默认值。用新设置成功导入后，同一 URL 的后续刷新沿用该设置；换订阅 URL 不继承，跨来源重定向也不用自定义值。HTTP 403 表示下载被拒，不代表 YAML 校验失败；先检查订阅有效性、网络出口和服务商支持的格式。订阅地址只显示脱敏来源，路径与查询中的凭据不展示。
