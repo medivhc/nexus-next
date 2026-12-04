@@ -5428,6 +5428,48 @@ pub async fn run_proxy_engine(
     }
 }
 
+/// Keep the preview offline and separate from legacy partially applying YAML import.
+fn preview_unified_route(
+    file: &std::path::Path,
+) -> Result<nexus_net_core::import::UnifiedClashPlan, String> {
+    use std::io::Read as _;
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Input {
+        rules: Vec<String>,
+        fixed_socks5: Vec<Binding>,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Binding {
+        group: String,
+        address: std::net::SocketAddr,
+    }
+
+    const MAX: u64 = 4 * 1024 * 1024;
+    let file = std::fs::File::open(file).map_err(|e| format!("无法打开预览文件：{e}"))?;
+    let mut bytes = Vec::new();
+    file.take(MAX + 1).read_to_end(&mut bytes)
+        .map_err(|e| format!("无法读取预览文件：{e}"))?;
+    if bytes.len() as u64 > MAX {
+        return Err("预览文件超过 4 MiB".into());
+    }
+    let input: Input = serde_json::from_slice(&bytes).map_err(|e| {
+        format!("无效的统一分流 JSON（第 {} 行，第 {} 列）", e.line(), e.column())
+    })?;
+    let mut fixed = std::collections::BTreeMap::new();
+    for binding in input.fixed_socks5 {
+        if fixed.insert(binding.group, binding.address).is_some() {
+            return Err("同一代理组不能重复绑定出口".into());
+        }
+    }
+    nexus_net_core::import::compile_unified_clash(&input.rules, &fixed).map_err(|e| match e.rule {
+        Some(i) => format!("第 {i} 条规则：{}", e.reason),
+        None => e.reason.to_string(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -5583,47 +5625,4 @@ mod tests {
         assert_eq!((shares[3]["revoked"].as_bool(), shares[3]["expired"].as_bool(), shares[3]["state"].as_str()), (Some(true), Some(false), Some("revoked")));
         assert_eq!((shares[4]["revoked"].as_bool(), shares[4]["expired"].as_bool(), shares[4]["state"].as_str()), (Some(true), Some(true), Some("revoked")));
     }
-}
-
-
-/// Keep the preview offline and separate from legacy partially applying YAML import.
-fn preview_unified_route(
-    file: &std::path::Path,
-) -> Result<nexus_net_core::import::UnifiedClashPlan, String> {
-    use std::io::Read as _;
-
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Input {
-        rules: Vec<String>,
-        fixed_socks5: Vec<Binding>,
-    }
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Binding {
-        group: String,
-        address: std::net::SocketAddr,
-    }
-
-    const MAX: u64 = 4 * 1024 * 1024;
-    let file = std::fs::File::open(file).map_err(|e| format!("无法打开预览文件：{e}"))?;
-    let mut bytes = Vec::new();
-    file.take(MAX + 1).read_to_end(&mut bytes)
-        .map_err(|e| format!("无法读取预览文件：{e}"))?;
-    if bytes.len() as u64 > MAX {
-        return Err("预览文件超过 4 MiB".into());
-    }
-    let input: Input = serde_json::from_slice(&bytes).map_err(|e| {
-        format!("无效的统一分流 JSON（第 {} 行，第 {} 列）", e.line(), e.column())
-    })?;
-    let mut fixed = std::collections::BTreeMap::new();
-    for binding in input.fixed_socks5 {
-        if fixed.insert(binding.group, binding.address).is_some() {
-            return Err("同一代理组不能重复绑定出口".into());
-        }
-    }
-    nexus_net_core::import::compile_unified_clash(&input.rules, &fixed).map_err(|e| match e.rule {
-        Some(i) => format!("第 {i} 条规则：{}", e.reason),
-        None => e.reason.to_string(),
-    })
 }

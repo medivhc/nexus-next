@@ -4603,6 +4603,7 @@ mod tests {
     use tokio::io::DuplexStream;
     use tokio::sync::Notify;
     mod dns_probe;
+    mod unified_routes;
     mod app_domain;
     mod managed_capture;
     mod proxy_udp;
