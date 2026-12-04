@@ -50,6 +50,10 @@ import org.json.JSONObject;
 public class NexusVpnService extends VpnService {
     static final String ACTION_START = "link.bewith.nexus.START";
     static final String ACTION_STOP = "link.bewith.nexus.STOP";
+    static final String ACTION_SELECT_NETWORK = "link.bewith.nexus.SELECT_NETWORK";
+    static final String EXTRA_EXPECTED_NETWORK = "expected_network";
+    static final String EXTRA_TARGET_NETWORK = "target_network";
+    static final String EXTRA_SELECTION_CALLBACK = "selection_callback";
     static final String VPN_ENABLED = "vpn_enabled";
     /** 按应用选出口（#43）：SharedPreferences 里 `app_route:<包名>` → 出口设备名或 SOCKS5 地址。 */
     static final String APP_ROUTE_PREFIX = "app_route:";
@@ -250,6 +254,9 @@ public class NexusVpnService extends VpnService {
     @Override
     public synchronized int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
+        if (ACTION_SELECT_NETWORK.equals(action)) {
+            return selectDisconnectedNetwork(intent, startId);
+        }
         if (ACTION_STOP.equals(action)) {
             settings(this).edit().putBoolean(VPN_ENABLED, false).apply();
             shutdown();
@@ -355,6 +362,53 @@ public class NexusVpnService extends VpnService {
             return START_NOT_STICKY;
         }
         return START_STICKY;
+    }
+
+    /** Selection never disconnects a VPN and never modifies system VPN settings. */
+    @SuppressWarnings("deprecation")
+    private int selectDisconnectedNetwork(Intent intent, int startId) {
+        android.os.ResultReceiver callback = intent.getParcelableExtra(EXTRA_SELECTION_CALLBACK);
+        boolean running = sRunning || tun != null || pendingStart != null || pendingRestart != null
+            || nativeRuntimeAlive() || nativeStopping();
+        String error = null;
+        try {
+            if (callback == null) error = "无效的网络选择请求";
+            else if (running) error = "VPN 还在运行或正在退出，断开后再选择网络";
+            else if (Build.VERSION.SDK_INT < 29 || isAlwaysOn() || isLockdownEnabled()) {
+                error = "当前 Android 或系统 VPN 设置不允许切换网络";
+            } else {
+                NetworkProfiles store = new NetworkProfiles(getFilesDir().toPath());
+                NetworkProfiles.Selection current = store.activeSelection();
+                String expected = intent.getStringExtra(EXTRA_EXPECTED_NETWORK);
+                String target = intent.getStringExtra(EXTRA_TARGET_NETWORK);
+                if (!current.profile.id.equals(expected)) throw new IOException("当前网络已经改变，请重新选择");
+                File destination = store.dataDir(target).toFile();
+                if (isManagedProfile(current.dataDir.toString()) || isManagedProfile(destination.getAbsolutePath())) {
+                    error = "受管理的 VPN 不支持在这里切换，请联系网络管理员";
+                } else {
+                    store.commitActive(expected, target);
+                    profile = null;
+                    approvals = null;
+                    policyNotices = null;
+                }
+            }
+        } catch (IOException | RuntimeException e) {
+            Log.w(TAG, "网络选择失败", e);
+            error = "无法选择这个网络，原选择未改变";
+        }
+        if (!running) stopSelfResult(startId);
+        if (callback != null) {
+            android.os.Bundle result = new android.os.Bundle();
+            if (error != null) result.putString("error", error);
+            callback.send(error == null ? 0 : 1, result);
+        }
+        return running ? START_STICKY : START_NOT_STICKY;
+    }
+
+    private static boolean isManagedProfile(String dataDir) {
+        // Check both persisted capture and application policy, without resetting either.
+        return !"null".equals(nativeManagedCapturePlan(dataDir, true))
+            || nativeManagedCapturePackages(dataDir).length != 0;
     }
 
     private synchronized void startLocalRebuildWhenReady() {

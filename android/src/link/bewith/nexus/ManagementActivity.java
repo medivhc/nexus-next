@@ -151,8 +151,21 @@ public final class ManagementActivity extends Activity {
         web.postWebMessage(new WebMessage("nexus-management-port", new WebMessagePort[] { ports[1] }), ORIGIN);
     }
 
+    private boolean stillOnSameNetwork() {
+        try {
+            return networkDataDir != null && networkDataDir.equals(
+                new NetworkProfiles(getFilesDir().toPath()).activeSelection().dataDir.toString());
+        } catch (java.io.IOException e) {
+            return false;
+        }
+    }
+
     private void runRequest(WebMessagePort port, int id, String kind, JSONObject request) {
         try {
+            if (!stillOnSameNetwork()) {
+                replyError(port, id, "state_changed", "网络已切换，请重新打开设备与服务");
+                return;
+            }
             String dataDir = networkDataDir;
             final String operation = request.optString("operation", "");
             String raw;
@@ -169,6 +182,10 @@ public final class ManagementActivity extends Activity {
                 @Override
                 public void run() {
                     if (bridge != port) return;
+                    if (!stillOnSameNetwork()) {
+                        finish();
+                        return;
+                    }
                     if ("open".equals(kind) && reply.optBoolean("ok")) launchService(reply.optJSONObject("data"));
                     if ("query".equals(kind) && "proxy_engine_toggle".equals(operation) && reply.optBoolean("ok")
                             && NexusVpnService.isVpnRunning()) {

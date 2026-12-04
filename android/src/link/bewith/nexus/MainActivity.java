@@ -94,6 +94,7 @@ public class MainActivity extends Activity {
     private String powerMode = "balanced";
     private Bundle launchExtras;
     private File networkDataDir;
+    private boolean selectingNetwork;
     private String lastOnlineSummary = "";
     private String lastJoinStateLabel = "";
     private String logFilterMode = "core";
@@ -405,11 +406,62 @@ public class MainActivity extends Activity {
                 String device = entry.deviceName.isEmpty() ? "" : " · " + entry.deviceName;
                 entries[i] = (entry.id.equals(saved.activeId) ? "当前 · " : "") + label + device;
             }
-            new AlertDialog.Builder(this).setTitle("已保存的网络").setItems(entries, null)
-                .setPositiveButton("关闭", null).show();
+            new AlertDialog.Builder(this).setTitle("已保存的网络")
+                .setItems(entries, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        NetworkProfiles.Profile target = saved.profiles.get(which);
+                        if (!target.id.equals(saved.activeId)) chooseDisconnectedNetwork(saved.activeId, target);
+                    }
+                }).setPositiveButton("关闭", null).show();
         } catch (IOException e) {
             Toast.makeText(this, "无法读取已保存的网络", Toast.LENGTH_LONG).show();
         }
+    }
+
+    private void chooseDisconnectedNetwork(String expected, NetworkProfiles.Profile target) {
+        if (selectingNetwork) return;
+        if (NexusVpnService.getVpnState() != NexusVpnService.STATE_DISCONNECTED) {
+            showVpnNote("请先手动断开 VPN，再选择网络。");
+            return;
+        }
+        new AlertDialog.Builder(this).setTitle("选择 " + (target.networkName.isEmpty() ? "已有网络" : target.networkName))
+            .setMessage("仅改变下次启动 VPN 时使用的网络。不删除设备身份，也不会自动连接。")
+            .setNegativeButton("取消", null)
+            .setPositiveButton("选择", new DialogInterface.OnClickListener() {
+                @Override
+                public void onClick(DialogInterface dialog, int which) {
+                    selectingNetwork = true;
+                    android.os.ResultReceiver result = new android.os.ResultReceiver(main) {
+                        @Override
+                        protected void onReceiveResult(int code, Bundle data) {
+                            if (isFinishing() || isDestroyed()) return;
+                            selectingNetwork = false;
+                            if (code == 0) {
+                                Toast.makeText(MainActivity.this, "已选择网络，点击启动 VPN 即可连接", Toast.LENGTH_LONG).show();
+                                recreate();
+                            } else {
+                                showVpnNote(data.getString("error", "未切换网络"));
+                            }
+                        }
+                    };
+                    Intent request = new Intent(MainActivity.this, NexusVpnService.class)
+                        .setAction(NexusVpnService.ACTION_SELECT_NETWORK)
+                        .putExtra(NexusVpnService.EXTRA_EXPECTED_NETWORK, expected)
+                        .putExtra(NexusVpnService.EXTRA_TARGET_NETWORK, target.id)
+                        .putExtra(NexusVpnService.EXTRA_SELECTION_CALLBACK, result);
+                    try {
+                        startService(request);
+                    } catch (RuntimeException e) {
+                        selectingNetwork = false;
+                        showVpnNote("无法开始选择网络，原选择未改变");
+                    }
+                }
+            }).show();
+    }
+
+    private void showVpnNote(String message) {
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show();
     }
 
     private void tick() {
@@ -654,7 +706,6 @@ public class MainActivity extends Activity {
                 show(title, "已加入网络");
                 show(message, "本机：" + s.optString("name") + " · 在线设备 " + onlineDev + "/" + totalDev + " 台");
                 show(devices, deviceList(devArr));
-                switchNetworkButton.setVisibility(View.VISIBLE);
                 break;
             case "joining":
                 lastJoinStateLabel = "待批准入网";
@@ -1030,7 +1081,7 @@ public class MainActivity extends Activity {
                 showNetworkProfiles();
             }
         });
-        netCard.addView(switchNetworkButton, btnLp);
+        vpnCard.addView(switchNetworkButton, btnLp);
 
         hideNetworkViews();
         show(title, "个人设备网络");
@@ -2596,7 +2647,7 @@ public class MainActivity extends Activity {
     }
 
     private void hideNetworkViews() {
-        for (View v : new View[] {title, message, shortCode, shortCodeActionsRow, qr, longCode, copyLongCodeBtn, renewButton, devices, switchNetworkButton}) {
+        for (View v : new View[] {title, message, shortCode, shortCodeActionsRow, qr, longCode, copyLongCodeBtn, renewButton, devices}) {
             v.setVisibility(View.GONE);
         }
     }
