@@ -41,6 +41,11 @@ pub enum Request {
     Devices {},
     Paths { device: String },
     Services { device: String },
+    LocalShares {},
+    LocalServicePublish { name: String, port: u16, protocol: String, confirmed: bool },
+    LocalShareRevoke { id: String, confirmed: bool },
+    LocalServiceRegistrations {},
+    LocalServiceRemove { name: String, revision: String, confirmed: bool },
     ServiceHealth { device: String, service: String, probe: bool },
     Flows {},
     RoutePreview { target: String },
@@ -291,6 +296,48 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
     }
     let request = match request {
         Request::Devices {} => CtlRequest::List,
+        Request::LocalShares {} => return read_local_shares(ctl).await,
+        Request::LocalServicePublish { name, port, protocol, confirmed } => {
+            let valid_name = name.len() <= 63
+                && name.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+                && name.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric)
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+            if !confirmed || !valid_name || port == 0 || !matches!(protocol.as_str(), "http" | "tcp") {
+                return Err(Error::new("invalid_input", "请确认服务名、TCP/HTTP 及 1–65535 的本机端口"));
+            }
+            return match call_local(ctl, CtlRequest::Publish {
+                name: name.clone(),
+                addr: std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                proto: protocol,
+                env: Vec::new(),
+            }).await? {
+                CtlResponse::Published { path } if path.rsplit_once('/').is_some_and(|(_, service)| service == name.as_str()) =>
+                    Ok(json!({"path": path})),
+                _ => Err(Error::new("invalid_state", "未能确认登记结果，请刷新本机服务列表")),
+            };
+        }
+        Request::LocalServiceRegistrations {} => CtlRequest::LocalServiceRegistrations,
+        Request::LocalServiceRemove { name, revision, confirmed } => {
+            if !confirmed {
+                return Err(Error::new("invalid_input", "请确认取消发布"));
+            }
+            let name = identifier(name)?;
+            let revision = revision.parse().map_err(|_| Error::new("invalid_input", "服务状态标识无效，请刷新"))?;
+            return match call_local(ctl, CtlRequest::LocalServiceRemove { name: name.clone(), revision }).await? {
+                CtlResponse::Ok => Ok(json!({"name": name, "removed": true})),
+                _ => Err(Error::new("invalid_state", "无法确认取消发布，请刷新本机服务")),
+            };
+        }
+        Request::LocalShareRevoke { id, confirmed } => {
+            if !confirmed || id.len() != 8 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(Error::new("invalid_input", "须确认撤销，且只接受本机分享编号，不接受分享链接"));
+            }
+            let id = id.to_ascii_lowercase();
+            return match call_local(ctl, CtlRequest::ShareRevoke { id: id.clone() }).await? {
+                CtlResponse::ShareRevoked(record) if record.id == id && record.revoked => Ok(json!({"id": id, "revoked": true})),
+                _ => Err(Error::new("invalid_state", "无法确认撤销结果，请刷新本机分享")),
+            };
+        }
         Request::Paths { device } => CtlRequest::Paths { device: Some(identifier(device)?) },
         Request::Services { device } => CtlRequest::Services { node: identifier(device)? },
         Request::ServiceHealth { device, service, probe } => CtlRequest::ServiceHealth {
@@ -984,6 +1031,35 @@ async fn app_rule_preview<C: Ctl>(ctl: &C, app: &str, draft: RuleDraft) -> Resul
     Ok((rule, value))
 }
 
+// R73 / R93: only the existing owner endpoint; no target node and no bearer URL.
+async fn read_local_shares<C: Ctl>(ctl: &C) -> Result<Value, Error> {
+    let CtlResponse::Shares(records) = call_local(ctl, CtlRequest::ShareList).await? else {
+        return Err(Error::new("invalid_state", "本机没有返回分享列表"));
+    };
+    let now = if records.is_empty() {
+        nexus_core_proto::Timestamp(0)
+    } else {
+        match call_local(ctl, CtlRequest::Status).await? {
+            CtlResponse::Status(status) => status.info
+                .ok_or_else(|| Error::new("invalid_state", "无法取得本机时间，不能判定分享状态"))?.now,
+            _ => return Err(Error::new("invalid_state", "无法取得本机时间，不能判定分享状态")),
+        }
+    };
+    let shares: Vec<_> = records.into_iter().map(|record| json!({
+        "id": record.id,
+        "kind": record.target.kind_str(),
+        "target": match &record.target {
+            nexus_wire::ShareTarget::Drive { ws, path } => format!("{ws}:{path}"),
+            nexus_wire::ShareTarget::Service { name } => name.clone(),
+            nexus_wire::ShareTarget::Terminal { session } => session.clone(),
+        },
+        "state": record.status_at(now).as_str(),
+        "expires_at": record.expires_at.0,
+        "remaining_uses": record.max_uses.map(|limit| limit.saturating_sub(record.uses)),
+    })).collect();
+    Ok(json!({"shares": shares}))
+}
+
 async fn read<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<Value, Error> {
     let response = call_local(ctl, request).await?;
     let read_at = SystemTime::now()
@@ -1043,6 +1119,12 @@ async fn read<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<Value, Error> {
             }).collect();
             Ok(json!({ "paths": paths, "readAt": read_at }))
         }
+        CtlResponse::LocalServiceRegistrations(rows) => Ok(json!({
+            "services": rows.into_iter().map(|row| json!({
+                "name": row.name, "port": row.port, "protocol": row.protocol,
+                "revision": row.revision.to_string(),
+            })).collect::<Vec<_>>(),
+        })),
         CtlResponse::Services { node, services } => {
             let services: Vec<_> = services
                 .into_iter()

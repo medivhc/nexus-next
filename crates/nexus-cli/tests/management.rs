@@ -229,3 +229,80 @@ scenario! {
         );
     },
 }
+
+scenario! {
+    name: native_management_lists_and_revokes_only_local_shares,
+    covers: "R73, R93",
+    nodes: ["laptop", "home"],
+    sim: (pending "the native adapter opens an operating-system control endpoint"),
+    real: yes,
+    run: |w: World| async move {
+        w.network("laptop", &["home"]).await;
+        let port = w.serve("home", Service::Http("share management fixture".into())).await.to_string();
+        w.cli_ok("home", &["publish", "web", "--port", &port, "--proto", "http"]).await;
+        let created = w.cli_ok("home", &["share", "create", "--service", "web", "--ttl", "1h", "--max-uses", "2"]).await;
+        let id = created["id"].as_str().unwrap();
+        let owner = UnixCtl::new(&w.data_dir("home"), None);
+        let other = UnixCtl::new(&w.data_dir("laptop"), None);
+        assert_eq!(query(&other, Request::LocalShares {}).await.unwrap(), json!({"shares":[]}));
+        let list = query(&owner, Request::LocalShares {}).await.unwrap();
+        assert_eq!(list["shares"][0]["state"], "active");
+        assert_eq!(list["shares"][0]["target"], "web");
+        assert_eq!(list["shares"][0]["remaining_uses"], 2);
+        assert!(list["shares"][0].get("url").is_none());
+        assert!(list["shares"][0].get("token").is_none());
+        let revoke = |confirmed| Request::LocalShareRevoke { id: id.into(), confirmed };
+        assert!(query(&owner, revoke(false)).await.is_err());
+        assert!(query(&other, revoke(true)).await.is_err());
+        assert_eq!(query(&owner, revoke(true)).await.unwrap(), json!({"id":id,"revoked":true}));
+        assert_eq!(query(&owner, Request::LocalShares {}).await.unwrap()["shares"][0]["state"], "revoked");
+    }
+}
+
+scenario! {
+    name: native_management_publishes_confirmed_loopback_service_without_overwriting,
+    covers: "R37, R121",
+    nodes: ["home", "laptop"],
+    sim: (pending "the native adapter opens an operating-system control endpoint"),
+    real: yes,
+    run: |w: World| async move {
+        w.network("home", &["laptop"]).await;
+        let port = w.serve("home", Service::Http("publish management fixture".into())).await;
+        let owner = UnixCtl::new(&w.data_dir("home"), None);
+        let publish = |port, protocol, confirmed| request(json!({
+            "operation": "local_service_publish", "name": "local-web",
+            "port": port, "protocol": protocol, "confirmed": confirmed
+        }));
+        assert!(query(&owner, publish(port, "http", false)).await.is_err());
+        assert!(query(&owner, publish(0, "http", true)).await.is_err());
+        assert!(query(&owner, publish(port, "udp", true)).await.is_err());
+        let list = || Request::Services { device: "home".into() };
+        assert_eq!(query(&owner, list()).await.unwrap()["services"], json!([]));
+        assert_eq!(query(&owner, publish(port, "http", true)).await.unwrap(), json!({"path":"home/local-web"}));
+        assert!(query(&owner, publish(port, "tcp", true)).await.is_err());
+        assert_eq!(query(&owner, list()).await.unwrap()["services"], json!([{"name":"local-web", "protocol":"http"}]));
+        assert_eq!(query(&owner, Request::LocalShares {}).await.unwrap(), json!({"shares":[]}));
+
+        let registrations = || Request::LocalServiceRegistrations {};
+        let listing = query(&owner, registrations()).await.unwrap();
+        let revision = listing["services"][0]["revision"].as_str().unwrap();
+        let cancel = |revision: &str, confirmed| Request::LocalServiceRemove {
+            name: "local-web".into(), revision: revision.into(), confirmed,
+        };
+        assert!(query(&owner, cancel(revision, false)).await.is_err());
+        let peer = UnixCtl::new(&w.data_dir("laptop"), None);
+        assert!(query(&peer, cancel(revision, true)).await.is_err());
+
+        assert!(matches!(
+            call(&owner, CtlRequest::Unpublish { name: "local-web".into() }).await.unwrap(),
+            CtlResponse::Ok
+        ));
+        query(&owner, publish(port, "http", true)).await.unwrap();
+        assert!(query(&owner, cancel(revision, true)).await.is_err());
+        let current = query(&owner, registrations()).await.unwrap();
+        let current = current["services"][0]["revision"].as_str().unwrap();
+        assert_ne!(current, revision);
+        assert_eq!(query(&owner, cancel(current, true)).await.unwrap(), json!({"name":"local-web", "removed":true}));
+        assert_eq!(query(&owner, list()).await.unwrap()["services"], json!([]));
+    },
+}
