@@ -148,17 +148,7 @@ jobs:
           if [[ "$RUN_ENROLLMENT_NOTICE" == true ]] || {
             [[ "$IS_PULL_REQUEST" == true ]] &&
             git diff --name-only HEAD^1 HEAD > target/product-v1-changed.txt &&
-            grep -Eq '^(tools/android_enrollment_e2e.py|android/src/link/bewith/nexus/EnrollmentNotice.java)
-      - name: Save Android evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: product-v1-aosp
-          path: |
-            target/product-v1-aosp.json
-            target/product-v1-enrollment-notice.log
-
- target/product-v1-changed.txt
+            grep -Exq 'tools/android_enrollment_e2e\.py|android/src/link/bewith/nexus/EnrollmentNotice\.java' target/product-v1-changed.txt
           }; then
             cargo build --locked --release -p nexus-cli --bin nexus
             cargo build --locked --release -p nexus-fabric-iroh --example local_relay
@@ -177,7 +167,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: product-v1-aosp
-          path: target/product-v1-aosp.json
+          path: |
+            target/product-v1-aosp.json
+            target/product-v1-enrollment-notice.log
 
   desktop:
     name: Product V1 desktop window (${{ matrix.os }})
