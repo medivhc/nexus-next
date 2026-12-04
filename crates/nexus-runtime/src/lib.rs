@@ -351,6 +351,7 @@ const KEY_ROUTES: &str = "routes";
 const KEY_ROUTES_LKG: &str = "routes_lkg";
 /// 未命中显式路由规则时的默认公网出站（R142）；缺省为直连。
 const KEY_DEFAULT_OUTBOUND: &str = "default-outbound-v1";
+const KEY_UNIFIED_ROUTES: &str = "unified-routes-v1";
 const KEY_DNS_RULES: &str = "dns_rules";
 const KEY_HTTP_RULES: &str = "http_rules";
 const KEY_EXIT: &str = "exit";
@@ -703,6 +704,7 @@ pub struct Node<T, S: System> {
     routes: RefCell<RouteTable>,
     /// 未命中显式路由规则时的默认公网出站（R142）。
     default_outbound: RefCell<Outbound>,
+    unified_routes: RefCell<Option<nexus_net_core::import::UnifiedClashPlan>>,
     dns_rules: RefCell<DnsRuleTable>,
     http_rules: RefCell<HttpRuleTable>,
     flows: RefCell<FlowRing>,
@@ -776,6 +778,9 @@ impl<T: Transport, S: System> Node<T, S> {
         let default_outbound = load::<_, Outbound>(&system, KEY_DEFAULT_OUTBOUND)?
             .filter(|o| route::validate_default_outbound(o).is_ok())
             .unwrap_or(Outbound::Direct);
+        let unified_routes = load::<_, nexus_net_core::import::UnifiedClashSnapshot>(&system, KEY_UNIFIED_ROUTES)?
+            .map(|snapshot| snapshot.compile().map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.reason)))
+            .transpose()?.flatten();
         let dns_rules = managed_policy.dns_rules();
         let policy_revision = managed_policy.revision;
         let http_rules = load::<_, HttpRuleTable>(&system, KEY_HTTP_RULES)?.unwrap_or_default();
@@ -806,6 +811,7 @@ impl<T: Transport, S: System> Node<T, S> {
             host_labels: RefCell::new(host_labels::HostLabels::load(&system)?),
             routes: RefCell::new(routes),
             default_outbound: RefCell::new(default_outbound),
+            unified_routes: RefCell::new(unified_routes),
             dns_rules: RefCell::new(dns_rules),
             http_rules: RefCell::new(http_rules),
             flows: RefCell::new(FlowRing::new(256)),
@@ -1816,6 +1822,8 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::DiscoveryMigrate { url, pinned_ca_sha256 } => {
                 self.discovery_migrate(&url, pinned_ca_sha256).await
             }
+            CtlRequest::UnifiedRoutesSet { input } => self.set_unified_routes(input),
+            CtlRequest::UnifiedRoutesStatus => Ok(self.unified_routes_status()),
             CtlRequest::RouteDefaultShow => Ok(CtlResponse::DefaultOutbound(self.default_outbound.borrow().clone())),
             CtlRequest::RouteDefaultSet { outbound } => self.route_default_set(outbound).map(CtlResponse::DefaultOutbound),
             CtlRequest::RecoveryStatus => self.recovery_status().map(CtlResponse::RecoveryReadiness),
@@ -1877,6 +1885,8 @@ impl<T: Transport, S: System> Node<T, S> {
                 | CtlRequest::RouteAppendIfUnchanged { .. }
                 | CtlRequest::RouteRemoveIfUnchanged { .. }
                 | CtlRequest::RouteDefaultSet { .. }
+                | CtlRequest::UnifiedRoutesSet { .. }
+                | CtlRequest::UnifiedRoutesStatus
                 | CtlRequest::HostGroupSet { .. }
                 | CtlRequest::ExitSet { .. }
                 | CtlRequest::ExitTag { .. }
@@ -3448,12 +3458,51 @@ impl<T: Transport, S: System> Node<T, S> {
         });
     }
 
+    fn legacy_route(&self, target: &Target) -> Decision {
+        route::decide_with_default(target, &self.routes.borrow().rules, &self.default_outbound.borrow())
+    }
+
+    /// The optional plan replaces only the legacy public fallback; it never
+    /// changes an explicit rule, a hard default, or a private name.
+    fn unified_decision(&self, target: &Target, legacy: &Decision) -> Option<(Option<u32>, Outbound)> {
+        let Decision::Default(default) = legacy else { return None; };
+        if nexus_net_core::app_route::is_hard(default) { return None; }
+        let state = self.unified_routes.borrow();
+        let plan = state.as_ref()?;
+        match route::decide_with_default(target, &plan.rules, &plan.default) {
+            Decision::Rule { index, outbound } => Some((Some(index as u32 + 1), outbound)),
+            Decision::Default(outbound) => Some((None, outbound)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn unified_explanation(&self, target: &Target, outbound: &Outbound) -> Option<RouteExplanation> {
+        let (index, selected) = self.unified_decision(target, &self.legacy_route(target))?;
+        (&selected == outbound).then_some(RouteExplanation::Unified { index, outbound: selected })
+    }
+
     pub(crate) fn decide_route(&self, target: &Target) -> Decision {
-        route::decide_with_default(
-            target,
-            &self.routes.borrow().rules,
-            &self.default_outbound.borrow(),
-        )
+        let legacy = self.legacy_route(target);
+        self.unified_decision(target, &legacy).map_or(legacy, |(_, outbound)| Decision::Default(outbound))
+    }
+
+    fn unified_routes_status(&self) -> CtlResponse {
+        let state = self.unified_routes.borrow();
+        CtlResponse::UnifiedRoutes { active: state.is_some(), rules: state.as_ref().map_or(0, |p| p.rules.len() as u32) }
+    }
+
+    fn set_unified_routes(&self, input: Option<nexus_net_core::import::UnifiedClashInput>) -> Result<CtlResponse, WireError> {
+        use nexus_net_core::import::UnifiedClashSnapshot;
+        let snapshot = UnifiedClashSnapshot { version: UnifiedClashSnapshot::VERSION, input };
+        let next = snapshot.compile().map_err(|e| err(ErrorCode::InvalidInput, match e.rule {
+            Some(index) => format!("第 {index} 条统一分流规则：{}", e.reason),
+            None => e.reason.to_owned(),
+        }))?;
+        save(&self.system, KEY_UNIFIED_ROUTES, &snapshot)
+            .map_err(|e| internal(format!("保存统一分流快照失败：{e}")))?;
+        *self.unified_routes.borrow_mut() = next;
+        self.policy_revision.set(self.policy_revision.get().saturating_add(1));
+        Ok(self.unified_routes_status())
     }
 
     fn route_default_set(&self, outbound: Outbound) -> Result<Outbound, WireError> {
@@ -3473,7 +3522,7 @@ impl<T: Transport, S: System> Node<T, S> {
             Decision::Service { device, service } => RouteExplanation::Service { device, service },
             Decision::BadInternalName => RouteExplanation::BadInternalName,
             Decision::Rule { index, .. } => RouteExplanation::Rule { index: index as u32 + 1, rule: rules[index].clone() },
-            Decision::Default(outbound) => RouteExplanation::Default { outbound },
+            Decision::Default(outbound) => self.unified_explanation(&t, &outbound).unwrap_or(RouteExplanation::Default { outbound }),
         })
     }
 
@@ -4728,7 +4777,7 @@ mod tests {
             Ok(false)
         }
         fn store_put(&self, key: &str, value: &[u8]) -> io::Result<()> {
-            if key == managed_policy::KEY_MANAGED_POLICY && self.0.fail_route_write.get() {
+            if (key == managed_policy::KEY_MANAGED_POLICY || key == KEY_UNIFIED_ROUTES) && self.0.fail_route_write.get() {
                 return Err(io::Error::other("写入失败"));
             }
             self.0.store.borrow_mut().insert(key.to_owned(), value.to_vec());

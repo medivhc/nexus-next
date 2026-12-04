@@ -57,3 +57,41 @@ async fn two_fixed_socks5_outbounds_are_selected_per_flow_without_cross_talk_or_
     assert!(node.open_outbound(&private, "socks5").await.is_err());
     assert!(node.system.0.tcp_targets.borrow().contains_key(&direct));
 }
+
+// covers: R100, R107, R150
+#[test]
+fn unified_activation_is_atomic_and_preserves_explicit_and_private_routes() {
+    use nexus_net_core::import::{UnifiedClashBinding, UnifiedClashInput, UnifiedClashSnapshot};
+    let new_node = |system| Node::new(TestTransport::default(), system, "test").unwrap();
+    let system = TestSystem(Rc::default());
+    let node = new_node(system.clone());
+    let target = |label| Target::parse(label).unwrap();
+    let jp = target("jp.test:443");
+    let alien = target("alien.test:443");
+    assert_eq!(node.decide_route(&alien), Decision::Default(Outbound::Direct));
+    node.route_add(Rule { matcher: route::Matcher::parse_domain_exact("blocked.test").unwrap(), outbound: Outbound::Reject }).unwrap();
+
+    let input = UnifiedClashInput {
+        rules: vec!["DOMAIN,jp.test,jp".into(), "MATCH,REJECT".into()],
+        fixed_socks5: vec![UnifiedClashBinding { group: "jp".into(), address: "127.0.0.1:18081".parse().unwrap() }],
+    };
+    assert!(matches!(node.set_unified_routes(Some(input)).unwrap(), CtlResponse::UnifiedRoutes { active: true, rules: 1 }));
+    let decision = Decision::Default(Outbound::Socks5("127.0.0.1:18081".into()));
+    assert_eq!(node.decide_route(&jp), decision);
+    assert_eq!(node.managed_route_layer(&jp, &TunRouting::Application { outbound: None, app_id: Some("browser.service".into()) }).decision, decision);
+    assert_eq!(node.decide_route(&alien), Decision::Default(Outbound::Reject));
+    assert!(matches!(node.decide_route(&target("blocked.test:443")), Decision::Rule { outbound: Outbound::Reject, .. }));
+    assert!(matches!(node.decide_route(&target("web.test.internal:443")), Decision::Service { .. }));
+    assert!(matches!(node.route_explain("jp.test:443").unwrap(), RouteExplanation::Unified { index: Some(1), .. }));
+
+    system.0.fail_route_write.set(true);
+    assert!(node.set_unified_routes(None).is_err());
+    assert_eq!(node.decide_route(&jp), decision);
+    system.0.fail_route_write.set(false);
+    let restored = new_node(system.clone());
+    assert_eq!(restored.decide_route(&jp), decision);
+    restored.set_unified_routes(None).unwrap();
+    assert_eq!(new_node(system.clone()).decide_route(&alien), Decision::Default(Outbound::Direct));
+    save(&system, KEY_UNIFIED_ROUTES, &UnifiedClashSnapshot { version: 999, input: None }).unwrap();
+    assert!(Node::new(TestTransport::default(), system, "test").is_err());
+}

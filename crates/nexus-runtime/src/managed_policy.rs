@@ -1279,13 +1279,17 @@ impl<T: Transport, S: System> Node<T, S> {
             .filter(|(_, rule)| rule.selector == selector)
             .map(|(index, rule)| (index, Rule { matcher: rule.matcher.clone(), outbound: rule.outbound.clone() }))
             .collect();
-        app_route::decide_layered(
+        let mut layered = app_route::decide_layered(
             target,
             &self.routes.borrow().rules,
             &self.default_outbound.borrow(),
             rules.iter().map(|(index, rule)| (*index, rule)),
             app_default.as_ref(),
-        )
+        );
+        if layered.layer == Layer::Global {
+            layered.decision = decision;
+        }
+        layered
     }
 
     /// 本机的交叉规则（R150）及应用此刻是否被接管。
@@ -1382,7 +1386,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 }
             }
             (Layer::AppDefault, Decision::Default(outbound)) => E::AppDefault { app: app.name().to_owned(), outbound, captured },
-            (_, Decision::Default(outbound)) => E::Default { outbound },
+            (_, Decision::Default(outbound)) => self.unified_explanation(&t, &outbound).unwrap_or(E::Default { outbound }),
         })
     }
 

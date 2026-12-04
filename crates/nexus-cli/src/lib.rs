@@ -1126,6 +1126,22 @@ pub enum RouteCmd {
         #[arg(long)]
         json: bool,
     },
+    /// 显式启用本机统一分流，替换未命中显式规则时的公网出站。
+    EnableUnified {
+        file: std::path::PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 恢复本机原有的公网默认出站。不会删除普通规则。
+    DisableUnified {
+        #[arg(long)]
+        json: bool,
+    },
+    /// 查看统一分流是否启用，不对代理监听做健康检查。
+    UnifiedStatus {
+        #[arg(long)]
+        json: bool,
+    },
     /// 从 Clash / Mihomo YAML 规则子集导入并输出审计报告（N1）
     Import {
         /// 规则文件路径
@@ -1884,6 +1900,15 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         }
         Cmd::Route { cmd: RouteCmd::App { cmd: RouteAppCmd::Ls { json } } } => (CtlRequest::RouteAppList, *json),
         Cmd::Route { cmd: RouteCmd::App { cmd: RouteAppCmd::Rm { index, json } } } => (CtlRequest::RouteAppRm { index: *index }, *json),
+        Cmd::Route { cmd: RouteCmd::EnableUnified { file, json } } => {
+            let input = match read_unified_input(file) {
+                Ok(input) => input,
+                Err(reason) => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &reason),
+            };
+            (CtlRequest::UnifiedRoutesSet { input: Some(input) }, *json)
+        }
+        Cmd::Route { cmd: RouteCmd::DisableUnified { json } } => (CtlRequest::UnifiedRoutesSet { input: None }, *json),
+        Cmd::Route { cmd: RouteCmd::UnifiedStatus { json } } => (CtlRequest::UnifiedRoutesStatus, *json),
         Cmd::Route { cmd: RouteCmd::PreviewUnified { file, json } } => {
             let plan = match preview_unified_route(file) {
                 Ok(plan) => plan,
@@ -3036,6 +3061,15 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 out
             }
         }
+        CtlResponse::UnifiedRoutes { active, rules } => {
+            if json {
+                doc(json!({ "schema": JSON_SCHEMA, "active": active, "rules": rules, "outbound_verified": false }))
+            } else if active {
+                format!("统一分流已启用：{rules} 条显式规则和终止 MATCH。未验证代理监听。\n")
+            } else {
+                "统一分流未启用。仍使用原有规则与默认出站。\n".into()
+            }
+        }
         CtlResponse::Explained(e) => {
             let (target, app) = match cmd {
                 Cmd::Route { cmd: RouteCmd::Explain { target, app, .. } } => (target.as_str(), app.as_deref()),
@@ -3052,6 +3086,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                         outbound_json(&rule.outbound, json!({ "rule": index, "match": rule.matcher.to_string() }))
                     }
                     RouteExplanation::Default { outbound } => outbound_json(outbound, json!({ "rule": null })),
+                    RouteExplanation::Unified { index, outbound } => outbound_json(outbound, json!({ "rule": null, "unified_rule": index, "unified": true })),
                     RouteExplanation::AppDomain { index, rule, captured, .. } => outbound_json(
                         &rule.outbound,
                         json!({ "rule": null, "app_rule": index, "match": rule.matcher.to_string(), "captured": captured }),
@@ -3078,6 +3113,10 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                         format!("{target} → {}（全局第 {index} 条规则：{}）", rule.outbound, rule.matcher)
                     }
                     RouteExplanation::Default { outbound } => format!("{target} → {outbound}（没有规则匹配，默认出站）"),
+                    RouteExplanation::Unified { index, outbound } => match index {
+                        Some(i) => format!("{target} → {outbound}（统一分流第 {i} 条）"),
+                        None => format!("{target} → {outbound}（统一分流终止 MATCH）"),
+                    },
                     RouteExplanation::AppDomain { app, index, rule, .. } => {
                         format!("{target} → {}（{app} 的应用规则第 {index} 条：{}）", rule.outbound, rule.matcher)
                     }
@@ -5432,6 +5471,13 @@ pub async fn run_proxy_engine(
 fn preview_unified_route(
     file: &std::path::Path,
 ) -> Result<nexus_net_core::import::UnifiedClashPlan, String> {
+    read_unified_input(file)?.compile().map_err(|e| match e.rule {
+        Some(i) => format!("第 {i} 条规则：{}", e.reason),
+        None => e.reason.to_string(),
+    })
+}
+
+fn read_unified_input(file: &std::path::Path) -> Result<nexus_net_core::import::UnifiedClashInput, String> {
     use std::io::Read as _;
 
     const MAX: u64 = 4 * 1024 * 1024;
@@ -5442,12 +5488,8 @@ fn preview_unified_route(
     if bytes.len() as u64 > MAX {
         return Err("预览文件超过 4 MiB".into());
     }
-    let input: nexus_net_core::import::UnifiedClashInput = serde_json::from_slice(&bytes).map_err(|e| {
+    serde_json::from_slice(&bytes).map_err(|e| {
         format!("无效的统一分流 JSON（第 {} 行，第 {} 列）", e.line(), e.column())
-    })?;
-    input.compile().map_err(|e| match e.rule {
-        Some(i) => format!("第 {i} 条规则：{}", e.reason),
-        None => e.reason.to_string(),
     })
 }
 

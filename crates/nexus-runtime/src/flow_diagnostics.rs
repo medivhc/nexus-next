@@ -224,6 +224,14 @@ impl<T: Transport, S: System> Node<T, S> {
         let mut trace = self.new_flow(target, protocol, ingress, app_id, kind, reason);
         trace.0.matched_rule_id = rule_index.map(|i| (i + 1) as u32);
         trace.0.matched_rule_kind = matched_rule_kind;
+        if !app_override
+            && let Decision::Default(outbound) = decision
+            && let Some(nexus_wire::RouteExplanation::Unified { index, .. }) = self.unified_explanation(target, outbound)
+        {
+            trace.0.decision_reason = if index.is_some() { "unified_rule" } else { "unified_match" }.into();
+            trace.0.matched_rule_id = index;
+            trace.0.matched_rule_kind = index.map(|_| "unified".into());
+        }
         trace
     }
 
