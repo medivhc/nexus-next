@@ -73,6 +73,7 @@ impl<T: Transport, S: System> Node<T, S> {
         direct_allowed: bool,
         trace: &mut FlowTrace,
     ) -> Result<UdpOutbound<S::Tcp, <T::Conn as Connection>::Stream>, ProxyFail> {
+        self.enforce_dns_policy_on_dial(target, trace)?;
         let outbound = match decision {
             Decision::Service { device, service } => {
                 return self.open_udp_service(&device, service, trace).await
@@ -109,15 +110,16 @@ impl<T: Transport, S: System> Node<T, S> {
                 })
                 .await
             }
-            Outbound::Socks5(upstream) => tokio::time::timeout(
-                PROXY_HANDSHAKE_TIMEOUT,
-                self.open_udp_socks(&upstream, target),
-            )
-            .await
-            .map_err(|_| ProxyFail::Unreachable(format!("上游代理 {upstream} 的 UDP 握手超时")))?
-            .map_err(|e| {
-                ProxyFail::Unreachable(format!("上游代理 {upstream} 的 UDP 转发失败：{e}"))
-            }),
+            Outbound::Socks5(upstream) => {
+                trace.note_upstream_boundary();
+                tokio::time::timeout(
+                    PROXY_HANDSHAKE_TIMEOUT,
+                    self.open_udp_socks(&upstream, target),
+                )
+                .await
+                .map_err(|_| ProxyFail::Unreachable(format!("上游代理 {upstream} 的 UDP 握手超时")))?
+                .map_err(|e| ProxyFail::Unreachable(format!("上游代理 {upstream} 的 UDP 转发失败：{e}")))
+            }
             Outbound::Direct if direct_allowed => {
                 let ips = match &target.host {
                     Host::Ip(ip) => vec![*ip],

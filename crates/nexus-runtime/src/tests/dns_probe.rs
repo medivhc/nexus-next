@@ -131,3 +131,42 @@ fn agents_cannot_probe() {
     assert_eq!(error.code, ErrorCode::Denied);
     assert!(error.message.contains("DNS"), "{}", error.message);
 }
+
+#[tokio::test]
+async fn dns_policy_blocks_explicit_proxy_and_cached_tun_destinations_before_dial() {
+    let node = node_in_network();
+    let host = "blocked.fixture.test";
+    let target = Target { host: Host::Name(host.into()), port: 443 };
+    // Simulate a DNS record retained by an application before the deny rule was added.
+    let fake = node.tun.borrow_mut().as_mut().unwrap().1.assign(host);
+    let destination = std::net::SocketAddr::new(fake.into(), 443);
+    *node.default_outbound.borrow_mut() = Outbound::Socks5("127.0.0.1:9999".into());
+    node.dns_rule_add(DnsRule {
+        id: "fixture-block".into(),
+        matcher: route::Matcher::parse_domain_exact(host).unwrap(),
+        action: DnsAction::BlockNxdomain,
+    }).unwrap();
+
+    let answer = node.dns_probe(host, true, QUICK).await.unwrap();
+    assert_eq!(answer.a.rcode, DnsProbeRcode::Nxdomain);
+    assert_eq!(answer.dns_rule, "block_nxdomain:fixture-block");
+    for ingress in ["socks5", "http"] {
+        assert!(matches!(node.open_outbound(&target, ingress).await, Err(ProxyFail::Rejected)));
+    }
+    let (_client, tun) = tokio::io::duplex(128);
+    node.serve_tun(Box::new(tun), destination, TunRouting::FullCapture).await;
+    let (_client, tun) = tokio::io::duplex(128);
+    node.serve_tun_udp(Box::new(tun), destination, TunRouting::FullCapture).await;
+
+    let flows = node.flow_records(8);
+    assert_eq!(flows.len(), 4, "{flows:?}");
+    for flow in &flows {
+        assert_eq!(flow.decision, "reject");
+        assert_eq!(flow.decision_reason, "dns_policy");
+        assert_eq!(flow.error_code.as_deref(), Some("dns_block_nxdomain"));
+        assert_eq!(flow.outcome, nexus_wire::flow::FlowOutcome::Blocked);
+        assert!(flow.path_scope.is_none());
+    }
+    assert!(flows.iter().any(|flow| flow.protocol == FlowProtocol::Udp));
+    assert!(flows.iter().any(|flow| flow.ingress == "tun" && flow.protocol == FlowProtocol::Tcp));
+}

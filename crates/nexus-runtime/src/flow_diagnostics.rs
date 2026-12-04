@@ -144,6 +144,19 @@ impl FlowTrace {
         self.0.error_code = Some(code.into());
     }
 
+    pub(crate) fn block_by_dns(&mut self, code: &'static str) {
+        self.0.decision = "reject".into();
+        self.0.decision_reason = "dns_policy".into();
+        // The route matcher result is not a rule that was actually executed.
+        self.0.matched_rule_id = None;
+        self.0.matched_rule_kind = Some("dns".into());
+        self.blocked(code);
+    }
+
+    pub(crate) fn note_upstream_boundary(&mut self) {
+        self.detail("交给 SOCKS5 上游；其下游规则和实际代理节点未确认");
+    }
+
     pub(crate) fn failure(&mut self, failure: &ProxyFail) {
         // Explicit fail-closed dispositions have already recorded a specific error.
         if self.0.error_code.is_some() {

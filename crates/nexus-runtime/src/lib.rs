@@ -3566,6 +3566,19 @@ impl<T: Transport, S: System> Node<T, S> {
         })
     }
 
+    /// Apply the same name policy to known destinations before any outbound dial.
+    /// A caller-provided IP has no trustworthy hostname and must not be reverse-guessed.
+    fn enforce_dns_policy_on_dial(&self, target: &Target, trace: &mut FlowTrace) -> Result<(), ProxyFail> {
+        let Host::Name(name) = &target.host else { return Ok(()) };
+        let code = match dns_policy::evaluate_dns(name, &self.dns_rules.borrow().rules) {
+            DnsDecision::BlockedNxdomain { .. } => "dns_block_nxdomain",
+            DnsDecision::BlockedNodata { .. } => "dns_block_nodata",
+            _ => return Ok(()),
+        };
+        trace.block_by_dns(code);
+        Err(ProxyFail::Rejected)
+    }
+
     /// 名字服务：服务的名字和规则里不直连的域名给本机临时地址，其余照常解析。
     async fn answer_dns(&self, raw: &[u8], full_capture: bool) -> Vec<u8> {
         let Some(q) = dns::parse_query(raw) else {
@@ -3875,6 +3888,7 @@ impl<T: Transport, S: System> Node<T, S> {
         decision: Decision,
         trace: &mut FlowTrace,
     ) -> Result<Upstream<S::Tcp, <T::Conn as Connection>::Stream>, ProxyFail> {
+        self.enforce_dns_policy_on_dial(target, trace)?;
         let outbound = match decision {
             Decision::Service { device, service } => return self.open_service(&device, &service, trace).await,
             Decision::BadInternalName => {
@@ -3897,7 +3911,10 @@ impl<T: Transport, S: System> Node<T, S> {
                 Ok(up)
             }
             Outbound::Adaptive(exits) => self.open_adaptive(&exits, target, trace).await,
-            Outbound::Socks5(upstream) => self.open_upstream(&upstream, target).await,
+            Outbound::Socks5(upstream) => {
+                trace.note_upstream_boundary();
+                self.open_upstream(&upstream, target).await
+            }
             Outbound::Policy(name) => self.via_exit_policy(&name, trace, |device| async move { self.open_exit(&device, target).await }).await,
         }
     }
