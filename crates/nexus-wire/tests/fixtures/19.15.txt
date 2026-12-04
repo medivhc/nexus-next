@@ -1,0 +1,3 @@
+# 协议 19.15 新增的手机审批收件箱消息编码
+request.enrollment_approver_inbox 2a
+response.enrollment_approver_inbox 1b050505050505050505050505050505056400

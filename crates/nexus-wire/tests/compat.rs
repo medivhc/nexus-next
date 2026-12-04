@@ -173,6 +173,7 @@ fn request_samples() -> Vec<(&'static str, Request)> {
         Request::Managed(management::ManagedRequest::GetCapabilities),
         Request::Connectivity(connectivity::ConnectivityRequest::TransitDial { target: node(3), ttl_ms: 60_000 }),
         Request::NodeProfile,
+        Request::EnrollmentApproverInbox,
     ];
     all.into_iter()
         .map(|r| {
@@ -219,6 +220,7 @@ fn request_samples() -> Vec<(&'static str, Request)> {
                 Request::Managed(_) => "request.managed",
                 Request::Connectivity(_) => "request.connectivity",
                 Request::NodeProfile => "request.node_profile",
+                Request::EnrollmentApproverInbox => "request.enrollment_approver_inbox",
             };
             (name, r)
         })
@@ -315,6 +317,11 @@ fn response_samples() -> Vec<(&'static str, Response)> {
             capabilities: vec!["exit".into(), "storage".into()],
             observed_at: Timestamp(9_500),
         }),
+        Response::EnrollmentApproverInbox(EnrollmentApproverInbox {
+            grant_id: nexus_core_proto::enrollment::GrantId([5; 16]),
+            grant_expires_at: Timestamp(100),
+            pending: Vec::new(),
+        }),
     ];
     all.into_iter()
         .map(|r| {
@@ -346,6 +353,7 @@ fn response_samples() -> Vec<(&'static str, Response)> {
                 Response::Managed(_) => "response.managed",
                 Response::Connectivity(_) => "response.connectivity",
                 Response::NodeProfile(_) => "response.node_profile",
+                Response::EnrollmentApproverInbox(_) => "response.enrollment_approver_inbox",
             };
             (name, r)
         })
