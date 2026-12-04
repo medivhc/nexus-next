@@ -553,7 +553,7 @@ impl Request {
             Request::WithReason { body, .. } => body.class(),
             Request::ApprovalRules | Request::SvcHealth { .. } | Request::Managed(_) => TrafficClass::Interactive,
             #[cfg(not(target_arch = "wasm32"))]
-            Request::Connectivity(_) | Request::NodeProfile => TrafficClass::Interactive,
+            Request::Connectivity(_) | Request::NodeProfile | Request::EnrollmentApproverInbox => TrafficClass::Interactive,
         }
     }
 }

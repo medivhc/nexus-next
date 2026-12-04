@@ -129,7 +129,12 @@ impl<T: Transport, S: System> Node<T, S> {
         let roster = self.roster().ok_or_else(|| err(ErrorCode::InvalidState, "本机没有名册"))?;
         let admin = roster.device_by_name(signer).filter(|d| d.role == DeviceRole::Admin)
             .ok_or_else(|| err(ErrorCode::NotFound, "没有找到该网络的签发管理设备"))?;
-        match self.request_once(admin.node_id, Proto::Rpc, Principal::Device, Request::EnrollmentApproverInbox).await? {
+        let (response, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            self.request_once(admin.node_id, Proto::Rpc, Principal::Device, Request::EnrollmentApproverInbox),
+        ).await.map_err(|_| err(ErrorCode::Unreachable, "入网收件箱请求超时"))?
+            .map_err(|e| err(ErrorCode::Unreachable, format!("无法读取入网收件箱：{e}")))?;
+        match response {
             Response::EnrollmentApproverInbox(inbox) => Ok(CtlResponse::EnrollmentApproverInbox(inbox)),
             Response::Error(error) => Err(error),
             _ => Err(err(ErrorCode::InvalidState, "对方版本不支持手机入网审批收件箱")),
