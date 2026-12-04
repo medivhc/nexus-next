@@ -620,6 +620,20 @@ impl PkarrRelayClient {
         Self::with_proxy(pkarr_relay_url, tls_config, dns_resolver, None)
     }
 
+    /// Creates a PKARR client with the endpoint's TLS, DNS and explicit proxy settings.
+    #[cfg(not(wasm_browser))]
+    pub fn for_endpoint(
+        pkarr_relay_url: Url,
+        endpoint: &Endpoint,
+    ) -> Result<Self, crate::endpoint::EndpointError> {
+        Ok(Self::with_proxy(
+            pkarr_relay_url,
+            endpoint.tls_config().clone(),
+            endpoint.dns_resolver()?.clone(),
+            endpoint.proxy_url().cloned(),
+        ))
+    }
+
     /// Creates a [`PkarrRelayClient`] that sends its requests through `proxy_url`, if set.
     #[cfg(not(wasm_browser))]
     pub(crate) fn with_proxy(
@@ -634,7 +648,7 @@ impl PkarrRelayClient {
                 Ok(proxy) => builder = builder.proxy(proxy),
                 // reqwest only rejects unsupported schemes. The relay client
                 // and net_report fail on such a proxy too, at connect time.
-                Err(err) => warn!(%proxy_url, "ignoring invalid proxy url for pkarr: {err:#}"),
+                Err(_) => warn!("ignoring invalid proxy URL for PKARR"),
             }
         }
         let http_client = builder.build().expect("failed to create reqwest client");
