@@ -401,17 +401,20 @@ def check_disconnected_network_selection(device):
         tap("选择")
         wait_for("已连接之前的网络保存为独立身份，选择 Fixture 不启动 VPN",
                  lambda: active(profile_id) and not device.vpn_id())
-        device.shell(f"am start -f 0x10008000 -n {NEXUS}/.Automation "
+        device.shell(f"appops set {NEXUS} ACTIVATE_VPN allow; "
+                     f"am start -f 0x10008000 -n {NEXUS}/.Automation "
                      "--es name fixture-ignored --es relay disabled --ez discovery false")
         wait_for("新档案的核心在独立目录就绪", lambda: device.vpn_id() and
                  device.shell(f"[ -S {directory}/ctl.sock ] && echo ready", check=False) == "ready")
+        device.shell(f"am start -f 0x10008000 -n {NEXUS}/.MainActivity")
         tap("已保存的网络")
         tap("已有网络")
-        if not active(profile_id) or not device.vpn_id():
+        if device.text_position("选择") or not active(profile_id) or not device.vpn_id():
             raise RuntimeError("运行中的 VPN 不允许切换档案")
         device.shell(f"am start -f 0x10008000 -n {NEXUS}/.Automation --es action stop")
         wait_for("已主动断开 Fixture", lambda: not device.vpn_id() and
                  device.shell(f"[ ! -S {directory}/ctl.sock ] && echo stopped", check=False) == "stopped")
+        device.shell(f"am start -f 0x10008000 -n {NEXUS}/.MainActivity")
         tap("已保存的网络")
         tap("已有网络")
         tap("选择")
@@ -447,8 +450,6 @@ def run(args, work, upstream):
         socks, refusal, echo = range(args.port_base, args.port_base + 3)
         with fixtures(socks, refusal, echo, args.local_http_port, upstream) as records:
             check_scenarios(emulator, records, socks, refusal, echo, args.product_v1)
-            if args.product_v1:
-                check_disconnected_network_selection(emulator)
     finally:
         emulator.shell(f"am force-stop {NEXUS}", check=False)
         for path, backup in backups:
@@ -462,6 +463,20 @@ def run(args, work, upstream):
             emulator.adb("uninstall", package, check=False)
 
 
+def run_profiles_only(args, work):
+    emulator = Emulator(args.sdk / "platform-tools/adb", args.serial, work, args.wifi)
+    emulator.root()
+    emulator.adb("install", "-r", "-g", args.apk, timeout=180)
+    emulator.stop()
+    emulator.shell(f"set -e; mkdir {emulator.remote}; mkdir -p {APP}/files; "
+                   f"chown \"$(stat -c '%u:%g' {APP})\" {APP}/files; restorecon {APP}/files")
+    try:
+        check_disconnected_network_selection(emulator)
+    finally:
+        emulator.shell(f"am force-stop {NEXUS}; rm -f {emulator.remote}/management.xml; "
+                       f"rmdir {emulator.remote}", check=False)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--serial", default="emulator-5554", help="专用 AOSP Android Emulator 的 adb 序列号")
@@ -470,7 +485,9 @@ def main():
     parser.add_argument("--wifi", default="AndroidWifi", help="模拟器内用于测试的开放 Wi-Fi SSID")
     parser.add_argument("--port-base", type=int, default=19180, help="三个连续的宿主机测试端口，默认 19180–19182")
     parser.add_argument("--local-http-port", type=int, help="为 netsimd 提供只放行本地测试端口的 HTTP 转发器")
-    parser.add_argument("--product-v1", action="store_true", help="验证管理界面生命周期与双 UID 的实际连接归因")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--profiles-only", action="store_true", help="仅在专用 AOSP 模拟器验收断开后切网")
+    mode.add_argument("--product-v1", action="store_true", help="验证管理界面生命周期与双 UID 的实际连接归因")
     parser.add_argument("--cli", type=Path, default=ROOT / "target/android/x86_64/nexus", help="Android 版本的 Nexus CLI")
     args = parser.parse_args()
     if not 1024 <= args.port_base <= 65533:
@@ -488,8 +505,12 @@ def main():
     if args.product_v1 and not args.cli.is_file():
         parser.error(f"找不到 Android CLI：{args.cli}，请先运行 tools/build-android.sh x86_64")
     with tempfile.TemporaryDirectory(prefix="nexus-android-proxy-") as work:
-        run(args, Path(work), upstream)
-    print("Android 模拟器代理定向回归通过", flush=True)
+        if args.profiles_only:
+            run_profiles_only(args, Path(work))
+            print("PASS(AOSP): Android 断开后选择已保存网络", flush=True)
+        else:
+            run(args, Path(work), upstream)
+            print("Android 模拟器代理定向回归通过", flush=True)
 
 
 if __name__ == "__main__":

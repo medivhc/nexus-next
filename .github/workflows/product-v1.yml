@@ -132,14 +132,22 @@ jobs:
           # The disposable AVD only needs local fixture traffic. Avoid relying on public Internet validation.
           adb -s emulator-5554 shell settings put global captive_portal_mode 0
           adb -s emulator-5554 shell settings put global mobile_data_always_on 1
+          # Preserve both results even if virtual cellular fails in the network suite.
+          profiles=0
+          python3 -u tools/android_proxy_e2e.py --profiles-only --serial emulator-5554 \
+            --sdk "$ANDROID_HOME" 2>&1 | tee target/product-v1-profiles.log || profiles=$?
+          network=0
           python3 tools/product_v1_acceptance.py --case aosp --serial emulator-5554 \
-            --sdk "$ANDROID_HOME" --report target/product-v1-aosp.json
+            --sdk "$ANDROID_HOME" --report target/product-v1-aosp.json || network=$?
+          test "$profiles" -eq 0 && test "$network" -eq 0
       - name: Save Android evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: product-v1-aosp
-          path: target/product-v1-aosp.json
+          path: |
+            target/product-v1-aosp.json
+            target/product-v1-profiles.log
 
   desktop:
     name: Product V1 desktop window (${{ matrix.os }})
