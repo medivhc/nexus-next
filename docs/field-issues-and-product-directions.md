@@ -116,6 +116,12 @@
 - **修法**：①导入时 rules 为空 → 自动 `mode: global`（或注入 `MATCH,GLOBAL` 兜底规则）；②App 代理页显示当前模式与规则数；③引擎状态（运行/模式/选中节点/最近错误）进 `manage state --view proxy`，管理端可远程诊断。**P0。** 实测救急：经控制器 `PATCH /configs {"mode":"global"}` 热切换成功（管理端经 `nexus exec` + 手机沙箱内 nc 完成——诊断链路过于黑客，见 F21/F17）。
 - **进展（2026-12-04）**：① 已合入 `main@8da4ee3`（[PR #103](https://github.com/medivhc/nexus-next/pull/103)，精确统计规则条数并在无有效规则时自动回退 `mode: global`，含 4 组单测；真机验收 `NOT_RUN`）；② App 代理页展示模式/规则数与 ③ `manage state --view proxy` 仍待实现。
 
+### F23. 0.6.1 daemon 在 0.6.0 旧数据目录上静默退出（升级迁移缺陷）
+- **现象**（2026-12-04，racknerd 实测）：0.6.0→0.6.1 升级后，`nexus daemon` 用旧数据目录启动时打印一行"成员中继在 http://0.0.0.0:3344"后**无任何错误、退出码 0**地结束；同一二进制用全新数据目录则正常运行。anchor 类 daemon（`--anchor`/`--anchor-dev`）不受影响。
+- **危害**：升级脚本按"启动即成功"判断会误报成功，实际成员掉线；叠加 nexus exec/ssh 通道依赖成员 daemon，管理端会完全失联（本次靠 root SSH 兜底恢复）。
+- **修法**：数据目录版本迁移失败时打印明确错误并以非零码退出；升级前自动备份 device_key 与名册缓存；`nexus upgrade`/升级脚本校验 daemon 存活（`nexus ls` 出现本机且在线）才算完成。**P0。**
+- **附带发现**：成员 daemon 曾以 `NEXUS_DATA_DIR=/root/.local/share` 运行而升级脚本按默认目录启动 → 身份漂移生成孤儿设备。数据目录路径必须由脚本显式固定并在升级时保持一致。
+
 ## 优先级建议（P0→P2）
 
 | 级别 | 条目 | 当前状态（2026-12-04） |
