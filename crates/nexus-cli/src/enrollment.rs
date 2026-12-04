@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 
 #[derive(Subcommand, Debug)]
 pub enum EnrollCmd {
+    /// 管理普通设备入网的审批员（仅管理设备）。
+    Approver { #[command(subcommand)] cmd: EnrollApproverCmd },
     /// 生成私有网络入网邀请（nxi1-...，只能在管理设备上执行）
     Invite {
         /// 邀请有效期（秒），默认 86400（24 小时）
@@ -90,6 +92,13 @@ pub enum EnrollCmd {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum EnrollApproverCmd {
+    Grant { device: String, #[arg(long, default_value_t = 604800)] ttl_secs: u64, #[arg(long)] json: bool },
+    Revoke { device: String, #[arg(long)] json: bool },
+    List { #[arg(long)] json: bool },
 }
 
 #[derive(Subcommand, Debug)]

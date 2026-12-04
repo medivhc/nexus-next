@@ -2162,6 +2162,16 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         Cmd::Session { cmd: SessionCmd::Kill { node, session, json } } => {
             (CtlRequest::SessionKill { node: node.clone(), session: session.clone() }, *json)
         }
+        Cmd::Enroll { cmd: enrollment::EnrollCmd::Approver { cmd } } => {
+            use enrollment::EnrollApproverCmd as E;
+            use nexus_wire::EnrollmentApproverCommand as W;
+            let (command, json) = match cmd {
+                E::Grant { device, ttl_secs, json } => (W::Grant { device: device.clone(), ttl_secs: *ttl_secs }, *json),
+                E::Revoke { device, json } => (W::Revoke { device: device.clone() }, *json),
+                E::List { json } => (W::List, *json),
+            };
+            (CtlRequest::EnrollmentApproverManage(command), json)
+        }
         Cmd::Enroll { cmd: enrollment::EnrollCmd::Invite { ttl, discovery, json } } => (
             CtlRequest::EnrollmentInvite {
                 ttl_secs: *ttl,
@@ -2247,6 +2257,16 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         CtlResponse::EnrollmentInvite(r) => enrollment::invite_output(&r, json),
         CtlResponse::EnrollmentRequest(r) => enrollment::request_output(&r, json),
         CtlResponse::EnrollmentList(r) => enrollment::list_output(&r, json),
+        CtlResponse::EnrollmentApprovers(grants) => {
+            if json {
+                serde_json::json!({ "schema": JSON_SCHEMA, "approvers": grants }).to_string() + "\n"
+            } else if grants.is_empty() {
+                "没有有效的普通设备入网审批员。\n".into()
+            } else {
+                grants.into_iter().map(|g| format!("{}\t{}\n", g.device, local_time(g.expires_at.0)))
+                    .collect::<Vec<_>>().concat()
+            }
+        }
         CtlResponse::EnrollmentDecision(r) => enrollment::decision_output(&r, json),
         CtlResponse::DiscoveryConfig(r) if r.publish_error.is_some() => {
             sink.out(enrollment::discovery_output(&r, json).as_bytes());

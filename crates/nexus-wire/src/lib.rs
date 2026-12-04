@@ -1165,6 +1165,21 @@ pub enum CtlRequest {
     RouteAppList,
     /// 按某个应用说明 `target`（主机:端口）会走哪里、命中第几层（R150）。回应 `Explained`。
     RouteExplainApp { target: String, app: management::AppSelector },
+    EnrollmentApproverManage(EnrollmentApproverCommand),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EnrollmentApproverCommand {
+    Grant { device: String, ttl_secs: u64 },
+    Revoke { device: String },
+    List,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentApproverInfo {
+    pub device: String,
+    pub device_id: NodeId,
+    pub expires_at: Timestamp,
 }
 
 /// 自适应选路里的一个目标（R108）。
@@ -1331,6 +1346,7 @@ pub enum CtlResponse {
     RouteAppAdded { index: u32, warnings: Vec<String> },
     /// 全部交叉规则（R150），按编号顺序。
     RouteApps(Vec<AppRouteInfo>),
+    EnrollmentApprovers(Vec<EnrollmentApproverInfo>),
 }
 
 /// 一条应用 × 域名/地址段交叉规则及其应用此刻是否被本机接管（R150）。

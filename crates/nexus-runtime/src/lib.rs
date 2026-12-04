@@ -37,6 +37,7 @@ mod connectivity;
 mod datagrams;
 mod drive;
 mod enrollment;
+mod enrollment_approver;
 mod adaptive;
 mod exit_policy;
 mod managed_observations;
@@ -1797,6 +1798,7 @@ impl<T: Transport, S: System> Node<T, S> {
             }
             CtlRequest::EnrollmentStatus { request_id } => self.enrollment_status(request_id).await,
             CtlRequest::EnrollmentList => self.enrollment_list().await,
+            CtlRequest::EnrollmentApproverManage(command) => self.manage_enrollment_approvers(command).await,
             CtlRequest::EnrollmentApprove { request_id, name } => self.enrollment_approve(&request_id, name).await,
             CtlRequest::EnrollmentReject { request_id, reason } => self.enrollment_reject(&request_id, reason).await,
             CtlRequest::EnrollmentRevoke { device, reason } => {
@@ -1887,6 +1889,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 | CtlRequest::EnrollmentRequest { .. }
                 | CtlRequest::EnrollmentStatus { .. }
                 | CtlRequest::EnrollmentList
+                | CtlRequest::EnrollmentApproverManage(_)
                 | CtlRequest::EnrollmentApprove { .. }
                 | CtlRequest::EnrollmentReject { .. }
                 | CtlRequest::EnrollmentRevoke { .. }

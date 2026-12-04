@@ -11,6 +11,7 @@ pub struct EnrollmentApproverGrant {
     pub network: PublicKey,
     pub issuer: NodeId,
     pub approver: NodeId,
+    pub approver_added_at: Timestamp,
     pub id: GrantId,
     pub expires_at: Timestamp,
 }
@@ -65,6 +66,7 @@ pub struct EnrollmentApproverContext<'a> {
     pub network: PublicKey,
     pub signer: NodeId,
     pub authenticated_member: NodeId,
+    pub authenticated_member_added_at: Timestamp,
     pub active_grant: Option<&'a SignedEnrollmentApproverGrant>,
     pub pending_request: Option<(RequestId, NodeId, Timestamp)>,
     pub now: Timestamp,
@@ -89,6 +91,7 @@ impl SignedEnrollmentApproverVote {
         let grant = &signed.grant;
         if grant.network != context.network || self.vote.network != context.network
             || grant.issuer != context.signer || grant.approver != context.authenticated_member
+            || grant.approver_added_at != context.authenticated_member_added_at
             || self.vote.grant != grant.id || self.vote.applicant == grant.approver
         {
             return Err(WrongIdentity);
@@ -128,7 +131,8 @@ mod tests {
         let grant_id = GrantId([5; 16]);
         let request = RequestId([6; 16]);
         let grant = EnrollmentApproverGrant {
-            network: root.public(), issuer, approver, id: grant_id, expires_at: Timestamp(100),
+            network: root.public(), issuer, approver, approver_added_at: Timestamp(10),
+            id: grant_id, expires_at: Timestamp(100),
         }.sign(&root);
         let vote = EnrollmentApproverVote {
             network: root.public(), grant: grant_id, request, applicant,
@@ -136,6 +140,7 @@ mod tests {
         }.sign(&phone);
         let context = EnrollmentApproverContext {
             network: root.public(), signer: issuer, authenticated_member: approver,
+            authenticated_member_added_at: Timestamp(10),
             active_grant: Some(&grant), pending_request: Some((request, applicant, Timestamp(90))),
             now: Timestamp(70),
         };
@@ -151,6 +156,9 @@ mod tests {
         assert_eq!(vote.verify(&EnrollmentApproverContext {
             pending_request: Some((request, NodeId([7; 32]), Timestamp(90))), ..context
         }), Err(EnrollmentApproverError::RequestMismatch));
+        assert_eq!(vote.verify(&EnrollmentApproverContext {
+            authenticated_member_added_at: Timestamp(20), ..context
+        }), Err(EnrollmentApproverError::WrongIdentity));
         let mut tampered = vote;
         tampered.vote.action = EnrollmentApproverAction::Reject;
         assert_eq!(tampered.verify(&context), Err(EnrollmentApproverError::InvalidSignature));
