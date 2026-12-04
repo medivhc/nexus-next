@@ -223,7 +223,7 @@ class Emulator:
     def top_activity(self):
         return self.shell("dumpsys activity activities | grep topResumedActivity", check=False)
 
-    def text_position(self, text, resource_id=None):
+    def text_position(self, text, resource_id=None, content_description=None):
         dump = self.shell(f"uiautomator dump {self.remote}/management.xml >/dev/null && cat {self.remote}/management.xml",
                           check=False)
         try:
@@ -231,7 +231,11 @@ class Emulator:
         except ET.ParseError:
             return None
         for node in root.iter("node"):
-            if node.get("text") != text or (resource_id and node.get("resource-id") != resource_id):
+            if text is not None and node.get("text") != text:
+                continue
+            if resource_id and node.get("resource-id") != resource_id:
+                continue
+            if content_description and node.get("content-desc") != content_description:
                 continue
             bounds = re.findall(r"\d+", node.get("bounds", ""))
             if len(bounds) == 4:
@@ -382,6 +386,32 @@ def check_disconnected_network_selection(device):
         x, y = wait_for(f"显示 {text}", lambda: device.text_position(text))
         device.shell(f"input tap {x} {y}")
 
+    def open_profile_list():
+        device.shell("input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard")
+        launch = device.shell(f"am start -W -f 0x10008000 -n {NEXUS}/.MainActivity")
+        if "Status: ok" not in launch:
+            raise RuntimeError(f"未能启动测试首页：{launch}")
+        try:
+            x, y = wait_for("首页显示已保存的网络按钮",
+                            lambda: device.text_position(None, content_description="switch_network"),
+                            timeout=20)
+        except RuntimeError:
+            # Compact emulator profiles can place the control below the initial fold.
+            size = re.findall(r"(\d+)x(\d+)", device.shell("wm size"))
+            if not size:
+                raise
+            width, height = map(int, size[-1])
+            device.shell(f"input swipe {width // 2} {height * 3 // 4} {width // 2} {height // 4} 300")
+            try:
+                x, y = wait_for("滚动后显示已保存的网络按钮",
+                                lambda: device.text_position(None, content_description="switch_network"),
+                                timeout=20)
+            except RuntimeError:
+                print(device.shell(f"dumpsys activity activities | grep topResumedActivity; "
+                                   f"logcat -d -t 100 -s AndroidRuntime:E", check=False), flush=True)
+                raise
+        device.shell(f"input tap {x} {y}")
+
     def active(profile):
         return device.shell(f"grep -Fx {shlex.quote('active=' + profile)} {index}", check=False) == "active=" + profile
 
@@ -395,8 +425,7 @@ def check_disconnected_network_selection(device):
                      f"chown \"$owner\" {index} {directory} {files}/network-profiles; "
                      f"chmod 700 {files}/network-profiles {directory}; chmod 600 {index}; "
                      f"restorecon -R {files}/network-profiles {index}")
-        device.shell(f"am start -f 0x10008000 -n {NEXUS}/.MainActivity")
-        tap("已保存的网络")
+        open_profile_list()
         tap("Fixture · fixture-phone")
         tap("选择")
         wait_for("已连接之前的网络保存为独立身份，选择 Fixture 不启动 VPN",
@@ -406,16 +435,14 @@ def check_disconnected_network_selection(device):
                      "--es name fixture-ignored --es relay disabled --ez discovery false")
         wait_for("新档案的核心在独立目录就绪", lambda: device.vpn_id() and
                  device.shell(f"[ -S {directory}/ctl.sock ] && echo ready", check=False) == "ready")
-        device.shell(f"am start -f 0x10008000 -n {NEXUS}/.MainActivity")
-        tap("已保存的网络")
+        open_profile_list()
         tap("已有网络")
         if device.text_position("选择") or not active(profile_id) or not device.vpn_id():
             raise RuntimeError("运行中的 VPN 不允许切换档案")
         device.shell(f"am start -f 0x10008000 -n {NEXUS}/.Automation --es action stop")
         wait_for("已主动断开 Fixture", lambda: not device.vpn_id() and
                  device.shell(f"[ ! -S {directory}/ctl.sock ] && echo stopped", check=False) == "stopped")
-        device.shell(f"am start -f 0x10008000 -n {NEXUS}/.MainActivity")
-        tap("已保存的网络")
+        open_profile_list()
         tap("已有网络")
         tap("选择")
         wait_for("成功选择回原网络，保留两个数据目录", lambda: active("legacy") and

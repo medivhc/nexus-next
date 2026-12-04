@@ -7,6 +7,7 @@
 //! 这里有 unsafe：JNI 导出函数要求不改名（`no_mangle`），网卡来自一个原始文件描述符。
 
 mod dns_probe;
+mod network_invite;
 mod management;
 mod managed_platform;
 pub mod policy_notice;

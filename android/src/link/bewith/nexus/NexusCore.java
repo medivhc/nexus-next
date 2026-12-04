@@ -13,6 +13,8 @@ final class NexusCore {
      * 返回 {"state": "starting"|"joined"|"joining"|"failed", ...}，字段见 nexus_cli::app::Screen。
      */
     static native String nativeScreen(String dataDir, String held, boolean renew, long nowMs);
+    /** 离线核验 R122 原始邀请码；不入网、不联网、不保存凭据。 */
+    static native String nativePreviewNetworkInvite(String invite);
     /** 管理界面只接收封闭的结构化请求。 */
     static native String nativeManagement(String dataDir, String requestJson);
     /** 根据已授权的服务说明构造系统应用的访问地址。 */
