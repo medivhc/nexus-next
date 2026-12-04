@@ -1,7 +1,7 @@
 import { useState } from "react";
 import type { FormEvent } from "react";
 import { errorText, query } from "./api";
-import type { DnsAction, DnsDecision } from "./api";
+import type { DnsAction, DnsDecision, LocalDnsAnswer } from "./api";
 import { Response, useRequest } from "./shared/request";
 import type { Load } from "./shared/request";
 
@@ -19,6 +19,58 @@ function explain(result: DnsDecision) {
   if ("BlockedNxdomain" in result) return "拒绝 · NXDOMAIN · 规则 " + result.BlockedNxdomain.rule_id;
   if ("BlockedNodata" in result) return "拒绝 · NODATA（空应答） · 规则 " + result.BlockedNodata.rule_id;
   return actionText({ Override: result.Overridden }) + " · 规则 " + result.Overridden.rule_id;
+}
+
+const desktopProbe = (domain: string) => query("local_dns_probe", { domain });
+type Probe = Awaited<ReturnType<typeof desktopProbe>>["probe"];
+
+function answerText(answer: LocalDnsAnswer) {
+  const label = { ok: "NOERROR", nxdomain: "NXDOMAIN", servfail: "SERVFAIL", timeout: "超时", other: "其他回应" }[answer.rcode];
+  return label + (answer.addrs.length ? " · " + answer.addrs.join("、") : " · 无地址")
+    + (answer.fake_ip ? "（Nexus 临时地址，不代表服务在线）" : "");
+}
+
+function DnsRuntimeProbe() {
+  const [domain, setDomain] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<Load<Probe>>({});
+
+  async function run(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (busy || !domain.trim()) return;
+    setBusy(true);
+    setResult({});
+    try {
+      setResult({ value: (await desktopProbe(domain.trim())).probe });
+    } catch (error) {
+      setResult({ error: errorText(error) });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <section className="panel" aria-label="本机 DNS 实测">
+    <h2>本机 DNS 实测</h2>
+    <p className="muted">手动查询才会运行。开启 Nexus 虚拟网卡时，使用本机 Nexus 的 DNS 处理流程；公网域名在规则允许时可能交给配置的解析器。</p>
+    <form className="actions rule-form" onSubmit={(event) => void run(event)}>
+      <label className="field">测试域名<input required value={domain} maxLength={254} disabled={busy}
+        onChange={(event) => { setDomain(event.target.value); setResult({}); }} /></label>
+      <button type="submit" disabled={busy}>查询 A 和 AAAA</button>
+    </form>
+    {(busy || result.error || result.value) && <Response state={result}>
+      {(value) => <>
+        <p className="mono">{value.name}</p>
+        {value.tun_enabled ? <dl className="facts">
+          <dt>A</dt><dd>{answerText(value.a)}</dd>
+          <dt>AAAA</dt><dd>{answerText(value.aaaa)}</dd>
+        </dl> : <p className="notice" role="status">未启用 Nexus 虚拟网卡，没有发送 DNS 查询。</p>}
+        <dl className="facts">
+          <dt>DNS 规则</dt><dd>{value.dns_rule}</dd>
+          <dt>路由判定</dt><dd>{value.route}</dd>
+        </dl>
+      </>}
+    </Response>}
+  </section>;
 }
 
 export function DnsPanel({ refresh }: { refresh: number }) {
@@ -69,6 +121,7 @@ export function DnsPanel({ refresh }: { refresh: number }) {
           {(value) => <p><span className="mono">{value.domain}</span>：{explain(value.decision)}</p>}
         </Response>}
       </section>
+      {location.origin !== "https://appassets.androidplatform.net" && <DnsRuntimeProbe />}
     </div>
   );
 }

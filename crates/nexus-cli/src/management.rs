@@ -45,6 +45,7 @@ pub enum Request {
     Flows {},
     RoutePreview { target: String },
     DnsRules {},
+    LocalDnsProbe { domain: String },
     DnsExplain { domain: String },
     RouteAudit {},
     Routes {},
@@ -308,17 +309,12 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
             CtlRequest::RouteExplain { target }
         }
         Request::DnsRules {} => CtlRequest::DnsRuleList,
-        Request::DnsExplain { domain } => {
-            let trimmed = domain.trim();
-            let plain = trimmed.strip_suffix('.').unwrap_or(trimmed);
-            if plain.len() > 253 || !plain.split('.').all(|label| {
-                !label.is_empty() && label.len() <= 63 && !label.starts_with('-') && !label.ends_with('-')
-                    && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-            }) {
-                return Err(Error::new("invalid_input", "请输入纯域名，不带协议、端口或路径（国际域名请使用 Punycode）"));
-            }
-            CtlRequest::DnsExplain { domain: plain.to_owned() }
+        Request::LocalDnsProbe { domain } => {
+            let name = dns_domain(&domain)?;
+            // Desktop probe: do not assume the Android full-capture policy.
+            CtlRequest::DnsProbe { name, full_capture: false }
         }
+        Request::DnsExplain { domain } => CtlRequest::DnsExplain { domain: dns_domain(&domain)? },
         Request::RouteAudit {} => CtlRequest::RouteAudit,
         Request::Routes {} => return list_routes_with_hits(ctl).await,
         Request::RouteDefault {} => CtlRequest::RouteDefaultShow,
@@ -1087,6 +1083,7 @@ async fn read<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<Value, Error> {
         }
         CtlResponse::FlowDecisions(flows) => Ok(json!({ "source": "observed", "flows": flows })),
         CtlResponse::Explained(explanation) => Ok(json!({ "source": "predicted", "explanation": explanation })),
+        CtlResponse::DnsProbed(report) => Ok(json!({ "probe": report })),
         CtlResponse::DnsRules(rules) => Ok(json!({ "rules": rules.into_iter().map(|rule| {
             json!({ "id": rule.id, "matcher": rule.matcher.to_string(), "action": rule.action })
         }).collect::<Vec<_>>() })),
@@ -1211,6 +1208,18 @@ fn optional_text(value: Option<String>, max_len: usize, msg: &'static str) -> Re
         Some(v) if !v.trim().is_empty() => Ok(Some(validated_text(v, max_len, msg)?)),
         _ => Ok(None),
     }
+}
+
+fn dns_domain(domain: &str) -> Result<String, Error> {
+    let trimmed = domain.trim();
+    let plain = trimmed.strip_suffix('.').unwrap_or(trimmed);
+    if plain.len() > 253 || !plain.split('.').all(|label| {
+        !label.is_empty() && label.len() <= 63 && !label.starts_with('-') && !label.ends_with('-')
+            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    }) {
+        return Err(Error::new("invalid_input", "请输入纯域名，不带协议、端口或路径（国际域名请使用 Punycode）"));
+    }
+    Ok(plain.to_owned())
 }
 
 pub fn identifier(value: String) -> Result<String, Error> {

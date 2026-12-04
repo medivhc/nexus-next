@@ -402,6 +402,12 @@ export interface ReachabilityView {
   expires_at: number;
 }
 
+export interface LocalDnsAnswer {
+  rcode: "ok" | "nxdomain" | "servfail" | "timeout" | "other";
+  addrs: string[];
+  fake_ip: boolean;
+}
+
 type Commands = {
   devices: { args: {}; result: { devices: Device[]; readAt: number | null } };
   paths: { args: { device: string }; result: { paths: Path[]; readAt: number | null } };
@@ -411,6 +417,10 @@ type Commands = {
     result: { health: ServiceHealth };
   };
   flows: { args: {}; result: { source: "observed"; flows: Flow[] } };
+  local_dns_probe: {
+    args: { domain: string };
+    result: { probe: { name: string; tun_enabled: boolean; dns_rule: string; route: string; a: LocalDnsAnswer; aaaa: LocalDnsAnswer } };
+  };
   dns_rules: { args: {}; result: { rules: { id: string; matcher: string; action: DnsAction }[] } };
   dns_explain: { args: { domain: string }; result: { source: "predicted"; result: DnsDecision } };
   route_preview: { args: { target: string }; result: { source: "predicted"; explanation: unknown } };

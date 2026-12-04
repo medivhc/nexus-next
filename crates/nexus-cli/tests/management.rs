@@ -240,3 +240,24 @@ scenario! {
         );
     },
 }
+
+scenario! {
+    name: native_dns_probe_distinguishes_missing_tun_from_an_actual_query,
+    covers: "R105, R155",
+    nodes: ["laptop"],
+    sim: (pending "uses the native owner control socket"),
+    real: yes,
+    run: |w: World| async move {
+        let ctl = UnixCtl::new(&w.data_dir("laptop"), None);
+        let probe = |domain: &str| Request::LocalDnsProbe { domain: domain.into() };
+        assert!(query(&ctl, probe("https://ignored.test/path")).await.is_err());
+        let response = query(&ctl, probe("Web.Home.Internal.")).await.unwrap();
+        let probe = &response["probe"];
+        assert_eq!(probe["name"], "web.home.internal");
+        assert_eq!(probe["tun_enabled"], false);
+        assert_eq!(probe["dns_rule"], "private_internal");
+        assert_eq!(probe["route"], "service");
+        assert_eq!(probe["a"]["rcode"], "servfail");
+        assert_eq!(probe["aaaa"]["addrs"], json!([]));
+    },
+}

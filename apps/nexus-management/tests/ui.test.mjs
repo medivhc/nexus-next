@@ -55,6 +55,9 @@ test("browses a device, reads only its observed flow, and probes on explicit req
         observed_at: 1733000000000, state: "observed", error: null, source: "phone",
       },
       routes: { rules: [] },
+      local_dns_probe: { probe: { name: "private-proof.test", tun_enabled: false, dns_rule: "block_nxdomain:block-proof",
+        route: "default:direct", a: { rcode: "servfail", addrs: [], fake_ip: false },
+        aaaa: { rcode: "servfail", addrs: [], fake_ip: false } } },
       dns_rules: { rules: [{ id: "block-proof", matcher: "exact:private-proof.test", action: "BlockNxdomain" }] },
       dns_explain: { source: "predicted", result: { BlockedNxdomain: { rule_id: "block-proof" } } },
       rule_preview: { preview: "v1", canApply: true, index: 1, outbound: "拒绝", match: "exact:proof.test", issues: [] },
@@ -150,6 +153,12 @@ test("browses a device, reads only its observed flow, and probes on explicit req
     await explanation.getByLabel("域名").fill("private-proof.test");
     await explanation.getByRole("button", { name: "解释规则" }).click();
     await explanation.getByText(/NXDOMAIN · 规则 block-proof/).waitFor();
+    assert.equal(await page.evaluate(() => testRequests.some((entry) => entry.request.operation === "local_dns_probe")), false);
+    const probe = page.getByRole("region", { name: "本机 DNS 实测" });
+    await probe.getByLabel("测试域名").fill("private-proof.test");
+    await probe.getByRole("button", { name: "查询 A 和 AAAA" }).click();
+    await probe.getByText("未启用 Nexus 虚拟网卡，没有发送 DNS 查询。").waitFor();
+    assert.equal(await probe.getByText(/SERVFAIL/).count(), 0);
     await page.getByRole("button", { name: "规则诊断" }).click();
     await page.getByRole("textbox", { name: "匹配值" }).fill("proof.test");
     await page.getByRole("button", { name: "预览新规则" }).click();
