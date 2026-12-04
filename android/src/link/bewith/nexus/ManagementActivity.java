@@ -38,11 +38,19 @@ public final class ManagementActivity extends Activity {
     private final ExecutorService terminalReader = new ThreadPoolExecutor(
         1, 1, 0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<Runnable>(4));
     private WebView view;
+    private String networkDataDir;
     private WebMessagePort bridge;
 
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        try {
+            networkDataDir = new NetworkProfiles(getFilesDir().toPath()).activeSelection().dataDir.toString();
+        } catch (java.io.IOException e) {
+            android.widget.Toast.makeText(this, "无法读取当前网络身份", android.widget.Toast.LENGTH_LONG).show();
+            finish();
+            return;
+        }
         String nativeLibDir = getApplicationInfo().nativeLibraryDir;
         if (nativeLibDir != null && !nativeLibDir.isEmpty()) {
             NexusCore.nativeSetNativeLibDir(nativeLibDir);
@@ -145,7 +153,7 @@ public final class ManagementActivity extends Activity {
 
     private void runRequest(WebMessagePort port, int id, String kind, JSONObject request) {
         try {
-            String dataDir = getFilesDir().getAbsolutePath();
+            String dataDir = networkDataDir;
             final String operation = request.optString("operation", "");
             String raw;
             if ("query".equals(kind)) {

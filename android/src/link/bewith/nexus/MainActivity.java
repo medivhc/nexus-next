@@ -39,6 +39,7 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 import java.io.File;
+import java.io.IOException;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
@@ -92,6 +93,7 @@ public class MainActivity extends Activity {
     private int currentTab = 0;
     private String powerMode = "balanced";
     private Bundle launchExtras;
+    private File networkDataDir;
     private String lastOnlineSummary = "";
     private String lastJoinStateLabel = "";
     private String logFilterMode = "core";
@@ -196,6 +198,13 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        try {
+            networkDataDir = new NetworkProfiles(getFilesDir().toPath()).activeSelection().dataDir.toFile();
+        } catch (IOException e) {
+            Toast.makeText(this, "无法读取当前网络身份，未加载其他网络", Toast.LENGTH_LONG).show();
+            finish();
+            return;
+        }
         loadSavedPowerMode();
         buildRootUi();
         handleIncomingIntent(getIntent(), true);
@@ -204,6 +213,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        if (networkDataDir == null) return;
         setIntent(intent);
         handleIncomingIntent(intent, false);
     }
@@ -252,7 +262,7 @@ public class MainActivity extends Activity {
     }
 
     private void loadSavedPowerMode() {
-        String saved = NexusVpnService.readSmallFile(new File(getFilesDir(), NexusVpnService.POWER_MODE_FILE)).trim();
+        String saved = NexusVpnService.readSmallFile(new File(networkDataDir, NexusVpnService.POWER_MODE_FILE)).trim();
         if (!saved.isEmpty()) {
             powerMode = saved;
         } else {
@@ -325,6 +335,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (networkDataDir == null) return;
         NexusVpnService.addStateListener(vpnStateListener);
         updateVpnCardUi();
         if (currentTab == 1 && appsLoaded) {
@@ -374,7 +385,7 @@ public class MainActivity extends Activity {
             mode = "balanced";
         }
         powerMode = mode;
-        NexusVpnService.writeSmallFile(new File(getFilesDir(), NexusVpnService.POWER_MODE_FILE), powerMode);
+        NexusVpnService.writeSmallFile(new File(networkDataDir, NexusVpnService.POWER_MODE_FILE), powerMode);
         if (NexusVpnService.isVpnRunning()) {
             Intent intent = new Intent(this, NexusVpnService.class)
                 .setAction(NexusVpnService.ACTION_POWER_MODE)
@@ -384,71 +395,21 @@ public class MainActivity extends Activity {
         updatePowerModeUi();
     }
 
-    private void confirmSwitchNetwork() {
-        new AlertDialog.Builder(this)
-            .setTitle("重新加入其他网络？")
-            .setMessage("这将退出当前网络、清除本机名册与设备密钥（保留你的应用绕过名单与电源模式），随后生成全新的加入码和二维码。")
-            .setNegativeButton("取消", null)
-            .setPositiveButton("确认重置并重新加入", new DialogInterface.OnClickListener() {
-                @Override
-                public void onClick(DialogInterface dialog, int which) {
-                    resetAndRejoinNetwork();
-                }
-            })
-            .show();
-    }
-
-    private void resetAndRejoinNetwork() {
-        final boolean wasRunning = NexusVpnService.isVpnRunning();
-        main.removeCallbacks(ticker);
-        if (wasRunning) {
-            startService(new Intent(this, NexusVpnService.class).setAction(NexusVpnService.ACTION_STOP));
-        }
-        held = "";
-        hideNetworkViews();
-        show(title, "正在重置网络身份…");
-        worker.execute(new Runnable() {
-            @Override
-            public void run() {
-                // 等待核心完全停止并释放文件
-                try {
-                    Thread.sleep(800);
-                } catch (InterruptedException ignored) {
-                    Thread.currentThread().interrupt();
-                }
-                File dir = getFilesDir();
-                File[] files = dir.listFiles();
-                if (files != null) {
-                    for (File f : files) {
-                        String n = f.getName();
-                        // 保留用户偏好：应用绕过名单、电源模式
-                        if (NexusVpnService.BYPASS_FILE.equals(n) || NexusVpnService.POWER_MODE_FILE.equals(n)) {
-                            continue;
-                        }
-                        deleteRecursive(f);
-                    }
-                }
-                main.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        Toast.makeText(MainActivity.this, "已清除旧网络身份，正在生成新加入码…", Toast.LENGTH_SHORT).show();
-                        requestStartVpn();
-                    }
-                });
+    private void showNetworkProfiles() {
+        try {
+            NetworkProfiles.Snapshot saved = new NetworkProfiles(getFilesDir().toPath()).snapshot();
+            String[] entries = new String[saved.profiles.size()];
+            for (int i = 0; i < entries.length; i++) {
+                NetworkProfiles.Profile entry = saved.profiles.get(i);
+                String label = entry.networkName.isEmpty() ? "已有网络" : entry.networkName;
+                String device = entry.deviceName.isEmpty() ? "" : " · " + entry.deviceName;
+                entries[i] = (entry.id.equals(saved.activeId) ? "当前 · " : "") + label + device;
             }
-        });
-    }
-
-    private static void deleteRecursive(File f) {
-        if (f.isDirectory()) {
-            File[] children = f.listFiles();
-            if (children != null) {
-                for (File c : children) {
-                    deleteRecursive(c);
-                }
-            }
+            new AlertDialog.Builder(this).setTitle("已保存的网络").setItems(entries, null)
+                .setPositiveButton("关闭", null).show();
+        } catch (IOException e) {
+            Toast.makeText(this, "无法读取已保存的网络", Toast.LENGTH_LONG).show();
         }
-        f.delete();
     }
 
     private void tick() {
@@ -461,7 +422,7 @@ public class MainActivity extends Activity {
             return;
         }
         busy = true;
-        final String dir = getFilesDir().getAbsolutePath();
+        final String dir = networkDataDir.getAbsolutePath();
         final String h = held;
         final boolean r = renew;
         renew = false;
@@ -554,7 +515,7 @@ public class MainActivity extends Activity {
             return;
         }
         try {
-            String raw = NexusCore.nativeProxyEngineSummary(getFilesDir().getAbsolutePath());
+            String raw = NexusCore.nativeProxyEngineSummary(networkDataDir.getAbsolutePath());
             JSONObject info = new JSONObject(raw);
             boolean enabled = info.optBoolean("enabled", false);
             String state = info.optString("state", "stopped");
@@ -921,11 +882,11 @@ public class MainActivity extends Activity {
         policyNoticeSwitch.setText("策略到达提醒（管理设备下发的策略生效或需要你确认时发通知）");
         policyNoticeSwitch.setTextSize(12);
         policyNoticeSwitch.setContentDescription("policy_notice_switch");
-        policyNoticeSwitch.setChecked(PolicyNotifier.enabled(this));
+        policyNoticeSwitch.setChecked(PolicyNotifier.enabled(networkDataDir));
         policyNoticeSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
             @Override
             public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
-                PolicyNotifier.setEnabled(MainActivity.this, isChecked);
+                PolicyNotifier.setEnabled(networkDataDir, isChecked);
             }
         });
         vpnCard.addView(policyNoticeSwitch);
@@ -1059,14 +1020,14 @@ public class MainActivity extends Activity {
         netCard.addView(renewButton, btnLp);
         devices = makeText(netCard, "devices", 14, false, COLOR_TEXT);
         switchNetworkButton = new Button(this);
-        switchNetworkButton.setText("退出并重新加入其他网络");
+        switchNetworkButton.setText("已保存的网络");
         switchNetworkButton.setAllCaps(false);
         switchNetworkButton.setContentDescription("switch_network");
-        styleButton(switchNetworkButton, 0xFFFCE8E6, COLOR_DANGER);
+        styleButton(switchNetworkButton, COLOR_BG, COLOR_TEXT);
         switchNetworkButton.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                confirmSwitchNetwork();
+                showNetworkProfiles();
             }
         });
         netCard.addView(switchNetworkButton, btnLp);
@@ -1213,7 +1174,7 @@ public class MainActivity extends Activity {
     }
 
     private void refreshAppRoutingState() {
-        String raw = NexusVpnService.readSmallFile(new File(getFilesDir(), NexusVpnService.BYPASS_FILE));
+        String raw = NexusVpnService.readSmallFile(new File(networkDataDir, NexusVpnService.BYPASS_FILE));
         selectedBypass.clear();
         for (String line : raw.split("\n")) {
             String t = line.trim();
@@ -1242,7 +1203,7 @@ public class MainActivity extends Activity {
     }
 
     private void loadInstalledApps() {
-        String initialBypass = NexusVpnService.readSmallFile(new File(getFilesDir(), NexusVpnService.BYPASS_FILE));
+        String initialBypass = NexusVpnService.readSmallFile(new File(networkDataDir, NexusVpnService.BYPASS_FILE));
         selectedBypass.clear();
         for (String line : initialBypass.split("\n")) {
             String t = line.trim();
@@ -1259,7 +1220,7 @@ public class MainActivity extends Activity {
             @Override
             public void run() {
                 try {
-                    String raw = NexusVpnService.readSmallFile(new File(getFilesDir(), NexusVpnService.BYPASS_FILE));
+                    String raw = NexusVpnService.readSmallFile(new File(networkDataDir, NexusVpnService.BYPASS_FILE));
                     final Set<String> saved = new HashSet<>();
                     for (String line : raw.split("\n")) {
                         String t = line.trim();
@@ -1711,7 +1672,7 @@ public class MainActivity extends Activity {
             sb.append(pkg).append("\n");
         }
         String effective = NexusCore.nativeEffectiveBypass(getPackageName(), sb.toString());
-        NexusVpnService.writeSmallFile(new File(getFilesDir(), NexusVpnService.BYPASS_FILE), sb.toString());
+        NexusVpnService.writeSmallFile(new File(networkDataDir, NexusVpnService.BYPASS_FILE), sb.toString());
         sortAppEntries();
         renderAppList();
         int totalExcluded = (effective == null || effective.isEmpty()) ? 1 : effective.split("\n").length;
@@ -1830,7 +1791,7 @@ public class MainActivity extends Activity {
         final String yaml = importYamlInput.getText().toString();
         final String via = importViaInput.getText().toString().trim();
         final String socks5 = importSocks5Input.getText().toString().trim();
-        final String dir = getFilesDir().getAbsolutePath();
+        final String dir = networkDataDir.getAbsolutePath();
         importReportText.setText(dryRun ? "正在预检审计…" : "正在原子导入并保存 LKG 快照…");
         worker.execute(new Runnable() {
             @Override
@@ -1906,7 +1867,7 @@ public class MainActivity extends Activity {
     }
 
     private void runRuleRollback() {
-        final String dir = getFilesDir().getAbsolutePath();
+        final String dir = networkDataDir.getAbsolutePath();
         worker.execute(new Runnable() {
             @Override
             public void run() {
@@ -1932,7 +1893,7 @@ public class MainActivity extends Activity {
     }
 
     private void refreshRulesList() {
-        final String dir = getFilesDir().getAbsolutePath();
+        final String dir = networkDataDir.getAbsolutePath();
         worker.execute(new Runnable() {
             @Override
             public void run() {
@@ -1993,7 +1954,7 @@ public class MainActivity extends Activity {
     }
 
     private void deleteRule(final int index) {
-        final String dir = getFilesDir().getAbsolutePath();
+        final String dir = networkDataDir.getAbsolutePath();
         worker.execute(new Runnable() {
             @Override
             public void run() {
@@ -2164,7 +2125,7 @@ public class MainActivity extends Activity {
     }
 
     private void runExplain() {
-        final String dir = getFilesDir().getAbsolutePath();
+        final String dir = networkDataDir.getAbsolutePath();
         final String target = explainInput.getText().toString().trim();
         explainResultText.setText("查询中…");
         worker.execute(new Runnable() {
@@ -2188,7 +2149,7 @@ public class MainActivity extends Activity {
 
     /** R155：读系统私人 DNS 设置（读不到时为空），连同 VPN 状态交给核心探测，显示结论、事实与下一步。 */
     private void runDnsProbe() {
-        final String dir = getFilesDir().getAbsolutePath();
+        final String dir = networkDataDir.getAbsolutePath();
         final String name = dnsProbeInput.getText().toString().trim();
         if (name.isEmpty()) {
             dnsProbeResultText.setText("请先输入要探测的地址，例如 web.home.internal");
@@ -2266,7 +2227,7 @@ public class MainActivity extends Activity {
     }
 
     private void runRouteAudit() {
-        final String dir = getFilesDir().getAbsolutePath();
+        final String dir = networkDataDir.getAbsolutePath();
         auditResultText.setText("审计中…");
         worker.execute(new Runnable() {
             @Override
@@ -2301,7 +2262,7 @@ public class MainActivity extends Activity {
     }
 
     private void refreshFlowEvents() {
-        final String dir = getFilesDir().getAbsolutePath();
+        final String dir = networkDataDir.getAbsolutePath();
         flowEventsText.setText("加载中…");
         worker.execute(new Runnable() {
             @Override
@@ -2352,7 +2313,7 @@ public class MainActivity extends Activity {
     }
 
     private void refreshDaemonLog() {
-        String text = NexusVpnService.readSmallFile(new File(getFilesDir(), "daemon.log"));
+        String text = NexusVpnService.readSmallFile(new File(networkDataDir, "daemon.log"));
         if (text.isEmpty()) {
             daemonLogText.setText("（暂无日志）");
             return;
@@ -2426,7 +2387,7 @@ public class MainActivity extends Activity {
     }
 
     private void runHealthCheck() {
-        final String dir = getFilesDir().getAbsolutePath();
+        final String dir = networkDataDir.getAbsolutePath();
         healthCheckResultText.setText("正在执行一键体检…");
         worker.execute(new Runnable() {
             @Override
