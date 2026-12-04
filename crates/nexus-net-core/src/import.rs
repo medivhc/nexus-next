@@ -183,3 +183,118 @@ fn map_action(action: &str, opts: &ImportOptions) -> Result<Outbound, String> {
         }
     }
 }
+
+/// A complete plan for the strict Clash subset. Unsupported input does not yield a partial plan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnifiedClashPlan {
+    pub rules: Vec<Rule>,
+    pub default: Outbound,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnifiedClashError {
+    /// One-based position in the decoded rules list, or none for a global error.
+    pub rule: Option<usize>,
+    pub reason: &'static str,
+}
+
+/// The caller must bind each group to an independently configured local
+/// listener that performs only that group's outbound execution, not another
+/// rule match. This compiler verifies distinct, literal loopback endpoints; it
+/// does not attest to how the listeners were provisioned.
+pub fn compile_unified_clash(
+    entries: &[impl AsRef<str>],
+    fixed_socks5: &std::collections::BTreeMap<String, std::net::SocketAddr>,
+) -> Result<UnifiedClashPlan, UnifiedClashError> {
+    use std::collections::BTreeSet;
+    if entries.is_empty() || entries.len() > 100_000 {
+        return Err(UnifiedClashError { rule: None, reason: "规则数量不在支持范围内" });
+    }
+    let mut ports = BTreeSet::new();
+    for (group, address) in fixed_socks5 {
+        if group.trim().is_empty() || group.trim() != group || matches!(group.as_str(), "DIRECT" | "REJECT")
+            || address.port() == 0 || !address.ip().is_loopback() || !ports.insert(*address)
+        {
+            return Err(UnifiedClashError { rule: None, reason: "每个代理组必须绑定不同的回环 SOCKS5 入口" });
+        }
+    }
+    let action = |name: &str| match name {
+        "DIRECT" => Some(Outbound::Direct),
+        "REJECT" => Some(Outbound::Reject),
+        _ => fixed_socks5.get(name).map(|addr| Outbound::Socks5(addr.to_string())),
+    };
+    let mut plan = Vec::new();
+    for (offset, entry) in entries.iter().enumerate() {
+        let invalid = |reason| UnifiedClashError { rule: Some(offset + 1), reason };
+        let entry = entry.as_ref();
+        if entry.len() > 1024 || entry.chars().any(char::is_control) {
+            return Err(invalid("规则过长或含非法字符"));
+        }
+        let parts: Vec<_> = entry.split(',').map(str::trim).collect();
+        let (matcher, name) = match parts.as_slice() {
+            ["MATCH", name] if offset + 1 == entries.len() => {
+                let default = action(name).ok_or_else(|| invalid("MATCH 的出口没有显式映射"))?;
+                return Ok(UnifiedClashPlan { rules: plan, default });
+            }
+            ["DOMAIN", domain, name] => (Matcher::parse_domain_exact(domain), *name),
+            ["DOMAIN-SUFFIX", domain, name] => (Matcher::parse_domain(domain), *name),
+            [kind @ ("IP-CIDR" | "IP-CIDR6"), network, name, "no-resolve"] => {
+                let family_ok = network.split_once('/').and_then(|(ip, _)| ip.parse::<std::net::IpAddr>().ok())
+                    .is_some_and(|ip| ip.is_ipv4() == (*kind == "IP-CIDR"));
+                if !family_ok {
+                    return Err(invalid("地址族与规则类型不符"));
+                }
+                (Matcher::parse_cidr(network), *name)
+            }
+            _ => return Err(invalid("规则不支持或不能等价转换；MATCH 必须放最后，CIDR 必须明确 no-resolve")),
+        };
+        let matcher = matcher.map_err(|_| invalid("无效的匹配条件"))?;
+        let outbound = action(name).ok_or_else(|| invalid("代理组没有独立的显式出口映射"))?;
+        plan.push(Rule { matcher, outbound });
+    }
+    Err(UnifiedClashError { rule: None, reason: "缺少显式的最后一条 MATCH" })
+}
+
+#[cfg(test)]
+mod unified_tests {
+    use super::*;
+    use crate::{route::{decide_with_default, Decision}, Target};
+
+    #[test]
+    fn per_group_dispatch_respects_nexus_private_names_and_terminal_action() {
+        let fixed = [
+            ("日本".into(), "127.0.0.1:18081".parse().unwrap()),
+            ("美国".into(), "127.0.0.1:18082".parse().unwrap()),
+        ].into();
+        let plan = compile_unified_clash(
+            &["DOMAIN,jp.test,日本", "DOMAIN-SUFFIX,us.test,美国", "IP-CIDR,192.0.2.0/24,DIRECT,no-resolve", "MATCH,REJECT"],
+            &fixed,
+        ).unwrap();
+        let decide = |address| decide_with_default(&Target::parse(address).unwrap(), &plan.rules, &plan.default);
+        assert_eq!(decide("jp.test:443"), Decision::Rule { index: 0, outbound: Outbound::Socks5("127.0.0.1:18081".into()) });
+        assert_eq!(decide("a.us.test:443"), Decision::Rule { index: 1, outbound: Outbound::Socks5("127.0.0.1:18082".into()) });
+        assert_eq!(decide("192.0.2.2:443"), Decision::Rule { index: 2, outbound: Outbound::Direct });
+        assert_eq!(decide("elsewhere.test:443"), Decision::Default(Outbound::Reject));
+        assert_eq!(decide("web.lab.internal:443"), Decision::Service { device: "lab".into(), service: "web".into() });
+    }
+
+    #[test]
+    fn implicit_matches_and_unbound_groups_do_not_produce_a_plan() {
+        let fixed = Default::default();
+        for entries in [
+            vec!["DOMAIN,good.test,DIRECT"],
+            vec!["MATCH,DIRECT", "DOMAIN,good.test,REJECT"],
+            vec!["RULE-SET,blocked,REJECT", "MATCH,DIRECT"],
+            vec!["IP-CIDR,192.0.2.0/24,REJECT", "MATCH,DIRECT"],
+            vec!["IP-CIDR6,192.0.2.0/24,REJECT,no-resolve", "MATCH,DIRECT"],
+            vec!["DOMAIN,private.test,Unknown", "MATCH,DIRECT"],
+        ] {
+            assert!(compile_unified_clash(&entries, &fixed).is_err(), "{entries:?}");
+        }
+        let duplicate = [
+            ("A".into(), "127.0.0.1:18081".parse().unwrap()),
+            ("B".into(), "127.0.0.1:18081".parse().unwrap()),
+        ].into();
+        assert!(compile_unified_clash(&["MATCH,A"], &duplicate).is_err());
+    }
+}
