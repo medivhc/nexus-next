@@ -415,7 +415,12 @@ public class MainActivity extends Activity {
                         NetworkProfiles.Profile target = saved.profiles.get(which);
                         if (!target.id.equals(saved.activeId)) chooseDisconnectedNetwork(saved.activeId, target);
                     }
-                }).setNeutralButton("验证入网邀请", (dialog, which) -> showNetworkInvitePreview())
+                }).setNeutralButton("验证入网邀请", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        showNetworkInvitePreview();
+                    }
+                })
                 .setPositiveButton("关闭", null).show();
         } catch (IOException e) {
             Toast.makeText(this, "无法读取已保存的网络", Toast.LENGTH_LONG).show();
@@ -436,12 +441,20 @@ public class MainActivity extends Activity {
             .setMessage("只离线验证签名、有效期和网络身份，不会申请入网。请先确认邀请来自你信任的管理员。")
             .setView(field)
             .setNegativeButton("取消", null)
-            .setPositiveButton("验证", (ignored, which) -> {
-                String raw = field.getText().toString();
-                field.setText("");
-                displayNetworkInvitePreview(raw);
+            .setPositiveButton("验证", new DialogInterface.OnClickListener() {
+                @Override
+                public void onClick(DialogInterface ignored, int which) {
+                    String raw = field.getText().toString();
+                    field.setText("");
+                    displayNetworkInvitePreview(raw);
+                }
             }).create();
-        dialog.setOnDismissListener(ignored -> field.setText(""));
+        dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
+            @Override
+            public void onDismiss(DialogInterface ignored) {
+                field.setText("");
+            }
+        });
         android.view.Window window = dialog.getWindow();
         if (window != null) window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
         dialog.show();

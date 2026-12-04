@@ -19,6 +19,7 @@ import java.util.UUID;
 final class NetworkProfiles {
     static final String LEGACY = "legacy";
     static final String INDEX = "network-profiles.properties";
+    private static final String PENDING = "network-profile-enrollment.properties";
     private static final String VERSION = "1";
     private static final int MAX_PROFILES = 32;
     private final Path root;
@@ -36,6 +37,19 @@ final class NetworkProfiles {
             this.id = id;
             this.networkName = networkName;
             this.deviceName = deviceName;
+        }
+    }
+
+    /** An enrollment workspace is neither saved nor selectable until R122 joins it. */
+    static final class StagedEnrollment {
+        final Profile profile;
+        final Path dataDir;
+        final String expectedNetworkId;
+
+        StagedEnrollment(Profile profile, Path dataDir, String expectedNetworkId) {
+            this.profile = profile;
+            this.dataDir = dataDir;
+            this.expectedNetworkId = expectedNetworkId;
         }
     }
 
@@ -186,6 +200,86 @@ final class NetworkProfiles {
         }
     }
 
+    private static boolean validNetworkId(String id) {
+        return id != null && id.matches("[a-f0-9]{64}");
+    }
+
+    private StagedEnrollment readStage(Snapshot snapshot) throws IOException {
+        Path path = root.resolve(PENDING);
+        if (Files.notExists(path, LinkOption.NOFOLLOW_LINKS)) return null;
+        if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) || Files.size(path) > 4096) {
+            throw new IOException("Invalid pending Nexus enrollment");
+        }
+        Properties props = new Properties();
+        try (InputStream in = Files.newInputStream(path)) {
+            props.load(in);
+        } catch (IllegalArgumentException badProperties) {
+            throw new IOException("Invalid pending Nexus enrollment", badProperties);
+        }
+        String id = props.getProperty("id");
+        String networkId = props.getProperty("network_id");
+        if (!VERSION.equals(props.getProperty("version")) || !safeId(id)
+                || LEGACY.equals(id) || !validNetworkId(networkId)) {
+            throw new IOException("Invalid pending Nexus enrollment");
+        }
+        // A crash after committing the main index must not resurrect this stage.
+        for (Profile saved : snapshot.profiles) {
+            if (saved.id.equals(id)) return null;
+        }
+        Profile profile = new Profile(id, label(props.getProperty("network")), label(props.getProperty("device")));
+        return new StagedEnrollment(profile, checkedDataDir(profile), networkId);
+    }
+
+    StagedEnrollment pendingEnrollment() throws IOException {
+        synchronized (NetworkProfiles.class) {
+            return readStage(read());
+        }
+    }
+
+    StagedEnrollment stageEnrollment(String networkName, String deviceName, String expectedNetworkId) throws IOException {
+        synchronized (NetworkProfiles.class) {
+            if (!validNetworkId(expectedNetworkId)) throw new IOException("Invalid Nexus network identity");
+            Snapshot old = read();
+            if (old.profiles.size() >= MAX_PROFILES || readStage(old) != null) {
+                throw new IOException("A new Nexus enrollment cannot be staged");
+            }
+            Profile profile = new Profile(UUID.randomUUID().toString(), label(networkName), label(deviceName));
+            Path dir = Files.createDirectory(profileParent().resolve(profile.id));
+            Properties props = new Properties();
+            props.setProperty("version", VERSION);
+            props.setProperty("id", profile.id);
+            props.setProperty("network", profile.networkName);
+            props.setProperty("device", profile.deviceName);
+            props.setProperty("network_id", expectedNetworkId);
+            try {
+                writeProperties(props, PENDING);
+            } catch (IOException error) {
+                try { Files.deleteIfExists(dir); } catch (IOException ignored) { }
+                throw error;
+            }
+            return new StagedEnrollment(profile, dir, expectedNetworkId);
+        }
+    }
+
+    /** Call only with the root of the verified membership actually installed by R122. */
+    void commitEnrollment(String stageId, String verifiedJoinedNetworkId) throws IOException {
+        synchronized (NetworkProfiles.class) {
+            Snapshot old = read();
+            StagedEnrollment stage = readStage(old);
+            if (stage == null || !stage.profile.id.equals(stageId)
+                    || !stage.expectedNetworkId.equals(verifiedJoinedNetworkId)) {
+                throw new IOException("Verified membership does not match the staged Nexus enrollment");
+            }
+            if (old.profiles.size() >= MAX_PROFILES) throw new IOException("Too many Nexus network profiles");
+            List<Profile> updated = new ArrayList<>(old.profiles);
+            updated.add(stage.profile);
+            write(new Snapshot(old.activeId, updated));
+            // The index is already committed. Failure to clean up is harmless:
+            // readStage ignores a pointer whose ID is already in the index.
+            try { Files.deleteIfExists(root.resolve(PENDING)); } catch (IOException ignored) { }
+        }
+    }
+
     /**
      * Commit selection only after the VPN controller stops the old runtime and
      * verifies the target runtime. The expected selection prevents stale commits.
@@ -210,11 +304,15 @@ final class NetworkProfiles {
             props.setProperty(p.id + ".device", p.deviceName);
         }
         props.setProperty("ids", String.join(",", ids));
+        writeProperties(props, INDEX);
+    }
+
+    private void writeProperties(Properties props, String name) throws IOException {
         Path tmp = Files.createTempFile(root, ".network-profiles-", ".tmp");
         try {
             try (OutputStream out = Files.newOutputStream(tmp)) { props.store(out, null); }
             try (FileChannel channel = FileChannel.open(tmp, StandardOpenOption.WRITE)) { channel.force(true); }
-            Files.move(tmp, root.resolve(INDEX), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            Files.move(tmp, root.resolve(name), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
         } finally {
             Files.deleteIfExists(tmp);
         }

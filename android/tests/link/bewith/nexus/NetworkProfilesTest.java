@@ -40,6 +40,31 @@ public final class NetworkProfilesTest {
         } catch (IOException expected) { }
         check(Files.readString(keySentinel).equals("TEST KEY SENTINEL"), "legacy identity must remain intact");
 
+        String networkId = "a".repeat(64);
+        NetworkProfiles.StagedEnrollment stage = reopened.stageEnrollment("另一个网", "新身份", networkId);
+        check(Files.isDirectory(stage.dataDir), "staging creates only its own private directory");
+        check(!Files.exists(stage.dataDir.resolve("root_key.bin")), "staging never copies keys");
+        NetworkProfiles stagedAfterRestart = new NetworkProfiles(root);
+        check(stagedAfterRestart.pendingEnrollment().profile.id.equals(stage.profile.id), "pending stage survives restart");
+        check(stagedAfterRestart.snapshot().profiles.size() == 3, "pending stage not in the saved list");
+        try {
+            stagedAfterRestart.commitActive(home.id, stage.profile.id);
+            throw new AssertionError("pending stages must not be selectable");
+        } catch (IOException expected) { }
+        try {
+            stagedAfterRestart.stageEnrollment("重复", "另一个手机", networkId);
+            throw new AssertionError("cannot overwrite an enrollment in flight");
+        } catch (IOException expected) { }
+        try {
+            stagedAfterRestart.commitEnrollment(stage.profile.id, "b".repeat(64));
+            throw new AssertionError("wrong membership root must not promote the stage");
+        } catch (IOException expected) { }
+        check(stagedAfterRestart.pendingEnrollment().profile.id.equals(stage.profile.id), "bad root retains stage");
+        stagedAfterRestart.commitEnrollment(stage.profile.id, networkId);
+        check(stagedAfterRestart.pendingEnrollment() == null, "promoted stage no longer pending");
+        check(stagedAfterRestart.dataDir(stage.profile.id).equals(stage.dataDir), "identity directory stays put");
+        check(stagedAfterRestart.activeSelection().profile.id.equals(home.id), "successful enrollment does not switch");
+
         Path workDir = reopened.dataDir(work.id);
         Files.delete(workDir);
         try {
