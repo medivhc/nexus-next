@@ -290,7 +290,25 @@ def check_delegated_notice(stack, args, work, device, r_url, disc_url, admin, in
 
     assert not notice(), "a signed grant alone does not start background polling"
     def enable_notice_on_phone():
-        device.wait_tap("委托审批签发设备下拉框", lambda v: "选择为本机授权的设备" in v, timeout=45)
+        # WebView exposes the select's accessible label or selected option, depending on build.
+        # Scroll the page until the focused section is visible; passive polling cannot do that.
+        size = device.shell("wm", "size")
+        width, height = map(int, re.findall(r"(\d+)x(\d+)", size)[-1])
+        label = lambda value: "选择签发设备" in value or "选择为本机授权的设备" in value
+        diagnostics = {"panel": False, "no_admin": False, "picker": False}
+        for _ in range(10):
+            tree = device.ui()
+            if tree is not None:
+                tokens = [n.get(attr, "") for n in tree.iter("node") for attr in ("text", "content-desc")]
+                diagnostics["panel"] |= any("受委托审批普通设备" in token for token in tokens)
+                diagnostics["no_admin"] |= any("名册未报告管理员设备" in token for token in tokens)
+                diagnostics["picker"] |= any(label(token) for token in tokens)
+            if device.tap(tree, label):
+                break
+            device.shell("input", "swipe", width // 2, height * 4 // 5, width // 2, height * 2 // 5, 400)
+        else:
+            roles = [row.get("role") for row in device.nexus("ls").get("devices", [])]
+            raise AssertionError(f"cannot open signer picker: {diagnostics}; trust roles={roles}")
         device.wait_tap("选择签发设备 admin", lambda v: v == "admin", timeout=20)
         device.wait_tap("查阅核验后的收件箱", lambda v: v == "查看委托收件箱", timeout=30)
         wait_for("手机收件箱确实看见测试申请", lambda: "notice-applicant" in device.ui_values(), timeout=35)

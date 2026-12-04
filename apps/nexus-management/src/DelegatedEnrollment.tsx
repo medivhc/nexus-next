@@ -105,7 +105,7 @@ export function DelegatedEnrollment({ refresh }: { refresh: number }) {
     <Response state={devices}>
       {() => administrators.length ? <form onSubmit={(event) => void load(event)} className="actions rule-form">
         <label className="field">签发设备
-          <select required value={signer ? signerId : ""} disabled={busy}
+          <select required aria-label="选择签发设备" value={signer ? signerId : ""} disabled={busy}
             onChange={(event) => { setSignerId(event.target.value); setInbox(undefined); setSelection(undefined); setError(""); setStatus(""); }}>
             <option value="">选择为本机授权的设备</option>
             {administrators.map((device) => <option key={device.id} value={device.id}>{device.name}</option>)}
