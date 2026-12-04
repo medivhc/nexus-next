@@ -622,6 +622,16 @@ impl Transport for IrohTransport {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn rendezvous_timeout(&self, default: std::time::Duration) -> std::time::Duration {
+        let budget = rendezvous::request_timeout(default);
+        if budget > default {
+            // Allow the individual proxied request to report its own timeout.
+            budget + std::time::Duration::from_secs(2)
+        } else {
+            default
+        }
+    }
+
     async fn rendezvous_put(&self, seed: [u8; 32], data: Vec<u8>) -> io::Result<()> {
         pool::pool_put(&self.rendezvous, seed, data).await
     }
