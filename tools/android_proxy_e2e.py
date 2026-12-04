@@ -386,7 +386,7 @@ def check_disconnected_network_selection(device):
         x, y = wait_for(f"显示 {text}", lambda: device.text_position(text))
         device.shell(f"input tap {x} {y}")
 
-    def open_profile_list():
+    def open_profile_list(expected_name):
         device.shell("input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard")
         launch = device.shell(f"am start -W -f 0x10008000 -n {NEXUS}/.MainActivity")
         if "Status: ok" not in launch:
@@ -407,9 +407,16 @@ def check_disconnected_network_selection(device):
                                 lambda: device.text_position(None, content_description="switch_network"),
                                 timeout=20)
             except RuntimeError:
-                print(device.shell(f"dumpsys activity activities | grep topResumedActivity; "
-                                   f"logcat -d -t 100 -s AndroidRuntime:E", check=False), flush=True)
+                print(device.shell("dumpsys activity activities | grep topResumedActivity; "
+                                   "logcat -d -t 100 -s AndroidRuntime:E", check=False), flush=True)
+                xml = device.shell(f"uiautomator dump {device.remote}/management.xml; "
+                                   f"cat {device.remote}/management.xml", check=False)
+                # Only identifiers, not input, names, join codes, or profile data.
+                print("AOSP 控件标识:", re.findall(r'(?:content-desc|resource-id)="([^"]+)"', xml)[:80], flush=True)
                 raise
+        wait_for("首页所选网络标签与档案一致",
+                 lambda: device.text_position("所选网络：" + expected_name,
+                                               content_description="selected_network"))
         device.shell(f"input tap {x} {y}")
 
     def active(profile):
@@ -425,7 +432,7 @@ def check_disconnected_network_selection(device):
                      f"chown \"$owner\" {index} {directory} {files}/network-profiles; "
                      f"chmod 700 {files}/network-profiles {directory}; chmod 600 {index}; "
                      f"restorecon -R {files}/network-profiles {index}")
-        open_profile_list()
+        open_profile_list("已有网络")
         tap("Fixture · fixture-phone")
         tap("选择")
         wait_for("已连接之前的网络保存为独立身份，选择 Fixture 不启动 VPN",
@@ -435,14 +442,14 @@ def check_disconnected_network_selection(device):
                      "--es name fixture-ignored --es relay disabled --ez discovery false")
         wait_for("新档案的核心在独立目录就绪", lambda: device.vpn_id() and
                  device.shell(f"[ -S {directory}/ctl.sock ] && echo ready", check=False) == "ready")
-        open_profile_list()
+        open_profile_list("Fixture")
         tap("已有网络")
         if device.text_position("选择") or not active(profile_id) or not device.vpn_id():
             raise RuntimeError("运行中的 VPN 不允许切换档案")
         device.shell(f"am start -f 0x10008000 -n {NEXUS}/.Automation --es action stop")
         wait_for("已主动断开 Fixture", lambda: not device.vpn_id() and
                  device.shell(f"[ ! -S {directory}/ctl.sock ] && echo stopped", check=False) == "stopped")
-        open_profile_list()
+        open_profile_list("Fixture")
         tap("已有网络")
         tap("选择")
         wait_for("成功选择回原网络，保留两个数据目录", lambda: active("legacy") and

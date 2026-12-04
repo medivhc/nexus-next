@@ -149,7 +149,7 @@ public class MainActivity extends Activity {
     private Button copyLongCodeBtn;
     private Button renewButton;
     private TextView devices;
-    private Button switchNetworkButton;
+    private NetworkProfiles.Profile selectedNetwork;
 
     // Tab 1：应用分流控件
     private EditText appSearchInput;
@@ -200,7 +200,9 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         try {
-            networkDataDir = new NetworkProfiles(getFilesDir().toPath()).activeSelection().dataDir.toFile();
+            NetworkProfiles.Selection selection = new NetworkProfiles(getFilesDir().toPath()).activeSelection();
+            networkDataDir = selection.dataDir.toFile();
+            selectedNetwork = selection.profile;
         } catch (IOException e) {
             Toast.makeText(this, "无法读取当前网络身份，未加载其他网络", Toast.LENGTH_LONG).show();
             finish();
@@ -921,6 +923,28 @@ public class MainActivity extends Activity {
         col.setOrientation(LinearLayout.VERTICAL);
         col.setPadding(24, 24, 24, 32);
 
+        // Keep selection before VPN, power and enrollment, visible while disconnected.
+        LinearLayout networkCard = makeCard(col);
+        String selectedLabel = selectedNetwork.networkName.isEmpty() ? "已有网络" : selectedNetwork.networkName;
+        makeText(networkCard, "selected_network", 15, true, COLOR_TEXT).setText("所选网络：" + selectedLabel);
+        if (!selectedNetwork.deviceName.isEmpty()) {
+            makeText(networkCard, "selected_network_device", 13, false, COLOR_MUTED)
+                .setText("本机名称：" + selectedNetwork.deviceName);
+        }
+        Button switchNetworkButton = new Button(this);
+        switchNetworkButton.setText("已保存的网络");
+        switchNetworkButton.setAllCaps(false);
+        switchNetworkButton.setContentDescription("switch_network");
+        styleButton(switchNetworkButton, COLOR_BG, COLOR_TEXT);
+        switchNetworkButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showNetworkProfiles();
+            }
+        });
+        networkCard.addView(switchNetworkButton, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
         // 卡片 1：VPN 状态与启停
         LinearLayout vpnCard = makeCard(col);
         vpnBadge = makeText(vpnCard, "vpn_badge", 18, true, COLOR_MUTED);
@@ -1070,18 +1094,6 @@ public class MainActivity extends Activity {
         });
         netCard.addView(renewButton, btnLp);
         devices = makeText(netCard, "devices", 14, false, COLOR_TEXT);
-        switchNetworkButton = new Button(this);
-        switchNetworkButton.setText("已保存的网络");
-        switchNetworkButton.setAllCaps(false);
-        switchNetworkButton.setContentDescription("switch_network");
-        styleButton(switchNetworkButton, COLOR_BG, COLOR_TEXT);
-        switchNetworkButton.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                showNetworkProfiles();
-            }
-        });
-        vpnCard.addView(switchNetworkButton, btnLp);
 
         hideNetworkViews();
         show(title, "个人设备网络");
