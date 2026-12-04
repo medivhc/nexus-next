@@ -26,7 +26,7 @@ struct Change {
     revoked: bool,
 }
 
-impl<S: System, T: Transport> Node<S, T> {
+impl<T: Transport, S: System> Node<T, S> {
     pub(crate) async fn manage_enrollment_approvers(
         &self,
         command: EnrollmentApproverCommand,
