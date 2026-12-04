@@ -42,6 +42,7 @@ pub enum Request {
     Paths { device: String },
     Services { device: String },
     LocalShares {},
+    LocalServicePublish { name: String, port: u16, protocol: String, confirmed: bool },
     LocalShareRevoke { id: String, confirmed: bool },
     ServiceHealth { device: String, service: String, probe: bool },
     Flows {},
@@ -294,6 +295,25 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
     let request = match request {
         Request::Devices {} => CtlRequest::List,
         Request::LocalShares {} => return read_local_shares(ctl).await,
+        Request::LocalServicePublish { name, port, protocol, confirmed } => {
+            let valid_name = name.len() <= 63
+                && name.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+                && name.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric)
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+            if !confirmed || !valid_name || port == 0 || !matches!(protocol.as_str(), "http" | "tcp") {
+                return Err(Error::new("invalid_input", "请确认服务名、TCP/HTTP 及 1–65535 的本机端口"));
+            }
+            return match call_local(ctl, CtlRequest::Publish {
+                name: name.clone(),
+                addr: std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                proto: protocol,
+                env: Vec::new(),
+            }).await? {
+                CtlResponse::Published { path } if path.rsplit_once('/').is_some_and(|(_, service)| service == name.as_str()) =>
+                    Ok(json!({"path": path})),
+                _ => Err(Error::new("invalid_state", "未能确认登记结果，请刷新本机服务列表")),
+            };
+        }
         Request::LocalShareRevoke { id, confirmed } => {
             if !confirmed || id.len() != 8 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(Error::new("invalid_input", "须确认撤销，且只接受本机分享编号，不接受分享链接"));

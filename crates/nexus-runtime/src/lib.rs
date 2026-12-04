@@ -3003,8 +3003,10 @@ impl<T: Transport, S: System> Node<T, S> {
         if services.iter().any(|s| s.name == name) {
             return Err(err(ErrorCode::InvalidInput, format!("服务 {name} 已经发布了")));
         }
-        services.push(PublishedService { name: name.clone(), addr, proto, env });
-        save(&self.system, KEY_SERVICES, &*services).map_err(internal)?;
+        let mut next = services.clone();
+        next.push(PublishedService { name: name.clone(), addr, proto, env });
+        save(&self.system, KEY_SERVICES, &next).map_err(internal)?;
+        *services = next;
         Ok(format!("{me}/{name}"))
     }
 

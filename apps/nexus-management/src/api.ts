@@ -409,6 +409,10 @@ export interface LocalShare {
 type Commands = {
   devices: { args: {}; result: { devices: Device[]; readAt: number | null } };
   local_shares: { args: {}; result: { shares: LocalShare[] } };
+  local_service_publish: {
+    args: { name: string; port: number; protocol: "http" | "tcp"; confirmed: true };
+    result: { path: string };
+  };
   local_share_revoke: { args: { id: string; confirmed: boolean }; result: { id: string; revoked: true } };
   paths: { args: { device: string }; result: { paths: Path[]; readAt: number | null } };
   services: { args: { device: string }; result: { services: Service[]; readAt: number | null } };

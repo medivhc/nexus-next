@@ -258,3 +258,29 @@ scenario! {
         assert_eq!(query(&owner, Request::LocalShares {}).await.unwrap()["shares"][0]["state"], "revoked");
     }
 }
+
+scenario! {
+    name: native_management_publishes_confirmed_loopback_service_without_overwriting,
+    covers: "R37, R121",
+    nodes: ["home", "laptop"],
+    sim: (pending "the native adapter opens an operating-system control endpoint"),
+    real: yes,
+    run: |w: World| async move {
+        w.network("home", &["laptop"]).await;
+        let port = w.serve("home", Service::Http("publish management fixture".into())).await;
+        let owner = UnixCtl::new(&w.data_dir("home"), None);
+        let publish = |port, protocol, confirmed| request(json!({
+            "operation": "local_service_publish", "name": "local-web",
+            "port": port, "protocol": protocol, "confirmed": confirmed
+        }));
+        assert!(query(&owner, publish(port, "http", false)).await.is_err());
+        assert!(query(&owner, publish(0, "http", true)).await.is_err());
+        assert!(query(&owner, publish(port, "udp", true)).await.is_err());
+        let list = || Request::Services { device: "home".into() };
+        assert_eq!(query(&owner, list()).await.unwrap()["services"], json!([]));
+        assert_eq!(query(&owner, publish(port, "http", true)).await.unwrap(), json!({"path":"home/local-web"}));
+        assert!(query(&owner, publish(port, "tcp", true)).await.is_err());
+        assert_eq!(query(&owner, list()).await.unwrap()["services"], json!([{"name":"local-web", "protocol":"http"}]));
+        assert_eq!(query(&owner, Request::LocalShares {}).await.unwrap(), json!({"shares":[]}));
+    },
+}

@@ -3,6 +3,7 @@ import type { FormEvent } from "react";
 import { errorText, openService, query } from "./api";
 import type { Device, Flow, Path, Service, ServiceHealth } from "./api";
 import { LocalShares } from "./LocalShares";
+import { LocalServicePublish } from "./LocalServicePublish";
 import { milliseconds, observationTime, pathKind, ServiceDiagnostics } from "./shared/ServiceDiagnostics";
 import { RouteEditor } from "./RouteEditor";
 import { EnrollmentPanel } from "./EnrollmentPanel";
@@ -221,7 +222,8 @@ function DeviceDetail({ device, refresh }: { device: Device; refresh: number }) 
     () => device.isSelf ? Promise.resolve({ paths: [], readAt: null }) : query("paths", { device: device.id }),
     [device.id, device.isSelf, refresh],
   );
-  const services = useRequest(() => query("services", { device: device.id }), [device.id, refresh]);
+  const [serviceRevision, setServiceRevision] = useState(0);
+  const services = useRequest(() => query("services", { device: device.id }), [device.id, refresh, serviceRevision]);
   const [selectedPath, setSelectedPath] = useState(0);
   const [selectedService, setSelectedService] = useState<string>();
   return (
@@ -262,6 +264,7 @@ function DeviceDetail({ device, refresh }: { device: Device; refresh: number }) 
             : <p className="muted">{device.isSelf ? "本机没有对端路径。" : "尚无活动链路样本。"}</p>}
         </Response>
       </section>
+      {device.isSelf && <LocalServicePublish onPublished={() => setServiceRevision((n) => n + 1)} />}
       <section className="panel">
         <h2>已发布服务</h2>
         <Response state={services}>

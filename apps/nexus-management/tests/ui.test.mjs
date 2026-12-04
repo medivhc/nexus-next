@@ -97,6 +97,11 @@ test("browses a device, reads only its observed flow, and probes on explicit req
             reply.data = { health: request.probe ? data.health : { ...data.health, probe_type: "tcp_connect", state: "unknown", observed_at: null, reachable: null } };
           } else if (request.operation === "services" && request.device === "laptop-id") {
             reply = { id, ok: false, error: { code: "unreachable", message: "设备离线" } };
+          } else if (request.operation === "local_service_publish") {
+            if (request.name !== "fixture-web" || request.port !== 8081 || request.protocol !== "http" || !request.confirmed || request.device) {
+              throw new Error("unexpected publish request");
+            }
+            reply.data = { path: "phone/fixture-web" };
           } else if (request.operation === "local_share_revoke") {
             const share = data.local_shares.shares.find((row) => row.id === request.id);
             if (!request.confirmed || !share) throw new Error("unexpected revoke");
@@ -187,6 +192,17 @@ test("browses a device, reads only its observed flow, and probes on explicit req
     await page.getByRole("button", { name: "设备与服务", exact: true }).click();
     assert.equal(await page.getByRole("region", { name: "本机临时分享" }).count(), 0);
     await page.getByRole("region", { name: "设备列表" }).getByRole("button", { name: /phone/ }).click();
+    const publisher = page.getByRole("region", { name: "发布本机服务" });
+    await publisher.getByRole("textbox", { name: "服务名" }).fill("fixture-web");
+    await publisher.getByRole("spinbutton", { name: "本机端口" }).fill("8081");
+    await publisher.getByRole("button", { name: "预览发布" }).click();
+    await publisher.getByText("fixture-web → 127.0.0.1:8081（HTTP）").waitFor();
+    assert.equal(await page.evaluate(() => window.testRequests.filter(({ request }) => request?.operation === "local_service_publish").length), 0);
+    await publisher.getByRole("button", { name: "取消发布" }).click();
+    await publisher.getByRole("button", { name: "预览发布" }).click();
+    await publisher.getByRole("button", { name: "确认发布", exact: true }).click();
+    await publisher.getByRole("status").filter({ hasText: "未验证应用是否正在监听" }).waitFor();
+    assert.equal(await page.evaluate(() => window.testRequests.filter(({ request }) => request?.operation === "local_service_publish").length), 1);
     const sharing = page.getByRole("region", { name: "本机临时分享" });
     for (const status of ["有效", "已过期", "已用尽", "已撤销"]) await sharing.getByText(new RegExp(status)).first().waitFor();
     assert.equal(await sharing.getByRole("button", { name: "撤销分享", exact: true }).count(), 1);
