@@ -127,7 +127,7 @@ test("the Android device entry opens the device list while keeping the terminal 
   }, "#devices");
 });
 
-// covers: R163, R121
+// covers: R163, R121, R148
 test("groups pages into seven sections and opens on an honest overview", async () => {
   await withPage({ width: 1280, height: 900 }, false, async (page) => {
     const nav = page.getByRole("navigation", { name: "管理导航" });
