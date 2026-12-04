@@ -99,3 +99,34 @@ fn unified_activation_is_atomic_and_preserves_explicit_and_private_routes() {
     save(&system, KEY_UNIFIED_ROUTES, &UnifiedClashSnapshot { version: 999, input: None }).unwrap();
     assert!(Node::new(TestTransport::default(), system, "test").is_err());
 }
+
+// covers: R100, R107
+#[test]
+fn switching_unified_policy_revokes_only_changed_flows_and_rejects_old_dials() {
+    let node = Node::new(TestTransport::default(), TestSystem(Rc::default()), "test").unwrap();
+    let switched = Target::parse("changed.test:443").unwrap();
+    let stable = Target::parse("stable.test:443").unwrap();
+    let previous = node.decide_route(&switched);
+    let mut old = node.guard_policy_flow(1, &switched, TunRouting::FakeIp, None, previous.clone()).unwrap();
+    let mut unchanged = node.guard_policy_flow(2, &stable, TunRouting::FakeIp, None, node.decide_route(&stable)).unwrap();
+    let input = UnifiedClashInput {
+        rules: vec!["DOMAIN,changed.test,JP".into(), "MATCH,DIRECT".into()],
+        fixed_socks5: vec![UnifiedClashBinding { group: "JP".into(), address: "127.0.0.1:18081".parse().unwrap() }],
+    };
+
+    node.system.0.fail_route_write.set(true);
+    assert!(node.set_unified_routes(Some(input.clone())).is_err());
+    assert_eq!(old.revoked.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty));
+    node.system.0.fail_route_write.set(false);
+    node.set_unified_routes(Some(input)).unwrap();
+    assert_eq!(old.revoked.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Closed));
+    assert_eq!(unchanged.revoked.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty));
+
+    // A connection started just before commit may finish dialing afterward.
+    assert!(node.guard_policy_flow(3, &switched, TunRouting::FakeIp, None, previous).is_none());
+    let mut new_socket = node.guard_policy_flow(4, &switched, TunRouting::FakeIp, None, node.decide_route(&switched)).unwrap();
+    assert_eq!(new_socket.revoked.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty));
+    node.set_unified_routes(None).unwrap();
+    assert_eq!(new_socket.revoked.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Closed));
+    assert_eq!(unchanged.revoked.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty));
+}

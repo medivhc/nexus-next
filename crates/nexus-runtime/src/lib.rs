@@ -3502,6 +3502,7 @@ impl<T: Transport, S: System> Node<T, S> {
             .map_err(|e| internal(format!("保存统一分流快照失败：{e}")))?;
         *self.unified_routes.borrow_mut() = next;
         self.policy_revision.set(self.policy_revision.get().saturating_add(1));
+        self.close_changed_unified_flows();
         Ok(self.unified_routes_status())
     }
 
@@ -3921,11 +3922,11 @@ impl<T: Transport, S: System> Node<T, S> {
         routing: TunRouting,
         mut trace: FlowTrace,
     ) -> Result<OpenedProxy<'_, T, S>, ProxyFail> {
-        match self.open_outbound_decision(target, decision, &mut trace).await {
+        match self.open_outbound_decision(target, decision.clone(), &mut trace).await {
             Ok(upstream) => {
                 let actual_exit = trace.policy_exit_identity();
                 let id = self.finish_flow(trace, Some(FlowOutcome::Established));
-                let Some(policy) = self.guard_policy_flow(id, target, routing, actual_exit) else {
+                let Some(policy) = self.guard_policy_flow(id, target, routing, actual_exit, decision) else {
                     self.update_flow(id, FlowOutcome::Blocked, Some("policy_changed"));
                     return Err(ProxyFail::Rejected);
                 };

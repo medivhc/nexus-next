@@ -40,11 +40,11 @@ impl<T: Transport, S: System> Node<T, S> {
         let layered = self.managed_route_layer(&target, &routing);
         let mut trace = self.flow_trace_layered("tun", FlowProtocol::Udp, &target, routing.application_id(), &layered);
         let decision = layered.decision;
-        match self.open_udp_outbound(&target, decision, direct_allowed, &mut trace).await {
+        match self.open_udp_outbound(&target, decision.clone(), direct_allowed, &mut trace).await {
             Ok(outbound) => {
                 let actual_exit = trace.policy_exit_identity();
                 let flow_id = self.finish_flow(trace, Some(FlowOutcome::Forwarding));
-                let Some(mut policy) = self.guard_policy_flow(flow_id, &target, routing, actual_exit) else {
+                let Some(mut policy) = self.guard_policy_flow(flow_id, &target, routing, actual_exit, decision) else {
                     self.update_flow(flow_id, FlowOutcome::Blocked, Some("policy_changed"));
                     return;
                 };

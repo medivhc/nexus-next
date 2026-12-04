@@ -1415,8 +1415,10 @@ impl<T: Transport, S: System> Node<T, S> {
         target: &Target,
         routing: TunRouting,
         actual_exit: Option<NodeId>,
+        selected: Decision,
     ) -> Option<ManagedPolicyFlow<'_>> {
-        if !self.policy_flow_permitted(target, &routing, actual_exit) {
+        let current = self.managed_route_decision(target, &routing).0;
+        if !same_forwarding(&selected, &current) || !self.policy_flow_permitted(target, &routing, actual_exit) {
             return None;
         }
         let (cancel, revoked) = oneshot::channel();
@@ -1426,6 +1428,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 target: target.clone(),
                 routing,
                 actual_exit,
+                selected,
                 _cancel: cancel,
             },
         );
@@ -1434,6 +1437,16 @@ impl<T: Transport, S: System> Node<T, S> {
             flows: &self.managed_policy_flows,
             revoked,
         })
+    }
+
+    /// A unified-table update cannot silently retain an old outbound or
+    /// migrate an established socket. Keep only sockets whose selection is equivalent.
+    pub(super) fn close_changed_unified_flows(&self) {
+        self.managed_policy_flows.borrow_mut().retain(|_, flow| {
+            let current = self.managed_route_decision(&flow.target, &flow.routing).0;
+            same_forwarding(&flow.selected, &current)
+                && self.policy_flow_permitted(&flow.target, &flow.routing, flow.actual_exit)
+        });
     }
 
     fn close_disallowed_policy_flows(&self) {
@@ -1445,10 +1458,19 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 }
 
+fn same_forwarding(old: &Decision, current: &Decision) -> bool {
+    match (old, current) {
+        (Decision::Rule { outbound: left, .. } | Decision::Default(left),
+            Decision::Rule { outbound: right, .. } | Decision::Default(right)) => left == right,
+        _ => old == current,
+    }
+}
+
 pub(crate) struct ActiveFlow {
     target: Target,
     routing: TunRouting,
     actual_exit: Option<NodeId>,
+    selected: Decision,
     _cancel: oneshot::Sender<()>,
 }
 
