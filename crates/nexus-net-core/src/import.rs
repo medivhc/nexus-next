@@ -198,6 +198,57 @@ pub struct UnifiedClashError {
     pub reason: &'static str,
 }
 
+/// Decoded, explicit user input. Preview and future activation must compile
+/// this same representation; never accept a precompiled, unchecked rule table.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnifiedClashInput {
+    pub rules: Vec<String>,
+    pub fixed_socks5: Vec<UnifiedClashBinding>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnifiedClashBinding {
+    pub group: String,
+    pub address: core::net::SocketAddr,
+}
+
+impl UnifiedClashInput {
+    pub fn compile(&self) -> Result<UnifiedClashPlan, UnifiedClashError> {
+        if self.fixed_socks5.len() > 4096 {
+            return Err(UnifiedClashError { rule: None, reason: "独立回环出口最多 4096 个" });
+        }
+        let mut listeners = std::collections::BTreeMap::new();
+        for binding in &self.fixed_socks5 {
+            if listeners.insert(binding.group.clone(), binding.address).is_some() {
+                return Err(UnifiedClashError { rule: None, reason: "同一代理组不能重复绑定出口" });
+            }
+        }
+        compile_unified_clash(&self.rules, &listeners)
+    }
+}
+
+/// Storage envelope: the entire plan (including terminal MATCH) or disabled
+/// is one versioned value. A bad version/input is an error, never disabled.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnifiedClashSnapshot {
+    pub version: u16,
+    pub input: Option<UnifiedClashInput>,
+}
+
+impl UnifiedClashSnapshot {
+    pub const VERSION: u16 = 1;
+
+    pub fn compile(&self) -> Result<Option<UnifiedClashPlan>, UnifiedClashError> {
+        if self.version != Self::VERSION {
+            return Err(UnifiedClashError { rule: None, reason: "不支持的统一分流配置版本" });
+        }
+        self.input.as_ref().map(UnifiedClashInput::compile).transpose()
+    }
+}
+
 /// The caller must bind each group to an independently configured local
 /// listener that performs only that group's outbound execution, not another
 /// rule match. This compiler verifies distinct, literal loopback endpoints; it
@@ -259,6 +310,29 @@ pub fn compile_unified_clash(
 mod unified_tests {
     use super::*;
     use crate::{route::{decide_with_default, Decision}, Target};
+
+    // covers: R100, R107
+    #[test]
+    fn snapshot_never_turns_invalid_or_unknown_active_input_into_disabled() {
+        let binding = UnifiedClashBinding { group: "jp".into(), address: "127.0.0.1:18081".parse().unwrap() };
+        let input = UnifiedClashInput {
+            rules: vec!["DOMAIN,jp.test,jp".into(), "MATCH,REJECT".into()],
+            fixed_socks5: vec![binding.clone()],
+        };
+        let mut snapshot = UnifiedClashSnapshot { version: UnifiedClashSnapshot::VERSION, input: Some(input.clone()) };
+        let plan = snapshot.compile().unwrap().unwrap();
+        assert_eq!(plan.default, Outbound::Reject);
+        assert_eq!(plan.rules[0].outbound, Outbound::Socks5("127.0.0.1:18081".into()));
+
+        let mut duplicate = input;
+        duplicate.fixed_socks5.push(binding);
+        snapshot.input = Some(duplicate);
+        assert!(snapshot.compile().is_err());
+        snapshot.input = None;
+        assert_eq!(snapshot.compile().unwrap(), None);
+        snapshot.version += 1;
+        assert!(snapshot.compile().is_err());
+    }
 
     #[test]
     fn per_group_dispatch_respects_nexus_private_names_and_terminal_action() {
