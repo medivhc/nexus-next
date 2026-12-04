@@ -703,7 +703,7 @@ public class NexusVpnService extends VpnService {
         if (bypass) {
             return new String[] {"unsupported", "远程策略不能为 Android 应用取消 VPN 接管"};
         }
-        if (!current.full || current.bypass.contains(packageName)) {
+        if (!current.full || !current.strictApps || current.bypass.contains(packageName)) {
             if (!canRebuildManagedCapture()) {
                 return new String[] {"invalid_state", "VPN 重建需要系统始终开启 VPN 并阻止未使用 VPN 的连接"};
             }
@@ -717,7 +717,7 @@ public class NexusVpnService extends VpnService {
         JSONObject snapshot = new JSONObject();
         CaptureState current = capture;
         snapshot.put("vpn_active", current != null);
-        snapshot.put("full_capture", current != null && current.full);
+        snapshot.put("full_capture", current != null && current.full && current.strictApps);
         snapshot.put("api_level", Build.VERSION.SDK_INT);
         snapshot.put("protected_rebuild", current != null && canRebuildManagedCapture());
 

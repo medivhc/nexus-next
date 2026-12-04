@@ -9,7 +9,7 @@ use nexus_core_proto::connectivity::{
 };
 use nexus_wire::connectivity::{
     ConnectivityCtl, ConnectivityCtlResponse, ConnectivityDiagnostics, ConnectivityEvent, ConnectivityRequest,
-    ConnectivityResponse, PeerConnectivity, ProbeReport, ReachabilityView, RelayAddSpec, RelayStatusInfo,
+    ConnectivityResponse, PeerConnectivity, ProbeReport, ProbeStep, ReachabilityView, RelayAddSpec, RelayStatusInfo,
     RendezvousAddSpec, RendezvousStatusInfo, TransitReport, TransitSessionInfo,
 };
 use std::collections::{BTreeSet, VecDeque};
@@ -1101,16 +1101,89 @@ impl<T: Transport, S: System> Node<T, S> {
     /// 探测一个中继；成员中继先请提供它的设备临时准入两个探测端点。
     async fn probe_relay_candidate(&self, target: &str, url: &str, served_by: Option<NodeId>) -> ProbeReport {
         let seeds = [self.random_seed(), self.random_seed()];
+        let mut admit_step: Option<ProbeStep> = None;
         if let Some(server) = served_by.filter(|s| *s != self.me()) {
-            let keys = seeds.iter().map(|s| NodeId(SecretKey::from_seed(*s).public().0)).collect();
-            let body = Request::Connectivity(ConnectivityRequest::RelayProbeAdmit { relay_id: target.into(), keys, ttl_ms: PROBE_ADMIT_MS });
-            let _ = tokio::time::timeout(REQUEST_TIMEOUT, self.request_once(server, Proto::Rpc, Principal::Device, body)).await;
+            let keys: Vec<NodeId> = seeds.iter().map(|s| NodeId(SecretKey::from_seed(*s).public().0)).collect();
+            let started = self.system.now();
+            let mut admit_err: Option<String> = None;
+            for attempt in 0..2 {
+                let body = Request::Connectivity(ConnectivityRequest::RelayProbeAdmit {
+                    relay_id: target.into(),
+                    keys: keys.clone(),
+                    ttl_ms: PROBE_ADMIT_MS,
+                });
+                match tokio::time::timeout(
+                    REQUEST_TIMEOUT,
+                    self.request_once(server, Proto::Rpc, Principal::Device, body),
+                )
+                .await
+                {
+                    Ok(Ok((Response::Connectivity(ConnectivityResponse::ProbeAdmitted { .. }), _))) => {
+                        admit_err = None;
+                        break;
+                    }
+                    Ok(Ok((Response::Error(e), _))) => {
+                        admit_err = Some(format!("对方拒绝准入：{}", e.message));
+                        break;
+                    }
+                    Ok(Ok((other, _))) => {
+                        admit_err = Some(format!("对方返回意外响应：{other:?}"));
+                        break;
+                    }
+                    Ok(Err(e)) => {
+                        admit_err = Some(format!("发送准入请求失败：{e}"));
+                    }
+                    Err(_) => {
+                        admit_err = Some("等待准入响应超时".into());
+                    }
+                }
+                if attempt == 0 {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            }
+            let elapsed_ms = Some(self.system.now().0.saturating_sub(started.0).min(u32::MAX as u64) as u32);
+            if let Some(reason) = admit_err {
+                let step = ProbeStep {
+                    name: "admit".into(),
+                    ok: false,
+                    elapsed_ms,
+                    detail: format!("准入失败（{}）：{reason}", server.short()),
+                };
+                let report = ProbeReport {
+                    kind: "relay".into(),
+                    target: target.into(),
+                    url: url.into(),
+                    ok: false,
+                    steps: vec![step],
+                    rtt_ms: None,
+                    at: self.system.now(),
+                };
+                self.connectivity.borrow_mut().probes.insert(target.to_string(), report.clone());
+                self.record_connectivity_event(
+                    "relay.candidate.unhealthy",
+                    Some(server),
+                    Some("relay"),
+                    Some(target.into()),
+                    "failed",
+                    Some(probe_failure(&report)),
+                );
+                return report;
+            }
+            admit_step = Some(ProbeStep {
+                name: "admit".into(),
+                ok: true,
+                elapsed_ms,
+                detail: format!("已准入探测端点（{}）", server.short()),
+            });
         } else if served_by == Some(self.me()) {
             let keys: Vec<NodeId> = seeds.iter().map(|s| NodeId(SecretKey::from_seed(*s).public().0)).collect();
             self.transport.admit_probe(&keys, PROBE_ADMIT_MS);
         }
         let probe = self.transport.probe_relay(url, seeds).await;
-        let report = probe_report("relay", target, url, probe, self.system.now());
+        let mut report = probe_report("relay", target, url, probe, self.system.now());
+        if let Some(step) = admit_step {
+            report.steps.insert(0, step);
+        }
         self.connectivity.borrow_mut().probes.insert(target.to_string(), report.clone());
         if !report.ok {
             self.record_connectivity_event("relay.candidate.unhealthy", None, Some("relay"), Some(target.into()), "failed", Some(probe_failure(&report)));

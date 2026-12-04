@@ -211,11 +211,14 @@ fn string(env: &mut JNIEnv, s: &JString) -> String {
     env.get_string(s).map(Into::into).unwrap_or_default()
 }
 
-fn app_router(env: &mut JNIEnv, service: &JObject) -> jni::errors::Result<AppRouter> {
+fn app_router(env: &mut JNIEnv, service: &JObject, strict: bool) -> jni::errors::Result<AppRouter> {
     let vm = env.get_java_vm()?;
     let service = env.new_global_ref(service)?;
     Ok(Arc::new(move |protocol, src, dst| {
-        let mut env = vm.attach_current_thread().ok()?;
+        let fallback = || (!strict).then_some(TunRouting::FullCapture);
+        let Ok(mut env) = vm.attach_current_thread() else {
+            return fallback();
+        };
         let result = env.with_local_frame(8, |env| -> jni::errors::Result<Option<TunRouting>> {
             let src_ip = env.new_string(src.ip().to_string())?;
             let dst_ip = env.new_string(dst.ip().to_string())?;
@@ -234,7 +237,7 @@ fn app_router(env: &mut JNIEnv, service: &JObject) -> jni::errors::Result<AppRou
                 )?
                 .l()?;
             if result.is_null() {
-                return Ok(None);
+                return Ok(fallback());
             }
             let classification = JObjectArray::from(result);
             let route_string = JString::from(env.get_object_array_element(&classification, 0)?);
@@ -255,14 +258,17 @@ fn app_router(env: &mut JNIEnv, service: &JObject) -> jni::errors::Result<AppRou
             {
                 Some(Outbound::Socks5(address.into()))
             } else {
-                return Ok(None);
+                return Ok(fallback());
             };
+            if !strict && app_id.is_none() && outbound.is_none() {
+                return Ok(Some(TunRouting::FullCapture));
+            }
             Ok(Some(TunRouting::Application { outbound, app_id }))
         });
         if result.is_err() && env.exception_check().unwrap_or(false) {
             let _ = env.exception_clear();
         }
-        result.ok().flatten()
+        result.ok().flatten().or_else(fallback)
     }))
 }
 
@@ -326,11 +332,7 @@ pub extern "system" fn Java_link_bewith_nexus_NexusVpnService_nativeStart(
     let tun_fd = unsafe { OwnedFd::from_raw_fd(tun_fd) };
     let observers = (|| -> jni::errors::Result<_> {
         let router = if full_capture != 0 {
-            if strict_app_mode != 0 {
-                Some(app_router(&mut env, &_this)?)
-            } else {
-                Some(Arc::new(|_, _, _| Some(TunRouting::FullCapture)) as AppRouter)
-            }
+            Some(app_router(&mut env, &_this, strict_app_mode != 0)?)
         } else {
             None
         };
