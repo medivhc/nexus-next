@@ -267,7 +267,8 @@ def check_profile_enrollment(stack, args, work, device, old_admin, original_rela
     directory.mkdir()
     relay, discovery, admin, _ = host_fixture(stack, args, directory, "profile-enrollment-fixture")
     invite = admin("enroll", "invite", "--discovery", discovery)
-    old = device.shell("sha256sum", f"{DATA}/device_key", f"{DATA}/root_pub")
+    print("多网络：核对旧网络持久化文件")
+    old = device.shell("sha256sum", f"{DATA}/device_key.bin", f"{DATA}/root_pub.bin")
     index = f"{DATA}/network-profiles.properties"
     pending = f"{DATA}/network-profile-enrollment.properties"
 
@@ -285,10 +286,16 @@ def check_profile_enrollment(stack, args, work, device, old_admin, original_rela
     tap("switch_network")
     tap("验证入网邀请")
     tap("preview_network_invite_input")
-    device.shell("input", "text", invite["invite"])
+    # This is a disposable signed fixture, but do not reproduce the invite in exceptions.
+    entered = subprocess.run(
+        [device.adb_bin, "-s", device.serial, "shell", shlex.join(["input", "text", invite["invite"]])],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20, check=False,
+    )
+    assert entered.returncode == 0, "failed to enter synthetic invite"
     device.shell("input", "keyevent", "KEYCODE_BACK")
     tap("验证")
     wait_for("确认页显示签名发现服务", lambda: shows(discovery), timeout=25)
+    print("多网络：签名邀请已在 Android 验证，尚未发起申请")
     queue_before = len(admin("enroll", "list")["records"])
     tap("继续申请")
     tap("staged_network_label")
@@ -304,7 +311,7 @@ def check_profile_enrollment(stack, args, work, device, old_admin, original_rela
     # Confirm the code locally and do not write it to CI logs.
     assert shows(record["challenge_sas"])
     assert not device.shell("cat", index, check=False), "an unapproved profile must not be indexed"
-    assert no_vpn() and device.shell("sha256sum", f"{DATA}/device_key", f"{DATA}/root_pub") == old
+    assert no_vpn() and device.shell("sha256sum", f"{DATA}/device_key.bin", f"{DATA}/root_pub.bin") == old
     stage = device.shell("cat", pending)
     match = re.search(r"(?m)^id=([a-f0-9-]{36})$", stage)
     assert match, "missing staged profile identity"
@@ -319,8 +326,8 @@ def check_profile_enrollment(stack, args, work, device, old_admin, original_rela
     wait_for("获批后 Android 验签并保存新网络", lambda: shows("新网络已保存"), timeout=50)
     saved = device.shell("cat", index)
     assert "active=legacy" in saved and profile in saved and no_vpn()
-    assert device.shell("sha256sum", f"{DATA}/device_key", f"{DATA}/root_pub") == old
-    assert device.shell("sha256sum", f"{staged_dir}/root_pub").split()[0] != old.splitlines()[1].split()[0]
+    assert device.shell("sha256sum", f"{DATA}/device_key.bin", f"{DATA}/root_pub.bin") == old
+    assert device.shell("sha256sum", f"{staged_dir}/root_pub.bin").split()[0] != old.splitlines()[1].split()[0]
     assert len([r for r in old_admin("enroll", "list")["records"] if r["device_name"] == "second-phone"]) == 0
 
     tap("知道了")
@@ -351,7 +358,7 @@ def check_profile_enrollment(stack, args, work, device, old_admin, original_rela
         "--ez", "discovery", "false", "--es", "rendezvous", "disabled",
     )
     wait_for("旧档案身份仍正常运行", lambda: bool(device.nexus("status", check=False).get("name")), timeout=45)
-    assert device.shell("sha256sum", f"{DATA}/device_key", f"{DATA}/root_pub") == old
+    assert device.shell("sha256sum", f"{DATA}/device_key.bin", f"{DATA}/root_pub.bin") == old
     print("通过  多网络真入网：旧身份不变、已签名才保存、只手动切换并连接真实第二网络")
 
 
