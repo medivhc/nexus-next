@@ -505,6 +505,13 @@ pub(crate) struct NetworkChangeSender {
 }
 
 impl NetworkChangeSender {
+    // NEXUS: at most one extra relay registration per endpoint.
+    pub(crate) async fn set_nexus_standby(&self, standby: Option<RelayUrl>) {
+        for relay in &self.relay {
+            relay.set_nexus_standby(standby.clone()).await;
+        }
+    }
+
     pub(crate) fn on_network_change(&self, report: &Report) {
         #[cfg(not(wasm_browser))]
         for ip in &self.ip {

@@ -251,6 +251,11 @@ pub(super) struct RelayNetworkChangeSender {
 }
 
 impl RelayNetworkChangeSender {
+    // NEXUS: preserve ordering before requesting QUIC path validation.
+    pub(super) async fn set_nexus_standby(&self, relay: Option<RelayUrl>) {
+        self.sender.send(RelayActorMessage::SetNexusStandby(relay)).await.ok();
+    }
+
     pub(super) fn on_network_change(&self, report: &crate::socket::Report) {
         self.send_relay_actor(RelayActorMessage::NetworkChange {
             report: report.clone(),

@@ -23,7 +23,7 @@ async fn relay_only(seed: u8, relays: Vec<String>) -> IrohTransport {
         .unwrap()
 }
 
-/// 对端：接受连接，每条流回显后关闭。
+/// 对端：回显同一条流上的多个固定长度帧，直到发送端结束。
 fn spawn_echo(t: std::rc::Rc<IrohTransport>) {
     tokio::task::spawn_local(async move {
         loop {
@@ -32,12 +32,12 @@ fn spawn_echo(t: std::rc::Rc<IrohTransport>) {
                 while let Ok(Some(mut s)) = conn.accept_bi().await {
                     tokio::task::spawn_local(async move {
                         let mut buf = [0u8; 5];
-                        if s.read_exact(&mut buf).await.is_ok() {
-                            let _ = s.write_all(&buf).await;
-                            let _ = s.shutdown().await;
+                        while s.read_exact(&mut buf).await.is_ok() {
+                            if s.write_all(&buf).await.is_err() {
+                                return;
+                            }
                         }
-                        let mut rest = Vec::new();
-                        let _ = s.read_to_end(&mut rest).await;
+                        let _ = s.shutdown().await;
                     });
                 }
             });
@@ -133,13 +133,24 @@ async fn failover_case(fail: &str) {
         "blackhole" => [&hole1, &hole2][index].store(true, std::sync::atomic::Ordering::SeqCst),
         _ => unreachable!(),
     }
-    let took = echo_within(&a, b.node_id(), Duration::from_secs(40)).await;
-    eprintln!("{fail}：中继故障后恢复用了 {took:?}");
-    let rt = b.relay_runtime();
-    assert!(
-        rt.iter().any(|r| r.url.trim_end_matches('/') == other.trim_end_matches('/') && r.home && r.connected),
-        "B 的 home relay 应当切到备用中继：{rt:?}"
+    // An existing QUIC path can recover while home registration is still
+    // switching. Both signals must pass independently within the same budget.
+    let started = Instant::now();
+    let (took, home_took) = tokio::join!(
+        echo_within(&a, b.node_id(), Duration::from_secs(10)),
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if b.relay_runtime().iter().any(|r|
+                    r.url.trim_end_matches('/') == other.trim_end_matches('/') && r.home && r.connected
+                ) {
+                    break started.elapsed();
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
     );
+    let home_took = home_took.unwrap_or_else(|_| panic!("B 的 home relay 未在 10 秒内切到备用中继：{:?}", b.relay_runtime()));
+    eprintln!("{fail}：中继故障后新请求恢复用了 {took:?}，home 切换用了 {home_took:?}");
     assert!(took < Duration::from_secs(10), "故障到备用路径可用不应超过 10 秒，实际 {took:?}");
 }
 
@@ -153,6 +164,227 @@ async fn relay_pool_fails_over_when_the_home_relay_exits() {
 #[tokio::test(flavor = "current_thread")]
 async fn relay_pool_fails_over_when_the_home_relay_is_blackholed() {
     tokio::task::LocalSet::new().run_until(failover_case("blackhole")).await;
+}
+
+// covers: R127
+#[tokio::test(flavor = "current_thread")]
+async fn relay_pool_blackhole_of_peers_home_preserves_the_original_stream() {
+    tokio::task::LocalSet::new().run_until(async {
+        let (old_server, _) = local_relay().await;
+        let (backup_server, backup) = local_relay().await;
+        let (old, hole) = blackholable(old_server.http_addr().unwrap()).await;
+        let a = relay_only(25, vec![backup.clone()]).await;
+        let b = std::rc::Rc::new(relay_only(26, vec![old.clone()]).await);
+        let peer = b.node_id();
+        spawn_echo(b.clone());
+        let same_url = |a: &str, b: &str| a.trim_end_matches('/') == b.trim_end_matches('/');
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if a.relay_runtime().iter().any(|r| r.home && r.connected && same_url(&r.url, &backup))
+                    && b.relay_runtime().iter().any(|r| r.home && r.connected && same_url(&r.url, &old))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await.expect("夹具需要不同的 home 中继");
+        a.add_hint(peer, &b.local_hint());
+        let conn = a.connect(peer, Proto::Rpc).await.unwrap();
+        let mut original = conn.open_bi().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), echo_number(&mut original, 0)).await.unwrap().unwrap();
+        let generation = a.managed_paths(peer).iter()
+            .find(|p| p.selected == Some(true) && same_url(&p.path.remote, &old))
+            .and_then(|p| p.generation.as_ref().map(|(id, _)| *id))
+            .expect("夹具：A 的原连接必须走 B 的 home，而不是 A 自己的 home");
+        hole.store(true, std::sync::atomic::Ordering::SeqCst);
+        let candidates = [backup.clone(), old.clone()];
+        a.set_relays(&candidates).await.unwrap();
+        b.set_relays(&candidates).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            for sequence in 1.. {
+                echo_number(&mut original, sequence).await.expect("原流关闭");
+                if a.managed_paths(peer).iter().any(|p|
+                    p.selected == Some(true) && same_url(&p.path.remote, &backup)
+                        && p.generation.as_ref().is_some_and(|(id, _)| *id == generation)
+                ) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            unreachable!()
+        }).await.expect("自己的 home 正常时，仍须感知承载此连接的对端 home 黑洞并保住原流");
+        backup_server.shutdown().await.unwrap();
+        old_server.shutdown().await.unwrap();
+    }).await;
+}
+
+#[derive(Clone, Copy, Debug)]
+enum StandbyMode {
+    OnDemand,
+    Prevalidated,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RelayFault {
+    Exit,
+    Blackhole,
+}
+
+async fn echo_number<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    stream: &mut S,
+    sequence: u32,
+) -> std::io::Result<()> {
+    let frame = sequence.to_be_bytes();
+    let frame = [frame[0], frame[1], frame[2], frame[3], 0xC1];
+    stream.write_all(&frame).await?;
+    let mut answer = [0; 5];
+    stream.read_exact(&mut answer).await?;
+    assert_eq!(answer, frame, "原流回包序号不符");
+    Ok(())
+}
+
+async fn relay_stream_continuity(mode: StandbyMode, fault: RelayFault) {
+    let (r1, _) = local_relay().await;
+    let (r2, backup) = local_relay().await;
+    let (primary, hole) = blackholable(r1.http_addr().unwrap()).await;
+
+    let a = relay_only(21, vec![primary.clone()]).await;
+    let b = std::rc::Rc::new(relay_only(22, vec![primary.clone()]).await);
+    let target = b.node_id();
+    spawn_echo(b.clone());
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !b.relay_runtime().iter().any(|r| r.home && r.connected) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("夹具：主中继未就绪");
+    a.add_hint(target, &b.local_hint());
+
+    let conn = a.connect(target, Proto::Rpc).await.expect("夹具：原连接未建立");
+    let mut original = conn.open_bi().await.expect("夹具：原流未建立");
+    tokio::time::timeout(Duration::from_secs(10), echo_number(&mut original, 0))
+        .await
+        .expect("夹具：原流首帧超时")
+        .expect("夹具：原流首帧失败");
+
+    let same_relay = |remote: &str, url: &str| remote.trim_end_matches('/') == url.trim_end_matches('/');
+    let paths = a.managed_paths(target);
+    let generation = paths.iter()
+        .find(|p| p.selected == Some(true) && same_relay(&p.path.remote, &primary))
+        .and_then(|p| p.generation.as_ref().map(|(id, _)| *id))
+        .expect("夹具：原流没有选中主中继");
+    assert!(!paths.iter().any(|p| same_relay(&p.path.remote, &backup)),
+            "夹具：备用路径不应在配置之前出现");
+
+    let candidates = [primary.clone(), backup.clone()];
+    if matches!(mode, StandbyMode::Prevalidated) {
+        a.set_relay_hot_standby(true);
+        b.set_relay_hot_standby(true);
+        a.set_relays(&candidates).await.unwrap();
+        b.set_relays(&candidates).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(12), async {
+            loop {
+                let paths = a.managed_paths(target);
+                if paths.iter().any(|p|
+                    p.generation.as_ref().is_some_and(|(id, _)| *id == generation)
+                        && same_relay(&p.path.remote, &backup)
+                        && p.path.tx_bytes > 0
+                        && p.path.rx_bytes > 0
+                ) {
+                    assert!(paths.iter().any(|p| p.selected == Some(true) && same_relay(&p.path.remote, &primary)),
+                            "夹具：注入前必须仍在用主中继");
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("热备未就绪：备用中继没有在原连接上出现双向传输");
+    }
+
+    tokio::time::timeout(Duration::from_secs(3), echo_number(&mut original, 1))
+        .await
+        .expect("夹具：故障注入前原流已不响应")
+        .expect("夹具：故障注入前原流已关闭");
+    let mut last_ack = Instant::now();
+    let mut longest_gap = Duration::ZERO;
+    let injected_at = Instant::now();
+    match fault {
+        RelayFault::Exit => r1.shutdown().await.unwrap(),
+        RelayFault::Blackhole => hole.store(true, std::sync::atomic::Ordering::SeqCst),
+    }
+    if matches!(mode, StandbyMode::OnDemand) {
+        a.set_relays(&candidates).await.unwrap();
+        b.set_relays(&candidates).await.unwrap();
+    }
+
+    // 新请求不能掩盖原流被关闭。它还会经过真实 RPC 连接缓存，
+    // 复现故障期间调用 connect() 主动回收原连接的情况。
+    let fresh = tokio::time::timeout(Duration::from_secs(14), async {
+        loop {
+            a.add_hint(target, &b.local_hint());
+            if let Ok(Ok(())) =
+                tokio::time::timeout(Duration::from_secs(2), echo_once(&a, target)).await
+            {
+                break injected_at.elapsed();
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    let continuity = tokio::time::timeout(Duration::from_secs(14), async {
+        for sequence in 2.. {
+            echo_number(&mut original, sequence).await
+                .expect("单个中继故障后原流关闭，重拨不能算通过");
+            longest_gap = longest_gap.max(last_ack.elapsed());
+            last_ack = Instant::now();
+            let paths = a.managed_paths(target);
+            assert!(paths.iter().any(|p| p.generation.as_ref().is_some_and(|(id, _)| *id == generation)),
+                    "缓存已经换成新的 QUIC 连接");
+            if paths.iter().any(|p| p.selected == Some(true) && same_relay(&p.path.remote, &backup)) {
+                return injected_at.elapsed();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        unreachable!()
+    });
+    let (original_result, fresh_result) = tokio::join!(continuity, fresh);
+    let original_recovery = original_result.expect("原流未在时限内由备用中继接管");
+    let fresh_recovery = fresh_result.expect("新请求未恢复");
+    assert!(a.managed_paths(target).iter().any(|p| p.generation.as_ref().is_some_and(|(id, _)| *id == generation)),
+            "并发新 RPC 不得换掉原连接");
+    assert!(fresh_recovery < Duration::from_secs(10), "新请求恢复超过 R127 门槛");
+    eprintln!("{mode:?}/{fault:?}: 原流恢复 {original_recovery:?}，最长回包间隔 {longest_gap:?}，新请求恢复 {fresh_recovery:?}");
+    r2.shutdown().await.unwrap();
+}
+
+// covers: R127
+#[tokio::test(flavor = "current_thread")]
+async fn relay_stream_continuity_on_demand_exit() {
+    tokio::task::LocalSet::new()
+        .run_until(relay_stream_continuity(StandbyMode::OnDemand, RelayFault::Exit)).await;
+}
+
+// covers: R127
+#[tokio::test(flavor = "current_thread")]
+async fn relay_stream_continuity_on_demand_blackhole() {
+    tokio::task::LocalSet::new()
+        .run_until(relay_stream_continuity(StandbyMode::OnDemand, RelayFault::Blackhole)).await;
+}
+
+// covers: R127
+#[tokio::test(flavor = "current_thread")]
+async fn relay_stream_continuity_prevalidated_exit() {
+    tokio::task::LocalSet::new()
+        .run_until(relay_stream_continuity(StandbyMode::Prevalidated, RelayFault::Exit)).await;
+}
+
+// covers: R127
+#[tokio::test(flavor = "current_thread")]
+async fn relay_stream_continuity_prevalidated_blackhole() {
+    tokio::task::LocalSet::new()
+        .run_until(relay_stream_continuity(StandbyMode::Prevalidated, RelayFault::Blackhole)).await;
 }
 
 // covers: R128

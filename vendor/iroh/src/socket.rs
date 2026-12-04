@@ -1254,6 +1254,10 @@ impl EndpointInner {
         res
     }
 
+    pub(crate) async fn nexus_relay_continuity(&self, standby: Option<RelayUrl>, hot_home: Option<RelayUrl>, failed: Vec<RelayUrl>) {
+        self.actor_sender.send(ActorMessage::NexusRelayContinuity { standby, hot_home, failed }).await.ok();
+    }
+
     /// Adds an external address to advertise to peers.
     pub(crate) async fn add_external_addr(&self, addr: SocketAddr) {
         self.sock
@@ -1377,6 +1381,7 @@ impl EndpointInner {
 #[allow(clippy::enum_variant_names)]
 enum ActorMessage {
     NetworkChange,
+    NexusRelayContinuity { standby: Option<RelayUrl>, hot_home: Option<RelayUrl>, failed: Vec<RelayUrl> },
     RelayMapChange,
     #[debug("ResolveRemote(..)")]
     ResolveRemote(
@@ -1790,6 +1795,10 @@ impl Actor {
         match msg {
             ActorMessage::NetworkChange => {
                 self.network_monitor.network_change().await.ok();
+            }
+            ActorMessage::NexusRelayContinuity { standby, hot_home, failed } => {
+                self.transports_network_change.set_nexus_standby(standby.clone()).await;
+                self.remote_map.set_nexus_relay_continuity(standby, hot_home, failed);
             }
             ActorMessage::RelayMapChange => {
                 self.handle_relay_map_change();

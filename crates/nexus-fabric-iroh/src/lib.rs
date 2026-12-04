@@ -24,6 +24,8 @@ pub mod discovery;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod rendezvous;
 #[cfg(not(target_arch = "wasm32"))]
+mod peer_lookup;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod pool;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod transit;
@@ -51,7 +53,7 @@ pub enum Relay {
 #[derive(Clone, Debug)]
 pub struct Config {
     pub relay: Relay,
-    /// 是否通过 iroh 的公共地址发现服务发布和查找地址。
+    /// 是否通过 iroh 的公共地址发现服务发布和查找地址。自建碰头地址独立启用。
     pub discovery: bool,
     /// 绑定的本地地址；`None` 时由 iroh 决定。
     pub bind: Option<SocketAddr>,
@@ -125,6 +127,8 @@ pub struct IrohTransport {
     #[cfg(not(target_arch = "wasm32"))]
     fixed_rendezvous: Vec<String>,
     #[cfg(not(target_arch = "wasm32"))]
+    peer_lookup: peer_lookup::PeerLookup,
+    #[cfg(not(target_arch = "wasm32"))]
     transit: transit::Transit,
     #[cfg(not(target_arch = "wasm32"))]
     admission: pool::Admission,
@@ -138,6 +142,12 @@ fn io_err(e: impl std::fmt::Display) -> io::Error {
 }
 
 impl IrohTransport {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn track_relay_connection(&self, conn: &IrohConnection) {
+        self.health.lock().unwrap_or_else(|e| e.into_inner())
+            .connections.insert(conn.stable_id(), conn.weak_handle());
+    }
+
     fn cache_rpc_connection(&self, peer: NodeId, conn: IrohConnection) -> Option<CachedRpcConnection> {
         let mut connections = self.conns.borrow_mut();
         if connections.get(&peer).is_some_and(|old| old.conn.stable_id() == conn.stable_id()) {
@@ -223,6 +233,13 @@ impl IrohTransport {
                 builder = builder.ca_tls_config(iroh::tls::CaTlsConfig::embedded().with_extra_roots(extra_roots));
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let peer_lookup = peer_lookup::PeerLookup::default();
+        let offline = std::env::var_os("NEXUS_TEST_NO_NETWORK").is_some();
+        #[cfg(not(target_arch = "wasm32"))]
+        if !offline {
+            builder = builder.address_lookup(peer_lookup.clone());
+        }
         let ep = builder.bind().await.map_err(io_err)?;
         let me = NodeId(*ep.id().as_bytes());
         let (own_tx, own_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -230,6 +247,9 @@ impl IrohTransport {
         let fixed_rendezvous: Vec<String> = config.rendezvous.iter().cloned().collect();
         #[cfg(not(target_arch = "wasm32"))]
         let rendezvous = {
+            if !offline {
+                peer_lookup.set_urls(&ep, &fixed_rendezvous)?;
+            }
             let mut p = pool::RendezvousPool::default();
             for url in &fixed_rendezvous {
                 p.slots.push(pool::RendezvousSlot { url: url.clone(), client: rendezvous::Client::new(url, &ep)?, ok_at: None, error: None });
@@ -240,7 +260,11 @@ impl IrohTransport {
         transit.set_me(me);
         #[cfg(not(target_arch = "wasm32"))]
         let health = {
-            let h = std::sync::Arc::new(std::sync::Mutex::new(pool::RelayHealth { configured: relay.clone(), ..Default::default() }));
+            let h = std::sync::Arc::new(std::sync::Mutex::new(pool::RelayHealth {
+                configured: relay.clone(),
+                hot_standby: std::env::var_os("NEXUS_RELAY_HOT_STANDBY").is_some_and(|value| value == "1"),
+                ..Default::default()
+            }));
             if tokio::runtime::Handle::try_current().is_ok() {
                 tokio::spawn(pool::monitor_relays(ep.clone(), h.clone()));
             }
@@ -259,13 +283,15 @@ impl IrohTransport {
             own_tx,
             own_rx: RefCell::new(Some(own_rx)),
             relay_only: !config.direct,
-            offline: std::env::var_os("NEXUS_TEST_NO_NETWORK").is_some(),
+            offline,
             scheduling: config.scheduling,
             metered_ips: RefCell::default(),
             #[cfg(not(target_arch = "wasm32"))]
             rendezvous,
             #[cfg(not(target_arch = "wasm32"))]
             fixed_rendezvous,
+            #[cfg(not(target_arch = "wasm32"))]
+            peer_lookup,
             #[cfg(not(target_arch = "wasm32"))]
             transit,
             #[cfg(not(target_arch = "wasm32"))]
@@ -284,30 +310,25 @@ impl IrohTransport {
     #[cfg(target_arch = "wasm32")]
     fn sync_health(&self) {}
 
-    /// 缓存的连接正经由一个已判定失败、移出候选的中继：丢掉它，重新拨号时走其余候选。
+    /// Prevalidate a second relay on active QUIC connections. Default is on-demand.
     #[cfg(not(target_arch = "wasm32"))]
-    fn cached_path_dead(&self, conn: &IrohConnection) -> bool {
-        let paths = conn.paths();
-        let Some(selected) = paths.iter().find(|p| p.is_selected()) else { return false };
-        let iroh::TransportAddr::Relay(url) = selected.remote_addr() else { return false };
-        self.health.lock().unwrap_or_else(|e| e.into_inner()).is_quarantined(url)
+    pub fn set_relay_hot_standby(&self, enabled: bool) {
+        self.health.lock().unwrap_or_else(|e| e.into_inner()).hot_standby = enabled;
     }
 
-    #[cfg(target_arch = "wasm32")]
-    fn cached_path_dead(&self, _conn: &IrohConnection) -> bool {
-        false
-    }
-
-    /// 成员中继的准入名单（R129）：`daemon --serve-relay` 用它启动中继。
-    #[cfg(not(target_arch = "wasm32"))]
     /// 启动参数里的额外碰头服务（`daemon --rendezvous` 给出多个时，R130）。
     #[cfg(not(target_arch = "wasm32"))]
     pub fn add_fixed_rendezvous(&mut self, url: &str) -> io::Result<()> {
         if self.fixed_rendezvous.iter().any(|u| u == url) {
             return Ok(());
         }
-        self.fixed_rendezvous.push(url.to_string());
         let client = rendezvous::Client::new(url, &self.ep)?;
+        if !self.offline {
+            let mut wanted: Vec<_> = self.rendezvous.borrow().slots.iter().map(|s| s.url.clone()).collect();
+            wanted.push(url.to_string());
+            self.peer_lookup.set_urls(&self.ep, &wanted)?;
+        }
+        self.fixed_rendezvous.push(url.to_string());
         self.rendezvous.borrow_mut().slots.push(pool::RendezvousSlot { url: url.to_string(), client, ok_at: None, error: None });
         Ok(())
     }
@@ -388,11 +409,8 @@ impl Transport for IrohTransport {
         let cached_live = || {
             let cached = self.conns.borrow().get(&to).cloned();
             if let Some(cached) = cached {
-                if cached.conn.close_reason().is_none() && !self.cached_path_dead(&cached.conn) {
-                    return Some(IrohConn { conn: cached.conn, remote: to, scheduling: self.scheduling });
-                }
                 if cached.conn.close_reason().is_none() {
-                    cached.conn.close(0u32.into(), b"relay failed over");
+                    return Some(IrohConn { conn: cached.conn, remote: to, scheduling: self.scheduling });
                 }
                 self.conns.borrow_mut().remove(&to);
             }
@@ -431,6 +449,8 @@ impl Transport for IrohTransport {
         } else {
             self.ep.connect(addr, proto.alpn()).await.map_err(io_err)?
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        self.track_relay_connection(&conn);
         if proto == Proto::Rpc {
             self.cache_rpc_connection(to, conn.clone());
             let _ = self.own_tx.send(conn.clone());
@@ -465,6 +485,8 @@ impl Transport for IrohTransport {
                     // 单个连接握手失败不影响继续接受其他连接。
                     let Ok(conn) = incoming.await else { continue };
                     #[cfg(not(target_arch = "wasm32"))]
+                    self.track_relay_connection(&conn);
+                    #[cfg(not(target_arch = "wasm32"))]
                     if conn.alpn() == transit::TRANSIT_ALPN {
                         let remote = NodeId(*conn.remote_id().as_bytes());
                         if self.transit.is_member(remote) {
@@ -492,9 +514,10 @@ impl Transport for IrohTransport {
     }
 
     fn peer_announced(&self, conn: &IrohConn) {
-        if let Some(old) = self.cache_rpc_connection(conn.remote, conn.conn.clone()) {
-            old.conn.close(0u32.into(), b"peer restarted");
-        }
+        // A roster push authenticates the peer, not a process restart. Reuse the
+        // newly announced connection for new requests, without closing active
+        // streams on the previous connection solely because addresses changed.
+        self.cache_rpc_connection(conn.remote, conn.conn.clone());
     }
 
     fn connection_replaced(&self, peer: NodeId, conn: &IrohConn) -> bool {
@@ -502,7 +525,6 @@ impl Transport for IrohTransport {
             && self.conns.borrow().get(&peer).is_some_and(|current| {
                 current.conn.stable_id() != conn.conn.stable_id()
                     && current.conn.close_reason().is_none()
-                    && !self.cached_path_dead(&current.conn)
             })
     }
 
@@ -753,12 +775,20 @@ impl Transport for IrohTransport {
             }
         }
         let mut pool = self.rendezvous.borrow_mut();
-        pool.slots.retain(|s| wanted.contains(&s.url));
-        for url in wanted {
-            if !pool.slots.iter().any(|s| s.url == url) {
-                pool.slots.push(pool::RendezvousSlot { client: rendezvous::Client::new(&url, &self.ep)?, url, ok_at: None, error: None });
+        let mut additions = Vec::new();
+        for url in &wanted {
+            if !pool.slots.iter().any(|s| &s.url == url) {
+                additions.push(pool::RendezvousSlot {
+                    client: rendezvous::Client::new(url, &self.ep)?,
+                    url: url.clone(), ok_at: None, error: None,
+                });
             }
         }
+        if !self.offline {
+            self.peer_lookup.set_urls(&self.ep, &wanted)?;
+        }
+        pool.slots.retain(|s| wanted.contains(&s.url));
+        pool.slots.extend(additions);
         Ok(())
     }
 

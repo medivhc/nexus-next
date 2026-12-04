@@ -145,6 +145,8 @@ struct ActiveRelayActor {
     /// The home relay server needs to maintain it's connection to the relay server, even if
     /// the relay actor is otherwise idle.
     is_home_relay: bool,
+    // NEXUS: a separately pinned standby is not published as the home relay.
+    nexus_standby: bool,
     /// When this expires the actor has been idle and should shut down.
     ///
     /// Unless it is managing the home relay connection.  Inactivity is only tracked on the
@@ -170,6 +172,7 @@ enum ActiveRelayMessage {
     CheckConnection { local_ips: Vec<IpAddr> },
     /// Sets this relay as the home relay, or not.
     SetHomeRelay(bool),
+    SetNexusStandby(bool),
     #[cfg(test)]
     GetLocalAddr(oneshot::Sender<Option<SocketAddr>>),
     #[cfg(test)]
@@ -281,6 +284,7 @@ impl ActiveRelayActor {
             url,
             relay_client_builder,
             is_home_relay: false,
+            nexus_standby: false,
             inactive_timeout: Box::pin(time::sleep(RELAY_INACTIVE_CLEANUP_TIME)),
             stop_token,
             metrics,
@@ -497,6 +501,10 @@ impl ActiveRelayActor {
                         break None;
                     };
                     match msg {
+                        ActiveRelayMessage::SetNexusStandby(enabled) => {
+                            self.nexus_standby = enabled;
+                            self.reset_inactive_timeout();
+                        }
                         ActiveRelayMessage::SetHomeRelay(is_home) => {
                             self.set_home_relay(is_home);
                         }
@@ -521,7 +529,7 @@ impl ActiveRelayActor {
                         }
                     }
                 }
-                _ = &mut self.inactive_timeout, if !self.is_home_relay => {
+                _ = &mut self.inactive_timeout, if !self.is_home_relay && !self.nexus_standby => {
                     debug!(?RELAY_INACTIVE_CLEANUP_TIME, "Inactive, exiting.");
                     break None;
                 }
@@ -625,6 +633,10 @@ impl ActiveRelayActor {
                         break Ok(());
                     };
                     match msg {
+                        ActiveRelayMessage::SetNexusStandby(enabled) => {
+                            self.nexus_standby = enabled;
+                            self.reset_inactive_timeout();
+                        }
                         ActiveRelayMessage::SetHomeRelay(is_home) => {
                             self.set_home_relay(is_home);
                             // We are in `run_connected`, so if we just became the home
@@ -696,7 +708,7 @@ impl ActiveRelayActor {
                         Err(err) => break Err(e!(RunError::ClientStreamRead, err)),
                     }
                 }
-                _ = &mut self.inactive_timeout, if !self.is_home_relay => {
+                _ = &mut self.inactive_timeout, if !self.is_home_relay && !self.nexus_standby => {
                     debug!("Inactive for {RELAY_INACTIVE_CLEANUP_TIME:?}, exiting (running).");
                     break Ok(());
                 }
@@ -846,7 +858,7 @@ impl ActiveRelayActor {
                         Err(err) => break Err(e!(RunError::ClientStreamRead, err)),
                     }
                 }
-                _ = &mut self.inactive_timeout, if !self.is_home_relay => {
+                _ = &mut self.inactive_timeout, if !self.is_home_relay && !self.nexus_standby => {
                     debug!("Inactive for {RELAY_INACTIVE_CLEANUP_TIME:?}, exiting (sending).");
                     break Ok(());
                 }
@@ -896,6 +908,7 @@ impl ConnectedRelayState {
 }
 
 pub(super) enum RelayActorMessage {
+    SetNexusStandby(Option<RelayUrl>),
     MaybeCloseRelaysOnRebind,
     NetworkChange {
         report: Report,
@@ -928,6 +941,7 @@ pub(super) struct RelayActor {
     active_relays: BTreeMap<RelayUrl, ActiveRelayHandle>,
     /// The tasks for the [`ActiveRelayActor`]s in `active_relays` above.
     active_relay_tasks: JoinSet<()>,
+    nexus_standby: Option<RelayUrl>,
     cancel_token: CancellationToken,
 }
 
@@ -1123,6 +1137,7 @@ impl RelayActor {
             relay_datagram_recv_queue,
             active_relays: Default::default(),
             active_relay_tasks: JoinSet::new(),
+            nexus_standby: None,
             cancel_token,
         }
     }
@@ -1186,6 +1201,20 @@ impl RelayActor {
 
     async fn handle_msg(&mut self, msg: RelayActorMessage) {
         match msg {
+            RelayActorMessage::SetNexusStandby(url) => {
+                if let Some(previous) = self.nexus_standby.clone()
+                    && Some(&previous) != url.as_ref()
+                    && let Some(handle) = self.active_relays.get(&previous)
+                {
+                    handle.inbox_addr.send(ActiveRelayMessage::SetNexusStandby(false)).await.ok();
+                }
+                self.nexus_standby = url;
+                if let Some(url) = self.nexus_standby.clone() {
+                    // Always open the exact configured relay, never substitute a learned home route.
+                    let handle = self.active_relay_handle(url);
+                    handle.inbox_addr.send(ActiveRelayMessage::SetNexusStandby(true)).await.ok();
+                }
+            }
             RelayActorMessage::NetworkChange { report } => {
                 self.on_network_change(report).await;
             }
@@ -1284,6 +1313,10 @@ impl RelayActor {
         if let Some(handle) = self.active_relays.get(url) {
             return handle.clone();
         }
+        // NEXUS: PATH_CHALLENGE for the standby must use its exact relay.
+        if self.nexus_standby.as_ref() == Some(url) {
+            return self.active_relay_handle(url.clone());
+        }
 
         let mut found_relay: Option<RelayUrl> = None;
         // If we don't have an open connection to the remote endpoint's home relay, see if
@@ -1330,6 +1363,9 @@ impl RelayActor {
                         .try_send(ActiveRelayMessage::SetHomeRelay(true))
                 {
                     error!("Home relay not set, send to new actor failed: {err:#}.");
+                }
+                if self.nexus_standby.as_ref() == Some(&url) {
+                    handle.inbox_addr.try_send(ActiveRelayMessage::SetNexusStandby(true)).ok();
                 }
                 self.active_relays.insert(url, handle.clone());
                 self.log_active_relay();
@@ -1440,6 +1476,9 @@ impl RelayActor {
         // Make sure home relay exists
         if let Some(status) = self.config.my_relay.get() {
             self.active_relay_handle(status.url().clone());
+        }
+        if let Some(url) = self.nexus_standby.clone() {
+            self.active_relay_handle(url);
         }
         self.log_active_relay();
     }

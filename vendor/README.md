@@ -24,3 +24,4 @@ M11.5 起完整节点和 Android 的用户态协议栈 ipstack 1.0.1 也在这�
 | BBR 的应用受限标记：上一段受限的数据送达时，现在仍受限就重新标记（原来是 `else if`） | noq-proto `src/congestion/bbr3/mod.rs`（`on_end_acks`） | 零星的交互流量被当成带宽到顶，起步阶段过早结束，批量传输开头几秒只有一半速度（M11.4） |
 | 收到对方的 FIN 只结束读方向、不替本端发 FIN；本端 shutdown 且在途数据都被确认后才发；FIN 可以带数据；去掉 CLOSE_WAIT 超时强行发 FIN；本端先关时对方的 FIN 立刻结束读方向；没 shutdown 就丢掉的连接发 RST | ipstack `src/stream/tcp.rs`（`HalfClose`） | TCP 半关闭：`echo ... \| nc` 收不到回应（M11.5，R89） |
 | Peer Transit 的自定义传输（`NEXUS_TRANSIT_TRANSPORT_ID`）按 backup 选择，再加 50ms 劣势；`with_rtt_disadvantage` 去掉测试限定 | iroh `src/lib.rs`、`src/socket/biased_rtt_path_selector.rs` | 经另一台设备转接是最后一级兜底：中继可用时优先中继，直连恢复后立刻回到直连（R132） |
+| 原 QUIC 的备用中继路径：有限额的额外注册显式使用实际 URL，验证后才接管；不把备路宣布成 home，接管后立即重排失效路径上的在途包 | iroh `src/endpoint.rs`、`src/socket/remote_map/`、`src/socket/transports/relay/`、noq `src/path.rs`、noq-proto `src/connection/mod.rs` | 单中继故障时保留已打开的 QUIC 流（R127）；默认按需，`NEXUS_RELAY_HOT_STANDBY=1` 预验证 |
