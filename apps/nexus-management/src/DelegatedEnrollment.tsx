@@ -1,8 +1,10 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
 import { errorText, query } from "./api";
 import { Response, useRequest } from "./shared/request";
 import { observationTime } from "./shared/ServiceDiagnostics";
+
+const android = location.origin === "https://appassets.androidplatform.net";
 
 type Inbox = Awaited<ReturnType<typeof readInbox>>;
 const readInbox = (signer: string) => query("enrollment_approver_inbox", { signer });
@@ -20,6 +22,34 @@ export function DelegatedEnrollment({ refresh }: { refresh: number }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [status, setStatus] = useState("");
+
+  const [watching, setWatching] = useState(false);
+  useEffect(() => {
+    if (!android) return;
+    let mounted = true;
+    void query("android_enrollment_notice_status", {}).then(
+      (state) => { if (mounted) setWatching(state.enabled); },
+      () => { if (mounted) setWatching(false); },
+    );
+    return () => { mounted = false; };
+  }, [refresh]);
+
+  async function toggleNotice() {
+    if (busy || (!watching && (!signer || inboxSigner !== signer || !inbox))) return;
+    setBusy(true);
+    setError("");
+    try {
+      const result = watching
+        ? await query("android_enrollment_notice_disable", {})
+        : await query("android_enrollment_notice_enable", { signer: signer! });
+      setWatching(result.enabled);
+      setStatus(result.enabled ? "已开启本次 VPN 连接的入网提醒。" : "已关闭入网提醒。");
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function load(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -84,6 +114,11 @@ export function DelegatedEnrollment({ refresh }: { refresh: number }) {
         <button type="submit" disabled={busy || !signer}>查看委托收件箱</button>
       </form> : <p className="muted">当前名册未报告管理员设备。</p>}
     </Response>
+    {android && (watching || (inbox && signer && signer === inboxSigner)) && (
+      <button type="button" disabled={busy} onClick={() => void toggleNotice()}>
+        {watching ? "关闭入网提醒" : "开启本次连接的入网提醒"}
+      </button>
+    )}
     {busy && <p role="status">正在联系签发设备…</p>}
     {error && <p role="alert" className="notice">{error}</p>}
     {status && <p role="status">{status}</p>}

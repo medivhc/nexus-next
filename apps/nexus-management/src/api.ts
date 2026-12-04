@@ -461,6 +461,9 @@ type Commands = {
     args: { device_id: string; days: number | null; confirmed: boolean };
     result: { grants: { device_id: string; device: string; expires_at: number }[] };
   };
+  android_enrollment_notice_enable: { args: { signer: string }; result: { enabled: boolean } };
+  android_enrollment_notice_disable: { args: {}; result: { enabled: boolean } };
+  android_enrollment_notice_status: { args: {}; result: { enabled: boolean } };
   enrollment_approver_inbox: {
     args: { signer: string };
     result: { grant_expires_at: number; pending: { request_id: string; device: string; platform: string; fingerprint: string; expires_at: number }[] };

@@ -1059,6 +1059,7 @@ public class NexusVpnService extends VpnService {
         cancelPendingStart();
         stopStatus();
         sRunning = false;
+        EnrollmentNotice.stop();
         setVpnState(STATE_DISCONNECTED);
         capture = null;
         sCapture = null;

@@ -305,6 +305,11 @@ test("manages enrollment invite, request, five-state queue, approve/reject/revok
               { device_id: "member-id", device: "member-fixture", expires_at: Date.now() + request.days * 86400000 }
             ];
             reply.data = data.enrollment_grants;
+          } else if (request.operation === "android_enrollment_notice_status" || request.operation === "android_enrollment_notice_disable") {
+            reply.data = { enabled: false };
+          } else if (request.operation === "android_enrollment_notice_enable") {
+            if (request.signer !== "node:" + "a".repeat(64)) throw new Error("notice must pin the selected public key");
+            reply.data = { enabled: true };
           } else if (request.operation === "enrollment_approver_inbox") {
             if (request.signer !== "node:" + "a".repeat(64)) throw new Error("inbox must use the selected public key");
             reply.data = { grant_expires_at: Date.now() + 3600_000, pending: [{
@@ -429,11 +434,12 @@ test("manages enrollment invite, request, five-state queue, approve/reject/revok
       });
     }, fixture);
 
-    await page.goto(`http://127.0.0.1:${server.address().port}`);
-    await page.getByRole("button", { name: "设备与服务" }).click();
-    await page.getByRole("button", { name: "入网审批" }).click();
-
-    // Queue shows device name, platform, fingerprint, provider, SAS
+    await page.route("https://appassets.androidplatform.net/**", async (route) => {
+      const url = new URL(route.request().url());
+      const response = await route.fetch({ url: `http://127.0.0.1:${server.address().port}${url.pathname}` });
+      await route.fulfill({ response });
+    });
+    await page.goto("https://appassets.androidplatform.net/index.html#enrollment");
     const queue = page.getByRole("region", { name: "入网审批队列" });
     const grants = page.getByRole("region", { name: "管理入网审批员" });
     await grants.getByLabel("授权设备").selectOption({ label: "member-fixture" });
@@ -454,6 +460,11 @@ test("manages enrollment invite, request, five-state queue, approve/reject/revok
     assert.equal(await page.evaluate(() => window.testRequests.filter((entry) => entry.request?.operation === "enrollment_approver_inbox").length), 0);
     await delegated.getByRole("button", { name: "查看委托收件箱" }).click();
     await delegated.getByText("delegated-fixture", { exact: true }).waitFor();
+    await delegated.getByRole("button", { name: "开启本次连接的入网提醒" }).click();
+    await delegated.getByRole("status").filter({ hasText: "已开启本次 VPN 连接的入网提醒。" }).waitFor();
+    assert.equal(await page.evaluate(() => window.testRequests.filter((entry) => entry.request?.operation === "enrollment_approver_submit").length), 0);
+    await delegated.getByRole("button", { name: "关闭入网提醒" }).click();
+    await delegated.getByRole("status").filter({ hasText: "已关闭入网提醒。" }).waitFor();
     await delegated.getByRole("button", { name: "核对并批准" }).click();
     const code = delegated.getByLabel("完整校验串（来自申请设备）");
     await code.fill("1234");
