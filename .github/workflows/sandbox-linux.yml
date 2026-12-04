@@ -1,0 +1,58 @@
+name: Nexus Linux sandbox build
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/sandbox-linux.yml'
+      - 'crates/nexus-cli/src/ctl_*.rs'
+      - 'crates/nexus-cli/src/daemon.rs'
+      - 'crates/nexus-fabric-iroh/src/lib.rs'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: sandbox-linux
+      - name: Test Linux owner control authentication
+        run: cargo test --locked -p nexus-cli --lib ctl_endpoint::tcp::tests
+      - name: Build Linux executable
+        run: cargo build --locked --release -p nexus-cli --bin nexus
+      - name: Smoke test the TCP-only owner path
+        shell: bash
+        run: |
+          set -euo pipefail
+          export NEXUS_DATA_DIR="$(mktemp -d)"
+          export NEXUS_LOCAL_CONTROL_TCP=1
+          export NEXUS_TEST_NO_NETWORK=1
+          target/release/nexus daemon --name scout-ci --local-only >"$NEXUS_DATA_DIR/daemon.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; rm -rf -- "$NEXUS_DATA_DIR"' EXIT
+          for _ in $(seq 1 100); do
+            if [ -f "$NEXUS_DATA_DIR/ctl.sock.tcp" ]; then break; fi
+            if ! kill -0 "$pid" 2>/dev/null; then cat "$NEXUS_DATA_DIR/daemon.log"; exit 1; fi
+            sleep 0.1
+          done
+          test -f "$NEXUS_DATA_DIR/ctl.sock.tcp"
+          test ! -e "$NEXUS_DATA_DIR/ctl.sock"
+          test ! -e "$NEXUS_DATA_DIR/agent.sock"
+          target/release/nexus init --name scout-ci
+          target/release/nexus ls
+      - name: Package Linux CI build
+        run: |
+          mkdir -p dist
+          tar -czf dist/nexus-linux-x86_64-sandbox-ci.tar.gz -C target/release nexus
+          (cd dist && sha256sum nexus-linux-x86_64-sandbox-ci.tar.gz > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nexus-linux-x86_64-sandbox-ci
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
