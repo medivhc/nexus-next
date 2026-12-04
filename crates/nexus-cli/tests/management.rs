@@ -246,6 +246,12 @@ scenario! {
         let mutate = |confirmed, days| request(json!({
             "operation": "enrollment_grant_set", "device_id": phone_id, "days": days, "confirmed": confirmed
         }));
+        let admin_id = list["devices"].as_array().unwrap().iter()
+            .find(|row| row["name"] == "admin").unwrap()["id"].as_str().unwrap();
+        let invalid_target = request(json!({
+            "operation": "enrollment_grant_set", "device_id": admin_id, "days": 1, "confirmed": true
+        }));
+        assert!(query(&admin, invalid_target).await.is_err());
         assert!(query(&admin, mutate(false, Some(1))).await.is_err());
         assert!(query(&admin, mutate(true, Some(31))).await.is_err());
         assert!(query(&phone, mutate(true, Some(1))).await.is_err());

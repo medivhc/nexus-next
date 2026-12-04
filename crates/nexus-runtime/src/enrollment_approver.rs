@@ -53,7 +53,9 @@ impl<T: Transport, S: System> Node<T, S> {
                 let device = match device.strip_prefix("node:") {
                     Some(id) => id.parse::<NodeId>().ok().and_then(|id| roster.device(id)),
                     None => roster.device_by_name(&device),
-                }.ok_or_else(|| err(ErrorCode::NotFound, "目标设备未在当前名册中"))?;
+                }
+                    .filter(|device| device.role == DeviceRole::Member)
+                    .ok_or_else(|| err(ErrorCode::NotFound, "目标设备未在当前名册中"))?;
                 let mut id = [0; 16];
                 self.system.random(&mut id);
                 let grant = EnrollmentApproverGrant {
@@ -82,7 +84,7 @@ impl<T: Transport, S: System> Node<T, S> {
         let active = registry.grants.values().filter_map(|signed| {
             let g = &signed.grant;
             let device = roster.device(g.approver)?;
-            (g.network == roster.root && g.issuer == me && g.approver_added_at == device.added_at
+            (device.role == DeviceRole::Member && g.network == roster.root && g.issuer == me && g.approver_added_at == device.added_at
                 && g.expires_at.0 > now.0).then(|| EnrollmentApproverInfo {
                 device: device.name.clone(), device_id: device.node_id, expires_at: g.expires_at,
             })
@@ -100,7 +102,7 @@ impl<T: Transport, S: System> Node<T, S> {
         let registry: Registry = load(&self.system, KEY).map_err(internal)?.unwrap_or_default();
         let signed = registry.grants.get(&peer).ok_or_else(denied)?;
         let g = &signed.grant;
-        if g.network != roster.root || g.issuer != self.me() || g.approver != peer
+        if member.role != DeviceRole::Member || g.network != roster.root || g.issuer != self.me() || g.approver != peer
             || g.approver_added_at != member.added_at || self.system.now().0 >= g.expires_at.0
             || !roster.root.verify(Purpose::EnrollmentApproverGrant, &canonical(g), &signed.signature)
         {
@@ -136,7 +138,13 @@ impl<T: Transport, S: System> Node<T, S> {
 
     fn mobile_enrollment_destination(&self, signer: &str) -> Result<(NodeId, nexus_core_proto::crypto::PublicKey), WireError> {
         let roster = self.roster().ok_or_else(|| err(ErrorCode::InvalidState, "本机没有名册"))?;
-        let admin = roster.device_by_name(signer).filter(|d| d.role == DeviceRole::Admin)
+        // Native clients pin the roster identity. The CLI may still use a name
+        // for a one-off request, but a mistyped or stale ID must never fall back.
+        let admin = match signer.strip_prefix("node:") {
+            Some(id) => id.parse::<NodeId>().ok().and_then(|id| roster.device(id)),
+            None => roster.device_by_name(signer),
+        }
+            .filter(|d| d.role == DeviceRole::Admin)
             .ok_or_else(|| err(ErrorCode::NotFound, "没有找到该网络的签发管理设备"))?;
         Ok((admin.node_id, roster.root))
     }

@@ -205,7 +205,7 @@ test("manages enrollment invite, request, five-state queue, approve/reject/revok
     const page = await browser.newPage({ viewport: { width: 1024, height: 900 } });
     const fixture = {
       devices: { readAt: 1733000000000, devices: [
-                { id: "signer-id", name: "signer-fixture", role: "admin", online: true, isSelf: true },
+                { id: "a".repeat(64), name: "signer-fixture", role: "admin", online: true, isSelf: true },
         { id: "member-id", name: "member-fixture", role: "member", online: true, isSelf: false },
       ] },
       enrollment_grants: { grants: [] },
@@ -306,12 +306,14 @@ test("manages enrollment invite, request, five-state queue, approve/reject/revok
             ];
             reply.data = data.enrollment_grants;
           } else if (request.operation === "enrollment_approver_inbox") {
+            if (request.signer !== "node:" + "a".repeat(64)) throw new Error("inbox must use the selected public key");
             reply.data = { grant_expires_at: Date.now() + 3600_000, pending: [{
               request_id: "55555555555555555555555555555555",
               device: "delegated-fixture", platform: "linux", fingerprint: "fingerprint-only",
               expires_at: Date.now() + 1800_000,
             }] };
           } else if (request.operation === "enrollment_approver_submit") {
+            if (request.signer !== "node:" + "a".repeat(64)) throw new Error("decision must use the selected public key");
             reply.data = { request_id: request.request_id, approved: request.approve, delivered: false };
           } else if (request.operation === "enrollment_invite") {
             reply.data = {

@@ -206,10 +206,15 @@ scenario! {
         let pending = w.cli_ok("applicant", &["enroll", "request", invite, "--name", "applicant"]).await;
         let id = pending["record"]["request_id"].as_str().unwrap();
         let correct = pending["record"]["challenge_sas"].as_str().unwrap();
-        let report = w.cli_ok("phone", &["enroll", "approver", "inbox", "admin"]).await;
+        let admin_device = w.cli_ok("phone", &["ls"]).await;
+        let signer_id = admin_device["devices"].as_array().unwrap().iter()
+            .find(|row| row["name"] == "admin").unwrap()["node_id"].as_str().unwrap();
+        let signer = format!("node:{signer_id}");
+        assert_ne!(w.cli("phone", &["enroll", "approver", "inbox", "node:admin"]).await.code, 0);
+        let report = w.cli_ok("phone", &["enroll", "approver", "inbox", &signer]).await;
         assert_eq!(report["inbox"]["pending"][0]["request_id"], id);
         assert!(report["inbox"]["pending"][0].get("challenge_sas").is_none());
-        let command = ["enroll", "approver", "approve", "admin", id, "--json"];
+        let command = ["enroll", "approver", "approve", &signer, id, "--json"];
         assert_ne!(w.cli_with_stdin("phone", &command, b"1234\n").await.code, 0);
         let wrong: &[u8] = if correct == "AAAA-0000" { b"BBBB-0000\n" } else { b"AAAA-0000\n" };
         assert_ne!(w.cli_with_stdin("phone", &command, wrong).await.code, 0);

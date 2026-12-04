@@ -12,7 +12,8 @@ export function DelegatedEnrollment({ refresh }: { refresh: number }) {
   const administrators = (devices.refreshing || devices.error ? [] : devices.value?.devices ?? [])
     .filter((device) => device.role === "admin");
   const [signerId, setSignerId] = useState("");
-  const signer = administrators.find((device) => device.id === signerId)?.name;
+  const selectedSigner = administrators.find((device) => device.id === signerId);
+  const signer = selectedSigner ? `node:${selectedSigner.id}` : undefined;
   const [inboxSigner, setInboxSigner] = useState<string>();
   const [inbox, setInbox] = useState<Inbox>();
   const [selection, setSelection] = useState<{ id: string; approve: boolean }>();
