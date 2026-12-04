@@ -95,6 +95,7 @@ public class MainActivity extends Activity {
     private Bundle launchExtras;
     private File networkDataDir;
     private boolean selectingNetwork;
+    private boolean enrollingNetwork;
     private String lastOnlineSummary = "";
     private String lastJoinStateLabel = "";
     private String logFilterMode = "core";
@@ -278,6 +279,10 @@ public class MainActivity extends Activity {
     }
 
     private void requestStartVpn(boolean fromUser) {
+        if (enrollingNetwork) {
+            showVpnNote("请等本次入网核对结束，再启动 VPN。");
+            return;
+        }
         final Intent consent = VpnService.prepare(this);
         if (consent != null) {
             if (!fromUser) {
@@ -311,6 +316,10 @@ public class MainActivity extends Activity {
             show(title, "需要 VPN 授权");
             show(message, "Nexus 通过系统 VPN 接入个人网络与分流规则。请点击上方「启动 VPN」并同意授权。");
             updateVpnCardUi();
+            return;
+        }
+        if (enrollingNetwork) {
+            showVpnNote("请等本次入网核对结束，再启动 VPN。");
             return;
         }
         Intent start = new Intent(this, NexusVpnService.class).setAction(NexusVpnService.ACTION_START);
@@ -400,7 +409,9 @@ public class MainActivity extends Activity {
 
     private void showNetworkProfiles() {
         try {
-            NetworkProfiles.Snapshot saved = new NetworkProfiles(getFilesDir().toPath()).snapshot();
+            NetworkProfiles store = new NetworkProfiles(getFilesDir().toPath());
+            NetworkProfiles.Snapshot saved = store.snapshot();
+            NetworkProfiles.StagedEnrollment pending = store.pendingEnrollment();
             String[] entries = new String[saved.profiles.size()];
             for (int i = 0; i < entries.length; i++) {
                 NetworkProfiles.Profile entry = saved.profiles.get(i);
@@ -421,14 +432,20 @@ public class MainActivity extends Activity {
                         showNetworkInvitePreview();
                     }
                 })
-                .setPositiveButton("关闭", null).show();
+                .setPositiveButton(pending == null ? "关闭" : "查看待入网申请", pending == null ? null
+                    : new DialogInterface.OnClickListener() {
+                        @Override
+                        public void onClick(DialogInterface dialog, int which) {
+                            runStagedEnrollment(pending, "", "", "");
+                        }
+                    }).show();
         } catch (IOException e) {
             Toast.makeText(this, "无法读取已保存的网络", Toast.LENGTH_LONG).show();
         }
     }
 
 
-    // R122: offline verification cannot submit enrollment or select a network.
+    // R122: paste and offline verification never submit enrollment or select a network.
     private void showNetworkInvitePreview() {
         EditText field = new EditText(this);
         field.setHint("粘贴 nxi1- 开头的邀请码");
@@ -463,31 +480,199 @@ public class MainActivity extends Activity {
     private void displayNetworkInvitePreview(String invite) {
         String summary = "不是有效的原始 Nexus 入网邀请码，或邀请已过期。";
         boolean verified = false;
+        String expectedNetwork = "";
+        String discoveryOrigin = "";
         if (invite.length() <= 2048) {
             try {
                 String reply = NexusCore.nativePreviewNetworkInvite(invite);
                 JSONObject result = new JSONObject(reply == null ? "{}" : reply);
                 if (result.optBoolean("ok")) {
                     JSONObject data = result.getJSONObject("data");
-                    String network = data.getString("network_id");
+                    expectedNetwork = data.getString("network_id");
+                    discoveryOrigin = data.optString("provider_origin", "");
+                    if ("null".equals(discoveryOrigin)) discoveryOrigin = "";
                     long expires = data.getLong("expires_at");
                     String time = java.text.DateFormat.getDateTimeInstance().format(new java.util.Date(expires));
-                    summary = "网络公钥指纹：" + network + "\n有效至：" + time
-                        + "\n签名有效不代表邀请来自你想加入的网络。请和管理员核对指纹。尚未申请入网，当前网络不变。";
+                    summary = "网络公钥指纹：" + expectedNetwork + "\n有效至：" + time
+                        + (discoveryOrigin.isEmpty() ? "\n没有可用的签名发现服务地址，不能提交。"
+                            : "\n发现服务：" + discoveryOrigin)
+                        + "\n请先与可信管理员核对。尚未申请入网，当前网络不变。";
                     verified = true;
                 }
             } catch (JSONException e) {
                 // Never show the invitation or report success on an invalid reply.
             }
         }
-        new AlertDialog.Builder(this)
+        AlertDialog.Builder result = new AlertDialog.Builder(this)
             .setTitle(verified ? "邀请签名有效" : "邀请未通过验证")
             .setMessage(summary)
-            .setPositiveButton("知道了", null).show();
+            .setPositiveButton("知道了", null);
+        final String expected = expectedNetwork;
+        final String origin = discoveryOrigin;
+        if (verified && !expected.isEmpty() && !origin.isEmpty()) {
+            result.setNeutralButton("继续申请", new DialogInterface.OnClickListener() {
+                @Override
+                public void onClick(DialogInterface dialog, int which) {
+                    confirmNetworkEnrollment(invite, expected, origin);
+                }
+            });
+        }
+        result.show();
+    }
+
+    private boolean enrollmentAllowed() {
+        if (isFinishing() || isDestroyed() || selectingNetwork) return false;
+        try {
+            return NexusVpnService.canEnrollDisconnected(this, networkDataDir.getAbsolutePath());
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    private void confirmNetworkEnrollment(String raw, String expected, String origin) {
+        if (enrollingNetwork || !enrollmentAllowed()) {
+            showVpnNote("请先断开 VPN；受管理或始终开启的 VPN 不能在此申请。");
+            return;
+        }
+        final NetworkProfiles.StagedEnrollment pending;
+        try {
+            pending = new NetworkProfiles(getFilesDir().toPath()).pendingEnrollment();
+        } catch (IOException e) {
+            showVpnNote("无法读取待入网档案，现有网络未改变");
+            return;
+        }
+        if (pending != null && !pending.expectedNetworkId.equals(expected)) {
+            showVpnNote("已有另一张网络的申请，请先处理它。");
+            return;
+        }
+        LinearLayout fields = new LinearLayout(this);
+        fields.setOrientation(LinearLayout.VERTICAL);
+        EditText network = new EditText(this);
+        network.setSingleLine(true);
+        network.setHint("给网络取一个本机显示名");
+        network.setFilters(new android.text.InputFilter[] {new android.text.InputFilter.LengthFilter(64)});
+        EditText device = new EditText(this);
+        device.setSingleLine(true);
+        device.setHint("设备名（英文、数字、- 或 _）");
+        device.setFilters(new android.text.InputFilter[] {new android.text.InputFilter.LengthFilter(64)});
+        if (pending != null) {
+            network.setText(pending.profile.networkName);
+            device.setText(pending.profile.deviceName);
+            network.setEnabled(false);
+            device.setEnabled(false);
+        }
+        fields.addView(network);
+        fields.addView(device);
+        new AlertDialog.Builder(this).setTitle("确认申请加入新网络")
+            .setMessage("将向 " + origin + " 发送新设备申请。\n网络公钥指纹：" + expected
+                + "\n请只对你认识的网络提交；不会切换或修改旧网络。")
+            .setView(fields).setNegativeButton("取消", null)
+            .setPositiveButton("提交入网申请", new DialogInterface.OnClickListener() {
+                @Override
+                public void onClick(DialogInterface dialog, int which) {
+                    String shownName = network.getText().toString().trim();
+                    String deviceName = device.getText().toString().trim();
+                    if (shownName.isEmpty() || !deviceName.matches("[a-zA-Z0-9_-]{1,64}")) {
+                        showVpnNote("请输入网络显示名及有效的设备名，再提交。");
+                        return;
+                    }
+                    runStagedEnrollment(pending, raw, shownName, deviceName);
+                }
+            }).show();
+    }
+
+    private void runStagedEnrollment(NetworkProfiles.StagedEnrollment requested, String invite, String networkName, String deviceName) {
+        if (enrollingNetwork || !enrollmentAllowed()) {
+            showVpnNote("请先断开 VPN；正在切换或受管的网络不能在此申请。");
+            return;
+        }
+        enrollingNetwork = true;
+        worker.execute(new Runnable() {
+            @Override
+            public void run() {
+                String json = null;
+                try {
+                    NetworkProfiles store = new NetworkProfiles(getFilesDir().toPath());
+                    if (!NexusVpnService.canEnrollDisconnected(MainActivity.this, networkDataDir.getAbsolutePath())) {
+                        throw new IOException("VPN 状态已改变");
+                    }
+                    NetworkProfiles.StagedEnrollment stage = store.pendingEnrollment();
+                    if (requested != null && (stage == null || !requested.profile.id.equals(stage.profile.id))) {
+                        throw new IOException("待入网档案已经变化");
+                    }
+                    if (!invite.isEmpty()) {
+                        JSONObject result = new JSONObject(NexusCore.nativePreviewNetworkInvite(invite));
+                        if (!result.optBoolean("ok")) throw new IOException("邀请码无法验证");
+                        String root = result.getJSONObject("data").getString("network_id");
+                        if (requested == null && stage == null) {
+                            stage = store.stageEnrollment(networkName, deviceName, root);
+                        } else if (requested == null || stage == null || !stage.expectedNetworkId.equals(root)) {
+                            throw new IOException("邀请与待入网档案不符");
+                        }
+                    }
+                    if (stage == null) throw new IOException("没有等待核对的申请");
+                    json = NexusCore.nativeStagedNetworkEnrollment(stage.dataDir.toString(), stage.expectedNetworkId,
+                        stage.profile.deviceName, invite);
+                    JSONObject reply = new JSONObject(json == null ? "{}" : json);
+                    if (reply.optBoolean("ok")) {
+                        JSONObject result = reply.getJSONObject("data");
+                        String joined = result.optString("verified_joined_network_id", "");
+                        if (stage.expectedNetworkId.equals(joined)) {
+                            if (!NexusVpnService.canEnrollDisconnected(MainActivity.this, networkDataDir.getAbsolutePath())) {
+                                throw new IOException("连接状态已改变，断开后可重新检查已批准的申请");
+                            }
+                            store.commitEnrollment(stage.profile.id, joined);
+                        }
+                    }
+                } catch (IOException | JSONException | RuntimeException e) {
+                    json = null;
+                }
+                final String result = json;
+                main.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        enrollingNetwork = false;
+                        if (!isFinishing() && !isDestroyed()) showStagedResult(result);
+                    }
+                });
+            }
+        });
+    }
+
+    private void showStagedResult(String raw) {
+        String title = "还未确认入网";
+        String message = "无法核对申请。可从已保存的网络继续查看；如果提交未确认，可重新验证同一网络的邀请。原网络没有改变。";
+        try {
+            JSONObject reply = new JSONObject(raw == null ? "{}" : raw);
+            if (reply.optBoolean("ok")) {
+                JSONObject data = reply.getJSONObject("data");
+                if (data.optString("verified_joined_network_id", "").matches("[a-f0-9]{64}")) {
+                    title = "新网络已保存";
+                    message = "成员身份已验证。原网络没有切换；可在“已保存的网络”里选择新网络。";
+                } else if ("pending".equals(data.optString("status"))) {
+                    title = "等待管理员审批";
+                    String code = data.optString("confirmation_code");
+                    message = code.matches("[A-Za-z0-9]{4}-[A-Za-z0-9]{4}")
+                        ? "请在可信渠道与管理员核对：" + code + "\n获批后，从已保存的网络重新检查。"
+                        : "请联系管理员。获批后，从已保存的网络重新检查。";
+                } else if ("expired".equals(data.optString("status"))) {
+                    message = "申请已过期。可用同一网络的新邀请重新提交，原网络未改变。";
+                } else if ("rejected".equals(data.optString("status"))) {
+                    message = "管理员已拒绝申请。原网络未改变。";
+                }
+            }
+        } catch (JSONException e) {
+            // Do not show or log the raw JNI envelope.
+        }
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(title).setMessage(message)
+            .setPositiveButton("知道了", null).create();
+        android.view.Window window = dialog.getWindow();
+        if (window != null) window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
+        dialog.show();
     }
 
     private void chooseDisconnectedNetwork(String expected, NetworkProfiles.Profile target) {
-        if (selectingNetwork) return;
+        if (selectingNetwork || enrollingNetwork) return;
         if (NexusVpnService.getVpnState() != NexusVpnService.STATE_DISCONNECTED) {
             showVpnNote("请先手动断开 VPN，再选择网络。");
             return;

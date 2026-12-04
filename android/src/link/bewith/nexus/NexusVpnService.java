@@ -405,6 +405,16 @@ public class NexusVpnService extends VpnService {
         return running ? START_STICKY : START_NOT_STICKY;
     }
 
+    static boolean canEnrollDisconnected(Context context, String dataDir) {
+        // Enrollment never edits system VPN settings or the selected runtime.
+        // Refuse when the system intends to keep a VPN active or we cannot read its state.
+        return Build.VERSION.SDK_INT >= 29 && getVpnState() == STATE_DISCONNECTED
+            && !nativeRuntimeAlive() && !nativeStopping()
+            && android.text.TextUtils.isEmpty(android.provider.Settings.Secure.getString(context.getContentResolver(), "always_on_vpn_app"))
+            && android.provider.Settings.Secure.getInt(context.getContentResolver(), "always_on_vpn_lockdown", 0) == 0
+            && !isManagedProfile(dataDir);
+    }
+
     private static boolean isManagedProfile(String dataDir) {
         // Check both persisted capture and application policy, without resetting either.
         return !"null".equals(nativeManagedCapturePlan(dataDir, true))
