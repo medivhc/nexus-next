@@ -271,3 +271,29 @@ fn redact_subscription_url_hides_private_and_loopback_hosts() {
         "http://<private-host>/clash.yaml"
     );
 }
+
+#[test]
+fn sanitize_falls_back_to_global_mode_when_rules_absent_or_empty() {
+    let no_rules = "proxies:\n  - { name: n1, type: socks5, server: 1.2.3.4, port: 1080 }\n";
+    let r = sanitize_clash_subscription(no_rules, &opts()).expect("valid");
+    assert!(!r.has_rules);
+    assert!(r.sanitized_yaml.contains("mode: global\n"));
+    assert!(!r.sanitized_yaml.contains("mode: rule\n"));
+
+    let empty_inline = "mode: rule\nproxies:\n  - { name: n1, type: socks5, server: 1.2.3.4, port: 1080 }\nrules: []\n";
+    let r2 = sanitize_clash_subscription(empty_inline, &opts()).expect("valid");
+    assert!(!r2.has_rules);
+    assert!(r2.sanitized_yaml.contains("mode: global\n"));
+    assert!(!r2.sanitized_yaml.contains("mode: rule\n"));
+
+    let empty_block = "mode: rule\nproxies:\n  - { name: n1, type: socks5, server: 1.2.3.4, port: 1080 }\nrules:\n  # empty\n";
+    let r3 = sanitize_clash_subscription(empty_block, &opts()).expect("valid");
+    assert!(!r3.has_rules);
+    assert!(r3.sanitized_yaml.contains("mode: global\n"));
+    assert!(!r3.sanitized_yaml.contains("mode: rule\n"));
+
+    let explicit_direct = "mode: direct\nproxies:\n  - { name: n1, type: socks5, server: 1.2.3.4, port: 1080 }\n";
+    let r4 = sanitize_clash_subscription(explicit_direct, &opts()).expect("valid");
+    assert!(!r4.has_rules);
+    assert!(r4.sanitized_yaml.contains("mode: direct\n"));
+}
