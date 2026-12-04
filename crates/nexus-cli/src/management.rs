@@ -66,6 +66,13 @@ pub enum Request {
     },
     EnrollmentStatus { request_id: Option<String> },
     EnrollmentList {},
+    EnrollmentApproverInbox { signer: String },
+    EnrollmentApproverSubmit {
+        signer: String,
+        request_id: String,
+        approve: bool,
+        sas: Option<nexus_wire::EnrollmentSas>,
+    },
     EnrollmentApprove { request_id: String, name: Option<String> },
     EnrollmentReject { request_id: String, reason: Option<String> },
     EnrollmentRevoke { device: String, reason: Option<String> },
@@ -343,6 +350,23 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
                 return Err(Error::new("preview_stale", "应用规则已变化，请刷新后再删除"));
             }
             CtlRequest::RouteAppRm { index }
+        }
+        Request::EnrollmentApproverInbox { signer } => {
+            CtlRequest::EnrollmentApproverReadInbox { signer: approver_signer(signer)? }
+        }
+        Request::EnrollmentApproverSubmit { signer, request_id, approve, sas } => {
+            let signer = approver_signer(signer)?;
+            if request_id.len() != 32 || !request_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(Error::new("invalid_input", "入网请求编号不合法"));
+            }
+            use nexus_wire::EnrollmentApproverInput as Input;
+            let decision = match (approve, sas) {
+                (true, Some(code)) if valid_enrollment_confirmation(code.0.trim()) =>
+                    Input::Approve(nexus_wire::EnrollmentSas(code.0.trim().to_owned())),
+                (false, None) => Input::Reject,
+                _ => return Err(Error::new("invalid_input", "批准需要申请设备上完整的 XXXX-XXXX 校验串")),
+            };
+            CtlRequest::EnrollmentApproverSubmit { signer, request_id, decision }
         }
         Request::EnrollmentInvite { ttl_secs, discovery_url } => {
             let discovery_url = match discovery_url {
@@ -1093,6 +1117,17 @@ async fn read<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<Value, Error> {
             Ok(json!({ "rules": rules }))
         }
         CtlResponse::RouteAppAdded { index, warnings } => Ok(json!({ "index": index, "warnings": warnings })),
+        CtlResponse::EnrollmentApproverInbox(inbox) => {
+            let pending: Vec<_> = inbox.pending.into_iter().map(|item| json!({
+                "request_id": item.request_id.to_hex(), "device": item.device,
+                "platform": item.platform, "fingerprint": item.fingerprint, "expires_at": item.expires_at.0,
+            })).collect();
+            Ok(json!({ "pending": pending, "grant_expires_at": inbox.grant_expires_at.0 }))
+        }
+        CtlResponse::EnrollmentApproverDecision(result) => Ok(json!({
+            "request_id": result.request_id.to_hex(), "approved": result.roster_version.is_some(),
+            "delivered": result.delivered,
+        })),
         CtlResponse::EnrollmentInvite(rep) => Ok(json!({
             "invite": rep.invite,
             "network_id": rep.network_id,
@@ -1445,4 +1480,17 @@ mod tests {
         let app = aggregate_rule_hits(&flows, true);
         assert_eq!(app.get(&1), Some(&(1, 3000)));
     }
+}
+
+fn approver_signer(signer: String) -> Result<String, Error> {
+    let signer = signer.trim();
+    if signer.is_empty() || signer.len() > 128 || signer.chars().any(char::is_control) {
+        return Err(Error::new("invalid_input", "请输入本网络的签发设备名"));
+    }
+    Ok(signer.to_owned())
+}
+
+fn valid_enrollment_confirmation(value: &str) -> bool {
+    value.len() == 9 && value.as_bytes()[4] == b'-' &&
+        value.bytes().enumerate().all(|(idx, byte)| idx == 4 || byte.is_ascii_alphanumeric())
 }
