@@ -229,3 +229,32 @@ scenario! {
         );
     },
 }
+
+scenario! {
+    name: native_management_lists_and_revokes_only_local_shares,
+    covers: "R73, R93",
+    nodes: ["laptop", "home"],
+    sim: (pending "the native adapter opens an operating-system control endpoint"),
+    real: yes,
+    run: |w: World| async move {
+        w.network("laptop", &["home"]).await;
+        let port = w.serve("home", Service::Http("share management fixture".into())).await.to_string();
+        w.cli_ok("home", &["publish", "web", "--port", &port, "--proto", "http"]).await;
+        let created = w.cli_ok("home", &["share", "create", "--service", "web", "--ttl", "1h", "--max-uses", "2"]).await;
+        let id = created["id"].as_str().unwrap();
+        let owner = UnixCtl::new(&w.data_dir("home"), None);
+        let other = UnixCtl::new(&w.data_dir("laptop"), None);
+        assert_eq!(query(&other, Request::LocalShares {}).await.unwrap(), json!({"shares":[]}));
+        let list = query(&owner, Request::LocalShares {}).await.unwrap();
+        assert_eq!(list["shares"][0]["state"], "active");
+        assert_eq!(list["shares"][0]["target"], "web");
+        assert_eq!(list["shares"][0]["remaining_uses"], 2);
+        assert!(list["shares"][0].get("url").is_none());
+        assert!(list["shares"][0].get("token").is_none());
+        let revoke = |confirmed| Request::LocalShareRevoke { id: id.into(), confirmed };
+        assert!(query(&owner, revoke(false)).await.is_err());
+        assert!(query(&other, revoke(true)).await.is_err());
+        assert_eq!(query(&owner, revoke(true)).await.unwrap(), json!({"id":id,"revoked":true}));
+        assert_eq!(query(&owner, Request::LocalShares {}).await.unwrap()["shares"][0]["state"], "revoked");
+    }
+}

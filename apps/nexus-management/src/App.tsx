@@ -2,6 +2,7 @@ import { Fragment, useEffect, useState } from "react";
 import type { FormEvent } from "react";
 import { errorText, openService, query } from "./api";
 import type { Device, Flow, Path, Service, ServiceHealth } from "./api";
+import { LocalShares } from "./LocalShares";
 import { milliseconds, observationTime, pathKind, ServiceDiagnostics } from "./shared/ServiceDiagnostics";
 import { RouteEditor } from "./RouteEditor";
 import { EnrollmentPanel } from "./EnrollmentPanel";
@@ -203,7 +204,10 @@ function Devices({ refresh, managed }: { refresh: number; managed?: boolean }) {
               </section>
               {managed
                 ? <ManagedNode key={device.id} device={device} devices={devices} />
-                : <DeviceDetail key={device.id} device={device} refresh={refresh} />}
+                : <div key={device.id} className="detail-layout">
+                    <DeviceDetail device={device} refresh={refresh} />
+                    {device.isSelf && <LocalShares refresh={refresh} />}
+                  </div>}
             </div>
           </>
         );

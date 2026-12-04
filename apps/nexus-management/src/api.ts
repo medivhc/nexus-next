@@ -397,8 +397,19 @@ export interface ReachabilityView {
   expires_at: number;
 }
 
+export interface LocalShare {
+  id: string;
+  kind: "drive" | "service" | "terminal";
+  target: string;
+  state: "active" | "expired" | "exhausted" | "revoked";
+  expires_at: number;
+  remaining_uses: number | null;
+}
+
 type Commands = {
   devices: { args: {}; result: { devices: Device[]; readAt: number | null } };
+  local_shares: { args: {}; result: { shares: LocalShare[] } };
+  local_share_revoke: { args: { id: string; confirmed: boolean }; result: { id: string; revoked: true } };
   paths: { args: { device: string }; result: { paths: Path[]; readAt: number | null } };
   services: { args: { device: string }; result: { services: Service[]; readAt: number | null } };
   service_health: {

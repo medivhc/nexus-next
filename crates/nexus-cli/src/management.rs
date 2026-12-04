@@ -41,6 +41,8 @@ pub enum Request {
     Devices {},
     Paths { device: String },
     Services { device: String },
+    LocalShares {},
+    LocalShareRevoke { id: String, confirmed: bool },
     ServiceHealth { device: String, service: String, probe: bool },
     Flows {},
     RoutePreview { target: String },
@@ -291,6 +293,17 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
     }
     let request = match request {
         Request::Devices {} => CtlRequest::List,
+        Request::LocalShares {} => return read_local_shares(ctl).await,
+        Request::LocalShareRevoke { id, confirmed } => {
+            if !confirmed || id.len() != 8 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(Error::new("invalid_input", "须确认撤销，且只接受本机分享编号，不接受分享链接"));
+            }
+            let id = id.to_ascii_lowercase();
+            return match call_local(ctl, CtlRequest::ShareRevoke { id: id.clone() }).await? {
+                CtlResponse::ShareRevoked(record) if record.id == id && record.revoked => Ok(json!({"id": id, "revoked": true})),
+                _ => Err(Error::new("invalid_state", "无法确认撤销结果，请刷新本机分享")),
+            };
+        }
         Request::Paths { device } => CtlRequest::Paths { device: Some(identifier(device)?) },
         Request::Services { device } => CtlRequest::Services { node: identifier(device)? },
         Request::ServiceHealth { device, service, probe } => CtlRequest::ServiceHealth {
@@ -982,6 +995,35 @@ async fn app_rule_preview<C: Ctl>(ctl: &C, app: &str, draft: RuleDraft) -> Resul
         "issues": issues,
     });
     Ok((rule, value))
+}
+
+// R73 / R93: only the existing owner endpoint; no target node and no bearer URL.
+async fn read_local_shares<C: Ctl>(ctl: &C) -> Result<Value, Error> {
+    let CtlResponse::Shares(records) = call_local(ctl, CtlRequest::ShareList).await? else {
+        return Err(Error::new("invalid_state", "本机没有返回分享列表"));
+    };
+    let now = if records.is_empty() {
+        nexus_core_proto::Timestamp(0)
+    } else {
+        match call_local(ctl, CtlRequest::Status).await? {
+            CtlResponse::Status(status) => status.info
+                .ok_or_else(|| Error::new("invalid_state", "无法取得本机时间，不能判定分享状态"))?.now,
+            _ => return Err(Error::new("invalid_state", "无法取得本机时间，不能判定分享状态")),
+        }
+    };
+    let shares: Vec<_> = records.into_iter().map(|record| json!({
+        "id": record.id,
+        "kind": record.target.kind_str(),
+        "target": match &record.target {
+            nexus_wire::ShareTarget::Drive { ws, path } => format!("{ws}:{path}"),
+            nexus_wire::ShareTarget::Service { name } => name.clone(),
+            nexus_wire::ShareTarget::Terminal { session } => session.clone(),
+        },
+        "state": record.status_at(now).as_str(),
+        "expires_at": record.expires_at.0,
+        "remaining_uses": record.max_uses.map(|limit| limit.saturating_sub(record.uses)),
+    })).collect();
+    Ok(json!({"shares": shares}))
 }
 
 async fn read<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<Value, Error> {
