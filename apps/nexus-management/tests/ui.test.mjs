@@ -295,7 +295,15 @@ test("manages enrollment invite, request, five-state queue, approve/reject/revok
           const { request, id } = envelope;
           window.testRequests.push(envelope);
           const reply = { id, ok: true, data: null };
-          if (request.operation === "enrollment_invite") {
+          if (request.operation === "enrollment_approver_inbox") {
+            reply.data = { grant_expires_at: Date.now() + 3600_000, pending: [{
+              request_id: "55555555555555555555555555555555",
+              device: "delegated-fixture", platform: "linux", fingerprint: "fingerprint-only",
+              expires_at: Date.now() + 1800_000,
+            }] };
+          } else if (request.operation === "enrollment_approver_submit") {
+            reply.data = { request_id: request.request_id, approved: request.approve, delivered: false };
+          } else if (request.operation === "enrollment_invite") {
             reply.data = {
               invite: "nxi1-mockinvitecode",
               network_id: "net-root-01",
@@ -415,6 +423,19 @@ test("manages enrollment invite, request, five-state queue, approve/reject/revok
 
     // Queue shows device name, platform, fingerprint, provider, SAS
     const queue = page.getByRole("region", { name: "入网审批队列" });
+    const delegated = page.getByRole("region", { name: "受委托审批普通设备" });
+    await delegated.getByLabel("签发设备").fill("signer-fixture");
+    await delegated.getByRole("button", { name: "查看委托收件箱" }).click();
+    await delegated.getByText("delegated-fixture", { exact: true }).waitFor();
+    await delegated.getByRole("button", { name: "核对并批准" }).click();
+    const code = delegated.getByLabel("完整校验串（来自申请设备）");
+    await code.fill("1234");
+    await delegated.getByRole("button", { name: "确认批准普通设备" }).click();
+    assert.equal(await page.evaluate(() => window.testRequests.filter((entry) => entry.request?.operation === "enrollment_approver_submit").length), 0);
+    await code.fill("ABCD-EFGH");
+    await delegated.getByRole("button", { name: "确认批准普通设备" }).click();
+    await delegated.getByText("签发设备已裁决，结果待送达。尚未确认申请设备入网。", { exact: true }).waitFor();
+    assert.doesNotMatch(await delegated.innerText(), /ABCD-EFGH/);
     await queue.getByText("AA:BB:CC:DD:11:22:33:44", { exact: true }).waitFor();
     assert.match(await queue.innerText(), /SAS 校验串\s+7KQ4-9XZ2/);
     assert.match(await queue.innerText(), /平台\s+android/);
