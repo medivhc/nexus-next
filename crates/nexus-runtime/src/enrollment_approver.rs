@@ -1,11 +1,14 @@
 //! Admin-only local management of ordinary-member enrollment approvers.
 use super::{err, internal, load, save, Node};
-use nexus_core_proto::enrollment::GrantId;
+use nexus_core_proto::authz::Principal;
+use nexus_core_proto::crypto::{canonical, Purpose};
+use nexus_core_proto::enrollment::{EnrollmentStatus, GrantId};
+use nexus_core_proto::roster::DeviceRole;
 use nexus_core_proto::enrollment_approver::{EnrollmentApproverGrant, SignedEnrollmentApproverGrant};
 use nexus_core_proto::{NodeId, Timestamp};
-use nexus_fabric::Transport;
+use nexus_fabric::{Proto, Transport};
 use nexus_sys::System;
-use nexus_wire::{CtlResponse, EnrollmentApproverCommand, EnrollmentApproverInfo, ErrorCode, WireError};
+use nexus_wire::{CtlResponse, EnrollmentApproverCommand, EnrollmentApproverInbox, EnrollmentApproverInfo, EnrollmentApproverPending, ErrorCode, Request, Response, WireError};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -80,4 +83,57 @@ impl<T: Transport, S: System> Node<T, S> {
         }).collect();
         Ok(CtlResponse::EnrollmentApprovers(active))
     }
+    fn active_approver(&self, peer: NodeId) -> Result<SignedEnrollmentApproverGrant, WireError> {
+        let denied = || err(ErrorCode::Denied, "没有此网络的有效入网审批授权");
+        let root = self.admin_key().map_err(|_| denied())?;
+        let roster = self.roster().ok_or_else(denied)?;
+        let member = roster.device(peer).ok_or_else(denied)?;
+        if root.public() != roster.root {
+            return Err(denied());
+        }
+        let registry: Registry = load(&self.system, KEY).map_err(internal)?.unwrap_or_default();
+        let signed = registry.grants.get(&peer).ok_or_else(denied)?;
+        let g = &signed.grant;
+        if g.network != roster.root || g.issuer != self.me() || g.approver != peer
+            || g.approver_added_at != member.added_at || self.system.now().0 >= g.expires_at.0
+            || !roster.root.verify(Purpose::EnrollmentApproverGrant, &canonical(g), &signed.signature)
+        {
+            return Err(denied());
+        }
+        Ok(signed.clone())
+    }
+
+    pub(crate) async fn enrollment_approver_inbox(&self, peer: NodeId) -> Result<EnrollmentApproverInbox, WireError> {
+        let _before_sync = self.active_approver(peer)?;
+        let result = self.enrollment_list().await?;
+        // Authoritative recheck after discovery I/O; a concurrent revoke must not disclose a queue.
+        let _write = self.roster_write.lock().await;
+        let after_sync = self.active_approver(peer)?;
+        let CtlResponse::EnrollmentList(report) = result else {
+            return Err(internal("入网请求响应格式不匹配"));
+        };
+        let now = self.system.now();
+        let pending = report.records.into_iter().filter(|r| {
+            r.status == EnrollmentStatus::Pending && r.expires_at.0 > now.0 && r.device_id != peer
+        }).map(|r| EnrollmentApproverPending {
+            request_id: r.request_id, device: r.device_name, platform: r.platform,
+            fingerprint: r.fingerprint, expires_at: r.expires_at,
+        }).collect();
+        // Deliberately do not send SAS, invite/relay hints, or signed requests in a notification.
+        Ok(EnrollmentApproverInbox {
+            grant_id: after_sync.grant.id, grant_expires_at: after_sync.grant.expires_at, pending,
+        })
+    }
+
+    pub(crate) async fn read_mobile_enrollment_inbox(&self, signer: &str) -> Result<CtlResponse, WireError> {
+        let roster = self.roster().ok_or_else(|| err(ErrorCode::InvalidState, "本机没有名册"))?;
+        let admin = roster.device_by_name(signer).filter(|d| d.role == DeviceRole::Admin)
+            .ok_or_else(|| err(ErrorCode::NotFound, "没有找到该网络的签发管理设备"))?;
+        match self.request_once(admin.node_id, Proto::Rpc, Principal::Device, Request::EnrollmentApproverInbox).await? {
+            Response::EnrollmentApproverInbox(inbox) => Ok(CtlResponse::EnrollmentApproverInbox(inbox)),
+            Response::Error(error) => Err(error),
+            _ => Err(err(ErrorCode::InvalidState, "对方版本不支持手机入网审批收件箱")),
+        }
+    }
+
 }

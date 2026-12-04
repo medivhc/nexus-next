@@ -2162,6 +2162,9 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         Cmd::Session { cmd: SessionCmd::Kill { node, session, json } } => {
             (CtlRequest::SessionKill { node: node.clone(), session: session.clone() }, *json)
         }
+        Cmd::Enroll { cmd: enrollment::EnrollCmd::Approver { cmd: enrollment::EnrollApproverCmd::Inbox { signer, json } } } => (
+            CtlRequest::EnrollmentApproverReadInbox { signer: signer.clone() }, *json,
+        ),
         Cmd::Enroll { cmd: enrollment::EnrollCmd::Approver { cmd } } => {
             use enrollment::EnrollApproverCmd as E;
             use nexus_wire::EnrollmentApproverCommand as W;
@@ -2169,6 +2172,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 E::Grant { device, ttl_secs, json } => (W::Grant { device: device.clone(), ttl_secs: *ttl_secs }, *json),
                 E::Revoke { device, json } => (W::Revoke { device: device.clone() }, *json),
                 E::List { json } => (W::List, *json),
+                E::Inbox { .. } => unreachable!("inbox is routed above"),
             };
             (CtlRequest::EnrollmentApproverManage(command), json)
         }
@@ -2257,6 +2261,16 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         CtlResponse::EnrollmentInvite(r) => enrollment::invite_output(&r, json),
         CtlResponse::EnrollmentRequest(r) => enrollment::request_output(&r, json),
         CtlResponse::EnrollmentList(r) => enrollment::list_output(&r, json),
+        CtlResponse::EnrollmentApproverInbox(inbox) => {
+            if json {
+                serde_json::json!({ "schema": JSON_SCHEMA, "inbox": inbox }).to_string() + "\n"
+            } else if inbox.pending.is_empty() {
+                "没有待审批的普通设备入网请求。\n".into()
+            } else {
+                inbox.pending.into_iter().map(|r| format!("{}\t{}\t{}\n", r.request_id, r.device, r.fingerprint))
+                    .collect::<Vec<_>>().concat()
+            }
+        }
         CtlResponse::EnrollmentApprovers(grants) => {
             if json {
                 serde_json::json!({ "schema": JSON_SCHEMA, "approvers": grants }).to_string() + "\n"

@@ -96,6 +96,8 @@ pub enum EnrollCmd {
 
 #[derive(Subcommand, Debug)]
 pub enum EnrollApproverCmd {
+    /// 从授权自己的在线签发管理设备读取待处理入网请求。
+    Inbox { signer: String, #[arg(long)] json: bool },
     Grant { device: String, #[arg(long, default_value_t = 604800)] ttl_secs: u64, #[arg(long)] json: bool },
     Revoke { device: String, #[arg(long)] json: bool },
     List { #[arg(long)] json: bool },

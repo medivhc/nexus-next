@@ -20,7 +20,7 @@ pub use service_health::{ServiceHealth, ServiceHealthCheck, ServiceHealthError, 
 /// 规则见 docs/protocol.md。
 pub const WIRE_VERSION: u16 = 19;
 /// 次版本：同一主版本内只增加请求、回应和错误码，已有的编码不变（M7.1）。
-pub const WIRE_MINOR: u16 = 14;
+pub const WIRE_MINOR: u16 = 15;
 /// 单帧上限。超过即视为协议错误。
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -192,6 +192,9 @@ pub enum Request {
     /// 所以之后追加的变体都要同样 cfg 掉（或给网页节点放占位变体）。
     #[cfg(not(target_arch = "wasm32"))]
     NodeProfile,
+    /// Read only the ordinary-member enrollment inbox for the authenticated approver.
+    #[cfg(not(target_arch = "wasm32"))]
+    EnrollmentApproverInbox,
 }
 
 /// 节点自述的补充（R148）：节点对自己的说法，不签名、不进名册。
@@ -872,6 +875,8 @@ pub enum Response {
     /// 见 [`Request::NodeProfile`]（19.12，R148）：网页节点不编译。
     #[cfg(not(target_arch = "wasm32"))]
     NodeProfile(NodeProfile),
+    #[cfg(not(target_arch = "wasm32"))]
+    EnrollmentApproverInbox(EnrollmentApproverInbox),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1166,6 +1171,7 @@ pub enum CtlRequest {
     /// 按某个应用说明 `target`（主机:端口）会走哪里、命中第几层（R150）。回应 `Explained`。
     RouteExplainApp { target: String, app: management::AppSelector },
     EnrollmentApproverManage(EnrollmentApproverCommand),
+    EnrollmentApproverReadInbox { signer: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1347,6 +1353,23 @@ pub enum CtlResponse {
     /// 全部交叉规则（R150），按编号顺序。
     RouteApps(Vec<AppRouteInfo>),
     EnrollmentApprovers(Vec<EnrollmentApproverInfo>),
+    EnrollmentApproverInbox(EnrollmentApproverInbox),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentApproverInbox {
+    pub grant_id: nexus_core_proto::enrollment::GrantId,
+    pub grant_expires_at: Timestamp,
+    pub pending: Vec<EnrollmentApproverPending>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentApproverPending {
+    pub request_id: nexus_core_proto::enrollment::RequestId,
+    pub device: String,
+    pub platform: String,
+    pub fingerprint: String,
+    pub expires_at: Timestamp,
 }
 
 /// 一条应用 × 域名/地址段交叉规则及其应用此刻是否被本机接管（R150）。
