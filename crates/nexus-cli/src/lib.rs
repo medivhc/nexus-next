@@ -1119,6 +1119,13 @@ pub enum RouteCmd {
         #[command(subcommand)]
         cmd: RouteAppCmd,
     },
+    /// 预览 Nexus 统一分流；只读本地 JSON，不修改已启用规则，也不拨号
+    PreviewUnified {
+        /// 含 rules 字符串列表和 fixed_socks5 绑定列表的 JSON 文件
+        file: std::path::PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
     /// 从 Clash / Mihomo YAML 规则子集导入并输出审计报告（N1）
     Import {
         /// 规则文件路径
@@ -1877,6 +1884,28 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         }
         Cmd::Route { cmd: RouteCmd::App { cmd: RouteAppCmd::Ls { json } } } => (CtlRequest::RouteAppList, *json),
         Cmd::Route { cmd: RouteCmd::App { cmd: RouteAppCmd::Rm { index, json } } } => (CtlRequest::RouteAppRm { index: *index }, *json),
+        Cmd::Route { cmd: RouteCmd::PreviewUnified { file, json } } => {
+            let plan = match preview_unified_route(file) {
+                Ok(plan) => plan,
+                Err(reason) => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &reason),
+            };
+            if *json {
+                sink.out(doc(json!({
+                    "schema": JSON_SCHEMA,
+                    "dry_run": true,
+                    "active": false,
+                    "outbound_verified": false,
+                    "rules": plan.rules,
+                    "default": plan.default,
+                })).as_bytes());
+            } else {
+                sink.out(format!(
+                    "预览：接受 {} 条规则；默认出站 {:?}。未启用，未验证代理监听。\n",
+                    plan.rules.len(), plan.default,
+                ).as_bytes());
+            }
+            return 0;
+        }
         Cmd::Route { cmd: RouteCmd::Import { file, via, socks5, replace, dry_run, json } } => {
             let text = match std::fs::read_to_string(file) {
                 Ok(t) => t,
@@ -5554,4 +5583,47 @@ mod tests {
         assert_eq!((shares[3]["revoked"].as_bool(), shares[3]["expired"].as_bool(), shares[3]["state"].as_str()), (Some(true), Some(false), Some("revoked")));
         assert_eq!((shares[4]["revoked"].as_bool(), shares[4]["expired"].as_bool(), shares[4]["state"].as_str()), (Some(true), Some(true), Some("revoked")));
     }
+}
+
+
+/// Keep the preview offline and separate from legacy partially applying YAML import.
+fn preview_unified_route(
+    file: &std::path::Path,
+) -> Result<nexus_net_core::import::UnifiedClashPlan, String> {
+    use std::io::Read as _;
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Input {
+        rules: Vec<String>,
+        fixed_socks5: Vec<Binding>,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Binding {
+        group: String,
+        address: std::net::SocketAddr,
+    }
+
+    const MAX: u64 = 4 * 1024 * 1024;
+    let file = std::fs::File::open(file).map_err(|e| format!("无法打开预览文件：{e}"))?;
+    let mut bytes = Vec::new();
+    file.take(MAX + 1).read_to_end(&mut bytes)
+        .map_err(|e| format!("无法读取预览文件：{e}"))?;
+    if bytes.len() as u64 > MAX {
+        return Err("预览文件超过 4 MiB".into());
+    }
+    let input: Input = serde_json::from_slice(&bytes).map_err(|e| {
+        format!("无效的统一分流 JSON（第 {} 行，第 {} 列）", e.line(), e.column())
+    })?;
+    let mut fixed = std::collections::BTreeMap::new();
+    for binding in input.fixed_socks5 {
+        if fixed.insert(binding.group, binding.address).is_some() {
+            return Err("同一代理组不能重复绑定出口".into());
+        }
+    }
+    nexus_net_core::import::compile_unified_clash(&input.rules, &fixed).map_err(|e| match e.rule {
+        Some(i) => format!("第 {i} 条规则：{}", e.reason),
+        None => e.reason.to_string(),
+    })
 }

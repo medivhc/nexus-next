@@ -204,7 +204,7 @@ pub struct UnifiedClashError {
 /// does not attest to how the listeners were provisioned.
 pub fn compile_unified_clash(
     entries: &[impl AsRef<str>],
-    fixed_socks5: &std::collections::BTreeMap<String, std::net::SocketAddr>,
+    fixed_socks5: &std::collections::BTreeMap<String, core::net::SocketAddr>,
 ) -> Result<UnifiedClashPlan, UnifiedClashError> {
     use std::collections::BTreeSet;
     if entries.is_empty() || entries.len() > 100_000 {
@@ -239,7 +239,7 @@ pub fn compile_unified_clash(
             ["DOMAIN", domain, name] => (Matcher::parse_domain_exact(domain), *name),
             ["DOMAIN-SUFFIX", domain, name] => (Matcher::parse_domain(domain), *name),
             [kind @ ("IP-CIDR" | "IP-CIDR6"), network, name, "no-resolve"] => {
-                let family_ok = network.split_once('/').and_then(|(ip, _)| ip.parse::<std::net::IpAddr>().ok())
+                let family_ok = network.split_once('/').and_then(|(ip, _)| ip.parse::<core::net::IpAddr>().ok())
                     .is_some_and(|ip| ip.is_ipv4() == (*kind == "IP-CIDR"));
                 if !family_ok {
                     return Err(invalid("地址族与规则类型不符"));
