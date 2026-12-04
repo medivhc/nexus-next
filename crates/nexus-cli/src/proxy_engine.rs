@@ -652,7 +652,7 @@ pub async fn import_subscription_url_with_user_agent(
             if existing_name.is_some() {
                 None
             } else {
-                Url::parse(&target_url)
+                Url::parse(target_url)
                     .ok()
                     .and_then(|u| u.host_str().map(str::to_string))
                     .filter(|h| h.parse::<IpAddr>().is_err())
