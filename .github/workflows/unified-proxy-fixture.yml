@@ -1,0 +1,42 @@
+name: Unified proxy real-instance fixture
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/unified-proxy-fixture.yml
+      - tools/unified_proxy_engine_e2e.py
+      - tools/proxy_engine_e2e.py
+      - tools/build-clash-rs.sh
+      - tools/patches/clash-rs-*.patch
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: unified-proxy-fixture-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fixed-listeners:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Nexus and pinned clash-rs
+        run: |
+          cargo build --locked -p nexus-cli --bin nexus
+          tools/build-clash-rs.sh linux-x86_64
+      - name: Verify concurrent dispatch and fail-closed on loopback
+        run: |
+          set -o pipefail
+          python3 -u tools/unified_proxy_engine_e2e.py 2>&1 | tee target/unified-proxy-fixture.log
+      - name: Save fixture result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unified-proxy-fixture
+          path: target/unified-proxy-fixture.log
+          if-no-files-found: ignore
