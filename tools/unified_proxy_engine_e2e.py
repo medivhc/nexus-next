@@ -5,12 +5,12 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-import json
 from pathlib import Path
 import socket
 import subprocess
 import tempfile
 
+from prepare_unified_outlets import prepare_bundle
 from proxy_engine_e2e import CountingHttpServer, MockUpstreamSocks5, free_port, run_cli, socks5_http_get, wait_until
 
 
@@ -54,43 +54,35 @@ def main():
             done.callback(stop, process)
             return process
 
-        listeners = {}
+        listeners = {region: free_port() for region in upstreams}
+        while len(set(listeners.values())) != len(listeners):
+            listeners = {region: free_port() for region in upstreams}
+        outlets = [{"group": k.upper(), "listen_port": listeners[k], "host": "127.0.0.1", "port": fixture.port}
+                   for k, fixture in upstreams.items()]
+        rules = ["DOMAIN,jp.test,JP", "DOMAIN,us.test,US", "IP-CIDR,127.0.0.1/32,JP,no-resolve", "MATCH,REJECT"]
+        for wrong in (
+            {**outlets[1], "listen_port": outlets[0]["listen_port"]},
+            {**outlets[1], "port": outlets[0]["listen_port"]},
+            {**outlets[1], "listeners": ["0.0.0.0:1080"]},
+        ):
+            try:
+                prepare_bundle({"rules": rules, "outlets": [outlets[0], wrong]}, root)
+            except ValueError:
+                assert not list(root.iterdir()), "invalid manifests must leave no partial generation"
+            else:
+                raise AssertionError("unsafe outlet inventory was accepted")
+        generation = prepare_bundle({"rules": rules, "outlets": outlets}, root)
         engines = {}
-        for region, fixture in upstreams.items():
-            directory = root / region
-            directory.mkdir()
-            port = free_port()
-            listeners[region] = port
-            yaml = directory / "fixture.yaml"
-            yaml.write_text(f"""socks-port: {port}
-allow-lan: false
-bind-address: "127.0.0.1"
-mode: rule
-log-level: warning
-dns:
-  enable: false
-tun:
-  enable: false
-proxies:
-  - name: fixed-{region}
-    type: socks5
-    server: 127.0.0.1
-    port: {fixture.port}
-rules:
-  - MATCH,fixed-{region}
-""", encoding="utf-8")
-            engines[region] = launch([clash, "-d", str(directory), "-f", str(yaml)])
+        for region, port in listeners.items():
+            directory = generation / region.upper()
+            engines[region] = launch([clash, "-d", str(directory), "-f", str(directory / "fixed.yaml")])
             wait_until(lambda: available(port), desc=f"fixed clash-rs listener {region}")
 
         data = root / "node"
         ingress = free_port()
         launch([nexus, "--data-dir", str(data), "daemon", "--local-only", "--name", "box", "--proxy", f"127.0.0.1:{ingress}"])
         wait_until(lambda: available(ingress), desc="Nexus local SOCKS5")
-        plan = root / "routes.json"
-        plan.write_text(json.dumps({
-            "rules": ["DOMAIN,jp.test,JP", "DOMAIN,us.test,US", "IP-CIDR,127.0.0.1/32,JP,no-resolve", "MATCH,REJECT"],
-            "fixed_socks5": [{"group": k.upper(), "address": f"127.0.0.1:{v}"} for k, v in listeners.items()],
-        }), encoding="utf-8")
+        plan = generation / "routes.json"
         enabled = run_cli(nexus, str(data), ["route", "enable-unified", str(plan), "--json"])
         assert enabled["active"]
         with ThreadPoolExecutor(max_workers=2) as pool:
