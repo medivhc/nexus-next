@@ -14,17 +14,18 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 35
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_DEV_INCREMENTAL: "false"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           key: sandbox-linux
-      - name: Test Linux owner control authentication
-        run: cargo test --locked -p nexus-cli --lib ctl_endpoint::tcp::tests
-      - name: Build Linux executable
-        run: cargo build --locked --release -p nexus-cli --bin nexus
+      - name: Build experimental Linux executable once
+        run: cargo build --locked -p nexus-cli --bin nexus
       - name: Smoke test the TCP-only owner path
         shell: bash
         run: |
@@ -32,7 +33,7 @@ jobs:
           export NEXUS_DATA_DIR="$(mktemp -d)"
           export NEXUS_LOCAL_CONTROL_TCP=1
           export NEXUS_TEST_NO_NETWORK=1
-          target/release/nexus daemon --name scout-ci --local-only >"$NEXUS_DATA_DIR/daemon.log" 2>&1 &
+          target/debug/nexus daemon --name scout-ci --local-only >"$NEXUS_DATA_DIR/daemon.log" 2>&1 &
           pid=$!
           trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; rm -rf -- "$NEXUS_DATA_DIR"' EXIT
           for _ in $(seq 1 100); do
@@ -43,12 +44,25 @@ jobs:
           test -f "$NEXUS_DATA_DIR/ctl.sock.tcp"
           test ! -e "$NEXUS_DATA_DIR/ctl.sock"
           test ! -e "$NEXUS_DATA_DIR/agent.sock"
-          target/release/nexus init --name scout-ci
-          target/release/nexus ls
+          python3 - <<'PY'
+          import os
+          import socket
+          from pathlib import Path
+          endpoint = Path(os.environ["NEXUS_DATA_DIR"]) / "ctl.sock.tcp"
+          with endpoint.open("rb") as source:
+              port = int.from_bytes(source.read(2), "big")
+          with socket.create_connection(("127.0.0.1", port), timeout=3) as client:
+              with client.makefile("rb") as stream:
+                  assert len(stream.read(32)) == 32
+                  client.sendall(bytes(64))
+                  assert stream.read(1) == b"", "unauthenticated request was not rejected"
+          PY
+          target/debug/nexus init --name scout-ci
+          target/debug/nexus ls
       - name: Package Linux CI build
         run: |
           mkdir -p dist
-          tar -czf dist/nexus-linux-x86_64-sandbox-ci.tar.gz -C target/release nexus
+          tar -czf dist/nexus-linux-x86_64-sandbox-ci.tar.gz -C target/debug nexus
           (cd dist && sha256sum nexus-linux-x86_64-sandbox-ci.tar.gz > SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
