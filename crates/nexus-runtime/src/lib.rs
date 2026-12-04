@@ -3647,7 +3647,7 @@ impl<T: Transport, S: System> Node<T, S> {
         }
     }
 
-    fn tun_target(&self, dst: std::net::SocketAddr, routing: &TunRouting) -> Option<Target> {
+    fn tun_target(&self, dst: std::net::SocketAddr, _routing: &TunRouting) -> Option<Target> {
         let tun = self.tun.borrow();
         let (_, pool) = tun.as_ref()?;
         let (network, prefix) = pool.network();
@@ -3657,12 +3657,7 @@ impl<T: Transport, S: System> Node<T, S> {
             {
                 Host::Name(pool.lookup(ip)?.to_string())
             }
-            ip if matches!(routing, TunRouting::Application { .. } | TunRouting::FullCapture)
-                && !ip.is_unspecified()
-                && dst.port() != 0 =>
-            {
-                Host::Ip(ip)
-            }
+            ip if !ip.is_unspecified() && dst.port() != 0 => Host::Ip(ip),
             _ => return None,
         };
         Some(Target {
