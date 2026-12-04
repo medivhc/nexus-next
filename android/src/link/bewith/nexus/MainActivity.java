@@ -95,7 +95,8 @@ public class MainActivity extends Activity {
     private Bundle launchExtras;
     private File networkDataDir;
     private boolean selectingNetwork;
-    private boolean enrollingNetwork;
+    // Only read/written on the main thread. Survives activity recreation during native enrollment.
+    private static boolean enrollingNetwork;
     private String lastOnlineSummary = "";
     private String lastJoinStateLabel = "";
     private String logFilterMode = "core";
@@ -432,6 +433,13 @@ public class MainActivity extends Activity {
                         showNetworkInvitePreview();
                     }
                 })
+                .setNegativeButton(pending == null ? null : "放弃待处理申请", pending == null ? null
+                    : new DialogInterface.OnClickListener() {
+                        @Override
+                        public void onClick(DialogInterface dialog, int which) {
+                            confirmDiscardEnrollment(pending);
+                        }
+                    })
                 .setPositiveButton(pending == null ? "关闭" : "查看待入网申请", pending == null ? null
                     : new DialogInterface.OnClickListener() {
                         @Override
@@ -444,6 +452,41 @@ public class MainActivity extends Activity {
         }
     }
 
+
+    private void confirmDiscardEnrollment(NetworkProfiles.StagedEnrollment pending) {
+        if (enrollingNetwork || !enrollmentAllowed()) {
+            showVpnNote("请先断开 VPN，等入网检查完成后再放弃。");
+            return;
+        }
+        new AlertDialog.Builder(this).setTitle("放弃这台手机的入网申请？")
+            .setMessage("删除这次申请在本机的临时身份，不影响已保存的网络。若申请已送达管理员，请对方拒绝；本操作不会撤销远端记录。")
+            .setNegativeButton("取消", null)
+            .setPositiveButton("放弃申请", (dialog, which) -> {
+                if (enrollingNetwork || !enrollmentAllowed()) {
+                    showVpnNote("状态已改变，请断开后重试。");
+                    return;
+                }
+                enrollingNetwork = true;
+                worker.execute(() -> {
+                    String message;
+                    try {
+                        if (!NexusVpnService.canEnrollDisconnected(MainActivity.this, networkDataDir.getAbsolutePath())) {
+                            throw new IOException("VPN 状态已改变");
+                        }
+                        boolean cleaned = new NetworkProfiles(getFilesDir().toPath()).discardEnrollment(pending.profile.id);
+                        message = cleaned ? "已放弃本机申请。已保存的网络未改动。"
+                            : "已放弃本机申请，但临时文件未能全部清理。它不会出现在网络列表。";
+                    } catch (IOException | RuntimeException e) {
+                        message = "未放弃申请，状态已改变。请重新打开网络列表核对。";
+                    }
+                    final String result = message;
+                    main.post(() -> {
+                        enrollingNetwork = false;
+                        if (!isFinishing() && !isDestroyed()) showVpnNote(result);
+                    });
+                });
+            }).show();
+    }
 
     // R122: paste and offline verification never submit enrollment or select a network.
     private void showNetworkInvitePreview() {

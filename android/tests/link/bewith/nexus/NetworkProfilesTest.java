@@ -65,6 +65,22 @@ public final class NetworkProfilesTest {
         check(stagedAfterRestart.dataDir(stage.profile.id).equals(stage.dataDir), "identity directory stays put");
         check(stagedAfterRestart.activeSelection().profile.id.equals(home.id), "successful enrollment does not switch");
 
+        // covers: R122; abandoning a staged workspace cannot forget a saved network.
+        NetworkProfiles.StagedEnrollment abandoned = reopened.stageEnrollment("临时网", "待核验", "c".repeat(64));
+        Files.writeString(abandoned.dataDir.resolve("device_key.bin"), "FIXTURE ONLY");
+        Files.createSymbolicLink(abandoned.dataDir.resolve("do-not-follow"), keySentinel);
+        try {
+            reopened.discardEnrollment(stage.profile.id);
+            throw new AssertionError("stale or promoted ID must not discard the new stage");
+        } catch (IOException expected) { }
+        check(reopened.pendingEnrollment().profile.id.equals(abandoned.profile.id), "stale discard must not mutate");
+        check(reopened.discardEnrollment(abandoned.profile.id), "exact pending stage should be removed");
+        check(reopened.pendingEnrollment() == null && !Files.exists(abandoned.dataDir), "clear its pointer and directory");
+        check(Files.exists(stage.dataDir) && Files.exists(keySentinel), "do not follow links or delete saved keys");
+        check(reopened.activeSelection().profile.id.equals(home.id), "discard must not switch");
+        NetworkProfiles.StagedEnrollment retry = reopened.stageEnrollment("另一个申请", "待核验", "d".repeat(64));
+        check(!retry.profile.id.equals(abandoned.profile.id), "a new request needs an independent identity");
+
         Path workDir = reopened.dataDir(work.id);
         Files.delete(workDir);
         try {

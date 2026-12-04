@@ -5,6 +5,9 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
+import java.nio.file.FileVisitResult;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -258,6 +261,38 @@ final class NetworkProfiles {
                 throw error;
             }
             return new StagedEnrollment(profile, dir, expectedNetworkId);
+        }
+    }
+
+    /** Drop only the exact unindexed local request. This cannot revoke a remote approval. */
+    boolean discardEnrollment(String expectedId) throws IOException {
+        synchronized (NetworkProfiles.class) {
+            StagedEnrollment stage = readStage(read());
+            if (stage == null || !stage.profile.id.equals(expectedId)) {
+                throw new IOException("Pending Nexus enrollment changed");
+            }
+            Files.delete(root.resolve(PENDING));
+            try {
+                // Does not follow symbolic links. The directory was checked by readStage.
+                Files.walkFileTree(stage.dataDir, new SimpleFileVisitor<Path>() {
+                    @Override
+                    public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
+                        Files.delete(file);
+                        return FileVisitResult.CONTINUE;
+                    }
+
+                    @Override
+                    public FileVisitResult postVisitDirectory(Path dir, IOException error) throws IOException {
+                        if (error != null) throw error;
+                        Files.delete(dir);
+                        return FileVisitResult.CONTINUE;
+                    }
+                });
+                return true;
+            } catch (IOException cleanupError) {
+                // Already disconnected from the index; don't resurrect an abandoned workspace.
+                return false;
+            }
         }
     }
 
