@@ -15,12 +15,15 @@ use nexus_core_proto::enrollment::{
     SignedEnrollmentDecision, SignedEnrollmentRequest, SignedMembershipGrant, SignedNetworkInvite, DEFAULT_GRANT_TTL_MS,
     DEFAULT_INVITE_TTL_MS, DEFAULT_REQUEST_TTL_MS,
 };
+use nexus_core_proto::enrollment_approver::{
+    EnrollmentApproverAction, EnrollmentApproverContext, EnrollmentApproverError, SignedEnrollmentApproverVote,
+};
 use nexus_core_proto::{NodeId, Timestamp};
 use nexus_fabric::Transport;
 use nexus_sys::System;
 use nexus_wire::{
     CtlResponse, DiscoveryConfigReport, EnrollmentDecisionReport, EnrollmentInviteReport,
-    EnrollmentListReport, EnrollmentRequestReport, ErrorCode, MembershipReport, WireError,
+    EnrollmentListReport, EnrollmentRequestReport, ErrorCode, MembershipReport, Response, WireError,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -28,6 +31,21 @@ use std::io;
 use std::time::Duration;
 
 pub(crate) const KEY_ENROLLMENT: &str = "enrollment-v1";
+
+struct EnrollmentTransaction<'a> {
+    _write: &'a tokio::sync::MutexGuard<'a, ()>,
+    delegated_phone: Option<NodeId>,
+}
+
+impl EnrollmentTransaction<'_> {
+    fn audit(&self, queue: &mut EnrollmentQueue, request_id: RequestId) {
+        if let Some(phone) = self.delegated_phone {
+            if let Some(entry) = queue.audit.last_mut().filter(|entry| entry.request_id == Some(request_id)) {
+                entry.detail.push_str(&format!("；接受授权设备 {} 的签名裁决", phone.to_hex()));
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct OutgoingEnrollment {
@@ -763,7 +781,7 @@ impl<T: Transport, S: System> Node<T, S> {
         }
 
         let (signed_roster, record) = self.approve_pending_enrollment(
-            &write, req_id, override_name, &root, &roster, self.system.now(),
+            &EnrollmentTransaction { _write: &write, delegated_phone: None }, req_id, override_name, &root, &roster, self.system.now(),
         )?;
         drop(write);
 
@@ -791,7 +809,7 @@ impl<T: Transport, S: System> Node<T, S> {
         }
 
         let record = self.reject_pending_enrollment(
-            &write, req_id, reason.unwrap_or_default(), &root, self.system.now(),
+            &EnrollmentTransaction { _write: &write, delegated_phone: None }, req_id, reason.unwrap_or_default(), &root, self.system.now(),
         )?;
         drop(write);
 
@@ -809,7 +827,7 @@ impl<T: Transport, S: System> Node<T, S> {
     // Authorization and queue consumption must be in the same roster transaction.
     fn approve_pending_enrollment(
         &self,
-        _write: &tokio::sync::MutexGuard<'_, ()>,
+        transaction: &EnrollmentTransaction<'_>,
         req_id: RequestId,
         override_name: Option<String>,
         root: &SecretKey,
@@ -833,6 +851,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 DEFAULT_GRANT_TTL_MS,
                 now,
             ).map_err(map_enroll_err)?;
+            transaction.audit(&mut updated.queue, req_id);
             updated.remember_decision(decision, &record, discovery_url);
             updated.save(&self.system)?;
             *state = updated;
@@ -848,7 +867,7 @@ impl<T: Transport, S: System> Node<T, S> {
 
     fn reject_pending_enrollment(
         &self,
-        _write: &tokio::sync::MutexGuard<'_, ()>,
+        transaction: &EnrollmentTransaction<'_>,
         req_id: RequestId,
         reason: String,
         root: &SecretKey,
@@ -860,10 +879,58 @@ impl<T: Transport, S: System> Node<T, S> {
         let (decision, record) = updated.queue.reject(
             req_id, reason, self.me(), root, &root.public(), now,
         ).map_err(map_enroll_err)?;
+        transaction.audit(&mut updated.queue, req_id);
         updated.remember_decision(decision, &record, discovery_url);
         updated.save(&self.system)?;
         *state = updated;
         Ok(record)
+    }
+
+    pub(crate) async fn enrollment_approver_decide(
+        &self,
+        peer: NodeId,
+        vote: &SignedEnrollmentApproverVote,
+    ) -> Result<Response, WireError> {
+        let write = self.roster_write.lock().await;
+        let transaction = EnrollmentTransaction { _write: &write, delegated_phone: Some(peer) };
+        let grant = self.active_approver(peer)?;
+        let root = self.admin_key()?;
+        let roster = self.roster().ok_or_else(|| err(ErrorCode::InvalidState, "本机没有名册"))?;
+        let member = roster.device(peer).ok_or_else(|| err(ErrorCode::Denied, "审批设备不在当前名册"))?;
+        let now = self.system.now();
+        let request_id = vote.vote.request;
+        let action = {
+            let state = self.enrollment.borrow();
+            let request = state.queue.records.get(&request_id).filter(|record| {
+                record.network_id == roster.root && record.status == EnrollmentStatus::Pending
+            });
+            vote.verify(&EnrollmentApproverContext {
+                network: roster.root, signer: self.me(), authenticated_member: peer,
+                authenticated_member_added_at: member.added_at, active_grant: Some(&grant),
+                pending_request: request.map(|r| (r.request_id, r.device_id, r.expires_at)),
+                expected_sas: request.map(|r| r.challenge_sas.as_str()),
+                now,
+            }).map_err(|error| match error {
+                EnrollmentApproverError::ConfirmationRequired => err(ErrorCode::Denied, "请输入来自申请设备的完整核对码"),
+                _ => err(ErrorCode::Denied, "入网审批已失效或与当前申请不符"),
+            })?
+        };
+        let (record, roster_version) = match action {
+            EnrollmentApproverAction::ApproveOrdinaryMember => {
+                let (signed, record) = self.approve_pending_enrollment(&transaction, request_id, None, &root, &roster, now)?;
+                (record, Some(signed.roster.version))
+            }
+            EnrollmentApproverAction::Reject => (
+                self.reject_pending_enrollment(&transaction, request_id, String::new(), &root, now)?, None,
+            ),
+        };
+        drop(write);
+
+        let delivered = self.send_enrollment_decision(request_id).await.is_ok();
+        if roster_version.is_some() {
+            let _ = self.broadcast_roster(Some(record.device_id)).await;
+        }
+        Ok(Response::EnrollmentApproverDecided { request_id, roster_version, delivered })
     }
 
     async fn send_enrollment_decision(&self, id: RequestId) -> Result<(), String> {

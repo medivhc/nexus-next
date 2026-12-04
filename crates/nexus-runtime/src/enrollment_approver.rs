@@ -83,7 +83,7 @@ impl<T: Transport, S: System> Node<T, S> {
         }).collect();
         Ok(CtlResponse::EnrollmentApprovers(active))
     }
-    fn active_approver(&self, peer: NodeId) -> Result<SignedEnrollmentApproverGrant, WireError> {
+    pub(super) fn active_approver(&self, peer: NodeId) -> Result<SignedEnrollmentApproverGrant, WireError> {
         let denied = || err(ErrorCode::Denied, "没有此网络的有效入网审批授权");
         let root = self.admin_key().map_err(|_| denied())?;
         let roster = self.roster().ok_or_else(denied)?;

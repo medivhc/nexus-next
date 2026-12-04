@@ -105,6 +105,10 @@ enum Dispatch {
     /// 要联网才能回答的连通性请求（经网关入网，R135）。
     ConnectivityAsync { peer: NodeId, request: nexus_wire::connectivity::ConnectivityRequest },
     EnrollmentApproverInbox { peer: NodeId },
+    EnrollmentApproverDecide {
+        peer: NodeId,
+        vote: Box<nexus_core_proto::enrollment_approver::SignedEnrollmentApproverVote>,
+    },
     Exit { target: Target },
     ExitDatagram { target: Target },
     DriveGet { hashes: Vec<[u8; 32]> },
@@ -452,7 +456,7 @@ const AUDIT_LOG_MAX: u64 = 8 << 20;
 fn required_action(body: &Request, node: &str) -> Result<Option<Action>, WireError> {
     let (capability, session) = match body {
         Request::NodeInfo | Request::NodeProfile => ("node.info", None),
-        Request::EnrollmentApproverInbox => return Err(err(ErrorCode::Denied, "入网收件箱使用独立的设备授权")),
+        Request::EnrollmentApproverInbox | Request::EnrollmentApproverDecide(_) => return Err(err(ErrorCode::Denied, "手机入网审批使用独立的设备授权")),
         Request::Managed(_) => return Err(err(ErrorCode::Denied, "设备管理只允许设备身份和本机专门授权")),
         Request::RosterSync => ("roster.sync", None),
         Request::Exec(_) | Request::ExecWithReason { .. } => ("term.exec", None),
@@ -1177,6 +1181,8 @@ impl<T: Transport, S: System> Node<T, S> {
             Dispatch::ConnectivityAsync { peer, request } => self.handle_connectivity_async(peer, request).await,
             Dispatch::EnrollmentApproverInbox { peer } => self.enrollment_approver_inbox(peer).await
                 .map(Response::EnrollmentApproverInbox).unwrap_or_else(Response::Error),
+            Dispatch::EnrollmentApproverDecide { peer, vote } => self.enrollment_approver_decide(peer, &vote).await
+                .unwrap_or_else(Response::Error),
             Dispatch::Exit { target } => return self.serve_exit(stream, target).await,
             Dispatch::ExitDatagram { target } => return self.serve_exit_datagram(stream, target).await,
             Dispatch::DriveGet { hashes } => return self.serve_drive_get(stream, hashes).await,
@@ -1268,6 +1274,12 @@ impl<T: Transport, S: System> Node<T, S> {
                 return Dispatch::Reply(Response::Error(err(ErrorCode::Denied, "入网收件箱只接受已入网的授权设备")));
             }
             return Dispatch::EnrollmentApproverInbox { peer };
+        }
+        if let Request::EnrollmentApproverDecide(vote) = body {
+            if !matches!(header.principal, Principal::Device) || roster.device(peer).is_none() {
+                return Dispatch::Reply(Response::Error(err(ErrorCode::Denied, "手机入网审批只接受已入网的授权设备")));
+            }
+            return Dispatch::EnrollmentApproverDecide { peer, vote };
         }
         if let Request::Managed(request) = body {
             if !matches!(header.principal, Principal::Device) {

@@ -195,6 +195,8 @@ pub enum Request {
     /// Read only the ordinary-member enrollment inbox for the authenticated approver.
     #[cfg(not(target_arch = "wasm32"))]
     EnrollmentApproverInbox,
+    #[cfg(not(target_arch = "wasm32"))]
+    EnrollmentApproverDecide(Box<nexus_core_proto::enrollment_approver::SignedEnrollmentApproverVote>),
 }
 
 /// 节点自述的补充（R148）：节点对自己的说法，不签名、不进名册。
@@ -553,7 +555,8 @@ impl Request {
             Request::WithReason { body, .. } => body.class(),
             Request::ApprovalRules | Request::SvcHealth { .. } | Request::Managed(_) => TrafficClass::Interactive,
             #[cfg(not(target_arch = "wasm32"))]
-            Request::Connectivity(_) | Request::NodeProfile | Request::EnrollmentApproverInbox => TrafficClass::Interactive,
+            Request::Connectivity(_) | Request::NodeProfile | Request::EnrollmentApproverInbox
+            | Request::EnrollmentApproverDecide(_) => TrafficClass::Interactive,
         }
     }
 }
@@ -877,6 +880,12 @@ pub enum Response {
     NodeProfile(NodeProfile),
     #[cfg(not(target_arch = "wasm32"))]
     EnrollmentApproverInbox(EnrollmentApproverInbox),
+    #[cfg(not(target_arch = "wasm32"))]
+    EnrollmentApproverDecided {
+        request_id: nexus_core_proto::enrollment::RequestId,
+        roster_version: Option<u64>,
+        delivered: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

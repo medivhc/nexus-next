@@ -44,6 +44,7 @@ pub struct EnrollmentApproverVote {
     pub applicant: NodeId,
     pub action: EnrollmentApproverAction,
     pub expires_at: Timestamp,
+    pub confirmation: Option<[u8; 32]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +54,19 @@ pub struct SignedEnrollmentApproverVote {
 }
 
 impl EnrollmentApproverVote {
+    /// Approver enters the full code obtained from the requesting device, not the inbox.
+    pub fn confirm_sas(mut self, sas: &str) -> Self {
+        self.confirmation = Some(*self.sas_proof(sas.trim().to_ascii_uppercase().as_bytes()).as_bytes());
+        self
+    }
+
+    fn sas_proof(&self, sas: &[u8]) -> blake3::Hash {
+        let mut hasher = blake3::Hasher::new_derive_key("nexus/v1/enrollment-approver-sas");
+        hasher.update(&canonical(&(self.network, self.grant, self.request, self.applicant)));
+        hasher.update(sas);
+        hasher.finalize()
+    }
+
     pub fn sign(self, phone: &SecretKey) -> SignedEnrollmentApproverVote {
         let signature = phone.sign(Purpose::EnrollmentApproverVote, &canonical(&self));
         SignedEnrollmentApproverVote { vote: self, signature }
@@ -70,6 +84,7 @@ pub struct EnrollmentApproverContext<'a> {
     pub active_grant: Option<&'a SignedEnrollmentApproverGrant>,
     pub pending_request: Option<(RequestId, NodeId, Timestamp)>,
     pub now: Timestamp,
+    pub expected_sas: Option<&'a str>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +94,7 @@ pub enum EnrollmentApproverError {
     InvalidSignature,
     RequestMismatch,
     Expired,
+    ConfirmationRequired,
 }
 
 impl SignedEnrollmentApproverVote {
@@ -113,6 +129,13 @@ impl SignedEnrollmentApproverVote {
         {
             return Err(InvalidSignature);
         }
+        if self.vote.action == EnrollmentApproverAction::ApproveOrdinaryMember {
+            let expected = context.expected_sas.ok_or(ConfirmationRequired)?;
+            let supplied = self.vote.confirmation.ok_or(ConfirmationRequired)?;
+            if blake3::Hash::from_bytes(supplied) != self.vote.sas_proof(expected.as_bytes()) {
+                return Err(ConfirmationRequired);
+            }
+        }
         Ok(self.vote.action)
     }
 }
@@ -137,12 +160,13 @@ mod tests {
         let vote = EnrollmentApproverVote {
             network: root.public(), grant: grant_id, request, applicant,
             action: EnrollmentApproverAction::ApproveOrdinaryMember, expires_at: Timestamp(80),
-        }.sign(&phone);
+            confirmation: None,
+        }.confirm_sas("ABCD-1234").sign(&phone);
         let context = EnrollmentApproverContext {
             network: root.public(), signer: issuer, authenticated_member: approver,
             authenticated_member_added_at: Timestamp(10),
             active_grant: Some(&grant), pending_request: Some((request, applicant, Timestamp(90))),
-            now: Timestamp(70),
+            now: Timestamp(70), expected_sas: Some("ABCD-1234"),
         };
         assert_eq!(vote.verify(&context), Ok(EnrollmentApproverAction::ApproveOrdinaryMember));
         assert_eq!(vote.verify(&EnrollmentApproverContext { active_grant: None, ..context }),
@@ -159,6 +183,16 @@ mod tests {
         assert_eq!(vote.verify(&EnrollmentApproverContext {
             authenticated_member_added_at: Timestamp(20), ..context
         }), Err(EnrollmentApproverError::WrongIdentity));
+        assert_eq!(vote.verify(&EnrollmentApproverContext { expected_sas: Some("ABCD-9999"), ..context }),
+            Err(EnrollmentApproverError::ConfirmationRequired));
+        let four_digit = vote.vote.clone().confirm_sas("1234").sign(&phone);
+        assert_eq!(four_digit.verify(&context), Err(EnrollmentApproverError::ConfirmationRequired));
+        let mut rejected = vote.vote.clone();
+        rejected.confirmation = None;
+        assert_eq!(rejected.clone().sign(&phone).verify(&context),
+            Err(EnrollmentApproverError::ConfirmationRequired));
+        rejected.action = EnrollmentApproverAction::Reject;
+        assert_eq!(rejected.sign(&phone).verify(&context), Ok(EnrollmentApproverAction::Reject));
         let mut tampered = vote;
         tampered.vote.action = EnrollmentApproverAction::Reject;
         assert_eq!(tampered.verify(&context), Err(EnrollmentApproverError::InvalidSignature));

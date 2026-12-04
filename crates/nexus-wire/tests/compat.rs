@@ -174,6 +174,20 @@ fn request_samples() -> Vec<(&'static str, Request)> {
         Request::Connectivity(connectivity::ConnectivityRequest::TransitDial { target: node(3), ttl_ms: 60_000 }),
         Request::NodeProfile,
         Request::EnrollmentApproverInbox,
+        Request::EnrollmentApproverDecide(Box::new(
+            nexus_core_proto::enrollment_approver::SignedEnrollmentApproverVote {
+                vote: nexus_core_proto::enrollment_approver::EnrollmentApproverVote {
+                    network: nexus_core_proto::crypto::PublicKey([1; 32]),
+                    grant: nexus_core_proto::enrollment::GrantId([2; 16]),
+                    request: nexus_core_proto::enrollment::RequestId([3; 16]),
+                    applicant: NodeId([4; 32]),
+                    action: nexus_core_proto::enrollment_approver::EnrollmentApproverAction::Reject,
+                    expires_at: Timestamp(100),
+                    confirmation: None,
+                },
+                signature: postcard::from_bytes(&[0; 64]).unwrap(),
+            },
+        )),
     ];
     all.into_iter()
         .map(|r| {
@@ -221,6 +235,7 @@ fn request_samples() -> Vec<(&'static str, Request)> {
                 Request::Connectivity(_) => "request.connectivity",
                 Request::NodeProfile => "request.node_profile",
                 Request::EnrollmentApproverInbox => "request.enrollment_approver_inbox",
+                Request::EnrollmentApproverDecide(_) => "request.enrollment_approver_decide",
             };
             (name, r)
         })
@@ -322,6 +337,11 @@ fn response_samples() -> Vec<(&'static str, Response)> {
             grant_expires_at: Timestamp(100),
             pending: Vec::new(),
         }),
+        Response::EnrollmentApproverDecided {
+            request_id: nexus_core_proto::enrollment::RequestId([3; 16]),
+            roster_version: Some(3),
+            delivered: true,
+        },
     ];
     all.into_iter()
         .map(|r| {
@@ -354,6 +374,7 @@ fn response_samples() -> Vec<(&'static str, Response)> {
                 Response::Connectivity(_) => "response.connectivity",
                 Response::NodeProfile(_) => "response.node_profile",
                 Response::EnrollmentApproverInbox(_) => "response.enrollment_approver_inbox",
+                Response::EnrollmentApproverDecided { .. } => "response.enrollment_approver_decided",
             };
             (name, r)
         })
