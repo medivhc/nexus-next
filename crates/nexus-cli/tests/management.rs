@@ -261,3 +261,36 @@ scenario! {
         assert_eq!(probe["aaaa"]["addrs"], json!([]));
     },
 }
+
+scenario! {
+    name: native_dns_edits_refuse_stale_confirmation_and_duplicate_names,
+    covers: "R105, R121",
+    nodes: ["laptop"],
+    sim: (pending "uses the native owner control socket"),
+    real: yes,
+    run: |w: World| async move {
+        let ctl = UnixCtl::new(&w.data_dir("laptop"), None);
+        let preview = |change| request(json!({"operation":"dns_change_preview", "change":change}));
+        let apply = |change, key: &str| request(json!({"operation":"dns_change_apply", "change":change, "preview":key}));
+        let target = json!({"kind":"add","id":"block-test","domain":"tracker.test","action":"nxdomain"});
+        let intervening = json!({"kind":"add","id":"separate","domain":"other.test","action":"nodata"});
+        let reserved = json!({"kind":"add","id":"private","domain":"web.home.internal","action":"allow"});
+        assert!(query(&ctl, preview(reserved)).await.is_err());
+
+        let prior = query(&ctl, preview(target.clone())).await.unwrap();
+        assert_eq!(query(&ctl, Request::DnsRules {}).await.unwrap()["rules"], json!([]));
+        let other = query(&ctl, preview(intervening.clone())).await.unwrap();
+        query(&ctl, apply(intervening, other["preview"].as_str().unwrap())).await.unwrap();
+        assert_eq!(query(&ctl, apply(target.clone(), prior["preview"].as_str().unwrap())).await.unwrap_err().code, "preview_stale");
+
+        let fresh = query(&ctl, preview(target.clone())).await.unwrap();
+        query(&ctl, apply(target.clone(), fresh["preview"].as_str().unwrap())).await.unwrap();
+        assert!(query(&ctl, preview(target)).await.is_err());
+        let explained = query(&ctl, Request::DnsExplain { domain: "tracker.test".into() }).await.unwrap();
+        assert_eq!(explained["result"]["BlockedNxdomain"]["rule_id"], "block-test");
+        let remove = json!({"kind":"remove","id":"block-test"});
+        let seen = query(&ctl, preview(remove.clone())).await.unwrap();
+        query(&ctl, apply(remove, seen["preview"].as_str().unwrap())).await.unwrap();
+        assert_eq!(query(&ctl, Request::DnsRules {}).await.unwrap()["rules"].as_array().unwrap().len(), 1);
+    },
+}

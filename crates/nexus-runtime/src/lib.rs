@@ -1774,6 +1774,7 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::DnsRuleAdd { rule } => self.dns_rule_add(rule).map(|()| CtlResponse::Ok),
             CtlRequest::DnsRuleRm { id } => self.dns_rule_rm(&id).map(|()| CtlResponse::Ok),
             CtlRequest::DnsRuleList => Ok(CtlResponse::DnsRules(self.dns_rules.borrow().rules.clone())),
+            CtlRequest::DnsRulesChangeIfUnchanged { expected, change } => self.dns_change_if_unchanged(expected, change).map(|()| CtlResponse::Ok),
             CtlRequest::DnsExplain { domain } => Ok(CtlResponse::DnsExplained(dns_policy::evaluate_dns(&domain, &self.dns_rules.borrow().rules))),
             CtlRequest::FlowRecent { limit } => Ok(CtlResponse::Flows(self.flows.borrow().recent(limit as usize))),
             CtlRequest::FlowDecisions { limit } => Ok(CtlResponse::FlowDecisions(self.flow_records(limit))),
@@ -1877,6 +1878,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 | CtlRequest::RouteAppendIfUnchanged { .. }
                 | CtlRequest::RouteRemoveIfUnchanged { .. }
                 | CtlRequest::RouteDefaultSet { .. }
+                | CtlRequest::DnsRulesChangeIfUnchanged { .. }
                 | CtlRequest::HostGroupSet { .. }
                 | CtlRequest::ExitSet { .. }
                 | CtlRequest::ExitTag { .. }
@@ -3379,6 +3381,21 @@ impl<T: Transport, S: System> Node<T, S> {
 
     fn route_rollback(&self) -> Result<(), WireError> {
         self.rollback_local_routes()
+    }
+
+    fn dns_change_if_unchanged(&self, expected: Vec<DnsRule>, change: nexus_wire::DnsRuleChange) -> Result<(), WireError> {
+        if self.dns_rules.borrow().rules != expected {
+            return Err(err(ErrorCode::InvalidState, "DNS 规则已改变，请重新预览"));
+        }
+        match change {
+            nexus_wire::DnsRuleChange::Add(rule) => {
+                if expected.iter().any(|old| old.id == rule.id) {
+                    return Err(err(ErrorCode::InvalidInput, "已存在同名 DNS 规则，不能覆盖"));
+                }
+                self.dns_rule_add(rule)
+            }
+            nexus_wire::DnsRuleChange::Remove { id } => self.dns_rule_rm(&id),
+        }
     }
 
     fn dns_rule_add(&self, rule: DnsRule) -> Result<(), WireError> {

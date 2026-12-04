@@ -1,7 +1,7 @@
 import { useState } from "react";
 import type { FormEvent } from "react";
 import { errorText, query } from "./api";
-import type { DnsAction, DnsDecision, LocalDnsAnswer } from "./api";
+import type { DnsAction, DnsDecision, DnsEdit, DnsEditPreview, LocalDnsAnswer } from "./api";
 import { Response, useRequest } from "./shared/request";
 import type { Load } from "./shared/request";
 
@@ -74,7 +74,43 @@ function DnsRuntimeProbe() {
 }
 
 export function DnsPanel({ refresh }: { refresh: number }) {
-  const rules = useRequest(() => query("dns_rules", {}), [refresh]);
+  const [version, setVersion] = useState(0);
+  const rules = useRequest(() => query("dns_rules", {}), [refresh, version]);
+  const [edit, setEdit] = useState<{ change: DnsEdit; preview: DnsEditPreview }>();
+  const [editBusy, setEditBusy] = useState(false);
+  const [editMessage, setEditMessage] = useState("");
+  const [editError, setEditError] = useState("");
+
+  async function previewEdit(change: DnsEdit) {
+    if (editBusy || edit || rules.refreshing || rules.error) return;
+    setEditMessage("");
+    setEditError("");
+    setEditBusy(true);
+    try {
+      setEdit({ change, preview: await query("dns_change_preview", { change }) });
+    } catch (e) {
+      setEditError(errorText(e));
+    } finally {
+      setEditBusy(false);
+    }
+  }
+
+  async function applyEdit() {
+    if (!edit || editBusy) return;
+    setEditBusy(true);
+    setEditError("");
+    try {
+      const response = await query("dns_change_apply", { change: edit.change, preview: edit.preview.preview });
+      if (!response.applied) throw new Error("未确认 DNS 规则改动");
+      setEditMessage(edit.change.kind === "remove" ? "DNS 规则已删除。" : "DNS 规则已保存。");
+    } catch (e) {
+      setEditError(errorText(e));
+    } finally {
+      setEdit(undefined);
+      setVersion((n) => n + 1);
+      setEditBusy(false);
+    }
+  }
   const [domain, setDomain] = useState("");
   const [result, setResult] = useState<Load<{ domain: string; decision: DnsDecision }>>({});
   const [busy, setBusy] = useState(false);
@@ -103,11 +139,35 @@ export function DnsPanel({ refresh }: { refresh: number }) {
         <Response state={rules}>
           {({ rules: rows }) => !rows.length ? <p className="muted">没有自定义 DNS 规则。</p> : (
             <div style={{ overflow: "auto" }}><table className="rule-table">
-              <thead><tr><th scope="col">规则</th><th scope="col">匹配</th><th scope="col">动作</th></tr></thead>
-              <tbody>{rows.map((rule) => <tr key={rule.id}><td>{rule.id}</td><td>{rule.matcher}</td><td>{actionText(rule.action)}</td></tr>)}</tbody>
+              <thead><tr><th scope="col">规则</th><th scope="col">匹配</th><th scope="col">动作</th><th scope="col">管理</th></tr></thead>
+              <tbody>{rows.map((rule) => <tr key={rule.id}><td>{rule.id}</td><td>{rule.matcher}</td><td>{actionText(rule.action)}</td><td>
+                <button type="button" disabled={editBusy || !!edit || rules.refreshing || !!rules.error}
+                  onClick={() => void previewEdit({ kind: "remove", id: rule.id })}>删除 {rule.id}</button>
+              </td></tr>)}</tbody>
             </table></div>
           )}
         </Response>
+        <form className="actions rule-form" onSubmit={(event) => {
+          event.preventDefault();
+          const data = new FormData(event.currentTarget);
+          const action = data.get("action");
+          if (action !== "allow" && action !== "nxdomain" && action !== "nodata") return;
+          void previewEdit({ kind: "add", id: String(data.get("id") ?? ""), domain: String(data.get("domain") ?? ""), action });
+        }}>
+          <label className="field">新规则编号<input name="id" required maxLength={64} /></label>
+          <label className="field">精确域名<input name="domain" required maxLength={254} placeholder="tracker.example.org" /></label>
+          <label className="field">DNS 动作<select name="action"><option value="nxdomain">拒绝 NXDOMAIN</option>
+            <option value="nodata">返回空应答</option><option value="allow">白名单放行</option></select></label>
+          <button type="submit" disabled={editBusy || !!edit || rules.refreshing || !!rules.error}>预览 DNS 新规则</button>
+        </form>
+        {edit && <div className="notice" role="group" aria-label="确认 DNS 规则改动">
+          <p>{edit.change.kind === "remove" ? "删除" : "新增"} {edit.preview.id}：{edit.preview.matcher} · {actionText(edit.preview.action)}</p>
+          <p className="muted">仅更改本机规则；已缓存的 DNS 结果可能暂时不会变化。</p>
+          <button type="button" disabled={editBusy} onClick={() => void applyEdit()}>确认 DNS 改动</button>{" "}
+          <button type="button" disabled={editBusy} onClick={() => setEdit(undefined)}>取消改动</button>
+        </div>}
+        {editMessage && <p role="status">{editMessage}</p>}
+        {editError && <p className="notice" role="alert">{editError}</p>}
       </section>
       <section className="panel" aria-label="DNS 规则解释">
         <h2>DNS 规则解释</h2>

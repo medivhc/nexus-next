@@ -34,6 +34,13 @@ pub fn default_data_dir() -> PathBuf {
     home.join(".local/share/nexus")
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DnsEdit {
+    Add { id: String, domain: String, action: String },
+    Remove { id: String },
+}
+
 /// UI code can send these requests, never an arbitrary control protocol message.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
@@ -46,6 +53,8 @@ pub enum Request {
     RoutePreview { target: String },
     DnsRules {},
     LocalDnsProbe { domain: String },
+    DnsChangePreview { change: DnsEdit },
+    DnsChangeApply { change: DnsEdit, preview: String },
     DnsExplain { domain: String },
     RouteAudit {},
     Routes {},
@@ -309,6 +318,17 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
             CtlRequest::RouteExplain { target }
         }
         Request::DnsRules {} => CtlRequest::DnsRuleList,
+        Request::DnsChangePreview { change } => return dns_change_preview(ctl, change).await.map(|(_, _, preview)| preview),
+        Request::DnsChangeApply { change, preview } => {
+            let (expected, change, current) = dns_change_preview(ctl, change).await?;
+            if current["preview"] != preview {
+                return Err(Error::new("preview_stale", "DNS 规则已改变，请重新预览"));
+            }
+            return match call_local(ctl, CtlRequest::DnsRulesChangeIfUnchanged { expected, change }).await? {
+                CtlResponse::Ok => Ok(json!({"applied": true})),
+                _ => Err(Error::new("invalid_state", "未能确认 DNS 规则保存，请刷新")),
+            };
+        }
         Request::LocalDnsProbe { domain } => {
             let name = dns_domain(&domain)?;
             // Desktop probe: do not assume the Android full-capture policy.
@@ -1208,6 +1228,59 @@ fn optional_text(value: Option<String>, max_len: usize, msg: &'static str) -> Re
         Some(v) if !v.trim().is_empty() => Ok(Some(validated_text(v, max_len, msg)?)),
         _ => Ok(None),
     }
+}
+
+async fn dns_change_preview<C: Ctl>(
+    ctl: &C, edit: DnsEdit,
+) -> Result<(Vec<nexus_net_core::dns_policy::DnsRule>, nexus_wire::DnsRuleChange, Value), Error> {
+    use nexus_net_core::dns_policy::{DnsAction, DnsRule};
+    use nexus_wire::DnsRuleChange;
+    let CtlResponse::DnsRules(expected) = call_local(ctl, CtlRequest::DnsRuleList).await? else {
+        return Err(Error::new("invalid_state", "无法读取当前 DNS 规则"));
+    };
+    let (id, change) = match edit {
+        DnsEdit::Add { id, domain, action } => {
+            let id = identifier(id)?;
+            if id.len() > 64 || expected.iter().any(|rule| rule.id == id) {
+                return Err(Error::new("invalid_input", "DNS 规则编号无效或已存在，不会覆盖"));
+            }
+            let domain = dns_domain(&domain)?.to_ascii_lowercase();
+            if domain == "internal" || domain.ends_with(".internal") {
+                return Err(Error::new("invalid_input", ".internal 由 Nexus 保留，不能用自定义 DNS 规则改写"));
+            }
+            let matcher = Matcher::parse_domain_exact(&domain)
+                .map_err(|message| Error::new("invalid_input", message))?;
+            let action = match action.as_str() {
+                "allow" => DnsAction::Allow,
+                "nxdomain" => DnsAction::BlockNxdomain,
+                "nodata" => DnsAction::BlockNodata,
+                _ => return Err(Error::new("invalid_input", "暂只支持精确域名放行或阻断")),
+            };
+            (id.clone(), DnsRuleChange::Add(DnsRule { id, matcher, action }))
+        }
+        DnsEdit::Remove { id } => {
+            // Older CLI rules were not confined to identifier(). Permit removing
+            // existing values without treating them as shell or path input.
+            if id.is_empty() || id.len() > 128 || id.chars().any(char::is_control) {
+                return Err(Error::new("invalid_input", "DNS 规则编号无效"));
+            }
+            (id.clone(), DnsRuleChange::Remove { id })
+        }
+    };
+    let row = match &change {
+        DnsRuleChange::Add(rule) => rule,
+        DnsRuleChange::Remove { .. } => expected.iter().find(|rule| rule.id == id)
+            .ok_or_else(|| Error::new("preview_stale", "DNS 规则已不存在，请刷新"))?,
+    };
+    let mut hasher = DefaultHasher::new();
+    serde_json::to_vec(&(&expected, &change))
+        .map_err(|_| Error::new("internal", "无法生成 DNS 规则预览"))?
+        .hash(&mut hasher);
+    let preview = json!({
+        "preview": format!("{:016x}", hasher.finish()),
+        "id": row.id, "matcher": row.matcher.to_string(), "action": row.action,
+    });
+    Ok((expected, change, preview))
 }
 
 fn dns_domain(domain: &str) -> Result<String, Error> {

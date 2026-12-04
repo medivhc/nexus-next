@@ -408,6 +408,14 @@ export interface LocalDnsAnswer {
   fake_ip: boolean;
 }
 
+export type DnsEdit =
+  | { kind: "add"; id: string; domain: string; action: "allow" | "nxdomain" | "nodata" }
+  | { kind: "remove"; id: string };
+
+export interface DnsEditPreview {
+  preview: string; id: string; matcher: string; action: DnsAction;
+}
+
 type Commands = {
   devices: { args: {}; result: { devices: Device[]; readAt: number | null } };
   paths: { args: { device: string }; result: { paths: Path[]; readAt: number | null } };
@@ -417,6 +425,8 @@ type Commands = {
     result: { health: ServiceHealth };
   };
   flows: { args: {}; result: { source: "observed"; flows: Flow[] } };
+  dns_change_preview: { args: { change: DnsEdit }; result: DnsEditPreview };
+  dns_change_apply: { args: { change: DnsEdit; preview: string }; result: { applied: true } };
   local_dns_probe: {
     args: { domain: string };
     result: { probe: { name: string; tun_enabled: boolean; dns_rule: string; route: string; a: LocalDnsAnswer; aaaa: LocalDnsAnswer } };
