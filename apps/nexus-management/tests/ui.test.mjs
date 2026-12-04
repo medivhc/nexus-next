@@ -205,9 +205,10 @@ test("manages enrollment invite, request, five-state queue, approve/reject/revok
     const page = await browser.newPage({ viewport: { width: 1024, height: 900 } });
     const fixture = {
       devices: { readAt: 1733000000000, devices: [
-        { id: "signer-id", name: "signer-fixture", role: "admin", online: false, isSelf: false },
-        { id: "member-id", name: "member-fixture", role: "member", online: true, isSelf: true },
+                { id: "signer-id", name: "signer-fixture", role: "admin", online: true, isSelf: true },
+        { id: "member-id", name: "member-fixture", role: "member", online: true, isSelf: false },
       ] },
+      enrollment_grants: { grants: [] },
       enrollment_list: {
         discovery_url: "http://127.0.0.1:8080",
         sync_error: null,
@@ -298,7 +299,13 @@ test("manages enrollment invite, request, five-state queue, approve/reject/revok
           const { request, id } = envelope;
           window.testRequests.push(envelope);
           const reply = { id, ok: true, data: null };
-          if (request.operation === "enrollment_approver_inbox") {
+          if (request.operation === "enrollment_grant_set") {
+            if (!request.confirmed || request.device_id !== "member-id") throw new Error("unexpected grant");
+            data.enrollment_grants.grants = request.days == null ? [] : [
+              { device_id: "member-id", device: "member-fixture", expires_at: Date.now() + request.days * 86400000 }
+            ];
+            reply.data = data.enrollment_grants;
+          } else if (request.operation === "enrollment_approver_inbox") {
             reply.data = { grant_expires_at: Date.now() + 3600_000, pending: [{
               request_id: "55555555555555555555555555555555",
               device: "delegated-fixture", platform: "linux", fingerprint: "fingerprint-only",
@@ -426,6 +433,17 @@ test("manages enrollment invite, request, five-state queue, approve/reject/revok
 
     // Queue shows device name, platform, fingerprint, provider, SAS
     const queue = page.getByRole("region", { name: "入网审批队列" });
+    const grants = page.getByRole("region", { name: "管理入网审批员" });
+    await grants.getByLabel("授权设备").selectOption({ label: "member-fixture" });
+    await grants.getByLabel("授权期限").selectOption("1");
+    await grants.getByRole("button", { name: "准备授权" }).click();
+    await grants.getByText(/member-fixture 普通成员入网审批权，有效 1 天/).waitFor();
+    assert.equal(await page.evaluate(() => window.testRequests.some((entry) => entry.request?.operation === "enrollment_grant_set")), false);
+    await grants.getByRole("button", { name: "确认授予审批权" }).click();
+    await grants.getByText("已授予普通成员入网审批权。").waitFor();
+    await grants.getByRole("button", { name: "撤销审批权", exact: true }).click();
+    await grants.getByRole("button", { name: "确认撤销审批权" }).click();
+    await grants.getByText("已撤销入网审批权。").waitFor();
     const delegated = page.getByRole("region", { name: "受委托审批普通设备" });
     const signer = delegated.getByLabel("签发设备");
     await signer.getByRole("option", { name: "signer-fixture" }).waitFor({ state: "attached" });

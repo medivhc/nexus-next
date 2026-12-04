@@ -453,6 +453,14 @@ type Commands = {
     result: EnrollmentRequestResult;
   };
   enrollment_status: { args: { request_id?: string | null }; result: EnrollmentRequestResult };
+  enrollment_grants: {
+    args: {};
+    result: { grants: { device_id: string; device: string; expires_at: number }[] };
+  };
+  enrollment_grant_set: {
+    args: { device_id: string; days: number | null; confirmed: boolean };
+    result: { grants: { device_id: string; device: string; expires_at: number }[] };
+  };
   enrollment_approver_inbox: {
     args: { signer: string };
     result: { grant_expires_at: number; pending: { request_id: string; device: string; platform: string; fingerprint: string; expires_at: number }[] };

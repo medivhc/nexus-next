@@ -10,6 +10,7 @@ import type {
   EnrollmentRequestResult,
   EnrollmentStatus,
 } from "./api";
+import { EnrollmentGrants } from "./EnrollmentGrants";
 import { DelegatedEnrollment } from "./DelegatedEnrollment";
 import { observationTime } from "./shared/ServiceDiagnostics";
 
@@ -707,6 +708,7 @@ export function EnrollmentPanel({ refresh }: { refresh: number }) {
         </form>
       </section>
 
+      <EnrollmentGrants refresh={refresh} />
       <DelegatedEnrollment refresh={refresh} />
       <section className="panel" aria-label="入网与发现审计日志">
         <h2>审计日志</h2>

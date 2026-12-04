@@ -9,7 +9,8 @@ const readInbox = (signer: string) => query("enrollment_approver_inbox", { signe
 
 export function DelegatedEnrollment({ refresh }: { refresh: number }) {
   const devices = useRequest(() => query("devices", {}), [refresh]);
-  const administrators = (devices.value?.devices ?? []).filter((device) => device.role === "admin");
+  const administrators = (devices.refreshing || devices.error ? [] : devices.value?.devices ?? [])
+    .filter((device) => device.role === "admin");
   const [signerId, setSignerId] = useState("");
   const signer = administrators.find((device) => device.id === signerId)?.name;
   const [inboxSigner, setInboxSigner] = useState<string>();

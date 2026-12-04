@@ -50,8 +50,10 @@ impl<T: Transport, S: System> Node<T, S> {
                 if !(1..=MAX_TTL_SECS).contains(&ttl_secs) {
                     return Err(err(ErrorCode::InvalidInput, "入网审批授权期限须在 1 秒到 30 天之间"));
                 }
-                let device = roster.device_by_name(&device)
-                    .ok_or_else(|| err(ErrorCode::NotFound, "目标设备未在当前名册中"))?;
+                let device = match device.strip_prefix("node:") {
+                    Some(id) => id.parse::<NodeId>().ok().and_then(|id| roster.device(id)),
+                    None => roster.device_by_name(&device),
+                }.ok_or_else(|| err(ErrorCode::NotFound, "目标设备未在当前名册中"))?;
                 let mut id = [0; 16];
                 self.system.random(&mut id);
                 let grant = EnrollmentApproverGrant {
@@ -63,8 +65,10 @@ impl<T: Transport, S: System> Node<T, S> {
                 Some((device.node_id, false))
             }
             EnrollmentApproverCommand::Revoke { device } => {
-                let device = roster.device_by_name(&device)
-                    .ok_or_else(|| err(ErrorCode::NotFound, "目标设备未在当前名册中"))?;
+                let device = match device.strip_prefix("node:") {
+                    Some(id) => id.parse::<NodeId>().ok().and_then(|id| roster.device(id)),
+                    None => roster.device_by_name(&device),
+                }.ok_or_else(|| err(ErrorCode::NotFound, "目标设备未在当前名册中"))?;
                 registry.grants.remove(&device.node_id).map(|_| (device.node_id, true))
             }
             EnrollmentApproverCommand::List => None,
