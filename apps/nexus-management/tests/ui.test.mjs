@@ -46,6 +46,7 @@ test("browses a device, reads only its observed flow, and probes on explicit req
           { id: "laptop-id", name: "laptop", online: false, isSelf: false, kind: null, rttMs: null, observedAt: null },
         ],
       },
+      local_service_registrations: { services: [] },
       local_shares: { shares: [
         { id: "0123abcd", kind: "service", target: "public-web", state: "active", expires_at: 1733086400000, remaining_uses: 2 },
         { id: "0123abce", kind: "drive", target: "work:/used", state: "exhausted", expires_at: 1733086400000, remaining_uses: 0 },
@@ -101,7 +102,12 @@ test("browses a device, reads only its observed flow, and probes on explicit req
             if (request.name !== "fixture-web" || request.port !== 8081 || request.protocol !== "http" || !request.confirmed || request.device) {
               throw new Error("unexpected publish request");
             }
+            data.local_service_registrations.services = [{ name: "fixture-web", port: 8081, protocol: "http", revision: "a".repeat(64) }];
             reply.data = { path: "phone/fixture-web" };
+          } else if (request.operation === "local_service_remove") {
+            if (request.name !== "fixture-web" || request.revision !== "a".repeat(64) || !request.confirmed) throw new Error("unexpected removal");
+            data.local_service_registrations.services = [];
+            reply.data = { name: request.name, removed: true };
           } else if (request.operation === "local_share_revoke") {
             const share = data.local_shares.shares.find((row) => row.id === request.id);
             if (!request.confirmed || !share) throw new Error("unexpected revoke");
@@ -203,6 +209,13 @@ test("browses a device, reads only its observed flow, and probes on explicit req
     await publisher.getByRole("button", { name: "确认发布", exact: true }).click();
     await publisher.getByRole("status").filter({ hasText: "未验证应用是否正在监听" }).waitFor();
     assert.equal(await page.evaluate(() => window.testRequests.filter(({ request }) => request?.operation === "local_service_publish").length), 1);
+    await publisher.getByRole("button", { name: "取消发布 fixture-web", exact: true }).click();
+    await publisher.getByRole("button", { name: "保留服务", exact: true }).click();
+    assert.equal(await page.evaluate(() => window.testRequests.filter(({ request }) => request?.operation === "local_service_remove").length), 0);
+    await publisher.getByRole("button", { name: "取消发布 fixture-web", exact: true }).click();
+    await publisher.getByRole("button", { name: "确认取消发布", exact: true }).click();
+    await publisher.getByRole("status").filter({ hasText: "已取消发布 fixture-web" }).waitFor();
+    await publisher.getByText("本机暂无可取消发布的回环 HTTP/TCP 服务。").waitFor();
     const sharing = page.getByRole("region", { name: "本机临时分享" });
     for (const status of ["有效", "已过期", "已用尽", "已撤销"]) await sharing.getByText(new RegExp(status)).first().waitFor();
     assert.equal(await sharing.getByRole("button", { name: "撤销分享", exact: true }).count(), 1);

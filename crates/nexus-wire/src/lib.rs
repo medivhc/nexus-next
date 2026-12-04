@@ -1165,6 +1165,17 @@ pub enum CtlRequest {
     RouteAppList,
     /// 按某个应用说明 `target`（主机:端口）会走哪里、命中第几层（R150）。回应 `Explained`。
     RouteExplainApp { target: String, app: management::AppSelector },
+    /// Local owner: loopback services eligible for guarded removal.
+    LocalServiceRegistrations,
+    LocalServiceRemove { name: String, revision: NodeId },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalServiceRegistration {
+    pub name: String,
+    pub protocol: String,
+    pub port: u16,
+    pub revision: NodeId,
 }
 
 /// 自适应选路里的一个目标（R108）。
@@ -1331,6 +1342,7 @@ pub enum CtlResponse {
     RouteAppAdded { index: u32, warnings: Vec<String> },
     /// 全部交叉规则（R150），按编号顺序。
     RouteApps(Vec<AppRouteInfo>),
+    LocalServiceRegistrations(Vec<LocalServiceRegistration>),
 }
 
 /// 一条应用 × 域名/地址段交叉规则及其应用此刻是否被本机接管（R150）。

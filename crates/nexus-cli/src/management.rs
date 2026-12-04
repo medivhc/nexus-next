@@ -44,6 +44,8 @@ pub enum Request {
     LocalShares {},
     LocalServicePublish { name: String, port: u16, protocol: String, confirmed: bool },
     LocalShareRevoke { id: String, confirmed: bool },
+    LocalServiceRegistrations {},
+    LocalServiceRemove { name: String, revision: String, confirmed: bool },
     ServiceHealth { device: String, service: String, probe: bool },
     Flows {},
     RoutePreview { target: String },
@@ -312,6 +314,18 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
                 CtlResponse::Published { path } if path.rsplit_once('/').is_some_and(|(_, service)| service == name.as_str()) =>
                     Ok(json!({"path": path})),
                 _ => Err(Error::new("invalid_state", "未能确认登记结果，请刷新本机服务列表")),
+            };
+        }
+        Request::LocalServiceRegistrations {} => CtlRequest::LocalServiceRegistrations,
+        Request::LocalServiceRemove { name, revision, confirmed } => {
+            if !confirmed {
+                return Err(Error::new("invalid_input", "请确认取消发布"));
+            }
+            let name = identifier(name)?;
+            let revision = revision.parse().map_err(|_| Error::new("invalid_input", "服务状态标识无效，请刷新"))?;
+            return match call_local(ctl, CtlRequest::LocalServiceRemove { name: name.clone(), revision }).await? {
+                CtlResponse::Ok => Ok(json!({"name": name, "removed": true})),
+                _ => Err(Error::new("invalid_state", "无法确认取消发布，请刷新本机服务")),
             };
         }
         Request::LocalShareRevoke { id, confirmed } => {
@@ -1105,6 +1119,12 @@ async fn read<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<Value, Error> {
             }).collect();
             Ok(json!({ "paths": paths, "readAt": read_at }))
         }
+        CtlResponse::LocalServiceRegistrations(rows) => Ok(json!({
+            "services": rows.into_iter().map(|row| json!({
+                "name": row.name, "port": row.port, "protocol": row.protocol,
+                "revision": row.revision.to_string(),
+            })).collect::<Vec<_>>(),
+        })),
         CtlResponse::Services { node, services } => {
             let services: Vec<_> = services
                 .into_iter()

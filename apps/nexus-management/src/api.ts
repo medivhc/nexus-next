@@ -414,6 +414,8 @@ type Commands = {
     result: { path: string };
   };
   local_share_revoke: { args: { id: string; confirmed: boolean }; result: { id: string; revoked: true } };
+  local_service_registrations: { args: {}; result: { services: { name: string; port: number; protocol: string; revision: string }[] } };
+  local_service_remove: { args: { name: string; revision: string; confirmed: true }; result: { name: string; removed: true } };
   paths: { args: { device: string }; result: { paths: Path[]; readAt: number | null } };
   services: { args: { device: string }; result: { services: Service[]; readAt: number | null } };
   service_health: {

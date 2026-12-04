@@ -282,5 +282,27 @@ scenario! {
         assert!(query(&owner, publish(port, "tcp", true)).await.is_err());
         assert_eq!(query(&owner, list()).await.unwrap()["services"], json!([{"name":"local-web", "protocol":"http"}]));
         assert_eq!(query(&owner, Request::LocalShares {}).await.unwrap(), json!({"shares":[]}));
+
+        let registrations = || Request::LocalServiceRegistrations {};
+        let listing = query(&owner, registrations()).await.unwrap();
+        let revision = listing["services"][0]["revision"].as_str().unwrap();
+        let cancel = |revision: &str, confirmed| Request::LocalServiceRemove {
+            name: "local-web".into(), revision: revision.into(), confirmed,
+        };
+        assert!(query(&owner, cancel(revision, false)).await.is_err());
+        let peer = UnixCtl::new(&w.data_dir("laptop"), None);
+        assert!(query(&peer, cancel(revision, true)).await.is_err());
+
+        assert!(matches!(
+            call(&owner, CtlRequest::Unpublish { name: "local-web".into() }).await.unwrap(),
+            CtlResponse::Ok
+        ));
+        query(&owner, publish(port, "http", true)).await.unwrap();
+        assert!(query(&owner, cancel(revision, true)).await.is_err());
+        let current = query(&owner, registrations()).await.unwrap();
+        let current = current["services"][0]["revision"].as_str().unwrap();
+        assert_ne!(current, revision);
+        assert_eq!(query(&owner, cancel(current, true)).await.unwrap(), json!({"name":"local-web", "removed":true}));
+        assert_eq!(query(&owner, list()).await.unwrap()["services"], json!([]));
     },
 }

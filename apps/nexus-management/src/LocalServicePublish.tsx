@@ -1,6 +1,10 @@
 import { useState } from "react";
 import type { FormEvent } from "react";
 import { errorText, query } from "./api";
+import { Response, useRequest } from "./shared/request";
+
+type Registration = Awaited<ReturnType<typeof registrations>>["services"][number];
+const registrations = () => query("local_service_registrations", {});
 
 type Draft = { name: string; port: number; protocol: "tcp" | "http" };
 
@@ -9,10 +13,34 @@ export function LocalServicePublish({ onPublished }: { onPublished: () => void }
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
+  const [revision, setRevision] = useState(0);
+  const [removal, setRemoval] = useState<Registration>();
+  const observed = useRequest(registrations, [revision]);
+  const canRemove = !observed.refreshing && !observed.error
+    && observed.value?.services.some((row) => row.revision === removal?.revision);
+
+  async function removeRegistration() {
+    if (!removal || busy || !canRemove) return;
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const result = await query("local_service_remove", { name: removal.name, revision: removal.revision, confirmed: true });
+      if (!result.removed || result.name !== removal.name) throw new Error("未能确认取消发布结果");
+      setNotice(`已取消发布 ${result.name}。应用本身仍可运行。`);
+      onPublished();
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setRemoval(undefined);
+      setRevision((n) => n + 1);
+      setBusy(false);
+    }
+  }
 
   function prepare(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (busy || draft) return;
+    if (busy || draft || removal) return;
     const data = new FormData(event.currentTarget);
     const name = String(data.get("name") ?? "");
     const port = Number(data.get("port"));
@@ -35,6 +63,7 @@ export function LocalServicePublish({ onPublished }: { onPublished: () => void }
       const result = await query("local_service_publish", { ...draft, confirmed: true });
       setNotice(`已登记 ${result.path}，未验证应用是否正在监听。`);
       setDraft(undefined);
+      setRevision((n) => n + 1);
       onPublished();
     } catch (e) {
       setError(errorText(e));
@@ -48,17 +77,31 @@ export function LocalServicePublish({ onPublished }: { onPublished: () => void }
     <h2>发布本机服务</h2>
     <p className="muted">只登记 127.0.0.1 上的应用。获现有网络规则授权的设备可访问；不会创建公网分享。仅发布你确认要提供给这些设备的端口。</p>
     <form className="actions rule-form" onSubmit={prepare}>
-      <label className="field">服务名<input name="name" required maxLength={63} disabled={!!draft || busy} /></label>
-      <label className="field">本机端口<input name="port" type="number" min={1} max={65535} required disabled={!!draft || busy} /></label>
-      <label className="field">协议<select name="protocol" disabled={!!draft || busy}>
+      <label className="field">服务名<input name="name" required maxLength={63} disabled={!!draft || !!removal || busy} /></label>
+      <label className="field">本机端口<input name="port" type="number" min={1} max={65535} required disabled={!!draft || !!removal || busy} /></label>
+      <label className="field">协议<select name="protocol" disabled={!!draft || !!removal || busy}>
         <option value="http">HTTP</option><option value="tcp">TCP</option>
       </select></label>
-      <button type="submit" disabled={!!draft || busy}>预览发布</button>
+      <button type="submit" disabled={!!draft || !!removal || busy}>预览发布</button>
     </form>
     {draft && <div className="notice" role="group" aria-label="确认发布本机服务">
       <p>{draft.name} → 127.0.0.1:{draft.port}（{draft.protocol.toUpperCase()}）</p>
       <button type="button" disabled={busy} onClick={() => void publish()}>确认发布</button>{" "}
       <button type="button" disabled={busy} onClick={() => setDraft(undefined)}>取消发布</button>
+    </div>}
+    <h3>已登记的本机回环服务</h3>
+    <button type="button" disabled={busy || !!draft || !!removal} onClick={() => setRevision((n) => n + 1)}>刷新本机登记</button>
+    <Response state={observed}>{({ services }) => services.length ? <ul className="rule-list">
+      {services.map((row) => <li key={row.revision}>
+        <strong>{row.name}</strong> · 127.0.0.1:{row.port} · {row.protocol.toUpperCase()}{" "}
+        <button type="button" disabled={busy || !!draft || !!removal || observed.refreshing || !!observed.error}
+          onClick={() => { setError(""); setNotice(""); setRemoval(row); }}>取消发布 {row.name}</button>
+      </li>)}
+    </ul> : <p className="muted">本机暂无可取消发布的回环 HTTP/TCP 服务。</p>}</Response>
+    {removal && <div className="notice" role="group" aria-label="确认取消发布">
+      <p>移除 {removal.name} → 127.0.0.1:{removal.port} 的登记。不会停止应用；已建立的连接不会因此被主动断开。</p>
+      <button type="button" disabled={busy || !canRemove} onClick={() => void removeRegistration()}>确认取消发布</button>{" "}
+      <button type="button" disabled={busy} onClick={() => setRemoval(undefined)}>保留服务</button>
     </div>}
     {error && <p className="notice" role="alert">{error}</p>}
     {notice && <p role="status">{notice}</p>}
