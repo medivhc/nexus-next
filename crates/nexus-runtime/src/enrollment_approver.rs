@@ -2,13 +2,15 @@
 use super::{err, internal, load, save, Node};
 use nexus_core_proto::authz::Principal;
 use nexus_core_proto::crypto::{canonical, Purpose};
-use nexus_core_proto::enrollment::{EnrollmentStatus, GrantId};
+use nexus_core_proto::enrollment::{EnrollmentStatus, GrantId, RequestId};
 use nexus_core_proto::roster::DeviceRole;
-use nexus_core_proto::enrollment_approver::{EnrollmentApproverGrant, SignedEnrollmentApproverGrant};
+use nexus_core_proto::enrollment_approver::{
+    EnrollmentApproverAction, EnrollmentApproverGrant, EnrollmentApproverVote, SignedEnrollmentApproverGrant,
+};
 use nexus_core_proto::{NodeId, Timestamp};
 use nexus_fabric::{Proto, Transport};
 use nexus_sys::System;
-use nexus_wire::{CtlResponse, EnrollmentApproverCommand, EnrollmentApproverInbox, EnrollmentApproverInfo, EnrollmentApproverPending, ErrorCode, Request, Response, WireError};
+use nexus_wire::{CtlResponse, EnrollmentApproverCommand, EnrollmentApproverInbox, EnrollmentApproverInfo, EnrollmentApproverInput, EnrollmentApproverPending, EnrollmentApproverResult, ErrorCode, Request, Response, WireError};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -119,7 +121,7 @@ impl<T: Transport, S: System> Node<T, S> {
             r.network_id == after_sync.grant.network && r.status == EnrollmentStatus::Pending
                 && r.expires_at.0 > now.0 && r.device_id != peer
         }).map(|r| EnrollmentApproverPending {
-            request_id: r.request_id, device: r.device_name, platform: r.platform,
+            request_id: r.request_id, applicant: r.device_id, device: r.device_name, platform: r.platform,
             fingerprint: r.fingerprint, expires_at: r.expires_at,
         }).collect();
         // Deliberately do not send SAS, invite/relay hints, or signed requests in a notification.
@@ -128,20 +130,78 @@ impl<T: Transport, S: System> Node<T, S> {
         })
     }
 
-    pub(crate) async fn read_mobile_enrollment_inbox(&self, signer: &str) -> Result<CtlResponse, WireError> {
+    fn mobile_enrollment_destination(&self, signer: &str) -> Result<(NodeId, nexus_core_proto::crypto::PublicKey), WireError> {
         let roster = self.roster().ok_or_else(|| err(ErrorCode::InvalidState, "本机没有名册"))?;
         let admin = roster.device_by_name(signer).filter(|d| d.role == DeviceRole::Admin)
             .ok_or_else(|| err(ErrorCode::NotFound, "没有找到该网络的签发管理设备"))?;
+        Ok((admin.node_id, roster.root))
+    }
+
+    async fn mobile_enrollment_rpc(&self, signer: NodeId, request: Request) -> Result<Response, WireError> {
         let (response, _) = tokio::time::timeout(
             std::time::Duration::from_secs(15),
-            self.request_once(admin.node_id, Proto::Rpc, Principal::Device, Request::EnrollmentApproverInbox),
-        ).await.map_err(|_| err(ErrorCode::Unreachable, "入网收件箱请求超时"))?
-            .map_err(|e| err(ErrorCode::Unreachable, format!("无法读取入网收件箱：{e}")))?;
+            self.request_once(signer, Proto::Rpc, Principal::Device, request),
+        ).await.map_err(|_| err(ErrorCode::Unreachable, "签发节点响应超时，请刷新收件箱后确认状态"))?
+            .map_err(|e| err(ErrorCode::Unreachable, format!("无法联系入网签发设备：{e}")))?;
         match response {
-            Response::EnrollmentApproverInbox(inbox) => Ok(CtlResponse::EnrollmentApproverInbox(inbox)),
             Response::Error(error) => Err(error),
+            other => Ok(other),
+        }
+    }
+
+    pub(crate) async fn read_mobile_enrollment_inbox(&self, signer: &str) -> Result<CtlResponse, WireError> {
+        let (signer, _) = self.mobile_enrollment_destination(signer)?;
+        match self.mobile_enrollment_rpc(signer, Request::EnrollmentApproverInbox).await? {
+            Response::EnrollmentApproverInbox(inbox) => Ok(CtlResponse::EnrollmentApproverInbox(inbox)),
             _ => Err(err(ErrorCode::InvalidState, "对方版本不支持手机入网审批收件箱")),
         }
     }
 
+    pub(crate) async fn submit_mobile_enrollment_decision(
+        &self,
+        signer_name: &str,
+        request_id: &str,
+        input: EnrollmentApproverInput,
+    ) -> Result<CtlResponse, WireError> {
+        let request_id = RequestId::from_hex(request_id)
+            .ok_or_else(|| err(ErrorCode::InvalidInput, "请求编号应为 32 位十六进制字符"))?;
+        let (signer, network) = self.mobile_enrollment_destination(signer_name)?;
+        let Response::EnrollmentApproverInbox(inbox) =
+            self.mobile_enrollment_rpc(signer, Request::EnrollmentApproverInbox).await?
+        else {
+            return Err(err(ErrorCode::InvalidState, "签发设备不支持手机入网审批"));
+        };
+        if self.mobile_enrollment_destination(signer_name)? != (signer, network) {
+            return Err(err(ErrorCode::Denied, "当前网络或签发设备已改变，请重新打开收件箱"));
+        }
+        let request = inbox.pending.iter().find(|entry| entry.request_id == request_id && entry.applicant != self.me())
+            .ok_or_else(|| err(ErrorCode::NotFound, "申请已处理、不可用或不在当前收件箱"))?;
+        let now = self.system.now();
+        let expires_at = Timestamp(now.0.saturating_add(60_000).min(request.expires_at.0).min(inbox.grant_expires_at.0));
+        if now >= expires_at {
+            return Err(err(ErrorCode::Denied, "申请或手机审批授权已过期"));
+        }
+        let mut vote = EnrollmentApproverVote {
+            network, grant: inbox.grant_id, request: request_id, applicant: request.applicant,
+            action: EnrollmentApproverAction::Reject, expires_at, confirmation: None,
+        };
+        if let EnrollmentApproverInput::Approve(sas) = input {
+            let code = sas.0.trim();
+            if code.len() != 9 || code.as_bytes()[4] != b'-' || code.bytes().enumerate()
+                .any(|(i, b)| i != 4 && !b.is_ascii_alphanumeric())
+            {
+                return Err(err(ErrorCode::InvalidInput, "请输入申请设备显示的完整核对码（XXXX-XXXX）"));
+            }
+            vote.action = EnrollmentApproverAction::ApproveOrdinaryMember;
+            vote = vote.confirm_sas(code);
+        }
+        let signed = vote.sign(&self.device_secret_key()?);
+        match self.mobile_enrollment_rpc(signer, Request::EnrollmentApproverDecide(Box::new(signed))).await? {
+            Response::EnrollmentApproverDecided { request_id: confirmed, roster_version, delivered }
+                if confirmed == request_id => Ok(CtlResponse::EnrollmentApproverDecision(
+                    EnrollmentApproverResult { request_id, roster_version, delivered },
+                )),
+            _ => Err(err(ErrorCode::InvalidState, "未能确认签发设备是否完成裁决，请刷新收件箱")),
+        }
+    }
 }

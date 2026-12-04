@@ -181,3 +181,53 @@ scenario! {
         assert_eq!(parsed["error"], "invalid_state");
     },
 }
+
+scenario! {
+    name: ordinary_enrollment_requires_a_live_delegation_and_full_confirmation,
+    covers: "R122",
+    nodes: ["admin", "phone", "applicant", "second"],
+    real: yes,
+    run: |w: World| async move {
+        let (url, server) = if w.is_real() {
+            let (url, server) = spawn_real_discovery(discovery::DiscoveryMode::Hosted).await;
+            (url, Some(server))
+        } else {
+            ("http://disc-mobile-approval.sim".to_string(), None)
+        };
+        w.cli_ok("admin", &["init", "--skip-recovery-check", "--name", "admin"]).await;
+        let invite = w.cli_ok("admin", &["enroll", "invite", "--discovery", &url]).await;
+        let invite = invite["invite"].as_str().unwrap();
+        let phone = w.cli_ok("phone", &["enroll", "request", invite, "--name", "phone"]).await;
+        w.cli_ok("admin", &["enroll", "approve", phone["record"]["request_id"].as_str().unwrap()]).await;
+        assert_eq!(w.cli_ok("phone", &["enroll", "status"]).await["joined"], true);
+        assert_ne!(w.cli("phone", &["enroll", "approver", "inbox", "admin"]).await.code, 0);
+
+        w.cli_ok("admin", &["enroll", "approver", "grant", "phone"]).await;
+        let pending = w.cli_ok("applicant", &["enroll", "request", invite, "--name", "applicant"]).await;
+        let id = pending["record"]["request_id"].as_str().unwrap();
+        let correct = pending["record"]["challenge_sas"].as_str().unwrap();
+        let report = w.cli_ok("phone", &["enroll", "approver", "inbox", "admin"]).await;
+        assert_eq!(report["inbox"]["pending"][0]["request_id"], id);
+        assert!(report["inbox"]["pending"][0].get("challenge_sas").is_none());
+        let command = ["enroll", "approver", "approve", "admin", id, "--json"];
+        assert_ne!(w.cli_with_stdin("phone", &command, b"1234\n").await.code, 0);
+        let wrong: &[u8] = if correct == "AAAA-0000" { b"BBBB-0000\n" } else { b"AAAA-0000\n" };
+        assert_ne!(w.cli_with_stdin("phone", &command, wrong).await.code, 0);
+        let approval = w.cli_with_stdin("phone", &command, format!("{correct}\n").as_bytes()).await;
+        assert_eq!(approval.code, 0, "{}", approval.stderr);
+        let output: Value = serde_json::from_str(&approval.stdout).unwrap();
+        assert_eq!(output["decision"]["delivered"], true);
+        assert_eq!(w.cli_ok("applicant", &["enroll", "status"]).await["joined"], true);
+        assert_ne!(w.cli_with_stdin("phone", &command, format!("{correct}\n").as_bytes()).await.code, 0);
+
+        let more = w.cli_ok("second", &["enroll", "request", invite, "--name", "second"]).await;
+        let next = more["record"]["request_id"].as_str().unwrap();
+        w.cli_ok("admin", &["enroll", "approver", "revoke", "phone"]).await;
+        assert_ne!(w.cli("phone", &["enroll", "approver", "deny", "admin", next]).await.code, 0);
+        let state = w.cli_ok("second", &["enroll", "status"]).await;
+        assert_eq!(state["record"]["status"], "pending");
+        w.take_offline("admin");
+        assert_ne!(w.cli("phone", &["enroll", "approver", "deny", "admin", next]).await.code, 0);
+        if let Some(server) = server { server.abort(); }
+    },
+}

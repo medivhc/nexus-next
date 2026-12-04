@@ -1822,6 +1822,9 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::EnrollmentList => self.enrollment_list().await,
             CtlRequest::EnrollmentApproverManage(command) => self.manage_enrollment_approvers(command).await,
             CtlRequest::EnrollmentApproverReadInbox { signer } => self.read_mobile_enrollment_inbox(&signer).await,
+            CtlRequest::EnrollmentApproverSubmit { signer, request_id, decision } => {
+                self.submit_mobile_enrollment_decision(&signer, &request_id, decision).await
+            }
             CtlRequest::EnrollmentApprove { request_id, name } => self.enrollment_approve(&request_id, name).await,
             CtlRequest::EnrollmentReject { request_id, reason } => self.enrollment_reject(&request_id, reason).await,
             CtlRequest::EnrollmentRevoke { device, reason } => {
@@ -1914,6 +1917,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 | CtlRequest::EnrollmentList
                 | CtlRequest::EnrollmentApproverManage(_)
                 | CtlRequest::EnrollmentApproverReadInbox { .. }
+                | CtlRequest::EnrollmentApproverSubmit { .. }
                 | CtlRequest::EnrollmentApprove { .. }
                 | CtlRequest::EnrollmentReject { .. }
                 | CtlRequest::EnrollmentRevoke { .. }

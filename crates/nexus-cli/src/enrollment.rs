@@ -98,6 +98,10 @@ pub enum EnrollCmd {
 pub enum EnrollApproverCmd {
     /// 从授权自己的在线签发管理设备读取待处理入网请求。
     Inbox { signer: String, #[arg(long)] json: bool },
+    /// 批准普通设备；从标准输入读取申请设备显示的完整 XXXX-XXXX 核对码。
+    Approve { signer: String, request_id: String, #[arg(long)] json: bool },
+    /// 用已授权设备拒绝普通设备入网。
+    Deny { signer: String, request_id: String, #[arg(long)] json: bool },
     Grant { device: String, #[arg(long, default_value_t = 604800)] ttl_secs: u64, #[arg(long)] json: bool },
     Revoke { device: String, #[arg(long)] json: bool },
     List { #[arg(long)] json: bool },

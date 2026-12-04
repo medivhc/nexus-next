@@ -1181,6 +1181,27 @@ pub enum CtlRequest {
     RouteExplainApp { target: String, app: management::AppSelector },
     EnrollmentApproverManage(EnrollmentApproverCommand),
     EnrollmentApproverReadInbox { signer: String },
+    EnrollmentApproverSubmit {
+        signer: String,
+        request_id: String,
+        decision: EnrollmentApproverInput,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EnrollmentApproverInput {
+    Approve(EnrollmentSas),
+    Reject,
+}
+
+/// Local control input only; never sent in the peer wire request or Debug output.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentSas(pub String);
+
+impl core::fmt::Debug for EnrollmentSas {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("EnrollmentSas([redacted])")
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1363,6 +1384,14 @@ pub enum CtlResponse {
     RouteApps(Vec<AppRouteInfo>),
     EnrollmentApprovers(Vec<EnrollmentApproverInfo>),
     EnrollmentApproverInbox(EnrollmentApproverInbox),
+    EnrollmentApproverDecision(EnrollmentApproverResult),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentApproverResult {
+    pub request_id: nexus_core_proto::enrollment::RequestId,
+    pub roster_version: Option<u64>,
+    pub delivered: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1375,6 +1404,7 @@ pub struct EnrollmentApproverInbox {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnrollmentApproverPending {
     pub request_id: nexus_core_proto::enrollment::RequestId,
+    pub applicant: NodeId,
     pub device: String,
     pub platform: String,
     pub fingerprint: String,
