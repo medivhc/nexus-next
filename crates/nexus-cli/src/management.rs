@@ -105,6 +105,8 @@ pub enum Request {
         url: Option<String>,
         yaml: Option<String>,
         name: Option<String>,
+        #[serde(default)]
+        user_agent: Option<String>,
     },
     ProxyEngineToggle {
         enabled: bool,
@@ -240,12 +242,12 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
             let view = crate::proxy_engine::status(data_dir);
             return serde_json::to_value(view).map_err(|_| Error::new("internal", "无法编码代理引擎状态"));
         }
-        Request::ProxyEngineImport { url, yaml, name } => {
+        Request::ProxyEngineImport { url, yaml, name, user_agent } => {
             let summary = if let Some(raw_yaml) = yaml.filter(|s| !s.trim().is_empty()) {
                 crate::proxy_engine::import_subscription_yaml(data_dir, &raw_yaml, name, url)
                     .map_err(|msg| Error::new("invalid_input", msg))?
             } else {
-                crate::proxy_engine::import_subscription_url(data_dir, url.as_deref(), name)
+                crate::proxy_engine::import_subscription_url_with_user_agent(data_dir, url.as_deref(), name, user_agent.as_deref())
                     .await
                     .map_err(|msg| Error::new("proxy_engine", msg))?
             };

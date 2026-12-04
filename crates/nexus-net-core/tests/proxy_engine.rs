@@ -182,11 +182,11 @@ fn sanitize_rejects_html_multi_document_and_missing_proxies() {
 fn redact_subscription_url_hides_tokens_and_credentials() {
     assert_eq!(
         redact_subscription_url("https://user:pass@sub.airport.test/api/v1/client/subscribe?token=secret123#tag"),
-        "https://sub.airport.test/api/v1/client/subscribe?<redacted>"
+        "https://sub.airport.test/<redacted>?<redacted>"
     );
     assert_eq!(
         redact_subscription_url("https://sub.example.com/clash.yaml"),
-        "https://sub.example.com/clash.yaml"
+        "https://sub.example.com/<redacted>"
     );
     assert_eq!(redact_subscription_url("not-a-url"), "<invalid-url>");
 }
@@ -260,15 +260,15 @@ proxy-providers:
 fn redact_subscription_url_hides_private_and_loopback_hosts() {
     assert_eq!(
         redact_subscription_url("http://192.168.1.10:8899/sub.yaml?token=abc"),
-        "http://<private-host>/sub.yaml?<redacted>"
+        "http://<private-host>/<redacted>?<redacted>"
     );
     assert_eq!(
         redact_subscription_url("http://127.0.0.1:8080/clash.yaml"),
-        "http://<private-host>/clash.yaml"
+        "http://<private-host>/<redacted>"
     );
     assert_eq!(
         redact_subscription_url("http://localhost:8080/clash.yaml"),
-        "http://<private-host>/clash.yaml"
+        "http://<private-host>/<redacted>"
     );
 }
 

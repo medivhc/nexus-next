@@ -15,6 +15,7 @@ export function ProxyEnginePanel({ refresh }: { refresh: number }) {
   const [subName, setSubName] = useState("");
   const [subUrl, setSubUrl] = useState("");
   const [subYaml, setSubYaml] = useState("");
+  const [subUa, setSubUa] = useState<string | null>(null);
   const [delays, setDelays] = useState<Record<string, string>>({});
 
   async function reload() {
@@ -59,10 +60,12 @@ export function ProxyEnginePanel({ refresh }: { refresh: number }) {
         url: subUrl.trim() || null,
         yaml: subYaml.trim() || null,
         name: subName.trim() || null,
+        user_agent: subYaml.trim() ? null : subUa,
       });
       const stripped = res.stripped_keys.length ? `，已安全剥离：${res.stripped_keys.join(", ")}` : "";
       setNotice(`订阅已校验并缓存${stripped}`);
       setSubYaml("");
+      setSubUa(null);
       await reload();
     } catch (err) {
       setError(errorText(err));
@@ -76,9 +79,10 @@ export function ProxyEnginePanel({ refresh }: { refresh: number }) {
     setNotice("");
     setError("");
     try {
-      const res = await query("proxy_engine_import", { url: null, yaml: null, name: null });
+      const res = await query("proxy_engine_import", { url: null, yaml: null, name: null, user_agent: subUa });
       const stripped = res.stripped_keys.length ? `，已安全剥离：${res.stripped_keys.join(", ")}` : "";
       setNotice(`已刷新订阅${stripped}`);
+      setSubUa(null);
       await reload();
     } catch (err) {
       setError(errorText(err));
@@ -172,6 +176,7 @@ export function ProxyEnginePanel({ refresh }: { refresh: number }) {
               <dt>订阅名</dt><dd>{status.has_subscription ? (status.subscription_name || "未命名订阅") : "未导入"}</dd>
               <dt>订阅缓存状态</dt><dd>{status.has_subscription ? "已缓存" : "未导入"}</dd>
               <dt>订阅来源（已隐藏凭据）</dt><dd>{status.subscription_url_redacted ?? "仅本地粘贴"}</dd>
+              <dt>订阅 User-Agent</dt><dd>{status.has_custom_subscription_user_agent ? "已自定义" : "默认"}</dd>
               <dt>更新时间</dt><dd>{observationTime(status.updated_at_ms)}</dd>
               <dt>自动重启次数</dt><dd>{status.restart_count}</dd>
               {status.stripped_keys.length > 0 && (
@@ -240,6 +245,23 @@ export function ProxyEnginePanel({ refresh }: { refresh: number }) {
               placeholder="https://..."
             />
           </label>
+          <details>
+            <summary>订阅下载高级选项</summary>
+            <label className="field">
+              订阅 User-Agent（仅用于 URL 下载）
+              <input type="text" value={subUa ?? ""} maxLength={256}
+                placeholder="未修改时沿用原设置"
+                onChange={(e) => setSubUa(e.target.value)} />
+            </label>
+            <div className="actions">
+              <button type="button" disabled={busy}
+                onClick={() => setSubUa("FlClash/v0.9.5 clash-verge Platform/android")}>
+                FlClash 0.9.5 默认值（Android）
+              </button>
+              <button type="button" disabled={busy} onClick={() => setSubUa("")}>恢复 Nexus 默认值</button>
+            </div>
+            <p className="muted">仅在服务商明确支持对应客户端格式时使用。点击导入或刷新后生效，不会自动换身份重试。</p>
+          </details>
           <label className="field">
             或直接粘贴 Clash / Mihomo YAML 内容
             <textarea

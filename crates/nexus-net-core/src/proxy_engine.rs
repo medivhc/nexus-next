@@ -562,7 +562,7 @@ fn parse_top_level_key(line: &str) -> Option<&str> {
 }
 
 /// 脱敏订阅地址：移除 userinfo、query（通常含 token/订阅密钥）与 fragment；
-/// 对私网/回环 IP 与 localhost 额外打码（C-5），公网域名保留可识别主机名与截断路径。
+/// 对私网/回环 IP 与 localhost 额外打码（C-5），公网域名仅保留可识别主机名；路径也可能包含订阅密钥。
 pub fn redact_subscription_url(url: &str) -> String {
     let trimmed = url.trim();
     let Some(scheme_end) = trimmed.find("://") else {
@@ -582,11 +582,7 @@ pub fn redact_subscription_url(url: &str) -> String {
         host_port
     };
     let had_query = rest.contains('?');
-    let safe_path = if path.len() > 24 {
-        format!("{}…", &path[..24])
-    } else {
-        path.to_string()
-    };
+    let safe_path = if path.is_empty() || path == "/" { path } else { "/<redacted>" };
     if had_query {
         format!("{scheme}://{safe_host_port}{safe_path}?<redacted>")
     } else {

@@ -43,6 +43,7 @@ const LOG_FILE: &str = "engine.log";
 const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 const API_TIMEOUT: Duration = Duration::from_secs(16);
 const MAX_REDIRECTS: usize = 5;
+const DEFAULT_SUBSCRIPTION_UA: &str = "ClashMeta/1.18 Nexus/0.3";
 const DEFAULT_DELAY_URL: &str = "http://www.gstatic.com/generate_204";
 const DEFAULT_DELAY_TIMEOUT_MS: u32 = 5_000;
 const MAX_DELAY_TIMEOUT_MS: u32 = 15_000;
@@ -54,6 +55,8 @@ pub struct EngineConfig {
     pub generation: u64,
     #[serde(default)]
     pub subscription_url: Option<String>,
+    #[serde(default)]
+    pub subscription_user_agent: Option<String>,
     #[serde(default)]
     pub subscription_name: Option<String>,
     #[serde(default)]
@@ -101,6 +104,8 @@ pub struct EngineStatusView {
     pub socks_addr: Option<String>,
     pub has_subscription: bool,
     pub has_subscription_url: bool,
+    #[serde(default)]
+    pub has_custom_subscription_user_agent: bool,
     pub subscription_name: Option<String>,
     pub subscription_url_redacted: Option<String>,
     pub updated_at_ms: Option<u64>,
@@ -495,6 +500,7 @@ pub fn status(data_dir: &Path) -> EngineStatusView {
         socks_addr: rt.socks_addr,
         has_subscription,
         has_subscription_url: cfg.subscription_url.as_deref().is_some_and(|s| !s.is_empty()),
+        has_custom_subscription_user_agent: cfg.subscription_user_agent.is_some(),
         subscription_name: cfg.subscription_name,
         subscription_url_redacted: cfg.subscription_url.as_deref().map(redact_subscription_url),
         updated_at_ms: cfg.updated_at_ms,
@@ -527,6 +533,18 @@ pub fn import_subscription_yaml_with_force(
     name: Option<String>,
     source_url: Option<String>,
     force: bool,
+) -> Result<ImportSummary, String> {
+    import_subscription_yaml_with_options(data_dir, raw_yaml, name, source_url, force, None)
+}
+
+// Some(None) clears a stored override; None leaves it alone for local file imports.
+fn import_subscription_yaml_with_options(
+    data_dir: &Path,
+    raw_yaml: &str,
+    name: Option<String>,
+    source_url: Option<String>,
+    force: bool,
+    user_agent: Option<Option<String>>,
 ) -> Result<ImportSummary, String> {
     let dry_opts = SanitizeOptions {
         socks_port: 17891,
@@ -565,7 +583,13 @@ pub fn import_subscription_yaml_with_force(
         cfg.subscription_name = Some(n);
     }
     if let Some(u) = source_url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        if cfg.subscription_url.as_deref() != Some(u.as_str()) {
+            cfg.subscription_user_agent = None;
+        }
         cfg.subscription_url = Some(u);
+    }
+    if let Some(ua) = user_agent {
+        cfg.subscription_user_agent = ua;
     }
     cfg.stripped_keys = report.stripped_keys.clone();
     cfg.has_proxies = report.has_proxies;
@@ -596,15 +620,26 @@ pub async fn import_subscription_url(
     url: Option<&str>,
     name: Option<String>,
 ) -> Result<ImportSummary, String> {
-    let target_url = match url.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(u) => u.to_string(),
-        None => load_config(data_dir)
-            .and_then(|c| c.subscription_url)
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| "尚未保存订阅地址，请提供订阅 URL 或粘贴 Clash YAML".to_string())?,
-    };
-    validate_http_url(&target_url)?;
-    let raw_bytes = fetch_url(&target_url).await?;
+    import_subscription_url_with_user_agent(data_dir, url, name, None).await
+}
+
+pub async fn import_subscription_url_with_user_agent(
+    data_dir: &Path,
+    url: Option<&str>,
+    name: Option<String>,
+    user_agent: Option<&str>,
+) -> Result<ImportSummary, String> {
+    let saved = load_config(data_dir).unwrap_or_default();
+    let saved_url = saved.subscription_url.as_deref();
+    let target_url = url.map(str::trim).filter(|s| !s.is_empty())
+        .or_else(|| saved_url.filter(|s| !s.trim().is_empty()))
+        .ok_or_else(|| "尚未保存订阅地址，请提供订阅 URL 或粘贴 Clash YAML".to_string())?;
+    validate_http_url(target_url)?;
+    let user_agent = subscription_user_agent(
+        user_agent,
+        if saved_url == Some(target_url) { saved.subscription_user_agent.as_deref() } else { None },
+    )?;
+    let raw_bytes = fetch_url(target_url, user_agent.as_deref().unwrap_or(DEFAULT_SUBSCRIPTION_UA)).await?;
     let raw_text = String::from_utf8(raw_bytes)
         .map_err(|_| "订阅响应不是有效的 UTF-8 文本（如为 base64 节点列表，请使用机场提供的 Clash 订阅链接）".to_string())?;
     let existing_name = load_config(data_dir)
@@ -623,7 +658,18 @@ pub async fn import_subscription_url(
                     .filter(|h| h.parse::<IpAddr>().is_err())
             }
         });
-    import_subscription_yaml(data_dir, &raw_text, inferred_name, Some(target_url))
+    import_subscription_yaml_with_options(
+        data_dir, &raw_text, inferred_name, Some(target_url.to_owned()), false, Some(user_agent),
+    )
+}
+
+fn subscription_user_agent(requested: Option<&str>, saved: Option<&str>) -> Result<Option<String>, String> {
+    let Some(ua) = requested.or(saved) else { return Ok(None) };
+    if ua.len() > 256 || !ua.bytes().all(|b| b == b' ' || b.is_ascii_graphic()) {
+        return Err("订阅 User-Agent 必须为不超过 256 字节的 ASCII 可见字符，不允许换行".into());
+    }
+    let ua = ua.trim();
+    Ok((!ua.is_empty()).then(|| ua.to_owned()))
 }
 
 /// 开启或关闭本机代理引擎（并通知正在运行的 daemon 立即生效）。
@@ -1298,8 +1344,9 @@ async fn local_api_request(
     .map_err(|_| "本地代理引擎控制请求超时".to_string())?
 }
 
-async fn fetch_url(initial: &str) -> Result<Vec<u8>, String> {
-    let mut current = Url::parse(initial).map_err(|_| "订阅地址不合法".to_string())?;
+async fn fetch_url(initial: &str, user_agent: &str) -> Result<Vec<u8>, String> {
+    let initial_url = Url::parse(initial).map_err(|_| "订阅地址不合法".to_string())?;
+    let mut current = initial_url.clone();
     for _ in 0..=MAX_REDIRECTS {
         if !matches!(current.scheme(), "http" | "https") {
             return Err("订阅地址仅支持 http:// 或 https://".into());
@@ -1323,7 +1370,11 @@ async fn fetch_url(initial: &str) -> Result<Vec<u8>, String> {
             .method("GET")
             .uri(target)
             .header(HOST, &current[Position::BeforeHost..Position::AfterPort])
-            .header(USER_AGENT, "ClashMeta/1.18 Nexus/0.3")
+            .header(USER_AGENT, if current.origin() == initial_url.origin() {
+                user_agent
+            } else {
+                DEFAULT_SUBSCRIPTION_UA
+            })
             .header("accept-encoding", "gzip, identity")
             .header("connection", "close")
             .body(Full::new(Bytes::new()))
@@ -1357,6 +1408,9 @@ async fn fetch_url(initial: &str) -> Result<Vec<u8>, String> {
                 .join(loc)
                 .map_err(|_| "订阅重定向地址无效".to_string())?;
             continue;
+        }
+        if status == 403 {
+            return Err("拉取订阅失败（HTTP 403）：服务器拒绝请求。请检查订阅有效性、网络出口及服务商支持的订阅 User-Agent".into());
         }
         if status >= 400 {
             return Err(format!("拉取订阅失败（HTTP {status}）"));
@@ -1441,6 +1495,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn subscription_ua_validation_distinguishes_keep_reset_and_invalid() {
+        assert_eq!(subscription_user_agent(None, Some("Saved/1")).unwrap().as_deref(), Some("Saved/1"));
+        assert_eq!(subscription_user_agent(Some(""), Some("Saved/1")).unwrap(), None);
+        assert!(subscription_user_agent(Some("Client/1\r\nX-Extra: value"), None).is_err());
+        assert!(subscription_user_agent(Some(&"x".repeat(257)), None).is_err());
+    }
+
+    #[tokio::test]
+    async fn subscription_download_uses_explicit_ua_and_keeps_it_on_refresh() {
+        const UA: &str = "FlClash/v0.9.5 clash-verge Platform/android";
+        const YAML: &str = "proxies:\n  - name: local\n    type: socks5\n    server: 127.0.0.1\n    port: 1080\n";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/subscription/secret-path", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            for expected in [DEFAULT_SUBSCRIPTION_UA, UA, UA] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(stream.read_u8().await.unwrap());
+                    assert!(request.len() < 4096);
+                }
+                let request = String::from_utf8(request).unwrap();
+                let ua = request.lines().find_map(|line| {
+                    let (key, val) = line.split_once(':')?;
+                    key.eq_ignore_ascii_case("user-agent").then(|| val.trim())
+                });
+                assert_eq!(ua, Some(expected));
+                let (result, body) = if expected == UA { ("200 OK", YAML) } else { ("403 Forbidden", "") };
+                stream.write_all(format!(
+                    "HTTP/1.1 {result}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len(),
+                ).as_bytes()).await.unwrap();
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let err = import_subscription_url(dir.path(), Some(&url), None).await.unwrap_err();
+        assert!(err.contains("HTTP 403") && !err.contains("secret-path"));
+        assert!(!status(dir.path()).has_subscription);
+        let imported = import_subscription_url_with_user_agent(dir.path(), Some(&url), None, Some(UA)).await.unwrap();
+        assert!(imported.status.has_custom_subscription_user_agent);
+        assert!(!serde_json::to_string(&imported).unwrap().contains("secret-path"));
+        assert!(import_subscription_url(dir.path(), None, None).await.unwrap().status.has_subscription);
+        server.await.unwrap();
+    }
+
+    #[test]
     fn percent_encode_handles_unicode_and_spaces() {
         assert_eq!(percent_encode("HK 01"), "HK%2001");
         assert_eq!(percent_encode("香港"), "%E9%A6%99%E6%B8%AF");
@@ -1460,7 +1560,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             summary.subscription_url_redacted.as_deref(),
-            Some("https://sub.example.com/clash?<redacted>")
+            Some("https://sub.example.com/<redacted>?<redacted>")
         );
         assert!(summary.stripped_keys.contains(&"allow-lan".to_string()));
         assert!(summary.stripped_keys.contains(&"tun".to_string()));
