@@ -170,3 +170,22 @@ async fn dns_policy_blocks_explicit_proxy_and_cached_tun_destinations_before_dia
     assert!(flows.iter().any(|flow| flow.protocol == FlowProtocol::Udp));
     assert!(flows.iter().any(|flow| flow.ingress == "tun" && flow.protocol == FlowProtocol::Tcp));
 }
+
+#[tokio::test]
+async fn unified_plan_dns_probe_reports_the_actual_domain_rule_and_fallback() {
+    use nexus_net_core::import::{UnifiedClashBinding, UnifiedClashInput};
+
+    let node = node_in_network();
+    node.set_unified_routes(Some(UnifiedClashInput {
+        rules: vec!["DOMAIN,jp.test,jp".into(), "MATCH,REJECT".into()],
+        fixed_socks5: vec![UnifiedClashBinding { group: "jp".into(), address: "127.0.0.1:18081".parse().unwrap() }],
+    })).unwrap();
+
+    let selected = node.dns_probe("jp.test", false, QUICK).await.unwrap();
+    assert_eq!(selected.route, "unified_rule:1:socks5:127.0.0.1:18081");
+    assert!(selected.a.fake_ip);
+    let fallback = node.dns_probe("other.test", false, QUICK).await.unwrap();
+    assert_eq!(fallback.route, "unified_match:reject");
+    let internal = node.dns_probe("web.home.internal", false, QUICK).await.unwrap();
+    assert_eq!(internal.route, "service");
+}

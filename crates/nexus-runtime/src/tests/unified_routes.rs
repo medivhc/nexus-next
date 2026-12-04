@@ -1,6 +1,6 @@
 //! Exercise compiled rules through the runtime SOCKS handshake, without a public subscription.
 use super::*;
-use nexus_net_core::import::compile_unified_clash;
+use nexus_net_core::import::{UnifiedClashBinding, UnifiedClashInput, UnifiedClashSnapshot};
 use std::net::SocketAddr;
 
 async fn exchange(mut peer: DuplexStream, target: &str, identity: u8) {
@@ -20,11 +20,13 @@ async fn two_fixed_socks5_outbounds_are_selected_per_flow_without_cross_talk_or_
     let node = Node::new(TestTransport::default(), TestSystem(Rc::default()), "unified").unwrap();
     let japan: SocketAddr = "127.0.0.1:18081".parse().unwrap();
     let us: SocketAddr = "127.0.0.1:18082".parse().unwrap();
-    let map = [("Japan".to_owned(), japan), ("US".to_owned(), us)].into();
-    let plan = compile_unified_clash(&["DOMAIN,jp.test,Japan", "DOMAIN,us.test,US", "MATCH,REJECT"], &map).unwrap();
-    // Exercise runtime selection, not activation: all changes are test-local and no daemon state is saved.
-    node.routes.borrow_mut().rules = plan.rules;
-    *node.default_outbound.borrow_mut() = plan.default;
+    node.set_unified_routes(Some(UnifiedClashInput {
+        rules: vec!["DOMAIN,jp.test,Japan".into(), "DOMAIN,us.test,US".into(), "MATCH,REJECT".into()],
+        fixed_socks5: vec![
+            UnifiedClashBinding { group: "Japan".into(), address: japan },
+            UnifiedClashBinding { group: "US".into(), address: us },
+        ],
+    })).unwrap();
 
     let (jp_socket, jp_peer) = tokio::io::duplex(128);
     let (us_socket, us_peer) = tokio::io::duplex(128);
@@ -48,6 +50,9 @@ async fn two_fixed_socks5_outbounds_are_selected_per_flow_without_cross_talk_or_
     assert_eq!(jp.read_u8().await.unwrap(), b'J');
     assert_eq!(usa.read_u8().await.unwrap(), b'U');
 
+    assert!(node.flow_records(20).iter().any(|flow|
+        flow.decision_reason == "unified_rule" && flow.matched_rule_id == Some(1)));
+
     // On the second dial Japan's test listener is gone even though a direct route would be reachable.
     assert!(matches!(node.open_outbound(&jp_target, "socks5").await, Err(ProxyFail::Unreachable(_))));
     let unmatched = Target::parse("blocked.test:443").unwrap();
@@ -61,7 +66,6 @@ async fn two_fixed_socks5_outbounds_are_selected_per_flow_without_cross_talk_or_
 // covers: R100, R107, R150
 #[test]
 fn unified_activation_is_atomic_and_preserves_explicit_and_private_routes() {
-    use nexus_net_core::import::{UnifiedClashBinding, UnifiedClashInput, UnifiedClashSnapshot};
     let new_node = |system| Node::new(TestTransport::default(), system, "test").unwrap();
     let system = TestSystem(Rc::default());
     let node = new_node(system.clone());

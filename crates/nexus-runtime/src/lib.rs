@@ -3537,7 +3537,8 @@ impl<T: Transport, S: System> Node<T, S> {
         if !valid {
             return Err(err(ErrorCode::InvalidInput, "请输入一个域名，例如 web.home.internal（只能用字母、数字、-、_ 和点）"));
         }
-        let decision = self.decide_route(&Target { host: Host::Name(name.clone()), port: 0 });
+        let target = Target { host: Host::Name(name.clone()), port: 0 };
+        let decision = self.decide_route(&target);
         let known = |device: &str| self.resolve(device).is_ok();
         let kind = match &decision {
             Decision::Service { device, service } => {
@@ -3561,7 +3562,14 @@ impl<T: Transport, S: System> Node<T, S> {
             Decision::Service { .. } => "service".to_string(),
             Decision::BadInternalName => "bad_internal_name".to_string(),
             Decision::Rule { index, outbound } => format!("rule:{}:{}", index + 1, outbound_key(outbound)),
-            Decision::Default(outbound) => format!("default:{}", outbound_key(outbound)),
+            Decision::Default(outbound) => {
+                let dest = outbound_key(outbound);
+                match self.unified_explanation(&target, outbound) {
+                    Some(RouteExplanation::Unified { index: Some(i), .. }) => format!("unified_rule:{i}:{dest}"),
+                    Some(RouteExplanation::Unified { index: None, .. }) => format!("unified_match:{dest}"),
+                    _ => format!("default:{dest}"),
+                }
+            }
         };
         let dns_rule = match dns_policy::evaluate_dns(&name, &self.dns_rules.borrow().rules) {
             DnsDecision::PrivateInternal => "private_internal".to_string(),

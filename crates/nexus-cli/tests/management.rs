@@ -229,3 +229,44 @@ scenario! {
         );
     },
 }
+
+scenario! {
+    name: unified_cli_activates_valid_snapshot_via_owner_and_survives_daemon_restart,
+    covers: "R100, R107",
+    nodes: ["laptop"],
+    sim: (pending "requires the real daemon and a persistent filesystem"),
+    real: yes,
+    run: |w: World| async move {
+        w.network("laptop", &[]).await;
+        let input = w.data_dir("laptop").join("unified-test.json");
+        let invalid = w.data_dir("laptop").join("invalid-test.json");
+        std::fs::write(&input, br#"{"rules":["DOMAIN,jp.test,JP","MATCH,REJECT"],"fixed_socks5":[{"group":"JP","address":"127.0.0.1:18081"}]}"#).unwrap();
+        std::fs::write(&invalid, br#"{"rules":["MATCH,missing"],"fixed_socks5":[]}"#).unwrap();
+        let input = input.to_str().unwrap();
+        let invalid = invalid.to_str().unwrap();
+
+        assert_eq!(w.cli_ok("laptop", &["route", "preview-unified", input]).await["dry_run"], true);
+        assert_eq!(w.cli_ok("laptop", &["route", "unified-status"]).await["active"], false);
+        let issued = w.cli_ok("laptop", &["agent", "issue", "--label", "route-reader", "--grant", "node.info@**", "--ttl", "1h"]).await;
+        let credential = issued["credential"].as_str().unwrap();
+        let denied = w.cli("laptop", &["--agent", credential, "route", "enable-unified", input, "--json"]).await;
+        assert_eq!(denied.code, 105, "owner-only control: {}", denied.stderr);
+        let activated = w.cli_ok("laptop", &["route", "enable-unified", input]).await;
+        assert_eq!(activated["active"], true);
+        assert_eq!(activated["rules"], 1);
+        assert_eq!(activated["outbound_verified"], false);
+
+        assert_ne!(w.cli("laptop", &["route", "enable-unified", invalid]).await.code, 0);
+        w.restart("laptop", &["--local-only"]).await;
+        assert_eq!(w.cli_ok("laptop", &["route", "unified-status"]).await["active"], true);
+        let explicit = w.cli_ok("laptop", &["route", "explain", "jp.test:443"]).await;
+        assert_eq!(explicit["unified"], true);
+        assert_eq!(explicit["unified_rule"], 1);
+        let fallback = w.cli_ok("laptop", &["route", "explain", "unmatched.test:443"]).await;
+        assert_eq!(fallback["unified"], true);
+        assert!(fallback["unified_rule"].is_null());
+        assert_eq!(w.cli_ok("laptop", &["route", "disable-unified"]).await["active"], false);
+        w.restart("laptop", &["--local-only"]).await;
+        assert_eq!(w.cli_ok("laptop", &["route", "unified-status"]).await["active"], false);
+    }
+}
