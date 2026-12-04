@@ -335,11 +335,12 @@ async fn run_inner(
     tokio::spawn(confirm_upgrade(data_dir.to_path_buf(), tx.clone(), reexec_tx.clone()));
     let owner_dir = data_dir.to_path_buf();
     let owner_reexec = reexec_tx.clone();
+    let owner_tx = tx.clone();
     tokio::spawn(async move {
         loop {
             match listener.accept().await {
                 Ok(stream) => {
-                    tokio::spawn(serve_ctl(stream, tx.clone(), false, Some(owner_dir.clone()), Some(owner_reexec.clone())));
+                    tokio::spawn(serve_ctl(stream, owner_tx.clone(), false, Some(owner_dir.clone()), Some(owner_reexec.clone())));
                 }
                 Err(e) => {
                     eprintln!("nexus daemon: 控制入口 accept 出错：{e}");
