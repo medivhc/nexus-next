@@ -433,6 +433,14 @@ def check_disconnected_network_selection(device):
                      f"chmod 700 {files}/network-profiles {directory}; chmod 600 {index}; "
                      f"restorecon -R {files}/network-profiles {index}")
         open_profile_list("已有网络")
+        tap("验证入网邀请")
+        x, y = wait_for("验证邀请输入框", lambda: device.text_position(None, content_description="preview_network_invite_input"))
+        device.shell(f"input tap {x} {y}; input text invalid-invite")
+        tap("验证")
+        wait_for("无效邀请只在本机拒绝，不改变所选网络",
+                 lambda: active("legacy") and not device.vpn_id() and device.text_position("邀请未通过验证"))
+        tap("知道了")
+        open_profile_list("已有网络")
         tap("Fixture · fixture-phone")
         tap("选择")
         wait_for("已连接之前的网络保存为独立身份，选择 Fixture 不启动 VPN",

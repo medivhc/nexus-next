@@ -415,10 +415,62 @@ public class MainActivity extends Activity {
                         NetworkProfiles.Profile target = saved.profiles.get(which);
                         if (!target.id.equals(saved.activeId)) chooseDisconnectedNetwork(saved.activeId, target);
                     }
-                }).setPositiveButton("关闭", null).show();
+                }).setNeutralButton("验证入网邀请", (dialog, which) -> showNetworkInvitePreview())
+                .setPositiveButton("关闭", null).show();
         } catch (IOException e) {
             Toast.makeText(this, "无法读取已保存的网络", Toast.LENGTH_LONG).show();
         }
+    }
+
+
+    // R122: offline verification cannot submit enrollment or select a network.
+    private void showNetworkInvitePreview() {
+        EditText field = new EditText(this);
+        field.setHint("粘贴 nxi1- 开头的邀请码");
+        field.setContentDescription("preview_network_invite_input");
+        field.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        field.setSingleLine(true);
+        field.setFilters(new android.text.InputFilter[] { new android.text.InputFilter.LengthFilter(2049) });
+        field.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("验证入网邀请")
+            .setMessage("只离线验证签名、有效期和网络身份，不会申请入网。请先确认邀请来自你信任的管理员。")
+            .setView(field)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("验证", (ignored, which) -> {
+                String raw = field.getText().toString();
+                field.setText("");
+                displayNetworkInvitePreview(raw);
+            }).create();
+        dialog.setOnDismissListener(ignored -> field.setText(""));
+        android.view.Window window = dialog.getWindow();
+        if (window != null) window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
+        dialog.show();
+    }
+
+    private void displayNetworkInvitePreview(String invite) {
+        String summary = "不是有效的原始 Nexus 入网邀请码，或邀请已过期。";
+        boolean verified = false;
+        if (invite.length() <= 2048) {
+            try {
+                String reply = NexusCore.nativePreviewNetworkInvite(invite);
+                JSONObject result = new JSONObject(reply == null ? "{}" : reply);
+                if (result.optBoolean("ok")) {
+                    JSONObject data = result.getJSONObject("data");
+                    String network = data.getString("network_id");
+                    long expires = data.getLong("expires_at");
+                    String time = java.text.DateFormat.getDateTimeInstance().format(new java.util.Date(expires));
+                    summary = "网络公钥指纹：" + network + "\n有效至：" + time
+                        + "\n签名有效不代表邀请来自你想加入的网络。请和管理员核对指纹。尚未申请入网，当前网络不变。";
+                    verified = true;
+                }
+            } catch (JSONException e) {
+                // Never show the invitation or report success on an invalid reply.
+            }
+        }
+        new AlertDialog.Builder(this)
+            .setTitle(verified ? "邀请签名有效" : "邀请未通过验证")
+            .setMessage(summary)
+            .setPositiveButton("知道了", null).show();
     }
 
     private void chooseDisconnectedNetwork(String expected, NetworkProfiles.Profile target) {
