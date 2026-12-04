@@ -35,6 +35,7 @@ test("browses a device, reads only its observed flow, and probes on explicit req
       args: ["--no-sandbox"],
     });
     const page = await browser.newPage({ viewport: { width: 385, height: 740 } });
+    // covers: D4, R155. The bridge is a fixture; native CAS has a real IPC test.
     const fixture = {
       devices: {
         readAt: 1733000000000,
@@ -96,6 +97,20 @@ test("browses a device, reads only its observed flow, and probes on explicit req
             reply.data = { health: request.probe ? data.health : { ...data.health, probe_type: "tcp_connect", state: "unknown", observed_at: null, reachable: null } };
           } else if (request.operation === "services" && request.device === "laptop-id") {
             reply = { id, ok: false, error: { code: "unreachable", message: "设备离线" } };
+          } else if (request.operation === "dns_change_preview") {
+            const { kind: changeKind, id: ruleId, domain } = request.change;
+            const rule = changeKind === "add" ? { id: ruleId, matcher: "exact:" + domain, action: "BlockNxdomain" } :
+              data.dns_rules.rules.find((row) => row.id === ruleId);
+            reply.data = { preview: "dns-" + changeKind, ...rule };
+          } else if (request.operation === "dns_change_apply") {
+            const { kind: changeKind, id: ruleId, domain } = request.change;
+            if (request.preview !== "dns-" + changeKind) throw new Error("wrong preview");
+            if (changeKind === "add") {
+              data.dns_rules.rules.push({ id: ruleId, matcher: "exact:" + domain, action: "BlockNxdomain" });
+            } else {
+              data.dns_rules.rules = data.dns_rules.rules.filter((row) => row.id !== ruleId);
+            }
+            reply.data = { applied: true };
           } else if (request.operation === "rule_apply") {
             data.routes.rules = [{ index: 1, match: "exact:proof.test", outbound: "拒绝" }];
             reply.data = data.rule_apply;
@@ -149,6 +164,24 @@ test("browses a device, reads only its observed flow, and probes on explicit req
     await page.getByRole("button", { name: "DNS 规则" }).click();
     const dns = page.getByRole("region", { name: "本机 DNS 规则" });
     await dns.getByText("block-proof", { exact: true }).waitFor();
+    await dns.getByLabel("新规则编号").fill("ad-proof");
+    await dns.getByLabel("精确域名").fill("ad.example.test");
+    await dns.getByRole("button", { name: "预览 DNS 新规则" }).click();
+    const edit = dns.getByRole("group", { name: "确认 DNS 规则改动" });
+    await edit.getByText(/新增 ad-proof.*exact:ad.example.test/).waitFor();
+    await edit.getByRole("button", { name: "取消改动" }).click();
+    assert.equal(await page.evaluate(() => testRequests.filter(({ request }) => request.operation === "dns_change_apply").length), 0);
+    await dns.getByRole("button", { name: "预览 DNS 新规则" }).click();
+    await edit.getByRole("button", { name: "确认 DNS 改动" }).click();
+    await dns.getByText("DNS 规则已保存。", { exact: true }).waitFor();
+    await dns.getByRole("button", { name: "删除 ad-proof" }).click();
+    await edit.getByText(/删除 ad-proof/).waitFor();
+    await edit.getByRole("button", { name: "确认 DNS 改动" }).click();
+    await dns.getByText("DNS 规则已删除。", { exact: true }).waitFor();
+    await dns.getByRole("button", { name: "删除 ad-proof" }).waitFor({ state: "detached" });
+    await dns.getByText("block-proof", { exact: true }).waitFor();
+    assert.deepEqual(await page.evaluate(() => testRequests.filter(({ request }) => request.operation === "dns_change_apply")
+      .map(({ request }) => [request.change.kind, request.change.id, request.preview])), [["add", "ad-proof", "dns-add"], ["remove", "ad-proof", "dns-remove"]]);
     const explanation = page.getByRole("region", { name: "DNS 规则解释" });
     await explanation.getByLabel("域名").fill("private-proof.test");
     await explanation.getByRole("button", { name: "解释规则" }).click();
