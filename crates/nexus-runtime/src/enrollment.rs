@@ -692,7 +692,7 @@ impl<T: Transport, S: System> Node<T, S> {
         }
     }
 
-    async fn sync_enrollment_requests(
+    pub(crate) async fn sync_enrollment_requests(
         &self,
         root: &SecretKey,
         network_id: PublicKey,
@@ -750,7 +750,7 @@ impl<T: Transport, S: System> Node<T, S> {
         request_id_str: &str,
         override_name: Option<String>,
     ) -> Result<CtlResponse, WireError> {
-        let _write = self.roster_write.lock().await;
+        let write = self.roster_write.lock().await;
         let root = self.admin_key()?;
         let roster = self
             .roster()
@@ -758,38 +758,14 @@ impl<T: Transport, S: System> Node<T, S> {
         let req_id = RequestId::from_hex(request_id_str)
             .ok_or_else(|| err(ErrorCode::InvalidInput, "request_id 应为 32 位十六进制字符"))?;
 
-        let discovery_url = self.enrollment.borrow().provider_url();
         if !self.enrollment.borrow().queue.records.contains_key(&req_id) {
             self.sync_enrollment_requests(&root, roster.root).await?;
         }
 
-        let mut grant_id = [0u8; 16];
-        self.system.random(&mut grant_id);
-        let (signed_roster, record) = {
-            let mut state = self.enrollment.borrow_mut();
-            let mut updated = state.clone();
-            let (decision, signed_roster, record) = updated.queue.approve(
-                req_id,
-                override_name,
-                self.me(),
-                &root,
-                &roster,
-                self.addr_hints(),
-                GrantId(grant_id),
-                DEFAULT_GRANT_TTL_MS,
-                self.system.now(),
-            ).map_err(map_enroll_err)?;
-            updated.remember_decision(decision, &record, discovery_url);
-            updated.save(&self.system)?;
-            *state = updated;
-            (signed_roster, record)
-        };
-
-        self.adopt_roster(&signed_roster)?;
-        if !record.addr_hint.is_empty() {
-            let _ = self.learn_hints(&vec![(record.device_id, record.addr_hint.clone())]);
-        }
-        drop(_write);
+        let (signed_roster, record) = self.approve_pending_enrollment(
+            &write, req_id, override_name, &root, &roster, self.system.now(),
+        )?;
+        drop(write);
 
         let delivery_error = self.send_enrollment_decision(req_id).await.err();
         let _ = self.broadcast_roster(Some(record.device_id)).await;
@@ -806,27 +782,18 @@ impl<T: Transport, S: System> Node<T, S> {
         request_id_str: &str,
         reason: Option<String>,
     ) -> Result<CtlResponse, WireError> {
+        let write = self.roster_write.lock().await;
         let root = self.admin_key()?;
         let req_id = RequestId::from_hex(request_id_str)
             .ok_or_else(|| err(ErrorCode::InvalidInput, "request_id 应为 32 位十六进制字符"))?;
-        let discovery_url = self.enrollment.borrow().provider_url();
         if !self.enrollment.borrow().queue.records.contains_key(&req_id) {
             self.sync_enrollment_requests(&root, root.public()).await?;
         }
 
-        let now = self.system.now();
-
-        let record = {
-            let mut state = self.enrollment.borrow_mut();
-            let mut updated = state.clone();
-            let (decision, record) = updated.queue.reject(
-                req_id, reason.unwrap_or_default(), self.me(), &root, &root.public(), now,
-            ).map_err(map_enroll_err)?;
-            updated.remember_decision(decision, &record, discovery_url);
-            updated.save(&self.system)?;
-            *state = updated;
-            record
-        };
+        let record = self.reject_pending_enrollment(
+            &write, req_id, reason.unwrap_or_default(), &root, self.system.now(),
+        )?;
+        drop(write);
 
         let delivery_error = self.send_enrollment_decision(req_id).await.err();
         let delivered = delivery_error.is_none();
@@ -837,6 +804,66 @@ impl<T: Transport, S: System> Node<T, S> {
             delivered,
             delivery_error,
         }))
+    }
+
+    // Authorization and queue consumption must be in the same roster transaction.
+    fn approve_pending_enrollment(
+        &self,
+        _write: &tokio::sync::MutexGuard<'_, ()>,
+        req_id: RequestId,
+        override_name: Option<String>,
+        root: &SecretKey,
+        roster: &nexus_core_proto::roster::Roster,
+        now: Timestamp,
+    ) -> Result<(nexus_core_proto::roster::SignedRoster, EnrollmentRecord), WireError> {
+        let mut grant_id = [0u8; 16];
+        self.system.random(&mut grant_id);
+        let discovery_url = self.enrollment.borrow().provider_url();
+        let (signed_roster, record) = {
+            let mut state = self.enrollment.borrow_mut();
+            let mut updated = state.clone();
+            let (decision, signed_roster, record) = updated.queue.approve(
+                req_id,
+                override_name,
+                self.me(),
+                root,
+                roster,
+                self.addr_hints(),
+                GrantId(grant_id),
+                DEFAULT_GRANT_TTL_MS,
+                now,
+            ).map_err(map_enroll_err)?;
+            updated.remember_decision(decision, &record, discovery_url);
+            updated.save(&self.system)?;
+            *state = updated;
+            (signed_roster, record)
+        };
+
+        self.adopt_roster(&signed_roster)?;
+        if !record.addr_hint.is_empty() {
+            let _ = self.learn_hints(&vec![(record.device_id, record.addr_hint.clone())]);
+        }
+        Ok((signed_roster, record))
+    }
+
+    fn reject_pending_enrollment(
+        &self,
+        _write: &tokio::sync::MutexGuard<'_, ()>,
+        req_id: RequestId,
+        reason: String,
+        root: &SecretKey,
+        now: Timestamp,
+    ) -> Result<EnrollmentRecord, WireError> {
+        let discovery_url = self.enrollment.borrow().provider_url();
+        let mut state = self.enrollment.borrow_mut();
+        let mut updated = state.clone();
+        let (decision, record) = updated.queue.reject(
+            req_id, reason, self.me(), root, &root.public(), now,
+        ).map_err(map_enroll_err)?;
+        updated.remember_decision(decision, &record, discovery_url);
+        updated.save(&self.system)?;
+        *state = updated;
+        Ok(record)
     }
 
     async fn send_enrollment_decision(&self, id: RequestId) -> Result<(), String> {

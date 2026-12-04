@@ -104,17 +104,20 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     pub(crate) async fn enrollment_approver_inbox(&self, peer: NodeId) -> Result<EnrollmentApproverInbox, WireError> {
-        let _before_sync = self.active_approver(peer)?;
-        let result = self.enrollment_list().await?;
-        // Authoritative recheck after discovery I/O; a concurrent revoke must not disclose a queue.
+        let before_sync = self.active_approver(peer)?;
+        let root = self.admin_key()?;
+        self.sync_enrollment_requests(&root, before_sync.grant.network).await?;
+        // Authoritative recheck and a fresh queue view: a concurrent decision,
+        // revoke, or re-grant must not make a stale request actionable.
         let _write = self.roster_write.lock().await;
         let after_sync = self.active_approver(peer)?;
-        let CtlResponse::EnrollmentList(report) = result else {
-            return Err(internal("入网请求响应格式不匹配"));
-        };
+        if before_sync.grant.id != after_sync.grant.id {
+            return Err(err(ErrorCode::Denied, "入网审批授权已更改，请刷新"));
+        }
         let now = self.system.now();
-        let pending = report.records.into_iter().filter(|r| {
-            r.status == EnrollmentStatus::Pending && r.expires_at.0 > now.0 && r.device_id != peer
+        let pending = self.enrollment.borrow().queue.list().into_iter().filter(|r| {
+            r.network_id == after_sync.grant.network && r.status == EnrollmentStatus::Pending
+                && r.expires_at.0 > now.0 && r.device_id != peer
         }).map(|r| EnrollmentApproverPending {
             request_id: r.request_id, device: r.device_name, platform: r.platform,
             fingerprint: r.fingerprint, expires_at: r.expires_at,
