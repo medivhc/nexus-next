@@ -62,8 +62,11 @@ final class NetworkProfiles {
     private static String label(String input) throws IOException {
         if (input == null) throw new IOException("Missing Nexus profile name");
         String value = input.trim();
-        if (value.isEmpty() || value.length() > 64 || value.chars().anyMatch(Character::isISOControl)) {
+        if (value.isEmpty() || value.length() > 64) {
             throw new IOException("Invalid Nexus profile name");
+        }
+        for (int i = 0; i < value.length(); i++) {
+            if (Character.isISOControl(value.charAt(i))) throw new IOException("Invalid Nexus profile name");
         }
         return value;
     }
@@ -87,7 +90,11 @@ final class NetworkProfiles {
         List<Profile> profiles = new ArrayList<>();
         if (entries.length > MAX_PROFILES) throw new IOException("Too many Nexus network profiles");
         for (String id : entries) {
-            if (!safeId(id) || profiles.stream().anyMatch(profile -> profile.id.equals(id))) {
+            boolean duplicate = false;
+            for (Profile existing : profiles) {
+                if (existing.id.equals(id)) { duplicate = true; break; }
+            }
+            if (!safeId(id) || duplicate) {
                 throw new IOException("Invalid or duplicate Nexus profile ID");
             }
             String network = props.getProperty(id + ".network", "");
