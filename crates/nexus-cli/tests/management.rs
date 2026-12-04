@@ -56,6 +56,17 @@ scenario! {
         let body = tokio::task::spawn_blocking(move || nexus_testkit::http_get(port, "/")).await.unwrap().unwrap();
         assert_eq!(body, "hello from home");
 
+        w.cli_ok("laptop", &["dns", "add", "--id", "block-proof", "--domain-exact", "private-proof.test", "--block"]).await;
+        let dns = query(&ctl, Request::DnsRules {}).await.unwrap();
+        assert_eq!(dns["rules"][0]["id"], "block-proof");
+        assert_eq!(dns["rules"][0]["action"], "BlockNxdomain");
+        let result = query(&ctl, Request::DnsExplain { domain: "private-proof.test.".into() }).await.unwrap();
+        assert_eq!(result["result"]["BlockedNxdomain"]["rule_id"], "block-proof");
+        assert_eq!(result["source"], "predicted");
+        let private = query(&ctl, Request::DnsExplain { domain: "web.home.internal".into() }).await.unwrap();
+        assert_eq!(private["result"], "PrivateInternal");
+        assert_eq!(query(&ctl, Request::DnsExplain { domain: "https://wrong.test:443".into() }).await.unwrap_err().code, "invalid_input");
+
         // Route edit preview is read-only; changed current rules invalidate it.
         let rule = json!({"match_kind":"domain_exact","value":"proof.test","action":{"kind":"reject"}});
         let preview = query(&ctl, request(json!({"operation":"rule_preview","rule":rule}))).await.unwrap();

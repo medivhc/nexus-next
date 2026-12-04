@@ -44,6 +44,8 @@ pub enum Request {
     ServiceHealth { device: String, service: String, probe: bool },
     Flows {},
     RoutePreview { target: String },
+    DnsRules {},
+    DnsExplain { domain: String },
     RouteAudit {},
     Routes {},
     RulePreview { rule: RuleDraft },
@@ -304,6 +306,18 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
                 return Err(Error::new("invalid_input", "目标应为主机名或地址及端口"));
             }
             CtlRequest::RouteExplain { target }
+        }
+        Request::DnsRules {} => CtlRequest::DnsRuleList,
+        Request::DnsExplain { domain } => {
+            let trimmed = domain.trim();
+            let plain = trimmed.strip_suffix('.').unwrap_or(trimmed);
+            if plain.len() > 253 || !plain.split('.').all(|label| {
+                !label.is_empty() && label.len() <= 63 && !label.starts_with('-') && !label.ends_with('-')
+                    && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            }) {
+                return Err(Error::new("invalid_input", "请输入纯域名，不带协议、端口或路径（国际域名请使用 Punycode）"));
+            }
+            CtlRequest::DnsExplain { domain: plain.to_owned() }
         }
         Request::RouteAudit {} => CtlRequest::RouteAudit,
         Request::Routes {} => return list_routes_with_hits(ctl).await,
@@ -1073,6 +1087,10 @@ async fn read<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<Value, Error> {
         }
         CtlResponse::FlowDecisions(flows) => Ok(json!({ "source": "observed", "flows": flows })),
         CtlResponse::Explained(explanation) => Ok(json!({ "source": "predicted", "explanation": explanation })),
+        CtlResponse::DnsRules(rules) => Ok(json!({ "rules": rules.into_iter().map(|rule| {
+            json!({ "id": rule.id, "matcher": rule.matcher.to_string(), "action": rule.action })
+        }).collect::<Vec<_>>() })),
+        CtlResponse::DnsExplained(result) => Ok(json!({ "source": "predicted", "result": result })),
         CtlResponse::RouteAudit(audit) => Ok(json!({ "source": "predicted", "audit": audit })),
         CtlResponse::Routes(rules) => {
             let rules: Vec<_> = rules.iter().enumerate()

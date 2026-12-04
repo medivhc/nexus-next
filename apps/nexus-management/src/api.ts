@@ -64,6 +64,11 @@ export interface ServiceHealth {
   source?: string | null;
 }
 
+export type DnsAction = "Allow" | "BlockNxdomain" | "BlockNodata" | { Override: { ips: string[]; ttl: number } };
+export type DnsDecision = "PrivateInternal" | "Default" | { Allowed: { rule_id: string } }
+  | { BlockedNxdomain: { rule_id: string } } | { BlockedNodata: { rule_id: string } }
+  | { Overridden: { rule_id: string; ips: string[]; ttl: number } };
+
 export interface Flow {
   flow_id: number | string;
   observed_at: number | null;
@@ -406,6 +411,8 @@ type Commands = {
     result: { health: ServiceHealth };
   };
   flows: { args: {}; result: { source: "observed"; flows: Flow[] } };
+  dns_rules: { args: {}; result: { rules: { id: string; matcher: string; action: DnsAction }[] } };
+  dns_explain: { args: { domain: string }; result: { source: "predicted"; result: DnsDecision } };
   route_preview: { args: { target: string }; result: { source: "predicted"; explanation: unknown } };
   route_audit: { args: {}; result: { source: "predicted"; audit: { issues: RuleIssue[] } } };
   routes: { args: {}; result: { rules: RouteRule[] } };

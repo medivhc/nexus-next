@@ -55,6 +55,8 @@ test("browses a device, reads only its observed flow, and probes on explicit req
         observed_at: 1733000000000, state: "observed", error: null, source: "phone",
       },
       routes: { rules: [] },
+      dns_rules: { rules: [{ id: "block-proof", matcher: "exact:private-proof.test", action: "BlockNxdomain" }] },
+      dns_explain: { source: "predicted", result: { BlockedNxdomain: { rule_id: "block-proof" } } },
       rule_preview: { preview: "v1", canApply: true, index: 1, outbound: "拒绝", match: "exact:proof.test", issues: [] },
       rule_apply: { total: 1 },
       rule_rollback: { ok: true },
@@ -141,6 +143,13 @@ test("browses a device, reads only its observed flow, and probes on explicit req
     assert.match(await page.locator("main").innerText(), /实际路径\s+中继 · via-anchor/);
     await page.getByRole("textbox", { name: "按目标、应用或协议筛选" }).fill("udp");
     await page.getByText("没有匹配的连接。", { exact: true }).waitFor();
+    await page.getByRole("button", { name: "DNS 规则" }).click();
+    const dns = page.getByRole("region", { name: "本机 DNS 规则" });
+    await dns.getByText("block-proof", { exact: true }).waitFor();
+    const explanation = page.getByRole("region", { name: "DNS 规则解释" });
+    await explanation.getByLabel("域名").fill("private-proof.test");
+    await explanation.getByRole("button", { name: "解释规则" }).click();
+    await explanation.getByText(/NXDOMAIN · 规则 block-proof/).waitFor();
     await page.getByRole("button", { name: "规则诊断" }).click();
     await page.getByRole("textbox", { name: "匹配值" }).fill("proof.test");
     await page.getByRole("button", { name: "预览新规则" }).click();
