@@ -26,6 +26,9 @@ public final class NetworkProfilesTest {
         store.commitActive(NetworkProfiles.LEGACY, home.id);
         NetworkProfiles reopened = new NetworkProfiles(root);
         check(reopened.snapshot().activeId.equals(home.id), "selection must persist");
+        NetworkProfiles.Selection selected = reopened.activeSelection();
+        check(selected.profile.id.equals(home.id) && selected.dataDir.equals(reopened.dataDir(home.id)),
+            "selected metadata and directory must describe the same profile");
         check(reopened.snapshot().profile(work.id).deviceName.equals("工作手机"), "per-network device name");
         try {
             reopened.commitActive(NetworkProfiles.LEGACY, work.id);
@@ -36,6 +39,26 @@ public final class NetworkProfilesTest {
             throw new AssertionError("unknown ID must not resolve a path");
         } catch (IOException expected) { }
         check(Files.readString(keySentinel).equals("TEST KEY SENTINEL"), "legacy identity must remain intact");
+
+        Path workDir = reopened.dataDir(work.id);
+        Files.delete(workDir);
+        try {
+            reopened.commitActive(home.id, work.id);
+            throw new AssertionError("cannot select a missing profile directory");
+        } catch (IOException expected) { }
+        check(reopened.activeSelection().profile.id.equals(home.id), "retain the original selection");
+        Path homeDir = reopened.dataDir(home.id);
+        Files.delete(homeDir);
+        Files.createSymbolicLink(homeDir, root);
+        try {
+            reopened.activeSelection();
+            throw new AssertionError("must not use a symlink or fall back to the legacy identity");
+        } catch (IOException expected) { }
+        Files.delete(homeDir);
+        try {
+            reopened.activeSelection();
+            throw new AssertionError("must not start with an empty replacement identity");
+        } catch (IOException expected) { }
 
         Files.writeString(root.resolve(NetworkProfiles.INDEX), "version=1\nactive=../outside\nids=../outside\n");
         try {

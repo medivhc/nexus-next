@@ -5,6 +5,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
@@ -55,6 +56,17 @@ final class NetworkProfiles {
         }
     }
 
+    /** A single index read pins both the selected identity and its data directory. */
+    static final class Selection {
+        final Profile profile;
+        final Path dataDir;
+
+        Selection(Profile profile, Path dataDir) {
+            this.profile = profile;
+            this.dataDir = dataDir;
+        }
+    }
+
     private static boolean safeId(String id) {
         return LEGACY.equals(id) || (id != null && id.matches("[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}"));
     }
@@ -73,9 +85,12 @@ final class NetworkProfiles {
 
     private Snapshot read() throws IOException {
         Path index = root.resolve(INDEX);
-        if (Files.notExists(index)) {
+        if (Files.notExists(index, LinkOption.NOFOLLOW_LINKS)) {
             // Existing installs keep their original data directory and current identity.
             return new Snapshot(LEGACY, Collections.singletonList(new Profile(LEGACY, "", "")));
+        }
+        if (!Files.isRegularFile(index, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("Invalid Nexus profile index");
         }
         Properties props = new Properties();
         try (InputStream in = Files.newInputStream(index)) {
@@ -117,9 +132,37 @@ final class NetworkProfiles {
 
     Path dataDir(String id) throws IOException {
         synchronized (NetworkProfiles.class) {
-            read().profile(id);
-            return LEGACY.equals(id) ? root : root.resolve("network-profiles").resolve(id);
+            return checkedDataDir(read().profile(id));
         }
+    }
+
+    Selection activeSelection() throws IOException {
+        synchronized (NetworkProfiles.class) {
+            Snapshot current = read();
+            Profile active = current.profile(current.activeId);
+            return new Selection(active, checkedDataDir(active));
+        }
+    }
+
+    private Path checkedDataDir(Profile profile) throws IOException {
+        if (LEGACY.equals(profile.id)) return root;
+        Path parent = root.resolve("network-profiles");
+        Path directory = parent.resolve(profile.id);
+        if (!Files.isDirectory(parent, LinkOption.NOFOLLOW_LINKS)
+                || !Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) {
+            // Starting native runtime here would otherwise create a fresh device identity.
+            throw new IOException("Nexus profile data directory is missing or invalid");
+        }
+        return directory;
+    }
+
+    private Path profileParent() throws IOException {
+        Path parent = root.resolve("network-profiles");
+        if (Files.notExists(parent, LinkOption.NOFOLLOW_LINKS)) Files.createDirectory(parent);
+        if (!Files.isDirectory(parent, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("Nexus profile data directory is missing or invalid");
+        }
+        return parent;
     }
 
     Profile create(String networkName, String deviceName) throws IOException {
@@ -127,8 +170,7 @@ final class NetworkProfiles {
             Snapshot old = read();
             if (old.profiles.size() >= MAX_PROFILES) throw new IOException("Too many Nexus network profiles");
             Profile profile = new Profile(UUID.randomUUID().toString(), label(networkName), label(deviceName));
-            Path parent = root.resolve("network-profiles");
-            Files.createDirectories(parent);
+            Path parent = profileParent();
             Path sandbox = parent.resolve(profile.id);
             Files.createDirectory(sandbox);
             List<Profile> updated = new ArrayList<>(old.profiles);
@@ -151,7 +193,7 @@ final class NetworkProfiles {
     void commitActive(String expectedId, String newId) throws IOException {
         synchronized (NetworkProfiles.class) {
             Snapshot old = read();
-            old.profile(newId);
+            checkedDataDir(old.profile(newId));
             if (!old.activeId.equals(expectedId)) throw new IOException("Nexus profile changed during switch");
             if (!old.activeId.equals(newId)) write(new Snapshot(newId, old.profiles));
         }
