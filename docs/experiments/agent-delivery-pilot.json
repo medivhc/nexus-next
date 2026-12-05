@@ -68,6 +68,43 @@
       "human_reviews": null,
       "integration_rework_count": null,
       "agent_cost_units": null
+    },
+    {
+      "id": "approval-method-case",
+      "arm": "B",
+      "stratum": "security-sensitive-multi-layer-feature",
+      "comparable_to_pilot_001": false,
+      "pr": 109,
+      "base_sha": "db8453777864ba125bcf87e048a69fa1d54ecdbc",
+      "submitted_sha": "aab36f05c1adbc792f3395f12879a5eb68cd837b",
+      "goal": "Approve ordinary enrollment from Android emulator; separate applicant actually joins under expected signer",
+      "delivered": false,
+      "timestamps": {
+        "started": null,
+        "submitted": "2026-12-05T02:24:04Z",
+        "first_useful_feedback": null,
+        "ready_to_deliver": null
+      },
+      "human_reviews": null,
+      "integration_rework_count": null,
+      "agent_cost_units": null,
+      "independent_review": {
+        "confirmed_field_semantics": [
+          "service owner is admin",
+          "observation source is the applicant"
+        ],
+        "hypotheses": [
+          "SAS accessibility focus may land on label",
+          "unconditional Back may close the page"
+        ],
+        "added_evidence": [
+          "pending until confirmation",
+          "matches expected signer identity"
+        ],
+        "candidate_sha": "8f1d9a4b8ec7674d285d5679b4d050c5998b48a2",
+        "runtime_findings_confirmed": false
+      },
+      "evidence": "https://github.com/medivhc/nexus-next/actions/runs/47467307785"
     }
   ]
 }
