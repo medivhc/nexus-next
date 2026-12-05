@@ -9,7 +9,10 @@ import time
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "target/ci-case-cost"
 OUT.mkdir(parents=True, exist_ok=True)
-BASE = ["cargo", "test", "--locked", "-p", "nexus-cli", "--test", "l2_sim_shadow"]
+# Apply only to the CLI package in the shadow run; keep production and dependencies unchanged.
+BASE = ["cargo", "--config", "profile.dev.package.nexus-cli.debug=1",
+        "--config", "profile.dev.package.nexus-cli.opt-level=0",
+        "test", "--locked", "-p", "nexus-cli", "--test", "l2_sim_shadow"]
 EXPECTED = json.loads((ROOT / "tools/ci_l2_shadow_inventory.json").read_text())
 
 def run(stage, suffix, capture=False):
@@ -26,9 +29,17 @@ def run(stage, suffix, capture=False):
         print(contents[-8000:], flush=True)
         raise SystemExit(result.returncode)
     if stage == "bundle_compile_link":
+        dirty = []
         for line in contents.splitlines():
-            if "Compiling " in line or "Finished " in line or "Executable " in line:
-                print("CI_CASE_COST_BUILD " + line.strip(), flush=True)
+            if not line.startswith("{"):
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if row.get("reason") == "compiler-artifact" and not row.get("fresh"):
+                dirty.append([row["target"]["name"], row["target"]["kind"]])
+        print("CI_CASE_COST_BUILD " + json.dumps(dirty), flush=True)
     if stage == "bundle_execution":
         for line in contents.splitlines():
             if "test result:" in line:
@@ -36,7 +47,7 @@ def run(stage, suffix, capture=False):
     if capture:
         return set(re.findall(r"(?m)^([\w:]+): test$", contents))
 
-run("bundle_compile_link", ["--no-run", "--timings"])
+run("bundle_compile_link", ["--no-run", "--timings", "--message-format=json-render-diagnostics"])
 listed = run("bundle_inventory", ["--", "sim", "--list", "--format", "terse"], capture=True)
 ignored = run("bundle_ignored", ["--", "sim", "--list", "--format", "terse", "--ignored"], capture=True)
 for label, actual in (("all", listed), ("ignored", ignored)):
