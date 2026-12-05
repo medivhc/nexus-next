@@ -106,7 +106,11 @@ def main():
                              "listen_port": ports[k]} for k in ports],
             }, root)
             preview = route("preview-unified", plan)
-            assert preview["dry_run"] is True and preview["outlet_count"] == 2
+            assert preview["dry_run"] is True and preview["active"] is False
+            assert preview["outbound_verified"] is False
+            assert len(preview["rules"]) == 2, preview
+            for rule, name in zip(preview["rules"], ("B", "A")):
+                assert f"127.0.0.1:{ports[name]}" in json.dumps(rule), rule
             assert route("unified-status")["active"] is False
             try:
                 require_fixed_outbound("/usr/bin/true", env)
