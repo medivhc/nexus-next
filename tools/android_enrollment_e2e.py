@@ -387,13 +387,20 @@ def check_profile_enrollment(stack, args, work, device, old_admin, original_rela
     tap("SecondFixture · second-phone")
     tap("忘记此网络")
     tap("确认忘记")
-    wait_for("仅移除本机第二网络身份", lambda: shows("已忘记本机保存的网络。"), timeout=35)
+    # MainActivity reports the outcome in a transient Toast, not an accessible
+    # dialog. Require durable evidence from the on-device index and directory.
+    def local_profile_removed():
+        current = device.shell("cat", index)
+        return "active=legacy" in current and profile not in current and not device.shell(
+            "sh", "-c", f"test -e {staged_dir} && echo exists", check=False,
+        )
+
+    wait_for("仅移除本机第二网络身份", local_profile_removed, timeout=35)
     forgotten = device.shell("cat", index)
     assert "active=legacy" in forgotten and profile not in forgotten and no_vpn()
     assert not device.shell("sh", "-c", f"test -e {staged_dir} && echo exists", check=False)
     assert device.shell("sha256sum", f"{DATA}/device_key.bin", f"{DATA}/root_pub.bin") == old
     assert any(row["request_id"] == record["request_id"] for row in admin("enroll", "list")["records"])
-    tap("知道了")
     print("PASS(android-profile-forget): cancel preserves; confirm removes only the inactive local profile")
     device.shell(
         "am", "start", "-W", "-f", "0x10008000", "-n", f"{APP}/.Automation",
