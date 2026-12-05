@@ -73,3 +73,5 @@
 ### 共享检查已恢复，审批仍待模拟器实证
 
 旧 `8f1d9a4` 的模拟器运行被新提交替换，不能拿取消当失败或通过。最新 `6851c160` 带入 #120 的共享 R142 浏览器同步修复，不改审批代码。[Ubuntu 桌面](https://github.com/medivhc/nexus-next/actions/runs/47470395126/job/145517387051)、[标准浏览器](https://github.com/medivhc/nexus-next/actions/runs/47470394983/job/145517533894) 通过。[同提交的 Android 作业](https://github.com/medivhc/nexus-next/actions/runs/47470395126/job/145517387088) 在 03:11 UTC 检查时仍运行；桌面结果不能代替手机裁决、签发与入网。
+
+[该轮 Android 作业](https://github.com/medivhc/nexus-next/actions/runs/47470395126/job/145517387088)最终确认：真实申请依旧可读，失败收敛到完整校验串输入框没有被夹具验证为获得焦点，未发出裁决。独立复核提前指出了焦点风险，复跑证实其所在步骤；还没证实是 WebView 无障碍树、控件离屏或实际没有聚焦。[`b7046b16`](https://github.com/medivhc/nexus-next/commit/b7046b16a707aef438739807e2d89c67a2a7f3ff)对展开后的校验框做滚动和聚焦，并加不含凭据的布尔诊断，保留签发与入网判据。功能和效率结论仍未外推。
