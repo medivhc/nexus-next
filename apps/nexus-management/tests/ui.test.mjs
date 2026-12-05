@@ -300,7 +300,7 @@ test("manages enrollment invite, request, five-state queue, approve/reject/revok
           window.testRequests.push(envelope);
           const reply = { id, ok: true, data: null };
           if (request.operation === "devices") {
-            reply.data = window.testSignerKnown ? data.devices :
+            reply.data = window.testSignerKnown !== false ? data.devices :
               { ...data.devices, devices: data.devices.devices.filter((device) => device.role !== "admin") };
           } else if (request.operation === "enrollment_grant_set") {
             if (!request.confirmed || request.device_id !== "member-id") throw new Error("unexpected grant");
@@ -456,6 +456,8 @@ test("manages enrollment invite, request, five-state queue, approve/reject/revok
     await grants.getByRole("button", { name: "确认撤销审批权" }).click();
     await grants.getByText("已撤销入网审批权。").waitFor();
     const delegated = page.getByRole("region", { name: "受委托审批普通设备" });
+    await page.evaluate(() => { window.testSignerKnown = false; });
+    await delegated.getByRole("button", { name: "刷新签发设备" }).click();
     await delegated.getByText("当前名册未报告管理员设备。", { exact: true }).waitFor();
     await page.evaluate(() => { window.testSignerKnown = true; });
     await delegated.getByRole("button", { name: "刷新签发设备" }).click();
