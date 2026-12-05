@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Runs only on a disposable hosted runner; never accepts a device serial.
 set -euo pipefail
-mode=${1:?choose apk, profiles, approval, or both}
-case "$mode" in apk|profiles|approval|both) ;; *) exit 2 ;; esac
+mode=${1:?choose apk, profiles, approval, notice, or both}
+case "$mode" in apk|profiles|approval|notice|both) ;; *) exit 2 ;; esac
 if [[ "$mode" != apk ]]; then
   test "${GITHUB_ACTIONS:-}" = true
   if [[ "$mode" = profiles || "$mode" = both ]]; then grep -Fq -- --profile-enrollment tools/android_enrollment_e2e.py; fi
-  if [[ "$mode" = approval || "$mode" = both ]]; then grep -Fq -- --delegated-notice tools/android_enrollment_e2e.py; fi
+  if [[ "$mode" = approval || "$mode" = both ]]; then grep -Fq -- --delegated-approval tools/android_enrollment_e2e.py; fi
+  if [[ "$mode" = notice ]]; then grep -Fq -- --delegated-notice tools/android_enrollment_e2e.py; fi
 fi
 sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:?Android SDK is required}}
 manager=$(find -L "$sdk/cmdline-tools" -path '*/bin/sdkmanager' -type f | sort -V | tail -1)
@@ -62,5 +63,6 @@ run_one() {
 }
 status=0
 if [[ "$mode" = profiles || "$mode" = both ]]; then run_one --profile-enrollment profiles || status=1; fi
-if [[ "$mode" = approval || "$mode" = both ]]; then run_one --delegated-notice approval || status=1; fi
+if [[ "$mode" = approval || "$mode" = both ]]; then run_one --delegated-approval approval || status=1; fi
+if [[ "$mode" = notice ]]; then run_one --delegated-notice notice || status=1; fi
 exit "$status"

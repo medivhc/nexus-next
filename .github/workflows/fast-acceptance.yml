@@ -22,6 +22,7 @@ on:
           - android-apk
           - android-profiles
           - android-approval
+          - android-notice
 
 permissions:
   contents: read
@@ -56,6 +57,7 @@ jobs:
               android-apk) android=apk ;;
               android-profiles) android=profiles ;;
               android-approval) android=approval ;;
+              android-notice) android=notice ;;
               *) exit 2 ;;
             esac
           else
@@ -70,9 +72,9 @@ jobs:
               android=apk
               if test -f tools/android_enrollment_e2e.py; then
                 if grep -Fq -- --profile-enrollment tools/android_enrollment_e2e.py &&
-                    grep -Fq -- --delegated-notice tools/android_enrollment_e2e.py; then android=both
+                    grep -Fq -- --delegated-approval tools/android_enrollment_e2e.py; then android=both
                 elif grep -Fq -- --profile-enrollment tools/android_enrollment_e2e.py; then android=profiles
-                elif grep -Fq -- --delegated-notice tools/android_enrollment_e2e.py; then android=approval
+                elif grep -Fq -- --delegated-approval tools/android_enrollment_e2e.py; then android=approval
                 fi
               fi
             fi
