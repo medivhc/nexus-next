@@ -260,6 +260,41 @@ scenario! {
 }
 
 scenario! {
+    name: native_enrollment_grants_require_local_admin_and_stable_device_identity,
+    covers: "R122, R121",
+    nodes: ["admin", "phone"],
+    sim: (pending "the native adapter opens an operating-system control endpoint"),
+    real: yes,
+    run: |w: World| async move {
+        w.network("admin", &["phone"]).await;
+        let admin = UnixCtl::new(&w.data_dir("admin"), None);
+        let phone = UnixCtl::new(&w.data_dir("phone"), None);
+        let list = query(&admin, Request::Devices {}).await.unwrap();
+        let phone_id = list["devices"].as_array().unwrap().iter()
+            .find(|row| row["name"] == "phone").unwrap()["id"].as_str().unwrap();
+        let mutate = |confirmed, days| request(json!({
+            "operation": "enrollment_grant_set", "device_id": phone_id, "days": days, "confirmed": confirmed
+        }));
+        let admin_id = list["devices"].as_array().unwrap().iter()
+            .find(|row| row["name"] == "admin").unwrap()["id"].as_str().unwrap();
+        let invalid_target = request(json!({
+            "operation": "enrollment_grant_set", "device_id": admin_id, "days": 1, "confirmed": true
+        }));
+        assert!(query(&admin, invalid_target).await.is_err());
+        assert!(query(&admin, mutate(false, Some(1))).await.is_err());
+        assert!(query(&admin, mutate(true, Some(31))).await.is_err());
+        assert!(query(&phone, mutate(true, Some(1))).await.is_err());
+        assert!(query(&phone, Request::EnrollmentGrants {}).await.is_err());
+        assert_eq!(query(&admin, Request::EnrollmentGrants {}).await.unwrap(), json!({"grants":[]}));
+        let granted = query(&admin, mutate(true, Some(1))).await.unwrap();
+        assert_eq!(granted["grants"][0]["device_id"], phone_id);
+        assert!(granted["grants"][0]["expires_at"].as_u64().is_some());
+        assert!(granted["grants"][0].get("secret").is_none());
+        assert_eq!(query(&admin, mutate(true, None)).await.unwrap(), json!({"grants":[]}));
+    }
+}
+
+scenario! {
     name: native_management_publishes_confirmed_loopback_service_without_overwriting,
     covers: "R37, R121",
     nodes: ["home", "laptop"],
@@ -304,5 +339,82 @@ scenario! {
         assert_ne!(current, revision);
         assert_eq!(query(&owner, cancel(current, true)).await.unwrap(), json!({"name":"local-web", "removed":true}));
         assert_eq!(query(&owner, list()).await.unwrap()["services"], json!([]));
+    },
+}
+
+scenario! {
+    name: unified_cli_activates_valid_snapshot_via_owner_and_survives_daemon_restart,
+    covers: "R100, R107",
+    nodes: ["laptop"],
+    sim: (pending "requires the real daemon and a persistent filesystem"),
+    real: yes,
+    run: |w: World| async move {
+        w.network("laptop", &[]).await;
+        let input = w.data_dir("laptop").join("unified-test.json");
+        let invalid = w.data_dir("laptop").join("invalid-test.json");
+        std::fs::write(&input, br#"{"rules":["DOMAIN,jp.test,JP","MATCH,REJECT"],"fixed_socks5":[{"group":"JP","address":"127.0.0.1:18081"}]}"#).unwrap();
+        std::fs::write(&invalid, br#"{"rules":["MATCH,missing"],"fixed_socks5":[]}"#).unwrap();
+        let input = input.to_str().unwrap();
+        let invalid = invalid.to_str().unwrap();
+
+        assert_eq!(w.cli_ok("laptop", &["route", "preview-unified", input]).await["dry_run"], true);
+        assert_eq!(w.cli_ok("laptop", &["route", "unified-status"]).await["active"], false);
+        let issued = w.cli_ok("laptop", &["agent", "issue", "--label", "route-reader", "--grant", "node.info@**", "--ttl", "1h"]).await;
+        let credential = issued["credential"].as_str().unwrap();
+        let denied = w.cli("laptop", &["--agent", credential, "route", "enable-unified", input, "--json"]).await;
+        assert_eq!(denied.code, 105, "owner-only control: {}", denied.stderr);
+        let activated = w.cli_ok("laptop", &["route", "enable-unified", input]).await;
+        assert_eq!(activated["active"], true);
+        assert_eq!(activated["rules"], 1);
+        assert_eq!(activated["outbound_verified"], false);
+
+        assert_ne!(w.cli("laptop", &["route", "enable-unified", invalid]).await.code, 0);
+        w.restart("laptop", &["--local-only"]).await;
+        assert_eq!(w.cli_ok("laptop", &["route", "unified-status"]).await["active"], true);
+        let explicit = w.cli_ok("laptop", &["route", "explain", "jp.test:443"]).await;
+        assert_eq!(explicit["unified"], true);
+        assert_eq!(explicit["unified_rule"], 1);
+        let fallback = w.cli_ok("laptop", &["route", "explain", "unmatched.test:443"]).await;
+        assert_eq!(fallback["unified"], true);
+        assert!(fallback["unified_rule"].is_null());
+        assert_eq!(w.cli_ok("laptop", &["route", "disable-unified"]).await["active"], false);
+        w.restart("laptop", &["--local-only"]).await;
+        assert_eq!(w.cli_ok("laptop", &["route", "unified-status"]).await["active"], false);
+    }
+}
+
+scenario! {
+    name: native_unified_route_preview_matches_cli_without_enabling_anything,
+    covers: "R100, R107",
+    nodes: ["laptop"],
+    sim: (pending "uses the native owner control socket"),
+    real: yes,
+    run: |w: World| async move {
+        let ctl = UnixCtl::new(&w.data_dir("laptop"), None);
+        let status = || request(json!({"operation":"unified_route_status"}));
+        let preview = |plan: serde_json::Value| request(json!({"operation":"unified_route_preview","plan":plan.to_string()}));
+        assert_eq!(query(&ctl, status()).await.unwrap()["active"], false);
+        let case = json!({"rules":["DOMAIN,example.test,JP","MATCH,REJECT"],
+            "fixed_socks5":[{"group":"JP","address":"127.0.0.1:18081"}]});
+        let result = query(&ctl, preview(case.clone())).await.unwrap();
+        assert_eq!(result["dry_run"], true);
+        assert_eq!(result["rule_count"], 1);
+        assert_eq!(result["outlet_count"], 1);
+        let apply = |plan: serde_json::Value, token: &str, confirmed| request(json!({
+            "operation":"unified_route_apply","plan":plan.to_string(),"preview":token,"confirmed":confirmed}));
+        let token = result["preview"].as_str().unwrap();
+        assert!(query(&ctl, apply(case.clone(), token, false)).await.is_err());
+        let mut changed = case.clone();
+        changed["rules"][0] = json!("DOMAIN,different.test,JP");
+        assert_eq!(query(&ctl, apply(changed, token, true)).await.unwrap_err().code, "preview_stale");
+        w.cli_ok("laptop", &["route", "disable-unified"]).await;
+        assert_eq!(query(&ctl, apply(case.clone(), token, true)).await.unwrap_err().code, "preview_stale");
+        let fresh = query(&ctl, preview(case.clone())).await.unwrap();
+        let mut bad = case.clone();
+        bad["fixed_socks5"][0]["address"] = json!("0.0.0.0:1080");
+        assert!(query(&ctl, preview(bad)).await.is_err());
+        assert_eq!(query(&ctl, status()).await.unwrap()["active"], false);
+        query(&ctl, apply(case, fresh["preview"].as_str().unwrap(), true)).await.unwrap();
+        assert_eq!(query(&ctl, status()).await.unwrap()["active"], true);
     },
 }

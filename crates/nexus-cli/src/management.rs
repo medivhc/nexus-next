@@ -49,6 +49,9 @@ pub enum Request {
     ServiceHealth { device: String, service: String, probe: bool },
     Flows {},
     RoutePreview { target: String },
+    UnifiedRouteStatus {},
+    UnifiedRoutePreview { plan: String },
+    UnifiedRouteApply { plan: String, preview: String, confirmed: bool },
     RouteAudit {},
     Routes {},
     RulePreview { rule: RuleDraft },
@@ -71,6 +74,15 @@ pub enum Request {
     },
     EnrollmentStatus { request_id: Option<String> },
     EnrollmentList {},
+    EnrollmentGrants {},
+    EnrollmentGrantSet { device_id: String, days: Option<u32>, confirmed: bool },
+    EnrollmentApproverInbox { signer: String },
+    EnrollmentApproverSubmit {
+        signer: String,
+        request_id: String,
+        approve: bool,
+        sas: Option<nexus_wire::EnrollmentSas>,
+    },
     EnrollmentApprove { request_id: String, name: Option<String> },
     EnrollmentReject { request_id: String, reason: Option<String> },
     EnrollmentRevoke { device: String, reason: Option<String> },
@@ -352,6 +364,19 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
             }
             CtlRequest::RouteExplain { target }
         }
+        Request::UnifiedRouteStatus {} => CtlRequest::UnifiedRoutesStatus,
+        Request::UnifiedRoutePreview { plan } =>
+            return unified_route_preview(ctl, &plan).await.map(|(_, _, _, value)| value),
+        Request::UnifiedRouteApply { plan, preview, confirmed } => {
+            if !confirmed {
+                return Err(Error::new("invalid_input", "请确认计划会改变流量走向且可能中断受影响连接"));
+            }
+            let (input, epoch, revision, seen) = unified_route_preview(ctl, &plan).await?;
+            if seen["preview"] != preview {
+                return Err(Error::new("preview_stale", "计划或本机策略发生变化，请重新预检"));
+            }
+            CtlRequest::UnifiedRoutesSetIfCurrent { epoch, revision, input }
+        }
         Request::RouteAudit {} => CtlRequest::RouteAudit,
         Request::Routes {} => return list_routes_with_hits(ctl).await,
         Request::RouteDefault {} => CtlRequest::RouteDefaultShow,
@@ -390,6 +415,39 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
                 return Err(Error::new("preview_stale", "应用规则已变化，请刷新后再删除"));
             }
             CtlRequest::RouteAppRm { index }
+        }
+        Request::EnrollmentGrants {} => CtlRequest::EnrollmentApproverManage(nexus_wire::EnrollmentApproverCommand::List),
+        Request::EnrollmentGrantSet { device_id, days, confirmed } => {
+            use nexus_wire::EnrollmentApproverCommand as Command;
+            if !confirmed {
+                return Err(Error::new("invalid_input", "请确认入网审批授权或撤销"));
+            }
+            let id = device_id.parse::<nexus_core_proto::NodeId>()
+                .map_err(|_| Error::new("invalid_input", "设备公钥标识不合法"))?;
+            let device = format!("node:{id}");
+            let command = match days {
+                Some(days @ 1..=30) => Command::Grant { device, ttl_secs: u64::from(days) * 86_400 },
+                Some(_) => return Err(Error::new("invalid_input", "入网审批授权期限须在 1 到 30 天之间")),
+                None => Command::Revoke { device },
+            };
+            CtlRequest::EnrollmentApproverManage(command)
+        }
+        Request::EnrollmentApproverInbox { signer } => {
+            CtlRequest::EnrollmentApproverReadInbox { signer: approver_signer(signer)? }
+        }
+        Request::EnrollmentApproverSubmit { signer, request_id, approve, sas } => {
+            let signer = approver_signer(signer)?;
+            if request_id.len() != 32 || !request_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(Error::new("invalid_input", "入网请求编号不合法"));
+            }
+            use nexus_wire::EnrollmentApproverInput as Input;
+            let decision = match (approve, sas) {
+                (true, Some(code)) if valid_enrollment_confirmation(code.0.trim()) =>
+                    Input::Approve(nexus_wire::EnrollmentSas(code.0.trim().to_owned())),
+                (false, None) => Input::Reject,
+                _ => return Err(Error::new("invalid_input", "批准需要申请设备上完整的 XXXX-XXXX 校验串")),
+            };
+            CtlRequest::EnrollmentApproverSubmit { signer, request_id, decision }
         }
         Request::EnrollmentInvite { ttl_secs, discovery_url } => {
             let discovery_url = match discovery_url {
@@ -1155,6 +1213,7 @@ async fn read<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<Value, Error> {
         }
         CtlResponse::FlowDecisions(flows) => Ok(json!({ "source": "observed", "flows": flows })),
         CtlResponse::Explained(explanation) => Ok(json!({ "source": "predicted", "explanation": explanation })),
+        CtlResponse::UnifiedRoutes { active, rules } => Ok(json!({ "active": active, "rule_count": rules })),
         CtlResponse::RouteAudit(audit) => Ok(json!({ "source": "predicted", "audit": audit })),
         CtlResponse::Routes(rules) => {
             let rules: Vec<_> = rules.iter().enumerate()
@@ -1175,6 +1234,23 @@ async fn read<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<Value, Error> {
             Ok(json!({ "rules": rules }))
         }
         CtlResponse::RouteAppAdded { index, warnings } => Ok(json!({ "index": index, "warnings": warnings })),
+        CtlResponse::EnrollmentApprovers(grants) => {
+            let grants: Vec<_> = grants.into_iter().map(|row| json!({
+                "device_id": row.device_id.to_string(), "device": row.device, "expires_at": row.expires_at.0,
+            })).collect();
+            Ok(json!({"grants": grants}))
+        }
+        CtlResponse::EnrollmentApproverInbox(inbox) => {
+            let pending: Vec<_> = inbox.pending.into_iter().map(|item| json!({
+                "request_id": item.request_id.to_hex(), "device": item.device,
+                "platform": item.platform, "fingerprint": item.fingerprint, "expires_at": item.expires_at.0,
+            })).collect();
+            Ok(json!({ "pending": pending, "grant_expires_at": inbox.grant_expires_at.0 }))
+        }
+        CtlResponse::EnrollmentApproverDecision(result) => Ok(json!({
+            "request_id": result.request_id.to_hex(), "approved": result.roster_version.is_some(),
+            "delivered": result.delivered,
+        })),
         CtlResponse::EnrollmentInvite(rep) => Ok(json!({
             "invite": rep.invite,
             "network_id": rep.network_id,
@@ -1277,6 +1353,32 @@ fn optional_text(value: Option<String>, max_len: usize, msg: &'static str) -> Re
     }
 }
 
+async fn unified_route_preview<C: Ctl>(ctl: &C, plan: &str)
+    -> Result<(nexus_net_core::import::UnifiedClashInput, [u8; 16], u64, Value), Error>
+{
+    use sha2::{Digest, Sha256};
+    if plan.is_empty() || plan.len() > 128 * 1024 {
+        return Err(Error::new("invalid_input", "统一分流计划须在 128 KiB 以内"));
+    }
+    let input: nexus_net_core::import::UnifiedClashInput = serde_json::from_str(plan)
+        .map_err(|_| Error::new("invalid_input", "需要 Nexus 统一分流 JSON；不要粘贴原始订阅或凭据"))?;
+    let compiled = input.compile().map_err(|error| {
+        Error::new("invalid_input", error.rule.map_or_else(|| error.reason.to_string(),
+            |index| format!("第 {index} 条规则：{}", error.reason)))
+    })?;
+    let CtlResponse::UnifiedRouteRevision { epoch, revision } = call_local(ctl, CtlRequest::UnifiedRouteRevision).await? else {
+        return Err(Error::new("invalid_state", "无法确认运行中的策略版本，请更新本机核心"));
+    };
+    let mut digest = Sha256::new();
+    digest.update(b"nexus-unified-route-confirmation-v1");
+    digest.update(epoch);
+    digest.update(revision.to_be_bytes());
+    digest.update(plan.as_bytes());
+    let value = json!({ "dry_run": true, "rule_count": compiled.rules.len(),
+        "outlet_count": input.fixed_socks5.len(), "preview": format!("{:x}", digest.finalize()) });
+    Ok((input, epoch, revision, value))
+}
+
 pub fn identifier(value: String) -> Result<String, Error> {
     if value.is_empty() || value.len() > 128 || !value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
         return Err(Error::new("invalid_input", "设备或服务标识不合法"));
@@ -1356,6 +1458,19 @@ pub async fn open_desktop_service(
         ).await;
     });
     Ok(OpenedService { address, launched, note })
+}
+
+fn approver_signer(signer: String) -> Result<String, Error> {
+    let signer = signer.trim();
+    if signer.is_empty() || signer.len() > 128 || signer.chars().any(char::is_control) {
+        return Err(Error::new("invalid_input", "请输入本网络的签发设备名"));
+    }
+    Ok(signer.to_owned())
+}
+
+fn valid_enrollment_confirmation(value: &str) -> bool {
+    value.len() == 9 && value.as_bytes()[4] == b'-' &&
+        value.bytes().enumerate().all(|(idx, byte)| idx == 4 || byte.is_ascii_alphanumeric())
 }
 
 #[cfg(test)]

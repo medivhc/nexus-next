@@ -20,7 +20,7 @@ pub use service_health::{ServiceHealth, ServiceHealthCheck, ServiceHealthError, 
 /// 规则见 docs/protocol.md。
 pub const WIRE_VERSION: u16 = 19;
 /// 次版本：同一主版本内只增加请求、回应和错误码，已有的编码不变（M7.1）。
-pub const WIRE_MINOR: u16 = 14;
+pub const WIRE_MINOR: u16 = 15;
 /// 单帧上限。超过即视为协议错误。
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -192,6 +192,11 @@ pub enum Request {
     /// 所以之后追加的变体都要同样 cfg 掉（或给网页节点放占位变体）。
     #[cfg(not(target_arch = "wasm32"))]
     NodeProfile,
+    /// Read only the ordinary-member enrollment inbox for the authenticated approver.
+    #[cfg(not(target_arch = "wasm32"))]
+    EnrollmentApproverInbox,
+    #[cfg(not(target_arch = "wasm32"))]
+    EnrollmentApproverDecide(Box<nexus_core_proto::enrollment_approver::SignedEnrollmentApproverVote>),
 }
 
 /// 节点自述的补充（R148）：节点对自己的说法，不签名、不进名册。
@@ -550,7 +555,8 @@ impl Request {
             Request::WithReason { body, .. } => body.class(),
             Request::ApprovalRules | Request::SvcHealth { .. } | Request::Managed(_) => TrafficClass::Interactive,
             #[cfg(not(target_arch = "wasm32"))]
-            Request::Connectivity(_) | Request::NodeProfile => TrafficClass::Interactive,
+            Request::Connectivity(_) | Request::NodeProfile | Request::EnrollmentApproverInbox
+            | Request::EnrollmentApproverDecide(_) => TrafficClass::Interactive,
         }
     }
 }
@@ -716,6 +722,7 @@ pub enum RouteExplanation {
     AppDomain { app: String, index: u32, rule: management::AppDomainRule, captured: bool },
     /// 按应用 `app` 的整应用动作（R150 第 3 层）。
     AppDefault { app: String, outbound: nexus_net_core::route::Outbound, captured: bool },
+    Unified { index: Option<u32>, outbound: nexus_net_core::route::Outbound },
 }
 
 impl RouteExplanation {
@@ -725,7 +732,7 @@ impl RouteExplanation {
         match self {
             Self::Service { .. } | Self::BadInternalName => Layer::Hard,
             Self::Rule { rule, .. } if is_hard(&rule.outbound) => Layer::Hard,
-            Self::Rule { .. } | Self::Default { .. } => Layer::Global,
+            Self::Rule { .. } | Self::Default { .. } | Self::Unified { .. } => Layer::Global,
             Self::AppDomain { .. } => Layer::AppDomain,
             Self::AppDefault { .. } => Layer::AppDefault,
         }
@@ -872,6 +879,14 @@ pub enum Response {
     /// 见 [`Request::NodeProfile`]（19.12，R148）：网页节点不编译。
     #[cfg(not(target_arch = "wasm32"))]
     NodeProfile(NodeProfile),
+    #[cfg(not(target_arch = "wasm32"))]
+    EnrollmentApproverInbox(EnrollmentApproverInbox),
+    #[cfg(not(target_arch = "wasm32"))]
+    EnrollmentApproverDecided {
+        request_id: nexus_core_proto::enrollment::RequestId,
+        roster_version: Option<u64>,
+        delivered: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1165,9 +1180,54 @@ pub enum CtlRequest {
     RouteAppList,
     /// 按某个应用说明 `target`（主机:端口）会走哪里、命中第几层（R150）。回应 `Explained`。
     RouteExplainApp { target: String, app: management::AppSelector },
+    UnifiedRoutesStatus,
+    UnifiedRoutesSet { input: Option<nexus_net_core::import::UnifiedClashInput> },
+    UnifiedRouteRevision,
+    UnifiedRoutesSetIfCurrent {
+        epoch: [u8; 16],
+        revision: u64,
+        input: nexus_net_core::import::UnifiedClashInput,
+    },
+    EnrollmentApproverManage(EnrollmentApproverCommand),
+    EnrollmentApproverReadInbox { signer: String },
+    EnrollmentApproverSubmit {
+        signer: String,
+        request_id: String,
+        decision: EnrollmentApproverInput,
+    },
     /// Local owner: loopback services eligible for guarded removal.
     LocalServiceRegistrations,
     LocalServiceRemove { name: String, revision: NodeId },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EnrollmentApproverInput {
+    Approve(EnrollmentSas),
+    Reject,
+}
+
+/// Local control input only; never sent in the peer wire request or Debug output.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentSas(pub String);
+
+impl core::fmt::Debug for EnrollmentSas {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("EnrollmentSas([redacted])")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EnrollmentApproverCommand {
+    Grant { device: String, ttl_secs: u64 },
+    Revoke { device: String },
+    List,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentApproverInfo {
+    pub device: String,
+    pub device_id: NodeId,
+    pub expires_at: Timestamp,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1342,7 +1402,36 @@ pub enum CtlResponse {
     RouteAppAdded { index: u32, warnings: Vec<String> },
     /// 全部交叉规则（R150），按编号顺序。
     RouteApps(Vec<AppRouteInfo>),
+    UnifiedRoutes { active: bool, rules: u32 },
+    UnifiedRouteRevision { epoch: [u8; 16], revision: u64 },
+    EnrollmentApprovers(Vec<EnrollmentApproverInfo>),
+    EnrollmentApproverInbox(EnrollmentApproverInbox),
+    EnrollmentApproverDecision(EnrollmentApproverResult),
     LocalServiceRegistrations(Vec<LocalServiceRegistration>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentApproverResult {
+    pub request_id: nexus_core_proto::enrollment::RequestId,
+    pub roster_version: Option<u64>,
+    pub delivered: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentApproverInbox {
+    pub grant_id: nexus_core_proto::enrollment::GrantId,
+    pub grant_expires_at: Timestamp,
+    pub pending: Vec<EnrollmentApproverPending>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentApproverPending {
+    pub request_id: nexus_core_proto::enrollment::RequestId,
+    pub applicant: NodeId,
+    pub device: String,
+    pub platform: String,
+    pub fingerprint: String,
+    pub expires_at: Timestamp,
 }
 
 /// 一条应用 × 域名/地址段交叉规则及其应用此刻是否被本机接管（R150）。

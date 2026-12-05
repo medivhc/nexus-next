@@ -24,6 +24,7 @@ final class ApprovalNotifier {
     static final String CHANNEL = "approvals";
     static final String TAG = "NexusApproval";
     static final String EXTRA_NODE = "node";
+    static final String EXTRA_PROFILE = "profile";
     static final String EXTRA_ID = "id";
     static final String EXTRA_KEY = "key";
     static final String EXTRA_KIND = "kind";
@@ -33,15 +34,17 @@ final class ApprovalNotifier {
 
     private final Context context;
     private final String dataDir;
+    private final String profileId;
     private final NotificationManager nm;
     private HandlerThread thread;
     private Handler handler;
     /** 现在通知栏里的单子（key）。只在轮询线程里读写。 */
     private final Set<String> shown = new HashSet<>();
 
-    ApprovalNotifier(Context context) {
+    ApprovalNotifier(Context context, NetworkProfiles.Selection profile) {
         this.context = context.getApplicationContext();
-        this.dataDir = context.getFilesDir().getAbsolutePath();
+        this.dataDir = profile.dataDir.toString();
+        this.profileId = profile.profile.id;
         this.nm = context.getSystemService(NotificationManager.class);
     }
 
@@ -153,7 +156,8 @@ final class ApprovalNotifier {
 
     private PendingIntent action(String key, String node, String id, String kind, boolean mutable) {
         Intent i = new Intent(context, ApprovalReceiver.class)
-            .setAction("link.bewith.nexus.APPROVAL." + kind)
+            .setAction("link.bewith.nexus.APPROVAL." + kind + "." + profileId)
+            .putExtra(EXTRA_PROFILE, profileId)
             .putExtra(EXTRA_KEY, key)
             .putExtra(EXTRA_NODE, node)
             .putExtra(EXTRA_ID, id)

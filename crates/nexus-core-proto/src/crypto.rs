@@ -22,6 +22,10 @@ pub enum Purpose {
     EnrollmentRequest,
     /// 管理员签署的入网审批/拒绝裁决（R122）。
     EnrollmentDecision,
+    /// 管理员授予某个已入网设备普通成员入网的审批权。
+    EnrollmentApproverGrant,
+    /// 审批设备签署的单次普通成员入网裁决。
+    EnrollmentApproverVote,
     /// 管理员签发的设备绑定成员授权凭证（R122）。
     MembershipGrant,
     /// 发现服务接口的 PoP 鉴权与网络碰头记录签名（R123）。
@@ -48,6 +52,8 @@ impl Purpose {
             Purpose::EnrollmentInvite => b"nexus/v1/enrollment-invite\0",
             Purpose::EnrollmentRequest => b"nexus/v1/enrollment-request\0",
             Purpose::EnrollmentDecision => b"nexus/v1/enrollment-decision\0",
+            Purpose::EnrollmentApproverGrant => b"nexus/v1/enrollment-approver-grant\0",
+            Purpose::EnrollmentApproverVote => b"nexus/v1/enrollment-approver-vote\0",
             Purpose::MembershipGrant => b"nexus/v1/membership-grant\0",
             Purpose::DiscoveryAuth => b"nexus/v1/discovery-auth\0",
             Purpose::ManagedPolicy => b"nexus/v1/managed-policy\0",

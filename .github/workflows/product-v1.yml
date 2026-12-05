@@ -12,6 +12,7 @@ on:
       - tools/android_proxy_fixtures.py
       - tools/android_management_e2e.py
       - tools/android_remote_management_e2e.py
+      - tools/android_enrollment_e2e.py
       - tools/linux_remote_management_e2e.py
       - android/**
       - crates/nexus-cli/tests/service_health.rs
@@ -19,6 +20,11 @@ on:
       - crates/nexus-cli/tests/remote_node_management.rs
       - apps/nexus-management/**
   workflow_dispatch:
+    inputs:
+      enrollment_notice:
+        type: boolean
+        description: Run delegated enrollment on the disposable emulator
+        default: false
 
 permissions:
   contents: read
@@ -66,6 +72,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-linux-android
@@ -88,23 +96,30 @@ jobs:
             sdk_manager="$sdk_root/cmdline-tools/latest/bin/sdkmanager"
           fi
           (set +o pipefail; yes | "$sdk_manager" --sdk_root="$sdk_root" --licenses > /dev/null)
+          # The API 34 default image on the runner lacks a working data APN.
+          # The Google APIs image keeps API 34/userdebug and passes real cellular handoff.
           "$sdk_manager" --sdk_root="$sdk_root" 'platform-tools' 'platforms;android-34' \
-            'build-tools;34.0.0' 'ndk;27.3.13750724' 'emulator' 'system-images;android-34;default;x86_64'
+            'build-tools;34.0.0' 'ndk;27.3.13750724' 'emulator' 'system-images;android-34;google_apis;x86_64'
           export ANDROID_AVD_HOME="$RUNNER_TEMP/product-v1-avd"
           mkdir -p "$ANDROID_AVD_HOME"
           ANDROID_HOME="$sdk_root" ANDROID_SDK_ROOT="$sdk_root" "${sdk_manager%/*}/avdmanager" \
             create avd -n Nexus_API34 -p "$ANDROID_AVD_HOME/Nexus_API34.avd" \
-            -k 'system-images;android-34;default;x86_64' <<< no
+            -k 'system-images;android-34;google_apis;x86_64' <<< no
           "$sdk_root/emulator/emulator" -list-avds | grep -Fx Nexus_API34
           printf 'ANDROID_HOME=%s\nANDROID_SDK_ROOT=%s\nANDROID_AVD_HOME=%s\n' \
             "$sdk_root" "$sdk_root" "$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
           printf '%s\n' "$sdk_root/platform-tools" >> "$GITHUB_PATH"
+      - name: Verify signed network invite preview
+        run: cargo test --locked -p nexus-android --lib invite_preview
       - name: Build Android x86_64 APK
         run: |
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.3.13750724"
           export ANDROID_BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
           tools/build-android.sh x86_64
-      - name: Run double-UID network checks on the test emulator
+      - name: Run Android network and selected enrollment checks
+        env:
+          RUN_ENROLLMENT_NOTICE: ${{ inputs.enrollment_notice || false }}
+          IS_PULL_REQUEST: ${{ github.event_name == 'pull_request' }}
         run: |
           accel=()
           if test -c /dev/kvm; then sudo chmod a+rw /dev/kvm; fi
@@ -132,14 +147,46 @@ jobs:
           # The disposable AVD only needs local fixture traffic. Avoid relying on public Internet validation.
           adb -s emulator-5554 shell settings put global captive_portal_mode 0
           adb -s emulator-5554 shell settings put global mobile_data_always_on 1
+          # Preserve every result, including failures in output piped through tee.
+          set -o pipefail
+          profiles=0
+          python3 -u tools/android_proxy_e2e.py --profiles-only --serial emulator-5554 \
+            --sdk "$ANDROID_HOME" 2>&1 | tee target/product-v1-profiles.log || profiles=$?
+          enrollment=0
+          cargo build --locked --release -p nexus-cli --bin nexus
+          cargo build --locked --release -p nexus-fabric-iroh --example local_relay
+          relay_host=$(ip -4 route get 192.0.2.1 | awk '{for(i=1;i<=NF;i++) if ($i=="src") {print $(i+1); exit}}')
+          test -n "$relay_host"
+          python3 -u tools/android_enrollment_e2e.py --profile-enrollment --serial emulator-5554 \
+            --relay-host "$relay_host" --bin target/release/nexus \
+            --relay-bin target/release/examples/local_relay 2>&1 | tee target/product-v1-profile-enrollment.log || enrollment=$?
+          # Each enrollment scenario starts with a clean app and its own fixture.
+          notice=0
+          if [[ "$RUN_ENROLLMENT_NOTICE" == true ]] || {
+            [[ "$IS_PULL_REQUEST" == true ]] &&
+            git diff --name-only HEAD^1 HEAD > target/product-v1-changed.txt &&
+            grep -Exq 'tools/android_enrollment_e2e\.py|android/src/link/bewith/nexus/EnrollmentNotice\.java|apps/nexus-management/src/DelegatedEnrollment\.tsx' target/product-v1-changed.txt
+          }; then
+            scenario=--delegated-approval
+            if [[ "$RUN_ENROLLMENT_NOTICE" == true ]]; then scenario=--delegated-notice; fi
+            python3 -u tools/android_enrollment_e2e.py "$scenario" --serial emulator-5554 \
+              --relay-host "$relay_host" --bin target/release/nexus \
+              --relay-bin target/release/examples/local_relay 2>&1 | tee target/product-v1-enrollment-notice.log || notice=$?
+          fi
+          network=0
           python3 tools/product_v1_acceptance.py --case aosp --serial emulator-5554 \
-            --sdk "$ANDROID_HOME" --report target/product-v1-aosp.json
+            --sdk "$ANDROID_HOME" --report target/product-v1-aosp.json || network=$?
+          test "$profiles" -eq 0 && test "$network" -eq 0 && test "$enrollment" -eq 0 && test "$notice" -eq 0
       - name: Save Android evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: product-v1-aosp
-          path: target/product-v1-aosp.json
+          path: |
+            target/product-v1-aosp.json
+            target/product-v1-profiles.log
+            target/product-v1-profile-enrollment.log
+            target/product-v1-enrollment-notice.log
 
   desktop:
     name: Product V1 desktop window (${{ matrix.os }})
