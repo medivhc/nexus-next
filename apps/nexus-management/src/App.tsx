@@ -43,6 +43,9 @@ const DECISION_LABEL: Record<string, string> = {
 
 const REASON_LABEL: Record<string, string> = {
   no_matching_rule: "未命中自定义规则（走默认出站）",
+  unified_rule: "命中统一分流规则",
+  unified_match: "命中统一分流的终止 MATCH",
+  dns_policy: "DNS 策略已阻断出站",
   matched_rule: "命中自定义路由规则",
   internal_service: "命中 .internal 私有服务",
   bad_internal_name: "非法 .internal 域名格式",

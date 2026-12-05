@@ -235,10 +235,11 @@ async fn public_udp_socks_associates_or_closes_without_fallback() {
             .udp_targets
             .borrow_mut()
             .insert(direct_addr, direct);
-        node.routes.borrow_mut().rules.push(Rule {
-            matcher: route::Matcher::Domain("public.test".into()),
-            outbound: Outbound::Socks5(upstream.to_string()),
-        });
+        use nexus_net_core::import::{UnifiedClashBinding, UnifiedClashInput};
+        node.set_unified_routes(Some(UnifiedClashInput {
+            rules: vec!["DOMAIN,public.test,UDP".into(), "MATCH,REJECT".into()],
+            fixed_socks5: vec![UnifiedClashBinding { group: "UDP".into(), address: upstream }],
+        })).unwrap();
         let mut pool = FakePool::new([198, 18, 0, 0].into(), 16).unwrap();
         let target = SocketAddr::new(pool.assign("public.test").into(), direct_addr.port());
         node.enable_tun("test", pool);
