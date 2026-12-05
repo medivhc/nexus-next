@@ -69,3 +69,7 @@
 ### 新证据：选择签发设备已通过，尚未确认裁决
 
 [模拟器作业 145507274873](https://github.com/medivhc/nexus-next/actions/runs/47467307785/job/145507274873) 明确读到真实委托收件箱中的申请，下一处失败是未定位到最终「确认批准」按钮。未观察到裁决和申请者入网。最新 [8f1d9a4 模拟器复验](https://github.com/medivhc/nexus-next/actions/runs/47469210625) 单独验证焦点、键盘状态、提交前必须仍待审、申请方看到的签发节点身份。独立复核的价值记录为「提前提出了具体且可验证的诊断」，暂不能记「确认发现根因」或节省了多少时间。
+
+### 共享检查已恢复，审批仍待模拟器实证
+
+旧 `8f1d9a4` 的模拟器运行被新提交替换，不能拿取消当失败或通过。最新 `6851c160` 带入 #120 的共享 R142 浏览器同步修复，不改审批代码。[Ubuntu 桌面](https://github.com/medivhc/nexus-next/actions/runs/47470395126/job/145517387051)、[标准浏览器](https://github.com/medivhc/nexus-next/actions/runs/47470394983/job/145517533894) 通过。[同提交的 Android 作业](https://github.com/medivhc/nexus-next/actions/runs/47470395126/job/145517387088) 在 03:11 UTC 检查时仍运行；桌面结果不能代替手机裁决、签发与入网。
