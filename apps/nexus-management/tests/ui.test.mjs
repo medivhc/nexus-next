@@ -35,6 +35,7 @@ test("browses a device, reads only its observed flow, and probes on explicit req
       args: ["--no-sandbox"],
     });
     const page = await browser.newPage({ viewport: { width: 385, height: 740 } });
+    // covers: D4, R155. The bridge is a fixture; native CAS has a real IPC test.
     const fixture = {
       devices: {
         readAt: 1733000000000,
@@ -62,6 +63,13 @@ test("browses a device, reads only its observed flow, and probes on explicit req
         observed_at: 1733000000000, state: "observed", error: null, source: "phone",
       },
       routes: { rules: [] },
+      local_dns_probe: { probe: { name: "private-proof.test", tun_enabled: false, dns_rule: "block_nxdomain:block-proof",
+        route: "default:direct", a: { rcode: "servfail", addrs: [], fake_ip: false },
+        aaaa: { rcode: "servfail", addrs: [], fake_ip: false } } },
+      dns_rules: { rules: [{ id: "block-proof", matcher: "exact:private-proof.test", action: "BlockNxdomain" }] },
+      dns_explain: { source: "predicted", result: { BlockedNxdomain: { rule_id: "block-proof" } } },
+      http_debug_rules: { rules: [{ id: "local-demo", host: "exact:api.test", enabled: true, kind: "fault", status: 503 }] },
+      http_debug_preview: { source: "predicted", match: { id: "local-demo", host: "exact:api.test", enabled: true, kind: "fault", status: 503 } },
       rule_preview: { preview: "v1", canApply: true, index: 1, outbound: "拒绝", match: "exact:proof.test", issues: [] },
       rule_apply: { total: 1 },
       rule_rollback: { ok: true },
@@ -114,6 +122,34 @@ test("browses a device, reads only its observed flow, and probes on explicit req
             if (!request.confirmed || !share) throw new Error("unexpected revoke");
             share.state = "revoked";
             reply.data = { id: request.id, revoked: true };
+          } else if (request.operation === "http_fault_preview") {
+            const draft = request.draft;
+            const rule = draft.kind === "add" ?
+              { id: draft.id, host: "exact:" + draft.host, enabled: true, kind: "fault", status: draft.status, editable: true } :
+              data.http_debug_rules.rules.find((rule) => rule.id === draft.id);
+            reply.data = { preview: "fault-" + draft.kind, rule, path: draft.path ?? "/v1/" };
+          } else if (request.operation === "http_fault_apply") {
+            const draft = request.draft;
+            if (request.preview !== "fault-" + draft.kind) throw new Error("unexpected confirmation");
+            if (draft.kind === "add") data.http_debug_rules.rules.push({
+              id: draft.id, host: "exact:" + draft.host, enabled: true, kind: "fault", status: draft.status, editable: true,
+            });
+            else data.http_debug_rules.rules = data.http_debug_rules.rules.filter((rule) => rule.id !== draft.id);
+            reply.data = { applied: true };
+          } else if (request.operation === "dns_change_preview") {
+            const { kind: changeKind, id: ruleId, domain } = request.change;
+            const rule = changeKind === "add" ? { id: ruleId, matcher: "exact:" + domain, action: "BlockNxdomain" } :
+              data.dns_rules.rules.find((row) => row.id === ruleId);
+            reply.data = { preview: "dns-" + changeKind, ...rule };
+          } else if (request.operation === "dns_change_apply") {
+            const { kind: changeKind, id: ruleId, domain } = request.change;
+            if (request.preview !== "dns-" + changeKind) throw new Error("wrong preview");
+            if (changeKind === "add") {
+              data.dns_rules.rules.push({ id: ruleId, matcher: "exact:" + domain, action: "BlockNxdomain" });
+            } else {
+              data.dns_rules.rules = data.dns_rules.rules.filter((row) => row.id !== ruleId);
+            }
+            reply.data = { applied: true };
           } else if (request.operation === "rule_apply") {
             data.routes.rules = [{ index: 1, match: "exact:proof.test", outbound: "拒绝" }];
             reply.data = data.rule_apply;
@@ -178,6 +214,64 @@ test("browses a device, reads only its observed flow, and probes on explicit req
     assert.equal(await page.getByRole("heading", { name: "连接 #18" }).count(), 0);
     await page.getByRole("textbox", { name: "按目标、应用或协议筛选" }).fill("udp");
     await page.getByText("没有匹配的连接。", { exact: true }).waitFor();
+    await page.getByRole("button", { name: "DNS 规则" }).click();
+    const dns = page.getByRole("region", { name: "本机 DNS 规则" });
+    await dns.getByText("block-proof", { exact: true }).waitFor();
+    await dns.getByLabel("新规则编号").fill("ad-proof");
+    await dns.getByLabel("精确域名").fill("ad.example.test");
+    await dns.getByRole("button", { name: "预览 DNS 新规则" }).click();
+    const edit = dns.getByRole("group", { name: "确认 DNS 规则改动" });
+    await edit.getByText(/新增 ad-proof.*exact:ad.example.test/).waitFor();
+    await edit.getByRole("button", { name: "取消改动" }).click();
+    assert.equal(await page.evaluate(() => testRequests.filter(({ request }) => request.operation === "dns_change_apply").length), 0);
+    await dns.getByRole("button", { name: "预览 DNS 新规则" }).click();
+    await edit.getByRole("button", { name: "确认 DNS 改动" }).click();
+    await dns.getByText("DNS 规则已保存。", { exact: true }).waitFor();
+    await dns.getByRole("button", { name: "删除 ad-proof" }).click();
+    await edit.getByText(/删除 ad-proof/).waitFor();
+    await edit.getByRole("button", { name: "确认 DNS 改动" }).click();
+    await dns.getByText("DNS 规则已删除。", { exact: true }).waitFor();
+    await dns.getByRole("button", { name: "删除 ad-proof" }).waitFor({ state: "detached" });
+    await dns.getByText("block-proof", { exact: true }).waitFor();
+    assert.deepEqual(await page.evaluate(() => testRequests.filter(({ request }) => request.operation === "dns_change_apply")
+      .map(({ request }) => [request.change.kind, request.change.id, request.preview])), [["add", "ad-proof", "dns-add"], ["remove", "ad-proof", "dns-remove"]]);
+    const explanation = page.getByRole("region", { name: "DNS 规则解释" });
+    await explanation.getByLabel("域名").fill("private-proof.test");
+    await explanation.getByRole("button", { name: "解释规则" }).click();
+    await explanation.getByText(/NXDOMAIN · 规则 block-proof/).waitFor();
+    assert.equal(await page.evaluate(() => testRequests.some((entry) => entry.request.operation === "local_dns_probe")), false);
+    const probe = page.getByRole("region", { name: "本机 DNS 实测" });
+    await probe.getByLabel("测试域名").fill("private-proof.test");
+    await probe.getByRole("button", { name: "查询 A 和 AAAA" }).click();
+    await probe.getByText("未启用 Nexus 虚拟网卡，没有发送 DNS 查询。").waitFor();
+    assert.equal(await probe.getByText(/SERVFAIL/).count(), 0);
+    const http = page.getByRole("region", { name: "本机 HTTP 调试" });
+    await http.getByLabel("HTTP 域名").fill("api.test");
+    await http.getByLabel("HTTP 路径").fill("/v1/item");
+    await http.getByRole("button", { name: "预览 HTTP 匹配" }).click();
+    await http.getByText("将匹配 local-demo · 故障模拟 · HTTP 503", { exact: true }).waitFor();
+    assert.deepEqual(await page.evaluate(() => testRequests.find((entry) => entry.request.operation === "http_debug_preview").request),
+      { operation: "http_debug_preview", host: "api.test", path: "/v1/item" });
+    // R109: applying a .test fault requires confirmation; removing it must not affect other rules.
+    await http.getByLabel("故障编号").fill("local-fault-proof");
+    await http.getByLabel("测试域名").fill("lab.example.test");
+    await http.getByLabel("测试路径").fill("/v1/");
+    await http.getByRole("button", { name: "预览故障规则" }).click();
+    const confirmFault = http.getByRole("group", { name: "确认故障规则改动" });
+    await confirmFault.getByText(/新增 local-fault-proof.*HTTP 503/).waitFor();
+    assert.equal(await page.evaluate(() => testRequests.filter(({ request }) => request.operation === "http_fault_apply").length), 0);
+    await confirmFault.getByRole("button", { name: "取消故障改动" }).click();
+    await http.getByRole("button", { name: "预览故障规则" }).click();
+    await confirmFault.getByRole("button", { name: "确认故障规则改动" }).click();
+    await http.getByText("已保存故障规则。", { exact: true }).waitFor();
+    await http.getByRole("button", { name: "移除 local-fault-proof" }).click();
+    await confirmFault.getByRole("button", { name: "确认故障规则改动" }).click();
+    await http.getByText("已移除故障规则。", { exact: true }).waitFor();
+    await http.getByRole("button", { name: "移除 local-fault-proof" }).waitFor({ state: "detached" });
+    assert.deepEqual(await page.evaluate(() => testRequests.filter(({ request }) => request.operation === "http_fault_apply")
+      .map(({ request }) => [request.draft.kind, request.draft.id, request.preview])), [
+      ["add", "local-fault-proof", "fault-add"], ["remove", "local-fault-proof", "fault-remove"],
+    ]);
     await page.getByRole("button", { name: "规则诊断" }).click();
     await page.getByRole("textbox", { name: "匹配值" }).fill("proof.test");
     await page.getByRole("button", { name: "预览新规则" }).click();

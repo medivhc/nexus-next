@@ -34,7 +34,21 @@ pub fn default_data_dir() -> PathBuf {
     home.join(".local/share/nexus")
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DnsEdit {
+    Add { id: String, domain: String, action: String, address: Option<String>, ttl: Option<u32> },
+    Remove { id: String },
+}
+
 /// UI code can send these requests, never an arbitrary control protocol message.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum HttpFaultEdit {
+    Add { id: String, host: String, path: String, status: u16 },
+    Remove { id: String },
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
@@ -52,6 +66,15 @@ pub enum Request {
     UnifiedRouteStatus {},
     UnifiedRoutePreview { plan: String },
     UnifiedRouteApply { plan: String, preview: String, confirmed: bool },
+    DnsRules {},
+    HttpDebugRules {},
+    HttpFaultPreview { draft: HttpFaultEdit },
+    HttpFaultApply { draft: HttpFaultEdit, preview: String },
+    HttpDebugPreview { host: String, path: String },
+    LocalDnsProbe { domain: String },
+    DnsChangePreview { change: DnsEdit },
+    DnsChangeApply { change: DnsEdit, preview: String },
+    DnsExplain { domain: String },
     RouteAudit {},
     Routes {},
     RulePreview { rule: RuleDraft },
@@ -377,6 +400,49 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
             }
             CtlRequest::UnifiedRoutesSetIfCurrent { epoch, revision, input }
         }
+        Request::DnsRules {} => CtlRequest::DnsRuleList,
+        Request::HttpDebugRules {} => CtlRequest::HttpRuleList,
+        Request::HttpFaultPreview { draft } => return http_fault_preview(ctl, draft).await.map(|(_, _, value)| value),
+        Request::HttpFaultApply { draft, preview } => {
+            let (expected, change, current) = http_fault_preview(ctl, draft).await?;
+            if current["preview"] != preview {
+                return Err(Error::new("preview_stale", "HTTP 规则已改变，请重新预览"));
+            }
+            return match call_local(ctl, CtlRequest::HttpFaultRulesChangeIfUnchanged { expected, change }).await? {
+                CtlResponse::Ok => Ok(json!({"applied": true})),
+                _ => Err(Error::new("invalid_state", "未能确认 HTTP 调试规则保存，请刷新")),
+            };
+        }
+        Request::HttpDebugPreview { host, path } => {
+            let host = dns_domain(&host)?.to_ascii_lowercase();
+            if path.len() > 1024 || !path.starts_with('/') || path.starts_with("//")
+                || !path.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b'?' | b'#' | b'\\')) {
+                return Err(Error::new("invalid_input", "请输入以 / 开头的路径，不带查询、片段、反斜线或空格"));
+            }
+            let CtlResponse::HttpRules(rules) = call_local(ctl, CtlRequest::HttpRuleList).await? else {
+                return Err(Error::new("invalid_state", "无法读取本机 HTTP 调试规则"));
+            };
+            let target = nexus_net_core::Target { host: nexus_net_core::Host::Name(host), port: 80 };
+            let predicted = nexus_net_core::http_rewrite::matching_http_rule(&target, &path, &rules).map(http_debug_rule);
+            return Ok(json!({ "source": "predicted", "match": predicted }));
+        }
+        Request::DnsChangePreview { change } => return dns_change_preview(ctl, change).await.map(|(_, _, preview)| preview),
+        Request::DnsChangeApply { change, preview } => {
+            let (expected, change, current) = dns_change_preview(ctl, change).await?;
+            if current["preview"] != preview {
+                return Err(Error::new("preview_stale", "DNS 规则已改变，请重新预览"));
+            }
+            return match call_local(ctl, CtlRequest::DnsRulesChangeIfUnchanged { expected, change }).await? {
+                CtlResponse::Ok => Ok(json!({"applied": true})),
+                _ => Err(Error::new("invalid_state", "未能确认 DNS 规则保存，请刷新")),
+            };
+        }
+        Request::LocalDnsProbe { domain } => {
+            let name = dns_domain(&domain)?;
+            // Desktop probe: do not assume the Android full-capture policy.
+            CtlRequest::DnsProbe { name, full_capture: false }
+        }
+        Request::DnsExplain { domain } => CtlRequest::DnsExplain { domain: dns_domain(&domain)? },
         Request::RouteAudit {} => CtlRequest::RouteAudit,
         Request::Routes {} => return list_routes_with_hits(ctl).await,
         Request::RouteDefault {} => CtlRequest::RouteDefaultShow,
@@ -1214,6 +1280,13 @@ async fn read<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<Value, Error> {
         CtlResponse::FlowDecisions(flows) => Ok(json!({ "source": "observed", "flows": flows })),
         CtlResponse::Explained(explanation) => Ok(json!({ "source": "predicted", "explanation": explanation })),
         CtlResponse::UnifiedRoutes { active, rules } => Ok(json!({ "active": active, "rule_count": rules })),
+        CtlResponse::DnsProbed(report) => Ok(json!({ "probe": report })),
+        CtlResponse::DnsRules(rules) => Ok(json!({ "rules": rules.into_iter().map(|rule| {
+            json!({ "id": rule.id, "matcher": rule.matcher.to_string(), "action": rule.action })
+        }).collect::<Vec<_>>() })),
+        CtlResponse::HttpRules(rules) =>
+            Ok(json!({ "rules": rules.iter().map(http_debug_rule).collect::<Vec<_>>() })),
+        CtlResponse::DnsExplained(result) => Ok(json!({ "source": "predicted", "result": result })),
         CtlResponse::RouteAudit(audit) => Ok(json!({ "source": "predicted", "audit": audit })),
         CtlResponse::Routes(rules) => {
             let rules: Vec<_> = rules.iter().enumerate()
@@ -1377,6 +1450,132 @@ async fn unified_route_preview<C: Ctl>(ctl: &C, plan: &str)
     let value = json!({ "dry_run": true, "rule_count": compiled.rules.len(),
         "outlet_count": input.fixed_socks5.len(), "preview": format!("{:x}", digest.finalize()) });
     Ok((input, epoch, revision, value))
+}
+
+async fn dns_change_preview<C: Ctl>(
+    ctl: &C, edit: DnsEdit,
+) -> Result<(Vec<nexus_net_core::dns_policy::DnsRule>, nexus_wire::DnsRuleChange, Value), Error> {
+    use nexus_net_core::dns_policy::{DnsAction, DnsRule};
+    use nexus_wire::DnsRuleChange;
+    let CtlResponse::DnsRules(expected) = call_local(ctl, CtlRequest::DnsRuleList).await? else {
+        return Err(Error::new("invalid_state", "无法读取当前 DNS 规则"));
+    };
+    let (id, change) = match edit {
+        DnsEdit::Add { id, domain, action, address, ttl } => {
+            let id = identifier(id)?;
+            if id.len() > 64 || expected.iter().any(|rule| rule.id == id) {
+                return Err(Error::new("invalid_input", "DNS 规则编号无效或已存在，不会覆盖"));
+            }
+            let domain = dns_domain(&domain)?.to_ascii_lowercase();
+            if domain == "internal" || domain.ends_with(".internal") {
+                return Err(Error::new("invalid_input", ".internal 由 Nexus 保留，不能用自定义 DNS 规则改写"));
+            }
+            let matcher = Matcher::parse_domain_exact(&domain)
+                .map_err(|message| Error::new("invalid_input", message))?;
+            let action = match (action.as_str(), address, ttl) {
+                ("allow", None, None) => DnsAction::Allow,
+                ("nxdomain", None, None) => DnsAction::BlockNxdomain,
+                ("nodata", None, None) => DnsAction::BlockNodata,
+                ("override", Some(address), Some(ttl @ 1..=86_400)) => {
+                    let ip: std::net::IpAddr = address.trim().parse()
+                        .map_err(|_| Error::new("invalid_input", "改写地址须为 IPv4 或 IPv6，不带端口"))?;
+                    if ip.is_unspecified() || ip.is_multicast() || ip == std::net::Ipv4Addr::BROADCAST {
+                        return Err(Error::new("invalid_input", "不能改写到未指定、组播或广播地址"));
+                    }
+                    DnsAction::Override { ips: vec![ip], ttl }
+                }
+                _ => return Err(Error::new("invalid_input", "改写须给出一个 IP 和 1 至 86400 秒 TTL；其他动作不接受地址")),
+            };
+            (id.clone(), DnsRuleChange::Add(DnsRule { id, matcher, action }))
+        }
+        DnsEdit::Remove { id } => {
+            // Older CLI rules were not confined to identifier(). Permit removing
+            // existing values without treating them as shell or path input.
+            if id.is_empty() || id.len() > 128 || id.chars().any(char::is_control) {
+                return Err(Error::new("invalid_input", "DNS 规则编号无效"));
+            }
+            (id.clone(), DnsRuleChange::Remove { id })
+        }
+    };
+    let row = match &change {
+        DnsRuleChange::Add(rule) => rule,
+        DnsRuleChange::Remove { .. } => expected.iter().find(|rule| rule.id == id)
+            .ok_or_else(|| Error::new("preview_stale", "DNS 规则已不存在，请刷新"))?,
+    };
+    let mut hasher = DefaultHasher::new();
+    serde_json::to_vec(&(&expected, &change))
+        .map_err(|_| Error::new("internal", "无法生成 DNS 规则预览"))?
+        .hash(&mut hasher);
+    let preview = json!({
+        "preview": format!("{:016x}", hasher.finish()),
+        "id": row.id, "matcher": row.matcher.to_string(), "action": row.action,
+    });
+    Ok((expected, change, preview))
+}
+
+async fn http_fault_preview<C: Ctl>(
+    ctl: &C, draft: HttpFaultEdit,
+) -> Result<(Vec<nexus_net_core::http_rewrite::HttpRule>, nexus_wire::HttpFaultRuleChange, Value), Error> {
+    use nexus_net_core::http_rewrite::{HttpAction, HttpRule};
+    use nexus_wire::HttpFaultRuleChange;
+    let CtlResponse::HttpRules(expected) = call_local(ctl, CtlRequest::HttpRuleList).await? else {
+        return Err(Error::new("invalid_state", "无法读取本机 HTTP 调试规则"));
+    };
+    let (change, row) = match draft {
+        HttpFaultEdit::Add { id, host, path, status } => {
+            let id = identifier(id)?;
+            let host = dns_domain(&host)?.to_ascii_lowercase();
+            if !host.ends_with(".test") || !(400..=599).contains(&status)
+                || path.len() > 1024 || !path.starts_with('/') || path.starts_with("//")
+                || !path.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b'?' | b'#' | b'\\'))
+                || expected.iter().any(|old| old.id == id)
+            {
+                return Err(Error::new("invalid_input", "请用精确 .test 域名、普通路径、新编号和 400–599 状态码"));
+            }
+            let matcher = Matcher::parse_domain_exact(&host).map_err(|msg| Error::new("invalid_input", msg))?;
+            let row = HttpRule { id, host: matcher, path_prefix: path, enabled: true,
+                action: HttpAction::FaultInject { status, reason: String::new(), body: format!("injected fault {status}") } };
+            (HttpFaultRuleChange::Add(row.clone()), row)
+        }
+        HttpFaultEdit::Remove { id } => {
+            let row = expected.iter().find(|row| row.id == id && http_debug_rule(row)["editable"] == true)
+                .ok_or_else(|| Error::new("invalid_input", "只能删除 .test 精确域名故障规则"))?.clone();
+            (HttpFaultRuleChange::Remove { id }, row)
+        }
+    };
+    let mut hasher = DefaultHasher::new();
+    serde_json::to_vec(&(&expected, &change))
+        .map_err(|_| Error::new("internal", "无法生成 HTTP 调试预览"))?
+        .hash(&mut hasher);
+    let summary = json!({ "preview": format!("{:016x}", hasher.finish()), "rule": http_debug_rule(&row),
+        "path": row.path_prefix.split(['?', '#']).next().unwrap_or("/") });
+    Ok((expected, change, summary))
+}
+
+fn http_debug_rule(rule: &nexus_net_core::http_rewrite::HttpRule) -> Value {
+    use nexus_net_core::http_rewrite::HttpAction;
+    let (kind, status) = match &rule.action {
+        HttpAction::MapLocal { status, .. } => ("map_local", Some(*status)),
+        HttpAction::FaultInject { status, .. } => ("fault", Some(*status)),
+        HttpAction::RedirectTarget { .. } => ("redirect", None),
+        HttpAction::ModifyRequestHeaders { .. } => ("headers", None),
+    };
+    let host = rule.host.to_string();
+    let editable = host.starts_with("exact:") && host.ends_with(".test") && kind == "fault"
+        && status.is_some_and(|value| (400..=599).contains(&value));
+    json!({ "id": rule.id, "host": host, "enabled": rule.enabled, "kind": kind, "status": status, "editable": editable })
+}
+
+fn dns_domain(domain: &str) -> Result<String, Error> {
+    let trimmed = domain.trim();
+    let plain = trimmed.strip_suffix('.').unwrap_or(trimmed);
+    if plain.len() > 253 || !plain.split('.').all(|label| {
+        !label.is_empty() && label.len() <= 63 && !label.starts_with('-') && !label.ends_with('-')
+            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    }) {
+        return Err(Error::new("invalid_input", "请输入纯域名，不带协议、端口或路径（国际域名请使用 Punycode）"));
+    }
+    Ok(plain.to_owned())
 }
 
 pub fn identifier(value: String) -> Result<String, Error> {
