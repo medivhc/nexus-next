@@ -357,6 +357,7 @@ const KEY_ROUTES: &str = "routes";
 const KEY_ROUTES_LKG: &str = "routes_lkg";
 /// 未命中显式路由规则时的默认公网出站（R142）；缺省为直连。
 const KEY_DEFAULT_OUTBOUND: &str = "default-outbound-v1";
+const KEY_UNIFIED_ROUTES: &str = "unified-routes-v1";
 const KEY_DNS_RULES: &str = "dns_rules";
 const KEY_HTTP_RULES: &str = "http_rules";
 const KEY_EXIT: &str = "exit";
@@ -710,11 +711,13 @@ pub struct Node<T, S: System> {
     routes: RefCell<RouteTable>,
     /// 未命中显式路由规则时的默认公网出站（R142）。
     default_outbound: RefCell<Outbound>,
+    unified_routes: RefCell<Option<nexus_net_core::import::UnifiedClashPlan>>,
     dns_rules: RefCell<DnsRuleTable>,
     http_rules: RefCell<HttpRuleTable>,
     flows: RefCell<FlowRing>,
     flow_observations: RefCell<FlowObservations>,
     policy_revision: Cell<u64>,
+    policy_epoch: [u8; 16],
     management_access: RefCell<node_management::ManagementAccess>,
     management_publications: RefCell<management_publications::ManagementPublications>,
     managed_observations: managed_observations::ManagedObservations,
@@ -783,6 +786,9 @@ impl<T: Transport, S: System> Node<T, S> {
         let default_outbound = load::<_, Outbound>(&system, KEY_DEFAULT_OUTBOUND)?
             .filter(|o| route::validate_default_outbound(o).is_ok())
             .unwrap_or(Outbound::Direct);
+        let unified_routes = load::<_, nexus_net_core::import::UnifiedClashSnapshot>(&system, KEY_UNIFIED_ROUTES)?
+            .map(|snapshot| snapshot.compile().map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.reason)))
+            .transpose()?.flatten();
         let dns_rules = managed_policy.dns_rules();
         let policy_revision = managed_policy.revision;
         let http_rules = load::<_, HttpRuleTable>(&system, KEY_HTTP_RULES)?.unwrap_or_default();
@@ -801,6 +807,8 @@ impl<T: Transport, S: System> Node<T, S> {
         let management_publications = RefCell::new(management_publications::ManagementPublications::load(&system)?);
         let mut flow_salt = [0; 32];
         system.random(&mut flow_salt);
+        let mut policy_epoch = [0; 16];
+        system.random(&mut policy_epoch);
         Ok(Self {
             approvals,
             exit_policy,
@@ -813,6 +821,7 @@ impl<T: Transport, S: System> Node<T, S> {
             host_labels: RefCell::new(host_labels::HostLabels::load(&system)?),
             routes: RefCell::new(routes),
             default_outbound: RefCell::new(default_outbound),
+            unified_routes: RefCell::new(unified_routes),
             dns_rules: RefCell::new(dns_rules),
             http_rules: RefCell::new(http_rules),
             flows: RefCell::new(FlowRing::new(256)),
@@ -822,6 +831,7 @@ impl<T: Transport, S: System> Node<T, S> {
             managed_observations,
             managed_platform: RefCell::new(None),
             policy_revision: Cell::new(policy_revision),
+            policy_epoch,
             managed_policy: RefCell::new(managed_policy),
             managed_policy_flows: RefCell::default(),
             exit_enabled: Cell::new(exit_enabled),
@@ -1844,6 +1854,17 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::DiscoveryMigrate { url, pinned_ca_sha256 } => {
                 self.discovery_migrate(&url, pinned_ca_sha256).await
             }
+            CtlRequest::UnifiedRoutesSet { input } => self.set_unified_routes(input),
+            CtlRequest::UnifiedRoutesStatus => Ok(self.unified_routes_status()),
+            CtlRequest::UnifiedRouteRevision =>
+                Ok(CtlResponse::UnifiedRouteRevision { epoch: self.policy_epoch, revision: self.policy_revision.get() }),
+            CtlRequest::UnifiedRoutesSetIfCurrent { epoch, revision, input } => {
+                if epoch != self.policy_epoch || revision != self.policy_revision.get() {
+                    Err(err(ErrorCode::InvalidState, "统一分流预览之后策略已变化，请重新预检"))
+                } else {
+                    self.set_unified_routes(Some(input))
+                }
+            }
             CtlRequest::RouteDefaultShow => Ok(CtlResponse::DefaultOutbound(self.default_outbound.borrow().clone())),
             CtlRequest::RouteDefaultSet { outbound } => self.route_default_set(outbound).map(CtlResponse::DefaultOutbound),
             CtlRequest::RecoveryStatus => self.recovery_status().map(CtlResponse::RecoveryReadiness),
@@ -1905,6 +1926,10 @@ impl<T: Transport, S: System> Node<T, S> {
                 | CtlRequest::RouteAppendIfUnchanged { .. }
                 | CtlRequest::RouteRemoveIfUnchanged { .. }
                 | CtlRequest::RouteDefaultSet { .. }
+                | CtlRequest::UnifiedRoutesSet { .. }
+                | CtlRequest::UnifiedRoutesStatus
+                | CtlRequest::UnifiedRouteRevision
+                | CtlRequest::UnifiedRoutesSetIfCurrent { .. }
                 | CtlRequest::HostGroupSet { .. }
                 | CtlRequest::ExitSet { .. }
                 | CtlRequest::ExitTag { .. }
@@ -3479,12 +3504,52 @@ impl<T: Transport, S: System> Node<T, S> {
         });
     }
 
+    fn legacy_route(&self, target: &Target) -> Decision {
+        route::decide_with_default(target, &self.routes.borrow().rules, &self.default_outbound.borrow())
+    }
+
+    /// The optional plan replaces only the legacy public fallback; it never
+    /// changes an explicit rule, a hard default, or a private name.
+    fn unified_decision(&self, target: &Target, legacy: &Decision) -> Option<(Option<u32>, Outbound)> {
+        let Decision::Default(default) = legacy else { return None; };
+        if nexus_net_core::app_route::is_hard(default) { return None; }
+        let state = self.unified_routes.borrow();
+        let plan = state.as_ref()?;
+        match route::decide_with_default(target, &plan.rules, &plan.default) {
+            Decision::Rule { index, outbound } => Some((Some(index as u32 + 1), outbound)),
+            Decision::Default(outbound) => Some((None, outbound)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn unified_explanation(&self, target: &Target, outbound: &Outbound) -> Option<RouteExplanation> {
+        let (index, selected) = self.unified_decision(target, &self.legacy_route(target))?;
+        (&selected == outbound).then_some(RouteExplanation::Unified { index, outbound: selected })
+    }
+
     pub(crate) fn decide_route(&self, target: &Target) -> Decision {
-        route::decide_with_default(
-            target,
-            &self.routes.borrow().rules,
-            &self.default_outbound.borrow(),
-        )
+        let legacy = self.legacy_route(target);
+        self.unified_decision(target, &legacy).map_or(legacy, |(_, outbound)| Decision::Default(outbound))
+    }
+
+    fn unified_routes_status(&self) -> CtlResponse {
+        let state = self.unified_routes.borrow();
+        CtlResponse::UnifiedRoutes { active: state.is_some(), rules: state.as_ref().map_or(0, |p| p.rules.len() as u32) }
+    }
+
+    fn set_unified_routes(&self, input: Option<nexus_net_core::import::UnifiedClashInput>) -> Result<CtlResponse, WireError> {
+        use nexus_net_core::import::UnifiedClashSnapshot;
+        let snapshot = UnifiedClashSnapshot { version: UnifiedClashSnapshot::VERSION, input };
+        let next = snapshot.compile().map_err(|e| err(ErrorCode::InvalidInput, match e.rule {
+            Some(index) => format!("第 {index} 条统一分流规则：{}", e.reason),
+            None => e.reason.to_owned(),
+        }))?;
+        save(&self.system, KEY_UNIFIED_ROUTES, &snapshot)
+            .map_err(|e| internal(format!("保存统一分流快照失败：{e}")))?;
+        *self.unified_routes.borrow_mut() = next;
+        self.policy_revision.set(self.policy_revision.get().saturating_add(1));
+        self.close_changed_unified_flows();
+        Ok(self.unified_routes_status())
     }
 
     fn route_default_set(&self, outbound: Outbound) -> Result<Outbound, WireError> {
@@ -3504,7 +3569,7 @@ impl<T: Transport, S: System> Node<T, S> {
             Decision::Service { device, service } => RouteExplanation::Service { device, service },
             Decision::BadInternalName => RouteExplanation::BadInternalName,
             Decision::Rule { index, .. } => RouteExplanation::Rule { index: index as u32 + 1, rule: rules[index].clone() },
-            Decision::Default(outbound) => RouteExplanation::Default { outbound },
+            Decision::Default(outbound) => self.unified_explanation(&t, &outbound).unwrap_or(RouteExplanation::Default { outbound }),
         })
     }
 
@@ -3519,7 +3584,8 @@ impl<T: Transport, S: System> Node<T, S> {
         if !valid {
             return Err(err(ErrorCode::InvalidInput, "请输入一个域名，例如 web.home.internal（只能用字母、数字、-、_ 和点）"));
         }
-        let decision = self.decide_route(&Target { host: Host::Name(name.clone()), port: 0 });
+        let target = Target { host: Host::Name(name.clone()), port: 0 };
+        let decision = self.decide_route(&target);
         let known = |device: &str| self.resolve(device).is_ok();
         let kind = match &decision {
             Decision::Service { device, service } => {
@@ -3543,7 +3609,14 @@ impl<T: Transport, S: System> Node<T, S> {
             Decision::Service { .. } => "service".to_string(),
             Decision::BadInternalName => "bad_internal_name".to_string(),
             Decision::Rule { index, outbound } => format!("rule:{}:{}", index + 1, outbound_key(outbound)),
-            Decision::Default(outbound) => format!("default:{}", outbound_key(outbound)),
+            Decision::Default(outbound) => {
+                let dest = outbound_key(outbound);
+                match self.unified_explanation(&target, outbound) {
+                    Some(RouteExplanation::Unified { index: Some(i), .. }) => format!("unified_rule:{i}:{dest}"),
+                    Some(RouteExplanation::Unified { index: None, .. }) => format!("unified_match:{dest}"),
+                    _ => format!("default:{dest}"),
+                }
+            }
         };
         let dns_rule = match dns_policy::evaluate_dns(&name, &self.dns_rules.borrow().rules) {
             DnsDecision::PrivateInternal => "private_internal".to_string(),
@@ -3595,6 +3668,19 @@ impl<T: Transport, S: System> Node<T, S> {
             a,
             aaaa,
         })
+    }
+
+    /// Apply the same name policy to known destinations before any outbound dial.
+    /// A caller-provided IP has no trustworthy hostname and must not be reverse-guessed.
+    fn enforce_dns_policy_on_dial(&self, target: &Target, trace: &mut FlowTrace) -> Result<(), ProxyFail> {
+        let Host::Name(name) = &target.host else { return Ok(()) };
+        let code = match dns_policy::evaluate_dns(name, &self.dns_rules.borrow().rules) {
+            DnsDecision::BlockedNxdomain { .. } => "dns_block_nxdomain",
+            DnsDecision::BlockedNodata { .. } => "dns_block_nodata",
+            _ => return Ok(()),
+        };
+        trace.block_by_dns(code);
+        Err(ProxyFail::Rejected)
     }
 
     /// 名字服务：服务的名字和规则里不直连的域名给本机临时地址，其余照常解析。
@@ -3882,11 +3968,11 @@ impl<T: Transport, S: System> Node<T, S> {
         routing: TunRouting,
         mut trace: FlowTrace,
     ) -> Result<OpenedProxy<'_, T, S>, ProxyFail> {
-        match self.open_outbound_decision(target, decision, &mut trace).await {
+        match self.open_outbound_decision(target, decision.clone(), &mut trace).await {
             Ok(upstream) => {
                 let actual_exit = trace.policy_exit_identity();
                 let id = self.finish_flow(trace, Some(FlowOutcome::Established));
-                let Some(policy) = self.guard_policy_flow(id, target, routing, actual_exit) else {
+                let Some(policy) = self.guard_policy_flow(id, target, routing, actual_exit, decision) else {
                     self.update_flow(id, FlowOutcome::Blocked, Some("policy_changed"));
                     return Err(ProxyFail::Rejected);
                 };
@@ -3906,6 +3992,7 @@ impl<T: Transport, S: System> Node<T, S> {
         decision: Decision,
         trace: &mut FlowTrace,
     ) -> Result<Upstream<S::Tcp, <T::Conn as Connection>::Stream>, ProxyFail> {
+        self.enforce_dns_policy_on_dial(target, trace)?;
         let outbound = match decision {
             Decision::Service { device, service } => return self.open_service(&device, &service, trace).await,
             Decision::BadInternalName => {
@@ -3928,7 +4015,10 @@ impl<T: Transport, S: System> Node<T, S> {
                 Ok(up)
             }
             Outbound::Adaptive(exits) => self.open_adaptive(&exits, target, trace).await,
-            Outbound::Socks5(upstream) => self.open_upstream(&upstream, target).await,
+            Outbound::Socks5(upstream) => {
+                trace.note_upstream_boundary();
+                self.open_upstream(&upstream, target).await
+            }
             Outbound::Policy(name) => self.via_exit_policy(&name, trace, |device| async move { self.open_exit(&device, target).await }).await,
         }
     }
@@ -4617,6 +4707,7 @@ mod tests {
     use tokio::io::DuplexStream;
     use tokio::sync::Notify;
     mod dns_probe;
+    mod unified_routes;
     mod app_domain;
     mod managed_capture;
     mod proxy_udp;
@@ -4741,7 +4832,7 @@ mod tests {
             Ok(false)
         }
         fn store_put(&self, key: &str, value: &[u8]) -> io::Result<()> {
-            if key == managed_policy::KEY_MANAGED_POLICY && self.0.fail_route_write.get() {
+            if (key == managed_policy::KEY_MANAGED_POLICY || key == KEY_UNIFIED_ROUTES) && self.0.fail_route_write.get() {
                 return Err(io::Error::other("写入失败"));
             }
             self.0.store.borrow_mut().insert(key.to_owned(), value.to_vec());

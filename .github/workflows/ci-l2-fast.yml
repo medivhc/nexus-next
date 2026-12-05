@@ -1,0 +1,42 @@
+name: Fast Rust simulation feedback
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fast-rust-sim-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  simulation:
+    name: Fast Rust L2 simulations
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Restore Rust build cache
+        id: rust-cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: nexus-fast-l2-v1
+          cache-targets: true
+          cache-workspace-crates: true
+          cache-on-failure: false
+          # PRs (including forks) may restore trusted main cache, never publish it.
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Record cache outcome
+        env:
+          CACHE_HIT: ${{ steps.rust-cache.outputs.cache-hit }}
+        run: printf 'CI_L2_FAST_CACHE exact_hit=%s\n' "$CACHE_HIT"
+      - name: Run full simulated CLI inventory in one binary
+        run: python3 -u tools/ci_l2_fast.py

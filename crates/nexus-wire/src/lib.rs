@@ -722,6 +722,7 @@ pub enum RouteExplanation {
     AppDomain { app: String, index: u32, rule: management::AppDomainRule, captured: bool },
     /// 按应用 `app` 的整应用动作（R150 第 3 层）。
     AppDefault { app: String, outbound: nexus_net_core::route::Outbound, captured: bool },
+    Unified { index: Option<u32>, outbound: nexus_net_core::route::Outbound },
 }
 
 impl RouteExplanation {
@@ -731,7 +732,7 @@ impl RouteExplanation {
         match self {
             Self::Service { .. } | Self::BadInternalName => Layer::Hard,
             Self::Rule { rule, .. } if is_hard(&rule.outbound) => Layer::Hard,
-            Self::Rule { .. } | Self::Default { .. } => Layer::Global,
+            Self::Rule { .. } | Self::Default { .. } | Self::Unified { .. } => Layer::Global,
             Self::AppDomain { .. } => Layer::AppDomain,
             Self::AppDefault { .. } => Layer::AppDefault,
         }
@@ -1179,6 +1180,14 @@ pub enum CtlRequest {
     RouteAppList,
     /// 按某个应用说明 `target`（主机:端口）会走哪里、命中第几层（R150）。回应 `Explained`。
     RouteExplainApp { target: String, app: management::AppSelector },
+    UnifiedRoutesStatus,
+    UnifiedRoutesSet { input: Option<nexus_net_core::import::UnifiedClashInput> },
+    UnifiedRouteRevision,
+    UnifiedRoutesSetIfCurrent {
+        epoch: [u8; 16],
+        revision: u64,
+        input: nexus_net_core::import::UnifiedClashInput,
+    },
     EnrollmentApproverManage(EnrollmentApproverCommand),
     EnrollmentApproverReadInbox { signer: String },
     EnrollmentApproverSubmit {
@@ -1382,6 +1391,8 @@ pub enum CtlResponse {
     RouteAppAdded { index: u32, warnings: Vec<String> },
     /// 全部交叉规则（R150），按编号顺序。
     RouteApps(Vec<AppRouteInfo>),
+    UnifiedRoutes { active: bool, rules: u32 },
+    UnifiedRouteRevision { epoch: [u8; 16], revision: u64 },
     EnrollmentApprovers(Vec<EnrollmentApproverInfo>),
     EnrollmentApproverInbox(EnrollmentApproverInbox),
     EnrollmentApproverDecision(EnrollmentApproverResult),
