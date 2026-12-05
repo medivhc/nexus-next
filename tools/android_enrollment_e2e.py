@@ -372,6 +372,29 @@ def check_profile_enrollment(stack, args, work, device, old_admin, original_rela
     tap("已有网络")
     tap("选择")
     wait_for("切回旧档案", lambda: "active=legacy" in device.shell("cat", index), timeout=30)
+
+    # A local forget is not a remote revocation. The tested device is a member
+    # of the disposable second network, never its root signing device.
+    saved_before_forget = device.shell("cat", index)
+    tap("switch_network")
+    tap("SecondFixture · second-phone")
+    tap("忘记此网络")
+    tap("取消")
+    assert device.shell("cat", index) == saved_before_forget
+    assert device.shell("sha256sum", f"{staged_dir}/device_key.bin").strip()
+
+    tap("switch_network")
+    tap("SecondFixture · second-phone")
+    tap("忘记此网络")
+    tap("确认忘记")
+    wait_for("仅移除本机第二网络身份", lambda: shows("已忘记本机保存的网络。"), timeout=35)
+    forgotten = device.shell("cat", index)
+    assert "active=legacy" in forgotten and profile not in forgotten and no_vpn()
+    assert not device.shell("sh", "-c", f"test -e {staged_dir} && echo exists", check=False)
+    assert device.shell("sha256sum", f"{DATA}/device_key.bin", f"{DATA}/root_pub.bin") == old
+    assert any(row["request_id"] == record["request_id"] for row in admin("enroll", "list")["records"])
+    tap("知道了")
+    print("PASS(android-profile-forget): cancel preserves; confirm removes only the inactive local profile")
     device.shell(
         "am", "start", "-W", "-f", "0x10008000", "-n", f"{APP}/.Automation",
         "--es", "name", "phone", "--es", "relay", original_relay,
