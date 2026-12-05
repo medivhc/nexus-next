@@ -2,7 +2,7 @@ name: CI case cost shadow
 on:
   push:
     branches: [experiment/ci-case-cost-shadow]
-    paths: ['.github/workflows/ci-case-cost-shadow.yml', 'tools/ci_case_cost_shadow.py']
+    paths: ['.github/workflows/ci-case-cost-shadow.yml', 'tools/ci_case_cost_shadow.py', 'tools/ci_l2_bundle_shadow.py', 'crates/nexus-cli/tests/l2_sim_shadow.rs']
 
 permissions:
   contents: read
@@ -32,8 +32,8 @@ jobs:
         with:
           cache-targets: false
           save-if: false
-      - name: Measure original L2 selection and phases
-        run: python3 -u tools/ci_case_cost_shadow.py
+      - name: Measure bundled L2 and verify selection
+        run: python3 -u tools/ci_l2_bundle_shadow.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:

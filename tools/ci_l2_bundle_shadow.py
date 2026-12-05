@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+"""Measure the bundled libtest target and prove that its simulated fixture list did not shrink."""
+import json
+from pathlib import Path
+import re
+import subprocess
+import time
+
+ROOT = Path(__file__).resolve().parent.parent
+OUT = ROOT / "target/ci-case-cost"
+OUT.mkdir(parents=True, exist_ok=True)
+BASE = ["cargo", "test", "--locked", "-p", "nexus-cli", "--test", "l2_sim_shadow"]
+EXPECTED = json.loads((ROOT / "tools/ci_l2_shadow_inventory.json").read_text())
+
+def run(stage, suffix, capture=False):
+    tick = time.monotonic()
+    log = OUT / (stage + ".log")
+    with log.open("w") as output:
+        result = subprocess.run([*BASE, *suffix], cwd=ROOT, stdout=output,
+                                stderr=subprocess.STDOUT, check=False)
+    elapsed = time.monotonic() - tick
+    print("CI_CASE_COST " + json.dumps({"step": stage, "elapsed_s": round(elapsed, 3),
+                                        "status": result.returncode}), flush=True)
+    contents = log.read_text(errors="replace")
+    if result.returncode != 0:
+        print(contents[-8000:], flush=True)
+        raise SystemExit(result.returncode)
+    if capture:
+        return set(re.findall(r"(?m)^([\w:]+): test$", contents))
+
+run("bundle_compile_link", ["--no-run", "--timings"])
+listed = run("bundle_inventory", ["--", "sim", "--list", "--format", "terse"], capture=True)
+ignored = run("bundle_ignored", ["--", "sim", "--list", "--format", "terse", "--ignored"], capture=True)
+for label, actual in (("all", listed), ("ignored", ignored)):
+    expected = set(EXPECTED[label])
+    if actual != expected:
+        raise AssertionError(f"{label}: added={sorted(actual - expected)}, missing={sorted(expected - actual)}")
+print(f"CI_CASE_COST_COVERAGE {len(listed-ignored)} runnable, {len(ignored)} ignored", flush=True)
+run("bundle_execution", ["--", "sim"])
