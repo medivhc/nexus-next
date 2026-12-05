@@ -778,7 +778,7 @@ impl Transport for IrohTransport {
 
     #[cfg(not(target_arch = "wasm32"))]
     async fn probe_relay(&self, url: &str, probe_seeds: [[u8; 32]; 2]) -> nexus_fabric::EndpointProbe {
-        pool::probe_relay(url, probe_seeds, &load_extra_ca_roots()).await
+        pool::probe_relay_with_proxy(url, probe_seeds, &load_extra_ca_roots(), self.ep.proxy_url()).await
     }
 
     #[cfg(not(target_arch = "wasm32"))]

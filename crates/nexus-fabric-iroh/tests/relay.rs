@@ -62,3 +62,38 @@ async fn relay_only_node_reaches_a_daemon_through_a_local_relay() {
     };
     tokio::join!(server, client);
 }
+
+#[tokio::test]
+async fn relay_probe_honors_selected_proxy_without_falling_back_to_direct() {
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_url = format!("http://{}", proxy.local_addr().unwrap()).parse().unwrap();
+    // Reserved hostname: the diagnostic should not need local DNS to reach this proxy.
+    let observed_connect = async {
+        let (mut client, _) = proxy.accept().await.unwrap();
+        let mut header = Vec::new();
+        loop {
+            let byte = client.read_u8().await.unwrap();
+            header.push(byte);
+            assert!(header.len() <= 8192, "unexpected proxy request");
+            if header.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        let request = String::from_utf8(header).unwrap();
+        assert!(request.starts_with("CONNECT relay-probe.invalid:443 "), "{request}");
+        client.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+    };
+    let probe = nexus_fabric_iroh::pool::probe_relay_with_proxy(
+        "https://relay-probe.invalid/", [[91; 32], [92; 32]], &[], Some(&proxy_url),
+    );
+    let (_, report) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(observed_connect, probe)
+    }).await.expect("probe should reach the configured CONNECT proxy");
+    assert!(!report.ok, "proxy denial must not be reported as success");
+    assert!(report.steps.iter().any(|s| s.name == "network_path" && s.ok));
+    assert!(report.steps.iter().any(|s| s.name == "relay_handshake" && !s.ok));
+    assert!(!report.steps.iter().any(|s| s.name == "tcp" || s.name == "relay_forward"));
+}
