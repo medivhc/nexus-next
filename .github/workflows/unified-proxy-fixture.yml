@@ -5,6 +5,7 @@ on:
     paths:
       - .github/workflows/unified-proxy-fixture.yml
       - tools/prepare_unified_outlets.py
+      - tools/run_unified_outlets.py
       - tools/unified_proxy_engine_e2e.py
       - tools/proxy_engine_e2e.py
       - tools/build-clash-rs.sh

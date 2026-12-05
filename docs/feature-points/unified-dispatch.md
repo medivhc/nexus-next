@@ -35,3 +35,5 @@
 `python3 tools/prepare_unified_outlets.py inventory.json 私有目录` 从可信的静态 JSON 生成独立配置和配套 `routes.json`，不修改运行中的网络。JSON 由 `rules`（上文同格式）和 `outlets` 组成；每个出口填 `group`、`listen_port`、上游字面 IP `host` 与 `port`。这一步仅支持无需认证的静态 SOCKS5 上游，不导入订阅、代理组规则、远端 API 或监听定义。每个 Clash 配置只有一个上游，不另作路由裁决。
 
 先用 Nexus 的 `preview-unified` 验证生成的规则，再分别用每个专属目录启动 Clash 并确认监听，最后显式启用。端口由操作者选定；本工具不会管理进程、迁移旧计划或自动回退。不要覆盖已有运行目录。远端上游的可达性并未由配置生成保证。
+
+Linux 试用也可用 `python3 tools/run_unified_outlets.py --clash-rs /本机/可信二进制 inventory.json 私有目录` 统一启动这批出口。仅当每个独立子进程确实拥有对应的 IPv4 回环监听且 SOCKS5 握手成功时，才输出候选计划；启动失败会清理候选进程，不碰现有计划。随后仍需由用户验证并显式启用。请在停止启动器前先禁用使用它的统一分流计划；若先停止进程，已启用的策略会继续拒绝对应流量，而不是降级直连。握手不证明上游可达，不做系统服务或重启恢复。

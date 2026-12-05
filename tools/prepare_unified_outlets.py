@@ -90,18 +90,21 @@ def prepare_bundle(inventory, destination_parent):
     return generation
 
 
+def read_inventory(path):
+    with path.open("rb") as stream:
+        contents = stream.read(1024 * 1024 + 1)
+    if len(contents) > 1024 * 1024:
+        raise ValueError("inventory exceeds 1 MiB")
+    return json.loads(contents.decode("utf-8"), object_pairs_hook=strict_object)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("inventory", type=Path)
     parser.add_argument("destination_parent", type=Path)
     args = parser.parse_args()
     try:
-        with args.inventory.open("rb") as stream:
-            contents = stream.read(1024 * 1024 + 1)
-        if len(contents) > 1024 * 1024:
-            raise ValueError("inventory exceeds 1 MiB")
-        inventory = json.loads(contents.decode("utf-8"), object_pairs_hook=strict_object)
-        print(prepare_bundle(inventory, args.destination_parent))
+        print(prepare_bundle(read_inventory(args.inventory), args.destination_parent))
     except (ValueError, OSError, RecursionError):
         parser.exit(1, "Could not prepare fixed outlets: check the static inventory and private output directory.\n")
 

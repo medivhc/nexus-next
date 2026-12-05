@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 
 from prepare_unified_outlets import prepare_bundle
+from run_unified_outlets import start_bundle
 from proxy_engine_e2e import CountingHttpServer, MockUpstreamSocks5, free_port, run_cli, socks5_http_get, wait_until
 
 
@@ -71,18 +72,24 @@ def main():
                 assert not list(root.iterdir()), "invalid manifests must leave no partial generation"
             else:
                 raise AssertionError("unsafe outlet inventory was accepted")
-        generation = prepare_bundle({"rules": rules, "outlets": outlets}, root)
-        engines = {}
-        for region, port in listeners.items():
-            directory = generation / region.upper()
-            engines[region] = launch([clash, "-d", str(directory), "-f", str(directory / "fixed.yaml")])
-            wait_until(lambda: available(port), desc=f"fixed clash-rs listener {region}")
+        # An unrelated loopback listener must not be accepted as a child endpoint.
+        occupied = done.enter_context(socket.socket())
+        occupied.bind(("127.0.0.1", 0))
+        occupied.listen()
+        collision = [{"group": outlets[0]["group"], "host": "127.0.0.1", "port": upstreams["jp"].port,
+                      "listen_port": occupied.getsockname()[1]}, outlets[1]]
+        try:
+            with start_bundle(clash, {"rules": rules, "outlets": collision}, root):
+                raise AssertionError("foreign listening socket was accepted")
+        except RuntimeError:
+            assert not list(root.iterdir()), "failed startup must clean up the staged bundle"
+        plan, running = done.enter_context(start_bundle(clash, {"rules": rules, "outlets": outlets}, root))
+        engines = {group.lower(): child for group, child in running.items()}
 
         data = root / "node"
         ingress = free_port()
         launch([nexus, "--data-dir", str(data), "daemon", "--local-only", "--name", "box", "--proxy", f"127.0.0.1:{ingress}"])
         wait_until(lambda: available(ingress), desc="Nexus local SOCKS5")
-        plan = generation / "routes.json"
         enabled = run_cli(nexus, str(data), ["route", "enable-unified", str(plan), "--json"])
         assert enabled["active"]
         with ThreadPoolExecutor(max_workers=2) as pool:
