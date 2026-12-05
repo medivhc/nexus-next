@@ -21,13 +21,33 @@ OUT_ROOT="$ROOT/target/clash-rs"
 
 TARGETS=("${@:-linux-x86_64}")
 
-if [ ! -d "$SRC_DIR/.git" ]; then
-  mkdir -p "$(dirname "$SRC_DIR")"
-  git clone --depth 1 --branch "$REF" "$REPO" "$SRC_DIR"
-else
-  git -C "$SRC_DIR" fetch --depth 1 origin tag "$REF" 2>/dev/null || true
-  git -C "$SRC_DIR" checkout -q --force "$REF"
+known=
+if [[ "$REPO" == "https://github.com/ibigbug/clash-rs.git" && "$REF" == v0.10.12 ]]; then
+  known=2f62452678211746348b97e72fee0e78b8dc1b40
 fi
+if [ ! -d "$SRC_DIR/.git" ]; then
+  mkdir -p "$SRC_DIR"
+  git -C "$SRC_DIR" init --quiet
+fi
+if [[ -n "$known" ]] && git -C "$SRC_DIR" cat-file -e "${known}^{commit}" 2>/dev/null; then
+  commit="$known"
+else
+  fetched=false
+  for attempt in 1 2 3; do
+    if git -C "$SRC_DIR" fetch --depth 1 --no-tags -- "$REPO" "$REF"; then fetched=true; break; fi
+    if [[ "$attempt" != 3 ]]; then sleep "$attempt"; fi
+  done
+  if [[ "$fetched" != true ]]; then
+    echo "错误：获取锁定的 clash-rs 版本失败；不会回落到其他版本。" >&2
+    exit 1
+  fi
+  commit="$(git -C "$SRC_DIR" rev-parse 'FETCH_HEAD^{commit}')"
+  if [[ -n "$known" && "$commit" != "$known" ]]; then
+    echo "错误：clash-rs 标签不再指向锁定提交，拒绝继续。" >&2
+    exit 1
+  fi
+fi
+git -C "$SRC_DIR" checkout -q --detach --force "$commit"
 
 # 应用仓库内置的 clash-rs 补丁（如 D-1 Android 回环 UDP bind 修复）。
 PATCH_DIR="$ROOT/tools/patches"

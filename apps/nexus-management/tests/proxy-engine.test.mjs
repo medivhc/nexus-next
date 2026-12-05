@@ -79,11 +79,16 @@ test("imports subscription, enables local proxy engine, and switches proxy group
               };
               break;
             case "unified_route_status":
-              data = { active: false, rule_count: 0 };
+              data = { active: state.unified === true, rule_count: 0 };
               break;
             case "unified_route_preview":
               if (JSON.parse(request.plan).rules[0] !== "MATCH,REJECT") throw new Error("wrong plan");
-              data = { dry_run: true, rule_count: 0, outlet_count: 0 };
+              data = { dry_run: true, rule_count: 0, outlet_count: 0, preview: "fixture-receipt" };
+              break;
+            case "unified_route_apply":
+              if (request.preview !== "fixture-receipt" || request.confirmed !== true) throw new Error("missing confirmation");
+              state.unified = true;
+              data = { active: true, rule_count: 0 };
               break;
             case "proxy_engine_import":
               state.hasSub = true;
@@ -149,6 +154,13 @@ test("imports subscription, enables local proxy engine, and switches proxy group
     await unified.getByRole("button", { name: "预检统一分流计划" }).click();
     await unified.getByText(/未修改当前设置，也未探测任何出口/).waitFor();
     await unified.getByText("当前未启用统一分流。", { exact: true }).waitFor();
+    const confirm = unified.getByRole("button", { name: "确认启用统一分流" });
+    assert.equal(await confirm.isDisabled(), true);
+    assert.equal(await page.evaluate(() => window.testRequests.filter(({ request }) => request?.operation === "unified_route_apply").length), 0);
+    await unified.getByRole("checkbox").check();
+    await confirm.click();
+    await unified.getByText(/当前已启用统一分流/).waitFor();
+    assert.equal(await page.evaluate(() => window.testRequests.filter(({ request }) => request?.operation === "unified_route_apply").length), 1);
 
     await page.getByLabel("订阅名称（可选）").fill("主力机场");
     await page.getByLabel("Clash 订阅链接（URL）").fill("https://sub.example.test/clash?token=secret");
