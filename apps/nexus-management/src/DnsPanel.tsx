@@ -1,7 +1,7 @@
 import { useState } from "react";
 import type { FormEvent } from "react";
 import { errorText, query } from "./api";
-import type { DnsAction, DnsDecision, DnsEdit, DnsEditPreview, LocalDnsAnswer } from "./api";
+import type { DnsAction, DnsDecision, DnsEdit, DnsEditPreview, HttpDebugRule, LocalDnsAnswer } from "./api";
 import { Response, useRequest } from "./shared/request";
 import type { Load } from "./shared/request";
 
@@ -69,6 +69,45 @@ function DnsRuntimeProbe() {
           <dt>路由判定</dt><dd>{value.route}</dd>
         </dl>
       </>}
+    </Response>}
+  </section>;
+}
+
+function HttpDebugPanel({ refresh }: { refresh: number }) {
+  const rules = useRequest(() => query("http_debug_rules", {}), [refresh]);
+  const [preview, setPreview] = useState<Load<{ match: HttpDebugRule | null }>>({});
+  const [busy, setBusy] = useState(false);
+  function description(rule: HttpDebugRule) {
+    const labels = { map_local: "本机模拟", fault: "故障模拟", redirect: "重定向", headers: "改写请求头" };
+    return labels[rule.kind] + (rule.status === null ? "" : ` · HTTP ${rule.status}`);
+  }
+  async function inspect(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (busy) return;
+    const data = new FormData(event.currentTarget);
+    setBusy(true);
+    setPreview({ refreshing: true });
+    try {
+      setPreview({ value: await query("http_debug_preview", { host: String(data.get("host") ?? ""), path: String(data.get("path") ?? "") }) });
+    } catch (error) {
+      setPreview({ error: errorText(error) });
+    } finally {
+      setBusy(false);
+    }
+  }
+  return <section className="panel" aria-label="本机 HTTP 调试">
+    <h2>本机 HTTP 调试</h2>
+    <p className="muted">仅预览显式 HTTP 代理的规则。不会发请求、改配置或解密 HTTPS；匹配不代表实际放行。不显示模拟响应正文、请求头值或转发目标。</p>
+    <Response state={rules}>{({ rules: entries }) => !entries.length ? <p>没有 HTTP 调试规则。</p> :
+      <ul className="rule-list">{entries.map((entry) =>
+        <li key={entry.id}>{entry.id} · {entry.host} · {description(entry)}{entry.enabled ? "" : " · 已停用"}</li>)}</ul>}</Response>
+    <form className="actions rule-form" onSubmit={(event) => void inspect(event)} onChange={() => { if (!busy) setPreview({}); }}>
+      <label className="field">HTTP 域名<input required name="host" maxLength={253} disabled={busy} /></label>
+      <label className="field">HTTP 路径<input required name="path" defaultValue="/" maxLength={1024} disabled={busy} /></label>
+      <button type="submit" disabled={busy}>预览 HTTP 匹配</button>
+    </form>
+    {(busy || preview.value || preview.error) && <Response state={preview}>
+      {({ match }) => <p>{match ? `将匹配 ${match.id} · ${description(match)}` : "不匹配任何 HTTP 调试规则。"}</p>}
     </Response>}
   </section>;
 }
@@ -182,6 +221,7 @@ export function DnsPanel({ refresh }: { refresh: number }) {
         </Response>}
       </section>
       {location.origin !== "https://appassets.androidplatform.net" && <DnsRuntimeProbe />}
+      <HttpDebugPanel refresh={refresh} />
     </div>
   );
 }

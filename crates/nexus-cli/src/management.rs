@@ -52,6 +52,8 @@ pub enum Request {
     Flows {},
     RoutePreview { target: String },
     DnsRules {},
+    HttpDebugRules {},
+    HttpDebugPreview { host: String, path: String },
     LocalDnsProbe { domain: String },
     DnsChangePreview { change: DnsEdit },
     DnsChangeApply { change: DnsEdit, preview: String },
@@ -318,6 +320,20 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
             CtlRequest::RouteExplain { target }
         }
         Request::DnsRules {} => CtlRequest::DnsRuleList,
+        Request::HttpDebugRules {} => CtlRequest::HttpRuleList,
+        Request::HttpDebugPreview { host, path } => {
+            let host = dns_domain(&host)?.to_ascii_lowercase();
+            if path.len() > 1024 || !path.starts_with('/') || path.starts_with("//")
+                || !path.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b'?' | b'#' | b'\\')) {
+                return Err(Error::new("invalid_input", "请输入以 / 开头的路径，不带查询、片段、反斜线或空格"));
+            }
+            let CtlResponse::HttpRules(rules) = call_local(ctl, CtlRequest::HttpRuleList).await? else {
+                return Err(Error::new("invalid_state", "无法读取本机 HTTP 调试规则"));
+            };
+            let target = nexus_net_core::Target { host: nexus_net_core::Host::Name(host), port: 80 };
+            let predicted = nexus_net_core::http_rewrite::matching_http_rule(&target, &path, &rules).map(http_debug_rule);
+            return Ok(json!({ "source": "predicted", "match": predicted }));
+        }
         Request::DnsChangePreview { change } => return dns_change_preview(ctl, change).await.map(|(_, _, preview)| preview),
         Request::DnsChangeApply { change, preview } => {
             let (expected, change, current) = dns_change_preview(ctl, change).await?;
@@ -1107,6 +1123,8 @@ async fn read<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<Value, Error> {
         CtlResponse::DnsRules(rules) => Ok(json!({ "rules": rules.into_iter().map(|rule| {
             json!({ "id": rule.id, "matcher": rule.matcher.to_string(), "action": rule.action })
         }).collect::<Vec<_>>() })),
+        CtlResponse::HttpRules(rules) =>
+            Ok(json!({ "rules": rules.iter().map(http_debug_rule).collect::<Vec<_>>() })),
         CtlResponse::DnsExplained(result) => Ok(json!({ "source": "predicted", "result": result })),
         CtlResponse::RouteAudit(audit) => Ok(json!({ "source": "predicted", "audit": audit })),
         CtlResponse::Routes(rules) => {
@@ -1281,6 +1299,17 @@ async fn dns_change_preview<C: Ctl>(
         "id": row.id, "matcher": row.matcher.to_string(), "action": row.action,
     });
     Ok((expected, change, preview))
+}
+
+fn http_debug_rule(rule: &nexus_net_core::http_rewrite::HttpRule) -> Value {
+    use nexus_net_core::http_rewrite::HttpAction;
+    let (kind, status) = match &rule.action {
+        HttpAction::MapLocal { status, .. } => ("map_local", Some(*status)),
+        HttpAction::FaultInject { status, .. } => ("fault", Some(*status)),
+        HttpAction::RedirectTarget { .. } => ("redirect", None),
+        HttpAction::ModifyRequestHeaders { .. } => ("headers", None),
+    };
+    json!({ "id": rule.id, "host": rule.host.to_string(), "enabled": rule.enabled, "kind": kind, "status": status })
 }
 
 fn dns_domain(domain: &str) -> Result<String, Error> {

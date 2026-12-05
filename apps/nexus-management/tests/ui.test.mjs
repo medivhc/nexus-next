@@ -61,6 +61,8 @@ test("browses a device, reads only its observed flow, and probes on explicit req
         aaaa: { rcode: "servfail", addrs: [], fake_ip: false } } },
       dns_rules: { rules: [{ id: "block-proof", matcher: "exact:private-proof.test", action: "BlockNxdomain" }] },
       dns_explain: { source: "predicted", result: { BlockedNxdomain: { rule_id: "block-proof" } } },
+      http_debug_rules: { rules: [{ id: "local-demo", host: "exact:api.test", enabled: true, kind: "fault", status: 503 }] },
+      http_debug_preview: { source: "predicted", match: { id: "local-demo", host: "exact:api.test", enabled: true, kind: "fault", status: 503 } },
       rule_preview: { preview: "v1", canApply: true, index: 1, outbound: "拒绝", match: "exact:proof.test", issues: [] },
       rule_apply: { total: 1 },
       rule_rollback: { ok: true },
@@ -192,6 +194,13 @@ test("browses a device, reads only its observed flow, and probes on explicit req
     await probe.getByRole("button", { name: "查询 A 和 AAAA" }).click();
     await probe.getByText("未启用 Nexus 虚拟网卡，没有发送 DNS 查询。").waitFor();
     assert.equal(await probe.getByText(/SERVFAIL/).count(), 0);
+    const http = page.getByRole("region", { name: "本机 HTTP 调试" });
+    await http.getByLabel("HTTP 域名").fill("api.test");
+    await http.getByLabel("HTTP 路径").fill("/v1/item");
+    await http.getByRole("button", { name: "预览 HTTP 匹配" }).click();
+    await http.getByText("将匹配 local-demo · 故障模拟 · HTTP 503", { exact: true }).waitFor();
+    assert.deepEqual(await page.evaluate(() => testRequests.find((entry) => entry.request.operation === "http_debug_preview").request),
+      { operation: "http_debug_preview", host: "api.test", path: "/v1/item" });
     await page.getByRole("button", { name: "规则诊断" }).click();
     await page.getByRole("textbox", { name: "匹配值" }).fill("proof.test");
     await page.getByRole("button", { name: "预览新规则" }).click();

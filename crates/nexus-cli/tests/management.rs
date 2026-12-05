@@ -294,3 +294,25 @@ scenario! {
         assert_eq!(query(&ctl, Request::DnsRules {}).await.unwrap()["rules"].as_array().unwrap().len(), 1);
     },
 }
+
+scenario! {
+    name: native_http_debug_preview_matches_without_returning_mock_body,
+    covers: "R109",
+    nodes: ["laptop"],
+    sim: (pending "uses the native owner control socket"),
+    real: yes,
+    run: |w: World| async move {
+        w.cli_ok("laptop", &["http", "add", "--id", "test-mock", "--domain-exact",
+            "api.example.test", "--path", "/v1/", "--mock-json", "FIXTURE_SECRET", "--status", "201"]).await;
+        let ctl = UnixCtl::new(&w.data_dir("laptop"), None);
+        let list = query(&ctl, request(json!({"operation":"http_debug_rules"}))).await.unwrap();
+        assert!(!list.to_string().contains("FIXTURE_SECRET"));
+        let preview = |path: &str| request(json!({"operation":"http_debug_preview","host":"API.example.test","path":path}));
+        let match_result = query(&ctl, preview("/v1/item")).await.unwrap();
+        assert_eq!(match_result["match"]["id"], "test-mock");
+        assert_eq!(match_result["match"]["status"], 201);
+        assert!(!match_result.to_string().contains("FIXTURE_SECRET"));
+        assert!(query(&ctl, preview("/v2/item")).await.unwrap()["match"].is_null());
+        assert!(query(&ctl, preview("/v1/item?token=no")).await.is_err());
+    },
+}
