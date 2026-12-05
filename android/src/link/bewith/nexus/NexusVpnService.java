@@ -406,13 +406,25 @@ public class NexusVpnService extends VpnService {
     }
 
     static boolean canEnrollDisconnected(Context context, String dataDir) {
-        // Enrollment never edits system VPN settings or the selected runtime.
-        // Refuse when the system intends to keep a VPN active or we cannot read its state.
-        return Build.VERSION.SDK_INT >= 29 && getVpnState() == STATE_DISCONNECTED
-            && !nativeRuntimeAlive() && !nativeStopping()
-            && android.text.TextUtils.isEmpty(android.provider.Settings.Secure.getString(context.getContentResolver(), "always_on_vpn_app"))
-            && android.provider.Settings.Secure.getInt(context.getContentResolver(), "always_on_vpn_lockdown", 0) == 0
-            && !isManagedProfile(dataDir);
+        return enrollmentBlockReason(context, dataDir) == null;
+    }
+
+    static String enrollmentBlockReason(Context context, String dataDir) {
+        // Read-only and fail closed: never reset VPN settings to permit enrollment.
+        if (Build.VERSION.SDK_INT < 29) return "此 Android 版本不支持在这里申请第二个网络。";
+        if (getVpnState() != STATE_DISCONNECTED || nativeRuntimeAlive() || nativeStopping()) {
+            return "请先断开 VPN，等它完全退出后重试。";
+        }
+        try {
+            if (!android.text.TextUtils.isEmpty(android.provider.Settings.Secure.getString(context.getContentResolver(), "always_on_vpn_app"))
+                    || android.provider.Settings.Secure.getInt(context.getContentResolver(), "always_on_vpn_lockdown", 0) != 0) {
+                return "系统正在使用始终开启或锁定 VPN；请保持现有网络，无法在这里申请。";
+            }
+            if (isManagedProfile(dataDir)) return "此 VPN 由管理员管理，不能在这里申请第二个网络。";
+            return null;
+        } catch (RuntimeException unavailable) {
+            return "无法确认当前 VPN 的系统设置或管理策略；本机没有发送申请。";
+        }
     }
 
     private static boolean isManagedProfile(String dataDir) {

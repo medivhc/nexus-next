@@ -573,8 +573,12 @@ public class MainActivity extends Activity {
     }
 
     private void confirmNetworkEnrollment(String raw, String expected, String origin) {
-        if (enrollingNetwork || !enrollmentAllowed()) {
-            showVpnNote("请先断开 VPN；受管理或始终开启的 VPN 不能在此申请。");
+        if (isFinishing() || isDestroyed()) return;
+        String block = enrollingNetwork || selectingNetwork ? "另一个网络操作仍在进行，请稍后重试。"
+            : NexusVpnService.enrollmentBlockReason(this, networkDataDir.getAbsolutePath());
+        if (block != null) {
+            new AlertDialog.Builder(this).setTitle("暂不能申请入网").setMessage(block)
+                .setPositiveButton("知道了", null).show();
             return;
         }
         final NetworkProfiles.StagedEnrollment pending;

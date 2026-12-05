@@ -282,7 +282,7 @@ def check_profile_enrollment(stack, args, work, device, old_admin, original_rela
         return not device.shell("sh", "-c", f"test -S {DATA}/ctl.sock && echo running", check=False)
 
     device.shell("am", "start", "-W", "-f", "0x10008000", "-n", f"{APP}/.Automation", "--es", "action", "stop")
-    wait_for("先断开旧网络的 VPN", no_vpn, timeout=35)
+    wait_for("先断开旧网络的 VPN", lambda: no_vpn() and shows("未连接（VPN 未启动）"), timeout=35)
     tap("switch_network")
     tap("验证入网邀请")
     tap("preview_network_invite_input")
@@ -298,9 +298,17 @@ def check_profile_enrollment(stack, args, work, device, old_admin, original_rela
     print("多网络：签名邀请已在 Android 验证，尚未发起申请")
     queue_before = len(admin("enroll", "list")["records"])
     tap("继续申请")
-    tap("staged_network_label")
+    wait_for("申请确认页或明确的 VPN 状态提示",
+             lambda: shows("确认申请加入新网络") or shows("暂不能申请入网"), timeout=25)
+    for reason in ("请先断开 VPN", "始终开启或锁定 VPN", "此 VPN 由管理员管理",
+                   "无法确认当前 VPN", "另一个网络操作"):
+        assert not shows(reason), f"second network preflight refused: {reason}"
+    assert shows("确认申请加入新网络"), "did not open the staging form"
+    device.wait_tap("选择网络显示名输入框",
+                    lambda v: v in ("staged_network_label", "给网络取一个本机显示名"), timeout=30)
     device.shell("input", "text", "SecondFixture")
-    tap("staged_device_label")
+    device.wait_tap("选择本机名称输入框",
+                    lambda v: v in ("staged_device_label", "设备名（英文、数字、- 或 _）"), timeout=30)
     device.shell("input", "text", "second-phone")
     device.shell("input", "keyevent", "KEYCODE_BACK")
     assert len(admin("enroll", "list")["records"]) == queue_before, "only explicit submit may publish an enrollment"
