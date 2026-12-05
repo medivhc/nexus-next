@@ -78,6 +78,13 @@ test("imports subscription, enables local proxy engine, and switches proxy group
                 fail_closed: state.enabled,
               };
               break;
+            case "unified_route_status":
+              data = { active: false, rule_count: 0 };
+              break;
+            case "unified_route_preview":
+              if (JSON.parse(request.plan).rules[0] !== "MATCH,REJECT") throw new Error("wrong plan");
+              data = { dry_run: true, rule_count: 0, outlet_count: 0 };
+              break;
             case "proxy_engine_import":
               state.hasSub = true;
               data = {
@@ -136,12 +143,19 @@ test("imports subscription, enables local proxy engine, and switches proxy group
     await page.goto(`http://127.0.0.1:${address.port}/`);
     await page.getByRole("button", { name: "代理订阅" }).click();
     await page.getByText("引擎状态（R142 · clash-rs 托管）").waitFor();
+    const unified = page.getByRole("region", { name: "统一分流预检" });
+    await unified.getByText("当前未启用统一分流。", { exact: true }).waitFor();
+    await unified.getByLabel("规则计划 JSON").fill(JSON.stringify({rules:["MATCH,REJECT"], fixed_socks5:[]}));
+    await unified.getByRole("button", { name: "预检统一分流计划" }).click();
+    await unified.getByText(/未修改当前设置，也未探测任何出口/).waitFor();
+    await unified.getByText("当前未启用统一分流。", { exact: true }).waitFor();
 
     await page.getByLabel("订阅名称（可选）").fill("主力机场");
     await page.getByLabel("Clash 订阅链接（URL）").fill("https://sub.example.test/clash?token=secret");
     await page.getByText("订阅下载高级选项", { exact: true }).click();
     await page.getByRole("button", { name: "FlClash 0.9.5 默认值（Android）" }).click();
     await page.getByRole("button", { name: "安全清洗并保存订阅" }).click();
+    await page.getByText("https://sub.example.test/<redacted>?<redacted>", { exact: true }).waitFor();
     const importUa = await page.evaluate(() =>
       window.testRequests.find((entry) => entry.request?.operation === "proxy_engine_import")?.request.user_agent,
     );

@@ -270,3 +270,25 @@ scenario! {
         assert_eq!(w.cli_ok("laptop", &["route", "unified-status"]).await["active"], false);
     }
 }
+
+scenario! {
+    name: native_unified_route_preview_matches_cli_without_enabling_anything,
+    covers: "R100, R107",
+    nodes: ["laptop"],
+    sim: (pending "uses the native owner control socket"),
+    real: yes,
+    run: |w: World| async move {
+        let ctl = UnixCtl::new(&w.data_dir("laptop"), None);
+        let status = || request(json!({"operation":"unified_route_status"}));
+        let preview = |plan: serde_json::Value| request(json!({"operation":"unified_route_preview","plan":plan.to_string()}));
+        assert_eq!(query(&ctl, status()).await.unwrap()["active"], false);
+        let case = json!({"rules":["DOMAIN,example.test,JP","MATCH,REJECT"],
+            "fixed_socks5":[{"group":"JP","address":"127.0.0.1:18081"}]});
+        let result = query(&ctl, preview(case.clone())).await.unwrap();
+        assert_eq!(result, json!({"dry_run":true,"rule_count":1,"outlet_count":1}));
+        let mut bad = case;
+        bad["fixed_socks5"][0]["address"] = json!("0.0.0.0:1080");
+        assert!(query(&ctl, preview(bad)).await.is_err());
+        assert_eq!(query(&ctl, status()).await.unwrap()["active"], false);
+    },
+}
