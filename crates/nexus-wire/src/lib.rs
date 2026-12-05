@@ -1168,6 +1168,12 @@ pub enum CtlRequest {
     RouteExplainApp { target: String, app: management::AppSelector },
     UnifiedRoutesStatus,
     UnifiedRoutesSet { input: Option<nexus_net_core::import::UnifiedClashInput> },
+    UnifiedRouteRevision,
+    UnifiedRoutesSetIfCurrent {
+        epoch: [u8; 16],
+        revision: u64,
+        input: nexus_net_core::import::UnifiedClashInput,
+    },
 }
 
 /// 自适应选路里的一个目标（R108）。
@@ -1335,6 +1341,7 @@ pub enum CtlResponse {
     /// 全部交叉规则（R150），按编号顺序。
     RouteApps(Vec<AppRouteInfo>),
     UnifiedRoutes { active: bool, rules: u32 },
+    UnifiedRouteRevision { epoch: [u8; 16], revision: u64 },
 }
 
 /// 一条应用 × 域名/地址段交叉规则及其应用此刻是否被本机接管（R150）。

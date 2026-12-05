@@ -46,6 +46,7 @@ pub enum Request {
     RoutePreview { target: String },
     UnifiedRouteStatus {},
     UnifiedRoutePreview { plan: String },
+    UnifiedRouteApply { plan: String, preview: String, confirmed: bool },
     RouteAudit {},
     Routes {},
     RulePreview { rule: RuleDraft },
@@ -308,17 +309,17 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
             CtlRequest::RouteExplain { target }
         }
         Request::UnifiedRouteStatus {} => CtlRequest::UnifiedRoutesStatus,
-        Request::UnifiedRoutePreview { plan } => {
-            if plan.is_empty() || plan.len() > 128 * 1024 {
-                return Err(Error::new("invalid_input", "统一分流计划须在 128 KiB 以内"));
+        Request::UnifiedRoutePreview { plan } =>
+            return unified_route_preview(ctl, &plan).await.map(|(_, _, _, value)| value),
+        Request::UnifiedRouteApply { plan, preview, confirmed } => {
+            if !confirmed {
+                return Err(Error::new("invalid_input", "请确认计划会改变流量走向且可能中断受影响连接"));
             }
-            let input: nexus_net_core::import::UnifiedClashInput = serde_json::from_str(&plan)
-                .map_err(|_| Error::new("invalid_input", "需要 Nexus 统一分流 JSON；不要粘贴原始订阅或凭据"))?;
-            let compiled = input.compile().map_err(|error| {
-                Error::new("invalid_input", error.rule.map_or_else(|| error.reason.to_string(),
-                    |index| format!("第 {index} 条规则：{}", error.reason)))
-            })?;
-            return Ok(json!({ "dry_run": true, "rule_count": compiled.rules.len(), "outlet_count": input.fixed_socks5.len() }));
+            let (input, epoch, revision, seen) = unified_route_preview(ctl, &plan).await?;
+            if seen["preview"] != preview {
+                return Err(Error::new("preview_stale", "计划或本机策略发生变化，请重新预检"));
+            }
+            CtlRequest::UnifiedRoutesSetIfCurrent { epoch, revision, input }
         }
         Request::RouteAudit {} => CtlRequest::RouteAudit,
         Request::Routes {} => return list_routes_with_hits(ctl).await,
@@ -1209,6 +1210,32 @@ fn optional_text(value: Option<String>, max_len: usize, msg: &'static str) -> Re
         Some(v) if !v.trim().is_empty() => Ok(Some(validated_text(v, max_len, msg)?)),
         _ => Ok(None),
     }
+}
+
+async fn unified_route_preview<C: Ctl>(ctl: &C, plan: &str)
+    -> Result<(nexus_net_core::import::UnifiedClashInput, [u8; 16], u64, Value), Error>
+{
+    use sha2::{Digest, Sha256};
+    if plan.is_empty() || plan.len() > 128 * 1024 {
+        return Err(Error::new("invalid_input", "统一分流计划须在 128 KiB 以内"));
+    }
+    let input: nexus_net_core::import::UnifiedClashInput = serde_json::from_str(plan)
+        .map_err(|_| Error::new("invalid_input", "需要 Nexus 统一分流 JSON；不要粘贴原始订阅或凭据"))?;
+    let compiled = input.compile().map_err(|error| {
+        Error::new("invalid_input", error.rule.map_or_else(|| error.reason.to_string(),
+            |index| format!("第 {index} 条规则：{}", error.reason)))
+    })?;
+    let CtlResponse::UnifiedRouteRevision { epoch, revision } = call_local(ctl, CtlRequest::UnifiedRouteRevision).await? else {
+        return Err(Error::new("invalid_state", "无法确认运行中的策略版本，请更新本机核心"));
+    };
+    let mut digest = Sha256::new();
+    digest.update(b"nexus-unified-route-confirmation-v1");
+    digest.update(epoch);
+    digest.update(revision.to_be_bytes());
+    digest.update(plan.as_bytes());
+    let value = json!({ "dry_run": true, "rule_count": compiled.rules.len(),
+        "outlet_count": input.fixed_socks5.len(), "preview": format!("{:x}", digest.finalize()) });
+    Ok((input, epoch, revision, value))
 }
 
 pub fn identifier(value: String) -> Result<String, Error> {

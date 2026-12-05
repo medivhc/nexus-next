@@ -3061,6 +3061,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 out
             }
         }
+        CtlResponse::UnifiedRouteRevision { .. } => String::new(),
         CtlResponse::UnifiedRoutes { active, rules } => {
             if json {
                 doc(json!({ "schema": JSON_SCHEMA, "active": active, "rules": rules, "outbound_verified": false }))

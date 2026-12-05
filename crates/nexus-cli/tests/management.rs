@@ -285,10 +285,24 @@ scenario! {
         let case = json!({"rules":["DOMAIN,example.test,JP","MATCH,REJECT"],
             "fixed_socks5":[{"group":"JP","address":"127.0.0.1:18081"}]});
         let result = query(&ctl, preview(case.clone())).await.unwrap();
-        assert_eq!(result, json!({"dry_run":true,"rule_count":1,"outlet_count":1}));
-        let mut bad = case;
+        assert_eq!(result["dry_run"], true);
+        assert_eq!(result["rule_count"], 1);
+        assert_eq!(result["outlet_count"], 1);
+        let apply = |plan: serde_json::Value, token: &str, confirmed| request(json!({
+            "operation":"unified_route_apply","plan":plan.to_string(),"preview":token,"confirmed":confirmed}));
+        let token = result["preview"].as_str().unwrap();
+        assert!(query(&ctl, apply(case.clone(), token, false)).await.is_err());
+        let mut changed = case.clone();
+        changed["rules"][0] = json!("DOMAIN,different.test,JP");
+        assert_eq!(query(&ctl, apply(changed, token, true)).await.unwrap_err().code, "preview_stale");
+        w.cli_ok("laptop", &["route", "disable-unified"]).await;
+        assert_eq!(query(&ctl, apply(case.clone(), token, true)).await.unwrap_err().code, "preview_stale");
+        let fresh = query(&ctl, preview(case.clone())).await.unwrap();
+        let mut bad = case.clone();
         bad["fixed_socks5"][0]["address"] = json!("0.0.0.0:1080");
         assert!(query(&ctl, preview(bad)).await.is_err());
         assert_eq!(query(&ctl, status()).await.unwrap()["active"], false);
+        query(&ctl, apply(case, fresh["preview"].as_str().unwrap(), true)).await.unwrap();
+        assert_eq!(query(&ctl, status()).await.unwrap()["active"], true);
     },
 }

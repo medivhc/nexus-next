@@ -710,6 +710,7 @@ pub struct Node<T, S: System> {
     flows: RefCell<FlowRing>,
     flow_observations: RefCell<FlowObservations>,
     policy_revision: Cell<u64>,
+    policy_epoch: [u8; 16],
     management_access: RefCell<node_management::ManagementAccess>,
     management_publications: RefCell<management_publications::ManagementPublications>,
     managed_observations: managed_observations::ManagedObservations,
@@ -799,6 +800,8 @@ impl<T: Transport, S: System> Node<T, S> {
         let management_publications = RefCell::new(management_publications::ManagementPublications::load(&system)?);
         let mut flow_salt = [0; 32];
         system.random(&mut flow_salt);
+        let mut policy_epoch = [0; 16];
+        system.random(&mut policy_epoch);
         Ok(Self {
             approvals,
             exit_policy,
@@ -821,6 +824,7 @@ impl<T: Transport, S: System> Node<T, S> {
             managed_observations,
             managed_platform: RefCell::new(None),
             policy_revision: Cell::new(policy_revision),
+            policy_epoch,
             managed_policy: RefCell::new(managed_policy),
             managed_policy_flows: RefCell::default(),
             exit_enabled: Cell::new(exit_enabled),
@@ -1824,6 +1828,15 @@ impl<T: Transport, S: System> Node<T, S> {
             }
             CtlRequest::UnifiedRoutesSet { input } => self.set_unified_routes(input),
             CtlRequest::UnifiedRoutesStatus => Ok(self.unified_routes_status()),
+            CtlRequest::UnifiedRouteRevision =>
+                Ok(CtlResponse::UnifiedRouteRevision { epoch: self.policy_epoch, revision: self.policy_revision.get() }),
+            CtlRequest::UnifiedRoutesSetIfCurrent { epoch, revision, input } => {
+                if epoch != self.policy_epoch || revision != self.policy_revision.get() {
+                    Err(err(ErrorCode::InvalidState, "统一分流预览之后策略已变化，请重新预检"))
+                } else {
+                    self.set_unified_routes(Some(input))
+                }
+            }
             CtlRequest::RouteDefaultShow => Ok(CtlResponse::DefaultOutbound(self.default_outbound.borrow().clone())),
             CtlRequest::RouteDefaultSet { outbound } => self.route_default_set(outbound).map(CtlResponse::DefaultOutbound),
             CtlRequest::RecoveryStatus => self.recovery_status().map(CtlResponse::RecoveryReadiness),
@@ -1887,6 +1900,8 @@ impl<T: Transport, S: System> Node<T, S> {
                 | CtlRequest::RouteDefaultSet { .. }
                 | CtlRequest::UnifiedRoutesSet { .. }
                 | CtlRequest::UnifiedRoutesStatus
+                | CtlRequest::UnifiedRouteRevision
+                | CtlRequest::UnifiedRoutesSetIfCurrent { .. }
                 | CtlRequest::HostGroupSet { .. }
                 | CtlRequest::ExitSet { .. }
                 | CtlRequest::ExitTag { .. }
