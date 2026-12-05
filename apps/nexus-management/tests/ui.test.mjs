@@ -78,6 +78,7 @@ test("browses a device, reads only its observed flow, and probes on explicit req
     };
     await page.addInitScript((data) => {
       window.testRequests = [];
+      window.flowFixture = data.flows;
       window.addEventListener("DOMContentLoaded", () => {
         const channel = new MessageChannel();
         channel.port1.onmessage = ({ data: raw }) => {
@@ -139,6 +140,20 @@ test("browses a device, reads only its observed flow, and probes on explicit req
     assert.match(await page.locator("main").innerText(), /命中规则\s+4/);
     assert.match(await page.locator("main").innerText(), /授权出口\s+jp/);
     assert.match(await page.locator("main").innerText(), /实际路径\s+中继 · via-anchor/);
+    const flowPanel = page.getByRole("region", { name: "实时连接归因" });
+    await page.getByRole("button", { name: /host~123:443/ }).click();
+    await page.evaluate(() => {
+      const original = window.flowFixture.flows[0];
+      window.flowFixture.flows.unshift({ ...original, flow_id: 18, target: "host~456:443" });
+    });
+    await page.getByRole("button", { name: /host~456:443/ }).waitFor();
+    assert.equal(await page.getByRole("heading", { name: "连接 #17" }).count(), 1);
+    await page.getByRole("button", { name: "暂停自动刷新" }).click();
+    await flowPanel.getByText(/自动刷新已暂停/).waitFor();
+    await page.evaluate(() => { window.flowFixture.flows.pop(); });
+    await page.getByRole("button", { name: "刷新连接" }).click();
+    await flowPanel.getByText("所选连接不在当前列表；请选择另一条连接。", { exact: true }).waitFor();
+    assert.equal(await page.getByRole("heading", { name: "连接 #18" }).count(), 0);
     await page.getByRole("textbox", { name: "按目标、应用或协议筛选" }).fill("udp");
     await page.getByText("没有匹配的连接。", { exact: true }).waitFor();
     await page.getByRole("button", { name: "规则诊断" }).click();
@@ -204,7 +219,11 @@ test("manages enrollment invite, request, five-state queue, approve/reject/revok
     });
     const page = await browser.newPage({ viewport: { width: 1024, height: 900 } });
     const fixture = {
-      devices: { readAt: 1733000000000, devices: [] },
+      devices: { readAt: 1733000000000, devices: [
+                { id: "a".repeat(64), name: "signer-fixture", role: "admin", online: true, isSelf: true },
+        { id: "member-id", name: "member-fixture", role: "member", online: true, isSelf: false },
+      ] },
+      enrollment_grants: { grants: [] },
       enrollment_list: {
         discovery_url: "http://127.0.0.1:8080",
         sync_error: null,
@@ -295,7 +314,31 @@ test("manages enrollment invite, request, five-state queue, approve/reject/revok
           const { request, id } = envelope;
           window.testRequests.push(envelope);
           const reply = { id, ok: true, data: null };
-          if (request.operation === "enrollment_invite") {
+          if (request.operation === "devices") {
+            reply.data = window.testSignerKnown !== false ? data.devices :
+              { ...data.devices, devices: data.devices.devices.filter((device) => device.role !== "admin") };
+          } else if (request.operation === "enrollment_grant_set") {
+            if (!request.confirmed || request.device_id !== "member-id") throw new Error("unexpected grant");
+            data.enrollment_grants.grants = request.days == null ? [] : [
+              { device_id: "member-id", device: "member-fixture", expires_at: Date.now() + request.days * 86400000 }
+            ];
+            reply.data = data.enrollment_grants;
+          } else if (request.operation === "android_enrollment_notice_status" || request.operation === "android_enrollment_notice_disable") {
+            reply.data = { enabled: false };
+          } else if (request.operation === "android_enrollment_notice_enable") {
+            if (request.signer !== "node:" + "a".repeat(64)) throw new Error("notice must pin the selected public key");
+            reply.data = { enabled: true };
+          } else if (request.operation === "enrollment_approver_inbox") {
+            if (request.signer !== "node:" + "a".repeat(64)) throw new Error("inbox must use the selected public key");
+            reply.data = { grant_expires_at: Date.now() + 3600_000, pending: [{
+              request_id: "55555555555555555555555555555555",
+              device: "delegated-fixture", platform: "linux", fingerprint: "fingerprint-only",
+              expires_at: Date.now() + 1800_000,
+            }] };
+          } else if (request.operation === "enrollment_approver_submit") {
+            if (request.signer !== "node:" + "a".repeat(64)) throw new Error("decision must use the selected public key");
+            reply.data = { request_id: request.request_id, approved: request.approve, delivered: false };
+          } else if (request.operation === "enrollment_invite") {
             reply.data = {
               invite: "nxi1-mockinvitecode",
               network_id: "net-root-01",
@@ -409,12 +452,53 @@ test("manages enrollment invite, request, five-state queue, approve/reject/revok
       });
     }, fixture);
 
-    await page.goto(`http://127.0.0.1:${server.address().port}`);
-    await page.getByRole("button", { name: "设备与服务" }).click();
-    await page.getByRole("button", { name: "入网审批" }).click();
-
-    // Queue shows device name, platform, fingerprint, provider, SAS
+    await page.route("https://appassets.androidplatform.net/**", async (route) => {
+      const url = new URL(route.request().url());
+      const response = await route.fetch({ url: `http://127.0.0.1:${server.address().port}${url.pathname}` });
+      await route.fulfill({ response });
+    });
+    await page.goto("https://appassets.androidplatform.net/index.html#enrollment");
     const queue = page.getByRole("region", { name: "入网审批队列" });
+    const grants = page.getByRole("region", { name: "管理入网审批员" });
+    await grants.getByLabel("授权设备").selectOption({ label: "member-fixture" });
+    await grants.getByLabel("授权期限").selectOption("1");
+    await grants.getByRole("button", { name: "准备授权" }).click();
+    await grants.getByText(/member-fixture 普通成员入网审批权，有效 1 天/).waitFor();
+    assert.equal(await page.evaluate(() => window.testRequests.some((entry) => entry.request?.operation === "enrollment_grant_set")), false);
+    await grants.getByRole("button", { name: "确认授予审批权" }).click();
+    await grants.getByText("已授予普通成员入网审批权。").waitFor();
+    await grants.getByRole("button", { name: "撤销审批权", exact: true }).click();
+    await grants.getByRole("button", { name: "确认撤销审批权" }).click();
+    await grants.getByText("已撤销入网审批权。").waitFor();
+    const delegated = page.getByRole("region", { name: "受委托审批普通设备" });
+    await page.evaluate(() => { window.testSignerKnown = false; });
+    await delegated.getByRole("button", { name: "刷新签发设备" }).click();
+    await delegated.getByText("当前名册未报告管理员设备。", { exact: true }).waitFor();
+    await page.evaluate(() => { window.testSignerKnown = true; });
+    await delegated.getByRole("button", { name: "刷新签发设备" }).click();
+    const signers = delegated.getByRole("group", { name: "选择签发设备" });
+    const signer = signers.getByRole("button", { name: "选择签发设备 signer-fixture" });
+    await signer.waitFor();
+    assert.equal(await signers.getByRole("button").count(), 1);
+    await signer.click();
+    assert.equal(await signer.getAttribute("aria-pressed"), "true");
+    assert.equal(await page.evaluate(() => window.testRequests.filter((entry) => entry.request?.operation === "enrollment_approver_inbox").length), 0);
+    await delegated.getByRole("button", { name: "查看委托收件箱" }).click();
+    await delegated.getByText("delegated-fixture", { exact: true }).waitFor();
+    await delegated.getByRole("button", { name: "开启本次连接的入网提醒" }).click();
+    await delegated.getByRole("status").filter({ hasText: "已开启本次 VPN 连接的入网提醒。" }).waitFor();
+    assert.equal(await page.evaluate(() => window.testRequests.filter((entry) => entry.request?.operation === "enrollment_approver_submit").length), 0);
+    await delegated.getByRole("button", { name: "关闭入网提醒" }).click();
+    await delegated.getByRole("status").filter({ hasText: "已关闭入网提醒。" }).waitFor();
+    await delegated.getByRole("button", { name: "核对并批准" }).click();
+    const code = delegated.getByLabel("完整校验串（来自申请设备）");
+    await code.fill("1234");
+    await delegated.getByRole("button", { name: "确认批准普通设备" }).click();
+    assert.equal(await page.evaluate(() => window.testRequests.filter((entry) => entry.request?.operation === "enrollment_approver_submit").length), 0);
+    await code.fill("ABCD-EFGH");
+    await delegated.getByRole("button", { name: "确认批准普通设备" }).click();
+    await delegated.getByText("签发设备已裁决，结果待送达。尚未确认申请设备入网。", { exact: true }).waitFor();
+    assert.doesNotMatch(await delegated.innerText(), /ABCD-EFGH/);
     await queue.getByText("AA:BB:CC:DD:11:22:33:44", { exact: true }).waitFor();
     assert.match(await queue.innerText(), /SAS 校验串\s+7KQ4-9XZ2/);
     assert.match(await queue.innerText(), /平台\s+android/);

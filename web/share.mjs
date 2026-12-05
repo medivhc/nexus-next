@@ -56,15 +56,15 @@ export function parseShareTarget(target) {
 }
 
 export function formatRemainingUses(remaining) {
-  if (remaining === null || remaining === undefined) return "不限次数";
-  const count = Number(remaining);
-  if (!Number.isFinite(count) || count <= 0) return "剩余 0 次（本次为最后一次）";
-  return `剩余 ${count} 次`;
+  if (remaining === null) return "不限次数";
+  if (!Number.isSafeInteger(remaining) || remaining < 0) return "未知";
+  if (remaining === 0) return "剩余 0 次（本次为最后一次）";
+  return `剩余 ${remaining} 次`;
 }
 
 export function formatExpiry(expiresAtMs, nowMs = Date.now()) {
-  const ts = Number(expiresAtMs);
-  if (!Number.isFinite(ts) || ts <= 0) return { text: "未知", expired: false };
+  const ts = expiresAtMs;
+  if (!Number.isSafeInteger(ts) || ts <= 0 || !Number.isFinite(new Date(ts).getTime())) return { text: "未知", expired: false };
   const dateText = new Date(ts).toLocaleString();
   const diff = ts - nowMs;
   if (diff <= 0) return { text: `${dateText}（已过期）`, expired: true };
@@ -140,12 +140,15 @@ export function renderStateBox(container, { kind, title, detail = "" }, doc = do
   return box;
 }
 
-export function renderShareMeta(metaEl, info, nowMs = Date.now(), doc = document) {
+export function renderShareMeta(metaEl, info, nowMs = Date.now(), doc = document, transportVerified = false) {
   const meta = formatShareMeta(info, nowMs);
   metaEl.innerHTML = "";
   const wrap = doc.createElement("div");
   wrap.className = "share-meta-list";
-  for (const item of meta.items) {
+  const items = transportVerified
+    ? [...meta.items, { label: "传输保护", value: "浏览器至分享设备端到端加密" }]
+    : meta.items;
+  for (const item of items) {
     const pill = doc.createElement("span");
     pill.className = "share-pill";
     const k = doc.createElement("span");
@@ -161,8 +164,8 @@ export function renderShareMeta(metaEl, info, nowMs = Date.now(), doc = document
   return meta;
 }
 
-export async function mountShareView({ guest, info, titleEl, metaEl, bodyEl, helpers, doc = document }) {
-  const meta = renderShareMeta(metaEl, info, Date.now(), doc);
+export async function mountShareView({ guest, info, titleEl, metaEl, bodyEl, helpers, doc = document, transportVerified = false }) {
+  const meta = renderShareMeta(metaEl, info, Date.now(), doc, transportVerified);
   titleEl.textContent = meta.title;
   if (meta.target.kind === "drive") {
     return mountDriveShare({ guest, target: meta.target, bodyEl, helpers, doc });

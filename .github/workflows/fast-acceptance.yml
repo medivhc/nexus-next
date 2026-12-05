@@ -1,0 +1,140 @@
+name: Fast feature acceptance
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/fast-acceptance.yml'
+      - 'tools/fast_android_ci.sh'
+      - 'apps/nexus-management/**'
+      - 'android/**'
+      - 'crates/nexus-android/**'
+      - 'crates/nexus-cli/src/management.rs'
+      - 'crates/nexus-cli/tests/management.rs'
+      - 'tools/android_*e2e.py'
+  workflow_dispatch:
+    inputs:
+      suite:
+        type: choice
+        required: true
+        description: Targeted suite only (does not replace the required CI gate)
+        options:
+          - browser
+          - owner-control
+          - android-apk
+          - android-profiles
+          - android-approval
+          - android-notice
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fast-acceptance-${{ github.event.pull_request.number || github.ref }}-${{ inputs.suite || 'auto' }}
+  cancel-in-progress: true
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      browser: ${{ steps.pick.outputs.browser }}
+      owner: ${{ steps.pick.outputs.owner }}
+      android: ${{ steps.pick.outputs.android }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: pick
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          SUITE: ${{ inputs.suite }}
+        run: |
+          browser=false owner=false android=none
+          if [[ "$EVENT" == workflow_dispatch ]]; then
+            case "$SUITE" in
+              browser) browser=true ;;
+              owner-control) owner=true ;;
+              android-apk) android=apk ;;
+              android-profiles) android=profiles ;;
+              android-approval) android=approval ;;
+              android-notice) android=notice ;;
+              *) exit 2 ;;
+            esac
+          else
+            changed=$(git diff --name-only "$BASE...$HEAD")
+            if grep -Eq '^apps/nexus-management/|^\.github/workflows/fast-acceptance\.yml$' <<< "$changed"; then
+              browser=true
+            fi
+            if grep -Eq '^crates/nexus-cli/(src|tests)/management\.rs$|^\.github/workflows/fast-acceptance\.yml$' <<< "$changed"; then
+              owner=true
+            fi
+            if grep -Eq '^android/|^crates/nexus-android/|^tools/(android_.*e2e\.py|fast_android_ci\.sh)$|^\.github/workflows/fast-acceptance\.yml$' <<< "$changed"; then
+              android=apk
+              if test -f tools/android_enrollment_e2e.py; then
+                if grep -Fq -- --profile-enrollment tools/android_enrollment_e2e.py &&
+                    grep -Fq -- --delegated-approval tools/android_enrollment_e2e.py; then android=both
+                elif grep -Fq -- --profile-enrollment tools/android_enrollment_e2e.py; then android=profiles
+                elif grep -Fq -- --delegated-approval tools/android_enrollment_e2e.py; then android=approval
+                fi
+              fi
+            fi
+          fi
+          printf 'browser=%s\nowner=%s\nandroid=%s\n' "$browser" "$owner" "$android" >> "$GITHUB_OUTPUT"
+
+  browser:
+    name: Management Chromium only
+    needs: plan
+    if: needs.plan.outputs.browser == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: apps/nexus-management/package-lock.json
+      - run: npm --prefix apps/nexus-management ci
+      - run: npm --prefix apps/nexus-management test
+
+  owner:
+    name: Native management IPC only
+    needs: plan
+    if: needs.plan.outputs.owner == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: fast-management-ipc
+      - run: cargo test --locked -p nexus-cli --test management
+
+  android:
+    name: Android APK and selected scenarios
+    needs: plan
+    if: needs.plan.outputs.android != 'none'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: fast-android-acceptance
+      - name: Build APK and verify selected scenarios
+        env:
+          MODE: ${{ needs.plan.outputs.android }}
+        run: bash tools/fast_android_ci.sh "$MODE"
+      - name: Save Android evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fast-android-evidence
+          path: |
+            target/fast-android-*.log
+            target/android/nexus.apk
+          if-no-files-found: ignore

@@ -843,6 +843,8 @@ async function openShare(link) {
       info,
       titleEl: $("share-title"),
       metaEl: $("share-meta"),
+      // open_share returned an Iroh session authenticated to the sharing device in the link.
+      transportVerified: true,
       bodyEl: $("share-body"),
       helpers: {
         setStatus: status,

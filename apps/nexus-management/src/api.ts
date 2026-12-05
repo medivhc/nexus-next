@@ -398,6 +398,9 @@ export interface ReachabilityView {
 }
 
 type Commands = {
+  unified_route_status: { args: {}; result: { active: boolean; rule_count: number } };
+  unified_route_preview: { args: { plan: string }; result: { dry_run: true; rule_count: number; outlet_count: number; preview?: string } };
+  unified_route_apply: { args: { plan: string; preview: string; confirmed: true }; result: { active: boolean; rule_count: number } };
   local_recovery_readiness: { args: {}; result: { readiness: {
     state: "unknown" | "unconfirmed" | "skipped" | "confirmed";
     generated_at: number | null;
@@ -458,6 +461,25 @@ type Commands = {
     result: EnrollmentRequestResult;
   };
   enrollment_status: { args: { request_id?: string | null }; result: EnrollmentRequestResult };
+  enrollment_grants: {
+    args: {};
+    result: { grants: { device_id: string; device: string; expires_at: number }[] };
+  };
+  enrollment_grant_set: {
+    args: { device_id: string; days: number | null; confirmed: boolean };
+    result: { grants: { device_id: string; device: string; expires_at: number }[] };
+  };
+  android_enrollment_notice_enable: { args: { signer: string }; result: { enabled: boolean } };
+  android_enrollment_notice_disable: { args: {}; result: { enabled: boolean } };
+  android_enrollment_notice_status: { args: {}; result: { enabled: boolean } };
+  enrollment_approver_inbox: {
+    args: { signer: string };
+    result: { grant_expires_at: number; pending: { request_id: string; device: string; platform: string; fingerprint: string; expires_at: number }[] };
+  };
+  enrollment_approver_submit: {
+    args: { signer: string; request_id: string; approve: boolean; sas: string | null };
+    result: { request_id: string; approved: boolean; delivered: boolean };
+  };
   enrollment_list: { args: {}; result: EnrollmentListResult };
   enrollment_approve: { args: { request_id: string; name?: string | null }; result: EnrollmentDecisionResult };
   enrollment_reject: { args: { request_id: string; reason?: string | null }; result: EnrollmentDecisionResult };

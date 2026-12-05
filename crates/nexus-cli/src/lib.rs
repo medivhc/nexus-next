@@ -1119,6 +1119,29 @@ pub enum RouteCmd {
         #[command(subcommand)]
         cmd: RouteAppCmd,
     },
+    /// 预览 Nexus 统一分流；只读本地 JSON，不修改已启用规则，也不拨号
+    PreviewUnified {
+        /// 含 rules 字符串列表和 fixed_socks5 绑定列表的 JSON 文件
+        file: std::path::PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 显式启用本机统一分流，替换未命中显式规则时的公网出站。
+    EnableUnified {
+        file: std::path::PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 恢复本机原有的公网默认出站。不会删除普通规则。
+    DisableUnified {
+        #[arg(long)]
+        json: bool,
+    },
+    /// 查看统一分流是否启用，不对代理监听做健康检查。
+    UnifiedStatus {
+        #[arg(long)]
+        json: bool,
+    },
     /// 从 Clash / Mihomo YAML 规则子集导入并输出审计报告（N1）
     Import {
         /// 规则文件路径
@@ -1877,6 +1900,37 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         }
         Cmd::Route { cmd: RouteCmd::App { cmd: RouteAppCmd::Ls { json } } } => (CtlRequest::RouteAppList, *json),
         Cmd::Route { cmd: RouteCmd::App { cmd: RouteAppCmd::Rm { index, json } } } => (CtlRequest::RouteAppRm { index: *index }, *json),
+        Cmd::Route { cmd: RouteCmd::EnableUnified { file, json } } => {
+            let input = match read_unified_input(file) {
+                Ok(input) => input,
+                Err(reason) => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &reason),
+            };
+            (CtlRequest::UnifiedRoutesSet { input: Some(input) }, *json)
+        }
+        Cmd::Route { cmd: RouteCmd::DisableUnified { json } } => (CtlRequest::UnifiedRoutesSet { input: None }, *json),
+        Cmd::Route { cmd: RouteCmd::UnifiedStatus { json } } => (CtlRequest::UnifiedRoutesStatus, *json),
+        Cmd::Route { cmd: RouteCmd::PreviewUnified { file, json } } => {
+            let plan = match preview_unified_route(file) {
+                Ok(plan) => plan,
+                Err(reason) => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &reason),
+            };
+            if *json {
+                sink.out(doc(json!({
+                    "schema": JSON_SCHEMA,
+                    "dry_run": true,
+                    "active": false,
+                    "outbound_verified": false,
+                    "rules": plan.rules,
+                    "default": plan.default,
+                })).as_bytes());
+            } else {
+                sink.out(format!(
+                    "预览：接受 {} 条规则；默认出站 {:?}。未启用，未验证代理监听。\n",
+                    plan.rules.len(), plan.default,
+                ).as_bytes());
+            }
+            return 0;
+        }
         Cmd::Route { cmd: RouteCmd::Import { file, via, socks5, replace, dry_run, json } } => {
             let text = match std::fs::read_to_string(file) {
                 Ok(t) => t,
@@ -2162,6 +2216,38 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         Cmd::Session { cmd: SessionCmd::Kill { node, session, json } } => {
             (CtlRequest::SessionKill { node: node.clone(), session: session.clone() }, *json)
         }
+        Cmd::Enroll { cmd: enrollment::EnrollCmd::Approver { cmd: enrollment::EnrollApproverCmd::Inbox { signer, json } } } => (
+            CtlRequest::EnrollmentApproverReadInbox { signer: signer.clone() }, *json,
+        ),
+        Cmd::Enroll { cmd: enrollment::EnrollCmd::Approver { cmd: enrollment::EnrollApproverCmd::Approve { signer, request_id, json } } } => {
+            let mut bytes = Vec::new();
+            let mut line = tokio::io::BufReader::new((&mut *stdin).take(16));
+            let read = tokio::io::AsyncBufReadExt::read_until(&mut line, b'\n', &mut bytes).await;
+            let sas = match (read, String::from_utf8(bytes)) {
+                (Ok(n), Ok(code)) if (9..16).contains(&n) => nexus_wire::EnrollmentSas(code),
+                _ => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", "从标准输入读取一个完整的 XXXX-XXXX 核对码"),
+            };
+            (CtlRequest::EnrollmentApproverSubmit {
+                signer: signer.clone(), request_id: request_id.clone(),
+                decision: nexus_wire::EnrollmentApproverInput::Approve(sas),
+            }, *json)
+        }
+        Cmd::Enroll { cmd: enrollment::EnrollCmd::Approver { cmd: enrollment::EnrollApproverCmd::Deny { signer, request_id, json } } } => (
+            CtlRequest::EnrollmentApproverSubmit {
+                signer: signer.clone(), request_id: request_id.clone(), decision: nexus_wire::EnrollmentApproverInput::Reject,
+            }, *json,
+        ),
+        Cmd::Enroll { cmd: enrollment::EnrollCmd::Approver { cmd } } => {
+            use enrollment::EnrollApproverCmd as E;
+            use nexus_wire::EnrollmentApproverCommand as W;
+            let (command, json) = match cmd {
+                E::Grant { device, ttl_secs, json } => (W::Grant { device: device.clone(), ttl_secs: *ttl_secs }, *json),
+                E::Revoke { device, json } => (W::Revoke { device: device.clone() }, *json),
+                E::List { json } => (W::List, *json),
+                E::Inbox { .. } | E::Approve { .. } | E::Deny { .. } => unreachable!("device operations are routed above"),
+            };
+            (CtlRequest::EnrollmentApproverManage(command), json)
+        }
         Cmd::Enroll { cmd: enrollment::EnrollCmd::Invite { ttl, discovery, json } } => (
             CtlRequest::EnrollmentInvite {
                 ttl_secs: *ttl,
@@ -2247,6 +2333,47 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         CtlResponse::EnrollmentInvite(r) => enrollment::invite_output(&r, json),
         CtlResponse::EnrollmentRequest(r) => enrollment::request_output(&r, json),
         CtlResponse::EnrollmentList(r) => enrollment::list_output(&r, json),
+        CtlResponse::EnrollmentApproverInbox(inbox) => {
+            if json {
+                let pending: Vec<_> = inbox.pending.iter().map(|r| serde_json::json!({
+                    "request_id": r.request_id.to_hex(), "applicant": r.applicant.to_string(),
+                    "device": r.device, "platform": r.platform, "fingerprint": r.fingerprint,
+                    "expires_at": r.expires_at.0,
+                })).collect();
+                serde_json::json!({ "schema": JSON_SCHEMA, "inbox": {
+                    "grant_id": inbox.grant_id.to_hex(), "grant_expires_at": inbox.grant_expires_at.0,
+                    "pending": pending,
+                }}).to_string() + "\n"
+            } else if inbox.pending.is_empty() {
+                "没有待审批的普通设备入网请求。\n".into()
+            } else {
+                inbox.pending.into_iter().map(|r| format!("{}\t{}\t{}\n", r.request_id, r.device, r.fingerprint))
+                    .collect::<Vec<_>>().concat()
+            }
+        }
+        CtlResponse::EnrollmentApproverDecision(result) => {
+            if json {
+                serde_json::json!({ "schema": JSON_SCHEMA, "decision": {
+                    "request_id": result.request_id.to_hex(), "roster_version": result.roster_version,
+                    "delivered": result.delivered,
+                }}).to_string() + "\n"
+            } else if result.delivered {
+                format!("签发设备已{}，已送交发现服务；申请设备仍需自行确认。\n",
+                    if result.roster_version.is_some() { "批准" } else { "拒绝" })
+            } else {
+                "签发设备已裁决，但结果仍待送达；尚未确认申请设备入网。\n".into()
+            }
+        }
+        CtlResponse::EnrollmentApprovers(grants) => {
+            if json {
+                serde_json::json!({ "schema": JSON_SCHEMA, "approvers": grants }).to_string() + "\n"
+            } else if grants.is_empty() {
+                "没有有效的普通设备入网审批员。\n".into()
+            } else {
+                grants.into_iter().map(|g| format!("{}\t{}\n", g.device, local_time(g.expires_at.0)))
+                    .collect::<Vec<_>>().concat()
+            }
+        }
         CtlResponse::EnrollmentDecision(r) => enrollment::decision_output(&r, json),
         CtlResponse::DiscoveryConfig(r) if r.publish_error.is_some() => {
             sink.out(enrollment::discovery_output(&r, json).as_bytes());
@@ -3007,6 +3134,16 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 out
             }
         }
+        CtlResponse::UnifiedRouteRevision { .. } => String::new(),
+        CtlResponse::UnifiedRoutes { active, rules } => {
+            if json {
+                doc(json!({ "schema": JSON_SCHEMA, "active": active, "rules": rules, "outbound_verified": false }))
+            } else if active {
+                format!("统一分流已启用：{rules} 条显式规则和终止 MATCH。未验证代理监听。\n")
+            } else {
+                "统一分流未启用。仍使用原有规则与默认出站。\n".into()
+            }
+        }
         CtlResponse::Explained(e) => {
             let (target, app) = match cmd {
                 Cmd::Route { cmd: RouteCmd::Explain { target, app, .. } } => (target.as_str(), app.as_deref()),
@@ -3023,6 +3160,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                         outbound_json(&rule.outbound, json!({ "rule": index, "match": rule.matcher.to_string() }))
                     }
                     RouteExplanation::Default { outbound } => outbound_json(outbound, json!({ "rule": null })),
+                    RouteExplanation::Unified { index, outbound } => outbound_json(outbound, json!({ "rule": null, "unified_rule": index, "unified": true })),
                     RouteExplanation::AppDomain { index, rule, captured, .. } => outbound_json(
                         &rule.outbound,
                         json!({ "rule": null, "app_rule": index, "match": rule.matcher.to_string(), "captured": captured }),
@@ -3049,6 +3187,10 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                         format!("{target} → {}（全局第 {index} 条规则：{}）", rule.outbound, rule.matcher)
                     }
                     RouteExplanation::Default { outbound } => format!("{target} → {outbound}（没有规则匹配，默认出站）"),
+                    RouteExplanation::Unified { index, outbound } => match index {
+                        Some(i) => format!("{target} → {outbound}（统一分流第 {i} 条）"),
+                        None => format!("{target} → {outbound}（统一分流终止 MATCH）"),
+                    },
                     RouteExplanation::AppDomain { app, index, rule, .. } => {
                         format!("{target} → {}（{app} 的应用规则第 {index} 条：{}）", rule.outbound, rule.matcher)
                     }
@@ -5397,6 +5539,32 @@ pub async fn run_proxy_engine(
             }
         }
     }
+}
+
+/// Keep the preview offline and separate from legacy partially applying YAML import.
+fn preview_unified_route(
+    file: &std::path::Path,
+) -> Result<nexus_net_core::import::UnifiedClashPlan, String> {
+    read_unified_input(file)?.compile().map_err(|e| match e.rule {
+        Some(i) => format!("第 {i} 条规则：{}", e.reason),
+        None => e.reason.to_string(),
+    })
+}
+
+fn read_unified_input(file: &std::path::Path) -> Result<nexus_net_core::import::UnifiedClashInput, String> {
+    use std::io::Read as _;
+
+    const MAX: u64 = 4 * 1024 * 1024;
+    let file = std::fs::File::open(file).map_err(|e| format!("无法打开预览文件：{e}"))?;
+    let mut bytes = Vec::new();
+    file.take(MAX + 1).read_to_end(&mut bytes)
+        .map_err(|e| format!("无法读取预览文件：{e}"))?;
+    if bytes.len() as u64 > MAX {
+        return Err("预览文件超过 4 MiB".into());
+    }
+    serde_json::from_slice(&bytes).map_err(|e| {
+        format!("无效的统一分流 JSON（第 {} 行，第 {} 列）", e.line(), e.column())
+    })
 }
 
 #[cfg(test)]

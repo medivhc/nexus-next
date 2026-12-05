@@ -444,8 +444,9 @@ new EventSource("/events").onmessage = () => { n += 1; document.getElementById("
     await drivePage.waitForSelector("#share-view:not([hidden])", { timeout: 20000 });
     await drivePage.waitForSelector("#share-body .share-file-list a:has-text('hello.txt')", { timeout: 20000 });
     const driveMeta = await drivePage.textContent("#share-meta");
-    if (!driveMeta.includes("剩余 1 次") || !driveMeta.includes("过期时间")) {
-      throw new Error(`分享元信息缺少剩余次数或过期时间：${driveMeta}`);
+    if (!driveMeta.includes("剩余 1 次") || !driveMeta.includes("过期时间") ||
+        !driveMeta.includes("浏览器至分享设备端到端加密")) {
+      throw new Error(`分享元信息缺少剩余次数、过期时间或传输保护范围：${driveMeta}`);
     }
     await drivePage.click("#share-body .share-file-list a:has-text('hello.txt')");
     await waitFor("分享文件预览", async () => (await drivePage.textContent("#share-body .share-preview-text")).includes("hello from the workspace"), 20000);
