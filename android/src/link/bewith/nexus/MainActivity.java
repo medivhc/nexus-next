@@ -461,13 +461,17 @@ public class MainActivity extends Activity {
         new AlertDialog.Builder(this).setTitle("放弃这台手机的入网申请？")
             .setMessage("删除这次申请在本机的临时身份，不影响已保存的网络。若申请已送达管理员，请对方拒绝；本操作不会撤销远端记录。")
             .setNegativeButton("取消", null)
-            .setPositiveButton("放弃申请", (dialog, which) -> {
+            .setPositiveButton("放弃申请", new DialogInterface.OnClickListener() {
+                @Override
+                public void onClick(DialogInterface dialog, int which) {
                 if (enrollingNetwork || !enrollmentAllowed()) {
                     showVpnNote("状态已改变，请断开后重试。");
                     return;
                 }
                 enrollingNetwork = true;
-                worker.execute(() -> {
+                worker.execute(new Runnable() {
+                    @Override
+                    public void run() {
                     String message;
                     try {
                         if (!NexusVpnService.canEnrollDisconnected(MainActivity.this, networkDataDir.getAbsolutePath())) {
@@ -480,11 +484,16 @@ public class MainActivity extends Activity {
                         message = "未放弃申请，状态已改变。请重新打开网络列表核对。";
                     }
                     final String result = message;
-                    main.post(() -> {
+                    main.post(new Runnable() {
+                        @Override
+                        public void run() {
                         enrollingNetwork = false;
                         if (!isFinishing() && !isDestroyed()) showVpnNote(result);
+                        }
                     });
+                    }
                 });
+                }
             }).show();
     }
 
@@ -730,7 +739,12 @@ public class MainActivity extends Activity {
             .setMessage("仅改变下次启动 VPN 时使用的网络。不删除设备身份，也不会自动连接。")
             .setNegativeButton("取消", null)
             .setNeutralButton(NetworkProfiles.LEGACY.equals(target.id) ? null : "忘记此网络",
-                NetworkProfiles.LEGACY.equals(target.id) ? null : (dialog, which) -> confirmForgetMemberProfile(expected, target))
+                NetworkProfiles.LEGACY.equals(target.id) ? null : new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        confirmForgetMemberProfile(expected, target);
+                    }
+                })
             .setPositiveButton("选择", new DialogInterface.OnClickListener() {
                 @Override
                 public void onClick(DialogInterface dialog, int which) {
@@ -771,13 +785,17 @@ public class MainActivity extends Activity {
         new AlertDialog.Builder(this).setTitle("忘记 " + target.networkName + "？")
             .setMessage("将删除这台手机在该网络的本地身份和设置。再次连接需重新加入；此操作不会撤销管理员端的成员记录。当前网络、原始网络和可能持有根密钥的网络不在这里删除。")
             .setNegativeButton("取消", null)
-            .setPositiveButton("确认忘记", (dialog, which) -> {
+            .setPositiveButton("确认忘记", new DialogInterface.OnClickListener() {
+                @Override
+                public void onClick(DialogInterface dialog, int which) {
                 if (enrollingNetwork || !enrollmentAllowed()) {
                     showVpnNote("状态已改变，未删除网络。");
                     return;
                 }
                 enrollingNetwork = true;
-                worker.execute(() -> {
+                worker.execute(new Runnable() {
+                    @Override
+                    public void run() {
                     String message;
                     try {
                         if (!NexusVpnService.canEnrollDisconnected(MainActivity.this, networkDataDir.getAbsolutePath())) {
@@ -790,11 +808,16 @@ public class MainActivity extends Activity {
                         message = "未忘记网络。请确认没有待处理申请，且该网络未持有根密钥。";
                     }
                     final String result = message;
-                    main.post(() -> {
+                    main.post(new Runnable() {
+                        @Override
+                        public void run() {
                         enrollingNetwork = false;
                         if (!isFinishing() && !isDestroyed()) showVpnNote(result);
+                        }
                     });
+                    }
                 });
+                }
             }).show();
     }
 
