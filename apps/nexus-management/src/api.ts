@@ -402,6 +402,15 @@ export interface ReachabilityView {
   expires_at: number;
 }
 
+export interface LocalShare {
+  id: string;
+  kind: "drive" | "service" | "terminal";
+  target: string;
+  state: "active" | "expired" | "exhausted" | "revoked";
+  expires_at: number;
+  remaining_uses: number | null;
+}
+
 export interface LocalDnsAnswer {
   rcode: "ok" | "nxdomain" | "servfail" | "timeout" | "other";
   addrs: string[];
@@ -436,6 +445,14 @@ type Commands = {
   http_fault_apply: { args: { draft: HttpFaultEdit; preview: string }; result: { applied: true } };
   http_debug_preview: { args: { host: string; path: string }; result: { source: "predicted"; match: HttpDebugRule | null } };
   devices: { args: {}; result: { devices: Device[]; readAt: number | null } };
+  local_shares: { args: {}; result: { shares: LocalShare[] } };
+  local_service_publish: {
+    args: { name: string; port: number; protocol: "http" | "tcp"; confirmed: true };
+    result: { path: string };
+  };
+  local_share_revoke: { args: { id: string; confirmed: boolean }; result: { id: string; revoked: true } };
+  local_service_registrations: { args: {}; result: { services: { name: string; port: number; protocol: string; revision: string }[] } };
+  local_service_remove: { args: { name: string; revision: string; confirmed: true }; result: { name: string; removed: true } };
   paths: { args: { device: string }; result: { paths: Path[]; readAt: number | null } };
   services: { args: { device: string }; result: { services: Service[]; readAt: number | null } };
   service_health: {

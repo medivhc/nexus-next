@@ -704,6 +704,8 @@ pub struct Node<T, S: System> {
     web_enrolls: RefCell<HashMap<[u8; 16], PendingWebEnroll>>,
     /// 本机发布的服务（M3.1）。
     services: RefCell<Vec<PublishedService>>,
+    // Per-runtime revision tokens: a restarted daemon invalidates every stale preview.
+    local_service_revisions: RefCell<BTreeMap<String, NodeId>>,
     service_health: service_health::HealthState,
     /// 本机是否开放出口（M3.3）。
     exit_enabled: Cell<bool>,
@@ -846,6 +848,7 @@ impl<T: Transport, S: System> Node<T, S> {
             tun_tx,
             tun_rx: RefCell::new(Some(tun_rx)),
             services: RefCell::new(services),
+            local_service_revisions: RefCell::new(BTreeMap::new()),
             service_health,
             sessions: RefCell::default(),
             next_client: Cell::new(1),
@@ -1749,6 +1752,8 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::Connect { node, name } => return self.connect(&node, &name, agent, server).await,
             CtlRequest::Publish { name, addr, proto, env } => self.publish(name, addr, proto, env).map(|path| CtlResponse::Published { path }),
             CtlRequest::Unpublish { name } => self.unpublish(&name).map(|()| CtlResponse::Ok),
+            CtlRequest::LocalServiceRegistrations => Ok(CtlResponse::LocalServiceRegistrations(self.local_service_registrations())),
+            CtlRequest::LocalServiceRemove { name, revision } => self.local_service_remove(&name, revision).map(|()| CtlResponse::Ok),
             CtlRequest::ServiceHealth { node, name, probe } => {
                 let cancelled = server.tx.clone();
                 let result = tokio::select! {
@@ -1921,6 +1926,8 @@ impl<T: Transport, S: System> Node<T, S> {
                 | CtlRequest::Connectivity(_)
                 | CtlRequest::Publish { .. }
                 | CtlRequest::Unpublish { .. }
+                | CtlRequest::LocalServiceRegistrations
+                | CtlRequest::LocalServiceRemove { .. }
                 | CtlRequest::ServiceHealthConfigure { .. }
                 | CtlRequest::RouteAdd { .. }
                 | CtlRequest::RouteRm { .. }
@@ -3064,8 +3071,11 @@ impl<T: Transport, S: System> Node<T, S> {
         if services.iter().any(|s| s.name == name) {
             return Err(err(ErrorCode::InvalidInput, format!("服务 {name} 已经发布了")));
         }
-        services.push(PublishedService { name: name.clone(), addr, proto, env });
-        save(&self.system, KEY_SERVICES, &*services).map_err(internal)?;
+        let mut next = services.clone();
+        next.push(PublishedService { name: name.clone(), addr, proto, env });
+        save(&self.system, KEY_SERVICES, &next).map_err(internal)?;
+        *services = next;
+        self.local_service_revisions.borrow_mut().remove(&name);
         Ok(format!("{me}/{name}"))
     }
 
@@ -3077,7 +3087,32 @@ impl<T: Transport, S: System> Node<T, S> {
         next.retain(|s| s.name != name);
         save(&self.system, KEY_SERVICES, &next).map_err(internal)?;
         *services = next;
+        self.local_service_revisions.borrow_mut().remove(name);
         Ok(())
+    }
+
+    fn local_service_registrations(&self) -> Vec<nexus_wire::LocalServiceRegistration> {
+        let mut revisions = self.local_service_revisions.borrow_mut();
+        self.services.borrow().iter()
+            .filter(|service| service.addr.ip() == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) && matches!(service.proto.as_str(), "http" | "tcp"))
+            .map(|service| {
+                let revision = *revisions.entry(service.name.clone()).or_insert_with(|| {
+                    let mut random = [0; 32];
+                    self.system.random(&mut random);
+                    NodeId(random)
+                });
+                nexus_wire::LocalServiceRegistration {
+                    name: service.name.clone(), protocol: service.proto.clone(), port: service.addr.port(), revision,
+                }
+            }).collect()
+    }
+
+    fn local_service_remove(&self, name: &str, revision: NodeId) -> Result<(), WireError> {
+        if self.local_service_revisions.borrow().get(name) != Some(&revision) {
+            return Err(err(ErrorCode::InvalidState, "服务已变更，请刷新后重新确认"));
+        }
+        // The revision check and unregister run on the same runtime with no await.
+        self.unpublish(name)
     }
 
     fn my_name(&self) -> Result<String, WireError> {
