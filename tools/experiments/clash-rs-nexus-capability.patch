@@ -1,0 +1,25 @@
+diff --git a/clash-bin/src/main.rs b/clash-bin/src/main.rs
+index 90ebc71..80225d4 100644
+--- a/clash-bin/src/main.rs
++++ b/clash-bin/src/main.rs
+@@ -171,6 +171,9 @@ struct Cli {
+                 errors."
+     )]
+     strict_config: bool,
++
++    #[clap(long, hide = true)]
++    nexus_fixed_outbound_v1: bool,
+ }
+ 
+ /// Returns `true` if the env var is set to `1` or `true` (case-insensitive).
+@@ -200,6 +203,10 @@ fn main() -> anyhow::Result<()> {
+         })
+         .collect();
+     let mut cli = Cli::parse_from(args);
++    if cli.nexus_fixed_outbound_v1 {
++        println!("nexus-fixed-outbound-v1");
++        return Ok(());
++    }
+ 
+     // Either `--compatibility` OR `CLASH_RS_COMPATIBILITY_MODE=1|true` enables
+     // compatibility mode. The env var is useful when the command line is fixed

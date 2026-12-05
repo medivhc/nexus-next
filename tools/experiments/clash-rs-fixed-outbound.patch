@@ -1,0 +1,381 @@
+--- a/clash-lib/src/config/internal/listener.rs
++++ b/clash-lib/src/config/internal/listener.rs
+@@ -30,6 +30,9 @@
+         common_opts: CommonInboundOpts,
+         #[serde(default = "default_bool_true")]
+         udp: bool,
++        /// Optional immutable loopback-only binding to a concrete SOCKS5 proxy.
++        #[serde(rename = "fixed-outbound", default)]
++        fixed_outbound: Option<String>,
+     },
+     #[serde(alias = "mixed")]
+     Mixed {
+@@ -136,12 +139,14 @@
+                 InboundOpts::Socks {
+                     common_opts: a,
+                     udp: ua,
++                    fixed_outbound: fa,
+                 },
+                 InboundOpts::Socks {
+                     common_opts: b,
+                     udp: ub,
+-                },
+-            ) => a == b && ua == ub,
++                    fixed_outbound: fb,
++                },
++            ) => a == b && ua == ub && fa == fb,
+             (
+                 InboundOpts::Mixed {
+                     common_opts: a,
+@@ -245,9 +250,14 @@
+         std::mem::discriminant(self).hash(state);
+         match self {
+             InboundOpts::Http { common_opts } => common_opts.hash(state),
+-            InboundOpts::Socks { common_opts, udp } => {
++            InboundOpts::Socks {
++                common_opts,
++                udp,
++                fixed_outbound,
++            } => {
+                 common_opts.hash(state);
+                 udp.hash(state);
++                fixed_outbound.hash(state);
+             }
+             InboundOpts::Mixed { common_opts, udp } => {
+                 common_opts.hash(state);
+--- a/clash-lib/src/config/internal/convert/listener.rs
++++ b/clash-lib/src/config/internal/convert/listener.rs
+@@ -59,6 +59,7 @@
+                 fw_mark: c.routing_mark,
+             },
+             udp: true,
++            fixed_outbound: None,
+         })
+     {
+         warn!("Duplicate SOCKS inbound listener found: {}", socks_port);
+--- a/clash-lib/src/app/inbound/network_listener.rs
++++ b/clash-lib/src/app/inbound/network_listener.rs
+@@ -110,13 +110,26 @@
+             fw_mark,
+         ))),
+ 
+-        InboundOpts::Socks { common_opts, .. } => Some(Arc::new(SocksInbound::new(
+-            (common_opts.listen.0, common_opts.port).into(),
+-            common_opts.allow_lan,
+-            dispatcher,
+-            authenticator,
+-            fw_mark,
+-        ))),
++        InboundOpts::Socks {
++            common_opts,
++            fixed_outbound,
++            ..
++        } => {
++            if fixed_outbound.is_some()
++                && (!common_opts.listen.0.is_loopback() || common_opts.allow_lan)
++            {
++                error!("fixed SOCKS5 outbound requires a loopback-only listener");
++                return None;
++            }
++            Some(Arc::new(SocksInbound::new(
++                (common_opts.listen.0, common_opts.port).into(),
++                common_opts.allow_lan,
++                dispatcher,
++                authenticator,
++                fw_mark,
++                fixed_outbound.clone(),
++            )))
++        },
+         InboundOpts::Mixed { common_opts, .. } => Some(Arc::new(MixedInbound::new(
+             (common_opts.listen.0, common_opts.port).into(),
+             common_opts.allow_lan,
+--- a/clash-lib/src/proxy/socks/inbound/mod.rs
++++ b/clash-lib/src/proxy/socks/inbound/mod.rs
+@@ -14,6 +14,7 @@
+ use async_trait::async_trait;
+ use std::{net::SocketAddr, sync::Arc};
+ pub use stream::handle_tcp;
++use stream::handle_tcp_with_outbound;
+ use tracing::warn;
+ 
+ use crate::common::errors::new_io_error;
+@@ -25,6 +26,7 @@
+     dispatcher: Arc<Dispatcher>,
+     authenticator: ThreadSafeAuthenticator,
+     fw_mark: Option<u32>,
++    fixed_outbound: Option<String>,
+ }
+ 
+ impl Drop for SocksInbound {
+@@ -40,6 +42,7 @@
+         dispatcher: Arc<Dispatcher>,
+         authenticator: ThreadSafeAuthenticator,
+         fw_mark: Option<u32>,
++        fixed_outbound: Option<String>,
+     ) -> Self {
+         Self {
+             addr,
+@@ -47,6 +50,7 @@
+             dispatcher,
+             authenticator,
+             fw_mark,
++            fixed_outbound,
+         }
+     }
+ }
+@@ -110,8 +114,23 @@
+             let dispatcher = self.dispatcher.clone();
+             let authenticator = self.authenticator.clone();
+ 
++            let fixed_outbound = self.fixed_outbound.clone();
+             tokio::spawn(async move {
+-                handle_tcp(&mut sess, socket, dispatcher, authenticator).await
++                let outbound = match fixed_outbound {
++                    Some(name) => {
++                        // Ordinarily the router may fall back to DIRECT. Never
++                        // enter that path for an explicit outlet binding.
++                        let Some(handler) = dispatcher.fixed_socks_outbound(&name).await else {
++                            warn!("unknown or unsupported fixed SOCKS5 outbound");
++                            return Ok(());
++                        };
++                        Some(handler)
++                    }
++                    None => None,
++                };
++                handle_tcp_with_outbound(
++                    &mut sess, socket, dispatcher, authenticator, outbound,
++                ).await
+             });
+         }
+     }
+--- a/clash-lib/src/proxy/socks/inbound/stream.rs
++++ b/clash-lib/src/proxy/socks/inbound/stream.rs
+@@ -2,6 +2,7 @@
+     Dispatcher,
+     common::{auth::ThreadSafeAuthenticator, errors::new_io_error},
+     proxy::{
++        AnyOutboundHandler,
+         socks::{
+             SOCKS5_VERSION,
+             inbound::{Socks5UDPCodec, datagram::InboundUdp},
+@@ -22,12 +23,22 @@
+ use tokio_util::udp::UdpFramed;
+ use tracing::{instrument, trace, warn};
+ 
+-#[instrument(skip(sess, s, dispatcher, authenticator))]
+ pub async fn handle_tcp(
++    sess: &mut Session,
++    s: TcpStream,
++    dispatcher: Arc<Dispatcher>,
++    authenticator: ThreadSafeAuthenticator,
++) -> io::Result<()> {
++    handle_tcp_with_outbound(sess, s, dispatcher, authenticator, None).await
++}
++
++#[instrument(skip(sess, s, dispatcher, authenticator, fixed_outbound))]
++pub(super) async fn handle_tcp_with_outbound(
+     sess: &mut Session,
+     mut s: TcpStream,
+     dispatcher: Arc<Dispatcher>,
+     authenticator: ThreadSafeAuthenticator,
++    fixed_outbound: Option<AnyOutboundHandler>,
+ ) -> io::Result<()> {
+     // handshake
+     let mut buf = BytesMut::new();
+@@ -150,12 +161,18 @@
+             sess.destination = dst;
+ 
+             dispatcher
+-                .dispatch_stream(sess.to_owned(), Box::new(s))
++                .dispatch_stream_with_outbound(sess.to_owned(), Box::new(s), fixed_outbound)
+                 .await;
+ 
+             Ok(())
+         }
+         socks_command::UDP_ASSOCIATE => {
++            if let Some(handler) = &fixed_outbound {
++                if !handler.support_udp().await {
++                    s.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
++                    return Ok(());
++                }
++            }
+             let udp_addr = SocketAddr::new(s.local_addr()?.ip(), 0);
+             let udp_inbound = new_udp_socket(
+                 Some(udp_addr),
+@@ -196,7 +213,9 @@
+ 
+             tokio::spawn(async move {
+                 let handle = dispatcher_cloned
+-                    .dispatch_datagram(sess, Box::new(InboundUdp::new(framed)))
++                    .dispatch_datagram_with_outbound(
++                        sess, Box::new(InboundUdp::new(framed)), fixed_outbound,
++                    )
+                     .await;
+                 close_listener.await.ok();
+                 handle.send(0).ok();
+--- a/clash-lib/src/app/dispatcher/dispatcher_impl.rs
++++ b/clash-lib/src/app/dispatcher/dispatcher_impl.rs
+@@ -9,7 +9,8 @@
+         internal::proxy::{PROXY_DIRECT, PROXY_GLOBAL},
+     },
+     proxy::{
+-        AnyInboundDatagram, ProxyStream, datagram::UdpPacket, utils::ToCanonical,
++        AnyInboundDatagram, AnyOutboundHandler, OutboundType, ProxyStream,
++        datagram::UdpPacket, utils::ToCanonical,
+     },
+     session::{Session, SocksAddr},
+ };
+@@ -78,11 +79,23 @@
+         *self.mode.read().await
+     }
+ 
+-    #[instrument(skip(self, sess, lhs))]
+-    pub async fn dispatch_stream(
++    pub(crate) async fn fixed_socks_outbound(
++        &self, name: &str,
++    ) -> Option<AnyOutboundHandler> {
++        let handler = self.outbound_manager.get_static_outbound(name).await?;
++        matches!(handler.proto(), OutboundType::Socks5).then_some(handler)
++    }
++
++    pub async fn dispatch_stream(&self, sess: Session, lhs: Box<dyn ProxyStream>) {
++        self.dispatch_stream_with_outbound(sess, lhs, None).await;
++    }
++
++    #[instrument(skip(self, sess, lhs, fixed_outbound))]
++    pub(crate) async fn dispatch_stream_with_outbound(
+         &self,
+         mut sess: Session,
+         mut lhs: Box<dyn ProxyStream>,
++        fixed_outbound: Option<AnyOutboundHandler>,
+     ) {
+         let dest: SocksAddr =
+             match reverse_lookup(&self.resolver, &sess.destination).await {
+@@ -96,10 +109,14 @@
+         sess.destination = dest.clone();
+ 
+         let mode = *self.mode.read().await;
+-        let (outbound_name, rule) = match mode {
+-            RunMode::Global => (PROXY_GLOBAL, None),
+-            RunMode::Rule => self.router.match_route(&mut sess).await,
+-            RunMode::Direct => (PROXY_DIRECT, None),
++        let (outbound_name, rule) = if let Some(handler) = &fixed_outbound {
++            (handler.name(), None)
++        } else {
++            match mode {
++                RunMode::Global => (PROXY_GLOBAL, None),
++                RunMode::Rule => self.router.match_route(&mut sess).await,
++                RunMode::Direct => (PROXY_DIRECT, None),
++            }
+         };
+ 
+         if let Some(interface) = rule.and_then(|rule| rule.interface()) {
+@@ -116,12 +133,16 @@
+ 
+         debug!("dispatching {} to {}[{}]", sess, outbound_name, mode);
+ 
+-        let mgr = self.outbound_manager.clone();
+-        let handler = match mgr.get_outbound(&outbound_name).await {
+-            Some(h) => h,
+-            None => {
+-                debug!("unknown rule: {}, fallback to direct", outbound_name);
+-                mgr.get_outbound(PROXY_DIRECT).await.unwrap()
++        let handler = if let Some(handler) = fixed_outbound {
++            handler
++        } else {
++            let mgr = self.outbound_manager.clone();
++            match mgr.get_outbound(&outbound_name).await {
++                Some(h) => h,
++                None => {
++                    debug!("unknown rule: {}, fallback to direct", outbound_name);
++                    mgr.get_outbound(PROXY_DIRECT).await.unwrap()
++                }
+             }
+         };
+ 
+@@ -229,12 +250,22 @@
+ 
+     /// Dispatch a UDP packet to outbound handler
+     /// returns the close sender
+-    #[instrument]
+     #[must_use]
+     pub async fn dispatch_datagram(
+         &self,
+         sess: Session,
+         udp_inbound: AnyInboundDatagram,
++    ) -> tokio::sync::oneshot::Sender<u8> {
++        self.dispatch_datagram_with_outbound(sess, udp_inbound, None).await
++    }
++
++    #[instrument(skip(fixed_outbound))]
++    #[must_use]
++    pub(crate) async fn dispatch_datagram_with_outbound(
++        &self,
++        sess: Session,
++        udp_inbound: AnyInboundDatagram,
++        fixed_outbound: Option<AnyOutboundHandler>,
+     ) -> tokio::sync::oneshot::Sender<u8> {
+         let outbound_handle_guard = TimeoutUdpSessionManager::new();
+ 
+@@ -307,10 +338,14 @@
+ 
+                 let mode = *mode.read().await;
+ 
+-                let (outbound_name, rule) = match mode {
+-                    RunMode::Global => (PROXY_GLOBAL, None),
+-                    RunMode::Rule => router.match_route(&mut sess).await,
+-                    RunMode::Direct => (PROXY_DIRECT, None),
++                let (outbound_name, rule) = if let Some(handler) = &fixed_outbound {
++                    (handler.name(), None)
++                } else {
++                    match mode {
++                        RunMode::Global => (PROXY_GLOBAL, None),
++                        RunMode::Rule => router.match_route(&mut sess).await,
++                        RunMode::Direct => (PROXY_DIRECT, None),
++                    }
+                 };
+ 
+                 if let Some(interface) = rule.and_then(|rule| rule.interface()) {
+@@ -329,15 +364,19 @@
+ 
+                 let remote_receiver_w = remote_receiver_w.clone();
+ 
+-                let mgr = outbound_manager.clone();
+-                let handler = match mgr.get_outbound(&outbound_name).await {
+-                    Some(h) => h,
+-                    None => {
+-                        debug!(
+-                            "unknown rule: {}, fallback to direct",
+-                            outbound_name
+-                        );
+-                        mgr.get_outbound(PROXY_DIRECT).await.unwrap()
++                let handler = if let Some(handler) = &fixed_outbound {
++                    handler.clone()
++                } else {
++                    let mgr = outbound_manager.clone();
++                    match mgr.get_outbound(&outbound_name).await {
++                        Some(h) => h,
++                        None => {
++                            debug!(
++                                "unknown rule: {}, fallback to direct",
++                                outbound_name
++                            );
++                            mgr.get_outbound(PROXY_DIRECT).await.unwrap()
++                        }
+                     }
+                 };
+ 
+--- a/clash-lib/src/app/outbound/manager.rs
++++ b/clash-lib/src/app/outbound/manager.rs
+@@ -149,6 +149,11 @@
+         Ok(m)
+     }
+ 
++    /// Local configuration only: do not consult mutable proxy providers.
++    pub(crate) async fn get_static_outbound(&self, name: &str) -> Option<AnyOutboundHandler> {
++        self.registry.read().await.get(name).cloned()
++    }
++
+     /// Look up a handler by name. Returns `None` when the name is not
+     /// registered.  The registry is read under a shared lock, so this method
+     /// is `async` — callers must `.await` the result.

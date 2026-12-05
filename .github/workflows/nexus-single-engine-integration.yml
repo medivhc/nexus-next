@@ -1,0 +1,43 @@
+name: Experimental Nexus single-engine integration
+
+on:
+  push:
+    branches: [experiment/unified-single-engine-integration-20261206]
+
+permissions:
+  contents: read
+
+jobs:
+  local-fixture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Nexus
+        run: cargo build --locked -p nexus-cli --bin nexus
+      - name: Build pinned experimental clash-rs
+        run: |
+          install -m 0644 tools/experiments/clash-rs-fixed-outbound.patch tools/patches/clash-rs-fixed-outbound.patch
+          install -m 0644 tools/experiments/clash-rs-nexus-capability.patch tools/patches/clash-rs-nexus-capability.patch
+          tools/build-clash-rs.sh linux-x86_64
+      - name: Verify real TCP and UDP, isolation and no direct fallback
+        run: |
+          set -o pipefail
+          python3 -u tools/experiments/unified_clash_single_engine_e2e.py \
+            --clash target/clash-rs/linux-x86_64/clash-rs 2>&1 | tee target/single-engine-fixture.log
+      - name: Verify Nexus TCP with real preview, enable, failure and disable
+        run: |
+          set -o pipefail
+          python3 -u tools/experiments/nexus_single_engine_e2e.py --nexus target/debug/nexus \
+            --clash target/clash-rs/linux-x86_64/clash-rs 2>&1 | tee target/nexus-single-engine-integration.log
+      - name: Save fixture evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: single-engine-fixture
+          path: |
+            target/single-engine-fixture.log
+            target/nexus-single-engine-integration.log
+          if-no-files-found: ignore
