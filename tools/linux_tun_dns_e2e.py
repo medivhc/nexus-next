@@ -14,7 +14,17 @@ import tempfile
 import time
 
 
-def dns_udp(name, rrtype):
+def skip_name(wire, offset):
+    while wire[offset]:
+        length = wire[offset]
+        if length & 0xc0 == 0xc0:
+            return offset + 2
+        assert length <= 63, "invalid DNS label"
+        offset += 1 + length
+    return offset + 1
+
+
+def dns_udp(name, rrtype, *, with_record=False):
     transaction = secrets.randbits(16)
     question = b"".join(bytes([len(part)]) + part.encode("ascii") for part in name.split(".")) + b"\0"
     wire = struct.pack("!6H", transaction, 0x0100, 1, 0, 0, 0) + question + struct.pack("!2H", rrtype, 1)
@@ -25,7 +35,15 @@ def dns_udp(name, rrtype):
         peer = stream.recv(4096)
     returned, flags, _, count, _, _ = struct.unpack("!6H", peer[:12])
     assert returned == transaction and flags & 0x8000, "not a response to the original DNS query"
-    return flags & 0xF, count
+    if not with_record:
+        return flags & 0xF, count
+    assert flags & 0xF == 0 and count == 1, "override must provide one answer"
+    answer = skip_name(peer, 12) + 4
+    fields = skip_name(peer, answer)
+    response_type, response_class, ttl, size = struct.unpack("!HHIH", peer[fields:fields + 10])
+    assert response_type == rrtype and response_class == 1
+    address = socket.inet_ntop(socket.AF_INET if rrtype == 1 else socket.AF_INET6, peer[fields + 10:fields + 10 + size])
+    return address, ttl
 
 
 def stop(process):
@@ -73,8 +91,11 @@ def main():
         cli("dns", "add", "--id", "fixture-rule", "--domain-exact", "tracker.example.test", "--nodata")
         for rrtype in (1, 28):
             assert dns_udp("tracker.example.test", rrtype) == (0, 0)
+        cli("dns", "add", "--id", "fixture-rewrite", "--domain-exact", "demo.example.test", "--override", "2001:db8::10", "--ttl", "45")
+        assert dns_udp("demo.example.test", 28, with_record=True) == ("2001:db8::10", 45)
+        assert dns_udp("demo.example.test", 1) == (0, 0), "do not turn an IPv6 answer into an A record"
         assert dns_udp("web.unknown-device.internal", 1) == (3, 0)
-    print("PASS(linux TUN): actual A/AAAA packets observe newly applied NXDOMAIN and NODATA policy")
+    print("PASS(linux TUN): actual A/AAAA observe NXDOMAIN, NODATA and exact AAAA override with TTL")
 
 
 if __name__ == "__main__":
