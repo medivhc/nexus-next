@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { errorText, query } from "./api";
 import { Response, useRequest } from "./shared/request";
@@ -20,6 +20,15 @@ export function DelegatedEnrollment({ refresh, rosterRevision }: { refresh: numb
   const [inboxSigner, setInboxSigner] = useState<string>();
   const [inbox, setInbox] = useState<Inbox>();
   const [selection, setSelection] = useState<{ id: string; approve: boolean }>();
+  const sasInput = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (!selection?.approve) return;
+    const input = sasInput.current;
+    if (!input) return;
+    if (android) input.scrollIntoView({ block: "center" });
+    input.focus({ preventScroll: true });
+  }, [selection]);
+
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [status, setStatus] = useState("");
@@ -137,7 +146,7 @@ export function DelegatedEnrollment({ refresh, rosterRevision }: { refresh: numb
         </div>
         {selection?.id === item.request_id && <form key={String(selection.approve)} onSubmit={(event) => void submit(event)}>
           {selection.approve && <label className="field">完整校验串（来自申请设备）
-            <input id="delegated-approval-sas" name="sas" aria-label="完整校验串（来自申请设备）" type="password" autoComplete="off" maxLength={9} required disabled={busy}
+            <input ref={sasInput} id="delegated-approval-sas" name="sas" aria-label="完整校验串（来自申请设备）" type="password" autoComplete="off" maxLength={9} required disabled={busy}
               pattern="[A-Za-z0-9]{4}-[A-Za-z0-9]{4}" placeholder="XXXX-XXXX" />
           </label>}
           <div className="actions">

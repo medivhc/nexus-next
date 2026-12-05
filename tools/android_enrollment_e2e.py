@@ -321,11 +321,19 @@ def check_delegated_enrollment(stack, args, work, device, r_url, disc_url, admin
         open_delegated_inbox()
         print("通过  Android 选择签发设备并通过真实委托收件箱读取待审申请")
         device.wait_tap("在手机收件箱核对并批准", lambda v: v == "核对并批准", timeout=30)
+        # WebView may omit the DOM id on the accessibility EditText. Limit any
+        # fallback to the unique password field in the visible approval form.
+        diagnostics = {"tree": False, "confirm": False, "exact_field": False, "password_field": False}
         def focus_sas():
             tree = device.ui()
             if tree is None:
                 return False
-            for node in tree.iter("node"):
+            diagnostics["tree"] = True
+            nodes = list(tree.iter("node"))
+            confirm = any(n.get(k, "") == "确认批准普通设备" for n in nodes for k in ("text", "content-desc"))
+            diagnostics["confirm"] |= confirm
+            fields = []
+            for node in nodes:
                 if node.get("class") != "android.widget.EditText" and node.get("password") != "true":
                     continue
                 bounds = re.findall(r"\d+", node.get("bounds", ""))
@@ -335,15 +343,26 @@ def check_delegated_enrollment(stack, args, work, device, r_url, disc_url, admin
                 if x2 <= x1 or y2 <= y1:
                     continue
                 labels = " ".join(node.get(k, "") for k in ("resource-id", "content-desc", "text"))
-                if "delegated-approval-sas" not in labels and "完整校验串" not in labels and "XXXX-XXXX" not in labels:
-                    continue
-                if node.get("focused") != "true":
-                    device.shell("input", "tap", (x1 + x2) // 2, (y1 + y2) // 2)
-                    return False
-                return True
-            return False
+                exact = any(mark in labels for mark in ("delegated-approval-sas", "完整校验串", "XXXX-XXXX"))
+                masked = node.get("password") == "true"
+                fields.append((node, exact, masked, (x1 + x2) // 2, (y1 + y2) // 2))
+                diagnostics["exact_field"] |= exact
+                diagnostics["password_field"] |= masked
+            candidates = [f for f in fields if f[1]]
+            if not candidates and confirm:
+                candidates = [f for f in fields if f[2]]
+            if len(candidates) != 1:
+                return False
+            field, _, _, px, py = candidates[0]
+            if field.get("focused") != "true":
+                device.shell("input", "tap", px, py)
+                return False
+            return True
 
-        wait_for("完整校验串输入框确实获得焦点", focus_sas, timeout=32)
+        try:
+            wait_for("完整校验串输入框确实获得焦点", focus_sas, timeout=32)
+        except RuntimeError as err:
+            raise AssertionError(f"approval form accessibility flags: {diagnostics}") from err
         # Synthetic SAS is captured in-process; never print it or invoke a shell on the host.
         typed = subprocess.run(
             [device.adb_bin, "-s", device.serial, "shell", shlex.join(["input", "text", fixture["challenge_sas"]])],
