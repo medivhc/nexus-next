@@ -324,7 +324,7 @@ pub(crate) async fn pool_put(pool: &std::cell::RefCell<RendezvousPool>, seed: [u
     };
     let results = futures_util::future::join_all(jobs.into_iter().map(|(url, client)| {
         let data = data.clone();
-        async move { (url, tokio::time::timeout(PROBE_STEP_TIMEOUT, client.put(seed, data)).await) }
+        async move { (url, tokio::time::timeout(rendezvous::request_timeout(PROBE_STEP_TIMEOUT), client.put(seed, data)).await) }
     }))
     .await;
     let mut errors = Vec::new();
@@ -364,7 +364,7 @@ pub(crate) async fn pool_get(pool: &std::cell::RefCell<RendezvousPool>, seed: [u
     };
     let mut pending: futures_util::stream::FuturesUnordered<_> = jobs
         .into_iter()
-        .map(|(url, client)| async move { (url, tokio::time::timeout(PROBE_STEP_TIMEOUT, client.get(seed)).await) })
+        .map(|(url, client)| async move { (url, tokio::time::timeout(rendezvous::request_timeout(PROBE_STEP_TIMEOUT), client.get(seed)).await) })
         .collect();
     use futures_util::StreamExt;
     let mut errors = Vec::new();
@@ -408,7 +408,7 @@ pub async fn probe_rendezvous(url: &str, ep: &Endpoint, seed: [u8; 32]) -> Endpo
     };
     let token = seed[..8].to_vec();
     let started = Instant::now();
-    match tokio::time::timeout(PROBE_STEP_TIMEOUT, client.put(seed, token.clone())).await {
+    match tokio::time::timeout(rendezvous::request_timeout(PROBE_STEP_TIMEOUT), client.put(seed, token.clone())).await {
         Ok(Ok(())) => steps.push(step("publish", true, started, "发布临时签名记录")),
         Ok(Err(e)) => {
             steps.push(step("publish", false, started, e.to_string()));
@@ -420,7 +420,7 @@ pub async fn probe_rendezvous(url: &str, ep: &Endpoint, seed: [u8; 32]) -> Endpo
         }
     }
     let started = Instant::now();
-    match tokio::time::timeout(PROBE_STEP_TIMEOUT, client.get(seed)).await {
+    match tokio::time::timeout(rendezvous::request_timeout(PROBE_STEP_TIMEOUT), client.get(seed)).await {
         Ok(Ok(Some(back))) if back == token => {
             let ms = started.elapsed().as_millis() as u32;
             steps.push(step("resolve", true, started, "查回同一条记录"));

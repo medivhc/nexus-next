@@ -13,6 +13,18 @@ use std::io;
 use std::path::Path;
 use tokio::io::{AsyncRead, AsyncWrite};
 
+#[cfg(target_os = "linux")]
+#[path = "ctl_tcp.rs"]
+mod tcp;
+
+/// Whether the opt-in Linux owner-only transport is selected.
+pub fn owner_loopback_only() -> bool {
+    #[cfg(target_os = "linux")]
+    { tcp::enabled() }
+    #[cfg(not(target_os = "linux"))]
+    { false }
+}
+
 /// 已连接的控制流。两个平台都能读能写，擦除成 trait object 让帧代码只写一份。
 pub trait CtlStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> CtlStream for T {}
@@ -29,6 +41,8 @@ pub enum CtlKind {
 
 /// 监听中的控制入口。
 pub enum CtlListener {
+    #[cfg(target_os = "linux")]
+    OwnerTcp(tcp::Listener),
     #[cfg(unix)]
     Unix(tokio::net::UnixListener),
     #[cfg(windows)]
@@ -47,6 +61,13 @@ pub struct PipeListener {
 ///
 /// Unix 上 `path` 就是套接字文件；Windows 上它是端点信息文件。
 pub async fn bind(path: &Path, kind: CtlKind) -> io::Result<CtlListener> {
+    #[cfg(target_os = "linux")]
+    if tcp::enabled() {
+        if kind != CtlKind::Owner {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "agent control is disabled in Linux TCP mode"));
+        }
+        return tcp::bind(path).await.map(CtlListener::OwnerTcp);
+    }
     #[cfg(unix)]
     {
         let _ = std::fs::remove_file(path);
@@ -83,6 +104,10 @@ pub async fn bind(path: &Path, kind: CtlKind) -> io::Result<CtlListener> {
 
 /// 连上一个已经 `bind` 好的控制入口。
 pub async fn connect(path: &Path) -> io::Result<BoxedCtlStream> {
+    #[cfg(target_os = "linux")]
+    if tcp::enabled() {
+        return Ok(Box::new(tcp::connect(path).await?));
+    }
     #[cfg(unix)]
     {
         Ok(Box::new(tokio::net::UnixStream::connect(path).await?))
@@ -108,6 +133,8 @@ impl CtlListener {
     /// 等下一个客户端。出错时由调用方决定是否继续。
     pub async fn accept(&mut self) -> io::Result<BoxedCtlStream> {
         match self {
+            #[cfg(target_os = "linux")]
+            CtlListener::OwnerTcp(l) => Ok(Box::new(l.accept().await?)),
             #[cfg(unix)]
             CtlListener::Unix(l) => {
                 let (stream, _) = l.accept().await?;
