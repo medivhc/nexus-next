@@ -7,7 +7,7 @@ import { chromium } from "playwright-core";
 const origin = new URL("../dist/", import.meta.url);
 const contentTypes = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css" };
 
-async function withPage(viewport, failDoctor, run, hash = "") {
+async function withPage(viewport, failDoctor, run, hash = "", hasForwarding = false) {
   const server = createServer(async (request, response) => {
     const path = new URL(request.url, "http://127.0.0.1").pathname;
     const file = path === "/" ? "index.html" : path.slice(1);
@@ -34,14 +34,18 @@ async function withPage(viewport, failDoctor, run, hash = "") {
     const consoleErrors = [];
     page.on("console", (message) => { if (message.type() === "error") consoleErrors.push(message.text()); });
     page.on("pageerror", (error) => consoleErrors.push(String(error)));
-    await page.addInitScript((failDoctor) => {
+    await page.addInitScript(({ failDoctor, hasForwarding }) => {
       const now = 1733000000000;
       const data = {
         devices: {
           readAt: now,
           devices: [
-            { id: "self-id", name: "home-linux", online: true, isSelf: true, kind: "linux", rttMs: null, observedAt: now },
-            { id: "vps-id", name: "sg-vps", online: true, isSelf: false, kind: "linux", rttMs: 41, observedAt: now },
+            { id: "self-id", name: "home-linux", online: true, isSelf: true, kind: "linux", rttMs: null, observedAt: now,
+              role: "admin", host: { source: "manual", id: "opaque-host-id", reason: null }, sameHostAs: ["sg-vps"],
+              capabilities: ["relay", "terminal"] },
+            { id: "vps-id", name: "sg-vps", online: true, isSelf: false, kind: "linux", rttMs: 41, observedAt: now,
+              role: "member", host: { source: "manual", id: "opaque-host-id", reason: null }, sameHostAs: ["home-linux"],
+              capabilities: [] },
             { id: "phone-id", name: "pixel-9", online: false, isSelf: false, kind: "android", rttMs: null, observedAt: null },
           ],
         },
@@ -50,14 +54,26 @@ async function withPage(viewport, failDoctor, run, hash = "") {
           relays: [{
             id: "sg-primary", url: "https://relay-sg.example.net", region: "sg", scope: "Wan", insecure: false, priority: 10,
             source: "config", served_by: null, dialable: true, excluded: null, home: true, connected: true, last_error: null, last_probe: null,
+          }, {
+            id: "only-candidate", url: "https://relay-other.example.net", region: null, scope: "Wan", insecure: false, priority: 20,
+            source: "config", served_by: null, dialable: true, excluded: null, home: false, connected: false, last_error: null, last_probe: null,
           }],
           rendezvous: [],
           transit: {
-            local_enabled: true, admin_authorized: false, requests_allowed: true, active: [], denied: 0, last_denial: null,
+            local_enabled: true, admin_authorized: false, requests_allowed: true,
+            active: hasForwarding ? [{ requester: "work-win", target: "pixel-9", started_at: now, expires_at: now + 60000, bytes: 1024 }] : [], denied: 0, last_denial: null,
             limits: { max_connections: 4, max_bandwidth: 0, max_bytes: 0, max_duration_ms: 0 },
           },
-          peers: [], events: [],
+          peers: [
+            { name: "sg-vps", online: true, active_path: "relay", path_count: 1, rtt_ms: null, verdict: "ok", evidence: "" },
+            { name: "work-win", online: true, active_path: "direct", path_count: 2, rtt_ms: 27, verdict: "ok", evidence: "" },
+            { name: "peer-via", online: true, active_path: "transit", path_count: 1, rtt_ms: null, verdict: "ok", evidence: "" },
+            { name: "pixel-9", online: false, active_path: null, path_count: 1, rtt_ms: null, verdict: "unknown", evidence: "" },
+          ], events: [],
         },
+        local_recovery_readiness: { readiness: failDoctor ? null : {
+          state: "unconfirmed", generated_at: now, checked_at: null,
+        } },
         enrollment_list: {
           discovery_url: null, sync_error: null, audit: [], readAt: now,
           records: [
@@ -84,7 +100,7 @@ async function withPage(viewport, failDoctor, run, hash = "") {
         };
         window.postMessage("nexus-management-port", location.origin, [channel.port2]);
       });
-    }, failDoctor);
+    }, { failDoctor, hasForwarding });
     await page.goto(`http://127.0.0.1:${server.address().port}/${hash}`);
     await run(page, consoleErrors);
   } finally {
@@ -114,7 +130,7 @@ test("the Android device entry opens the device list while keeping the terminal 
   }, "#devices");
 });
 
-// covers: R163, R121
+// covers: R163, R121, R148, R145
 test("groups pages into seven sections and opens on an honest overview", async () => {
   await withPage({ width: 1280, height: 900 }, false, async (page) => {
     const nav = page.getByRole("navigation", { name: "管理导航" });
@@ -133,17 +149,38 @@ test("groups pages into seven sections and opens on an honest overview", async (
     await self.getByText("home-linux", { exact: true }).waitFor();
     const devices = page.getByRole("region", { name: "设备概览" });
     await devices.getByText("在线 2 / 共 3", { exact: true }).waitFor();
+    const home = devices.getByRole("listitem").filter({ has: page.getByText("home-linux", { exact: true }) });
+    await home.getByText("名册角色：管理员；能力：relay、terminal").waitFor();
+    await home.getByText("同机：sg-vps（手工标记）").waitFor();
+    await devices.getByText("名册角色：成员；能力：无").waitFor();
+    const offline = devices.getByRole("listitem").filter({ has: page.getByText("pixel-9", { exact: true }) });
+    await offline.getByText("名册角色：未知；能力：未知").waitFor();
+    await offline.getByText("同机归属：未知").waitFor();
+    assert.equal(await devices.getByText("opaque-host-id", { exact: true }).count(), 0);
     const connectivity = page.getByRole("region", { name: "连通性概览" });
     await connectivity.getByText("rev #7", { exact: true }).waitFor();
     await connectivity.getByText("sg-primary", { exact: true }).waitFor();
     await connectivity.getByText("本机已开·待授权", { exact: true }).waitFor();
+    const topology = page.getByRole("region", { name: "本机观测拓扑" });
+    const viaRelay = topology.getByRole("listitem").filter({ hasText: "home-linux → sg-vps" });
+    await viaRelay.getByText("中继", { exact: true }).waitFor();
+    await viaRelay.getByText("RTT 未测", { exact: true }).waitFor();
+    assert.equal(await viaRelay.getByText("sg-primary", { exact: true }).count(), 0);
+    await topology.getByRole("listitem").filter({ hasText: "home-linux → sg-primary" }).getByText("已连接").waitFor();
+    await topology.getByRole("listitem").filter({ hasText: "home-linux → work-win" }).getByText("RTT 27 ms").waitFor();
+    await topology.getByRole("listitem").filter({ hasText: "home-linux → peer-via" }).getByText("同伴转接").waitFor();
+    assert.equal(await topology.getByText(/pixel-9|only-candidate/).count(), 0);
+    await topology.getByText("当前没有报告经过本机的转接会话。").waitFor();
     const todo = page.getByRole("region", { name: "待办" });
     await todo.getByText("1 个入网申请待审批", { exact: true }).waitFor();
     for (const card of [self, devices, connectivity, todo]) assert.match(await card.innerText(), /读取时间/);
 
     // Not-yet-wired sources are labelled honestly.
     const pending = page.getByRole("region", { name: "尚未接入" });
-    assert.equal(await pending.getByText("未接入", { exact: true }).count(), 3);
+    assert.equal(await pending.getByText("未接入", { exact: true }).count(), 1);
+    const recovery = page.getByRole("region", { name: "本机恢复就绪" });
+    await recovery.getByText("尚未核对恢复码", { exact: true }).waitFor();
+    assert.match(await recovery.innerText(), /不代表分片备份或恢复演练已通过/);
 
     // Cross-page jumps keep nav and heading in sync.
     await todo.getByRole("button", { name: "去审批" }).click();
@@ -163,6 +200,7 @@ test("isolates a failed overview card and keeps every section reachable on a nar
   await withPage({ width: 390, height: 844 }, true, async (page, consoleErrors) => {
     const connectivity = page.getByRole("region", { name: "连通性概览" });
     await connectivity.getByRole("alert").filter({ hasText: "本机连通性服务未响应" }).waitFor();
+    await page.getByRole("region", { name: "本机恢复就绪" }).getByText("本机没有网络签发身份，不适用。").waitFor();
     await page.getByRole("region", { name: "设备概览" }).getByText("在线 2 / 共 3", { exact: true }).waitFor();
     await page.getByRole("region", { name: "待办" }).getByText("1 个入网申请待审批", { exact: true }).waitFor();
     assert.equal(await page.getByRole("region", { name: "总览" }).getByText(/^0$/).count(), 0);
@@ -180,4 +218,14 @@ test("isolates a failed overview card and keeps every section reachable on a nar
     }
     assert.deepEqual(consoleErrors.filter((text) => !/本机连通性服务未响应|测试后端未提供|status of 404/.test(text)), []);
   });
+});
+
+// covers: R134, R163
+test("shows an observed local transit session in the narrow topology", async () => {
+  await withPage({ width: 390, height: 844 }, false, async (page) => {
+    const topology = page.getByRole("region", { name: "本机观测拓扑" });
+    const row = topology.getByRole("listitem").filter({ hasText: "work-win → home-linux → pixel-9" });
+    await row.getByText("承载中", { exact: true }).waitFor();
+    assert.equal(await topology.getByText("当前没有报告经过本机的转接会话。").count(), 0);
+  }, "", true);
 });

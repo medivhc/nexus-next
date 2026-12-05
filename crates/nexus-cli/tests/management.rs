@@ -431,6 +431,24 @@ scenario! {
 }
 
 scenario! {
+    name: native_management_reads_recovery_readiness_without_recovery_material,
+    covers: "R144, R145, R163",
+    nodes: ["laptop", "home"],
+    sim: (pending "the native adapter opens an operating-system control endpoint"),
+    real: yes,
+    run: |w: World| async move {
+        w.network("laptop", &["home"]).await;
+        let member = UnixCtl::new(&w.data_dir("home"), None);
+        assert_eq!(query(&member, Request::LocalRecoveryReadiness {}).await.unwrap(), json!({"readiness":null}));
+        let admin = UnixCtl::new(&w.data_dir("laptop"), None);
+        let got = query(&admin, Request::LocalRecoveryReadiness {}).await.unwrap();
+        let record = got["readiness"].as_object().expect("local signing identity");
+        assert_eq!(record.len(), 3);
+        assert!(record.contains_key("state") && record.contains_key("generated_at") && record.contains_key("checked_at"));
+    }
+}
+
+scenario! {
     name: native_dns_probe_distinguishes_missing_tun_from_an_actual_query,
     covers: "R105, R155",
     nodes: ["laptop"],

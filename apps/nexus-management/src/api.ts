@@ -435,6 +435,11 @@ type Commands = {
   unified_route_status: { args: {}; result: { active: boolean; rule_count: number } };
   unified_route_preview: { args: { plan: string }; result: { dry_run: true; rule_count: number; outlet_count: number; preview?: string } };
   unified_route_apply: { args: { plan: string; preview: string; confirmed: true }; result: { active: boolean; rule_count: number } };
+  local_recovery_readiness: { args: {}; result: { readiness: {
+    state: "unknown" | "unconfirmed" | "skipped" | "confirmed";
+    generated_at: number | null;
+    checked_at: number | null;
+  } | null } };
   http_debug_rules: { args: {}; result: { rules: HttpDebugRule[] } };
   http_fault_preview: { args: { draft: HttpFaultEdit }; result: { preview: string; rule: HttpDebugRule; path: string } };
   http_fault_apply: { args: { draft: HttpFaultEdit; preview: string }; result: { applied: true } };
