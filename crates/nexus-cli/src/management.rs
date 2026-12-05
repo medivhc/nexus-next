@@ -39,6 +39,7 @@ pub fn default_data_dir() -> PathBuf {
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     Devices {},
+    LocalRecoveryReadiness {},
     Paths { device: String },
     Services { device: String },
     ServiceHealth { device: String, service: String, probe: bool },
@@ -291,6 +292,7 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
     }
     let request = match request {
         Request::Devices {} => CtlRequest::List,
+        Request::LocalRecoveryReadiness {} => CtlRequest::RecoveryStatus,
         Request::Paths { device } => CtlRequest::Paths { device: Some(identifier(device)?) },
         Request::Services { device } => CtlRequest::Services { node: identifier(device)? },
         Request::ServiceHealth { device, service, probe } => CtlRequest::ServiceHealth {
@@ -991,6 +993,13 @@ async fn read<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<Value, Error> {
         .ok()
         .and_then(|duration| u64::try_from(duration.as_millis()).ok());
     match response {
+        CtlResponse::RecoveryReadiness(status) => Ok(json!({
+            "readiness": status.map(|row| json!({
+                "state": row.state.as_str(),
+                "generated_at": row.generated_at.map(|at| at.0),
+                "checked_at": row.checked_at.map(|at| at.0),
+            })),
+        })),
         CtlResponse::List(entries) => {
             // R148：信任角色与运行时能力标签分开；同机提示按节点自述的同机归属。
             let devices: Vec<_> = entries.iter().map(|entry| {

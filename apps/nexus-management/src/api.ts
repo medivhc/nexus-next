@@ -398,6 +398,11 @@ export interface ReachabilityView {
 }
 
 type Commands = {
+  local_recovery_readiness: { args: {}; result: { readiness: {
+    state: "unknown" | "unconfirmed" | "skipped" | "confirmed";
+    generated_at: number | null;
+    checked_at: number | null;
+  } | null } };
   devices: { args: {}; result: { devices: Device[]; readAt: number | null } };
   paths: { args: { device: string }; result: { paths: Path[]; readAt: number | null } };
   services: { args: { device: string }; result: { services: Service[]; readAt: number | null } };
