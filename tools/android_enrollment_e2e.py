@@ -337,7 +337,8 @@ def check_delegated_enrollment(stack, args, work, device, r_url, disc_url, admin
         joined = json.loads(command(*base, "enroll", "status", "--wait", "--timeout", "30", "--json"))
         assert joined["joined"], "the separate applicant must validate membership and enter the network"
         response = json.loads(command(*base, "service", "health", "admin/web", "--probe", "--json", timeout=45))
-        assert response["reachable"] and response["source"] == "admin", "joined applicant must reach the fixture service"
+        assert response["reachable"] and response["device"] == "admin", "joined applicant must reach the fixture service"
+        assert response["source"] == "notice-applicant", "the joiner must make the probe itself"
         print("PASS(android-delegated-approval): phone decision, root delivery, applicant signed join and service probe")
         return
 
