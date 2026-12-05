@@ -62,12 +62,17 @@
       "timestamps": {
         "started": "2026-12-05T02:12:41Z",
         "submitted": "2026-12-05T02:12:47Z",
-        "first_useful_feedback": null,
-        "ready_to_deliver": null
+        "first_useful_feedback": "2026-12-05T02:14:15Z",
+        "ready_to_deliver": null,
+        "queued": "2026-12-05T02:12:53Z",
+        "job_started": "2026-12-05T02:13:26Z",
+        "job_finished": "2026-12-05T02:14:15Z"
       },
       "human_reviews": null,
       "integration_rework_count": null,
-      "agent_cost_units": null
+      "agent_cost_units": null,
+      "evidence": "https://github.com/medivhc/nexus-next/actions/runs/47466157255/job/145503524288",
+      "delivery_note": "Targeted Chromium passed; exact-SHA full run was cancelled by subsequent workflow change and does not establish readiness."
     },
     {
       "id": "approval-method-case",
@@ -82,8 +87,11 @@
       "timestamps": {
         "started": null,
         "submitted": "2026-12-05T02:24:04Z",
-        "first_useful_feedback": null,
-        "ready_to_deliver": null
+        "first_useful_feedback": "2026-12-05T02:42:35Z",
+        "ready_to_deliver": null,
+        "queued": "2026-12-05T02:24:09Z",
+        "job_started": "2026-12-05T02:24:29Z",
+        "job_finished": "2026-12-05T02:42:35Z"
       },
       "human_reviews": null,
       "integration_rework_count": null,
@@ -104,7 +112,9 @@
         "candidate_sha": "8f1d9a4b8ec7674d285d5679b4d050c5998b48a2",
         "runtime_findings_confirmed": false
       },
-      "evidence": "https://github.com/medivhc/nexus-next/actions/runs/47467307785"
+      "evidence": "https://github.com/medivhc/nexus-next/actions/runs/47467307785/job/145507274873",
+      "delivery_note": "Reached real delegated inbox, did not confirm approval or join. Focusing field and not dismissing page is the next testable hypothesis, not a proven cause.",
+      "next_sha": "8f1d9a4b8ec7674d285d5679b4d050c5998b48a2"
     }
   ]
 }
