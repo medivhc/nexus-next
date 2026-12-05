@@ -105,7 +105,9 @@ test("parseShareTarget parses Drive, Service, Terminal, and unknown targets", ()
 
 test("formatRemainingUses and formatExpiry render human-readable metadata", () => {
   assert.equal(formatRemainingUses(null), "不限次数");
-  assert.equal(formatRemainingUses(undefined), "不限次数");
+  assert.equal(formatRemainingUses(undefined), "未知");
+  for (const invalid of ["0", -1, 1.5, Infinity, {}]) assert.equal(formatRemainingUses(invalid), "未知");
+  assert.equal(formatExpiry(Number.MAX_SAFE_INTEGER).text, "未知");
   assert.equal(formatRemainingUses(0), "剩余 0 次（本次为最后一次）");
   assert.equal(formatRemainingUses(3), "剩余 3 次");
 
