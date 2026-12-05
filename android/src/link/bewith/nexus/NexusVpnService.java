@@ -51,6 +51,8 @@ public class NexusVpnService extends VpnService {
     static final String ACTION_START = "link.bewith.nexus.START";
     static final String ACTION_STOP = "link.bewith.nexus.STOP";
     static final String ACTION_SELECT_NETWORK = "link.bewith.nexus.SELECT_NETWORK";
+    static final String ACTION_CHECK_ENROLLMENT = "link.bewith.nexus.CHECK_ENROLLMENT";
+    static final String EXTRA_ENROLLMENT_DIRECTORY = "enrollment_directory";
     static final String EXTRA_EXPECTED_NETWORK = "expected_network";
     static final String EXTRA_TARGET_NETWORK = "target_network";
     static final String EXTRA_SELECTION_CALLBACK = "selection_callback";
@@ -254,6 +256,9 @@ public class NexusVpnService extends VpnService {
     @Override
     public synchronized int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
+        if (ACTION_CHECK_ENROLLMENT.equals(action)) {
+            return checkEnrollmentPolicy(intent, startId);
+        }
         if (ACTION_SELECT_NETWORK.equals(action)) {
             return selectDisconnectedNetwork(intent, startId);
         }
@@ -405,26 +410,42 @@ public class NexusVpnService extends VpnService {
         return running ? START_STICKY : START_NOT_STICKY;
     }
 
-    static boolean canEnrollDisconnected(Context context, String dataDir) {
-        return enrollmentBlockReason(context, dataDir) == null;
-    }
-
-    static String enrollmentBlockReason(Context context, String dataDir) {
-        // Read-only and fail closed: never reset VPN settings to permit enrollment.
+    static String enrollmentLocalBlockReason() {
         if (Build.VERSION.SDK_INT < 29) return "此 Android 版本不支持在这里申请第二个网络。";
         if (getVpnState() != STATE_DISCONNECTED || nativeRuntimeAlive() || nativeStopping()) {
             return "请先断开 VPN，等它完全退出后重试。";
         }
+        return null;
+    }
+
+    private int checkEnrollmentPolicy(Intent intent, int startId) {
+        android.os.ResultReceiver callback = intent.getParcelableExtra(EXTRA_SELECTION_CALLBACK);
+        String error = enrollmentLocalBlockReason();
+        boolean running = error != null && getVpnState() != STATE_DISCONNECTED;
         try {
-            if (!android.text.TextUtils.isEmpty(android.provider.Settings.Secure.getString(context.getContentResolver(), "always_on_vpn_app"))
-                    || android.provider.Settings.Secure.getInt(context.getContentResolver(), "always_on_vpn_lockdown", 0) != 0) {
-                return "系统正在使用始终开启或锁定 VPN；请保持现有网络，无法在这里申请。";
+            if (error == null) {
+                File selected = new NetworkProfiles(getFilesDir().toPath()).activeSelection().dataDir.toFile();
+                if (!selected.getAbsolutePath().equals(intent.getStringExtra(EXTRA_ENROLLMENT_DIRECTORY))) {
+                    error = "当前网络已经改变；本机没有提交这个操作。";
+                } else if (isAlwaysOn() || isLockdownEnabled()
+                        || android.provider.Settings.Secure.getInt(getContentResolver(), "always_on_vpn_lockdown", 0) != 0) {
+                    error = "系统正在使用始终开启或锁定 VPN；本机没有提交这个操作。";
+                } else if (isManagedProfile(selected.getAbsolutePath())) {
+                    error = "此 VPN 由管理员管理；本机没有提交这个操作。";
+                }
             }
-            if (isManagedProfile(dataDir)) return "此 VPN 由管理员管理，不能在这里申请第二个网络。";
-            return null;
-        } catch (RuntimeException unavailable) {
-            return "无法确认当前 VPN 的系统设置或管理策略；本机没有发送申请。";
+        } catch (IOException | RuntimeException unavailable) {
+            error = "无法确认当前 VPN 的系统设置或管理策略；本机没有提交这个操作。";
         }
+        if (!running && getVpnState() == STATE_DISCONNECTED && !nativeRuntimeAlive() && !nativeStopping()) {
+            stopSelfResult(startId);
+        }
+        if (callback != null) {
+            android.os.Bundle result = new android.os.Bundle();
+            if (error != null) result.putString("error", error);
+            callback.send(error == null ? 0 : 1, result);
+        }
+        return running ? START_STICKY : START_NOT_STICKY;
     }
 
     private static boolean isManagedProfile(String dataDir) {

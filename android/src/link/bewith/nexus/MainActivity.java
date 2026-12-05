@@ -474,9 +474,7 @@ public class MainActivity extends Activity {
                     public void run() {
                     String message;
                     try {
-                        if (!NexusVpnService.canEnrollDisconnected(MainActivity.this, networkDataDir.getAbsolutePath())) {
-                            throw new IOException("VPN 状态已改变");
-                        }
+                        requireServiceEnrollmentPermission();
                         boolean cleaned = new NetworkProfiles(getFilesDir().toPath()).discardEnrollment(pending.profile.id);
                         message = cleaned ? "已放弃本机申请。已保存的网络未改动。"
                             : "已放弃本机申请，但临时文件未能全部清理。它不会出现在网络列表。";
@@ -573,18 +571,42 @@ public class MainActivity extends Activity {
     }
 
     private boolean enrollmentAllowed() {
-        if (isFinishing() || isDestroyed() || selectingNetwork) return false;
+        return !isFinishing() && !isDestroyed() && !selectingNetwork
+            && NexusVpnService.enrollmentLocalBlockReason() == null;
+    }
+
+    // The Android VPN service checks its own always-on/lockdown status using the public API.
+    // Called on the enrollment worker, never on the main thread.
+    private void requireServiceEnrollmentPermission() throws IOException {
+        java.util.concurrent.CountDownLatch checked = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicReference<String> error = new java.util.concurrent.atomic.AtomicReference<>();
+        android.os.ResultReceiver callback = new android.os.ResultReceiver(main) {
+            @Override
+            protected void onReceiveResult(int code, Bundle data) {
+                if (code != 0) {
+                    error.set(data == null ? "无法确认 VPN 状态" : data.getString("error", "无法确认 VPN 状态"));
+                }
+                checked.countDown();
+            }
+        };
         try {
-            return NexusVpnService.canEnrollDisconnected(this, networkDataDir.getAbsolutePath());
-        } catch (RuntimeException e) {
-            return false;
+            startService(new Intent(this, NexusVpnService.class).setAction(NexusVpnService.ACTION_CHECK_ENROLLMENT)
+                .putExtra(NexusVpnService.EXTRA_ENROLLMENT_DIRECTORY, networkDataDir.getAbsolutePath())
+                .putExtra(NexusVpnService.EXTRA_SELECTION_CALLBACK, callback));
+            if (!checked.await(6, java.util.concurrent.TimeUnit.SECONDS)) throw new IOException("VPN 状态检查超时");
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IOException("VPN 状态检查已中断");
         }
+        String rejection = error.get();
+        if (rejection != null) throw new IOException(rejection);
+        if (NexusVpnService.enrollmentLocalBlockReason() != null) throw new IOException("VPN 状态已改变");
     }
 
     private void confirmNetworkEnrollment(String raw, String expected, String origin) {
         if (isFinishing() || isDestroyed()) return;
         String block = enrollingNetwork || selectingNetwork ? "另一个网络操作仍在进行，请稍后重试。"
-            : NexusVpnService.enrollmentBlockReason(this, networkDataDir.getAbsolutePath());
+            : NexusVpnService.enrollmentLocalBlockReason();
         if (block != null) {
             new AlertDialog.Builder(this).setTitle("暂不能申请入网").setMessage(block)
                 .setPositiveButton("知道了", null).show();
@@ -651,9 +673,7 @@ public class MainActivity extends Activity {
                 String json = null;
                 try {
                     NetworkProfiles store = new NetworkProfiles(getFilesDir().toPath());
-                    if (!NexusVpnService.canEnrollDisconnected(MainActivity.this, networkDataDir.getAbsolutePath())) {
-                        throw new IOException("VPN 状态已改变");
-                    }
+                    requireServiceEnrollmentPermission();
                     NetworkProfiles.StagedEnrollment stage = store.pendingEnrollment();
                     if (requested != null && (stage == null || !requested.profile.id.equals(stage.profile.id))) {
                         throw new IOException("待入网档案已经变化");
@@ -676,9 +696,7 @@ public class MainActivity extends Activity {
                         JSONObject result = reply.getJSONObject("data");
                         String joined = result.optString("verified_joined_network_id", "");
                         if (stage.expectedNetworkId.equals(joined)) {
-                            if (!NexusVpnService.canEnrollDisconnected(MainActivity.this, networkDataDir.getAbsolutePath())) {
-                                throw new IOException("连接状态已改变，断开后可重新检查已批准的申请");
-                            }
+                            requireServiceEnrollmentPermission();
                             store.commitEnrollment(stage.profile.id, joined);
                         }
                     }
@@ -798,9 +816,7 @@ public class MainActivity extends Activity {
                     public void run() {
                     String message;
                     try {
-                        if (!NexusVpnService.canEnrollDisconnected(MainActivity.this, networkDataDir.getAbsolutePath())) {
-                            throw new IOException("VPN 状态已改变");
-                        }
+                        requireServiceEnrollmentPermission();
                         boolean cleaned = new NetworkProfiles(getFilesDir().toPath()).forgetMemberProfile(expected, target.id);
                         message = cleaned ? "已忘记本机保存的网络。"
                             : "网络已从列表移除，但有本机临时文件未能清理。";
