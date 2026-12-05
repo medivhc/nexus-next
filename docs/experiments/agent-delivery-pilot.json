@@ -51,7 +51,20 @@
       "id": "pilot-001",
       "arm": "A",
       "delivered": false,
-      "timestamps": {},
+      "pr": 120,
+      "base_sha": "19f11ba0bf71d40914e7e1a8473655589d415d0c",
+      "submitted_sha": "399b9ecbfd4fdad4fc827437b90872dcdac88f9e",
+      "goal": "Eliminate the management Chromium proxy import User-Agent race without lowering its assertion",
+      "acceptance": "Current SHA's Management Chromium only passes and final delivery gate evidence recorded",
+      "scope": [
+        "apps/nexus-management/tests/proxy-engine.test.mjs"
+      ],
+      "timestamps": {
+        "started": "2026-12-05T02:12:41Z",
+        "submitted": "2026-12-05T02:12:47Z",
+        "first_useful_feedback": null,
+        "ready_to_deliver": null
+      },
       "human_reviews": null,
       "integration_rework_count": null,
       "agent_cost_units": null
