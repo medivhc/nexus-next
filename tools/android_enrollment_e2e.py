@@ -283,6 +283,18 @@ def check_profile_enrollment(stack, args, work, device, old_admin, original_rela
 
     device.shell("am", "start", "-W", "-f", "0x10008000", "-n", f"{APP}/.Automation", "--es", "action", "stop")
     wait_for("先断开旧网络的 VPN", lambda: no_vpn() and shows("未连接（VPN 未启动）"), timeout=35)
+    before_link = len(admin("enroll", "list")["records"])
+    uri = "nexus://join?invite=" + invite["invite"]
+    started = subprocess.run(
+        [device.adb_bin, "-s", device.serial, "shell",
+         shlex.join(["am", "start", "-W", "-a", "android.intent.action.VIEW", "-d", uri, APP])],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20, check=False,
+    )
+    assert started.returncode == 0, "could not open the signed invite link on Android"
+    wait_for("Android 打开扫码邀请的本地签名预览", lambda: shows("邀请签名有效"), timeout=25)
+    assert len(admin("enroll", "list")["records"]) == before_link, "opening intent must not submit an enrollment"
+    assert not device.shell("cat", pending, check=False), "opening intent must not stage an identity"
+    tap("知道了")
     tap("switch_network")
     tap("验证入网邀请")
     tap("preview_network_invite_input")

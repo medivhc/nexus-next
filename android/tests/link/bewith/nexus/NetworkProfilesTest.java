@@ -10,6 +10,15 @@ public final class NetworkProfilesTest {
     }
 
     public static void main(String[] args) throws IOException {
+        // covers: R122 — a scanned URI is only a container, never an approval or a redirect.
+        check("nxi1-ABC123".equals(NetworkInviteLink.parse("nexus://join?invite=nxi1-ABC123")), "valid link container");
+        check(NetworkInviteLink.parse("https://join?invite=nxi1-X") == null, "foreign scheme");
+        check(NetworkInviteLink.parse("nexus://join@outside?invite=nxi1-X") == null, "userinfo");
+        check(NetworkInviteLink.parse("nexus://join:80?invite=nxi1-X") == null, "custom port");
+        check(NetworkInviteLink.parse("nexus://join?invite=nxi1-X&invite=nxi1-Y") == null, "duplicate payload");
+        check(NetworkInviteLink.parse("nexus://join?invite=nxi1-X%26action%3Dstop") == null, "encoded injection");
+        check(NetworkInviteLink.parse("nexus://join?invite=nxi1-X#approve") == null, "fragment");
+        check(NetworkInviteLink.parse("nexus://join/admin?invite=nxi1-X") == null, "unexpected path");
         Path root = Files.createTempDirectory("nexus-profile-test");
         Path keySentinel = root.resolve("root_key.bin");
         Files.writeString(keySentinel, "TEST KEY SENTINEL");

@@ -37,6 +37,12 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="nexus" android:host="join" />
+            </intent-filter>
         </activity>
         <!-- 自动化脚本的入口（adb shell am start -n link.bewith.nexus/.Automation ...）：只有持有 DUMP 权限的
              调用方（adb shell、系统）能启动，第三方应用不能。MainActivity 只认从这里带进来的启停参数，

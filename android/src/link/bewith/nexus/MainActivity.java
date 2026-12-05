@@ -224,6 +224,18 @@ public class MainActivity extends Activity {
     }
 
     private void handleIncomingIntent(Intent intent, boolean isInitialCreate) {
+        if (intent != null && Intent.ACTION_VIEW.equals(intent.getAction()) && intent.getData() != null) {
+            String supplied = intent.getDataString();
+            // Never resume or publish an untrusted invite merely by opening a link.
+            intent.setData(null);
+            String invite = NetworkInviteLink.parse(supplied);
+            if (invite != null) {
+                displayNetworkInvitePreview(invite);
+            } else {
+                showVpnNote("不是有效的 Nexus 网络邀请链接。");
+            }
+            return;
+        }
         if (intent == null || !fromAutomation(intent)) {
             updateVpnCardUi();
             if (NexusVpnService.isVpnRunning()) {

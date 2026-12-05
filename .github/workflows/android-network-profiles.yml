@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - 'android/src/link/bewith/nexus/NetworkProfiles.java'
+      - 'android/src/link/bewith/nexus/NetworkInviteLink.java'
       - 'android/tests/link/bewith/nexus/NetworkProfilesTest.java'
       - '.github/workflows/android-network-profiles.yml'
 
@@ -22,5 +23,5 @@ jobs:
           set -euo pipefail
           dir=$(mktemp -d)
           trap 'rm -rf -- "$dir"' EXIT
-          javac -d "$dir" android/src/link/bewith/nexus/NetworkProfiles.java android/tests/link/bewith/nexus/NetworkProfilesTest.java
+          javac -d "$dir" android/src/link/bewith/nexus/NetworkProfiles.java android/src/link/bewith/nexus/NetworkInviteLink.java android/tests/link/bewith/nexus/NetworkProfilesTest.java
           java -cp "$dir" link.bewith.nexus.NetworkProfilesTest
