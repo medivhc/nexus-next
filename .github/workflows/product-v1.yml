@@ -148,13 +148,15 @@ jobs:
           if [[ "$RUN_ENROLLMENT_NOTICE" == true ]] || {
             [[ "$IS_PULL_REQUEST" == true ]] &&
             git diff --name-only HEAD^1 HEAD > target/product-v1-changed.txt &&
-            grep -Exq 'tools/android_enrollment_e2e\.py|android/src/link/bewith/nexus/EnrollmentNotice\.java' target/product-v1-changed.txt
+            grep -Exq 'tools/android_enrollment_e2e\.py|android/src/link/bewith/nexus/EnrollmentNotice\.java|apps/nexus-management/src/DelegatedEnrollment\.tsx' target/product-v1-changed.txt
           }; then
             cargo build --locked --release -p nexus-cli --bin nexus
             cargo build --locked --release -p nexus-fabric-iroh --example local_relay
             relay_host=$(ip -4 route get 192.0.2.1 | awk '{for(i=1;i<=NF;i++) if ($i=="src") {print $(i+1); exit}}')
             test -n "$relay_host"
-            python3 -u tools/android_enrollment_e2e.py --delegated-notice --serial emulator-5554 \
+            scenario=--delegated-approval
+            if [[ "$RUN_ENROLLMENT_NOTICE" == true ]]; then scenario=--delegated-notice; fi
+            python3 -u tools/android_enrollment_e2e.py "$scenario" --serial emulator-5554 \
               --relay-host "$relay_host" --bin target/release/nexus \
               --relay-bin target/release/examples/local_relay 2>&1 | tee target/product-v1-enrollment-notice.log || notice=$?
           fi

@@ -108,13 +108,12 @@ export function DelegatedEnrollment({ refresh, rosterRevision }: { refresh: numb
     </button>
     <Response state={devices}>
       {() => administrators.length ? <form onSubmit={(event) => void load(event)} className="actions rule-form">
-        <label className="field">签发设备
-          <select required aria-label="选择签发设备" value={signer ? signerId : ""} disabled={busy}
-            onChange={(event) => { setSignerId(event.target.value); setInbox(undefined); setSelection(undefined); setError(""); setStatus(""); }}>
-            <option value="">选择为本机授权的设备</option>
-            {administrators.map((device) => <option key={device.id} value={device.id}>{device.name}</option>)}
-          </select>
-        </label>
+        <div className="actions" role="group" aria-label="选择签发设备">
+          {administrators.map((device) => <button key={device.id} type="button" aria-pressed={device.id === signerId} disabled={busy}
+            onClick={() => { setSignerId(device.id); setInbox(undefined); setSelection(undefined); setError(""); setStatus(""); }}>
+            选择签发设备 {device.name}
+          </button>)}
+        </div>
         <button type="submit" disabled={busy || !signer}>查看委托收件箱</button>
       </form> : <p className="muted">当前名册未报告管理员设备。</p>}
     </Response>
@@ -138,7 +137,7 @@ export function DelegatedEnrollment({ refresh, rosterRevision }: { refresh: numb
         </div>
         {selection?.id === item.request_id && <form key={String(selection.approve)} onSubmit={(event) => void submit(event)}>
           {selection.approve && <label className="field">完整校验串（来自申请设备）
-            <input name="sas" type="password" autoComplete="off" maxLength={9} required disabled={busy}
+            <input name="sas" aria-label="完整校验串（来自申请设备）" type="password" autoComplete="off" maxLength={9} required disabled={busy}
               pattern="[A-Za-z0-9]{4}-[A-Za-z0-9]{4}" placeholder="XXXX-XXXX" />
           </label>}
           <div className="actions">

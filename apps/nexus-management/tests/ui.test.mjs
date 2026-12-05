@@ -461,10 +461,12 @@ test("manages enrollment invite, request, five-state queue, approve/reject/revok
     await delegated.getByText("当前名册未报告管理员设备。", { exact: true }).waitFor();
     await page.evaluate(() => { window.testSignerKnown = true; });
     await delegated.getByRole("button", { name: "刷新签发设备" }).click();
-    const signer = delegated.getByLabel("签发设备");
-    await signer.getByRole("option", { name: "signer-fixture" }).waitFor({ state: "attached" });
-    assert.deepEqual(await signer.getByRole("option").allTextContents(), ["选择为本机授权的设备", "signer-fixture"]);
-    await signer.selectOption({ label: "signer-fixture" });
+    const signers = delegated.getByRole("group", { name: "选择签发设备" });
+    const signer = signers.getByRole("button", { name: "选择签发设备 signer-fixture" });
+    await signer.waitFor();
+    assert.equal(await signers.getByRole("button").count(), 1);
+    await signer.click();
+    assert.equal(await signer.getAttribute("aria-pressed"), "true");
     assert.equal(await page.evaluate(() => window.testRequests.filter((entry) => entry.request?.operation === "enrollment_approver_inbox").length), 0);
     await delegated.getByRole("button", { name: "查看委托收件箱" }).click();
     await delegated.getByText("delegated-fixture", { exact: true }).waitFor();
