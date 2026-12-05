@@ -2,7 +2,7 @@ name: CI case cost shadow
 on:
   push:
     branches: [experiment/ci-case-cost-shadow]
-    paths: ['.github/workflows/ci-case-cost-shadow.yml', 'tools/ci_case_cost_shadow.py', 'tools/ci_l2_bundle_shadow.py', 'crates/nexus-cli/tests/l2_sim_shadow.rs']
+    paths: ['.github/workflows/ci-case-cost-shadow.yml', 'tools/ci_case_cost_shadow.py', 'tools/ci_l2_bundle_shadow.py', 'crates/nexus-cli/tests/l2_sim_shadow.rs', 'crates/nexus-*/src/**']
 
 permissions:
   contents: read
@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   baseline:
-    name: Measure original L2 work without changing required checks
+    name: Measure bundled L2 compile, inventory and test
     runs-on: ubuntu-24.04
     timeout-minutes: 48
     env:
@@ -22,18 +22,33 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - name: Free build space
+      - name: Restore or seed branch-local compiled cache
+        id: warm-cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: nexus-l2-hot-pilot-v1
+          cache-targets: true
+          cache-workspace-crates: true
+          save-if: true
+          cache-on-failure: false
+      - name: Record cache, disk and toolchain
+        env:
+          CACHE_HIT: ${{ steps.warm-cache.outputs.cache-hit }}
+        run: |
+          printf 'CI_CASE_COST_CACHE exact_hit=%s\n' "$CACHE_HIT"
+          df -h /
+          rustc -Vv
+      - name: Free build space on seed run only
+        if: steps.warm-cache.outputs.cache-hit != 'true'
         run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
           sudo docker system prune -af || true
           df -h /
-      - name: Restore dependency cache without publishing
-        uses: Swatinem/rust-cache@v2
-        with:
-          cache-targets: false
-          save-if: false
       - name: Measure bundled L2 and verify selection
         run: python3 -u tools/ci_l2_bundle_shadow.py
+      - name: Record compiled cache size before save
+        if: always()
+        run: du -sh target/debug target/debug/deps 2>/dev/null || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -42,3 +57,4 @@ jobs:
             target/ci-case-cost/
             target/cargo-timings/
           if-no-files-found: warn
+          retention-days: 5
