@@ -86,7 +86,9 @@ impl FlowRing {
     /// 返回最近 `limit` 条事件（按时间倒序，最新在前）。
     pub fn recent(&self, limit: usize) -> Vec<FlowEvent> {
         let take = if limit == 0 { self.items.len() } else { limit.min(self.items.len()) };
-        self.items.iter().rev().take(take).cloned().collect()
+        let mut recent = Vec::with_capacity(take);
+        recent.extend(self.items.iter().rev().take(take).cloned());
+        recent
     }
 
     pub fn len(&self) -> usize {
