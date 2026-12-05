@@ -79,11 +79,17 @@ def main():
         collision = [{"group": outlets[0]["group"], "host": "127.0.0.1", "port": upstreams["jp"].port,
                       "listen_port": occupied.getsockname()[1]}, outlets[1]]
         try:
-            with start_bundle(clash, {"rules": rules, "outlets": collision}, root):
+            with start_bundle(clash, nexus, {"rules": rules, "outlets": collision}, root):
                 raise AssertionError("foreign listening socket was accepted")
         except RuntimeError:
             assert not list(root.iterdir()), "failed startup must clean up the staged bundle"
-        plan, running = done.enter_context(start_bundle(clash, {"rules": rules, "outlets": outlets}, root))
+        try:
+            with start_bundle(clash, nexus, {"rules": ["MATCH,NOT-DECLARED"], "outlets": outlets}, root):
+                raise AssertionError("uncompiled routing plan started any outlets")
+        except RuntimeError as error:
+            assert "Nexus rejected" in str(error), str(error)
+            assert not list(root.iterdir()), "rejected routing plan left a partial generation"
+        plan, running = done.enter_context(start_bundle(clash, nexus, {"rules": rules, "outlets": outlets}, root))
         engines = {group.lower(): child for group, child in running.items()}
 
         data = root / "node"

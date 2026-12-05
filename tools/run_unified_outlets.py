@@ -57,16 +57,28 @@ def socks_ready(port):
 
 
 @contextmanager
-def start_bundle(binary, inventory, parent):
+def start_bundle(binary, nexus, inventory, parent):
     binary = Path(binary).resolve(strict=True)
+    nexus = Path(nexus).resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="nexus-outlet-session-", dir=parent) as workspace, ExitStack() as lifecycle:
         generation = prepare_bundle(inventory, workspace)
+        plan = generation / "routes.json"
+        env = {"HOME": workspace, "PATH": os.defpath, "LANG": "C.UTF-8"}
+        try:
+            probe = subprocess.run([str(nexus), "--data-dir", workspace, "route", "preview-unified", str(plan), "--json"],
+                                   env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                   text=True, timeout=15, check=False)
+            preview = json.loads(probe.stdout) if probe.returncode == 0 else {}
+        except (ValueError, subprocess.TimeoutExpired):
+            preview = {}
+        if not isinstance(preview, dict) or preview.get("dry_run") is not True or preview.get("active") is not False:
+            raise RuntimeError("Nexus rejected this static routing plan")
         processes = {}
         for outlet in inventory["outlets"]:
             group = outlet["group"]
             directory = generation / group
             child = subprocess.Popen([str(binary), "-d", str(directory), "-f", str(directory / "fixed.yaml")],
-                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                     env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             lifecycle.callback(stop, child)
             processes[group] = child
         deadline = time.monotonic() + 12
@@ -85,6 +97,7 @@ def start_bundle(binary, inventory, parent):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--clash-rs", type=Path, required=True)
+    parser.add_argument("--nexus", type=Path, required=True)
     parser.add_argument("inventory", type=Path)
     parser.add_argument("private_directory", type=Path)
     args = parser.parse_args()
@@ -97,7 +110,7 @@ def main():
     signal.signal(signal.SIGTERM, request_stop)
     signal.signal(signal.SIGINT, request_stop)
     try:
-        with start_bundle(args.clash_rs, read_inventory(args.inventory), args.private_directory) as (plan, processes):
+        with start_bundle(args.clash_rs, args.nexus, read_inventory(args.inventory), args.private_directory) as (plan, processes):
             if not stopping:
                 print(json.dumps({"listeners_ready": True, "plan": str(plan), "routes_activated": False}), flush=True)
             # A later outage stays isolated; do not stop another healthy outlet
