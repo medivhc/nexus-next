@@ -1169,6 +1169,17 @@ pub enum CtlRequest {
         expected: Vec<nexus_net_core::dns_policy::DnsRule>,
         change: DnsRuleChange,
     },
+    /// Append-only owner compare-and-swap for explicit local fault-test rules.
+    HttpFaultRulesChangeIfUnchanged {
+        expected: Vec<nexus_net_core::http_rewrite::HttpRule>,
+        change: HttpFaultRuleChange,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HttpFaultRuleChange {
+    Add(nexus_net_core::http_rewrite::HttpRule),
+    Remove { id: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

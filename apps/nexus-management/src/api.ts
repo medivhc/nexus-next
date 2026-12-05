@@ -418,10 +418,14 @@ export interface DnsEditPreview {
 }
 
 export type HttpDebugRule = { id: string; host: string; enabled: boolean;
-  kind: "map_local" | "fault" | "redirect" | "headers"; status: number | null };
+  kind: "map_local" | "fault" | "redirect" | "headers"; status: number | null; editable?: boolean };
+
+export type HttpFaultEdit = { kind: "add"; id: string; host: string; path: string; status: number } | { kind: "remove"; id: string };
 
 type Commands = {
   http_debug_rules: { args: {}; result: { rules: HttpDebugRule[] } };
+  http_fault_preview: { args: { draft: HttpFaultEdit }; result: { preview: string; rule: HttpDebugRule; path: string } };
+  http_fault_apply: { args: { draft: HttpFaultEdit; preview: string }; result: { applied: true } };
   http_debug_preview: { args: { host: string; path: string }; result: { source: "predicted"; match: HttpDebugRule | null } };
   devices: { args: {}; result: { devices: Device[]; readAt: number | null } };
   paths: { args: { device: string }; result: { paths: Path[]; readAt: number | null } };

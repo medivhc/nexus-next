@@ -327,3 +327,32 @@ scenario! {
         assert!(query(&ctl, preview("/v1/item?token=no")).await.is_err());
     },
 }
+
+scenario! {
+    name: native_http_fault_changes_are_confirmed_scoped_and_atomic,
+    covers: "R109",
+    nodes: ["laptop"],
+    sim: (pending "uses the native owner control socket"),
+    real: yes,
+    run: |w: World| async move {
+        let ctl = UnixCtl::new(&w.data_dir("laptop"), None);
+        let preview = |draft| request(json!({"operation":"http_fault_preview","draft":draft}));
+        let apply = |draft, key: &str| request(json!({"operation":"http_fault_apply","draft":draft,"preview":key}));
+        let fault = |id: &str, host: &str| json!({"kind":"add","id":id,"host":host,"path":"/v1/","status":503});
+        assert!(query(&ctl, preview(fault("unsafe", "example.com"))).await.is_err());
+        let first = fault("first", "example.test");
+        let candidate = query(&ctl, preview(first.clone())).await.unwrap();
+        assert_eq!(query(&ctl, request(json!({"operation":"http_debug_rules"}))).await.unwrap()["rules"], json!([]));
+        let second = fault("second", "other.test");
+        let other = query(&ctl, preview(second.clone())).await.unwrap();
+        query(&ctl, apply(second, other["preview"].as_str().unwrap())).await.unwrap();
+        assert_eq!(query(&ctl, apply(first.clone(), candidate["preview"].as_str().unwrap())).await.unwrap_err().code, "preview_stale");
+        let fresh = query(&ctl, preview(first.clone())).await.unwrap();
+        query(&ctl, apply(first.clone(), fresh["preview"].as_str().unwrap())).await.unwrap();
+        assert!(query(&ctl, preview(first)).await.is_err());
+        let remove = json!({"kind":"remove","id":"first"});
+        let deletion = query(&ctl, preview(remove.clone())).await.unwrap();
+        query(&ctl, apply(remove, deletion["preview"].as_str().unwrap())).await.unwrap();
+        assert_eq!(query(&ctl, request(json!({"operation":"http_debug_rules"}))).await.unwrap()["rules"].as_array().unwrap()[0]["id"], "second");
+    },
+}

@@ -43,6 +43,13 @@ pub enum DnsEdit {
 
 /// UI code can send these requests, never an arbitrary control protocol message.
 #[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum HttpFaultEdit {
+    Add { id: String, host: String, path: String, status: u16 },
+    Remove { id: String },
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     Devices {},
@@ -53,6 +60,8 @@ pub enum Request {
     RoutePreview { target: String },
     DnsRules {},
     HttpDebugRules {},
+    HttpFaultPreview { draft: HttpFaultEdit },
+    HttpFaultApply { draft: HttpFaultEdit, preview: String },
     HttpDebugPreview { host: String, path: String },
     LocalDnsProbe { domain: String },
     DnsChangePreview { change: DnsEdit },
@@ -321,6 +330,17 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
         }
         Request::DnsRules {} => CtlRequest::DnsRuleList,
         Request::HttpDebugRules {} => CtlRequest::HttpRuleList,
+        Request::HttpFaultPreview { draft } => return http_fault_preview(ctl, draft).await.map(|(_, _, value)| value),
+        Request::HttpFaultApply { draft, preview } => {
+            let (expected, change, current) = http_fault_preview(ctl, draft).await?;
+            if current["preview"] != preview {
+                return Err(Error::new("preview_stale", "HTTP 规则已改变，请重新预览"));
+            }
+            return match call_local(ctl, CtlRequest::HttpFaultRulesChangeIfUnchanged { expected, change }).await? {
+                CtlResponse::Ok => Ok(json!({"applied": true})),
+                _ => Err(Error::new("invalid_state", "未能确认 HTTP 调试规则保存，请刷新")),
+            };
+        }
         Request::HttpDebugPreview { host, path } => {
             let host = dns_domain(&host)?.to_ascii_lowercase();
             if path.len() > 1024 || !path.starts_with('/') || path.starts_with("//")
@@ -1309,6 +1329,45 @@ async fn dns_change_preview<C: Ctl>(
     Ok((expected, change, preview))
 }
 
+async fn http_fault_preview<C: Ctl>(
+    ctl: &C, draft: HttpFaultEdit,
+) -> Result<(Vec<nexus_net_core::http_rewrite::HttpRule>, nexus_wire::HttpFaultRuleChange, Value), Error> {
+    use nexus_net_core::http_rewrite::{HttpAction, HttpRule};
+    use nexus_wire::HttpFaultRuleChange;
+    let CtlResponse::HttpRules(expected) = call_local(ctl, CtlRequest::HttpRuleList).await? else {
+        return Err(Error::new("invalid_state", "无法读取本机 HTTP 调试规则"));
+    };
+    let (change, row) = match draft {
+        HttpFaultEdit::Add { id, host, path, status } => {
+            let id = identifier(id)?;
+            let host = dns_domain(&host)?.to_ascii_lowercase();
+            if !host.ends_with(".test") || !(400..=599).contains(&status)
+                || path.len() > 1024 || !path.starts_with('/') || path.starts_with("//")
+                || !path.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b'?' | b'#' | b'\\'))
+                || expected.iter().any(|old| old.id == id)
+            {
+                return Err(Error::new("invalid_input", "请用精确 .test 域名、普通路径、新编号和 400–599 状态码"));
+            }
+            let matcher = Matcher::parse_domain_exact(&host).map_err(|msg| Error::new("invalid_input", msg))?;
+            let row = HttpRule { id, host: matcher, path_prefix: path, enabled: true,
+                action: HttpAction::FaultInject { status, reason: String::new(), body: format!("injected fault {status}") } };
+            (HttpFaultRuleChange::Add(row.clone()), row)
+        }
+        HttpFaultEdit::Remove { id } => {
+            let row = expected.iter().find(|row| row.id == id && http_debug_rule(row)["editable"] == true)
+                .ok_or_else(|| Error::new("invalid_input", "只能删除 .test 精确域名故障规则"))?.clone();
+            (HttpFaultRuleChange::Remove { id }, row)
+        }
+    };
+    let mut hasher = DefaultHasher::new();
+    serde_json::to_vec(&(&expected, &change))
+        .map_err(|_| Error::new("internal", "无法生成 HTTP 调试预览"))?
+        .hash(&mut hasher);
+    let summary = json!({ "preview": format!("{:016x}", hasher.finish()), "rule": http_debug_rule(&row),
+        "path": row.path_prefix.split(['?', '#']).next().unwrap_or("/") });
+    Ok((expected, change, summary))
+}
+
 fn http_debug_rule(rule: &nexus_net_core::http_rewrite::HttpRule) -> Value {
     use nexus_net_core::http_rewrite::HttpAction;
     let (kind, status) = match &rule.action {
@@ -1317,7 +1376,10 @@ fn http_debug_rule(rule: &nexus_net_core::http_rewrite::HttpRule) -> Value {
         HttpAction::RedirectTarget { .. } => ("redirect", None),
         HttpAction::ModifyRequestHeaders { .. } => ("headers", None),
     };
-    json!({ "id": rule.id, "host": rule.host.to_string(), "enabled": rule.enabled, "kind": kind, "status": status })
+    let host = rule.host.to_string();
+    let editable = host.starts_with("exact:") && host.ends_with(".test") && kind == "fault"
+        && status.is_some_and(|value| (400..=599).contains(&value));
+    json!({ "id": rule.id, "host": host, "enabled": rule.enabled, "kind": kind, "status": status, "editable": editable })
 }
 
 fn dns_domain(domain: &str) -> Result<String, Error> {

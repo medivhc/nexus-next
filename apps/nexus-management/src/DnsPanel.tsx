@@ -1,7 +1,7 @@
 import { useState } from "react";
 import type { FormEvent } from "react";
 import { errorText, query } from "./api";
-import type { DnsAction, DnsDecision, DnsEdit, DnsEditPreview, HttpDebugRule, LocalDnsAnswer } from "./api";
+import type { DnsAction, DnsDecision, DnsEdit, DnsEditPreview, HttpDebugRule, HttpFaultEdit, LocalDnsAnswer } from "./api";
 import { Response, useRequest } from "./shared/request";
 import type { Load } from "./shared/request";
 
@@ -74,7 +74,43 @@ function DnsRuntimeProbe() {
 }
 
 function HttpDebugPanel({ refresh }: { refresh: number }) {
-  const rules = useRequest(() => query("http_debug_rules", {}), [refresh]);
+  const [version, setVersion] = useState(0);
+  const rules = useRequest(() => query("http_debug_rules", {}), [refresh, version]);
+  const [fault, setFault] = useState<{ draft: HttpFaultEdit; view: { preview: string; rule: HttpDebugRule; path: string } }>();
+  const [faultMessage, setFaultMessage] = useState("");
+  const [faultError, setFaultError] = useState("");
+  const [savingFault, setSavingFault] = useState(false);
+
+  async function prepareFault(draft: HttpFaultEdit) {
+    if (savingFault || fault || rules.error || rules.refreshing) return;
+    setSavingFault(true);
+    setFaultMessage("");
+    setFaultError("");
+    try {
+      setFault({ draft, view: await query("http_fault_preview", { draft }) });
+    } catch (error) {
+      setFaultError(errorText(error));
+    } finally {
+      setSavingFault(false);
+    }
+  }
+
+  async function applyFault() {
+    if (!fault || savingFault) return;
+    setSavingFault(true);
+    setFaultError("");
+    try {
+      const result = await query("http_fault_apply", { draft: fault.draft, preview: fault.view.preview });
+      if (!result.applied) throw new Error("未确认保存故障规则");
+      setFaultMessage(fault.draft.kind === "remove" ? "已移除故障规则。" : "已保存故障规则。");
+    } catch (error) {
+      setFaultError(errorText(error));
+    } finally {
+      setFault(undefined);
+      setSavingFault(false);
+      setVersion((n) => n + 1);
+    }
+  }
   const [preview, setPreview] = useState<Load<{ match: HttpDebugRule | null }>>({});
   const [busy, setBusy] = useState(false);
   function description(rule: HttpDebugRule) {
@@ -100,7 +136,30 @@ function HttpDebugPanel({ refresh }: { refresh: number }) {
     <p className="muted">仅预览显式 HTTP 代理的规则。不会发请求、改配置或解密 HTTPS；匹配不代表实际放行。不显示模拟响应正文、请求头值或转发目标。</p>
     <Response state={rules}>{({ rules: entries }) => !entries.length ? <p>没有 HTTP 调试规则。</p> :
       <ul className="rule-list">{entries.map((entry) =>
-        <li key={entry.id}>{entry.id} · {entry.host} · {description(entry)}{entry.enabled ? "" : " · 已停用"}</li>)}</ul>}</Response>
+        <li key={entry.id}>{entry.id} · {entry.host} · {description(entry)}{entry.enabled ? "" : " · 已停用"}
+          {entry.editable && <button type="button" disabled={savingFault || !!fault || !!rules.refreshing || !!rules.error}
+            onClick={() => void prepareFault({ kind: "remove", id: entry.id })}>移除 {entry.id}</button>}
+        </li>)}</ul>}</Response>
+    <form className="actions rule-form" onSubmit={(event) => {
+      event.preventDefault();
+      const data = new FormData(event.currentTarget);
+      void prepareFault({ kind: "add", id: String(data.get("id") ?? ""), host: String(data.get("host") ?? ""),
+        path: String(data.get("path") ?? ""), status: Number(data.get("status")) });
+    }}>
+      <label className="field">故障编号<input name="id" required maxLength={128} /></label>
+      <label className="field">测试域名<input name="host" required maxLength={253} placeholder="api.example.test" /></label>
+      <label className="field">测试路径<input name="path" required maxLength={1024} defaultValue="/" /></label>
+      <label className="field">模拟状态码<input name="status" type="number" required min={400} max={599} defaultValue={503} /></label>
+      <button type="submit" disabled={savingFault || !!fault || !!rules.refreshing || !!rules.error}>预览故障规则</button>
+    </form>
+    {fault && <div className="notice" role="group" aria-label="确认故障规则改动">
+      <p>{fault.draft.kind === "remove" ? "移除" : "新增"} {fault.view.rule.id} · {fault.view.rule.host} · {fault.view.path} · {description(fault.view.rule)}</p>
+      <p>仅本机显式 HTTP 代理，限 .test 精确域名。</p>
+      <button type="button" disabled={savingFault} onClick={() => void applyFault()}>确认故障规则改动</button>{" "}
+      <button type="button" disabled={savingFault} onClick={() => setFault(undefined)}>取消故障改动</button>
+    </div>}
+    {faultMessage && <p role="status">{faultMessage}</p>}
+    {faultError && <p role="alert">{faultError}</p>}
     <form className="actions rule-form" onSubmit={(event) => void inspect(event)} onChange={() => { if (!busy) setPreview({}); }}>
       <label className="field">HTTP 域名<input required name="host" maxLength={253} disabled={busy} /></label>
       <label className="field">HTTP 路径<input required name="path" defaultValue="/" maxLength={1024} disabled={busy} /></label>
