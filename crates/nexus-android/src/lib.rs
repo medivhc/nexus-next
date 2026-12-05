@@ -7,6 +7,7 @@
 //! 这里有 unsafe：JNI 导出函数要求不改名（`no_mangle`），网卡来自一个原始文件描述符。
 
 mod dns_probe;
+mod network_invite;
 mod management;
 mod managed_platform;
 pub mod policy_notice;
@@ -770,6 +771,10 @@ fn route_explain_json(data_dir: &std::path::Path, target: &str) -> String {
                 nexus_wire::RouteExplanation::Default { outbound } => {
                     format!("目标 {normalized} → 未命中规则，走默认动作：{outbound}")
                 }
+                nexus_wire::RouteExplanation::Unified { index, outbound } => match index {
+                    Some(i) => format!("目标 {normalized} → {outbound}（统一分流第 {i} 条）"),
+                    None => format!("目标 {normalized} → {outbound}（统一分流终止 MATCH）"),
+                },
                 // 这里的请求不带应用，按理不会回这两种；照实显示。
                 nexus_wire::RouteExplanation::AppDomain { app, index, rule, .. } => {
                     format!("目标 {normalized} → {}（{app} 的应用规则第 {index} 条：{}）", rule.outbound, rule.matcher)
