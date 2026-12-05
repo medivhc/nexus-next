@@ -299,7 +299,10 @@ test("manages enrollment invite, request, five-state queue, approve/reject/revok
           const { request, id } = envelope;
           window.testRequests.push(envelope);
           const reply = { id, ok: true, data: null };
-          if (request.operation === "enrollment_grant_set") {
+          if (request.operation === "devices") {
+            reply.data = window.testSignerKnown ? data.devices :
+              { ...data.devices, devices: data.devices.devices.filter((device) => device.role !== "admin") };
+          } else if (request.operation === "enrollment_grant_set") {
             if (!request.confirmed || request.device_id !== "member-id") throw new Error("unexpected grant");
             data.enrollment_grants.grants = request.days == null ? [] : [
               { device_id: "member-id", device: "member-fixture", expires_at: Date.now() + request.days * 86400000 }
@@ -453,6 +456,9 @@ test("manages enrollment invite, request, five-state queue, approve/reject/revok
     await grants.getByRole("button", { name: "确认撤销审批权" }).click();
     await grants.getByText("已撤销入网审批权。").waitFor();
     const delegated = page.getByRole("region", { name: "受委托审批普通设备" });
+    await delegated.getByText("当前名册未报告管理员设备。", { exact: true }).waitFor();
+    await page.evaluate(() => { window.testSignerKnown = true; });
+    await delegated.getByRole("button", { name: "刷新签发设备" }).click();
     const signer = delegated.getByLabel("签发设备");
     await signer.getByRole("option", { name: "signer-fixture" }).waitFor({ state: "attached" });
     assert.deepEqual(await signer.getByRole("option").allTextContents(), ["选择为本机授权的设备", "signer-fixture"]);

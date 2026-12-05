@@ -709,7 +709,7 @@ export function EnrollmentPanel({ refresh }: { refresh: number }) {
       </section>
 
       <EnrollmentGrants refresh={refresh} />
-      <DelegatedEnrollment refresh={refresh} />
+      <DelegatedEnrollment refresh={refresh} rosterRevision={reloadTick} />
       <section className="panel" aria-label="入网与发现审计日志">
         <h2>审计日志</h2>
         {listData?.audit?.length ? (

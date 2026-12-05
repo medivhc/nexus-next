@@ -295,6 +295,7 @@ def check_delegated_notice(stack, args, work, device, r_url, disc_url, admin, in
         size = device.shell("wm", "size")
         width, height = map(int, re.findall(r"(\d+)x(\d+)", size)[-1])
         label = lambda value: "选择签发设备" in value or "选择为本机授权的设备" in value
+        refreshed_signers = False
         diagnostics = {"panel": False, "no_admin": False, "picker": False}
         for _ in range(10):
             tree = device.ui()
@@ -305,6 +306,10 @@ def check_delegated_notice(stack, args, work, device, r_url, disc_url, admin, in
                 diagnostics["picker"] |= any(label(token) for token in tokens)
             if device.tap(tree, label):
                 break
+            if not refreshed_signers and device.tap(tree, lambda value: value == "刷新签发设备"):
+                refreshed_signers = True
+                time.sleep(0.8)
+                continue
             device.shell("input", "swipe", width // 2, height * 4 // 5, width // 2, height * 2 // 5, 400)
         else:
             roles = [row.get("role") for row in device.nexus("ls").get("devices", [])]

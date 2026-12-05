@@ -9,8 +9,9 @@ const android = location.origin === "https://appassets.androidplatform.net";
 type Inbox = Awaited<ReturnType<typeof readInbox>>;
 const readInbox = (signer: string) => query("enrollment_approver_inbox", { signer });
 
-export function DelegatedEnrollment({ refresh }: { refresh: number }) {
-  const devices = useRequest(() => query("devices", {}), [refresh]);
+export function DelegatedEnrollment({ refresh, rosterRevision }: { refresh: number; rosterRevision: number }) {
+  const [reloadSigners, setReloadSigners] = useState(0);
+  const devices = useRequest(() => query("devices", {}), [refresh, rosterRevision, reloadSigners]);
   const administrators = (devices.refreshing || devices.error ? [] : devices.value?.devices ?? [])
     .filter((device) => device.role === "admin");
   const [signerId, setSignerId] = useState("");
@@ -102,6 +103,9 @@ export function DelegatedEnrollment({ refresh }: { refresh: number }) {
   return <section className="panel" aria-label="受委托审批普通设备">
     <h2>受委托审批普通设备</h2>
     <p className="muted">需先由管理员给本设备授权。由在线签发设备签发入网，手机不保存网络根密钥。</p>
+    <button type="button" disabled={busy || devices.refreshing} onClick={() => setReloadSigners((n) => n + 1)}>
+      刷新签发设备
+    </button>
     <Response state={devices}>
       {() => administrators.length ? <form onSubmit={(event) => void load(event)} className="actions rule-form">
         <label className="field">签发设备
