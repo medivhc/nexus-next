@@ -50,6 +50,12 @@ import org.json.JSONObject;
 public class NexusVpnService extends VpnService {
     static final String ACTION_START = "link.bewith.nexus.START";
     static final String ACTION_STOP = "link.bewith.nexus.STOP";
+    static final String ACTION_SELECT_NETWORK = "link.bewith.nexus.SELECT_NETWORK";
+    static final String ACTION_CHECK_ENROLLMENT = "link.bewith.nexus.CHECK_ENROLLMENT";
+    static final String EXTRA_ENROLLMENT_DIRECTORY = "enrollment_directory";
+    static final String EXTRA_EXPECTED_NETWORK = "expected_network";
+    static final String EXTRA_TARGET_NETWORK = "target_network";
+    static final String EXTRA_SELECTION_CALLBACK = "selection_callback";
     static final String VPN_ENABLED = "vpn_enabled";
     /** 按应用选出口（#43）：SharedPreferences 里 `app_route:<包名>` → 出口设备名或 SOCKS5 地址。 */
     static final String APP_ROUTE_PREFIX = "app_route:";
@@ -175,6 +181,20 @@ public class NexusVpnService extends VpnService {
     private static native boolean nativeRuntimeAlive();
 
     private ParcelFileDescriptor tun;
+    private volatile NetworkProfiles.Selection profile;
+    private static volatile NetworkProfiles.Selection runningProfile;
+
+    static File runningProfileDirectory(String profileId) {
+        NetworkProfiles.Selection current = runningProfile;
+        return current != null && current.profile.id.equals(profileId)
+            ? current.dataDir.toFile() : null;
+    }
+
+    private File profileDirectory() {
+        if (profile == null) throw new IllegalStateException("当前网络身份未就绪");
+        return profile.dataDir.toFile();
+    }
+
     /** 审批通知（M12.3）：VPN 运行时轮询。 */
     private ApprovalNotifier approvals;
     private PolicyNotifier policyNotices;
@@ -236,6 +256,12 @@ public class NexusVpnService extends VpnService {
     @Override
     public synchronized int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
+        if (ACTION_CHECK_ENROLLMENT.equals(action)) {
+            return checkEnrollmentPolicy(intent, startId);
+        }
+        if (ACTION_SELECT_NETWORK.equals(action)) {
+            return selectDisconnectedNetwork(intent, startId);
+        }
         if (ACTION_STOP.equals(action)) {
             settings(this).edit().putBoolean(VPN_ENABLED, false).apply();
             shutdown();
@@ -244,6 +270,10 @@ public class NexusVpnService extends VpnService {
         }
         if (ACTION_POWER_MODE.equals(action)) {
             String requested = intent.getStringExtra("power_mode");
+            if (profile == null) {
+                stopSelf();
+                return START_NOT_STICKY;
+            }
             if (requested != null) {
                 applyPowerMode(requested, true);
             }
@@ -299,6 +329,18 @@ public class NexusVpnService extends VpnService {
             stopSelf();
             return START_NOT_STICKY;
         }
+        if (profile == null) {
+            try {
+                profile = new NetworkProfiles(getFilesDir().toPath()).activeSelection();
+            } catch (IOException e) {
+                startError = "无法读取当前网络身份，未启动 VPN";
+                Log.w(TAG, startError, e);
+                foreground();
+                stopForeground(true);
+                stopSelf();
+                return START_NOT_STICKY;
+            }
+        }
         if (pendingStart == null) {
             foreground();
         }
@@ -314,7 +356,8 @@ public class NexusVpnService extends VpnService {
             main.postDelayed(pendingStart, 100);
             return START_STICKY;
         }
-        String name = intent != null && intent.getStringExtra("name") != null ? intent.getStringExtra("name") : defaultName();
+        String name = !profile.profile.deviceName.isEmpty() ? profile.profile.deviceName
+            : intent != null && intent.getStringExtra("name") != null ? intent.getStringExtra("name") : defaultName();
         String relay = intent != null && intent.getStringExtra("relay") != null ? intent.getStringExtra("relay") : "default";
         boolean discovery = intent == null || intent.getBooleanExtra("discovery", true);
         String powerMode = resolvePowerMode(intent);
@@ -324,6 +367,91 @@ public class NexusVpnService extends VpnService {
             return START_NOT_STICKY;
         }
         return START_STICKY;
+    }
+
+    /** Selection never disconnects a VPN and never modifies system VPN settings. */
+    @SuppressWarnings("deprecation")
+    private int selectDisconnectedNetwork(Intent intent, int startId) {
+        android.os.ResultReceiver callback = intent.getParcelableExtra(EXTRA_SELECTION_CALLBACK);
+        boolean running = sRunning || tun != null || pendingStart != null || pendingRestart != null
+            || nativeRuntimeAlive() || nativeStopping();
+        String error = null;
+        try {
+            if (callback == null) error = "无效的网络选择请求";
+            else if (running) error = "VPN 还在运行或正在退出，断开后再选择网络";
+            else if (Build.VERSION.SDK_INT < 29 || isAlwaysOn() || isLockdownEnabled()) {
+                error = "当前 Android 或系统 VPN 设置不允许切换网络";
+            } else {
+                NetworkProfiles store = new NetworkProfiles(getFilesDir().toPath());
+                NetworkProfiles.Selection current = store.activeSelection();
+                String expected = intent.getStringExtra(EXTRA_EXPECTED_NETWORK);
+                String target = intent.getStringExtra(EXTRA_TARGET_NETWORK);
+                if (!current.profile.id.equals(expected)) throw new IOException("当前网络已经改变，请重新选择");
+                File destination = store.dataDir(target).toFile();
+                if (isManagedProfile(current.dataDir.toString()) || isManagedProfile(destination.getAbsolutePath())) {
+                    error = "受管理的 VPN 不支持在这里切换，请联系网络管理员";
+                } else {
+                    store.commitActive(expected, target);
+                    profile = null;
+                    approvals = null;
+                    policyNotices = null;
+                }
+            }
+        } catch (IOException | RuntimeException e) {
+            Log.w(TAG, "网络选择失败", e);
+            error = "无法选择这个网络，原选择未改变";
+        }
+        if (!running) stopSelfResult(startId);
+        if (callback != null) {
+            android.os.Bundle result = new android.os.Bundle();
+            if (error != null) result.putString("error", error);
+            callback.send(error == null ? 0 : 1, result);
+        }
+        return running ? START_STICKY : START_NOT_STICKY;
+    }
+
+    static String enrollmentLocalBlockReason() {
+        if (Build.VERSION.SDK_INT < 29) return "此 Android 版本不支持在这里申请第二个网络。";
+        if (getVpnState() != STATE_DISCONNECTED || nativeRuntimeAlive() || nativeStopping()) {
+            return "请先断开 VPN，等它完全退出后重试。";
+        }
+        return null;
+    }
+
+    private int checkEnrollmentPolicy(Intent intent, int startId) {
+        android.os.ResultReceiver callback = intent.getParcelableExtra(EXTRA_SELECTION_CALLBACK);
+        String error = enrollmentLocalBlockReason();
+        boolean running = error != null && getVpnState() != STATE_DISCONNECTED;
+        try {
+            if (error == null) {
+                File selected = new NetworkProfiles(getFilesDir().toPath()).activeSelection().dataDir.toFile();
+                if (!selected.getAbsolutePath().equals(intent.getStringExtra(EXTRA_ENROLLMENT_DIRECTORY))) {
+                    error = "当前网络已经改变；本机没有提交这个操作。";
+                } else if (isAlwaysOn() || isLockdownEnabled()
+                        || android.provider.Settings.Secure.getInt(getContentResolver(), "always_on_vpn_lockdown", 0) != 0) {
+                    error = "系统正在使用始终开启或锁定 VPN；本机没有提交这个操作。";
+                } else if (isManagedProfile(selected.getAbsolutePath())) {
+                    error = "此 VPN 由管理员管理；本机没有提交这个操作。";
+                }
+            }
+        } catch (IOException | RuntimeException unavailable) {
+            error = "无法确认当前 VPN 的系统设置或管理策略；本机没有提交这个操作。";
+        }
+        if (!running && getVpnState() == STATE_DISCONNECTED && !nativeRuntimeAlive() && !nativeStopping()) {
+            stopSelfResult(startId);
+        }
+        if (callback != null) {
+            android.os.Bundle result = new android.os.Bundle();
+            if (error != null) result.putString("error", error);
+            callback.send(error == null ? 0 : 1, result);
+        }
+        return running ? START_STICKY : START_NOT_STICKY;
+    }
+
+    private static boolean isManagedProfile(String dataDir) {
+        // Check both persisted capture and application policy, without resetting either.
+        return !"null".equals(nativeManagedCapturePlan(dataDir, true))
+            || nativeManagedCapturePackages(dataDir).length != 0;
     }
 
     private synchronized void startLocalRebuildWhenReady() {
@@ -336,7 +464,7 @@ public class NexusVpnService extends VpnService {
         }
         pendingStart = null;
         try {
-            nativeResetManagedCapture(getFilesDir().getAbsolutePath());
+            nativeResetManagedCapture(profileDirectory().getAbsolutePath());
         } catch (RuntimeException e) {
             startError = e.getMessage();
             Log.w(TAG, "保留现有受管 VPN 接管范围", e);
@@ -374,12 +502,13 @@ public class NexusVpnService extends VpnService {
                 recoverManagedCapture(captureGeneration, e.toString());
             }
             watchNetworks(powerMode);
+            runningProfile = profile;
             if (approvals == null) {
-                approvals = new ApprovalNotifier(this);
+                approvals = new ApprovalNotifier(this, profile);
             }
             approvals.start();
             if (policyNotices == null) {
-                policyNotices = new PolicyNotifier(this);
+                policyNotices = new PolicyNotifier(this, profile);
             }
             policyNotices.start();
             startStatus();
@@ -398,7 +527,7 @@ public class NexusVpnService extends VpnService {
     }
 
     private CaptureState readManagedCapturePlan(boolean allowActivation) throws JSONException {
-        String raw = nativeManagedCapturePlan(getFilesDir().getAbsolutePath(), allowActivation);
+        String raw = nativeManagedCapturePlan(profileDirectory().getAbsolutePath(), allowActivation);
         if (raw.equals("null")) {
             return null;
         }
@@ -423,7 +552,7 @@ public class NexusVpnService extends VpnService {
             Log.w(TAG, "保留受管应用的 VPN 接管，排除名单与生效策略冲突");
         }
         boolean strictApps = plan == null ? (!appRoutes.isEmpty() || !managedPackages.isEmpty()) : plan.strictApps;
-        boolean proxyEngine = NexusCore.nativeProxyEngineEnabled(getFilesDir().getAbsolutePath());
+        boolean proxyEngine = NexusCore.nativeProxyEngineEnabled(profileDirectory().getAbsolutePath());
         boolean fullCapture = plan == null ? (strictApps || proxyEngine) : (plan.full || proxyEngine);
         if (strictApps && Build.VERSION.SDK_INT < 29) {
             throw new IllegalArgumentException("按应用选出口需要 Android 10 或更高版本");
@@ -466,7 +595,7 @@ public class NexusVpnService extends VpnService {
             nativeLibDir = "";
         }
         // 蜂窝网络按电源模式保持（R104），不用核心的流量采样，所以 adaptiveCellular 为 false。
-        nativeStart(getFilesDir().getAbsolutePath(), lastName, ownedFd, lastRelay, lastDiscovery, lastRendezvous,
+        nativeStart(profileDirectory().getAbsolutePath(), lastName, ownedFd, lastRelay, lastDiscovery, lastRendezvous,
             capture.full, capture.strictApps, false, capture.activating ? captureGeneration : 0, nativeLibDir);
         sRunning = true;
         setVpnState(STATE_CONNECTED);
@@ -585,7 +714,7 @@ public class NexusVpnService extends VpnService {
 
     private Set<String> managedCapturePackages() {
         Set<String> result = new HashSet<>();
-        Collections.addAll(result, nativeManagedCapturePackages(getFilesDir().getAbsolutePath()));
+        Collections.addAll(result, nativeManagedCapturePackages(profileDirectory().getAbsolutePath()));
         return result;
     }
 
@@ -820,13 +949,13 @@ public class NexusVpnService extends VpnService {
         if (intent != null && intent.hasExtra("multipath")) {
             return intent.getBooleanExtra("multipath", false) ? "realtime" : "balanced";
         }
-        String saved = readSmallFile(new File(getFilesDir(), POWER_MODE_FILE)).trim();
+        String saved = readSmallFile(new File(profileDirectory(), POWER_MODE_FILE)).trim();
         return saved.isEmpty() ? "balanced" : saved;
     }
 
     /** 绕过 VPN 的应用（R103 的名单，归一化后，含自己）。按应用选出口时用来检查两者是否冲突。 */
     private Set<String> bypassPackages() {
-        String raw = readSmallFile(new File(getFilesDir(), BYPASS_FILE));
+        String raw = readSmallFile(new File(profileDirectory(), BYPASS_FILE));
         String effective = NexusCore.nativeEffectiveBypass(getPackageName(), raw);
         Set<String> out = new HashSet<>();
         if (effective != null) {
@@ -943,7 +1072,7 @@ public class NexusVpnService extends VpnService {
         boolean wantCellular = NexusCore.nativeShouldKeepCellular(normalized);
         sPowerMode = wantCellular ? "realtime" : ("powersave".equals(normalized) ? "powersave" : "balanced");
         if (persist) {
-            writeSmallFile(new File(getFilesDir(), POWER_MODE_FILE), sPowerMode);
+            writeSmallFile(new File(profileDirectory(), POWER_MODE_FILE), sPowerMode);
         }
         if (cm == null) {
             return;
@@ -1058,6 +1187,7 @@ public class NexusVpnService extends VpnService {
     private synchronized void shutdown() {
         cancelPendingStart();
         stopStatus();
+        runningProfile = null;
         sRunning = false;
         EnrollmentNotice.stop();
         setVpnState(STATE_DISCONNECTED);
@@ -1129,7 +1259,7 @@ public class NexusVpnService extends VpnService {
         NotificationManager nm = getSystemService(NotificationManager.class);
         nm.createNotificationChannel(new NotificationChannel(STATUS_CHANNEL, "Nexus", NotificationManager.IMPORTANCE_LOW));
         // 刚启动时还不知道连没连上（R147）：之后由状态刷新改成真实状态。
-        boolean proxyEngine = NexusCore.nativeProxyEngineEnabled(getFilesDir().getAbsolutePath());
+        boolean proxyEngine = profile != null && NexusCore.nativeProxyEngineEnabled(profileDirectory().getAbsolutePath());
         String statusText = proxyEngine ? "正在连接… · 本地代理引擎托管中" : "正在连接…";
         Notification n = statusNotification(statusText, "info");
         Log.i(TAG, "通知：" + statusText);
@@ -1239,7 +1369,7 @@ public class NexusVpnService extends VpnService {
                 networkBack = false;
                 trigger = "network_available";
             }
-            String dataDir = getFilesDir().getAbsolutePath();
+            String dataDir = profileDirectory().getAbsolutePath();
             JSONObject facts = new JSONObject()
                 .put("user_enabled", settings(this).getBoolean(VPN_ENABLED, true))
                 .put("service_active", current != null)

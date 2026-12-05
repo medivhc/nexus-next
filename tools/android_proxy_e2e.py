@@ -223,7 +223,7 @@ class Emulator:
     def top_activity(self):
         return self.shell("dumpsys activity activities | grep topResumedActivity", check=False)
 
-    def text_position(self, text, resource_id=None):
+    def text_position(self, text, resource_id=None, content_description=None):
         dump = self.shell(f"uiautomator dump {self.remote}/management.xml >/dev/null && cat {self.remote}/management.xml",
                           check=False)
         try:
@@ -231,7 +231,11 @@ class Emulator:
         except ET.ParseError:
             return None
         for node in root.iter("node"):
-            if node.get("text") != text or (resource_id and node.get("resource-id") != resource_id):
+            if text is not None and node.get("text") != text:
+                continue
+            if resource_id and node.get("resource-id") != resource_id:
+                continue
+            if content_description and node.get("content-desc") != content_description:
                 continue
             bounds = re.findall(r"\d+", node.get("bounds", ""))
             if len(bounds) == 4:
@@ -369,6 +373,100 @@ def check_refusal_and_stop(device, records, refusal, echo, product_v1):
     device.probe(PROXY, "after-stop", echo, "direct-tcp", "direct-udp")
 
 
+def check_disconnected_network_selection(device):
+    """Exercise the actual settings button, service guard, and Android runtime directory."""
+    files = f"{APP}/files"
+    index = f"{files}/network-profiles.properties"
+    profile_id = "f17e0000-0000-4000-8000-000000000011"
+    directory = f"{files}/network-profiles/{profile_id}"
+    if device.shell(f"[ ! -e {index} ] && [ ! -e {directory} ] && echo clean", check=False) != "clean":
+        raise RuntimeError("多网络验收需要没有已保存档案的专用模拟器")
+
+    def tap(text):
+        x, y = wait_for(f"显示 {text}", lambda: device.text_position(text))
+        device.shell(f"input tap {x} {y}")
+
+    def open_profile_list(expected_name):
+        device.shell("input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard")
+        launch = device.shell(f"am start -W -f 0x10008000 -n {NEXUS}/.MainActivity")
+        if "Status: ok" not in launch:
+            raise RuntimeError(f"未能启动测试首页：{launch}")
+        try:
+            x, y = wait_for("首页显示已保存的网络按钮",
+                            lambda: device.text_position(None, content_description="switch_network"),
+                            timeout=20)
+        except RuntimeError:
+            # Compact emulator profiles can place the control below the initial fold.
+            size = re.findall(r"(\d+)x(\d+)", device.shell("wm size"))
+            if not size:
+                raise
+            width, height = map(int, size[-1])
+            device.shell(f"input swipe {width // 2} {height * 3 // 4} {width // 2} {height // 4} 300")
+            try:
+                x, y = wait_for("滚动后显示已保存的网络按钮",
+                                lambda: device.text_position(None, content_description="switch_network"),
+                                timeout=20)
+            except RuntimeError:
+                print(device.shell("dumpsys activity activities | grep topResumedActivity; "
+                                   "logcat -d -t 100 -s AndroidRuntime:E", check=False), flush=True)
+                xml = device.shell(f"uiautomator dump {device.remote}/management.xml; "
+                                   f"cat {device.remote}/management.xml", check=False)
+                # Only identifiers, not input, names, join codes, or profile data.
+                print("AOSP 控件标识:", re.findall(r'(?:content-desc|resource-id)="([^"]+)"', xml)[:80], flush=True)
+                raise
+        wait_for("首页所选网络标签与档案一致",
+                 lambda: device.text_position("所选网络：" + expected_name,
+                                               content_description="selected_network"))
+        device.shell(f"input tap {x} {y}")
+
+    def active(profile):
+        return device.shell(f"grep -Fx {shlex.quote('active=' + profile)} {index}", check=False) == "active=" + profile
+
+    try:
+        content = (
+            f"version=1\nactive=legacy\nids=legacy,{profile_id}\n"
+            f"{profile_id}.network=Fixture\n{profile_id}.device=fixture-phone\n"
+        )
+        device.shell(f"mkdir -p {directory}; owner=$(stat -c '%u:%g' {files}); "
+                     f"printf %s {shlex.quote(content)} > {index}; "
+                     f"chown \"$owner\" {index} {directory} {files}/network-profiles; "
+                     f"chmod 700 {files}/network-profiles {directory}; chmod 600 {index}; "
+                     f"restorecon -R {files}/network-profiles {index}")
+        open_profile_list("已有网络")
+        tap("验证入网邀请")
+        x, y = wait_for("验证邀请输入框", lambda: device.text_position(None, content_description="preview_network_invite_input"))
+        device.shell(f"input tap {x} {y}; input text invalid-invite")
+        tap("验证")
+        wait_for("无效邀请只在本机拒绝，不改变所选网络",
+                 lambda: active("legacy") and not device.vpn_id() and device.text_position("邀请未通过验证"))
+        tap("知道了")
+        open_profile_list("已有网络")
+        tap("Fixture · fixture-phone")
+        tap("选择")
+        wait_for("已连接之前的网络保存为独立身份，选择 Fixture 不启动 VPN",
+                 lambda: active(profile_id) and not device.vpn_id())
+        device.shell(f"appops set {NEXUS} ACTIVATE_VPN allow; "
+                     f"am start -f 0x10008000 -n {NEXUS}/.Automation "
+                     "--es name fixture-ignored --es relay disabled --ez discovery false")
+        wait_for("新档案的核心在独立目录就绪", lambda: device.vpn_id() and
+                 device.shell(f"[ -S {directory}/ctl.sock ] && echo ready", check=False) == "ready")
+        open_profile_list("Fixture")
+        tap("已有网络")
+        if device.text_position("选择") or not active(profile_id) or not device.vpn_id():
+            raise RuntimeError("运行中的 VPN 不允许切换档案")
+        device.shell(f"am start -f 0x10008000 -n {NEXUS}/.Automation --es action stop")
+        wait_for("已主动断开 Fixture", lambda: not device.vpn_id() and
+                 device.shell(f"[ ! -S {directory}/ctl.sock ] && echo stopped", check=False) == "stopped")
+        open_profile_list("Fixture")
+        tap("已有网络")
+        tap("选择")
+        wait_for("成功选择回原网络，保留两个数据目录", lambda: active("legacy") and
+                 device.shell(f"[ -d {directory} ] && echo kept", check=False) == "kept")
+    finally:
+        device.stop()
+        device.shell(f"rm -f {index}; rm -rf {directory}; rmdir {files}/network-profiles", check=False)
+
+
 def run(args, work, upstream):
     emulator = Emulator(args.sdk / "platform-tools/adb", args.serial, work, args.wifi)
     emulator.root()
@@ -407,6 +505,20 @@ def run(args, work, upstream):
             emulator.adb("uninstall", package, check=False)
 
 
+def run_profiles_only(args, work):
+    emulator = Emulator(args.sdk / "platform-tools/adb", args.serial, work, args.wifi)
+    emulator.root()
+    emulator.adb("install", "-r", "-g", args.apk, timeout=180)
+    emulator.stop()
+    emulator.shell(f"set -e; mkdir {emulator.remote}; mkdir -p {APP}/files; "
+                   f"chown \"$(stat -c '%u:%g' {APP})\" {APP}/files; restorecon {APP}/files")
+    try:
+        check_disconnected_network_selection(emulator)
+    finally:
+        emulator.shell(f"am force-stop {NEXUS}; rm -f {emulator.remote}/management.xml; "
+                       f"rmdir {emulator.remote}", check=False)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--serial", default="emulator-5554", help="专用 AOSP Android Emulator 的 adb 序列号")
@@ -415,7 +527,9 @@ def main():
     parser.add_argument("--wifi", default="AndroidWifi", help="模拟器内用于测试的开放 Wi-Fi SSID")
     parser.add_argument("--port-base", type=int, default=19180, help="三个连续的宿主机测试端口，默认 19180–19182")
     parser.add_argument("--local-http-port", type=int, help="为 netsimd 提供只放行本地测试端口的 HTTP 转发器")
-    parser.add_argument("--product-v1", action="store_true", help="验证管理界面生命周期与双 UID 的实际连接归因")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--profiles-only", action="store_true", help="仅在专用 AOSP 模拟器验收断开后切网")
+    mode.add_argument("--product-v1", action="store_true", help="验证管理界面生命周期与双 UID 的实际连接归因")
     parser.add_argument("--cli", type=Path, default=ROOT / "target/android/x86_64/nexus", help="Android 版本的 Nexus CLI")
     args = parser.parse_args()
     if not 1024 <= args.port_base <= 65533:
@@ -433,8 +547,12 @@ def main():
     if args.product_v1 and not args.cli.is_file():
         parser.error(f"找不到 Android CLI：{args.cli}，请先运行 tools/build-android.sh x86_64")
     with tempfile.TemporaryDirectory(prefix="nexus-android-proxy-") as work:
-        run(args, Path(work), upstream)
-    print("Android 模拟器代理定向回归通过", flush=True)
+        if args.profiles_only:
+            run_profiles_only(args, Path(work))
+            print("PASS(AOSP): Android 断开后选择已保存网络", flush=True)
+        else:
+            run(args, Path(work), upstream)
+            print("Android 模拟器代理定向回归通过", flush=True)
 
 
 if __name__ == "__main__":
