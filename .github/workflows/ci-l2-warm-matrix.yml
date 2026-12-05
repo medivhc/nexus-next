@@ -1,0 +1,55 @@
+name: CI warm Rust L2 sample matrix
+on:
+  push:
+    branches: [experiment/ci-case-cost-shadow]
+    paths: ['.github/workflows/ci-l2-warm-matrix.yml', 'tools/ci_l2_warm_samples.json']
+permissions:
+  contents: read
+jobs:
+  baseline:
+    name: Warm L2 - ${{ matrix.sample }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [core-node-format, wire-share-format, drive-manifest, web-enrollment-parse, cli-doctor-rtt, runtime-reply-budget, cli-share-report, net-route-overlap]
+    env:
+      CARGO_INCREMENTAL: "0"
+      SAMPLE: ${{ matrix.sample }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Restore compiled cache without publishing
+        id: warm-cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: nexus-l2-hot-pilot-cli-debug1-opt0-v2
+          cache-targets: true
+          cache-workspace-crates: true
+          save-if: false
+      - name: Require a warm cache and apply one controlled actual source change
+        env:
+          CACHE_HIT: ${{ steps.warm-cache.outputs.cache-hit }}
+        run: |
+          printf 'CI_CASE_COST_CACHE exact_hit=%s\n' "$CACHE_HIT"
+          test "$CACHE_HIT" = true
+          python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          samples = json.loads(Path('tools/ci_l2_warm_samples.json').read_text())
+          case = samples[os.environ['SAMPLE']]
+          path = Path(case['path'])
+          original = path.read_text()
+          assert original.count(case['before']) == 1
+          edited = original.replace(case['before'], case['after'], 1)
+          assert edited != original
+          path.write_text(edited)
+          print('CI_CASE_COST_SOURCE', os.environ['SAMPLE'], path, hashlib.sha256(edited.encode()).hexdigest(), flush=True)
+          PY
+          git diff --check
+          git diff --stat
+      - name: Rebuild and run all bundled L2 tests
+        run: python3 -u tools/ci_l2_bundle_shadow.py

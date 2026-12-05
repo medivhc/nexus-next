@@ -1,0 +1,42 @@
+{
+  "core-node-format": {
+    "path": "crates/nexus-core-proto/src/lib.rs",
+    "before": "        self.to_string()[..8].to_string()",
+    "after": "        let mut short = String::with_capacity(8);\n        for byte in &self.0[..4] {\n            use std::fmt::Write;\n            write!(&mut short, \"{byte:02x}\").expect(\"formatting into a String is infallible\");\n        }\n        short"
+  },
+  "wire-share-format": {
+    "path": "crates/nexus-wire/src/lib.rs",
+    "before": "            ShareTarget::Drive { ws, path } => format!(\"{device}/drive/{ws}:{path}\"),",
+    "after": "            ShareTarget::Drive { ws, path } => {\n                let mut label = String::with_capacity(device.len() + ws.len() + path.len() + 8);\n                label.push_str(device);\n                label.push_str(\"/drive/\");\n                label.push_str(ws);\n                label.push(':');\n                label.push_str(path);\n                label\n            }"
+  },
+  "drive-manifest": {
+    "path": "crates/nexus-drive-core/src/lib.rs",
+    "before": "            chunks.iter().map(|c| ChunkRef { hash: Hash::of(c.as_ref()), len: c.as_ref().len() as u32 }).collect();",
+    "after": "            chunks.iter().map(|c| {\n                let bytes = c.as_ref();\n                ChunkRef { hash: Hash::of(bytes), len: bytes.len() as u32 }\n            }).collect();"
+  },
+  "web-enrollment-parse": {
+    "path": "crates/nexus-web-core/src/lib.rs",
+    "before": "        let fragment = link.rsplit_once('#').map_or(link, |(_, f)| f);",
+    "after": "        let fragment = link.rsplit('#').next().unwrap_or(link);"
+  },
+  "cli-doctor-rtt": {
+    "path": "crates/nexus-cli/src/doctor.rs",
+    "before": "    let min_rtt_ms = paths.iter().map(|p| p.rtt_us).min().unwrap_or(0) as f64 / 1000.0;",
+    "after": "    let min_rtt_us = paths.iter().map(|p| p.rtt_us).min().unwrap_or_default();\n    let min_rtt_ms = min_rtt_us as f64 / 1000.0;"
+  },
+  "runtime-reply-budget": {
+    "path": "crates/nexus-runtime/src/lib.rs",
+    "before": "    match agent {\n        Some(_) => REQUEST_TIMEOUT + Duration::from_millis(nexus_core_proto::approval::MAX_TIMEOUT_MS),\n        None => REQUEST_TIMEOUT,\n    }",
+    "after": "    let extra = if agent.is_some() {\n        Duration::from_millis(nexus_core_proto::approval::MAX_TIMEOUT_MS)\n    } else {\n        Duration::ZERO\n    };\n    REQUEST_TIMEOUT + extra"
+  },
+  "cli-share-report": {
+    "path": "crates/nexus-cli/src/lib.rs",
+    "before": "    match status {\n        ShareStatus::Active => \"有效\",\n        ShareStatus::Expired => \"已过期\",\n        ShareStatus::Exhausted => \"已用尽\",\n        ShareStatus::Revoked => \"已撤销\",\n    }",
+    "after": "    use ShareStatus::{Active, Exhausted, Expired, Revoked};\n    match status {\n        Active => \"有效\",\n        Expired => \"已过期\",\n        Exhausted => \"已用尽\",\n        Revoked => \"已撤销\",\n    }"
+  },
+  "net-route-overlap": {
+    "path": "crates/nexus-net-core/src/app_route.rs",
+    "before": "    covers(a, b) || covers(b, a)",
+    "after": "    [(a, b), (b, a)].into_iter().any(|(broad, narrow)| covers(broad, narrow))"
+  }
+}
