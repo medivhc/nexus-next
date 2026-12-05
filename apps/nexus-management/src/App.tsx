@@ -4,6 +4,7 @@ import { errorText, openService, query } from "./api";
 import type { Device, Flow, Path, Service, ServiceHealth } from "./api";
 import { milliseconds, observationTime, pathKind, ServiceDiagnostics } from "./shared/ServiceDiagnostics";
 import { RouteEditor } from "./RouteEditor";
+import { DnsPanel } from "./DnsPanel";
 import { EnrollmentPanel } from "./EnrollmentPanel";
 import { LocalConfirmation, ManagedNode } from "./ManagedNode";
 import { ProxyEnginePanel } from "./ProxyEnginePanel";
@@ -15,13 +16,13 @@ import type { Load } from "./shared/request";
 import { BrandMark, NavIcon, ThemeToggle } from "./shared/ui";
 import { useTheme } from "./theme";
 
-type Tab = "overview" | "devices" | "terminal" | "managed" | "enrollment" | "connectivity" | "proxy" | "flows" | "rules";
+type Tab = "overview" | "devices" | "terminal" | "managed" | "enrollment" | "connectivity" | "proxy" | "flows" | "rules" | "dns";
 type Section = { title: string; pages: { id: Tab; title: string }[] };
 // R163：七大分区（docs/design/DESIGN.md §5.1），页面按钮名称沿用旧标签页。
 const sections: Section[] = [
   { title: "总览与拓扑", pages: [{ id: "overview", title: "总览与拓扑" }] },
   { title: "设备与服务", pages: [{ id: "devices", title: "设备与服务" }, { id: "terminal", title: "终端" }] },
-  { title: "路由与分流", pages: [{ id: "rules", title: "规则诊断" }, { id: "proxy", title: "代理订阅" }] },
+  { title: "路由与分流", pages: [{ id: "rules", title: "规则诊断" }, { id: "dns", title: "DNS 规则" }, { id: "proxy", title: "代理订阅" }] },
   { title: "连接与诊断", pages: [{ id: "flows", title: "实际连接" }] },
   { title: "跨节点管理", pages: [{ id: "managed", title: "跨节点管理" }] },
   { title: "安全与凭据", pages: [{ id: "enrollment", title: "入网审批" }] },
@@ -164,6 +165,7 @@ export function App() {
         {visited.has("connectivity") && <div hidden={tab !== "connectivity"}><ConnectivityPanel refresh={refresh} /></div>}
         {visited.has("proxy") && <div hidden={tab !== "proxy"}><ProxyEnginePanel refresh={refresh} /></div>}
         {visited.has("flows") && <div hidden={tab !== "flows"}><Flows refresh={refresh} active={tab === "flows"} onDoctor={() => selectTab("connectivity")} /></div>}
+        {visited.has("dns") && <div hidden={tab !== "dns"}><DnsPanel refresh={refresh} /></div>}
         {visited.has("rules") && <div hidden={tab !== "rules"}><Rules /></div>}
       </main>
     </div>

@@ -80,17 +80,7 @@ pub fn extract_request_path(head: &[u8]) -> Option<&str> {
 /// 对一条显式 HTTP 代理转发请求应用规则表；未命中时返回 `PassThrough`。
 pub fn apply_http_rules(target: &Target, head: &[u8], rules: &[HttpRule]) -> HttpRewriteOutcome {
     let path = extract_request_path(head).unwrap_or("/");
-    for rule in rules {
-        if !rule.enabled {
-            continue;
-        }
-        if !rule.host.matches(target) {
-            continue;
-        }
-        let prefix = if rule.path_prefix.is_empty() { "/" } else { rule.path_prefix.as_str() };
-        if !path.starts_with(prefix) {
-            continue;
-        }
+    if let Some(rule) = matching_http_rule(target, path, rules) {
         match &rule.action {
             HttpAction::MapLocal { status, content_type, body } => {
                 let clipped = clip_body(body);
@@ -138,6 +128,14 @@ pub fn apply_http_rules(target: &Target, head: &[u8], rules: &[HttpRule]) -> Htt
         }
     }
     HttpRewriteOutcome::PassThrough
+}
+
+/// First eligible rule, shared by runtime and static diagnostics.
+pub fn matching_http_rule<'a>(target: &Target, path: &str, rules: &'a [HttpRule]) -> Option<&'a HttpRule> {
+    rules.iter().find(|rule| {
+        let prefix = if rule.path_prefix.is_empty() { "/" } else { rule.path_prefix.as_str() };
+        rule.enabled && rule.host.matches(target) && path.starts_with(prefix)
+    })
 }
 
 fn clip_body(body: &str) -> &str {

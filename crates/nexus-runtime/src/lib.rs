@@ -1807,6 +1807,7 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::DnsRuleAdd { rule } => self.dns_rule_add(rule).map(|()| CtlResponse::Ok),
             CtlRequest::DnsRuleRm { id } => self.dns_rule_rm(&id).map(|()| CtlResponse::Ok),
             CtlRequest::DnsRuleList => Ok(CtlResponse::DnsRules(self.dns_rules.borrow().rules.clone())),
+            CtlRequest::DnsRulesChangeIfUnchanged { expected, change } => self.dns_change_if_unchanged(expected, change).map(|()| CtlResponse::Ok),
             CtlRequest::DnsExplain { domain } => Ok(CtlResponse::DnsExplained(dns_policy::evaluate_dns(&domain, &self.dns_rules.borrow().rules))),
             CtlRequest::FlowRecent { limit } => Ok(CtlResponse::Flows(self.flows.borrow().recent(limit as usize))),
             CtlRequest::FlowDecisions { limit } => Ok(CtlResponse::FlowDecisions(self.flow_records(limit))),
@@ -1816,6 +1817,8 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::HttpRuleAdd { rule } => self.http_rule_add(rule).map(|()| CtlResponse::Ok),
             CtlRequest::HttpRuleRm { id } => self.http_rule_rm(&id).map(|()| CtlResponse::Ok),
             CtlRequest::HttpRuleList => Ok(CtlResponse::HttpRules(self.http_rules.borrow().rules.clone())),
+            CtlRequest::HttpFaultRulesChangeIfUnchanged { expected, change } =>
+                self.http_fault_rule_change(expected, change).map(|()| CtlResponse::Ok),
             CtlRequest::AnchorShow => Ok(CtlResponse::Anchor(AnchorReport {
                 anchor: self.roster().and_then(|r| r.anchor),
                 roster_version: self.roster_version(),
@@ -1930,6 +1933,8 @@ impl<T: Transport, S: System> Node<T, S> {
                 | CtlRequest::UnifiedRoutesStatus
                 | CtlRequest::UnifiedRouteRevision
                 | CtlRequest::UnifiedRoutesSetIfCurrent { .. }
+                | CtlRequest::DnsRulesChangeIfUnchanged { .. }
+                | CtlRequest::HttpFaultRulesChangeIfUnchanged { .. }
                 | CtlRequest::HostGroupSet { .. }
                 | CtlRequest::ExitSet { .. }
                 | CtlRequest::ExitTag { .. }
@@ -3437,6 +3442,21 @@ impl<T: Transport, S: System> Node<T, S> {
         self.rollback_local_routes()
     }
 
+    fn dns_change_if_unchanged(&self, expected: Vec<DnsRule>, change: nexus_wire::DnsRuleChange) -> Result<(), WireError> {
+        if self.dns_rules.borrow().rules != expected {
+            return Err(err(ErrorCode::InvalidState, "DNS 规则已改变，请重新预览"));
+        }
+        match change {
+            nexus_wire::DnsRuleChange::Add(rule) => {
+                if expected.iter().any(|old| old.id == rule.id) {
+                    return Err(err(ErrorCode::InvalidInput, "已存在同名 DNS 规则，不能覆盖"));
+                }
+                self.dns_rule_add(rule)
+            }
+            nexus_wire::DnsRuleChange::Remove { id } => self.dns_rule_rm(&id),
+        }
+    }
+
     fn dns_rule_add(&self, rule: DnsRule) -> Result<(), WireError> {
         if rule.id.trim().is_empty() {
             return Err(err(ErrorCode::InvalidInput, "DNS 规则 ID 不能为空"));
@@ -3448,6 +3468,37 @@ impl<T: Transport, S: System> Node<T, S> {
             table.rules.push(rule);
         }
         self.replace_local_dns(table)
+    }
+
+    fn http_fault_rule_change(&self, expected: Vec<HttpRule>, change: nexus_wire::HttpFaultRuleChange) -> Result<(), WireError> {
+        use nexus_net_core::http_rewrite::HttpAction;
+        use nexus_wire::HttpFaultRuleChange;
+        fn permitted(rule: &HttpRule) -> bool {
+            let host = rule.host.to_string();
+            host.starts_with("exact:") && host.ends_with(".test")
+                && matches!(&rule.action, HttpAction::FaultInject { status: 400..=599, .. })
+        }
+        let mut table = self.http_rules.borrow().clone();
+        if table.rules != expected {
+            return Err(err(ErrorCode::InvalidState, "HTTP 规则已改变，请重新预览"));
+        }
+        match change {
+            HttpFaultRuleChange::Add(rule) => {
+                if !permitted(&rule) || table.rules.iter().any(|old| old.id == rule.id) {
+                    return Err(err(ErrorCode::InvalidInput, "仅可新增非重复的 .test 精确域名故障规则"));
+                }
+                table.rules.push(rule);
+            }
+            HttpFaultRuleChange::Remove { id } => {
+                let Some(index) = table.rules.iter().position(|rule| rule.id == id && permitted(rule)) else {
+                    return Err(err(ErrorCode::InvalidInput, "只能在这里移除 .test 精确域名故障规则"));
+                };
+                table.rules.remove(index);
+            }
+        }
+        save(&self.system, KEY_HTTP_RULES, &table).map_err(internal)?;
+        *self.http_rules.borrow_mut() = table;
+        Ok(())
     }
 
     fn http_rule_add(&self, rule: HttpRule) -> Result<(), WireError> {
