@@ -321,14 +321,39 @@ def check_delegated_enrollment(stack, args, work, device, r_url, disc_url, admin
         open_delegated_inbox()
         print("通过  Android 选择签发设备并通过真实委托收件箱读取待审申请")
         device.wait_tap("在手机收件箱核对并批准", lambda v: v == "核对并批准", timeout=30)
-        device.wait_tap("聚焦完整校验串输入框", lambda v: "完整校验串（来自申请设备）" in v, timeout=25)
+        def focus_sas():
+            tree = device.ui()
+            if tree is None:
+                return False
+            for node in tree.iter("node"):
+                if node.get("class") != "android.widget.EditText" and node.get("password") != "true":
+                    continue
+                bounds = re.findall(r"\d+", node.get("bounds", ""))
+                if len(bounds) != 4:
+                    continue
+                x1, y1, x2, y2 = map(int, bounds)
+                if x2 <= x1 or y2 <= y1:
+                    continue
+                labels = " ".join(node.get(k, "") for k in ("resource-id", "content-desc", "text"))
+                if "delegated-approval-sas" not in labels and "完整校验串" not in labels and "XXXX-XXXX" not in labels:
+                    continue
+                if node.get("focused") != "true":
+                    device.shell("input", "tap", (x1 + x2) // 2, (y1 + y2) // 2)
+                    return False
+                return True
+            return False
+
+        wait_for("完整校验串输入框确实获得焦点", focus_sas, timeout=32)
         # Synthetic SAS is captured in-process; never print it or invoke a shell on the host.
         typed = subprocess.run(
             [device.adb_bin, "-s", device.serial, "shell", shlex.join(["input", "text", fixture["challenge_sas"]])],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15, check=False,
         )
         assert typed.returncode == 0, "cannot enter synthetic confirmation code"
-        device.shell("input", "keyevent", "KEYCODE_BACK")
+        if re.search(r"\bmInputShown=true\b", device.shell("dumpsys", "input_method", check=False)):
+            device.shell("input", "keyevent", "KEYCODE_BACK")
+        before = next(row for row in admin("enroll", "list")["records"] if row["request_id"] == fixture["request_id"])
+        assert before["status"] == "pending", "selecting an applicant and entering a code must not approve it"
         device.wait_tap("从 Android 发出真实批准", lambda v: v == "确认批准普通设备", timeout=30)
         wait_for("UI 确认签发设备已批准并送达",
                  lambda: any("签发设备已批准并送交发现服务" in text for text in device.ui_values()), timeout=40)
@@ -336,6 +361,9 @@ def check_delegated_enrollment(stack, args, work, device, r_url, disc_url, admin
         assert record["status"] == "approved", "the root signer must record the actual decision"
         joined = json.loads(command(*base, "enroll", "status", "--wait", "--timeout", "30", "--json"))
         assert joined["joined"], "the separate applicant must validate membership and enter the network"
+        expected_admin = next(row["node_id"] for row in admin("ls")["devices"] if row["self"])
+        observed_admin = json.loads(command(*base, "status", "admin", "--json"))
+        assert observed_admin["node_id"] == expected_admin, "the separate applicant must see the expected signer identity"
         response = json.loads(command(*base, "service", "health", "admin/web", "--probe", "--json", timeout=45))
         assert response["reachable"] and response["device"] == "admin", "joined applicant must reach the fixture service"
         assert response["source"] == "notice-applicant", "the joiner must make the probe itself"

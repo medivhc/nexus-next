@@ -137,7 +137,7 @@ export function DelegatedEnrollment({ refresh, rosterRevision }: { refresh: numb
         </div>
         {selection?.id === item.request_id && <form key={String(selection.approve)} onSubmit={(event) => void submit(event)}>
           {selection.approve && <label className="field">完整校验串（来自申请设备）
-            <input name="sas" aria-label="完整校验串（来自申请设备）" type="password" autoComplete="off" maxLength={9} required disabled={busy}
+            <input id="delegated-approval-sas" name="sas" aria-label="完整校验串（来自申请设备）" type="password" autoComplete="off" maxLength={9} required disabled={busy}
               pattern="[A-Za-z0-9]{4}-[A-Za-z0-9]{4}" placeholder="XXXX-XXXX" />
           </label>}
           <div className="actions">
