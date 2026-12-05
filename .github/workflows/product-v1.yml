@@ -20,6 +20,11 @@ on:
       - crates/nexus-cli/tests/remote_node_management.rs
       - apps/nexus-management/**
   workflow_dispatch:
+    inputs:
+      enrollment_notice:
+        type: boolean
+        description: Run delegated enrollment on the disposable emulator
+        default: false
 
 permissions:
   contents: read
@@ -67,6 +72,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-linux-android
@@ -109,7 +116,10 @@ jobs:
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.3.13750724"
           export ANDROID_BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
           tools/build-android.sh x86_64
-      - name: Run double-UID network checks on the test emulator
+      - name: Run Android network and selected enrollment checks
+        env:
+          RUN_ENROLLMENT_NOTICE: ${{ inputs.enrollment_notice || false }}
+          IS_PULL_REQUEST: ${{ github.event_name == 'pull_request' }}
         run: |
           accel=()
           if test -c /dev/kvm; then sudo chmod a+rw /dev/kvm; fi
@@ -137,7 +147,7 @@ jobs:
           # The disposable AVD only needs local fixture traffic. Avoid relying on public Internet validation.
           adb -s emulator-5554 shell settings put global captive_portal_mode 0
           adb -s emulator-5554 shell settings put global mobile_data_always_on 1
-          # Preserve both results. Explicit pipefail catches the profile script even through tee.
+          # Preserve every result, including failures in output piped through tee.
           set -o pipefail
           profiles=0
           python3 -u tools/android_proxy_e2e.py --profiles-only --serial emulator-5554 \
@@ -150,10 +160,23 @@ jobs:
           python3 -u tools/android_enrollment_e2e.py --profile-enrollment --serial emulator-5554 \
             --relay-host "$relay_host" --bin target/release/nexus \
             --relay-bin target/release/examples/local_relay 2>&1 | tee target/product-v1-profile-enrollment.log || enrollment=$?
+          # Each enrollment scenario starts with a clean app and its own fixture.
+          notice=0
+          if [[ "$RUN_ENROLLMENT_NOTICE" == true ]] || {
+            [[ "$IS_PULL_REQUEST" == true ]] &&
+            git diff --name-only HEAD^1 HEAD > target/product-v1-changed.txt &&
+            grep -Exq 'tools/android_enrollment_e2e\.py|android/src/link/bewith/nexus/EnrollmentNotice\.java|apps/nexus-management/src/DelegatedEnrollment\.tsx' target/product-v1-changed.txt
+          }; then
+            scenario=--delegated-approval
+            if [[ "$RUN_ENROLLMENT_NOTICE" == true ]]; then scenario=--delegated-notice; fi
+            python3 -u tools/android_enrollment_e2e.py "$scenario" --serial emulator-5554 \
+              --relay-host "$relay_host" --bin target/release/nexus \
+              --relay-bin target/release/examples/local_relay 2>&1 | tee target/product-v1-enrollment-notice.log || notice=$?
+          fi
           network=0
           python3 tools/product_v1_acceptance.py --case aosp --serial emulator-5554 \
             --sdk "$ANDROID_HOME" --report target/product-v1-aosp.json || network=$?
-          test "$profiles" -eq 0 && test "$network" -eq 0 && test "$enrollment" -eq 0
+          test "$profiles" -eq 0 && test "$network" -eq 0 && test "$enrollment" -eq 0 && test "$notice" -eq 0
       - name: Save Android evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -163,6 +186,7 @@ jobs:
             target/product-v1-aosp.json
             target/product-v1-profiles.log
             target/product-v1-profile-enrollment.log
+            target/product-v1-enrollment-notice.log
 
   desktop:
     name: Product V1 desktop window (${{ matrix.os }})

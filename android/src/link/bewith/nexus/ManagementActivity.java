@@ -81,7 +81,8 @@ public final class ManagementActivity extends Activity {
 
     private static String pageFor(Intent intent) {
         return intent != null && "confirm".equals(intent.getStringExtra(EXTRA_SECTION))
-            ? PAGE + "#confirm" : PAGE + "#devices";
+            ? PAGE + "#confirm" : intent != null && "enrollment".equals(intent.getStringExtra(EXTRA_SECTION))
+                ? PAGE + "#enrollment" : PAGE + "#devices";
     }
 
     @Override
@@ -90,6 +91,8 @@ public final class ManagementActivity extends Activity {
         // 已打开时再点通知：页面已有桥，只换锚点让页面跳到确认区。
         if (view != null && "confirm".equals(intent.getStringExtra(EXTRA_SECTION))) {
             view.evaluateJavascript("location.hash = 'confirm'", null);
+        } else if (view != null && "enrollment".equals(intent.getStringExtra(EXTRA_SECTION))) {
+            view.evaluateJavascript("if (location.hash === '#enrollment') { location.reload(); } else { location.hash = 'enrollment'; }", null);
         }
     }
 
@@ -170,7 +173,16 @@ public final class ManagementActivity extends Activity {
             final String operation = request.optString("operation", "");
             String raw;
             if ("query".equals(kind)) {
-                raw = NexusCore.nativeManagement(dataDir, request.toString());
+                if ("android_enrollment_notice_enable".equals(operation)) {
+                    raw = EnrollmentNotice.enable(this, dataDir, request.optString("signer", "")).toString();
+                } else if ("android_enrollment_notice_disable".equals(operation)) {
+                    EnrollmentNotice.stop();
+                    raw = EnrollmentNotice.status().toString();
+                } else if ("android_enrollment_notice_status".equals(operation)) {
+                    raw = EnrollmentNotice.status().toString();
+                } else {
+                    raw = NexusCore.nativeManagement(dataDir, request.toString());
+                }
             } else if ("open".equals(kind)) {
                 raw = NexusCore.nativeManagementService(dataDir, request.getString("device"), request.getString("service"));
             } else {

@@ -37,6 +37,7 @@ mod connectivity;
 mod datagrams;
 mod drive;
 mod enrollment;
+mod enrollment_approver;
 mod adaptive;
 mod exit_policy;
 mod managed_observations;
@@ -103,6 +104,11 @@ enum Dispatch {
     Managed { peer: NodeId, request: nexus_wire::management::ManagedRequest, minor: u16 },
     /// 要联网才能回答的连通性请求（经网关入网，R135）。
     ConnectivityAsync { peer: NodeId, request: nexus_wire::connectivity::ConnectivityRequest },
+    EnrollmentApproverInbox { peer: NodeId },
+    EnrollmentApproverDecide {
+        peer: NodeId,
+        vote: Box<nexus_core_proto::enrollment_approver::SignedEnrollmentApproverVote>,
+    },
     Exit { target: Target },
     ExitDatagram { target: Target },
     DriveGet { hashes: Vec<[u8; 32]> },
@@ -451,6 +457,7 @@ const AUDIT_LOG_MAX: u64 = 8 << 20;
 fn required_action(body: &Request, node: &str) -> Result<Option<Action>, WireError> {
     let (capability, session) = match body {
         Request::NodeInfo | Request::NodeProfile => ("node.info", None),
+        Request::EnrollmentApproverInbox | Request::EnrollmentApproverDecide(_) => return Err(err(ErrorCode::Denied, "手机入网审批使用独立的设备授权")),
         Request::Managed(_) => return Err(err(ErrorCode::Denied, "设备管理只允许设备身份和本机专门授权")),
         Request::RosterSync => ("roster.sync", None),
         Request::Exec(_) | Request::ExecWithReason { .. } => ("term.exec", None),
@@ -1182,6 +1189,10 @@ impl<T: Transport, S: System> Node<T, S> {
             Dispatch::Managed { peer, request, minor } => self.handle_managed_request_from(peer, request, minor).await
                 .map(Response::Managed).unwrap_or_else(Response::Error),
             Dispatch::ConnectivityAsync { peer, request } => self.handle_connectivity_async(peer, request).await,
+            Dispatch::EnrollmentApproverInbox { peer } => self.enrollment_approver_inbox(peer).await
+                .map(Response::EnrollmentApproverInbox).unwrap_or_else(Response::Error),
+            Dispatch::EnrollmentApproverDecide { peer, vote } => self.enrollment_approver_decide(peer, &vote).await
+                .unwrap_or_else(Response::Error),
             Dispatch::Exit { target } => return self.serve_exit(stream, target).await,
             Dispatch::ExitDatagram { target } => return self.serve_exit_datagram(stream, target).await,
             Dispatch::DriveGet { hashes } => return self.serve_drive_get(stream, hashes).await,
@@ -1267,6 +1278,18 @@ impl<T: Transport, S: System> Node<T, S> {
         };
         if let Err(e) = self.verify_cached_grant_if_present() {
             return Dispatch::Reply(Response::Error(e));
+        }
+        if matches!(&body, Request::EnrollmentApproverInbox) {
+            if !matches!(header.principal, Principal::Device) || roster.device(peer).is_none() {
+                return Dispatch::Reply(Response::Error(err(ErrorCode::Denied, "入网收件箱只接受已入网的授权设备")));
+            }
+            return Dispatch::EnrollmentApproverInbox { peer };
+        }
+        if let Request::EnrollmentApproverDecide(vote) = body {
+            if !matches!(header.principal, Principal::Device) || roster.device(peer).is_none() {
+                return Dispatch::Reply(Response::Error(err(ErrorCode::Denied, "手机入网审批只接受已入网的授权设备")));
+            }
+            return Dispatch::EnrollmentApproverDecide { peer, vote };
         }
         if let Request::Managed(request) = body {
             if !matches!(header.principal, Principal::Device) {
@@ -1807,6 +1830,11 @@ impl<T: Transport, S: System> Node<T, S> {
             }
             CtlRequest::EnrollmentStatus { request_id } => self.enrollment_status(request_id).await,
             CtlRequest::EnrollmentList => self.enrollment_list().await,
+            CtlRequest::EnrollmentApproverManage(command) => self.manage_enrollment_approvers(command).await,
+            CtlRequest::EnrollmentApproverReadInbox { signer } => self.read_mobile_enrollment_inbox(&signer).await,
+            CtlRequest::EnrollmentApproverSubmit { signer, request_id, decision } => {
+                self.submit_mobile_enrollment_decision(&signer, &request_id, decision).await
+            }
             CtlRequest::EnrollmentApprove { request_id, name } => self.enrollment_approve(&request_id, name).await,
             CtlRequest::EnrollmentReject { request_id, reason } => self.enrollment_reject(&request_id, reason).await,
             CtlRequest::EnrollmentRevoke { device, reason } => {
@@ -1912,6 +1940,9 @@ impl<T: Transport, S: System> Node<T, S> {
                 | CtlRequest::EnrollmentRequest { .. }
                 | CtlRequest::EnrollmentStatus { .. }
                 | CtlRequest::EnrollmentList
+                | CtlRequest::EnrollmentApproverManage(_)
+                | CtlRequest::EnrollmentApproverReadInbox { .. }
+                | CtlRequest::EnrollmentApproverSubmit { .. }
                 | CtlRequest::EnrollmentApprove { .. }
                 | CtlRequest::EnrollmentReject { .. }
                 | CtlRequest::EnrollmentRevoke { .. }

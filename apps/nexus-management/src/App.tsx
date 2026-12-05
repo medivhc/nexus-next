@@ -76,6 +76,7 @@ function formatBytes(bytes: number) {
 function initialTab(): Tab {
   switch (location.hash) {
     case "#confirm": return "managed";
+    case "#enrollment": return "enrollment";
     case "#devices": return "devices";
     default: return "overview";
   }
@@ -98,6 +99,10 @@ export function App() {
         setVisited((prev) => (prev.has("managed") ? prev : new Set(prev).add("managed")));
         setTab("managed");
         setConfirmFocus(true);
+      } else if (location.hash === "#enrollment") {
+        setVisited((prev) => (prev.has("enrollment") ? prev : new Set(prev).add("enrollment")));
+        setTab("enrollment");
+        setConfirmFocus(false);
       }
     };
     window.addEventListener("hashchange", onHash);

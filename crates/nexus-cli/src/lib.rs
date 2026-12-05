@@ -2216,6 +2216,38 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         Cmd::Session { cmd: SessionCmd::Kill { node, session, json } } => {
             (CtlRequest::SessionKill { node: node.clone(), session: session.clone() }, *json)
         }
+        Cmd::Enroll { cmd: enrollment::EnrollCmd::Approver { cmd: enrollment::EnrollApproverCmd::Inbox { signer, json } } } => (
+            CtlRequest::EnrollmentApproverReadInbox { signer: signer.clone() }, *json,
+        ),
+        Cmd::Enroll { cmd: enrollment::EnrollCmd::Approver { cmd: enrollment::EnrollApproverCmd::Approve { signer, request_id, json } } } => {
+            let mut bytes = Vec::new();
+            let mut line = tokio::io::BufReader::new((&mut *stdin).take(16));
+            let read = tokio::io::AsyncBufReadExt::read_until(&mut line, b'\n', &mut bytes).await;
+            let sas = match (read, String::from_utf8(bytes)) {
+                (Ok(n), Ok(code)) if (9..16).contains(&n) => nexus_wire::EnrollmentSas(code),
+                _ => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", "从标准输入读取一个完整的 XXXX-XXXX 核对码"),
+            };
+            (CtlRequest::EnrollmentApproverSubmit {
+                signer: signer.clone(), request_id: request_id.clone(),
+                decision: nexus_wire::EnrollmentApproverInput::Approve(sas),
+            }, *json)
+        }
+        Cmd::Enroll { cmd: enrollment::EnrollCmd::Approver { cmd: enrollment::EnrollApproverCmd::Deny { signer, request_id, json } } } => (
+            CtlRequest::EnrollmentApproverSubmit {
+                signer: signer.clone(), request_id: request_id.clone(), decision: nexus_wire::EnrollmentApproverInput::Reject,
+            }, *json,
+        ),
+        Cmd::Enroll { cmd: enrollment::EnrollCmd::Approver { cmd } } => {
+            use enrollment::EnrollApproverCmd as E;
+            use nexus_wire::EnrollmentApproverCommand as W;
+            let (command, json) = match cmd {
+                E::Grant { device, ttl_secs, json } => (W::Grant { device: device.clone(), ttl_secs: *ttl_secs }, *json),
+                E::Revoke { device, json } => (W::Revoke { device: device.clone() }, *json),
+                E::List { json } => (W::List, *json),
+                E::Inbox { .. } | E::Approve { .. } | E::Deny { .. } => unreachable!("device operations are routed above"),
+            };
+            (CtlRequest::EnrollmentApproverManage(command), json)
+        }
         Cmd::Enroll { cmd: enrollment::EnrollCmd::Invite { ttl, discovery, json } } => (
             CtlRequest::EnrollmentInvite {
                 ttl_secs: *ttl,
@@ -2301,6 +2333,47 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         CtlResponse::EnrollmentInvite(r) => enrollment::invite_output(&r, json),
         CtlResponse::EnrollmentRequest(r) => enrollment::request_output(&r, json),
         CtlResponse::EnrollmentList(r) => enrollment::list_output(&r, json),
+        CtlResponse::EnrollmentApproverInbox(inbox) => {
+            if json {
+                let pending: Vec<_> = inbox.pending.iter().map(|r| serde_json::json!({
+                    "request_id": r.request_id.to_hex(), "applicant": r.applicant.to_string(),
+                    "device": r.device, "platform": r.platform, "fingerprint": r.fingerprint,
+                    "expires_at": r.expires_at.0,
+                })).collect();
+                serde_json::json!({ "schema": JSON_SCHEMA, "inbox": {
+                    "grant_id": inbox.grant_id.to_hex(), "grant_expires_at": inbox.grant_expires_at.0,
+                    "pending": pending,
+                }}).to_string() + "\n"
+            } else if inbox.pending.is_empty() {
+                "没有待审批的普通设备入网请求。\n".into()
+            } else {
+                inbox.pending.into_iter().map(|r| format!("{}\t{}\t{}\n", r.request_id, r.device, r.fingerprint))
+                    .collect::<Vec<_>>().concat()
+            }
+        }
+        CtlResponse::EnrollmentApproverDecision(result) => {
+            if json {
+                serde_json::json!({ "schema": JSON_SCHEMA, "decision": {
+                    "request_id": result.request_id.to_hex(), "roster_version": result.roster_version,
+                    "delivered": result.delivered,
+                }}).to_string() + "\n"
+            } else if result.delivered {
+                format!("签发设备已{}，已送交发现服务；申请设备仍需自行确认。\n",
+                    if result.roster_version.is_some() { "批准" } else { "拒绝" })
+            } else {
+                "签发设备已裁决，但结果仍待送达；尚未确认申请设备入网。\n".into()
+            }
+        }
+        CtlResponse::EnrollmentApprovers(grants) => {
+            if json {
+                serde_json::json!({ "schema": JSON_SCHEMA, "approvers": grants }).to_string() + "\n"
+            } else if grants.is_empty() {
+                "没有有效的普通设备入网审批员。\n".into()
+            } else {
+                grants.into_iter().map(|g| format!("{}\t{}\n", g.device, local_time(g.expires_at.0)))
+                    .collect::<Vec<_>>().concat()
+            }
+        }
         CtlResponse::EnrollmentDecision(r) => enrollment::decision_output(&r, json),
         CtlResponse::DiscoveryConfig(r) if r.publish_error.is_some() => {
             sink.out(enrollment::discovery_output(&r, json).as_bytes());

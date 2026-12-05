@@ -231,6 +231,41 @@ scenario! {
 }
 
 scenario! {
+    name: native_enrollment_grants_require_local_admin_and_stable_device_identity,
+    covers: "R122, R121",
+    nodes: ["admin", "phone"],
+    sim: (pending "the native adapter opens an operating-system control endpoint"),
+    real: yes,
+    run: |w: World| async move {
+        w.network("admin", &["phone"]).await;
+        let admin = UnixCtl::new(&w.data_dir("admin"), None);
+        let phone = UnixCtl::new(&w.data_dir("phone"), None);
+        let list = query(&admin, Request::Devices {}).await.unwrap();
+        let phone_id = list["devices"].as_array().unwrap().iter()
+            .find(|row| row["name"] == "phone").unwrap()["id"].as_str().unwrap();
+        let mutate = |confirmed, days| request(json!({
+            "operation": "enrollment_grant_set", "device_id": phone_id, "days": days, "confirmed": confirmed
+        }));
+        let admin_id = list["devices"].as_array().unwrap().iter()
+            .find(|row| row["name"] == "admin").unwrap()["id"].as_str().unwrap();
+        let invalid_target = request(json!({
+            "operation": "enrollment_grant_set", "device_id": admin_id, "days": 1, "confirmed": true
+        }));
+        assert!(query(&admin, invalid_target).await.is_err());
+        assert!(query(&admin, mutate(false, Some(1))).await.is_err());
+        assert!(query(&admin, mutate(true, Some(31))).await.is_err());
+        assert!(query(&phone, mutate(true, Some(1))).await.is_err());
+        assert!(query(&phone, Request::EnrollmentGrants {}).await.is_err());
+        assert_eq!(query(&admin, Request::EnrollmentGrants {}).await.unwrap(), json!({"grants":[]}));
+        let granted = query(&admin, mutate(true, Some(1))).await.unwrap();
+        assert_eq!(granted["grants"][0]["device_id"], phone_id);
+        assert!(granted["grants"][0]["expires_at"].as_u64().is_some());
+        assert!(granted["grants"][0].get("secret").is_none());
+        assert_eq!(query(&admin, mutate(true, None)).await.unwrap(), json!({"grants":[]}));
+    }
+}
+
+scenario! {
     name: unified_cli_activates_valid_snapshot_via_owner_and_survives_daemon_restart,
     covers: "R100, R107",
     nodes: ["laptop"],
