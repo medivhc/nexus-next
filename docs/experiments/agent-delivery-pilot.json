@@ -1,0 +1,60 @@
+{
+  "historical_jobs": [
+    {
+      "label": "browser-feedback",
+      "pr": 120,
+      "source": "https://github.com/medivhc/nexus-next/actions/runs/47465373597/job/145500821165",
+      "started_at": "2026-12-05T02:05:26Z",
+      "completed_at": "2026-12-05T02:06:25Z",
+      "job_outcome": "failure",
+      "observed": "ordinary-browser-test-failure"
+    },
+    {
+      "label": "android-approval",
+      "pr": 109,
+      "source": "https://github.com/medivhc/nexus-next/actions/runs/47459970995/job/145482819464",
+      "started_at": "2026-12-05T01:14:08Z",
+      "completed_at": "2026-12-05T01:34:01Z",
+      "job_outcome": "failure",
+      "observed": "signer-picker-timeout"
+    },
+    {
+      "label": "android-profiles",
+      "pr": 111,
+      "source": "https://github.com/medivhc/nexus-next/actions/runs/47461424873/job/145487639528",
+      "started_at": "2026-12-05T01:27:12Z",
+      "completed_at": "2026-12-05T01:52:40Z",
+      "job_outcome": "failure",
+      "observed": "target-scenario-passed-outer-suite-failed"
+    },
+    {
+      "label": "dual-clash",
+      "pr": 114,
+      "source": "https://github.com/medivhc/nexus-next/actions/runs/47459086072/job/145479863546",
+      "started_at": "2026-12-05T01:06:13Z",
+      "completed_at": "2026-12-05T01:19:21Z",
+      "job_outcome": "success",
+      "observed": "actual-two-processes"
+    },
+    {
+      "label": "full-ci",
+      "pr": 114,
+      "source": "https://github.com/medivhc/nexus-next/actions/runs/47459086051/job/145479953753",
+      "started_at": "2026-12-05T01:06:27Z",
+      "completed_at": "2026-12-05T01:50:59Z",
+      "job_outcome": "success",
+      "observed": "required-linux-full"
+    }
+  ],
+  "cases": [
+    {
+      "id": "pilot-001",
+      "arm": "A",
+      "delivered": false,
+      "timestamps": {},
+      "human_reviews": null,
+      "integration_rework_count": null,
+      "agent_cost_units": null
+    }
+  ]
+}
