@@ -292,6 +292,17 @@ scenario! {
         let seen = query(&ctl, preview(remove.clone())).await.unwrap();
         query(&ctl, apply(remove, seen["preview"].as_str().unwrap())).await.unwrap();
         assert_eq!(query(&ctl, Request::DnsRules {}).await.unwrap()["rules"].as_array().unwrap().len(), 1);
+        let rewrite = |address: &str, ttl: u32| json!({"kind":"add","id":"rewrite-dev","domain":"dev.example.test",
+            "action":"override","address":address,"ttl":ttl});
+        assert!(query(&ctl, preview(rewrite("1.2.3.4:80", 30))).await.is_err());
+        assert!(query(&ctl, preview(rewrite("ff02::1", 30))).await.is_err());
+        assert!(query(&ctl, preview(rewrite("2001:db8::10", 0))).await.is_err());
+        let change = rewrite("2001:db8::10", 30);
+        let proof = query(&ctl, preview(change.clone())).await.unwrap();
+        assert_eq!(proof["action"]["Override"], json!({"ips":["2001:db8::10"],"ttl":30}));
+        query(&ctl, apply(change, proof["preview"].as_str().unwrap())).await.unwrap();
+        let debug = query(&ctl, Request::DnsExplain { domain: "dev.example.test".into() }).await.unwrap();
+        assert_eq!(debug["result"]["Overridden"]["ips"], json!(["2001:db8::10"]));
     },
 }
 

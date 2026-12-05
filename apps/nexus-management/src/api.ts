@@ -410,6 +410,7 @@ export interface LocalDnsAnswer {
 
 export type DnsEdit =
   | { kind: "add"; id: string; domain: string; action: "allow" | "nxdomain" | "nodata" }
+  | { kind: "add"; id: string; domain: string; action: "override"; address: string; ttl: number }
   | { kind: "remove"; id: string };
 
 export interface DnsEditPreview {

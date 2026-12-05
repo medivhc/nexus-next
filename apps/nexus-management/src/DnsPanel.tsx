@@ -117,6 +117,7 @@ export function DnsPanel({ refresh }: { refresh: number }) {
   const rules = useRequest(() => query("dns_rules", {}), [refresh, version]);
   const [edit, setEdit] = useState<{ change: DnsEdit; preview: DnsEditPreview }>();
   const [editBusy, setEditBusy] = useState(false);
+  const [draftAction, setDraftAction] = useState("nxdomain");
   const [editMessage, setEditMessage] = useState("");
   const [editError, setEditError] = useState("");
 
@@ -190,13 +191,24 @@ export function DnsPanel({ refresh }: { refresh: number }) {
           event.preventDefault();
           const data = new FormData(event.currentTarget);
           const action = data.get("action");
-          if (action !== "allow" && action !== "nxdomain" && action !== "nodata") return;
-          void previewEdit({ kind: "add", id: String(data.get("id") ?? ""), domain: String(data.get("domain") ?? ""), action });
+          const core = { kind: "add" as const, id: String(data.get("id") ?? ""), domain: String(data.get("domain") ?? "") };
+          if (action === "override") {
+            void previewEdit({ ...core, action, address: String(data.get("address") ?? ""), ttl: Number(data.get("ttl")) });
+          } else if (action === "allow" || action === "nxdomain" || action === "nodata") {
+            void previewEdit({ ...core, action });
+          }
         }}>
           <label className="field">新规则编号<input name="id" required maxLength={64} /></label>
           <label className="field">精确域名<input name="domain" required maxLength={254} placeholder="tracker.example.org" /></label>
-          <label className="field">DNS 动作<select name="action"><option value="nxdomain">拒绝 NXDOMAIN</option>
-            <option value="nodata">返回空应答</option><option value="allow">白名单放行</option></select></label>
+          <label className="field">DNS 动作<select name="action" value={draftAction} onChange={(event) => setDraftAction(event.target.value)}>
+            <option value="nxdomain">拒绝 NXDOMAIN</option>
+            <option value="nodata">返回空应答</option><option value="allow">白名单放行</option>
+            <option value="override">改写到指定 IP</option>
+          </select></label>
+          {draftAction === "override" && <>
+            <label className="field">改写地址<input name="address" required maxLength={45} placeholder="192.0.2.10" /></label>
+            <label className="field">TTL（秒）<input name="ttl" type="number" min={1} max={86400} defaultValue={30} required /></label>
+          </>}
           <button type="submit" disabled={editBusy || !!edit || rules.refreshing || !!rules.error}>预览 DNS 新规则</button>
         </form>
         {edit && <div className="notice" role="group" aria-label="确认 DNS 规则改动">

@@ -37,7 +37,7 @@ pub fn default_data_dir() -> PathBuf {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DnsEdit {
-    Add { id: String, domain: String, action: String },
+    Add { id: String, domain: String, action: String, address: Option<String>, ttl: Option<u32> },
     Remove { id: String },
 }
 
@@ -1257,7 +1257,7 @@ async fn dns_change_preview<C: Ctl>(
         return Err(Error::new("invalid_state", "无法读取当前 DNS 规则"));
     };
     let (id, change) = match edit {
-        DnsEdit::Add { id, domain, action } => {
+        DnsEdit::Add { id, domain, action, address, ttl } => {
             let id = identifier(id)?;
             if id.len() > 64 || expected.iter().any(|rule| rule.id == id) {
                 return Err(Error::new("invalid_input", "DNS 规则编号无效或已存在，不会覆盖"));
@@ -1268,11 +1268,19 @@ async fn dns_change_preview<C: Ctl>(
             }
             let matcher = Matcher::parse_domain_exact(&domain)
                 .map_err(|message| Error::new("invalid_input", message))?;
-            let action = match action.as_str() {
-                "allow" => DnsAction::Allow,
-                "nxdomain" => DnsAction::BlockNxdomain,
-                "nodata" => DnsAction::BlockNodata,
-                _ => return Err(Error::new("invalid_input", "暂只支持精确域名放行或阻断")),
+            let action = match (action.as_str(), address, ttl) {
+                ("allow", None, None) => DnsAction::Allow,
+                ("nxdomain", None, None) => DnsAction::BlockNxdomain,
+                ("nodata", None, None) => DnsAction::BlockNodata,
+                ("override", Some(address), Some(ttl @ 1..=86_400)) => {
+                    let ip: std::net::IpAddr = address.trim().parse()
+                        .map_err(|_| Error::new("invalid_input", "改写地址须为 IPv4 或 IPv6，不带端口"))?;
+                    if ip.is_unspecified() || ip.is_multicast() || ip == std::net::Ipv4Addr::BROADCAST {
+                        return Err(Error::new("invalid_input", "不能改写到未指定、组播或广播地址"));
+                    }
+                    DnsAction::Override { ips: vec![ip], ttl }
+                }
+                _ => return Err(Error::new("invalid_input", "改写须给出一个 IP 和 1 至 86400 秒 TTL；其他动作不接受地址")),
             };
             (id.clone(), DnsRuleChange::Add(DnsRule { id, matcher, action }))
         }
