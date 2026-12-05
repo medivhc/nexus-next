@@ -272,27 +272,56 @@ final class NetworkProfiles {
                 throw new IOException("Pending Nexus enrollment changed");
             }
             Files.delete(root.resolve(PENDING));
-            try {
-                // Does not follow symbolic links. The directory was checked by readStage.
-                Files.walkFileTree(stage.dataDir, new SimpleFileVisitor<Path>() {
-                    @Override
-                    public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
-                        Files.delete(file);
-                        return FileVisitResult.CONTINUE;
-                    }
+            return deleteUnindexedDirectory(stage.dataDir);
+        }
+    }
 
-                    @Override
-                    public FileVisitResult postVisitDirectory(Path dir, IOException error) throws IOException {
-                        if (error != null) throw error;
-                        Files.delete(dir);
-                        return FileVisitResult.CONTINUE;
-                    }
-                });
-                return true;
-            } catch (IOException cleanupError) {
-                // Already disconnected from the index; don't resurrect an abandoned workspace.
-                return false;
+    /** Forget a non-active, non-legacy local identity without modifying the remote roster. */
+    boolean forgetMemberProfile(String expectedActive, String id) throws IOException {
+        synchronized (NetworkProfiles.class) {
+            Snapshot old = read();
+            if (!old.activeId.equals(expectedActive) || id.equals(old.activeId) || LEGACY.equals(id)) {
+                throw new IOException("Cannot forget the legacy, active, or changed Nexus profile");
             }
+            if (!Files.notExists(root.resolve(PENDING), LinkOption.NOFOLLOW_LINKS)) {
+                // Even a stale stage marker must not resurrect a profile on index removal.
+                throw new IOException("Resolve pending Nexus enrollment first");
+            }
+            Profile profile = old.profile(id);
+            Path directory = checkedDataDir(profile);
+            // RealSystem writes root_key.bin. Never delete a root key or its potential atomic-write residue.
+            if (!Files.notExists(directory.resolve("root_key.bin"), LinkOption.NOFOLLOW_LINKS)
+                    || !Files.notExists(directory.resolve("root_key.tmp"), LinkOption.NOFOLLOW_LINKS)) {
+                throw new IOException("This device may hold the network root key");
+            }
+            List<Profile> updated = new ArrayList<>(old.profiles);
+            updated.remove(profile);
+            write(new Snapshot(old.activeId, updated));
+            return deleteUnindexedDirectory(directory);
+        }
+    }
+
+    private static boolean deleteUnindexedDirectory(Path directory) {
+        try {
+            // Does not follow symbolic links, including links placed inside the identity directory.
+            Files.walkFileTree(directory, new SimpleFileVisitor<Path>() {
+                @Override
+                public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
+                    Files.delete(file);
+                    return FileVisitResult.CONTINUE;
+                }
+
+                @Override
+                public FileVisitResult postVisitDirectory(Path dir, IOException error) throws IOException {
+                    if (error != null) throw error;
+                    Files.delete(dir);
+                    return FileVisitResult.CONTINUE;
+                }
+            });
+            return true;
+        } catch (IOException cleanupError) {
+            // It is already detached from the index. Do not restore a partially removed identity.
+            return false;
         }
     }
 

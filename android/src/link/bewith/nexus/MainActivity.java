@@ -729,6 +729,8 @@ public class MainActivity extends Activity {
         new AlertDialog.Builder(this).setTitle("选择 " + (target.networkName.isEmpty() ? "已有网络" : target.networkName))
             .setMessage("仅改变下次启动 VPN 时使用的网络。不删除设备身份，也不会自动连接。")
             .setNegativeButton("取消", null)
+            .setNeutralButton(NetworkProfiles.LEGACY.equals(target.id) ? null : "忘记此网络",
+                NetworkProfiles.LEGACY.equals(target.id) ? null : (dialog, which) -> confirmForgetMemberProfile(expected, target))
             .setPositiveButton("选择", new DialogInterface.OnClickListener() {
                 @Override
                 public void onClick(DialogInterface dialog, int which) {
@@ -758,6 +760,41 @@ public class MainActivity extends Activity {
                         showVpnNote("无法开始选择网络，原选择未改变");
                     }
                 }
+            }).show();
+    }
+
+    private void confirmForgetMemberProfile(String expected, NetworkProfiles.Profile target) {
+        if (enrollingNetwork || !enrollmentAllowed()) {
+            showVpnNote("请先断开 VPN，等待其他网络操作完成。");
+            return;
+        }
+        new AlertDialog.Builder(this).setTitle("忘记 " + target.networkName + "？")
+            .setMessage("将删除这台手机在该网络的本地身份和设置。再次连接需重新加入；此操作不会撤销管理员端的成员记录。当前网络、原始网络和可能持有根密钥的网络不在这里删除。")
+            .setNegativeButton("取消", null)
+            .setPositiveButton("确认忘记", (dialog, which) -> {
+                if (enrollingNetwork || !enrollmentAllowed()) {
+                    showVpnNote("状态已改变，未删除网络。");
+                    return;
+                }
+                enrollingNetwork = true;
+                worker.execute(() -> {
+                    String message;
+                    try {
+                        if (!NexusVpnService.canEnrollDisconnected(MainActivity.this, networkDataDir.getAbsolutePath())) {
+                            throw new IOException("VPN 状态已改变");
+                        }
+                        boolean cleaned = new NetworkProfiles(getFilesDir().toPath()).forgetMemberProfile(expected, target.id);
+                        message = cleaned ? "已忘记本机保存的网络。"
+                            : "网络已从列表移除，但有本机临时文件未能清理。";
+                    } catch (IOException | RuntimeException error) {
+                        message = "未忘记网络。请确认没有待处理申请，且该网络未持有根密钥。";
+                    }
+                    final String result = message;
+                    main.post(() -> {
+                        enrollingNetwork = false;
+                        if (!isFinishing() && !isDestroyed()) showVpnNote(result);
+                    });
+                });
             }).show();
     }
 

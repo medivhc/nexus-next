@@ -81,6 +81,34 @@ public final class NetworkProfilesTest {
         NetworkProfiles.StagedEnrollment retry = reopened.stageEnrollment("另一个申请", "待核验", "d".repeat(64));
         check(!retry.profile.id.equals(abandoned.profile.id), "a new request needs an independent identity");
 
+        try {
+            reopened.forgetMemberProfile(home.id, stage.profile.id);
+            throw new AssertionError("cannot forget while enrollment metadata is present");
+        } catch (IOException expected) { }
+        check(reopened.discardEnrollment(retry.profile.id), "remove pending stage before forgetting");
+        for (String protectedId : new String[]{NetworkProfiles.LEGACY, home.id}) {
+            try {
+                reopened.forgetMemberProfile(home.id, protectedId);
+                throw new AssertionError("cannot forget the active or legacy identity");
+            } catch (IOException expected) { }
+        }
+        Path adminKey = stage.dataDir.resolve("root_key.bin");
+        Files.writeString(adminKey, "SYNTHETIC ROOT KEY");
+        try {
+            reopened.forgetMemberProfile(home.id, stage.profile.id);
+            throw new AssertionError("cannot forget a profile with root signing material");
+        } catch (IOException expected) { }
+        check(Files.exists(adminKey), "protected root key must be retained");
+        Files.delete(adminKey);
+        Files.createSymbolicLink(stage.dataDir.resolve("other"), keySentinel);
+        try {
+            reopened.forgetMemberProfile(work.id, stage.profile.id);
+            throw new AssertionError("stale expected selection must not delete anything");
+        } catch (IOException expected) { }
+        check(reopened.forgetMemberProfile(home.id, stage.profile.id), "forget a disconnected secondary member");
+        check(!Files.exists(stage.dataDir) && Files.exists(keySentinel), "delete only that member's data");
+        check(reopened.activeSelection().profile.id.equals(home.id), "forget never switches the network");
+
         Path workDir = reopened.dataDir(work.id);
         Files.delete(workDir);
         try {
