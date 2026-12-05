@@ -142,11 +142,11 @@ test("imports subscription, enables local proxy engine, and switches proxy group
     await page.getByText("订阅下载高级选项", { exact: true }).click();
     await page.getByRole("button", { name: "FlClash 0.9.5 默认值（Android）" }).click();
     await page.getByRole("button", { name: "安全清洗并保存订阅" }).click();
+    await page.getByText("https://sub.example.test/<redacted>?<redacted>", { exact: true }).waitFor();
     const importUa = await page.evaluate(() =>
       window.testRequests.find((entry) => entry.request?.operation === "proxy_engine_import")?.request.user_agent,
     );
     assert.equal(importUa, "FlClash/v0.9.5 clash-verge Platform/android");
-    await page.getByText("https://sub.example.test/<redacted>?<redacted>", { exact: true }).waitFor();
     await page.getByText("tun, allow-lan", { exact: true }).waitFor();
 
     await page.getByRole("button", { name: "启用本地代理引擎" }).click();
