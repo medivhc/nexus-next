@@ -47,6 +47,13 @@ test("browses a device, reads only its observed flow, and probes on explicit req
           { id: "laptop-id", name: "laptop", online: false, isSelf: false, kind: null, rttMs: null, observedAt: null },
         ],
       },
+      local_service_registrations: { services: [] },
+      local_shares: { shares: [
+        { id: "0123abcd", kind: "service", target: "public-web", state: "active", expires_at: 1733086400000, remaining_uses: 2 },
+        { id: "0123abce", kind: "drive", target: "work:/used", state: "exhausted", expires_at: 1733086400000, remaining_uses: 0 },
+        { id: "0123abcf", kind: "service", target: "old-web", state: "expired", expires_at: 1733086400000, remaining_uses: null },
+        { id: "0123abdd", kind: "terminal", target: "watched", state: "revoked", expires_at: 1733086400000, remaining_uses: null }
+      ] },
       paths: {
         paths: [{ kind: "relay", local: "relay", remote: "anchor", rttMs: 39, txBytes: 1024, rxBytes: 2048, metered: false, observedAt: null }],
       },
@@ -100,6 +107,21 @@ test("browses a device, reads only its observed flow, and probes on explicit req
             reply.data = { health: request.probe ? data.health : { ...data.health, probe_type: "tcp_connect", state: "unknown", observed_at: null, reachable: null } };
           } else if (request.operation === "services" && request.device === "laptop-id") {
             reply = { id, ok: false, error: { code: "unreachable", message: "设备离线" } };
+          } else if (request.operation === "local_service_publish") {
+            if (request.name !== "fixture-web" || request.port !== 8081 || request.protocol !== "http" || !request.confirmed || request.device) {
+              throw new Error("unexpected publish request");
+            }
+            data.local_service_registrations.services = [{ name: "fixture-web", port: 8081, protocol: "http", revision: "a".repeat(64) }];
+            reply.data = { path: "phone/fixture-web" };
+          } else if (request.operation === "local_service_remove") {
+            if (request.name !== "fixture-web" || request.revision !== "a".repeat(64) || !request.confirmed) throw new Error("unexpected removal");
+            data.local_service_registrations.services = [];
+            reply.data = { name: request.name, removed: true };
+          } else if (request.operation === "local_share_revoke") {
+            const share = data.local_shares.shares.find((row) => row.id === request.id);
+            if (!request.confirmed || !share) throw new Error("unexpected revoke");
+            share.state = "revoked";
+            reply.data = { id: request.id, revoked: true };
           } else if (request.operation === "http_fault_preview") {
             const draft = request.draft;
             const rule = draft.kind === "add" ?
@@ -282,6 +304,39 @@ test("browses a device, reads only its observed flow, and probes on explicit req
     assert.equal(await page.evaluate(() => testRequests.filter((entry) => entry.request.operation === "rule_rollback").length), 0);
     await page.getByRole("button", { name: "确认恢复" }).click();
     await page.getByText("当前没有自定义规则。", { exact: true }).waitFor();
+    await page.getByRole("button", { name: "设备与服务", exact: true }).click();
+    assert.equal(await page.getByRole("region", { name: "本机临时分享" }).count(), 0);
+    await page.getByRole("region", { name: "设备列表" }).getByRole("button", { name: /phone/ }).click();
+    const publisher = page.getByRole("region", { name: "发布本机服务" });
+    await publisher.getByRole("textbox", { name: "服务名" }).fill("fixture-web");
+    await publisher.getByRole("spinbutton", { name: "本机端口" }).fill("8081");
+    await publisher.getByRole("button", { name: "预览发布" }).click();
+    await publisher.getByText("fixture-web → 127.0.0.1:8081（HTTP）").waitFor();
+    assert.equal(await page.evaluate(() => window.testRequests.filter(({ request }) => request?.operation === "local_service_publish").length), 0);
+    await publisher.getByRole("button", { name: "取消发布" }).click();
+    await publisher.getByRole("button", { name: "预览发布" }).click();
+    await publisher.getByRole("button", { name: "确认发布", exact: true }).click();
+    await publisher.getByRole("status").filter({ hasText: "未验证应用是否正在监听" }).waitFor();
+    assert.equal(await page.evaluate(() => window.testRequests.filter(({ request }) => request?.operation === "local_service_publish").length), 1);
+    await publisher.getByRole("button", { name: "取消发布 fixture-web", exact: true }).click();
+    await publisher.getByRole("button", { name: "保留服务", exact: true }).click();
+    assert.equal(await page.evaluate(() => window.testRequests.filter(({ request }) => request?.operation === "local_service_remove").length), 0);
+    await publisher.getByRole("button", { name: "取消发布 fixture-web", exact: true }).click();
+    await publisher.getByRole("button", { name: "确认取消发布", exact: true }).click();
+    await publisher.getByRole("status").filter({ hasText: "已取消发布 fixture-web" }).waitFor();
+    await publisher.getByText("本机暂无可取消发布的回环 HTTP/TCP 服务。").waitFor();
+    const sharing = page.getByRole("region", { name: "本机临时分享" });
+    for (const status of ["有效", "已过期", "已用尽", "已撤销"]) await sharing.getByText(new RegExp(status)).first().waitFor();
+    assert.equal(await sharing.getByRole("button", { name: "撤销分享", exact: true }).count(), 1);
+    await sharing.getByRole("button", { name: "撤销分享", exact: true }).click();
+    await sharing.getByRole("button", { name: "取消", exact: true }).click();
+    assert.equal(await page.evaluate(() => window.testRequests.some(({ request }) => request?.operation === "local_share_revoke")), false);
+    await sharing.getByRole("button", { name: "撤销分享", exact: true }).click();
+    await sharing.getByRole("button", { name: "确认撤销", exact: true }).click();
+    await sharing.getByText("本机已撤销该分享。").waitFor();
+    await sharing.getByRole("listitem").filter({ hasText: "public-web" }).getByText(/已撤销/).waitFor();
+    assert.deepEqual(await page.evaluate(() => window.testRequests.find(({ request }) => request?.operation === "local_share_revoke").request),
+      { operation: "local_share_revoke", id: "0123abcd", confirmed: true });
   } finally {
     if (browser) await browser.close();
     await new Promise((resolve) => server.close(resolve));

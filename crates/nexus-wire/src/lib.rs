@@ -1204,6 +1204,9 @@ pub enum CtlRequest {
         expected: Vec<nexus_net_core::http_rewrite::HttpRule>,
         change: HttpFaultRuleChange,
     },
+    /// Local owner: loopback services eligible for guarded removal.
+    LocalServiceRegistrations,
+    LocalServiceRemove { name: String, revision: NodeId },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1246,6 +1249,14 @@ pub enum HttpFaultRuleChange {
 pub enum DnsRuleChange {
     Add(nexus_net_core::dns_policy::DnsRule),
     Remove { id: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalServiceRegistration {
+    pub name: String,
+    pub protocol: String,
+    pub port: u16,
+    pub revision: NodeId,
 }
 
 /// 自适应选路里的一个目标（R108）。
@@ -1417,6 +1428,7 @@ pub enum CtlResponse {
     EnrollmentApprovers(Vec<EnrollmentApproverInfo>),
     EnrollmentApproverInbox(EnrollmentApproverInbox),
     EnrollmentApproverDecision(EnrollmentApproverResult),
+    LocalServiceRegistrations(Vec<LocalServiceRegistration>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -2973,6 +2973,16 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 out
             }
         }
+        CtlResponse::LocalServiceRegistrations(rows) => {
+            if json {
+                let services: Vec<_> = rows.iter().map(|row| json!({
+                    "name": row.name, "port": row.port, "protocol": row.protocol,
+                })).collect();
+                doc(json!({ "schema": JSON_SCHEMA, "services": services }))
+            } else {
+                format!("{} 项本机回环服务登记\n", rows.len())
+            }
+        }
         CtlResponse::RouteApps(list) => {
             if json {
                 let rules: Vec<Value> = list
