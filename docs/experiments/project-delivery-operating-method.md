@@ -43,3 +43,16 @@
 - **不重新开大量工作：** 已开始的分支继续验收；下次拉新任务先处理最接近用户验收的两项。构建或环境阻塞明确记条件。Dot 沙盒真实入网 [#108](https://github.com/medivhc/nexus-next/pull/108) 保持暂停，不能把模拟器通过写成沙盒也通了。
 - **能力项先收尾：** [#120](https://github.com/medivhc/nexus-next/pull/120) 提供定向反馈；[蓝图 DNS/HTTP #117](https://github.com/medivhc/nexus-next/pull/117) 属于交付验收，不因画完设计图就算完成。现有审批、分流或 UI 源码不因本方法文档而重构。
 - **轻量复盘：** 每完成一小批，只问项目结果有没有前进、哪类等待反复发生、有没有返工或漏验。记录首个有效反馈、可交付时间和失败类别；不要把快速 CI 的分钟数当项目交付时长。发现方法比问题更重，就删规则；若需要复测某个争议点，复用 [并行试验看板](engineering-parallel-pilot.md)，不让试验挡交付。
+
+## 7. 共享依赖：一个入口、一个主责
+
+同一套验收脚本或同一跨模块契约被多个产品 PR 使用时，把它列成独立的交付依赖。只指定一个修复来源；未合入期间，必要的分支可以带入同一份补丁，注明源提交，不各写一套，也不拦住不依赖它的开发。验证仍以各 PR 的最终提交为准。
+
+| 交接字段 | 首个实际案例 |
+|---|---|
+| 目标和约束 | R142 订阅导入浏览器测试先等保存结果，再读取实际导入请求；保留原 User-Agent 断言，不改变产品行为，不合并主分支。 |
+| 主责和修复来源 | 共享验收归 [#120](https://github.com/medivhc/nexus-next/pull/120) 的交付线；[源提交](https://github.com/medivhc/nexus-next/commit/399b9ecbfd4fdad4fc827437b90872dcdac88f9e)。 |
+| 已核对的下游 | [#109](https://github.com/medivhc/nexus-next/pull/109) 的桌面验收曾因同一竞态失败，现已带入[完全相同的测试文件](https://github.com/medivhc/nexus-next/commit/6851c16045eb64a591fc78d675ca2321cb2a6e0a)；[#114](https://github.com/medivhc/nexus-next/pull/114) 和 [#117](https://github.com/medivhc/nexus-next/pull/117) 已有同类等待，不重新写。 |
+| 证据与下一步 | [#120 已通过的快速检查](https://github.com/medivhc/nexus-next/actions/runs/47467397776)。[#109 原桌面日志](https://github.com/medivhc/nexus-next/actions/runs/47469210625/job/145513425677)。复查下游提交的浏览器结果；Android 的审批与实际入网照原标准单独验收。共享修复进入共同基线后，新分支直接继承。 |
+
+为什么值得先用：一项 [BBC Worldwide 九人团队的 12 个月同行评审案例](https://pure.qub.ac.uk/en/publications/lean-software-management-bbc-worldwide-case-study/) 在采用小批量、可视化管理等一组实践后，报告交付周期改善 37%，客户报告缺陷下降 24%。这是可以借鉴的案例，不说明单项措施造成全部变化，也不作为 Nexus 的收益预测。
