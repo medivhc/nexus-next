@@ -103,3 +103,7 @@
 执行顺序：先为当前同一 SHA 保存测试清单（需求、断言、后端、需特权/共享资源）与每个测试目标的构建/运行时间。找耗时最高一批，先合并完全相同的静态检查、去除可证明的重复搭建和等待，再把具体等价断言下沉。每项改动用临时受控错误验证新测试仍会失败：例如把应拒绝结果改成接受，或把默认出口选错；不删除独有证据。最后按剩余用例的实测耗时和资源约束分片，同一 AVD、固定端口、独占网络环境不并发抢占；比较单 runner 并发与跨 runner 分片的墙钟、总 runner 分钟和失败率。原门禁继续跑，直到无漏验、失败仍被拦住且 5 分钟热路径实证成立。测试数下降不是成效，端到端耗时和同等故障检出才是。
 
 参考：[Google Testing：哪些行为留给端到端测试](https://testing.googleblog.com/2015/04/just-say-no-to-more-end-to-end-tests.html)；[Nextest 测试组和并发限制](https://nexte.st/docs/configuration/test-groups/)。
+
+#### 第一处可证伪的减量候选
+
+固定原源码的 34 个 CLI L2 目标，从 `scenario!` 声明静态提取 166 个场景，32 个指定 `sim: (pending ...)`。其中 `fullnode`、`drive_mount`、`session_restart`、`upgrade`、`open` 合计 21 个场景全部是仿真 pending，未发现同目标的普通 Rust 测试。[测试宏](https://github.com/medivhc/nexus-next/blob/f7b9f8f6040a2930b1c66570375372e5353e9aba/crates/nexus-testkit/src/lib.rs#L1890)为这些声明生成 `#[ignore]` 的空 `sim()`，真实测试仍生成。目前原 L2 即便执行零仿真，Cargo 仍将它们纳入构建列表。可以考虑不让这五个目标进入**只跑仿真**的路径，保留真实环境验收并加防漏保护：后来新增可运行的仿真用例时必须回到 L2。这是静态筛查，不是已验证的分钟数；完整管线稍后仍编译 L3，所以不能把所有链接开销都算成完整 CI 节省。原始逐目标实测：[影子工作流](https://github.com/medivhc/nexus-next/actions/runs/47483621976)。
