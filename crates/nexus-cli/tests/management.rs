@@ -56,6 +56,17 @@ scenario! {
         let body = tokio::task::spawn_blocking(move || nexus_testkit::http_get(port, "/")).await.unwrap().unwrap();
         assert_eq!(body, "hello from home");
 
+        w.cli_ok("laptop", &["dns", "add", "--id", "block-proof", "--domain-exact", "private-proof.test", "--block"]).await;
+        let dns = query(&ctl, Request::DnsRules {}).await.unwrap();
+        assert_eq!(dns["rules"][0]["id"], "block-proof");
+        assert_eq!(dns["rules"][0]["action"], "BlockNxdomain");
+        let result = query(&ctl, Request::DnsExplain { domain: "private-proof.test.".into() }).await.unwrap();
+        assert_eq!(result["result"]["BlockedNxdomain"]["rule_id"], "block-proof");
+        assert_eq!(result["source"], "predicted");
+        let private = query(&ctl, Request::DnsExplain { domain: "web.home.internal".into() }).await.unwrap();
+        assert_eq!(private["result"], "PrivateInternal");
+        assert_eq!(query(&ctl, Request::DnsExplain { domain: "https://wrong.test:443".into() }).await.unwrap_err().code, "invalid_input");
+
         // Route edit preview is read-only; changed current rules invalidate it.
         let rule = json!({"match_kind":"domain_exact","value":"proof.test","action":{"kind":"reject"}});
         let preview = query(&ctl, request(json!({"operation":"rule_preview","rule":rule}))).await.unwrap();
@@ -227,5 +238,121 @@ scenario! {
             }))).await.unwrap_err().code,
             "invalid_input"
         );
+    },
+}
+
+scenario! {
+    name: native_dns_probe_distinguishes_missing_tun_from_an_actual_query,
+    covers: "R105, R155",
+    nodes: ["laptop"],
+    sim: (pending "uses the native owner control socket"),
+    real: yes,
+    run: |w: World| async move {
+        let ctl = UnixCtl::new(&w.data_dir("laptop"), None);
+        let probe = |domain: &str| Request::LocalDnsProbe { domain: domain.into() };
+        assert!(query(&ctl, probe("https://ignored.test/path")).await.is_err());
+        let response = query(&ctl, probe("Web.Home.Internal.")).await.unwrap();
+        let probe = &response["probe"];
+        assert_eq!(probe["name"], "web.home.internal");
+        assert_eq!(probe["tun_enabled"], false);
+        assert_eq!(probe["dns_rule"], "private_internal");
+        assert_eq!(probe["route"], "service");
+        assert_eq!(probe["a"]["rcode"], "servfail");
+        assert_eq!(probe["aaaa"]["addrs"], json!([]));
+    },
+}
+
+scenario! {
+    name: native_dns_edits_refuse_stale_confirmation_and_duplicate_names,
+    covers: "R105, R121",
+    nodes: ["laptop"],
+    sim: (pending "uses the native owner control socket"),
+    real: yes,
+    run: |w: World| async move {
+        let ctl = UnixCtl::new(&w.data_dir("laptop"), None);
+        let preview = |change| request(json!({"operation":"dns_change_preview", "change":change}));
+        let apply = |change, key: &str| request(json!({"operation":"dns_change_apply", "change":change, "preview":key}));
+        let target = json!({"kind":"add","id":"block-test","domain":"tracker.test","action":"nxdomain"});
+        let intervening = json!({"kind":"add","id":"separate","domain":"other.test","action":"nodata"});
+        let reserved = json!({"kind":"add","id":"private","domain":"web.home.internal","action":"allow"});
+        assert!(query(&ctl, preview(reserved)).await.is_err());
+
+        let prior = query(&ctl, preview(target.clone())).await.unwrap();
+        assert_eq!(query(&ctl, Request::DnsRules {}).await.unwrap()["rules"], json!([]));
+        let other = query(&ctl, preview(intervening.clone())).await.unwrap();
+        query(&ctl, apply(intervening, other["preview"].as_str().unwrap())).await.unwrap();
+        assert_eq!(query(&ctl, apply(target.clone(), prior["preview"].as_str().unwrap())).await.unwrap_err().code, "preview_stale");
+
+        let fresh = query(&ctl, preview(target.clone())).await.unwrap();
+        query(&ctl, apply(target.clone(), fresh["preview"].as_str().unwrap())).await.unwrap();
+        assert!(query(&ctl, preview(target)).await.is_err());
+        let explained = query(&ctl, Request::DnsExplain { domain: "tracker.test".into() }).await.unwrap();
+        assert_eq!(explained["result"]["BlockedNxdomain"]["rule_id"], "block-test");
+        let remove = json!({"kind":"remove","id":"block-test"});
+        let seen = query(&ctl, preview(remove.clone())).await.unwrap();
+        query(&ctl, apply(remove, seen["preview"].as_str().unwrap())).await.unwrap();
+        assert_eq!(query(&ctl, Request::DnsRules {}).await.unwrap()["rules"].as_array().unwrap().len(), 1);
+        let rewrite = |address: &str, ttl: u32| json!({"kind":"add","id":"rewrite-dev","domain":"dev.example.test",
+            "action":"override","address":address,"ttl":ttl});
+        assert!(query(&ctl, preview(rewrite("1.2.3.4:80", 30))).await.is_err());
+        assert!(query(&ctl, preview(rewrite("ff02::1", 30))).await.is_err());
+        assert!(query(&ctl, preview(rewrite("2001:db8::10", 0))).await.is_err());
+        let change = rewrite("2001:db8::10", 30);
+        let proof = query(&ctl, preview(change.clone())).await.unwrap();
+        assert_eq!(proof["action"]["Override"], json!({"ips":["2001:db8::10"],"ttl":30}));
+        query(&ctl, apply(change, proof["preview"].as_str().unwrap())).await.unwrap();
+        let debug = query(&ctl, Request::DnsExplain { domain: "dev.example.test".into() }).await.unwrap();
+        assert_eq!(debug["result"]["Overridden"]["ips"], json!(["2001:db8::10"]));
+    },
+}
+
+scenario! {
+    name: native_http_debug_preview_matches_without_returning_mock_body,
+    covers: "R109",
+    nodes: ["laptop"],
+    sim: (pending "uses the native owner control socket"),
+    real: yes,
+    run: |w: World| async move {
+        w.cli_ok("laptop", &["http", "add", "--id", "test-mock", "--domain-exact",
+            "api.example.test", "--path", "/v1/", "--mock-json", "FIXTURE_SECRET", "--status", "201"]).await;
+        let ctl = UnixCtl::new(&w.data_dir("laptop"), None);
+        let list = query(&ctl, request(json!({"operation":"http_debug_rules"}))).await.unwrap();
+        assert!(!list.to_string().contains("FIXTURE_SECRET"));
+        let preview = |path: &str| request(json!({"operation":"http_debug_preview","host":"API.example.test","path":path}));
+        let match_result = query(&ctl, preview("/v1/item")).await.unwrap();
+        assert_eq!(match_result["match"]["id"], "test-mock");
+        assert_eq!(match_result["match"]["status"], 201);
+        assert!(!match_result.to_string().contains("FIXTURE_SECRET"));
+        assert!(query(&ctl, preview("/v2/item")).await.unwrap()["match"].is_null());
+        assert!(query(&ctl, preview("/v1/item?token=no")).await.is_err());
+    },
+}
+
+scenario! {
+    name: native_http_fault_changes_are_confirmed_scoped_and_atomic,
+    covers: "R109",
+    nodes: ["laptop"],
+    sim: (pending "uses the native owner control socket"),
+    real: yes,
+    run: |w: World| async move {
+        let ctl = UnixCtl::new(&w.data_dir("laptop"), None);
+        let preview = |draft| request(json!({"operation":"http_fault_preview","draft":draft}));
+        let apply = |draft, key: &str| request(json!({"operation":"http_fault_apply","draft":draft,"preview":key}));
+        let fault = |id: &str, host: &str| json!({"kind":"add","id":id,"host":host,"path":"/v1/","status":503});
+        assert!(query(&ctl, preview(fault("unsafe", "example.com"))).await.is_err());
+        let first = fault("first", "example.test");
+        let candidate = query(&ctl, preview(first.clone())).await.unwrap();
+        assert_eq!(query(&ctl, request(json!({"operation":"http_debug_rules"}))).await.unwrap()["rules"], json!([]));
+        let second = fault("second", "other.test");
+        let other = query(&ctl, preview(second.clone())).await.unwrap();
+        query(&ctl, apply(second, other["preview"].as_str().unwrap())).await.unwrap();
+        assert_eq!(query(&ctl, apply(first.clone(), candidate["preview"].as_str().unwrap())).await.unwrap_err().code, "preview_stale");
+        let fresh = query(&ctl, preview(first.clone())).await.unwrap();
+        query(&ctl, apply(first.clone(), fresh["preview"].as_str().unwrap())).await.unwrap();
+        assert!(query(&ctl, preview(first)).await.is_err());
+        let remove = json!({"kind":"remove","id":"first"});
+        let deletion = query(&ctl, preview(remove.clone())).await.unwrap();
+        query(&ctl, apply(remove, deletion["preview"].as_str().unwrap())).await.unwrap();
+        assert_eq!(query(&ctl, request(json!({"operation":"http_debug_rules"}))).await.unwrap()["rules"].as_array().unwrap()[0]["id"], "second");
     },
 }

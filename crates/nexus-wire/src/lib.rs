@@ -1165,6 +1165,27 @@ pub enum CtlRequest {
     RouteAppList,
     /// 按某个应用说明 `target`（主机:端口）会走哪里、命中第几层（R150）。回应 `Explained`。
     RouteExplainApp { target: String, app: management::AppSelector },
+    DnsRulesChangeIfUnchanged {
+        expected: Vec<nexus_net_core::dns_policy::DnsRule>,
+        change: DnsRuleChange,
+    },
+    /// Append-only owner compare-and-swap for explicit local fault-test rules.
+    HttpFaultRulesChangeIfUnchanged {
+        expected: Vec<nexus_net_core::http_rewrite::HttpRule>,
+        change: HttpFaultRuleChange,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HttpFaultRuleChange {
+    Add(nexus_net_core::http_rewrite::HttpRule),
+    Remove { id: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DnsRuleChange {
+    Add(nexus_net_core::dns_policy::DnsRule),
+    Remove { id: String },
 }
 
 /// 自适应选路里的一个目标（R108）。
