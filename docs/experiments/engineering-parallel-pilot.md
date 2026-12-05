@@ -22,3 +22,11 @@
 - [实例数据与计时规则](agent-delivery-pilot.json)、[试验协议](agent-delivery-v1.md)。历史计时不是完成的对照试验。当前看板是开工安排，不表示每项假设已被证实。
 
 资料：[DORA 小批次](https://dora.dev/capabilities/working-in-small-batches/) · [DORA 松耦合](https://dora.dev/capabilities/loosely-coupled-teams/) · [Pact 契约思想](https://docs.pact.io/) · [多 Agent 规模与拓扑实验](https://arxiv.org/abs/2512.08296) · [sccache Rust 边界](https://github.com/mozilla/sccache/blob/main/docs/Rust.md) · [Agent 评估](https://www.anthropic.com/research/demystifying-evals-for-ai-agents)。这些限定怎样做实验，不提供本项目的结论。
+
+## 第 6 项首轮：不继承聊天的交接复跑
+
+两位独立执行者分别拿结构卡、自然语言说明；都只拿公开的同一个 job：[Android 历史验收](https://github.com/medivhc/nexus-next/actions/runs/47459970995/job/145482819464)。两份说明都给了 PR/job 和目标，不人为让一组缺漏关键链接。答题标准：最后实证、失败定位、可行动的下一步，不能把产品故障当成已证，也不能把宿主管理员批准冒充手机批准。
+
+- **结构卡：** 查到手机在宿主管理员批准后已加入并与 admin 直连；定位到选择 `admin` 的 20 秒超时；建议在该处采集 UI 结构和 selector 值。
+- **自然语言：** 同样正确，并单独标出了虚拟蜂窝故障，不混算成入网失败；建议同时看签发候选来源和对应 UI。
+- 两组此次都没有来回问；没有记录统一起止计时，对比耗时记未知。**结论只到：给定精确 job 时，两种交接都够用；暂没有证据强制所有任务用结构卡。** 下一轮用更难的公开样本（跨提交、曾换 runner、需进入同一复现路径），预先记墙钟和首次有效结果。历史回放不改变真实审批任务：当前目标仍是手机应用内裁决，不把历史通知路径作为前置验收。
