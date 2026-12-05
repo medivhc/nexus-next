@@ -1,0 +1,44 @@
+name: CI case cost shadow
+on:
+  push:
+    branches: [experiment/ci-case-cost-shadow]
+    paths: ['.github/workflows/ci-case-cost-shadow.yml', 'tools/ci_case_cost_shadow.py']
+
+permissions:
+  contents: read
+concurrency:
+  group: ci-case-cost-shadow
+  cancel-in-progress: true
+
+jobs:
+  baseline:
+    name: Measure original L2 work without changing required checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 48
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Free build space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker system prune -af || true
+          df -h /
+      - name: Restore dependency cache without publishing
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-targets: false
+          save-if: false
+      - name: Measure original L2 selection and phases
+        run: python3 -u tools/ci_case_cost_shadow.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: l2-case-cost
+          path: |
+            target/ci-case-cost/
+            target/cargo-timings/
+          if-no-files-found: warn
