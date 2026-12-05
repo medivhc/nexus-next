@@ -330,6 +330,27 @@ impl<T: Transport, S: System> Node<T, S> {
         platform: Option<String>,
         discovery_override: Option<String>,
     ) -> Result<CtlResponse, WireError> {
+        self.request_enrollment(invite_text, device_name, platform, discovery_override, None).await
+    }
+
+    /// Submit only the invitation that was reviewed for this disconnected profile.
+    pub async fn staged_enrollment_request(
+        &self, invite: &str, name: String, expected: PublicKey,
+    ) -> Result<EnrollmentRequestReport, WireError> {
+        match self.request_enrollment(invite, Some(name), Some("android".into()), None, Some(expected)).await? {
+            CtlResponse::EnrollmentRequest(report) => Ok(report),
+            _ => Err(internal("入网申请返回无效结果")),
+        }
+    }
+
+    async fn request_enrollment(
+        &self,
+        invite_text: &str,
+        device_name: Option<String>,
+        platform: Option<String>,
+        discovery_override: Option<String>,
+        staged_root: Option<PublicKey>,
+    ) -> Result<CtlResponse, WireError> {
         let _request = self.enrollment_request_lock.lock().await;
         if self.trust.borrow().root.is_some() {
             return Err(err(ErrorCode::InvalidState, "本机已经属于一个网络"));
@@ -337,6 +358,9 @@ impl<T: Transport, S: System> Node<T, S> {
         let now = self.system.now();
         let signed_invite = SignedNetworkInvite::decode(invite_text).map_err(map_enroll_err)?;
         signed_invite.verify(now).map_err(map_enroll_err)?;
+        if staged_root.is_some_and(|expected| signed_invite.invite.network_id != expected) {
+            return Err(err(ErrorCode::Denied, "邀请与已核对的网络指纹不一致"));
+        }
 
         let provider_url = match discovery_override {
             Some(u) => {
@@ -402,7 +426,8 @@ impl<T: Transport, S: System> Node<T, S> {
                 device_id: self.me(),
                 device_name: name.clone(),
                 platform: platform.clone(),
-                addr_hint: self.transport.local_hint(),
+                // The new profile is not reachable until the user selects and starts it.
+                addr_hint: if staged_root.is_some() { String::new() } else { self.transport.local_hint() },
                 challenge_nonce,
                 provider_url: provider_url.clone(),
                 created_at: now,
@@ -504,6 +529,35 @@ impl<T: Transport, S: System> Node<T, S> {
         &self,
         request_id_override: Option<String>,
     ) -> Result<CtlResponse, WireError> {
+        self.check_enrollment(request_id_override, None).await
+    }
+
+    /// Returns a joined report only after checking the saved signed roster and
+    /// grant against both the confirmed network and this specific local identity.
+    pub async fn staged_enrollment_status(&self, expected: PublicKey) -> Result<EnrollmentRequestReport, WireError> {
+        let CtlResponse::EnrollmentRequest(report) = self.check_enrollment(None, Some(expected)).await? else {
+            return Err(internal("入网状态返回无效结果"));
+        };
+        if report.joined {
+            let denied = || err(ErrorCode::Denied, "已保存的成员授权不匹配此网络或设备");
+            let trust = self.trust.borrow();
+            let roster = trust.roster.as_ref().ok_or_else(denied)?.verify(&expected).map_err(|_| denied())?;
+            let enrollment = self.enrollment.borrow();
+            let grant = enrollment.membership_grant.as_ref().ok_or_else(denied)?;
+            if trust.root != Some(expected) || report.record.device_id != self.me()
+                || roster.device(self.me()).is_none() {
+                return Err(denied());
+            }
+            grant.verify(&expected, &self.me(), self.system.now(), Some(roster)).map_err(|_| denied())?;
+        }
+        Ok(report)
+    }
+
+    async fn check_enrollment(
+        &self,
+        request_id_override: Option<String>,
+        staged_root: Option<PublicKey>,
+    ) -> Result<CtlResponse, WireError> {
         let _request = self.enrollment_request_lock.lock().await;
         let outgoing = self
             .enrollment
@@ -511,6 +565,9 @@ impl<T: Transport, S: System> Node<T, S> {
             .outgoing
             .clone()
             .ok_or_else(|| err(ErrorCode::NotFound, "本机当前没有进行中的入网申请"))?;
+        if staged_root.is_some_and(|expected| outgoing.network_id != expected) {
+            return Err(err(ErrorCode::Denied, "保存的申请与已核对的网络指纹不一致"));
+        }
 
         if let Some(id_str) = request_id_override {
             let parsed = RequestId::from_hex(&id_str)
@@ -659,8 +716,10 @@ impl<T: Transport, S: System> Node<T, S> {
                     KEY_ADDRS,
                     &self.trust.borrow().addrs.iter().map(|(k, v)| (*k, v.clone())).collect::<Vec<_>>(),
                 );
-                if let Some(anchor) = roster.roster.anchor.as_deref() {
-                    let _ = self.transport.use_relay(anchor).await;
+                if staged_root.is_none() {
+                    if let Some(anchor) = roster.roster.anchor.as_deref() {
+                        let _ = self.transport.use_relay(anchor).await;
+                    }
                 }
                 self.roster_epoch.send_modify(|v| *v += 1);
                 drop(_write);
@@ -680,7 +739,9 @@ impl<T: Transport, S: System> Node<T, S> {
                     st.save(&self.system)?;
                 }
 
-                let _ = self.broadcast_roster(None).await;
+                if staged_root.is_none() {
+                    let _ = self.broadcast_roster(None).await;
+                }
 
                 Ok(CtlResponse::EnrollmentRequest(EnrollmentRequestReport {
                     record: updated,

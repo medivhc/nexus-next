@@ -16,10 +16,11 @@ public final class ApprovalReceiver extends BroadcastReceiver {
     public void onReceive(Context context, Intent intent) {
         final Context app = context.getApplicationContext();
         final String key = intent.getStringExtra(ApprovalNotifier.EXTRA_KEY);
+        final String profile = intent.getStringExtra(ApprovalNotifier.EXTRA_PROFILE);
         final String node = intent.getStringExtra(ApprovalNotifier.EXTRA_NODE);
         final String id = intent.getStringExtra(ApprovalNotifier.EXTRA_ID);
         final String kind = intent.getStringExtra(ApprovalNotifier.EXTRA_KIND);
-        if (key == null || node == null || id == null || kind == null) {
+        if (profile == null || key == null || node == null || id == null || kind == null) {
             return;
         }
         String typed = "";
@@ -33,7 +34,7 @@ public final class ApprovalReceiver extends BroadcastReceiver {
             @Override
             public void run() {
                 try {
-                    decide(app, key, node, id, kind, note);
+                    decide(app, profile, key, node, id, kind, note);
                 } finally {
                     pending.finish();
                 }
@@ -41,9 +42,11 @@ public final class ApprovalReceiver extends BroadcastReceiver {
         }, "nexus-approval-decide").start();
     }
 
-    private static void decide(Context app, String key, String node, String id, String kind, String note) {
+    private static void decide(Context app, String profile, String key, String node, String id, String kind, String note) {
+        java.io.File directory = NexusVpnService.runningProfileDirectory(profile);
+        if (directory == null) return; // A stale notification cannot decide on another network.
         NotificationManager nm = app.getSystemService(NotificationManager.class);
-        String raw = NexusCore.nativeApprovalDecide(app.getFilesDir().getAbsolutePath(), node, id, kind, ApprovalNotifier.TTL_MS, note);
+        String raw = NexusCore.nativeApprovalDecide(directory.getAbsolutePath(), node, id, kind, ApprovalNotifier.TTL_MS, note);
         String error;
         try {
             JSONObject v = new JSONObject(raw);

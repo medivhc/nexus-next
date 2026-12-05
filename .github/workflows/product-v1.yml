@@ -12,6 +12,7 @@ on:
       - tools/android_proxy_fixtures.py
       - tools/android_management_e2e.py
       - tools/android_remote_management_e2e.py
+      - tools/android_enrollment_e2e.py
       - tools/linux_remote_management_e2e.py
       - android/**
       - crates/nexus-cli/tests/service_health.rs
@@ -101,6 +102,8 @@ jobs:
           printf 'ANDROID_HOME=%s\nANDROID_SDK_ROOT=%s\nANDROID_AVD_HOME=%s\n' \
             "$sdk_root" "$sdk_root" "$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
           printf '%s\n' "$sdk_root/platform-tools" >> "$GITHUB_PATH"
+      - name: Verify signed network invite preview
+        run: cargo test --locked -p nexus-android --lib invite_preview
       - name: Build Android x86_64 APK
         run: |
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.3.13750724"
@@ -134,14 +137,32 @@ jobs:
           # The disposable AVD only needs local fixture traffic. Avoid relying on public Internet validation.
           adb -s emulator-5554 shell settings put global captive_portal_mode 0
           adb -s emulator-5554 shell settings put global mobile_data_always_on 1
+          # Preserve both results. Explicit pipefail catches the profile script even through tee.
+          set -o pipefail
+          profiles=0
+          python3 -u tools/android_proxy_e2e.py --profiles-only --serial emulator-5554 \
+            --sdk "$ANDROID_HOME" 2>&1 | tee target/product-v1-profiles.log || profiles=$?
+          enrollment=0
+          cargo build --locked --release -p nexus-cli --bin nexus
+          cargo build --locked --release -p nexus-fabric-iroh --example local_relay
+          relay_host=$(ip -4 route get 192.0.2.1 | awk '{for(i=1;i<=NF;i++) if ($i=="src") {print $(i+1); exit}}')
+          test -n "$relay_host"
+          python3 -u tools/android_enrollment_e2e.py --profile-enrollment --serial emulator-5554 \
+            --relay-host "$relay_host" --bin target/release/nexus \
+            --relay-bin target/release/examples/local_relay 2>&1 | tee target/product-v1-profile-enrollment.log || enrollment=$?
+          network=0
           python3 tools/product_v1_acceptance.py --case aosp --serial emulator-5554 \
-            --sdk "$ANDROID_HOME" --report target/product-v1-aosp.json
+            --sdk "$ANDROID_HOME" --report target/product-v1-aosp.json || network=$?
+          test "$profiles" -eq 0 && test "$network" -eq 0 && test "$enrollment" -eq 0
       - name: Save Android evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: product-v1-aosp
-          path: target/product-v1-aosp.json
+          path: |
+            target/product-v1-aosp.json
+            target/product-v1-profiles.log
+            target/product-v1-profile-enrollment.log
 
   desktop:
     name: Product V1 desktop window (${{ matrix.os }})
