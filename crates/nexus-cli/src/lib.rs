@@ -4857,7 +4857,11 @@ fn report_fields(r: &StatusReport) -> serde_json::Map<String, Value> {
 /// 按显示宽度（中日韩字符占两列）在右边补空格。
 fn pad_width(s: &str, width: usize) -> String {
     let w: usize = s.chars().map(|c| if (c as u32) < 0x1100 { 1 } else { 2 }).sum();
-    format!("{s}{}", " ".repeat(width.saturating_sub(w)))
+    let padding = width.saturating_sub(w);
+    let mut result = String::with_capacity(s.len() + padding);
+    result.push_str(s);
+    result.extend(std::iter::repeat_n(' ', padding));
+    result
 }
 
 /// 没有节点自述补充的原因。

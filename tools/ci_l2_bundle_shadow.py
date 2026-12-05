@@ -25,6 +25,14 @@ def run(stage, suffix, capture=False):
     if result.returncode != 0:
         print(contents[-8000:], flush=True)
         raise SystemExit(result.returncode)
+    if stage == "bundle_compile_link":
+        for line in contents.splitlines():
+            if "Compiling " in line or "Finished " in line or "Executable " in line:
+                print("CI_CASE_COST_BUILD " + line.strip(), flush=True)
+    if stage == "bundle_execution":
+        for line in contents.splitlines():
+            if "test result:" in line:
+                print("CI_CASE_COST_TEST " + line.strip(), flush=True)
     if capture:
         return set(re.findall(r"(?m)^([\w:]+): test$", contents))
 
