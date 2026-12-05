@@ -18,7 +18,7 @@ export ANDROID_BUILD_TOOLS="$sdk/build-tools/34.0.0"
 export PATH="$sdk/platform-tools:$PATH"
 (set +o pipefail; yes | "$manager" --sdk_root="$sdk" --licenses >/dev/null)
 packages=('platform-tools' 'platforms;android-34' 'build-tools;34.0.0' 'ndk;27.3.13750724')
-if [[ "$mode" != apk ]]; then packages+=('emulator' 'system-images;android-34;default;x86_64'); fi
+if [[ "$mode" != apk ]]; then packages+=('emulator' 'system-images;android-34;google_apis;x86_64'); fi
 "$manager" --sdk_root="$sdk" "${packages[@]}"
 tools/build-android.sh x86_64
 test -s target/android/nexus.apk
@@ -27,7 +27,7 @@ if [[ "$mode" = apk ]]; then exit 0; fi
 export ANDROID_AVD_HOME="$RUNNER_TEMP/fast-acceptance-avd"
 mkdir -p "$ANDROID_AVD_HOME"
 "${manager%/*}/avdmanager" create avd -n Nexus_Fast_API34 -p "$ANDROID_AVD_HOME/Nexus_Fast_API34.avd" \
-  -k 'system-images;android-34;default;x86_64' <<< no
+  -k 'system-images;android-34;google_apis;x86_64' <<< no
 accel=()
 if test -c /dev/kvm; then sudo chmod a+rw /dev/kvm; fi
 if ! "$sdk/emulator/emulator" -accel-check; then
