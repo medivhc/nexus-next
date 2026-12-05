@@ -99,6 +99,20 @@ test("browses a device, reads only its observed flow, and probes on explicit req
             reply.data = { health: request.probe ? data.health : { ...data.health, probe_type: "tcp_connect", state: "unknown", observed_at: null, reachable: null } };
           } else if (request.operation === "services" && request.device === "laptop-id") {
             reply = { id, ok: false, error: { code: "unreachable", message: "设备离线" } };
+          } else if (request.operation === "http_fault_preview") {
+            const draft = request.draft;
+            const rule = draft.kind === "add" ?
+              { id: draft.id, host: "exact:" + draft.host, enabled: true, kind: "fault", status: draft.status, editable: true } :
+              data.http_debug_rules.rules.find((rule) => rule.id === draft.id);
+            reply.data = { preview: "fault-" + draft.kind, rule, path: draft.path ?? "/v1/" };
+          } else if (request.operation === "http_fault_apply") {
+            const draft = request.draft;
+            if (request.preview !== "fault-" + draft.kind) throw new Error("unexpected confirmation");
+            if (draft.kind === "add") data.http_debug_rules.rules.push({
+              id: draft.id, host: "exact:" + draft.host, enabled: true, kind: "fault", status: draft.status, editable: true,
+            });
+            else data.http_debug_rules.rules = data.http_debug_rules.rules.filter((rule) => rule.id !== draft.id);
+            reply.data = { applied: true };
           } else if (request.operation === "dns_change_preview") {
             const { kind: changeKind, id: ruleId, domain } = request.change;
             const rule = changeKind === "add" ? { id: ruleId, matcher: "exact:" + domain, action: "BlockNxdomain" } :
@@ -201,6 +215,26 @@ test("browses a device, reads only its observed flow, and probes on explicit req
     await http.getByText("将匹配 local-demo · 故障模拟 · HTTP 503", { exact: true }).waitFor();
     assert.deepEqual(await page.evaluate(() => testRequests.find((entry) => entry.request.operation === "http_debug_preview").request),
       { operation: "http_debug_preview", host: "api.test", path: "/v1/item" });
+    // R109: applying a .test fault requires confirmation; removing it must not affect other rules.
+    await http.getByLabel("故障编号").fill("local-fault-proof");
+    await http.getByLabel("测试域名").fill("lab.example.test");
+    await http.getByLabel("测试路径").fill("/v1/");
+    await http.getByRole("button", { name: "预览故障规则" }).click();
+    const confirmFault = http.getByRole("group", { name: "确认故障规则改动" });
+    await confirmFault.getByText(/新增 local-fault-proof.*HTTP 503/).waitFor();
+    assert.equal(await page.evaluate(() => testRequests.filter(({ request }) => request.operation === "http_fault_apply").length), 0);
+    await confirmFault.getByRole("button", { name: "取消故障改动" }).click();
+    await http.getByRole("button", { name: "预览故障规则" }).click();
+    await confirmFault.getByRole("button", { name: "确认故障规则改动" }).click();
+    await http.getByText("已保存故障规则。", { exact: true }).waitFor();
+    await http.getByRole("button", { name: "移除 local-fault-proof" }).click();
+    await confirmFault.getByRole("button", { name: "确认故障规则改动" }).click();
+    await http.getByText("已移除故障规则。", { exact: true }).waitFor();
+    await http.getByRole("button", { name: "移除 local-fault-proof" }).waitFor({ state: "detached" });
+    assert.deepEqual(await page.evaluate(() => testRequests.filter(({ request }) => request.operation === "http_fault_apply")
+      .map(({ request }) => [request.draft.kind, request.draft.id, request.preview])), [
+      ["add", "local-fault-proof", "fault-add"], ["remove", "local-fault-proof", "fault-remove"],
+    ]);
     await page.getByRole("button", { name: "规则诊断" }).click();
     await page.getByRole("textbox", { name: "匹配值" }).fill("proof.test");
     await page.getByRole("button", { name: "预览新规则" }).click();
