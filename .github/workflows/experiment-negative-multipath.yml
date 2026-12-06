@@ -1,0 +1,23 @@
+name: Confirm old interactive duplication behavior
+on:
+  push:
+    branches: [experiment/interactive-duplicate-negative]
+permissions:
+  contents: read
+jobs:
+  reproduce:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Assert the exact new regression fails against the original scheduler
+        shell: bash
+        run: |
+          set +e
+          cargo test --locked --manifest-path vendor/noq-proto/Cargo.toml interactive_duplicate_prefers_available_path_over_earlier_backup 2>&1 | tee "$RUNNER_TEMP/duplicate-baseline.log"
+          status=${PIPESTATUS[0]}
+          set -e
+          test "$status" = 101
+          grep -Fq 'interactive_duplicate_prefers_available_path_over_earlier_backup ... FAILED' "$RUNNER_TEMP/duplicate-baseline.log"
+          grep -Fq 'backup consumed the only copy' "$RUNNER_TEMP/duplicate-baseline.log"
