@@ -1,0 +1,108 @@
+name: Android v0.6.3 proxy and admin diagnosis
+on:
+  push:
+    branches: [experiment/android-v063-proxy-admin]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - name: Prepare Android 14 SDK
+        run: |
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$RUNNER_TEMP/android-sdk}}"
+          sdk_manager=
+          if test -d "$sdk_root/cmdline-tools"; then
+            sdk_manager=$(find -L "$sdk_root/cmdline-tools" -path '*/bin/sdkmanager' -type f | sort -V | tail -1)
+          fi
+          if test -z "$sdk_manager"; then
+            sdk_root="$RUNNER_TEMP/android-sdk"
+            mkdir -p "$sdk_root/cmdline-tools"
+            curl --fail --silent --show-error --retry 3 \
+              https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip \
+              --output "$RUNNER_TEMP/android-commandline-tools.zip"
+            unzip -q "$RUNNER_TEMP/android-commandline-tools.zip" -d "$RUNNER_TEMP/android-commandline-tools"
+            mv "$RUNNER_TEMP/android-commandline-tools/cmdline-tools" "$sdk_root/cmdline-tools/latest"
+            sdk_manager="$sdk_root/cmdline-tools/latest/bin/sdkmanager"
+          fi
+          (set +o pipefail; yes | "$sdk_manager" --sdk_root="$sdk_root" --licenses > /dev/null)
+          # The API 34 default image on the runner lacks a working data APN.
+          # The Google APIs image keeps API 34/userdebug and passes real cellular handoff.
+          "$sdk_manager" --sdk_root="$sdk_root" 'platform-tools' 'platforms;android-34' \
+            'build-tools;34.0.0' 'ndk;27.3.13750724' 'emulator' 'system-images;android-34;google_apis;x86_64'
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/product-v1-avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          ANDROID_HOME="$sdk_root" ANDROID_SDK_ROOT="$sdk_root" "${sdk_manager%/*}/avdmanager" \
+            create avd -n Nexus_API34 -p "$ANDROID_AVD_HOME/Nexus_API34.avd" \
+            -k 'system-images;android-34;google_apis;x86_64' <<< no
+          "$sdk_root/emulator/emulator" -list-avds | grep -Fx Nexus_API34
+          printf 'ANDROID_HOME=%s\nANDROID_SDK_ROOT=%s\nANDROID_AVD_HOME=%s\n' \
+            "$sdk_root" "$sdk_root" "$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
+          printf '%s\n' "$sdk_root/platform-tools" >> "$GITHUB_PATH"
+      - name: Fetch and verify the actual published v0.6.3 APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p target/released-v063
+          gh release download v0.6.3 --repo "$GITHUB_REPOSITORY" --dir target/released-v063 \
+            --pattern 'nexus-0.6.3-android.apk' --pattern SHA256SUMS
+          cd target/released-v063
+          grep -F '  nexus-0.6.3-android.apk' SHA256SUMS | sha256sum -c -
+          unzip -Z1 nexus-0.6.3-android.apk | grep -Fx 'lib/x86_64/libclashrs.so'
+      - name: Build only fixture CLIs and the relay
+        run: |
+          set -euo pipefail
+          cargo build --locked -p nexus-cli -p nexus-fabric-iroh --bin nexus --example local_relay --release
+          llvm="$ANDROID_HOME/ndk/27.3.13750724/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$llvm/x86_64-linux-android26-clang"
+          export CC_x86_64_linux_android="$CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER"
+          export AR_x86_64_linux_android="$llvm/llvm-ar"
+          cargo build --locked -p nexus-cli --target x86_64-linux-android --bin nexus --release
+      - name: Compare admin connection before and after the real app proxy toggle
+        run: |
+          accel=()
+          if test -c /dev/kvm; then sudo chmod a+rw /dev/kvm; fi
+          if ! "$ANDROID_HOME/emulator/emulator" -accel-check; then
+            export ANDROID_I_WANT_MY_TCG=yes
+            accel=(-accel off)
+          fi
+          adb start-server
+          "$ANDROID_HOME/emulator/emulator" -avd Nexus_API34 -port 5554 \
+            -no-window -no-snapshot -no-audio -no-boot-anim -no-metrics -gpu swiftshader \
+            -memory 2048 -cores 2 "${accel[@]}" > target/product-v1-emulator.log 2>&1 &
+          emulator_pid=$!
+          trap 'kill "$emulator_pid" 2>/dev/null || true' EXIT
+          boot_deadline=$((SECONDS + 900))
+          while true; do
+            if ! kill -0 "$emulator_pid" 2>/dev/null || (( SECONDS >= boot_deadline )); then
+              adb devices -l
+              tail -80 target/product-v1-emulator.log
+              exit 1
+            fi
+            if boot=$(timeout 5 adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null) &&
+                test "${boot//$'\r'/}" = 1; then break; fi
+            sleep 3
+          done
+          # The disposable AVD only needs local fixture traffic. Avoid relying on public Internet validation.
+          adb -s emulator-5554 shell settings put global captive_portal_mode 0
+          adb -s emulator-5554 shell settings put global mobile_data_always_on 1
+          set -o pipefail
+          relay_host=$(ip -4 route get 192.0.2.1 | awk '{for(i=1;i<=NF;i++) if ($i=="src") {print $(i+1); exit}}')
+          python3 -u tools/android_enrollment_e2e.py --proxy-admin --serial emulator-5554 \
+            --relay-host "$relay_host" --bin target/release/nexus \
+            --android-bin target/x86_64-linux-android/release/nexus \
+            --relay-bin target/release/examples/local_relay \
+            --apk target/released-v063/nexus-0.6.3-android.apk 2>&1 | tee target/android-v063-proxy-admin.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-v063-proxy-admin
+          path: target/android-v063-proxy-admin.log

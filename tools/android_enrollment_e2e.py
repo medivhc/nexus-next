@@ -570,6 +570,64 @@ def check_profile_enrollment(stack, args, work, device, old_admin, original_rela
     print("通过  多网络真入网：旧身份不变、已签名才保存、只手动切换并连接真实第二网络")
 
 
+def check_admin_after_proxy_toggle(stack, args, device):
+    """Compare the exact v0.6.3 APK with the same signed remote admin before and after toggle."""
+    from android_proxy_engine_e2e import MockUpstreamSocks5, StaticHttp
+
+    upstream = MockUpstreamSocks5("fixture")
+    stack.callback(upstream.close)
+    subscription = StaticHttp(f"""proxies:
+  - name: test-outlet
+    type: socks5
+    server: {args.relay_host}
+    port: {upstream.port}
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies:
+      - test-outlet
+rules:
+  - MATCH,Proxy
+""")
+    stack.callback(subscription.close)
+
+    def sample() -> dict:
+        status = device.nexus("status", "admin", check=False, timeout=8)
+        health = device.nexus("service", "health", "admin/web", "--probe", check=False, timeout=8)
+        return {"online": status.get("online") is True, "path": status.get("path"),
+                "reachable": health.get("reachable") is True}
+
+    def connected():
+        st = sample()
+        print("PROXY_ADMIN_PROBE", json.dumps(st), flush=True)
+        return st if st["online"] and st["reachable"] else None
+
+    wait_for("代理导入前：已入网手机可探测 admin/web", connected, timeout=25)
+    imported = device.nexus("proxy-engine", "import", "--url",
+                            f"http://{args.relay_host}:{subscription.port}/fixture",
+                            "--name", "test-only-subscription")
+    assert imported.get("status", {}).get("has_subscription") is True
+    # adb CLI imports only synthetic config. Restore the installed app's owner
+    # so the actual WebView/JNI toggle (not a root CLI toggle) can read it.
+    device.adb("shell", f'owner=$(stat -c %u:%g {DATA}); chown -R "$owner" {DATA}/proxy-engine')
+    device.shell("restorecon", "-R", f"{DATA}/proxy-engine", check=False)
+    wait_for("仅导入订阅后：已入网手机仍可探测 admin/web", connected, timeout=25)
+    device.wait_tap("打开代理订阅面板", lambda v: v == "代理订阅")
+    t0 = time.monotonic()
+    device.wait_tap("在应用内启用代理", lambda v: v == "启用本地代理引擎")
+    wait_for("发布版内置代理进程真正运行",
+             lambda: device.nexus("proxy-engine", "status", check=False, timeout=6).get("running") is True,
+             timeout=35)
+    wait_for("开启真实代理后：仍可探测同一个 admin/web", connected, timeout=45)
+    if any("admin.internal" in hit for hit in upstream.hits):
+        raise RuntimeError("不应把管理员内网目标交给公网 SOCKS5")
+    print(f"PROXY_ADMIN_RESULT enabled_admin_reachable in {time.monotonic() - t0:.2f}s from toggle UI entry",
+          flush=True)
+    device.wait_tap("在应用内关闭代理", lambda v: v == "停用代理引擎（VPN 保持接管）")
+    wait_for("代理关闭后：同一个 admin/web 继续可访问", connected, timeout=45)
+    print("PASS(android-proxy-admin): before import, after import, real app toggle on and off", flush=True)
+
+
 def run(args, work):
     proof = "nexus-android-enroll-" + secrets.token_hex(6)
     remote = "/data/local/tmp/" + proof
@@ -715,6 +773,8 @@ def run(args, work):
             check_delegated_enrollment(stack, args, work, device, r_url, disc_url, admin, inv["invite"])
         if args.profile_enrollment:
             check_profile_enrollment(stack, args, work, device, admin, r_url)
+        if args.proxy_admin:
+            check_admin_after_proxy_toggle(stack, args, device)
 
         # 7. 宿主机管理员撤销 Android 设备 -> 验证 Android fail-closed
         rev = admin("enroll", "revoke", "phone", "--reason", "Android 容器验收撤销")
@@ -745,6 +805,7 @@ def main():
     parser.add_argument("--android-bin", type=Path, default=ROOT / "target/android/x86_64/nexus")
     parser.add_argument("--relay-bin", type=Path, default=ROOT / "target/debug/examples/local_relay")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--proxy-admin", action="store_true", help="发布版 APK 本机代理开关与远端管理节点联通性")
     mode.add_argument("--delegated-notice", action="store_true", help="在专用测试设备验证普通成员委托通知")
     mode.add_argument("--delegated-approval", action="store_true", help="在专用测试设备验证裁决、签发、真实入网和服务探测")
     mode.add_argument("--profile-enrollment", action="store_true", help="仅专用模拟器：验证第二个网络的真正入网")
