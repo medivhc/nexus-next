@@ -96,7 +96,7 @@ jobs:
           adb -s emulator-5554 shell settings put global mobile_data_always_on 1
           set -o pipefail
           relay_host=$(ip -4 route get 192.0.2.1 | awk '{for(i=1;i<=NF;i++) if ($i=="src") {print $(i+1); exit}}')
-          python3 -u tools/android_enrollment_e2e.py --proxy-admin --serial emulator-5554 \
+          python3 -u tools/android_enrollment_e2e.py --proxy-admin --proxy-admin-relay-only --serial emulator-5554 \
             --relay-host "$relay_host" --bin target/release/nexus \
             --android-bin target/x86_64-linux-android/release/nexus \
             --relay-bin target/release/examples/local_relay \

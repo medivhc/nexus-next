@@ -242,7 +242,8 @@ def host_fixture(stack, args, work, proof):
     env = {k: v for k, v in os.environ.items() if k not in ("NEXUS_AGENT", "NEXUS_AGENT_SOCKET")}
     with (work / "admin.log").open("w") as log:
         admin_proc = subprocess.Popen(
-            [*base, "daemon", "--name", "admin", "--relay", r_url, "--no-discovery", "--rendezvous", "disabled"],
+            [*base, "daemon", "--name", "admin", "--relay", r_url, "--no-discovery", "--rendezvous", "disabled",
+             *(["--relay-only"] if args.proxy_admin_relay_only else [])],
             env=env,
             stdout=log,
             stderr=log,
@@ -600,7 +601,8 @@ rules:
     def connected():
         st = sample()
         print("PROXY_ADMIN_PROBE", json.dumps(st), flush=True)
-        return st if st["online"] and st["reachable"] else None
+        return st if (st["online"] and st["reachable"] and
+                      (not args.proxy_admin_relay_only or st["path"] == "relay")) else None
 
     wait_for("代理导入前：已入网手机可探测 admin/web", connected, timeout=25)
     imported = device.nexus("proxy-engine", "import", "--url",
@@ -809,7 +811,11 @@ def main():
     mode.add_argument("--delegated-notice", action="store_true", help="在专用测试设备验证普通成员委托通知")
     mode.add_argument("--delegated-approval", action="store_true", help="在专用测试设备验证裁决、签发、真实入网和服务探测")
     mode.add_argument("--profile-enrollment", action="store_true", help="仅专用模拟器：验证第二个网络的真正入网")
+    parser.add_argument("--proxy-admin-relay-only", action="store_true",
+                        help="测试管理员仅经隔离中继可达，并在开关前后要求真实中继路径")
     args = parser.parse_args()
+    if args.proxy_admin_relay_only and not args.proxy_admin:
+        parser.error("--proxy-admin-relay-only requires --proxy-admin")
     for key in ("apk", "bin", "android_bin", "relay_bin"):
         setattr(args, key, getattr(args, key).resolve(strict=True))
     if args.adb is None:
