@@ -82,11 +82,8 @@ impl PeerLookup {
             let publisher = PkarrPublisher::builder(url.clone())
                 .into_address_lookup(ep)
                 .map_err(io::Error::other)?;
-            let client = PkarrRelayClient::new(
-                url.clone(),
-                ep.tls_config().clone(),
-                ep.dns_resolver().map_err(io::Error::other)?.clone(),
-            );
+            let client = PkarrRelayClient::for_endpoint(url.clone(), ep)
+                .map_err(io::Error::other)?;
             slots.push(Arc::new(Slot {
                 url,
                 client,
@@ -116,7 +113,7 @@ fn timestamp_in_window(timestamp: u64, now: u64) -> bool {
 
 async fn resolve(client: PkarrRelayClient, id: EndpointId) -> Result<Item, Error> {
     // resolve() verifies the PKARR packet's signature against the requested key.
-    let packet = tokio::time::timeout(REQUEST_TIMEOUT, client.resolve(id))
+    let packet = tokio::time::timeout(crate::rendezvous::request_timeout(REQUEST_TIMEOUT), client.resolve(id))
         .await
         .map_err(lookup_error)??;
     let timestamp = packet.timestamp().as_micros();

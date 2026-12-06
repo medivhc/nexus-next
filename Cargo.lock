@@ -3101,6 +3101,7 @@ dependencies = [
  "nix 0.31.3",
  "qrcode",
  "rcgen",
+ "ring",
  "rqrr",
  "russh",
  "rustls",

@@ -98,6 +98,11 @@ pub struct FabricEvent {
 pub trait Transport {
     type Conn: Connection;
 
+    /// Budget for one short-code rendezvous operation on this transport.
+    fn rendezvous_timeout(&self, default: std::time::Duration) -> std::time::Duration {
+        default
+    }
+
     fn node_id(&self) -> NodeId;
     /// 本节点当前的地址提示，别的节点拿到后可以用来拨号。内容只有同类传输能解释。
     fn local_hint(&self) -> String;
