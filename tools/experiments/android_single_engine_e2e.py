@@ -134,10 +134,25 @@ async def verify(args):
                 await adb("push", str(local), f"{remote}/{name}")
             await adb("shell", "chmod", "700", f"{remote}/engine", f"{remote}/probe")
             assert await adb("shell", f"{remote}/engine", "--nexus-fixed-outbound-v1") == "nexus-fixed-outbound-v1"
+            # sys.boot_completed may precede guest network readiness. Require
+            # real echo from both sentinels before starting the engine.
             for proto in ("tcp", "udp"):
-                assert await adb("shell", f"{remote}/probe", f"direct-{proto}", "1", ALIAS,
-                                 str(destination)) == "D"
-            assert direct == {"tcp": 1, "udp": 1}, direct
+                for attempt in range(16):
+                    try:
+                        assert await adb("shell", f"{remote}/probe", f"direct-{proto}", "1", ALIAS,
+                                         str(destination), deadline=5) == "D"
+                        break
+                    except (AssertionError, TimeoutError):
+                        if attempt == 15:
+                            print(f"Guest {proto} sentinel did not respond; host hit counts: {direct}", flush=True)
+                            for subcommand in ("address", "route", "rule"):
+                                try:
+                                    print(await adb("shell", "ip", subcommand, deadline=5), flush=True)
+                                except (AssertionError, TimeoutError) as exc:
+                                    print(f"Guest ip {subcommand}: {exc}", flush=True)
+                            raise
+                        await asyncio.sleep(1)
+            assert all(v > 0 for v in direct.values()), direct
             baseline = dict(direct)
             start = f"cd {shlex.quote(remote)} && (./engine --strict-config -d . -f config.yaml </dev/null >engine.log 2>&1 & echo $!)"
             pid = int(await adb("shell", start))
