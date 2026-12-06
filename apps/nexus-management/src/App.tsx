@@ -91,10 +91,10 @@ export function App() {
   const [tab, setTab] = useState<Tab>(initialTab);
   // F-1：首次访问时挂载，切换 tab 时用 hidden 保持表单状态不丢失。
   const [visited, setVisited] = useState<Set<Tab>>(() => new Set([initialTab()]));
-  const [deviceViewRevision, setDeviceViewRevision] = useState({ devices: 0, managed: 0 });
+  const [devicesVisit, setDevicesVisit] = useState(0);
   function selectTab(next: Tab) {
     // These panels stay mounted. Re-entering must not reuse a pre-rebuild roster snapshot.
-    if (next === "devices" || next === "managed") setDeviceViewRevision((n) => ({ ...n, [next]: n[next] + 1 }));
+    if (next === "devices") setDevicesVisit((n) => n + 1);
     setConfirmFocus(false);
     setVisited((prev) => (prev.has(next) ? prev : new Set(prev).add(next)));
     setTab(next);
@@ -159,13 +159,13 @@ export function App() {
           {tab !== "rules" && tab !== "managed" && <button type="button" onClick={() => setRefresh((n) => n + 1)}>刷新</button>}
         </header>
         {visited.has("overview") && <div hidden={tab !== "overview"}><Overview refresh={refresh} onNavigate={selectTab} /></div>}
-        {visited.has("devices") && <div hidden={tab !== "devices"}><Devices refresh={refresh} visit={deviceViewRevision.devices} /></div>}
+        {visited.has("devices") && <div hidden={tab !== "devices"}><Devices refresh={refresh} visit={devicesVisit} /></div>}
         {visited.has("terminal") && <div hidden={tab !== "terminal"}><TerminalPanel refresh={refresh} /></div>}
         {tab === "managed" && confirmFocus && <>
           <LocalConfirmation />
           <button type="button" onClick={() => setConfirmFocus(false)}>查看跨节点管理</button>
         </>}
-        {visited.has("managed") && !confirmFocus && <div hidden={tab !== "managed"}><Devices refresh={0} visit={deviceViewRevision.managed} /></div>}
+        {visited.has("managed") && !confirmFocus && <div hidden={tab !== "managed"}><Devices refresh={0} managed /></div>}
         {visited.has("enrollment") && <div hidden={tab !== "enrollment"}><EnrollmentPanel refresh={refresh} /></div>}
         {visited.has("connectivity") && <div hidden={tab !== "connectivity"}><ConnectivityPanel refresh={refresh} /></div>}
         {visited.has("proxy") && <div hidden={tab !== "proxy"}><ProxyEnginePanel refresh={refresh} /></div>}
@@ -177,7 +177,7 @@ export function App() {
   );
 }
 
-function Devices({ refresh, visit, managed }: { refresh: number; visit: number; managed?: boolean }) {
+function Devices({ refresh, visit = 0, managed }: { refresh: number; visit?: number; managed?: boolean }) {
   const state = useRequest(() => query("devices", {}), [refresh, visit]);
   const [selected, setSelected] = useState<string>();
   return (
