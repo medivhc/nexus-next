@@ -373,7 +373,7 @@ def check_refusal_and_stop(device, records, refusal, echo, product_v1):
     device.probe(PROXY, "after-stop", echo, "direct-tcp", "direct-udp")
 
 
-def check_disconnected_network_selection(device):
+def check_disconnected_network_selection(device, evidence_dir=None):
     """Exercise the actual settings button, service guard, and Android runtime directory."""
     files = f"{APP}/files"
     index = f"{files}/network-profiles.properties"
@@ -391,6 +391,8 @@ def check_disconnected_network_selection(device):
         launch = device.shell(f"am start -W -f 0x10008000 -n {NEXUS}/.MainActivity")
         if "Status: ok" not in launch:
             raise RuntimeError(f"未能启动测试首页：{launch}")
+        wait_for("首页所选网络名称与档案一致",
+                 lambda: device.text_position(expected_name, content_description="selected_network"))
         try:
             x, y = wait_for("首页显示已保存的网络按钮",
                             lambda: device.text_position(None, content_description="switch_network"),
@@ -414,9 +416,6 @@ def check_disconnected_network_selection(device):
                 # Only identifiers, not input, names, join codes, or profile data.
                 print("AOSP 控件标识:", re.findall(r'(?:content-desc|resource-id)="([^"]+)"', xml)[:80], flush=True)
                 raise
-        wait_for("首页所选网络标签与档案一致",
-                 lambda: device.text_position("所选网络：" + expected_name,
-                                               content_description="selected_network"))
         device.shell(f"input tap {x} {y}")
 
     def active(profile):
@@ -432,6 +431,8 @@ def check_disconnected_network_selection(device):
                      f"chown \"$owner\" {index} {directory} {files}/network-profiles; "
                      f"chmod 700 {files}/network-profiles {directory}; chmod 600 {index}; "
                      f"restorecon -R {files}/network-profiles {index}")
+        if evidence_dir is not None:
+            capture_m1_themes(device, evidence_dir)
         open_profile_list("已有网络")
         tap("验证入网邀请")
         x, y = wait_for("验证邀请输入框", lambda: device.text_position(None, content_description="preview_network_invite_input"))
@@ -505,6 +506,35 @@ def run(args, work, upstream):
             emulator.adb("uninstall", package, check=False)
 
 
+def capture_m1_themes(device, evidence_dir):
+    """Capture synthetic fixture data through the real Android launcher activity."""
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    previous = device.shell("cmd uimode night").strip().rsplit(" ", 1)[-1].lower()
+    if previous not in ("yes", "no", "auto", "custom"):
+        raise RuntimeError("无法读取模拟器夜间模式")
+    remote_png = f"{device.remote}/m1.png"
+    try:
+        for theme, mode in (("light", "no"), ("dark", "yes")):
+            device.shell(f"cmd uimode night {mode}; input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard; "
+                         f"am force-stop {NEXUS}; am start -W -f 0x10008000 -n {NEXUS}/.MainActivity")
+            wait_for("M1 当前网络和 VPN 状态可见",
+                     lambda: device.text_position("已有网络", content_description="selected_network")
+                     and device.text_position(None, content_description="m1_vpn_state"))
+            wait_for("M1 状态明确未测，四个导航入口仍存在",
+                     lambda: device.text_position("延迟：未测    ·    吞吐：未测", content_description="m1_measurements")
+                     and all(device.text_position(None, content_description=f"tab_{i}") for i in range(4)))
+            device.shell(f"screencap -p {remote_png}")
+            local_png = evidence_dir / f"android-m1-{theme}.png"
+            device.adb("pull", remote_png, local_png)
+            if local_png.read_bytes()[:8] != bytes.fromhex("89504e470d0a1a0a"):
+                raise RuntimeError("Android M1 截图缺失或不是 PNG")
+        if (evidence_dir / "android-m1-light.png").read_bytes() == (evidence_dir / "android-m1-dark.png").read_bytes():
+            raise RuntimeError("浅色和深色结果完全相同，未检验到日夜切换")
+        print("通过  Android M1 浅色／深色原生界面及四个导航入口；截图已保存。", flush=True)
+    finally:
+        device.shell(f"rm -f {remote_png}; cmd uimode night {previous}", check=False)
+
+
 def run_profiles_only(args, work):
     emulator = Emulator(args.sdk / "platform-tools/adb", args.serial, work, args.wifi)
     emulator.root()
@@ -513,7 +543,7 @@ def run_profiles_only(args, work):
     emulator.shell(f"set -e; mkdir {emulator.remote}; mkdir -p {APP}/files; "
                    f"chown \"$(stat -c '%u:%g' {APP})\" {APP}/files; restorecon {APP}/files")
     try:
-        check_disconnected_network_selection(emulator)
+        check_disconnected_network_selection(emulator, args.m1_evidence_dir)
     finally:
         emulator.shell(f"am force-stop {NEXUS}; rm -f {emulator.remote}/management.xml; "
                        f"rmdir {emulator.remote}", check=False)
@@ -521,6 +551,7 @@ def run_profiles_only(args, work):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--m1-evidence-dir", type=Path, help="保存专用模拟器的 M1 浅色和深色截图")
     parser.add_argument("--serial", default="emulator-5554", help="专用 AOSP Android Emulator 的 adb 序列号")
     parser.add_argument("--sdk", type=Path, default=os.environ.get("ANDROID_HOME", Path.home() / "android-sdk"))
     parser.add_argument("--apk", type=Path, default=ROOT / "target/android/nexus.apk")
