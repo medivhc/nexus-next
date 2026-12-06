@@ -1,0 +1,38 @@
+name: Authorized Nexus v0.6.3 release kickoff
+on:
+  push:
+    branches: [release/kickoff-v0.6.3]
+permissions:
+  contents: write
+  actions: write
+concurrency:
+  group: authorized-nexus-v0.6.3-release
+  cancel-in-progress: false
+jobs:
+  kickoff:
+    if: github.repository == 'medivhc/nexus-next'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SHA: e27c55aa7b2696cef6059d3ce5434ce82b4e040a
+      CI_RUN: 47617499593
+      TAG: v0.6.3
+    steps:
+      - name: Check exact approved main revision and dispatch normal release
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_REPOSITORY"
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ && "$CI_RUN" =~ ^[0-9]+$ ]]
+          test "$(gh api "repos/$repo/git/ref/heads/main" --jq '.object.sha')" = "$SHA"
+          gh api "repos/$repo/actions/runs/$CI_RUN"             | jq -e --arg sha "$SHA" '.head_sha == $sha and .head_branch == "main" and .event == "push" and .name == "CI" and .conclusion == "success"'
+          gh api "repos/$repo/actions/runs/$CI_RUN/jobs"             | jq -e '[.jobs[] | select(.name == "Required CI gate" and .conclusion == "success")] | length == 1'
+          version_file=$(gh api "repos/$repo/contents/Cargo.toml?ref=$SHA" --jq .content | base64 -d)
+          test "v$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' <<< "$version_file")" = "$TAG"
+          manifest=$(gh api "repos/$repo/contents/android/AndroidManifest.xml?ref=$SHA" --jq .content | base64 -d)
+          grep -Fq "android:versionName=\"${TAG#v}\"" <<< "$manifest"
+          # Create exactly one immutable tag. Existing refs are an error and never updated.
+          gh api --method POST "repos/$repo/git/refs" -f "ref=refs/tags/$TAG" -f "sha=$SHA" --jq '.ref'
+          # GITHUB_TOKEN tag pushes do not fan out. Use the release workflow's official dispatch input.
+          gh workflow run release.yml --repo "$repo" --ref main -f "tag=$TAG"
