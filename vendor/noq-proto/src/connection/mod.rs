@@ -2222,6 +2222,9 @@ impl Connection {
         packet_size: usize,
         connection_close_pending: bool,
     ) -> SendableFrames {
+        let nexus_dups = space_id == SpaceId::Data
+            && self.nexus_dup_ok(path_id)
+            && self.streams.nexus_has_dups_for(self.nexus_dup_source_filter(path_id));
         let space = &mut self.spaces[space_id];
         let space_has_crypto = self.crypto_state.has_keys(space_id.encryption_level());
 
@@ -2251,9 +2254,7 @@ impl Connection {
 
         can_send.close = connection_close_pending && space_has_crypto;
         // NEXUS: 有要在这条路径上重复发送的交互数据。
-        if space_id == SpaceId::Data && self.nexus_dup_ok(path_id) && self.streams.nexus_has_dups_for(path_id) {
-            can_send.nexus_dups = true;
-        }
+        can_send.nexus_dups = nexus_dups;
 
         can_send
     }
@@ -6193,7 +6194,10 @@ impl Connection {
         let space_has_keys = self.crypto_state.has_keys(space_id.encryption_level());
         let is_0rtt = space_id == SpaceId::Data && !space_has_keys;
         // NEXUS: 交互冗余的判断要在借用路径统计之前做。
-        let nexus_dup_here = space_id == SpaceId::Data && !scheduling_info.is_abandoned && self.nexus_dup_ok(path_id);
+        let nexus_dup_sources = (space_id == SpaceId::Data
+            && !scheduling_info.is_abandoned
+            && self.nexus_dup_ok(path_id))
+            .then(|| self.nexus_dup_source_filter(path_id));
         let nexus_redundant = self.nexus_dup_ok_besides(path_id);
         let stats = &mut self.path_stats.get_mut(path_id).frame_tx;
         let space = &mut self.spaces[space_id];
@@ -6672,8 +6676,8 @@ impl Connection {
 
         // STREAM
         // NEXUS: 交互冗余：先发在别的路径上发过的交互数据（这条路径健康时，计费的备用路径也发）。
-        if nexus_dup_here {
-            self.streams.nexus_write_dups(builder, path_id, stats);
+        if let Some(accept_source) = nexus_dup_sources {
+            self.streams.nexus_write_dups(builder, accept_source, stats);
         }
         if !scheduling_info.is_abandoned
             && scheduling_info.may_send_data
@@ -6690,6 +6694,24 @@ impl Connection {
             && self.remote_cids.contains_key(&path_id)
             && !self.abandoned_paths.contains(&path_id)
             && self.paths.get(&path_id).is_some_and(|p| p.data.validated && p.data.pto_count == 0)
+    }
+
+    /// A standby must not consume the one duplicate while a different healthy
+    /// Available path can carry it. When the original was sent on the sole
+    /// Available path, the standby is still allowed to provide redundancy.
+    fn nexus_dup_source_filter(&self, path_id: PathId) -> impl Fn(PathId) -> bool + use<> {
+        let available_here = self.path_data(path_id).nexus_status() == PathStatus::Available;
+        let mut available = self.paths.iter().filter_map(|(id, path)| {
+            (path.data.nexus_status() == PathStatus::Available && self.nexus_dup_ok(*id))
+                .then_some(*id)
+        });
+        let first_available = (!available_here).then(|| available.next()).flatten();
+        let multiple_available = first_available.is_some() && available.next().is_some();
+        move |source| {
+            source != path_id
+                && (available_here
+                    || (!multiple_available && first_available.is_none_or(|id| source == id)))
+        }
     }
 
     /// NEXUS: 除了 `path_id` 还有能承担交互冗余的路径。
