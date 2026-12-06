@@ -182,7 +182,11 @@ async def verify(args):
 
             await asyncio.gather(*(probe(tag, proto, tag) for tag in ("A", "B") for proto in ("tcp", "udp")))
             assert hits == {(tag, proto): 1 for tag in ("A", "B") for proto in ("tcp", "udp")}, hits
-            await asyncio.gather(*(probe("MISSING", proto, code=3) for proto in ("tcp", "udp")))
+            # An unknown fixed outlet closes before SOCKS negotiation.
+            # A known outlet that later dies instead fails after a command.
+            before_missing = hits.copy()
+            await asyncio.gather(*(probe("MISSING", proto, code=2) for proto in ("tcp", "udp")))
+            assert hits == before_missing and direct == baseline, (hits, direct)
             upstreams["A"].close()
             await upstreams["A"].wait_closed()
             await asyncio.gather(*(probe("A", proto, code=3) for proto in ("tcp", "udp")),
