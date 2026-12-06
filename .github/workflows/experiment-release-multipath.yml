@@ -20,6 +20,8 @@ jobs:
           cache-all-crates: true
           save-if: false
       - uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Regression for an earlier standby path and standby fallback
+        run: cargo test --locked --manifest-path vendor/noq-proto/Cargo.toml interactive_duplicate_prefers_available_path_over_earlier_backup
       - name: Build candidate and local relay with main CI compiler settings
         run: |
           cargo build --locked -p nexus-cli --bin nexus
