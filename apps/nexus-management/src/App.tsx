@@ -91,7 +91,10 @@ export function App() {
   const [tab, setTab] = useState<Tab>(initialTab);
   // F-1：首次访问时挂载，切换 tab 时用 hidden 保持表单状态不丢失。
   const [visited, setVisited] = useState<Set<Tab>>(() => new Set([initialTab()]));
+  const [devicesVisit, setDevicesVisit] = useState(0);
   function selectTab(next: Tab) {
+    // These panels stay mounted. Re-entering must not reuse a pre-rebuild roster snapshot.
+    if (next === "devices") setDevicesVisit((n) => n + 1);
     setConfirmFocus(false);
     setVisited((prev) => (prev.has(next) ? prev : new Set(prev).add(next)));
     setTab(next);
@@ -156,7 +159,7 @@ export function App() {
           {tab !== "rules" && tab !== "managed" && <button type="button" onClick={() => setRefresh((n) => n + 1)}>刷新</button>}
         </header>
         {visited.has("overview") && <div hidden={tab !== "overview"}><Overview refresh={refresh} onNavigate={selectTab} /></div>}
-        {visited.has("devices") && <div hidden={tab !== "devices"}><Devices refresh={refresh} /></div>}
+        {visited.has("devices") && <div hidden={tab !== "devices"}><Devices refresh={refresh} visit={devicesVisit} /></div>}
         {visited.has("terminal") && <div hidden={tab !== "terminal"}><TerminalPanel refresh={refresh} /></div>}
         {tab === "managed" && confirmFocus && <>
           <LocalConfirmation />
@@ -174,8 +177,8 @@ export function App() {
   );
 }
 
-function Devices({ refresh, managed }: { refresh: number; managed?: boolean }) {
-  const state = useRequest(() => query("devices", {}), [refresh]);
+function Devices({ refresh, visit = 0, managed }: { refresh: number; visit?: number; managed?: boolean }) {
+  const state = useRequest(() => query("devices", {}), [refresh, visit]);
   const [selected, setSelected] = useState<string>();
   return (
     <Response state={state}>
@@ -184,7 +187,7 @@ function Devices({ refresh, managed }: { refresh: number; managed?: boolean }) {
         const device = devices.find((item) => item.id === selected) ?? devices.find((item) => !item.isSelf) ?? devices[0];
         return (
           <>
-            <p className="metadata">读取时间 {observationTime(readAt)}</p>
+            <p className="metadata">{state.error ? "保留上次设备状态 · " : ""}读取时间 {observationTime(readAt)}</p>
             <div className="device-layout">
               <section className="panel" aria-label="设备列表">
                 <h2>设备</h2>
