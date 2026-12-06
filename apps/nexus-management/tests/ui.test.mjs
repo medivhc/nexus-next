@@ -94,6 +94,7 @@ test("browses a device, reads only its observed flow, and probes on explicit req
     await page.addInitScript((data) => {
       window.testRequests = [];
       window.flowFixture = data.flows;
+      window.deviceFixture = data.devices;
       window.addEventListener("DOMContentLoaded", () => {
         const channel = new MessageChannel();
         channel.port1.onmessage = ({ data: raw }) => {
@@ -190,6 +191,14 @@ test("browses a device, reads only its observed flow, and probes on explicit req
     assert.match(await health.innerText(), /服务观测设备\s+phone/);
     await page.getByRole("button", { name: "打开服务" }).click();
     await page.getByText("http://web.home.internal", { exact: true }).waitFor();
+    // Device list stays mounted while navigating away. Returning must see the new daemon snapshot.
+    await page.getByRole("button", { name: "代理订阅", exact: true }).click();
+    await page.evaluate(() => { window.deviceFixture.devices.find((device) => device.id === "laptop-id").online = true; });
+    await page.getByRole("button", { name: "设备与服务" }).click();
+    await page.getByRole("button", { name: "laptop 在线" }).waitFor();
+    await page.getByRole("button", { name: "代理订阅", exact: true }).click();
+    await page.evaluate(() => { window.deviceFixture.devices.find((device) => device.id === "laptop-id").online = false; });
+    await page.getByRole("button", { name: "设备与服务" }).click();
     await page.getByRole("button", { name: "laptop 离线" }).click();
     await page.getByRole("alert").filter({ hasText: "设备离线" }).waitFor();
     assert.equal(await page.getByRole("button", { name: "打开服务" }).count(), 0);
