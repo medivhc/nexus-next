@@ -1421,7 +1421,9 @@ public class MainActivity extends Activity {
         switchNetworkButton.setAllCaps(false);
         switchNetworkButton.setContentDescription("switch_network");
         styleButton(switchNetworkButton, COLOR_BG, COLOR_TEXT);
-        switchNetworkButton.setOnClickListener(v -> showNetworkProfiles());
+        switchNetworkButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { showNetworkProfiles(); }
+        });
         savedCard.addView(switchNetworkButton, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
@@ -1432,7 +1434,9 @@ public class MainActivity extends Activity {
         joinExisting.setContentDescription("m1_join_existing");
         joinExisting.setAllCaps(false);
         styleButton(joinExisting, COLOR_PRIMARY, Color.WHITE);
-        joinExisting.setOnClickListener(v -> showNetworkInvitePreview());
+        joinExisting.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { showNetworkInvitePreview(); }
+        });
         addCard.addView(joinExisting, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         makeText(addCard, "m1_invite_hint", 12, false, COLOR_MUTED)
@@ -1601,7 +1605,9 @@ public class MainActivity extends Activity {
                 pick.setContentDescription("切换到 " + name);
                 pick.setAllCaps(false);
                 styleButton(pick, navSelected, navInk);
-                pick.setOnClickListener(v -> chooseDisconnectedNetwork(snapshot.activeId, profile));
+                pick.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) { chooseDisconnectedNetwork(snapshot.activeId, profile); }
+                });
                 row.addView(pick);
             }
             if (!hasOthers) {
