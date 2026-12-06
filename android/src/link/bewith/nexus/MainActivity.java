@@ -8,6 +8,7 @@ import android.content.ClipboardManager;
 import android.content.DialogInterface;
 import android.content.ComponentName;
 import android.content.Intent;
+import android.content.res.Configuration;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
@@ -75,15 +76,33 @@ public class MainActivity extends Activity {
     private static final int REQUEST_NOTIFY = 2;
     private static final long REFRESH_MS = 2000;
 
-    private static final int COLOR_BG = 0xFFF4F6F9;
-    private static final int COLOR_CARD = 0xFFFFFFFF;
-    private static final int COLOR_PRIMARY = 0xFF1A73E8;
-    private static final int COLOR_DANGER = 0xFFD93025;
-    private static final int COLOR_SUCCESS = 0xFF188038;
-    private static final int COLOR_WARN = 0xFFE37400;
-    private static final int COLOR_MUTED = 0xFF5F6368;
-    private static final int COLOR_TEXT = 0xFF202124;
-    private static final int COLOR_BORDER = 0xFFDADCE0;
+    // M1 tokens from the current Stitch working draft, with accessible night equivalents.
+    private boolean night;
+    private int COLOR_BG = 0xFFF0F4F8;
+    private int COLOR_CARD = 0xFFFFFFFF;
+    private int COLOR_PRIMARY = 0xFF2563EB;
+    private int COLOR_DANGER = 0xFFBA1A1A;
+    private int COLOR_SUCCESS = 0xFF14663C;
+    private int COLOR_WARN = 0xFF8A4700;
+    private int COLOR_MUTED = 0xFF434655;
+    private int COLOR_TEXT = 0xFF171C1F;
+    private int COLOR_BORDER = 0xFFC3C6D7;
+    private int navSelected = 0xFFDBE1FF;
+    private int navInk = 0xFF003EA8;
+
+    private void applyNightPalette() {
+        COLOR_BG = 0xFF151A20;
+        COLOR_CARD = 0xFF20262E;
+        COLOR_PRIMARY = 0xFF365ED2;
+        COLOR_DANGER = 0xFFB1262A;
+        COLOR_SUCCESS = 0xFF8EE1AD;
+        COLOR_WARN = 0xFFFFC083;
+        COLOR_MUTED = 0xFFBFC7D5;
+        COLOR_TEXT = 0xFFEAEFF6;
+        COLOR_BORDER = 0xFF414A5A;
+        navSelected = 0xFF283B69;
+        navInk = 0xFFC4D2FF;
+    }
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
@@ -126,6 +145,8 @@ public class MainActivity extends Activity {
 
     // Tab 0：首页控件
     private TextView vpnBadge;
+    private TextView headerVpnState;
+    private LinearLayout savedNetworkRows;
     private TextView vpnSubtext;
     private TextView proxyEngineStatusText;
     // R153：当前生效的策略版本与管理来源（首页、应用分流页同一行）与提醒开关
@@ -200,7 +221,16 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onCreate(Bundle state) {
+        night = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+            == Configuration.UI_MODE_NIGHT_YES;
+        setTheme(night ? android.R.style.Theme_Material_NoActionBar : android.R.style.Theme_Material_Light_NoActionBar);
+        if (night) applyNightPalette();
         super.onCreate(state);
+        getWindow().setStatusBarColor(COLOR_CARD);
+        getWindow().setNavigationBarColor(COLOR_CARD);
+        int systemBars = !night && Build.VERSION.SDK_INT >= 23 ? View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR : 0;
+        if (!night && Build.VERSION.SDK_INT >= 26) systemBars |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+        getWindow().getDecorView().setSystemUiVisibility(systemBars);
         try {
             NetworkProfiles.Selection selection = new NetworkProfiles(getFilesDir().toPath()).activeSelection();
             networkDataDir = selection.dataDir.toFile();
@@ -360,6 +390,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        refreshSavedNetworkRows();
         if (networkDataDir == null) return;
         NexusVpnService.addStateListener(vpnStateListener);
         updateVpnCardUi();
@@ -498,7 +529,10 @@ public class MainActivity extends Activity {
                         @Override
                         public void run() {
                         enrollingNetwork = false;
-                        if (!isFinishing() && !isDestroyed()) showVpnNote(result);
+                        if (!isFinishing() && !isDestroyed()) {
+                            refreshSavedNetworkRows();
+                            showVpnNote(result);
+                        }
                         }
                     });
                     }
@@ -720,7 +754,10 @@ public class MainActivity extends Activity {
                     @Override
                     public void run() {
                         enrollingNetwork = false;
-                        if (!isFinishing() && !isDestroyed()) showStagedResult(result);
+                        if (!isFinishing() && !isDestroyed()) {
+                            refreshSavedNetworkRows();
+                            showStagedResult(result);
+                        }
                     }
                 });
             }
@@ -840,7 +877,10 @@ public class MainActivity extends Activity {
                         @Override
                         public void run() {
                         enrollingNetwork = false;
-                        if (!isFinishing() && !isDestroyed()) showVpnNote(result);
+                        if (!isFinishing() && !isDestroyed()) {
+                            refreshSavedNetworkRows();
+                            showVpnNote(result);
+                        }
                         }
                     });
                     }
@@ -896,6 +936,9 @@ public class MainActivity extends Activity {
         }
         int vpnState = NexusVpnService.getVpnState();
         boolean running = vpnState == NexusVpnService.STATE_CONNECTED;
+        boolean connecting = vpnState == NexusVpnService.STATE_CONNECTING;
+        headerVpnState.setText(running ? "● VPN 已连接" : connecting ? "◐ VPN 连接中" : "○ VPN 未连接");
+        headerVpnState.setTextColor(running ? COLOR_SUCCESS : connecting ? COLOR_WARN : COLOR_MUTED);
         if (vpnState == NexusVpnService.STATE_CONNECTED) {
             String uptime = formatDuration(NexusVpnService.getConnectedAtMs());
             String badge = uptime.isEmpty() ? "● 已连接（VPN 运行中）" : ("● 已连接 · " + uptime);
@@ -916,7 +959,7 @@ public class MainActivity extends Activity {
             vpnBadge.setTextColor(COLOR_WARN);
             vpnSubtext.setText("正在建立虚拟网卡并同步节点状态，请稍候…");
             vpnToggleButton.setText("取消连接");
-            styleButton(vpnToggleButton, COLOR_WARN, Color.WHITE);
+            styleButton(vpnToggleButton, navSelected, navInk);
         } else {
             vpnBadge.setText("○ 未连接（VPN 未启动）");
             vpnBadge.setTextColor(COLOR_MUTED);
@@ -1205,14 +1248,19 @@ public class MainActivity extends Activity {
         // 顶部标题栏
         LinearLayout topBar = new LinearLayout(this);
         topBar.setBackgroundColor(COLOR_CARD);
-        topBar.setPadding(36, 36, 36, 24);
+        topBar.setGravity(Gravity.CENTER_VERTICAL);
+        topBar.setPadding(dp(16), dp(8), dp(16), dp(8));
         topBar.setOrientation(LinearLayout.HORIZONTAL);
         TextView brand = new TextView(this);
         brand.setText("Nexus Next");
         brand.setTextSize(20);
         brand.setTextColor(COLOR_TEXT);
         brand.setTypeface(Typeface.DEFAULT_BOLD);
-        topBar.addView(brand, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout brandBlock = new LinearLayout(this);
+        brandBlock.setOrientation(LinearLayout.VERTICAL);
+        brandBlock.addView(brand);
+        makeText(brandBlock, "m1_subtitle", 12, false, COLOR_MUTED).setText("我的网络");
+        topBar.addView(brandBlock, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         Button helpBtn = new Button(this);
         helpBtn.setText("使用说明");
         helpBtn.setAllCaps(false);
@@ -1224,10 +1272,7 @@ public class MainActivity extends Activity {
                 showHelpDialog();
             }
         });
-        LinearLayout.LayoutParams helpLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        helpLp.rightMargin = 12;
-        topBar.addView(helpBtn, helpLp);
+
         Button management = new Button(this);
         management.setText("设备与服务");
         management.setAllCaps(false);
@@ -1238,12 +1283,16 @@ public class MainActivity extends Activity {
                 startActivity(new Intent(MainActivity.this, ManagementActivity.class));
             }
         });
+        styleButton(management, COLOR_CARD, COLOR_TEXT);
+        management.setTextSize(12);
+        management.setMinWidth(0);
+        management.setMinimumWidth(0);
         topBar.addView(management);
         root.addView(topBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         // 中部内容容器（4 个 Tab 页）
         FrameLayout content = new FrameLayout(this);
-        tabPages[0] = buildHomeTab();
+        tabPages[0] = buildHomeTab(helpBtn);
         tabPages[1] = buildAppsTab();
         tabPages[2] = buildRulesTab();
         tabPages[3] = buildDiagTab();
@@ -1258,12 +1307,23 @@ public class MainActivity extends Activity {
         LinearLayout bottomNav = new LinearLayout(this);
         bottomNav.setOrientation(LinearLayout.HORIZONTAL);
         bottomNav.setBackgroundColor(COLOR_CARD);
-        bottomNav.setPadding(8, 12, 8, 12);
+        bottomNav.setPadding(dp(8), dp(6), dp(8), dp(6));
+        bottomNav.setElevation(dp(5));
         String[] labels = new String[] {"首页", "应用分流", "规则", "诊断"};
+        String[] marks = {"⌂", "⇄", "☷", "⌁"};
         for (int i = 0; i < 4; i++) {
             final int tabIdx = i;
             Button b = new Button(this);
-            b.setText(labels[i]);
+            b.setText(marks[i] + "\n" + labels[i]);
+            b.setAccessibilityDelegate(new View.AccessibilityDelegate() {
+                @Override
+                public void onInitializeAccessibilityNodeInfo(
+                    View v, android.view.accessibility.AccessibilityNodeInfo info) {
+                    super.onInitializeAccessibilityNodeInfo(v, info);
+                    info.setText(labels[tabIdx]);
+                    info.setSelected(currentTab == tabIdx);
+                }
+            });
             b.setTextSize(13);
             b.setAllCaps(false);
             b.setContentDescription("tab_" + i);
@@ -1275,7 +1335,7 @@ public class MainActivity extends Activity {
             });
             tabButtons[i] = b;
             LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            blp.setMargins(6, 0, 6, 0);
+            blp.setMargins(dp(3), 0, dp(3), 0);
             bottomNav.addView(b, blp);
         }
         root.addView(bottomNav, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -1288,7 +1348,9 @@ public class MainActivity extends Activity {
         currentTab = idx;
         for (int i = 0; i < 4; i++) {
             tabPages[i].setVisibility(i == idx ? View.VISIBLE : View.GONE);
-            styleSegment(tabButtons[i], i == idx);
+            tabButtons[i].setSelected(i == idx);
+            styleButton(tabButtons[i], i == idx ? navSelected : COLOR_CARD, i == idx ? navInk : COLOR_MUTED);
+            tabButtons[i].setPadding(dp(3), dp(4), dp(3), dp(4));
         }
         if (idx == 1) {
             if (!appsLoaded) {
@@ -1304,54 +1366,29 @@ public class MainActivity extends Activity {
         }
     }
 
-    private View buildHomeTab() {
+    private View buildHomeTab(Button helpBtn) {
         ScrollView scroll = new ScrollView(this);
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
-        col.setPadding(24, 24, 24, 32);
+        col.setPadding(dp(16), dp(12), dp(16), dp(24));
 
-        // Keep selection before VPN, power and enrollment, visible while disconnected.
-        LinearLayout networkCard = makeCard(col);
+        makeText(col, "m1_current_heading", 13, true, COLOR_MUTED).setText("当前网络");
+        LinearLayout vpnCard = makeCard(col);
         String selectedLabel = selectedNetwork.networkName.isEmpty() ? "已有网络" : selectedNetwork.networkName;
-        makeText(networkCard, "selected_network", 15, true, COLOR_TEXT).setText("所选网络：" + selectedLabel);
+        makeText(vpnCard, "selected_network", 22, true, COLOR_TEXT).setText(selectedLabel);
         if (!selectedNetwork.deviceName.isEmpty()) {
-            makeText(networkCard, "selected_network_device", 13, false, COLOR_MUTED)
+            makeText(vpnCard, "selected_network_device", 13, false, COLOR_MUTED)
                 .setText("本机名称：" + selectedNetwork.deviceName);
         }
-        Button switchNetworkButton = new Button(this);
-        switchNetworkButton.setText("已保存的网络");
-        switchNetworkButton.setAllCaps(false);
-        switchNetworkButton.setContentDescription("switch_network");
-        styleButton(switchNetworkButton, COLOR_BG, COLOR_TEXT);
-        switchNetworkButton.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                showNetworkProfiles();
-            }
-        });
-        networkCard.addView(switchNetworkButton, new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        // 卡片 1：VPN 状态与启停
-        LinearLayout vpnCard = makeCard(col);
-        vpnBadge = makeText(vpnCard, "vpn_badge", 18, true, COLOR_MUTED);
+        headerVpnState = makeText(vpnCard, "m1_vpn_state", 13, true, COLOR_MUTED);
+        TextView measurements = makeText(vpnCard, "m1_measurements", 13, false, COLOR_MUTED);
+        measurements.setBackground(rounded(COLOR_BG, COLOR_BORDER, 8));
+        measurements.setPadding(dp(12), dp(8), dp(12), dp(8));
+        measurements.setText("延迟：未测    ·    吞吐：未测");
+        makeText(vpnCard, "m1_single_vpn", 13, false, COLOR_MUTED)
+            .setText("同一时间仅可保持一个 VPN 连接");
+        vpnBadge = makeText(vpnCard, "vpn_badge", 14, true, COLOR_MUTED);
         vpnSubtext = makeText(vpnCard, "vpn_subtext", 13, false, COLOR_MUTED);
-        proxyEngineStatusText = makeText(vpnCard, "proxy_engine_status", 12, false, COLOR_MUTED);
-        proxyEngineStatusText.setPadding(0, 8, 0, 0);
-        policyBannerHome = makeText(vpnCard, "policy_banner", 12, false, COLOR_MUTED);
-        policyBannerHome.setPadding(0, 8, 0, 0);
-        policyNoticeSwitch = new CheckBox(this);
-        policyNoticeSwitch.setText("策略到达提醒（管理设备下发的策略生效或需要你确认时发通知）");
-        policyNoticeSwitch.setTextSize(12);
-        policyNoticeSwitch.setContentDescription("policy_notice_switch");
-        policyNoticeSwitch.setChecked(PolicyNotifier.enabled(networkDataDir));
-        policyNoticeSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
-            @Override
-            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
-                PolicyNotifier.setEnabled(networkDataDir, isChecked);
-            }
-        });
-        vpnCard.addView(policyNoticeSwitch);
         vpnToggleButton = new Button(this);
         vpnToggleButton.setAllCaps(false);
         vpnToggleButton.setContentDescription("vpn_toggle");
@@ -1369,6 +1406,42 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         btnLp.topMargin = 16;
         vpnCard.addView(vpnToggleButton, btnLp);
+        makeText(vpnCard, "m1_identity_hint", 12, false, COLOR_MUTED).setText("断开 VPN 会保留本机身份");
+
+        makeText(col, "m1_saved_heading", 13, true, COLOR_MUTED).setText("已保存网络");
+        LinearLayout savedCard = makeCard(col);
+        savedNetworkRows = new LinearLayout(this);
+        savedNetworkRows.setOrientation(LinearLayout.VERTICAL);
+        savedCard.addView(savedNetworkRows);
+        refreshSavedNetworkRows();
+        makeText(savedCard, "m1_switch_hint", 12, false, COLOR_MUTED)
+            .setText("断开 VPN 后可切换；切换只选择下次连接使用的网络，不会删除身份。");
+        Button switchNetworkButton = new Button(this);
+        switchNetworkButton.setText("已保存的网络");
+        switchNetworkButton.setAllCaps(false);
+        switchNetworkButton.setContentDescription("switch_network");
+        styleButton(switchNetworkButton, COLOR_BG, COLOR_TEXT);
+        switchNetworkButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { showNetworkProfiles(); }
+        });
+        savedCard.addView(switchNetworkButton, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        makeText(col, "m1_add_heading", 13, true, COLOR_MUTED).setText("添加网络");
+        LinearLayout addCard = makeCard(col);
+        Button joinExisting = new Button(this);
+        joinExisting.setText("验证邀请，加入已有网络");
+        joinExisting.setContentDescription("m1_join_existing");
+        joinExisting.setAllCaps(false);
+        styleButton(joinExisting, COLOR_PRIMARY, Color.WHITE);
+        joinExisting.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { showNetworkInvitePreview(); }
+        });
+        addCard.addView(joinExisting, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        makeText(addCard, "m1_invite_hint", 12, false, COLOR_MUTED)
+            .setText("先预览邀请，批准后才保存；不会自动切换。");
+
 
         // 卡片 2：电源模式与后台保活（N2 / R143）
         LinearLayout powerCard = makeCard(col);
@@ -1389,7 +1462,7 @@ public class MainActivity extends Activity {
         batteryOptimizeButton.setText("忽略电池优化（防后台被杀）");
         batteryOptimizeButton.setAllCaps(false);
         batteryOptimizeButton.setContentDescription("battery_exemption_button");
-        styleButton(batteryOptimizeButton, 0xFFFFF4E5, COLOR_DANGER);
+        styleButton(batteryOptimizeButton, COLOR_BG, night ? COLOR_WARN : COLOR_DANGER);
         batteryOptimizeButton.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -1415,7 +1488,26 @@ public class MainActivity extends Activity {
         });
         powerCard.addView(permJumpRow);
 
-        // 卡片 3：个人网络（加入 / 设备列表 / 重新加入）
+        LinearLayout advancedCard = makeCard(col);
+        makeText(advancedCard, "m1_details_heading", 15, true, COLOR_TEXT).setText("连接详情");
+        proxyEngineStatusText = makeText(advancedCard, "proxy_engine_status", 12, false, COLOR_MUTED);
+        proxyEngineStatusText.setPadding(0, 8, 0, 0);
+        policyBannerHome = makeText(advancedCard, "policy_banner", 12, false, COLOR_MUTED);
+        policyBannerHome.setPadding(0, 8, 0, 0);
+        policyNoticeSwitch = new CheckBox(this);
+        policyNoticeSwitch.setText("策略到达提醒（管理设备下发的策略生效或需要你确认时发通知）");
+        policyNoticeSwitch.setTextSize(12);
+        policyNoticeSwitch.setContentDescription("policy_notice_switch");
+        policyNoticeSwitch.setChecked(PolicyNotifier.enabled(networkDataDir));
+        policyNoticeSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                PolicyNotifier.setEnabled(networkDataDir, isChecked);
+            }
+        });
+        advancedCard.addView(policyNoticeSwitch);
+        advancedCard.addView(helpBtn);
+        // 个人网络（保留原入网兜底和设备信息）
         LinearLayout netCard = makeCard(col);
         title = makeText(netCard, "title", 17, true, COLOR_TEXT);
         shortCode = makeText(netCard, "short_code", 32, true, COLOR_PRIMARY);
@@ -1423,7 +1515,7 @@ public class MainActivity extends Activity {
         shortCode.setTextIsSelectable(true);
         shortCodeActionsRow = new LinearLayout(this);
         shortCodeActionsRow.setOrientation(LinearLayout.HORIZONTAL);
-        copyShortCodeBtn = makeActionBtn(shortCodeActionsRow, "复制短码", 0xFFE8F0FE, COLOR_PRIMARY, new View.OnClickListener() {
+        copyShortCodeBtn = makeActionBtn(shortCodeActionsRow, "复制短码", navSelected, navInk, new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 copyText(shortCode.getText().toString().trim(), "已复制短加入码");
@@ -1488,6 +1580,44 @@ public class MainActivity extends Activity {
 
         scroll.addView(col);
         return scroll;
+    }
+
+    private void refreshSavedNetworkRows() {
+        if (savedNetworkRows == null) return;
+        savedNetworkRows.removeAllViews();
+        try {
+            NetworkProfiles.Snapshot snapshot = new NetworkProfiles(getFilesDir().toPath()).snapshot();
+            boolean hasOthers = false;
+            for (NetworkProfiles.Profile profile : snapshot.profiles) {
+                if (profile.id.equals(snapshot.activeId)) continue;
+                hasOthers = true;
+                String name = profile.networkName.isEmpty() ? "已有网络" : profile.networkName;
+                LinearLayout row = new LinearLayout(this);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                savedNetworkRows.addView(row);
+                LinearLayout labels = new LinearLayout(this);
+                labels.setOrientation(LinearLayout.VERTICAL);
+                row.addView(labels, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                makeText(labels, "m1_saved_profile", 16, true, COLOR_TEXT).setText(name);
+                makeText(labels, "m1_saved_profile_status", 12, false, COLOR_MUTED).setText("○ 已断开");
+                Button pick = new Button(this);
+                pick.setText("切换");
+                pick.setContentDescription("切换到 " + name);
+                pick.setAllCaps(false);
+                styleButton(pick, navSelected, navInk);
+                pick.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) { chooseDisconnectedNetwork(snapshot.activeId, profile); }
+                });
+                row.addView(pick);
+            }
+            if (!hasOthers) {
+                makeText(savedNetworkRows, "m1_saved_empty", 13, false, COLOR_MUTED)
+                    .setText("暂无其他已保存网络");
+            }
+        } catch (IOException e) {
+            makeText(savedNetworkRows, "m1_saved_error", 13, false, COLOR_MUTED)
+                .setText("无法读取已保存的网络");
+        }
     }
 
     private Button makeModeButton(LinearLayout parent, String label, final String mode) {
@@ -1964,7 +2094,7 @@ public class MainActivity extends Activity {
                     item.setOrientation(LinearLayout.VERTICAL);
                     item.setPadding(14, 14, 14, 14);
                     GradientDrawable bg = new GradientDrawable();
-                    bg.setColor(route != null ? 0xFFE8F5E9 : COLOR_CARD);
+                    bg.setColor(route != null ? (night ? 0xFF244437 : 0xFFE8F5E9) : COLOR_CARD);
                     bg.setCornerRadius(10);
                     bg.setStroke(1, route != null ? COLOR_SUCCESS : COLOR_BORDER);
                     item.setBackground(bg);
@@ -2181,7 +2311,7 @@ public class MainActivity extends Activity {
                 );
             }
         });
-        Button dryBtn = makeActionBtn(btnRow1, "预检审计", 0xFFE8F0FE, COLOR_PRIMARY, new View.OnClickListener() {
+        Button dryBtn = makeActionBtn(btnRow1, "预检审计", navSelected, navInk, new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 runRuleImport(true);
@@ -2438,7 +2568,7 @@ public class MainActivity extends Activity {
             @Override public void onClick(View v) { runHealthCheck(); }
         });
         runHealthBtn.setContentDescription("health_check_btn");
-        Button copyDiagBtn = makeActionBtn(healthBtnRow, "复制诊断报告", 0xFFE8F0FE, COLOR_PRIMARY, new View.OnClickListener() {
+        Button copyDiagBtn = makeActionBtn(healthBtnRow, "复制诊断报告", navSelected, navInk, new View.OnClickListener() {
             @Override public void onClick(View v) { copyDiagnosticReport(); }
         });
         copyDiagBtn.setContentDescription("copy_diag_btn");
@@ -2507,7 +2637,7 @@ public class MainActivity extends Activity {
         Button audBtn = new Button(this);
         audBtn.setText("执行静态审计");
         audBtn.setAllCaps(false);
-        styleButton(audBtn, 0xFFE8F0FE, COLOR_PRIMARY);
+        styleButton(audBtn, navSelected, navInk);
         audBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { runRouteAudit(); }
         });
@@ -2985,18 +3115,26 @@ public class MainActivity extends Activity {
 
     // ==================== 通用 UI 辅助 ====================
 
+    private int dp(float size) {
+        return Math.round(size * getResources().getDisplayMetrics().density);
+    }
+
+    private GradientDrawable rounded(int fill, int border, int radiusDp) {
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(fill);
+        bg.setCornerRadius(dp(radiusDp));
+        bg.setStroke(dp(1), border);
+        return bg;
+    }
+
     private LinearLayout makeCard(LinearLayout parent) {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(28, 24, 28, 24);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(COLOR_CARD);
-        bg.setCornerRadius(24);
-        bg.setStroke(2, COLOR_BORDER);
-        card.setBackground(bg);
+        card.setPadding(dp(16), dp(12), dp(16), dp(12));
+        card.setBackground(rounded(COLOR_CARD, COLOR_BORDER, 14));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.bottomMargin = 20;
+        lp.bottomMargin = dp(12);
         parent.addView(card, lp);
         return card;
     }
@@ -3037,7 +3175,7 @@ public class MainActivity extends Activity {
         b.setPadding(16, 14, 16, 14);
     }
 
-    private static void styleSegment(Button b, boolean active) {
+    private void styleSegment(Button b, boolean active) {
         if (active) {
             styleButton(b, COLOR_PRIMARY, Color.WHITE);
         } else {
