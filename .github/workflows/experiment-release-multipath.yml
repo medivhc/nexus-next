@@ -1,0 +1,50 @@
+name: Diagnose v0.6.3 multipath release gate
+on:
+  push:
+    branches: [experiment/release-multipath-diagnosis-v063]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-linux
+          save-if: false
+      - name: Build the candidate and local relay once
+        run: |
+          cargo build --locked -p nexus-cli --bin nexus
+          cargo build --locked -p nexus-fabric-iroh --example local_relay
+      - name: Compare 20 ms fresh and post-failover paths
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p target/mp-evidence
+          out="$PWD/target/mp-evidence"
+          result=0
+          for spec in fresh:redundancy restored:failover,redundancy complete:failover,redundancy,relay,bulk; do
+            name=${spec%%:*}
+            kinds=${spec#*:}
+            for seq in 1 2; do
+              echo "::group::$name $seq"
+              set +e
+              sudo -n python3 -u tools/multipath_check.py --require --delay-ms 20 --only "$kinds" \
+                --record "$out/$name-$seq.json" 2>&1 | sed -E 's/nxi1-[a-zA-Z0-9]+/[REDACTED]/g'
+              statuses=("${PIPESTATUS[@]}")
+              set -e
+              printf '%s %d %d\n' "$name" "$seq" "${statuses[0]}" | tee -a "$out/status.tsv"
+              if (( statuses[0] != 0 || statuses[1] != 0 )); then result=1; fi
+              echo "::endgroup::"
+            done
+          done
+          exit "$result"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: multipath-20ms-comparison
+          path: target/mp-evidence/
+          if-no-files-found: error
