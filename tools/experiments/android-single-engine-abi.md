@@ -1,0 +1,7 @@
+# Android fixed-outlet engine: ABI experiment, not product acceptance
+
+The branch-only workflow cross-compiles the pinned experimental clash-rs for Android x86_64, proves the Bionic dynamic loader is expected and uploads the executable and checksums before trying the emulator. The build has no dependency on a successful boot.
+
+The disposable API 34 emulator runs the executable via the shell in a private temporary directory and does not install a VPN or change Android networking settings. Two SOCKS listeners on emulator loopback connect to tagged TCP/UDP runner fixtures via the emulator's host-loopback alias. A native test client sends identical payloads to the same literal destination over each listener. The test expects A/B tags, checks a missing mapping and an outage of A without disrupting B, first proves the direct sentinel is reachable over both protocols and then monitors for any additional direct traffic, and stops the recorded engine PID to verify both listeners go away. No external destinations or real subscriptions are used.
+
+A passing run would cover only the x86_64 Android binary and the single-engine path through an explicit SOCKS client. It would not cover Nexus capture, Android VpnService/TUN UDP, account/network switching, hot reload, or arm64 devices. Product validation still needs opt-in ownership of the engine configuration and VPN capture plus a separate app UID to exercise the actual TUN path; an app override that preselects SOCKS must not stand in for unified policy.

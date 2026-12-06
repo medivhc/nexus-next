@@ -1,0 +1,90 @@
+name: Experimental Android single-engine ABI
+
+on:
+  push:
+    branches: [experiment/android-single-engine-abi-20261206]
+
+permissions:
+  contents: read
+
+jobs:
+  android-engine:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-linux-android
+      - name: Prepare NDK 27
+        run: |
+          sdk="${ANDROID_HOME:?GitHub runner Android SDK is required}"
+          sdkmanager=$(find -L "$sdk/cmdline-tools" -path '*/bin/sdkmanager' -type f | sort -V | tail -1)
+          test -n "$sdkmanager"
+          (set +o pipefail; yes | "$sdkmanager" --sdk_root="$sdk" --licenses > /dev/null)
+          "$sdkmanager" --sdk_root="$sdk" 'ndk;27.3.13750724'
+          printf 'ANDROID_NDK_HOME=%s\n' "$sdk/ndk/27.3.13750724" >> "$GITHUB_ENV"
+      - name: Build pinned experimental Android x86_64 engine and device probe
+        run: |
+          install -m 0644 tools/experiments/clash-rs-fixed-outbound.patch tools/patches/clash-rs-fixed-outbound.patch
+          install -m 0644 tools/experiments/clash-rs-nexus-capability.patch tools/patches/clash-rs-nexus-capability.patch
+          tools/build-clash-rs.sh android-x86_64
+          llvm="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          "$llvm/x86_64-linux-android26-clang" -std=c11 -Wall -Wextra -Werror \
+            -o target/clash-rs/x86_64/android-single-engine-probe tools/experiments/android_single_engine_probe.c
+          readelf -h target/clash-rs/x86_64/libclashrs.so
+          readelf -l target/clash-rs/x86_64/libclashrs.so | grep -F '/system/bin/linker64'
+          (cd target/clash-rs/x86_64 && sha256sum libclashrs.so android-single-engine-probe > SHA256SUMS)
+      - name: Save isolated Android artifacts before booting emulator
+        uses: actions/upload-artifact@v4
+        with:
+          name: experimental-single-engine-x86_64
+          path: |
+            target/clash-rs/x86_64/libclashrs.so
+            target/clash-rs/x86_64/android-single-engine-probe
+            target/clash-rs/x86_64/SHA256SUMS
+          if-no-files-found: error
+      - name: Boot disposable Google APIs API 34 image
+        run: |
+          sdk="${ANDROID_HOME:?}"
+          sdkmanager=$(find -L "$sdk/cmdline-tools" -path '*/bin/sdkmanager' -type f | sort -V | tail -1)
+          "$sdkmanager" --sdk_root="$sdk" 'platform-tools' 'emulator' 'system-images;android-34;google_apis;x86_64'
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/single-engine-avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          "${sdkmanager%/*}/avdmanager" create avd -n Nexus_API34 -p "$ANDROID_AVD_HOME/Nexus_API34.avd" \
+            -k 'system-images;android-34;google_apis;x86_64' <<< no
+          accel=()
+          if test -c /dev/kvm; then sudo chmod a+rw /dev/kvm; fi
+          if ! "$sdk/emulator/emulator" -accel-check; then
+            export ANDROID_I_WANT_MY_TCG=yes
+            accel=(-accel off)
+          fi
+          export PATH="$sdk/platform-tools:$PATH"
+          adb start-server
+          "$sdk/emulator/emulator" -avd Nexus_API34 -port 5554 \
+            -no-window -no-snapshot -no-audio -no-boot-anim -no-metrics -gpu swiftshader \
+            -memory 2048 -cores 2 "${accel[@]}" > target/android-single-engine-emulator.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          boot_deadline=$((SECONDS + 900))
+          while true; do
+            if ! kill -0 "$pid" 2>/dev/null || (( SECONDS >= boot_deadline )); then
+              adb devices -l
+              tail -80 target/android-single-engine-emulator.log
+              exit 1
+            fi
+            if boot=$(timeout 5 adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null) &&
+                test "${boot//$'\r'/}" = 1; then break; fi
+            sleep 3
+          done
+          set -o pipefail
+          python3 -u tools/experiments/android_single_engine_e2e.py --serial emulator-5554 \
+            --engine target/clash-rs/x86_64/libclashrs.so \
+            --probe target/clash-rs/x86_64/android-single-engine-probe 2>&1 | tee target/android-single-engine.log
+      - name: Save emulator evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-single-engine-emulator
+          path: target/android-single-engine*.log
+          if-no-files-found: ignore
