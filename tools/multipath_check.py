@@ -182,6 +182,15 @@ class Net:
                 f"/sys/class/net/{va}/statistics/tx_bytes").stdout.split()
         return int(st[0]) + int(st[1])
 
+    def trace_path_counters(self, label):
+        if os.environ.get("NEXUS_MP_PATH_TRACE") != "1":
+            return
+        for source, target in (("laptop", "home"), ("home", "laptop")):
+            d = self.cli(source, "path", target)["devices"]
+            fields = ("local", "remote", "kind", "tx_bytes", "rx_bytes", "lost_packets", "rtt_us")
+            counters = [[{key: path.get(key) for key in fields} for path in dev["paths"]] for dev in d]
+            print(f"MP_COUNTERS {label} {source} {json.dumps(counters, sort_keys=True)}")
+
     def busy(self, secs=1.0):
         b0 = {l: self.bytes(l) for l in self.links}
         time.sleep(secs)
@@ -369,13 +378,17 @@ def main():
             links, _ = n.wait_links(2, 15)
             if len(links) < 2:
                 failures.append(f"冗余测量前两条直连链路没有都恢复：{links}")
+            n.trace_path_counters("redundancy-start")
             busy, use = n.busy(2.0)
+            n.trace_path_counters("redundancy-end")
             other = "link2" if busy == "link1" else "link1"
             ratio = use[other] / max(use[busy], 1)
             if ratio < 0.5:
                 # 故障转移刚恢复时，冗余发送可能还没重新用上第二条链路；等一轮探测后再测一次。
                 time.sleep(2)
+                n.trace_path_counters("redundancy-retry-start")
                 busy, use = n.busy(2.0)
+                n.trace_path_counters("redundancy-retry-end")
                 other = "link2" if busy == "link1" else "link1"
                 ratio = use[other] / max(use[busy], 1)
             print(f"交互冗余：终端输出时两秒内各链路的字节数 {use}（少的一条是多的一条的 {ratio:.0%}）")

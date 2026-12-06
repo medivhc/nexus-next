@@ -7,37 +7,46 @@ permissions:
 jobs:
   compare:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 35
+    env:
+      CARGO_INCREMENTAL: "0"
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: sccache
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ci-linux
+          cache-all-crates: true
           save-if: false
-      - name: Build the candidate and local relay once
+      - uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Build candidate and local relay with main CI compiler settings
         run: |
           cargo build --locked -p nexus-cli --bin nexus
           cargo build --locked -p nexus-fabric-iroh --example local_relay
-      - name: Compare 20 ms fresh and post-failover paths
+          sudo -n setcap cap_net_admin+ep target/debug/nexus
+          getcap target/debug/nexus
+      - name: Run required checks in main order and capture per-connection counters
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p target/mp-evidence
           out="$PWD/target/mp-evidence"
           result=0
-          for spec in fresh:redundancy restored:failover,redundancy complete:failover,redundancy,relay,bulk; do
-            name=${spec%%:*}
-            kinds=${spec#*:}
-            for seq in 1 2; do
-              echo "::group::$name $seq"
+          for seq in 1 2; do
+            for delay in 0 20; do
+              echo "::group::run $seq, delay $delay ms"
+              extra=()
+              if (( delay == 20 )); then extra=(--only failover,redundancy,relay,bulk); fi
               set +e
-              sudo -n python3 -u tools/multipath_check.py --require --delay-ms 20 --only "$kinds" \
-                --record "$out/$name-$seq.json" 2>&1 | sed -E 's/nxi1-[a-zA-Z0-9]+/[REDACTED]/g'
+              sudo -n env NEXUS_MP_PATH_TRACE=1 python3 -u tools/multipath_check.py --require \
+                --delay-ms "$delay" "${extra[@]}" --record "$out/$seq-$delay.json" 2>&1 \
+                | sed -E 's/nxi1-[a-zA-Z0-9]+/[REDACTED]/g' | tee "$out/$seq-$delay.log"
               statuses=("${PIPESTATUS[@]}")
               set -e
-              printf '%s %d %d\n' "$name" "$seq" "${statuses[0]}" | tee -a "$out/status.tsv"
-              if (( statuses[0] != 0 || statuses[1] != 0 )); then result=1; fi
+              for code in "${statuses[@]}"; do
+                if (( code != 0 )); then result=1; fi
+              done
               echo "::endgroup::"
             done
           done
@@ -45,6 +54,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: multipath-20ms-comparison
+          name: multipath-main-order-counters
           path: target/mp-evidence/
           if-no-files-found: error
