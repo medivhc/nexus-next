@@ -18,6 +18,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 from android_proxy_fixtures import fixtures
+from android_sensor_pilot_e2e import check_local_sensor_pilot
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -474,7 +475,9 @@ def check_disconnected_network_selection(device, evidence_dir=None):
                      "--es name fixture-ignored --es relay disabled --ez discovery false")
         wait_for("新档案的核心在独立目录就绪", lambda: device.vpn_id() and
                  device.shell(f"[ -S {directory}/ctl.sock ] && echo ready", check=False) == "ready")
-        device.check_primary_navigation(device.vpn_id())
+        active_vpn = device.vpn_id()
+        device.check_primary_navigation(active_vpn)
+        check_local_sensor_pilot(device, wait_for, NEXUS, active_vpn)
         open_profile_list("Fixture")
         tap("已有网络")
         if device.text_position("选择") or not active(profile_id) or not device.vpn_id():

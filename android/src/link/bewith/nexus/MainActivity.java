@@ -1327,6 +1327,7 @@ public class MainActivity extends Activity {
         makeActionBtn(system, "应用权限", COLOR_CARD, COLOR_TEXT, new View.OnClickListener() {
             @Override public void onClick(View v) { openAppDetailsSettings(); }
         });
+        security.addView(LocalSensorPilot.entry(this));
         security.addView(system);
         securityContent = new FrameLayout(this);
         security.addView(securityContent, new LinearLayout.LayoutParams(
