@@ -16,7 +16,9 @@ public final class ManagementActivity extends Activity {
         super.onCreate(state);
         try {
             String dir = new NetworkProfiles(getFilesDir().toPath()).activeSelection().dataDir.toString();
-            pane = new ManagementPane(this, dir, this::finish);
+            pane = new ManagementPane(this, dir, new Runnable() {
+                @Override public void run() { ManagementActivity.this.finish(); }
+            });
         } catch (IOException e) {
             Toast.makeText(this, "无法读取当前网络身份", Toast.LENGTH_LONG).show();
             finish();

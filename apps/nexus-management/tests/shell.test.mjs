@@ -10,6 +10,10 @@ const contentTypes = { ".html": "text/html", ".js": "text/javascript", ".css": "
 async function withPage(viewport, failDoctor, run, hash = "", hasForwarding = false) {
   const server = createServer(async (request, response) => {
     const path = new URL(request.url, "http://127.0.0.1").pathname;
+    if (path === "/favicon.ico") {
+      response.writeHead(204).end();
+      return;
+    }
     const file = path === "/" ? "index.html" : path.slice(1);
     if (!/^(index\.html|assets\/[0-9a-zA-Z_-]+\.(js|css))$/.test(file)) {
       response.writeHead(404).end();

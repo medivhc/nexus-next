@@ -1318,9 +1318,15 @@ public class MainActivity extends Activity {
         LinearLayout security = new LinearLayout(this);
         security.setOrientation(LinearLayout.VERTICAL);
         LinearLayout system = new LinearLayout(this);
-        makeActionBtn(system, "电池保活", COLOR_CARD, COLOR_TEXT, v -> requestBatteryExemption());
-        makeActionBtn(system, "系统 VPN", COLOR_CARD, COLOR_TEXT, v -> openSystemVpnSettings());
-        makeActionBtn(system, "应用权限", COLOR_CARD, COLOR_TEXT, v -> openAppDetailsSettings());
+        makeActionBtn(system, "电池保活", COLOR_CARD, COLOR_TEXT, new View.OnClickListener() {
+            @Override public void onClick(View v) { requestBatteryExemption(); }
+        });
+        makeActionBtn(system, "系统 VPN", COLOR_CARD, COLOR_TEXT, new View.OnClickListener() {
+            @Override public void onClick(View v) { openSystemVpnSettings(); }
+        });
+        makeActionBtn(system, "应用权限", COLOR_CARD, COLOR_TEXT, new View.OnClickListener() {
+            @Override public void onClick(View v) { openAppDetailsSettings(); }
+        });
         security.addView(system);
         securityContent = new FrameLayout(this);
         security.addView(securityContent, new LinearLayout.LayoutParams(
@@ -1405,9 +1411,15 @@ public class MainActivity extends Activity {
         shell.setOrientation(LinearLayout.VERTICAL);
         LinearLayout segments = new LinearLayout(this);
         segments.setPadding(dp(12), dp(4), dp(12), 0);
-        appsSegment = makeActionBtn(segments, "应用分流", COLOR_CARD, COLOR_TEXT, v -> setRuleSection(false));
-        rulesSegment = makeActionBtn(segments, "本机规则", COLOR_CARD, COLOR_TEXT, v -> setRuleSection(true));
-        proxySegment = makeActionBtn(segments, "代理订阅", COLOR_CARD, COLOR_TEXT, v -> showProxySection());
+        appsSegment = makeActionBtn(segments, "应用分流", COLOR_CARD, COLOR_TEXT, new View.OnClickListener() {
+            @Override public void onClick(View v) { setRuleSection(false); }
+        });
+        rulesSegment = makeActionBtn(segments, "本机规则", COLOR_CARD, COLOR_TEXT, new View.OnClickListener() {
+            @Override public void onClick(View v) { setRuleSection(true); }
+        });
+        proxySegment = makeActionBtn(segments, "代理订阅", COLOR_CARD, COLOR_TEXT, new View.OnClickListener() {
+            @Override public void onClick(View v) { showProxySection(); }
+        });
         proxySegment.setContentDescription("route_proxy");
         appsSegment.setContentDescription("route_apps");
         rulesSegment.setContentDescription("route_rules");
@@ -1458,7 +1470,9 @@ public class MainActivity extends Activity {
     }
 
     private ManagementPane attachManagement(FrameLayout container, String section) {
-        ManagementPane pane = new ManagementPane(this, networkDataDir.toString(), this::recreate);
+        ManagementPane pane = new ManagementPane(this, networkDataDir.toString(), new Runnable() {
+            @Override public void run() { MainActivity.this.recreate(); }
+        });
         container.addView(pane.view(), new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         pane.open(section);
@@ -1472,15 +1486,19 @@ public class MainActivity extends Activity {
         View local = buildDiagTab();
         diagnosticManagement = new FrameLayout(this);
         diagnosticManagement.setVisibility(View.GONE);
-        makeActionBtn(segments, "体检与日志", COLOR_CARD, COLOR_TEXT, v -> {
-            local.setVisibility(View.VISIBLE);
-            diagnosticManagement.setVisibility(View.GONE);
+        makeActionBtn(segments, "体检与日志", COLOR_CARD, COLOR_TEXT, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                local.setVisibility(View.VISIBLE);
+                diagnosticManagement.setVisibility(View.GONE);
+            }
         });
-        makeActionBtn(segments, "连接详情", COLOR_CARD, COLOR_TEXT, v -> {
-            local.setVisibility(View.GONE);
-            diagnosticManagement.setVisibility(View.VISIBLE);
-            if (diagnosticPane == null) diagnosticPane = attachManagement(diagnosticManagement, "mobile-diagnostics");
-            else diagnosticPane.activate();
+        makeActionBtn(segments, "连接详情", COLOR_CARD, COLOR_TEXT, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                local.setVisibility(View.GONE);
+                diagnosticManagement.setVisibility(View.VISIBLE);
+                if (diagnosticPane == null) diagnosticPane = attachManagement(diagnosticManagement, "mobile-diagnostics");
+                else diagnosticPane.activate();
+            }
         });
         shell.addView(segments);
         FrameLayout pages = new FrameLayout(this);
