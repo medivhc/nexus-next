@@ -2,8 +2,11 @@ import { Fragment, useEffect, useState } from "react";
 import type { FormEvent } from "react";
 import { errorText, openService, query } from "./api";
 import type { Device, Flow, Path, Service, ServiceHealth } from "./api";
+import { LocalShares } from "./LocalShares";
+import { LocalServicePublish } from "./LocalServicePublish";
 import { milliseconds, observationTime, pathKind, ServiceDiagnostics } from "./shared/ServiceDiagnostics";
 import { RouteEditor } from "./RouteEditor";
+import { DnsPanel } from "./DnsPanel";
 import { EnrollmentPanel } from "./EnrollmentPanel";
 import { LocalConfirmation, ManagedNode } from "./ManagedNode";
 import { ProxyEnginePanel } from "./ProxyEnginePanel";
@@ -15,13 +18,13 @@ import type { Load } from "./shared/request";
 import { BrandMark, NavIcon, ThemeToggle } from "./shared/ui";
 import { useTheme } from "./theme";
 
-type Tab = "overview" | "devices" | "terminal" | "managed" | "enrollment" | "connectivity" | "proxy" | "flows" | "rules";
+type Tab = "overview" | "devices" | "terminal" | "managed" | "enrollment" | "connectivity" | "proxy" | "flows" | "rules" | "dns";
 type Section = { title: string; pages: { id: Tab; title: string }[] };
 // R163：七大分区（docs/design/DESIGN.md §5.1），页面按钮名称沿用旧标签页。
 const sections: Section[] = [
   { title: "总览与拓扑", pages: [{ id: "overview", title: "总览与拓扑" }] },
   { title: "设备与服务", pages: [{ id: "devices", title: "设备与服务" }, { id: "terminal", title: "终端" }] },
-  { title: "路由与分流", pages: [{ id: "rules", title: "规则诊断" }, { id: "proxy", title: "代理订阅" }] },
+  { title: "路由与分流", pages: [{ id: "rules", title: "规则诊断" }, { id: "dns", title: "DNS 规则" }, { id: "proxy", title: "代理订阅" }] },
   { title: "连接与诊断", pages: [{ id: "flows", title: "实际连接" }] },
   { title: "跨节点管理", pages: [{ id: "managed", title: "跨节点管理" }] },
   { title: "安全与凭据", pages: [{ id: "enrollment", title: "入网审批" }] },
@@ -43,6 +46,9 @@ const DECISION_LABEL: Record<string, string> = {
 
 const REASON_LABEL: Record<string, string> = {
   no_matching_rule: "未命中自定义规则（走默认出站）",
+  unified_rule: "命中统一分流规则",
+  unified_match: "命中统一分流的终止 MATCH",
+  dns_policy: "DNS 策略已阻断出站",
   matched_rule: "命中自定义路由规则",
   internal_service: "命中 .internal 私有服务",
   bad_internal_name: "非法 .internal 域名格式",
@@ -73,6 +79,7 @@ function formatBytes(bytes: number) {
 function initialTab(): Tab {
   switch (location.hash) {
     case "#confirm": return "managed";
+    case "#enrollment": return "enrollment";
     case "#devices": return "devices";
     default: return "overview";
   }
@@ -84,7 +91,10 @@ export function App() {
   const [tab, setTab] = useState<Tab>(initialTab);
   // F-1：首次访问时挂载，切换 tab 时用 hidden 保持表单状态不丢失。
   const [visited, setVisited] = useState<Set<Tab>>(() => new Set([initialTab()]));
+  const [devicesVisit, setDevicesVisit] = useState(0);
   function selectTab(next: Tab) {
+    // These panels stay mounted. Re-entering must not reuse a pre-rebuild roster snapshot.
+    if (next === "devices") setDevicesVisit((n) => n + 1);
     setConfirmFocus(false);
     setVisited((prev) => (prev.has(next) ? prev : new Set(prev).add(next)));
     setTab(next);
@@ -95,6 +105,10 @@ export function App() {
         setVisited((prev) => (prev.has("managed") ? prev : new Set(prev).add("managed")));
         setTab("managed");
         setConfirmFocus(true);
+      } else if (location.hash === "#enrollment") {
+        setVisited((prev) => (prev.has("enrollment") ? prev : new Set(prev).add("enrollment")));
+        setTab("enrollment");
+        setConfirmFocus(false);
       }
     };
     window.addEventListener("hashchange", onHash);
@@ -145,7 +159,7 @@ export function App() {
           {tab !== "rules" && tab !== "managed" && <button type="button" onClick={() => setRefresh((n) => n + 1)}>刷新</button>}
         </header>
         {visited.has("overview") && <div hidden={tab !== "overview"}><Overview refresh={refresh} onNavigate={selectTab} /></div>}
-        {visited.has("devices") && <div hidden={tab !== "devices"}><Devices refresh={refresh} /></div>}
+        {visited.has("devices") && <div hidden={tab !== "devices"}><Devices refresh={refresh} visit={devicesVisit} /></div>}
         {visited.has("terminal") && <div hidden={tab !== "terminal"}><TerminalPanel refresh={refresh} /></div>}
         {tab === "managed" && confirmFocus && <>
           <LocalConfirmation />
@@ -155,15 +169,16 @@ export function App() {
         {visited.has("enrollment") && <div hidden={tab !== "enrollment"}><EnrollmentPanel refresh={refresh} /></div>}
         {visited.has("connectivity") && <div hidden={tab !== "connectivity"}><ConnectivityPanel refresh={refresh} /></div>}
         {visited.has("proxy") && <div hidden={tab !== "proxy"}><ProxyEnginePanel refresh={refresh} /></div>}
-        {visited.has("flows") && <div hidden={tab !== "flows"}><Flows refresh={refresh} /></div>}
+        {visited.has("flows") && <div hidden={tab !== "flows"}><Flows refresh={refresh} active={tab === "flows"} onDoctor={() => selectTab("connectivity")} /></div>}
+        {visited.has("dns") && <div hidden={tab !== "dns"}><DnsPanel refresh={refresh} /></div>}
         {visited.has("rules") && <div hidden={tab !== "rules"}><Rules /></div>}
       </main>
     </div>
   );
 }
 
-function Devices({ refresh, managed }: { refresh: number; managed?: boolean }) {
-  const state = useRequest(() => query("devices", {}), [refresh]);
+function Devices({ refresh, visit = 0, managed }: { refresh: number; visit?: number; managed?: boolean }) {
+  const state = useRequest(() => query("devices", {}), [refresh, visit]);
   const [selected, setSelected] = useState<string>();
   return (
     <Response state={state}>
@@ -172,7 +187,7 @@ function Devices({ refresh, managed }: { refresh: number; managed?: boolean }) {
         const device = devices.find((item) => item.id === selected) ?? devices.find((item) => !item.isSelf) ?? devices[0];
         return (
           <>
-            <p className="metadata">读取时间 {observationTime(readAt)}</p>
+            <p className="metadata">{state.error ? "保留上次设备状态 · " : ""}读取时间 {observationTime(readAt)}</p>
             <div className="device-layout">
               <section className="panel" aria-label="设备列表">
                 <h2>设备</h2>
@@ -203,7 +218,10 @@ function Devices({ refresh, managed }: { refresh: number; managed?: boolean }) {
               </section>
               {managed
                 ? <ManagedNode key={device.id} device={device} devices={devices} />
-                : <DeviceDetail key={device.id} device={device} refresh={refresh} />}
+                : <div key={device.id} className="detail-layout">
+                    <DeviceDetail device={device} refresh={refresh} />
+                    {device.isSelf && <LocalShares refresh={refresh} />}
+                  </div>}
             </div>
           </>
         );
@@ -217,7 +235,8 @@ function DeviceDetail({ device, refresh }: { device: Device; refresh: number }) 
     () => device.isSelf ? Promise.resolve({ paths: [], readAt: null }) : query("paths", { device: device.id }),
     [device.id, device.isSelf, refresh],
   );
-  const services = useRequest(() => query("services", { device: device.id }), [device.id, refresh]);
+  const [serviceRevision, setServiceRevision] = useState(0);
+  const services = useRequest(() => query("services", { device: device.id }), [device.id, refresh, serviceRevision]);
   const [selectedPath, setSelectedPath] = useState(0);
   const [selectedService, setSelectedService] = useState<string>();
   return (
@@ -258,6 +277,7 @@ function DeviceDetail({ device, refresh }: { device: Device; refresh: number }) 
             : <p className="muted">{device.isSelf ? "本机没有对端路径。" : "尚无活动链路样本。"}</p>}
         </Response>
       </section>
+      {device.isSelf && <LocalServicePublish onPublished={() => setServiceRevision((n) => n + 1)} />}
       <section className="panel">
         <h2>已发布服务</h2>
         <Response state={services}>
@@ -376,17 +396,47 @@ function ServiceDetail({ device, service }: { device: Device; service: Service }
   );
 }
 
-function Flows({ refresh }: { refresh: number }) {
-  const state = useRequest(() => query("flows", {}), [refresh]);
+function Flows({ refresh, active, onDoctor }: { refresh: number; active: boolean; onDoctor: () => void }) {
+  const [live, setLive] = useState(true);
+  const [visible, setVisible] = useState(() => !document.hidden);
+  const [poll, setPoll] = useState(0);
+  const state = useRequest(() => query("flows", {}), [refresh, poll]);
+  const [lastRead, setLastRead] = useState<number>();
+  useEffect(() => {
+    const update = () => setVisible(!document.hidden);
+    document.addEventListener("visibilitychange", update);
+    return () => document.removeEventListener("visibilitychange", update);
+  }, []);
+  useEffect(() => {
+    if (state.value !== undefined && !state.error && !state.refreshing) setLastRead(Date.now());
+  }, [state.value, state.error, state.refreshing]);
+  useEffect(() => {
+    if (!active || !visible || !live || state.refreshing || (!state.value && !state.error)) return;
+    // Schedule the next read after the last one settles to avoid stacking reads on a slow core.
+    const timer = window.setTimeout(() => setPoll((n) => n + 1), 3000);
+    return () => window.clearTimeout(timer);
+  }, [active, visible, live, state]);
   const [selection, setSelection] = useState<string>();
   const [filter, setFilter] = useState("");
   const [group, setGroup] = useState<"app" | "target">("app");
   return (
-    <section className="panel">
+    <section className="panel" aria-labelledby="flow-title">
+      <header className="flow-toolbar">
+        <div>
+          <h2 id="flow-title">实时连接归因</h2>
+          <p className="muted">本机最近的脱敏观测，不是规则预览或远端连接清单。</p>
+          <p className="muted">{state.error ? "刷新失败，保留上次数据" : live ? "约每 3 秒刷新" : "自动刷新已暂停"}{lastRead !== undefined && <> · 上次读取：{observationTime(lastRead)}</>}</p>
+        </div>
+        <div className="actions">
+          <button type="button" onClick={() => setLive((on) => !on)}>{live ? "暂停自动刷新" : "恢复自动刷新"}</button>
+          <button type="button" disabled={state.refreshing} onClick={() => setPoll((n) => n + 1)}>刷新连接</button>
+          <button type="button" onClick={onDoctor}>链路体检与事件</button>
+        </div>
+      </header>
       <Response state={state}>
         {({ flows }) => {
           const matches = flows.filter((flow) => [flow.target, flow.app_id, flow.protocol].some((item) => String(item ?? "").toLowerCase().includes(filter.trim().toLowerCase())));
-          const selected = matches.find((flow) => String(flow.flow_id) === selection) ?? matches[0];
+          const selected = selection === undefined ? matches[0] : matches.find((flow) => String(flow.flow_id) === selection);
           const groups = new Map<string, number>();
           for (const flow of matches) {
             const name = group === "app" ? flow.app_id ?? "未归属（共享 UID / 系统流量）" : flow.target ?? "未知目标";
@@ -414,14 +464,14 @@ function Flows({ refresh }: { refresh: number }) {
                   <ul className="choices" aria-label="连接列表">
                     {matches.map((flow) => (
                       <li key={String(flow.flow_id)}>
-                        <button type="button" className="choice" aria-pressed={flow.flow_id === selected.flow_id} onClick={() => setSelection(String(flow.flow_id))}>
+                        <button type="button" className="choice" aria-pressed={flow.flow_id === selected?.flow_id} onClick={() => setSelection(String(flow.flow_id))}>
                           <strong className="mono">{flow.target || "目标未记录"}</strong><span>{flow.protocol} · {flow.outcome}</span>
                         </button>
                       </li>
                     ))}
                   </ul>
                 ) : <p className="muted">{flows.length ? "没有匹配的连接。" : "还没有可显示的连接记录。"}</p>}
-                {selected && <FlowDetail flow={selected} />}
+                {selected ? <FlowDetail flow={selected} /> : selection !== undefined && <p className="muted">所选连接不在当前列表；请选择另一条连接。</p>}
               </div>
             </>
           );

@@ -33,18 +33,18 @@ final class PolicyNotifier {
     private Handler handler;
     private String memory = "";
 
-    PolicyNotifier(Context context) {
+    PolicyNotifier(Context context, NetworkProfiles.Selection profile) {
         this.context = context.getApplicationContext();
-        this.dataDir = context.getFilesDir().getAbsolutePath();
+        this.dataDir = profile.dataDir.toString();
         this.nm = context.getSystemService(NotificationManager.class);
     }
 
-    static boolean enabled(Context context) {
-        return !new File(context.getFilesDir(), OFF_FILE).exists();
+    static boolean enabled(File directory) {
+        return !new File(directory, OFF_FILE).exists();
     }
 
-    static void setEnabled(Context context, boolean on) {
-        File f = new File(context.getFilesDir(), OFF_FILE);
+    static void setEnabled(File directory, boolean on) {
+        File f = new File(directory, OFF_FILE);
         if (on) {
             f.delete();
         } else {
@@ -89,7 +89,7 @@ final class PolicyNotifier {
     }
 
     private void poll() {
-        String raw = NexusCore.nativePolicyNotice(dataDir, memory, enabled(context));
+        String raw = NexusCore.nativePolicyNotice(dataDir, memory, enabled(new File(dataDir)));
         try {
             JSONObject v = new JSONObject(raw);
             if (!v.optBoolean("ok")) {

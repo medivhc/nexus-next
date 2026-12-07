@@ -3,6 +3,7 @@ import type { FormEvent } from "react";
 import { errorText, query } from "./api";
 import type { ProxyEngineStatus, ProxyGroup } from "./api";
 import { observationTime } from "./shared/ServiceDiagnostics";
+import { UnifiedRoutePanel } from "./UnifiedRoutePanel";
 
 export function ProxyEnginePanel({ refresh }: { refresh: number }) {
   const [status, setStatus] = useState<ProxyEngineStatus | null>(null);
@@ -160,6 +161,7 @@ export function ProxyEnginePanel({ refresh }: { refresh: number }) {
       )}
       {notice && !(status?.running && notice.includes("启用本地代理引擎")) && <p className="notice">{notice}</p>}
 
+      <UnifiedRoutePanel refresh={refresh} />
       <section className="panel">
         <h2>引擎状态（R142 · clash-rs 托管）</h2>
         <p className="muted">
