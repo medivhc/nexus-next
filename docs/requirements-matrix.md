@@ -206,9 +206,14 @@
 | R155 | Android VPN DNS 解析探测（含私人 DNS 警告） | 已实现 | 实测 C6a | 同上 | 核心探测 `PASS(sim)`；Android 外壳 `NOT_RUN`，真机 `BLOCKED(real-device)`。[验收](feature-points/android-dns-terminal.md) |
 | R156 | 管理界面终端标签（Android 与桌面共用） | 已实现 | 实测 C7 | 同上 | 终端桥单测、管理页严格 CSP `PASS(chromium)`；Android 外壳 `NOT_RUN`，真机 `BLOCKED(real-device)`。[验收](feature-points/android-dns-terminal.md) |
 
-## 实测需求补齐（R157–R158，第三批 A1）
+## 实测需求补齐（R157–R162，第三批）
 
 | R | 需求 | 状态 | 来源 | 分支 | 验收 |
 | --- | --- | --- | --- | --- | --- |
 | R157 | 管理界面补齐：规则编辑、Vault 页、网络参数页 | 已实现 | 实测 A1 | `b3-a1` | 管理 IPC `PASS(real)`、管理页 `PASS(chromium)`、`tools/nexus_ui_check.py` 产品路径 `PASS(real)`；Tauri / Android 外壳 `NOT_RUN`；Stitch 稿设计待更新。[验收](feature-points/management-ui-completion.md) |
 | R158 | 无头主机本机网页入口 `nexus ui`（一次性令牌、Host/Origin 校验、agent 隔离） | 已实现 | 实测 A1 | 同上 | 安全红线真实二进制 `PASS(real)`；`ssh -L` 远程访问 `NOT_RUN`；发布包未附带页面文件。[验收](feature-points/management-ui-completion.md) |
+## 实测需求补齐（第三批）
+
+| R | 需求 | 状态 | 来源 | 分支 | 验收与缺口 |
+| --- | --- | --- | --- | --- | --- |
+| R159 | 设备级 `<设备>.internal` 地址与多端口服务组（协议 19.17） | 已实现 | 实测 C6b | `b3-c6b` | 发布/校验/列出、SOCKS5/HTTP 入口组内放行与组外拒绝、按组授权与审计、`route explain` `PASS(sim)`、`PASS(real)`；Linux 完整节点 TUN 组内 TCP/UDP 与组外拒绝 `PASS(real)`；旧版本对方单测 `PASS(sim)`；Android VPN 外壳与真实 Sunshine/Moonlight 串流 `NOT_RUN`，真机 `BLOCKED(real-device)`。[验收](feature-points/device-port-groups.md) |

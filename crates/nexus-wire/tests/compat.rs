@@ -188,6 +188,10 @@ fn request_samples() -> Vec<(&'static str, Request)> {
                 signature: postcard::from_bytes(&[0; 64]).unwrap(),
             },
         )),
+
+        Request::SvcGroups,
+        Request::SvcGroupConnect { name: "moonlight".into(), port: 47984 },
+        Request::SvcGroupDatagram { name: "moonlight".into(), port: 47998 },
     ];
     all.into_iter()
         .map(|r| {
@@ -236,6 +240,9 @@ fn request_samples() -> Vec<(&'static str, Request)> {
                 Request::NodeProfile => "request.node_profile",
                 Request::EnrollmentApproverInbox => "request.enrollment_approver_inbox",
                 Request::EnrollmentApproverDecide(_) => "request.enrollment_approver_decide",
+                Request::SvcGroups => "request.svc_groups",
+                Request::SvcGroupConnect { .. } => "request.svc_group_connect",
+                Request::SvcGroupDatagram { .. } => "request.svc_group_datagram",
             };
             (name, r)
         })
@@ -342,6 +349,11 @@ fn response_samples() -> Vec<(&'static str, Response)> {
             roster_version: Some(3),
             delivered: true,
         },
+
+        Response::SvcGroups(vec![ServiceGroupInfo {
+            name: "moonlight".into(),
+            ports: nexus_net_core::port_group::parse_ports(["47984/tcp,47998-48000/udp"]).unwrap(),
+        }]),
     ];
     all.into_iter()
         .map(|r| {
@@ -375,6 +387,7 @@ fn response_samples() -> Vec<(&'static str, Response)> {
                 Response::NodeProfile(_) => "response.node_profile",
                 Response::EnrollmentApproverInbox(_) => "response.enrollment_approver_inbox",
                 Response::EnrollmentApproverDecided { .. } => "response.enrollment_approver_decided",
+                Response::SvcGroups(_) => "response.svc_groups",
             };
             (name, r)
         })

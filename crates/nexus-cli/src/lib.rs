@@ -259,20 +259,27 @@ pub enum Cmd {
     ///
     /// 例：nexus publish web --port 8080 --proto http --env OPENAI_BASE_URL=http://{addr}/v1
     ///
+    /// 一台主机多端口的应用（如 Sunshine/Moonlight）发布成端口组：
+    /// nexus publish moonlight --ports 47984/tcp,47989/tcp,48010/tcp,47998-48000/udp
+    /// 别的设备经完整节点或 Android VPN 按 <本机>.internal:<端口> 访问，只放行组里的端口。
+    ///
     /// 你自己的设备默认可以使用；agent 和网页登录需要授权 svc.connect@<设备>/svc/<名字>。
-    /// 使用方：nexus connect <设备>/<名字>。
+    /// 使用方：nexus connect <设备>/<名字>（端口组加 --port <端口>）。
     Publish {
-        /// 服务的名字（字母、数字、- 和 _）
+        /// 服务或端口组的名字（字母、数字、- 和 _）
         name: String,
         /// 服务在本机监听的端口
-        #[arg(long)]
-        port: u16,
+        #[arg(long, required_unless_present = "ports", conflicts_with = "ports")]
+        port: Option<u16>,
+        /// 发布成多端口服务组（R159）：逗号分隔，写成 <端口>/tcp、<端口>/udp 或 <起>-<止>/udp，可以写多次；每组最多 128 个端口
+        #[arg(long, value_name = "端口/协议,…", conflicts_with_all = ["proto", "env"])]
+        ports: Vec<String>,
         /// 服务在本机监听的地址
         #[arg(long, default_value = "127.0.0.1")]
         host: std::net::IpAddr,
         /// 协议，告诉使用方怎么用：tcp、http，udp（经完整节点按名字访问，M11.5），远程桌面是 vnc 或 rdp
-        #[arg(long, default_value = "tcp")]
-        proto: String,
+        #[arg(long)]
+        proto: Option<String>,
         /// 使用方需要的环境变量，值里的 {addr} 换成使用方访问服务的地址；可以写多次
         #[arg(long, value_name = "名字=值")]
         env: Vec<String>,
@@ -291,8 +298,11 @@ pub enum Cmd {
     ///
     /// 不需要任何密钥：目标设备按你的身份判定。
     Connect {
-        /// <设备>/<服务>
+        /// <设备>/<服务>，或 <设备>/<端口组>（要加 --port）
         target: String,
+        /// 端口组里的一个 TCP 端口（R159）
+        #[arg(long)]
+        port: Option<u16>,
         /// 在本机这个地址上监听，每个连接各自接到服务
         #[arg(long, value_name = "地址:端口")]
         listen: Option<String>,
@@ -1808,7 +1818,17 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             Ok(request) => request,
             Err(message) => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", message),
         },
-        Cmd::Publish { name, port, host, proto, env, json } => {
+        Cmd::Publish { name, ports, host, json, .. } if !ports.is_empty() => {
+            match nexus_net_core::port_group::parse_ports(ports.iter().map(String::as_str)) {
+                Ok(ports) => (CtlRequest::PublishGroup { name: name.clone(), host: *host, ports }, *json),
+                Err(message) => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &message),
+            }
+        }
+        Cmd::Publish { name, port, host, proto, env, json, .. } => {
+            let Some(port) = port else {
+                return fail(sink, EXIT_INVALID_INPUT, "invalid_input", "需要 --port（服务）或 --ports（端口组）");
+            };
+            let proto = proto.clone().unwrap_or_else(|| "tcp".into());
             let mut pairs = Vec::new();
             for kv in env {
                 match kv.split_once('=') {
@@ -1817,16 +1837,16 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 }
             }
             let addr = std::net::SocketAddr::new(*host, *port);
-            (CtlRequest::Publish { name: name.clone(), addr, proto: proto.clone(), env: pairs }, *json)
+            (CtlRequest::Publish { name: name.clone(), addr, proto, env: pairs }, *json)
         }
         Cmd::Unpublish { name, json } => (CtlRequest::Unpublish { name: name.clone() }, *json),
-        Cmd::Connect { target, listen } => {
+        Cmd::Connect { target, listen, port } => {
             let Some((node, name)) = target.split_once('/').filter(|(n, s)| !n.is_empty() && !s.is_empty()) else {
                 return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &format!("服务的路径应为 <设备>/<服务>：{target}"));
             };
             return match listen {
-                None => connect_stdio(ctl, node, name, stdin, sink).await,
-                Some(addr) => connect_listen(ctl, node, name, addr, sink).await,
+                None => connect_stdio(ctl, node, name, *port, stdin, sink).await,
+                Some(addr) => connect_listen(ctl, node, name, *port, addr, sink).await,
             };
         }
         Cmd::Route { cmd: RouteCmd::Add { domain, domain_exact, cidr, reject, via, adaptive, socks5, policy, json, .. } } => {
@@ -2342,6 +2362,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         | CtlResponse::Tun(_)
         | CtlResponse::LocalNetwork(_)
         | CtlResponse::DnsProbed(_)
+        | CtlResponse::ServiceGroups { .. }
         | CtlResponse::Drive(_) => {
             return fail(sink, EXIT_INTERNAL, "internal", "常驻程序的回应无法理解")
         }
@@ -3193,6 +3214,23 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                     RouteExplanation::AppDefault { outbound, captured, .. } => {
                         outbound_json(outbound, json!({ "rule": null, "captured": captured }))
                     }
+                    RouteExplanation::Device { device, port, tcp_group, udp_group, groups, error } => json!({
+                        "outbound": match (error, tcp_group, udp_group) {
+                            (Some(_), _, _) => "unknown",
+                            (None, None, None) => "reject",
+                            _ => "nexus",
+                        },
+                        "rule": null,
+                        "device": device,
+                        "port": port,
+                        "tcp_group": tcp_group,
+                        "udp_group": udp_group,
+                        "groups": groups.iter().map(|g| json!({
+                            "name": g.name,
+                            "ports": g.ports.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                        })).collect::<Vec<_>>(),
+                        "error": error,
+                    }),
                 };
                 let mut v = v;
                 v["schema"] = json!(JSON_SCHEMA);
@@ -3206,8 +3244,9 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 let line = match &e {
                     RouteExplanation::Service { device, service } => format!("{target} → 经 Nexus 到 {device} 上的服务 {service}"),
                     RouteExplanation::BadInternalName => {
-                        format!("{target} → 不可用：.{SERVICE_SUFFIX} 的名字应当是 <服务>.<设备>.{SERVICE_SUFFIX}")
+                        format!("{target} → 不可用：.{SERVICE_SUFFIX} 的名字应当是 <服务>.<设备>.{SERVICE_SUFFIX} 或 <设备>.{SERVICE_SUFFIX}")
                     }
+                    RouteExplanation::Device { .. } => nexus_runtime::port_groups::explain_text(target, &e).unwrap_or_default(),
                     RouteExplanation::Rule { index, rule } => {
                         format!("{target} → {}（全局第 {index} 条规则：{}）", rule.outbound, rule.matcher)
                     }
@@ -3243,12 +3282,46 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         CtlResponse::Published { path } => {
             if json {
                 doc(json!({ "schema": JSON_SCHEMA, "path": path }))
+            } else if let Cmd::Publish { ports, .. } = cmd {
+                match path.split_once('/') {
+                    // 端口组（R159）：没有单一的服务地址，按设备地址和端口访问。
+                    Some((node, _)) if !ports.is_empty() => format!(
+                        "已发布端口组 {path}。其他设备经完整节点或 Android VPN 访问 {node}.{SERVICE_SUFFIX}:<组内端口>，\
+                         或 nexus connect {path} --port <组内 TCP 端口>；组外端口一律拒绝\n"
+                    ),
+                    _ => format!("已发布 {path}。其他设备：nexus connect {path}\n"),
+                }
             } else {
                 format!("已发布 {path}。其他设备：nexus connect {path}\n")
             }
         }
         CtlResponse::Services { node, services } => {
+            // 端口组（R159）：另问一次；对方版本较旧或问不到时当作没有。
+            let groups = match call(ctl, CtlRequest::ServiceGroups { node: node.clone() }).await {
+                Ok(CtlResponse::ServiceGroups { groups, .. }) => groups,
+                _ => Vec::new(),
+            };
+            let group_text = |out: &mut String| {
+                for g in &groups {
+                    out.push_str(&format!(
+                        "{node}/{:<20} 端口组 {}（按 {node}.{SERVICE_SUFFIX}:<端口> 访问）\n",
+                        g.name,
+                        nexus_net_core::port_group::format_ports(&g.ports)
+                    ));
+                }
+            };
             if json {
+                let group_list: Vec<Value> = groups
+                    .iter()
+                    .map(|g| {
+                        json!({
+                            "name": g.name,
+                            "path": format!("{node}/{}", g.name),
+                            "dns": format!("{node}.{SERVICE_SUFFIX}"),
+                            "ports": g.ports.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                        })
+                    })
+                    .collect();
                 let list: Vec<Value> = services
                     .iter()
                     .map(|s| {
@@ -3262,8 +3335,8 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                         })
                     })
                     .collect();
-                doc(json!({ "schema": JSON_SCHEMA, "node": node, "services": list }))
-            } else if services.is_empty() {
+                doc(json!({ "schema": JSON_SCHEMA, "node": node, "services": list, "groups": group_list }))
+            } else if services.is_empty() && groups.is_empty() {
                 format!("{node} 上没有你能用的服务\n")
             } else {
                 let mut out = String::new();
@@ -3273,6 +3346,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                         out.push_str(&format!("    {k}={v}\n"));
                     }
                 }
+                group_text(&mut out);
                 out
             }
         }
@@ -4462,9 +4536,13 @@ async fn mcp<C: Ctl, R: AsyncRead + Unpin, K: Sink>(ctl: &C, stdin: &mut R, sink
 }
 
 /// 打开到服务的一条连接：等常驻程序确认，返回会话。
-async fn open_connect<C: Ctl>(ctl: &C, node: &str, name: &str) -> Result<CtlClient, (i32, &'static str, String)> {
+async fn open_connect<C: Ctl>(ctl: &C, node: &str, name: &str, port: Option<u16>) -> Result<CtlClient, (i32, &'static str, String)> {
+    let request = match port {
+        None => CtlRequest::Connect { node: node.to_string(), name: name.to_string() },
+        Some(port) => CtlRequest::ConnectGroup { node: node.to_string(), name: name.to_string(), port },
+    };
     let mut session = ctl
-        .open(CtlRequest::Connect { node: node.to_string(), name: name.to_string() })
+        .open(request)
         .await
         .map_err(|e| (EXIT_DAEMON_UNREACHABLE, "daemon_unreachable", format!("连不上本机的常驻程序（{e}）{DAEMON_HINT}")))?;
     match session.rx.recv().await {
@@ -4518,8 +4596,8 @@ async fn pipe<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(session: &mut CtlClie
 }
 
 /// `nexus connect <设备>/<服务>`：标准输入输出接到服务上。
-async fn connect_stdio<C: Ctl, R: AsyncRead + Unpin, K: Sink>(ctl: &C, node: &str, name: &str, stdin: &mut R, sink: &mut K) -> i32 {
-    let mut session = match open_connect(ctl, node, name).await {
+async fn connect_stdio<C: Ctl, R: AsyncRead + Unpin, K: Sink>(ctl: &C, node: &str, name: &str, port: Option<u16>, stdin: &mut R, sink: &mut K) -> i32 {
+    let mut session = match open_connect(ctl, node, name, port).await {
         Ok(s) => s,
         Err((code, kind, msg)) => return fail(sink, code, kind, &msg),
     };
@@ -4529,13 +4607,13 @@ async fn connect_stdio<C: Ctl, R: AsyncRead + Unpin, K: Sink>(ctl: &C, node: &st
 }
 
 /// `nexus connect <设备>/<服务> --listen <地址>`：本机每个连接各自接到服务，直到被中断。
-async fn connect_listen<C: Ctl, K: Sink>(ctl: &C, node: &str, name: &str, listen: &str, sink: &mut K) -> i32 {
+async fn connect_listen<C: Ctl, K: Sink>(ctl: &C, node: &str, name: &str, port: Option<u16>, listen: &str, sink: &mut K) -> i32 {
     let addr: std::net::SocketAddr = match listen.parse() {
         Ok(a) => a,
         Err(_) => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &format!("--listen 应当是 地址:端口：{listen}")),
     };
     // 先确认服务能用，再开始监听：名字写错时立即报错。
-    match open_connect(ctl, node, name).await {
+    match open_connect(ctl, node, name, port).await {
         Ok(probe) => drop(probe.tx.try_send(Input::CloseStdin)),
         Err((code, kind, msg)) => return fail(sink, code, kind, &msg),
     }
@@ -4545,7 +4623,7 @@ async fn connect_listen<C: Ctl, K: Sink>(ctl: &C, node: &str, name: &str, listen
     };
     let local = listener.local_addr().map(|a| a.to_string()).unwrap_or_else(|_| addr.to_string());
     sink.out(format!("{node}/{name} → {local}（按 Ctrl-C 停止）\n").as_bytes());
-    forward_forever(ctl, &listener, node, name).await
+    forward_forever(ctl, &listener, node, name, port).await
 }
 
 /// `nexus open`：服务的网址。给了路径就用它；否则用服务说明里第一个 `http://{addr}` 开头的值；都没有就是根路径。
@@ -4616,12 +4694,12 @@ async fn open_in_browser<C: Ctl, K: Sink>(ctl: &C, target: &str, port: Option<u1
             sink.err(format!("打不开浏览器（{e}）：在浏览器里手动打开上面的网址\n").as_bytes());
         }
     }
-    forward_forever(ctl, &listener, node, name).await
+    forward_forever(ctl, &listener, node, name, None).await
 }
 
 /// 先确认服务能用（存在、有授权、发布方的程序在运行），再读它的说明。
 async fn service_info<C: Ctl>(ctl: &C, node: &str, name: &str) -> Result<nexus_wire::ServiceInfo, (i32, &'static str, String)> {
-    let probe = open_connect(ctl, node, name).await?;
+    let probe = open_connect(ctl, node, name, None).await?;
     drop(probe.tx.try_send(Input::CloseStdin));
     let info = match call(ctl, CtlRequest::Services { node: node.to_string() }).await {
         Ok(CtlResponse::Services { services, .. }) => services.into_iter().find(|s| s.name == name),
@@ -4635,7 +4713,7 @@ async fn service_info<C: Ctl>(ctl: &C, node: &str, name: &str) -> Result<nexus_w
 }
 
 /// 本机端口上的每个连接各自接到服务，直到被中断。
-async fn forward_forever<C: Ctl>(ctl: &C, listener: &tokio::net::TcpListener, node: &str, name: &str) -> i32 {
+async fn forward_forever<C: Ctl>(ctl: &C, listener: &tokio::net::TcpListener, node: &str, name: &str, port: Option<u16>) -> i32 {
     let conns = futures_util::stream::FuturesUnordered::new();
     tokio::pin!(conns);
     loop {
@@ -4643,7 +4721,7 @@ async fn forward_forever<C: Ctl>(ctl: &C, listener: &tokio::net::TcpListener, no
             accepted = listener.accept() => {
                 let Ok((socket, _)) = accepted else { continue };
                 conns.push(async move {
-                    let Ok(mut session) = open_connect(ctl, node, name).await else { return };
+                    let Ok(mut session) = open_connect(ctl, node, name, port).await else { return };
                     let (mut rd, mut wr) = socket.into_split();
                     pipe(&mut session, &mut rd, &mut wr).await;
                 });
@@ -4744,7 +4822,7 @@ async fn run_with_services<C: Ctl, K: Sink>(ctl: &C, uses: &[String], secrets: &
             return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &format!("服务的路径应为 <设备>/<服务>：{target}"));
         };
         // 先确认服务能用（存在、有授权、本机程序在运行），再读它的说明。
-        match open_connect(ctl, node, name).await {
+        match open_connect(ctl, node, name, None).await {
             Ok(probe) => drop(probe.tx.try_send(Input::CloseStdin)),
             Err((code, kind, msg)) => return fail(sink, code, kind, &msg),
         }
@@ -4783,7 +4861,7 @@ async fn run_with_services<C: Ctl, K: Sink>(ctl: &C, uses: &[String], secrets: &
                 accepted = listener.accept() => {
                     let Ok((socket, _)) = accepted else { continue };
                     conns.push(async move {
-                        let Ok(mut session) = open_connect(ctl, node, name).await else { return };
+                        let Ok(mut session) = open_connect(ctl, node, name, None).await else { return };
                         let (mut rd, mut wr) = socket.into_split();
                         pipe(&mut session, &mut rd, &mut wr).await;
                     });

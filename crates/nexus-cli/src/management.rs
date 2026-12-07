@@ -1717,7 +1717,7 @@ pub async fn open_desktop_service(
     if !matches!(info.proto.as_str(), "tcp" | "http" | "vnc" | "rdp") {
         return Err(Error::new("unsupported_protocol", "本机管理界面不支持打开此协议"));
     }
-    let probe = tokio::time::timeout(Duration::from_secs(20), crate::open_connect(&ctl, &device, &service))
+    let probe = tokio::time::timeout(Duration::from_secs(20), crate::open_connect(&ctl, &device, &service, None))
         .await
         .map_err(|_| Error::new("timeout", "服务连接超时"))?
         .map_err(|(_, code, message)| Error::new(code, message))?;
@@ -1739,7 +1739,7 @@ pub async fn open_desktop_service(
         let _permit = permit;
         let _ = tokio::time::timeout(
             Duration::from_secs(30 * 60),
-            crate::forward_forever(&ctl, &listener, &device, &service),
+            crate::forward_forever(&ctl, &listener, &device, &service, None),
         ).await;
     });
     Ok(OpenedService { address, launched, note })

@@ -99,3 +99,13 @@ M7.1 起，同一协议主版本内的任何两个版本互相连得上（R65）
 ### 19.15：普通入网审批员收件箱
 
 原生端在请求/响应末尾追加 EnrollmentApproverInbox。签发方只允许当前名册中仍持有本机签发的有效设备授权的成员读取；不返回 SAS、邀请秘密、地址提示或完整历史。该请求没有批准或签发作用，旧端仍按原协议与不支持的请求处理。
+
+### 19.17：多端口服务组（R159）
+
+请求末尾追加 `SvcGroups`（授权同 `SvcList`，即 `node.info`；回应 `SvcGroups(Vec<ServiceGroupInfo>)`，只含调用者有 `svc.connect@<设备>/svc/<组>` 的组，不含发布方本机地址）、
+`SvcGroupConnect { name, port }` 与 `SvcGroupDatagram { name, port }`（授权 `svc.connect@<设备>/svc/<组>`，与同名服务共用名字空间；端口或协议不在组里回 `NotFound`；
+之后的流分别与 `SvcConnect`、`SvcDatagram` 相同）。三者与回应都 `#[cfg(not(target_arch = "wasm32"))]`。
+旧设备回应 `UnsupportedVersion`：使用方说明“对方版本较旧，不支持多端口服务组，请升级对方”，不退回任何放行方式。
+本机控制通道追加 `CtlRequest::PublishGroup`、`ServiceGroups`、`ConnectGroup`，`CtlResponse::ServiceGroups`，`RouteExplanation::Device`。
+（编号 19.17 由第三批分配；合并时由主线统一调整，19.16 留给 #141。）
+

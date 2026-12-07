@@ -553,7 +553,7 @@
   代理不支持 UDP 或握手失败时数据报丢弃并记录原因，绝不改成直连。
 
 ### R43 完整节点
-- 状态：已实现（M3.4：服务的本机临时地址；设备的稳定地址待按设备访问时再做）
+- 状态：已实现（M3.4：服务的本机临时地址；设备地址 `<设备>.internal` 只放行端口组，见 R159）
 - 虚拟网卡；系统里的任何程序不设代理，按名字访问服务；规则里不直连的域名经虚拟网卡按规则走。
 
 ### R44 流量调度
@@ -854,7 +854,7 @@
 ### R155 Android VPN DNS 解析探测
 - 状态：已实现（核心探测与结论合成有单测 `PASS(sim)`；Android 外壳在 redroid/AOSP 上 `NOT_RUN`，真机 `BLOCKED(real-device)`，见 [需求与验收](docs/feature-points/android-dns-terminal.md)）
 - Android 应用“诊断”页输入一个名字（可直接粘贴 App 里带协议、端口的地址），由核心按网卡上同样的方式回答一次 A 与 AAAA 查询，显示：是否 `.internal` 名字及其写法、是否分配了 Nexus 临时地址（`198.18.x.x`）、公网名字的上游透传结果（成功 / NXDOMAIN / SERVFAIL / 超时）、AAAA 情况、DNS 规则与路由判定，以及结论和下一步。
-- 两段式 `<设备>.internal` 明确说明“不是因为设备离线，需要写成 `<服务>.<设备>.internal`”，并提示一台主机多端口的应用（如 Moonlight）暂不能按设备访问；不只显示 NXDOMAIN。
+- 两段式 `<设备>.internal`：设备在名册里时说明已解析到设备地址、只放行该设备用端口组发布的端口（R159），并给出 `nexus publish <组> --ports` 与 `nexus route explain` 的下一步；设备不在名册里时说明没有这台设备，不只显示 NXDOMAIN。
 - 读取系统私人 DNS 设置：指定了 DoT 服务器时警告它会绕过 `198.18.0.2`、`.internal` 会解析失败，并给出改设置的下一步；“自动”只给提示。
 - 探测只读（不改规则与配置；副作用与一次真实查询相同），agent 凭据不能使用；设备级地址（C6b）不在此需求内。
 
@@ -877,3 +877,9 @@
 - 每次启动生成 256 位随机令牌，只在终端打印一次登录链接；链接用一次即失效，换成只在本进程内有效的会话 Cookie（HttpOnly、SameSite=Strict）；按 Ctrl-C 结束后会话随之失效。
 - 每个请求都校验 `Host` 必须是本入口的回环地址与端口（防 DNS 重绑定）；管理接口另外要求同源 `Origin` 与 JSON 请求体（防跨站请求伪造）；页面带严格 CSP、禁止被嵌入。只接受回环监听地址，非回环的对端连接直接断开。
 - 管理接口只经白名单 `management::Request`，只连本人控制入口；以 agent 身份（`--agent` / `NEXUS_AGENT`）运行时拒绝启动（退出码 105），agent 入口与 agent 凭据无法借此调用管理接口（R16）。在无头页面里「打开服务」提示改用 `nexus open`。
+### R159 设备级地址与多端口服务组
+- 状态：已实现（协议 19.17；发布/校验/列出、本机统一入口 SOCKS5/HTTP 的组内放行与组外拒绝、按组授权与审计、`route explain` `PASS(sim)`、`PASS(real)`；Linux 完整节点 TUN 上的组内 TCP/UDP、组外拒绝、两段式解析 `PASS(real)`（虚拟网卡无仿真后端）；运行时 TUN 内存传输与旧版本对方单测 `PASS(sim)`；Android VPN 外壳与真实 Sunshine/Moonlight 串流 `NOT_RUN`，真机 `BLOCKED(real-device)`；管理界面没有新增展示，见 [需求与验收](docs/feature-points/device-port-groups.md)）
+- 设备主人可以把本机的一组端口发布成一个“端口组”：`nexus publish <组> --ports 47984/tcp,47989/tcp,48010/tcp,47998-48000/udp [--host 地址]`（每组最多 128 个端口，同一设备上同协议的端口不能属于两个组，组名与服务名不能重复）；`nexus unpublish <组>` 撤销，`nexus ls <设备>` 列出对你开放的组与端口（不含本机地址）。
+- 完整节点（Linux/桌面 TUN）与 Android VPN 上，两段式 `<设备>.internal` 解析到这台设备的 Nexus 临时地址（AAAA 为空）；发往它的 TCP 连接和 UDP 数据报按目标端口落到所属的组，到发布设备上同一端口的程序；本机 SOCKS5/HTTP 代理入口的 TCP 同样可用。三段式 `<服务>.<设备>.internal` 不变。
+- 只放行已发布组内的端口与协议，其余拒绝；每条连接按组做服务级授权（`svc.connect@<设备>/svc/<组>`，本人的设备默认允许，agent/网页登录需显式授权）并在发布方写审计；不提供全端口放行。
+- `nexus route explain <设备>.internal:<端口>` 说明端口的 TCP/UDP 分别属于哪个组或为何被拒（并列出开放的组）；连接记录写 `device_port_not_published` 等原因；Android DNS 探测（R155）对两段式名字给出设备地址已解析与端口组的说明。`nexus connect <设备>/<组> --port <端口>` 不经 TUN 访问组内 TCP 端口。协议 19.17；对方版本较旧时说明升级哪台设备。验收见 [需求与验收](docs/feature-points/device-port-groups.md)。

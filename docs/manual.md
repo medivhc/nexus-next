@@ -680,6 +680,25 @@ nexus run --secret OPENAI_API_KEY=vault:openai -- python app.py   # 在 home 上
 `nexus` 自己不在任何输出里打印秘密；条目不存在、没有授权或被拒绝时程序不启动。以 agent 身份运行时和 `nexus vault get` 一样
 按 `vault.read` 判定、可以即时审批（带上 `--reason`），每次取用都记入审计。程序自己把秘密打印出来不归 `nexus` 管。
 
+### 一台主机多端口的应用：端口组（R159）
+
+Sunshine/Moonlight 这类应用在一台主机上同时用多个 TCP 与 UDP 端口，客户端只填一个主机名。在这台主机上把它要用的端口发布成一个**端口组**：
+
+```sh
+nexus publish moonlight --ports 47984/tcp,47989/tcp,48010/tcp,47998-48000/udp   # 在 win-host 上
+```
+
+别的设备经完整节点（第 10 节）或 Android VPN 在应用里填 `win-host.internal`（两段式，设备地址）即可：发往它的 TCP 连接与 UDP 数据报按目标端口落到组里，
+到 win-host 上同一端口的程序；**不在组里的端口一律拒绝**，不会放行这台设备的其他端口。每条连接按组授权（`svc.connect@win-host/svc/moonlight`，
+你自己的设备默认允许，agent 与网页登录需显式授权）并记入 win-host 的审计。
+
+- 端口写成 `<端口>/tcp`、`<端口>/udp` 或 `<起>-<止>/udp`，逗号分隔或多次 `--ports`；每组最多 128 个端口；同一台设备上同协议的端口不能属于两个组；组名不能与服务重名。`--host` 指定本机地址（默认 `127.0.0.1`）。
+- `nexus ls win-host` 列出对你开放的组和端口；`nexus unpublish moonlight` 撤销。
+- 某个端口连不上时：`nexus route explain win-host.internal:47989` 说明这个端口的 TCP/UDP 属于哪个组，或为什么被拒绝（并列出开放的组）；`nexus flow decisions` 里被拒的连接原因是 `device_port_not_published`。
+- 不经虚拟网卡访问组里的一个 TCP 端口：`nexus connect win-host/moonlight --port 47989 [--listen 127.0.0.1:47989]`。
+- `<服务>.<设备>.internal` 照旧（一个服务、任何端口）；把组名写成三段式（`moonlight.win-host.internal`）不会按端口转发。
+- 设备地址只有 IPv4（AAAA 为空，客户端会用 A 记录）；同一个名字在常驻程序运行期间是同一个地址，重启后可能变化，客户端按名字重新解析即可。对方 Nexus 版本较旧时会提示升级对方。
+
 ### 远程桌面
 
 Nexus 不自己传画面，而是让现成的远程桌面（VNC 或 RDP）经 Nexus 的网络连起来：被看的设备上打开系统自带的
@@ -834,6 +853,7 @@ curl http://web.home.internal/           # 不设代理，任何程序都能用
 ```
 
 - `<服务>.<设备>.internal` 解析成本机临时地址，连这个地址的任何端口都到那个服务；授权和审计同 `nexus connect`。
+- `<设备>.internal` 解析成这台设备的临时地址，只放行它发布的端口组里的端口（TCP 与 UDP，目标端口原样保留，见第 8 节“端口组”）；不在名册里的设备回 NXDOMAIN。
 - 路由规则里不直连的域名也解析成本机临时地址，连接按规则走；其余名字照常解析。
 - 有 systemd-resolved 时自动把 `.internal` 交给名字服务；否则按日志里的说明配置（例如 dnsmasq 的
   `server=/internal/198.18.0.2`）。
