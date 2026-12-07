@@ -255,6 +255,11 @@ test("Android embedded sections show real child destinations without a second pr
       await nav.getByRole("button", { name: click, exact: true }).click();
       await page.getByRole("heading", { name: next, exact: true, level: 1 }).waitFor();
       assert.equal(await nav.getByRole("button", { name: click, exact: true }).getAttribute("aria-current"), "page");
+      await page.evaluate(() => window.dispatchEvent(new Event("nexus-show-enrollment")));
+      await page.getByRole("heading", {
+        name: hash === "#mobile-security" ? "入网审批" : next, exact: true, level: 1,
+      }).waitFor();
+
     }
     assert.deepEqual(errors, []);
   });

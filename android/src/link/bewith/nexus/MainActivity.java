@@ -161,6 +161,7 @@ public class MainActivity extends Activity {
     private TextView vpnSubtext;
     private TextView proxyEngineStatusText;
     // R153：当前生效的策略版本与管理来源（首页、应用分流页同一行）与提醒开关
+    private Button pendingEnrollmentHome;
     private TextView policyBannerHome;
     private TextView policyBannerApps;
     private CheckBox policyNoticeSwitch;
@@ -1008,6 +1009,12 @@ public class MainActivity extends Activity {
             styleButton(vpnToggleButton, COLOR_PRIMARY, Color.WHITE);
         }
         updateProxyEngineSummaryUi();
+        if (pendingEnrollmentHome != null) {
+            int pending = running && networkDataDir != null
+                ? EnrollmentNotice.pendingCount(networkDataDir.getAbsolutePath()) : 0;
+            pendingEnrollmentHome.setVisibility(pending > 0 ? View.VISIBLE : View.GONE);
+            if (pending > 0) pendingEnrollmentHome.setText("待审入网申请 · " + pending + "（查看）");
+        }
         updatePolicyBanner(running);
         updatePowerModeUi();
         updateKeepaliveUi();
@@ -1549,6 +1556,21 @@ public class MainActivity extends Activity {
         btnLp.topMargin = 16;
         vpnCard.addView(vpnToggleButton, btnLp);
         makeText(vpnCard, "m1_identity_hint", 12, false, COLOR_MUTED).setText("断开 VPN 会保留本机身份");
+
+        pendingEnrollmentHome = new Button(this);
+        pendingEnrollmentHome.setAllCaps(false);
+        pendingEnrollmentHome.setContentDescription("m1_pending_enrollment");
+        pendingEnrollmentHome.setVisibility(View.GONE);
+        styleButton(pendingEnrollmentHome, navSelected, navInk);
+        pendingEnrollmentHome.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                switchTab(SECURITY);
+                ManagementPane pane = managementPanes[SECURITY];
+                if (pane != null) pane.showEnrollment();
+            }
+        });
+        col.addView(pendingEnrollmentHome, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         makeText(col, "m1_saved_heading", 13, true, COLOR_MUTED).setText("已保存网络");
         LinearLayout savedCard = makeCard(col);

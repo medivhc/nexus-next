@@ -393,6 +393,14 @@ def check_delegated_enrollment(stack, args, work, device, r_url, disc_url, admin
         open_delegated_inbox()
         device.wait_tap("显式启用本次连接提醒", lambda v: v == "开启本次连接的入网提醒", timeout=25)
     enable_notice_on_phone()
+    # Check the unlocked overview using the same authenticated inbox observation.
+    device.shell("am", "start", "-n", f"{APP}/.MainActivity")
+    device.wait_tap("返回总览", lambda v: v == "tab_0", timeout=25)
+    wait_for("总览显示 1 条由签发端核验的待审申请",
+             lambda: "待审入网申请 · 1（查看）" in device.ui_values(), timeout=25)
+    device.wait_tap("总览待办跳到安全设置", lambda v: v == "m1_pending_enrollment", timeout=25)
+    wait_for("待办只打开入网审批", lambda: "查看委托收件箱" in device.ui_values(), timeout=25)
+
     entry = wait_for("Android 系统收到专用入网提醒", notice, timeout=25)
     assert "vis=SECRET" in entry, "notification must hide from lock screen"
     for sensitive in ("notice-applicant", fixture["challenge_sas"], fixture["request_id"]):
@@ -415,6 +423,8 @@ def check_delegated_enrollment(stack, args, work, device, r_url, disc_url, admin
     admin("enroll", "approver", "revoke", "phone")
     assert device.nexus_raw("enroll", "approver", "inbox", "admin").returncode != 0
     wait_for("管理员撤授权后通知消失", lambda: not notice(), timeout=85)
+    device.wait_tap("撤销后返回总览", lambda v: v == "tab_0", timeout=25)
+    wait_for("总览清掉已撤权的角标", lambda: "m1_pending_enrollment" not in device.ui_values(), timeout=25)
     print("通过  Android 委托提醒：授权后显式开启、系统记录隐藏锁屏、点击不裁决、撤权后清除")
 
 

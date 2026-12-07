@@ -123,11 +123,16 @@ export function App() {
       }
     };
     const onActivate = () => setRefresh((n) => n + 1);
+    const onShowEnrollment = () => {
+      if (mobile?.start === "enrollment") selectTab("enrollment");
+    };
     window.addEventListener("hashchange", onHash);
     window.addEventListener("nexus-pane-activate", onActivate);
+    window.addEventListener("nexus-show-enrollment", onShowEnrollment);
     return () => {
       window.removeEventListener("hashchange", onHash);
       window.removeEventListener("nexus-pane-activate", onActivate);
+      window.removeEventListener("nexus-show-enrollment", onShowEnrollment);
     };
   }, []);
   const [refresh, setRefresh] = useState(0);

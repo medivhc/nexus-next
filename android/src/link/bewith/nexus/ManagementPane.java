@@ -77,6 +77,11 @@ final class ManagementPane {
         view.loadUrl(PAGE + "#" + section);
     }
 
+    void showEnrollment() {
+        if (view != null) view.evaluateJavascript(
+            "window.dispatchEvent(new Event('nexus-show-enrollment'))", null);
+    }
+
     void activate() {
         if (view != null) view.evaluateJavascript(
             "window.dispatchEvent(new Event('nexus-pane-activate'))", null);
