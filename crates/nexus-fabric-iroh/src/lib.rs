@@ -632,6 +632,7 @@ impl Transport for IrohTransport {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     async fn rendezvous_put(&self, seed: [u8; 32], data: Vec<u8>) -> io::Result<()> {
         pool::pool_put(&self.rendezvous, seed, data).await
     }
