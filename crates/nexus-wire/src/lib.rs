@@ -20,7 +20,7 @@ pub use service_health::{ServiceHealth, ServiceHealthCheck, ServiceHealthError, 
 /// 规则见 docs/protocol.md。
 pub const WIRE_VERSION: u16 = 19;
 /// 次版本：同一主版本内只增加请求、回应和错误码，已有的编码不变（M7.1）。
-pub const WIRE_MINOR: u16 = 15;
+pub const WIRE_MINOR: u16 = 16;
 /// 单帧上限。超过即视为协议错误。
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -197,6 +197,16 @@ pub enum Request {
     EnrollmentApproverInbox,
     #[cfg(not(target_arch = "wasm32"))]
     EnrollmentApproverDecide(Box<nexus_core_proto::enrollment_approver::SignedEnrollmentApproverVote>),
+    /// Explicit native peer attach; `expected` binds retries, not authorization.
+    #[cfg(not(target_arch = "wasm32"))]
+    SessionAttachVerified { name: String, create: bool, size: Size, expected: Option<SessionIncarnation> },
+}
+
+/// Server-selected terminal registration identity. Stable only in the same daemon lifetime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionIncarnation {
+    pub boot: [u8; 16],
+    pub generation: u64,
 }
 
 /// 节点自述的补充（R148）：节点对自己的说法，不签名、不进名册。
@@ -556,7 +566,7 @@ impl Request {
             Request::ApprovalRules | Request::SvcHealth { .. } | Request::Managed(_) => TrafficClass::Interactive,
             #[cfg(not(target_arch = "wasm32"))]
             Request::Connectivity(_) | Request::NodeProfile | Request::EnrollmentApproverInbox
-            | Request::EnrollmentApproverDecide(_) => TrafficClass::Interactive,
+            | Request::EnrollmentApproverDecide(_) | Request::SessionAttachVerified { .. } => TrafficClass::Interactive,
         }
     }
 }
@@ -887,6 +897,9 @@ pub enum Response {
         roster_version: Option<u64>,
         delivered: bool,
     },
+    /// Precedes the usual session output; sent only for the explicit verified attach request.
+    #[cfg(not(target_arch = "wasm32"))]
+    SessionAttachedVerified(SessionIncarnation),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

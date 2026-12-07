@@ -29,7 +29,7 @@ use nexus_sys::{Cmd, Proc, ProcEvent, Pty, PtyEvent, System};
 use nexus_term_proto::{Action as TermAction, ClientId, Event as TermEvent, Session as TermSession, DEFAULT_WINDOW};
 use nexus_wire::{
     hex_encode, AddrHints, AgentCredential, AnchorReport, NewCredential, WebDevice, WebEnrollReport, WebKeyInfo, AgentInfo, AgentIssueReport, AuditRecord, ClientMsg, CtlRequest, CtlResponse, ErrorCode, ExecEvent, ExecResult, ExecSpec, InitReport,
-    Input, JoinCode, SessionFrame, ListEntry, MembershipReport, Request, RequestHeader, Response, ServiceInfo, SessionInfo, Size, StatusReport,
+    Input, JoinCode, SessionFrame, ListEntry, MembershipReport, Request, RequestHeader, Response, ServiceInfo, SessionIncarnation, SessionInfo, Size, StatusReport,
     RouteExplanation, WireError, WIRE_VERSION,
 };
 mod approval;
@@ -96,7 +96,7 @@ pub fn ctl_session(req: CtlRequest, agent: Option<AgentCredential>) -> (CtlCall,
 enum Dispatch {
     Reply(Response),
     Exec(ExecSpec),
-    Session { name: String, create: bool, size: Size, guard: Option<Box<SessionGuard>> },
+    Session { name: String, create: bool, size: Size, binding: SessionBinding, guard: Option<Box<SessionGuard>> },
     Pipe { addr: std::net::SocketAddr, name: String },
     Datagram { addr: std::net::SocketAddr, name: String },
     ServiceHealth { peer: NodeId, name: String },
@@ -177,11 +177,19 @@ enum SessCmd {
     Kill,
 }
 
-/// Stable for the lifetime of one running terminal registration, never just its name.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SessionIncarnation {
-    boot: [u8; 16],
-    generation: u64,
+#[derive(Clone, Copy)]
+enum SessionBinding {
+    Legacy,
+    Verified(Option<SessionIncarnation>),
+}
+
+impl SessionBinding {
+    fn expected(self) -> Option<SessionIncarnation> {
+        match self {
+            Self::Legacy => None,
+            Self::Verified(expected) => expected,
+        }
+    }
 }
 
 /// 节点上一个终端会话的句柄。会话本身由一个独立的任务驱动。
@@ -477,7 +485,7 @@ fn required_action(body: &Request, node: &str) -> Result<Option<Action>, WireErr
             }
             return required_action(body, node);
         }
-        Request::SessionAttach { name, .. } => ("term.session.attach", Some(name)),
+        Request::SessionAttach { name, .. } | Request::SessionAttachVerified { name, .. } => ("term.session.attach", Some(name)),
         Request::SessionList => ("term.session.list", None),
         Request::SessionKill { name } => ("term.session.kill", Some(name)),
         Request::SvcList | Request::DriveInfo | Request::VaultPush { .. } | Request::VaultPull => ("node.info", None),
@@ -1194,8 +1202,8 @@ impl<T: Transport, S: System> Node<T, S> {
             Dispatch::Reply(r) => r,
             Dispatch::Ask { .. } => Response::Error(internal("审批之后不会再要求审批")),
             Dispatch::Exec(spec) => return self.serve_exec(stream, spec).await,
-            Dispatch::Session { name, create, size, guard } => {
-                return self.serve_session(stream, &name, create, size, guard).await
+            Dispatch::Session { name, create, size, binding, guard } => {
+                return self.serve_session(stream, &name, create, size, binding, guard).await
             }
             Dispatch::ShareSession { name, size, token, expires_at } => {
                 return self.serve_share_session(stream, &name, size, token, expires_at).await
@@ -1348,7 +1356,12 @@ impl<T: Transport, S: System> Node<T, S> {
             Request::Exec(spec) | Request::ExecWithReason { spec, .. } => return Dispatch::Exec(spec),
             Request::SessionAttach { name, create, size } => {
                 let guard = Some(Box::new(SessionGuard::new(peer, header.principal.clone(), action)));
-                return Dispatch::Session { name, create, size, guard };
+                return Dispatch::Session { name, create, size, binding: SessionBinding::Legacy, guard };
+            }
+            Request::SessionAttachVerified { name, create, size, expected } => {
+                // Same preflight, scoped approval and live revocation guard as manual attach.
+                let guard = Some(Box::new(SessionGuard::new(peer, header.principal.clone(), action)));
+                return Dispatch::Session { name, create, size, binding: SessionBinding::Verified(expected), guard };
             }
             Request::SessionList => Response::Sessions(self.session_list(|p| principal_sees(&roster, &header.principal, p))),
             Request::SvcList => Response::Services(self.service_list(&me, |a| principal_may(&roster, &header.principal, a))),
@@ -2693,7 +2706,7 @@ impl<T: Transport, S: System> Node<T, S> {
                     }
                 }
             };
-            futures_util::future::join(self.serve_session(far, &name, create, size, guard), client).await;
+            futures_util::future::join(self.serve_session(far, &name, create, size, SessionBinding::Legacy, guard), client).await;
             return;
         }
         let body = Request::SessionAttach { name, create, size };
@@ -2790,7 +2803,7 @@ impl<T: Transport, S: System> Node<T, S> {
         let (rd, mut wr) = tokio::io::split(stream);
         let mut reader = FrameReader::new(rd);
         let cmd = match self.open_session(name, false, size, None) {
-            Ok(cmd) => cmd,
+            Ok((cmd, _)) => cmd,
             Err(e) => {
                 let _ = write_response(&mut wr, &Response::Error(e)).await;
                 let _ = wr.shutdown().await;
@@ -2858,6 +2871,7 @@ impl<T: Transport, S: System> Node<T, S> {
         name: &str,
         create: bool,
         size: Size,
+        binding: SessionBinding,
         guard: Option<Box<SessionGuard>>,
     ) {
         let mut epoch = self.roster_epoch.subscribe();
@@ -2867,8 +2881,8 @@ impl<T: Transport, S: System> Node<T, S> {
         });
         let (rd, mut wr) = tokio::io::split(stream);
         let mut reader = FrameReader::new(rd);
-        let cmd = match self.open_session(name, create, size, None) {
-            Ok(cmd) => cmd,
+        let (cmd, incarnation) = match self.open_session(name, create, size, binding.expected()) {
+            Ok(session) => session,
             Err(e) => {
                 let _ = write_response(&mut wr, &Response::Error(e)).await;
                 let _ = wr.shutdown().await;
@@ -2879,7 +2893,11 @@ impl<T: Transport, S: System> Node<T, S> {
         let client = self.next_client.get();
         self.next_client.set(client + 1);
         let (tx, mut out) = mpsc::unbounded_channel();
-        if cmd.send(SessCmd::Attach { client, size, tx }).is_err() || write_response(&mut wr, &Response::Ok).await.is_err() {
+        let response = match binding {
+            SessionBinding::Legacy => Response::Ok,
+            SessionBinding::Verified(_) => Response::SessionAttachedVerified(incarnation),
+        };
+        if cmd.send(SessCmd::Attach { client, size, tx }).is_err() || write_response(&mut wr, &response).await.is_err() {
             let _ = cmd.send(SessCmd::Event(TermEvent::Detach { client }));
             return;
         }
@@ -2943,12 +2961,12 @@ impl<T: Transport, S: System> Node<T, S> {
         create: bool,
         size: Size,
         expected: Option<SessionIncarnation>,
-    ) -> Result<mpsc::UnboundedSender<SessCmd>, WireError> {
+    ) -> Result<(mpsc::UnboundedSender<SessCmd>, SessionIncarnation), WireError> {
         if let Some(h) = self.sessions.borrow().get(name) {
             if expected.is_some_and(|incarnation| incarnation != h.incarnation) {
                 return Err(err(ErrorCode::NotFound, format!("原终端会话 {name} 已不再存在")));
             }
-            return Ok(h.cmd.clone());
+            return Ok((h.cmd.clone(), h.incarnation));
         }
         if expected.is_some() || !create {
             return Err(err(ErrorCode::NotFound, format!("没有会话 {name}")));
@@ -2983,7 +3001,7 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     /// 把一个终端交给会话任务，登记到会话列表里。
-    fn start_session(&self, name: &str, pty: S::Pty, size: Size, created_at: Timestamp) -> Result<mpsc::UnboundedSender<SessCmd>, WireError> {
+    fn start_session(&self, name: &str, pty: S::Pty, size: Size, created_at: Timestamp) -> Result<(mpsc::UnboundedSender<SessCmd>, SessionIncarnation), WireError> {
         let incarnation = self.next_session_incarnation()?;
         let (cmd, cmds) = mpsc::unbounded_channel();
         let clients = Rc::new(Cell::new(0));
@@ -2997,7 +3015,7 @@ impl<T: Transport, S: System> Node<T, S> {
             self.remove_session(name, incarnation);
             return Err(internal("节点正在关闭"));
         }
-        Ok(cmd)
+        Ok((cmd, incarnation))
     }
 
     /// 常驻程序启动时接管上一次运行留下的终端会话（M7.2）。
@@ -5014,6 +5032,57 @@ mod tests {
         ));
         assert!(node.open_session("main", false, size, Some(new)).is_ok());
         assert!(node.open_session("main", false, size, None).is_ok(), "legacy explicit attach still works");
+    }
+
+    // covers: R156
+    #[tokio::test]
+    async fn verified_terminal_wire_binds_incarnation_and_rechecks_roster() {
+        async fn attach(
+            node: &Node<TestTransport, TestSystem>,
+            peer: NodeId,
+            request: Request,
+        ) -> Response {
+            let conn = TestConnection::default();
+            let (mut client, server) = tokio::io::duplex(4096);
+            let header = RequestHeader::new(node.roster_version(), Principal::Device, &request);
+            let serve = node.serve_stream(&conn, peer, Proto::Rpc, server);
+            let read = async move {
+                write_msg(&mut client, &header).await.unwrap();
+                read_response(&mut client).await.unwrap()
+            };
+            tokio::time::timeout(Duration::from_secs(2), futures_util::future::join(serve, read)).await.unwrap().1
+        }
+
+        let node = Node::new(TestTransport::default(), TestSystem(Rc::default()), "home").unwrap();
+        node.init(None).unwrap();
+        let peer = NodeId([9; 32]);
+        let mut roster = node.roster().unwrap();
+        let root = SecretKey::from_seed(node.trust.borrow().root_key.unwrap());
+        roster.devices.push(Device {
+            node_id: peer, name: "phone".into(), role: DeviceRole::Member, added_at: Timestamp(1),
+        });
+        roster.version += 1;
+        node.trust.borrow_mut().roster = Some(roster.clone().sign(&root));
+        let name = "main";
+        let size = Size { cols: 80, rows: 24 };
+        let request = |expected| Request::SessionAttachVerified { name: name.into(), create: false, size, expected };
+        let (_, old) = node.start_session(name, TestPty, size, Timestamp(1)).unwrap();
+        assert_eq!(attach(&node, peer, request(None)).await, Response::SessionAttachedVerified(old));
+        assert_eq!(attach(&node, peer, request(Some(old))).await, Response::SessionAttachedVerified(old));
+        node.remove_session(name, old);
+        let (_, replacement) = node.start_session(name, TestPty, size, Timestamp(1)).unwrap();
+        assert!(matches!(
+            attach(&node, peer, request(Some(old))).await,
+            Response::Error(WireError { code: ErrorCode::NotFound, .. }),
+        ));
+        assert_eq!(attach(&node, peer, Request::SessionAttach { name: name.into(), create: false, size }).await, Response::Ok);
+        roster.version += 1;
+        roster.devices.retain(|device| device.node_id != peer);
+        node.trust.borrow_mut().roster = Some(roster.sign(&root));
+        assert!(matches!(
+            attach(&node, peer, request(Some(replacement))).await,
+            Response::Error(WireError { code: ErrorCode::Denied, .. }),
+        ));
     }
 
     // covers: R73

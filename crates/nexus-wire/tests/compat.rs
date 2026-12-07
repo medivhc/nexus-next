@@ -188,6 +188,8 @@ fn request_samples() -> Vec<(&'static str, Request)> {
                 signature: postcard::from_bytes(&[0; 64]).unwrap(),
             },
         )),
+        Request::SessionAttachVerified { name: "main".into(), create: false, size: size(),
+            expected: Some(SessionIncarnation { boot: [7; 16], generation: 9 }) },
     ];
     all.into_iter()
         .map(|r| {
@@ -236,6 +238,7 @@ fn request_samples() -> Vec<(&'static str, Request)> {
                 Request::NodeProfile => "request.node_profile",
                 Request::EnrollmentApproverInbox => "request.enrollment_approver_inbox",
                 Request::EnrollmentApproverDecide(_) => "request.enrollment_approver_decide",
+                Request::SessionAttachVerified { .. } => "request.session_attach_verified",
             };
             (name, r)
         })
@@ -342,6 +345,7 @@ fn response_samples() -> Vec<(&'static str, Response)> {
             roster_version: Some(3),
             delivered: true,
         },
+        Response::SessionAttachedVerified(SessionIncarnation { boot: [7; 16], generation: 9 }),
     ];
     all.into_iter()
         .map(|r| {
@@ -375,6 +379,7 @@ fn response_samples() -> Vec<(&'static str, Response)> {
                 Response::NodeProfile(_) => "response.node_profile",
                 Response::EnrollmentApproverInbox(_) => "response.enrollment_approver_inbox",
                 Response::EnrollmentApproverDecided { .. } => "response.enrollment_approver_decided",
+                Response::SessionAttachedVerified(_) => "response.session_attached_verified",
             };
             (name, r)
         })
