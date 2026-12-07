@@ -32,3 +32,11 @@
 - [#136 M2 快捷键/粘贴](https://github.com/medivhc/nexus-next/pull/136)。自动续接需新的同会话安全校验，不能按同名会话重连。
 - [#138 M3 分流](https://github.com/medivhc/nexus-next/pull/138)、[#137 M4 诊断](https://github.com/medivhc/nexus-next/pull/137)、[#135 M5 策略确认](https://github.com/medivhc/nexus-next/pull/135)。
 - [#134 M7 安全摘要](https://github.com/medivhc/nexus-next/pull/134)、[#139 M6 单传感器试点](https://github.com/medivhc/nexus-next/pull/139)。
+
+## 01:15 北京时间复核：先合并证据，不把分支通过当产品交付
+
+- [集成草稿 #143](https://github.com/medivhc/nexus-next/pull/143) 只包含 M1 待审角标与 M2 触控终端操作，候选 `765cc260`，从发版分支 `8d921cb9` 派生；未合并、未发版。两条切片不重叠，核对了基线与两个完整文件的 SHA。组合后仍要重新验收。
+- **M1 待审角标**：[#133 原生专项日志](https://github.com/medivhc/nexus-next/actions/runs/47848567734/job/146731090535) 已证实真实待审数、点开不裁决、撤权后清除。旧整轮共享检查为红；[新整轮](https://github.com/medivhc/nexus-next/actions/runs/47873085248) 继续验证。#140 拓扑与策略待办不纳入。
+- **M2 终端**：[#136 Chromium 13/13](https://github.com/medivhc/nexus-next/actions/runs/47850008743/job/146736077934) 是快捷键与显式粘贴的证据，不是原生键盘或续接通过。#141 独立 CI 通过，只有服务端同一会话身份基础，手机自动续接未实现。
+- **暂不纳入**：#138 的真实 IPC 测试把 Android 包名按 Linux 本地策略写入，触发平台现有拒绝；应换适合平台的 fixture，不放宽规则。#135 实际返回 Denied/105，但测试将预期拒绝当成异常提前退出；仍需证明旧策略和 VPN 完好。#134 的专项拒绝在已有 Nexus 的模拟器上运行，需隔离设备/数据。#137、#139、#140 未有完整原生专项成功证据；#139 仅单传感器试点。
+- **研发流程观察**：多条红灯来自共享基线的相同两个断点（窄屏代理面板定位、常驻通知回前台），不是七项独立功能都坏了。但看到共享故障也不能忽略各分支自己的红灯。下一次先让基础分支通过一轮可复用的 Android 门禁，再对不同风险切片各跑关键证据，最后用一份组合 APK 测跨切片交互。
