@@ -32,8 +32,9 @@ test("mobile rules use the native app-aware prediction contract without implying
         const channel = new MessageChannel();
         channel.port1.onmessage = ({ data: raw }) => {
           const { request, id } = JSON.parse(raw);
-          let data = { rules: [] };
-          if (request.operation === "route_default") data = { outbound: "直连" };
+          let data;
+          if (["routes", "app_routes"].includes(request.operation)) data = { rules: [] };
+          if (request.operation === "route_default") data = { outbound: "直连", raw: null };
           if (request.operation === "route_preview") {
             window.previewRequests.push(request);
             if (request.app === "bad name") {
@@ -50,7 +51,9 @@ test("mobile rules use the native app-aware prediction contract without implying
               source: "predicted", layer: "global", explanation: { Default: { outbound: "Direct" } },
             };
           }
-          channel.port1.postMessage(JSON.stringify({ id, ok: true, data }));
+          channel.port1.postMessage(JSON.stringify(data === undefined
+            ? { id, ok: false, error: { code: "unsupported", message: "fixture: unsupported operation" } }
+            : { id, ok: true, data }));
         };
         window.postMessage("nexus-management-port", location.origin, [channel.port2]);
       });
