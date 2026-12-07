@@ -28,12 +28,19 @@ npm run tauri build -- --no-bundle
 
 运行仓库的 `tools/build-android.sh`（如 `tools/build-android.sh arm64-v8a x86_64` 生成通用 APK），安装 APK，再从 Nexus 首页打开「设备与服务」。系统 VPN 授权、启停和按应用路由仍在原生界面。管理 Activity 只加载随 APK 打包的页面（含设备与服务、入网审批、实际连接与规则诊断四个标签页），退出页面会释放页面桥接，VPN 仍由前台服务持有。打开 HTTP 或远程桌面时交给 Android 上可用的系统应用。
 
+## 无头主机（`nexus ui`，R158）
+
+没有桌面的主机先构建页面（`npm ci && npm run build`），再运行 `nexus ui --dir apps/nexus-management/dist`。它只监听回环地址，终端打印一次性登录链接，
+页面改走同源 `POST /api/query`（服务端在 `index.html` 注入 `<meta name="nexus-transport" content="http">`），会话凭据是 HttpOnly Cookie。
+`Host`/`Origin` 校验、令牌与权限隔离见 [需求与验收](../../docs/feature-points/management-ui-completion.md)。
+
 ## 验证
 
 ```sh
 npm --prefix apps/nexus-management ci
 npm --prefix apps/nexus-management test
-cargo test --locked -p nexus-cli --test management --test enrollment
+cargo test --locked -p nexus-cli --test management --test enrollment --test management_settings
+python3 tools/nexus_ui_check.py --bin target/debug/nexus --chrome /usr/bin/chromium   # R157/R158 产品路径：真实 nexus ui + 无头浏览器
 ```
 
 浏览器测试使用 Chromium 和受控消息数据检查移动布局、用户操作、未测状态、探测限于显式操作、规则确认，以及入网审批五态队列、邀请/申请/审批/拒绝/撤销/审计与发现迁移。用 `CHROMIUM` 指定非默认浏览器路径。Rust 场景使用真实 OS 控制端点检查 CLI 与管理接口的一致性、服务授权、转发、规则回滚以及 R122/R123 审批入网闭环；Android 14 容器端到端测试见 `tools/android_management_e2e.py` 与 `tools/android_enrollment_e2e.py`。

@@ -13,7 +13,7 @@
 
 | 原编号 | 主题 | 关联 R / Issue / PR | 当前状态（`main@06ed89e`） | 真实剩余缺口 / 下一步 |
 | --- | --- | --- | --- | --- |
-| A1 | 本地管理 UI 补齐与无头入口 | R121、R124–R125 / [#62](https://github.com/medivhc/nexus-next/issues/62) / PR #65、#71 | **框架已实现**（桌面 Tauri + Android WebView） | 补齐删改规则、发布/撤销服务、Vault、网络设置页；评估带鉴权的无头 `nexus ui` |
+| A1 | 本地管理 UI 补齐与无头入口 | R121、R124–R125、R157、R158 / [#62](https://github.com/medivhc/nexus-next/issues/62) / PR #65、#71 | **已实现**（规则删改、服务发布/撤销、DNS、Vault、网络参数页；带一次性令牌的 `nexus ui`） | Tauri / Android 外壳与 `ssh -L` 远程访问验收；发布包附带页面文件；Stitch 稿补登记 |
 | A2 | 远程配置查看与下发增强 | R124–R125 / [#43](https://github.com/medivhc/nexus-next/issues/43)、[#62](https://github.com/medivhc/nexus-next/issues/62) / PR #71 | **已实现**（R124–R125、R152–R154） | Android 外壳 redroid 回归与真机通知验收 |
 | A3 | 管理身份高可用与 `init` 恢复改进 | R64、R75、R144、R145 | **1/3 已实现**（R144–R145） | `init` 抄写校验与带外引导（1/3 小改）；2-of-3 分片/备用管理员（2 中长期） |
 | A4 | 规则引擎交叉匹配（App × 域名） | R41、R107、R112、R125、R150–R151 | **已实现**（R150–R151，协议 19.13） | Linux netns 受管服务真实接管、Android 真机验收 |
@@ -45,6 +45,8 @@
    - 服务页：支持本机服务一键发布/撤销（含 `--proto` 与 `--env`）；
    - Vault 页：条目列表、授权矩阵、轮换清单与取用审计；
    - 网络页：relay / rendezvous / 锚点 / 本机出口开关配置；涉及 daemon 启动参数的 L2 变更标注“需重启生效”。
+**进展（R157、R158，分支 `b3-a1`）**：规则编辑（预览差异 → 比较并替换 → LKG 回滚）、Vault 页（元数据/授权矩阵/需轮换/取用审计，只能收窄授权，删除与撤销需输入条目名）、网络参数页（锚点、本机出口、启动参数标“需重启生效”）与无头 `nexus ui` 已实现，验收见 [功能点](feature-points/management-ui-completion.md)。服务发布/撤销与 DNS 面板此前已在 `main`。
+
 2. **无头主机本地 Web 入口（`nexus ui` / `daemon --ui`）**：
    - 解决无桌面环境或未安装 Tauri 运行时的主机无法通过图形界面配置的问题。
    - **安全红线**：监听 `127.0.0.1:<port>` 的本地 HTTP 界面**绝不可裸奔免鉴权**——必须强制启用每次启动生成的随机访问令牌（或登录凭据）、严格的 `Host`/`Origin` 校验（防范 DNS Rebinding 与 CSRF），并保持与 `--agent-socket` 的权限隔离（R16），防止同机低权限进程或 agent 越权调用管理接口。

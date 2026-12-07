@@ -1207,6 +1207,12 @@ pub enum CtlRequest {
     /// Local owner: loopback services eligible for guarded removal.
     LocalServiceRegistrations,
     LocalServiceRemove { name: String, revision: NodeId },
+    /// 管理界面编辑规则（R157）：当前规则仍等于 `expected` 时，把第 `index` 条（从 1 开始）替换为 `rule`。
+    /// 替换前保存 LKG 快照，`RouteRollback` 可恢复。回应 `RouteImported`；仅本机控制者可用。
+    RouteReplaceIfUnchanged { index: u32, rule: nexus_net_core::route::Rule, expected: Vec<nexus_net_core::route::Rule> },
+    /// 管理设备改一条 Vault 条目的授权设备（R157），不需要重新输入秘密：本机解开后按新授权重新加密推送，
+    /// 被移出的设备擦除本地密文。只能收窄授权（新设备要 `VaultPut`），`version` 必须是界面看到的版本。回应 `VaultPut`。
+    VaultGrantSet { name: String, devices: Vec<String>, version: u64 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

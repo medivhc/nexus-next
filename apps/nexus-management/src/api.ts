@@ -149,6 +149,67 @@ export interface RuleRemovePreview extends RouteRule {
   resolvedIssueCount: number;
 }
 
+/** 编辑规则的只读预览（R157）：修改前后与冲突变化。 */
+export interface RuleReplacePreview {
+  preview: string;
+  index: number;
+  before: { match: string; outbound: string };
+  match: string;
+  outbound: string;
+  canApply: boolean;
+  issues: RuleIssue[];
+  introducedIssues: RuleIssue[];
+  resolvedIssueCount: number;
+}
+
+/** Vault 页（R157）：只有元数据，永远没有秘密值。 */
+export interface VaultEntryMeta {
+  name: string;
+  version: number;
+  updatedAt: number;
+  devices: string[];
+}
+
+export interface VaultOverview {
+  isAdmin: boolean;
+  devices: { name: string; isSelf: boolean }[];
+  entries: VaultEntryMeta[];
+  /** null：本机不是管理设备或读不到 agent 列表。 */
+  agents: { label: string; notAfter: number; grants: { device: string; entry: string }[] }[] | null;
+  rotateNeeded: { device: string; entries: string[] }[] | null;
+  readAt: number | null;
+}
+
+export interface VaultAuditRecord {
+  at: number;
+  via: string;
+  principal: { kind: "device" | "agent" | "web"; label: string };
+  entry: string;
+  outcome: "allow" | "deny" | "ask";
+  reason: string | null;
+}
+
+export type Readout<T> = T | { error: string };
+
+/** 网络参数页（R157）。 */
+export interface NetworkSettings {
+  isAdmin: boolean;
+  anchor: Readout<{ url: string | null; rosterVersion: number }>;
+  exit: Readout<{ enabled: boolean }>;
+  runtime: Readout<{
+    observedAt: number;
+    unavailable: string | null;
+    launch: {
+      startedAt: number;
+      version: string;
+      supervisor: string;
+      params: { key: string; value: string }[];
+      pendingRestart: { kind: string; detail: string; nextStep: string | null }[];
+    } | null;
+  }>;
+  readAt: number | null;
+}
+
 export type EnrollmentStatus = "pending" | "approved" | "rejected" | "expired" | "revoked";
 
 export interface EnrollmentRecord {
@@ -506,6 +567,21 @@ type Commands = {
   };
   managed_grants: { args: {}; result: { grants: ManagementGrant[] } };
   managed_grant_set: { args: { device: string; scopes: ManagementScope[] }; result: { grants?: ManagementGrant[]; ok?: true } };
+  rule_replace_preview: { args: { index: number; rule: RuleDraft }; result: RuleReplacePreview };
+  rule_replace: { args: { index: number; rule: RuleDraft; preview: string }; result: { total: number; audit: { issues: RuleIssue[] } } };
+  vault_overview: { args: {}; result: VaultOverview };
+  vault_audit: { args: {}; result: { records: VaultAuditRecord[]; readAt: number | null } };
+  vault_remove: { args: { name: string; expected: string }; result: { ok: true; name: string } };
+  vault_grant_set: {
+    args: { name: string; devices: string[]; version: number; expected: string };
+    result: VaultEntryMeta;
+  };
+  network_settings: { args: {}; result: NetworkSettings };
+  network_anchor_set: {
+    args: { url: string | null; confirmed: boolean };
+    result: { url: string | null; rosterVersion: number; pushed: number; unreachable: string[] };
+  };
+  network_exit_set: { args: { enabled: boolean; confirmed: boolean }; result: { enabled: boolean } };
   enrollment_invite: {
     args: { ttl_secs?: number | null; discovery_url?: string | null };
     result: EnrollmentInviteResult;
@@ -664,16 +740,51 @@ function androidRequest<T>(message: Message): Promise<T> {
   });
 }
 
+/**
+ * R158：由 `nexus ui` 提供页面时，服务端在 index.html 里注入这个标记，页面改走同源 HTTP 接口。
+ * 会话凭据是 HttpOnly Cookie，页面脚本读不到，也不在任何地方保存令牌。
+ */
+export function isHeadlessUi() {
+  return document.querySelector('meta[name="nexus-transport"]')?.getAttribute("content") === "http";
+}
+
+async function httpQuery<T>(request: object): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch("/api/query", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(request),
+    });
+  } catch {
+    throw { code: "ui_unreachable", message: "连不上 nexus ui：它可能已经在主机终端被结束" };
+  }
+  if (response.status === 401) {
+    throw { code: "ui_session", message: "会话已失效：请在主机终端重新运行 nexus ui，用新打印的登录链接打开" };
+  }
+  const reply = await response.json().catch(() => null) as { ok: boolean; data?: T; error?: unknown } | null;
+  if (!reply) throw { code: "ui_bad_reply", message: `管理接口回应无法识别（HTTP ${response.status}）` };
+  if (reply.ok) return reply.data as T;
+  throw reply.error;
+}
+
 export function query<K extends keyof Commands>(
   operation: K,
   args: Commands[K]["args"],
 ): Promise<Commands[K]["result"]> {
   const request = { operation, ...args };
-  return isTauri() ? invoke("management_query", { request }) : androidRequest({ kind: "query", request });
+  if (isTauri()) return invoke("management_query", { request });
+  if (isHeadlessUi()) return httpQuery(request);
+  return androidRequest({ kind: "query", request });
 }
 
 export function openService(device: string, service: string): Promise<OpenResult> {
   const request = { device, service };
+  if (isHeadlessUi()) {
+    // 无头主机上打开服务会在主机上开端口，浏览器那边用不上；提示改用命令行。
+    return Promise.reject({ code: "unsupported", message: `无头网页入口不能直接打开服务：请在你的电脑上运行 nexus open ${device}/${service}` });
+  }
   return isTauri()
     ? invoke("management_open_service", request)
     : androidRequest({ kind: "open", request });

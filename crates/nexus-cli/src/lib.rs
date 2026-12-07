@@ -14,8 +14,10 @@ pub mod drive;
 pub mod enrollment;
 pub mod launch;
 pub mod management;
+mod management_settings;
 pub mod proxy_engine;
 pub mod terminal_bridge;
+pub mod ui_server;
 #[cfg(target_os = "linux")]
 mod linux_management;
 mod managed_cli;
@@ -464,6 +466,19 @@ pub enum Cmd {
     Recovery {
         #[command(subcommand)]
         cmd: RecoveryCmd,
+    },
+    /// 在本机 127.0.0.1 上打开网页管理界面（R158），给没有桌面的主机用；和桌面版是同一套界面。
+    ///
+    /// 每次启动生成新的随机令牌，只在这里打印一次登录链接，用过即失效；按 Ctrl-C 结束后会话失效。
+    /// 远程主机：ssh -L <端口>:127.0.0.1:<端口> 主机（两端端口相同），再在本地浏览器打开链接。
+    /// 不能以 agent 身份运行。
+    Ui {
+        /// 监听地址，只能是本机回环地址；端口 0 表示自动挑选
+        #[arg(long, value_name = "地址:端口", default_value = "127.0.0.1:0")]
+        listen: String,
+        /// 管理界面页面所在目录（含 index.html），默认找 NEXUS_UI_DIR 或可执行文件旁的 share/nexus/management
+        #[arg(long, value_name = "目录")]
+        dir: Option<PathBuf>,
     },
     /// 登记、列出、撤销用于网页登录的通行密钥
     Web {
@@ -2092,7 +2107,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             };
         }
         Cmd::Mcp => return mcp(ctl, stdin, sink).await,
-        Cmd::SshConfig | Cmd::SshProxy { .. } | Cmd::SessionHold { .. } | Cmd::ProtocolVersion | Cmd::Web { cmd: WebCmd::Serve { .. } } => {
+        Cmd::SshConfig | Cmd::SshProxy { .. } | Cmd::SessionHold { .. } | Cmd::ProtocolVersion | Cmd::Ui { .. } | Cmd::Web { cmd: WebCmd::Serve { .. } } => {
             return fail(sink, EXIT_USAGE, "usage", "这条命令只能由 nexus 程序直接运行")
         }
         Cmd::Agent { cmd: AgentCmd::Issue { label, grants, asks, ttl, json, .. } } => {

@@ -1741,6 +1741,9 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::VaultGet { name } => {
                 self.vault_get(&name, agent_ref).await.map(|value| CtlResponse::VaultValue { name, value })
             }
+            CtlRequest::VaultGrantSet { name, devices, version } => {
+                self.vault_grant_set(name, devices, version, agent_ref).await.map(CtlResponse::VaultPut)
+            }
             CtlRequest::VaultList => self.vault_list(agent_ref).map(CtlResponse::VaultList),
             CtlRequest::VaultRm { name } => self.vault_rm(&name, agent_ref).await.map(|()| CtlResponse::Ok),
             CtlRequest::VaultSync => self.vault_sync().await.map(CtlResponse::VaultList),
@@ -1795,6 +1798,9 @@ impl<T: Transport, S: System> Node<T, S> {
             }
             CtlRequest::RouteRemoveIfUnchanged { index, expected } => {
                 self.route_remove_if_unchanged(index, expected).map(|(total, audit)| CtlResponse::RouteImported { total, audit })
+            }
+            CtlRequest::RouteReplaceIfUnchanged { index, rule, expected } => {
+                self.route_replace_if_unchanged(index, rule, expected).map(|(total, audit)| CtlResponse::RouteImported { total, audit })
             }
             CtlRequest::RouteRollback => self.route_rollback().map(|()| CtlResponse::Ok),
             CtlRequest::RouteAudit => {
@@ -1935,6 +1941,8 @@ impl<T: Transport, S: System> Node<T, S> {
                 | CtlRequest::RouteAppRm { .. }
                 | CtlRequest::RouteAppendIfUnchanged { .. }
                 | CtlRequest::RouteRemoveIfUnchanged { .. }
+                | CtlRequest::RouteReplaceIfUnchanged { .. }
+                | CtlRequest::VaultGrantSet { .. }
                 | CtlRequest::RouteDefaultSet { .. }
                 | CtlRequest::UnifiedRoutesSet { .. }
                 | CtlRequest::UnifiedRoutesStatus
@@ -3470,6 +3478,37 @@ impl<T: Transport, S: System> Node<T, S> {
             return Err(err(ErrorCode::NotFound, format!("没有第 {index} 条规则")));
         }
         expected.remove(index as usize - 1);
+        self.route_import(expected, true)
+    }
+
+    /// 管理界面编辑规则（R157）：与新增同样的出口校验和冲突检查，只是替换第 `index` 条而不是追加。
+    fn route_replace_if_unchanged(
+        &self,
+        index: u32,
+        rule: Rule,
+        mut expected: Vec<Rule>,
+    ) -> Result<(u32, route::RuleAudit), WireError> {
+        if self.routes.borrow().rules != expected {
+            return Err(err(ErrorCode::InvalidState, "规则已变更，请重新预览"));
+        }
+        if index == 0 || index as usize > expected.len() {
+            return Err(err(ErrorCode::NotFound, format!("没有第 {index} 条规则")));
+        }
+        match &rule.outbound {
+            Outbound::Exit(device) if self.resolve(device)?.node_id == self.me() => {
+                return Err(err(ErrorCode::InvalidInput, "不能把本机设为出口，请选择直连"));
+            }
+            Outbound::Policy(name) if !self.exit_policy.borrow().has_policy(name) => {
+                return Err(err(ErrorCode::InvalidInput, "所选出口策略不存在"));
+            }
+            Outbound::Direct | Outbound::Reject | Outbound::Exit(_) | Outbound::Policy(_) => {}
+            _ => return Err(err(ErrorCode::InvalidInput, "管理界面不支持此类转发动作")),
+        }
+        expected[index as usize - 1] = rule;
+        managed_policy::normalize_route_matchers(&mut expected)?;
+        if route::audit_rules(&expected).issues.iter().any(|issue| issue.rule_index == index as usize) {
+            return Err(err(ErrorCode::InvalidInput, "修改后的规则与现有规则冲突，请重新预览"));
+        }
         self.route_import(expected, true)
     }
 

@@ -83,6 +83,18 @@ pub enum Request {
     RuleRemovePreview { index: u32 },
     RuleRemove { index: u32, preview: String },
     RuleRollback {},
+    /// R157 Vault 页：只有元数据、授权与审计，没有读取秘密值的操作。
+    VaultOverview {},
+    VaultAudit {},
+    VaultRemove { name: String, expected: String },
+    VaultGrantSet { name: String, devices: Vec<String>, version: u64, expected: String },
+    /// R157 网络参数页：锚点、本机出口与常驻程序启动参数（只读，需重启生效）。
+    NetworkSettings {},
+    NetworkAnchorSet { url: Option<String>, confirmed: bool },
+    NetworkExitSet { enabled: bool, confirmed: bool },
+    /// R157：编辑第 `index` 条（从 1 开始）。预览只读，给出修改前后与冲突变化；替换时核对预览。
+    RuleReplacePreview { index: u32, rule: RuleDraft },
+    RuleReplace { index: u32, rule: RuleDraft, preview: String },
     /// R150：本机的应用内规则（应用 × 域名/地址段）。
     AppRoutes {},
     AppRulePreview { app: String, rule: RuleDraft },
@@ -464,7 +476,30 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
             }
             CtlRequest::RouteRemoveIfUnchanged { index, expected }
         }
+        Request::RuleReplacePreview { index, rule } => {
+            return rule_replace_preview(ctl, index, rule).await.map(|(_, _, value)| value)
+        }
+        Request::RuleReplace { index, rule, preview } => {
+            let (rule, expected, current) = rule_replace_preview(ctl, index, rule).await?;
+            if current["preview"] != preview || current["canApply"] != true {
+                return Err(Error::new("preview_stale", "修改预览已失效或不可应用，请重新预览"));
+            }
+            CtlRequest::RouteReplaceIfUnchanged { index, rule, expected }
+        }
         Request::RuleRollback {} => CtlRequest::RouteRollback,
+        Request::VaultOverview {} => return crate::management_settings::vault_overview(ctl).await,
+        Request::VaultAudit {} => return crate::management_settings::vault_audit(ctl).await,
+        Request::VaultRemove { name, expected } => return crate::management_settings::vault_remove(ctl, name, expected).await,
+        Request::VaultGrantSet { name, devices, version, expected } => {
+            return crate::management_settings::vault_grant_set(ctl, name, devices, version, expected).await
+        }
+        Request::NetworkSettings {} => return crate::management_settings::network_settings(ctl).await,
+        Request::NetworkAnchorSet { url, confirmed } => {
+            return crate::management_settings::network_anchor_set(ctl, url, confirmed).await
+        }
+        Request::NetworkExitSet { enabled, confirmed } => {
+            return crate::management_settings::network_exit_set(ctl, enabled, confirmed).await
+        }
         Request::AppRoutes {} => return list_app_routes_with_hits(ctl).await,
         Request::AppRulePreview { app, rule } => return app_rule_preview(ctl, &app, rule).await.map(|(_, value)| value),
         Request::AppRuleApply { app, rule, preview } => {
@@ -954,7 +989,7 @@ fn validated_request_id(value: String) -> Result<String, Error> {
     Ok(trimmed.to_ascii_lowercase())
 }
 
-async fn call_local<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<CtlResponse, Error> {
+pub(crate) async fn call_local<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<CtlResponse, Error> {
     let response = tokio::time::timeout(Duration::from_secs(20), call(ctl, request))
         .await
         .map_err(|_| Error::new("timeout", "本机常驻程序没有及时回应"))?
@@ -1005,6 +1040,48 @@ async fn rule_preview<C: Ctl>(ctl: &C, draft: RuleDraft) -> Result<(Rule, Vec<Ru
         "issues": issues,
     });
     rules.pop();
+    Ok((rule, rules, value))
+}
+
+/// 编辑预览（R157）：出口校验与新增相同；被编辑的那条自身有冲突时不可应用，
+/// 其余规则因此新出现的冲突作为提醒列出（例如改宽之后遮蔽了后面的规则）。
+async fn rule_replace_preview<C: Ctl>(ctl: &C, index: u32, draft: RuleDraft) -> Result<(Rule, Vec<Rule>, Value), Error> {
+    // 出口设备/出口策略是否存在：复用新增预览的检查（它也读当前规则，但只用来拿到校验后的规则）。
+    let (rule, rules, _) = rule_preview(ctl, draft).await?;
+    let Some(before) = index.checked_sub(1).and_then(|idx| rules.get(idx as usize)).cloned() else {
+        return Err(Error::new("not_found", format!("没有第 {index} 条规则")));
+    };
+    if before == rule {
+        return Err(Error::new("invalid_input", "修改后的规则与原来相同"));
+    }
+    let old_issues = audit_rules(&rules).issues;
+    let mut candidate = rules.clone();
+    candidate[index as usize - 1] = rule.clone();
+    let new_issues = audit_rules(&candidate).issues;
+    let (own, others): (Vec<_>, Vec<_>) = new_issues.into_iter().partition(|issue| issue.rule_index == index as usize);
+    let introduced: Vec<_> = others.iter()
+        .filter(|issue| !old_issues.iter().any(|old| old.rule_index == issue.rule_index && old.kind == issue.kind))
+        .cloned()
+        .collect();
+    let resolved = old_issues.iter()
+        .filter(|old| !own.iter().chain(others.iter()).any(|new| new.rule_index == old.rule_index && new.kind == old.kind))
+        .count();
+    let mut hasher = DefaultHasher::new();
+    b"rule-replace-preview-v1".hash(&mut hasher);
+    index.hash(&mut hasher);
+    serde_json::to_vec(&rules).map_err(|_| Error::new("internal", "无法生成修改预览"))?.hash(&mut hasher);
+    serde_json::to_vec(&candidate).map_err(|_| Error::new("internal", "无法生成修改预览"))?.hash(&mut hasher);
+    let value = json!({
+        "preview": format!("{:016x}", hasher.finish()),
+        "index": index,
+        "before": { "match": before.matcher.to_string(), "outbound": before.outbound.to_string() },
+        "match": rule.matcher.to_string(),
+        "outbound": rule.outbound.to_string(),
+        "canApply": own.is_empty(),
+        "issues": own,
+        "introducedIssues": introduced,
+        "resolvedIssueCount": resolved,
+    });
     Ok((rule, rules, value))
 }
 
