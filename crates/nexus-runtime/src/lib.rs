@@ -177,9 +177,17 @@ enum SessCmd {
     Kill,
 }
 
+/// Stable for the lifetime of one running terminal registration, never just its name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SessionIncarnation {
+    boot: [u8; 16],
+    generation: u64,
+}
+
 /// 节点上一个终端会话的句柄。会话本身由一个独立的任务驱动。
 struct SessionHandle {
     cmd: mpsc::UnboundedSender<SessCmd>,
+    incarnation: SessionIncarnation,
     created_at: Timestamp,
     clients: Rc<Cell<u32>>,
     size: Rc<Cell<Size>>,
@@ -188,6 +196,7 @@ struct SessionHandle {
 /// 请 `run` 启动的一个新会话任务。
 struct NewSession<P> {
     name: String,
+    incarnation: SessionIncarnation,
     pty: P,
     size: Size,
     cmds: mpsc::UnboundedReceiver<SessCmd>,
@@ -697,6 +706,9 @@ pub struct Node<T, S: System> {
     push_tx: mpsc::UnboundedSender<NodeId>,
     push_rx: RefCell<Option<mpsc::UnboundedReceiver<NodeId>>>,
     sessions: RefCell<BTreeMap<String, SessionHandle>>,
+    // Generated on first registration so session-free nodes do not consume randomness.
+    session_epoch: Cell<Option<[u8; 16]>>,
+    session_generation: Cell<u64>,
     next_client: Cell<ClientId>,
     spawn_tx: mpsc::UnboundedSender<NewSession<S::Pty>>,
     spawn_rx: RefCell<Option<mpsc::UnboundedReceiver<NewSession<S::Pty>>>>,
@@ -851,6 +863,8 @@ impl<T: Transport, S: System> Node<T, S> {
             local_service_revisions: RefCell::new(BTreeMap::new()),
             service_health,
             sessions: RefCell::default(),
+            session_epoch: Cell::new(None),
+            session_generation: Cell::new(0),
             next_client: Cell::new(1),
             spawn_tx,
             spawn_rx: RefCell::new(Some(spawn_rx)),
@@ -2775,7 +2789,7 @@ impl<T: Transport, S: System> Node<T, S> {
         let expires = tokio::time::Instant::now() + Duration::from_millis(left);
         let (rd, mut wr) = tokio::io::split(stream);
         let mut reader = FrameReader::new(rd);
-        let cmd = match self.open_session(name, false, size) {
+        let cmd = match self.open_session(name, false, size, None) {
             Ok(cmd) => cmd,
             Err(e) => {
                 let _ = write_response(&mut wr, &Response::Error(e)).await;
@@ -2853,7 +2867,7 @@ impl<T: Transport, S: System> Node<T, S> {
         });
         let (rd, mut wr) = tokio::io::split(stream);
         let mut reader = FrameReader::new(rd);
-        let cmd = match self.open_session(name, create, size) {
+        let cmd = match self.open_session(name, create, size, None) {
             Ok(cmd) => cmd,
             Err(e) => {
                 let _ = write_response(&mut wr, &Response::Error(e)).await;
@@ -2921,12 +2935,22 @@ impl<T: Transport, S: System> Node<T, S> {
         let _ = tokio::time::timeout(PEER_SILENT, reader.drain()).await;
     }
 
-    /// 找到名为 `name` 的会话；不存在且 `create` 时启动一个新的。
-    fn open_session(&self, name: &str, create: bool, size: Size) -> Result<mpsc::UnboundedSender<SessCmd>, WireError> {
+    /// Select while the registration table is borrowed. Never resolve an expected
+    /// incarnation via a separate list-then-open check or create a replacement.
+    fn open_session(
+        &self,
+        name: &str,
+        create: bool,
+        size: Size,
+        expected: Option<SessionIncarnation>,
+    ) -> Result<mpsc::UnboundedSender<SessCmd>, WireError> {
         if let Some(h) = self.sessions.borrow().get(name) {
+            if expected.is_some_and(|incarnation| incarnation != h.incarnation) {
+                return Err(err(ErrorCode::NotFound, format!("原终端会话 {name} 已不再存在")));
+            }
             return Ok(h.cmd.clone());
         }
-        if !create {
+        if expected.is_some() || !create {
             return Err(err(ErrorCode::NotFound, format!("没有会话 {name}")));
         }
         if !valid_segment(name) {
@@ -2938,18 +2962,39 @@ impl<T: Transport, S: System> Node<T, S> {
         self.start_session(name, pty, size, created_at)
     }
 
+    fn next_session_incarnation(&self) -> Result<SessionIncarnation, WireError> {
+        let generation = self.session_generation.get().checked_add(1).ok_or_else(|| internal("终端会话编号耗尽"))?;
+        self.session_generation.set(generation);
+        let boot = self.session_epoch.get().unwrap_or_else(|| {
+            let mut boot = [0; 16];
+            self.system.random(&mut boot);
+            self.session_epoch.set(Some(boot));
+            boot
+        });
+        Ok(SessionIncarnation { boot, generation })
+    }
+
+    /// Remove exactly the registration belonging to the completed driver.
+    fn remove_session(&self, name: &str, incarnation: SessionIncarnation) {
+        let mut sessions = self.sessions.borrow_mut();
+        if sessions.get(name).is_some_and(|h| h.incarnation == incarnation) {
+            sessions.remove(name);
+        }
+    }
+
     /// 把一个终端交给会话任务，登记到会话列表里。
     fn start_session(&self, name: &str, pty: S::Pty, size: Size, created_at: Timestamp) -> Result<mpsc::UnboundedSender<SessCmd>, WireError> {
+        let incarnation = self.next_session_incarnation()?;
         let (cmd, cmds) = mpsc::unbounded_channel();
         let clients = Rc::new(Cell::new(0));
         let current_size = Rc::new(Cell::new(size));
         self.sessions.borrow_mut().insert(
             name.to_string(),
-            SessionHandle { cmd: cmd.clone(), created_at, clients: clients.clone(), size: current_size.clone() },
+            SessionHandle { cmd: cmd.clone(), incarnation, created_at, clients: clients.clone(), size: current_size.clone() },
         );
-        let new = NewSession { name: name.to_string(), pty, size, cmds, clients, current_size };
+        let new = NewSession { name: name.to_string(), incarnation, pty, size, cmds, clients, current_size };
         if self.spawn_tx.send(new).is_err() {
-            self.sessions.borrow_mut().remove(name);
+            self.remove_session(name, incarnation);
             return Err(internal("节点正在关闭"));
         }
         Ok(cmd)
@@ -2957,6 +3002,8 @@ impl<T: Transport, S: System> Node<T, S> {
 
     /// 常驻程序启动时接管上一次运行留下的终端会话（M7.2）。
     async fn adopt_sessions(&self) {
+        // Re-discovered PTYs remain openable by name, but do not reuse a prior
+        // daemon's identity. Exact reconnect fails closed across daemon restart.
         for a in self.system.adopt_ptys().await {
             if self.sessions.borrow().contains_key(&a.name) || !valid_segment(&a.name) {
                 continue;
@@ -2967,7 +3014,7 @@ impl<T: Transport, S: System> Node<T, S> {
 
     /// 驱动一个会话：终端程序的输出交给状态机，状态机的动作发给客户端和终端。
     async fn run_session(&self, new: NewSession<S::Pty>) {
-        let NewSession { name, mut pty, size, mut cmds, clients, current_size } = new;
+        let NewSession { name, incarnation, mut pty, size, mut cmds, clients, current_size } = new;
         let mut live = LiveSession {
             term: TermSession::new(size, DEFAULT_WINDOW),
             clients: BTreeMap::new(),
@@ -2993,7 +3040,7 @@ impl<T: Transport, S: System> Node<T, S> {
             }
         }
         // 程序已经结束：不再接受新的客户端，等落后的客户端拿到最终屏幕和退出码。
-        self.sessions.borrow_mut().remove(&name);
+        self.remove_session(&name, incarnation);
         let linger = tokio::time::sleep(SESSION_LINGER);
         tokio::pin!(linger);
         while !live.clients.is_empty() {
@@ -4939,6 +4986,34 @@ mod tests {
         fn spawn_pty(&self, _: &str, _: Size, _: Timestamp) -> io::Result<TestPty> {
             unreachable!()
         }
+    }
+
+    // covers: R156
+    #[test]
+    fn exact_terminal_attach_never_selects_a_replacement_or_creates_a_missing_session() {
+        let node = Node::new(TestTransport::default(), TestSystem(Rc::default()), "home").unwrap();
+        let size = Size { cols: 80, rows: 24 };
+        let stamp = Timestamp(1);
+        node.start_session("main", TestPty, size, stamp).unwrap();
+        let old = node.sessions.borrow().get("main").unwrap().incarnation;
+        assert!(node.open_session("main", false, size, Some(old)).is_ok());
+        node.remove_session("main", old);
+        // The TestSystem panics on spawn_pty: an exact attach must never create,
+        // even if an erroneous caller also supplies create=true.
+        assert!(matches!(
+            node.open_session("main", true, size, Some(old)),
+            Err(WireError { code: ErrorCode::NotFound, .. })
+        ));
+        node.start_session("main", TestPty, size, stamp).unwrap();
+        let new = node.sessions.borrow().get("main").unwrap().incarnation;
+        assert_ne!(old, new, "wall-clock timestamps may be identical");
+        node.remove_session("main", old);
+        assert!(matches!(
+            node.open_session("main", false, size, Some(old)),
+            Err(WireError { code: ErrorCode::NotFound, .. })
+        ));
+        assert!(node.open_session("main", false, size, Some(new)).is_ok());
+        assert!(node.open_session("main", false, size, None).is_ok(), "legacy explicit attach still works");
     }
 
     // covers: R73
