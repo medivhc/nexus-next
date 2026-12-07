@@ -15,6 +15,7 @@ pub mod enrollment;
 pub mod launch;
 pub mod management;
 pub mod proxy_engine;
+pub mod share_guest;
 pub mod terminal_bridge;
 #[cfg(target_os = "linux")]
 mod linux_management;
@@ -288,12 +289,20 @@ pub enum Cmd {
     /// 例：nexus connect home/web --listen 127.0.0.1:8080
     ///
     /// 不需要任何密钥：目标设备按你的身份判定。
+    ///
+    /// 访客（不在网络里）用临时分享链接连原始 TCP 服务（R161）：
+    /// nexus connect --share '<分享链接>' --listen 127.0.0.1:2222
+    /// 链接只授权到那一个服务，有效期、次数、撤销由分享设备判定；不需要常驻程序。
     Connect {
         /// <设备>/<服务>
-        target: String,
+        #[arg(required_unless_present = "share", conflicts_with = "share")]
+        target: Option<String>,
         /// 在本机这个地址上监听，每个连接各自接到服务
         #[arg(long, value_name = "地址:端口")]
         listen: Option<String>,
+        /// 临时分享链接（https://…/#share=… 或 nexus://share#share=…）：以访客身份连到被分享的服务
+        #[arg(long, value_name = "分享链接")]
+        share: Option<String>,
     },
     /// 在本机浏览器里打开一个设备发布的网页服务，直到按 Ctrl-C
     ///
@@ -747,9 +756,13 @@ pub enum ShareCmd {
         /// 分享工作区里的文件或目录，格式 <工作区>:/<路径>
         #[arg(long, value_name = "工作区:/路径")]
         drive: Option<String>,
-        /// 分享本机已发布的网页服务（--proto http）
+        /// 分享本机已发布的服务：网页服务（--proto http）在访客页面里打开；其他 TCP 服务（vnc、ssh、rdp、tcp 等，R160、R161）
+        /// 访客在浏览器里看 VNC（默认只读观看），或用 nexus connect --share 在桌面上连接；UDP 服务暂不能分享
         #[arg(long, value_name = "服务名")]
         service: Option<String>,
+        /// 允许访客操作被分享的 VNC 远程桌面（键盘、鼠标、剪贴板）；不加时分享设备拦下这些输入，只能观看
+        #[arg(long, requires = "service")]
+        allow_input: bool,
         /// 分享本机正在运行的终端会话（访客只读观看）
         #[arg(long, value_name = "会话名")]
         terminal: Option<String>,
@@ -1805,7 +1818,9 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             (CtlRequest::Publish { name: name.clone(), addr, proto: proto.clone(), env: pairs }, *json)
         }
         Cmd::Unpublish { name, json } => (CtlRequest::Unpublish { name: name.clone() }, *json),
-        Cmd::Connect { target, listen } => {
+        Cmd::Connect { share: Some(link), listen, .. } => return share_guest::run(link, listen.as_deref(), sink).await,
+        Cmd::Connect { target, listen, .. } => {
+            let target = target.as_deref().unwrap_or_default();
             let Some((node, name)) = target.split_once('/').filter(|(n, s)| !n.is_empty() && !s.is_empty()) else {
                 return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &format!("服务的路径应为 <设备>/<服务>：{target}"));
             };
@@ -2169,7 +2184,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             };
             (CtlRequest::HardwareCapture { node_id: id, hint: hint.clone(), kind: k }, *json)
         }
-        Cmd::Share { cmd: ShareCmd::Create { drive, service, terminal, ttl, max_uses, page, json } } => {
+        Cmd::Share { cmd: ShareCmd::Create { drive, service, allow_input, terminal, ttl, max_uses, page, json } } => {
             let Some(ttl_ms) = parse_ttl(ttl) else {
                 return fail(sink, EXIT_USAGE, "usage", &format!("--ttl 的格式应为 数字加单位（s、m、h、d），例如 1h：{ttl}"));
             };
@@ -2179,6 +2194,9 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                         return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &format!("工作区路径应写成 <工作区>:/<路径>：{d}"));
                     };
                     nexus_wire::ShareTarget::Drive { ws: ws.to_string(), path: format!("/{p}") }
+                }
+                (None, Some(s), None) if *allow_input => {
+                    nexus_wire::ShareTarget::Tcp { name: s.clone(), proto: String::new(), view_only: false }
                 }
                 (None, Some(s), None) => nexus_wire::ShareTarget::Service { name: s.clone() },
                 (None, None, Some(t)) => nexus_wire::ShareTarget::Terminal { session: t.clone() },
@@ -2492,12 +2510,26 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                         "id": r.id,
                         "url": r.url,
                         "kind": r.target.kind_str(),
+                        "proto": share_proto(&r.target),
+                        "view_only": share_view_only(&r.target),
                         "expires_at_ms": r.expires_at.0,
                         "max_uses": r.max_uses,
                     })
                 )
             } else {
-                format!("分享已创建（编号 {}）：\n  {}\n", r.id, r.url)
+                let mut text = format!("分享已创建（编号 {}）：\n  {}\n", r.id, r.url);
+                if let nexus_wire::ShareTarget::Tcp { proto, view_only, .. } = &r.target {
+                    if proto == "vnc" {
+                        let mode = if *view_only { "只读观看（键盘、鼠标、剪贴板由本机拦下）" } else { "允许操作" };
+                        text.push_str(&format!("访客可以在浏览器里直接看远程桌面：{mode}。\n"));
+                    }
+                    text.push_str(&format!(
+                        "访客也可以在装了 Nexus 的电脑上运行：nexus connect --share '<上面的链接>' --listen 127.0.0.1:<端口>\n\
+                         链接就是只授权到这个服务的临时凭据，撤销：nexus share revoke {}\n",
+                        r.id
+                    ));
+                }
+                text
             }
         }
         CtlResponse::Shares(list) => {
@@ -3566,6 +3598,23 @@ fn share_status_label(status: ShareStatus) -> &'static str {
     }
 }
 
+/// 分享的服务协议（R160、R161）：网页服务是 http，原始 TCP 服务是创建时的协议，其他分享没有。
+fn share_proto(t: &nexus_wire::ShareTarget) -> Option<&str> {
+    match t {
+        nexus_wire::ShareTarget::Service { .. } => Some("http"),
+        nexus_wire::ShareTarget::Tcp { proto, .. } => Some(proto),
+        _ => None,
+    }
+}
+
+/// 访客是否只能观看：文件、网页服务、终端分享一直只读；原始 TCP 服务只有只读的 VNC 是。
+fn share_view_only(t: &nexus_wire::ShareTarget) -> bool {
+    match t {
+        nexus_wire::ShareTarget::Tcp { view_only, .. } => *view_only,
+        _ => true,
+    }
+}
+
 fn shares_json(list: &[ShareRecord], now: Timestamp) -> String {
     let items: Vec<Value> = list
         .iter()
@@ -3573,6 +3622,8 @@ fn shares_json(list: &[ShareRecord], now: Timestamp) -> String {
             json!({
                 "id": s.id,
                 "kind": s.target.kind_str(),
+                "proto": share_proto(&s.target),
+                "view_only": share_view_only(&s.target),
                 "created_at_ms": s.created_at.0,
                 "expires_at_ms": s.expires_at.0,
                 "max_uses": s.max_uses,
@@ -5718,6 +5769,8 @@ mod tests {
             json!({
                 "id": "s_active",
                 "kind": "service",
+                "proto": "http",
+                "view_only": true,
                 "created_at_ms": 1_000,
                 "expires_at_ms": 9_000,
                 "max_uses": null,

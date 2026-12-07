@@ -20,7 +20,7 @@ pub use service_health::{ServiceHealth, ServiceHealthCheck, ServiceHealthError, 
 /// 规则见 docs/protocol.md。
 pub const WIRE_VERSION: u16 = 19;
 /// 次版本：同一主版本内只增加请求、回应和错误码，已有的编码不变（M7.1）。
-pub const WIRE_MINOR: u16 = 15;
+pub const WIRE_MINOR: u16 = 18;
 /// 单帧上限。超过即视为协议错误。
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -146,7 +146,7 @@ pub enum Request {
     ShareDriveList { token: [u8; 16], path: String },
     /// 临时分享（M9.1）：访客读取被分享文件（或被分享目录下的相对子路径）最多 `max` 字节。
     ShareDriveRead { token: [u8; 16], path: String, max: u64 },
-    /// 临时分享（M9.1）：访客连接被分享的 HTTP 服务。
+    /// 临时分享（M9.1）：访客连接被分享的 HTTP 服务；19.18 起也连原始 TCP 服务（`ShareTarget::Tcp`，R160、R161）。
     ShareServiceConnect { token: [u8; 16] },
     /// 临时分享（M9.1）：访客只读观看被分享的终端会话。
     ShareSessionWatch { token: [u8; 16], size: Size },
@@ -277,12 +277,17 @@ pub struct ApprovalInfo {
     pub deadline: Timestamp,
 }
 
-/// 临时分享的目标（M9.1）：全部为只读访问。
+/// 临时分享的目标（M9.1）：文件、网页服务、终端都是只读访问。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ShareTarget {
     Drive { ws: String, path: String },
     Service { name: String },
     Terminal { session: String },
+    /// 19.18（R160、R161）：原始 TCP 服务（`vnc`、`ssh`、`rdp`、`tcp` 等，`--proto http` 仍是 `Service`）。
+    /// `proto` 是创建分享时服务说明里的协议，访客据此选择浏览器直连或桌面/手机引导；
+    /// `view_only` 只对 `vnc` 有意义：分享设备在转发时拦下键盘、鼠标和剪贴板消息（R160）。
+    /// 追加在末尾；19.17 及更早的设备解不了这个变体，访客会得到“请升级”的说明。
+    Tcp { name: String, proto: String, view_only: bool },
 }
 
 impl ShareTarget {
@@ -291,6 +296,7 @@ impl ShareTarget {
             ShareTarget::Drive { .. } => "drive",
             ShareTarget::Service { .. } => "service",
             ShareTarget::Terminal { .. } => "terminal",
+            ShareTarget::Tcp { .. } => "tcp",
         }
     }
 
@@ -299,6 +305,7 @@ impl ShareTarget {
             ShareTarget::Drive { ws, path } => format!("{device}/drive/{ws}:{path}"),
             ShareTarget::Service { name } => format!("{device}/svc/{name}"),
             ShareTarget::Terminal { session } => format!("{device}/session/{session}"),
+            ShareTarget::Tcp { name, .. } => format!("{device}/svc/{name}"),
         }
     }
 }

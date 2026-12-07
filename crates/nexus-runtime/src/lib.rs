@@ -115,6 +115,8 @@ enum Dispatch {
     DrivePush { ws: String, head: [u8; 32], count: u32 },
     WebEnroll { token: [u8; 16], credential: NewCredential },
     ShareSession { name: String, size: Size, token: [u8; 16], expires_at: Timestamp },
+    /// 访客经临时分享连原始 TCP 服务（R160、R161）：撤销或到期时断开，只读时过滤 VNC 输入。
+    SharePipe { addr: std::net::SocketAddr, name: String, token: [u8; 16], expires_at: Timestamp, view_only: bool },
     /// 命中 `ask` 授权（M12.1）：等本人裁决之后再继续处理这个请求。
     Ask { peer: NodeId, header: Box<RequestHeader>, body: Box<Request>, action: Action },
 }
@@ -1187,6 +1189,9 @@ impl<T: Transport, S: System> Node<T, S> {
                 return self.serve_share_session(stream, &name, size, token, expires_at).await
             }
             Dispatch::Pipe { addr, name } => return self.serve_pipe(stream, addr, &name).await,
+            Dispatch::SharePipe { addr, name, token, expires_at, view_only } => {
+                return self.serve_share_pipe(stream, addr, &name, token, expires_at, view_only).await
+            }
             Dispatch::Datagram { addr, name } => return self.serve_datagram(stream, addr, &name).await,
             Dispatch::ServiceHealth { peer, name } => return self.serve_health(stream, peer, &name).await,
             Dispatch::Managed { peer, request, minor } => self.handle_managed_request_from(peer, request, minor).await
@@ -3165,6 +3170,97 @@ impl<T: Transport, S: System> Node<T, S> {
             return;
         }
         let _ = tokio::io::copy_bidirectional(&mut stream, &mut local).await;
+    }
+
+    /// 访客经临时分享连原始 TCP 服务（R160、R161）。和 `serve_pipe` 一样双向转发，另外：
+    /// 分享被撤销（名册纪元变化后重新检查）或到期时立即断开；`view_only` 时访客发来的字节经
+    /// [`nexus_net_core::rfb::ViewOnlyFilter`]，键盘、鼠标、剪贴板到不了 VNC 服务端，解析不了就断开。
+    async fn serve_share_pipe<St: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        mut stream: St,
+        addr: std::net::SocketAddr,
+        name: &str,
+        token: [u8; 16],
+        expires_at: Timestamp,
+        view_only: bool,
+    ) {
+        let mut epoch = self.roster_epoch.subscribe();
+        let left = expires_at.0.saturating_sub(self.system.now().0);
+        let expires = tokio::time::Instant::now() + Duration::from_millis(left);
+        let local = match self.system.tcp_connect(addr).await {
+            Ok(c) => c,
+            Err(e) => {
+                let failure = err(ErrorCode::Unreachable, format!("服务 {name} 的本机程序没有在运行（{e}）"));
+                let _ = write_response(&mut stream, &Response::Error(failure)).await;
+                let _ = stream.shutdown().await;
+                drain(&mut stream).await;
+                return;
+            }
+        };
+        if write_response(&mut stream, &Response::Ok).await.is_err() {
+            return;
+        }
+        let mut filter = view_only.then(nexus_net_core::rfb::ViewOnlyFilter::new);
+        let (mut guest_rd, mut guest_wr) = tokio::io::split(stream);
+        let (mut svc_rd, mut svc_wr) = tokio::io::split(local);
+        let mut from_guest = vec![0u8; 64 * 1024];
+        let mut from_svc = vec![0u8; 64 * 1024];
+        let (mut guest_open, mut svc_open) = (true, true);
+        while guest_open || svc_open {
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(expires) => break,
+                Ok(()) = epoch.changed() => {
+                    if !self.share_is_active(&token) {
+                        break;
+                    }
+                }
+                n = guest_rd.read(&mut from_guest), if guest_open => match n {
+                    Ok(0) | Err(_) => {
+                        guest_open = false;
+                        let _ = svc_wr.shutdown().await;
+                    }
+                    Ok(n) => {
+                        let bytes = match filter.as_mut() {
+                            Some(f) => match f.client(&from_guest[..n]) {
+                                Ok(b) => b,
+                                Err(_) => break,
+                            },
+                            None => from_guest[..n].to_vec(),
+                        };
+                        if !bytes.is_empty() && svc_wr.write_all(&bytes).await.is_err() {
+                            break;
+                        }
+                    }
+                },
+                n = svc_rd.read(&mut from_svc), if svc_open => match n {
+                    Ok(0) | Err(_) => {
+                        svc_open = false;
+                        let _ = guest_wr.shutdown().await;
+                    }
+                    Ok(n) => {
+                        if let Some(f) = filter.as_mut() {
+                            f.server(&from_svc[..n]);
+                            // 3.3 的认证方式到了以后，之前暂存的访客字节可能可以放行了。
+                            match f.client(&[]) {
+                                Ok(b) if !b.is_empty() => {
+                                    if svc_wr.write_all(&b).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(_) => break,
+                            }
+                        }
+                        if guest_wr.write_all(&from_svc[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                },
+            }
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(1), guest_wr.shutdown()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(1), svc_wr.shutdown()).await;
     }
 
     /// 别的设备经完整节点发给本机 UDP 服务的数据报（M11.5）：流上的帧和本机的 UDP 套接字互相转发。

@@ -205,3 +205,10 @@
 | R154 | 常驻程序启动参数与待重启状态远程只读（协议 19.14） | 已实现 | 实测 A2 | 同上 | `PASS(sim)`、`PASS(real)`；真实 systemd 下替换二进制判定 `NOT_RUN`。[验收](feature-points/managed-node-enhancements.md) |
 | R155 | Android VPN DNS 解析探测（含私人 DNS 警告） | 已实现 | 实测 C6a | 同上 | 核心探测 `PASS(sim)`；Android 外壳 `NOT_RUN`，真机 `BLOCKED(real-device)`。[验收](feature-points/android-dns-terminal.md) |
 | R156 | 管理界面终端标签（Android 与桌面共用） | 已实现 | 实测 C7 | 同上 | 终端桥单测、管理页严格 CSP `PASS(chromium)`；Android 外壳 `NOT_RUN`，真机 `BLOCKED(real-device)`。[验收](feature-points/android-dns-terminal.md) |
+
+## 实测需求补齐（第三批 · C5，R160–R161）
+
+| R | 需求 | 状态 | 来源 | 分支 | 验收 |
+| --- | --- | --- | --- | --- | --- |
+| R160 | 临时分享原始 TCP 服务：浏览器直连 VNC（默认只读，分享设备拦输入；协议 19.18） | 已实现 | 实测 C5 | `b3-c5` | `PASS(sim)`、`PASS(real)`（`crates/nexus-cli/tests/share_tcp.rs`）；访客页 `PASS(chromium)`（tools/web-e2e）；网页 SSH 终端未做（后续需求）；真实 VNC 服务端经只读过滤 `NOT_RUN`。[验收](feature-points/share-tcp-services.md) |
+| R161 | 原始 TCP 服务分享的访客引导：`nexus connect --share`、三档落地页、管理界面新建服务分享 | 已实现 | 实测 C5 | `b3-c5` | 真实二进制访客 `PASS(real)`（`--local-only`）；落地页、管理界面 `PASS(chromium)`；公网锚点中继与 Windows/macOS `NOT_RUN`；手机 App 承接未做（后续需求）。[验收](feature-points/share-tcp-services.md) |

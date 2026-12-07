@@ -404,11 +404,19 @@ export interface ReachabilityView {
 
 export interface LocalShare {
   id: string;
-  kind: "drive" | "service" | "terminal";
+  kind: "drive" | "service" | "terminal" | "tcp";
   target: string;
+  /** R160、R161：服务分享的协议（网页服务是 http）；文件与终端分享没有。 */
+  proto?: string | null;
+  view_only?: boolean;
   state: "active" | "expired" | "exhausted" | "revoked";
   expires_at: number;
   remaining_uses: number | null;
+}
+
+export interface CreatedShare {
+  id: string; url: string; kind: "service" | "tcp"; target: string; proto: string; view_only: boolean;
+  expires_at: number; max_uses: number | null;
 }
 
 export interface LocalDnsAnswer {
@@ -449,6 +457,11 @@ type Commands = {
   local_service_publish: {
     args: { name: string; port: number; protocol: "http" | "tcp"; confirmed: true };
     result: { path: string };
+  };
+  local_share_services: { args: {}; result: { services: Service[] } };
+  local_share_create: {
+    args: { service: string; ttl_minutes: number; max_uses: number | null; allow_input: boolean; confirmed: true };
+    result: CreatedShare;
   };
   local_share_revoke: { args: { id: string; confirmed: boolean }; result: { id: string; revoked: true } };
   local_service_registrations: { args: {}; result: { services: { name: string; port: number; protocol: string; revision: string }[] } };
