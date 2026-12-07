@@ -38,11 +38,19 @@ public final class ManagementActivity extends Activity {
     private final ExecutorService terminalReader = new ThreadPoolExecutor(
         1, 1, 0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<Runnable>(4));
     private WebView view;
+    private String networkDataDir;
     private WebMessagePort bridge;
 
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        try {
+            networkDataDir = new NetworkProfiles(getFilesDir().toPath()).activeSelection().dataDir.toString();
+        } catch (java.io.IOException e) {
+            android.widget.Toast.makeText(this, "无法读取当前网络身份", android.widget.Toast.LENGTH_LONG).show();
+            finish();
+            return;
+        }
         String nativeLibDir = getApplicationInfo().nativeLibraryDir;
         if (nativeLibDir != null && !nativeLibDir.isEmpty()) {
             NexusCore.nativeSetNativeLibDir(nativeLibDir);
@@ -73,7 +81,8 @@ public final class ManagementActivity extends Activity {
 
     private static String pageFor(Intent intent) {
         return intent != null && "confirm".equals(intent.getStringExtra(EXTRA_SECTION))
-            ? PAGE + "#confirm" : PAGE + "#devices";
+            ? PAGE + "#confirm" : intent != null && "enrollment".equals(intent.getStringExtra(EXTRA_SECTION))
+                ? PAGE + "#enrollment" : PAGE + "#devices";
     }
 
     @Override
@@ -82,6 +91,8 @@ public final class ManagementActivity extends Activity {
         // 已打开时再点通知：页面已有桥，只换锚点让页面跳到确认区。
         if (view != null && "confirm".equals(intent.getStringExtra(EXTRA_SECTION))) {
             view.evaluateJavascript("location.hash = 'confirm'", null);
+        } else if (view != null && "enrollment".equals(intent.getStringExtra(EXTRA_SECTION))) {
+            view.evaluateJavascript("if (location.hash === '#enrollment') { location.reload(); } else { location.hash = 'enrollment'; }", null);
         }
     }
 
@@ -143,13 +154,35 @@ public final class ManagementActivity extends Activity {
         web.postWebMessage(new WebMessage("nexus-management-port", new WebMessagePort[] { ports[1] }), ORIGIN);
     }
 
+    private boolean stillOnSameNetwork() {
+        try {
+            return networkDataDir != null && networkDataDir.equals(
+                new NetworkProfiles(getFilesDir().toPath()).activeSelection().dataDir.toString());
+        } catch (java.io.IOException e) {
+            return false;
+        }
+    }
+
     private void runRequest(WebMessagePort port, int id, String kind, JSONObject request) {
         try {
-            String dataDir = getFilesDir().getAbsolutePath();
+            if (!stillOnSameNetwork()) {
+                replyError(port, id, "state_changed", "网络已切换，请重新打开设备与服务");
+                return;
+            }
+            String dataDir = networkDataDir;
             final String operation = request.optString("operation", "");
             String raw;
             if ("query".equals(kind)) {
-                raw = NexusCore.nativeManagement(dataDir, request.toString());
+                if ("android_enrollment_notice_enable".equals(operation)) {
+                    raw = EnrollmentNotice.enable(this, dataDir, request.optString("signer", "")).toString();
+                } else if ("android_enrollment_notice_disable".equals(operation)) {
+                    EnrollmentNotice.stop();
+                    raw = EnrollmentNotice.status().toString();
+                } else if ("android_enrollment_notice_status".equals(operation)) {
+                    raw = EnrollmentNotice.status().toString();
+                } else {
+                    raw = NexusCore.nativeManagement(dataDir, request.toString());
+                }
             } else if ("open".equals(kind)) {
                 raw = NexusCore.nativeManagementService(dataDir, request.getString("device"), request.getString("service"));
             } else {
@@ -161,6 +194,10 @@ public final class ManagementActivity extends Activity {
                 @Override
                 public void run() {
                     if (bridge != port) return;
+                    if (!stillOnSameNetwork()) {
+                        finish();
+                        return;
+                    }
                     if ("open".equals(kind) && reply.optBoolean("ok")) launchService(reply.optJSONObject("data"));
                     if ("query".equals(kind) && "proxy_engine_toggle".equals(operation) && reply.optBoolean("ok")
                             && NexusVpnService.isVpnRunning()) {

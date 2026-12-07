@@ -34,16 +34,48 @@ pub fn default_data_dir() -> PathBuf {
     home.join(".local/share/nexus")
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DnsEdit {
+    Add { id: String, domain: String, action: String, address: Option<String>, ttl: Option<u32> },
+    Remove { id: String },
+}
+
 /// UI code can send these requests, never an arbitrary control protocol message.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum HttpFaultEdit {
+    Add { id: String, host: String, path: String, status: u16 },
+    Remove { id: String },
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     Devices {},
+    LocalRecoveryReadiness {},
     Paths { device: String },
     Services { device: String },
+    LocalShares {},
+    LocalServicePublish { name: String, port: u16, protocol: String, confirmed: bool },
+    LocalShareRevoke { id: String, confirmed: bool },
+    LocalServiceRegistrations {},
+    LocalServiceRemove { name: String, revision: String, confirmed: bool },
     ServiceHealth { device: String, service: String, probe: bool },
     Flows {},
     RoutePreview { target: String },
+    UnifiedRouteStatus {},
+    UnifiedRoutePreview { plan: String },
+    UnifiedRouteApply { plan: String, preview: String, confirmed: bool },
+    DnsRules {},
+    HttpDebugRules {},
+    HttpFaultPreview { draft: HttpFaultEdit },
+    HttpFaultApply { draft: HttpFaultEdit, preview: String },
+    HttpDebugPreview { host: String, path: String },
+    LocalDnsProbe { domain: String },
+    DnsChangePreview { change: DnsEdit },
+    DnsChangeApply { change: DnsEdit, preview: String },
+    DnsExplain { domain: String },
     RouteAudit {},
     Routes {},
     RulePreview { rule: RuleDraft },
@@ -66,6 +98,15 @@ pub enum Request {
     },
     EnrollmentStatus { request_id: Option<String> },
     EnrollmentList {},
+    EnrollmentGrants {},
+    EnrollmentGrantSet { device_id: String, days: Option<u32>, confirmed: bool },
+    EnrollmentApproverInbox { signer: String },
+    EnrollmentApproverSubmit {
+        signer: String,
+        request_id: String,
+        approve: bool,
+        sas: Option<nexus_wire::EnrollmentSas>,
+    },
     EnrollmentApprove { request_id: String, name: Option<String> },
     EnrollmentReject { request_id: String, reason: Option<String> },
     EnrollmentRevoke { device: String, reason: Option<String> },
@@ -291,6 +332,49 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
     }
     let request = match request {
         Request::Devices {} => CtlRequest::List,
+        Request::LocalRecoveryReadiness {} => CtlRequest::RecoveryStatus,
+        Request::LocalShares {} => return read_local_shares(ctl).await,
+        Request::LocalServicePublish { name, port, protocol, confirmed } => {
+            let valid_name = name.len() <= 63
+                && name.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+                && name.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric)
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+            if !confirmed || !valid_name || port == 0 || !matches!(protocol.as_str(), "http" | "tcp") {
+                return Err(Error::new("invalid_input", "请确认服务名、TCP/HTTP 及 1–65535 的本机端口"));
+            }
+            return match call_local(ctl, CtlRequest::Publish {
+                name: name.clone(),
+                addr: std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                proto: protocol,
+                env: Vec::new(),
+            }).await? {
+                CtlResponse::Published { path } if path.rsplit_once('/').is_some_and(|(_, service)| service == name.as_str()) =>
+                    Ok(json!({"path": path})),
+                _ => Err(Error::new("invalid_state", "未能确认登记结果，请刷新本机服务列表")),
+            };
+        }
+        Request::LocalServiceRegistrations {} => CtlRequest::LocalServiceRegistrations,
+        Request::LocalServiceRemove { name, revision, confirmed } => {
+            if !confirmed {
+                return Err(Error::new("invalid_input", "请确认取消发布"));
+            }
+            let name = identifier(name)?;
+            let revision = revision.parse().map_err(|_| Error::new("invalid_input", "服务状态标识无效，请刷新"))?;
+            return match call_local(ctl, CtlRequest::LocalServiceRemove { name: name.clone(), revision }).await? {
+                CtlResponse::Ok => Ok(json!({"name": name, "removed": true})),
+                _ => Err(Error::new("invalid_state", "无法确认取消发布，请刷新本机服务")),
+            };
+        }
+        Request::LocalShareRevoke { id, confirmed } => {
+            if !confirmed || id.len() != 8 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(Error::new("invalid_input", "须确认撤销，且只接受本机分享编号，不接受分享链接"));
+            }
+            let id = id.to_ascii_lowercase();
+            return match call_local(ctl, CtlRequest::ShareRevoke { id: id.clone() }).await? {
+                CtlResponse::ShareRevoked(record) if record.id == id && record.revoked => Ok(json!({"id": id, "revoked": true})),
+                _ => Err(Error::new("invalid_state", "无法确认撤销结果，请刷新本机分享")),
+            };
+        }
         Request::Paths { device } => CtlRequest::Paths { device: Some(identifier(device)?) },
         Request::Services { device } => CtlRequest::Services { node: identifier(device)? },
         Request::ServiceHealth { device, service, probe } => CtlRequest::ServiceHealth {
@@ -305,6 +389,62 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
             }
             CtlRequest::RouteExplain { target }
         }
+        Request::UnifiedRouteStatus {} => CtlRequest::UnifiedRoutesStatus,
+        Request::UnifiedRoutePreview { plan } =>
+            return unified_route_preview(ctl, &plan).await.map(|(_, _, _, value)| value),
+        Request::UnifiedRouteApply { plan, preview, confirmed } => {
+            if !confirmed {
+                return Err(Error::new("invalid_input", "请确认计划会改变流量走向且可能中断受影响连接"));
+            }
+            let (input, epoch, revision, seen) = unified_route_preview(ctl, &plan).await?;
+            if seen["preview"] != preview {
+                return Err(Error::new("preview_stale", "计划或本机策略发生变化，请重新预检"));
+            }
+            CtlRequest::UnifiedRoutesSetIfCurrent { epoch, revision, input }
+        }
+        Request::DnsRules {} => CtlRequest::DnsRuleList,
+        Request::HttpDebugRules {} => CtlRequest::HttpRuleList,
+        Request::HttpFaultPreview { draft } => return http_fault_preview(ctl, draft).await.map(|(_, _, value)| value),
+        Request::HttpFaultApply { draft, preview } => {
+            let (expected, change, current) = http_fault_preview(ctl, draft).await?;
+            if current["preview"] != preview {
+                return Err(Error::new("preview_stale", "HTTP 规则已改变，请重新预览"));
+            }
+            return match call_local(ctl, CtlRequest::HttpFaultRulesChangeIfUnchanged { expected, change }).await? {
+                CtlResponse::Ok => Ok(json!({"applied": true})),
+                _ => Err(Error::new("invalid_state", "未能确认 HTTP 调试规则保存，请刷新")),
+            };
+        }
+        Request::HttpDebugPreview { host, path } => {
+            let host = dns_domain(&host)?.to_ascii_lowercase();
+            if path.len() > 1024 || !path.starts_with('/') || path.starts_with("//")
+                || !path.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b'?' | b'#' | b'\\')) {
+                return Err(Error::new("invalid_input", "请输入以 / 开头的路径，不带查询、片段、反斜线或空格"));
+            }
+            let CtlResponse::HttpRules(rules) = call_local(ctl, CtlRequest::HttpRuleList).await? else {
+                return Err(Error::new("invalid_state", "无法读取本机 HTTP 调试规则"));
+            };
+            let target = nexus_net_core::Target { host: nexus_net_core::Host::Name(host), port: 80 };
+            let predicted = nexus_net_core::http_rewrite::matching_http_rule(&target, &path, &rules).map(http_debug_rule);
+            return Ok(json!({ "source": "predicted", "match": predicted }));
+        }
+        Request::DnsChangePreview { change } => return dns_change_preview(ctl, change).await.map(|(_, _, preview)| preview),
+        Request::DnsChangeApply { change, preview } => {
+            let (expected, change, current) = dns_change_preview(ctl, change).await?;
+            if current["preview"] != preview {
+                return Err(Error::new("preview_stale", "DNS 规则已改变，请重新预览"));
+            }
+            return match call_local(ctl, CtlRequest::DnsRulesChangeIfUnchanged { expected, change }).await? {
+                CtlResponse::Ok => Ok(json!({"applied": true})),
+                _ => Err(Error::new("invalid_state", "未能确认 DNS 规则保存，请刷新")),
+            };
+        }
+        Request::LocalDnsProbe { domain } => {
+            let name = dns_domain(&domain)?;
+            // Desktop probe: do not assume the Android full-capture policy.
+            CtlRequest::DnsProbe { name, full_capture: false }
+        }
+        Request::DnsExplain { domain } => CtlRequest::DnsExplain { domain: dns_domain(&domain)? },
         Request::RouteAudit {} => CtlRequest::RouteAudit,
         Request::Routes {} => return list_routes_with_hits(ctl).await,
         Request::RouteDefault {} => CtlRequest::RouteDefaultShow,
@@ -343,6 +483,39 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
                 return Err(Error::new("preview_stale", "应用规则已变化，请刷新后再删除"));
             }
             CtlRequest::RouteAppRm { index }
+        }
+        Request::EnrollmentGrants {} => CtlRequest::EnrollmentApproverManage(nexus_wire::EnrollmentApproverCommand::List),
+        Request::EnrollmentGrantSet { device_id, days, confirmed } => {
+            use nexus_wire::EnrollmentApproverCommand as Command;
+            if !confirmed {
+                return Err(Error::new("invalid_input", "请确认入网审批授权或撤销"));
+            }
+            let id = device_id.parse::<nexus_core_proto::NodeId>()
+                .map_err(|_| Error::new("invalid_input", "设备公钥标识不合法"))?;
+            let device = format!("node:{id}");
+            let command = match days {
+                Some(days @ 1..=30) => Command::Grant { device, ttl_secs: u64::from(days) * 86_400 },
+                Some(_) => return Err(Error::new("invalid_input", "入网审批授权期限须在 1 到 30 天之间")),
+                None => Command::Revoke { device },
+            };
+            CtlRequest::EnrollmentApproverManage(command)
+        }
+        Request::EnrollmentApproverInbox { signer } => {
+            CtlRequest::EnrollmentApproverReadInbox { signer: approver_signer(signer)? }
+        }
+        Request::EnrollmentApproverSubmit { signer, request_id, approve, sas } => {
+            let signer = approver_signer(signer)?;
+            if request_id.len() != 32 || !request_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(Error::new("invalid_input", "入网请求编号不合法"));
+            }
+            use nexus_wire::EnrollmentApproverInput as Input;
+            let decision = match (approve, sas) {
+                (true, Some(code)) if valid_enrollment_confirmation(code.0.trim()) =>
+                    Input::Approve(nexus_wire::EnrollmentSas(code.0.trim().to_owned())),
+                (false, None) => Input::Reject,
+                _ => return Err(Error::new("invalid_input", "批准需要申请设备上完整的 XXXX-XXXX 校验串")),
+            };
+            CtlRequest::EnrollmentApproverSubmit { signer, request_id, decision }
         }
         Request::EnrollmentInvite { ttl_secs, discovery_url } => {
             let discovery_url = match discovery_url {
@@ -984,6 +1157,35 @@ async fn app_rule_preview<C: Ctl>(ctl: &C, app: &str, draft: RuleDraft) -> Resul
     Ok((rule, value))
 }
 
+// R73 / R93: only the existing owner endpoint; no target node and no bearer URL.
+async fn read_local_shares<C: Ctl>(ctl: &C) -> Result<Value, Error> {
+    let CtlResponse::Shares(records) = call_local(ctl, CtlRequest::ShareList).await? else {
+        return Err(Error::new("invalid_state", "本机没有返回分享列表"));
+    };
+    let now = if records.is_empty() {
+        nexus_core_proto::Timestamp(0)
+    } else {
+        match call_local(ctl, CtlRequest::Status).await? {
+            CtlResponse::Status(status) => status.info
+                .ok_or_else(|| Error::new("invalid_state", "无法取得本机时间，不能判定分享状态"))?.now,
+            _ => return Err(Error::new("invalid_state", "无法取得本机时间，不能判定分享状态")),
+        }
+    };
+    let shares: Vec<_> = records.into_iter().map(|record| json!({
+        "id": record.id,
+        "kind": record.target.kind_str(),
+        "target": match &record.target {
+            nexus_wire::ShareTarget::Drive { ws, path } => format!("{ws}:{path}"),
+            nexus_wire::ShareTarget::Service { name } => name.clone(),
+            nexus_wire::ShareTarget::Terminal { session } => session.clone(),
+        },
+        "state": record.status_at(now).as_str(),
+        "expires_at": record.expires_at.0,
+        "remaining_uses": record.max_uses.map(|limit| limit.saturating_sub(record.uses)),
+    })).collect();
+    Ok(json!({"shares": shares}))
+}
+
 async fn read<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<Value, Error> {
     let response = call_local(ctl, request).await?;
     let read_at = SystemTime::now()
@@ -991,6 +1193,13 @@ async fn read<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<Value, Error> {
         .ok()
         .and_then(|duration| u64::try_from(duration.as_millis()).ok());
     match response {
+        CtlResponse::RecoveryReadiness(status) => Ok(json!({
+            "readiness": status.map(|row| json!({
+                "state": row.state.as_str(),
+                "generated_at": row.generated_at.map(|at| at.0),
+                "checked_at": row.checked_at.map(|at| at.0),
+            })),
+        })),
         CtlResponse::List(entries) => {
             // R148：信任角色与运行时能力标签分开；同机提示按节点自述的同机归属。
             let devices: Vec<_> = entries.iter().map(|entry| {
@@ -1043,6 +1252,12 @@ async fn read<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<Value, Error> {
             }).collect();
             Ok(json!({ "paths": paths, "readAt": read_at }))
         }
+        CtlResponse::LocalServiceRegistrations(rows) => Ok(json!({
+            "services": rows.into_iter().map(|row| json!({
+                "name": row.name, "port": row.port, "protocol": row.protocol,
+                "revision": row.revision.to_string(),
+            })).collect::<Vec<_>>(),
+        })),
         CtlResponse::Services { node, services } => {
             let services: Vec<_> = services
                 .into_iter()
@@ -1073,6 +1288,14 @@ async fn read<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<Value, Error> {
         }
         CtlResponse::FlowDecisions(flows) => Ok(json!({ "source": "observed", "flows": flows })),
         CtlResponse::Explained(explanation) => Ok(json!({ "source": "predicted", "explanation": explanation })),
+        CtlResponse::UnifiedRoutes { active, rules } => Ok(json!({ "active": active, "rule_count": rules })),
+        CtlResponse::DnsProbed(report) => Ok(json!({ "probe": report })),
+        CtlResponse::DnsRules(rules) => Ok(json!({ "rules": rules.into_iter().map(|rule| {
+            json!({ "id": rule.id, "matcher": rule.matcher.to_string(), "action": rule.action })
+        }).collect::<Vec<_>>() })),
+        CtlResponse::HttpRules(rules) =>
+            Ok(json!({ "rules": rules.iter().map(http_debug_rule).collect::<Vec<_>>() })),
+        CtlResponse::DnsExplained(result) => Ok(json!({ "source": "predicted", "result": result })),
         CtlResponse::RouteAudit(audit) => Ok(json!({ "source": "predicted", "audit": audit })),
         CtlResponse::Routes(rules) => {
             let rules: Vec<_> = rules.iter().enumerate()
@@ -1093,6 +1316,23 @@ async fn read<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<Value, Error> {
             Ok(json!({ "rules": rules }))
         }
         CtlResponse::RouteAppAdded { index, warnings } => Ok(json!({ "index": index, "warnings": warnings })),
+        CtlResponse::EnrollmentApprovers(grants) => {
+            let grants: Vec<_> = grants.into_iter().map(|row| json!({
+                "device_id": row.device_id.to_string(), "device": row.device, "expires_at": row.expires_at.0,
+            })).collect();
+            Ok(json!({"grants": grants}))
+        }
+        CtlResponse::EnrollmentApproverInbox(inbox) => {
+            let pending: Vec<_> = inbox.pending.into_iter().map(|item| json!({
+                "request_id": item.request_id.to_hex(), "device": item.device,
+                "platform": item.platform, "fingerprint": item.fingerprint, "expires_at": item.expires_at.0,
+            })).collect();
+            Ok(json!({ "pending": pending, "grant_expires_at": inbox.grant_expires_at.0 }))
+        }
+        CtlResponse::EnrollmentApproverDecision(result) => Ok(json!({
+            "request_id": result.request_id.to_hex(), "approved": result.roster_version.is_some(),
+            "delivered": result.delivered,
+        })),
         CtlResponse::EnrollmentInvite(rep) => Ok(json!({
             "invite": rep.invite,
             "network_id": rep.network_id,
@@ -1195,6 +1435,158 @@ fn optional_text(value: Option<String>, max_len: usize, msg: &'static str) -> Re
     }
 }
 
+async fn unified_route_preview<C: Ctl>(ctl: &C, plan: &str)
+    -> Result<(nexus_net_core::import::UnifiedClashInput, [u8; 16], u64, Value), Error>
+{
+    use sha2::{Digest, Sha256};
+    if plan.is_empty() || plan.len() > 128 * 1024 {
+        return Err(Error::new("invalid_input", "统一分流计划须在 128 KiB 以内"));
+    }
+    let input: nexus_net_core::import::UnifiedClashInput = serde_json::from_str(plan)
+        .map_err(|_| Error::new("invalid_input", "需要 Nexus 统一分流 JSON；不要粘贴原始订阅或凭据"))?;
+    let compiled = input.compile().map_err(|error| {
+        Error::new("invalid_input", error.rule.map_or_else(|| error.reason.to_string(),
+            |index| format!("第 {index} 条规则：{}", error.reason)))
+    })?;
+    let CtlResponse::UnifiedRouteRevision { epoch, revision } = call_local(ctl, CtlRequest::UnifiedRouteRevision).await? else {
+        return Err(Error::new("invalid_state", "无法确认运行中的策略版本，请更新本机核心"));
+    };
+    let mut digest = Sha256::new();
+    digest.update(b"nexus-unified-route-confirmation-v1");
+    digest.update(epoch);
+    digest.update(revision.to_be_bytes());
+    digest.update(plan.as_bytes());
+    let value = json!({ "dry_run": true, "rule_count": compiled.rules.len(),
+        "outlet_count": input.fixed_socks5.len(), "preview": format!("{:x}", digest.finalize()) });
+    Ok((input, epoch, revision, value))
+}
+
+async fn dns_change_preview<C: Ctl>(
+    ctl: &C, edit: DnsEdit,
+) -> Result<(Vec<nexus_net_core::dns_policy::DnsRule>, nexus_wire::DnsRuleChange, Value), Error> {
+    use nexus_net_core::dns_policy::{DnsAction, DnsRule};
+    use nexus_wire::DnsRuleChange;
+    let CtlResponse::DnsRules(expected) = call_local(ctl, CtlRequest::DnsRuleList).await? else {
+        return Err(Error::new("invalid_state", "无法读取当前 DNS 规则"));
+    };
+    let (id, change) = match edit {
+        DnsEdit::Add { id, domain, action, address, ttl } => {
+            let id = identifier(id)?;
+            if id.len() > 64 || expected.iter().any(|rule| rule.id == id) {
+                return Err(Error::new("invalid_input", "DNS 规则编号无效或已存在，不会覆盖"));
+            }
+            let domain = dns_domain(&domain)?.to_ascii_lowercase();
+            if domain == "internal" || domain.ends_with(".internal") {
+                return Err(Error::new("invalid_input", ".internal 由 Nexus 保留，不能用自定义 DNS 规则改写"));
+            }
+            let matcher = Matcher::parse_domain_exact(&domain)
+                .map_err(|message| Error::new("invalid_input", message))?;
+            let action = match (action.as_str(), address, ttl) {
+                ("allow", None, None) => DnsAction::Allow,
+                ("nxdomain", None, None) => DnsAction::BlockNxdomain,
+                ("nodata", None, None) => DnsAction::BlockNodata,
+                ("override", Some(address), Some(ttl @ 1..=86_400)) => {
+                    let ip: std::net::IpAddr = address.trim().parse()
+                        .map_err(|_| Error::new("invalid_input", "改写地址须为 IPv4 或 IPv6，不带端口"))?;
+                    if ip.is_unspecified() || ip.is_multicast() || ip == std::net::Ipv4Addr::BROADCAST {
+                        return Err(Error::new("invalid_input", "不能改写到未指定、组播或广播地址"));
+                    }
+                    DnsAction::Override { ips: vec![ip], ttl }
+                }
+                _ => return Err(Error::new("invalid_input", "改写须给出一个 IP 和 1 至 86400 秒 TTL；其他动作不接受地址")),
+            };
+            (id.clone(), DnsRuleChange::Add(DnsRule { id, matcher, action }))
+        }
+        DnsEdit::Remove { id } => {
+            // Older CLI rules were not confined to identifier(). Permit removing
+            // existing values without treating them as shell or path input.
+            if id.is_empty() || id.len() > 128 || id.chars().any(char::is_control) {
+                return Err(Error::new("invalid_input", "DNS 规则编号无效"));
+            }
+            (id.clone(), DnsRuleChange::Remove { id })
+        }
+    };
+    let row = match &change {
+        DnsRuleChange::Add(rule) => rule,
+        DnsRuleChange::Remove { .. } => expected.iter().find(|rule| rule.id == id)
+            .ok_or_else(|| Error::new("preview_stale", "DNS 规则已不存在，请刷新"))?,
+    };
+    let mut hasher = DefaultHasher::new();
+    serde_json::to_vec(&(&expected, &change))
+        .map_err(|_| Error::new("internal", "无法生成 DNS 规则预览"))?
+        .hash(&mut hasher);
+    let preview = json!({
+        "preview": format!("{:016x}", hasher.finish()),
+        "id": row.id, "matcher": row.matcher.to_string(), "action": row.action,
+    });
+    Ok((expected, change, preview))
+}
+
+async fn http_fault_preview<C: Ctl>(
+    ctl: &C, draft: HttpFaultEdit,
+) -> Result<(Vec<nexus_net_core::http_rewrite::HttpRule>, nexus_wire::HttpFaultRuleChange, Value), Error> {
+    use nexus_net_core::http_rewrite::{HttpAction, HttpRule};
+    use nexus_wire::HttpFaultRuleChange;
+    let CtlResponse::HttpRules(expected) = call_local(ctl, CtlRequest::HttpRuleList).await? else {
+        return Err(Error::new("invalid_state", "无法读取本机 HTTP 调试规则"));
+    };
+    let (change, row) = match draft {
+        HttpFaultEdit::Add { id, host, path, status } => {
+            let id = identifier(id)?;
+            let host = dns_domain(&host)?.to_ascii_lowercase();
+            if !host.ends_with(".test") || !(400..=599).contains(&status)
+                || path.len() > 1024 || !path.starts_with('/') || path.starts_with("//")
+                || !path.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b'?' | b'#' | b'\\'))
+                || expected.iter().any(|old| old.id == id)
+            {
+                return Err(Error::new("invalid_input", "请用精确 .test 域名、普通路径、新编号和 400–599 状态码"));
+            }
+            let matcher = Matcher::parse_domain_exact(&host).map_err(|msg| Error::new("invalid_input", msg))?;
+            let row = HttpRule { id, host: matcher, path_prefix: path, enabled: true,
+                action: HttpAction::FaultInject { status, reason: String::new(), body: format!("injected fault {status}") } };
+            (HttpFaultRuleChange::Add(row.clone()), row)
+        }
+        HttpFaultEdit::Remove { id } => {
+            let row = expected.iter().find(|row| row.id == id && http_debug_rule(row)["editable"] == true)
+                .ok_or_else(|| Error::new("invalid_input", "只能删除 .test 精确域名故障规则"))?.clone();
+            (HttpFaultRuleChange::Remove { id }, row)
+        }
+    };
+    let mut hasher = DefaultHasher::new();
+    serde_json::to_vec(&(&expected, &change))
+        .map_err(|_| Error::new("internal", "无法生成 HTTP 调试预览"))?
+        .hash(&mut hasher);
+    let summary = json!({ "preview": format!("{:016x}", hasher.finish()), "rule": http_debug_rule(&row),
+        "path": row.path_prefix.split(['?', '#']).next().unwrap_or("/") });
+    Ok((expected, change, summary))
+}
+
+fn http_debug_rule(rule: &nexus_net_core::http_rewrite::HttpRule) -> Value {
+    use nexus_net_core::http_rewrite::HttpAction;
+    let (kind, status) = match &rule.action {
+        HttpAction::MapLocal { status, .. } => ("map_local", Some(*status)),
+        HttpAction::FaultInject { status, .. } => ("fault", Some(*status)),
+        HttpAction::RedirectTarget { .. } => ("redirect", None),
+        HttpAction::ModifyRequestHeaders { .. } => ("headers", None),
+    };
+    let host = rule.host.to_string();
+    let editable = host.starts_with("exact:") && host.ends_with(".test") && kind == "fault"
+        && status.is_some_and(|value| (400..=599).contains(&value));
+    json!({ "id": rule.id, "host": host, "enabled": rule.enabled, "kind": kind, "status": status, "editable": editable })
+}
+
+fn dns_domain(domain: &str) -> Result<String, Error> {
+    let trimmed = domain.trim();
+    let plain = trimmed.strip_suffix('.').unwrap_or(trimmed);
+    if plain.len() > 253 || !plain.split('.').all(|label| {
+        !label.is_empty() && label.len() <= 63 && !label.starts_with('-') && !label.ends_with('-')
+            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    }) {
+        return Err(Error::new("invalid_input", "请输入纯域名，不带协议、端口或路径（国际域名请使用 Punycode）"));
+    }
+    Ok(plain.to_owned())
+}
+
 pub fn identifier(value: String) -> Result<String, Error> {
     if value.is_empty() || value.len() > 128 || !value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
         return Err(Error::new("invalid_input", "设备或服务标识不合法"));
@@ -1274,6 +1666,19 @@ pub async fn open_desktop_service(
         ).await;
     });
     Ok(OpenedService { address, launched, note })
+}
+
+fn approver_signer(signer: String) -> Result<String, Error> {
+    let signer = signer.trim();
+    if signer.is_empty() || signer.len() > 128 || signer.chars().any(char::is_control) {
+        return Err(Error::new("invalid_input", "请输入本网络的签发设备名"));
+    }
+    Ok(signer.to_owned())
+}
+
+fn valid_enrollment_confirmation(value: &str) -> bool {
+    value.len() == 9 && value.as_bytes()[4] == b'-' &&
+        value.bytes().enumerate().all(|(idx, byte)| idx == 4 || byte.is_ascii_alphanumeric())
 }
 
 #[cfg(test)]

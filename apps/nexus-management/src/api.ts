@@ -64,6 +64,11 @@ export interface ServiceHealth {
   source?: string | null;
 }
 
+export type DnsAction = "Allow" | "BlockNxdomain" | "BlockNodata" | { Override: { ips: string[]; ttl: number } };
+export type DnsDecision = "PrivateInternal" | "Default" | { Allowed: { rule_id: string } }
+  | { BlockedNxdomain: { rule_id: string } } | { BlockedNodata: { rule_id: string } }
+  | { Overridden: { rule_id: string; ips: string[]; ttl: number } };
+
 export interface Flow {
   flow_id: number | string;
   observed_at: number | null;
@@ -397,8 +402,57 @@ export interface ReachabilityView {
   expires_at: number;
 }
 
+export interface LocalShare {
+  id: string;
+  kind: "drive" | "service" | "terminal";
+  target: string;
+  state: "active" | "expired" | "exhausted" | "revoked";
+  expires_at: number;
+  remaining_uses: number | null;
+}
+
+export interface LocalDnsAnswer {
+  rcode: "ok" | "nxdomain" | "servfail" | "timeout" | "other";
+  addrs: string[];
+  fake_ip: boolean;
+}
+
+export type DnsEdit =
+  | { kind: "add"; id: string; domain: string; action: "allow" | "nxdomain" | "nodata" }
+  | { kind: "add"; id: string; domain: string; action: "override"; address: string; ttl: number }
+  | { kind: "remove"; id: string };
+
+export interface DnsEditPreview {
+  preview: string; id: string; matcher: string; action: DnsAction;
+}
+
+export type HttpDebugRule = { id: string; host: string; enabled: boolean;
+  kind: "map_local" | "fault" | "redirect" | "headers"; status: number | null; editable?: boolean };
+
+export type HttpFaultEdit = { kind: "add"; id: string; host: string; path: string; status: number } | { kind: "remove"; id: string };
+
 type Commands = {
+  unified_route_status: { args: {}; result: { active: boolean; rule_count: number } };
+  unified_route_preview: { args: { plan: string }; result: { dry_run: true; rule_count: number; outlet_count: number; preview?: string } };
+  unified_route_apply: { args: { plan: string; preview: string; confirmed: true }; result: { active: boolean; rule_count: number } };
+  local_recovery_readiness: { args: {}; result: { readiness: {
+    state: "unknown" | "unconfirmed" | "skipped" | "confirmed";
+    generated_at: number | null;
+    checked_at: number | null;
+  } | null } };
+  http_debug_rules: { args: {}; result: { rules: HttpDebugRule[] } };
+  http_fault_preview: { args: { draft: HttpFaultEdit }; result: { preview: string; rule: HttpDebugRule; path: string } };
+  http_fault_apply: { args: { draft: HttpFaultEdit; preview: string }; result: { applied: true } };
+  http_debug_preview: { args: { host: string; path: string }; result: { source: "predicted"; match: HttpDebugRule | null } };
   devices: { args: {}; result: { devices: Device[]; readAt: number | null } };
+  local_shares: { args: {}; result: { shares: LocalShare[] } };
+  local_service_publish: {
+    args: { name: string; port: number; protocol: "http" | "tcp"; confirmed: true };
+    result: { path: string };
+  };
+  local_share_revoke: { args: { id: string; confirmed: boolean }; result: { id: string; revoked: true } };
+  local_service_registrations: { args: {}; result: { services: { name: string; port: number; protocol: string; revision: string }[] } };
+  local_service_remove: { args: { name: string; revision: string; confirmed: true }; result: { name: string; removed: true } };
   paths: { args: { device: string }; result: { paths: Path[]; readAt: number | null } };
   services: { args: { device: string }; result: { services: Service[]; readAt: number | null } };
   service_health: {
@@ -406,6 +460,14 @@ type Commands = {
     result: { health: ServiceHealth };
   };
   flows: { args: {}; result: { source: "observed"; flows: Flow[] } };
+  dns_change_preview: { args: { change: DnsEdit }; result: DnsEditPreview };
+  dns_change_apply: { args: { change: DnsEdit; preview: string }; result: { applied: true } };
+  local_dns_probe: {
+    args: { domain: string };
+    result: { probe: { name: string; tun_enabled: boolean; dns_rule: string; route: string; a: LocalDnsAnswer; aaaa: LocalDnsAnswer } };
+  };
+  dns_rules: { args: {}; result: { rules: { id: string; matcher: string; action: DnsAction }[] } };
+  dns_explain: { args: { domain: string }; result: { source: "predicted"; result: DnsDecision } };
   route_preview: { args: { target: string }; result: { source: "predicted"; explanation: unknown } };
   route_audit: { args: {}; result: { source: "predicted"; audit: { issues: RuleIssue[] } } };
   routes: { args: {}; result: { rules: RouteRule[] } };
@@ -453,6 +515,25 @@ type Commands = {
     result: EnrollmentRequestResult;
   };
   enrollment_status: { args: { request_id?: string | null }; result: EnrollmentRequestResult };
+  enrollment_grants: {
+    args: {};
+    result: { grants: { device_id: string; device: string; expires_at: number }[] };
+  };
+  enrollment_grant_set: {
+    args: { device_id: string; days: number | null; confirmed: boolean };
+    result: { grants: { device_id: string; device: string; expires_at: number }[] };
+  };
+  android_enrollment_notice_enable: { args: { signer: string }; result: { enabled: boolean } };
+  android_enrollment_notice_disable: { args: {}; result: { enabled: boolean } };
+  android_enrollment_notice_status: { args: {}; result: { enabled: boolean } };
+  enrollment_approver_inbox: {
+    args: { signer: string };
+    result: { grant_expires_at: number; pending: { request_id: string; device: string; platform: string; fingerprint: string; expires_at: number }[] };
+  };
+  enrollment_approver_submit: {
+    args: { signer: string; request_id: string; approve: boolean; sas: string | null };
+    result: { request_id: string; approved: boolean; delivered: boolean };
+  };
   enrollment_list: { args: {}; result: EnrollmentListResult };
   enrollment_approve: { args: { request_id: string; name?: string | null }; result: EnrollmentDecisionResult };
   enrollment_reject: { args: { request_id: string; reason?: string | null }; result: EnrollmentDecisionResult };

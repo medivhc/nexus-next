@@ -1624,6 +1624,36 @@ details .field {
   gap: 8px;
 }
 
+.overview-list .overview-device {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.overview-device-heading {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.overview-device p {
+  margin: 0;
+}
+
+.overview-paths li {
+  justify-content: flex-start;
+  flex-wrap: wrap;
+}
+
+.overview-paths .mono {
+  flex: 1 1 12em;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .overview-facts,
 .overview-pending {
   display: grid;
@@ -1657,3 +1687,9 @@ details .field {
     min-width: 0;
   }
 }
+
+/* D5 / M4: keep live-data controls beside the title on desktop and wrap on a narrow viewport. */
+.flow-toolbar { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: 12px 24px; margin-bottom: 16px; }
+.flow-toolbar h2 { margin-top: 0; }
+.flow-toolbar p { margin: 4px 0; }
+.flow-toolbar .actions { flex-wrap: wrap; }

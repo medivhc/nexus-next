@@ -1294,6 +1294,45 @@ fn path_scheduling_path_status() -> TestResult {
 }
 
 #[test]
+fn interactive_duplicate_prefers_available_path_over_earlier_backup() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+    let server_addr = pair.routes.public_server_addr();
+    // Reserve the earlier ID for a backup (e.g. a relay). It must not
+    // consume the only copy before the second available path is polled.
+    let backup = pair.open_path(Client, FourTuple::from_remote(server_addr), PathStatus::Backup)?;
+    pair.drive();
+    let secondary = pair.open_path(Client, FourTuple::from_remote(server_addr), PathStatus::Available)?;
+    pair.drive();
+    assert!(backup < secondary);
+    let frames = |pair: &mut ConnPair| {
+        [PathId::ZERO, backup, secondary]
+            .map(|path| pair.path_stats(Client, path).unwrap().frame_tx.stream)
+    };
+    let send = |pair: &mut ConnPair| {
+        let stream = pair.streams(Client).open(Dir::Uni).unwrap();
+        let mut tx = pair.send_stream(Client, stream);
+        tx.set_priority(8).unwrap();
+        tx.write(b"one interactive payload").unwrap();
+        pair.drive();
+    };
+    let before = frames(&mut pair);
+    send(&mut pair);
+    let after = frames(&mut pair);
+    assert!(after[0] > before[0], "primary sent no data");
+    assert_eq!(after[1], before[1], "backup consumed the only copy");
+    assert!(after[2] > before[2], "second available path sent no copy");
+
+    // The standby remains useful when there is no other available path.
+    pair.close_path(Client, secondary, 0u8.into())?;
+    pair.drive();
+    let before = pair.path_stats(Client, backup).unwrap().frame_tx.stream;
+    send(&mut pair);
+    assert!(pair.path_stats(Client, backup).unwrap().frame_tx.stream > before);
+    Ok(())
+}
+
+#[test]
 fn server_abandon_last_verified_path() -> TestResult {
     // The client abandons the last verified path the server has. The server is expected to
     // send PATH_ABANDON on the abandoned path itself in this case.
