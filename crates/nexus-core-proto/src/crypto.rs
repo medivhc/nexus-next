@@ -38,6 +38,8 @@ pub enum Purpose {
     TransitCapability,
     /// 节点签名的可达性通告（R133）。
     Reachability,
+    /// 根密钥签名的恢复码分片清单（R162）。
+    RecoveryShareManifest,
 }
 
 impl Purpose {
@@ -60,6 +62,7 @@ impl Purpose {
             Purpose::ConnectivityConfig => b"nexus/v1/connectivity-config\0",
             Purpose::TransitCapability => b"nexus/v1/transit-capability\0",
             Purpose::Reachability => b"nexus/v1/reachability\0",
+            Purpose::RecoveryShareManifest => b"nexus/v1/recovery-share-manifest\0",
         }
     }
 }

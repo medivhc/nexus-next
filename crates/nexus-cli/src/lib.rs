@@ -23,6 +23,7 @@ pub mod ui_server;
 mod linux_management;
 mod managed_cli;
 mod connectivity_cli;
+pub mod recovery_shares_cli;
 pub mod gateway_beacon;
 pub mod tun;
 pub mod upgrade;
@@ -186,9 +187,23 @@ pub enum Cmd {
         json: bool,
     },
     /// 管理设备丢了：在网络里的另一台设备上输入建网时的恢复码，让这台设备成为管理设备
+    ///
+    /// 或者 `--from-shares`（R162）：向持片设备收集恢复分片（每片要持片设备主人确认），凑齐阈值后接管，
+    /// 并在同一步轮换根密钥（作废全部旧分片）、生成新恢复码；和 rotate-root 一样，终端里要求回填确认，
+    /// 脚本或带 --json 运行时必须显式加 --skip-recovery-check。
     Recover {
         /// `nexus init` 输出的恢复码（空格和 - 忽略，不区分大小写）
-        code: String,
+        #[arg(required_unless_present = "from_shares")]
+        code: Option<String>,
+        /// 从持片设备收集恢复分片来接管（见 `nexus recovery shares`）
+        #[arg(long, conflicts_with = "code")]
+        from_shares: bool,
+        /// 收集时最多等这么多秒（每 2 秒再问一次）；不给只问一轮
+        #[arg(long, value_name = "秒", requires = "from_shares")]
+        wait: Option<u64>,
+        /// 不做新恢复码的抄写校验（非交互/自动化运行 --from-shares 时必须显式给出）
+        #[arg(long, requires = "from_shares")]
+        skip_recovery_check: bool,
         #[arg(long)]
         json: bool,
     },
@@ -825,6 +840,11 @@ pub enum RecoveryCmd {
     Confirm {
         #[arg(long)]
         json: bool,
+    },
+    /// 恢复码门限分片（R162）：分发、查看就位、持片设备放片确认
+    Shares {
+        #[command(subcommand)]
+        cmd: recovery_shares_cli::SharesCmd,
     },
 }
 
@@ -1799,7 +1819,9 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         }
         Cmd::Status { node: Some(n), json } => (CtlRequest::RemoteStatus { node: n.clone() }, *json),
         // 这里是非交互的入口（交互式见 run_recovery_interactive）：抄写校验必须显式跳过（R144）。
-        Cmd::Init { skip_recovery_check: false, .. } | Cmd::RotateRoot { skip_recovery_check: false, .. } => {
+        Cmd::Init { skip_recovery_check: false, .. }
+        | Cmd::RotateRoot { skip_recovery_check: false, .. }
+        | Cmd::Recover { from_shares: true, skip_recovery_check: false, .. } => {
             let fix = skip_recovery_fix(cmd);
             let line = json!({
                 "error": "recovery_check_required",
@@ -1810,7 +1832,9 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             return EXIT_USAGE;
         }
         Cmd::Init { name, json, .. } => (CtlRequest::Init { name: name.clone() }, *json),
-        Cmd::Recover { code, json } => (CtlRequest::Recover { code: code.clone() }, *json),
+        Cmd::Recover { from_shares: true, wait, json, .. } => return recovery_shares_cli::run_recover(*wait, *json, ctl, sink).await,
+        Cmd::Recover { code, json, .. } => (CtlRequest::Recover { code: code.clone().unwrap_or_default() }, *json),
+        Cmd::Recovery { cmd: RecoveryCmd::Shares { cmd } } => return recovery_shares_cli::run_shares(cmd, ctl, sink).await,
         Cmd::RotateRoot { json, .. } => (CtlRequest::RootRotate, *json),
         Cmd::Recovery { cmd: RecoveryCmd::Confirm { json } } => {
             let mut buf = Vec::new();
@@ -2381,6 +2405,10 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         | CtlResponse::LocalNetwork(_)
         | CtlResponse::DnsProbed(_)
         | CtlResponse::ServiceGroups { .. }
+        | CtlResponse::RecoverySharesCreated(_)
+        | CtlResponse::RecoverySharesStatus(_)
+        | CtlResponse::RecoveryShareRequests(_)
+        | CtlResponse::RecoverFromShares(_)
         | CtlResponse::Drive(_) => {
             return fail(sink, EXIT_INTERNAL, "internal", "常驻程序的回应无法理解")
         }
@@ -2656,7 +2684,8 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         }
         CtlResponse::RootRotated(r) => {
             let _ = call(ctl, CtlRequest::RecoveryAck { code: None }).await;
-            let v = json!({
+            let reshare = stale_shares_hint(ctl).await;
+            let mut v = json!({
                 "schema": JSON_SCHEMA,
                 "old_root": nexus_core_proto::NodeId(r.old_root.0).to_string(),
                 "new_root": nexus_core_proto::NodeId(r.new_root.0).to_string(),
@@ -2666,12 +2695,16 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 "unreachable": r.unreachable,
                 "recovery_check": "skipped",
             });
+            if let Some(hint) = &reshare {
+                v["recovery_shares"] = json!({ "stale": true, "next_step": hint });
+            }
             if json {
                 doc(v)
             } else {
                 format!(
-                    "{}\n已按 --skip-recovery-check 跳过抄写校验；保存好之后可以用 `nexus recovery confirm` 补做确认。\n",
-                    rotate_code_text(&r)
+                    "{}\n已按 --skip-recovery-check 跳过抄写校验；保存好之后可以用 `nexus recovery confirm` 补做确认。\n{}",
+                    rotate_code_text(&r),
+                    reshare.map(|h| format!("{h}\n")).unwrap_or_default()
                 )
             }
         }
@@ -3503,6 +3536,14 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 },
                 _ => None,
             };
+            // 恢复码门限分片（R162）：管理设备的就位情况、持片设备的本机一片；agent 与旧版本常驻程序没有。
+            let shares = match cmd {
+                Cmd::Status { node: None, .. } => match call(ctl, CtlRequest::RecoverySharesStatus).await {
+                    Ok(CtlResponse::RecoverySharesStatus(st)) => Some(st),
+                    _ => None,
+                },
+                _ => None,
+            };
             // 本机网段与监听端口自检（R149）：只在查看本机时。
             let local = match cmd {
                 Cmd::Status { node: None, .. } => match call(ctl, CtlRequest::LocalNetwork).await {
@@ -3525,6 +3566,9 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 if let Some(rec) = &recovery {
                     v["recovery"] = recovery_json(rec);
                 }
+                if let Some(st) = &shares {
+                    recovery_shares_cli::apply_status_json(&mut v, st);
+                }
                 if let Some(l) = &local {
                     v["local_network"] = local_network_json(l);
                 }
@@ -3545,6 +3589,9 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 }
                 if let Some(rec) = &recovery {
                     out.push_str(&format!("  {}\n", recovery_text(rec)));
+                }
+                if let Some(st) = &shares {
+                    out.push_str(&recovery_shares_cli::status_text(st));
                 }
                 if let Some(l) = &local {
                     out.push_str(&local_network_text(l));
@@ -5263,9 +5310,16 @@ fn skip_recovery_fix(cmd: &Cmd) -> String {
             }
             f
         }
+        Cmd::Recover { wait, .. } => {
+            let mut f = "nexus recover --from-shares --skip-recovery-check".to_string();
+            if let Some(w) = wait {
+                f.push_str(&format!(" --wait {w}"));
+            }
+            f
+        }
         _ => "nexus rotate-root --skip-recovery-check".to_string(),
     };
-    if matches!(cmd, Cmd::Init { json: true, .. } | Cmd::RotateRoot { json: true, .. }) {
+    if matches!(cmd, Cmd::Init { json: true, .. } | Cmd::RotateRoot { json: true, .. } | Cmd::Recover { json: true, .. }) {
         fix.push_str(" --json");
     }
     fix
@@ -5283,7 +5337,7 @@ fn init_code_text(name: &str, code: &str) -> String {
     )
 }
 
-fn rotate_code_text(r: &nexus_wire::RootRotateReport) -> String {
+pub(crate) fn rotate_code_text(r: &nexus_wire::RootRotateReport) -> String {
     format!(
         "已轮换网络根密钥（名册版本 {}，已通知 {} 台设备）。\n\n新恢复码（只显示这一次；旧恢复码已失效）：\n  {}\n\n{OFFLINE_SAVE_HINT}\n",
         r.roster_version, r.pushed, r.recovery_code
@@ -5341,11 +5395,20 @@ pub async fn run_recovery_interactive<C: Ctl, K: Sink>(
     sink: &mut K,
     ask: &mut dyn FnMut(&str) -> Option<String>,
 ) -> i32 {
-    const ATTEMPTS: usize = 5;
+    if let Cmd::Recover { from_shares: true, wait, .. } = cmd {
+        // R162：先收集分片；收齐、接管并轮换之后，新恢复码和 rotate-root 一样回填确认。
+        match recovery_shares_cli::collect(ctl, *wait).await {
+            recovery_shares_cli::Collected::Done(r) => {
+                let shown = format!("{}{}", recovery_shares_cli::recovered_text(&r), rotate_code_text(&r.rotated));
+                return confirm_recovery_interactive(cmd, &shown, ctl, sink, ask).await;
+            }
+            other => return recovery_shares_cli::fail_collected(sink, other),
+        }
+    }
     let req = match cmd {
         Cmd::Init { name, .. } => CtlRequest::Init { name: name.clone() },
         Cmd::RotateRoot { .. } => CtlRequest::RootRotate,
-        _ => return fail(sink, EXIT_USAGE, "usage", "只有 init 和 rotate-root 需要抄写校验"),
+        _ => return fail(sink, EXIT_USAGE, "usage", "只有 init、rotate-root 和 recover --from-shares 需要抄写校验"),
     };
     let shown = match call(ctl, req).await {
         Err(e) => {
@@ -5356,6 +5419,36 @@ pub async fn run_recovery_interactive<C: Ctl, K: Sink>(
         Ok(CtlResponse::RootRotated(r)) => rotate_code_text(&r),
         Ok(_) => return fail(sink, EXIT_INTERNAL, "internal", "常驻程序的回应无法理解"),
     };
+    confirm_recovery_interactive(cmd, &shown, ctl, sink, ask).await
+}
+
+/// 根轮换后旧分片已失效时的提示（R162）；没有分发过或不是管理设备时为空。
+async fn stale_shares_hint<C: Ctl>(ctl: &C) -> Option<String> {
+    match call(ctl, CtlRequest::RecoverySharesStatus).await {
+        Ok(CtlResponse::RecoverySharesStatus(nexus_wire::recovery_shares::RecoverySharesStatus {
+            distribution: Some(d), ..
+        })) if d.stale => {
+            let names: Vec<&str> = d.holders.iter().map(|h| h.name.as_str()).collect();
+            Some(format!(
+                "原来分发的恢复分片已随旧根失效：重新分发 `nexus recovery shares create --threshold {} --to {}`",
+                d.threshold,
+                names.join(",")
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// 显示新恢复码、清屏、要求回填确认（R144）。`shown` 是要显示的恢复码说明。
+async fn confirm_recovery_interactive<C: Ctl, K: Sink>(
+    cmd: &Cmd,
+    shown: &str,
+    ctl: &C,
+    sink: &mut K,
+    ask: &mut dyn FnMut(&str) -> Option<String>,
+) -> i32 {
+    const ATTEMPTS: usize = 5;
+    let shown = shown.to_string();
     let mut transcript = String::new();
     let say = |sink: &mut K, transcript: &mut String, text: &str| {
         sink.out(text.as_bytes());
@@ -5420,6 +5513,9 @@ pub async fn run_recovery_interactive<C: Ctl, K: Sink>(
     if matches!(cmd, Cmd::Init { .. }) {
         done.push('\n');
         done.push_str(INIT_NEXT_STEP);
+    }
+    if let Some(hint) = stale_shares_hint(ctl).await {
+        done.push_str(&format!("{hint}\n"));
     }
     sink.out(done.as_bytes());
     0

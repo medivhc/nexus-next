@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 pub mod connectivity;
 pub mod flow;
 pub mod management;
+pub mod recovery_shares;
 mod service_health;
 pub use service_health::{ServiceHealth, ServiceHealthCheck, ServiceHealthError, ServiceHealthEvent, ServiceHealthState, ServiceProbeType};
 
@@ -20,7 +21,7 @@ pub use service_health::{ServiceHealth, ServiceHealthCheck, ServiceHealthError, 
 /// 规则见 docs/protocol.md。
 pub const WIRE_VERSION: u16 = 19;
 /// 次版本：同一主版本内只增加请求、回应和错误码，已有的编码不变（M7.1）。
-pub const WIRE_MINOR: u16 = 18;
+pub const WIRE_MINOR: u16 = 19;
 /// 单帧上限。超过即视为协议错误。
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -206,6 +207,15 @@ pub enum Request {
     /// 转发数据报到端口组 `name` 里的一个 UDP 端口。授权同上；之后的帧与 `SvcDatagram` 相同。
     #[cfg(not(target_arch = "wasm32"))]
     SvcGroupDatagram { name: String, port: u16 },
+    /// 恢复码门限分片（19.19，R162）：管理设备把一片交给持片设备。只接受名册里的管理设备以设备身份发来。回应 `Ok`。
+    #[cfg(not(target_arch = "wasm32"))]
+    RecoveryShareStore(Box<recovery_shares::RecoveryShareParcel>),
+    /// 管理设备请不再持片的设备删除旧集合 `set_id` 的分片（尽力而为）。回应 `Ok`。
+    #[cfg(not(target_arch = "wasm32"))]
+    RecoveryShareDrop { set_id: [u8; 16] },
+    /// 请求设备向持片设备要片（等持片设备主人确认）。只接受名册里的设备身份。回应 `RecoveryShare`。
+    #[cfg(not(target_arch = "wasm32"))]
+    RecoveryShareRequest { request_id: [u8; 16] },
 }
 
 /// 一个端口组，给使用方看的部分（R159）：不含发布方的本机地址。
@@ -581,6 +591,10 @@ impl Request {
             Request::Connectivity(_) | Request::NodeProfile | Request::EnrollmentApproverInbox
             | Request::EnrollmentApproverDecide(_) | Request::SvcGroups
             | Request::SvcGroupConnect { .. } | Request::SvcGroupDatagram { .. } => TrafficClass::Interactive,
+            #[cfg(not(target_arch = "wasm32"))]
+            Request::RecoveryShareStore(_) | Request::RecoveryShareDrop { .. } | Request::RecoveryShareRequest { .. } => {
+                TrafficClass::Interactive
+            }
         }
     }
 }
@@ -924,6 +938,9 @@ pub enum Response {
     /// 见 [`Request::SvcGroups`]（19.17，R159）。
     #[cfg(not(target_arch = "wasm32"))]
     SvcGroups(Vec<ServiceGroupInfo>),
+    /// 见 [`Request::RecoveryShareRequest`]（19.19，R162）。
+    #[cfg(not(target_arch = "wasm32"))]
+    RecoveryShare(recovery_shares::RecoveryShareReply),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1256,6 +1273,16 @@ pub enum CtlRequest {
     ServiceGroups { node: String },
     /// 连到一台设备上端口组里的一个 TCP 端口（R159）；之后同 `Connect`。
     ConnectGroup { node: String, name: String, port: u16 },
+    /// 管理设备把恢复秘密做 `threshold`-of-n 分片分给 `to` 里的设备（R162）。回应 `RecoverySharesCreated`。agent 不能用。
+    RecoverySharesCreate { threshold: u8, to: Vec<String> },
+    /// 本机的分片状态（R162）。回应 `RecoverySharesStatus`。agent 不能用。
+    RecoverySharesStatus,
+    /// 持片设备上的放片请求（R162）。回应 `RecoveryShareRequests`。agent 不能用。
+    RecoverySharesRequests,
+    /// 持片设备主人放片（`release`）或拒绝（R162）。`id` 是请求编号。回应 `RecoveryShareRequests`。agent 不能用。
+    RecoverySharesDecide { id: String, release: bool },
+    /// 从持片设备收集分片，收齐后接管并轮换根（R162）。回应 `RecoverFromShares`。agent 不能用。
+    RecoverFromShares,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1480,6 +1507,11 @@ pub enum CtlResponse {
     LocalServiceRegistrations(Vec<LocalServiceRegistration>),
     /// 一台设备上对调用者开放的端口组（R159）。
     ServiceGroups { node: String, groups: Vec<ServiceGroupInfo> },
+    /// 恢复码门限分片（R162）。
+    RecoverySharesCreated(recovery_shares::RecoverySharesCreated),
+    RecoverySharesStatus(recovery_shares::RecoverySharesStatus),
+    RecoveryShareRequests(Vec<recovery_shares::ShareRequestInfo>),
+    RecoverFromShares(recovery_shares::RecoverFromSharesReport),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

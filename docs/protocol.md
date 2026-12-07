@@ -45,6 +45,11 @@ M7.1 起，同一协议主版本内的任何两个版本互相连得上（R65）
   19.18（R160、R161）：临时分享目标 `ShareTarget` 末尾追加 `Tcp { name, proto, view_only }`（非 HTTP 的 TCP 服务分享），
   访客仍用 `ShareServiceConnect { token }` 连接（不加 `Request` 变体，网页节点的序号不受影响）。19.17 及更早的访客/设备解不了
   这个变体：访客打开这类分享得到“对方版本较新，请升级本机”的说明。只读 VNC 分享由分享设备过滤访客的 RFB 输入，线上格式不变。
+  19.19（R162）：恢复码门限分片。`Request` 末尾追加 `RecoveryShareStore`（管理设备把加密给接收设备的一片连同根签名清单交给持片设备）、
+  `RecoveryShareDrop { set_id }`、`RecoveryShareRequest { request_id }`，`Response` 末尾追加 `RecoveryShare(RecoveryShareReply)`；
+  都 `#[cfg(not(target_arch = "wasm32"))]`，网页节点不参与。只接受名册里的设备身份（agent、网页登录主体拒绝并记审计）。
+  清单签名用新的用途标签 `nexus/v1/recovery-share-manifest`。旧设备回应 `UnsupportedVersion`：分发时报告需要升级，收集时当作没有分片。
+  本机控制通道追加 `RecoverySharesCreate`/`Status`/`Requests`/`Decide`、`RecoverFromShares`，全部列入 agent 禁用清单。
   （编号由主线合并时统一调整；19.16 已被 #141 占用。）
 - 软件版本（`Cargo.toml` 的 `version`，`nexus --version`）和协议版本是两回事：
   不改协议的发布不动 `WIRE_MINOR`。

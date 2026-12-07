@@ -55,6 +55,7 @@ use nexus_wire::flow::{FlowOutcome, FlowProtocol};
 mod proxy_udp;
 pub mod port_groups;
 mod recovery;
+mod recovery_shares;
 mod service_health;
 mod share;
 mod vault;
@@ -527,7 +528,10 @@ fn required_action(body: &Request, node: &str) -> Result<Option<Action>, WireErr
         | Request::ApprovalList
         | Request::ApprovalDecide { .. }
         | Request::ApprovalRevokeGrants { .. }
-        | Request::ApprovalRules => {
+        | Request::ApprovalRules
+        | Request::RecoveryShareStore(_)
+        | Request::RecoveryShareDrop { .. }
+        | Request::RecoveryShareRequest { .. } => {
             return Ok(None)
         }
     };
@@ -769,6 +773,8 @@ pub struct Node<T, S: System> {
     connectivity: RefCell<connectivity::ConnectivityState>,
     /// 同机归属、运行时能力标签与本机入口（R148、R149）。
     host_labels: RefCell<host_labels::HostLabels>,
+    /// 恢复码门限分片（R162）：放片请求与收集会话，只在内存里。
+    recovery_shares: RefCell<recovery_shares::SharesState>,
 }
 
 impl<T: Transport, S: System> Node<T, S> {
@@ -877,6 +883,7 @@ impl<T: Transport, S: System> Node<T, S> {
             pending_join: RefCell::new(None),
             push_tx,
             push_rx: RefCell::new(Some(push_rx)),
+            recovery_shares: RefCell::default(),
         })
     }
 
@@ -1307,6 +1314,13 @@ impl<T: Transport, S: System> Node<T, S> {
                 return Dispatch::Reply(Response::Error(err(ErrorCode::Denied, "手机入网审批只接受已入网的授权设备")));
             }
             return Dispatch::EnrollmentApproverDecide { peer, vote };
+        }
+        // 恢复码门限分片（R162）：只接受名册里的设备身份，自己判定并记审计。
+        if matches!(
+            body,
+            Request::RecoveryShareStore(_) | Request::RecoveryShareDrop { .. } | Request::RecoveryShareRequest { .. }
+        ) {
+            return Dispatch::Reply(self.handle_recovery_share_rpc(&roster, peer, &header.principal, body));
         }
         if let Request::Managed(request) = body {
             if !matches!(header.principal, Principal::Device) {
@@ -1924,6 +1938,15 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::RouteDefaultSet { outbound } => self.route_default_set(outbound).map(CtlResponse::DefaultOutbound),
             CtlRequest::RecoveryStatus => self.recovery_status().map(CtlResponse::RecoveryReadiness),
             CtlRequest::RecoveryAck { code } => self.recovery_ack(code.as_deref()).map(CtlResponse::RecoveryReadiness),
+            CtlRequest::RecoverySharesCreate { threshold, to } => {
+                self.recovery_shares_create(threshold, &to).await.map(CtlResponse::RecoverySharesCreated)
+            }
+            CtlRequest::RecoverySharesStatus => self.recovery_shares_status().map(CtlResponse::RecoverySharesStatus),
+            CtlRequest::RecoverySharesRequests => self.recovery_share_requests().map(CtlResponse::RecoveryShareRequests),
+            CtlRequest::RecoverySharesDecide { id, release } => {
+                self.recovery_share_decide(&id, release).map(CtlResponse::RecoveryShareRequests)
+            }
+            CtlRequest::RecoverFromShares => self.recover_from_shares().await.map(CtlResponse::RecoverFromShares),
             CtlRequest::NodeProfile => Ok(CtlResponse::NodeProfile(self.node_profile())),
             CtlRequest::HostGroupSet { label } => self.ctl_host_group_set(label),
             CtlRequest::LocalNetwork => Ok(CtlResponse::LocalNetwork(self.local_network())),
@@ -2019,6 +2042,11 @@ impl<T: Transport, S: System> Node<T, S> {
                 | CtlRequest::DiscoveryMigrate { .. }
                 | CtlRequest::RecoveryStatus
                 | CtlRequest::RecoveryAck { .. }
+                | CtlRequest::RecoverySharesCreate { .. }
+                | CtlRequest::RecoverySharesStatus
+                | CtlRequest::RecoverySharesRequests
+                | CtlRequest::RecoverySharesDecide { .. }
+                | CtlRequest::RecoverFromShares
         );
         if admin {
             return Err(err(ErrorCode::Denied, "agent 不能执行管理操作"));
@@ -4782,6 +4810,23 @@ impl<T: Transport, S: System> Node<T, S> {
 
     /// 用恢复码（网络根密钥）让本机成为管理设备（M6.2）：名册里本机改为管理设备、原来的改为成员。
     async fn recover(&self, code: &str) -> Result<MembershipReport, WireError> {
+        let (root_pub, has_key) = {
+            let t = self.trust.borrow();
+            (t.root, t.root_key.is_some())
+        };
+        if root_pub.is_none() {
+            return Err(err(ErrorCode::InvalidState, "本机还不属于任何网络：恢复码只能在网络里的设备上用"));
+        }
+        if has_key {
+            return Err(err(ErrorCode::InvalidState, "本机已经是管理设备"));
+        }
+        let seed: [u8; 32] = recovery::parse_code(code)
+            .ok_or_else(|| err(ErrorCode::InvalidInput, "恢复码格式不对：应当是 64 个十六进制字符（nexus init 输出的）"))?;
+        self.recover_with_seed(seed).await
+    }
+
+    /// 用网络根密钥种子接管管理身份（R64；R162 的分片还原后也走这里）。
+    async fn recover_with_seed(&self, seed: [u8; 32]) -> Result<MembershipReport, WireError> {
         let _write = self.roster_write.lock().await;
         let (root_pub, has_key) = {
             let t = self.trust.borrow();
@@ -4791,8 +4836,6 @@ impl<T: Transport, S: System> Node<T, S> {
         if has_key {
             return Err(err(ErrorCode::InvalidState, "本机已经是管理设备"));
         }
-        let seed: [u8; 32] = recovery::parse_code(code)
-            .ok_or_else(|| err(ErrorCode::InvalidInput, "恢复码格式不对：应当是 64 个十六进制字符（nexus init 输出的）"))?;
         let root = SecretKey::from_seed(seed);
         if root.public() != root_pub {
             return Err(err(ErrorCode::InvalidInput, "恢复码不属于这个网络"));

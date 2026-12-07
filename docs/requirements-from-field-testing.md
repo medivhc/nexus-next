@@ -15,7 +15,7 @@
 | --- | --- | --- | --- | --- |
 | A1 | 本地管理 UI 补齐与无头入口 | R121、R124–R125、R157、R158 / [#62](https://github.com/medivhc/nexus-next/issues/62) / PR #65、#71 | **已实现**（规则删改、服务发布/撤销、DNS、Vault、网络参数页；带一次性令牌的 `nexus ui`） | Tauri / Android 外壳与 `ssh -L` 远程访问验收；发布包附带页面文件；Stitch 稿补登记 |
 | A2 | 远程配置查看与下发增强 | R124–R125 / [#43](https://github.com/medivhc/nexus-next/issues/43)、[#62](https://github.com/medivhc/nexus-next/issues/62) / PR #71 | **已实现**（R124–R125、R152–R154） | Android 外壳 redroid 回归与真机通知验收 |
-| A3 | 管理身份高可用与 `init` 恢复改进 | R64、R75、R144、R145 | **1/3 已实现**（R144–R145） | `init` 抄写校验与带外引导（1/3 小改）；2-of-3 分片/备用管理员（2 中长期） |
+| A3 | 管理身份高可用与 `init` 恢复改进 | R64、R75、R144、R145、R162 | **已实现**（R144–R145；R162 门限分片，协议 19.19） | 管理界面的分片就位卡片为后续需求；不做备用管理员（见 R162 设计取舍） |
 | A4 | 规则引擎交叉匹配（App × 域名） | R41、R107、R112、R125、R150–R151 | **已实现**（R150–R151，协议 19.13） | Linux netns 受管服务真实接管、Android 真机验收 |
 | B3 | 物理主机归属与运行时能力标签 | R03、R124、R148、R149 | **已实现**（R148–R149，观测出口待后续） | 动态 IP/同机信息/能力标签放节点自述或 R124 诊断观测，不塞入签名名册 |
 | B5 | 动态中继池与内网网关模式 | [design-relay-mesh.md](design-relay-mesh.md)、[PR #72](https://github.com/medivhc/nexus-next/pull/72) | **设计评审中** | 以 PR #72 规范为准（独立 Signed Connectivity Config + Relay 准入认证 + mDNS 新 crate） |
@@ -72,6 +72,8 @@
 1. **`init` / `rotate-root` 恢复流程改进**（小改，优先）：交互式生成恢复码后增加**抄写回显校验**（支持非交互自动化模式显式 opt-out，守住 R20），强制引导带外离线保存（打印/密码管理器）。**默认禁止将完整恢复码存入 Vault**，维持根信任锚与数据面的故障域隔离。
 2. **管理身份高可用**（中长期，涉及信任模型变更）：`root_key` 门限分片恢复（如 2-of-3 Shamir 分片，分布于不同故障域设备）或备用管理员机制。硬约束：任何单台设备失陷不得独自重建管理身份。
 3. **恢复就绪可观测**（随 1 顺手落地）：`nexus status` 在管理设备上显示恢复副本确认状态 / 分片就位数量。
+
+> **进展**：第 1、3 项由 R144–R145 实现；第 2 项由 R162 实现（见 [需求与验收](feature-points/recovery-shares.md)）：管理设备 `nexus recovery shares create` 把根密钥种子做 k-of-n（默认 2-of-3）Shamir 分片（审过的 `blahaj` 库），每片只对接收设备加密、不进 Vault；管理设备失联时任一设备 `nexus recover --from-shares` 收集，每片要持片设备主人本机 `release`（带审计），收齐后接管并同一步轮换根作废全部旧分片；agent 与网页登录不能读取或放出分片；`nexus status` 显示“已确认放置 p/n 片（还原需要 k 片）”。没有采用备用管理员（单台失陷即全网失陷，且要改名册签名格式）。管理界面卡片未做。
 
 ### A4. 规则引擎交叉匹配：App × 域名（按应用内的域名分流）
 **背景与现状（`v0.3.0`）**：
