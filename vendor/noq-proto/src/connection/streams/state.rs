@@ -203,8 +203,11 @@ impl StreamsState {
     }
 
     /// NEXUS: 有没有要在 `path` 上重复发送的数据。
-    pub(in crate::connection) fn nexus_has_dups_for(&self, path: crate::PathId) -> bool {
-        self.nexus_dups.iter().any(|d| d.from != path)
+    pub(in crate::connection) fn nexus_has_dups_for(
+        &self,
+        accept_source: impl Fn(crate::PathId) -> bool,
+    ) -> bool {
+        self.nexus_dups.iter().any(|d| accept_source(d.from))
     }
 
     /// NEXUS: 把在别的路径上发过的交互数据在 `path` 上再发一次（每段只再发一次）。
@@ -212,12 +215,12 @@ impl StreamsState {
     pub(in crate::connection) fn nexus_write_dups<'a, 'b>(
         &mut self,
         builder: &mut PacketBuilder<'a, 'b>,
-        path: crate::PathId,
+        accept_source: impl Fn(crate::PathId) -> bool,
         stats: &mut FrameStats,
     ) {
         let mut keep = VecDeque::with_capacity(self.nexus_dups.len());
         while let Some(mut dup) = self.nexus_dups.pop_front() {
-            if dup.from == path {
+            if !accept_source(dup.from) {
                 keep.push_back(dup);
                 continue;
             }

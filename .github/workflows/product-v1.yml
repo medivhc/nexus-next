@@ -157,7 +157,7 @@ jobs:
           set -o pipefail
           profiles=0
           python3 -u tools/android_proxy_e2e.py --profiles-only --serial emulator-5554 \
-            --sdk "$ANDROID_HOME" 2>&1 | tee target/product-v1-profiles.log || profiles=$?
+            --sdk "$ANDROID_HOME" --m1-evidence-dir target/android-m1 2>&1 | tee target/product-v1-profiles.log || profiles=$?
           enrollment=0
           cargo build --locked --release -p nexus-cli --bin nexus
           cargo build --locked --release -p nexus-fabric-iroh --example local_relay
@@ -191,6 +191,7 @@ jobs:
           path: |
             target/product-v1-aosp.json
             target/product-v1-profiles.log
+            target/android-m1/*.png
             target/product-v1-profile-enrollment.log
             target/product-v1-enrollment-notice.log
 
