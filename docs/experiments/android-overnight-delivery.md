@@ -24,3 +24,11 @@
 ## 已有第一条观察
 
 #132 不存在「并行越多越快」的保证。实际第一轮报 Android 构建兼容和浏览器测试页 404，下一轮才碰到旧 UI 定位。可立即执行的改进：变更入口时同步盘点旧文本/选择器；先跑 Java 壳编译和窄屏交互，再投入全量平台构建。提速指标应量「第一个有效失败」与「最终可发」，不能仅比较 PR 数。
+
+## 已产出的候选（15:09 UTC，非验收结论）
+
+- [#132 五栏发版](https://github.com/medivhc/nexus-next/pull/132)：Chromium 通过，正式 Android 及完整 CI 等待。
+- [#133 M1 待审](https://github.com/medivhc/nexus-next/pull/133)、[#140 M1 拓扑和策略待办](https://github.com/medivhc/nexus-next/pull/140)。
+- [#136 M2 快捷键/粘贴](https://github.com/medivhc/nexus-next/pull/136)。自动续接需新的同会话安全校验，不能按同名会话重连。
+- [#138 M3 分流](https://github.com/medivhc/nexus-next/pull/138)、[#137 M4 诊断](https://github.com/medivhc/nexus-next/pull/137)、[#135 M5 策略确认](https://github.com/medivhc/nexus-next/pull/135)。
+- [#134 M7 安全摘要](https://github.com/medivhc/nexus-next/pull/134)、[#139 M6 单传感器试点](https://github.com/medivhc/nexus-next/pull/139)。
