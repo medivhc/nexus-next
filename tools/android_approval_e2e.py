@@ -70,6 +70,25 @@ class E2E(JoinE2E):
             time.sleep(1)
         return False
 
+    def check_security_overview(self, title):
+        self.adb("shell", "cmd", "statusbar", "collapse", check=False)
+        self.tap(self.wait_ui("进入安全设置", lambda v: "tab_4" in v)["tab_4"][1])
+        entry = self.wait_ui("Agent 审批与 Vault", lambda v: "m7_agent_vault_open" in v)
+        self.tap(entry["m7_agent_vault_open"][1])
+
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            labels = [text for text, _, _ in self.nodes()]
+            if any(title in text for text in labels) and any("本机可见条目：1" in text for text in labels):
+                assert any("理由：deploy" in text for text in labels), "真实 Agent 说明缺失"
+                assert all("m7-fake-vault-label" not in text and "m7-fake-vault-value" not in text for text in labels)
+                assert self.find(self.nodes(), "放行一次") is None, "摘要不得新增裁决入口"
+                print("通过  M7 只读页读取真实待审 Agent 请求及 Vault 元数据，未输出条目名或值")
+                self.adb("shell", "input", "keyevent", "4")
+                return
+            time.sleep(1)
+        raise RuntimeError("M7 未在同一页面显示真实待审请求和可见 Vault 摘要")
+
     def join(self):
         """用界面上的短加入码加入，返回之后 home 与手机都在名册里。"""
         self.adb("shell", "cmd", "statusbar", "collapse", check=False)
@@ -96,8 +115,14 @@ class E2E(JoinE2E):
         cred = json.loads(self.home("agent", "issue", "--label", "ci", "--ttl", "1h", "--ask", "term.exec@home").stdout)["credential"]
         title = "ci 想在 home 上 term.exec"
 
+        if self.a.security_overview:
+            self.home("vault", "put", "m7-fake-vault-label", "--value", "m7-fake-vault-value", "--device", "phone")
+
         # 1. 放行一次
         p = self.agent(cred, "exec", "home", "--reason", "deploy", "--", "echo", "ok")
+        if self.a.security_overview:
+            self.check_security_overview(title)
+            assert p.poll() is None, "只读页不应裁决请求"
         nodes = self.wait_notice(title)
         check("通知里有理由", any("理由：deploy" in t for t, _, _ in nodes), [t for t, _, _ in nodes if t])
         btn = self.find(nodes, "放行一次")
@@ -151,6 +176,7 @@ def main():
     ap.add_argument("--apk", default=os.path.join(ROOT, "target/android/nexus.apk"))
     ap.add_argument("--home-bin", default=os.path.join(ROOT, "target/debug/nexus"))
     ap.add_argument("--shot", help="把通知栏截图存到这里（.png）")
+    ap.add_argument("--security-overview", action="store_true", help="同时验证 M7 的真实只读 Agent 与 Vault 摘要")
     ap.add_argument("--keep", action="store_true", help="结束后不清理（调试用）")
     a = ap.parse_args()
     a.no_rendezvous = False

@@ -1328,6 +1328,13 @@ public class MainActivity extends Activity {
             @Override public void onClick(View v) { openAppDetailsSettings(); }
         });
         security.addView(system);
+        LinearLayout agentSecurityRow = new LinearLayout(this);
+        makeActionBtn(agentSecurityRow, "Agent 审批与 Vault", COLOR_CARD, COLOR_TEXT, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                startActivity(new Intent(MainActivity.this, SecurityOverviewActivity.class));
+            }
+        }).setContentDescription("m7_agent_vault_open");
+        security.addView(agentSecurityRow);
         securityContent = new FrameLayout(this);
         security.addView(securityContent, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
