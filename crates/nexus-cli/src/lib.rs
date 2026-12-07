@@ -1853,7 +1853,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             (CtlRequest::Publish { name: name.clone(), addr, proto, env: pairs }, *json)
         }
         Cmd::Unpublish { name, json } => (CtlRequest::Unpublish { name: name.clone() }, *json),
-        Cmd::Connect { share: Some(link), listen, .. } => return share_guest::run(link, listen.as_deref(), sink).await,
+        Cmd::Connect { share: Some(link), listen, .. } => return Box::pin(share_guest::run(link, listen.as_deref(), sink)).await,
         Cmd::Connect { target, listen, port, .. } => {
             let target = target.as_deref().unwrap_or_default();
             let Some((node, name)) = target.split_once('/').filter(|(n, s)| !n.is_empty() && !s.is_empty()) else {

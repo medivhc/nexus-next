@@ -172,7 +172,8 @@ impl World {
                         }
                         Ok(agent) => {
                             let mut input = std::io::Cursor::new(stdin.to_vec());
-                            run_client(&cli.cmd, &nexus_cli::ReasonedCtl::new(&ChanCtl(tx.clone(), agent), cli.reason.clone()), &mut input, &mut sink).await
+                            // 装箱：run_client 的状态很大，未优化构建下内联进场景的 future 会撑爆测试线程的栈。
+                            Box::pin(run_client(&cli.cmd, &nexus_cli::ReasonedCtl::new(&ChanCtl(tx.clone(), agent), cli.reason.clone()), &mut input, &mut sink)).await
                         }
                     },
                 };
