@@ -53,6 +53,7 @@ pub use managed_policy::{
 use flow_diagnostics::{FlowObservations, FlowTrace, SelectedPath};
 use nexus_wire::flow::{FlowOutcome, FlowProtocol};
 mod proxy_udp;
+pub mod port_groups;
 mod recovery;
 mod service_health;
 mod share;
@@ -500,6 +501,10 @@ fn required_action(body: &Request, node: &str) -> Result<Option<Action>, WireErr
                 resource: ResourcePath::parse(&format!("{node}/svc/{name}")).map_err(|_| internal("本机不在名册里"))?,
             }));
         }
+        Request::SvcGroups => ("node.info", None),
+        Request::SvcGroupConnect { name, .. } | Request::SvcGroupDatagram { name, .. } => {
+            return port_groups::group_action(name, node).map(Some);
+        }
         Request::ExitConnect { .. } | Request::ExitDatagram { .. } => {
             return Ok(Some(Action {
                 capability: Capability::parse("net.exit").expect("内置能力名合法"),
@@ -704,6 +709,8 @@ pub struct Node<T, S: System> {
     web_enrolls: RefCell<HashMap<[u8; 16], PendingWebEnroll>>,
     /// 本机发布的服务（M3.1）。
     services: RefCell<Vec<PublishedService>>,
+    /// 本机发布的多端口服务组与看到的别的设备的组（R159）。
+    port_groups: port_groups::GroupState,
     // Per-runtime revision tokens: a restarted daemon invalidates every stale preview.
     local_service_revisions: RefCell<BTreeMap<String, NodeId>>,
     service_health: service_health::HealthState,
@@ -783,6 +790,7 @@ impl<T: Transport, S: System> Node<T, S> {
         let (spawn_tx, spawn_rx) = mpsc::unbounded_channel();
         let services = load::<_, Vec<PublishedService>>(&system, KEY_SERVICES)?.unwrap_or_default();
         let service_health = service_health::HealthState::load(&system)?;
+        let port_groups = port_groups::GroupState::load(&system)?;
         let managed_policy = managed_policy::ManagedPolicyState::load(&system)?;
         let routes = managed_policy.routes();
         let default_outbound = load::<_, Outbound>(&system, KEY_DEFAULT_OUTBOUND)?
@@ -848,6 +856,7 @@ impl<T: Transport, S: System> Node<T, S> {
             tun_tx,
             tun_rx: RefCell::new(Some(tun_rx)),
             services: RefCell::new(services),
+            port_groups,
             local_service_revisions: RefCell::new(BTreeMap::new()),
             service_health,
             sessions: RefCell::default(),
@@ -1384,16 +1393,32 @@ impl<T: Transport, S: System> Node<T, S> {
                     Err(e) => Response::Error(e),
                 }
             }
+            Request::SvcGroups | Request::SvcGroupConnect { .. } | Request::SvcGroupDatagram { .. } => {
+                match self.dispatch_group(&me, &roster, &header.principal, &body) {
+                    Some(Ok(port_groups::GroupDispatch::Pipe { addr, name })) => return Dispatch::Pipe { addr, name },
+                    Some(Ok(port_groups::GroupDispatch::Datagram { addr, name })) => return Dispatch::Datagram { addr, name },
+                    Some(Err(resp)) => resp,
+                    None => Response::Error(internal("端口组请求没有被处理")),
+                }
+            }
             Request::SvcConnect { name } => match self.services.borrow().iter().find(|s| s.name == name).map(|s| (s.addr, s.proto == "udp")) {
                 Some((_, true)) => Response::Error(err(
                     ErrorCode::InvalidInput,
                     format!("{me} 上的服务 {name} 是 UDP 服务：经完整节点按名字访问（{name}.{me}.internal）"),
                 )),
                 Some((addr, false)) => return Dispatch::Pipe { addr, name },
+                None if self.port_groups.has(&name) => Response::Error(err(
+                    ErrorCode::InvalidInput,
+                    format!("{me} 上的 {name} 是多端口服务组：用 {me}.internal 按端口访问，或 nexus connect {me}/{name} --port <端口>"),
+                )),
                 None => Response::Error(err(ErrorCode::NotFound, format!("{me} 上没有发布服务 {name}"))),
             },
             Request::SvcDatagram { name } => match self.services.borrow().iter().find(|s| s.name == name) {
                 Some(s) if s.proto == "udp" => return Dispatch::Datagram { addr: s.addr, name },
+                None if self.port_groups.has(&name) => Response::Error(err(
+                    ErrorCode::InvalidInput,
+                    format!("{me} 上的 {name} 是多端口服务组：用 {me}.internal 按端口访问"),
+                )),
                 Some(s) => Response::Error(err(ErrorCode::InvalidInput, format!("{me} 上的服务 {name} 是 {}，不是 UDP 服务", s.proto))),
                 None => Response::Error(err(ErrorCode::NotFound, format!("{me} 上没有发布服务 {name}"))),
             },
@@ -1749,7 +1774,12 @@ impl<T: Transport, S: System> Node<T, S> {
             }
             CtlRequest::AnchorSet { url } => self.anchor_set(url).await.map(CtlResponse::Anchor),
             CtlRequest::Connectivity(req) => self.ctl_connectivity(req).await,
-            CtlRequest::Connect { node, name } => return self.connect(&node, &name, agent, server).await,
+            CtlRequest::Connect { node, name } => return self.connect(&node, &name, None, agent, server).await,
+            CtlRequest::ConnectGroup { node, name, port } => return self.connect(&node, &name, Some(port), agent, server).await,
+            CtlRequest::PublishGroup { name, host, ports } => self.publish_group(name, host, ports).map(|path| CtlResponse::Published { path }),
+            CtlRequest::ServiceGroups { node } => {
+                self.remote_groups(&node, agent_ref).await.map(|(node, groups)| CtlResponse::ServiceGroups { node, groups })
+            }
             CtlRequest::Publish { name, addr, proto, env } => self.publish(name, addr, proto, env).map(|path| CtlResponse::Published { path }),
             CtlRequest::Unpublish { name } => self.unpublish(&name).map(|()| CtlResponse::Ok),
             CtlRequest::LocalServiceRegistrations => Ok(CtlResponse::LocalServiceRegistrations(self.local_service_registrations())),
@@ -1786,7 +1816,10 @@ impl<T: Transport, S: System> Node<T, S> {
             }))),
             CtlRequest::ExitShow => Ok(CtlResponse::Exit { enabled: self.exit_enabled.get() }),
             CtlRequest::RouteList => Ok(CtlResponse::Routes(self.routes.borrow().rules.clone())),
-            CtlRequest::RouteExplain { target } => self.route_explain(&target).map(CtlResponse::Explained),
+            CtlRequest::RouteExplain { target } => match self.route_explain(&target) {
+                Ok(RouteExplanation::Device { device, port, .. }) => Ok(CtlResponse::Explained(self.explain_device(&device, port).await)),
+                other => other.map(CtlResponse::Explained),
+            },
             CtlRequest::RouteImport { rules, replace } => {
                 self.route_import(rules, replace).map(|(total, audit)| CtlResponse::RouteImported { total, audit })
             }
@@ -1808,7 +1841,10 @@ impl<T: Transport, S: System> Node<T, S> {
                 .map(|(index, warnings)| CtlResponse::RouteAppAdded { index, warnings }),
             CtlRequest::RouteAppRm { index } => self.route_app_rm(index).map(|()| CtlResponse::Ok),
             CtlRequest::RouteAppList => Ok(CtlResponse::RouteApps(self.app_domain_routes())),
-            CtlRequest::RouteExplainApp { target, app } => self.route_explain_app(&target, &app).map(CtlResponse::Explained),
+            CtlRequest::RouteExplainApp { target, app } => match self.route_explain_app(&target, &app) {
+                Ok(RouteExplanation::Device { device, port, .. }) => Ok(CtlResponse::Explained(self.explain_device(&device, port).await)),
+                other => other.map(CtlResponse::Explained),
+            },
             CtlRequest::DnsRuleAdd { rule } => self.dns_rule_add(rule).map(|()| CtlResponse::Ok),
             CtlRequest::DnsRuleRm { id } => self.dns_rule_rm(&id).map(|()| CtlResponse::Ok),
             CtlRequest::DnsRuleList => Ok(CtlResponse::DnsRules(self.dns_rules.borrow().rules.clone())),
@@ -1925,6 +1961,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 | CtlRequest::AnchorShow
                 | CtlRequest::Connectivity(_)
                 | CtlRequest::Publish { .. }
+                | CtlRequest::PublishGroup { .. }
                 | CtlRequest::Unpublish { .. }
                 | CtlRequest::LocalServiceRegistrations
                 | CtlRequest::LocalServiceRemove { .. }
@@ -3067,6 +3104,9 @@ impl<T: Transport, S: System> Node<T, S> {
                 return Err(err(ErrorCode::InvalidInput, format!("环境变量名 {k:?} 不合法")));
             }
         }
+        if self.port_groups.has(&name) {
+            return Err(err(ErrorCode::InvalidInput, format!("已经有叫 {name} 的端口组：服务和端口组不能重名")));
+        }
         let mut services = self.services.borrow_mut();
         if services.iter().any(|s| s.name == name) {
             return Err(err(ErrorCode::InvalidInput, format!("服务 {name} 已经发布了")));
@@ -3080,6 +3120,9 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     fn unpublish(&self, name: &str) -> Result<(), WireError> {
+        if self.unpublish_group(name)? {
+            return Ok(());
+        }
         // Clear the publisher's opt-in before the name can be published again.
         self.health_configure(name, None)?;
         let mut services = self.services.borrow_mut();
@@ -3266,8 +3309,11 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     /// `nexus connect`：调用方一侧把命令行的输入送到服务，把服务的输出送回命令行。
-    async fn connect(&self, node: &str, name: &str, agent: Option<AgentCredential>, server: CtlServer) {
-        let body = Request::SvcConnect { name: name.to_string() };
+    async fn connect(&self, node: &str, name: &str, port: Option<u16>, agent: Option<AgentCredential>, server: CtlServer) {
+        let body = match port {
+            None => Request::SvcConnect { name: name.to_string() },
+            Some(port) => Request::SvcGroupConnect { name: name.to_string(), port },
+        };
         let device = match self.resolve_for(node, agent.as_ref()) {
             Ok(d) => d,
             Err(e) => {
@@ -3280,7 +3326,10 @@ impl<T: Transport, S: System> Node<T, S> {
                 Ok(_) => self.authorize_local_wait(agent.as_ref(), &body).await,
                 Err(e) => Err(e),
             };
-            let addr = check.and_then(|()| self.service_addr(name).ok_or_else(|| err(ErrorCode::NotFound, format!("本机没有发布服务 {name}"))));
+            let addr = check.and_then(|()| match port {
+                None => self.service_addr(name).ok_or_else(|| err(ErrorCode::NotFound, format!("本机没有发布服务 {name}"))),
+                Some(port) => self.group_target(&device.name, name, nexus_net_core::port_group::PortProto::Tcp, port),
+            });
             let addr = match addr {
                 Ok(a) => a,
                 Err(e) => {
@@ -3653,6 +3702,10 @@ impl<T: Transport, S: System> Node<T, S> {
         let rules = self.routes.borrow().rules.clone();
         Ok(match self.decide_route(&t) {
             Decision::Service { device, service } => RouteExplanation::Service { device, service },
+            // 端口组要问对方：控制通道里再补全（`explain_device`）。
+            Decision::Device { device } => RouteExplanation::Device {
+                device, port: t.port, tcp_group: None, udp_group: None, groups: Vec::new(), error: None,
+            },
             Decision::BadInternalName => RouteExplanation::BadInternalName,
             Decision::Rule { index, .. } => RouteExplanation::Rule { index: index as u32 + 1, rule: rules[index].clone() },
             Decision::Default(outbound) => self.unified_explanation(&t, &outbound).unwrap_or(RouteExplanation::Default { outbound }),
@@ -3677,10 +3730,8 @@ impl<T: Transport, S: System> Node<T, S> {
             Decision::Service { device, service } => {
                 DnsProbeKind::Service { service: service.clone(), device: device.clone(), device_known: known(device) }
             }
-            Decision::BadInternalName => match name.split('.').collect::<Vec<_>>().as_slice() {
-                [device, _] => DnsProbeKind::DeviceOnly { device: device.to_string(), device_known: known(device) },
-                _ => DnsProbeKind::BadInternal,
-            },
+            Decision::Device { device } => DnsProbeKind::DeviceOnly { device: device.clone(), device_known: known(device) },
+            Decision::BadInternalName => DnsProbeKind::BadInternal,
             _ => DnsProbeKind::Public,
         };
         let outbound_key = |outbound: &Outbound| match outbound {
@@ -3693,6 +3744,7 @@ impl<T: Transport, S: System> Node<T, S> {
         };
         let route = match &decision {
             Decision::Service { .. } => "service".to_string(),
+            Decision::Device { .. } => "device".to_string(),
             Decision::BadInternalName => "bad_internal_name".to_string(),
             Decision::Rule { index, outbound } => format!("rule:{}:{}", index + 1, outbound_key(outbound)),
             Decision::Default(outbound) => {
@@ -3799,7 +3851,7 @@ impl<T: Transport, S: System> Node<T, S> {
         }
         let target = Target { host: Host::Name(q.name.clone()), port: 0 };
         let capture = match self.decide_route(&target) {
-            Decision::Service { device, .. } => {
+            Decision::Service { device, .. } | Decision::Device { device } => {
                 if self.resolve(&device).is_err() {
                     // C-4：记录可区分的诊断决策原因，避免与非法 .internal 名称混淆。
                     self.record_flow(
@@ -3815,7 +3867,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 true
             }
             Decision::BadInternalName => {
-                // C-4：非法 .internal 格式（需为 服务.设备.internal 三段式）单独记录诊断原因。
+                // C-4：非法 .internal 格式（需为 服务.设备.internal 或 设备.internal）单独记录诊断原因。
                 self.record_flow(
                     "dns",
                     &q.name,
@@ -4081,9 +4133,10 @@ impl<T: Transport, S: System> Node<T, S> {
         self.enforce_dns_policy_on_dial(target, trace)?;
         let outbound = match decision {
             Decision::Service { device, service } => return self.open_service(&device, &service, trace).await,
+            Decision::Device { device } => return self.open_device_tcp(&device, target.port, trace).await,
             Decision::BadInternalName => {
                 trace.blocked("invalid_internal_target");
-                return Err(ProxyFail::Unreachable(format!("{target} 不是服务的名字：应当是 <服务>.<设备>.{SERVICE_SUFFIX}")))
+                return Err(ProxyFail::Unreachable(format!("{target} 不是服务的名字：应当是 <服务>.<设备>.{SERVICE_SUFFIX} 或 <设备>.{SERVICE_SUFFIX}")))
             }
             Decision::Rule { outbound, .. } | Decision::Default(outbound) => outbound,
         };
@@ -4233,7 +4286,14 @@ impl<T: Transport, S: System> Node<T, S> {
     async fn open_service(&self, device: &str, name: &str, trace: &mut FlowTrace) -> Result<Upstream<S::Tcp, <T::Conn as Connection>::Stream>, ProxyFail> {
         let device = self.resolve(device).map_err(|e| ProxyFail::Unreachable(e.message))?;
         if device.node_id == self.me() {
-            let addr = self.service_addr(name).ok_or_else(|| ProxyFail::Unreachable(format!("本机没有发布服务 {name}")))?;
+            let addr = self.service_addr(name).ok_or_else(|| {
+                if self.port_groups.has(name) {
+                    trace.blocked("invalid_internal_target");
+                    ProxyFail::Denied(format!("{name} 是多端口服务组：用 {}.internal:<端口> 访问", device.name))
+                } else {
+                    ProxyFail::Unreachable(format!("本机没有发布服务 {name}"))
+                }
+            })?;
             let stream = self.system.tcp_connect(addr).await.map_err(|e| {
                 ProxyFail::Unreachable(format!("服务 {name} 的本机程序没有在运行（{e}）"))
             })?;
@@ -4797,6 +4857,7 @@ mod tests {
     mod app_domain;
     mod managed_capture;
     mod proxy_udp;
+    mod port_groups;
 
     #[derive(Default)]
     struct TestState {
@@ -4810,6 +4871,7 @@ mod tests {
         dns_fail: RefCell<std::collections::BTreeSet<String>>,
         dns_hang: RefCell<std::collections::BTreeSet<String>>,
         store: RefCell<BTreeMap<String, Vec<u8>>>,
+        logs: RefCell<BTreeMap<String, Vec<u8>>>,
         fail_route_write: Cell<bool>,
     }
 
@@ -4924,11 +4986,12 @@ mod tests {
             self.0.store.borrow_mut().insert(key.to_owned(), value.to_vec());
             Ok(())
         }
-        fn append_log(&self, _: &str, _: &[u8], _: u64) -> io::Result<()> {
+        fn append_log(&self, name: &str, frame: &[u8], _: u64) -> io::Result<()> {
+            self.0.logs.borrow_mut().entry(name.to_owned()).or_default().extend_from_slice(frame);
             Ok(())
         }
-        fn read_log(&self, _: &str) -> io::Result<Vec<u8>> {
-            unreachable!()
+        fn read_log(&self, name: &str) -> io::Result<Vec<u8>> {
+            Ok(self.0.logs.borrow().get(name).cloned().unwrap_or_default())
         }
         fn spawn(&self, _: Cmd) -> io::Result<TestProc> {
             Ok(TestProc {

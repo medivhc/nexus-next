@@ -1374,6 +1374,9 @@ impl<T: Transport, S: System> Node<T, S> {
         let state = self.managed_policy.borrow();
         Ok(match (layered.layer, layered.decision) {
             (_, Decision::Service { device, service }) => E::Service { device, service },
+            (_, Decision::Device { device }) => E::Device {
+                device, port: t.port, tcp_group: None, udp_group: None, groups: Vec::new(), error: None,
+            },
             (_, Decision::BadInternalName) => E::BadInternalName,
             (_, Decision::Rule { index, .. }) => E::Rule { index: index as u32 + 1, rule: state.current.routes[index].clone() },
             (Layer::AppDomain, Decision::Default(_)) => {
@@ -1405,7 +1408,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 _ => true,
             },
             Decision::BadInternalName => false,
-            Decision::Service { .. } => true,
+            Decision::Service { .. } | Decision::Device { .. } => true,
         }
     }
 

@@ -22,7 +22,7 @@
 | B6 | Peer Transit（同伴转接） | [design-relay-mesh.md](design-relay-mesh.md)、[PR #72](https://github.com/medivhc/nexus-next/pull/72) | **设计评审中** | 以 PR #72 规范为准（显式启用 + 授权、≤2 跳、端到端加密、审计与资源限额） |
 | B4 | 连通性与中继健康诊断 | R94、R124 / [PR #72](https://github.com/medivhc/nexus-next/pull/72) | **基础已实现**（R94），增强项评审中 | 在 `nexus doctor`（R94）基础上增量扩展中继/rendezvous 探测、远端诊断与归因 |
 | C5 | 分享链接支持 TCP/UDP 服务 | R73、R78 | 待立项（真实缺口） | 延续 R78 浏览器 WASM 端到端加密架构（无锚点明文桥），补齐桌面/移动访客引导 |
-| C6 | Android DNS 诊断与设备级解析 | R43、R46、R105、R155 / [#43](https://github.com/medivhc/nexus-next/issues/43) | C6a **已实现**（R155）；C6b 待做（第三批） | C6b：`<设备>.internal` 稳定地址与多端口服务；C6a 真机验收 |
+| C6 | Android DNS 诊断与设备级解析 | R43、R46、R105、R155 / [#43](https://github.com/medivhc/nexus-next/issues/43) | C6a **已实现**（R155）；C6b **已实现**（R159，多端口服务组；真机待验） | C6b：`<设备>.internal` 稳定地址与多端口服务；C6a 真机验收 |
 | C7 | Android App 终端会话 UI | R04–R08、R30、R66、R156 | **已实现**（R156，管理界面终端标签） | Android 外壳 redroid 回归与真机验收 |
 | C8 | Android 设备能力发布（插件化 + MCP） | R72、R76 | 待立项（大需求） | 分阶段立项，内置四层授权与 Android 14+ 前台服务类型声明 |
 | D8 | daemon 系统级保活安装 | R146 | **已实现**（真机待验） | 避开已占用的 `nexus service`（R119），采用 `nexus daemon install/uninstall/status` |
@@ -155,7 +155,7 @@
 
 **拆分为两项清晰需求**：
 1. **C6a — Android VPN DNS 闭环与诊断**：在现有 Android 诊断页补充真实的 DNS 解析探测入口（区分 `.internal` FakeIP 分配、上游透传结果、Private DNS 干扰提示），并在红蓝/模拟器及真机上端到端验证普通 App 访问 `<服务>.<设备>.internal`。
-2. **C6b — 设备级稳定虚拟地址 / 多端口服务（待立项）**：支持类似 Sunshine/Moonlight 这类单主机多端口（TCP+UDP）协议的访问模型——明确是否引入 `<设备>.internal` 设备级虚拟地址映射，或支持多端口服务组发布，同时守住服务级授权与审计边界（不得退化为无授权全端口裸放行）。
+2. **C6b — 设备级稳定虚拟地址 / 多端口服务（已实现：R159，见 [需求与验收](feature-points/device-port-groups.md)；Android 真机与真实 Moonlight 串流待验）**：支持类似 Sunshine/Moonlight 这类单主机多端口（TCP+UDP）协议的访问模型——明确是否引入 `<设备>.internal` 设备级虚拟地址映射，或支持多端口服务组发布，同时守住服务级授权与审计边界（不得退化为无授权全端口裸放行）。
 
 ### C7. Android App 终端会话 UI
 **背景**：核心网络层完整支持常驻终端会话（R04–R08、R66），但 Android App 目前无交互终端界面，手机端管理设备需额外安装 Termux。

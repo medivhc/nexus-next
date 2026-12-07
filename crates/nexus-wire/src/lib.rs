@@ -20,7 +20,7 @@ pub use service_health::{ServiceHealth, ServiceHealthCheck, ServiceHealthError, 
 /// 规则见 docs/protocol.md。
 pub const WIRE_VERSION: u16 = 19;
 /// 次版本：同一主版本内只增加请求、回应和错误码，已有的编码不变（M7.1）。
-pub const WIRE_MINOR: u16 = 15;
+pub const WIRE_MINOR: u16 = 17;
 /// 单帧上限。超过即视为协议错误。
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -197,6 +197,22 @@ pub enum Request {
     EnrollmentApproverInbox,
     #[cfg(not(target_arch = "wasm32"))]
     EnrollmentApproverDecide(Box<nexus_core_proto::enrollment_approver::SignedEnrollmentApproverVote>),
+    /// 多端口服务组（19.17，R159）：列出对调用者开放的端口组（不含发布方本机地址）。授权与 `SvcList` 相同。回应 `SvcGroups`。
+    #[cfg(not(target_arch = "wasm32"))]
+    SvcGroups,
+    /// 连到端口组 `name` 里的一个 TCP 端口。授权 `svc.connect@<设备>/svc/<组>`；端口不在组里时 `NotFound`。之后的流与 `SvcConnect` 相同。
+    #[cfg(not(target_arch = "wasm32"))]
+    SvcGroupConnect { name: String, port: u16 },
+    /// 转发数据报到端口组 `name` 里的一个 UDP 端口。授权同上；之后的帧与 `SvcDatagram` 相同。
+    #[cfg(not(target_arch = "wasm32"))]
+    SvcGroupDatagram { name: String, port: u16 },
+}
+
+/// 一个端口组，给使用方看的部分（R159）：不含发布方的本机地址。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceGroupInfo {
+    pub name: String,
+    pub ports: Vec<nexus_net_core::port_group::PortRange>,
 }
 
 /// 节点自述的补充（R148）：节点对自己的说法，不签名、不进名册。
@@ -556,7 +572,8 @@ impl Request {
             Request::ApprovalRules | Request::SvcHealth { .. } | Request::Managed(_) => TrafficClass::Interactive,
             #[cfg(not(target_arch = "wasm32"))]
             Request::Connectivity(_) | Request::NodeProfile | Request::EnrollmentApproverInbox
-            | Request::EnrollmentApproverDecide(_) => TrafficClass::Interactive,
+            | Request::EnrollmentApproverDecide(_) | Request::SvcGroups
+            | Request::SvcGroupConnect { .. } | Request::SvcGroupDatagram { .. } => TrafficClass::Interactive,
         }
     }
 }
@@ -723,6 +740,16 @@ pub enum RouteExplanation {
     /// 按应用 `app` 的整应用动作（R150 第 3 层）。
     AppDefault { app: String, outbound: nexus_net_core::route::Outbound, captured: bool },
     Unified { index: Option<u32>, outbound: nexus_net_core::route::Outbound },
+    /// 两段式 `<设备>.internal`（R159）：`port` 的 TCP / UDP 分别属于哪个对本机开放的端口组（`None` 为不在任何组里，连接会被拒绝）。
+    /// `groups` 是对本机开放的全部组；`error` 是问不到对方时的原因（离线、版本较旧、设备不在名册），这时其余字段为空。
+    Device {
+        device: String,
+        port: u16,
+        tcp_group: Option<String>,
+        udp_group: Option<String>,
+        groups: Vec<ServiceGroupInfo>,
+        error: Option<String>,
+    },
 }
 
 impl RouteExplanation {
@@ -730,7 +757,7 @@ impl RouteExplanation {
     pub fn layer(&self) -> nexus_net_core::app_route::Layer {
         use nexus_net_core::app_route::{is_hard, Layer};
         match self {
-            Self::Service { .. } | Self::BadInternalName => Layer::Hard,
+            Self::Service { .. } | Self::BadInternalName | Self::Device { .. } => Layer::Hard,
             Self::Rule { rule, .. } if is_hard(&rule.outbound) => Layer::Hard,
             Self::Rule { .. } | Self::Default { .. } | Self::Unified { .. } => Layer::Global,
             Self::AppDomain { .. } => Layer::AppDomain,
@@ -887,6 +914,9 @@ pub enum Response {
         roster_version: Option<u64>,
         delivered: bool,
     },
+    /// 见 [`Request::SvcGroups`]（19.17，R159）。
+    #[cfg(not(target_arch = "wasm32"))]
+    SvcGroups(Vec<ServiceGroupInfo>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1207,6 +1237,12 @@ pub enum CtlRequest {
     /// Local owner: loopback services eligible for guarded removal.
     LocalServiceRegistrations,
     LocalServiceRemove { name: String, revision: NodeId },
+    /// 在本机发布一个多端口服务组（R159）：`host` 只留在本机。
+    PublishGroup { name: String, host: core::net::IpAddr, ports: Vec<nexus_net_core::port_group::PortRange> },
+    /// 列出一台设备上对调用者开放的端口组（R159）。回应 `ServiceGroups`。
+    ServiceGroups { node: String },
+    /// 连到一台设备上端口组里的一个 TCP 端口（R159）；之后同 `Connect`。
+    ConnectGroup { node: String, name: String, port: u16 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1429,6 +1465,8 @@ pub enum CtlResponse {
     EnrollmentApproverInbox(EnrollmentApproverInbox),
     EnrollmentApproverDecision(EnrollmentApproverResult),
     LocalServiceRegistrations(Vec<LocalServiceRegistration>),
+    /// 一台设备上对调用者开放的端口组（R159）。
+    ServiceGroups { node: String, groups: Vec<ServiceGroupInfo> },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1471,7 +1509,7 @@ pub struct AppRouteInfo {
 pub enum DnsProbeKind {
     /// `<服务>.<设备>.internal`；`device_known`：设备在名册中。
     Service { service: String, device: String, device_known: bool },
-    /// 两段式 `<设备>.internal`：Nexus 只按服务给名字，设备级地址尚未支持。
+    /// 两段式 `<设备>.internal`：设备地址（R159），只放行设备发布的端口组。
     DeviceOnly { device: String, device_known: bool },
     /// 其他以 `.internal` 结尾的写法。
     BadInternal,
@@ -1514,7 +1552,7 @@ pub struct DnsProbeReport {
     pub full_capture: bool,
     /// DNS 规则（R105）的判定：`default` / `private_internal` / `allow:<id>` / `block_nxdomain:<id>` / `block_nodata:<id>` / `override:<id>`。
     pub dns_rule: String,
-    /// 路由判定：`service` / `bad_internal_name` / `rule:<序号从 1 开始>:<出站>` / `default:<出站>`。
+    /// 路由判定：`service` / `device`（R159）/ `bad_internal_name` / `rule:<序号从 1 开始>:<出站>` / `default:<出站>`。
     pub route: String,
     pub a: DnsProbeAnswer,
     pub aaaa: DnsProbeAnswer,
