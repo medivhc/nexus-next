@@ -507,6 +507,15 @@ fn encoded_samples() -> BTreeMap<&'static str, Vec<u8>> {
         unavailable: Some("android".into()),
     }));
     out.insert("response.managed_state_runtime_unavailable", postcard::to_allocvec(&unavailable).unwrap());
+    // 19.18（R160、R161）：原始 TCP 服务的临时分享，`ShareTarget::Tcp` 追加在末尾。
+    let tcp_share = Response::ShareOpened(ShareInfo {
+        id: "05060708".into(),
+        device: "home".into(),
+        target: ShareTarget::Tcp { name: "desktop".into(), proto: "vnc".into(), view_only: true },
+        expires_at: Timestamp(500),
+        remaining_uses: Some(1),
+    });
+    out.insert("response.share_opened_tcp", postcard::to_allocvec(&tcp_share).unwrap());
     for (n, r) in response_samples() {
         out.insert(n, postcard::to_allocvec(&r).unwrap());
     }

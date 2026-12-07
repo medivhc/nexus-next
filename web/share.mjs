@@ -51,6 +51,15 @@ export function parseShareTarget(target) {
       const session = String(target.Terminal.session || "");
       return { kind: "terminal", session, label: session, title: `只读终端分享：${session}` };
     }
+    if (target.Tcp) {
+      const name = String(target.Tcp.name || "");
+      const proto = String(target.Tcp.proto || "tcp");
+      // SSH 服务一般发布成 tcp：名字是 ssh（或以 ssh 开头）时按 SSH 给出引导。
+      const client = proto === "tcp" && name.toLowerCase().startsWith("ssh") ? "ssh" : proto;
+      const viewOnly = target.Tcp.view_only === true;
+      const title = proto === "vnc" ? `远程桌面分享：${name}` : `${protoLabel(client)}服务分享：${name}`;
+      return { kind: "tcp", name, proto, client, viewOnly, label: `${name}（${proto}）`, title };
+    }
   }
   return { kind: "unknown", label: "未知目标", title: "临时分享（只读）" };
 }
@@ -75,6 +84,50 @@ export function formatExpiry(expiresAtMs, nowMs = Date.now()) {
   if (hours < 24) return { text: `${dateText}（约 ${hours} 小时后过期）`, expired: false };
   const days = Math.floor(hours / 24);
   return { text: `${dateText}（约 ${days} 天后过期）`, expired: false };
+}
+
+// ---- 原始 TCP 服务分享（R160、R161）：浏览器直连 / 桌面命令行 / 手机 App 三档。 ----
+
+export const RELEASES_URL = "https://github.com/medivhc/nexus-next/releases/latest";
+
+function protoLabel(proto) {
+  return { ssh: "SSH ", rdp: "远程桌面（RDP）", tcp: "TCP ", vnc: "远程桌面" }[proto] ?? `${proto} `;
+}
+
+/** 访客在本机监听的建议端口：不与常见本机服务撞上。 */
+export function suggestedPort(proto) {
+  return { ssh: 2222, vnc: 5901, rdp: 13389 }[proto] ?? 15000;
+}
+
+/** 单引号包住给 shell 用（链接里的单引号转义）。 */
+export function shellQuote(text) {
+  return `'${String(text).replace(/'/g, `'\\''`)}'`;
+}
+
+/** 桌面命令行档（R161）：分享链接本身就是只授权这一个服务的临时凭据，不经本机常驻程序，不做本机探活。 */
+export function desktopCommand(link, proto) {
+  const listen = `127.0.0.1:${suggestedPort(proto)}`;
+  const command = `nexus connect --share ${shellQuote(link)} --listen ${listen}`;
+  const port = suggestedPort(proto);
+  const next = {
+    ssh: `然后在本机运行 ssh -p ${port} <用户名>@127.0.0.1 登录（用户名和密码或密钥由分享者另外告诉你）。`,
+    vnc: `然后用本机的 VNC 查看器连接 ${listen}。`,
+    rdp: `然后用远程桌面客户端连接 ${listen}。`,
+  }[proto] ?? `然后用对应的客户端连接 ${listen}。`;
+  return { command, listen, next };
+}
+
+/** 三档里浏览器直连这一档能不能用，以及为什么。 */
+export function browserTier(target) {
+  if (target.proto === "vnc") {
+    return { available: true, detail: target.viewOnly
+      ? "零下载。画面经端到端加密的连接直接来自分享设备，不经锚点明文转发；这项分享只读观看，键盘鼠标由分享设备拦下。"
+      : "零下载。画面经端到端加密的连接直接来自分享设备，不经锚点明文转发；分享者允许你操作键盘鼠标。" };
+  }
+  if (target.client === "ssh") {
+    return { available: false, detail: "网页 SSH 终端尚未提供（后续需求）。请用桌面命令行连接。" };
+  }
+  return { available: false, detail: `浏览器不能直接连 ${target.proto} 服务，请用桌面命令行连接。` };
 }
 
 export function formatShareMeta(info, nowMs = Date.now()) {
@@ -147,7 +200,10 @@ export function renderShareMeta(metaEl, info, nowMs = Date.now(), doc = document
   wrap.className = "share-meta-list";
   const items = transportVerified
     ? [...meta.items, { label: "传输保护", value: "浏览器至分享设备端到端加密" }]
-    : meta.items;
+    : [...meta.items];
+  if (meta.target.kind === "tcp") {
+    items.push({ label: "权限", value: meta.target.proto !== "vnc" ? "仅限这一个服务" : meta.target.viewOnly ? "只读观看（键盘鼠标由分享设备拦下）" : "允许操作" });
+  }
   for (const item of items) {
     const pill = doc.createElement("span");
     pill.className = "share-pill";
@@ -164,7 +220,7 @@ export function renderShareMeta(metaEl, info, nowMs = Date.now(), doc = document
   return meta;
 }
 
-export async function mountShareView({ guest, info, titleEl, metaEl, bodyEl, helpers, doc = document, transportVerified = false }) {
+export async function mountShareView({ guest, info, titleEl, metaEl, bodyEl, helpers, doc = document, transportVerified = false, link = "" }) {
   const meta = renderShareMeta(metaEl, info, Date.now(), doc, transportVerified);
   titleEl.textContent = meta.title;
   if (meta.target.kind === "drive") {
@@ -175,6 +231,9 @@ export async function mountShareView({ guest, info, titleEl, metaEl, bodyEl, hel
   }
   if (meta.target.kind === "terminal") {
     return mountTerminalShare({ guest, target: meta.target, bodyEl, helpers, doc });
+  }
+  if (meta.target.kind === "tcp") {
+    return mountTcpShare({ guest, target: meta.target, bodyEl, helpers, doc, link });
   }
   renderStateBox(bodyEl, { kind: "error", title: "不支持的分享类型", detail: "当前页面无法识别这个分享目标。" }, doc);
   return () => {};
@@ -500,5 +559,101 @@ function mountTerminalShare({ guest, target, bodyEl, helpers, doc }) {
   return () => {
     cleanup();
     term.dispose();
+  };
+}
+
+function el(doc, tag, className, text) {
+  const e = doc.createElement(tag);
+  if (className) e.className = className;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+/** 原始 TCP 服务分享的落地页（R160、R161）。`helpers.openDesktop(guest, password, viewOnly, host, onEnd)` 挂远程桌面画布，返回离开函数。 */
+export function mountTcpShare({ guest, target, bodyEl, helpers, doc = document, link = "" }) {
+  bodyEl.innerHTML = "";
+  const tiers = el(doc, "div", "share-tiers");
+  let leaveDesktop = null;
+
+  // 1. 浏览器直连
+  const browserCard = el(doc, "section", "share-tier");
+  browserCard.dataset.tier = "browser";
+  const bt = browserTier(target);
+  browserCard.dataset.available = String(bt.available);
+  browserCard.append(el(doc, "h2", "", "浏览器直接打开"), el(doc, "p", "muted", bt.detail));
+  const deskHost = el(doc, "div", "share-desktop");
+  deskHost.hidden = true;
+  if (bt.available) {
+    const form = el(doc, "form", "share-desk-form");
+    const pw = el(doc, "input");
+    pw.type = "password";
+    pw.autocomplete = "off";
+    pw.placeholder = "远程桌面密码（没有就留空）";
+    pw.className = "share-desk-password";
+    const go = el(doc, "button", "share-desk-open", "在此页打开远程桌面");
+    form.append(pw, go);
+    form.onsubmit = (e) => {
+      e.preventDefault();
+      if (leaveDesktop) leaveDesktop();
+      deskHost.hidden = false;
+      go.disabled = true;
+      leaveDesktop = helpers.openDesktop(guest, pw.value, target.viewOnly, deskHost, (code, message) => {
+        leaveDesktop = null;
+        go.disabled = false;
+        if (code !== 0 && message) {
+          const box = el(doc, "div", "share-desk-notice");
+          deskHost.append(box);
+          renderStateBox(box, classifyShareError(message), doc);
+        }
+      });
+    };
+    browserCard.append(form);
+  }
+
+  // 2. 桌面命令行
+  const desktopCard = el(doc, "section", "share-tier");
+  desktopCard.dataset.tier = "desktop";
+  const cmd = desktopCommand(link, target.client ?? target.proto);
+  desktopCard.append(
+    el(doc, "h2", "", "桌面命令行"),
+    el(doc, "p", "muted", "在装了 Nexus 的电脑上运行。不需要加入网络：这条分享链接就是只授权这一个服务、带有效期、可随时被撤销的临时凭据，请像密码一样保管。"),
+  );
+  const pre = el(doc, "pre", "share-cmd", cmd.command);
+  const copy = el(doc, "button", "share-btn-secondary share-copy", "复制命令");
+  copy.type = "button";
+  copy.onclick = async () => {
+    try {
+      await helpers.copyText(cmd.command);
+      copy.textContent = "已复制";
+    } catch {
+      copy.textContent = "复制失败，请手动选中复制";
+    }
+  };
+  const download = el(doc, "a", "share-download", "还没有安装？下载标准安装包");
+  download.href = RELEASES_URL;
+  download.target = "_blank";
+  download.rel = "noopener noreferrer";
+  desktopCard.append(pre, copy, el(doc, "p", "share-next", cmd.next), download);
+
+  // 3. 手机 App
+  const mobileCard = el(doc, "section", "share-tier");
+  mobileCard.dataset.tier = "mobile";
+  mobileCard.dataset.available = "false";
+  const apk = el(doc, "a", "share-download", "下载 Android 安装包");
+  apk.href = RELEASES_URL;
+  apk.target = "_blank";
+  apk.rel = "noopener noreferrer";
+  mobileCard.append(
+    el(doc, "h2", "", "手机 Nexus App"),
+    el(doc, "p", "muted", "Android 上将由 Nexus App 承接分享链接，凭据只保存在 App 内。当前版本的 App 还不能直接打开分享（后续需求）："
+      + (target.proto === "vnc" ? "手机上请先用上面的浏览器方式。" : "请先在电脑上用桌面命令行。")),
+    apk,
+  );
+
+  tiers.append(browserCard, desktopCard, mobileCard);
+  bodyEl.append(tiers, deskHost);
+  return () => {
+    if (leaveDesktop) leaveDesktop();
+    leaveDesktop = null;
   };
 }

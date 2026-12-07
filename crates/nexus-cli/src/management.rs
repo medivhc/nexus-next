@@ -59,6 +59,10 @@ pub enum Request {
     LocalShares {},
     LocalServicePublish { name: String, port: u16, protocol: String, confirmed: bool },
     LocalShareRevoke { id: String, confirmed: bool },
+    /// R160、R161：本机已发布、可选来分享的服务（名字与协议；UDP 由界面标为不能分享）。
+    LocalShareServices {},
+    /// R160、R161：为本机已发布的一个服务创建临时分享（链接只在这次回应里出现，列表里不再显示）。
+    LocalShareCreate { service: String, ttl_minutes: u32, max_uses: Option<u32>, allow_input: bool, confirmed: bool },
     LocalServiceRegistrations {},
     LocalServiceRemove { name: String, revision: String, confirmed: bool },
     ServiceHealth { device: String, service: String, probe: bool },
@@ -375,6 +379,41 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
             return match call_local(ctl, CtlRequest::LocalServiceRemove { name: name.clone(), revision }).await? {
                 CtlResponse::Ok => Ok(json!({"name": name, "removed": true})),
                 _ => Err(Error::new("invalid_state", "无法确认取消发布，请刷新本机服务")),
+            };
+        }
+        Request::LocalShareServices {} => {
+            let name = match call_local(ctl, CtlRequest::Status).await? {
+                CtlResponse::Status(status) => status.info.map(|info| info.name)
+                    .ok_or_else(|| Error::new("invalid_state", "本机还没有加入网络"))?,
+                _ => return Err(Error::new("invalid_state", "无法读取本机状态")),
+            };
+            return match call_local(ctl, CtlRequest::Services { node: name }).await? {
+                CtlResponse::Services { services, .. } => Ok(json!({"services": services.into_iter()
+                    .map(|s| json!({"name": s.name, "protocol": s.proto})).collect::<Vec<_>>()})),
+                _ => Err(Error::new("invalid_state", "无法读取本机服务")),
+            };
+        }
+        Request::LocalShareCreate { service, ttl_minutes, max_uses, allow_input, confirmed } => {
+            if !confirmed || !(1..=7 * 24 * 60).contains(&ttl_minutes) || max_uses == Some(0) {
+                return Err(Error::new("invalid_input", "须确认创建，有效期 1 分钟到 7 天，次数留空或大于 0"));
+            }
+            let name = identifier(service)?;
+            let target = if allow_input {
+                nexus_wire::ShareTarget::Tcp { name: name.clone(), proto: String::new(), view_only: false }
+            } else {
+                nexus_wire::ShareTarget::Service { name: name.clone() }
+            };
+            let ttl_ms = u64::from(ttl_minutes) * 60_000;
+            return match call_local(ctl, CtlRequest::ShareCreate { target, ttl_ms, max_uses, page: None }).await? {
+                CtlResponse::ShareCreated(r) => {
+                    let (proto, view_only) = match &r.target {
+                        nexus_wire::ShareTarget::Tcp { proto, view_only, .. } => (proto.clone(), *view_only),
+                        _ => ("http".to_string(), true),
+                    };
+                    Ok(json!({"id": r.id, "url": r.url, "kind": r.target.kind_str(), "target": name, "proto": proto,
+                        "view_only": view_only, "expires_at": r.expires_at.0, "max_uses": r.max_uses}))
+                }
+                _ => Err(Error::new("invalid_state", "未能确认分享结果，请刷新本机分享")),
             };
         }
         Request::LocalShareRevoke { id, confirmed } => {
@@ -1255,8 +1294,15 @@ async fn read_local_shares<C: Ctl>(ctl: &C) -> Result<Value, Error> {
             nexus_wire::ShareTarget::Drive { ws, path } => format!("{ws}:{path}"),
             nexus_wire::ShareTarget::Service { name } => name.clone(),
             nexus_wire::ShareTarget::Terminal { session } => session.clone(),
+            nexus_wire::ShareTarget::Tcp { name, .. } => name.clone(),
         },
         "state": record.status_at(now).as_str(),
+        "proto": match &record.target {
+            nexus_wire::ShareTarget::Tcp { proto, .. } => Some(proto.as_str()),
+            nexus_wire::ShareTarget::Service { .. } => Some("http"),
+            _ => None,
+        },
+        "view_only": !matches!(record.target, nexus_wire::ShareTarget::Tcp { view_only: false, .. }),
         "expires_at": record.expires_at.0,
         "remaining_uses": record.max_uses.map(|limit| limit.saturating_sub(record.uses)),
     })).collect();

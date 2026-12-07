@@ -44,13 +44,13 @@ pub fn is_web_desktop(proto: &str) -> bool {
     proto == "vnc"
 }
 
-fn rfb_error(device: &str, service: &str, e: RfbError) -> WireError {
+fn rfb_error(label: &str, e: RfbError) -> WireError {
     let code = match e {
         RfbError::NeedPassword => ErrorCode::InvalidInput,
         RfbError::AuthFailed(_) => ErrorCode::Denied,
         RfbError::Unsupported(_) | RfbError::Protocol(_) => ErrorCode::InvalidState,
     };
-    WireError::new(code, format!("{device}/{service}：{e}"))
+    WireError::new(code, format!("{label}：{e}"))
 }
 
 enum Pumped {
@@ -68,11 +68,25 @@ impl<T: Transport> WebNode<T> {
             let hint = if p == "rdp" { "网页里只能看 VNC；RDP 用 nexus desktop open" } else { "它不是远程桌面" };
             return Err(WireError::new(ErrorCode::InvalidInput, format!("{device}/{service} 的协议是 {p}：{hint}")));
         }
+        let label = format!("{device}/{service}");
+        run_rfb(|| self.svc_stream(device, service), &label, password, ui).await
+    }
+}
+
+/// 在 `open` 打开的字节流上运行 VNC 查看器，直到用户离开（登录后的设备服务与临时分享共用，R78、R160）。
+/// `open` 成功时返回保持连接存活的句柄和字节流；中断后再次调用它重连。
+pub(crate) async fn run_rfb<C, S, F, Fut>(mut open: F, label: &str, password: Option<&str>, ui: &mut impl DesktopUi) -> Result<(), WireError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<(C, S), WireError>>,
+{
+    {
         let mut connected_once = false;
         let mut outage = false;
         let mut backoff = Duration::from_secs(1);
         loop {
-            match self.svc_stream(device, service).await {
+            match open().await {
                 Ok((_conn, mut stream)) => {
                     let mut client = RfbClient::new(password.map(str::to_string));
                     match pump(&mut stream, &mut client, ui, &mut outage).await {
@@ -83,12 +97,13 @@ impl<T: Transport> WebNode<T> {
                         }
                         // 握手没完成就断了：第一次就是错误，之后按中断重试。
                         Ok(Pumped::Lost) if !connected_once => {
-                            return Err(WireError::new(ErrorCode::Unreachable, format!("{device}/{service} 的远程桌面没有回应")));
+                            return Err(WireError::new(ErrorCode::Unreachable, format!("{label} 的远程桌面没有回应")));
                         }
                         Ok(Pumped::Lost) => {}
-                        Err(e) => return Err(rfb_error(device, service, e)),
+                        Err(e) => return Err(rfb_error(label, e)),
                     }
                 }
+                // 被设备拒绝（例如分享已撤销、过期）时结束，不再重连。
                 Err(e) if e.code == ErrorCode::Unreachable && connected_once => {}
                 Err(e) => return Err(e),
             }
