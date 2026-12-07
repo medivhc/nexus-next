@@ -244,14 +244,36 @@ class Emulator:
                     return (x1 + x2) // 2, (y1 + y2) // 2
         return None
 
-    def open_management(self):
-        x, y = wait_for("VPN 首页显示设备与服务入口", lambda: self.text_position("设备与服务"))
+    def select_primary_tab(self, index, label):
+        x, y = wait_for(f"底部导航显示 {label}",
+                        lambda: self.text_position(label, content_description=f"tab_{index}"))
         self.shell(f"input tap {x} {y}")
-        wait_for("设备与服务 Activity 已打开", lambda: "ManagementActivity" in self.top_activity())
+
+    def open_management(self):
+        self.select_primary_tab(1, "设备终端")
         wait_for("管理界面显示来自本机控制接口的节点", lambda: "proxy-e2e" in self.shell(
             f"uiautomator dump {self.remote}/management.xml >/dev/null && cat {self.remote}/management.xml",
             check=False,
         ))
+
+    def check_primary_navigation(self, vpn):
+        self.select_primary_tab(1, "设备终端")
+        wait_for("设备栏内嵌终端入口", lambda: self.text_position("终端"))
+        self.select_primary_tab(2, "分流规则")
+        x, y = wait_for("分流规则内显示本机规则", lambda: self.text_position(None, content_description="route_rules"))
+        self.shell(f"input tap {x} {y}")
+        x, y = wait_for("同一栏内可进代理订阅", lambda: self.text_position(None, content_description="route_proxy"))
+        self.shell(f"input tap {x} {y}")
+        wait_for("代理订阅的内嵌页面已加载", lambda: self.text_position("引擎状态（R142 · clash-rs 托管）"))
+        self.select_primary_tab(3, "诊断")
+        wait_for("诊断保留 DNS 真包探针", lambda: self.text_position(None, content_description="dns_probe_title"))
+        self.select_primary_tab(4, "安全设置")
+        wait_for("安全设置显示入网审批", lambda: self.text_position("入网审批"))
+        wait_for("安全设置显示本机确认入口", lambda: self.text_position("本机确认"))
+        self.select_primary_tab(0, "总览")
+        wait_for("回到总览保留原网络与 VPN 会话", lambda: self.vpn_id() == vpn
+                 and self.text_position(None, content_description="selected_network"))
+        print("通过  Android 五栏功能入口可达，切换不重启 VPN", flush=True)
 
     def check_management_lifecycle(self, vpn):
         self.open_management()
@@ -330,6 +352,7 @@ def check_scenarios(device, records, socks, refusal, echo, product_v1):
     vpn = device.start_vpn(socks)
     if product_v1:
         device.check_management_lifecycle(vpn)
+        device.check_primary_navigation(vpn)
     for name, host, dns in (("wifi-v4", GUEST_HOST, None), ("wifi-v6", "2001:db8::42", None),
                             ("wifi-domain", "proxy-e2e.test", "198.18.")):
         token = device.probe(PROXY, name, echo, "socks-tcp", "socks-udp", host, dns)
@@ -451,6 +474,7 @@ def check_disconnected_network_selection(device, evidence_dir=None):
                      "--es name fixture-ignored --es relay disabled --ez discovery false")
         wait_for("新档案的核心在独立目录就绪", lambda: device.vpn_id() and
                  device.shell(f"[ -S {directory}/ctl.sock ] && echo ready", check=False) == "ready")
+        device.check_primary_navigation(device.vpn_id())
         open_profile_list("Fixture")
         tap("已有网络")
         if device.text_position("选择") or not active(profile_id) or not device.vpn_id():

@@ -229,3 +229,29 @@ test("shows an observed local transit session in the narrow topology", async () 
     assert.equal(await topology.getByText("当前没有报告经过本机的转接会话。").count(), 0);
   }, "", true);
 });
+
+test("Android embedded sections show real child destinations without a second primary menu", async () => {
+  const cases = [
+    ["#mobile-devices", "设备与服务", ["设备与服务", "终端", "总览与拓扑"], "终端", "终端"],
+    ["#mobile-routes", "代理订阅", ["代理订阅", "DNS 规则", "规则诊断"], "DNS 规则", "DNS 规则"],
+    ["#mobile-diagnostics", "实际连接", ["实际连接", "连通韧性"], "连通韧性", "连通韧性"],
+    ["#mobile-security", "入网审批", ["入网审批", "跨节点管理", "连通韧性", "本机确认"], "本机确认", "跨节点管理"],
+  ];
+  // Reuse one page and process; distinct navigations still remount the packaged app.
+  await withPage({ width: 320, height: 640 }, false, async (page, errors) => {
+    for (const [hash, initial, labels, click, next] of cases) {
+      const url = new URL(page.url());
+      url.searchParams.set("case", hash.slice(1));
+      url.hash = hash;
+      await page.goto(url.href);
+      const nav = page.getByRole("navigation", { name: "本栏功能" });
+      await page.getByRole("heading", { name: initial, exact: true, level: 1 }).waitFor();
+      assert.deepEqual(await nav.getByRole("button").allTextContents(), labels);
+      assert.equal(await page.getByRole("navigation", { name: "管理导航" }).count(), 0);
+      await nav.getByRole("button", { name: click, exact: true }).click();
+      await page.getByRole("heading", { name: next, exact: true, level: 1 }).waitFor();
+      assert.equal(await nav.getByRole("button", { name: click, exact: true }).getAttribute("aria-current"), "page");
+    }
+    assert.deepEqual(errors, []);
+  });
+});

@@ -31,6 +31,13 @@ const sections: Section[] = [
   { title: "网络设置", pages: [{ id: "connectivity", title: "连通韧性" }] },
 ];
 
+const mobileSections: Record<string, { pages: Tab[]; start: Tab }> = {
+  "#mobile-devices": { pages: ["devices", "terminal", "overview"], start: "devices" },
+  "#mobile-routes": { pages: ["proxy", "dns", "rules"], start: "proxy" },
+  "#mobile-diagnostics": { pages: ["flows", "connectivity"], start: "flows" },
+  "#mobile-security": { pages: ["enrollment", "managed", "connectivity"], start: "enrollment" },
+};
+
 const DECISION_LABEL: Record<string, string> = {
   direct: "直连",
   reject: "拒绝阻断",
@@ -77,6 +84,8 @@ function formatBytes(bytes: number) {
 }
 
 function initialTab(): Tab {
+  const mobile = mobileSections[location.hash];
+  if (mobile) return mobile.start;
   switch (location.hash) {
     case "#confirm": return "managed";
     case "#enrollment": return "enrollment";
@@ -87,6 +96,7 @@ function initialTab(): Tab {
 
 export function App() {
   // R153：Android“需要你确认”通知打开的是 #confirm，直接到本机确认区。
+  const [mobile] = useState(() => mobileSections[location.hash]);
   const [confirmFocus, setConfirmFocus] = useState(() => location.hash === "#confirm");
   const [tab, setTab] = useState<Tab>(initialTab);
   // F-1：首次访问时挂载，切换 tab 时用 hidden 保持表单状态不丢失。
@@ -94,6 +104,7 @@ export function App() {
   const [devicesVisit, setDevicesVisit] = useState(0);
   function selectTab(next: Tab) {
     // These panels stay mounted. Re-entering must not reuse a pre-rebuild roster snapshot.
+    if (mobile && !mobile.pages.includes(next)) return;
     if (next === "devices") setDevicesVisit((n) => n + 1);
     setConfirmFocus(false);
     setVisited((prev) => (prev.has(next) ? prev : new Set(prev).add(next)));
@@ -111,16 +122,21 @@ export function App() {
         setConfirmFocus(false);
       }
     };
+    const onActivate = () => setRefresh((n) => n + 1);
     window.addEventListener("hashchange", onHash);
-    return () => window.removeEventListener("hashchange", onHash);
+    window.addEventListener("nexus-pane-activate", onActivate);
+    return () => {
+      window.removeEventListener("hashchange", onHash);
+      window.removeEventListener("nexus-pane-activate", onActivate);
+    };
   }, []);
   const [refresh, setRefresh] = useState(0);
   const { preference, setPreference } = useTheme();
   const section = sections.find((item) => item.pages.some((page) => page.id === tab))!;
   const title = section.pages.find((page) => page.id === tab)!.title;
   return (
-    <div className="workspace">
-      <aside className="sidebar">
+    <div className={mobile ? "workspace workspace-mobile-pane" : "workspace"}>
+      {!mobile && <aside className="sidebar">
         <div className="brand-header">
           <BrandMark />
           <p className="brand">Nexus<span>本机管理</span></p>
@@ -149,8 +165,17 @@ export function App() {
         <div className="sidebar-footer">
           <ThemeToggle preference={preference} onChange={setPreference} />
         </div>
-      </aside>
+      </aside>}
       <main>
+        {mobile && <nav className="mobile-pane-nav" aria-label="本栏功能">
+          {mobile.pages.map((id) => {
+            const label = sections.flatMap((group) => group.pages).find((page) => page.id === id)!.title;
+            return <button type="button" key={id} aria-current={tab === id && !confirmFocus ? "page" : undefined}
+              onClick={() => selectTab(id)}>{label}</button>;
+          })}
+          {mobile.start === "enrollment" && <button type="button" aria-current={confirmFocus ? "page" : undefined}
+            onClick={() => { selectTab("managed"); setConfirmFocus(true); }}>本机确认</button>}
+        </nav>}
         <header className="page-heading">
           <div>
             {section.title !== title && <p className="page-eyebrow">{section.title}</p>}
@@ -158,7 +183,7 @@ export function App() {
           </div>
           {tab !== "rules" && tab !== "managed" && <button type="button" onClick={() => setRefresh((n) => n + 1)}>刷新</button>}
         </header>
-        {visited.has("overview") && <div hidden={tab !== "overview"}><Overview refresh={refresh} onNavigate={selectTab} /></div>}
+        {visited.has("overview") && <div hidden={tab !== "overview"}><Overview refresh={refresh} onNavigate={selectTab} canNavigate={(next) => !mobile || mobile.pages.includes(next)} /></div>}
         {visited.has("devices") && <div hidden={tab !== "devices"}><Devices refresh={refresh} visit={devicesVisit} /></div>}
         {visited.has("terminal") && <div hidden={tab !== "terminal"}><TerminalPanel refresh={refresh} /></div>}
         {tab === "managed" && confirmFocus && <>
