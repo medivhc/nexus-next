@@ -4,13 +4,27 @@
 # clang（编译 ring）、binaryen ≥ 123 的 wasm-opt（旧版会生成浏览器加载不了的文件，用 WASM_OPT 指定路径）、npm。
 set -euo pipefail
 cd "$(dirname "$0")/.."
-out=web/dist
-mkdir -p "$out/vendor"
+check_only=false
+case "${1:-}" in
+  --check) check_only=true; shift ;;
+  -h|--help) echo "用法：bash tools/build-web.sh [--check]"; exit 0 ;;
+esac
+if (( $# != 0 )); then
+  echo "用法：bash tools/build-web.sh [--check]" >&2
+  exit 2
+fi
 
-# ring 编译成 WebAssembly 需要 clang。
+# ring 编译成 WebAssembly 需要 clang。预检和正式打包必须使用同一组目标与编译选项。
 export CC_wasm32_unknown_unknown="${CC_wasm32_unknown_unknown:-clang}"
 export RUSTFLAGS="${RUSTFLAGS:-} --cfg getrandom_backend=\"wasm_js\""
-cargo build --profile wasm --target wasm32-unknown-unknown -p nexus-web
+if "$check_only"; then
+  # 只做跨目标类型/依赖检查；不写 web/dist，也不需要 npm、wasm-bindgen CLI 或 binaryen。
+  cargo check --locked --profile wasm --target wasm32-unknown-unknown -p nexus-web
+  exit 0
+fi
+cargo build --locked --profile wasm --target wasm32-unknown-unknown -p nexus-web
+out=web/dist
+mkdir -p "$out/vendor"
 wasm-bindgen --target web --no-typescript --out-dir "$out/pkg" target/wasm32-unknown-unknown/wasm/nexus_web.wasm
 "${WASM_OPT:-wasm-opt}" -Oz --enable-bulk-memory --enable-nontrapping-float-to-int -o "$out/pkg/nexus_web_bg.wasm" "$out/pkg/nexus_web_bg.wasm"
 

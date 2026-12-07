@@ -29,7 +29,7 @@ scenario! {
     nodes: ["laptop", "home"],
     real: yes,
     run: |w: World| async move {
-        w.cli_ok("laptop", &["init", "--name", "laptop"]).await;
+        w.cli_ok("laptop", &["init", "--skip-recovery-check", "--name", "laptop"]).await;
         // FP-6.1-01：short_code 是两组 5 个 Crockford 字符
         let code = short_code(&w, "home").await;
         let (a, b) = code.split_once('-').expect("两组");
@@ -54,7 +54,7 @@ scenario! {
     nodes: ["laptop", "office"],
     real: yes,
     run: |w: World| async move {
-        w.cli_ok("laptop", &["init", "--name", "laptop"]).await;
+        w.cli_ok("laptop", &["init", "--skip-recovery-check", "--name", "laptop"]).await;
         // FP-6.1-03：重新 join 之后旧短码失效
         let first = short_code(&w, "office").await;
         let second = short_code(&w, "office").await;
@@ -78,7 +78,7 @@ scenario! {
     nodes: ["laptop", "home"],
     real: (pending "要推进时间：只在仿真里测"),
     run: |w: World| async move {
-        w.cli_ok("laptop", &["init", "--name", "laptop"]).await;
+        w.cli_ok("laptop", &["init", "--skip-recovery-check", "--name", "laptop"]).await;
         let code = short_code(&w, "home").await;
         // FP-6.1-03：过了 10 分钟，新设备拒绝
         w.advance(Duration::from_secs(11 * 60)).await;
@@ -95,7 +95,7 @@ scenario! {
     sim: (pending "仿真里碰头服务总在：在真实后端用 --rendezvous disabled 测"),
     real: yes,
     run: |w: World| async move {
-        w.cli_ok("laptop", &["init", "--name", "laptop"]).await;
+        w.cli_ok("laptop", &["init", "--skip-recovery-check", "--name", "laptop"]).await;
         // FP-6.1-05：没有碰头服务
         w.restart("home", &["--local-only", "--rendezvous", "disabled"]).await;
         let v = w.cli_ok("home", &["join"]).await;
@@ -128,7 +128,7 @@ scenario! {
         let url = format!("http://localhost:{port}/pkarr");
         w.restart("laptop", &["--local-only", "--rendezvous", &url]).await;
         w.restart("home", &["--local-only", "--rendezvous", &url]).await;
-        w.cli_ok("laptop", &["init", "--name", "laptop"]).await;
+        w.cli_ok("laptop", &["init", "--skip-recovery-check", "--name", "laptop"]).await;
         let code = short_code(&w, "home").await;
         let ok = w.cli_ok("laptop", &["device", "approve", &code]).await;
         assert_eq!(ok["name"], "home");

@@ -280,7 +280,7 @@ jobs:
       - name: Build bundled clash-rs proxy engine (arm64-v8a + x86_64)
         run: |
           CLASH_RS_SRC_DIR="$RUNNER_TEMP/clash-rs-src" \
-            tools/build-clash-rs.sh android-arm64-v8a android-x86_64
+            bash tools/build-clash-rs.sh android-arm64-v8a android-x86_64
           rm -rf "$RUNNER_TEMP/clash-rs-src"
           ls -lh target/clash-rs/arm64-v8a/libclashrs.so target/clash-rs/x86_64/libclashrs.so
 

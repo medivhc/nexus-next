@@ -10,7 +10,7 @@ scenario! {
     nodes: ["laptop"],
     real: yes,
     run: |w: World| async move {
-        w.cli_ok("laptop", &["init", "--name", "laptop"]).await;
+        w.cli_ok("laptop", &["init", "--skip-recovery-check", "--name", "laptop"]).await;
         let test_port = w.serve("laptop", Service::Http("from local staging".into())).await;
 
         w.cli_ok(

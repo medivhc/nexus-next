@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
-# covers: R119, R121
-"""Open an authorized HTTP service from the Android management UI in an isolated guest."""
+# covers: R119, R121, R155, R156
+"""Open an authorized HTTP service from the Android management UI in an isolated guest.
+
+可选：--check-dns-probe 在诊断页探测 home.internal 与 web.home.internal（R155）；
+--check-terminal 在管理页“终端”标签附着 home 的 main 会话、输入命令、断开并结束会话（R156）。
+"""
 
 import argparse
 from contextlib import ExitStack
@@ -231,7 +235,7 @@ def host_fixture(stack, args, work, proof):
             raise RuntimeError(f"home 控制请求 {args[0]} 失败（退出码 {result.returncode}）")
         return json.loads(result.stdout)
 
-    control("init", "--name", "home")
+    control("init", "--skip-recovery-check", "--name", "home")
     control("publish", "web", "--port", str(http.server_port), "--proto", "http")
     control("service", "health-check", "web", "--http-path", "/health")
     return url, control, records
@@ -249,6 +253,46 @@ def open_service(device, proof, records):
         return "viewer-get" in records and proof in ui_values(device.ui())
 
     wait_for("Android 系统查看器通过 VPN 显示 web.home.internal 的服务内容", shows_response, timeout=75)
+
+
+def type_text(device, text):
+    # `input text` 不接受空格：用 %s 代替。
+    device.shell("input", "text", text.replace(" ", "%s"))
+
+
+def check_dns_probe(device):
+    """R155：诊断页的 DNS 解析探测说明两段式名字的正确写法，并给出服务名的临时地址。"""
+    device.shell("am", "start", "-n", f"{APP}/.MainActivity")
+    device.wait_tap("进入诊断标签", lambda value: value == "诊断")
+    for name, expected in (("home.internal", "需要写成 <服务>.home.internal"), ("web.home.internal", "198.18.")):
+        device.wait_tap("聚焦 DNS 探测输入框", lambda value: value == "dns_probe_input")
+        device.shell("input", "keyevent", "KEYCODE_MOVE_END", *(["KEYCODE_DEL"] * 48))
+        type_text(device, name)
+        device.wait_tap("开始探测", lambda value: value == "探测解析")
+        wait_for(f"探测 {name} 显示“{expected}”",
+                 lambda: any(expected in value for value in ui_values(device.ui())), timeout=45)
+
+
+def check_terminal(device, home, work):
+    """R156：手机上附着 home 的 main 会话，输入的命令在 home 上生效，结束会话后列表里没有它。"""
+    proof = work / ("terminal-proof-" + secrets.token_hex(4))
+    device.shell("am", "start", "-n", f"{APP}/.MainActivity")
+    device.wait_tap("打开设备与服务", lambda value: value == "设备与服务")
+    device.wait_tap("进入终端标签", lambda value: value == "终端")
+    device.wait_tap("选择 home", lambda value: value == "home" or value.startswith("home 在线"))
+    device.wait_tap("附着或新建 main", lambda value: value == "附着或新建")
+    wait_for("终端显示已附着", lambda: "已附着" in ui_values(device.ui()), timeout=60)
+    type_text(device, f"touch {proof}")
+    device.shell("input", "keyevent", "KEYCODE_ENTER")
+    wait_for("手机上输入的命令在 home 上执行", proof.exists, timeout=30)
+    names = [item["name"] for item in home("session", "ls", "home")["sessions"]]
+    assert "main" in names, names
+    device.wait_tap("断开（会话继续运行）", lambda value: value.startswith("断开"))
+    assert "main" in [item["name"] for item in home("session", "ls", "home")["sessions"]], "断开后会话应继续运行"
+    device.wait_tap("结束会话", lambda value: value == "结束会话 main" or value == "结束会话")
+    device.wait_tap("确认结束", lambda value: value == "确认结束会话 main" or value == "确认结束")
+    wait_for("home 上的 main 会话已结束",
+             lambda: "main" not in [item["name"] for item in home("session", "ls", "home")["sessions"]], timeout=30)
 
 
 def run(args, work):
@@ -329,6 +373,10 @@ def run(args, work):
                           **{key: health[key] for key in ("connect_ms", "ttfb_ms", "total_ms", "observed_at")}},
                          ensure_ascii=False), flush=True)
         open_service(device, proof, records)
+        if args.check_dns_probe:
+            check_dns_probe(device)
+        if args.check_terminal:
+            check_terminal(device, home, work)
 
 
 def main():
@@ -343,6 +391,8 @@ def main():
     parser.add_argument("--bin", type=Path, default=ROOT / "target/release/nexus")
     parser.add_argument("--android-bin", type=Path, default=ROOT / "target/android/x86_64/nexus")
     parser.add_argument("--relay-bin", type=Path, default=ROOT / "target/release/examples/local_relay")
+    parser.add_argument("--check-dns-probe", action="store_true", help="另外验收诊断页的 DNS 解析探测（R155）")
+    parser.add_argument("--check-terminal", action="store_true", help="另外验收管理页的终端标签（R156）")
     args = parser.parse_args()
     for key in ("apk", "bin", "android_bin", "relay_bin", "sdk"):
         setattr(args, key, getattr(args, key).resolve(strict=True))

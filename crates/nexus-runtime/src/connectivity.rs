@@ -9,13 +9,14 @@ use nexus_core_proto::connectivity::{
 };
 use nexus_wire::connectivity::{
     ConnectivityCtl, ConnectivityCtlResponse, ConnectivityDiagnostics, ConnectivityEvent, ConnectivityRequest,
-    ConnectivityResponse, PeerConnectivity, ProbeReport, ReachabilityView, RelayAddSpec, RelayStatusInfo,
+    ConnectivityResponse, PeerConnectivity, ProbeReport, ProbeStep, ReachabilityView, RelayAddSpec, RelayStatusInfo,
     RendezvousAddSpec, RendezvousStatusInfo, TransitReport, TransitSessionInfo,
 };
 use std::collections::{BTreeSet, VecDeque};
 
 pub(crate) const KEY_CONNECTIVITY: &str = "connectivity-v1";
 const KEY_TRANSIT_LOCAL: &str = "transit-local-v1";
+const KEY_CONFIG_CONFLICT: &str = "connectivity-conflict-v1";
 const MAX_EVENTS: usize = 256;
 /// 探测端点在成员中继上的临时准入时长。
 const PROBE_ADMIT_MS: u64 = 60_000;
@@ -23,6 +24,10 @@ const PROBE_ADMIT_MS: u64 = 60_000;
 const TRANSIT_TTL_MS: u64 = 10 * 60_000;
 /// 后台检查连通性状态的间隔。
 const FOLLOW_EVERY: Duration = Duration::from_secs(2);
+
+/// 定期对账弥补丢失的推送；每轮只探测一小批已知成员，切换批次覆盖整个名册。
+const CONFIG_SYNC_EVERY: Duration = Duration::from_secs(10);
+const CONFIG_SYNC_FANOUT: usize = 4;
 
 /// 本机的转接服务设置（只在本机，不进签名配置）。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +39,7 @@ pub(crate) struct TransitLocal {
 #[derive(Default)]
 pub(crate) struct ConnectivityState {
     pub config: Option<SignedConnectivityConfig>,
+    config_conflict: Option<(PublicKey, u64)>,
     pub transit: TransitLocal,
     pub probes: HashMap<String, ProbeReport>,
     pub events: VecDeque<ConnectivityEvent>,
@@ -74,6 +80,7 @@ impl ConnectivityState {
     pub(crate) fn load<S: System>(system: &S) -> io::Result<Self> {
         Ok(Self {
             config: load(system, KEY_CONNECTIVITY)?,
+            config_conflict: load(system, KEY_CONFIG_CONFLICT)?,
             transit: load(system, KEY_TRANSIT_LOCAL)?.unwrap_or_default(),
             ..Self::default()
         })
@@ -102,6 +109,37 @@ fn probe_failure(report: &ProbeReport) -> String {
         Some(s) => format!("探测 {} 失败于 {}：{}", report.url, s.name, s.detail),
         None => format!("探测 {} 失败", report.url),
     }
+}
+
+/// 只在同一信任根内比较修订。最高修订发生签名分叉时，保留现状并报警，
+/// 不按回应先后任选一个分支。低修订的历史分叉不阻止采用更高的一致版本。
+fn freshest_connectivity(
+    current: Option<&SignedConnectivityConfig>,
+    candidates: impl IntoIterator<Item = SignedConnectivityConfig>,
+    root: &PublicKey,
+) -> Result<Option<SignedConnectivityConfig>, u64> {
+    let current = current.filter(|c| c.verify(root).is_ok());
+    let mut best = current.cloned();
+    let mut conflict = false;
+    for candidate in candidates {
+        if candidate.verify(root).is_err() {
+            continue;
+        }
+        match &best {
+            Some(old) if old.config.revision > candidate.config.revision => {}
+            Some(old) if old.config.revision == candidate.config.revision => {
+                conflict |= old.config != candidate.config;
+            }
+            _ => {
+                best = Some(candidate);
+                conflict = false;
+            }
+        }
+    }
+    if conflict {
+        return Err(best.expect("检测到分叉时必有候选").config.revision);
+    }
+    Ok(best.filter(|b| current.is_none_or(|c| b.config.revision > c.config.revision)))
 }
 
 impl<T: Transport, S: System> Node<T, S> {
@@ -160,6 +198,7 @@ impl<T: Transport, S: System> Node<T, S> {
             "transit.denied" => "transit.denied",
             "path.changed" => "path.changed",
             "config.applied" => "config.applied",
+            "config.revision.conflict" => "config.revision.conflict",
             _ => "connectivity",
         };
         self.record_managed_event(level, "connectivity", kind, None, self.connectivity_revision());
@@ -224,38 +263,77 @@ impl<T: Transport, S: System> Node<T, S> {
         }
     }
 
-    /// 后台：应用配置、名册成员，观察中继/碰头服务/路径的变化并记事件。
+    /// 配置对账独立等待网络，不延迟本地健康检测、路径观察或配置应用。
     pub(crate) async fn follow_connectivity(&self) {
-        // 启动时向管理设备要一次最新的连接配置（错过推送的设备补上）。
-        let mut synced = false;
+        tokio::join!(self.follow_connectivity_state(), self.follow_connectivity_sync());
+    }
+
+    async fn follow_connectivity_state(&self) {
         loop {
             self.apply_members();
             self.apply_connectivity().await;
-            if !synced {
-                synced = self.sync_connectivity_from_admin().await;
-            }
             if self.observe_connectivity() {
-                // home relay 换了：重新通告名册，对端借此丢掉经旧中继的连接、按新提示重连（R127）。
+                // home relay 换了：重新通告名册和当前地址提示（R127）。
                 let _ = self.broadcast_roster(None).await;
             }
             tokio::time::sleep(FOLLOW_EVERY).await;
         }
     }
 
-    async fn sync_connectivity_from_admin(&self) -> bool {
-        let Some(roster) = self.roster() else { return false };
-        let Some(admin) = roster.devices.iter().find(|d| d.role == DeviceRole::Admin && d.node_id != self.me()) else {
-            return true;
-        };
-        let body = Request::Connectivity(ConnectivityRequest::ConfigSync);
-        match tokio::time::timeout(REQUEST_TIMEOUT, self.request_once(admin.node_id, Proto::Rpc, Principal::Device, body)).await {
-            Ok(Ok((Response::Connectivity(ConnectivityResponse::Config(Some(cfg))), _))) => {
-                let _ = self.adopt_connectivity(&cfg);
-                true
+    async fn follow_connectivity_sync(&self) {
+        let mut offset = 0;
+        // 用设备标识稳定错峰，避免启动或断网恢复后同时发起对账。
+        let cadence = CONFIG_SYNC_EVERY + Duration::from_millis(u64::from(self.me().0[0]) * 4);
+        loop {
+            let root = self.trust.borrow().root;
+            if let (Some(roster), Some(root)) = (self.roster(), root) {
+                let me = self.me();
+                let peers: Vec<_> = roster.devices.iter().filter(|d| d.node_id != me).collect();
+                if !peers.is_empty() {
+                    let start = offset % peers.len();
+                    let count = peers.len().min(CONFIG_SYNC_FANOUT);
+                    offset = (start + count) % peers.len();
+                    let results = join_all((0..count).map(|index| {
+                        let peer = peers[(start + index) % peers.len()].node_id;
+                        async move {
+                            let body = Request::Connectivity(ConnectivityRequest::ConfigSync);
+                            tokio::time::timeout(REQUEST_TIMEOUT, self.request_once(peer, Proto::Rpc, Principal::Device, body)).await
+                        }
+                    })).await;
+                    let candidates = results.into_iter().filter_map(|reply| match reply {
+                        Ok(Ok((Response::Connectivity(ConnectivityResponse::Config(Some(config))), _))) => Some(config),
+                        _ => None,
+                    });
+                    match freshest_connectivity(self.signed_connectivity().as_ref(), candidates, &root) {
+                        Ok(Some(config)) => { let _ = self.adopt_connectivity(&config); }
+                        Ok(None) => {}
+                        Err(revision) if self.trust.borrow().root == Some(root) => self.note_config_conflict(root, revision),
+                        Err(_) => {}
+                    }
+                }
             }
-            Ok(Ok(_)) => true,
-            _ => false,
+            tokio::time::sleep(cadence).await;
         }
+    }
+
+    fn conflicting_config_revision(&self, root: PublicKey) -> Option<u64> {
+        self.connectivity.borrow().config_conflict.filter(|(key, _)| *key == root).map(|(_, revision)| revision)
+    }
+
+    /// 只有已验证的根签名确认分叉时才进入冻结状态。已经观测到的分叉不会因为
+    /// 下一批候选只返回其中一份配置，或节点重启，而被误认为已解决。
+    fn note_config_conflict(&self, root: PublicKey, revision: u64) {
+        if self.conflicting_config_revision(root).is_some_and(|known| known >= revision) {
+            return;
+        }
+        let conflict = (root, revision);
+        self.connectivity.borrow_mut().config_conflict = Some(conflict);
+        let persisted = save(&self.system, KEY_CONFIG_CONFLICT, &conflict);
+        let detail = match persisted {
+            Ok(()) => format!("发现同一根签名的修订 {revision} 存在不同配置；保留现有版本"),
+            Err(e) => format!("修订 {revision} 冲突记录持久化失败（本次运行仍拒绝该修订）：{e}"),
+        };
+        self.record_connectivity_event("config.revision.conflict", None, None, None, "failed", Some(detail));
     }
 
     /// 返回 home relay 是否换了。
@@ -326,8 +404,17 @@ impl<T: Transport, S: System> Node<T, S> {
     /// 收到别的设备推来的连接配置：只靠根签名证明自己。
     pub(crate) fn adopt_connectivity(&self, candidate: &SignedConnectivityConfig) -> Result<(), WireError> {
         let root = self.trust.borrow().root.ok_or_else(|| err(ErrorCode::InvalidState, "本机还没有加入任何网络"))?;
-        let current = self.signed_connectivity();
+        let current = self.signed_connectivity().filter(|c| c.verify(&root).is_ok());
+        if current.as_ref().is_some_and(|c| c.config.revision == candidate.config.revision && c.config != candidate.config) {
+            candidate.verify(&root).map_err(|e| err(ErrorCode::InvalidInput, e.to_string()))?;
+            self.note_config_conflict(root, candidate.config.revision);
+            let detail = format!("发现修订 {} 的根签名配置互相冲突，保留现有配置", candidate.config.revision);
+            return Err(err(ErrorCode::InvalidInput, detail));
+        }
         candidate.accept_update(current.as_ref(), &root).map_err(|e| err(ErrorCode::InvalidInput, e.to_string()))?;
+        if self.conflicting_config_revision(root).is_some_and(|revision| candidate.config.revision <= revision) {
+            return Err(err(ErrorCode::InvalidInput, "连接配置的修订尚未越过已记录的根签名冲突"));
+        }
         save(&self.system, KEY_CONNECTIVITY, candidate).map_err(internal)?;
         self.connectivity.borrow_mut().config = Some(candidate.clone());
         Ok(())
@@ -344,7 +431,8 @@ impl<T: Transport, S: System> Node<T, S> {
             .connectivity_config()
             .unwrap_or_else(|| ConnectivityConfig::empty(root.public(), roster.version, self.system.now()));
         change(&mut config)?;
-        config.revision += 1;
+        config.revision = config.revision.max(self.conflicting_config_revision(root.public()).unwrap_or(0))
+            .checked_add(1).ok_or_else(|| err(ErrorCode::InvalidInput, "连接配置修订号已到上限"))?;
         config.roster_version = roster.version;
         config.issued_at = self.system.now();
         config.network_root = root.public();
@@ -1013,16 +1101,89 @@ impl<T: Transport, S: System> Node<T, S> {
     /// 探测一个中继；成员中继先请提供它的设备临时准入两个探测端点。
     async fn probe_relay_candidate(&self, target: &str, url: &str, served_by: Option<NodeId>) -> ProbeReport {
         let seeds = [self.random_seed(), self.random_seed()];
+        let mut admit_step: Option<ProbeStep> = None;
         if let Some(server) = served_by.filter(|s| *s != self.me()) {
-            let keys = seeds.iter().map(|s| NodeId(SecretKey::from_seed(*s).public().0)).collect();
-            let body = Request::Connectivity(ConnectivityRequest::RelayProbeAdmit { relay_id: target.into(), keys, ttl_ms: PROBE_ADMIT_MS });
-            let _ = tokio::time::timeout(REQUEST_TIMEOUT, self.request_once(server, Proto::Rpc, Principal::Device, body)).await;
+            let keys: Vec<NodeId> = seeds.iter().map(|s| NodeId(SecretKey::from_seed(*s).public().0)).collect();
+            let started = self.system.now();
+            let mut admit_err: Option<String> = None;
+            for attempt in 0..2 {
+                let body = Request::Connectivity(ConnectivityRequest::RelayProbeAdmit {
+                    relay_id: target.into(),
+                    keys: keys.clone(),
+                    ttl_ms: PROBE_ADMIT_MS,
+                });
+                match tokio::time::timeout(
+                    REQUEST_TIMEOUT,
+                    self.request_once(server, Proto::Rpc, Principal::Device, body),
+                )
+                .await
+                {
+                    Ok(Ok((Response::Connectivity(ConnectivityResponse::ProbeAdmitted { .. }), _))) => {
+                        admit_err = None;
+                        break;
+                    }
+                    Ok(Ok((Response::Error(e), _))) => {
+                        admit_err = Some(format!("对方拒绝准入：{}", e.message));
+                        break;
+                    }
+                    Ok(Ok((other, _))) => {
+                        admit_err = Some(format!("对方返回意外响应：{other:?}"));
+                        break;
+                    }
+                    Ok(Err(e)) => {
+                        admit_err = Some(format!("发送准入请求失败：{e}"));
+                    }
+                    Err(_) => {
+                        admit_err = Some("等待准入响应超时".into());
+                    }
+                }
+                if attempt == 0 {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            }
+            let elapsed_ms = Some(self.system.now().0.saturating_sub(started.0).min(u32::MAX as u64) as u32);
+            if let Some(reason) = admit_err {
+                let step = ProbeStep {
+                    name: "admit".into(),
+                    ok: false,
+                    elapsed_ms,
+                    detail: format!("准入失败（{}）：{reason}", server.short()),
+                };
+                let report = ProbeReport {
+                    kind: "relay".into(),
+                    target: target.into(),
+                    url: url.into(),
+                    ok: false,
+                    steps: vec![step],
+                    rtt_ms: None,
+                    at: self.system.now(),
+                };
+                self.connectivity.borrow_mut().probes.insert(target.to_string(), report.clone());
+                self.record_connectivity_event(
+                    "relay.candidate.unhealthy",
+                    Some(server),
+                    Some("relay"),
+                    Some(target.into()),
+                    "failed",
+                    Some(probe_failure(&report)),
+                );
+                return report;
+            }
+            admit_step = Some(ProbeStep {
+                name: "admit".into(),
+                ok: true,
+                elapsed_ms,
+                detail: format!("已准入探测端点（{}）", server.short()),
+            });
         } else if served_by == Some(self.me()) {
             let keys: Vec<NodeId> = seeds.iter().map(|s| NodeId(SecretKey::from_seed(*s).public().0)).collect();
             self.transport.admit_probe(&keys, PROBE_ADMIT_MS);
         }
         let probe = self.transport.probe_relay(url, seeds).await;
-        let report = probe_report("relay", target, url, probe, self.system.now());
+        let mut report = probe_report("relay", target, url, probe, self.system.now());
+        if let Some(step) = admit_step {
+            report.steps.insert(0, step);
+        }
         self.connectivity.borrow_mut().probes.insert(target.to_string(), report.clone());
         if !report.ok {
             self.record_connectivity_event("relay.candidate.unhealthy", None, Some("relay"), Some(target.into()), "failed", Some(probe_failure(&report)));
@@ -1358,6 +1519,47 @@ mod tests {
         assert!(relay_dialable(&c, &[[192, 168, 1, 9]]).is_some());
         c.scope = RelayScope::Wan;
         assert!(relay_dialable(&c, &[]).is_none());
+    }
+
+    fn signed_config(root: &SecretKey, revision: u64, issued_at: u64) -> SignedConnectivityConfig {
+        let mut config = ConnectivityConfig::empty(root.public(), 1, Timestamp(issued_at));
+        config.revision = revision;
+        config.sign(root)
+    }
+
+    // covers: R126
+    #[test]
+    fn sync_selects_highest_valid_revision_and_never_regresses() {
+        let root = SecretKey::from_seed([31; 32]);
+        let wrong_root = SecretKey::from_seed([32; 32]);
+        let current = signed_config(&root, 2, 1);
+        let stale = signed_config(&root, 1, 1);
+        let newest = signed_config(&root, 4, 1);
+        let mut forged = signed_config(&root, 3, 1);
+        forged.config.revision = 100;
+        let old_epoch = signed_config(&wrong_root, 99, 1);
+
+        assert_eq!(
+            freshest_connectivity(Some(&current), [stale.clone(), old_epoch.clone(), newest.clone(), forged], &root.public()),
+            Ok(Some(newest.clone()))
+        );
+        assert_eq!(freshest_connectivity(Some(&current), [stale, current.clone()], &root.public()), Ok(None));
+        assert_eq!(freshest_connectivity(Some(&old_epoch), [newest.clone()], &root.public()), Ok(Some(newest)));
+    }
+
+    // covers: R126
+    #[test]
+    fn sync_rejects_conflicting_highest_signed_revision() {
+        let root = SecretKey::from_seed([31; 32]);
+        let current = signed_config(&root, 2, 1);
+        let a = signed_config(&root, 3, 1);
+        let b = signed_config(&root, 3, 2);
+        let resolved = signed_config(&root, 4, 3);
+
+        assert_eq!(freshest_connectivity(Some(&current), [a.clone(), b.clone()], &root.public()), Err(3));
+        assert_eq!(freshest_connectivity(Some(&current), [b.clone(), a.clone()], &root.public()), Err(3));
+        assert_eq!(freshest_connectivity(Some(&a), [b.clone()], &root.public()), Err(3));
+        assert_eq!(freshest_connectivity(Some(&current), [a, b, resolved.clone()], &root.public()), Ok(Some(resolved)));
     }
 
     #[test]

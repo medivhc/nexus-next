@@ -1,0 +1,91 @@
+name: management-desktop
+
+# 构建 Tauri 桌面管理界面（apps/nexus-management）的 Windows exe 与 Linux 二进制。
+# 手动触发，或 v* tag 发布时自动运行并上传到对应 Release。
+
+on:
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: management UI (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            extension: ""
+            asset: nexus-management-linux-x86_64
+          - os: windows-2025
+            extension: ".exe"
+            asset: nexus-management-windows-x86_64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            apps/nexus-management/src-tauri -> target
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/nexus-management/package-lock.json
+      - name: Install Linux desktop dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libssl-dev libxdo-dev \
+            libayatana-appindicator3-dev librsvg2-dev
+      - name: Build Tauri application
+        run: |
+          npm --prefix apps/nexus-management ci
+          npm --prefix apps/nexus-management run tauri build -- --no-bundle
+      - name: Smoke check (desktop window starts with an independent daemon)
+        run: |
+          cargo build --locked --release -p nexus-cli --bin nexus
+          check=(python tools/product_v1_desktop_check.py
+            --bin "target/release/nexus${{ matrix.extension }}"
+            --app "apps/nexus-management/src-tauri/target/release/nexus-management${{ matrix.extension }}")
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            sudo apt-get install -y xvfb openbox xdotool
+            xvfb-run -a "${check[@]}"
+          else
+            "${check[@]}"
+          fi
+      - name: Package artifact
+        run: |
+          dir="nexus-management-${{ matrix.asset }}"
+          mkdir -p "$dir"
+          cp "apps/nexus-management/src-tauri/target/release/nexus-management${{ matrix.extension }}" "$dir/"
+          if [ -f target/release/nexus${{ matrix.extension }} ]; then
+            cp target/release/nexus${{ matrix.extension }} "$dir/"
+          fi
+          if [ -f README.md ]; then cp README.md "$dir/"; fi
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            powershell -Command "Compress-Archive -Path '$dir' -DestinationPath '${{ matrix.asset }}.zip' -Force"
+          else
+            tar czf "${{ matrix.asset }}.tar.gz" "$dir"
+          fi
+      - name: Upload artifact (always, for manual fetch)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}.*
+          if-no-files-found: error
+      - name: Attach to release
+        if: github.event_name == 'release'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ matrix.asset }}.*

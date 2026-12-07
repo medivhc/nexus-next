@@ -5,6 +5,7 @@ import type { Device } from "./api";
 import type {
   AppSelector, EventLevel, FlowPage, ManagedCapabilities, ManagedEvents, ManagedServiceHealth, ManagedState,
   ManagementScope, PolicyField, PolicyOperation, PolicyPreview, PolicySnapshot, RouteAction, StateView,
+  PolicyStatus,
 } from "./managed-types";
 import { milliseconds, observationTime, pathKind, ServiceDiagnostics } from "./shared/ServiceDiagnostics";
 import { Response, useRequest } from "./shared/request";
@@ -34,7 +35,7 @@ const levels: Record<EventLevel, string> = { info: "信息", warning: "警告", 
 const platformNames = { linux: "Linux", android: "Android", other: "其他" };
 const transportTypes: Record<string, string> = { wifi: "Wi-Fi", cellular: "蜂窝", ethernet: "有线", other: "其他" };
 const policyFields: Record<PolicyField, string> = {
-  domain_route: "域名路由", cidr_route: "CIDR 路由", dns_rules: "DNS 规则", exit_policies: "出口约束", application_routes: "应用分流",
+  domain_route: "域名路由", cidr_route: "CIDR 路由", dns_rules: "DNS 规则", exit_policies: "出口约束", application_routes: "应用分流", app_domain_routes: "应用内按域名分流",
 };
 const routeActions: Record<RouteAction, string> = {
   direct: "直连", reject: "拒绝", exit: "Nexus 出口", socks5: "SOCKS5 上游", policy: "出口策略", adaptive: "自适应选路",
@@ -417,6 +418,7 @@ function PolicyPanel({ device, capabilities }: { device: string; capabilities?: 
     </>}</Response>
     {draft && <div className="managed-policy-editor">
       {capabilities?.app_routing.selectors.length ? <AppRuleEditor device={device} text={draft.text}
+        crossRules={capabilities.policy_fields.includes("app_domain_routes")}
         disabled={busy || stale || !canWrite} onChange={(text) => loadDraft(text, draft.baseline)} /> : null}
       <label className="field">候选策略 JSON
         <textarea rows={10} spellCheck={false} value={draft.text} disabled={busy}
@@ -464,9 +466,11 @@ function PolicyPanel({ device, capabilities }: { device: string; capabilities?: 
   </section>;
 }
 
-function AppRuleEditor({ device, text, disabled, onChange }: {
-  device: string; text: string; disabled: boolean; onChange: (text: string) => void;
+function AppRuleEditor({ device, text, crossRules, disabled, onChange }: {
+  device: string; text: string; crossRules: boolean; disabled: boolean; onChange: (text: string) => void;
 }) {
+  const [scope, setScope] = useState("");
+  const [exitDevice, setExitDevice] = useState("");
   const apps = useRequest(() => query("managed_state", { device, view: "applications", limit: 50 }), [device]);
   const state = apps.value?.state;
   const observed = state && "applications" in state ? state.applications.apps : [];
@@ -481,7 +485,9 @@ function AppRuleEditor({ device, text, disabled, onChange }: {
   }
   const selector = observed.find((app) => JSON.stringify(app.selector) === selected)?.selector;
   const options = Object.keys(config?.exit_policies ?? {});
-  const canSet = config && selector && (outbound === "direct" || outbound === "reject" || options.includes(outbound.slice(7)));
+  const target = scope.trim();
+  const canSet = config && selector && (!target || crossRules)
+    && (outbound === "direct" || outbound === "reject" || (outbound === "exit" && exitDevice.trim() !== "") || options.includes(outbound.slice(7)));
   return <div className="actions">
     <label className="field">应用或受管服务
       <select value={selected} disabled={disabled || !observed.length} onChange={(event) => setSelected(event.target.value)}>
@@ -489,16 +495,33 @@ function AppRuleEditor({ device, text, disabled, onChange }: {
         {observed.map((app) => <option key={JSON.stringify(app.selector)} value={JSON.stringify(app.selector)}>{appName(app.selector)}</option>)}
       </select>
     </label>
+    <label className="field">只对这些目标（可选）
+      <input value={scope} disabled={disabled || !crossRules} maxLength={253}
+        placeholder={crossRules ? "example.com 或 203.0.113.0/24，留空表示整个应用" : "目标版本较旧，不支持应用内按域名"}
+        onChange={(event) => setScope(event.target.value)} />
+    </label>
     <label className="field">应用出口
       <select value={outbound} disabled={disabled} onChange={(event) => setOutbound(event.target.value)}>
         <option value="direct">直连</option>
         <option value="reject">拒绝</option>
+        <option value="exit">指定出口设备</option>
         {options.map((option) => <option key={option} value={`policy:${option}`}>{option}</option>)}
       </select>
     </label>
+    {outbound === "exit" && <label className="field">出口设备
+      <input value={exitDevice} disabled={disabled} maxLength={128} onChange={(event) => setExitDevice(event.target.value)} />
+    </label>}
     <button type="button" disabled={disabled || !canSet} onClick={() => {
       if (!config || !selector) return;
-      const route = outbound === "direct" ? "Direct" : outbound === "reject" ? "Reject" : { Policy: outbound.slice(7) };
+      const route = outbound === "direct" ? "Direct" : outbound === "reject" ? "Reject"
+        : outbound === "exit" ? { Exit: exitDevice.trim() } : { Policy: outbound.slice(7) };
+      if (target) {
+        const [net, prefix] = target.split("/");
+        const matcher = prefix !== undefined ? { Cidr: { net, prefix: Number(prefix) } } : { Domain: target.toLowerCase() };
+        const cross = [...(config.app_domain_routes ?? []), { selector, matcher, outbound: route }];
+        onChange(JSON.stringify({ ...config, app_domain_routes: cross }, null, 2));
+        return;
+      }
       const appRoutes = (config.app_routes ?? []).filter((rule) => JSON.stringify(rule.selector) !== selected);
       appRoutes.push({ selector, action: { route } });
       onChange(JSON.stringify({ ...config, app_routes: appRoutes }, null, 2));
@@ -506,9 +529,19 @@ function AppRuleEditor({ device, text, disabled, onChange }: {
   </div>;
 }
 
-function LocalConfirmation() {
+/** R153：本机当前生效的策略版本与管理来源。 */
+function policySourceText(status: PolicyStatus) {
+  const { source } = status;
+  if (source.kind === "default") return "默认策略（还没有修改或下发过）";
+  if (source.kind === "local") return "本机修改";
+  return `由管理设备 ${source.name ?? source.publisher.slice(0, 8)} 下发`;
+}
+
+export function LocalConfirmation() {
   const [reload, setReload] = useState(0);
   const pending = useRequest(() => query("managed_policy_pending", {}), [reload]);
+  const status = useRequest(() => query("managed_policy_status", {}), [reload]);
+  const publisherName = status.value?.policy_status.pending?.publisher_name;
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState("");
   const [result, setResult] = useState<PolicyOperation>();
@@ -518,9 +551,12 @@ function LocalConfirmation() {
       <h2>本机 VPN 确认</h2>
       <button type="button" disabled={busy} onClick={() => setReload((n) => n + 1)}>读取待确认变更</button>
     </div>
+    {status.value && <p className="muted" role="note">
+      当前生效：版本 {status.value.policy_status.active_revision} · {policySourceText(status.value.policy_status)}
+    </p>}
     <Response state={pending}>{({ pending: request }) => request ? <>
       <dl className="facts">
-        <dt>发布节点</dt><dd><code>{request.publisher}</code></dd>
+        <dt>发布节点</dt><dd>{publisherName ? <>{publisherName} <code>{request.publisher.slice(0, 8)}</code></> : <code>{request.publisher}</code>}</dd>
         <dt>操作标识</dt><dd><code>{request.operation_id}</code></dd>
         <dt>基础版本</dt><dd>{request.preview.expected_revision}</dd>
         <dt>接管变更</dt><dd>{request.confirmed ? "本机已批准，等待 VPN 生效" : "重建 VPN，扩大应用接管范围"}</dd>

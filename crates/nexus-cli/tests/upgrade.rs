@@ -79,7 +79,7 @@ scenario! {
     sim: (pending "要真的换二进制"),
     real: yes,
     run: |w: World| async move {
-        w.cli_ok("home", &["init", "--name", "home"]).await;
+        w.cli_ok("home", &["init", "--skip-recovery-check", "--name", "home"]).await;
         let exe = w.use_own_binary("home", &["--local-only"]).await;
         let original = std::fs::read(&exe).unwrap();
         let before = started_at(&w, "home").await;

@@ -2,8 +2,8 @@
 <!-- Nexus 的 Android 外壳：一个 VpnService 和完整的 N1/N2 控制界面。核心在 libnexus_android.so 里。 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="link.bewith.nexus"
-    android:versionCode="5"
-    android:versionName="0.5.0">
+    android:versionCode="10"
+    android:versionName="0.6.4">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
@@ -22,15 +22,26 @@
     </queries>
     <!-- 应用分流（N1）：列出已安装应用供用户选择绕过 VPN。 -->
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
-    <application android:label="Nexus" android:extractNativeLibs="true" android:allowBackup="false">
+    <application
+        android:label="Nexus"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher"
+        android:extractNativeLibs="true"
+        android:allowBackup="false">
         <activity
             android:name=".MainActivity"
             android:exported="true"
             android:launchMode="singleTop"
-            android:windowSoftInputMode="adjustResize">
+            android:windowSoftInputMode="adjustPan">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="nexus" android:host="join" />
             </intent-filter>
         </activity>
         <!-- 自动化脚本的入口（adb shell am start -n link.bewith.nexus/.Automation ...）：只有持有 DUMP 权限的

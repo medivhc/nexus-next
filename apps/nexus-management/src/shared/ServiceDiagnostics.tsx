@@ -106,7 +106,12 @@ export function ServiceDiagnostics({ data }: { data: ServiceDiagnosticsData }) {
           <>
             <div className="metric-cell">
               <dt>HTTP 首字节耗时</dt>
-              <dd className={ttfbMs === "未测" ? "metric-value is-unmeasured" : "metric-value mono"}>{ttfbMs}</dd>
+              <dd
+                className={ttfbMs === "未测" ? "metric-value is-unmeasured" : "metric-value mono"}
+                title={ttfbMs === "未测" && health?.probeType && health.probeType !== "http_head" ? "仅 HTTP 探测提供" : undefined}
+              >
+                {ttfbMs}
+              </dd>
             </div>
             <div className="metric-cell">
               <dt>HTTP 总耗时</dt>

@@ -11,6 +11,8 @@
   （追加 --local-only：只用本机回环地址，不用公共中继和地址发现），等它就绪再继续。
 - `<加入码>` 换成最近一次 `nexus join` 输出的（短）加入码。常驻程序用本脚本起的碰头服务（`--rendezvous`）。手册的可执行块里不能有其他 `<…>` 占位符。
 - 块里用 `&` 放到后台的程序在检查结束时全部结束。
+- 手册写的 `nexus init` / `nexus rotate-root` 是终端里的交互用法（R144 抄写回填恢复码）；本脚本没有终端，
+  按 R144 的非交互约定追加 `--skip-recovery-check`。交互路径由 tools/recovery_pty_check.py 在真实伪终端里验证。
 
 用法：tools/manual_check.py [--bin target/debug/nexus] [--manual docs/manual.md] [--keep]
 """
@@ -18,6 +20,9 @@
 import argparse
 import os
 import re
+
+# 需要回填恢复码的命令（R144）：没有终端时要显式跳过。
+RECOVERY_CMD = re.compile(r"\bnexus\s+(init|rotate-root)\b")
 import shutil
 import signal
 import subprocess
@@ -145,6 +150,7 @@ class Check:
                 if not self.join_code:
                     raise SystemExit(f"第 {no} 行的块：用到 <加入码>，但之前没有 nexus join")
                 line = line.replace("<加入码>", self.join_code)
+            line = RECOVERY_CMD.sub(lambda m: m.group(0) + " --skip-recovery-check", line) if "--skip-recovery-check" not in line else line
             left = PLACEHOLDER.findall(line.split("#", 1)[0])
             if left:
                 raise SystemExit(f"第 {no} 行的块（{dev}）：可执行块里不能有占位符 {left}：{line}")

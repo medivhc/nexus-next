@@ -29,8 +29,16 @@ fn error_kind(stderr: &str) -> String {
     json(stderr)["error"].as_str().unwrap_or_default().to_string()
 }
 
-const STATUS_KEYS: [&str; 11] = [
-    "name", "node_id", "online", "path", "role", "roster_version", "rtt_ms", "schema", "started_at_ms", "uptime_ms", "version",
+// R148 加了 capabilities、host、profile_observed_at_ms（只增不改，schema 不变）。
+const STATUS_KEYS: [&str; 14] = [
+    "capabilities", "host", "name", "node_id", "online", "path", "profile_observed_at_ms", "role", "roster_version", "rtt_ms", "schema",
+    "started_at_ms", "uptime_ms", "version",
+];
+// 查看本机时还有本机网段与监听端口自检（R149）和守护方式（R146）。
+const LOCAL_STATUS_KEYS: [&str; 19] = [
+    "capabilities", "host", "local_network", "name", "node_id", "online", "path", "profile_observed_at_ms", "role", "roster_version",
+    "rtt_ms", "schema", "started_at_ms", "supervisor", "supervisor_definition", "supervisor_linger", "supervisor_next_steps",
+    "uptime_ms", "version",
 ];
 
 scenario! {
@@ -46,7 +54,7 @@ scenario! {
         assert_eq!(out.code, 0, "stderr: {}", out.stderr);
         assert_eq!(out.stderr, "");
         let v = json(&out.stdout);
-        assert_eq!(keys(&v), STATUS_KEYS, "--json 的结构发生了变化；如果是有意的，请递增 JSON_SCHEMA");
+        assert_eq!(keys(&v), LOCAL_STATUS_KEYS, "--json 的结构发生了变化；如果是有意的，请递增 JSON_SCHEMA");
         assert_eq!(v["schema"], 2);
         assert_eq!(v["name"], "laptop");
         assert_eq!(v["online"], true);
@@ -71,7 +79,7 @@ scenario! {
     real: yes,
     run: |w: World| async move {
         let a = w.cli_ok("laptop", &["status"]).await;
-        w.cli_ok("laptop", &["init"]).await;
+        w.cli_ok("laptop", &["init", "--skip-recovery-check"]).await;
         let b = w.cli_ok("laptop", &["status"]).await;
         // 标识和启动时间不因查询或建立网络而改变
         assert_eq!(a["node_id"], b["node_id"]);
@@ -99,9 +107,9 @@ scenario! {
     real: yes,
     run: |w: World| async move {
         // When 在第一台设备上建立网络
-        let init = w.cli_ok("laptop", &["init", "--name", "laptop"]).await;
+        let init = w.cli_ok("laptop", &["init", "--skip-recovery-check", "--name", "laptop"]).await;
         // Then 得到根身份和一次性的恢复码
-        assert_eq!(keys(&init), ["name", "node_id", "recovery_code", "root", "schema"]);
+        assert_eq!(keys(&init), ["name", "node_id", "recovery_check", "recovery_code", "root", "schema"]);
         let rc = init["recovery_code"].as_str().unwrap();
         assert!(rc.len() == 64 && rc.bytes().all(|b| b.is_ascii_hexdigit()));
         assert_ne!(init["root"], init["node_id"], "根身份和设备身份必须是两把不同的密钥");
@@ -111,7 +119,7 @@ scenario! {
         assert_eq!(me["roster_version"], 1);
         assert_eq!(devices(&w.cli_ok("laptop", &["ls"]).await), [("laptop".into(), true)]);
         // And 不能再建一次
-        let again = w.cli("laptop", &["init", "--json"]).await;
+        let again = w.cli("laptop", &["init", "--skip-recovery-check", "--json"]).await;
         assert_eq!(again.code, 106);
         assert_eq!(error_kind(&again.stderr), "invalid_state");
     },
@@ -145,7 +153,7 @@ scenario! {
     nodes: ["laptop", "home"],
     real: yes,
     run: |w: World| async move {
-        w.cli_ok("laptop", &["init", "--name", "laptop"]).await;
+        w.cli_ok("laptop", &["init", "--skip-recovery-check", "--name", "laptop"]).await;
         // Given home 先后生成了三个加入码（刚被换下的上一个码有宽限期，见 JOIN_CODE_GRACE_MS）
         let a = w.cli_ok("home", &["join"]).await["code"].as_str().unwrap().to_string();
         let _graced = w.cli_ok("home", &["join"]).await["code"].as_str().unwrap().to_string();
@@ -481,7 +489,7 @@ scenario! {
     nodes: ["laptop"],
     real: yes,
     run: |w: World| async move {
-        w.cli_ok("laptop", &["init", "--name", "laptop"]).await;
+        w.cli_ok("laptop", &["init", "--skip-recovery-check", "--name", "laptop"]).await;
         let out = w.cli("laptop", &["exec", "laptop", "--", "echo", "hi"]).await;
         assert_eq!((out.code, out.stdout.as_str()), (0, "hi\n"), "stderr: {}", out.stderr);
     },
@@ -532,7 +540,7 @@ scenario! {
     nodes: ["laptop", "home", "office"],
     real: yes,
     run: |w: World| async move {
-        w.cli_ok("laptop", &["init"]).await;
+        w.cli_ok("laptop", &["init", "--skip-recovery-check"]).await;
         let home = w.cli_ok("home", &["join"]).await;
         let office = w.cli_ok("office", &["join"]).await;
         let home_args = ["device", "approve", home["code"].as_str().unwrap(), "--name", "home"];

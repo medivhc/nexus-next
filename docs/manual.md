@@ -117,7 +117,25 @@ agent 和网页登录只能用授权里写明的。经过一台设备的每次�
 
 管理设备是整个网络唯一能改名册的地方。`nexus init` 输出的**恢复码就是网络根密钥本身**（十六进制），只显示这一次。
 
-恢复码要离线保存（打印出来或记在密码管理器里）。管理设备丢失或数据目录损坏时，现有的设备照常互相访问
+恢复码要离线保存（打印出来或记在离线的密码管理器里），**不要存进 Vault**：`nexus vault put` 认出内容是本网络的恢复码时会拒绝（R145），
+否则任何一台被授权设备失陷都等于整个网络失陷。
+
+在终端里运行 `nexus init`（或 `nexus rotate-root`）时，显示恢复码后会请你抄好、按回车（屏幕清除），再照着抄写的副本输入一遍确认；
+不一致可以重试；怀疑副本抄错时在提示处输入 `show` 重新显示恢复码订正副本（仍要回填正确才算确认）。
+放弃也不影响建网：之后手里有副本就用 `nexus recovery confirm`（从标准输入读）补做确认，没有可靠副本就立即 `nexus rotate-root` 换一个新的恢复码（R144）。
+在脚本里或带 `--json` 运行时不会提示输入，必须显式加 `--skip-recovery-check` 并自己保存输出里的 `recovery_code`，否则拒绝运行、什么都不改。
+管理设备上的 `nexus status` 显示恢复码是否已确认抄写和最近一次生成时间，没有确认时给出下一步命令；`nexus doctor` 也把它列为一项检查（未确认为警告）。
+
+> **升级注意**：从这个版本起，脚本、CI、容器入口里没有终端（或带 `--json`）运行的 `nexus init` / `nexus rotate-root`
+> 必须加 `--skip-recovery-check`，否则以退出码 102 拒绝、什么都不改；错误信息里直接给出可复制的修复命令。
+> 旧版本不认识这个参数：要同时兼容新旧版本，可以先看 `nexus init --help` 里有没有它。
+
+```sh
+nexus init --skip-recovery-check --json    # 自动化：显式跳过抄写校验
+nexus recovery confirm < 抄写.txt           # 事后确认；成功后 nexus status 显示“已确认抄写”
+```
+
+管理设备丢失或数据目录损坏时，现有的设备照常互相访问
 （它们有名册），只是没有设备能改名册了。这时在**网络里任何一台还在的设备**上：
 
 ```sh
@@ -131,7 +149,7 @@ nexus device revoke laptop               # 再把丢了的那台移出名册
   要撤销其中一个，在用过它的设备上 `nexus audit --json` 找到它的 `agent_id`，再 `nexus agent revoke <agent_id>`。
 - 恢复码不属于这个网络、格式不对、本机已经是管理设备、或本机还不属于任何网络时，什么都不改并说明原因。
 - **网络里一台设备都不剩时，恢复码没有用处**：重新 `nexus init` 建一个网络。
-- 恢复码（或者原来的管理设备）落到别人手里，等于网络被接管：目前还不能更换根密钥，只能重新建网络。
+- 恢复码（或者原来的管理设备）落到别人手里，等于网络被接管：在管理设备上 `nexus rotate-root` 轮换根密钥（R75），旧恢复码立即失效。
 
 ## 3. 从零开始：三台设备
 
@@ -152,7 +170,7 @@ nexus daemon --name laptop &
 nexus init
 ```
 
-`init` 会输出恢复码，离线保存好（第 2 节）。
+`init` 会输出恢复码，并请你抄好后回填一遍确认；离线保存好（第 2 节）。
 
 ### 第二步：加入 home 和 vps
 
@@ -338,32 +356,45 @@ nexus daemon --name home
 连中继和地址发现服务时，除了内置的根证书，还信任 `$SSL_CERT_FILE` 指的证书包（没设就用系统的，如 `/etc/ssl/certs/ca-certificates.crt`）：
 企业代理或沙箱的出站代理换了证书时也连得上。
 
-### 开机自启（systemd）
+### 开机自启与异常重启（`nexus daemon install`）
 
-以你自己的账号运行（终端会话里的 shell 是这个账号的）。`~/.config/systemd/user/nexus.service`：
-
-```ini
-[Unit]
-Description=Nexus
-After=network-online.target
-
-[Service]
-ExecStart=/usr/local/bin/nexus daemon --name home
-Restart=on-failure
-# 只结束常驻程序本身：终端会话的持有进程要在重启服务时留下来
-KillMode=process
-
-[Install]
-WantedBy=default.target
-```
+把常驻程序交给系统的服务管理器（R146）：开机或登录时启动，崩溃、被 `kill` 结束后自动拉起。
+`install` 后面的参数就是常驻程序的启动参数，和直接运行 `nexus daemon` 时一样：
 
 ```sh
-systemctl --user daemon-reload
-systemctl --user enable --now nexus
-loginctl enable-linger $USER            # 没有登录时也运行
+nexus daemon install --name home --relay-only      # 当前账号下（默认，等同 --user）
+sudo nexus --data-dir /var/lib/nexus daemon install --system --name vps --anchor bewith.link   # 系统级（锚点、完整节点）
+nexus daemon status                                # 守护方式、定义文件、运行状态与记录的启动命令
+nexus daemon uninstall                             # 停止并移除（装了两种时加 --user 或 --system）
 ```
 
-锚点和完整节点要 root，写成系统服务（`/etc/systemd/system/nexus.service`，`ExecStart` 里加 `--data-dir /var/lib/nexus`）。
+三个命令都支持 `--json`。安装时记录当前 `nexus` 可执行文件的绝对路径和数据目录（`--data-dir <绝对路径>`），
+所以先把 `nexus` 放到固定位置（例如 `/usr/local/bin`）再安装；`nexus upgrade` 原地换二进制，路径不变，不用重装。
+参数会先按 `nexus daemon` 的语法检查，不对就不安装。重复安装是安全的：参数没变时不重启正在运行的常驻程序，
+参数变了就更新定义并重启。
+
+已经有一个前台运行的 `nexus daemon` 时（最常见：先手动跑起来试用，再决定装成服务），`install` 会拒绝并说明
+（退出码 106）：先在它的终端按 Ctrl+C 结束它，或者加 `--replace`，由 `install` 请它退出后交给服务
+（`nexus daemon install --replace --name home`；Windows 上要先手动结束）。服务管理器的命令失败时，
+`install` 把服务定义和安装记录恢复成安装前的样子，并在错误信息里写明“已回滚”。
+
+| 系统 | 守护方式 | 定义文件 | 重启策略 |
+| --- | --- | --- | --- |
+| Linux（默认） | `systemd-user` | `~/.config/systemd/user/nexus.service` | `Restart=always`，5 秒后重启 |
+| Linux `--system`（要 root） | `systemd-system` | `/etc/systemd/system/nexus.service` | 同上，开机启动 |
+| macOS | `launchd` | `~/Library/LaunchAgents/link.bewith.nexus.plist`（`--system`：`/Library/LaunchDaemons/`） | `KeepAlive`，日志写到数据目录的 `daemon.log` |
+| Windows | `schtasks` | 计划任务 `Nexus`（XML 在 `%APPDATA%\nexus\autostart\`） | 登录时启动（`--system`：开机、以 SYSTEM 运行，要管理员）；每 5 分钟检查一次，常驻程序没在运行就重新启动 |
+
+systemd 单元保留 `KillMode=process`：只结束常驻程序本身，终端会话的持有进程在重启服务时留下来。
+用户级 systemd 服务只在你登录期间运行。无头服务器上没有登录会话，`install`、`nexus daemon status`、`nexus status`
+和 `nexus doctor` 会给出可以直接复制的下一步 `loginctl enable-linger <你的账号>`（不会自动执行）。
+用 `systemctl --user stop nexus` 这类服务管理器的命令主动停下的不会被拉起。
+
+`nexus status` 里的「守护方式」一行（JSON 的 `supervisor`）显示本机装的是哪一种：`systemd-user`、`systemd-system`、
+`launchd`、`schtasks`，或者没有。`nexus doctor` 里也有一项 `supervisor`：没有守护或没开 linger 时是提示（INFO），不影响结论。
+
+只想看会生成什么、不想动系统时：`NEXUS_SERVICE_MANAGER_DRY_RUN=1 nexus daemon install --name home` 照常写定义文件，
+但不调用 `systemctl`/`launchctl`/`schtasks`，只列出会执行的命令；再加 `NEXUS_AUTOSTART_DIR=<目录>` 把定义文件写到别处。
 
 ### 升级
 
@@ -716,6 +747,31 @@ nexus route rm 1
 
 按编号从小到大，第一条匹配的规则生效，都不匹配时直连。被拒绝时 SOCKS5 回应「规则不允许」，HTTP 代理回应 403。
 规则对本机的统一入口和完整节点生效。
+
+### 应用内按域名分流（R150、R151）
+
+只让某个应用访问某些域名/地址段时走指定出口，这个应用的其他流量和其他应用都不受影响：
+
+```sh
+nexus route app add browser.service --domain example.com --via home   # Linux 受管服务 browser.service
+nexus route app ls                                                    # captured=false 表示本机此刻没有接管它，暂不生效
+nexus route explain www.example.com:443 --app browser.service         # 命中哪条、第几层
+nexus route audit                                                     # 也检查被全局拒绝/出口策略挡住的应用规则
+nexus route app rm 1
+```
+
+优先级从高到低共四层：① `.internal` 服务与全局的拒绝/出口策略（R107）规则——应用规则绕不过；② 应用内规则（第一条匹配的生效）；
+③ 应用的整体出口（远程策略的 `app_routes`，Android 上还有应用里设的按应用出口）；④ 其余全局规则与默认出站。
+
+- 应用要能被认出来：Linux 上是用 `nexus daemon --managed-service browser.service=/run/netns/browser` 放进独占网络命名空间的受管服务；
+  Android 上（10 及以上）由管理设备远程下发策略里的 `app_domain_routes`（`nexus manage policy preview/apply`，或管理界面“联网策略”里
+  选应用后填“只对这些目标”），该应用会被按应用接管，首次需要在手机上确认重建 VPN。被接管却认不出归属的连接一律拒绝。
+- **域名规则依赖系统 DNS**：应用必须用 Nexus 的名字服务（`198.18.0.2`）解析才能按域名命中。浏览器打开了内置的“安全 DNS / DoH”时，
+  Nexus 只看得到目标 IP，域名规则命不中——请在浏览器里关闭安全 DNS，或改用 `--cidr` 地址段规则。
+- 目标设备版本较旧（协议 19.12 及以前）时，预检会说明要升级哪台设备，不会悄悄丢掉这些规则。
+- 改坏了用 `nexus route rollback`：每次 `route app add/rm`（以及 `route import`）之前都会自动保存全局规则和应用规则的上一版快照，
+  回滚两者一起恢复。远程下发的策略用 `nexus manage policy <设备> --previous` 取上一版重新发布（R125）。
+- `nexus route app` 出错时（没有 `--json`）标准错误上是一行“错误：说明”；加 `--json` 仍是下面的结构化 JSON。
 
 ### 查看实际连接（R120）
 
@@ -1215,7 +1271,7 @@ nexus device approve <加入码>   # 在管理设备上照常批准，邀请经�
 | 110 | 版本不够新：对方（或本机）不认识这个请求，说明里写着哪台设备要升级 |
 | 124 / 125 / 127 | `exec`：超时 / 输出超限 / 无法启动 |
 
-出错时，标准错误上是一行 JSON：`{"error": <类别>, "message": <说明>}`。
+出错时，标准错误上是一行 JSON：`{"error": <类别>, "message": <说明>}`。`nexus route app` 在没有 `--json` 时改为一行“错误：说明”，退出码不变。
 
 ## 19. 已知限制
 

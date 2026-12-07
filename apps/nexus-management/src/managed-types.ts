@@ -1,12 +1,12 @@
 import type { Flow, ServiceHealth } from "./api";
 
 export type ManagementScope = "read_state" | "read_diagnostics" | "probe" | "read_policy" | "write_policy";
-export type StateView = "summary" | "network" | "applications" | "flows" | "peers" | "traffic" | "services" | "exits";
+export type StateView = "summary" | "network" | "applications" | "flows" | "peers" | "traffic" | "services" | "exits" | "runtime";
 export type EventLevel = "info" | "warning" | "error";
 type Platform = "android" | "linux" | "other";
 export type AppSelector = { android_package: string } | { linux_service: string };
 type AppSelectorKind = "android_package" | "linux_service";
-export type PolicyField = "domain_route" | "cidr_route" | "dns_rules" | "exit_policies" | "application_routes";
+export type PolicyField = "domain_route" | "cidr_route" | "dns_rules" | "exit_policies" | "application_routes" | "app_domain_routes";
 export type RouteAction = "direct" | "reject" | "exit" | "socks5" | "policy" | "adaptive";
 
 export interface ManagedCapabilities {
@@ -97,6 +97,8 @@ export interface PolicySnapshot {
     dns_rules: unknown[];
     exit_policies: Record<string, unknown>;
     app_routes: { selector: AppSelector; action: unknown }[] | null;
+    /** R150：应用 × 域名/地址段交叉规则；较旧的目标没有这个字段。 */
+    app_domain_routes?: { selector: AppSelector; matcher: unknown; outbound: unknown }[];
   };
 }
 
@@ -125,6 +127,16 @@ export interface PendingPolicyConfirmation {
   preview: PolicyPreview;
   candidate: PolicySnapshot["config"];
   confirmed: boolean;
+}
+
+/** R153：本机当前生效的策略版本与管理来源。 */
+export interface PolicyStatus {
+  active_revision: number;
+  source: { kind: "default" } | { kind: "local" } | { kind: "remote"; publisher: string; name: string | null; operation_id: string };
+  pending: {
+    publisher: string; publisher_name: string | null; operation_id: string;
+    expected_revision: number; warnings: string[]; confirmed: boolean;
+  } | null;
 }
 
 export interface ManagementGrant {

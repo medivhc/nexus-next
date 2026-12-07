@@ -3,6 +3,7 @@ import type { FormEvent } from "react";
 import { errorText, query } from "./api";
 import type { ProxyEngineStatus, ProxyGroup } from "./api";
 import { observationTime } from "./shared/ServiceDiagnostics";
+import { UnifiedRoutePanel } from "./UnifiedRoutePanel";
 
 export function ProxyEnginePanel({ refresh }: { refresh: number }) {
   const [status, setStatus] = useState<ProxyEngineStatus | null>(null);
@@ -15,6 +16,7 @@ export function ProxyEnginePanel({ refresh }: { refresh: number }) {
   const [subName, setSubName] = useState("");
   const [subUrl, setSubUrl] = useState("");
   const [subYaml, setSubYaml] = useState("");
+  const [subUa, setSubUa] = useState<string | null>(null);
   const [delays, setDelays] = useState<Record<string, string>>({});
 
   async function reload() {
@@ -59,10 +61,12 @@ export function ProxyEnginePanel({ refresh }: { refresh: number }) {
         url: subUrl.trim() || null,
         yaml: subYaml.trim() || null,
         name: subName.trim() || null,
+        user_agent: subYaml.trim() ? null : subUa,
       });
       const stripped = res.stripped_keys.length ? `，已安全剥离：${res.stripped_keys.join(", ")}` : "";
       setNotice(`订阅已校验并缓存${stripped}`);
       setSubYaml("");
+      setSubUa(null);
       await reload();
     } catch (err) {
       setError(errorText(err));
@@ -76,9 +80,10 @@ export function ProxyEnginePanel({ refresh }: { refresh: number }) {
     setNotice("");
     setError("");
     try {
-      const res = await query("proxy_engine_import", { url: null, yaml: null, name: null });
+      const res = await query("proxy_engine_import", { url: null, yaml: null, name: null, user_agent: subUa });
       const stripped = res.stripped_keys.length ? `，已安全剥离：${res.stripped_keys.join(", ")}` : "";
       setNotice(`已刷新订阅${stripped}`);
+      setSubUa(null);
       await reload();
     } catch (err) {
       setError(errorText(err));
@@ -95,8 +100,8 @@ export function ProxyEnginePanel({ refresh }: { refresh: number }) {
       await query("proxy_engine_toggle", { enabled });
       setNotice(
         enabled
-          ? "已启用本地代理引擎；正在拉起精简内核并切换默认公网出站（故障严格 fail-closed）。"
-          : "已停用本地代理引擎，默认公网出站将恢复直连。",
+          ? "已提交启用本地代理引擎请求（故障严格 fail-closed）。"
+          : "已提交停用本地代理引擎请求（VPN 通道保持接管）。",
       );
       window.setTimeout(() => void reload(), 1200);
       await reload();
@@ -151,8 +156,12 @@ export function ProxyEnginePanel({ refresh }: { refresh: number }) {
   return (
     <div className="detail-layout">
       {error && <p className="error" role="alert">{error}</p>}
-      {notice && <p className="notice">{notice}</p>}
+      {status && status.enabled && !status.running && status.state !== "error" && (
+        <p className="notice" role="status">正在拉起精简内核并切换默认公网出站（故障严格 fail-closed）…</p>
+      )}
+      {notice && !(status?.running && notice.includes("启用本地代理引擎")) && <p className="notice">{notice}</p>}
 
+      <UnifiedRoutePanel refresh={refresh} />
       <section className="panel">
         <h2>引擎状态（R142 · clash-rs 托管）</h2>
         <p className="muted">
@@ -166,8 +175,10 @@ export function ProxyEnginePanel({ refresh }: { refresh: number }) {
               <dt>当前默认公网出站</dt><dd>{defaultOutbound || "未知"}</dd>
               <dt>回环 SOCKS5</dt><dd>{status.socks_addr ?? "未分配"}</dd>
               <dt>内核二进制</dt><dd>{status.binary_found ? (status.binary_path ?? "已找到") : "未找到 clash-rs / libclashrs.so"}</dd>
-              <dt>订阅缓存</dt><dd>{status.has_subscription ? (status.subscription_name || "已缓存") : "未导入"}</dd>
-              <dt>订阅来源（脱敏）</dt><dd>{status.subscription_url_redacted ?? "仅本地粘贴"}</dd>
+              <dt>订阅名</dt><dd>{status.has_subscription ? (status.subscription_name || "未命名订阅") : "未导入"}</dd>
+              <dt>订阅缓存状态</dt><dd>{status.has_subscription ? "已缓存" : "未导入"}</dd>
+              <dt>订阅来源（已隐藏凭据）</dt><dd>{status.subscription_url_redacted ?? "仅本地粘贴"}</dd>
+              <dt>订阅 User-Agent</dt><dd>{status.has_custom_subscription_user_agent ? "已自定义" : "默认"}</dd>
               <dt>更新时间</dt><dd>{observationTime(status.updated_at_ms)}</dd>
               <dt>自动重启次数</dt><dd>{status.restart_count}</dd>
               {status.stripped_keys.length > 0 && (
@@ -199,7 +210,7 @@ export function ProxyEnginePanel({ refresh }: { refresh: number }) {
                   disabled={busy}
                   onClick={() => void handleToggle(false)}
                 >
-                  停用并恢复直连
+                  停用代理引擎（VPN 保持接管）
                 </button>
               )}
               {status.has_subscription_url && (
@@ -236,6 +247,23 @@ export function ProxyEnginePanel({ refresh }: { refresh: number }) {
               placeholder="https://..."
             />
           </label>
+          <details>
+            <summary>订阅下载高级选项</summary>
+            <label className="field">
+              订阅 User-Agent（仅用于 URL 下载）
+              <input type="text" value={subUa ?? ""} maxLength={256}
+                placeholder="未修改时沿用原设置"
+                onChange={(e) => setSubUa(e.target.value)} />
+            </label>
+            <div className="actions">
+              <button type="button" disabled={busy}
+                onClick={() => setSubUa("FlClash/v0.9.5 clash-verge Platform/android")}>
+                FlClash 0.9.5 默认值（Android）
+              </button>
+              <button type="button" disabled={busy} onClick={() => setSubUa("")}>恢复 Nexus 默认值</button>
+            </div>
+            <p className="muted">仅在服务商明确支持对应客户端格式时使用。点击导入或刷新后生效，不会自动换身份重试。</p>
+          </details>
           <label className="field">
             或直接粘贴 Clash / Mihomo YAML 内容
             <textarea
@@ -269,6 +297,9 @@ export function ProxyEnginePanel({ refresh }: { refresh: number }) {
                   整组测速
                 </button>
               </div>
+              {!group.selectable && (
+                <p className="muted">此策略组（{group.kind}）由算法自动接管，不支持手动切换节点。</p>
+              )}
               <ul className="choices service-choices">
                 {group.members.map((member) => {
                   const selected = group.now === member.name;

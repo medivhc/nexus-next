@@ -78,12 +78,26 @@ export function BrandMark() {
   );
 }
 
-export function NavIcon({ id }: { id: "devices" | "managed" | "enrollment" | "proxy" | "flows" | "rules" }) {
+export function NavIcon({ id }: { id: "overview" | "devices" | "terminal" | "managed" | "enrollment" | "connectivity" | "proxy" | "flows" | "rules" | "dns" }) {
   const paths: Record<typeof id, ReactNode> = {
+    overview: (
+      <>
+        <rect x="3" y="3" width="8" height="8" rx="1.8" />
+        <rect x="13" y="3" width="8" height="5" rx="1.8" />
+        <rect x="13" y="10" width="8" height="11" rx="1.8" />
+        <rect x="3" y="13" width="8" height="8" rx="1.8" />
+      </>
+    ),
     devices: (
       <>
         <rect x="3" y="4" width="18" height="12" rx="2.2" />
         <path d="M8 20h8M12 16v4" />
+      </>
+    ),
+    terminal: (
+      <>
+        <rect x="3" y="4" width="18" height="16" rx="2.2" />
+        <path d="m7 9 3 3-3 3M12.5 15H17" />
       </>
     ),
     managed: (
@@ -100,6 +114,14 @@ export function NavIcon({ id }: { id: "devices" | "managed" | "enrollment" | "pr
         <path d="m9 12 2 2 4-4" />
       </>
     ),
+    connectivity: (
+      <>
+        <circle cx="5.5" cy="12" r="2.2" />
+        <circle cx="18.5" cy="6.5" r="2.2" />
+        <circle cx="18.5" cy="17.5" r="2.2" />
+        <path d="M7.6 11.1 16.4 7.4M7.6 12.9l8.8 3.7M18.5 8.7v6.6" />
+      </>
+    ),
     proxy: (
       <>
         <circle cx="12" cy="12" r="8.5" />
@@ -109,6 +131,12 @@ export function NavIcon({ id }: { id: "devices" | "managed" | "enrollment" | "pr
     flows: (
       <>
         <path d="M4 12h3.5l2.2-5 3.6 10 2.2-5H20" />
+      </>
+    ),
+    dns: (
+      <>
+        <circle cx="12" cy="12" r="8" />
+        <path d="M4 12h16m-8-8a13 13 0 0 1 0 16m0-16a13 13 0 0 0 0 16" />
       </>
     ),
     rules: (

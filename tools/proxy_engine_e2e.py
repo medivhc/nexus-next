@@ -16,6 +16,7 @@
 
 import argparse
 import http.server
+import ipaddress
 import json
 import os
 import signal
@@ -147,9 +148,13 @@ def socks5_http_get(proxy_port: int, host: str, port: int, path: str = "/", time
         greet = s.recv(2)
         if greet != b"\x05\x00":
             raise RuntimeError(f"socks5 greet failed: {greet!r}")
-        host_b = host.encode("utf-8")
-        req = b"\x05\x01\x00\x03" + bytes([len(host_b)]) + host_b + struct.pack("!H", port)
-        s.sendall(req)
+        try:
+            ip = ipaddress.ip_address(host)
+            addr = bytes([1 if ip.version == 4 else 4]) + ip.packed
+        except ValueError:
+            host_b = host.encode("utf-8")
+            addr = b"\x03" + bytes([len(host_b)]) + host_b
+        s.sendall(b"\x05\x01\x00" + addr + struct.pack("!H", port))
         head = s.recv(4)
         if len(head) < 4 or head[1] != 0:
             raise RuntimeError(f"socks5 connect rejected: reply={head[1] if len(head) >= 2 else None}")
@@ -285,7 +290,7 @@ rules:
         )
 
         # 初始化单节点网络、发布私有服务、添加 Reject 与 R107 固定地域规则
-        run_cli(nexus_bin, data_dir, ["init", "--json"])
+        run_cli(nexus_bin, data_dir, ["init", "--skip-recovery-check", "--json"])
         run_cli(
             nexus_bin,
             data_dir,

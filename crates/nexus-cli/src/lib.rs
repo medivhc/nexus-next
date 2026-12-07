@@ -5,14 +5,17 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+pub mod autostart;
 pub mod ctl_endpoint;
 pub mod daemon;
 pub mod desktop;
 pub mod doctor;
 pub mod drive;
 pub mod enrollment;
+pub mod launch;
 pub mod management;
 pub mod proxy_engine;
+pub mod terminal_bridge;
 #[cfg(target_os = "linux")]
 mod linux_management;
 mod managed_cli;
@@ -25,6 +28,7 @@ mod unix_ctl;
 pub use unix_ctl::UnixCtl;
 
 use clap::{Parser, Subcommand};
+use nexus_core_proto::host::HostAffinity;
 use nexus_core_proto::roster::DeviceRole;
 use nexus_core_proto::{PathKind, Timestamp};
 use nexus_net_core::route;
@@ -96,8 +100,12 @@ pub use service_health::ServiceCmd;
 
 #[derive(Subcommand, Debug)]
 pub enum Cmd {
-    /// 运行常驻程序
+    /// 运行常驻程序；`nexus daemon install/uninstall/status` 把它交给系统服务管理器托管（R146）
+    #[command(args_conflicts_with_subcommands = true)]
     Daemon {
+        /// 安装、卸载或查看系统级保活（R146）；不给时在前台运行常驻程序
+        #[command(subcommand)]
+        action: Option<autostart::DaemonAction>,
         /// 本节点的名字（默认取主机名）
         #[arg(long)]
         name: Option<String>,
@@ -149,6 +157,10 @@ pub enum Cmd {
         /// 完整节点的网段：本机临时地址从这里分配，第三个地址是名字服务
         #[arg(long, value_name = "地址/前缀", requires = "tun", default_value = "198.18.0.0/16")]
         tun_net: String,
+        /// 同机标签（R148）：同一台物理主机上的几个常驻程序设同一个，nexus ls 会提示它们同机。
+        /// 启动时设置并保存，nexus host-group --clear 清除。不进名册
+        #[arg(long, value_name = "标签")]
+        host_group: Option<String>,
         /// 接管一个受管 Linux 服务的独立网络命名空间。可重复，每个服务需要独立的命名空间。
         #[cfg(target_os = "linux")]
         #[arg(long = "managed-service", value_name = "UNIT.service=/path/to/netns", value_parser = daemon::ManagedServiceBinding::parse)]
@@ -157,10 +169,16 @@ pub enum Cmd {
         anchor: Box<AnchorArgs>,
     },
     /// 在第一台设备上建立你的网络
+    ///
+    /// 在终端里运行时，显示恢复码后要求你回填一遍确认抄对了（R144）。脚本或带 --json 运行时不会提示输入，
+    /// 必须显式加 --skip-recovery-check 并自行把输出里的 recovery_code 离线保存，否则拒绝运行、什么都不改。
     Init {
         /// 这台设备在网络中的名字
         #[arg(long)]
         name: Option<String>,
+        /// 不做恢复码的抄写校验（非交互/自动化运行时必须显式给出）；之后可以用 `nexus recovery confirm` 补做
+        #[arg(long)]
+        skip_recovery_check: bool,
         #[arg(long)]
         json: bool,
     },
@@ -207,6 +225,19 @@ pub enum Cmd {
     ProxyEngine {
         #[command(subcommand)]
         cmd: ProxyEngineCmd,
+    },
+    /// 本机的同机标签（R148）：给出标签时设置，--clear 清除，省略时查看本机的同机归属与能力标签。
+    /// 同一台物理主机上的几个常驻程序设同一个标签，nexus ls 就会提示它们同机。标签不进名册
+    ///
+    /// 例：nexus host-group rack1
+    HostGroup {
+        /// 标签：1–32 个字符，字母、数字、-、_ 和 .
+        label: Option<String>,
+        /// 清除手工标签（Linux 上回到 machine-id 的加盐摘要，其他平台为未知）
+        #[arg(long, conflicts_with = "label")]
+        clear: bool,
+        #[arg(long)]
+        json: bool,
     },
     /// 列出你的所有设备及其状态；给出设备名时，列出那台设备上你能用的服务
     ///
@@ -420,9 +451,19 @@ pub enum Cmd {
         cmd: VaultCmd,
     },
     /// 在管理设备上轮换网络的根密钥并生成新恢复码（无需重建网络，旧恢复码与旧根签发的 agent 立即失效）
+    ///
+    /// 和 init 一样：终端里要求回填新恢复码确认；脚本或带 --json 运行时必须显式加 --skip-recovery-check。
     RotateRoot {
+        /// 不做新恢复码的抄写校验（非交互/自动化运行时必须显式给出）
+        #[arg(long)]
+        skip_recovery_check: bool,
         #[arg(long)]
         json: bool,
+    },
+    /// 恢复码的抄写校验（R144）：在管理设备上补做确认
+    Recovery {
+        #[command(subcommand)]
+        cmd: RecoveryCmd,
     },
     /// 登记、列出、撤销用于网页登录的通行密钥
     Web {
@@ -739,6 +780,17 @@ pub enum ShareCmd {
 }
 
 #[derive(Subcommand, Debug)]
+pub enum RecoveryCmd {
+    /// 从标准输入读你抄下的恢复码，与本网络当前的恢复码一致则记为已确认（`nexus status` 里可见）。
+    ///
+    /// 恢复码不放在命令行参数里，免得进入 shell 历史：例如 `nexus recovery confirm < 抄写.txt`，或运行后输入再按 Ctrl-D。
+    Confirm {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 pub enum VaultCmd {
     /// 写入或轮换一条秘密（加密后同步给 --device 指定的授权设备）
     Put {
@@ -1047,12 +1099,46 @@ pub enum RouteCmd {
         #[arg(long)]
         json: bool,
     },
-    /// 说明一个目标会走哪里
+    /// 说明一个目标会走哪里；带 --app 时按这个应用说明，并指出命中四层优先级里的第几层（R150）
     ///
     /// 例：nexus route explain web.home.internal:80
+    ///     nexus route explain www.example.com:443 --app browser.service
     Explain {
         /// 主机:端口
         target: String,
+        /// 按这个应用说明：Linux 受管服务（例如 browser.service）或 Android 包名
+        #[arg(long, value_name = "应用")]
+        app: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 应用内按域名/地址段分流（R150）：只对某个应用、只对匹配的目标生效
+    ///
+    /// 优先级：.internal 与全局拒绝/出口策略 > 应用内规则 > 应用的整体出口 > 其余全局规则与默认出站。
+    App {
+        #[command(subcommand)]
+        cmd: RouteAppCmd,
+    },
+    /// 预览 Nexus 统一分流；只读本地 JSON，不修改已启用规则，也不拨号
+    PreviewUnified {
+        /// 含 rules 字符串列表和 fixed_socks5 绑定列表的 JSON 文件
+        file: std::path::PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 显式启用本机统一分流，替换未命中显式规则时的公网出站。
+    EnableUnified {
+        file: std::path::PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 恢复本机原有的公网默认出站。不会删除普通规则。
+    DisableUnified {
+        #[arg(long)]
+        json: bool,
+    },
+    /// 查看统一分流是否启用，不对代理监听做健康检查。
+    UnifiedStatus {
         #[arg(long)]
         json: bool,
     },
@@ -1075,7 +1161,7 @@ pub enum RouteCmd {
         #[arg(long)]
         json: bool,
     },
-    /// 回滚路由规则到上一份已验证的 LKG 快照（N1）
+    /// 回滚路由规则（含应用交叉规则）到上一份 LKG 快照：导入规则或改动应用规则前自动保存（N1、R150）
     Rollback {
         #[arg(long)]
         json: bool,
@@ -1103,6 +1189,58 @@ pub enum RouteCmd {
         /// 默认交给指定上游 SOCKS5 代理（主机:端口）
         #[arg(long, value_name = "主机:端口", group = "default_outbound")]
         socks5: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum RouteAppCmd {
+    /// 给一个应用加一条按域名/地址段的规则（加在最后）
+    ///
+    /// 例：nexus route app add browser.service --domain example.com --via home
+    ///     nexus route app add browser.service --cidr 203.0.113.0/24 --direct
+    #[command(group = clap::ArgGroup::new("app_outbound").required(true))]
+    Add {
+        /// 应用：Linux 受管服务（例如 browser.service，需 daemon --managed-service）；
+        /// Android 手机上的应用请在管理设备上用 nexus manage policy 下发 app_domain_routes
+        app: String,
+        /// 匹配这个域名和它的子域名
+        #[arg(long, value_name = "域名", conflicts_with_all = ["cidr", "domain_exact"])]
+        domain: Option<String>,
+        /// 仅精确匹配这个域名本身（不含子域名）
+        #[arg(long, value_name = "域名", conflicts_with_all = ["cidr", "domain"])]
+        domain_exact: Option<String>,
+        /// 匹配这个地址段，例如 203.0.113.0/24
+        #[arg(long, value_name = "地址/前缀")]
+        cidr: Option<String>,
+        /// 拒绝
+        #[arg(long, group = "app_outbound")]
+        reject: bool,
+        /// 直连
+        #[arg(long, group = "app_outbound")]
+        direct: bool,
+        /// 经网络里的这台设备出去（它要先 nexus exit on）
+        #[arg(long, value_name = "设备", group = "app_outbound")]
+        via: Option<String>,
+        /// 交给这个上游 SOCKS5 代理，例如 127.0.0.1:7890
+        #[arg(long, value_name = "主机:端口", group = "app_outbound")]
+        socks5: Option<String>,
+        /// 按出口策略选出口（见 nexus exit policy set）；没有满足约束的出口时阻断
+        #[arg(long, value_name = "策略", group = "app_outbound")]
+        policy: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 列出应用内规则（编号用于 rm，也是 route audit 里「应用规则第 N 条」的编号）
+    Ls {
+        #[arg(long)]
+        json: bool,
+    },
+    /// 删除一条应用内规则
+    Rm {
+        /// 规则的编号（见 nexus route app ls）
+        index: u32,
         #[arg(long)]
         json: bool,
     },
@@ -1474,6 +1612,33 @@ pub fn fail_wire<K: Sink>(sink: &mut K, e: &nexus_wire::WireError) -> i32 {
     fail(sink, code, kind, &e.message)
 }
 
+/// `nexus route app` 在没有 `--json` 时把错误写成人看的一行（R150）；`--json` 保留结构化错误。
+fn plain_errors(cmd: &Cmd) -> bool {
+    matches!(
+        cmd,
+        Cmd::Route {
+            cmd: RouteCmd::App {
+                cmd: RouteAppCmd::Add { json: false, .. } | RouteAppCmd::Ls { json: false } | RouteAppCmd::Rm { json: false, .. }
+            }
+        }
+    )
+}
+
+/// 人看的错误：一行“错误：说明”，退出码与结构化错误相同。
+fn fail_plain<K: Sink>(sink: &mut K, code: i32, message: &str) -> i32 {
+    sink.err(format!("错误：{message}\n").as_bytes());
+    code
+}
+
+/// 按命令选择错误的写法（见 `plain_errors`）。
+fn fail_for<K: Sink>(plain: bool, sink: &mut K, code: i32, kind: &str, message: &str) -> i32 {
+    if plain {
+        fail_plain(sink, code, message)
+    } else {
+        fail(sink, code, kind, message)
+    }
+}
+
 /// 错误码对应的退出码和错误种类。
 fn exit_for(code: ErrorCode) -> (i32, &'static str) {
     match code {
@@ -1595,14 +1760,33 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             (CtlRequest::Interfaces { set }, *json)
         }
         Cmd::Status { node: Some(n), json } => (CtlRequest::RemoteStatus { node: n.clone() }, *json),
-        Cmd::Init { name, json } => (CtlRequest::Init { name: name.clone() }, *json),
+        // 这里是非交互的入口（交互式见 run_recovery_interactive）：抄写校验必须显式跳过（R144）。
+        Cmd::Init { skip_recovery_check: false, .. } | Cmd::RotateRoot { skip_recovery_check: false, .. } => {
+            let fix = skip_recovery_fix(cmd);
+            let line = json!({
+                "error": "recovery_check_required",
+                "message": format!("{RECOVERY_CHECK_REQUIRED}。修复：{fix}"),
+                "fix": fix,
+            });
+            sink.err(format!("{line}\n").as_bytes());
+            return EXIT_USAGE;
+        }
+        Cmd::Init { name, json, .. } => (CtlRequest::Init { name: name.clone() }, *json),
         Cmd::Recover { code, json } => (CtlRequest::Recover { code: code.clone() }, *json),
-        Cmd::RotateRoot { json } => (CtlRequest::RootRotate, *json),
+        Cmd::RotateRoot { json, .. } => (CtlRequest::RootRotate, *json),
+        Cmd::Recovery { cmd: RecoveryCmd::Confirm { json } } => {
+            let mut buf = Vec::new();
+            let _ = stdin.read_to_end(&mut buf).await;
+            (CtlRequest::RecoveryAck { code: Some(String::from_utf8_lossy(&buf).into_owned()) }, *json)
+        }
         Cmd::Join { via: None, json } => (CtlRequest::JoinStart, *json),
         Cmd::Device { cmd: DeviceCmd::Approve { code, name, json } } => {
             (CtlRequest::Approve { code: code.clone(), name: name.clone() }, *json)
         }
         Cmd::Device { cmd: DeviceCmd::Revoke { name, json } } => (CtlRequest::Revoke { name: name.clone() }, *json),
+        Cmd::HostGroup { label: Some(label), json, .. } => (CtlRequest::HostGroupSet { label: Some(label.clone()) }, *json),
+        Cmd::HostGroup { label: None, clear: true, json } => (CtlRequest::HostGroupSet { label: None }, *json),
+        Cmd::HostGroup { label: None, clear: false, json } => (CtlRequest::NodeProfile, *json),
         Cmd::Ls { node: None, json } => (CtlRequest::List, *json),
         Cmd::Ls { node: Some(node), json } => (CtlRequest::Services { node: node.clone() }, *json),
         Cmd::Service { cmd } => match cmd.request() {
@@ -1677,11 +1861,75 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         Cmd::Route { cmd: RouteCmd::Rm { index, json } } => (CtlRequest::RouteRm { index: *index }, *json),
         Cmd::Route { cmd: RouteCmd::Ls { json } } => (CtlRequest::RouteList, *json),
         Cmd::Route { cmd: RouteCmd::Paths { json } } => (CtlRequest::RoutePaths, *json),
-        Cmd::Route { cmd: RouteCmd::Explain { target, json } } => {
+        Cmd::Route { cmd: RouteCmd::Explain { target, app, json } } => {
             if nexus_net_core::Target::parse(target).is_none() {
                 return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &format!("目标应当写成 主机:端口：{target}"));
             }
-            (CtlRequest::RouteExplain { target: target.clone() }, *json)
+            match app {
+                None => (CtlRequest::RouteExplain { target: target.clone() }, *json),
+                Some(app) => match nexus_wire::management::AppSelector::parse(app) {
+                    Ok(app) => (CtlRequest::RouteExplainApp { target: target.clone(), app }, *json),
+                    Err(msg) => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &msg),
+                },
+            }
+        }
+        Cmd::Route { cmd: RouteCmd::App { cmd: RouteAppCmd::Add { app, domain, domain_exact, cidr, via, socks5, policy, reject, json, .. } } } => {
+            let selector = match nexus_wire::management::AppSelector::parse(app) {
+                Ok(s) => s,
+                Err(msg) => return fail_for(!*json, sink, EXIT_INVALID_INPUT, "invalid_input", &msg),
+            };
+            let matcher = match (domain, domain_exact, cidr) {
+                (Some(d), _, _) => route::Matcher::parse_domain(d),
+                (None, Some(d), _) => route::Matcher::parse_domain_exact(d),
+                (None, None, Some(c)) => route::Matcher::parse_cidr(c),
+                (None, None, None) => Err("需要 --domain、--domain-exact 或 --cidr（整应用的出口请用远程策略的 app_routes）".to_string()),
+            };
+            let matcher = match matcher {
+                Ok(m) => m,
+                Err(msg) => return fail_for(!*json, sink, EXIT_INVALID_INPUT, "invalid_input", &msg),
+            };
+            let outbound = match (via, socks5, policy) {
+                (Some(device), _, _) => route::Outbound::Exit(device.clone()),
+                (None, Some(upstream), _) => route::Outbound::Socks5(upstream.clone()),
+                (None, None, Some(name)) => route::Outbound::Policy(name.clone()),
+                (None, None, None) if *reject => route::Outbound::Reject,
+                (None, None, None) => route::Outbound::Direct,
+            };
+            let rule = nexus_wire::management::AppDomainRule { selector, matcher, outbound };
+            (CtlRequest::RouteAppAdd { rule }, *json)
+        }
+        Cmd::Route { cmd: RouteCmd::App { cmd: RouteAppCmd::Ls { json } } } => (CtlRequest::RouteAppList, *json),
+        Cmd::Route { cmd: RouteCmd::App { cmd: RouteAppCmd::Rm { index, json } } } => (CtlRequest::RouteAppRm { index: *index }, *json),
+        Cmd::Route { cmd: RouteCmd::EnableUnified { file, json } } => {
+            let input = match read_unified_input(file) {
+                Ok(input) => input,
+                Err(reason) => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &reason),
+            };
+            (CtlRequest::UnifiedRoutesSet { input: Some(input) }, *json)
+        }
+        Cmd::Route { cmd: RouteCmd::DisableUnified { json } } => (CtlRequest::UnifiedRoutesSet { input: None }, *json),
+        Cmd::Route { cmd: RouteCmd::UnifiedStatus { json } } => (CtlRequest::UnifiedRoutesStatus, *json),
+        Cmd::Route { cmd: RouteCmd::PreviewUnified { file, json } } => {
+            let plan = match preview_unified_route(file) {
+                Ok(plan) => plan,
+                Err(reason) => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &reason),
+            };
+            if *json {
+                sink.out(doc(json!({
+                    "schema": JSON_SCHEMA,
+                    "dry_run": true,
+                    "active": false,
+                    "outbound_verified": false,
+                    "rules": plan.rules,
+                    "default": plan.default,
+                })).as_bytes());
+            } else {
+                sink.out(format!(
+                    "预览：接受 {} 条规则；默认出站 {:?}。未启用，未验证代理监听。\n",
+                    plan.rules.len(), plan.default,
+                ).as_bytes());
+            }
+            return 0;
         }
         Cmd::Route { cmd: RouteCmd::Import { file, via, socks5, replace, dry_run, json } } => {
             let text = match std::fs::read_to_string(file) {
@@ -1968,6 +2216,38 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         Cmd::Session { cmd: SessionCmd::Kill { node, session, json } } => {
             (CtlRequest::SessionKill { node: node.clone(), session: session.clone() }, *json)
         }
+        Cmd::Enroll { cmd: enrollment::EnrollCmd::Approver { cmd: enrollment::EnrollApproverCmd::Inbox { signer, json } } } => (
+            CtlRequest::EnrollmentApproverReadInbox { signer: signer.clone() }, *json,
+        ),
+        Cmd::Enroll { cmd: enrollment::EnrollCmd::Approver { cmd: enrollment::EnrollApproverCmd::Approve { signer, request_id, json } } } => {
+            let mut bytes = Vec::new();
+            let mut line = tokio::io::BufReader::new((&mut *stdin).take(16));
+            let read = tokio::io::AsyncBufReadExt::read_until(&mut line, b'\n', &mut bytes).await;
+            let sas = match (read, String::from_utf8(bytes)) {
+                (Ok(n), Ok(code)) if (9..16).contains(&n) => nexus_wire::EnrollmentSas(code),
+                _ => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", "从标准输入读取一个完整的 XXXX-XXXX 核对码"),
+            };
+            (CtlRequest::EnrollmentApproverSubmit {
+                signer: signer.clone(), request_id: request_id.clone(),
+                decision: nexus_wire::EnrollmentApproverInput::Approve(sas),
+            }, *json)
+        }
+        Cmd::Enroll { cmd: enrollment::EnrollCmd::Approver { cmd: enrollment::EnrollApproverCmd::Deny { signer, request_id, json } } } => (
+            CtlRequest::EnrollmentApproverSubmit {
+                signer: signer.clone(), request_id: request_id.clone(), decision: nexus_wire::EnrollmentApproverInput::Reject,
+            }, *json,
+        ),
+        Cmd::Enroll { cmd: enrollment::EnrollCmd::Approver { cmd } } => {
+            use enrollment::EnrollApproverCmd as E;
+            use nexus_wire::EnrollmentApproverCommand as W;
+            let (command, json) = match cmd {
+                E::Grant { device, ttl_secs, json } => (W::Grant { device: device.clone(), ttl_secs: *ttl_secs }, *json),
+                E::Revoke { device, json } => (W::Revoke { device: device.clone() }, *json),
+                E::List { json } => (W::List, *json),
+                E::Inbox { .. } | E::Approve { .. } | E::Deny { .. } => unreachable!("device operations are routed above"),
+            };
+            (CtlRequest::EnrollmentApproverManage(command), json)
+        }
         Cmd::Enroll { cmd: enrollment::EnrollCmd::Invite { ttl, discovery, json } } => (
             CtlRequest::EnrollmentInvite {
                 ttl_secs: *ttl,
@@ -2028,13 +2308,16 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             return fail(sink, EXIT_USAGE, "usage", "proxy-engine 需由 nexus 可执行文件直接运行");
         }
     };
+    let plain = plain_errors(cmd);
     let resp = match call(ctl, req).await {
         Err(e) => {
-            return fail(sink, EXIT_DAEMON_UNREACHABLE, "daemon_unreachable", &format!("连不上本机的常驻程序（{e}）{DAEMON_HINT}"))
+            let message = format!("连不上本机的常驻程序（{e}）{DAEMON_HINT}");
+            return fail_for(plain, sink, EXIT_DAEMON_UNREACHABLE, "daemon_unreachable", &message);
         }
         Ok(r) => r,
     };
     let text = match resp {
+        CtlResponse::Error(e) if plain => return fail_plain(sink, exit_for(e.code).0, &e.message),
         CtlResponse::Error(e) => return fail_wire(sink, &e),
         CtlResponse::Exec(_)
         | CtlResponse::Session(_)
@@ -2042,19 +2325,63 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         | CtlResponse::PipeData(_)
         | CtlResponse::PipeEnd
         | CtlResponse::Tun(_)
+        | CtlResponse::LocalNetwork(_)
+        | CtlResponse::DnsProbed(_)
         | CtlResponse::Drive(_) => {
             return fail(sink, EXIT_INTERNAL, "internal", "常驻程序的回应无法理解")
         }
         CtlResponse::EnrollmentInvite(r) => enrollment::invite_output(&r, json),
         CtlResponse::EnrollmentRequest(r) => enrollment::request_output(&r, json),
         CtlResponse::EnrollmentList(r) => enrollment::list_output(&r, json),
+        CtlResponse::EnrollmentApproverInbox(inbox) => {
+            if json {
+                let pending: Vec<_> = inbox.pending.iter().map(|r| serde_json::json!({
+                    "request_id": r.request_id.to_hex(), "applicant": r.applicant.to_string(),
+                    "device": r.device, "platform": r.platform, "fingerprint": r.fingerprint,
+                    "expires_at": r.expires_at.0,
+                })).collect();
+                serde_json::json!({ "schema": JSON_SCHEMA, "inbox": {
+                    "grant_id": inbox.grant_id.to_hex(), "grant_expires_at": inbox.grant_expires_at.0,
+                    "pending": pending,
+                }}).to_string() + "\n"
+            } else if inbox.pending.is_empty() {
+                "没有待审批的普通设备入网请求。\n".into()
+            } else {
+                inbox.pending.into_iter().map(|r| format!("{}\t{}\t{}\n", r.request_id, r.device, r.fingerprint))
+                    .collect::<Vec<_>>().concat()
+            }
+        }
+        CtlResponse::EnrollmentApproverDecision(result) => {
+            if json {
+                serde_json::json!({ "schema": JSON_SCHEMA, "decision": {
+                    "request_id": result.request_id.to_hex(), "roster_version": result.roster_version,
+                    "delivered": result.delivered,
+                }}).to_string() + "\n"
+            } else if result.delivered {
+                format!("签发设备已{}，已送交发现服务；申请设备仍需自行确认。\n",
+                    if result.roster_version.is_some() { "批准" } else { "拒绝" })
+            } else {
+                "签发设备已裁决，但结果仍待送达；尚未确认申请设备入网。\n".into()
+            }
+        }
+        CtlResponse::EnrollmentApprovers(grants) => {
+            if json {
+                serde_json::json!({ "schema": JSON_SCHEMA, "approvers": grants }).to_string() + "\n"
+            } else if grants.is_empty() {
+                "没有有效的普通设备入网审批员。\n".into()
+            } else {
+                grants.into_iter().map(|g| format!("{}\t{}\n", g.device, local_time(g.expires_at.0)))
+                    .collect::<Vec<_>>().concat()
+            }
+        }
         CtlResponse::EnrollmentDecision(r) => enrollment::decision_output(&r, json),
         CtlResponse::DiscoveryConfig(r) if r.publish_error.is_some() => {
             sink.out(enrollment::discovery_output(&r, json).as_bytes());
             return EXIT_UNREACHABLE;
         }
         CtlResponse::DiscoveryConfig(r) => enrollment::discovery_output(&r, json),
-        CtlResponse::Connectivity(_) | CtlResponse::Managed(_) | CtlResponse::ManagedGrants(_) | CtlResponse::ManagedPolicyPending(_) => {
+        CtlResponse::Connectivity(_) | CtlResponse::Managed(_) | CtlResponse::ManagedGrants(_) | CtlResponse::ManagedPolicyPending(_)
+        | CtlResponse::ManagedPolicyStatus(_) => {
             return fail(sink, EXIT_INTERNAL, "internal", "本机管理请求得到了不相符的回应");
         }
         CtlResponse::Sessions(list) => if json { sessions_json(&list) } else { sessions_text(&list) },
@@ -2260,6 +2587,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             }
         }
         CtlResponse::RootRotated(r) => {
+            let _ = call(ctl, CtlRequest::RecoveryAck { code: None }).await;
             let v = json!({
                 "schema": JSON_SCHEMA,
                 "old_root": nexus_core_proto::NodeId(r.old_root.0).to_string(),
@@ -2268,16 +2596,22 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 "roster_version": r.roster_version,
                 "pushed": r.pushed,
                 "unreachable": r.unreachable,
+                "recovery_check": "skipped",
             });
             if json {
                 doc(v)
             } else {
                 format!(
-                    "已轮换网络根密钥（名册版本 {}，已通知 {} 台设备）。\n\n新恢复码（只显示这一次，请离线保存；旧恢复码已失效）：\n  {}\n",
-                    r.roster_version, r.pushed, r.recovery_code
+                    "{}\n已按 --skip-recovery-check 跳过抄写校验；保存好之后可以用 `nexus recovery confirm` 补做确认。\n",
+                    rotate_code_text(&r)
                 )
             }
         }
+        CtlResponse::RecoveryReadiness(r) => match r {
+            None => return fail(sink, EXIT_INVALID_STATE, "invalid_state", "本机不是管理设备"),
+            Some(r) if json => doc(json!({ "schema": JSON_SCHEMA, "recovery": recovery_json(&r) })),
+            Some(r) => format!("{}\n", recovery_text(&r)),
+        },
         CtlResponse::WebEnroll(r) => {
             if json {
                 doc(json!({ "schema": JSON_SCHEMA, "label": r.label, "url": r.url, "expires_at_ms": r.expires_at.0 }))
@@ -2398,6 +2732,13 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                     doc(json!({ "schema": JSON_SCHEMA, "removed": index }))
                 } else {
                     format!("已删除第 {index} 条规则\n")
+                }
+            }
+            Cmd::Route { cmd: RouteCmd::App { cmd: RouteAppCmd::Rm { index, .. } } } => {
+                if json {
+                    doc(json!({ "schema": JSON_SCHEMA, "removed": index }))
+                } else {
+                    format!("已删除第 {index} 条应用规则\n")
                 }
             }
             Cmd::Unpublish { name, .. } => {
@@ -2621,6 +2962,63 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 "出口没有开放\n".to_string()
             }
         }
+        CtlResponse::RouteAppAdded { index, warnings } => {
+            if json {
+                doc(json!({ "schema": JSON_SCHEMA, "index": index, "warnings": warnings }))
+            } else {
+                let mut out = format!("已加为第 {index} 条应用规则\n");
+                for w in &warnings {
+                    out.push_str(&format!("  注意：{w}\n"));
+                }
+                out
+            }
+        }
+        CtlResponse::LocalServiceRegistrations(rows) => {
+            if json {
+                let services: Vec<_> = rows.iter().map(|row| json!({
+                    "name": row.name, "port": row.port, "protocol": row.protocol,
+                })).collect();
+                doc(json!({ "schema": JSON_SCHEMA, "services": services }))
+            } else {
+                format!("{} 项本机回环服务登记\n", rows.len())
+            }
+        }
+        CtlResponse::RouteApps(list) => {
+            if json {
+                let rules: Vec<Value> = list
+                    .iter()
+                    .enumerate()
+                    .map(|(i, info)| {
+                        outbound_json(
+                            &info.rule.outbound,
+                            json!({
+                                "index": i + 1,
+                                "app": info.rule.selector.name(),
+                                "app_kind": app_kind(&info.rule.selector),
+                                "match": info.rule.matcher.to_string(),
+                                "captured": info.captured,
+                            }),
+                        )
+                    })
+                    .collect();
+                doc(json!({ "schema": JSON_SCHEMA, "rules": rules }))
+            } else if list.is_empty() {
+                "没有应用内规则：各应用按整应用出口或全局规则走\n".to_string()
+            } else {
+                let mut out = String::new();
+                for (i, info) in list.iter().enumerate() {
+                    let note = if info.captured { "" } else { "  （本机此刻没有接管该应用，暂不生效）" };
+                    out.push_str(&format!(
+                        "{:>3}  {:<24} {:<32} {}{note}\n",
+                        i + 1,
+                        info.rule.selector.name(),
+                        info.rule.matcher.to_string(),
+                        info.rule.outbound
+                    ));
+                }
+                out
+            }
+        }
         CtlResponse::RouteAdded { index } => {
             if json {
                 doc(json!({ "schema": JSON_SCHEMA, "index": index }))
@@ -2640,6 +3038,19 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 format!("没有路由规则：.{SERVICE_SUFFIX} 的名字去网络里的服务，其余直连\n")
             } else {
                 rules.iter().enumerate().map(|(i, r)| format!("{:>3}  {:<32} {}\n", i + 1, r.matcher.to_string(), r.outbound)).collect()
+            }
+        }
+        CtlResponse::NodeProfile(p) => {
+            if json {
+                let mut v = profile_json(&p);
+                v["schema"] = json!(JSON_SCHEMA);
+                v["node_id"] = json!(p.node_id.to_string());
+                doc(v)
+            } else {
+                let caps = if p.capabilities.is_empty() { "无".to_string() } else { badges(&p.capabilities) };
+                format!("同机归属：{}
+能力标签：{caps}
+", host_text(&p.host))
             }
         }
         CtlResponse::DefaultOutbound(outbound) => {
@@ -2733,11 +3144,22 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 out
             }
         }
+        CtlResponse::UnifiedRouteRevision { .. } => String::new(),
+        CtlResponse::UnifiedRoutes { active, rules } => {
+            if json {
+                doc(json!({ "schema": JSON_SCHEMA, "active": active, "rules": rules, "outbound_verified": false }))
+            } else if active {
+                format!("统一分流已启用：{rules} 条显式规则和终止 MATCH。未验证代理监听。\n")
+            } else {
+                "统一分流未启用。仍使用原有规则与默认出站。\n".into()
+            }
+        }
         CtlResponse::Explained(e) => {
-            let target = match cmd {
-                Cmd::Route { cmd: RouteCmd::Explain { target, .. } } => target.as_str(),
-                _ => "",
+            let (target, app) = match cmd {
+                Cmd::Route { cmd: RouteCmd::Explain { target, app, .. } } => (target.as_str(), app.as_deref()),
+                _ => ("", None),
             };
+            let layer = e.layer();
             if json {
                 let v = match &e {
                     RouteExplanation::Service { device, service } => {
@@ -2748,23 +3170,50 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                         outbound_json(&rule.outbound, json!({ "rule": index, "match": rule.matcher.to_string() }))
                     }
                     RouteExplanation::Default { outbound } => outbound_json(outbound, json!({ "rule": null })),
+                    RouteExplanation::Unified { index, outbound } => outbound_json(outbound, json!({ "rule": null, "unified_rule": index, "unified": true })),
+                    RouteExplanation::AppDomain { index, rule, captured, .. } => outbound_json(
+                        &rule.outbound,
+                        json!({ "rule": null, "app_rule": index, "match": rule.matcher.to_string(), "captured": captured }),
+                    ),
+                    RouteExplanation::AppDefault { outbound, captured, .. } => {
+                        outbound_json(outbound, json!({ "rule": null, "captured": captured }))
+                    }
                 };
                 let mut v = v;
                 v["schema"] = json!(JSON_SCHEMA);
                 v["target"] = json!(target);
+                v["app"] = json!(app);
+                v["layer"] = json!(layer.number());
+                v["layer_name"] = json!(layer);
                 v["source"] = json!("prediction");
                 doc(v)
             } else {
-                match &e {
-                    RouteExplanation::Service { device, service } => format!("{target} → 经 Nexus 到 {device} 上的服务 {service}\n"),
+                let line = match &e {
+                    RouteExplanation::Service { device, service } => format!("{target} → 经 Nexus 到 {device} 上的服务 {service}"),
                     RouteExplanation::BadInternalName => {
-                        format!("{target} → 不可用：.{SERVICE_SUFFIX} 的名字应当是 <服务>.<设备>.{SERVICE_SUFFIX}\n")
+                        format!("{target} → 不可用：.{SERVICE_SUFFIX} 的名字应当是 <服务>.<设备>.{SERVICE_SUFFIX}")
                     }
                     RouteExplanation::Rule { index, rule } => {
-                        format!("{target} → {}（第 {index} 条规则：{}）\n", rule.outbound, rule.matcher)
+                        format!("{target} → {}（全局第 {index} 条规则：{}）", rule.outbound, rule.matcher)
                     }
-                    RouteExplanation::Default { outbound } => format!("{target} → {outbound}（没有规则匹配）\n"),
+                    RouteExplanation::Default { outbound } => format!("{target} → {outbound}（没有规则匹配，默认出站）"),
+                    RouteExplanation::Unified { index, outbound } => match index {
+                        Some(i) => format!("{target} → {outbound}（统一分流第 {i} 条）"),
+                        None => format!("{target} → {outbound}（统一分流终止 MATCH）"),
+                    },
+                    RouteExplanation::AppDomain { app, index, rule, .. } => {
+                        format!("{target} → {}（{app} 的应用规则第 {index} 条：{}）", rule.outbound, rule.matcher)
+                    }
+                    RouteExplanation::AppDefault { app, outbound, .. } => format!("{target} → {outbound}（{app} 的整体出口）"),
+                };
+                let mut out = format!("{line}\n  第 {} 层：{}\n", layer.number(), layer.label());
+                if let RouteExplanation::AppDomain { app, captured: false, .. } | RouteExplanation::AppDefault { app, captured: false, .. } = &e {
+                    out.push_str(&format!("  注意：本机此刻没有接管 {app}，它现在的连接不会按应用判定（规则在接管后生效）\n"));
                 }
+                if app.is_some() && layer == nexus_net_core::app_route::Layer::Hard && matches!(e, RouteExplanation::Rule { .. }) {
+                    out.push_str("  全局拒绝与出口策略是硬约束，应用规则不能绕过\n");
+                }
+                out
             }
         }
         CtlResponse::ServiceHealth(report) => {
@@ -2920,10 +3369,43 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 },
                 _ => None,
             };
+            // 本机的守护方式（R146）：命令行直接看本机的服务定义，不经常驻程序。
+            let supervisor = match cmd {
+                Cmd::Status { node: None, .. } => Some(autostart::supervisor()),
+                _ => None,
+            };
+            // 管理设备上的恢复就绪（R145）；成员、agent、旧版本常驻程序都没有。
+            let recovery = match cmd {
+                Cmd::Status { node: None, .. } => match call(ctl, CtlRequest::RecoveryStatus).await {
+                    Ok(CtlResponse::RecoveryReadiness(r)) => r,
+                    _ => None,
+                },
+                _ => None,
+            };
+            // 本机网段与监听端口自检（R149）：只在查看本机时。
+            let local = match cmd {
+                Cmd::Status { node: None, .. } => match call(ctl, CtlRequest::LocalNetwork).await {
+                    Ok(CtlResponse::LocalNetwork(l)) => Some(l),
+                    _ => None,
+                },
+                _ => None,
+            };
             if json {
                 let mut v = status_json(&r);
                 if let Some(t) = &tun {
                     v["tun"] = json!({ "name": t.name, "net": t.net, "dns": t.dns });
+                }
+                if let Some(sup) = &supervisor {
+                    v["supervisor"] = json!(sup.manager);
+                    v["supervisor_definition"] = json!(sup.definition.as_ref().map(|p| p.display().to_string()));
+                    v["supervisor_linger"] = json!(sup.linger);
+                    v["supervisor_next_steps"] = json!(sup.next_steps);
+                }
+                if let Some(rec) = &recovery {
+                    v["recovery"] = recovery_json(rec);
+                }
+                if let Some(l) = &local {
+                    v["local_network"] = local_network_json(l);
                 }
                 doc(v)
             } else {
@@ -2931,24 +3413,43 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 if let Some(t) = &tun {
                     out.push_str(&format!("  完整节点：虚拟网卡 {}，网段 {}，名字服务 {}\n", t.name, t.net, t.dns));
                 }
+                if let Some(sup) = &supervisor {
+                    match &sup.definition {
+                        Some(p) => out.push_str(&format!("  守护方式：{}（{}）\n", sup.manager, p.display())),
+                        None => out.push_str("  守护方式：无（nexus daemon install 可安装开机自启）\n"),
+                    }
+                    for step in &sup.next_steps {
+                        out.push_str(&format!("  下一步：没有登录会话时也运行，请执行 {step}\n"));
+                    }
+                }
+                if let Some(rec) = &recovery {
+                    out.push_str(&format!("  {}\n", recovery_text(rec)));
+                }
+                if let Some(l) = &local {
+                    out.push_str(&local_network_text(l));
+                }
                 out
             }
         }
         CtlResponse::List(entries) => if json { list_json(&entries) } else { list_text(&entries) },
         CtlResponse::Init(r) => {
+            // 走到这里说明显式跳过了抄写校验（R144）：记下来，`nexus status` 里可见。
+            let _ = call(ctl, CtlRequest::RecoveryAck { code: None }).await;
             let v = json!({
                 "schema": JSON_SCHEMA,
                 "name": r.name,
                 "node_id": r.node_id.to_string(),
                 "root": nexus_core_proto::NodeId(r.root.0).to_string(),
                 "recovery_code": r.recovery_code,
+                "recovery_check": "skipped",
             });
             if json {
                 doc(v)
             } else {
                 format!(
-                    "已建立网络，本机 {} 是管理设备。\n\n恢复码（只显示这一次，请离线保存。管理设备丢了时，在任何一台还在的设备上 `nexus recover <恢复码>`）：\n  {}\n\n在另一台设备上运行 `nexus join`，再回到这里用 `nexus device approve <加入码>` 批准它。\n",
-                    r.name, r.recovery_code
+                    "{}\n已按 --skip-recovery-check 跳过抄写校验；保存好之后可以用 `nexus recovery confirm` 补做确认。\n\n{}",
+                    init_code_text(&r.name, &r.recovery_code),
+                    INIT_NEXT_STEP
                 )
             }
         }
@@ -3568,11 +4069,12 @@ fn mcp_tool_list() -> Value {
         },
         {
             "name": "nexus_route_explain",
-            "description": "解释一个目标地址（主机:端口）经统一入口会被路由到哪里。",
+            "description": "解释一个目标地址（主机:端口）会被路由到哪里；给 app 时按这个应用说明，并给出命中四层优先级的第几层（layer）。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "target": { "type": "string", "description": "主机:端口，例如 web.home.internal:80" },
+                    "app": { "type": "string", "description": "可选：Linux 受管服务（例如 browser.service）或 Android 包名" },
                 },
                 "required": ["target"],
             },
@@ -3791,7 +4293,7 @@ async fn mcp_call<C: Ctl>(ctl: &C, name: &str, args: &Value) -> (Value, bool) {
         },
         "nexus_path" => Cmd::Path { device: text("device"), json: true },
         "nexus_route_explain" => match text("target") {
-            Some(target) => Cmd::Route { cmd: RouteCmd::Explain { target, json: true } },
+            Some(target) => Cmd::Route { cmd: RouteCmd::Explain { target, app: text("app"), json: true } },
             None => return (json!({ "error": "usage", "message": "缺少 target" }), true),
         },
         "nexus_audit" => {
@@ -4151,7 +4653,14 @@ fn constraint_text(c: &nexus_net_core::policy::PolicyConstraint) -> String {
 }
 
 /// 出口在 JSON 里的样子：`outbound`，出口设备另有 `via`，上游代理另有 `upstream`。
-fn outbound_json(o: &route::Outbound, mut v: Value) -> Value {
+fn app_kind(selector: &nexus_wire::management::AppSelector) -> &'static str {
+    match selector {
+        nexus_wire::management::AppSelector::AndroidPackage(_) => "android_package",
+        nexus_wire::management::AppSelector::LinuxService(_) => "linux_service",
+    }
+}
+
+pub(crate) fn outbound_json(o: &route::Outbound, mut v: Value) -> Value {
     let (key, extra) = match o {
         route::Outbound::Direct => ("direct", None),
         route::Outbound::Reject => ("reject", None),
@@ -4481,10 +4990,295 @@ fn report_fields(r: &StatusReport) -> serde_json::Map<String, Value> {
         "rtt_ms": r.rtt_ms,
         "path": path_str(r.path),
     });
-    match v {
-        Value::Object(m) => m,
-        _ => unreachable!(),
+    let Value::Object(mut m) = v else { unreachable!() };
+    // 节点自述的补充（R148）：信任角色在 role，运行时能力在 capabilities，两者分开。
+    let profile = match &r.profile {
+        Some(p) => profile_json(p),
+        None => json!({
+            "host": { "source": "unknown", "id": null, "reason": unknown_profile_reason(r) },
+            "capabilities": null,
+            "profile_observed_at_ms": null,
+        }),
+    };
+    if let Value::Object(p) = profile {
+        m.extend(p);
     }
+    m
+}
+
+/// 按显示宽度（中日韩字符占两列）在右边补空格。
+fn pad_width(s: &str, width: usize) -> String {
+    let w: usize = s.chars().map(|c| if (c as u32) < 0x1100 { 1 } else { 2 }).sum();
+    format!("{s}{}", " ".repeat(width.saturating_sub(w)))
+}
+
+/// 没有节点自述补充的原因。
+fn unknown_profile_reason(r: &StatusReport) -> &'static str {
+    if r.online {
+        "对方没有上报同机归属（版本较旧，协议 19.12 起支持）"
+    } else {
+        "设备离线"
+    }
+}
+
+fn host_json(h: &HostAffinity) -> Value {
+    match h {
+        HostAffinity::Manual(id) => json!({ "source": "manual", "id": id, "reason": null }),
+        HostAffinity::Machine(id) => json!({ "source": "machine", "id": id, "reason": null }),
+        HostAffinity::Unknown { reason } => json!({ "source": "unknown", "id": null, "reason": reason }),
+    }
+}
+
+fn host_text(h: &HostAffinity) -> String {
+    match h {
+        HostAffinity::Manual(id) => format!("手工标签 {id}"),
+        HostAffinity::Machine(id) => format!("machine-id 摘要 {id}"),
+        HostAffinity::Unknown { reason } => format!("未知（{reason}）"),
+    }
+}
+
+fn badges(caps: &[String]) -> String {
+    caps.iter().map(|c| format!("[{c}]")).collect::<Vec<_>>().join(" ")
+}
+
+fn profile_json(p: &nexus_wire::NodeProfile) -> Value {
+    json!({
+        "host": host_json(&p.host),
+        "capabilities": p.capabilities,
+        "profile_observed_at_ms": p.observed_at.0,
+    })
+}
+
+/// 列表里与这台设备同机的其他设备名（R148）。
+fn same_host_as(e: &ListEntry, entries: &[ListEntry]) -> Vec<String> {
+    let Some(mine) = e.report.profile.as_ref().map(|p| &p.host) else { return Vec::new() };
+    entries
+        .iter()
+        .filter(|o| o.report.node_id != e.report.node_id)
+        .filter(|o| o.report.profile.as_ref().is_some_and(|p| mine.same_host(&p.host)))
+        .map(|o| o.report.name.clone())
+        .collect()
+}
+
+fn local_network_json(l: &nexus_wire::LocalNetworkReport) -> Value {
+    let tun = match &l.tun {
+        Some(t) => json!({ "enabled": true, "name": t.name, "net": t.net, "dns": t.dns }),
+        None => json!({ "enabled": false, "name": null, "net": null, "dns": null }),
+    };
+    let listeners: Vec<Value> =
+        l.listeners.iter().map(|x| json!({ "kind": x.kind, "addr": x.addr, "protocols": x.protocols })).collect();
+    let conflicts: Vec<Value> =
+        l.conflicts.iter().map(|c| json!({ "source": c.source, "iface": c.iface, "net": c.net })).collect();
+    json!({ "tun": tun, "listeners": listeners, "conflicts": conflicts, "notes": l.notes })
+}
+
+fn listener_label(kind: &str) -> &str {
+    match kind {
+        "control" => "本人控制入口",
+        "agent" => "agent 入口",
+        "unified_entry" => "统一入口",
+        "member_relay" => "成员中继",
+        "anchor" => "锚点",
+        other => other,
+    }
+}
+
+fn local_network_text(l: &nexus_wire::LocalNetworkReport) -> String {
+    let mut out = String::from("本机网络自检\n");
+    match &l.tun {
+        Some(t) => out.push_str(&format!("  完整节点（TUN）：{}，网段 {}，名字服务 {}\n", t.name, t.net, t.dns)),
+        None => out.push_str("  完整节点（TUN）：未启用\n"),
+    }
+    if l.listeners.is_empty() {
+        out.push_str("  监听：无（或本机后端没有套接字）\n");
+    }
+    for x in &l.listeners {
+        let protos = if x.protocols.is_empty() { String::new() } else { format!("（{}）", x.protocols.join(" / ")) };
+        out.push_str(&format!("  监听：{} {}{protos}\n", listener_label(&x.kind), x.addr));
+    }
+    for c in &l.conflicts {
+        let what = if c.source == "route" { "路由" } else { "接口地址" };
+        out.push_str(&format!("  重叠：{what} {} {}\n", c.iface, c.net));
+    }
+    for n in &l.notes {
+        out.push_str(&format!("  说明：{n}\n"));
+    }
+    out
+}
+
+const RECOVERY_CHECK_REQUIRED: &str = "这条命令会生成只显示一次的恢复码。没有终端（或带 --json）时无法让你回填确认：\
+请在终端里直接运行；脚本或自动化里请显式加 --skip-recovery-check，并自行把输出里的 recovery_code 离线保存。本机没有任何改动";
+
+/// 缺 `--skip-recovery-check` 时可以直接复制运行的命令（R144）。
+fn skip_recovery_fix(cmd: &Cmd) -> String {
+    let mut fix = match cmd {
+        Cmd::Init { name, .. } => {
+            let mut f = "nexus init --skip-recovery-check".to_string();
+            if let Some(n) = name {
+                f.push_str(&format!(" --name {n}"));
+            }
+            f
+        }
+        _ => "nexus rotate-root --skip-recovery-check".to_string(),
+    };
+    if matches!(cmd, Cmd::Init { json: true, .. } | Cmd::RotateRoot { json: true, .. }) {
+        fix.push_str(" --json");
+    }
+    fix
+}
+
+const INIT_NEXT_STEP: &str = "在另一台设备上运行 `nexus join`，再回到这里用 `nexus device approve <加入码>` 批准它。\n";
+
+/// 带外离线保存的引导（R144）。
+const OFFLINE_SAVE_HINT: &str = "请现在就离线保存：写在纸上或打印出来，或存进离线的密码管理器。\
+不要截图同步到云、不要发到聊天里、也不要存进 Vault——任何拿到它的人都能接管整个网络。";
+
+fn init_code_text(name: &str, code: &str) -> String {
+    format!(
+        "已建立网络，本机 {name} 是管理设备。\n\n恢复码（只显示这一次。管理设备丢了时，在任何一台还在的设备上 `nexus recover <恢复码>`）：\n  {code}\n\n{OFFLINE_SAVE_HINT}\n"
+    )
+}
+
+fn rotate_code_text(r: &nexus_wire::RootRotateReport) -> String {
+    format!(
+        "已轮换网络根密钥（名册版本 {}，已通知 {} 台设备）。\n\n新恢复码（只显示这一次；旧恢复码已失效）：\n  {}\n\n{OFFLINE_SAVE_HINT}\n",
+        r.roster_version, r.pushed, r.recovery_code
+    )
+}
+
+fn recovery_json(r: &nexus_wire::RecoveryReadiness) -> Value {
+    json!({
+        "state": r.state.as_str(),
+        "generated_at_ms": r.generated_at.map(|t| t.0),
+        "checked_at_ms": r.checked_at.map(|t| t.0),
+        "next_step": recovery_next_step(r.state),
+    })
+}
+
+/// 恢复码没有确认时的下一步（R144、R145）：`nexus status` 与 `nexus doctor` 共用。
+pub(crate) fn recovery_next_step(state: nexus_wire::RecoveryCheck) -> Option<&'static str> {
+    use nexus_wire::RecoveryCheck;
+    match state {
+        RecoveryCheck::Confirmed => None,
+        RecoveryCheck::Skipped => Some(
+            "确认已离线保存后运行 `nexus recovery confirm < 副本文件`（或运行后输入恢复码、按 Ctrl-D）；\
+             没有可靠的副本就立即运行 `nexus rotate-root` 生成新的恢复码",
+        ),
+        RecoveryCheck::Unconfirmed | RecoveryCheck::Unknown => Some(
+            "手里有抄写的副本就运行 `nexus recovery confirm < 副本文件`（或运行后输入恢复码、按 Ctrl-D）；\
+             没有可靠的副本就立即运行 `nexus rotate-root` 生成新的恢复码",
+        ),
+    }
+}
+
+fn recovery_text(r: &nexus_wire::RecoveryReadiness) -> String {
+    use nexus_wire::RecoveryCheck;
+    let generated = r.generated_at.map(|t| format!("，生成于 {}", local_time(t.0))).unwrap_or_default();
+    let state = match r.state {
+        RecoveryCheck::Confirmed => format!("恢复码：已确认抄写{generated}"),
+        RecoveryCheck::Skipped => format!("恢复码：跳过了抄写校验{generated}"),
+        RecoveryCheck::Unconfirmed => format!("恢复码：尚未确认抄写{generated}"),
+        RecoveryCheck::Unknown => "恢复码：不知道是否已保存（旧版本生成的）".to_string(),
+    };
+    match recovery_next_step(r.state) {
+        Some(next) => format!("{state}\n    下一步：{next}"),
+        None => state,
+    }
+}
+
+/// 在终端里交互运行 `nexus init` / `nexus rotate-root`（R144）：显示恢复码与离线保存引导，
+/// 清屏后要求回填一遍确认，不一致可以重试。
+///
+/// `ask` 读一行用户输入，输入结束时返回空；参数是到目前为止输出的全部内容，
+/// 真实终端用不到它，测试用它模拟看着屏幕抄写的人。
+pub async fn run_recovery_interactive<C: Ctl, K: Sink>(
+    cmd: &Cmd,
+    ctl: &C,
+    sink: &mut K,
+    ask: &mut dyn FnMut(&str) -> Option<String>,
+) -> i32 {
+    const ATTEMPTS: usize = 5;
+    let req = match cmd {
+        Cmd::Init { name, .. } => CtlRequest::Init { name: name.clone() },
+        Cmd::RotateRoot { .. } => CtlRequest::RootRotate,
+        _ => return fail(sink, EXIT_USAGE, "usage", "只有 init 和 rotate-root 需要抄写校验"),
+    };
+    let shown = match call(ctl, req).await {
+        Err(e) => {
+            return fail(sink, EXIT_DAEMON_UNREACHABLE, "daemon_unreachable", &format!("连不上本机的常驻程序（{e}）{DAEMON_HINT}"))
+        }
+        Ok(CtlResponse::Error(e)) => return fail_wire(sink, &e),
+        Ok(CtlResponse::Init(r)) => init_code_text(&r.name, &r.recovery_code),
+        Ok(CtlResponse::RootRotated(r)) => rotate_code_text(&r),
+        Ok(_) => return fail(sink, EXIT_INTERNAL, "internal", "常驻程序的回应无法理解"),
+    };
+    let mut transcript = String::new();
+    let say = |sink: &mut K, transcript: &mut String, text: &str| {
+        sink.out(text.as_bytes());
+        transcript.push_str(text);
+    };
+    // 显示恢复码，抄好后按回车清屏（清掉回滚区：确认的是抄下来的副本，而不是屏幕）。输入结束时返回 false。
+    let show = |sink: &mut K, transcript: &mut String, ask: &mut dyn FnMut(&str) -> Option<String>| -> bool {
+        say(sink, transcript, &shown);
+        say(sink, transcript, "\n抄写好后按回车：恢复码会从屏幕上清除，然后请照着你的副本输入一遍确认。");
+        if ask(transcript).is_none() {
+            return false;
+        }
+        say(sink, transcript, "\x1b[2J\x1b[3J\x1b[H");
+        true
+    };
+    let mut confirmed = false;
+    let mut left = ATTEMPTS;
+    let mut open = show(sink, &mut transcript, ask);
+    while open && left > 0 {
+        say(sink, &mut transcript, "请输入恢复码（空格和 - 可有可无；输入 show 重新显示恢复码；直接回车放弃）：");
+        let Some(line) = ask(&transcript).filter(|l| !l.trim().is_empty()) else { break };
+        if matches!(line.trim().to_ascii_lowercase().as_str(), "show" | "s" | "显示") {
+            // 重新显示不算一次尝试；仍然要回填正确才算确认。
+            open = show(sink, &mut transcript, ask);
+            continue;
+        }
+        match call(ctl, CtlRequest::RecoveryAck { code: Some(line) }).await {
+            Ok(CtlResponse::RecoveryReadiness(_)) => {
+                confirmed = true;
+                break;
+            }
+            Ok(CtlResponse::Error(e)) if e.code == ErrorCode::InvalidInput => {
+                left -= 1;
+                let more = if left > 0 {
+                    format!("还可以再试 {left} 次；副本可能抄错了的话，输入 show 重新显示恢复码并订正副本。")
+                } else {
+                    String::new()
+                };
+                say(sink, &mut transcript, &format!("\n不一致：{}。{more}\n", e.message));
+            }
+            Ok(CtlResponse::Error(e)) => return fail_wire(sink, &e),
+            Ok(_) => return fail(sink, EXIT_INTERNAL, "internal", "常驻程序的回应无法理解"),
+            Err(e) => {
+                return fail(sink, EXIT_DAEMON_UNREACHABLE, "daemon_unreachable", &format!("连不上本机的常驻程序（{e}）{DAEMON_HINT}"))
+            }
+        }
+    }
+    if !confirmed {
+        sink.out(b"\n");
+        let what = if matches!(cmd, Cmd::Init { .. }) { "网络已经建立" } else { "新根密钥已经生效" };
+        return fail(
+            sink,
+            EXIT_INVALID_INPUT,
+            "recovery_unconfirmed",
+            &format!(
+                "{what}，但恢复码尚未确认抄写。下一步：{}",
+                recovery_next_step(nexus_wire::RecoveryCheck::Unconfirmed).unwrap_or_default()
+            ),
+        );
+    }
+    let mut done = "\n恢复码已确认，`nexus status` 里可以看到。请把副本放在与这台设备不同的地方。\n".to_string();
+    if matches!(cmd, Cmd::Init { .. }) {
+        done.push('\n');
+        done.push_str(INIT_NEXT_STEP);
+    }
+    sink.out(done.as_bytes());
+    0
 }
 
 fn status_json(r: &StatusReport) -> Value {
@@ -4514,6 +5308,7 @@ fn list_json(entries: &[ListEntry]) -> String {
             let mut m = report_fields(&e.report);
             m.insert("self".into(), json!(e.is_self));
             m.insert("version_differs".into(), json!(version_differs(e, own)));
+            m.insert("same_host_as".into(), json!(same_host_as(e, entries)));
             Value::Object(m)
         })
         .collect();
@@ -4549,6 +5344,11 @@ fn status_text(r: &StatusReport) -> String {
         }
         out.push('\n');
     }
+    // R148：运行时能力与同机归属（与上面的信任角色分开）。
+    if let Some(p) = &r.profile {
+        let caps = if p.capabilities.is_empty() { "无".to_string() } else { badges(&p.capabilities) };
+        out.push_str(&format!("  能力标签：{caps}；同机归属：{}\n", host_text(&p.host)));
+    }
     out
 }
 
@@ -4577,7 +5377,22 @@ fn list_text(entries: &[ListEntry]) -> String {
             Some(i) if version_differs(e, own) => format!("，版本 {}（和本机不同）", i.version),
             _ => String::new(),
         };
-        out.push_str(&format!("{:<16} {}  {:<8} {state}{version}\n", r.name, r.node_id.short(), role));
+        let mut extra = String::new();
+        if let Some(p) = &r.profile {
+            if !p.capabilities.is_empty() {
+                extra.push_str(&format!("  {}", badges(&p.capabilities)));
+            }
+        }
+        let same = same_host_as(e, entries);
+        if !same.is_empty() {
+            let by = match r.profile.as_ref().map(|p| &p.host) {
+                Some(HostAffinity::Manual(id)) => format!("（标签 {id}）"),
+                Some(HostAffinity::Machine(_)) => "（machine-id）".to_string(),
+                _ => String::new(),
+            };
+            extra.push_str(&format!("  同机：{}{by}", same.join("、")));
+        }
+        out.push_str(&format!("{:<16} {}  {} {state}{version}{extra}\n", r.name, r.node_id.short(), pad_width(role, 10)));
     }
     out
 }
@@ -4736,6 +5551,32 @@ pub async fn run_proxy_engine(
     }
 }
 
+/// Keep the preview offline and separate from legacy partially applying YAML import.
+fn preview_unified_route(
+    file: &std::path::Path,
+) -> Result<nexus_net_core::import::UnifiedClashPlan, String> {
+    read_unified_input(file)?.compile().map_err(|e| match e.rule {
+        Some(i) => format!("第 {i} 条规则：{}", e.reason),
+        None => e.reason.to_string(),
+    })
+}
+
+fn read_unified_input(file: &std::path::Path) -> Result<nexus_net_core::import::UnifiedClashInput, String> {
+    use std::io::Read as _;
+
+    const MAX: u64 = 4 * 1024 * 1024;
+    let file = std::fs::File::open(file).map_err(|e| format!("无法打开预览文件：{e}"))?;
+    let mut bytes = Vec::new();
+    file.take(MAX + 1).read_to_end(&mut bytes)
+        .map_err(|e| format!("无法读取预览文件：{e}"))?;
+    if bytes.len() as u64 > MAX {
+        return Err("预览文件超过 4 MiB".into());
+    }
+    serde_json::from_slice(&bytes).map_err(|e| {
+        format!("无效的统一分流 JSON（第 {} 行，第 {} 列）", e.line(), e.column())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -4767,6 +5608,7 @@ mod tests {
                 rtt_ms: Some(3),
                 path: Some(PathKind::Direct),
                 role: Some(DeviceRole::Member),
+                profile: None,
             },
             is_self,
         };
@@ -4777,6 +5619,54 @@ mod tests {
         let v: Value = serde_json::from_str(&list_json(&entries)).unwrap();
         let differs: Vec<bool> = v["devices"].as_array().unwrap().iter().map(|d| d["version_differs"].as_bool().unwrap()).collect();
         assert_eq!(differs, [false, true, false, false]);
+    }
+
+    /// FP-R148-03：对方版本较旧（没有节点自述补充）或离线时，同机与能力都是未知，不与任何设备同机。
+    #[test]
+    fn list_marks_host_unknown_without_profile() {
+        use nexus_core_proto::host::HostAffinity;
+        let profile = |id: u8, host: HostAffinity, caps: &[&str]| nexus_wire::NodeProfile {
+            node_id: nexus_core_proto::NodeId([id; 32]),
+            host,
+            capabilities: caps.iter().map(|c| c.to_string()).collect(),
+            observed_at: Timestamp(7),
+        };
+        let entry = |name: &str, id: u8, online: bool, role: DeviceRole, profile: Option<nexus_wire::NodeProfile>| ListEntry {
+            report: StatusReport {
+                name: name.into(),
+                node_id: nexus_core_proto::NodeId([id; 32]),
+                info: None,
+                online,
+                rtt_ms: None,
+                path: None,
+                role: Some(role),
+                profile,
+            },
+            is_self: id == 1,
+        };
+        let entries = vec![
+            entry("laptop", 1, true, DeviceRole::Admin, Some(profile(1, HostAffinity::Machine("ab".into()), &[]))),
+            entry("anchor", 2, true, DeviceRole::Member, Some(profile(2, HostAffinity::Machine("ab".into()), &["anchor", "relay"]))),
+            entry("old", 3, true, DeviceRole::Member, None),
+            entry("away", 4, false, DeviceRole::Member, None),
+            entry("phone", 5, true, DeviceRole::Member, Some(profile(5, HostAffinity::Unknown { reason: "Android".into() }, &[]))),
+        ];
+        let v: Value = serde_json::from_str(&list_json(&entries)).unwrap();
+        let d = |n: &str| v["devices"].as_array().unwrap().iter().find(|e| e["name"] == n).unwrap().clone();
+        assert_eq!(d("laptop")["same_host_as"], json!(["anchor"]));
+        assert_eq!(d("anchor")["capabilities"], json!(["anchor", "relay"]));
+        assert_eq!(d("laptop")["role"], "admin");
+        for n in ["old", "away"] {
+            assert_eq!(d(n)["host"]["source"], "unknown", "{v}");
+            assert!(d(n)["host"]["reason"].as_str().is_some_and(|r| !r.is_empty()), "{v}");
+            assert!(d(n)["capabilities"].is_null(), "{v}");
+            assert_eq!(d(n)["same_host_as"], json!([]));
+        }
+        assert!(d("old")["host"]["reason"].as_str().unwrap().contains("较旧"), "{v}");
+        assert_eq!(d("phone")["same_host_as"], json!([]), "未知不与任何设备同机");
+        let text = list_text(&entries);
+        assert!(text.lines().any(|l| l.starts_with("anchor") && l.contains("[anchor] [relay]") && l.contains("同机：laptop")), "{text}");
+        assert!(!text.lines().any(|l| l.starts_with("phone") && l.contains("同机")), "{text}");
     }
 
     #[test]

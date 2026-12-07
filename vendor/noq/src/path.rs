@@ -190,6 +190,13 @@ impl Path {
             .expect("either path stats or discarded path stats are always set as long as Path is not dropped")
     }
 
+    /// NEXUS: expedite retransmission after the application detects a failed path.
+    pub fn nexus_fail_over(&self) {
+        let mut state = self.conn.lock_and_wake("nexus_fail_over");
+        let now = state.runtime.now();
+        state.inner.nexus_fail_over_path(self.id(), now);
+    }
+
     /// Closes this path.
     ///
     /// The path is immediately considered closed by the local endpoint. Once the state is removed,

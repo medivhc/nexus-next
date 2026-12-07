@@ -1,7 +1,7 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import type {
   EventLevel, ManagedCapabilities, ManagedEvents, ManagedServiceHealth, ManagedState, ManagementGrant,
-  ManagementScope, PendingPolicyConfirmation, PolicyOperation, PolicyPreview, PolicySnapshot, StateView,
+  ManagementScope, PendingPolicyConfirmation, PolicyStatus, PolicyOperation, PolicyPreview, PolicySnapshot, StateView,
 } from "./managed-types";
 
 export interface Device {
@@ -12,6 +12,28 @@ export interface Device {
   kind: string | null;
   rttMs: number | null;
   observedAt: number | null;
+  /** 信任角色（名册里的），与运行时能力标签分开（R148）。 */
+  role?: "admin" | "member" | null;
+  /** 同机归属：节点自己的说法，不进名册（R148）。 */
+  host?: { source: "manual" | "machine" | "unknown"; id: string | null; reason: string | null };
+  sameHostAs?: string[];
+  /** 运行时能力标签；null 为未知（对方版本较旧或离线）。 */
+  capabilities?: string[] | null;
+}
+
+/** 远端设备上的常驻终端会话（R156）。 */
+export interface TerminalSession {
+  name: string;
+  clients: number;
+  createdAt: number | null;
+  cols: number;
+  rows: number;
+}
+
+export interface TerminalEnd {
+  reason: "exited" | "session_ended" | "unreachable" | "overflow" | "closed" | "error";
+  code: number | null;
+  message: string;
 }
 
 export interface Path {
@@ -42,6 +64,11 @@ export interface ServiceHealth {
   source?: string | null;
 }
 
+export type DnsAction = "Allow" | "BlockNxdomain" | "BlockNodata" | { Override: { ips: string[]; ttl: number } };
+export type DnsDecision = "PrivateInternal" | "Default" | { Allowed: { rule_id: string } }
+  | { BlockedNxdomain: { rule_id: string } } | { BlockedNodata: { rule_id: string } }
+  | { Overridden: { rule_id: string; ips: string[]; ttl: number } };
+
 export interface Flow {
   flow_id: number | string;
   observed_at: number | null;
@@ -70,6 +97,8 @@ export interface RouteRule {
   index: number;
   match: string;
   outbound: string;
+  hitCount?: number;
+  lastHitAt?: number | null;
 }
 
 export interface RuleDraft {
@@ -80,9 +109,31 @@ export interface RuleDraft {
 
 export interface RuleIssue {
   rule_index: number;
-  kind?: "duplicate" | "shadowed" | "invalid_upstream";
+  kind?: "duplicate" | "shadowed" | "invalid_upstream" | "overbroad";
   shadowed_by?: number | null;
   message: string;
+}
+
+/** 应用内按域名/地址段的规则（R150）。 */
+export interface AppRouteRule {
+  index: number;
+  app: string;
+  label: string;
+  match: string;
+  outbound: string;
+  captured: boolean;
+  hitCount?: number;
+  lastHitAt?: number | null;
+}
+
+export interface AppRulePreview {
+  preview: string;
+  index: number;
+  app: string;
+  match: string;
+  outbound: string;
+  canApply: boolean;
+  issues: RuleIssue[];
 }
 
 export interface RulePreview extends RouteRule {
@@ -186,6 +237,7 @@ export interface ProxyEngineStatus {
   has_subscription_url: boolean;
   subscription_name: string | null;
   subscription_url_redacted: string | null;
+  has_custom_subscription_user_agent?: boolean;
   updated_at_ms: number | null;
   started_at_ms: number | null;
   restart_count: number;
@@ -223,8 +275,184 @@ export interface ProxyGroup {
   members: ProxyMember[];
 }
 
+export interface ProbeStep {
+  name: string;
+  ok: boolean;
+  elapsed_ms: number | null;
+  detail: string;
+}
+
+export interface ProbeReport {
+  kind: string;
+  target: string;
+  url: string;
+  ok: boolean;
+  steps: ProbeStep[];
+  rtt_ms: number | null;
+  at: number;
+}
+
+export interface RelayStatusInfo {
+  id: string;
+  url: string;
+  region: string | null;
+  scope: "Wan" | "Lan" | string;
+  insecure: boolean;
+  priority: number;
+  source: string;
+  served_by: string | null;
+  dialable: boolean;
+  excluded: string | null;
+  home: boolean;
+  connected: boolean;
+  last_error: string | null;
+  last_probe: ProbeReport | null;
+}
+
+export interface RendezvousStatusInfo {
+  id: string;
+  url: string;
+  region: string | null;
+  priority: number;
+  insecure: boolean;
+  source: string;
+  last_ok: number | null;
+  last_error: string | null;
+  last_error_at: number | null;
+}
+
+export interface TransitLimits {
+  max_connections: number;
+  max_bandwidth: number;
+  max_bytes: number;
+  max_duration_ms: number;
+}
+
+export interface TransitSessionInfo {
+  requester: string;
+  target: string;
+  started_at: number;
+  expires_at: number;
+  bytes: number;
+}
+
+export interface TransitReport {
+  local_enabled: boolean;
+  limits: TransitLimits;
+  admin_authorized: boolean;
+  requests_allowed: boolean;
+  active: TransitSessionInfo[];
+  denied: number;
+  last_denial: string | null;
+}
+
+export interface PeerConnectivity {
+  name: string;
+  online: boolean;
+  active_path: string | null;
+  path_count: number;
+  rtt_ms: number | null;
+  verdict: string;
+  evidence: string;
+}
+
+export interface ConnectivityEvent {
+  at: number;
+  kind: string;
+  node: string | null;
+  path: string | null;
+  candidate: string | null;
+  result: string;
+  detail: string | null;
+}
+
+export interface ConnectivityDiagnostics {
+  node: string;
+  at: number;
+  interfaces: string[];
+  relays: RelayStatusInfo[];
+  rendezvous: RendezvousStatusInfo[];
+  transit: TransitReport;
+  peers: PeerConnectivity[];
+  events: ConnectivityEvent[];
+  config_revision: number | null;
+  readAt?: number | null;
+}
+
+export interface ConnectivityChangedResult {
+  revision: number;
+  pushed: number;
+  unreachable: string[];
+  probe: ProbeReport | null;
+}
+
+export interface GatewayTicketInfo {
+  ticket: string;
+  enabled: boolean;
+  name: string;
+}
+
+export interface ReachabilityView {
+  publisher: string;
+  target: string;
+  path: string;
+  rtt_ms: number | null;
+  transit_available: boolean;
+  observed_at: number;
+  expires_at: number;
+}
+
+export interface LocalShare {
+  id: string;
+  kind: "drive" | "service" | "terminal";
+  target: string;
+  state: "active" | "expired" | "exhausted" | "revoked";
+  expires_at: number;
+  remaining_uses: number | null;
+}
+
+export interface LocalDnsAnswer {
+  rcode: "ok" | "nxdomain" | "servfail" | "timeout" | "other";
+  addrs: string[];
+  fake_ip: boolean;
+}
+
+export type DnsEdit =
+  | { kind: "add"; id: string; domain: string; action: "allow" | "nxdomain" | "nodata" }
+  | { kind: "add"; id: string; domain: string; action: "override"; address: string; ttl: number }
+  | { kind: "remove"; id: string };
+
+export interface DnsEditPreview {
+  preview: string; id: string; matcher: string; action: DnsAction;
+}
+
+export type HttpDebugRule = { id: string; host: string; enabled: boolean;
+  kind: "map_local" | "fault" | "redirect" | "headers"; status: number | null; editable?: boolean };
+
+export type HttpFaultEdit = { kind: "add"; id: string; host: string; path: string; status: number } | { kind: "remove"; id: string };
+
 type Commands = {
+  unified_route_status: { args: {}; result: { active: boolean; rule_count: number } };
+  unified_route_preview: { args: { plan: string }; result: { dry_run: true; rule_count: number; outlet_count: number; preview?: string } };
+  unified_route_apply: { args: { plan: string; preview: string; confirmed: true }; result: { active: boolean; rule_count: number } };
+  local_recovery_readiness: { args: {}; result: { readiness: {
+    state: "unknown" | "unconfirmed" | "skipped" | "confirmed";
+    generated_at: number | null;
+    checked_at: number | null;
+  } | null } };
+  http_debug_rules: { args: {}; result: { rules: HttpDebugRule[] } };
+  http_fault_preview: { args: { draft: HttpFaultEdit }; result: { preview: string; rule: HttpDebugRule; path: string } };
+  http_fault_apply: { args: { draft: HttpFaultEdit; preview: string }; result: { applied: true } };
+  http_debug_preview: { args: { host: string; path: string }; result: { source: "predicted"; match: HttpDebugRule | null } };
   devices: { args: {}; result: { devices: Device[]; readAt: number | null } };
+  local_shares: { args: {}; result: { shares: LocalShare[] } };
+  local_service_publish: {
+    args: { name: string; port: number; protocol: "http" | "tcp"; confirmed: true };
+    result: { path: string };
+  };
+  local_share_revoke: { args: { id: string; confirmed: boolean }; result: { id: string; revoked: true } };
+  local_service_registrations: { args: {}; result: { services: { name: string; port: number; protocol: string; revision: string }[] } };
+  local_service_remove: { args: { name: string; revision: string; confirmed: true }; result: { name: string; removed: true } };
   paths: { args: { device: string }; result: { paths: Path[]; readAt: number | null } };
   services: { args: { device: string }; result: { services: Service[]; readAt: number | null } };
   service_health: {
@@ -232,6 +460,14 @@ type Commands = {
     result: { health: ServiceHealth };
   };
   flows: { args: {}; result: { source: "observed"; flows: Flow[] } };
+  dns_change_preview: { args: { change: DnsEdit }; result: DnsEditPreview };
+  dns_change_apply: { args: { change: DnsEdit; preview: string }; result: { applied: true } };
+  local_dns_probe: {
+    args: { domain: string };
+    result: { probe: { name: string; tun_enabled: boolean; dns_rule: string; route: string; a: LocalDnsAnswer; aaaa: LocalDnsAnswer } };
+  };
+  dns_rules: { args: {}; result: { rules: { id: string; matcher: string; action: DnsAction }[] } };
+  dns_explain: { args: { domain: string }; result: { source: "predicted"; result: DnsDecision } };
   route_preview: { args: { target: string }; result: { source: "predicted"; explanation: unknown } };
   route_audit: { args: {}; result: { source: "predicted"; audit: { issues: RuleIssue[] } } };
   routes: { args: {}; result: { rules: RouteRule[] } };
@@ -241,6 +477,10 @@ type Commands = {
   rule_remove_preview: { args: { index: number }; result: RuleRemovePreview };
   rule_remove: { args: { index: number; preview: string }; result: { total: number; audit?: { issues: RuleIssue[] } } };
   rule_rollback: { args: {}; result: { ok: true } };
+  app_routes: { args: {}; result: { rules: AppRouteRule[] } };
+  app_rule_preview: { args: { app: string; rule: RuleDraft }; result: AppRulePreview };
+  app_rule_apply: { args: { app: string; rule: RuleDraft; preview: string }; result: { index: number; warnings: string[] } };
+  app_rule_remove: { args: { index: number; expected: string }; result: { ok: true } };
   managed_capabilities: { args: { device: string }; result: { capabilities: ManagedCapabilities } };
   managed_state: { args: { device: string; view: StateView; limit: number; cursor?: string }; result: { state: ManagedState } };
   managed_events: {
@@ -259,6 +499,7 @@ type Commands = {
   };
   managed_operation: { args: { device: string; operation_id: string }; result: { operation: PolicyOperation } };
   managed_policy_pending: { args: {}; result: { pending: PendingPolicyConfirmation | null } };
+  managed_policy_status: { args: {}; result: { policy_status: PolicyStatus } };
   managed_policy_confirm: {
     args: { publisher: string; operation_id: string; approve: boolean };
     result: { operation: PolicyOperation };
@@ -274,6 +515,25 @@ type Commands = {
     result: EnrollmentRequestResult;
   };
   enrollment_status: { args: { request_id?: string | null }; result: EnrollmentRequestResult };
+  enrollment_grants: {
+    args: {};
+    result: { grants: { device_id: string; device: string; expires_at: number }[] };
+  };
+  enrollment_grant_set: {
+    args: { device_id: string; days: number | null; confirmed: boolean };
+    result: { grants: { device_id: string; device: string; expires_at: number }[] };
+  };
+  android_enrollment_notice_enable: { args: { signer: string }; result: { enabled: boolean } };
+  android_enrollment_notice_disable: { args: {}; result: { enabled: boolean } };
+  android_enrollment_notice_status: { args: {}; result: { enabled: boolean } };
+  enrollment_approver_inbox: {
+    args: { signer: string };
+    result: { grant_expires_at: number; pending: { request_id: string; device: string; platform: string; fingerprint: string; expires_at: number }[] };
+  };
+  enrollment_approver_submit: {
+    args: { signer: string; request_id: string; approve: boolean; sas: string | null };
+    result: { request_id: string; approved: boolean; delivered: boolean };
+  };
   enrollment_list: { args: {}; result: EnrollmentListResult };
   enrollment_approve: { args: { request_id: string; name?: string | null }; result: EnrollmentDecisionResult };
   enrollment_reject: { args: { request_id: string; reason?: string | null }; result: EnrollmentDecisionResult };
@@ -282,7 +542,7 @@ type Commands = {
   discovery_migrate: { args: { url: string; pinned_ca_sha256?: string | null }; result: DiscoveryConfig };
   proxy_engine_status: { args: {}; result: ProxyEngineStatus };
   proxy_engine_import: {
-    args: { url?: string | null; yaml?: string | null; name?: string | null };
+    args: { url?: string | null; yaml?: string | null; name?: string | null; user_agent?: string | null };
     result: ProxyEngineImportResult;
   };
   proxy_engine_toggle: {
@@ -291,10 +551,70 @@ type Commands = {
   };
   proxy_engine_groups: { args: {}; result: { groups: ProxyGroup[] } };
   proxy_engine_select: { args: { group: string; proxy: string }; result: { ok: true; group: string; proxy: string } };
+  session_list: { args: { device: string }; result: { sessions: TerminalSession[]; readAt: number | null } };
+  session_kill: { args: { device: string; session: string }; result: { ok: true } };
+  terminal_open: {
+    args: { device: string; session: string; cols: number; rows: number; create: boolean };
+    result: { handle: string; device: string; session: string };
+  };
+  terminal_read: { args: { handle: string; wait_ms: number }; result: { data: string; end: TerminalEnd | null } };
+  terminal_input: { args: { handle: string; data: string }; result: { ok: true } };
+  terminal_resize: { args: { handle: string; cols: number; rows: number }; result: { ok: true } };
+  terminal_close: { args: { handle: string }; result: { ok: true } };
   proxy_engine_delay: {
     args: { target: string; is_group: boolean; url?: string | null; timeout_ms?: number | null };
     result: { target: string; is_group: boolean; result: unknown };
   };
+  connectivity_doctor: { args: { node?: string | null }; result: ConnectivityDiagnostics };
+  connectivity_gateway_status: { args: {}; result: GatewayTicketInfo };
+  connectivity_gateway_set: { args: { on: boolean }; result: GatewayTicketInfo };
+  connectivity_relay_probe: { args: { target: string }; result: { probe: ProbeReport } };
+  connectivity_relay_add: {
+    args: {
+      url: string;
+      id?: string | null;
+      region?: string | null;
+      lan_prefix?: string | null;
+      insecure?: boolean;
+      priority?: number | null;
+      served_by?: string | null;
+    };
+    result: ConnectivityChangedResult;
+  };
+  connectivity_relay_rm: { args: { id: string }; result: ConnectivityChangedResult };
+  connectivity_rendezvous_probe: { args: { target: string }; result: { probe: ProbeReport } };
+  connectivity_rendezvous_add: {
+    args: {
+      url: string;
+      id?: string | null;
+      region?: string | null;
+      insecure?: boolean;
+      priority?: number | null;
+    };
+    result: ConnectivityChangedResult;
+  };
+  connectivity_rendezvous_rm: { args: { id: string }; result: ConnectivityChangedResult };
+  connectivity_transit_enable: {
+    args: {
+      max_connections: number;
+      max_bandwidth?: string | null;
+      max_bytes?: string | null;
+      max_duration?: string | null;
+    };
+    result: { transit: TransitReport; readAt?: number | null };
+  };
+  connectivity_transit_disable: { args: {}; result: { transit: TransitReport; readAt?: number | null } };
+  connectivity_transit_policy: {
+    args: {
+      requests_allowed?: boolean | null;
+      servers_mode?: "disabled" | "any" | "listed" | null;
+      servers_list?: string[] | null;
+      deny?: string[] | null;
+      undeny?: string[] | null;
+    };
+    result: ConnectivityChangedResult;
+  };
+  connectivity_reachability: { args: {}; result: { entries: ReachabilityView[]; readAt?: number | null } };
 };
 
 type Message = { kind: "query" | "open"; request: object; id?: number };

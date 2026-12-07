@@ -7,7 +7,7 @@ Two test applications use two distinguishable TCP/UDP SOCKS5 fixtures.
 Use --confirm-capture to exercise owner confirmation on Android 12 or newer.
 This mode requires the root ADB shell to access the system VPN manager Binder.
 """
-# covers: R124, R125
+# covers: R124, R125, R153
 import argparse
 from contextlib import ExitStack
 from ipaddress import IPv4Address
@@ -242,6 +242,12 @@ def verify_capture_confirmation(stack, args, work, device, probe, admin, snapsho
     verify_blocked(probe, events, echo, host, "waiting-for-owner")
     assert admin("manage", "policy", "phone")["policy"]["active_revision"] == revision
     assert probe.vpn_id() == locked_vpn, "pending publication changed the VPN"
+    # R153: the target shows who changed what and posts a confirmation notice.
+    status = device.nexus("manage", "status")["policy_status"]
+    assert status["pending"] and status["pending"]["operation_id"] == operation_id, status
+    assert status["pending"]["publisher_name"], status
+    wait_for("policy confirmation notification (R153)",
+             lambda: "policy-confirm" in device.shell("dumpsys", "notification", "--noredact"), timeout=30)
 
     confirmation = device.nexus_raw("manage", "confirm", pending["publisher"], operation_id, "approve")
     if confirmation.returncode == 0:
@@ -260,6 +266,10 @@ def verify_capture_confirmation(stack, args, work, device, probe, admin, snapsho
     assert receipt["status"] == "applied" and receipt["active_revision"] == revision + 1, receipt
     wait_for("ADB reconnected after VPN handover", lambda: device.shell("id", "-u") == "0", timeout=30)
     assert device.nexus("manage", "pending")["pending"] is None
+    source = device.nexus("manage", "status")["policy_status"]["source"]
+    assert source["kind"] == "remote" and source["operation_id"] == operation_id, source
+    wait_for("policy confirmation notification withdrawn (R153)",
+             lambda: "policy-confirm" not in device.shell("dumpsys", "notification", "--noredact"), timeout=30)
     rebuilt_vpn = probe.vpn_id()
     assert rebuilt_vpn and rebuilt_vpn != locked_vpn, "confirmed publication did not replace the VPN"
     verify_blocked(probe, events, echo, host, "captured-and-rejected")

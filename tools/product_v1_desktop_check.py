@@ -82,7 +82,7 @@ def check(binary, desktop):
             return json.loads(result.stdout)
 
         eventually("independent daemon", lambda: cli_json("status"), daemon)
-        if not cli_json("init", "--name", "product-v1-ui"):
+        if not cli_json("init", "--skip-recovery-check", "--name", "product-v1-ui"):
             raise RuntimeError("could not initialize test network")
         before = cli_json("status")
         if not before or not before["online"]:

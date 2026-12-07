@@ -15,7 +15,10 @@
 
 ## 关键行为
 
-- **iroh 不会自己换 home relay。** Nexus 的健康检查每 1.5 秒对每个中继做一次 `/ping`，连续 2 次失败或断开超过 1.5 秒就把它移出 RelayMap，iroh 随即选下一个；故障中继按指数退避（最长 30 秒）探测，恢复后放回。经故障中继的缓存连接在下次使用时丢弃重连。home relay 变化后 runtime 重新通告名册和地址。
+- **iroh 不会自己换 home relay。** Nexus 的健康检查每 1.5 秒对每个中继做一次 `/ping`，连续 2 次失败或断开超过 1.5 秒就把它移出 RelayMap，iroh 随即选下一个；故障中继按指数退避（最长 30 秒）探测，恢复后放回。存活的 QUIC 连接优先在同一连接内补路或切到已验证的备用路径，故障中继不自动触发关闭整个仍存活的 RPC 连接。home relay 变化后 runtime 重新通告名册和地址；已建立连接的故障检测不依赖全网故障通知。
+- **配置补拉（R126）**：管理设备探测成功后签发新修订并推送；在线成员可以提供已签名配置。设备有界轮询已知成员，验签、校验根和版本，首个候选不可达、返回空配置或旧版本时不会停止寻找其他候选。成员仍不能替管理端签发。
+- **已入网设备重新发现（R123/R130）**：原生端点通过显式配置的 PKARR 候选发布和解析带签名、有效期的中继地址，不发布局域网直连地址；与短码查找区分。没有共同可达入口时，不承诺两端同时换网后仍能找到彼此。
+- **按需与热备（R127）**：默认故障后按需在仍存活的 QUIC 上补路径；原生端点设置 `NEXUS_RELAY_HOT_STANDBY=1` 可在活跃连接上提前验证额外中继路径。两种模式均以原连接与原流保留为通过标准；单纯重新拨号只算新请求恢复。热备不承诺零丢包、零停顿或在无备路时不断线。
 - **成员中继准入**：名册成员加上管理设备为探测临时登记的端点（60 秒），每台设备最多 8 条连接。
 - **Peer Transit**：A 和 B、B 和 C 之间各有一条 `nexus/transit/1` 连接；A 的 QUIC 数据包装进 FORWARD 帧交给 B，B 只把 FORWARD 改成 DELIVER 转给 C，不会再次转发，所以路径最多一个中间节点。A–C 的 TLS 握手在两端完成。B 承担转接需要本机打开且管理策略授权；B 签发的短期凭证（最长 15 分钟）限定请求方、目标和上限。
 - **经网关入网**：新设备把自己的长加入码和短码密文交给网关（加入协议上的 `GatewayJoin`），网关代发短码、用 `JoinPending` 告诉管理设备；管理设备批准时用 `JoinForward` 请网关转交邀请。网关验证邀请由本网络根签名且包含新设备和网关自己，新设备只接受包含该网关的名册。
@@ -30,6 +33,9 @@
 | 连接配置签名、篡改、版本回退 | R126 | `nexus-core-proto` 单元测试 | `PASS(unit)` |
 | home relay 进程退出后 10 秒内恢复 | R127 | `crates/nexus-fabric-iroh/tests/connectivity.rs::relay_pool_fails_over_when_the_home_relay_exits` | `PASS(real-iroh-loopback)`，约 3.2 秒 |
 | home relay 黑洞（TCP 不断、数据不通）后 10 秒内恢复 | R127 | `...::relay_pool_fails_over_when_the_home_relay_is_blackholed` | `PASS(real-iroh-loopback)`，约 6.4 秒 |
+| 管理设备离线，普通在线成员提供有效签名的新修订 | R126 | `relay_mesh.rs::member_recovers_relay_config_when_the_admin_is_offline` | 仿真回归；真实 daemon 环境另验 |
+| 两端分别换中继并重启，旧提示失效，首选目录返回 503；通过备用目录完成请求 | R123、R130 | `peer_lookup.rs::existing_peers_reconnect_after_both_change_relay_and_primary_lookup_fails` | 使用独立回环目录和中继的真实 QUIC RPC；公网与跨物理网络 `NOT_RUN` |
+| 独立回环中继发生退出或黑洞，按需/热备保持同一 QUIC 和同一原流，另测新请求 | R127 | `connectivity.rs::relay_stream_continuity_*`（四用例） | 回环回归；公网、非对称故障域和 Peer Transit 接管原流 `NOT_RUN` |
 | 中继探测分步报告 TCP、中继握手、真实转发 | R128 | `...::relay_probe_reports_each_step` | `PASS(real-iroh-loopback)` |
 | 成员中继只准入名册成员和探测端点 | R129 | `...::member_relay_only_admits_roster_members_and_probe_keys` | `PASS(real-iroh-loopback)` |
 | 碰头服务候选增删与同步、离线服务探测失败 | R130 | `relay_mesh.rs::rendezvous_pool_is_managed_by_the_admin` | `PASS(sim)` |
@@ -45,3 +51,5 @@
 - 局域网广播只是方便：票据里的节点标识由 QUIC 握手验证，但局域网里的恶意广播者可以冒充网关拿到加入码；在不可信的局域网里请用 `nexus gateway` 输出的票据明确指定网关。
 - 自动选择转接节点依赖可达性通告；通告不可用时用 `nexus transit connect <目标> --via <设备>` 明确指定。
 - 转接的带宽上限按一秒的窗口计量，突发可能短暂超出。
+
+R127 的字段、回环入口及真实网络的故障隔离要求见 [公网原流连续性验收](relay-field-acceptance.md)。

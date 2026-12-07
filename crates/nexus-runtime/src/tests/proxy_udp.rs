@@ -235,10 +235,11 @@ async fn public_udp_socks_associates_or_closes_without_fallback() {
             .udp_targets
             .borrow_mut()
             .insert(direct_addr, direct);
-        node.routes.borrow_mut().rules.push(Rule {
-            matcher: route::Matcher::Domain("public.test".into()),
-            outbound: Outbound::Socks5(upstream.to_string()),
-        });
+        use nexus_net_core::import::{UnifiedClashBinding, UnifiedClashInput};
+        node.set_unified_routes(Some(UnifiedClashInput {
+            rules: vec!["DOMAIN,public.test,UDP".into(), "MATCH,REJECT".into()],
+            fixed_socks5: vec![UnifiedClashBinding { group: "UDP".into(), address: upstream }],
+        })).unwrap();
         let mut pool = FakePool::new([198, 18, 0, 0].into(), 16).unwrap();
         let target = SocketAddr::new(pool.assign("public.test").into(), direct_addr.port());
         node.enable_tun("test", pool);
@@ -325,7 +326,9 @@ fn application_capture_selects_literal_ip_and_preserves_private_routes() {
     };
     for literal in ["192.0.2.10:443", "[2001:db8::1]:443"] {
         let address = literal.parse().unwrap();
-        assert!(node.tun_target(address, &TunRouting::FakeIp).is_none());
+        // F19: FakeIp 模式允许裸 IP 流量通过默认出站/规则路由，不再在 TUN 层拒绝。
+        let fake_ip_target = node.tun_target(address, &TunRouting::FakeIp).unwrap();
+        assert_eq!(fake_ip_target.to_string(), literal);
         let target = node.tun_target(address, &forced()).unwrap();
         assert_eq!(target.to_string(), literal);
         assert_eq!(
@@ -333,6 +336,9 @@ fn application_capture_selects_literal_ip_and_preserves_private_routes() {
             Decision::Default(Outbound::Exit("vps".into()))
         );
     }
+    assert!(node
+        .tun_target("198.18.0.50:443".parse().unwrap(), &TunRouting::FakeIp)
+        .is_none());
     assert!(node
         .tun_target("198.18.0.50:443".parse().unwrap(), &forced())
         .is_none());

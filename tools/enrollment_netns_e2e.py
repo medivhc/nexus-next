@@ -272,7 +272,7 @@ def main():
         dev_exp.start(rendezvous=f"{SELF_URL}/pkarr")
 
         # 3. 建网、检查默认官方发现未部署、配置 hosted 发现、生成标准邀请与 60s 短有效期邀请
-        admin.run("init", "--name", "admin")
+        admin.run("init", "--skip-recovery-check", "--name", "admin")
         initial_disc = admin.run("discovery", "status")
         assert initial_disc["official_default_deployed"] is False, initial_disc
         assert initial_disc["discovery_url"] is None, initial_disc

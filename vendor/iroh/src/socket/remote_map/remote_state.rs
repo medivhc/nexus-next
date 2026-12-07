@@ -120,6 +120,7 @@ type AddrEvents = MergeUnbounded<
 /// This actor manages all connections to the remote endpoint.  It will trigger holepunching
 /// and select the best path etc.
 pub(super) struct RemoteStateActor {
+    nexus_relay_assist: n0_watcher::Direct<super::NexusRelayAssist>,
     /// All connections we have to this remote endpoint.
     connections: FxHashMap<ConnId, ConnectionState>,
     /// State of the actor and hooks into the rest of the remote endpoint.
@@ -202,8 +203,10 @@ impl RemoteStateActor {
         metrics: Arc<SocketMetrics>,
         address_lookup: AddressLookupServices,
         path_selector: Arc<dyn PathSelector>,
+        nexus_relay_assist: n0_watcher::Direct<super::NexusRelayAssist>,
     ) -> Self {
         Self {
+            nexus_relay_assist,
             connections: FxHashMap::default(),
             state: State {
                 endpoint_id,
@@ -270,6 +273,8 @@ impl RemoteStateActor {
         // NEXUS: 多路径：更常检查，断过的路径恢复后尽快重新打开。
         let check_connections = time::interval(if NEXUS_SINGLE_IP_PATH { UPGRADE_INTERVAL } else { NEXUS_CHECK_INTERVAL });
         n0_future::pin!(check_connections);
+        let mut nexus_retry = time::interval(Duration::from_millis(500));
+        nexus_retry.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
 
         loop {
             let scheduled_path_open = match self.state.scheduled_open_path {
@@ -336,6 +341,15 @@ impl RemoteStateActor {
                 }
                 Some(item) = maybe_next(self.state.address_lookup_stream.as_mut()), if self.state.address_lookup_stream.is_some() => {
                     self.state.handle_address_lookup_item(item);
+                }
+                changed = self.nexus_relay_assist.updated() => {
+                    if changed.is_ok() {
+                        self.refresh_nexus_relay_path();
+                        self.select_path();
+                    }
+                }
+                _ = nexus_retry.tick(), if !self.connections.is_empty() && self.nexus_relay_assist.get().standby.is_some() => {
+                    self.refresh_nexus_relay_path();
                 }
                 _ = check_connections.tick() => {
                     self.check_connections();
@@ -466,6 +480,7 @@ impl RemoteStateActor {
                 }
             }
         }
+        self.refresh_nexus_relay_path();
         self.trigger_holepunching();
         self.select_path();
         tx.send(path_state_receiver).ok();
@@ -672,10 +687,28 @@ impl RemoteStateActor {
     #[instrument(skip_all)]
     fn select_path(&mut self) {
         let current_path = self.state.selected_path.as_ref();
-        let selected_addr = {
+        let mut selected_addr = {
             let ctx = PathSelectionContext::new(current_path, &self.connections);
             self.state.path_selector.select(&ctx).selected().cloned()
         };
+
+        let assist = self.nexus_relay_assist.get();
+        let failed = |p: &transports::FourTuple| matches!(p, transports::FourTuple::Relay { url, .. } if assist.failed.contains(url));
+        if selected_addr.as_ref().is_some_and(|p| matches!(p, transports::FourTuple::Relay { url, .. } if assist.standby.as_ref() == Some(url) || assist.hot_home.as_ref() == Some(url)))
+            && let Some(current) = current_path
+            && let transports::FourTuple::Relay { url, .. } = current
+            && !assist.failed.contains(url)
+            && self.connections.values().any(|conn| conn.paths.values().any(|path| path == current))
+        {
+            // Validation is not a path switch: keep the healthy incumbent.
+            selected_addr = Some(current.clone());
+        }
+        if selected_addr.as_ref().is_some_and(failed) || (selected_addr.is_none() && current_path.is_some_and(failed)) {
+            // Only consider paths that Noq has already notified us are established.
+            selected_addr = self.connections.values().flat_map(|c| c.paths.values())
+                .find(|p| matches!(p, transports::FourTuple::Relay { url, .. } if assist.standby.as_ref() == Some(url) && !assist.failed.contains(url)))
+                .cloned();
+        }
 
         if let Some(addr) = selected_addr
             && self.state.selected_path.as_ref() != Some(&addr)
@@ -773,8 +806,34 @@ impl RemoteStateActor {
                 self.state.set_path_status(*conn_id, &path, path_fourtuple);
             }
 
+            // NEXUS: only mark/requeue packets from a known failed old path after
+            // this same connection has an established replacement.
+            let assist = self.nexus_relay_assist.get();
+            if conn_state.paths.values().any(|p| p == &selected) {
+                for (id, path) in &conn_state.paths {
+                    if path != &selected
+                        && matches!(path, transports::FourTuple::Relay { url, .. } if assist.failed.contains(url))
+                        && let Some(path) = conn.path(*id)
+                    {
+                        path.nexus_fail_over();
+                    }
+                }
+            }
+
             // Record the new selected path in the path watcher.
             conn_state.path_state.record_selected(&selected);
+        }
+    }
+
+    // NEXUS: only the original QUIC client opens a new path; its peer receives it
+    // via the exact standby relay where both configured endpoints are registered.
+    fn refresh_nexus_relay_path(&mut self) {
+        let assist = self.nexus_relay_assist.get();
+        for url in assist.standby.into_iter().chain(assist.hot_home) {
+            self.open_path_on_all_conns(&transports::FourTuple::Relay {
+                url,
+                endpoint_id: self.state.endpoint_id,
+            });
         }
     }
 

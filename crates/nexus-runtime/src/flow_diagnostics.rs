@@ -144,6 +144,19 @@ impl FlowTrace {
         self.0.error_code = Some(code.into());
     }
 
+    pub(crate) fn block_by_dns(&mut self, code: &'static str) {
+        self.0.decision = "reject".into();
+        self.0.decision_reason = "dns_policy".into();
+        // The route matcher result is not a rule that was actually executed.
+        self.0.matched_rule_id = None;
+        self.0.matched_rule_kind = Some("dns".into());
+        self.blocked(code);
+    }
+
+    pub(crate) fn note_upstream_boundary(&mut self) {
+        self.detail("交给 SOCKS5 上游；其下游规则和实际代理节点未确认");
+    }
+
     pub(crate) fn failure(&mut self, failure: &ProxyFail) {
         // Explicit fail-closed dispositions have already recorded a specific error.
         if self.0.error_code.is_some() {
@@ -211,6 +224,42 @@ impl<T: Transport, S: System> Node<T, S> {
         let mut trace = self.new_flow(target, protocol, ingress, app_id, kind, reason);
         trace.0.matched_rule_id = rule_index.map(|i| (i + 1) as u32);
         trace.0.matched_rule_kind = matched_rule_kind;
+        let unified = match decision {
+            Decision::Default(outbound) if !app_override => {
+                self.unified_explanation(target, outbound)
+            }
+            _ => None,
+        };
+        if let Some(nexus_wire::RouteExplanation::Unified { index, .. }) = unified {
+            trace.0.decision_reason = if index.is_some() {
+                "unified_rule"
+            } else {
+                "unified_match"
+            }
+            .into();
+            trace.0.matched_rule_id = index;
+            trace.0.matched_rule_kind = index.map(|_| "unified".into());
+        }
+        trace
+    }
+
+    /// 带四层判定（R150）的连接记录：命中应用交叉规则时原因记为 `app_domain_rule`，规则编号是 `nexus route app ls` 的编号。
+    pub(crate) fn flow_trace_layered(
+        &self,
+        ingress: &str,
+        protocol: FlowProtocol,
+        target: &Target,
+        app_id: Option<String>,
+        layered: &nexus_net_core::app_route::Layered,
+    ) -> FlowTrace {
+        use nexus_net_core::app_route::Layer;
+        let app_override = matches!(layered.layer, Layer::AppDomain | Layer::AppDefault);
+        let mut trace = self.flow_trace(ingress, protocol, target, app_id, &layered.decision, app_override);
+        if let (Layer::AppDomain, Some(index)) = (layered.layer, layered.app_rule) {
+            trace.0.decision_reason = "app_domain_rule".into();
+            trace.0.matched_rule_id = Some(index as u32 + 1);
+            trace.0.matched_rule_kind = Some("app_domain".into());
+        }
         trace
     }
 

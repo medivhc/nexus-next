@@ -35,15 +35,25 @@ test("browses a device, reads only its observed flow, and probes on explicit req
       args: ["--no-sandbox"],
     });
     const page = await browser.newPage({ viewport: { width: 385, height: 740 } });
+    // covers: D4, R155. The bridge is a fixture; native CAS has a real IPC test.
     const fixture = {
       devices: {
         readAt: 1733000000000,
         devices: [
-          { id: "phone-id", name: "phone", online: true, isSelf: true, kind: null, rttMs: null, observedAt: null },
-          { id: "home-id", name: "home", online: true, isSelf: false, kind: "relay", rttMs: 25, observedAt: null },
+          { id: "phone-id", name: "phone", online: true, isSelf: true, kind: null, rttMs: null, observedAt: null,
+            role: "admin", host: { source: "unknown", id: null, reason: "Android" }, sameHostAs: [], capabilities: [] },
+          { id: "home-id", name: "home", online: true, isSelf: false, kind: "relay", rttMs: 25, observedAt: null,
+            role: "member", host: { source: "manual", id: "rack1", reason: null }, sameHostAs: ["nas"], capabilities: ["exit", "storage"] },
           { id: "laptop-id", name: "laptop", online: false, isSelf: false, kind: null, rttMs: null, observedAt: null },
         ],
       },
+      local_service_registrations: { services: [] },
+      local_shares: { shares: [
+        { id: "0123abcd", kind: "service", target: "public-web", state: "active", expires_at: 1733086400000, remaining_uses: 2 },
+        { id: "0123abce", kind: "drive", target: "work:/used", state: "exhausted", expires_at: 1733086400000, remaining_uses: 0 },
+        { id: "0123abcf", kind: "service", target: "old-web", state: "expired", expires_at: 1733086400000, remaining_uses: null },
+        { id: "0123abdd", kind: "terminal", target: "watched", state: "revoked", expires_at: 1733086400000, remaining_uses: null }
+      ] },
       paths: {
         paths: [{ kind: "relay", local: "relay", remote: "anchor", rttMs: 39, txBytes: 1024, rxBytes: 2048, metered: false, observedAt: null }],
       },
@@ -53,9 +63,23 @@ test("browses a device, reads only its observed flow, and probes on explicit req
         observed_at: 1733000000000, state: "observed", error: null, source: "phone",
       },
       routes: { rules: [] },
+      local_dns_probe: { probe: { name: "private-proof.test", tun_enabled: false, dns_rule: "block_nxdomain:block-proof",
+        route: "default:direct", a: { rcode: "servfail", addrs: [], fake_ip: false },
+        aaaa: { rcode: "servfail", addrs: [], fake_ip: false } } },
+      dns_rules: { rules: [{ id: "block-proof", matcher: "exact:private-proof.test", action: "BlockNxdomain" }] },
+      dns_explain: { source: "predicted", result: { BlockedNxdomain: { rule_id: "block-proof" } } },
+      http_debug_rules: { rules: [{ id: "local-demo", host: "exact:api.test", enabled: true, kind: "fault", status: 503 }] },
+      http_debug_preview: { source: "predicted", match: { id: "local-demo", host: "exact:api.test", enabled: true, kind: "fault", status: 503 } },
       rule_preview: { preview: "v1", canApply: true, index: 1, outbound: "拒绝", match: "exact:proof.test", issues: [] },
       rule_apply: { total: 1 },
       rule_rollback: { ok: true },
+      app_routes: { rules: [] },
+      app_rule_preview: {
+        preview: "a1", canApply: true, index: 1, app: "browser.service", match: "example.com", outbound: "经 home 出去",
+        issues: [{ rule_index: 1, message: "应用规则第 1 条（browser.service · example.com）与全局第 1 条规则（exact:proof.test → 拒绝）重叠的部分按全局硬约束处理，不按应用规则" }],
+      },
+      app_rule_apply: { index: 1, warnings: ["本机此刻没有接管 browser.service 的流量，规则已保存但暂不生效"] },
+      app_rule_remove: { ok: true },
       flows: {
         source: "observed",
         flows: [{
@@ -69,6 +93,8 @@ test("browses a device, reads only its observed flow, and probes on explicit req
     };
     await page.addInitScript((data) => {
       window.testRequests = [];
+      window.flowFixture = data.flows;
+      window.deviceFixture = data.devices;
       window.addEventListener("DOMContentLoaded", () => {
         const channel = new MessageChannel();
         channel.port1.onmessage = ({ data: raw }) => {
@@ -79,15 +105,64 @@ test("browses a device, reads only its observed flow, and probes on explicit req
           if (kind === "open") {
             reply.data = { address: "http://web.home.internal", launched: true };
           } else if (request.operation === "service_health") {
-            reply.data = { health: request.probe ? data.health : { ...data.health, state: "unknown", observed_at: null, reachable: null } };
+            reply.data = { health: request.probe ? data.health : { ...data.health, probe_type: "tcp_connect", state: "unknown", observed_at: null, reachable: null } };
           } else if (request.operation === "services" && request.device === "laptop-id") {
             reply = { id, ok: false, error: { code: "unreachable", message: "设备离线" } };
+          } else if (request.operation === "local_service_publish") {
+            if (request.name !== "fixture-web" || request.port !== 8081 || request.protocol !== "http" || !request.confirmed || request.device) {
+              throw new Error("unexpected publish request");
+            }
+            data.local_service_registrations.services = [{ name: "fixture-web", port: 8081, protocol: "http", revision: "a".repeat(64) }];
+            reply.data = { path: "phone/fixture-web" };
+          } else if (request.operation === "local_service_remove") {
+            if (request.name !== "fixture-web" || request.revision !== "a".repeat(64) || !request.confirmed) throw new Error("unexpected removal");
+            data.local_service_registrations.services = [];
+            reply.data = { name: request.name, removed: true };
+          } else if (request.operation === "local_share_revoke") {
+            const share = data.local_shares.shares.find((row) => row.id === request.id);
+            if (!request.confirmed || !share) throw new Error("unexpected revoke");
+            share.state = "revoked";
+            reply.data = { id: request.id, revoked: true };
+          } else if (request.operation === "http_fault_preview") {
+            const draft = request.draft;
+            const rule = draft.kind === "add" ?
+              { id: draft.id, host: "exact:" + draft.host, enabled: true, kind: "fault", status: draft.status, editable: true } :
+              data.http_debug_rules.rules.find((rule) => rule.id === draft.id);
+            reply.data = { preview: "fault-" + draft.kind, rule, path: draft.path ?? "/v1/" };
+          } else if (request.operation === "http_fault_apply") {
+            const draft = request.draft;
+            if (request.preview !== "fault-" + draft.kind) throw new Error("unexpected confirmation");
+            if (draft.kind === "add") data.http_debug_rules.rules.push({
+              id: draft.id, host: "exact:" + draft.host, enabled: true, kind: "fault", status: draft.status, editable: true,
+            });
+            else data.http_debug_rules.rules = data.http_debug_rules.rules.filter((rule) => rule.id !== draft.id);
+            reply.data = { applied: true };
+          } else if (request.operation === "dns_change_preview") {
+            const { kind: changeKind, id: ruleId, domain } = request.change;
+            const rule = changeKind === "add" ? { id: ruleId, matcher: "exact:" + domain, action: "BlockNxdomain" } :
+              data.dns_rules.rules.find((row) => row.id === ruleId);
+            reply.data = { preview: "dns-" + changeKind, ...rule };
+          } else if (request.operation === "dns_change_apply") {
+            const { kind: changeKind, id: ruleId, domain } = request.change;
+            if (request.preview !== "dns-" + changeKind) throw new Error("wrong preview");
+            if (changeKind === "add") {
+              data.dns_rules.rules.push({ id: ruleId, matcher: "exact:" + domain, action: "BlockNxdomain" });
+            } else {
+              data.dns_rules.rules = data.dns_rules.rules.filter((row) => row.id !== ruleId);
+            }
+            reply.data = { applied: true };
           } else if (request.operation === "rule_apply") {
             data.routes.rules = [{ index: 1, match: "exact:proof.test", outbound: "拒绝" }];
             reply.data = data.rule_apply;
           } else if (request.operation === "rule_rollback") {
             data.routes.rules = [];
             reply.data = data.rule_rollback;
+          } else if (request.operation === "app_rule_apply") {
+            data.app_routes.rules = [{ index: 1, app: "browser.service", label: "browser.service · example.com", match: "example.com", outbound: "经 home 出去", captured: false }];
+            reply.data = data.app_rule_apply;
+          } else if (request.operation === "app_rule_remove") {
+            data.app_routes.rules = [];
+            reply.data = data.app_rule_remove;
           } else {
             reply.data = data[request.operation];
           }
@@ -97,11 +172,18 @@ test("browses a device, reads only its observed flow, and probes on explicit req
       });
     }, fixture);
     await page.goto(`http://127.0.0.1:${server.address().port}`);
+    await page.getByRole("button", { name: "设备与服务" }).click();
     const health = page.getByRole("region", { name: "服务诊断" });
     await health.waitFor();
     assert.match(await health.innerText(), /节点往返时间\s+25 毫秒/);
+    // R148：信任角色与能力标签分开显示，带同机提示。
+    assert.match(await page.locator("main").innerText(), /信任角色\s+成员/);
+    assert.match(await page.locator("main").innerText(), /能力标签\s+\[exit\] \[storage\]/);
+    assert.match(await page.locator("main").innerText(), /同机归属\s+手工标签 rack1，同机：nas/);
+    assert.match(await page.getByRole("region", { name: "设备列表" }).innerText(), /同机：nas/);
     assert.match(await page.locator("main").innerText(), /路径往返时间估计\s+39 毫秒/);
     assert.match(await health.innerText(), /HTTP 首字节耗时\s+未测/);
+    assert.equal(await health.getByText("HTTP 首字节耗时", { exact: true }).locator("xpath=following-sibling::dd").getAttribute("title"), "仅 HTTP 探测提供");
     assert.equal(await page.evaluate(() => testRequests.filter((entry) => entry.request.probe).length), 0);
     await page.getByRole("button", { name: "检查服务" }).click();
     await health.getByText("123 毫秒", { exact: true }).waitFor();
@@ -109,6 +191,14 @@ test("browses a device, reads only its observed flow, and probes on explicit req
     assert.match(await health.innerText(), /服务观测设备\s+phone/);
     await page.getByRole("button", { name: "打开服务" }).click();
     await page.getByText("http://web.home.internal", { exact: true }).waitFor();
+    // Device list stays mounted while navigating away. Returning must see the new daemon snapshot.
+    await page.getByRole("button", { name: "代理订阅", exact: true }).click();
+    await page.evaluate(() => { window.deviceFixture.devices.find((device) => device.id === "laptop-id").online = true; });
+    await page.getByRole("button", { name: "设备与服务" }).click();
+    await page.getByRole("button", { name: "laptop 在线" }).waitFor();
+    await page.getByRole("button", { name: "代理订阅", exact: true }).click();
+    await page.evaluate(() => { window.deviceFixture.devices.find((device) => device.id === "laptop-id").online = false; });
+    await page.getByRole("button", { name: "设备与服务" }).click();
     await page.getByRole("button", { name: "laptop 离线" }).click();
     await page.getByRole("alert").filter({ hasText: "设备离线" }).waitFor();
     assert.equal(await page.getByRole("button", { name: "打开服务" }).count(), 0);
@@ -117,19 +207,145 @@ test("browses a device, reads only its observed flow, and probes on explicit req
     assert.match(await page.locator("main").innerText(), /命中规则\s+4/);
     assert.match(await page.locator("main").innerText(), /授权出口\s+jp/);
     assert.match(await page.locator("main").innerText(), /实际路径\s+中继 · via-anchor/);
+    const flowPanel = page.getByRole("region", { name: "实时连接归因" });
+    await page.getByRole("button", { name: /host~123:443/ }).click();
+    await page.evaluate(() => {
+      const original = window.flowFixture.flows[0];
+      window.flowFixture.flows.unshift({ ...original, flow_id: 18, target: "host~456:443" });
+    });
+    await page.getByRole("button", { name: /host~456:443/ }).waitFor();
+    assert.equal(await page.getByRole("heading", { name: "连接 #17" }).count(), 1);
+    await page.getByRole("button", { name: "暂停自动刷新" }).click();
+    await flowPanel.getByText(/自动刷新已暂停/).waitFor();
+    await page.evaluate(() => { window.flowFixture.flows.pop(); });
+    await page.getByRole("button", { name: "刷新连接" }).click();
+    await flowPanel.getByText("所选连接不在当前列表；请选择另一条连接。", { exact: true }).waitFor();
+    assert.equal(await page.getByRole("heading", { name: "连接 #18" }).count(), 0);
     await page.getByRole("textbox", { name: "按目标、应用或协议筛选" }).fill("udp");
     await page.getByText("没有匹配的连接。", { exact: true }).waitFor();
+    await page.getByRole("button", { name: "DNS 规则" }).click();
+    const dns = page.getByRole("region", { name: "本机 DNS 规则" });
+    await dns.getByText("block-proof", { exact: true }).waitFor();
+    await dns.getByLabel("新规则编号").fill("ad-proof");
+    await dns.getByLabel("精确域名").fill("ad.example.test");
+    await dns.getByRole("button", { name: "预览 DNS 新规则" }).click();
+    const edit = dns.getByRole("group", { name: "确认 DNS 规则改动" });
+    await edit.getByText(/新增 ad-proof.*exact:ad.example.test/).waitFor();
+    await edit.getByRole("button", { name: "取消改动" }).click();
+    assert.equal(await page.evaluate(() => testRequests.filter(({ request }) => request.operation === "dns_change_apply").length), 0);
+    await dns.getByRole("button", { name: "预览 DNS 新规则" }).click();
+    await edit.getByRole("button", { name: "确认 DNS 改动" }).click();
+    await dns.getByText("DNS 规则已保存。", { exact: true }).waitFor();
+    await dns.getByRole("button", { name: "删除 ad-proof" }).click();
+    await edit.getByText(/删除 ad-proof/).waitFor();
+    await edit.getByRole("button", { name: "确认 DNS 改动" }).click();
+    await dns.getByText("DNS 规则已删除。", { exact: true }).waitFor();
+    await dns.getByRole("button", { name: "删除 ad-proof" }).waitFor({ state: "detached" });
+    await dns.getByText("block-proof", { exact: true }).waitFor();
+    assert.deepEqual(await page.evaluate(() => testRequests.filter(({ request }) => request.operation === "dns_change_apply")
+      .map(({ request }) => [request.change.kind, request.change.id, request.preview])), [["add", "ad-proof", "dns-add"], ["remove", "ad-proof", "dns-remove"]]);
+    const explanation = page.getByRole("region", { name: "DNS 规则解释" });
+    await explanation.getByLabel("域名").fill("private-proof.test");
+    await explanation.getByRole("button", { name: "解释规则" }).click();
+    await explanation.getByText(/NXDOMAIN · 规则 block-proof/).waitFor();
+    assert.equal(await page.evaluate(() => testRequests.some((entry) => entry.request.operation === "local_dns_probe")), false);
+    const probe = page.getByRole("region", { name: "本机 DNS 实测" });
+    await probe.getByLabel("测试域名").fill("private-proof.test");
+    await probe.getByRole("button", { name: "查询 A 和 AAAA" }).click();
+    await probe.getByText("未启用 Nexus 虚拟网卡，没有发送 DNS 查询。").waitFor();
+    assert.equal(await probe.getByText(/SERVFAIL/).count(), 0);
+    const http = page.getByRole("region", { name: "本机 HTTP 调试" });
+    await http.getByLabel("HTTP 域名").fill("api.test");
+    await http.getByLabel("HTTP 路径").fill("/v1/item");
+    await http.getByRole("button", { name: "预览 HTTP 匹配" }).click();
+    await http.getByText("将匹配 local-demo · 故障模拟 · HTTP 503", { exact: true }).waitFor();
+    assert.deepEqual(await page.evaluate(() => testRequests.find((entry) => entry.request.operation === "http_debug_preview").request),
+      { operation: "http_debug_preview", host: "api.test", path: "/v1/item" });
+    // R109: applying a .test fault requires confirmation; removing it must not affect other rules.
+    await http.getByLabel("故障编号").fill("local-fault-proof");
+    await http.getByLabel("测试域名").fill("lab.example.test");
+    await http.getByLabel("测试路径").fill("/v1/");
+    await http.getByRole("button", { name: "预览故障规则" }).click();
+    const confirmFault = http.getByRole("group", { name: "确认故障规则改动" });
+    await confirmFault.getByText(/新增 local-fault-proof.*HTTP 503/).waitFor();
+    assert.equal(await page.evaluate(() => testRequests.filter(({ request }) => request.operation === "http_fault_apply").length), 0);
+    await confirmFault.getByRole("button", { name: "取消故障改动" }).click();
+    await http.getByRole("button", { name: "预览故障规则" }).click();
+    await confirmFault.getByRole("button", { name: "确认故障规则改动" }).click();
+    await http.getByText("已保存故障规则。", { exact: true }).waitFor();
+    await http.getByRole("button", { name: "移除 local-fault-proof" }).click();
+    await confirmFault.getByRole("button", { name: "确认故障规则改动" }).click();
+    await http.getByText("已移除故障规则。", { exact: true }).waitFor();
+    await http.getByRole("button", { name: "移除 local-fault-proof" }).waitFor({ state: "detached" });
+    assert.deepEqual(await page.evaluate(() => testRequests.filter(({ request }) => request.operation === "http_fault_apply")
+      .map(({ request }) => [request.draft.kind, request.draft.id, request.preview])), [
+      ["add", "local-fault-proof", "fault-add"], ["remove", "local-fault-proof", "fault-remove"],
+    ]);
     await page.getByRole("button", { name: "规则诊断" }).click();
     await page.getByRole("textbox", { name: "匹配值" }).fill("proof.test");
     await page.getByRole("button", { name: "预览新规则" }).click();
-    await page.getByText("新规则 1 · exact:proof.test → 拒绝", { exact: true }).waitFor();
+    await page.getByText("新规则 #1 · proof.test → 拒绝", { exact: true }).waitFor();
     assert.equal(await page.evaluate(() => testRequests.filter((entry) => entry.request.operation === "rule_apply").length), 0);
     await page.getByRole("button", { name: "确认应用" }).click();
-    await page.getByText("exact:proof.test → 拒绝", { exact: true }).waitFor();
+    await page.getByRole("region", { name: "本机规则管理" }).getByText("exact:proof.test → 拒绝", { exact: true }).waitFor();
+    // R150/R151：应用内规则——填了应用就是只对这个应用的规则，预览列出被全局硬约束挡住的部分。
+    await page.getByRole("textbox", { name: "应用（留空表示所有应用）" }).fill("browser.service");
+    await page.getByRole("combobox", { name: "匹配方式" }).selectOption("domain");
+    await page.getByRole("textbox", { name: "匹配值" }).fill("example.com");
+    await page.getByRole("combobox", { name: "操作" }).selectOption("exit");
+    await page.getByRole("textbox", { name: "出口设备" }).fill("home");
+    await page.getByRole("button", { name: "预览新规则" }).click();
+    await page.getByText("新应用规则 #1 · browser.service · example.com → 经 home 出去", { exact: true }).waitFor();
+    assert.match(await page.locator("main").innerText(), /按全局硬约束处理/);
+    const appPreview = (await page.evaluate(() => testRequests.filter((entry) => entry.request.operation === "app_rule_preview")))[0].request;
+    assert.deepEqual(appPreview, { operation: "app_rule_preview", app: "browser.service", rule: { match_kind: "domain", value: "example.com", action: { kind: "exit", destination: "home" } } });
+    await page.getByRole("button", { name: "确认应用" }).click();
+    await page.getByText("已加为应用规则第 1 条。", { exact: true }).waitFor();
+    assert.match(await page.locator("main").innerText(), /暂不生效/);
+    const table = page.getByRole("table", { name: "规则列表" });
+    assert.match(await table.innerText(), /应用\s+匹配\s+出口/);
+    assert.match(await table.innerText(), /应用 1\s+browser\.service（未接管，暂不生效）\s+example\.com\s+经 home 出去/);
+    await page.getByRole("button", { name: "删除应用规则 browser.service · example.com" }).click();
+    await page.getByText("已删除应用规则 browser.service · example.com。", { exact: true }).waitFor();
+    const removed = (await page.evaluate(() => testRequests.filter((entry) => entry.request.operation === "app_rule_remove")))[0].request;
+    assert.deepEqual(removed, { operation: "app_rule_remove", index: 1, expected: "browser.service · example.com" });
     await page.getByRole("button", { name: "恢复上一版" }).click();
     assert.equal(await page.evaluate(() => testRequests.filter((entry) => entry.request.operation === "rule_rollback").length), 0);
     await page.getByRole("button", { name: "确认恢复" }).click();
     await page.getByText("当前没有自定义规则。", { exact: true }).waitFor();
+    await page.getByRole("button", { name: "设备与服务", exact: true }).click();
+    assert.equal(await page.getByRole("region", { name: "本机临时分享" }).count(), 0);
+    await page.getByRole("region", { name: "设备列表" }).getByRole("button", { name: /phone/ }).click();
+    const publisher = page.getByRole("region", { name: "发布本机服务" });
+    await publisher.getByRole("textbox", { name: "服务名" }).fill("fixture-web");
+    await publisher.getByRole("spinbutton", { name: "本机端口" }).fill("8081");
+    await publisher.getByRole("button", { name: "预览发布" }).click();
+    await publisher.getByText("fixture-web → 127.0.0.1:8081（HTTP）").waitFor();
+    assert.equal(await page.evaluate(() => window.testRequests.filter(({ request }) => request?.operation === "local_service_publish").length), 0);
+    await publisher.getByRole("button", { name: "取消发布" }).click();
+    await publisher.getByRole("button", { name: "预览发布" }).click();
+    await publisher.getByRole("button", { name: "确认发布", exact: true }).click();
+    await publisher.getByRole("status").filter({ hasText: "未验证应用是否正在监听" }).waitFor();
+    assert.equal(await page.evaluate(() => window.testRequests.filter(({ request }) => request?.operation === "local_service_publish").length), 1);
+    await publisher.getByRole("button", { name: "取消发布 fixture-web", exact: true }).click();
+    await publisher.getByRole("button", { name: "保留服务", exact: true }).click();
+    assert.equal(await page.evaluate(() => window.testRequests.filter(({ request }) => request?.operation === "local_service_remove").length), 0);
+    await publisher.getByRole("button", { name: "取消发布 fixture-web", exact: true }).click();
+    await publisher.getByRole("button", { name: "确认取消发布", exact: true }).click();
+    await publisher.getByRole("status").filter({ hasText: "已取消发布 fixture-web" }).waitFor();
+    await publisher.getByText("本机暂无可取消发布的回环 HTTP/TCP 服务。").waitFor();
+    const sharing = page.getByRole("region", { name: "本机临时分享" });
+    for (const status of ["有效", "已过期", "已用尽", "已撤销"]) await sharing.getByText(new RegExp(status)).first().waitFor();
+    assert.equal(await sharing.getByRole("button", { name: "撤销分享", exact: true }).count(), 1);
+    await sharing.getByRole("button", { name: "撤销分享", exact: true }).click();
+    await sharing.getByRole("button", { name: "取消", exact: true }).click();
+    assert.equal(await page.evaluate(() => window.testRequests.some(({ request }) => request?.operation === "local_share_revoke")), false);
+    await sharing.getByRole("button", { name: "撤销分享", exact: true }).click();
+    await sharing.getByRole("button", { name: "确认撤销", exact: true }).click();
+    await sharing.getByText("本机已撤销该分享。").waitFor();
+    await sharing.getByRole("listitem").filter({ hasText: "public-web" }).getByText(/已撤销/).waitFor();
+    assert.deepEqual(await page.evaluate(() => window.testRequests.find(({ request }) => request?.operation === "local_share_revoke").request),
+      { operation: "local_share_revoke", id: "0123abcd", confirmed: true });
   } finally {
     if (browser) await browser.close();
     await new Promise((resolve) => server.close(resolve));
@@ -161,7 +377,11 @@ test("manages enrollment invite, request, five-state queue, approve/reject/revok
     });
     const page = await browser.newPage({ viewport: { width: 1024, height: 900 } });
     const fixture = {
-      devices: { readAt: 1733000000000, devices: [] },
+      devices: { readAt: 1733000000000, devices: [
+                { id: "a".repeat(64), name: "signer-fixture", role: "admin", online: true, isSelf: true },
+        { id: "member-id", name: "member-fixture", role: "member", online: true, isSelf: false },
+      ] },
+      enrollment_grants: { grants: [] },
       enrollment_list: {
         discovery_url: "http://127.0.0.1:8080",
         sync_error: null,
@@ -252,7 +472,31 @@ test("manages enrollment invite, request, five-state queue, approve/reject/revok
           const { request, id } = envelope;
           window.testRequests.push(envelope);
           const reply = { id, ok: true, data: null };
-          if (request.operation === "enrollment_invite") {
+          if (request.operation === "devices") {
+            reply.data = window.testSignerKnown !== false ? data.devices :
+              { ...data.devices, devices: data.devices.devices.filter((device) => device.role !== "admin") };
+          } else if (request.operation === "enrollment_grant_set") {
+            if (!request.confirmed || request.device_id !== "member-id") throw new Error("unexpected grant");
+            data.enrollment_grants.grants = request.days == null ? [] : [
+              { device_id: "member-id", device: "member-fixture", expires_at: Date.now() + request.days * 86400000 }
+            ];
+            reply.data = data.enrollment_grants;
+          } else if (request.operation === "android_enrollment_notice_status" || request.operation === "android_enrollment_notice_disable") {
+            reply.data = { enabled: false };
+          } else if (request.operation === "android_enrollment_notice_enable") {
+            if (request.signer !== "node:" + "a".repeat(64)) throw new Error("notice must pin the selected public key");
+            reply.data = { enabled: true };
+          } else if (request.operation === "enrollment_approver_inbox") {
+            if (request.signer !== "node:" + "a".repeat(64)) throw new Error("inbox must use the selected public key");
+            reply.data = { grant_expires_at: Date.now() + 3600_000, pending: [{
+              request_id: "55555555555555555555555555555555",
+              device: "delegated-fixture", platform: "linux", fingerprint: "fingerprint-only",
+              expires_at: Date.now() + 1800_000,
+            }] };
+          } else if (request.operation === "enrollment_approver_submit") {
+            if (request.signer !== "node:" + "a".repeat(64)) throw new Error("decision must use the selected public key");
+            reply.data = { request_id: request.request_id, approved: request.approve, delivered: false };
+          } else if (request.operation === "enrollment_invite") {
             reply.data = {
               invite: "nxi1-mockinvitecode",
               network_id: "net-root-01",
@@ -366,11 +610,53 @@ test("manages enrollment invite, request, five-state queue, approve/reject/revok
       });
     }, fixture);
 
-    await page.goto(`http://127.0.0.1:${server.address().port}`);
-    await page.getByRole("button", { name: "入网审批" }).click();
-
-    // Queue shows device name, platform, fingerprint, provider, SAS
+    await page.route("https://appassets.androidplatform.net/**", async (route) => {
+      const url = new URL(route.request().url());
+      const response = await route.fetch({ url: `http://127.0.0.1:${server.address().port}${url.pathname}` });
+      await route.fulfill({ response });
+    });
+    await page.goto("https://appassets.androidplatform.net/index.html#enrollment");
     const queue = page.getByRole("region", { name: "入网审批队列" });
+    const grants = page.getByRole("region", { name: "管理入网审批员" });
+    await grants.getByLabel("授权设备").selectOption({ label: "member-fixture" });
+    await grants.getByLabel("授权期限").selectOption("1");
+    await grants.getByRole("button", { name: "准备授权" }).click();
+    await grants.getByText(/member-fixture 普通成员入网审批权，有效 1 天/).waitFor();
+    assert.equal(await page.evaluate(() => window.testRequests.some((entry) => entry.request?.operation === "enrollment_grant_set")), false);
+    await grants.getByRole("button", { name: "确认授予审批权" }).click();
+    await grants.getByText("已授予普通成员入网审批权。").waitFor();
+    await grants.getByRole("button", { name: "撤销审批权", exact: true }).click();
+    await grants.getByRole("button", { name: "确认撤销审批权" }).click();
+    await grants.getByText("已撤销入网审批权。").waitFor();
+    const delegated = page.getByRole("region", { name: "受委托审批普通设备" });
+    await page.evaluate(() => { window.testSignerKnown = false; });
+    await delegated.getByRole("button", { name: "刷新签发设备" }).click();
+    await delegated.getByText("当前名册未报告管理员设备。", { exact: true }).waitFor();
+    await page.evaluate(() => { window.testSignerKnown = true; });
+    await delegated.getByRole("button", { name: "刷新签发设备" }).click();
+    const signers = delegated.getByRole("group", { name: "选择签发设备" });
+    const signer = signers.getByRole("button", { name: "选择签发设备 signer-fixture" });
+    await signer.waitFor();
+    assert.equal(await signers.getByRole("button").count(), 1);
+    await signer.click();
+    assert.equal(await signer.getAttribute("aria-pressed"), "true");
+    assert.equal(await page.evaluate(() => window.testRequests.filter((entry) => entry.request?.operation === "enrollment_approver_inbox").length), 0);
+    await delegated.getByRole("button", { name: "查看委托收件箱" }).click();
+    await delegated.getByText("delegated-fixture", { exact: true }).waitFor();
+    await delegated.getByRole("button", { name: "开启本次连接的入网提醒" }).click();
+    await delegated.getByRole("status").filter({ hasText: "已开启本次 VPN 连接的入网提醒。" }).waitFor();
+    assert.equal(await page.evaluate(() => window.testRequests.filter((entry) => entry.request?.operation === "enrollment_approver_submit").length), 0);
+    await delegated.getByRole("button", { name: "关闭入网提醒" }).click();
+    await delegated.getByRole("status").filter({ hasText: "已关闭入网提醒。" }).waitFor();
+    await delegated.getByRole("button", { name: "核对并批准" }).click();
+    const code = delegated.getByLabel("完整校验串（来自申请设备）");
+    await code.fill("1234");
+    await delegated.getByRole("button", { name: "确认批准普通设备" }).click();
+    assert.equal(await page.evaluate(() => window.testRequests.filter((entry) => entry.request?.operation === "enrollment_approver_submit").length), 0);
+    await code.fill("ABCD-EFGH");
+    await delegated.getByRole("button", { name: "确认批准普通设备" }).click();
+    await delegated.getByText("签发设备已裁决，结果待送达。尚未确认申请设备入网。", { exact: true }).waitFor();
+    assert.doesNotMatch(await delegated.innerText(), /ABCD-EFGH/);
     await queue.getByText("AA:BB:CC:DD:11:22:33:44", { exact: true }).waitFor();
     assert.match(await queue.innerText(), /SAS 校验串\s+7KQ4-9XZ2/);
     assert.match(await queue.innerText(), /平台\s+android/);
@@ -525,6 +811,7 @@ test("toggles light/dark theme with persistence and completes D3 safe rule delet
     });
 
     await page.goto(`http://127.0.0.1:${server.address().port}`);
+    await page.getByRole("button", { name: "设备与服务" }).click();
 
     // Theme switching & persistence across reload
     const themeGroup = page.getByRole("group", { name: "界面主题" });

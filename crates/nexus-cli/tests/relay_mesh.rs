@@ -41,12 +41,20 @@ scenario! {
         let ids: Vec<&str> = relays.iter().filter(|r| r["source"] == "config").filter_map(|r| r["id"].as_str()).collect();
         assert_eq!(ids, ["b", "a"], "按优先级排列：{list}");
 
-        // 探测失败的中继不会入池。
+        // 探测失败的中继不会入池，也不会增加配置修订号或下发给成员。
+        for node in ["laptop", "home"] {
+            let d = w.cli_ok(node, &["doctor", "--node", node]).await;
+            assert_eq!(d["Doctor"]["config_revision"], 2, "{d}");
+        }
         nexus_fabric_sim::sim_discovery_set_offline("https://relay-down.example.net", true);
         let out = w.cli("laptop", &["relay", "add", "https://relay-down.example.net", "--id", "down", "--json"]).await;
         assert_ne!(out.code, 0, "{}", out.stdout);
-        let list = w.cli_ok("laptop", &["relay", "ls"]).await;
-        assert!(!list.to_string().contains("relay-down"), "{list}");
+        for node in ["laptop", "home"] {
+            let list = w.cli_ok(node, &["relay", "ls"]).await;
+            assert!(!list.to_string().contains("relay-down"), "{list}");
+            let d = w.cli_ok(node, &["doctor", "--node", node]).await;
+            assert_eq!(d["Doctor"]["config_revision"], 2, "{d}");
+        }
 
         // 只有管理设备能改连接配置。
         let out = w.cli("home", &["relay", "rm", "a", "--json"]).await;
@@ -69,6 +77,47 @@ scenario! {
         let lan = list["Relays"].as_array().unwrap().iter().find(|r| r["id"] == "lan").cloned().expect("lan 候选");
         assert_eq!(lan["scope"], "Lan", "{lan}");
         assert_eq!(lan["dialable"], false, "不在该网段的设备不应拨 LAN 候选：{lan}");
+    },
+}
+
+scenario! {
+    name: member_recovers_relay_config_when_the_admin_is_offline,
+    covers: "R126",
+    nodes: ["laptop", "home", "cold"],
+    real: (pending "真实后端需要可达的中继与独立设备断网夹具"),
+    run: |w: World| async move {
+        w.network("laptop", &["home", "cold"]).await;
+        w.cli_ok("laptop", &["relay", "add", "https://relay-initial.example.net", "--id", "initial"]).await;
+        // 此成员已经应用旧配置；不能把初次同步误当成错过更新后的恢复。
+        let d = w.cli_ok("cold", &["doctor", "--node", "cold"]).await;
+        assert_eq!(d["Doctor"]["config_revision"], 1, "{d}");
+        w.run_for(Duration::from_secs(12)).await;
+
+        w.take_offline("cold");
+        let changed = w.cli_ok("laptop", &["relay", "add", "https://relay-new.example.net", "--id", "new"]).await;
+        assert_eq!(changed["Changed"]["revision"], 2, "{changed}");
+        assert_eq!(changed["Changed"]["pushed"], 1, "{changed}");
+        let d = w.cli_ok("home", &["doctor", "--node", "home"]).await;
+        assert_eq!(d["Doctor"]["config_revision"], 2, "{d}");
+        let d = w.cli_ok("cold", &["doctor", "--node", "cold"]).await;
+        assert_eq!(d["Doctor"]["config_revision"], 1, "{d}");
+
+        // bring_online repairs all of cold's links; re-partition the admin
+        // synchronously before the simulation can deliver a packet from it.
+        w.bring_online("cold");
+        w.take_offline("laptop");
+        let mut recovered = false;
+        for _ in 0..30 {
+            let d = w.cli_ok("cold", &["doctor", "--node", "cold"]).await;
+            if d["Doctor"]["config_revision"] == 2 {
+                recovered = true;
+                break;
+            }
+            w.run_for(Duration::from_secs(1)).await;
+        }
+        assert!(recovered, "管理员离线时，应从在线成员补拉到修订 2");
+        let list = w.cli_ok("cold", &["relay", "ls"]).await;
+        assert!(list["Relays"].as_array().unwrap().iter().any(|r| r["id"] == "new"), "{list}");
     },
 }
 

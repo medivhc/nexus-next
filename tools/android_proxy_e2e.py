@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Android 模拟器定向回归。用两个应用 UID 验证代理、绕过、失败关闭和切网。"""
 
+# covers: R147
+
 import argparse
 import json
 import os
@@ -136,11 +138,10 @@ class Emulator:
                        for line in info.splitlines())
         return False
 
-    def wifi_only(self):
+    def wifi_default(self):
         self.shell(f"svc wifi enable; cmd wifi connect-network {shlex.quote(self.wifi)} open")
         wait_for("已连接虚拟 Wi-Fi", lambda: "Wifi is connected" in (status := self.shell("cmd wifi status"))
                  and self.wifi in status)
-        self.set_mobile_data("disable")
         wait_for("虚拟 Wi-Fi 成为默认网络", lambda: self.default_is("WIFI"))
 
     def set_mobile_data(self, mode):
@@ -222,23 +223,29 @@ class Emulator:
     def top_activity(self):
         return self.shell("dumpsys activity activities | grep topResumedActivity", check=False)
 
-    def open_management(self):
-        def button():
-            dump = self.shell(f"uiautomator dump {self.remote}/management.xml >/dev/null && cat {self.remote}/management.xml",
-                              check=False)
-            try:
-                root = ET.fromstring(dump)
-            except ET.ParseError:
-                return None
-            for node in root.iter("node"):
-                if node.get("text") == "设备与服务":
-                    bounds = re.findall(r"\d+", node.get("bounds", ""))
-                    if len(bounds) == 4:
-                        x1, y1, x2, y2 = map(int, bounds)
-                        return (x1 + x2) // 2, (y1 + y2) // 2
+    def text_position(self, text, resource_id=None, content_description=None):
+        dump = self.shell(f"uiautomator dump {self.remote}/management.xml >/dev/null && cat {self.remote}/management.xml",
+                          check=False)
+        try:
+            root = ET.fromstring(dump)
+        except ET.ParseError:
             return None
+        for node in root.iter("node"):
+            if text is not None and node.get("text") != text:
+                continue
+            if resource_id and node.get("resource-id") != resource_id:
+                continue
+            if content_description and node.get("content-desc") != content_description:
+                continue
+            bounds = re.findall(r"\d+", node.get("bounds", ""))
+            if len(bounds) == 4:
+                x1, y1, x2, y2 = map(int, bounds)
+                if x2 > x1 and y2 > y1:
+                    return (x1 + x2) // 2, (y1 + y2) // 2
+        return None
 
-        x, y = wait_for("VPN 首页显示设备与服务入口", button)
+    def open_management(self):
+        x, y = wait_for("VPN 首页显示设备与服务入口", lambda: self.text_position("设备与服务"))
         self.shell(f"input tap {x} {y}")
         wait_for("设备与服务 Activity 已打开", lambda: "ManagementActivity" in self.top_activity())
         wait_for("管理界面显示来自本机控制接口的节点", lambda: "proxy-e2e" in self.shell(
@@ -251,18 +258,21 @@ class Emulator:
         self.shell("input keyevent KEYCODE_HOME")
         wait_for("管理界面退到后台后 VPN 保持原会话", lambda: (top := self.top_activity()) and
                  NEXUS not in top and self.vpn_id() == vpn)
-        # Mirror the launcher intent: NEW_TASK | RESET_TASK_IF_NEEDED resumes the existing task.
-        self.shell("am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "
-                   f"-f 0x10200000 -n {NEXUS}/.MainActivity")
-
         def top_nexus():
             top = self.top_activity()
             if NEXUS in top and ("MainActivity" in top or "ManagementActivity" in top):
                 return top
             return None
 
-        top = wait_for("从后台恢复 Nexus 界面", top_nexus)
-        wait_for("从后台恢复后 VPN 保持原会话", lambda: self.vpn_id() == vpn)
+        self.shell("cmd statusbar expand-notifications")
+        try:
+            x, y = wait_for("通知栏显示 Nexus 常驻通知",
+                            lambda: self.text_position("Nexus", "android:id/title"))
+            self.shell(f"input tap {x} {y}")
+            top = wait_for("点击常驻通知后 Nexus 回到前台", top_nexus)
+            wait_for("通过通知回到前台后 VPN 保持原会话", lambda: self.vpn_id() == vpn)
+        finally:
+            self.shell("cmd statusbar collapse", check=False)
         if "ManagementActivity" not in top:
             self.open_management()
         self.shell("input keyevent KEYCODE_BACK")
@@ -308,7 +318,10 @@ class Emulator:
 
 
 def check_scenarios(device, records, socks, refusal, echo, product_v1):
-    device.wifi_only()
+    # Keep the alternate bearer enabled while Wi-Fi is the default. Cycling
+    # mobile data here tears it down before the switch on some API 34 emulators.
+    device.set_mobile_data("enable")
+    device.wifi_default()
     try:
         device.probe(PROXY, "wifi-preflight", echo, "direct-tcp", "direct-udp")
     except RuntimeError as error:
@@ -328,7 +341,7 @@ def check_scenarios(device, records, socks, refusal, echo, product_v1):
         device.check_flow_diagnostics(echo, {"tcp": "established", "udp": "reply_observed"})
 
     try:
-        for name, switch in (("cellular", device.cellular_only), ("wifi-return", device.wifi_only)):
+        for name, switch in (("cellular", device.cellular_only), ("wifi-return", device.wifi_default)):
             switch()
             if device.vpn_id() != vpn:
                 raise RuntimeError(f"切到 {name} 后 VPN 会话发生变化")
@@ -336,7 +349,7 @@ def check_scenarios(device, records, socks, refusal, echo, product_v1):
         print("通过  Wi-Fi 与蜂窝切换使用同一个 VPN 会话", flush=True)
     finally:
         if not device.default_is("WIFI"):
-            device.wifi_only()
+            device.wifi_default()
         check_refusal_and_stop(device, records, refusal, echo, product_v1)
 
 
@@ -358,6 +371,101 @@ def check_refusal_and_stop(device, records, refusal, echo, product_v1):
     device.shell(f"am start -f 0x10008000 -n {NEXUS}/.Automation --es action stop")
     wait_for("停用 Nexus VPN 后系统释放了会话", lambda: not device.vpn_id())
     device.probe(PROXY, "after-stop", echo, "direct-tcp", "direct-udp")
+
+
+def check_disconnected_network_selection(device, evidence_dir=None):
+    """Exercise the actual settings button, service guard, and Android runtime directory."""
+    files = f"{APP}/files"
+    index = f"{files}/network-profiles.properties"
+    profile_id = "f17e0000-0000-4000-8000-000000000011"
+    directory = f"{files}/network-profiles/{profile_id}"
+    if device.shell(f"[ ! -e {index} ] && [ ! -e {directory} ] && echo clean", check=False) != "clean":
+        raise RuntimeError("多网络验收需要没有已保存档案的专用模拟器")
+
+    def tap(text):
+        x, y = wait_for(f"显示 {text}", lambda: device.text_position(text))
+        device.shell(f"input tap {x} {y}")
+
+    def open_profile_list(expected_name):
+        device.shell("input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard")
+        launch = device.shell(f"am start -W -f 0x10008000 -n {NEXUS}/.MainActivity")
+        if "Status: ok" not in launch:
+            raise RuntimeError(f"未能启动测试首页：{launch}")
+        wait_for("首页所选网络名称与档案一致",
+                 lambda: device.text_position(expected_name, content_description="selected_network"))
+        try:
+            x, y = wait_for("首页显示已保存的网络按钮",
+                            lambda: device.text_position(None, content_description="switch_network"),
+                            timeout=20)
+        except RuntimeError:
+            # Compact emulator profiles can place the control below the initial fold.
+            size = re.findall(r"(\d+)x(\d+)", device.shell("wm size"))
+            if not size:
+                raise
+            width, height = map(int, size[-1])
+            device.shell(f"input swipe {width // 2} {height * 3 // 4} {width // 2} {height // 4} 300")
+            try:
+                x, y = wait_for("滚动后显示已保存的网络按钮",
+                                lambda: device.text_position(None, content_description="switch_network"),
+                                timeout=20)
+            except RuntimeError:
+                print(device.shell("dumpsys activity activities | grep topResumedActivity; "
+                                   "logcat -d -t 100 -s AndroidRuntime:E", check=False), flush=True)
+                xml = device.shell(f"uiautomator dump {device.remote}/management.xml; "
+                                   f"cat {device.remote}/management.xml", check=False)
+                # Only identifiers, not input, names, join codes, or profile data.
+                print("AOSP 控件标识:", re.findall(r'(?:content-desc|resource-id)="([^"]+)"', xml)[:80], flush=True)
+                raise
+        device.shell(f"input tap {x} {y}")
+
+    def active(profile):
+        return device.shell(f"grep -Fx {shlex.quote('active=' + profile)} {index}", check=False) == "active=" + profile
+
+    try:
+        content = (
+            f"version=1\nactive=legacy\nids=legacy,{profile_id}\n"
+            f"{profile_id}.network=Fixture\n{profile_id}.device=fixture-phone\n"
+        )
+        device.shell(f"mkdir -p {directory}; owner=$(stat -c '%u:%g' {files}); "
+                     f"printf %s {shlex.quote(content)} > {index}; "
+                     f"chown \"$owner\" {index} {directory} {files}/network-profiles; "
+                     f"chmod 700 {files}/network-profiles {directory}; chmod 600 {index}; "
+                     f"restorecon -R {files}/network-profiles {index}")
+        if evidence_dir is not None:
+            capture_m1_themes(device, evidence_dir)
+        open_profile_list("已有网络")
+        tap("验证入网邀请")
+        x, y = wait_for("验证邀请输入框", lambda: device.text_position(None, content_description="preview_network_invite_input"))
+        device.shell(f"input tap {x} {y}; input text invalid-invite")
+        tap("验证")
+        wait_for("无效邀请只在本机拒绝，不改变所选网络",
+                 lambda: active("legacy") and not device.vpn_id() and device.text_position("邀请未通过验证"))
+        tap("知道了")
+        open_profile_list("已有网络")
+        tap("Fixture · fixture-phone")
+        tap("选择")
+        wait_for("已连接之前的网络保存为独立身份，选择 Fixture 不启动 VPN",
+                 lambda: active(profile_id) and not device.vpn_id())
+        device.shell(f"appops set {NEXUS} ACTIVATE_VPN allow; "
+                     f"am start -f 0x10008000 -n {NEXUS}/.Automation "
+                     "--es name fixture-ignored --es relay disabled --ez discovery false")
+        wait_for("新档案的核心在独立目录就绪", lambda: device.vpn_id() and
+                 device.shell(f"[ -S {directory}/ctl.sock ] && echo ready", check=False) == "ready")
+        open_profile_list("Fixture")
+        tap("已有网络")
+        if device.text_position("选择") or not active(profile_id) or not device.vpn_id():
+            raise RuntimeError("运行中的 VPN 不允许切换档案")
+        device.shell(f"am start -f 0x10008000 -n {NEXUS}/.Automation --es action stop")
+        wait_for("已主动断开 Fixture", lambda: not device.vpn_id() and
+                 device.shell(f"[ ! -S {directory}/ctl.sock ] && echo stopped", check=False) == "stopped")
+        open_profile_list("Fixture")
+        tap("已有网络")
+        tap("选择")
+        wait_for("成功选择回原网络，保留两个数据目录", lambda: active("legacy") and
+                 device.shell(f"[ -d {directory} ] && echo kept", check=False) == "kept")
+    finally:
+        device.stop()
+        device.shell(f"rm -f {index}; rm -rf {directory}; rmdir {files}/network-profiles", check=False)
 
 
 def run(args, work, upstream):
@@ -398,15 +506,61 @@ def run(args, work, upstream):
             emulator.adb("uninstall", package, check=False)
 
 
+def capture_m1_themes(device, evidence_dir):
+    """Capture synthetic fixture data through the real Android launcher activity."""
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    previous = device.shell("cmd uimode night").strip().rsplit(" ", 1)[-1].lower()
+    if previous not in ("yes", "no", "auto", "custom"):
+        raise RuntimeError("无法读取模拟器夜间模式")
+    remote_png = f"{device.remote}/m1.png"
+    try:
+        for theme, mode in (("light", "no"), ("dark", "yes")):
+            device.shell(f"cmd uimode night {mode}; input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard; "
+                         f"am force-stop {NEXUS}; am start -W -f 0x10008000 -n {NEXUS}/.MainActivity")
+            wait_for("M1 当前网络和 VPN 状态可见",
+                     lambda: device.text_position("已有网络", content_description="selected_network")
+                     and device.text_position(None, content_description="m1_vpn_state"))
+            wait_for("M1 状态明确未测，四个导航入口仍存在",
+                     lambda: device.text_position("延迟：未测    ·    吞吐：未测", content_description="m1_measurements")
+                     and all(device.text_position(None, content_description=f"tab_{i}") for i in range(4)))
+            device.shell(f"screencap -p {remote_png}")
+            local_png = evidence_dir / f"android-m1-{theme}.png"
+            device.adb("pull", remote_png, local_png)
+            if local_png.read_bytes()[:8] != bytes.fromhex("89504e470d0a1a0a"):
+                raise RuntimeError("Android M1 截图缺失或不是 PNG")
+        if (evidence_dir / "android-m1-light.png").read_bytes() == (evidence_dir / "android-m1-dark.png").read_bytes():
+            raise RuntimeError("浅色和深色结果完全相同，未检验到日夜切换")
+        print("通过  Android M1 浅色／深色原生界面及四个导航入口；截图已保存。", flush=True)
+    finally:
+        device.shell(f"rm -f {remote_png}; cmd uimode night {previous}", check=False)
+
+
+def run_profiles_only(args, work):
+    emulator = Emulator(args.sdk / "platform-tools/adb", args.serial, work, args.wifi)
+    emulator.root()
+    emulator.adb("install", "-r", "-g", args.apk, timeout=180)
+    emulator.stop()
+    emulator.shell(f"set -e; mkdir {emulator.remote}; mkdir -p {APP}/files; "
+                   f"chown \"$(stat -c '%u:%g' {APP})\" {APP}/files; restorecon {APP}/files")
+    try:
+        check_disconnected_network_selection(emulator, args.m1_evidence_dir)
+    finally:
+        emulator.shell(f"am force-stop {NEXUS}; rm -f {emulator.remote}/management.xml; "
+                       f"rmdir {emulator.remote}", check=False)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--m1-evidence-dir", type=Path, help="保存专用模拟器的 M1 浅色和深色截图")
     parser.add_argument("--serial", default="emulator-5554", help="专用 AOSP Android Emulator 的 adb 序列号")
     parser.add_argument("--sdk", type=Path, default=os.environ.get("ANDROID_HOME", Path.home() / "android-sdk"))
     parser.add_argument("--apk", type=Path, default=ROOT / "target/android/nexus.apk")
     parser.add_argument("--wifi", default="AndroidWifi", help="模拟器内用于测试的开放 Wi-Fi SSID")
     parser.add_argument("--port-base", type=int, default=19180, help="三个连续的宿主机测试端口，默认 19180–19182")
     parser.add_argument("--local-http-port", type=int, help="为 netsimd 提供只放行本地测试端口的 HTTP 转发器")
-    parser.add_argument("--product-v1", action="store_true", help="验证管理界面生命周期与双 UID 的实际连接归因")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--profiles-only", action="store_true", help="仅在专用 AOSP 模拟器验收断开后切网")
+    mode.add_argument("--product-v1", action="store_true", help="验证管理界面生命周期与双 UID 的实际连接归因")
     parser.add_argument("--cli", type=Path, default=ROOT / "target/android/x86_64/nexus", help="Android 版本的 Nexus CLI")
     args = parser.parse_args()
     if not 1024 <= args.port_base <= 65533:
@@ -424,8 +578,12 @@ def main():
     if args.product_v1 and not args.cli.is_file():
         parser.error(f"找不到 Android CLI：{args.cli}，请先运行 tools/build-android.sh x86_64")
     with tempfile.TemporaryDirectory(prefix="nexus-android-proxy-") as work:
-        run(args, Path(work), upstream)
-    print("Android 模拟器代理定向回归通过", flush=True)
+        if args.profiles_only:
+            run_profiles_only(args, Path(work))
+            print("PASS(AOSP): Android 断开后选择已保存网络", flush=True)
+        else:
+            run(args, Path(work), upstream)
+            print("Android 模拟器代理定向回归通过", flush=True)
 
 
 if __name__ == "__main__":

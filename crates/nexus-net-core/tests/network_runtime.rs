@@ -194,3 +194,43 @@ fn power_policy_defaults_to_balanced_without_cellular_keepalive() {
     assert!(realtime.allow_multipath_redundancy);
     assert_eq!(realtime.idle_probe_interval_secs, 15);
 }
+
+#[test]
+fn target_parse_rejects_invalid_hosts_and_zero_port() {
+    assert!(Target::parse("example.com:443").is_some());
+    assert!(Target::parse("web.home.internal:80").is_some());
+    assert!(Target::parse("127.0.0.1:8080").is_some());
+    assert!(Target::parse("[::1]:8080").is_some());
+
+    assert!(Target::parse("a b:443").is_none());
+    assert!(Target::parse("..:443").is_none());
+    assert!(Target::parse("-bad.com:443").is_none());
+    assert!(Target::parse("bad-.com:443").is_none());
+    assert!(Target::parse("example.com:0").is_none());
+    assert!(Target::parse("example.com:70000").is_none());
+    assert!(Target::parse(" :443").is_none());
+}
+
+#[test]
+fn audit_rules_flags_overbroad_and_loopback_reject_is_protected() {
+    let rules = vec![
+        Rule {
+            matcher: Matcher::parse_cidr("0.0.0.0/0").unwrap(),
+            outbound: Outbound::Reject,
+        },
+        Rule {
+            matcher: Matcher::parse_cidr("10.0.0.0/8").unwrap(),
+            outbound: Outbound::Direct,
+        },
+    ];
+    let audit = audit_rules(&rules);
+    assert!(audit.issues.iter().any(|i| i.rule_index == 1 && i.kind == AuditKind::Overbroad));
+    assert!(audit.issues.iter().any(|i| i.rule_index == 2 && i.kind == AuditKind::Overbroad));
+
+    // /0 REJECT 不得误杀本机回环 127.0.0.1
+    let loopback = Target::parse("127.0.0.1:8080").unwrap();
+    assert_eq!(decide(&loopback, &rules), Decision::Default(Outbound::Direct));
+    // 非回环公网 IP 仍被 /0 REJECT 命中
+    let pub_ip = Target::parse("1.1.1.1:443").unwrap();
+    assert_eq!(decide(&pub_ip, &rules), Decision::Rule { index: 0, outbound: Outbound::Reject });
+}

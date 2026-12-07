@@ -9,7 +9,7 @@ scenario! {
     nodes: ["laptop"],
     real: yes,
     run: |w: World| async move {
-        w.cli_ok("laptop", &["init", "--name", "laptop"]).await;
+        w.cli_ok("laptop", &["init", "--skip-recovery-check", "--name", "laptop"]).await;
 
         w.cli_ok("laptop", &["dns", "add", "--id", "block-ads", "--domain", "ads.test", "--block"]).await;
         w.cli_ok("laptop", &["dns", "add", "--id", "allow-ok", "--domain-exact", "ok.ads.test", "--allow"]).await;

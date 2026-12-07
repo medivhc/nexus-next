@@ -384,7 +384,7 @@ class E2E:
             if time.time() > deadline:
                 raise RuntimeError("home 没有就绪")
             time.sleep(0.05)
-        self.home("init", "--name", "home")
+        self.home("init", "--skip-recovery-check", "--name", "home")
         self.web = serve(("127.0.0.1", 0), "hello from home")
         self.home("publish", "web", "--port", str(self.web.server_port), "--proto", "http")
         self.home("exit", "on")

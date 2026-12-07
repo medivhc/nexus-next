@@ -1,7 +1,7 @@
 use crate::{call, doc, fail_wire, Ctl, Sink, JSON_SCHEMA};
 use nexus_core_proto::PathKind;
 use nexus_wire::{
-    CtlRequest, CtlResponse, DevicePaths, ErrorCode, ListEntry, PathInfo, RouteExplanation, StatusReport, TunReport,
+    CtlRequest, CtlResponse, DevicePaths, ErrorCode, ListEntry, LocalNetworkReport, PathInfo, RouteExplanation, StatusReport, TunReport,
     WIRE_MINOR, WIRE_VERSION,
 };
 use serde_json::{json, Value};
@@ -11,6 +11,8 @@ use std::collections::HashMap;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CheckStatus {
     Ok,
+    /// 提示：给出建议，但不影响总体结论和退出码（例如没有安装守护，R146）。
+    Info,
     Warn,
     Fail,
 }
@@ -19,6 +21,7 @@ impl CheckStatus {
     pub fn as_str(self) -> &'static str {
         match self {
             CheckStatus::Ok => "ok",
+            CheckStatus::Info => "info",
             CheckStatus::Warn => "warn",
             CheckStatus::Fail => "fail",
         }
@@ -27,6 +30,7 @@ impl CheckStatus {
     fn badge(self) -> &'static str {
         match self {
             CheckStatus::Ok => "OK",
+            CheckStatus::Info => "INFO",
             CheckStatus::Warn => "WARN",
             CheckStatus::Fail => "FAIL",
         }
@@ -44,6 +48,10 @@ pub struct CheckItem {
 impl CheckItem {
     fn ok(name: impl Into<String>, detail: impl Into<String>) -> Self {
         Self { name: name.into(), status: CheckStatus::Ok, detail: detail.into(), suggestion: None }
+    }
+
+    fn info(name: impl Into<String>, detail: impl Into<String>, suggestion: impl Into<String>) -> Self {
+        Self { name: name.into(), status: CheckStatus::Info, detail: detail.into(), suggestion: Some(suggestion.into()) }
     }
 
     fn warn(name: impl Into<String>, detail: impl Into<String>, suggestion: impl Into<String>) -> Self {
@@ -68,6 +76,12 @@ pub struct DoctorSnapshot {
     pub paths: Option<Result<Vec<DevicePaths>, String>>,
     pub tun: Option<Result<Option<TunReport>, String>>,
     pub route_explain: Option<Result<RouteExplanation, String>>,
+    /// 本机的守护方式（R146）；`None` 时不检查。
+    pub supervisor: Option<crate::autostart::Supervisor>,
+    /// 管理设备上的恢复就绪（R144、R145）；不是管理设备时为空。
+    pub recovery: Option<nexus_wire::RecoveryReadiness>,
+    /// 本机网段自检（R149）：与 Nexus 网段重叠的其他接口和路由。
+    pub local_network: Option<Result<LocalNetworkReport, String>>,
 }
 
 pub fn evaluate(snap: &DoctorSnapshot) -> DoctorReport {
@@ -79,12 +93,14 @@ pub fn evaluate(snap: &DoctorSnapshot) -> DoctorReport {
                 format!("连不上本机常驻程序（{err}）"),
                 "启动本机常驻程序（nexus daemon &），或确认 --data-dir / NEXUS_DATA_DIR 与常驻程序一致",
             ));
+            checks.extend(snap.supervisor.as_ref().map(check_supervisor));
             return finish(checks);
         }
         Ok(st) => st,
     };
 
     checks.push(check_daemon(local, &snap.cli_version));
+    checks.extend(snap.supervisor.as_ref().map(check_supervisor));
 
     let local_version = local.info.as_ref().map(|i| i.version.as_str()).unwrap_or(snap.cli_version.as_str());
     let joined = local.info.as_ref().and_then(|i| i.roster_version).is_some();
@@ -149,13 +165,52 @@ pub fn evaluate(snap: &DoctorSnapshot) -> DoctorReport {
 
     checks.push(check_version(local_version, &online_peers));
     checks.push(check_name_resolution(&snap.tun, &snap.route_explain, online_peers.first().map(|p| p.report.name.as_str()).unwrap_or(&local.name)));
+    if let Some(r) = &snap.recovery {
+        checks.push(check_recovery(r));
+    }
+    checks.push(check_tun_net(&snap.local_network));
 
     finish(checks)
 }
 
+/// 恢复就绪（R144、R145）：没有确认抄写记为警告，给出与 `nexus status` 相同的下一步。
+fn check_recovery(r: &nexus_wire::RecoveryReadiness) -> CheckItem {
+    use nexus_wire::RecoveryCheck;
+    let detail = match r.state {
+        RecoveryCheck::Confirmed => "恢复码已确认抄写",
+        RecoveryCheck::Skipped => "恢复码跳过了抄写校验，不确定是否已离线保存",
+        RecoveryCheck::Unconfirmed => "恢复码尚未确认抄写",
+        RecoveryCheck::Unknown => "不知道恢复码是否已保存（旧版本生成的）",
+    };
+    match crate::recovery_next_step(r.state) {
+        None => CheckItem::ok("recovery", detail),
+        Some(next) => CheckItem::warn("recovery", detail, next),
+    }
+}
+
 fn finish(checks: Vec<CheckItem>) -> DoctorReport {
-    let overall = checks.iter().map(|c| c.status).max().unwrap_or(CheckStatus::Ok);
+    let overall = match checks.iter().map(|c| c.status).max().unwrap_or(CheckStatus::Ok) {
+        CheckStatus::Info => CheckStatus::Ok,
+        s => s,
+    };
     DoctorReport { overall, checks }
+}
+
+/// 守护方式（R146）：没有守护、或用户级 systemd 没开 linger 时给出提示，不影响总体结论。
+fn check_supervisor(sup: &crate::autostart::Supervisor) -> CheckItem {
+    match &sup.definition {
+        None => CheckItem::info(
+            "supervisor",
+            "常驻程序没有交给系统服务管理器：退出或崩溃后不会自动重启，开机也不会自启",
+            "nexus daemon install（装在当前账号下；无头服务器或要 root 的功能用 sudo nexus daemon install --system）",
+        ),
+        Some(p) if !sup.next_steps.is_empty() => CheckItem::info(
+            "supervisor",
+            format!("守护方式 {}（{}），但这个账号没开 linger：没有登录会话时服务不运行", sup.manager, p.display()),
+            sup.next_steps.join("；"),
+        ),
+        Some(p) => CheckItem::ok("supervisor", format!("守护方式 {}（{}）", sup.manager, p.display())),
+    }
 }
 
 fn check_daemon(local: &StatusReport, cli_version: &str) -> CheckItem {
@@ -362,6 +417,32 @@ fn check_name_resolution(
     }
 }
 
+/// Nexus 的 TUN 网段与系统里其他接口、路由（例如 Clash/Mihomo TUN 的 198.18.0.0/15）是否重叠（R149）。
+fn check_tun_net(local: &Option<Result<LocalNetworkReport, String>>) -> CheckItem {
+    const NAME: &str = "tun_net";
+    let l = match local {
+        Some(Ok(l)) => l,
+        Some(Err(err)) => {
+            return CheckItem::warn(NAME, format!("无法读取本机网段自检（{err}）"), "运行 nexus status 查看本机网络自检；常驻程序较旧时先升级");
+        }
+        None => return CheckItem::warn(NAME, "未获取到本机网段自检", "运行 nexus status 查看本机网络自检"),
+    };
+    let who = l.conflicts.iter().map(|c| format!("{} {}", c.iface, c.net)).collect::<Vec<_>>().join("、");
+    match (&l.tun, l.conflicts.is_empty()) {
+        (Some(t), true) => CheckItem::ok(NAME, format!("完整节点网段 {}（名字服务 {}）没有与系统里其他接口或路由重叠", t.net, t.dns)),
+        (Some(t), false) => CheckItem::warn(
+            NAME,
+            format!("完整节点网段 {} 与系统里其他接口或路由重叠：{who}（常见于 Clash/Mihomo 的 TUN 与 fake-ip）", t.net),
+            "给 Nexus 换一个不重叠的网段后重启常驻程序（daemon --tun-net，例如 10.233.0.0/16），或调整 Clash 的 fake-ip-range；不要同时让两者接管 198.18.0.0/15",
+        ),
+        (None, true) => CheckItem::ok(NAME, "未启用完整节点（TUN）；默认网段 198.18.0.0/16 没有被其他接口或路由占用"),
+        (None, false) => CheckItem::ok(
+            NAME,
+            format!("未启用完整节点（TUN）；本机的 198.18.x.x 来自 {who}，不是 Nexus 分配的（启用完整节点时用 --tun-net 避开）"),
+        ),
+    }
+}
+
 fn parse_semver(s: &str) -> Option<(u64, u64, u64)> {
     let core = s.trim().trim_start_matches('v').split(['-', '+']).next()?;
     let mut parts = core.split('.');
@@ -383,10 +464,12 @@ pub fn format_text(report: &DoctorReport) -> String {
     let mut ok = 0usize;
     let mut warn = 0usize;
     let mut fail = 0usize;
+    let mut info = 0usize;
 
     for item in &report.checks {
         match item.status {
             CheckStatus::Ok => ok += 1,
+            CheckStatus::Info => info += 1,
             CheckStatus::Warn => warn += 1,
             CheckStatus::Fail => fail += 1,
         }
@@ -395,7 +478,8 @@ pub fn format_text(report: &DoctorReport) -> String {
             out.push_str(&format!("       建议：{suggestion}\n"));
         }
     }
-    out.push_str(&format!("汇总：{}（通过 {ok}，警告 {warn}，失败 {fail}）\n", report.overall.as_str()));
+    let info = if info > 0 { format!("，提示 {info}") } else { String::new() };
+    out.push_str(&format!("汇总：{}（通过 {ok}，警告 {warn}，失败 {fail}{info}）\n", report.overall.as_str()));
     out
 }
 
@@ -436,6 +520,9 @@ pub async fn run<C: Ctl, K: Sink>(ctl: &C, json_out: bool, sink: &mut K) -> i32 
             paths: None,
             tun: None,
             route_explain: None,
+            supervisor: Some(crate::autostart::supervisor()),
+            recovery: None,
+            local_network: None,
         },
         Ok(st) => {
             let list = match call(ctl, CtlRequest::List).await {
@@ -476,13 +563,26 @@ pub async fn run<C: Ctl, K: Sink>(ctl: &C, json_out: bool, sink: &mut K) -> i32 
                 Ok(_) => Err("常驻程序的回应无法理解".to_string()),
                 Err(e) => Err(e.to_string()),
             };
-            DoctorSnapshot {
+            let recovery = match call(ctl, CtlRequest::RecoveryStatus).await {
+                Ok(CtlResponse::RecoveryReadiness(r)) => r,
+                _ => None,
+            };
+                        let local_network = match call(ctl, CtlRequest::LocalNetwork).await {
+                Ok(CtlResponse::LocalNetwork(l)) => Ok(l),
+                Ok(CtlResponse::Error(e)) => Err(e.message),
+                Ok(_) => Err("常驻程序的回应无法理解".to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+                        DoctorSnapshot {
+                recovery,
+                local_network: Some(local_network),
                 cli_version: env!("CARGO_PKG_VERSION").to_string(),
                 daemon: Ok(st),
                 list: Some(list),
                 paths: Some(paths),
                 tun: Some(tun),
                 route_explain: Some(route_explain),
+                supervisor: Some(crate::autostart::supervisor()),
             }
         }
     };
@@ -515,6 +615,7 @@ mod tests {
             rtt_ms,
             path,
             role: joined.then_some(DeviceRole::Member),
+            profile: None,
         }
     }
 
@@ -531,6 +632,9 @@ mod tests {
             paths: Some(Ok(vec![DevicePaths { device: "home".into(), paths: vec![] }])),
             tun: Some(Ok(None)),
             route_explain: Some(Ok(RouteExplanation::Service { device: "home".into(), service: "probe".into() })),
+            supervisor: None,
+            recovery: None,
+            local_network: Some(Ok(LocalNetworkReport { tun: None, listeners: vec![], notes: vec![], conflicts: vec![] })),
         }
     }
 
@@ -544,10 +648,10 @@ mod tests {
         let json: Value = serde_json::from_str(&format_json(&report)).unwrap();
         assert_eq!(json["schema"], JSON_SCHEMA);
         assert_eq!(json["overall"], "ok");
-        assert_eq!(json["checks"].as_array().unwrap().len(), 5);
+        assert_eq!(json["checks"].as_array().unwrap().len(), 6);
 
         let text = format_text(&report);
-        assert!(text.contains("汇总：ok（通过 5，警告 0，失败 0）"), "{text}");
+        assert!(text.contains("汇总：ok（通过 6，警告 0，失败 0）"), "{text}");
     }
 
     #[test]
@@ -559,6 +663,9 @@ mod tests {
             paths: None,
             tun: None,
             route_explain: None,
+            supervisor: None,
+            recovery: None,
+            local_network: None,
         };
         let report = evaluate(&snap);
         assert_eq!(report.overall, CheckStatus::Fail);
@@ -705,6 +812,53 @@ mod tests {
         assert_eq!(r.checks.iter().find(|c| c.name == "name_resolution").unwrap().status, CheckStatus::Fail);
     }
 
+    /// R149：本机 TUN 网段与 Clash 的 TUN 路由重叠时警告并给出下一步；未启用 TUN 时只说明来源。
+    #[test]
+    fn tun_net_overlap_warns_with_next_step() {
+        use nexus_wire::NetConflict;
+        let clash = vec![NetConflict { source: "route".into(), iface: "Meta".into(), net: "198.18.0.0/15".into() }];
+        let tun = Some(TunReport { name: "nexus0".into(), net: "198.18.0.0/16".into(), dns: "198.18.0.2".into() });
+        let mut snap = healthy_snapshot();
+        snap.local_network = Some(Ok(LocalNetworkReport { tun: tun.clone(), listeners: vec![], notes: vec![], conflicts: clash.clone() }));
+        let r = evaluate(&snap);
+        let item = r.checks.iter().find(|c| c.name == "tun_net").unwrap();
+        assert_eq!(item.status, CheckStatus::Warn);
+        assert!(item.detail.contains("Meta 198.18.0.0/15"), "{item:?}");
+        assert!(item.suggestion.as_deref().unwrap().contains("--tun-net"), "{item:?}");
+        assert_eq!(exit_code(&r), 0);
+
+        snap.local_network = Some(Ok(LocalNetworkReport { tun, listeners: vec![], notes: vec![], conflicts: vec![] }));
+        assert_eq!(evaluate(&snap).checks.iter().find(|c| c.name == "tun_net").unwrap().status, CheckStatus::Ok);
+
+        snap.local_network = Some(Ok(LocalNetworkReport { tun: None, listeners: vec![], notes: vec![], conflicts: clash }));
+        let item = evaluate(&snap).checks.into_iter().find(|c| c.name == "tun_net").unwrap();
+        assert_eq!(item.status, CheckStatus::Ok);
+        assert!(item.detail.contains("不是 Nexus 分配的"), "{item:?}");
+
+        snap.local_network = Some(Err("old daemon".into()));
+        assert_eq!(evaluate(&snap).checks.iter().find(|c| c.name == "tun_net").unwrap().status, CheckStatus::Warn);
+    }
+
+    #[test]
+    fn recovery_readiness_warns_until_confirmed() {
+        use nexus_wire::{RecoveryCheck, RecoveryReadiness};
+        for state in [RecoveryCheck::Skipped, RecoveryCheck::Unconfirmed, RecoveryCheck::Unknown] {
+            let mut snap = healthy_snapshot();
+            snap.recovery = Some(RecoveryReadiness { state, generated_at: None, checked_at: None });
+            let r = evaluate(&snap);
+            let c = r.checks.iter().find(|c| c.name == "recovery").expect("管理设备应当有恢复就绪检查");
+            assert_eq!(c.status, CheckStatus::Warn, "{state:?}");
+            let next = c.suggestion.as_deref().unwrap();
+            assert!(next.contains("nexus recovery confirm") && next.contains("nexus rotate-root"), "{next}");
+            assert_eq!(exit_code(&r), 0, "警告不改变退出码");
+        }
+        let mut snap = healthy_snapshot();
+        snap.recovery = Some(RecoveryReadiness { state: RecoveryCheck::Confirmed, generated_at: None, checked_at: None });
+        let r = evaluate(&snap);
+        assert_eq!(r.checks.iter().find(|c| c.name == "recovery").unwrap().status, CheckStatus::Ok);
+        assert!(evaluate(&healthy_snapshot()).checks.iter().all(|c| c.name != "recovery"), "成员没有这一项");
+    }
+
     #[test]
     fn unjoined_node_warns_instead_of_failing() {
         let local = status_report("laptop", Some("0.1.0"), true, None, None, false);
@@ -715,10 +869,51 @@ mod tests {
             paths: Some(Ok(vec![])),
             tun: Some(Ok(None)),
             route_explain: Some(Ok(RouteExplanation::Service { device: "laptop".into(), service: "probe".into() })),
+            supervisor: None,
+            recovery: None,
+            local_network: Some(Ok(LocalNetworkReport { tun: None, listeners: vec![], notes: vec![], conflicts: vec![] })),
         };
         let report = evaluate(&snap);
         assert_eq!(report.overall, CheckStatus::Warn);
         assert_eq!(exit_code(&report), 0);
         assert_eq!(report.checks.iter().find(|c| c.name == "devices").unwrap().status, CheckStatus::Warn);
+    }
+
+    // covers: R146
+    #[test]
+    fn supervisor_check_is_a_hint_not_a_failure() {
+        use crate::autostart::Supervisor;
+        let none = Supervisor { manager: "none", definition: None, linger: None, next_steps: vec![] };
+        let mut snap = healthy_snapshot();
+        snap.supervisor = Some(none);
+        let report = evaluate(&snap);
+        let item = report.checks.iter().find(|c| c.name == "supervisor").unwrap();
+        assert_eq!(item.status, CheckStatus::Info);
+        assert!(item.suggestion.as_deref().unwrap().contains("nexus daemon install"));
+        assert_eq!(report.overall, CheckStatus::Ok, "提示不影响总体结论");
+        assert_eq!(exit_code(&report), 0);
+        assert!(format_json(&report).contains("\"status\":\"info\""));
+
+        let no_linger = Supervisor {
+            manager: "systemd-user",
+            definition: Some("/home/u/.config/systemd/user/nexus.service".into()),
+            linger: Some(false),
+            next_steps: vec!["loginctl enable-linger u".into()],
+        };
+        snap.supervisor = Some(no_linger);
+        let report = evaluate(&snap);
+        let item = report.checks.iter().find(|c| c.name == "supervisor").unwrap();
+        assert_eq!(item.status, CheckStatus::Info);
+        assert_eq!(item.suggestion.as_deref(), Some("loginctl enable-linger u"));
+
+        let ok = Supervisor {
+            manager: "systemd-system",
+            definition: Some("/etc/systemd/system/nexus.service".into()),
+            linger: None,
+            next_steps: vec![],
+        };
+        snap.supervisor = Some(ok);
+        let report = evaluate(&snap);
+        assert_eq!(report.checks.iter().find(|c| c.name == "supervisor").unwrap().status, CheckStatus::Ok);
     }
 }

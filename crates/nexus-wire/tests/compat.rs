@@ -172,6 +172,22 @@ fn request_samples() -> Vec<(&'static str, Request)> {
         Request::SvcHealth { name: "web".into(), probe: false },
         Request::Managed(management::ManagedRequest::GetCapabilities),
         Request::Connectivity(connectivity::ConnectivityRequest::TransitDial { target: node(3), ttl_ms: 60_000 }),
+        Request::NodeProfile,
+        Request::EnrollmentApproverInbox,
+        Request::EnrollmentApproverDecide(Box::new(
+            nexus_core_proto::enrollment_approver::SignedEnrollmentApproverVote {
+                vote: nexus_core_proto::enrollment_approver::EnrollmentApproverVote {
+                    network: nexus_core_proto::crypto::PublicKey([1; 32]),
+                    grant: nexus_core_proto::enrollment::GrantId([2; 16]),
+                    request: nexus_core_proto::enrollment::RequestId([3; 16]),
+                    applicant: NodeId([4; 32]),
+                    action: nexus_core_proto::enrollment_approver::EnrollmentApproverAction::Reject,
+                    expires_at: Timestamp(100),
+                    confirmation: None,
+                },
+                signature: postcard::from_bytes(&[0; 64]).unwrap(),
+            },
+        )),
     ];
     all.into_iter()
         .map(|r| {
@@ -217,6 +233,9 @@ fn request_samples() -> Vec<(&'static str, Request)> {
                 Request::SvcHealth { .. } => "request.svc_health",
                 Request::Managed(_) => "request.managed",
                 Request::Connectivity(_) => "request.connectivity",
+                Request::NodeProfile => "request.node_profile",
+                Request::EnrollmentApproverInbox => "request.enrollment_approver_inbox",
+                Request::EnrollmentApproverDecide(_) => "request.enrollment_approver_decide",
             };
             (name, r)
         })
@@ -307,6 +326,22 @@ fn response_samples() -> Vec<(&'static str, Response)> {
         Response::ServiceHealthStarted(service_health()),
         Response::Managed(management::ManagedResponse::Ok),
         Response::Connectivity(connectivity::ConnectivityResponse::ProbeAdmitted { until: Timestamp(9_000) }),
+        Response::NodeProfile(NodeProfile {
+            node_id: node(3),
+            host: nexus_core_proto::host::HostAffinity::Manual("rack1".into()),
+            capabilities: vec!["exit".into(), "storage".into()],
+            observed_at: Timestamp(9_500),
+        }),
+        Response::EnrollmentApproverInbox(EnrollmentApproverInbox {
+            grant_id: nexus_core_proto::enrollment::GrantId([5; 16]),
+            grant_expires_at: Timestamp(100),
+            pending: Vec::new(),
+        }),
+        Response::EnrollmentApproverDecided {
+            request_id: nexus_core_proto::enrollment::RequestId([3; 16]),
+            roster_version: Some(3),
+            delivered: true,
+        },
     ];
     all.into_iter()
         .map(|r| {
@@ -337,6 +372,9 @@ fn response_samples() -> Vec<(&'static str, Response)> {
                 Response::ServiceHealthStarted(_) => "response.service_health_started",
                 Response::Managed(_) => "response.managed",
                 Response::Connectivity(_) => "response.connectivity",
+                Response::NodeProfile(_) => "response.node_profile",
+                Response::EnrollmentApproverInbox(_) => "response.enrollment_approver_inbox",
+                Response::EnrollmentApproverDecided { .. } => "response.enrollment_approver_decided",
             };
             (name, r)
         })
@@ -390,6 +428,72 @@ fn encoded_samples() -> BTreeMap<&'static str, Vec<u8>> {
     // 19.8（M12.4）：裁决多了「记住拒绝」。
     let deny_for = Request::ApprovalDecide { id: "0a1b2c3d".into(), decision: Decision::DenyFor { note: "今天别动 home".into(), ttl_ms: 600_000 } };
     out.insert("request.approval_decide_deny_for", postcard::to_allocvec(&deny_for).unwrap());
+    // 19.13（R150）：联网策略里的应用 × 域名交叉规则（编码见 management.rs 的 PolicyConfig），以及对应的能力声明。
+    let candidate = management::PolicyConfig {
+        routes: vec![nexus_net_core::route::Rule {
+            matcher: nexus_net_core::route::Matcher::Domain("ads.test".into()),
+            outbound: nexus_net_core::route::Outbound::Reject,
+        }],
+        app_routes: Some(vec![management::ManagedAppRule {
+            selector: management::AppSelector::AndroidPackage("com.android.chrome".into()),
+            action: management::AppAction::Route(nexus_net_core::route::Outbound::Direct),
+        }]),
+        app_domain_routes: vec![management::AppDomainRule {
+            selector: management::AppSelector::AndroidPackage("com.android.chrome".into()),
+            matcher: nexus_net_core::route::Matcher::Domain("example.com".into()),
+            outbound: nexus_net_core::route::Outbound::Exit("home".into()),
+        }],
+        ..Default::default()
+    };
+    let preview = Request::Managed(management::ManagedRequest::PreviewPolicy { expected_revision: 3, candidate });
+    out.insert("request.managed_preview_app_domain", postcard::to_allocvec(&preview).unwrap());
+    let capabilities = Response::Managed(management::ManagedResponse::Capabilities(management::ManagedCapabilities {
+        schema_version: management::SCHEMA_VERSION,
+        platform: management::Platform::Android,
+        node: node(3),
+        scopes: vec![management::ManagementScope::WritePolicy],
+        app_routing: management::ApplicationCapability {
+            readiness: management::Readiness::Ready,
+            selectors: vec![management::AppSelectorKind::AndroidPackage],
+            capture_scope: "full".into(),
+            tcp: true,
+            udp: true,
+            activation: vec![management::Activation::HotUpdate],
+        },
+        active_revision: 3,
+        policy_fields: vec![management::PolicyField::ApplicationRoutes, management::PolicyField::AppDomainRoutes],
+        route_actions: vec![management::RouteAction::Exit],
+    }));
+    out.insert("response.managed_capabilities_app_domain", postcard::to_allocvec(&capabilities).unwrap());
+    // 19.14（R154）：R124 只读状态的启动参数视图，嵌套在 `Managed` 里，追加在 `StateView`/`ManagedState` 末尾。
+    let runtime = Request::Managed(management::ManagedRequest::GetState {
+        view: management::StateView::Runtime,
+        limit: 50,
+        flow_cursor: None,
+    });
+    out.insert("request.managed_state_runtime", postcard::to_allocvec(&runtime).unwrap());
+    let runtime = Response::Managed(management::ManagedResponse::State(management::ManagedState::Runtime {
+        observed_at: Timestamp(5_000),
+        launch: Some(management::DaemonLaunch {
+            started_at: Timestamp(4_000),
+            version: "0.5.0".into(),
+            supervisor: "systemd-user".into(),
+            params: vec![management::LaunchParam { key: "relay".into(), value: "https://relay.example/".into() }],
+            pending_restart: vec![management::PendingRestart {
+                kind: "supervisor_args".into(),
+                detail: "relay".into(),
+                next_step: Some("systemctl --user restart nexus.service".into()),
+            }],
+        }),
+        unavailable: None,
+    }));
+    out.insert("response.managed_state_runtime", postcard::to_allocvec(&runtime).unwrap());
+    let unavailable = Response::Managed(management::ManagedResponse::State(management::ManagedState::Runtime {
+        observed_at: Timestamp(5_000),
+        launch: None,
+        unavailable: Some("android".into()),
+    }));
+    out.insert("response.managed_state_runtime_unavailable", postcard::to_allocvec(&unavailable).unwrap());
     for (n, r) in response_samples() {
         out.insert(n, postcard::to_allocvec(&r).unwrap());
     }

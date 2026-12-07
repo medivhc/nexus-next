@@ -75,7 +75,7 @@ scenario! {
     nodes: ["laptop"],
     real: yes,
     run: |w: World| async move {
-        w.cli_ok("laptop", &["init", "--name", "laptop"]).await;
+        w.cli_ok("laptop", &["init", "--skip-recovery-check", "--name", "laptop"]).await;
         let (ip, port) = w.serve_public_on(&["laptop"], Service::Http("fixture".into())).await;
         assert_eq!(w.proxy("laptop").socks5_http_get(&ip, port, "/").await.as_deref(), Ok("fixture"));
         let listing = w.cli_ok("laptop", &["flow", "decisions"]).await;

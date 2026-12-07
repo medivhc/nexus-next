@@ -197,11 +197,26 @@ struct Tasks {
     poll_cleanup_waker: Option<Waker>,
     /// The path selector used by all [`RemoteStateActor`]s spawned by this map.
     path_selector: Arc<dyn PathSelector>,
+    nexus_relay_assist: n0_watcher::Watchable<NexusRelayAssist>,
     /// The tracing span for this endpoint, to be used as parent span for `RemoteStateActor` tasks.
     span: Span,
 }
 
+// NEXUS: watch existing connections; no new dial is involved.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct NexusRelayAssist {
+    pub(super) standby: Option<iroh_base::RelayUrl>,
+    pub(super) hot_home: Option<iroh_base::RelayUrl>,
+    pub(super) failed: Vec<iroh_base::RelayUrl>,
+}
+
 impl RemoteMap {
+    pub(super) fn set_nexus_relay_continuity(
+        &self, standby: Option<iroh_base::RelayUrl>, hot_home: Option<iroh_base::RelayUrl>, failed: Vec<iroh_base::RelayUrl>,
+    ) {
+        let _ = self.tasks.nexus_relay_assist.set(NexusRelayAssist { standby, hot_home, failed });
+    }
+
     /// Creates a new [`RemoteMap`].
     pub(super) fn new(
         metrics: Arc<SocketMetrics>,
@@ -222,6 +237,7 @@ impl RemoteMap {
                 tasks: Default::default(),
                 poll_cleanup_waker: None,
                 path_selector,
+                nexus_relay_assist: n0_watcher::Watchable::new(NexusRelayAssist::default()),
                 span,
             },
         }
@@ -384,6 +400,7 @@ impl Tasks {
             self.metrics.clone(),
             self.address_lookup.clone(),
             self.path_selector.clone(),
+            self.nexus_relay_assist.watch(),
         )
         .start(
             initial_msgs,

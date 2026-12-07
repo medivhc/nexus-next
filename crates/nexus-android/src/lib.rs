@@ -6,8 +6,12 @@
 //!
 //! 这里有 unsafe：JNI 导出函数要求不改名（`no_mangle`），网卡来自一个原始文件描述符。
 
+mod dns_probe;
+mod network_invite;
 mod management;
 mod managed_platform;
+pub mod policy_notice;
+pub mod vpn_state;
 
 use jni::objects::{JBooleanArray, JClass, JObject, JObjectArray, JString, JValue};
 use jni::sys::{jboolean, jint, jlong, jobjectArray, jstring};
@@ -29,6 +33,8 @@ struct DaemonStop {
 }
 
 static STOP: Mutex<Option<DaemonStop>> = Mutex::new(None);
+/// 核心运行时上一次异常退出的原因（R147）：重新启动时清掉。
+static LAST_EXIT: Mutex<Option<String>> = Mutex::new(None);
 
 struct StartAdapters {
     router: Option<AppRouter>,
@@ -58,6 +64,9 @@ fn start(
     let pool = daemon::parse_tun_net(TUN_NET).ok_or("网段不合法")?;
     let (tx, rx) = oneshot::channel();
     *stop = Some(DaemonStop { signal: Some(tx) });
+    if let Ok(mut last) = LAST_EXIT.lock() {
+        *last = None;
+    }
     if let Err(e) = std::thread::Builder::new()
         .name("nexus".into())
         .spawn(move || {
@@ -97,6 +106,7 @@ fn start(
                             }),
                             exit_to_own_addresses: false,
                             mesh: Default::default(),
+                            host: Default::default(),
                         };
                         daemon::run_with_managed_platform(opts, async {
                             let _ = rx.await;
@@ -111,6 +121,14 @@ fn start(
             };
             let _ = std::fs::OpenOptions::new().create(true).append(true).open(&log).and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
             if let Ok(mut s) = STOP.lock() {
+                // 没有被要求停止就退出了：记下原因，外壳据此显示“断开重连中”并按退避重启（R147）。
+                let requested = s.as_ref().is_some_and(|daemon| daemon.signal.is_none());
+                if let (Ok(mut last), false) = (LAST_EXIT.lock(), requested) {
+                    *last = Some(match &result {
+                        Ok(()) => "核心运行时意外停止".to_string(),
+                        Err(e) => e.clone(),
+                    });
+                }
                 *s = None;
             }
             if let (Err(error), Some((generation, service))) = (result, activation) {
@@ -194,11 +212,14 @@ fn string(env: &mut JNIEnv, s: &JString) -> String {
     env.get_string(s).map(Into::into).unwrap_or_default()
 }
 
-fn app_router(env: &mut JNIEnv, service: &JObject) -> jni::errors::Result<AppRouter> {
+fn app_router(env: &mut JNIEnv, service: &JObject, strict: bool) -> jni::errors::Result<AppRouter> {
     let vm = env.get_java_vm()?;
     let service = env.new_global_ref(service)?;
     Ok(Arc::new(move |protocol, src, dst| {
-        let mut env = vm.attach_current_thread().ok()?;
+        let fallback = || (!strict).then_some(TunRouting::FullCapture);
+        let Ok(mut env) = vm.attach_current_thread() else {
+            return fallback();
+        };
         let result = env.with_local_frame(8, |env| -> jni::errors::Result<Option<TunRouting>> {
             let src_ip = env.new_string(src.ip().to_string())?;
             let dst_ip = env.new_string(dst.ip().to_string())?;
@@ -217,7 +238,7 @@ fn app_router(env: &mut JNIEnv, service: &JObject) -> jni::errors::Result<AppRou
                 )?
                 .l()?;
             if result.is_null() {
-                return Ok(None);
+                return Ok(fallback());
             }
             let classification = JObjectArray::from(result);
             let route_string = JString::from(env.get_object_array_element(&classification, 0)?);
@@ -238,14 +259,17 @@ fn app_router(env: &mut JNIEnv, service: &JObject) -> jni::errors::Result<AppRou
             {
                 Some(Outbound::Socks5(address.into()))
             } else {
-                return Ok(None);
+                return Ok(fallback());
             };
+            if !strict && app_id.is_none() && outbound.is_none() {
+                return Ok(Some(TunRouting::FullCapture));
+            }
             Ok(Some(TunRouting::Application { outbound, app_id }))
         });
         if result.is_err() && env.exception_check().unwrap_or(false) {
             let _ = env.exception_clear();
         }
-        result.ok().flatten()
+        result.ok().flatten().or_else(fallback)
     }))
 }
 
@@ -309,11 +333,7 @@ pub extern "system" fn Java_link_bewith_nexus_NexusVpnService_nativeStart(
     let tun_fd = unsafe { OwnedFd::from_raw_fd(tun_fd) };
     let observers = (|| -> jni::errors::Result<_> {
         let router = if full_capture != 0 {
-            if strict_app_mode != 0 {
-                Some(app_router(&mut env, &_this)?)
-            } else {
-                Some(Arc::new(|_, _, _| Some(TunRouting::FullCapture)) as AppRouter)
-            }
+            Some(app_router(&mut env, &_this, strict_app_mode != 0)?)
         } else {
             None
         };
@@ -355,6 +375,100 @@ pub extern "system" fn Java_link_bewith_nexus_NexusVpnService_nativeStart(
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_link_bewith_nexus_NexusVpnService_nativeStop(_env: JNIEnv, _class: JClass) {
     stop();
+}
+
+/// 核心运行时现在的状况（R147）。
+pub fn runtime_state() -> vpn_state::Runtime {
+    let (present, pending) = match STOP.lock() {
+        Ok(s) => (s.is_some(), s.as_ref().is_some_and(|daemon| daemon.signal.is_some())),
+        Err(_) => (false, false),
+    };
+    let last = LAST_EXIT.lock().ok().and_then(|l| l.clone());
+    vpn_state::runtime_from(present, pending, last.as_deref())
+}
+
+/// 只读的 VPN 状态查询（R147）：`facts` 是外壳的 [`vpn_state::ShellFacts`] JSON；
+/// 只在运行时在跑时经控制套接字发只读的 `List`（3 秒超时），不会生成加入码，也不写数据目录。
+pub fn vpn_status_json(data_dir: &std::path::Path, facts: &str) -> String {
+    let facts: vpn_state::ShellFacts = match serde_json::from_str(facts) {
+        Ok(facts) => facts,
+        Err(e) => return serde_json::json!({ "ok": false, "error": format!("外壳状态不合法：{e}") }).to_string(),
+    };
+    let runtime = runtime_state();
+    let core = if facts.service_active && runtime == vpn_state::Runtime::Running && data_dir.exists() {
+        match ctl_request_timeout(data_dir, nexus_wire::CtlRequest::List, std::time::Duration::from_secs(3)) {
+            Ok(nexus_wire::CtlResponse::List(entries)) => vpn_state::core_from_entries(&entries),
+            Ok(nexus_wire::CtlResponse::Error(e)) => vpn_state::Core::Failed(e.message),
+            Ok(_) => vpn_state::Core::Failed("核心的回应无法理解".into()),
+            Err(_) => vpn_state::Core::Unreachable,
+        }
+    } else {
+        vpn_state::Core::Unreachable
+    };
+    serde_json::to_string(&vpn_state::view(&facts, &runtime, &core)).unwrap_or_else(|_| "{}".into())
+}
+
+/// 策略到达提示与生效版本横幅（R153）：`memory` 是上次返回的 `memory`（第一次为空串），`enabled` 是首页的提醒开关。
+/// 只读：经控制套接字问一次 `ManagedPolicyStatus`（3 秒超时）。
+pub fn policy_notice_json(data_dir: &std::path::Path, memory: &str, enabled: bool) -> String {
+    let memory: policy_notice::Memory = serde_json::from_str(memory).unwrap_or_default();
+    match ctl_request_timeout(data_dir, nexus_wire::CtlRequest::ManagedPolicyStatus, std::time::Duration::from_secs(3)) {
+        Ok(nexus_wire::CtlResponse::ManagedPolicyStatus(status)) => {
+            let plan = policy_notice::plan(&status, &memory, enabled);
+            serde_json::json!({ "ok": true, "plan": plan }).to_string()
+        }
+        Ok(nexus_wire::CtlResponse::Error(e)) => serde_json::json!({ "ok": false, "error": e.message }).to_string(),
+        Ok(_) => serde_json::json!({ "ok": false, "error": "核心的回应无法理解" }).to_string(),
+        Err(e) => serde_json::json!({ "ok": false, "error": e }).to_string(),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativePolicyNotice(
+    mut env: JNIEnv,
+    _class: JClass,
+    data_dir: JString,
+    memory: JString,
+    enabled: jboolean,
+) -> jstring {
+    let (dir, memory) = (string(&mut env, &data_dir), string(&mut env, &memory));
+    let json = policy_notice_json(std::path::Path::new(&dir), &memory, enabled != 0);
+    env.new_string(json).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
+}
+
+/// 运行时是否还在（R147）：外壳重启运行时前再确认一次，避免重复启动。
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_link_bewith_nexus_NexusVpnService_nativeRuntimeAlive(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jboolean {
+    STOP.lock().is_ok_and(|s| s.is_some()) as jboolean
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeVpnStatus(
+    mut env: JNIEnv,
+    _class: JClass,
+    data_dir: JString,
+    facts: JString,
+) -> jstring {
+    let (dir, facts) = (string(&mut env, &data_dir), string(&mut env, &facts));
+    let json = vpn_status_json(std::path::Path::new(&dir), &facts);
+    env.new_string(json).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
+}
+
+/// 要不要自动启动 VPN（R147）：`trigger` 是 user / always_on / sticky / boot / upgrade；`pref` 是 `VPN_ENABLED`，
+/// 没写过时为 -1，否则 0 / 1。不认识的触发不启动。
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeShouldAutoStart(
+    mut env: JNIEnv,
+    _class: JClass,
+    trigger: JString,
+    pref: jint,
+) -> jboolean {
+    let trigger = string(&mut env, &trigger);
+    let pref = if pref < 0 { None } else { Some(pref != 0) };
+    vpn_state::StartTrigger::parse(&trigger).is_some_and(|t| vpn_state::should_auto_start(t, pref)) as jboolean
 }
 
 #[unsafe(no_mangle)]
@@ -515,17 +629,40 @@ pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeEffectiveBypass(
 }
 
 
+
+/// 将底层 OS errno 转为可读中文提示，同时保留精简技术细节（C-3）。
+fn format_core_connect_error(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("os error 13") || lower.contains("permission denied") {
+        format!("核心连接权限不足，请检查应用安装来源与运行权限（详情：{raw}）")
+    } else if lower.contains("os error 111") || lower.contains("connection refused") {
+        format!("核心服务未启动，请先开启 VPN 或稍后重试（详情：{raw}）")
+    } else if lower.contains("os error 2") || lower.contains("no such file") {
+        format!("核心控制通道尚未就绪，请先开启 VPN（详情：{raw}）")
+    } else {
+        format!("无法连接核心：{raw}")
+    }
+}
+
 fn ctl_request_sync(data_dir: &std::path::Path, req: nexus_wire::CtlRequest) -> Result<nexus_wire::CtlResponse, String> {
+    ctl_request_timeout(data_dir, req, std::time::Duration::from_secs(10))
+}
+
+fn ctl_request_timeout(
+    data_dir: &std::path::Path,
+    req: nexus_wire::CtlRequest,
+    timeout: std::time::Duration,
+) -> Result<nexus_wire::CtlResponse, String> {
     let ctl = nexus_cli::UnixCtl::new(data_dir, None);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
     rt.block_on(async {
-        tokio::time::timeout(std::time::Duration::from_secs(10), nexus_cli::call(&ctl, req))
+        tokio::time::timeout(timeout, nexus_cli::call(&ctl, req))
             .await
             .map_err(|_| "核心没有回应（请确认 VPN 已启动）".to_string())?
-            .map_err(|e| format!("无法连接核心：{e}"))
+            .map_err(|e| format_core_connect_error(&e.to_string()))
     })
 }
 
@@ -633,6 +770,17 @@ fn route_explain_json(data_dir: &std::path::Path, target: &str) -> String {
                 }
                 nexus_wire::RouteExplanation::Default { outbound } => {
                     format!("目标 {normalized} → 未命中规则，走默认动作：{outbound}")
+                }
+                nexus_wire::RouteExplanation::Unified { index, outbound } => match index {
+                    Some(i) => format!("目标 {normalized} → {outbound}（统一分流第 {i} 条）"),
+                    None => format!("目标 {normalized} → {outbound}（统一分流终止 MATCH）"),
+                },
+                // 这里的请求不带应用，按理不会回这两种；照实显示。
+                nexus_wire::RouteExplanation::AppDomain { app, index, rule, .. } => {
+                    format!("目标 {normalized} → {}（{app} 的应用规则第 {index} 条：{}）", rule.outbound, rule.matcher)
+                }
+                nexus_wire::RouteExplanation::AppDefault { app, outbound, .. } => {
+                    format!("目标 {normalized} → {outbound}（{app} 的整体出口）")
                 }
             };
             serde_json::json!({ "ok": true, "summary": summary }).to_string()
@@ -829,6 +977,49 @@ fn dns_explain_json(data_dir: &std::path::Path, domain: &str) -> String {
     }
 }
 
+/// DNS 解析探测（R155）：经控制套接字让核心按网卡上同样的方式回答一遍，再合成结论。只读：不改规则与配置。
+pub fn dns_probe_json(data_dir: &std::path::Path, name: &str, facts: &str) -> String {
+    let facts: dns_probe::Facts = match serde_json::from_str(facts) {
+        Ok(facts) => facts,
+        Err(e) => return serde_json::json!({ "ok": false, "error": format!("外壳事实不合法：{e}") }).to_string(),
+    };
+    let host = dns_probe::host_of(name);
+    let request = nexus_wire::CtlRequest::DnsProbe { name: host.clone(), full_capture: facts.full_capture };
+    let value = match ctl_request_timeout(data_dir, request, std::time::Duration::from_secs(12)) {
+        Ok(nexus_wire::CtlResponse::DnsProbed(report)) => {
+            let mut value = dns_probe::explain(Ok(&report), &facts);
+            value["name"] = serde_json::Value::String(report.name.clone());
+            if host != name.trim() {
+                // 贴进来的是完整地址：说明只探测了其中的主机名。
+                value["input_note"] = serde_json::Value::String(format!("已按主机名 {} 探测（端口与路径不影响解析）", report.name));
+            }
+            value
+        }
+        Ok(nexus_wire::CtlResponse::Error(e)) if e.code == nexus_wire::ErrorCode::InvalidInput => {
+            serde_json::json!({ "ok": false, "error": e.message })
+        }
+        Ok(nexus_wire::CtlResponse::Error(e)) => dns_probe::explain(Err(dns_probe::Failure::Unreachable(e.message)), &facts),
+        Ok(_) => dns_probe::explain(Err(dns_probe::Failure::Unreachable("核心版本不支持 DNS 探测".into())), &facts),
+        Err(e) => dns_probe::explain(Err(dns_probe::Failure::Unreachable(e)), &facts),
+    };
+    value.to_string()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeDnsProbe(
+    mut env: JNIEnv,
+    _class: JClass,
+    data_dir: JString,
+    name: JString,
+    facts: JString,
+) -> jstring {
+    let dir = string(&mut env, &data_dir);
+    let name = string(&mut env, &name);
+    let facts = string(&mut env, &facts);
+    let json = dns_probe_json(std::path::Path::new(&dir), &name, &facts);
+    env.new_string(json).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
+}
+
 fn flow_recent_json(data_dir: &std::path::Path, limit: u32) -> String {
     match ctl_request_sync(data_dir, nexus_wire::CtlRequest::FlowRecent { limit }) {
         Ok(nexus_wire::CtlResponse::Flows(events)) => serde_json::json!({ "ok": true, "events": events }).to_string(),
@@ -903,8 +1094,59 @@ pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeProxyEngineSummary
 
 #[cfg(test)]
 mod tests {
-    // covers: R79, R142, R143
+    // covers: R79, R142, R143, R147
     use super::*;
+
+    // FP-R155-03：核心没起来时的 DNS 探测
+    #[test]
+    fn dns_probe_without_a_core() {
+        // covers: R155
+        let dir = std::env::temp_dir().join(format!("nexus-dns-probe-{}", std::process::id()));
+        let v: serde_json::Value = serde_json::from_str(&dns_probe_json(&dir, "web.home.internal", r#"{"vpn_running":false}"#)).unwrap();
+        assert_eq!(v["verdict"], "vpn_off");
+        let v: serde_json::Value =
+            serde_json::from_str(&dns_probe_json(&dir, "web.home.internal", r#"{"vpn_running":true,"private_dns_mode":"hostname"}"#)).unwrap();
+        assert_eq!(v["verdict"], "core_unreachable");
+        assert!(v["private_dns"]["warning"].is_string());
+        let v: serde_json::Value = serde_json::from_str(&dns_probe_json(&dir, "x", "not json")).unwrap();
+        assert_eq!(v["ok"], false);
+        assert!(!dir.exists(), "探测不写数据目录");
+    }
+
+    // FP-R147-02：核心没起来时的只读状态查询
+    #[test]
+    fn vpn_status_without_a_core() {
+        let dir = std::env::temp_dir().join(format!("nexus-android-vpn-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // 网卡已建立、运行时没在跑：断开重连中，按退避重启。
+        let facts = r#"{"user_enabled":true,"service_active":true,"has_network":true,"power_mode":"balanced"}"#;
+        let v: serde_json::Value = serde_json::from_str(&vpn_status_json(&dir, facts)).unwrap();
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["state"], "reconnecting", "{v}");
+        assert_eq!(v["runtime"], "idle", "{v}");
+        assert_eq!(v["action"]["kind"], "restart", "{v}");
+        assert!(!v["text"].as_str().unwrap().contains("已连接"), "{v}");
+        // 网卡没建立：已停止，不去问核心。
+        let v: serde_json::Value = serde_json::from_str(&vpn_status_json(&dir, "{}")).unwrap();
+        assert_eq!(v["state"], "stopped", "{v}");
+        assert_eq!(v["action"]["kind"], "none", "{v}");
+        // 外壳的事实不合法：如实报错，不崩溃。
+        let v: serde_json::Value = serde_json::from_str(&vpn_status_json(&dir, "{")).unwrap();
+        assert_eq!(v["ok"], false, "{v}");
+        assert!(v["error"].as_str().is_some(), "{v}");
+        // 只读：不创建数据目录。
+        assert!(!dir.exists());
+    }
+
+    // covers: R153
+    #[test]
+    fn policy_notice_without_a_core_reports_an_error() {
+        let dir = std::env::temp_dir().join(format!("nexus-android-policy-notice-{}", std::process::id()));
+        let v: serde_json::Value = serde_json::from_str(&policy_notice_json(&dir, "", true)).unwrap();
+        assert_eq!(v["ok"], false, "{v}");
+        assert!(v["error"].as_str().is_some_and(|e| !e.is_empty()), "{v}");
+        assert!(!dir.exists());
+    }
 
     #[test]
     fn proxy_engine_summary_reports_safe_defaults_without_secrets() {

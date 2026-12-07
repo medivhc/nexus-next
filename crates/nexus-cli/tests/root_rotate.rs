@@ -4,7 +4,7 @@ use nexus_testkit::{scenario, World};
 
 /// 建网：laptop 是管理设备，返回初始恢复码；members 依次加入。
 async fn network(w: &World, members: &[&str]) -> String {
-    let init = w.cli_ok("laptop", &["init", "--name", "laptop"]).await;
+    let init = w.cli_ok("laptop", &["init", "--skip-recovery-check", "--name", "laptop"]).await;
     let code = init["recovery_code"].as_str().unwrap().to_string();
     for m in members {
         let join = w.cli_ok(m, &["join"]).await;
@@ -22,10 +22,10 @@ scenario! {
         let old_code = network(&w, &["home", "office"]).await;
 
         // 非管理设备不能轮换根密钥
-        assert_eq!(w.cli("home", &["rotate-root", "--json"]).await.code, 106);
+        assert_eq!(w.cli("home", &["rotate-root", "--skip-recovery-check", "--json"]).await.code, 106);
 
         // 在管理设备 laptop 上轮换根密钥
-        let rot = w.cli_ok("laptop", &["rotate-root"]).await;
+        let rot = w.cli_ok("laptop", &["rotate-root", "--skip-recovery-check"]).await;
         let new_code = rot["recovery_code"].as_str().expect("应当输出新恢复码").to_string();
         assert_ne!(new_code, old_code, "新旧恢复码不能相同");
         assert_ne!(rot["old_root"], rot["new_root"], "{rot}");
@@ -64,7 +64,7 @@ scenario! {
 
         // 让 office 暂时离线，在 laptop 上执行根密钥轮换
         w.take_offline("office");
-        let rot = w.cli_ok("laptop", &["rotate-root"]).await;
+        let rot = w.cli_ok("laptop", &["rotate-root", "--skip-recovery-check"]).await;
         assert_eq!(rot["pushed"], 1, "{rot}");
         assert_eq!(rot["unreachable"], serde_json::json!(["office"]), "{rot}");
 
@@ -98,7 +98,7 @@ scenario! {
 
         // office 离线时轮换：Vault 条目按「根密钥 × 设备密钥」加密，轮换后要重新加密，不能丢
         w.take_offline("office");
-        w.cli_ok("laptop", &["rotate-root"]).await;
+        w.cli_ok("laptop", &["rotate-root", "--skip-recovery-check"]).await;
         assert_eq!(w.cli_ok("laptop", &["vault", "get", "api_key"]).await["value"], "sk-before");
         // 在线的 home 收到按新根重新加密的条目
         assert_eq!(w.cli_ok("home", &["vault", "get", "api_key"]).await["value"], "sk-before");
@@ -116,7 +116,7 @@ scenario! {
         assert_eq!(w.cli_ok("home", &["vault", "get", "db_pass"]).await["value"], "pw-after");
         assert_eq!(w.cli_ok("office", &["vault", "get", "api_key"]).await["value"], "sk-after");
         // 再轮换一次，旧条目与轮换后写入的条目都仍可读
-        w.cli_ok("laptop", &["rotate-root"]).await;
+        w.cli_ok("laptop", &["rotate-root", "--skip-recovery-check"]).await;
         assert_eq!(w.cli_ok("home", &["vault", "get", "db_pass"]).await["value"], "pw-after");
         assert_eq!(w.cli_ok("home", &["vault", "get", "api_key"]).await["value"], "sk-after");
     },

@@ -43,6 +43,7 @@ const LOG_FILE: &str = "engine.log";
 const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 const API_TIMEOUT: Duration = Duration::from_secs(16);
 const MAX_REDIRECTS: usize = 5;
+const DEFAULT_SUBSCRIPTION_UA: &str = "ClashMeta/1.18 Nexus/0.3";
 const DEFAULT_DELAY_URL: &str = "http://www.gstatic.com/generate_204";
 const DEFAULT_DELAY_TIMEOUT_MS: u32 = 5_000;
 const MAX_DELAY_TIMEOUT_MS: u32 = 15_000;
@@ -55,6 +56,8 @@ pub struct EngineConfig {
     #[serde(default)]
     pub subscription_url: Option<String>,
     #[serde(default)]
+    pub subscription_user_agent: Option<String>,
+    #[serde(default)]
     pub subscription_name: Option<String>,
     #[serde(default)]
     pub binary_path: Option<String>,
@@ -66,6 +69,8 @@ pub struct EngineConfig {
     pub stripped_keys: Vec<String>,
     #[serde(default)]
     pub has_proxies: bool,
+    #[serde(default)]
+    pub proxy_count: usize,
     #[serde(default)]
     pub has_proxy_providers: bool,
     #[serde(default)]
@@ -99,6 +104,8 @@ pub struct EngineStatusView {
     pub socks_addr: Option<String>,
     pub has_subscription: bool,
     pub has_subscription_url: bool,
+    #[serde(default)]
+    pub has_custom_subscription_user_agent: bool,
     pub subscription_name: Option<String>,
     pub subscription_url_redacted: Option<String>,
     pub updated_at_ms: Option<u64>,
@@ -118,6 +125,7 @@ pub struct ImportSummary {
     pub subscription_url_redacted: Option<String>,
     pub stripped_keys: Vec<String>,
     pub has_proxies: bool,
+    pub proxy_count: usize,
     pub has_proxy_providers: bool,
     pub has_proxy_groups: bool,
     pub has_rules: bool,
@@ -155,6 +163,10 @@ fn notifier_for(data_dir: &Path) -> Arc<Notify> {
         .clone()
 }
 
+/// 唤醒同进程内的代理引擎 supervisor。
+///
+/// 注意（A-3）：此通知基于进程内 `Arc<Notify>`，仅对同进程 supervisor 有效；
+/// 跨进程调用（例如独立 CLI 命令修改配置）依赖 `run_supervisor` 中的 300ms 轮询兜底。
 pub fn notify_dir(data_dir: &Path) {
     notifier_for(data_dir).notify_one();
 }
@@ -320,13 +332,166 @@ fn is_usable_file(path: &Path) -> bool {
     path.is_file()
 }
 
+/// 检查指定 PID 是否仍存活（用于 `status()` 读时兜底，防止 SIGKILL / force-stop 留下僵尸 running）。
+///
+/// 注意（A-1）：`kill -9` / `am force-stop` 无法触发 supervisor 优雅退出钩子，
+/// 因此读时校验 PID 存活是唯一可靠的防线，切勿将其移除。
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+        if !proc_dir.exists() {
+            return false;
+        }
+        // 排除已退出但尚未被回收的僵尸进程（state == 'Z'）。
+        if let Ok(stat) = std::fs::read_to_string(proc_dir.join("stat")) {
+            if let Some(after_comm) = stat.rfind(')') {
+                if let Some(state_char) = stat[after_comm + 1..].trim_start().chars().next() {
+                    if state_char == 'Z' || state_char == 'X' {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+    {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(true)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// 将 `clash-rs` 启动失败的日志尾部翻译为可读中文原因与下一步操作（F-02 / US-07）。
+pub(crate) fn diagnose_engine_exit(exit_summary: &str, log_tail: &str) -> String {
+    let lines: Vec<&str> = log_tail
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let joined_lower = lines.join("\n").to_ascii_lowercase();
+
+    // 1. 缺字段（例如 `missing field \`skip-cert-verify\``）
+    if let Some(pos) = joined_lower.find("missing field") {
+        let joined = lines.join("\n");
+        let after = &joined[pos..];
+        let field = after
+            .split('`')
+            .nth(1)
+            .or_else(|| after.split('\'').nth(1))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(name) = field {
+            return format!(
+                "订阅节点缺少必填字段 `{name}`，代理引擎无法解析。下一步：在订阅中补全 `{name}` 或更换标准 Clash/Mihomo 订阅后重新导入，也可停用引擎回落直连。"
+            );
+        }
+        return "订阅节点缺少必填字段，代理引擎无法解析。下一步：检查订阅节点字段或更换标准 Clash/Mihomo 订阅后重新导入，也可停用引擎回落直连。".into();
+    }
+
+    // 2. YAML / 配置反序列化错误
+    if joined_lower.contains("unknown variant")
+        || joined_lower.contains("invalid type")
+        || joined_lower.contains("yaml")
+        || joined_lower.contains("parse config")
+        || joined_lower.contains("failed to parse")
+    {
+        let hint = pick_error_line(&lines);
+        return format!(
+            "订阅配置格式不被当前代理引擎支持（{hint}）。下一步：检查订阅 YAML 语法或更换标准 Clash/Mihomo 订阅后重新导入。"
+        );
+    }
+
+    // 3. 端口冲突
+    if joined_lower.contains("address already in use") || joined_lower.contains("bind") {
+        return "本地代理引擎监听端口被占用。下一步：重启 VPN 或稍后重试以重新分配回环端口。".into();
+    }
+
+    // 4. 权限或二进制缺失
+    if joined_lower.contains("permission denied") || joined_lower.contains("no such file") {
+        return "本地代理引擎可执行文件缺失或无执行权限。下一步：重新安装应用或检查二进制路径配置。".into();
+    }
+
+    // 5. 兜底：提取最后一条关键错误行，给出可执行下一步（不暴露裸“请检查 engine.log”）
+    let detail = pick_error_line(&lines);
+    if detail.is_empty() {
+        format!(
+            "本地代理引擎启动后异常退出（{exit_summary}）。下一步：重新导入有效 Clash 订阅后重试，或停用引擎回落直连。"
+        )
+    } else {
+        format!(
+            "本地代理引擎启动失败（{detail}）。下一步：检查订阅配置后重新导入，或停用引擎回落直连。"
+        )
+    }
+}
+
+fn pick_error_line(lines: &[&str]) -> String {
+    let chosen = lines
+        .iter()
+        .rev()
+        .find(|l| {
+            let low = l.to_ascii_lowercase();
+            low.contains("error") || low.contains("fail") || low.contains("panic") || low.contains("invalid")
+        })
+        .or_else(|| lines.last())
+        .copied()
+        .unwrap_or("");
+    let sanitized = if chosen.to_ascii_lowercase().contains("secret")
+        || chosen.to_ascii_lowercase().contains("bearer")
+    {
+        "认证或配置参数异常"
+    } else {
+        chosen
+    };
+    let mut out: String = sanitized.chars().take(120).collect();
+    if sanitized.chars().count() > 120 {
+        out.push('…');
+    }
+    out
+}
+
+fn read_engine_log_tail(data_dir: &Path, max_lines: usize) -> String {
+    let path = engine_dir(data_dir).join(LOG_FILE);
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return String::new();
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].join("\n")
+}
+
 /// 返回本机代理引擎的脱敏状态视图。
 pub fn status(data_dir: &Path) -> EngineStatusView {
     let cfg = load_config(data_dir).unwrap_or_default();
-    let rt = load_runtime_state(data_dir);
+    let mut rt = load_runtime_state(data_dir);
     let binary = discover_binary(data_dir, cfg.binary_path.as_deref());
     let has_subscription = engine_dir(data_dir).join(RAW_SUB_FILE).is_file();
-    let running = rt.state == "running" && rt.socks_addr.is_some();
+
+    // A-1：读时校验 PID 存活，避免进程被 SIGKILL / force-stop 后 runtime.json 长期停留在 running。
+    if rt.state == "running" {
+        let alive = rt.pid.is_some_and(is_pid_alive);
+        if !alive {
+            rt.state = "stopped".into();
+            rt.pid = None;
+            rt.socks_addr = None;
+            rt.controller_addr = None;
+            rt.started_at_ms = None;
+            save_runtime_state(data_dir, &rt);
+        }
+    }
+    let running = rt.state == "running" && rt.socks_addr.is_some() && rt.pid.is_some();
     EngineStatusView {
         enabled: cfg.enabled,
         state: if rt.state.is_empty() { "stopped".into() } else { rt.state },
@@ -335,6 +500,7 @@ pub fn status(data_dir: &Path) -> EngineStatusView {
         socks_addr: rt.socks_addr,
         has_subscription,
         has_subscription_url: cfg.subscription_url.as_deref().is_some_and(|s| !s.is_empty()),
+        has_custom_subscription_user_agent: cfg.subscription_user_agent.is_some(),
         subscription_name: cfg.subscription_name,
         subscription_url_redacted: cfg.subscription_url.as_deref().map(redact_subscription_url),
         updated_at_ms: cfg.updated_at_ms,
@@ -350,12 +516,35 @@ pub fn status(data_dir: &Path) -> EngineStatusView {
     }
 }
 
-/// 验证并保存一份 Clash/Mihomo YAML 订阅（仅清洗校验通过后才覆盖缓存）。
+/// 验证并保存一份 Clash/Mihomo YAML 订阅（仅清洗校验通过后才覆盖缓存；默认拒绝空订阅覆盖已有有效配置）。
 pub fn import_subscription_yaml(
     data_dir: &Path,
     raw_yaml: &str,
     name: Option<String>,
     source_url: Option<String>,
+) -> Result<ImportSummary, String> {
+    import_subscription_yaml_with_force(data_dir, raw_yaml, name, source_url, false)
+}
+
+/// 验证并保存一份 Clash/Mihomo YAML 订阅；`force = false` 时拒绝用空节点列表覆盖现有有效订阅（B-1）。
+pub fn import_subscription_yaml_with_force(
+    data_dir: &Path,
+    raw_yaml: &str,
+    name: Option<String>,
+    source_url: Option<String>,
+    force: bool,
+) -> Result<ImportSummary, String> {
+    import_subscription_yaml_with_options(data_dir, raw_yaml, name, source_url, force, None)
+}
+
+// Some(None) clears a stored override; None leaves it alone for local file imports.
+fn import_subscription_yaml_with_options(
+    data_dir: &Path,
+    raw_yaml: &str,
+    name: Option<String>,
+    source_url: Option<String>,
+    force: bool,
+    user_agent: Option<Option<String>>,
 ) -> Result<ImportSummary, String> {
     let dry_opts = SanitizeOptions {
         socks_port: 17891,
@@ -366,10 +555,27 @@ pub fn import_subscription_yaml(
     let report = sanitize_clash_subscription(raw_yaml, &dry_opts)?;
 
     let dir = engine_dir(data_dir);
+    let mut cfg = load_config(data_dir).unwrap_or_default();
+
+    // B-1：比较新旧有效节点数，防止空订阅（如机场限额耗尽返回 proxies: []）静默覆盖已有可用配置。
+    let old_proxy_count = if cfg.proxy_count > 0 {
+        cfg.proxy_count
+    } else if let Ok(existing_raw) = std::fs::read_to_string(dir.join(RAW_SUB_FILE)) {
+        sanitize_clash_subscription(&existing_raw, &dry_opts)
+            .map(|r| r.proxy_count)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    if !force && report.proxy_count == 0 && old_proxy_count > 0 {
+        return Err(format!(
+            "新订阅不包含任何可用代理节点（proxies 为空），已拒绝覆盖当前有效配置（原有 {old_proxy_count} 个节点）；如确认清空请显式强制覆盖"
+        ));
+    }
+
     create_private_dir(&dir)?;
     atomic_write_private(&dir.join(RAW_SUB_FILE), raw_yaml.as_bytes())?;
 
-    let mut cfg = load_config(data_dir).unwrap_or_default();
     let ts = now_ms();
     cfg.generation = cfg.generation.saturating_add(1);
     cfg.updated_at_ms = Some(ts);
@@ -377,10 +583,17 @@ pub fn import_subscription_yaml(
         cfg.subscription_name = Some(n);
     }
     if let Some(u) = source_url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        if cfg.subscription_url.as_deref() != Some(u.as_str()) {
+            cfg.subscription_user_agent = None;
+        }
         cfg.subscription_url = Some(u);
+    }
+    if let Some(ua) = user_agent {
+        cfg.subscription_user_agent = ua;
     }
     cfg.stripped_keys = report.stripped_keys.clone();
     cfg.has_proxies = report.has_proxies;
+    cfg.proxy_count = report.proxy_count;
     cfg.has_proxy_providers = report.has_proxy_providers;
     cfg.has_proxy_groups = report.has_proxy_groups;
     cfg.has_rules = report.has_rules;
@@ -392,6 +605,7 @@ pub fn import_subscription_yaml(
         subscription_url_redacted: cfg.subscription_url.as_deref().map(redact_subscription_url),
         stripped_keys: report.stripped_keys,
         has_proxies: report.has_proxies,
+        proxy_count: report.proxy_count,
         has_proxy_providers: report.has_proxy_providers,
         has_proxy_groups: report.has_proxy_groups,
         has_rules: report.has_rules,
@@ -406,23 +620,56 @@ pub async fn import_subscription_url(
     url: Option<&str>,
     name: Option<String>,
 ) -> Result<ImportSummary, String> {
-    let target_url = match url.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(u) => u.to_string(),
-        None => load_config(data_dir)
-            .and_then(|c| c.subscription_url)
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| "尚未保存订阅地址，请提供订阅 URL 或粘贴 Clash YAML".to_string())?,
-    };
-    validate_http_url(&target_url)?;
-    let raw_bytes = fetch_url(&target_url).await?;
+    import_subscription_url_with_user_agent(data_dir, url, name, None).await
+}
+
+pub async fn import_subscription_url_with_user_agent(
+    data_dir: &Path,
+    url: Option<&str>,
+    name: Option<String>,
+    user_agent: Option<&str>,
+) -> Result<ImportSummary, String> {
+    let saved = load_config(data_dir).unwrap_or_default();
+    let saved_url = saved.subscription_url.as_deref();
+    let target_url = url.map(str::trim).filter(|s| !s.is_empty())
+        .or_else(|| saved_url.filter(|s| !s.trim().is_empty()))
+        .ok_or_else(|| "尚未保存订阅地址，请提供订阅 URL 或粘贴 Clash YAML".to_string())?;
+    validate_http_url(target_url)?;
+    let user_agent = subscription_user_agent(
+        user_agent,
+        if saved_url == Some(target_url) { saved.subscription_user_agent.as_deref() } else { None },
+    )?;
+    let raw_bytes = fetch_url(target_url, user_agent.as_deref().unwrap_or(DEFAULT_SUBSCRIPTION_UA)).await?;
     let raw_text = String::from_utf8(raw_bytes)
         .map_err(|_| "订阅响应不是有效的 UTF-8 文本（如为 base64 节点列表，请使用机场提供的 Clash 订阅链接）".to_string())?;
-    let inferred_name = name.or_else(|| {
-        Url::parse(&target_url)
-            .ok()
-            .and_then(|u| u.host_str().map(str::to_string))
-    });
-    import_subscription_yaml(data_dir, &raw_text, inferred_name, Some(target_url))
+    let existing_name = load_config(data_dir)
+        .and_then(|c| c.subscription_name)
+        .filter(|s| !s.trim().is_empty());
+    let inferred_name = name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            if existing_name.is_some() {
+                None
+            } else {
+                Url::parse(target_url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_string))
+                    .filter(|h| h.parse::<IpAddr>().is_err())
+            }
+        });
+    import_subscription_yaml_with_options(
+        data_dir, &raw_text, inferred_name, Some(target_url.to_owned()), false, Some(user_agent),
+    )
+}
+
+fn subscription_user_agent(requested: Option<&str>, saved: Option<&str>) -> Result<Option<String>, String> {
+    let Some(ua) = requested.or(saved) else { return Ok(None) };
+    if ua.len() > 256 || !ua.bytes().all(|b| b == b' ' || b.is_ascii_graphic()) {
+        return Err("订阅 User-Agent 必须为不超过 256 字节的 ASCII 可见字符，不允许换行".into());
+    }
+    let ua = ua.trim();
+    Ok((!ua.is_empty()).then(|| ua.to_owned()))
 }
 
 /// 开启或关闭本机代理引擎（并通知正在运行的 daemon 立即生效）。
@@ -448,10 +695,23 @@ pub fn set_enabled(
             return Err("未找到可用的本地代理引擎二进制（clash-rs / libclashrs.so）；请安装或构建后重试".into());
         }
     }
+    let had_live_pid = load_runtime_state(data_dir).pid.is_some_and(is_pid_alive);
     cfg.enabled = enabled;
     cfg.generation = cfg.generation.saturating_add(1);
     save_config(data_dir, &cfg)?;
     notify_dir(data_dir);
+
+    // A-2：等待同进程 supervisor 收敛 runtime.json（最多 900ms），避免 UI 立刻拿到停用前的旧快照。
+    if !enabled && had_live_pid {
+        let target_gen = cfg.generation;
+        for _ in 0..18 {
+            let rt = load_runtime_state(data_dir);
+            if rt.generation >= target_gen && rt.state == "stopped" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
     Ok(status(data_dir))
 }
 
@@ -593,7 +853,9 @@ pub async fn run_supervisor(
     let mut managed: Option<ManagedChild> = None;
     let mut last_generation: Option<u64> = None;
     let mut active_ports: Option<(u16, u16)> = None;
+    const MAX_CONSECUTIVE_CRASHES: u32 = 5;
     let mut restart_count: u32 = 0;
+    let mut consecutive_crashes: u32 = 0;
     let mut backoff_secs: u64 = 1;
     let mut retry_after: Option<tokio::time::Instant> = None;
 
@@ -625,6 +887,7 @@ pub async fn run_supervisor(
             );
             last_generation = Some(cfg.generation);
             restart_count = 0;
+            consecutive_crashes = 0;
             backoff_secs = 1;
             retry_after = None;
         } else {
@@ -669,19 +932,32 @@ pub async fn run_supervisor(
                     eprintln!("nexus proxy-engine: {exited_msg}");
                     managed = None;
                     restart_count = restart_count.saturating_add(1);
-                    retry_after = Some(tokio::time::Instant::now() + Duration::from_secs(backoff_secs));
+                    consecutive_crashes = consecutive_crashes.saturating_add(1);
+                    let exhausted = consecutive_crashes >= MAX_CONSECUTIVE_CRASHES;
+                    let crash_msg = if exhausted {
+                        format!(
+                            "本地代理引擎已连续异常退出 {MAX_CONSECUTIVE_CRASHES} 次，已暂停自动重启（默认出站保持阻断以防泄露）。下一步：检查或更换 Clash 订阅后重新导入，或停用引擎回落直连。"
+                        )
+                    } else {
+                        exited_msg
+                    };
+                    retry_after = if exhausted {
+                        None
+                    } else {
+                        Some(tokio::time::Instant::now() + Duration::from_secs(backoff_secs))
+                    };
                     backoff_secs = (backoff_secs * 2).min(15);
                     save_runtime_state(
                         &data_dir,
                         &EngineRuntimeState {
-                            state: "restarting".into(),
+                            state: if exhausted { "error".into() } else { "restarting".into() },
                             pid: None,
                             socks_addr: Some(socks_addr.clone()),
                             controller_addr: Some(controller_addr.clone()),
                             started_at_ms: None,
                             restart_count,
                             generation: cfg.generation,
-                            last_error: Some(exited_msg),
+                            last_error: Some(crash_msg),
                             binary_found: true,
                             binary_path: discover_binary(&data_dir, cfg.binary_path.as_deref())
                                 .map(|p| p.display().to_string()),
@@ -691,7 +967,12 @@ pub async fn run_supervisor(
             }
 
             let config_changed = last_generation != Some(cfg.generation);
+            if config_changed {
+                consecutive_crashes = 0;
+                backoff_secs = 1;
+            }
             let ready_to_spawn = managed.is_none()
+                && (config_changed || consecutive_crashes < MAX_CONSECUTIVE_CRASHES)
                 && retry_after.is_none_or(|deadline| tokio::time::Instant::now() >= deadline || config_changed);
 
             if let Some(ref mut m) = managed {
@@ -770,7 +1051,18 @@ pub async fn run_supervisor(
                     Err(e) => {
                         eprintln!("nexus proxy-engine: 启动失败：{e}");
                         restart_count = restart_count.saturating_add(1);
-                        retry_after = Some(tokio::time::Instant::now() + Duration::from_secs(backoff_secs));
+                        consecutive_crashes = consecutive_crashes.saturating_add(1);
+                        let exhausted = consecutive_crashes >= MAX_CONSECUTIVE_CRASHES;
+                        let err_text = if exhausted {
+                            format!("{e}（已连续失败 {MAX_CONSECUTIVE_CRASHES} 次，暂停自动重试；更新订阅后将自动重新尝试）")
+                        } else {
+                            e
+                        };
+                        retry_after = if exhausted {
+                            None
+                        } else {
+                            Some(tokio::time::Instant::now() + Duration::from_secs(backoff_secs))
+                        };
                         backoff_secs = (backoff_secs * 2).min(15);
                         last_generation = Some(cfg.generation);
                         let bin = discover_binary(&data_dir, cfg.binary_path.as_deref());
@@ -784,7 +1076,7 @@ pub async fn run_supervisor(
                                 started_at_ms: None,
                                 restart_count,
                                 generation: cfg.generation,
-                                last_error: Some(e),
+                                last_error: Some(err_text),
                                 binary_found: bin.is_some(),
                                 binary_path: bin.map(|p| p.display().to_string()),
                             },
@@ -881,7 +1173,8 @@ async fn spawn_engine(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     loop {
         if let Ok(Some(exit)) = child.try_wait() {
-            return Err(format!("本地代理引擎启动后立即退出（{exit}），请检查 engine.log"));
+            let tail = read_engine_log_tail(data_dir, 32);
+            return Err(diagnose_engine_exit(&exit.to_string(), &tail));
         }
         let socks_ready = TcpStream::connect(&socks_addr).await.is_ok();
         let api_ready = local_api_request(&controller_addr, &secret, "GET", "/version", None)
@@ -989,7 +1282,7 @@ fn random_secret() -> Result<String, String> {
 
 fn controller_endpoint(data_dir: &Path) -> Result<(String, String), String> {
     let rt = load_runtime_state(data_dir);
-    if rt.state != "running" {
+    if rt.state != "running" || !rt.pid.is_some_and(is_pid_alive) {
         return Err("本地代理引擎当前未处于运行状态".into());
     }
     let addr = rt
@@ -1051,8 +1344,9 @@ async fn local_api_request(
     .map_err(|_| "本地代理引擎控制请求超时".to_string())?
 }
 
-async fn fetch_url(initial: &str) -> Result<Vec<u8>, String> {
-    let mut current = Url::parse(initial).map_err(|_| "订阅地址不合法".to_string())?;
+async fn fetch_url(initial: &str, user_agent: &str) -> Result<Vec<u8>, String> {
+    let initial_url = Url::parse(initial).map_err(|_| "订阅地址不合法".to_string())?;
+    let mut current = initial_url.clone();
     for _ in 0..=MAX_REDIRECTS {
         if !matches!(current.scheme(), "http" | "https") {
             return Err("订阅地址仅支持 http:// 或 https://".into());
@@ -1076,7 +1370,11 @@ async fn fetch_url(initial: &str) -> Result<Vec<u8>, String> {
             .method("GET")
             .uri(target)
             .header(HOST, &current[Position::BeforeHost..Position::AfterPort])
-            .header(USER_AGENT, "ClashMeta/1.18 Nexus/0.3")
+            .header(USER_AGENT, if current.origin() == initial_url.origin() {
+                user_agent
+            } else {
+                DEFAULT_SUBSCRIPTION_UA
+            })
             .header("accept-encoding", "gzip, identity")
             .header("connection", "close")
             .body(Full::new(Bytes::new()))
@@ -1110,6 +1408,9 @@ async fn fetch_url(initial: &str) -> Result<Vec<u8>, String> {
                 .join(loc)
                 .map_err(|_| "订阅重定向地址无效".to_string())?;
             continue;
+        }
+        if status == 403 {
+            return Err("拉取订阅失败（HTTP 403）：服务器拒绝请求。请检查订阅有效性、网络出口及服务商支持的订阅 User-Agent".into());
         }
         if status >= 400 {
             return Err(format!("拉取订阅失败（HTTP {status}）"));
@@ -1194,6 +1495,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn subscription_ua_validation_distinguishes_keep_reset_and_invalid() {
+        assert_eq!(subscription_user_agent(None, Some("Saved/1")).unwrap().as_deref(), Some("Saved/1"));
+        assert_eq!(subscription_user_agent(Some(""), Some("Saved/1")).unwrap(), None);
+        assert!(subscription_user_agent(Some("Client/1\r\nX-Extra: value"), None).is_err());
+        assert!(subscription_user_agent(Some(&"x".repeat(257)), None).is_err());
+    }
+
+    #[tokio::test]
+    async fn subscription_download_uses_explicit_ua_and_keeps_it_on_refresh() {
+        const UA: &str = "FlClash/v0.9.5 clash-verge Platform/android";
+        const YAML: &str = "proxies:\n  - name: local\n    type: socks5\n    server: 127.0.0.1\n    port: 1080\n";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/subscription/secret-path", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            for expected in [DEFAULT_SUBSCRIPTION_UA, UA, UA] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(stream.read_u8().await.unwrap());
+                    assert!(request.len() < 4096);
+                }
+                let request = String::from_utf8(request).unwrap();
+                let ua = request.lines().find_map(|line| {
+                    let (key, val) = line.split_once(':')?;
+                    key.eq_ignore_ascii_case("user-agent").then(|| val.trim())
+                });
+                assert_eq!(ua, Some(expected));
+                let (result, body) = if expected == UA { ("200 OK", YAML) } else { ("403 Forbidden", "") };
+                stream.write_all(format!(
+                    "HTTP/1.1 {result}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len(),
+                ).as_bytes()).await.unwrap();
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let err = import_subscription_url(dir.path(), Some(&url), None).await.unwrap_err();
+        assert!(err.contains("HTTP 403") && !err.contains("secret-path"));
+        assert!(!status(dir.path()).has_subscription);
+        let imported = import_subscription_url_with_user_agent(dir.path(), Some(&url), None, Some(UA)).await.unwrap();
+        assert!(imported.status.has_custom_subscription_user_agent);
+        assert!(!serde_json::to_string(&imported).unwrap().contains("secret-path"));
+        assert!(import_subscription_url(dir.path(), None, None).await.unwrap().status.has_subscription);
+        server.await.unwrap();
+    }
+
+    #[test]
     fn percent_encode_handles_unicode_and_spaces() {
         assert_eq!(percent_encode("HK 01"), "HK%2001");
         assert_eq!(percent_encode("香港"), "%E9%A6%99%E6%B8%AF");
@@ -1213,10 +1560,77 @@ mod tests {
         .unwrap();
         assert_eq!(
             summary.subscription_url_redacted.as_deref(),
-            Some("https://sub.example.com/clash?<redacted>")
+            Some("https://sub.example.com/<redacted>?<redacted>")
         );
         assert!(summary.stripped_keys.contains(&"allow-lan".to_string()));
         assert!(summary.stripped_keys.contains(&"tun".to_string()));
         assert!(!serde_json::to_string(&summary).unwrap().contains("supersecret"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn status_downgrades_stale_running_pid_to_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        save_runtime_state(
+            dir.path(),
+            &EngineRuntimeState {
+                state: "running".into(),
+                pid: Some(999_999_999),
+                socks_addr: Some("127.0.0.1:17891".into()),
+                controller_addr: Some("127.0.0.1:19091".into()),
+                started_at_ms: Some(1_700_000_000_000),
+                restart_count: 0,
+                generation: 1,
+                last_error: None,
+                binary_found: true,
+                binary_path: None,
+            },
+        );
+        let view = status(dir.path());
+        assert!(!view.running);
+        assert_eq!(view.state, "stopped");
+        assert_eq!(view.pid, None);
+        // 确认 runtime.json 已被就地修正
+        let persisted = load_runtime_state(dir.path());
+        assert_eq!(persisted.state, "stopped");
+        assert_eq!(persisted.pid, None);
+    }
+
+    #[test]
+    fn empty_subscription_cannot_overwrite_valid_subscription_without_force() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid = "proxies:\n  - name: p1\n    type: socks5\n    server: 127.0.0.1\n    port: 1080\n";
+        let s1 = import_subscription_yaml(dir.path(), valid, Some("Good".into()), None).unwrap();
+        assert_eq!(s1.proxy_count, 1);
+
+        let empty = "mode: rule\nproxies: []\nrules:\n  - MATCH,DIRECT\n";
+        let err = import_subscription_yaml(dir.path(), empty, None, None).unwrap_err();
+        assert!(err.contains("proxies 为空"));
+        // 确认原有订阅内容未被覆盖
+        let cached = std::fs::read_to_string(engine_dir(dir.path()).join(RAW_SUB_FILE)).unwrap();
+        assert!(cached.contains("name: p1"));
+
+        // 显式 force 允许覆盖
+        let s2 = import_subscription_yaml_with_force(dir.path(), empty, None, None, true).unwrap();
+        assert_eq!(s2.proxy_count, 0);
+    }
+
+    #[test]
+    fn diagnose_engine_exit_translates_missing_field_into_actionable_chinese() {
+        let log = "2026-12-03 ERROR clash_rs: invalid config: missing field `skip-cert-verify` at line 12\n";
+        let msg = diagnose_engine_exit("exit status: 1", log);
+        assert!(msg.contains("skip-cert-verify"), "{msg}");
+        assert!(msg.contains("下一步"), "{msg}");
+        assert!(!msg.contains("engine.log"), "不应只让用户去翻 engine.log：{msg}");
+    }
+
+    #[test]
+    fn diagnose_engine_exit_redacts_secrets_and_handles_port_conflict() {
+        let port_msg = diagnose_engine_exit("exit status: 1", "Error: Address already in use (os error 98)");
+        assert!(port_msg.contains("端口被占用") && port_msg.contains("下一步"), "{port_msg}");
+
+        let secret_msg = diagnose_engine_exit("exit status: 1", "ERROR Bearer super_secret_token_123");
+        assert!(!secret_msg.contains("super_secret_token_123"), "{secret_msg}");
+        assert!(secret_msg.contains("下一步"), "{secret_msg}");
     }
 }

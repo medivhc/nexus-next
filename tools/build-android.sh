@@ -46,8 +46,9 @@ done
 javac -nowarn -Xlint:-options -source 8 -target 8 -bootclasspath "$JAR" -classpath "$JAR" -d "$OUT/classes" \
   $(find android/src -name '*.java')
 "$BT/d8" --min-api $API --lib "$JAR" --output "$OUT/apk" $(find "$OUT/classes" -name '*.class')
+"$BT/aapt2" compile --dir android/res -o "$OUT/resources.zip"
 "$BT/aapt2" link -o "$OUT/unsigned.apk" --manifest android/AndroidManifest.xml -I "$JAR" \
-  --min-sdk-version $API --target-sdk-version 34
+  --min-sdk-version $API --target-sdk-version 34 "$OUT/resources.zip"
 # 把 dex 和本地库加进 aapt2 给出的包（不依赖 zip 命令）。
 python3 - "$OUT/unsigned.apk" "$OUT/apk" "$MANAGEMENT/dist" <<'PY'
 import os, sys, zipfile

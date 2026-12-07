@@ -16,7 +16,7 @@ fn role(ls: &Value, name: &str) -> String {
 
 /// 建网：laptop 是管理设备，返回恢复码；members 依次加入。
 async fn network(w: &World, members: &[&str]) -> String {
-    let init = w.cli_ok("laptop", &["init", "--name", "laptop"]).await;
+    let init = w.cli_ok("laptop", &["init", "--skip-recovery-check", "--name", "laptop"]).await;
     let code = init["recovery_code"].as_str().unwrap().to_string();
     for m in members {
         let join = w.cli_ok(m, &["join"]).await;
@@ -58,7 +58,7 @@ scenario! {
     real: yes,
     run: |w: World| async move {
         let code = network(&w, &["home"]).await;
-        let foreign = w.cli_ok("other", &["init", "--name", "other"]).await["recovery_code"].as_str().unwrap().to_string();
+        let foreign = w.cli_ok("other", &["init", "--skip-recovery-check", "--name", "other"]).await["recovery_code"].as_str().unwrap().to_string();
         // FP-6.2-02
         let wrong = w.cli("home", &["recover", &foreign, "--json"]).await;
         assert_eq!(wrong.code, 107, "stderr: {}", wrong.stderr);

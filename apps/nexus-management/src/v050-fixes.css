@@ -1,0 +1,40 @@
+/* v0.5.0 UI 修复补充样式（F-2, F-6, G-2） */
+
+/* F-6：保证可点击按钮最小触控高度 >= 44px */
+button,
+.sidebar nav button,
+.choice {
+  min-height: 44px;
+}
+
+/* F-2：后台刷新轻量提示条 */
+.refresh-bar {
+  margin: 0 0 8px;
+  font-size: 12px;
+}
+
+/* G-2：横屏 / 矮视口断点适配，避免固定 100vh 侧栏挤压主内容区 */
+@media (max-height: 540px) and (orientation: landscape) {
+  .workspace {
+    display: block;
+  }
+
+  .sidebar {
+    position: static;
+    height: auto;
+    padding: 10px 14px;
+    border-right: none;
+    border-bottom: 1px solid var(--border-hairline);
+  }
+
+  .sidebar nav {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .sidebar nav button {
+    width: auto;
+    padding: 6px 12px;
+  }
+}
