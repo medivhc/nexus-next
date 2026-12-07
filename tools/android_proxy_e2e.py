@@ -302,22 +302,60 @@ class Emulator:
                  "MainActivity" in self.top_activity())
 
     def check_flow_diagnostics(self, port, outcomes):
-        def observed_outcomes():
+        def observed_flows():
             output = self.shell(f"NEXUS_DATA_DIR={APP}/files {self.remote}/nexus flow decisions --json")
             report = json.loads(output)
             if report["source"] != "observed":
-                return set()
-            return {
-                (flow["protocol"], flow["outcome"]) for flow in report["flows"]
+                return []
+            return [
+                flow for flow in report["flows"]
                 if flow["ingress"] == "tun" and flow["app_id"] == PROXY
                 and flow["target"].endswith(f":{port}") and GUEST_HOST not in flow["target"]
                 and flow["decision"] == "socks5_upstream" and flow["decision_reason"] == "android_application_policy"
                 and flow["policy_version"] and flow["exit_identity"] is None and flow["path_kind"] is None
                 and (flow["outcome"] != "failed" or flow["error_code"])
-            }
+            ]
 
-        wait_for("实际连接记录保留应用 UID 归属和 SOCKS5 结果",
-                 lambda: outcomes.items() <= observed_outcomes())
+        def matches():
+            flows = observed_flows()
+            return flows if outcomes.items() <= {(f["protocol"], f["outcome"]) for f in flows} else None
+
+        return wait_for("实际连接记录保留应用 UID 归属和 SOCKS5 结果", matches)
+
+    def check_observed_flow_ui(self, flows, vpn):
+        self.shell("am start -n link.bewith.nexus/.MainActivity")
+        self.select_primary_tab(3, "诊断")
+        x, y = wait_for("进入诊断的实际连接", lambda: self.text_position("连接详情"))
+        self.shell(f"input tap {x} {y}")
+        expected = {f["target"] for f in flows}
+        ids = {f"连接 #{f['flow_id']}" for f in flows}
+        region = f"{self.remote}/flow-evidence.xml"
+
+        def ui():
+            raw = self.shell(f"uiautomator dump {region} >/dev/null && cat {region}", check=False)
+            try:
+                return list(ET.fromstring(raw).iter("node"))
+            except ET.ParseError:
+                return []
+
+        def target_position():
+            for node in ui():
+                label = node.get("text", "")
+                if not any(label == target or label.startswith(target + " ") for target in expected):
+                    continue
+                bounds = re.findall(r"\d+", node.get("bounds", ""))
+                if len(bounds) == 4:
+                    x1, y1, x2, y2 = map(int, bounds)
+                    if x2 > x1 and y2 > y1:
+                        return (x1 + x2) // 2, (y1 + y2) // 2
+            return None
+
+        x, y = wait_for("实际连接列表出现已验证的脱敏目标", target_position)
+        self.shell(f"input tap {x} {y}")
+        wait_for("打开同一条真实连接的归因", lambda: any(node.get("text") in ids for node in ui()))
+        assert self.vpn_id() == vpn, "读实际连接诊断不应重启 VPN"
+        self.select_primary_tab(0, "总览")
+        print("通过  Android 诊断页面打开真实 VPN 流的脱敏连接归因", flush=True)
 
     def probe(self, package, name, port, tcp, udp, host=GUEST_HOST, dns=None):
         token = f"{self.tag}-{name}"
@@ -361,7 +399,8 @@ def check_scenarios(device, records, socks, refusal, echo, product_v1):
                 raise RuntimeError(f"SOCKS5 上游没有收到 {name} {proto} 的目标和探针数据")
     device.probe(BYPASS, "wifi-bypass", echo, "direct-tcp", "direct-udp")
     if product_v1:
-        device.check_flow_diagnostics(echo, {"tcp": "established", "udp": "reply_observed"})
+        flows = device.check_flow_diagnostics(echo, {"tcp": "established", "udp": "reply_observed"})
+        device.check_observed_flow_ui(flows, vpn)
 
     try:
         for name, switch in (("cellular", device.cellular_only), ("wifi-return", device.wifi_default)):
