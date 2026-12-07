@@ -264,7 +264,9 @@ class Emulator:
         self.shell(f"input tap {x} {y}")
         x, y = wait_for("同一栏内可进代理订阅", lambda: self.text_position(None, content_description="route_proxy"))
         self.shell(f"input tap {x} {y}")
-        wait_for("代理订阅的内嵌页面已加载", lambda: self.text_position("引擎状态（R142 · clash-rs 托管）"))
+        # The subscription screen places the real unified routing panel first. On narrow
+        # emulators the engine status (second panel) is below the fold and absent from UIAutomator.
+        wait_for("代理订阅的内嵌页面已加载", lambda: self.text_position("统一分流预检"))
         self.select_primary_tab(3, "诊断")
         wait_for("诊断保留 DNS 真包探针", lambda: self.text_position(None, content_description="dns_probe_title"))
         self.select_primary_tab(4, "安全设置")
