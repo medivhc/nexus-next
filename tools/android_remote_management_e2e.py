@@ -235,6 +235,7 @@ def verify_capture_confirmation(stack, args, work, device, probe, admin, snapsho
     unprotected = subprocess.run(
         [str(args.bin), "--data-dir", str(work / "admin"), "manage", "preview", "phone",
          str(unprotected_candidate), "--expected-revision", str(revision), "--json"],
+        env={k: v for k, v in os.environ.items() if k not in ("NEXUS_AGENT", "NEXUS_AGENT_SOCKET")},
         capture_output=True, text=True, timeout=45,
     )
     assert unprotected.returncode != 0 and "始终开启 VPN" in unprotected.stdout + unprotected.stderr, unprotected

@@ -179,10 +179,20 @@ jobs:
               --relay-host "$relay_host" --bin target/release/nexus \
               --relay-bin target/release/examples/local_relay 2>&1 | tee target/product-v1-enrollment-notice.log || notice=$?
           fi
+          capture=0
+          if [[ "$IS_PULL_REQUEST" == true ]] &&
+             git diff --name-only HEAD^1 HEAD -- tools/android_remote_management_e2e.py |
+               grep -Fxq 'tools/android_remote_management_e2e.py'; then
+            python3 -u tools/android_remote_management_e2e.py --confirm-capture --serial emulator-5554 \
+              --relay-host "$relay_host" --sdk "$ANDROID_HOME" --apk target/android/nexus.apk \
+              --bin target/release/nexus --android-bin target/android/x86_64/nexus \
+              --relay-bin target/release/examples/local_relay 2>&1 |
+              tee target/product-v1-vpn-confirmation.log || capture=$?
+          fi
           network=0
           python3 tools/product_v1_acceptance.py --case aosp --serial emulator-5554 \
             --sdk "$ANDROID_HOME" --report target/product-v1-aosp.json || network=$?
-          test "$profiles" -eq 0 && test "$network" -eq 0 && test "$enrollment" -eq 0 && test "$notice" -eq 0
+          test "$profiles" -eq 0 && test "$network" -eq 0 && test "$enrollment" -eq 0 && test "$notice" -eq 0 && test "$capture" -eq 0
       - name: Save Android evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -194,6 +204,7 @@ jobs:
             target/android-m1/*.png
             target/product-v1-profile-enrollment.log
             target/product-v1-enrollment-notice.log
+            target/product-v1-vpn-confirmation.log
 
   desktop:
     name: Product V1 desktop window (${{ matrix.os }})
