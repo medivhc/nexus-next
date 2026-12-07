@@ -31,6 +31,18 @@ BYPASS = f"{NEXUS}.e2e.bypass"
 PROBE_ACTIVITY = f"{NEXUS}.probe.ProbeActivity"
 GUEST_HOST = "10.0.2.2"
 LOG_TAG = "NexusProxyE2E"
+MAIN_COMPONENTS = {"MainActivity", "Automation"}
+
+
+def nexus_activity_component(top):
+    # Android reports the launcher alias that originally opened the retained
+    # task (including the test-only .Automation alias for MainActivity).
+    match = re.search(
+        rf"(?<![\w.]){re.escape(NEXUS)}/(?:{re.escape(NEXUS)})?\."
+        r"(MainActivity|Automation|ManagementActivity)(?=\s|\}|$)", top
+    )
+    return match.group(1) if match else None
+
 
 
 def command(*args, timeout=60, check=True):
@@ -264,7 +276,9 @@ class Emulator:
         self.shell(f"input tap {x} {y}")
         x, y = wait_for("同一栏内可进代理订阅", lambda: self.text_position(None, content_description="route_proxy"))
         self.shell(f"input tap {x} {y}")
-        wait_for("代理订阅的内嵌页面已加载", lambda: self.text_position("引擎状态（R142 · clash-rs 托管）"))
+        # The subscription screen places the real unified routing panel first. On narrow
+        # emulators the engine status (second panel) is below the fold and absent from UIAutomator.
+        wait_for("代理订阅的内嵌页面已加载", lambda: self.text_position("统一分流预检"))
         self.select_primary_tab(3, "诊断")
         wait_for("诊断保留 DNS 真包探针", lambda: self.text_position(None, content_description="dns_probe_title"))
         self.select_primary_tab(4, "安全设置")
@@ -281,25 +295,26 @@ class Emulator:
         wait_for("管理界面退到后台后 VPN 保持原会话", lambda: (top := self.top_activity()) and
                  NEXUS not in top and self.vpn_id() == vpn)
         def top_nexus():
-            top = self.top_activity()
-            if NEXUS in top and ("MainActivity" in top or "ManagementActivity" in top):
-                return top
-            return None
+            return nexus_activity_component(self.top_activity())
 
         self.shell("cmd statusbar expand-notifications")
         try:
             x, y = wait_for("通知栏显示 Nexus 常驻通知",
                             lambda: self.text_position("Nexus", "android:id/title"))
             self.shell(f"input tap {x} {y}")
-            top = wait_for("点击常驻通知后 Nexus 回到前台", top_nexus)
+            try:
+                component = wait_for("点击常驻通知后 Nexus 回到前台", top_nexus)
+            except RuntimeError:
+                print(f"Nexus notification return component: {top_nexus() or 'not Nexus'}", flush=True)
+                raise
             wait_for("通过通知回到前台后 VPN 保持原会话", lambda: self.vpn_id() == vpn)
         finally:
             self.shell("cmd statusbar collapse", check=False)
-        if "ManagementActivity" not in top:
+        if component != "ManagementActivity":
             self.open_management()
         self.shell("input keyevent KEYCODE_BACK")
         wait_for("管理界面退出后 VPN 保持原会话", lambda: self.vpn_id() == vpn and
-                 "MainActivity" in self.top_activity())
+                 nexus_activity_component(self.top_activity()) in MAIN_COMPONENTS)
 
     def check_flow_diagnostics(self, port, outcomes):
         def observed_outcomes():
