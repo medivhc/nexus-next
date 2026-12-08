@@ -1,11 +1,11 @@
 // 浏览器端到端测试（测试方案 L4）：真实的 Chromium + 虚拟认证器 + 两台设备的常驻程序。
 // laptop 同时是开发用的锚点（--anchor-dev）：在同一个端口上提供页面和中继，浏览器的一切流量都经它。
-// 只覆盖关键路径：登记、登录、进会话、输入输出、离开后会话还在、随需审批、浏览工作区和下载、打开网页服务、远程桌面、硬件能力、临时分享、浏览器里不留存储。
+// 只覆盖关键路径：登记、登录、进会话、输入输出、离开后会话还在、随需审批、浏览工作区和下载、打开网页服务、远程桌面、硬件能力、临时分享（含远程桌面分享）、浏览器里不留存储。
 //
 // 用法：node run.mjs --nexus <nexus 可执行文件> --dist <web/dist> [--chrome <路径>] [--page-port 8080] [--jupyter <jupyter 命令>]
 // 给了 --jupyter 时另外在 home 上发布一个 JupyterLab，在页面里打开它、经 WebSocket 让内核执行代码（FP-13.1-05，手动）。
 //
-// covers: R28, R29, R30, R32, R34, R35, R36, R70, R71, R72, R73, R78, R96, R114, R115, R121
+// covers: R28, R29, R30, R32, R34, R35, R36, R70, R71, R72, R73, R78, R96, R114, R115, R121, R160, R161
 import { chromium } from "playwright-core";
 import { spawn, execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
@@ -482,6 +482,41 @@ new EventSource("/events").onmessage = () => { n += 1; document.getElementById("
     await revokedPage.waitForSelector("#share-body .share-state[data-state='expired']", { timeout: 20000 });
     await revokedPage.close();
     log("临时分享（文件/目录、网页服务、只读终端、撤销失效）");
+
+    // 5. 远程桌面分享（R160、R161）：三档落地页；浏览器直连默认只读，访客按键不改变画面；撤销后断开并显示失效。
+    const deskShare = nexus("home", ["share", "create", "--service", "desktop", "--ttl", "1h", "--json"]);
+    if (deskShare.kind !== "tcp" || deskShare.proto !== "vnc" || deskShare.view_only !== true) {
+      throw new Error(`远程桌面分享应当默认只读：${JSON.stringify(deskShare)}`);
+    }
+    const deskPage = await guestCtx.newPage();
+    deskPage.on("pageerror", (e) => console.log("远程桌面分享页异常：", e.message));
+    await deskPage.goto(deskShare.url);
+    await deskPage.waitForSelector("#share-body .share-tier[data-tier='browser'][data-available='true']", { timeout: 20000 });
+    const tiers = await deskPage.$$eval("#share-body .share-tier", (els) => els.map((e) => e.dataset.tier));
+    if (tiers.join() !== "browser,desktop,mobile") throw new Error(`分享落地页的三档：${tiers}`);
+    const cmdText = await deskPage.textContent("#share-body .share-cmd");
+    if (!cmdText.startsWith("nexus connect --share '") || !cmdText.includes("#share=") || !cmdText.endsWith("--listen 127.0.0.1:5901")) {
+      throw new Error(`桌面命令行：${cmdText}`);
+    }
+    const deskMeta = await deskPage.textContent("#share-meta");
+    if (!deskMeta.includes("只读观看") || !deskMeta.includes("端到端加密")) throw new Error(`远程桌面分享元信息：${deskMeta}`);
+    await deskPage.click("#share-body .share-desk-open");
+    const sharePx = (x, y) => deskPage.$eval("#share-body .share-desk-canvas", (c, [x, y]) => {
+      if (c.width === 0) return null;
+      return [...c.getContext("2d").getImageData(x, y, 1, 1).data.slice(0, 3)];
+    }, [x, y]);
+    await waitFor("分享的远程桌面画面", async () => JSON.stringify(await sharePx(0, 0)) === "[0,0,255]", 20000);
+    await deskPage.waitForSelector("#share-body .share-desk-state:has-text('已连接（只读）')");
+    await deskPage.focus("#share-body .share-desk-canvas");
+    await deskPage.keyboard.press("a");
+    const deskBox = await (await deskPage.$("#share-body .share-desk-canvas")).boundingBox();
+    await deskPage.mouse.click(deskBox.x + deskBox.width / 2, deskBox.y + deskBox.height / 2);
+    await new Promise((r) => setTimeout(r, 1500));
+    if (JSON.stringify(await sharePx(0, 0)) !== "[0,0,255]") throw new Error("只读分享的访客按键不应改变画面");
+    nexus("home", ["share", "revoke", deskShare.id, "--json"]);
+    await deskPage.waitForSelector("#share-body .share-desk-notice .share-state[data-state='expired']", { timeout: 30000 });
+    await deskPage.close();
+    log("远程桌面分享：三档落地页、只读观看、撤销后断开");
   } finally {
     await guestCtx.close();
   }
