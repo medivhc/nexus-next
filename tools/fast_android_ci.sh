@@ -24,8 +24,9 @@ if [[ "$reuse" = 1 ]]; then
   expected="$(git rev-parse HEAD) ${GITHUB_RUN_ID:?} ${GITHUB_RUN_ATTEMPT:?} ${ImageOS:?} ${ImageVersion:?} $(uname -m)"
   test "$(cat "$fixtures/source.txt")" = "$expected"
   (cd "$fixtures"; sha256sum --check --strict SHA256SUMS)
-  mkdir -p target/android target/release/examples
+  mkdir -p target/android/x86_64 target/release/examples
   install -m 644 "$fixtures/nexus.apk" target/android/nexus.apk
+  install -m 755 "$fixtures/nexus-android-x86_64" target/android/x86_64/nexus
   install -m 755 "$fixtures/nexus" target/release/nexus
   install -m 755 "$fixtures/local_relay" target/release/examples/local_relay
 fi

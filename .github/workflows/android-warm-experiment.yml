@@ -33,9 +33,10 @@ jobs:
           dest="$RUNNER_TEMP/nexus-fast-android-fixtures"
           mkdir -p "$dest"
           cp target/android/nexus.apk target/release/nexus target/release/examples/local_relay "$dest/"
+          install -m 755 target/android/x86_64/nexus "$dest/nexus-android-x86_64"
           cd "$dest"
           printf '%s %s %s %s %s %s\n' "$GITHUB_SHA_FOR_BUILD" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$ImageOS" "$ImageVersion" "$(uname -m)" > source.txt
-          sha256sum nexus.apk nexus local_relay > SHA256SUMS
+          sha256sum nexus.apk nexus-android-x86_64 nexus local_relay > SHA256SUMS
         env:
           GITHUB_SHA_FOR_BUILD: ${{ github.event.pull_request.head.sha }}
       - uses: actions/upload-artifact@v4
