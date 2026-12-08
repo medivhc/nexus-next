@@ -200,6 +200,9 @@ fn request_samples() -> Vec<(&'static str, Request)> {
         })),
         Request::RecoveryShareDrop { set_id: [6; 16] },
         Request::RecoveryShareRequest { request_id: [7; 16] },
+
+        Request::SessionAttachVerified { name: "main".into(), create: false, size: size(),
+            expected: Some(SessionIncarnation { boot: [7; 16], generation: 9 }) },
     ];
     all.into_iter()
         .map(|r| {
@@ -254,6 +257,7 @@ fn request_samples() -> Vec<(&'static str, Request)> {
                 Request::RecoveryShareStore(_) => "request.recovery_share_store",
                 Request::RecoveryShareDrop { .. } => "request.recovery_share_drop",
                 Request::RecoveryShareRequest { .. } => "request.recovery_share_request",
+                Request::SessionAttachVerified { .. } => "request.session_attach_verified",
             };
             (name, r)
         })
@@ -382,6 +386,8 @@ fn response_samples() -> Vec<(&'static str, Response)> {
             index: 2,
             share: nexus_core_proto::recovery_share::SealedShare { ephemeral: key(5).public(), sealed: vec![4, 5] },
         }),
+
+        Response::SessionAttachedVerified(SessionIncarnation { boot: [7; 16], generation: 9 }),
     ];
     all.into_iter()
         .map(|r| {
@@ -417,6 +423,7 @@ fn response_samples() -> Vec<(&'static str, Response)> {
                 Response::EnrollmentApproverDecided { .. } => "response.enrollment_approver_decided",
                 Response::SvcGroups(_) => "response.svc_groups",
                 Response::RecoveryShare(_) => "response.recovery_share",
+                Response::SessionAttachedVerified(_) => "response.session_attached_verified",
             };
             (name, r)
         })

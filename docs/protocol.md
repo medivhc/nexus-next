@@ -50,7 +50,8 @@ M7.1 起，同一协议主版本内的任何两个版本互相连得上（R65）
   都 `#[cfg(not(target_arch = "wasm32"))]`，网页节点不参与。只接受名册里的设备身份（agent、网页登录主体拒绝并记审计）。
   清单签名用新的用途标签 `nexus/v1/recovery-share-manifest`。旧设备回应 `UnsupportedVersion`：分发时报告需要升级，收集时当作没有分片。
   本机控制通道追加 `RecoverySharesCreate`/`Status`/`Requests`/`Decide`、`RecoverFromShares`，全部列入 agent 禁用清单。
-  （编号由主线合并时统一调整；19.16 已被 #141 占用。）
+  19.20（终端实例附着，#141）：`Request` 末尾追加 `SessionAttachVerified { name, create, size, expected }`，`Response` 末尾追加
+  `SessionAttachedVerified(SessionIncarnation)`；仅原生端。原定 19.16，合并时顺延到 19.20，19.16 号空着不用。
 - 软件版本（`Cargo.toml` 的 `version`，`nexus --version`）和协议版本是两回事：
   不改协议的发布不动 `WIRE_MINOR`。
 
@@ -116,5 +117,5 @@ M7.1 起，同一协议主版本内的任何两个版本互相连得上（R65）
 之后的流分别与 `SvcConnect`、`SvcDatagram` 相同）。三者与回应都 `#[cfg(not(target_arch = "wasm32"))]`。
 旧设备回应 `UnsupportedVersion`：使用方说明“对方版本较旧，不支持多端口服务组，请升级对方”，不退回任何放行方式。
 本机控制通道追加 `CtlRequest::PublishGroup`、`ServiceGroups`、`ConnectGroup`，`CtlResponse::ServiceGroups`，`RouteExplanation::Device`。
-（编号 19.17 由第三批分配；合并时由主线统一调整，19.16 留给 #141。）
+（19.16 未使用：原留给 #141，合并时改为 19.20。）
 

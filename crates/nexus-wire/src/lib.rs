@@ -21,7 +21,7 @@ pub use service_health::{ServiceHealth, ServiceHealthCheck, ServiceHealthError, 
 /// 规则见 docs/protocol.md。
 pub const WIRE_VERSION: u16 = 19;
 /// 次版本：同一主版本内只增加请求、回应和错误码，已有的编码不变（M7.1）。
-pub const WIRE_MINOR: u16 = 19;
+pub const WIRE_MINOR: u16 = 20;
 /// 单帧上限。超过即视为协议错误。
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -216,6 +216,16 @@ pub enum Request {
     /// 请求设备向持片设备要片（等持片设备主人确认）。只接受名册里的设备身份。回应 `RecoveryShare`。
     #[cfg(not(target_arch = "wasm32"))]
     RecoveryShareRequest { request_id: [u8; 16] },
+    /// 附着确切终端实例（19.20）。Explicit native peer attach; `expected` binds retries, not authorization.
+    #[cfg(not(target_arch = "wasm32"))]
+    SessionAttachVerified { name: String, create: bool, size: Size, expected: Option<SessionIncarnation> },
+}
+
+/// Server-selected terminal registration identity. Stable only in the same daemon lifetime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionIncarnation {
+    pub boot: [u8; 16],
+    pub generation: u64,
 }
 
 /// 一个端口组，给使用方看的部分（R159）：不含发布方的本机地址。
@@ -590,7 +600,8 @@ impl Request {
             #[cfg(not(target_arch = "wasm32"))]
             Request::Connectivity(_) | Request::NodeProfile | Request::EnrollmentApproverInbox
             | Request::EnrollmentApproverDecide(_) | Request::SvcGroups
-            | Request::SvcGroupConnect { .. } | Request::SvcGroupDatagram { .. } => TrafficClass::Interactive,
+            | Request::SvcGroupConnect { .. } | Request::SvcGroupDatagram { .. }
+            | Request::SessionAttachVerified { .. } => TrafficClass::Interactive,
             #[cfg(not(target_arch = "wasm32"))]
             Request::RecoveryShareStore(_) | Request::RecoveryShareDrop { .. } | Request::RecoveryShareRequest { .. } => {
                 TrafficClass::Interactive
@@ -941,6 +952,9 @@ pub enum Response {
     /// 见 [`Request::RecoveryShareRequest`]（19.19，R162）。
     #[cfg(not(target_arch = "wasm32"))]
     RecoveryShare(recovery_shares::RecoveryShareReply),
+    /// 见 [`Request::SessionAttachVerified`]（19.20）。Precedes the usual session output; sent only for the explicit verified attach request.
+    #[cfg(not(target_arch = "wasm32"))]
+    SessionAttachedVerified(SessionIncarnation),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
