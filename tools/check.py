@@ -27,8 +27,9 @@ PURE = {
     "nexus-core-proto": {"serde", "postcard", "ed25519-dalek", "p256", "sha2", "serde_json", "argon2", "blake3"},
     "nexus-wire": {"nexus-core-proto", "nexus-term-proto", "nexus-net-core", "serde", "postcard"},
     "nexus-term-proto": {"serde", "vt100"},
-    # des：VNC 密码认证（R78），纯计算；sha1：WebSocket 握手的 Accept（R114），纯计算。
-    "nexus-net-core": {"serde", "des", "sha1"},
+    # des：VNC 密码认证（R78），纯计算；sha1：WebSocket 握手的 Accept（R114），纯计算；
+    # sha2：SSH 主机密钥指纹（R164），纯计算。
+    "nexus-net-core": {"serde", "des", "sha1", "sha2"},
     # 哈希和分块是纯计算：不读系统时间、不做 I/O。
     "nexus-drive-core": {"serde", "postcard", "blake3", "fastcdc"},
 }
@@ -61,6 +62,11 @@ FORBIDDEN_DEPS = {
     "nexus-web": {
         "turmoil", "portable-pty", "russh", "nexus-runtime",
         "nexus-sys-real", "nexus-sys-sim", "nexus-fabric-sim",
+    },
+    # 网页 SSH 终端（R164）：单独的浏览器模块，只做 SSH 客户端，不碰传输、系统和运行时。
+    "nexus-web-ssh": {
+        "iroh", "turmoil", "portable-pty", "nexus-runtime", "nexus-fabric", "nexus-fabric-iroh",
+        "nexus-sys-real", "nexus-sys-sim", "nexus-fabric-sim", "nexus-wire",
     },
     "nexus-web-core": {
         "iroh", "turmoil", "portable-pty", "russh", "nexus-runtime",

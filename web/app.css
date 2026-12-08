@@ -106,6 +106,20 @@ button:disabled { opacity: 0.5; cursor: default; }
 .share-download { display: inline-block; margin-top: 6px; color: var(--accent); font-size: 14px; }
 .share-desktop { grid-column: 1 / -1; }
 .share-desk-canvas { display: block; max-width: 100%; margin-top: 8px; border-radius: 6px; background: #000; image-rendering: pixelated; }
+/* 网页 SSH 终端（R164）：主机密钥核对、登录、终端。 */
+.share-ssh-panel { margin-top: 8px; }
+.share-ssh-hostkey { padding: 12px 14px; border-radius: 10px; border: 1px solid var(--border); background: var(--surface); }
+.share-ssh-hostkey h3 { margin: 0 0 6px; font-size: 15px; }
+.share-ssh-hostkey[data-verdict="mismatch"] { border-color: var(--danger); }
+.share-ssh-hostkey[data-verdict="unknown"] { border-color: var(--warn); }
+.share-ssh-fingerprint { margin: 6px 0; padding: 8px 10px; white-space: pre-wrap; word-break: break-all; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; font-size: 13px; }
+.share-ssh-verdict-match { color: var(--accent); }
+.share-ssh-verdict-unknown { color: var(--warn); }
+.share-ssh-verdict-mismatch { color: var(--danger); font-weight: 600; }
+.share-ssh-login { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.share-ssh-login .share-ssh-note { flex-basis: 100%; margin: 0; font-size: 13px; }
+.share-ssh-error { flex-basis: 100%; margin: 0; color: var(--danger); }
+.share-ssh-xterm { margin-top: 8px; }
 @media (max-width: 640px) {
   main { padding: 12px; }
   header { padding: 8px 12px; }

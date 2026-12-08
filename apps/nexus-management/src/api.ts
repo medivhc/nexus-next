@@ -478,6 +478,8 @@ export interface LocalShare {
 export interface CreatedShare {
   id: string; url: string; kind: "service" | "tcp"; target: string; proto: string; view_only: boolean;
   expires_at: number; max_uses: number | null;
+  /** SSH 服务分享（R164）：创建时读到的主机密钥指纹；读不到时为 null。 */
+  host_key_fingerprint?: string | null;
 }
 
 export interface LocalDnsAnswer {

@@ -449,7 +449,7 @@ impl PublishedService {
 }
 
 /// 服务的协议：只用来告诉使用方怎么用。
-const SERVICE_PROTOS: [&str; 5] = ["tcp", "http", "udp", "vnc", "rdp"];
+const SERVICE_PROTOS: [&str; 6] = ["tcp", "http", "udp", "vnc", "rdp", "ssh"];
 /// UDP 转发（M11.5）：这么久两个方向都没有数据报就结束。
 const DATAGRAM_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
 const LOG_AUDIT: &str = "audit";
@@ -1775,7 +1775,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 })
             }
             CtlRequest::ShareCreate { target, ttl_ms, max_uses, page } => {
-                self.share_create(target, ttl_ms, max_uses, page).map(CtlResponse::ShareCreated)
+                self.share_create_checked(target, ttl_ms, max_uses, page).await.map(CtlResponse::ShareCreated)
             }
             CtlRequest::ShareList => self.share_list().map(CtlResponse::Shares),
             CtlRequest::ShareRevoke { id } => self.share_revoke(&id).map(CtlResponse::ShareRevoked),

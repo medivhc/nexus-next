@@ -335,13 +335,17 @@ test("desktopCommand quotes the link and suggests a local port per protocol", ()
   assert.equal(suggestedPort("rdp"), 13389);
 });
 
-test("browserTier offers the browser only for VNC and explains SSH honestly", () => {
+test("browserTier offers the browser for VNC and SSH services and explains tcp honestly", () => {
   assert.equal(browserTier({ proto: "vnc", viewOnly: true }).available, true);
   assert.match(browserTier({ proto: "vnc", viewOnly: true }).detail, /只读观看/);
   assert.match(browserTier({ proto: "vnc", viewOnly: true }).detail, /不经锚点明文转发/);
-  const ssh = browserTier({ proto: "tcp", client: "ssh" });
-  assert.equal(ssh.available, false);
-  assert.match(ssh.detail, /网页 SSH 终端尚未提供/);
+  const ssh = browserTier({ proto: "ssh", client: "ssh" });
+  assert.equal(ssh.available, true);
+  assert.match(ssh.detail, /不上传、不保存/);
+  assert.match(ssh.detail, /主机密钥指纹/);
+  const tcpSsh = browserTier({ proto: "tcp", client: "ssh" });
+  assert.equal(tcpSsh.available, false);
+  assert.match(tcpSsh.detail, /--proto ssh/);
   assert.equal(browserTier({ proto: "rdp" }).available, false);
 });
 
@@ -387,7 +391,32 @@ test("mountShareView renders three tiers for a VNC share and opens the desktop w
   assert.deepEqual(downloads, [RELEASES_URL, RELEASES_URL]);
 });
 
-test("SSH share disables the browser tier and keeps the desktop command", async () => {
+test("SSH share (R164) offers the browser terminal and keeps the desktop command", async () => {
+  const doc = createFakeDoc();
+  const titleEl = doc.createElement("h1");
+  const metaEl = doc.createElement("div");
+  const bodyEl = doc.createElement("div");
+  const opened = [];
+  const helpers = baseHelpers({ openSsh: (guest, target, host, onEnd) => { opened.push({ guest, target, host }); onEnd("lost"); return () => {}; } });
+  const guest = { tag: "g" };
+  await mountShareView({ guest, info: { id: "03", device: "home", target: { Tcp: { name: "ssh", proto: "ssh", view_only: false } }, expires_at: Date.now() + 3600000, remaining_uses: 2 },
+    titleEl, metaEl, bodyEl, helpers, doc, link: "https://a/#share=1" });
+  assert.equal(titleEl.textContent, "SSH 服务分享：ssh");
+  const tiers = bodyEl.findAll((n) => n.dataset && n.dataset.tier).map((n) => [n.dataset.tier, n.dataset.available]);
+  assert.deepEqual(tiers, [["browser", "true"], ["desktop", undefined], ["mobile", "false"]]);
+  const metaText = metaEl.findAll((n) => n.className === "share-pill-value").map((n) => n.textContent).join("|");
+  assert.match(metaText, /交互终端/);
+  const open = bodyEl.find((n) => n.className === "share-ssh-open");
+  assert.equal(open.textContent, "在浏览器里打开 SSH 终端");
+  open.onclick();
+  assert.equal(opened.length, 1);
+  assert.equal(opened[0].guest, guest);
+  assert.equal(opened[0].target.device, "home");
+  assert.equal(open.textContent, "重新连接");
+  assert.match(bodyEl.find((n) => n.className === "share-cmd").textContent, /--listen 127\.0\.0\.1:2222/);
+});
+
+test("SSH published as plain tcp keeps the browser tier off and the desktop command", async () => {
   const doc = createFakeDoc();
   const bodyEl = doc.createElement("div");
   await mountShareView({ guest: {}, info: { id: "02", device: "home", target: { Tcp: { name: "ssh", proto: "tcp", view_only: false } }, expires_at: Date.now() + 3600000, remaining_uses: 1 },

@@ -21,7 +21,7 @@
 | B5 | 动态中继池与内网网关模式 | [design-relay-mesh.md](design-relay-mesh.md)、[PR #72](https://github.com/medivhc/nexus-next/pull/72) | **设计评审中** | 以 PR #72 规范为准（独立 Signed Connectivity Config + Relay 准入认证 + mDNS 新 crate） |
 | B6 | Peer Transit（同伴转接） | [design-relay-mesh.md](design-relay-mesh.md)、[PR #72](https://github.com/medivhc/nexus-next/pull/72) | **设计评审中** | 以 PR #72 规范为准（显式启用 + 授权、≤2 跳、端到端加密、审计与资源限额） |
 | B4 | 连通性与中继健康诊断 | R94、R124 / [PR #72](https://github.com/medivhc/nexus-next/pull/72) | **基础已实现**（R94），增强项评审中 | 在 `nexus doctor`（R94）基础上增量扩展中继/rendezvous 探测、远端诊断与归因 |
-| C5 | 分享链接支持 TCP/UDP 服务 | R73、R78、R160、R161 | **TCP 已实现**（R160 浏览器 VNC 只读/可操作、R161 `nexus connect --share` 与三档落地页，协议 19.18） | 网页 SSH 终端（WASM SSH 客户端）、UDP 服务分享、Android App 承接分享链接为后续需求 |
+| C5 | 分享链接支持 TCP/UDP 服务 | R73、R78、R160、R161、R164 | **TCP 已实现**（R160 浏览器 VNC 只读/可操作、R161 `nexus connect --share` 与三档落地页，协议 19.18；R164 浏览器内端到端 SSH 终端，未改协议） | UDP 服务分享、Android App 承接分享链接为后续需求 |
 | C6 | Android DNS 诊断与设备级解析 | R43、R46、R105、R155 / [#43](https://github.com/medivhc/nexus-next/issues/43) | C6a **已实现**（R155）；C6b **已实现**（R159，多端口服务组；真机待验） | C6b：`<设备>.internal` 稳定地址与多端口服务；C6a 真机验收 |
 | C7 | Android App 终端会话 UI | R04–R08、R30、R66、R156 | **已实现**（R156，管理界面终端标签） | Android 外壳 redroid 回归与真机验收 |
 | C8 | Android 设备能力发布（插件化 + MCP） | R72、R76 | 待立项（大需求） | 分阶段立项，内置四层授权与 Android 14+ 前台服务类型声明 |
@@ -145,7 +145,7 @@
 ## C. 服务与访问类
 
 ### C5. 分享链接支持 TCP/UDP 服务（SSH、VNC、串流、数据库）
-> **进展**：TCP 部分由 R160、R161 实现（见 [需求与验收](feature-points/share-tcp-services.md)）：VNC 浏览器直连（默认只读，分享设备拦下输入）、桌面 `nexus connect --share` 以分享链接为唯一凭据、三档落地页、管理界面新建服务分享。选择复制 CLI 命令而不注册 `nexus://`。网页 SSH 终端、UDP 分享、Android App 承接分享仍待做。
+> **进展**：TCP 部分由 R160、R161 实现（见 [需求与验收](feature-points/share-tcp-services.md)）：VNC 浏览器直连（默认只读，分享设备拦下输入）、桌面 `nexus connect --share` 以分享链接为唯一凭据、三档落地页、管理界面新建服务分享。选择复制 CLI 命令而不注册 `nexus://`。网页 SSH 终端由 R164 实现（见 [需求与验收](feature-points/share-ssh-terminal.md)）：SSH 客户端（russh 编到 WebAssembly，按需加载）在访客浏览器里运行，经端到端加密连接直达分享设备的 SSH 服务，显示主机密钥指纹供核对，凭据只在浏览器内存。UDP 分享、Android App 承接分享仍待做。
 
 **背景**：`nexus share create`（R73）目前仅支持 Drive 文件/目录、`--proto http` 服务与只读终端观看；而登录后的网页节点已实现 **R78 浏览器看 VNC**（`web/desktop.mjs`：由浏览器 WASM WebNode 直接走端到端加密 iroh QUIC 说 RFB，**不依赖 noVNC，也不经锚点做 WebSocket→TCP 桥接**）。
 

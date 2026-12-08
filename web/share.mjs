@@ -124,8 +124,12 @@ export function browserTier(target) {
       ? "零下载。画面经端到端加密的连接直接来自分享设备，不经锚点明文转发；这项分享只读观看，键盘鼠标由分享设备拦下。"
       : "零下载。画面经端到端加密的连接直接来自分享设备，不经锚点明文转发；分享者允许你操作键盘鼠标。" };
   }
+  if (target.proto === "ssh") {
+    return { available: true, detail: "零下载。SSH 在你的浏览器里运行，经端到端加密的连接直达分享设备，锚点和分享设备只转交密文；"
+      + "用户名、密码和私钥只在本页内存里使用，不上传、不保存。连接前会显示 SSH 主机密钥指纹供你核对。" };
+  }
   if (target.client === "ssh") {
-    return { available: false, detail: "网页 SSH 终端尚未提供（后续需求）。请用桌面命令行连接。" };
+    return { available: false, detail: "分享者把这个服务发布成了普通 TCP：请用桌面命令行连接，或请分享者用 --proto ssh 发布后，就能在浏览器里打开 SSH 终端。" };
   }
   return { available: false, detail: `浏览器不能直接连 ${target.proto} 服务，请用桌面命令行连接。` };
 }
@@ -202,7 +206,9 @@ export function renderShareMeta(metaEl, info, nowMs = Date.now(), doc = document
     ? [...meta.items, { label: "传输保护", value: "浏览器至分享设备端到端加密" }]
     : [...meta.items];
   if (meta.target.kind === "tcp") {
-    items.push({ label: "权限", value: meta.target.proto !== "vnc" ? "仅限这一个服务" : meta.target.viewOnly ? "只读观看（键盘鼠标由分享设备拦下）" : "允许操作" });
+    const scope = meta.target.proto === "ssh" ? "仅限这一个服务（交互终端，按 SSH 账户权限）"
+      : meta.target.proto !== "vnc" ? "仅限这一个服务" : meta.target.viewOnly ? "只读观看（键盘鼠标由分享设备拦下）" : "允许操作";
+    items.push({ label: "权限", value: scope });
   }
   for (const item of items) {
     const pill = doc.createElement("span");
@@ -233,7 +239,7 @@ export async function mountShareView({ guest, info, titleEl, metaEl, bodyEl, hel
     return mountTerminalShare({ guest, target: meta.target, bodyEl, helpers, doc });
   }
   if (meta.target.kind === "tcp") {
-    return mountTcpShare({ guest, target: meta.target, bodyEl, helpers, doc, link });
+    return mountTcpShare({ guest, target: { ...meta.target, device: info && info.device ? String(info.device) : "" }, bodyEl, helpers, doc, link });
   }
   renderStateBox(bodyEl, { kind: "error", title: "不支持的分享类型", detail: "当前页面无法识别这个分享目标。" }, doc);
   return () => {};
@@ -569,7 +575,8 @@ function el(doc, tag, className, text) {
   return e;
 }
 
-/** 原始 TCP 服务分享的落地页（R160、R161）。`helpers.openDesktop(guest, password, viewOnly, host, onEnd)` 挂远程桌面画布，返回离开函数。 */
+/** 原始 TCP 服务分享的落地页（R160、R161、R164）。`helpers.openDesktop(guest, password, viewOnly, host, onEnd)` 挂远程桌面画布，
+ * `helpers.openSsh(guest, target, host, onEnd)` 挂浏览器内 SSH 终端，都返回离开函数。 */
 export function mountTcpShare({ guest, target, bodyEl, helpers, doc = document, link = "" }) {
   bodyEl.innerHTML = "";
   const tiers = el(doc, "div", "share-tiers");
@@ -583,7 +590,21 @@ export function mountTcpShare({ guest, target, bodyEl, helpers, doc = document, 
   browserCard.append(el(doc, "h2", "", "浏览器直接打开"), el(doc, "p", "muted", bt.detail));
   const deskHost = el(doc, "div", "share-desktop");
   deskHost.hidden = true;
-  if (bt.available) {
+  if (bt.available && target.proto === "ssh") {
+    // R164：浏览器内 SSH 终端。`helpers.openSsh(guest, target, host, onEnd)` 挂终端，返回离开函数。
+    const go = el(doc, "button", "share-ssh-open", "在浏览器里打开 SSH 终端");
+    go.type = "button";
+    go.onclick = () => {
+      if (leaveDesktop) leaveDesktop();
+      deskHost.hidden = false;
+      go.disabled = true;
+      leaveDesktop = helpers.openSsh(guest, target, deskHost, () => {
+        go.disabled = false;
+        go.textContent = "重新连接";
+      });
+    };
+    browserCard.append(go);
+  } else if (bt.available) {
     const form = el(doc, "form", "share-desk-form");
     const pw = el(doc, "input");
     pw.type = "password";
@@ -646,7 +667,7 @@ export function mountTcpShare({ guest, target, bodyEl, helpers, doc = document, 
   mobileCard.append(
     el(doc, "h2", "", "手机 Nexus App"),
     el(doc, "p", "muted", "Android 上将由 Nexus App 承接分享链接，凭据只保存在 App 内。当前版本的 App 还不能直接打开分享（后续需求）："
-      + (target.proto === "vnc" ? "手机上请先用上面的浏览器方式。" : "请先在电脑上用桌面命令行。")),
+      + (target.proto === "vnc" || target.proto === "ssh" ? "手机上请先用上面的浏览器方式。" : "请先在电脑上用桌面命令行。")),
     apk,
   );
 

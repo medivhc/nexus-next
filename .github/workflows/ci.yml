@@ -257,16 +257,18 @@ jobs:
         run: bash tools/build-web.sh
 
       - name: Frontend unit tests
-        run: node --test web/share.test.mjs web/desktop.test.mjs
+        run: node --test web/share.test.mjs web/desktop.test.mjs web/ssh.test.mjs
 
       - name: Build nexus
-        run: cargo build --release -p nexus-cli
+        run: |
+          cargo build --release -p nexus-cli
+          cargo build --release -p nexus-web-ssh --features test-server --example test_sshd
 
       - name: Browser end-to-end test
         working-directory: tools/web-e2e
         run: |
           npm install --no-audit --no-fund
-          node run.mjs --nexus ../../target/release/nexus --dist ../../web/dist --chrome "$(command -v google-chrome)"
+          node run.mjs --nexus ../../target/release/nexus --dist ../../web/dist --sshd ../../target/release/examples/test_sshd --chrome "$(command -v google-chrome)"
 
   platforms:
     # M11.3 (R81–R84): there are no macOS or Windows devices to test on, so

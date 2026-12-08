@@ -98,6 +98,14 @@ impl<T: Transport> GuestShare<T> {
         }
     }
 
+    /// 服务连接断了以后问一次分享设备，这项分享是否仍然有效（R164 网页 SSH 终端显示结束原因）：
+    /// 仍然有效时 `Ok(())`（再连一次服务后立即关闭）；被撤销、过期、服务取消发布等返回设备给的错误。
+    pub async fn service_check(&self) -> Result<(), WireError> {
+        let (_conn, mut stream) = self.service_stream().await?;
+        let _ = stream.shutdown().await;
+        Ok(())
+    }
+
     /// 通过分享令牌向被分享的 HTTP 服务发送一条 HTTP/1.1 请求。
     pub async fn http_fetch(&self, req: &WebHttpRequest) -> Result<HttpResponse, WireError> {
         let (_conn, mut stream) = self.service_stream().await?;

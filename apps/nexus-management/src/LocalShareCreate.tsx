@@ -4,7 +4,7 @@ import { errorText, query } from "./api";
 import type { CreatedShare } from "./api";
 import { Response, useRequest } from "./shared/request";
 
-// R160、R161：为本机已发布的一个服务创建临时分享。链接只在创建后显示这一次。
+// R160、R161、R164：为本机已发布的一个服务创建临时分享。链接（SSH 还有主机密钥指纹）只在创建后显示这一次。
 const durations = [{ label: "30 分钟", minutes: 30 }, { label: "1 小时", minutes: 60 }, { label: "24 小时", minutes: 1440 }];
 const protoLabel: Record<string, string> = { vnc: "VNC", ssh: "SSH", http: "HTTP", rdp: "RDP", tcp: "TCP", udp: "UDP" };
 
@@ -20,6 +20,7 @@ export function LocalShareCreate({ onCreated }: { onCreated: () => void }) {
   const [copied, setCopied] = useState("");
   const selected = services.value?.services.find((row) => row.name === service);
   const isVnc = selected?.protocol === "vnc";
+  const isSsh = selected?.protocol === "ssh";
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -83,6 +84,10 @@ export function LocalShareCreate({ onCreated }: { onCreated: () => void }) {
             <input type="checkbox" checked={allowInput} disabled={busy} onChange={(e) => setAllowInput(e.target.checked)} />
             允许访客操作键盘鼠标（默认只读观看）
           </label>}
+          {isSsh && <p className="muted share-ssh-hint">
+            SSH 是交互式终端，没有只读模式：访客登录后能做这个 SSH 账户能做的任何事，请只把账户告诉信任的人。
+            访客可在浏览器里直接打开 SSH 终端（SSH 在访客浏览器里运行，凭据不经 Nexus）；用户名和密码/私钥由你另外告诉对方。
+          </p>}
           <button type="submit" disabled={busy || !selected}>创建分享</button>
         </form>
       )}
@@ -93,7 +98,10 @@ export function LocalShareCreate({ onCreated }: { onCreated: () => void }) {
       <label className="field">分享链接<input readOnly value={created.url} aria-label="分享链接" /></label>
       <button type="button" onClick={() => void copy()}>复制链接</button>
       {copied && <span className="muted">{copied}</span>}
-      <p className="muted">{created.proto === "vnc" ? "访客可在浏览器里直接看远程桌面，" : ""}
+      {created.proto === "ssh" && (created.host_key_fingerprint
+        ? <p className="share-fingerprint">SSH 主机密钥指纹：<code>{created.host_key_fingerprint}</code>（访客页面会显示同一个指纹，对方问起时可核对）</p>
+        : <p className="share-fingerprint-missing" role="alert">没能读取本机 SSH 服务的主机密钥（服务没在运行？）：访客页面会提示对方先向你核对指纹。</p>)}
+      <p className="muted">{created.proto === "vnc" ? "访客可在浏览器里直接看远程桌面，" : created.proto === "ssh" ? "访客可在浏览器里直接打开 SSH 终端，" : ""}
         也可在装了 Nexus 的电脑上运行 nexus connect --share '&lt;链接&gt;' --listen 127.0.0.1:&lt;端口&gt;。链接只显示这一次，列表里不再显示。</p>
     </div>}
   </div>;

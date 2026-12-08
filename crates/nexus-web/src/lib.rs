@@ -878,6 +878,50 @@ impl GuestSession {
         Desktop { tx }
     }
 
+    /// 经分享令牌打开到被分享 TCP 服务的字节流（R164 网页 SSH 终端）：字节经端到端加密的连接直达分享设备，
+    /// 页面里的 SSH 客户端（单独的 `nexus_web_ssh` 模块）在这条流上握手和加密。读到的字节交给 `on_data(Uint8Array)`，
+    /// 流结束时调用一次 `on_end()`。返回 [`TcpStream`]，供页面写入和关闭。分享无效时 Promise 以设备给的原因失败。
+    pub fn tcp_stream(&self, on_data: Function, on_end: Function) -> js_sys::Promise {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let guest = self.guest.clone();
+        future_to_promise(async move {
+            let (conn, stream) = guest.service_stream().await.map_err(js_err)?;
+            let (mut rd, mut wr) = tokio::io::split(stream);
+            let (tx, mut rx) = mpsc::unbounded_channel::<Option<Vec<u8>>>();
+            wasm_bindgen_futures::spawn_local(async move {
+                while let Some(Some(bytes)) = rx.recv().await {
+                    if wr.write_all(&bytes).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = wr.shutdown().await;
+            });
+            wasm_bindgen_futures::spawn_local(async move {
+                let _conn = conn;
+                let mut buf = vec![0u8; 32 * 1024];
+                loop {
+                    match rd.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let _ = on_data.call1(&JsValue::NULL, &js_sys::Uint8Array::from(&buf[..n]));
+                        }
+                    }
+                }
+                let _ = on_end.call0(&JsValue::NULL);
+            });
+            Ok(JsValue::from(TcpStream { tx }))
+        })
+    }
+
+    /// 服务连接断了以后问分享设备这项分享是否仍然有效：有效时 Promise 成功，被撤销、过期等以原因失败（R164）。
+    pub fn check_service(&self) -> js_sys::Promise {
+        let guest = self.guest.clone();
+        future_to_promise(async move {
+            guest.service_check().await.map_err(js_err)?;
+            Ok(JsValue::UNDEFINED)
+        })
+    }
+
     /// 只读观看被分享的终端会话：输出喂给 `on_output(Uint8Array)`，状态变化通知 `on_notice(string)`，
     /// 结束或出错时调用 `on_end(code, message)`。返回 [`Terminal`] 句柄供页面在离开时调用 `leave()`。
     pub fn watch_terminal(
@@ -897,6 +941,24 @@ impl GuestSession {
             let _ = on_end.call2(&JsValue::NULL, &JsValue::from(code), &JsValue::from(message));
         });
         Terminal { tx }
+    }
+}
+
+/// 访客到被分享 TCP 服务的字节流（R164），见 [`GuestSession::tcp_stream`]。
+#[wasm_bindgen]
+pub struct TcpStream {
+    tx: mpsc::UnboundedSender<Option<Vec<u8>>>,
+}
+
+#[wasm_bindgen]
+impl TcpStream {
+    pub fn write(&self, bytes: Vec<u8>) {
+        let _ = self.tx.send(Some(bytes));
+    }
+
+    /// 结束发送；分享设备随后关闭到服务的连接。
+    pub fn close(&self) {
+        let _ = self.tx.send(None);
     }
 }
 

@@ -119,6 +119,11 @@ test("browses a device, reads only its observed flow, and probes on explicit req
             if (request.name !== "fixture-web" || request.revision !== "a".repeat(64) || !request.confirmed) throw new Error("unexpected removal");
             data.local_service_registrations.services = [];
             reply.data = { name: request.name, removed: true };
+          } else if (request.operation === "local_share_create" && request.service === "ssh") {
+            if (!request.confirmed || request.allow_input !== false) throw new Error("unexpected ssh share create");
+            reply.data = { id: "0789abcd", url: "https://anchor.example/#share=00&node=11&hint=22&hk=SHA256:EXAMPLEfakeFingerprint", kind: "tcp",
+              target: "ssh", proto: "ssh", view_only: false, expires_at: 1733086400000, max_uses: null,
+              host_key_fingerprint: "SHA256:EXAMPLEfakeFingerprint" };
           } else if (request.operation === "local_share_create") {
             if (!request.confirmed || request.service !== "desktop" || request.ttl_minutes !== 30 || request.max_uses !== 2 || request.allow_input !== false) {
               throw new Error("unexpected share create");
@@ -370,6 +375,13 @@ test("browses a device, reads only its observed flow, and probes on explicit req
     assert.equal(await creator.getByRole("textbox", { name: "分享链接" }).inputValue(), "https://anchor.example/#share=00&node=11&hint=22");
     await sharing.getByRole("listitem").filter({ hasText: "desktop" }).getByText(/远程桌面 VNC · 只读/).waitFor();
     assert.equal(await sharing.locator("ul.rule-list").getByText("#share=").count(), 0, "列表不显示访客链接");
+    // covers: D2, R164 — SSH 服务分享：说明没有只读模式，创建结果显示主机密钥指纹（与访客页面核对用）。
+    await picker.selectOption("ssh");
+    await creator.getByText(/SSH 是交互式终端，没有只读模式/).waitFor();
+    await creator.getByRole("button", { name: "创建分享", exact: true }).click();
+    await creator.getByText(/已创建分享 0789abcd（ssh · SSH）/).waitFor();
+    await creator.getByText("SHA256:EXAMPLEfakeFingerprint", { exact: true }).waitFor();
+    await creator.getByText(/访客可在浏览器里直接打开 SSH 终端，也可/).waitFor();
   } finally {
     if (browser) await browser.close();
     await new Promise((resolve) => server.close(resolve));

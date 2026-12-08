@@ -19,16 +19,19 @@ export CC_wasm32_unknown_unknown="${CC_wasm32_unknown_unknown:-clang}"
 export RUSTFLAGS="${RUSTFLAGS:-} --cfg getrandom_backend=\"wasm_js\""
 if "$check_only"; then
   # 只做跨目标类型/依赖检查；不写 web/dist，也不需要 npm、wasm-bindgen CLI 或 binaryen。
-  cargo check --locked --profile wasm --target wasm32-unknown-unknown -p nexus-web
+  cargo check --locked --profile wasm --target wasm32-unknown-unknown -p nexus-web -p nexus-web-ssh
   exit 0
 fi
-cargo build --locked --profile wasm --target wasm32-unknown-unknown -p nexus-web
+cargo build --locked --profile wasm --target wasm32-unknown-unknown -p nexus-web -p nexus-web-ssh
 out=web/dist
 mkdir -p "$out/vendor"
 wasm-bindgen --target web --no-typescript --out-dir "$out/pkg" target/wasm32-unknown-unknown/wasm/nexus_web.wasm
 "${WASM_OPT:-wasm-opt}" -Oz --enable-bulk-memory --enable-nontrapping-float-to-int -o "$out/pkg/nexus_web_bg.wasm" "$out/pkg/nexus_web_bg.wasm"
+# 网页 SSH 终端（R164）：单独的模块，访客点开 SSH 终端时才加载，不计入主模块的体积预算。
+wasm-bindgen --target web --no-typescript --out-dir "$out/ssh-pkg" target/wasm32-unknown-unknown/wasm/nexus_web_ssh.wasm
+"${WASM_OPT:-wasm-opt}" -Oz --enable-bulk-memory --enable-nontrapping-float-to-int -o "$out/ssh-pkg/nexus_web_ssh_bg.wasm" "$out/ssh-pkg/nexus_web_ssh_bg.wasm"
 
-cp web/index.html web/app.js web/share.mjs web/desktop.mjs web/app.css web/sw.js web/svc-ws.js "$out/"
+cp web/index.html web/app.js web/share.mjs web/desktop.mjs web/ssh.mjs web/app.css web/sw.js web/svc-ws.js "$out/"
 (cd web && npm ci --include=dev --no-audit --no-fund && npm run build:diagnostics)
 
 # xterm.js：版本固定，文件放进页面目录，不从第三方站点加载。
@@ -39,5 +42,6 @@ cp "$tmp"/xterm-xterm-5.5.0/lib/xterm.js "$out/vendor/"
 cp "$tmp"/xterm-addon-fit-0.10.0/lib/addon-fit.js "$out/vendor/"
 
 echo "页面已构建到 $out："
-ls -la "$out" "$out/pkg"
+ls -la "$out" "$out/pkg" "$out/ssh-pkg"
 gzip -9 -c "$out/pkg/nexus_web_bg.wasm" | wc -c | awk '{printf "wasm gzip 后 %d KB\n", $1/1024}'
+gzip -9 -c "$out/ssh-pkg/nexus_web_ssh_bg.wasm" | wc -c | awk '{printf "SSH 模块 wasm gzip 后 %d KB（按需加载）\n", $1/1024}'

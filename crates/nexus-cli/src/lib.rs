@@ -293,7 +293,7 @@ pub enum Cmd {
         /// 服务在本机监听的地址
         #[arg(long, default_value = "127.0.0.1")]
         host: std::net::IpAddr,
-        /// 协议，告诉使用方怎么用：tcp、http，udp（经完整节点按名字访问，M11.5），远程桌面是 vnc 或 rdp
+        /// 协议，告诉使用方怎么用：tcp、http，udp（经完整节点按名字访问，M11.5），远程桌面是 vnc 或 rdp，SSH 服务是 ssh（临时分享后访客可在浏览器里开 SSH 终端，R164）
         #[arg(long)]
         proto: Option<String>,
         /// 使用方需要的环境变量，值里的 {addr} 换成使用方访问服务的地址；可以写多次
@@ -797,7 +797,8 @@ pub enum ShareCmd {
         #[arg(long, value_name = "工作区:/路径")]
         drive: Option<String>,
         /// 分享本机已发布的服务：网页服务（--proto http）在访客页面里打开；其他 TCP 服务（vnc、ssh、rdp、tcp 等，R160、R161）
-        /// 访客在浏览器里看 VNC（默认只读观看），或用 nexus connect --share 在桌面上连接；UDP 服务暂不能分享
+        /// 访客在浏览器里看 VNC（默认只读观看）、开 SSH 终端（--proto ssh 的服务，R164，输出主机密钥指纹供核对），
+        /// 或用 nexus connect --share 在桌面上连接；UDP 服务暂不能分享
         #[arg(long, value_name = "服务名")]
         service: Option<String>,
         /// 允许访客操作被分享的 VNC 远程桌面（键盘、鼠标、剪贴板）；不加时分享设备拦下这些输入，只能观看
@@ -2576,6 +2577,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                         "kind": r.target.kind_str(),
                         "proto": share_proto(&r.target),
                         "view_only": share_view_only(&r.target),
+                        "host_key_fingerprint": share_host_key(&r.url),
                         "expires_at_ms": r.expires_at.0,
                         "max_uses": r.max_uses,
                     })
@@ -2586,6 +2588,13 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                     if proto == "vnc" {
                         let mode = if *view_only { "只读观看（键盘、鼠标、剪贴板由本机拦下）" } else { "允许操作" };
                         text.push_str(&format!("访客可以在浏览器里直接看远程桌面：{mode}。\n"));
+                    }
+                    if proto == "ssh" {
+                        text.push_str("访客可以在浏览器里打开 SSH 终端（交互式，SSH 在访客浏览器里运行，用户名和密码/私钥由你另外告诉对方）。\n");
+                        match share_host_key(&r.url) {
+                            Some(fp) => text.push_str(&format!("SSH 主机密钥指纹：{fp}\n访客页面会显示同一个指纹，对方问起时可以核对。\n")),
+                            None => text.push_str("没能读取本机 SSH 服务的主机密钥（服务没在运行？）：访客页面会提示对方先向你核对指纹。\n"),
+                        }
                     }
                     text.push_str(&format!(
                         "访客也可以在装了 Nexus 的电脑上运行：nexus connect --share '<上面的链接>' --listen 127.0.0.1:<端口>\n\
@@ -3732,6 +3741,12 @@ fn share_status_label(status: ShareStatus) -> &'static str {
         ShareStatus::Exhausted => "已用尽",
         ShareStatus::Revoked => "已撤销",
     }
+}
+
+/// SSH 分享链接里的主机密钥指纹（`&hk=SHA256:…`，R164）。
+pub fn share_host_key(url: &str) -> Option<String> {
+    let fragment = url.rsplit_once('#')?.1;
+    fragment.split('&').find_map(|kv| kv.strip_prefix("hk=")).filter(|v| v.starts_with("SHA256:")).map(str::to_string)
 }
 
 /// 分享的服务协议（R160、R161）：网页服务是 http，原始 TCP 服务是创建时的协议，其他分享没有。
