@@ -1,4 +1,4 @@
-# 协议 19.21 新增的消息的编码（tests/compat.rs 生成，不要手改）
+# 协议 19.20 新增的消息的编码（tests/compat.rs 生成，不要手改）
 request.question_answer 330830613062306330640002020002
 request.question_list 32
 response.question_answered 20083061306230633064000101
