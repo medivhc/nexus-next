@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { errorText, openService, query } from "./api";
 import type { Device, Flow, Path, Service, ServiceHealth } from "./api";
@@ -11,6 +11,7 @@ import { EnrollmentPanel } from "./EnrollmentPanel";
 import { LocalConfirmation, ManagedNode } from "./ManagedNode";
 import { ProxyEnginePanel } from "./ProxyEnginePanel";
 import { ConnectivityPanel } from "./ConnectivityPanel";
+import { FlowEvidence } from "./FlowEvidence";
 import { TerminalPanel } from "./TerminalPanel";
 import { Overview } from "./Overview";
 import { VaultPanel } from "./VaultPanel";
@@ -35,6 +36,7 @@ const sections: Section[] = [
 
 const mobileSections: Record<string, { pages: Tab[]; start: Tab }> = {
   "#mobile-devices": { pages: ["devices", "terminal", "overview"], start: "devices" },
+  "#mobile-topology": { pages: ["devices", "terminal", "overview"], start: "overview" },
   "#mobile-routes": { pages: ["proxy", "dns", "rules"], start: "proxy" },
   "#mobile-diagnostics": { pages: ["flows", "connectivity"], start: "flows" },
   "#mobile-security": { pages: ["enrollment", "managed", "connectivity"], start: "enrollment" },
@@ -125,11 +127,21 @@ export function App() {
       }
     };
     const onActivate = () => setRefresh((n) => n + 1);
+    const onShowEnrollment = () => {
+      if (mobile?.start === "enrollment") selectTab("enrollment");
+    };
+    const onShowTopology = () => {
+      if (mobile?.pages.includes("overview")) selectTab("overview");
+    };
+    window.addEventListener("nexus-show-topology", onShowTopology);
     window.addEventListener("hashchange", onHash);
     window.addEventListener("nexus-pane-activate", onActivate);
+    window.addEventListener("nexus-show-enrollment", onShowEnrollment);
     return () => {
+      window.removeEventListener("nexus-show-topology", onShowTopology);
       window.removeEventListener("hashchange", onHash);
       window.removeEventListener("nexus-pane-activate", onActivate);
+      window.removeEventListener("nexus-show-enrollment", onShowEnrollment);
     };
   }, []);
   const [refresh, setRefresh] = useState(0);
@@ -446,6 +458,7 @@ function Flows({ refresh, active, onDoctor }: { refresh: number; active: boolean
     return () => window.clearTimeout(timer);
   }, [active, visible, live, state]);
   const [selection, setSelection] = useState<string>();
+  const detail = useRef<HTMLDivElement>(null);
   const [filter, setFilter] = useState("");
   const [group, setGroup] = useState<"app" | "target">("app");
   return (
@@ -493,14 +506,19 @@ function Flows({ refresh, active, onDoctor }: { refresh: number; active: boolean
                   <ul className="choices" aria-label="连接列表">
                     {matches.map((flow) => (
                       <li key={String(flow.flow_id)}>
-                        <button type="button" className="choice" aria-pressed={flow.flow_id === selected?.flow_id} onClick={() => setSelection(String(flow.flow_id))}>
+                        <button type="button" className="choice" aria-pressed={flow.flow_id === selected?.flow_id} onClick={() => {
+                          setSelection(String(flow.flow_id));
+                          if (window.matchMedia("(max-width: 540px)").matches) {
+                            window.requestAnimationFrame(() => detail.current?.focus());
+                          }
+                        }}>
                           <strong className="mono">{flow.target || "目标未记录"}</strong><span>{flow.protocol} · {flow.outcome}</span>
                         </button>
                       </li>
                     ))}
                   </ul>
                 ) : <p className="muted">{flows.length ? "没有匹配的连接。" : "还没有可显示的连接记录。"}</p>}
-                {selected ? <FlowDetail flow={selected} /> : selection !== undefined && <p className="muted">所选连接不在当前列表；请选择另一条连接。</p>}
+                {selected ? <div ref={detail} tabIndex={-1} aria-label="所选连接归因"><FlowDetail flow={selected} /></div> : selection !== undefined && <p className="muted">所选连接不在当前列表；请选择另一条连接。</p>}
               </div>
             </>
           );
@@ -532,6 +550,7 @@ function FlowDetail({ flow }: { flow: Flow }) {
         {flow.decision_detail && <><dt>决策说明</dt><dd>{flow.decision_detail}</dd></>}
         {flow.fallback_reason && <><dt>回退原因</dt><dd>{flow.fallback_reason}</dd></>}
       </dl>
+      <FlowEvidence key={JSON.stringify([flow.flow_id, flow.observed_at, flow.path_observed_at, flow.exit_device])} flow={flow} />
     </div>
   );
 }

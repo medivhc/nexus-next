@@ -8,7 +8,9 @@ import android.content.Context;
 import android.content.Intent;
 import android.os.Handler;
 import android.os.HandlerThread;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Set;
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -35,6 +37,8 @@ final class EnrollmentNotice {
     private Handler handler;
     private int failures;
     private Set<String> previous = new HashSet<>();
+    private Map<String, Long> verified = new HashMap<>();
+    private long observedAt;
 
     private EnrollmentNotice(Context context, String directory, String signer, long session, long expiresAt) {
         this.context = context.getApplicationContext();
@@ -102,6 +106,19 @@ final class EnrollmentNotice {
         return new JSONObject().put("ok", true).put("data", new JSONObject().put("enabled", current != null));
     }
 
+    /** Reuse a successful, authenticated inbox read; never issue a second query from the home screen. */
+    static synchronized int pendingCount(String directory) {
+        EnrollmentNotice watch = current;
+        if (watch == null || !watch.directory.equals(directory) || !watch.usable()) return 0;
+        long now = System.currentTimeMillis();
+        if (watch.observedAt <= 0 || now < watch.observedAt || now - watch.observedAt > POLL_MS + 5_000L) return 0;
+        int count = 0;
+        for (Long deadline : watch.verified.values()) {
+            if (deadline > now) count++;
+        }
+        return count;
+    }
+
     static synchronized void stop() {
         EnrollmentNotice old = current;
         current = null;
@@ -137,6 +154,8 @@ final class EnrollmentNotice {
             if (!usable()) { stop(); return; }
             JSONObject data = reply == null ? null : reply.optJSONObject("data");
             if (reply == null || !reply.optBoolean("ok") || data == null) {
+                verified.clear();
+                observedAt = 0;
                 manager.cancel(TAG, ID);
                 JSONObject error = reply == null ? null : reply.optJSONObject("error");
                 String code = error == null ? "" : error.optString("code");
@@ -156,6 +175,7 @@ final class EnrollmentNotice {
     // Caller holds the same lock as stop(), so an old result cannot resurrect a notification.
     private void accept(JSONObject inbox) {
         Set<String> pending = new HashSet<>();
+        Map<String, Long> deadlines = new HashMap<>();
         JSONArray rows = inbox.optJSONArray("pending");
         final long now = System.currentTimeMillis();
         long latest = now;
@@ -168,11 +188,15 @@ final class EnrollmentNotice {
                 String id = row.optString("request_id", "");
                 if (deadline <= now || !id.matches("[a-f0-9]{32}")) continue;
                 pending.add(id);
+                Long existing = deadlines.get(id);
+                deadlines.put(id, existing == null ? deadline : Math.min(existing, deadline));
                 latest = Math.max(latest, deadline);
                 foundNew |= !previous.contains(id);
             }
         }
         previous = pending;
+        verified = deadlines;
+        observedAt = now;
         if (pending.isEmpty()) {
             manager.cancel(TAG, ID);
         } else if (foundNew) {

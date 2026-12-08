@@ -236,6 +236,7 @@ test("shows an observed local transit session in the narrow topology", async () 
 
 test("Android embedded sections show real child destinations without a second primary menu", async () => {
   const cases = [
+    ["#mobile-topology", "总览与拓扑", ["设备与服务", "终端", "总览与拓扑"], "终端", "终端"],
     ["#mobile-devices", "设备与服务", ["设备与服务", "终端", "总览与拓扑"], "终端", "终端"],
     ["#mobile-routes", "代理订阅", ["代理订阅", "DNS 规则", "规则诊断"], "DNS 规则", "DNS 规则"],
     ["#mobile-diagnostics", "实际连接", ["实际连接", "连通韧性"], "连通韧性", "连通韧性"],
@@ -255,6 +256,11 @@ test("Android embedded sections show real child destinations without a second pr
       await nav.getByRole("button", { name: click, exact: true }).click();
       await page.getByRole("heading", { name: next, exact: true, level: 1 }).waitFor();
       assert.equal(await nav.getByRole("button", { name: click, exact: true }).getAttribute("aria-current"), "page");
+      await page.evaluate(() => window.dispatchEvent(new Event("nexus-show-enrollment")));
+      await page.getByRole("heading", {
+        name: hash === "#mobile-security" ? "入网审批" : next, exact: true, level: 1,
+      }).waitFor();
+
     }
     assert.deepEqual(errors, []);
   });
