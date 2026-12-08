@@ -509,7 +509,11 @@ function Flows({ refresh, active, onDoctor }: { refresh: number; active: boolean
                         <button type="button" className="choice" aria-pressed={flow.flow_id === selected?.flow_id} onClick={() => {
                           setSelection(String(flow.flow_id));
                           if (window.matchMedia("(max-width: 540px)").matches) {
-                            window.requestAnimationFrame(() => detail.current?.focus());
+                            window.requestAnimationFrame(() => {
+                              // Show the heading of the chosen connection, not just any part of a tall detail panel.
+                              detail.current?.focus({ preventScroll: true });
+                              detail.current?.scrollIntoView({ block: "start" });
+                            });
                           }
                         }}>
                           <strong className="mono">{flow.target || "目标未记录"}</strong><span>{flow.protocol} · {flow.outcome}</span>

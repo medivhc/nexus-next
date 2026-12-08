@@ -395,8 +395,11 @@ class Emulator:
         try:
             found = wait_for("所选连接的归因已显示", opened, timeout=15)
         except RuntimeError:
-            for _ in range(10):
-                self.shell(f"input swipe {width // 2} {height * 2 // 3} {width // 2} {height // 3} 400")
+            # The heading is at the top of the detail panel: look above first, then below.
+            up = f"input swipe {width // 2} {height // 3} {width // 2} {height * 2 // 3} 400"
+            down = f"input swipe {width // 2} {height * 2 // 3} {width // 2} {height // 3} 400"
+            for gesture in [up] * 8 + [down] * 16:
+                self.shell(gesture)
                 time.sleep(1)
                 if opened():
                     found = True
