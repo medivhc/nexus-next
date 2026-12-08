@@ -183,6 +183,35 @@ public class NexusVpnService extends VpnService {
     private ParcelFileDescriptor tun;
     private volatile NetworkProfiles.Selection profile;
     private static volatile NetworkProfiles.Selection runningProfile;
+    private static volatile NexusVpnService runningCaptureService;
+
+    /** Local, read-only snapshot; the core rechecks Android protection before rebuilding. */
+    static JSONObject managedCaptureProtection(String directory) throws JSONException {
+        NexusVpnService service = runningCaptureService;
+        if (service == null) {
+            return captureProtectionResult(null, null);
+        }
+        return service.readCaptureProtection(directory);
+    }
+
+    private synchronized JSONObject readCaptureProtection(String directory) throws JSONException {
+        if (Build.VERSION.SDK_INT < 29 || !sRunning || runningCaptureService != this
+                || profile == null || !profile.dataDir.toString().equals(directory) || capture == null) {
+            return captureProtectionResult(null, null);
+        }
+        try {
+            return captureProtectionResult(isAlwaysOn(), isLockdownEnabled());
+        } catch (RuntimeException e) {
+            // Unavailable is different from a system setting known to be disabled.
+            return captureProtectionResult(null, null);
+        }
+    }
+
+    private static JSONObject captureProtectionResult(Boolean alwaysOn, Boolean lockdown) throws JSONException {
+        return new JSONObject().put("ok", true).put("data", new JSONObject()
+            .put("always_on", alwaysOn == null ? JSONObject.NULL : alwaysOn)
+            .put("lockdown", lockdown == null ? JSONObject.NULL : lockdown));
+    }
 
     static File runningProfileDirectory(String profileId) {
         NetworkProfiles.Selection current = runningProfile;
@@ -503,6 +532,7 @@ public class NexusVpnService extends VpnService {
             }
             watchNetworks(powerMode);
             runningProfile = profile;
+            runningCaptureService = this;
             if (approvals == null) {
                 approvals = new ApprovalNotifier(this, profile);
             }
@@ -1187,6 +1217,7 @@ public class NexusVpnService extends VpnService {
     private synchronized void shutdown() {
         cancelPendingStart();
         stopStatus();
+        runningCaptureService = null;
         runningProfile = null;
         sRunning = false;
         EnrollmentNotice.stop();

@@ -77,7 +77,7 @@ pub(crate) fn approval_detail(body: &Request, action: &Action) -> String {
     match body {
         Request::WithReason { body, .. } => approval_detail(body, action),
         Request::Exec(spec) | Request::ExecWithReason { spec, .. } => argv(spec),
-        Request::SessionAttach { name, .. } => format!("连上终端会话 {name}"),
+        Request::SessionAttach { name, .. } | Request::SessionAttachVerified { name, .. } => format!("连上终端会话 {name}"),
         Request::SessionKill { name } => format!("结束终端会话 {name}"),
         Request::SvcConnect { name } | Request::SvcDatagram { name } => format!("连接服务 {name}"),
         Request::SvcGroupConnect { name, port } => format!("连接端口组 {name} 的 {port}/tcp"),

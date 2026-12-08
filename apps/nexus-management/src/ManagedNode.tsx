@@ -537,10 +537,31 @@ function policySourceText(status: PolicyStatus) {
   return `由管理设备 ${source.name ?? source.publisher.slice(0, 8)} 下发`;
 }
 
+const androidLocal = location.origin === "https://appassets.androidplatform.net";
+const protectionLabel = (setting: boolean | null | undefined) =>
+  setting === true ? "已开启" : setting === false ? "未开启" : "未确认";
+
 export function LocalConfirmation() {
   const [reload, setReload] = useState(0);
   const pending = useRequest(() => query("managed_policy_pending", {}), [reload]);
   const status = useRequest(() => query("managed_policy_status", {}), [reload]);
+  const protection = useRequest(
+    () => androidLocal ? query("android_vpn_capture_protection", {}) : Promise.resolve(undefined),
+    [reload],
+  );
+  const currentProtection = !protection.error && !protection.refreshing ? protection.value : undefined;
+  const protectionReady = currentProtection?.always_on === true && currentProtection?.lockdown === true;
+  useEffect(() => {
+    const refresh = () => setReload((n) => n + 1);
+    const onVisibility = () => { if (document.visibilityState === "visible") refresh(); };
+    if (!androidLocal) return;
+    window.addEventListener("nexus-pane-activate", refresh);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("nexus-pane-activate", refresh);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, []);
   const publisherName = status.value?.policy_status.pending?.publisher_name;
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState("");
@@ -560,11 +581,22 @@ export function LocalConfirmation() {
         <dt>操作标识</dt><dd><code>{request.operation_id}</code></dd>
         <dt>基础版本</dt><dd>{request.preview.expected_revision}</dd>
         <dt>接管变更</dt><dd>{request.confirmed ? "本机已批准，等待 VPN 生效" : "重建 VPN，扩大应用接管范围"}</dd>
+        <dt>对现有连接的影响</dt><dd>{request.preview.closes_disallowed_flows
+          ? "不再符合新规则的连接将被关闭；重建期间其他活动连接也可能中断。"
+          : "重建期间活动连接可能中断。"}</dd>
+        {androidLocal && <>
+          <dt>系统始终开启 VPN</dt><dd>{protectionLabel(currentProtection?.always_on)}</dd>
+          <dt>阻止未使用 VPN 的连接</dt><dd>{protectionLabel(currentProtection?.lockdown)}</dd>
+        </>}
       </dl>
+      {androidLocal && !request.confirmed && !protectionReady &&
+        <p role="note">系统保护条件未确认，不能批准重建。可检查 Android VPN 设置后重新读取，或拒绝并保留当前策略。</p>}
       {request.preview.warnings.length > 0 && <ul>{request.preview.warnings.map((warning) => <li key={warning}>{warning}</li>)}</ul>}
       <details><summary>查看候选配置</summary><pre>{JSON.stringify(request.candidate, null, 2)}</pre></details>
       {!request.confirmed && <div className="actions">{[true, false].map((approve) =>
-        <button key={String(approve)} type="button" disabled={busy} onClick={async () => {
+        <button key={String(approve)} type="button"
+          disabled={busy || !!pending.refreshing || (approve && androidLocal && !protectionReady)}
+          onClick={async () => {
           setBusy(true);
           setFailure("");
           try {

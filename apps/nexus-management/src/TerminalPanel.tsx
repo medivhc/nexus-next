@@ -170,11 +170,36 @@ const extraKeys: { label: string; name: string; data: string }[] = [
   { label: "→", name: "右箭头", data: "\x1b[C" },
 ];
 
+type MobileModifier = "ctrl" | "alt";
+
+// The touch modifier is one-shot and only changes a supported ASCII character. Multi-character
+// IME input, pasted text and terminal escape sequences never get reinterpreted as shortcuts.
+function modifiedKey(modifier: MobileModifier, data: string): string | undefined {
+  if (data.length !== 1) return;
+  if (modifier === "alt" && /^[ -~]$/.test(data)) return "\x1b" + data;
+  if (/^[a-z@\[\\\]\^_]$/i.test(data) || data === " ") {
+    return String.fromCharCode(data === " " ? 0 : data.toUpperCase().charCodeAt(0) & 0x1f);
+  }
+}
+
+const maxPasteLength = 4096;
+function isSafePaste(value: string): boolean {
+  // No Enter, escape, control characters or Unicode line separators in explicit paste.
+  return value.length > 0 && value.length <= maxPasteLength && !/[\x00-\x1f\x7f-\x9f\u2028\u2029]/u.test(value);
+}
+
 function TerminalView({ device, session, create, onLeave }: { device: Device; session: string; create: boolean; onLeave: () => void }) {
   const host = useRef<HTMLDivElement>(null);
   const handleRef = useRef<string | undefined>(undefined);
   const sendRef = useRef<(data: string) => void>(() => {});
   const focusRef = useRef<() => void>(() => {});
+  const modifierRef = useRef<MobileModifier | undefined>(undefined);
+  const [modifier, setModifier] = useState<MobileModifier>();
+  const [paste, setPaste] = useState<string>();
+  function selectModifier(next?: MobileModifier) {
+    modifierRef.current = next;
+    setModifier(next);
+  }
   const [state, setState] = useState<"connecting" | "attached" | "ended">("connecting");
   const [notice, setNotice] = useState("");
   const [ending, setEnding] = useState<TerminalEnd | null>(null);
@@ -208,8 +233,25 @@ function TerminalView({ device, session, create, onLeave }: { device: Device; se
         if (queue) void flush();
       }
     };
-    sendRef.current = (data: string) => { queue += data; void flush(); };
-    const input = term.onData((data) => sendRef.current(data));
+    sendRef.current = (data: string) => {
+      if (!active || !handleRef.current) return;
+      queue += data;
+      void flush();
+    };
+    const input = term.onData((data) => {
+      const armed = modifierRef.current;
+      if (armed) {
+        selectModifier(undefined);
+        sendRef.current(modifiedKey(armed, data) ?? data);
+      } else {
+        sendRef.current(data);
+      }
+    });
+    const clearInput = () => {
+      queue = "";
+      selectModifier(undefined);
+      setPaste(undefined);
+    };
     const resized = term.onResize(({ cols, rows }) => {
       if (handleRef.current) void query("terminal_resize", { handle: handleRef.current, cols, rows }).catch(() => {});
     });
@@ -233,6 +275,7 @@ function TerminalView({ device, session, create, onLeave }: { device: Device; se
           if (read.data) term.write(decode(read.data));
           if (read.end) {
             handleRef.current = undefined;
+            clearInput();
             setEnding(read.end);
             setState("ended");
             break;
@@ -241,6 +284,7 @@ function TerminalView({ device, session, create, onLeave }: { device: Device; se
       } catch (error) {
         if (!active) return;
         handleRef.current = undefined;
+        clearInput();
         setNotice(terminalError(error, device.name, session));
         setState("ended");
       }
@@ -270,11 +314,37 @@ function TerminalView({ device, session, create, onLeave }: { device: Device; se
       <div className="terminal-host" ref={host} />
       <div className="terminal-keys" role="toolbar" aria-label="附加按键">
         <button type="button" aria-label="弹出键盘" disabled={state !== "attached"} onClick={() => focusRef.current()}>键盘</button>
+        <button type="button" aria-label="下一键 Ctrl" aria-pressed={modifier === "ctrl"} disabled={state !== "attached"}
+          onClick={() => { selectModifier(modifierRef.current === "ctrl" ? undefined : "ctrl"); focusRef.current(); }}>Ctrl</button>
+        <button type="button" aria-label="下一键 Alt" aria-pressed={modifier === "alt"} disabled={state !== "attached"}
+          onClick={() => { selectModifier(modifierRef.current === "alt" ? undefined : "alt"); focusRef.current(); }}>Alt</button>
+        <button type="button" aria-label="打开粘贴确认" aria-expanded={paste !== undefined} disabled={state !== "attached"}
+          onClick={() => { selectModifier(undefined); setPaste(paste === undefined ? "" : undefined); }}>粘贴</button>
         {extraKeys.map((key) => (
           <button key={key.label} type="button" aria-label={key.name} disabled={state !== "attached"}
-            onClick={() => sendRef.current(key.data)}>{key.label}</button>
+            onClick={() => { selectModifier(undefined); sendRef.current(key.data); }}>{key.label}</button>
         ))}
       </div>
+      {paste !== undefined && state === "attached" && (
+        <div role="group" aria-label="确认粘贴到远端">
+          <label className="field">待发送文本
+            <textarea autoFocus
+              value={paste} maxLength={maxPasteLength + 1}
+              onChange={(event) => setPaste(event.target.value)} />
+          </label>
+          <p className="muted">可长按粘贴。只发送单行文本，不发送回车。</p>
+          {paste !== "" && !isSafePaste(paste) && <p className="notice" role="alert">文本过长，或包含换行及控制字符。</p>}
+          <div className="actions">
+            <button type="button" disabled={!isSafePaste(paste)} onClick={() => {
+              if (!handleRef.current || !isSafePaste(paste)) return;
+              sendRef.current(paste);
+              setPaste(undefined);
+              focusRef.current();
+            }}>发送文本</button>
+            <button type="button" onClick={() => { setPaste(undefined); focusRef.current(); }}>取消粘贴</button>
+          </div>
+        </div>
+      )}
       {ending && <p className="notice" role="alert">{endingText(ending, session)}</p>}
       {notice && <p className="notice" role="alert">{notice}</p>}
       <div className="actions">

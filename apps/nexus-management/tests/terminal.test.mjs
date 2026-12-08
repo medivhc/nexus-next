@@ -167,6 +167,32 @@ test("terminal tab lists sessions, attaches, types, sends extra keys, detaches a
     await terminal.getByRole("button", { name: "上箭头" }).click();
     await page.waitForFunction(() => terminalInputs.join("").endsWith("\x03\x1b[A"));
 
+    const ctrl = terminal.getByRole("button", { name: "下一键 Ctrl" });
+    const alt = terminal.getByRole("button", { name: "下一键 Alt" });
+    await ctrl.tap();
+    assert.equal(await ctrl.getAttribute("aria-pressed"), "true");
+    await page.keyboard.press("l");
+    await page.keyboard.press("a");
+    await page.waitForFunction(() => terminalInputs.join("").endsWith("\x0ca"));
+    assert.equal(await ctrl.getAttribute("aria-pressed"), "false");
+    await alt.tap();
+    await page.keyboard.press("b");
+    await page.keyboard.press("a");
+    await page.waitForFunction(() => terminalInputs.join("").endsWith("\x1bba"));
+    assert.equal(await alt.getAttribute("aria-pressed"), "false");
+
+    // 只接受显式确认的单行文字，发送内容不附加回车。
+    await terminal.getByRole("button", { name: "打开粘贴确认" }).tap();
+    const paste = terminal.getByRole("textbox", { name: "待发送文本" });
+    const send = terminal.getByRole("button", { name: "发送文本" });
+    await paste.fill("line1\nline2");
+    assert.ok(await send.isDisabled());
+    assert.equal((await page.evaluate(() => terminalInputs.join(""))).includes("line1"), false);
+    await paste.fill("安全文本");
+    assert.equal((await page.evaluate(() => terminalInputs.join(""))).includes("安全文本"), false);
+    await send.tap();
+    await page.waitForFunction(() => terminalInputs.join("").endsWith("\x1bba安全文本"));
+
     // 画布渲染、没有 CSP 违规、手机宽度下不横向滚动、按键栏在视口内。
     assert.ok(await page.locator(".terminal-host canvas").count() > 0, "使用画布渲染器");
     assert.deepEqual(violations, []);
@@ -175,9 +201,14 @@ test("terminal tab lists sessions, attaches, types, sends extra keys, detaches a
     assert.ok(keys && keys.x >= 0 && keys.x + keys.width <= 385, JSON.stringify(keys));
 
     // 会话在远端退出：显示退出码，句柄不再使用。
+    await terminal.getByRole("button", { name: "打开粘贴确认" }).tap();
+    await terminal.getByRole("textbox", { name: "待发送文本" }).fill("不可发送");
     await page.evaluate(() => endSession({ reason: "exited", code: 0, message: "" }));
     await terminal.getByRole("alert").filter({ hasText: "会话 main 已结束（退出码 0）" }).waitFor();
     assert.equal(await terminal.getByRole("button", { name: "发送 Esc" }).isDisabled(), true);
+    assert.equal(await terminal.getByRole("button", { name: "打开粘贴确认" }).isDisabled(), true);
+    assert.equal(await terminal.getByRole("textbox", { name: "待发送文本" }).count(), 0);
+    assert.equal((await page.evaluate(() => terminalInputs.join(""))).includes("不可发送"), false);
     await page.getByRole("button", { name: "返回会话列表" }).click();
 
     // 再附着一次，然后断开：发 terminal_close，会话继续运行。

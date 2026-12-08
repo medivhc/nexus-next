@@ -10,6 +10,10 @@ const contentTypes = { ".html": "text/html", ".js": "text/javascript", ".css": "
 async function withPage(viewport, failDoctor, run, hash = "", hasForwarding = false) {
   const server = createServer(async (request, response) => {
     const path = new URL(request.url, "http://127.0.0.1").pathname;
+    if (path === "/favicon.ico") {
+      response.writeHead(204).end();
+      return;
+    }
     const file = path === "/" ? "index.html" : path.slice(1);
     if (!/^(index\.html|assets\/[0-9a-zA-Z_-]+\.(js|css))$/.test(file)) {
       response.writeHead(404).end();
@@ -228,4 +232,36 @@ test("shows an observed local transit session in the narrow topology", async () 
     await row.getByText("承载中", { exact: true }).waitFor();
     assert.equal(await topology.getByText("当前没有报告经过本机的转接会话。").count(), 0);
   }, "", true);
+});
+
+test("Android embedded sections show real child destinations without a second primary menu", async () => {
+  const cases = [
+    ["#mobile-topology", "总览与拓扑", ["设备与服务", "终端", "总览与拓扑"], "终端", "终端"],
+    ["#mobile-devices", "设备与服务", ["设备与服务", "终端", "总览与拓扑"], "终端", "终端"],
+    ["#mobile-routes", "代理订阅", ["代理订阅", "DNS 规则", "规则诊断"], "DNS 规则", "DNS 规则"],
+    ["#mobile-diagnostics", "实际连接", ["实际连接", "连通韧性"], "连通韧性", "连通韧性"],
+    ["#mobile-security", "入网审批", ["入网审批", "跨节点管理", "连通韧性", "本机确认"], "本机确认", "跨节点管理"],
+  ];
+  // Reuse one page and process; distinct navigations still remount the packaged app.
+  await withPage({ width: 320, height: 640 }, false, async (page, errors) => {
+    for (const [hash, initial, labels, click, next] of cases) {
+      const url = new URL(page.url());
+      url.searchParams.set("case", hash.slice(1));
+      url.hash = hash;
+      await page.goto(url.href);
+      const nav = page.getByRole("navigation", { name: "本栏功能" });
+      await page.getByRole("heading", { name: initial, exact: true, level: 1 }).waitFor();
+      assert.deepEqual(await nav.getByRole("button").allTextContents(), labels);
+      assert.equal(await page.getByRole("navigation", { name: "管理导航" }).count(), 0);
+      await nav.getByRole("button", { name: click, exact: true }).click();
+      await page.getByRole("heading", { name: next, exact: true, level: 1 }).waitFor();
+      assert.equal(await nav.getByRole("button", { name: click, exact: true }).getAttribute("aria-current"), "page");
+      await page.evaluate(() => window.dispatchEvent(new Event("nexus-show-enrollment")));
+      await page.getByRole("heading", {
+        name: hash === "#mobile-security" ? "入网审批" : next, exact: true, level: 1,
+      }).waitFor();
+
+    }
+    assert.deepEqual(errors, []);
+  });
 });

@@ -50,17 +50,19 @@ M7.1 起，同一协议主版本内的任何两个版本互相连得上（R65）
   都 `#[cfg(not(target_arch = "wasm32"))]`，网页节点不参与。只接受名册里的设备身份（agent、网页登录主体拒绝并记审计）。
   清单签名用新的用途标签 `nexus/v1/recovery-share-manifest`。旧设备回应 `UnsupportedVersion`：分发时报告需要升级，收集时当作没有分片。
   本机控制通道追加 `RecoverySharesCreate`/`Status`/`Requests`/`Decide`、`RecoverFromShares`，全部列入 agent 禁用清单。
+  19.20（终端实例附着，#141）：`Request` 末尾追加 `SessionAttachVerified { name, create, size, expected }`，`Response` 末尾追加
+  `SessionAttachedVerified(SessionIncarnation)`；仅原生端。原定 19.16，合并时顺延到 19.20，19.16 号空着不用。
   R164（临时分享 SSH 服务的浏览器内终端）**没有改线上格式**，不升版本：SSH 服务的分享仍是 19.18 的
   `ShareTarget::Tcp { proto: "ssh", view_only: false }`，访客经 `ShareServiceConnect { token }` 拿到的字节流里直接是 SSH 协议（SSH 客户端在浏览器里）。
   服务协议多了字符串值 `ssh`（`PublishedService.proto`，旧设备只当作不认识的协议名显示）。主机密钥指纹只在分享链接的片段里（`&hk=SHA256:…`），不上线。
-  19.20（R139）：agent 的结构化询问。`Request` 末尾追加 `QuestionList`、`QuestionAnswer { id, reply }`，`Response` 末尾追加
+  19.21（R139）：agent 的结构化询问。`Request` 末尾追加 `QuestionList`、`QuestionAnswer { id, reply }`，`Response` 末尾追加
   `Questions(Vec<QuestionInfo>)`、`QuestionAnswered { id, outcome }`（类型在 `nexus_core_proto::question`）。网页节点要用它们，
-  所以**不** cfg 掉；为了让网页节点上的序号与常驻设备一致，在它们前面给 wasm32 放了占位变体（`Request::WasmPad0..9` 对应前面
-  cfg 掉的 10 个变体，`Response::WasmPad0..5` 对应 6 个），占位变体从不发出。**之后再追加 cfg 掉的变体时，要在 wasm32 上补同样多的占位。**
+  所以**不** cfg 掉；为了让网页节点上的序号与常驻设备一致，在它们前面给 wasm32 放了占位变体（`Request::WasmPad0..10` 对应前面
+  cfg 掉的 11 个变体，`Response::WasmPad0..6` 对应 7 个），占位变体从不发出。**之后再追加 cfg 掉的变体时，要在 wasm32 上补同样多的占位。**
   调用者资格与 `ApprovalList`/`ApprovalDecide` 相同（`approval.list`、`approval.answer`），agent 一律拒绝。旧设备回应 `UnsupportedVersion`，
   问遍时略过。本机控制通道追加 `AskHuman { spec, timeout_ms, to }`（只接受 agent 凭据，判定 `human.ask@<本机>`）、`QuestionList`、`QuestionAnswer`
   （后两者列入 agent 禁用），回应 `HumanAnswer`、`Questions`、`QuestionAnswered`。审计 `Outcome` 末尾追加 `Answered`。
-  - 软件版本（`Cargo.toml` 的 `version`，`nexus --version`）和协议版本是两回事：
+- 软件版本（`Cargo.toml` 的 `version`，`nexus --version`）和协议版本是两回事：
   不改协议的发布不动 `WIRE_MINOR`。
 
 ## 消息的形状
@@ -125,5 +127,5 @@ M7.1 起，同一协议主版本内的任何两个版本互相连得上（R65）
 之后的流分别与 `SvcConnect`、`SvcDatagram` 相同）。三者与回应都 `#[cfg(not(target_arch = "wasm32"))]`。
 旧设备回应 `UnsupportedVersion`：使用方说明“对方版本较旧，不支持多端口服务组，请升级对方”，不退回任何放行方式。
 本机控制通道追加 `CtlRequest::PublishGroup`、`ServiceGroups`、`ConnectGroup`，`CtlResponse::ServiceGroups`，`RouteExplanation::Device`。
-（编号 19.17 由第三批分配；合并时由主线统一调整，19.16 留给 #141。）
+（19.16 未使用：原留给 #141，合并时改为 19.20。）
 

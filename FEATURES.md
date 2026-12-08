@@ -147,7 +147,7 @@
 - 拒绝、超时或验签失败时不输出任何秘密内容，`nexus run` 不启动程序，返回结构化错误。
 
 ### R139 `ask_human` 结构化询问
-- 状态：已实现（协议 19.20；`PASS(sim)`、`PASS(real)`（本机多进程：四种题型、超时、拒答、无授权 agent 被拒、撤销授权结束挂起问题、审计，`crates/nexus-cli/tests/ask_human.rs`）、管理页 D7 `PASS(chromium)`、网页 W2 卡片逻辑单测；网页节点真实浏览器端到端、Android 通知与点击进入管理页 `NOT_RUN`，推送唤醒属 R136 未做。见 [功能点与验收](docs/feature-points/agent-phone.md)）
+- 状态：已实现（协议 19.21；`PASS(sim)`、`PASS(real)`（本机多进程：四种题型、超时、拒答、无授权 agent 被拒、撤销授权结束挂起问题、审计，`crates/nexus-cli/tests/ask_human.rs`）、管理页 D7 `PASS(chromium)`、网页 W2 卡片逻辑单测；网页节点真实浏览器端到端、Android 通知与点击进入管理页 `NOT_RUN`，推送唤醒属 R136 未做。见 [功能点与验收](docs/feature-points/agent-phone.md)）
 - 有询问授权的 agent 可以通过 MCP 工具 `ask_human` 或 `nexus ask-human` 向本人提问：确认、单选、多选或短文本；问题出现在审批设备上，回答原样回到 agent，记审计。
 - 超时得到结构化的 `timeout`，不当成任何选项；没有授权得到 `denied` 且审批设备上看不到问题。回答只是数据，不构成授权，不能替代审批。
 

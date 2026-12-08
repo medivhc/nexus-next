@@ -277,7 +277,7 @@ def check_terminal(device, home, work):
     """R156：手机上附着 home 的 main 会话，输入的命令在 home 上生效，结束会话后列表里没有它。"""
     proof = work / ("terminal-proof-" + secrets.token_hex(4))
     device.shell("am", "start", "-n", f"{APP}/.MainActivity")
-    device.wait_tap("打开设备与服务", lambda value: value == "设备与服务")
+    device.wait_tap("从底栏打开设备终端", lambda value: value == "tab_1")
     device.wait_tap("进入终端标签", lambda value: value == "终端")
     device.wait_tap("选择 home", lambda value: value == "home" or value.startswith("home 在线"))
     device.wait_tap("附着或新建 main", lambda value: value == "附着或新建")
@@ -329,7 +329,7 @@ def run(args, work):
                               and isinstance(status.get("rtt_ms"), int)) else None
 
         status = wait_for("Android 看到已授权的 home 和实际链路数据", observed_home, timeout=100)
-        device.wait_tap("进入真实的设备与服务界面", lambda value: value == "设备与服务")
+        device.wait_tap("从底栏进入真实的设备终端界面", lambda value: value == "tab_1")
         device.wait_tap("选择远端 home", lambda value: value == "home" or value.startswith("home 在线"))
         def matching_path():
             labels = ui_values(device.ui())

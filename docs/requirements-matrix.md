@@ -166,7 +166,7 @@
 | R136 | 审批与询问的推送唤醒 | 待实现 | [#77](https://github.com/medivhc/nexus-next/issues/77) | — | 需求已定义。真实 FCM 送达需带 Google Play 服务的设备（redroid 无 GMS）；官方推送中继未部署。 |
 | R137 | 生物识别确认的硬件签名审批 | 待实现 | [#77](https://github.com/medivhc/nexus-next/issues/77) | — | 需求已定义。StrongBox 需真机。 |
 | R138 | Vault 秘密按本人签名释放 | 待实现 | [#77](https://github.com/medivhc/nexus-next/issues/77) | — | 需求已定义，依赖 R137。 |
-| R139 | `ask_human` 结构化询问 | 已实现 | [#77](https://github.com/medivhc/nexus-next/issues/77) | `b4-e` | 协议 19.20。`PASS(sim)`、`PASS(real)`（`crates/nexus-cli/tests/ask_human.rs`）、管理页 `PASS(chromium)`（`apps/nexus-management/tests/questions.test.mjs`）、网页卡片逻辑单测（`web/questions.test.mjs`）；网页真实浏览器端到端与 Android 通知点击 `NOT_RUN`。[功能点与验收](feature-points/agent-phone.md) |
+| R139 | `ask_human` 结构化询问 | 已实现 | [#77](https://github.com/medivhc/nexus-next/issues/77) | `b4-e` | 协议 19.21。`PASS(sim)`、`PASS(real)`（`crates/nexus-cli/tests/ask_human.rs`）、管理页 `PASS(chromium)`（`apps/nexus-management/tests/questions.test.mjs`）、网页卡片逻辑单测（`web/questions.test.mjs`）；网页真实浏览器端到端与 Android 通知点击 `NOT_RUN`。[功能点与验收](feature-points/agent-phone.md) |
 | R140 | Android 上的 agent 收件箱 | 待实现 | [#77](https://github.com/medivhc/nexus-next/issues/77) | — | 需求已定义。 |
 | R141 | Android 按次调用的手机传感器 | 待实现 | [#77](https://github.com/medivhc/nexus-next/issues/77) | — | 需求已定义。真实摄像头与麦克风需真机。 |
 

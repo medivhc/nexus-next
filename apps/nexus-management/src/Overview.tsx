@@ -10,7 +10,9 @@ import type { BadgeTone } from "./shared/ui";
 type Target = "devices" | "enrollment" | "connectivity";
 
 // R163：总览与拓扑。每张卡片独立读取，失败只影响自己；没有数据源的项目如实标为“未接入”。
-export function Overview({ refresh, onNavigate }: { refresh: number; onNavigate: (tab: Target) => void }) {
+export function Overview({ refresh, onNavigate, canNavigate = () => true }: {
+  refresh: number; onNavigate: (tab: Target) => void; canNavigate?: (tab: Target) => boolean;
+}) {
   const devices = useRequest(() => query("devices", {}), [refresh]);
   const doctor = useRequest(() => query("connectivity_doctor", { node: null }), [refresh]);
   const enrollment = useRequest(() => query("enrollment_list", {}), [refresh]);
@@ -52,7 +54,7 @@ export function Overview({ refresh, onNavigate }: { refresh: number; onNavigate:
       </Card>
 
       <Card title="连通性概览" state={doctor}>
-        {(diag) => <ConnectivitySummary diag={diag} onOpen={() => onNavigate("connectivity")} />}
+        {(diag) => <ConnectivitySummary diag={diag} onOpen={canNavigate("connectivity") ? () => onNavigate("connectivity") : undefined} />}
       </Card>
 
       <Card title="本机观测拓扑" state={doctor}>
@@ -66,7 +68,7 @@ export function Overview({ refresh, onNavigate }: { refresh: number; onNavigate:
             <>
               <p className="overview-kpi">{pending ? `${pending} 个入网申请待审批` : "没有待审批的入网申请"}</p>
               <ReadAt value={readAt} />
-              <button type="button" onClick={() => onNavigate("enrollment")}>去审批</button>
+              {canNavigate("enrollment") && <button type="button" onClick={() => onNavigate("enrollment")}>去审批</button>}
             </>
           );
         }}
@@ -136,7 +138,7 @@ function ReadAt({ value }: { value: number | null | undefined }) {
   return <p className="metadata">读取时间 {observationTime(value)}</p>;
 }
 
-function ConnectivitySummary({ diag, onOpen }: { diag: ConnectivityDiagnostics; onOpen: () => void }) {
+function ConnectivitySummary({ diag, onOpen }: { diag: ConnectivityDiagnostics; onOpen?: () => void }) {
   const relays = diag.relays ?? [];
   const home = relays.find((item) => item.home);
   const transit = diag.transit;
@@ -158,7 +160,7 @@ function ConnectivitySummary({ diag, onOpen }: { diag: ConnectivityDiagnostics; 
         <dd><Badge tone={transitState.tone} dot>{transitState.label}</Badge></dd>
       </dl>
       <ReadAt value={diag.readAt ?? diag.at} />
-      <button type="button" onClick={onOpen}>打开中继与转接设置</button>
+      {onOpen && <button type="button" onClick={onOpen}>打开中继与转接设置</button>}
     </>
   );
 }

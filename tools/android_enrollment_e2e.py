@@ -5,7 +5,7 @@
   - 宿主机运行真实 `nexus discovery serve --mode self-hosted`、`local_relay`、以及 Linux `admin` 常驻程序；
   - Android 14 容器安装最新编译的 `nexus.apk`（内嵌含“入网审批”标签页的 React 管理界面与 `libnexus_android.so`）；
   - Android 节点提交 PoP 入网申请（`--platform android`）；
-  - 在 Android 真实 WebView（`ManagementActivity`）打开“入网审批”标签页，确认展示“官方生产默认服务尚未部署”，
+  - 在 Android 底栏“安全设置”打开真实 WebView 的“入网审批”，确认展示“官方生产默认服务尚未部署”，
     点击“检查本机审批状态”经 WebMessagePort + JNI 读出本机待审批的 SAS 校验串与公钥指纹；
   - 宿主机管理员拉取队列核对 SAS/指纹后批准；
   - 在 Android WebView 观察申请自动校验授权并加入网络；
@@ -393,6 +393,14 @@ def check_delegated_enrollment(stack, args, work, device, r_url, disc_url, admin
         open_delegated_inbox()
         device.wait_tap("显式启用本次连接提醒", lambda v: v == "开启本次连接的入网提醒", timeout=25)
     enable_notice_on_phone()
+    # Check the unlocked overview using the same authenticated inbox observation.
+    device.shell("am", "start", "-n", f"{APP}/.MainActivity")
+    device.wait_tap("返回总览", lambda v: v == "tab_0", timeout=25)
+    wait_for("总览显示 1 条由签发端核验的待审申请",
+             lambda: "待审入网申请 · 1（查看）" in device.ui_values(), timeout=25)
+    device.wait_tap("总览待办跳到安全设置", lambda v: v == "m1_pending_enrollment", timeout=25)
+    wait_for("待办只打开入网审批", lambda: "查看委托收件箱" in device.ui_values(), timeout=25)
+
     entry = wait_for("Android 系统收到专用入网提醒", notice, timeout=25)
     assert "vis=SECRET" in entry, "notification must hide from lock screen"
     for sensitive in ("notice-applicant", fixture["challenge_sas"], fixture["request_id"]):
@@ -409,13 +417,14 @@ def check_delegated_enrollment(stack, args, work, device, r_url, disc_url, admin
     device.wait_tap("关闭已存在的提醒", lambda v: v == "关闭入网提醒", timeout=25)
     # Reopen from home to reset the signer picker and re-arm the watcher.
     device.shell("input", "keyevent", "KEYCODE_BACK")
-    device.wait_tap("重新打开设备与服务", lambda v: v == "设备与服务", timeout=25)
-    device.wait_tap("重新打开入网审批", lambda v: v == "入网审批", timeout=25)
+    device.wait_tap("从 Android 底栏重新打开安全设置", lambda v: v == "tab_4", timeout=25)
     enable_notice_on_phone()
     wait_for("撤销前确认通知仍在系统通知栏", notice, timeout=25)
     admin("enroll", "approver", "revoke", "phone")
     assert device.nexus_raw("enroll", "approver", "inbox", "admin").returncode != 0
     wait_for("管理员撤授权后通知消失", lambda: not notice(), timeout=85)
+    device.wait_tap("撤销后返回总览", lambda v: v == "tab_0", timeout=25)
+    wait_for("总览清掉已撤权的角标", lambda: "m1_pending_enrollment" not in device.ui_values(), timeout=25)
     print("通过  Android 委托提醒：授权后显式开启、系统记录隐藏锁屏、点击不裁决、撤权后清除")
 
 
@@ -631,9 +640,8 @@ def run(args, work):
         req_id = rec["request_id"]
         print("通过  2. Android 提交 PoP 入网申请（platform=android）")
 
-        # 3. 打开 Android 真实 WebView ManagementActivity -> 点击“入网审批”标签页并经 JNI 查询状态
-        device.wait_tap("从首页打开 ManagementActivity（设备与服务）", lambda v: v == "设备与服务", timeout=60)
-        device.wait_tap("在 Android WebView 切换到“入网审批”标签页", lambda v: v == "入网审批", timeout=60)
+        # 3. 从底栏安全设置打开真实 WebView 的入网审批，经 JNI 查询状态
+        device.wait_tap("从 Android 底栏打开安全设置", lambda v: v == "tab_4", timeout=60)
 
         def shows_enrollment_page():
             vals = device.ui_values()

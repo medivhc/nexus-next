@@ -21,7 +21,7 @@ pub use service_health::{ServiceHealth, ServiceHealthCheck, ServiceHealthError, 
 /// 规则见 docs/protocol.md。
 pub const WIRE_VERSION: u16 = 19;
 /// 次版本：同一主版本内只增加请求、回应和错误码，已有的编码不变（M7.1）。
-pub const WIRE_MINOR: u16 = 20;
+pub const WIRE_MINOR: u16 = 21;
 /// 单帧上限。超过即视为协议错误。
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -216,7 +216,11 @@ pub enum Request {
     /// 请求设备向持片设备要片（等持片设备主人确认）。只接受名册里的设备身份。回应 `RecoveryShare`。
     #[cfg(not(target_arch = "wasm32"))]
     RecoveryShareRequest { request_id: [u8; 16] },
-    // 网页节点的占位（19.20）：上面 cfg 掉的 10 个变体在 wasm32 上各占一个序号，让后面的变体在网页节点上
+    /// 附着确切终端实例（19.20）。Explicit native peer attach; `expected` binds retries, not authorization.
+    #[cfg(not(target_arch = "wasm32"))]
+    SessionAttachVerified { name: String, create: bool, size: Size, expected: Option<SessionIncarnation> },
+
+    // 网页节点的占位（19.21）：上面 cfg 掉的 11 个变体在 wasm32 上各占一个序号，让后面的变体在网页节点上
     // 与常驻设备编号一致。占位变体从不发出；之后再追加 cfg 掉的变体时这里也要补一个。
     #[cfg(target_arch = "wasm32")]
     #[doc(hidden)]
@@ -248,7 +252,10 @@ pub enum Request {
     #[cfg(target_arch = "wasm32")]
     #[doc(hidden)]
     WasmPad9,
-    /// agent 的结构化询问（19.20，R139）：列出这台设备上等待本人回答的问题。调用者和 `ApprovalList` 一样
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad10,
+    /// agent 的结构化询问（19.21，R139）：列出这台设备上等待本人回答的问题。调用者和 `ApprovalList` 一样
     /// 只能是这台设备的审批设备或有 `approval.*` 授权的网页登录；agent 凭据一律拒绝。回应 `Questions`。
     QuestionList,
     /// 回答或拒答这台设备上的一个问题。回应 `QuestionAnswered`；已有结局时为 `InvalidState`。
@@ -267,6 +274,13 @@ pub struct QuestionInfo {
     pub reason: Option<String>,
     pub created_at: Timestamp,
     pub deadline: Timestamp,
+}
+
+/// Server-selected terminal registration identity. Stable only in the same daemon lifetime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionIncarnation {
+    pub boot: [u8; 16],
+    pub generation: u64,
 }
 
 /// 一个端口组，给使用方看的部分（R159）：不含发布方的本机地址。
@@ -641,7 +655,8 @@ impl Request {
             #[cfg(not(target_arch = "wasm32"))]
             Request::Connectivity(_) | Request::NodeProfile | Request::EnrollmentApproverInbox
             | Request::EnrollmentApproverDecide(_) | Request::SvcGroups
-            | Request::SvcGroupConnect { .. } | Request::SvcGroupDatagram { .. } => TrafficClass::Interactive,
+            | Request::SvcGroupConnect { .. } | Request::SvcGroupDatagram { .. }
+            | Request::SessionAttachVerified { .. } => TrafficClass::Interactive,
             #[cfg(not(target_arch = "wasm32"))]
             Request::RecoveryShareStore(_) | Request::RecoveryShareDrop { .. } | Request::RecoveryShareRequest { .. } => {
                 TrafficClass::Interactive
@@ -995,7 +1010,10 @@ pub enum Response {
     /// 见 [`Request::RecoveryShareRequest`]（19.19，R162）。
     #[cfg(not(target_arch = "wasm32"))]
     RecoveryShare(recovery_shares::RecoveryShareReply),
-    // 网页节点的占位（19.20）：见 `Request::WasmPad0`。上面 cfg 掉的 6 个变体各占一个序号。
+    /// 见 [`Request::SessionAttachVerified`]（19.20）。Precedes the usual session output; sent only for the explicit verified attach request.
+    #[cfg(not(target_arch = "wasm32"))]
+    SessionAttachedVerified(SessionIncarnation),
+    // 网页节点的占位（19.21）：见 `Request::WasmPad0`。上面 cfg 掉的 7 个变体各占一个序号。
     #[cfg(target_arch = "wasm32")]
     #[doc(hidden)]
     WasmPad0,
@@ -1014,7 +1032,10 @@ pub enum Response {
     #[cfg(target_arch = "wasm32")]
     #[doc(hidden)]
     WasmPad5,
-    /// 见 [`Request::QuestionList`]（19.20，R139）。
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad6,
+    /// 见 [`Request::QuestionList`]（19.21，R139）。
     Questions(Vec<QuestionInfo>),
     /// 见 [`Request::QuestionAnswer`]：回答生效后的结局。
     QuestionAnswered { id: String, outcome: nexus_core_proto::question::QuestionOutcome },

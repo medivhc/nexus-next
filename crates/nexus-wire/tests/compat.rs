@@ -201,6 +201,8 @@ fn request_samples() -> Vec<(&'static str, Request)> {
         Request::RecoveryShareDrop { set_id: [6; 16] },
         Request::RecoveryShareRequest { request_id: [7; 16] },
 
+        Request::SessionAttachVerified { name: "main".into(), create: false, size: size(),
+            expected: Some(SessionIncarnation { boot: [7; 16], generation: 9 }) },
         Request::QuestionList,
         Request::QuestionAnswer {
             id: "0a0b0c0d".into(),
@@ -260,6 +262,7 @@ fn request_samples() -> Vec<(&'static str, Request)> {
                 Request::RecoveryShareStore(_) => "request.recovery_share_store",
                 Request::RecoveryShareDrop { .. } => "request.recovery_share_drop",
                 Request::RecoveryShareRequest { .. } => "request.recovery_share_request",
+                Request::SessionAttachVerified { .. } => "request.session_attach_verified",
                 Request::QuestionList => "request.question_list",
                 Request::QuestionAnswer { .. } => "request.question_answer",
             };
@@ -391,6 +394,7 @@ fn response_samples() -> Vec<(&'static str, Response)> {
             share: nexus_core_proto::recovery_share::SealedShare { ephemeral: key(5).public(), sealed: vec![4, 5] },
         }),
 
+        Response::SessionAttachedVerified(SessionIncarnation { boot: [7; 16], generation: 9 }),
         Response::Questions(vec![QuestionInfo {
             id: "0a0b0c0d".into(),
             node: "home".into(),
@@ -444,6 +448,7 @@ fn response_samples() -> Vec<(&'static str, Response)> {
                 Response::EnrollmentApproverDecided { .. } => "response.enrollment_approver_decided",
                 Response::SvcGroups(_) => "response.svc_groups",
                 Response::RecoveryShare(_) => "response.recovery_share",
+                Response::SessionAttachedVerified(_) => "response.session_attached_verified",
                 Response::Questions(_) => "response.questions",
                 Response::QuestionAnswered { .. } => "response.question_answered",
             };

@@ -60,12 +60,7 @@ import org.json.JSONObject;
 
 /**
  * Nexus Next Android 客户端（N1 / N2 完整操作闭环）：
- * 底部 4 标签页：
- *   1. 首页：VPN 启停闭环、电源模式（平衡省电/极致省电/实时多路径）、加入网络（短码/二维码/长码）、
- *            已加入设备列表、以及「退出并重新加入其他网络」。
- *   2. 应用分流：列出已安装应用，勾选绕过 VPN，保存后经 Rust 防环路校验并热重建 VPN 生效。
- *   3. 规则：查看当前生效规则、导入 Clash/Mihomo 规则子集（先预检审计再确认导入）、一键回滚（LKG）。
- *   4. 诊断：DNS 解析探测（R155）、路由去向解释（route explain）、规则静态审计（route audit）、核心日志查看。
+ * 原生底栏固定为总览、设备终端、分流规则、诊断、安全设置。
  *
  * 兼容自动化测试：经 {@code .Automation} 入口（只有 adb shell 等持有 DUMP 权限的调用方能用）传入
  * name/relay/discovery/power_mode/action=stop 时保留既有自动启停行为；从图标或其他应用进来的这些参数一律忽略。
@@ -140,8 +135,24 @@ public class MainActivity extends Activity {
     };
 
     // 底部导航与页面容器
-    private View[] tabPages = new View[4];
-    private Button[] tabButtons = new Button[4];
+    private static final int HOME = 0, DEVICES = 1, ROUTES = 2, DIAGNOSTICS = 3, SECURITY = 4;
+    private static final String[] TAB_LABELS = {"总览", "设备终端", "分流规则", "诊断", "安全设置"};
+    private final View[] tabPages = new View[TAB_LABELS.length];
+    private final Button[] tabButtons = new Button[TAB_LABELS.length];
+    private final ManagementPane[] managementPanes = new ManagementPane[TAB_LABELS.length];
+    private View appRoutesPage;
+    private View localRulesPage;
+    private Button appsSegment;
+    private Button rulesSegment;
+    private Button proxySegment;
+    private boolean showingProxy;
+    private FrameLayout securityContent;
+    private FrameLayout routeManagement;
+    private FrameLayout diagnosticManagement;
+    private ManagementPane routePane;
+    private ManagementPane diagnosticPane;
+    private boolean showingRules;
+    private TextView pageSubtitle;
 
     // Tab 0：首页控件
     private TextView vpnBadge;
@@ -150,6 +161,11 @@ public class MainActivity extends Activity {
     private TextView vpnSubtext;
     private TextView proxyEngineStatusText;
     // R153：当前生效的策略版本与管理来源（首页、应用分流页同一行）与提醒开关
+    private Button pendingEnrollmentHome;
+    private Button pendingPolicyHome;
+    private Button topologyHome;
+    private String topologySummary = "";
+    private long topologySession;
     private TextView policyBannerHome;
     private TextView policyBannerApps;
     private CheckBox policyNoticeSwitch;
@@ -242,7 +258,27 @@ public class MainActivity extends Activity {
         }
         loadSavedPowerMode();
         buildRootUi();
+        if (state != null) {
+            setRuleSection(state.getBoolean("rule_section"));
+            showingProxy = state.getBoolean("proxy_section");
+            int restored = state.getInt("main_tab", HOME);
+            if (restored >= HOME && restored < TAB_LABELS.length) switchTab(restored);
+        }
         handleIncomingIntent(getIntent(), true);
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle state) {
+        state.putInt("main_tab", currentTab);
+        state.putBoolean("rule_section", showingRules);
+        state.putBoolean("proxy_section", showingProxy);
+        super.onSaveInstanceState(state);
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (currentTab != HOME) switchTab(HOME);
+        else super.onBackPressed();
     }
 
     @Override
@@ -260,6 +296,7 @@ public class MainActivity extends Activity {
             intent.setData(null);
             String invite = NetworkInviteLink.parse(supplied);
             if (invite != null) {
+                switchTab(HOME);
                 displayNetworkInvitePreview(invite);
             } else {
                 showVpnNote("不是有效的 Nexus 网络邀请链接。");
@@ -394,7 +431,7 @@ public class MainActivity extends Activity {
         if (networkDataDir == null) return;
         NexusVpnService.addStateListener(vpnStateListener);
         updateVpnCardUi();
-        if (currentTab == 1 && appsLoaded) {
+        if (currentTab == ROUTES && !showingRules && !showingProxy && appsLoaded) {
             refreshAppRoutingState();
         }
         if (NexusVpnService.isVpnRunning() || NexusVpnService.getVpnState() == NexusVpnService.STATE_CONNECTING) {
@@ -411,6 +448,9 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        for (ManagementPane pane : managementPanes) if (pane != null) pane.destroy();
+        if (routePane != null) routePane.destroy();
+        if (diagnosticPane != null) diagnosticPane.destroy();
         super.onDestroy();
         main.removeCallbacks(ticker);
         worker.shutdownNow();
@@ -904,6 +944,7 @@ public class MainActivity extends Activity {
         }
         busy = true;
         final String dir = networkDataDir.getAbsolutePath();
+        final long screenSession = NexusVpnService.getConnectedAtMs();
         final String h = held;
         final boolean r = renew;
         renew = false;
@@ -919,7 +960,7 @@ public class MainActivity extends Activity {
                         if (!NexusVpnService.isVpnRunning()) {
                             return;
                         }
-                        renderNetworkState(json);
+                        renderNetworkState(json, screenSession);
                         if (!isFinishing() && !isDestroyed()) {
                             main.postDelayed(ticker, REFRESH_MS);
                         }
@@ -973,6 +1014,22 @@ public class MainActivity extends Activity {
             styleButton(vpnToggleButton, COLOR_PRIMARY, Color.WHITE);
         }
         updateProxyEngineSummaryUi();
+        if (pendingEnrollmentHome != null) {
+            int pending = running && networkDataDir != null
+                ? EnrollmentNotice.pendingCount(networkDataDir.getAbsolutePath()) : 0;
+            pendingEnrollmentHome.setVisibility(pending > 0 ? View.VISIBLE : View.GONE);
+            if (pending > 0) pendingEnrollmentHome.setText("待审入网申请 · " + pending + "（查看）");
+        }
+        if (pendingPolicyHome != null && networkDataDir != null) {
+            pendingPolicyHome.setVisibility(running && PolicyNotifier.pendingFor(networkDataDir.getAbsolutePath())
+                ? View.VISIBLE : View.GONE);
+        }
+        if (topologyHome != null) {
+            boolean currentTopology = running && topologySession != 0
+                && topologySession == NexusVpnService.getConnectedAtMs() && !topologySummary.isEmpty();
+            topologyHome.setVisibility(currentTopology ? View.VISIBLE : View.GONE);
+            if (currentTopology) topologyHome.setText(topologySummary);
+        }
         updatePolicyBanner(running);
         updatePowerModeUi();
         updateKeepaliveUi();
@@ -1006,7 +1063,7 @@ public class MainActivity extends Activity {
             String subName = info.isNull("subscription_name") ? "" : info.optString("subscription_name", "");
             String err = info.optString("last_error", "");
             if (!enabled) {
-                proxyEngineStatusText.setText("本地代理引擎：未启用（可在右上角「设备与服务 → 代理订阅」导入机场订阅）");
+                proxyEngineStatusText.setText("本地代理引擎：未启用（可在「分流规则 → 代理订阅」导入机场订阅）");
                 proxyEngineStatusText.setTextColor(COLOR_MUTED);
             } else if ("running".equals(state)) {
                 String label = subName.isEmpty() ? "运行中" : ("运行中 · " + subName);
@@ -1106,7 +1163,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void renderNetworkState(String json) {
+    private void renderNetworkState(String json, long screenSession) {
         JSONObject s;
         try {
             s = new JSONObject(json == null ? "" : json);
@@ -1114,6 +1171,8 @@ public class MainActivity extends Activity {
             s = new JSONObject();
         }
         String state = s.optString("state", "failed");
+        topologySummary = "";
+        topologySession = screenSession;
         hideNetworkViews();
         switch (state) {
             case "starting":
@@ -1132,6 +1191,7 @@ public class MainActivity extends Activity {
                         onlineDev++;
                     }
                 }
+                if (devArr != null) topologySummary = formatTopology(devArr);
                 lastJoinStateLabel = "已入网";
                 lastOnlineSummary = "在线 " + onlineDev + "/" + totalDev + " 台";
                 updateVpnCardUi();
@@ -1198,6 +1258,26 @@ public class MainActivity extends Activity {
         }
     }
 
+    private static String formatTopology(JSONArray list) {
+        int online = 0, direct = 0, relay = 0, unknown = 0, peers = 0;
+        for (int i = 0; i < list.length(); i++) {
+            JSONObject d = list.optJSONObject(i);
+            if (d == null || d.optBoolean("is_self")) continue;
+            peers++;
+            if (!d.optBoolean("online")) continue;
+            online++;
+            switch (d.optString("path", "")) {
+                case "direct": direct++; break;
+                case "relay": relay++; break;
+                default: unknown++;
+            }
+        }
+        if (peers == 0) return "网络拓扑 · 暂无其他设备（查看）";
+        return "网络拓扑 · 其他设备在线 " + online + "/" + peers +
+            " · 直连 " + direct + " · 中继 " + relay +
+            (unknown > 0 ? " · 路径未知 " + unknown : "") + "（查看）";
+    }
+
     private static String deviceList(JSONArray list) {
         int total = list == null ? 0 : list.length();
         int online = 0;
@@ -1259,7 +1339,7 @@ public class MainActivity extends Activity {
         LinearLayout brandBlock = new LinearLayout(this);
         brandBlock.setOrientation(LinearLayout.VERTICAL);
         brandBlock.addView(brand);
-        makeText(brandBlock, "m1_subtitle", 12, false, COLOR_MUTED).setText("我的网络");
+        pageSubtitle = makeText(brandBlock, "m1_subtitle", 12, false, COLOR_MUTED);
         topBar.addView(brandBlock, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         Button helpBtn = new Button(this);
         helpBtn.setText("使用说明");
@@ -1273,58 +1353,65 @@ public class MainActivity extends Activity {
             }
         });
 
-        Button management = new Button(this);
-        management.setText("设备与服务");
-        management.setAllCaps(false);
-        management.setContentDescription("device_management");
-        management.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View view) {
-                startActivity(new Intent(MainActivity.this, ManagementActivity.class));
-            }
-        });
-        styleButton(management, COLOR_CARD, COLOR_TEXT);
-        management.setTextSize(12);
-        management.setMinWidth(0);
-        management.setMinimumWidth(0);
-        topBar.addView(management);
         root.addView(topBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // 中部内容容器（4 个 Tab 页）
         FrameLayout content = new FrameLayout(this);
-        tabPages[0] = buildHomeTab(helpBtn);
-        tabPages[1] = buildAppsTab();
-        tabPages[2] = buildRulesTab();
-        tabPages[3] = buildDiagTab();
-        for (int i = 0; i < 4; i++) {
-            content.addView(tabPages[i], new FrameLayout.LayoutParams(
+        tabPages[HOME] = buildHomeTab(helpBtn);
+        tabPages[DEVICES] = new FrameLayout(this);
+        tabPages[ROUTES] = buildRouteSections();
+        tabPages[DIAGNOSTICS] = buildDiagnosticsSections();
+        LinearLayout security = new LinearLayout(this);
+        security.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout system = new LinearLayout(this);
+        makeActionBtn(system, "电池保活", COLOR_CARD, COLOR_TEXT, new View.OnClickListener() {
+            @Override public void onClick(View v) { requestBatteryExemption(); }
+        });
+        makeActionBtn(system, "系统 VPN", COLOR_CARD, COLOR_TEXT, new View.OnClickListener() {
+            @Override public void onClick(View v) { openSystemVpnSettings(); }
+        });
+        makeActionBtn(system, "应用权限", COLOR_CARD, COLOR_TEXT, new View.OnClickListener() {
+            @Override public void onClick(View v) { openAppDetailsSettings(); }
+        });
+        security.addView(LocalSensorPilot.entry(this));
+        security.addView(system);
+        LinearLayout agentSecurityRow = new LinearLayout(this);
+        makeActionBtn(agentSecurityRow, "Agent 审批与 Vault", COLOR_CARD, COLOR_TEXT, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                startActivity(new Intent(MainActivity.this, SecurityOverviewActivity.class));
+            }
+        }).setContentDescription("m7_agent_vault_open");
+        security.addView(agentSecurityRow);
+        securityContent = new FrameLayout(this);
+        security.addView(securityContent, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        tabPages[SECURITY] = security;
+        for (View page : tabPages) {
+            content.addView(page, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         }
-        LinearLayout.LayoutParams contentLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-        root.addView(content, contentLp);
+        root.addView(content, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        // 底部导航栏
         LinearLayout bottomNav = new LinearLayout(this);
         bottomNav.setOrientation(LinearLayout.HORIZONTAL);
         bottomNav.setBackgroundColor(COLOR_CARD);
-        bottomNav.setPadding(dp(8), dp(6), dp(8), dp(6));
+        bottomNav.setPadding(dp(4), dp(4), dp(4), dp(4));
         bottomNav.setElevation(dp(5));
-        String[] labels = new String[] {"首页", "应用分流", "规则", "诊断"};
-        String[] marks = {"⌂", "⇄", "☷", "⌁"};
-        for (int i = 0; i < 4; i++) {
+        String[] marks = {"⌂", "▣", "⇄", "⌁", "◇"};
+        for (int i = 0; i < TAB_LABELS.length; i++) {
             final int tabIdx = i;
             Button b = new Button(this);
-            b.setText(marks[i] + "\n" + labels[i]);
+            b.setText(marks[i] + "\n" + TAB_LABELS[i]);
             b.setAccessibilityDelegate(new View.AccessibilityDelegate() {
                 @Override
                 public void onInitializeAccessibilityNodeInfo(
                     View v, android.view.accessibility.AccessibilityNodeInfo info) {
                     super.onInitializeAccessibilityNodeInfo(v, info);
-                    info.setText(labels[tabIdx]);
+                    info.setText(TAB_LABELS[tabIdx]);
                     info.setSelected(currentTab == tabIdx);
                 }
             });
-            b.setTextSize(13);
+            b.setTextSize(12);
+            b.setMinHeight(dp(48));
             b.setAllCaps(false);
             b.setContentDescription("tab_" + i);
             b.setOnClickListener(new View.OnClickListener() {
@@ -1335,35 +1422,143 @@ public class MainActivity extends Activity {
             });
             tabButtons[i] = b;
             LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            blp.setMargins(dp(3), 0, dp(3), 0);
+            blp.setMargins(dp(1), 0, dp(1), 0);
             bottomNav.addView(b, blp);
         }
         root.addView(bottomNav, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         setContentView(root);
-        switchTab(0);
+        setRuleSection(false);
+        switchTab(HOME);
     }
 
     private void switchTab(int idx) {
         currentTab = idx;
-        for (int i = 0; i < 4; i++) {
+        pageSubtitle.setText(idx == HOME ? "我的网络" : TAB_LABELS[idx]);
+        for (int i = 0; i < TAB_LABELS.length; i++) {
             tabPages[i].setVisibility(i == idx ? View.VISIBLE : View.GONE);
             tabButtons[i].setSelected(i == idx);
             styleButton(tabButtons[i], i == idx ? navSelected : COLOR_CARD, i == idx ? navInk : COLOR_MUTED);
-            tabButtons[i].setPadding(dp(3), dp(4), dp(3), dp(4));
+            tabButtons[i].setPadding(dp(2), dp(4), dp(2), dp(4));
         }
-        if (idx == 1) {
-            if (!appsLoaded) {
-                loadInstalledApps();
-            } else {
-                refreshAppRoutingState();
-            }
-        } else if (idx == 2) {
-            refreshRulesList();
-        } else if (idx == 3) {
+        if (idx == ROUTES) {
+            if (showingProxy) showProxySection();
+            else setRuleSection(showingRules);
+        }
+        else if (idx == DIAGNOSTICS) {
             refreshFlowEvents();
             refreshDaemonLog();
+        } else if (idx == DEVICES || idx == SECURITY) {
+            ManagementPane pane = managementPanes[idx];
+            if (pane == null) {
+                managementPanes[idx] = attachManagement(idx == SECURITY ? securityContent : (FrameLayout) tabPages[idx],
+                    idx == DEVICES ? "mobile-devices" : "mobile-security");
+            } else {
+                pane.activate();
+            }
         }
+    }
+
+    private View buildRouteSections() {
+        LinearLayout shell = new LinearLayout(this);
+        shell.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout segments = new LinearLayout(this);
+        segments.setPadding(dp(12), dp(4), dp(12), 0);
+        appsSegment = makeActionBtn(segments, "应用分流", COLOR_CARD, COLOR_TEXT, new View.OnClickListener() {
+            @Override public void onClick(View v) { setRuleSection(false); }
+        });
+        rulesSegment = makeActionBtn(segments, "本机规则", COLOR_CARD, COLOR_TEXT, new View.OnClickListener() {
+            @Override public void onClick(View v) { setRuleSection(true); }
+        });
+        proxySegment = makeActionBtn(segments, "代理订阅", COLOR_CARD, COLOR_TEXT, new View.OnClickListener() {
+            @Override public void onClick(View v) { showProxySection(); }
+        });
+        proxySegment.setContentDescription("route_proxy");
+        appsSegment.setContentDescription("route_apps");
+        rulesSegment.setContentDescription("route_rules");
+        shell.addView(segments);
+        FrameLayout pages = new FrameLayout(this);
+        appRoutesPage = buildAppsTab();
+        localRulesPage = buildRulesTab();
+        pages.addView(appRoutesPage);
+        pages.addView(localRulesPage);
+        routeManagement = new FrameLayout(this);
+        routeManagement.setVisibility(View.GONE);
+        pages.addView(routeManagement);
+        shell.addView(pages, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        return shell;
+    }
+
+    private void showProxySection() {
+        showingProxy = true;
+        routeManagement.setVisibility(View.VISIBLE);
+        appRoutesPage.setVisibility(View.GONE);
+        localRulesPage.setVisibility(View.GONE);
+        appsSegment.setSelected(false);
+        rulesSegment.setSelected(false);
+        proxySegment.setSelected(true);
+        styleButton(appsSegment, COLOR_CARD, COLOR_MUTED);
+        styleButton(rulesSegment, COLOR_CARD, COLOR_MUTED);
+        styleButton(proxySegment, navSelected, navInk);
+        if (routePane == null) routePane = attachManagement(routeManagement, "mobile-routes");
+        else routePane.activate();
+    }
+
+    private void setRuleSection(boolean rules) {
+        showingRules = rules;
+        showingProxy = false;
+        proxySegment.setSelected(false);
+        styleButton(proxySegment, COLOR_CARD, COLOR_MUTED);
+        routeManagement.setVisibility(View.GONE);
+        appRoutesPage.setVisibility(rules ? View.GONE : View.VISIBLE);
+        localRulesPage.setVisibility(rules ? View.VISIBLE : View.GONE);
+        appsSegment.setSelected(!rules);
+        rulesSegment.setSelected(rules);
+        styleButton(appsSegment, rules ? COLOR_CARD : navSelected, rules ? COLOR_MUTED : navInk);
+        styleButton(rulesSegment, rules ? navSelected : COLOR_CARD, rules ? navInk : COLOR_MUTED);
+        if (currentTab != ROUTES) return;
+        if (rules) refreshRulesList();
+        else if (!appsLoaded) loadInstalledApps();
+        else refreshAppRoutingState();
+    }
+
+    private ManagementPane attachManagement(FrameLayout container, String section) {
+        ManagementPane pane = new ManagementPane(this, networkDataDir.toString(), new Runnable() {
+            @Override public void run() { MainActivity.this.recreate(); }
+        });
+        container.addView(pane.view(), new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        pane.open(section);
+        return pane;
+    }
+
+    private View buildDiagnosticsSections() {
+        LinearLayout shell = new LinearLayout(this);
+        shell.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout segments = new LinearLayout(this);
+        View local = buildDiagTab();
+        diagnosticManagement = new FrameLayout(this);
+        diagnosticManagement.setVisibility(View.GONE);
+        makeActionBtn(segments, "体检与日志", COLOR_CARD, COLOR_TEXT, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                local.setVisibility(View.VISIBLE);
+                diagnosticManagement.setVisibility(View.GONE);
+            }
+        });
+        makeActionBtn(segments, "连接详情", COLOR_CARD, COLOR_TEXT, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                local.setVisibility(View.GONE);
+                diagnosticManagement.setVisibility(View.VISIBLE);
+                if (diagnosticPane == null) diagnosticPane = attachManagement(diagnosticManagement, "mobile-diagnostics");
+                else diagnosticPane.activate();
+            }
+        });
+        shell.addView(segments);
+        FrameLayout pages = new FrameLayout(this);
+        pages.addView(local);
+        pages.addView(diagnosticManagement);
+        shell.addView(pages, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        return shell;
     }
 
     private View buildHomeTab(Button helpBtn) {
@@ -1408,6 +1603,34 @@ public class MainActivity extends Activity {
         vpnCard.addView(vpnToggleButton, btnLp);
         makeText(vpnCard, "m1_identity_hint", 12, false, COLOR_MUTED).setText("断开 VPN 会保留本机身份");
 
+        pendingEnrollmentHome = new Button(this);
+        pendingEnrollmentHome.setAllCaps(false);
+        pendingEnrollmentHome.setContentDescription("m1_pending_enrollment");
+        pendingEnrollmentHome.setVisibility(View.GONE);
+        styleButton(pendingEnrollmentHome, navSelected, navInk);
+        pendingEnrollmentHome.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                switchTab(SECURITY);
+                ManagementPane pane = managementPanes[SECURITY];
+                if (pane != null) pane.showEnrollment();
+            }
+        });
+        col.addView(pendingEnrollmentHome, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        pendingPolicyHome = new Button(this);
+        pendingPolicyHome.setText("有策略变更等待本机确认（查看）");
+        pendingPolicyHome.setAllCaps(false);
+        pendingPolicyHome.setContentDescription("m1_pending_policy");
+        pendingPolicyHome.setVisibility(View.GONE);
+        styleButton(pendingPolicyHome, navSelected, navInk);
+        pendingPolicyHome.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                startActivity(new Intent(MainActivity.this, ManagementActivity.class)
+                    .putExtra(ManagementActivity.EXTRA_SECTION, "confirm"));
+            }
+        });
+        col.addView(pendingPolicyHome);
         makeText(col, "m1_saved_heading", 13, true, COLOR_MUTED).setText("已保存网络");
         LinearLayout savedCard = makeCard(col);
         savedNetworkRows = new LinearLayout(this);
@@ -1490,6 +1713,23 @@ public class MainActivity extends Activity {
 
         LinearLayout advancedCard = makeCard(col);
         makeText(advancedCard, "m1_details_heading", 15, true, COLOR_TEXT).setText("连接详情");
+        topologyHome = new Button(this);
+        topologyHome.setAllCaps(false);
+        topologyHome.setContentDescription("m1_topology");
+        topologyHome.setVisibility(View.GONE);
+        styleButton(topologyHome, navSelected, navInk);
+        topologyHome.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                ManagementPane pane = managementPanes[DEVICES];
+                if (pane == null) {
+                    managementPanes[DEVICES] = attachManagement((FrameLayout) tabPages[DEVICES], "mobile-topology");
+                } else {
+                    pane.showTopology();
+                }
+                switchTab(DEVICES);
+            }
+        });
+        advancedCard.addView(topologyHome);
         proxyEngineStatusText = makeText(advancedCard, "proxy_engine_status", 12, false, COLOR_MUTED);
         proxyEngineStatusText.setPadding(0, 8, 0, 0);
         policyBannerHome = makeText(advancedCard, "policy_banner", 12, false, COLOR_MUTED);
@@ -1576,7 +1816,7 @@ public class MainActivity extends Activity {
 
         hideNetworkViews();
         show(title, "个人设备网络");
-        show(message, "Nexus 可将手机与电脑组成加密私密网络，直接用 .internal 域名访问内网服务，并支持按应用分流与订阅代理。\n\n下一步：点击上方「启动 VPN」获取本机加入码，或在右上角点击「使用说明」查看引导。");
+        show(message, "Nexus 可将手机与电脑组成加密私密网络，直接用 .internal 域名访问内网服务，并支持按应用分流与订阅代理。\n\n下一步：点击上方「启动 VPN」获取本机加入码，或在首页点击「使用说明」查看引导。");
 
         scroll.addView(col);
         return scroll;
@@ -2942,7 +3182,7 @@ public class MainActivity extends Activity {
                 + "1. 启动 VPN：在首页点击「启动 VPN」并同意系统授权。\n"
                 + "2. 加入网络：复制短码或扫描二维码，在管理设备执行 nexus device approve <短码>。\n"
                 + "3. 使用服务：浏览器直接访问 http://<服务>.<设备>.internal，无需记 IP 或端口。\n"
-                + "4. 分流与代理：可在「应用分流」「规则」或右上角「设备与服务」配置出口与订阅。\n"
+                + "4. 分流与代理：可在「分流规则」下配置应用出口、本机规则和代理订阅。\n"
                 + "5. 排查问题：前往「诊断」页运行「一键体检」或「DNS 解析探测」。")
             .setPositiveButton("知道了", null)
             .show();
@@ -3032,7 +3272,7 @@ public class MainActivity extends Activity {
                             } else {
                                 sb.append("✗ [FAIL] 代理引擎：").append(pState)
                                   .append(pErr.isEmpty() ? "" : (" · " + pErr))
-                                  .append("\n  下一步：进入右上角「设备与服务 → 代理订阅」查看原因并重启或回滚。\n");
+                                  .append("\n  下一步：进入「分流规则 → 代理订阅」查看原因并重启或回滚。\n");
                             }
                         } catch (JSONException | RuntimeException e) {
                             sb.append("! [WARN] 代理引擎：状态读取失败\n");

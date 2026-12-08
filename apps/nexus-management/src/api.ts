@@ -548,7 +548,7 @@ type Commands = {
   };
   dns_rules: { args: {}; result: { rules: { id: string; matcher: string; action: DnsAction }[] } };
   dns_explain: { args: { domain: string }; result: { source: "predicted"; result: DnsDecision } };
-  route_preview: { args: { target: string }; result: { source: "predicted"; explanation: unknown } };
+  route_preview: { args: { target: string; app?: string }; result: { source: "predicted"; explanation: unknown; layer?: "hard" | "app_domain" | "app_default" | "global" } };
   route_audit: { args: {}; result: { source: "predicted"; audit: { issues: RuleIssue[] } } };
   routes: { args: {}; result: { rules: RouteRule[] } };
   route_default: { args: {}; result: { outbound: string; raw: unknown } };
@@ -580,6 +580,7 @@ type Commands = {
   managed_operation: { args: { device: string; operation_id: string }; result: { operation: PolicyOperation } };
   managed_policy_pending: { args: {}; result: { pending: PendingPolicyConfirmation | null } };
   managed_policy_status: { args: {}; result: { policy_status: PolicyStatus } };
+  android_vpn_capture_protection: { args: {}; result: { always_on: boolean | null; lockdown: boolean | null } };
   managed_policy_confirm: {
     args: { publisher: string; operation_id: string; approve: boolean };
     result: { operation: PolicyOperation };
