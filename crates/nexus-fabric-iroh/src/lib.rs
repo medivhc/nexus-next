@@ -228,6 +228,11 @@ impl IrohTransport {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            // Relay egress through an existing HTTP(S) CONNECT proxy is opt-in.
+            // This does not remove endpoint TLS verification or change PKARR.
+            if std::env::var_os("NEXUS_RELAY_PROXY_FROM_ENV").is_some_and(|v| v == "1") {
+                builder = builder.proxy_from_env();
+            }
             let extra_roots = load_extra_ca_roots();
             if !extra_roots.is_empty() {
                 builder = builder.ca_tls_config(iroh::tls::CaTlsConfig::embedded().with_extra_roots(extra_roots));
@@ -614,6 +619,17 @@ impl Transport for IrohTransport {
         iroh::nexus_set_metered_ips(ips.iter().copied());
         *self.metered_ips.borrow_mut() = ips;
         out
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn rendezvous_timeout(&self, default: std::time::Duration) -> std::time::Duration {
+        let budget = rendezvous::request_timeout(default);
+        if budget > default {
+            // Allow the individual proxied request to report its own timeout.
+            budget + std::time::Duration::from_secs(2)
+        } else {
+            default
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]

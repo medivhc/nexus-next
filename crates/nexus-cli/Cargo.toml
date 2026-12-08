@@ -63,6 +63,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["e
 [target.'cfg(target_os = "linux")'.dependencies]
 fuser = { version = "0.15", default-features = false }
 libc = "0.2"
+ring = "0.17"
 nix = { workspace = true, features = ["sched"] }
 
 [[bin]]

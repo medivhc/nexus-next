@@ -290,8 +290,13 @@ async fn run_inner(
     node.add_listener("control", &abs(&socket), &["nexus-ctl"]);
 
     // agent 入口：本机任何账号都能连上，但只接受 agent 凭据。
-    let mut agent_listener = ctl_endpoint::bind(agent_socket, CtlKind::Agent).await?;
-    node.add_listener("agent", &abs(agent_socket), &["nexus-ctl"]);
+    let agent_listener = if ctl_endpoint::owner_loopback_only() {
+        None
+    } else {
+        let listener = ctl_endpoint::bind(agent_socket, CtlKind::Agent).await?;
+        node.add_listener("agent", &abs(agent_socket), &["nexus-ctl"]);
+        Some(listener)
+    };
 
     if let Some(listener) = proxy {
         let entry = node.proxy_entry();
@@ -325,17 +330,17 @@ async fn run_inner(
         tx.clone(),
         engine_stop_rx,
     ));
-    let agent_tx = tx.clone();
     let ask_tx = tx.clone();
     // 刚升级过（M7.3）：确认新版本连得上网络，连不上就换回。
     tokio::spawn(confirm_upgrade(data_dir.to_path_buf(), tx.clone(), reexec_tx.clone()));
     let owner_dir = data_dir.to_path_buf();
     let owner_reexec = reexec_tx.clone();
+    let owner_tx = tx.clone();
     tokio::spawn(async move {
         loop {
             match listener.accept().await {
                 Ok(stream) => {
-                    tokio::spawn(serve_ctl(stream, tx.clone(), false, Some(owner_dir.clone()), Some(owner_reexec.clone())));
+                    tokio::spawn(serve_ctl(stream, owner_tx.clone(), false, Some(owner_dir.clone()), Some(owner_reexec.clone())));
                 }
                 Err(e) => {
                     eprintln!("nexus daemon: 控制入口 accept 出错：{e}");
@@ -344,19 +349,22 @@ async fn run_inner(
             }
         }
     });
-    tokio::spawn(async move {
-        loop {
-            match agent_listener.accept().await {
-                Ok(stream) => {
-                    tokio::spawn(serve_ctl(stream, agent_tx.clone(), true, None, None));
-                }
-                Err(e) => {
-                    eprintln!("nexus daemon: agent 入口 accept 出错：{e}");
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+    if let Some(mut agent_listener) = agent_listener {
+        let agent_tx = tx.clone();
+        tokio::spawn(async move {
+            loop {
+                match agent_listener.accept().await {
+                    Ok(stream) => {
+                        tokio::spawn(serve_ctl(stream, agent_tx.clone(), true, None, None));
+                    }
+                    Err(e) => {
+                        eprintln!("nexus daemon: agent 入口 accept 出错：{e}");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
                 }
             }
-        }
-    });
+        });
+    }
 
     // LAN Gateway 的局域网广播（R135）：只在网关打开时广播（daemon --gateway 或 nexus gateway on）。
     {
@@ -396,8 +404,10 @@ async fn run_inner(
     };
     let _ = engine_stop_tx.send(());
     let _ = tokio::time::timeout(Duration::from_secs(3), engine_task).await;
-    let _ = std::fs::remove_file(&socket);
-    let _ = std::fs::remove_file(agent_socket);
+    if !ctl_endpoint::owner_loopback_only() {
+        let _ = std::fs::remove_file(&socket);
+        let _ = std::fs::remove_file(agent_socket);
+    }
     if let Some(exe) = pending_reexec {
         let e = crate::upgrade::reexec(&exe);
         eprintln!("nexus daemon: 无法重新启动：{e}");

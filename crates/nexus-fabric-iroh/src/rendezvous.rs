@@ -15,6 +15,14 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 /// 默认的碰头服务：iroh 公共的地址发现服务。
 pub const DEFAULT_URL: &str = "https://dns.iroh.link/pkarr";
 const TXT_NAME: &str = "_nexus";
+
+pub(crate) fn request_timeout(direct: Duration) -> Duration {
+    if std::env::var_os("NEXUS_RELAY_PROXY_FROM_ENV").is_some_and(|v| v == "1") {
+        direct.max(Duration::from_secs(20))
+    } else {
+        direct
+    }
+}
 const CHUNK: usize = 200;
 /// 服务端保留一条记录的时间（比加入码的有效期长一些）。
 pub const RECORD_TTL: Duration = Duration::from_secs(15 * 60);
@@ -32,8 +40,7 @@ pub(crate) struct Client {
 impl Client {
     pub(crate) fn new(url: &str, ep: &iroh::Endpoint) -> io::Result<Self> {
         let url = url.parse().map_err(|e| io_err(format!("碰头服务的地址无效：{e}")))?;
-        let dns = ep.dns_resolver().map_err(io_err)?.clone();
-        Ok(Self { http: PkarrRelayClient::new(url, ep.tls_config().clone(), dns) })
+        Ok(Self { http: PkarrRelayClient::for_endpoint(url, ep).map_err(io_err)? })
     }
 
     pub(crate) async fn put(&self, seed: [u8; 32], data: Vec<u8>) -> io::Result<()> {

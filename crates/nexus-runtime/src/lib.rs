@@ -4568,7 +4568,7 @@ impl<T: Transport, S: System> Node<T, S> {
     async fn join_start(&self) -> Result<CtlResponse, WireError> {
         let (code, short, keys, sealed, expires_at) = self.prepare_join(None).await?;
         let nonce = code.nonce;
-        let put = tokio::time::timeout(REQUEST_TIMEOUT, self.transport.rendezvous_put(keys.seed, sealed)).await;
+        let put = tokio::time::timeout(self.transport.rendezvous_timeout(REQUEST_TIMEOUT), self.transport.rendezvous_put(keys.seed, sealed)).await;
         let (short_code, short_code_error) = match put {
             Ok(Ok(())) => {
                 if let Some(p) = self.pending_join.borrow_mut().as_mut().filter(|p| p.nonce == nonce) {
@@ -4614,7 +4614,7 @@ impl<T: Transport, S: System> Node<T, S> {
         };
         // 旧的短码立即失效（尽力而为：碰头服务连不上时它也会在 10 分钟后过期）。
         if let Some(seed) = previous.and_then(|p| p.short_seed) {
-            let _ = tokio::time::timeout(REQUEST_TIMEOUT, self.transport.rendezvous_put(seed, Vec::new())).await;
+            let _ = tokio::time::timeout(self.transport.rendezvous_timeout(REQUEST_TIMEOUT), self.transport.rendezvous_put(seed, Vec::new())).await;
         }
         // 短加入码：加密后的长加入码放到碰头服务上，位置和密钥都从短码派生。
         let mut random = [0u8; 7];
@@ -4635,7 +4635,7 @@ impl<T: Transport, S: System> Node<T, S> {
         }
         let short = ShortCode::parse(text).ok_or_else(|| err(ErrorCode::InvalidInput, "加入码格式不对"))?;
         let keys = short.keys();
-        let got = tokio::time::timeout(REQUEST_TIMEOUT, self.transport.rendezvous_get(keys.seed)).await;
+        let got = tokio::time::timeout(self.transport.rendezvous_timeout(REQUEST_TIMEOUT), self.transport.rendezvous_get(keys.seed)).await;
         let data = match got {
             Ok(Ok(Some(data))) if !data.is_empty() => data,
             Ok(Ok(_)) => return Err(err(ErrorCode::NotFound, "找不到这个短加入码：已过期、已经用过，或者输错了")),
@@ -4710,7 +4710,7 @@ impl<T: Transport, S: System> Node<T, S> {
         drop(_write);
         // 用过的短码立即失效。
         if let Some(seed) = short_seed {
-            let _ = tokio::time::timeout(REQUEST_TIMEOUT, self.transport.rendezvous_put(seed, Vec::new())).await;
+            let _ = tokio::time::timeout(self.transport.rendezvous_timeout(REQUEST_TIMEOUT), self.transport.rendezvous_put(seed, Vec::new())).await;
         }
         let (pushed, unreachable) = self.broadcast_roster(Some(code.node_id)).await;
         Ok(MembershipReport { name, node_id: code.node_id, roster_version: self.roster_version(), pushed, unreachable })
