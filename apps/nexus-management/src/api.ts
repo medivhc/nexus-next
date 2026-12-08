@@ -574,6 +574,7 @@ type Commands = {
   managed_operation: { args: { device: string; operation_id: string }; result: { operation: PolicyOperation } };
   managed_policy_pending: { args: {}; result: { pending: PendingPolicyConfirmation | null } };
   managed_policy_status: { args: {}; result: { policy_status: PolicyStatus } };
+  android_vpn_capture_protection: { args: {}; result: { always_on: boolean | null; lockdown: boolean | null } };
   managed_policy_confirm: {
     args: { publisher: string; operation_id: string; approve: boolean };
     result: { operation: PolicyOperation };

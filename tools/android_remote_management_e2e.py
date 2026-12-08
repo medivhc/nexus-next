@@ -223,15 +223,43 @@ def verify_capture_confirmation(stack, args, work, device, probe, admin, snapsho
     bypassed = probe.probe(BYPASS, "before-lockdown", echo, "direct-tcp", "direct-udp", host=host)
     assert {proto for proto, _, data in list(events[2]) if data == bypassed} == {"direct-tcp", "direct-udp"}
     assert not any(data == bypassed for records in events[:2] for _, _, data in list(records))
-    enable_lockdown(stack, device, args.sdk, work)
-    probe.probe(PROXY, "with-lockdown", echo, "socks-tcp", "socks-udp", host=host)
-    locked_vpn = wait_for("Android VPN with lockdown", probe.vpn_id)
-
+    initial_vpn = wait_for("Android VPN before lockdown", probe.vpn_id)
     revision = snapshot["active_revision"]
     config = {**snapshot["config"], "app_routes": [
         {"selector": {"android_package": PROXY}, "action": {"route": {"Socks5": f"{host}:{socks}"}}},
         {"selector": {"android_package": BYPASS}, "action": {"route": "Reject"}},
     ]}
+    # The same candidate must not be accepted for rebuild without both system protections.
+    unprotected_candidate = work / "capture-without-lockdown.json"
+    unprotected_candidate.write_text(json.dumps(config), encoding="utf-8")
+    unprotected = subprocess.run(
+        [str(args.bin), "--data-dir", str(work / "admin"), "manage", "preview", "phone",
+         str(unprotected_candidate), "--expected-revision", str(revision), "--json"],
+        env={k: v for k, v in os.environ.items() if k not in ("NEXUS_AGENT", "NEXUS_AGENT_SOCKET")},
+        capture_output=True, text=True, timeout=45,
+    )
+    assert unprotected.returncode != 0 and "始终开启 VPN" in unprotected.stdout + unprotected.stderr, unprotected
+    assert device.nexus("manage", "pending")["pending"] is None
+    assert admin("manage", "policy", "phone")["policy"]["active_revision"] == revision
+    assert probe.vpn_id() == initial_vpn, "failed rebuild prerequisites changed the active VPN"
+    still_direct = probe.probe(BYPASS, "after-failed-prerequisites", echo, "direct-tcp", "direct-udp", host=host)
+    assert {proto for proto, _, data in list(events[2]) if data == still_direct} == {"direct-tcp", "direct-udp"}
+
+    enable_lockdown(stack, device, args.sdk, work)
+    probe.probe(PROXY, "with-lockdown", echo, "socks-tcp", "socks-udp", host=host)
+    locked_vpn = wait_for("Android VPN with lockdown", probe.vpn_id)
+    rejected = publish(admin, config, revision, work, "capture-reject", activation="vpn_rebuild")
+    reject_pending = device.nexus("manage", "pending")["pending"]
+    assert reject_pending and reject_pending["operation_id"] == rejected["operation_id"], reject_pending
+    decision = device.nexus("manage", "confirm", reject_pending["publisher"], rejected["operation_id"], "reject")["operation"]
+    assert decision["status"] == "rejected" and decision["active_revision"] == revision, decision
+    assert admin("manage", "operation", "phone", rejected["operation_id"])["operation"] == decision
+    assert device.nexus("manage", "pending")["pending"] is None
+    assert admin("manage", "policy", "phone")["policy"]["active_revision"] == revision
+    assert probe.vpn_id() == locked_vpn, "owner rejection changed the active VPN"
+    verify_blocked(probe, events, echo, host, "after-owner-rejection")
+    print("PASS: missing Android protection and owner rejection preserve VPN, revision and routing", flush=True)
+
     waiting = publish(admin, config, revision, work, "capture", activation="vpn_rebuild")
     operation_id = waiting["operation_id"]
     pending = device.nexus("manage", "pending")["pending"]
