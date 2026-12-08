@@ -77,6 +77,16 @@ final class ManagementPane {
         view.loadUrl(PAGE + "#" + section);
     }
 
+    void showEnrollment() {
+        if (view != null) view.evaluateJavascript(
+            "window.dispatchEvent(new Event('nexus-show-enrollment'))", null);
+    }
+
+    void showTopology() {
+        if (view != null) view.evaluateJavascript(
+            "window.dispatchEvent(new Event('nexus-show-topology'))", null);
+    }
+
     void activate() {
         if (view != null) view.evaluateJavascript(
             "window.dispatchEvent(new Event('nexus-pane-activate'))", null);
@@ -159,7 +169,9 @@ final class ManagementPane {
             final String operation = request.optString("operation", "");
             String raw;
             if ("query".equals(kind)) {
-                if ("android_enrollment_notice_enable".equals(operation)) {
+                if ("android_vpn_capture_protection".equals(operation)) {
+                    raw = NexusVpnService.managedCaptureProtection(dataDir).toString();
+                } else if ("android_enrollment_notice_enable".equals(operation)) {
                     raw = EnrollmentNotice.enable(host, dataDir, request.optString("signer", "")).toString();
                 } else if ("android_enrollment_notice_disable".equals(operation)) {
                     EnrollmentNotice.stop();

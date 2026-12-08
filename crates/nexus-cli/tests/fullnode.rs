@@ -29,7 +29,8 @@ scenario! {
 
         // 没有这台设备、不合法的名字：NXDOMAIN。
         assert_eq!(full.resolve("web.nowhere.internal", 1), Err(3));
-        assert_eq!(full.resolve("home.internal", 1), Err(3));
+        assert_eq!(full.resolve("a.b.home.internal", 1), Err(3));
+        assert_eq!(full.resolve("nowhere.internal", 1), Err(3), "不在名册里的设备没有设备地址（R159）");
         // 设备在但没有这个服务：名字可以解析，连接被关闭。
         let nope = full.resolve("nope.home.internal", 1).unwrap()[0];
         assert!(full.http_get(nope, 80, "/").map(|b| b.is_empty()).unwrap_or(true));
@@ -168,5 +169,47 @@ scenario! {
         c.set_read_timeout(Some(std::time::Duration::from_millis(500))).unwrap();
         c.send_to(b"x", (echo, 7)).unwrap();
         assert!(c.recv(&mut [0u8; 16]).is_err());
+    },
+}
+
+scenario! {
+    name: device_address_reaches_group_tcp_and_udp_ports_through_the_full_node,
+    covers: "R159, R43, R91",
+    nodes: ["laptop", "home"],
+    sim: (pending "虚拟网卡是真实的系统设备"),
+    real: yes,
+    run: |w: World| async move {
+        w.network("laptop", &["home"]).await;
+        let web = w.serve("home", Service::Http("hello from home".into())).await;
+        let private = w.serve("home", Service::Http("must stay private".into())).await;
+        let udp = udp_echo();
+        let spec = format!("{web}/tcp,{udp}/udp");
+        w.cli_ok("home", &["publish", "moonlight", "--ports", &spec]).await;
+        let svc = w.serve("home", Service::Http("plain service".into())).await.to_string();
+        w.cli_ok("home", &["publish", "web", "--port", &svc, "--proto", "http"]).await;
+        let full = w.full_node("laptop").await;
+
+        // 两段式名字：临时地址，大小写不敏感，AAAA 为空。
+        let ips = full.resolve("home.internal", 1).unwrap_or_else(|e| panic!("设备地址应当解析：{e}\n{}", w.daemon_log("laptop")));
+        let ip = ips[0];
+        assert!(full.contains(ip));
+        assert_eq!(full.resolve("HOME.internal", 1), Ok(vec![ip]));
+        assert_eq!(full.resolve("home.internal", 28), Ok(vec![]));
+
+        // 组内 TCP、UDP 端口可达，端口原样保留。
+        assert_eq!(full.http_get(ip, web, "/").ok().as_deref(), Some("hello from home"), "{}\n{}", w.daemon_log("laptop"), w.daemon_log("home"));
+        let a = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        assert_eq!(udp_ask(&a, ip, udp, b"moon").as_deref(), Some(&b"echo:moon"[..]), "{}", w.daemon_log("laptop"));
+        // 组外端口：连接被关闭；UDP 发到组内 TCP 端口不转发。
+        assert!(full.http_get(ip, private, "/").map(|b| b.is_empty()).unwrap_or(true));
+        let c = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        c.set_read_timeout(Some(std::time::Duration::from_millis(500))).unwrap();
+        c.send_to(b"x", (ip, web)).unwrap();
+        assert!(c.recv(&mut [0u8; 16]).is_err());
+        // 三段式不受影响。
+        let svc_ip = full.resolve("web.home.internal", 1).unwrap()[0];
+        assert_eq!(full.http_get(svc_ip, 80, "/").ok().as_deref(), Some("plain service"));
+        let flows = w.cli_ok("laptop", &["flow", "decisions", "--limit", "50"]).await;
+        assert!(flows.to_string().contains("device_port_not_published"), "{flows}");
     },
 }

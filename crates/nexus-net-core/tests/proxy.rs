@@ -86,7 +86,9 @@ fn internal_names_go_to_services_and_rules_decide_the_rest() {
     ];
     assert_eq!(decide(&name("web.home.internal", 80), &rules), Decision::Service { device: "home".into(), service: "web".into() });
     assert_eq!(decide(&name("WEB.Home.Internal.", 80), &rules), Decision::Service { device: "home".into(), service: "web".into() });
-    for bad in ["home.internal", "a.b.c.internal", "internal", "we b.home.internal"] {
+    // R159：两段式是设备地址（只放行设备发布的端口组，端口在发布方判定）。
+    assert_eq!(decide(&name("Home.internal.", 47984), &rules), Decision::Device { device: "home".into() });
+    for bad in ["a.b.c.internal", "internal", "we b.home.internal", "we b.internal", ".internal"] {
         assert_eq!(decide(&name(bad, 80), &rules), Decision::BadInternalName, "{bad}");
     }
     assert_eq!(decide(&name("example.test", 443), &rules), Decision::Rule { index: 0, outbound: Outbound::Reject });

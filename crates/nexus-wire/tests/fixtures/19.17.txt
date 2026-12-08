@@ -1,0 +1,5 @@
+# 协议 19.17 新增的消息的编码（tests/compat.rs 生成，不要手改）
+request.svc_group_connect 2d096d6f6f6e6c69676874f0f602
+request.svc_group_datagram 2e096d6f6f6e6c69676874fef602
+request.svc_groups 2c
+response.svc_groups 1d01096d6f6f6e6c696768740200f0f602f0f60201fef60280f702
