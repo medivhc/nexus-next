@@ -200,6 +200,12 @@ fn request_samples() -> Vec<(&'static str, Request)> {
         })),
         Request::RecoveryShareDrop { set_id: [6; 16] },
         Request::RecoveryShareRequest { request_id: [7; 16] },
+
+        Request::QuestionList,
+        Request::QuestionAnswer {
+            id: "0a0b0c0d".into(),
+            reply: nexus_core_proto::question::Reply::Answer(nexus_core_proto::question::Answer::Multi(vec![0, 2])),
+        },
     ];
     all.into_iter()
         .map(|r| {
@@ -254,6 +260,8 @@ fn request_samples() -> Vec<(&'static str, Request)> {
                 Request::RecoveryShareStore(_) => "request.recovery_share_store",
                 Request::RecoveryShareDrop { .. } => "request.recovery_share_drop",
                 Request::RecoveryShareRequest { .. } => "request.recovery_share_request",
+                Request::QuestionList => "request.question_list",
+                Request::QuestionAnswer { .. } => "request.question_answer",
             };
             (name, r)
         })
@@ -382,6 +390,25 @@ fn response_samples() -> Vec<(&'static str, Response)> {
             index: 2,
             share: nexus_core_proto::recovery_share::SealedShare { ephemeral: key(5).public(), sealed: vec![4, 5] },
         }),
+
+        Response::Questions(vec![QuestionInfo {
+            id: "0a0b0c0d".into(),
+            node: "home".into(),
+            agent_label: "ci".into(),
+            agent_id: key(8).public(),
+            spec: nexus_core_proto::question::QuestionSpec {
+                kind: nexus_core_proto::question::QuestionKind::Single,
+                prompt: "部署到哪里？".into(),
+                options: vec!["staging".into(), "prod".into()],
+            },
+            reason: Some("发版前确认".into()),
+            created_at: Timestamp(1),
+            deadline: Timestamp(120_001),
+        }]),
+        Response::QuestionAnswered {
+            id: "0a0b0c0d".into(),
+            outcome: nexus_core_proto::question::QuestionOutcome::Answered(nexus_core_proto::question::Answer::Single(1)),
+        },
     ];
     all.into_iter()
         .map(|r| {
@@ -417,6 +444,8 @@ fn response_samples() -> Vec<(&'static str, Response)> {
                 Response::EnrollmentApproverDecided { .. } => "response.enrollment_approver_decided",
                 Response::SvcGroups(_) => "response.svc_groups",
                 Response::RecoveryShare(_) => "response.recovery_share",
+                Response::Questions(_) => "response.questions",
+                Response::QuestionAnswered { .. } => "response.question_answered",
             };
             (name, r)
         })

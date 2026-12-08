@@ -827,10 +827,38 @@ fn approval_notice(a: &nexus_wire::ApprovalInfo) -> serde_json::Value {
     })
 }
 
+/// agent 提给本人的问题在通知栏里的样子（R139）：只提示有问题待答，点开到管理页「agent 提问」回答。
+/// 通知上没有回答按钮，`question` 为真。
+fn question_notice(q: &nexus_wire::QuestionInfo) -> serde_json::Value {
+    let kind = match q.spec.kind {
+        nexus_core_proto::question::QuestionKind::Confirm => "确认",
+        nexus_core_proto::question::QuestionKind::Single => "单选",
+        nexus_core_proto::question::QuestionKind::Multi => "多选",
+        nexus_core_proto::question::QuestionKind::Text => "短文本",
+    };
+    let mut text = q.spec.prompt.clone();
+    text.push_str(&format!("\n{kind}题；点开在管理页回答，没人回答时 agent 收到 timeout"));
+    serde_json::json!({
+        "key": format!("{}/q/{}", q.node, q.id),
+        "node": q.node,
+        "id": q.id,
+        "question": true,
+        "title": format!("{} 在 {} 上有问题要问你", q.agent_label, q.node),
+        "text": text,
+        "deadline_ms": q.deadline.0,
+    })
+}
+
 fn approval_list_json(data_dir: &std::path::Path) -> String {
     match ctl_request_sync(data_dir, nexus_wire::CtlRequest::ApprovalList { node: None }) {
         Ok(nexus_wire::CtlResponse::Approvals { approvals, unreachable }) => {
-            let items: Vec<serde_json::Value> = approvals.iter().map(approval_notice).collect();
+            let mut items: Vec<serde_json::Value> = approvals.iter().map(approval_notice).collect();
+            // R139：同一通知通道里提示有问题待答；常驻程序较旧、不认识问题时略过。
+            if let Ok(nexus_wire::CtlResponse::Questions { questions, .. }) =
+                ctl_request_sync(data_dir, nexus_wire::CtlRequest::QuestionList { node: None })
+            {
+                items.extend(questions.iter().map(question_notice));
+            }
             serde_json::json!({ "ok": true, "approvals": items, "unreachable": unreachable }).to_string()
         }
         Ok(nexus_wire::CtlResponse::Error(e)) => serde_json::json!({ "ok": false, "error": e.message }).to_string(),
@@ -1195,7 +1223,26 @@ mod tests {
         assert_eq!(n["title"], "ci 想在 home 上 term.exec");
         assert_eq!(n["text"], "echo ok\n理由：部署\n经 laptop；没人裁决时到期自动拒绝");
         assert_eq!(n["deadline_ms"], 46_000);
-        let n = approval_notice(&nexus_wire::ApprovalInfo { reason: None, detail: String::new(), ..a });
+        let n = approval_notice(&nexus_wire::ApprovalInfo { reason: None, detail: String::new(), ..a.clone() });
+        // covers: R139
+        let q = nexus_wire::QuestionInfo {
+            id: "0a0b0c0d".into(),
+            node: a.node.clone(),
+            agent_label: "ci".into(),
+            agent_id: a.agent_id,
+            spec: nexus_core_proto::question::QuestionSpec {
+                kind: nexus_core_proto::question::QuestionKind::Single,
+                prompt: "部署到哪里？".into(),
+                options: vec!["staging".into(), "prod".into()],
+            },
+            reason: None,
+            created_at: a.created_at,
+            deadline: a.deadline,
+        };
+        let qn = question_notice(&q);
+        assert_eq!(qn["question"], true);
+        assert_eq!(qn["key"], format!("{}/q/0a0b0c0d", a.node));
+        assert!(qn["text"].as_str().unwrap().starts_with("部署到哪里？\n单选题"), "{qn}");
         assert!(n["text"].as_str().unwrap().starts_with("home\n未说明原因"), "{n}");
 
         assert_eq!(approval_decision("once", 0, "").unwrap(), Decision::Once);

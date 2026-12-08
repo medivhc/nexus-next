@@ -166,7 +166,7 @@ impl<T: Transport, S: System> Node<T, S> {
             // 列出时：需要即时批准的条目也列出来（读取时再审批，M12.4）。
             Outcome::Ask if !record_audit => Ok(PrincipalRef::Agent { id: agent.cert.cert.agent, label: agent.cert.cert.label.clone() }),
             // 读取走 vault_read_gate；这里只剩列出之外的同步调用，不挂起：明确拒绝。
-            Outcome::Ask | Outcome::Approved => Err(err(
+            Outcome::Ask | Outcome::Approved | Outcome::Answered => Err(err(
                 ErrorCode::Denied,
                 "访问被拒绝：读取 Vault 条目需要本人即时批准，但 Vault 读取暂不支持等待审批（M12.1 只支持经节点间请求的操作）",
             )),

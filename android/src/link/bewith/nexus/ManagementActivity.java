@@ -80,6 +80,8 @@ public final class ManagementActivity extends Activity {
     }
 
     private static String pageFor(Intent intent) {
+        // R139：从“有问题要问你”通知打开时到「agent 提问」页（页面读 #questions）。
+        if (intent != null && "questions".equals(intent.getStringExtra(EXTRA_SECTION))) return PAGE + "#questions";
         return intent != null && "confirm".equals(intent.getStringExtra(EXTRA_SECTION))
             ? PAGE + "#confirm" : intent != null && "enrollment".equals(intent.getStringExtra(EXTRA_SECTION))
                 ? PAGE + "#enrollment" : PAGE + "#devices";
@@ -91,6 +93,8 @@ public final class ManagementActivity extends Activity {
         // 已打开时再点通知：页面已有桥，只换锚点让页面跳到确认区。
         if (view != null && "confirm".equals(intent.getStringExtra(EXTRA_SECTION))) {
             view.evaluateJavascript("location.hash = 'confirm'", null);
+        } else if (view != null && "questions".equals(intent.getStringExtra(EXTRA_SECTION))) {
+            view.evaluateJavascript("location.hash = 'questions'", null);
         } else if (view != null && "enrollment".equals(intent.getStringExtra(EXTRA_SECTION))) {
             view.evaluateJavascript("if (location.hash === '#enrollment') { location.reload(); } else { location.hash = 'enrollment'; }", null);
         }

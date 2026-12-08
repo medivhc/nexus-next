@@ -849,6 +849,29 @@ impl Browser {
         on_node!(node, n => n.approval_decide(device, id, decision.clone()).await)
     }
 
+    /// 问遍能看到的设备：等待回答的问题和连不上的设备（R139）。
+    pub async fn questions(&self) -> (Vec<nexus_wire::QuestionInfo>, Vec<String>) {
+        let node = self.node();
+        on_node!(node, n => n.questions().await)
+    }
+
+    /// 一台设备上等待回答的问题（R139）。
+    pub async fn question_list(&self, device: &str) -> Result<Vec<nexus_wire::QuestionInfo>, nexus_wire::WireError> {
+        let node = self.node();
+        on_node!(node, n => n.question_list(device).await)
+    }
+
+    /// 在网页上回答或拒答一个问题（R139）。
+    pub async fn question_answer(
+        &self,
+        device: &str,
+        id: &str,
+        reply: nexus_core_proto::question::Reply,
+    ) -> Result<nexus_core_proto::question::QuestionOutcome, nexus_wire::WireError> {
+        let node = self.node();
+        on_node!(node, n => n.question_answer(device, id, reply.clone()).await)
+    }
+
     /// 一台设备上会话的名字。
     pub async fn session_ls(&self, device: &str) -> Result<Vec<String>, nexus_wire::WireError> {
         let node = self.node();

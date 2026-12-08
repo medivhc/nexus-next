@@ -658,6 +658,34 @@ nexus device set-approver phone on        # 在目标设备上让 phone 也能�
 - 等待审批的入口：节点间的请求（`exec`、终端会话、服务、出口、工作区同步等），以及 agent 在目标设备本机上的 `exec`、终端会话、服务、
   工作区读写和 Vault 读取（后两项 M12.4 起）。
 
+### agent 向本人提问（R139）
+
+给 agent 询问授权后，它可以向你提一个结构化问题：确认（是/否）、单选、多选或短文本。问题挂在 agent 所在的设备上，
+出现在那台设备的审批设备上（和审批单同一批设备：管理设备、`set-approver` 打开的设备、有 `approval.*` 授权的网页登录）。
+
+```sh
+nexus agent issue --label claude-code --grant 'human.ask@home' --grant 'term.exec@home' --ttl 4h
+# agent 一侧（在 home 上，带 --agent 或 NEXUS_AGENT），一直等到有结局：
+nexus ask-human "部署到哪里？" --type single --option staging --option prod --timeout 5m --json
+nexus ask-human "提交说明写什么？" --type text --to phone     # 只让审批设备 phone 看到
+# 你这一侧：
+nexus questions ls                              # 问遍在线设备
+nexus questions answer <编号> --choose prod     # 单选/多选写选项文字或从 1 开始的序号，多选可写多次
+nexus questions answer <编号> --yes             # 确认题；短文本题用 --text "…"
+nexus questions decline <编号> --note "等我开完会"
+```
+
+- 退出码：0 已回答（回答原样写到标准输出，`--json` 时在 `answer` 里），111 拒答（带说明），124 超时（不当成任何选项），
+  105 没有询问授权、询问授权写成了 `--ask`，或等待期间 agent 被撤销。
+- `nexus mcp` 的 `ask_human` 工具参数是 `prompt`、`type`、`options`、`timeout_s`、`to`、`reason`；结果的 `status` 是
+  `answered`、`declined`、`timeout` 或 `cancelled`，只有 `answered` 时 `isError` 为假；没有授权时 `code` 为 `denied`。
+- 题目最长 500 字符，选项 2 到 10 个、每个 64 字符，短文本回答最长 500 字符，等待 1 秒到 10 分钟（默认 2 分钟）；每个 agent 最多同时挂 4 个问题。
+- 在管理页（桌面、`nexus ui`、Android 内嵌页）的「安全与凭据 → agent 提问」和网页节点“agent 的提问”卡片里也能回答。
+  Android 上问题和审批单走同一个通知通道：通知只提示“有问题要问你”，点开进管理页回答。
+- agent 只能提问：它看不到问题列表，也不能代本人回答（即使持有 `*@**`，105 并记审计）。回答只是数据，不构成任何授权，不能代替审批。
+- 提问的设备的 `nexus audit` 记录询问授权的判定、问题生成（`ask`）、结局（`answered`、`denied_by_user`、`approval_timeout`、`agent_revoked`）和谁回答的（`approval.answer`），不记录题目和回答的内容。
+- 问题只在内存里，重启即清空。
+
 ## 8. 发布和使用服务
 
 在服务所在的设备上发布（服务可以只监听本机）：

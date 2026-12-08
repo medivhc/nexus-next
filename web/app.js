@@ -3,6 +3,7 @@
 import init, { Browser } from "./pkg/nexus_web.js";
 import { classifyShareError, mountShareView, normalizeReplyHeaders, renderStateBox } from "./share.mjs";
 import { drawFrame, keysymFor, rfbButtons, toScreen, wheelButton } from "./desktop.mjs";
+import { questionCard, questionKey, secondsLeft as questionSecondsLeft } from "./questions.mjs";
 
 const $ = (id) => document.getElementById(id);
 let disposeDiagnostics = null;
@@ -99,6 +100,7 @@ function devices(session) {
   hardwareControls(session);
   workspaces(session);
   approvals(session);
+  questions(session);
 }
 
 async function deviceDiagnostics(session, device) {
@@ -230,6 +232,76 @@ function approvals(session) {
   }, 1000);
   approvalsRefresh(session, approvalGen);
   addEventListener("pagehide", approvalsStop, { once: true });
+}
+
+// ---- agent 的提问（R139）：和审批单同样的资格（approval.*），卡片在审批卡片区下方。 ----
+
+let questionTimer = null;
+let questionTick = null;
+let questionGen = 0;
+// 正在发送回答或刚回答过的卡片：留在页面上显示结局，下次刷新不移除也不重复添加。
+const questionHeld = new Set();
+
+function questionsStop() {
+  questionGen++;
+  clearTimeout(questionTimer);
+  clearInterval(questionTick);
+  questionTimer = questionTick = null;
+}
+
+async function questionsRefresh(session, gen) {
+  try {
+    const { questions } = JSON.parse(await session.questions());
+    if (gen !== questionGen) return;
+    const list = $("question-list");
+    const keep = new Set(questions.map(questionKey));
+    for (const li of [...list.children]) {
+      if (keep.has(li.dataset.key) || questionHeld.has(li.dataset.key)) continue;
+      // 在别处回答、超时或 agent 被撤销：灰掉，留一会儿再去掉。
+      if (!li.classList.contains("is-ended")) {
+        li.classList.add("is-ended");
+        li.querySelectorAll("button, input, textarea").forEach((c) => (c.disabled = true));
+        const s = li.querySelector(".question-status");
+        if (s) s.textContent = Number(li.querySelector(".question-left")?.dataset.deadline) <= Date.now()
+          ? "已超时：agent 收到 timeout，没有当成任何选项" : "已结束：在别处回答了，或提问的 agent 已撤销";
+        setTimeout(() => li.remove(), 15000);
+      }
+    }
+    const shown = new Set([...list.children].map((li) => li.dataset.key));
+    for (const q of questions) {
+      if (shown.has(questionKey(q))) continue;
+      list.append(questionCard(document, q, async (reply) => {
+        questionHeld.add(questionKey(q));
+        try {
+          await session.question_answer(q.node, q.id, JSON.stringify(reply));
+          setTimeout(() => {
+            questionHeld.delete(questionKey(q));
+            for (const li of [...$("question-list").children]) if (li.dataset.key === questionKey(q)) li.remove();
+            $("questions").hidden = $("question-list").children.length === 0;
+          }, 15000);
+        } catch (e) {
+          questionHeld.delete(questionKey(q));
+          throw e;
+        }
+      }));
+    }
+    $("questions").hidden = list.children.length === 0;
+  } catch (e) { /* 连不上时下次再试 */ }
+  if (gen === questionGen) questionTimer = setTimeout(() => questionsRefresh(session, gen), APPROVAL_POLL_MS);
+}
+
+function questions(session) {
+  questionsStop();
+  questionHeld.clear();
+  $("question-list").innerHTML = "";
+  $("questions").hidden = true;
+  questionTick = setInterval(() => {
+    for (const el of document.querySelectorAll(".question-left")) {
+      if (!el.closest(".is-ended")) el.textContent = questionSecondsLeft(Number(el.dataset.deadline));
+    }
+  }, 1000);
+  questionsRefresh(session, questionGen);
+  addEventListener("pagehide", questionsStop, { once: true });
 }
 
 // ---- 本机硬件能力发布（M8.3）：默认关闭、逐项在浏览器中明确同意、页面显示谁在用、关闭即停止。 ----

@@ -228,6 +228,9 @@ pub enum Request {
     TerminalInput { handle: String, data: String },
     TerminalResize { handle: String, cols: u32, rows: u32 },
     TerminalClose { handle: String },
+    /// agent 提问（R139）：列出本机能回答的问题；回答或拒答一个问题。
+    QuestionList {},
+    QuestionAnswer { node: String, id: String, reply: crate::management_questions::UiReply },
 }
 
 #[derive(Debug, Deserialize)]
@@ -528,6 +531,8 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
         Request::RuleRollback {} => CtlRequest::RouteRollback,
         Request::VaultOverview {} => return crate::management_settings::vault_overview(ctl).await,
         Request::VaultAudit {} => return crate::management_settings::vault_audit(ctl).await,
+        Request::QuestionList {} => return crate::management_questions::list(ctl).await,
+        Request::QuestionAnswer { node, id, reply } => return crate::management_questions::answer(ctl, node, id, reply).await,
         Request::VaultRemove { name, expected } => return crate::management_settings::vault_remove(ctl, name, expected).await,
         Request::VaultGrantSet { name, devices, version, expected } => {
             return crate::management_settings::vault_grant_set(ctl, name, devices, version, expected).await
