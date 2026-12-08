@@ -1,6 +1,6 @@
 //! DNS 解析探测的结论（R155）：核心的探测报告 + 外壳知道的事实（VPN 是否运行、系统 Private DNS 设置）→
 //! 用户看得懂的结论、事实与下一步。纯函数，界面只负责显示。
-// covers: R155
+// covers: R155, R159
 
 use nexus_wire::{DnsProbeAnswer, DnsProbeKind, DnsProbeRcode, DnsProbeReport};
 use serde::Deserialize;
@@ -145,7 +145,7 @@ fn from_report(r: &DnsProbeReport, facts: &Facts) -> (&'static str, &'static str
         format!(
             "AAAA 记录：{}{}",
             rcode_text(&r.aaaa),
-            if matches!(r.kind, DnsProbeKind::Service { .. }) && r.aaaa.addrs.is_empty() {
+            if matches!(r.kind, DnsProbeKind::Service { .. } | DnsProbeKind::DeviceOnly { .. }) && r.aaaa.addrs.is_empty() {
                 "（.internal 只分配 IPv4 临时地址，属预期）"
             } else {
                 ""
@@ -177,25 +177,38 @@ fn from_report(r: &DnsProbeReport, facts: &Facts) -> (&'static str, &'static str
         );
     }
     match &r.kind {
-        DnsProbeKind::DeviceOnly { device, device_known } => {
-            let mut next = vec![format!(
-                "把地址写成 <服务>.{device}.internal：服务名是 {device} 用 nexus publish 发布的名字，这个地址只转发该服务的端口"
-            )];
-            if *device_known {
-                next.push(format!("在“设备与服务”里选 {device}，查看它发布了哪些服务；没有合适的服务时先在 {device} 上发布"));
+        DnsProbeKind::DeviceOnly { device, device_known: false } => (
+            "unknown_device",
+            "fail",
+            format!("网络里没有叫 {device} 的设备"),
+            details,
+            vec!["核对设备名（在“设备与服务”里查看）；新设备需先入网".into()],
+        ),
+        DnsProbeKind::DeviceOnly { device, .. } => {
+            if r.a.rcode == DnsProbeRcode::Ok && r.a.fake_ip {
+                (
+                    "device_address_ok",
+                    "ok",
+                    format!("{} 已解析到 {device} 的设备地址 {}", r.name, addrs(&r.a)),
+                    details,
+                    vec![
+                        format!(
+                            "设备地址只放行 {device} 用端口组发布的端口：Moonlight/Sunshine 这类多端口应用，请在 {device} 上执行 \
+                             nexus publish moonlight --ports 47984/tcp,47989/tcp,48010/tcp,47998-48000/udp（按应用实际用的端口）"
+                        ),
+                        format!("仍连不上时在电脑上执行 nexus route explain {device}.internal:<端口>，查看这个端口属于哪个组或为何被拒绝"),
+                        format!("只用一个端口的服务也可以写成 <服务>.{device}.internal"),
+                    ],
+                )
             } else {
-                details.push(format!("网络里也没有叫 {device} 的设备，请核对设备名"));
+                (
+                    "internal_failed",
+                    "fail",
+                    format!("{} 没有解析成功（{}）", r.name, rcode_text(&r.a)),
+                    details,
+                    vec!["重新连接 VPN 后再试；仍失败时到“诊断”查看核心日志".into()],
+                )
             }
-            next.push(
-                "注意：Moonlight/Sunshine 这类一台主机要用多个端口（TCP+UDP）的应用，目前还不能经 Nexus 按设备访问（设备级地址尚未支持）".into(),
-            );
-            (
-                "device_name_only",
-                "fail",
-                format!("{} 只写了设备名：需要写成 <服务>.{device}.internal（这不是因为设备离线）", r.name),
-                details,
-                next,
-            )
         }
         DnsProbeKind::BadInternal => (
             "bad_internal_name",
@@ -302,7 +315,9 @@ fn route_text(route: &str) -> String {
             _ => key.to_string(),
         }
     };
-    if let Some(rest) = route.strip_prefix("default:") {
+    if route == "device" {
+        "设备地址（只放行已发布的端口组）".into()
+    } else if let Some(rest) = route.strip_prefix("default:") {
         format!("默认出站（{}）", outbound(rest))
     } else if let Some((index, rest)) = route.strip_prefix("rule:").and_then(|r| r.split_once(':')) {
         format!("第 {index} 条规则（{}）", outbound(rest))
@@ -344,28 +359,29 @@ mod tests {
     }
 
     #[test]
-    fn device_only_names_explain_the_required_form_not_just_nxdomain() {
+    fn device_only_names_resolve_to_the_device_address_and_explain_port_groups() {
+        let fake: IpAddr = [198, 18, 0, 7].into();
         let r = report(
             "win-host.internal",
             DnsProbeKind::DeviceOnly { device: "win-host".into(), device_known: true },
-            answer(DnsProbeRcode::Nxdomain, &[], false),
+            answer(DnsProbeRcode::Ok, &[fake], true),
         );
         let v = explain(Ok(&r), &running());
-        assert_eq!(v["verdict"], "device_name_only");
-        assert_eq!(v["level"], "fail");
+        assert_eq!((v["verdict"].as_str(), v["level"].as_str()), (Some("device_address_ok"), Some("ok")));
         let title = v["title"].as_str().unwrap();
-        assert!(title.contains("<服务>.win-host.internal") && title.contains("不是因为设备离线"), "{title}");
+        assert!(title.contains("设备地址") && title.contains("198.18.0.7"), "{title}");
         let all = text(&v);
-        assert!(all.contains("nexus publish") && all.contains("设备与服务") && all.contains("Moonlight"), "{all}");
-        // NXDOMAIN 只作为事实出现，不是结论本身。
-        assert!(!title.contains("NXDOMAIN"));
+        assert!(all.contains("nexus publish moonlight --ports") && all.contains("route explain win-host.internal"), "{all}");
+        assert!(all.contains("预期"), "AAAA 为空是预期：{all}");
 
         let unknown = report(
             "nosuch.internal",
             DnsProbeKind::DeviceOnly { device: "nosuch".into(), device_known: false },
             answer(DnsProbeRcode::Nxdomain, &[], false),
         );
-        assert!(text(&explain(Ok(&unknown), &running())).contains("没有叫 nosuch 的设备"));
+        let v = explain(Ok(&unknown), &running());
+        assert_eq!(v["verdict"], "unknown_device");
+        assert!(text(&v).contains("没有叫 nosuch 的设备"));
     }
 
     #[test]

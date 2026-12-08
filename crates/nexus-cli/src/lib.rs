@@ -14,12 +14,16 @@ pub mod drive;
 pub mod enrollment;
 pub mod launch;
 pub mod management;
+mod management_settings;
 pub mod proxy_engine;
+pub mod share_guest;
 pub mod terminal_bridge;
+pub mod ui_server;
 #[cfg(target_os = "linux")]
 mod linux_management;
 mod managed_cli;
 mod connectivity_cli;
+pub mod recovery_shares_cli;
 pub mod gateway_beacon;
 pub mod tun;
 pub mod upgrade;
@@ -183,9 +187,23 @@ pub enum Cmd {
         json: bool,
     },
     /// 管理设备丢了：在网络里的另一台设备上输入建网时的恢复码，让这台设备成为管理设备
+    ///
+    /// 或者 `--from-shares`（R162）：向持片设备收集恢复分片（每片要持片设备主人确认），凑齐阈值后接管，
+    /// 并在同一步轮换根密钥（作废全部旧分片）、生成新恢复码；和 rotate-root 一样，终端里要求回填确认，
+    /// 脚本或带 --json 运行时必须显式加 --skip-recovery-check。
     Recover {
         /// `nexus init` 输出的恢复码（空格和 - 忽略，不区分大小写）
-        code: String,
+        #[arg(required_unless_present = "from_shares")]
+        code: Option<String>,
+        /// 从持片设备收集恢复分片来接管（见 `nexus recovery shares`）
+        #[arg(long, conflicts_with = "code")]
+        from_shares: bool,
+        /// 收集时最多等这么多秒（每 2 秒再问一次）；不给只问一轮
+        #[arg(long, value_name = "秒", requires = "from_shares")]
+        wait: Option<u64>,
+        /// 不做新恢复码的抄写校验（非交互/自动化运行 --from-shares 时必须显式给出）
+        #[arg(long, requires = "from_shares")]
+        skip_recovery_check: bool,
         #[arg(long)]
         json: bool,
     },
@@ -257,20 +275,27 @@ pub enum Cmd {
     ///
     /// 例：nexus publish web --port 8080 --proto http --env OPENAI_BASE_URL=http://{addr}/v1
     ///
+    /// 一台主机多端口的应用（如 Sunshine/Moonlight）发布成端口组：
+    /// nexus publish moonlight --ports 47984/tcp,47989/tcp,48010/tcp,47998-48000/udp
+    /// 别的设备经完整节点或 Android VPN 按 <本机>.internal:<端口> 访问，只放行组里的端口。
+    ///
     /// 你自己的设备默认可以使用；agent 和网页登录需要授权 svc.connect@<设备>/svc/<名字>。
-    /// 使用方：nexus connect <设备>/<名字>。
+    /// 使用方：nexus connect <设备>/<名字>（端口组加 --port <端口>）。
     Publish {
-        /// 服务的名字（字母、数字、- 和 _）
+        /// 服务或端口组的名字（字母、数字、- 和 _）
         name: String,
         /// 服务在本机监听的端口
-        #[arg(long)]
-        port: u16,
+        #[arg(long, required_unless_present = "ports", conflicts_with = "ports")]
+        port: Option<u16>,
+        /// 发布成多端口服务组（R159）：逗号分隔，写成 <端口>/tcp、<端口>/udp 或 <起>-<止>/udp，可以写多次；每组最多 128 个端口
+        #[arg(long, value_name = "端口/协议,…", conflicts_with_all = ["proto", "env"])]
+        ports: Vec<String>,
         /// 服务在本机监听的地址
         #[arg(long, default_value = "127.0.0.1")]
         host: std::net::IpAddr,
         /// 协议，告诉使用方怎么用：tcp、http，udp（经完整节点按名字访问，M11.5），远程桌面是 vnc 或 rdp
-        #[arg(long, default_value = "tcp")]
-        proto: String,
+        #[arg(long)]
+        proto: Option<String>,
         /// 使用方需要的环境变量，值里的 {addr} 换成使用方访问服务的地址；可以写多次
         #[arg(long, value_name = "名字=值")]
         env: Vec<String>,
@@ -288,12 +313,23 @@ pub enum Cmd {
     /// 例：nexus connect home/web --listen 127.0.0.1:8080
     ///
     /// 不需要任何密钥：目标设备按你的身份判定。
+    ///
+    /// 访客（不在网络里）用临时分享链接连原始 TCP 服务（R161）：
+    /// nexus connect --share '<分享链接>' --listen 127.0.0.1:2222
+    /// 链接只授权到那一个服务，有效期、次数、撤销由分享设备判定；不需要常驻程序。
     Connect {
         /// <设备>/<服务>
-        target: String,
+        #[arg(required_unless_present = "share", conflicts_with = "share")]
+        target: Option<String>,
+        /// 端口组里的一个 TCP 端口（R159）；此时 target 写 <设备>/<端口组>
+        #[arg(long)]
+        port: Option<u16>,
         /// 在本机这个地址上监听，每个连接各自接到服务
         #[arg(long, value_name = "地址:端口")]
         listen: Option<String>,
+        /// 临时分享链接（https://…/#share=… 或 nexus://share#share=…）：以访客身份连到被分享的服务
+        #[arg(long, value_name = "分享链接")]
+        share: Option<String>,
     },
     /// 在本机浏览器里打开一个设备发布的网页服务，直到按 Ctrl-C
     ///
@@ -464,6 +500,19 @@ pub enum Cmd {
     Recovery {
         #[command(subcommand)]
         cmd: RecoveryCmd,
+    },
+    /// 在本机 127.0.0.1 上打开网页管理界面（R158），给没有桌面的主机用；和桌面版是同一套界面。
+    ///
+    /// 每次启动生成新的随机令牌，只在这里打印一次登录链接，用过即失效；按 Ctrl-C 结束后会话失效。
+    /// 远程主机：ssh -L <端口>:127.0.0.1:<端口> 主机（两端端口相同），再在本地浏览器打开链接。
+    /// 不能以 agent 身份运行。
+    Ui {
+        /// 监听地址，只能是本机回环地址；端口 0 表示自动挑选
+        #[arg(long, value_name = "地址:端口", default_value = "127.0.0.1:0")]
+        listen: String,
+        /// 管理界面页面所在目录（含 index.html），默认找 NEXUS_UI_DIR 或可执行文件旁的 share/nexus/management
+        #[arg(long, value_name = "目录")]
+        dir: Option<PathBuf>,
     },
     /// 登记、列出、撤销用于网页登录的通行密钥
     Web {
@@ -747,9 +796,13 @@ pub enum ShareCmd {
         /// 分享工作区里的文件或目录，格式 <工作区>:/<路径>
         #[arg(long, value_name = "工作区:/路径")]
         drive: Option<String>,
-        /// 分享本机已发布的网页服务（--proto http）
+        /// 分享本机已发布的服务：网页服务（--proto http）在访客页面里打开；其他 TCP 服务（vnc、ssh、rdp、tcp 等，R160、R161）
+        /// 访客在浏览器里看 VNC（默认只读观看），或用 nexus connect --share 在桌面上连接；UDP 服务暂不能分享
         #[arg(long, value_name = "服务名")]
         service: Option<String>,
+        /// 允许访客操作被分享的 VNC 远程桌面（键盘、鼠标、剪贴板）；不加时分享设备拦下这些输入，只能观看
+        #[arg(long, requires = "service")]
+        allow_input: bool,
         /// 分享本机正在运行的终端会话（访客只读观看）
         #[arg(long, value_name = "会话名")]
         terminal: Option<String>,
@@ -787,6 +840,11 @@ pub enum RecoveryCmd {
     Confirm {
         #[arg(long)]
         json: bool,
+    },
+    /// 恢复码门限分片（R162）：分发、查看就位、持片设备放片确认
+    Shares {
+        #[command(subcommand)]
+        cmd: recovery_shares_cli::SharesCmd,
     },
 }
 
@@ -1761,7 +1819,9 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         }
         Cmd::Status { node: Some(n), json } => (CtlRequest::RemoteStatus { node: n.clone() }, *json),
         // 这里是非交互的入口（交互式见 run_recovery_interactive）：抄写校验必须显式跳过（R144）。
-        Cmd::Init { skip_recovery_check: false, .. } | Cmd::RotateRoot { skip_recovery_check: false, .. } => {
+        Cmd::Init { skip_recovery_check: false, .. }
+        | Cmd::RotateRoot { skip_recovery_check: false, .. }
+        | Cmd::Recover { from_shares: true, skip_recovery_check: false, .. } => {
             let fix = skip_recovery_fix(cmd);
             let line = json!({
                 "error": "recovery_check_required",
@@ -1772,7 +1832,9 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             return EXIT_USAGE;
         }
         Cmd::Init { name, json, .. } => (CtlRequest::Init { name: name.clone() }, *json),
-        Cmd::Recover { code, json } => (CtlRequest::Recover { code: code.clone() }, *json),
+        Cmd::Recover { from_shares: true, wait, json, .. } => return recovery_shares_cli::run_recover(*wait, *json, ctl, sink).await,
+        Cmd::Recover { code, json, .. } => (CtlRequest::Recover { code: code.clone().unwrap_or_default() }, *json),
+        Cmd::Recovery { cmd: RecoveryCmd::Shares { cmd } } => return recovery_shares_cli::run_shares(cmd, ctl, sink).await,
         Cmd::RotateRoot { json, .. } => (CtlRequest::RootRotate, *json),
         Cmd::Recovery { cmd: RecoveryCmd::Confirm { json } } => {
             let mut buf = Vec::new();
@@ -1793,7 +1855,17 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             Ok(request) => request,
             Err(message) => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", message),
         },
-        Cmd::Publish { name, port, host, proto, env, json } => {
+        Cmd::Publish { name, ports, host, json, .. } if !ports.is_empty() => {
+            match nexus_net_core::port_group::parse_ports(ports.iter().map(String::as_str)) {
+                Ok(ports) => (CtlRequest::PublishGroup { name: name.clone(), host: *host, ports }, *json),
+                Err(message) => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &message),
+            }
+        }
+        Cmd::Publish { name, port, host, proto, env, json, .. } => {
+            let Some(port) = port else {
+                return fail(sink, EXIT_INVALID_INPUT, "invalid_input", "需要 --port（服务）或 --ports（端口组）");
+            };
+            let proto = proto.clone().unwrap_or_else(|| "tcp".into());
             let mut pairs = Vec::new();
             for kv in env {
                 match kv.split_once('=') {
@@ -1802,16 +1874,18 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 }
             }
             let addr = std::net::SocketAddr::new(*host, *port);
-            (CtlRequest::Publish { name: name.clone(), addr, proto: proto.clone(), env: pairs }, *json)
+            (CtlRequest::Publish { name: name.clone(), addr, proto, env: pairs }, *json)
         }
         Cmd::Unpublish { name, json } => (CtlRequest::Unpublish { name: name.clone() }, *json),
-        Cmd::Connect { target, listen } => {
+        Cmd::Connect { share: Some(link), listen, .. } => return Box::pin(share_guest::run(link, listen.as_deref(), sink)).await,
+        Cmd::Connect { target, listen, port, .. } => {
+            let target = target.as_deref().unwrap_or_default();
             let Some((node, name)) = target.split_once('/').filter(|(n, s)| !n.is_empty() && !s.is_empty()) else {
                 return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &format!("服务的路径应为 <设备>/<服务>：{target}"));
             };
             return match listen {
-                None => connect_stdio(ctl, node, name, stdin, sink).await,
-                Some(addr) => connect_listen(ctl, node, name, addr, sink).await,
+                None => connect_stdio(ctl, node, name, *port, stdin, sink).await,
+                Some(addr) => connect_listen(ctl, node, name, *port, addr, sink).await,
             };
         }
         Cmd::Route { cmd: RouteCmd::Add { domain, domain_exact, cidr, reject, via, adaptive, socks5, policy, json, .. } } => {
@@ -2092,7 +2166,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             };
         }
         Cmd::Mcp => return mcp(ctl, stdin, sink).await,
-        Cmd::SshConfig | Cmd::SshProxy { .. } | Cmd::SessionHold { .. } | Cmd::ProtocolVersion | Cmd::Web { cmd: WebCmd::Serve { .. } } => {
+        Cmd::SshConfig | Cmd::SshProxy { .. } | Cmd::SessionHold { .. } | Cmd::ProtocolVersion | Cmd::Ui { .. } | Cmd::Web { cmd: WebCmd::Serve { .. } } => {
             return fail(sink, EXIT_USAGE, "usage", "这条命令只能由 nexus 程序直接运行")
         }
         Cmd::Agent { cmd: AgentCmd::Issue { label, grants, asks, ttl, json, .. } } => {
@@ -2169,7 +2243,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             };
             (CtlRequest::HardwareCapture { node_id: id, hint: hint.clone(), kind: k }, *json)
         }
-        Cmd::Share { cmd: ShareCmd::Create { drive, service, terminal, ttl, max_uses, page, json } } => {
+        Cmd::Share { cmd: ShareCmd::Create { drive, service, allow_input, terminal, ttl, max_uses, page, json } } => {
             let Some(ttl_ms) = parse_ttl(ttl) else {
                 return fail(sink, EXIT_USAGE, "usage", &format!("--ttl 的格式应为 数字加单位（s、m、h、d），例如 1h：{ttl}"));
             };
@@ -2179,6 +2253,9 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                         return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &format!("工作区路径应写成 <工作区>:/<路径>：{d}"));
                     };
                     nexus_wire::ShareTarget::Drive { ws: ws.to_string(), path: format!("/{p}") }
+                }
+                (None, Some(s), None) if *allow_input => {
+                    nexus_wire::ShareTarget::Tcp { name: s.clone(), proto: String::new(), view_only: false }
                 }
                 (None, Some(s), None) => nexus_wire::ShareTarget::Service { name: s.clone() },
                 (None, None, Some(t)) => nexus_wire::ShareTarget::Terminal { session: t.clone() },
@@ -2327,6 +2404,11 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         | CtlResponse::Tun(_)
         | CtlResponse::LocalNetwork(_)
         | CtlResponse::DnsProbed(_)
+        | CtlResponse::ServiceGroups { .. }
+        | CtlResponse::RecoverySharesCreated(_)
+        | CtlResponse::RecoverySharesStatus(_)
+        | CtlResponse::RecoveryShareRequests(_)
+        | CtlResponse::RecoverFromShares(_)
         | CtlResponse::Drive(_) => {
             return fail(sink, EXIT_INTERNAL, "internal", "常驻程序的回应无法理解")
         }
@@ -2492,12 +2574,26 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                         "id": r.id,
                         "url": r.url,
                         "kind": r.target.kind_str(),
+                        "proto": share_proto(&r.target),
+                        "view_only": share_view_only(&r.target),
                         "expires_at_ms": r.expires_at.0,
                         "max_uses": r.max_uses,
                     })
                 )
             } else {
-                format!("分享已创建（编号 {}）：\n  {}\n", r.id, r.url)
+                let mut text = format!("分享已创建（编号 {}）：\n  {}\n", r.id, r.url);
+                if let nexus_wire::ShareTarget::Tcp { proto, view_only, .. } = &r.target {
+                    if proto == "vnc" {
+                        let mode = if *view_only { "只读观看（键盘、鼠标、剪贴板由本机拦下）" } else { "允许操作" };
+                        text.push_str(&format!("访客可以在浏览器里直接看远程桌面：{mode}。\n"));
+                    }
+                    text.push_str(&format!(
+                        "访客也可以在装了 Nexus 的电脑上运行：nexus connect --share '<上面的链接>' --listen 127.0.0.1:<端口>\n\
+                         链接就是只授权到这个服务的临时凭据，撤销：nexus share revoke {}\n",
+                        r.id
+                    ));
+                }
+                text
             }
         }
         CtlResponse::Shares(list) => {
@@ -2588,7 +2684,8 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         }
         CtlResponse::RootRotated(r) => {
             let _ = call(ctl, CtlRequest::RecoveryAck { code: None }).await;
-            let v = json!({
+            let reshare = stale_shares_hint(ctl).await;
+            let mut v = json!({
                 "schema": JSON_SCHEMA,
                 "old_root": nexus_core_proto::NodeId(r.old_root.0).to_string(),
                 "new_root": nexus_core_proto::NodeId(r.new_root.0).to_string(),
@@ -2598,12 +2695,16 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 "unreachable": r.unreachable,
                 "recovery_check": "skipped",
             });
+            if let Some(hint) = &reshare {
+                v["recovery_shares"] = json!({ "stale": true, "next_step": hint });
+            }
             if json {
                 doc(v)
             } else {
                 format!(
-                    "{}\n已按 --skip-recovery-check 跳过抄写校验；保存好之后可以用 `nexus recovery confirm` 补做确认。\n",
-                    rotate_code_text(&r)
+                    "{}\n已按 --skip-recovery-check 跳过抄写校验；保存好之后可以用 `nexus recovery confirm` 补做确认。\n{}",
+                    rotate_code_text(&r),
+                    reshare.map(|h| format!("{h}\n")).unwrap_or_default()
                 )
             }
         }
@@ -3178,6 +3279,23 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                     RouteExplanation::AppDefault { outbound, captured, .. } => {
                         outbound_json(outbound, json!({ "rule": null, "captured": captured }))
                     }
+                    RouteExplanation::Device { device, port, tcp_group, udp_group, groups, error } => json!({
+                        "outbound": match (error, tcp_group, udp_group) {
+                            (Some(_), _, _) => "unknown",
+                            (None, None, None) => "reject",
+                            _ => "nexus",
+                        },
+                        "rule": null,
+                        "device": device,
+                        "port": port,
+                        "tcp_group": tcp_group,
+                        "udp_group": udp_group,
+                        "groups": groups.iter().map(|g| json!({
+                            "name": g.name,
+                            "ports": g.ports.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                        })).collect::<Vec<_>>(),
+                        "error": error,
+                    }),
                 };
                 let mut v = v;
                 v["schema"] = json!(JSON_SCHEMA);
@@ -3191,8 +3309,9 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 let line = match &e {
                     RouteExplanation::Service { device, service } => format!("{target} → 经 Nexus 到 {device} 上的服务 {service}"),
                     RouteExplanation::BadInternalName => {
-                        format!("{target} → 不可用：.{SERVICE_SUFFIX} 的名字应当是 <服务>.<设备>.{SERVICE_SUFFIX}")
+                        format!("{target} → 不可用：.{SERVICE_SUFFIX} 的名字应当是 <服务>.<设备>.{SERVICE_SUFFIX} 或 <设备>.{SERVICE_SUFFIX}")
                     }
+                    RouteExplanation::Device { .. } => nexus_runtime::port_groups::explain_text(target, &e).unwrap_or_default(),
                     RouteExplanation::Rule { index, rule } => {
                         format!("{target} → {}（全局第 {index} 条规则：{}）", rule.outbound, rule.matcher)
                     }
@@ -3228,12 +3347,46 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         CtlResponse::Published { path } => {
             if json {
                 doc(json!({ "schema": JSON_SCHEMA, "path": path }))
+            } else if let Cmd::Publish { ports, .. } = cmd {
+                match path.split_once('/') {
+                    // 端口组（R159）：没有单一的服务地址，按设备地址和端口访问。
+                    Some((node, _)) if !ports.is_empty() => format!(
+                        "已发布端口组 {path}。其他设备经完整节点或 Android VPN 访问 {node}.{SERVICE_SUFFIX}:<组内端口>，\
+                         或 nexus connect {path} --port <组内 TCP 端口>；组外端口一律拒绝\n"
+                    ),
+                    _ => format!("已发布 {path}。其他设备：nexus connect {path}\n"),
+                }
             } else {
                 format!("已发布 {path}。其他设备：nexus connect {path}\n")
             }
         }
         CtlResponse::Services { node, services } => {
+            // 端口组（R159）：另问一次；对方版本较旧或问不到时当作没有。
+            let groups = match call(ctl, CtlRequest::ServiceGroups { node: node.clone() }).await {
+                Ok(CtlResponse::ServiceGroups { groups, .. }) => groups,
+                _ => Vec::new(),
+            };
+            let group_text = |out: &mut String| {
+                for g in &groups {
+                    out.push_str(&format!(
+                        "{node}/{:<20} 端口组 {}（按 {node}.{SERVICE_SUFFIX}:<端口> 访问）\n",
+                        g.name,
+                        nexus_net_core::port_group::format_ports(&g.ports)
+                    ));
+                }
+            };
             if json {
+                let group_list: Vec<Value> = groups
+                    .iter()
+                    .map(|g| {
+                        json!({
+                            "name": g.name,
+                            "path": format!("{node}/{}", g.name),
+                            "dns": format!("{node}.{SERVICE_SUFFIX}"),
+                            "ports": g.ports.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                        })
+                    })
+                    .collect();
                 let list: Vec<Value> = services
                     .iter()
                     .map(|s| {
@@ -3247,8 +3400,8 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                         })
                     })
                     .collect();
-                doc(json!({ "schema": JSON_SCHEMA, "node": node, "services": list }))
-            } else if services.is_empty() {
+                doc(json!({ "schema": JSON_SCHEMA, "node": node, "services": list, "groups": group_list }))
+            } else if services.is_empty() && groups.is_empty() {
                 format!("{node} 上没有你能用的服务\n")
             } else {
                 let mut out = String::new();
@@ -3258,6 +3411,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                         out.push_str(&format!("    {k}={v}\n"));
                     }
                 }
+                group_text(&mut out);
                 out
             }
         }
@@ -3382,6 +3536,14 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 },
                 _ => None,
             };
+            // 恢复码门限分片（R162）：管理设备的就位情况、持片设备的本机一片；agent 与旧版本常驻程序没有。
+            let shares = match cmd {
+                Cmd::Status { node: None, .. } => match call(ctl, CtlRequest::RecoverySharesStatus).await {
+                    Ok(CtlResponse::RecoverySharesStatus(st)) => Some(st),
+                    _ => None,
+                },
+                _ => None,
+            };
             // 本机网段与监听端口自检（R149）：只在查看本机时。
             let local = match cmd {
                 Cmd::Status { node: None, .. } => match call(ctl, CtlRequest::LocalNetwork).await {
@@ -3404,6 +3566,9 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 if let Some(rec) = &recovery {
                     v["recovery"] = recovery_json(rec);
                 }
+                if let Some(st) = &shares {
+                    recovery_shares_cli::apply_status_json(&mut v, st);
+                }
                 if let Some(l) = &local {
                     v["local_network"] = local_network_json(l);
                 }
@@ -3424,6 +3589,9 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 }
                 if let Some(rec) = &recovery {
                     out.push_str(&format!("  {}\n", recovery_text(rec)));
+                }
+                if let Some(st) = &shares {
+                    out.push_str(&recovery_shares_cli::status_text(st));
                 }
                 if let Some(l) = &local {
                     out.push_str(&local_network_text(l));
@@ -3566,6 +3734,23 @@ fn share_status_label(status: ShareStatus) -> &'static str {
     }
 }
 
+/// 分享的服务协议（R160、R161）：网页服务是 http，原始 TCP 服务是创建时的协议，其他分享没有。
+fn share_proto(t: &nexus_wire::ShareTarget) -> Option<&str> {
+    match t {
+        nexus_wire::ShareTarget::Service { .. } => Some("http"),
+        nexus_wire::ShareTarget::Tcp { proto, .. } => Some(proto),
+        _ => None,
+    }
+}
+
+/// 访客是否只能观看：文件、网页服务、终端分享一直只读；原始 TCP 服务只有只读的 VNC 是。
+fn share_view_only(t: &nexus_wire::ShareTarget) -> bool {
+    match t {
+        nexus_wire::ShareTarget::Tcp { view_only, .. } => *view_only,
+        _ => true,
+    }
+}
+
 fn shares_json(list: &[ShareRecord], now: Timestamp) -> String {
     let items: Vec<Value> = list
         .iter()
@@ -3573,6 +3758,8 @@ fn shares_json(list: &[ShareRecord], now: Timestamp) -> String {
             json!({
                 "id": s.id,
                 "kind": s.target.kind_str(),
+                "proto": share_proto(&s.target),
+                "view_only": share_view_only(&s.target),
                 "created_at_ms": s.created_at.0,
                 "expires_at_ms": s.expires_at.0,
                 "max_uses": s.max_uses,
@@ -4447,9 +4634,13 @@ async fn mcp<C: Ctl, R: AsyncRead + Unpin, K: Sink>(ctl: &C, stdin: &mut R, sink
 }
 
 /// 打开到服务的一条连接：等常驻程序确认，返回会话。
-async fn open_connect<C: Ctl>(ctl: &C, node: &str, name: &str) -> Result<CtlClient, (i32, &'static str, String)> {
+async fn open_connect<C: Ctl>(ctl: &C, node: &str, name: &str, port: Option<u16>) -> Result<CtlClient, (i32, &'static str, String)> {
+    let request = match port {
+        None => CtlRequest::Connect { node: node.to_string(), name: name.to_string() },
+        Some(port) => CtlRequest::ConnectGroup { node: node.to_string(), name: name.to_string(), port },
+    };
     let mut session = ctl
-        .open(CtlRequest::Connect { node: node.to_string(), name: name.to_string() })
+        .open(request)
         .await
         .map_err(|e| (EXIT_DAEMON_UNREACHABLE, "daemon_unreachable", format!("连不上本机的常驻程序（{e}）{DAEMON_HINT}")))?;
     match session.rx.recv().await {
@@ -4503,8 +4694,8 @@ async fn pipe<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(session: &mut CtlClie
 }
 
 /// `nexus connect <设备>/<服务>`：标准输入输出接到服务上。
-async fn connect_stdio<C: Ctl, R: AsyncRead + Unpin, K: Sink>(ctl: &C, node: &str, name: &str, stdin: &mut R, sink: &mut K) -> i32 {
-    let mut session = match open_connect(ctl, node, name).await {
+async fn connect_stdio<C: Ctl, R: AsyncRead + Unpin, K: Sink>(ctl: &C, node: &str, name: &str, port: Option<u16>, stdin: &mut R, sink: &mut K) -> i32 {
+    let mut session = match open_connect(ctl, node, name, port).await {
         Ok(s) => s,
         Err((code, kind, msg)) => return fail(sink, code, kind, &msg),
     };
@@ -4514,13 +4705,13 @@ async fn connect_stdio<C: Ctl, R: AsyncRead + Unpin, K: Sink>(ctl: &C, node: &st
 }
 
 /// `nexus connect <设备>/<服务> --listen <地址>`：本机每个连接各自接到服务，直到被中断。
-async fn connect_listen<C: Ctl, K: Sink>(ctl: &C, node: &str, name: &str, listen: &str, sink: &mut K) -> i32 {
+async fn connect_listen<C: Ctl, K: Sink>(ctl: &C, node: &str, name: &str, port: Option<u16>, listen: &str, sink: &mut K) -> i32 {
     let addr: std::net::SocketAddr = match listen.parse() {
         Ok(a) => a,
         Err(_) => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &format!("--listen 应当是 地址:端口：{listen}")),
     };
     // 先确认服务能用，再开始监听：名字写错时立即报错。
-    match open_connect(ctl, node, name).await {
+    match open_connect(ctl, node, name, port).await {
         Ok(probe) => drop(probe.tx.try_send(Input::CloseStdin)),
         Err((code, kind, msg)) => return fail(sink, code, kind, &msg),
     }
@@ -4530,7 +4721,7 @@ async fn connect_listen<C: Ctl, K: Sink>(ctl: &C, node: &str, name: &str, listen
     };
     let local = listener.local_addr().map(|a| a.to_string()).unwrap_or_else(|_| addr.to_string());
     sink.out(format!("{node}/{name} → {local}（按 Ctrl-C 停止）\n").as_bytes());
-    forward_forever(ctl, &listener, node, name).await
+    forward_forever(ctl, &listener, node, name, port).await
 }
 
 /// `nexus open`：服务的网址。给了路径就用它；否则用服务说明里第一个 `http://{addr}` 开头的值；都没有就是根路径。
@@ -4601,12 +4792,12 @@ async fn open_in_browser<C: Ctl, K: Sink>(ctl: &C, target: &str, port: Option<u1
             sink.err(format!("打不开浏览器（{e}）：在浏览器里手动打开上面的网址\n").as_bytes());
         }
     }
-    forward_forever(ctl, &listener, node, name).await
+    forward_forever(ctl, &listener, node, name, None).await
 }
 
 /// 先确认服务能用（存在、有授权、发布方的程序在运行），再读它的说明。
 async fn service_info<C: Ctl>(ctl: &C, node: &str, name: &str) -> Result<nexus_wire::ServiceInfo, (i32, &'static str, String)> {
-    let probe = open_connect(ctl, node, name).await?;
+    let probe = open_connect(ctl, node, name, None).await?;
     drop(probe.tx.try_send(Input::CloseStdin));
     let info = match call(ctl, CtlRequest::Services { node: node.to_string() }).await {
         Ok(CtlResponse::Services { services, .. }) => services.into_iter().find(|s| s.name == name),
@@ -4620,7 +4811,7 @@ async fn service_info<C: Ctl>(ctl: &C, node: &str, name: &str) -> Result<nexus_w
 }
 
 /// 本机端口上的每个连接各自接到服务，直到被中断。
-async fn forward_forever<C: Ctl>(ctl: &C, listener: &tokio::net::TcpListener, node: &str, name: &str) -> i32 {
+async fn forward_forever<C: Ctl>(ctl: &C, listener: &tokio::net::TcpListener, node: &str, name: &str, port: Option<u16>) -> i32 {
     let conns = futures_util::stream::FuturesUnordered::new();
     tokio::pin!(conns);
     loop {
@@ -4628,7 +4819,7 @@ async fn forward_forever<C: Ctl>(ctl: &C, listener: &tokio::net::TcpListener, no
             accepted = listener.accept() => {
                 let Ok((socket, _)) = accepted else { continue };
                 conns.push(async move {
-                    let Ok(mut session) = open_connect(ctl, node, name).await else { return };
+                    let Ok(mut session) = open_connect(ctl, node, name, port).await else { return };
                     let (mut rd, mut wr) = socket.into_split();
                     pipe(&mut session, &mut rd, &mut wr).await;
                 });
@@ -4729,7 +4920,7 @@ async fn run_with_services<C: Ctl, K: Sink>(ctl: &C, uses: &[String], secrets: &
             return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &format!("服务的路径应为 <设备>/<服务>：{target}"));
         };
         // 先确认服务能用（存在、有授权、本机程序在运行），再读它的说明。
-        match open_connect(ctl, node, name).await {
+        match open_connect(ctl, node, name, None).await {
             Ok(probe) => drop(probe.tx.try_send(Input::CloseStdin)),
             Err((code, kind, msg)) => return fail(sink, code, kind, &msg),
         }
@@ -4768,7 +4959,7 @@ async fn run_with_services<C: Ctl, K: Sink>(ctl: &C, uses: &[String], secrets: &
                 accepted = listener.accept() => {
                     let Ok((socket, _)) = accepted else { continue };
                     conns.push(async move {
-                        let Ok(mut session) = open_connect(ctl, node, name).await else { return };
+                        let Ok(mut session) = open_connect(ctl, node, name, None).await else { return };
                         let (mut rd, mut wr) = socket.into_split();
                         pipe(&mut session, &mut rd, &mut wr).await;
                     });
@@ -5119,9 +5310,16 @@ fn skip_recovery_fix(cmd: &Cmd) -> String {
             }
             f
         }
+        Cmd::Recover { wait, .. } => {
+            let mut f = "nexus recover --from-shares --skip-recovery-check".to_string();
+            if let Some(w) = wait {
+                f.push_str(&format!(" --wait {w}"));
+            }
+            f
+        }
         _ => "nexus rotate-root --skip-recovery-check".to_string(),
     };
-    if matches!(cmd, Cmd::Init { json: true, .. } | Cmd::RotateRoot { json: true, .. }) {
+    if matches!(cmd, Cmd::Init { json: true, .. } | Cmd::RotateRoot { json: true, .. } | Cmd::Recover { json: true, .. }) {
         fix.push_str(" --json");
     }
     fix
@@ -5139,7 +5337,7 @@ fn init_code_text(name: &str, code: &str) -> String {
     )
 }
 
-fn rotate_code_text(r: &nexus_wire::RootRotateReport) -> String {
+pub(crate) fn rotate_code_text(r: &nexus_wire::RootRotateReport) -> String {
     format!(
         "已轮换网络根密钥（名册版本 {}，已通知 {} 台设备）。\n\n新恢复码（只显示这一次；旧恢复码已失效）：\n  {}\n\n{OFFLINE_SAVE_HINT}\n",
         r.roster_version, r.pushed, r.recovery_code
@@ -5197,11 +5395,20 @@ pub async fn run_recovery_interactive<C: Ctl, K: Sink>(
     sink: &mut K,
     ask: &mut dyn FnMut(&str) -> Option<String>,
 ) -> i32 {
-    const ATTEMPTS: usize = 5;
+    if let Cmd::Recover { from_shares: true, wait, .. } = cmd {
+        // R162：先收集分片；收齐、接管并轮换之后，新恢复码和 rotate-root 一样回填确认。
+        match recovery_shares_cli::collect(ctl, *wait).await {
+            recovery_shares_cli::Collected::Done(r) => {
+                let shown = format!("{}{}", recovery_shares_cli::recovered_text(&r), rotate_code_text(&r.rotated));
+                return confirm_recovery_interactive(cmd, &shown, ctl, sink, ask).await;
+            }
+            other => return recovery_shares_cli::fail_collected(sink, other),
+        }
+    }
     let req = match cmd {
         Cmd::Init { name, .. } => CtlRequest::Init { name: name.clone() },
         Cmd::RotateRoot { .. } => CtlRequest::RootRotate,
-        _ => return fail(sink, EXIT_USAGE, "usage", "只有 init 和 rotate-root 需要抄写校验"),
+        _ => return fail(sink, EXIT_USAGE, "usage", "只有 init、rotate-root 和 recover --from-shares 需要抄写校验"),
     };
     let shown = match call(ctl, req).await {
         Err(e) => {
@@ -5212,6 +5419,36 @@ pub async fn run_recovery_interactive<C: Ctl, K: Sink>(
         Ok(CtlResponse::RootRotated(r)) => rotate_code_text(&r),
         Ok(_) => return fail(sink, EXIT_INTERNAL, "internal", "常驻程序的回应无法理解"),
     };
+    confirm_recovery_interactive(cmd, &shown, ctl, sink, ask).await
+}
+
+/// 根轮换后旧分片已失效时的提示（R162）；没有分发过或不是管理设备时为空。
+async fn stale_shares_hint<C: Ctl>(ctl: &C) -> Option<String> {
+    match call(ctl, CtlRequest::RecoverySharesStatus).await {
+        Ok(CtlResponse::RecoverySharesStatus(nexus_wire::recovery_shares::RecoverySharesStatus {
+            distribution: Some(d), ..
+        })) if d.stale => {
+            let names: Vec<&str> = d.holders.iter().map(|h| h.name.as_str()).collect();
+            Some(format!(
+                "原来分发的恢复分片已随旧根失效：重新分发 `nexus recovery shares create --threshold {} --to {}`",
+                d.threshold,
+                names.join(",")
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// 显示新恢复码、清屏、要求回填确认（R144）。`shown` 是要显示的恢复码说明。
+async fn confirm_recovery_interactive<C: Ctl, K: Sink>(
+    cmd: &Cmd,
+    shown: &str,
+    ctl: &C,
+    sink: &mut K,
+    ask: &mut dyn FnMut(&str) -> Option<String>,
+) -> i32 {
+    const ATTEMPTS: usize = 5;
+    let shown = shown.to_string();
     let mut transcript = String::new();
     let say = |sink: &mut K, transcript: &mut String, text: &str| {
         sink.out(text.as_bytes());
@@ -5276,6 +5513,9 @@ pub async fn run_recovery_interactive<C: Ctl, K: Sink>(
     if matches!(cmd, Cmd::Init { .. }) {
         done.push('\n');
         done.push_str(INIT_NEXT_STEP);
+    }
+    if let Some(hint) = stale_shares_hint(ctl).await {
+        done.push_str(&format!("{hint}\n"));
     }
     sink.out(done.as_bytes());
     0
@@ -5718,6 +5958,8 @@ mod tests {
             json!({
                 "id": "s_active",
                 "kind": "service",
+                "proto": "http",
+                "view_only": true,
                 "created_at_ms": 1_000,
                 "expires_at_ms": 9_000,
                 "max_uses": null,

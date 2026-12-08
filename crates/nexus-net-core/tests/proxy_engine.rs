@@ -40,8 +40,12 @@ fn default_outbound_never_overrides_internal_or_explicit_rules() {
         }
     );
     assert_eq!(
-        decide_with_default(&Target::parse("bad.internal:80").unwrap(), &rules, &default),
+        decide_with_default(&Target::parse("a.b.bad.internal:80").unwrap(), &rules, &default),
         Decision::BadInternalName
+    );
+    assert_eq!(
+        decide_with_default(&Target::parse("home.internal:47984").unwrap(), &rules, &default),
+        Decision::Device { device: "home".into() }
     );
     assert_eq!(
         decide_with_default(&Target::parse("api.blocked.example:443").unwrap(), &rules, &default),

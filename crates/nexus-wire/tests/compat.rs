@@ -188,6 +188,21 @@ fn request_samples() -> Vec<(&'static str, Request)> {
                 signature: postcard::from_bytes(&[0; 64]).unwrap(),
             },
         )),
+
+        Request::SvcGroups,
+        Request::SvcGroupConnect { name: "moonlight".into(), port: 47984 },
+        Request::SvcGroupDatagram { name: "moonlight".into(), port: 47998 },
+
+        Request::RecoveryShareStore(Box::new(nexus_wire::recovery_shares::RecoveryShareParcel {
+            manifest: share_manifest(),
+            index: 1,
+            share: nexus_core_proto::recovery_share::SealedShare { ephemeral: key(5).public(), sealed: vec![1, 2, 3] },
+        })),
+        Request::RecoveryShareDrop { set_id: [6; 16] },
+        Request::RecoveryShareRequest { request_id: [7; 16] },
+
+        Request::SessionAttachVerified { name: "main".into(), create: false, size: size(),
+            expected: Some(SessionIncarnation { boot: [7; 16], generation: 9 }) },
     ];
     all.into_iter()
         .map(|r| {
@@ -236,10 +251,28 @@ fn request_samples() -> Vec<(&'static str, Request)> {
                 Request::NodeProfile => "request.node_profile",
                 Request::EnrollmentApproverInbox => "request.enrollment_approver_inbox",
                 Request::EnrollmentApproverDecide(_) => "request.enrollment_approver_decide",
+                Request::SvcGroups => "request.svc_groups",
+                Request::SvcGroupConnect { .. } => "request.svc_group_connect",
+                Request::SvcGroupDatagram { .. } => "request.svc_group_datagram",
+                Request::RecoveryShareStore(_) => "request.recovery_share_store",
+                Request::RecoveryShareDrop { .. } => "request.recovery_share_drop",
+                Request::RecoveryShareRequest { .. } => "request.recovery_share_request",
+                Request::SessionAttachVerified { .. } => "request.session_attach_verified",
             };
             (name, r)
         })
         .collect()
+}
+
+fn share_manifest() -> nexus_core_proto::recovery_share::SignedShareManifest {
+    nexus_core_proto::recovery_share::ShareManifest {
+        set_id: [6; 16],
+        root: key(1).public(),
+        threshold: 2,
+        holders: vec![NodeId([2; 32]), NodeId([3; 32]), NodeId([4; 32])],
+        created_at: Timestamp(9),
+    }
+    .sign(&key(1))
 }
 
 fn service_health() -> ServiceHealth {
@@ -342,6 +375,19 @@ fn response_samples() -> Vec<(&'static str, Response)> {
             roster_version: Some(3),
             delivered: true,
         },
+
+        Response::SvcGroups(vec![ServiceGroupInfo {
+            name: "moonlight".into(),
+            ports: nexus_net_core::port_group::parse_ports(["47984/tcp,47998-48000/udp"]).unwrap(),
+        }]),
+
+        Response::RecoveryShare(nexus_wire::recovery_shares::RecoveryShareReply::Released {
+            manifest: share_manifest(),
+            index: 2,
+            share: nexus_core_proto::recovery_share::SealedShare { ephemeral: key(5).public(), sealed: vec![4, 5] },
+        }),
+
+        Response::SessionAttachedVerified(SessionIncarnation { boot: [7; 16], generation: 9 }),
     ];
     all.into_iter()
         .map(|r| {
@@ -375,6 +421,9 @@ fn response_samples() -> Vec<(&'static str, Response)> {
                 Response::NodeProfile(_) => "response.node_profile",
                 Response::EnrollmentApproverInbox(_) => "response.enrollment_approver_inbox",
                 Response::EnrollmentApproverDecided { .. } => "response.enrollment_approver_decided",
+                Response::SvcGroups(_) => "response.svc_groups",
+                Response::RecoveryShare(_) => "response.recovery_share",
+                Response::SessionAttachedVerified(_) => "response.session_attached_verified",
             };
             (name, r)
         })
@@ -494,6 +543,15 @@ fn encoded_samples() -> BTreeMap<&'static str, Vec<u8>> {
         unavailable: Some("android".into()),
     }));
     out.insert("response.managed_state_runtime_unavailable", postcard::to_allocvec(&unavailable).unwrap());
+    // 19.18（R160、R161）：原始 TCP 服务的临时分享，`ShareTarget::Tcp` 追加在末尾。
+    let tcp_share = Response::ShareOpened(ShareInfo {
+        id: "05060708".into(),
+        device: "home".into(),
+        target: ShareTarget::Tcp { name: "desktop".into(), proto: "vnc".into(), view_only: true },
+        expires_at: Timestamp(500),
+        remaining_uses: Some(1),
+    });
+    out.insert("response.share_opened_tcp", postcard::to_allocvec(&tcp_share).unwrap());
     for (n, r) in response_samples() {
         out.insert(n, postcard::to_allocvec(&r).unwrap());
     }

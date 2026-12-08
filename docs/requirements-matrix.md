@@ -2,7 +2,7 @@
 
 > **需求定义和实现状态唯一来源：[FEATURES.md](../FEATURES.md)**。本页快照同步截至 2026-12-02，基于 [main@`77c288c`](https://github.com/medivhc/nexus-next/commit/77c288c) 及特性分支 `feat/local-proxy-engine-clash-rs`。Issue 与 PR 后续有变动时应同步更新本表。**“已实现/已合入”不等于所有平台的真实设备验收通过。**
 
-当前登记 **151 条需求**，其中 **151 条已实现**（R113 未使用，R136–R141 为在途 PR #78 预留编号）。R163（管理端七大分区导航与总览）见 [规格与验收](feature-points/management-ui-shell.md)。R142–R143（本地代理引擎 `clash-rs` 托管与 Android 后台保活引导）验收记录见 [本地代理引擎规格与验收](feature-points/local-proxy-engine.md)。R126–R135（连通性韧性）见 [PR #72 设计](design-relay-mesh.md)、[PR #75 实现](https://github.com/medivhc/nexus-next/pull/75)（[#76](https://github.com/medivhc/nexus-next/pull/76) 修网页体积）与 [功能点与验收](feature-points/relay-mesh.md)。R124–R125 的实现与验证见 [PR #71](https://github.com/medivhc/nexus-next/pull/71)。Product V1 的 R119–R121 已在 [PR #65](https://github.com/medivhc/nexus-next/pull/65) 合入，设备审批入网与发现服务 R122–R123 设计见 [PR #66](https://github.com/medivhc/nexus-next/pull/66)、实现与端到端验收已在 [PR #67](https://github.com/medivhc/nexus-next/pull/67) 合入 `main@c150f07`（官方生产托管发现服务尚未部署）。各环境的状态见 [Product V1 验收记录](feature-points/Product-v1-acceptance.md) 与 [设备审批入网规格与验收](feature-points/device-enrollment-discovery.md)。R95–R99（M12.1 命令行与 MCP、M12.2 网页、M12.3 Android）已实现，见 [#51](https://github.com/medivhc/nexus-next/issues/51)；R116–R118（M12.4 审批补齐与 Vault 注入进程）见 [#57](https://github.com/medivhc/nexus-next/pull/57)；R114、R115（M13.1 网页服务的 WebSocket 和流式回应）见 [#58](https://github.com/medivhc/nexus-next/pull/58)；跨平台/真机验收仍见 [#43](https://github.com/medivhc/nexus-next/issues/43)。
+当前登记 **163 条需求**，其中 **157 条已实现**、**6 条待实现**（R136–R141，见 [功能点与验收](feature-points/agent-phone.md)；R113 未使用）。R163（管理端七大分区导航与总览）见 [规格与验收](feature-points/management-ui-shell.md)。R142–R143（本地代理引擎 `clash-rs` 托管与 Android 后台保活引导）验收记录见 [本地代理引擎规格与验收](feature-points/local-proxy-engine.md)。R126–R135（连通性韧性）见 [PR #72 设计](design-relay-mesh.md)、[PR #75 实现](https://github.com/medivhc/nexus-next/pull/75)（[#76](https://github.com/medivhc/nexus-next/pull/76) 修网页体积）与 [功能点与验收](feature-points/relay-mesh.md)。R124–R125 的实现与验证见 [PR #71](https://github.com/medivhc/nexus-next/pull/71)。Product V1 的 R119–R121 已在 [PR #65](https://github.com/medivhc/nexus-next/pull/65) 合入，设备审批入网与发现服务 R122–R123 设计见 [PR #66](https://github.com/medivhc/nexus-next/pull/66)、实现与端到端验收已在 [PR #67](https://github.com/medivhc/nexus-next/pull/67) 合入 `main@c150f07`（官方生产托管发现服务尚未部署）。各环境的状态见 [Product V1 验收记录](feature-points/Product-v1-acceptance.md) 与 [设备审批入网规格与验收](feature-points/device-enrollment-discovery.md)。R95–R99（M12.1 命令行与 MCP、M12.2 网页、M12.3 Android）已实现，见 [#51](https://github.com/medivhc/nexus-next/issues/51)；R116–R118（M12.4 审批补齐与 Vault 注入进程）见 [#57](https://github.com/medivhc/nexus-next/pull/57)；R114、R115（M13.1 网页服务的 WebSocket 和流式回应）见 [#58](https://github.com/medivhc/nexus-next/pull/58)；跨平台/真机验收仍见 [#43](https://github.com/medivhc/nexus-next/issues/43)。
 
 [PR #46](https://github.com/medivhc/nexus-next/pull/46) 报告在 Android 14 AOSP 模拟器完成双应用分流与切网 E2E，已于 2026-11-29 合入 `main`（`tools/android_proxy_e2e.py`）；这是模拟器结果，真机仍待验。代码完成、PR 合并、测试执行、实机通过是四件不同的事；不能互相替代。
 
@@ -159,6 +159,17 @@
 | R134 | 连通性诊断与结构化事件 | 已实现 | - | [#72](https://github.com/medivhc/nexus-next/pull/72)（设计）、[#75](https://github.com/medivhc/nexus-next/pull/75)（实现） | `PASS(sim)`、`PASS(real)`。 |
 | R135 | LAN Gateway 与经网关入网 | 已实现 | - | [#72](https://github.com/medivhc/nexus-next/pull/72)（设计）、[#75](https://github.com/medivhc/nexus-next/pull/75)（实现） | `PASS(sim)`（断网隔离）、`PASS(real)`（流程）。多主机局域网广播 `NOT_RUN`。 |
 
+## Agent 增强：手机作为信任根、感官与遥控台（R136–R141）
+
+| 需求 | 功能 | 实现状态 | 相关 Issue | 相关 PR | 验收边界与备注 |
+| --- | --- | --- | --- | --- | --- |
+| R136 | 审批与询问的推送唤醒 | 待实现 | [#77](https://github.com/medivhc/nexus-next/issues/77) | — | 需求已定义。真实 FCM 送达需带 Google Play 服务的设备（redroid 无 GMS）；官方推送中继未部署。 |
+| R137 | 生物识别确认的硬件签名审批 | 待实现 | [#77](https://github.com/medivhc/nexus-next/issues/77) | — | 需求已定义。StrongBox 需真机。 |
+| R138 | Vault 秘密按本人签名释放 | 待实现 | [#77](https://github.com/medivhc/nexus-next/issues/77) | — | 需求已定义，依赖 R137。 |
+| R139 | `ask_human` 结构化询问 | 待实现 | [#77](https://github.com/medivhc/nexus-next/issues/77) | — | 需求已定义。 |
+| R140 | Android 上的 agent 收件箱 | 待实现 | [#77](https://github.com/medivhc/nexus-next/issues/77) | — | 需求已定义。 |
+| R141 | Android 按次调用的手机传感器 | 待实现 | [#77](https://github.com/medivhc/nexus-next/issues/77) | — | 需求已定义。真实摄像头与麦克风需真机。 |
+
 ## 本地代理引擎与 Android 后台保活（R142–R143）
 
 | 编号 | 需求 | 状态 | Issue | PR | 验收与限制 |
@@ -205,3 +216,14 @@
 | R154 | 常驻程序启动参数与待重启状态远程只读（协议 19.14） | 已实现 | 实测 A2 | 同上 | `PASS(sim)`、`PASS(real)`；真实 systemd 下替换二进制判定 `NOT_RUN`。[验收](feature-points/managed-node-enhancements.md) |
 | R155 | Android VPN DNS 解析探测（含私人 DNS 警告） | 已实现 | 实测 C6a | 同上 | 核心探测 `PASS(sim)`；Android 外壳 `NOT_RUN`，真机 `BLOCKED(real-device)`。[验收](feature-points/android-dns-terminal.md) |
 | R156 | 管理界面终端标签（Android 与桌面共用） | 已实现 | 实测 C7 | 同上 | 终端桥单测、管理页严格 CSP `PASS(chromium)`；Android 外壳 `NOT_RUN`，真机 `BLOCKED(real-device)`。[验收](feature-points/android-dns-terminal.md) |
+
+## 实测需求补齐（R157–R162，第三批）
+
+| R | 需求 | 状态 | 来源 | 分支 | 验收 |
+| --- | --- | --- | --- | --- | --- |
+| R157 | 管理界面补齐：规则编辑、Vault 页、网络参数页 | 已实现 | 实测 A1 | `b3-a1` | 管理 IPC `PASS(real)`、管理页 `PASS(chromium)`、`tools/nexus_ui_check.py` 产品路径 `PASS(real)`；Tauri / Android 外壳 `NOT_RUN`；Stitch 稿设计待更新。[验收](feature-points/management-ui-completion.md) |
+| R158 | 无头主机本机网页入口 `nexus ui`（一次性令牌、Host/Origin 校验、agent 隔离） | 已实现 | 实测 A1 | 同上 | 安全红线真实二进制 `PASS(real)`；`ssh -L` 远程访问 `NOT_RUN`；发布包未附带页面文件。[验收](feature-points/management-ui-completion.md) |
+| R159 | 设备级 `<设备>.internal` 地址与多端口服务组（协议 19.17） | 已实现 | 实测 C6b | `b3-c6b` | 发布/校验/列出、SOCKS5/HTTP 入口组内放行与组外拒绝、按组授权与审计、`route explain` `PASS(sim)`、`PASS(real)`；Linux 完整节点 TUN 组内 TCP/UDP 与组外拒绝 `PASS(real)`；旧版本对方单测 `PASS(sim)`；Android VPN 外壳与真实 Sunshine/Moonlight 串流 `NOT_RUN`，真机 `BLOCKED(real-device)`。[验收](feature-points/device-port-groups.md) |
+| R160 | 临时分享原始 TCP 服务：浏览器直连 VNC（默认只读，分享设备拦输入；协议 19.18） | 已实现 | 实测 C5 | `b3-c5` | `PASS(sim)`、`PASS(real)`（`crates/nexus-cli/tests/share_tcp.rs`）；访客页 `PASS(chromium)`（tools/web-e2e）；网页 SSH 终端未做（后续需求）；真实 VNC 服务端经只读过滤 `NOT_RUN`。[验收](feature-points/share-tcp-services.md) |
+| R161 | 原始 TCP 服务分享的访客引导：`nexus connect --share`、三档落地页、管理界面新建服务分享 | 已实现 | 实测 C5 | `b3-c5` | 真实二进制访客 `PASS(real)`（`--local-only`）；落地页、管理界面 `PASS(chromium)`；公网锚点中继与 Windows/macOS `NOT_RUN`；手机 App 承接未做（后续需求）。[验收](feature-points/share-tcp-services.md) |
+| R162 | 管理身份高可用：恢复码 k-of-n 门限分片（默认 2-of-3）、持片主人本机确认放片、收集后接管并轮换根（协议 19.19） | 已实现 | 实测 A3.2 | `b3-a32` | `PASS(sim)`、`PASS(real)`（`crates/nexus-cli/tests/recovery_shares.rs`）；真实二进制伪终端旅程 `PASS(real)`（`tools/recovery_shares_pty_check.py`，`--local-only`）；跨公网放片 `NOT_RUN`；管理界面未做（设计待更新）。[验收](feature-points/recovery-shares.md) |

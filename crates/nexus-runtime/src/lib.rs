@@ -29,7 +29,7 @@ use nexus_sys::{Cmd, Proc, ProcEvent, Pty, PtyEvent, System};
 use nexus_term_proto::{Action as TermAction, ClientId, Event as TermEvent, Session as TermSession, DEFAULT_WINDOW};
 use nexus_wire::{
     hex_encode, AddrHints, AgentCredential, AnchorReport, NewCredential, WebDevice, WebEnrollReport, WebKeyInfo, AgentInfo, AgentIssueReport, AuditRecord, ClientMsg, CtlRequest, CtlResponse, ErrorCode, ExecEvent, ExecResult, ExecSpec, InitReport,
-    Input, JoinCode, SessionFrame, ListEntry, MembershipReport, Request, RequestHeader, Response, ServiceInfo, SessionInfo, Size, StatusReport,
+    Input, JoinCode, SessionFrame, ListEntry, MembershipReport, Request, RequestHeader, Response, ServiceInfo, SessionIncarnation, SessionInfo, Size, StatusReport,
     RouteExplanation, WireError, WIRE_VERSION,
 };
 mod approval;
@@ -53,7 +53,9 @@ pub use managed_policy::{
 use flow_diagnostics::{FlowObservations, FlowTrace, SelectedPath};
 use nexus_wire::flow::{FlowOutcome, FlowProtocol};
 mod proxy_udp;
+pub mod port_groups;
 mod recovery;
+mod recovery_shares;
 mod service_health;
 mod share;
 mod vault;
@@ -96,7 +98,7 @@ pub fn ctl_session(req: CtlRequest, agent: Option<AgentCredential>) -> (CtlCall,
 enum Dispatch {
     Reply(Response),
     Exec(ExecSpec),
-    Session { name: String, create: bool, size: Size, guard: Option<Box<SessionGuard>> },
+    Session { name: String, create: bool, size: Size, binding: SessionBinding, guard: Option<Box<SessionGuard>> },
     Pipe { addr: std::net::SocketAddr, name: String },
     Datagram { addr: std::net::SocketAddr, name: String },
     ServiceHealth { peer: NodeId, name: String },
@@ -115,6 +117,8 @@ enum Dispatch {
     DrivePush { ws: String, head: [u8; 32], count: u32 },
     WebEnroll { token: [u8; 16], credential: NewCredential },
     ShareSession { name: String, size: Size, token: [u8; 16], expires_at: Timestamp },
+    /// 访客经临时分享连原始 TCP 服务（R160、R161）：撤销或到期时断开，只读时过滤 VNC 输入。
+    SharePipe { addr: std::net::SocketAddr, name: String, token: [u8; 16], expires_at: Timestamp, view_only: bool },
     /// 命中 `ask` 授权（M12.1）：等本人裁决之后再继续处理这个请求。
     Ask { peer: NodeId, header: Box<RequestHeader>, body: Box<Request>, action: Action },
 }
@@ -177,9 +181,25 @@ enum SessCmd {
     Kill,
 }
 
+#[derive(Clone, Copy)]
+enum SessionBinding {
+    Legacy,
+    Verified(Option<SessionIncarnation>),
+}
+
+impl SessionBinding {
+    fn expected(self) -> Option<SessionIncarnation> {
+        match self {
+            Self::Legacy => None,
+            Self::Verified(expected) => expected,
+        }
+    }
+}
+
 /// 节点上一个终端会话的句柄。会话本身由一个独立的任务驱动。
 struct SessionHandle {
     cmd: mpsc::UnboundedSender<SessCmd>,
+    incarnation: SessionIncarnation,
     created_at: Timestamp,
     clients: Rc<Cell<u32>>,
     size: Rc<Cell<Size>>,
@@ -188,6 +208,7 @@ struct SessionHandle {
 /// 请 `run` 启动的一个新会话任务。
 struct NewSession<P> {
     name: String,
+    incarnation: SessionIncarnation,
     pty: P,
     size: Size,
     cmds: mpsc::UnboundedReceiver<SessCmd>,
@@ -468,7 +489,7 @@ fn required_action(body: &Request, node: &str) -> Result<Option<Action>, WireErr
             }
             return required_action(body, node);
         }
-        Request::SessionAttach { name, .. } => ("term.session.attach", Some(name)),
+        Request::SessionAttach { name, .. } | Request::SessionAttachVerified { name, .. } => ("term.session.attach", Some(name)),
         Request::SessionList => ("term.session.list", None),
         Request::SessionKill { name } => ("term.session.kill", Some(name)),
         Request::SvcList | Request::DriveInfo | Request::VaultPush { .. } | Request::VaultPull => ("node.info", None),
@@ -500,6 +521,10 @@ fn required_action(body: &Request, node: &str) -> Result<Option<Action>, WireErr
                 resource: ResourcePath::parse(&format!("{node}/svc/{name}")).map_err(|_| internal("本机不在名册里"))?,
             }));
         }
+        Request::SvcGroups => ("node.info", None),
+        Request::SvcGroupConnect { name, .. } | Request::SvcGroupDatagram { name, .. } => {
+            return port_groups::group_action(name, node).map(Some);
+        }
         Request::ExitConnect { .. } | Request::ExitDatagram { .. } => {
             return Ok(Some(Action {
                 capability: Capability::parse("net.exit").expect("内置能力名合法"),
@@ -520,7 +545,10 @@ fn required_action(body: &Request, node: &str) -> Result<Option<Action>, WireErr
         | Request::ApprovalList
         | Request::ApprovalDecide { .. }
         | Request::ApprovalRevokeGrants { .. }
-        | Request::ApprovalRules => {
+        | Request::ApprovalRules
+        | Request::RecoveryShareStore(_)
+        | Request::RecoveryShareDrop { .. }
+        | Request::RecoveryShareRequest { .. } => {
             return Ok(None)
         }
     };
@@ -697,6 +725,9 @@ pub struct Node<T, S: System> {
     push_tx: mpsc::UnboundedSender<NodeId>,
     push_rx: RefCell<Option<mpsc::UnboundedReceiver<NodeId>>>,
     sessions: RefCell<BTreeMap<String, SessionHandle>>,
+    // Generated on first registration so session-free nodes do not consume randomness.
+    session_epoch: Cell<Option<[u8; 16]>>,
+    session_generation: Cell<u64>,
     next_client: Cell<ClientId>,
     spawn_tx: mpsc::UnboundedSender<NewSession<S::Pty>>,
     spawn_rx: RefCell<Option<mpsc::UnboundedReceiver<NewSession<S::Pty>>>>,
@@ -704,6 +735,8 @@ pub struct Node<T, S: System> {
     web_enrolls: RefCell<HashMap<[u8; 16], PendingWebEnroll>>,
     /// 本机发布的服务（M3.1）。
     services: RefCell<Vec<PublishedService>>,
+    /// 本机发布的多端口服务组与看到的别的设备的组（R159）。
+    port_groups: port_groups::GroupState,
     // Per-runtime revision tokens: a restarted daemon invalidates every stale preview.
     local_service_revisions: RefCell<BTreeMap<String, NodeId>>,
     service_health: service_health::HealthState,
@@ -760,6 +793,8 @@ pub struct Node<T, S: System> {
     connectivity: RefCell<connectivity::ConnectivityState>,
     /// 同机归属、运行时能力标签与本机入口（R148、R149）。
     host_labels: RefCell<host_labels::HostLabels>,
+    /// 恢复码门限分片（R162）：放片请求与收集会话，只在内存里。
+    recovery_shares: RefCell<recovery_shares::SharesState>,
 }
 
 impl<T: Transport, S: System> Node<T, S> {
@@ -783,6 +818,7 @@ impl<T: Transport, S: System> Node<T, S> {
         let (spawn_tx, spawn_rx) = mpsc::unbounded_channel();
         let services = load::<_, Vec<PublishedService>>(&system, KEY_SERVICES)?.unwrap_or_default();
         let service_health = service_health::HealthState::load(&system)?;
+        let port_groups = port_groups::GroupState::load(&system)?;
         let managed_policy = managed_policy::ManagedPolicyState::load(&system)?;
         let routes = managed_policy.routes();
         let default_outbound = load::<_, Outbound>(&system, KEY_DEFAULT_OUTBOUND)?
@@ -848,9 +884,12 @@ impl<T: Transport, S: System> Node<T, S> {
             tun_tx,
             tun_rx: RefCell::new(Some(tun_rx)),
             services: RefCell::new(services),
+            port_groups,
             local_service_revisions: RefCell::new(BTreeMap::new()),
             service_health,
             sessions: RefCell::default(),
+            session_epoch: Cell::new(None),
+            session_generation: Cell::new(0),
             next_client: Cell::new(1),
             spawn_tx,
             spawn_rx: RefCell::new(Some(spawn_rx)),
@@ -866,6 +905,7 @@ impl<T: Transport, S: System> Node<T, S> {
             pending_join: RefCell::new(None),
             push_tx,
             push_rx: RefCell::new(Some(push_rx)),
+            recovery_shares: RefCell::default(),
         })
     }
 
@@ -1180,13 +1220,16 @@ impl<T: Transport, S: System> Node<T, S> {
             Dispatch::Reply(r) => r,
             Dispatch::Ask { .. } => Response::Error(internal("审批之后不会再要求审批")),
             Dispatch::Exec(spec) => return self.serve_exec(stream, spec).await,
-            Dispatch::Session { name, create, size, guard } => {
-                return self.serve_session(stream, &name, create, size, guard).await
+            Dispatch::Session { name, create, size, binding, guard } => {
+                return self.serve_session(stream, &name, create, size, binding, guard).await
             }
             Dispatch::ShareSession { name, size, token, expires_at } => {
                 return self.serve_share_session(stream, &name, size, token, expires_at).await
             }
             Dispatch::Pipe { addr, name } => return self.serve_pipe(stream, addr, &name).await,
+            Dispatch::SharePipe { addr, name, token, expires_at, view_only } => {
+                return self.serve_share_pipe(stream, addr, &name, token, expires_at, view_only).await
+            }
             Dispatch::Datagram { addr, name } => return self.serve_datagram(stream, addr, &name).await,
             Dispatch::ServiceHealth { peer, name } => return self.serve_health(stream, peer, &name).await,
             Dispatch::Managed { peer, request, minor } => self.handle_managed_request_from(peer, request, minor).await
@@ -1294,6 +1337,13 @@ impl<T: Transport, S: System> Node<T, S> {
             }
             return Dispatch::EnrollmentApproverDecide { peer, vote };
         }
+        // 恢复码门限分片（R162）：只接受名册里的设备身份，自己判定并记审计。
+        if matches!(
+            body,
+            Request::RecoveryShareStore(_) | Request::RecoveryShareDrop { .. } | Request::RecoveryShareRequest { .. }
+        ) {
+            return Dispatch::Reply(self.handle_recovery_share_rpc(&roster, peer, &header.principal, body));
+        }
         if let Request::Managed(request) = body {
             if !matches!(header.principal, Principal::Device) {
                 return Dispatch::Reply(Response::Error(err(ErrorCode::Denied, "设备管理要求设备身份")));
@@ -1334,7 +1384,12 @@ impl<T: Transport, S: System> Node<T, S> {
             Request::Exec(spec) | Request::ExecWithReason { spec, .. } => return Dispatch::Exec(spec),
             Request::SessionAttach { name, create, size } => {
                 let guard = Some(Box::new(SessionGuard::new(peer, header.principal.clone(), action)));
-                return Dispatch::Session { name, create, size, guard };
+                return Dispatch::Session { name, create, size, binding: SessionBinding::Legacy, guard };
+            }
+            Request::SessionAttachVerified { name, create, size, expected } => {
+                // Same preflight, scoped approval and live revocation guard as manual attach.
+                let guard = Some(Box::new(SessionGuard::new(peer, header.principal.clone(), action)));
+                return Dispatch::Session { name, create, size, binding: SessionBinding::Verified(expected), guard };
             }
             Request::SessionList => Response::Sessions(self.session_list(|p| principal_sees(&roster, &header.principal, p))),
             Request::SvcList => Response::Services(self.service_list(&me, |a| principal_may(&roster, &header.principal, a))),
@@ -1384,16 +1439,32 @@ impl<T: Transport, S: System> Node<T, S> {
                     Err(e) => Response::Error(e),
                 }
             }
+            Request::SvcGroups | Request::SvcGroupConnect { .. } | Request::SvcGroupDatagram { .. } => {
+                match self.dispatch_group(&me, &roster, &header.principal, &body) {
+                    Some(Ok(port_groups::GroupDispatch::Pipe { addr, name })) => return Dispatch::Pipe { addr, name },
+                    Some(Ok(port_groups::GroupDispatch::Datagram { addr, name })) => return Dispatch::Datagram { addr, name },
+                    Some(Err(resp)) => resp,
+                    None => Response::Error(internal("端口组请求没有被处理")),
+                }
+            }
             Request::SvcConnect { name } => match self.services.borrow().iter().find(|s| s.name == name).map(|s| (s.addr, s.proto == "udp")) {
                 Some((_, true)) => Response::Error(err(
                     ErrorCode::InvalidInput,
                     format!("{me} 上的服务 {name} 是 UDP 服务：经完整节点按名字访问（{name}.{me}.internal）"),
                 )),
                 Some((addr, false)) => return Dispatch::Pipe { addr, name },
+                None if self.port_groups.has(&name) => Response::Error(err(
+                    ErrorCode::InvalidInput,
+                    format!("{me} 上的 {name} 是多端口服务组：用 {me}.internal 按端口访问，或 nexus connect {me}/{name} --port <端口>"),
+                )),
                 None => Response::Error(err(ErrorCode::NotFound, format!("{me} 上没有发布服务 {name}"))),
             },
             Request::SvcDatagram { name } => match self.services.borrow().iter().find(|s| s.name == name) {
                 Some(s) if s.proto == "udp" => return Dispatch::Datagram { addr: s.addr, name },
+                None if self.port_groups.has(&name) => Response::Error(err(
+                    ErrorCode::InvalidInput,
+                    format!("{me} 上的 {name} 是多端口服务组：用 {me}.internal 按端口访问"),
+                )),
                 Some(s) => Response::Error(err(ErrorCode::InvalidInput, format!("{me} 上的服务 {name} 是 {}，不是 UDP 服务", s.proto))),
                 None => Response::Error(err(ErrorCode::NotFound, format!("{me} 上没有发布服务 {name}"))),
             },
@@ -1741,6 +1812,9 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::VaultGet { name } => {
                 self.vault_get(&name, agent_ref).await.map(|value| CtlResponse::VaultValue { name, value })
             }
+            CtlRequest::VaultGrantSet { name, devices, version } => {
+                self.vault_grant_set(name, devices, version, agent_ref).await.map(CtlResponse::VaultPut)
+            }
             CtlRequest::VaultList => self.vault_list(agent_ref).map(CtlResponse::VaultList),
             CtlRequest::VaultRm { name } => self.vault_rm(&name, agent_ref).await.map(|()| CtlResponse::Ok),
             CtlRequest::VaultSync => self.vault_sync().await.map(CtlResponse::VaultList),
@@ -1749,7 +1823,12 @@ impl<T: Transport, S: System> Node<T, S> {
             }
             CtlRequest::AnchorSet { url } => self.anchor_set(url).await.map(CtlResponse::Anchor),
             CtlRequest::Connectivity(req) => self.ctl_connectivity(req).await,
-            CtlRequest::Connect { node, name } => return self.connect(&node, &name, agent, server).await,
+            CtlRequest::Connect { node, name } => return self.connect(&node, &name, None, agent, server).await,
+            CtlRequest::ConnectGroup { node, name, port } => return self.connect(&node, &name, Some(port), agent, server).await,
+            CtlRequest::PublishGroup { name, host, ports } => self.publish_group(name, host, ports).map(|path| CtlResponse::Published { path }),
+            CtlRequest::ServiceGroups { node } => {
+                self.remote_groups(&node, agent_ref).await.map(|(node, groups)| CtlResponse::ServiceGroups { node, groups })
+            }
             CtlRequest::Publish { name, addr, proto, env } => self.publish(name, addr, proto, env).map(|path| CtlResponse::Published { path }),
             CtlRequest::Unpublish { name } => self.unpublish(&name).map(|()| CtlResponse::Ok),
             CtlRequest::LocalServiceRegistrations => Ok(CtlResponse::LocalServiceRegistrations(self.local_service_registrations())),
@@ -1786,7 +1865,10 @@ impl<T: Transport, S: System> Node<T, S> {
             }))),
             CtlRequest::ExitShow => Ok(CtlResponse::Exit { enabled: self.exit_enabled.get() }),
             CtlRequest::RouteList => Ok(CtlResponse::Routes(self.routes.borrow().rules.clone())),
-            CtlRequest::RouteExplain { target } => self.route_explain(&target).map(CtlResponse::Explained),
+            CtlRequest::RouteExplain { target } => match self.route_explain(&target) {
+                Ok(RouteExplanation::Device { device, port, .. }) => Ok(CtlResponse::Explained(self.explain_device(&device, port).await)),
+                other => other.map(CtlResponse::Explained),
+            },
             CtlRequest::RouteImport { rules, replace } => {
                 self.route_import(rules, replace).map(|(total, audit)| CtlResponse::RouteImported { total, audit })
             }
@@ -1795,6 +1877,9 @@ impl<T: Transport, S: System> Node<T, S> {
             }
             CtlRequest::RouteRemoveIfUnchanged { index, expected } => {
                 self.route_remove_if_unchanged(index, expected).map(|(total, audit)| CtlResponse::RouteImported { total, audit })
+            }
+            CtlRequest::RouteReplaceIfUnchanged { index, rule, expected } => {
+                self.route_replace_if_unchanged(index, rule, expected).map(|(total, audit)| CtlResponse::RouteImported { total, audit })
             }
             CtlRequest::RouteRollback => self.route_rollback().map(|()| CtlResponse::Ok),
             CtlRequest::RouteAudit => {
@@ -1808,7 +1893,10 @@ impl<T: Transport, S: System> Node<T, S> {
                 .map(|(index, warnings)| CtlResponse::RouteAppAdded { index, warnings }),
             CtlRequest::RouteAppRm { index } => self.route_app_rm(index).map(|()| CtlResponse::Ok),
             CtlRequest::RouteAppList => Ok(CtlResponse::RouteApps(self.app_domain_routes())),
-            CtlRequest::RouteExplainApp { target, app } => self.route_explain_app(&target, &app).map(CtlResponse::Explained),
+            CtlRequest::RouteExplainApp { target, app } => match self.route_explain_app(&target, &app) {
+                Ok(RouteExplanation::Device { device, port, .. }) => Ok(CtlResponse::Explained(self.explain_device(&device, port).await)),
+                other => other.map(CtlResponse::Explained),
+            },
             CtlRequest::DnsRuleAdd { rule } => self.dns_rule_add(rule).map(|()| CtlResponse::Ok),
             CtlRequest::DnsRuleRm { id } => self.dns_rule_rm(&id).map(|()| CtlResponse::Ok),
             CtlRequest::DnsRuleList => Ok(CtlResponse::DnsRules(self.dns_rules.borrow().rules.clone())),
@@ -1877,6 +1965,15 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::RouteDefaultSet { outbound } => self.route_default_set(outbound).map(CtlResponse::DefaultOutbound),
             CtlRequest::RecoveryStatus => self.recovery_status().map(CtlResponse::RecoveryReadiness),
             CtlRequest::RecoveryAck { code } => self.recovery_ack(code.as_deref()).map(CtlResponse::RecoveryReadiness),
+            CtlRequest::RecoverySharesCreate { threshold, to } => {
+                self.recovery_shares_create(threshold, &to).await.map(CtlResponse::RecoverySharesCreated)
+            }
+            CtlRequest::RecoverySharesStatus => self.recovery_shares_status().map(CtlResponse::RecoverySharesStatus),
+            CtlRequest::RecoverySharesRequests => self.recovery_share_requests().map(CtlResponse::RecoveryShareRequests),
+            CtlRequest::RecoverySharesDecide { id, release } => {
+                self.recovery_share_decide(&id, release).map(CtlResponse::RecoveryShareRequests)
+            }
+            CtlRequest::RecoverFromShares => self.recover_from_shares().await.map(CtlResponse::RecoverFromShares),
             CtlRequest::NodeProfile => Ok(CtlResponse::NodeProfile(self.node_profile())),
             CtlRequest::HostGroupSet { label } => self.ctl_host_group_set(label),
             CtlRequest::LocalNetwork => Ok(CtlResponse::LocalNetwork(self.local_network())),
@@ -1925,6 +2022,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 | CtlRequest::AnchorShow
                 | CtlRequest::Connectivity(_)
                 | CtlRequest::Publish { .. }
+                | CtlRequest::PublishGroup { .. }
                 | CtlRequest::Unpublish { .. }
                 | CtlRequest::LocalServiceRegistrations
                 | CtlRequest::LocalServiceRemove { .. }
@@ -1935,6 +2033,8 @@ impl<T: Transport, S: System> Node<T, S> {
                 | CtlRequest::RouteAppRm { .. }
                 | CtlRequest::RouteAppendIfUnchanged { .. }
                 | CtlRequest::RouteRemoveIfUnchanged { .. }
+                | CtlRequest::RouteReplaceIfUnchanged { .. }
+                | CtlRequest::VaultGrantSet { .. }
                 | CtlRequest::RouteDefaultSet { .. }
                 | CtlRequest::UnifiedRoutesSet { .. }
                 | CtlRequest::UnifiedRoutesStatus
@@ -1969,6 +2069,11 @@ impl<T: Transport, S: System> Node<T, S> {
                 | CtlRequest::DiscoveryMigrate { .. }
                 | CtlRequest::RecoveryStatus
                 | CtlRequest::RecoveryAck { .. }
+                | CtlRequest::RecoverySharesCreate { .. }
+                | CtlRequest::RecoverySharesStatus
+                | CtlRequest::RecoverySharesRequests
+                | CtlRequest::RecoverySharesDecide { .. }
+                | CtlRequest::RecoverFromShares
         );
         if admin {
             return Err(err(ErrorCode::Denied, "agent 不能执行管理操作"));
@@ -2679,7 +2784,7 @@ impl<T: Transport, S: System> Node<T, S> {
                     }
                 }
             };
-            futures_util::future::join(self.serve_session(far, &name, create, size, guard), client).await;
+            futures_util::future::join(self.serve_session(far, &name, create, size, SessionBinding::Legacy, guard), client).await;
             return;
         }
         let body = Request::SessionAttach { name, create, size };
@@ -2775,8 +2880,8 @@ impl<T: Transport, S: System> Node<T, S> {
         let expires = tokio::time::Instant::now() + Duration::from_millis(left);
         let (rd, mut wr) = tokio::io::split(stream);
         let mut reader = FrameReader::new(rd);
-        let cmd = match self.open_session(name, false, size) {
-            Ok(cmd) => cmd,
+        let cmd = match self.open_session(name, false, size, None) {
+            Ok((cmd, _)) => cmd,
             Err(e) => {
                 let _ = write_response(&mut wr, &Response::Error(e)).await;
                 let _ = wr.shutdown().await;
@@ -2844,6 +2949,7 @@ impl<T: Transport, S: System> Node<T, S> {
         name: &str,
         create: bool,
         size: Size,
+        binding: SessionBinding,
         guard: Option<Box<SessionGuard>>,
     ) {
         let mut epoch = self.roster_epoch.subscribe();
@@ -2853,8 +2959,8 @@ impl<T: Transport, S: System> Node<T, S> {
         });
         let (rd, mut wr) = tokio::io::split(stream);
         let mut reader = FrameReader::new(rd);
-        let cmd = match self.open_session(name, create, size) {
-            Ok(cmd) => cmd,
+        let (cmd, incarnation) = match self.open_session(name, create, size, binding.expected()) {
+            Ok(session) => session,
             Err(e) => {
                 let _ = write_response(&mut wr, &Response::Error(e)).await;
                 let _ = wr.shutdown().await;
@@ -2865,7 +2971,11 @@ impl<T: Transport, S: System> Node<T, S> {
         let client = self.next_client.get();
         self.next_client.set(client + 1);
         let (tx, mut out) = mpsc::unbounded_channel();
-        if cmd.send(SessCmd::Attach { client, size, tx }).is_err() || write_response(&mut wr, &Response::Ok).await.is_err() {
+        let response = match binding {
+            SessionBinding::Legacy => Response::Ok,
+            SessionBinding::Verified(_) => Response::SessionAttachedVerified(incarnation),
+        };
+        if cmd.send(SessCmd::Attach { client, size, tx }).is_err() || write_response(&mut wr, &response).await.is_err() {
             let _ = cmd.send(SessCmd::Event(TermEvent::Detach { client }));
             return;
         }
@@ -2921,12 +3031,22 @@ impl<T: Transport, S: System> Node<T, S> {
         let _ = tokio::time::timeout(PEER_SILENT, reader.drain()).await;
     }
 
-    /// 找到名为 `name` 的会话；不存在且 `create` 时启动一个新的。
-    fn open_session(&self, name: &str, create: bool, size: Size) -> Result<mpsc::UnboundedSender<SessCmd>, WireError> {
+    /// Select while the registration table is borrowed. Never resolve an expected
+    /// incarnation via a separate list-then-open check or create a replacement.
+    fn open_session(
+        &self,
+        name: &str,
+        create: bool,
+        size: Size,
+        expected: Option<SessionIncarnation>,
+    ) -> Result<(mpsc::UnboundedSender<SessCmd>, SessionIncarnation), WireError> {
         if let Some(h) = self.sessions.borrow().get(name) {
-            return Ok(h.cmd.clone());
+            if expected.is_some_and(|incarnation| incarnation != h.incarnation) {
+                return Err(err(ErrorCode::NotFound, format!("原终端会话 {name} 已不再存在")));
+            }
+            return Ok((h.cmd.clone(), h.incarnation));
         }
-        if !create {
+        if expected.is_some() || !create {
             return Err(err(ErrorCode::NotFound, format!("没有会话 {name}")));
         }
         if !valid_segment(name) {
@@ -2938,25 +3058,48 @@ impl<T: Transport, S: System> Node<T, S> {
         self.start_session(name, pty, size, created_at)
     }
 
+    fn next_session_incarnation(&self) -> Result<SessionIncarnation, WireError> {
+        let generation = self.session_generation.get().checked_add(1).ok_or_else(|| internal("终端会话编号耗尽"))?;
+        self.session_generation.set(generation);
+        let boot = self.session_epoch.get().unwrap_or_else(|| {
+            let mut boot = [0; 16];
+            self.system.random(&mut boot);
+            self.session_epoch.set(Some(boot));
+            boot
+        });
+        Ok(SessionIncarnation { boot, generation })
+    }
+
+    /// Remove exactly the registration belonging to the completed driver.
+    fn remove_session(&self, name: &str, incarnation: SessionIncarnation) {
+        let mut sessions = self.sessions.borrow_mut();
+        if sessions.get(name).is_some_and(|h| h.incarnation == incarnation) {
+            sessions.remove(name);
+        }
+    }
+
     /// 把一个终端交给会话任务，登记到会话列表里。
-    fn start_session(&self, name: &str, pty: S::Pty, size: Size, created_at: Timestamp) -> Result<mpsc::UnboundedSender<SessCmd>, WireError> {
+    fn start_session(&self, name: &str, pty: S::Pty, size: Size, created_at: Timestamp) -> Result<(mpsc::UnboundedSender<SessCmd>, SessionIncarnation), WireError> {
+        let incarnation = self.next_session_incarnation()?;
         let (cmd, cmds) = mpsc::unbounded_channel();
         let clients = Rc::new(Cell::new(0));
         let current_size = Rc::new(Cell::new(size));
         self.sessions.borrow_mut().insert(
             name.to_string(),
-            SessionHandle { cmd: cmd.clone(), created_at, clients: clients.clone(), size: current_size.clone() },
+            SessionHandle { cmd: cmd.clone(), incarnation, created_at, clients: clients.clone(), size: current_size.clone() },
         );
-        let new = NewSession { name: name.to_string(), pty, size, cmds, clients, current_size };
+        let new = NewSession { name: name.to_string(), incarnation, pty, size, cmds, clients, current_size };
         if self.spawn_tx.send(new).is_err() {
-            self.sessions.borrow_mut().remove(name);
+            self.remove_session(name, incarnation);
             return Err(internal("节点正在关闭"));
         }
-        Ok(cmd)
+        Ok((cmd, incarnation))
     }
 
     /// 常驻程序启动时接管上一次运行留下的终端会话（M7.2）。
     async fn adopt_sessions(&self) {
+        // Re-discovered PTYs remain openable by name, but do not reuse a prior
+        // daemon's identity. Exact reconnect fails closed across daemon restart.
         for a in self.system.adopt_ptys().await {
             if self.sessions.borrow().contains_key(&a.name) || !valid_segment(&a.name) {
                 continue;
@@ -2967,7 +3110,7 @@ impl<T: Transport, S: System> Node<T, S> {
 
     /// 驱动一个会话：终端程序的输出交给状态机，状态机的动作发给客户端和终端。
     async fn run_session(&self, new: NewSession<S::Pty>) {
-        let NewSession { name, mut pty, size, mut cmds, clients, current_size } = new;
+        let NewSession { name, incarnation, mut pty, size, mut cmds, clients, current_size } = new;
         let mut live = LiveSession {
             term: TermSession::new(size, DEFAULT_WINDOW),
             clients: BTreeMap::new(),
@@ -2993,7 +3136,7 @@ impl<T: Transport, S: System> Node<T, S> {
             }
         }
         // 程序已经结束：不再接受新的客户端，等落后的客户端拿到最终屏幕和退出码。
-        self.sessions.borrow_mut().remove(&name);
+        self.remove_session(&name, incarnation);
         let linger = tokio::time::sleep(SESSION_LINGER);
         tokio::pin!(linger);
         while !live.clients.is_empty() {
@@ -3067,6 +3210,9 @@ impl<T: Transport, S: System> Node<T, S> {
                 return Err(err(ErrorCode::InvalidInput, format!("环境变量名 {k:?} 不合法")));
             }
         }
+        if self.port_groups.has(&name) {
+            return Err(err(ErrorCode::InvalidInput, format!("已经有叫 {name} 的端口组：服务和端口组不能重名")));
+        }
         let mut services = self.services.borrow_mut();
         if services.iter().any(|s| s.name == name) {
             return Err(err(ErrorCode::InvalidInput, format!("服务 {name} 已经发布了")));
@@ -3080,6 +3226,9 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     fn unpublish(&self, name: &str) -> Result<(), WireError> {
+        if self.unpublish_group(name)? {
+            return Ok(());
+        }
         // Clear the publisher's opt-in before the name can be published again.
         self.health_configure(name, None)?;
         let mut services = self.services.borrow_mut();
@@ -3165,6 +3314,97 @@ impl<T: Transport, S: System> Node<T, S> {
             return;
         }
         let _ = tokio::io::copy_bidirectional(&mut stream, &mut local).await;
+    }
+
+    /// 访客经临时分享连原始 TCP 服务（R160、R161）。和 `serve_pipe` 一样双向转发，另外：
+    /// 分享被撤销（名册纪元变化后重新检查）或到期时立即断开；`view_only` 时访客发来的字节经
+    /// [`nexus_net_core::rfb::ViewOnlyFilter`]，键盘、鼠标、剪贴板到不了 VNC 服务端，解析不了就断开。
+    async fn serve_share_pipe<St: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        mut stream: St,
+        addr: std::net::SocketAddr,
+        name: &str,
+        token: [u8; 16],
+        expires_at: Timestamp,
+        view_only: bool,
+    ) {
+        let mut epoch = self.roster_epoch.subscribe();
+        let left = expires_at.0.saturating_sub(self.system.now().0);
+        let expires = tokio::time::Instant::now() + Duration::from_millis(left);
+        let local = match self.system.tcp_connect(addr).await {
+            Ok(c) => c,
+            Err(e) => {
+                let failure = err(ErrorCode::Unreachable, format!("服务 {name} 的本机程序没有在运行（{e}）"));
+                let _ = write_response(&mut stream, &Response::Error(failure)).await;
+                let _ = stream.shutdown().await;
+                drain(&mut stream).await;
+                return;
+            }
+        };
+        if write_response(&mut stream, &Response::Ok).await.is_err() {
+            return;
+        }
+        let mut filter = view_only.then(nexus_net_core::rfb::ViewOnlyFilter::new);
+        let (mut guest_rd, mut guest_wr) = tokio::io::split(stream);
+        let (mut svc_rd, mut svc_wr) = tokio::io::split(local);
+        let mut from_guest = vec![0u8; 64 * 1024];
+        let mut from_svc = vec![0u8; 64 * 1024];
+        let (mut guest_open, mut svc_open) = (true, true);
+        while guest_open || svc_open {
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(expires) => break,
+                Ok(()) = epoch.changed() => {
+                    if !self.share_is_active(&token) {
+                        break;
+                    }
+                }
+                n = guest_rd.read(&mut from_guest), if guest_open => match n {
+                    Ok(0) | Err(_) => {
+                        guest_open = false;
+                        let _ = svc_wr.shutdown().await;
+                    }
+                    Ok(n) => {
+                        let bytes = match filter.as_mut() {
+                            Some(f) => match f.client(&from_guest[..n]) {
+                                Ok(b) => b,
+                                Err(_) => break,
+                            },
+                            None => from_guest[..n].to_vec(),
+                        };
+                        if !bytes.is_empty() && svc_wr.write_all(&bytes).await.is_err() {
+                            break;
+                        }
+                    }
+                },
+                n = svc_rd.read(&mut from_svc), if svc_open => match n {
+                    Ok(0) | Err(_) => {
+                        svc_open = false;
+                        let _ = guest_wr.shutdown().await;
+                    }
+                    Ok(n) => {
+                        if let Some(f) = filter.as_mut() {
+                            f.server(&from_svc[..n]);
+                            // 3.3 的认证方式到了以后，之前暂存的访客字节可能可以放行了。
+                            match f.client(&[]) {
+                                Ok(b) if !b.is_empty() => {
+                                    if svc_wr.write_all(&b).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(_) => break,
+                            }
+                        }
+                        if guest_wr.write_all(&from_svc[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                },
+            }
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(1), guest_wr.shutdown()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(1), svc_wr.shutdown()).await;
     }
 
     /// 别的设备经完整节点发给本机 UDP 服务的数据报（M11.5）：流上的帧和本机的 UDP 套接字互相转发。
@@ -3266,8 +3506,11 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     /// `nexus connect`：调用方一侧把命令行的输入送到服务，把服务的输出送回命令行。
-    async fn connect(&self, node: &str, name: &str, agent: Option<AgentCredential>, server: CtlServer) {
-        let body = Request::SvcConnect { name: name.to_string() };
+    async fn connect(&self, node: &str, name: &str, port: Option<u16>, agent: Option<AgentCredential>, server: CtlServer) {
+        let body = match port {
+            None => Request::SvcConnect { name: name.to_string() },
+            Some(port) => Request::SvcGroupConnect { name: name.to_string(), port },
+        };
         let device = match self.resolve_for(node, agent.as_ref()) {
             Ok(d) => d,
             Err(e) => {
@@ -3280,7 +3523,10 @@ impl<T: Transport, S: System> Node<T, S> {
                 Ok(_) => self.authorize_local_wait(agent.as_ref(), &body).await,
                 Err(e) => Err(e),
             };
-            let addr = check.and_then(|()| self.service_addr(name).ok_or_else(|| err(ErrorCode::NotFound, format!("本机没有发布服务 {name}"))));
+            let addr = check.and_then(|()| match port {
+                None => self.service_addr(name).ok_or_else(|| err(ErrorCode::NotFound, format!("本机没有发布服务 {name}"))),
+                Some(port) => self.group_target(&device.name, name, nexus_net_core::port_group::PortProto::Tcp, port),
+            });
             let addr = match addr {
                 Ok(a) => a,
                 Err(e) => {
@@ -3473,6 +3719,37 @@ impl<T: Transport, S: System> Node<T, S> {
         self.route_import(expected, true)
     }
 
+    /// 管理界面编辑规则（R157）：与新增同样的出口校验和冲突检查，只是替换第 `index` 条而不是追加。
+    fn route_replace_if_unchanged(
+        &self,
+        index: u32,
+        rule: Rule,
+        mut expected: Vec<Rule>,
+    ) -> Result<(u32, route::RuleAudit), WireError> {
+        if self.routes.borrow().rules != expected {
+            return Err(err(ErrorCode::InvalidState, "规则已变更，请重新预览"));
+        }
+        if index == 0 || index as usize > expected.len() {
+            return Err(err(ErrorCode::NotFound, format!("没有第 {index} 条规则")));
+        }
+        match &rule.outbound {
+            Outbound::Exit(device) if self.resolve(device)?.node_id == self.me() => {
+                return Err(err(ErrorCode::InvalidInput, "不能把本机设为出口，请选择直连"));
+            }
+            Outbound::Policy(name) if !self.exit_policy.borrow().has_policy(name) => {
+                return Err(err(ErrorCode::InvalidInput, "所选出口策略不存在"));
+            }
+            Outbound::Direct | Outbound::Reject | Outbound::Exit(_) | Outbound::Policy(_) => {}
+            _ => return Err(err(ErrorCode::InvalidInput, "管理界面不支持此类转发动作")),
+        }
+        expected[index as usize - 1] = rule;
+        managed_policy::normalize_route_matchers(&mut expected)?;
+        if route::audit_rules(&expected).issues.iter().any(|issue| issue.rule_index == index as usize) {
+            return Err(err(ErrorCode::InvalidInput, "修改后的规则与现有规则冲突，请重新预览"));
+        }
+        self.route_import(expected, true)
+    }
+
     fn route_rollback(&self) -> Result<(), WireError> {
         self.rollback_local_routes()
     }
@@ -3653,6 +3930,10 @@ impl<T: Transport, S: System> Node<T, S> {
         let rules = self.routes.borrow().rules.clone();
         Ok(match self.decide_route(&t) {
             Decision::Service { device, service } => RouteExplanation::Service { device, service },
+            // 端口组要问对方：控制通道里再补全（`explain_device`）。
+            Decision::Device { device } => RouteExplanation::Device {
+                device, port: t.port, tcp_group: None, udp_group: None, groups: Vec::new(), error: None,
+            },
             Decision::BadInternalName => RouteExplanation::BadInternalName,
             Decision::Rule { index, .. } => RouteExplanation::Rule { index: index as u32 + 1, rule: rules[index].clone() },
             Decision::Default(outbound) => self.unified_explanation(&t, &outbound).unwrap_or(RouteExplanation::Default { outbound }),
@@ -3677,10 +3958,8 @@ impl<T: Transport, S: System> Node<T, S> {
             Decision::Service { device, service } => {
                 DnsProbeKind::Service { service: service.clone(), device: device.clone(), device_known: known(device) }
             }
-            Decision::BadInternalName => match name.split('.').collect::<Vec<_>>().as_slice() {
-                [device, _] => DnsProbeKind::DeviceOnly { device: device.to_string(), device_known: known(device) },
-                _ => DnsProbeKind::BadInternal,
-            },
+            Decision::Device { device } => DnsProbeKind::DeviceOnly { device: device.clone(), device_known: known(device) },
+            Decision::BadInternalName => DnsProbeKind::BadInternal,
             _ => DnsProbeKind::Public,
         };
         let outbound_key = |outbound: &Outbound| match outbound {
@@ -3693,6 +3972,7 @@ impl<T: Transport, S: System> Node<T, S> {
         };
         let route = match &decision {
             Decision::Service { .. } => "service".to_string(),
+            Decision::Device { .. } => "device".to_string(),
             Decision::BadInternalName => "bad_internal_name".to_string(),
             Decision::Rule { index, outbound } => format!("rule:{}:{}", index + 1, outbound_key(outbound)),
             Decision::Default(outbound) => {
@@ -3799,7 +4079,7 @@ impl<T: Transport, S: System> Node<T, S> {
         }
         let target = Target { host: Host::Name(q.name.clone()), port: 0 };
         let capture = match self.decide_route(&target) {
-            Decision::Service { device, .. } => {
+            Decision::Service { device, .. } | Decision::Device { device } => {
                 if self.resolve(&device).is_err() {
                     // C-4：记录可区分的诊断决策原因，避免与非法 .internal 名称混淆。
                     self.record_flow(
@@ -3815,7 +4095,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 true
             }
             Decision::BadInternalName => {
-                // C-4：非法 .internal 格式（需为 服务.设备.internal 三段式）单独记录诊断原因。
+                // C-4：非法 .internal 格式（需为 服务.设备.internal 或 设备.internal）单独记录诊断原因。
                 self.record_flow(
                     "dns",
                     &q.name,
@@ -4081,9 +4361,10 @@ impl<T: Transport, S: System> Node<T, S> {
         self.enforce_dns_policy_on_dial(target, trace)?;
         let outbound = match decision {
             Decision::Service { device, service } => return self.open_service(&device, &service, trace).await,
+            Decision::Device { device } => return self.open_device_tcp(&device, target.port, trace).await,
             Decision::BadInternalName => {
                 trace.blocked("invalid_internal_target");
-                return Err(ProxyFail::Unreachable(format!("{target} 不是服务的名字：应当是 <服务>.<设备>.{SERVICE_SUFFIX}")))
+                return Err(ProxyFail::Unreachable(format!("{target} 不是服务的名字：应当是 <服务>.<设备>.{SERVICE_SUFFIX} 或 <设备>.{SERVICE_SUFFIX}")))
             }
             Decision::Rule { outbound, .. } | Decision::Default(outbound) => outbound,
         };
@@ -4233,7 +4514,14 @@ impl<T: Transport, S: System> Node<T, S> {
     async fn open_service(&self, device: &str, name: &str, trace: &mut FlowTrace) -> Result<Upstream<S::Tcp, <T::Conn as Connection>::Stream>, ProxyFail> {
         let device = self.resolve(device).map_err(|e| ProxyFail::Unreachable(e.message))?;
         if device.node_id == self.me() {
-            let addr = self.service_addr(name).ok_or_else(|| ProxyFail::Unreachable(format!("本机没有发布服务 {name}")))?;
+            let addr = self.service_addr(name).ok_or_else(|| {
+                if self.port_groups.has(name) {
+                    trace.blocked("invalid_internal_target");
+                    ProxyFail::Denied(format!("{name} 是多端口服务组：用 {}.internal:<端口> 访问", device.name))
+                } else {
+                    ProxyFail::Unreachable(format!("本机没有发布服务 {name}"))
+                }
+            })?;
             let stream = self.system.tcp_connect(addr).await.map_err(|e| {
                 ProxyFail::Unreachable(format!("服务 {name} 的本机程序没有在运行（{e}）"))
             })?;
@@ -4587,6 +4875,23 @@ impl<T: Transport, S: System> Node<T, S> {
 
     /// 用恢复码（网络根密钥）让本机成为管理设备（M6.2）：名册里本机改为管理设备、原来的改为成员。
     async fn recover(&self, code: &str) -> Result<MembershipReport, WireError> {
+        let (root_pub, has_key) = {
+            let t = self.trust.borrow();
+            (t.root, t.root_key.is_some())
+        };
+        if root_pub.is_none() {
+            return Err(err(ErrorCode::InvalidState, "本机还不属于任何网络：恢复码只能在网络里的设备上用"));
+        }
+        if has_key {
+            return Err(err(ErrorCode::InvalidState, "本机已经是管理设备"));
+        }
+        let seed: [u8; 32] = recovery::parse_code(code)
+            .ok_or_else(|| err(ErrorCode::InvalidInput, "恢复码格式不对：应当是 64 个十六进制字符（nexus init 输出的）"))?;
+        self.recover_with_seed(seed).await
+    }
+
+    /// 用网络根密钥种子接管管理身份（R64；R162 的分片还原后也走这里）。
+    async fn recover_with_seed(&self, seed: [u8; 32]) -> Result<MembershipReport, WireError> {
         let _write = self.roster_write.lock().await;
         let (root_pub, has_key) = {
             let t = self.trust.borrow();
@@ -4596,8 +4901,6 @@ impl<T: Transport, S: System> Node<T, S> {
         if has_key {
             return Err(err(ErrorCode::InvalidState, "本机已经是管理设备"));
         }
-        let seed: [u8; 32] = recovery::parse_code(code)
-            .ok_or_else(|| err(ErrorCode::InvalidInput, "恢复码格式不对：应当是 64 个十六进制字符（nexus init 输出的）"))?;
         let root = SecretKey::from_seed(seed);
         if root.public() != root_pub {
             return Err(err(ErrorCode::InvalidInput, "恢复码不属于这个网络"));
@@ -4797,6 +5100,7 @@ mod tests {
     mod app_domain;
     mod managed_capture;
     mod proxy_udp;
+    mod port_groups;
 
     #[derive(Default)]
     struct TestState {
@@ -4810,6 +5114,7 @@ mod tests {
         dns_fail: RefCell<std::collections::BTreeSet<String>>,
         dns_hang: RefCell<std::collections::BTreeSet<String>>,
         store: RefCell<BTreeMap<String, Vec<u8>>>,
+        logs: RefCell<BTreeMap<String, Vec<u8>>>,
         fail_route_write: Cell<bool>,
     }
 
@@ -4924,11 +5229,12 @@ mod tests {
             self.0.store.borrow_mut().insert(key.to_owned(), value.to_vec());
             Ok(())
         }
-        fn append_log(&self, _: &str, _: &[u8], _: u64) -> io::Result<()> {
+        fn append_log(&self, name: &str, frame: &[u8], _: u64) -> io::Result<()> {
+            self.0.logs.borrow_mut().entry(name.to_owned()).or_default().extend_from_slice(frame);
             Ok(())
         }
-        fn read_log(&self, _: &str) -> io::Result<Vec<u8>> {
-            unreachable!()
+        fn read_log(&self, name: &str) -> io::Result<Vec<u8>> {
+            Ok(self.0.logs.borrow().get(name).cloned().unwrap_or_default())
         }
         fn spawn(&self, _: Cmd) -> io::Result<TestProc> {
             Ok(TestProc {
@@ -4939,6 +5245,85 @@ mod tests {
         fn spawn_pty(&self, _: &str, _: Size, _: Timestamp) -> io::Result<TestPty> {
             unreachable!()
         }
+    }
+
+    // covers: R156
+    #[test]
+    fn exact_terminal_attach_never_selects_a_replacement_or_creates_a_missing_session() {
+        let node = Node::new(TestTransport::default(), TestSystem(Rc::default()), "home").unwrap();
+        let size = Size { cols: 80, rows: 24 };
+        let stamp = Timestamp(1);
+        node.start_session("main", TestPty, size, stamp).unwrap();
+        let old = node.sessions.borrow().get("main").unwrap().incarnation;
+        assert!(node.open_session("main", false, size, Some(old)).is_ok());
+        node.remove_session("main", old);
+        // The TestSystem panics on spawn_pty: an exact attach must never create,
+        // even if an erroneous caller also supplies create=true.
+        assert!(matches!(
+            node.open_session("main", true, size, Some(old)),
+            Err(WireError { code: ErrorCode::NotFound, .. })
+        ));
+        node.start_session("main", TestPty, size, stamp).unwrap();
+        let new = node.sessions.borrow().get("main").unwrap().incarnation;
+        assert_ne!(old, new, "wall-clock timestamps may be identical");
+        node.remove_session("main", old);
+        assert!(matches!(
+            node.open_session("main", false, size, Some(old)),
+            Err(WireError { code: ErrorCode::NotFound, .. })
+        ));
+        assert!(node.open_session("main", false, size, Some(new)).is_ok());
+        assert!(node.open_session("main", false, size, None).is_ok(), "legacy explicit attach still works");
+    }
+
+    // covers: R156
+    #[tokio::test]
+    async fn verified_terminal_wire_binds_incarnation_and_rechecks_roster() {
+        async fn attach(
+            node: &Node<TestTransport, TestSystem>,
+            peer: NodeId,
+            request: Request,
+        ) -> Response {
+            let conn = TestConnection::default();
+            let (mut client, server) = tokio::io::duplex(4096);
+            let header = RequestHeader::new(node.roster_version(), Principal::Device, &request);
+            let serve = node.serve_stream(&conn, peer, Proto::Rpc, server);
+            let read = async move {
+                write_msg(&mut client, &header).await.unwrap();
+                read_response(&mut client).await.unwrap()
+            };
+            tokio::time::timeout(Duration::from_secs(2), futures_util::future::join(serve, read)).await.unwrap().1
+        }
+
+        let node = Node::new(TestTransport::default(), TestSystem(Rc::default()), "home").unwrap();
+        node.init(None).unwrap();
+        let peer = NodeId([9; 32]);
+        let mut roster = node.roster().unwrap();
+        let root = SecretKey::from_seed(node.trust.borrow().root_key.unwrap());
+        roster.devices.push(Device {
+            node_id: peer, name: "phone".into(), role: DeviceRole::Member, added_at: Timestamp(1),
+        });
+        roster.version += 1;
+        node.trust.borrow_mut().roster = Some(roster.clone().sign(&root));
+        let name = "main";
+        let size = Size { cols: 80, rows: 24 };
+        let request = |expected| Request::SessionAttachVerified { name: name.into(), create: false, size, expected };
+        let (_, old) = node.start_session(name, TestPty, size, Timestamp(1)).unwrap();
+        assert_eq!(attach(&node, peer, request(None)).await, Response::SessionAttachedVerified(old));
+        assert_eq!(attach(&node, peer, request(Some(old))).await, Response::SessionAttachedVerified(old));
+        node.remove_session(name, old);
+        let (_, replacement) = node.start_session(name, TestPty, size, Timestamp(1)).unwrap();
+        assert!(matches!(
+            attach(&node, peer, request(Some(old))).await,
+            Response::Error(WireError { code: ErrorCode::NotFound, .. }),
+        ));
+        assert_eq!(attach(&node, peer, Request::SessionAttach { name: name.into(), create: false, size }).await, Response::Ok);
+        roster.version += 1;
+        roster.devices.retain(|device| device.node_id != peer);
+        node.trust.borrow_mut().roster = Some(roster.sign(&root));
+        assert!(matches!(
+            attach(&node, peer, request(Some(replacement))).await,
+            Response::Error(WireError { code: ErrorCode::Denied, .. }),
+        ));
     }
 
     // covers: R73

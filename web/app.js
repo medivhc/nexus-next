@@ -786,6 +786,72 @@ function desktop(session, device, name, password) {
   canvas.focus();
 }
 
+// 访客看被分享的 VNC 远程桌面（R160）：画布挂在分享页里；只读分享不挂键盘鼠标（分享设备也会拦下）。返回离开函数。
+function guestDesktop(guest, password, viewOnly, host, onEnd) {
+  host.innerHTML = "";
+  const bar = document.createElement("div");
+  bar.className = "share-toolbar";
+  const badge = document.createElement("span");
+  badge.className = "share-badge";
+  badge.textContent = viewOnly ? "只读观看" : "可操作";
+  const state = document.createElement("span");
+  state.className = "muted share-desk-state";
+  state.textContent = "连接中…";
+  const leaveBtn = document.createElement("button");
+  leaveBtn.className = "share-btn-secondary share-desk-leave";
+  leaveBtn.type = "button";
+  leaveBtn.textContent = "断开";
+  bar.append(badge, state, leaveBtn);
+  const canvas = document.createElement("canvas");
+  canvas.className = "share-desk-canvas";
+  canvas.tabIndex = 0;
+  canvas.setAttribute("aria-label", "远程桌面");
+  host.append(bar, canvas);
+  const ctx = canvas.getContext("2d");
+  let buttons = 0;
+  let ended = false;
+  const d = guest.desktop(password,
+    (ev) => {
+      if (ev.kind === "ready") state.textContent = viewOnly ? "已连接（只读）" : "已连接";
+      if (ev.kind === "bell") return;
+      drawFrame(canvas, ctx, ev);
+    },
+    (notice) => { state.textContent = notice === "reconnecting" ? "连接中断，正在重连…" : (viewOnly ? "已连接（只读）" : "已连接"); },
+    (code, message) => {
+      ended = true;
+      cleanup();
+      state.textContent = code === 0 ? "已断开" : "连接已断开";
+      leaveBtn.disabled = true;
+      onEnd(code, message);
+    });
+  const point = (e) => toScreen(e.offsetX, e.offsetY, canvas.clientWidth, canvas.clientHeight, canvas.width || 1, canvas.height || 1);
+  const onMouse = (e) => { e.preventDefault(); buttons = rfbButtons(e.buttons); const [x, y] = point(e); d.pointer(buttons, x, y); };
+  const onWheel = (e) => {
+    e.preventDefault();
+    const bit = wheelButton(e.deltaY);
+    if (!bit) return;
+    const [x, y] = point(e);
+    d.pointer(buttons | bit, x, y);
+    d.pointer(buttons, x, y);
+  };
+  const onKey = (down) => (e) => { const k = keysymFor(e); if (k === null) return; e.preventDefault(); d.key(k, down); };
+  const keydown = onKey(true);
+  const keyup = onKey(false);
+  const menu = (e) => e.preventDefault();
+  const listeners = viewOnly ? [] : [["mousemove", onMouse], ["mousedown", onMouse], ["mouseup", onMouse], ["wheel", onWheel],
+    ["keydown", keydown], ["keyup", keyup], ["contextmenu", menu]];
+  for (const [ev, fn] of listeners) canvas.addEventListener(ev, fn, ev === "wheel" ? { passive: false } : undefined);
+  const leave = () => { if (!ended) d.leave(); };
+  addEventListener("pagehide", leave);
+  leaveBtn.onclick = leave;
+  function cleanup() {
+    for (const [ev, fn] of listeners) canvas.removeEventListener(ev, fn);
+    removeEventListener("pagehide", leave);
+  }
+  canvas.focus();
+  return leave;
+}
+
 function escapeHtml(s) {
   return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 }
@@ -823,7 +889,7 @@ async function openShare(link) {
   }
   show("share-view");
   $("error").textContent = "";
-  $("who").textContent = "访客（只读）";
+  $("who").textContent = "访客";
   document.title = "临时分享 · Nexus";
   $("share-title").textContent = "临时分享（只读）";
   $("share-meta").innerHTML = "";
@@ -846,7 +912,11 @@ async function openShare(link) {
       // open_share returned an Iroh session authenticated to the sharing device in the link.
       transportVerified: true,
       bodyEl: $("share-body"),
+      // 桌面命令行档（R161）里给访客复制的就是这条完整的分享链接。
+      link: location.href,
       helpers: {
+        openDesktop: guestDesktop,
+        copyText: (text) => navigator.clipboard.writeText(text),
         setStatus: status,
         ensureForwarder,
         registerGuestService: (g, name) => {

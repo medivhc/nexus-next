@@ -184,7 +184,7 @@ impl<T: Transport, S: System> Node<T, S> {
         if agent.is_some() {
             return Err(err(ErrorCode::Denied, "agent 不能写入或修改 Vault 条目"));
         }
-        let root = self.admin_key()?;
+        let _root = self.admin_key()?;
         let roster = self.roster().ok_or_else(|| err(ErrorCode::InvalidState, "本机没有名册"))?;
         // 恢复码不进 Vault（R145）：否则一台被授权设备失陷就等于整个网络的根密钥泄露。
         if self.trust.borrow().root_key.is_some_and(|seed| crate::recovery::contains_recovery_code(&value, &seed)) {
@@ -206,6 +206,58 @@ impl<T: Transport, S: System> Node<T, S> {
             }
             authorized.insert(d);
         }
+        self.vault_store_and_push(name, value, authorized, true).await
+    }
+
+    /// 管理设备收窄一条条目的授权设备（R157）：不需要重新输入秘密，本机解开后按新授权重新加密推送；
+    /// 被移出的设备擦除本地密文。它们已经见过当前的秘密，所以接触记录保留，吊销时照样列入待轮换。
+    pub(crate) async fn vault_grant_set(
+        &self,
+        name: String,
+        devices: Vec<String>,
+        version: u64,
+        agent: Option<&AgentCredential>,
+    ) -> Result<VaultEntryInfo, WireError> {
+        if agent.is_some() {
+            return Err(err(ErrorCode::Denied, "agent 不能修改 Vault 授权"));
+        }
+        let root = self.admin_key()?;
+        let roster = self.roster().ok_or_else(|| err(ErrorCode::InvalidState, "本机没有名册"))?;
+        let entry = self.vault.borrow().entries.get(&name).cloned()
+            .ok_or_else(|| err(ErrorCode::NotFound, format!("没有 Vault 条目 {name}")))?;
+        if entry.version != version {
+            return Err(err(ErrorCode::InvalidState, "Vault 条目已经变了，请刷新后重新操作"));
+        }
+        let me_name = self.me_name();
+        let mut authorized: BTreeSet<String> = BTreeSet::new();
+        authorized.insert(me_name);
+        for d in devices {
+            // 只能收窄授权：加设备要重新 `nexus vault put`，由本人在终端明确给出秘密与授权。
+            if !entry.devices.contains(&d) {
+                return Err(err(ErrorCode::InvalidInput, format!("这里只能撤销授权；要授权给 {d}，请在终端用 nexus vault put")));
+            }
+            if roster.device_by_name(&d).is_none() {
+                return Err(err(ErrorCode::UnknownNode, format!("名册里没有设备 {d}")));
+            }
+            authorized.insert(d);
+        }
+        let self_secret = self.vault_shared_secret(&root, &PublicKey(self.me().0))?;
+        let value = crypto_vault::open(&self_secret, &name, &entry.sealed)
+            .ok_or_else(|| internal(format!("Vault 条目 {name} 密文校验失败")))?;
+        self.vault_store_and_push(name, value, authorized, false).await
+    }
+
+    /// 保存一条新版本的条目并推送给授权设备；`fresh_secret` 为真表示秘密是新写入的（轮换），
+    /// 接触记录重置、待轮换清单里去掉它；只改授权时保留原有接触记录。
+    async fn vault_store_and_push(
+        &self,
+        name: String,
+        value: Vec<u8>,
+        authorized: BTreeSet<String>,
+        fresh_secret: bool,
+    ) -> Result<VaultEntryInfo, WireError> {
+        let root = self.admin_key()?;
+        let roster = self.roster().ok_or_else(|| err(ErrorCode::InvalidState, "本机没有名册"))?;
         let authorized_vec: Vec<String> = authorized.iter().cloned().collect();
 
         let mut salt = [0u8; 16];
@@ -227,12 +279,16 @@ impl<T: Transport, S: System> Node<T, S> {
                 sealed,
             };
             store.entries.insert(name.clone(), entry.clone());
-            // 新写入/轮换后，接触过该当前版本秘密的设备重置为本次授权列表，并从待轮换清单中清除该条目。
-            store.exposed_to.insert(name.clone(), authorized.clone());
-            for set in store.rotate_needed.values_mut() {
-                set.remove(&name);
+            if fresh_secret {
+                // 新写入/轮换后，接触过该当前版本秘密的设备重置为本次授权列表，并从待轮换清单中清除该条目。
+                store.exposed_to.insert(name.clone(), authorized.clone());
+                for set in store.rotate_needed.values_mut() {
+                    set.remove(&name);
+                }
+                store.rotate_needed.retain(|_, set| !set.is_empty());
+            } else {
+                store.exposed_to.entry(name.clone()).or_default().extend(authorized.iter().cloned());
             }
-            store.rotate_needed.retain(|_, set| !set.is_empty());
             (entry, prev_devs)
         };
         self.save_vault()?;
