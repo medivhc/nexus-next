@@ -1,0 +1,18 @@
+/* R139 · D7「agent 提问」卡片：四种题型、倒计时、结束后的灰卡。 */
+.question-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; }
+.question-card {
+  padding: 14px 16px;
+  border: 1px solid var(--status-warn-border);
+  border-radius: 14px;
+  background: var(--surface-glass-strong);
+  display: grid;
+  gap: 8px;
+}
+.question-card.is-ended { border-color: var(--border-hairline); background: var(--status-unknown-soft); color: var(--text-secondary); }
+.question-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.question-left { margin-left: auto; color: var(--status-warn-text); font-variant-numeric: tabular-nums; font-size: 13px; }
+.question-prompt { margin: 0; font-size: 16px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.question-options { border: 0; margin: 0 0 8px; padding: 0; display: grid; gap: 6px; }
+.question-option { display: flex; align-items: center; gap: 8px; }
+.question-decline { align-items: flex-end; }
+.question-decline .field { flex: 1; min-width: 12em; }

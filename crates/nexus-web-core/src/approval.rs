@@ -4,7 +4,8 @@
 use crate::node::WebNode;
 use nexus_core_proto::approval::{Decision, Resolution};
 use nexus_fabric::Transport;
-use nexus_wire::{ApprovalInfo, ErrorCode, Request, Response, WireError};
+use nexus_core_proto::question::{QuestionOutcome, Reply};
+use nexus_wire::{ApprovalInfo, ErrorCode, QuestionInfo, Request, Response, WireError};
 
 impl<T: Transport> WebNode<T> {
     /// 一台设备上的待审批单。没有审批授权时返回 `Denied`。
@@ -37,6 +38,43 @@ impl<T: Transport> WebNode<T> {
     pub async fn approval_decide(&self, device: &str, id: &str, decision: Decision) -> Result<Resolution, WireError> {
         match self.rpc(device, Request::ApprovalDecide { id: id.to_string(), decision }).await? {
             Response::ApprovalDecided { outcome, .. } => Ok(outcome),
+            other => Err(WireError::new(ErrorCode::Internal, format!("回应无法理解：{other:?}"))),
+        }
+    }
+}
+
+// ---- agent 的结构化询问（R139）：和审批单同一套资格（`approval.*`），只是回答带数据。 ----
+
+impl<T: Transport> WebNode<T> {
+    /// 一台设备上等待本人回答的问题。没有审批授权时返回 `Denied`。
+    pub async fn question_list(&self, device: &str) -> Result<Vec<QuestionInfo>, WireError> {
+        match self.rpc(device, Request::QuestionList).await? {
+            Response::Questions(list) => Ok(list),
+            other => Err(WireError::new(ErrorCode::Internal, format!("回应无法理解：{other:?}"))),
+        }
+    }
+
+    /// 问遍能看到的设备：汇总的问题（按截止时间排序）和连不上的设备。没有授权或版本较旧的设备略过。
+    pub async fn questions(&self) -> (Vec<QuestionInfo>, Vec<String>) {
+        let names: Vec<String> = self.devices().iter().map(|d| d.name.clone()).collect();
+        let asks = names.iter().map(|n| async move { (n, self.question_list(n).await) });
+        let mut all = Vec::new();
+        let mut unreachable = Vec::new();
+        for (name, r) in futures_util::future::join_all(asks).await {
+            match r {
+                Ok(list) => all.extend(list),
+                Err(e) if e.code == ErrorCode::Unreachable => unreachable.push(name.clone()),
+                Err(_) => {}
+            }
+        }
+        all.sort_by(|a, b| (a.deadline, &a.node, &a.id).cmp(&(b.deadline, &b.node, &b.id)));
+        (all, unreachable)
+    }
+
+    /// 回答或拒答一台设备上的一个问题；已有结局时返回 `InvalidState`。
+    pub async fn question_answer(&self, device: &str, id: &str, reply: Reply) -> Result<QuestionOutcome, WireError> {
+        match self.rpc(device, Request::QuestionAnswer { id: id.to_string(), reply }).await? {
+            Response::QuestionAnswered { outcome, .. } => Ok(outcome),
             other => Err(WireError::new(ErrorCode::Internal, format!("回应无法理解：{other:?}"))),
         }
     }

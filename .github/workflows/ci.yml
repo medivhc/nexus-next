@@ -257,7 +257,7 @@ jobs:
         run: bash tools/build-web.sh
 
       - name: Frontend unit tests
-        run: node --test web/share.test.mjs web/desktop.test.mjs
+        run: node --test web/share.test.mjs web/desktop.test.mjs web/questions.test.mjs
 
       - name: Build nexus
         run: cargo build --release -p nexus-cli

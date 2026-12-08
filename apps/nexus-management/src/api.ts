@@ -708,7 +708,32 @@ type Commands = {
     result: ConnectivityChangedResult;
   };
   connectivity_reachability: { args: {}; result: { entries: ReachabilityView[]; readAt?: number | null } };
+  question_list: { args: {}; result: { questions: HumanQuestion[]; unreachable: string[]; readAt: number | null } };
+  question_answer: {
+    args: { node: string; id: string; reply: QuestionReply };
+    result: { node: string; id: string; outcome: "answered" | "declined"; declined: boolean };
+  };
 };
+
+/** agent 提给本人的问题（R139）。 */
+export interface HumanQuestion {
+  id: string;
+  node: string;
+  agent: string;
+  type: "confirm" | "single" | "multi" | "text";
+  prompt: string;
+  options: string[];
+  reason: string | null;
+  createdAt: number;
+  deadline: number;
+}
+
+export type QuestionReply =
+  | { kind: "confirm"; value: boolean }
+  | { kind: "single"; index: number }
+  | { kind: "multi"; indices: number[] }
+  | { kind: "text"; text: string }
+  | { kind: "decline"; note: string };
 
 type Message = { kind: "query" | "open"; request: object; id?: number };
 type OpenResult = { address: string; launched: boolean; note?: string };

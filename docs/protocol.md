@@ -51,6 +51,14 @@ M7.1 起，同一协议主版本内的任何两个版本互相连得上（R65）
   清单签名用新的用途标签 `nexus/v1/recovery-share-manifest`。旧设备回应 `UnsupportedVersion`：分发时报告需要升级，收集时当作没有分片。
   本机控制通道追加 `RecoverySharesCreate`/`Status`/`Requests`/`Decide`、`RecoverFromShares`，全部列入 agent 禁用清单。
   （编号由主线合并时统一调整；19.16 已被 #141 占用。）
+  19.21（R139）：agent 的结构化询问。`Request` 末尾追加 `QuestionList`、`QuestionAnswer { id, reply }`，`Response` 末尾追加
+  `Questions(Vec<QuestionInfo>)`、`QuestionAnswered { id, outcome }`（类型在 `nexus_core_proto::question`）。网页节点要用它们，
+  所以**不** cfg 掉；为了让网页节点上的序号与常驻设备一致，在它们前面给 wasm32 放了占位变体（`Request::WasmPad0..9` 对应前面
+  cfg 掉的 10 个变体，`Response::WasmPad0..5` 对应 6 个），占位变体从不发出。**之后再追加 cfg 掉的变体时，要在 wasm32 上补同样多的占位。**
+  调用者资格与 `ApprovalList`/`ApprovalDecide` 相同（`approval.list`、`approval.answer`），agent 一律拒绝。旧设备回应 `UnsupportedVersion`，
+  问遍时略过。本机控制通道追加 `AskHuman { spec, timeout_ms, to }`（只接受 agent 凭据，判定 `human.ask@<本机>`）、`QuestionList`、`QuestionAnswer`
+  （后两者列入 agent 禁用），回应 `HumanAnswer`、`Questions`、`QuestionAnswered`。审计 `Outcome` 末尾追加 `Answered`。
+  （19.20 留给另一条线，编号由主线合并时统一调整。）
 - 软件版本（`Cargo.toml` 的 `version`，`nexus --version`）和协议版本是两回事：
   不改协议的发布不动 `WIRE_MINOR`。
 

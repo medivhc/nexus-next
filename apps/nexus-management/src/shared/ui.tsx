@@ -78,7 +78,7 @@ export function BrandMark() {
   );
 }
 
-export function NavIcon({ id }: { id: "overview" | "devices" | "terminal" | "managed" | "enrollment" | "connectivity" | "proxy" | "flows" | "rules" | "dns" | "vault" | "network" }) {
+export function NavIcon({ id }: { id: "overview" | "devices" | "terminal" | "managed" | "enrollment" | "connectivity" | "proxy" | "flows" | "rules" | "dns" | "vault" | "questions" | "network" }) {
   const paths: Record<typeof id, ReactNode> = {
     overview: (
       <>
@@ -143,6 +143,12 @@ export function NavIcon({ id }: { id: "overview" | "devices" | "terminal" | "man
       <>
         <path d="M4 6h16M4 12h10M4 18h14" />
         <circle cx="17.5" cy="12" r="2.2" />
+      </>
+    ),
+    questions: (
+      <>
+        <path d="M4 5.5A2.5 2.5 0 0 1 6.5 3h11A2.5 2.5 0 0 1 20 5.5v8a2.5 2.5 0 0 1-2.5 2.5H10l-4.5 4v-4A2.5 2.5 0 0 1 4 13.5v-8Z" />
+        <path d="M10 8a2 2 0 1 1 2.6 1.9c-.4.2-.6.5-.6.9v.4M12 13h.01" />
       </>
     ),
     vault: (

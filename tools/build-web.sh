@@ -28,7 +28,7 @@ mkdir -p "$out/vendor"
 wasm-bindgen --target web --no-typescript --out-dir "$out/pkg" target/wasm32-unknown-unknown/wasm/nexus_web.wasm
 "${WASM_OPT:-wasm-opt}" -Oz --enable-bulk-memory --enable-nontrapping-float-to-int -o "$out/pkg/nexus_web_bg.wasm" "$out/pkg/nexus_web_bg.wasm"
 
-cp web/index.html web/app.js web/share.mjs web/desktop.mjs web/app.css web/sw.js web/svc-ws.js "$out/"
+cp web/index.html web/app.js web/share.mjs web/desktop.mjs web/questions.mjs web/app.css web/sw.js web/svc-ws.js "$out/"
 (cd web && npm ci --include=dev --no-audit --no-fund && npm run build:diagnostics)
 
 # xterm.js：版本固定，文件放进页面目录，不从第三方站点加载。

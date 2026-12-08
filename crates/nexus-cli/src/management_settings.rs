@@ -134,6 +134,7 @@ pub(crate) async fn vault_audit<C: Ctl>(ctl: &C) -> Result<Value, Error> {
             let (outcome, reason) = match &r.event.outcome {
                 Outcome::Allow | Outcome::Approved => ("allow", None),
                 Outcome::Ask => ("ask", None),
+                Outcome::Answered => ("answered", None),
                 Outcome::Deny(reason) => ("deny", Some(format!("{reason:?}"))),
             };
             json!({

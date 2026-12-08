@@ -158,6 +158,8 @@ impl<T: Transport, S: System> Node<T, S> {
         match verdict.outcome {
             Outcome::Allow | Outcome::Approved => Ok(Gate::Allow),
             Outcome::Ask => Ok(Gate::Ask),
+            // decide 从不给出 Answered（它只出现在询问的审计里）：按没有授权处理。
+            Outcome::Answered => Err(denied(&DenyReason::NoMatchingGrant)),
             Outcome::Deny(reason) => Err(denied(&reason)),
         }
     }
@@ -249,7 +251,7 @@ impl<T: Transport, S: System> Node<T, S> {
         }
     }
 
-    fn audit_agent(&self, roster: &Roster, peer: NodeId, principal: &Principal, action: &Action, outcome: Outcome) {
+    pub(crate) fn audit_agent(&self, roster: &Roster, peer: NodeId, principal: &Principal, action: &Action, outcome: Outcome) {
         let principal = match principal {
             Principal::Agent { cert, .. } => PrincipalRef::Agent { id: cert.cert.agent, label: cert.cert.label.clone() },
             Principal::Device => PrincipalRef::Device(peer),
@@ -279,7 +281,7 @@ impl<T: Transport, S: System> Node<T, S> {
                     Outcome::Allow => None,
                     Outcome::Deny(DenyReason::NoMatchingGrant) => Some(DenyReason::NotApprover),
                     Outcome::Deny(other) => Some(other),
-                    Outcome::Ask | Outcome::Approved => Some(DenyReason::NotApprover),
+                    Outcome::Ask | Outcome::Approved | Outcome::Answered => Some(DenyReason::NotApprover),
                 }
             }
             Principal::Device => match roster.device(peer) {

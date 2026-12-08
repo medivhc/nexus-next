@@ -427,6 +427,53 @@ impl Session {
         })
     }
 
+    /// 各设备上等待本人回答的问题（R139）：Promise 的结果是 JSON 对象 `{ questions: [...], unreachable: [...] }`，
+    /// 每个问题有 id、node、agent、type（confirm、single、multi、text）、prompt、options、reason、created_at_ms、deadline_ms。
+    /// 这把通行密钥没有某台设备的审批授权时，那台设备略过。
+    pub fn questions(&self) -> js_sys::Promise {
+        let node = self.node.clone();
+        future_to_promise(async move {
+            let (list, unreachable) = node.questions().await;
+            let list: Vec<_> = list
+                .iter()
+                .map(|q| {
+                    serde_json::json!({
+                        "id": q.id, "node": q.node, "agent": q.agent_label, "type": q.spec.kind.as_str(),
+                        "prompt": q.spec.prompt, "options": q.spec.options, "reason": q.reason,
+                        "created_at_ms": q.created_at.0, "deadline_ms": q.deadline.0,
+                    })
+                })
+                .collect();
+            Ok(JsValue::from(serde_json::json!({ "questions": list, "unreachable": unreachable }).to_string()))
+        })
+    }
+
+    /// 回答或拒答一个问题（R139）：`reply` 是 JSON，`{"kind":"confirm","value":true}`、`{"kind":"single","index":1}`、
+    /// `{"kind":"multi","indices":[0,2]}`、`{"kind":"text","text":"…"}` 或 `{"kind":"decline","note":"…"}`。
+    /// Promise 的结果是结局：answered 或 declined。
+    pub fn question_answer(&self, device: String, id: String, reply: String) -> js_sys::Promise {
+        use nexus_core_proto::question::{Answer, Reply};
+        let node = self.node.clone();
+        future_to_promise(async move {
+            let v: serde_json::Value = serde_json::from_str(&reply).map_err(|_| JsError::new("回答的格式不对"))?;
+            let index = |x: &serde_json::Value| x.as_u64().and_then(|n| u8::try_from(n).ok());
+            let reply = match v["kind"].as_str() {
+                Some("confirm") => v["value"].as_bool().map(|b| Reply::Answer(Answer::Confirm(b))),
+                Some("single") => index(&v["index"]).map(|i| Reply::Answer(Answer::Single(i))),
+                Some("multi") => v["indices"]
+                    .as_array()
+                    .and_then(|a| a.iter().map(index).collect::<Option<Vec<u8>>>())
+                    .map(|p| Reply::Answer(Answer::Multi(p))),
+                Some("text") => v["text"].as_str().map(|t| Reply::Answer(Answer::Text(t.to_string()))),
+                Some("decline") => Some(Reply::Decline { note: v["note"].as_str().unwrap_or_default().to_string() }),
+                _ => None,
+            };
+            let reply = reply.ok_or_else(|| JsError::new("回答的格式不对"))?;
+            let outcome = node.question_answer(&device, &id, reply).await.map_err(js_err)?;
+            Ok(JsValue::from_str(outcome.kind()))
+        })
+    }
+
     /// 能读的工作区（M8.1）：Promise 的结果是 JSON 数组，每项有 name、device（保存它的存储设备）。
     pub fn workspaces(&self) -> js_sys::Promise {
         let node = self.node.clone();
