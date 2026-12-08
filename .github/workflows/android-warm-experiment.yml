@@ -1,0 +1,76 @@
+name: Experimental Android same-commit warm CI
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/android-warm-experiment.yml'
+      - 'tools/fast_android_ci.sh'
+permissions:
+  contents: read
+jobs:
+  seed:
+    if: github.head_ref == 'experiment/android-warm-fixtures-20261208' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: fast-android-acceptance
+          save-if: 'false'
+      - run: bash tools/fast_android_ci.sh apk
+      - name: Build host fixtures
+        run: |
+          time cargo build --locked --release -p nexus-cli --bin nexus
+          time cargo build --locked --release -p nexus-fabric-iroh --example local_relay
+      - name: Package exact same-run fixture set
+        run: |
+          set -euo pipefail
+          dest="$RUNNER_TEMP/nexus-fast-android-fixtures"
+          mkdir -p "$dest"
+          cp target/android/nexus.apk target/release/nexus target/release/examples/local_relay "$dest/"
+          cd "$dest"
+          printf '%s %s %s %s %s %s\n' "$GITHUB_SHA_FOR_BUILD" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$ImageOS" "$ImageVersion" "$(uname -m)" > source.txt
+          sha256sum nexus.apk nexus local_relay > SHA256SUMS
+        env:
+          GITHUB_SHA_FOR_BUILD: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nexus-fixtures-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/nexus-fast-android-fixtures/
+          if-no-files-found: error
+          retention-days: 2
+  warm:
+    needs: seed
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        trial: [1, 2, 3]
+    name: Warm Android trial ${{ matrix.trial }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: nexus-fixtures-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/nexus-fast-android-fixtures
+      - name: Run unchanged profile and approval scenarios
+        env:
+          NEXUS_ANDROID_EXPERIMENT_SAME_RUN: '1'
+        run: |
+          printf '%s\n' '| Stage | Elapsed |' '|---|---:|' >> "$GITHUB_STEP_SUMMARY"
+          bash tools/fast_android_ci.sh both
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: warm-android-evidence-${{ matrix.trial }}-${{ github.run_attempt }}
+          path: target/fast-android-*.log
+          if-no-files-found: ignore
+          retention-days: 2

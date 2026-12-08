@@ -9,6 +9,27 @@ if [[ "$mode" != apk ]]; then
   if [[ "$mode" = approval || "$mode" = both ]]; then grep -Fq -- --delegated-approval tools/android_enrollment_e2e.py; fi
   if [[ "$mode" = notice ]]; then grep -Fq -- --delegated-notice tools/android_enrollment_e2e.py; fi
 fi
+stage_since=$SECONDS
+stage() {
+  local elapsed=$((SECONDS - stage_since))
+  printf 'NEXUS_FAST_ANDROID_STAGE %s %ss\n' "$1" "$elapsed"
+  if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then printf '| %s | %ss |\n' "$1" "$elapsed" >> "$GITHUB_STEP_SUMMARY"; fi
+  stage_since=$SECONDS
+}
+reuse=${NEXUS_ANDROID_EXPERIMENT_SAME_RUN:-0}
+if [[ "$reuse" = 1 ]]; then
+  test "${GITHUB_ACTIONS:-}" = true
+  test "$mode" != apk
+  fixtures=${RUNNER_TEMP:?}/nexus-fast-android-fixtures
+  expected="$(git rev-parse HEAD) ${GITHUB_RUN_ID:?} ${GITHUB_RUN_ATTEMPT:?} ${ImageOS:?} ${ImageVersion:?} $(uname -m)"
+  test "$(cat "$fixtures/source.txt")" = "$expected"
+  (cd "$fixtures"; sha256sum --check --strict SHA256SUMS)
+  mkdir -p target/android target/release/examples
+  install -m 644 "$fixtures/nexus.apk" target/android/nexus.apk
+  install -m 755 "$fixtures/nexus" target/release/nexus
+  install -m 755 "$fixtures/local_relay" target/release/examples/local_relay
+fi
+stage input
 sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:?Android SDK is required}}
 manager=$(find -L "$sdk/cmdline-tools" -path '*/bin/sdkmanager' -type f | sort -V | tail -1)
 test -x "$manager"
@@ -17,10 +38,12 @@ export ANDROID_NDK_HOME="$sdk/ndk/27.3.13750724"
 export ANDROID_BUILD_TOOLS="$sdk/build-tools/34.0.0"
 export PATH="$sdk/platform-tools:$PATH"
 (set +o pipefail; yes | "$manager" --sdk_root="$sdk" --licenses >/dev/null)
-packages=('platform-tools' 'platforms;android-34' 'build-tools;34.0.0' 'ndk;27.3.13750724')
+packages=('platform-tools')
+if [[ "$reuse" != 1 ]]; then packages+=('platforms;android-34' 'build-tools;34.0.0' 'ndk;27.3.13750724'); fi
 if [[ "$mode" != apk ]]; then packages+=('emulator' 'system-images;android-34;google_apis;x86_64'); fi
 "$manager" --sdk_root="$sdk" "${packages[@]}"
-tools/build-android.sh x86_64
+stage sdk
+if [[ "$reuse" != 1 ]]; then tools/build-android.sh x86_64; stage apk_build; fi
 test -s target/android/nexus.apk
 if [[ "$mode" = apk ]]; then exit 0; fi
 
@@ -43,8 +66,12 @@ pid=$!
 trap 'kill "$pid" 2>/dev/null || true' EXIT
 
 # Let emulator boot while compiling the two host fixtures.
-cargo build --locked --release -p nexus-cli --bin nexus
-cargo build --locked --release -p nexus-fabric-iroh --example local_relay
+if [[ "$reuse" != 1 ]]; then
+  cargo build --locked --release -p nexus-cli --bin nexus
+  stage host_cli
+  cargo build --locked --release -p nexus-fabric-iroh --example local_relay
+  stage relay
+fi
 until [[ "$(timeout 4 adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)" = 1 ]]; do
   if ! kill -0 "$pid" 2>/dev/null || (( SECONDS >= 1200 )); then
     tail -80 target/fast-android-emulator.log
@@ -55,6 +82,7 @@ done
 adb -s emulator-5554 shell settings put global captive_portal_mode 0
 relay_host=$(ip -4 route get 192.0.2.1 | awk '{for(i=1;i<=NF;i++) if ($i=="src") {print $(i+1); exit}}')
 test -n "$relay_host"
+stage emulator_ready
 
 run_one() {
   python3 -u tools/android_enrollment_e2e.py "$1" --serial emulator-5554 \
@@ -65,4 +93,5 @@ status=0
 if [[ "$mode" = profiles || "$mode" = both ]]; then run_one --profile-enrollment profiles || status=1; fi
 if [[ "$mode" = approval || "$mode" = both ]]; then run_one --delegated-approval approval || status=1; fi
 if [[ "$mode" = notice ]]; then run_one --delegated-notice notice || status=1; fi
+stage selected_scenarios
 exit "$status"
