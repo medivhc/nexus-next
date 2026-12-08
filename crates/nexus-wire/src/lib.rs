@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 pub mod connectivity;
 pub mod flow;
 pub mod management;
+pub mod recovery_shares;
 mod service_health;
 pub use service_health::{ServiceHealth, ServiceHealthCheck, ServiceHealthError, ServiceHealthEvent, ServiceHealthState, ServiceProbeType};
 
@@ -20,7 +21,7 @@ pub use service_health::{ServiceHealth, ServiceHealthCheck, ServiceHealthError, 
 /// 规则见 docs/protocol.md。
 pub const WIRE_VERSION: u16 = 19;
 /// 次版本：同一主版本内只增加请求、回应和错误码，已有的编码不变（M7.1）。
-pub const WIRE_MINOR: u16 = 16;
+pub const WIRE_MINOR: u16 = 20;
 /// 单帧上限。超过即视为协议错误。
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -146,7 +147,7 @@ pub enum Request {
     ShareDriveList { token: [u8; 16], path: String },
     /// 临时分享（M9.1）：访客读取被分享文件（或被分享目录下的相对子路径）最多 `max` 字节。
     ShareDriveRead { token: [u8; 16], path: String, max: u64 },
-    /// 临时分享（M9.1）：访客连接被分享的 HTTP 服务。
+    /// 临时分享（M9.1）：访客连接被分享的 HTTP 服务；19.18 起也连原始 TCP 服务（`ShareTarget::Tcp`，R160、R161）。
     ShareServiceConnect { token: [u8; 16] },
     /// 临时分享（M9.1）：访客只读观看被分享的终端会话。
     ShareSessionWatch { token: [u8; 16], size: Size },
@@ -197,7 +198,25 @@ pub enum Request {
     EnrollmentApproverInbox,
     #[cfg(not(target_arch = "wasm32"))]
     EnrollmentApproverDecide(Box<nexus_core_proto::enrollment_approver::SignedEnrollmentApproverVote>),
-    /// Explicit native peer attach; `expected` binds retries, not authorization.
+    /// 多端口服务组（19.17，R159）：列出对调用者开放的端口组（不含发布方本机地址）。授权与 `SvcList` 相同。回应 `SvcGroups`。
+    #[cfg(not(target_arch = "wasm32"))]
+    SvcGroups,
+    /// 连到端口组 `name` 里的一个 TCP 端口。授权 `svc.connect@<设备>/svc/<组>`；端口不在组里时 `NotFound`。之后的流与 `SvcConnect` 相同。
+    #[cfg(not(target_arch = "wasm32"))]
+    SvcGroupConnect { name: String, port: u16 },
+    /// 转发数据报到端口组 `name` 里的一个 UDP 端口。授权同上；之后的帧与 `SvcDatagram` 相同。
+    #[cfg(not(target_arch = "wasm32"))]
+    SvcGroupDatagram { name: String, port: u16 },
+    /// 恢复码门限分片（19.19，R162）：管理设备把一片交给持片设备。只接受名册里的管理设备以设备身份发来。回应 `Ok`。
+    #[cfg(not(target_arch = "wasm32"))]
+    RecoveryShareStore(Box<recovery_shares::RecoveryShareParcel>),
+    /// 管理设备请不再持片的设备删除旧集合 `set_id` 的分片（尽力而为）。回应 `Ok`。
+    #[cfg(not(target_arch = "wasm32"))]
+    RecoveryShareDrop { set_id: [u8; 16] },
+    /// 请求设备向持片设备要片（等持片设备主人确认）。只接受名册里的设备身份。回应 `RecoveryShare`。
+    #[cfg(not(target_arch = "wasm32"))]
+    RecoveryShareRequest { request_id: [u8; 16] },
+    /// 附着确切终端实例（19.20）。Explicit native peer attach; `expected` binds retries, not authorization.
     #[cfg(not(target_arch = "wasm32"))]
     SessionAttachVerified { name: String, create: bool, size: Size, expected: Option<SessionIncarnation> },
 }
@@ -207,6 +226,13 @@ pub enum Request {
 pub struct SessionIncarnation {
     pub boot: [u8; 16],
     pub generation: u64,
+}
+
+/// 一个端口组，给使用方看的部分（R159）：不含发布方的本机地址。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceGroupInfo {
+    pub name: String,
+    pub ports: Vec<nexus_net_core::port_group::PortRange>,
 }
 
 /// 节点自述的补充（R148）：节点对自己的说法，不签名、不进名册。
@@ -287,12 +313,17 @@ pub struct ApprovalInfo {
     pub deadline: Timestamp,
 }
 
-/// 临时分享的目标（M9.1）：全部为只读访问。
+/// 临时分享的目标（M9.1）：文件、网页服务、终端都是只读访问。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ShareTarget {
     Drive { ws: String, path: String },
     Service { name: String },
     Terminal { session: String },
+    /// 19.18（R160、R161）：原始 TCP 服务（`vnc`、`ssh`、`rdp`、`tcp` 等，`--proto http` 仍是 `Service`）。
+    /// `proto` 是创建分享时服务说明里的协议，访客据此选择浏览器直连或桌面/手机引导；
+    /// `view_only` 只对 `vnc` 有意义：分享设备在转发时拦下键盘、鼠标和剪贴板消息（R160）。
+    /// 追加在末尾；19.17 及更早的设备解不了这个变体，访客会得到“请升级”的说明。
+    Tcp { name: String, proto: String, view_only: bool },
 }
 
 impl ShareTarget {
@@ -301,6 +332,7 @@ impl ShareTarget {
             ShareTarget::Drive { .. } => "drive",
             ShareTarget::Service { .. } => "service",
             ShareTarget::Terminal { .. } => "terminal",
+            ShareTarget::Tcp { .. } => "tcp",
         }
     }
 
@@ -309,6 +341,7 @@ impl ShareTarget {
             ShareTarget::Drive { ws, path } => format!("{device}/drive/{ws}:{path}"),
             ShareTarget::Service { name } => format!("{device}/svc/{name}"),
             ShareTarget::Terminal { session } => format!("{device}/session/{session}"),
+            ShareTarget::Tcp { name, .. } => format!("{device}/svc/{name}"),
         }
     }
 }
@@ -566,7 +599,13 @@ impl Request {
             Request::ApprovalRules | Request::SvcHealth { .. } | Request::Managed(_) => TrafficClass::Interactive,
             #[cfg(not(target_arch = "wasm32"))]
             Request::Connectivity(_) | Request::NodeProfile | Request::EnrollmentApproverInbox
-            | Request::EnrollmentApproverDecide(_) | Request::SessionAttachVerified { .. } => TrafficClass::Interactive,
+            | Request::EnrollmentApproverDecide(_) | Request::SvcGroups
+            | Request::SvcGroupConnect { .. } | Request::SvcGroupDatagram { .. }
+            | Request::SessionAttachVerified { .. } => TrafficClass::Interactive,
+            #[cfg(not(target_arch = "wasm32"))]
+            Request::RecoveryShareStore(_) | Request::RecoveryShareDrop { .. } | Request::RecoveryShareRequest { .. } => {
+                TrafficClass::Interactive
+            }
         }
     }
 }
@@ -733,6 +772,16 @@ pub enum RouteExplanation {
     /// 按应用 `app` 的整应用动作（R150 第 3 层）。
     AppDefault { app: String, outbound: nexus_net_core::route::Outbound, captured: bool },
     Unified { index: Option<u32>, outbound: nexus_net_core::route::Outbound },
+    /// 两段式 `<设备>.internal`（R159）：`port` 的 TCP / UDP 分别属于哪个对本机开放的端口组（`None` 为不在任何组里，连接会被拒绝）。
+    /// `groups` 是对本机开放的全部组；`error` 是问不到对方时的原因（离线、版本较旧、设备不在名册），这时其余字段为空。
+    Device {
+        device: String,
+        port: u16,
+        tcp_group: Option<String>,
+        udp_group: Option<String>,
+        groups: Vec<ServiceGroupInfo>,
+        error: Option<String>,
+    },
 }
 
 impl RouteExplanation {
@@ -740,7 +789,7 @@ impl RouteExplanation {
     pub fn layer(&self) -> nexus_net_core::app_route::Layer {
         use nexus_net_core::app_route::{is_hard, Layer};
         match self {
-            Self::Service { .. } | Self::BadInternalName => Layer::Hard,
+            Self::Service { .. } | Self::BadInternalName | Self::Device { .. } => Layer::Hard,
             Self::Rule { rule, .. } if is_hard(&rule.outbound) => Layer::Hard,
             Self::Rule { .. } | Self::Default { .. } | Self::Unified { .. } => Layer::Global,
             Self::AppDomain { .. } => Layer::AppDomain,
@@ -897,7 +946,13 @@ pub enum Response {
         roster_version: Option<u64>,
         delivered: bool,
     },
-    /// Precedes the usual session output; sent only for the explicit verified attach request.
+    /// 见 [`Request::SvcGroups`]（19.17，R159）。
+    #[cfg(not(target_arch = "wasm32"))]
+    SvcGroups(Vec<ServiceGroupInfo>),
+    /// 见 [`Request::RecoveryShareRequest`]（19.19，R162）。
+    #[cfg(not(target_arch = "wasm32"))]
+    RecoveryShare(recovery_shares::RecoveryShareReply),
+    /// 见 [`Request::SessionAttachVerified`]（19.20）。Precedes the usual session output; sent only for the explicit verified attach request.
     #[cfg(not(target_arch = "wasm32"))]
     SessionAttachedVerified(SessionIncarnation),
 }
@@ -1220,6 +1275,28 @@ pub enum CtlRequest {
     /// Local owner: loopback services eligible for guarded removal.
     LocalServiceRegistrations,
     LocalServiceRemove { name: String, revision: NodeId },
+    /// 管理界面编辑规则（R157）：当前规则仍等于 `expected` 时，把第 `index` 条（从 1 开始）替换为 `rule`。
+    /// 替换前保存 LKG 快照，`RouteRollback` 可恢复。回应 `RouteImported`；仅本机控制者可用。
+    RouteReplaceIfUnchanged { index: u32, rule: nexus_net_core::route::Rule, expected: Vec<nexus_net_core::route::Rule> },
+    /// 管理设备改一条 Vault 条目的授权设备（R157），不需要重新输入秘密：本机解开后按新授权重新加密推送，
+    /// 被移出的设备擦除本地密文。只能收窄授权（新设备要 `VaultPut`），`version` 必须是界面看到的版本。回应 `VaultPut`。
+    VaultGrantSet { name: String, devices: Vec<String>, version: u64 },
+    /// 在本机发布一个多端口服务组（R159）：`host` 只留在本机。
+    PublishGroup { name: String, host: core::net::IpAddr, ports: Vec<nexus_net_core::port_group::PortRange> },
+    /// 列出一台设备上对调用者开放的端口组（R159）。回应 `ServiceGroups`。
+    ServiceGroups { node: String },
+    /// 连到一台设备上端口组里的一个 TCP 端口（R159）；之后同 `Connect`。
+    ConnectGroup { node: String, name: String, port: u16 },
+    /// 管理设备把恢复秘密做 `threshold`-of-n 分片分给 `to` 里的设备（R162）。回应 `RecoverySharesCreated`。agent 不能用。
+    RecoverySharesCreate { threshold: u8, to: Vec<String> },
+    /// 本机的分片状态（R162）。回应 `RecoverySharesStatus`。agent 不能用。
+    RecoverySharesStatus,
+    /// 持片设备上的放片请求（R162）。回应 `RecoveryShareRequests`。agent 不能用。
+    RecoverySharesRequests,
+    /// 持片设备主人放片（`release`）或拒绝（R162）。`id` 是请求编号。回应 `RecoveryShareRequests`。agent 不能用。
+    RecoverySharesDecide { id: String, release: bool },
+    /// 从持片设备收集分片，收齐后接管并轮换根（R162）。回应 `RecoverFromShares`。agent 不能用。
+    RecoverFromShares,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1442,6 +1519,13 @@ pub enum CtlResponse {
     EnrollmentApproverInbox(EnrollmentApproverInbox),
     EnrollmentApproverDecision(EnrollmentApproverResult),
     LocalServiceRegistrations(Vec<LocalServiceRegistration>),
+    /// 一台设备上对调用者开放的端口组（R159）。
+    ServiceGroups { node: String, groups: Vec<ServiceGroupInfo> },
+    /// 恢复码门限分片（R162）。
+    RecoverySharesCreated(recovery_shares::RecoverySharesCreated),
+    RecoverySharesStatus(recovery_shares::RecoverySharesStatus),
+    RecoveryShareRequests(Vec<recovery_shares::ShareRequestInfo>),
+    RecoverFromShares(recovery_shares::RecoverFromSharesReport),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1484,7 +1568,7 @@ pub struct AppRouteInfo {
 pub enum DnsProbeKind {
     /// `<服务>.<设备>.internal`；`device_known`：设备在名册中。
     Service { service: String, device: String, device_known: bool },
-    /// 两段式 `<设备>.internal`：Nexus 只按服务给名字，设备级地址尚未支持。
+    /// 两段式 `<设备>.internal`：设备地址（R159），只放行设备发布的端口组。
     DeviceOnly { device: String, device_known: bool },
     /// 其他以 `.internal` 结尾的写法。
     BadInternal,
@@ -1527,7 +1611,7 @@ pub struct DnsProbeReport {
     pub full_capture: bool,
     /// DNS 规则（R105）的判定：`default` / `private_internal` / `allow:<id>` / `block_nxdomain:<id>` / `block_nodata:<id>` / `override:<id>`。
     pub dns_rule: String,
-    /// 路由判定：`service` / `bad_internal_name` / `rule:<序号从 1 开始>:<出站>` / `default:<出站>`。
+    /// 路由判定：`service` / `device`（R159）/ `bad_internal_name` / `rule:<序号从 1 开始>:<出站>` / `default:<出站>`。
     pub route: String,
     pub a: DnsProbeAnswer,
     pub aaaa: DnsProbeAnswer,

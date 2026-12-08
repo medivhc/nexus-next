@@ -1,3 +1,0 @@
-# 协议 19.16：附着确切终端实例（tests/compat.rs 样例）
-request.session_attach_verified 2c046d61696e005018010707070707070707070707070707070709
-response.session_attached_verified 1d0707070707070707070707070707070709

@@ -1,6 +1,6 @@
 # M2 terminal reconnect: server identity groundwork
 
-This phase adds the server-side session incarnation and an explicit native peer operation in wire minor 19.16. It does not change the local control API or the client behavior. Manual name-based attaches keep their existing peer-wire encoding and acknowledgment.
+This phase adds the server-side session incarnation and an explicit native peer operation in wire minor 19.20 (originally planned as 19.16). It does not change the local control API or the client behavior. Manual name-based attaches keep their existing peer-wire encoding and acknowledgment.
 
 - A runtime owns a random boot epoch and globally increasing per-runtime session sequence. The name and wall-clock creation time are not identity.
 - An exact lookup compares the expected epoch and generation while selecting the server-side handle. It never creates a missing session, even if accidentally requested, and rejects replacements with the same name.
