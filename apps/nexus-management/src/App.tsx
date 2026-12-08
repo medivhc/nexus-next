@@ -35,6 +35,7 @@ const sections: Section[] = [
 
 const mobileSections: Record<string, { pages: Tab[]; start: Tab }> = {
   "#mobile-devices": { pages: ["devices", "terminal", "overview"], start: "devices" },
+  "#mobile-topology": { pages: ["devices", "terminal", "overview"], start: "overview" },
   "#mobile-routes": { pages: ["proxy", "dns", "rules"], start: "proxy" },
   "#mobile-diagnostics": { pages: ["flows", "connectivity"], start: "flows" },
   "#mobile-security": { pages: ["enrollment", "managed", "connectivity"], start: "enrollment" },
@@ -125,11 +126,21 @@ export function App() {
       }
     };
     const onActivate = () => setRefresh((n) => n + 1);
+    const onShowEnrollment = () => {
+      if (mobile?.start === "enrollment") selectTab("enrollment");
+    };
+    const onShowTopology = () => {
+      if (mobile?.pages.includes("overview")) selectTab("overview");
+    };
+    window.addEventListener("nexus-show-topology", onShowTopology);
     window.addEventListener("hashchange", onHash);
     window.addEventListener("nexus-pane-activate", onActivate);
+    window.addEventListener("nexus-show-enrollment", onShowEnrollment);
     return () => {
+      window.removeEventListener("nexus-show-topology", onShowTopology);
       window.removeEventListener("hashchange", onHash);
       window.removeEventListener("nexus-pane-activate", onActivate);
+      window.removeEventListener("nexus-show-enrollment", onShowEnrollment);
     };
   }, []);
   const [refresh, setRefresh] = useState(0);
