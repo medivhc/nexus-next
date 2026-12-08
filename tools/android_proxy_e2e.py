@@ -387,7 +387,15 @@ class Emulator:
         x, y = position
         self.shell(f"input tap {x} {y}")
         def opened():
-            return any(node.get("text") in ids or node.get("content-desc") in ids for node in ui())
+            # WebView exposes the selected list button as a checked toggle, but not always the detail
+            # heading (CI dump, 320px AOSP). Either signal proves the same real flow was opened.
+            nodes = ui()
+            heading = any(node.get("text") in ids or node.get("content-desc") in ids for node in nodes)
+            chosen = any(node.get("checked") == "true" and any(
+                node.get("text", "") == target or node.get("text", "").startswith(target + " ") for target in expected)
+                for node in nodes)
+            detail = any(node.get("text") == "所选连接归因" or node.get("content-desc") == "所选连接归因" for node in nodes)
+            return heading or (chosen and detail)
 
         # On narrow screens the detail panel follows the list; it is focused after the tap but may
         # still sit partly below the fold, so look a few small scrolls further down before failing.
