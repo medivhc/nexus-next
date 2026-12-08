@@ -680,6 +680,25 @@ nexus run --secret OPENAI_API_KEY=vault:openai -- python app.py   # 在 home 上
 `nexus` 自己不在任何输出里打印秘密；条目不存在、没有授权或被拒绝时程序不启动。以 agent 身份运行时和 `nexus vault get` 一样
 按 `vault.read` 判定、可以即时审批（带上 `--reason`），每次取用都记入审计。程序自己把秘密打印出来不归 `nexus` 管。
 
+### 一台主机多端口的应用：端口组（R159）
+
+Sunshine/Moonlight 这类应用在一台主机上同时用多个 TCP 与 UDP 端口，客户端只填一个主机名。在这台主机上把它要用的端口发布成一个**端口组**：
+
+```sh
+nexus publish moonlight --ports 47984/tcp,47989/tcp,48010/tcp,47998-48000/udp   # 在 win-host 上
+```
+
+别的设备经完整节点（第 10 节）或 Android VPN 在应用里填 `win-host.internal`（两段式，设备地址）即可：发往它的 TCP 连接与 UDP 数据报按目标端口落到组里，
+到 win-host 上同一端口的程序；**不在组里的端口一律拒绝**，不会放行这台设备的其他端口。每条连接按组授权（`svc.connect@win-host/svc/moonlight`，
+你自己的设备默认允许，agent 与网页登录需显式授权）并记入 win-host 的审计。
+
+- 端口写成 `<端口>/tcp`、`<端口>/udp` 或 `<起>-<止>/udp`，逗号分隔或多次 `--ports`；每组最多 128 个端口；同一台设备上同协议的端口不能属于两个组；组名不能与服务重名。`--host` 指定本机地址（默认 `127.0.0.1`）。
+- `nexus ls win-host` 列出对你开放的组和端口；`nexus unpublish moonlight` 撤销。
+- 某个端口连不上时：`nexus route explain win-host.internal:47989` 说明这个端口的 TCP/UDP 属于哪个组，或为什么被拒绝（并列出开放的组）；`nexus flow decisions` 里被拒的连接原因是 `device_port_not_published`。
+- 不经虚拟网卡访问组里的一个 TCP 端口：`nexus connect win-host/moonlight --port 47989 [--listen 127.0.0.1:47989]`。
+- `<服务>.<设备>.internal` 照旧（一个服务、任何端口）；把组名写成三段式（`moonlight.win-host.internal`）不会按端口转发。
+- 设备地址只有 IPv4（AAAA 为空，客户端会用 A 记录）；同一个名字在常驻程序运行期间是同一个地址，重启后可能变化，客户端按名字重新解析即可。对方 Nexus 版本较旧时会提示升级对方。
+
 ### 远程桌面
 
 Nexus 不自己传画面，而是让现成的远程桌面（VNC 或 RDP）经 Nexus 的网络连起来：被看的设备上打开系统自带的
@@ -834,6 +853,7 @@ curl http://web.home.internal/           # 不设代理，任何程序都能用
 ```
 
 - `<服务>.<设备>.internal` 解析成本机临时地址，连这个地址的任何端口都到那个服务；授权和审计同 `nexus connect`。
+- `<设备>.internal` 解析成这台设备的临时地址，只放行它发布的端口组里的端口（TCP 与 UDP，目标端口原样保留，见第 8 节“端口组”）；不在名册里的设备回 NXDOMAIN。
 - 路由规则里不直连的域名也解析成本机临时地址，连接按规则走；其余名字照常解析。
 - 有 systemd-resolved 时自动把 `.internal` 交给名字服务；否则按日志里的说明配置（例如 dnsmasq 的
   `server=/internal/198.18.0.2`）。
@@ -1024,7 +1044,7 @@ agent 读写工作区要有 `drive.read` / `drive.write`，`drive ls` 只列出�
 ## 13. 临时分享
 
 把一个文件或目录、一个用 `--proto http` 发布的网页服务、或一个正在运行的终端会话，用一条链接临时给不在网络里的人看。
-访客不需要通行密钥，在浏览器里打开链接就能用；一切都是**只读**的。分享只能分享**本机**上的东西。
+访客不需要通行密钥，在浏览器里打开链接就能用；这些都是**只读**的。远程桌面、SSH 等 TCP 服务也能分享，见本节后面。分享只能分享**本机**上的东西。
 
 ```sh laptop
 nexus share create --drive work:/notes --ttl 30m --max-uses 3     # 工作区里的文件或目录
@@ -1048,6 +1068,26 @@ nexus share revoke <编号>                                         # 立即失�
 | 网页服务 | 页面里直接打开，和网页节点打开服务的限制一样（第 11 节） |
 | 终端 | 实时看到屏幕和输出；访客的按键和窗口大小都不送到会话里，会话本身不受影响 |
 | 记录 | 每次打开和访问（包括过期、次数用完、已撤销、越界被拒的）都记在本机的 `nexus audit` 里，主体写作 `share:<编号>` |
+
+### 分享远程桌面、SSH 等 TCP 服务（R160、R161）
+
+`--service` 也可以是用 `vnc`、`rdp`、`tcp` 发布的服务（UDP 服务暂不能分享）。分享链接只授权到这一个服务，期限、次数、撤销同上。
+
+```sh
+nexus share create --service desktop --ttl 1h                    # VNC：访客在浏览器里直接看，默认只读观看（键盘鼠标被本机拦下）
+nexus share create --service desktop --allow-input --ttl 30m     # 允许访客操作 VNC
+nexus share create --service ssh --ttl 2h --max-uses 1           # SSH（发布为 tcp）：访客在电脑上用命令行连接
+```
+
+访客打开链接看到三种方式：
+
+| 方式 | 说明 |
+| --- | --- |
+| 浏览器直接打开 | 只用于 VNC。页面经端到端加密连接直接到这台设备，锚点只做中继，不做明文转发。网页里的 SSH 终端还没有 |
+| 桌面命令行 | 装了 Nexus 的电脑上运行 `nexus connect --share '<分享链接>' --listen 127.0.0.1:2222`，再 `ssh -p 2222 用户@127.0.0.1`；不需要加入网络，也不需要常驻程序。`--listen` 只能是本机地址（127.0.0.1 或 ::1）。不给 `--listen` 时接标准输入输出，可以写成 `ssh -o ProxyCommand="nexus connect --share '<分享链接>'" 用户@任意名`。分享被撤销或过期后连接断开，命令以退出码 105 结束 |
+| 手机 Nexus App | App 还不能直接打开分享链接（后续版本）；手机上看 VNC 请用浏览器方式 |
+
+本机管理界面的“本机临时分享”也能新建服务分享：选服务、有效期、次数，VNC 可勾选“允许访客操作”；链接只在创建后显示一次。
 
 - 访客的流量和网页节点一样经锚点的中继到这台设备，所以这台设备要开着。
 - 分享的是这台设备上工作区的**当前内容**（包括还没提交的改动），不是存储设备上的版本；
@@ -1073,6 +1113,27 @@ nexus vault sync                         # 写入时不在线的设备：从管�
 ```sh
 nexus vault rm openai-key                # 管理设备上：删除，并通知各设备擦掉
 ```
+
+本机管理界面（桌面窗口、Android 管理页或下面的 `nexus ui`）的「安全与凭据 → Vault」页列出条目名、版本、更新时间、
+授权矩阵（含 agent 的 `vault.read` 授权）、需轮换清单与最近的取用记录，**永远不显示秘密的值**。管理设备上可以在矩阵里撤销某台设备的授权
+（它会擦掉本地密文；它见过当前版本，之后吊销它时这个条目照样列入需轮换），也可以删除条目，两者都要再输入一遍条目名确认。
+新增授权仍用 `nexus vault put`。
+
+## 本机网页管理界面（nexus ui）
+
+没有桌面的主机（服务器、NAS）用 `nexus ui` 打开和桌面版相同的管理界面：
+
+```sh
+nexus ui --dir apps/nexus-management/dist   # 页面文件目录；也可以用 NEXUS_UI_DIR，或放在 nexus 旁边的 ../share/nexus/management
+```
+
+它只监听 `127.0.0.1`，在终端打印一次登录链接（`http://127.0.0.1:<端口>/login?token=…`），链接用一次就失效；按 Ctrl-C 结束后页面立即失效，
+再用要重新运行。远程主机在你的电脑上用两端端口相同的转发再打开链接：`ssh -L <端口>:127.0.0.1:<端口> <主机>`（端口不同会被 Host 校验拒绝）。
+不能以 agent 身份运行（`--agent` 或 `NEXUS_AGENT` 时拒绝启动）。页面里「打开服务」请改用 `nexus open`。
+
+管理界面的「路由与分流 → 规则诊断」可以编辑已有规则：先预览修改前后与冲突，确认后替换，替换前保存上一版，可「恢复上一版」。
+「网络设置 → 网络参数」显示中继与碰头服务、锚点、本机出口（这三项即时生效），以及常驻程序的启动参数——这些标着「需重启生效」，
+要改就带新参数重新 `nexus daemon install …` 或重新运行 `nexus daemon`。
 
 - 条目名只能用字母、数字、`-` 和 `_`。不给 `--value` 时从标准输入读，避免秘密留在 shell 历史里。
 - 写入时管理设备把条目分别加密推给每台被授权的设备；没被授权的设备磁盘上不会有它，`vault sync` 也取不到。

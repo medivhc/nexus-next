@@ -220,6 +220,7 @@ fn main() {
                 ssh_proxy::run(ctl, host).await
             }
             Cmd::Web { cmd: nexus_cli::WebCmd::Serve { dir, listen } } => web_serve::run(&mut Terminal, dir, listen).await,
+            Cmd::Ui { listen, dir } => run_ui(&data_dir, agent.is_some(), listen, dir.as_deref()).await,
             Cmd::Discovery { cmd: nexus_cli::enrollment::DiscoveryCmd::Serve { listen, mode } } => {
                 nexus_cli::enrollment::run_discovery_serve(&mut Terminal, listen, mode).await
             }
@@ -345,4 +346,44 @@ fn data_dir(cli: &Cli) -> PathBuf {
     }
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| ".".into());
     home.join(".local/share/nexus")
+}
+
+/// `nexus ui`（R158）：只连本人控制入口；以 agent 身份运行时拒绝（R16）。
+async fn run_ui(data_dir: &std::path::Path, as_agent: bool, listen: &str, dir: Option<&std::path::Path>) -> i32 {
+    use nexus_cli::ui_server::{find_assets, UiServer};
+    let fail = |code: i32, kind: &str, message: &str| {
+        Terminal.err(format!("{}\n", serde_json::json!({ "error": kind, "message": message })).as_bytes());
+        code
+    };
+    if as_agent {
+        return fail(nexus_cli::EXIT_DENIED, "denied", "agent 凭据不能打开管理界面：请以本人身份运行 nexus ui");
+    }
+    let Ok(addr) = listen.parse::<std::net::SocketAddr>() else {
+        return fail(EXIT_USAGE, "usage", &format!("--listen 应当是 地址:端口，例如 127.0.0.1:0：{listen}"));
+    };
+    let assets = match find_assets(dir) {
+        Ok(a) => a,
+        Err(e) => return fail(nexus_cli::EXIT_INVALID_INPUT, "invalid_input", &e.0),
+    };
+    let server = match UiServer::bind(addr, assets, data_dir.to_path_buf()).await {
+        Ok(s) => s,
+        Err(e) => {
+            let code = if addr.ip().is_loopback() { nexus_cli::EXIT_INTERNAL } else { nexus_cli::EXIT_INVALID_INPUT };
+            return fail(code, "invalid_input", &e.0);
+        }
+    };
+    let port = server.port();
+    Terminal.out(
+        format!(
+            "Nexus 管理界面已在本机打开（只监听回环地址，按 Ctrl-C 结束）。\n\
+             登录链接（只显示这一次，用过即失效，不要分享）：\n\n  {}\n\n\
+             远程主机：在你的电脑上运行 ssh -L {port}:127.0.0.1:{port} <主机>，再在浏览器打开上面的链接。\n",
+            server.login_url()
+        )
+        .as_bytes(),
+    );
+    tokio::select! {
+        _ = server.run() => 0,
+        _ = tokio::signal::ctrl_c() => 0,
+    }
 }

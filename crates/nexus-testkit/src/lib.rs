@@ -172,7 +172,8 @@ impl World {
                         }
                         Ok(agent) => {
                             let mut input = std::io::Cursor::new(stdin.to_vec());
-                            run_client(&cli.cmd, &nexus_cli::ReasonedCtl::new(&ChanCtl(tx.clone(), agent), cli.reason.clone()), &mut input, &mut sink).await
+                            // 装箱：run_client 的状态很大，未优化构建下内联进场景的 future 会撑爆测试线程的栈。
+                            Box::pin(run_client(&cli.cmd, &nexus_cli::ReasonedCtl::new(&ChanCtl(tx.clone(), agent), cli.reason.clone()), &mut input, &mut sink)).await
                         }
                     },
                 };
@@ -745,6 +746,26 @@ impl Browser {
     ) -> Result<nexus_web_core::HttpResponse, nexus_wire::WireError> {
         let g = self.guest();
         on_guest!(g, n => n.http_fetch(req).await)
+    }
+
+    /// 访客在页面里看分享的 VNC 远程桌面（R160）：页面用的同一份网页节点核心，第一次完整画面到了（或失败）后返回。
+    pub async fn share_desktop(&self, password: Option<&str>) -> Result<WebDesktop, nexus_wire::WireError> {
+        let g = self.guest();
+        let state = Arc::new(Mutex::new(DesktopState::default()));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (first_tx, first_rx) = tokio::sync::oneshot::channel();
+        let password = password.map(str::to_string);
+        let st = state.clone();
+        tokio::task::spawn_local(async move {
+            let mut ui = DesktopPage { state: st.clone(), input: rx, first: Some(first_tx) };
+            let result = on_guest!(g, n => n.run_desktop(password.as_deref(), &mut ui).await);
+            if let Some(tx) = ui.first.take() {
+                let _ = tx.send(result.clone().map(|_| ()));
+            }
+            st.lock().unwrap().ended = Some(result);
+        });
+        first_rx.await.expect("访客远程桌面的任务提前结束")?;
+        Ok(WebDesktop { state, input: tx })
     }
 
     /// 访客只读观看分享的终端会话（M9.1）。

@@ -13,7 +13,7 @@
 
 | 原编号 | 主题 | 关联 R / Issue / PR | 当前状态（`main@06ed89e`） | 真实剩余缺口 / 下一步 |
 | --- | --- | --- | --- | --- |
-| A1 | 本地管理 UI 补齐与无头入口 | R121、R124–R125 / [#62](https://github.com/medivhc/nexus-next/issues/62) / PR #65、#71 | **框架已实现**（桌面 Tauri + Android WebView） | 补齐删改规则、发布/撤销服务、Vault、网络设置页；评估带鉴权的无头 `nexus ui` |
+| A1 | 本地管理 UI 补齐与无头入口 | R121、R124–R125、R157、R158 / [#62](https://github.com/medivhc/nexus-next/issues/62) / PR #65、#71 | **已实现**（规则删改、服务发布/撤销、DNS、Vault、网络参数页；带一次性令牌的 `nexus ui`） | Tauri / Android 外壳与 `ssh -L` 远程访问验收；发布包附带页面文件；Stitch 稿补登记 |
 | A2 | 远程配置查看与下发增强 | R124–R125 / [#43](https://github.com/medivhc/nexus-next/issues/43)、[#62](https://github.com/medivhc/nexus-next/issues/62) / PR #71 | **已实现**（R124–R125、R152–R154） | Android 外壳 redroid 回归与真机通知验收 |
 | A3 | 管理身份高可用与 `init` 恢复改进 | R64、R75、R144、R145 | **1/3 已实现**（R144–R145） | `init` 抄写校验与带外引导（1/3 小改）；2-of-3 分片/备用管理员（2 中长期） |
 | A4 | 规则引擎交叉匹配（App × 域名） | R41、R107、R112、R125、R150–R151 | **已实现**（R150–R151，协议 19.13） | Linux netns 受管服务真实接管、Android 真机验收 |
@@ -21,8 +21,8 @@
 | B5 | 动态中继池与内网网关模式 | [design-relay-mesh.md](design-relay-mesh.md)、[PR #72](https://github.com/medivhc/nexus-next/pull/72) | **设计评审中** | 以 PR #72 规范为准（独立 Signed Connectivity Config + Relay 准入认证 + mDNS 新 crate） |
 | B6 | Peer Transit（同伴转接） | [design-relay-mesh.md](design-relay-mesh.md)、[PR #72](https://github.com/medivhc/nexus-next/pull/72) | **设计评审中** | 以 PR #72 规范为准（显式启用 + 授权、≤2 跳、端到端加密、审计与资源限额） |
 | B4 | 连通性与中继健康诊断 | R94、R124 / [PR #72](https://github.com/medivhc/nexus-next/pull/72) | **基础已实现**（R94），增强项评审中 | 在 `nexus doctor`（R94）基础上增量扩展中继/rendezvous 探测、远端诊断与归因 |
-| C5 | 分享链接支持 TCP/UDP 服务 | R73、R78 | 待立项（真实缺口） | 延续 R78 浏览器 WASM 端到端加密架构（无锚点明文桥），补齐桌面/移动访客引导 |
-| C6 | Android DNS 诊断与设备级解析 | R43、R46、R105、R155 / [#43](https://github.com/medivhc/nexus-next/issues/43) | C6a **已实现**（R155）；C6b 待做（第三批） | C6b：`<设备>.internal` 稳定地址与多端口服务；C6a 真机验收 |
+| C5 | 分享链接支持 TCP/UDP 服务 | R73、R78、R160、R161 | **TCP 已实现**（R160 浏览器 VNC 只读/可操作、R161 `nexus connect --share` 与三档落地页，协议 19.18） | 网页 SSH 终端（WASM SSH 客户端）、UDP 服务分享、Android App 承接分享链接为后续需求 |
+| C6 | Android DNS 诊断与设备级解析 | R43、R46、R105、R155 / [#43](https://github.com/medivhc/nexus-next/issues/43) | C6a **已实现**（R155）；C6b **已实现**（R159，多端口服务组；真机待验） | C6b：`<设备>.internal` 稳定地址与多端口服务；C6a 真机验收 |
 | C7 | Android App 终端会话 UI | R04–R08、R30、R66、R156 | **已实现**（R156，管理界面终端标签） | Android 外壳 redroid 回归与真机验收 |
 | C8 | Android 设备能力发布（插件化 + MCP） | R72、R76 | 待立项（大需求） | 分阶段立项，内置四层授权与 Android 14+ 前台服务类型声明 |
 | D8 | daemon 系统级保活安装 | R146 | **已实现**（真机待验） | 避开已占用的 `nexus service`（R119），采用 `nexus daemon install/uninstall/status` |
@@ -45,6 +45,8 @@
    - 服务页：支持本机服务一键发布/撤销（含 `--proto` 与 `--env`）；
    - Vault 页：条目列表、授权矩阵、轮换清单与取用审计；
    - 网络页：relay / rendezvous / 锚点 / 本机出口开关配置；涉及 daemon 启动参数的 L2 变更标注“需重启生效”。
+**进展（R157、R158，分支 `b3-a1`）**：规则编辑（预览差异 → 比较并替换 → LKG 回滚）、Vault 页（元数据/授权矩阵/需轮换/取用审计，只能收窄授权，删除与撤销需输入条目名）、网络参数页（锚点、本机出口、启动参数标“需重启生效”）与无头 `nexus ui` 已实现，验收见 [功能点](feature-points/management-ui-completion.md)。服务发布/撤销与 DNS 面板此前已在 `main`。
+
 2. **无头主机本地 Web 入口（`nexus ui` / `daemon --ui`）**：
    - 解决无桌面环境或未安装 Tauri 运行时的主机无法通过图形界面配置的问题。
    - **安全红线**：监听 `127.0.0.1:<port>` 的本地 HTTP 界面**绝不可裸奔免鉴权**——必须强制启用每次启动生成的随机访问令牌（或登录凭据）、严格的 `Host`/`Origin` 校验（防范 DNS Rebinding 与 CSRF），并保持与 `--agent-socket` 的权限隔离（R16），防止同机低权限进程或 agent 越权调用管理接口。
@@ -141,6 +143,8 @@
 ## C. 服务与访问类
 
 ### C5. 分享链接支持 TCP/UDP 服务（SSH、VNC、串流、数据库）
+> **进展**：TCP 部分由 R160、R161 实现（见 [需求与验收](feature-points/share-tcp-services.md)）：VNC 浏览器直连（默认只读，分享设备拦下输入）、桌面 `nexus connect --share` 以分享链接为唯一凭据、三档落地页、管理界面新建服务分享。选择复制 CLI 命令而不注册 `nexus://`。网页 SSH 终端、UDP 分享、Android App 承接分享仍待做。
+
 **背景**：`nexus share create`（R73）目前仅支持 Drive 文件/目录、`--proto http` 服务与只读终端观看；而登录后的网页节点已实现 **R78 浏览器看 VNC**（`web/desktop.mjs`：由浏览器 WASM WebNode 直接走端到端加密 iroh QUIC 说 RFB，**不依赖 noVNC，也不经锚点做 WebSocket→TCP 桥接**）。
 
 **三档访客体验（严格保持端到端加密，不引入锚点明文桥）**：
@@ -155,7 +159,7 @@
 
 **拆分为两项清晰需求**：
 1. **C6a — Android VPN DNS 闭环与诊断**：在现有 Android 诊断页补充真实的 DNS 解析探测入口（区分 `.internal` FakeIP 分配、上游透传结果、Private DNS 干扰提示），并在红蓝/模拟器及真机上端到端验证普通 App 访问 `<服务>.<设备>.internal`。
-2. **C6b — 设备级稳定虚拟地址 / 多端口服务（待立项）**：支持类似 Sunshine/Moonlight 这类单主机多端口（TCP+UDP）协议的访问模型——明确是否引入 `<设备>.internal` 设备级虚拟地址映射，或支持多端口服务组发布，同时守住服务级授权与审计边界（不得退化为无授权全端口裸放行）。
+2. **C6b — 设备级稳定虚拟地址 / 多端口服务（已实现：R159，见 [需求与验收](feature-points/device-port-groups.md)；Android 真机与真实 Moonlight 串流待验）**：支持类似 Sunshine/Moonlight 这类单主机多端口（TCP+UDP）协议的访问模型——明确是否引入 `<设备>.internal` 设备级虚拟地址映射，或支持多端口服务组发布，同时守住服务级授权与审计边界（不得退化为无授权全端口裸放行）。
 
 ### C7. Android App 终端会话 UI
 **背景**：核心网络层完整支持常驻终端会话（R04–R08、R66），但 Android App 目前无交互终端界面，手机端管理设备需额外安装 Termux。

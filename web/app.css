@@ -97,6 +97,15 @@ button:disabled { opacity: 0.5; cursor: default; }
 .share-open-tab { font-size: 14px; }
 .share-terminal-wrap { display: flex; flex-direction: column; gap: 8px; }
 .share-xterm { height: 65vh; min-height: 320px; padding: 4px; border-radius: 8px; background: #000; overflow: hidden; }
+.share-tiers { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; margin-top: 8px; }
+.share-tier { padding: 14px 16px; border-radius: 12px; border: 1px solid var(--border); background: var(--surface); min-width: 0; }
+.share-tier h2 { margin: 0 0 6px; font-size: 16px; }
+.share-tier[data-available="false"] h2 { color: var(--muted); }
+.share-desk-form { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
+.share-cmd { white-space: pre-wrap; word-break: break-all; padding: 8px 10px; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; font-size: 12px; }
+.share-download { display: inline-block; margin-top: 6px; color: var(--accent); font-size: 14px; }
+.share-desktop { grid-column: 1 / -1; }
+.share-desk-canvas { display: block; max-width: 100%; margin-top: 8px; border-radius: 6px; background: #000; image-rendering: pixelated; }
 @media (max-width: 640px) {
   main { padding: 12px; }
   header { padding: 8px 12px; }

@@ -24,6 +24,7 @@ nexus-sys-real.workspace = true
 nexus-fabric.workspace = true
 nexus-fabric-iroh.workspace = true
 nexus-runtime.workspace = true
+nexus-web-core.workspace = true
 tokio.workspace = true
 clap.workspace = true
 serde.workspace = true

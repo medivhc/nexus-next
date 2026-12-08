@@ -42,6 +42,10 @@ M7.1 起，同一协议主版本内的任何两个版本互相连得上（R65）
   目标只对协议 ≥ 19.13 的管理节点声明 `AppDomainRoutes`（旧管理节点解不了这个变体）；管理节点预检带交叉规则的策略前先读能力，没有时说明升级哪台设备。
   19.14（R154）：远程管理只读状态 `ManagedRequest::GetState` 新增视图 `StateView::Runtime` 与回应 `ManagedState::Runtime`（常驻程序启动参数摘要、待重启标记，
   敏感值在目标上脱敏；授权 `read-diagnostics`），都追加在嵌套枚举末尾，网页节点同样编译。旧目标回应 `UnsupportedVersion`。
+  19.18（R160、R161）：临时分享目标 `ShareTarget` 末尾追加 `Tcp { name, proto, view_only }`（非 HTTP 的 TCP 服务分享），
+  访客仍用 `ShareServiceConnect { token }` 连接（不加 `Request` 变体，网页节点的序号不受影响）。19.17 及更早的访客/设备解不了
+  这个变体：访客打开这类分享得到“对方版本较新，请升级本机”的说明。只读 VNC 分享由分享设备过滤访客的 RFB 输入，线上格式不变。
+  （编号由主线合并时统一调整；19.16 已被 #141 占用。）
 - 软件版本（`Cargo.toml` 的 `version`，`nexus --version`）和协议版本是两回事：
   不改协议的发布不动 `WIRE_MINOR`。
 
@@ -99,3 +103,13 @@ M7.1 起，同一协议主版本内的任何两个版本互相连得上（R65）
 ### 19.15：普通入网审批员收件箱
 
 原生端在请求/响应末尾追加 EnrollmentApproverInbox。签发方只允许当前名册中仍持有本机签发的有效设备授权的成员读取；不返回 SAS、邀请秘密、地址提示或完整历史。该请求没有批准或签发作用，旧端仍按原协议与不支持的请求处理。
+
+### 19.17：多端口服务组（R159）
+
+请求末尾追加 `SvcGroups`（授权同 `SvcList`，即 `node.info`；回应 `SvcGroups(Vec<ServiceGroupInfo>)`，只含调用者有 `svc.connect@<设备>/svc/<组>` 的组，不含发布方本机地址）、
+`SvcGroupConnect { name, port }` 与 `SvcGroupDatagram { name, port }`（授权 `svc.connect@<设备>/svc/<组>`，与同名服务共用名字空间；端口或协议不在组里回 `NotFound`；
+之后的流分别与 `SvcConnect`、`SvcDatagram` 相同）。三者与回应都 `#[cfg(not(target_arch = "wasm32"))]`。
+旧设备回应 `UnsupportedVersion`：使用方说明“对方版本较旧，不支持多端口服务组，请升级对方”，不退回任何放行方式。
+本机控制通道追加 `CtlRequest::PublishGroup`、`ServiceGroups`、`ConnectGroup`，`CtlResponse::ServiceGroups`，`RouteExplanation::Device`。
+（编号 19.17 由第三批分配；合并时由主线统一调整，19.16 留给 #141。）
+
