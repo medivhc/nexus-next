@@ -56,6 +56,10 @@
             android:name=".ManagementActivity"
             android:exported="false"
             android:label="设备与服务" />
+        <activity
+            android:name=".SecurityOverviewActivity"
+            android:exported="false"
+            android:label="Agent 审批与 Vault" />
         <service android:name=".NexusVpnService"
             android:exported="false"
             android:permission="android.permission.BIND_VPN_SERVICE"
