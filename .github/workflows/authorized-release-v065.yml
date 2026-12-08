@@ -1,0 +1,49 @@
+name: Authorized Nexus v0.6.5 release kickoff
+on:
+  push:
+    branches: [release/kickoff-v0.6.5]
+permissions:
+  contents: write
+  actions: write
+concurrency:
+  group: authorized-nexus-v0.6.5-release
+  cancel-in-progress: false
+jobs:
+  kickoff:
+    if: github.repository == 'medivhc/nexus-next' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SHA: f6b2119488cd3532a34ef554d2af41457bffe186
+      CI_RUN: '48100558228'
+      PR_RUN: '48090148774'
+      PR_SHA: e1933884ffab3f551a64f6180f1b8c6d88f0a3a3
+      TAG: v0.6.5
+    steps:
+      - name: Wait for required CI and release only the verified merge
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_REPOSITORY"
+          assert_main() { test "$(gh api "repos/$repo/git/ref/heads/main" --jq '.object.sha')" = "$SHA"; }
+          assert_main
+          gh api "repos/$repo/pulls/132" | jq -e --arg sha "$SHA" --arg head "$PR_SHA" '.merged == true and .merge_commit_sha == $sha and .head.sha == $head' >/dev/null
+          gh api "repos/$repo/actions/runs/$PR_RUN" | jq -e --arg head "$PR_SHA" '.head_sha == $head and .name == "Product V1 acceptance" and .conclusion == "success"' >/dev/null
+          gh api "repos/$repo/actions/runs/$PR_RUN/jobs" | jq -e '[.jobs[] | select(.name == "Product V1 Android AOSP network fixtures" and .conclusion == "success")] | length == 1' >/dev/null
+          for ((i=1; i<=60; i++)); do
+            assert_main
+            result=$(gh api "repos/$repo/actions/runs/$CI_RUN" | jq -er --arg sha "$SHA" 'select(.head_sha == $sha and .head_branch == "main" and .event == "push" and .name == "CI") | if .status == "completed" then .conclusion else "pending" end')
+            printf 'Required main CI: %s\n' "$result"
+            case "$result" in success) break ;; pending) sleep 60 ;; *) exit 1 ;; esac
+          done
+          test "$result" = success
+          gh api "repos/$repo/actions/runs/$CI_RUN/jobs" | jq -e '[.jobs[] | select(.name == "Required CI gate" and .conclusion == "success")] | length == 1' >/dev/null
+          version_file=$(gh api "repos/$repo/contents/Cargo.toml?ref=$SHA" --jq .content | base64 -d)
+          test "v$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' <<< "$version_file")" = "$TAG"
+          manifest=$(gh api "repos/$repo/contents/android/AndroidManifest.xml?ref=$SHA" --jq .content | base64 -d)
+          grep -Fq "android:versionName=\"${TAG#v}\"" <<< "$manifest"
+          assert_main
+          gh api --method POST "repos/$repo/git/refs" -f "ref=refs/tags/$TAG" -f "sha=$SHA" --jq '.ref'
+          # GITHUB_TOKEN-created tags do not fan out to push workflows.
+          gh workflow run release.yml --repo "$repo" --ref main -f "tag=$TAG"
