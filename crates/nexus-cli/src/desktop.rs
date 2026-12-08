@@ -263,7 +263,7 @@ pub(crate) async fn serve<C: Ctl, K: Sink>(
             sink.err(format!("打不开查看器（{e}）：{}\n", manual_hint(proto, local)).as_bytes());
         }
     }
-    forward_forever(ctl, &listener, node, name).await
+    forward_forever(ctl, &listener, node, name, None).await
 }
 
 /// 当前系统。

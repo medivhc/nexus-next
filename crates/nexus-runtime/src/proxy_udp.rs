@@ -78,6 +78,7 @@ impl<T: Transport, S: System> Node<T, S> {
             Decision::Service { device, service } => {
                 return self.open_udp_service(&device, service, trace).await
             }
+            Decision::Device { device } => return self.open_device_udp(&device, target.port, trace).await,
             Decision::Rule { outbound, .. } | Decision::Default(outbound) => outbound,
             Decision::BadInternalName => {
                 trace.blocked("invalid_internal_target");
@@ -310,7 +311,7 @@ impl<T: Transport, S: System> Node<T, S> {
 fn is_internal(target: &Target) -> bool {
     matches!(
         route::decide(target, &[]),
-        Decision::Service { .. } | Decision::BadInternalName
+        Decision::Service { .. } | Decision::Device { .. } | Decision::BadInternalName
     )
 }
 

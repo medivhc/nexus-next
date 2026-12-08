@@ -506,6 +506,161 @@ impl Framebuffer {
     }
 }
 
+/// 只读观看的转发过滤（R160）：分享设备在访客与 VNC 服务端之间转发时使用，访客一侧的客户端不可信。
+///
+/// 访客发往服务端的字节逐条解析：握手（版本、认证方式选择、VNC 密码应答、ClientInit）原样放行，
+/// 但 ClientInit 的“共享”标志强制为 1（访客连上时不把分享者自己的查看器挤掉）；之后只放行
+/// SetPixelFormat、SetEncodings、FramebufferUpdateRequest，丢掉 KeyEvent、PointerEvent、ClientCutText；
+/// 认不出的消息或不支持的认证方式（如 VeNCrypt、TLS：之后的字节无法解析）一律报错，调用方断开连接（失败即关闭）。
+/// 协议 3.3 由服务端决定认证方式，所以服务端发来的前 16 字节（版本 + 认证方式）要交给 [`ViewOnlyFilter::server`] 观察。
+pub struct ViewOnlyFilter {
+    stage: FilterStage,
+    buf: Vec<u8>,
+    /// 服务端发来的前 16 字节（版本 12 + 3.3 的认证方式 4）。
+    server_head: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FilterStage {
+    Version,
+    /// 3.3：等服务端给出的认证方式。
+    ServerChosen,
+    /// 3.7 及以后：访客选一种认证方式（1 字节）。
+    Choice,
+    /// VNC 密码应答（16 字节）。
+    AuthResponse,
+    ClientInit,
+    Normal,
+}
+
+impl Default for ViewOnlyFilter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ViewOnlyFilter {
+    pub fn new() -> Self {
+        Self { stage: FilterStage::Version, buf: Vec::new(), server_head: Vec::new() }
+    }
+
+    /// 观察服务端发来的字节（不修改，只看前 16 字节）。
+    pub fn server(&mut self, data: &[u8]) {
+        let want = 16usize.saturating_sub(self.server_head.len());
+        self.server_head.extend_from_slice(&data[..want.min(data.len())]);
+    }
+
+    /// 过滤访客发来的字节，返回应当转发给服务端的部分。出错后不应再用（断开连接）。
+    pub fn client(&mut self, data: &[u8]) -> Result<Vec<u8>, RfbError> {
+        self.buf.extend_from_slice(data);
+        let mut out = Vec::new();
+        let mut at = 0;
+        while let Some(used) = self.step(at, &mut out)? {
+            at += used;
+        }
+        self.buf.drain(..at);
+        if self.buf.len() > MAX_CUT_TEXT + 8 {
+            return Err(proto("访客发来的消息太长"));
+        }
+        Ok(out)
+    }
+
+    fn after_auth_type(&mut self, t: u32) -> Result<(), RfbError> {
+        self.stage = match t {
+            1 => FilterStage::ClientInit,
+            2 => FilterStage::AuthResponse,
+            other => return Err(RfbError::Unsupported(format!("只读观看只支持无认证和 VNC 密码，不支持认证方式 {other}"))),
+        };
+        Ok(())
+    }
+
+    fn step(&mut self, at: usize, out: &mut Vec<u8>) -> Result<Option<usize>, RfbError> {
+        let b = &self.buf[at..];
+        match self.stage {
+            FilterStage::Version => {
+                if b.len() < 12 {
+                    return Ok(None);
+                }
+                let v = &b[..12];
+                if &v[..4] != b"RFB " || v[7] != b'.' || v[11] != b'\n' {
+                    return Err(proto("访客发来的不是 RFB 版本"));
+                }
+                let minor = std::str::from_utf8(&v[8..11]).ok().and_then(|s| s.parse::<u16>().ok()).ok_or_else(|| proto("版本号不对"))?;
+                out.extend_from_slice(v);
+                self.stage = if minor >= 7 { FilterStage::Choice } else { FilterStage::ServerChosen };
+                Ok(Some(12))
+            }
+            FilterStage::ServerChosen => {
+                if self.server_head.len() < 16 {
+                    return Ok(None);
+                }
+                let t = u32_at(&self.server_head, 12);
+                if t == 0 {
+                    // 服务端拒绝连接：之后不会再有访客的消息需要放行。
+                    return Err(RfbError::Unsupported("服务端拒绝连接".into()));
+                }
+                self.after_auth_type(t)?;
+                Ok(Some(0))
+            }
+            FilterStage::Choice => {
+                let Some(&t) = b.first() else { return Ok(None) };
+                out.push(t);
+                self.after_auth_type(u32::from(t))?;
+                Ok(Some(1))
+            }
+            FilterStage::AuthResponse => {
+                if b.len() < 16 {
+                    return Ok(None);
+                }
+                out.extend_from_slice(&b[..16]);
+                self.stage = FilterStage::ClientInit;
+                Ok(Some(16))
+            }
+            FilterStage::ClientInit => {
+                if b.is_empty() {
+                    return Ok(None);
+                }
+                out.push(1);
+                self.stage = FilterStage::Normal;
+                Ok(Some(1))
+            }
+            FilterStage::Normal => {
+                let Some(&kind) = b.first() else { return Ok(None) };
+                let (len, pass) = match kind {
+                    0 => (20, true),
+                    2 => {
+                        if b.len() < 4 {
+                            return Ok(None);
+                        }
+                        (4 + 4 * usize::from(u16_at(b, 2)), true)
+                    }
+                    3 => (10, true),
+                    4 => (8, false),
+                    5 => (6, false),
+                    6 => {
+                        if b.len() < 8 {
+                            return Ok(None);
+                        }
+                        let n = u32_at(b, 4) as usize;
+                        if n > MAX_CUT_TEXT {
+                            return Err(proto("访客的剪贴板文字太长"));
+                        }
+                        (8 + n, false)
+                    }
+                    other => return Err(proto(format!("只读观看不放行访客的消息 {other}"))),
+                };
+                if b.len() < len {
+                    return Ok(None);
+                }
+                if pass {
+                    out.extend_from_slice(&b[..len]);
+                }
+                Ok(Some(len))
+            }
+        }
+    }
+}
+
 /// 测试用的最小 VNC 服务端（协议 3.8）。画面是一整块颜色：每收到一次按下的键，颜色换成由键码决定的颜色；
 /// 每次按下鼠标左键，在那个位置画一个点。客户端请求更新时把变化发过去。
 pub struct TestServer {
@@ -862,6 +1017,91 @@ mod tests {
             ]
         );
         assert_eq!(c.size(), (16, 4));
+    }
+
+    /// 经只读过滤对话：客户端发出的字节过一遍过滤器，服务端发出的字节交给过滤器观察。
+    fn converse_filtered(c: &mut RfbClient, s: &mut TestServer, f: &mut ViewOnlyFilter, first: &[u8]) -> Result<Vec<RfbEvent>, RfbError> {
+        let mut to_client = first.to_vec();
+        f.server(first);
+        let mut events = Vec::new();
+        for _ in 0..20 {
+            if to_client.is_empty() {
+                break;
+            }
+            let mut to_server = Vec::new();
+            for e in c.feed(&std::mem::take(&mut to_client))? {
+                match e {
+                    RfbEvent::Send(b) => to_server.extend(b),
+                    other => events.push(other),
+                }
+            }
+            let passed = f.client(&to_server)?;
+            to_client = s.feed(&passed).expect("服务端不应出错");
+            f.server(&to_client);
+        }
+        Ok(events)
+    }
+
+    #[test]
+    fn view_only_filter_drops_input_and_keeps_the_picture() {
+        for password in [None, Some("secret".to_string())] {
+            let mut s = TestServer::new(password.clone(), 4, 2);
+            let mut c = RfbClient::new(password);
+            let mut f = ViewOnlyFilter::new();
+            let events = converse_filtered(&mut c, &mut s, &mut f, TestServer::greeting()).unwrap();
+            assert_eq!(events[0], RfbEvent::Ready { width: 4, height: 2, name: "nexus-test".into() });
+            assert!(c.ready());
+            // 访客的键盘、鼠标、剪贴板到不了服务端；更新请求照常放行。
+            let mut input = key_event(true, 'a' as u32);
+            input.extend(pointer_event(1, 1, 1));
+            input.extend(client_cut_text("hi"));
+            input.extend(update_request(false, 0, 0, 4, 2));
+            let passed = f.client(&input).unwrap();
+            assert_eq!(passed, update_request(false, 0, 0, 4, 2));
+            let reply = s.feed(&passed).unwrap();
+            assert!(!reply.is_empty(), "非增量更新请求应当得到画面");
+            assert!(s.keys.is_empty());
+        }
+    }
+
+    #[test]
+    fn view_only_filter_forces_shared_and_handles_split_bytes() {
+        // 3.3、无认证：服务端的认证方式要先观察到；ClientInit 的共享标志强制为 1；逐字节喂也一样。
+        let mut f = ViewOnlyFilter::new();
+        f.server(b"RFB 003.003\n");
+        let mut out = Vec::new();
+        for b in b"RFB 003.003\n\x00" {
+            out.extend(f.client(&[*b]).unwrap());
+        }
+        assert_eq!(out, b"RFB 003.003\n", "认证方式未知时先不放行 ClientInit");
+        f.server(&1u32.to_be_bytes());
+        out.extend(f.client(&[]).unwrap());
+        assert_eq!(out, b"RFB 003.003\n\x01");
+        let msg = set_encodings();
+        let mut got = Vec::new();
+        for b in &msg {
+            got.extend(f.client(&[*b]).unwrap());
+        }
+        assert_eq!(got, msg);
+    }
+
+    #[test]
+    fn view_only_filter_fails_closed() {
+        // 不支持的认证方式（VeNCrypt 19）：之后的字节无法解析，断开。
+        let mut f = ViewOnlyFilter::new();
+        assert!(matches!(f.client(b"RFB 003.008\n\x13"), Err(RfbError::Unsupported(_))));
+        // 不认识的消息
+        let mut f = ViewOnlyFilter::new();
+        f.client(b"RFB 003.008\n\x01\x00").unwrap();
+        assert!(matches!(f.client(&[200]), Err(RfbError::Protocol(_))));
+        // 不是 RFB
+        assert!(ViewOnlyFilter::new().client(b"SSH-2.0-OpenSSH\r\n").is_err());
+        // 剪贴板长度过大
+        let mut f = ViewOnlyFilter::new();
+        f.client(b"RFB 003.008\n\x01\x00").unwrap();
+        let mut m = vec![6, 0, 0, 0];
+        m.extend(u32::MAX.to_be_bytes());
+        assert!(f.client(&m).is_err());
     }
 
     #[test]

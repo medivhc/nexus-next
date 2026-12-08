@@ -4,6 +4,7 @@ import { errorText, query } from "./api";
 import type { AppRouteRule, AppRulePreview, RouteRule, RuleDraft, RuleIssue, RulePreview, RuleRemovePreview } from "./api";
 import { observationTime } from "./shared/ServiceDiagnostics";
 import { Badge, ConfirmSurface, LockIcon } from "./shared/ui";
+import { RuleEdit } from "./RuleEdit";
 import type { BadgeTone } from "./shared/ui";
 
 type Candidate =
@@ -52,6 +53,8 @@ export function RouteEditor() {
   const [appRules, setAppRules] = useState<AppRouteRule[]>([]);
   const [candidate, setCandidate] = useState<Candidate>();
   const [removeCandidate, setRemoveCandidate] = useState<RuleRemovePreview>();
+  // R157：正在编辑的规则（同一时间只编辑一条）。
+  const [editing, setEditing] = useState<RouteRule>();
   const [issues, setIssues] = useState<RuleIssue[]>();
   const [confirmRollback, setConfirmRollback] = useState(false);
   const [overbroadConfirmed, setOverbroadConfirmed] = useState(false);
@@ -155,6 +158,7 @@ export function RouteEditor() {
   }
 
   async function previewRemove(index: number) {
+    setEditing(undefined);
     setCandidate(undefined);
     setConfirmRollback(false);
     setRemoveCandidate(undefined);
@@ -182,6 +186,7 @@ export function RouteEditor() {
       setCandidate(undefined);
       setRemoveCandidate(undefined);
       setConfirmRollback(false);
+      setEditing(undefined);
       setStatus("已恢复上一份可用规则。");
       await refreshRules(undefined);
     });
@@ -246,6 +251,7 @@ export function RouteEditor() {
               disabled={busy || confirmRollback}
               onClick={() => {
                 setRemoveCandidate(undefined);
+                setEditing(undefined);
                 setConfirmRollback(true);
               }}
             >
@@ -253,7 +259,7 @@ export function RouteEditor() {
             </button>
           </div>
         </div>
-        <p className="muted layer-hint">按自上而下顺序匹配，首条命中生效；新增或删除前均先只读预览并自动保存 LKG 快照。</p>
+        <p className="muted layer-hint">按自上而下顺序匹配，首条命中生效；新增、编辑或删除前均先只读预览并自动保存 LKG 快照。</p>
 
         {rules && (rules.length
           ? (
@@ -286,6 +292,20 @@ export function RouteEditor() {
                         </div>
                         <span className="rule-expression mono">{rule.match} → {rule.outbound}</span>
                       </div>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        aria-label={`编辑第 ${rule.index} 条规则`}
+                        onClick={() => {
+                          setCandidate(undefined);
+                          setRemoveCandidate(undefined);
+                          setConfirmRollback(false);
+                          setStatus("");
+                          setEditing(rule);
+                        }}
+                      >
+                        编辑
+                      </button>
                       <button
                         type="button"
                         className="btn-danger-ghost"
@@ -334,6 +354,19 @@ export function RouteEditor() {
             </div>
           )
           : <p className="audit-clean" role="status">未发现规则冲突。</p>)}
+
+        {editing && (
+          <RuleEdit
+            key={`${editing.index}:${editing.match}:${editing.outbound}`}
+            rule={editing}
+            onCancel={() => setEditing(undefined)}
+            onDone={async (message, nextIssues) => {
+              setEditing(undefined);
+              setStatus(message);
+              await refreshRules(nextIssues);
+            }}
+          />
+        )}
 
         {removeCandidate && (
           <ConfirmSurface tone="danger" title="确认删除本机规则">

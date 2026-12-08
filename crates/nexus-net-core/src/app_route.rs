@@ -67,7 +67,7 @@ pub fn is_hard(outbound: &Outbound) -> bool {
 /// 全局判定是否属于第 1 层。
 pub fn global_is_hard(decision: &Decision) -> bool {
     match decision {
-        Decision::Service { .. } | Decision::BadInternalName => true,
+        Decision::Service { .. } | Decision::Device { .. } | Decision::BadInternalName => true,
         Decision::Rule { outbound, .. } => is_hard(outbound),
         Decision::Default(_) => false,
     }
@@ -283,7 +283,10 @@ mod tests {
         assert_eq!(jp.decision, Decision::Rule { index: 1, outbound: Outbound::Policy("jp-only".into()) });
         // `.internal` 永远是第 1 层。
         assert_eq!(d("web.home.internal:80", true).layer, Layer::Hard);
-        assert_eq!(d("bad.internal:80", true).decision, Decision::BadInternalName);
+        assert_eq!(d("a.b.bad.internal:80", true).decision, Decision::BadInternalName);
+        // R159：设备地址同样是第 1 层，应用规则不能改写。
+        let device = d("home.internal:47984", true);
+        assert_eq!((device.layer, device.decision), (Layer::Hard, Decision::Device { device: "home".into() }));
         // 第 4 层：其他应用（没有交叉规则、没有整应用动作）访问 example.com 照全局。
         let others = d("www.example.com:443", false);
         assert_eq!(others.layer, Layer::Global);

@@ -11,6 +11,7 @@ pub mod http_rewrite;
 pub mod import;
 pub mod path_selector;
 pub mod policy;
+pub mod port_group;
 pub mod power;
 pub mod proxy_engine;
 pub mod rfb;
@@ -484,7 +485,9 @@ pub mod route {
     pub enum Decision {
         /// 网络里发布的服务。
         Service { device: String, service: String },
-        /// 以 `.internal` 结尾，但不是「服务.设备.internal」。
+        /// 两段式「设备.internal」：设备的地址，只放行设备发布的端口组（R159）。按目标端口在发布方判定。
+        Device { device: String },
+        /// 以 `.internal` 结尾，但不是「服务.设备.internal」或「设备.internal」。
         BadInternalName,
         /// 第 `index` 条规则（从 0 开始）。
         Rule { index: usize, outbound: Outbound },
@@ -507,6 +510,7 @@ pub mod route {
                     [service, device, _] if ok(service) && ok(device) => {
                         Decision::Service { device: device.to_string(), service: service.to_string() }
                     }
+                    [device, _] if ok(device) => Decision::Device { device: device.to_string() },
                     _ => Decision::BadInternalName,
                 };
             }

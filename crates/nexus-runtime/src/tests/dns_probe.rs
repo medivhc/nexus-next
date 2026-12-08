@@ -1,4 +1,4 @@
-// covers: R155
+// covers: R155, R159
 //! DNS 解析探测（R155）：同一个名字服务（`answer_dns`）回答诊断自己造的 A/AAAA 查询，报告分类、规则、路由和结果。
 use super::*;
 use nexus_net_core::dns_policy::DnsAction;
@@ -22,12 +22,14 @@ const QUICK: Duration = Duration::from_millis(200);
 async fn internal_names_are_classified_like_the_route_decision() {
     let node = node_in_network();
 
-    // 两段式：不是离线，是写法——设备在名册里也回 NXDOMAIN。
+    // 两段式（R159）：设备在名册里时是设备地址，分配临时地址；AAAA 为空。
     let report = node.dns_probe("Win-Host.internal.", false, QUICK).await.unwrap();
     assert_eq!(report.name, "win-host.internal");
     assert_eq!(report.kind, DnsProbeKind::DeviceOnly { device: "win-host".into(), device_known: true });
-    assert_eq!(report.a.rcode, DnsProbeRcode::Nxdomain);
-    assert_eq!(report.route, "bad_internal_name");
+    assert_eq!(report.a.rcode, DnsProbeRcode::Ok);
+    assert!(report.a.fake_ip);
+    assert_eq!((report.aaaa.rcode, report.aaaa.addrs.len()), (DnsProbeRcode::Ok, 0));
+    assert_eq!(report.route, "device");
     assert_eq!(report.dns_rule, "private_internal");
     assert!(report.tun_enabled);
     assert_eq!(report.tun_net.as_deref(), Some("198.18.0.0/16"));
@@ -35,6 +37,7 @@ async fn internal_names_are_classified_like_the_route_decision() {
 
     let report = node.dns_probe("nosuch.internal", false, QUICK).await.unwrap();
     assert_eq!(report.kind, DnsProbeKind::DeviceOnly { device: "nosuch".into(), device_known: false });
+    assert_eq!(report.a.rcode, DnsProbeRcode::Nxdomain, "不在名册里的设备不分配地址");
 
     let report = node.dns_probe("a.b.c.internal", false, QUICK).await.unwrap();
     assert_eq!(report.kind, DnsProbeKind::BadInternal);

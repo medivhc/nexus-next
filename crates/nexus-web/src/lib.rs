@@ -861,6 +861,23 @@ impl GuestSession {
         })
     }
 
+    /// 在页面里看被分享的 VNC 远程桌面（R160）。回调与 [`Session::desktop`] 相同；`password` 为空字符串表示不给密码。
+    /// 只读分享时页面不发送输入，分享设备也会拦下；分享被撤销、过期后 `on_end(-1, 原因)`。
+    pub fn desktop(&self, password: String, on_frame: Function, on_notice: Function, on_end: Function) -> Desktop {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let guest = self.guest.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let mut ui = JsDesktop { on_frame, on_notice, rx };
+            let password = (!password.is_empty()).then_some(password);
+            let (code, message) = match guest.run_desktop(password.as_deref(), &mut ui).await {
+                Ok(()) => (0, String::new()),
+                Err(e) => (-1, e.message),
+            };
+            let _ = on_end.call2(&JsValue::NULL, &JsValue::from(code), &JsValue::from(message));
+        });
+        Desktop { tx }
+    }
+
     /// 只读观看被分享的终端会话：输出喂给 `on_output(Uint8Array)`，状态变化通知 `on_notice(string)`，
     /// 结束或出错时调用 `on_end(code, message)`。返回 [`Terminal`] 句柄供页面在离开时调用 `leave()`。
     pub fn watch_terminal(

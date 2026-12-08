@@ -9,6 +9,9 @@ on:
       - 'crates/nexus-android/**'
       - 'crates/nexus-cli/src/management.rs'
       - 'crates/nexus-cli/tests/management.rs'
+      - 'crates/nexus-cli/tests/management_settings.rs'
+      - 'crates/nexus-cli/src/management_settings.rs'
+      - 'crates/nexus-cli/src/ui_server.rs'
       - 'tools/android_*e2e.py'
   workflow_dispatch:
     inputs:
@@ -65,7 +68,7 @@ jobs:
             if grep -Eq '^apps/nexus-management/|^\.github/workflows/fast-acceptance\.yml$' <<< "$changed"; then
               browser=true
             fi
-            if grep -Eq '^crates/nexus-cli/(src|tests)/management\.rs$|^\.github/workflows/fast-acceptance\.yml$' <<< "$changed"; then
+            if grep -Eq '^crates/nexus-cli/(src|tests)/management(_settings)?\.rs$|^crates/nexus-cli/src/ui_server\.rs$|^\.github/workflows/fast-acceptance\.yml$' <<< "$changed"; then
               owner=true
             fi
             if grep -Eq '^android/|^crates/nexus-android/|^tools/(android_.*e2e\.py|fast_android_ci\.sh)$|^\.github/workflows/fast-acceptance\.yml$' <<< "$changed"; then
@@ -109,7 +112,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: fast-management-ipc
-      - run: cargo test --locked -p nexus-cli --test management
+      - run: cargo test --locked -p nexus-cli --test management --test management_settings
 
   android:
     name: Android APK and selected scenarios

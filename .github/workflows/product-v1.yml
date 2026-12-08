@@ -181,6 +181,15 @@ jobs:
               --relay-host "$relay_host" --bin target/release/nexus \
               --relay-bin target/release/examples/local_relay 2>&1 | tee target/product-v1-enrollment-notice.log || notice=$?
           fi
+          # Notification-state changes also exercise the real opt-in, count and revocation path.
+          notice_state=0
+          if [[ "$RUN_ENROLLMENT_NOTICE" != true ]] &&
+             [[ -f target/product-v1-changed.txt ]] &&
+             grep -Fxq 'android/src/link/bewith/nexus/EnrollmentNotice.java' target/product-v1-changed.txt; then
+            python3 -u tools/android_enrollment_e2e.py --delegated-notice --serial emulator-5554 \
+              --relay-host "$relay_host" --bin target/release/nexus \
+              --relay-bin target/release/examples/local_relay 2>&1 | tee target/product-v1-notice-state.log || notice_state=$?
+          fi
           network=0
           python3 tools/product_v1_acceptance.py --case aosp --serial emulator-5554 \
             --sdk "$ANDROID_HOME" --report target/product-v1-aosp.json || network=$?
@@ -196,7 +205,7 @@ jobs:
                 --relay-bin target/release/examples/local_relay
             } 2>&1 | tee target/product-v1-security-overview.log || security_overview=$?
           fi
-          test "$profiles" -eq 0 && test "$network" -eq 0 && test "$enrollment" -eq 0 && test "$notice" -eq 0 && test "$security_overview" -eq 0
+          test "$profiles" -eq 0 && test "$network" -eq 0 && test "$enrollment" -eq 0 && test "$notice" -eq 0 && test "$notice_state" -eq 0 && test "$security_overview" -eq 0
       - name: Save Android evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -208,6 +217,7 @@ jobs:
             target/android-m1/*.png
             target/product-v1-profile-enrollment.log
             target/product-v1-enrollment-notice.log
+            target/product-v1-notice-state.log
             target/product-v1-security-overview.log
 
   desktop:

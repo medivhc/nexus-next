@@ -203,6 +203,7 @@ impl<T: Transport, S: System> Node<T, S> {
     ) -> FlowTrace {
         let (kind, reason) = match decision {
             Decision::Service { .. } => ("published_service", "published_service"),
+            Decision::Device { .. } => ("published_service", "device_port_group"),
             Decision::BadInternalName => ("reject", "invalid_internal_target"),
             Decision::Rule { outbound, .. } => (outbound_kind(outbound), "matched_rule"),
             Decision::Default(outbound) if app_override => {
