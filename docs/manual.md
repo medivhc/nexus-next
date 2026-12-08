@@ -1113,7 +1113,8 @@ nexus share create --service ssh --ttl 2h --max-uses 1           # SSH（发布�
 | 桌面命令行 | 装了 Nexus 的电脑上运行 `nexus connect --share '<分享链接>' --listen 127.0.0.1:2222`，再 `ssh -p 2222 用户@127.0.0.1`；不需要加入网络，也不需要常驻程序。`--listen` 只能是本机地址（127.0.0.1 或 ::1）。不给 `--listen` 时接标准输入输出，可以写成 `ssh -o ProxyCommand="nexus connect --share '<分享链接>'" 用户@任意名`。分享被撤销或过期后连接断开，命令以退出码 105 结束 |
 | 手机 Nexus App | App 还不能直接打开分享链接（后续版本）；手机上看 VNC 请用浏览器方式 |
 
-本机管理界面的“本机临时分享”也能新建服务分享：选服务、有效期、次数，VNC 可勾选“允许访客操作”；链接只在创建后显示一次。
+本机管理界面的“本机临时分享”也能新建服务分享：选服务、有效期、次数，VNC 可勾选“允许访客操作”；点“创建分享”后先弹出确认，
+列出分享的服务与范围、只读还是允许操作、有效期、次数上限，并提醒“链接即凭据”，点“确认创建”才真正创建（取消则什么都不发）；链接只在创建后显示一次。
 
 - 访客的流量和网页节点一样经锚点的中继到这台设备，所以这台设备要开着。
 - 分享的是这台设备上工作区的**当前内容**（包括还没提交的改动），不是存储设备上的版本；
@@ -1141,17 +1142,26 @@ nexus vault rm openai-key                # 管理设备上：删除，并通知�
 ```
 
 本机管理界面（桌面窗口、Android 管理页或下面的 `nexus ui`）的「安全与凭据 → Vault」页列出条目名、版本、更新时间、
-授权矩阵（含 agent 的 `vault.read` 授权）、需轮换清单与最近的取用记录，**永远不显示秘密的值**。管理设备上可以在矩阵里撤销某台设备的授权
-（它会擦掉本地密文；它见过当前版本，之后吊销它时这个条目照样列入需轮换），也可以删除条目，两者都要再输入一遍条目名确认。
-新增授权仍用 `nexus vault put`。
+授权矩阵（含 agent 的 `vault.read` 授权）、需轮换清单与最近的取用记录和授权变更，**永远不显示秘密的值**。管理设备上可以在矩阵里
+给已有条目**新增授权设备**（确认框列出将获得访问权的设备；管理设备在本机解开当前版本，按新的授权设备重新加密推送，不用重新输入秘密，
+对方随后就能 `nexus vault get`），也可以撤销某台设备的授权（它会擦掉本地密文；它见过当前版本，之后吊销它时这个条目照样列入需轮换），
+还可以删除条目；这三种操作都要再输入一遍条目名确认，新增与撤销都记进审计。条目在别处被改过（版本变了）时操作被拒绝，刷新后重做。
+成员设备上这一页只读；agent 凭据不能改授权。新建条目或换新秘密仍用 `nexus vault put`。
 
 ## 本机网页管理界面（nexus ui）
 
-没有桌面的主机（服务器、NAS）用 `nexus ui` 打开和桌面版相同的管理界面：
+没有桌面的主机（服务器、NAS）用 `nexus ui` 打开和桌面版相同的管理界面。发布包（Linux、macOS 的 `.tar.gz`，Windows 的 `.zip`）
+里 `nexus` 旁边带着页面目录 `management`：在解开的目录里直接 `./nexus ui` 就能用；按发布说明安装时把它一起装到
+`<前缀>/share/nexus/management`（`nexus` 在 `/usr/local/bin` 时就是 `/usr/local/share/nexus/management`）：
 
 ```sh
-nexus ui --dir apps/nexus-management/dist   # 页面文件目录；也可以用 NEXUS_UI_DIR，或放在 nexus 旁边的 ../share/nexus/management
+sudo install nexus-<版本>-<系统>-<架构>/nexus /usr/local/bin/
+sudo mkdir -p /usr/local/share/nexus && sudo cp -R nexus-<版本>-<系统>-<架构>/management /usr/local/share/nexus/
+nexus ui
 ```
+
+`nexus ui` 依次找：`--dir <目录>`（给了就只用它）、环境变量 `NEXUS_UI_DIR`、`nexus` 所在目录的 `../share/nexus/management`、
+`nexus` 旁边的 `management`。从源码运行时先在 `apps/nexus-management` 里 `npm ci && npm run build`，再 `nexus ui --dir apps/nexus-management/dist`。
 
 它只监听 `127.0.0.1`，在终端打印一次登录链接（`http://127.0.0.1:<端口>/login?token=…`），链接用一次就失效；按 Ctrl-C 结束后页面立即失效，
 再用要重新运行。远程主机在你的电脑上用两端端口相同的转发再打开链接：`ssh -L <端口>:127.0.0.1:<端口> <主机>`（端口不同会被 Host 校验拒绝）。

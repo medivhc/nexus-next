@@ -905,15 +905,16 @@
 - 离线设备、无终端权限、会话已结束、本机 Nexus 未启动都有明确说明。界面只能列出、附着、结束会话，不能执行任意命令；授权由目标设备按终端能力判定，agent 凭据不能经管理界面使用终端。
 
 ### R157 管理界面补齐：规则编辑、Vault 与网络参数
-- 状态：已实现（真实常驻程序上的管理 IPC `PASS(real)`；管理页受控假数据 `PASS(chromium)`；真实 `nexus ui` + 无头 Chrome 产品路径 `PASS(real)`（`tools/nexus_ui_check.py`）；Tauri 窗口与 Android WebView 外壳 `NOT_RUN`。Stitch 工作稿「设计待更新」。见 [需求与验收](docs/feature-points/management-ui-completion.md)）
+- 状态：已实现（真实常驻程序上的管理 IPC `PASS(real)`；管理页受控假数据 `PASS(chromium)`；真实 `nexus ui` + 无头 Chrome 产品路径 `PASS(real)`（`tools/nexus_ui_check.py`）；Tauri 窗口与 Android WebView 外壳 `NOT_RUN`。第四批补齐 Vault 新增授权：真实常驻程序 `PASS(real)`、管理页 `PASS(chromium)`。Stitch 工作稿 D3 `fd3edbf9…`、D7 `776d7e58…`、D8 `30815f6b…`（统一设计系统，差异见功能点文档）。见 [需求与验收](docs/feature-points/management-ui-completion.md)）
 - 本机管理界面（桌面 Tauri、Android 内嵌管理页与 R158 的 `nexus ui` 共用）的「规则诊断」页可以编辑已有的本机规则：先只读预览修改前后与冲突变化（被编辑的规则自身被遮蔽或重复时不能保存，改宽后其他规则新出现的冲突列为提醒），确认后按预览原样替换、顺序不变；规则在别处被改过时拒绝并提示重新预览；替换前保存 LKG 快照，「恢复上一版」可撤回。删除沿用既有的预览与二次确认。
-- 「安全与凭据」分区新增「Vault」页：条目列表只显示名称、版本、更新时间与授权设备数，界面与接口都不提供读取秘密值的操作；授权矩阵（条目 × 设备，及 agent 证书里的 `vault.read` 授权）；需轮换清单；最近 50 条取用审计（允许与拒绝）。管理设备可以撤销某台设备对某个条目的授权（被撤销的设备擦除本地密文，接触记录保留，吊销该设备时照样列入待轮换），也可以删除条目，两者都要再输入一遍条目名确认；界面里不能新增授权（加设备仍用 `nexus vault put`）。成员设备只读。
+- 「安全与凭据」分区新增「Vault」页：条目列表只显示名称、版本、更新时间与授权设备数，界面与接口都不提供读取秘密值的操作；授权矩阵（条目 × 设备，及 agent 证书里的 `vault.read` 授权）；需轮换清单；最近 50 条取用审计（允许与拒绝）与授权变更。管理设备可以给已有条目新增授权设备：确认框列出将获得访问权的设备，本机解开当前秘密后按新授权集重新加密推送（版本 +1，不需要重新输入秘密），新设备随后可以 `nexus vault get`；也可以撤销某台设备对某个条目的授权（被撤销的设备擦除本地密文，接触记录保留，吊销该设备时照样列入待轮换），或删除条目；三者都要再输入一遍条目名确认，条目在别处被改过（版本变了）时拒绝；新增与撤销各写一条审计。新建条目与换新秘密仍用 `nexus vault put`。成员设备只读。
 - 「网络设置」分区新增「网络参数」页：中继与碰头服务摘要（配置去「连通韧性」页）、锚点（管理设备可改，需确认，即时推送名册）、本机出口开关（需确认，即时生效）；常驻程序启动参数（R154 的本机摘要，敏感值脱敏）逐项标「需重启生效」，有待重启的设置时显示下一步命令；没有启动参数的运行环境写明原因。
 - agent 凭据不能编辑规则或修改 Vault 授权（本机控制入口按管理操作拒绝）。
 
 ### R158 无头主机的本机网页管理入口 `nexus ui`
-- 状态：已实现（安全红线由真实二进制端到端测试覆盖 `PASS(real)`：错误令牌、令牌重用、错误 Host、错误/缺失 Origin、伪造会话、非回环监听、agent 身份；产品路径 `PASS(real)`。远程经 `ssh -L` 访问未在真实远程主机上验证 `NOT_RUN`；发布包尚未附带页面文件，见 [需求与验收](docs/feature-points/management-ui-completion.md)）
+- 状态：已实现（安全红线由真实二进制端到端测试覆盖 `PASS(real)`：错误令牌、令牌重用、错误 Host、错误/缺失 Origin、伪造会话、非回环监听、agent 身份；产品路径 `PASS(real)`。远程经 `ssh -L` 访问未在真实远程主机上验证 `NOT_RUN`；第四批起发布包附带页面文件，本地拼包检查 `PASS(real)`（`tools/check_release_layout.py`），发布工作流在 GitHub runner 上 `NOT_RUN`，见 [需求与验收](docs/feature-points/management-ui-completion.md)）
 - `nexus ui [--listen 127.0.0.1:端口] [--dir 页面目录]` 在本机回环地址上提供与桌面版相同的管理界面，供没有桌面环境或没装 Tauri 运行时的主机使用；选独立命令而不是 `daemon --ui`：界面进程按需启动、随终端结束，常驻程序不多一个监听端口。
+- Linux、macOS、Windows 发布包在 `nexus` 旁边附带构建好的页面目录 `management/`：解开后原地 `./nexus ui` 即可；按发布说明安装到 `<前缀>/bin` 与 `<前缀>/share/nexus/management` 后同样可用。页面查找顺序：`--dir`（只用它）、`NEXUS_UI_DIR`、可执行文件旁的 `../share/nexus/management`、`management`；找不到时退出码 107 并说明去哪里找。
 - 每次启动生成 256 位随机令牌，只在终端打印一次登录链接；链接用一次即失效，换成只在本进程内有效的会话 Cookie（HttpOnly、SameSite=Strict）；按 Ctrl-C 结束后会话随之失效。
 - 每个请求都校验 `Host` 必须是本入口的回环地址与端口（防 DNS 重绑定）；管理接口另外要求同源 `Origin` 与 JSON 请求体（防跨站请求伪造）；页面带严格 CSP、禁止被嵌入。只接受回环监听地址，非回环的对端连接直接断开。
 - 管理接口只经白名单 `management::Request`，只连本人控制入口；以 agent 身份（`--agent` / `NEXUS_AGENT`）运行时拒绝启动（退出码 105），agent 入口与 agent 凭据无法借此调用管理接口（R16）。在无头页面里「打开服务」提示改用 `nexus open`。
@@ -931,11 +932,11 @@
 - SSH 等非 VNC 服务在浏览器档显示不可用及原因（“网页 SSH 终端尚未提供”），引导到 R161 的桌面命令行。
 
 ### R161 临时分享原始 TCP 服务的访客引导（桌面命令行与手机卡片）
-- 状态：已实现（真实二进制访客 `nexus connect --share` 端到端 `PASS(real)`（`--local-only` 直连）；落地页与管理界面 `PASS(chromium)`；经公网锚点中继、Windows/macOS 访客 `NOT_RUN`；手机 App 承接分享链接未做（后续需求），见 [需求与验收](docs/feature-points/share-tcp-services.md)）
+- 状态：已实现（真实二进制访客 `nexus connect --share` 端到端 `PASS(real)`（`--local-only` 直连）；落地页与管理界面 `PASS(chromium)`（第四批加创建前确认，`ui.test.mjs`；Stitch D2 确认稿 `dde8a50e…`）；经公网锚点中继、Windows/macOS 访客 `NOT_RUN`；手机 App 承接分享链接未做（后续需求），见 [需求与验收](docs/feature-points/share-tcp-services.md)）
 - 访客页面对 TCP 服务分享给出三档：浏览器直接打开（R160）、桌面命令行、手机 Nexus App。桌面卡给出可复制的 `nexus connect --share '<分享链接>' --listen 127.0.0.1:<端口>`（按协议建议端口）和下一步（如 `ssh -p`），未安装时链接到标准安装包（Releases）；不依赖无鉴权的本机端口探活，也不注册自定义 `nexus://` 协议。
 - `nexus connect --share <链接> [--listen <地址:端口>]` 不需要加入网络或本机常驻程序：以只在内存里的临时身份打开分享（扣一次次数），之后每个本机连接经同一令牌到那一个服务；`--listen` 只接受本机回环地址（对外地址会把分享转借给局域网，拒绝）；不给 `--listen` 时接标准输入输出（可作 SSH `ProxyCommand`）。撤销或过期后已有连接被分享设备断开，新连接被拒，命令以退出码 105 结束并说明原因。
 - 手机卡如实说明当前 App 还不能直接承接分享链接，给出 Android 安装包下载，不提供假入口。
-- 本机管理界面“本机临时分享”可新建服务分享（服务、有效期、次数、VNC 是否允许操作；UDP 置灰），链接只在创建结果里显示一次，列表仍不显示链接；经白名单 `management::Request::LocalShareServices`、`LocalShareCreate`。
+- 本机管理界面“本机临时分享”可新建服务分享（服务、有效期、次数、VNC 是否允许操作；UDP 置灰）；点“创建分享”后先确认（分享的服务与范围、只读与否、有效期、次数上限、“链接即凭据”提示），确认后才发请求，取消不发；链接只在创建结果里显示一次，列表仍不显示链接；经白名单 `management::Request::LocalShareServices`、`LocalShareCreate`。
 
 ### R162 管理身份高可用：恢复码门限分片
 - 状态：已实现（实测 A3.2，协议 19.19）。`crates/nexus-cli/tests/recovery_shares.rs` `PASS(sim)`、`PASS(real)`（2-of-3 收集接管、只有 1 片、主人拒绝、agent 被拒、rotate-root 后旧分片被拒、就位显示、持片设备数据目录无明文）；真实二进制伪终端旅程 `tools/recovery_shares_pty_check.py` `PASS(real)`（`--local-only`）。跨公网/中继的放片与管理界面卡片 `NOT_RUN`（本期不做界面）。

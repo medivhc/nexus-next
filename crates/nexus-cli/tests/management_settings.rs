@@ -102,7 +102,7 @@ scenario! {
 }
 
 scenario! {
-    name: management_vault_page_shows_metadata_only_and_narrows_grants_with_confirmation,
+    name: management_vault_page_shows_metadata_only_and_changes_grants_with_confirmation,
     covers: "R157, R74",
     nodes: ["laptop", "home"],
     sim: (pending "the native adapter opens an operating-system control endpoint"),
@@ -129,15 +129,40 @@ scenario! {
         assert!(!audit.to_string().contains("very-secret"));
         assert!(audit["records"].as_array().unwrap().iter().any(|r| r["entry"] == "db_pass" && r["outcome"] == "allow"), "{audit}");
 
-        // 二次确认：条目名对不上不改；版本对不上不改；不能借此新增授权。
+        // 二次确认：条目名对不上不改；版本对不上（别处改过）不改；授权集没变不改；名册里没有的设备不改。
         let set = |devices: Value, version: Value, expected: &str| request(json!({
             "operation":"vault_grant_set","name":"api_token","devices":devices,"version":version,"expected":expected
         }));
         assert_eq!(query(&ctl, set(json!([]), api["version"].clone(), "api")).await.unwrap_err().code, "confirmation_required");
         assert_eq!(query(&ctl, set(json!([]), json!(99), "api_token")).await.unwrap_err().code, "invalid_state");
-        let widen = request(json!({"operation":"vault_grant_set","name":"db_pass","devices":["home"],"version":1,"expected":"db_pass"}));
-        assert_eq!(query(&ctl, widen).await.unwrap_err().code, "invalid_input");
+        assert_eq!(query(&ctl, set(json!(["home"]), api["version"].clone(), "api_token")).await.unwrap_err().code, "invalid_input");
+        let grant_db = |devices: Value, version: u64, expected: &str| request(json!({
+            "operation":"vault_grant_set","name":"db_pass","devices":devices,"version":version,"expected":expected
+        }));
+        assert!(query(&ctl, grant_db(json!(["ghost"]), 1, "db_pass")).await.is_err());
         assert_eq!(w.cli("home", &["vault", "get", "db_pass"]).await.code, 109);
+
+        // 成员设备只读：不能新增授权；agent 凭据经本机控制入口也被拒。
+        let member = UnixCtl::new(&w.data_dir("home"), None);
+        assert!(query(&member, grant_db(json!(["home"]), 1, "db_pass")).await.is_err());
+        let bot = issue(&w, "bot", &["vault.read@laptop/vault/db_pass"]).await;
+        let agent_ctl = UnixCtl::at_socket(w.agent_socket("laptop"), Some(nexus_wire::AgentCredential::decode(&bot).unwrap()));
+        let raw = CtlRequest::VaultGrantSet { name: "db_pass".into(), devices: vec!["home".into()], version: 1 };
+        assert!(matches!(call(&agent_ctl, raw).await.unwrap(), CtlResponse::Error(e) if e.code == ErrorCode::Denied));
+        assert_eq!(w.cli("home", &["vault", "get", "db_pass"]).await.code, 109);
+
+        // 新增授权：管理设备本机解开后按新授权集重新加密推送，home 随即能读到，不需要重新输入秘密。
+        let granted = query(&ctl, grant_db(json!(["home"]), 1, "db_pass")).await.unwrap();
+        assert_eq!(granted["devices"], json!(["home", "laptop"]));
+        assert_eq!(granted["version"], 2);
+        assert!(!granted.to_string().contains("very-secret"));
+        assert_eq!(w.cli_ok("home", &["vault", "get", "db_pass"]).await["value"], "pg-very-secret-888");
+        // 用旧版本号再提交一次：版本冲突被拒。
+        assert_eq!(query(&ctl, grant_db(json!([]), 1, "db_pass")).await.unwrap_err().code, "invalid_state");
+        // 审计里有这次新增授权。
+        let audit = query(&ctl, Request::VaultAudit {}).await.unwrap();
+        assert!(audit["records"].as_array().unwrap().iter().any(|r| r["action"] == "grant"
+            && r["entry"] == "db_pass" && r["device"] == "home" && r["outcome"] == "allow"), "{audit}");
 
         // 撤销 home：home 擦除本地密文，管理设备不需要重新输入秘密，值不变。
         assert_eq!(w.cli_ok("home", &["vault", "get", "api_token"]).await["value"], "sk-very-secret-777");

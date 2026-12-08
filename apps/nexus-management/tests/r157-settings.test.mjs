@@ -79,6 +79,7 @@ function bridge({ SECRET }) {
     ],
     exit: false,
     anchor: null,
+    isAdmin: true,
   };
   window.fixtureState = state;
   const handlers = {
@@ -106,7 +107,7 @@ function bridge({ SECRET }) {
       return { total: state.rules.length, audit: { issues: [] } };
     },
     vault_overview: () => ({
-      isAdmin: true,
+      isAdmin: state.isAdmin,
       devices: [{ name: "laptop-a", isSelf: true }, { name: "server-b", isSelf: false }, { name: "phone-c", isSelf: false }],
       // 回应里只有元数据：即使假数据里带着秘密也不会被转发给页面。
       entries: state.entries.map(({ secret: _drop, ...meta }) => meta),
@@ -117,10 +118,12 @@ function bridge({ SECRET }) {
     vault_audit: () => ({ readAt: now, records: [
       { at: now, via: "laptop-a", principal: { kind: "agent", label: "build-bot" }, entry: "api-token-demo", outcome: "deny", reason: "NoMatchingGrant" },
       { at: now, via: "laptop-a", principal: { kind: "device", label: "laptop-a" }, entry: "db-password-demo", outcome: "allow", reason: null },
+      { at: now, via: "laptop-a", principal: { kind: "device", label: "laptop-a" }, action: "grant", entry: "api-token-demo", device: "server-b", outcome: "allow", reason: null },
     ] }),
     vault_grant_set: (r) => {
       const entry = state.entries.find((e) => e.name === r.name);
-      if (r.expected !== r.name || r.version !== entry.version) throw { code: "invalid_state", message: "bad" };
+      if (r.expected !== r.name) throw { code: "confirmation_required", message: "请输入条目名确认修改授权" };
+      if (r.version !== entry.version) throw { code: "invalid_state", message: "Vault 条目已经变了，请刷新后重新操作" };
       entry.devices = ["laptop-a", ...r.devices];
       entry.version += 1;
       return { name: entry.name, version: entry.version, updatedAt: now, devices: entry.devices };
@@ -212,7 +215,7 @@ test("edits a rule through a diff preview, recovers from a stale preview, and ke
 });
 
 // covers: R157
-test("vault page shows metadata, a grant matrix and audit but never a value; revocation and deletion need the typed name", async () => {
+test("vault page shows metadata, a grant matrix and audit but never a value; granting, revocation and deletion need the typed name", async () => {
   await withPage({}, async (page) => {
     await page.getByRole("button", { name: "Vault" }).click();
     const main = page.locator("main");
@@ -227,9 +230,10 @@ test("vault page shows metadata, a grant matrix and audit but never a value; rev
     const audit = page.getByRole("region", { name: "取用审计" });
     await audit.getByText("agent build-bot").waitFor();
     assert.match(await audit.innerText(), /拒绝/);
-    // 本机（管理设备）那一列不能撤销；不能在界面里新增授权。
+    assert.match(await audit.innerText(), /新增授权 · server-b/);
+    // 本机（管理设备）那一列不能撤销也不用授权；其他设备未授权的格子可以新增授权。
     assert.equal(await matrix.getByRole("button", { name: /laptop-a/ }).count(), 0);
-    assert.equal(await matrix.getByRole("button", { name: /^授权/ }).count(), 0);
+    assert.equal(await matrix.getByRole("button", { name: /^授权/ }).count(), 3);
 
     await matrix.getByRole("button", { name: "撤销 server-b 对 api-token-demo 的授权" }).click();
     const confirm = page.getByRole("group", { name: "确认撤销授权" });
@@ -242,6 +246,34 @@ test("vault page shows metadata, a grant matrix and audit but never a value; rev
     await page.getByRole("status").filter({ hasText: "已撤销 server-b" }).waitFor();
     const grant = await page.evaluate(() => calls.find((c) => c.operation === "vault_grant_set"));
     assert.deepEqual(grant, { operation: "vault_grant_set", name: "api-token-demo", devices: [], version: 3, expected: "api-token-demo" });
+
+    // 新增授权：确认抽屉列出将获得访问权的设备；取消不发请求；输对条目名后才发。
+    const grants = () => page.evaluate(() => calls.filter((c) => c.operation === "vault_grant_set").length);
+    await matrix.getByRole("button", { name: "授权 phone-c 读取 db-password-demo" }).click();
+    const add = page.getByRole("group", { name: "确认新增授权" });
+    assert.match(await add.innerText(), /将获得访问权的设备：phone-c/);
+    assert.match(await add.innerText(), /保留授权：laptop-a/);
+    assert.match(await add.innerText(), /nexus vault get db-password-demo/);
+    assert.doesNotMatch(await add.innerText(), /fixture-secret-value/);
+    await add.getByRole("button", { name: "取消" }).click();
+    assert.equal(await grants(), 1);
+    await matrix.getByRole("button", { name: "授权 phone-c 读取 db-password-demo" }).click();
+    const addOk = add.getByRole("button", { name: "确认新增授权" });
+    assert.equal(await addOk.isDisabled(), true);
+    await add.getByLabel(/请输入条目名/).fill("db-password-demo");
+    await addOk.click();
+    await page.getByRole("status").filter({ hasText: "已授权 phone-c 读取 db-password-demo" }).waitFor();
+    assert.deepEqual(await page.evaluate(() => calls.filter((c) => c.operation === "vault_grant_set").at(-1)),
+      { operation: "vault_grant_set", name: "db-password-demo", devices: ["phone-c"], version: 1, expected: "db-password-demo" });
+    await matrix.getByRole("button", { name: "撤销 phone-c 对 db-password-demo 的授权" }).waitFor();
+
+    // 版本冲突：条目在别处被改过，界面给出错误、不假装成功。
+    await matrix.getByRole("button", { name: "授权 server-b 读取 db-password-demo" }).click();
+    await page.evaluate(() => { fixtureState.entries.find((e) => e.name === "db-password-demo").version += 1; });
+    await add.getByLabel(/请输入条目名/).fill("db-password-demo");
+    await add.getByRole("button", { name: "确认新增授权" }).click();
+    await page.getByRole("alert").filter({ hasText: "请刷新后重新操作" }).waitFor();
+    await add.getByRole("button", { name: "取消" }).click();
 
     await page.getByRole("button", { name: "删除条目 db-password-demo" }).click();
     const remove = page.getByRole("group", { name: "确认删除 Vault 条目" });
@@ -298,5 +330,19 @@ test("pages served by nexus ui use same-origin JSON requests and explain an expi
   await withPage({ headless: true, expired: true }, async (page) => {
     await page.getByRole("button", { name: "网络参数" }).click();
     await page.getByRole("alert").filter({ hasText: "重新运行 nexus ui" }).first().waitFor();
+  });
+});
+
+// covers: R157
+test("vault page on a member device is read-only: no grant, revoke or delete buttons", async () => {
+  await withPage({}, async (page) => {
+    await page.evaluate(() => { fixtureState.isAdmin = false; });
+    await page.getByRole("button", { name: "Vault" }).click();
+    await page.getByRole("region", { name: "Vault 条目" }).getByText("api-token-demo", { exact: true }).waitFor();
+    assert.match(await page.locator("main").innerText(), /本机不是管理设备/);
+    const matrix = page.getByRole("region", { name: "授权矩阵" });
+    assert.equal(await matrix.getByRole("button").count(), 0);
+    assert.equal(await page.getByRole("button", { name: /删除条目/ }).count(), 0);
+    assert.equal(await page.evaluate(() => calls.filter((c) => c.operation === "vault_grant_set").length), 0);
   });
 });
