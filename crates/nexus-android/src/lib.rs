@@ -10,6 +10,7 @@ mod dns_probe;
 mod network_invite;
 mod management;
 mod managed_platform;
+mod security_overview;
 pub mod policy_notice;
 pub mod vpn_state;
 
@@ -763,7 +764,11 @@ fn route_explain_json(data_dir: &std::path::Path, target: &str) -> String {
                     format!("目标 {normalized} → Nexus 私有服务 {device}/{service}")
                 }
                 nexus_wire::RouteExplanation::BadInternalName => {
-                    format!("目标 {normalized} → 非法的 .internal 服务名（应为 <服务>.<设备>.internal）")
+                    format!("目标 {normalized} → 非法的 .internal 名字（应为 <服务>.<设备>.internal 或 <设备>.internal）")
+                }
+                // R159：设备地址，按端口组说明放行或拒绝的原因。
+                ref e @ nexus_wire::RouteExplanation::Device { .. } => {
+                    format!("目标 {}", nexus_runtime::port_groups::explain_text(&normalized, e).unwrap_or_default())
                 }
                 nexus_wire::RouteExplanation::Rule { index, rule } => {
                     format!("目标 {normalized} → 命中第 {index} 条规则（{}）→ {}", rule.matcher, rule.outbound)

@@ -59,6 +59,10 @@ pub enum Request {
     LocalShares {},
     LocalServicePublish { name: String, port: u16, protocol: String, confirmed: bool },
     LocalShareRevoke { id: String, confirmed: bool },
+    /// R160、R161：本机已发布、可选来分享的服务（名字与协议；UDP 由界面标为不能分享）。
+    LocalShareServices {},
+    /// R160、R161：为本机已发布的一个服务创建临时分享（链接只在这次回应里出现，列表里不再显示）。
+    LocalShareCreate { service: String, ttl_minutes: u32, max_uses: Option<u32>, allow_input: bool, confirmed: bool },
     LocalServiceRegistrations {},
     LocalServiceRemove { name: String, revision: String, confirmed: bool },
     ServiceHealth { device: String, service: String, probe: bool },
@@ -83,6 +87,18 @@ pub enum Request {
     RuleRemovePreview { index: u32 },
     RuleRemove { index: u32, preview: String },
     RuleRollback {},
+    /// R157 Vault 页：只有元数据、授权与审计，没有读取秘密值的操作。
+    VaultOverview {},
+    VaultAudit {},
+    VaultRemove { name: String, expected: String },
+    VaultGrantSet { name: String, devices: Vec<String>, version: u64, expected: String },
+    /// R157 网络参数页：锚点、本机出口与常驻程序启动参数（只读，需重启生效）。
+    NetworkSettings {},
+    NetworkAnchorSet { url: Option<String>, confirmed: bool },
+    NetworkExitSet { enabled: bool, confirmed: bool },
+    /// R157：编辑第 `index` 条（从 1 开始）。预览只读，给出修改前后与冲突变化；替换时核对预览。
+    RuleReplacePreview { index: u32, rule: RuleDraft },
+    RuleReplace { index: u32, rule: RuleDraft, preview: String },
     /// R150：本机的应用内规则（应用 × 域名/地址段）。
     AppRoutes {},
     AppRulePreview { app: String, rule: RuleDraft },
@@ -365,6 +381,41 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
                 _ => Err(Error::new("invalid_state", "无法确认取消发布，请刷新本机服务")),
             };
         }
+        Request::LocalShareServices {} => {
+            let name = match call_local(ctl, CtlRequest::Status).await? {
+                CtlResponse::Status(status) => status.info.map(|info| info.name)
+                    .ok_or_else(|| Error::new("invalid_state", "本机还没有加入网络"))?,
+                _ => return Err(Error::new("invalid_state", "无法读取本机状态")),
+            };
+            return match call_local(ctl, CtlRequest::Services { node: name }).await? {
+                CtlResponse::Services { services, .. } => Ok(json!({"services": services.into_iter()
+                    .map(|s| json!({"name": s.name, "protocol": s.proto})).collect::<Vec<_>>()})),
+                _ => Err(Error::new("invalid_state", "无法读取本机服务")),
+            };
+        }
+        Request::LocalShareCreate { service, ttl_minutes, max_uses, allow_input, confirmed } => {
+            if !confirmed || !(1..=7 * 24 * 60).contains(&ttl_minutes) || max_uses == Some(0) {
+                return Err(Error::new("invalid_input", "须确认创建，有效期 1 分钟到 7 天，次数留空或大于 0"));
+            }
+            let name = identifier(service)?;
+            let target = if allow_input {
+                nexus_wire::ShareTarget::Tcp { name: name.clone(), proto: String::new(), view_only: false }
+            } else {
+                nexus_wire::ShareTarget::Service { name: name.clone() }
+            };
+            let ttl_ms = u64::from(ttl_minutes) * 60_000;
+            return match call_local(ctl, CtlRequest::ShareCreate { target, ttl_ms, max_uses, page: None }).await? {
+                CtlResponse::ShareCreated(r) => {
+                    let (proto, view_only) = match &r.target {
+                        nexus_wire::ShareTarget::Tcp { proto, view_only, .. } => (proto.clone(), *view_only),
+                        _ => ("http".to_string(), true),
+                    };
+                    Ok(json!({"id": r.id, "url": r.url, "kind": r.target.kind_str(), "target": name, "proto": proto,
+                        "view_only": view_only, "expires_at": r.expires_at.0, "max_uses": r.max_uses}))
+                }
+                _ => Err(Error::new("invalid_state", "未能确认分享结果，请刷新本机分享")),
+            };
+        }
         Request::LocalShareRevoke { id, confirmed } => {
             if !confirmed || id.len() != 8 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(Error::new("invalid_input", "须确认撤销，且只接受本机分享编号，不接受分享链接"));
@@ -464,7 +515,30 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
             }
             CtlRequest::RouteRemoveIfUnchanged { index, expected }
         }
+        Request::RuleReplacePreview { index, rule } => {
+            return rule_replace_preview(ctl, index, rule).await.map(|(_, _, value)| value)
+        }
+        Request::RuleReplace { index, rule, preview } => {
+            let (rule, expected, current) = rule_replace_preview(ctl, index, rule).await?;
+            if current["preview"] != preview || current["canApply"] != true {
+                return Err(Error::new("preview_stale", "修改预览已失效或不可应用，请重新预览"));
+            }
+            CtlRequest::RouteReplaceIfUnchanged { index, rule, expected }
+        }
         Request::RuleRollback {} => CtlRequest::RouteRollback,
+        Request::VaultOverview {} => return crate::management_settings::vault_overview(ctl).await,
+        Request::VaultAudit {} => return crate::management_settings::vault_audit(ctl).await,
+        Request::VaultRemove { name, expected } => return crate::management_settings::vault_remove(ctl, name, expected).await,
+        Request::VaultGrantSet { name, devices, version, expected } => {
+            return crate::management_settings::vault_grant_set(ctl, name, devices, version, expected).await
+        }
+        Request::NetworkSettings {} => return crate::management_settings::network_settings(ctl).await,
+        Request::NetworkAnchorSet { url, confirmed } => {
+            return crate::management_settings::network_anchor_set(ctl, url, confirmed).await
+        }
+        Request::NetworkExitSet { enabled, confirmed } => {
+            return crate::management_settings::network_exit_set(ctl, enabled, confirmed).await
+        }
         Request::AppRoutes {} => return list_app_routes_with_hits(ctl).await,
         Request::AppRulePreview { app, rule } => return app_rule_preview(ctl, &app, rule).await.map(|(_, value)| value),
         Request::AppRuleApply { app, rule, preview } => {
@@ -954,7 +1028,7 @@ fn validated_request_id(value: String) -> Result<String, Error> {
     Ok(trimmed.to_ascii_lowercase())
 }
 
-async fn call_local<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<CtlResponse, Error> {
+pub(crate) async fn call_local<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<CtlResponse, Error> {
     let response = tokio::time::timeout(Duration::from_secs(20), call(ctl, request))
         .await
         .map_err(|_| Error::new("timeout", "本机常驻程序没有及时回应"))?
@@ -1005,6 +1079,48 @@ async fn rule_preview<C: Ctl>(ctl: &C, draft: RuleDraft) -> Result<(Rule, Vec<Ru
         "issues": issues,
     });
     rules.pop();
+    Ok((rule, rules, value))
+}
+
+/// 编辑预览（R157）：出口校验与新增相同；被编辑的那条自身有冲突时不可应用，
+/// 其余规则因此新出现的冲突作为提醒列出（例如改宽之后遮蔽了后面的规则）。
+async fn rule_replace_preview<C: Ctl>(ctl: &C, index: u32, draft: RuleDraft) -> Result<(Rule, Vec<Rule>, Value), Error> {
+    // 出口设备/出口策略是否存在：复用新增预览的检查（它也读当前规则，但只用来拿到校验后的规则）。
+    let (rule, rules, _) = rule_preview(ctl, draft).await?;
+    let Some(before) = index.checked_sub(1).and_then(|idx| rules.get(idx as usize)).cloned() else {
+        return Err(Error::new("not_found", format!("没有第 {index} 条规则")));
+    };
+    if before == rule {
+        return Err(Error::new("invalid_input", "修改后的规则与原来相同"));
+    }
+    let old_issues = audit_rules(&rules).issues;
+    let mut candidate = rules.clone();
+    candidate[index as usize - 1] = rule.clone();
+    let new_issues = audit_rules(&candidate).issues;
+    let (own, others): (Vec<_>, Vec<_>) = new_issues.into_iter().partition(|issue| issue.rule_index == index as usize);
+    let introduced: Vec<_> = others.iter()
+        .filter(|issue| !old_issues.iter().any(|old| old.rule_index == issue.rule_index && old.kind == issue.kind))
+        .cloned()
+        .collect();
+    let resolved = old_issues.iter()
+        .filter(|old| !own.iter().chain(others.iter()).any(|new| new.rule_index == old.rule_index && new.kind == old.kind))
+        .count();
+    let mut hasher = DefaultHasher::new();
+    b"rule-replace-preview-v1".hash(&mut hasher);
+    index.hash(&mut hasher);
+    serde_json::to_vec(&rules).map_err(|_| Error::new("internal", "无法生成修改预览"))?.hash(&mut hasher);
+    serde_json::to_vec(&candidate).map_err(|_| Error::new("internal", "无法生成修改预览"))?.hash(&mut hasher);
+    let value = json!({
+        "preview": format!("{:016x}", hasher.finish()),
+        "index": index,
+        "before": { "match": before.matcher.to_string(), "outbound": before.outbound.to_string() },
+        "match": rule.matcher.to_string(),
+        "outbound": rule.outbound.to_string(),
+        "canApply": own.is_empty(),
+        "issues": own,
+        "introducedIssues": introduced,
+        "resolvedIssueCount": resolved,
+    });
     Ok((rule, rules, value))
 }
 
@@ -1178,8 +1294,15 @@ async fn read_local_shares<C: Ctl>(ctl: &C) -> Result<Value, Error> {
             nexus_wire::ShareTarget::Drive { ws, path } => format!("{ws}:{path}"),
             nexus_wire::ShareTarget::Service { name } => name.clone(),
             nexus_wire::ShareTarget::Terminal { session } => session.clone(),
+            nexus_wire::ShareTarget::Tcp { name, .. } => name.clone(),
         },
         "state": record.status_at(now).as_str(),
+        "proto": match &record.target {
+            nexus_wire::ShareTarget::Tcp { proto, .. } => Some(proto.as_str()),
+            nexus_wire::ShareTarget::Service { .. } => Some("http"),
+            _ => None,
+        },
+        "view_only": !matches!(record.target, nexus_wire::ShareTarget::Tcp { view_only: false, .. }),
         "expires_at": record.expires_at.0,
         "remaining_uses": record.max_uses.map(|limit| limit.saturating_sub(record.uses)),
     })).collect();
@@ -1640,7 +1763,7 @@ pub async fn open_desktop_service(
     if !matches!(info.proto.as_str(), "tcp" | "http" | "vnc" | "rdp") {
         return Err(Error::new("unsupported_protocol", "本机管理界面不支持打开此协议"));
     }
-    let probe = tokio::time::timeout(Duration::from_secs(20), crate::open_connect(&ctl, &device, &service))
+    let probe = tokio::time::timeout(Duration::from_secs(20), crate::open_connect(&ctl, &device, &service, None))
         .await
         .map_err(|_| Error::new("timeout", "服务连接超时"))?
         .map_err(|(_, code, message)| Error::new(code, message))?;
@@ -1662,7 +1785,7 @@ pub async fn open_desktop_service(
         let _permit = permit;
         let _ = tokio::time::timeout(
             Duration::from_secs(30 * 60),
-            crate::forward_forever(&ctl, &listener, &device, &service),
+            crate::forward_forever(&ctl, &listener, &device, &service, None),
         ).await;
     });
     Ok(OpenedService { address, launched, note })

@@ -18,6 +18,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 from android_proxy_fixtures import fixtures
+from android_sensor_pilot_e2e import check_local_sensor_pilot
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -31,6 +32,18 @@ BYPASS = f"{NEXUS}.e2e.bypass"
 PROBE_ACTIVITY = f"{NEXUS}.probe.ProbeActivity"
 GUEST_HOST = "10.0.2.2"
 LOG_TAG = "NexusProxyE2E"
+MAIN_COMPONENTS = {"MainActivity", "Automation"}
+
+
+def nexus_activity_component(top):
+    # Android reports the launcher alias that originally opened the retained
+    # task (including the test-only .Automation alias for MainActivity).
+    match = re.search(
+        rf"(?<![\w.]){re.escape(NEXUS)}/(?:{re.escape(NEXUS)})?\."
+        r"(MainActivity|Automation|ManagementActivity)(?=\s|\}|$)", top
+    )
+    return match.group(1) if match else None
+
 
 
 def command(*args, timeout=60, check=True):
@@ -264,7 +277,9 @@ class Emulator:
         self.shell(f"input tap {x} {y}")
         x, y = wait_for("同一栏内可进代理订阅", lambda: self.text_position(None, content_description="route_proxy"))
         self.shell(f"input tap {x} {y}")
-        wait_for("代理订阅的内嵌页面已加载", lambda: self.text_position("引擎状态（R142 · clash-rs 托管）"))
+        # The subscription screen places the real unified routing panel first. On narrow
+        # emulators the engine status (second panel) is below the fold and absent from UIAutomator.
+        wait_for("代理订阅的内嵌页面已加载", lambda: self.text_position("统一分流预检"))
         self.select_primary_tab(3, "诊断")
         wait_for("诊断保留 DNS 真包探针", lambda: self.text_position(None, content_description="dns_probe_title"))
         self.select_primary_tab(4, "安全设置")
@@ -281,43 +296,82 @@ class Emulator:
         wait_for("管理界面退到后台后 VPN 保持原会话", lambda: (top := self.top_activity()) and
                  NEXUS not in top and self.vpn_id() == vpn)
         def top_nexus():
-            top = self.top_activity()
-            if NEXUS in top and ("MainActivity" in top or "ManagementActivity" in top):
-                return top
-            return None
+            return nexus_activity_component(self.top_activity())
 
         self.shell("cmd statusbar expand-notifications")
         try:
             x, y = wait_for("通知栏显示 Nexus 常驻通知",
                             lambda: self.text_position("Nexus", "android:id/title"))
             self.shell(f"input tap {x} {y}")
-            top = wait_for("点击常驻通知后 Nexus 回到前台", top_nexus)
+            try:
+                component = wait_for("点击常驻通知后 Nexus 回到前台", top_nexus)
+            except RuntimeError:
+                print(f"Nexus notification return component: {top_nexus() or 'not Nexus'}", flush=True)
+                raise
             wait_for("通过通知回到前台后 VPN 保持原会话", lambda: self.vpn_id() == vpn)
         finally:
             self.shell("cmd statusbar collapse", check=False)
-        if "ManagementActivity" not in top:
+        if component != "ManagementActivity":
             self.open_management()
         self.shell("input keyevent KEYCODE_BACK")
         wait_for("管理界面退出后 VPN 保持原会话", lambda: self.vpn_id() == vpn and
-                 "MainActivity" in self.top_activity())
+                 nexus_activity_component(self.top_activity()) in MAIN_COMPONENTS)
 
     def check_flow_diagnostics(self, port, outcomes):
-        def observed_outcomes():
+        def observed_flows():
             output = self.shell(f"NEXUS_DATA_DIR={APP}/files {self.remote}/nexus flow decisions --json")
             report = json.loads(output)
             if report["source"] != "observed":
-                return set()
-            return {
-                (flow["protocol"], flow["outcome"]) for flow in report["flows"]
+                return []
+            return [
+                flow for flow in report["flows"]
                 if flow["ingress"] == "tun" and flow["app_id"] == PROXY
                 and flow["target"].endswith(f":{port}") and GUEST_HOST not in flow["target"]
                 and flow["decision"] == "socks5_upstream" and flow["decision_reason"] == "android_application_policy"
                 and flow["policy_version"] and flow["exit_identity"] is None and flow["path_kind"] is None
                 and (flow["outcome"] != "failed" or flow["error_code"])
-            }
+            ]
 
-        wait_for("实际连接记录保留应用 UID 归属和 SOCKS5 结果",
-                 lambda: outcomes.items() <= observed_outcomes())
+        def matches():
+            flows = observed_flows()
+            return flows if outcomes.items() <= {(f["protocol"], f["outcome"]) for f in flows} else None
+
+        return wait_for("实际连接记录保留应用 UID 归属和 SOCKS5 结果", matches)
+
+    def check_observed_flow_ui(self, flows, vpn):
+        self.shell("am start -n link.bewith.nexus/.MainActivity")
+        self.select_primary_tab(3, "诊断")
+        x, y = wait_for("进入诊断的实际连接", lambda: self.text_position("连接详情"))
+        self.shell(f"input tap {x} {y}")
+        expected = {f["target"] for f in flows}
+        ids = {f"连接 #{f['flow_id']}" for f in flows}
+        region = f"{self.remote}/flow-evidence.xml"
+
+        def ui():
+            raw = self.shell(f"uiautomator dump {region} >/dev/null && cat {region}", check=False)
+            try:
+                return list(ET.fromstring(raw).iter("node"))
+            except ET.ParseError:
+                return []
+
+        def target_position():
+            for node in ui():
+                label = node.get("text", "")
+                if not any(label == target or label.startswith(target + " ") for target in expected):
+                    continue
+                bounds = re.findall(r"\d+", node.get("bounds", ""))
+                if len(bounds) == 4:
+                    x1, y1, x2, y2 = map(int, bounds)
+                    if x2 > x1 and y2 > y1:
+                        return (x1 + x2) // 2, (y1 + y2) // 2
+            return None
+
+        x, y = wait_for("实际连接列表出现已验证的脱敏目标", target_position)
+        self.shell(f"input tap {x} {y}")
+        wait_for("打开同一条真实连接的归因", lambda: any(node.get("text") in ids for node in ui()))
+        assert self.vpn_id() == vpn, "读实际连接诊断不应重启 VPN"
+        self.select_primary_tab(0, "总览")
+        print("通过  Android 诊断页面打开真实 VPN 流的脱敏连接归因", flush=True)
 
     def probe(self, package, name, port, tcp, udp, host=GUEST_HOST, dns=None):
         token = f"{self.tag}-{name}"
@@ -361,7 +415,8 @@ def check_scenarios(device, records, socks, refusal, echo, product_v1):
                 raise RuntimeError(f"SOCKS5 上游没有收到 {name} {proto} 的目标和探针数据")
     device.probe(BYPASS, "wifi-bypass", echo, "direct-tcp", "direct-udp")
     if product_v1:
-        device.check_flow_diagnostics(echo, {"tcp": "established", "udp": "reply_observed"})
+        flows = device.check_flow_diagnostics(echo, {"tcp": "established", "udp": "reply_observed"})
+        device.check_observed_flow_ui(flows, vpn)
 
     try:
         for name, switch in (("cellular", device.cellular_only), ("wifi-return", device.wifi_default)):
@@ -474,7 +529,9 @@ def check_disconnected_network_selection(device, evidence_dir=None):
                      "--es name fixture-ignored --es relay disabled --ez discovery false")
         wait_for("新档案的核心在独立目录就绪", lambda: device.vpn_id() and
                  device.shell(f"[ -S {directory}/ctl.sock ] && echo ready", check=False) == "ready")
-        device.check_primary_navigation(device.vpn_id())
+        active_vpn = device.vpn_id()
+        device.check_primary_navigation(active_vpn)
+        check_local_sensor_pilot(device, wait_for, NEXUS, active_vpn)
         open_profile_list("Fixture")
         tap("已有网络")
         if device.text_position("选择") or not active(profile_id) or not device.vpn_id():

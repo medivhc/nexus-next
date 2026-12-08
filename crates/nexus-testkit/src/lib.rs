@@ -172,7 +172,8 @@ impl World {
                         }
                         Ok(agent) => {
                             let mut input = std::io::Cursor::new(stdin.to_vec());
-                            run_client(&cli.cmd, &nexus_cli::ReasonedCtl::new(&ChanCtl(tx.clone(), agent), cli.reason.clone()), &mut input, &mut sink).await
+                            // 装箱：run_client 的状态很大，未优化构建下内联进场景的 future 会撑爆测试线程的栈。
+                            Box::pin(run_client(&cli.cmd, &nexus_cli::ReasonedCtl::new(&ChanCtl(tx.clone(), agent), cli.reason.clone()), &mut input, &mut sink)).await
                         }
                     },
                 };
@@ -260,6 +261,46 @@ impl World {
         assert_eq!(out.code, 0, "{node}: nexus {} 失败：{}", full.join(" "), out.stderr);
         serde_json::from_str(&out.stdout)
             .unwrap_or_else(|e| panic!("{node}: nexus {} 的输出不是 JSON（{e}）：{:?}", full.join(" "), out.stdout))
+    }
+
+    /// Wait for a real fixture's control socket to answer, then for a peer to answer status.
+    /// Not for scenarios specifically testing the first RPC or connection latency.
+    pub async fn wait_for_peer_status(&self, from: &str, peer: &str, budget: Duration) {
+        assert!(!self.is_sim(), "wait_for_peer_status requires real fixtures");
+        let deadline = tokio::time::Instant::now() + budget;
+        let mut started = self.spawn_cli(peer, &["status", "--json"]);
+        loop {
+            if let Some(code) = started.exited() {
+                assert_eq!(code, 0, "{peer} local status failed: {}", started.stderr());
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{peer} local status never answered: {}", started.stderr());
+            self.run_for(Duration::from_millis(20)).await;
+        }
+        let mut attempts = 0;
+        loop {
+            assert!(tokio::time::Instant::now() < deadline, "{from} -> {peer} readiness exhausted its {budget:?} budget");
+            attempts += 1;
+            let mut probe = self.spawn_cli(from, &["status", peer, "--json"]);
+            let code = loop {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "{from} -> {peer} status probe {attempts} timed out: {}",
+                    probe.stderr()
+                );
+                if let Some(code) = probe.exited() {
+                    break code;
+                }
+                self.run_for(Duration::from_millis(20)).await;
+            };
+            if code == 0 {
+                return;
+            }
+            assert_eq!(code, nexus_cli::EXIT_UNREACHABLE, "{from} -> {peer} status failed: {}", probe.stderr());
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(left > Duration::from_millis(100), "{from} -> {peer} stayed unreachable after {attempts} probes: {}", probe.stderr());
+            self.run_for(Duration::from_millis(100)).await;
+        }
     }
 
     /// 用户的操作流程：在 `admin` 上建立网络，再把 `members` 逐个加入。
@@ -745,6 +786,26 @@ impl Browser {
     ) -> Result<nexus_web_core::HttpResponse, nexus_wire::WireError> {
         let g = self.guest();
         on_guest!(g, n => n.http_fetch(req).await)
+    }
+
+    /// 访客在页面里看分享的 VNC 远程桌面（R160）：页面用的同一份网页节点核心，第一次完整画面到了（或失败）后返回。
+    pub async fn share_desktop(&self, password: Option<&str>) -> Result<WebDesktop, nexus_wire::WireError> {
+        let g = self.guest();
+        let state = Arc::new(Mutex::new(DesktopState::default()));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (first_tx, first_rx) = tokio::sync::oneshot::channel();
+        let password = password.map(str::to_string);
+        let st = state.clone();
+        tokio::task::spawn_local(async move {
+            let mut ui = DesktopPage { state: st.clone(), input: rx, first: Some(first_tx) };
+            let result = on_guest!(g, n => n.run_desktop(password.as_deref(), &mut ui).await);
+            if let Some(tx) = ui.first.take() {
+                let _ = tx.send(result.clone().map(|_| ()));
+            }
+            st.lock().unwrap().ended = Some(result);
+        });
+        first_rx.await.expect("访客远程桌面的任务提前结束")?;
+        Ok(WebDesktop { state, input: tx })
     }
 
     /// 访客只读观看分享的终端会话（M9.1）。
@@ -1446,6 +1507,27 @@ impl Term {
     /// 等到 shell 的提示符 `$ ` 出现：之前输入的内容可能在提示符之前回显，打乱屏幕。
     pub async fn expect_prompt(&self) {
         self.expect_contains("$ ").await
+    }
+
+    /// Wait for the initial shell prompt while requiring the SSH process to remain alive.
+    pub async fn expect_live_prompt(&self) {
+        let TermIo::Real(term) = &self.io else { panic!("expect_live_prompt requires a real terminal") };
+        let deadline = tokio::time::Instant::now() + EXPECT_TIMEOUT;
+        loop {
+            term.poll_exit(&self.state);
+            let code = *self.state.exit.lock().unwrap();
+            assert!(code.is_none(), "{}: SSH exited before the initial prompt ({code:?})", self.label);
+            if self.screen().contains("$ ") {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{}: SSH still running but no initial prompt after {EXPECT_TIMEOUT:?}. Screen:\n{}",
+                self.label,
+                self.screen()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     /// 停止读取输出，像一个卡住的终端。
