@@ -574,7 +574,7 @@ scenario! {
         w.network("laptop", &["home"]).await;
         let ctl = UnixCtl::new(&w.data_dir("laptop"), None);
         let body = json!({"match_kind":"domain_exact","value":"cross.test","action":{"kind":"direct"}});
-        let app = "com.example.browser";
+        let app = "browser.service"; // 本机（Linux 测试机）只接受受管服务；Android 包名会被拒绝
         let preview = query(&ctl, request(json!({"operation":"app_rule_preview","app":app,"rule":body}))).await.unwrap();
         query(&ctl, request(json!({"operation":"app_rule_apply","app":app,"rule":body,"preview":preview["preview"]}))).await.unwrap();
         let with_app = |target| request(json!({"operation":"route_preview","target":target,"app":app}));
