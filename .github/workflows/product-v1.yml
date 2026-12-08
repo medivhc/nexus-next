@@ -210,6 +210,8 @@ jobs:
              grep -Exq 'tools/android_security_overview_e2e\.py|android/src/link/bewith/nexus/SecurityOverviewActivity\.java|crates/nexus-android/src/security_overview\.rs' target/product-v1-security-changed.txt; then
             {
               cargo test --locked -p nexus-android --lib vault_summary &&
+              # The earlier cases on this dedicated emulator leave Nexus installed; the M7 case insists on a clean app.
+              { adb -s emulator-5554 uninstall link.bewith.nexus || true; } &&
               python3 -u tools/android_security_overview_e2e.py --security-overview --serial emulator-5554 \
                 --relay-host "$relay_host" --bin target/release/nexus \
                 --relay-bin target/release/examples/local_relay

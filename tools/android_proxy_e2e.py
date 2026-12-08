@@ -356,8 +356,9 @@ class Emulator:
 
         def target_position():
             for node in ui():
-                label = node.get("text", "")
-                if not any(label == target or label.startswith(target + " ") for target in expected):
+                labels = (node.get("text", ""), node.get("content-desc", ""))
+                if not any(label == target or label.startswith(target + " ")
+                           for label in labels for target in expected):
                     continue
                 bounds = re.findall(r"\d+", node.get("bounds", ""))
                 if len(bounds) == 4:
@@ -366,7 +367,24 @@ class Emulator:
                         return (x1 + x2) // 2, (y1 + y2) // 2
             return None
 
-        x, y = wait_for("实际连接列表出现已验证的脱敏目标", target_position)
+        # The connection list sits below the toolbar and filter; on narrow emulators it starts
+        # below the fold, where WebView nodes are absent from UIAutomator. Scroll the page in small steps.
+        size = re.findall(r"(\d+)x(\d+)", self.shell("wm size"))
+        width, height = map(int, size[-1]) if size else (720, 1280)
+        position = None
+        try:
+            position = wait_for("实际连接列表已加载", target_position, timeout=20)
+        except RuntimeError:
+            for _ in range(8):
+                self.shell(f"input swipe {width // 2} {height * 2 // 3} {width // 2} {height // 3} 400")
+                time.sleep(1)
+                position = target_position()
+                if position:
+                    break
+        if not position:
+            position = wait_for("实际连接列表出现已验证的脱敏目标", target_position, timeout=30)
+        print("通过  实际连接列表出现已验证的脱敏目标", flush=True)
+        x, y = position
         self.shell(f"input tap {x} {y}")
         wait_for("打开同一条真实连接的归因", lambda: any(node.get("text") in ids for node in ui()))
         assert self.vpn_id() == vpn, "读实际连接诊断不应重启 VPN"

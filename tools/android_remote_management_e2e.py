@@ -253,7 +253,17 @@ def verify_capture_confirmation(stack, args, work, device, probe, admin, snapsho
     assert reject_pending and reject_pending["operation_id"] == rejected["operation_id"], reject_pending
     decision = device.nexus("manage", "confirm", reject_pending["publisher"], rejected["operation_id"], "reject")["operation"]
     assert decision["status"] == "rejected" and decision["active_revision"] == revision, decision
-    assert admin("manage", "operation", "phone", rejected["operation_id"])["operation"] == decision
+    # A rejected operation is reported on stdout and the CLI exits with the denial code (105).
+    observed = subprocess.run(
+        [str(args.bin), "--data-dir", str(work / "admin"), "manage", "operation", "phone",
+         rejected["operation_id"], "--json"],
+        env={k: v for k, v in os.environ.items() if k not in ("NEXUS_AGENT", "NEXUS_AGENT_SOCKET")},
+        capture_output=True, text=True, timeout=45,
+    )
+    assert observed.returncode == 105, observed
+    reported = json.loads(observed.stdout)["operation"]
+    assert reported["status"] == "rejected" and reported["operation_id"] == rejected["operation_id"], reported
+    assert reported["active_revision"] == decision["active_revision"], (reported, decision)
     assert device.nexus("manage", "pending")["pending"] is None
     assert admin("manage", "policy", "phone")["policy"]["active_revision"] == revision
     assert probe.vpn_id() == locked_vpn, "owner rejection changed the active VPN"
