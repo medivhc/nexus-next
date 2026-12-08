@@ -162,6 +162,10 @@ public class MainActivity extends Activity {
     private TextView proxyEngineStatusText;
     // R153：当前生效的策略版本与管理来源（首页、应用分流页同一行）与提醒开关
     private Button pendingEnrollmentHome;
+    private Button pendingPolicyHome;
+    private Button topologyHome;
+    private String topologySummary = "";
+    private long topologySession;
     private TextView policyBannerHome;
     private TextView policyBannerApps;
     private CheckBox policyNoticeSwitch;
@@ -940,6 +944,7 @@ public class MainActivity extends Activity {
         }
         busy = true;
         final String dir = networkDataDir.getAbsolutePath();
+        final long screenSession = NexusVpnService.getConnectedAtMs();
         final String h = held;
         final boolean r = renew;
         renew = false;
@@ -955,7 +960,7 @@ public class MainActivity extends Activity {
                         if (!NexusVpnService.isVpnRunning()) {
                             return;
                         }
-                        renderNetworkState(json);
+                        renderNetworkState(json, screenSession);
                         if (!isFinishing() && !isDestroyed()) {
                             main.postDelayed(ticker, REFRESH_MS);
                         }
@@ -1014,6 +1019,16 @@ public class MainActivity extends Activity {
                 ? EnrollmentNotice.pendingCount(networkDataDir.getAbsolutePath()) : 0;
             pendingEnrollmentHome.setVisibility(pending > 0 ? View.VISIBLE : View.GONE);
             if (pending > 0) pendingEnrollmentHome.setText("待审入网申请 · " + pending + "（查看）");
+        }
+        if (pendingPolicyHome != null && networkDataDir != null) {
+            pendingPolicyHome.setVisibility(running && PolicyNotifier.pendingFor(networkDataDir.getAbsolutePath())
+                ? View.VISIBLE : View.GONE);
+        }
+        if (topologyHome != null) {
+            boolean currentTopology = running && topologySession != 0
+                && topologySession == NexusVpnService.getConnectedAtMs() && !topologySummary.isEmpty();
+            topologyHome.setVisibility(currentTopology ? View.VISIBLE : View.GONE);
+            if (currentTopology) topologyHome.setText(topologySummary);
         }
         updatePolicyBanner(running);
         updatePowerModeUi();
@@ -1148,7 +1163,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void renderNetworkState(String json) {
+    private void renderNetworkState(String json, long screenSession) {
         JSONObject s;
         try {
             s = new JSONObject(json == null ? "" : json);
@@ -1156,6 +1171,8 @@ public class MainActivity extends Activity {
             s = new JSONObject();
         }
         String state = s.optString("state", "failed");
+        topologySummary = "";
+        topologySession = screenSession;
         hideNetworkViews();
         switch (state) {
             case "starting":
@@ -1174,6 +1191,7 @@ public class MainActivity extends Activity {
                         onlineDev++;
                     }
                 }
+                if (devArr != null) topologySummary = formatTopology(devArr);
                 lastJoinStateLabel = "已入网";
                 lastOnlineSummary = "在线 " + onlineDev + "/" + totalDev + " 台";
                 updateVpnCardUi();
@@ -1238,6 +1256,26 @@ public class MainActivity extends Activity {
         } else {
             styleButton(renewButton, COLOR_BG, COLOR_TEXT);
         }
+    }
+
+    private static String formatTopology(JSONArray list) {
+        int online = 0, direct = 0, relay = 0, unknown = 0, peers = 0;
+        for (int i = 0; i < list.length(); i++) {
+            JSONObject d = list.optJSONObject(i);
+            if (d == null || d.optBoolean("is_self")) continue;
+            peers++;
+            if (!d.optBoolean("online")) continue;
+            online++;
+            switch (d.optString("path", "")) {
+                case "direct": direct++; break;
+                case "relay": relay++; break;
+                default: unknown++;
+            }
+        }
+        if (peers == 0) return "网络拓扑 · 暂无其他设备（查看）";
+        return "网络拓扑 · 其他设备在线 " + online + "/" + peers +
+            " · 直连 " + direct + " · 中继 " + relay +
+            (unknown > 0 ? " · 路径未知 " + unknown : "") + "（查看）";
     }
 
     private static String deviceList(JSONArray list) {
@@ -1572,6 +1610,19 @@ public class MainActivity extends Activity {
         col.addView(pendingEnrollmentHome, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
+        pendingPolicyHome = new Button(this);
+        pendingPolicyHome.setText("有策略变更等待本机确认（查看）");
+        pendingPolicyHome.setAllCaps(false);
+        pendingPolicyHome.setContentDescription("m1_pending_policy");
+        pendingPolicyHome.setVisibility(View.GONE);
+        styleButton(pendingPolicyHome, navSelected, navInk);
+        pendingPolicyHome.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                startActivity(new Intent(MainActivity.this, ManagementActivity.class)
+                    .putExtra(ManagementActivity.EXTRA_SECTION, "confirm"));
+            }
+        });
+        col.addView(pendingPolicyHome);
         makeText(col, "m1_saved_heading", 13, true, COLOR_MUTED).setText("已保存网络");
         LinearLayout savedCard = makeCard(col);
         savedNetworkRows = new LinearLayout(this);
@@ -1654,6 +1705,23 @@ public class MainActivity extends Activity {
 
         LinearLayout advancedCard = makeCard(col);
         makeText(advancedCard, "m1_details_heading", 15, true, COLOR_TEXT).setText("连接详情");
+        topologyHome = new Button(this);
+        topologyHome.setAllCaps(false);
+        topologyHome.setContentDescription("m1_topology");
+        topologyHome.setVisibility(View.GONE);
+        styleButton(topologyHome, navSelected, navInk);
+        topologyHome.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                ManagementPane pane = managementPanes[DEVICES];
+                if (pane == null) {
+                    managementPanes[DEVICES] = attachManagement((FrameLayout) tabPages[DEVICES], "mobile-topology");
+                } else {
+                    pane.showTopology();
+                }
+                switchTab(DEVICES);
+            }
+        });
+        advancedCard.addView(topologyHome);
         proxyEngineStatusText = makeText(advancedCard, "proxy_engine_status", 12, false, COLOR_MUTED);
         proxyEngineStatusText.setPadding(0, 8, 0, 0);
         policyBannerHome = makeText(advancedCard, "policy_banner", 12, false, COLOR_MUTED);

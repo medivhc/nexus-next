@@ -82,6 +82,11 @@ final class ManagementPane {
             "window.dispatchEvent(new Event('nexus-show-enrollment'))", null);
     }
 
+    void showTopology() {
+        if (view != null) view.evaluateJavascript(
+            "window.dispatchEvent(new Event('nexus-show-topology'))", null);
+    }
+
     void activate() {
         if (view != null) view.evaluateJavascript(
             "window.dispatchEvent(new Event('nexus-pane-activate'))", null);
