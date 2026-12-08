@@ -46,8 +46,12 @@ scenario! {
     run: |w: World| async move {
         w.network("laptop", &["home"]).await;
         let exe = w.use_own_binary("home", &["--local-only"]).await;
+        // Establish genuine peer and terminal readiness before attempting the upgrade.
+        w.wait_for_peer_status("laptop", "home", Duration::from_secs(15)).await;
         let t = w.term("laptop", &["ssh", "home"]).await;
-        t.expect_prompt().await;
+        t.expect_live_prompt().await;
+        t.send("printf '%s%s\\n' pre flight\r").await;
+        t.expect_line("preflight").await;
         let before = started_at(&w, "home").await;
         // 「新版本」：构建出来的二进制的另一份
         let new = w.home_dir("home").join("nexus-new");

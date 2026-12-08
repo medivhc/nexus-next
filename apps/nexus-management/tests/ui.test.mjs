@@ -48,6 +48,7 @@ test("browses a device, reads only its observed flow, and probes on explicit req
         ],
       },
       local_service_registrations: { services: [] },
+      local_share_services: { services: [{ name: "desktop", protocol: "vnc" }, { name: "ssh", protocol: "ssh" }, { name: "game", protocol: "udp" }] },
       local_shares: { shares: [
         { id: "0123abcd", kind: "service", target: "public-web", state: "active", expires_at: 1733086400000, remaining_uses: 2 },
         { id: "0123abce", kind: "drive", target: "work:/used", state: "exhausted", expires_at: 1733086400000, remaining_uses: 0 },
@@ -118,6 +119,14 @@ test("browses a device, reads only its observed flow, and probes on explicit req
             if (request.name !== "fixture-web" || request.revision !== "a".repeat(64) || !request.confirmed) throw new Error("unexpected removal");
             data.local_service_registrations.services = [];
             reply.data = { name: request.name, removed: true };
+          } else if (request.operation === "local_share_create") {
+            if (!request.confirmed || request.service !== "desktop" || request.ttl_minutes !== 30 || request.max_uses !== 2 || request.allow_input !== false) {
+              throw new Error("unexpected share create");
+            }
+            reply.data = { id: "0456abcd", url: "https://anchor.example/#share=00&node=11&hint=22", kind: "tcp", target: "desktop",
+              proto: "vnc", view_only: true, expires_at: 1733086400000, max_uses: 2 };
+            data.local_shares.shares.push({ id: "0456abcd", kind: "tcp", target: "desktop", proto: "vnc", view_only: true,
+              state: "active", expires_at: 1733086400000, remaining_uses: 2 });
           } else if (request.operation === "local_share_revoke") {
             const share = data.local_shares.shares.find((row) => row.id === request.id);
             if (!request.confirmed || !share) throw new Error("unexpected revoke");
@@ -346,6 +355,21 @@ test("browses a device, reads only its observed flow, and probes on explicit req
     await sharing.getByRole("listitem").filter({ hasText: "public-web" }).getByText(/已撤销/).waitFor();
     assert.deepEqual(await page.evaluate(() => window.testRequests.find(({ request }) => request?.operation === "local_share_revoke").request),
       { operation: "local_share_revoke", id: "0123abcd", confirmed: true });
+    // covers: D2, R160, R161 — 新建服务分享：UDP 不可选，VNC 才出现“允许操作”，默认只读；链接只在创建结果里显示一次。
+    const creator = sharing.getByLabel("新建服务分享");
+    const picker = creator.getByRole("combobox", { name: "服务" });
+    assert.equal(await picker.locator("option", { hasText: "game · UDP" }).isDisabled(), true);
+    await picker.selectOption("ssh");
+    assert.equal(await creator.getByRole("checkbox").count(), 0);
+    await picker.selectOption("desktop");
+    await creator.getByRole("checkbox", { name: /允许访客操作键盘鼠标/ }).waitFor();
+    await creator.getByRole("radio", { name: "30 分钟" }).check();
+    await creator.getByRole("textbox", { name: "最多打开次数" }).fill("2");
+    await creator.getByRole("button", { name: "创建分享", exact: true }).click();
+    await creator.getByText(/已创建分享 0456abcd（desktop · VNC · 只读观看）/).waitFor();
+    assert.equal(await creator.getByRole("textbox", { name: "分享链接" }).inputValue(), "https://anchor.example/#share=00&node=11&hint=22");
+    await sharing.getByRole("listitem").filter({ hasText: "desktop" }).getByText(/远程桌面 VNC · 只读/).waitFor();
+    assert.equal(await sharing.locator("ul.rule-list").getByText("#share=").count(), 0, "列表不显示访客链接");
   } finally {
     if (browser) await browser.close();
     await new Promise((resolve) => server.close(resolve));

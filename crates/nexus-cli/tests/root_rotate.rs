@@ -1,6 +1,7 @@
 //! 根密钥轮换的验收场景（M10.1，R75）。功能点见 docs/feature-points/M10.1.md。
 
 use nexus_testkit::{scenario, World};
+use std::time::Duration;
 
 /// 建网：laptop 是管理设备，返回初始恢复码；members 依次加入。
 async fn network(w: &World, members: &[&str]) -> String {
@@ -105,7 +106,11 @@ scenario! {
 
         // 错过轮换的 office 上线后，同步一次即可重新读到
         w.bring_online("office");
-        assert_eq!(w.cli("laptop", &["exec", "office", "--", "true"]).await.code, 0);
+        if !w.is_sim() {
+            w.wait_for_peer_status("laptop", "office", Duration::from_secs(15)).await;
+        }
+        let reach = w.cli("laptop", &["exec", "office", "--", "true"]).await;
+        assert_eq!(reach.code, 0, "office must accept exec before Vault sync: {}", reach.stderr);
         w.cli_ok("office", &["vault", "sync"]).await;
         assert_eq!(w.cli_ok("office", &["vault", "get", "api_key"]).await["value"], "sk-before");
 

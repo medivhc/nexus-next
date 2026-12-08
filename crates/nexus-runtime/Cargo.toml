@@ -16,3 +16,7 @@ tokio.workspace = true
 futures-util.workspace = true
 postcard.workspace = true
 serde.workspace = true
+# 恢复码门限分片（R162）：审过的 GF(256) Shamir 实现（sharks 的修正分支，系数在 0..=255 均匀取值），
+# 随机数由常驻程序的系统随机源播种 StdRng。
+blahaj = { version = "0.7", default-features = false, features = ["zeroize_memory"] }
+rand = { version = "0.10", default-features = false, features = ["std_rng"] }
