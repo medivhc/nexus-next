@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { errorText, openService, query } from "./api";
 import type { Device, Flow, Path, Service, ServiceHealth } from "./api";
@@ -6,17 +6,18 @@ import { LocalShares } from "./LocalShares";
 import { LocalServicePublish } from "./LocalServicePublish";
 import { milliseconds, observationTime, pathKind, ServiceDiagnostics } from "./shared/ServiceDiagnostics";
 import { RouteEditor } from "./RouteEditor";
+import { RoutePrediction } from "./RoutePrediction";
 import { DnsPanel } from "./DnsPanel";
 import { EnrollmentPanel } from "./EnrollmentPanel";
 import { LocalConfirmation, ManagedNode } from "./ManagedNode";
 import { ProxyEnginePanel } from "./ProxyEnginePanel";
 import { ConnectivityPanel } from "./ConnectivityPanel";
+import { FlowEvidence } from "./FlowEvidence";
 import { TerminalPanel } from "./TerminalPanel";
 import { Overview } from "./Overview";
 import { VaultPanel } from "./VaultPanel";
 import { NetworkSettings } from "./NetworkSettings";
 import { Response, useRequest } from "./shared/request";
-import type { Load } from "./shared/request";
 import { BrandMark, NavIcon, ThemeToggle } from "./shared/ui";
 import { useTheme } from "./theme";
 
@@ -32,6 +33,14 @@ const sections: Section[] = [
   { title: "安全与凭据", pages: [{ id: "enrollment", title: "入网审批" }, { id: "vault", title: "Vault" }] },
   { title: "网络设置", pages: [{ id: "network", title: "网络参数" }, { id: "connectivity", title: "连通韧性" }] },
 ];
+
+const mobileSections: Record<string, { pages: Tab[]; start: Tab }> = {
+  "#mobile-devices": { pages: ["devices", "terminal", "overview"], start: "devices" },
+  "#mobile-topology": { pages: ["devices", "terminal", "overview"], start: "overview" },
+  "#mobile-routes": { pages: ["proxy", "dns", "rules"], start: "proxy" },
+  "#mobile-diagnostics": { pages: ["flows", "connectivity"], start: "flows" },
+  "#mobile-security": { pages: ["enrollment", "managed", "connectivity"], start: "enrollment" },
+};
 
 const DECISION_LABEL: Record<string, string> = {
   direct: "直连",
@@ -79,6 +88,8 @@ function formatBytes(bytes: number) {
 }
 
 function initialTab(): Tab {
+  const mobile = mobileSections[location.hash];
+  if (mobile) return mobile.start;
   switch (location.hash) {
     case "#confirm": return "managed";
     case "#enrollment": return "enrollment";
@@ -89,6 +100,7 @@ function initialTab(): Tab {
 
 export function App() {
   // R153：Android“需要你确认”通知打开的是 #confirm，直接到本机确认区。
+  const [mobile] = useState(() => mobileSections[location.hash]);
   const [confirmFocus, setConfirmFocus] = useState(() => location.hash === "#confirm");
   const [tab, setTab] = useState<Tab>(initialTab);
   // F-1：首次访问时挂载，切换 tab 时用 hidden 保持表单状态不丢失。
@@ -96,6 +108,7 @@ export function App() {
   const [devicesVisit, setDevicesVisit] = useState(0);
   function selectTab(next: Tab) {
     // These panels stay mounted. Re-entering must not reuse a pre-rebuild roster snapshot.
+    if (mobile && !mobile.pages.includes(next)) return;
     if (next === "devices") setDevicesVisit((n) => n + 1);
     setConfirmFocus(false);
     setVisited((prev) => (prev.has(next) ? prev : new Set(prev).add(next)));
@@ -113,16 +126,31 @@ export function App() {
         setConfirmFocus(false);
       }
     };
+    const onActivate = () => setRefresh((n) => n + 1);
+    const onShowEnrollment = () => {
+      if (mobile?.start === "enrollment") selectTab("enrollment");
+    };
+    const onShowTopology = () => {
+      if (mobile?.pages.includes("overview")) selectTab("overview");
+    };
+    window.addEventListener("nexus-show-topology", onShowTopology);
     window.addEventListener("hashchange", onHash);
-    return () => window.removeEventListener("hashchange", onHash);
+    window.addEventListener("nexus-pane-activate", onActivate);
+    window.addEventListener("nexus-show-enrollment", onShowEnrollment);
+    return () => {
+      window.removeEventListener("nexus-show-topology", onShowTopology);
+      window.removeEventListener("hashchange", onHash);
+      window.removeEventListener("nexus-pane-activate", onActivate);
+      window.removeEventListener("nexus-show-enrollment", onShowEnrollment);
+    };
   }, []);
   const [refresh, setRefresh] = useState(0);
   const { preference, setPreference } = useTheme();
   const section = sections.find((item) => item.pages.some((page) => page.id === tab))!;
   const title = section.pages.find((page) => page.id === tab)!.title;
   return (
-    <div className="workspace">
-      <aside className="sidebar">
+    <div className={mobile ? "workspace workspace-mobile-pane" : "workspace"}>
+      {!mobile && <aside className="sidebar">
         <div className="brand-header">
           <BrandMark />
           <p className="brand">Nexus<span>本机管理</span></p>
@@ -151,8 +179,17 @@ export function App() {
         <div className="sidebar-footer">
           <ThemeToggle preference={preference} onChange={setPreference} />
         </div>
-      </aside>
+      </aside>}
       <main>
+        {mobile && <nav className="mobile-pane-nav" aria-label="本栏功能">
+          {mobile.pages.map((id) => {
+            const label = sections.flatMap((group) => group.pages).find((page) => page.id === id)!.title;
+            return <button type="button" key={id} aria-current={tab === id && !confirmFocus ? "page" : undefined}
+              onClick={() => selectTab(id)}>{label}</button>;
+          })}
+          {mobile.start === "enrollment" && <button type="button" aria-current={confirmFocus ? "page" : undefined}
+            onClick={() => { selectTab("managed"); setConfirmFocus(true); }}>本机确认</button>}
+        </nav>}
         <header className="page-heading">
           <div>
             {section.title !== title && <p className="page-eyebrow">{section.title}</p>}
@@ -160,7 +197,7 @@ export function App() {
           </div>
           {tab !== "rules" && tab !== "managed" && <button type="button" onClick={() => setRefresh((n) => n + 1)}>刷新</button>}
         </header>
-        {visited.has("overview") && <div hidden={tab !== "overview"}><Overview refresh={refresh} onNavigate={selectTab} /></div>}
+        {visited.has("overview") && <div hidden={tab !== "overview"}><Overview refresh={refresh} onNavigate={selectTab} canNavigate={(next) => !mobile || mobile.pages.includes(next)} /></div>}
         {visited.has("devices") && <div hidden={tab !== "devices"}><Devices refresh={refresh} visit={devicesVisit} /></div>}
         {visited.has("terminal") && <div hidden={tab !== "terminal"}><TerminalPanel refresh={refresh} /></div>}
         {tab === "managed" && confirmFocus && <>
@@ -421,6 +458,7 @@ function Flows({ refresh, active, onDoctor }: { refresh: number; active: boolean
     return () => window.clearTimeout(timer);
   }, [active, visible, live, state]);
   const [selection, setSelection] = useState<string>();
+  const detail = useRef<HTMLDivElement>(null);
   const [filter, setFilter] = useState("");
   const [group, setGroup] = useState<"app" | "target">("app");
   return (
@@ -468,14 +506,23 @@ function Flows({ refresh, active, onDoctor }: { refresh: number; active: boolean
                   <ul className="choices" aria-label="连接列表">
                     {matches.map((flow) => (
                       <li key={String(flow.flow_id)}>
-                        <button type="button" className="choice" aria-pressed={flow.flow_id === selected?.flow_id} onClick={() => setSelection(String(flow.flow_id))}>
+                        <button type="button" className="choice" aria-pressed={flow.flow_id === selected?.flow_id} onClick={() => {
+                          setSelection(String(flow.flow_id));
+                          if (window.matchMedia("(max-width: 540px)").matches) {
+                            window.requestAnimationFrame(() => {
+                              // Show the heading of the chosen connection, not just any part of a tall detail panel.
+                              detail.current?.focus({ preventScroll: true });
+                              detail.current?.scrollIntoView({ block: "start" });
+                            });
+                          }
+                        }}>
                           <strong className="mono">{flow.target || "目标未记录"}</strong><span>{flow.protocol} · {flow.outcome}</span>
                         </button>
                       </li>
                     ))}
                   </ul>
                 ) : <p className="muted">{flows.length ? "没有匹配的连接。" : "还没有可显示的连接记录。"}</p>}
-                {selected ? <FlowDetail flow={selected} /> : selection !== undefined && <p className="muted">所选连接不在当前列表；请选择另一条连接。</p>}
+                {selected ? <div ref={detail} tabIndex={-1} aria-label="所选连接归因"><FlowDetail flow={selected} /></div> : selection !== undefined && <p className="muted">所选连接不在当前列表；请选择另一条连接。</p>}
               </div>
             </>
           );
@@ -488,7 +535,7 @@ function Flows({ refresh, active, onDoctor }: { refresh: number; active: boolean
 function FlowDetail({ flow }: { flow: Flow }) {
   return (
     <div className="flow-detail-card">
-      <h2>连接 #{flow.flow_id}</h2>
+      <h2>{`连接 #${flow.flow_id}`}</h2>
       <dl className="facts">
         <dt>采样时间</dt><dd className="mono">{observationTime(flow.observed_at)}</dd>
         <dt>入口 / 协议</dt><dd className="mono">{flow.ingress} / {flow.protocol}</dd>
@@ -507,38 +554,16 @@ function FlowDetail({ flow }: { flow: Flow }) {
         {flow.decision_detail && <><dt>决策说明</dt><dd>{flow.decision_detail}</dd></>}
         {flow.fallback_reason && <><dt>回退原因</dt><dd>{flow.fallback_reason}</dd></>}
       </dl>
+      <FlowEvidence key={JSON.stringify([flow.flow_id, flow.observed_at, flow.path_observed_at, flow.exit_device])} flow={flow} />
     </div>
   );
 }
 
 function Rules() {
-  const [target, setTarget] = useState("");
-  const [state, setState] = useState<Load<unknown>>({ value: null });
-  async function preview(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    setState({});
-    try {
-      setState({ value: (await query("route_preview", { target })).explanation });
-    } catch (error) {
-      setState({ error: errorText(error) });
-    }
-  }
-  return (
-    <div className="rules-layout">
-      <RouteEditor />
-      <section className="panel rules-explain-panel">
-        <h2>预测匹配结果</h2>
-        <p className="muted">预测使用当前规则。实际传输结果可在「实际连接」查看。</p>
-        <form onSubmit={(event) => void preview(event)} className="actions rule-form">
-          <label className="field">目标<input required maxLength={512} placeholder="example.org:443" value={target} onChange={(event) => setTarget(event.target.value)} /></label>
-          <button type="submit" className="primary">预览</button>
-        </form>
-        <Response state={state}>
-          {(value) => value === null ? null : <pre className="mono">{JSON.stringify(value, null, 2)}</pre>}
-        </Response>
-      </section>
-    </div>
-  );
+  return <div className="rules-layout">
+    <RouteEditor />
+    <RoutePrediction />
+  </div>;
 }
 
 function roleLabel(role: "admin" | "member"): string {

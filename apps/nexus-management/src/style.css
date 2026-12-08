@@ -1693,3 +1693,9 @@ details .field {
 .flow-toolbar h2 { margin-top: 0; }
 .flow-toolbar p { margin: 4px 0; }
 .flow-toolbar .actions { flex-wrap: wrap; }
+
+/* Embedded Android panes carry secondary navigation only; the native bar owns primary navigation. */
+.workspace-mobile-pane { display: block; }
+.mobile-pane-nav { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+.mobile-pane-nav button { min-height: 44px; padding: 6px 10px; }
+.mobile-pane-nav button[aria-current="page"] { border-color: var(--accent); font-weight: 700; }

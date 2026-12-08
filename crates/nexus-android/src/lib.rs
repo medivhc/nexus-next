@@ -10,6 +10,7 @@ mod dns_probe;
 mod network_invite;
 mod management;
 mod managed_platform;
+mod security_overview;
 pub mod policy_notice;
 pub mod vpn_state;
 

@@ -18,6 +18,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 from android_proxy_fixtures import fixtures
+from android_sensor_pilot_e2e import check_local_sensor_pilot
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -31,6 +32,18 @@ BYPASS = f"{NEXUS}.e2e.bypass"
 PROBE_ACTIVITY = f"{NEXUS}.probe.ProbeActivity"
 GUEST_HOST = "10.0.2.2"
 LOG_TAG = "NexusProxyE2E"
+MAIN_COMPONENTS = {"MainActivity", "Automation"}
+
+
+def nexus_activity_component(top):
+    # Android reports the launcher alias that originally opened the retained
+    # task (including the test-only .Automation alias for MainActivity).
+    match = re.search(
+        rf"(?<![\w.]){re.escape(NEXUS)}/(?:{re.escape(NEXUS)})?\."
+        r"(MainActivity|Automation|ManagementActivity)(?=\s|\}|$)", top
+    )
+    return match.group(1) if match else None
+
 
 
 def command(*args, timeout=60, check=True):
@@ -244,14 +257,38 @@ class Emulator:
                     return (x1 + x2) // 2, (y1 + y2) // 2
         return None
 
-    def open_management(self):
-        x, y = wait_for("VPN 首页显示设备与服务入口", lambda: self.text_position("设备与服务"))
+    def select_primary_tab(self, index, label):
+        x, y = wait_for(f"底部导航显示 {label}",
+                        lambda: self.text_position(label, content_description=f"tab_{index}"))
         self.shell(f"input tap {x} {y}")
-        wait_for("设备与服务 Activity 已打开", lambda: "ManagementActivity" in self.top_activity())
+
+    def open_management(self):
+        self.select_primary_tab(1, "设备终端")
         wait_for("管理界面显示来自本机控制接口的节点", lambda: "proxy-e2e" in self.shell(
             f"uiautomator dump {self.remote}/management.xml >/dev/null && cat {self.remote}/management.xml",
             check=False,
         ))
+
+    def check_primary_navigation(self, vpn):
+        self.select_primary_tab(1, "设备终端")
+        wait_for("设备栏内嵌终端入口", lambda: self.text_position("终端"))
+        self.select_primary_tab(2, "分流规则")
+        x, y = wait_for("分流规则内显示本机规则", lambda: self.text_position(None, content_description="route_rules"))
+        self.shell(f"input tap {x} {y}")
+        x, y = wait_for("同一栏内可进代理订阅", lambda: self.text_position(None, content_description="route_proxy"))
+        self.shell(f"input tap {x} {y}")
+        # The subscription screen places the real unified routing panel first. On narrow
+        # emulators the engine status (second panel) is below the fold and absent from UIAutomator.
+        wait_for("代理订阅的内嵌页面已加载", lambda: self.text_position("统一分流预检"))
+        self.select_primary_tab(3, "诊断")
+        wait_for("诊断保留 DNS 真包探针", lambda: self.text_position(None, content_description="dns_probe_title"))
+        self.select_primary_tab(4, "安全设置")
+        wait_for("安全设置显示入网审批", lambda: self.text_position("入网审批"))
+        wait_for("安全设置显示本机确认入口", lambda: self.text_position("本机确认"))
+        self.select_primary_tab(0, "总览")
+        wait_for("回到总览保留原网络与 VPN 会话", lambda: self.vpn_id() == vpn
+                 and self.text_position(None, content_description="selected_network"))
+        print("通过  Android 五栏功能入口可达，切换不重启 VPN", flush=True)
 
     def check_management_lifecycle(self, vpn):
         self.open_management()
@@ -259,43 +296,138 @@ class Emulator:
         wait_for("管理界面退到后台后 VPN 保持原会话", lambda: (top := self.top_activity()) and
                  NEXUS not in top and self.vpn_id() == vpn)
         def top_nexus():
-            top = self.top_activity()
-            if NEXUS in top and ("MainActivity" in top or "ManagementActivity" in top):
-                return top
-            return None
+            return nexus_activity_component(self.top_activity())
 
         self.shell("cmd statusbar expand-notifications")
         try:
             x, y = wait_for("通知栏显示 Nexus 常驻通知",
                             lambda: self.text_position("Nexus", "android:id/title"))
             self.shell(f"input tap {x} {y}")
-            top = wait_for("点击常驻通知后 Nexus 回到前台", top_nexus)
+            try:
+                component = wait_for("点击常驻通知后 Nexus 回到前台", top_nexus)
+            except RuntimeError:
+                print(f"Nexus notification return component: {top_nexus() or 'not Nexus'}", flush=True)
+                raise
             wait_for("通过通知回到前台后 VPN 保持原会话", lambda: self.vpn_id() == vpn)
         finally:
             self.shell("cmd statusbar collapse", check=False)
-        if "ManagementActivity" not in top:
+        if component != "ManagementActivity":
             self.open_management()
         self.shell("input keyevent KEYCODE_BACK")
         wait_for("管理界面退出后 VPN 保持原会话", lambda: self.vpn_id() == vpn and
-                 "MainActivity" in self.top_activity())
+                 nexus_activity_component(self.top_activity()) in MAIN_COMPONENTS)
 
     def check_flow_diagnostics(self, port, outcomes):
-        def observed_outcomes():
+        def observed_flows():
             output = self.shell(f"NEXUS_DATA_DIR={APP}/files {self.remote}/nexus flow decisions --json")
             report = json.loads(output)
             if report["source"] != "observed":
-                return set()
-            return {
-                (flow["protocol"], flow["outcome"]) for flow in report["flows"]
+                return []
+            return [
+                flow for flow in report["flows"]
                 if flow["ingress"] == "tun" and flow["app_id"] == PROXY
                 and flow["target"].endswith(f":{port}") and GUEST_HOST not in flow["target"]
                 and flow["decision"] == "socks5_upstream" and flow["decision_reason"] == "android_application_policy"
                 and flow["policy_version"] and flow["exit_identity"] is None and flow["path_kind"] is None
                 and (flow["outcome"] != "failed" or flow["error_code"])
-            }
+            ]
 
-        wait_for("实际连接记录保留应用 UID 归属和 SOCKS5 结果",
-                 lambda: outcomes.items() <= observed_outcomes())
+        def matches():
+            flows = observed_flows()
+            return flows if outcomes.items() <= {(f["protocol"], f["outcome"]) for f in flows} else None
+
+        return wait_for("实际连接记录保留应用 UID 归属和 SOCKS5 结果", matches)
+
+    def check_observed_flow_ui(self, flows, vpn):
+        self.shell("am start -n link.bewith.nexus/.MainActivity")
+        self.select_primary_tab(3, "诊断")
+        x, y = wait_for("进入诊断的实际连接", lambda: self.text_position("连接详情"))
+        self.shell(f"input tap {x} {y}")
+        expected = {f["target"] for f in flows}
+        ids = {f"连接 #{f['flow_id']}" for f in flows}
+        region = f"{self.remote}/flow-evidence.xml"
+
+        def ui():
+            raw = self.shell(f"uiautomator dump {region} >/dev/null && cat {region}", check=False)
+            try:
+                return list(ET.fromstring(raw).iter("node"))
+            except ET.ParseError:
+                return []
+
+        def target_position():
+            for node in ui():
+                labels = (node.get("text", ""), node.get("content-desc", ""))
+                if not any(label == target or label.startswith(target + " ")
+                           for label in labels for target in expected):
+                    continue
+                bounds = re.findall(r"\d+", node.get("bounds", ""))
+                if len(bounds) == 4:
+                    x1, y1, x2, y2 = map(int, bounds)
+                    if x2 > x1 and y2 > y1:
+                        return (x1 + x2) // 2, (y1 + y2) // 2
+            return None
+
+        # The connection list sits below the toolbar and filter; on narrow emulators it starts
+        # below the fold, where WebView nodes are absent from UIAutomator. Scroll the page in small steps.
+        size = re.findall(r"(\d+)x(\d+)", self.shell("wm size"))
+        width, height = map(int, size[-1]) if size else (720, 1280)
+        position = None
+        try:
+            position = wait_for("实际连接列表已加载", target_position, timeout=20)
+        except RuntimeError:
+            for _ in range(8):
+                self.shell(f"input swipe {width // 2} {height * 2 // 3} {width // 2} {height // 3} 400")
+                time.sleep(1)
+                position = target_position()
+                if position:
+                    break
+        if not position:
+            position = wait_for("实际连接列表出现已验证的脱敏目标", target_position, timeout=30)
+        print("通过  实际连接列表出现已验证的脱敏目标", flush=True)
+        x, y = position
+        self.shell(f"input tap {x} {y}")
+        def opened():
+            # WebView exposes the selected list button as a checked toggle, but not always the detail
+            # heading (CI dump, 320px AOSP). Either signal proves the same real flow was opened.
+            nodes = ui()
+            heading = any(node.get("text") in ids or node.get("content-desc") in ids for node in nodes)
+            chosen = any(node.get("checked") == "true" and any(
+                node.get("text", "") == target or node.get("text", "").startswith(target + " ") for target in expected)
+                for node in nodes)
+            detail = any(node.get("text") == "所选连接归因" or node.get("content-desc") == "所选连接归因" for node in nodes)
+            return heading or (chosen and detail)
+
+        # On narrow screens the detail panel follows the list; it is focused after the tap but may
+        # still sit partly below the fold, so look a few small scrolls further down before failing.
+        found = False
+        try:
+            found = wait_for("所选连接的归因已显示", opened, timeout=15)
+        except RuntimeError:
+            # The heading is at the top of the detail panel: look above first, then below.
+            up = f"input swipe {width // 2} {height // 3} {width // 2} {height * 2 // 3} 400"
+            down = f"input swipe {width // 2} {height * 2 // 3} {width // 2} {height // 3} 400"
+            for gesture in [up] * 8 + [down] * 16:
+                self.shell(gesture)
+                time.sleep(1)
+                if opened():
+                    found = True
+                    break
+        if not found:
+            labels = sorted({label for node in ui() for label in (node.get("text", ""), node.get("content-desc", ""))
+                             if "连接" in label or "#" in label})
+            print(f"诊断：期望 {sorted(ids)}，界面上相关文字 {labels[:40]}", flush=True)
+            # The acceptance wrapper only relays pass/fail lines, so keep the screen and tree as CI evidence.
+            evidence = ROOT / "target" / "android-m1"
+            evidence.mkdir(parents=True, exist_ok=True)
+            self.shell(f"screencap -p {self.remote}/flow-detail.png", check=False)
+            self.adb("pull", f"{self.remote}/flow-detail.png", evidence / "flow-detail-failure.png", check=False)
+            raw = self.shell(f"uiautomator dump {region} >/dev/null && cat {region}", check=False)
+            (evidence / "flow-detail-failure.xml").write_text(f"<!-- expected {sorted(ids)} -->\n{raw}")
+            wait_for("打开同一条真实连接的归因", opened, timeout=10)
+        print("通过  打开同一条真实连接的归因", flush=True)
+        assert self.vpn_id() == vpn, "读实际连接诊断不应重启 VPN"
+        self.select_primary_tab(0, "总览")
+        print("通过  Android 诊断页面打开真实 VPN 流的脱敏连接归因", flush=True)
 
     def probe(self, package, name, port, tcp, udp, host=GUEST_HOST, dns=None):
         token = f"{self.tag}-{name}"
@@ -330,6 +462,7 @@ def check_scenarios(device, records, socks, refusal, echo, product_v1):
     vpn = device.start_vpn(socks)
     if product_v1:
         device.check_management_lifecycle(vpn)
+        device.check_primary_navigation(vpn)
     for name, host, dns in (("wifi-v4", GUEST_HOST, None), ("wifi-v6", "2001:db8::42", None),
                             ("wifi-domain", "proxy-e2e.test", "198.18.")):
         token = device.probe(PROXY, name, echo, "socks-tcp", "socks-udp", host, dns)
@@ -338,7 +471,8 @@ def check_scenarios(device, records, socks, refusal, echo, product_v1):
                 raise RuntimeError(f"SOCKS5 上游没有收到 {name} {proto} 的目标和探针数据")
     device.probe(BYPASS, "wifi-bypass", echo, "direct-tcp", "direct-udp")
     if product_v1:
-        device.check_flow_diagnostics(echo, {"tcp": "established", "udp": "reply_observed"})
+        flows = device.check_flow_diagnostics(echo, {"tcp": "established", "udp": "reply_observed"})
+        device.check_observed_flow_ui(flows, vpn)
 
     try:
         for name, switch in (("cellular", device.cellular_only), ("wifi-return", device.wifi_default)):
@@ -451,6 +585,9 @@ def check_disconnected_network_selection(device, evidence_dir=None):
                      "--es name fixture-ignored --es relay disabled --ez discovery false")
         wait_for("新档案的核心在独立目录就绪", lambda: device.vpn_id() and
                  device.shell(f"[ -S {directory}/ctl.sock ] && echo ready", check=False) == "ready")
+        active_vpn = device.vpn_id()
+        device.check_primary_navigation(active_vpn)
+        check_local_sensor_pilot(device, wait_for, NEXUS, active_vpn)
         open_profile_list("Fixture")
         tap("已有网络")
         if device.text_position("选择") or not active(profile_id) or not device.vpn_id():

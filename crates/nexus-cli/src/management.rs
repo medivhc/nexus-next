@@ -67,7 +67,7 @@ pub enum Request {
     LocalServiceRemove { name: String, revision: String, confirmed: bool },
     ServiceHealth { device: String, service: String, probe: bool },
     Flows {},
-    RoutePreview { target: String },
+    RoutePreview { target: String, app: Option<String> },
     UnifiedRouteStatus {},
     UnifiedRoutePreview { plan: String },
     UnifiedRouteApply { plan: String, preview: String, confirmed: bool },
@@ -434,11 +434,17 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
             probe,
         },
         Request::Flows {} => CtlRequest::FlowDecisions { limit: 100 },
-        Request::RoutePreview { target } => {
+        Request::RoutePreview { target, app } => {
             if target.len() > 512 || target.is_empty() || target.chars().any(char::is_control) {
                 return Err(Error::new("invalid_input", "目标应为主机名或地址及端口"));
             }
-            CtlRequest::RouteExplain { target }
+            match app {
+                Some(app) => {
+                    let app = AppSelector::parse(&app).map_err(|message| Error::new("invalid_input", message))?;
+                    CtlRequest::RouteExplainApp { target, app }
+                }
+                None => CtlRequest::RouteExplain { target },
+            }
         }
         Request::UnifiedRouteStatus {} => CtlRequest::UnifiedRoutesStatus,
         Request::UnifiedRoutePreview { plan } =>
@@ -1410,7 +1416,9 @@ async fn read<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<Value, Error> {
             Ok(json!({ "sessions": sessions, "readAt": read_at }))
         }
         CtlResponse::FlowDecisions(flows) => Ok(json!({ "source": "observed", "flows": flows })),
-        CtlResponse::Explained(explanation) => Ok(json!({ "source": "predicted", "explanation": explanation })),
+        CtlResponse::Explained(explanation) => Ok(json!({
+            "source": "predicted", "layer": explanation.layer(), "explanation": explanation,
+        })),
         CtlResponse::UnifiedRoutes { active, rules } => Ok(json!({ "active": active, "rule_count": rules })),
         CtlResponse::DnsProbed(report) => Ok(json!({ "probe": report })),
         CtlResponse::DnsRules(rules) => Ok(json!({ "rules": rules.into_iter().map(|rule| {
