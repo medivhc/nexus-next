@@ -262,6 +262,46 @@ impl World {
             .unwrap_or_else(|e| panic!("{node}: nexus {} 的输出不是 JSON（{e}）：{:?}", full.join(" "), out.stdout))
     }
 
+    /// Wait for a real fixture's control socket to answer, then for a peer to answer status.
+    /// Not for scenarios specifically testing the first RPC or connection latency.
+    pub async fn wait_for_peer_status(&self, from: &str, peer: &str, budget: Duration) {
+        assert!(!self.is_sim(), "wait_for_peer_status requires real fixtures");
+        let deadline = tokio::time::Instant::now() + budget;
+        let mut started = self.spawn_cli(peer, &["status", "--json"]);
+        loop {
+            if let Some(code) = started.exited() {
+                assert_eq!(code, 0, "{peer} local status failed: {}", started.stderr());
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{peer} local status never answered: {}", started.stderr());
+            self.run_for(Duration::from_millis(20)).await;
+        }
+        let mut attempts = 0;
+        loop {
+            assert!(tokio::time::Instant::now() < deadline, "{from} -> {peer} readiness exhausted its {budget:?} budget");
+            attempts += 1;
+            let mut probe = self.spawn_cli(from, &["status", peer, "--json"]);
+            let code = loop {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "{from} -> {peer} status probe {attempts} timed out: {}",
+                    probe.stderr()
+                );
+                if let Some(code) = probe.exited() {
+                    break code;
+                }
+                self.run_for(Duration::from_millis(20)).await;
+            };
+            if code == 0 {
+                return;
+            }
+            assert_eq!(code, nexus_cli::EXIT_UNREACHABLE, "{from} -> {peer} status failed: {}", probe.stderr());
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(left > Duration::from_millis(100), "{from} -> {peer} stayed unreachable after {attempts} probes: {}", probe.stderr());
+            self.run_for(Duration::from_millis(100)).await;
+        }
+    }
+
     /// 用户的操作流程：在 `admin` 上建立网络，再把 `members` 逐个加入。
     pub async fn network(&self, admin: &str, members: &[&str]) {
         self.cli_ok(admin, &["init", "--skip-recovery-check", "--name", admin]).await;
@@ -1446,6 +1486,27 @@ impl Term {
     /// 等到 shell 的提示符 `$ ` 出现：之前输入的内容可能在提示符之前回显，打乱屏幕。
     pub async fn expect_prompt(&self) {
         self.expect_contains("$ ").await
+    }
+
+    /// Wait for the initial shell prompt while requiring the SSH process to remain alive.
+    pub async fn expect_live_prompt(&self) {
+        let TermIo::Real(term) = &self.io else { panic!("expect_live_prompt requires a real terminal") };
+        let deadline = tokio::time::Instant::now() + EXPECT_TIMEOUT;
+        loop {
+            term.poll_exit(&self.state);
+            let code = *self.state.exit.lock().unwrap();
+            assert!(code.is_none(), "{}: SSH exited before the initial prompt ({code:?})", self.label);
+            if self.screen().contains("$ ") {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{}: SSH still running but no initial prompt after {EXPECT_TIMEOUT:?}. Screen:\n{}",
+                self.label,
+                self.screen()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     /// 停止读取输出，像一个卡住的终端。
