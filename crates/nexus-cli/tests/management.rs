@@ -563,3 +563,37 @@ scenario! {
         assert_eq!(query(&ctl, request(json!({"operation":"http_debug_rules"}))).await.unwrap()["rules"].as_array().unwrap()[0]["id"], "second");
     },
 }
+
+scenario! {
+    name: management_route_preview_reports_app_matches_and_preserves_hard_rules,
+    covers: "R150, R151",
+    nodes: ["laptop", "home"],
+    sim: (pending "the native adapter uses the operating-system owner endpoint"),
+    real: yes,
+    run: |w: World| async move {
+        w.network("laptop", &["home"]).await;
+        let ctl = UnixCtl::new(&w.data_dir("laptop"), None);
+        let body = json!({"match_kind":"domain_exact","value":"cross.test","action":{"kind":"direct"}});
+        let app = "browser.service"; // 本机（Linux 测试机）只接受受管服务；Android 包名会被拒绝
+        let preview = query(&ctl, request(json!({"operation":"app_rule_preview","app":app,"rule":body}))).await.unwrap();
+        query(&ctl, request(json!({"operation":"app_rule_apply","app":app,"rule":body,"preview":preview["preview"]}))).await.unwrap();
+        let with_app = |target| request(json!({"operation":"route_preview","target":target,"app":app}));
+        let observed = query(&ctl, with_app("cross.test:443")).await.unwrap();
+        assert_eq!(observed["source"], "predicted");
+        assert_eq!(observed["layer"], "app_domain");
+        assert_eq!(observed["explanation"]["AppDomain"]["rule"]["outbound"], "Direct");
+        assert_eq!(observed["explanation"]["AppDomain"]["captured"], false);
+        let global = query(&ctl, request(json!({"operation":"route_preview","target":"cross.test:443"}))).await.unwrap();
+        assert_eq!(global["layer"], "global");
+
+        w.cli_ok("laptop", &["route", "add", "--domain-exact", "cross.test", "--reject"]).await;
+        let blocked = query(&ctl, with_app("cross.test:443")).await.unwrap();
+        assert_eq!(blocked["layer"], "hard");
+        assert_eq!(blocked["explanation"]["Rule"]["rule"]["outbound"], "Reject");
+        let internal = query(&ctl, with_app("web.home.internal:80")).await.unwrap();
+        assert_eq!(internal["layer"], "hard");
+        assert_eq!(internal["explanation"]["Service"]["device"], "home");
+        let invalid = request(json!({"operation":"route_preview","target":"cross.test:443","app":"bad name"}));
+        assert_eq!(query(&ctl, invalid).await.unwrap_err().code, "invalid_input");
+    }
+}

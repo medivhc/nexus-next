@@ -6,6 +6,7 @@ import { LocalShares } from "./LocalShares";
 import { LocalServicePublish } from "./LocalServicePublish";
 import { milliseconds, observationTime, pathKind, ServiceDiagnostics } from "./shared/ServiceDiagnostics";
 import { RouteEditor } from "./RouteEditor";
+import { RoutePrediction } from "./RoutePrediction";
 import { DnsPanel } from "./DnsPanel";
 import { EnrollmentPanel } from "./EnrollmentPanel";
 import { LocalConfirmation, ManagedNode } from "./ManagedNode";
@@ -17,7 +18,6 @@ import { Overview } from "./Overview";
 import { VaultPanel } from "./VaultPanel";
 import { NetworkSettings } from "./NetworkSettings";
 import { Response, useRequest } from "./shared/request";
-import type { Load } from "./shared/request";
 import { BrandMark, NavIcon, ThemeToggle } from "./shared/ui";
 import { useTheme } from "./theme";
 
@@ -556,33 +556,10 @@ function FlowDetail({ flow }: { flow: Flow }) {
 }
 
 function Rules() {
-  const [target, setTarget] = useState("");
-  const [state, setState] = useState<Load<unknown>>({ value: null });
-  async function preview(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    setState({});
-    try {
-      setState({ value: (await query("route_preview", { target })).explanation });
-    } catch (error) {
-      setState({ error: errorText(error) });
-    }
-  }
-  return (
-    <div className="rules-layout">
-      <RouteEditor />
-      <section className="panel rules-explain-panel">
-        <h2>预测匹配结果</h2>
-        <p className="muted">预测使用当前规则。实际传输结果可在「实际连接」查看。</p>
-        <form onSubmit={(event) => void preview(event)} className="actions rule-form">
-          <label className="field">目标<input required maxLength={512} placeholder="example.org:443" value={target} onChange={(event) => setTarget(event.target.value)} /></label>
-          <button type="submit" className="primary">预览</button>
-        </form>
-        <Response state={state}>
-          {(value) => value === null ? null : <pre className="mono">{JSON.stringify(value, null, 2)}</pre>}
-        </Response>
-      </section>
-    </div>
-  );
+  return <div className="rules-layout">
+    <RouteEditor />
+    <RoutePrediction />
+  </div>;
 }
 
 function roleLabel(role: "admin" | "member"): string {
