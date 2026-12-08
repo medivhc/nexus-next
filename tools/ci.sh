@@ -53,6 +53,7 @@ step "补齐：连通诊断（iroh 后端）" cargo test --locked --quiet -p nex
 # R158：发布包附带 nexus ui 的页面。这里用本地二进制 + 最小页面拼包，检查查找顺序与服务；真实页面在 release.yml 打包后检查。
 step "nexus ui 发布包布局"      python3 tools/check_release_layout.py --bin target/debug/nexus
 step "agent 结构化询问 ask_human（R139）" cargo test --locked --quiet -p nexus-cli --test ask_human
+step "分享 SSH 服务：浏览器内终端（R164）" cargo test --locked --quiet -p nexus-web-ssh -p nexus-cli --test client --test share_ssh
 step "L3 真实场景"             cargo test --quiet --test scenarios --test terminal --test agent --test ssh --test web --test anchor --test services --test proxy --test exit $FULLNODE --test drive --test drive_sync --test drive_mount --test drive_prefetch --test join_short --test recover --test root_rotate --test mcp --test versions --test session_restart --test upgrade --test open --test web_drive --test vault --test share --test web_service --test web_hardware --test network_runtime --test n3_dns_diag --test n6_http_rewrite --test approval --test web_approval --test web_desktop --test exit_policy --test adaptive_path -- real
 step "L3 用户手册"             python3 tools/manual_check.py
 step "L3 新旧混跑（自检）"     python3 tools/compat_check.py --old-bin target/debug/nexus

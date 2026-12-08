@@ -96,7 +96,7 @@
 
 iOS 客户端与 APNs、分享菜单直达 agent、代操作其他 App（无障碍/AppFunctions）、在手机上运行模型、持续推流。
 
-## R139 实现（`ask_human`，协议 19.21）
+## R139 实现（`ask_human`，协议 19.20）
 
 实现基线 `2ec2452`。复用随需审批（R95–R99）的骨架：审批资格、投递（审批设备轮询）、超时一律不当成放行、审计；
 没有另造一套推送或授权体系。
@@ -109,7 +109,7 @@ iOS 客户端与 APNs、分享菜单直达 agent、代操作其他 App（无障�
   通配授权 `*@**` 也覆盖 `human.ask`：持有它的 agent 已经能执行命令，提问不扩大授权面。旧版本节点不认识新的请求，
   提问发生在 agent 本机的常驻程序上，不涉及旧节点。
 - **问题挂在 agent 所在的设备上**，经本机控制通道（`CtlRequest::AskHuman`）提出，不新增节点间的提问请求；
-  审批设备用节点间的 `QuestionList`、`QuestionAnswer`（19.21）来取和答，资格判定与 `ApprovalList`/`ApprovalDecide` 完全相同
+  审批设备用节点间的 `QuestionList`、`QuestionAnswer`（19.20）来取和答，资格判定与 `ApprovalList`/`ApprovalDecide` 完全相同
   （本机、管理设备、`set-approver` 打开的设备、有 `approval.*` 授权的网页登录；agent 凭据一律拒绝并记审计）。
 - **目标审批设备**：`--to <设备>` 让问题只对那一台审批设备可见、可答（必须是这台设备的审批设备）；网页登录看不到这类问题。
 - **结局**只有四种：`answered`（回答原样交回）、`declined`（拒答，可带说明）、`timeout`（不当成任何选项）、

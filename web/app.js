@@ -4,6 +4,7 @@ import init, { Browser } from "./pkg/nexus_web.js";
 import { classifyShareError, mountShareView, normalizeReplyHeaders, renderStateBox } from "./share.mjs";
 import { drawFrame, keysymFor, rfbButtons, toScreen, wheelButton } from "./desktop.mjs";
 import { questionCard, questionKey, secondsLeft as questionSecondsLeft } from "./questions.mjs";
+import { linkHostKey, mountSshTerminal } from "./ssh.mjs";
 
 const $ = (id) => document.getElementById(id);
 let disposeDiagnostics = null;
@@ -924,6 +925,50 @@ function guestDesktop(guest, password, viewOnly, host, onEnd) {
   return leave;
 }
 
+// 网页 SSH 终端（R164）：SSH 客户端是单独的 WebAssembly 模块，只在访客点开时才下载（不占主模块体积）。
+let sshModule = null;
+async function loadSsh() {
+  if (!sshModule) {
+    sshModule = import("./ssh-pkg/nexus_web_ssh.js").then(async (m) => { await m.default(); return m.SshTerminal; });
+    sshModule.catch(() => { sshModule = null; });
+  }
+  return sshModule;
+}
+
+function createInteractiveTerminal(host) {
+  const term = new window.Terminal({ cursorBlink: true, fontSize: 14, scrollback: 5000 });
+  const fit = new window.FitAddon.FitAddon();
+  term.loadAddon(fit);
+  term.open(host);
+  fit.fit();
+  const encoder = new TextEncoder();
+  return {
+    get cols() { return term.cols; },
+    get rows() { return term.rows; },
+    write: (data) => term.write(data),
+    onData: (fn) => term.onData((text) => fn(encoder.encode(text))),
+    fit: () => fit.fit(),
+    focus: () => term.focus(),
+    dispose: () => term.dispose(),
+  };
+}
+
+function guestSsh(guest, target, host, onEnd) {
+  return mountSshTerminal({
+    guest,
+    target,
+    host,
+    expectedFingerprint: linkHostKey(location.href),
+    helpers: {
+      loadSsh,
+      createTerminal: createInteractiveTerminal,
+      addResizeListener: (fn) => addEventListener("resize", fn),
+      removeResizeListener: (fn) => removeEventListener("resize", fn),
+    },
+    onEnd,
+  });
+}
+
 function escapeHtml(s) {
   return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 }
@@ -988,6 +1033,7 @@ async function openShare(link) {
       link: location.href,
       helpers: {
         openDesktop: guestDesktop,
+        openSsh: guestSsh,
         copyText: (text) => navigator.clipboard.writeText(text),
         setStatus: status,
         ensureForwarder,

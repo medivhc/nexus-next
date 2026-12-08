@@ -63,6 +63,27 @@ impl World {
         }
     }
 
+    /// 在节点上运行测试用的 SSH 服务端（R164，只监听本机），返回端口。仿真里没有 SSH 服务端，只在真实后端里用。
+    pub async fn serve_ssh(&self, node: &str, sshd: nexus_web_ssh::test_server::TestSshd) -> u16 {
+        let _ = node;
+        assert!(matches!(&self.inner, Inner::Real(_)), "仿真里没有 SSH 服务端");
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("无法监听");
+        let port = std_listener.local_addr().unwrap().port();
+        std_listener.set_nonblocking(true).unwrap();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("测试服务的运行时");
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(std_listener).expect("无法监听");
+                loop {
+                    let Ok((s, _)) = listener.accept().await else { return };
+                    let sshd = sshd.clone();
+                    tokio::spawn(async move { sshd.serve(s).await });
+                }
+            });
+        });
+        port
+    }
+
     /// 在节点上开一个从「外面」连得到的服务，返回（地址，端口）。
     /// 仿真里只有用这个地址才连得上，而且只在这个节点上；真实后端里是这台机器的一个非本机地址。
     pub async fn serve_public(&self, node: &str, service: Service) -> (String, u16) {
@@ -806,6 +827,29 @@ impl Browser {
         });
         first_rx.await.expect("访客远程桌面的任务提前结束")?;
         Ok(WebDesktop { state, input: tx })
+    }
+
+    /// 访客经分享令牌打开到被分享 TCP 服务的字节流（R164 网页 SSH 终端用的同一条路）。
+    /// 返回一端，另一端在后台与分享设备的连接互相搬运字节。
+    pub async fn share_stream(&self) -> Result<tokio::io::DuplexStream, nexus_wire::WireError> {
+        async fn pump<C: nexus_fabric::Connection>(conn: C, mut stream: C::Stream, mut ours: tokio::io::DuplexStream) {
+            let _ = tokio::io::copy_bidirectional(&mut ours, &mut stream).await;
+            let _ = stream.shutdown().await;
+            drop(conn);
+        }
+        let g = self.guest();
+        let (ours, theirs) = tokio::io::duplex(256 * 1024);
+        on_guest!(g, n => {
+            let (conn, stream) = n.service_stream().await?;
+            tokio::task::spawn_local(pump(conn, stream, ours));
+        });
+        Ok(theirs)
+    }
+
+    /// 访客问分享设备这项分享是否仍然有效（R164）。
+    pub async fn share_check(&self) -> Result<(), nexus_wire::WireError> {
+        let g = self.guest();
+        on_guest!(g, n => n.service_check().await)
     }
 
     /// 访客只读观看分享的终端会话（M9.1）。

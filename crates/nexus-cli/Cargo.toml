@@ -86,4 +86,6 @@ rqrr = "0.10"
 # tools/platform_check.py（M11.3）。
 [target.'cfg(unix)'.dev-dependencies]
 nexus-testkit.workspace = true
+# 网页 SSH 终端（R164）：场景里的浏览器内 SSH 客户端核心与测试服务端。
+nexus-web-ssh = { workspace = true, features = ["test-server"] }
 nexus-fabric-sim.workspace = true

@@ -21,7 +21,7 @@ pub use service_health::{ServiceHealth, ServiceHealthCheck, ServiceHealthError, 
 /// 规则见 docs/protocol.md。
 pub const WIRE_VERSION: u16 = 19;
 /// 次版本：同一主版本内只增加请求、回应和错误码，已有的编码不变（M7.1）。
-pub const WIRE_MINOR: u16 = 21;
+pub const WIRE_MINOR: u16 = 20;
 /// 单帧上限。超过即视为协议错误。
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -216,7 +216,7 @@ pub enum Request {
     /// 请求设备向持片设备要片（等持片设备主人确认）。只接受名册里的设备身份。回应 `RecoveryShare`。
     #[cfg(not(target_arch = "wasm32"))]
     RecoveryShareRequest { request_id: [u8; 16] },
-    // 网页节点的占位（19.21）：上面 cfg 掉的 10 个变体在 wasm32 上各占一个序号，让后面的变体在网页节点上
+    // 网页节点的占位（19.20）：上面 cfg 掉的 10 个变体在 wasm32 上各占一个序号，让后面的变体在网页节点上
     // 与常驻设备编号一致。占位变体从不发出；之后再追加 cfg 掉的变体时这里也要补一个。
     #[cfg(target_arch = "wasm32")]
     #[doc(hidden)]
@@ -248,7 +248,7 @@ pub enum Request {
     #[cfg(target_arch = "wasm32")]
     #[doc(hidden)]
     WasmPad9,
-    /// agent 的结构化询问（19.21，R139）：列出这台设备上等待本人回答的问题。调用者和 `ApprovalList` 一样
+    /// agent 的结构化询问（19.20，R139）：列出这台设备上等待本人回答的问题。调用者和 `ApprovalList` 一样
     /// 只能是这台设备的审批设备或有 `approval.*` 授权的网页登录；agent 凭据一律拒绝。回应 `Questions`。
     QuestionList,
     /// 回答或拒答这台设备上的一个问题。回应 `QuestionAnswered`；已有结局时为 `InvalidState`。
@@ -995,7 +995,7 @@ pub enum Response {
     /// 见 [`Request::RecoveryShareRequest`]（19.19，R162）。
     #[cfg(not(target_arch = "wasm32"))]
     RecoveryShare(recovery_shares::RecoveryShareReply),
-    // 网页节点的占位（19.21）：见 `Request::WasmPad0`。上面 cfg 掉的 6 个变体各占一个序号。
+    // 网页节点的占位（19.20）：见 `Request::WasmPad0`。上面 cfg 掉的 6 个变体各占一个序号。
     #[cfg(target_arch = "wasm32")]
     #[doc(hidden)]
     WasmPad0,
@@ -1014,7 +1014,7 @@ pub enum Response {
     #[cfg(target_arch = "wasm32")]
     #[doc(hidden)]
     WasmPad5,
-    /// 见 [`Request::QuestionList`]（19.21，R139）。
+    /// 见 [`Request::QuestionList`]（19.20，R139）。
     Questions(Vec<QuestionInfo>),
     /// 见 [`Request::QuestionAnswer`]：回答生效后的结局。
     QuestionAnswered { id: String, outcome: nexus_core_proto::question::QuestionOutcome },

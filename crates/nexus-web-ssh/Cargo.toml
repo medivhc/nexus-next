@@ -1,0 +1,37 @@
+[package]
+name = "nexus-web-ssh"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# 网页 SSH 终端（R164）：在访客浏览器里运行的 SSH 客户端，单独编译成一个按需加载的 WebAssembly 模块，
+# 不计入网页节点主模块的体积预算。字节流由网页节点（nexus-web）经端到端加密的连接搬运，
+# SSH 握手、认证和加密都在这里完成：锚点和分享设备都看不到明文，也拿不到密码或私钥。
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# 测试用的最小 SSH 服务端（场景测试与 tools/web-e2e 用），不进产品。
+test-server = []
+
+[[example]]
+name = "test_sshd"
+required-features = ["test-server"]
+
+[dependencies]
+nexus-net-core.workspace = true
+russh = { workspace = true, features = ["rsa"] }
+tokio = { version = "1", default-features = false, features = ["sync", "io-util"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+getrandom = { version = "0.3", features = ["wasm_js"] }
+console_error_panic_hook = "0.1"
+# russh 的加密后端 ring 在浏览器里用 getrandom 的 JS 随机源。
+ring = { version = "0.17", features = ["wasm32_unknown_unknown_js"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+nexus-web-ssh = { path = ".", features = ["test-server"] }

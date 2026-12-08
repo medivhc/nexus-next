@@ -175,6 +175,61 @@ impl<T: Transport, S: System> Node<T, S> {
         })
     }
 
+    /// 创建分享；SSH 服务的分享（R164）另外读一次本机 SSH 服务的主机密钥，把指纹写进链接（`&hk=`）：
+    /// 访客浏览器里的 SSH 客户端拿到的主机密钥必须与它一致。读不到（服务没在运行、不是 SSH）时照常创建，
+    /// 链接里没有指纹，访客页面会提示先向分享者核对。
+    pub(crate) async fn share_create_checked(
+        &self,
+        target: ShareTarget,
+        ttl_ms: u64,
+        max_uses: Option<u32>,
+        page: Option<String>,
+    ) -> Result<ShareCreatedReport, WireError> {
+        let mut report = self.share_create(target, ttl_ms, max_uses, page)?;
+        if let ShareTarget::Tcp { name, proto, .. } = &report.target {
+            if proto == "ssh" {
+                let addr = self.services.borrow().iter().find(|s| &s.name == name).map(|s| s.addr);
+                if let Some(addr) = addr {
+                    if let Ok(key) = self.ssh_service_host_key(addr).await {
+                        report.url.push_str(&format!("&hk={}", key.fingerprint));
+                    }
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    /// 读本机 SSH 服务的主机密钥（只做到服务端亮出主机密钥为止，见 `nexus_net_core::ssh_hostkey`）。
+    pub(crate) async fn ssh_service_host_key(&self, addr: std::net::SocketAddr) -> Result<nexus_net_core::ssh_hostkey::HostKey, String> {
+        use nexus_net_core::ssh_hostkey::{Probe, Step};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let work = async {
+            let mut conn = self.system.tcp_connect(addr).await.map_err(|e| e.to_string())?;
+            let mut cookie = [0u8; 16];
+            let mut ephemeral = [0u8; 32];
+            self.system.random(&mut cookie);
+            self.system.random(&mut ephemeral);
+            let (mut probe, hello) = Probe::start(cookie, ephemeral);
+            conn.write_all(&hello).await.map_err(|e| e.to_string())?;
+            let mut buf = vec![0u8; 8192];
+            loop {
+                let n = conn.read(&mut buf).await.map_err(|e| e.to_string())?;
+                if n == 0 {
+                    return Err("SSH 服务在亮出主机密钥前断开了连接".to_string());
+                }
+                match probe.feed(&buf[..n])? {
+                    Step::More => {}
+                    Step::Send(bytes) => conn.write_all(&bytes).await.map_err(|e| e.to_string())?,
+                    Step::Found(key) => {
+                        let _ = conn.shutdown().await;
+                        return Ok(key);
+                    }
+                }
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), work).await.map_err(|_| "读 SSH 主机密钥超时".to_string())?
+    }
+
     /// 能临时分享的已发布服务的协议：UDP 服务还不能分享（访客没有数据报转发通道）。
     fn share_service_proto(&self, name: &str) -> Result<String, WireError> {
         let svcs = self.services.borrow();

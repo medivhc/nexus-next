@@ -11,6 +11,8 @@ serde.workspace = true
 des = "0.9"
 # WebSocket 握手的 Sec-WebSocket-Accept（R114，纯计算）。
 sha1 = { version = "0.11", default-features = false }
+# SSH 主机密钥指纹（R164，纯计算）。
+sha2.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

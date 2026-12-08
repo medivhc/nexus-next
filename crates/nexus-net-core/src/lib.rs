@@ -15,6 +15,7 @@ pub mod port_group;
 pub mod power;
 pub mod proxy_engine;
 pub mod rfb;
+pub mod ssh_hostkey;
 pub mod ws;
 
 use core::net::IpAddr;
