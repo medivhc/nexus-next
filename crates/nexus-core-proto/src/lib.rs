@@ -17,6 +17,7 @@ pub mod enrollment_approver;
 pub mod host;
 pub mod joincode;
 pub mod path;
+pub mod recovery_share;
 pub mod roster;
 pub mod vault;
 pub mod webauthn;

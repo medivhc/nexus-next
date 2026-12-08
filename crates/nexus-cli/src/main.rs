@@ -246,7 +246,8 @@ fn main() {
             }
             // 恢复码的抄写校验（R144）：只在终端里、没有 --json、也没有显式跳过时交互；其他情况由 run_client 处理。
             cmd @ (Cmd::Init { skip_recovery_check: false, json: false, .. }
-            | Cmd::RotateRoot { skip_recovery_check: false, json: false })
+            | Cmd::RotateRoot { skip_recovery_check: false, json: false }
+            | Cmd::Recover { from_shares: true, skip_recovery_check: false, json: false, .. })
                 if io::stdin().is_terminal() && io::stdout().is_terminal() =>
             {
                 let ctl = UnixCtl::new(&data_dir, agent.clone()).with_reason(cli.reason.clone());

@@ -192,6 +192,14 @@ fn request_samples() -> Vec<(&'static str, Request)> {
         Request::SvcGroups,
         Request::SvcGroupConnect { name: "moonlight".into(), port: 47984 },
         Request::SvcGroupDatagram { name: "moonlight".into(), port: 47998 },
+
+        Request::RecoveryShareStore(Box::new(nexus_wire::recovery_shares::RecoveryShareParcel {
+            manifest: share_manifest(),
+            index: 1,
+            share: nexus_core_proto::recovery_share::SealedShare { ephemeral: key(5).public(), sealed: vec![1, 2, 3] },
+        })),
+        Request::RecoveryShareDrop { set_id: [6; 16] },
+        Request::RecoveryShareRequest { request_id: [7; 16] },
     ];
     all.into_iter()
         .map(|r| {
@@ -243,10 +251,24 @@ fn request_samples() -> Vec<(&'static str, Request)> {
                 Request::SvcGroups => "request.svc_groups",
                 Request::SvcGroupConnect { .. } => "request.svc_group_connect",
                 Request::SvcGroupDatagram { .. } => "request.svc_group_datagram",
+                Request::RecoveryShareStore(_) => "request.recovery_share_store",
+                Request::RecoveryShareDrop { .. } => "request.recovery_share_drop",
+                Request::RecoveryShareRequest { .. } => "request.recovery_share_request",
             };
             (name, r)
         })
         .collect()
+}
+
+fn share_manifest() -> nexus_core_proto::recovery_share::SignedShareManifest {
+    nexus_core_proto::recovery_share::ShareManifest {
+        set_id: [6; 16],
+        root: key(1).public(),
+        threshold: 2,
+        holders: vec![NodeId([2; 32]), NodeId([3; 32]), NodeId([4; 32])],
+        created_at: Timestamp(9),
+    }
+    .sign(&key(1))
 }
 
 fn service_health() -> ServiceHealth {
@@ -354,6 +376,12 @@ fn response_samples() -> Vec<(&'static str, Response)> {
             name: "moonlight".into(),
             ports: nexus_net_core::port_group::parse_ports(["47984/tcp,47998-48000/udp"]).unwrap(),
         }]),
+
+        Response::RecoveryShare(nexus_wire::recovery_shares::RecoveryShareReply::Released {
+            manifest: share_manifest(),
+            index: 2,
+            share: nexus_core_proto::recovery_share::SealedShare { ephemeral: key(5).public(), sealed: vec![4, 5] },
+        }),
     ];
     all.into_iter()
         .map(|r| {
@@ -388,6 +416,7 @@ fn response_samples() -> Vec<(&'static str, Response)> {
                 Response::EnrollmentApproverInbox(_) => "response.enrollment_approver_inbox",
                 Response::EnrollmentApproverDecided { .. } => "response.enrollment_approver_decided",
                 Response::SvcGroups(_) => "response.svc_groups",
+                Response::RecoveryShare(_) => "response.recovery_share",
             };
             (name, r)
         })
