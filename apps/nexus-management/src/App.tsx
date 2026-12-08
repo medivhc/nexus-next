@@ -531,7 +531,7 @@ function Flows({ refresh, active, onDoctor }: { refresh: number; active: boolean
 function FlowDetail({ flow }: { flow: Flow }) {
   return (
     <div className="flow-detail-card">
-      <h2>连接 #{flow.flow_id}</h2>
+      <h2>{`连接 #${flow.flow_id}`}</h2>
       <dl className="facts">
         <dt>采样时间</dt><dd className="mono">{observationTime(flow.observed_at)}</dd>
         <dt>入口 / 协议</dt><dd className="mono">{flow.ingress} / {flow.protocol}</dd>

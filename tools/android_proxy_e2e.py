@@ -386,7 +386,8 @@ class Emulator:
         print("通过  实际连接列表出现已验证的脱敏目标", flush=True)
         x, y = position
         self.shell(f"input tap {x} {y}")
-        wait_for("打开同一条真实连接的归因", lambda: any(node.get("text") in ids for node in ui()))
+        wait_for("打开同一条真实连接的归因",
+                 lambda: any(node.get("text") in ids or node.get("content-desc") in ids for node in ui()))
         assert self.vpn_id() == vpn, "读实际连接诊断不应重启 VPN"
         self.select_primary_tab(0, "总览")
         print("通过  Android 诊断页面打开真实 VPN 流的脱敏连接归因", flush=True)

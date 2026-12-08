@@ -103,7 +103,7 @@ def prepare_device(stack, device, probe, args, work, relay_url, host, first_sock
     stack.callback(device.shell, "rm", "-rf", device.remote, check=False)
     apk_paths = [(APP, args.apk), (PROXY, work / f"{PROXY}.apk"), (BYPASS, work / f"{BYPASS}.apk")]
     for package, path in apk_paths:
-        device.adb("install", str(path), timeout=180)
+        device.adb("install", "-g", str(path), timeout=180)  # -g: Android 13+ drops notifications without POST_NOTIFICATIONS
         stack.callback(device.adb, "uninstall", package, check=False)
     stack.callback(device.shell, "am", "force-stop", APP, check=False)
     device.adb("push", args.android_bin, f"{device.remote}/nexus")
