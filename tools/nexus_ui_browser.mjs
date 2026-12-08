@@ -39,6 +39,28 @@ try {
   assert.ok(!(await page.content()).includes(secret), "页面不能含秘密值");
   console.log("Vault 页：", (await page.getByRole("region", { name: "Vault 条目" }).innerText()).replace(/\s+/g, " "));
 
+  // R160/R161 第四批：新建分享先确认（范围、只读与否、有效期、次数、链接即凭据），取消不发请求。
+  await page.getByRole("button", { name: "设备与服务", exact: true }).click();
+  await page.getByRole("region", { name: "设备列表" }).getByRole("button", { name: /uicheck/ }).click();
+  const sharing = page.getByRole("region", { name: "本机临时分享" });
+  const creator = sharing.getByLabel("新建服务分享");
+  await creator.getByRole("combobox", { name: "服务" }).selectOption("ui-ssh");
+  await creator.getByRole("textbox", { name: "最多打开次数" }).fill("1");
+  await creator.getByRole("button", { name: "创建分享", exact: true }).click();
+  const confirmShare = creator.getByRole("group", { name: "确认创建分享" });
+  const facts = (await confirmShare.innerText()).replace(/\s+/g, " ");
+  assert.match(facts, /分享的服务：ui-ssh（(?:SSH|TCP)）· 范围：只此一个服务/);
+  assert.match(facts, /次数上限：1 次/);
+  assert.match(facts, /链接即凭据/);
+  console.log("分享确认：", facts);
+  await confirmShare.getByRole("button", { name: "取消", exact: true }).click();
+  assert.equal(await confirmShare.count(), 0);
+  console.log("分享确认：已取消（是否未创建由调用方用 share ls 核对）");
+  await creator.getByRole("button", { name: "创建分享", exact: true }).click();
+  await confirmShare.getByRole("button", { name: "确认创建", exact: true }).click();
+  await sharing.getByText(/已创建分享/).waitFor();
+  console.log("分享创建：通过（确认后才创建）");
+
   await page.getByRole("button", { name: "网络参数" }).click();
   const launch = page.getByRole("region", { name: "常驻程序启动参数" });
   await launch.getByText("需重启生效").first().waitFor();

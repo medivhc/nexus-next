@@ -11,7 +11,10 @@
 #   nexus.exe, wintun.dll (checksum-verified by tools/fetch_wintun.py) and
 #   Wintun's license.
 # - The tag must match the workspace version in Cargo.toml (v0.1.0 <-> 0.1.0).
-# - Each archive holds the binary, LICENSE, README.md and docs/manual.md;
+# - Each archive holds the binary, LICENSE, README.md, docs/manual.md and the
+#   built management pages for `nexus ui` (R158) in management/ next to the
+#   binary; tools/check_release_layout.py checks the layout and, where the
+#   binary runs on the runner, that `nexus ui` serves them without --dir.
 #   SHA256SUMS covers all archives.
 # - The full test suite is not rerun here: tag a commit whose CI already passed.
 # - Run it by hand without a tag to only build (no release): a dry run.
@@ -91,12 +94,30 @@ jobs:
             "$bin" --help > /dev/null
           fi
 
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/nexus-management/package-lock.json
+
+      - name: Build management pages for nexus ui (R158)
+        run: |
+          npm --prefix apps/nexus-management ci
+          npm --prefix apps/nexus-management run build
+
       - name: Package
         run: |
           d=nexus-${{ steps.tag.outputs.version }}-${{ matrix.name }}
           mkdir -p "dist/$d"
           cp target/${{ matrix.target }}/release/nexus LICENSE README.md "dist/$d/"
           cp docs/manual.md "dist/$d/manual.md"
+          cp -R apps/nexus-management/dist "dist/$d/management"
+          if [ "${{ matrix.target }}" = x86_64-unknown-linux-musl ]; then
+            python3 tools/check_release_layout.py --package "dist/$d"
+          else
+            python3 tools/check_release_layout.py --package "dist/$d" --files-only
+          fi
           tar -C dist -czf "dist/$d.tar.gz" "$d"
           ls -l dist
 
@@ -157,12 +178,30 @@ jobs:
             file "$bin" | grep -q x86_64
           fi
 
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/nexus-management/package-lock.json
+
+      - name: Build management pages for nexus ui (R158)
+        run: |
+          npm --prefix apps/nexus-management ci
+          npm --prefix apps/nexus-management run build
+
       - name: Package
         run: |
           d=nexus-${{ steps.tag.outputs.version }}-${{ matrix.name }}
           mkdir -p "dist/$d"
           cp target/${{ matrix.target }}/release/nexus LICENSE README.md "dist/$d/"
           cp docs/manual.md "dist/$d/manual.md"
+          cp -R apps/nexus-management/dist "dist/$d/management"
+          if [ "${{ matrix.target }}" = aarch64-apple-darwin ]; then
+            python3 tools/check_release_layout.py --package "dist/$d"
+          else
+            python3 tools/check_release_layout.py --package "dist/$d" --files-only
+          fi
           tar -C dist -czf "dist/$d.tar.gz" "$d"
           ls -l dist
 
@@ -211,12 +250,26 @@ jobs:
           if [ "${{ steps.tag.outputs.version }}" != dev ]; then test "$out" = "nexus ${{ steps.tag.outputs.version }}"; fi
           target/release/nexus.exe --help > /dev/null
 
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/nexus-management/package-lock.json
+
+      - name: Build management pages for nexus ui (R158)
+        run: |
+          npm --prefix apps/nexus-management ci
+          npm --prefix apps/nexus-management run build
+
       - name: Package
         run: |
           d=nexus-${{ steps.tag.outputs.version }}-windows-x86_64
           mkdir -p "dist/$d"
           cp target/release/nexus.exe LICENSE README.md "dist/$d/"
           cp docs/manual.md "dist/$d/manual.md"
+          cp -R apps/nexus-management/dist "dist/$d/management"
+          python tools/check_release_layout.py --package "dist/$d"
           python tools/fetch_wintun.py "dist/$d"
           cd dist && 7z a -tzip "$d.zip" "$d" > /dev/null && ls -l
 
@@ -326,8 +379,10 @@ jobs:
           Linux、macOS：
               tar xzf nexus-<版本>-<系统>-<架构>.tar.gz
               sudo install nexus-<版本>-<系统>-<架构>/nexus /usr/local/bin/
+              sudo mkdir -p /usr/local/share/nexus && sudo cp -R nexus-<版本>-<系统>-<架构>/management /usr/local/share/nexus/
+          （第二行装的是 nexus ui 的本机网页管理界面；也可以不安装，在解开的目录里直接运行 ./nexus ui。）
           macOS 上第一次运行如果被拦（没有签名）：xattr -d com.apple.quarantine /usr/local/bin/nexus
-          Windows：解开 nexus-<版本>-windows-x86_64.zip，nexus.exe 和 wintun.dll 放在同一个目录（虚拟网卡要用 wintun.dll）。
+          Windows：解开 nexus-<版本>-windows-x86_64.zip，nexus.exe、wintun.dll 和 management 目录放在同一个目录（虚拟网卡要用 wintun.dll，nexus ui 要用 management）。
 
           用法见压缩包里的 manual.md。所有设备要用同一个版本。校验：sha256sum -c SHA256SUMS"
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then

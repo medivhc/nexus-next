@@ -3,8 +3,10 @@ import type { FormEvent } from "react";
 import { errorText, query } from "./api";
 import type { CreatedShare } from "./api";
 import { Response, useRequest } from "./shared/request";
+import { ConfirmSurface } from "./shared/ui";
 
-// R160、R161：为本机已发布的一个服务创建临时分享。链接只在创建后显示这一次。
+// R160、R161：为本机已发布的一个服务创建临时分享。点「创建分享」后先确认范围、只读与否、有效期、
+// 次数上限与「链接即凭据」，确认后才发请求；取消不发请求。链接只在创建后显示这一次。
 const durations = [{ label: "30 分钟", minutes: 30 }, { label: "1 小时", minutes: 60 }, { label: "24 小时", minutes: 1440 }];
 const protoLabel: Record<string, string> = { vnc: "VNC", ssh: "SSH", http: "HTTP", rdp: "RDP", tcp: "TCP", udp: "UDP" };
 
@@ -18,28 +20,39 @@ export function LocalShareCreate({ onCreated }: { onCreated: () => void }) {
   const [error, setError] = useState("");
   const [created, setCreated] = useState<CreatedShare>();
   const [copied, setCopied] = useState("");
+  const [pending, setPending] = useState<Draft>();
   const selected = services.value?.services.find((row) => row.name === service);
   const isVnc = selected?.protocol === "vnc";
+  const locked = busy || pending !== undefined;
 
-  async function submit(event: FormEvent<HTMLFormElement>) {
+  function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (busy || !selected || selected.protocol === "udp") return;
+    if (busy || pending || !selected || selected.protocol === "udp") return;
     const uses = maxUses.trim() === "" ? null : Number(maxUses);
     if (uses !== null && (!Number.isInteger(uses) || uses < 1)) {
       setError("最多打开次数留空表示不限，否则须是大于 0 的整数。");
       return;
     }
+    setError("");
+    setPending({ service: selected.name, protocol: selected.protocol, minutes, maxUses: uses, allowInput: isVnc && allowInput });
+  }
+
+  async function confirmCreate() {
+    if (busy || !pending) return;
+    const draft = pending;
     setBusy(true);
     setError("");
     setCreated(undefined);
     setCopied("");
     try {
       const result = await query("local_share_create", {
-        service: selected.name, ttl_minutes: minutes, max_uses: uses, allow_input: isVnc && allowInput, confirmed: true,
+        service: draft.service, ttl_minutes: draft.minutes, max_uses: draft.maxUses, allow_input: draft.allowInput, confirmed: true,
       });
+      setPending(undefined);
       setCreated(result);
       onCreated();
     } catch (e) {
+      setPending(undefined);
       setError(errorText(e));
     } finally {
       setBusy(false);
@@ -63,30 +76,45 @@ export function LocalShareCreate({ onCreated }: { onCreated: () => void }) {
       {({ services: rows }) => !rows.length ? <p className="muted">本机还没有发布服务。</p> : (
         <form className="actions rule-form" onSubmit={(e) => void submit(e)}>
           <label className="field">服务
-            <select value={service} disabled={busy} onChange={(e) => { setService(e.target.value); setAllowInput(false); }} required>
+            <select value={service} disabled={locked} onChange={(e) => { setService(e.target.value); setAllowInput(false); }} required>
               <option value="">选择服务</option>
               {rows.map((row) => <option key={row.name} value={row.name} disabled={row.protocol === "udp"}>
                 {row.name} · {protoLabel[row.protocol] ?? row.protocol}{row.protocol === "udp" ? "（UDP 暂不能分享）" : ""}
               </option>)}
             </select>
           </label>
-          <fieldset className="field" disabled={busy}>
+          <fieldset className="field" disabled={locked}>
             <legend>有效期</legend>
             {durations.map((d) => <label key={d.minutes}>
               <input type="radio" name="ttl" checked={minutes === d.minutes} onChange={() => setMinutes(d.minutes)} />{d.label}
             </label>)}
           </fieldset>
           <label className="field">最多打开次数
-            <input inputMode="numeric" placeholder="留空=不限" value={maxUses} disabled={busy} onChange={(e) => setMaxUses(e.target.value)} />
+            <input inputMode="numeric" placeholder="留空=不限" value={maxUses} disabled={locked} onChange={(e) => setMaxUses(e.target.value)} />
           </label>
           {isVnc && <label className="field">
-            <input type="checkbox" checked={allowInput} disabled={busy} onChange={(e) => setAllowInput(e.target.checked)} />
+            <input type="checkbox" checked={allowInput} disabled={locked} onChange={(e) => setAllowInput(e.target.checked)} />
             允许访客操作键盘鼠标（默认只读观看）
           </label>}
-          <button type="submit" disabled={busy || !selected}>创建分享</button>
+          <button type="submit" disabled={locked || !selected}>创建分享</button>
         </form>
       )}
     </Response>
+    {pending && <ConfirmSurface title="确认创建分享">
+      <ul className="confirm-facts">
+        <li>分享的服务：<strong>{pending.service}</strong>（{protoLabel[pending.protocol] ?? pending.protocol}）· 范围：只此一个服务</li>
+        <li>访问方式：{pending.protocol === "vnc"
+          ? (pending.allowInput ? <strong>允许访客操作键盘鼠标</strong> : "只读观看（拦下访客的键盘、鼠标与剪贴板）")
+          : "访客按该服务的协议连接（经 nexus connect --share）"}</li>
+        <li>有效期：{durationLabel(pending.minutes)}（从创建时起算）</li>
+        <li>次数上限：{pending.maxUses === null ? "不限" : `${pending.maxUses} 次`}</li>
+      </ul>
+      <p className="notice" role="note">链接即凭据：任何拿到链接的人都能在有效期内按上面的范围访问。链接只显示这一次，只发给信任的人；可随时在列表里撤销。</p>
+      <div className="actions">
+        <button type="button" disabled={busy} onClick={() => setPending(undefined)}>取消</button>
+        <button type="button" className="primary" disabled={busy} onClick={() => void confirmCreate()}>确认创建</button>
+      </div>
+    </ConfirmSurface>}
     {error && <p role="alert">{error}</p>}
     {created && <div className="share-created" role="status">
       <p>已创建分享 {created.id}（{created.target} · {protoLabel[created.proto] ?? created.proto}{created.proto === "vnc" ? (created.view_only ? " · 只读观看" : " · 允许操作") : ""}）。</p>
@@ -97,4 +125,10 @@ export function LocalShareCreate({ onCreated }: { onCreated: () => void }) {
         也可在装了 Nexus 的电脑上运行 nexus connect --share '&lt;链接&gt;' --listen 127.0.0.1:&lt;端口&gt;。链接只显示这一次，列表里不再显示。</p>
     </div>}
   </div>;
+}
+
+type Draft = { service: string; protocol: string; minutes: number; maxUses: number | null; allowInput: boolean };
+
+function durationLabel(minutes: number) {
+  return durations.find((d) => d.minutes === minutes)?.label ?? `${minutes} 分钟`;
 }

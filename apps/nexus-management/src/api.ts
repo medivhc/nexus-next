@@ -184,7 +184,11 @@ export interface VaultAuditRecord {
   at: number;
   via: string;
   principal: { kind: "device" | "agent" | "web"; label: string };
+  /** 取用（read）或授权变更（grant 新增、revoke 撤销，R157）；旧版本常驻程序没有该字段时按取用显示。 */
+  action?: "read" | "grant" | "revoke";
   entry: string;
+  /** 授权变更涉及的设备。 */
+  device?: string | null;
   outcome: "allow" | "deny" | "ask";
   reason: string | null;
 }
