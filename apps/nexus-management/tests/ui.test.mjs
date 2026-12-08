@@ -396,6 +396,8 @@ test("browses a device, reads only its observed flow, and probes on explicit req
     await picker.selectOption("ssh");
     await creator.getByText(/SSH 是交互式终端，没有只读模式/).waitFor();
     await creator.getByRole("button", { name: "创建分享", exact: true }).click();
+    assert.match(await confirmShare.innerText(), /浏览器里的 SSH 终端/);
+    await confirmShare.getByRole("button", { name: "确认创建", exact: true }).click();
     await creator.getByText(/已创建分享 0789abcd（ssh · SSH）/).waitFor();
     await creator.getByText("SHA256:EXAMPLEfakeFingerprint", { exact: true }).waitFor();
     await creator.getByText(/访客可在浏览器里直接打开 SSH 终端，也可/).waitFor();

@@ -110,7 +110,9 @@ export function LocalShareCreate({ onCreated }: { onCreated: () => void }) {
         <li>分享的服务：<strong>{pending.service}</strong>（{protoLabel[pending.protocol] ?? pending.protocol}）· 范围：只此一个服务</li>
         <li>访问方式：{pending.protocol === "vnc"
           ? (pending.allowInput ? <strong>允许访客操作键盘鼠标</strong> : "只读观看（拦下访客的键盘、鼠标与剪贴板）")
-          : "访客按该服务的协议连接（经 nexus connect --share）"}</li>
+          : pending.protocol === "ssh"
+            ? <>交互式终端，<strong>没有只读模式</strong>：访客打开浏览器里的 SSH 终端（或用 nexus connect --share），用你另外告诉对方的账户登录</>
+            : "访客按该服务的协议连接（经 nexus connect --share）"}</li>
         <li>有效期：{durationLabel(pending.minutes)}（从创建时起算）</li>
         <li>次数上限：{pending.maxUses === null ? "不限" : `${pending.maxUses} 次`}</li>
       </ul>

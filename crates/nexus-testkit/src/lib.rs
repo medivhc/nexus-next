@@ -183,8 +183,20 @@ impl World {
         let out = match &self.inner {
             Inner::Sim { nodes, .. } => {
                 let tx = nodes.get(node).unwrap_or_else(|| panic!("场景里没有节点 {node}"));
-                let mut sink = Captured::default();
-                let code = match parse(args.iter().copied(), &mut sink) {
+                // 在大栈的线程里解析：命令行定义很大，未优化构建下 clap 生成的 augment_args 一帧就要上 MB，
+                // 加上场景本身的 future 会撑爆 2 MB 的测试线程栈。
+                let (parsed, mut sink) = std::thread::scope(|s| {
+                    std::thread::Builder::new()
+                        .stack_size(64 << 20)
+                        .spawn_scoped(s, || {
+                            let mut sink = Captured::default();
+                            (parse(args.iter().copied(), &mut sink), sink)
+                        })
+                        .expect("启动解析线程")
+                        .join()
+                        .expect("解析命令行时崩溃")
+                });
+                let code = match parsed {
                     Err(code) => code,
                     Ok(cli) => match cli.agent.as_deref().map(load_agent).transpose() {
                         Err(msg) => {
