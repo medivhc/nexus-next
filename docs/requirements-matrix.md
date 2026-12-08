@@ -2,7 +2,7 @@
 
 > **需求定义和实现状态唯一来源：[FEATURES.md](../FEATURES.md)**。本页快照同步截至 2026-12-02，基于 [main@`77c288c`](https://github.com/medivhc/nexus-next/commit/77c288c) 及特性分支 `feat/local-proxy-engine-clash-rs`。Issue 与 PR 后续有变动时应同步更新本表。**“已实现/已合入”不等于所有平台的真实设备验收通过。**
 
-当前登记 **156 条需求**，其中 **156 条已实现**（R113 未使用，R136–R141 为在途 PR #78 预留编号）。R163（管理端七大分区导航与总览）见 [规格与验收](feature-points/management-ui-shell.md)。R142–R143（本地代理引擎 `clash-rs` 托管与 Android 后台保活引导）验收记录见 [本地代理引擎规格与验收](feature-points/local-proxy-engine.md)。R126–R135（连通性韧性）见 [PR #72 设计](design-relay-mesh.md)、[PR #75 实现](https://github.com/medivhc/nexus-next/pull/75)（[#76](https://github.com/medivhc/nexus-next/pull/76) 修网页体积）与 [功能点与验收](feature-points/relay-mesh.md)。R124–R125 的实现与验证见 [PR #71](https://github.com/medivhc/nexus-next/pull/71)。Product V1 的 R119–R121 已在 [PR #65](https://github.com/medivhc/nexus-next/pull/65) 合入，设备审批入网与发现服务 R122–R123 设计见 [PR #66](https://github.com/medivhc/nexus-next/pull/66)、实现与端到端验收已在 [PR #67](https://github.com/medivhc/nexus-next/pull/67) 合入 `main@c150f07`（官方生产托管发现服务尚未部署）。各环境的状态见 [Product V1 验收记录](feature-points/Product-v1-acceptance.md) 与 [设备审批入网规格与验收](feature-points/device-enrollment-discovery.md)。R95–R99（M12.1 命令行与 MCP、M12.2 网页、M12.3 Android）已实现，见 [#51](https://github.com/medivhc/nexus-next/issues/51)；R116–R118（M12.4 审批补齐与 Vault 注入进程）见 [#57](https://github.com/medivhc/nexus-next/pull/57)；R114、R115（M13.1 网页服务的 WebSocket 和流式回应）见 [#58](https://github.com/medivhc/nexus-next/pull/58)；跨平台/真机验收仍见 [#43](https://github.com/medivhc/nexus-next/issues/43)。
+当前登记 **162 条需求**，其中 **156 条已实现**、**6 条待实现**（R136–R141，见 [功能点与验收](feature-points/agent-phone.md)；R113 未使用）。R163（管理端七大分区导航与总览）见 [规格与验收](feature-points/management-ui-shell.md)。R142–R143（本地代理引擎 `clash-rs` 托管与 Android 后台保活引导）验收记录见 [本地代理引擎规格与验收](feature-points/local-proxy-engine.md)。R126–R135（连通性韧性）见 [PR #72 设计](design-relay-mesh.md)、[PR #75 实现](https://github.com/medivhc/nexus-next/pull/75)（[#76](https://github.com/medivhc/nexus-next/pull/76) 修网页体积）与 [功能点与验收](feature-points/relay-mesh.md)。R124–R125 的实现与验证见 [PR #71](https://github.com/medivhc/nexus-next/pull/71)。Product V1 的 R119–R121 已在 [PR #65](https://github.com/medivhc/nexus-next/pull/65) 合入，设备审批入网与发现服务 R122–R123 设计见 [PR #66](https://github.com/medivhc/nexus-next/pull/66)、实现与端到端验收已在 [PR #67](https://github.com/medivhc/nexus-next/pull/67) 合入 `main@c150f07`（官方生产托管发现服务尚未部署）。各环境的状态见 [Product V1 验收记录](feature-points/Product-v1-acceptance.md) 与 [设备审批入网规格与验收](feature-points/device-enrollment-discovery.md)。R95–R99（M12.1 命令行与 MCP、M12.2 网页、M12.3 Android）已实现，见 [#51](https://github.com/medivhc/nexus-next/issues/51)；R116–R118（M12.4 审批补齐与 Vault 注入进程）见 [#57](https://github.com/medivhc/nexus-next/pull/57)；R114、R115（M13.1 网页服务的 WebSocket 和流式回应）见 [#58](https://github.com/medivhc/nexus-next/pull/58)；跨平台/真机验收仍见 [#43](https://github.com/medivhc/nexus-next/issues/43)。
 
 [PR #46](https://github.com/medivhc/nexus-next/pull/46) 报告在 Android 14 AOSP 模拟器完成双应用分流与切网 E2E，已于 2026-11-29 合入 `main`（`tools/android_proxy_e2e.py`）；这是模拟器结果，真机仍待验。代码完成、PR 合并、测试执行、实机通过是四件不同的事；不能互相替代。
 
@@ -158,6 +158,17 @@
 | R133 | 可达性通告 | 已实现 | - | [#72](https://github.com/medivhc/nexus-next/pull/72)（设计）、[#75](https://github.com/medivhc/nexus-next/pull/75)（实现） | `PASS(sim)`、`PASS(real)`。 |
 | R134 | 连通性诊断与结构化事件 | 已实现 | - | [#72](https://github.com/medivhc/nexus-next/pull/72)（设计）、[#75](https://github.com/medivhc/nexus-next/pull/75)（实现） | `PASS(sim)`、`PASS(real)`。 |
 | R135 | LAN Gateway 与经网关入网 | 已实现 | - | [#72](https://github.com/medivhc/nexus-next/pull/72)（设计）、[#75](https://github.com/medivhc/nexus-next/pull/75)（实现） | `PASS(sim)`（断网隔离）、`PASS(real)`（流程）。多主机局域网广播 `NOT_RUN`。 |
+
+## Agent 增强：手机作为信任根、感官与遥控台（R136–R141）
+
+| 需求 | 功能 | 实现状态 | 相关 Issue | 相关 PR | 验收边界与备注 |
+| --- | --- | --- | --- | --- | --- |
+| R136 | 审批与询问的推送唤醒 | 待实现 | [#77](https://github.com/medivhc/nexus-next/issues/77) | — | 需求已定义。真实 FCM 送达需带 Google Play 服务的设备（redroid 无 GMS）；官方推送中继未部署。 |
+| R137 | 生物识别确认的硬件签名审批 | 待实现 | [#77](https://github.com/medivhc/nexus-next/issues/77) | — | 需求已定义。StrongBox 需真机。 |
+| R138 | Vault 秘密按本人签名释放 | 待实现 | [#77](https://github.com/medivhc/nexus-next/issues/77) | — | 需求已定义，依赖 R137。 |
+| R139 | `ask_human` 结构化询问 | 待实现 | [#77](https://github.com/medivhc/nexus-next/issues/77) | — | 需求已定义。 |
+| R140 | Android 上的 agent 收件箱 | 待实现 | [#77](https://github.com/medivhc/nexus-next/issues/77) | — | 需求已定义。 |
+| R141 | Android 按次调用的手机传感器 | 待实现 | [#77](https://github.com/medivhc/nexus-next/issues/77) | — | 需求已定义。真实摄像头与麦克风需真机。 |
 
 ## 本地代理引擎与 Android 后台保活（R142–R143）
 
