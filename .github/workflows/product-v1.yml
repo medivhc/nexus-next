@@ -227,6 +227,7 @@ jobs:
             target/product-v1-aosp.json
             target/product-v1-profiles.log
             target/android-m1/*.png
+            target/android-m1/*.xml
             target/product-v1-profile-enrollment.log
             target/product-v1-enrollment-notice.log
             target/product-v1-notice-state.log

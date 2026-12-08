@@ -405,6 +405,13 @@ class Emulator:
             labels = sorted({label for node in ui() for label in (node.get("text", ""), node.get("content-desc", ""))
                              if "连接" in label or "#" in label})
             print(f"诊断：期望 {sorted(ids)}，界面上相关文字 {labels[:40]}", flush=True)
+            # The acceptance wrapper only relays pass/fail lines, so keep the screen and tree as CI evidence.
+            evidence = ROOT / "target" / "android-m1"
+            evidence.mkdir(parents=True, exist_ok=True)
+            self.shell(f"screencap -p {self.remote}/flow-detail.png", check=False)
+            self.adb("pull", f"{self.remote}/flow-detail.png", evidence / "flow-detail-failure.png", check=False)
+            raw = self.shell(f"uiautomator dump {region} >/dev/null && cat {region}", check=False)
+            (evidence / "flow-detail-failure.xml").write_text(f"<!-- expected {sorted(ids)} -->\n{raw}")
             wait_for("打开同一条真实连接的归因", opened, timeout=10)
         print("通过  打开同一条真实连接的归因", flush=True)
         assert self.vpn_id() == vpn, "读实际连接诊断不应重启 VPN"
