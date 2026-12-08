@@ -386,8 +386,27 @@ class Emulator:
         print("通过  实际连接列表出现已验证的脱敏目标", flush=True)
         x, y = position
         self.shell(f"input tap {x} {y}")
-        wait_for("打开同一条真实连接的归因",
-                 lambda: any(node.get("text") in ids or node.get("content-desc") in ids for node in ui()))
+        def opened():
+            return any(node.get("text") in ids or node.get("content-desc") in ids for node in ui())
+
+        # On narrow screens the detail panel follows the list; it is focused after the tap but may
+        # still sit partly below the fold, so look a few small scrolls further down before failing.
+        found = False
+        try:
+            found = wait_for("所选连接的归因已显示", opened, timeout=15)
+        except RuntimeError:
+            for _ in range(10):
+                self.shell(f"input swipe {width // 2} {height * 2 // 3} {width // 2} {height // 3} 400")
+                time.sleep(1)
+                if opened():
+                    found = True
+                    break
+        if not found:
+            labels = sorted({label for node in ui() for label in (node.get("text", ""), node.get("content-desc", ""))
+                             if "连接" in label or "#" in label})
+            print(f"诊断：期望 {sorted(ids)}，界面上相关文字 {labels[:40]}", flush=True)
+            wait_for("打开同一条真实连接的归因", opened, timeout=10)
+        print("通过  打开同一条真实连接的归因", flush=True)
         assert self.vpn_id() == vpn, "读实际连接诊断不应重启 VPN"
         self.select_primary_tab(0, "总览")
         print("通过  Android 诊断页面打开真实 VPN 流的脱敏连接归因", flush=True)
