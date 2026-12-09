@@ -317,11 +317,14 @@ def check_inbox(device, home):
         assert agent.returncode == 0 and out == "ok\n", f"agent 没有得到放行：{agent.returncode} {err[-400:]}"
         # WebView 里折叠线以下的节点不在 UIAutomator 树里：没看到就往下滑一屏再看。
         def recent_shows_approved_once():
-            if "单次放行" in ui_values(device.ui()):
+            # WebView 可能把一行的几段文字并成一个节点，按包含比较。
+            if any("单次放行" in value for value in ui_values(device.ui())):
                 return True
             device.shell("input", "swipe", "540", "1500", "540", "600", "300")
             return False
-        wait_for("最近的裁决里出现单次放行", recent_shows_approved_once, timeout=45)
+        recent = home("inbox")
+        assert "approved_once" in json.dumps(recent), f"home 的最近结局里没有单次放行：{recent}"
+        wait_for("最近的裁决里出现单次放行", recent_shows_approved_once, timeout=60)
     finally:
         stop_process(agent)
 
