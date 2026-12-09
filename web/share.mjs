@@ -90,6 +90,23 @@ export function formatExpiry(expiresAtMs, nowMs = Date.now()) {
 
 export const RELEASES_URL = "https://github.com/medivhc/nexus-next/releases/latest";
 
+/** R166：Nexus Android 应用的访客 WebView 在 UA 末尾加 `NexusGuest/`。 */
+export function inNexusApp(ua = (globalThis.navigator && globalThis.navigator.userAgent) || "") {
+  return /\bNexusGuest\/\d/.test(String(ua));
+}
+
+/** R166：用 Nexus Android 应用打开同一条分享链接的地址（`nexus://share?page=<页面地址>#share=…`）；不是分享链接时返回空串。 */
+export function appShareLink(link) {
+  let u;
+  try {
+    u = new URL(String(link || ""));
+  } catch {
+    return "";
+  }
+  if ((u.protocol !== "https:" && u.protocol !== "http:") || !u.hash.startsWith("#share=") || u.username || u.password || u.search) return "";
+  return `nexus://share?page=${encodeURIComponent(u.origin + u.pathname)}${u.hash}`;
+}
+
 function protoLabel(proto) {
   return { ssh: "SSH ", rdp: "远程桌面（RDP）", tcp: "TCP ", vnc: "远程桌面" }[proto] ?? `${proto} `;
 }
@@ -577,7 +594,7 @@ function el(doc, tag, className, text) {
 
 /** 原始 TCP 服务分享的落地页（R160、R161、R164）。`helpers.openDesktop(guest, password, viewOnly, host, onEnd)` 挂远程桌面画布，
  * `helpers.openSsh(guest, target, host, onEnd)` 挂浏览器内 SSH 终端，都返回离开函数。 */
-export function mountTcpShare({ guest, target, bodyEl, helpers, doc = document, link = "" }) {
+export function mountTcpShare({ guest, target, bodyEl, helpers, doc = document, link = "", inApp = inNexusApp() }) {
   bodyEl.innerHTML = "";
   const tiers = el(doc, "div", "share-tiers");
   let leaveDesktop = null;
@@ -656,20 +673,29 @@ export function mountTcpShare({ guest, target, bodyEl, helpers, doc = document, 
   download.rel = "noopener noreferrer";
   desktopCard.append(pre, copy, el(doc, "p", "share-next", cmd.next), download);
 
-  // 3. 手机 App
+  // 3. 手机 App（R166）：Android 上由 Nexus 应用以访客身份打开同一个页面。
   const mobileCard = el(doc, "section", "share-tier");
   mobileCard.dataset.tier = "mobile";
-  mobileCard.dataset.available = "false";
-  const apk = el(doc, "a", "share-download", "下载 Android 安装包");
-  apk.href = RELEASES_URL;
-  apk.target = "_blank";
-  apk.rel = "noopener noreferrer";
-  mobileCard.append(
-    el(doc, "h2", "", "手机 Nexus App"),
-    el(doc, "p", "muted", "Android 上将由 Nexus App 承接分享链接，凭据只保存在 App 内。当前版本的 App 还不能直接打开分享（后续需求）："
-      + (target.proto === "vnc" || target.proto === "ssh" ? "手机上请先用上面的浏览器方式。" : "请先在电脑上用桌面命令行。")),
-    apk,
-  );
+  mobileCard.append(el(doc, "h2", "", "手机 Nexus App"));
+  if (inApp) {
+    mobileCard.dataset.available = "true";
+    mobileCard.append(el(doc, "p", "muted share-in-app", "你正在 Nexus App 里以访客身份打开这条分享：不使用本机的 Nexus 身份，关闭后不留访客数据。"));
+  } else {
+    const appLink = appShareLink(link);
+    mobileCard.dataset.available = String(Boolean(appLink));
+    mobileCard.append(el(doc, "p", "muted", "Android 上可以用 Nexus App 以访客身份打开这条分享（不需要加入网络）；也可以在聊天里长按链接 → 分享 → Nexus。"
+      + "这条链接就是凭据，请像密码一样保管。"));
+    if (appLink) {
+      const open = el(doc, "a", "share-app-open", "用 Nexus App 打开");
+      open.href = appLink;
+      mobileCard.append(open);
+    }
+    const apk = el(doc, "a", "share-download", "下载 Android 安装包");
+    apk.href = RELEASES_URL;
+    apk.target = "_blank";
+    apk.rel = "noopener noreferrer";
+    mobileCard.append(apk);
+  }
 
   tiers.append(browserCard, desktopCard, mobileCard);
   bodyEl.append(tiers, deskHost);

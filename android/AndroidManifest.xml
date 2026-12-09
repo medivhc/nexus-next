@@ -68,6 +68,33 @@
             android:exported="false"
             android:launchMode="singleTop"
             android:label="签名审批" />
+        <!-- 临时分享访客（R166）：单独的 :guest 进程，不加载 Nexus 核心库、没有 JavaScript 桥；只承接分享链接。
+             https 只声明默认页面 bewith.link 且不自动验证（自建锚点的域名无法预先列出，intent-filter 也匹配不到 # 后的凭据）；
+             其他锚点的链接经系统分享（ACTION_SEND 文本）、访客页的 nexus://share 按钮或应用内粘贴进入。 -->
+        <activity
+            android:name=".GuestShareActivity"
+            android:exported="true"
+            android:process=":guest"
+            android:label="以访客身份打开分享"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|uiMode|density">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="nexus" android:host="share" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" android:host="bewith.link" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+        </activity>
         <service android:name=".NexusVpnService"
             android:exported="false"
             android:permission="android.permission.BIND_VPN_SERVICE"

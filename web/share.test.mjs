@@ -370,7 +370,8 @@ test("mountShareView renders three tiers for a VNC share and opens the desktop w
     titleEl, metaEl, bodyEl, helpers, doc, transportVerified: true, link });
   assert.equal(titleEl.textContent, "远程桌面分享：desktop");
   const tiers = bodyEl.findAll((n) => n.dataset && n.dataset.tier).map((n) => [n.dataset.tier, n.dataset.available]);
-  assert.deepEqual(tiers, [["browser", "true"], ["desktop", undefined], ["mobile", "false"]]);
+  assert.deepEqual(tiers, [["browser", "true"], ["desktop", undefined], ["mobile", "true"]]);
+  assert.equal(bodyEl.find((n) => n.className === "share-app-open").href, `nexus://share?page=${encodeURIComponent("https://anchor.example/")}#share=ab&node=cd&hint=ef`);
   const metaText = metaEl.findAll((n) => n.className === "share-pill-value").map((n) => n.textContent).join("|");
   assert.match(metaText, /只读观看/);
 
@@ -403,7 +404,7 @@ test("SSH share (R164) offers the browser terminal and keeps the desktop command
     titleEl, metaEl, bodyEl, helpers, doc, link: "https://a/#share=1" });
   assert.equal(titleEl.textContent, "SSH 服务分享：ssh");
   const tiers = bodyEl.findAll((n) => n.dataset && n.dataset.tier).map((n) => [n.dataset.tier, n.dataset.available]);
-  assert.deepEqual(tiers, [["browser", "true"], ["desktop", undefined], ["mobile", "false"]]);
+  assert.deepEqual(tiers, [["browser", "true"], ["desktop", undefined], ["mobile", "true"]]);
   const metaText = metaEl.findAll((n) => n.className === "share-pill-value").map((n) => n.textContent).join("|");
   assert.match(metaText, /交互终端/);
   const open = bodyEl.find((n) => n.className === "share-ssh-open");
@@ -425,4 +426,25 @@ test("SSH published as plain tcp keeps the browser tier off and the desktop comm
   assert.equal(browser.dataset.available, "false");
   assert.equal(bodyEl.find((n) => n.className === "share-desk-form"), null);
   assert.match(bodyEl.find((n) => n.className === "share-cmd").textContent, /--listen 127\.0\.0\.1:2222/);
+});
+
+test("R166: app link for the Android guest view, and the in-app card", async () => {
+  const { appShareLink, inNexusApp, mountTcpShare } = await import("./share.mjs");
+  assert.equal(appShareLink("https://a.example/sub/#share=01&node=02&hint=03&hk=SHA256:x+y"),
+    "nexus://share?page=https%3A%2F%2Fa.example%2Fsub%2F#share=01&node=02&hint=03&hk=SHA256:x+y");
+  assert.equal(appShareLink("http://127.0.0.1:8080/#share=01"), "nexus://share?page=http%3A%2F%2F127.0.0.1%3A8080%2F#share=01");
+  for (const bad of ["", "not a url", "https://a.example/#enroll=1", "javascript:alert(1)#share=1", "https://u:p@a.example/#share=1", "https://a.example/?x=1#share=1"]) {
+    assert.equal(appShareLink(bad), "", bad);
+  }
+  assert.equal(inNexusApp("Mozilla/5.0 (Linux; Android 14) Chrome/120 Mobile Safari/537.36 NexusGuest/1"), true);
+  assert.equal(inNexusApp("Mozilla/5.0 Chrome/120"), false);
+
+  const doc = createFakeDoc();
+  const bodyEl = doc.createElement("div");
+  mountTcpShare({ guest: {}, target: { name: "ssh", proto: "ssh", client: "ssh" }, bodyEl, helpers: baseHelpers({}), doc,
+    link: "https://a.example/#share=01", inApp: true });
+  const mobile = bodyEl.find((n) => n.dataset && n.dataset.tier === "mobile");
+  assert.equal(mobile.dataset.available, "true");
+  assert.ok(bodyEl.find((n) => n.className === "muted share-in-app"), "在 App 里说明正在以访客身份打开");
+  assert.equal(bodyEl.find((n) => n.className === "share-app-open"), null, "在 App 里不再给跳转按钮");
 });
