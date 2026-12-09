@@ -99,7 +99,14 @@ def run(args, work):
         labels = device.ui_values()
         if any(label == "这台设备支持强生物识别。" for label in labels):
             raise RuntimeError("测试模拟器已录入强生物识别；本用例需要没有录入指纹/面容的干净模拟器")
-        device.wait_tap("尝试登记为签名审批设备", lambda v: v in ("r137_enroll", "登记为签名审批设备"), timeout=20)
+        # 不支持时登记按钮直接置灰（不能点），原因写在按钮上方。
+        def enroll_disabled():
+            tree = device.ui()
+            if tree is None:
+                return None
+            nodes = [n for n in tree.iter("node") if n.get("content-desc", "").strip() == "r137_enroll"]
+            return bool(nodes) and all(n.get("enabled", "true") != "true" for n in nodes)
+        wait_for("登记按钮置灰、不能点", enroll_disabled, timeout=20)
         reason = wait_for("说明不能登记的原因", lambda: next((
             label for label in device.ui_values() if label.startswith("不能登记为签名审批设备：")), None), timeout=20)
         assert not any(label.startswith("已登记为签名审批设备") for label in device.ui_values()), "不支持强生物识别却登记成功"

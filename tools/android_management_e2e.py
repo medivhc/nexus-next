@@ -397,13 +397,16 @@ def run(args, work):
         print(json.dumps({"path": status["path"], "node_rtt_ms": status["rtt_ms"],
                           **{key: health[key] for key in ("connect_ms", "ttfb_ms", "total_ms", "observed_at")}},
                          ensure_ascii=False), flush=True)
+        if args.check_inbox:
+            check_inbox(device, home)
+            if args.inbox_only:
+                # CI 的 AOSP 镜像没有能打开 web.home.internal 的系统查看器，收件箱用例只跑到这里。
+                return
         open_service(device, proof, records)
         if args.check_dns_probe:
             check_dns_probe(device)
         if args.check_terminal:
             check_terminal(device, home, work)
-        if args.check_inbox:
-            check_inbox(device, home)
 
 
 def main():
@@ -421,6 +424,7 @@ def main():
     parser.add_argument("--check-dns-probe", action="store_true", help="另外验收诊断页的 DNS 解析探测（R155）")
     parser.add_argument("--check-terminal", action="store_true", help="另外验收管理页的终端标签（R156）")
     parser.add_argument("--check-inbox", action="store_true", help="另外验收收件箱：从通知入口打开并放行审批单（R140）")
+    parser.add_argument("--inbox-only", action="store_true", help="和 --check-inbox 一起用：收件箱验收后结束，不打开系统查看器")
     args = parser.parse_args()
     for key in ("apk", "bin", "android_bin", "relay_bin", "sdk"):
         setattr(args, key, getattr(args, key).resolve(strict=True))
