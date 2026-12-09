@@ -1,0 +1,18 @@
+# Nexus
+
+> Nexus 把一个人的所有设备（及其 AI agent）组成一个整体：同一套身份访问任何一台设备上的终端、服务、网络和文件。每台设备运行一个常驻程序 `nexus`，设备之间按名字互相访问。
+
+## 安装（给 agent）
+
+- [给 Agent 的安装手册](https://github.com/medivhc/nexus-next/blob/main/docs/install-for-agents.md): Linux / macOS / Windows / Android 的下载、SHA256 校验、安装、常驻、建网或加入、验证，含退出码与需要本人的步骤
+- [Releases](https://github.com/medivhc/nexus-next/releases/latest): 预编译包与 SHA256SUMS
+
+## 使用
+
+- [用户手册](https://github.com/medivhc/nexus-next/blob/main/docs/manual.md): 概念、所有命令、排查与退出码
+- [Android](https://github.com/medivhc/nexus-next/blob/main/docs/android.md): 应用的安装、加入与自动化参数
+
+## 开发
+
+- [AGENTS.md](https://github.com/medivhc/nexus-next/blob/main/AGENTS.md): 开发本仓库的 agent 规约
+- [FEATURES.md](https://github.com/medivhc/nexus-next/blob/main/FEATURES.md): 需求与实现状态
