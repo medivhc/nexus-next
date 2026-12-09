@@ -38,9 +38,8 @@ public final class PhoneSensorService extends Service {
         NotificationChannel ch = new NotificationChannel(CHANNEL, "手机传感器采集中", NotificationManager.IMPORTANCE_LOW);
         ch.setDescription("agent 按次借用手机传感器时显示");
         nm.createNotificationChannel(ch);
-        Notification n = new Notification.Builder(this, CHANNEL)
-            .setSmallIcon(android.R.drawable.ic_menu_camera)
-            .setContentTitle("正在为 agent " + (agent == null ? "" : agent) + " " + PhoneSensors.verb(kind))
+        Notification n = NotificationLook.apply(this, new Notification.Builder(this, CHANNEL), false)
+            .setContentTitle((agent == null || agent.isEmpty() ? "正在" : "正在为 " + agent + " ") + PhoneSensors.verb(kind))
             .setContentText("这一次放行的采集，完成后自动结束；结果只交给它一次，手机不留副本")
             .setOngoing(true)
             .build();

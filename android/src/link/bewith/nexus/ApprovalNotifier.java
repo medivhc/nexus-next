@@ -183,8 +183,7 @@ final class ApprovalNotifier {
         String node = a.getString("node");
         String id = a.getString("id");
         String text = a.getString("text");
-        Notification.Builder b = new Notification.Builder(context, CHANNEL)
-            .setSmallIcon(android.R.drawable.ic_dialog_alert)
+        Notification.Builder b = NotificationLook.apply(context, new Notification.Builder(context, CHANNEL), true)
             .setContentTitle(a.getString("title"))
             .setContentText(text.split("\n", 2)[0])
             .setStyle(new Notification.BigTextStyle().bigText(text))
