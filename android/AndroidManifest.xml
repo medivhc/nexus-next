@@ -61,7 +61,20 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="nexus" android:host="join" />
             </intent-filter>
+            <!-- 长按图标的快捷方式：诊断日志（R174）。 -->
+            <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />
         </activity>
+        <!-- 诊断日志（R174）：断开摘要、后台限制、最近事件，分享/保存日志。不导出，经快捷方式与通知进入。 -->
+        <activity
+            android:name=".DiagnosticsActivity"
+            android:exported="false"
+            android:label="诊断日志" />
+        <!-- 分享诊断日志的只读文件（不导出，分享时临时授权）。 -->
+        <provider
+            android:name=".DiagFileProvider"
+            android:authorities="link.bewith.nexus.diag"
+            android:exported="false"
+            android:grantUriPermissions="true" />
         <!-- 自动化脚本的入口（adb shell am start -n link.bewith.nexus/.Automation ...）：只有持有 DUMP 权限的
              调用方（adb shell、系统）能启动，第三方应用不能。MainActivity 只认从这里带进来的启停参数，
              否则任何应用都能发 action=stop 停掉 VPN，或带 relay/rendezvous 把它启动到别人的中继上。 -->

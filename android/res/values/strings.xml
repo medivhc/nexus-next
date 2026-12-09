@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 快捷方式的文字（R174）。 -->
+    <string name="diag_short">诊断日志</string>
+    <string name="diag_long">Nexus 诊断日志</string>
+</resources>

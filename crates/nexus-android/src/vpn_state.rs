@@ -303,6 +303,29 @@ pub fn view(facts: &ShellFacts, runtime: &Runtime, core: &Core) -> StatusView {
     }
 }
 
+/// 状态变化时记进诊断日志（R174）的字段：从哪个状态到哪个状态、为什么（运行时、核心、网络、触发、要做的恢复动作）。
+pub fn transition_fields(facts: &ShellFacts, runtime: &Runtime, core: &Core, view: &StatusView) -> serde_json::Value {
+    let core_text = match core {
+        Core::Unreachable => "控制套接字连不上".to_string(),
+        Core::NotJoined => "未入网".to_string(),
+        Core::Joined { others, online, direct, relay } => format!("其他 {others} 台，在线 {online}（直连 {direct}，中继 {relay}）"),
+        Core::Failed(e) => format!("核心报错：{e}"),
+    };
+    serde_json::json!({
+        "from": facts.prev_state,
+        "to": view.state,
+        "runtime": runtime.label(),
+        "exit_error": match runtime { Runtime::Exited { error } => Some(error.as_str()), _ => None },
+        "core": core_text,
+        "has_network": facts.has_network,
+        "service_active": facts.service_active,
+        "trigger": facts.trigger,
+        "attempt": facts.attempt,
+        "action": view.action,
+        "text": view.text,
+    })
+}
+
 /// 最多 `max` 个字符，超出时以省略号结尾。
 fn short(text: &str, max: usize) -> String {
     let text = text.trim();
@@ -626,5 +649,24 @@ mod tests {
         assert_eq!(facts.prev_state, Some(State::Connected));
         assert_eq!(facts.trigger, Trigger::NetworkAvailable);
         assert!(!facts.service_active);
+    }
+
+    // covers: R174
+    #[test]
+    fn transition_fields_explain_why_connected_became_reconnecting() {
+        let mut f = facts();
+        f.prev_state = Some(State::Connected);
+        f.attempt = 2;
+        let runtime = exited();
+        let core = Core::Unreachable;
+        let v = view(&f, &runtime, &core);
+        let fields = transition_fields(&f, &runtime, &core, &v);
+        assert_eq!(fields["from"], "connected");
+        assert_eq!(fields["to"], "reconnecting");
+        assert_eq!(fields["runtime"], "exited");
+        assert_eq!(fields["exit_error"], "网卡：Bad file descriptor");
+        assert_eq!(fields["core"], "控制套接字连不上");
+        assert_eq!(fields["action"]["kind"], "restart");
+        assert_eq!(fields["attempt"], 2);
     }
 }

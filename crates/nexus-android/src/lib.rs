@@ -65,6 +65,9 @@ fn start(
     }
     std::fs::create_dir_all(&data_dir).map_err(|e| format!("无法创建数据目录：{e}"))?;
     redirect_stderr(&data_dir.join("daemon.log"));
+    // 连接诊断日志（R174）：核心线程崩溃时也要留下记录。
+    nexus_fabric::diag::init(data_dir.join(nexus_fabric::diag::FILE_NAME), false);
+    nexus_fabric::diag::install_panic_hook();
     let pool = daemon::parse_tun_net(TUN_NET).ok_or("网段不合法")?;
     let (tx, rx) = oneshot::channel();
     *stop = Some(DaemonStop { signal: Some(tx) });
@@ -124,6 +127,16 @@ fn start(
                 Err(e) => format!("nexus: {e}\n"),
             };
             let _ = std::fs::OpenOptions::new().create(true).append(true).open(&log).and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
+            if let Ok(s) = STOP.lock() {
+                let requested = s.as_ref().is_some_and(|daemon| daemon.signal.is_none());
+                nexus_fabric::diag::emit(
+                    "runtime.exit",
+                    nexus_fabric::diag::json!({
+                        "requested": requested,
+                        "error": result.as_ref().err(),
+                    }),
+                );
+            }
             if let Ok(mut s) = STOP.lock() {
                 // 没有被要求停止就退出了：记下原因，外壳据此显示“断开重连中”并按退避重启（R147）。
                 let requested = s.as_ref().is_some_and(|daemon| daemon.signal.is_none());
@@ -409,7 +422,49 @@ pub fn vpn_status_json(data_dir: &std::path::Path, facts: &str) -> String {
     } else {
         vpn_state::Core::Unreachable
     };
-    serde_json::to_string(&vpn_state::view(&facts, &runtime, &core)).unwrap_or_else(|_| "{}".into())
+    let view = vpn_state::view(&facts, &runtime, &core);
+    if facts.prev_state != Some(view.state) {
+        nexus_fabric::diag::emit("vpn.state", vpn_state::transition_fields(&facts, &runtime, &core, &view));
+    }
+    serde_json::to_string(&view).unwrap_or_else(|_| "{}".into())
+}
+
+/// 诊断日志页（R174）要的核心部分：最近一小时每台对端的断开摘要、崩溃次数、最近的核心事件（给人看的行）。
+pub fn diag_summary_json(data_dir: &std::path::Path, now_ms: u64, limit: usize) -> String {
+    use nexus_fabric::diag;
+    let path = data_dir.join(diag::FILE_NAME);
+    let events = diag::read(&path, 5000);
+    let since = now_ms.saturating_sub(60 * 60 * 1000);
+    let drops: Vec<_> = diag::summarize_drops(&events, since)
+        .into_iter()
+        .map(|p| {
+            serde_json::json!({
+                "peer": p.peer, "drops": p.drops, "shortest_ms": p.shortest_ms,
+                "last_reason": p.last_reason, "last_t": p.last_t,
+            })
+        })
+        .collect();
+    let panics = events.iter().filter(|e| e.kind == "panic" && e.t >= since).count();
+    let recent: Vec<_> = events
+        .iter()
+        .rev()
+        .take(limit)
+        .map(|e| serde_json::json!({ "t": e.t, "src": e.src, "kind": e.kind, "text": e.human() }))
+        .collect();
+    serde_json::json!({ "ok": true, "path": path.display().to_string(), "drops": drops, "panics": panics, "recent": recent }).to_string()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeDiagSummary(
+    mut env: JNIEnv,
+    _class: JClass,
+    data_dir: JString,
+    now_ms: jlong,
+    limit: jint,
+) -> jstring {
+    let dir = string(&mut env, &data_dir);
+    let json = diag_summary_json(std::path::Path::new(&dir), now_ms.max(0) as u64, limit.max(0) as usize);
+    env.new_string(json).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
 }
 
 /// 策略到达提示与生效版本横幅（R153）：`memory` 是上次返回的 `memory`（第一次为空串），`enabled` 是首页的提醒开关。
@@ -1291,5 +1346,31 @@ mod tests {
             let v: serde_json::Value = serde_json::from_str(&screen_json(&dir, held, false, 0)).unwrap();
             assert_eq!(v["state"], "starting", "{v}");
         }
+    }
+}
+
+#[cfg(test)]
+mod diag_tests {
+    // covers: R174
+    #[test]
+    fn diag_summary_reads_core_events_and_summarizes_recent_drops() {
+        let dir = std::env::temp_dir().join(format!("nexus-android-diag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lines = [
+            r#"{"t":1000,"kind":"conn.open","peer":"abcd1234","path":"direct"}"#,
+            r#"{"t":2500,"kind":"conn.close","peer":"abcd1234","reason":"空闲超时","lived_ms":1500,"by":"network"}"#,
+            r#"{"t":2600,"kind":"panic","message":"boom"}"#,
+        ];
+        std::fs::write(dir.join(nexus_fabric::diag::FILE_NAME), lines.join("\n")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&super::diag_summary_json(&dir, 10_000, 2)).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["drops"][0]["peer"], "abcd1234");
+        assert_eq!(v["drops"][0]["shortest_ms"], 1500);
+        assert_eq!(v["panics"], 1);
+        assert_eq!(v["recent"].as_array().unwrap().len(), 2);
+        assert_eq!(v["recent"][0]["kind"], "panic", "最新的在前");
+        assert!(v["recent"][1]["text"].as_str().unwrap().contains("conn.close"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

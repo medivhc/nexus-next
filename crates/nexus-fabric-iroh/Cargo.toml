@@ -13,6 +13,7 @@ noq-proto.workspace = true
 # 也要编译进浏览器：只用 tokio 的读写接口。
 tokio = { version = "1", default-features = false, features = ["io-util", "time", "sync", "macros"] }
 postcard.workspace = true
+serde_json.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 iroh = { workspace = true, features = ["metrics", "portmapper", "fast-apple-datapath", "unstable-custom-transports"] }

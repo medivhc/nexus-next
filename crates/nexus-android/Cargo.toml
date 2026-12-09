@@ -10,6 +10,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 nexus-cli = { path = "../nexus-cli" }
+nexus-fabric.workspace = true
 nexus-fabric-iroh.workspace = true
 nexus-net-core.workspace = true
 nexus-core-proto.workspace = true
