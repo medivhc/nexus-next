@@ -972,12 +972,12 @@
 - 不扩大授权面：访客页在单独的 `:guest` 进程与单独的 WebView 数据目录里运行，不加载 Nexus 核心库、没有 JavaScript 桥、拒绝摄像头/麦克风/定位授权，只放行同源导航，关闭时清空网页存储；应用不保存链接；访客不是网络成员，只有链接授予的那一项分享。访客页在 WebView 里的可行性（WebAssembly、WebSocket、Service Worker、不用 WebTransport/`crypto.subtle`）与取舍见 [需求与验收](docs/feature-points/share-android-app.md)。
 
 ### R167 Android 读取应用列表受限时可见、可授权
-- 状态：已实现（实测反馈「应用绕过 VPN 不能显示列表」，**未改线上协议**。纯逻辑 `android/tests/link/bewith/nexus/AppRoutingTest.java` `PASS`（本地 JDK）；外壳用 android-34 的 `android.jar` 本地 `javac` 编译通过；AOSP 模拟器用例 `tools/android_app_routing_e2e.py`（product-v1.yml 条件步骤）；小米/HyperOS 等真机授权弹窗 `NOT_RUN`。Stitch `fb9b2f7f…`）
+- 状态：已实现（实测反馈「应用绕过 VPN 不能显示列表」，**未改线上协议**。纯逻辑 `android/tests/link/bewith/nexus/AppRoutingTest.java` `PASS`（本地 JDK）；外壳用 android-34 的 `android.jar` 本地 `javac` 编译通过；AOSP 模拟器用例 `tools/android_app_routing_e2e.py`（product-v1.yml 条件步骤）；小米/HyperOS 等真机授权弹窗 `NOT_RUN`。Stitch `6616198b…`）
 - 小米/HyperOS、OPPO、vivo 等国产系统另有「读取应用列表」运行时权限，未授予时系统只把系统应用给 Nexus。应用声明 `com.android.permission.GET_INSTALLED_APPS`；系统定义了这项权限却未授予，或读到的应用里没有一个能从桌面打开的普通应用时，「应用分流」顶部说明“系统只给了 Nexus 部分应用列表”，给出「授权读取应用列表」（系统有这项权限时）和「打开系统设置」，授权或从设置回来后自动重读；列表为空时说明原因和下一步，而不是“没有匹配的应用”。
 - 默认显示能从桌面打开的应用（包括预装的浏览器等系统应用）和已设置的应用，「含系统应用」显示其余；读取应用列表在独立线程进行，不排在核心调用后面。
 
 ### R168 Android 应用分流：一个应用一种走法，点选即生效
-- 状态：已实现（实测反馈「按应用出口配置太麻烦」，**未改线上协议**，存储沿用 `app_bypass.txt` 与 `app_route:<包名>`。纯逻辑 `AppRoutingTest` `PASS`（本地 JDK）；AOSP 模拟器用例 `tools/android_app_routing_e2e.py`：直连 → 设备出口 → 按规则逐次点选并核对落盘；真机 `NOT_RUN`。Stitch `fb9b2f7f…`，见 [需求与验收](docs/feature-points/android-app-routing-list.md)）
+- 状态：已实现（实测反馈「按应用出口配置太麻烦」，**未改线上协议**，存储沿用 `app_bypass.txt` 与 `app_route:<包名>`。纯逻辑 `AppRoutingTest` `PASS`（本地 JDK）；AOSP 模拟器用例 `tools/android_app_routing_e2e.py`：直连 → 设备出口（下拉）→ 按规则逐次点选并核对落盘，SOCKS5 没人监听被拒、假 SOCKS5 通过后下拉选用；真机 `NOT_RUN`。Stitch `6616198b…`，见 [需求与验收](docs/feature-points/android-app-routing-list.md)）
 - 「分流 → 应用分流」只有一个列表：每个应用显示一种走法（按规则 / 直连 / 出口 · 设备 / SOCKS5 · 地址），点应用打开「X 走哪里？」面板单选，点选即保存，VPN 运行中立即热重建；不再有单独的出口卡片、勾选框和「保存并生效」按钮。
-- 选一种走法自动清掉另一种（直连与出口不再可能冲突；旧数据两者并存时按实际效果显示为直连）。设备出口从网络里的其他设备（最近一次看到的设备列表，在线在前）和已用过的出口里点选，也可手填设备名；SOCKS5 要求 `主机:端口`。出口与 SOCKS5 需要 Android 10 或更高，更低版本置灰说明。
+- 选一种走法自动清掉另一种（直连与出口不再可能冲突；旧数据两者并存时按实际效果显示为直连）。设备出口用下拉菜单从网络里的其他设备（最近一次看到的设备列表，在线在前）和已用过的出口里选，也可选「其他设备名…」手填。SOCKS5 要先在「SOCKS5 上游」里添加并测试（无认证握手 + 经它连接 `www.gstatic.com:80`），通过才加入；应用的 SOCKS5 下拉菜单只列测试通过的上游，可重测、删除（删除时在用的应用改回按规则）。出口与 SOCKS5 需要 Android 10 或更高，更低版本置灰说明。
 - 顶部摘要“已设置 N 个应用：直连 a · 设备出口 b · SOCKS5 c”，筛选「已设置 / 全部应用 / 含系统应用」，按应用名或包名搜索。

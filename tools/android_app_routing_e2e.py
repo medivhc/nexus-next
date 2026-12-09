@@ -10,7 +10,9 @@ import os
 from pathlib import Path
 import re
 import secrets
+import socket
 import tempfile
+import threading
 
 from android_enrollment_e2e import APP, ROOT, Device, wait_for
 from android_proxy_e2e import BYPASS as PROBE, BYPASS_FILE, PREFS, build_probes
@@ -28,6 +30,39 @@ def node_text(device, desc):
 
 def has_desc(device, desc):
     return desc in device.ui_values()
+
+
+def fake_socks(stack):
+    """A minimal SOCKS5 that accepts no-auth and answers CONNECT with success; records the requested target."""
+    server = socket.socket()
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind(("0.0.0.0", 0))
+    server.listen(8)
+    stack.callback(server.close)
+    seen = []
+
+    def serve():
+        while True:
+            try:
+                conn, _ = server.accept()
+            except OSError:
+                return
+            with conn:
+                try:
+                    conn.settimeout(10)
+                    conn.recv(3)
+                    conn.sendall(b"\x05\x00")
+                    head = conn.recv(5)
+                    rest = b""
+                    while len(rest) < head[4] + 2:
+                        rest += conn.recv(head[4] + 2 - len(rest))
+                    seen.append(f"{rest[:-2].decode()}:{int.from_bytes(rest[-2:], 'big')}")
+                    conn.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+                except (OSError, IndexError):
+                    pass
+
+    threading.Thread(target=serve, daemon=True).start()
+    return server.getsockname()[1], seen
 
 
 def run(args, work):
@@ -97,7 +132,8 @@ def run(args, work):
 
         # 改成设备出口：绕过名单被清掉，出口写入。
         device.wait_tap("再次打开走法面板", lambda v: v == row, timeout=20)
-        device.wait_tap("选其他设备名", lambda v: v == "app_mode_exit_other", timeout=20)
+        device.wait_tap("展开设备出口下拉菜单", lambda v: v == "app_exit_spinner", timeout=20)
+        device.wait_tap("下拉菜单里选其他设备名", lambda v: v == "其他设备名…", timeout=20)
         device.wait_tap("聚焦设备名输入框", lambda v: v == "app_exit_input", timeout=20)
         device.shell("input", "text", "home-e2e")
         device.wait_tap("保存出口", lambda v: v == "保存", timeout=20)
@@ -111,6 +147,38 @@ def run(args, work):
         wait_for("出口设置被清掉", lambda: f"app_route:{PROBE}" not in prefs(), timeout=20)
         assert PROBE not in bypass(), "按规则时不在绕过名单"
         print("PASS(AOSP-R168): 一个应用一种走法，直连 → 出口 → 按规则 点选即保存且互斥")
+
+        # SOCKS5：先添加并测试，没通过的不加入；通过后才能在应用的下拉菜单里选。
+        socks_port, seen = fake_socks(stack)
+        closed = socket.socket()
+        closed.bind(("127.0.0.1", 0))
+        dead_port = closed.getsockname()[1]
+        closed.close()
+        dead = f"10.0.2.2:{dead_port}"
+        device.wait_tap("打开添加 SOCKS5", lambda v: v == "socks5_add", timeout=20)
+        device.wait_tap("聚焦地址输入框", lambda v: v == "socks5_input", timeout=20)
+        device.shell("input", "text", dead)
+        device.wait_tap("测试并添加（端口没人监听）", lambda v: v == "测试并添加", timeout=20)
+        wait_for("没通过时说明原因", lambda: (node_text(device, "socks5_add_status") or "").startswith("测试失败"), timeout=30)
+        assert f"socks5_row_{dead}" not in device.ui_values(), "没通过测试的 SOCKS5 不应加入"
+        device.wait_tap("取消", lambda v: v == "取消", timeout=20)
+
+        good = f"10.0.2.2:{socks_port}"
+        device.wait_tap("再次打开添加 SOCKS5", lambda v: v == "socks5_add", timeout=20)
+        device.wait_tap("聚焦地址输入框", lambda v: v == "socks5_input", timeout=20)
+        device.shell("input", "text", good)
+        device.wait_tap("测试并添加（假 SOCKS5）", lambda v: v == "测试并添加", timeout=20)
+        wait_for("通过后加入并显示已验证",
+                 lambda: (node_text(device, f"socks5_status_{good}") or "").startswith("已验证"), timeout=30)
+        assert seen and seen[-1] == "www.gstatic.com:80", f"测试应经上游连接公网目标：{seen}"
+        assert good in prefs(), "已验证的上游应保存"
+
+        device.wait_tap("打开走法面板选 SOCKS5", lambda v: v == row, timeout=20)
+        device.wait_tap("展开 SOCKS5 下拉菜单", lambda v: v == "app_socks5_spinner", timeout=20)
+        device.wait_tap("下拉菜单里选已验证的上游", lambda v: v == good, timeout=20)
+        wait_for("SOCKS5 写入设置", lambda: f'name="app_route:{PROBE}">socks5:{good}<' in prefs(), timeout=20)
+        wait_for("行内显示 SOCKS5", lambda: node_text(device, "app_mode_" + PROBE) == f"SOCKS5 · {good}", timeout=20)
+        print("PASS(AOSP-R168): SOCKS5 先添加并测试（没通过的不加入），再在应用里从下拉菜单选用")
 
 
 def main():

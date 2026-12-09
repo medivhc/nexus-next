@@ -37,6 +37,7 @@ import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 import java.io.File;
@@ -210,6 +211,9 @@ public class MainActivity extends Activity {
     private boolean vendorPermissionDefined = false;
     private final ExecutorService appLoader = Executors.newSingleThreadExecutor();
     private static final String PEER_NAMES_PREF = "app_route_peer_names";
+    private static final String SOCKS5_UPSTREAMS_PREF = "socks5_upstreams";
+    private LinearLayout socksListContainer;
+    private TextView socksTitle;
 
     // Tab 2：规则管理控件
     private TextView rulesCountText;
@@ -1936,6 +1940,40 @@ public class MainActivity extends Activity {
 
         appSummaryText = makeText(card, "apps_summary", 13, true, COLOR_PRIMARY);
 
+        // R168：SOCKS5 上游先在这里添加并测试，通过后才能给应用选用。
+        LinearLayout socksCard = new LinearLayout(this);
+        socksCard.setOrientation(LinearLayout.VERTICAL);
+        socksCard.setPadding(dp(12), dp(8), dp(12), dp(8));
+        socksCard.setBackground(rounded(COLOR_BG, COLOR_BORDER, 12));
+        LinearLayout socksHead = new LinearLayout(this);
+        socksHead.setOrientation(LinearLayout.HORIZONTAL);
+        socksHead.setGravity(Gravity.CENTER_VERTICAL);
+        socksTitle = new TextView(this);
+        socksTitle.setTextSize(14);
+        socksTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        socksTitle.setTextColor(COLOR_TEXT);
+        socksTitle.setContentDescription("socks5_title");
+        socksHead.addView(socksTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Button addSocks = new Button(this);
+        addSocks.setText("＋ 添加");
+        addSocks.setAllCaps(false);
+        addSocks.setTextSize(12);
+        addSocks.setContentDescription("socks5_add");
+        styleButton(addSocks, COLOR_PRIMARY, Color.WHITE);
+        addSocks.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { showAddSocks5(); }
+        });
+        socksHead.addView(addSocks);
+        socksCard.addView(socksHead);
+        socksListContainer = new LinearLayout(this);
+        socksListContainer.setOrientation(LinearLayout.VERTICAL);
+        socksCard.addView(socksListContainer);
+        makeText(socksCard, "socks5_note", 11, false, COLOR_MUTED).setText("先添加并测试通过，才能给应用选用。");
+        LinearLayout.LayoutParams socksLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        socksLp.setMargins(0, dp(6), 0, dp(6));
+        card.addView(socksCard, socksLp);
+
         appSearchInput = new EditText(this);
         appSearchInput.setHint("搜索应用名或包名");
         appSearchInput.setSingleLine(true);
@@ -2142,6 +2180,7 @@ public class MainActivity extends Activity {
         if (appsLoaded) {
             appSummaryText.setText(AppRouting.summary(selectedBypass, configuredAppRoutes));
         }
+        renderSocksCard();
         appRestrictBanner.setVisibility(appsLoaded && appListRestricted ? View.VISIBLE : View.GONE);
         appRestrictText.setText(vendorPermissionDefined
             ? "系统只给了 Nexus 部分应用列表。小米 / OPPO / vivo 等需要单独允许「读取应用列表」。"
@@ -2290,6 +2329,41 @@ public class MainActivity extends Activity {
         return t;
     }
 
+    private interface SpinnerPick {
+        void pick(int position);
+    }
+
+    private Spinner sheetSpinner(LinearLayout list, String tag, List<String> items, int selected, boolean enabled,
+                                 final SpinnerPick pick) {
+        Spinner spinner = new Spinner(this, Spinner.MODE_DROPDOWN);
+        android.widget.ArrayAdapter<String> adapter = new android.widget.ArrayAdapter<>(
+            this, android.R.layout.simple_spinner_item, items);
+        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        spinner.setAdapter(adapter);
+        spinner.setSelection(selected, false);
+        spinner.setEnabled(enabled);
+        spinner.setContentDescription(tag);
+        spinner.setBackground(rounded(COLOR_BG, COLOR_BORDER, 10));
+        spinner.setPadding(dp(10), dp(6), dp(10), dp(6));
+        final int[] last = {selected};
+        spinner.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(android.widget.AdapterView<?> parent, View view, int position, long id) {
+                if (position == last[0]) return;
+                last[0] = position;
+                pick.pick(position);
+            }
+
+            @Override
+            public void onNothingSelected(android.widget.AdapterView<?> parent) {}
+        });
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(dp(28), 0, 0, dp(6));
+        list.addView(spinner, lp);
+        return spinner;
+    }
+
     private void showAppModeSheet(final AppRouting.App app) {
         final String current = AppRouting.modeOf(app.pkg, selectedBypass, configuredAppRoutes);
         final boolean exitsSupported = Build.VERSION.SDK_INT >= 29;
@@ -2316,40 +2390,78 @@ public class MainActivity extends Activity {
                 @Override public void onClick(View v) { sheet.dismiss(); setAppMode(app.pkg, AppRouting.DIRECT); }
             });
 
-        makeText(list, "app_sheet_exits", 12, true, COLOR_MUTED).setText(
-            exitsSupported ? "设备出口" : "设备出口（需要 Android 10 或更高）");
-        List<AppRouting.Peer> candidates = AppRouting.exitCandidates(knownPeers(), configuredAppRoutes);
-        boolean currentListed = false;
-        for (final AppRouting.Peer p : candidates) {
-            final String mode = AppRouting.EXIT + p.name;
-            boolean sel = mode.equals(current);
-            currentListed |= sel;
-            sheetOption(list, "app_mode_exit_" + p.name, p.name, p.online ? "在线" : "离线或未知", sel, exitsSupported,
-                new View.OnClickListener() {
-                    @Override public void onClick(View v) { sheet.dismiss(); setAppMode(app.pkg, mode); }
-                });
+        // 设备出口：一个下拉菜单。
+        final List<AppRouting.Peer> candidates = AppRouting.exitCandidates(knownPeers(), configuredAppRoutes);
+        final List<String> exitItems = new ArrayList<>();
+        boolean isExit = current.startsWith(AppRouting.EXIT);
+        int exitSelected = -1;
+        for (int i = 0; i < candidates.size(); i++) {
+            AppRouting.Peer p = candidates.get(i);
+            exitItems.add(p.name + (p.online ? " · 在线" : " · 离线或未知"));
+            if (isExit && (AppRouting.EXIT + p.name).equals(current)) exitSelected = i;
         }
-        if (candidates.isEmpty()) {
-            makeText(list, "app_sheet_no_peers", 12, false, COLOR_MUTED)
-                .setText("还没看到网络里的其他设备（连上 VPN 后会列出），也可以手填设备名。");
-        }
-        boolean otherExit = current.startsWith(AppRouting.EXIT) && !currentListed;
-        sheetOption(list, "app_mode_exit_other", "其他设备名…",
-            otherExit ? current.substring(AppRouting.EXIT.length()) : "", otherExit, exitsSupported,
-            new View.OnClickListener() {
-                @Override public void onClick(View v) { sheet.dismiss(); promptAppModeValue(app, true, current); }
+        exitItems.add("其他设备名…");
+        final int exitOffset = exitSelected < 0 ? 1 : 0;
+        if (exitSelected < 0) exitItems.add(0, candidates.isEmpty() ? "还没看到其他设备，可手填" : "选择设备…");
+        final Spinner[] exitSpinner = new Spinner[1];
+        sheetOption(list, "app_mode_exit", "设备出口", exitsSupported ? "" : "需要 Android 10 或更高", isExit,
+            exitsSupported, new View.OnClickListener() {
+                @Override public void onClick(View v) { if (exitSpinner[0] != null) exitSpinner[0].performClick(); }
+            });
+        exitSpinner[0] = sheetSpinner(list, "app_exit_spinner", exitItems, exitSelected < 0 ? 0 : exitSelected,
+            exitsSupported, new SpinnerPick() {
+                @Override
+                public void pick(int position) {
+                    int index = position - exitOffset;
+                    if (index < 0) return;
+                    sheet.dismiss();
+                    if (index >= candidates.size()) {
+                        promptExitName(app, current);
+                    } else {
+                        setAppMode(app.pkg, AppRouting.EXIT + candidates.get(index).name);
+                    }
+                }
             });
 
-        makeText(list, "app_sheet_proxy", 12, true, COLOR_MUTED).setText("上游代理");
-        boolean socks = current.startsWith(AppRouting.SOCKS5);
-        sheetOption(list, "app_mode_socks5", "SOCKS5…",
-            socks ? current.substring(AppRouting.SOCKS5.length()) : "自定义上游 主机:端口", socks, exitsSupported,
-            new View.OnClickListener() {
-                @Override public void onClick(View v) { sheet.dismiss(); promptAppModeValue(app, false, current); }
+        // SOCKS5：只能从已添加并测试通过的上游里选。
+        final List<String> verified = AppRouting.verifiedAddresses(loadUpstreams());
+        boolean isSocks = current.startsWith(AppRouting.SOCKS5);
+        String currentSocks = isSocks ? current.substring(AppRouting.SOCKS5.length()) : "";
+        final List<String> socksItems = new ArrayList<>(verified);
+        int socksSelected = isSocks ? verified.indexOf(currentSocks) : -1;
+        final int socksOffset = socksSelected < 0 ? 1 : 0;
+        if (socksSelected < 0) {
+            socksItems.add(0, isSocks ? "当前：" + currentSocks + "（未通过测试）" : "选择 SOCKS5…");
+        }
+        boolean socksUsable = exitsSupported && !verified.isEmpty();
+        final Spinner[] socksSpinner = new Spinner[1];
+        sheetOption(list, "app_mode_socks5", "SOCKS5",
+            !exitsSupported ? "需要 Android 10 或更高"
+                : verified.isEmpty() ? "还没有可用的 SOCKS5，先添加并测试" : "只列出测试通过的上游",
+            isSocks, socksUsable, new View.OnClickListener() {
+                @Override public void onClick(View v) { if (socksSpinner[0] != null) socksSpinner[0].performClick(); }
             });
+        socksSpinner[0] = sheetSpinner(list, "app_socks5_spinner", socksItems, socksSelected < 0 ? 0 : socksSelected,
+            socksUsable, new SpinnerPick() {
+                @Override
+                public void pick(int position) {
+                    int index = position - socksOffset;
+                    if (index < 0 || index >= verified.size()) return;
+                    sheet.dismiss();
+                    setAppMode(app.pkg, AppRouting.SOCKS5 + verified.get(index));
+                }
+            });
+        if (exitsSupported) {
+            TextView addSocks = makeText(list, "app_sheet_add_socks5", 13, true, COLOR_PRIMARY);
+            addSocks.setText("＋ 添加 SOCKS5 上游…");
+            addSocks.setPadding(dp(28), dp(4), 0, dp(8));
+            addSocks.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { sheet.dismiss(); showAddSocks5(); }
+            });
+        }
 
         makeText(list, "app_sheet_note", 11, false, COLOR_MUTED).setText(
-            "点选即保存；VPN 运行中会立刻按新设置重建。设了出口后认不出归属的连接会关闭。");
+            "选中即保存；VPN 运行中会立刻按新设置重建。设了出口后认不出归属的连接会关闭。");
         Button close = new Button(this);
         close.setText("关闭");
         close.setAllCaps(false);
@@ -2370,27 +2482,213 @@ public class MainActivity extends Activity {
         sheet.show();
     }
 
-    private void promptAppModeValue(final AppRouting.App app, final boolean exit, String current) {
-        final String prefix = exit ? AppRouting.EXIT : AppRouting.SOCKS5;
+    private void promptExitName(final AppRouting.App app, String current) {
         final EditText input = new EditText(this);
         input.setSingleLine(true);
-        input.setHint(exit ? "设备名，例如 home-linux" : "主机:端口，例如 127.0.0.1:7890");
-        input.setContentDescription(exit ? "app_exit_input" : "app_socks5_input");
-        if (current.startsWith(prefix)) input.setText(current.substring(prefix.length()));
+        input.setHint("设备名，例如 home-linux");
+        input.setContentDescription("app_exit_input");
+        if (current.startsWith(AppRouting.EXIT)) input.setText(current.substring(AppRouting.EXIT.length()));
         new AlertDialog.Builder(this)
-            .setTitle(app.label + (exit ? " · 设备出口" : " · SOCKS5"))
+            .setTitle(app.label + " · 设备出口")
             .setView(input)
             .setNegativeButton("取消", null)
             .setPositiveButton("保存", new DialogInterface.OnClickListener() {
                 @Override
                 public void onClick(DialogInterface dialog, int which) {
                     String value = input.getText().toString().trim();
-                    if (value.isEmpty() || (!exit && !AppRouting.validSocks5(value))) {
-                        Toast.makeText(MainActivity.this,
-                            exit ? "请填写设备名" : "SOCKS5 地址要写成 主机:端口（端口 1–65535）", Toast.LENGTH_LONG).show();
+                    if (value.isEmpty()) {
+                        Toast.makeText(MainActivity.this, "请填写设备名", Toast.LENGTH_LONG).show();
                         return;
                     }
-                    setAppMode(app.pkg, prefix + value);
+                    setAppMode(app.pkg, AppRouting.EXIT + value);
+                }
+            }).show();
+    }
+
+    // ---------- SOCKS5 上游：先添加并测试，再给应用选用（R168） ----------
+
+    private List<AppRouting.Upstream> loadUpstreams() {
+        return AppRouting.withRouteUpstreams(
+            AppRouting.parseUpstreams(NexusVpnService.settings(this).getString(SOCKS5_UPSTREAMS_PREF, "")),
+            configuredAppRoutes);
+    }
+
+    private void saveUpstreams(List<AppRouting.Upstream> list) {
+        NexusVpnService.settings(this).edit().putString(SOCKS5_UPSTREAMS_PREF, AppRouting.formatUpstreams(list)).apply();
+    }
+
+    private static final int SOCKS5_PROBE_TIMEOUT_MS = 6000;
+
+    private void renderSocksCard() {
+        if (socksListContainer == null) return;
+        socksListContainer.removeAllViews();
+        List<AppRouting.Upstream> ups = loadUpstreams();
+        socksTitle.setText("SOCKS5 上游（" + ups.size() + "）");
+        SimpleDateFormat fmt = new SimpleDateFormat("MM-dd HH:mm", Locale.getDefault());
+        for (final AppRouting.Upstream u : ups) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setContentDescription("socks5_row_" + u.address);
+            LinearLayout info = new LinearLayout(this);
+            info.setOrientation(LinearLayout.VERTICAL);
+            TextView addr = new TextView(this);
+            addr.setText(u.address);
+            addr.setTextSize(13);
+            addr.setTypeface(Typeface.MONOSPACE);
+            addr.setTextColor(COLOR_TEXT);
+            info.addView(addr);
+            TextView st = new TextView(this);
+            st.setTextSize(11);
+            st.setContentDescription("socks5_status_" + u.address);
+            if (u.ok) {
+                st.setText("已验证 " + fmt.format(new Date(u.checkedAtMs)));
+                st.setTextColor(COLOR_SUCCESS);
+            } else if (u.checkedAtMs == 0) {
+                st.setText("未测试（不能选用）");
+                st.setTextColor(COLOR_MUTED);
+            } else {
+                st.setText("测试失败：" + u.error);
+                st.setTextColor(COLOR_DANGER);
+            }
+            info.addView(st);
+            row.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            Button test = new Button(this);
+            test.setText("测试");
+            test.setAllCaps(false);
+            test.setTextSize(12);
+            test.setContentDescription("socks5_test_" + u.address);
+            styleButton(test, COLOR_CARD, COLOR_PRIMARY);
+            test.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { testSocks5(u.address, null, null); }
+            });
+            row.addView(test);
+            Button del = new Button(this);
+            del.setText("删除");
+            del.setAllCaps(false);
+            del.setTextSize(12);
+            del.setContentDescription("socks5_delete_" + u.address);
+            styleButton(del, COLOR_CARD, COLOR_DANGER);
+            del.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { deleteSocks5(u.address); }
+            });
+            row.addView(del);
+            socksListContainer.addView(row);
+        }
+        if (ups.isEmpty()) {
+            makeText(socksListContainer, "socks5_empty", 12, false, COLOR_MUTED).setText("还没有添加 SOCKS5 上游。");
+        }
+    }
+
+    /** 后台测试；结果写回名单。onDone 在主线程收到失败原因（成功为 null）。 */
+    private void testSocks5(final String address, final TextView status, final SpinnerPick onDone) {
+        if (status != null) status.setText("正在测试：握手 → 经它连接 " + AppRouting.PROBE_HOST + ":" + AppRouting.PROBE_PORT + "…");
+        else Toast.makeText(this, "正在测试 " + address + "…", Toast.LENGTH_SHORT).show();
+        appLoader.execute(new Runnable() {
+            @Override
+            public void run() {
+                final String err = AppRouting.probeSocks5(address, AppRouting.PROBE_HOST, AppRouting.PROBE_PORT,
+                    SOCKS5_PROBE_TIMEOUT_MS);
+                main.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        boolean known = false;
+                        for (AppRouting.Upstream u : loadUpstreams()) known |= u.address.equals(address);
+                        // 添加时没通过的不进名单；已有的记下最新结果。
+                        if (err == null || known) {
+                            saveUpstreams(AppRouting.upsert(loadUpstreams(),
+                                new AppRouting.Upstream(address, err == null, System.currentTimeMillis(), err)));
+                        }
+                        renderSocksCard();
+                        if (status != null) status.setText(err == null ? "测试通过" : "测试失败：" + err);
+                        else Toast.makeText(MainActivity.this, address + (err == null ? " 测试通过" : " 测试失败：" + err),
+                            Toast.LENGTH_LONG).show();
+                        if (onDone != null) onDone.pick(err == null ? 0 : 1);
+                    }
+                });
+            }
+        });
+    }
+
+    private void showAddSocks5() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(8), dp(20), 0);
+        final EditText input = new EditText(this);
+        input.setSingleLine(true);
+        input.setHint("主机:端口，例如 127.0.0.1:7890");
+        input.setContentDescription("socks5_input");
+        box.addView(input);
+        final TextView status = makeText(box, "socks5_add_status", 12, false, COLOR_MUTED);
+        status.setText("会先做 SOCKS5 握手，再经它连接 " + AppRouting.PROBE_HOST + ":" + AppRouting.PROBE_PORT
+            + "；通过后才加入，才能给应用选用。暂不支持用户名密码。");
+        final AlertDialog dialog = new AlertDialog.Builder(this)
+            .setTitle("添加 SOCKS5 上游")
+            .setView(box)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("测试并添加", null)
+            .create();
+        dialog.setOnShowListener(new DialogInterface.OnShowListener() {
+            @Override
+            public void onShow(DialogInterface d) {
+                final Button ok = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+                ok.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        final String value = input.getText().toString().trim();
+                        if (!AppRouting.validSocks5(value)) {
+                            status.setText("地址要写成 主机:端口（端口 1–65535）");
+                            status.setTextColor(COLOR_DANGER);
+                            return;
+                        }
+                        ok.setEnabled(false);
+                        status.setTextColor(COLOR_MUTED);
+                        testSocks5(value, status, new SpinnerPick() {
+                            @Override
+                            public void pick(int failed) {
+                                ok.setEnabled(true);
+                                if (failed == 0) {
+                                    dialog.dismiss();
+                                    Toast.makeText(MainActivity.this, "已添加 " + value + "，现在可以给应用选用",
+                                        Toast.LENGTH_LONG).show();
+                                } else {
+                                    status.setTextColor(COLOR_DANGER);
+                                }
+                            }
+                        });
+                    }
+                });
+            }
+        });
+        dialog.show();
+    }
+
+    private void deleteSocks5(final String address) {
+        final List<String> users = AppRouting.appsUsing(address, configuredAppRoutes);
+        if (users.isEmpty()) {
+            saveUpstreams(AppRouting.remove(loadUpstreams(), address));
+            renderSocksCard();
+            return;
+        }
+        StringBuilder names = new StringBuilder();
+        for (String pkg : users) {
+            if (names.length() > 0) names.append("、");
+            names.append(labelForPackage(pkg));
+        }
+        new AlertDialog.Builder(this)
+            .setTitle("删除 " + address + "？")
+            .setMessage(users.size() + " 个应用正在用它（" + names + "）。删除后这些应用改回按规则。")
+            .setNegativeButton("取消", null)
+            .setPositiveButton("删除", new DialogInterface.OnClickListener() {
+                @Override
+                public void onClick(DialogInterface dialog, int which) {
+                    for (String pkg : users) {
+                        AppRouting.apply(pkg, AppRouting.RULES, selectedBypass, configuredAppRoutes);
+                    }
+                    persistAppRouting(users);
+                    saveUpstreams(AppRouting.remove(loadUpstreams(), address));
+                    renderAppList();
+                    rebuildAfterRoutingChange(users.size() + " 个应用已改回按规则");
                 }
             }).show();
     }
@@ -2403,19 +2701,27 @@ public class MainActivity extends Activity {
                 ? AppRouting.FILTER_CONFIGURED : AppRouting.FILTER_ALL;
         }
         AppRouting.apply(pkg, mode, selectedBypass, configuredAppRoutes);
+        persistAppRouting(Collections.singletonList(pkg));
+        renderAppList();
+        rebuildAfterRoutingChange(labelForPackage(pkg) + "：" + AppRouting.label(mode));
+    }
+
+    private void persistAppRouting(List<String> pkgs) {
         List<String> sorted = new ArrayList<>(selectedBypass);
         Collections.sort(sorted);
         StringBuilder sb = new StringBuilder();
         for (String p : sorted) sb.append(p).append("\n");
         NexusVpnService.writeSmallFile(new File(networkDataDir, NexusVpnService.BYPASS_FILE), sb.toString());
-        String route = configuredAppRoutes.get(pkg);
-        if (route == null) {
-            NexusVpnService.settings(this).edit().remove(NexusVpnService.APP_ROUTE_PREFIX + pkg).apply();
-        } else {
-            NexusVpnService.settings(this).edit().putString(NexusVpnService.APP_ROUTE_PREFIX + pkg, route).apply();
+        android.content.SharedPreferences.Editor edit = NexusVpnService.settings(this).edit();
+        for (String pkg : pkgs) {
+            String route = configuredAppRoutes.get(pkg);
+            if (route == null) edit.remove(NexusVpnService.APP_ROUTE_PREFIX + pkg);
+            else edit.putString(NexusVpnService.APP_ROUTE_PREFIX + pkg, route);
         }
-        renderAppList();
-        String what = labelForPackage(pkg) + "：" + AppRouting.label(mode);
+        edit.apply();
+    }
+
+    private void rebuildAfterRoutingChange(String what) {
         if (NexusVpnService.isVpnRunning()) {
             startService(new Intent(this, NexusVpnService.class).setAction(NexusVpnService.ACTION_REBUILD));
             Toast.makeText(this, what + "，VPN 正在按新设置重建", Toast.LENGTH_SHORT).show();
