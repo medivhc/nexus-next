@@ -32,6 +32,10 @@
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
         </intent>
+        <!-- 推送唤醒（R136）：找出装在手机上的 UnifiedPush 分发器（例如 ntfy）。 -->
+        <intent>
+            <action android:name="org.unifiedpush.android.distributor.REGISTER" />
+        </intent>
     </queries>
     <!-- 应用分流（N1）：列出已安装应用供用户选择绕过 VPN。 -->
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
@@ -126,6 +130,20 @@
         <service android:name=".PhoneSensorService"
             android:exported="false"
             android:foregroundServiceType="camera|microphone|location" />
+        <!-- 推送唤醒（R136）：开关与状态页（不导出），以及 UnifiedPush 连接方的接收器。
+             接收器按 UnifiedPush 协议必须导出给分发器；只认本机登记时给分发器的 token，推送内容只是唤醒句柄。 -->
+        <activity
+            android:name=".PushWakeActivity"
+            android:exported="false"
+            android:label="推送唤醒" />
+        <receiver android:name=".UnifiedPushReceiver" android:exported="true">
+            <intent-filter>
+                <action android:name="org.unifiedpush.android.connector.NEW_ENDPOINT" />
+                <action android:name="org.unifiedpush.android.connector.MESSAGE" />
+                <action android:name="org.unifiedpush.android.connector.UNREGISTERED" />
+                <action android:name="org.unifiedpush.android.connector.REGISTRATION_FAILED" />
+            </intent-filter>
+        </receiver>
         <!-- 随需审批（M12.3）：审批通知上的按钮。 -->
         <receiver android:name=".ApprovalReceiver" android:exported="false" />
     </application>

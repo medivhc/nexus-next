@@ -93,6 +93,18 @@ final class NexusCore {
      */
     static native String nativeSensorHostFulfil(String dataDir, String id, String resultJson);
 
+    /**
+     * R136：推送唤醒的状态。返回 {"ok", "enabled", "endpoint_host", "nodes": [{node, registered, error}], "targets",
+     * "approvers_without_push", "official_relay_deployed", "official_relay_text"} 或 {"ok": false, "error"}。
+     */
+    static native String nativePushStatus(String dataDir);
+
+    /** R136：打开（UnifiedPush 推送地址）或关闭（空串）推送唤醒。返回同 nativePushStatus。 */
+    static native String nativePushSet(String dataDir, String endpoint);
+
+    /** R136：推送到达，核对唤醒句柄。返回 {"ok", "known", "node"} 或 {"ok": false, "error"}。 */
+    static native String nativePushWake(String dataDir, String message);
+
     /** R142：登记本应用 nativeLibraryDir，供查找打包的 libclashrs.so。 */
     static native void nativeSetNativeLibDir(String nativeLibDir);
 
