@@ -16,6 +16,8 @@ on:
       - tools/android_security_overview_e2e.py
       - crates/nexus-android/src/security_overview.rs
       - crates/nexus-runtime/src/inbox.rs
+      - crates/nexus-runtime/src/sensor.rs
+      - crates/nexus-android/src/sensors.rs
       - crates/nexus-android/src/signed_approval.rs
       - tools/linux_remote_management_e2e.py
       - android/**
@@ -214,6 +216,18 @@ jobs:
               --relay-bin target/release/examples/local_relay 2>&1 |
               tee target/product-v1-inbox.log || inbox=$?
           fi
+          # R141: phone sensors (default-off refusal and one approved location fix) when the sensor surface changes.
+          sensors=0
+          if [[ "$IS_PULL_REQUEST" == true ]] &&
+             git diff --name-only HEAD^1 HEAD > target/product-v1-sensors-changed.txt &&
+             grep -Exq 'tools/android_management_e2e\.py|apps/nexus-management/src/(SensorsPanel|InboxPanel)\.tsx|android/src/link/bewith/nexus/(ApprovalNotifier|ManagementActivity|SensorCaptureActivity|PhoneSensorService|PhoneSensors)\.java|android/AndroidManifest\.xml|crates/nexus-runtime/src/sensor\.rs|crates/nexus-android/src/sensors\.rs' target/product-v1-sensors-changed.txt; then
+            { adb -s emulator-5554 uninstall link.bewith.nexus || true; } &&
+            python3 -u tools/android_management_e2e.py --check-sensors --sensors-only --serial emulator-5554 \
+              --relay-host "$relay_host" --sdk "$ANDROID_HOME" --apk target/android/nexus.apk \
+              --bin target/release/nexus --android-bin target/android/x86_64/nexus \
+              --relay-bin target/release/examples/local_relay 2>&1 |
+              tee target/product-v1-sensors.log || sensors=$?
+          fi
           network=0
           python3 tools/product_v1_acceptance.py --case aosp --serial emulator-5554 \
             --sdk "$ANDROID_HOME" --report target/product-v1-aosp.json || network=$?
@@ -231,7 +245,7 @@ jobs:
                 --relay-bin target/release/examples/local_relay
             } 2>&1 | tee target/product-v1-security-overview.log || security_overview=$?
           fi
-          test "$profiles" -eq 0 && test "$network" -eq 0 && test "$enrollment" -eq 0 && test "$notice" -eq 0 && test "$notice_state" -eq 0 && test "$security_overview" -eq 0 && test "$capture" -eq 0 && test "$inbox" -eq 0
+          test "$profiles" -eq 0 && test "$network" -eq 0 && test "$enrollment" -eq 0 && test "$notice" -eq 0 && test "$notice_state" -eq 0 && test "$security_overview" -eq 0 && test "$capture" -eq 0 && test "$inbox" -eq 0 && test "$sensors" -eq 0
       - name: Save Android evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -247,6 +261,7 @@ jobs:
             target/product-v1-notice-state.log
             target/product-v1-security-overview.log
             target/product-v1-vpn-confirmation.log
+            target/product-v1-sensors.log
 
   desktop:
     name: Product V1 desktop window (${{ matrix.os }})

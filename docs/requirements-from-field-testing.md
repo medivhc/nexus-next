@@ -24,7 +24,7 @@
 | C5 | 分享链接支持 TCP/UDP 服务 | R73、R78、R160、R161、R164 | **TCP 已实现**（R160 浏览器 VNC 只读/可操作、R161 `nexus connect --share` 与三档落地页，协议 19.18；R164 浏览器内端到端 SSH 终端，未改协议） | UDP 服务分享、Android App 承接分享链接为后续需求 |
 | C6 | Android DNS 诊断与设备级解析 | R43、R46、R105、R155 / [#43](https://github.com/medivhc/nexus-next/issues/43) | C6a **已实现**（R155）；C6b **已实现**（R159，多端口服务组；真机待验） | C6b：`<设备>.internal` 稳定地址与多端口服务；C6a 真机验收 |
 | C7 | Android App 终端会话 UI | R04–R08、R30、R66、R156 | **已实现**（R156，管理界面终端标签） | Android 外壳 redroid 回归与真机验收 |
-| C8 | Android 设备能力发布（插件化 + MCP） | R72、R76 | 待立项（大需求） | 分阶段立项，内置四层授权与 Android 14+ 前台服务类型声明 |
+| C8 | Android 设备能力发布（插件化 + MCP） | R72、R76、R141 | **部分已实现**：R141 拍照、短录音、单次定位按次借给 agent（MCP 工具、`sensor.*` 授权、手机本地逐项开放、每次单次放行、camera/microphone/location 前台服务类型）；AOSP 用例交 CI、真机 `NOT_RUN` | 剪贴板、其他传感器与插件化接口仍待立项 |
 | D8 | daemon 系统级保活安装 | R146 | **已实现**（真机待验） | 避开已占用的 `nexus service`（R119），采用 `nexus daemon install/uninstall/status` |
 | D9 | Android 后台保活与 VPN 状态准确展示 | R104、R143、R147 / [#43](https://github.com/medivhc/nexus-next/issues/43) | **已实现**（R143 电池引导、R147 状态/重连/自启；真机待验） | 电池优化白名单引导、自动重连、修复通知栏写死“已连接”、真机 OEM 验收 |
 | E10 | 多出口分流与手机蜂窝出口 | R104、R107、R108 / [#47](https://github.com/medivhc/nexus-next/issues/47) | 暂缓 | 明确需 `Network.bindSocket` + 扩展 R108 吞吐/计费/UDP 维度 |
@@ -173,6 +173,9 @@
 
 ### C8. Android 设备能力发布——插件化 + MCP 暴露（摄像头/麦克风/传感器/剪贴板）
 **背景**：网页节点已实现基础硬件能力发布（R72：摄像头/麦克风/位置，逐项同意）；Android App 作为原生设备持有者，可将传感器/摄像头/麦克风/剪贴板以统一授权模型同时暴露为 Nexus 服务与 MCP 工具（复用 R76 `nexus mcp` 与 agent 凭据/即时审批）。
+
+**状态**：第一阶段已立为 R141 并实现（拍照、短录音、单次定位；见 [agent-phone.md「R141 实现」](feature-points/agent-phone.md#r141-实现手机传感器协议-1924)）。
+逐次同意只保留“每次弹窗”一档（R141 不允许会话记住或永久放行）；剪贴板与插件化接口未做。
 
 **架构要点（大需求，实施前须拆分为阶段性 R 编号）**：
 - **① 设备端插件接口**：`CapabilityProvider`（Rust trait + JNI 注册），内置 `sensors` / `camera` / `mic` / `clipboard`，核心仅持接口与授权框架，能力按需启用。

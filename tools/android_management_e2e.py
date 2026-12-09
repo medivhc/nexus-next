@@ -5,6 +5,9 @@
 可选：--check-dns-probe 在诊断页探测 home.internal 与 web.home.internal（R155）；
 --check-terminal 在管理页“终端”标签附着 home 的 main 会话、输入命令、断开并结束会话（R156）；
 --check-inbox 从通知同一入口（ManagementActivity section=inbox）打开收件箱，放行 agent 的审批单并看到最近的裁决（R140）。
+--check-sensors 手机传感器（R141）：默认关闭时 agent 的调用立即失败并说明原因；在「安全 → 手机传感器」页打开单次定位，
+对 agent 开放后，agent 的调用在收件箱里单次放行，App 的采集页经 LocationManager 定位一次（位置由 adb emu geo fix 设定），
+agent 拿到这一次的位置，App 缓存里不留采集文件。
 """
 
 import argparse
@@ -329,6 +332,70 @@ def check_inbox(device, home):
         stop_process(agent)
 
 
+def agent_capture(home, cred, kind):
+    return subprocess.Popen([*home.base, "--agent", cred, "sensor", "capture", "phone", kind, "--json"],
+                            env=home.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+
+def check_sensors(device, home):
+    """R141：默认关闭时立即失败；打开定位并对 agent 开放后，经手机上的单次放行得到一次定位。"""
+    cred = home("agent", "issue", "--label", "cam", "--ttl", "1h", "--grant", "sensor.*@phone")["credential"]
+    # 默认全部关闭：立即失败并说明原因（不排队、手机上不出现审批单）。
+    started = time.monotonic()
+    first = agent_capture(home, cred, "location")
+    out, err = first.communicate(timeout=60)
+    assert first.returncode == 105 and "没有开放定位" in err, f"默认关闭时应立即拒绝：{first.returncode} {err[-400:]}"
+    assert time.monotonic() - started < 30, "默认关闭时应立即失败，不等待审批"
+    assert not device.nexus("approval", "ls")["approvals"], "默认关闭时手机上不应出现审批单"
+
+    # 在「安全 → 手机传感器」页打开单次定位；开放给 cam 用设备上的命令行（WebView 输入框不稳定）。
+    device.shell("am", "start", "-n", f"{APP}/.ManagementActivity", "--es", "section", "sensors")
+    wait_for("手机传感器页显示默认全部关闭", lambda: (lambda values: any("默认全部关闭" in v for v in values)
+                                                and any("单次定位" in v for v in values))(ui_values(device.ui())), timeout=60)
+
+    def tapped_location_on():
+        tree = device.ui()
+        if device.tap(tree, lambda value: value == "打开单次定位（一次）"):
+            return True
+        device.shell("input", "swipe", "360", "2400", "360", "900", "300")
+        return False
+
+    wait_for("点“打开单次定位”", tapped_location_on, timeout=60)
+    wait_for("定位已打开", lambda: any(k["kind"] == "location" and k["enabled"]
+                                       for k in device.nexus("sensor", "status")["kinds"]), timeout=30)
+    device.nexus("sensor", "set", "location", "--allow", "cam")
+    device.shell("cmd", "location", "set-location-enabled", "true", check=False)
+    device.adb("emu", "geo", "fix", "121.4737", "31.2304", check=False)
+    wait_for("App 报告能定位", lambda: any(k["kind"] == "location" and k["available"]
+                                         for k in device.nexus("sensor", "status")["kinds"]), timeout=30)
+
+    agent = agent_capture(home, cred, "location")
+    try:
+        device.shell("am", "start", "-n", f"{APP}/.ManagementActivity", "--es", "section", "inbox")
+        wait_for("收件箱显示手机传感器的审批单", lambda: (lambda values: any("手机传感器" in v for v in values)
+                                                       and any("定位（一次）" in v for v in values))(ui_values(device.ui())), timeout=60)
+        values = ui_values(device.ui())
+        assert not any("放行 10 分钟" in v for v in values), "手机传感器的审批单不应提供限时放行"
+        device.wait_tap("在收件箱里放行一次", lambda value: value == "放行一次")
+        # 采集页由 App 打开；模拟器的 GPS 要有新的位置才回应单次定位。
+        deadline = time.monotonic() + 90
+        while agent.poll() is None and time.monotonic() < deadline:
+            device.adb("emu", "geo", "fix", "121.4737", "31.2304", check=False)
+            time.sleep(3)
+        out, err = agent.communicate(timeout=30)
+        assert agent.returncode == 0, f"agent 没有得到定位：{agent.returncode} {err[-400:]}"
+        v = json.loads(out)
+        assert v["kind"] == "location" and abs(v["lat"] - 31.2304) < 0.01 and abs(v["lon"] - 121.4737) < 0.01, v
+        print(json.dumps({"sensor_location": {"lat": v["lat"], "lon": v["lon"]}}, ensure_ascii=False), flush=True)
+    finally:
+        stop_process(agent)
+    cache = device.shell("ls", f"/data/data/{APP}/cache", check=False)
+    assert "sensor-" not in cache, f"采集文件不应留在手机上：{cache}"
+    audit = device.nexus("audit")
+    assert any(e.get("capability") == "sensor.location" and e.get("outcome") == "approved"
+               for e in audit.get("events", [])), "手机审计里应有单次放行的定位"
+
+
 def run(args, work):
     proof = "nexus-management-" + secrets.token_hex(8)
     remote = "/data/local/tmp/" + proof
@@ -406,6 +473,10 @@ def run(args, work):
         print(json.dumps({"path": status["path"], "node_rtt_ms": status["rtt_ms"],
                           **{key: health[key] for key in ("connect_ms", "ttfb_ms", "total_ms", "observed_at")}},
                          ensure_ascii=False), flush=True)
+        if args.check_sensors:
+            check_sensors(device, home)
+            if args.sensors_only and not args.check_inbox:
+                return
         if args.check_inbox:
             check_inbox(device, home)
             if args.inbox_only:
@@ -433,6 +504,9 @@ def main():
     parser.add_argument("--check-dns-probe", action="store_true", help="另外验收诊断页的 DNS 解析探测（R155）")
     parser.add_argument("--check-terminal", action="store_true", help="另外验收管理页的终端标签（R156）")
     parser.add_argument("--check-inbox", action="store_true", help="另外验收收件箱：从通知入口打开并放行审批单（R140）")
+    parser.add_argument("--check-sensors", action="store_true",
+                        help="另外验收手机传感器：默认关闭立即失败，打开定位后经单次放行得到一次定位（R141）")
+    parser.add_argument("--sensors-only", action="store_true", help="和 --check-sensors 一起用：传感器验收后结束")
     parser.add_argument("--inbox-only", action="store_true", help="和 --check-inbox 一起用：收件箱验收后结束，不打开系统查看器")
     args = parser.parse_args()
     for key in ("apk", "bin", "android_bin", "relay_bin", "sdk"):

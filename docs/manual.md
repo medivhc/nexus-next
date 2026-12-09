@@ -703,6 +703,33 @@ nexus inbox            # 文字；--json 给脚本
   `nexus device set-approver <本机> on` 后才能看到。agent 的会话对网络里的设备都可见。agent 凭据不能读收件箱（105，记审计）。
 - 只有 agent 建立的会话算“agent 的会话”；你自己开的、或常驻程序重启后接管的不算。最近的结局只在各设备内存里，重启清空，
   不含回答内容和拒绝说明。较旧版本的设备只显示审批单与问题。
+### 手机传感器：agent 按次借用拍照、短录音、单次定位（R141）
+
+手机可以逐项把拍照、短录音（最长 30 秒）和单次定位借给指定的 agent，**默认全部关闭**。每次调用都在手机上生成一张审批单，
+只能在这台手机上**单次放行**或拒绝（没有“放行 10 分钟”，也不能记住）；放行后 App 打开采集页完成这一次采集，期间状态栏有前台通知，
+结果只交给发起的 agent 一次，手机不留副本。没开放、agent 没有授权或已撤销、App 不在可采集状态、或手机正在处理另一次调用时，
+调用**立即失败并说明原因，不排队**。不提供视频流、后台持续定位、读短信/通讯录/通话记录或代操作其他 App。
+
+```sh
+# 管理设备：签发 agent 时给它 sensor 授权（让它能请求；真正放不放由手机决定）
+nexus agent issue --label cam --grant 'sensor.*@phone' --ttl 4h
+# 手机上：Nexus →「安全」→「手机传感器（agent 按次借用）」逐项打开、添加 agent 名；或在手机的命令行里
+nexus sensor set location on --allow cam
+nexus sensor status
+# agent：每次调用都要本人在手机上放行（通知上“放行一次并采集”，或收件箱里“放行一次”）
+nexus --agent "$NEXUS_AGENT" sensor capture phone location --json
+nexus --agent "$NEXUS_AGENT" sensor capture phone audio --seconds 10 --out clip.m4a
+```
+
+- MCP 工具：`phone_capture_photo`（照片作为 image 内容交回）、`phone_record_audio`（`seconds` 1–30，作为 audio 内容）、
+  `phone_get_location`；都接受 `reason`，写在手机的审批单上。
+- 退出码：0 成功；105 没开放、没授权、被拒绝或审批超时；106 手机现在不能采集或正忙；107 参数不合法（例如录音超过 30 秒）。
+- 管理设备和别的审批设备看不到、也裁决不了手机传感器的审批单；手机审计记下每次的判定与结局（`sensor.camera/microphone/location`）。
+- Android 采集用 Camera2 单拍、MediaRecorder 短录音、LocationManager 单次定位（没有打包 Google Play 服务，不用 FusedLocation）；
+  相机、麦克风、定位权限在第一次采集时按需申请。放行时 App 要能打开采集页：从通知按钮放行或在 App 内的收件箱放行；
+  App 在后台、只从别的设备的命令行放行时，系统可能不允许打开采集页，这次调用超时失败。
+- 测试与开发里可以用 `nexus sensor host poll/fulfil` 扮演采集方（假传感器）。
+
 ### 本人签名确认与 Vault 签名释放（R137、R138）
 
 高风险操作可以要求“本人签名确认”：这类审批单只接受登记为**签名审批设备**的手机的裁决，放行（或拒绝）都要在手机上通过
