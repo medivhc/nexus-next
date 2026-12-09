@@ -15,11 +15,14 @@ fn error_line(stderr: &str) -> Value {
     serde_json::from_str(stderr.lines().last().unwrap_or_default()).unwrap_or(Value::Null)
 }
 
+/// 真实后端收到的原始请求。
+type Seen = Arc<Mutex<Vec<Vec<u8>>>>;
+
 /// 假的推送中继。
 struct FakePush {
     url: String,
     /// 真实后端：收到的原始请求，与回应的状态（0 = 直接断开，相当于中继不可用）。
-    real: Option<(Arc<Mutex<Vec<Vec<u8>>>>, Arc<AtomicU16>)>,
+    real: Option<(Seen, Arc<AtomicU16>)>,
 }
 
 impl FakePush {
