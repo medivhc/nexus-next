@@ -143,7 +143,13 @@ def run(args, work):
         # 2. 打开 → 应用内访客页显示分享的服务名。
         view(app_link)
         device.wait_tap("以访客身份打开", lambda v: v == "r166_open", timeout=30)
-        wait_for("访客页显示网页服务分享：web", has("网页服务分享：web"), timeout=90)
+        try:
+            wait_for("访客页显示网页服务分享：web", has("网页服务分享：web"), timeout=90)
+        except RuntimeError:
+            # 留下证据：界面文字与 WebView 控制台。
+            print("界面文字：", device.ui_values(), flush=True)
+            print(device.shell("logcat", "-d", "-t", "200", "chromium:I", "*:S", check=False), flush=True)
+            raise
         assert any("链接即凭据" in label and "访客" in label for label in device.ui_values()), "顶部访客横幅"
         pid = device.shell("pidof", f"{APP}:guest", check=False).strip()
         assert pid, "访客页应运行在单独的 :guest 进程"
