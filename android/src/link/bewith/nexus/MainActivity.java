@@ -69,6 +69,7 @@ public class MainActivity extends Activity {
     private static final int REQUEST_VPN = 1;
     /** Android 13 起发通知要用户同意（M12.3 审批通知）。 */
     private static final int REQUEST_NOTIFY = 2;
+    private static final int REQUEST_APP_LIST = 7;
     private static final long REFRESH_MS = 2000;
 
     // M1 tokens from the current Stitch working draft, with accessible night equivalents.
@@ -190,16 +191,25 @@ public class MainActivity extends Activity {
     private TextView devices;
     private NetworkProfiles.Profile selectedNetwork;
 
-    // Tab 1：应用分流控件
+    // Tab 1：应用分流控件（R167、R168）
     private EditText appSearchInput;
-    private CheckBox showSystemAppsCheck;
-    private LinearLayout appRoutesListContainer;
     private LinearLayout appListContainer;
     private TextView appSummaryText;
-    private final List<AppEntry> allApps = new ArrayList<>();
+    private LinearLayout appRestrictBanner;
+    private TextView appRestrictText;
+    private Button appGrantBtn;
+    private final Button[] appFilterChips = new Button[3];
+    /** -1：有设置时默认「已设置」，否则「全部应用」。 */
+    private int appFilter = -1;
+    private final List<AppRouting.App> allApps = new ArrayList<>();
     private final Set<String> selectedBypass = new HashSet<>();
     private final Map<String, String> configuredAppRoutes = new TreeMap<>();
+    private final List<AppRouting.Peer> lastPeers = new ArrayList<>();
     private boolean appsLoaded = false;
+    private boolean appListRestricted = false;
+    private boolean vendorPermissionDefined = false;
+    private final ExecutorService appLoader = Executors.newSingleThreadExecutor();
+    private static final String PEER_NAMES_PREF = "app_route_peer_names";
 
     // Tab 2：规则管理控件
     private TextView rulesCountText;
@@ -223,17 +233,6 @@ public class MainActivity extends Activity {
     private TextView flowEventsText;
     private TextView daemonLogText;
 
-    private static final class AppEntry {
-        final String label;
-        final String pkg;
-        final boolean isSystem;
-
-        AppEntry(String label, String pkg, boolean isSystem) {
-            this.label = label;
-            this.pkg = pkg;
-            this.isSystem = isSystem;
-        }
-    }
 
     @Override
     protected void onCreate(Bundle state) {
@@ -432,7 +431,8 @@ public class MainActivity extends Activity {
         NexusVpnService.addStateListener(vpnStateListener);
         updateVpnCardUi();
         if (currentTab == ROUTES && !showingRules && !showingProxy && appsLoaded) {
-            refreshAppRoutingState();
+            // 回到应用时重读列表：从系统设置授权回来（R167）或新装了应用都能马上看到。
+            loadInstalledApps();
         }
         if (NexusVpnService.isVpnRunning() || NexusVpnService.getVpnState() == NexusVpnService.STATE_CONNECTING) {
             tick();
@@ -454,6 +454,7 @@ public class MainActivity extends Activity {
         super.onDestroy();
         main.removeCallbacks(ticker);
         worker.shutdownNow();
+        appLoader.shutdownNow();
     }
 
     private void stopVpn() {
@@ -1192,6 +1193,7 @@ public class MainActivity extends Activity {
                     }
                 }
                 if (devArr != null) topologySummary = formatTopology(devArr);
+                rememberPeers(devArr);
                 lastJoinStateLabel = "已入网";
                 lastOnlineSummary = "在线 " + onlineDev + "/" + totalDev + " 台";
                 updateVpnCardUi();
@@ -1893,7 +1895,7 @@ public class MainActivity extends Activity {
         return b;
     }
 
-    // ==================== Tab 1：应用分流 ====================
+    // ==================== Tab 1：应用分流（R167、R168） ====================
 
     private View buildAppsTab() {
         ScrollView pageScroll = new ScrollView(this);
@@ -1902,207 +1904,190 @@ public class MainActivity extends Activity {
         root.setPadding(24, 24, 24, 24);
         pageScroll.addView(root);
 
-        // 卡片 1：当前按应用出口配置（R112）—— 直接可见、可点击编辑
-        LinearLayout routesCard = makeCard(root);
-        makeText(routesCard, "app_routes_title", 16, true, COLOR_TEXT).setText("当前按应用出口配置（R112）");
-        makeText(routesCard, "app_routes_desc", 12, false, COLOR_MUTED)
-            .setText("为指定应用强制走某台设备出口或 SOCKS5 时，VPN 会接管未绕过应用的 IPv4/IPv6 并按应用分流；点击已有项可直接修改或恢复默认。");
-        policyBannerApps = makeText(routesCard, "policy_banner_apps", 12, true, COLOR_PRIMARY);
-        policyBannerApps.setPadding(0, 8, 0, 0);
-        appRoutesListContainer = new LinearLayout(this);
-        appRoutesListContainer.setOrientation(LinearLayout.VERTICAL);
-        appRoutesListContainer.setPadding(0, 8, 0, 8);
-        routesCard.addView(appRoutesListContainer);
+        LinearLayout card = makeCard(root);
+        makeText(card, "apps_title", 16, true, COLOR_TEXT).setText("应用分流");
+        makeText(card, "apps_desc", 12, false, COLOR_MUTED)
+            .setText("每个应用选一种走法：按规则（默认）、直连（不经过 VPN）、某台设备出口或 SOCKS5。点应用即可修改，立即生效。");
+        policyBannerApps = makeText(card, "policy_banner_apps", 12, true, COLOR_PRIMARY);
 
-        Button appRoutesBtn = new Button(this);
-        appRoutesBtn.setText("按应用选择出口");
-        appRoutesBtn.setContentDescription("choose_app_routes");
-        appRoutesBtn.setAllCaps(false);
-        styleButton(appRoutesBtn, COLOR_PRIMARY, Color.WHITE);
-        appRoutesBtn.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                chooseAppRoutes();
-            }
+        // R167：系统只给了部分应用列表时的横幅。
+        appRestrictBanner = new LinearLayout(this);
+        appRestrictBanner.setOrientation(LinearLayout.VERTICAL);
+        appRestrictBanner.setPadding(dp(12), dp(10), dp(12), dp(10));
+        appRestrictBanner.setBackground(rounded(night ? 0xFF3A2A12 : 0xFFFFF4E5, COLOR_WARN, 12));
+        appRestrictBanner.setContentDescription("apps_restricted");
+        appRestrictText = makeText(appRestrictBanner, "apps_restricted_text", 13, true, COLOR_WARN);
+        LinearLayout grantRow = new LinearLayout(this);
+        grantRow.setOrientation(LinearLayout.HORIZONTAL);
+        appGrantBtn = makeActionBtn(grantRow, "授权读取应用列表", COLOR_WARN, Color.WHITE, new View.OnClickListener() {
+            @Override public void onClick(View v) { requestAppListPermission(); }
         });
-        routesCard.addView(appRoutesBtn);
+        appGrantBtn.setContentDescription("apps_grant");
+        Button settingsBtn = makeActionBtn(grantRow, "打开系统设置", COLOR_CARD, COLOR_WARN, new View.OnClickListener() {
+            @Override public void onClick(View v) { openAppDetailsSettings(); }
+        });
+        settingsBtn.setContentDescription("apps_settings");
+        appRestrictBanner.addView(grantRow);
+        LinearLayout.LayoutParams bannerLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        bannerLp.setMargins(0, dp(6), 0, dp(6));
+        card.addView(appRestrictBanner, bannerLp);
+        appRestrictBanner.setVisibility(View.GONE);
 
-        // 卡片 2：应用绕过 VPN + 全部应用状态一览
-        LinearLayout headerCard = makeCard(root);
-        makeText(headerCard, "apps_title", 16, true, COLOR_TEXT).setText("应用绕过 VPN（直连原网络）");
-        makeText(headerCard, "apps_desc", 12, false, COLOR_MUTED)
-            .setText("勾选的应用将不经过 Nexus VPN（也不会获得 .internal 私有解析）；Nexus 自身始终强制排除防环路。点击右侧「设出口」也可直接为该应用设置出口。");
-        appSummaryText = makeText(headerCard, "apps_summary", 13, true, COLOR_PRIMARY);
+        appSummaryText = makeText(card, "apps_summary", 13, true, COLOR_PRIMARY);
 
         appSearchInput = new EditText(this);
-        appSearchInput.setHint("搜索应用名或包名…");
+        appSearchInput.setHint("搜索应用名或包名");
         appSearchInput.setSingleLine(true);
+        appSearchInput.setContentDescription("apps_search");
         appSearchInput.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) { renderAppList(); }
             @Override public void afterTextChanged(Editable s) {}
         });
-        headerCard.addView(appSearchInput);
+        card.addView(appSearchInput);
 
-        LinearLayout optRow = new LinearLayout(this);
-        optRow.setOrientation(LinearLayout.HORIZONTAL);
-        optRow.setGravity(Gravity.CENTER_VERTICAL);
-        showSystemAppsCheck = new CheckBox(this);
-        showSystemAppsCheck.setText("显示系统应用");
-        showSystemAppsCheck.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
-            @Override
-            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
-                renderAppList();
-            }
-        });
-        optRow.addView(showSystemAppsCheck, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        Button saveAppsBtn = new Button(this);
-        saveAppsBtn.setText("保存并生效");
-        saveAppsBtn.setAllCaps(false);
-        styleButton(saveAppsBtn, COLOR_PRIMARY, Color.WHITE);
-        saveAppsBtn.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                saveBypassApps();
-            }
-        });
-        optRow.addView(saveAppsBtn);
-        headerCard.addView(optRow);
+        LinearLayout chips = new LinearLayout(this);
+        chips.setOrientation(LinearLayout.HORIZONTAL);
+        String[] chipTags = {"apps_filter_configured", "apps_filter_all", "apps_filter_system"};
+        for (int i = 0; i < 3; i++) {
+            final int filter = i;
+            appFilterChips[i] = makeActionBtn(chips, "", COLOR_CARD, COLOR_MUTED, new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    appFilter = filter;
+                    renderAppList();
+                }
+            });
+            appFilterChips[i].setContentDescription(chipTags[i]);
+        }
+        card.addView(chips);
 
         appListContainer = new LinearLayout(this);
         appListContainer.setOrientation(LinearLayout.VERTICAL);
-        headerCard.addView(appListContainer);
+        card.addView(appListContainer);
+
+        makeText(card, "apps_note", 11, false, COLOR_MUTED).setText(
+            "设了设备出口或 SOCKS5 后，VPN 接管未直连应用的 IPv4/IPv6 并按应用分流；认不出归属的连接会关闭。出口和 SOCKS5 需要 Android 10 或更高。Nexus 自身始终不走 VPN（防环路）。");
         return pageScroll;
     }
 
-    private static String formatAppRouteLabel(String route) {
-        if (route == null || route.isEmpty()) {
-            return "按域名规则";
+    private static Set<String> parseBypass(String raw) {
+        Set<String> out = new HashSet<>();
+        for (String line : raw.split("\n")) {
+            String t = line.trim();
+            if (!t.isEmpty() && !t.startsWith("#")) {
+                out.add(t);
+            }
         }
-        if (route.startsWith("exit:")) {
-            return "强制走出口：" + route.substring("exit:".length());
-        }
-        if (route.startsWith("socks5:")) {
-            return "强制走 SOCKS5：" + route.substring("socks5:".length());
-        }
-        return route;
+        return out;
     }
 
     private String labelForPackage(String pkg) {
-        for (AppEntry app : allApps) {
+        for (AppRouting.App app : allApps) {
             if (pkg.equals(app.pkg)) {
                 return app.label;
             }
         }
         try {
             PackageManager pm = getPackageManager();
-            ApplicationInfo ai = pm.getApplicationInfo(pkg, 0);
-            CharSequence cs = pm.getApplicationLabel(ai);
+            CharSequence cs = pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0));
             if (cs != null && cs.length() > 0) {
                 return cs.toString();
             }
         } catch (PackageManager.NameNotFoundException ignored) {
-            // Uninstalled or hidden package: fall back to package name.
+            // 已卸载或被系统隐藏：退回包名。
         }
         return pkg;
     }
 
     private void refreshAppRoutingState() {
-        String raw = NexusVpnService.readSmallFile(new File(networkDataDir, NexusVpnService.BYPASS_FILE));
         selectedBypass.clear();
-        for (String line : raw.split("\n")) {
-            String t = line.trim();
-            if (!t.isEmpty() && !t.startsWith("#")) {
-                selectedBypass.add(t);
-            }
-        }
+        selectedBypass.addAll(parseBypass(NexusVpnService.readSmallFile(new File(networkDataDir, NexusVpnService.BYPASS_FILE))));
         configuredAppRoutes.clear();
         configuredAppRoutes.putAll(NexusVpnService.readAppRoutes(this));
-        sortAppEntries();
         renderAppList();
     }
 
-    private void sortAppEntries() {
-        Collections.sort(allApps, new Comparator<AppEntry>() {
-            @Override
-            public int compare(AppEntry a, AppEntry b) {
-                boolean aConf = selectedBypass.contains(a.pkg) || configuredAppRoutes.containsKey(a.pkg);
-                boolean bConf = selectedBypass.contains(b.pkg) || configuredAppRoutes.containsKey(b.pkg);
-                if (aConf != bConf) {
-                    return aConf ? -1 : 1;
-                }
-                return a.label.compareToIgnoreCase(b.label);
-            }
-        });
+    /** 系统是否定义了厂商的「读取应用列表」权限（小米/HyperOS、OPPO、vivo 等）。 */
+    private boolean vendorListPermissionDefined() {
+        try {
+            getPackageManager().getPermissionInfo(AppRouting.VENDOR_LIST_PERMISSION, 0);
+            return true;
+        } catch (PackageManager.NameNotFoundException e) {
+            return false;
+        } catch (RuntimeException e) {
+            return false;
+        }
     }
 
     private void loadInstalledApps() {
-        String initialBypass = NexusVpnService.readSmallFile(new File(networkDataDir, NexusVpnService.BYPASS_FILE));
-        selectedBypass.clear();
-        for (String line : initialBypass.split("\n")) {
-            String t = line.trim();
-            if (!t.isEmpty() && !t.startsWith("#")) {
-                selectedBypass.add(t);
-            }
-        }
-        configuredAppRoutes.clear();
-        configuredAppRoutes.putAll(NexusVpnService.readAppRoutes(this));
-        renderAppRoutesCard();
-        appSummaryText.setText("正在读取已安装应用列表…（已绕过 VPN：" + selectedBypass.size()
-            + " 个 · 已指定出口：" + configuredAppRoutes.size() + " 个）");
-        worker.execute(new Runnable() {
+        refreshAppRoutingState();
+        if (!appsLoaded) appSummaryText.setText("正在读取已安装应用列表…");
+        final String self = getPackageName();
+        // 独立线程：不排在可能卡住 15 秒的核心调用后面。
+        appLoader.execute(new Runnable() {
             @Override
             public void run() {
                 try {
-                    String raw = NexusVpnService.readSmallFile(new File(networkDataDir, NexusVpnService.BYPASS_FILE));
-                    final Set<String> saved = new HashSet<>();
-                    for (String line : raw.split("\n")) {
-                        String t = line.trim();
-                        if (!t.isEmpty() && !t.startsWith("#")) {
-                            saved.add(t);
-                        }
-                    }
-                    final Map<String, String> savedRoutes = NexusVpnService.readAppRoutes(MainActivity.this);
                     PackageManager pm = getPackageManager();
+                    Set<String> launchable = new HashSet<>();
+                    try {
+                        Intent launcher = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+                        for (ResolveInfo ri : pm.queryIntentActivities(launcher, 0)) {
+                            if (ri.activityInfo != null) launchable.add(ri.activityInfo.packageName);
+                        }
+                    } catch (RuntimeException e) {
+                        android.util.Log.w("NexusMain", "launcher query failed", e);
+                    }
                     List<ApplicationInfo> installed = pm.getInstalledApplications(0);
-                    android.util.Log.i("NexusMain", "I-1 loadInstalledApps: installed.size()=" + (installed == null ? -1 : installed.size()));
-                    final List<AppEntry> entries = new ArrayList<>();
+                    final List<AppRouting.App> entries = new ArrayList<>();
+                    Set<String> seen = new HashSet<>();
                     if (installed != null) {
                         for (ApplicationInfo ai : installed) {
-                            if (ai == null || ai.packageName == null || getPackageName().equals(ai.packageName)) {
-                                continue;
-                            }
+                            if (ai == null || ai.packageName == null || self.equals(ai.packageName)) continue;
                             String label = ai.packageName;
                             try {
                                 CharSequence cs = pm.getApplicationLabel(ai);
-                                if (cs != null && cs.length() > 0) {
-                                    label = cs.toString();
-                                }
-                            } catch (RuntimeException labelErr) {
-                                android.util.Log.w("NexusMain", "loadInstalledApps label fallback for " + ai.packageName, labelErr);
+                                if (cs != null && cs.length() > 0) label = cs.toString();
+                            } catch (RuntimeException ignored) {
+                                // 个别厂商应用读不到名字：用包名。
                             }
                             boolean isSys = (ai.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
-                            entries.add(new AppEntry(label, ai.packageName, isSys));
+                            entries.add(new AppRouting.App(label, ai.packageName, isSys, launchable.contains(ai.packageName)));
+                            seen.add(ai.packageName);
                         }
                     }
-                    android.util.Log.i("NexusMain", "I-1 loadInstalledApps: posting entries.size()=" + entries.size());
+                    // 列表被裁剪时，桌面查询有时还能多给几个。
+                    for (String pkg : launchable) {
+                        if (self.equals(pkg) || seen.contains(pkg)) continue;
+                        String label = pkg;
+                        try {
+                            CharSequence cs = pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0));
+                            if (cs != null && cs.length() > 0) label = cs.toString();
+                        } catch (Exception ignored) {
+                            // 用包名。
+                        }
+                        entries.add(new AppRouting.App(label, pkg, false, true));
+                    }
+                    final boolean defined = vendorListPermissionDefined();
+                    final boolean granted = defined
+                        && checkSelfPermission(AppRouting.VENDOR_LIST_PERMISSION) == PackageManager.PERMISSION_GRANTED;
+                    final boolean restricted = AppRouting.listRestricted(entries, defined, granted);
+                    android.util.Log.i("NexusMain", "apps loaded: " + entries.size() + " launchable=" + launchable.size()
+                        + " vendorPerm=" + defined + "/" + granted + " restricted=" + restricted);
                     main.post(new Runnable() {
                         @Override
                         public void run() {
                             appsLoaded = true;
-                            selectedBypass.clear();
-                            selectedBypass.addAll(saved);
-                            configuredAppRoutes.clear();
-                            configuredAppRoutes.putAll(savedRoutes);
+                            appListRestricted = restricted;
+                            vendorPermissionDefined = defined;
                             allApps.clear();
                             allApps.addAll(entries);
-                            sortAppEntries();
-                            renderAppList();
+                            refreshAppRoutingState();
                         }
                     });
                 } catch (final Throwable t) {
-                    android.util.Log.e("NexusMain", "I-1/F-8 loadInstalledApps failed", t);
+                    android.util.Log.e("NexusMain", "loadInstalledApps failed", t);
                     main.post(new Runnable() {
                         @Override
                         public void run() {
@@ -2114,408 +2099,328 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void renderAppRoutesCard() {
-        appRoutesListContainer.removeAllViews();
-        if (configuredAppRoutes.isEmpty()) {
-            TextView empty = makeText(appRoutesListContainer, "app_routes_empty", 13, false, COLOR_MUTED);
-            empty.setText("当前未为单独应用指定出口（所有未绕过应用均按域名规则分流）。");
-            return;
-        }
-        for (Map.Entry<String, String> entry : configuredAppRoutes.entrySet()) {
-            final String pkg = entry.getKey();
-            final String route = entry.getValue();
-            LinearLayout row = new LinearLayout(this);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setPadding(14, 12, 14, 12);
-            GradientDrawable bg = new GradientDrawable();
-            bg.setColor(COLOR_BG);
-            bg.setCornerRadius(12);
-            bg.setStroke(1, selectedBypass.contains(pkg) ? COLOR_DANGER : COLOR_BORDER);
-            row.setBackground(bg);
-            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            rlp.setMargins(0, 0, 0, 10);
-
-            LinearLayout info = new LinearLayout(this);
-            info.setOrientation(LinearLayout.VERTICAL);
-            TextView titleView = new TextView(this);
-            titleView.setText(labelForPackage(pkg));
-            titleView.setTextSize(14);
-            titleView.setTypeface(Typeface.DEFAULT_BOLD);
-            titleView.setTextColor(COLOR_TEXT);
-            info.addView(titleView);
-
-            TextView pkgView = new TextView(this);
-            pkgView.setText(pkg);
-            pkgView.setTextSize(11);
-            pkgView.setTextColor(COLOR_MUTED);
-            info.addView(pkgView);
-
-            TextView routeView = new TextView(this);
-            routeView.setText(formatAppRouteLabel(route));
-            routeView.setTextSize(12);
-            routeView.setTypeface(Typeface.DEFAULT_BOLD);
-            routeView.setTextColor(COLOR_SUCCESS);
-            routeView.setContentDescription("app_route_item_" + pkg);
-            info.addView(routeView);
-
-            if (selectedBypass.contains(pkg)) {
-                TextView warnView = new TextView(this);
-                warnView.setText("冲突：同时勾选了绕过 VPN（请取消绕过或将出口改回默认）");
-                warnView.setTextSize(11);
-                warnView.setTextColor(COLOR_DANGER);
-                info.addView(warnView);
-            }
-
-            row.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-            Button editBtn = new Button(this);
-            editBtn.setText("修改");
-            editBtn.setAllCaps(false);
-            editBtn.setTextSize(12);
-            styleButton(editBtn, COLOR_CARD, COLOR_PRIMARY);
-            editBtn.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    editAppRoute(pkg);
-                }
-            });
-            row.addView(editBtn);
-
-            row.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    editAppRoute(pkg);
-                }
-            });
-            appRoutesListContainer.addView(row, rlp);
+    private void requestAppListPermission() {
+        if (vendorPermissionDefined && Build.VERSION.SDK_INT >= 23) {
+            requestPermissions(new String[] {AppRouting.VENDOR_LIST_PERMISSION}, REQUEST_APP_LIST);
+        } else {
+            openAppDetailsSettings();
         }
     }
 
-    private void updateAppSummaryText() {
-        appSummaryText.setText(
-            "已绕过 VPN：" + selectedBypass.size() + " 个（另默认排除 Nexus 自身防环路） · 已指定按应用出口："
-                + configuredAppRoutes.size() + " 个");
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQUEST_APP_LIST) {
+            loadInstalledApps();
+        }
+    }
+
+    /** 已设置但不在读到的列表里（被隐藏或已卸载）的应用也要能看到、能改回。 */
+    private List<AppRouting.App> appsWithConfigured() {
+        List<AppRouting.App> out = new ArrayList<>(allApps);
+        Set<String> have = new HashSet<>();
+        for (AppRouting.App a : allApps) have.add(a.pkg);
+        Set<String> conf = new HashSet<>(selectedBypass);
+        conf.addAll(configuredAppRoutes.keySet());
+        for (String pkg : conf) {
+            if (!have.contains(pkg)) out.add(new AppRouting.App(labelForPackage(pkg), pkg, false, false));
+        }
+        return out;
     }
 
     private void renderAppList() {
-        renderAppRoutesCard();
+        if (appListContainer == null) return;
         appListContainer.removeAllViews();
-        String q = appSearchInput.getText().toString().trim().toLowerCase();
-        boolean showSys = showSystemAppsCheck.isChecked();
-        updateAppSummaryText();
-        int shown = 0;
-        for (final AppEntry app : allApps) {
-            boolean isBypass = selectedBypass.contains(app.pkg);
-            String appRoute = configuredAppRoutes.get(app.pkg);
-            if (!showSys && app.isSystem && !isBypass && appRoute == null) {
-                continue;
-            }
-            if (!q.isEmpty() && !app.label.toLowerCase().contains(q) && !app.pkg.toLowerCase().contains(q)) {
-                continue;
-            }
-            LinearLayout row = new LinearLayout(this);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setPadding(4, 8, 4, 8);
+        int configured = AppRouting.configuredCount(selectedBypass, configuredAppRoutes);
+        int filter = appFilter >= 0 ? appFilter : (configured > 0 ? AppRouting.FILTER_CONFIGURED : AppRouting.FILTER_ALL);
+        String[] chipLabels = {"已设置(" + configured + ")", "全部应用", "含系统应用"};
+        for (int i = 0; i < 3; i++) {
+            appFilterChips[i].setText(chipLabels[i]);
+            appFilterChips[i].setSelected(i == filter);
+            styleButton(appFilterChips[i], i == filter ? navSelected : COLOR_CARD, i == filter ? navInk : COLOR_MUTED);
+        }
+        if (appsLoaded) {
+            appSummaryText.setText(AppRouting.summary(selectedBypass, configuredAppRoutes));
+        }
+        appRestrictBanner.setVisibility(appsLoaded && appListRestricted ? View.VISIBLE : View.GONE);
+        appRestrictText.setText(vendorPermissionDefined
+            ? "系统只给了 Nexus 部分应用列表。小米 / OPPO / vivo 等需要单独允许「读取应用列表」。"
+            : "系统没有把已安装应用列表给 Nexus（只看到系统应用）。请在系统设置的权限里允许读取应用列表。");
+        appGrantBtn.setVisibility(vendorPermissionDefined ? View.VISIBLE : View.GONE);
+        if (!appsLoaded) return;
 
-            CheckBox cb = new CheckBox(this);
-            String statusNote = isBypass
-                ? " · 已绕过 VPN"
-                : (appRoute != null ? " · " + formatAppRouteLabel(appRoute) : "");
-            cb.setText(app.label + statusNote + "\n" + app.pkg);
-            cb.setTextSize(13);
-            cb.setChecked(isBypass);
-            cb.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
-                @Override
-                public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
-                    if (isChecked && configuredAppRoutes.containsKey(app.pkg)) {
-                        buttonView.setChecked(false);
-                        Toast.makeText(MainActivity.this,
-                            "该应用已指定按应用出口，请先将出口恢复为「按域名规则」再绕过 VPN",
-                            Toast.LENGTH_LONG).show();
-                        return;
-                    }
-                    if (isChecked) {
-                        selectedBypass.add(app.pkg);
-                    } else {
-                        selectedBypass.remove(app.pkg);
-                    }
-                    String note = isChecked
-                        ? " · 已绕过 VPN"
-                        : (configuredAppRoutes.containsKey(app.pkg)
-                            ? " · " + formatAppRouteLabel(configuredAppRoutes.get(app.pkg))
-                            : "");
-                    buttonView.setText(app.label + note + "\n" + app.pkg);
-                    renderAppRoutesCard();
-                    updateAppSummaryText();
-                }
-            });
-            row.addView(cb, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-            Button exitBtn = new Button(this);
-            exitBtn.setText(appRoute == null ? "设出口" : "改出口");
-            exitBtn.setAllCaps(false);
-            exitBtn.setTextSize(12);
-            styleButton(exitBtn, appRoute == null ? COLOR_BG : COLOR_SUCCESS, appRoute == null ? COLOR_TEXT : Color.WHITE);
-            exitBtn.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    editAppRoute(app.pkg);
-                }
-            });
-            row.addView(exitBtn);
-
-            appListContainer.addView(row);
-            shown++;
-            if (shown >= 120) {
+        String query = appSearchInput.getText().toString();
+        // 在「已设置」里搜索时也要能找到还没设置的应用。
+        int listFilter = filter == AppRouting.FILTER_CONFIGURED && !query.trim().isEmpty() ? AppRouting.FILTER_ALL : filter;
+        List<AppRouting.App> shown = AppRouting.visible(appsWithConfigured(), listFilter,
+            query, selectedBypass, configuredAppRoutes);
+        int count = 0;
+        for (final AppRouting.App app : shown) {
+            appListContainer.addView(appRow(app));
+            if (++count >= 150) {
                 makeText(appListContainer, "apps_truncated", 12, false, COLOR_MUTED)
-                    .setText("仅显示前 120 个应用，请使用上方搜索框筛选。");
+                    .setText("只显示前 150 个，请用上面的搜索框筛选。");
                 break;
             }
         }
-        if (shown == 0) {
-            makeText(appListContainer, "apps_empty", 13, false, COLOR_MUTED).setText("没有匹配的应用；可勾选「显示系统应用」。");
+        if (count == 0) {
+            String empty;
+            if (filter == AppRouting.FILTER_CONFIGURED && appSearchInput.getText().length() == 0) {
+                empty = "还没有为单独应用设置走法。点「全部应用」挑一个。";
+            } else if (appListRestricted) {
+                empty = "看不到应用：系统没有把应用列表给 Nexus。请点上面的「授权读取应用列表」或「打开系统设置」。";
+            } else {
+                empty = "没有匹配的应用。找不到时试试「含系统应用」。";
+            }
+            makeText(appListContainer, "apps_empty", 13, false, COLOR_MUTED).setText(empty);
         }
     }
 
-    private void chooseAppRoutes() {
-        if (Build.VERSION.SDK_INT < 29) {
-            Toast.makeText(this, "按应用选择出口需要 Android 10 或更高版本", Toast.LENGTH_LONG).show();
-            return;
-        }
-        final Map<String, String> routes = NexusVpnService.readAppRoutes(this);
-        configuredAppRoutes.clear();
-        configuredAppRoutes.putAll(routes);
-        final Map<String, String> apps = launchableApps(routes.keySet());
-        final List<String> packages = new ArrayList<>(apps.keySet());
-        Collections.sort(packages, new Comparator<String>() {
-            @Override
-            public int compare(String a, String b) {
-                boolean aRoute = routes.containsKey(a);
-                boolean bRoute = routes.containsKey(b);
-                if (aRoute != bRoute) {
-                    return aRoute ? -1 : 1;
-                }
-                boolean aBypass = selectedBypass.contains(a);
-                boolean bBypass = selectedBypass.contains(b);
-                if (aBypass != bBypass) {
-                    return aBypass ? -1 : 1;
-                }
-                return apps.get(a).compareToIgnoreCase(apps.get(b));
-            }
+    private int modeColor(String mode) {
+        if (AppRouting.DIRECT.equals(mode)) return COLOR_WARN;
+        if (mode.startsWith(AppRouting.EXIT)) return COLOR_SUCCESS;
+        if (mode.startsWith(AppRouting.SOCKS5)) return COLOR_PRIMARY;
+        return COLOR_MUTED;
+    }
+
+    private View appRow(final AppRouting.App app) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(10), dp(8), dp(10), dp(8));
+        row.setBackground(rounded(COLOR_CARD, COLOR_BORDER, 12));
+        row.setContentDescription("app_row_" + app.pkg);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, dp(4), 0, dp(4));
+        row.setLayoutParams(lp);
+
+        TextView avatar = new TextView(this);
+        avatar.setText(app.label.isEmpty() ? "?" : app.label.substring(0, app.label.offsetByCodePoints(0, 1)).toUpperCase());
+        avatar.setGravity(Gravity.CENTER);
+        avatar.setTextColor(COLOR_PRIMARY);
+        avatar.setTypeface(Typeface.DEFAULT_BOLD);
+        GradientDrawable circle = new GradientDrawable();
+        circle.setShape(GradientDrawable.OVAL);
+        circle.setColor(night ? 0xFF233047 : 0xFFE3ECFF);
+        avatar.setBackground(circle);
+        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(dp(36), dp(36));
+        alp.setMargins(0, 0, dp(10), 0);
+        row.addView(avatar, alp);
+
+        LinearLayout info = new LinearLayout(this);
+        info.setOrientation(LinearLayout.VERTICAL);
+        TextView name = new TextView(this);
+        name.setText(app.label);
+        name.setTextSize(14);
+        name.setTypeface(Typeface.DEFAULT_BOLD);
+        name.setTextColor(COLOR_TEXT);
+        info.addView(name);
+        TextView pkg = new TextView(this);
+        pkg.setText(app.pkg);
+        pkg.setTextSize(11);
+        pkg.setTextColor(COLOR_MUTED);
+        info.addView(pkg);
+        row.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        String mode = AppRouting.modeOf(app.pkg, selectedBypass, configuredAppRoutes);
+        int color = modeColor(mode);
+        TextView chip = new TextView(this);
+        chip.setText(AppRouting.label(mode));
+        chip.setTextSize(12);
+        chip.setTypeface(Typeface.DEFAULT_BOLD);
+        chip.setTextColor(color);
+        chip.setPadding(dp(10), dp(4), dp(10), dp(4));
+        chip.setMaxWidth(dp(150));
+        chip.setBackground(rounded(COLOR_CARD, color, 999));
+        chip.setContentDescription("app_mode_" + app.pkg);
+        row.addView(chip);
+
+        row.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { showAppModeSheet(app); }
         });
+        return row;
+    }
 
-        LinearLayout content = new LinearLayout(this);
-        content.setOrientation(LinearLayout.VERTICAL);
-        content.setPadding(24, 16, 24, 8);
+    /** 记下最近一次看到的设备，供出口候选使用；也存一份名字，VPN 没开时仍能点选。 */
+    private void rememberPeers(JSONArray devArr) {
+        if (devArr == null) return;
+        List<AppRouting.Peer> peers = new ArrayList<>();
+        StringBuilder names = new StringBuilder();
+        for (int i = 0; i < devArr.length(); i++) {
+            JSONObject d = devArr.optJSONObject(i);
+            if (d == null) continue;
+            String n = d.optString("name");
+            if (n.isEmpty()) continue;
+            boolean self = d.optBoolean("is_self");
+            peers.add(new AppRouting.Peer(n, d.optBoolean("online"), self));
+            if (!self) names.append(n).append('\n');
+        }
+        lastPeers.clear();
+        lastPeers.addAll(peers);
+        NexusVpnService.settings(this).edit().putString(PEER_NAMES_PREF, names.toString()).apply();
+    }
 
-        final EditText search = new EditText(this);
-        search.setHint("搜索应用名或包名…");
-        search.setSingleLine(true);
-        content.addView(search);
+    private List<AppRouting.Peer> knownPeers() {
+        if (!lastPeers.isEmpty()) return lastPeers;
+        List<AppRouting.Peer> out = new ArrayList<>();
+        String saved = NexusVpnService.settings(this).getString(PEER_NAMES_PREF, "");
+        for (String n : saved.split("\n")) {
+            if (!n.trim().isEmpty()) out.add(new AppRouting.Peer(n.trim(), false, false));
+        }
+        return out;
+    }
+
+    private TextView sheetOption(LinearLayout list, String tag, String titleText, String sub, boolean selected,
+                                 boolean enabled, View.OnClickListener l) {
+        TextView t = new TextView(this);
+        t.setText((selected ? "◉  " : "○  ") + titleText + (sub == null || sub.isEmpty() ? "" : "\n     " + sub));
+        t.setTextSize(15);
+        t.setTextColor(enabled ? (selected ? COLOR_PRIMARY : COLOR_TEXT) : COLOR_BORDER);
+        if (selected) t.setTypeface(Typeface.DEFAULT_BOLD);
+        t.setPadding(dp(12), dp(12), dp(12), dp(12));
+        t.setContentDescription(tag);
+        t.setEnabled(enabled);
+        if (selected) t.setBackground(rounded(night ? 0xFF1E2B40 : 0xFFEFF5FF, COLOR_PRIMARY, 12));
+        if (enabled) t.setOnClickListener(l);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, dp(2), 0, dp(2));
+        list.addView(t, lp);
+        return t;
+    }
+
+    private void showAppModeSheet(final AppRouting.App app) {
+        final String current = AppRouting.modeOf(app.pkg, selectedBypass, configuredAppRoutes);
+        final boolean exitsSupported = Build.VERSION.SDK_INT >= 29;
+        final android.app.Dialog sheet = new android.app.Dialog(this);
+        sheet.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
 
         ScrollView scroll = new ScrollView(this);
-        final LinearLayout list = new LinearLayout(this);
+        LinearLayout list = new LinearLayout(this);
         list.setOrientation(LinearLayout.VERTICAL);
+        list.setPadding(dp(16), dp(16), dp(16), dp(16));
+        list.setBackground(rounded(COLOR_CARD, COLOR_BORDER, 20));
         scroll.addView(list);
-        android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
-        int pickerHeight = Math.max((int) (240 * dm.density),
-            Math.min((int) (420 * dm.density), dm.heightPixels / 2));
-        content.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, pickerHeight));
 
-        final AlertDialog dialog = new AlertDialog.Builder(this)
-            .setTitle("按应用选择出口（已配置 " + routes.size() + " 个）")
-            .setView(content)
-            .setNegativeButton("关闭", null)
-            .create();
+        makeText(list, "app_sheet_title", 18, true, COLOR_TEXT).setText(app.label + " 走哪里？");
+        makeText(list, "app_sheet_pkg", 11, false, COLOR_MUTED).setText(app.pkg);
 
-        final Runnable renderPicker = new Runnable() {
-            @Override
-            public void run() {
-                list.removeAllViews();
-                String q = search.getText().toString().trim().toLowerCase();
-                int count = 0;
-                for (final String pkg : packages) {
-                    String title = apps.get(pkg);
-                    if (!q.isEmpty() && !title.toLowerCase().contains(q) && !pkg.toLowerCase().contains(q)) {
-                        continue;
-                    }
-                    String route = routes.get(pkg);
-                    boolean isBypass = selectedBypass.contains(pkg);
+        sheetOption(list, "app_mode_rules", "按规则（默认）", "按域名规则分流", AppRouting.RULES.equals(current), true,
+            new View.OnClickListener() {
+                @Override public void onClick(View v) { sheet.dismiss(); setAppMode(app.pkg, AppRouting.RULES); }
+            });
+        sheetOption(list, "app_mode_direct", "直连", "不经过 Nexus VPN（也没有 .internal 解析）",
+            AppRouting.DIRECT.equals(current), true,
+            new View.OnClickListener() {
+                @Override public void onClick(View v) { sheet.dismiss(); setAppMode(app.pkg, AppRouting.DIRECT); }
+            });
 
-                    LinearLayout item = new LinearLayout(MainActivity.this);
-                    item.setOrientation(LinearLayout.VERTICAL);
-                    item.setPadding(14, 14, 14, 14);
-                    GradientDrawable bg = new GradientDrawable();
-                    bg.setColor(route != null ? (night ? 0xFF244437 : 0xFFE8F5E9) : COLOR_CARD);
-                    bg.setCornerRadius(10);
-                    bg.setStroke(1, route != null ? COLOR_SUCCESS : COLOR_BORDER);
-                    item.setBackground(bg);
-                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                    lp.setMargins(0, 6, 0, 6);
+        makeText(list, "app_sheet_exits", 12, true, COLOR_MUTED).setText(
+            exitsSupported ? "设备出口" : "设备出口（需要 Android 10 或更高）");
+        List<AppRouting.Peer> candidates = AppRouting.exitCandidates(knownPeers(), configuredAppRoutes);
+        boolean currentListed = false;
+        for (final AppRouting.Peer p : candidates) {
+            final String mode = AppRouting.EXIT + p.name;
+            boolean sel = mode.equals(current);
+            currentListed |= sel;
+            sheetOption(list, "app_mode_exit_" + p.name, p.name, p.online ? "在线" : "离线或未知", sel, exitsSupported,
+                new View.OnClickListener() {
+                    @Override public void onClick(View v) { sheet.dismiss(); setAppMode(app.pkg, mode); }
+                });
+        }
+        if (candidates.isEmpty()) {
+            makeText(list, "app_sheet_no_peers", 12, false, COLOR_MUTED)
+                .setText("还没看到网络里的其他设备（连上 VPN 后会列出），也可以手填设备名。");
+        }
+        boolean otherExit = current.startsWith(AppRouting.EXIT) && !currentListed;
+        sheetOption(list, "app_mode_exit_other", "其他设备名…",
+            otherExit ? current.substring(AppRouting.EXIT.length()) : "", otherExit, exitsSupported,
+            new View.OnClickListener() {
+                @Override public void onClick(View v) { sheet.dismiss(); promptAppModeValue(app, true, current); }
+            });
 
-                    TextView t = new TextView(MainActivity.this);
-                    t.setText(title);
-                    t.setTextSize(14);
-                    t.setTypeface(Typeface.DEFAULT_BOLD);
-                    t.setTextColor(COLOR_TEXT);
-                    item.addView(t);
+        makeText(list, "app_sheet_proxy", 12, true, COLOR_MUTED).setText("上游代理");
+        boolean socks = current.startsWith(AppRouting.SOCKS5);
+        sheetOption(list, "app_mode_socks5", "SOCKS5…",
+            socks ? current.substring(AppRouting.SOCKS5.length()) : "自定义上游 主机:端口", socks, exitsSupported,
+            new View.OnClickListener() {
+                @Override public void onClick(View v) { sheet.dismiss(); promptAppModeValue(app, false, current); }
+            });
 
-                    TextView p = new TextView(MainActivity.this);
-                    p.setText(pkg);
-                    p.setTextSize(11);
-                    p.setTextColor(COLOR_MUTED);
-                    item.addView(p);
-
-                    TextView st = new TextView(MainActivity.this);
-                    if (route != null) {
-                        st.setText("当前：" + formatAppRouteLabel(route));
-                        st.setTextColor(COLOR_SUCCESS);
-                        st.setTypeface(Typeface.DEFAULT_BOLD);
-                    } else if (isBypass) {
-                        st.setText("当前：已绕过 VPN（需先取消绕过才能指定出口）");
-                        st.setTextColor(COLOR_DANGER);
-                    } else {
-                        st.setText("当前：按域名规则");
-                        st.setTextColor(COLOR_MUTED);
-                    }
-                    st.setTextSize(12);
-                    item.addView(st);
-
-                    item.setOnClickListener(new View.OnClickListener() {
-                        @Override
-                        public void onClick(View v) {
-                            dialog.dismiss();
-                            editAppRoute(pkg);
-                        }
-                    });
-                    list.addView(item, lp);
-                    count++;
-                }
-                if (count == 0) {
-                    makeText(list, "picker_empty", 13, false, COLOR_MUTED).setText("没有匹配的应用。");
-                }
-            }
-        };
-
-        search.addTextChangedListener(new TextWatcher() {
-            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
-            @Override public void onTextChanged(CharSequence s, int start, int before, int count) { renderPicker.run(); }
-            @Override public void afterTextChanged(Editable s) {}
+        makeText(list, "app_sheet_note", 11, false, COLOR_MUTED).setText(
+            "点选即保存；VPN 运行中会立刻按新设置重建。设了出口后认不出归属的连接会关闭。");
+        Button close = new Button(this);
+        close.setText("关闭");
+        close.setAllCaps(false);
+        close.setContentDescription("app_sheet_close");
+        styleButton(close, COLOR_BG, COLOR_TEXT);
+        close.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { sheet.dismiss(); }
         });
-        renderPicker.run();
-        dialog.show();
+        list.addView(close);
+
+        sheet.setContentView(scroll);
+        android.view.Window w = sheet.getWindow();
+        if (w != null) {
+            w.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
+            w.setGravity(Gravity.BOTTOM);
+            w.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
+        sheet.show();
     }
 
-    /** 能从桌面打开的应用，以及已经设了出口的应用（即使不在桌面上）。 */
-    private Map<String, String> launchableApps(Set<String> saved) {
-        Map<String, String> options = new TreeMap<>();
-        for (String pkg : saved) {
-            options.put(pkg, labelForPackage(pkg));
-        }
-        PackageManager packages = getPackageManager();
-        Intent launcher = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
-        for (ResolveInfo app : packages.queryIntentActivities(launcher, 0)) {
-            String pkg = app.activityInfo.packageName;
-            if (!pkg.equals(getPackageName())) {
-                CharSequence label = app.loadLabel(packages);
-                options.put(pkg, label == null ? pkg : label.toString());
-            }
-        }
-        return options;
-    }
-
-    private void editAppRoute(final String pkg) {
-        String current = NexusVpnService.readAppRoutes(this).get(pkg);
-        boolean isDefault = current == null || current.isEmpty();
-        boolean isExit = current != null && current.startsWith("exit:");
-        boolean isSocks5 = current != null && current.startsWith("socks5:");
-        String[] choices = {
-            "按域名规则" + (isDefault ? "（当前）" : ""),
-            "强制走 Nexus 设备出口" + (isExit ? "（当前：" + current.substring("exit:".length()) + "）" : ""),
-            "强制走 SOCKS5" + (isSocks5 ? "（当前：" + current.substring("socks5:".length()) + "）" : ""),
-        };
+    private void promptAppModeValue(final AppRouting.App app, final boolean exit, String current) {
+        final String prefix = exit ? AppRouting.EXIT : AppRouting.SOCKS5;
+        final EditText input = new EditText(this);
+        input.setSingleLine(true);
+        input.setHint(exit ? "设备名，例如 home-linux" : "主机:端口，例如 127.0.0.1:7890");
+        input.setContentDescription(exit ? "app_exit_input" : "app_socks5_input");
+        if (current.startsWith(prefix)) input.setText(current.substring(prefix.length()));
         new AlertDialog.Builder(this)
-            .setTitle(labelForPackage(pkg) + "\n" + pkg)
-            .setItems(choices, new DialogInterface.OnClickListener() {
-                @Override
-                public void onClick(DialogInterface dialog, int which) {
-                    if (which == 0) {
-                        NexusVpnService.settings(MainActivity.this).edit()
-                            .remove(NexusVpnService.APP_ROUTE_PREFIX + pkg).apply();
-                        configuredAppRoutes.remove(pkg);
-                        sortAppEntries();
-                        renderAppList();
-                        rebuildVpnIfRunning();
-                        return;
-                    }
-                    if (selectedBypass.contains(pkg)) {
-                        Toast.makeText(MainActivity.this, "请先取消绕过此应用", Toast.LENGTH_LONG).show();
-                        return;
-                    }
-                    promptAppExit(pkg, which == 1);
-                }
-            }).setNegativeButton("取消", null).show();
-    }
-
-    private void promptAppExit(final String pkg, final boolean nexus) {
-        final String prefix = nexus ? "exit:" : "socks5:";
-        final EditText address = new EditText(this);
-        address.setSingleLine(true);
-        address.setHint(nexus ? "出口设备名" : "SOCKS5 主机:端口");
-        String previous = NexusVpnService.readAppRoutes(this).get(pkg);
-        if (previous != null && previous.startsWith(prefix)) {
-            address.setText(previous.substring(prefix.length()));
-        }
-        new AlertDialog.Builder(this).setTitle(labelForPackage(pkg) + "（" + pkg + "）").setView(address)
-            .setMessage("有应用指定了出口时，VPN 接管所有未绕过应用的 IPv4 和 IPv6，按连接所属的应用分流；无法确认归属的连接会关闭。")
+            .setTitle(app.label + (exit ? " · 设备出口" : " · SOCKS5"))
+            .setView(input)
             .setNegativeButton("取消", null)
             .setPositiveButton("保存", new DialogInterface.OnClickListener() {
                 @Override
                 public void onClick(DialogInterface dialog, int which) {
-                    String value = address.getText().toString().trim();
-                    if (value.isEmpty()) {
-                        Toast.makeText(MainActivity.this, "请填写出口", Toast.LENGTH_SHORT).show();
+                    String value = input.getText().toString().trim();
+                    if (value.isEmpty() || (!exit && !AppRouting.validSocks5(value))) {
+                        Toast.makeText(MainActivity.this,
+                            exit ? "请填写设备名" : "SOCKS5 地址要写成 主机:端口（端口 1–65535）", Toast.LENGTH_LONG).show();
                         return;
                     }
-                    String spec = prefix + value;
-                    NexusVpnService.settings(MainActivity.this).edit()
-                        .putString(NexusVpnService.APP_ROUTE_PREFIX + pkg, spec).apply();
-                    configuredAppRoutes.put(pkg, spec);
-                    sortAppEntries();
-                    renderAppList();
-                    rebuildVpnIfRunning();
+                    setAppMode(app.pkg, prefix + value);
                 }
             }).show();
     }
 
-    private void rebuildVpnIfRunning() {
-        if (NexusVpnService.isVpnRunning()) {
-            startService(new Intent(this, NexusVpnService.class).setAction(NexusVpnService.ACTION_REBUILD));
-            Toast.makeText(this, "已保存，VPN 正在按新设置重建", Toast.LENGTH_SHORT).show();
-        } else {
-            Toast.makeText(this, "已保存，下次启动 VPN 时生效", Toast.LENGTH_SHORT).show();
+    /** R168：选一种走法即保存，另一边的设置被清掉；VPN 运行中热重建。 */
+    private void setAppMode(String pkg, String mode) {
+        if (appFilter < 0) {
+            // 用户开始设置后固定当前筛选，免得列表在连续设置几个应用时突然收缩。
+            appFilter = AppRouting.configuredCount(selectedBypass, configuredAppRoutes) > 0
+                ? AppRouting.FILTER_CONFIGURED : AppRouting.FILTER_ALL;
         }
-    }
-
-    private void saveBypassApps() {
+        AppRouting.apply(pkg, mode, selectedBypass, configuredAppRoutes);
+        List<String> sorted = new ArrayList<>(selectedBypass);
+        Collections.sort(sorted);
         StringBuilder sb = new StringBuilder();
-        for (String pkg : selectedBypass) {
-            sb.append(pkg).append("\n");
-        }
-        String effective = NexusCore.nativeEffectiveBypass(getPackageName(), sb.toString());
+        for (String p : sorted) sb.append(p).append("\n");
         NexusVpnService.writeSmallFile(new File(networkDataDir, NexusVpnService.BYPASS_FILE), sb.toString());
-        sortAppEntries();
+        String route = configuredAppRoutes.get(pkg);
+        if (route == null) {
+            NexusVpnService.settings(this).edit().remove(NexusVpnService.APP_ROUTE_PREFIX + pkg).apply();
+        } else {
+            NexusVpnService.settings(this).edit().putString(NexusVpnService.APP_ROUTE_PREFIX + pkg, route).apply();
+        }
         renderAppList();
-        int totalExcluded = (effective == null || effective.isEmpty()) ? 1 : effective.split("\n").length;
+        String what = labelForPackage(pkg) + "：" + AppRouting.label(mode);
         if (NexusVpnService.isVpnRunning()) {
             startService(new Intent(this, NexusVpnService.class).setAction(NexusVpnService.ACTION_REBUILD));
-            Toast.makeText(this, "已保存并热重建 VPN（生效排除 " + totalExcluded + " 个应用）", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, what + "，VPN 正在按新设置重建", Toast.LENGTH_SHORT).show();
         } else {
-            Toast.makeText(this, "已保存（下次启动 VPN 时生效，共排除 " + totalExcluded + " 个应用）", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, what + "，下次启动 VPN 时生效", Toast.LENGTH_SHORT).show();
         }
     }
 
