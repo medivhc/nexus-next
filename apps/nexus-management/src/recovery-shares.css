@@ -1,0 +1,7 @@
+/* R165 恢复分片页。 */
+.recovery-shares .share-kpis { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin: 4px 0 12px; }
+.recovery-shares .share-kpi strong { font-size: 1.15rem; }
+.recovery-shares .confirm-list { margin: 8px 0; padding-left: 1.2em; display: grid; gap: 4px; }
+.recovery-shares .question-options { border: 0; margin: 0 0 8px; padding: 0; display: grid; gap: 6px; }
+.recovery-shares .question-option { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.recovery-shares td .actions { margin: 0; }

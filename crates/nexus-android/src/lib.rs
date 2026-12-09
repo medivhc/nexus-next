@@ -11,6 +11,7 @@ mod network_invite;
 mod management;
 mod managed_platform;
 mod security_overview;
+mod signed_approval;
 pub mod policy_notice;
 pub mod vpn_state;
 
@@ -810,6 +811,17 @@ fn route_audit_json(data_dir: &std::path::Path) -> String {
 // ---- 随需审批（M12.3）：通知栏里的审批单。 ----
 
 /// 一张审批单在通知栏里的样子：`key` 是 `<设备>/<单号>`，用作通知的标签。
+/// 需本人签名的审批单（R137）：通知上的按钮打开生物识别确认，而不是直接裁决。
+fn signed_approval_notice(v: &nexus_wire::ApprovalInfoV2) -> serde_json::Value {
+    let mut n = approval_notice(&v.info);
+    if let Some(sig) = &v.signature {
+        n["signed"] = serde_json::json!(true);
+        n["max_ttl_ms"] = serde_json::json!(sig.max_ttl_ms);
+        n["title"] = serde_json::json!(format!("需本人签名：{} 想在 {} 上 {}", v.info.agent_label, v.info.node, v.info.capability));
+    }
+    n
+}
+
 fn approval_notice(a: &nexus_wire::ApprovalInfo) -> serde_json::Value {
     let mut text = if a.detail.is_empty() { a.resource.clone() } else { a.detail.clone() };
     text.push('\n');
@@ -851,9 +863,9 @@ fn question_notice(q: &nexus_wire::QuestionInfo) -> serde_json::Value {
 }
 
 fn approval_list_json(data_dir: &std::path::Path) -> String {
-    match ctl_request_sync(data_dir, nexus_wire::CtlRequest::ApprovalList { node: None }) {
-        Ok(nexus_wire::CtlResponse::Approvals { approvals, unreachable }) => {
-            let mut items: Vec<serde_json::Value> = approvals.iter().map(approval_notice).collect();
+    match ctl_request_sync(data_dir, nexus_wire::CtlRequest::ApprovalListV2 { node: None }) {
+        Ok(nexus_wire::CtlResponse::ApprovalsV2 { approvals, unreachable }) => {
+            let mut items: Vec<serde_json::Value> = approvals.iter().map(signed_approval_notice).collect();
             // R139：同一通知通道里提示有问题待答；常驻程序较旧、不认识问题时略过。
             if let Ok(nexus_wire::CtlResponse::Questions { questions, .. }) =
                 ctl_request_sync(data_dir, nexus_wire::CtlRequest::QuestionList { node: None })
@@ -1245,6 +1257,15 @@ mod tests {
         assert_eq!(qn["key"], format!("{}/q/0a0b0c0d", a.node));
         assert!(qn["text"].as_str().unwrap().starts_with("部署到哪里？\n单选题"), "{qn}");
         assert!(n["text"].as_str().unwrap().starts_with("home\n未说明原因"), "{n}");
+        // covers: R137
+        let signed = signed_approval_notice(&nexus_wire::ApprovalInfoV2 {
+            info: a.clone(),
+            signature: Some(nexus_core_proto::approval::SignRequirement { max_ttl_ms: 600_000 }),
+        });
+        assert_eq!((signed["signed"].as_bool(), signed["max_ttl_ms"].as_u64()), (Some(true), Some(600_000)), "{signed}");
+        assert!(signed["title"].as_str().unwrap().starts_with("需本人签名"), "{signed}");
+        let plain = signed_approval_notice(&nexus_wire::ApprovalInfoV2 { info: a.clone(), signature: None });
+        assert_eq!(plain.get("signed"), None, "{plain}");
 
         assert_eq!(approval_decision("once", 0, "").unwrap(), Decision::Once);
         assert_eq!(approval_decision("ttl", 600_000, "").unwrap(), Decision::Ttl { ttl_ms: 600_000 });

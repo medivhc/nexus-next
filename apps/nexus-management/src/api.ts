@@ -168,6 +168,31 @@ export interface VaultEntryMeta {
   version: number;
   updatedAt: number;
   devices: string[];
+  /** R138：需本人签名释放；旧版本常驻程序没有该字段时按 false 显示。 */
+  signedRelease?: boolean;
+  /** R138：签名限时放行的上限（毫秒），0 为只能单次放行。 */
+  maxTtlMs?: number;
+}
+
+/** R137：本机登记的签名审批设备。 */
+export interface SignerStatus {
+  signers: { device: string; kind: "strongbox" | "tee" | "software"; kindText: string; label: string; enrolledAt: number }[];
+  allowSoftware: boolean;
+}
+
+/** R137：一张待审批单，标出是否需本人签名。 */
+export interface SignedApprovalRow {
+  id: string;
+  node: string;
+  agent: string;
+  via: string;
+  capability: string;
+  resource: string;
+  detail: string;
+  reason: string | null;
+  deadline: number;
+  signatureRequired: boolean;
+  maxTtlMs: number | null;
 }
 
 export interface VaultOverview {
@@ -596,6 +621,13 @@ type Commands = {
     args: { name: string; devices: string[]; version: number; expected: string };
     result: VaultEntryMeta;
   };
+  signer_status: { args: {}; result: SignerStatus };
+  signer_remove: { args: { device: string; expected: string }; result: SignerStatus };
+  signed_approvals: { args: {}; result: { approvals: SignedApprovalRow[]; unreachable: string[] } };
+  vault_policy_set: {
+    args: { name: string; signed: boolean; max_ttl_ms: number; version: number; expected: string };
+    result: { name: string; version: number; updatedAt: number; devices: string[]; signedRelease: boolean; maxTtlMs: number };
+  };
   network_settings: { args: {}; result: NetworkSettings };
   network_anchor_set: {
     args: { url: string | null; confirmed: boolean };
@@ -716,7 +748,114 @@ type Commands = {
     args: { node: string; id: string; reply: QuestionReply };
     result: { node: string; id: string; outcome: "answered" | "declined"; declined: boolean };
   };
+  recovery_shares_overview: { args: {}; result: RecoverySharesOverview };
+  recovery_shares_create: {
+    args: { threshold: number; to: string[]; replaces: string | null; confirmed: boolean };
+    result: RecoverySharesCreated;
+  };
+  recovery_shares_decide: {
+    args: { id: string; requester: string; release: boolean; confirmed: boolean };
+    result: { id: string; released: boolean; requests: ShareRequest[] };
+  };
+  inbox_list: { args: {}; result: InboxView };
+  inbox_decide: {
+    args: { node: string; id: string; decision: InboxDecision };
+    result: { node: string; id: string; outcome: string; until: number | null };
+  };
+  terminal_watch: {
+    args: { device: string; session: string };
+    result: { handle: string; device: string; session: string; readOnly: true };
+  };
 };
+
+/** agent 收件箱（R140）：各设备上本机有权看到的内容。 */
+export interface InboxView {
+  approvals: InboxApproval[];
+  questions: HumanQuestion[];
+  sessions: InboxSession[];
+  recent: InboxOutcome[];
+  /** 本机不是这些设备的审批设备：看不到它们的单子、问题和结局。 */
+  notApprover: string[];
+  unreachable: string[];
+  /** 协议较旧的设备：只取到了单子与问题。 */
+  outdated: string[];
+  readAt: number | null;
+}
+
+export interface InboxApproval {
+  id: string;
+  node: string;
+  agent: string;
+  via: string;
+  capability: string;
+  resource: string;
+  detail: string;
+  reason: string | null;
+  createdAt: number;
+  deadline: number;
+}
+
+export interface InboxSession {
+  node: string;
+  name: string;
+  agent: string;
+  clients: number;
+  cols: number;
+  rows: number;
+  createdAt: number;
+}
+
+export interface InboxOutcome {
+  kind: "approval" | "question";
+  id: string;
+  node: string;
+  agent: string;
+  summary: string;
+  outcome: string;
+  at: number;
+}
+
+export type InboxDecision = { kind: "once" } | { kind: "ttl" } | { kind: "deny"; note: string };
+
+
+/** 持片设备上的一条放片请求（R162/R165）。 */
+export interface ShareRequest {
+  id: string;
+  requester: string;
+  requestedAt: number;
+  state: "pending" | "released" | "denied";
+}
+
+/** 管理界面的恢复分片页（R165）：不含分片本身。 */
+export interface RecoverySharesOverview {
+  admin: boolean;
+  distribution: {
+    setId: string;
+    threshold: number;
+    total: number;
+    placed: number;
+    createdAt: number;
+    stale: boolean;
+    /** online 为 null：名册里没读到这台设备的在线情况（未知）。 */
+    holders: { name: string; placed: boolean; online: boolean | null }[];
+    nextStep: string | null;
+  } | null;
+  held: { setId: string; index: number; threshold: number; total: number; receivedAt: number; stale: boolean } | null;
+  pendingRequests: number;
+  requests: ShareRequest[];
+  candidates: { name: string; online: boolean }[];
+  readAt: number | null;
+}
+
+export interface RecoverySharesCreated {
+  setId: string;
+  threshold: number;
+  total: number;
+  placed: number;
+  failed: { device: string; reason: string }[];
+  oldNotDropped: string[];
+  nextStep: string | null;
+}
 
 /** agent 提给本人的问题（R139）。 */
 export interface HumanQuestion {

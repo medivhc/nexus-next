@@ -8,7 +8,22 @@ import { Badge, ConfirmSurface } from "./shared/ui";
 type Pending =
   | { kind: "remove"; entry: VaultEntryMeta }
   | { kind: "revoke"; entry: VaultEntryMeta; device: string }
-  | { kind: "grant"; entry: VaultEntryMeta; device: string };
+  | { kind: "grant"; entry: VaultEntryMeta; device: string }
+  | { kind: "policy"; entry: VaultEntryMeta; signed: boolean; maxTtlMs: number };
+
+/** R138：签名限时放行上限的可选值。 */
+const TTL_CHOICES: { ms: number; label: string }[] = [
+  { ms: 0, label: "只能单次放行" },
+  { ms: 300_000, label: "最长 5 分钟" },
+  { ms: 600_000, label: "最长 10 分钟" },
+  { ms: 3_600_000, label: "最长 1 小时" },
+];
+
+function policyText(entry: VaultEntryMeta) {
+  if (!entry.signedRelease) return "不需要";
+  const choice = TTL_CHOICES.find((c) => c.ms === (entry.maxTtlMs ?? 0));
+  return choice ? choice.label : `最长 ${Math.round((entry.maxTtlMs ?? 0) / 60_000)} 分钟`;
+}
 
 /**
  * R157 · D7：Vault 条目、授权矩阵、需轮换清单与取用审计。
@@ -85,7 +100,14 @@ function VaultBody({ data, onChanged }: { data: VaultOverview; onChanged: () => 
     setFailure("");
     try {
       const { entry } = pending;
-      if (pending.kind === "remove") {
+      if (pending.kind === "policy") {
+        await query("vault_policy_set", {
+          name: entry.name, signed: pending.signed, max_ttl_ms: pending.signed ? pending.maxTtlMs : 0, version: entry.version, expected: typed,
+        });
+        setStatus(pending.signed
+          ? `${entry.name} 已标为需本人签名释放：agent 每次读取都要在登记的手机上签名放行。不支持签名审批的旧版本设备不再持有这条秘密。`
+          : `${entry.name} 不再需要本人签名释放。`);
+      } else if (pending.kind === "remove") {
         await query("vault_remove", { name: entry.name, expected: typed });
         setStatus(`已删除条目 ${entry.name}，已通知持有它的设备擦除。`);
       } else if (pending.kind === "grant") {
@@ -118,7 +140,7 @@ function VaultBody({ data, onChanged }: { data: VaultOverview; onChanged: () => 
           ? <p className="muted empty-state">没有 Vault 条目。在终端用 <code>nexus vault put 条目 --device 设备</code> 添加。</p>
           : (
             <table className="rule-table">
-              <thead><tr><th>条目</th><th>版本</th><th>更新时间</th><th>授权设备</th><th></th></tr></thead>
+              <thead><tr><th>条目</th><th>版本</th><th>更新时间</th><th>授权设备</th><th>需本人签名释放</th><th></th></tr></thead>
               <tbody>
                 {data.entries.map((entry) => (
                   <tr key={entry.name}>
@@ -126,6 +148,15 @@ function VaultBody({ data, onChanged }: { data: VaultOverview; onChanged: () => 
                     <td className="mono">{entry.version}</td>
                     <td>{observationTime(entry.updatedAt)}</td>
                     <td>{entry.devices.length}</td>
+                    <td>
+                      {entry.signedRelease ? <Badge tone="warn">{policyText(entry)}</Badge> : <span className="muted">不需要</span>}
+                      {data.isAdmin && (
+                        <button type="button" className="btn-compact" disabled={busy} aria-label={`修改 ${entry.name} 的签名释放`}
+                          onClick={() => ask({ kind: "policy", entry, signed: !entry.signedRelease, maxTtlMs: entry.maxTtlMs ?? 0 })}>
+                          {entry.signedRelease ? "修改" : "打开"}
+                        </button>
+                      )}
+                    </td>
                     <td>{data.isAdmin && (
                       <button type="button" className="btn-danger-ghost" disabled={busy} aria-label={`删除条目 ${entry.name}`}
                         onClick={() => ask({ kind: "remove", entry })}>删除条目</button>
@@ -193,8 +224,23 @@ function VaultBody({ data, onChanged }: { data: VaultOverview; onChanged: () => 
       )}
 
       {pending && (
-        <ConfirmSurface tone={pending.kind === "grant" ? "warn" : "danger"} title={pending.kind === "remove" ? "确认删除 Vault 条目" : pending.kind === "grant" ? "确认新增授权" : "确认撤销授权"}>
-          {pending.kind === "grant" ? (
+        <ConfirmSurface tone={pending.kind === "grant" || pending.kind === "policy" ? "warn" : "danger"} title={pending.kind === "policy" ? "确认修改签名释放" : pending.kind === "remove" ? "确认删除 Vault 条目" : pending.kind === "grant" ? "确认新增授权" : "确认撤销授权"}>
+          {pending.kind === "policy" ? (
+            <>
+              <label className="field"><span><input type="checkbox" checked={pending.signed} disabled={busy}
+                onChange={(e) => setPending({ ...pending, signed: e.target.checked })} /> 需本人签名释放</span></label>
+              {pending.signed && (
+                <label className="field">限时放行上限
+                  <select value={pending.maxTtlMs} disabled={busy} onChange={(e) => setPending({ ...pending, maxTtlMs: Number(e.target.value) })}>
+                    {TTL_CHOICES.map((c) => <option key={c.ms} value={c.ms}>{c.label}</option>)}
+                  </select>
+                </label>
+              )}
+              <p>{pending.signed
+                ? <>agent 每次通过 <code>nexus vault get</code> 或 <code>nexus run --secret</code> 读取 <code>{pending.entry.name}</code> 都要在登记的手机上用强生物识别签名放行；拒绝、超时或验签失败时不输出秘密，程序不启动。不支持签名审批的旧版本设备会被擦除这条秘密。</>
+                : <>关闭后，持有 vault.read 授权的 agent 不再需要签名即可读取 <code>{pending.entry.name}</code>。</>}</p>
+            </>
+          ) : pending.kind === "grant" ? (
             <>
               <p>给条目 <code>{pending.entry.name}</code>（版本 {pending.entry.version}）新增授权。</p>
               <p>将获得访问权的设备：<strong>{pending.device}</strong></p>
@@ -212,8 +258,8 @@ function VaultBody({ data, onChanged }: { data: VaultOverview; onChanged: () => 
           </label>
           <div className="actions">
             <button type="button" disabled={busy} onClick={() => setPending(undefined)}>取消</button>
-            <button type="button" className={pending.kind === "grant" ? "primary" : "danger"} disabled={busy || typed !== pending.entry.name} onClick={() => void confirm()}>
-              {pending.kind === "remove" ? "确认删除" : pending.kind === "grant" ? "确认新增授权" : "确认撤销"}
+            <button type="button" className={pending.kind === "grant" || pending.kind === "policy" ? "primary" : "danger"} disabled={busy || typed !== pending.entry.name} onClick={() => void confirm()}>
+              {pending.kind === "policy" ? "确认修改" : pending.kind === "remove" ? "确认删除" : pending.kind === "grant" ? "确认新增授权" : "确认撤销"}
             </button>
           </div>
         </ConfirmSurface>

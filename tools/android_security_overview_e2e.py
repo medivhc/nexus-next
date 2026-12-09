@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Validate the private M7 screen with a real Agent request and Vault metadata.
+"""Validate the private M7 screen with a real Agent request and Vault metadata,
+and that a phone without strong biometrics cannot enroll as a signed approver (R137).
 
 Run only on a disposable emulator; this fixture installs and removes the app.
 """
@@ -90,6 +91,27 @@ def run(args, work):
             "本次未查到待审批的 Agent 请求" in label for label in device.ui_values()
         ), timeout=30)
         print("PASS(android-m7): real Agent pending → read-only view → normal denial → refresh; Vault aggregate contains no entry names or values.")
+
+        # R137：干净的 AOSP 模拟器没有录入强生物识别，不能登记为签名审批设备，页面说明原因；目标设备上也没有登记。
+        device.wait_tap("打开签名审批页", lambda v: v == "r137_signed_open", timeout=30)
+        wait_for("签名审批页显示强生物识别检测结果", lambda: any(
+            "强生物识别" in label for label in device.ui_values()), timeout=30)
+        labels = device.ui_values()
+        if any(label == "这台设备支持强生物识别。" for label in labels):
+            raise RuntimeError("测试模拟器已录入强生物识别；本用例需要没有录入指纹/面容的干净模拟器")
+        # 不支持时登记按钮直接置灰（不能点），原因写在按钮上方。
+        def enroll_disabled():
+            tree = device.ui()
+            if tree is None:
+                return None
+            nodes = [n for n in tree.iter("node") if n.get("content-desc", "").strip() == "r137_enroll"]
+            return bool(nodes) and all(n.get("enabled", "true") != "true" for n in nodes)
+        wait_for("登记按钮置灰、不能点", enroll_disabled, timeout=20)
+        reason = wait_for("说明不能登记的原因", lambda: next((
+            label for label in device.ui_values() if label.startswith("不能登记为签名审批设备：")), None), timeout=20)
+        assert not any(label.startswith("已登记为签名审批设备") for label in device.ui_values()), "不支持强生物识别却登记成功"
+        assert admin("approval", "signer", "ls")["signers"] == [], "目标设备上不应出现签名审批登记"
+        print(f"PASS(android-r137): 不支持强生物识别不能登记，原因：{reason}")
 
 
 def main():

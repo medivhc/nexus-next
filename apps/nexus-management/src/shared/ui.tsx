@@ -78,7 +78,7 @@ export function BrandMark() {
   );
 }
 
-export function NavIcon({ id }: { id: "overview" | "devices" | "terminal" | "managed" | "enrollment" | "connectivity" | "proxy" | "flows" | "rules" | "dns" | "vault" | "questions" | "network" }) {
+export function NavIcon({ id }: { id: "overview" | "devices" | "terminal" | "managed" | "enrollment" | "connectivity" | "proxy" | "flows" | "rules" | "dns" | "vault" | "questions" | "recovery" | "inbox" | "signed" | "network" }) {
   const paths: Record<typeof id, ReactNode> = {
     overview: (
       <>
@@ -86,6 +86,12 @@ export function NavIcon({ id }: { id: "overview" | "devices" | "terminal" | "man
         <rect x="13" y="3" width="8" height="5" rx="1.8" />
         <rect x="13" y="10" width="8" height="11" rx="1.8" />
         <rect x="3" y="13" width="8" height="8" rx="1.8" />
+      </>
+    ),
+    inbox: (
+      <>
+        <path d="M3.5 13.5 6 5.5A2 2 0 0 1 7.9 4h8.2A2 2 0 0 1 18 5.5l2.5 8V19a1.8 1.8 0 0 1-1.8 1.8H5.3A1.8 1.8 0 0 1 3.5 19v-5.5Z" />
+        <path d="M3.5 13.5H8l1.5 2.5h5l1.5-2.5h4.5" />
       </>
     ),
     devices: (
@@ -114,12 +120,26 @@ export function NavIcon({ id }: { id: "overview" | "devices" | "terminal" | "man
         <path d="m9 12 2 2 4-4" />
       </>
     ),
+    signed: (
+      <>
+        <path d="M7 19c-1.2-1.9-2-4.2-2-7a7 7 0 0 1 14 0" />
+        <path d="M9.5 20.5C8.6 18.6 8.5 16 8.5 12a3.5 3.5 0 0 1 7 0c0 2.5-.2 4.6-.8 6.6" />
+        <path d="M12 12c0 3.3.3 6-1 8.8" />
+      </>
+    ),
     connectivity: (
       <>
         <circle cx="5.5" cy="12" r="2.2" />
         <circle cx="18.5" cy="6.5" r="2.2" />
         <circle cx="18.5" cy="17.5" r="2.2" />
         <path d="M7.6 11.1 16.4 7.4M7.6 12.9l8.8 3.7M18.5 8.7v6.6" />
+      </>
+    ),
+    // R165 恢复分片：一把钥匙分成三份。
+    recovery: (
+      <>
+        <circle cx="7" cy="12" r="3" />
+        <path d="M10 12h4M14 12l2-2M14 12l2 2M18 8.5h3M18 15.5h3" />
       </>
     ),
     proxy: (

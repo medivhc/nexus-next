@@ -2,7 +2,30 @@
 //!
 //! 纯计算，不碰随机数源或系统时钟：加密用的 16 字节随机盐由调用方传入。
 
+use serde::{Deserialize, Serialize};
+
 const SALT_LEN: usize = 16;
+
+/// Vault 条目的释放策略（R138）：标了“需本人签名释放”的条目，agent 每次读取都要 R137 的签名放行。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleasePolicy {
+    pub signed: bool,
+    /// 签名限时放行的上限；0 为只能单次放行。只在 `signed` 时有意义，最长 24 小时。
+    pub max_ttl_ms: u64,
+}
+
+impl ReleasePolicy {
+    /// 策略是否合法：上限不超过 24 小时，未标签名释放时上限为 0。
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.max_ttl_ms > crate::approval::MAX_GRANT_TTL_MS {
+            return Err("限时放行上限最长 24 小时");
+        }
+        if !self.signed && self.max_ttl_ms != 0 {
+            return Err("只有标了需本人签名释放的条目才有限时放行上限");
+        }
+        Ok(())
+    }
+}
 const TAG_LEN: usize = 16;
 
 fn entry_key(secret: &[u8; 32], name: &str) -> [u8; 32] {

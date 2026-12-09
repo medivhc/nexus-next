@@ -20,6 +20,7 @@ pub mod path;
 pub mod question;
 pub mod recovery_share;
 pub mod roster;
+pub mod signed_approval;
 pub mod vault;
 pub mod webauthn;
 

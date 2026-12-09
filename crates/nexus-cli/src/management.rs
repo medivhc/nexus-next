@@ -231,6 +231,22 @@ pub enum Request {
     /// agent 提问（R139）：列出本机能回答的问题；回答或拒答一个问题。
     QuestionList {},
     QuestionAnswer { node: String, id: String, reply: crate::management_questions::UiReply },
+    /// 恢复分片（R165，R162 的界面入口）：就位状态与放片请求；确认后分发；持片设备主人确认后放片或拒绝。
+    /// 没有“用分片恢复”的操作（只在命令行做），也不返回分片本身。
+    RecoverySharesOverview {},
+    RecoverySharesCreate { threshold: u8, to: Vec<String>, replaces: Option<String>, confirmed: bool },
+    RecoverySharesDecide { id: String, requester: String, release: bool, confirmed: bool },
+    /// agent 收件箱（R140）：各设备上本机有权看到的待审批单、问题、agent 会话和最近结局；
+    /// 裁决审批单（只有放行一次、放行 10 分钟、拒绝）；只读查看一个会话（不能输入、不改尺寸）。
+    InboxList {},
+    InboxDecide { node: String, id: String, decision: crate::management_inbox::UiDecision },
+    TerminalWatch { device: String, session: String },
+    /// 签名审批（R137）：本机登记的签名审批设备；移除一台（再输入设备名确认）；需本人签名的待审批单（只读）。
+    SignerStatus {},
+    SignerRemove { device: String, expected: String },
+    SignedApprovals {},
+    /// Vault 条目的释放策略（R138，管理设备）：再输入条目名确认；`version` 是界面看到的版本。
+    VaultPolicySet { name: String, signed: bool, max_ttl_ms: u64, version: u64, expected: String },
 }
 
 #[derive(Debug, Deserialize)]
@@ -347,6 +363,9 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
             return crate::terminal_bridge::hub().resize(&handle, cols, rows).await;
         }
         Request::TerminalClose { handle } => return crate::terminal_bridge::hub().close(&handle).await,
+        Request::TerminalWatch { device, session } => {
+            return crate::management_inbox::watch(data_dir, ctl, device, session).await;
+        }
         _ => {}
     }
     let request = match request {
@@ -539,7 +558,22 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
         Request::VaultOverview {} => return crate::management_settings::vault_overview(ctl).await,
         Request::VaultAudit {} => return crate::management_settings::vault_audit(ctl).await,
         Request::QuestionList {} => return crate::management_questions::list(ctl).await,
+        Request::SignerStatus {} => return crate::management_signed::signer_status(ctl).await,
+        Request::SignerRemove { device, expected } => return crate::management_signed::signer_remove(ctl, device, expected).await,
+        Request::SignedApprovals {} => return crate::management_signed::approvals(ctl).await,
+        Request::VaultPolicySet { name, signed, max_ttl_ms, version, expected } => {
+            return crate::management_signed::vault_policy_set(ctl, name, signed, max_ttl_ms, version, expected).await
+        }
         Request::QuestionAnswer { node, id, reply } => return crate::management_questions::answer(ctl, node, id, reply).await,
+        Request::RecoverySharesOverview {} => return crate::management_recovery::overview(ctl).await,
+        Request::RecoverySharesCreate { threshold, to, replaces, confirmed } => {
+            return crate::management_recovery::create(ctl, threshold, to, replaces, confirmed).await
+        }
+        Request::RecoverySharesDecide { id, requester, release, confirmed } => {
+            return crate::management_recovery::decide(ctl, id, requester, release, confirmed).await
+        }
+        Request::InboxList {} => return crate::management_inbox::list(ctl).await,
+        Request::InboxDecide { node, id, decision } => return crate::management_inbox::decide(ctl, node, id, decision).await,
         Request::VaultRemove { name, expected } => return crate::management_settings::vault_remove(ctl, name, expected).await,
         Request::VaultGrantSet { name, devices, version, expected } => {
             return crate::management_settings::vault_grant_set(ctl, name, devices, version, expected).await
@@ -845,7 +879,8 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
         | Request::TerminalRead { .. }
         | Request::TerminalInput { .. }
         | Request::TerminalResize { .. }
-        | Request::TerminalClose { .. } => unreachable!(),
+        | Request::TerminalClose { .. }
+        | Request::TerminalWatch { .. } => unreachable!(),
         Request::SessionList { device } => CtlRequest::SessionList { node: identifier(device)? },
         Request::SessionKill { device, session } => CtlRequest::SessionKill {
             node: identifier(device)?,

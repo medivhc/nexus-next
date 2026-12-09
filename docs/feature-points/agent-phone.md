@@ -1,6 +1,6 @@
 # Agent 增强：手机作为信任根、感官与遥控台（R136–R141）
 
-状态：**R139 已实现（见文末「R139 实现」），R136–R138、R140、R141 待实现**。本页给出 R136–R141 的边界、信任模型与 Given/When/Then 验收条件；
+状态：**R137–R140 已实现（见文末「R139 实现」「R140 实现」「R137、R138 实现」），R136、R141 待实现**。本页给出 R136–R141 的边界、信任模型与 Given/When/Then 验收条件；
 实现状态以 [FEATURES.md](../../FEATURES.md) 的 `- 状态：` 为准。
 
 ## 目标
@@ -121,6 +121,7 @@ iOS 客户端与 APNs、分享菜单直达 agent、代操作其他 App（无障�
   审计里不记录题目和回答的内容。
 - **Android**：只复用现有审批通知通道（`ApprovalNotifier`）：问题以“<agent> 在 <设备> 上有问题要问你”的通知出现，
   没有回答按钮，点开进管理页 `#questions`（「安全与凭据 → agent 提问」）回答。没有改 Android 原生界面、没有做收件箱（R140）。
+  （R140 之后：点通知正文进收件箱 `#mobile-inbox`，在那里回答；「agent 提问」页仍在。）
 - **回答只是数据**：问题簿不产生任何放行；`approval.answer` 不能裁决审批单，审批单也不能借回答接口裁决。
 
 ### 功能点与验收（Given / When / Then）
@@ -152,4 +153,121 @@ iOS 客户端与 APNs、分享菜单直达 agent、代操作其他 App（无障�
   已回答/已消失灰卡、空态与无资格提示；示例为虚构数据），工具调用超时，之后约 30 分钟内 `list_screens` 一直为空，没有拿到屏幕 ID。
   实现（基线 `2ec2452`）按 docs/design/DESIGN.md 的统一设计系统和现有审批卡片的样式做，**未宣称与 Stitch 稿对齐**。
 - 对应历史屏：D7（桌面管理端安全与凭据）、W2（网页节点审批卡片区）；Android 只复用通知，不涉及 M 系列新屏。
+
+
+## R140 实现（agent 收件箱，协议 19.22）
+
+实现基线 `7cc00f8`。收件箱是共享管理页（`apps/nexus-management`）里的新页面 `InboxPanel.tsx`：桌面在「安全与凭据 → 收件箱」，
+`nexus ui` 同一页面，Android 在「安全」标签的本栏功能里，审批与提问通知点正文都落到收件箱（`#mobile-inbox`，只含收件箱与 agent 提问两页）。
+没有另做 Android 原生界面。
+
+### 取舍
+
+- **不新增授权，复用已有判定。** 待审批单、待回答的问题和最近的结局只给这台设备的审批设备（资格与 `ApprovalList` 完全相同：
+  本机、管理设备、`set-approver` 打开的设备）；不是审批设备时这部分整个不返回，界面列出“本机不是 X 的审批设备”及打开方法。
+  agent 建立的终端会话给名册内的设备（名册内设备代表本人，本来就能 `session ls`）。agent 凭据调用收件箱一律 105、记审计；
+  网页登录暂不支持（拒绝，网页仍用 W2 审批卡片区）。
+- **需要改线上协议（19.22）**：目标设备原来既不记“会话是谁建的”，也不留已结案单子的内容和时间，只能在目标设备上收集。
+  `Request::Inbox` / `Response::Inbox(InboxDigest)` 追加在末尾、不 cfg（网页节点暂不发出，追加在最后不影响序号，无需占位）。
+  19.21 及更早的设备回应 `UnsupportedVersion` 时，本机退回到 `ApprovalList` + `QuestionList`，界面标“版本较旧：只显示待审批单与问题”。
+- **会话归属**：会话新建时，如果建立者是通过授权的 agent（`SessionGuard` 里的主体），在会话登记里记下 agent 标识与名字；
+  本人、网页登录建的或常驻程序重启后接管的会话不算 agent 会话。只在内存里。
+- **最近的结局**：审批簿与问题簿结案时各留最近 32 条（单子/问题本身、结局、结案时间；截止后才到的裁决按超时结案，时间记截止时间），
+  每台设备交回最多 20 条，界面汇总后最多显示 50 条。只在内存里，重启清空。**不含回答内容和拒绝说明**（与审计一致）。
+- **界面上的裁决只有三种**：放行一次、放行 10 分钟、拒绝（可写说明），与 Android 通知相同；白名单 `inbox_decide` 不接受自定时长或“记住拒绝”。
+- **只读查看**：`terminal_watch` 先读会话当前尺寸，按这个尺寸附着（不改变会话尺寸）、不新建；终端桥把这个句柄标成只读，
+  `terminal_input` / `terminal_resize` 一律 `read_only`。附着本身仍由目标设备按终端能力判定并记审计（R04/R30）。
+- **进入终端、结束会话** 复用 R156 的 `terminal_open`（`create=false`）和 `session_kill`（二次确认）。结束远端会话由目标设备的
+  `term.session.kill` 判定记审计；本人在本机结束本机会话原来不记，现在补记一条 `allow`。
+## R137、R138 实现（硬件签名审批与 Vault 签名释放，协议 19.23）
+
+实现基线 `7cc00f8`，分支 `b5-h`。协议用 19.23（另一条线占 19.22，合并时由主线程统一调整编号）。复用随需审批（R95–R99）的审批簿、
+投递和超时，没有另造审批通道；签名只是给审批单加了一道“只接受验签通过的裁决”。
+
+### 取舍
+
+- **签名要求有两个来源**：agent 证书里的 `sign.<能力>@<资源>` 授权（`nexus agent issue --sign`，R137），和 Vault 条目的释放策略
+  “需本人签名释放”（R138）。`sign` 授权比允许授权和 `ask` 都严格：只要有覆盖这次访问的 `sign` 授权就一定要签名放行；
+  不改证书格式，旧版本把它当成永远匹配不上的能力，按不匹配拒绝（fail-closed）。
+- **签名内容**（`nexus_core_proto::signed_approval::VerdictStatement`）：审批单编号、目标设备、签名设备、agent、能力、资源、结局
+  （单次 / 限时含时长 / 拒绝含说明）、签名时间、签名失效时间；用途标签 `nexus/v1/signed-approval\0` 加规范编码。目标设备按自己的
+  审批单重建它再验签，所以签名设备改不了任何一项。签名最长有效 5 分钟，时钟允许差 2 分钟；拒绝也要签名（否则旧客户端可借拒绝搅局）。
+- **签名审批设备**：必须先是目标设备的审批设备（R96），再以设备身份登记一把 P-256 公钥；登记时声明密钥要求强生物识别且
+  生物识别变化后失效，否则不接受。软件密钥只用于测试，目标设备默认不接受（`nexus approval signer allow-software on` 打开）。
+  登记、移除都记审计（`approval.signer.enroll` / `approval.signer.remove`）。
+- **不接受的裁决**：命令行/管理设备/旧客户端的 `ApprovalDecide`、网页登录（`signature_required`）、未登记设备（`signer_not_enrolled`）、
+  签名不符或过期（`bad_approval_signature`）。都记审计，单子保持等待，超时按拒绝。
+- **限时放行**：签名的限时放行标为“签名放行”，只有它能覆盖之后需要签名的访问；普通 `ask` 的限时放行不能。Vault 条目的上限 0（只能单次）
+  到 24 小时，`sign` 授权的上限 24 小时。
+- **Vault 签名释放**：策略单独存放（`vault-policy-v1`），旧存储格式不变；标了签名释放的条目只用 `VaultPushV2` 推送，旧设备回应
+  `UnsupportedVersion` 时改推擦除，旧的 `VaultPull` 回应不含这类条目——旧设备不认识签名要求，拿不到秘密。本机主人（非 agent）读取不受影响。
+- **Android**：`SignedApprovalActivity`（「安全 → Agent 审批与 Vault → 签名审批（本人签名确认）」，以及签名审批单通知的按钮）。
+  密钥 `KeyGenParameterSpec`：EC secp256r1、SHA-256、`setUserAuthenticationRequired(true)`、
+  `setUserAuthenticationParameters(0, AUTH_BIOMETRIC_STRONG)`（每次签名一次强生物识别）、`setInvalidatedByBiometricEnrollment(true)`，
+  优先 StrongBox，退回 TEE；生成后核对 `KeyInfo` 在安全硬件里、要求用户认证。签名经 `BiometricPrompt`（`BIOMETRIC_STRONG`）的
+  `CryptoObject` 解锁。`BiometricManager.canAuthenticate(BIOMETRIC_STRONG)` 不成功或系统低于 Android 11 时不能登记，页面写明原因。
+  `KeyPermanentlyInvalidatedException`（指纹/面容变化）时删除密钥、通知各设备取消登记，提示重新登记。核心只经 JNI 准备签名内容、转交签名，
+  这些 JNI 入口不在管理页白名单里。
+- **管理页**：「安全与凭据 → 签名审批」（`#signed-approval`）列出本机登记的签名审批设备（可移除，输入设备名确认）和各设备上需本人签名的
+  待审批单（只读，没有放行按钮）；「Vault」条目表加“需本人签名释放”列与开关（管理设备，输入条目名确认，可选上限只能单次/5 分钟/10 分钟/1 小时）。
+
+### 功能点与验收（Given / When / Then）
+
+| 编号 | Given | When | Then | 测试 |
+| --- | --- | --- | --- | --- |
+| FP-140-01 | laptop 是管理设备；agent `ci` 在 home 上建了会话 deploy，本人另建了 main；ci 有一张待审批单和一个问题 | laptop `nexus inbox` | 待审批单（含具体操作、理由）、问题、只列 deploy（agent ci）；裁决和回答后“最近的结局”有 `approved_once`、`answered`，带时间，新的在前，不含回答内容 | `agent_inbox.rs::inbox_gathers_approvals_questions_agent_sessions_and_recent_outcomes` |
+| FP-140-02 | phone 是普通成员（不是审批设备） | phone `nexus inbox` | 看不到单子、问题和 home 的结局，`notApprover` 列出 home、laptop；仍能看到 agent 会话 | 同上 |
+| FP-140-03 | agent 会话在运行 | 本人从收件箱结束（远端、本机各一次） | 会话从收件箱消失；home 审计各有一条 `term.session.kill` allow（远端的 peer 是 laptop） | `agent_inbox.rs::ending_an_agent_session_from_the_inbox_is_audited_and_agents_cannot_read_the_inbox` |
+| FP-140-04 | agent 持 `*@**` | `nexus --agent … inbox` | 105，审计 `approval.list` deny | 同上 |
+| FP-140-05 | 管理页白名单 | `inbox_list`、`inbox_decide`（放行 10 分钟）、`terminal_watch` | 自定时长/不合法编号被拒；只读查看读到会话之前的输出，输入与改尺寸得 `read_only`；不存在的会话得 `session_ended`（不新建） | `agent_inbox.rs::management_page_lists_decides_and_watches_read_only_through_the_whitelisted_ipc`（real）；`terminal_bridge` 单测 `watch_is_read_only_and_never_creates`；`management_inbox` 单测 |
+| FP-140-06 | 管理页（桌面 D7 / Android 内嵌） | 打开收件箱 | 四段：待审批（倒计时、放行一次/10 分钟/拒绝+说明）、待回答（同 R139 卡片）、agent 会话（只读查看/进入终端/二次确认结束）、最近的裁决（结局徽章与时间）；空态、无资格与旧版本提示；`#mobile-inbox` 只有两页；「安全」标签里有收件箱 | `apps/nexus-management/tests/inbox.test.mjs` |
+| FP-140-07 | Android：手机是 home 的审批设备 | 从通知同一入口（`ManagementActivity` section=inbox）打开收件箱，点“放行一次” | agent 得到 ok；最近的裁决出现“单次放行” | `tools/android_management_e2e.py --check-inbox`（AOSP，`product-v1.yml` 在相关文件变更的 PR 上跑） |
+| FP-140-08 | 协议 | 编码 | `request.inbox`、`response.inbox` 写入 fixtures 19.22；审批簿/问题簿“最近结局”单测 | `crates/nexus-wire/tests/compat.rs`；`nexus-core-proto` 单测 `recent_*` |
+
+### 验证环境与边界
+
+- `PASS(sim)`、`PASS(real)`：`cargo test -p nexus-cli --test agent_inbox`（白名单 IPC 一例只有 real）。
+- `PASS(chromium)`：`apps/nexus-management/tests/inbox.test.mjs`（受控假数据的 Android 桥）。
+- Android：`--check-inbox` 用例已加，本地无模拟器 **`NOT_RUN`**，交给 CI 的 AOSP 任务；通知栏里点通知正文本身没有自动化（用例直接以通知同一个 Intent 打开）。
+- 推送唤醒（R136）未做：App 不在运行时收件箱不会自动出现通知。网页节点（W2）没有收件箱。
+- 最近结局与会话归属只在内存里：目标设备常驻程序重启后清空；重启后接管的会话不再标为 agent 会话。
+
+### 验收中发现并已修的问题
+
+- 定时刷新在读取未完成时作废本次读取：一次读取超过刷新间隔（收件箱 5 秒、「agent 提问」3 秒）就永远停在「正在读取」。
+  收件箱和「agent 提问」都改为读完（成功或失败）后再定下一次刷新；`inbox.test.mjs`、`questions.test.mjs` 各加一个“读得比间隔慢”的用例。
+- 「安全与凭据」多了「收件箱」后，桌面侧栏在 1280×900 下把底部的主题切换挤出窗口、点不到（`ui.test.mjs` 主题用例超时）。
+  侧栏导航改为超出时在导航内滚动，主题切换始终可见。
+
+### Stitch 设计登记
+
+- 项目 `10588054358127838992`（Nexus Next · 当前需求工作稿），统一设计系统 `assets/13467485382575854519`，2026-12-09，R140，实现基线 `7cc00f8`：
+  - `c40a54c4e79f4cedac7ce13ad1eb4af2`：Android「安全 / 收件箱」（对应历史屏 M7 安全设置）。
+  - `33116be54c21497fb705e5dd931bd189`：桌面 D7「安全与凭据 → 收件箱」。
+- 与稿的差异：Stitch 手机稿画了 4 个底部标签（首页/设备/审批/设置），实现保留现有 Android 五标签，收件箱在「安全」标签的本栏功能里；
+  稿里“限时放行”等徽章颜色按实现的 `Badge` 语义色；桌面稿把会话做成表格，实现用与终端页一致的列表行。示例数据均为虚构。
+| FP-137-01 | agent `ci` 有 `sign.term.exec@home`，phone 是 home 的审批设备 | agent 在 home 上 `exec` | 生成 `signature_required=true` 的审批单；phone/laptop 的普通 approve 得 105 `需要本人签名确认`；未登记就签名得 105；别的密钥签名得 105 `签名不符`；`--ttl 25h` 得 107；登记后签名放行，agent 得到输出；审计有三种拒绝原因和 phone 的放行 | `signed_approval.rs::signed_ticket_only_accepts_an_enrolled_signers_valid_signature` |
+| FP-137-02 | home 默认不接受软件密钥 | phone 用软件密钥登记 | 失败并说明原因，home 上没有登记 | 同上 |
+| FP-137-03 | phone 取消登记（相当于生物识别变化后密钥失效） | 用旧密钥签名 | 105，单子超时按拒绝（`approval_timeout`） | 同上 |
+| FP-137-04 | agent 凭据 | `approval signer ls/enroll` | 105 | 同上 |
+| FP-137-05 | 设备不支持强生物识别（干净的 AOSP 模拟器没有录入指纹） | 在签名审批页点登记 | 不生成密钥、不登记，页面写“不能登记为签名审批设备：…原因” | `tools/android_security_overview_e2e.py`（CI AOSP；本地 `NOT_RUN`） |
+| FP-138-01 | 条目 `openai` 标为签名释放、上限 10 分钟；agent 有 `vault.read` 允许授权 | `vault get` | 每次生成签名审批单（`max_ttl_ms=600000`）；无签名放行 105；签名放行后输出秘密；签名拒绝 105 `denied_by_user` 且不输出秘密 | `signed_approval.rs::signed_vault_entry_is_released_only_after_each_signed_approval` |
+| FP-138-02 | 同上 | `nexus run --secret` 且验签失败、超时 | 105 `approval_timeout`，程序不启动 | 同上 |
+| FP-138-03 | 同上 | 签名限时放行 11 分钟 / 10 分钟 | 11 分钟 107；10 分钟生效，期内再读直接释放；普通 ask 的限时放行不能代替 | 同上 |
+| FP-138-04 | 管理设备关闭签名释放 | agent 读取 | 直接释放；agent 不能改策略（105）；未标签名释放不能有上限（107） | 同上 |
+| FP-138-05 | 成员设备 `vault sync`、管理设备轮换秘密 | — | 策略保留 | `signed_approval.rs::member_sync_keeps_the_signed_release_policy` |
+| FP-137/138-06 | 管理页（真实常驻程序经白名单 IPC） | `signer_status`、`signed_approvals`、`vault_policy_set`、`signer_remove` | 正确返回；确认词不对 `confirmation_required`；版本不对 `invalid_state`；白名单里没有登记/签名/打开软件密钥的操作 | `signed_approval.rs::management_page_shows_signers_signed_tickets_and_sets_vault_policy`（real） |
+| FP-137/138-07 | 管理页（Chromium，受控假数据） | 「签名审批」与「Vault」开关 | 只读待签名单、移除登记要输入设备名、开关要输入条目名并带上限；空态说明不支持强生物识别的手机不能登记；成员设备只读 | `apps/nexus-management/tests/signed-approval.test.mjs` |
+
+### 设计稿
+
+**设计待更新**：2026-12-09 向 Stitch 项目 `10588054358127838992`（设计系统 `assets/13467485382575854519`）提交了「安全与凭据 → 签名审批」
+与 Vault 开关的生成请求（对应历史屏 D7 安全与凭据、M7 安全页），调用超时，之后多次查询项目没有新屏幕。实现按本页的取舍先行，
+**未与 Stitch 稿对齐**，待设计稿出来后再核对。
+
+### 未验证的边界
+
+- 真实指纹/面容签名、StrongBox、生物识别变化后密钥失效：需真机，`NOT_RUN`。Android Java 只在 CI 的 AOSP 编译，本地未编译。
+- 推送唤醒（R136）未做：签名审批单的通知同样只在 VPN 运行时轮询出现。
+- 网页节点不参与签名审批（协议变体对 wasm32 cfg 掉），网页登录的裁决一律不被接受。
 
