@@ -16,6 +16,7 @@ pub mod launch;
 pub mod management;
 mod management_settings;
 mod management_questions;
+mod management_recovery;
 pub mod proxy_engine;
 pub mod share_guest;
 pub mod terminal_bridge;

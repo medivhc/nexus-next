@@ -716,7 +716,55 @@ type Commands = {
     args: { node: string; id: string; reply: QuestionReply };
     result: { node: string; id: string; outcome: "answered" | "declined"; declined: boolean };
   };
+  recovery_shares_overview: { args: {}; result: RecoverySharesOverview };
+  recovery_shares_create: {
+    args: { threshold: number; to: string[]; replaces: string | null; confirmed: boolean };
+    result: RecoverySharesCreated;
+  };
+  recovery_shares_decide: {
+    args: { id: string; requester: string; release: boolean; confirmed: boolean };
+    result: { id: string; released: boolean; requests: ShareRequest[] };
+  };
 };
+
+/** 持片设备上的一条放片请求（R162/R165）。 */
+export interface ShareRequest {
+  id: string;
+  requester: string;
+  requestedAt: number;
+  state: "pending" | "released" | "denied";
+}
+
+/** 管理界面的恢复分片页（R165）：不含分片本身。 */
+export interface RecoverySharesOverview {
+  admin: boolean;
+  distribution: {
+    setId: string;
+    threshold: number;
+    total: number;
+    placed: number;
+    createdAt: number;
+    stale: boolean;
+    /** online 为 null：名册里没读到这台设备的在线情况（未知）。 */
+    holders: { name: string; placed: boolean; online: boolean | null }[];
+    nextStep: string | null;
+  } | null;
+  held: { setId: string; index: number; threshold: number; total: number; receivedAt: number; stale: boolean } | null;
+  pendingRequests: number;
+  requests: ShareRequest[];
+  candidates: { name: string; online: boolean }[];
+  readAt: number | null;
+}
+
+export interface RecoverySharesCreated {
+  setId: string;
+  threshold: number;
+  total: number;
+  placed: number;
+  failed: { device: string; reason: string }[];
+  oldNotDropped: string[];
+  nextStep: string | null;
+}
 
 /** agent 提给本人的问题（R139）。 */
 export interface HumanQuestion {

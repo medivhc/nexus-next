@@ -231,6 +231,11 @@ pub enum Request {
     /// agent 提问（R139）：列出本机能回答的问题；回答或拒答一个问题。
     QuestionList {},
     QuestionAnswer { node: String, id: String, reply: crate::management_questions::UiReply },
+    /// 恢复分片（R165，R162 的界面入口）：就位状态与放片请求；确认后分发；持片设备主人确认后放片或拒绝。
+    /// 没有“用分片恢复”的操作（只在命令行做），也不返回分片本身。
+    RecoverySharesOverview {},
+    RecoverySharesCreate { threshold: u8, to: Vec<String>, replaces: Option<String>, confirmed: bool },
+    RecoverySharesDecide { id: String, requester: String, release: bool, confirmed: bool },
 }
 
 #[derive(Debug, Deserialize)]
@@ -540,6 +545,13 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
         Request::VaultAudit {} => return crate::management_settings::vault_audit(ctl).await,
         Request::QuestionList {} => return crate::management_questions::list(ctl).await,
         Request::QuestionAnswer { node, id, reply } => return crate::management_questions::answer(ctl, node, id, reply).await,
+        Request::RecoverySharesOverview {} => return crate::management_recovery::overview(ctl).await,
+        Request::RecoverySharesCreate { threshold, to, replaces, confirmed } => {
+            return crate::management_recovery::create(ctl, threshold, to, replaces, confirmed).await
+        }
+        Request::RecoverySharesDecide { id, requester, release, confirmed } => {
+            return crate::management_recovery::decide(ctl, id, requester, release, confirmed).await
+        }
         Request::VaultRemove { name, expected } => return crate::management_settings::vault_remove(ctl, name, expected).await,
         Request::VaultGrantSet { name, devices, version, expected } => {
             return crate::management_settings::vault_grant_set(ctl, name, devices, version, expected).await
