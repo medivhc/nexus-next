@@ -249,6 +249,8 @@ button.btn-danger-ghost:hover:not(:disabled) {
   position: sticky;
   top: 0;
   height: 100vh;
+  /* 页面多于一屏高时侧栏自己滚动，底部的主题切换始终可达。 */
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   padding: 22px 14px 16px;

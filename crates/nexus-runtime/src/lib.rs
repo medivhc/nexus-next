@@ -494,6 +494,7 @@ fn required_action(body: &Request, node: &str) -> Result<Option<Action>, WireErr
         Request::SessionList => ("term.session.list", None),
         Request::SessionKill { name } => ("term.session.kill", Some(name)),
         Request::SvcList | Request::DriveInfo | Request::VaultPush { .. } | Request::VaultPull => ("node.info", None),
+        Request::VaultPushV2 { .. } | Request::VaultPullV2 => ("node.info", None),
         Request::DriveRegister { ws }
         | Request::DriveHave { ws, .. }
         | Request::DrivePush { ws, .. }
@@ -551,7 +552,11 @@ fn required_action(body: &Request, node: &str) -> Result<Option<Action>, WireErr
         | Request::RecoveryShareDrop { .. }
         | Request::RecoveryShareRequest { .. }
         | Request::QuestionList
-        | Request::QuestionAnswer { .. } => {
+        | Request::QuestionAnswer { .. }
+        | Request::ApprovalListV2
+        | Request::ApprovalDecideSigned { .. }
+        | Request::ApprovalSignerEnroll(_)
+        | Request::ApprovalSignerRemove => {
             return Ok(None)
         }
     };
@@ -624,6 +629,9 @@ fn deny_text(reason: &DenyReason) -> &'static str {
         DenyReason::ApprovalCancelled => "审批单已取消",
         DenyReason::ApprovalForbidden => "agent 凭据不能使用审批接口",
         DenyReason::NotApprover => "这台设备不是审批设备",
+        DenyReason::SignatureRequired => "需要本人签名确认",
+        DenyReason::SignerNotEnrolled => "不是登记的签名审批设备",
+        DenyReason::BadApprovalSignature => "签名裁决验签失败",
     }
 }
 
@@ -1428,6 +1436,8 @@ impl<T: Transport, S: System> Node<T, S> {
             }
             Request::VaultPush { name, entry } => self.handle_vault_push(peer, name, entry),
             Request::VaultPull => self.handle_vault_pull(peer),
+            Request::VaultPushV2 { name, entry, policy } => self.handle_vault_push_v2(peer, name, entry, policy),
+            Request::VaultPullV2 => self.handle_vault_pull_v2(peer),
             Request::DriveGet { ws, hashes } => match self.ws_exists(&ws) {
                 true => return Dispatch::DriveGet { hashes },
                 false => Response::Error(err(ErrorCode::NotFound, format!("{me} 上没有工作区 {ws}"))),
@@ -1757,6 +1767,16 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::Exec { node, spec } => return self.exec(&node, spec, agent, server, None).await,
             CtlRequest::ExecWithReason { node, spec, reason } => return self.exec(&node, spec, agent, server, Some(reason)).await,
             CtlRequest::ApprovalList { node } => self.ctl_approval_list(node.as_deref()).await,
+            CtlRequest::ApprovalListV2 { node } => self.ctl_approval_list_v2(node.as_deref()).await,
+            CtlRequest::ApprovalDecideSigned { node, id, decision, signed_at, not_after, signature } => {
+                self.ctl_approval_decide_signed(&node, &id, decision, signed_at, not_after, signature).await
+            }
+            CtlRequest::ApprovalSignPrepare { node, id, decision } => self.ctl_approval_sign_prepare(node.as_deref(), &id, decision).await,
+            CtlRequest::SignerEnroll { enrollment, nodes } => self.ctl_signer_enroll(Some(enrollment), &nodes).await,
+            CtlRequest::SignerUnenroll { nodes } => self.ctl_signer_enroll(None, &nodes).await,
+            CtlRequest::SignerList => self.ctl_signer_list(),
+            CtlRequest::SignerRemove { device } => self.ctl_signer_remove(&device),
+            CtlRequest::SignerAllowSoftware { on } => self.ctl_signer_allow_software(on),
             CtlRequest::ApprovalDecide { node, id, decision } => self.ctl_approval_decide(node.as_deref(), &id, decision).await,
             CtlRequest::ApprovalRevokeGrants { node, agent: who } => self.ctl_approval_revoke(node.as_deref(), who.as_deref()).await,
             CtlRequest::ApprovalRules { node } => self.ctl_approval_rules(node.as_deref()).await,
@@ -1821,7 +1841,7 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::ShareList => self.share_list().map(CtlResponse::Shares),
             CtlRequest::ShareRevoke { id } => self.share_revoke(&id).map(CtlResponse::ShareRevoked),
             CtlRequest::VaultPut { name, value, devices } => {
-                self.vault_put(name, value, devices, agent_ref).await.map(CtlResponse::VaultPut)
+                self.vault_put(name, value, devices, None, agent_ref).await.map(CtlResponse::VaultPut)
             }
             CtlRequest::VaultGet { name } => {
                 self.vault_get(&name, agent_ref).await.map(|value| CtlResponse::VaultValue { name, value })
@@ -1830,6 +1850,13 @@ impl<T: Transport, S: System> Node<T, S> {
                 self.vault_grant_set(name, devices, version, agent_ref).await.map(CtlResponse::VaultPut)
             }
             CtlRequest::VaultList => self.vault_list(agent_ref).map(CtlResponse::VaultList),
+            CtlRequest::VaultListV2 => self.vault_list_v2(agent_ref).map(CtlResponse::VaultListV2),
+            CtlRequest::VaultPutV2 { name, value, devices, policy } => {
+                self.vault_put(name, value, devices, policy, agent_ref).await.map(CtlResponse::VaultPut)
+            }
+            CtlRequest::VaultPolicySet { name, policy, version } => {
+                self.vault_policy_set(name, policy, version, agent_ref).await.map(CtlResponse::VaultPut)
+            }
             CtlRequest::VaultRm { name } => self.vault_rm(&name, agent_ref).await.map(|()| CtlResponse::Ok),
             CtlRequest::VaultSync => self.vault_sync().await.map(CtlResponse::VaultList),
             CtlRequest::VaultRotateNeeded { device } => {
@@ -2049,6 +2076,8 @@ impl<T: Transport, S: System> Node<T, S> {
                 | CtlRequest::RouteRemoveIfUnchanged { .. }
                 | CtlRequest::RouteReplaceIfUnchanged { .. }
                 | CtlRequest::VaultGrantSet { .. }
+                | CtlRequest::VaultPutV2 { .. }
+                | CtlRequest::VaultPolicySet { .. }
                 | CtlRequest::RouteDefaultSet { .. }
                 | CtlRequest::UnifiedRoutesSet { .. }
                 | CtlRequest::UnifiedRoutesStatus
@@ -2102,6 +2131,12 @@ impl<T: Transport, S: System> Node<T, S> {
             // agent 只能提问，不能看别人的问题、也不能代本人回答（R139）。
             CtlRequest::QuestionList { .. } => Some("approval.list"),
             CtlRequest::QuestionAnswer { .. } => Some("approval.answer"),
+            // 签名审批（R137）：agent 不能列出、裁决或登记。
+            CtlRequest::ApprovalListV2 { .. } => Some("approval.list"),
+            CtlRequest::ApprovalDecideSigned { .. } | CtlRequest::ApprovalSignPrepare { .. } | CtlRequest::SignerEnroll { .. } | CtlRequest::SignerUnenroll { .. } => {
+                Some("approval.decide")
+            }
+            CtlRequest::SignerList | CtlRequest::SignerRemove { .. } | CtlRequest::SignerAllowSoftware { .. } => Some("approval.config"),
             _ => None,
         };
         if let Some(what) = approval_what {

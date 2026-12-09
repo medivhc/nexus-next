@@ -51,8 +51,8 @@ fn vault_grant(grant: &str) -> Option<(String, String)> {
 pub(crate) async fn vault_overview<C: Ctl>(ctl: &C) -> Result<Value, Error> {
     let devices = roster_devices(ctl).await?;
     let admin = self_is_admin(&devices);
-    let entries = match crate::management::call_local(ctl, CtlRequest::VaultList).await? {
-        CtlResponse::VaultList(list) => list,
+    let entries = match crate::management::call_local(ctl, CtlRequest::VaultListV2).await? {
+        CtlResponse::VaultListV2(list) => list,
         _ => return Err(Error::new("unsupported_response", "本机常驻程序没有返回 Vault 条目")),
     };
     let rotate = match crate::management::call_local(ctl, CtlRequest::VaultRotateNeeded { device: None }).await {
@@ -85,11 +85,14 @@ pub(crate) async fn vault_overview<C: Ctl>(ctl: &C) -> Result<Value, Error> {
     Ok(json!({
         "isAdmin": admin,
         "devices": devices.iter().map(|d| json!({ "name": d.report.name, "isSelf": d.is_self })).collect::<Vec<_>>(),
-        "entries": entries.iter().map(|e| json!({
-            "name": e.name,
-            "version": e.version,
-            "updatedAt": e.updated_at.0,
-            "devices": e.devices,
+        "entries": entries.iter().map(|v| json!({
+            "name": v.info.name,
+            "version": v.info.version,
+            "updatedAt": v.info.updated_at.0,
+            "devices": v.info.devices,
+            // R138：需本人签名释放与签名限时放行的上限。
+            "signedRelease": v.policy.signed,
+            "maxTtlMs": v.policy.max_ttl_ms,
         })).collect::<Vec<_>>(),
         "agents": agents,
         "rotateNeeded": rotate.map(|items| items.into_iter().map(|i| json!({
@@ -110,7 +113,7 @@ pub(crate) async fn vault_audit<C: Ctl>(ctl: &C) -> Result<Value, Error> {
         .map(|d| (d.report.node_id.to_string(), d.report.name))
         .collect();
     let rows: Vec<Value> = records.into_iter().rev()
-        .filter(|r| matches!(r.event.capability.as_str(), "vault.read" | "vault.grant" | "vault.revoke"))
+        .filter(|r| matches!(r.event.capability.as_str(), "vault.read" | "vault.grant" | "vault.revoke" | "vault.policy"))
         .take(AUDIT_SHOW)
         .map(|r| {
             let principal = match &r.event.principal {

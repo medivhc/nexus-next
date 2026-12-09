@@ -12,6 +12,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- 签名审批（R137）：用强生物识别解锁 Keystore 里的审批签名密钥。 -->
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
     <!-- 后台保活引导（R143）：允许引导用户将 Nexus 加入系统电池优化白名单。 -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <queries>
@@ -60,6 +62,12 @@
             android:name=".SecurityOverviewActivity"
             android:exported="false"
             android:label="Agent 审批与 Vault" />
+        <!-- 签名审批（R137、R138）：登记签名审批设备；通知上需本人签名的审批单在这里经生物识别签名。 -->
+        <activity
+            android:name=".SignedApprovalActivity"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:label="签名审批" />
         <service android:name=".NexusVpnService"
             android:exported="false"
             android:permission="android.permission.BIND_VPN_SERVICE"

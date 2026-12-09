@@ -15,6 +15,7 @@ on:
       - tools/android_enrollment_e2e.py
       - tools/android_security_overview_e2e.py
       - crates/nexus-android/src/security_overview.rs
+      - crates/nexus-android/src/signed_approval.rs
       - tools/linux_remote_management_e2e.py
       - android/**
       - crates/nexus-cli/tests/service_health.rs
@@ -207,7 +208,7 @@ jobs:
           security_overview=0
           if [[ "$IS_PULL_REQUEST" == true ]] &&
              git diff --name-only HEAD^1 HEAD > target/product-v1-security-changed.txt &&
-             grep -Exq 'tools/android_security_overview_e2e\.py|android/src/link/bewith/nexus/SecurityOverviewActivity\.java|crates/nexus-android/src/security_overview\.rs' target/product-v1-security-changed.txt; then
+             grep -Exq 'tools/android_security_overview_e2e\.py|android/src/link/bewith/nexus/SecurityOverviewActivity\.java|android/src/link/bewith/nexus/SignedApprovalActivity\.java|android/src/link/bewith/nexus/ApprovalNotifier\.java|crates/nexus-android/src/signed_approval\.rs' target/product-v1-security-changed.txt; then
             {
               cargo test --locked -p nexus-android --lib vault_summary &&
               # The earlier cases on this dedicated emulator leave Nexus installed; the M7 case insists on a clean app.

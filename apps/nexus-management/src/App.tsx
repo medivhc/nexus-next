@@ -18,11 +18,12 @@ import { Overview } from "./Overview";
 import { VaultPanel } from "./VaultPanel";
 import { QuestionsPanel } from "./QuestionsPanel";
 import { NetworkSettings } from "./NetworkSettings";
+import { SignedApprovalPanel } from "./SignedApprovalPanel";
 import { Response, useRequest } from "./shared/request";
 import { BrandMark, NavIcon, ThemeToggle } from "./shared/ui";
 import { useTheme } from "./theme";
 
-type Tab = "overview" | "devices" | "terminal" | "managed" | "enrollment" | "connectivity" | "proxy" | "flows" | "rules" | "dns" | "vault" | "questions" | "network";
+type Tab = "overview" | "devices" | "terminal" | "managed" | "enrollment" | "connectivity" | "proxy" | "flows" | "rules" | "dns" | "vault" | "questions" | "signed" | "network";
 type Section = { title: string; pages: { id: Tab; title: string }[] };
 // R163：七大分区（docs/design/DESIGN.md §5.1），页面按钮名称沿用旧标签页。
 const sections: Section[] = [
@@ -31,7 +32,7 @@ const sections: Section[] = [
   { title: "路由与分流", pages: [{ id: "rules", title: "规则诊断" }, { id: "dns", title: "DNS 规则" }, { id: "proxy", title: "代理订阅" }] },
   { title: "连接与诊断", pages: [{ id: "flows", title: "实际连接" }] },
   { title: "跨节点管理", pages: [{ id: "managed", title: "跨节点管理" }] },
-  { title: "安全与凭据", pages: [{ id: "enrollment", title: "入网审批" }, { id: "questions", title: "agent 提问" }, { id: "vault", title: "Vault" }] },
+  { title: "安全与凭据", pages: [{ id: "enrollment", title: "入网审批" }, { id: "questions", title: "agent 提问" }, { id: "signed", title: "签名审批" }, { id: "vault", title: "Vault" }] },
   { title: "网络设置", pages: [{ id: "network", title: "网络参数" }, { id: "connectivity", title: "连通韧性" }] },
 ];
 
@@ -96,6 +97,7 @@ function initialTab(): Tab {
     case "#enrollment": return "enrollment";
     case "#devices": return "devices";
     case "#questions": return "questions";
+    case "#signed-approval": return "signed";
     default: return "overview";
   }
 }
@@ -220,6 +222,7 @@ export function App() {
         {visited.has("rules") && <div hidden={tab !== "rules"}><Rules /></div>}
         {visited.has("vault") && <div hidden={tab !== "vault"}><VaultPanel refresh={refresh} /></div>}
         {visited.has("questions") && <div hidden={tab !== "questions"}><QuestionsPanel refresh={refresh} active={tab === "questions"} /></div>}
+        {visited.has("signed") && <div hidden={tab !== "signed"}><SignedApprovalPanel refresh={refresh} active={tab === "signed"} /></div>}
         {visited.has("network") && <div hidden={tab !== "network"}><NetworkSettings refresh={refresh} onConnectivity={() => selectTab("connectivity")} /></div>}
       </main>
     </div>

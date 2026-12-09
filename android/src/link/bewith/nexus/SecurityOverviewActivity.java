@@ -80,6 +80,16 @@ public final class SecurityOverviewActivity extends Activity {
         approvalList.setOrientation(LinearLayout.VERTICAL);
         content.addView(approvalList);
 
+        Button signedApproval = new Button(this);
+        signedApproval.setText("签名审批（本人签名确认）");
+        signedApproval.setContentDescription("r137_signed_open");
+        signedApproval.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                startActivity(new android.content.Intent(SecurityOverviewActivity.this, SignedApprovalActivity.class));
+            }
+        });
+        content.addView(signedApproval);
+
         title(content, "Vault 只读摘要");
         vaultSummary = new TextView(this);
         vaultSummary.setContentDescription("m7_vault_summary");

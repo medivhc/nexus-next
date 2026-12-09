@@ -9,8 +9,11 @@ use nexus_core_proto::vault as crypto_vault;
 use nexus_core_proto::{NodeId, PublicKey, SecretKey};
 use nexus_fabric::Transport;
 use nexus_sys::System;
+use nexus_core_proto::approval::SignRequirement;
+use nexus_core_proto::vault::ReleasePolicy;
 use nexus_wire::{
-    AgentCredential, ErrorCode, Request, Response, VaultCipherEntry, VaultEntryInfo, VaultRotateItem, WireError,
+    AgentCredential, ErrorCode, Request, Response, VaultCipherEntry, VaultCipherEntryV2, VaultEntryInfo, VaultEntryInfoV2,
+    VaultRotateItem, WireError,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,6 +22,8 @@ pub(crate) const KEY_VAULT: &str = "vault-v1";
 /// 成员设备：本机条目来自哪台（已经不是管理设备的）设备。有值时，当前的管理设备可能还不知道本机的某些条目
 /// （用恢复码换了管理设备），`vault sync` 只更新、不删除；新管理设备的清单覆盖本机全部条目后清掉。
 pub(crate) const KEY_VAULT_ADMIN: &str = "vault-admin-v1";
+/// 各条目的释放策略（R138）。单独存放：旧的 Vault 存储格式不变；没有记录的条目是默认策略（不要求签名）。
+pub(crate) const KEY_VAULT_POLICY: &str = "vault-policy-v1";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct VaultStore {
@@ -37,6 +42,47 @@ impl VaultStore {
 }
 
 impl<T: Transport, S: System> Node<T, S> {
+    /// 各条目的释放策略（R138）。
+    pub(crate) fn vault_policies(&self) -> BTreeMap<String, ReleasePolicy> {
+        load(&self.system, KEY_VAULT_POLICY).ok().flatten().unwrap_or_default()
+    }
+
+    pub(crate) fn vault_policy(&self, name: &str) -> ReleasePolicy {
+        self.vault_policies().get(name).copied().unwrap_or_default()
+    }
+
+    fn set_vault_policy(&self, name: &str, policy: Option<ReleasePolicy>) -> Result<(), WireError> {
+        let mut all = self.vault_policies();
+        match policy {
+            Some(p) if p != ReleasePolicy::default() => {
+                all.insert(name.to_string(), p);
+            }
+            _ => {
+                all.remove(name);
+            }
+        }
+        save(&self.system, KEY_VAULT_POLICY, &all).map_err(internal)
+    }
+
+    /// 把一条（按对端加密好的）条目推给一台设备。标了签名释放的条目只用 `VaultPushV2`：旧设备不认识签名要求，
+    /// 不能拿到秘密，退回去擦除它手里可能有的旧副本（R138）。
+    async fn vault_push_to(&self, dev: &nexus_core_proto::roster::Device, name: &str, entry: Option<VaultCipherEntry>, policy: ReleasePolicy) {
+        let send = |body: Request| async move {
+            tokio::time::timeout(crate::REQUEST_TIMEOUT, self.request(dev, body, None)).await.ok().and_then(|r| r.ok()).map(|(r, _)| r)
+        };
+        if !policy.signed {
+            // 收到旧格式推送的设备同时清掉本地的签名释放策略（见 handle_vault_push）。
+            let _ = send(Request::VaultPush { name: name.to_string(), entry }).await;
+            return;
+        }
+        match send(Request::VaultPushV2 { name: name.to_string(), entry: entry.clone(), policy }).await {
+            Some(Response::Error(e)) if e.code == ErrorCode::UnsupportedVersion => {
+                let _ = send(Request::VaultPush { name: name.to_string(), entry: None }).await;
+            }
+            _ => {}
+        }
+    }
+
     fn save_vault(&self) -> Result<(), WireError> {
         save(&self.system, KEY_VAULT, &*self.vault.borrow()).map_err(internal)
     }
@@ -68,8 +114,16 @@ impl<T: Transport, S: System> Node<T, S> {
         let mut unreachable = Vec::new();
         let mut changed = false;
         for dev in roster.devices.iter().filter(|d| d.node_id != self.me()) {
-            let entries = match self.request(dev, Request::VaultPull, None).await {
-                Ok((Response::VaultEntries(entries), _)) => entries,
+            let reply = match self.request(dev, Request::VaultPullV2, None).await {
+                Ok((Response::Error(e), _)) if e.code == ErrorCode::UnsupportedVersion => self.request(dev, Request::VaultPull, None).await,
+                other => other,
+            };
+            let (entries, policies): (Vec<VaultCipherEntry>, BTreeMap<String, ReleasePolicy>) = match reply {
+                Ok((Response::VaultEntriesV2(list), _)) => {
+                    let policies = list.iter().map(|v| (v.entry.name.clone(), v.policy)).collect();
+                    (list.into_iter().map(|v| v.entry).collect(), policies)
+                }
+                Ok((Response::VaultEntries(entries), _)) => (entries, BTreeMap::new()),
                 _ => {
                     unreachable.push(dev.name.clone());
                     continue;
@@ -92,6 +146,7 @@ impl<T: Transport, S: System> Node<T, S> {
                     e.devices.push(me_name.clone());
                     e.devices.sort();
                 }
+                self.set_vault_policy(&e.name, policies.get(&e.name).copied())?;
                 let mut store = self.vault.borrow_mut();
                 store.exposed_to.entry(e.name.clone()).or_default().extend(e.devices.iter().cloned());
                 store.entries.insert(e.name.clone(), e);
@@ -179,10 +234,14 @@ impl<T: Transport, S: System> Node<T, S> {
         name: String,
         value: Vec<u8>,
         devices: Vec<String>,
+        policy: Option<ReleasePolicy>,
         agent: Option<&AgentCredential>,
     ) -> Result<VaultEntryInfo, WireError> {
         if agent.is_some() {
             return Err(err(ErrorCode::Denied, "agent 不能写入或修改 Vault 条目"));
+        }
+        if let Some(p) = &policy {
+            p.validate().map_err(|m| err(ErrorCode::InvalidInput, m))?;
         }
         let _root = self.admin_key()?;
         let roster = self.roster().ok_or_else(|| err(ErrorCode::InvalidState, "本机没有名册"))?;
@@ -206,7 +265,51 @@ impl<T: Transport, S: System> Node<T, S> {
             }
             authorized.insert(d);
         }
-        self.vault_store_and_push(name, value, authorized, true).await
+        // 不给策略时（轮换秘密）沿用条目原来的策略。
+        let policy = policy.unwrap_or_else(|| self.vault_policy(&name));
+        self.vault_store_and_push(name, value, authorized, true, policy).await
+    }
+
+    /// 管理设备改一条条目的释放策略（R138）：本机解开后按新策略重新推送（版本 +1）。
+    pub(crate) async fn vault_policy_set(
+        &self,
+        name: String,
+        policy: ReleasePolicy,
+        version: u64,
+        agent: Option<&AgentCredential>,
+    ) -> Result<VaultEntryInfo, WireError> {
+        if agent.is_some() {
+            return Err(err(ErrorCode::Denied, "agent 不能修改 Vault 条目的释放策略"));
+        }
+        policy.validate().map_err(|m| err(ErrorCode::InvalidInput, m))?;
+        let root = self.admin_key()?;
+        let roster = self.roster().ok_or_else(|| err(ErrorCode::InvalidState, "本机没有名册"))?;
+        let entry = self.vault.borrow().entries.get(&name).cloned()
+            .ok_or_else(|| err(ErrorCode::NotFound, format!("没有 Vault 条目 {name}")))?;
+        if entry.version != version {
+            return Err(err(ErrorCode::InvalidState, "Vault 条目已经变了，请刷新后重新操作"));
+        }
+        if self.vault_policy(&name) == policy {
+            return Err(err(ErrorCode::InvalidInput, "释放策略没有变化"));
+        }
+        let self_secret = self.vault_shared_secret(&root, &PublicKey(self.me().0))?;
+        let value = crypto_vault::open(&self_secret, &name, &entry.sealed)
+            .ok_or_else(|| internal(format!("Vault 条目 {name} 密文校验失败")))?;
+        let authorized: BTreeSet<String> = entry.devices.iter().cloned().collect();
+        let info = self.vault_store_and_push(name.clone(), value, authorized, false, policy).await?;
+        let me_name = self.me_name();
+        self.audit(
+            &roster,
+            &AuditEvent {
+                at: self.system.now(),
+                peer: self.me(),
+                principal: PrincipalRef::Device(self.me()),
+                capability: "vault.policy".into(),
+                resource: format!("{me_name}/vault/{name}"),
+                outcome: Outcome::Allow,
+            },
+        );
+        Ok(info)
     }
 
     /// 管理设备改一条条目的授权设备（R157）：不需要重新输入秘密，本机解开后按新授权集重新加密推送。
@@ -246,7 +349,8 @@ impl<T: Transport, S: System> Node<T, S> {
         let self_secret = self.vault_shared_secret(&root, &PublicKey(self.me().0))?;
         let value = crypto_vault::open(&self_secret, &name, &entry.sealed)
             .ok_or_else(|| internal(format!("Vault 条目 {name} 密文校验失败")))?;
-        let info = self.vault_store_and_push(name.clone(), value, authorized.clone(), false).await?;
+        let policy = self.vault_policy(&name);
+        let info = self.vault_store_and_push(name.clone(), value, authorized.clone(), false, policy).await?;
         // 审计：资源写成 `<管理设备>/vault/<条目>/<设备>`，每台新增或撤销的设备一条。
         let me_name = self.me_name();
         for (capability, changed) in [("vault.grant", authorized.difference(&before)), ("vault.revoke", before.difference(&authorized))] {
@@ -275,6 +379,7 @@ impl<T: Transport, S: System> Node<T, S> {
         value: Vec<u8>,
         authorized: BTreeSet<String>,
         fresh_secret: bool,
+        policy: ReleasePolicy,
     ) -> Result<VaultEntryInfo, WireError> {
         let root = self.admin_key()?;
         let roster = self.roster().ok_or_else(|| err(ErrorCode::InvalidState, "本机没有名册"))?;
@@ -312,8 +417,10 @@ impl<T: Transport, S: System> Node<T, S> {
             (entry, prev_devs)
         };
         self.save_vault()?;
+        self.set_vault_policy(&name, Some(policy))?;
 
         // 向本次授权的设备推送按对端设备密钥加密的密文条目；向被移出授权的旧设备推送 None 以擦除其本地密文。
+        // 标了签名释放的条目不推给不认识签名要求的旧设备（R138）。
         for dev in roster.devices.iter().filter(|d| d.node_id != self.me()) {
             if authorized.contains(&dev.name) {
                 let peer_secret = self.vault_shared_secret(&root, &PublicKey(dev.node_id.0))?;
@@ -321,13 +428,9 @@ impl<T: Transport, S: System> Node<T, S> {
                 self.system.random(&mut peer_salt);
                 let mut peer_entry = entry.clone();
                 peer_entry.sealed = crypto_vault::seal(&peer_secret, &name, peer_salt, &value);
-                let _ = self
-                    .request(dev, Request::VaultPush { name: name.clone(), entry: Some(peer_entry) }, None)
-                    .await;
+                self.vault_push_to(dev, &name, Some(peer_entry), policy).await;
             } else if prev_devices.contains(&dev.name) {
-                let _ = self
-                    .request(dev, Request::VaultPush { name: name.clone(), entry: None }, None)
-                    .await;
+                self.vault_push_to(dev, &name, None, ReleasePolicy::default()).await;
             }
         }
 
@@ -356,11 +459,14 @@ impl<T: Transport, S: System> Node<T, S> {
         let assertion = Assertion { target: self.me(), action: action.clone(), issued_at: self.system.now(), nonce };
         let signature = assertion.sign(&SecretKey::from_seed(agent.secret));
         let principal = Principal::Agent { cert: agent.cert.clone(), assertion, signature };
-        match self.gate(&roster, self.me(), &principal, &action)? {
+        // 标了需本人签名释放的条目（R138）：每次都要签名放行，限时放行不超过条目的上限。
+        let policy = self.vault_policy(name);
+        let force = policy.signed.then_some(SignRequirement { max_ttl_ms: policy.max_ttl_ms });
+        match self.gate_with(&roster, self.me(), &principal, &action, force.as_ref())? {
             crate::approval::Gate::Allow => {}
             crate::approval::Gate::Ask => {
-                let detail = format!("读取 Vault 条目 {name}");
-                self.wait_approval(self.me(), &principal, &action, detail, crate::ctl_reason()).await?;
+                let detail = if policy.signed { format!("读取 Vault 条目 {name}（需本人签名释放）") } else { format!("读取 Vault 条目 {name}") };
+                self.wait_approval_with(self.me(), &principal, &action, detail, crate::ctl_reason(), force).await?;
             }
         }
         Ok(PrincipalRef::Agent { id: agent.cert.cert.agent, label: agent.cert.cert.label.clone() })
@@ -415,6 +521,19 @@ impl<T: Transport, S: System> Node<T, S> {
         Ok(out)
     }
 
+    /// 同 [`Self::vault_list`]，带上释放策略（R138）。
+    pub(crate) fn vault_list_v2(&self, agent: Option<&AgentCredential>) -> Result<Vec<VaultEntryInfoV2>, WireError> {
+        let policies = self.vault_policies();
+        Ok(self
+            .vault_list(agent)?
+            .into_iter()
+            .map(|info| {
+                let policy = policies.get(&info.name).copied().unwrap_or_default();
+                VaultEntryInfoV2 { info, policy }
+            })
+            .collect())
+    }
+
     /// 在管理设备上删除一条秘密，并通知曾持有它的设备擦除。
     pub(crate) async fn vault_rm(&self, name: &str, agent: Option<&AgentCredential>) -> Result<(), WireError> {
         if agent.is_some() {
@@ -436,6 +555,7 @@ impl<T: Transport, S: System> Node<T, S> {
             old
         };
         self.save_vault()?;
+        self.set_vault_policy(name, None)?;
         for dev in roster.devices.iter().filter(|d| d.node_id != self.me() && removed.devices.contains(&d.name)) {
             let _ = self
                 .request(dev, Request::VaultPush { name: name.to_string(), entry: None }, None)
@@ -455,7 +575,35 @@ impl<T: Transport, S: System> Node<T, S> {
             self.vault_collect().await?;
             return self.vault_list(None);
         }
-        match self.request(&admin, Request::VaultPull, None).await {
+        // 先用带策略的同步（R138）；旧的管理设备不认识时退回旧的（它没有签名释放的条目）。
+        let reply = match self.request(&admin, Request::VaultPullV2, None).await {
+            Ok((Response::Error(e), _)) if e.code == ErrorCode::UnsupportedVersion => self.request(&admin, Request::VaultPull, None).await,
+            other => other,
+        };
+        let reply = match reply {
+            Ok((Response::VaultEntriesV2(list), minor)) => {
+                let mut policies = BTreeMap::new();
+                let entries = list
+                    .into_iter()
+                    .map(|v| {
+                        policies.insert(v.entry.name.clone(), v.policy);
+                        v.entry
+                    })
+                    .collect();
+                for (n, p) in policies {
+                    self.set_vault_policy(&n, Some(p))?;
+                }
+                Ok((Response::VaultEntries(entries), minor))
+            }
+            Ok((Response::VaultEntries(entries), minor)) => {
+                for e in &entries {
+                    self.set_vault_policy(&e.name, None)?;
+                }
+                Ok((Response::VaultEntries(entries), minor))
+            }
+            other => other,
+        };
+        match reply {
             Ok((Response::VaultEntries(entries), _)) => {
                 // 管理设备换过（恢复码）且新的还没收回本机的条目时，只更新、不删除，免得按它更短的清单丢掉条目。
                 let merge_only = self.vault_prev_admin().is_some_and(|prev| prev != admin.node_id);
@@ -557,6 +705,7 @@ impl<T: Transport, S: System> Node<T, S> {
         let (Ok(root), Some(roster)) = (self.admin_key(), self.roster()) else { return };
         let Ok(self_secret) = self.vault_shared_secret(&root, &PublicKey(self.me().0)) else { return };
         let entries: Vec<VaultCipherEntry> = self.vault.borrow().entries.values().cloned().collect();
+        let policies = self.vault_policies();
         for dev in roster.devices.iter().filter(|d| d.node_id != self.me() && !skip.iter().any(|s| s == &d.name)) {
             let Ok(peer_secret) = self.vault_shared_secret(&root, &PublicKey(dev.node_id.0)) else { continue };
             for e in entries.iter().filter(|e| e.devices.iter().any(|d| d == &dev.name)) {
@@ -565,17 +714,22 @@ impl<T: Transport, S: System> Node<T, S> {
                 self.system.random(&mut salt);
                 let mut peer_entry = e.clone();
                 peer_entry.sealed = crypto_vault::seal(&peer_secret, &e.name, salt, &plain);
-                let _ = tokio::time::timeout(
-                    crate::REQUEST_TIMEOUT,
-                    self.request(dev, Request::VaultPush { name: e.name.clone(), entry: Some(peer_entry) }, None),
-                )
-                .await;
+                let policy = policies.get(&e.name).copied().unwrap_or_default();
+                self.vault_push_to(dev, &e.name, Some(peer_entry), policy).await;
             }
         }
     }
 
-    /// 处理来自管理设备的 `Request::VaultPush`。
+    /// 处理来自管理设备的 `Request::VaultPush`：旧格式的推送不带策略，本地的签名释放策略清掉。
     pub(crate) fn handle_vault_push(&self, peer: NodeId, name: String, entry: Option<VaultCipherEntry>) -> Response {
+        self.handle_vault_push_v2(peer, name, entry, ReleasePolicy::default())
+    }
+
+    /// 处理 `Request::VaultPushV2`（R138）：连同释放策略保存。先存策略再存秘密，不会有一刻没有策略。
+    pub(crate) fn handle_vault_push_v2(&self, peer: NodeId, name: String, entry: Option<VaultCipherEntry>, policy: ReleasePolicy) -> Response {
+        if let Err(m) = policy.validate() {
+            return Response::Error(err(ErrorCode::InvalidInput, m));
+        }
         let Some(roster) = self.roster() else {
             return Response::Error(err(ErrorCode::Denied, "本机还没有加入任何网络"));
         };
@@ -584,6 +738,10 @@ impl<T: Transport, S: System> Node<T, S> {
             return Response::Error(err(ErrorCode::Denied, "只有管理设备可以推送 Vault 条目"));
         }
         let me_name = self.me_name();
+        let keep = entry.as_ref().is_some_and(|e| e.devices.iter().any(|d| d == &me_name));
+        if let Err(e) = self.set_vault_policy(&name, keep.then_some(policy)) {
+            return Response::Error(e);
+        }
         {
             let mut store = self.vault.borrow_mut();
             match entry {
@@ -601,8 +759,27 @@ impl<T: Transport, S: System> Node<T, S> {
         Response::Ok
     }
 
-    /// 处理来自成员设备的 `Request::VaultPull`：只返回授权给该对端设备的密文条目，并逐条记审计。
+    /// 处理来自成员设备的 `Request::VaultPull`：不含标了签名释放的条目（旧设备不认识签名要求，R138）。
     pub(crate) fn handle_vault_pull(&self, peer: NodeId) -> Response {
+        self.handle_vault_pull_inner(peer, false)
+    }
+
+    /// 处理 `Request::VaultPullV2`（R138）：连同释放策略。
+    pub(crate) fn handle_vault_pull_v2(&self, peer: NodeId) -> Response {
+        self.handle_vault_pull_inner(peer, true)
+    }
+
+    /// 只返回授权给该对端设备的密文条目，并逐条记审计。
+    fn handle_vault_pull_inner(&self, peer: NodeId, v2: bool) -> Response {
+        let policies = self.vault_policies();
+        let policy_of = |n: &str| policies.get(n).copied().unwrap_or_default();
+        let wrap = |entries: Vec<VaultCipherEntry>| -> Response {
+            if v2 {
+                Response::VaultEntriesV2(entries.into_iter().map(|e| VaultCipherEntryV2 { policy: policy_of(&e.name), entry: e }).collect())
+            } else {
+                Response::VaultEntries(entries)
+            }
+        };
         let Some(roster) = self.roster() else {
             return Response::Error(err(ErrorCode::Denied, "本机还没有加入任何网络"));
         };
@@ -613,11 +790,12 @@ impl<T: Transport, S: System> Node<T, S> {
             // 管理设备来收回条目（恢复码换了管理设备之后）：交出本机持有的密文，
             // 它们是按本机和根密钥协商的密钥加密的，管理设备用根私钥就能解开。
             if peer_dev.role == DeviceRole::Admin {
-                let entries: Vec<VaultCipherEntry> = self.vault.borrow().entries.values().cloned().collect();
+                let entries: Vec<VaultCipherEntry> =
+                    self.vault.borrow().entries.values().filter(|e| v2 || !policy_of(&e.name).signed).cloned().collect();
                 for e in &entries {
                     self.audit_vault(peer, PrincipalRef::Device(peer), &e.name, Outcome::Allow);
                 }
-                return Response::VaultEntries(entries);
+                return wrap(entries);
             }
             return Response::Error(err(ErrorCode::Denied, "只有管理设备可以提供 Vault 同步"));
         };
@@ -640,6 +818,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 .entries
                 .values()
                 .filter(|e| e.devices.iter().any(|d| d == &peer_name))
+                .filter(|e| v2 || !policy_of(&e.name).signed)
                 .cloned()
                 .collect()
         };
@@ -656,6 +835,6 @@ impl<T: Transport, S: System> Node<T, S> {
         for e in &entries {
             self.audit_vault(peer, PrincipalRef::Device(peer), &e.name, Outcome::Allow);
         }
-        Response::VaultEntries(entries)
+        wrap(entries)
     }
 }

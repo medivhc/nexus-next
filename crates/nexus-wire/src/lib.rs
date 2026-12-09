@@ -21,7 +21,7 @@ pub use service_health::{ServiceHealth, ServiceHealthCheck, ServiceHealthError, 
 /// 规则见 docs/protocol.md。
 pub const WIRE_VERSION: u16 = 19;
 /// 次版本：同一主版本内只增加请求、回应和错误码，已有的编码不变（M7.1）。
-pub const WIRE_MINOR: u16 = 21;
+pub const WIRE_MINOR: u16 = 23;
 /// 单帧上限。超过即视为协议错误。
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -260,6 +260,71 @@ pub enum Request {
     QuestionList,
     /// 回答或拒答这台设备上的一个问题。回应 `QuestionAnswered`；已有结局时为 `InvalidState`。
     QuestionAnswer { id: String, reply: nexus_core_proto::question::Reply },
+    /// 硬件签名审批（19.23，R137）：列出等待裁决的审批单，并标出哪些要本人签名确认。调用者资格同 `ApprovalList`。
+    /// 回应 `ApprovalsV2`。旧设备回应 `UnsupportedVersion`，调用方退回 `ApprovalList`（旧设备没有签名审批单）。
+    /// 网页节点不参与签名审批，不编译它们。
+    #[cfg(not(target_arch = "wasm32"))]
+    ApprovalListV2,
+    /// 用签名审批设备的硬件密钥签过名的裁决（R137）。目标设备按自己的审批单重建签名内容
+    /// （[`nexus_core_proto::signed_approval::VerdictStatement`]）验签，通过才生效。只接受以设备身份发来、
+    /// 登记为签名审批设备的审批设备。回应 `ApprovalDecided`。
+    #[cfg(not(target_arch = "wasm32"))]
+    ApprovalDecideSigned {
+        id: String,
+        decision: nexus_core_proto::approval::Decision,
+        signed_at: Timestamp,
+        not_after: Timestamp,
+        /// DER 编码的 ECDSA P-256 签名。
+        signature: Vec<u8>,
+    },
+    /// 把发来请求的设备登记为这台设备的签名审批设备（R137），已登记的换成新密钥。只接受以设备身份发来的审批设备。回应 `Ok`。
+    #[cfg(not(target_arch = "wasm32"))]
+    ApprovalSignerEnroll(nexus_core_proto::signed_approval::SignerEnrollment),
+    /// 取消发来请求的设备在这台设备上的签名审批登记（R137）。回应 `Ok`。
+    #[cfg(not(target_arch = "wasm32"))]
+    ApprovalSignerRemove,
+    /// 带释放策略的 Vault 推送（R138）：与 `VaultPush` 相同，另带“需本人签名释放”的策略。
+    /// 标了签名释放的条目只用它推送；旧设备回应 `UnsupportedVersion` 时**不退回** `VaultPush`（旧设备不认识签名要求，
+    /// 拿到秘密就会无签名释放），这台设备拿不到这条秘密。
+    #[cfg(not(target_arch = "wasm32"))]
+    VaultPushV2 { name: String, entry: Option<VaultCipherEntry>, policy: nexus_core_proto::vault::ReleasePolicy },
+    /// 带释放策略的 Vault 同步（R138）。回应 `VaultEntriesV2`。旧的 `VaultPull` 的回应里不含标了签名释放的条目。
+    #[cfg(not(target_arch = "wasm32"))]
+    VaultPullV2,
+    // 网页节点的占位（19.23）：上面 cfg 掉的 6 个变体，让之后追加的变体在网页节点上序号一致。
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad11,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad12,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad13,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad14,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad15,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad16,
+}
+
+/// 一张审批单和它是否要本人签名确认（19.23，R137）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalInfoV2 {
+    pub info: ApprovalInfo,
+    /// 有值时只接受登记的签名审批设备的签名裁决；`max_ttl_ms` 是限时放行的上限（0 为只能单次放行）。
+    pub signature: Option<nexus_core_proto::approval::SignRequirement>,
+}
+
+/// 一条带释放策略的 Vault 密文条目（19.23，R138）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultCipherEntryV2 {
+    pub entry: VaultCipherEntry,
+    pub policy: nexus_core_proto::vault::ReleasePolicy,
 }
 
 /// 一个等待本人回答的问题，给审批设备看（R139）。
@@ -662,6 +727,13 @@ impl Request {
                 TrafficClass::Interactive
             }
             Request::QuestionList | Request::QuestionAnswer { .. } => TrafficClass::Interactive,
+            #[cfg(not(target_arch = "wasm32"))]
+            Request::ApprovalListV2
+            | Request::ApprovalDecideSigned { .. }
+            | Request::ApprovalSignerEnroll(_)
+            | Request::ApprovalSignerRemove
+            | Request::VaultPushV2 { .. }
+            | Request::VaultPullV2 => TrafficClass::Interactive,
             #[cfg(target_arch = "wasm32")]
             _ => TrafficClass::Interactive,
         }
@@ -1039,6 +1111,19 @@ pub enum Response {
     Questions(Vec<QuestionInfo>),
     /// 见 [`Request::QuestionAnswer`]：回答生效后的结局。
     QuestionAnswered { id: String, outcome: nexus_core_proto::question::QuestionOutcome },
+    /// 见 [`Request::ApprovalListV2`]（19.23，R137）。
+    #[cfg(not(target_arch = "wasm32"))]
+    ApprovalsV2(Vec<ApprovalInfoV2>),
+    /// 见 [`Request::VaultPullV2`]（19.23，R138）。
+    #[cfg(not(target_arch = "wasm32"))]
+    VaultEntriesV2(Vec<VaultCipherEntryV2>),
+    // 网页节点的占位（19.23）。
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad7,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1389,6 +1474,61 @@ pub enum CtlRequest {
     QuestionList { node: Option<String> },
     /// 回答或拒答一个问题（R139）。回应 `QuestionAnswered`。agent 不能用。
     QuestionAnswer { node: Option<String>, id: String, reply: nexus_core_proto::question::Reply },
+    /// 列出待审批单并标出要本人签名的（R137）；不给设备时问遍。回应 `ApprovalsV2`。agent 不能用。
+    ApprovalListV2 { node: Option<String> },
+    /// 提交一份签名裁决（R137）：签名在本机之外完成（手机 Keystore，或测试里的软件密钥），本机只转交。
+    /// `node` 是审批单所在的设备。回应 `ApprovalDecided`。agent 不能用。
+    ApprovalDecideSigned {
+        node: String,
+        id: String,
+        decision: nexus_core_proto::approval::Decision,
+        signed_at: Timestamp,
+        not_after: Timestamp,
+        signature: Vec<u8>,
+    },
+    /// 准备一份签名裁决（R137）：找到审批单（`node` 为空时问遍），按它和本机身份生成要签名的字节。
+    /// 签名在本机之外完成，之后用 `ApprovalDecideSigned` 提交。回应 `ApprovalSignPayload`。agent 不能用。
+    ApprovalSignPrepare { node: Option<String>, id: String, decision: nexus_core_proto::approval::Decision },
+    /// 把本机登记为签名审批设备（R137）：发给 `nodes`（空为问遍名册里的设备；本机也算）。回应 `SignerEnrolled`。agent 不能用。
+    SignerEnroll { enrollment: nexus_core_proto::signed_approval::SignerEnrollment, nodes: Vec<String> },
+    /// 取消本机的签名审批登记（R137）：发给 `nodes`（空为问遍）。回应 `SignerEnrolled`。agent 不能用。
+    SignerUnenroll { nodes: Vec<String> },
+    /// 本机登记的签名审批设备（R137）。回应 `Signers`。agent 不能用。
+    SignerList,
+    /// 在本机移除一台设备的签名审批登记（R137）。回应 `Signers`。agent 不能用。
+    SignerRemove { device: String },
+    /// 本机是否接受软件密钥登记（仅测试，默认关）；`on` 为空时只查询。回应 `Signers`。agent 不能用。
+    SignerAllowSoftware { on: Option<bool> },
+    /// 管理设备设置 Vault 条目的释放策略（R138）：重新推送；`version` 必须是界面看到的版本。回应 `VaultPut`。agent 不能用。
+    VaultPolicySet { name: String, policy: nexus_core_proto::vault::ReleasePolicy, version: u64 },
+    /// 本机可见的 Vault 条目连同释放策略（R138）。回应 `VaultListV2`。
+    VaultListV2,
+    /// 同 `VaultPut`，可同时设置释放策略（R138）；`policy` 为空时沿用条目原来的策略。回应 `VaultPut`。agent 不能用。
+    VaultPutV2 { name: String, value: Vec<u8>, devices: Vec<String>, policy: Option<nexus_core_proto::vault::ReleasePolicy> },
+}
+
+/// 一台登记的签名审批设备（R137），给人看。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignerInfo {
+    pub device: String,
+    pub kind: nexus_core_proto::signed_approval::SignerKind,
+    pub label: String,
+    pub enrolled_at: Timestamp,
+}
+
+/// 登记或取消登记的结果（R137）：每台设备一行。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignerEnrollResult {
+    pub node: String,
+    /// `None` 为成功，否则是失败原因。
+    pub error: Option<WireError>,
+}
+
+/// 带释放策略的 Vault 条目摘要（R138）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultEntryInfoV2 {
+    pub info: VaultEntryInfo,
+    pub policy: nexus_core_proto::vault::ReleasePolicy,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1627,6 +1767,23 @@ pub enum CtlResponse {
     },
     Questions { questions: Vec<QuestionInfo>, unreachable: Vec<String> },
     QuestionAnswered { node: String, id: String, outcome: nexus_core_proto::question::QuestionOutcome },
+    /// 见 [`CtlRequest::ApprovalListV2`]（R137）。
+    ApprovalsV2 { approvals: Vec<ApprovalInfoV2>, unreachable: Vec<String> },
+    /// 见 [`CtlRequest::ApprovalSignPrepare`]（R137）：`message` 是要签名的字节（域前缀加规范编码）。
+    ApprovalSignPayload {
+        node: String,
+        approval: ApprovalInfoV2,
+        decision: nexus_core_proto::approval::Decision,
+        signed_at: Timestamp,
+        not_after: Timestamp,
+        message: Vec<u8>,
+    },
+    /// 见 [`CtlRequest::SignerEnroll`]（R137）。
+    SignerEnrolled(Vec<SignerEnrollResult>),
+    /// 本机的签名审批设备与是否接受软件密钥（R137）。
+    Signers { signers: Vec<SignerInfo>, allow_software: bool },
+    /// 见 [`CtlRequest::VaultListV2`]（R138）。
+    VaultListV2(Vec<VaultEntryInfoV2>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

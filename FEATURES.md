@@ -136,13 +136,13 @@
 - 推送中继有官方兼容与用户自建两种部署，协议相同；自己编译 APK 的用户可以用自己的 Firebase 项目。
 
 ### R137 生物识别确认的硬件签名审批
-- 状态：待实现
+- 状态：已实现（协议 19.23；`PASS(sim)`、`PASS(real)`（本机多进程，软件密钥扮演手机：未登记/签名不符/无签名裁决被拒并记审计、登记与移除、普通 ask 不受影响，`crates/nexus-cli/tests/signed_approval.rs`）、管理页 `PASS(chromium)`（`apps/nexus-management/tests/signed-approval.test.mjs`）；Android Keystore + BiometricPrompt 流程只在 CI 的 AOSP 编译，“不支持强生物识别不能登记”用例已加入 `tools/android_security_overview_e2e.py`，本地 `NOT_RUN`；真实指纹签名、StrongBox、生物识别变化后失效 `NOT_RUN`（需真机）。见 [功能点与验收](docs/feature-points/agent-phone.md)）
 - 授权可以要求“本人签名确认”：这类审批单只能在登记为签名审批设备的手机上放行，放行必须通过强生物识别，裁决由手机 Keystore 里不可导出的密钥签名，目标设备验签后才放行。
 - 签名覆盖审批单、agent、能力、资源、结局、有效期和时间；无签名、签名不符、网页登录或旧版本客户端的裁决一律不被接受并记审计；旧版本目标节点不认识该要求时按不匹配拒绝。
 - 生物识别信息变化后审批密钥失效，需要重新登记；不支持强生物识别的设备不能登记，界面说明原因。
 
 ### R138 Vault 秘密按本人签名释放
-- 状态：待实现
+- 状态：已实现（协议 19.23；`PASS(sim)`、`PASS(real)`（`vault get` 与 `nexus run --secret`：签名放行后释放、拒绝/超时/验签失败不输出秘密且程序不启动、限时放行不超过条目上限、成员同步保留策略，`crates/nexus-cli/tests/signed_approval.rs`）、管理页开关 `PASS(chromium)`；Android 真机签名释放 `NOT_RUN`。见 [功能点与验收](docs/feature-points/agent-phone.md)）
 - Vault 条目可以标为“需本人签名释放”：agent 经 `nexus vault get` 或 `nexus run --secret` 读取时，每次都要 R137 的签名放行；限时放行不超过条目设定的上限。
 - 拒绝、超时或验签失败时不输出任何秘密内容，`nexus run` 不启动程序，返回结构化错误。
 
