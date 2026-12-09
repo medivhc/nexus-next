@@ -50,7 +50,7 @@ function bridge(fixture) {
     createdAt: now, deadline: now + 90_000, ...extra,
   });
   const state = {
-    questions: fixture === "empty" ? [] : [
+    questions: fixture === "empty" || fixture === "slow" ? [] : [
       q("0000000a", "confirm", "继续部署到 staging 吗？", [], { reason: "发版前确认" }),
       q("0000000b", "single", "部署到哪里？", ["staging", "prod", "canary"]),
       q("0000000c", "multi", "要清理哪些缓存？", ["npm", "cargo", "pip"]),
@@ -86,7 +86,10 @@ function bridge(fixture) {
         reply.ok = false;
         reply.error = error;
       }
-      channel.port1.postMessage(JSON.stringify(reply));
+      const send = () => channel.port1.postMessage(JSON.stringify(reply));
+      // 慢设备：每次读问题都比刷新间隔（3 秒）还久。
+      if (fixture === "slow" && message.request.operation === "question_list") setTimeout(send, 4500);
+      else send();
     };
     window.postMessage("nexus-management-port", location.origin, [channel.port2]);
   });
@@ -173,5 +176,13 @@ test("empty and permission states are explicit", async () => {
   });
   await withPage("#questions", "denied", async (page) => {
     await page.getByRole("alert").filter({ hasText: "不是 home-demo 的审批设备" }).first().waitFor();
+  });
+});
+
+// covers: R139
+test("a read slower than the refresh interval still lands instead of staying on loading forever", async () => {
+  await withPage("#questions", "slow", async (page) => {
+    await page.getByText("现在没有等待回答的问题。").waitFor({ timeout: 12000 });
+    assert.equal((await page.evaluate(() => window.calls.filter((c) => c.operation === "question_list"))).length, 1);
   });
 });

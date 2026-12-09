@@ -302,6 +302,9 @@ button.btn-danger-ghost:hover:not(:disabled) {
 .sidebar nav {
   display: grid;
   gap: 4px;
+  /* 导航项多于一屏时在导航里滚动，底部的主题切换始终可见。 */
+  min-height: 0;
+  overflow-y: auto;
 }
 
 .sidebar nav button {

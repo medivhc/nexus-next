@@ -236,6 +236,11 @@ pub enum Request {
     RecoverySharesOverview {},
     RecoverySharesCreate { threshold: u8, to: Vec<String>, replaces: Option<String>, confirmed: bool },
     RecoverySharesDecide { id: String, requester: String, release: bool, confirmed: bool },
+    /// agent 收件箱（R140）：各设备上本机有权看到的待审批单、问题、agent 会话和最近结局；
+    /// 裁决审批单（只有放行一次、放行 10 分钟、拒绝）；只读查看一个会话（不能输入、不改尺寸）。
+    InboxList {},
+    InboxDecide { node: String, id: String, decision: crate::management_inbox::UiDecision },
+    TerminalWatch { device: String, session: String },
 }
 
 #[derive(Debug, Deserialize)]
@@ -352,6 +357,9 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
             return crate::terminal_bridge::hub().resize(&handle, cols, rows).await;
         }
         Request::TerminalClose { handle } => return crate::terminal_bridge::hub().close(&handle).await,
+        Request::TerminalWatch { device, session } => {
+            return crate::management_inbox::watch(data_dir, ctl, device, session).await;
+        }
         _ => {}
     }
     let request = match request {
@@ -552,6 +560,8 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
         Request::RecoverySharesDecide { id, requester, release, confirmed } => {
             return crate::management_recovery::decide(ctl, id, requester, release, confirmed).await
         }
+        Request::InboxList {} => return crate::management_inbox::list(ctl).await,
+        Request::InboxDecide { node, id, decision } => return crate::management_inbox::decide(ctl, node, id, decision).await,
         Request::VaultRemove { name, expected } => return crate::management_settings::vault_remove(ctl, name, expected).await,
         Request::VaultGrantSet { name, devices, version, expected } => {
             return crate::management_settings::vault_grant_set(ctl, name, devices, version, expected).await
@@ -857,7 +867,8 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
         | Request::TerminalRead { .. }
         | Request::TerminalInput { .. }
         | Request::TerminalResize { .. }
-        | Request::TerminalClose { .. } => unreachable!(),
+        | Request::TerminalClose { .. }
+        | Request::TerminalWatch { .. } => unreachable!(),
         Request::SessionList { device } => CtlRequest::SessionList { node: identifier(device)? },
         Request::SessionKill { device, session } => CtlRequest::SessionKill {
             node: identifier(device)?,

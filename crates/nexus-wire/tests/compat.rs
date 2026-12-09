@@ -208,6 +208,7 @@ fn request_samples() -> Vec<(&'static str, Request)> {
             id: "0a0b0c0d".into(),
             reply: nexus_core_proto::question::Reply::Answer(nexus_core_proto::question::Answer::Multi(vec![0, 2])),
         },
+        Request::Inbox,
     ];
     all.into_iter()
         .map(|r| {
@@ -265,6 +266,7 @@ fn request_samples() -> Vec<(&'static str, Request)> {
                 Request::SessionAttachVerified { .. } => "request.session_attach_verified",
                 Request::QuestionList => "request.question_list",
                 Request::QuestionAnswer { .. } => "request.question_answer",
+                Request::Inbox => "request.inbox",
             };
             (name, r)
         })
@@ -413,6 +415,31 @@ fn response_samples() -> Vec<(&'static str, Response)> {
             id: "0a0b0c0d".into(),
             outcome: nexus_core_proto::question::QuestionOutcome::Answered(nexus_core_proto::question::Answer::Single(1)),
         },
+        Response::Inbox(InboxDigest {
+            approver: Some(InboxApproverView {
+                approvals: Vec::new(),
+                questions: Vec::new(),
+                recent: vec![InboxOutcome {
+                    kind: "approval".into(),
+                    id: "0a0b0c0d".into(),
+                    node: "home".into(),
+                    agent_label: "ci".into(),
+                    agent_id: key(8).public(),
+                    summary: "cargo publish".into(),
+                    outcome: "approved_once".into(),
+                    at: Timestamp(5),
+                }],
+            }),
+            sessions: vec![AgentSessionInfo {
+                node: "home".into(),
+                name: "deploy".into(),
+                agent_label: "ci".into(),
+                agent_id: key(8).public(),
+                clients: 1,
+                created_at: Timestamp(3),
+                size: size(),
+            }],
+        }),
     ];
     all.into_iter()
         .map(|r| {
@@ -451,6 +478,7 @@ fn response_samples() -> Vec<(&'static str, Response)> {
                 Response::SessionAttachedVerified(_) => "response.session_attached_verified",
                 Response::Questions(_) => "response.questions",
                 Response::QuestionAnswered { .. } => "response.question_answered",
+                Response::Inbox(_) => "response.inbox",
             };
             (name, r)
         })

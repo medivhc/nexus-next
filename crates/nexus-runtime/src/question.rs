@@ -42,7 +42,7 @@ impl<T: Transport, S: System> Drop for Asking<'_, T, S> {
         if !self.done {
             let mut st = self.node.questions.borrow_mut();
             st.waiters.remove(&self.id);
-            st.book.cancel(&self.id, "提问方已断开");
+            st.book.cancel(&self.id, "提问方已断开", self.node.system.now());
         }
     }
 }
@@ -59,7 +59,7 @@ fn question_action(me: &str, id: Option<&str>, capability: &str) -> Action {
 }
 
 /// 问题对某个调用者是否可见：没有指定目标审批设备时所有审批者可见；指定了时只有那台设备可见（网页登录看不到）。
-fn visible_to(q: &Question, peer: NodeId, principal: &Principal) -> bool {
+pub(crate) fn visible_to(q: &Question, peer: NodeId, principal: &Principal) -> bool {
     match q.to {
         None => true,
         Some(to) => matches!(principal, Principal::Device) && peer == to,
@@ -176,7 +176,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 _ = server.tx.closed() => {
                     let mut st = self.questions.borrow_mut();
                     st.waiters.remove(&id);
-                    st.book.cancel(&id, "提问方已断开");
+                    st.book.cancel(&id, "提问方已断开", self.system.now());
                     break st.book.outcome(&id).cloned().unwrap_or(QuestionOutcome::Cancelled { reason: "提问方已断开".into() });
                 }
                 changed = epoch.changed() => {
@@ -185,7 +185,7 @@ impl<T: Transport, S: System> Node<T, S> {
                     if changed.is_err() || agent.cert.validate(&current, self.system.now()).is_err() {
                         let mut st = self.questions.borrow_mut();
                         st.waiters.remove(&id);
-                        st.book.cancel(&id, "agent 的授权已撤销或失效");
+                        st.book.cancel(&id, "agent 的授权已撤销或失效", self.system.now());
                         // 名册通道关闭时 changed() 会立刻再次返回：这里一定结束，不空转。
                         break st.book.outcome(&id).cloned().unwrap_or(QuestionOutcome::Cancelled { reason: "agent 的授权已撤销或失效".into() });
                     }

@@ -27,6 +27,16 @@ pub const MAX_NOTE_CHARS: usize = 256;
 pub const MAX_PENDING: usize = 64;
 /// 记住多少张已经有结局的审批单，用来对重复裁决回应「状态冲突」而不是「找不到」。
 pub const MAX_RESOLVED: usize = 256;
+/// 收件箱（R140）里给人看的最近结局，只留这么多条（新的在前）。
+pub const MAX_RECENT: usize = 32;
+
+/// 一张已有结局的审批单，给收件箱看（R140）：单子本身、结局和结案时间。只在内存里。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Closed {
+    pub request: ApprovalRequest,
+    pub resolution: Resolution,
+    pub at: Timestamp,
+}
 
 /// 一张审批单：谁、经由哪台设备、要做什么、为什么。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,6 +148,8 @@ pub struct ApprovalBook {
     pending: BTreeMap<String, ApprovalRequest>,
     /// 已有结局的审批单，按结局先后。只留最近 [`MAX_RESOLVED`] 张。
     resolved: Vec<(String, Resolution)>,
+    /// 最近结案的单子（R140），新的在前，最多 [`MAX_RECENT`] 张。
+    recent: std::collections::VecDeque<Closed>,
     grants: Vec<TempGrant>,
     denials: Vec<TempDenial>,
 }
@@ -175,7 +187,8 @@ impl ApprovalBook {
         }
         let Some(req) = self.pending.get(id) else { return Err(DecideError::NotFound) };
         if now >= req.deadline {
-            self.finish(id, Resolution::Expired);
+            let at = req.deadline;
+            self.finish(id, Resolution::Expired, at);
             return Err(DecideError::AlreadyResolved(Resolution::Expired));
         }
         let resolution = match &decision {
@@ -218,19 +231,24 @@ impl ApprovalBook {
                 until: Timestamp(now.0.saturating_add(*ttl_ms)),
             });
         }
-        self.finish(id, resolution.clone());
+        self.finish(id, resolution.clone(), now);
         Ok(resolution)
     }
 
     /// 把截止时间已到的审批单按超时结案，返回它们。
     pub fn expire(&mut self, now: Timestamp) -> Vec<ApprovalRequest> {
         let due: Vec<String> = self.pending.values().filter(|r| now >= r.deadline).map(|r| r.id.clone()).collect();
-        due.into_iter().filter_map(|id| self.finish(&id, Resolution::Expired)).collect()
+        due.into_iter().filter_map(|id| self.finish(&id, Resolution::Expired, now)).collect()
     }
 
     /// 取消一张还在等待的审批单（发起方断开、凭据失效）。已有结局的不变。
-    pub fn cancel(&mut self, id: &str) -> Option<ApprovalRequest> {
-        self.finish(id, Resolution::Cancelled)
+    pub fn cancel(&mut self, id: &str, now: Timestamp) -> Option<ApprovalRequest> {
+        self.finish(id, Resolution::Cancelled, now)
+    }
+
+    /// 最近结案的审批单（R140 收件箱），新的在前。
+    pub fn recent(&self) -> Vec<Closed> {
+        self.recent.iter().cloned().collect()
     }
 
     /// 是否有仍在有效期内的限时放行覆盖这次访问：同一 agent、同一能力和资源（R97）。
@@ -271,8 +289,10 @@ impl ApprovalBook {
     }
 
     /// 结案：从等待中移到已有结局。只对还在等待的单子生效。
-    fn finish(&mut self, id: &str, resolution: Resolution) -> Option<ApprovalRequest> {
+    fn finish(&mut self, id: &str, resolution: Resolution, at: Timestamp) -> Option<ApprovalRequest> {
         let req = self.pending.remove(id)?;
+        self.recent.push_front(Closed { request: req.clone(), resolution: resolution.clone(), at });
+        self.recent.truncate(MAX_RECENT);
         self.resolved.push((id.to_string(), resolution));
         if self.resolved.len() > MAX_RESOLVED {
             let drop = self.resolved.len() - MAX_RESOLVED;
@@ -308,6 +328,35 @@ mod tests {
             created_at: Timestamp(at),
             deadline: Timestamp(at + DEFAULT_TIMEOUT_MS),
         }
+    }
+
+    #[test]
+    fn recent_outcomes_keep_request_outcome_and_time_newest_first() {
+        // covers: R140
+        let mut b = ApprovalBook::default();
+        b.open(req("a1", 1, 0)).unwrap();
+        b.open(req("a2", 1, 0)).unwrap();
+        b.open(req("a3", 1, 0)).unwrap();
+        b.decide("a1", Decision::Once, Timestamp(10)).unwrap();
+        b.cancel("a2", Timestamp(20));
+        b.expire(Timestamp(DEFAULT_TIMEOUT_MS + 5));
+        let recent = b.recent();
+        let seen: Vec<_> = recent.iter().map(|c| (c.request.id.as_str(), c.resolution.kind(), c.at.0)).collect();
+        assert_eq!(seen, [
+            ("a3", "approval_timeout", DEFAULT_TIMEOUT_MS + 5),
+            ("a2", "cancelled", 20),
+            ("a1", "approved_once", 10),
+        ]);
+        assert_eq!(recent[2].request.detail, "echo ok");
+        // 截止后才来的裁决按超时结案，时间记截止时间，不是迟到的裁决时间。
+        b.open(req("a4", 1, 100)).unwrap();
+        let _ = b.decide("a4", Decision::Once, Timestamp(100 + DEFAULT_TIMEOUT_MS + 999));
+        assert_eq!((b.recent()[0].resolution.kind(), b.recent()[0].at.0), ("approval_timeout", 100 + DEFAULT_TIMEOUT_MS));
+        for i in 0..(MAX_RECENT + 5) {
+            b.open(req(&format!("x{i}"), 1, 0)).unwrap();
+            b.cancel(&format!("x{i}"), Timestamp(1));
+        }
+        assert_eq!(b.recent().len(), MAX_RECENT, "最近结局有上限");
     }
 
     #[test]
@@ -433,8 +482,8 @@ mod tests {
     fn cancel_and_limits() {
         let mut b = ApprovalBook::default();
         b.open(req("c1", 1, 0)).unwrap();
-        assert_eq!(b.cancel("c1").map(|r| r.id), Some("c1".to_string()));
-        assert_eq!(b.cancel("c1"), None, "已有结局的不再变");
+        assert_eq!(b.cancel("c1", Timestamp(1)).map(|r| r.id), Some("c1".to_string()));
+        assert_eq!(b.cancel("c1", Timestamp(1)), None, "已有结局的不再变");
         assert_eq!(b.decide("c1", Decision::Once, Timestamp(1)), Err(DecideError::AlreadyResolved(Resolution::Cancelled)));
         for i in 0..MAX_PENDING {
             b.open(req(&format!("p{i}"), 1, 0)).unwrap();
@@ -442,11 +491,11 @@ mod tests {
         assert_eq!(b.open(req("over", 1, 0)), Err(OpenError::TooMany));
         // 已有结局的只记住最近的一批。
         for i in 0..MAX_PENDING {
-            b.cancel(&format!("p{i}"));
+            b.cancel(&format!("p{i}"), Timestamp(1));
         }
         for i in 0..MAX_RESOLVED {
             b.open(req(&format!("r{i}"), 1, 0)).unwrap();
-            b.cancel(&format!("r{i}"));
+            b.cancel(&format!("r{i}"), Timestamp(1));
         }
         assert_eq!(b.resolution("c1"), None);
         assert_eq!(b.resolution(&format!("r{}", MAX_RESOLVED - 1)), Some(&Resolution::Cancelled));

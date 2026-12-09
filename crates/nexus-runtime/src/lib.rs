@@ -54,6 +54,7 @@ use flow_diagnostics::{FlowObservations, FlowTrace, SelectedPath};
 use nexus_wire::flow::{FlowOutcome, FlowProtocol};
 mod proxy_udp;
 mod question;
+mod inbox;
 pub mod port_groups;
 mod recovery;
 mod recovery_shares;
@@ -202,6 +203,8 @@ struct SessionHandle {
     cmd: mpsc::UnboundedSender<SessCmd>,
     incarnation: SessionIncarnation,
     created_at: Timestamp,
+    /// 建立这个会话的 agent（R140 收件箱）；本人、网页登录建立的或重启后接管的为 `None`。
+    agent: Option<(nexus_core_proto::PublicKey, String)>,
     clients: Rc<Cell<u32>>,
     size: Rc<Cell<Size>>,
 }
@@ -551,7 +554,8 @@ fn required_action(body: &Request, node: &str) -> Result<Option<Action>, WireErr
         | Request::RecoveryShareDrop { .. }
         | Request::RecoveryShareRequest { .. }
         | Request::QuestionList
-        | Request::QuestionAnswer { .. } => {
+        | Request::QuestionAnswer { .. }
+        | Request::Inbox => {
             return Ok(None)
         }
     };
@@ -1364,6 +1368,9 @@ impl<T: Transport, S: System> Node<T, S> {
         if let Some(resp) = self.handle_question_rpc(&roster, peer, &header.principal, &body) {
             return Dispatch::Reply(resp);
         }
+        if let Some(resp) = self.handle_inbox_rpc(&roster, peer, &header.principal, &body) {
+            return Dispatch::Reply(resp);
+        }
         let action = match required_action(&body, &me) {
             Ok(Some(action)) => action,
             Ok(None) => return Dispatch::Reply(Response::Error(err(ErrorCode::InvalidInput, "这个请求不能在此协议上使用"))),
@@ -1765,6 +1772,7 @@ impl<T: Transport, S: System> Node<T, S> {
             }
             CtlRequest::QuestionList { node } => self.ctl_question_list(node.as_deref()).await,
             CtlRequest::QuestionAnswer { node, id, reply } => self.ctl_question_answer(node.as_deref(), &id, reply).await,
+            CtlRequest::Inbox => Box::pin(self.ctl_inbox()).await,
             CtlRequest::WithReason { .. } => Err(err(ErrorCode::InvalidInput, "带理由的命令不能嵌套")),
             CtlRequest::ApprovalTimeout { ms } => self.ctl_approval_timeout(ms),
             CtlRequest::Approver { device, on } => self.ctl_approver(device.as_deref(), on),
@@ -2102,6 +2110,8 @@ impl<T: Transport, S: System> Node<T, S> {
             // agent 只能提问，不能看别人的问题、也不能代本人回答（R139）。
             CtlRequest::QuestionList { .. } => Some("approval.list"),
             CtlRequest::QuestionAnswer { .. } => Some("approval.answer"),
+            // 收件箱（R140）只给本人看。
+            CtlRequest::Inbox => Some("approval.list"),
             _ => None,
         };
         if let Some(what) = approval_what {
@@ -2897,7 +2907,7 @@ impl<T: Transport, S: System> Node<T, S> {
         let expires = tokio::time::Instant::now() + Duration::from_millis(left);
         let (rd, mut wr) = tokio::io::split(stream);
         let mut reader = FrameReader::new(rd);
-        let cmd = match self.open_session(name, false, size, None) {
+        let cmd = match self.open_session(name, false, size, None, None) {
             Ok((cmd, _)) => cmd,
             Err(e) => {
                 let _ = write_response(&mut wr, &Response::Error(e)).await;
@@ -2976,7 +2986,12 @@ impl<T: Transport, S: System> Node<T, S> {
         });
         let (rd, mut wr) = tokio::io::split(stream);
         let mut reader = FrameReader::new(rd);
-        let (cmd, incarnation) = match self.open_session(name, create, size, binding.expected()) {
+        // 新建时记下建立会话的 agent（R140）：只取已经通过授权的主体。
+        let creator = guard.as_ref().and_then(|g| match &g.principal {
+            Principal::Agent { cert, .. } => Some((cert.cert.agent, cert.cert.label.clone())),
+            _ => None,
+        });
+        let (cmd, incarnation) = match self.open_session(name, create, size, binding.expected(), creator) {
             Ok(session) => session,
             Err(e) => {
                 let _ = write_response(&mut wr, &Response::Error(e)).await;
@@ -3056,6 +3071,7 @@ impl<T: Transport, S: System> Node<T, S> {
         create: bool,
         size: Size,
         expected: Option<SessionIncarnation>,
+        agent: Option<(nexus_core_proto::PublicKey, String)>,
     ) -> Result<(mpsc::UnboundedSender<SessCmd>, SessionIncarnation), WireError> {
         if let Some(h) = self.sessions.borrow().get(name) {
             if expected.is_some_and(|incarnation| incarnation != h.incarnation) {
@@ -3072,7 +3088,7 @@ impl<T: Transport, S: System> Node<T, S> {
         let size = size.clamped();
         let created_at = self.system.now();
         let pty = self.system.spawn_pty(name, size, created_at).map_err(|e| err(ErrorCode::SpawnFailed, format!("无法启动终端：{e}")))?;
-        self.start_session(name, pty, size, created_at)
+        self.start_session(name, pty, size, created_at, agent)
     }
 
     fn next_session_incarnation(&self) -> Result<SessionIncarnation, WireError> {
@@ -3096,14 +3112,21 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     /// 把一个终端交给会话任务，登记到会话列表里。
-    fn start_session(&self, name: &str, pty: S::Pty, size: Size, created_at: Timestamp) -> Result<(mpsc::UnboundedSender<SessCmd>, SessionIncarnation), WireError> {
+    fn start_session(
+        &self,
+        name: &str,
+        pty: S::Pty,
+        size: Size,
+        created_at: Timestamp,
+        agent: Option<(nexus_core_proto::PublicKey, String)>,
+    ) -> Result<(mpsc::UnboundedSender<SessCmd>, SessionIncarnation), WireError> {
         let incarnation = self.next_session_incarnation()?;
         let (cmd, cmds) = mpsc::unbounded_channel();
         let clients = Rc::new(Cell::new(0));
         let current_size = Rc::new(Cell::new(size));
         self.sessions.borrow_mut().insert(
             name.to_string(),
-            SessionHandle { cmd: cmd.clone(), incarnation, created_at, clients: clients.clone(), size: current_size.clone() },
+            SessionHandle { cmd: cmd.clone(), incarnation, created_at, agent, clients: clients.clone(), size: current_size.clone() },
         );
         let new = NewSession { name: name.to_string(), incarnation, pty, size, cmds, clients, current_size };
         if self.spawn_tx.send(new).is_err() {
@@ -3121,7 +3144,7 @@ impl<T: Transport, S: System> Node<T, S> {
             if self.sessions.borrow().contains_key(&a.name) || !valid_segment(&a.name) {
                 continue;
             }
-            let _ = self.start_session(&a.name, a.pty, a.size.clamped(), a.created_at);
+            let _ = self.start_session(&a.name, a.pty, a.size.clamped(), a.created_at, None);
         }
     }
 
@@ -4572,9 +4595,14 @@ impl<T: Transport, S: System> Node<T, S> {
         let device = self.resolve_for(node, agent)?;
         let body = Request::SessionKill { name: name.to_string() };
         if device.node_id == self.me() {
-            required_action(&body, &device.name)?;
+            let action = required_action(&body, &device.name)?;
             self.authorize_local_wait(agent, &body).await?;
-            return self.session_kill(name);
+            self.session_kill(name)?;
+            // 本人在本机结束会话也记审计（R140：从收件箱结束会话要留下记录）；agent 的判定已经在上面记过。
+            if let (None, Some(action), Some(roster)) = (agent, action, self.roster()) {
+                self.audit_agent(&roster, self.me(), &Principal::Device, &action, Outcome::Allow);
+            }
+            return Ok(());
         }
         match self.call_node(&device, body, agent).await? {
             Response::Ok => Ok(()),
@@ -5270,26 +5298,26 @@ mod tests {
         let node = Node::new(TestTransport::default(), TestSystem(Rc::default()), "home").unwrap();
         let size = Size { cols: 80, rows: 24 };
         let stamp = Timestamp(1);
-        node.start_session("main", TestPty, size, stamp).unwrap();
+        node.start_session("main", TestPty, size, stamp, None).unwrap();
         let old = node.sessions.borrow().get("main").unwrap().incarnation;
-        assert!(node.open_session("main", false, size, Some(old)).is_ok());
+        assert!(node.open_session("main", false, size, Some(old), None).is_ok());
         node.remove_session("main", old);
         // The TestSystem panics on spawn_pty: an exact attach must never create,
         // even if an erroneous caller also supplies create=true.
         assert!(matches!(
-            node.open_session("main", true, size, Some(old)),
+            node.open_session("main", true, size, Some(old), None),
             Err(WireError { code: ErrorCode::NotFound, .. })
         ));
-        node.start_session("main", TestPty, size, stamp).unwrap();
+        node.start_session("main", TestPty, size, stamp, None).unwrap();
         let new = node.sessions.borrow().get("main").unwrap().incarnation;
         assert_ne!(old, new, "wall-clock timestamps may be identical");
         node.remove_session("main", old);
         assert!(matches!(
-            node.open_session("main", false, size, Some(old)),
+            node.open_session("main", false, size, Some(old), None),
             Err(WireError { code: ErrorCode::NotFound, .. })
         ));
-        assert!(node.open_session("main", false, size, Some(new)).is_ok());
-        assert!(node.open_session("main", false, size, None).is_ok(), "legacy explicit attach still works");
+        assert!(node.open_session("main", false, size, Some(new), None).is_ok());
+        assert!(node.open_session("main", false, size, None, None).is_ok(), "legacy explicit attach still works");
     }
 
     // covers: R156
@@ -5324,11 +5352,11 @@ mod tests {
         let name = "main";
         let size = Size { cols: 80, rows: 24 };
         let request = |expected| Request::SessionAttachVerified { name: name.into(), create: false, size, expected };
-        let (_, old) = node.start_session(name, TestPty, size, Timestamp(1)).unwrap();
+        let (_, old) = node.start_session(name, TestPty, size, Timestamp(1), None).unwrap();
         assert_eq!(attach(&node, peer, request(None)).await, Response::SessionAttachedVerified(old));
         assert_eq!(attach(&node, peer, request(Some(old))).await, Response::SessionAttachedVerified(old));
         node.remove_session(name, old);
-        let (_, replacement) = node.start_session(name, TestPty, size, Timestamp(1)).unwrap();
+        let (_, replacement) = node.start_session(name, TestPty, size, Timestamp(1), None).unwrap();
         assert!(matches!(
             attach(&node, peer, request(Some(old))).await,
             Response::Error(WireError { code: ErrorCode::NotFound, .. }),

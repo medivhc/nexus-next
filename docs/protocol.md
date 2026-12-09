@@ -62,6 +62,12 @@ M7.1 起，同一协议主版本内的任何两个版本互相连得上（R65）
   调用者资格与 `ApprovalList`/`ApprovalDecide` 相同（`approval.list`、`approval.answer`），agent 一律拒绝。旧设备回应 `UnsupportedVersion`，
   问遍时略过。本机控制通道追加 `AskHuman { spec, timeout_ms, to }`（只接受 agent 凭据，判定 `human.ask@<本机>`）、`QuestionList`、`QuestionAnswer`
   （后两者列入 agent 禁用），回应 `HumanAnswer`、`Questions`、`QuestionAnswered`。审计 `Outcome` 末尾追加 `Answered`。
+  19.22（R140）：agent 收件箱。`Request` 末尾追加 `Inbox`，`Response` 末尾追加 `Inbox(InboxDigest)`（`InboxApproverView`、`InboxOutcome`、
+  `AgentSessionInfo`）。追加在最后、不 cfg（后面没有别的变体，网页节点的序号不受影响，不需要占位；网页节点暂不发出）。
+  待审批单、问题和最近结局只对这台设备的审批设备返回（不是时 `approver` 为 `None`），agent 建立的终端会话对名册内设备返回；
+  agent 凭据拒绝并记审计，网页登录拒绝。结局以字符串传（`approved_once`、`answered` 等），以后加结局旧界面照样能显示。
+  19.21 及更早的设备回应 `UnsupportedVersion`，调用方退回到 `ApprovalList` + `QuestionList` 并把它列为“版本较旧”。
+  本机控制通道追加 `CtlRequest::Inbox`（列入 agent 禁用）与 `CtlResponse::Inbox { devices, unreachable, outdated }`。
 - 软件版本（`Cargo.toml` 的 `version`，`nexus --version`）和协议版本是两回事：
   不改协议的发布不动 `WIRE_MINOR`。
 

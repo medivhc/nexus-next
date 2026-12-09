@@ -32,6 +32,8 @@ export function QuestionsPanel({ refresh, active }: { refresh: number; active: b
   const [ended, setEnded] = useState<Ended[]>([]);
   const [now, setNow] = useState(() => Date.now());
   const [poll, setPoll] = useState(0);
+  // 读完（成功或失败）才定下一次刷新：读一次超过间隔也不会被下一次刷新作废而永远停在「正在读取」。
+  const [settled, setSettled] = useState(0);
   const answeredHere = useRef(new Set<string>());
   const shown = useRef<HumanQuestion[]>([]);
 
@@ -63,15 +65,15 @@ export function QuestionsPanel({ refresh, active }: { refresh: number; active: b
         setQuestions(data.questions);
       },
       (failure) => { if (live) setError(errorText(failure)); },
-    );
+    ).finally(() => { if (live) setSettled((n) => n + 1); });
     return () => { live = false; };
   }, [refresh, poll]);
 
   useEffect(() => {
-    if (!active) return;
+    if (!active || !settled) return;
     const timer = window.setTimeout(() => setPoll((n) => n + 1), POLL_MS);
     return () => window.clearTimeout(timer);
-  }, [active, poll, questions, error]);
+  }, [active, settled]);
 
   useEffect(() => {
     if (!active) return;
@@ -133,7 +135,7 @@ export function QuestionsPanel({ refresh, active }: { refresh: number; active: b
   );
 }
 
-function QuestionCard({ question: q, now, onDone }: {
+export function QuestionCard({ question: q, now, onDone }: {
   question: HumanQuestion;
   now: number;
   onDone: (q: HumanQuestion, state: "answered" | "declined", summary: string) => void;

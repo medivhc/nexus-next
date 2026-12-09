@@ -51,5 +51,7 @@ url = "https://stitch.googleapis.com/mcp"
 | `30815f6bc6d54e8fb4876fc2a92ff0db` | D8 | 网络参数 + `nexus ui` 令牌安全区 | R157、R158 | 2026-12-08 / `2ec2452` | 同上 |
 | `dde8a50e12244550b16237646f615f8c` | D2 | 本机临时分享：新建分享确认 | R160、R161 | 2026-12-08 / `2ec2452` | [分享 TCP 服务](../feature-points/share-tcp-services.md) |
 | `b6053c996bde41168186441312a2f135` | D7 | 恢复分片：就位与在线、分发确认、放片确认（输入请求编号）、用分片恢复说明、空态与读取失败 | R165 | 2026-12-09 / `7cc00f8` | [恢复分片卡片](../feature-points/recovery-shares-ui.md) |
+| `c40a54c4e79f4cedac7ce13ad1eb4af2` | M7 | Android「安全 / 收件箱」：待审批、待回答、agent 会话（只读查看/进入终端/结束）、最近的裁决、无资格与旧版本提示 | R140 | 2026-12-09 / `7cc00f8` | [手机 Agent 增强](../feature-points/agent-phone.md) |
+| `33116be54c21497fb705e5dd931bd189` | D7 | 安全与凭据 → 收件箱（桌面两栏 + 最近的裁决表） | R140 | 2026-12-09 / `7cc00f8` | 同上 |
 
 与实现的差异写在各功能点文档里；实现已验收的部分不为贴合稿大改。经 MCP 调用 `generate_screen_from_text` 时，默认模型常在客户端 60 秒处超时且 `list_screens` 对该项目返回空、拿不到 ID；改用 `GEMINI_3_5_FLASH_LITE` 后调用在超时前返回屏幕 ID。

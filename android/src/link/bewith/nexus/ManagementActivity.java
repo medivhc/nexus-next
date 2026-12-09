@@ -34,6 +34,9 @@ public final class ManagementActivity extends Activity {
         // R139：从“有问题要问你”通知打开时到「agent 提问」页（页面读 #questions）。
         if ("confirm".equals(section) || "enrollment".equals(section) || "questions".equals(section)) {
             pane.open(section);
+        } else if ("inbox".equals(section)) {
+            // R140：审批与提问通知点进来落在收件箱（只有收件箱与 agent 提问两个页面）。
+            pane.open("mobile-inbox");
         } else {
             pane.open("devices");
         }
@@ -49,6 +52,10 @@ public final class ManagementActivity extends Activity {
             pane.view().evaluateJavascript("location.hash = 'confirm'", null);
         } else if ("questions".equals(section)) {
             pane.view().evaluateJavascript("location.hash = 'questions'", null);
+        } else if ("inbox".equals(section)) {
+            pane.view().evaluateJavascript(
+                "if (location.hash === '#inbox' || location.hash === '#mobile-inbox') {"
+                    + " window.dispatchEvent(new Event('nexus-pane-activate')); } else { location.hash = 'inbox'; }", null);
         } else if ("enrollment".equals(section)) {
             pane.view().evaluateJavascript(
                 "if (location.hash === '#enrollment') { location.reload(); } else { location.hash = 'enrollment'; }", null);

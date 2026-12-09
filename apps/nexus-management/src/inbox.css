@@ -1,0 +1,21 @@
+/* R140 · 收件箱：待审批、待回答、agent 会话、最近的裁决。 */
+.inbox-grid { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); align-items: start; }
+.inbox-sessions, .inbox-recent { grid-column: 1 / -1; }
+.inbox-session { flex-wrap: wrap; }
+.inbox-watch { flex-basis: 100%; display: grid; gap: 6px; }
+.inbox-watch-host { min-height: 160px; max-height: 360px; overflow: auto; }
+.inbox-recent-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.inbox-recent-row {
+  display: grid;
+  grid-template-columns: minmax(9em, auto) minmax(8em, auto) 1fr auto;
+  gap: 4px 12px;
+  align-items: center;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border-hairline);
+}
+.inbox-summary { overflow-wrap: anywhere; }
+.inbox-scope code { font-size: 12px; }
+@media (max-width: 640px) {
+  .inbox-recent-row { grid-template-columns: 1fr auto; }
+  .inbox-recent-row .inbox-summary { grid-column: 1 / -1; }
+}

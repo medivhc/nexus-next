@@ -725,7 +725,66 @@ type Commands = {
     args: { id: string; requester: string; release: boolean; confirmed: boolean };
     result: { id: string; released: boolean; requests: ShareRequest[] };
   };
+  inbox_list: { args: {}; result: InboxView };
+  inbox_decide: {
+    args: { node: string; id: string; decision: InboxDecision };
+    result: { node: string; id: string; outcome: string; until: number | null };
+  };
+  terminal_watch: {
+    args: { device: string; session: string };
+    result: { handle: string; device: string; session: string; readOnly: true };
+  };
 };
+
+/** agent 收件箱（R140）：各设备上本机有权看到的内容。 */
+export interface InboxView {
+  approvals: InboxApproval[];
+  questions: HumanQuestion[];
+  sessions: InboxSession[];
+  recent: InboxOutcome[];
+  /** 本机不是这些设备的审批设备：看不到它们的单子、问题和结局。 */
+  notApprover: string[];
+  unreachable: string[];
+  /** 协议较旧的设备：只取到了单子与问题。 */
+  outdated: string[];
+  readAt: number | null;
+}
+
+export interface InboxApproval {
+  id: string;
+  node: string;
+  agent: string;
+  via: string;
+  capability: string;
+  resource: string;
+  detail: string;
+  reason: string | null;
+  createdAt: number;
+  deadline: number;
+}
+
+export interface InboxSession {
+  node: string;
+  name: string;
+  agent: string;
+  clients: number;
+  cols: number;
+  rows: number;
+  createdAt: number;
+}
+
+export interface InboxOutcome {
+  kind: "approval" | "question";
+  id: string;
+  node: string;
+  agent: string;
+  summary: string;
+  outcome: string;
+  at: number;
+}
+
+export type InboxDecision = { kind: "once" } | { kind: "ttl" } | { kind: "deny"; note: string };
+
 
 /** 持片设备上的一条放片请求（R162/R165）。 */
 export interface ShareRequest {
