@@ -78,7 +78,7 @@ export function BrandMark() {
   );
 }
 
-export function NavIcon({ id }: { id: "overview" | "devices" | "terminal" | "managed" | "enrollment" | "connectivity" | "proxy" | "flows" | "rules" | "dns" | "vault" | "questions" | "recovery" | "inbox" | "signed" | "network" | "sensors" }) {
+export function NavIcon({ id }: { id: "overview" | "devices" | "terminal" | "managed" | "enrollment" | "connectivity" | "proxy" | "flows" | "rules" | "dns" | "vault" | "questions" | "recovery" | "inbox" | "signed" | "network" | "sensors" | "apps" }) {
   const paths: Record<typeof id, ReactNode> = {
     overview: (
       <>
@@ -86,6 +86,13 @@ export function NavIcon({ id }: { id: "overview" | "devices" | "terminal" | "man
         <rect x="13" y="3" width="8" height="5" rx="1.8" />
         <rect x="13" y="10" width="8" height="11" rx="1.8" />
         <rect x="3" y="13" width="8" height="8" rx="1.8" />
+      </>
+    ),
+    apps: (
+      <>
+        <rect x="3" y="3" width="7" height="7" rx="1.8" />
+        <rect x="3" y="14" width="7" height="7" rx="1.8" />
+        <path d="M14 6.5h7M14 17.5h7M17.5 3v7M17.5 14v7" />
       </>
     ),
     sensors: (
