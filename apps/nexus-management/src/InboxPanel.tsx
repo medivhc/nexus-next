@@ -41,6 +41,8 @@ export function InboxPanel({ refresh, active }: { refresh: number; active: boole
   const [view, setView] = useState<InboxView>();
   const [error, setError] = useState("");
   const [poll, setPoll] = useState(0);
+  // 读完（成功或失败）才定下一次刷新：读一次超过间隔也不会被下一次刷新作废而永远停在「正在读取」。
+  const [settled, setSettled] = useState(0);
   const [now, setNow] = useState(() => Date.now());
   const handled = useRef(new Set<string>());
 
@@ -53,15 +55,15 @@ export function InboxPanel({ refresh, active }: { refresh: number; active: boole
         setView(data);
       },
       (failure) => { if (live) setError(errorText(failure)); },
-    );
+    ).finally(() => { if (live) setSettled((n) => n + 1); });
     return () => { live = false; };
   }, [refresh, poll]);
 
   useEffect(() => {
-    if (!active) return;
+    if (!active || !settled) return;
     const timer = window.setTimeout(() => setPoll((n) => n + 1), POLL_MS);
     return () => window.clearTimeout(timer);
-  }, [active, poll, view, error]);
+  }, [active, settled]);
 
   useEffect(() => {
     if (!active) return;

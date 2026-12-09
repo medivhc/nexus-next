@@ -45,7 +45,7 @@ async function withPage(hash, fixture, run, viewport = { width: 1280, height: 90
 function bridge(fixture) {
   window.calls = [];
   const now = Date.now();
-  const state = fixture === "empty"
+  const state = fixture === "empty" || fixture === "slow"
     ? { approvals: [], questions: [], sessions: [], recent: [], notApprover: [], unreachable: ["nas-demo"], outdated: [] }
     : {
         approvals: [
@@ -116,6 +116,8 @@ function bridge(fixture) {
       }
       // 长轮询的读：没有数据时稍等再回，免得页面空转。
       if (message.request.operation === "terminal_read" && !reply.data?.data) setTimeout(send, 300);
+      // 慢设备：每次读收件箱都比刷新间隔（5 秒）还久。
+      else if (fixture === "slow" && message.request.operation === "inbox_list") setTimeout(send, 6500);
       else send();
     };
     window.postMessage("nexus-management-port", location.origin, [channel.port2]);
@@ -226,4 +228,13 @@ test("empty state, Android notification landing and the security tab entry", asy
     await pane.getByRole("button", { name: "收件箱" }).click();
     await page.getByRole("heading", { level: 1, name: "收件箱" }).waitFor();
   }, { width: 412, height: 915 });
+});
+
+// covers: R140
+test("a read slower than the refresh interval still lands instead of being discarded forever", async () => {
+  await withPage("#inbox", "slow", async (page) => {
+    await page.getByText("现在没有待办", { exact: false }).waitFor({ timeout: 15000 });
+    // 读完才定下一次刷新：第一次读还没回来时不会再发第二次。
+    assert.equal((await calls(page, "inbox_list")).length, 1);
+  });
 });
