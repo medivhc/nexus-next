@@ -53,3 +53,20 @@
 - agent 建立的会话标“agent”：线上 `SessionInfo` 只有 name、clients、created_at、size，没有建立者；按约定不改协议，页面与视图模型已支持可选 `agent` 字段，当前不会出现标签。F170-1 的 agent 标注 `NOT_RUN`，需另立协议改动。
 - 真实手机软键盘（iOS Safari、Android Chrome）、输入法组合输入与长按粘贴 `NOT_RUN`；上面的键盘为无头浏览器里的视口模拟。
 - 收件箱只读查看（R171）尚未实现；只读终端不挂辅助键的约定：调用方不调用 `mountKeyBar`，或以 `shouldShowKeyBar({ readOnly: true })` 判定。
+
+### R171（基线 `8959f24`，云端 Linux 容器，2026-12-09）
+
+实现：常驻设备 `Request::Inbox` 接受网页登录（协议 19.26，见 [protocol.md](../protocol.md#1926网页收件箱r171)）；网页节点核心 `WebNode::inbox`、
+`watch_session`（附着不新建、丢弃按键与尺寸）、`session_kill`；页面逻辑在 `web/inbox.mjs`，`app.js` 只挂接。
+
+| 项 | 命令 | 结果 |
+| --- | --- | --- |
+| F171-1…5 场景 | `cargo test -p nexus-cli --test web_inbox`（仿真 + 真实后端各 3 个场景；仿真另跑种子 2–5） | PASS(sim)、PASS(real，本机回环常驻程序) |
+| F171-6 旧版本退回 | `cargo test -p nexus-web-core`（`inbox::tests`：次版本 < 26 的 `Denied` 与 `UnsupportedVersion` 退回、≥ 26 的拒绝不算旧版本） | PASS（单元）；与真实旧版本二进制混跑 NOT_RUN |
+| 页面逻辑 | `node --test web/*.test.mjs`（`inbox.test.mjs` 5 项） | PASS |
+| 回归 | `agent_inbox`、`web_approval`、`ask_human`、`signed_approval`、`phone_sensors`、`nexus-wire --test compat`、`nexus-runtime --lib` | PASS |
+| 门禁 | `python3 tools/check.py`、`--self-test`；clippy（wire、web-core、runtime、testkit、nexus-web 原生与 wasm32、nexus-cli 相关测试）；`bash tools/build-web.sh --check` | PASS |
+| 产品路径 | `node tools/web-e2e/inbox.mjs --nexus <debug nexus> --dist web/dist --chrome /opt/pw-browsers/chromium-1243/chrome-linux64/chrome`：无头 Chromium、390×844 触屏视口、虚拟认证器、laptop（开发锚点）+ home 两个真实常驻程序。通行密钥登录 → 收件箱出现 agent 会话 → agent 命中 ask、放行一次、命令输出、结局进“最近的裁决” → 只读查看看到会话已有输出、键入不送达、改视口后会话尺寸不变、页面不被撑宽 → 结束（确认文案“结束会话 home/deploy？此操作记入审计”）→ 会话结束、home 审计有 `term.session.kill` 主体 phone | PASS（连续 3 次）；“页面不被撑宽”断言在去掉对应 CSS 时失败（负向验证） |
+| 既有 L4 | `node tools/web-e2e/run.mjs …`（无 `--sshd`） | 审批步骤（`#approval-list` 放行一次）及其余步骤通过；末尾 WebAssembly 体积预算失败：本机没有 binaryen，`wasm-opt` 用空操作代替，体积未优化，与本改动无关，CI 上以真实 `wasm-opt` 为准 |
+
+未覆盖：真实手机浏览器与真实通行密钥（BLOCKED(real-device)）；与 19.22–19.25 旧二进制混跑（NOT_RUN）；需签名单在页面上的显示只有单元测试与场景（`signature_required`）覆盖，浏览器里未构造签名单。

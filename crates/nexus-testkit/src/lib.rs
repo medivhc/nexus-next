@@ -970,6 +970,18 @@ impl Browser {
         on_node!(node, n => n.question_answer(device, id, reply.clone()).await)
     }
 
+    /// 网页收件箱（R171）：问遍能看到的设备。
+    pub async fn inbox(&self) -> nexus_web_core::WebInbox {
+        let node = self.node();
+        on_node!(node, n => n.inbox().await)
+    }
+
+    /// 在网页上结束一台设备上的会话（R171）。
+    pub async fn session_kill(&self, device: &str, session: &str) -> Result<(), nexus_wire::WireError> {
+        let node = self.node();
+        on_node!(node, n => n.session_kill(device, session).await)
+    }
+
     /// 一台设备上会话的名字。
     pub async fn session_ls(&self, device: &str) -> Result<Vec<String>, nexus_wire::WireError> {
         let node = self.node();
@@ -1122,10 +1134,19 @@ impl Browser {
 
     /// 在页面里打开一台设备上的终端会话，80x24。运行的是网页节点核心里页面用的同一份终端代码。
     pub async fn term(&self, device: &str, session: &str) -> Result<Term, nexus_wire::WireError> {
+        self.page_term(device, session, nexus_wire::Size::DEFAULT, false).await
+    }
+
+    /// 收件箱的只读查看（R171）：按 `size`（会话当前的尺寸）附着、不新建；[`Term::send`] 的按键和
+    /// [`Term::resize`] 的尺寸由网页节点核心丢弃，不发给会话。
+    pub async fn watch(&self, device: &str, session: &str, size: nexus_wire::Size) -> Result<Term, nexus_wire::WireError> {
+        self.page_term(device, session, size, true).await
+    }
+
+    async fn page_term(&self, device: &str, session: &str, size: nexus_wire::Size, read_only: bool) -> Result<Term, nexus_wire::WireError> {
         let node = self.node();
-        let size = nexus_wire::Size::DEFAULT;
         let state = Arc::new(TermState::new(size));
-        let label = format!("{}（网页）→ {device}/{session}", self.label);
+        let label = format!("{}（网页{}）→ {device}/{session}", self.label, if read_only { "只读查看" } else { "" });
         let (input, keys) = tokio::io::duplex(4096);
         let (resize_tx, resizes) = mpsc::channel(8);
         let mut ui = PageUi { state: state.clone(), keys, resizes, buf: vec![0u8; 4096] };
@@ -1135,7 +1156,11 @@ impl Browser {
         let st = state.clone();
         tokio::task::spawn_local(async move {
             let mut first = Some(first_tx);
-            let result = on_node!(node, n => n.run_terminal(&device, &session, size, &mut FirstOutput(&mut ui, &mut first)).await);
+            let result = if read_only {
+                on_node!(node, n => n.watch_session(&device, &session, size, &mut FirstOutput(&mut ui, &mut first)).await)
+            } else {
+                on_node!(node, n => n.run_terminal(&device, &session, size, &mut FirstOutput(&mut ui, &mut first)).await)
+            };
             let code = match result {
                 Ok(nexus_web_core::TerminalEnd::Exited(code)) => code.unwrap_or(0),
                 Ok(nexus_web_core::TerminalEnd::Left) => 0,
