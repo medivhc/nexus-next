@@ -54,6 +54,7 @@ use flow_diagnostics::{FlowObservations, FlowTrace, SelectedPath};
 use nexus_wire::flow::{FlowOutcome, FlowProtocol};
 mod proxy_udp;
 mod question;
+mod sensor;
 mod inbox;
 pub mod port_groups;
 mod recovery;
@@ -121,6 +122,8 @@ enum Dispatch {
     ShareSession { name: String, size: Size, token: [u8; 16], expires_at: Timestamp },
     /// 访客经临时分享连原始 TCP 服务（R160、R161）：撤销或到期时断开，只读时过滤 VNC 输入。
     SharePipe { addr: std::net::SocketAddr, name: String, token: [u8; 16], expires_at: Timestamp, view_only: bool },
+    /// 手机传感器（R141）：按本地设置与按次审批处理，可能要等本人裁决和 App 采集。
+    Sensor { peer: NodeId, principal: Box<Principal>, kind: nexus_wire::HardwareKind, max_ms: u32 },
     /// 命中 `ask` 授权（M12.1）：等本人裁决之后再继续处理这个请求。
     Ask { peer: NodeId, header: Box<RequestHeader>, body: Box<Request>, action: Action },
 }
@@ -517,6 +520,7 @@ fn required_action(body: &Request, node: &str) -> Result<Option<Action>, WireErr
         Request::HardwareList | Request::HardwareCapture { .. } => {
             return Err(err(ErrorCode::Denied, "常驻设备不提供网页硬件能力"));
         }
+        Request::SensorCapture { kind, .. } => return sensor::sensor_action(node, *kind).map(Some),
         Request::SvcConnect { name } | Request::SvcDatagram { name } | Request::SvcHealth { name, .. } => {
             if !valid_segment(name) {
                 return Err(err(ErrorCode::InvalidInput, format!("服务名 {name:?} 不合法：只能用字母、数字、- 和 _")));
@@ -797,6 +801,8 @@ pub struct Node<T, S: System> {
     approvals: RefCell<approval::ApprovalState>,
     /// agent 的结构化询问（R139）：等待本人回答的问题，只在内存里。
     questions: RefCell<question::QuestionState>,
+    /// 手机传感器（R141）：本机设置、采集方状态和正在处理的一次调用。
+    sensors: RefCell<sensor::SensorState>,
     /// 出口资料与出口策略（R107）。
     exit_policy: RefCell<exit_policy::ExitPolicyState>,
     /// 设备审批入网与发现服务状态（R122、R123）。
@@ -867,6 +873,7 @@ impl<T: Transport, S: System> Node<T, S> {
         Ok(Self {
             approvals,
             questions: RefCell::new(question::QuestionState::default()),
+            sensors: RefCell::new(sensor::SensorState::load(&system)?),
             exit_policy,
             enrollment,
             enrollment_request_lock: tokio::sync::Mutex::new(()),
@@ -1223,7 +1230,7 @@ impl<T: Transport, S: System> Node<T, S> {
         let dispatch = match dispatch {
             Dispatch::Ask { peer, header, body, action } => {
                 let detail = approval::approval_detail(&body, &action);
-                let reason = approval::request_reason(&body).or(carried_reason);
+                let reason = approval::request_reason(&body).or(carried_reason.clone());
                 match self.wait_approval(peer, &header.principal, &action, detail, reason).await {
                     Ok(()) => match self.roster() {
                         Some(roster) => self.dispatch_authorized(peer, *header, *body, &roster, action),
@@ -1237,6 +1244,12 @@ impl<T: Transport, S: System> Node<T, S> {
         let response = match dispatch {
             Dispatch::Reply(r) => r,
             Dispatch::Ask { .. } => Response::Error(internal("审批之后不会再要求审批")),
+            Dispatch::Sensor { peer, principal, kind, max_ms } => {
+                match Box::pin(self.serve_sensor(peer, &principal, kind, max_ms, carried_reason)).await {
+                    Ok(cap) => Response::HardwareCapture(cap),
+                    Err(e) => Response::Error(e),
+                }
+            }
             Dispatch::Exec(spec) => return self.serve_exec(stream, spec).await,
             Dispatch::Session { name, create, size, binding, guard } => {
                 return self.serve_session(stream, &name, create, size, binding, guard).await
@@ -1378,6 +1391,9 @@ impl<T: Transport, S: System> Node<T, S> {
         }
         if let Some(resp) = self.handle_inbox_rpc(&roster, peer, &header.principal, &body) {
             return Dispatch::Reply(resp);
+        }
+        if let Request::SensorCapture { kind, max_ms } = body {
+            return Dispatch::Sensor { peer, principal: Box::new(header.principal), kind, max_ms };
         }
         let action = match required_action(&body, &me) {
             Ok(Some(action)) => action,
@@ -1793,6 +1809,11 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::QuestionList { node } => self.ctl_question_list(node.as_deref()).await,
             CtlRequest::QuestionAnswer { node, id, reply } => self.ctl_question_answer(node.as_deref(), &id, reply).await,
             CtlRequest::Inbox => Box::pin(self.ctl_inbox()).await,
+            CtlRequest::SensorCapture { node, kind, max_ms } => Box::pin(self.ctl_sensor_capture(agent_ref, &node, kind, max_ms)).await,
+            CtlRequest::SensorStatus => Ok(CtlResponse::SensorStatus(self.sensor_status())),
+            CtlRequest::SensorSet { kind, enabled, agents } => self.ctl_sensor_set(kind, enabled, agents),
+            CtlRequest::SensorHostPoll { available } => Ok(self.ctl_sensor_host_poll(available)),
+            CtlRequest::SensorHostFulfil { id, result } => self.ctl_sensor_host_fulfil(&id, result),
             CtlRequest::WithReason { .. } => Err(err(ErrorCode::InvalidInput, "带理由的命令不能嵌套")),
             CtlRequest::ApprovalTimeout { ms } => self.ctl_approval_timeout(ms),
             CtlRequest::Approver { device, on } => self.ctl_approver(device.as_deref(), on),
@@ -2125,6 +2146,10 @@ impl<T: Transport, S: System> Node<T, S> {
                 | CtlRequest::RecoverySharesRequests
                 | CtlRequest::RecoverySharesDecide { .. }
                 | CtlRequest::RecoverFromShares
+                | CtlRequest::SensorStatus
+                | CtlRequest::SensorSet { .. }
+                | CtlRequest::SensorHostPoll { .. }
+                | CtlRequest::SensorHostFulfil { .. }
         );
         if admin {
             return Err(err(ErrorCode::Denied, "agent 不能执行管理操作"));

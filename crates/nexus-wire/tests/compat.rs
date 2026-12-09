@@ -231,6 +231,7 @@ fn request_samples() -> Vec<(&'static str, Request)> {
             policy: nexus_core_proto::vault::ReleasePolicy { signed: true, max_ttl_ms: 600_000 },
         },
         Request::VaultPullV2,
+        Request::SensorCapture { kind: HardwareKind::Microphone, max_ms: 10_000 },
     ];
     all.into_iter()
         .map(|r| {
@@ -295,6 +296,7 @@ fn request_samples() -> Vec<(&'static str, Request)> {
                 Request::ApprovalSignerRemove => "request.approval_signer_remove",
                 Request::VaultPushV2 { .. } => "request.vault_push_v2",
                 Request::VaultPullV2 => "request.vault_pull_v2",
+                Request::SensorCapture { .. } => "request.sensor_capture",
             };
             (name, r)
         })

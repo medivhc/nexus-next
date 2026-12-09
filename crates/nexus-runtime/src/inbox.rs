@@ -62,7 +62,7 @@ impl<T: Transport, S: System> Node<T, S> {
             recent.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| a.id.cmp(&b.id)));
             recent.truncate(MAX_RECENT);
             InboxApproverView {
-                approvals: self.approval_list_local(roster),
+                approvals: self.approval_list_local(roster, peer),
                 questions: self.question_list_local(roster, peer, principal),
                 recent,
             }
