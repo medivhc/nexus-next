@@ -23,6 +23,8 @@ from android_sensor_pilot_e2e import check_local_sensor_pilot
 
 ROOT = Path(__file__).resolve().parent.parent
 NEXUS = "link.bewith.nexus"
+# R176 常驻状态通知的标题（vpn_state::view）。
+STATUS_TITLE = r"^(已连接|已入网|正在连接…|未入网|等待网络|连接已断开|VPN 已停止)"
 APP = f"/data/data/{NEXUS}"
 PREFS = f"{APP}/shared_prefs/vpn.xml"
 BYPASS_FILE = f"{APP}/files/app_bypass.txt"
@@ -236,7 +238,7 @@ class Emulator:
     def top_activity(self):
         return self.shell("dumpsys activity activities | grep topResumedActivity", check=False)
 
-    def text_position(self, text, resource_id=None, content_description=None):
+    def text_position(self, text, resource_id=None, content_description=None, pattern=None):
         dump = self.shell(f"uiautomator dump {self.remote}/management.xml >/dev/null && cat {self.remote}/management.xml",
                           check=False)
         try:
@@ -245,6 +247,8 @@ class Emulator:
             return None
         for node in root.iter("node"):
             if text is not None and node.get("text") != text:
+                continue
+            if pattern is not None and not re.match(pattern, node.get("text") or ""):
                 continue
             if resource_id and node.get("resource-id") != resource_id:
                 continue
@@ -300,8 +304,9 @@ class Emulator:
 
         self.shell("cmd statusbar expand-notifications")
         try:
+            # R176 起常驻通知的标题就是连接状态（不再固定写“Nexus”）。
             x, y = wait_for("通知栏显示 Nexus 常驻通知",
-                            lambda: self.text_position("Nexus", "android:id/title"))
+                            lambda: self.text_position(None, "android:id/title", pattern=STATUS_TITLE))
             self.shell(f"input tap {x} {y}")
             try:
                 component = wait_for("点击常驻通知后 Nexus 回到前台", top_nexus)
