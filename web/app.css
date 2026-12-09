@@ -147,6 +147,29 @@ button:disabled { opacity: 0.5; cursor: default; }
 .share-ssh-login .share-ssh-note { flex-basis: 100%; margin: 0; font-size: 13px; }
 .share-ssh-error { flex-basis: 100%; margin: 0; color: var(--danger); }
 .share-ssh-xterm { margin-top: 8px; }
+/* R170 终端会话选择 */
+#term-picker { flex: 1; min-height: 0; overflow: auto; padding: 8px 16px 16px; }
+#term-picker[hidden], #xterm[hidden] { display: none; }
+.term-picker { max-width: 560px; }
+.term-session-list { list-style: none; padding: 0; margin: 0 0 16px; display: grid; gap: 8px; }
+.term-session { width: 100%; display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; text-align: left; padding: 12px 14px; border-radius: 12px; border: 1px solid var(--border); background: var(--surface); color: var(--fg); }
+.term-session-name { font-weight: 600; font-family: ui-monospace, monospace; }
+.term-session-agent { font-size: 12px; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--warn); color: var(--warn); }
+.term-session-meta { margin-left: auto; }
+.term-picker-empty, .term-picker-error, .term-picker-loading { margin: 8px 0 16px; padding: 14px 16px; border-radius: 12px; border: 1px solid var(--border); background: var(--glass); }
+.term-picker-error { border-color: var(--danger); color: var(--danger); white-space: pre-wrap; }
+.term-picker-new { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.term-picker-new label { flex-basis: 100%; }
+.term-picker-new input { flex: 1; min-width: 8em; font: 15px ui-monospace, monospace; padding: 8px 10px; border-radius: 10px; border: 1px solid var(--border); background: var(--bg); color: var(--fg); }
+.term-picker-new p { flex-basis: 100%; margin: 0; }
+.term-picker-invalid { color: var(--danger); }
+
+/* R169 手机终端的辅助键栏：在可见视口底部，横向滚动 */
+.term-keys { display: flex; gap: 6px; overflow-x: auto; padding: 6px 8px calc(6px + env(safe-area-inset-bottom)); background: var(--glass); border-top: 1px solid var(--border); scrollbar-width: none; -webkit-overflow-scrolling: touch; }
+.term-keys::-webkit-scrollbar { display: none; }
+.term-key { flex: 0 0 auto; min-width: 44px; min-height: 36px; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface); color: var(--fg); font: 14px ui-monospace, monospace; touch-action: manipulation; user-select: none; -webkit-user-select: none; }
+.term-key.is-on { background: var(--action); border-color: var(--action); color: var(--action-fg); }
+
 @media (max-width: 640px) {
   main { padding: 12px; }
   header { padding: 8px 12px; }

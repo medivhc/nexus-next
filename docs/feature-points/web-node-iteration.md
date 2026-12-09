@@ -37,4 +37,19 @@
 
 ## 验收记录
 
-（实现后填写：命令、环境、结果。）
+### R169、R170（分支 `r169-r170`，基线 `8959f24`，2026-12-09，云端机器 Linux x86_64，Chromium 1243 无头）
+
+| 项 | 命令 | 结果 |
+| --- | --- | --- |
+| 页面逻辑单测（键→字节、一次性修饰、显示条件、视口留白、会话名规则、选择视图与 DOM） | `node --test web/*.test.mjs`（新增 `web/terminal-ui.test.mjs` 26 例） | PASS（55/55） |
+| 仓库检查 | `python3 tools/check.py`；`python3 tools/check.py --self-test` | PASS |
+| WebAssembly 目标检查 | `bash tools/build-web.sh --check` | PASS |
+| 页面完整构建 | `bash tools/build-web.sh`（wasm-bindgen 0.2.130、binaryen 123） | PASS；wasm gzip 1243 KB（本次未改 Rust） |
+| 手机视口产品路径 F169-1～6、F170-1～4 | `node tools/web-e2e/mobile-terminal.mjs`（真实 `nexus` 常驻程序 laptop 锚点 + home，390×844 触屏，虚拟认证器） | PASS(chromium)：空态文案；非法名 `my session` 本地提示且设备上无此会话；新建并进入 `home / build`；辅助键 17 个、在可见区域底部；对端 `read` 收到 Ctrl→a `01`、↑ `1b 5b 41`、Esc Tab Home PgUp ~ `1b 09 1b 5b 48 1b 5b 35 7e 7e`、Ctrl+← `1b 5b 31 3b 35 44`、取消 Ctrl 后 a `61`；Ctrl+C 打断 `sleep`；剪贴板被拒提示且终端无变化，允许后粘贴执行；软键盘模拟：对端 44 行 → 布局视口缩小（Android）21 行、只缩 visualViewport（iOS）23 行且键栏底边贴可见区域底部 → 收起后 44 行；再次进入列出 build 与客户端数；只有 `term.session.list` 的通行密钥进入失败并说明“访问被拒绝”；只有 `term.session.attach` 的读不到列表并说明“无权列出会话”，仍可打开 main；访客只读终端与桌面宽屏无触屏不显示辅助键 |
+| 既有浏览器 E2E（改为经会话选择进入） | `node tools/web-e2e/run.mjs`（未给 `--sshd`，第 6 步跳过） | PASS(chromium)；上手 3 步，从点登录到提示符 751 毫秒 |
+
+未覆盖与差异：
+
+- agent 建立的会话标“agent”：线上 `SessionInfo` 只有 name、clients、created_at、size，没有建立者；按约定不改协议，页面与视图模型已支持可选 `agent` 字段，当前不会出现标签。F170-1 的 agent 标注 `NOT_RUN`，需另立协议改动。
+- 真实手机软键盘（iOS Safari、Android Chrome）、输入法组合输入与长按粘贴 `NOT_RUN`；上面的键盘为无头浏览器里的视口模拟。
+- 收件箱只读查看（R171）尚未实现；只读终端不挂辅助键的约定：调用方不调用 `mountKeyBar`，或以 `shouldShowKeyBar({ readOnly: true })` 判定。

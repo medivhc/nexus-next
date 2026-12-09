@@ -6,7 +6,7 @@
 // --sshd：`cargo build -p nexus-web-ssh --features test-server --example test_sshd` 编出的测试用 SSH 服务端（R164，第 6 步；CI 总是给，不给时跳过第 6 步并说明）。
 // 给了 --jupyter 时另外在 home 上发布一个 JupyterLab，在页面里打开它、经 WebSocket 让内核执行代码（FP-13.1-05，手动）。
 //
-// covers: R28, R29, R30, R32, R34, R35, R36, R70, R71, R72, R73, R78, R96, R114, R115, R121, R160, R161, R164
+// covers: R28, R29, R30, R32, R34, R35, R36, R70, R71, R72, R73, R78, R96, R114, R115, R121, R160, R161, R164, R170
 import { chromium } from "playwright-core";
 import { spawn, execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
@@ -175,7 +175,7 @@ new EventSource("/events").onmessage = () => { n += 1; document.getElementById("
   if (keys.join() !== "phone") throw new Error(`home 上的通行密钥：${keys}`);
   log("登记成功");
 
-  // 上手成本（R36，FP-2.5-05）：打开页面 → 点登录并选通行密钥 → 点终端，共 3 步，每步计时。
+  // 上手成本（R36，FP-2.5-05）：打开页面 → 点登录并选通行密钥 → 点终端并在会话选择里打开 main（R170），每步计时。
   const steps = [];
   let mark = Date.now();
   const step = (name) => { const now = Date.now(); steps.push({ step: name, ms: now - mark }); mark = now; };
@@ -190,10 +190,13 @@ new EventSource("/events").onmessage = () => { n += 1; document.getElementById("
   if ([...devices].sort().join() !== "home,laptop") throw new Error(`设备列表：${devices}`);
   const loginMs = Date.now() - loginStart;
   const homeRow = page.locator("#device-list li:has-text('home')");
+  // R170：「终端」先打开会话选择；还没有会话时显示空态，打开即新建 main。
   await homeRow.locator(".open-terminal").click();
+  await page.waitForSelector(".term-picker-empty:has-text('打开即新建 main')", { timeout: 20000 });
+  await page.click("#term-open");
   const screen = () => page.$eval(".xterm-rows", (e) => e.innerText);
   await waitFor("提示符", async () => (await screen()).includes("$"), 20000);
-  step("点 home 的「终端」");
+  step("点 home 的「终端」并打开 main");
   const toPromptMs = Date.now() - loginStart;
   await page.keyboard.type("echo hello-$((6*7))\n");
   await waitFor("命令输出", async () => (await screen()).includes("hello-42"));
@@ -278,6 +281,7 @@ new EventSource("/events").onmessage = () => { n += 1; document.getElementById("
 
   // 页面被冻结 20 秒（超过设备判定断线的 15 秒）后自动恢复（R34，FP-2.5-03）。
   await homeRow.locator(".open-terminal").click();
+  await page.click(".term-session[data-session='main']", { timeout: 20000 });
   await waitFor("提示符", async () => (await screen()).includes("$"), 20000);
   const cdpPage = await context.newCDPSession(page);
   await cdpPage.send("Page.setWebLifecycleState", { state: "frozen" });
@@ -425,6 +429,7 @@ new EventSource("/events").onmessage = () => { n += 1; document.getElementById("
   await page.waitForSelector("#device-list li");
   log("远程桌面：画面、键盘、鼠标");
   await homeRow.locator(".open-terminal").click();
+  await page.click(".term-session[data-session='main']", { timeout: 20000 });
   await waitFor("提示符", async () => (await screen()).includes("$"), 20000);
 
   // 关闭即离开（R32，FP-2.5-02）：关掉页面，同一个浏览器里不留任何东西，home 上的客户端离开。

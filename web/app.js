@@ -5,6 +5,7 @@ import { classifyShareError, mountShareView, normalizeReplyHeaders, renderStateB
 import { drawFrame, keysymFor, rfbButtons, toScreen, wheelButton } from "./desktop.mjs";
 import { questionCard, questionKey, secondsLeft as questionSecondsLeft } from "./questions.mjs";
 import { linkHostKey, mountSshTerminal } from "./ssh.mjs";
+import { keyboardInset, mountKeyBar, mountSessionPicker, sessionPickerModel, shouldShowKeyBar } from "./terminal-ui.mjs";
 
 const $ = (id) => document.getElementById(id);
 let disposeDiagnostics = null;
@@ -87,7 +88,7 @@ function devices(session) {
     const open = document.createElement("button");
     open.textContent = "终端";
     open.className = "open-terminal";
-    open.onclick = () => terminal(session, name, "main");
+    open.onclick = () => pickSession(session, name);
     const detail = document.createElement("button");
     detail.textContent = "设备详情";
     detail.className = "open-diagnostics";
@@ -742,8 +743,26 @@ async function download(session, ws, path, name) {
   } catch (e) { status(""); fail(e); }
 }
 
+// R170：先选会话（列出设备上的会话，或输入名称新建），再进终端。进入的授权仍由设备按 R30 判定。
+function pickSession(session, device) {
+  show("terminal");
+  $("xterm").hidden = true;
+  const box = $("term-picker");
+  box.hidden = false;
+  box.innerHTML = "";
+  $("term-title").textContent = sessionPickerModel({ device, state: "loading" }).title;
+  const picker = mountSessionPicker({
+    doc: document, host: box, device,
+    listSessions: () => session.sessions(device),
+    onOpen: (name) => { picker.dispose(); $("error").textContent = ""; terminal(session, device, name); },
+  });
+  $("term-leave").onclick = () => { picker.dispose(); devices(session); };
+}
+
 function terminal(session, device, name) {
   show("terminal");
+  $("term-picker").hidden = true;
+  $("xterm").hidden = false;
   $("term-title").textContent = `${device} / ${name}`;
   const host = $("xterm");
   host.innerHTML = "";
@@ -759,20 +778,52 @@ function terminal(session, device, name) {
     (code, message) => {
       removeEventListener("resize", onResize);
       removeEventListener("pagehide", leave);
+      phone.dispose();
       term.dispose();
       status("");
       if (code !== 0 || message) fail(message || `会话已结束（退出码 ${code}）`);
       devices(session);
     });
-  term.onData((d) => t.keys(enc.encode(d)));
+  term.onData((d) => t.keys(enc.encode(phone.transform(d))));
   term.onBinary((d) => t.keys(Uint8Array.from(d, (c) => c.charCodeAt(0))));
   term.onResize(({ cols, rows }) => t.resize(cols, rows));
+  const phone = phoneTerminal(term, fit, (s) => t.keys(enc.encode(s)));
   const onResize = () => fit.fit();
   const leave = () => t.leave();
   addEventListener("resize", onResize);
   addEventListener("pagehide", leave);
   $("term-leave").onclick = leave;
   term.focus();
+}
+
+// R169：可交互终端在触屏或窄屏上加辅助键栏，并按可见视口（软键盘弹出/收起）重新适配行列；
+// 行列变化经 term.onResize 发给对端。只读终端（访客、收件箱只读查看）不调用这里。
+function phoneTerminal(term, fit, send) {
+  const section = $("terminal");
+  const touch = navigator.maxTouchPoints > 0 || matchMedia("(pointer: coarse)").matches;
+  const bar = shouldShowKeyBar({ touch, width: innerWidth })
+    ? mountKeyBar({
+      doc: document, host: section, send,
+      appCursor: () => Boolean(term.modes && term.modes.applicationCursorKeysMode),
+      readClipboard: navigator.clipboard && navigator.clipboard.readText ? () => navigator.clipboard.readText() : null,
+      onMessage: (text) => { status(text); setTimeout(() => { if ($("status").textContent === text) status(""); }, 4000); },
+    })
+    : null;
+  const vv = window.visualViewport;
+  const refit = () => {
+    if (vv) section.style.bottom = `${keyboardInset({ innerHeight, vvHeight: vv.height, vvOffsetTop: vv.offsetTop })}px`;
+    fit.fit();
+  };
+  if (vv) { vv.addEventListener("resize", refit); vv.addEventListener("scroll", refit); }
+  refit();
+  return {
+    transform: (d) => (bar ? bar.transform(d) : d),
+    dispose: () => {
+      if (vv) { vv.removeEventListener("resize", refit); vv.removeEventListener("scroll", refit); }
+      section.style.bottom = "";
+      if (bar) bar.dispose();
+    },
+  };
 }
 
 // ---- 远程桌面（M11.6）：画面画到画布上，键盘鼠标交给网页节点核心。密码只在内存里。 ----
