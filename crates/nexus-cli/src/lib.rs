@@ -16,6 +16,7 @@ pub mod launch;
 pub mod management;
 mod management_settings;
 mod management_questions;
+pub mod management_inbox;
 pub mod proxy_engine;
 pub mod share_guest;
 pub mod terminal_bridge;
@@ -481,6 +482,11 @@ pub enum Cmd {
         /// 只让这台审批设备看到和回答
         #[arg(long, value_name = "设备")]
         to: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// agent 收件箱（R140）：各设备上本机有权看到的待审批单、待回答的问题、agent 正在运行的终端会话和最近的结局
+    Inbox {
         #[arg(long)]
         json: bool,
     },
@@ -1862,6 +1868,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         Cmd::AskHuman { prompt, kind, options, timeout, to, json } => {
             return ask_human(ctl, prompt, kind, options, timeout.as_deref(), to.clone(), *json, sink).await
         }
+        Cmd::Inbox { json } => (CtlRequest::Inbox, *json),
         Cmd::Questions { cmd: QuestionsCmd::Ls { node, json } } => (CtlRequest::QuestionList { node: node.clone() }, *json),
         Cmd::Questions { cmd: QuestionsCmd::Decline { id, node, note, json } } => (
             CtlRequest::QuestionAnswer {
@@ -3063,6 +3070,15 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
 ", i.message));
                 }
                 out
+            }
+        }
+        CtlResponse::Inbox { devices, unreachable, outdated } => {
+            let mut v = management_inbox::inbox_value(&devices, &unreachable, &outdated);
+            if json {
+                v["schema"] = json!(JSON_SCHEMA);
+                doc(v)
+            } else {
+                management_inbox::inbox_text(&v)
             }
         }
         CtlResponse::Questions { questions, unreachable } => {

@@ -133,7 +133,7 @@ export function QuestionsPanel({ refresh, active }: { refresh: number; active: b
   );
 }
 
-function QuestionCard({ question: q, now, onDone }: {
+export function QuestionCard({ question: q, now, onDone }: {
   question: HumanQuestion;
   now: number;
   onDone: (q: HumanQuestion, state: "answered" | "declined", summary: string) => void;

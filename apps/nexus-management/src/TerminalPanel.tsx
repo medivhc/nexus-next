@@ -188,7 +188,7 @@ function isSafePaste(value: string): boolean {
   return value.length > 0 && value.length <= maxPasteLength && !/[\x00-\x1f\x7f-\x9f\u2028\u2029]/u.test(value);
 }
 
-function TerminalView({ device, session, create, onLeave }: { device: Device; session: string; create: boolean; onLeave: () => void }) {
+export function TerminalView({ device, session, create, onLeave }: { device: Device; session: string; create: boolean; onLeave: () => void }) {
   const host = useRef<HTMLDivElement>(null);
   const handleRef = useRef<string | undefined>(undefined);
   const sendRef = useRef<(data: string) => void>(() => {});

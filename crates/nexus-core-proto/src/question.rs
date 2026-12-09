@@ -31,6 +31,16 @@ pub const MAX_PENDING: usize = 32;
 pub const MAX_PENDING_PER_AGENT: usize = 4;
 /// 记住多少个已有结局的问题，用来对重复回答回应「状态冲突」。
 pub const MAX_RESOLVED: usize = 256;
+/// 收件箱（R140）里给人看的最近结局，只留这么多条（新的在前）。
+pub const MAX_RECENT: usize = 32;
+
+/// 一个已有结局的问题，给收件箱看（R140）：问题本身、结局和结案时间。只在内存里。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClosedQuestion {
+    pub question: Question,
+    pub outcome: QuestionOutcome,
+    pub at: Timestamp,
+}
 
 /// 题型。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -247,6 +257,8 @@ pub fn answer_labels(spec: &QuestionSpec, answer: &Answer) -> Vec<String> {
 pub struct QuestionBook {
     pending: BTreeMap<String, Question>,
     resolved: Vec<(String, QuestionOutcome)>,
+    /// 最近结案的问题（R140），新的在前，最多 [`MAX_RECENT`] 个。
+    recent: std::collections::VecDeque<ClosedQuestion>,
 }
 
 impl QuestionBook {
@@ -288,7 +300,8 @@ impl QuestionBook {
         }
         let Some(q) = self.pending.get(id) else { return Err(AnswerError::NotFound) };
         if now >= q.deadline {
-            self.finish(id, QuestionOutcome::Timeout);
+            let at = q.deadline;
+            self.finish(id, QuestionOutcome::Timeout, at);
             return Err(AnswerError::AlreadyResolved(QuestionOutcome::Timeout));
         }
         validate_reply(&q.spec, &reply).map_err(AnswerError::Invalid)?;
@@ -296,23 +309,30 @@ impl QuestionBook {
             Reply::Answer(a) => QuestionOutcome::Answered(a),
             Reply::Decline { note } => QuestionOutcome::Declined { note: note.trim().to_string() },
         };
-        self.finish(id, outcome.clone());
+        self.finish(id, outcome.clone(), now);
         Ok(outcome)
     }
 
     /// 把截止时间已到的问题按超时结案，返回它们。
     pub fn expire(&mut self, now: Timestamp) -> Vec<Question> {
         let due: Vec<String> = self.pending.values().filter(|q| now >= q.deadline).map(|q| q.id.clone()).collect();
-        due.into_iter().filter_map(|id| self.finish(&id, QuestionOutcome::Timeout)).collect()
+        due.into_iter().filter_map(|id| self.finish(&id, QuestionOutcome::Timeout, now)).collect()
     }
 
     /// 取消一个还在等待的问题。已有结局的不变。
-    pub fn cancel(&mut self, id: &str, reason: &str) -> Option<Question> {
-        self.finish(id, QuestionOutcome::Cancelled { reason: reason.to_string() })
+    pub fn cancel(&mut self, id: &str, reason: &str, now: Timestamp) -> Option<Question> {
+        self.finish(id, QuestionOutcome::Cancelled { reason: reason.to_string() }, now)
     }
 
-    fn finish(&mut self, id: &str, outcome: QuestionOutcome) -> Option<Question> {
+    /// 最近结案的问题（R140 收件箱），新的在前。
+    pub fn recent(&self) -> Vec<ClosedQuestion> {
+        self.recent.iter().cloned().collect()
+    }
+
+    fn finish(&mut self, id: &str, outcome: QuestionOutcome, at: Timestamp) -> Option<Question> {
         let q = self.pending.remove(id)?;
+        self.recent.push_front(ClosedQuestion { question: q.clone(), outcome: outcome.clone(), at });
+        self.recent.truncate(MAX_RECENT);
         self.resolved.push((id.to_string(), outcome));
         if self.resolved.len() > MAX_RESOLVED {
             let drop = self.resolved.len() - MAX_RESOLVED;
@@ -398,6 +418,18 @@ mod tests {
     }
 
     #[test]
+    fn recent_questions_keep_outcome_and_time_newest_first() {
+        // covers: R140
+        let mut b = QuestionBook::default();
+        b.open(q("q1", 1, QuestionKind::Confirm, &[], 0)).unwrap();
+        b.open(q("q2", 1, QuestionKind::Confirm, &[], 0)).unwrap();
+        b.answer("q1", Reply::Decline { note: "不用".into() }, Timestamp(7)).unwrap();
+        b.cancel("q2", "agent 已被撤销", Timestamp(9));
+        let seen: Vec<_> = b.recent().iter().map(|c| (c.question.id.clone(), c.outcome.kind(), c.at.0)).collect();
+        assert_eq!(seen, [("q2".to_string(), "cancelled", 9), ("q1".to_string(), "declined", 7)]);
+    }
+
+    #[test]
     fn first_reply_wins_and_timeout_is_never_an_answer() {
         // covers: R139
         let mut b = QuestionBook::default();
@@ -429,8 +461,8 @@ mod tests {
         assert_eq!(b.expire(Timestamp(DEFAULT_TIMEOUT_MS)).len(), 1);
         assert_eq!(b.outcome("e1"), Some(&QuestionOutcome::Timeout));
         b.open(q("c1", 1, QuestionKind::Text, &[], 0)).unwrap();
-        assert!(b.cancel("c1", "agent 已被撤销").is_some());
-        assert!(b.cancel("c1", "again").is_none(), "已有结局的不变");
+        assert!(b.cancel("c1", "agent 已被撤销", Timestamp(1)).is_some());
+        assert!(b.cancel("c1", "again", Timestamp(1)).is_none(), "已有结局的不变");
         assert_eq!(b.open(q("c1", 1, QuestionKind::Text, &[], 0)), Err(OpenError::DuplicateId));
         for i in 0..MAX_PENDING_PER_AGENT {
             b.open(q(&format!("a{i}"), 2, QuestionKind::Confirm, &[], 0)).unwrap();

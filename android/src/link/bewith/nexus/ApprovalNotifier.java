@@ -19,7 +19,7 @@ import org.json.JSONObject;
  * 随需审批的通知（M12.3）：VPN 运行时每 3 秒问一次核心，每张待审批单一条通知，
  * 上面有“放行一次”“放行 10 分钟”“拒绝”（可在通知里写说明）。单子有了结局后通知自动撤掉。
  * 通知的文字由核心给出（nativeApprovalList），这里只负责显示。
- * agent 提给本人的问题（R139）也走这个通道：通知上没有按钮，点开到管理页「agent 提问」回答。
+ * agent 提给本人的问题（R139）也走这个通道：通知上没有按钮。点通知正文（审批单和问题都一样）进收件箱（R140）。
  */
 final class ApprovalNotifier {
     static final String CHANNEL = "approvals";
@@ -145,13 +145,14 @@ final class ApprovalNotifier {
         if (left > 0) {
             b.setTimeoutAfter(left + 5000);
         }
+        // R140：点通知正文进收件箱（审批单与问题都在那里，也能看 agent 的会话和最近的裁决）。
+        Intent open = new Intent(context, ManagementActivity.class)
+            .putExtra(ManagementActivity.EXTRA_SECTION, "inbox")
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        b.setContentIntent(PendingIntent.getActivity(context, key.hashCode(), open,
+            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE));
         if (a.optBoolean("question")) {
-            // R139：agent 提给本人的问题。通知只提示有问题待答，点开到管理页「agent 提问」回答，没有回答按钮。
-            Intent open = new Intent(context, ManagementActivity.class)
-                .putExtra(ManagementActivity.EXTRA_SECTION, "questions")
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-            b.setContentIntent(PendingIntent.getActivity(context, key.hashCode(), open,
-                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE));
+            // R139：agent 提给本人的问题。通知只提示有问题待答，点开到收件箱回答，没有回答按钮。
             return b.build();
         }
         b.addAction(new Notification.Action.Builder(null, "放行一次", action(key, node, id, "once", false)).build());

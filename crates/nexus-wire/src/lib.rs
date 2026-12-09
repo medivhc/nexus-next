@@ -21,7 +21,7 @@ pub use service_health::{ServiceHealth, ServiceHealthCheck, ServiceHealthError, 
 /// 规则见 docs/protocol.md。
 pub const WIRE_VERSION: u16 = 19;
 /// 次版本：同一主版本内只增加请求、回应和错误码，已有的编码不变（M7.1）。
-pub const WIRE_MINOR: u16 = 21;
+pub const WIRE_MINOR: u16 = 22;
 /// 单帧上限。超过即视为协议错误。
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -260,6 +260,56 @@ pub enum Request {
     QuestionList,
     /// 回答或拒答这台设备上的一个问题。回应 `QuestionAnswered`；已有结局时为 `InvalidState`。
     QuestionAnswer { id: String, reply: nexus_core_proto::question::Reply },
+    /// agent 收件箱（19.22，R140）：这台设备上调用者有权看到的 agent 待办与近况。agent 凭据和网页登录一律拒绝；
+    /// 待审批单、问题和最近结局只给这台设备的审批设备（资格同 `ApprovalList`），agent 建立的终端会话给名册内的设备。
+    /// 回应 `Inbox`。追加在末尾、不 cfg（网页节点暂不发出）。
+    Inbox,
+}
+
+/// 收件箱里一台设备的内容（19.22，R140）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxDigest {
+    /// 调用者是这台设备的审批设备时才有；不是时为 `None`（界面据此说明为什么看不到）。
+    pub approver: Option<InboxApproverView>,
+    /// agent 建立、仍在运行的终端会话。
+    pub sessions: Vec<AgentSessionInfo>,
+}
+
+/// 审批设备能看到的部分：待审批单、待回答的问题、最近的结局（新的在前）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxApproverView {
+    pub approvals: Vec<ApprovalInfo>,
+    pub questions: Vec<QuestionInfo>,
+    pub recent: Vec<InboxOutcome>,
+}
+
+/// 一条最近的结局：审批单或问题。不含回答内容与拒绝说明（审计也不记）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxOutcome {
+    /// `approval` 或 `question`。
+    pub kind: String,
+    pub id: String,
+    pub node: String,
+    pub agent_label: String,
+    pub agent_id: nexus_core_proto::PublicKey,
+    /// 审批单：能力与具体操作；问题：题目。
+    pub summary: String,
+    /// 审批单：`approved_once`、`approved_ttl`、`denied_by_user`、`approval_timeout`、`cancelled`；
+    /// 问题：`answered`、`declined`、`timeout`、`cancelled`。以字符串传，以后加了新结局旧界面照样能显示。
+    pub outcome: String,
+    pub at: Timestamp,
+}
+
+/// agent 建立、仍在运行的一个终端会话（R140）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSessionInfo {
+    pub node: String,
+    pub name: String,
+    pub agent_label: String,
+    pub agent_id: nexus_core_proto::PublicKey,
+    pub clients: u32,
+    pub created_at: Timestamp,
+    pub size: Size,
 }
 
 /// 一个等待本人回答的问题，给审批设备看（R139）。
@@ -661,7 +711,7 @@ impl Request {
             Request::RecoveryShareStore(_) | Request::RecoveryShareDrop { .. } | Request::RecoveryShareRequest { .. } => {
                 TrafficClass::Interactive
             }
-            Request::QuestionList | Request::QuestionAnswer { .. } => TrafficClass::Interactive,
+            Request::QuestionList | Request::QuestionAnswer { .. } | Request::Inbox => TrafficClass::Interactive,
             #[cfg(target_arch = "wasm32")]
             _ => TrafficClass::Interactive,
         }
@@ -1039,6 +1089,8 @@ pub enum Response {
     Questions(Vec<QuestionInfo>),
     /// 见 [`Request::QuestionAnswer`]：回答生效后的结局。
     QuestionAnswered { id: String, outcome: nexus_core_proto::question::QuestionOutcome },
+    /// 见 [`Request::Inbox`]（19.22，R140）。
+    Inbox(InboxDigest),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1389,6 +1441,8 @@ pub enum CtlRequest {
     QuestionList { node: Option<String> },
     /// 回答或拒答一个问题（R139）。回应 `QuestionAnswered`。agent 不能用。
     QuestionAnswer { node: Option<String>, id: String, reply: nexus_core_proto::question::Reply },
+    /// agent 收件箱（R140）：问遍所有设备。回应 `Inbox`。agent 不能用。
+    Inbox,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1627,6 +1681,16 @@ pub enum CtlResponse {
     },
     Questions { questions: Vec<QuestionInfo>, unreachable: Vec<String> },
     QuestionAnswered { node: String, id: String, outcome: nexus_core_proto::question::QuestionOutcome },
+    /// 收件箱（R140）：各设备的内容。`unreachable` 是没问到的设备；`outdated` 是协议早于 19.22 的设备，
+    /// 只从它们取到了待审批单与问题（`InboxDevice::digest.sessions` 为空、`recent` 为空）。
+    Inbox { devices: Vec<InboxDevice>, unreachable: Vec<String>, outdated: Vec<String> },
+}
+
+/// 收件箱里的一台设备（本机控制通道，R140）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxDevice {
+    pub node: String,
+    pub digest: InboxDigest,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

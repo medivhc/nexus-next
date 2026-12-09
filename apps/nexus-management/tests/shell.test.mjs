@@ -119,7 +119,7 @@ const sections = [
   ["路由与分流", ["规则诊断", "DNS 规则", "代理订阅"]],
   ["连接与诊断", ["实际连接"]],
   ["跨节点管理", ["跨节点管理"]],
-  ["安全与凭据", ["入网审批", "agent 提问", "Vault"]],
+  ["安全与凭据", ["入网审批", "收件箱", "agent 提问", "Vault"]],
   ["网络设置", ["网络参数", "连通韧性"]],
 ];
 
@@ -240,7 +240,7 @@ test("Android embedded sections show real child destinations without a second pr
     ["#mobile-devices", "设备与服务", ["设备与服务", "终端", "总览与拓扑"], "终端", "终端"],
     ["#mobile-routes", "代理订阅", ["代理订阅", "DNS 规则", "规则诊断"], "DNS 规则", "DNS 规则"],
     ["#mobile-diagnostics", "实际连接", ["实际连接", "连通韧性"], "连通韧性", "连通韧性"],
-    ["#mobile-security", "入网审批", ["入网审批", "跨节点管理", "连通韧性", "本机确认"], "本机确认", "跨节点管理"],
+    ["#mobile-security", "入网审批", ["入网审批", "收件箱", "跨节点管理", "连通韧性", "本机确认"], "本机确认", "跨节点管理"],
   ];
   // Reuse one page and process; distinct navigations still remount the packaged app.
   await withPage({ width: 320, height: 640 }, false, async (page, errors) => {

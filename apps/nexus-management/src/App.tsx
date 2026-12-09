@@ -17,12 +17,13 @@ import { TerminalPanel } from "./TerminalPanel";
 import { Overview } from "./Overview";
 import { VaultPanel } from "./VaultPanel";
 import { QuestionsPanel } from "./QuestionsPanel";
+import { InboxPanel } from "./InboxPanel";
 import { NetworkSettings } from "./NetworkSettings";
 import { Response, useRequest } from "./shared/request";
 import { BrandMark, NavIcon, ThemeToggle } from "./shared/ui";
 import { useTheme } from "./theme";
 
-type Tab = "overview" | "devices" | "terminal" | "managed" | "enrollment" | "connectivity" | "proxy" | "flows" | "rules" | "dns" | "vault" | "questions" | "network";
+type Tab = "overview" | "devices" | "terminal" | "managed" | "enrollment" | "connectivity" | "proxy" | "flows" | "rules" | "dns" | "vault" | "questions" | "inbox" | "network";
 type Section = { title: string; pages: { id: Tab; title: string }[] };
 // R163：七大分区（docs/design/DESIGN.md §5.1），页面按钮名称沿用旧标签页。
 const sections: Section[] = [
@@ -31,7 +32,7 @@ const sections: Section[] = [
   { title: "路由与分流", pages: [{ id: "rules", title: "规则诊断" }, { id: "dns", title: "DNS 规则" }, { id: "proxy", title: "代理订阅" }] },
   { title: "连接与诊断", pages: [{ id: "flows", title: "实际连接" }] },
   { title: "跨节点管理", pages: [{ id: "managed", title: "跨节点管理" }] },
-  { title: "安全与凭据", pages: [{ id: "enrollment", title: "入网审批" }, { id: "questions", title: "agent 提问" }, { id: "vault", title: "Vault" }] },
+  { title: "安全与凭据", pages: [{ id: "enrollment", title: "入网审批" }, { id: "inbox", title: "收件箱" }, { id: "questions", title: "agent 提问" }, { id: "vault", title: "Vault" }] },
   { title: "网络设置", pages: [{ id: "network", title: "网络参数" }, { id: "connectivity", title: "连通韧性" }] },
 ];
 
@@ -40,7 +41,9 @@ const mobileSections: Record<string, { pages: Tab[]; start: Tab }> = {
   "#mobile-topology": { pages: ["devices", "terminal", "overview"], start: "overview" },
   "#mobile-routes": { pages: ["proxy", "dns", "rules"], start: "proxy" },
   "#mobile-diagnostics": { pages: ["flows", "connectivity"], start: "flows" },
-  "#mobile-security": { pages: ["enrollment", "managed", "connectivity"], start: "enrollment" },
+  "#mobile-security": { pages: ["enrollment", "inbox", "managed", "connectivity"], start: "enrollment" },
+  // R140：Android 审批与提问通知点进来落在收件箱。
+  "#mobile-inbox": { pages: ["inbox", "questions"], start: "inbox" },
 };
 
 const DECISION_LABEL: Record<string, string> = {
@@ -96,6 +99,7 @@ function initialTab(): Tab {
     case "#enrollment": return "enrollment";
     case "#devices": return "devices";
     case "#questions": return "questions";
+    case "#inbox": return "inbox";
     default: return "overview";
   }
 }
@@ -127,6 +131,12 @@ export function App() {
         setVisited((prev) => (prev.has("questions") ? prev : new Set(prev).add("questions")));
         setTab("questions");
         setConfirmFocus(false);
+      } else if (location.hash === "#inbox" || location.hash === "#mobile-inbox") {
+        // R140：通知再次点进来时回到收件箱并立即刷新。
+        setVisited((prev) => (prev.has("inbox") ? prev : new Set(prev).add("inbox")));
+        setTab("inbox");
+        setConfirmFocus(false);
+        setRefresh((n) => n + 1);
       } else if (location.hash === "#enrollment") {
         setVisited((prev) => (prev.has("enrollment") ? prev : new Set(prev).add("enrollment")));
         setTab("enrollment");
@@ -219,6 +229,7 @@ export function App() {
         {visited.has("dns") && <div hidden={tab !== "dns"}><DnsPanel refresh={refresh} /></div>}
         {visited.has("rules") && <div hidden={tab !== "rules"}><Rules /></div>}
         {visited.has("vault") && <div hidden={tab !== "vault"}><VaultPanel refresh={refresh} /></div>}
+        {visited.has("inbox") && <div hidden={tab !== "inbox"}><InboxPanel refresh={refresh} active={tab === "inbox"} /></div>}
         {visited.has("questions") && <div hidden={tab !== "questions"}><QuestionsPanel refresh={refresh} active={tab === "questions"} /></div>}
         {visited.has("network") && <div hidden={tab !== "network"}><NetworkSettings refresh={refresh} onConnectivity={() => selectTab("connectivity")} /></div>}
       </main>

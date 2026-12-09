@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-# covers: R119, R121, R155, R156
+# covers: R119, R121, R140, R155, R156
 """Open an authorized HTTP service from the Android management UI in an isolated guest.
 
 可选：--check-dns-probe 在诊断页探测 home.internal 与 web.home.internal（R155）；
---check-terminal 在管理页“终端”标签附着 home 的 main 会话、输入命令、断开并结束会话（R156）。
+--check-terminal 在管理页“终端”标签附着 home 的 main 会话、输入命令、断开并结束会话（R156）；
+--check-inbox 从通知同一入口（ManagementActivity section=inbox）打开收件箱，放行 agent 的审批单并看到最近的裁决（R140）。
 """
 
 import argparse
@@ -235,6 +236,9 @@ def host_fixture(stack, args, work, proof):
             raise RuntimeError(f"home 控制请求 {args[0]} 失败（退出码 {result.returncode}）")
         return json.loads(result.stdout)
 
+    # R140：收件箱用例要以 agent 身份在 home 上发请求。
+    control.base = base
+    control.env = environment
     control("init", "--skip-recovery-check", "--name", "home")
     control("publish", "web", "--port", str(http.server_port), "--proto", "http")
     control("service", "health-check", "web", "--http-path", "/health")
@@ -293,6 +297,27 @@ def check_terminal(device, home, work):
     device.wait_tap("确认结束", lambda value: value == "确认结束会话 main" or value == "确认结束")
     wait_for("home 上的 main 会话已结束",
              lambda: "main" not in [item["name"] for item in home("session", "ls", "home")["sessions"]], timeout=30)
+
+
+def check_inbox(device, home):
+    """R140：手机是 home 的审批设备；agent 的请求挂起后，从通知同一入口打开收件箱，在收件箱里放行，
+    agent 得到结果，最近的裁决里出现“单次放行”。"""
+    home("device", "set-approver", "phone", "on")
+    home("approval", "timeout", "3m")
+    cred = home("agent", "issue", "--label", "ci", "--ttl", "1h", "--ask", "term.exec@home")["credential"]
+    agent = subprocess.Popen([*home.base, "--agent", cred, "exec", "home", "--reason", "inbox-e2e", "--", "echo", "ok"],
+                             env=home.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        device.shell("am", "start", "-n", f"{APP}/.ManagementActivity", "--es", "section", "inbox")
+        wait_for("收件箱显示 agent 的待审批单",
+                 lambda: (lambda values: "收件箱" in values and any("echo ok" in v for v in values)
+                          and any("理由：inbox-e2e" in v for v in values))(ui_values(device.ui())), timeout=60)
+        device.wait_tap("在收件箱里放行一次", lambda value: value == "放行一次")
+        out, err = agent.communicate(timeout=60)
+        assert agent.returncode == 0 and out == "ok\n", f"agent 没有得到放行：{agent.returncode} {err[-400:]}"
+        wait_for("最近的裁决里出现单次放行", lambda: "单次放行" in ui_values(device.ui()), timeout=30)
+    finally:
+        stop_process(agent)
 
 
 def run(args, work):
@@ -377,6 +402,8 @@ def run(args, work):
             check_dns_probe(device)
         if args.check_terminal:
             check_terminal(device, home, work)
+        if args.check_inbox:
+            check_inbox(device, home)
 
 
 def main():
@@ -393,6 +420,7 @@ def main():
     parser.add_argument("--relay-bin", type=Path, default=ROOT / "target/release/examples/local_relay")
     parser.add_argument("--check-dns-probe", action="store_true", help="另外验收诊断页的 DNS 解析探测（R155）")
     parser.add_argument("--check-terminal", action="store_true", help="另外验收管理页的终端标签（R156）")
+    parser.add_argument("--check-inbox", action="store_true", help="另外验收收件箱：从通知入口打开并放行审批单（R140）")
     args = parser.parse_args()
     for key in ("apk", "bin", "android_bin", "relay_bin", "sdk"):
         setattr(args, key, getattr(args, key).resolve(strict=True))

@@ -64,7 +64,7 @@ impl<T: Transport, S: System> Drop for Waiting<'_, T, S> {
         if !self.done {
             let mut st = self.node.approvals.borrow_mut();
             st.waiters.remove(&self.id);
-            st.book.cancel(&self.id);
+            st.book.cancel(&self.id, self.node.system.now());
         }
     }
 }
