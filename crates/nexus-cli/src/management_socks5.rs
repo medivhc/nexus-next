@@ -29,11 +29,18 @@ pub(crate) struct Upstream {
 
 /// `主机:端口`，端口 1–65535；IPv6 写成 `[::1]:1080`。
 pub(crate) fn valid_address(address: &str) -> bool {
-    let Some((host, port)) = address.rsplit_once(':') else { return false };
-    let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    let Some((host, port)) = address.rsplit_once(':') else {
+        return false;
+    };
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
     !host.is_empty()
         && host.len() <= 253
-        && !host.chars().any(|c| c.is_whitespace() || c == '/' || c == '@')
+        && !host
+            .chars()
+            .any(|c| c.is_whitespace() || c == '/' || c == '@')
         && port.parse::<u16>().is_ok_and(|p| p > 0)
 }
 
@@ -48,7 +55,8 @@ pub(crate) fn load(dir: &Path) -> Vec<Upstream> {
 }
 
 fn save(dir: &Path, list: &[Upstream]) -> Result<(), Error> {
-    let bytes = serde_json::to_vec_pretty(list).map_err(|_| Error::new("internal", "无法编码 SOCKS5 名单"))?;
+    let bytes = serde_json::to_vec_pretty(list)
+        .map_err(|_| Error::new("internal", "无法编码 SOCKS5 名单"))?;
     let path = dir.join(FILE);
     let tmp = dir.join(format!("{FILE}.tmp"));
     std::fs::write(&tmp, bytes)
@@ -91,15 +99,26 @@ pub(crate) async fn probe(address: &str, target: &str, port: u16) -> Result<(), 
         return Err("地址要写成 主机:端口（端口 1–65535）".into());
     }
     let (host, p) = address.rsplit_once(':').unwrap_or_default();
-    let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
     let run = async {
-        let mut s = TcpStream::connect((host, p.parse::<u16>().unwrap_or(0))).await.map_err(|e| match e.kind() {
-            std::io::ErrorKind::ConnectionRefused => "连接被拒绝（代理没在运行或端口不对）".to_string(),
-            _ => format!("连不上代理：{e}"),
-        })?;
-        s.write_all(&[5, 1, 0]).await.map_err(|e| format!("连接失败：{e}"))?;
+        let mut s = TcpStream::connect((host, p.parse::<u16>().unwrap_or(0)))
+            .await
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::ConnectionRefused => {
+                    "连接被拒绝（代理没在运行或端口不对）".to_string()
+                }
+                _ => format!("连不上代理：{e}"),
+            })?;
+        s.write_all(&[5, 1, 0])
+            .await
+            .map_err(|e| format!("连接失败：{e}"))?;
         let mut hello = [0u8; 2];
-        s.read_exact(&mut hello).await.map_err(|_| "对方提前关闭了连接".to_string())?;
+        s.read_exact(&mut hello)
+            .await
+            .map_err(|_| "对方提前关闭了连接".to_string())?;
         if hello[0] != 5 {
             return Err("对方不是 SOCKS5 代理".to_string());
         }
@@ -111,9 +130,13 @@ pub(crate) async fn probe(address: &str, target: &str, port: u16) -> Result<(), 
         let mut req = vec![5, 1, 0, 3, target.len() as u8];
         req.extend_from_slice(target.as_bytes());
         req.extend_from_slice(&port.to_be_bytes());
-        s.write_all(&req).await.map_err(|e| format!("连接失败：{e}"))?;
+        s.write_all(&req)
+            .await
+            .map_err(|e| format!("连接失败：{e}"))?;
         let mut head = [0u8; 4];
-        s.read_exact(&mut head).await.map_err(|_| "对方提前关闭了连接".to_string())?;
+        s.read_exact(&mut head)
+            .await
+            .map_err(|_| "对方提前关闭了连接".to_string())?;
         if head[0] != 5 {
             return Err("代理回应格式不对".to_string());
         }
@@ -122,7 +145,9 @@ pub(crate) async fn probe(address: &str, target: &str, port: u16) -> Result<(), 
         }
         Ok(())
     };
-    tokio::time::timeout(TIMEOUT, run).await.unwrap_or_else(|_| Err("超时没有回应".into()))
+    tokio::time::timeout(TIMEOUT, run)
+        .await
+        .unwrap_or_else(|_| Err("超时没有回应".into()))
 }
 
 fn view(list: &[Upstream]) -> Value {
@@ -137,7 +162,10 @@ pub(crate) fn list(dir: &Path) -> Value {
 pub(crate) async fn test(dir: &Path, address: String, add: bool) -> Result<Value, Error> {
     let address = address.trim().to_string();
     if !valid_address(&address) {
-        return Err(Error::new("invalid_input", "地址要写成 主机:端口（端口 1–65535）"));
+        return Err(Error::new(
+            "invalid_input",
+            "地址要写成 主机:端口（端口 1–65535）",
+        ));
     }
     let result = probe(&address, PROBE_HOST, PROBE_PORT).await;
     let mut all = load(dir);
@@ -146,12 +174,15 @@ pub(crate) async fn test(dir: &Path, address: String, add: bool) -> Result<Value
         return Err(Error::new("invalid_input", "SOCKS5 名单已满"));
     }
     if known || (add && result.is_ok()) {
-        upsert(&mut all, Upstream {
-            address: address.clone(),
-            ok: result.is_ok(),
-            checked_at: now_ms(),
-            error: result.as_ref().err().cloned().unwrap_or_default(),
-        });
+        upsert(
+            &mut all,
+            Upstream {
+                address: address.clone(),
+                ok: result.is_ok(),
+                checked_at: now_ms(),
+                error: result.as_ref().err().cloned().unwrap_or_default(),
+            },
+        );
         save(dir, &all)?;
     }
     let mut out = view(&all);
@@ -174,7 +205,10 @@ mod tests {
     use tokio::net::TcpListener;
 
     /// 只回固定字节的假 SOCKS5；记下 CONNECT 的目标。
-    async fn fake(hello: [u8; 2], reply: Option<u8>) -> (String, tokio::task::JoinHandle<Option<String>>) {
+    async fn fake(
+        hello: [u8; 2],
+        reply: Option<u8>,
+    ) -> (String, tokio::task::JoinHandle<Option<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let task = tokio::spawn(async move {
@@ -203,15 +237,27 @@ mod tests {
         assert_eq!(task.await.unwrap().as_deref(), Some("www.gstatic.com:80"));
 
         let (addr, _t) = fake([5, 0xff], None).await;
-        assert!(probe(&addr, PROBE_HOST, PROBE_PORT).await.unwrap_err().contains("用户名密码"));
+        assert!(probe(&addr, PROBE_HOST, PROBE_PORT)
+            .await
+            .unwrap_err()
+            .contains("用户名密码"));
         let (addr, _t) = fake([5, 0], Some(5)).await;
-        assert!(probe(&addr, PROBE_HOST, PROBE_PORT).await.unwrap_err().contains("连接被拒绝"));
+        assert!(probe(&addr, PROBE_HOST, PROBE_PORT)
+            .await
+            .unwrap_err()
+            .contains("连接被拒绝"));
         let (addr, _t) = fake([b'H', b'T'], None).await;
-        assert!(probe(&addr, PROBE_HOST, PROBE_PORT).await.unwrap_err().contains("不是 SOCKS5"));
+        assert!(probe(&addr, PROBE_HOST, PROBE_PORT)
+            .await
+            .unwrap_err()
+            .contains("不是 SOCKS5"));
         let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dead = closed.local_addr().unwrap().to_string();
         drop(closed);
-        assert!(probe(&dead, PROBE_HOST, PROBE_PORT).await.unwrap_err().contains("连接被拒绝"));
+        assert!(probe(&dead, PROBE_HOST, PROBE_PORT)
+            .await
+            .unwrap_err()
+            .contains("连接被拒绝"));
         assert!(probe("bad", PROBE_HOST, PROBE_PORT).await.is_err());
     }
 
@@ -220,7 +266,16 @@ mod tests {
         for ok in ["127.0.0.1:7890", "proxy.lan:1080", "[::1]:1080"] {
             assert!(valid_address(ok), "{ok}");
         }
-        for bad in ["127.0.0.1", ":80", "h:0", "h:70000", "h:x", "a b:80", "u@h:80", ""] {
+        for bad in [
+            "127.0.0.1",
+            ":80",
+            "h:0",
+            "h:70000",
+            "h:x",
+            "a b:80",
+            "u@h:80",
+            "",
+        ] {
             assert!(!valid_address(bad), "{bad}");
         }
     }
@@ -234,7 +289,10 @@ mod tests {
         drop(closed);
         let out = test(dir.path(), dead.clone(), true).await.unwrap();
         assert_eq!(out["ok"], false);
-        assert!(load(dir.path()).is_empty(), "a failing address is not added");
+        assert!(
+            load(dir.path()).is_empty(),
+            "a failing address is not added"
+        );
 
         let (good, _t) = fake([5, 0], Some(0)).await;
         let out = test(dir.path(), good.clone(), true).await.unwrap();
