@@ -20,11 +20,12 @@ import { QuestionsPanel } from "./QuestionsPanel";
 import { RecoverySharesPanel } from "./RecoverySharesPanel";
 import { InboxPanel } from "./InboxPanel";
 import { NetworkSettings } from "./NetworkSettings";
+import { SignedApprovalPanel } from "./SignedApprovalPanel";
 import { Response, useRequest } from "./shared/request";
 import { BrandMark, NavIcon, ThemeToggle } from "./shared/ui";
 import { useTheme } from "./theme";
 
-type Tab = "overview" | "devices" | "terminal" | "managed" | "enrollment" | "connectivity" | "proxy" | "flows" | "rules" | "dns" | "vault" | "questions" | "recovery" | "inbox" | "network";
+type Tab = "overview" | "devices" | "terminal" | "managed" | "enrollment" | "connectivity" | "proxy" | "flows" | "rules" | "dns" | "vault" | "questions" | "recovery" | "inbox" | "signed" | "network";
 type Section = { title: string; pages: { id: Tab; title: string }[] };
 // R163：七大分区（docs/design/DESIGN.md §5.1），页面按钮名称沿用旧标签页。
 const sections: Section[] = [
@@ -33,7 +34,7 @@ const sections: Section[] = [
   { title: "路由与分流", pages: [{ id: "rules", title: "规则诊断" }, { id: "dns", title: "DNS 规则" }, { id: "proxy", title: "代理订阅" }] },
   { title: "连接与诊断", pages: [{ id: "flows", title: "实际连接" }] },
   { title: "跨节点管理", pages: [{ id: "managed", title: "跨节点管理" }] },
-  { title: "安全与凭据", pages: [{ id: "enrollment", title: "入网审批" }, { id: "inbox", title: "收件箱" }, { id: "questions", title: "agent 提问" }, { id: "vault", title: "Vault" }, { id: "recovery", title: "恢复分片" }] },
+  { title: "安全与凭据", pages: [{ id: "enrollment", title: "入网审批" }, { id: "inbox", title: "收件箱" }, { id: "questions", title: "agent 提问" }, { id: "signed", title: "签名审批" }, { id: "vault", title: "Vault" }, { id: "recovery", title: "恢复分片" }] },
   { title: "网络设置", pages: [{ id: "network", title: "网络参数" }, { id: "connectivity", title: "连通韧性" }] },
 ];
 
@@ -102,6 +103,7 @@ function initialTab(): Tab {
     case "#questions": return "questions";
     case "#recovery": return "recovery";
     case "#inbox": return "inbox";
+    case "#signed-approval": return "signed";
     default: return "overview";
   }
 }
@@ -234,6 +236,7 @@ export function App() {
         {visited.has("inbox") && <div hidden={tab !== "inbox"}><InboxPanel refresh={refresh} active={tab === "inbox"} /></div>}
         {visited.has("questions") && <div hidden={tab !== "questions"}><QuestionsPanel refresh={refresh} active={tab === "questions"} /></div>}
         {visited.has("recovery") && <div hidden={tab !== "recovery"}><RecoverySharesPanel refresh={refresh} active={tab === "recovery"} /></div>}
+        {visited.has("signed") && <div hidden={tab !== "signed"}><SignedApprovalPanel refresh={refresh} active={tab === "signed"} /></div>}
         {visited.has("network") && <div hidden={tab !== "network"}><NetworkSettings refresh={refresh} onConnectivity={() => selectTab("connectivity")} /></div>}
       </main>
     </div>

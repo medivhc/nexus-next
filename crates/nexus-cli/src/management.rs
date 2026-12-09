@@ -241,6 +241,12 @@ pub enum Request {
     InboxList {},
     InboxDecide { node: String, id: String, decision: crate::management_inbox::UiDecision },
     TerminalWatch { device: String, session: String },
+    /// 签名审批（R137）：本机登记的签名审批设备；移除一台（再输入设备名确认）；需本人签名的待审批单（只读）。
+    SignerStatus {},
+    SignerRemove { device: String, expected: String },
+    SignedApprovals {},
+    /// Vault 条目的释放策略（R138，管理设备）：再输入条目名确认；`version` 是界面看到的版本。
+    VaultPolicySet { name: String, signed: bool, max_ttl_ms: u64, version: u64, expected: String },
 }
 
 #[derive(Debug, Deserialize)]
@@ -552,6 +558,12 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
         Request::VaultOverview {} => return crate::management_settings::vault_overview(ctl).await,
         Request::VaultAudit {} => return crate::management_settings::vault_audit(ctl).await,
         Request::QuestionList {} => return crate::management_questions::list(ctl).await,
+        Request::SignerStatus {} => return crate::management_signed::signer_status(ctl).await,
+        Request::SignerRemove { device, expected } => return crate::management_signed::signer_remove(ctl, device, expected).await,
+        Request::SignedApprovals {} => return crate::management_signed::approvals(ctl).await,
+        Request::VaultPolicySet { name, signed, max_ttl_ms, version, expected } => {
+            return crate::management_signed::vault_policy_set(ctl, name, signed, max_ttl_ms, version, expected).await
+        }
         Request::QuestionAnswer { node, id, reply } => return crate::management_questions::answer(ctl, node, id, reply).await,
         Request::RecoverySharesOverview {} => return crate::management_recovery::overview(ctl).await,
         Request::RecoverySharesCreate { threshold, to, replaces, confirmed } => {

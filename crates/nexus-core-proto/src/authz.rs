@@ -57,6 +57,12 @@ pub struct Grant {
 /// 把它当成名为 `ask.term.exec` 的能力，永远匹配不上真实请求，于是按不匹配拒绝（fail-closed）。
 pub const ASK_PREFIX: &str = "ask.";
 
+/// 需要本人签名确认的授权（R137）的能力前缀：`sign.term.exec@home` 表示 `term.exec@home` 每次都要在登记的
+/// 签名审批设备（手机）上通过强生物识别、由硬件密钥签名放行。和 `ask.` 一样写在能力模式里，证书格式不变；
+/// 不认识它的旧版本把它当成名为 `sign.term.exec` 的能力，永远匹配不上真实请求，于是按不匹配拒绝（fail-closed）。
+/// 它比允许授权和 `ask` 授权都严格：只要有覆盖这次访问的 `sign` 授权，就一定要签名放行。
+pub const SIGN_PREFIX: &str = "sign.";
+
 impl Grant {
     pub fn allows(&self, action: &Action) -> bool {
         self.capability.matches(&action.capability) && self.resource.matches(&action.resource)
@@ -65,6 +71,17 @@ impl Grant {
     /// 这条授权是 `ask` 授权。
     pub fn is_ask(&self) -> bool {
         self.capability.as_str().starts_with(ASK_PREFIX)
+    }
+
+    /// 这条授权是 `sign` 授权（R137）。
+    pub fn is_sign(&self) -> bool {
+        self.capability.as_str().starts_with(SIGN_PREFIX)
+    }
+
+    /// 这条 `sign` 授权覆盖 `action`：去掉前缀后的能力模式与资源都匹配。其他授权返回 `false`。
+    pub fn signs(&self, action: &Action) -> bool {
+        let Some(rest) = self.capability.as_str().strip_prefix(SIGN_PREFIX) else { return false };
+        CapabilityPattern::parse(rest).is_ok_and(|p| p.matches(&action.capability)) && self.resource.matches(&action.resource)
     }
 
     /// 这条 `ask` 授权覆盖 `action`：去掉前缀后的能力模式与资源都匹配。普通授权返回 `false`。
@@ -202,6 +219,12 @@ pub enum DenyReason {
     ApprovalForbidden,
     /// 发出裁决的设备不是这台设备的审批设备（M12.1，R96）。
     NotApprover,
+    /// 审批单需要本人签名确认，而裁决没有签名：旧版本客户端、网页登录、命令行（R137）。
+    SignatureRequired,
+    /// 发出签名裁决的设备没有登记为这台设备的签名审批设备（或登记已移除，R137）。
+    SignerNotEnrolled,
+    /// 签名裁决验签失败：签名不符、过期或内容与审批单不一致（R137）。
+    BadApprovalSignature,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -293,8 +316,10 @@ pub struct Context<'a> {
 /// 时间等检查都已经通过，只差本人批准。凭据本身有问题时仍是拒绝，不会进入审批。
 pub fn decide(ctx: &Context<'_>, peer: NodeId, principal: &Principal, action: &Action) -> Verdict {
     let outcome = match check(ctx, peer, principal, action) {
+        // sign 授权最严格：有允许授权也要签名放行（R137）。
+        Ok(()) if requires_signature(principal, action) => Outcome::Ask,
         Ok(()) => Outcome::Allow,
-        Err(DenyReason::NoMatchingGrant) if asks(principal, action) => Outcome::Ask,
+        Err(DenyReason::NoMatchingGrant) if requires_signature(principal, action) || asks(principal, action) => Outcome::Ask,
         Err(reason) => Outcome::Deny(reason),
     };
     let principal = match principal {
@@ -313,6 +338,12 @@ pub fn decide(ctx: &Context<'_>, peer: NodeId, principal: &Principal, action: &A
         outcome: outcome.clone(),
     };
     Verdict { outcome, audit }
+}
+
+/// agent 的证书里有覆盖这次访问的 `sign` 授权（R137）：这次访问的审批单只接受签名裁决。
+/// 只对 agent 有意义；凭据本身是否有效由 [`decide`] 判定。
+pub fn requires_signature(principal: &Principal, action: &Action) -> bool {
+    matches!(principal, Principal::Agent { cert, .. } if cert.cert.grants.iter().any(|g| g.signs(action)))
 }
 
 /// agent 的证书里有覆盖这次访问的 `ask` 授权。只对 agent 有意义：设备代表本人，网页登录在 M12.1 不支持 `ask`。
@@ -488,6 +519,50 @@ mod tests {
         // 撤销后的 agent 不进入审批。
         roster.revoked_agents.push(crate::roster::RevokedAgent { agent: agent.public(), revoked_at: Timestamp(1) });
         assert_eq!(run(&roster, vec![grant("ask.term.exec", "home")], &exec), Outcome::Deny(DenyReason::AgentRevoked));
+        assert_eq!(run(&roster, vec![grant("sign.term.exec", "home")], &exec), Outcome::Deny(DenyReason::AgentRevoked), "sign 同样");
+    }
+
+    /// `sign` 授权（R137）：进入审批且只接受签名裁决；比允许授权和 ask 都严格；旧逻辑按不匹配拒绝。
+    #[test]
+    fn sign_grant_requires_a_signed_verdict_and_old_logic_rejects_it() {
+        // covers: R137
+        let root = SecretKey::from_seed([1; 32]);
+        let agent = SecretKey::from_seed([3; 32]);
+        let me = NodeId([11; 32]);
+        let peer = NodeId([10; 32]);
+        let roster = Roster {
+            root: root.public(),
+            version: 1,
+            devices: vec![Device { node_id: peer, name: "laptop".into(), role: DeviceRole::Member, added_at: Timestamp(0) }],
+            revoked_agents: vec![],
+            web_keys: vec![],
+            anchor: None,
+        };
+        let grant = |cap: &str, res: &str| Grant {
+            capability: CapabilityPattern::parse(cap).unwrap(),
+            resource: ResourcePattern::parse(res).unwrap(),
+        };
+        let exec = Action { capability: Capability::parse("term.exec").unwrap(), resource: ResourcePath::parse("home").unwrap() };
+        let now = Timestamp(10_000_000);
+        let run = |grants: Vec<Grant>| {
+            let cert = AgentCert { agent: agent.public(), label: "t".into(), not_before: Timestamp(0), not_after: Timestamp(u64::MAX), grants }
+                .issue(&root);
+            let assertion = Assertion { target: me, action: exec.clone(), issued_at: now, nonce: [0; 16] };
+            let signature = assertion.sign(&agent);
+            let p = Principal::Agent { cert, assertion, signature };
+            (decide(&Context { roster: &roster, me, now }, peer, &p, &exec).outcome, requires_signature(&p, &exec))
+        };
+        assert_eq!(run(vec![grant("sign.term.exec", "home")]), (Outcome::Ask, true));
+        assert_eq!(run(vec![grant("sign.term.*", "**")]), (Outcome::Ask, true), "sign 支持通配");
+        assert_eq!(run(vec![grant("sign.term.exec", "home"), grant("*", "**")]), (Outcome::Ask, true), "有允许授权也要签名");
+        assert_eq!(run(vec![grant("sign.term.exec", "home"), grant("ask.term.exec", "home")]), (Outcome::Ask, true));
+        assert_eq!(run(vec![grant("ask.term.exec", "home")]), (Outcome::Ask, false), "ask 不需要签名");
+        assert_eq!(run(vec![grant("sign.term.exec", "nas")]), (Outcome::Deny(DenyReason::NoMatchingGrant), false));
+        // 不认识 sign 的旧逻辑：它既不是允许授权，也不是 ask 授权，于是按不匹配拒绝。
+        let g = grant("sign.term.exec", "home");
+        assert!(!g.allows(&exec) && !g.asks(&exec) && !g.is_ask() && g.is_sign() && g.signs(&exec));
+        // 网页登录和设备身份没有 sign 的概念。
+        assert!(!requires_signature(&Principal::Device, &exec));
     }
 
     #[test]

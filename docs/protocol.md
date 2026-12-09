@@ -68,6 +68,21 @@ M7.1 起，同一协议主版本内的任何两个版本互相连得上（R65）
   agent 凭据拒绝并记审计，网页登录拒绝。结局以字符串传（`approved_once`、`answered` 等），以后加结局旧界面照样能显示。
   19.21 及更早的设备回应 `UnsupportedVersion`，调用方退回到 `ApprovalList` + `QuestionList` 并把它列为“版本较旧”。
   本机控制通道追加 `CtlRequest::Inbox`（列入 agent 禁用）与 `CtlResponse::Inbox { devices, unreachable, outdated }`。
+  19.23（R137、R138）：硬件签名审批与 Vault 签名释放。`Request` 末尾追加
+  `ApprovalListV2`、`ApprovalDecideSigned { id, decision, signed_at, not_after, signature }`、`ApprovalSignerEnroll(SignerEnrollment)`、
+  `ApprovalSignerRemove`、`VaultPushV2 { name, entry, policy }`、`VaultPullV2`，`Response` 末尾追加 `ApprovalsV2(Vec<ApprovalInfoV2>)`、
+  `VaultEntriesV2(Vec<VaultCipherEntryV2>)`；全部 `#[cfg(not(target_arch = "wasm32"))]`（网页节点不参与签名审批），wasm32 上补了同样多的占位
+  （`Request::WasmPad11..16`、`Response::WasmPad7..8`）。签名内容 `VerdictStatement`（审批单、目标设备、签名设备、agent、能力、资源、结局、
+  签名时间、签名失效时间）用新的用途标签 `nexus/v1/signed-approval\0` 加规范编码，ECDSA P-256（SHA-256，DER 或 64 字节定长，高半区 s 规范化后验），
+  签名最长有效 5 分钟、时钟允许差 2 分钟；目标设备按自己的审批单重建签名内容再验签，签名设备改不了其中任何一项。
+  授权的能力前缀 `sign.`（如 `sign.term.exec@home`）**不改证书格式**：不认识它的旧版本把它当成名为 `sign.term.exec` 的能力，按不匹配拒绝。
+  需签名的审批单只接受 `ApprovalDecideSigned`，旧的 `ApprovalDecide`（旧客户端、网页登录、命令行）一律拒绝（`Denied`）并记审计，单子保持等待。
+  标了“需本人签名释放”的 Vault 条目只用 `VaultPushV2` 推送；旧设备回应 `UnsupportedVersion` 时**不退回** `VaultPush`，改推 `entry: None`
+  擦除它手里的旧副本；旧的 `VaultPull` 回应不含这类条目。旧设备不认识 `ApprovalListV2` 时退回 `ApprovalList`（旧设备没有签名审批单）。
+  审计 `DenyReason` 末尾追加 `SignatureRequired`、`SignerNotEnrolled`、`BadApprovalSignature`。本机控制通道追加 `ApprovalListV2`、
+  `ApprovalDecideSigned`、`ApprovalSignPrepare`、`SignerEnroll`、`SignerUnenroll`、`SignerList`、`SignerRemove`、`SignerAllowSoftware`、
+  `VaultPolicySet`、`VaultListV2`、`VaultPutV2`（除 `VaultListV2` 外列入 agent 禁用），回应 `ApprovalsV2`、`ApprovalSignPayload`、`SignerEnrolled`、
+  `Signers`、`VaultListV2`。签名审批登记与 Vault 释放策略各自单独存放（`approval-signers-v1`、`vault-policy-v1`），旧的存储格式不变。
 - 软件版本（`Cargo.toml` 的 `version`，`nexus --version`）和协议版本是两回事：
   不改协议的发布不动 `WIRE_MINOR`。
 

@@ -18,6 +18,7 @@ mod management_settings;
 mod management_questions;
 mod management_recovery;
 pub mod management_inbox;
+mod management_signed;
 pub mod proxy_engine;
 pub mod share_guest;
 pub mod terminal_bridge;
@@ -105,6 +106,8 @@ pub struct Cli {
 // 命令行只解析一次，变体大小不重要。
 #[allow(clippy::large_enum_variant)]
 mod service_health;
+mod signed_approval_cli;
+pub use signed_approval_cli::SignerCmd;
 pub use service_health::ServiceCmd;
 
 #[derive(Subcommand, Debug)]
@@ -779,6 +782,9 @@ pub enum ApprovalCmd {
         /// 限时放行的有效期，例如 10m、1h（也可以写 --remember）
         #[arg(long, visible_alias = "remember", value_name = "时长")]
         ttl: Option<String>,
+        /// 仅测试：用这个软件密钥文件扮演签名审批设备签名（R137；真实的签名在手机上用生物识别完成）
+        #[arg(long = "sign-key", value_name = "文件")]
+        sign_key: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -793,6 +799,9 @@ pub enum ApprovalCmd {
         /// 记住这次拒绝，例如 10m：期内同一 agent 对同一能力和资源的请求直接拒绝，不再弹审批单
         #[arg(long, value_name = "时长")]
         remember: Option<String>,
+        /// 仅测试：用这个软件密钥文件扮演签名审批设备签名（R137）
+        #[arg(long = "sign-key", value_name = "文件")]
+        sign_key: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -812,6 +821,11 @@ pub enum ApprovalCmd {
         who: Option<String>,
         #[arg(long)]
         json: bool,
+    },
+    /// 签名审批设备（R137）：需本人签名的审批单只接受登记的手机用硬件密钥签过名的裁决
+    Signer {
+        #[command(subcommand)]
+        cmd: SignerCmd,
     },
     /// 查看或设置本机的审批超时（默认 45s，范围 1s 到 10m）
     Timeout {
@@ -937,6 +951,23 @@ pub enum VaultCmd {
         /// 允许持有并读取该条目的设备名（可写多次；管理设备默认包含）
         #[arg(long = "device", value_name = "设备名")]
         devices: Vec<String>,
+        /// 需本人签名释放（R138）：agent 每次读取都要在登记的手机上签名放行；不给时沿用条目原来的设置
+        #[arg(long)]
+        signed: bool,
+        /// 签名限时放行的上限，例如 10m；不给或 once 为只能单次放行（只和 --signed 一起用）
+        #[arg(long = "max-ttl", value_name = "时长", requires = "signed")]
+        max_ttl: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 设置一条秘密的释放策略（R138，管理设备）：--signed on 时 agent 每次读取都要本人签名放行
+    Policy {
+        name: String,
+        #[arg(long, value_parser = ["on", "off"])]
+        signed: String,
+        /// 签名限时放行的上限，例如 10m；不给或 once 为只能单次放行
+        #[arg(long = "max-ttl", value_name = "时长")]
+        max_ttl: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -1580,11 +1611,15 @@ pub enum AgentCmd {
         #[arg(long)]
         label: String,
         /// 授权条目，格式 能力@资源，例如 term.exec@home；可重复
-        #[arg(long = "grant", value_name = "能力@资源", required_unless_present = "asks")]
+        #[arg(long = "grant", value_name = "能力@资源", required_unless_present_any = ["asks", "signs"])]
         grants: Vec<String>,
         /// 需本人即时批准的授权条目（M12.1），格式同 --grant；命中时生成审批单等待裁决，可重复
         #[arg(long = "ask", value_name = "能力@资源")]
         asks: Vec<String>,
+        /// 需本人签名确认的授权条目（R137），格式同 --grant：每次都要在登记的签名审批设备（手机）上通过强生物识别、
+        /// 由硬件密钥签名放行；比 --grant 和 --ask 都严格。旧版本设备按不匹配拒绝。可重复
+        #[arg(long = "sign", value_name = "能力@资源")]
+        signs: Vec<String>,
         /// 有效期，例如 30m、4h、7d
         #[arg(long, value_name = "时长")]
         ttl: String,
@@ -2262,7 +2297,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         Cmd::SshConfig | Cmd::SshProxy { .. } | Cmd::SessionHold { .. } | Cmd::ProtocolVersion | Cmd::Ui { .. } | Cmd::Web { cmd: WebCmd::Serve { .. } } => {
             return fail(sink, EXIT_USAGE, "usage", "这条命令只能由 nexus 程序直接运行")
         }
-        Cmd::Agent { cmd: AgentCmd::Issue { label, grants, asks, ttl, json, .. } } => {
+        Cmd::Agent { cmd: AgentCmd::Issue { label, grants, asks, signs, ttl, json, .. } } => {
             let Some(ttl_ms) = parse_ttl(ttl) else {
                 return fail(sink, EXIT_USAGE, "usage", &format!("--ttl 的格式应为 数字加单位（s、m、h、d），例如 4h：{ttl}"));
             };
@@ -2272,10 +2307,16 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 Some(_) => a.clone(),
                 None => format!("{}{a}", nexus_core_proto::authz::ASK_PREFIX),
             }));
+            // sign 授权写作 sign.<能力>@资源（R137）。
+            all.extend(signs.iter().map(|a| match a.strip_prefix(nexus_core_proto::authz::SIGN_PREFIX) {
+                Some(_) => a.clone(),
+                None => format!("{}{a}", nexus_core_proto::authz::SIGN_PREFIX),
+            }));
             (CtlRequest::AgentIssue { label: label.clone(), grants: all, ttl_ms }, *json)
         }
-        Cmd::Approval { cmd: ApprovalCmd::Ls { node, json } } => (CtlRequest::ApprovalList { node: node.clone() }, *json),
-        Cmd::Approval { cmd: ApprovalCmd::Approve { id, node, ttl, json } } => {
+        Cmd::Approval { cmd: ApprovalCmd::Ls { node, json } } => (CtlRequest::ApprovalListV2 { node: node.clone() }, *json),
+        Cmd::Approval { cmd: ApprovalCmd::Signer { cmd } } => return signed_approval_cli::run_signer(cmd, ctl, sink).await,
+        Cmd::Approval { cmd: ApprovalCmd::Approve { id, node, ttl, sign_key, json } } => {
             let decision = match ttl {
                 None => nexus_core_proto::approval::Decision::Once,
                 Some(t) => match parse_ttl(t) {
@@ -2283,9 +2324,12 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                     None => return fail(sink, EXIT_USAGE, "usage", &format!("--ttl 的格式应为 数字加单位（s、m、h、d），例如 10m：{t}")),
                 },
             };
+            if let Some(key) = sign_key {
+                return signed_approval_cli::decide_signed(ctl, sink, node.as_deref(), id, decision, key, *json).await;
+            }
             (CtlRequest::ApprovalDecide { node: node.clone(), id: id.clone(), decision }, *json)
         }
-        Cmd::Approval { cmd: ApprovalCmd::Deny { id, node, note, remember, json } } => {
+        Cmd::Approval { cmd: ApprovalCmd::Deny { id, node, note, remember, sign_key, json } } => {
             let decision = match remember {
                 None => nexus_core_proto::approval::Decision::Deny { note: note.clone() },
                 Some(t) => match parse_ttl(t) {
@@ -2293,6 +2337,9 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                     None => return fail(sink, EXIT_USAGE, "usage", &format!("--remember 的格式应为 数字加单位（s、m、h），例如 10m：{t}")),
                 },
             };
+            if let Some(key) = sign_key {
+                return signed_approval_cli::decide_signed(ctl, sink, node.as_deref(), id, decision, key, *json).await;
+            }
             (CtlRequest::ApprovalDecide { node: node.clone(), id: id.clone(), decision }, *json)
         }
         Cmd::Approval { cmd: ApprovalCmd::Rules { node, json } } => (CtlRequest::ApprovalRules { node: node.clone() }, *json),
@@ -2358,7 +2405,18 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         }
         Cmd::Share { cmd: ShareCmd::Ls { json } } => (CtlRequest::ShareList, *json),
         Cmd::Share { cmd: ShareCmd::Revoke { id, json } } => (CtlRequest::ShareRevoke { id: id.clone() }, *json),
-        Cmd::Vault { cmd: VaultCmd::Put { name, value, devices, json } } => {
+        Cmd::Vault { cmd: VaultCmd::Policy { name, signed, max_ttl, json } } => {
+            return signed_approval_cli::vault_policy(ctl, sink, name, signed, max_ttl.as_deref(), *json).await
+        }
+        Cmd::Vault { cmd: VaultCmd::Put { name, value, devices, signed, max_ttl, json } } => {
+            let policy = if *signed {
+                match signed_approval_cli::parse_max_ttl(max_ttl.as_deref()) {
+                    Ok(max_ttl_ms) => Some(nexus_core_proto::vault::ReleasePolicy { signed: true, max_ttl_ms }),
+                    Err(m) => return fail(sink, EXIT_USAGE, "usage", &m),
+                }
+            } else {
+                None
+            };
             let bytes = match value {
                 Some(v) => v.as_bytes().to_vec(),
                 None => {
@@ -2367,10 +2425,10 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                     buf
                 }
             };
-            (CtlRequest::VaultPut { name: name.clone(), value: bytes, devices: devices.clone() }, *json)
+            (CtlRequest::VaultPutV2 { name: name.clone(), value: bytes, devices: devices.clone(), policy }, *json)
         }
         Cmd::Vault { cmd: VaultCmd::Get { name, json } } => (CtlRequest::VaultGet { name: name.clone() }, *json),
-        Cmd::Vault { cmd: VaultCmd::Ls { json } } => (CtlRequest::VaultList, *json),
+        Cmd::Vault { cmd: VaultCmd::Ls { json } } => (CtlRequest::VaultListV2, *json),
         Cmd::Vault { cmd: VaultCmd::Rm { name, json } } => (CtlRequest::VaultRm { name: name.clone() }, *json),
         Cmd::Vault { cmd: VaultCmd::Sync { json } } => (CtlRequest::VaultSync, *json),
         Cmd::Vault { cmd: VaultCmd::RotateNeeded { device, json } } => {
@@ -3100,6 +3158,17 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             }
         }
         CtlResponse::HumanAnswer { .. } => return fail(sink, EXIT_INTERNAL, "internal", "常驻程序的回应无法理解"),
+        CtlResponse::ApprovalsV2 { approvals, unreachable } => {
+            if json {
+                signed_approval_cli::approvals_v2_json(&approvals, &unreachable)
+            } else {
+                signed_approval_cli::approvals_v2_text(&approvals, &unreachable)
+            }
+        }
+        CtlResponse::VaultListV2(list) => signed_approval_cli::vault_list_v2_text(&list, json),
+        CtlResponse::ApprovalSignPayload { .. } | CtlResponse::SignerEnrolled(_) | CtlResponse::Signers { .. } => {
+            return fail(sink, EXIT_INTERNAL, "internal", "常驻程序的回应无法理解")
+        }
         CtlResponse::Approvals { approvals, unreachable } => {
             if json {
                 approvals_json(&approvals, &unreachable)
@@ -3949,6 +4018,9 @@ fn deny_kind(r: &nexus_core_proto::authz::DenyReason) -> &'static str {
         ApprovalCancelled => "approval_cancelled",
         ApprovalForbidden => "approval_forbidden",
         NotApprover => "not_approver",
+        SignatureRequired => "signature_required",
+        SignerNotEnrolled => "signer_not_enrolled",
+        BadApprovalSignature => "bad_approval_signature",
     }
 }
 

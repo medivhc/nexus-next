@@ -155,6 +155,17 @@ final class ApprovalNotifier {
             // R139：agent 提给本人的问题。通知只提示有问题待答，点开到收件箱回答，没有回答按钮。
             return b.build();
         }
+        if (a.optBoolean("signed")) {
+            // R137、R138：需本人签名的审批单。按钮打开签名审批页，经强生物识别用硬件密钥签名；不提供直接裁决。
+            long maxTtl = a.optLong("max_ttl_ms");
+            b.setContentIntent(signed(key, node, id, "once", 0));
+            b.addAction(new Notification.Action.Builder(null, "本人确认放行", signed(key, node, id, "once", 0)).build());
+            if (maxTtl >= TTL_MS) {
+                b.addAction(new Notification.Action.Builder(null, "本人确认放行 10 分钟", signed(key, node, id, "ttl", TTL_MS)).build());
+            }
+            b.addAction(new Notification.Action.Builder(null, "本人确认拒绝", signed(key, node, id, "deny", 0)).build());
+            return b.build();
+        }
         b.addAction(new Notification.Action.Builder(null, "放行一次", action(key, node, id, "once", false)).build());
         b.addAction(new Notification.Action.Builder(null, "放行 10 分钟", action(key, node, id, "ttl", false)).build());
         RemoteInput note = new RemoteInput.Builder(REMOTE_NOTE).setLabel("拒绝说明（可不填）").build();
@@ -163,6 +174,20 @@ final class ApprovalNotifier {
             .setAllowGeneratedReplies(false)
             .build());
         return b.build();
+    }
+
+    private PendingIntent signed(String key, String node, String id, String kind, long ttlMs) {
+        Intent i = new Intent(context, SignedApprovalActivity.class)
+            .setAction("link.bewith.nexus.SIGNED." + kind + "." + profileId)
+            .putExtra(SignedApprovalActivity.EXTRA_PROFILE, profileId)
+            .putExtra(SignedApprovalActivity.EXTRA_KEY, key)
+            .putExtra(SignedApprovalActivity.EXTRA_NODE, node)
+            .putExtra(SignedApprovalActivity.EXTRA_ID, id)
+            .putExtra(SignedApprovalActivity.EXTRA_KIND, kind)
+            .putExtra(SignedApprovalActivity.EXTRA_TTL, ttlMs)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        return PendingIntent.getActivity(context, (key + "/signed/" + kind).hashCode(), i,
+            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
     }
 
     private PendingIntent action(String key, String node, String id, String kind, boolean mutable) {

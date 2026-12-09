@@ -168,6 +168,31 @@ export interface VaultEntryMeta {
   version: number;
   updatedAt: number;
   devices: string[];
+  /** R138：需本人签名释放；旧版本常驻程序没有该字段时按 false 显示。 */
+  signedRelease?: boolean;
+  /** R138：签名限时放行的上限（毫秒），0 为只能单次放行。 */
+  maxTtlMs?: number;
+}
+
+/** R137：本机登记的签名审批设备。 */
+export interface SignerStatus {
+  signers: { device: string; kind: "strongbox" | "tee" | "software"; kindText: string; label: string; enrolledAt: number }[];
+  allowSoftware: boolean;
+}
+
+/** R137：一张待审批单，标出是否需本人签名。 */
+export interface SignedApprovalRow {
+  id: string;
+  node: string;
+  agent: string;
+  via: string;
+  capability: string;
+  resource: string;
+  detail: string;
+  reason: string | null;
+  deadline: number;
+  signatureRequired: boolean;
+  maxTtlMs: number | null;
 }
 
 export interface VaultOverview {
@@ -595,6 +620,13 @@ type Commands = {
   vault_grant_set: {
     args: { name: string; devices: string[]; version: number; expected: string };
     result: VaultEntryMeta;
+  };
+  signer_status: { args: {}; result: SignerStatus };
+  signer_remove: { args: { device: string; expected: string }; result: SignerStatus };
+  signed_approvals: { args: {}; result: { approvals: SignedApprovalRow[]; unreachable: string[] } };
+  vault_policy_set: {
+    args: { name: string; signed: boolean; max_ttl_ms: number; version: number; expected: string };
+    result: { name: string; version: number; updatedAt: number; devices: string[]; signedRelease: boolean; maxTtlMs: number };
   };
   network_settings: { args: {}; result: NetworkSettings };
   network_anchor_set: {

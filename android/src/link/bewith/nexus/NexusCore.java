@@ -68,6 +68,19 @@ final class NexusCore {
     /** M12.3：裁决一张审批单。kind 是 once、ttl（ttlMs 毫秒）或 deny（note 为说明，可为空）。返回 {"ok", "outcome"|"error"}。 */
     static native String nativeApprovalDecide(String dataDir, String node, String id, String kind, long ttlMs, String note);
 
+    /** R137：把本机登记为签名审批设备。spkiHex 是 Keystore 公钥的 X.509 SubjectPublicKeyInfo（十六进制）。 */
+    static native String nativeSignerEnroll(String dataDir, String spkiHex, boolean strongbox, String label);
+
+    /** R137：取消本机在各设备上的签名审批登记。 */
+    static native String nativeSignerUnenroll(String dataDir);
+
+    /** R137：按审批单生成要签名的字节（message_hex）和有效期。 */
+    static native String nativeSignedPrepare(String dataDir, String node, String id, String kind, long ttlMs, String note);
+
+    /** R137：提交签好的裁决（DER 编码的 SHA256withECDSA 签名，十六进制）。 */
+    static native String nativeSignedSubmit(String dataDir, String node, String id, String kind, long ttlMs, String note,
+                                            long signedAt, long notAfter, String signatureHex);
+
     /** R142：登记本应用 nativeLibraryDir，供查找打包的 libclashrs.so。 */
     static native void nativeSetNativeLibDir(String nativeLibDir);
 

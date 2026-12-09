@@ -209,6 +209,28 @@ fn request_samples() -> Vec<(&'static str, Request)> {
             reply: nexus_core_proto::question::Reply::Answer(nexus_core_proto::question::Answer::Multi(vec![0, 2])),
         },
         Request::Inbox,
+        Request::ApprovalListV2,
+        Request::ApprovalDecideSigned {
+            id: "0a0b0c0d".into(),
+            decision: nexus_core_proto::approval::Decision::Ttl { ttl_ms: 600_000 },
+            signed_at: Timestamp(1_000),
+            not_after: Timestamp(61_000),
+            signature: vec![0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02],
+        },
+        Request::ApprovalSignerEnroll(nexus_core_proto::signed_approval::SignerEnrollment {
+            key: nexus_core_proto::webauthn::P256Key(vec![4; 65]),
+            kind: nexus_core_proto::signed_approval::SignerKind::AndroidKeystore { strongbox: true },
+            strong_biometric: true,
+            invalidated_by_enrollment: true,
+            label: "pixel".into(),
+        }),
+        Request::ApprovalSignerRemove,
+        Request::VaultPushV2 {
+            name: "openai_key".into(),
+            entry: Some(VaultCipherEntry { name: "openai_key".into(), version: 3, updated_at: Timestamp(5), devices: vec!["home".into()], sealed: vec![1, 2, 3] }),
+            policy: nexus_core_proto::vault::ReleasePolicy { signed: true, max_ttl_ms: 600_000 },
+        },
+        Request::VaultPullV2,
     ];
     all.into_iter()
         .map(|r| {
@@ -267,6 +289,12 @@ fn request_samples() -> Vec<(&'static str, Request)> {
                 Request::QuestionList => "request.question_list",
                 Request::QuestionAnswer { .. } => "request.question_answer",
                 Request::Inbox => "request.inbox",
+                Request::ApprovalListV2 => "request.approval_list_v2",
+                Request::ApprovalDecideSigned { .. } => "request.approval_decide_signed",
+                Request::ApprovalSignerEnroll(_) => "request.approval_signer_enroll",
+                Request::ApprovalSignerRemove => "request.approval_signer_remove",
+                Request::VaultPushV2 { .. } => "request.vault_push_v2",
+                Request::VaultPullV2 => "request.vault_pull_v2",
             };
             (name, r)
         })
@@ -440,6 +468,26 @@ fn response_samples() -> Vec<(&'static str, Response)> {
                 size: size(),
             }],
         }),
+        Response::ApprovalsV2(vec![ApprovalInfoV2 {
+            info: ApprovalInfo {
+                id: "0a0b0c0d".into(),
+                node: "home".into(),
+                agent_label: "ci".into(),
+                agent_id: key(8).public(),
+                via: "home".into(),
+                capability: "vault.read".into(),
+                resource: "home/vault/openai_key".into(),
+                detail: "读取 Vault 条目 openai_key".into(),
+                reason: None,
+                created_at: Timestamp(1),
+                deadline: Timestamp(45_001),
+            },
+            signature: Some(nexus_core_proto::approval::SignRequirement { max_ttl_ms: 600_000 }),
+        }]),
+        Response::VaultEntriesV2(vec![VaultCipherEntryV2 {
+            entry: VaultCipherEntry { name: "openai_key".into(), version: 3, updated_at: Timestamp(5), devices: vec!["home".into()], sealed: vec![1, 2, 3] },
+            policy: nexus_core_proto::vault::ReleasePolicy { signed: true, max_ttl_ms: 0 },
+        }]),
     ];
     all.into_iter()
         .map(|r| {
@@ -479,6 +527,8 @@ fn response_samples() -> Vec<(&'static str, Response)> {
                 Response::Questions(_) => "response.questions",
                 Response::QuestionAnswered { .. } => "response.question_answered",
                 Response::Inbox(_) => "response.inbox",
+                Response::ApprovalsV2(_) => "response.approvals_v2",
+                Response::VaultEntriesV2(_) => "response.vault_entries_v2",
             };
             (name, r)
         })

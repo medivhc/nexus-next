@@ -703,6 +703,36 @@ nexus inbox            # 文字；--json 给脚本
   `nexus device set-approver <本机> on` 后才能看到。agent 的会话对网络里的设备都可见。agent 凭据不能读收件箱（105，记审计）。
 - 只有 agent 建立的会话算“agent 的会话”；你自己开的、或常驻程序重启后接管的不算。最近的结局只在各设备内存里，重启清空，
   不含回答内容和拒绝说明。较旧版本的设备只显示审批单与问题。
+### 本人签名确认与 Vault 签名释放（R137、R138）
+
+高风险操作可以要求“本人签名确认”：这类审批单只接受登记为**签名审批设备**的手机的裁决，放行（或拒绝）都要在手机上通过
+强生物识别（指纹或面容），由手机 Android Keystore 里不可导出的硬件密钥签名，目标设备验签通过才生效。
+
+```sh
+# 1. 手机先是目标设备的审批设备，再在手机上登记：Nexus →「安全」→「Agent 审批与 Vault」→「签名审批（本人签名确认）」→ 登记
+nexus device set-approver phone on
+nexus approval signer ls                          # 在目标设备上查看登记的签名审批设备（StrongBox / TEE）
+nexus approval signer rm phone                    # 目标设备主人移除一台
+# 2. 授权写成 --sign：每次都要本人签名确认（比 --grant、--ask 都严格）
+nexus agent issue --label deploy --sign 'term.exec@prod' --ttl 4h
+# 3. Vault 条目标为需本人签名释放（管理设备）：agent 每次 vault get / run --secret 都要签名放行
+nexus vault put openai --value sk-… --device home --signed --max-ttl 10m   # 不给 --max-ttl 为只能单次放行
+nexus vault policy openai --signed off                                       # 关闭（会重新推送，版本 +1）
+```
+
+- 手机上的通知写着“需本人签名”，按钮是“本人确认放行 / 本人确认拒绝”（条目允许时还有“放行 10 分钟”），点开后弹出系统生物识别；
+  签名覆盖审批单、agent、能力、资源、结局、有效期和时间，签名 5 分钟内有效。
+- 命令行 `approval approve/deny`、网页登录、管理页和旧版本客户端的裁决一律不被接受（105，`signature_required`），单子继续等，超时按拒绝；
+  没登记的设备（`signer_not_enrolled`）、签名不符或过期（`bad_approval_signature`）同样拒绝并记审计。
+- 限时放行不超过条目设定的上限（Vault 条目最长 24 小时；`sign` 授权最长 24 小时）；普通 `ask` 的限时放行不能代替签名放行。
+- 拒绝、超时或验签失败时 `nexus vault get` 不输出任何秘密内容，`nexus run --secret` 不启动程序，返回结构化错误（退出码 105）。
+- 不支持强生物识别（没有 Class 3 指纹/面容硬件、没有录入、Android 11 以下）的手机不能登记，页面说明原因；手机上新增或删除指纹/面容后
+  审批密钥失效，下次签名时自动取消登记，要重新登记。
+- 不认识签名要求的旧版本设备：`sign` 授权按不匹配拒绝；标了签名释放的 Vault 条目不会推给它，它手里的旧副本被擦除。
+- 管理页「安全与凭据 → 签名审批」显示本机登记的签名审批设备（可移除，要输入设备名确认）和各设备上需本人签名的待审批单（只读）；
+  「Vault」页的条目表有“需本人签名释放”开关（管理设备，要输入条目名确认）。页面不能登记密钥，也不能提交签名。
+- 测试与开发：`nexus approval signer allow-software on` 后可以用软件密钥扮演手机（`signer enroll --soft-key 文件`、`approve --sign-key 文件`）；
+  默认关闭，关闭时已登记的软件密钥一并移除。
 
 ## 8. 发布和使用服务
 
