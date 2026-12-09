@@ -19,6 +19,7 @@ mod management_questions;
 mod management_recovery;
 pub mod management_inbox;
 mod management_signed;
+mod management_sensors;
 pub mod proxy_engine;
 pub mod share_guest;
 pub mod terminal_bridge;

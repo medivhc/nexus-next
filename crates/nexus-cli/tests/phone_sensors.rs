@@ -272,3 +272,52 @@ scenario! {
         assert!(w.cli_ok("phone", &["approval", "ls"]).await["approvals"].as_array().unwrap().is_empty());
     },
 }
+
+scenario! {
+    name: management_page_sets_sensors_and_inbox_marks_per_call_tickets,
+    covers: "R141",
+    nodes: ["laptop", "phone"],
+    sim: (pending "the native adapter opens an operating-system control endpoint"),
+    real: yes,
+    run: |w: World| async move {
+        use nexus_cli::management::{query, Request};
+        use nexus_cli::UnixCtl;
+        w.network("laptop", &["phone"]).await;
+        let cred = issue(&w, "cam", &["sensor.*@phone"]).await;
+        let op = |v: Value| -> Request { serde_json::from_value(v).expect("management operation") };
+        let phone = UnixCtl::new(&w.data_dir("phone"), None);
+
+        // 默认全部关闭。
+        let v = query(&phone, op(json!({"operation": "sensor_status"}))).await.expect("sensor_status");
+        assert!(v["kinds"].as_array().unwrap().iter().all(|k| k["enabled"] == false && k["agents"] == json!([])), "{v}");
+        // 打开定位并对 cam 开放；不合法的 agent 名被拒绝。
+        let v = query(&phone, op(json!({"operation": "sensor_set", "kind": "location", "enabled": true, "agents": ["cam"]})))
+            .await
+            .expect("sensor_set");
+        let loc = v["kinds"].as_array().unwrap().iter().find(|k| k["kind"] == "location").unwrap().clone();
+        assert_eq!((loc["enabled"].as_bool(), loc["agents"].clone()), (Some(true), json!(["cam"])), "{v}");
+        let bad = query(&phone, op(json!({"operation": "sensor_set", "kind": "location", "enabled": true, "agents": ["a b"]}))).await;
+        assert!(bad.is_err());
+        // 页面不能扮演采集方，也不能发起采集：白名单里没有这些操作。
+        for bad in [json!({"operation": "sensor_host_poll"}), json!({"operation": "sensor_capture", "node": "phone"})] {
+            assert!(serde_json::from_value::<Request>(bad).is_err());
+        }
+
+        // 收件箱里手机传感器的审批单标为按次（界面只给放行一次和拒绝），选限时放行被拒。
+        host_poll(&w, "location").await;
+        let agent = capture(&w, &cred, "location", &[]);
+        let page = async {
+            let t = phone_ticket(&w, "location").await;
+            let v = query(&phone, op(json!({"operation": "inbox_list"}))).await.expect("inbox_list");
+            let a = v["approvals"].as_array().unwrap().iter().find(|a| a["id"] == t["id"]).expect("收件箱里有这张单子").clone();
+            assert_eq!(a["perCall"], true, "{a}");
+            let ttl = query(&phone, op(json!({"operation": "inbox_decide", "node": "phone", "id": t["id"], "decision": {"kind": "ttl"}}))).await;
+            assert!(ttl.is_err());
+            query(&phone, op(json!({"operation": "inbox_decide", "node": "phone", "id": t["id"], "decision": {"kind": "deny", "note": ""}})))
+                .await
+                .expect("拒绝");
+        };
+        let ((code, _, err), ()) = tokio::join!(agent, page);
+        assert_eq!(code, 105, "{err}");
+    },
+}

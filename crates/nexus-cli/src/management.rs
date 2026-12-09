@@ -247,6 +247,9 @@ pub enum Request {
     SignedApprovals {},
     /// Vault 条目的释放策略（R138，管理设备）：再输入条目名确认；`version` 是界面看到的版本。
     VaultPolicySet { name: String, signed: bool, max_ttl_ms: u64, version: u64, expected: String },
+    /// 手机传感器（R141）：本机每项的开关、对哪些 agent 开放和能否采集；设置一项（整组替换开放名单）。
+    SensorStatus {},
+    SensorSet { kind: String, enabled: bool, agents: Vec<String> },
 }
 
 #[derive(Debug, Deserialize)]
@@ -572,6 +575,8 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
         Request::RecoverySharesDecide { id, requester, release, confirmed } => {
             return crate::management_recovery::decide(ctl, id, requester, release, confirmed).await
         }
+        Request::SensorStatus {} => return crate::management_sensors::status(ctl).await,
+        Request::SensorSet { kind, enabled, agents } => return crate::management_sensors::set(ctl, kind, enabled, agents).await,
         Request::InboxList {} => return crate::management_inbox::list(ctl).await,
         Request::InboxDecide { node, id, decision } => return crate::management_inbox::decide(ctl, node, id, decision).await,
         Request::VaultRemove { name, expected } => return crate::management_settings::vault_remove(ctl, name, expected).await,
