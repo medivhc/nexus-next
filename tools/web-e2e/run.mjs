@@ -224,6 +224,7 @@ new EventSource("/events").onmessage = () => { n += 1; document.getElementById("
   agent.stdout.on("data", (chunk) => { stdout += chunk; });
   agent.once("error", () => { closed = true; });
   agent.once("close", () => { closed = true; });
+  await page.click("[data-nav='inbox']"); // R175：收件箱是单独的分区
   const approval = page.locator("#approval-list .approval").filter({
     has: page.getByText("browser-approval 想在 home 上 term.exec", { exact: true }),
   });
@@ -238,6 +239,7 @@ new EventSource("/events").onmessage = () => { n += 1; document.getElementById("
     throw new Error("目标设备缺少通行密钥放行的审计记录");
   }
   log("通行密钥审批：请求等待、放行一次、执行结果和目标设备审计");
+  await page.click("[data-nav='devices']");
 
   // R121：真实 WebNode 查询经过锚点，服务授权与服务转发使用同一通行密钥。
   await homeRow.locator(".open-diagnostics").click();
@@ -293,6 +295,7 @@ new EventSource("/events").onmessage = () => { n += 1; document.getElementById("
 
   // 浏览工作区、预览、下载（R70，FP-8.1-01、02）。
   await page.click("#term-leave");
+  await page.click("[data-nav='files']");
   await page.waitForSelector("#ws-list li:has-text('work')", { timeout: 20000 });
   await page.click("#ws-list li:has-text('work') button");
   await page.click("#file-list a[data-kind='dir']:has-text('notes')");
@@ -308,8 +311,9 @@ new EventSource("/events").onmessage = () => { n += 1; document.getElementById("
   await page.waitForSelector("#preview-image:not([hidden])");
   await waitFor("图片预览", () => page.$eval("#preview-image", (i) => i.complete && i.naturalWidth === 8));
   await page.click("#files-back");
-  await page.waitForSelector("#device-list li");
+  await page.waitForSelector("#ws-list li"); // 回到进来时的分区（文件）
   log("浏览工作区、预览、下载");
+  await page.click("[data-nav='hardware']");
 
   // 硬件能力（R72，FP-8.3-05）：页面上逐项开启；页面显示的命令原样在设备上能用；关闭后立即拒绝。
   await context.grantPermissions(["geolocation", "camera", "microphone"], { origin: pageUrl });
@@ -338,6 +342,7 @@ new EventSource("/events").onmessage = () => { n += 1; document.getElementById("
   if (refused !== 105) throw new Error(`关闭位置后采集应当被拒绝（105），实际：${refused}`);
   await page.click("#hw-camera");
   log("硬件能力：开启、设备上取用、关闭");
+  await page.click("[data-nav='devices']");
 
   // 打开网页服务（R71，FP-8.2-03）：新标签页，相对路径的图片、绝对路径的脚本、绝对路径的链接都经 Nexus 到 home。
   const link = await page.waitForSelector("#device-list li:has-text('home') a.svc:has-text('web')", { timeout: 20000 }).catch(async (error) => {

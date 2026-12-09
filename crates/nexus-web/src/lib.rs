@@ -79,9 +79,40 @@ pub struct Browser {
     default_relay: String,
 }
 
+/// 等中继连上的时限（R175 载入进度：超过就停在“连接中继”并说明）。
+const RELAY_WAIT_MS: u32 = 15_000;
+
 async fn connect(seed: [u8; 32], relay: String) -> Result<IrohTransport, JsError> {
     let config = Config { relay: Relay::Custom(relay), discovery: false, bind: None, direct: false, scheduling: true, rendezvous: None };
-    IrohTransport::bind(seed, config).await.map_err(|e| JsError::new(&format!("连不上中继：{e}")))
+    let t = IrohTransport::bind(seed, config).await.map_err(|e| JsError::new(&format!("连不上中继：{e}")))?;
+    tokio::select! {
+        _ = t.relay_online() => Ok(t),
+        _ = sleep_ms(RELAY_WAIT_MS) => Err(JsError::new(&match t.relay_error() {
+            Some(e) => format!("连接中继超时（{} 秒）：{e}", RELAY_WAIT_MS / 1000),
+            None => format!("连接中继超时（{} 秒）", RELAY_WAIT_MS / 1000),
+        })),
+    }
+}
+
+/// 浏览器的定时器（网页节点里没有 tokio 的计时）。
+async fn sleep_ms(ms: u32) {
+    let p = js_sys::Promise::new(&mut |resolve, _| {
+        let set_timeout = js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("setTimeout"))
+            .ok()
+            .and_then(|f| f.dyn_into::<Function>().ok());
+        if let Some(f) = set_timeout {
+            let _ = f.call2(&JsValue::NULL, &resolve, &JsValue::from(ms));
+        }
+    });
+    let _ = wasm_bindgen_futures::JsFuture::from(p).await;
+}
+
+/// 载入进度（R175）：页面可选地传入 `on_stage(stage, detail)`，在连接中继（detail 为中继地址）
+/// 与连上之后的下一步时调用。只是通知，不影响协议。
+fn stage(on_stage: &Option<Function>, name: &str, detail: &str) {
+    if let Some(f) = on_stage {
+        let _ = f.call2(&JsValue::NULL, &JsValue::from_str(name), &JsValue::from_str(detail));
+    }
 }
 
 fn entry_of(link: &EnrollLink) -> EntryHandle {
@@ -123,7 +154,8 @@ impl Browser {
     }
 
     /// 打开一条临时分享链接（M9.1）：不需要通行密钥，校验令牌后返回 GuestSession。
-    pub fn open_share(&self, link: String) -> js_sys::Promise {
+    /// `on_stage`（可选）：`("relay", 中继地址)`、`("open", "")`。
+    pub fn open_share(&self, link: String, on_stage: Option<Function>) -> js_sys::Promise {
         let (seed, default_relay, used) = (self.seed, self.default_relay.clone(), self.used.clone());
         future_to_promise(async move {
             if used.replace(true) {
@@ -131,13 +163,15 @@ impl Browser {
             }
             let parsed = ShareLink::parse(&link).map_err(|e| JsError::new(&e))?;
             let relay = share_relay(&parsed.hint, default_relay);
+            stage(&on_stage, "relay", &relay);
             let t = connect(seed, relay).await?;
+            stage(&on_stage, "open", "");
             let guest = GuestShare::open(t, &parsed).await.map_err(js_err)?;
             Ok(JsValue::from(GuestSession { guest: Rc::new(guest) }))
         })
     }
 
-    /// 用通行密钥的签名登录，Promise 的结果是 [`Session`]。`user_handle` 是通行密钥返回的用户标识。
+    /// 用通行密钥的签名登录，Promise 的结果是 [`Session`]。`on_stage`（可选）：`("relay", 中继地址)`、`("login", "")`。`user_handle` 是通行密钥返回的用户标识。
     /// 无论成败，之后这个浏览器都不能再登录（换一个新的）。
     #[allow(clippy::too_many_arguments)]
     pub fn login(
@@ -148,6 +182,7 @@ impl Browser {
         client_data_json: Vec<u8>,
         authenticator_data: Vec<u8>,
         signature: Vec<u8>,
+        on_stage: Option<Function>,
     ) -> js_sys::Promise {
         let (seed, default_relay, used) = (self.seed, self.default_relay.clone(), self.used.clone());
         future_to_promise(async move {
@@ -157,7 +192,9 @@ impl Browser {
             let entry = EntryHandle::decode(&user_handle).ok_or_else(|| JsError::new("这个通行密钥不是 Nexus 的"))?;
             let relay = entry.relay.unwrap_or(default_relay);
             let hint = nexus_fabric_iroh::relay_hint(entry.node, &relay).map_err(|e: String| JsError::new(&e))?;
+            stage(&on_stage, "relay", &relay);
             let t = connect(seed, relay).await?;
+            stage(&on_stage, "login", "");
             t.add_hint(entry.node, &hint);
             let assertion = WebAuthnAssertion { credential_id, client_data_json, authenticator_data, signature };
             let node = WebNode::login(t, entry.node, Timestamp(issued_at_ms as u64), assertion).await.map_err(js_err)?;

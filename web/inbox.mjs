@@ -215,7 +215,7 @@ function syncList(list, items, keyOf, make, busy) {
 
 /**
  * 在 `root` 里挂上收件箱并开始轮询。`session` 是登录后的 Browser 会话（inbox、approval_decide、question_answer、
- * session_kill）；`helpers` 有 watch(s, host, onEnd) → 停止函数、enter(s)、confirm(text)。返回停止函数。
+ * session_kill）；`helpers` 有 watch(s, host, onEnd) → 停止函数、enter(s)、confirm(text)，可选 onView(view)（每次刷新后，门户用来标待办数，R175）。返回停止函数。
  */
 export function mountInbox(doc, root, session, helpers, { pollMs = POLL_MS, setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
   const el = maker(doc);
@@ -309,6 +309,7 @@ export function mountInbox(doc, root, session, helpers, { pollMs = POLL_MS, setT
     sessions.box.hidden = sessions.list.children.length === 0;
     recent.box.hidden = view.recent.length === 0;
     empty.hidden = !view.idle;
+    if (helpers.onView) helpers.onView(view);
   }
 
   async function refresh() {

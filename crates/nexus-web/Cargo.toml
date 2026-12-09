@@ -15,7 +15,7 @@ nexus-fabric.workspace = true
 nexus-fabric-iroh.workspace = true
 nexus-web-core.workspace = true
 serde_json.workspace = true
-tokio = { version = "1", default-features = false, features = ["sync", "io-util"] }
+tokio = { version = "1", default-features = false, features = ["sync", "io-util", "macros"] }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"

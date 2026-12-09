@@ -10,44 +10,74 @@
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
-<header>
-  <span class="brand">Nexus</span>
+<header class="topbar">
+  <span class="brand"><span class="brand-mark" aria-hidden="true">N</span><span class="brand-name">Nexus</span></span>
+  <span id="path-badge" class="path-badge" hidden>经锚点 WebNode · 端到端加密</span>
   <span id="who"></span>
   <span id="status" role="status"></span>
+  <button id="logout" class="logout" type="button" hidden>退出并清理</button>
 </header>
+<div id="expiry-warn" class="expiry-warn" role="alert" hidden></div>
 <main>
-  <section id="enroll" hidden>
-    <h1>登记这台设备的通行密钥</h1>
-    <p>创建之后，在任何浏览器里都可以用它登录你的 Nexus。</p>
-    <button id="enroll-go">创建通行密钥</button>
+  <section id="boot" hidden></section>
+  <section id="enroll" class="gate" hidden>
+    <div class="gate-card">
+      <div class="gate-icon" aria-hidden="true"></div>
+      <h1>登记这台设备的通行密钥</h1>
+      <p>创建之后，在任何浏览器里都可以用它登录你的 Nexus。</p>
+      <button id="enroll-go" class="primary-wide">创建通行密钥</button>
+    </div>
   </section>
   <section id="share-view" hidden>
     <h1 id="share-title">临时分享（只读）</h1>
     <div id="share-meta" class="muted" aria-label="分享范围与有效期"></div>
     <div id="share-body"></div>
   </section>
-  <section id="login" hidden>
-    <h1>登录</h1>
-    <p>用你登记过的通行密钥登录。关掉页面后，这台电脑上不留下任何东西。</p>
-    <button id="login-go">用通行密钥登录</button>
+  <section id="login" class="gate" hidden>
+    <div class="gate-card">
+      <div class="gate-icon" aria-hidden="true"></div>
+      <h1>用通行密钥进入你的设备</h1>
+      <p>用你登记过的通行密钥登录。关掉页面后，这台电脑上不留下任何东西。</p>
+      <button id="login-go" class="primary-wide">用通行密钥登录</button>
+      <p class="gate-hint muted">这台浏览器还没有通行密钥？在管理设备上执行 <code>nexus web enroll</code>。</p>
+      <p class="gate-foot muted">端到端加密 · 不留痕 · 登录有时限</p>
+    </div>
   </section>
-  <section id="devices" hidden>
-    <div id="inbox" hidden></div>
-    <h1>设备</h1>
-    <ul id="device-list"></ul>
-    <h1>本机硬件（需逐项明确同意）</h1>
-    <p id="hw-active" class="muted">当前无人使用本机硬件。</p>
-    <ul id="hw-list">
-      <li><span>摄像头</span><button id="hw-camera">开启</button></li>
-      <li><span>麦克风</span><button id="hw-microphone">开启</button></li>
-      <li><span>位置</span><button id="hw-location">开启</button></li>
-    </ul>
-    <p class="muted">开启后，在自己的任何一台设备上用下面的命令取用（只在这个页面开着时有效）：</p>
-    <pre id="hw-cmd" class="hw-cmd"></pre>
-    <h1>工作区</h1>
-    <ul id="ws-list"></ul>
-    <p id="ws-none" class="muted" hidden>没有能读的工作区。工作区要保存在存储设备上（nexus drive serve on），
-      通行密钥要有读它的授权：在管理设备上登记时加 <code>--grant drive.read@**</code>（另外给出终端和状态的授权）。</p>
+  <section id="devices" class="portal" hidden>
+    <nav id="portal-nav" class="portal-nav" aria-label="分区"></nav>
+    <div class="portal-body">
+      <div id="panel-devices" class="panel" role="tabpanel">
+        <div class="panel-head"><h1>设备</h1><span id="device-count" class="muted"></span></div>
+        <ul id="device-list" class="device-grid"></ul>
+        <div id="inbox-summary" class="glass-card inbox-summary" hidden></div>
+      </div>
+      <div id="panel-inbox" class="panel" role="tabpanel" hidden>
+        <div id="inbox" hidden></div>
+        <div id="inbox-unavailable" class="glass-card empty-card" hidden>
+          <h1>收件箱</h1>
+          <p class="muted">这把通行密钥看不到收件箱：没有审批授权，目前也没有 agent 正在运行的终端会话。</p>
+        </div>
+      </div>
+      <div id="panel-files" class="panel" role="tabpanel" hidden>
+        <div class="panel-head"><h1>工作区</h1></div>
+        <ul id="ws-list"></ul>
+        <p id="ws-none" class="muted" hidden>没有能读的工作区。工作区要保存在存储设备上（nexus drive serve on），
+          通行密钥要有读它的授权：在管理设备上登记时加 <code>--grant drive.read@**</code>（另外给出终端和状态的授权）。</p>
+      </div>
+      <div id="panel-hardware" class="panel" role="tabpanel" hidden>
+        <div class="panel-head"><h1>本机硬件</h1><span class="muted">逐项明确同意</span></div>
+        <div class="glass-card">
+          <p id="hw-active" class="muted">当前无人使用本机硬件。</p>
+          <ul id="hw-list">
+            <li><span>摄像头</span><button id="hw-camera" class="switch" role="switch" aria-checked="false" aria-label="摄像头">开启</button></li>
+            <li><span>麦克风</span><button id="hw-microphone" class="switch" role="switch" aria-checked="false" aria-label="麦克风">开启</button></li>
+            <li><span>位置</span><button id="hw-location" class="switch" role="switch" aria-checked="false" aria-label="位置">开启</button></li>
+          </ul>
+          <p class="muted">开启后，在自己的任何一台设备上用下面的命令取用（只在这个页面开着时有效）：</p>
+          <pre id="hw-cmd" class="hw-cmd"></pre>
+        </div>
+      </div>
+    </div>
   </section>
   <section id="diagnostics" hidden>
     <button id="diagnostics-return" type="button">返回设备</button>
