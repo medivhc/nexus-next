@@ -3,7 +3,7 @@
 import init, { Browser } from "./pkg/nexus_web.js";
 import { classifyShareError, mountShareView, normalizeReplyHeaders, renderStateBox } from "./share.mjs";
 import { drawFrame, keysymFor, rfbButtons, toScreen, wheelButton } from "./desktop.mjs";
-import { questionCard, questionKey, secondsLeft as questionSecondsLeft } from "./questions.mjs";
+import { mountInbox } from "./inbox.mjs";
 import { linkHostKey, mountSshTerminal } from "./ssh.mjs";
 
 const $ = (id) => document.getElementById(id);
@@ -15,6 +15,7 @@ const show = (id) => {
     disposeDiagnostics();
     disposeDiagnostics = null;
   }
+  if (id !== "devices") inboxStop();
   for (const s of ["enroll", "login", "share-view", "devices", "diagnostics", "files", "terminal", "desktop"]) $(s).hidden = s !== id;
 };
 const status = (text) => { $("status").textContent = text; };
@@ -100,8 +101,7 @@ function devices(session) {
   }
   hardwareControls(session);
   workspaces(session);
-  approvals(session);
-  questions(session);
+  inbox(session);
 }
 
 async function deviceDiagnostics(session, device) {
@@ -129,180 +129,42 @@ async function deviceDiagnostics(session, device) {
   }
 }
 
-// ---- 随需审批（M12.2）：能审批的通行密钥在这里看到各设备的待审批单，放行或拒绝。 ----
+// ---- 收件箱（R171）：待审批（M12.2）、agent 的提问（R139）、agent 的终端会话与最近的结局；逻辑在 inbox.mjs。 ----
 
-const APPROVAL_POLL_MS = 3000;
-const APPROVAL_TTL_MS = 10 * 60 * 1000;
-let approvalTimer = null;
-let approvalTick = null;
-// 每次重新开始刷新加一：旧的刷新循环看到代数变了就停下。
-let approvalGen = 0;
-// 正在处理的单子：裁决请求发出后到下一次刷新前，按钮保持禁用。
-const approvalBusy = new Set();
+let inboxDispose = null;
 
-function approvalsStop() {
-  approvalGen++;
-  clearTimeout(approvalTimer);
-  clearInterval(approvalTick);
-  approvalTimer = approvalTick = null;
+function inboxStop() {
+  if (inboxDispose) inboxDispose();
+  inboxDispose = null;
 }
 
-function secondsLeft(deadlineMs) {
-  const s = Math.max(0, Math.round((deadlineMs - Date.now()) / 1000));
-  return s >= 60 ? `${Math.floor(s / 60)} 分 ${s % 60} 秒后自动拒绝` : `${s} 秒后自动拒绝`;
+function inbox(session) {
+  inboxStop();
+  inboxDispose = mountInbox(document, $("inbox"), session, {
+    watch: (s, host, onEnd) => watchSession(session, s, host, onEnd),
+    enter: (s) => terminal(session, s.node, s.name),
+    confirm: (text) => confirm(text),
+  });
+  addEventListener("pagehide", inboxStop, { once: true });
 }
 
-function approvalCard(session, a) {
-  const li = document.createElement("li");
-  li.className = "approval";
-  li.dataset.key = `${a.node}/${a.id}`;
-  const head = document.createElement("div");
-  head.className = "approval-head";
-  head.innerHTML =
-    `<span class="approval-what">${escapeHtml(a.agent)} 想在 ${escapeHtml(a.node)} 上 ${escapeHtml(a.capability)}</span>` +
-    `<span class="muted">经 ${escapeHtml(a.via)} · ${escapeHtml(a.resource)}</span>` +
-    `<span class="approval-left" data-deadline="${a.deadline_ms}">${secondsLeft(a.deadline_ms)}</span>`;
-  const detail = document.createElement("div");
-  detail.className = "approval-detail";
-  detail.textContent = a.detail || "（没有操作摘要）";
-  const reason = document.createElement("p");
-  reason.className = "muted";
-  reason.textContent = a.reason ? `理由：${a.reason}` : "未说明原因";
-  const actions = document.createElement("div");
-  actions.className = "approval-actions";
-  const once = document.createElement("button");
-  once.textContent = "放行一次";
-  const ttl = document.createElement("button");
-  ttl.className = "secondary";
-  ttl.textContent = "放行 10 分钟";
-  const note = document.createElement("input");
-  note.placeholder = "拒绝说明（可不填）";
-  note.maxLength = 256;
-  const deny = document.createElement("button");
-  deny.className = "deny";
-  deny.textContent = "拒绝";
-  const buttons = [once, ttl, deny];
-  const key = li.dataset.key;
-  const decide = async (kind) => {
-    approvalBusy.add(key);
-    buttons.forEach((b) => (b.disabled = true));
-    try {
-      await session.approval_decide(a.node, a.id, kind, APPROVAL_TTL_MS, note.value.trim());
-      li.remove();
-    } catch (e) {
-      fail(e);
-      buttons.forEach((b) => (b.disabled = false));
-    } finally {
-      approvalBusy.delete(key);
-      $("approvals").hidden = $("approval-list").children.length === 0;
-    }
+// 只读查看：按会话当前的尺寸显示，不接收键盘输入、不发尺寸（网页节点核心也丢弃按键和尺寸）。返回停止函数。
+function watchSession(session, s, host, onEnd) {
+  const term = new window.Terminal({ cursorBlink: false, disableStdin: true, fontSize: 12, scrollback: 2000,
+    cols: Math.max(s.cols, 20), rows: Math.max(s.rows, 5) }); // 只影响显示，附着仍按会话的尺寸
+  term.open(host);
+  let done = false;
+  const finish = () => {
+    if (done) return false;
+    done = true;
+    term.dispose();
+    return true;
   };
-  once.onclick = () => decide("once");
-  ttl.onclick = () => decide("ttl");
-  deny.onclick = () => decide("deny");
-  actions.append(once, ttl, note, deny);
-  li.append(head, detail, reason, actions);
-  return li;
-}
-
-async function approvalsRefresh(session, gen) {
-  try {
-    const { approvals } = JSON.parse(await session.approvals());
-    if (gen !== approvalGen) return;
-    const list = $("approval-list");
-    const keep = new Set(approvals.map((a) => `${a.node}/${a.id}`));
-    // 已经有结局的卡片去掉；已经显示的卡片原样保留，免得打断正在写的拒绝说明。
-    for (const li of [...list.children]) {
-      if (!keep.has(li.dataset.key) && !approvalBusy.has(li.dataset.key)) li.remove();
-    }
-    const shown = new Set([...list.children].map((li) => li.dataset.key));
-    for (const a of approvals) {
-      if (!shown.has(`${a.node}/${a.id}`)) list.append(approvalCard(session, a));
-    }
-    $("approvals").hidden = list.children.length === 0;
-  } catch (e) { /* 连不上时下次再试 */ }
-  if (gen === approvalGen) approvalTimer = setTimeout(() => approvalsRefresh(session, gen), APPROVAL_POLL_MS);
-}
-
-function approvals(session) {
-  approvalsStop();
-  $("approval-list").innerHTML = "";
-  $("approvals").hidden = true;
-  approvalTick = setInterval(() => {
-    for (const el of document.querySelectorAll(".approval-left")) el.textContent = secondsLeft(Number(el.dataset.deadline));
-  }, 1000);
-  approvalsRefresh(session, approvalGen);
-  addEventListener("pagehide", approvalsStop, { once: true });
-}
-
-// ---- agent 的提问（R139）：和审批单同样的资格（approval.*），卡片在审批卡片区下方。 ----
-
-let questionTimer = null;
-let questionTick = null;
-let questionGen = 0;
-// 正在发送回答或刚回答过的卡片：留在页面上显示结局，下次刷新不移除也不重复添加。
-const questionHeld = new Set();
-
-function questionsStop() {
-  questionGen++;
-  clearTimeout(questionTimer);
-  clearInterval(questionTick);
-  questionTimer = questionTick = null;
-}
-
-async function questionsRefresh(session, gen) {
-  try {
-    const { questions } = JSON.parse(await session.questions());
-    if (gen !== questionGen) return;
-    const list = $("question-list");
-    const keep = new Set(questions.map(questionKey));
-    for (const li of [...list.children]) {
-      if (keep.has(li.dataset.key) || questionHeld.has(li.dataset.key)) continue;
-      // 在别处回答、超时或 agent 被撤销：灰掉，留一会儿再去掉。
-      if (!li.classList.contains("is-ended")) {
-        li.classList.add("is-ended");
-        li.querySelectorAll("button, input, textarea").forEach((c) => (c.disabled = true));
-        const s = li.querySelector(".question-status");
-        if (s) s.textContent = Number(li.querySelector(".question-left")?.dataset.deadline) <= Date.now()
-          ? "已超时：agent 收到 timeout，没有当成任何选项" : "已结束：在别处回答了，或提问的 agent 已撤销";
-        setTimeout(() => li.remove(), 15000);
-      }
-    }
-    const shown = new Set([...list.children].map((li) => li.dataset.key));
-    for (const q of questions) {
-      if (shown.has(questionKey(q))) continue;
-      list.append(questionCard(document, q, async (reply) => {
-        questionHeld.add(questionKey(q));
-        try {
-          await session.question_answer(q.node, q.id, JSON.stringify(reply));
-          setTimeout(() => {
-            questionHeld.delete(questionKey(q));
-            for (const li of [...$("question-list").children]) if (li.dataset.key === questionKey(q)) li.remove();
-            $("questions").hidden = $("question-list").children.length === 0;
-          }, 15000);
-        } catch (e) {
-          questionHeld.delete(questionKey(q));
-          throw e;
-        }
-      }));
-    }
-    $("questions").hidden = list.children.length === 0;
-  } catch (e) { /* 连不上时下次再试 */ }
-  if (gen === questionGen) questionTimer = setTimeout(() => questionsRefresh(session, gen), APPROVAL_POLL_MS);
-}
-
-function questions(session) {
-  questionsStop();
-  questionHeld.clear();
-  $("question-list").innerHTML = "";
-  $("questions").hidden = true;
-  questionTick = setInterval(() => {
-    for (const el of document.querySelectorAll(".question-left")) {
-      if (!el.closest(".is-ended")) el.textContent = questionSecondsLeft(Number(el.dataset.deadline));
-    }
-  }, 1000);
-  questionsRefresh(session, questionGen);
-  addEventListener("pagehide", questionsStop, { once: true });
+  const t = session.watch(s.node, s.name, s.cols, s.rows,
+    (data) => term.write(data),
+    () => {},
+    (code, message) => { if (finish()) onEnd(message || (code ? `会话已结束（退出码 ${code}）` : "会话已结束")); });
+  return () => { if (finish()) t.leave(); };
 }
 
 // ---- 本机硬件能力发布（M8.3）：默认关闭、逐项在浏览器中明确同意、页面显示谁在用、关闭即停止。 ----

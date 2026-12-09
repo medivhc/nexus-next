@@ -10,12 +10,14 @@ mod drive;
 mod handle;
 mod hardware;
 mod http;
+mod inbox;
 mod node;
 mod share;
 mod terminal;
 mod websocket;
 pub use desktop::{is_web_desktop, DesktopInput, DesktopUi};
 pub use drive::{DriveEntry, DriveFile, DriveWorkspace};
+pub use inbox::{WebInbox, WebInboxDevice};
 pub use http::{encode_request, parse_response, BodyDecoder, HttpHead, HttpResponse, WebHttpRequest, WebHttpStream, MAX_RESPONSE};
 pub use handle::{EntryHandle, MAX_USER_HANDLE};
 pub use hardware::{HardwareProvider, HardwareState, HardwareUsageEvent};
@@ -28,8 +30,8 @@ pub use websocket::{check_upgrade, encode_upgrade, WebSocketConn, WebSocketUi, W
 
 use nexus_core_proto::authz::Principal;
 use nexus_core_proto::{NodeId, PathKind};
-use nexus_fabric::{read_response, write_msg, Connection, Proto, Transport};
-use nexus_wire::{hex_decode, ErrorCode, NewCredential, Request, RequestHeader, Response, WireError};
+use nexus_fabric::{read_msg, write_msg, Connection, Proto, Transport};
+use nexus_wire::{hex_decode, ErrorCode, NewCredential, Request, RequestHeader, Response, ResponseEnvelope, WireError};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// 登记链接里的信息：`…#enroll=<登记码>&node=<管理设备>&hint=<地址提示>`。
@@ -87,15 +89,33 @@ async fn call_with_path<T: Transport>(
 }
 
 async fn call_on_connection<C: Connection>(conn: &C, principal: Principal, body: Request) -> Result<Response, WireError> {
+    Ok(call_on_connection_minor(conn, principal, body).await?.0)
+}
+
+/// 同 [`call`]，另带回应方的协议次版本（R171：据此分辨“旧版本不接受网页登录”与“新版本拒绝”）。
+pub(crate) async fn call_minor<T: Transport>(
+    transport: &T,
+    to: NodeId,
+    proto: Proto,
+    principal: Principal,
+    body: Request,
+) -> Result<(Response, u16), WireError> {
+    let conn = transport.connect(to, proto).await.map_err(unreachable)?;
+    call_on_connection_minor(&conn, principal, body).await
+}
+
+async fn call_on_connection_minor<C: Connection>(conn: &C, principal: Principal, body: Request) -> Result<(Response, u16), WireError> {
     let mut stream = conn.open_bi().await.map_err(unreachable)?;
     let header = RequestHeader::new(0, principal, &body);
     write_msg(&mut stream, &header).await.map_err(unreachable)?;
-    let resp: Response = read_response(&mut stream).await.map_err(unreachable)?;
+    let envelope: ResponseEnvelope = read_msg(&mut stream).await.map_err(unreachable)?;
+    let minor = envelope.minor;
+    let resp = envelope.open();
     let _ = stream.shutdown().await;
     // 读到对方关闭为止，再丢弃这条流。
     let mut sink = [0u8; 256];
     while matches!(stream.read(&mut sink).await, Ok(n) if n > 0) {}
-    Ok(resp)
+    Ok((resp, minor))
 }
 
 /// 把新建的通行密钥交给管理设备登记，返回它在网络里的名字。

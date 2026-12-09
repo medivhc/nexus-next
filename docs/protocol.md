@@ -65,7 +65,7 @@ M7.1 起，同一协议主版本内的任何两个版本互相连得上（R65）
   19.22（R140）：agent 收件箱。`Request` 末尾追加 `Inbox`，`Response` 末尾追加 `Inbox(InboxDigest)`（`InboxApproverView`、`InboxOutcome`、
   `AgentSessionInfo`）。追加在最后、不 cfg（后面没有别的变体，网页节点的序号不受影响，不需要占位；网页节点暂不发出）。
   待审批单、问题和最近结局只对这台设备的审批设备返回（不是时 `approver` 为 `None`），agent 建立的终端会话对名册内设备返回；
-  agent 凭据拒绝并记审计，网页登录拒绝。结局以字符串传（`approved_once`、`answered` 等），以后加结局旧界面照样能显示。
+  agent 凭据拒绝并记审计，网页登录拒绝（19.26 起接受，见下文 19.26）。结局以字符串传（`approved_once`、`answered` 等），以后加结局旧界面照样能显示。
   19.21 及更早的设备回应 `UnsupportedVersion`，调用方退回到 `ApprovalList` + `QuestionList` 并把它列为“版本较旧”。
   本机控制通道追加 `CtlRequest::Inbox`（列入 agent 禁用）与 `CtlResponse::Inbox { devices, unreachable, outdated }`。
   19.23（R137、R138）：硬件签名审批与 Vault 签名释放。`Request` 末尾追加
@@ -163,6 +163,19 @@ M7.1 起，同一协议主版本内的任何两个版本互相连得上（R65）
 旧设备回应 `UnsupportedVersion`：手机一侧说明“版本较旧，不支持推送唤醒”，那台设备照常只在 App 运行时被轮询。
 本机控制通道追加 `CtlRequest::PushStatus`、`PushSet { endpoint: Option<String> }`、`PushWake { message }` 与
 `CtlResponse::PushStatus(PushStatus)`、`PushWoken { known, node }`（agent 都不能用）。
+
+### 19.26：网页收件箱（R171）
+
+不加新种类，只放宽一项已有请求的接受范围：`Request::Inbox` 起接受网页登录（`Principal::Web`）。19.25 及更早的设备对网页登录回应 `Denied`
+（19.21 及更早不认识 `Inbox`，回应 `UnsupportedVersion`）；以前没有任何一方会以网页登录发出它，所以不改变已有调用方看到的结果，按次版本处理。
+新设备对网页登录：有 `approval.list@<本机>` 授权（判定同 `ApprovalList`，轮询被拒不记审计）才带审批部分，其中**不含**按次审批单（R141）及其结局；
+`term.session.list@<本机>` 判定为允许（与 `SessionList` 同一判定，不记审计）才带 agent 会话，并像 `SessionList` 一样按会话授权逐个过滤；
+两样都没有时回应空的 `Inbox`。网页会话凭证本身无效（过期、撤销、签名不对）时回应 `Denied`。agent 凭据照旧拒绝并记审计。
+网页节点据回应信封的次版本分辨：`Denied` 且对方次版本低于 26、或 `UnsupportedVersion`，就退回 `ApprovalList` + `QuestionList` 并标“版本较旧”；
+次版本 ≥ 26 的 `Denied` 当作没有可看的内容。
+另外 `Request::ApprovalListV2` 与 `Response::ApprovalsV2` 在 wasm32 上也编译（网页收件箱用它标出需本人签名的单子，只显示、不给放行按钮），
+去掉原来在同一序号上的占位 `Request::WasmPad11`、`Response::WasmPad7`：网页节点上各变体的序号与编码不变，常驻设备一侧没有变化。
+没有新的 fixtures（编码不变）。
 
 ### 19.17：多端口服务组（R159）
 

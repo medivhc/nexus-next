@@ -474,6 +474,86 @@ impl Session {
         })
     }
 
+    /// 收件箱（R171）：Promise 的结果是 JSON 对象 `{ devices: [...], unreachable: [...], outdated: [...] }`。
+    /// 每台设备有 node、approver（这把通行密钥有它的审批授权）、approvals（同 `approvals()` 的单子，另有
+    /// signature_required）、questions（同 `questions()`）、recent（kind、id、node、agent、summary、outcome、at_ms）、
+    /// sessions（node、name、agent、clients、created_at_ms、cols、rows）。可见范围由各设备按授权判定。
+    pub fn inbox(&self) -> js_sys::Promise {
+        let node = self.node.clone();
+        future_to_promise(async move {
+            let inbox = node.inbox().await;
+            let devices: Vec<_> = inbox
+                .devices
+                .iter()
+                .map(|d| {
+                    let approver = d.digest.approver.as_ref();
+                    let approvals: Vec<_> = approver
+                        .map(|a| a.approvals.as_slice())
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|a| {
+                            serde_json::json!({
+                                "id": a.id, "node": a.node, "agent": a.agent_label, "via": a.via,
+                                "capability": a.capability, "resource": a.resource, "detail": a.detail, "reason": a.reason,
+                                "created_at_ms": a.created_at.0, "deadline_ms": a.deadline.0,
+                                "signature_required": d.signature_required.contains(&a.id),
+                            })
+                        })
+                        .collect();
+                    let questions: Vec<_> = approver
+                        .map(|a| a.questions.as_slice())
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|q| {
+                            serde_json::json!({
+                                "id": q.id, "node": q.node, "agent": q.agent_label, "type": q.spec.kind.as_str(),
+                                "prompt": q.spec.prompt, "options": q.spec.options, "reason": q.reason,
+                                "created_at_ms": q.created_at.0, "deadline_ms": q.deadline.0,
+                            })
+                        })
+                        .collect();
+                    let recent: Vec<_> = approver
+                        .map(|a| a.recent.as_slice())
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|r| {
+                            serde_json::json!({
+                                "kind": r.kind, "id": r.id, "node": r.node, "agent": r.agent_label,
+                                "summary": r.summary, "outcome": r.outcome, "at_ms": r.at.0,
+                            })
+                        })
+                        .collect();
+                    let sessions: Vec<_> = d
+                        .digest
+                        .sessions
+                        .iter()
+                        .map(|s| {
+                            serde_json::json!({
+                                "node": s.node, "name": s.name, "agent": s.agent_label, "clients": s.clients,
+                                "created_at_ms": s.created_at.0, "cols": s.size.cols, "rows": s.size.rows,
+                            })
+                        })
+                        .collect();
+                    serde_json::json!({
+                        "node": d.node, "approver": approver.is_some(), "approvals": approvals,
+                        "questions": questions, "recent": recent, "sessions": sessions,
+                    })
+                })
+                .collect();
+            let v = serde_json::json!({ "devices": devices, "unreachable": inbox.unreachable, "outdated": inbox.outdated });
+            Ok(JsValue::from(v.to_string()))
+        })
+    }
+
+    /// 结束一台设备上的终端会话（R171）。由目标设备按授权判定并记审计。
+    pub fn session_kill(&self, device: String, session: String) -> js_sys::Promise {
+        let node = self.node.clone();
+        future_to_promise(async move {
+            node.session_kill(&device, &session).await.map_err(js_err)?;
+            Ok(JsValue::UNDEFINED)
+        })
+    }
+
     /// 能读的工作区（M8.1）：Promise 的结果是 JSON 数组，每项有 name、device（保存它的存储设备）。
     pub fn workspaces(&self) -> js_sys::Promise {
         let node = self.node.clone();
@@ -590,6 +670,21 @@ impl Session {
             let mut ui = JsUi { on_output, on_notice, rx };
             let size = Size { cols, rows };
             let (code, message) = terminal_end_result(node.run_terminal(&device, &session, size, &mut ui).await);
+            let _ = on_end.call2(&JsValue::NULL, &JsValue::from(code), &JsValue::from(message));
+        });
+        Terminal { tx }
+    }
+
+    /// 只读查看一台设备上已有的会话（R171）：按 `cols`×`rows`（会话当前的尺寸）附着、不新建；返回的终端上的
+    /// `keys`、`resize` 不发给会话，只有 `leave` 有效。回调同 `open`。
+    #[allow(clippy::too_many_arguments)]
+    pub fn watch(&self, device: String, session: String, cols: u16, rows: u16, on_output: Function, on_notice: Function, on_end: Function) -> Terminal {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let node = self.node.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let mut ui = JsUi { on_output, on_notice, rx };
+            let size = Size { cols, rows };
+            let (code, message) = terminal_end_result(node.watch_session(&device, &session, size, &mut ui).await);
             let _ = on_end.call2(&JsValue::NULL, &JsValue::from(code), &JsValue::from(message));
         });
         Terminal { tx }

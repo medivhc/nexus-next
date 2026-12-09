@@ -3,7 +3,7 @@
 - `index.html`、`app.js`、`share.mjs`、`desktop.mjs`（M11.6 远程桌面的键码换算与绘制）、`app.css`：页面本身（含 M9.1 临时分享访客视图 `#share=...`）。`sw.js`：打开网页服务时的转发程序（Service Worker，M8.2 & M9.1；M13.1 起回应流式交回）。`svc-ws.js`：注入到服务页面里的 WebSocket（M13.1）。通行密钥用浏览器的 WebAuthn 接口；协议、会话、重连都在
   WebAssembly 里的网页节点核心（`crates/nexus-web`，包装 `crates/nexus-web-core`）。
 - 构建：`tools/build-web.sh`，产物在 `web/dist`。
-- 前端单元测试：`node --test web/share.test.mjs web/desktop.test.mjs`。
+- 前端单元测试：`node --test web/*.test.mjs`（收件箱 R171 的逻辑在 `inbox.mjs`）。
 - 本机试用：管理设备以开发用的锚点运行
   `nexus daemon --anchor-dev 127.0.0.1:8080 --page-dir web/dist`（同一个端口上是页面和中继），
   `nexus anchor set http://localhost:8080`，然后 `nexus web enroll --label dev`，在浏览器里打开输出的链接；或用 `nexus share create` 生成 `#share=...` 临时分享链接在浏览器里免登录打开。
@@ -15,6 +15,8 @@
 - 选中服务时，只读查询发布设备最近一次健康观测。网页查询不启动探测；可以从有权的本机 CLI 执行 `nexus service health home/web --probe`，再在网页刷新。观测来源与网页节点路径各自标注，无样本和被撤回的样本显示「未测」。
 
 ## 浏览器端到端测试（L4）
+
+收件箱（R171）另有一个手机视口的专项：`node tools/web-e2e/inbox.mjs --nexus <nexus> --dist web/dist [--shots <目录>]`。
 
 GitHub 的 CI 里有同样的一步（`web` 任务：构建页面，在无头 Chrome 里跑一遍）。
 
