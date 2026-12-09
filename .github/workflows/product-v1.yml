@@ -15,6 +15,7 @@ on:
       - tools/android_enrollment_e2e.py
       - tools/android_security_overview_e2e.py
       - tools/android_share_link_e2e.py
+      - tools/android_app_routing_e2e.py
       - web/share.mjs
       - crates/nexus-android/src/security_overview.rs
       - crates/nexus-runtime/src/inbox.rs
@@ -277,7 +278,18 @@ jobs:
                 --dist web/dist --apk target/android/nexus.apk
             } 2>&1 | tee target/product-v1-share-link.log || share_link=$?
           fi
-          test "$share_link" -eq 0 && test "$profiles" -eq 0 && test "$network" -eq 0 && test "$enrollment" -eq 0 && test "$notice" -eq 0 && test "$notice_state" -eq 0 && test "$security_overview" -eq 0 && test "$capture" -eq 0 && test "$inbox" -eq 0 && test "$sensors" -eq 0 && test "$push_wake" -eq 0
+          # R167/R168: per-app routing list shows apps and one-tap modes persist.
+          app_routing=0
+          if [[ "$IS_PULL_REQUEST" == true ]] &&
+             git diff --name-only HEAD^1 HEAD > target/product-v1-app-routing-changed.txt &&
+             grep -Exq 'tools/android_app_routing_e2e\.py|android/src/link/bewith/nexus/(AppRouting|MainActivity)\.java|android/AndroidManifest\.xml' target/product-v1-app-routing-changed.txt; then
+            {
+              { adb -s emulator-5554 uninstall link.bewith.nexus || true; } &&
+              python3 -u tools/android_app_routing_e2e.py --serial emulator-5554 --sdk "$ANDROID_HOME" \
+                --apk target/android/nexus.apk
+            } 2>&1 | tee target/product-v1-app-routing.log || app_routing=$?
+          fi
+          test "$app_routing" -eq 0 && test "$share_link" -eq 0 && test "$profiles" -eq 0 && test "$network" -eq 0 && test "$enrollment" -eq 0 && test "$notice" -eq 0 && test "$notice_state" -eq 0 && test "$security_overview" -eq 0 && test "$capture" -eq 0 && test "$inbox" -eq 0 && test "$sensors" -eq 0 && test "$push_wake" -eq 0
       - name: Save Android evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -286,6 +298,7 @@ jobs:
           path: |
             target/product-v1-aosp.json
             target/product-v1-profiles.log
+            target/product-v1-app-routing.log
             target/android-m1/*.png
             target/android-m1/*.xml
             target/product-v1-profile-enrollment.log
