@@ -1373,6 +1373,7 @@ public class MainActivity extends Activity {
             @Override public void onClick(View v) { openAppDetailsSettings(); }
         });
         security.addView(LocalSensorPilot.entry(this));
+        security.addView(PhoneSensors.entry(this));
         security.addView(system);
         LinearLayout agentSecurityRow = new LinearLayout(this);
         makeActionBtn(agentSecurityRow, "Agent 审批与 Vault", COLOR_CARD, COLOR_TEXT, new View.OnClickListener() {

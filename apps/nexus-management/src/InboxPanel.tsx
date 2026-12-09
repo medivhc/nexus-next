@@ -155,14 +155,16 @@ function ApprovalCard({ approval: a, now, onDone }: { approval: InboxApproval; n
   return (
     <article className="question-card" aria-label={`${a.agent} 的审批单`}>
       <header className="question-head">
-        <strong>{a.agent} 想在 {a.node} 上 {a.capability}</strong>
+        <strong>{a.perCall ? `${a.agent} 想用 ${a.node} 的手机传感器` : `${a.agent} 想在 ${a.node} 上 ${a.capability}`}</strong>
         <span className="question-left" role="timer">{expired ? "已到时限，按拒绝处理" : `${secondsLeft(a.deadline, now)}，超时按拒绝`}</span>
       </header>
       <p className="question-prompt mono">{a.detail}</p>
       <p className="muted">{a.reason ? `理由：${a.reason}` : "未说明原因"} · 经由 {a.via}</p>
+      {a.perCall && <p className="muted">只能在这台手机上单次放行；放行后打开采集页完成这一次采集，结果只交给它一次。</p>}
       <div className="actions">
         <button type="button" className="primary" disabled={disabled} onClick={() => void decide({ kind: "once" })}>放行一次</button>
-        <button type="button" disabled={disabled} onClick={() => void decide({ kind: "ttl" })}>放行 10 分钟</button>
+        {/* R141：手机传感器每次只能单次放行，没有限时放行。 */}
+        {!a.perCall && <button type="button" disabled={disabled} onClick={() => void decide({ kind: "ttl" })}>放行 10 分钟</button>}
         {!denying && <button type="button" className="btn-danger-ghost" disabled={disabled} onClick={() => setDenying(true)}>拒绝…</button>}
       </div>
       {denying && (

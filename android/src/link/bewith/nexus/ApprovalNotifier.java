@@ -20,6 +20,8 @@ import org.json.JSONObject;
  * 上面有“放行一次”“放行 10 分钟”“拒绝”（可在通知里写说明）。单子有了结局后通知自动撤掉。
  * 通知的文字由核心给出（nativeApprovalList），这里只负责显示。
  * agent 提给本人的问题（R139）也走这个通道：通知上没有按钮。点通知正文（审批单和问题都一样）进收件箱（R140）。
+ * 手机传感器（R141）：审批单只有“放行一次并采集”（打开采集页）和“拒绝”；每次轮询也向核心报到能采集的项，
+ * 取走已放行的采集任务并打开采集页。
  */
 final class ApprovalNotifier {
     static final String CHANNEL = "approvals";
@@ -97,6 +99,7 @@ final class ApprovalNotifier {
     }
 
     private void poll() {
+        pollSensors();
         String raw = NexusCore.nativeApprovalList(dataDir);
         try {
             JSONObject v = new JSONObject(raw);
@@ -122,6 +125,31 @@ final class ApprovalNotifier {
             }
         } catch (Exception e) {
             Log.w(TAG, "审批单解析失败：" + raw, e);
+        }
+    }
+
+    /** R141：报到（让核心知道 App 在、能采集哪些项），取走已放行的任务并打开采集页。 */
+    private void pollSensors() {
+        String raw = NexusCore.nativeSensorHostPoll(dataDir, PhoneSensors.available(context));
+        try {
+            JSONArray jobs = new JSONObject(raw).optJSONArray("jobs");
+            if (jobs == null) return;
+            for (int i = 0; i < jobs.length(); i++) {
+                JSONObject job = jobs.getJSONObject(i);
+                Intent open = new Intent(context, SensorCaptureActivity.class)
+                    .putExtra(SensorCaptureActivity.EXTRA_PROFILE, profileId)
+                    .putExtra(SensorCaptureActivity.EXTRA_JOB, job.toString())
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                try {
+                    context.startActivity(open);
+                } catch (RuntimeException e) {
+                    Log.w(TAG, "打不开采集页", e);
+                    NexusCore.nativeSensorHostFulfil(dataDir, job.optString("id"),
+                        new JSONObject().put("error", "手机上打不开采集页").toString());
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "采集任务解析失败：" + raw, e);
         }
     }
 
@@ -153,6 +181,24 @@ final class ApprovalNotifier {
             PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE));
         if (a.optBoolean("question")) {
             // R139：agent 提给本人的问题。通知只提示有问题待答，点开到收件箱回答，没有回答按钮。
+            return b.build();
+        }
+        if (a.has("sensor")) {
+            // R141：手机传感器每次只能单次放行（不能限时放行或记住），放行后在采集页完成这一次采集。
+            Intent capture = new Intent(context, SensorCaptureActivity.class)
+                .setAction("link.bewith.nexus.SENSOR." + profileId + "." + key)
+                .putExtra(SensorCaptureActivity.EXTRA_PROFILE, profileId)
+                .putExtra(SensorCaptureActivity.EXTRA_NODE, node)
+                .putExtra(SensorCaptureActivity.EXTRA_ID, id)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            PendingIntent once = PendingIntent.getActivity(context, (key + "/sensor").hashCode(), capture,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            b.addAction(new Notification.Action.Builder(null, "放行一次并采集", once).build());
+            RemoteInput sensorNote = new RemoteInput.Builder(REMOTE_NOTE).setLabel("拒绝说明（可不填）").build();
+            b.addAction(new Notification.Action.Builder(null, "拒绝", action(key, node, id, "deny", true))
+                .addRemoteInput(sensorNote)
+                .setAllowGeneratedReplies(false)
+                .build());
             return b.build();
         }
         if (a.optBoolean("signed")) {
