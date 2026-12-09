@@ -89,10 +89,20 @@ pub enum Core {
     Unreachable,
     /// 本机还没加入网络。
     NotJoined,
-    /// 已入网：其他设备数、在线的其他设备数、在线设备里直连与经中继的各几台。
-    Joined { others: u32, online: u32, direct: u32, relay: u32 },
+    /// 已入网：其他设备数、在线的其他设备数、在线设备里直连与经中继的各几台；
+    /// `peers` 是其他设备逐台的名字与状况（R176：通知里写出设备名）。
+    Joined { others: u32, online: u32, direct: u32, relay: u32, peers: Vec<Peer> },
     /// 核心报错。
     Failed(String),
+}
+
+/// 网络里的另一台设备（R176）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Peer {
+    pub name: String,
+    pub online: bool,
+    /// 在线时的路径；还不知道时为 `None`。
+    pub path: Option<nexus_core_proto::PathKind>,
 }
 
 /// 由 `List` 的结果得出核心事实（只读，不会生成加入码）。
@@ -101,8 +111,14 @@ pub fn core_from_entries(entries: &[nexus_wire::ListEntry]) -> Core {
         return Core::NotJoined;
     }
     let (mut others, mut online, mut direct, mut relay) = (0, 0, 0, 0);
+    let mut peers = Vec::new();
     for e in entries.iter().filter(|e| !e.is_self) {
         others += 1;
+        peers.push(Peer {
+            name: e.report.name.clone(),
+            online: e.report.online,
+            path: if e.report.online { e.report.path } else { None },
+        });
         if !e.report.online {
             continue;
         }
@@ -113,7 +129,7 @@ pub fn core_from_entries(entries: &[nexus_wire::ListEntry]) -> Core {
             None => {}
         }
     }
-    Core::Joined { others, online, direct, relay }
+    Core::Joined { others, online, direct, relay, peers }
 }
 
 /// 通知上显示的状态。
@@ -207,6 +223,11 @@ pub fn poll_interval_ms(state: State, power_mode: &str) -> u64 {
 }
 
 /// 通知的内容与外壳要做的事。
+///
+/// R176 起通知的标题就是状态（系统已在通知头部显示应用名，不再写“Nexus”）：
+/// `title` 一眼看懂连没连上、几台在线；`text` 是折叠时的第二行（在线设备名与路径，或下一步怎么办）；
+/// `big_text` 是展开后的逐台列表；`sub_text` 放在通知头部应用名之后（本地代理引擎）；
+/// `public_title` / `public_text` 是锁屏上显示的版本，不含设备名。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct StatusView {
     pub ok: bool,
@@ -214,6 +235,10 @@ pub struct StatusView {
     pub level: Level,
     pub title: String,
     pub text: String,
+    pub big_text: Option<String>,
+    pub sub_text: Option<String>,
+    pub public_title: String,
+    pub public_text: String,
     /// 要另发一条断连提醒。
     pub alert: bool,
     /// 提醒的文字（`alert` 为真时有）。
@@ -227,44 +252,119 @@ pub struct StatusView {
     pub relay: u32,
 }
 
+/// 折叠时最多点名几台在线设备，展开后最多列几台。
+const COLLAPSED_NAMES: usize = 3;
+const EXPANDED_LINES: usize = 8;
+/// 设备名在通知里最多显示的字数。
+const NAME_CHARS: usize = 16;
+
+fn path_label(peer: &Peer) -> &'static str {
+    match (peer.online, peer.path) {
+        (false, _) => "不在线",
+        (true, Some(nexus_core_proto::PathKind::Direct)) => "直连",
+        (true, Some(nexus_core_proto::PathKind::Relay)) => "中继",
+        (true, None) => "连接中",
+    }
+}
+
+/// 在线的排前面，其中直连、中继、还不知道路径依次；同类按名字。
+fn sorted_peers(peers: &[Peer]) -> Vec<&Peer> {
+    let rank = |p: &Peer| match (p.online, p.path) {
+        (true, Some(nexus_core_proto::PathKind::Direct)) => 0,
+        (true, Some(nexus_core_proto::PathKind::Relay)) => 1,
+        (true, None) => 2,
+        (false, _) => 3,
+    };
+    let mut out: Vec<&Peer> = peers.iter().collect();
+    out.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| a.name.cmp(&b.name)));
+    out
+}
+
+/// 已连接且有设备在线时折叠的第二行：`MacBook 直连 · NAS 中继 · 等 2 台`；
+/// 没有逐台信息时退回路径计数 `直连 1 · 中继 1`。
+fn online_line(peers: &[Peer], online: u32, direct: u32, relay: u32) -> String {
+    let named: Vec<&Peer> = sorted_peers(peers).into_iter().filter(|p| p.online).collect();
+    if named.is_empty() {
+        let paths: Vec<String> = [("直连", direct), ("中继", relay)]
+            .iter()
+            .filter(|(_, n)| *n > 0)
+            .map(|(label, n)| format!("{label} {n}"))
+            .collect();
+        return if paths.is_empty() { format!("{online} 台在线") } else { paths.join(" · ") };
+    }
+    let mut parts: Vec<String> = named
+        .iter()
+        .take(COLLAPSED_NAMES)
+        .map(|p| format!("{} {}", short(&p.name, NAME_CHARS), path_label(p)))
+        .collect();
+    if named.len() > COLLAPSED_NAMES {
+        parts.push(format!("等 {} 台", named.len() - COLLAPSED_NAMES));
+    }
+    parts.join(" · ")
+}
+
+/// 展开后的逐台列表：每行 `名字 · 直连/中继/连接中/不在线`，最多 8 行，多出的合成一行。
+fn peer_lines(peers: &[Peer]) -> Option<String> {
+    if peers.is_empty() {
+        return None;
+    }
+    let sorted = sorted_peers(peers);
+    let mut lines: Vec<String> = sorted
+        .iter()
+        .take(EXPANDED_LINES)
+        .map(|p| format!("{} · {}", short(&p.name, NAME_CHARS), path_label(p)))
+        .collect();
+    if sorted.len() > EXPANDED_LINES {
+        lines.push(format!("…另有 {} 台", sorted.len() - EXPANDED_LINES));
+    }
+    Some(lines.join("\n"))
+}
+
 /// 由外壳与核心的事实得出通知内容和动作。
 pub fn view(facts: &ShellFacts, runtime: &Runtime, core: &Core) -> StatusView {
     let state = classify(facts, runtime, core);
     let action = reconnect_action(facts, runtime);
-    let (others, online, direct, relay) = match core {
-        Core::Joined { others, online, direct, relay } => (*others, *online, *direct, *relay),
-        _ => (0, 0, 0, 0),
+    let empty = Vec::new();
+    let (others, online, direct, relay, peers) = match core {
+        Core::Joined { others, online, direct, relay, peers } => (*others, *online, *direct, *relay, peers),
+        _ => (0, 0, 0, 0, &empty),
     };
-    let (level, mut text) = match state {
-        State::Stopped => (Level::Info, "VPN 已停止".to_string()),
-        State::Connecting => (Level::Info, "正在连接…".to_string()),
-        State::NotJoined => (Level::Warn, "未入网 · 打开 Nexus 用加入码加入网络".to_string()),
-        State::Reconnecting if !facts.has_network => (Level::Warn, "没有可用网络，等待网络恢复".to_string()),
+    let mut big_text = None;
+    let (level, title, text) = match state {
+        State::Stopped => (Level::Info, "VPN 已停止".to_string(), "打开 Nexus 重新连接".to_string()),
+        State::Connecting => (Level::Info, "正在连接…".to_string(), "连上你的个人网络后显示在线设备".to_string()),
+        State::NotJoined => (Level::Warn, "未入网".to_string(), "打开 Nexus 用加入码加入网络".to_string()),
+        State::Reconnecting if !facts.has_network => {
+            (Level::Warn, "等待网络".to_string(), "手机没有可用网络，恢复后自动重连".to_string())
+        }
         State::Reconnecting => {
             let when = match action {
                 Action::Restart { delay_ms } if delay_ms >= 1_000 => format!("{} 秒后", delay_ms / 1_000),
                 _ => "马上重试".to_string(),
             };
-            (Level::Warn, format!("连接已断开，正在重连（第 {} 次，{when}）", facts.attempt.saturating_add(1)))
+            (
+                Level::Warn,
+                "连接已断开 · 正在重连".to_string(),
+                format!("第 {} 次，{when} · 期间流量暂停，不会绕过 VPN", facts.attempt.saturating_add(1)),
+            )
         }
-        State::Connected if others == 0 => (Level::Ok, "已连接 · 网络里暂无其他设备".to_string()),
-        State::Connected if online == 0 => (Level::Info, format!("已入网 · 其他 {others} 台设备均不在线")),
+        State::Connected if others == 0 => (Level::Ok, "已连接".to_string(), "网络里暂无其他设备".to_string()),
+        State::Connected if online == 0 => {
+            big_text = peer_lines(peers);
+            (Level::Info, "已入网 · 其他设备都不在线".to_string(), format!("{others} 台设备均不在线"))
+        }
         State::Connected => {
-            let paths: Vec<String> = [("直连", direct), ("中继", relay)]
-                .iter()
-                .filter(|(_, n)| *n > 0)
-                .map(|(label, n)| format!("{label} {n}"))
-                .collect();
-            let mut text = format!("已连接 · {online}/{others} 台设备在线");
-            if !paths.is_empty() {
-                text.push_str(&format!("（{}）", paths.join(" · ")));
-            }
-            (Level::Ok, text)
+            big_text = peer_lines(peers);
+            (Level::Ok, format!("已连接 · {online}/{others} 台在线"), online_line(peers, online, direct, relay))
         }
     };
-    if facts.proxy_engine && state != State::Stopped {
-        text.push_str(" · 本地代理引擎托管中");
-    }
+    let sub_text = (facts.proxy_engine && state != State::Stopped).then(|| "本地代理引擎".to_string());
+    // 锁屏上只说状态：设备名只在解锁后看到。
+    let public_text = match state {
+        State::Connected => String::new(),
+        _ => text.clone(),
+    };
+    let public_title = title.clone();
     let alert = should_alert(facts.prev_state, state);
     // 提醒的第一行用用户的话说清楚发生了什么、Nexus 在做什么；技术原因（截断、只取第一行）放第二行。
     let alert_text = alert.then(|| {
@@ -289,8 +389,12 @@ pub fn view(facts: &ShellFacts, runtime: &Runtime, core: &Core) -> StatusView {
         ok: true,
         state,
         level,
-        title: "Nexus".into(),
+        title,
         text,
+        big_text,
+        sub_text,
+        public_title,
+        public_text,
         alert,
         alert_text,
         action,
@@ -376,7 +480,11 @@ mod tests {
     }
 
     fn joined(others: u32, online: u32, direct: u32, relay: u32) -> Core {
-        Core::Joined { others, online, direct, relay }
+        Core::Joined { others, online, direct, relay, peers: Vec::new() }
+    }
+
+    fn peer(name: &str, online: bool, path: Option<PathKind>) -> Peer {
+        Peer { name: name.into(), online, path }
     }
 
     fn entry(name: &str, is_self: bool, online: bool, path: Option<PathKind>, role: Option<DeviceRole>) -> ListEntry {
@@ -432,45 +540,94 @@ mod tests {
         for (f, r, c) in cases {
             let v = view(&f, &r, &c);
             assert_ne!(v.state, State::Connected);
-            assert!(!v.text.contains("已连接"), "{v:?}");
-            assert_eq!(v.title, "Nexus");
+            assert!(!v.title.contains("已连接") && !v.text.contains("已连接"), "{v:?}");
             assert!(v.ok);
         }
         let v = view(&ShellFacts { service_active: false, ..facts() }, &Runtime::Idle, &Core::Unreachable);
-        assert_eq!((v.state, v.level, v.text.as_str()), (State::Stopped, Level::Info, "VPN 已停止"));
+        assert_eq!((v.state, v.level, v.title.as_str()), (State::Stopped, Level::Info, "VPN 已停止"));
+        assert_eq!(v.text, "打开 Nexus 重新连接");
         let v = view(&facts(), &Runtime::Running, &Core::Unreachable);
-        assert_eq!((v.state, v.level, v.text.as_str()), (State::Connecting, Level::Info, "正在连接…"));
+        assert_eq!((v.state, v.level, v.title.as_str()), (State::Connecting, Level::Info, "正在连接…"));
+        assert_eq!(v.text, "连上你的个人网络后显示在线设备");
         let v = view(&facts(), &Runtime::Running, &Core::NotJoined);
         assert_eq!((v.state, v.level), (State::NotJoined, Level::Warn));
-        assert_eq!(v.text, "未入网 · 打开 Nexus 用加入码加入网络");
+        assert_eq!((v.title.as_str(), v.text.as_str()), ("未入网", "打开 Nexus 用加入码加入网络"));
         let v = view(&ShellFacts { has_network: false, ..facts() }, &Runtime::Running, &Core::Unreachable);
         assert_eq!((v.state, v.level), (State::Reconnecting, Level::Warn));
-        assert_eq!(v.text, "没有可用网络，等待网络恢复");
+        assert_eq!((v.title.as_str(), v.text.as_str()), ("等待网络", "手机没有可用网络，恢复后自动重连"));
         let v = view(&ShellFacts { attempt: 1, ..facts() }, &exited(), &Core::Unreachable);
-        assert_eq!(v.text, "连接已断开，正在重连（第 2 次，2 秒后）");
+        assert_eq!(v.title, "连接已断开 · 正在重连");
+        assert_eq!(v.text, "第 2 次，2 秒后 · 期间流量暂停，不会绕过 VPN");
         let v = view(&ShellFacts { trigger: Trigger::NetworkAvailable, ..facts() }, &exited(), &Core::Unreachable);
-        assert_eq!(v.text, "连接已断开，正在重连（第 1 次，马上重试）");
+        assert_eq!(v.text, "第 1 次，马上重试 · 期间流量暂停，不会绕过 VPN");
     }
 
     #[test]
     fn connected_text_counts_devices_and_paths() {
         let v = view(&facts(), &Runtime::Running, &joined(3, 2, 1, 1));
         assert_eq!((v.state, v.level), (State::Connected, Level::Ok));
-        assert_eq!(v.text, "已连接 · 2/3 台设备在线（直连 1 · 中继 1）");
+        assert_eq!((v.title.as_str(), v.text.as_str()), ("已连接 · 2/3 台在线", "直连 1 · 中继 1"));
         assert_eq!((v.others, v.online, v.direct, v.relay), (3, 2, 1, 1));
         let v = view(&facts(), &Runtime::Running, &joined(1, 1, 1, 0));
-        assert_eq!(v.text, "已连接 · 1/1 台设备在线（直连 1）");
+        assert_eq!((v.title.as_str(), v.text.as_str()), ("已连接 · 1/1 台在线", "直连 1"));
         let v = view(&facts(), &Runtime::Running, &joined(2, 1, 0, 1));
-        assert_eq!(v.text, "已连接 · 1/2 台设备在线（中继 1）");
+        assert_eq!((v.title.as_str(), v.text.as_str()), ("已连接 · 1/2 台在线", "中继 1"));
         let v = view(&facts(), &Runtime::Running, &joined(0, 0, 0, 0));
-        assert_eq!((v.level, v.text.as_str()), (Level::Ok, "已连接 · 网络里暂无其他设备"));
+        assert_eq!((v.level, v.title.as_str(), v.text.as_str()), (Level::Ok, "已连接", "网络里暂无其他设备"));
         let v = view(&facts(), &Runtime::Running, &joined(3, 0, 0, 0));
-        assert_eq!((v.level, v.text.as_str()), (Level::Info, "已入网 · 其他 3 台设备均不在线"));
-        // R142/R143 的本地代理引擎提示保留。
+        assert_eq!((v.level, v.title.as_str()), (Level::Info, "已入网 · 其他设备都不在线"));
+        assert_eq!(v.text, "3 台设备均不在线");
+        // R142/R143 的本地代理引擎提示保留，R176 起放在通知头部。
         let v = view(&ShellFacts { proxy_engine: true, ..facts() }, &Runtime::Running, &joined(1, 1, 0, 1));
-        assert_eq!(v.text, "已连接 · 1/1 台设备在线（中继 1） · 本地代理引擎托管中");
+        assert_eq!(v.sub_text.as_deref(), Some("本地代理引擎"));
         let v = view(&ShellFacts { proxy_engine: true, ..facts() }, &Runtime::Running, &Core::NotJoined);
-        assert!(v.text.ends_with(" · 本地代理引擎托管中"), "{v:?}");
+        assert_eq!(v.sub_text.as_deref(), Some("本地代理引擎"));
+        let v = view(&ShellFacts { proxy_engine: true, service_active: false, ..facts() }, &Runtime::Idle, &Core::Unreachable);
+        assert_eq!(v.sub_text, None);
+        assert_eq!(view(&facts(), &Runtime::Running, &joined(1, 1, 0, 1)).sub_text, None);
+    }
+
+    // covers: R176
+    // FP-R176-01：标题是状态，第二行点名在线设备与路径
+    #[test]
+    fn connected_notification_names_online_devices() {
+        let peers = vec![
+            peer("nas", true, Some(PathKind::Relay)),
+            peer("macbook", true, Some(PathKind::Direct)),
+            peer("old-phone", false, None),
+        ];
+        let core = Core::Joined { others: 3, online: 2, direct: 1, relay: 1, peers };
+        let v = view(&facts(), &Runtime::Running, &core);
+        assert_eq!(v.title, "已连接 · 2/3 台在线");
+        assert_eq!(v.text, "macbook 直连 · nas 中继");
+        assert_eq!(v.big_text.as_deref(), Some("macbook · 直连\nnas · 中继\nold-phone · 不在线"));
+        // 在线但路径未知的写“连接中”；超过 3 台在线时折叠行只点名前 3 台。
+        let peers: Vec<Peer> = ["a", "b", "c", "d", "e"].iter().map(|n| peer(n, true, None)).collect();
+        let core = Core::Joined { others: 5, online: 5, direct: 0, relay: 0, peers };
+        let v = view(&facts(), &Runtime::Running, &core);
+        assert_eq!(v.text, "a 连接中 · b 连接中 · c 连接中 · 等 2 台");
+        // 很长的设备名截断；展开后最多 8 行。
+        let peers: Vec<Peer> = (0..11).map(|i| peer(&format!("device-with-a-very-long-name-{i:02}"), true, Some(PathKind::Direct))).collect();
+        let core = Core::Joined { others: 11, online: 11, direct: 11, relay: 0, peers };
+        let v = view(&facts(), &Runtime::Running, &core);
+        let big = v.big_text.unwrap();
+        assert_eq!(big.lines().count(), 9);
+        assert_eq!(big.lines().last(), Some("…另有 3 台"));
+        assert!(big.lines().next().unwrap().starts_with("device-with-a-ve…"), "{big}");
+        // 都不在线时展开也列出来。
+        let core = Core::Joined { others: 1, online: 0, direct: 0, relay: 0, peers: vec![peer("nas", false, None)] };
+        assert_eq!(view(&facts(), &Runtime::Running, &core).big_text.as_deref(), Some("nas · 不在线"));
+    }
+
+    // FP-R176-02：锁屏版本不含设备名
+    #[test]
+    fn lock_screen_version_hides_device_names() {
+        let core = Core::Joined { others: 1, online: 1, direct: 1, relay: 0, peers: vec![peer("macbook", true, Some(PathKind::Direct))] };
+        let v = view(&facts(), &Runtime::Running, &core);
+        assert_eq!((v.public_title.as_str(), v.public_text.as_str()), ("已连接 · 1/1 台在线", ""));
+        assert!(!v.public_title.contains("macbook"));
+        let v = view(&facts(), &Runtime::Running, &Core::NotJoined);
+        assert_eq!((v.public_title.as_str(), v.public_text.as_str()), ("未入网", "打开 Nexus 用加入码加入网络"));
     }
 
     #[test]
@@ -486,7 +643,14 @@ mod tests {
             entry("vps", false, false, Some(PathKind::Direct), Some(DeviceRole::Member)),
         ];
         // 不在线的设备不算路径；在线但还不知道路径的不算直连也不算中继。
-        assert_eq!(core_from_entries(&list), joined(4, 3, 1, 1));
+        // 逐台信息给通知点名用（R176）；不在线的不带路径。
+        let peers = vec![
+            peer("home", true, Some(PathKind::Direct)),
+            peer("laptop", true, Some(PathKind::Relay)),
+            peer("nas", true, None),
+            peer("vps", false, None),
+        ];
+        assert_eq!(core_from_entries(&list), Core::Joined { others: 4, online: 3, direct: 1, relay: 1, peers });
     }
 
     #[test]
@@ -621,6 +785,10 @@ mod tests {
         assert_eq!(v["action"]["kind"], "restart");
         assert_eq!(v["action"]["delay_ms"], 4_000);
         assert_eq!(v["runtime"], "exited");
+        // R176：外壳按这些字段组装通知。
+        assert_eq!(v["title"], "连接已断开 · 正在重连");
+        assert!(v["big_text"].is_null() && v["sub_text"].is_null());
+        assert_eq!(v["public_title"], "连接已断开 · 正在重连");
         let facts: ShellFacts =
             serde_json::from_str(r#"{"user_enabled":true,"prev_state":"connected","trigger":"network_available"}"#).unwrap();
         assert_eq!(facts.prev_state, Some(State::Connected));
