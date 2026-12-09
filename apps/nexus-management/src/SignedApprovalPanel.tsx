@@ -134,6 +134,8 @@ function SignedTickets({ refresh, active }: { refresh: number; active: boolean }
                           <header className="question-head">
                             <strong>{a.agent} 想在 {a.node} 上 {a.capability}</strong>
                             <Badge tone="warn">需本人签名</Badge>
+                            {/* Stitch D7 `0a05d927…`：本机界面没有放行按钮，只能在登记的手机上签名放行。 */}
+                            <Badge>只能在手机上放行</Badge>
                           </header>
                           <p className="mono">{a.detail || a.resource}</p>
                           {a.reason && <p className="muted">理由：{a.reason}</p>}
