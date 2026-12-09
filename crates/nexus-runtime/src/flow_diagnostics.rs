@@ -144,6 +144,19 @@ impl FlowTrace {
         self.0.error_code = Some(code.into());
     }
 
+    pub(crate) fn block_by_dns(&mut self, code: &'static str) {
+        self.0.decision = "reject".into();
+        self.0.decision_reason = "dns_policy".into();
+        // The route matcher result is not a rule that was actually executed.
+        self.0.matched_rule_id = None;
+        self.0.matched_rule_kind = Some("dns".into());
+        self.blocked(code);
+    }
+
+    pub(crate) fn note_upstream_boundary(&mut self) {
+        self.detail("交给 SOCKS5 上游；其下游规则和实际代理节点未确认");
+    }
+
     pub(crate) fn failure(&mut self, failure: &ProxyFail) {
         // Explicit fail-closed dispositions have already recorded a specific error.
         if self.0.error_code.is_some() {
@@ -190,6 +203,7 @@ impl<T: Transport, S: System> Node<T, S> {
     ) -> FlowTrace {
         let (kind, reason) = match decision {
             Decision::Service { .. } => ("published_service", "published_service"),
+            Decision::Device { .. } => ("published_service", "device_port_group"),
             Decision::BadInternalName => ("reject", "invalid_internal_target"),
             Decision::Rule { outbound, .. } => (outbound_kind(outbound), "matched_rule"),
             Decision::Default(outbound) if app_override => {
@@ -211,6 +225,22 @@ impl<T: Transport, S: System> Node<T, S> {
         let mut trace = self.new_flow(target, protocol, ingress, app_id, kind, reason);
         trace.0.matched_rule_id = rule_index.map(|i| (i + 1) as u32);
         trace.0.matched_rule_kind = matched_rule_kind;
+        let unified = match decision {
+            Decision::Default(outbound) if !app_override => {
+                self.unified_explanation(target, outbound)
+            }
+            _ => None,
+        };
+        if let Some(nexus_wire::RouteExplanation::Unified { index, .. }) = unified {
+            trace.0.decision_reason = if index.is_some() {
+                "unified_rule"
+            } else {
+                "unified_match"
+            }
+            .into();
+            trace.0.matched_rule_id = index;
+            trace.0.matched_rule_kind = index.map(|_| "unified".into());
+        }
         trace
     }
 

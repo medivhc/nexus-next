@@ -632,6 +632,7 @@ impl Transport for IrohTransport {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     async fn rendezvous_put(&self, seed: [u8; 32], data: Vec<u8>) -> io::Result<()> {
         pool::pool_put(&self.rendezvous, seed, data).await
     }
@@ -639,6 +640,11 @@ impl Transport for IrohTransport {
     #[cfg(not(target_arch = "wasm32"))]
     async fn rendezvous_get(&self, seed: [u8; 32]) -> io::Result<Option<Vec<u8>>> {
         pool::pool_get(&self.rendezvous, seed).await
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn push_post(&self, endpoint: &str, body: Vec<u8>) -> io::Result<u16> {
+        discovery::push_post(endpoint, self.ep.tls_config(), body).await
     }
 
     #[cfg(not(target_arch = "wasm32"))]

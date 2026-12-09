@@ -8,6 +8,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.SystemClock;
 import android.util.Log;
 import java.io.File;
 import org.json.JSONArray;
@@ -25,6 +26,29 @@ final class PolicyNotifier {
     private static final long POLL_MS = 5000;
     /** 最近一次的横幅：首页与应用分流页读它，不另问核心。 */
     static volatile String banner = "";
+    private static volatile PendingView pendingView;
+    private volatile boolean watching;
+    private long vpnSession;
+
+    private static final class PendingView {
+        final String directory;
+        final long session;
+        final long observedAt;
+
+        PendingView(String directory, long session) {
+            this.directory = directory;
+            this.session = session;
+            this.observedAt = SystemClock.elapsedRealtime();
+        }
+    }
+
+    static boolean pendingFor(String directory) {
+        PendingView pending = pendingView;
+        return pending != null && pending.directory.equals(directory) &&
+            pending.session != 0 && pending.session == NexusVpnService.getConnectedAtMs() &&
+            NexusVpnService.getVpnState() == NexusVpnService.STATE_CONNECTED &&
+            SystemClock.elapsedRealtime() - pending.observedAt <= 2 * POLL_MS;
+    }
 
     private final Context context;
     private final String dataDir;
@@ -33,18 +57,18 @@ final class PolicyNotifier {
     private Handler handler;
     private String memory = "";
 
-    PolicyNotifier(Context context) {
+    PolicyNotifier(Context context, NetworkProfiles.Selection profile) {
         this.context = context.getApplicationContext();
-        this.dataDir = context.getFilesDir().getAbsolutePath();
+        this.dataDir = profile.dataDir.toString();
         this.nm = context.getSystemService(NotificationManager.class);
     }
 
-    static boolean enabled(Context context) {
-        return !new File(context.getFilesDir(), OFF_FILE).exists();
+    static boolean enabled(File directory) {
+        return !new File(directory, OFF_FILE).exists();
     }
 
-    static void setEnabled(Context context, boolean on) {
-        File f = new File(context.getFilesDir(), OFF_FILE);
+    static void setEnabled(File directory, boolean on) {
+        File f = new File(directory, OFF_FILE);
         if (on) {
             f.delete();
         } else {
@@ -62,6 +86,7 @@ final class PolicyNotifier {
         thread = new HandlerThread("nexus-policy");
         thread.start();
         handler = new Handler(thread.getLooper());
+        watching = true;
         handler.post(new Runnable() {
             @Override
             public void run() {
@@ -78,6 +103,8 @@ final class PolicyNotifier {
         if (thread == null) {
             return;
         }
+        watching = false;
+        clearOwnPending();
         Handler h = handler;
         handler = null;
         h.removeCallbacksAndMessages(null);
@@ -88,16 +115,34 @@ final class PolicyNotifier {
         banner = "";
     }
 
+    private void clearOwnPending() {
+        PendingView current = pendingView;
+        if (current != null && current.session == vpnSession && current.directory.equals(dataDir)) pendingView = null;
+    }
+
     private void poll() {
-        String raw = NexusCore.nativePolicyNotice(dataDir, memory, enabled(context));
+        long session = NexusVpnService.getConnectedAtMs();
+        String raw = NexusCore.nativePolicyNotice(dataDir, memory, enabled(new File(dataDir)));
         try {
             JSONObject v = new JSONObject(raw);
             if (!v.optBoolean("ok")) {
+                clearOwnPending();
                 return; // 核心暂时不可用：下次再试，通知不动。
             }
             JSONObject plan = v.getJSONObject("plan");
             banner = plan.optString("banner", "");
-            memory = plan.getJSONObject("memory").toString();
+            JSONObject next = plan.getJSONObject("memory");
+            synchronized (this) {
+                if (watching && session != 0 && session == NexusVpnService.getConnectedAtMs()) {
+                    vpnSession = session;
+                    if (!next.isNull("pending") && !next.optString("pending", "").isEmpty()) {
+                        pendingView = new PendingView(dataDir, session);
+                    } else {
+                        clearOwnPending();
+                    }
+                }
+            }
+            memory = next.toString();
             JSONArray cancel = plan.getJSONArray("cancel");
             for (int i = 0; i < cancel.length(); i++) {
                 nm.cancel(cancel.getString(i), 0);
@@ -108,6 +153,7 @@ final class PolicyNotifier {
                 nm.notify(n.getString("key"), 0, build(n));
             }
         } catch (Exception e) {
+            clearOwnPending();
             Log.w(TAG, "策略提示解析失败：" + raw, e);
         }
     }

@@ -11,7 +11,9 @@ pub use nexus_web_core;
 pub use nexus_cli::Output;
 
 use nexus_cli::{load_agent, parse, run_client, ssh, ssh_args, ssh_fail, Captured, Ctl, Sink, SshArgs, EXIT_USAGE};
-pub use nexus_fabric_sim::{sim_discovery_reset, sim_discovery_set_offline};
+pub use nexus_fabric_sim::{
+    sim_discovery_reset, sim_discovery_set_offline, sim_push_received, sim_push_reset, sim_push_set_offline, sim_push_set_status,
+};
 use nexus_fabric_sim::SimTransport;
 use nexus_runtime::{ctl_session, load_or_create_device_key, CtlCall, CtlClient, Node, ProxyStream};
 use nexus_sys_sim::{SimClock, SimDisk, SimServices, SimSystem};
@@ -61,6 +63,27 @@ impl World {
             }
             Inner::Real(real) => real.serve(service).await,
         }
+    }
+
+    /// 在节点上运行测试用的 SSH 服务端（R164，只监听本机），返回端口。仿真里没有 SSH 服务端，只在真实后端里用。
+    pub async fn serve_ssh(&self, node: &str, sshd: nexus_web_ssh::test_server::TestSshd) -> u16 {
+        let _ = node;
+        assert!(matches!(&self.inner, Inner::Real(_)), "仿真里没有 SSH 服务端");
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("无法监听");
+        let port = std_listener.local_addr().unwrap().port();
+        std_listener.set_nonblocking(true).unwrap();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("测试服务的运行时");
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(std_listener).expect("无法监听");
+                loop {
+                    let Ok((s, _)) = listener.accept().await else { return };
+                    let sshd = sshd.clone();
+                    tokio::spawn(async move { sshd.serve(s).await });
+                }
+            });
+        });
+        port
     }
 
     /// 在节点上开一个从「外面」连得到的服务，返回（地址，端口）。
@@ -162,8 +185,20 @@ impl World {
         let out = match &self.inner {
             Inner::Sim { nodes, .. } => {
                 let tx = nodes.get(node).unwrap_or_else(|| panic!("场景里没有节点 {node}"));
-                let mut sink = Captured::default();
-                let code = match parse(args.iter().copied(), &mut sink) {
+                // 在大栈的线程里解析：命令行定义很大，未优化构建下 clap 生成的 augment_args 一帧就要上 MB，
+                // 加上场景本身的 future 会撑爆 2 MB 的测试线程栈。
+                let (parsed, mut sink) = std::thread::scope(|s| {
+                    std::thread::Builder::new()
+                        .stack_size(64 << 20)
+                        .spawn_scoped(s, || {
+                            let mut sink = Captured::default();
+                            (parse(args.iter().copied(), &mut sink), sink)
+                        })
+                        .expect("启动解析线程")
+                        .join()
+                        .expect("解析命令行时崩溃")
+                });
+                let code = match parsed {
                     Err(code) => code,
                     Ok(cli) => match cli.agent.as_deref().map(load_agent).transpose() {
                         Err(msg) => {
@@ -172,7 +207,8 @@ impl World {
                         }
                         Ok(agent) => {
                             let mut input = std::io::Cursor::new(stdin.to_vec());
-                            run_client(&cli.cmd, &nexus_cli::ReasonedCtl::new(&ChanCtl(tx.clone(), agent), cli.reason.clone()), &mut input, &mut sink).await
+                            // 装箱：run_client 的状态很大，未优化构建下内联进场景的 future 会撑爆测试线程的栈。
+                            Box::pin(run_client(&cli.cmd, &nexus_cli::ReasonedCtl::new(&ChanCtl(tx.clone(), agent), cli.reason.clone()), &mut input, &mut sink)).await
                         }
                     },
                 };
@@ -260,6 +296,46 @@ impl World {
         assert_eq!(out.code, 0, "{node}: nexus {} 失败：{}", full.join(" "), out.stderr);
         serde_json::from_str(&out.stdout)
             .unwrap_or_else(|e| panic!("{node}: nexus {} 的输出不是 JSON（{e}）：{:?}", full.join(" "), out.stdout))
+    }
+
+    /// Wait for a real fixture's control socket to answer, then for a peer to answer status.
+    /// Not for scenarios specifically testing the first RPC or connection latency.
+    pub async fn wait_for_peer_status(&self, from: &str, peer: &str, budget: Duration) {
+        assert!(!self.is_sim(), "wait_for_peer_status requires real fixtures");
+        let deadline = tokio::time::Instant::now() + budget;
+        let mut started = self.spawn_cli(peer, &["status", "--json"]);
+        loop {
+            if let Some(code) = started.exited() {
+                assert_eq!(code, 0, "{peer} local status failed: {}", started.stderr());
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{peer} local status never answered: {}", started.stderr());
+            self.run_for(Duration::from_millis(20)).await;
+        }
+        let mut attempts = 0;
+        loop {
+            assert!(tokio::time::Instant::now() < deadline, "{from} -> {peer} readiness exhausted its {budget:?} budget");
+            attempts += 1;
+            let mut probe = self.spawn_cli(from, &["status", peer, "--json"]);
+            let code = loop {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "{from} -> {peer} status probe {attempts} timed out: {}",
+                    probe.stderr()
+                );
+                if let Some(code) = probe.exited() {
+                    break code;
+                }
+                self.run_for(Duration::from_millis(20)).await;
+            };
+            if code == 0 {
+                return;
+            }
+            assert_eq!(code, nexus_cli::EXIT_UNREACHABLE, "{from} -> {peer} status failed: {}", probe.stderr());
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(left > Duration::from_millis(100), "{from} -> {peer} stayed unreachable after {attempts} probes: {}", probe.stderr());
+            self.run_for(Duration::from_millis(100)).await;
+        }
     }
 
     /// 用户的操作流程：在 `admin` 上建立网络，再把 `members` 逐个加入。
@@ -747,6 +823,49 @@ impl Browser {
         on_guest!(g, n => n.http_fetch(req).await)
     }
 
+    /// 访客在页面里看分享的 VNC 远程桌面（R160）：页面用的同一份网页节点核心，第一次完整画面到了（或失败）后返回。
+    pub async fn share_desktop(&self, password: Option<&str>) -> Result<WebDesktop, nexus_wire::WireError> {
+        let g = self.guest();
+        let state = Arc::new(Mutex::new(DesktopState::default()));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (first_tx, first_rx) = tokio::sync::oneshot::channel();
+        let password = password.map(str::to_string);
+        let st = state.clone();
+        tokio::task::spawn_local(async move {
+            let mut ui = DesktopPage { state: st.clone(), input: rx, first: Some(first_tx) };
+            let result = on_guest!(g, n => n.run_desktop(password.as_deref(), &mut ui).await);
+            if let Some(tx) = ui.first.take() {
+                let _ = tx.send(result.clone().map(|_| ()));
+            }
+            st.lock().unwrap().ended = Some(result);
+        });
+        first_rx.await.expect("访客远程桌面的任务提前结束")?;
+        Ok(WebDesktop { state, input: tx })
+    }
+
+    /// 访客经分享令牌打开到被分享 TCP 服务的字节流（R164 网页 SSH 终端用的同一条路）。
+    /// 返回一端，另一端在后台与分享设备的连接互相搬运字节。
+    pub async fn share_stream(&self) -> Result<tokio::io::DuplexStream, nexus_wire::WireError> {
+        async fn pump<C: nexus_fabric::Connection>(conn: C, mut stream: C::Stream, mut ours: tokio::io::DuplexStream) {
+            let _ = tokio::io::copy_bidirectional(&mut ours, &mut stream).await;
+            let _ = stream.shutdown().await;
+            drop(conn);
+        }
+        let g = self.guest();
+        let (ours, theirs) = tokio::io::duplex(256 * 1024);
+        on_guest!(g, n => {
+            let (conn, stream) = n.service_stream().await?;
+            tokio::task::spawn_local(pump(conn, stream, ours));
+        });
+        Ok(theirs)
+    }
+
+    /// 访客问分享设备这项分享是否仍然有效（R164）。
+    pub async fn share_check(&self) -> Result<(), nexus_wire::WireError> {
+        let g = self.guest();
+        on_guest!(g, n => n.service_check().await)
+    }
+
     /// 访客只读观看分享的终端会话（M9.1）。
     pub async fn share_term(&self) -> Result<Term, nexus_wire::WireError> {
         let g = self.guest();
@@ -826,6 +945,29 @@ impl Browser {
     ) -> Result<nexus_core_proto::approval::Resolution, nexus_wire::WireError> {
         let node = self.node();
         on_node!(node, n => n.approval_decide(device, id, decision.clone()).await)
+    }
+
+    /// 问遍能看到的设备：等待回答的问题和连不上的设备（R139）。
+    pub async fn questions(&self) -> (Vec<nexus_wire::QuestionInfo>, Vec<String>) {
+        let node = self.node();
+        on_node!(node, n => n.questions().await)
+    }
+
+    /// 一台设备上等待回答的问题（R139）。
+    pub async fn question_list(&self, device: &str) -> Result<Vec<nexus_wire::QuestionInfo>, nexus_wire::WireError> {
+        let node = self.node();
+        on_node!(node, n => n.question_list(device).await)
+    }
+
+    /// 在网页上回答或拒答一个问题（R139）。
+    pub async fn question_answer(
+        &self,
+        device: &str,
+        id: &str,
+        reply: nexus_core_proto::question::Reply,
+    ) -> Result<nexus_core_proto::question::QuestionOutcome, nexus_wire::WireError> {
+        let node = self.node();
+        on_node!(node, n => n.question_answer(device, id, reply.clone()).await)
     }
 
     /// 一台设备上会话的名字。
@@ -1448,6 +1590,27 @@ impl Term {
         self.expect_contains("$ ").await
     }
 
+    /// Wait for the initial shell prompt while requiring the SSH process to remain alive.
+    pub async fn expect_live_prompt(&self) {
+        let TermIo::Real(term) = &self.io else { panic!("expect_live_prompt requires a real terminal") };
+        let deadline = tokio::time::Instant::now() + EXPECT_TIMEOUT;
+        loop {
+            term.poll_exit(&self.state);
+            let code = *self.state.exit.lock().unwrap();
+            assert!(code.is_none(), "{}: SSH exited before the initial prompt ({code:?})", self.label);
+            if self.screen().contains("$ ") {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{}: SSH still running but no initial prompt after {EXPECT_TIMEOUT:?}. Screen:\n{}",
+                self.label,
+                self.screen()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     /// 停止读取输出，像一个卡住的终端。
     pub fn pause(&self) {
         self.state.paused.store(true, Ordering::SeqCst);
@@ -1607,6 +1770,7 @@ where
     Fut: Future<Output = ()> + 'static,
 {
     sim_discovery_reset();
+    sim_push_reset();
     let mut builder = turmoil::Builder::new();
     builder
         .rng_seed(seed)
@@ -1779,6 +1943,8 @@ impl RealWorld {
             .env("PS1", "$ ")
             // 一台机器上的几个节点：serve_public 的「外面」就是本机网卡地址，出口要能连到（R102 默认不连）。
             .env("NEXUS_EXIT_TO_OWN_ADDRESSES", "1")
+            // 推送唤醒（R136）的假推送中继在本机回环上，用明文 http。
+            .env("NEXUS_PUSH_ALLOW_LOOPBACK_HTTP", "1")
             .env_remove("ENV")
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())

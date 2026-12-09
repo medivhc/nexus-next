@@ -3,6 +3,8 @@
 import init, { Browser } from "./pkg/nexus_web.js";
 import { classifyShareError, mountShareView, normalizeReplyHeaders, renderStateBox } from "./share.mjs";
 import { drawFrame, keysymFor, rfbButtons, toScreen, wheelButton } from "./desktop.mjs";
+import { questionCard, questionKey, secondsLeft as questionSecondsLeft } from "./questions.mjs";
+import { linkHostKey, mountSshTerminal } from "./ssh.mjs";
 
 const $ = (id) => document.getElementById(id);
 let disposeDiagnostics = null;
@@ -99,6 +101,7 @@ function devices(session) {
   hardwareControls(session);
   workspaces(session);
   approvals(session);
+  questions(session);
 }
 
 async function deviceDiagnostics(session, device) {
@@ -230,6 +233,76 @@ function approvals(session) {
   }, 1000);
   approvalsRefresh(session, approvalGen);
   addEventListener("pagehide", approvalsStop, { once: true });
+}
+
+// ---- agent 的提问（R139）：和审批单同样的资格（approval.*），卡片在审批卡片区下方。 ----
+
+let questionTimer = null;
+let questionTick = null;
+let questionGen = 0;
+// 正在发送回答或刚回答过的卡片：留在页面上显示结局，下次刷新不移除也不重复添加。
+const questionHeld = new Set();
+
+function questionsStop() {
+  questionGen++;
+  clearTimeout(questionTimer);
+  clearInterval(questionTick);
+  questionTimer = questionTick = null;
+}
+
+async function questionsRefresh(session, gen) {
+  try {
+    const { questions } = JSON.parse(await session.questions());
+    if (gen !== questionGen) return;
+    const list = $("question-list");
+    const keep = new Set(questions.map(questionKey));
+    for (const li of [...list.children]) {
+      if (keep.has(li.dataset.key) || questionHeld.has(li.dataset.key)) continue;
+      // 在别处回答、超时或 agent 被撤销：灰掉，留一会儿再去掉。
+      if (!li.classList.contains("is-ended")) {
+        li.classList.add("is-ended");
+        li.querySelectorAll("button, input, textarea").forEach((c) => (c.disabled = true));
+        const s = li.querySelector(".question-status");
+        if (s) s.textContent = Number(li.querySelector(".question-left")?.dataset.deadline) <= Date.now()
+          ? "已超时：agent 收到 timeout，没有当成任何选项" : "已结束：在别处回答了，或提问的 agent 已撤销";
+        setTimeout(() => li.remove(), 15000);
+      }
+    }
+    const shown = new Set([...list.children].map((li) => li.dataset.key));
+    for (const q of questions) {
+      if (shown.has(questionKey(q))) continue;
+      list.append(questionCard(document, q, async (reply) => {
+        questionHeld.add(questionKey(q));
+        try {
+          await session.question_answer(q.node, q.id, JSON.stringify(reply));
+          setTimeout(() => {
+            questionHeld.delete(questionKey(q));
+            for (const li of [...$("question-list").children]) if (li.dataset.key === questionKey(q)) li.remove();
+            $("questions").hidden = $("question-list").children.length === 0;
+          }, 15000);
+        } catch (e) {
+          questionHeld.delete(questionKey(q));
+          throw e;
+        }
+      }));
+    }
+    $("questions").hidden = list.children.length === 0;
+  } catch (e) { /* 连不上时下次再试 */ }
+  if (gen === questionGen) questionTimer = setTimeout(() => questionsRefresh(session, gen), APPROVAL_POLL_MS);
+}
+
+function questions(session) {
+  questionsStop();
+  questionHeld.clear();
+  $("question-list").innerHTML = "";
+  $("questions").hidden = true;
+  questionTick = setInterval(() => {
+    for (const el of document.querySelectorAll(".question-left")) {
+      if (!el.closest(".is-ended")) el.textContent = questionSecondsLeft(Number(el.dataset.deadline));
+    }
+  }, 1000);
+  questionsRefresh(session, questionGen);
+  addEventListener("pagehide", questionsStop, { once: true });
 }
 
 // ---- 本机硬件能力发布（M8.3）：默认关闭、逐项在浏览器中明确同意、页面显示谁在用、关闭即停止。 ----
@@ -786,6 +859,116 @@ function desktop(session, device, name, password) {
   canvas.focus();
 }
 
+// 访客看被分享的 VNC 远程桌面（R160）：画布挂在分享页里；只读分享不挂键盘鼠标（分享设备也会拦下）。返回离开函数。
+function guestDesktop(guest, password, viewOnly, host, onEnd) {
+  host.innerHTML = "";
+  const bar = document.createElement("div");
+  bar.className = "share-toolbar";
+  const badge = document.createElement("span");
+  badge.className = "share-badge";
+  badge.textContent = viewOnly ? "只读观看" : "可操作";
+  const state = document.createElement("span");
+  state.className = "muted share-desk-state";
+  state.textContent = "连接中…";
+  const leaveBtn = document.createElement("button");
+  leaveBtn.className = "share-btn-secondary share-desk-leave";
+  leaveBtn.type = "button";
+  leaveBtn.textContent = "断开";
+  bar.append(badge, state, leaveBtn);
+  const canvas = document.createElement("canvas");
+  canvas.className = "share-desk-canvas";
+  canvas.tabIndex = 0;
+  canvas.setAttribute("aria-label", "远程桌面");
+  host.append(bar, canvas);
+  const ctx = canvas.getContext("2d");
+  let buttons = 0;
+  let ended = false;
+  const d = guest.desktop(password,
+    (ev) => {
+      if (ev.kind === "ready") state.textContent = viewOnly ? "已连接（只读）" : "已连接";
+      if (ev.kind === "bell") return;
+      drawFrame(canvas, ctx, ev);
+    },
+    (notice) => { state.textContent = notice === "reconnecting" ? "连接中断，正在重连…" : (viewOnly ? "已连接（只读）" : "已连接"); },
+    (code, message) => {
+      ended = true;
+      cleanup();
+      state.textContent = code === 0 ? "已断开" : "连接已断开";
+      leaveBtn.disabled = true;
+      onEnd(code, message);
+    });
+  const point = (e) => toScreen(e.offsetX, e.offsetY, canvas.clientWidth, canvas.clientHeight, canvas.width || 1, canvas.height || 1);
+  const onMouse = (e) => { e.preventDefault(); buttons = rfbButtons(e.buttons); const [x, y] = point(e); d.pointer(buttons, x, y); };
+  const onWheel = (e) => {
+    e.preventDefault();
+    const bit = wheelButton(e.deltaY);
+    if (!bit) return;
+    const [x, y] = point(e);
+    d.pointer(buttons | bit, x, y);
+    d.pointer(buttons, x, y);
+  };
+  const onKey = (down) => (e) => { const k = keysymFor(e); if (k === null) return; e.preventDefault(); d.key(k, down); };
+  const keydown = onKey(true);
+  const keyup = onKey(false);
+  const menu = (e) => e.preventDefault();
+  const listeners = viewOnly ? [] : [["mousemove", onMouse], ["mousedown", onMouse], ["mouseup", onMouse], ["wheel", onWheel],
+    ["keydown", keydown], ["keyup", keyup], ["contextmenu", menu]];
+  for (const [ev, fn] of listeners) canvas.addEventListener(ev, fn, ev === "wheel" ? { passive: false } : undefined);
+  const leave = () => { if (!ended) d.leave(); };
+  addEventListener("pagehide", leave);
+  leaveBtn.onclick = leave;
+  function cleanup() {
+    for (const [ev, fn] of listeners) canvas.removeEventListener(ev, fn);
+    removeEventListener("pagehide", leave);
+  }
+  canvas.focus();
+  return leave;
+}
+
+// 网页 SSH 终端（R164）：SSH 客户端是单独的 WebAssembly 模块，只在访客点开时才下载（不占主模块体积）。
+let sshModule = null;
+async function loadSsh() {
+  if (!sshModule) {
+    sshModule = import("./ssh-pkg/nexus_web_ssh.js").then(async (m) => { await m.default(); return m.SshTerminal; });
+    sshModule.catch(() => { sshModule = null; });
+  }
+  return sshModule;
+}
+
+function createInteractiveTerminal(host) {
+  const term = new window.Terminal({ cursorBlink: true, fontSize: 14, scrollback: 5000 });
+  const fit = new window.FitAddon.FitAddon();
+  term.loadAddon(fit);
+  term.open(host);
+  fit.fit();
+  const encoder = new TextEncoder();
+  return {
+    get cols() { return term.cols; },
+    get rows() { return term.rows; },
+    write: (data) => term.write(data),
+    onData: (fn) => term.onData((text) => fn(encoder.encode(text))),
+    fit: () => fit.fit(),
+    focus: () => term.focus(),
+    dispose: () => term.dispose(),
+  };
+}
+
+function guestSsh(guest, target, host, onEnd) {
+  return mountSshTerminal({
+    guest,
+    target,
+    host,
+    expectedFingerprint: linkHostKey(location.href),
+    helpers: {
+      loadSsh,
+      createTerminal: createInteractiveTerminal,
+      addResizeListener: (fn) => addEventListener("resize", fn),
+      removeResizeListener: (fn) => removeEventListener("resize", fn),
+    },
+    onEnd,
+  });
+}
+
 function escapeHtml(s) {
   return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 }
@@ -823,7 +1006,7 @@ async function openShare(link) {
   }
   show("share-view");
   $("error").textContent = "";
-  $("who").textContent = "访客（只读）";
+  $("who").textContent = "访客";
   document.title = "临时分享 · Nexus";
   $("share-title").textContent = "临时分享（只读）";
   $("share-meta").innerHTML = "";
@@ -843,8 +1026,15 @@ async function openShare(link) {
       info,
       titleEl: $("share-title"),
       metaEl: $("share-meta"),
+      // open_share returned an Iroh session authenticated to the sharing device in the link.
+      transportVerified: true,
       bodyEl: $("share-body"),
+      // 桌面命令行档（R161）里给访客复制的就是这条完整的分享链接。
+      link: location.href,
       helpers: {
+        openDesktop: guestDesktop,
+        openSsh: guestSsh,
+        copyText: (text) => navigator.clipboard.writeText(text),
         setStatus: status,
         ensureForwarder,
         registerGuestService: (g, name) => {

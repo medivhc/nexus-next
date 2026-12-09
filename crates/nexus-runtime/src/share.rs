@@ -1,4 +1,4 @@
-//! 临时分享（M9.1）：文件或目录、已发布的网页服务、终端的只读观看；
+//! 临时分享（M9.1）：文件或目录、已发布的网页服务、终端的只读观看；原始 TCP 服务（R160、R161，VNC 默认只读）；
 //! 带到期时间、次数限制、只读隔离，访客凭链接在网页上直接使用，随时撤销并记录审计。
 
 use crate::drive::Cas;
@@ -110,16 +110,24 @@ impl<T: Transport, S: System> Node<T, S> {
                 }
                 ShareTarget::Drive { ws, path: format!("/{}", parts.join("/")) }
             }
+            // 网页服务照旧是 `Service`；其他 TCP 服务（R160、R161）成为 `Tcp`，VNC 默认只读观看。
             ShareTarget::Service { name } => {
-                let svcs = self.services.borrow();
-                let svc = svcs
-                    .iter()
-                    .find(|s| s.name == name)
-                    .ok_or_else(|| err(ErrorCode::NotFound, format!("本机没有发布服务 {name}")))?;
-                if svc.proto != "http" {
-                    return Err(err(ErrorCode::InvalidInput, format!("服务 {name} 的协议是 {}，只能临时分享 --proto http 的网页服务", svc.proto)));
+                let proto = self.share_service_proto(&name)?;
+                match proto.as_str() {
+                    "http" => ShareTarget::Service { name },
+                    _ => ShareTarget::Tcp { view_only: proto == "vnc", name, proto },
                 }
-                ShareTarget::Service { name }
+            }
+            // `--allow-input`：明确允许访客操作 VNC 远程桌面。
+            ShareTarget::Tcp { name, view_only, .. } => {
+                let proto = self.share_service_proto(&name)?;
+                if proto != "vnc" {
+                    return Err(err(
+                        ErrorCode::InvalidInput,
+                        format!("服务 {name} 的协议是 {proto}：只读观看/允许操作只用于 VNC 远程桌面，去掉 --allow-input 再分享"),
+                    ));
+                }
+                ShareTarget::Tcp { name, proto, view_only }
             }
             ShareTarget::Terminal { session } => {
                 if !self.sessions.borrow().contains_key(&session) {
@@ -165,6 +173,77 @@ impl<T: Transport, S: System> Node<T, S> {
             expires_at,
             max_uses,
         })
+    }
+
+    /// 创建分享；SSH 服务的分享（R164）另外读一次本机 SSH 服务的主机密钥，把指纹写进链接（`&hk=`）：
+    /// 访客浏览器里的 SSH 客户端拿到的主机密钥必须与它一致。读不到（服务没在运行、不是 SSH）时照常创建，
+    /// 链接里没有指纹，访客页面会提示先向分享者核对。
+    pub(crate) async fn share_create_checked(
+        &self,
+        target: ShareTarget,
+        ttl_ms: u64,
+        max_uses: Option<u32>,
+        page: Option<String>,
+    ) -> Result<ShareCreatedReport, WireError> {
+        let mut report = self.share_create(target, ttl_ms, max_uses, page)?;
+        if let ShareTarget::Tcp { name, proto, .. } = &report.target {
+            if proto == "ssh" {
+                let addr = self.services.borrow().iter().find(|s| &s.name == name).map(|s| s.addr);
+                if let Some(addr) = addr {
+                    if let Ok(key) = self.ssh_service_host_key(addr).await {
+                        report.url.push_str(&format!("&hk={}", key.fingerprint));
+                    }
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    /// 读本机 SSH 服务的主机密钥（只做到服务端亮出主机密钥为止，见 `nexus_net_core::ssh_hostkey`）。
+    pub(crate) async fn ssh_service_host_key(&self, addr: std::net::SocketAddr) -> Result<nexus_net_core::ssh_hostkey::HostKey, String> {
+        use nexus_net_core::ssh_hostkey::{Probe, Step};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let work = async {
+            let mut conn = self.system.tcp_connect(addr).await.map_err(|e| e.to_string())?;
+            let mut cookie = [0u8; 16];
+            let mut ephemeral = [0u8; 32];
+            self.system.random(&mut cookie);
+            self.system.random(&mut ephemeral);
+            let (mut probe, hello) = Probe::start(cookie, ephemeral);
+            conn.write_all(&hello).await.map_err(|e| e.to_string())?;
+            let mut buf = vec![0u8; 8192];
+            loop {
+                let n = conn.read(&mut buf).await.map_err(|e| e.to_string())?;
+                if n == 0 {
+                    return Err("SSH 服务在亮出主机密钥前断开了连接".to_string());
+                }
+                match probe.feed(&buf[..n])? {
+                    Step::More => {}
+                    Step::Send(bytes) => conn.write_all(&bytes).await.map_err(|e| e.to_string())?,
+                    Step::Found(key) => {
+                        let _ = conn.shutdown().await;
+                        return Ok(key);
+                    }
+                }
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), work).await.map_err(|_| "读 SSH 主机密钥超时".to_string())?
+    }
+
+    /// 能临时分享的已发布服务的协议：UDP 服务还不能分享（访客没有数据报转发通道）。
+    fn share_service_proto(&self, name: &str) -> Result<String, WireError> {
+        let svcs = self.services.borrow();
+        let svc = svcs
+            .iter()
+            .find(|s| s.name == name)
+            .ok_or_else(|| err(ErrorCode::NotFound, format!("本机没有发布服务 {name}")))?;
+        if svc.proto == "udp" {
+            return Err(err(
+                ErrorCode::InvalidInput,
+                format!("服务 {name} 是 UDP 服务：临时分享暂不支持 UDP，请让对方加入网络后经完整节点按名字访问（{name}.<设备>.internal）"),
+            ));
+        }
+        Ok(svc.proto.clone())
     }
 
     pub(crate) fn share_list(&self) -> Result<Vec<ShareRecord>, WireError> {
@@ -411,12 +490,20 @@ impl<T: Transport, S: System> Node<T, S> {
             Ok(s) => s,
             Err(e) => return Dispatch::Reply(Response::Error(e)),
         };
-        let ShareTarget::Service { name } = s.target else {
-            return Dispatch::Reply(Response::Error(err(ErrorCode::InvalidInput, "这项分享不是网页服务")));
-        };
-        match self.service_addr(&name) {
-            Some(addr) => Dispatch::Pipe { addr, name },
-            None => Dispatch::Reply(Response::Error(err(ErrorCode::NotFound, format!("服务 {name} 已取消发布")))),
+        // 分享只授权到创建时的那一个服务、那一种协议：服务改成别的协议后分享不再可用。
+        let current = |name: &str| self.services.borrow().iter().find(|svc| svc.name == name).map(|svc| (svc.addr, svc.proto.clone()));
+        match s.target {
+            ShareTarget::Service { name } => match current(&name) {
+                Some((addr, proto)) if proto == "http" => Dispatch::Pipe { addr, name },
+                Some(_) => Dispatch::Reply(Response::Error(err(ErrorCode::Denied, format!("服务 {name} 的协议已经改变，这项分享已失效")))),
+                None => Dispatch::Reply(Response::Error(err(ErrorCode::NotFound, format!("服务 {name} 已取消发布")))),
+            },
+            ShareTarget::Tcp { name, proto, view_only } => match current(&name) {
+                Some((addr, now)) if now == proto => Dispatch::SharePipe { addr, name, token, expires_at: s.expires_at, view_only },
+                Some(_) => Dispatch::Reply(Response::Error(err(ErrorCode::Denied, format!("服务 {name} 的协议已经改变，这项分享已失效")))),
+                None => Dispatch::Reply(Response::Error(err(ErrorCode::NotFound, format!("服务 {name} 已取消发布")))),
+            },
+            _ => Dispatch::Reply(Response::Error(err(ErrorCode::InvalidInput, "这项分享不是服务"))),
         }
     }
 

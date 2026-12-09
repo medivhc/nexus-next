@@ -1,11 +1,12 @@
 // 浏览器端到端测试（测试方案 L4）：真实的 Chromium + 虚拟认证器 + 两台设备的常驻程序。
 // laptop 同时是开发用的锚点（--anchor-dev）：在同一个端口上提供页面和中继，浏览器的一切流量都经它。
-// 只覆盖关键路径：登记、登录、进会话、输入输出、离开后会话还在、随需审批、浏览工作区和下载、打开网页服务、远程桌面、硬件能力、临时分享、浏览器里不留存储。
+// 只覆盖关键路径：登记、登录、进会话、输入输出、离开后会话还在、随需审批、浏览工作区和下载、打开网页服务、远程桌面、硬件能力、临时分享（含远程桌面分享）、浏览器里不留存储。
 //
-// 用法：node run.mjs --nexus <nexus 可执行文件> --dist <web/dist> [--chrome <路径>] [--page-port 8080] [--jupyter <jupyter 命令>]
+// 用法：node run.mjs --nexus <nexus 可执行文件> --dist <web/dist> [--sshd <test_sshd 可执行文件>] [--chrome <路径>] [--page-port 8080] [--jupyter <jupyter 命令>]
+// --sshd：`cargo build -p nexus-web-ssh --features test-server --example test_sshd` 编出的测试用 SSH 服务端（R164，第 6 步；CI 总是给，不给时跳过第 6 步并说明）。
 // 给了 --jupyter 时另外在 home 上发布一个 JupyterLab，在页面里打开它、经 WebSocket 让内核执行代码（FP-13.1-05，手动）。
 //
-// covers: R28, R29, R30, R32, R34, R35, R36, R70, R71, R72, R73, R78, R96, R114, R115, R121
+// covers: R28, R29, R30, R32, R34, R35, R36, R70, R71, R72, R73, R78, R96, R114, R115, R121, R160, R161, R164
 import { chromium } from "playwright-core";
 import { spawn, execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
@@ -19,6 +20,7 @@ const { values: opt } = parseArgs({
   options: {
     nexus: { type: "string" },
     dist: { type: "string" },
+    sshd: { type: "string" },
     chrome: { type: "string", default: "/usr/bin/google-chrome" },
     "page-port": { type: "string", default: "8080" },
     jupyter: { type: "string" },
@@ -124,6 +126,17 @@ new EventSource("/events").onmessage = () => { n += 1; document.getElementById("
     });
   }));
   nexus("home", ["publish", "desktop", "--port", vncPort, "--proto", "vnc", "--json"]);
+  // 网页 SSH 终端（R164）：home 上一个测试用 SSH 服务端（russh，固定主机密钥，回显 shell）。
+  const sshPort = String(Number(opt["page-port"]) + 4);
+  let sshdInfo = null;
+  if (opt.sshd) {
+    const sshd = background(opt.sshd, [sshPort, "guest", "pa55"]);
+    sshdInfo = await waitFor("SSH 服务端", () => {
+      const line = sshd.output().split("\n").find((l) => l.startsWith("{"));
+      return line ? JSON.parse(line) : null;
+    });
+    nexus("home", ["publish", "ssh", "--port", sshPort, "--proto", "ssh", "--json"]);
+  }
   const jupyterPort = String(Number(opt["page-port"]) + 3);
   if (opt.jupyter) {
     mkdirSync(join(root, "notebooks"), { recursive: true });
@@ -444,8 +457,9 @@ new EventSource("/events").onmessage = () => { n += 1; document.getElementById("
     await drivePage.waitForSelector("#share-view:not([hidden])", { timeout: 20000 });
     await drivePage.waitForSelector("#share-body .share-file-list a:has-text('hello.txt')", { timeout: 20000 });
     const driveMeta = await drivePage.textContent("#share-meta");
-    if (!driveMeta.includes("剩余 1 次") || !driveMeta.includes("过期时间")) {
-      throw new Error(`分享元信息缺少剩余次数或过期时间：${driveMeta}`);
+    if (!driveMeta.includes("剩余 1 次") || !driveMeta.includes("过期时间") ||
+        !driveMeta.includes("浏览器至分享设备端到端加密")) {
+      throw new Error(`分享元信息缺少剩余次数、过期时间或传输保护范围：${driveMeta}`);
     }
     await drivePage.click("#share-body .share-file-list a:has-text('hello.txt')");
     await waitFor("分享文件预览", async () => (await drivePage.textContent("#share-body .share-preview-text")).includes("hello from the workspace"), 20000);
@@ -481,6 +495,97 @@ new EventSource("/events").onmessage = () => { n += 1; document.getElementById("
     await revokedPage.waitForSelector("#share-body .share-state[data-state='expired']", { timeout: 20000 });
     await revokedPage.close();
     log("临时分享（文件/目录、网页服务、只读终端、撤销失效）");
+
+    // 5. 远程桌面分享（R160、R161）：三档落地页；浏览器直连默认只读，访客按键不改变画面；撤销后断开并显示失效。
+    const deskShare = nexus("home", ["share", "create", "--service", "desktop", "--ttl", "1h", "--json"]);
+    if (deskShare.kind !== "tcp" || deskShare.proto !== "vnc" || deskShare.view_only !== true) {
+      throw new Error(`远程桌面分享应当默认只读：${JSON.stringify(deskShare)}`);
+    }
+    const deskPage = await guestCtx.newPage();
+    deskPage.on("pageerror", (e) => console.log("远程桌面分享页异常：", e.message));
+    await deskPage.goto(deskShare.url);
+    await deskPage.waitForSelector("#share-body .share-tier[data-tier='browser'][data-available='true']", { timeout: 20000 });
+    const tiers = await deskPage.$$eval("#share-body .share-tier", (els) => els.map((e) => e.dataset.tier));
+    if (tiers.join() !== "browser,desktop,mobile") throw new Error(`分享落地页的三档：${tiers}`);
+    const cmdText = await deskPage.textContent("#share-body .share-cmd");
+    if (!cmdText.startsWith("nexus connect --share '") || !cmdText.includes("#share=") || !cmdText.endsWith("--listen 127.0.0.1:5901")) {
+      throw new Error(`桌面命令行：${cmdText}`);
+    }
+    const deskMeta = await deskPage.textContent("#share-meta");
+    if (!deskMeta.includes("只读观看") || !deskMeta.includes("端到端加密")) throw new Error(`远程桌面分享元信息：${deskMeta}`);
+    await deskPage.click("#share-body .share-desk-open");
+    const sharePx = (x, y) => deskPage.$eval("#share-body .share-desk-canvas", (c, [x, y]) => {
+      if (c.width === 0) return null;
+      return [...c.getContext("2d").getImageData(x, y, 1, 1).data.slice(0, 3)];
+    }, [x, y]);
+    await waitFor("分享的远程桌面画面", async () => JSON.stringify(await sharePx(0, 0)) === "[0,0,255]", 20000);
+    await deskPage.waitForSelector("#share-body .share-desk-state:has-text('已连接（只读）')");
+    await deskPage.focus("#share-body .share-desk-canvas");
+    await deskPage.keyboard.press("a");
+    const deskBox = await (await deskPage.$("#share-body .share-desk-canvas")).boundingBox();
+    await deskPage.mouse.click(deskBox.x + deskBox.width / 2, deskBox.y + deskBox.height / 2);
+    await new Promise((r) => setTimeout(r, 1500));
+    if (JSON.stringify(await sharePx(0, 0)) !== "[0,0,255]") throw new Error("只读分享的访客按键不应改变画面");
+    nexus("home", ["share", "revoke", deskShare.id, "--json"]);
+    await deskPage.waitForSelector("#share-body .share-desk-notice .share-state[data-state='expired']", { timeout: 30000 });
+    await deskPage.close();
+    log("远程桌面分享：三档落地页、只读观看、撤销后断开");
+
+    // 6. SSH 服务分享（R164）：浏览器档“在浏览器里打开 SSH 终端” → 主机密钥指纹与分享者一致 → 错误密码可重试 →
+    // 登录、whoami → 撤销后会话断开并显示失效。SSH 客户端是按需加载的独立 WebAssembly 模块。
+    if (!sshdInfo) {
+      log("跳过 SSH 服务分享（第 6 步）：没有给 --sshd");
+    } else {
+    const sshShare = nexus("home", ["share", "create", "--service", "ssh", "--ttl", "1h", "--json"]);
+    if (sshShare.kind !== "tcp" || sshShare.proto !== "ssh" || sshShare.view_only !== false) {
+      throw new Error(`SSH 分享：${JSON.stringify(sshShare)}`);
+    }
+    if (sshShare.host_key_fingerprint !== sshdInfo.fingerprint || !sshShare.url.includes(`&hk=${sshdInfo.fingerprint}`)) {
+      throw new Error(`分享者看到的主机密钥指纹 ${sshShare.host_key_fingerprint} 与服务端 ${sshdInfo.fingerprint} 不一致`);
+    }
+    const sshPage = await guestCtx.newPage();
+    sshPage.on("pageerror", (e) => console.log("SSH 分享页异常：", e.message));
+    sshPage.on("console", (m) => { if (m.type() === "error") console.log("SSH 分享页错误：", m.text()); });
+    const sshModuleLoads = [];
+    sshPage.on("request", (r) => { if (r.url().includes("/ssh-pkg/")) sshModuleLoads.push(r.url()); });
+    await sshPage.goto(sshShare.url);
+    await sshPage.waitForSelector("#share-body .share-tier[data-tier='browser'][data-available='true'] .share-ssh-open", { timeout: 20000 });
+    const sshTiers = await sshPage.$$eval("#share-body .share-tier", (els) => els.map((e) => e.dataset.tier));
+    if (sshTiers.join() !== "browser,desktop,mobile") throw new Error(`SSH 分享落地页的三档：${sshTiers}`);
+    const openText = await sshPage.textContent("#share-body .share-ssh-open");
+    if (openText !== "在浏览器里打开 SSH 终端") throw new Error(`浏览器档按钮：${openText}`);
+    const sshMeta = await sshPage.textContent("#share-meta");
+    if (!sshMeta.includes("交互终端") || !sshMeta.includes("端到端加密")) throw new Error(`SSH 分享元信息：${sshMeta}`);
+    if (sshModuleLoads.length) throw new Error("SSH 模块应当在点开终端后才加载");
+    await sshPage.click("#share-body .share-ssh-open");
+    await sshPage.waitForSelector("#share-body .share-ssh-hostkey[data-verdict='match']", { timeout: 30000 });
+    if (!sshModuleLoads.length) throw new Error("点开后应当加载 SSH 模块");
+    const shownFp = (await sshPage.textContent("#share-body .share-ssh-fingerprint")).trim();
+    if (shownFp !== sshdInfo.fingerprint) throw new Error(`访客页显示的指纹 ${shownFp}，服务端 ${sshdInfo.fingerprint}`);
+    await sshPage.click("#share-body .share-ssh-accept");
+    await sshPage.waitForSelector("#share-body .share-ssh-login", { timeout: 20000 });
+    await sshPage.fill("#share-body .share-ssh-user", "guest");
+    await sshPage.fill("#share-body .share-ssh-password", "wrong");
+    await sshPage.click("#share-body .share-ssh-login-go");
+    await sshPage.waitForSelector("#share-body .share-ssh-error:not([hidden])", { timeout: 20000 });
+    if ((await sshPage.inputValue("#share-body .share-ssh-password")) !== "") throw new Error("提交后密码框应当清空");
+    await sshPage.fill("#share-body .share-ssh-password", "pa55");
+    await sshPage.click("#share-body .share-ssh-login-go");
+    await sshPage.waitForSelector("#share-body .share-ssh-xterm .xterm-rows", { timeout: 20000 });
+    const sshRows = () => sshPage.$eval("#share-body .share-ssh-xterm .xterm-rows", (e) => e.innerText);
+    await waitFor("SSH 提示符", async () => (await sshRows()).includes("$"), 20000);
+    await sshPage.click("#share-body .share-ssh-xterm");
+    await sshPage.keyboard.type("whoami");
+    await sshPage.keyboard.press("Enter");
+    await waitFor("whoami 输出", async () => /\nguest\s*\n/.test(await sshRows()), 20000);
+    nexus("home", ["share", "revoke", sshShare.id, "--json"]);
+    await sshPage.waitForSelector("#share-body .share-ssh-notice .share-state[data-state='expired']", { timeout: 30000 });
+    const sshStore = await sshPage.evaluate(async () => ({ local: localStorage.length, session: sessionStorage.length,
+      idb: (await indexedDB.databases()).length, cookies: document.cookie }));
+    if (sshStore.local || sshStore.session || sshStore.idb || sshStore.cookies) throw new Error(`SSH 分享页留下了存储：${JSON.stringify(sshStore)}`);
+    await sshPage.close();
+    log("SSH 服务分享：三档落地页、指纹一致、浏览器内登录、撤销后断开");
+    }
   } finally {
     await guestCtx.close();
   }

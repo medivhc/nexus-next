@@ -13,18 +13,18 @@
 
 | 原编号 | 主题 | 关联 R / Issue / PR | 当前状态（`main@06ed89e`） | 真实剩余缺口 / 下一步 |
 | --- | --- | --- | --- | --- |
-| A1 | 本地管理 UI 补齐与无头入口 | R121、R124–R125 / [#62](https://github.com/medivhc/nexus-next/issues/62) / PR #65、#71 | **框架已实现**（桌面 Tauri + Android WebView） | 补齐删改规则、发布/撤销服务、Vault、网络设置页；评估带鉴权的无头 `nexus ui` |
+| A1 | 本地管理 UI 补齐与无头入口 | R121、R124–R125、R157、R158 / [#62](https://github.com/medivhc/nexus-next/issues/62) / PR #65、#71 | **已实现**（规则删改、服务发布/撤销、DNS、Vault、网络参数页；带一次性令牌的 `nexus ui`） | Tauri / Android 外壳与 `ssh -L` 远程访问验收；发布工作流在 runner 上实跑（第四批已改为发布包附带页面、Vault 可新增授权、Stitch 稿已补登记） |
 | A2 | 远程配置查看与下发增强 | R124–R125 / [#43](https://github.com/medivhc/nexus-next/issues/43)、[#62](https://github.com/medivhc/nexus-next/issues/62) / PR #71 | **已实现**（R124–R125、R152–R154） | Android 外壳 redroid 回归与真机通知验收 |
-| A3 | 管理身份高可用与 `init` 恢复改进 | R64、R75、R144、R145 | **1/3 已实现**（R144–R145） | `init` 抄写校验与带外引导（1/3 小改）；2-of-3 分片/备用管理员（2 中长期） |
+| A3 | 管理身份高可用与 `init` 恢复改进 | R64、R75、R144、R145、R162 | **已实现**（R144–R145；R162 门限分片，协议 19.19；R165 管理界面恢复分片页） | 不做备用管理员（见 R162 设计取舍）；用分片接管只在命令行 |
 | A4 | 规则引擎交叉匹配（App × 域名） | R41、R107、R112、R125、R150–R151 | **已实现**（R150–R151，协议 19.13） | Linux netns 受管服务真实接管、Android 真机验收 |
 | B3 | 物理主机归属与运行时能力标签 | R03、R124、R148、R149 | **已实现**（R148–R149，观测出口待后续） | 动态 IP/同机信息/能力标签放节点自述或 R124 诊断观测，不塞入签名名册 |
 | B5 | 动态中继池与内网网关模式 | [design-relay-mesh.md](design-relay-mesh.md)、[PR #72](https://github.com/medivhc/nexus-next/pull/72) | **设计评审中** | 以 PR #72 规范为准（独立 Signed Connectivity Config + Relay 准入认证 + mDNS 新 crate） |
 | B6 | Peer Transit（同伴转接） | [design-relay-mesh.md](design-relay-mesh.md)、[PR #72](https://github.com/medivhc/nexus-next/pull/72) | **设计评审中** | 以 PR #72 规范为准（显式启用 + 授权、≤2 跳、端到端加密、审计与资源限额） |
 | B4 | 连通性与中继健康诊断 | R94、R124 / [PR #72](https://github.com/medivhc/nexus-next/pull/72) | **基础已实现**（R94），增强项评审中 | 在 `nexus doctor`（R94）基础上增量扩展中继/rendezvous 探测、远端诊断与归因 |
-| C5 | 分享链接支持 TCP/UDP 服务 | R73、R78 | 待立项（真实缺口） | 延续 R78 浏览器 WASM 端到端加密架构（无锚点明文桥），补齐桌面/移动访客引导 |
-| C6 | Android DNS 诊断与设备级解析 | R43、R46、R105、R155 / [#43](https://github.com/medivhc/nexus-next/issues/43) | C6a **已实现**（R155）；C6b 待做（第三批） | C6b：`<设备>.internal` 稳定地址与多端口服务；C6a 真机验收 |
+| C5 | 分享链接支持 TCP/UDP 服务 | R73、R78、R160、R161、R164、R166 | **TCP 已实现**（R160 浏览器 VNC 只读/可操作、R161 `nexus connect --share` 与三档落地页，协议 19.18；R164 浏览器内端到端 SSH 终端，未改协议） | Android App 承接分享链接由 R166 实现（单独进程的访客 WebView，未改协议）；UDP 服务分享为后续需求 |
+| C6 | Android DNS 诊断与设备级解析 | R43、R46、R105、R155 / [#43](https://github.com/medivhc/nexus-next/issues/43) | C6a **已实现**（R155）；C6b **已实现**（R159，多端口服务组；真机待验） | C6b：`<设备>.internal` 稳定地址与多端口服务；C6a 真机验收 |
 | C7 | Android App 终端会话 UI | R04–R08、R30、R66、R156 | **已实现**（R156，管理界面终端标签） | Android 外壳 redroid 回归与真机验收 |
-| C8 | Android 设备能力发布（插件化 + MCP） | R72、R76 | 待立项（大需求） | 分阶段立项，内置四层授权与 Android 14+ 前台服务类型声明 |
+| C8 | Android 设备能力发布（插件化 + MCP） | R72、R76、R141 | **部分已实现**：R141 拍照、短录音、单次定位按次借给 agent（MCP 工具、`sensor.*` 授权、手机本地逐项开放、每次单次放行、camera/microphone/location 前台服务类型）；AOSP 用例交 CI、真机 `NOT_RUN` | 剪贴板、其他传感器与插件化接口仍待立项 |
 | D8 | daemon 系统级保活安装 | R146 | **已实现**（真机待验） | 避开已占用的 `nexus service`（R119），采用 `nexus daemon install/uninstall/status` |
 | D9 | Android 后台保活与 VPN 状态准确展示 | R104、R143、R147 / [#43](https://github.com/medivhc/nexus-next/issues/43) | **已实现**（R143 电池引导、R147 状态/重连/自启；真机待验） | 电池优化白名单引导、自动重连、修复通知栏写死“已连接”、真机 OEM 验收 |
 | E10 | 多出口分流与手机蜂窝出口 | R104、R107、R108 / [#47](https://github.com/medivhc/nexus-next/issues/47) | 暂缓 | 明确需 `Network.bindSocket` + 扩展 R108 吞吐/计费/UDP 维度 |
@@ -45,6 +45,10 @@
    - 服务页：支持本机服务一键发布/撤销（含 `--proto` 与 `--env`）；
    - Vault 页：条目列表、授权矩阵、轮换清单与取用审计；
    - 网络页：relay / rendezvous / 锚点 / 本机出口开关配置；涉及 daemon 启动参数的 L2 变更标注“需重启生效”。
+**进展（R157、R158，分支 `b3-a1`）**：规则编辑（预览差异 → 比较并替换 → LKG 回滚）、Vault 页（元数据/授权矩阵/需轮换/取用审计，只能收窄授权，删除与撤销需输入条目名）、网络参数页（锚点、本机出口、启动参数标“需重启生效”）与无头 `nexus ui` 已实现，验收见 [功能点](feature-points/management-ui-completion.md)。服务发布/撤销与 DNS 面板此前已在 `main`。
+
+**进展（第四批收尾，分支 `b4-d`）**：Vault 页去掉“只能收窄”——管理设备可给已有条目新增授权设备（确认框列出将获得访问权的设备、再输入条目名，本机解开后重新加密推送，审计记录授权变更；成员设备只读、agent 拒绝）；Linux/macOS/Windows 发布包附带 `nexus ui` 的页面目录 `management/`，`tools/check_release_layout.py` 检查布局与 `nexus ui` 查找；D3/D7/D8 Stitch 稿已在统一设计系统下补登记。
+
 2. **无头主机本地 Web 入口（`nexus ui` / `daemon --ui`）**：
    - 解决无桌面环境或未安装 Tauri 运行时的主机无法通过图形界面配置的问题。
    - **安全红线**：监听 `127.0.0.1:<port>` 的本地 HTTP 界面**绝不可裸奔免鉴权**——必须强制启用每次启动生成的随机访问令牌（或登录凭据）、严格的 `Host`/`Origin` 校验（防范 DNS Rebinding 与 CSRF），并保持与 `--agent-socket` 的权限隔离（R16），防止同机低权限进程或 agent 越权调用管理接口。
@@ -70,6 +74,8 @@
 1. **`init` / `rotate-root` 恢复流程改进**（小改，优先）：交互式生成恢复码后增加**抄写回显校验**（支持非交互自动化模式显式 opt-out，守住 R20），强制引导带外离线保存（打印/密码管理器）。**默认禁止将完整恢复码存入 Vault**，维持根信任锚与数据面的故障域隔离。
 2. **管理身份高可用**（中长期，涉及信任模型变更）：`root_key` 门限分片恢复（如 2-of-3 Shamir 分片，分布于不同故障域设备）或备用管理员机制。硬约束：任何单台设备失陷不得独自重建管理身份。
 3. **恢复就绪可观测**（随 1 顺手落地）：`nexus status` 在管理设备上显示恢复副本确认状态 / 分片就位数量。
+
+> **进展**：第 1、3 项由 R144–R145 实现；第 2 项由 R162 实现（见 [需求与验收](feature-points/recovery-shares.md)）：管理设备 `nexus recovery shares create` 把根密钥种子做 k-of-n（默认 2-of-3）Shamir 分片（审过的 `blahaj` 库），每片只对接收设备加密、不进 Vault；管理设备失联时任一设备 `nexus recover --from-shares` 收集，每片要持片设备主人本机 `release`（带审计），收齐后接管并同一步轮换根作废全部旧分片；agent 与网页登录不能读取或放出分片；`nexus status` 显示“已确认放置 p/n 片（还原需要 k 片）”。没有采用备用管理员（单台失陷即全网失陷，且要改名册签名格式）。管理界面卡片由 R165 实现（见 [需求与验收](feature-points/recovery-shares-ui.md)）：「安全与凭据 → 恢复分片」页显示就位与在线情况、确认后分发、持片设备主人核对后放片或拒绝；用分片接管仍只在命令行。
 
 ### A4. 规则引擎交叉匹配：App × 域名（按应用内的域名分流）
 **背景与现状（`v0.3.0`）**：
@@ -141,6 +147,8 @@
 ## C. 服务与访问类
 
 ### C5. 分享链接支持 TCP/UDP 服务（SSH、VNC、串流、数据库）
+> **进展**：TCP 部分由 R160、R161 实现（见 [需求与验收](feature-points/share-tcp-services.md)）：VNC 浏览器直连（默认只读，分享设备拦下输入）、桌面 `nexus connect --share` 以分享链接为唯一凭据、三档落地页、管理界面新建服务分享（第四批起点“创建分享”后先确认范围、只读与否、有效期、次数上限与“链接即凭据”，确认后才创建）。选择复制 CLI 命令而不注册 `nexus://`。网页 SSH 终端由 R164 实现（见 [需求与验收](feature-points/share-ssh-terminal.md)）：SSH 客户端（russh 编到 WebAssembly，按需加载）在访客浏览器里运行，经端到端加密连接直达分享设备的 SSH 服务，显示主机密钥指纹供核对，凭据只在浏览器内存。Android App 承接分享由 R166 实现（见 [需求与验收](feature-points/share-android-app.md)）：`nexus://share`、系统分享与应用内粘贴进入，确认“链接即凭据”后在单独 `:guest` 进程的 WebView 里打开同一个访客页（不加载核心库、不用本机身份）；未另做原生访客客户端与进程内转发。UDP 分享仍待做。
+
 **背景**：`nexus share create`（R73）目前仅支持 Drive 文件/目录、`--proto http` 服务与只读终端观看；而登录后的网页节点已实现 **R78 浏览器看 VNC**（`web/desktop.mjs`：由浏览器 WASM WebNode 直接走端到端加密 iroh QUIC 说 RFB，**不依赖 noVNC，也不经锚点做 WebSocket→TCP 桥接**）。
 
 **三档访客体验（严格保持端到端加密，不引入锚点明文桥）**：
@@ -155,7 +163,7 @@
 
 **拆分为两项清晰需求**：
 1. **C6a — Android VPN DNS 闭环与诊断**：在现有 Android 诊断页补充真实的 DNS 解析探测入口（区分 `.internal` FakeIP 分配、上游透传结果、Private DNS 干扰提示），并在红蓝/模拟器及真机上端到端验证普通 App 访问 `<服务>.<设备>.internal`。
-2. **C6b — 设备级稳定虚拟地址 / 多端口服务（待立项）**：支持类似 Sunshine/Moonlight 这类单主机多端口（TCP+UDP）协议的访问模型——明确是否引入 `<设备>.internal` 设备级虚拟地址映射，或支持多端口服务组发布，同时守住服务级授权与审计边界（不得退化为无授权全端口裸放行）。
+2. **C6b — 设备级稳定虚拟地址 / 多端口服务（已实现：R159，见 [需求与验收](feature-points/device-port-groups.md)；Android 真机与真实 Moonlight 串流待验）**：支持类似 Sunshine/Moonlight 这类单主机多端口（TCP+UDP）协议的访问模型——明确是否引入 `<设备>.internal` 设备级虚拟地址映射，或支持多端口服务组发布，同时守住服务级授权与审计边界（不得退化为无授权全端口裸放行）。
 
 ### C7. Android App 终端会话 UI
 **背景**：核心网络层完整支持常驻终端会话（R04–R08、R66），但 Android App 目前无交互终端界面，手机端管理设备需额外安装 Termux。
@@ -165,6 +173,9 @@
 
 ### C8. Android 设备能力发布——插件化 + MCP 暴露（摄像头/麦克风/传感器/剪贴板）
 **背景**：网页节点已实现基础硬件能力发布（R72：摄像头/麦克风/位置，逐项同意）；Android App 作为原生设备持有者，可将传感器/摄像头/麦克风/剪贴板以统一授权模型同时暴露为 Nexus 服务与 MCP 工具（复用 R76 `nexus mcp` 与 agent 凭据/即时审批）。
+
+**状态**：第一阶段已立为 R141 并实现（拍照、短录音、单次定位；见 [agent-phone.md「R141 实现」](feature-points/agent-phone.md#r141-实现手机传感器协议-1924)）。
+逐次同意只保留“每次弹窗”一档（R141 不允许会话记住或永久放行）；剪贴板与插件化接口未做。
 
 **架构要点（大需求，实施前须拆分为阶段性 R 编号）**：
 - **① 设备端插件接口**：`CapabilityProvider`（Rust trait + JNI 注册），内置 `sensors` / `camera` / `mic` / `clipboard`，核心仅持接口与授权框架，能力按需启用。

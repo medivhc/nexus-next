@@ -55,7 +55,7 @@ pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeManagementService(
     let response = (|| {
         let (ctl, runtime) = controller(&dir);
         let info = runtime?.block_on(management::authorized_service(&ctl, &device, &service))?;
-        if !matches!(info.proto.as_str(), "http" | "tcp" | "udp" | "vnc" | "rdp") {
+        if !matches!(info.proto.as_str(), "http" | "tcp" | "udp" | "vnc" | "rdp" | "ssh") {
             return Err(Error::new("unsupported_protocol", "不支持打开此协议"));
         }
         let address = format!("{}://{service}.{device}.internal", info.proto);

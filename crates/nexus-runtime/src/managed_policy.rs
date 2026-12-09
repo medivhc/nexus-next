@@ -1279,13 +1279,17 @@ impl<T: Transport, S: System> Node<T, S> {
             .filter(|(_, rule)| rule.selector == selector)
             .map(|(index, rule)| (index, Rule { matcher: rule.matcher.clone(), outbound: rule.outbound.clone() }))
             .collect();
-        app_route::decide_layered(
+        let mut layered = app_route::decide_layered(
             target,
             &self.routes.borrow().rules,
             &self.default_outbound.borrow(),
             rules.iter().map(|(index, rule)| (*index, rule)),
             app_default.as_ref(),
-        )
+        );
+        if layered.layer == Layer::Global {
+            layered.decision = decision;
+        }
+        layered
     }
 
     /// 本机的交叉规则（R150）及应用此刻是否被接管。
@@ -1370,6 +1374,9 @@ impl<T: Transport, S: System> Node<T, S> {
         let state = self.managed_policy.borrow();
         Ok(match (layered.layer, layered.decision) {
             (_, Decision::Service { device, service }) => E::Service { device, service },
+            (_, Decision::Device { device }) => E::Device {
+                device, port: t.port, tcp_group: None, udp_group: None, groups: Vec::new(), error: None,
+            },
             (_, Decision::BadInternalName) => E::BadInternalName,
             (_, Decision::Rule { index, .. }) => E::Rule { index: index as u32 + 1, rule: state.current.routes[index].clone() },
             (Layer::AppDomain, Decision::Default(_)) => {
@@ -1382,7 +1389,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 }
             }
             (Layer::AppDefault, Decision::Default(outbound)) => E::AppDefault { app: app.name().to_owned(), outbound, captured },
-            (_, Decision::Default(outbound)) => E::Default { outbound },
+            (_, Decision::Default(outbound)) => self.unified_explanation(&t, &outbound).unwrap_or(E::Default { outbound }),
         })
     }
 
@@ -1401,7 +1408,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 _ => true,
             },
             Decision::BadInternalName => false,
-            Decision::Service { .. } => true,
+            Decision::Service { .. } | Decision::Device { .. } => true,
         }
     }
 
@@ -1411,8 +1418,10 @@ impl<T: Transport, S: System> Node<T, S> {
         target: &Target,
         routing: TunRouting,
         actual_exit: Option<NodeId>,
+        selected: Decision,
     ) -> Option<ManagedPolicyFlow<'_>> {
-        if !self.policy_flow_permitted(target, &routing, actual_exit) {
+        let current = self.managed_route_decision(target, &routing).0;
+        if !same_forwarding(&selected, &current) || !self.policy_flow_permitted(target, &routing, actual_exit) {
             return None;
         }
         let (cancel, revoked) = oneshot::channel();
@@ -1422,6 +1431,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 target: target.clone(),
                 routing,
                 actual_exit,
+                selected,
                 _cancel: cancel,
             },
         );
@@ -1430,6 +1440,16 @@ impl<T: Transport, S: System> Node<T, S> {
             flows: &self.managed_policy_flows,
             revoked,
         })
+    }
+
+    /// A unified-table update cannot silently retain an old outbound or
+    /// migrate an established socket. Keep only sockets whose selection is equivalent.
+    pub(super) fn close_changed_unified_flows(&self) {
+        self.managed_policy_flows.borrow_mut().retain(|_, flow| {
+            let current = self.managed_route_decision(&flow.target, &flow.routing).0;
+            same_forwarding(&flow.selected, &current)
+                && self.policy_flow_permitted(&flow.target, &flow.routing, flow.actual_exit)
+        });
     }
 
     fn close_disallowed_policy_flows(&self) {
@@ -1441,10 +1461,19 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 }
 
+fn same_forwarding(old: &Decision, current: &Decision) -> bool {
+    match (old, current) {
+        (Decision::Rule { outbound: left, .. } | Decision::Default(left),
+            Decision::Rule { outbound: right, .. } | Decision::Default(right)) => left == right,
+        _ => old == current,
+    }
+}
+
 pub(crate) struct ActiveFlow {
     target: Target,
     routing: TunRouting,
     actual_exit: Option<NodeId>,
+    selected: Decision,
     _cancel: oneshot::Sender<()>,
 }
 

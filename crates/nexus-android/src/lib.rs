@@ -7,8 +7,13 @@
 //! 这里有 unsafe：JNI 导出函数要求不改名（`no_mangle`），网卡来自一个原始文件描述符。
 
 mod dns_probe;
+mod network_invite;
 mod management;
 mod managed_platform;
+mod security_overview;
+mod signed_approval;
+mod sensors;
+mod push_wake;
 pub mod policy_notice;
 pub mod vpn_state;
 
@@ -762,7 +767,11 @@ fn route_explain_json(data_dir: &std::path::Path, target: &str) -> String {
                     format!("目标 {normalized} → Nexus 私有服务 {device}/{service}")
                 }
                 nexus_wire::RouteExplanation::BadInternalName => {
-                    format!("目标 {normalized} → 非法的 .internal 服务名（应为 <服务>.<设备>.internal）")
+                    format!("目标 {normalized} → 非法的 .internal 名字（应为 <服务>.<设备>.internal 或 <设备>.internal）")
+                }
+                // R159：设备地址，按端口组说明放行或拒绝的原因。
+                ref e @ nexus_wire::RouteExplanation::Device { .. } => {
+                    format!("目标 {}", nexus_runtime::port_groups::explain_text(&normalized, e).unwrap_or_default())
                 }
                 nexus_wire::RouteExplanation::Rule { index, rule } => {
                     format!("目标 {normalized} → 命中第 {index} 条规则（{}）→ {}", rule.matcher, rule.outbound)
@@ -770,6 +779,10 @@ fn route_explain_json(data_dir: &std::path::Path, target: &str) -> String {
                 nexus_wire::RouteExplanation::Default { outbound } => {
                     format!("目标 {normalized} → 未命中规则，走默认动作：{outbound}")
                 }
+                nexus_wire::RouteExplanation::Unified { index, outbound } => match index {
+                    Some(i) => format!("目标 {normalized} → {outbound}（统一分流第 {i} 条）"),
+                    None => format!("目标 {normalized} → {outbound}（统一分流终止 MATCH）"),
+                },
                 // 这里的请求不带应用，按理不会回这两种；照实显示。
                 nexus_wire::RouteExplanation::AppDomain { app, index, rule, .. } => {
                     format!("目标 {normalized} → {}（{app} 的应用规则第 {index} 条：{}）", rule.outbound, rule.matcher)
@@ -800,6 +813,19 @@ fn route_audit_json(data_dir: &std::path::Path) -> String {
 // ---- 随需审批（M12.3）：通知栏里的审批单。 ----
 
 /// 一张审批单在通知栏里的样子：`key` 是 `<设备>/<单号>`，用作通知的标签。
+/// 需本人签名的审批单（R137）：通知上的按钮打开生物识别确认，而不是直接裁决。
+fn signed_approval_notice(v: &nexus_wire::ApprovalInfoV2) -> serde_json::Value {
+    let mut n = approval_notice(&v.info);
+    // R141：手机传感器的审批单写明要采集什么，只有单次放行与拒绝。
+    sensors::decorate_notice(&mut n, &v.info);
+    if let Some(sig) = &v.signature {
+        n["signed"] = serde_json::json!(true);
+        n["max_ttl_ms"] = serde_json::json!(sig.max_ttl_ms);
+        n["title"] = serde_json::json!(format!("需本人签名：{} 想在 {} 上 {}", v.info.agent_label, v.info.node, v.info.capability));
+    }
+    n
+}
+
 fn approval_notice(a: &nexus_wire::ApprovalInfo) -> serde_json::Value {
     let mut text = if a.detail.is_empty() { a.resource.clone() } else { a.detail.clone() };
     text.push('\n');
@@ -818,10 +844,38 @@ fn approval_notice(a: &nexus_wire::ApprovalInfo) -> serde_json::Value {
     })
 }
 
+/// agent 提给本人的问题在通知栏里的样子（R139）：只提示有问题待答，点开到管理页「agent 提问」回答。
+/// 通知上没有回答按钮，`question` 为真。
+fn question_notice(q: &nexus_wire::QuestionInfo) -> serde_json::Value {
+    let kind = match q.spec.kind {
+        nexus_core_proto::question::QuestionKind::Confirm => "确认",
+        nexus_core_proto::question::QuestionKind::Single => "单选",
+        nexus_core_proto::question::QuestionKind::Multi => "多选",
+        nexus_core_proto::question::QuestionKind::Text => "短文本",
+    };
+    let mut text = q.spec.prompt.clone();
+    text.push_str(&format!("\n{kind}题；点开在管理页回答，没人回答时 agent 收到 timeout"));
+    serde_json::json!({
+        "key": format!("{}/q/{}", q.node, q.id),
+        "node": q.node,
+        "id": q.id,
+        "question": true,
+        "title": format!("{} 在 {} 上有问题要问你", q.agent_label, q.node),
+        "text": text,
+        "deadline_ms": q.deadline.0,
+    })
+}
+
 fn approval_list_json(data_dir: &std::path::Path) -> String {
-    match ctl_request_sync(data_dir, nexus_wire::CtlRequest::ApprovalList { node: None }) {
-        Ok(nexus_wire::CtlResponse::Approvals { approvals, unreachable }) => {
-            let items: Vec<serde_json::Value> = approvals.iter().map(approval_notice).collect();
+    match ctl_request_sync(data_dir, nexus_wire::CtlRequest::ApprovalListV2 { node: None }) {
+        Ok(nexus_wire::CtlResponse::ApprovalsV2 { approvals, unreachable }) => {
+            let mut items: Vec<serde_json::Value> = approvals.iter().map(signed_approval_notice).collect();
+            // R139：同一通知通道里提示有问题待答；常驻程序较旧、不认识问题时略过。
+            if let Ok(nexus_wire::CtlResponse::Questions { questions, .. }) =
+                ctl_request_sync(data_dir, nexus_wire::CtlRequest::QuestionList { node: None })
+            {
+                items.extend(questions.iter().map(question_notice));
+            }
             serde_json::json!({ "ok": true, "approvals": items, "unreachable": unreachable }).to_string()
         }
         Ok(nexus_wire::CtlResponse::Error(e)) => serde_json::json!({ "ok": false, "error": e.message }).to_string(),
@@ -1186,8 +1240,36 @@ mod tests {
         assert_eq!(n["title"], "ci 想在 home 上 term.exec");
         assert_eq!(n["text"], "echo ok\n理由：部署\n经 laptop；没人裁决时到期自动拒绝");
         assert_eq!(n["deadline_ms"], 46_000);
-        let n = approval_notice(&nexus_wire::ApprovalInfo { reason: None, detail: String::new(), ..a });
+        let n = approval_notice(&nexus_wire::ApprovalInfo { reason: None, detail: String::new(), ..a.clone() });
+        // covers: R139
+        let q = nexus_wire::QuestionInfo {
+            id: "0a0b0c0d".into(),
+            node: a.node.clone(),
+            agent_label: "ci".into(),
+            agent_id: a.agent_id,
+            spec: nexus_core_proto::question::QuestionSpec {
+                kind: nexus_core_proto::question::QuestionKind::Single,
+                prompt: "部署到哪里？".into(),
+                options: vec!["staging".into(), "prod".into()],
+            },
+            reason: None,
+            created_at: a.created_at,
+            deadline: a.deadline,
+        };
+        let qn = question_notice(&q);
+        assert_eq!(qn["question"], true);
+        assert_eq!(qn["key"], format!("{}/q/0a0b0c0d", a.node));
+        assert!(qn["text"].as_str().unwrap().starts_with("部署到哪里？\n单选题"), "{qn}");
         assert!(n["text"].as_str().unwrap().starts_with("home\n未说明原因"), "{n}");
+        // covers: R137
+        let signed = signed_approval_notice(&nexus_wire::ApprovalInfoV2 {
+            info: a.clone(),
+            signature: Some(nexus_core_proto::approval::SignRequirement { max_ttl_ms: 600_000 }),
+        });
+        assert_eq!((signed["signed"].as_bool(), signed["max_ttl_ms"].as_u64()), (Some(true), Some(600_000)), "{signed}");
+        assert!(signed["title"].as_str().unwrap().starts_with("需本人签名"), "{signed}");
+        let plain = signed_approval_notice(&nexus_wire::ApprovalInfoV2 { info: a.clone(), signature: None });
+        assert_eq!(plain.get("signed"), None, "{plain}");
 
         assert_eq!(approval_decision("once", 0, "").unwrap(), Decision::Once);
         assert_eq!(approval_decision("ttl", 600_000, "").unwrap(), Decision::Ttl { ttl_ms: 600_000 });

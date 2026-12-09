@@ -40,11 +40,11 @@ impl<T: Transport, S: System> Node<T, S> {
         let layered = self.managed_route_layer(&target, &routing);
         let mut trace = self.flow_trace_layered("tun", FlowProtocol::Udp, &target, routing.application_id(), &layered);
         let decision = layered.decision;
-        match self.open_udp_outbound(&target, decision, direct_allowed, &mut trace).await {
+        match self.open_udp_outbound(&target, decision.clone(), direct_allowed, &mut trace).await {
             Ok(outbound) => {
                 let actual_exit = trace.policy_exit_identity();
                 let flow_id = self.finish_flow(trace, Some(FlowOutcome::Forwarding));
-                let Some(mut policy) = self.guard_policy_flow(flow_id, &target, routing, actual_exit) else {
+                let Some(mut policy) = self.guard_policy_flow(flow_id, &target, routing, actual_exit, decision) else {
                     self.update_flow(flow_id, FlowOutcome::Blocked, Some("policy_changed"));
                     return;
                 };
@@ -73,10 +73,12 @@ impl<T: Transport, S: System> Node<T, S> {
         direct_allowed: bool,
         trace: &mut FlowTrace,
     ) -> Result<UdpOutbound<S::Tcp, <T::Conn as Connection>::Stream>, ProxyFail> {
+        self.enforce_dns_policy_on_dial(target, trace)?;
         let outbound = match decision {
             Decision::Service { device, service } => {
                 return self.open_udp_service(&device, service, trace).await
             }
+            Decision::Device { device } => return self.open_device_udp(&device, target.port, trace).await,
             Decision::Rule { outbound, .. } | Decision::Default(outbound) => outbound,
             Decision::BadInternalName => {
                 trace.blocked("invalid_internal_target");
@@ -109,15 +111,16 @@ impl<T: Transport, S: System> Node<T, S> {
                 })
                 .await
             }
-            Outbound::Socks5(upstream) => tokio::time::timeout(
-                PROXY_HANDSHAKE_TIMEOUT,
-                self.open_udp_socks(&upstream, target),
-            )
-            .await
-            .map_err(|_| ProxyFail::Unreachable(format!("上游代理 {upstream} 的 UDP 握手超时")))?
-            .map_err(|e| {
-                ProxyFail::Unreachable(format!("上游代理 {upstream} 的 UDP 转发失败：{e}"))
-            }),
+            Outbound::Socks5(upstream) => {
+                trace.note_upstream_boundary();
+                tokio::time::timeout(
+                    PROXY_HANDSHAKE_TIMEOUT,
+                    self.open_udp_socks(&upstream, target),
+                )
+                .await
+                .map_err(|_| ProxyFail::Unreachable(format!("上游代理 {upstream} 的 UDP 握手超时")))?
+                .map_err(|e| ProxyFail::Unreachable(format!("上游代理 {upstream} 的 UDP 转发失败：{e}")))
+            }
             Outbound::Direct if direct_allowed => {
                 let ips = match &target.host {
                     Host::Ip(ip) => vec![*ip],
@@ -308,7 +311,7 @@ impl<T: Transport, S: System> Node<T, S> {
 fn is_internal(target: &Target) -> bool {
     matches!(
         route::decide(target, &[]),
-        Decision::Service { .. } | Decision::BadInternalName
+        Decision::Service { .. } | Decision::Device { .. } | Decision::BadInternalName
     )
 }
 

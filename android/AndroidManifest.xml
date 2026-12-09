@@ -2,8 +2,8 @@
 <!-- Nexus 的 Android 外壳：一个 VpnService 和完整的 N1/N2 控制界面。核心在 libnexus_android.so 里。 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="link.bewith.nexus"
-    android:versionCode="8"
-    android:versionName="0.6.2">
+    android:versionCode="11"
+    android:versionName="0.6.5">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
@@ -12,12 +12,29 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- 签名审批（R137）：用强生物识别解锁 Keystore 里的审批签名密钥。 -->
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
     <!-- 后台保活引导（R143）：允许引导用户将 Nexus 加入系统电池优化白名单。 -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!-- 手机传感器（R141）：agent 按次借用，每次本人放行后才在采集页按需申请；采集期间前台服务按项声明类型。 -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+    <uses-feature android:name="android.hardware.camera.any" android:required="false" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
+    <uses-feature android:name="android.hardware.location" android:required="false" />
     <queries>
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+        <!-- 推送唤醒（R136）：找出装在手机上的 UnifiedPush 分发器（例如 ntfy）。 -->
+        <intent>
+            <action android:name="org.unifiedpush.android.distributor.REGISTER" />
         </intent>
     </queries>
     <!-- 应用分流（N1）：列出已安装应用供用户选择绕过 VPN。 -->
@@ -27,7 +44,8 @@
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher"
         android:extractNativeLibs="true"
-        android:allowBackup="false">
+        android:allowBackup="false"
+        android:networkSecurityConfig="@xml/network_security_config">
         <activity
             android:name=".MainActivity"
             android:exported="true"
@@ -36,6 +54,12 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="nexus" android:host="join" />
             </intent-filter>
         </activity>
         <!-- 自动化脚本的入口（adb shell am start -n link.bewith.nexus/.Automation ...）：只有持有 DUMP 权限的
@@ -50,6 +74,43 @@
             android:name=".ManagementActivity"
             android:exported="false"
             android:label="设备与服务" />
+        <activity
+            android:name=".SecurityOverviewActivity"
+            android:exported="false"
+            android:label="Agent 审批与 Vault" />
+        <!-- 签名审批（R137、R138）：登记签名审批设备；通知上需本人签名的审批单在这里经生物识别签名。 -->
+        <activity
+            android:name=".SignedApprovalActivity"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:label="签名审批" />
+        <!-- 临时分享访客（R166）：单独的 :guest 进程，不加载 Nexus 核心库、没有 JavaScript 桥；只承接分享链接。
+             https 只声明默认页面 bewith.link 且不自动验证（自建锚点的域名无法预先列出，intent-filter 也匹配不到 # 后的凭据）；
+             其他锚点的链接经系统分享（ACTION_SEND 文本）、访客页的 nexus://share 按钮或应用内粘贴进入。 -->
+        <activity
+            android:name=".GuestShareActivity"
+            android:exported="true"
+            android:process=":guest"
+            android:label="以访客身份打开分享"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|uiMode|density">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="nexus" android:host="share" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" android:host="bewith.link" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+        </activity>
         <service android:name=".NexusVpnService"
             android:exported="false"
             android:permission="android.permission.BIND_VPN_SERVICE"
@@ -59,6 +120,30 @@
             </intent-filter>
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="vpn" />
         </service>
+        <!-- 手机传感器（R141）：一次采集的页面与采集期间的前台服务（不导出）。 -->
+        <activity
+            android:name=".SensorCaptureActivity"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:excludeFromRecents="true"
+            android:label="手机传感器" />
+        <service android:name=".PhoneSensorService"
+            android:exported="false"
+            android:foregroundServiceType="camera|microphone|location" />
+        <!-- 推送唤醒（R136）：开关与状态页（不导出），以及 UnifiedPush 连接方的接收器。
+             接收器按 UnifiedPush 协议必须导出给分发器；只认本机登记时给分发器的 token，推送内容只是唤醒句柄。 -->
+        <activity
+            android:name=".PushWakeActivity"
+            android:exported="false"
+            android:label="推送唤醒" />
+        <receiver android:name=".UnifiedPushReceiver" android:exported="true">
+            <intent-filter>
+                <action android:name="org.unifiedpush.android.connector.NEW_ENDPOINT" />
+                <action android:name="org.unifiedpush.android.connector.MESSAGE" />
+                <action android:name="org.unifiedpush.android.connector.UNREGISTERED" />
+                <action android:name="org.unifiedpush.android.connector.REGISTRATION_FAILED" />
+            </intent-filter>
+        </receiver>
         <!-- 随需审批（M12.3）：审批通知上的按钮。 -->
         <receiver android:name=".ApprovalReceiver" android:exported="false" />
     </application>

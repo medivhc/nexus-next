@@ -13,6 +13,10 @@ final class NexusCore {
      * 返回 {"state": "starting"|"joined"|"joining"|"failed", ...}，字段见 nexus_cli::app::Screen。
      */
     static native String nativeScreen(String dataDir, String held, boolean renew, long nowMs);
+    /** 离线核验 R122 原始邀请码；不入网、不联网、不保存凭据。 */
+    static native String nativePreviewNetworkInvite(String invite);
+    static native String nativeStagedNetworkEnrollment(String dataDir, String expectedNetworkId,
+        String deviceName, String inviteOrEmptyForStatus);
     /** 管理界面只接收封闭的结构化请求。 */
     static native String nativeManagement(String dataDir, String requestJson);
     /** 根据已授权的服务说明构造系统应用的访问地址。 */
@@ -63,6 +67,43 @@ final class NexusCore {
 
     /** M12.3：裁决一张审批单。kind 是 once、ttl（ttlMs 毫秒）或 deny（note 为说明，可为空）。返回 {"ok", "outcome"|"error"}。 */
     static native String nativeApprovalDecide(String dataDir, String node, String id, String kind, long ttlMs, String note);
+
+    /** R137：把本机登记为签名审批设备。spkiHex 是 Keystore 公钥的 X.509 SubjectPublicKeyInfo（十六进制）。 */
+    static native String nativeSignerEnroll(String dataDir, String spkiHex, boolean strongbox, String label);
+
+    /** R137：取消本机在各设备上的签名审批登记。 */
+    static native String nativeSignerUnenroll(String dataDir);
+
+    /** R137：按审批单生成要签名的字节（message_hex）和有效期。 */
+    static native String nativeSignedPrepare(String dataDir, String node, String id, String kind, long ttlMs, String note);
+
+    /** R137：提交签好的裁决（DER 编码的 SHA256withECDSA 签名，十六进制）。 */
+    static native String nativeSignedSubmit(String dataDir, String node, String id, String kind, long ttlMs, String note,
+                                            long signedAt, long notAfter, String signatureHex);
+
+    /**
+     * R141：手机传感器的采集方报到。available 是逗号分隔的 photo、audio、location（现在能采集的项）。
+     * 返回 {"ok": true, "jobs": [{id, kind, maxMs, agent, via, taken}]}（已放行、交给本 App 采集的任务）或 {"ok": false, "error"}。
+     */
+    static native String nativeSensorHostPoll(String dataDir, String available);
+
+    /**
+     * R141：交回一次采集。resultJson 是 {"error": 原因}、{"kind": "photo"|"audio", "mime", "file", "duration_ms"}
+     * 或 {"kind": "location", "lat", "lon", "accuracy_m", "timestamp_ms"}；file 由核心读完即删。返回 {"ok"} 或 {"ok": false, "error"}。
+     */
+    static native String nativeSensorHostFulfil(String dataDir, String id, String resultJson);
+
+    /**
+     * R136：推送唤醒的状态。返回 {"ok", "enabled", "endpoint_host", "nodes": [{node, registered, error}], "targets",
+     * "approvers_without_push", "official_relay_deployed", "official_relay_text"} 或 {"ok": false, "error"}。
+     */
+    static native String nativePushStatus(String dataDir);
+
+    /** R136：打开（UnifiedPush 推送地址）或关闭（空串）推送唤醒。返回同 nativePushStatus。 */
+    static native String nativePushSet(String dataDir, String endpoint);
+
+    /** R136：推送到达，核对唤醒句柄。返回 {"ok", "known", "node"} 或 {"ok": false, "error"}。 */
+    static native String nativePushWake(String dataDir, String message);
 
     /** R142：登记本应用 nativeLibraryDir，供查找打包的 libclashrs.so。 */
     static native void nativeSetNativeLibDir(String nativeLibDir);

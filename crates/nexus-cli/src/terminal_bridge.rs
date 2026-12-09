@@ -56,6 +56,8 @@ struct Shared {
 
 struct Term {
     tx: mpsc::Sender<Input>,
+    /// 只读查看（R140）：这个句柄不接受输入和尺寸变化，只读输出。
+    read_only: bool,
     shared: Mutex<Shared>,
     notify: Notify,
 }
@@ -171,6 +173,26 @@ impl Hub {
 
     /// 附着 `device` 上的会话 `session`；`create` 为真时会话不存在就新建。附着被拒绝、设备不可达、会话不存在时直接返回错误，不留句柄。
     pub async fn open<C: TermCtl>(&self, ctl: C, device: String, session: String, cols: u32, rows: u32, create: bool) -> Result<Value, Error> {
+        self.open_with(ctl, device, session, cols, rows, create, false).await
+    }
+
+    /// 只读查看已有的会话（R140）：按会话当前的尺寸附着（不改变它的尺寸），不新建；之后这个句柄上的输入和
+    /// 尺寸调整一律拒绝。附着本身仍由目标设备按终端能力判定并记审计（R04/R30）。
+    pub async fn watch<C: TermCtl>(&self, ctl: C, device: String, session: String, cols: u32, rows: u32) -> Result<Value, Error> {
+        self.open_with(ctl, device, session, cols, rows, false, true).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn open_with<C: TermCtl>(
+        &self,
+        ctl: C,
+        device: String,
+        session: String,
+        cols: u32,
+        rows: u32,
+        create: bool,
+        read_only: bool,
+    ) -> Result<Value, Error> {
         let device = identifier(device)?;
         let session = identifier(session)?;
         let size = size(cols, rows)?;
@@ -197,6 +219,7 @@ impl Hub {
         let (client, first) = attached;
         let term = Arc::new(Term {
             tx: client.tx,
+            read_only,
             shared: Mutex::new(Shared { out: Vec::new(), end: None, last_read: Instant::now() }),
             notify: Notify::new(),
         });
@@ -204,7 +227,7 @@ impl Hub {
         let handle = new_handle();
         self.runtime.spawn(pump(term.clone(), client.rx));
         self.terms.lock().map_err(|_| Error::new("internal", "终端桥状态损坏"))?.insert(handle.clone(), term);
-        Ok(json!({ "handle": handle, "device": device, "session": session }))
+        Ok(json!({ "handle": handle, "device": device, "session": session, "readOnly": read_only }))
     }
 
     /// 取出已有的输出（最多等 `wait_ms`），并确认读出的字节数。会话结束时带结束原因，句柄随之失效。
@@ -241,12 +264,18 @@ impl Hub {
             return Err(Error::new("invalid_input", "输入为空或过长（一次最多 64 KiB）"));
         }
         let term = self.get(handle)?;
+        if term.read_only {
+            return Err(Error::new("read_only", "这是只读查看，不能输入；要操作请“进入终端”"));
+        }
         self.send(&term, Input::Stdin(data.into_bytes())).await
     }
 
     pub async fn resize(&self, handle: &str, cols: u32, rows: u32) -> Result<Value, Error> {
         let size = size(cols, rows)?;
         let term = self.get(handle)?;
+        if term.read_only {
+            return Err(Error::new("read_only", "只读查看不改变会话的尺寸"));
+        }
         self.send(&term, Input::Resize(size)).await
     }
 
@@ -415,6 +444,29 @@ mod tests {
         assert_eq!(inputs.recv().await, Some(Input::Detach));
         assert_eq!(hub.read(&handle, 0).await.unwrap_err().code, "not_found");
         assert_eq!(hub.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn watch_is_read_only_and_never_creates() {
+        // covers: R140
+        let hub = Hub::new(IDLE);
+        let (ctl, opened) = fake(Some(CtlResponse::Session(ClientMsg::Restore(b"build ok".to_vec()))));
+        let value = hub.watch(ctl, "home".into(), "deploy".into(), 120, 40).await.unwrap();
+        assert_eq!(value["readOnly"], true);
+        let handle = value["handle"].as_str().unwrap().to_string();
+        let (req, mut inputs, _responses) = opened.recv().unwrap();
+        assert_eq!(
+            req,
+            CtlRequest::Attach { node: "home".into(), session: "deploy".into(), size: Size { cols: 120, rows: 40 }, create: false },
+            "只读查看按会话当前的尺寸附着，不新建"
+        );
+        let read = hub.read(&handle, 0).await.unwrap();
+        assert_eq!(decode(read["data"].as_str().unwrap()), b"build ok");
+        assert_eq!(inputs.recv().await, Some(Input::Ack(8)));
+        assert_eq!(hub.input(&handle, "rm -rf /\r".into()).await.unwrap_err().code, "read_only");
+        assert_eq!(hub.resize(&handle, 80, 24).await.unwrap_err().code, "read_only");
+        hub.close(&handle).await.unwrap();
+        assert_eq!(inputs.recv().await, Some(Input::Detach), "只读查看从不发出按键或尺寸，只有确认和离开");
     }
 
     #[tokio::test]

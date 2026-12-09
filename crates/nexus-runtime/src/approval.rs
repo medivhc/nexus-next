@@ -15,13 +15,36 @@ use nexus_core_proto::{NodeId, PublicKey, Timestamp};
 use nexus_fabric::Transport;
 use nexus_sys::System;
 use nexus_core_proto::approval::Remembered;
-use nexus_wire::{hex_encode, ApprovalInfo, ApprovalRuleInfo, CtlResponse, ErrorCode, Request, Response, WireError};
+use nexus_core_proto::approval::SignRequirement;
+use nexus_core_proto::signed_approval::{self, SignerEnrollment, VerdictStatement};
+use nexus_wire::{
+    hex_encode, ApprovalInfo, ApprovalInfoV2, ApprovalRuleInfo, CtlResponse, ErrorCode, Request, Response, SignerEnrollResult,
+    SignerInfo, WireError,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::time::Duration;
 use tokio::sync::oneshot;
 
 pub(crate) const KEY_APPROVAL: &str = "approval-v1";
+/// 本机登记的签名审批设备（R137）。单独存放：旧的审批设置格式不变。
+pub(crate) const KEY_SIGNERS: &str = "approval-signers-v1";
+
+/// 一台登记的签名审批设备（R137）。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct SignerRecord {
+    pub device: NodeId,
+    pub enrollment: SignerEnrollment,
+    pub enrolled_at: Timestamp,
+}
+
+/// 持久化的签名审批登记（R137）。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct SignerStore {
+    /// 接受软件密钥登记（只用于测试），默认关。
+    pub allow_software: bool,
+    pub signers: Vec<SignerRecord>,
+}
 
 /// 持久化的审批设置。
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -38,11 +61,16 @@ pub(crate) struct ApprovalState {
     /// 挂起的请求：裁决送到这里。
     waiters: HashMap<String, oneshot::Sender<Resolution>>,
     pub config: ApprovalConfig,
+    pub signers: SignerStore,
 }
 
 impl ApprovalState {
     pub fn load<S: System>(sys: &S) -> std::io::Result<Self> {
-        Ok(Self { config: load(sys, KEY_APPROVAL)?.unwrap_or_default(), ..Default::default() })
+        Ok(Self {
+            config: load(sys, KEY_APPROVAL)?.unwrap_or_default(),
+            signers: load(sys, KEY_SIGNERS)?.unwrap_or_default(),
+            ..Default::default()
+        })
     }
 }
 
@@ -64,7 +92,7 @@ impl<T: Transport, S: System> Drop for Waiting<'_, T, S> {
         if !self.done {
             let mut st = self.node.approvals.borrow_mut();
             st.waiters.remove(&self.id);
-            st.book.cancel(&self.id);
+            st.book.cancel(&self.id, self.node.system.now());
         }
     }
 }
@@ -77,9 +105,11 @@ pub(crate) fn approval_detail(body: &Request, action: &Action) -> String {
     match body {
         Request::WithReason { body, .. } => approval_detail(body, action),
         Request::Exec(spec) | Request::ExecWithReason { spec, .. } => argv(spec),
-        Request::SessionAttach { name, .. } => format!("连上终端会话 {name}"),
+        Request::SessionAttach { name, .. } | Request::SessionAttachVerified { name, .. } => format!("连上终端会话 {name}"),
         Request::SessionKill { name } => format!("结束终端会话 {name}"),
         Request::SvcConnect { name } | Request::SvcDatagram { name } => format!("连接服务 {name}"),
+        Request::SvcGroupConnect { name, port } => format!("连接端口组 {name} 的 {port}/tcp"),
+        Request::SvcGroupDatagram { name, port } => format!("向端口组 {name} 的 {port}/udp 发数据报"),
         Request::ExitConnect { target } | Request::ExitDatagram { target } => format!("经出口访问 {target}"),
         Request::DrivePush { ws, .. } => format!("写入工作区 {ws}"),
         _ => format!("{} {}", action.capability.as_str(), action.resource.as_str()),
@@ -127,9 +157,26 @@ impl<T: Transport, S: System> Node<T, S> {
 
     /// 判定一次访问并记入审计；命中 `ask` 时先看有没有仍有效的限时放行（R97）。
     pub(crate) fn gate(&self, roster: &Roster, peer: NodeId, principal: &Principal, action: &Action) -> Result<Gate, WireError> {
+        self.gate_with(roster, peer, principal, action, None)
+    }
+
+    /// 同 [`Self::gate`]；`force` 有值时（Vault 条目标了需本人签名释放，R138）agent 的访问即使有允许授权也要签名放行。
+    pub(crate) fn gate_with(
+        &self,
+        roster: &Roster,
+        peer: NodeId,
+        principal: &Principal,
+        action: &Action,
+        force: Option<&SignRequirement>,
+    ) -> Result<Gate, WireError> {
         let now = self.system.now();
         let ctx = Context { roster, me: self.me(), now };
         let mut verdict = authz::decide(&ctx, peer, principal, action);
+        if force.is_some() && verdict.outcome == Outcome::Allow && matches!(principal, Principal::Agent { .. }) {
+            verdict.outcome = Outcome::Ask;
+            verdict.audit.outcome = Outcome::Ask;
+        }
+        let need_signature = force.is_some() || authz::requires_signature(principal, action);
         if let (Outcome::Allow | Outcome::Ask, Principal::Agent { cert, assertion, .. }) = (&verdict.outcome, principal) {
             if !self.replay.borrow_mut().first_use(&cert.cert.agent, assertion, now) {
                 verdict.outcome = Outcome::Deny(DenyReason::Replayed);
@@ -137,7 +184,15 @@ impl<T: Transport, S: System> Node<T, S> {
             }
         }
         if let (Outcome::Ask, Principal::Agent { cert, .. }) = (&verdict.outcome, principal) {
-            if self.approvals.borrow_mut().book.temp_allows(&cert.cert.agent, action, now) {
+            let covered = {
+                let book = &mut self.approvals.borrow_mut().book;
+                if need_signature {
+                    book.temp_allows_signed(&cert.cert.agent, action, now)
+                } else {
+                    book.temp_allows(&cert.cert.agent, action, now)
+                }
+            };
+            if covered {
                 verdict.audit.outcome = Outcome::Approved;
                 self.audit(roster, &verdict.audit);
                 return Ok(Gate::Allow);
@@ -156,6 +211,8 @@ impl<T: Transport, S: System> Node<T, S> {
         match verdict.outcome {
             Outcome::Allow | Outcome::Approved => Ok(Gate::Allow),
             Outcome::Ask => Ok(Gate::Ask),
+            // decide 从不给出 Answered（它只出现在询问的审计里）：按没有授权处理。
+            Outcome::Answered => Err(denied(&DenyReason::NoMatchingGrant)),
             Outcome::Deny(reason) => Err(denied(&reason)),
         }
     }
@@ -168,6 +225,50 @@ impl<T: Transport, S: System> Node<T, S> {
         action: &Action,
         detail: String,
         reason: Option<String>,
+    ) -> Result<(), WireError> {
+        self.wait_approval_with(peer, principal, action, detail, reason, None).await
+    }
+
+    /// 同 [`Self::wait_approval`]；`force` 是 Vault 条目的签名释放要求（R138）。agent 证书里的 `sign` 授权
+    /// （R137）也会让审批单需要签名，上限为 24 小时。
+    pub(crate) async fn wait_approval_with(
+        &self,
+        peer: NodeId,
+        principal: &Principal,
+        action: &Action,
+        detail: String,
+        reason: Option<String>,
+        force: Option<SignRequirement>,
+    ) -> Result<(), WireError> {
+        let signature = force.or_else(|| {
+            authz::requires_signature(principal, action)
+                .then_some(SignRequirement { max_ttl_ms: nexus_core_proto::approval::MAX_GRANT_TTL_MS })
+        });
+        self.wait_approval_inner(peer, principal, action, detail, reason, signature, false).await
+    }
+
+    /// 按次审批单（R141 手机传感器）：只能在本机裁决，只能单次放行或拒绝；不看限时放行、不要签名。
+    pub(crate) async fn wait_approval_per_call(
+        &self,
+        peer: NodeId,
+        principal: &Principal,
+        action: &Action,
+        detail: String,
+        reason: Option<String>,
+    ) -> Result<(), WireError> {
+        self.wait_approval_inner(peer, principal, action, detail, reason, None, true).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn wait_approval_inner(
+        &self,
+        peer: NodeId,
+        principal: &Principal,
+        action: &Action,
+        detail: String,
+        reason: Option<String>,
+        signature: Option<SignRequirement>,
+        per_call: bool,
     ) -> Result<(), WireError> {
         let Principal::Agent { cert, .. } = principal else {
             return Err(internal("只有 agent 的请求会进入审批"));
@@ -189,6 +290,8 @@ impl<T: Transport, S: System> Node<T, S> {
                 reason: reason.clone(),
                 created_at: now,
                 deadline: Timestamp(now.0.saturating_add(timeout_ms)),
+                signature: signature.clone(),
+                per_call,
             };
             let mut st = self.approvals.borrow_mut();
             match st.book.open(request) {
@@ -207,6 +310,10 @@ impl<T: Transport, S: System> Node<T, S> {
         };
         let mut waiting = Waiting { node: self, id: id.clone(), done: false };
         self.audit_agent(&roster, peer, principal, action, Outcome::Ask);
+        // R136：唤醒登记了推送的审批设备。按次审批单（R141）只能在本机裁决，不推送。
+        if !per_call {
+            self.push_wake_notify(None);
+        }
         let deadline = Timestamp(now.0.saturating_add(timeout_ms));
         let resolution = tokio::select! {
             r = rx => r.unwrap_or(Resolution::Cancelled),
@@ -247,7 +354,7 @@ impl<T: Transport, S: System> Node<T, S> {
         }
     }
 
-    fn audit_agent(&self, roster: &Roster, peer: NodeId, principal: &Principal, action: &Action, outcome: Outcome) {
+    pub(crate) fn audit_agent(&self, roster: &Roster, peer: NodeId, principal: &Principal, action: &Action, outcome: Outcome) {
         let principal = match principal {
             Principal::Agent { cert, .. } => PrincipalRef::Agent { id: cert.cert.agent, label: cert.cert.label.clone() },
             Principal::Device => PrincipalRef::Device(peer),
@@ -277,7 +384,7 @@ impl<T: Transport, S: System> Node<T, S> {
                     Outcome::Allow => None,
                     Outcome::Deny(DenyReason::NoMatchingGrant) => Some(DenyReason::NotApprover),
                     Outcome::Deny(other) => Some(other),
-                    Outcome::Ask | Outcome::Approved => Some(DenyReason::NotApprover),
+                    Outcome::Ask | Outcome::Approved | Outcome::Answered => Some(DenyReason::NotApprover),
                 }
             }
             Principal::Device => match roster.device(peer) {
@@ -315,13 +422,15 @@ impl<T: Transport, S: System> Node<T, S> {
             Request::ApprovalDecide { .. } => "approval.decide",
             Request::ApprovalRevokeGrants { .. } => "approval.revoke",
             Request::ApprovalRules => "approval.list",
+            Request::ApprovalListV2 => "approval.list",
+            Request::ApprovalDecideSigned { .. } | Request::ApprovalSignerEnroll(_) | Request::ApprovalSignerRemove => "approval.decide",
             _ => return None,
         };
         if let Err(e) = self.approval_gate(roster, peer, principal, what) {
             return Some(Response::Error(e));
         }
         Some(match body {
-            Request::ApprovalList => Response::Approvals(self.approval_list_local(roster)),
+            Request::ApprovalList => Response::Approvals(self.approval_list_local(roster, peer)),
             Request::ApprovalDecide { id, decision } => match self.approval_decide_local(roster, peer, principal, id, decision.clone()) {
                 Ok(outcome) => Response::ApprovalDecided { id: id.clone(), outcome },
                 Err(e) => Response::Error(e),
@@ -330,6 +439,21 @@ impl<T: Transport, S: System> Node<T, S> {
                 Response::ApprovalGrantsRevoked { count: self.approvals.borrow_mut().book.revoke_grants(agent.as_ref()) as u32 }
             }
             Request::ApprovalRules => Response::ApprovalRules(self.approval_rules_local()),
+            Request::ApprovalListV2 => Response::ApprovalsV2(self.approval_list_v2_local(roster, peer)),
+            Request::ApprovalDecideSigned { id, decision, signed_at, not_after, signature } => {
+                match self.approval_decide_signed_local(roster, peer, principal, id, decision.clone(), *signed_at, *not_after, signature) {
+                    Ok(outcome) => Response::ApprovalDecided { id: id.clone(), outcome },
+                    Err(e) => Response::Error(e),
+                }
+            }
+            Request::ApprovalSignerEnroll(enrollment) => match self.signer_enroll_local(roster, peer, principal, enrollment.clone()) {
+                Ok(()) => Response::Ok,
+                Err(e) => Response::Error(e),
+            },
+            Request::ApprovalSignerRemove => match self.signer_remove_local(roster, peer, principal) {
+                Ok(()) => Response::Ok,
+                Err(e) => Response::Error(e),
+            },
             _ => unreachable!("上面已经筛过"),
         })
     }
@@ -386,15 +510,18 @@ impl<T: Transport, S: System> Node<T, S> {
         }
     }
 
-    pub(crate) fn approval_list_local(&self, roster: &Roster) -> Vec<ApprovalInfo> {
+    /// `viewer` 是来问的设备：按次审批单（R141）只给本机看。
+    pub(crate) fn approval_list_local(&self, roster: &Roster, viewer: NodeId) -> Vec<ApprovalInfo> {
         let me = roster.device(self.me()).map(|d| d.name.clone()).unwrap_or_default();
         let now = self.system.now();
+        let local = viewer == self.me();
         let name = |id: NodeId| roster.device(id).map(|d| d.name.clone()).unwrap_or_else(|| id.short());
         self.approvals
             .borrow()
             .book
             .pending(now)
             .into_iter()
+            .filter(|r| local || !r.per_call)
             .map(|r| ApprovalInfo {
                 id: r.id,
                 node: me.clone(),
@@ -420,6 +547,7 @@ impl<T: Transport, S: System> Node<T, S> {
         id: &str,
         decision: Decision,
     ) -> Result<Resolution, WireError> {
+        self.per_call_local_only(roster, by, principal, id)?;
         let now = self.system.now();
         let result = {
             let mut st = self.approvals.borrow_mut();
@@ -446,6 +574,404 @@ impl<T: Transport, S: System> Node<T, S> {
                 Err(err(ErrorCode::InvalidState, format!("审批单 {id} 已经有结局（{}），不能再裁决", resolution_text(&r))))
             }
             Err(DecideError::Invalid(why)) => Err(err(ErrorCode::InvalidInput, why)),
+            Err(DecideError::SignatureRequired) => {
+                // 没有签名的裁决：旧版本客户端、网页登录、命令行或本机。单子保持等待，记审计（R137）。
+                let me = roster.device(self.me()).map(|d| d.name.clone()).unwrap_or_default();
+                self.audit_decide(roster, by, principal, id, Outcome::Deny(DenyReason::SignatureRequired));
+                Err(err(
+                    ErrorCode::Denied,
+                    format!(
+                        "{me} 上的审批单 {id} 需要本人签名确认：只能在登记的签名审批设备（手机）上用强生物识别放行；\
+                         命令行、网页登录和旧版本客户端的裁决不被接受"
+                    ),
+                ))
+            }
+        }
+    }
+
+    /// 按次审批单（R141 手机传感器）只能在本机裁决：别的设备、网页登录一律拒绝并记审计，单子保持等待。
+    /// 对它们来说这张单子不存在（列表里也看不到），回答与“没有这张单子”一致。
+    fn per_call_local_only(&self, roster: &Roster, by: NodeId, principal: &Principal, id: &str) -> Result<(), WireError> {
+        let per_call = self.approvals.borrow().book.pending_request(id).is_some_and(|r| r.per_call);
+        if per_call && (by != self.me() || !matches!(principal, Principal::Device)) {
+            self.audit_decide(roster, by, principal, id, Outcome::Deny(DenyReason::NotApprover));
+            return Err(err(ErrorCode::NotFound, format!("没有审批单 {id}（手机传感器的审批单只能在手机本机裁决）")));
+        }
+        Ok(())
+    }
+
+    /// 记一条针对审批单 `id` 的裁决审计（资源 `<本机>/approval/<编号>`）。
+    fn audit_decide(&self, roster: &Roster, by: NodeId, principal: &Principal, id: &str, outcome: Outcome) {
+        let me = roster.device(self.me()).map(|d| d.name.clone()).unwrap_or_default();
+        let mut action = approval_action(&me, "approval.decide");
+        if let Ok(res) = ResourcePath::parse(&format!("{me}/approval/{id}")) {
+            action.resource = res;
+        }
+        self.audit_agent(roster, by, principal, &action, outcome);
+    }
+
+    /// 带签名要求的待审批单（R137）。
+    pub(crate) fn approval_list_v2_local(&self, roster: &Roster, viewer: NodeId) -> Vec<ApprovalInfoV2> {
+        let infos = self.approval_list_local(roster, viewer);
+        let st = self.approvals.borrow();
+        infos
+            .into_iter()
+            .map(|info| {
+                let signature = st.book.pending_request(&info.id).and_then(|r| r.signature.clone());
+                ApprovalInfoV2 { info, signature }
+            })
+            .collect()
+    }
+
+    /// 验证并执行一份签名裁决（R137）。只接受以设备身份发来、登记为签名审批设备的审批设备；
+    /// 签名内容由本机按自己的审批单重建。任何不通过都不改变审批单，并记审计。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn approval_decide_signed_local(
+        &self,
+        roster: &Roster,
+        by: NodeId,
+        principal: &Principal,
+        id: &str,
+        decision: Decision,
+        signed_at: Timestamp,
+        not_after: Timestamp,
+        signature: &[u8],
+    ) -> Result<Resolution, WireError> {
+        self.per_call_local_only(roster, by, principal, id)?;
+        let me = roster.device(self.me()).map(|d| d.name.clone()).unwrap_or_default();
+        if !matches!(principal, Principal::Device) {
+            self.audit_decide(roster, by, principal, id, Outcome::Deny(DenyReason::SignerNotEnrolled));
+            return Err(err(ErrorCode::Denied, "访问被拒绝：只有登记的签名审批设备能提交签名裁决"));
+        }
+        let key = {
+            let st = self.approvals.borrow();
+            st.signers.signers.iter().find(|s| s.device == by).map(|s| s.enrollment.key.clone())
+        };
+        let Some(key) = key else {
+            self.audit_decide(roster, by, principal, id, Outcome::Deny(DenyReason::SignerNotEnrolled));
+            let who = roster.device(by).map(|d| d.name.clone()).unwrap_or_else(|| by.short());
+            return Err(err(
+                ErrorCode::Denied,
+                format!("访问被拒绝：{who} 不是 {me} 的签名审批设备（在手机上「安全与凭据 → 签名审批」里登记；生物识别变化后要重新登记）"),
+            ));
+        };
+        let now = self.system.now();
+        let request = self.approvals.borrow().book.pending_request(id).cloned();
+        let Some(request) = request else {
+            // 没有这张单子或已有结局：交给普通裁决给出一致的回答。
+            return match self.approvals.borrow().book.resolution(id).cloned() {
+                Some(r) => Err(err(ErrorCode::InvalidState, format!("审批单 {id} 已经有结局（{}），不能再裁决", resolution_text(&r)))),
+                None => Err(err(ErrorCode::NotFound, format!("没有审批单 {id}"))),
+            };
+        };
+        let statement = VerdictStatement {
+            ticket: id.to_string(),
+            target: self.me(),
+            signer: by,
+            agent: request.agent,
+            capability: request.action.capability.as_str().to_string(),
+            resource: request.action.resource.as_str().to_string(),
+            decision: decision.clone(),
+            signed_at,
+            not_after,
+        };
+        if let Err(e) = signed_approval::verify(&key, &statement, signature, now) {
+            self.audit_decide(roster, by, principal, id, Outcome::Deny(DenyReason::BadApprovalSignature));
+            return Err(err(ErrorCode::Denied, format!("签名裁决不被接受：{}", e.text())));
+        }
+        let result = {
+            let mut st = self.approvals.borrow_mut();
+            let r = st.book.decide_signed(id, decision, now);
+            if let Ok(resolution) = &r {
+                if let Some(tx) = st.waiters.remove(id) {
+                    let _ = tx.send(resolution.clone());
+                }
+            }
+            r
+        };
+        match result {
+            Ok(resolution) => {
+                self.audit_decide(roster, by, principal, id, Outcome::Allow);
+                Ok(resolution)
+            }
+            Err(DecideError::NotFound) => Err(err(ErrorCode::NotFound, format!("没有审批单 {id}"))),
+            Err(DecideError::AlreadyResolved(r)) => {
+                Err(err(ErrorCode::InvalidState, format!("审批单 {id} 已经有结局（{}），不能再裁决", resolution_text(&r))))
+            }
+            Err(DecideError::Invalid(why)) => Err(err(ErrorCode::InvalidInput, why)),
+            Err(DecideError::SignatureRequired) => Err(internal("签名裁决不应要求签名")),
+        }
+    }
+
+    fn signer_action(&self, roster: &Roster, what: &str) -> Action {
+        let me = roster.device(self.me()).map(|d| d.name.clone()).unwrap_or_default();
+        let mut action = approval_action(&me, what);
+        if let Ok(res) = ResourcePath::parse(&format!("{me}/approval/signer")) {
+            action.resource = res;
+        }
+        action
+    }
+
+    /// 把 `by` 登记为本机的签名审批设备（R137），已登记的换成新密钥。审批资格已由 `approval_gate` 判定；
+    /// 这里只接受设备身份，并检查密钥要求强生物识别、生物识别变化后失效。
+    pub(crate) fn signer_enroll_local(
+        &self,
+        roster: &Roster,
+        by: NodeId,
+        principal: &Principal,
+        enrollment: SignerEnrollment,
+    ) -> Result<(), WireError> {
+        let action = self.signer_action(roster, "approval.signer.enroll");
+        if !matches!(principal, Principal::Device) {
+            self.audit_agent(roster, by, principal, &action, Outcome::Deny(DenyReason::NotApprover));
+            return Err(err(ErrorCode::Denied, "访问被拒绝：只有设备本身能登记为签名审批设备（网页登录不行）"));
+        }
+        let allow_software = self.approvals.borrow().signers.allow_software;
+        if let Err(e) = signed_approval::check_enrollment(&enrollment, allow_software) {
+            self.audit_agent(roster, by, principal, &action, Outcome::Deny(DenyReason::SignerNotEnrolled));
+            return Err(err(ErrorCode::InvalidInput, e.text()));
+        }
+        {
+            let mut st = self.approvals.borrow_mut();
+            st.signers.signers.retain(|s| s.device != by);
+            st.signers.signers.push(SignerRecord { device: by, enrollment, enrolled_at: self.system.now() });
+            save(&self.system, KEY_SIGNERS, &st.signers).map_err(internal)?;
+        }
+        self.audit_agent(roster, by, principal, &action, Outcome::Allow);
+        Ok(())
+    }
+
+    /// 取消 `by` 在本机的签名审批登记（R137）。没有登记时也算成功。
+    pub(crate) fn signer_remove_local(&self, roster: &Roster, by: NodeId, principal: &Principal) -> Result<(), WireError> {
+        if !matches!(principal, Principal::Device) {
+            return Err(err(ErrorCode::Denied, "访问被拒绝：只有设备本身能取消签名审批登记"));
+        }
+        let removed = {
+            let mut st = self.approvals.borrow_mut();
+            let before = st.signers.signers.len();
+            st.signers.signers.retain(|s| s.device != by);
+            let removed = st.signers.signers.len() != before;
+            if removed {
+                save(&self.system, KEY_SIGNERS, &st.signers).map_err(internal)?;
+            }
+            removed
+        };
+        if removed {
+            let action = self.signer_action(roster, "approval.signer.remove");
+            self.audit_agent(roster, by, principal, &action, Outcome::Allow);
+        }
+        Ok(())
+    }
+
+    fn signers_response(&self, roster: &Roster) -> CtlResponse {
+        let st = self.approvals.borrow();
+        let mut signers: Vec<SignerInfo> = st
+            .signers
+            .signers
+            .iter()
+            .map(|s| SignerInfo {
+                device: roster.device(s.device).map(|d| d.name.clone()).unwrap_or_else(|| s.device.short()),
+                kind: s.enrollment.kind.clone(),
+                label: s.enrollment.label.clone(),
+                enrolled_at: s.enrolled_at,
+            })
+            .collect();
+        signers.sort_by(|a, b| a.device.cmp(&b.device));
+        CtlResponse::Signers { signers, allow_software: st.signers.allow_software }
+    }
+
+    /// `nexus approval signer ls`：本机登记的签名审批设备。
+    pub(crate) fn ctl_signer_list(&self) -> Result<CtlResponse, WireError> {
+        let roster = self.roster().ok_or_else(|| err(ErrorCode::InvalidState, "本机还没有加入任何网络"))?;
+        Ok(self.signers_response(&roster))
+    }
+
+    /// `nexus approval signer rm <设备>`：本机主人移除一台设备的签名审批登记。
+    pub(crate) fn ctl_signer_remove(&self, device: &str) -> Result<CtlResponse, WireError> {
+        let roster = self.roster().ok_or_else(|| err(ErrorCode::InvalidState, "本机还没有加入任何网络"))?;
+        let target = match self.resolve(device) {
+            Ok(d) => Some(d.node_id),
+            // 已被吊销、不在名册里的设备：按短标识或完整标识匹配。
+            Err(_) => self.approvals.borrow().signers.signers.iter().map(|s| s.device).find(|n| n.short() == device || n.to_string() == device),
+        };
+        let Some(target) = target else { return Err(err(ErrorCode::NotFound, format!("没有登记的签名审批设备 {device}"))) };
+        let removed = {
+            let mut st = self.approvals.borrow_mut();
+            let before = st.signers.signers.len();
+            st.signers.signers.retain(|s| s.device != target);
+            let removed = st.signers.signers.len() != before;
+            if removed {
+                save(&self.system, KEY_SIGNERS, &st.signers).map_err(internal)?;
+            }
+            removed
+        };
+        if !removed {
+            return Err(err(ErrorCode::NotFound, format!("{device} 不是本机的签名审批设备")));
+        }
+        let action = self.signer_action(&roster, "approval.signer.remove");
+        self.audit_agent(&roster, self.me(), &Principal::Device, &action, Outcome::Allow);
+        Ok(self.signers_response(&roster))
+    }
+
+    /// `nexus approval signer allow-software on|off`：只在测试时打开。
+    pub(crate) fn ctl_signer_allow_software(&self, on: Option<bool>) -> Result<CtlResponse, WireError> {
+        let roster = self.roster().ok_or_else(|| err(ErrorCode::InvalidState, "本机还没有加入任何网络"))?;
+        if let Some(on) = on {
+            let mut st = self.approvals.borrow_mut();
+            st.signers.allow_software = on;
+            if !on {
+                // 关掉后，已登记的软件密钥一并失效。
+                st.signers.signers.retain(|s| s.enrollment.kind != signed_approval::SignerKind::Software);
+            }
+            save(&self.system, KEY_SIGNERS, &st.signers).map_err(internal)?;
+        }
+        Ok(self.signers_response(&roster))
+    }
+
+    /// `nexus approval signer enroll` / Android 登记：把本机登记为各设备的签名审批设备（R137）。
+    pub(crate) async fn ctl_signer_enroll(&self, enrollment: Option<SignerEnrollment>, nodes: &[String]) -> Result<CtlResponse, WireError> {
+        let roster = self.roster().ok_or_else(|| err(ErrorCode::InvalidState, "本机还没有加入任何网络"))?;
+        let devices = if nodes.is_empty() {
+            roster.devices.clone()
+        } else {
+            nodes.iter().map(|n| self.resolve(n)).collect::<Result<Vec<_>, _>>()?
+        };
+        let mut results = Vec::new();
+        for d in &devices {
+            let reply = if d.node_id == self.me() {
+                match &enrollment {
+                    Some(e) => self.signer_enroll_local(&roster, self.me(), &Principal::Device, e.clone()),
+                    None => self.signer_remove_local(&roster, self.me(), &Principal::Device),
+                }
+            } else {
+                let body = match &enrollment {
+                    Some(e) => Request::ApprovalSignerEnroll(e.clone()),
+                    None => Request::ApprovalSignerRemove,
+                };
+                match tokio::time::timeout(REQUEST_TIMEOUT, self.request(d, body, None)).await {
+                    Ok(Ok((Response::Ok, _))) => Ok(()),
+                    Ok(Ok((Response::Error(e), _))) if e.code == ErrorCode::UnsupportedVersion => Err(err(
+                        ErrorCode::UnsupportedVersion,
+                        format!("{} 的版本较旧，不支持签名审批（升级 {} 后重新登记）", d.name, d.name),
+                    )),
+                    Ok(Ok((Response::Error(e), _))) => Err(e),
+                    Ok(Ok((other, _))) => Err(internal(format!("{} 的回应无法理解：{other:?}", d.name))),
+                    _ => Err(err(ErrorCode::Unreachable, format!("连不上 {}", d.name))),
+                }
+            };
+            results.push(SignerEnrollResult { node: d.name.clone(), error: reply.err() });
+        }
+        Ok(CtlResponse::SignerEnrolled(results))
+    }
+
+    /// `nexus approval ls`（R137 起）：带签名要求的列表，旧设备退回 `ApprovalList`。
+    pub(crate) async fn ctl_approval_list_v2(&self, node: Option<&str>) -> Result<CtlResponse, WireError> {
+        let roster = self.roster().ok_or_else(|| err(ErrorCode::InvalidState, "本机还没有加入任何网络"))?;
+        let devices = match node {
+            Some(n) => vec![self.resolve(n)?],
+            None => roster.devices.clone(),
+        };
+        let mut approvals = Vec::new();
+        let mut unreachable = Vec::new();
+        let roster = &roster;
+        let asks = devices.iter().map(|d| async move {
+            if d.node_id == self.me() {
+                return (d, Ok(Response::ApprovalsV2(self.approval_list_v2_local(roster, self.me()))));
+            }
+            let ask = |body: Request| async move {
+                tokio::time::timeout(REQUEST_TIMEOUT, self.request(d, body, None))
+                    .await
+                    .map_err(|_| ())
+                    .and_then(|r| r.map(|(resp, _)| resp).map_err(|_| ()))
+            };
+            match ask(Request::ApprovalListV2).await {
+                // 旧设备不认识签名审批：它的审批单都是普通的。
+                Ok(Response::Error(e)) if e.code == ErrorCode::UnsupportedVersion => (d, ask(Request::ApprovalList).await),
+                other => (d, other),
+            }
+        });
+        for (d, reply) in futures_util::future::join_all(asks).await {
+            match reply {
+                Ok(Response::ApprovalsV2(list)) => approvals.extend(list),
+                Ok(Response::Approvals(list)) => approvals.extend(list.into_iter().map(|info| ApprovalInfoV2 { info, signature: None })),
+                Ok(Response::Error(e)) if node.is_some() => return Err(e),
+                Ok(Response::Error(_)) => {}
+                Ok(other) => return Err(internal(format!("{} 的回应无法理解：{other:?}", d.name))),
+                Err(()) if node.is_some() => return Err(err(ErrorCode::Unreachable, format!("连不上 {}", d.name))),
+                Err(()) => unreachable.push(d.name.clone()),
+            }
+        }
+        approvals.sort_by(|a, b| (a.info.deadline, &a.info.node, &a.info.id).cmp(&(b.info.deadline, &b.info.node, &b.info.id)));
+        Ok(CtlResponse::ApprovalsV2 { approvals, unreachable })
+    }
+
+    /// 准备签名裁决（R137）：找到审批单，按它、目标设备和本机身份生成签名内容。签名 60 秒内有效。
+    pub(crate) async fn ctl_approval_sign_prepare(&self, node: Option<&str>, id: &str, decision: Decision) -> Result<CtlResponse, WireError> {
+        let roster = self.roster().ok_or_else(|| err(ErrorCode::InvalidState, "本机还没有加入任何网络"))?;
+        let CtlResponse::ApprovalsV2 { approvals, .. } = self.ctl_approval_list_v2(node).await? else {
+            return Err(internal("审批单列表的回应无法理解"));
+        };
+        let approval = approvals
+            .into_iter()
+            .find(|a| a.info.id == id)
+            .ok_or_else(|| err(ErrorCode::NotFound, format!("在线的设备上都没有审批单 {id}")))?;
+        let target = roster.device_by_name(&approval.info.node).ok_or_else(|| err(ErrorCode::UnknownNode, format!("名册里没有 {}", approval.info.node)))?;
+        let now = self.system.now();
+        let not_after = Timestamp(now.0 + 60_000);
+        let statement = VerdictStatement {
+            ticket: id.to_string(),
+            target: target.node_id,
+            signer: self.me(),
+            agent: approval.info.agent_id,
+            capability: approval.info.capability.clone(),
+            resource: approval.info.resource.clone(),
+            decision: decision.clone(),
+            signed_at: now,
+            not_after,
+        };
+        Ok(CtlResponse::ApprovalSignPayload {
+            node: approval.info.node.clone(),
+            approval,
+            decision,
+            signed_at: now,
+            not_after,
+            message: statement.message(),
+        })
+    }
+
+    /// 转交一份在本机之外签好的裁决（R137）。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn ctl_approval_decide_signed(
+        &self,
+        node: &str,
+        id: &str,
+        decision: Decision,
+        signed_at: Timestamp,
+        not_after: Timestamp,
+        signature: Vec<u8>,
+    ) -> Result<CtlResponse, WireError> {
+        let roster = self.roster().ok_or_else(|| err(ErrorCode::InvalidState, "本机还没有加入任何网络"))?;
+        let d = self.resolve(node)?;
+        let reply = if d.node_id == self.me() {
+            self.approval_gate(&roster, self.me(), &Principal::Device, "approval.decide")?;
+            match self.approval_decide_signed_local(&roster, self.me(), &Principal::Device, id, decision, signed_at, not_after, &signature) {
+                Ok(outcome) => Response::ApprovalDecided { id: id.to_string(), outcome },
+                Err(e) => Response::Error(e),
+            }
+        } else {
+            let body = Request::ApprovalDecideSigned { id: id.to_string(), decision, signed_at, not_after, signature };
+            match tokio::time::timeout(REQUEST_TIMEOUT, self.request(&d, body, None)).await {
+                Ok(Ok((resp, _))) => resp,
+                _ => return Err(err(ErrorCode::Unreachable, format!("连不上 {}", d.name))),
+            }
+        };
+        match reply {
+            Response::ApprovalDecided { id, outcome } => Ok(CtlResponse::ApprovalDecided { node: d.name, id, outcome }),
+            Response::Error(e) if e.code == ErrorCode::UnsupportedVersion => {
+                Err(err(ErrorCode::UnsupportedVersion, format!("{} 的版本较旧，不支持签名审批：请升级 {}", d.name, d.name)))
+            }
+            Response::Error(e) => Err(e),
+            other => Err(internal(format!("{} 的回应无法理解：{other:?}", d.name))),
         }
     }
 
@@ -463,7 +989,7 @@ impl<T: Transport, S: System> Node<T, S> {
         let roster = &roster;
         let asks = devices.iter().map(|d| async move {
             if d.node_id == self.me() {
-                return (d, Ok(Response::Approvals(self.approval_list_local(roster))));
+                return (d, Ok(Response::Approvals(self.approval_list_local(roster, self.me()))));
             }
             let r = tokio::time::timeout(REQUEST_TIMEOUT, self.request(d, Request::ApprovalList, None)).await;
             (d, r.map_err(|_| ()).and_then(|r| r.map(|(resp, _)| resp).map_err(|_| ())))
@@ -586,6 +1112,11 @@ impl<T: Transport, S: System> Node<T, S> {
                 st.config.approvers.push(d.node_id);
             }
             save(&self.system, KEY_APPROVAL, &st.config).map_err(internal)?;
+            drop(st);
+            // R136：撤销审批资格时，它的推送登记一并失效（管理设备始终是审批设备，不受影响）。
+            if !on && d.role != DeviceRole::Admin {
+                self.push_approver_revoked(d.node_id);
+            }
         }
         let st = self.approvals.borrow();
         let mut names: Vec<String> =

@@ -23,7 +23,7 @@
   </section>
   <section id="share-view" hidden>
     <h1 id="share-title">临时分享（只读）</h1>
-    <p id="share-meta" class="muted"></p>
+    <div id="share-meta" class="muted" aria-label="分享范围与有效期"></div>
     <div id="share-body"></div>
   </section>
   <section id="login" hidden>
@@ -36,6 +36,11 @@
       <h1>待你审批</h1>
       <p class="muted">agent 请求的操作在这里等你裁决；没人裁决时到期自动拒绝。</p>
       <ul id="approval-list"></ul>
+    </div>
+    <div id="questions" hidden>
+      <h1>agent 的提问</h1>
+      <p class="muted">agent 只能提问，不能代答；回答原样交给 agent，只是数据，不构成任何授权。没人回答时 agent 收到 timeout。</p>
+      <ul id="question-list"></ul>
     </div>
     <h1>设备</h1>
     <ul id="device-list"></ul>

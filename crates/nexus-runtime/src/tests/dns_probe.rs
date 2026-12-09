@@ -1,4 +1,4 @@
-// covers: R155
+// covers: R155, R159
 //! DNS 解析探测（R155）：同一个名字服务（`answer_dns`）回答诊断自己造的 A/AAAA 查询，报告分类、规则、路由和结果。
 use super::*;
 use nexus_net_core::dns_policy::DnsAction;
@@ -22,12 +22,14 @@ const QUICK: Duration = Duration::from_millis(200);
 async fn internal_names_are_classified_like_the_route_decision() {
     let node = node_in_network();
 
-    // 两段式：不是离线，是写法——设备在名册里也回 NXDOMAIN。
+    // 两段式（R159）：设备在名册里时是设备地址，分配临时地址；AAAA 为空。
     let report = node.dns_probe("Win-Host.internal.", false, QUICK).await.unwrap();
     assert_eq!(report.name, "win-host.internal");
     assert_eq!(report.kind, DnsProbeKind::DeviceOnly { device: "win-host".into(), device_known: true });
-    assert_eq!(report.a.rcode, DnsProbeRcode::Nxdomain);
-    assert_eq!(report.route, "bad_internal_name");
+    assert_eq!(report.a.rcode, DnsProbeRcode::Ok);
+    assert!(report.a.fake_ip);
+    assert_eq!((report.aaaa.rcode, report.aaaa.addrs.len()), (DnsProbeRcode::Ok, 0));
+    assert_eq!(report.route, "device");
     assert_eq!(report.dns_rule, "private_internal");
     assert!(report.tun_enabled);
     assert_eq!(report.tun_net.as_deref(), Some("198.18.0.0/16"));
@@ -35,6 +37,7 @@ async fn internal_names_are_classified_like_the_route_decision() {
 
     let report = node.dns_probe("nosuch.internal", false, QUICK).await.unwrap();
     assert_eq!(report.kind, DnsProbeKind::DeviceOnly { device: "nosuch".into(), device_known: false });
+    assert_eq!(report.a.rcode, DnsProbeRcode::Nxdomain, "不在名册里的设备不分配地址");
 
     let report = node.dns_probe("a.b.c.internal", false, QUICK).await.unwrap();
     assert_eq!(report.kind, DnsProbeKind::BadInternal);
@@ -130,4 +133,62 @@ fn agents_cannot_probe() {
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::Denied);
     assert!(error.message.contains("DNS"), "{}", error.message);
+}
+
+#[tokio::test]
+async fn dns_policy_blocks_explicit_proxy_and_cached_tun_destinations_before_dial() {
+    let node = node_in_network();
+    let host = "blocked.fixture.test";
+    let target = Target { host: Host::Name(host.into()), port: 443 };
+    // Simulate a DNS record retained by an application before the deny rule was added.
+    let fake = node.tun.borrow_mut().as_mut().unwrap().1.assign(host);
+    let destination = std::net::SocketAddr::new(fake.into(), 443);
+    *node.default_outbound.borrow_mut() = Outbound::Socks5("127.0.0.1:9999".into());
+    node.dns_rule_add(DnsRule {
+        id: "fixture-block".into(),
+        matcher: route::Matcher::parse_domain_exact(host).unwrap(),
+        action: DnsAction::BlockNxdomain,
+    }).unwrap();
+
+    let answer = node.dns_probe(host, true, QUICK).await.unwrap();
+    assert_eq!(answer.a.rcode, DnsProbeRcode::Nxdomain);
+    assert_eq!(answer.dns_rule, "block_nxdomain:fixture-block");
+    for ingress in ["socks5", "http"] {
+        assert!(matches!(node.open_outbound(&target, ingress).await, Err(ProxyFail::Rejected)));
+    }
+    let (_client, tun) = tokio::io::duplex(128);
+    node.serve_tun(Box::new(tun), destination, TunRouting::FullCapture).await;
+    let (_client, tun) = tokio::io::duplex(128);
+    node.serve_tun_udp(Box::new(tun), destination, TunRouting::FullCapture).await;
+
+    let flows = node.flow_records(8);
+    assert_eq!(flows.len(), 4, "{flows:?}");
+    for flow in &flows {
+        assert_eq!(flow.decision, "reject");
+        assert_eq!(flow.decision_reason, "dns_policy");
+        assert_eq!(flow.error_code.as_deref(), Some("dns_block_nxdomain"));
+        assert_eq!(flow.outcome, nexus_wire::flow::FlowOutcome::Blocked);
+        assert!(flow.path_scope.is_none());
+    }
+    assert!(flows.iter().any(|flow| flow.protocol == FlowProtocol::Udp));
+    assert!(flows.iter().any(|flow| flow.ingress == "tun" && flow.protocol == FlowProtocol::Tcp));
+}
+
+#[tokio::test]
+async fn unified_plan_dns_probe_reports_the_actual_domain_rule_and_fallback() {
+    use nexus_net_core::import::{UnifiedClashBinding, UnifiedClashInput};
+
+    let node = node_in_network();
+    node.set_unified_routes(Some(UnifiedClashInput {
+        rules: vec!["DOMAIN,jp.test,jp".into(), "MATCH,REJECT".into()],
+        fixed_socks5: vec![UnifiedClashBinding { group: "jp".into(), address: "127.0.0.1:18081".parse().unwrap() }],
+    })).unwrap();
+
+    let selected = node.dns_probe("jp.test", false, QUICK).await.unwrap();
+    assert_eq!(selected.route, "unified_rule:1:socks5:127.0.0.1:18081");
+    assert!(selected.a.fake_ip);
+    let fallback = node.dns_probe("other.test", false, QUICK).await.unwrap();
+    assert_eq!(fallback.route, "unified_match:reject");
+    let internal = node.dns_probe("web.home.internal", false, QUICK).await.unwrap();
+    assert_eq!(internal.route, "service");
 }

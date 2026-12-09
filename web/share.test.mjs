@@ -3,7 +3,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  browserTier,
   classifyShareError,
+  desktopCommand,
+  RELEASES_URL,
+  shellQuote,
+  suggestedPort,
   formatExpiry,
   formatRemainingUses,
   formatShareMeta,
@@ -105,7 +110,9 @@ test("parseShareTarget parses Drive, Service, Terminal, and unknown targets", ()
 
 test("formatRemainingUses and formatExpiry render human-readable metadata", () => {
   assert.equal(formatRemainingUses(null), "不限次数");
-  assert.equal(formatRemainingUses(undefined), "不限次数");
+  assert.equal(formatRemainingUses(undefined), "未知");
+  for (const invalid of ["0", -1, 1.5, Infinity, {}]) assert.equal(formatRemainingUses(invalid), "未知");
+  assert.equal(formatExpiry(Number.MAX_SAFE_INTEGER).text, "未知");
   assert.equal(formatRemainingUses(0), "剩余 0 次（本次为最后一次）");
   assert.equal(formatRemainingUses(3), "剩余 3 次");
 
@@ -302,4 +309,142 @@ test("renderStateBox sets semantic data-state attribute for loading/empty/expire
     const box = renderStateBox(container, { kind, title: kind, detail: "detail" }, doc);
     assert.equal(box.dataset.state, kind);
   }
+});
+
+// R160、R161：原始 TCP 服务分享的三档落地页。
+test("parseShareTarget parses raw TCP shares with protocol and view-only flag", () => {
+  const vnc = parseShareTarget({ Tcp: { name: "desktop", proto: "vnc", view_only: true } });
+  assert.deepEqual(vnc, { kind: "tcp", name: "desktop", proto: "vnc", client: "vnc", viewOnly: true, label: "desktop（vnc）", title: "远程桌面分享：desktop" });
+  const ssh = parseShareTarget({ Tcp: { name: "ssh", proto: "tcp", view_only: false } });
+  assert.equal(ssh.title, "SSH 服务分享：ssh");
+  assert.equal(ssh.client, "ssh");
+  assert.equal(parseShareTarget({ Tcp: { name: "db", proto: "tcp", view_only: false } }).title, "TCP 服务分享：db");
+  assert.equal(ssh.viewOnly, false);
+  const meta = formatShareMeta({ id: "1", device: "home", target: { Tcp: { name: "desktop", proto: "vnc", view_only: true } }, expires_at: Date.now() + 60000, remaining_uses: 1 });
+  assert.equal(meta.target.kind, "tcp");
+});
+
+test("desktopCommand quotes the link and suggests a local port per protocol", () => {
+  const link = "https://anchor.example/#share=ab&node=cd&hint=ef";
+  const ssh = desktopCommand(link, "ssh");
+  assert.equal(ssh.command, `nexus connect --share '${link}' --listen 127.0.0.1:2222`);
+  assert.match(ssh.next, /ssh -p 2222/);
+  assert.equal(desktopCommand(link, "vnc").listen, "127.0.0.1:5901");
+  assert.equal(desktopCommand(link, "postgres").listen, "127.0.0.1:15000");
+  assert.equal(shellQuote("a'b"), `'a'\\''b'`);
+  assert.equal(suggestedPort("rdp"), 13389);
+});
+
+test("browserTier offers the browser for VNC and SSH services and explains tcp honestly", () => {
+  assert.equal(browserTier({ proto: "vnc", viewOnly: true }).available, true);
+  assert.match(browserTier({ proto: "vnc", viewOnly: true }).detail, /只读观看/);
+  assert.match(browserTier({ proto: "vnc", viewOnly: true }).detail, /不经锚点明文转发/);
+  const ssh = browserTier({ proto: "ssh", client: "ssh" });
+  assert.equal(ssh.available, true);
+  assert.match(ssh.detail, /不上传、不保存/);
+  assert.match(ssh.detail, /主机密钥指纹/);
+  const tcpSsh = browserTier({ proto: "tcp", client: "ssh" });
+  assert.equal(tcpSsh.available, false);
+  assert.match(tcpSsh.detail, /--proto ssh/);
+  assert.equal(browserTier({ proto: "rdp" }).available, false);
+});
+
+test("mountShareView renders three tiers for a VNC share and opens the desktop with the guest", async () => {
+  const doc = createFakeDoc();
+  const titleEl = doc.createElement("h1");
+  const metaEl = doc.createElement("div");
+  const bodyEl = doc.createElement("div");
+  const opened = [];
+  let copied = null;
+  const helpers = baseHelpers({
+    openDesktop: (guest, password, viewOnly, host, onEnd) => {
+      opened.push({ guest, password, viewOnly, host });
+      onEnd(-1, "这项分享已被撤销");
+      return () => {};
+    },
+    copyText: async (t) => { copied = t; },
+  });
+  const guest = { tag: "guest" };
+  const link = "https://anchor.example/#share=ab&node=cd&hint=ef";
+  await mountShareView({ guest, info: { id: "01", device: "home", target: { Tcp: { name: "desktop", proto: "vnc", view_only: true } }, expires_at: Date.now() + 3600000, remaining_uses: null },
+    titleEl, metaEl, bodyEl, helpers, doc, transportVerified: true, link });
+  assert.equal(titleEl.textContent, "远程桌面分享：desktop");
+  const tiers = bodyEl.findAll((n) => n.dataset && n.dataset.tier).map((n) => [n.dataset.tier, n.dataset.available]);
+  assert.deepEqual(tiers, [["browser", "true"], ["desktop", undefined], ["mobile", "true"]]);
+  assert.equal(bodyEl.find((n) => n.className === "share-app-open").href, `nexus://share?page=${encodeURIComponent("https://anchor.example/")}#share=ab&node=cd&hint=ef`);
+  const metaText = metaEl.findAll((n) => n.className === "share-pill-value").map((n) => n.textContent).join("|");
+  assert.match(metaText, /只读观看/);
+
+  const form = bodyEl.find((n) => n.className === "share-desk-form");
+  form.children[0].value = "pw";
+  form.onsubmit({ preventDefault() {} });
+  assert.equal(opened.length, 1);
+  assert.equal(opened[0].guest, guest);
+  assert.equal(opened[0].password, "pw");
+  assert.equal(opened[0].viewOnly, true);
+  const notice = bodyEl.find((n) => n.dataset && n.dataset.state === "expired");
+  assert.ok(notice, "撤销后应当显示失效状态");
+
+  const copy = bodyEl.find((n) => n.className && n.className.includes("share-copy"));
+  await copy.onclick();
+  assert.equal(copied, `nexus connect --share '${link}' --listen 127.0.0.1:5901`);
+  const downloads = bodyEl.findAll((n) => n.className === "share-download").map((n) => n.href);
+  assert.deepEqual(downloads, [RELEASES_URL, RELEASES_URL]);
+});
+
+test("SSH share (R164) offers the browser terminal and keeps the desktop command", async () => {
+  const doc = createFakeDoc();
+  const titleEl = doc.createElement("h1");
+  const metaEl = doc.createElement("div");
+  const bodyEl = doc.createElement("div");
+  const opened = [];
+  const helpers = baseHelpers({ openSsh: (guest, target, host, onEnd) => { opened.push({ guest, target, host }); onEnd("lost"); return () => {}; } });
+  const guest = { tag: "g" };
+  await mountShareView({ guest, info: { id: "03", device: "home", target: { Tcp: { name: "ssh", proto: "ssh", view_only: false } }, expires_at: Date.now() + 3600000, remaining_uses: 2 },
+    titleEl, metaEl, bodyEl, helpers, doc, link: "https://a/#share=1" });
+  assert.equal(titleEl.textContent, "SSH 服务分享：ssh");
+  const tiers = bodyEl.findAll((n) => n.dataset && n.dataset.tier).map((n) => [n.dataset.tier, n.dataset.available]);
+  assert.deepEqual(tiers, [["browser", "true"], ["desktop", undefined], ["mobile", "true"]]);
+  const metaText = metaEl.findAll((n) => n.className === "share-pill-value").map((n) => n.textContent).join("|");
+  assert.match(metaText, /交互终端/);
+  const open = bodyEl.find((n) => n.className === "share-ssh-open");
+  assert.equal(open.textContent, "在浏览器里打开 SSH 终端");
+  open.onclick();
+  assert.equal(opened.length, 1);
+  assert.equal(opened[0].guest, guest);
+  assert.equal(opened[0].target.device, "home");
+  assert.equal(open.textContent, "重新连接");
+  assert.match(bodyEl.find((n) => n.className === "share-cmd").textContent, /--listen 127\.0\.0\.1:2222/);
+});
+
+test("SSH published as plain tcp keeps the browser tier off and the desktop command", async () => {
+  const doc = createFakeDoc();
+  const bodyEl = doc.createElement("div");
+  await mountShareView({ guest: {}, info: { id: "02", device: "home", target: { Tcp: { name: "ssh", proto: "tcp", view_only: false } }, expires_at: Date.now() + 3600000, remaining_uses: 1 },
+    titleEl: doc.createElement("h1"), metaEl: doc.createElement("div"), bodyEl, helpers: baseHelpers(), doc, link: "https://a/#share=1" });
+  const browser = bodyEl.find((n) => n.dataset && n.dataset.tier === "browser");
+  assert.equal(browser.dataset.available, "false");
+  assert.equal(bodyEl.find((n) => n.className === "share-desk-form"), null);
+  assert.match(bodyEl.find((n) => n.className === "share-cmd").textContent, /--listen 127\.0\.0\.1:2222/);
+});
+
+test("R166: app link for the Android guest view, and the in-app card", async () => {
+  const { appShareLink, inNexusApp, mountTcpShare } = await import("./share.mjs");
+  assert.equal(appShareLink("https://a.example/sub/#share=01&node=02&hint=03&hk=SHA256:x+y"),
+    "nexus://share?page=https%3A%2F%2Fa.example%2Fsub%2F#share=01&node=02&hint=03&hk=SHA256:x+y");
+  assert.equal(appShareLink("http://127.0.0.1:8080/#share=01"), "nexus://share?page=http%3A%2F%2F127.0.0.1%3A8080%2F#share=01");
+  for (const bad of ["", "not a url", "https://a.example/#enroll=1", "javascript:alert(1)#share=1", "https://u:p@a.example/#share=1", "https://a.example/?x=1#share=1"]) {
+    assert.equal(appShareLink(bad), "", bad);
+  }
+  assert.equal(inNexusApp("Mozilla/5.0 (Linux; Android 14) Chrome/120 Mobile Safari/537.36 NexusGuest/1"), true);
+  assert.equal(inNexusApp("Mozilla/5.0 Chrome/120"), false);
+
+  const doc = createFakeDoc();
+  const bodyEl = doc.createElement("div");
+  mountTcpShare({ guest: {}, target: { name: "ssh", proto: "ssh", client: "ssh" }, bodyEl, helpers: baseHelpers({}), doc,
+    link: "https://a.example/#share=01", inApp: true });
+  const mobile = bodyEl.find((n) => n.dataset && n.dataset.tier === "mobile");
+  assert.equal(mobile.dataset.available, "true");
+  assert.ok(bodyEl.find((n) => n.className === "muted share-in-app"), "在 App 里说明正在以访客身份打开");
+  assert.equal(bodyEl.find((n) => n.className === "share-app-open"), null, "在 App 里不再给跳转按钮");
 });

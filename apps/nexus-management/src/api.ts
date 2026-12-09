@@ -64,6 +64,11 @@ export interface ServiceHealth {
   source?: string | null;
 }
 
+export type DnsAction = "Allow" | "BlockNxdomain" | "BlockNodata" | { Override: { ips: string[]; ttl: number } };
+export type DnsDecision = "PrivateInternal" | "Default" | { Allowed: { rule_id: string } }
+  | { BlockedNxdomain: { rule_id: string } } | { BlockedNodata: { rule_id: string } }
+  | { Overridden: { rule_id: string; ips: string[]; ttl: number } };
+
 export interface Flow {
   flow_id: number | string;
   observed_at: number | null;
@@ -142,6 +147,96 @@ export interface RuleRemovePreview extends RouteRule {
   remainingCount: number;
   remainingIssues: RuleIssue[];
   resolvedIssueCount: number;
+}
+
+/** 编辑规则的只读预览（R157）：修改前后与冲突变化。 */
+export interface RuleReplacePreview {
+  preview: string;
+  index: number;
+  before: { match: string; outbound: string };
+  match: string;
+  outbound: string;
+  canApply: boolean;
+  issues: RuleIssue[];
+  introducedIssues: RuleIssue[];
+  resolvedIssueCount: number;
+}
+
+/** Vault 页（R157）：只有元数据，永远没有秘密值。 */
+export interface VaultEntryMeta {
+  name: string;
+  version: number;
+  updatedAt: number;
+  devices: string[];
+  /** R138：需本人签名释放；旧版本常驻程序没有该字段时按 false 显示。 */
+  signedRelease?: boolean;
+  /** R138：签名限时放行的上限（毫秒），0 为只能单次放行。 */
+  maxTtlMs?: number;
+}
+
+/** R137：本机登记的签名审批设备。 */
+export interface SignerStatus {
+  signers: { device: string; kind: "strongbox" | "tee" | "software"; kindText: string; label: string; enrolledAt: number }[];
+  allowSoftware: boolean;
+}
+
+/** R137：一张待审批单，标出是否需本人签名。 */
+export interface SignedApprovalRow {
+  id: string;
+  node: string;
+  agent: string;
+  via: string;
+  capability: string;
+  resource: string;
+  detail: string;
+  reason: string | null;
+  deadline: number;
+  signatureRequired: boolean;
+  maxTtlMs: number | null;
+}
+
+export interface VaultOverview {
+  isAdmin: boolean;
+  devices: { name: string; isSelf: boolean }[];
+  entries: VaultEntryMeta[];
+  /** null：本机不是管理设备或读不到 agent 列表。 */
+  agents: { label: string; notAfter: number; grants: { device: string; entry: string }[] }[] | null;
+  rotateNeeded: { device: string; entries: string[] }[] | null;
+  readAt: number | null;
+}
+
+export interface VaultAuditRecord {
+  at: number;
+  via: string;
+  principal: { kind: "device" | "agent" | "web"; label: string };
+  /** 取用（read）或授权变更（grant 新增、revoke 撤销，R157）；旧版本常驻程序没有该字段时按取用显示。 */
+  action?: "read" | "grant" | "revoke";
+  entry: string;
+  /** 授权变更涉及的设备。 */
+  device?: string | null;
+  outcome: "allow" | "deny" | "ask";
+  reason: string | null;
+}
+
+export type Readout<T> = T | { error: string };
+
+/** 网络参数页（R157）。 */
+export interface NetworkSettings {
+  isAdmin: boolean;
+  anchor: Readout<{ url: string | null; rosterVersion: number }>;
+  exit: Readout<{ enabled: boolean }>;
+  runtime: Readout<{
+    observedAt: number;
+    unavailable: string | null;
+    launch: {
+      startedAt: number;
+      version: string;
+      supervisor: string;
+      params: { key: string; value: string }[];
+      pendingRestart: { kind: string; detail: string; nextStep: string | null }[];
+    } | null;
+  }>;
+  readAt: number | null;
 }
 
 export type EnrollmentStatus = "pending" | "approved" | "rejected" | "expired" | "revoked";
@@ -397,8 +492,72 @@ export interface ReachabilityView {
   expires_at: number;
 }
 
+export interface LocalShare {
+  id: string;
+  kind: "drive" | "service" | "terminal" | "tcp";
+  target: string;
+  /** R160、R161：服务分享的协议（网页服务是 http）；文件与终端分享没有。 */
+  proto?: string | null;
+  view_only?: boolean;
+  state: "active" | "expired" | "exhausted" | "revoked";
+  expires_at: number;
+  remaining_uses: number | null;
+}
+
+export interface CreatedShare {
+  id: string; url: string; kind: "service" | "tcp"; target: string; proto: string; view_only: boolean;
+  expires_at: number; max_uses: number | null;
+  /** SSH 服务分享（R164）：创建时读到的主机密钥指纹；读不到时为 null。 */
+  host_key_fingerprint?: string | null;
+}
+
+export interface LocalDnsAnswer {
+  rcode: "ok" | "nxdomain" | "servfail" | "timeout" | "other";
+  addrs: string[];
+  fake_ip: boolean;
+}
+
+export type DnsEdit =
+  | { kind: "add"; id: string; domain: string; action: "allow" | "nxdomain" | "nodata" }
+  | { kind: "add"; id: string; domain: string; action: "override"; address: string; ttl: number }
+  | { kind: "remove"; id: string };
+
+export interface DnsEditPreview {
+  preview: string; id: string; matcher: string; action: DnsAction;
+}
+
+export type HttpDebugRule = { id: string; host: string; enabled: boolean;
+  kind: "map_local" | "fault" | "redirect" | "headers"; status: number | null; editable?: boolean };
+
+export type HttpFaultEdit = { kind: "add"; id: string; host: string; path: string; status: number } | { kind: "remove"; id: string };
+
 type Commands = {
+  unified_route_status: { args: {}; result: { active: boolean; rule_count: number } };
+  unified_route_preview: { args: { plan: string }; result: { dry_run: true; rule_count: number; outlet_count: number; preview?: string } };
+  unified_route_apply: { args: { plan: string; preview: string; confirmed: true }; result: { active: boolean; rule_count: number } };
+  local_recovery_readiness: { args: {}; result: { readiness: {
+    state: "unknown" | "unconfirmed" | "skipped" | "confirmed";
+    generated_at: number | null;
+    checked_at: number | null;
+  } | null } };
+  http_debug_rules: { args: {}; result: { rules: HttpDebugRule[] } };
+  http_fault_preview: { args: { draft: HttpFaultEdit }; result: { preview: string; rule: HttpDebugRule; path: string } };
+  http_fault_apply: { args: { draft: HttpFaultEdit; preview: string }; result: { applied: true } };
+  http_debug_preview: { args: { host: string; path: string }; result: { source: "predicted"; match: HttpDebugRule | null } };
   devices: { args: {}; result: { devices: Device[]; readAt: number | null } };
+  local_shares: { args: {}; result: { shares: LocalShare[] } };
+  local_service_publish: {
+    args: { name: string; port: number; protocol: "http" | "tcp"; confirmed: true };
+    result: { path: string };
+  };
+  local_share_services: { args: {}; result: { services: Service[] } };
+  local_share_create: {
+    args: { service: string; ttl_minutes: number; max_uses: number | null; allow_input: boolean; confirmed: true };
+    result: CreatedShare;
+  };
+  local_share_revoke: { args: { id: string; confirmed: boolean }; result: { id: string; revoked: true } };
+  local_service_registrations: { args: {}; result: { services: { name: string; port: number; protocol: string; revision: string }[] } };
+  local_service_remove: { args: { name: string; revision: string; confirmed: true }; result: { name: string; removed: true } };
   paths: { args: { device: string }; result: { paths: Path[]; readAt: number | null } };
   services: { args: { device: string }; result: { services: Service[]; readAt: number | null } };
   service_health: {
@@ -406,7 +565,15 @@ type Commands = {
     result: { health: ServiceHealth };
   };
   flows: { args: {}; result: { source: "observed"; flows: Flow[] } };
-  route_preview: { args: { target: string }; result: { source: "predicted"; explanation: unknown } };
+  dns_change_preview: { args: { change: DnsEdit }; result: DnsEditPreview };
+  dns_change_apply: { args: { change: DnsEdit; preview: string }; result: { applied: true } };
+  local_dns_probe: {
+    args: { domain: string };
+    result: { probe: { name: string; tun_enabled: boolean; dns_rule: string; route: string; a: LocalDnsAnswer; aaaa: LocalDnsAnswer } };
+  };
+  dns_rules: { args: {}; result: { rules: { id: string; matcher: string; action: DnsAction }[] } };
+  dns_explain: { args: { domain: string }; result: { source: "predicted"; result: DnsDecision } };
+  route_preview: { args: { target: string; app?: string }; result: { source: "predicted"; explanation: unknown; layer?: "hard" | "app_domain" | "app_default" | "global" } };
   route_audit: { args: {}; result: { source: "predicted"; audit: { issues: RuleIssue[] } } };
   routes: { args: {}; result: { rules: RouteRule[] } };
   route_default: { args: {}; result: { outbound: string; raw: unknown } };
@@ -438,12 +605,35 @@ type Commands = {
   managed_operation: { args: { device: string; operation_id: string }; result: { operation: PolicyOperation } };
   managed_policy_pending: { args: {}; result: { pending: PendingPolicyConfirmation | null } };
   managed_policy_status: { args: {}; result: { policy_status: PolicyStatus } };
+  android_vpn_capture_protection: { args: {}; result: { always_on: boolean | null; lockdown: boolean | null } };
   managed_policy_confirm: {
     args: { publisher: string; operation_id: string; approve: boolean };
     result: { operation: PolicyOperation };
   };
   managed_grants: { args: {}; result: { grants: ManagementGrant[] } };
   managed_grant_set: { args: { device: string; scopes: ManagementScope[] }; result: { grants?: ManagementGrant[]; ok?: true } };
+  rule_replace_preview: { args: { index: number; rule: RuleDraft }; result: RuleReplacePreview };
+  rule_replace: { args: { index: number; rule: RuleDraft; preview: string }; result: { total: number; audit: { issues: RuleIssue[] } } };
+  vault_overview: { args: {}; result: VaultOverview };
+  vault_audit: { args: {}; result: { records: VaultAuditRecord[]; readAt: number | null } };
+  vault_remove: { args: { name: string; expected: string }; result: { ok: true; name: string } };
+  vault_grant_set: {
+    args: { name: string; devices: string[]; version: number; expected: string };
+    result: VaultEntryMeta;
+  };
+  signer_status: { args: {}; result: SignerStatus };
+  signer_remove: { args: { device: string; expected: string }; result: SignerStatus };
+  signed_approvals: { args: {}; result: { approvals: SignedApprovalRow[]; unreachable: string[] } };
+  vault_policy_set: {
+    args: { name: string; signed: boolean; max_ttl_ms: number; version: number; expected: string };
+    result: { name: string; version: number; updatedAt: number; devices: string[]; signedRelease: boolean; maxTtlMs: number };
+  };
+  network_settings: { args: {}; result: NetworkSettings };
+  network_anchor_set: {
+    args: { url: string | null; confirmed: boolean };
+    result: { url: string | null; rosterVersion: number; pushed: number; unreachable: string[] };
+  };
+  network_exit_set: { args: { enabled: boolean; confirmed: boolean }; result: { enabled: boolean } };
   enrollment_invite: {
     args: { ttl_secs?: number | null; discovery_url?: string | null };
     result: EnrollmentInviteResult;
@@ -453,6 +643,25 @@ type Commands = {
     result: EnrollmentRequestResult;
   };
   enrollment_status: { args: { request_id?: string | null }; result: EnrollmentRequestResult };
+  enrollment_grants: {
+    args: {};
+    result: { grants: { device_id: string; device: string; expires_at: number }[] };
+  };
+  enrollment_grant_set: {
+    args: { device_id: string; days: number | null; confirmed: boolean };
+    result: { grants: { device_id: string; device: string; expires_at: number }[] };
+  };
+  android_enrollment_notice_enable: { args: { signer: string }; result: { enabled: boolean } };
+  android_enrollment_notice_disable: { args: {}; result: { enabled: boolean } };
+  android_enrollment_notice_status: { args: {}; result: { enabled: boolean } };
+  enrollment_approver_inbox: {
+    args: { signer: string };
+    result: { grant_expires_at: number; pending: { request_id: string; device: string; platform: string; fingerprint: string; expires_at: number }[] };
+  };
+  enrollment_approver_submit: {
+    args: { signer: string; request_id: string; approve: boolean; sas: string | null };
+    result: { request_id: string; approved: boolean; delivered: boolean };
+  };
   enrollment_list: { args: {}; result: EnrollmentListResult };
   enrollment_approve: { args: { request_id: string; name?: string | null }; result: EnrollmentDecisionResult };
   enrollment_reject: { args: { request_id: string; reason?: string | null }; result: EnrollmentDecisionResult };
@@ -534,7 +743,143 @@ type Commands = {
     result: ConnectivityChangedResult;
   };
   connectivity_reachability: { args: {}; result: { entries: ReachabilityView[]; readAt?: number | null } };
+  question_list: { args: {}; result: { questions: HumanQuestion[]; unreachable: string[]; readAt: number | null } };
+  question_answer: {
+    args: { node: string; id: string; reply: QuestionReply };
+    result: { node: string; id: string; outcome: "answered" | "declined"; declined: boolean };
+  };
+  recovery_shares_overview: { args: {}; result: RecoverySharesOverview };
+  recovery_shares_create: {
+    args: { threshold: number; to: string[]; replaces: string | null; confirmed: boolean };
+    result: RecoverySharesCreated;
+  };
+  recovery_shares_decide: {
+    args: { id: string; requester: string; release: boolean; confirmed: boolean };
+    result: { id: string; released: boolean; requests: ShareRequest[] };
+  };
+  inbox_list: { args: {}; result: InboxView };
+  sensor_status: { args: {}; result: SensorStatus };
+  sensor_set: { args: { kind: SensorKindName; enabled: boolean; agents: string[] }; result: SensorStatus };
+  inbox_decide: {
+    args: { node: string; id: string; decision: InboxDecision };
+    result: { node: string; id: string; outcome: string; until: number | null };
+  };
+  terminal_watch: {
+    args: { device: string; session: string };
+    result: { handle: string; device: string; session: string; readOnly: true };
+  };
 };
+
+/** agent 收件箱（R140）：各设备上本机有权看到的内容。 */
+export interface InboxView {
+  approvals: InboxApproval[];
+  questions: HumanQuestion[];
+  sessions: InboxSession[];
+  recent: InboxOutcome[];
+  /** 本机不是这些设备的审批设备：看不到它们的单子、问题和结局。 */
+  notApprover: string[];
+  unreachable: string[];
+  /** 协议较旧的设备：只取到了单子与问题。 */
+  outdated: string[];
+  readAt: number | null;
+}
+
+export interface InboxApproval {
+  id: string;
+  node: string;
+  agent: string;
+  via: string;
+  capability: string;
+  resource: string;
+  detail: string;
+  reason: string | null;
+  createdAt: number;
+  deadline: number;
+  /** R141：手机传感器的审批单，只能单次放行或拒绝。 */
+  perCall?: boolean;
+}
+
+export interface InboxSession {
+  node: string;
+  name: string;
+  agent: string;
+  clients: number;
+  cols: number;
+  rows: number;
+  createdAt: number;
+}
+
+export interface InboxOutcome {
+  kind: "approval" | "question";
+  id: string;
+  node: string;
+  agent: string;
+  summary: string;
+  outcome: string;
+  at: number;
+}
+
+export type InboxDecision = { kind: "once" } | { kind: "ttl" } | { kind: "deny"; note: string };
+
+
+/** 持片设备上的一条放片请求（R162/R165）。 */
+export interface ShareRequest {
+  id: string;
+  requester: string;
+  requestedAt: number;
+  state: "pending" | "released" | "denied";
+}
+
+/** 管理界面的恢复分片页（R165）：不含分片本身。 */
+export interface RecoverySharesOverview {
+  admin: boolean;
+  distribution: {
+    setId: string;
+    threshold: number;
+    total: number;
+    placed: number;
+    createdAt: number;
+    stale: boolean;
+    /** online 为 null：名册里没读到这台设备的在线情况（未知）。 */
+    holders: { name: string; placed: boolean; online: boolean | null }[];
+    nextStep: string | null;
+  } | null;
+  held: { setId: string; index: number; threshold: number; total: number; receivedAt: number; stale: boolean } | null;
+  pendingRequests: number;
+  requests: ShareRequest[];
+  candidates: { name: string; online: boolean }[];
+  readAt: number | null;
+}
+
+export interface RecoverySharesCreated {
+  setId: string;
+  threshold: number;
+  total: number;
+  placed: number;
+  failed: { device: string; reason: string }[];
+  oldNotDropped: string[];
+  nextStep: string | null;
+}
+
+/** agent 提给本人的问题（R139）。 */
+export interface HumanQuestion {
+  id: string;
+  node: string;
+  agent: string;
+  type: "confirm" | "single" | "multi" | "text";
+  prompt: string;
+  options: string[];
+  reason: string | null;
+  createdAt: number;
+  deadline: number;
+}
+
+export type QuestionReply =
+  | { kind: "confirm"; value: boolean }
+  | { kind: "single"; index: number }
+  | { kind: "multi"; indices: number[] }
+  | { kind: "text"; text: string }
+  | { kind: "decline"; note: string };
 
 type Message = { kind: "query" | "open"; request: object; id?: number };
 type OpenResult = { address: string; launched: boolean; note?: string };
@@ -583,16 +928,51 @@ function androidRequest<T>(message: Message): Promise<T> {
   });
 }
 
+/**
+ * R158：由 `nexus ui` 提供页面时，服务端在 index.html 里注入这个标记，页面改走同源 HTTP 接口。
+ * 会话凭据是 HttpOnly Cookie，页面脚本读不到，也不在任何地方保存令牌。
+ */
+export function isHeadlessUi() {
+  return document.querySelector('meta[name="nexus-transport"]')?.getAttribute("content") === "http";
+}
+
+async function httpQuery<T>(request: object): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch("/api/query", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(request),
+    });
+  } catch {
+    throw { code: "ui_unreachable", message: "连不上 nexus ui：它可能已经在主机终端被结束" };
+  }
+  if (response.status === 401) {
+    throw { code: "ui_session", message: "会话已失效：请在主机终端重新运行 nexus ui，用新打印的登录链接打开" };
+  }
+  const reply = await response.json().catch(() => null) as { ok: boolean; data?: T; error?: unknown } | null;
+  if (!reply) throw { code: "ui_bad_reply", message: `管理接口回应无法识别（HTTP ${response.status}）` };
+  if (reply.ok) return reply.data as T;
+  throw reply.error;
+}
+
 export function query<K extends keyof Commands>(
   operation: K,
   args: Commands[K]["args"],
 ): Promise<Commands[K]["result"]> {
   const request = { operation, ...args };
-  return isTauri() ? invoke("management_query", { request }) : androidRequest({ kind: "query", request });
+  if (isTauri()) return invoke("management_query", { request });
+  if (isHeadlessUi()) return httpQuery(request);
+  return androidRequest({ kind: "query", request });
 }
 
 export function openService(device: string, service: string): Promise<OpenResult> {
   const request = { device, service };
+  if (isHeadlessUi()) {
+    // 无头主机上打开服务会在主机上开端口，浏览器那边用不上；提示改用命令行。
+    return Promise.reject({ code: "unsupported", message: `无头网页入口不能直接打开服务：请在你的电脑上运行 nexus open ${device}/${service}` });
+  }
   return isTauri()
     ? invoke("management_open_service", request)
     : androidRequest({ kind: "open", request });
@@ -604,4 +984,21 @@ export function errorText(error: unknown) {
     return error.message;
   }
   return typeof error === "string" ? error : "操作未完成";
+}
+
+/** 手机传感器（R141）。 */
+export type SensorKindName = "photo" | "audio" | "location";
+
+export interface SensorKindStatus {
+  kind: SensorKindName;
+  enabled: boolean;
+  agents: string[];
+  /** 手机 App 最近报告这一项能采集。 */
+  available: boolean;
+}
+
+export interface SensorStatus {
+  kinds: SensorKindStatus[];
+  hostOnline: boolean;
+  active: { id: string; kind: SensorKindName; maxMs: number; agent: string; via: string; taken: boolean } | null;
 }

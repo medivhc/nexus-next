@@ -14,12 +14,21 @@ pub mod drive;
 pub mod enrollment;
 pub mod launch;
 pub mod management;
+mod management_settings;
+mod management_questions;
+mod management_recovery;
+pub mod management_inbox;
+mod management_signed;
+mod management_sensors;
 pub mod proxy_engine;
+pub mod share_guest;
 pub mod terminal_bridge;
+pub mod ui_server;
 #[cfg(target_os = "linux")]
 mod linux_management;
 mod managed_cli;
 mod connectivity_cli;
+pub mod recovery_shares_cli;
 pub mod gateway_beacon;
 pub mod tun;
 pub mod upgrade;
@@ -65,6 +74,8 @@ pub const EXIT_UNREACHABLE: i32 = 108;
 pub const EXIT_NOT_FOUND: i32 = 109;
 /// 对方（或本机）的版本太旧，不认识这个请求或回应（M7.1）。
 pub const EXIT_VERSION: i32 = 110;
+/// `nexus ask-human`：本人拒答（R139）。
+pub const EXIT_DECLINED: i32 = 111;
 /// `nexus exec` 的命令因超时被终止（与 timeout(1) 一致）。
 pub const EXIT_TIMED_OUT: i32 = 124;
 /// `nexus exec` 的命令因输出超过上限被终止。
@@ -96,6 +107,10 @@ pub struct Cli {
 // 命令行只解析一次，变体大小不重要。
 #[allow(clippy::large_enum_variant)]
 mod service_health;
+mod signed_approval_cli;
+pub mod sensor_cli;
+pub mod push_wake_cli;
+pub use signed_approval_cli::SignerCmd;
 pub use service_health::ServiceCmd;
 
 #[derive(Subcommand, Debug)]
@@ -183,9 +198,23 @@ pub enum Cmd {
         json: bool,
     },
     /// 管理设备丢了：在网络里的另一台设备上输入建网时的恢复码，让这台设备成为管理设备
+    ///
+    /// 或者 `--from-shares`（R162）：向持片设备收集恢复分片（每片要持片设备主人确认），凑齐阈值后接管，
+    /// 并在同一步轮换根密钥（作废全部旧分片）、生成新恢复码；和 rotate-root 一样，终端里要求回填确认，
+    /// 脚本或带 --json 运行时必须显式加 --skip-recovery-check。
     Recover {
         /// `nexus init` 输出的恢复码（空格和 - 忽略，不区分大小写）
-        code: String,
+        #[arg(required_unless_present = "from_shares")]
+        code: Option<String>,
+        /// 从持片设备收集恢复分片来接管（见 `nexus recovery shares`）
+        #[arg(long, conflicts_with = "code")]
+        from_shares: bool,
+        /// 收集时最多等这么多秒（每 2 秒再问一次）；不给只问一轮
+        #[arg(long, value_name = "秒", requires = "from_shares")]
+        wait: Option<u64>,
+        /// 不做新恢复码的抄写校验（非交互/自动化运行 --from-shares 时必须显式给出）
+        #[arg(long, requires = "from_shares")]
+        skip_recovery_check: bool,
         #[arg(long)]
         json: bool,
     },
@@ -257,20 +286,27 @@ pub enum Cmd {
     ///
     /// 例：nexus publish web --port 8080 --proto http --env OPENAI_BASE_URL=http://{addr}/v1
     ///
+    /// 一台主机多端口的应用（如 Sunshine/Moonlight）发布成端口组：
+    /// nexus publish moonlight --ports 47984/tcp,47989/tcp,48010/tcp,47998-48000/udp
+    /// 别的设备经完整节点或 Android VPN 按 <本机>.internal:<端口> 访问，只放行组里的端口。
+    ///
     /// 你自己的设备默认可以使用；agent 和网页登录需要授权 svc.connect@<设备>/svc/<名字>。
-    /// 使用方：nexus connect <设备>/<名字>。
+    /// 使用方：nexus connect <设备>/<名字>（端口组加 --port <端口>）。
     Publish {
-        /// 服务的名字（字母、数字、- 和 _）
+        /// 服务或端口组的名字（字母、数字、- 和 _）
         name: String,
         /// 服务在本机监听的端口
-        #[arg(long)]
-        port: u16,
+        #[arg(long, required_unless_present = "ports", conflicts_with = "ports")]
+        port: Option<u16>,
+        /// 发布成多端口服务组（R159）：逗号分隔，写成 <端口>/tcp、<端口>/udp 或 <起>-<止>/udp，可以写多次；每组最多 128 个端口
+        #[arg(long, value_name = "端口/协议,…", conflicts_with_all = ["proto", "env"])]
+        ports: Vec<String>,
         /// 服务在本机监听的地址
         #[arg(long, default_value = "127.0.0.1")]
         host: std::net::IpAddr,
-        /// 协议，告诉使用方怎么用：tcp、http，udp（经完整节点按名字访问，M11.5），远程桌面是 vnc 或 rdp
-        #[arg(long, default_value = "tcp")]
-        proto: String,
+        /// 协议，告诉使用方怎么用：tcp、http，udp（经完整节点按名字访问，M11.5），远程桌面是 vnc 或 rdp，SSH 服务是 ssh（临时分享后访客可在浏览器里开 SSH 终端，R164）
+        #[arg(long)]
+        proto: Option<String>,
         /// 使用方需要的环境变量，值里的 {addr} 换成使用方访问服务的地址；可以写多次
         #[arg(long, value_name = "名字=值")]
         env: Vec<String>,
@@ -288,12 +324,23 @@ pub enum Cmd {
     /// 例：nexus connect home/web --listen 127.0.0.1:8080
     ///
     /// 不需要任何密钥：目标设备按你的身份判定。
+    ///
+    /// 访客（不在网络里）用临时分享链接连原始 TCP 服务（R161）：
+    /// nexus connect --share '<分享链接>' --listen 127.0.0.1:2222
+    /// 链接只授权到那一个服务，有效期、次数、撤销由分享设备判定；不需要常驻程序。
     Connect {
         /// <设备>/<服务>
-        target: String,
+        #[arg(required_unless_present = "share", conflicts_with = "share")]
+        target: Option<String>,
+        /// 端口组里的一个 TCP 端口（R159）；此时 target 写 <设备>/<端口组>
+        #[arg(long)]
+        port: Option<u16>,
         /// 在本机这个地址上监听，每个连接各自接到服务
         #[arg(long, value_name = "地址:端口")]
         listen: Option<String>,
+        /// 临时分享链接（https://…/#share=… 或 nexus://share#share=…）：以访客身份连到被分享的服务
+        #[arg(long, value_name = "分享链接")]
+        share: Option<String>,
     },
     /// 在本机浏览器里打开一个设备发布的网页服务，直到按 Ctrl-C
     ///
@@ -422,6 +469,39 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: ApprovalCmd,
     },
+    /// 以 agent 身份向本人提一个问题，等到回答（R139）
+    ///
+    /// 需要询问授权（签发时 --grant human.ask@<设备>）。问题挂在本机，出现在本机的审批设备上
+    /// （nexus questions、网页节点、管理页「agent 提问」、Android 通知）。退出码：0 已回答，111 拒答，
+    /// 124 超时（超时不是任何一个选项），105 没有询问授权或授权已撤销。回答只是数据，不构成任何授权。
+    AskHuman {
+        /// 题目（最长 500 字符）
+        prompt: String,
+        /// 题型：confirm（是/否）、single（单选）、multi（多选）、text（短文本）
+        #[arg(long = "type", value_name = "题型", default_value = "confirm")]
+        kind: String,
+        /// 单选、多选的一个选项；写 2 到 10 次
+        #[arg(long = "option", value_name = "选项")]
+        options: Vec<String>,
+        /// 最多等多久，例如 90s、5m（默认 2m，范围 1s 到 10m）
+        #[arg(long, value_name = "时长")]
+        timeout: Option<String>,
+        /// 只让这台审批设备看到和回答
+        #[arg(long, value_name = "设备")]
+        to: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// agent 收件箱（R140）：各设备上本机有权看到的待审批单、待回答的问题、agent 正在运行的终端会话和最近的结局
+    Inbox {
+        #[arg(long)]
+        json: bool,
+    },
+    /// 查看和回答 agent 提给本人的问题（R139）
+    Questions {
+        #[command(subcommand)]
+        cmd: QuestionsCmd,
+    },
     /// 查看本机的审计记录：经过本机的每次访问，包括被拒绝的
     Audit {
         /// 只显示最近的这么多条
@@ -435,6 +515,16 @@ pub enum Cmd {
     /// 提供设备/服务发现、命令执行、终端会话、工作区读写与提交、路径/路由诊断和审计查询工具。
     /// 带 --agent 或 NEXUS_AGENT 时，所有工具都以该 agent 的身份执行。
     Mcp,
+    /// 手机传感器（R141）：agent 按次借用手机拍照、短录音、单次定位；手机上逐项开放、每次本人放行
+    Sensor {
+        #[command(subcommand)]
+        cmd: sensor_cli::SensorCmd,
+    },
+    /// 审批与询问的推送唤醒（R136，UnifiedPush）：手机是审批设备时登记推送，App 不在运行时也能被唤醒
+    Push {
+        #[command(subcommand)]
+        cmd: push_wake_cli::PushCmd,
+    },
     /// 访问网页节点发布的硬件能力（摄像头、麦克风、位置，M8.3）
     Hw {
         #[command(subcommand)]
@@ -464,6 +554,19 @@ pub enum Cmd {
     Recovery {
         #[command(subcommand)]
         cmd: RecoveryCmd,
+    },
+    /// 在本机 127.0.0.1 上打开网页管理界面（R158），给没有桌面的主机用；和桌面版是同一套界面。
+    ///
+    /// 每次启动生成新的随机令牌，只在这里打印一次登录链接，用过即失效；按 Ctrl-C 结束后会话失效。
+    /// 远程主机：ssh -L <端口>:127.0.0.1:<端口> 主机（两端端口相同），再在本地浏览器打开链接。
+    /// 不能以 agent 身份运行。
+    Ui {
+        /// 监听地址，只能是本机回环地址；端口 0 表示自动挑选
+        #[arg(long, value_name = "地址:端口", default_value = "127.0.0.1:0")]
+        listen: String,
+        /// 管理界面页面所在目录（含 index.html），默认找 NEXUS_UI_DIR 或可执行文件旁的 share/nexus/management
+        #[arg(long, value_name = "目录")]
+        dir: Option<PathBuf>,
     },
     /// 登记、列出、撤销用于网页登录的通行密钥
     Web {
@@ -638,6 +741,44 @@ pub enum DeviceCmd {
 }
 
 #[derive(Subcommand, Debug)]
+pub enum QuestionsCmd {
+    /// 列出等待回答的问题；不给 --node 时问遍所有在线设备
+    Ls {
+        #[arg(long, value_name = "设备")]
+        node: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 回答一个问题：确认题用 --yes 或 --no，单选、多选用 --choose（选项文字或从 1 开始的序号），短文本用 --text
+    Answer {
+        id: String,
+        #[arg(long, value_name = "设备")]
+        node: Option<String>,
+        #[arg(long, conflicts_with_all = ["no", "choose", "text"])]
+        yes: bool,
+        #[arg(long, conflicts_with_all = ["choose", "text"])]
+        no: bool,
+        #[arg(long, value_name = "选项", conflicts_with = "text")]
+        choose: Vec<String>,
+        #[arg(long, value_name = "文本")]
+        text: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 拒答一个问题：agent 得到 declined 和说明
+    Decline {
+        id: String,
+        #[arg(long, value_name = "设备")]
+        node: Option<String>,
+        /// 给 agent 的说明（最长 256 字符）
+        #[arg(long, value_name = "说明", default_value = "")]
+        note: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 pub enum ApprovalCmd {
     /// 列出等待裁决的审批单；不给 --node 时问遍所有在线设备
     Ls {
@@ -654,6 +795,9 @@ pub enum ApprovalCmd {
         /// 限时放行的有效期，例如 10m、1h（也可以写 --remember）
         #[arg(long, visible_alias = "remember", value_name = "时长")]
         ttl: Option<String>,
+        /// 仅测试：用这个软件密钥文件扮演签名审批设备签名（R137；真实的签名在手机上用生物识别完成）
+        #[arg(long = "sign-key", value_name = "文件")]
+        sign_key: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -668,6 +812,9 @@ pub enum ApprovalCmd {
         /// 记住这次拒绝，例如 10m：期内同一 agent 对同一能力和资源的请求直接拒绝，不再弹审批单
         #[arg(long, value_name = "时长")]
         remember: Option<String>,
+        /// 仅测试：用这个软件密钥文件扮演签名审批设备签名（R137）
+        #[arg(long = "sign-key", value_name = "文件")]
+        sign_key: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -687,6 +834,11 @@ pub enum ApprovalCmd {
         who: Option<String>,
         #[arg(long)]
         json: bool,
+    },
+    /// 签名审批设备（R137）：需本人签名的审批单只接受登记的手机用硬件密钥签过名的裁决
+    Signer {
+        #[command(subcommand)]
+        cmd: SignerCmd,
     },
     /// 查看或设置本机的审批超时（默认 45s，范围 1s 到 10m）
     Timeout {
@@ -747,9 +899,14 @@ pub enum ShareCmd {
         /// 分享工作区里的文件或目录，格式 <工作区>:/<路径>
         #[arg(long, value_name = "工作区:/路径")]
         drive: Option<String>,
-        /// 分享本机已发布的网页服务（--proto http）
+        /// 分享本机已发布的服务：网页服务（--proto http）在访客页面里打开；其他 TCP 服务（vnc、ssh、rdp、tcp 等，R160、R161）
+        /// 访客在浏览器里看 VNC（默认只读观看）、开 SSH 终端（--proto ssh 的服务，R164，输出主机密钥指纹供核对），
+        /// 或用 nexus connect --share 在桌面上连接；UDP 服务暂不能分享
         #[arg(long, value_name = "服务名")]
         service: Option<String>,
+        /// 允许访客操作被分享的 VNC 远程桌面（键盘、鼠标、剪贴板）；不加时分享设备拦下这些输入，只能观看
+        #[arg(long, requires = "service")]
+        allow_input: bool,
         /// 分享本机正在运行的终端会话（访客只读观看）
         #[arg(long, value_name = "会话名")]
         terminal: Option<String>,
@@ -788,6 +945,11 @@ pub enum RecoveryCmd {
         #[arg(long)]
         json: bool,
     },
+    /// 恢复码门限分片（R162）：分发、查看就位、持片设备放片确认
+    Shares {
+        #[command(subcommand)]
+        cmd: recovery_shares_cli::SharesCmd,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -802,6 +964,23 @@ pub enum VaultCmd {
         /// 允许持有并读取该条目的设备名（可写多次；管理设备默认包含）
         #[arg(long = "device", value_name = "设备名")]
         devices: Vec<String>,
+        /// 需本人签名释放（R138）：agent 每次读取都要在登记的手机上签名放行；不给时沿用条目原来的设置
+        #[arg(long)]
+        signed: bool,
+        /// 签名限时放行的上限，例如 10m；不给或 once 为只能单次放行（只和 --signed 一起用）
+        #[arg(long = "max-ttl", value_name = "时长", requires = "signed")]
+        max_ttl: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 设置一条秘密的释放策略（R138，管理设备）：--signed on 时 agent 每次读取都要本人签名放行
+    Policy {
+        name: String,
+        #[arg(long, value_parser = ["on", "off"])]
+        signed: String,
+        /// 签名限时放行的上限，例如 10m；不给或 once 为只能单次放行
+        #[arg(long = "max-ttl", value_name = "时长")]
+        max_ttl: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -1119,6 +1298,29 @@ pub enum RouteCmd {
         #[command(subcommand)]
         cmd: RouteAppCmd,
     },
+    /// 预览 Nexus 统一分流；只读本地 JSON，不修改已启用规则，也不拨号
+    PreviewUnified {
+        /// 含 rules 字符串列表和 fixed_socks5 绑定列表的 JSON 文件
+        file: std::path::PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 显式启用本机统一分流，替换未命中显式规则时的公网出站。
+    EnableUnified {
+        file: std::path::PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 恢复本机原有的公网默认出站。不会删除普通规则。
+    DisableUnified {
+        #[arg(long)]
+        json: bool,
+    },
+    /// 查看统一分流是否启用，不对代理监听做健康检查。
+    UnifiedStatus {
+        #[arg(long)]
+        json: bool,
+    },
     /// 从 Clash / Mihomo YAML 规则子集导入并输出审计报告（N1）
     Import {
         /// 规则文件路径
@@ -1422,11 +1624,15 @@ pub enum AgentCmd {
         #[arg(long)]
         label: String,
         /// 授权条目，格式 能力@资源，例如 term.exec@home；可重复
-        #[arg(long = "grant", value_name = "能力@资源", required_unless_present = "asks")]
+        #[arg(long = "grant", value_name = "能力@资源", required_unless_present_any = ["asks", "signs"])]
         grants: Vec<String>,
         /// 需本人即时批准的授权条目（M12.1），格式同 --grant；命中时生成审批单等待裁决，可重复
         #[arg(long = "ask", value_name = "能力@资源")]
         asks: Vec<String>,
+        /// 需本人签名确认的授权条目（R137），格式同 --grant：每次都要在登记的签名审批设备（手机）上通过强生物识别、
+        /// 由硬件密钥签名放行；比 --grant 和 --ask 都严格。旧版本设备按不匹配拒绝。可重复
+        #[arg(long = "sign", value_name = "能力@资源")]
+        signs: Vec<String>,
         /// 有效期，例如 30m、4h、7d
         #[arg(long, value_name = "时长")]
         ttl: String,
@@ -1708,6 +1914,22 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             return connectivity_cli::run(connectivity_cli::Op::JoinVia(via.clone()), *json, ctl, sink).await
         }
         Cmd::Manage { cmd, json } => return managed_cli::run(cmd, *json, ctl, sink).await,
+        Cmd::AskHuman { prompt, kind, options, timeout, to, json } => {
+            return ask_human(ctl, prompt, kind, options, timeout.as_deref(), to.clone(), *json, sink).await
+        }
+        Cmd::Inbox { json } => (CtlRequest::Inbox, *json),
+        Cmd::Questions { cmd: QuestionsCmd::Ls { node, json } } => (CtlRequest::QuestionList { node: node.clone() }, *json),
+        Cmd::Questions { cmd: QuestionsCmd::Decline { id, node, note, json } } => (
+            CtlRequest::QuestionAnswer {
+                node: node.clone(),
+                id: id.clone(),
+                reply: nexus_core_proto::question::Reply::Decline { note: note.clone() },
+            },
+            *json,
+        ),
+        Cmd::Questions { cmd: QuestionsCmd::Answer { id, node, yes, no, choose, text, json } } => {
+            return question_answer(ctl, id, node.clone(), *yes, *no, choose, text.as_deref(), *json, sink).await
+        }
         Cmd::Path { device, json } => (CtlRequest::Paths { device: device.clone() }, *json),
         Cmd::Upgrade { status: true, json, .. } => (CtlRequest::UpgradeStatus, *json),
         Cmd::Upgrade { rollback: true, json, .. } => (CtlRequest::UpgradeRollback, *json),
@@ -1738,7 +1960,9 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         }
         Cmd::Status { node: Some(n), json } => (CtlRequest::RemoteStatus { node: n.clone() }, *json),
         // 这里是非交互的入口（交互式见 run_recovery_interactive）：抄写校验必须显式跳过（R144）。
-        Cmd::Init { skip_recovery_check: false, .. } | Cmd::RotateRoot { skip_recovery_check: false, .. } => {
+        Cmd::Init { skip_recovery_check: false, .. }
+        | Cmd::RotateRoot { skip_recovery_check: false, .. }
+        | Cmd::Recover { from_shares: true, skip_recovery_check: false, .. } => {
             let fix = skip_recovery_fix(cmd);
             let line = json!({
                 "error": "recovery_check_required",
@@ -1749,7 +1973,9 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             return EXIT_USAGE;
         }
         Cmd::Init { name, json, .. } => (CtlRequest::Init { name: name.clone() }, *json),
-        Cmd::Recover { code, json } => (CtlRequest::Recover { code: code.clone() }, *json),
+        Cmd::Recover { from_shares: true, wait, json, .. } => return recovery_shares_cli::run_recover(*wait, *json, ctl, sink).await,
+        Cmd::Recover { code, json, .. } => (CtlRequest::Recover { code: code.clone().unwrap_or_default() }, *json),
+        Cmd::Recovery { cmd: RecoveryCmd::Shares { cmd } } => return recovery_shares_cli::run_shares(cmd, ctl, sink).await,
         Cmd::RotateRoot { json, .. } => (CtlRequest::RootRotate, *json),
         Cmd::Recovery { cmd: RecoveryCmd::Confirm { json } } => {
             let mut buf = Vec::new();
@@ -1770,7 +1996,17 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             Ok(request) => request,
             Err(message) => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", message),
         },
-        Cmd::Publish { name, port, host, proto, env, json } => {
+        Cmd::Publish { name, ports, host, json, .. } if !ports.is_empty() => {
+            match nexus_net_core::port_group::parse_ports(ports.iter().map(String::as_str)) {
+                Ok(ports) => (CtlRequest::PublishGroup { name: name.clone(), host: *host, ports }, *json),
+                Err(message) => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &message),
+            }
+        }
+        Cmd::Publish { name, port, host, proto, env, json, .. } => {
+            let Some(port) = port else {
+                return fail(sink, EXIT_INVALID_INPUT, "invalid_input", "需要 --port（服务）或 --ports（端口组）");
+            };
+            let proto = proto.clone().unwrap_or_else(|| "tcp".into());
             let mut pairs = Vec::new();
             for kv in env {
                 match kv.split_once('=') {
@@ -1779,16 +2015,18 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 }
             }
             let addr = std::net::SocketAddr::new(*host, *port);
-            (CtlRequest::Publish { name: name.clone(), addr, proto: proto.clone(), env: pairs }, *json)
+            (CtlRequest::Publish { name: name.clone(), addr, proto, env: pairs }, *json)
         }
         Cmd::Unpublish { name, json } => (CtlRequest::Unpublish { name: name.clone() }, *json),
-        Cmd::Connect { target, listen } => {
+        Cmd::Connect { share: Some(link), listen, .. } => return Box::pin(share_guest::run(link, listen.as_deref(), sink)).await,
+        Cmd::Connect { target, listen, port, .. } => {
+            let target = target.as_deref().unwrap_or_default();
             let Some((node, name)) = target.split_once('/').filter(|(n, s)| !n.is_empty() && !s.is_empty()) else {
                 return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &format!("服务的路径应为 <设备>/<服务>：{target}"));
             };
             return match listen {
-                None => connect_stdio(ctl, node, name, stdin, sink).await,
-                Some(addr) => connect_listen(ctl, node, name, addr, sink).await,
+                None => connect_stdio(ctl, node, name, *port, stdin, sink).await,
+                Some(addr) => connect_listen(ctl, node, name, *port, addr, sink).await,
             };
         }
         Cmd::Route { cmd: RouteCmd::Add { domain, domain_exact, cidr, reject, via, adaptive, socks5, policy, json, .. } } => {
@@ -1877,6 +2115,37 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         }
         Cmd::Route { cmd: RouteCmd::App { cmd: RouteAppCmd::Ls { json } } } => (CtlRequest::RouteAppList, *json),
         Cmd::Route { cmd: RouteCmd::App { cmd: RouteAppCmd::Rm { index, json } } } => (CtlRequest::RouteAppRm { index: *index }, *json),
+        Cmd::Route { cmd: RouteCmd::EnableUnified { file, json } } => {
+            let input = match read_unified_input(file) {
+                Ok(input) => input,
+                Err(reason) => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &reason),
+            };
+            (CtlRequest::UnifiedRoutesSet { input: Some(input) }, *json)
+        }
+        Cmd::Route { cmd: RouteCmd::DisableUnified { json } } => (CtlRequest::UnifiedRoutesSet { input: None }, *json),
+        Cmd::Route { cmd: RouteCmd::UnifiedStatus { json } } => (CtlRequest::UnifiedRoutesStatus, *json),
+        Cmd::Route { cmd: RouteCmd::PreviewUnified { file, json } } => {
+            let plan = match preview_unified_route(file) {
+                Ok(plan) => plan,
+                Err(reason) => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &reason),
+            };
+            if *json {
+                sink.out(doc(json!({
+                    "schema": JSON_SCHEMA,
+                    "dry_run": true,
+                    "active": false,
+                    "outbound_verified": false,
+                    "rules": plan.rules,
+                    "default": plan.default,
+                })).as_bytes());
+            } else {
+                sink.out(format!(
+                    "预览：接受 {} 条规则；默认出站 {:?}。未启用，未验证代理监听。\n",
+                    plan.rules.len(), plan.default,
+                ).as_bytes());
+            }
+            return 0;
+        }
         Cmd::Route { cmd: RouteCmd::Import { file, via, socks5, replace, dry_run, json } } => {
             let text = match std::fs::read_to_string(file) {
                 Ok(t) => t,
@@ -2038,10 +2307,10 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             };
         }
         Cmd::Mcp => return mcp(ctl, stdin, sink).await,
-        Cmd::SshConfig | Cmd::SshProxy { .. } | Cmd::SessionHold { .. } | Cmd::ProtocolVersion | Cmd::Web { cmd: WebCmd::Serve { .. } } => {
+        Cmd::SshConfig | Cmd::SshProxy { .. } | Cmd::SessionHold { .. } | Cmd::ProtocolVersion | Cmd::Ui { .. } | Cmd::Web { cmd: WebCmd::Serve { .. } } => {
             return fail(sink, EXIT_USAGE, "usage", "这条命令只能由 nexus 程序直接运行")
         }
-        Cmd::Agent { cmd: AgentCmd::Issue { label, grants, asks, ttl, json, .. } } => {
+        Cmd::Agent { cmd: AgentCmd::Issue { label, grants, asks, signs, ttl, json, .. } } => {
             let Some(ttl_ms) = parse_ttl(ttl) else {
                 return fail(sink, EXIT_USAGE, "usage", &format!("--ttl 的格式应为 数字加单位（s、m、h、d），例如 4h：{ttl}"));
             };
@@ -2051,10 +2320,18 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 Some(_) => a.clone(),
                 None => format!("{}{a}", nexus_core_proto::authz::ASK_PREFIX),
             }));
+            // sign 授权写作 sign.<能力>@资源（R137）。
+            all.extend(signs.iter().map(|a| match a.strip_prefix(nexus_core_proto::authz::SIGN_PREFIX) {
+                Some(_) => a.clone(),
+                None => format!("{}{a}", nexus_core_proto::authz::SIGN_PREFIX),
+            }));
             (CtlRequest::AgentIssue { label: label.clone(), grants: all, ttl_ms }, *json)
         }
-        Cmd::Approval { cmd: ApprovalCmd::Ls { node, json } } => (CtlRequest::ApprovalList { node: node.clone() }, *json),
-        Cmd::Approval { cmd: ApprovalCmd::Approve { id, node, ttl, json } } => {
+        Cmd::Approval { cmd: ApprovalCmd::Ls { node, json } } => (CtlRequest::ApprovalListV2 { node: node.clone() }, *json),
+        Cmd::Approval { cmd: ApprovalCmd::Signer { cmd } } => return signed_approval_cli::run_signer(cmd, ctl, sink).await,
+        Cmd::Sensor { cmd } => return sensor_cli::run(cmd, ctl, sink).await,
+        Cmd::Push { cmd } => return push_wake_cli::run(cmd, ctl, sink).await,
+        Cmd::Approval { cmd: ApprovalCmd::Approve { id, node, ttl, sign_key, json } } => {
             let decision = match ttl {
                 None => nexus_core_proto::approval::Decision::Once,
                 Some(t) => match parse_ttl(t) {
@@ -2062,9 +2339,12 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                     None => return fail(sink, EXIT_USAGE, "usage", &format!("--ttl 的格式应为 数字加单位（s、m、h、d），例如 10m：{t}")),
                 },
             };
+            if let Some(key) = sign_key {
+                return signed_approval_cli::decide_signed(ctl, sink, node.as_deref(), id, decision, key, *json).await;
+            }
             (CtlRequest::ApprovalDecide { node: node.clone(), id: id.clone(), decision }, *json)
         }
-        Cmd::Approval { cmd: ApprovalCmd::Deny { id, node, note, remember, json } } => {
+        Cmd::Approval { cmd: ApprovalCmd::Deny { id, node, note, remember, sign_key, json } } => {
             let decision = match remember {
                 None => nexus_core_proto::approval::Decision::Deny { note: note.clone() },
                 Some(t) => match parse_ttl(t) {
@@ -2072,6 +2352,9 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                     None => return fail(sink, EXIT_USAGE, "usage", &format!("--remember 的格式应为 数字加单位（s、m、h），例如 10m：{t}")),
                 },
             };
+            if let Some(key) = sign_key {
+                return signed_approval_cli::decide_signed(ctl, sink, node.as_deref(), id, decision, key, *json).await;
+            }
             (CtlRequest::ApprovalDecide { node: node.clone(), id: id.clone(), decision }, *json)
         }
         Cmd::Approval { cmd: ApprovalCmd::Rules { node, json } } => (CtlRequest::ApprovalRules { node: node.clone() }, *json),
@@ -2115,7 +2398,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             };
             (CtlRequest::HardwareCapture { node_id: id, hint: hint.clone(), kind: k }, *json)
         }
-        Cmd::Share { cmd: ShareCmd::Create { drive, service, terminal, ttl, max_uses, page, json } } => {
+        Cmd::Share { cmd: ShareCmd::Create { drive, service, allow_input, terminal, ttl, max_uses, page, json } } => {
             let Some(ttl_ms) = parse_ttl(ttl) else {
                 return fail(sink, EXIT_USAGE, "usage", &format!("--ttl 的格式应为 数字加单位（s、m、h、d），例如 1h：{ttl}"));
             };
@@ -2126,6 +2409,9 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                     };
                     nexus_wire::ShareTarget::Drive { ws: ws.to_string(), path: format!("/{p}") }
                 }
+                (None, Some(s), None) if *allow_input => {
+                    nexus_wire::ShareTarget::Tcp { name: s.clone(), proto: String::new(), view_only: false }
+                }
                 (None, Some(s), None) => nexus_wire::ShareTarget::Service { name: s.clone() },
                 (None, None, Some(t)) => nexus_wire::ShareTarget::Terminal { session: t.clone() },
                 _ => return fail(sink, EXIT_USAGE, "usage", "必须且只能指定 --drive、--service 或 --terminal 之一"),
@@ -2134,7 +2420,18 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         }
         Cmd::Share { cmd: ShareCmd::Ls { json } } => (CtlRequest::ShareList, *json),
         Cmd::Share { cmd: ShareCmd::Revoke { id, json } } => (CtlRequest::ShareRevoke { id: id.clone() }, *json),
-        Cmd::Vault { cmd: VaultCmd::Put { name, value, devices, json } } => {
+        Cmd::Vault { cmd: VaultCmd::Policy { name, signed, max_ttl, json } } => {
+            return signed_approval_cli::vault_policy(ctl, sink, name, signed, max_ttl.as_deref(), *json).await
+        }
+        Cmd::Vault { cmd: VaultCmd::Put { name, value, devices, signed, max_ttl, json } } => {
+            let policy = if *signed {
+                match signed_approval_cli::parse_max_ttl(max_ttl.as_deref()) {
+                    Ok(max_ttl_ms) => Some(nexus_core_proto::vault::ReleasePolicy { signed: true, max_ttl_ms }),
+                    Err(m) => return fail(sink, EXIT_USAGE, "usage", &m),
+                }
+            } else {
+                None
+            };
             let bytes = match value {
                 Some(v) => v.as_bytes().to_vec(),
                 None => {
@@ -2143,10 +2440,10 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                     buf
                 }
             };
-            (CtlRequest::VaultPut { name: name.clone(), value: bytes, devices: devices.clone() }, *json)
+            (CtlRequest::VaultPutV2 { name: name.clone(), value: bytes, devices: devices.clone(), policy }, *json)
         }
         Cmd::Vault { cmd: VaultCmd::Get { name, json } } => (CtlRequest::VaultGet { name: name.clone() }, *json),
-        Cmd::Vault { cmd: VaultCmd::Ls { json } } => (CtlRequest::VaultList, *json),
+        Cmd::Vault { cmd: VaultCmd::Ls { json } } => (CtlRequest::VaultListV2, *json),
         Cmd::Vault { cmd: VaultCmd::Rm { name, json } } => (CtlRequest::VaultRm { name: name.clone() }, *json),
         Cmd::Vault { cmd: VaultCmd::Sync { json } } => (CtlRequest::VaultSync, *json),
         Cmd::Vault { cmd: VaultCmd::RotateNeeded { device, json } } => {
@@ -2161,6 +2458,38 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         Cmd::Session { cmd: SessionCmd::Ls { node, json } } => (CtlRequest::SessionList { node: node.clone() }, *json),
         Cmd::Session { cmd: SessionCmd::Kill { node, session, json } } => {
             (CtlRequest::SessionKill { node: node.clone(), session: session.clone() }, *json)
+        }
+        Cmd::Enroll { cmd: enrollment::EnrollCmd::Approver { cmd: enrollment::EnrollApproverCmd::Inbox { signer, json } } } => (
+            CtlRequest::EnrollmentApproverReadInbox { signer: signer.clone() }, *json,
+        ),
+        Cmd::Enroll { cmd: enrollment::EnrollCmd::Approver { cmd: enrollment::EnrollApproverCmd::Approve { signer, request_id, json } } } => {
+            let mut bytes = Vec::new();
+            let mut line = tokio::io::BufReader::new((&mut *stdin).take(16));
+            let read = tokio::io::AsyncBufReadExt::read_until(&mut line, b'\n', &mut bytes).await;
+            let sas = match (read, String::from_utf8(bytes)) {
+                (Ok(n), Ok(code)) if (9..16).contains(&n) => nexus_wire::EnrollmentSas(code),
+                _ => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", "从标准输入读取一个完整的 XXXX-XXXX 核对码"),
+            };
+            (CtlRequest::EnrollmentApproverSubmit {
+                signer: signer.clone(), request_id: request_id.clone(),
+                decision: nexus_wire::EnrollmentApproverInput::Approve(sas),
+            }, *json)
+        }
+        Cmd::Enroll { cmd: enrollment::EnrollCmd::Approver { cmd: enrollment::EnrollApproverCmd::Deny { signer, request_id, json } } } => (
+            CtlRequest::EnrollmentApproverSubmit {
+                signer: signer.clone(), request_id: request_id.clone(), decision: nexus_wire::EnrollmentApproverInput::Reject,
+            }, *json,
+        ),
+        Cmd::Enroll { cmd: enrollment::EnrollCmd::Approver { cmd } } => {
+            use enrollment::EnrollApproverCmd as E;
+            use nexus_wire::EnrollmentApproverCommand as W;
+            let (command, json) = match cmd {
+                E::Grant { device, ttl_secs, json } => (W::Grant { device: device.clone(), ttl_secs: *ttl_secs }, *json),
+                E::Revoke { device, json } => (W::Revoke { device: device.clone() }, *json),
+                E::List { json } => (W::List, *json),
+                E::Inbox { .. } | E::Approve { .. } | E::Deny { .. } => unreachable!("device operations are routed above"),
+            };
+            (CtlRequest::EnrollmentApproverManage(command), json)
         }
         Cmd::Enroll { cmd: enrollment::EnrollCmd::Invite { ttl, discovery, json } } => (
             CtlRequest::EnrollmentInvite {
@@ -2241,12 +2570,58 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         | CtlResponse::Tun(_)
         | CtlResponse::LocalNetwork(_)
         | CtlResponse::DnsProbed(_)
+        | CtlResponse::ServiceGroups { .. }
+        | CtlResponse::RecoverySharesCreated(_)
+        | CtlResponse::RecoverySharesStatus(_)
+        | CtlResponse::RecoveryShareRequests(_)
+        | CtlResponse::RecoverFromShares(_)
         | CtlResponse::Drive(_) => {
             return fail(sink, EXIT_INTERNAL, "internal", "常驻程序的回应无法理解")
         }
         CtlResponse::EnrollmentInvite(r) => enrollment::invite_output(&r, json),
         CtlResponse::EnrollmentRequest(r) => enrollment::request_output(&r, json),
         CtlResponse::EnrollmentList(r) => enrollment::list_output(&r, json),
+        CtlResponse::EnrollmentApproverInbox(inbox) => {
+            if json {
+                let pending: Vec<_> = inbox.pending.iter().map(|r| serde_json::json!({
+                    "request_id": r.request_id.to_hex(), "applicant": r.applicant.to_string(),
+                    "device": r.device, "platform": r.platform, "fingerprint": r.fingerprint,
+                    "expires_at": r.expires_at.0,
+                })).collect();
+                serde_json::json!({ "schema": JSON_SCHEMA, "inbox": {
+                    "grant_id": inbox.grant_id.to_hex(), "grant_expires_at": inbox.grant_expires_at.0,
+                    "pending": pending,
+                }}).to_string() + "\n"
+            } else if inbox.pending.is_empty() {
+                "没有待审批的普通设备入网请求。\n".into()
+            } else {
+                inbox.pending.into_iter().map(|r| format!("{}\t{}\t{}\n", r.request_id, r.device, r.fingerprint))
+                    .collect::<Vec<_>>().concat()
+            }
+        }
+        CtlResponse::EnrollmentApproverDecision(result) => {
+            if json {
+                serde_json::json!({ "schema": JSON_SCHEMA, "decision": {
+                    "request_id": result.request_id.to_hex(), "roster_version": result.roster_version,
+                    "delivered": result.delivered,
+                }}).to_string() + "\n"
+            } else if result.delivered {
+                format!("签发设备已{}，已送交发现服务；申请设备仍需自行确认。\n",
+                    if result.roster_version.is_some() { "批准" } else { "拒绝" })
+            } else {
+                "签发设备已裁决，但结果仍待送达；尚未确认申请设备入网。\n".into()
+            }
+        }
+        CtlResponse::EnrollmentApprovers(grants) => {
+            if json {
+                serde_json::json!({ "schema": JSON_SCHEMA, "approvers": grants }).to_string() + "\n"
+            } else if grants.is_empty() {
+                "没有有效的普通设备入网审批员。\n".into()
+            } else {
+                grants.into_iter().map(|g| format!("{}\t{}\n", g.device, local_time(g.expires_at.0)))
+                    .collect::<Vec<_>>().concat()
+            }
+        }
         CtlResponse::EnrollmentDecision(r) => enrollment::decision_output(&r, json),
         CtlResponse::DiscoveryConfig(r) if r.publish_error.is_some() => {
             sink.out(enrollment::discovery_output(&r, json).as_bytes());
@@ -2365,12 +2740,34 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                         "id": r.id,
                         "url": r.url,
                         "kind": r.target.kind_str(),
+                        "proto": share_proto(&r.target),
+                        "view_only": share_view_only(&r.target),
+                        "host_key_fingerprint": share_host_key(&r.url),
                         "expires_at_ms": r.expires_at.0,
                         "max_uses": r.max_uses,
                     })
                 )
             } else {
-                format!("分享已创建（编号 {}）：\n  {}\n", r.id, r.url)
+                let mut text = format!("分享已创建（编号 {}）：\n  {}\n", r.id, r.url);
+                if let nexus_wire::ShareTarget::Tcp { proto, view_only, .. } = &r.target {
+                    if proto == "vnc" {
+                        let mode = if *view_only { "只读观看（键盘、鼠标、剪贴板由本机拦下）" } else { "允许操作" };
+                        text.push_str(&format!("访客可以在浏览器里直接看远程桌面：{mode}。\n"));
+                    }
+                    if proto == "ssh" {
+                        text.push_str("访客可以在浏览器里打开 SSH 终端（交互式，SSH 在访客浏览器里运行，用户名和密码/私钥由你另外告诉对方）。\n");
+                        match share_host_key(&r.url) {
+                            Some(fp) => text.push_str(&format!("SSH 主机密钥指纹：{fp}\n访客页面会显示同一个指纹，对方问起时可以核对。\n")),
+                            None => text.push_str("没能读取本机 SSH 服务的主机密钥（服务没在运行？）：访客页面会提示对方先向你核对指纹。\n"),
+                        }
+                    }
+                    text.push_str(&format!(
+                        "访客也可以在装了 Nexus 的电脑上运行：nexus connect --share '<上面的链接>' --listen 127.0.0.1:<端口>\n\
+                         链接就是只授权到这个服务的临时凭据，撤销：nexus share revoke {}\n",
+                        r.id
+                    ));
+                }
+                text
             }
         }
         CtlResponse::Shares(list) => {
@@ -2461,7 +2858,8 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         }
         CtlResponse::RootRotated(r) => {
             let _ = call(ctl, CtlRequest::RecoveryAck { code: None }).await;
-            let v = json!({
+            let reshare = stale_shares_hint(ctl).await;
+            let mut v = json!({
                 "schema": JSON_SCHEMA,
                 "old_root": nexus_core_proto::NodeId(r.old_root.0).to_string(),
                 "new_root": nexus_core_proto::NodeId(r.new_root.0).to_string(),
@@ -2471,12 +2869,16 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 "unreachable": r.unreachable,
                 "recovery_check": "skipped",
             });
+            if let Some(hint) = &reshare {
+                v["recovery_shares"] = json!({ "stale": true, "next_step": hint });
+            }
             if json {
                 doc(v)
             } else {
                 format!(
-                    "{}\n已按 --skip-recovery-check 跳过抄写校验；保存好之后可以用 `nexus recovery confirm` 补做确认。\n",
-                    rotate_code_text(&r)
+                    "{}\n已按 --skip-recovery-check 跳过抄写校验；保存好之后可以用 `nexus recovery confirm` 补做确认。\n{}",
+                    rotate_code_text(&r),
+                    reshare.map(|h| format!("{h}\n")).unwrap_or_default()
                 )
             }
         }
@@ -2744,6 +3146,55 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 out
             }
         }
+        CtlResponse::Inbox { devices, unreachable, outdated } => {
+            let mut v = management_inbox::inbox_value(&devices, &unreachable, &outdated);
+            if json {
+                v["schema"] = json!(JSON_SCHEMA);
+                doc(v)
+            } else {
+                management_inbox::inbox_text(&v)
+            }
+        }
+        CtlResponse::Questions { questions, unreachable } => {
+            if json {
+                questions_json(&questions, &unreachable)
+            } else {
+                questions_text(&questions, &unreachable)
+            }
+        }
+        CtlResponse::QuestionAnswered { node, id, outcome } => {
+            if json {
+                doc(json!({ "schema": JSON_SCHEMA, "node": node, "id": id, "outcome": outcome.kind() }))
+            } else {
+                match outcome {
+                    nexus_core_proto::question::QuestionOutcome::Declined { .. } => format!("已拒答 {node} 上的问题 {id}\n"),
+                    _ => format!("已回答 {node} 上的问题 {id}\n"),
+                }
+            }
+        }
+        CtlResponse::HumanAnswer { .. } => return fail(sink, EXIT_INTERNAL, "internal", "常驻程序的回应无法理解"),
+        CtlResponse::ApprovalsV2 { approvals, unreachable } => {
+            if json {
+                signed_approval_cli::approvals_v2_json(&approvals, &unreachable)
+            } else {
+                signed_approval_cli::approvals_v2_text(&approvals, &unreachable)
+            }
+        }
+        CtlResponse::VaultListV2(list) => signed_approval_cli::vault_list_v2_text(&list, json),
+        CtlResponse::SensorCaptured { node, capture } => format!("{}\n", sensor_cli::capture_value(&node, &capture, None)),
+        CtlResponse::SensorStatus(s) => format!("{}\n", sensor_cli::status_value(&s)),
+        CtlResponse::SensorJobs(jobs) => format!("{}\n", json!({ "jobs": jobs.iter().map(sensor_cli::job_value).collect::<Vec<_>>() })),
+        CtlResponse::PushStatus(s) => {
+            if json {
+                format!("{}\n", push_wake_cli::status_value(&s))
+            } else {
+                push_wake_cli::status_text(&s)
+            }
+        }
+        CtlResponse::PushWoken { known, node } => format!("{}\n", json!({ "known": known, "node": node })),
+        CtlResponse::ApprovalSignPayload { .. } | CtlResponse::SignerEnrolled(_) | CtlResponse::Signers { .. } => {
+            return fail(sink, EXIT_INTERNAL, "internal", "常驻程序的回应无法理解")
+        }
         CtlResponse::Approvals { approvals, unreachable } => {
             if json {
                 approvals_json(&approvals, &unreachable)
@@ -2844,6 +3295,16 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                     out.push_str(&format!("  注意：{w}\n"));
                 }
                 out
+            }
+        }
+        CtlResponse::LocalServiceRegistrations(rows) => {
+            if json {
+                let services: Vec<_> = rows.iter().map(|row| json!({
+                    "name": row.name, "port": row.port, "protocol": row.protocol,
+                })).collect();
+                doc(json!({ "schema": JSON_SCHEMA, "services": services }))
+            } else {
+                format!("{} 项本机回环服务登记\n", rows.len())
             }
         }
         CtlResponse::RouteApps(list) => {
@@ -3007,6 +3468,16 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 out
             }
         }
+        CtlResponse::UnifiedRouteRevision { .. } => String::new(),
+        CtlResponse::UnifiedRoutes { active, rules } => {
+            if json {
+                doc(json!({ "schema": JSON_SCHEMA, "active": active, "rules": rules, "outbound_verified": false }))
+            } else if active {
+                format!("统一分流已启用：{rules} 条显式规则和终止 MATCH。未验证代理监听。\n")
+            } else {
+                "统一分流未启用。仍使用原有规则与默认出站。\n".into()
+            }
+        }
         CtlResponse::Explained(e) => {
             let (target, app) = match cmd {
                 Cmd::Route { cmd: RouteCmd::Explain { target, app, .. } } => (target.as_str(), app.as_deref()),
@@ -3023,6 +3494,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                         outbound_json(&rule.outbound, json!({ "rule": index, "match": rule.matcher.to_string() }))
                     }
                     RouteExplanation::Default { outbound } => outbound_json(outbound, json!({ "rule": null })),
+                    RouteExplanation::Unified { index, outbound } => outbound_json(outbound, json!({ "rule": null, "unified_rule": index, "unified": true })),
                     RouteExplanation::AppDomain { index, rule, captured, .. } => outbound_json(
                         &rule.outbound,
                         json!({ "rule": null, "app_rule": index, "match": rule.matcher.to_string(), "captured": captured }),
@@ -3030,6 +3502,23 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                     RouteExplanation::AppDefault { outbound, captured, .. } => {
                         outbound_json(outbound, json!({ "rule": null, "captured": captured }))
                     }
+                    RouteExplanation::Device { device, port, tcp_group, udp_group, groups, error } => json!({
+                        "outbound": match (error, tcp_group, udp_group) {
+                            (Some(_), _, _) => "unknown",
+                            (None, None, None) => "reject",
+                            _ => "nexus",
+                        },
+                        "rule": null,
+                        "device": device,
+                        "port": port,
+                        "tcp_group": tcp_group,
+                        "udp_group": udp_group,
+                        "groups": groups.iter().map(|g| json!({
+                            "name": g.name,
+                            "ports": g.ports.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                        })).collect::<Vec<_>>(),
+                        "error": error,
+                    }),
                 };
                 let mut v = v;
                 v["schema"] = json!(JSON_SCHEMA);
@@ -3043,12 +3532,17 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 let line = match &e {
                     RouteExplanation::Service { device, service } => format!("{target} → 经 Nexus 到 {device} 上的服务 {service}"),
                     RouteExplanation::BadInternalName => {
-                        format!("{target} → 不可用：.{SERVICE_SUFFIX} 的名字应当是 <服务>.<设备>.{SERVICE_SUFFIX}")
+                        format!("{target} → 不可用：.{SERVICE_SUFFIX} 的名字应当是 <服务>.<设备>.{SERVICE_SUFFIX} 或 <设备>.{SERVICE_SUFFIX}")
                     }
+                    RouteExplanation::Device { .. } => nexus_runtime::port_groups::explain_text(target, &e).unwrap_or_default(),
                     RouteExplanation::Rule { index, rule } => {
                         format!("{target} → {}（全局第 {index} 条规则：{}）", rule.outbound, rule.matcher)
                     }
                     RouteExplanation::Default { outbound } => format!("{target} → {outbound}（没有规则匹配，默认出站）"),
+                    RouteExplanation::Unified { index, outbound } => match index {
+                        Some(i) => format!("{target} → {outbound}（统一分流第 {i} 条）"),
+                        None => format!("{target} → {outbound}（统一分流终止 MATCH）"),
+                    },
                     RouteExplanation::AppDomain { app, index, rule, .. } => {
                         format!("{target} → {}（{app} 的应用规则第 {index} 条：{}）", rule.outbound, rule.matcher)
                     }
@@ -3076,12 +3570,46 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         CtlResponse::Published { path } => {
             if json {
                 doc(json!({ "schema": JSON_SCHEMA, "path": path }))
+            } else if let Cmd::Publish { ports, .. } = cmd {
+                match path.split_once('/') {
+                    // 端口组（R159）：没有单一的服务地址，按设备地址和端口访问。
+                    Some((node, _)) if !ports.is_empty() => format!(
+                        "已发布端口组 {path}。其他设备经完整节点或 Android VPN 访问 {node}.{SERVICE_SUFFIX}:<组内端口>，\
+                         或 nexus connect {path} --port <组内 TCP 端口>；组外端口一律拒绝\n"
+                    ),
+                    _ => format!("已发布 {path}。其他设备：nexus connect {path}\n"),
+                }
             } else {
                 format!("已发布 {path}。其他设备：nexus connect {path}\n")
             }
         }
         CtlResponse::Services { node, services } => {
+            // 端口组（R159）：另问一次；对方版本较旧或问不到时当作没有。
+            let groups = match call(ctl, CtlRequest::ServiceGroups { node: node.clone() }).await {
+                Ok(CtlResponse::ServiceGroups { groups, .. }) => groups,
+                _ => Vec::new(),
+            };
+            let group_text = |out: &mut String| {
+                for g in &groups {
+                    out.push_str(&format!(
+                        "{node}/{:<20} 端口组 {}（按 {node}.{SERVICE_SUFFIX}:<端口> 访问）\n",
+                        g.name,
+                        nexus_net_core::port_group::format_ports(&g.ports)
+                    ));
+                }
+            };
             if json {
+                let group_list: Vec<Value> = groups
+                    .iter()
+                    .map(|g| {
+                        json!({
+                            "name": g.name,
+                            "path": format!("{node}/{}", g.name),
+                            "dns": format!("{node}.{SERVICE_SUFFIX}"),
+                            "ports": g.ports.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                        })
+                    })
+                    .collect();
                 let list: Vec<Value> = services
                     .iter()
                     .map(|s| {
@@ -3095,8 +3623,8 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                         })
                     })
                     .collect();
-                doc(json!({ "schema": JSON_SCHEMA, "node": node, "services": list }))
-            } else if services.is_empty() {
+                doc(json!({ "schema": JSON_SCHEMA, "node": node, "services": list, "groups": group_list }))
+            } else if services.is_empty() && groups.is_empty() {
                 format!("{node} 上没有你能用的服务\n")
             } else {
                 let mut out = String::new();
@@ -3106,6 +3634,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                         out.push_str(&format!("    {k}={v}\n"));
                     }
                 }
+                group_text(&mut out);
                 out
             }
         }
@@ -3230,6 +3759,14 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 },
                 _ => None,
             };
+            // 恢复码门限分片（R162）：管理设备的就位情况、持片设备的本机一片；agent 与旧版本常驻程序没有。
+            let shares = match cmd {
+                Cmd::Status { node: None, .. } => match call(ctl, CtlRequest::RecoverySharesStatus).await {
+                    Ok(CtlResponse::RecoverySharesStatus(st)) => Some(st),
+                    _ => None,
+                },
+                _ => None,
+            };
             // 本机网段与监听端口自检（R149）：只在查看本机时。
             let local = match cmd {
                 Cmd::Status { node: None, .. } => match call(ctl, CtlRequest::LocalNetwork).await {
@@ -3252,6 +3789,9 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 if let Some(rec) = &recovery {
                     v["recovery"] = recovery_json(rec);
                 }
+                if let Some(st) = &shares {
+                    recovery_shares_cli::apply_status_json(&mut v, st);
+                }
                 if let Some(l) = &local {
                     v["local_network"] = local_network_json(l);
                 }
@@ -3272,6 +3812,9 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 }
                 if let Some(rec) = &recovery {
                     out.push_str(&format!("  {}\n", recovery_text(rec)));
+                }
+                if let Some(st) = &shares {
+                    out.push_str(&recovery_shares_cli::status_text(st));
                 }
                 if let Some(l) = &local {
                     out.push_str(&local_network_text(l));
@@ -3414,6 +3957,29 @@ fn share_status_label(status: ShareStatus) -> &'static str {
     }
 }
 
+/// SSH 分享链接里的主机密钥指纹（`&hk=SHA256:…`，R164）。
+pub fn share_host_key(url: &str) -> Option<String> {
+    let fragment = url.rsplit_once('#')?.1;
+    fragment.split('&').find_map(|kv| kv.strip_prefix("hk=")).filter(|v| v.starts_with("SHA256:")).map(str::to_string)
+}
+
+/// 分享的服务协议（R160、R161）：网页服务是 http，原始 TCP 服务是创建时的协议，其他分享没有。
+fn share_proto(t: &nexus_wire::ShareTarget) -> Option<&str> {
+    match t {
+        nexus_wire::ShareTarget::Service { .. } => Some("http"),
+        nexus_wire::ShareTarget::Tcp { proto, .. } => Some(proto),
+        _ => None,
+    }
+}
+
+/// 访客是否只能观看：文件、网页服务、终端分享一直只读；原始 TCP 服务只有只读的 VNC 是。
+fn share_view_only(t: &nexus_wire::ShareTarget) -> bool {
+    match t {
+        nexus_wire::ShareTarget::Tcp { view_only, .. } => *view_only,
+        _ => true,
+    }
+}
+
 fn shares_json(list: &[ShareRecord], now: Timestamp) -> String {
     let items: Vec<Value> = list
         .iter()
@@ -3421,6 +3987,8 @@ fn shares_json(list: &[ShareRecord], now: Timestamp) -> String {
             json!({
                 "id": s.id,
                 "kind": s.target.kind_str(),
+                "proto": share_proto(&s.target),
+                "view_only": share_view_only(&s.target),
                 "created_at_ms": s.created_at.0,
                 "expires_at_ms": s.expires_at.0,
                 "max_uses": s.max_uses,
@@ -3476,6 +4044,9 @@ fn deny_kind(r: &nexus_core_proto::authz::DenyReason) -> &'static str {
         ApprovalCancelled => "approval_cancelled",
         ApprovalForbidden => "approval_forbidden",
         NotApprover => "not_approver",
+        SignatureRequired => "signature_required",
+        SignerNotEnrolled => "signer_not_enrolled",
+        BadApprovalSignature => "bad_approval_signature",
     }
 }
 
@@ -3495,6 +4066,7 @@ fn audit_json(records: &[AuditRecord]) -> String {
                 Outcome::Deny(r) => ("deny", Some(deny_kind(r))),
                 Outcome::Ask => ("ask", None),
                 Outcome::Approved => ("approved", None),
+                Outcome::Answered => ("answered", None),
             };
             json!({
                 "at_ms": e.at.0,
@@ -3536,8 +4108,10 @@ fn audit_text(records: &[AuditRecord]) -> String {
             let outcome = match &e.outcome {
                 Outcome::Allow => "允许".to_string(),
                 Outcome::Deny(reason) => format!("拒绝：{}", deny_kind(reason)),
+                Outcome::Ask if e.capability == "human.ask" => "等待本人回答".to_string(),
                 Outcome::Ask => "等待本人批准".to_string(),
                 Outcome::Approved => "经本人批准放行".to_string(),
+                Outcome::Answered => "本人已回答".to_string(),
             };
             format!("{}  {}  {} {}  {}\n", local_time(e.at.0), who, e.capability, e.resource, outcome)
         })
@@ -3759,6 +4333,10 @@ pub const MCP_REASON_TOOLS: &[&str] = &[
     "nexus_drive_status",
     "nexus_drive_commit",
     "nexus_drive_where",
+    "ask_human",
+    "phone_capture_photo",
+    "phone_record_audio",
+    "phone_get_location",
 ];
 
 fn mcp_tools() -> Value {
@@ -3819,6 +4397,43 @@ fn mcp_tool_list() -> Value {
                 },
                 "required": ["node", "command"],
             },
+        },
+        {
+            "name": "ask_human",
+            "description": "向本人（这台设备的审批设备，例如手机、管理页或网页）提一个问题并等回答：confirm 是/否，single 单选，multi 多选，text 短文本。需要询问授权（human.ask@<设备>）。结果的 status 是 answered（answer 里是回答原文）、declined（本人拒答，note 是说明）、timeout（没人回答，不是任何一个选项）或 cancelled；没有授权时 code 为 denied。回答只是数据，不构成任何授权，不能代替审批。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "prompt": { "type": "string", "maxLength": 500, "description": "题目" },
+                    "type": { "type": "string", "enum": ["confirm", "single", "multi", "text"], "description": "题型（默认 confirm）" },
+                    "options": { "type": "array", "items": { "type": "string", "maxLength": 64 }, "minItems": 2, "maxItems": 10, "description": "单选、多选的选项" },
+                    "timeout_s": { "type": "number", "minimum": 1, "maximum": 600, "description": "最多等多少秒（默认 120）" },
+                    "to": { "type": "string", "description": "可选：只让这台审批设备看到" },
+                },
+                "required": ["prompt"],
+            },
+        },
+        {
+            "name": "phone_capture_photo",
+            "description": "按次请手机拍一张照（R141）。手机上要对你打开拍照，每次都要本人在手机上放行（不能记住或限时放行），采集时手机显示前台通知；照片只交给你这一次。没开放、没授权（sensor.camera@<手机>）、被拒绝或手机现在不能采集时立即失败并说明原因，不排队。",
+            "inputSchema": { "type": "object", "properties": { "node": { "type": "string", "description": "手机的设备名" } }, "required": ["node"] },
+        },
+        {
+            "name": "phone_record_audio",
+            "description": "按次请手机录一段短音（R141，1 到 30 秒，默认 10 秒）。规则同 phone_capture_photo；授权 sensor.microphone@<手机>。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node": { "type": "string", "description": "手机的设备名" },
+                    "seconds": { "type": "number", "minimum": 1, "maximum": 30, "description": "录音时长（秒）" },
+                },
+                "required": ["node"],
+            },
+        },
+        {
+            "name": "phone_get_location",
+            "description": "按次请手机定位一次（R141）。规则同 phone_capture_photo；授权 sensor.location@<手机>。不提供持续定位。",
+            "inputSchema": { "type": "object", "properties": { "node": { "type": "string", "description": "手机的设备名" } }, "required": ["node"] },
         },
         {
             "name": "nexus_session_ls",
@@ -4090,6 +4705,48 @@ async fn mcp_call<C: Ctl>(ctl: &C, name: &str, args: &Value) -> (Value, bool) {
                 _ => return (json!({ "error": "usage", "message": "需要 node 和非空的 command 数组" }), true),
             }
         }
+        "ask_human" => {
+            let Some(prompt) = text("prompt") else {
+                return (json!({ "error": "usage", "message": "缺少 prompt" }), true);
+            };
+            let options: Vec<String> = match args.get("options") {
+                None | Some(Value::Null) => vec![],
+                Some(Value::Array(arr)) => match arr.iter().map(|v| v.as_str().map(str::to_string)).collect() {
+                    Some(v) => v,
+                    None => return (json!({ "error": "usage", "message": "options 必须是字符串数组" }), true),
+                },
+                Some(_) => return (json!({ "error": "usage", "message": "options 必须是字符串数组" }), true),
+            };
+            let timeout = match args.get("timeout_s").and_then(Value::as_f64) {
+                Some(t) if t.is_finite() && t > 0.0 => Some(format!("{}s", t.ceil() as u64)),
+                Some(_) => return (json!({ "error": "usage", "message": "timeout_s 必须是正数" }), true),
+                None => None,
+            };
+            Cmd::AskHuman {
+                prompt,
+                kind: text("type").unwrap_or_else(|| "confirm".into()),
+                options,
+                timeout,
+                to: text("to"),
+                json: true,
+            }
+        }
+        "phone_capture_photo" | "phone_record_audio" | "phone_get_location" => {
+            let Some(node) = text("node") else {
+                return (json!({ "error": "usage", "message": "缺少 node" }), true);
+            };
+            let seconds = match args.get("seconds").and_then(Value::as_f64) {
+                Some(s) if name == "phone_record_audio" && s.is_finite() && (1.0..=30.0).contains(&s) => Some(s.ceil() as u32),
+                Some(_) if name == "phone_record_audio" => return (json!({ "error": "usage", "message": "seconds 必须在 1 到 30 之间" }), true),
+                _ => None,
+            };
+            let kind = match name {
+                "phone_capture_photo" => "photo",
+                "phone_record_audio" => "audio",
+                _ => "location",
+            };
+            Cmd::Sensor { cmd: sensor_cli::SensorCmd::Capture { node, kind: kind.into(), seconds, out: None, json: true } }
+        }
         "nexus_drive_ls" => Cmd::Drive {
             cmd: drive::DriveCmd::Ls { path: text("path"), at: text("at"), json: true },
         },
@@ -4241,10 +4898,36 @@ async fn mcp_call<C: Ctl>(ctl: &C, name: &str, args: &Value) -> (Value, bool) {
     }
     let out = String::from_utf8_lossy(&sink.stdout);
     match serde_json::from_str::<Value>(out.trim()) {
+        // 询问（R139）：只有 answered 不是错误；拒答、超时、取消都是结构化结果，isError 为真。
+        Ok(v) if name == "ask_human" && v.get("schema").is_some() => {
+            let answered = v.get("status").and_then(Value::as_str) == Some("answered");
+            (v, !answered)
+        }
         // 执行类命令即使远端命令失败也有完整的结果；那不是工具出错。
         Ok(v) if v.get("schema").is_some() => (v, false),
         _ => mcp_parse_err(&sink, code),
     }
+}
+
+/// 工具结果。手机传感器的照片和录音（R141）作为 image / audio 内容交出，结构化结果里不再重复 base64。
+fn mcp_result(mut value: Value, is_error: bool) -> Value {
+    let mut content = Vec::new();
+    if !is_error {
+        let media = match value["kind"].as_str() {
+            Some("photo") => Some("image"),
+            Some("audio") => Some("audio"),
+            _ => None,
+        };
+        if let (Some(media), Some(data)) = (media, value.get("data_base64").and_then(Value::as_str).map(str::to_string)) {
+            let mime = value["mime"].as_str().unwrap_or_default().to_string();
+            content.push(json!({ "type": media, "data": data, "mimeType": mime }));
+            if let Some(obj) = value.as_object_mut() {
+                obj.remove("data_base64");
+            }
+        }
+    }
+    content.insert(0, json!({ "type": "text", "text": value.to_string() }));
+    json!({ "content": content, "structuredContent": value, "isError": is_error })
 }
 
 /// `nexus mcp`：在标准输入输出上按行读写 JSON-RPC。
@@ -4272,11 +4955,7 @@ async fn mcp<C: Ctl, R: AsyncRead + Unpin, K: Sink>(ctl: &C, stdin: &mut R, sink
                         let name = params.get("name").and_then(Value::as_str).unwrap_or_default();
                         let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
                         let (value, is_error) = mcp_call(ctl, name, &args).await;
-                        Ok(json!({
-                            "content": [{ "type": "text", "text": value.to_string() }],
-                            "structuredContent": value,
-                            "isError": is_error,
-                        }))
+                        Ok(mcp_result(value, is_error))
                     }
                     other => Err((-32601, format!("不支持的方法 {other}"))),
                 };
@@ -4295,9 +4974,13 @@ async fn mcp<C: Ctl, R: AsyncRead + Unpin, K: Sink>(ctl: &C, stdin: &mut R, sink
 }
 
 /// 打开到服务的一条连接：等常驻程序确认，返回会话。
-async fn open_connect<C: Ctl>(ctl: &C, node: &str, name: &str) -> Result<CtlClient, (i32, &'static str, String)> {
+async fn open_connect<C: Ctl>(ctl: &C, node: &str, name: &str, port: Option<u16>) -> Result<CtlClient, (i32, &'static str, String)> {
+    let request = match port {
+        None => CtlRequest::Connect { node: node.to_string(), name: name.to_string() },
+        Some(port) => CtlRequest::ConnectGroup { node: node.to_string(), name: name.to_string(), port },
+    };
     let mut session = ctl
-        .open(CtlRequest::Connect { node: node.to_string(), name: name.to_string() })
+        .open(request)
         .await
         .map_err(|e| (EXIT_DAEMON_UNREACHABLE, "daemon_unreachable", format!("连不上本机的常驻程序（{e}）{DAEMON_HINT}")))?;
     match session.rx.recv().await {
@@ -4351,8 +5034,8 @@ async fn pipe<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(session: &mut CtlClie
 }
 
 /// `nexus connect <设备>/<服务>`：标准输入输出接到服务上。
-async fn connect_stdio<C: Ctl, R: AsyncRead + Unpin, K: Sink>(ctl: &C, node: &str, name: &str, stdin: &mut R, sink: &mut K) -> i32 {
-    let mut session = match open_connect(ctl, node, name).await {
+async fn connect_stdio<C: Ctl, R: AsyncRead + Unpin, K: Sink>(ctl: &C, node: &str, name: &str, port: Option<u16>, stdin: &mut R, sink: &mut K) -> i32 {
+    let mut session = match open_connect(ctl, node, name, port).await {
         Ok(s) => s,
         Err((code, kind, msg)) => return fail(sink, code, kind, &msg),
     };
@@ -4362,13 +5045,13 @@ async fn connect_stdio<C: Ctl, R: AsyncRead + Unpin, K: Sink>(ctl: &C, node: &st
 }
 
 /// `nexus connect <设备>/<服务> --listen <地址>`：本机每个连接各自接到服务，直到被中断。
-async fn connect_listen<C: Ctl, K: Sink>(ctl: &C, node: &str, name: &str, listen: &str, sink: &mut K) -> i32 {
+async fn connect_listen<C: Ctl, K: Sink>(ctl: &C, node: &str, name: &str, port: Option<u16>, listen: &str, sink: &mut K) -> i32 {
     let addr: std::net::SocketAddr = match listen.parse() {
         Ok(a) => a,
         Err(_) => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &format!("--listen 应当是 地址:端口：{listen}")),
     };
     // 先确认服务能用，再开始监听：名字写错时立即报错。
-    match open_connect(ctl, node, name).await {
+    match open_connect(ctl, node, name, port).await {
         Ok(probe) => drop(probe.tx.try_send(Input::CloseStdin)),
         Err((code, kind, msg)) => return fail(sink, code, kind, &msg),
     }
@@ -4378,7 +5061,7 @@ async fn connect_listen<C: Ctl, K: Sink>(ctl: &C, node: &str, name: &str, listen
     };
     let local = listener.local_addr().map(|a| a.to_string()).unwrap_or_else(|_| addr.to_string());
     sink.out(format!("{node}/{name} → {local}（按 Ctrl-C 停止）\n").as_bytes());
-    forward_forever(ctl, &listener, node, name).await
+    forward_forever(ctl, &listener, node, name, port).await
 }
 
 /// `nexus open`：服务的网址。给了路径就用它；否则用服务说明里第一个 `http://{addr}` 开头的值；都没有就是根路径。
@@ -4449,12 +5132,12 @@ async fn open_in_browser<C: Ctl, K: Sink>(ctl: &C, target: &str, port: Option<u1
             sink.err(format!("打不开浏览器（{e}）：在浏览器里手动打开上面的网址\n").as_bytes());
         }
     }
-    forward_forever(ctl, &listener, node, name).await
+    forward_forever(ctl, &listener, node, name, None).await
 }
 
 /// 先确认服务能用（存在、有授权、发布方的程序在运行），再读它的说明。
 async fn service_info<C: Ctl>(ctl: &C, node: &str, name: &str) -> Result<nexus_wire::ServiceInfo, (i32, &'static str, String)> {
-    let probe = open_connect(ctl, node, name).await?;
+    let probe = open_connect(ctl, node, name, None).await?;
     drop(probe.tx.try_send(Input::CloseStdin));
     let info = match call(ctl, CtlRequest::Services { node: node.to_string() }).await {
         Ok(CtlResponse::Services { services, .. }) => services.into_iter().find(|s| s.name == name),
@@ -4468,7 +5151,7 @@ async fn service_info<C: Ctl>(ctl: &C, node: &str, name: &str) -> Result<nexus_w
 }
 
 /// 本机端口上的每个连接各自接到服务，直到被中断。
-async fn forward_forever<C: Ctl>(ctl: &C, listener: &tokio::net::TcpListener, node: &str, name: &str) -> i32 {
+async fn forward_forever<C: Ctl>(ctl: &C, listener: &tokio::net::TcpListener, node: &str, name: &str, port: Option<u16>) -> i32 {
     let conns = futures_util::stream::FuturesUnordered::new();
     tokio::pin!(conns);
     loop {
@@ -4476,7 +5159,7 @@ async fn forward_forever<C: Ctl>(ctl: &C, listener: &tokio::net::TcpListener, no
             accepted = listener.accept() => {
                 let Ok((socket, _)) = accepted else { continue };
                 conns.push(async move {
-                    let Ok(mut session) = open_connect(ctl, node, name).await else { return };
+                    let Ok(mut session) = open_connect(ctl, node, name, port).await else { return };
                     let (mut rd, mut wr) = socket.into_split();
                     pipe(&mut session, &mut rd, &mut wr).await;
                 });
@@ -4577,7 +5260,7 @@ async fn run_with_services<C: Ctl, K: Sink>(ctl: &C, uses: &[String], secrets: &
             return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &format!("服务的路径应为 <设备>/<服务>：{target}"));
         };
         // 先确认服务能用（存在、有授权、本机程序在运行），再读它的说明。
-        match open_connect(ctl, node, name).await {
+        match open_connect(ctl, node, name, None).await {
             Ok(probe) => drop(probe.tx.try_send(Input::CloseStdin)),
             Err((code, kind, msg)) => return fail(sink, code, kind, &msg),
         }
@@ -4616,7 +5299,7 @@ async fn run_with_services<C: Ctl, K: Sink>(ctl: &C, uses: &[String], secrets: &
                 accepted = listener.accept() => {
                     let Ok((socket, _)) = accepted else { continue };
                     conns.push(async move {
-                        let Ok(mut session) = open_connect(ctl, node, name).await else { return };
+                        let Ok(mut session) = open_connect(ctl, node, name, None).await else { return };
                         let (mut rd, mut wr) = socket.into_split();
                         pipe(&mut session, &mut rd, &mut wr).await;
                     });
@@ -4759,6 +5442,227 @@ pub fn base64(bytes: &[u8]) -> String {
     out
 }
 
+
+fn question_json(q: &nexus_wire::QuestionInfo) -> Value {
+    json!({
+        "id": q.id,
+        "node": q.node,
+        "agent": q.agent_label,
+        "agent_id": nexus_core_proto::NodeId(q.agent_id.0).to_string(),
+        "type": q.spec.kind.as_str(),
+        "prompt": q.spec.prompt,
+        "options": q.spec.options,
+        "reason": q.reason,
+        "created_at_ms": q.created_at.0,
+        "deadline_ms": q.deadline.0,
+    })
+}
+
+fn questions_json(list: &[nexus_wire::QuestionInfo], unreachable: &[String]) -> String {
+    let questions: Vec<Value> = list.iter().map(question_json).collect();
+    doc(json!({ "schema": JSON_SCHEMA, "questions": questions, "unreachable": unreachable }))
+}
+
+fn question_kind_text(kind: nexus_core_proto::question::QuestionKind) -> &'static str {
+    use nexus_core_proto::question::QuestionKind::*;
+    match kind {
+        Confirm => "确认",
+        Single => "单选",
+        Multi => "多选",
+        Text => "短文本",
+    }
+}
+
+fn questions_text(list: &[nexus_wire::QuestionInfo], unreachable: &[String]) -> String {
+    let mut out = String::new();
+    if list.is_empty() {
+        out.push_str("没有等待回答的问题\n");
+    }
+    for q in list {
+        out.push_str(&format!(
+            "{}  {}  agent {}  {}\n    题目：{}\n",
+            q.id,
+            q.node,
+            q.agent_label,
+            question_kind_text(q.spec.kind),
+            q.spec.prompt.replace('\n', "\n          "),
+        ));
+        for (i, o) in q.spec.options.iter().enumerate() {
+            out.push_str(&format!("    {}. {o}\n", i + 1));
+        }
+        out.push_str(&format!(
+            "    理由：{}\n    截止：{}（超时 agent 收到 timeout）\n",
+            q.reason.as_deref().unwrap_or("未说明原因"),
+            local_time(q.deadline.0)
+        ));
+    }
+    if !unreachable.is_empty() {
+        out.push_str(&format!("没能问到：{}\n", unreachable.join("、")));
+    }
+    out
+}
+
+/// `nexus ask-human`（R139）：提问并等结局。回答写到标准输出；拒答、超时按退出码区分。
+#[allow(clippy::too_many_arguments)]
+async fn ask_human<C: Ctl, K: Sink>(
+    ctl: &C,
+    prompt: &str,
+    kind: &str,
+    options: &[String],
+    timeout: Option<&str>,
+    to: Option<String>,
+    json: bool,
+    sink: &mut K,
+) -> i32 {
+    use nexus_core_proto::question::{answer_labels, Answer, QuestionKind, QuestionOutcome, QuestionSpec};
+    let Some(kind) = QuestionKind::parse(kind) else {
+        return fail(sink, EXIT_USAGE, "usage", &format!("--type 只能是 confirm、single、multi 或 text：{kind}"));
+    };
+    let timeout_ms = match timeout {
+        None => None,
+        Some(t) => match parse_ttl(t) {
+            Some(ms) => Some(ms),
+            None => return fail(sink, EXIT_USAGE, "usage", &format!("--timeout 的格式应为 数字加单位（s、m），例如 90s：{t}")),
+        },
+    };
+    let spec = QuestionSpec { kind, prompt: prompt.to_string(), options: options.to_vec() };
+    if let Err(why) = nexus_core_proto::question::validate_spec(&spec) {
+        return fail(sink, EXIT_INVALID_INPUT, "invalid_input", why);
+    }
+    let resp = match call(ctl, CtlRequest::AskHuman { spec, timeout_ms, to }).await {
+        Err(e) => return fail(sink, EXIT_DAEMON_UNREACHABLE, "daemon_unreachable", &format!("连不上本机的常驻程序（{e}）{DAEMON_HINT}")),
+        Ok(r) => r,
+    };
+    let (node, id, spec, outcome) = match resp {
+        CtlResponse::HumanAnswer { node, id, spec, outcome } => (node, id, spec, outcome),
+        CtlResponse::Error(e) => return fail_wire(sink, &e),
+        _ => return fail(sink, EXIT_INTERNAL, "internal", "常驻程序的回应无法理解"),
+    };
+    let mut v = json!({
+        "schema": JSON_SCHEMA,
+        "status": outcome.kind(),
+        "node": node,
+        "id": id,
+        "type": spec.kind.as_str(),
+        "prompt": spec.prompt,
+    });
+    let code = match &outcome {
+        QuestionOutcome::Answered(a) => {
+            let labels = answer_labels(&spec, a);
+            v["answer"] = match a {
+                Answer::Confirm(b) => json!({ "value": b, "labels": labels }),
+                Answer::Single(i) => json!({ "index": i, "labels": labels }),
+                Answer::Multi(picks) => json!({ "indices": picks, "labels": labels }),
+                Answer::Text(t) => json!({ "text": t, "labels": labels }),
+            };
+            0
+        }
+        QuestionOutcome::Declined { note } => {
+            v["note"] = json!(note);
+            EXIT_DECLINED
+        }
+        QuestionOutcome::Timeout => EXIT_TIMED_OUT,
+        QuestionOutcome::Cancelled { reason } => {
+            v["note"] = json!(reason);
+            EXIT_DENIED
+        }
+    };
+    if code != 0 {
+        v["code"] = json!(outcome.kind());
+    }
+    if json {
+        sink.out(doc(v).as_bytes());
+        return code;
+    }
+    match &outcome {
+        QuestionOutcome::Answered(a) => {
+            let mut text = answer_labels(&spec, a).join("\n");
+            text.push('\n');
+            sink.out(text.as_bytes());
+            0
+        }
+        QuestionOutcome::Declined { note } => {
+            let message = if note.is_empty() { "本人拒答".to_string() } else { format!("本人拒答：{note}") };
+            let line = json!({ "error": "declined", "message": message, "note": note });
+            sink.err(format!("{line}\n").as_bytes());
+            code
+        }
+        QuestionOutcome::Timeout => fail(sink, code, "timeout", "没有人在时限内回答，agent 得到 timeout（不当成任何选项）"),
+        QuestionOutcome::Cancelled { reason } => fail(sink, code, "cancelled", &format!("问题已取消：{reason}")),
+    }
+}
+
+/// `nexus questions answer`：先找到问题（知道题型和选项），再按题型组织回答。
+#[allow(clippy::too_many_arguments)]
+async fn question_answer<C: Ctl, K: Sink>(
+    ctl: &C,
+    id: &str,
+    node: Option<String>,
+    yes: bool,
+    no: bool,
+    choose: &[String],
+    text: Option<&str>,
+    json: bool,
+    sink: &mut K,
+) -> i32 {
+    use nexus_core_proto::question::{Answer, QuestionKind, Reply};
+    let list = match call(ctl, CtlRequest::QuestionList { node: node.clone() }).await {
+        Err(e) => return fail(sink, EXIT_DAEMON_UNREACHABLE, "daemon_unreachable", &format!("连不上本机的常驻程序（{e}）{DAEMON_HINT}")),
+        Ok(CtlResponse::Questions { questions, .. }) => questions,
+        Ok(CtlResponse::Error(e)) => return fail_wire(sink, &e),
+        Ok(_) => return fail(sink, EXIT_INTERNAL, "internal", "常驻程序的回应无法理解"),
+    };
+    let Some(q) = list.iter().find(|q| q.id == id) else {
+        return fail(sink, EXIT_NOT_FOUND, "not_found", &format!("没有等待回答的问题 {id}（可能已回答、已超时或不对本机开放）"));
+    };
+    let pick = |c: &str| -> Option<u8> {
+        if let Some(i) = q.spec.options.iter().position(|o| o == c) {
+            return u8::try_from(i).ok();
+        }
+        c.parse::<usize>().ok().filter(|n| (1..=q.spec.options.len()).contains(n)).and_then(|n| u8::try_from(n - 1).ok())
+    };
+    let answer = match q.spec.kind {
+        QuestionKind::Confirm if yes || no => Answer::Confirm(yes),
+        QuestionKind::Confirm => return fail(sink, EXIT_USAGE, "usage", "确认题用 --yes 或 --no 回答"),
+        QuestionKind::Single | QuestionKind::Multi if !choose.is_empty() => {
+            let mut picks = Vec::new();
+            for c in choose {
+                match pick(c) {
+                    Some(i) => picks.push(i),
+                    None => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &format!("没有这个选项：{c}")),
+                }
+            }
+            if q.spec.kind == QuestionKind::Single {
+                if picks.len() != 1 {
+                    return fail(sink, EXIT_USAGE, "usage", "单选题只能 --choose 一次");
+                }
+                Answer::Single(picks[0])
+            } else {
+                Answer::Multi(picks)
+            }
+        }
+        QuestionKind::Single | QuestionKind::Multi => return fail(sink, EXIT_USAGE, "usage", "单选、多选题用 --choose 回答"),
+        QuestionKind::Text => match text {
+            Some(t) => Answer::Text(t.to_string()),
+            None => return fail(sink, EXIT_USAGE, "usage", "短文本题用 --text 回答"),
+        },
+    };
+    let req = CtlRequest::QuestionAnswer { node: Some(node.unwrap_or_else(|| q.node.clone())), id: id.to_string(), reply: Reply::Answer(answer) };
+    match call(ctl, req).await {
+        Err(e) => fail(sink, EXIT_DAEMON_UNREACHABLE, "daemon_unreachable", &format!("连不上本机的常驻程序（{e}）{DAEMON_HINT}")),
+        Ok(CtlResponse::QuestionAnswered { node, id, outcome }) => {
+            let out = if json {
+                doc(json!({ "schema": JSON_SCHEMA, "node": node, "id": id, "outcome": outcome.kind() }))
+            } else {
+                format!("已回答 {node} 上的问题 {id}\n")
+            };
+            sink.out(out.as_bytes());
+            0
+        }
+        Ok(CtlResponse::Error(e)) => fail_wire(sink, &e),
+        Ok(_) => fail(sink, EXIT_INTERNAL, "internal", "常驻程序的回应无法理解"),
+    }
+}
 
 fn approvals_json(list: &[nexus_wire::ApprovalInfo], unreachable: &[String]) -> String {
     let approvals: Vec<Value> = list
@@ -4967,9 +5871,16 @@ fn skip_recovery_fix(cmd: &Cmd) -> String {
             }
             f
         }
+        Cmd::Recover { wait, .. } => {
+            let mut f = "nexus recover --from-shares --skip-recovery-check".to_string();
+            if let Some(w) = wait {
+                f.push_str(&format!(" --wait {w}"));
+            }
+            f
+        }
         _ => "nexus rotate-root --skip-recovery-check".to_string(),
     };
-    if matches!(cmd, Cmd::Init { json: true, .. } | Cmd::RotateRoot { json: true, .. }) {
+    if matches!(cmd, Cmd::Init { json: true, .. } | Cmd::RotateRoot { json: true, .. } | Cmd::Recover { json: true, .. }) {
         fix.push_str(" --json");
     }
     fix
@@ -4987,7 +5898,7 @@ fn init_code_text(name: &str, code: &str) -> String {
     )
 }
 
-fn rotate_code_text(r: &nexus_wire::RootRotateReport) -> String {
+pub(crate) fn rotate_code_text(r: &nexus_wire::RootRotateReport) -> String {
     format!(
         "已轮换网络根密钥（名册版本 {}，已通知 {} 台设备）。\n\n新恢复码（只显示这一次；旧恢复码已失效）：\n  {}\n\n{OFFLINE_SAVE_HINT}\n",
         r.roster_version, r.pushed, r.recovery_code
@@ -5045,11 +5956,20 @@ pub async fn run_recovery_interactive<C: Ctl, K: Sink>(
     sink: &mut K,
     ask: &mut dyn FnMut(&str) -> Option<String>,
 ) -> i32 {
-    const ATTEMPTS: usize = 5;
+    if let Cmd::Recover { from_shares: true, wait, .. } = cmd {
+        // R162：先收集分片；收齐、接管并轮换之后，新恢复码和 rotate-root 一样回填确认。
+        match recovery_shares_cli::collect(ctl, *wait).await {
+            recovery_shares_cli::Collected::Done(r) => {
+                let shown = format!("{}{}", recovery_shares_cli::recovered_text(&r), rotate_code_text(&r.rotated));
+                return confirm_recovery_interactive(cmd, &shown, ctl, sink, ask).await;
+            }
+            other => return recovery_shares_cli::fail_collected(sink, other),
+        }
+    }
     let req = match cmd {
         Cmd::Init { name, .. } => CtlRequest::Init { name: name.clone() },
         Cmd::RotateRoot { .. } => CtlRequest::RootRotate,
-        _ => return fail(sink, EXIT_USAGE, "usage", "只有 init 和 rotate-root 需要抄写校验"),
+        _ => return fail(sink, EXIT_USAGE, "usage", "只有 init、rotate-root 和 recover --from-shares 需要抄写校验"),
     };
     let shown = match call(ctl, req).await {
         Err(e) => {
@@ -5060,6 +5980,36 @@ pub async fn run_recovery_interactive<C: Ctl, K: Sink>(
         Ok(CtlResponse::RootRotated(r)) => rotate_code_text(&r),
         Ok(_) => return fail(sink, EXIT_INTERNAL, "internal", "常驻程序的回应无法理解"),
     };
+    confirm_recovery_interactive(cmd, &shown, ctl, sink, ask).await
+}
+
+/// 根轮换后旧分片已失效时的提示（R162）；没有分发过或不是管理设备时为空。
+async fn stale_shares_hint<C: Ctl>(ctl: &C) -> Option<String> {
+    match call(ctl, CtlRequest::RecoverySharesStatus).await {
+        Ok(CtlResponse::RecoverySharesStatus(nexus_wire::recovery_shares::RecoverySharesStatus {
+            distribution: Some(d), ..
+        })) if d.stale => {
+            let names: Vec<&str> = d.holders.iter().map(|h| h.name.as_str()).collect();
+            Some(format!(
+                "原来分发的恢复分片已随旧根失效：重新分发 `nexus recovery shares create --threshold {} --to {}`",
+                d.threshold,
+                names.join(",")
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// 显示新恢复码、清屏、要求回填确认（R144）。`shown` 是要显示的恢复码说明。
+async fn confirm_recovery_interactive<C: Ctl, K: Sink>(
+    cmd: &Cmd,
+    shown: &str,
+    ctl: &C,
+    sink: &mut K,
+    ask: &mut dyn FnMut(&str) -> Option<String>,
+) -> i32 {
+    const ATTEMPTS: usize = 5;
+    let shown = shown.to_string();
     let mut transcript = String::new();
     let say = |sink: &mut K, transcript: &mut String, text: &str| {
         sink.out(text.as_bytes());
@@ -5124,6 +6074,9 @@ pub async fn run_recovery_interactive<C: Ctl, K: Sink>(
     if matches!(cmd, Cmd::Init { .. }) {
         done.push('\n');
         done.push_str(INIT_NEXT_STEP);
+    }
+    if let Some(hint) = stale_shares_hint(ctl).await {
+        done.push_str(&format!("{hint}\n"));
     }
     sink.out(done.as_bytes());
     0
@@ -5399,6 +6352,32 @@ pub async fn run_proxy_engine(
     }
 }
 
+/// Keep the preview offline and separate from legacy partially applying YAML import.
+fn preview_unified_route(
+    file: &std::path::Path,
+) -> Result<nexus_net_core::import::UnifiedClashPlan, String> {
+    read_unified_input(file)?.compile().map_err(|e| match e.rule {
+        Some(i) => format!("第 {i} 条规则：{}", e.reason),
+        None => e.reason.to_string(),
+    })
+}
+
+fn read_unified_input(file: &std::path::Path) -> Result<nexus_net_core::import::UnifiedClashInput, String> {
+    use std::io::Read as _;
+
+    const MAX: u64 = 4 * 1024 * 1024;
+    let file = std::fs::File::open(file).map_err(|e| format!("无法打开预览文件：{e}"))?;
+    let mut bytes = Vec::new();
+    file.take(MAX + 1).read_to_end(&mut bytes)
+        .map_err(|e| format!("无法读取预览文件：{e}"))?;
+    if bytes.len() as u64 > MAX {
+        return Err("预览文件超过 4 MiB".into());
+    }
+    serde_json::from_slice(&bytes).map_err(|e| {
+        format!("无效的统一分流 JSON（第 {} 行，第 {} 列）", e.line(), e.column())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -5540,6 +6519,8 @@ mod tests {
             json!({
                 "id": "s_active",
                 "kind": "service",
+                "proto": "http",
+                "view_only": true,
                 "created_at_ms": 1_000,
                 "expires_at_ms": 9_000,
                 "max_uses": null,

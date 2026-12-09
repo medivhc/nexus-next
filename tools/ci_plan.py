@@ -102,7 +102,8 @@ def classify(paths: list[str], event: str) -> Plan:
             crate = parts[1]
             # Only browser-specific crates can bypass native L2/L3.
             full = True
-            if crate == "nexus-web-core":
+            # nexus-web-ssh（R164）：浏览器里的 SSH 模块，同时被 nexus-cli 的 share_ssh 场景直接运行。
+            if crate in {"nexus-web-core", "nexus-web-ssh"}:
                 web = True
             if crate in WIRE_CRATES:
                 compat = True
@@ -110,7 +111,7 @@ def classify(paths: list[str], event: str) -> Plan:
                 web = True
             if crate in NATIVE_CRATES:
                 compat = web = True
-            elif crate not in WIRE_CRATES and crate != "nexus-web-core" and crate not in FULL_ONLY_CRATES:
+            elif crate not in WIRE_CRATES and crate not in {"nexus-web-core", "nexus-web-ssh"} and crate not in FULL_ONLY_CRATES:
                 # New/unknown crate: fail closed. A crate added without
                 # updating the lists above runs every lane instead of
                 # silently skipping compat/web.

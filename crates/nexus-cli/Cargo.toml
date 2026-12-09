@@ -4,6 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Opt-in CI aggregate. Default builds and the full gate keep existing harnesses.
+ci-l2-bundle = []
+
+[[test]]
+name = "ci_l2_sim"
+path = "ci/l2_sim.rs"
+required-features = ["ci-l2-bundle"]
+
 [dependencies]
 tun-rs.workspace = true
 ipstack.workspace = true
@@ -15,6 +24,7 @@ nexus-sys-real.workspace = true
 nexus-fabric.workspace = true
 nexus-fabric-iroh.workspace = true
 nexus-runtime.workspace = true
+nexus-web-core.workspace = true
 tokio.workspace = true
 clap.workspace = true
 serde.workspace = true
@@ -76,4 +86,6 @@ rqrr = "0.10"
 # tools/platform_check.py（M11.3）。
 [target.'cfg(unix)'.dev-dependencies]
 nexus-testkit.workspace = true
+# 网页 SSH 终端（R164）：场景里的浏览器内 SSH 客户端核心与测试服务端。
+nexus-web-ssh = { workspace = true, features = ["test-server"] }
 nexus-fabric-sim.workspace = true

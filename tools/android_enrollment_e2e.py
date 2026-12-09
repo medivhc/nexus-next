@@ -5,7 +5,7 @@
   - 宿主机运行真实 `nexus discovery serve --mode self-hosted`、`local_relay`、以及 Linux `admin` 常驻程序；
   - Android 14 容器安装最新编译的 `nexus.apk`（内嵌含“入网审批”标签页的 React 管理界面与 `libnexus_android.so`）；
   - Android 节点提交 PoP 入网申请（`--platform android`）；
-  - 在 Android 真实 WebView（`ManagementActivity`）打开“入网审批”标签页，确认展示“官方生产默认服务尚未部署”，
+  - 在 Android 底栏“安全设置”打开真实 WebView 的“入网审批”，确认展示“官方生产默认服务尚未部署”，
     点击“检查本机审批状态”经 WebMessagePort + JNI 读出本机待审批的 SAS 校验串与公钥指纹；
   - 宿主机管理员拉取队列核对 SAS/指纹后批准；
   - 在 Android WebView 观察申请自动校验授权并加入网络；
@@ -16,6 +16,7 @@
 用法：python3 tools/android_enrollment_e2e.py --serial 127.0.0.1:5555 --relay-host <宿主机可达IP>
       --apk target/android/nexus.apk --bin /var/tmp/nexus-target/debug/nexus
       --android-bin target/android/x86_64/nexus --relay-bin /var/tmp/nexus-target/debug/examples/local_relay
+可加 --delegated-notice 实测委托通知；此脚本会卸载测试设备上的 Nexus，只能运行在专用容器/模拟器。
 """
 # covers: R122, R123
 import argparse
@@ -97,19 +98,19 @@ class Device:
     def shell(self, *args, check=True, timeout=60):
         return self.adb("shell", shlex.join(map(str, args)), check=check, timeout=timeout)
 
-    def nexus_raw(self, *args, timeout=45):
+    def nexus_raw(self, *args, timeout=45, data_dir=DATA):
         return subprocess.run(
             [
                 self.adb_bin, "-s", self.serial, "shell",
-                shlex.join(["env", f"NEXUS_DATA_DIR={DATA}", f"{self.remote}/nexus", *args, "--json"]),
+                shlex.join(["env", f"NEXUS_DATA_DIR={data_dir}", f"{self.remote}/nexus", *args, "--json"]),
             ],
             capture_output=True,
             text=True,
             timeout=timeout,
         )
 
-    def nexus(self, *args, check=True, timeout=45):
-        p = self.nexus_raw(*args, timeout=timeout)
+    def nexus(self, *args, check=True, timeout=45, data_dir=DATA):
+        p = self.nexus_raw(*args, timeout=timeout, data_dir=data_dir)
         if check and p.returncode != 0:
             raise RuntimeError(
                 f"Android nexus {' '.join(args)} 失败（{p.returncode}）\nSTDOUT: {p.stdout}\nSTDERR: {p.stderr}"
@@ -261,6 +262,323 @@ def host_fixture(stack, args, work, proof):
     return r_url, disc_url, admin, records
 
 
+def check_delegated_enrollment(stack, args, work, device, r_url, disc_url, admin, invite):
+    """Run only against the isolated Android enrollment fixture, not a user's phone."""
+    denied = device.nexus_raw("enroll", "approver", "inbox", "admin")
+    assert denied.returncode != 0, "an ordinary device cannot read the delegated queue without a grant"
+    grant = admin("enroll", "approver", "grant", "phone")
+    assert any(row["device"] == "phone" for row in grant["approvers"]), "phone grant was not issued"
+
+    applicant_dir = work / "notice-applicant"
+    base = [str(args.bin), "--data-dir", str(applicant_dir)]
+    with (work / "notice-applicant.log").open("w") as log:
+        proc = subprocess.Popen(
+            [*base, "daemon", "--name", "notice-applicant", "--relay", r_url, "--no-discovery", "--rendezvous", "disabled"],
+            stdout=log, stderr=log,
+        )
+    stack.callback(stop_process, proc)
+    wait_for("test applicant daemon", lambda: (applicant_dir / "ctl.sock").is_socket())
+    fixture = json.loads(command(*base, "enroll", "request", invite, "--name", "notice-applicant", "--json"))["record"]
+    assert fixture["status"] == "pending"
+    assert fixture["provider_url"] == disc_url
+
+    def notice():
+        # Match only the active record with the app's separate channel/tag.
+        dump = device.shell("dumpsys", "notification", "--noredact")
+        match = re.search(r"NotificationRecord\([^\n]*pkg=link\.bewith\.nexus [^\n]*tag=nexus-enrollment-inbox\b[^\n]*", dump)
+        return match.group(0) if match else ""
+
+    assert not notice(), "a signed grant alone does not start background polling"
+    def open_delegated_inbox():
+        # Use the actual accessible signer button, not the WebView's native select popup.
+        # Scroll the page until the focused section is visible; passive polling cannot do that.
+        size = device.shell("wm", "size")
+        width, height = map(int, re.findall(r"(\d+)x(\d+)", size)[-1])
+        label = lambda value: value == "选择签发设备 admin"
+        refreshed_signers = False
+        diagnostics = {"panel": False, "no_admin": False, "picker": False}
+        for _ in range(10):
+            tree = device.ui()
+            if tree is not None:
+                tokens = [n.get(attr, "") for n in tree.iter("node") for attr in ("text", "content-desc")]
+                diagnostics["panel"] |= any("受委托审批普通设备" in token for token in tokens)
+                diagnostics["no_admin"] |= any("名册未报告管理员设备" in token for token in tokens)
+                diagnostics["picker"] |= any(label(token) for token in tokens)
+            if device.tap(tree, label):
+                break
+            if not refreshed_signers and device.tap(tree, lambda value: value == "刷新签发设备"):
+                refreshed_signers = True
+                time.sleep(0.8)
+                continue
+            device.shell("input", "swipe", width // 2, height * 4 // 5, width // 2, height * 2 // 5, 400)
+        else:
+            roles = [row.get("role") for row in device.nexus("ls").get("devices", [])]
+            raise AssertionError(f"cannot open signer picker: {diagnostics}; trust roles={roles}")
+        device.wait_tap("查阅核验后的收件箱", lambda v: v == "查看委托收件箱", timeout=30)
+        wait_for("手机收件箱确实看见测试申请", lambda: "notice-applicant" in device.ui_values(), timeout=35)
+
+    if args.delegated_approval:
+        open_delegated_inbox()
+        print("通过  Android 选择签发设备并通过真实委托收件箱读取待审申请")
+        device.wait_tap("在手机收件箱核对并批准", lambda v: v == "核对并批准", timeout=30)
+        # WebView may omit the DOM id on the accessibility EditText. Limit any
+        # fallback to the unique password field in the visible approval form.
+        diagnostics = {"tree": False, "confirm": False, "exact_field": False, "password_field": False}
+        def focus_sas():
+            tree = device.ui()
+            if tree is None:
+                return False
+            diagnostics["tree"] = True
+            nodes = list(tree.iter("node"))
+            confirm = any(n.get(k, "") == "确认批准普通设备" for n in nodes for k in ("text", "content-desc"))
+            diagnostics["confirm"] |= confirm
+            fields = []
+            for node in nodes:
+                if node.get("class") != "android.widget.EditText" and node.get("password") != "true":
+                    continue
+                bounds = re.findall(r"\d+", node.get("bounds", ""))
+                if len(bounds) != 4:
+                    continue
+                x1, y1, x2, y2 = map(int, bounds)
+                if x2 <= x1 or y2 <= y1:
+                    continue
+                labels = " ".join(node.get(k, "") for k in ("resource-id", "content-desc", "text"))
+                exact = any(mark in labels for mark in ("delegated-approval-sas", "完整校验串", "XXXX-XXXX"))
+                masked = node.get("password") == "true"
+                fields.append((node, exact, masked, (x1 + x2) // 2, (y1 + y2) // 2))
+                diagnostics["exact_field"] |= exact
+                diagnostics["password_field"] |= masked
+            candidates = [f for f in fields if f[1]]
+            if not candidates and confirm:
+                candidates = [f for f in fields if f[2]]
+            if len(candidates) != 1:
+                return False
+            field, _, _, px, py = candidates[0]
+            if field.get("focused") != "true":
+                device.shell("input", "tap", px, py)
+                return False
+            return True
+
+        try:
+            wait_for("完整校验串输入框确实获得焦点", focus_sas, timeout=32)
+        except RuntimeError as err:
+            raise AssertionError(f"approval form accessibility flags: {diagnostics}") from err
+        # Synthetic SAS is captured in-process; never print it or invoke a shell on the host.
+        typed = subprocess.run(
+            [device.adb_bin, "-s", device.serial, "shell", shlex.join(["input", "text", fixture["challenge_sas"]])],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15, check=False,
+        )
+        assert typed.returncode == 0, "cannot enter synthetic confirmation code"
+        if re.search(r"\bmInputShown=true\b", device.shell("dumpsys", "input_method", check=False)):
+            device.shell("input", "keyevent", "KEYCODE_BACK")
+        before = next(row for row in admin("enroll", "list")["records"] if row["request_id"] == fixture["request_id"])
+        assert before["status"] == "pending", "selecting an applicant and entering a code must not approve it"
+        device.wait_tap("从 Android 发出真实批准", lambda v: v == "确认批准普通设备", timeout=30)
+        wait_for("UI 确认签发设备已批准并送达",
+                 lambda: any("签发设备已批准并送交发现服务" in text for text in device.ui_values()), timeout=40)
+        record = next(row for row in admin("enroll", "list")["records"] if row["request_id"] == fixture["request_id"])
+        assert record["status"] == "approved", "the root signer must record the actual decision"
+        joined = json.loads(command(*base, "enroll", "status", "--wait", "--timeout", "30", "--json"))
+        assert joined["joined"], "the separate applicant must validate membership and enter the network"
+        expected_admin = next(row["node_id"] for row in admin("ls")["devices"] if row["self"])
+        observed_admin = json.loads(command(*base, "status", "admin", "--json"))
+        assert observed_admin["node_id"] == expected_admin, "the separate applicant must see the expected signer identity"
+        response = json.loads(command(*base, "service", "health", "admin/web", "--probe", "--json", timeout=45))
+        assert response["reachable"] and response["device"] == "admin", "joined applicant must reach the fixture service"
+        assert response["source"] == "notice-applicant", "the joiner must make the probe itself"
+        print("PASS(android-delegated-approval): phone decision, root delivery, applicant signed join and service probe")
+        return
+
+    def enable_notice_on_phone():
+        open_delegated_inbox()
+        device.wait_tap("显式启用本次连接提醒", lambda v: v == "开启本次连接的入网提醒", timeout=25)
+    enable_notice_on_phone()
+    # Check the unlocked overview using the same authenticated inbox observation.
+    device.shell("am", "start", "-n", f"{APP}/.MainActivity")
+    device.wait_tap("返回总览", lambda v: v == "tab_0", timeout=25)
+    wait_for("总览显示 1 条由签发端核验的待审申请",
+             lambda: "待审入网申请 · 1（查看）" in device.ui_values(), timeout=25)
+    device.wait_tap("总览待办跳到安全设置", lambda v: v == "m1_pending_enrollment", timeout=25)
+    wait_for("待办只打开入网审批", lambda: "查看委托收件箱" in device.ui_values(), timeout=25)
+
+    entry = wait_for("Android 系统收到专用入网提醒", notice, timeout=25)
+    assert "vis=SECRET" in entry, "notification must hide from lock screen"
+    for sensitive in ("notice-applicant", fixture["challenge_sas"], fixture["request_id"]):
+        assert sensitive not in entry, "notification must not include applicant, SAS, or request ID"
+
+    device.shell("cmd", "statusbar", "expand-notifications", check=False)
+    lines = device.ui_values()
+    assert "确认批准普通设备" not in lines and fixture["challenge_sas"] not in lines
+    device.wait_tap("在系统通知栏打开入网审批", lambda v: v == "有待审入网申请", timeout=25)
+    wait_for("通知仅导航到入网审批页", lambda: "查看委托收件箱" in device.ui_values(), timeout=35)
+    current = admin("enroll", "list")
+    row = next(row for row in current["records"] if row["request_id"] == fixture["request_id"])
+    assert row["status"] == "pending", "opening a notification must not approve its request"
+    device.wait_tap("关闭已存在的提醒", lambda v: v == "关闭入网提醒", timeout=25)
+    # Reopen from home to reset the signer picker and re-arm the watcher.
+    device.shell("input", "keyevent", "KEYCODE_BACK")
+    device.wait_tap("从 Android 底栏重新打开安全设置", lambda v: v == "tab_4", timeout=25)
+    enable_notice_on_phone()
+    wait_for("撤销前确认通知仍在系统通知栏", notice, timeout=25)
+    admin("enroll", "approver", "revoke", "phone")
+    assert device.nexus_raw("enroll", "approver", "inbox", "admin").returncode != 0
+    wait_for("管理员撤授权后通知消失", lambda: not notice(), timeout=85)
+    device.wait_tap("撤销后返回总览", lambda v: v == "tab_0", timeout=25)
+    wait_for("总览清掉已撤权的角标", lambda: "m1_pending_enrollment" not in device.ui_values(), timeout=25)
+    print("通过  Android 委托提醒：授权后显式开启、系统记录隐藏锁屏、点击不裁决、撤权后清除")
+
+
+def check_profile_enrollment(stack, args, work, device, old_admin, original_relay):
+    """A real second network, not a seeded profile or a fake joined report."""
+    directory = work / "second-network"
+    directory.mkdir()
+    relay, discovery, admin, _ = host_fixture(stack, args, directory, "profile-enrollment-fixture")
+    invite = admin("enroll", "invite", "--discovery", discovery)
+    print("多网络：核对旧网络持久化文件")
+    old = device.shell("sha256sum", f"{DATA}/device_key.bin", f"{DATA}/root_pub.bin")
+    index = f"{DATA}/network-profiles.properties"
+    pending = f"{DATA}/network-profile-enrollment.properties"
+
+    def tap(text):
+        device.wait_tap(text, lambda v: v == text, timeout=40)
+
+    def shows(text):
+        return any(text in value for value in device.ui_values())
+
+    def no_vpn():
+        return not device.shell("sh", "-c", f"test -S {DATA}/ctl.sock && echo running", check=False)
+
+    device.shell("am", "start", "-W", "-f", "0x10008000", "-n", f"{APP}/.Automation", "--es", "action", "stop")
+    wait_for("先断开旧网络的 VPN", lambda: no_vpn() and shows("未连接（VPN 未启动）"), timeout=35)
+    before_link = len(admin("enroll", "list")["records"])
+    uri = "nexus://join?invite=" + invite["invite"]
+    started = subprocess.run(
+        [device.adb_bin, "-s", device.serial, "shell",
+         shlex.join(["am", "start", "-W", "-a", "android.intent.action.VIEW", "-d", uri, APP])],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20, check=False,
+    )
+    assert started.returncode == 0, "could not open the signed invite link on Android"
+    wait_for("Android 打开扫码邀请的本地签名预览", lambda: shows("邀请签名有效"), timeout=25)
+    assert len(admin("enroll", "list")["records"]) == before_link, "opening intent must not submit an enrollment"
+    assert not device.shell("cat", pending, check=False), "opening intent must not stage an identity"
+    tap("知道了")
+    tap("switch_network")
+    tap("验证入网邀请")
+    tap("preview_network_invite_input")
+    # This is a disposable signed fixture, but do not reproduce the invite in exceptions.
+    entered = subprocess.run(
+        [device.adb_bin, "-s", device.serial, "shell", shlex.join(["input", "text", invite["invite"]])],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20, check=False,
+    )
+    assert entered.returncode == 0, "failed to enter synthetic invite"
+    device.shell("input", "keyevent", "KEYCODE_BACK")
+    tap("验证")
+    wait_for("确认页显示签名发现服务", lambda: shows(discovery), timeout=25)
+    print("多网络：签名邀请已在 Android 验证，尚未发起申请")
+    queue_before = len(admin("enroll", "list")["records"])
+    tap("继续申请")
+    wait_for("申请确认页或明确的 VPN 状态提示",
+             lambda: shows("确认申请加入新网络") or shows("暂不能申请入网"), timeout=25)
+    for reason in ("请先断开 VPN", "始终开启或锁定 VPN", "此 VPN 由管理员管理",
+                   "无法确认当前 VPN", "另一个网络操作"):
+        assert not shows(reason), f"second network preflight refused: {reason}"
+    assert shows("确认申请加入新网络"), "did not open the staging form"
+    device.wait_tap("选择网络显示名输入框",
+                    lambda v: v in ("staged_network_label", "给网络取一个本机显示名"), timeout=30)
+    device.shell("input", "text", "SecondFixture")
+    device.wait_tap("选择本机名称输入框",
+                    lambda v: v in ("staged_device_label", "设备名（英文、数字、- 或 _）"), timeout=30)
+    device.shell("input", "text", "second-phone")
+    device.shell("input", "keyevent", "KEYCODE_BACK")
+    assert len(admin("enroll", "list")["records"]) == queue_before, "only explicit submit may publish an enrollment"
+    tap("提交入网申请")
+    wait_for("Android 显示等待管理员审批", lambda: shows("等待管理员审批"), timeout=50)
+    record = next(row for row in admin("enroll", "list")["records"]
+                  if row["device_name"] == "second-phone" and row["status"] == "pending")
+    # Confirm the code locally and do not write it to CI logs.
+    assert shows(record["challenge_sas"])
+    assert not device.shell("cat", index, check=False), "an unapproved profile must not be indexed"
+    assert no_vpn() and device.shell("sha256sum", f"{DATA}/device_key.bin", f"{DATA}/root_pub.bin") == old
+    stage = device.shell("cat", pending)
+    match = re.search(r"(?m)^id=([a-f0-9-]{36})$", stage)
+    assert match, "missing staged profile identity"
+    profile = match.group(1)
+    staged_dir = f"{DATA}/network-profiles/{profile}"
+
+    tap("知道了")
+    signed = admin("enroll", "approve", record["request_id"])
+    assert signed["delivered"]
+    tap("switch_network")
+    tap("查看待入网申请")
+    wait_for("获批后 Android 验签并保存新网络", lambda: shows("新网络已保存"), timeout=50)
+    saved = device.shell("cat", index)
+    assert "active=legacy" in saved and profile in saved and no_vpn()
+    assert device.shell("sha256sum", f"{DATA}/device_key.bin", f"{DATA}/root_pub.bin") == old
+    assert device.shell("sha256sum", f"{staged_dir}/root_pub.bin").split()[0] != old.splitlines()[1].split()[0]
+    assert len([r for r in old_admin("enroll", "list")["records"] if r["device_name"] == "second-phone"]) == 0
+
+    tap("知道了")
+    tap("switch_network")
+    tap("SecondFixture · second-phone")
+    tap("选择")
+    wait_for("只手动选网，不启动 VPN",
+             lambda: f"active={profile}" in device.shell("cat", index) and no_vpn(), timeout=35)
+    device.shell(
+        "am", "start", "-W", "-f", "0x10008000", "-n", f"{APP}/.Automation",
+        "--es", "name", "second-phone", "--es", "relay", relay,
+        "--ez", "discovery", "false", "--es", "rendezvous", "disabled",
+    )
+    received = wait_for("新档案真正连到第二个网络的管理员",
+                        lambda: (lambda status: status if status.get("online") else None)(
+                            device.nexus("status", "admin", data_dir=staged_dir, check=False)), timeout=55)
+    signed_admin = next(row for row in admin("ls")["devices"] if row["self"])
+    assert received["node_id"] == signed_admin["node_id"], "must connect to the new network, not the old admin"
+    device.shell("am", "start", "-W", "-f", "0x10008000", "-n", f"{APP}/.Automation", "--es", "action", "stop")
+    wait_for("断开第二个网络", lambda: not device.shell("sh", "-c", f"test -S {staged_dir}/ctl.sock && echo running", check=False), timeout=35)
+    tap("switch_network")
+    tap("已有网络")
+    tap("选择")
+    wait_for("切回旧档案", lambda: "active=legacy" in device.shell("cat", index), timeout=30)
+
+    # A local forget is not a remote revocation. The tested device is a member
+    # of the disposable second network, never its root signing device.
+    saved_before_forget = device.shell("cat", index)
+    tap("switch_network")
+    tap("SecondFixture · second-phone")
+    tap("忘记此网络")
+    tap("取消")
+    assert device.shell("cat", index) == saved_before_forget
+    assert device.shell("sha256sum", f"{staged_dir}/device_key.bin").strip()
+
+    tap("switch_network")
+    tap("SecondFixture · second-phone")
+    tap("忘记此网络")
+    tap("确认忘记")
+    # MainActivity reports the outcome in a transient Toast, not an accessible
+    # dialog. Require durable evidence from the on-device index and directory.
+    def local_profile_removed():
+        current = device.shell("cat", index)
+        return "active=legacy" in current and profile not in current and not device.shell(
+            "sh", "-c", f"test -e {staged_dir} && echo exists", check=False,
+        )
+
+    wait_for("仅移除本机第二网络身份", local_profile_removed, timeout=35)
+    forgotten = device.shell("cat", index)
+    assert "active=legacy" in forgotten and profile not in forgotten and no_vpn()
+    assert not device.shell("sh", "-c", f"test -e {staged_dir} && echo exists", check=False)
+    assert device.shell("sha256sum", f"{DATA}/device_key.bin", f"{DATA}/root_pub.bin") == old
+    assert any(row["request_id"] == record["request_id"] for row in admin("enroll", "list")["records"])
+    print("PASS(android-profile-forget): cancel preserves; confirm removes only the inactive local profile")
+    device.shell(
+        "am", "start", "-W", "-f", "0x10008000", "-n", f"{APP}/.Automation",
+        "--es", "name", "phone", "--es", "relay", original_relay,
+        "--ez", "discovery", "false", "--es", "rendezvous", "disabled",
+    )
+    wait_for("旧档案身份仍正常运行", lambda: bool(device.nexus("status", check=False).get("name")), timeout=45)
+    assert device.shell("sha256sum", f"{DATA}/device_key.bin", f"{DATA}/root_pub.bin") == old
+    print("通过  多网络真入网：旧身份不变、已签名才保存、只手动切换并连接真实第二网络")
+
+
 def run(args, work):
     proof = "nexus-android-enroll-" + secrets.token_hex(6)
     remote = "/data/local/tmp/" + proof
@@ -320,11 +638,10 @@ def run(args, work):
         sas = rec["challenge_sas"]
         fp = rec["fingerprint"]
         req_id = rec["request_id"]
-        print(f"通过  2. Android 提交 PoP 入网申请（SAS={sas}，platform=android）")
+        print("通过  2. Android 提交 PoP 入网申请（platform=android）")
 
-        # 3. 打开 Android 真实 WebView ManagementActivity -> 点击“入网审批”标签页并经 JNI 查询状态
-        device.wait_tap("从首页打开 ManagementActivity（设备与服务）", lambda v: v == "设备与服务", timeout=60)
-        device.wait_tap("在 Android WebView 切换到“入网审批”标签页", lambda v: v == "入网审批", timeout=60)
+        # 3. 从底栏安全设置打开真实 WebView 的入网审批，经 JNI 查询状态
+        device.wait_tap("从 Android 底栏打开安全设置", lambda v: v == "tab_4", timeout=60)
 
         def shows_enrollment_page():
             vals = device.ui_values()
@@ -343,7 +660,7 @@ def run(args, work):
             return sas in joined and "待审批" in joined
 
         wait_for("Android WebView 显示与本机一致的 SAS 校验串与待审批状态", shows_pending_sas, timeout=45, interval=1.0)
-        print(f"通过  4. Android WebView 经 JNI 展示真实待审批 SAS（{sas}）")
+        print("通过  4. Android WebView 经 JNI 展示真实待审批 SAS")
 
         # 4. 宿主机管理员拉取队列、核对 SAS/指纹并批准
         listed = admin("enroll", "list")
@@ -402,6 +719,11 @@ def run(args, work):
         assert "head-health" in records, records
         print(f"通过  7. Android 入网后与 admin 跨容器连通（path={st['path']}, rtt={st['rtt_ms']}ms, ttfb={health.get('ttfb_ms')}ms）")
 
+        if args.delegated_notice or args.delegated_approval:
+            check_delegated_enrollment(stack, args, work, device, r_url, disc_url, admin, inv["invite"])
+        if args.profile_enrollment:
+            check_profile_enrollment(stack, args, work, device, admin, r_url)
+
         # 7. 宿主机管理员撤销 Android 设备 -> 验证 Android fail-closed
         rev = admin("enroll", "revoke", "phone", "--reason", "Android 容器验收撤销")
         assert rev["name"] == "phone" and rev["roster_version"] >= 2, rev
@@ -430,6 +752,10 @@ def main():
     parser.add_argument("--bin", type=Path, default=ROOT / "target/debug/nexus")
     parser.add_argument("--android-bin", type=Path, default=ROOT / "target/android/x86_64/nexus")
     parser.add_argument("--relay-bin", type=Path, default=ROOT / "target/debug/examples/local_relay")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--delegated-notice", action="store_true", help="在专用测试设备验证普通成员委托通知")
+    mode.add_argument("--delegated-approval", action="store_true", help="在专用测试设备验证裁决、签发、真实入网和服务探测")
+    mode.add_argument("--profile-enrollment", action="store_true", help="仅专用模拟器：验证第二个网络的真正入网")
     args = parser.parse_args()
     for key in ("apk", "bin", "android_bin", "relay_bin"):
         setattr(args, key, getattr(args, key).resolve(strict=True))

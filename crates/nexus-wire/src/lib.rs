@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 pub mod connectivity;
 pub mod flow;
 pub mod management;
+pub mod recovery_shares;
 mod service_health;
 pub use service_health::{ServiceHealth, ServiceHealthCheck, ServiceHealthError, ServiceHealthEvent, ServiceHealthState, ServiceProbeType};
 
@@ -20,7 +21,7 @@ pub use service_health::{ServiceHealth, ServiceHealthCheck, ServiceHealthError, 
 /// 规则见 docs/protocol.md。
 pub const WIRE_VERSION: u16 = 19;
 /// 次版本：同一主版本内只增加请求、回应和错误码，已有的编码不变（M7.1）。
-pub const WIRE_MINOR: u16 = 14;
+pub const WIRE_MINOR: u16 = 25;
 /// 单帧上限。超过即视为协议错误。
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -146,7 +147,7 @@ pub enum Request {
     ShareDriveList { token: [u8; 16], path: String },
     /// 临时分享（M9.1）：访客读取被分享文件（或被分享目录下的相对子路径）最多 `max` 字节。
     ShareDriveRead { token: [u8; 16], path: String, max: u64 },
-    /// 临时分享（M9.1）：访客连接被分享的 HTTP 服务。
+    /// 临时分享（M9.1）：访客连接被分享的 HTTP 服务；19.18 起也连原始 TCP 服务（`ShareTarget::Tcp`，R160、R161）。
     ShareServiceConnect { token: [u8; 16] },
     /// 临时分享（M9.1）：访客只读观看被分享的终端会话。
     ShareSessionWatch { token: [u8; 16], size: Size },
@@ -192,6 +193,333 @@ pub enum Request {
     /// 所以之后追加的变体都要同样 cfg 掉（或给网页节点放占位变体）。
     #[cfg(not(target_arch = "wasm32"))]
     NodeProfile,
+    /// Read only the ordinary-member enrollment inbox for the authenticated approver.
+    #[cfg(not(target_arch = "wasm32"))]
+    EnrollmentApproverInbox,
+    #[cfg(not(target_arch = "wasm32"))]
+    EnrollmentApproverDecide(Box<nexus_core_proto::enrollment_approver::SignedEnrollmentApproverVote>),
+    /// 多端口服务组（19.17，R159）：列出对调用者开放的端口组（不含发布方本机地址）。授权与 `SvcList` 相同。回应 `SvcGroups`。
+    #[cfg(not(target_arch = "wasm32"))]
+    SvcGroups,
+    /// 连到端口组 `name` 里的一个 TCP 端口。授权 `svc.connect@<设备>/svc/<组>`；端口不在组里时 `NotFound`。之后的流与 `SvcConnect` 相同。
+    #[cfg(not(target_arch = "wasm32"))]
+    SvcGroupConnect { name: String, port: u16 },
+    /// 转发数据报到端口组 `name` 里的一个 UDP 端口。授权同上；之后的帧与 `SvcDatagram` 相同。
+    #[cfg(not(target_arch = "wasm32"))]
+    SvcGroupDatagram { name: String, port: u16 },
+    /// 恢复码门限分片（19.19，R162）：管理设备把一片交给持片设备。只接受名册里的管理设备以设备身份发来。回应 `Ok`。
+    #[cfg(not(target_arch = "wasm32"))]
+    RecoveryShareStore(Box<recovery_shares::RecoveryShareParcel>),
+    /// 管理设备请不再持片的设备删除旧集合 `set_id` 的分片（尽力而为）。回应 `Ok`。
+    #[cfg(not(target_arch = "wasm32"))]
+    RecoveryShareDrop { set_id: [u8; 16] },
+    /// 请求设备向持片设备要片（等持片设备主人确认）。只接受名册里的设备身份。回应 `RecoveryShare`。
+    #[cfg(not(target_arch = "wasm32"))]
+    RecoveryShareRequest { request_id: [u8; 16] },
+    /// 附着确切终端实例（19.20）。Explicit native peer attach; `expected` binds retries, not authorization.
+    #[cfg(not(target_arch = "wasm32"))]
+    SessionAttachVerified { name: String, create: bool, size: Size, expected: Option<SessionIncarnation> },
+
+    // 网页节点的占位（19.21）：上面 cfg 掉的 11 个变体在 wasm32 上各占一个序号，让后面的变体在网页节点上
+    // 与常驻设备编号一致。占位变体从不发出；之后再追加 cfg 掉的变体时这里也要补一个。
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad0,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad1,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad2,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad3,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad4,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad5,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad6,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad7,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad8,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad9,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad10,
+    /// agent 的结构化询问（19.21，R139）：列出这台设备上等待本人回答的问题。调用者和 `ApprovalList` 一样
+    /// 只能是这台设备的审批设备或有 `approval.*` 授权的网页登录；agent 凭据一律拒绝。回应 `Questions`。
+    QuestionList,
+    /// 回答或拒答这台设备上的一个问题。回应 `QuestionAnswered`；已有结局时为 `InvalidState`。
+    QuestionAnswer { id: String, reply: nexus_core_proto::question::Reply },
+    /// agent 收件箱（19.22，R140）：这台设备上调用者有权看到的 agent 待办与近况。agent 凭据和网页登录一律拒绝；
+    /// 待审批单、问题和最近结局只给这台设备的审批设备（资格同 `ApprovalList`），agent 建立的终端会话给名册内的设备。
+    /// 回应 `Inbox`。追加在末尾、不 cfg（网页节点暂不发出）。
+    Inbox,
+    /// 硬件签名审批（19.23，R137）：列出等待裁决的审批单，并标出哪些要本人签名确认。调用者资格同 `ApprovalList`。
+    /// 回应 `ApprovalsV2`。旧设备回应 `UnsupportedVersion`，调用方退回 `ApprovalList`（旧设备没有签名审批单）。
+    /// 网页节点不参与签名审批，不编译它们。
+    #[cfg(not(target_arch = "wasm32"))]
+    ApprovalListV2,
+    /// 用签名审批设备的硬件密钥签过名的裁决（R137）。目标设备按自己的审批单重建签名内容
+    /// （[`nexus_core_proto::signed_approval::VerdictStatement`]）验签，通过才生效。只接受以设备身份发来、
+    /// 登记为签名审批设备的审批设备。回应 `ApprovalDecided`。
+    #[cfg(not(target_arch = "wasm32"))]
+    ApprovalDecideSigned {
+        id: String,
+        decision: nexus_core_proto::approval::Decision,
+        signed_at: Timestamp,
+        not_after: Timestamp,
+        /// DER 编码的 ECDSA P-256 签名。
+        signature: Vec<u8>,
+    },
+    /// 把发来请求的设备登记为这台设备的签名审批设备（R137），已登记的换成新密钥。只接受以设备身份发来的审批设备。回应 `Ok`。
+    #[cfg(not(target_arch = "wasm32"))]
+    ApprovalSignerEnroll(nexus_core_proto::signed_approval::SignerEnrollment),
+    /// 取消发来请求的设备在这台设备上的签名审批登记（R137）。回应 `Ok`。
+    #[cfg(not(target_arch = "wasm32"))]
+    ApprovalSignerRemove,
+    /// 带释放策略的 Vault 推送（R138）：与 `VaultPush` 相同，另带“需本人签名释放”的策略。
+    /// 标了签名释放的条目只用它推送；旧设备回应 `UnsupportedVersion` 时**不退回** `VaultPush`（旧设备不认识签名要求，
+    /// 拿到秘密就会无签名释放），这台设备拿不到这条秘密。
+    #[cfg(not(target_arch = "wasm32"))]
+    VaultPushV2 { name: String, entry: Option<VaultCipherEntry>, policy: nexus_core_proto::vault::ReleasePolicy },
+    /// 带释放策略的 Vault 同步（R138）。回应 `VaultEntriesV2`。旧的 `VaultPull` 的回应里不含标了签名释放的条目。
+    #[cfg(not(target_arch = "wasm32"))]
+    VaultPullV2,
+    // 网页节点的占位（19.23）：上面 cfg 掉的 6 个变体，让之后追加的变体在网页节点上序号一致。
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad11,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad12,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad13,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad14,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad15,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad16,
+    /// 手机传感器（19.24，R141）：以 agent 身份按次请这台手机拍一张照、录一段短音或定位一次。
+    /// 只接受 agent；手机本地要对这个 agent 打开了这一项，每次都在手机上生成只能本机裁决、只能单次放行的审批单，
+    /// 放行后由手机 App 采集，回应 `HardwareCapture`（只回传这一次，手机不留副本）。
+    /// `max_ms` 只对录音有意义（上限见 `SENSOR_MAX_AUDIO_MS`）。能力关闭、agent 不在名单里或 App 不能采集时立即失败，不排队。
+    /// 旧设备回应 `UnsupportedVersion`。网页节点不编译。
+    #[cfg(not(target_arch = "wasm32"))]
+    SensorCapture { kind: HardwareKind, max_ms: u32 },
+    // 网页节点的占位（19.24）：上面 cfg 掉的 `SensorCapture`。
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad17,
+    /// 推送唤醒（19.25，R136）：审批设备（只接受设备身份，且须是这台设备的审批设备）登记自己的推送地址
+    /// （UnifiedPush 推送地址，https）和一个随机的不透明唤醒句柄。之后这台设备上有命中 `ask` 的审批单或给本人的问题时，
+    /// 向推送地址 POST 这个句柄（不带任何业务内容）。同一设备再登记即替换。回应 `Ok`。旧设备回应 `UnsupportedVersion`。
+    #[cfg(not(target_arch = "wasm32"))]
+    PushWakeRegister { endpoint: String, handle: String },
+    /// 推送唤醒（19.25，R136）：取消发来的设备在这台设备上的推送登记（没有登记也算成功）。回应 `Ok`。
+    #[cfg(not(target_arch = "wasm32"))]
+    PushWakeUnregister,
+    // 网页节点的占位（19.25）：上面 cfg 掉的两个推送唤醒变体。
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad18,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad19,
+}
+
+/// 推送唤醒（R136）：唤醒句柄是 32 字节随机数的十六进制（64 个字符）。
+pub const PUSH_HANDLE_LEN: usize = 64;
+/// 推送地址的长度上限。
+pub const PUSH_MAX_ENDPOINT: usize = 512;
+
+/// 推送唤醒（R136）：最近一次向某台审批设备发推送的结果。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushDelivery {
+    pub at: Timestamp,
+    pub ok: bool,
+    /// 给人看的说明（HTTP 状态或连接错误），不含推送地址的路径。
+    pub detail: String,
+}
+
+/// 推送唤醒（R136）：本机上一台审批设备的推送登记（目标设备一侧）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushTargetInfo {
+    pub device: String,
+    /// 推送地址的主机名（不显示路径：UnifiedPush 地址的路径本身就是投递凭据）。
+    pub endpoint_host: String,
+    pub registered_at: Timestamp,
+    pub last: Option<PushDelivery>,
+}
+
+/// 推送唤醒（R136）：本机（手机）在一台设备上的登记结果。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushNodeState {
+    pub node: String,
+    pub registered: bool,
+    /// 没登记上的原因（不是它的审批设备、连不上、版本较旧……）。
+    pub error: Option<String>,
+}
+
+/// 推送唤醒（R136）的状态：本机作为手机的登记，以及本机作为目标设备收到的登记。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushStatus {
+    /// 本机是否打开了推送唤醒（登记了推送地址）。
+    pub enabled: bool,
+    pub endpoint_host: Option<String>,
+    /// 本机在各设备上的登记结果（只在内存里，常驻程序重启后重新登记）。
+    pub nodes: Vec<PushNodeState>,
+    /// 本机最近一次收到并认出的唤醒。
+    pub last_wake: Option<Timestamp>,
+    /// 在本机登记了推送的审批设备。
+    pub targets: Vec<PushTargetInfo>,
+    /// 在本机打开了审批资格（`set-approver`，不含管理设备）却没有登记推送的设备（它们只在 App 运行时收到审批单）。
+    pub approvers_without_push: Vec<String>,
+    /// 官方推送中继是否已部署：未部署，线上默认不可用。
+    pub official_relay_deployed: bool,
+}
+
+/// 手机传感器（R141）：短录音的上限与默认时长。
+pub const SENSOR_MAX_AUDIO_MS: u32 = 30_000;
+pub const SENSOR_DEFAULT_AUDIO_MS: u32 = 10_000;
+/// 一次采集结果的数据上限（照片、录音），留出帧头余量。
+pub const SENSOR_MAX_DATA: usize = 900 * 1024;
+
+/// 手机传感器的一项（R141）在手机上的设置与可采集状态。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SensorKindStatus {
+    pub kind: HardwareKind,
+    pub enabled: bool,
+    /// 对哪些 agent 开放（agent 名）。
+    pub agents: Vec<String>,
+    /// 手机 App 最近报告这一项能采集（有硬件、App 在运行）。
+    pub available: bool,
+}
+
+/// 手机传感器设置（R141）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SensorStatus {
+    pub kinds: Vec<SensorKindStatus>,
+    /// 手机 App（采集方）最近是否在线。
+    pub host_online: bool,
+    /// 正在等待采集或采集中的一次调用。
+    pub active: Option<SensorJob>,
+}
+
+/// 一次放行后的采集任务（R141），交给手机 App 执行。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SensorJob {
+    pub id: String,
+    pub kind: HardwareKind,
+    pub max_ms: u32,
+    pub agent_label: String,
+    /// agent 所在的设备。
+    pub via: String,
+    /// 采集方已经取走（正在采集）。
+    pub taken: bool,
+}
+
+/// 收件箱里一台设备的内容（19.22，R140）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxDigest {
+    /// 调用者是这台设备的审批设备时才有；不是时为 `None`（界面据此说明为什么看不到）。
+    pub approver: Option<InboxApproverView>,
+    /// agent 建立、仍在运行的终端会话。
+    pub sessions: Vec<AgentSessionInfo>,
+}
+
+/// 审批设备能看到的部分：待审批单、待回答的问题、最近的结局（新的在前）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxApproverView {
+    pub approvals: Vec<ApprovalInfo>,
+    pub questions: Vec<QuestionInfo>,
+    pub recent: Vec<InboxOutcome>,
+}
+
+/// 一条最近的结局：审批单或问题。不含回答内容与拒绝说明（审计也不记）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxOutcome {
+    /// `approval` 或 `question`。
+    pub kind: String,
+    pub id: String,
+    pub node: String,
+    pub agent_label: String,
+    pub agent_id: nexus_core_proto::PublicKey,
+    /// 审批单：能力与具体操作；问题：题目。
+    pub summary: String,
+    /// 审批单：`approved_once`、`approved_ttl`、`denied_by_user`、`approval_timeout`、`cancelled`；
+    /// 问题：`answered`、`declined`、`timeout`、`cancelled`。以字符串传，以后加了新结局旧界面照样能显示。
+    pub outcome: String,
+    pub at: Timestamp,
+}
+
+/// agent 建立、仍在运行的一个终端会话（R140）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSessionInfo {
+    pub node: String,
+    pub name: String,
+    pub agent_label: String,
+    pub agent_id: nexus_core_proto::PublicKey,
+    pub clients: u32,
+    pub created_at: Timestamp,
+    pub size: Size,
+}
+
+/// 一张审批单和它是否要本人签名确认（19.23，R137）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalInfoV2 {
+    pub info: ApprovalInfo,
+    /// 有值时只接受登记的签名审批设备的签名裁决；`max_ttl_ms` 是限时放行的上限（0 为只能单次放行）。
+    pub signature: Option<nexus_core_proto::approval::SignRequirement>,
+}
+
+/// 一条带释放策略的 Vault 密文条目（19.23，R138）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultCipherEntryV2 {
+    pub entry: VaultCipherEntry,
+    pub policy: nexus_core_proto::vault::ReleasePolicy,
+}
+
+/// 一个等待本人回答的问题，给审批设备看（R139）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionInfo {
+    pub id: String,
+    /// 问题所在的设备（提问的 agent 经由的设备）。
+    pub node: String,
+    pub agent_label: String,
+    pub agent_id: nexus_core_proto::PublicKey,
+    pub spec: nexus_core_proto::question::QuestionSpec,
+    pub reason: Option<String>,
+    pub created_at: Timestamp,
+    pub deadline: Timestamp,
+}
+
+/// Server-selected terminal registration identity. Stable only in the same daemon lifetime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionIncarnation {
+    pub boot: [u8; 16],
+    pub generation: u64,
+}
+
+/// 一个端口组，给使用方看的部分（R159）：不含发布方的本机地址。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceGroupInfo {
+    pub name: String,
+    pub ports: Vec<nexus_net_core::port_group::PortRange>,
 }
 
 /// 节点自述的补充（R148）：节点对自己的说法，不签名、不进名册。
@@ -272,12 +600,17 @@ pub struct ApprovalInfo {
     pub deadline: Timestamp,
 }
 
-/// 临时分享的目标（M9.1）：全部为只读访问。
+/// 临时分享的目标（M9.1）：文件、网页服务、终端都是只读访问。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ShareTarget {
     Drive { ws: String, path: String },
     Service { name: String },
     Terminal { session: String },
+    /// 19.18（R160、R161）：原始 TCP 服务（`vnc`、`ssh`、`rdp`、`tcp` 等，`--proto http` 仍是 `Service`）。
+    /// `proto` 是创建分享时服务说明里的协议，访客据此选择浏览器直连或桌面/手机引导；
+    /// `view_only` 只对 `vnc` 有意义：分享设备在转发时拦下键盘、鼠标和剪贴板消息（R160）。
+    /// 追加在末尾；19.17 及更早的设备解不了这个变体，访客会得到“请升级”的说明。
+    Tcp { name: String, proto: String, view_only: bool },
 }
 
 impl ShareTarget {
@@ -286,6 +619,7 @@ impl ShareTarget {
             ShareTarget::Drive { .. } => "drive",
             ShareTarget::Service { .. } => "service",
             ShareTarget::Terminal { .. } => "terminal",
+            ShareTarget::Tcp { .. } => "tcp",
         }
     }
 
@@ -294,6 +628,7 @@ impl ShareTarget {
             ShareTarget::Drive { ws, path } => format!("{device}/drive/{ws}:{path}"),
             ShareTarget::Service { name } => format!("{device}/svc/{name}"),
             ShareTarget::Terminal { session } => format!("{device}/session/{session}"),
+            ShareTarget::Tcp { name, .. } => format!("{device}/svc/{name}"),
         }
     }
 }
@@ -550,7 +885,28 @@ impl Request {
             Request::WithReason { body, .. } => body.class(),
             Request::ApprovalRules | Request::SvcHealth { .. } | Request::Managed(_) => TrafficClass::Interactive,
             #[cfg(not(target_arch = "wasm32"))]
-            Request::Connectivity(_) | Request::NodeProfile => TrafficClass::Interactive,
+            Request::Connectivity(_) | Request::NodeProfile | Request::EnrollmentApproverInbox
+            | Request::EnrollmentApproverDecide(_) | Request::SvcGroups
+            | Request::SvcGroupConnect { .. } | Request::SvcGroupDatagram { .. }
+            | Request::SessionAttachVerified { .. } => TrafficClass::Interactive,
+            #[cfg(not(target_arch = "wasm32"))]
+            Request::RecoveryShareStore(_) | Request::RecoveryShareDrop { .. } | Request::RecoveryShareRequest { .. } => {
+                TrafficClass::Interactive
+            }
+            Request::QuestionList | Request::QuestionAnswer { .. } | Request::Inbox => TrafficClass::Interactive,
+            #[cfg(not(target_arch = "wasm32"))]
+            Request::ApprovalListV2
+            | Request::ApprovalDecideSigned { .. }
+            | Request::ApprovalSignerEnroll(_)
+            | Request::ApprovalSignerRemove
+            | Request::VaultPushV2 { .. }
+            | Request::VaultPullV2 => TrafficClass::Interactive,
+            #[cfg(not(target_arch = "wasm32"))]
+            Request::SensorCapture { .. } => TrafficClass::Interactive,
+            #[cfg(not(target_arch = "wasm32"))]
+            Request::PushWakeRegister { .. } | Request::PushWakeUnregister => TrafficClass::Interactive,
+            #[cfg(target_arch = "wasm32")]
+            _ => TrafficClass::Interactive,
         }
     }
 }
@@ -716,6 +1072,17 @@ pub enum RouteExplanation {
     AppDomain { app: String, index: u32, rule: management::AppDomainRule, captured: bool },
     /// 按应用 `app` 的整应用动作（R150 第 3 层）。
     AppDefault { app: String, outbound: nexus_net_core::route::Outbound, captured: bool },
+    Unified { index: Option<u32>, outbound: nexus_net_core::route::Outbound },
+    /// 两段式 `<设备>.internal`（R159）：`port` 的 TCP / UDP 分别属于哪个对本机开放的端口组（`None` 为不在任何组里，连接会被拒绝）。
+    /// `groups` 是对本机开放的全部组；`error` 是问不到对方时的原因（离线、版本较旧、设备不在名册），这时其余字段为空。
+    Device {
+        device: String,
+        port: u16,
+        tcp_group: Option<String>,
+        udp_group: Option<String>,
+        groups: Vec<ServiceGroupInfo>,
+        error: Option<String>,
+    },
 }
 
 impl RouteExplanation {
@@ -723,9 +1090,9 @@ impl RouteExplanation {
     pub fn layer(&self) -> nexus_net_core::app_route::Layer {
         use nexus_net_core::app_route::{is_hard, Layer};
         match self {
-            Self::Service { .. } | Self::BadInternalName => Layer::Hard,
+            Self::Service { .. } | Self::BadInternalName | Self::Device { .. } => Layer::Hard,
             Self::Rule { rule, .. } if is_hard(&rule.outbound) => Layer::Hard,
-            Self::Rule { .. } | Self::Default { .. } => Layer::Global,
+            Self::Rule { .. } | Self::Default { .. } | Self::Unified { .. } => Layer::Global,
             Self::AppDomain { .. } => Layer::AppDomain,
             Self::AppDefault { .. } => Layer::AppDefault,
         }
@@ -872,6 +1239,64 @@ pub enum Response {
     /// 见 [`Request::NodeProfile`]（19.12，R148）：网页节点不编译。
     #[cfg(not(target_arch = "wasm32"))]
     NodeProfile(NodeProfile),
+    #[cfg(not(target_arch = "wasm32"))]
+    EnrollmentApproverInbox(EnrollmentApproverInbox),
+    #[cfg(not(target_arch = "wasm32"))]
+    EnrollmentApproverDecided {
+        request_id: nexus_core_proto::enrollment::RequestId,
+        roster_version: Option<u64>,
+        delivered: bool,
+    },
+    /// 见 [`Request::SvcGroups`]（19.17，R159）。
+    #[cfg(not(target_arch = "wasm32"))]
+    SvcGroups(Vec<ServiceGroupInfo>),
+    /// 见 [`Request::RecoveryShareRequest`]（19.19，R162）。
+    #[cfg(not(target_arch = "wasm32"))]
+    RecoveryShare(recovery_shares::RecoveryShareReply),
+    /// 见 [`Request::SessionAttachVerified`]（19.20）。Precedes the usual session output; sent only for the explicit verified attach request.
+    #[cfg(not(target_arch = "wasm32"))]
+    SessionAttachedVerified(SessionIncarnation),
+    // 网页节点的占位（19.21）：见 `Request::WasmPad0`。上面 cfg 掉的 7 个变体各占一个序号。
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad0,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad1,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad2,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad3,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad4,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad5,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad6,
+    /// 见 [`Request::QuestionList`]（19.21，R139）。
+    Questions(Vec<QuestionInfo>),
+    /// 见 [`Request::QuestionAnswer`]：回答生效后的结局。
+    QuestionAnswered { id: String, outcome: nexus_core_proto::question::QuestionOutcome },
+    /// 见 [`Request::Inbox`]（19.22，R140）。
+    Inbox(InboxDigest),
+    /// 见 [`Request::ApprovalListV2`]（19.23，R137）。
+    #[cfg(not(target_arch = "wasm32"))]
+    ApprovalsV2(Vec<ApprovalInfoV2>),
+    /// 见 [`Request::VaultPullV2`]（19.23，R138）。
+    #[cfg(not(target_arch = "wasm32"))]
+    VaultEntriesV2(Vec<VaultCipherEntryV2>),
+    // 网页节点的占位（19.23）。
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad7,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1165,6 +1590,188 @@ pub enum CtlRequest {
     RouteAppList,
     /// 按某个应用说明 `target`（主机:端口）会走哪里、命中第几层（R150）。回应 `Explained`。
     RouteExplainApp { target: String, app: management::AppSelector },
+    UnifiedRoutesStatus,
+    UnifiedRoutesSet { input: Option<nexus_net_core::import::UnifiedClashInput> },
+    UnifiedRouteRevision,
+    UnifiedRoutesSetIfCurrent {
+        epoch: [u8; 16],
+        revision: u64,
+        input: nexus_net_core::import::UnifiedClashInput,
+    },
+    EnrollmentApproverManage(EnrollmentApproverCommand),
+    EnrollmentApproverReadInbox { signer: String },
+    EnrollmentApproverSubmit {
+        signer: String,
+        request_id: String,
+        decision: EnrollmentApproverInput,
+    },
+    DnsRulesChangeIfUnchanged {
+        expected: Vec<nexus_net_core::dns_policy::DnsRule>,
+        change: DnsRuleChange,
+    },
+    /// Append-only owner compare-and-swap for explicit local fault-test rules.
+    HttpFaultRulesChangeIfUnchanged {
+        expected: Vec<nexus_net_core::http_rewrite::HttpRule>,
+        change: HttpFaultRuleChange,
+    },
+    /// Local owner: loopback services eligible for guarded removal.
+    LocalServiceRegistrations,
+    LocalServiceRemove { name: String, revision: NodeId },
+    /// 管理界面编辑规则（R157）：当前规则仍等于 `expected` 时，把第 `index` 条（从 1 开始）替换为 `rule`。
+    /// 替换前保存 LKG 快照，`RouteRollback` 可恢复。回应 `RouteImported`；仅本机控制者可用。
+    RouteReplaceIfUnchanged { index: u32, rule: nexus_net_core::route::Rule, expected: Vec<nexus_net_core::route::Rule> },
+    /// 管理设备改一条 Vault 条目的授权设备（R157），不需要重新输入秘密：本机解开后按新授权重新加密推送，
+    /// 被移出的设备擦除本地密文。只能收窄授权（新设备要 `VaultPut`），`version` 必须是界面看到的版本。回应 `VaultPut`。
+    VaultGrantSet { name: String, devices: Vec<String>, version: u64 },
+    /// 在本机发布一个多端口服务组（R159）：`host` 只留在本机。
+    PublishGroup { name: String, host: core::net::IpAddr, ports: Vec<nexus_net_core::port_group::PortRange> },
+    /// 列出一台设备上对调用者开放的端口组（R159）。回应 `ServiceGroups`。
+    ServiceGroups { node: String },
+    /// 连到一台设备上端口组里的一个 TCP 端口（R159）；之后同 `Connect`。
+    ConnectGroup { node: String, name: String, port: u16 },
+    /// 管理设备把恢复秘密做 `threshold`-of-n 分片分给 `to` 里的设备（R162）。回应 `RecoverySharesCreated`。agent 不能用。
+    RecoverySharesCreate { threshold: u8, to: Vec<String> },
+    /// 本机的分片状态（R162）。回应 `RecoverySharesStatus`。agent 不能用。
+    RecoverySharesStatus,
+    /// 持片设备上的放片请求（R162）。回应 `RecoveryShareRequests`。agent 不能用。
+    RecoverySharesRequests,
+    /// 持片设备主人放片（`release`）或拒绝（R162）。`id` 是请求编号。回应 `RecoveryShareRequests`。agent 不能用。
+    RecoverySharesDecide { id: String, release: bool },
+    /// 从持片设备收集分片，收齐后接管并轮换根（R162）。回应 `RecoverFromShares`。agent 不能用。
+    RecoverFromShares,
+    /// agent 向本人提问（R139，`nexus ask-human`）：问题挂在本机，本机的审批设备回答；一直等到回答、拒答、
+    /// 超时或取消，回应 `HumanAnswer`。只接受带凭据、有 `human.ask@<本机>` 授权的 agent。
+    /// `timeout_ms` 为空时用默认的 2 分钟；`to` 给了时只让这台审批设备看到。
+    AskHuman { spec: nexus_core_proto::question::QuestionSpec, timeout_ms: Option<u64>, to: Option<String> },
+    /// 列出等待本人回答的问题（R139）；不给设备时问遍所有在线设备。回应 `Questions`。agent 不能用。
+    QuestionList { node: Option<String> },
+    /// 回答或拒答一个问题（R139）。回应 `QuestionAnswered`。agent 不能用。
+    QuestionAnswer { node: Option<String>, id: String, reply: nexus_core_proto::question::Reply },
+    /// agent 收件箱（R140）：问遍所有设备。回应 `Inbox`。agent 不能用。
+    Inbox,
+    /// 列出待审批单并标出要本人签名的（R137）；不给设备时问遍。回应 `ApprovalsV2`。agent 不能用。
+    ApprovalListV2 { node: Option<String> },
+    /// 提交一份签名裁决（R137）：签名在本机之外完成（手机 Keystore，或测试里的软件密钥），本机只转交。
+    /// `node` 是审批单所在的设备。回应 `ApprovalDecided`。agent 不能用。
+    ApprovalDecideSigned {
+        node: String,
+        id: String,
+        decision: nexus_core_proto::approval::Decision,
+        signed_at: Timestamp,
+        not_after: Timestamp,
+        signature: Vec<u8>,
+    },
+    /// 准备一份签名裁决（R137）：找到审批单（`node` 为空时问遍），按它和本机身份生成要签名的字节。
+    /// 签名在本机之外完成，之后用 `ApprovalDecideSigned` 提交。回应 `ApprovalSignPayload`。agent 不能用。
+    ApprovalSignPrepare { node: Option<String>, id: String, decision: nexus_core_proto::approval::Decision },
+    /// 把本机登记为签名审批设备（R137）：发给 `nodes`（空为问遍名册里的设备；本机也算）。回应 `SignerEnrolled`。agent 不能用。
+    SignerEnroll { enrollment: nexus_core_proto::signed_approval::SignerEnrollment, nodes: Vec<String> },
+    /// 取消本机的签名审批登记（R137）：发给 `nodes`（空为问遍）。回应 `SignerEnrolled`。agent 不能用。
+    SignerUnenroll { nodes: Vec<String> },
+    /// 本机登记的签名审批设备（R137）。回应 `Signers`。agent 不能用。
+    SignerList,
+    /// 在本机移除一台设备的签名审批登记（R137）。回应 `Signers`。agent 不能用。
+    SignerRemove { device: String },
+    /// 本机是否接受软件密钥登记（仅测试，默认关）；`on` 为空时只查询。回应 `Signers`。agent 不能用。
+    SignerAllowSoftware { on: Option<bool> },
+    /// 管理设备设置 Vault 条目的释放策略（R138）：重新推送；`version` 必须是界面看到的版本。回应 `VaultPut`。agent 不能用。
+    VaultPolicySet { name: String, policy: nexus_core_proto::vault::ReleasePolicy, version: u64 },
+    /// 本机可见的 Vault 条目连同释放策略（R138）。回应 `VaultListV2`。
+    VaultListV2,
+    /// 同 `VaultPut`，可同时设置释放策略（R138）；`policy` 为空时沿用条目原来的策略。回应 `VaultPut`。agent 不能用。
+    VaultPutV2 { name: String, value: Vec<u8>, devices: Vec<String>, policy: Option<nexus_core_proto::vault::ReleasePolicy> },
+    /// 手机传感器（R141）：agent 按次请 `node`（手机）采集一项。只接受带凭据的 agent。回应 `SensorCaptured`。
+    SensorCapture { node: String, kind: HardwareKind, max_ms: u32 },
+    /// 本机的手机传感器设置与状态（R141）。回应 `SensorStatus`。agent 不能用。
+    SensorStatus,
+    /// 设置本机的一项手机传感器（R141）：打开/关闭、对哪些 agent 开放（整组替换）。回应 `SensorStatus`。agent 不能用。
+    SensorSet { kind: HardwareKind, enabled: Option<bool>, agents: Option<Vec<String>> },
+    /// 采集方（手机 App，测试里是假传感器）报到并取任务（R141）：`available` 是现在能采集的项。
+    /// 回应 `SensorJobs`（取走的任务标为 `taken`）。agent 不能用。
+    SensorHostPoll { available: Vec<HardwareKind> },
+    /// 采集方交回一次采集的结果或失败原因（R141）。回应 `Ok`。agent 不能用。
+    SensorHostFulfil { id: String, result: Result<HardwareCapture, String> },
+    /// 推送唤醒（R136）的状态。回应 `PushStatus`。agent 不能用。
+    PushStatus,
+    /// 打开（给推送地址）或关闭（`None`）本机的推送唤醒：向名册里的设备登记或取消登记。
+    /// 关闭时本机的唤醒句柄全部作废。回应 `PushStatus`。agent 不能用。
+    PushSet { endpoint: Option<String> },
+    /// 推送到达（手机 App 收到 UnifiedPush 消息，测试里由命令行扮演）：核对唤醒句柄。回应 `PushWoken`。agent 不能用。
+    PushWake { message: String },
+}
+
+/// 一台登记的签名审批设备（R137），给人看。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignerInfo {
+    pub device: String,
+    pub kind: nexus_core_proto::signed_approval::SignerKind,
+    pub label: String,
+    pub enrolled_at: Timestamp,
+}
+
+/// 登记或取消登记的结果（R137）：每台设备一行。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignerEnrollResult {
+    pub node: String,
+    /// `None` 为成功，否则是失败原因。
+    pub error: Option<WireError>,
+}
+
+/// 带释放策略的 Vault 条目摘要（R138）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultEntryInfoV2 {
+    pub info: VaultEntryInfo,
+    pub policy: nexus_core_proto::vault::ReleasePolicy,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EnrollmentApproverInput {
+    Approve(EnrollmentSas),
+    Reject,
+}
+
+/// Local control input only; never sent in the peer wire request or Debug output.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentSas(pub String);
+
+impl core::fmt::Debug for EnrollmentSas {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("EnrollmentSas([redacted])")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EnrollmentApproverCommand {
+    Grant { device: String, ttl_secs: u64 },
+    Revoke { device: String },
+    List,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentApproverInfo {
+    pub device: String,
+    pub device_id: NodeId,
+    pub expires_at: Timestamp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HttpFaultRuleChange {
+    Add(nexus_net_core::http_rewrite::HttpRule),
+    Remove { id: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DnsRuleChange {
+    Add(nexus_net_core::dns_policy::DnsRule),
+    Remove { id: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalServiceRegistration {
+    pub name: String,
+    pub protocol: String,
+    pub port: u16,
+    pub revision: NodeId,
 }
 
 /// 自适应选路里的一个目标（R108）。
@@ -1331,6 +1938,89 @@ pub enum CtlResponse {
     RouteAppAdded { index: u32, warnings: Vec<String> },
     /// 全部交叉规则（R150），按编号顺序。
     RouteApps(Vec<AppRouteInfo>),
+    UnifiedRoutes { active: bool, rules: u32 },
+    UnifiedRouteRevision { epoch: [u8; 16], revision: u64 },
+    EnrollmentApprovers(Vec<EnrollmentApproverInfo>),
+    EnrollmentApproverInbox(EnrollmentApproverInbox),
+    EnrollmentApproverDecision(EnrollmentApproverResult),
+    LocalServiceRegistrations(Vec<LocalServiceRegistration>),
+    /// 一台设备上对调用者开放的端口组（R159）。
+    ServiceGroups { node: String, groups: Vec<ServiceGroupInfo> },
+    /// 恢复码门限分片（R162）。
+    RecoverySharesCreated(recovery_shares::RecoverySharesCreated),
+    RecoverySharesStatus(recovery_shares::RecoverySharesStatus),
+    RecoveryShareRequests(Vec<recovery_shares::ShareRequestInfo>),
+    RecoverFromShares(recovery_shares::RecoverFromSharesReport),
+    /// `AskHuman` 的结局（R139）：问题所在设备、编号、题目和结局。
+    HumanAnswer {
+        node: String,
+        id: String,
+        spec: nexus_core_proto::question::QuestionSpec,
+        outcome: nexus_core_proto::question::QuestionOutcome,
+    },
+    Questions { questions: Vec<QuestionInfo>, unreachable: Vec<String> },
+    QuestionAnswered { node: String, id: String, outcome: nexus_core_proto::question::QuestionOutcome },
+    /// 收件箱（R140）：各设备的内容。`unreachable` 是没问到的设备；`outdated` 是协议早于 19.22 的设备，
+    /// 只从它们取到了待审批单与问题（`InboxDevice::digest.sessions` 为空、`recent` 为空）。
+    Inbox { devices: Vec<InboxDevice>, unreachable: Vec<String>, outdated: Vec<String> },
+    /// 见 [`CtlRequest::ApprovalListV2`]（R137）。
+    ApprovalsV2 { approvals: Vec<ApprovalInfoV2>, unreachable: Vec<String> },
+    /// 见 [`CtlRequest::ApprovalSignPrepare`]（R137）：`message` 是要签名的字节（域前缀加规范编码）。
+    ApprovalSignPayload {
+        node: String,
+        approval: ApprovalInfoV2,
+        decision: nexus_core_proto::approval::Decision,
+        signed_at: Timestamp,
+        not_after: Timestamp,
+        message: Vec<u8>,
+    },
+    /// 见 [`CtlRequest::SignerEnroll`]（R137）。
+    SignerEnrolled(Vec<SignerEnrollResult>),
+    /// 本机的签名审批设备与是否接受软件密钥（R137）。
+    Signers { signers: Vec<SignerInfo>, allow_software: bool },
+    /// 见 [`CtlRequest::VaultListV2`]（R138）。
+    VaultListV2(Vec<VaultEntryInfoV2>),
+    /// 见 [`CtlRequest::SensorCapture`]（R141）。
+    SensorCaptured { node: String, capture: HardwareCapture },
+    /// 见 [`CtlRequest::SensorStatus`]（R141）。
+    SensorStatus(SensorStatus),
+    /// 见 [`CtlRequest::SensorHostPoll`]（R141）。
+    SensorJobs(Vec<SensorJob>),
+    /// 见 [`CtlRequest::PushStatus`]（R136）。
+    PushStatus(PushStatus),
+    /// 见 [`CtlRequest::PushWake`]（R136）：`known` 为假时这条推送不是本机发出的句柄（旧句柄或伪造），应忽略。
+    PushWoken { known: bool, node: Option<String> },
+}
+
+/// 收件箱里的一台设备（本机控制通道，R140）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxDevice {
+    pub node: String,
+    pub digest: InboxDigest,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentApproverResult {
+    pub request_id: nexus_core_proto::enrollment::RequestId,
+    pub roster_version: Option<u64>,
+    pub delivered: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentApproverInbox {
+    pub grant_id: nexus_core_proto::enrollment::GrantId,
+    pub grant_expires_at: Timestamp,
+    pub pending: Vec<EnrollmentApproverPending>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentApproverPending {
+    pub request_id: nexus_core_proto::enrollment::RequestId,
+    pub applicant: NodeId,
+    pub device: String,
+    pub platform: String,
+    pub fingerprint: String,
+    pub expires_at: Timestamp,
 }
 
 /// 一条应用 × 域名/地址段交叉规则及其应用此刻是否被本机接管（R150）。
@@ -1349,7 +2039,7 @@ pub struct AppRouteInfo {
 pub enum DnsProbeKind {
     /// `<服务>.<设备>.internal`；`device_known`：设备在名册中。
     Service { service: String, device: String, device_known: bool },
-    /// 两段式 `<设备>.internal`：Nexus 只按服务给名字，设备级地址尚未支持。
+    /// 两段式 `<设备>.internal`：设备地址（R159），只放行设备发布的端口组。
     DeviceOnly { device: String, device_known: bool },
     /// 其他以 `.internal` 结尾的写法。
     BadInternal,
@@ -1392,7 +2082,7 @@ pub struct DnsProbeReport {
     pub full_capture: bool,
     /// DNS 规则（R105）的判定：`default` / `private_internal` / `allow:<id>` / `block_nxdomain:<id>` / `block_nodata:<id>` / `override:<id>`。
     pub dns_rule: String,
-    /// 路由判定：`service` / `bad_internal_name` / `rule:<序号从 1 开始>:<出站>` / `default:<出站>`。
+    /// 路由判定：`service` / `device`（R159）/ `bad_internal_name` / `rule:<序号从 1 开始>:<出站>` / `default:<出站>`。
     pub route: String,
     pub a: DnsProbeAnswer,
     pub aaaa: DnsProbeAnswer,

@@ -203,6 +203,10 @@ impl Transport for SimTransport {
     ) -> io::Result<Option<nexus_core_proto::enrollment::SignedEnrollmentDecision>> {
         sim_discovery_poll_decision(provider_url, network_id, request_id, auth)
     }
+
+    async fn push_post(&self, endpoint: &str, body: Vec<u8>) -> io::Result<u16> {
+        sim_push_post(endpoint, body)
+    }
 }
 
 #[derive(Default)]
@@ -479,4 +483,52 @@ impl Connection for SimConn {
             SimConn::Outgoing { .. } => Ok(None),
         }
     }
+}
+
+/// 仿真里的推送中继（R136）：每个推送地址记下收到的内容；可设成离线或回应指定的状态码。
+#[derive(Default)]
+struct SimPushEndpoint {
+    offline: bool,
+    status: Option<u16>,
+    received: Vec<Vec<u8>>,
+}
+
+thread_local! {
+    static SIM_PUSH: RefCell<std::collections::BTreeMap<String, SimPushEndpoint>> =
+        const { RefCell::new(std::collections::BTreeMap::new()) };
+}
+
+fn sim_push_post(endpoint: &str, body: Vec<u8>) -> io::Result<u16> {
+    SIM_PUSH.with(|reg| {
+        let mut reg = reg.borrow_mut();
+        let e = reg.entry(endpoint.to_string()).or_default();
+        if e.offline {
+            return Err(io::Error::new(io::ErrorKind::ConnectionRefused, "仿真：推送中继离线"));
+        }
+        let status = e.status.unwrap_or(201);
+        if (200..300).contains(&status) {
+            e.received.push(body);
+        }
+        Ok(status)
+    })
+}
+
+/// 测试辅助：清空当前线程的仿真推送中继。
+pub fn sim_push_reset() {
+    SIM_PUSH.with(|reg| reg.borrow_mut().clear());
+}
+
+/// 测试辅助：让某个推送地址离线（连不上），或恢复。
+pub fn sim_push_set_offline(endpoint: &str, offline: bool) {
+    SIM_PUSH.with(|reg| reg.borrow_mut().entry(endpoint.to_string()).or_default().offline = offline);
+}
+
+/// 测试辅助：让某个推送地址回应指定的 HTTP 状态（`None` 为默认的 201）。
+pub fn sim_push_set_status(endpoint: &str, status: Option<u16>) {
+    SIM_PUSH.with(|reg| reg.borrow_mut().entry(endpoint.to_string()).or_default().status = status);
+}
+
+/// 测试辅助：某个推送地址成功收到的内容。
+pub fn sim_push_received(endpoint: &str) -> Vec<Vec<u8>> {
+    SIM_PUSH.with(|reg| reg.borrow().get(endpoint).map(|e| e.received.clone()).unwrap_or_default())
 }

@@ -151,6 +151,34 @@ nexus device revoke laptop               # 再把丢了的那台移出名册
 - **网络里一台设备都不剩时，恢复码没有用处**：重新 `nexus init` 建一个网络。
 - 恢复码（或者原来的管理设备）落到别人手里，等于网络被接管：在管理设备上 `nexus rotate-root` 轮换根密钥（R75），旧恢复码立即失效。
 
+#### 恢复码门限分片（R162）
+
+不想让恢复码在任何一处完整存在时，可以在管理设备上把它分成 k 片（默认 2-of-3）交给几台**不同故障域**的成员设备，
+每片只有接收它的那台设备能解开；任何单独一片都还原不出恢复码，分片也不进 Vault。
+
+```sh
+nexus recovery shares create --to home,office,nas        # 管理设备上：2-of-3 分发（--threshold 改阈值，至少 2）
+nexus status                                             # 管理设备：恢复分片：已确认放置 3/3 片（还原需要 2 片）
+```
+
+管理设备失联时，在**任一还在的成员设备**上收集分片：
+
+```sh
+nexus recover --from-shares                  # 本机持片时自动计入；第一次通常退出码 124，列出在等谁确认
+nexus recovery shares requests               # 在每台持片设备上：看谁在要片
+nexus recovery shares release <请求编号>     # 带外核实（电话、当面）后放片；拒绝用 deny
+nexus recover --from-shares                  # 再运行一次（或加 --wait 120）：收齐后接管
+```
+
+- 管理界面（桌面、`nexus ui`、Android 内嵌页）「安全与凭据 → 恢复分片」页（R165）做同样的事：管理设备上看已确认放置 p/n 片与各持片设备是否在线，确认后分发或重新分发；
+  持片设备上看放片请求，核对请求设备、输入请求编号后放片，或拒绝。用分片接管只在命令行做（要抄写校验新恢复码），页面上只有说明。
+- 每片都要持片设备**主人在那台设备上**确认（请求、放片、拒绝都记进那台设备的 `nexus audit`）；agent 凭据与网页登录不能分发、查看、放出或收集分片（105）。
+- 收齐后本机成为管理设备，并在同一步自动轮换根密钥：旧恢复码和所有旧分片立即作废。终端里会显示新恢复码并要求回填确认（同 `rotate-root`）；
+  脚本里必须加 `--skip-recovery-check`。输出里给出重新分发的命令。
+- 凑不齐时什么都不改：还在等确认 124、有人拒绝以致不可能凑齐 105、分片都已因根轮换失效 107、网络里没人持片 109。
+- 管理设备 `rotate-root` 之后旧分片全部失效：`nexus status` 和 `rotate-root` 的输出会提示重新分发；`nexus doctor` 在分片不够或失效时给出警告。
+- 持片设备的主人只应在确认管理设备确实失联后放片：管理设备还在线时凑齐分片同样会接管（与用恢复码 `nexus recover` 相同）。
+
 ## 3. 从零开始：三台设备
 
 例子：
@@ -632,6 +660,131 @@ nexus device set-approver phone on        # 在目标设备上让 phone 也能�
 - 等待审批的入口：节点间的请求（`exec`、终端会话、服务、出口、工作区同步等），以及 agent 在目标设备本机上的 `exec`、终端会话、服务、
   工作区读写和 Vault 读取（后两项 M12.4 起）。
 
+### agent 向本人提问（R139）
+
+给 agent 询问授权后，它可以向你提一个结构化问题：确认（是/否）、单选、多选或短文本。问题挂在 agent 所在的设备上，
+出现在那台设备的审批设备上（和审批单同一批设备：管理设备、`set-approver` 打开的设备、有 `approval.*` 授权的网页登录）。
+
+```sh
+nexus agent issue --label claude-code --grant 'human.ask@home' --grant 'term.exec@home' --ttl 4h
+# agent 一侧（在 home 上，带 --agent 或 NEXUS_AGENT），一直等到有结局：
+nexus ask-human "部署到哪里？" --type single --option staging --option prod --timeout 5m --json
+nexus ask-human "提交说明写什么？" --type text --to phone     # 只让审批设备 phone 看到
+# 你这一侧：
+nexus questions ls                              # 问遍在线设备
+nexus questions answer <编号> --choose prod     # 单选/多选写选项文字或从 1 开始的序号，多选可写多次
+nexus questions answer <编号> --yes             # 确认题；短文本题用 --text "…"
+nexus questions decline <编号> --note "等我开完会"
+```
+
+- 退出码：0 已回答（回答原样写到标准输出，`--json` 时在 `answer` 里），111 拒答（带说明），124 超时（不当成任何选项），
+  105 没有询问授权、询问授权写成了 `--ask`，或等待期间 agent 被撤销。
+- `nexus mcp` 的 `ask_human` 工具参数是 `prompt`、`type`、`options`、`timeout_s`、`to`、`reason`；结果的 `status` 是
+  `answered`、`declined`、`timeout` 或 `cancelled`，只有 `answered` 时 `isError` 为假；没有授权时 `code` 为 `denied`。
+- 题目最长 500 字符，选项 2 到 10 个、每个 64 字符，短文本回答最长 500 字符，等待 1 秒到 10 分钟（默认 2 分钟）；每个 agent 最多同时挂 4 个问题。
+- 在管理页（桌面、`nexus ui`、Android 内嵌页）的「安全与凭据 → agent 提问」和网页节点“agent 的提问”卡片里也能回答。
+  Android 上问题和审批单走同一个通知通道：通知只提示“有问题要问你”，点开进管理页回答。
+- agent 只能提问：它看不到问题列表，也不能代本人回答（即使持有 `*@**`，105 并记审计）。回答只是数据，不构成任何授权，不能代替审批。
+- 提问的设备的 `nexus audit` 记录询问授权的判定、问题生成（`ask`）、结局（`answered`、`denied_by_user`、`approval_timeout`、`agent_revoked`）和谁回答的（`approval.answer`），不记录题目和回答的内容。
+- 问题只在内存里，重启即清空。
+
+### agent 收件箱（R140）
+
+一处看 agent 的待办：各设备上等你裁决的审批单、等你回答的问题、agent 正在运行的终端会话和最近的结局（结局与时间）。
+
+```sh
+nexus inbox            # 文字；--json 给脚本
+```
+
+- 管理页（桌面、`nexus ui`）在「安全与凭据 → 收件箱」；Android 在「安全」标签的「收件箱」，审批单和问题的通知点开也到这里。
+  在收件箱里可以放行一次、放行 10 分钟或拒绝（写说明），回答问题；对 agent 的会话可以“只读查看”（不发送按键、不改变尺寸）、
+  “进入终端”（同终端页，受终端权限约束）或“结束会话”（二次确认，记入那台设备的审计）。
+- 只显示本机有权看到的：本机不是某台设备的审批设备时，看不到它的审批单、问题和结局，收件箱会列出是哪几台；在那台设备上
+  `nexus device set-approver <本机> on` 后才能看到。agent 的会话对网络里的设备都可见。agent 凭据不能读收件箱（105，记审计）。
+- 只有 agent 建立的会话算“agent 的会话”；你自己开的、或常驻程序重启后接管的不算。最近的结局只在各设备内存里，重启清空，
+  不含回答内容和拒绝说明。较旧版本的设备只显示审批单与问题。
+### 手机传感器：agent 按次借用拍照、短录音、单次定位（R141）
+
+手机可以逐项把拍照、短录音（最长 30 秒）和单次定位借给指定的 agent，**默认全部关闭**。每次调用都在手机上生成一张审批单，
+只能在这台手机上**单次放行**或拒绝（没有“放行 10 分钟”，也不能记住）；放行后 App 打开采集页完成这一次采集，期间状态栏有前台通知，
+结果只交给发起的 agent 一次，手机不留副本。没开放、agent 没有授权或已撤销、App 不在可采集状态、或手机正在处理另一次调用时，
+调用**立即失败并说明原因，不排队**。不提供视频流、后台持续定位、读短信/通讯录/通话记录或代操作其他 App。
+
+```sh
+# 管理设备：签发 agent 时给它 sensor 授权（让它能请求；真正放不放由手机决定）
+nexus agent issue --label cam --grant 'sensor.*@phone' --ttl 4h
+# 手机上：Nexus →「安全」→「手机传感器（agent 按次借用）」逐项打开、添加 agent 名；或在手机的命令行里
+nexus sensor set location on --allow cam
+nexus sensor status
+# agent：每次调用都要本人在手机上放行（通知上“放行一次并采集”，或收件箱里“放行一次”）
+nexus --agent "$NEXUS_AGENT" sensor capture phone location --json
+nexus --agent "$NEXUS_AGENT" sensor capture phone audio --seconds 10 --out clip.m4a
+```
+
+- MCP 工具：`phone_capture_photo`（照片作为 image 内容交回）、`phone_record_audio`（`seconds` 1–30，作为 audio 内容）、
+  `phone_get_location`；都接受 `reason`，写在手机的审批单上。
+- 退出码：0 成功；105 没开放、没授权、被拒绝或审批超时；106 手机现在不能采集或正忙；107 参数不合法（例如录音超过 30 秒）。
+- 管理设备和别的审批设备看不到、也裁决不了手机传感器的审批单；手机审计记下每次的判定与结局（`sensor.camera/microphone/location`）。
+- Android 采集用 Camera2 单拍、MediaRecorder 短录音、LocationManager 单次定位（没有打包 Google Play 服务，不用 FusedLocation）；
+  相机、麦克风、定位权限在第一次采集时按需申请。放行时 App 要能打开采集页：从通知按钮放行或在 App 内的收件箱放行；
+  App 在后台、只从别的设备的命令行放行时，系统可能不允许打开采集页，这次调用超时失败。
+- 测试与开发里可以用 `nexus sensor host poll/fulfil` 扮演采集方（假传感器）。
+
+### 审批与询问的推送唤醒（R136，UnifiedPush）
+
+手机是某台设备的审批设备时，可以打开**推送唤醒**：Nexus App 不在运行时，那台设备上命中 `ask` 的审批单和 agent 的提问（R139）
+会经推送唤醒手机，手机再经 Nexus 端到端通道取回内容、显示审批通知（可直接放行或拒绝）。推送通道用 **UnifiedPush**（开放标准，
+不依赖 Google Play 服务）：手机上要装一个 UnifiedPush 分发器（例如 ntfy App），并在分发器里选一个 UnifiedPush 服务器。
+**官方推送中继未部署，线上默认不可用**；请用自建的服务器（例如自建 ntfy，地址必须是 https）。
+
+```sh
+# Android：Nexus →「安全」→「推送唤醒」→ 选分发器 →「打开推送唤醒」；关闭也在这里（关闭后旧句柄全部失效）
+# 目标设备上：先让手机成为审批设备，再看推送状态
+nexus device set-approver phone on
+nexus push status          # 哪些审批设备登记了推送、最近一次推送成功与否；哪些审批设备没登记
+nexus doctor               # 推送失败时说明“推送不可用”；审批照常进行，没人裁决仍按超时拒绝
+# 桌面审批设备与测试：nexus push enable <UnifiedPush 推送地址> / nexus push disable / nexus push wake <收到的内容>
+```
+
+- 推送里只有一个随机的唤醒句柄（每台设备一个），**不含** agent、命令、资源、理由、网络 ID 或设备名；推送中继只看到“这个推送地址收到了一段随机内容”。
+- 推送丢失、推送中继不可用时，授权结果与没有推送时完全一样：App 运行时照常收到，没人裁决按超时拒绝（退出码 105）。
+- 在目标设备上 `nexus device set-approver phone off`、或在手机上关闭推送后，目标设备删除登记、不再发推送，手机也不再认旧句柄；
+  推送中继回应推送地址已失效（404/410）时同样删除登记。
+- App 被系统回收后收到推送：用户上次开着 VPN 时 App 尝试在后台拉起 VPN 核心取回待办；系统不允许后台拉起时只显示一条
+  **不含内容**的提醒“有待处理的审批或问题”，点开 Nexus 连接后在收件箱处理。
+- 推送通道是可替换的一层，以后可接 FCM；本期只有 UnifiedPush，iOS 不在范围内。
+
+### 本人签名确认与 Vault 签名释放（R137、R138）
+
+高风险操作可以要求“本人签名确认”：这类审批单只接受登记为**签名审批设备**的手机的裁决，放行（或拒绝）都要在手机上通过
+强生物识别（指纹或面容），由手机 Android Keystore 里不可导出的硬件密钥签名，目标设备验签通过才生效。
+
+```sh
+# 1. 手机先是目标设备的审批设备，再在手机上登记：Nexus →「安全」→「Agent 审批与 Vault」→「签名审批（本人签名确认）」→ 登记
+nexus device set-approver phone on
+nexus approval signer ls                          # 在目标设备上查看登记的签名审批设备（StrongBox / TEE）
+nexus approval signer rm phone                    # 目标设备主人移除一台
+# 2. 授权写成 --sign：每次都要本人签名确认（比 --grant、--ask 都严格）
+nexus agent issue --label deploy --sign 'term.exec@prod' --ttl 4h
+# 3. Vault 条目标为需本人签名释放（管理设备）：agent 每次 vault get / run --secret 都要签名放行
+nexus vault put openai --value sk-… --device home --signed --max-ttl 10m   # 不给 --max-ttl 为只能单次放行
+nexus vault policy openai --signed off                                       # 关闭（会重新推送，版本 +1）
+```
+
+- 手机上的通知写着“需本人签名”，按钮是“本人确认放行 / 本人确认拒绝”（条目允许时还有“放行 10 分钟”），点开后弹出系统生物识别；
+  签名覆盖审批单、agent、能力、资源、结局、有效期和时间，签名 5 分钟内有效。
+- 命令行 `approval approve/deny`、网页登录、管理页和旧版本客户端的裁决一律不被接受（105，`signature_required`），单子继续等，超时按拒绝；
+  没登记的设备（`signer_not_enrolled`）、签名不符或过期（`bad_approval_signature`）同样拒绝并记审计。
+- 限时放行不超过条目设定的上限（Vault 条目最长 24 小时；`sign` 授权最长 24 小时）；普通 `ask` 的限时放行不能代替签名放行。
+- 拒绝、超时或验签失败时 `nexus vault get` 不输出任何秘密内容，`nexus run --secret` 不启动程序，返回结构化错误（退出码 105）。
+- 不支持强生物识别（没有 Class 3 指纹/面容硬件、没有录入、Android 11 以下）的手机不能登记，页面说明原因；手机上新增或删除指纹/面容后
+  审批密钥失效，下次签名时自动取消登记，要重新登记。
+- 不认识签名要求的旧版本设备：`sign` 授权按不匹配拒绝；标了签名释放的 Vault 条目不会推给它，它手里的旧副本被擦除。
+- 管理页「安全与凭据 → 签名审批」显示本机登记的签名审批设备（可移除，要输入设备名确认）和各设备上需本人签名的待审批单（只读）；
+  「Vault」页的条目表有“需本人签名释放”开关（管理设备，要输入条目名确认）。页面不能登记密钥，也不能提交签名。
+- 测试与开发：`nexus approval signer allow-software on` 后可以用软件密钥扮演手机（`signer enroll --soft-key 文件`、`approve --sign-key 文件`）；
+  默认关闭，关闭时已登记的软件密钥一并移除。
+
 ## 8. 发布和使用服务
 
 在服务所在的设备上发布（服务可以只监听本机）：
@@ -679,6 +832,25 @@ nexus run --secret OPENAI_API_KEY=vault:openai -- python app.py   # 在 home 上
 
 `nexus` 自己不在任何输出里打印秘密；条目不存在、没有授权或被拒绝时程序不启动。以 agent 身份运行时和 `nexus vault get` 一样
 按 `vault.read` 判定、可以即时审批（带上 `--reason`），每次取用都记入审计。程序自己把秘密打印出来不归 `nexus` 管。
+
+### 一台主机多端口的应用：端口组（R159）
+
+Sunshine/Moonlight 这类应用在一台主机上同时用多个 TCP 与 UDP 端口，客户端只填一个主机名。在这台主机上把它要用的端口发布成一个**端口组**：
+
+```sh
+nexus publish moonlight --ports 47984/tcp,47989/tcp,48010/tcp,47998-48000/udp   # 在 win-host 上
+```
+
+别的设备经完整节点（第 10 节）或 Android VPN 在应用里填 `win-host.internal`（两段式，设备地址）即可：发往它的 TCP 连接与 UDP 数据报按目标端口落到组里，
+到 win-host 上同一端口的程序；**不在组里的端口一律拒绝**，不会放行这台设备的其他端口。每条连接按组授权（`svc.connect@win-host/svc/moonlight`，
+你自己的设备默认允许，agent 与网页登录需显式授权）并记入 win-host 的审计。
+
+- 端口写成 `<端口>/tcp`、`<端口>/udp` 或 `<起>-<止>/udp`，逗号分隔或多次 `--ports`；每组最多 128 个端口；同一台设备上同协议的端口不能属于两个组；组名不能与服务重名。`--host` 指定本机地址（默认 `127.0.0.1`）。
+- `nexus ls win-host` 列出对你开放的组和端口；`nexus unpublish moonlight` 撤销。
+- 某个端口连不上时：`nexus route explain win-host.internal:47989` 说明这个端口的 TCP/UDP 属于哪个组，或为什么被拒绝（并列出开放的组）；`nexus flow decisions` 里被拒的连接原因是 `device_port_not_published`。
+- 不经虚拟网卡访问组里的一个 TCP 端口：`nexus connect win-host/moonlight --port 47989 [--listen 127.0.0.1:47989]`。
+- `<服务>.<设备>.internal` 照旧（一个服务、任何端口）；把组名写成三段式（`moonlight.win-host.internal`）不会按端口转发。
+- 设备地址只有 IPv4（AAAA 为空，客户端会用 A 记录）；同一个名字在常驻程序运行期间是同一个地址，重启后可能变化，客户端按名字重新解析即可。对方 Nexus 版本较旧时会提示升级对方。
 
 ### 远程桌面
 
@@ -834,6 +1006,7 @@ curl http://web.home.internal/           # 不设代理，任何程序都能用
 ```
 
 - `<服务>.<设备>.internal` 解析成本机临时地址，连这个地址的任何端口都到那个服务；授权和审计同 `nexus connect`。
+- `<设备>.internal` 解析成这台设备的临时地址，只放行它发布的端口组里的端口（TCP 与 UDP，目标端口原样保留，见第 8 节“端口组”）；不在名册里的设备回 NXDOMAIN。
 - 路由规则里不直连的域名也解析成本机临时地址，连接按规则走；其余名字照常解析。
 - 有 systemd-resolved 时自动把 `.internal` 交给名字服务；否则按日志里的说明配置（例如 dnsmasq 的
   `server=/internal/198.18.0.2`）。
@@ -1024,7 +1197,7 @@ agent 读写工作区要有 `drive.read` / `drive.write`，`drive ls` 只列出�
 ## 13. 临时分享
 
 把一个文件或目录、一个用 `--proto http` 发布的网页服务、或一个正在运行的终端会话，用一条链接临时给不在网络里的人看。
-访客不需要通行密钥，在浏览器里打开链接就能用；一切都是**只读**的。分享只能分享**本机**上的东西。
+访客不需要通行密钥，在浏览器里打开链接就能用；这些都是**只读**的。远程桌面、SSH 等 TCP 服务也能分享，见本节后面。分享只能分享**本机**上的东西。
 
 ```sh laptop
 nexus share create --drive work:/notes --ttl 30m --max-uses 3     # 工作区里的文件或目录
@@ -1048,6 +1221,45 @@ nexus share revoke <编号>                                         # 立即失�
 | 网页服务 | 页面里直接打开，和网页节点打开服务的限制一样（第 11 节） |
 | 终端 | 实时看到屏幕和输出；访客的按键和窗口大小都不送到会话里，会话本身不受影响 |
 | 记录 | 每次打开和访问（包括过期、次数用完、已撤销、越界被拒的）都记在本机的 `nexus audit` 里，主体写作 `share:<编号>` |
+
+### 分享远程桌面、SSH 等 TCP 服务（R160、R161、R164）
+
+`--service` 也可以是用 `vnc`、`rdp`、`ssh`、`tcp` 发布的服务（UDP 服务暂不能分享）。分享链接只授权到这一个服务，期限、次数、撤销同上。
+
+```sh
+nexus share create --service desktop --ttl 1h                    # VNC：访客在浏览器里直接看，默认只读观看（键盘鼠标被本机拦下）
+nexus share create --service desktop --allow-input --ttl 30m     # 允许访客操作 VNC
+nexus publish ssh --port 22 --proto ssh                          # 先把本机的 SSH 服务发布成 ssh 协议
+nexus share create --service ssh --ttl 2h --max-uses 1           # SSH：访客在浏览器里开终端，或在电脑上用命令行连接
+```
+
+SSH 服务的分享（R164）创建时，本机先读一次 SSH 服务的主机密钥，输出 `SSH 主机密钥指纹：SHA256:…`（`--json` 里是
+`host_key_fingerprint`），并把它写进链接（`&hk=…`）。访客浏览器里的 SSH 客户端连接前显示服务端亮出的指纹：与链接里的一致就标明
+“与分享者看到的一致”；链接里没有（创建时 SSH 服务没在运行）就提示先向你核对；不一致则拒绝连接。SSH 是交互式终端，没有只读模式
+（`--allow-input` 只用于 VNC）：访客能做的就是你给的那个 SSH 账户能做的，用户名和密码/私钥由你另外告诉对方，Nexus 不经手。
+
+访客打开链接看到三种方式：
+
+| 方式 | 说明 |
+| --- | --- |
+| 浏览器直接打开 | 用于 VNC 和 `ssh` 协议的服务。页面经端到端加密连接直接到这台设备，锚点只做中继，不做明文转发。SSH 客户端在访客浏览器里运行（第一次点开时才下载），密码和私钥只在那个页面的内存里，不上传、不保存；撤销或过期时正在进行的终端被断开，页面显示“分享已失效或过期”。发布成 `tcp` 的 SSH 服务只能用桌面命令行 |
+| 桌面命令行 | 装了 Nexus 的电脑上运行 `nexus connect --share '<分享链接>' --listen 127.0.0.1:2222`，再 `ssh -p 2222 用户@127.0.0.1`；不需要加入网络，也不需要常驻程序。`--listen` 只能是本机地址（127.0.0.1 或 ::1）。不给 `--listen` 时接标准输入输出，可以写成 `ssh -o ProxyCommand="nexus connect --share '<分享链接>'" 用户@任意名`。分享被撤销或过期后连接断开，命令以退出码 105 结束 |
+| 手机 Nexus App | Android 上点「用 Nexus App 打开」，或长按链接 → 分享 → Nexus，或在 App「安全设置 → 打开分享链接」里粘贴（R166）。确认后在 App 里以访客身份打开同一个页面，见下文 |
+
+本机管理界面的“本机临时分享”也能新建服务分享：选服务、有效期、次数，VNC 可勾选“允许访客操作”，SSH 服务给出交互终端的说明；点“创建分享”后先弹出确认，
+列出分享的服务与范围、只读还是允许操作、有效期、次数上限，并提醒“链接即凭据”，点“确认创建”才真正创建（取消则什么都不发）；链接（SSH 还有主机密钥指纹）只在创建后显示一次。
+
+### 在 Android 上用 Nexus App 打开分享链接（R166）
+
+收到分享链接（任何分享：文件、网页服务、终端、远程桌面、SSH）时，可以用 Nexus App 以访客身份打开，不需要加入网络：
+
+- 分享页上点「用 Nexus App 打开」（会跳到 `nexus://share?page=…#share=…`）；
+- 在浏览器或聊天里长按链接 → 分享 → Nexus；
+- 或打开 App 的「安全设置」标签 →「打开分享链接」，粘贴链接（也可「从剪贴板粘贴」）。
+
+App 先显示来源站点和“链接即凭据”提醒（打开会用掉一次次数），点「以访客身份打开」后在 App 里显示访客页；顶部横幅可「在浏览器打开」或「关闭」。
+访客页在单独的进程里运行，不用这台手机的 Nexus 身份，关闭后不留访客数据。分享被撤销、过期或次数用尽时页面显示“分享已失效或过期”和原因；站点连不上时显示“打不开分享页面”。
+App 里暂不支持下载文件（请点「在浏览器打开」，会再用掉一次次数）。默认站点 `https://bewith.link` 的链接可以在系统「应用信息 → 默认打开」里设为用 Nexus 打开；自建锚点的链接用上面三种方式。
 
 - 访客的流量和网页节点一样经锚点的中继到这台设备，所以这台设备要开着。
 - 分享的是这台设备上工作区的**当前内容**（包括还没提交的改动），不是存储设备上的版本；
@@ -1073,6 +1285,36 @@ nexus vault sync                         # 写入时不在线的设备：从管�
 ```sh
 nexus vault rm openai-key                # 管理设备上：删除，并通知各设备擦掉
 ```
+
+本机管理界面（桌面窗口、Android 管理页或下面的 `nexus ui`）的「安全与凭据 → Vault」页列出条目名、版本、更新时间、
+授权矩阵（含 agent 的 `vault.read` 授权）、需轮换清单与最近的取用记录和授权变更，**永远不显示秘密的值**。管理设备上可以在矩阵里
+给已有条目**新增授权设备**（确认框列出将获得访问权的设备；管理设备在本机解开当前版本，按新的授权设备重新加密推送，不用重新输入秘密，
+对方随后就能 `nexus vault get`），也可以撤销某台设备的授权（它会擦掉本地密文；它见过当前版本，之后吊销它时这个条目照样列入需轮换），
+还可以删除条目；这三种操作都要再输入一遍条目名确认，新增与撤销都记进审计。条目在别处被改过（版本变了）时操作被拒绝，刷新后重做。
+成员设备上这一页只读；agent 凭据不能改授权。新建条目或换新秘密仍用 `nexus vault put`。
+
+## 本机网页管理界面（nexus ui）
+
+没有桌面的主机（服务器、NAS）用 `nexus ui` 打开和桌面版相同的管理界面。发布包（Linux、macOS 的 `.tar.gz`，Windows 的 `.zip`）
+里 `nexus` 旁边带着页面目录 `management`：在解开的目录里直接 `./nexus ui` 就能用；按发布说明安装时把它一起装到
+`<前缀>/share/nexus/management`（`nexus` 在 `/usr/local/bin` 时就是 `/usr/local/share/nexus/management`）：
+
+```sh
+sudo install nexus-<版本>-<系统>-<架构>/nexus /usr/local/bin/
+sudo mkdir -p /usr/local/share/nexus && sudo cp -R nexus-<版本>-<系统>-<架构>/management /usr/local/share/nexus/
+nexus ui
+```
+
+`nexus ui` 依次找：`--dir <目录>`（给了就只用它）、环境变量 `NEXUS_UI_DIR`、`nexus` 所在目录的 `../share/nexus/management`、
+`nexus` 旁边的 `management`。从源码运行时先在 `apps/nexus-management` 里 `npm ci && npm run build`，再 `nexus ui --dir apps/nexus-management/dist`。
+
+它只监听 `127.0.0.1`，在终端打印一次登录链接（`http://127.0.0.1:<端口>/login?token=…`），链接用一次就失效；按 Ctrl-C 结束后页面立即失效，
+再用要重新运行。远程主机在你的电脑上用两端端口相同的转发再打开链接：`ssh -L <端口>:127.0.0.1:<端口> <主机>`（端口不同会被 Host 校验拒绝）。
+不能以 agent 身份运行（`--agent` 或 `NEXUS_AGENT` 时拒绝启动）。页面里「打开服务」请改用 `nexus open`。
+
+管理界面的「路由与分流 → 规则诊断」可以编辑已有规则：先预览修改前后与冲突，确认后替换，替换前保存上一版，可「恢复上一版」。
+「网络设置 → 网络参数」显示中继与碰头服务、锚点、本机出口（这三项即时生效），以及常驻程序的启动参数——这些标着「需重启生效」，
+要改就带新参数重新 `nexus daemon install …` 或重新运行 `nexus daemon`。
 
 - 条目名只能用字母、数字、`-` 和 `_`。不给 `--value` 时从标准输入读，避免秘密留在 shell 历史里。
 - 写入时管理设备把条目分别加密推给每台被授权的设备；没被授权的设备磁盘上不会有它，`vault sync` 也取不到。
@@ -1197,7 +1439,7 @@ nexus doctor --json
 | 数据在哪、是否只有一份 | `nexus drive where <路径>` |
 | 访客说分享链接打不开、已失效 | 在创建它的设备上 `nexus share ls`：撤销了、次数用完或过了 `--ttl`；那台设备要开着 |
 | `vault get` 报不存在（109） | 本机没被授权这个条目，或写入时本机不在线：`nexus vault sync` |
-| 管理设备丢了 | 在任何一台还在的设备上 `nexus recover <恢复码>`（第 2 节） |
+| 管理设备丢了 | 在任何一台还在的设备上 `nexus recover <恢复码>`，或分发过分片时 `nexus recover --from-shares`（第 2 节） |
 | 退出码 110「版本较旧」 | 说明里那台设备不认识这项新功能：升级它（`nexus ls` 能看到每台设备的版本） |
 | 连不上、报协议版本不兼容 | 两台设备的协议主版本不同：一起升级到同一个发布 |
 | 需要更多日志 | 启动常驻程序时设 `NEXUS_LOG`，例如 `NEXUS_LOG=info` 或 `NEXUS_LOG=iroh=debug`，日志写到标准错误 |

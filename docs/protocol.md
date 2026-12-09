@@ -42,6 +42,47 @@ M7.1 起，同一协议主版本内的任何两个版本互相连得上（R65）
   目标只对协议 ≥ 19.13 的管理节点声明 `AppDomainRoutes`（旧管理节点解不了这个变体）；管理节点预检带交叉规则的策略前先读能力，没有时说明升级哪台设备。
   19.14（R154）：远程管理只读状态 `ManagedRequest::GetState` 新增视图 `StateView::Runtime` 与回应 `ManagedState::Runtime`（常驻程序启动参数摘要、待重启标记，
   敏感值在目标上脱敏；授权 `read-diagnostics`），都追加在嵌套枚举末尾，网页节点同样编译。旧目标回应 `UnsupportedVersion`。
+  19.18（R160、R161）：临时分享目标 `ShareTarget` 末尾追加 `Tcp { name, proto, view_only }`（非 HTTP 的 TCP 服务分享），
+  访客仍用 `ShareServiceConnect { token }` 连接（不加 `Request` 变体，网页节点的序号不受影响）。19.17 及更早的访客/设备解不了
+  这个变体：访客打开这类分享得到“对方版本较新，请升级本机”的说明。只读 VNC 分享由分享设备过滤访客的 RFB 输入，线上格式不变。
+  19.19（R162）：恢复码门限分片。`Request` 末尾追加 `RecoveryShareStore`（管理设备把加密给接收设备的一片连同根签名清单交给持片设备）、
+  `RecoveryShareDrop { set_id }`、`RecoveryShareRequest { request_id }`，`Response` 末尾追加 `RecoveryShare(RecoveryShareReply)`；
+  都 `#[cfg(not(target_arch = "wasm32"))]`，网页节点不参与。只接受名册里的设备身份（agent、网页登录主体拒绝并记审计）。
+  清单签名用新的用途标签 `nexus/v1/recovery-share-manifest`。旧设备回应 `UnsupportedVersion`：分发时报告需要升级，收集时当作没有分片。
+  本机控制通道追加 `RecoverySharesCreate`/`Status`/`Requests`/`Decide`、`RecoverFromShares`，全部列入 agent 禁用清单。
+  19.20（终端实例附着，#141）：`Request` 末尾追加 `SessionAttachVerified { name, create, size, expected }`，`Response` 末尾追加
+  `SessionAttachedVerified(SessionIncarnation)`；仅原生端。原定 19.16，合并时顺延到 19.20，19.16 号空着不用。
+  R164（临时分享 SSH 服务的浏览器内终端）**没有改线上格式**，不升版本：SSH 服务的分享仍是 19.18 的
+  `ShareTarget::Tcp { proto: "ssh", view_only: false }`，访客经 `ShareServiceConnect { token }` 拿到的字节流里直接是 SSH 协议（SSH 客户端在浏览器里）。
+  服务协议多了字符串值 `ssh`（`PublishedService.proto`，旧设备只当作不认识的协议名显示）。主机密钥指纹只在分享链接的片段里（`&hk=SHA256:…`），不上线。
+  19.21（R139）：agent 的结构化询问。`Request` 末尾追加 `QuestionList`、`QuestionAnswer { id, reply }`，`Response` 末尾追加
+  `Questions(Vec<QuestionInfo>)`、`QuestionAnswered { id, outcome }`（类型在 `nexus_core_proto::question`）。网页节点要用它们，
+  所以**不** cfg 掉；为了让网页节点上的序号与常驻设备一致，在它们前面给 wasm32 放了占位变体（`Request::WasmPad0..10` 对应前面
+  cfg 掉的 11 个变体，`Response::WasmPad0..6` 对应 7 个），占位变体从不发出。**之后再追加 cfg 掉的变体时，要在 wasm32 上补同样多的占位。**
+  调用者资格与 `ApprovalList`/`ApprovalDecide` 相同（`approval.list`、`approval.answer`），agent 一律拒绝。旧设备回应 `UnsupportedVersion`，
+  问遍时略过。本机控制通道追加 `AskHuman { spec, timeout_ms, to }`（只接受 agent 凭据，判定 `human.ask@<本机>`）、`QuestionList`、`QuestionAnswer`
+  （后两者列入 agent 禁用），回应 `HumanAnswer`、`Questions`、`QuestionAnswered`。审计 `Outcome` 末尾追加 `Answered`。
+  19.22（R140）：agent 收件箱。`Request` 末尾追加 `Inbox`，`Response` 末尾追加 `Inbox(InboxDigest)`（`InboxApproverView`、`InboxOutcome`、
+  `AgentSessionInfo`）。追加在最后、不 cfg（后面没有别的变体，网页节点的序号不受影响，不需要占位；网页节点暂不发出）。
+  待审批单、问题和最近结局只对这台设备的审批设备返回（不是时 `approver` 为 `None`），agent 建立的终端会话对名册内设备返回；
+  agent 凭据拒绝并记审计，网页登录拒绝。结局以字符串传（`approved_once`、`answered` 等），以后加结局旧界面照样能显示。
+  19.21 及更早的设备回应 `UnsupportedVersion`，调用方退回到 `ApprovalList` + `QuestionList` 并把它列为“版本较旧”。
+  本机控制通道追加 `CtlRequest::Inbox`（列入 agent 禁用）与 `CtlResponse::Inbox { devices, unreachable, outdated }`。
+  19.23（R137、R138）：硬件签名审批与 Vault 签名释放。`Request` 末尾追加
+  `ApprovalListV2`、`ApprovalDecideSigned { id, decision, signed_at, not_after, signature }`、`ApprovalSignerEnroll(SignerEnrollment)`、
+  `ApprovalSignerRemove`、`VaultPushV2 { name, entry, policy }`、`VaultPullV2`，`Response` 末尾追加 `ApprovalsV2(Vec<ApprovalInfoV2>)`、
+  `VaultEntriesV2(Vec<VaultCipherEntryV2>)`；全部 `#[cfg(not(target_arch = "wasm32"))]`（网页节点不参与签名审批），wasm32 上补了同样多的占位
+  （`Request::WasmPad11..16`、`Response::WasmPad7..8`）。签名内容 `VerdictStatement`（审批单、目标设备、签名设备、agent、能力、资源、结局、
+  签名时间、签名失效时间）用新的用途标签 `nexus/v1/signed-approval\0` 加规范编码，ECDSA P-256（SHA-256，DER 或 64 字节定长，高半区 s 规范化后验），
+  签名最长有效 5 分钟、时钟允许差 2 分钟；目标设备按自己的审批单重建签名内容再验签，签名设备改不了其中任何一项。
+  授权的能力前缀 `sign.`（如 `sign.term.exec@home`）**不改证书格式**：不认识它的旧版本把它当成名为 `sign.term.exec` 的能力，按不匹配拒绝。
+  需签名的审批单只接受 `ApprovalDecideSigned`，旧的 `ApprovalDecide`（旧客户端、网页登录、命令行）一律拒绝（`Denied`）并记审计，单子保持等待。
+  标了“需本人签名释放”的 Vault 条目只用 `VaultPushV2` 推送；旧设备回应 `UnsupportedVersion` 时**不退回** `VaultPush`，改推 `entry: None`
+  擦除它手里的旧副本；旧的 `VaultPull` 回应不含这类条目。旧设备不认识 `ApprovalListV2` 时退回 `ApprovalList`（旧设备没有签名审批单）。
+  审计 `DenyReason` 末尾追加 `SignatureRequired`、`SignerNotEnrolled`、`BadApprovalSignature`。本机控制通道追加 `ApprovalListV2`、
+  `ApprovalDecideSigned`、`ApprovalSignPrepare`、`SignerEnroll`、`SignerUnenroll`、`SignerList`、`SignerRemove`、`SignerAllowSoftware`、
+  `VaultPolicySet`、`VaultListV2`、`VaultPutV2`（除 `VaultListV2` 外列入 agent 禁用），回应 `ApprovalsV2`、`ApprovalSignPayload`、`SignerEnrolled`、
+  `Signers`、`VaultListV2`。签名审批登记与 Vault 释放策略各自单独存放（`approval-signers-v1`、`vault-policy-v1`），旧的存储格式不变。
 - 软件版本（`Cargo.toml` 的 `version`，`nexus --version`）和协议版本是两回事：
   不改协议的发布不动 `WIRE_MINOR`。
 
@@ -95,3 +136,40 @@ M7.1 起，同一协议主版本内的任何两个版本互相连得上（R65）
 升级后新的常驻程序接管旧的持有进程，规则和上面一样：只在末尾加新种类，已有的编码不变
 （`crates/nexus-sys-real/tests/holder_compat.rs`）。连上时持有进程先发 `Hello { version }`；
 `HOLDER_VERSION` 不同时常驻程序不接管这个会话（它照常运行，`session ls` 里看不到）。
+
+### 19.15：普通入网审批员收件箱
+
+原生端在请求/响应末尾追加 EnrollmentApproverInbox。签发方只允许当前名册中仍持有本机签发的有效设备授权的成员读取；不返回 SAS、邀请秘密、地址提示或完整历史。该请求没有批准或签发作用，旧端仍按原协议与不支持的请求处理。
+
+### 19.24：手机传感器（R141）
+
+请求末尾（`WasmPad16` 之后）追加 `SensorCapture { kind: HardwareKind, max_ms: u32 }`（`cfg(not(wasm32))`，网页节点多一个占位 `WasmPad17`），
+回应复用 `Response::HardwareCapture`。只接受 agent 身份，签署的动作是 `sensor.<camera|microphone|location>@<手机>`；手机按证书授权判定后，
+再看本地设置（该项打开且对这个 agent 开放）和采集方是否在线，任何一条不满足立即回 `Denied`/`InvalidState`，不排队；
+满足时开一张只能本机单次放行的审批单（`ApprovalRequest::per_call`，内存里的结构，不上线），放行后由 App 采集，结果只回这一次。
+`max_ms` 只对录音有意义（1–30 秒，0 为默认 10 秒）。旧设备回应 `UnsupportedVersion`：调用方说明“请升级手机”，不退回任何别的方式。
+本机控制通道追加 `CtlRequest::SensorCapture`、`SensorStatus`、`SensorSet`、`SensorHostPoll`、`SensorHostFulfil` 与对应回应（后四个 agent 不能用）。
+
+### 19.25：审批与询问的推送唤醒（R136）
+
+请求末尾（`WasmPad17` 之后）追加 `PushWakeRegister { endpoint: String, handle: String }` 与 `PushWakeUnregister`
+（都 `cfg(not(wasm32))`，网页节点多两个占位 `WasmPad18`、`WasmPad19`），回应 `Ok`。只接受设备身份，且发来的设备须是接收方的审批设备
+（管理设备，或接收方 `set-approver` 打开的设备；判定与 `ApprovalList` 相同，被拒的登记记审计 `approval.push.register`）。
+`endpoint` 是 UnifiedPush 推送地址：只接受 `https://`（明文 `http://` 只接受回环地址，且发送方只在测试开关 `NEXUS_PUSH_ALLOW_LOOPBACK_HTTP=1` 下真正发送），不带账号，最长 512 字符；
+`handle` 是 32 字节随机数的十六进制（64 个小写字符）。同一设备再登记即替换；`PushWakeUnregister` 删除登记。
+接收方之后有命中 `ask` 的审批单（按次审批单除外）或给本人的问题（`--to` 时只对那一台）时，向 `endpoint` POST `handle` 本身
+（`Content-Type: application/octet-stream`、`TTL: 60`、`Urgency: high`，不带 User-Agent），不重试、不跟随重定向；
+回应 404/410 时删除登记。发送前再核对审批资格，资格已撤销或设备不在名册里就删除登记。推送失败不影响审批单。
+旧设备回应 `UnsupportedVersion`：手机一侧说明“版本较旧，不支持推送唤醒”，那台设备照常只在 App 运行时被轮询。
+本机控制通道追加 `CtlRequest::PushStatus`、`PushSet { endpoint: Option<String> }`、`PushWake { message }` 与
+`CtlResponse::PushStatus(PushStatus)`、`PushWoken { known, node }`（agent 都不能用）。
+
+### 19.17：多端口服务组（R159）
+
+请求末尾追加 `SvcGroups`（授权同 `SvcList`，即 `node.info`；回应 `SvcGroups(Vec<ServiceGroupInfo>)`，只含调用者有 `svc.connect@<设备>/svc/<组>` 的组，不含发布方本机地址）、
+`SvcGroupConnect { name, port }` 与 `SvcGroupDatagram { name, port }`（授权 `svc.connect@<设备>/svc/<组>`，与同名服务共用名字空间；端口或协议不在组里回 `NotFound`；
+之后的流分别与 `SvcConnect`、`SvcDatagram` 相同）。三者与回应都 `#[cfg(not(target_arch = "wasm32"))]`。
+旧设备回应 `UnsupportedVersion`：使用方说明“对方版本较旧，不支持多端口服务组，请升级对方”，不退回任何放行方式。
+本机控制通道追加 `CtlRequest::PublishGroup`、`ServiceGroups`、`ConnectGroup`，`CtlResponse::ServiceGroups`，`RouteExplanation::Device`。
+（19.16 未使用：原留给 #141，合并时改为 19.20。）
+

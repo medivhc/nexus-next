@@ -26,7 +26,9 @@ scenario! {
         assert_eq!(proxy.socks5_http_get("nope.home.internal", 80, "/").await, Err(ProxyError::Socks5(4)));
         assert_eq!(proxy.socks5_http_get("web.nowhere.internal", 80, "/").await, Err(ProxyError::Socks5(4)));
         assert_eq!(proxy.http_get("http://nope.home.internal/").await.map(|r| r.0), Ok(502));
-        assert_eq!(proxy.http_get("http://home.internal/").await.map(|r| r.0), Ok(502));
+        assert_eq!(proxy.http_get("http://a.b.home.internal/").await.map(|r| r.0), Ok(502));
+        // 两段式是设备地址（R159）：home 没有发布端口组，80 端口拒绝（403），不会落到 home 的任何程序。
+        assert_eq!(proxy.http_get("http://home.internal/").await.map(|r| r.0), Ok(403));
     },
 }
 

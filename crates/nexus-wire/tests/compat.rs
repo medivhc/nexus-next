@@ -173,6 +173,67 @@ fn request_samples() -> Vec<(&'static str, Request)> {
         Request::Managed(management::ManagedRequest::GetCapabilities),
         Request::Connectivity(connectivity::ConnectivityRequest::TransitDial { target: node(3), ttl_ms: 60_000 }),
         Request::NodeProfile,
+        Request::EnrollmentApproverInbox,
+        Request::EnrollmentApproverDecide(Box::new(
+            nexus_core_proto::enrollment_approver::SignedEnrollmentApproverVote {
+                vote: nexus_core_proto::enrollment_approver::EnrollmentApproverVote {
+                    network: nexus_core_proto::crypto::PublicKey([1; 32]),
+                    grant: nexus_core_proto::enrollment::GrantId([2; 16]),
+                    request: nexus_core_proto::enrollment::RequestId([3; 16]),
+                    applicant: NodeId([4; 32]),
+                    action: nexus_core_proto::enrollment_approver::EnrollmentApproverAction::Reject,
+                    expires_at: Timestamp(100),
+                    confirmation: None,
+                },
+                signature: postcard::from_bytes(&[0; 64]).unwrap(),
+            },
+        )),
+
+        Request::SvcGroups,
+        Request::SvcGroupConnect { name: "moonlight".into(), port: 47984 },
+        Request::SvcGroupDatagram { name: "moonlight".into(), port: 47998 },
+
+        Request::RecoveryShareStore(Box::new(nexus_wire::recovery_shares::RecoveryShareParcel {
+            manifest: share_manifest(),
+            index: 1,
+            share: nexus_core_proto::recovery_share::SealedShare { ephemeral: key(5).public(), sealed: vec![1, 2, 3] },
+        })),
+        Request::RecoveryShareDrop { set_id: [6; 16] },
+        Request::RecoveryShareRequest { request_id: [7; 16] },
+
+        Request::SessionAttachVerified { name: "main".into(), create: false, size: size(),
+            expected: Some(SessionIncarnation { boot: [7; 16], generation: 9 }) },
+        Request::QuestionList,
+        Request::QuestionAnswer {
+            id: "0a0b0c0d".into(),
+            reply: nexus_core_proto::question::Reply::Answer(nexus_core_proto::question::Answer::Multi(vec![0, 2])),
+        },
+        Request::Inbox,
+        Request::ApprovalListV2,
+        Request::ApprovalDecideSigned {
+            id: "0a0b0c0d".into(),
+            decision: nexus_core_proto::approval::Decision::Ttl { ttl_ms: 600_000 },
+            signed_at: Timestamp(1_000),
+            not_after: Timestamp(61_000),
+            signature: vec![0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02],
+        },
+        Request::ApprovalSignerEnroll(nexus_core_proto::signed_approval::SignerEnrollment {
+            key: nexus_core_proto::webauthn::P256Key(vec![4; 65]),
+            kind: nexus_core_proto::signed_approval::SignerKind::AndroidKeystore { strongbox: true },
+            strong_biometric: true,
+            invalidated_by_enrollment: true,
+            label: "pixel".into(),
+        }),
+        Request::ApprovalSignerRemove,
+        Request::VaultPushV2 {
+            name: "openai_key".into(),
+            entry: Some(VaultCipherEntry { name: "openai_key".into(), version: 3, updated_at: Timestamp(5), devices: vec!["home".into()], sealed: vec![1, 2, 3] }),
+            policy: nexus_core_proto::vault::ReleasePolicy { signed: true, max_ttl_ms: 600_000 },
+        },
+        Request::VaultPullV2,
+        Request::SensorCapture { kind: HardwareKind::Microphone, max_ms: 10_000 },
+        Request::PushWakeRegister { endpoint: "https://push.example.org/up/abc".into(), handle: "ab".repeat(32) },
+        Request::PushWakeUnregister,
     ];
     all.into_iter()
         .map(|r| {
@@ -219,10 +280,42 @@ fn request_samples() -> Vec<(&'static str, Request)> {
                 Request::Managed(_) => "request.managed",
                 Request::Connectivity(_) => "request.connectivity",
                 Request::NodeProfile => "request.node_profile",
+                Request::EnrollmentApproverInbox => "request.enrollment_approver_inbox",
+                Request::EnrollmentApproverDecide(_) => "request.enrollment_approver_decide",
+                Request::SvcGroups => "request.svc_groups",
+                Request::SvcGroupConnect { .. } => "request.svc_group_connect",
+                Request::SvcGroupDatagram { .. } => "request.svc_group_datagram",
+                Request::RecoveryShareStore(_) => "request.recovery_share_store",
+                Request::RecoveryShareDrop { .. } => "request.recovery_share_drop",
+                Request::RecoveryShareRequest { .. } => "request.recovery_share_request",
+                Request::SessionAttachVerified { .. } => "request.session_attach_verified",
+                Request::QuestionList => "request.question_list",
+                Request::QuestionAnswer { .. } => "request.question_answer",
+                Request::Inbox => "request.inbox",
+                Request::ApprovalListV2 => "request.approval_list_v2",
+                Request::ApprovalDecideSigned { .. } => "request.approval_decide_signed",
+                Request::ApprovalSignerEnroll(_) => "request.approval_signer_enroll",
+                Request::ApprovalSignerRemove => "request.approval_signer_remove",
+                Request::VaultPushV2 { .. } => "request.vault_push_v2",
+                Request::VaultPullV2 => "request.vault_pull_v2",
+                Request::SensorCapture { .. } => "request.sensor_capture",
+                Request::PushWakeRegister { .. } => "request.push_wake_register",
+                Request::PushWakeUnregister => "request.push_wake_unregister",
             };
             (name, r)
         })
         .collect()
+}
+
+fn share_manifest() -> nexus_core_proto::recovery_share::SignedShareManifest {
+    nexus_core_proto::recovery_share::ShareManifest {
+        set_id: [6; 16],
+        root: key(1).public(),
+        threshold: 2,
+        holders: vec![NodeId([2; 32]), NodeId([3; 32]), NodeId([4; 32])],
+        created_at: Timestamp(9),
+    }
+    .sign(&key(1))
 }
 
 fn service_health() -> ServiceHealth {
@@ -315,6 +408,92 @@ fn response_samples() -> Vec<(&'static str, Response)> {
             capabilities: vec!["exit".into(), "storage".into()],
             observed_at: Timestamp(9_500),
         }),
+        Response::EnrollmentApproverInbox(EnrollmentApproverInbox {
+            grant_id: nexus_core_proto::enrollment::GrantId([5; 16]),
+            grant_expires_at: Timestamp(100),
+            pending: Vec::new(),
+        }),
+        Response::EnrollmentApproverDecided {
+            request_id: nexus_core_proto::enrollment::RequestId([3; 16]),
+            roster_version: Some(3),
+            delivered: true,
+        },
+
+        Response::SvcGroups(vec![ServiceGroupInfo {
+            name: "moonlight".into(),
+            ports: nexus_net_core::port_group::parse_ports(["47984/tcp,47998-48000/udp"]).unwrap(),
+        }]),
+
+        Response::RecoveryShare(nexus_wire::recovery_shares::RecoveryShareReply::Released {
+            manifest: share_manifest(),
+            index: 2,
+            share: nexus_core_proto::recovery_share::SealedShare { ephemeral: key(5).public(), sealed: vec![4, 5] },
+        }),
+
+        Response::SessionAttachedVerified(SessionIncarnation { boot: [7; 16], generation: 9 }),
+        Response::Questions(vec![QuestionInfo {
+            id: "0a0b0c0d".into(),
+            node: "home".into(),
+            agent_label: "ci".into(),
+            agent_id: key(8).public(),
+            spec: nexus_core_proto::question::QuestionSpec {
+                kind: nexus_core_proto::question::QuestionKind::Single,
+                prompt: "部署到哪里？".into(),
+                options: vec!["staging".into(), "prod".into()],
+            },
+            reason: Some("发版前确认".into()),
+            created_at: Timestamp(1),
+            deadline: Timestamp(120_001),
+        }]),
+        Response::QuestionAnswered {
+            id: "0a0b0c0d".into(),
+            outcome: nexus_core_proto::question::QuestionOutcome::Answered(nexus_core_proto::question::Answer::Single(1)),
+        },
+        Response::Inbox(InboxDigest {
+            approver: Some(InboxApproverView {
+                approvals: Vec::new(),
+                questions: Vec::new(),
+                recent: vec![InboxOutcome {
+                    kind: "approval".into(),
+                    id: "0a0b0c0d".into(),
+                    node: "home".into(),
+                    agent_label: "ci".into(),
+                    agent_id: key(8).public(),
+                    summary: "cargo publish".into(),
+                    outcome: "approved_once".into(),
+                    at: Timestamp(5),
+                }],
+            }),
+            sessions: vec![AgentSessionInfo {
+                node: "home".into(),
+                name: "deploy".into(),
+                agent_label: "ci".into(),
+                agent_id: key(8).public(),
+                clients: 1,
+                created_at: Timestamp(3),
+                size: size(),
+            }],
+        }),
+        Response::ApprovalsV2(vec![ApprovalInfoV2 {
+            info: ApprovalInfo {
+                id: "0a0b0c0d".into(),
+                node: "home".into(),
+                agent_label: "ci".into(),
+                agent_id: key(8).public(),
+                via: "home".into(),
+                capability: "vault.read".into(),
+                resource: "home/vault/openai_key".into(),
+                detail: "读取 Vault 条目 openai_key".into(),
+                reason: None,
+                created_at: Timestamp(1),
+                deadline: Timestamp(45_001),
+            },
+            signature: Some(nexus_core_proto::approval::SignRequirement { max_ttl_ms: 600_000 }),
+        }]),
+        Response::VaultEntriesV2(vec![VaultCipherEntryV2 {
+            entry: VaultCipherEntry { name: "openai_key".into(), version: 3, updated_at: Timestamp(5), devices: vec!["home".into()], sealed: vec![1, 2, 3] },
+            policy: nexus_core_proto::vault::ReleasePolicy { signed: true, max_ttl_ms: 0 },
+        }]),
     ];
     all.into_iter()
         .map(|r| {
@@ -346,6 +525,16 @@ fn response_samples() -> Vec<(&'static str, Response)> {
                 Response::Managed(_) => "response.managed",
                 Response::Connectivity(_) => "response.connectivity",
                 Response::NodeProfile(_) => "response.node_profile",
+                Response::EnrollmentApproverInbox(_) => "response.enrollment_approver_inbox",
+                Response::EnrollmentApproverDecided { .. } => "response.enrollment_approver_decided",
+                Response::SvcGroups(_) => "response.svc_groups",
+                Response::RecoveryShare(_) => "response.recovery_share",
+                Response::SessionAttachedVerified(_) => "response.session_attached_verified",
+                Response::Questions(_) => "response.questions",
+                Response::QuestionAnswered { .. } => "response.question_answered",
+                Response::Inbox(_) => "response.inbox",
+                Response::ApprovalsV2(_) => "response.approvals_v2",
+                Response::VaultEntriesV2(_) => "response.vault_entries_v2",
             };
             (name, r)
         })
@@ -465,6 +654,15 @@ fn encoded_samples() -> BTreeMap<&'static str, Vec<u8>> {
         unavailable: Some("android".into()),
     }));
     out.insert("response.managed_state_runtime_unavailable", postcard::to_allocvec(&unavailable).unwrap());
+    // 19.18（R160、R161）：原始 TCP 服务的临时分享，`ShareTarget::Tcp` 追加在末尾。
+    let tcp_share = Response::ShareOpened(ShareInfo {
+        id: "05060708".into(),
+        device: "home".into(),
+        target: ShareTarget::Tcp { name: "desktop".into(), proto: "vnc".into(), view_only: true },
+        expires_at: Timestamp(500),
+        remaining_uses: Some(1),
+    });
+    out.insert("response.share_opened_tcp", postcard::to_allocvec(&tcp_share).unwrap());
     for (n, r) in response_samples() {
         out.insert(n, postcard::to_allocvec(&r).unwrap());
     }
