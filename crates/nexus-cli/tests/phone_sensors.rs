@@ -210,7 +210,8 @@ scenario! {
             json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "phone_capture_photo", "arguments": {"node": "phone", "reason": "看看白板"}}})
         );
         host_poll(&w, "photo,audio").await;
-        let agent = w.cli_with_stdin("laptop", &["--agent", &cred, "mcp"], input.as_bytes());
+        let mcp_args = ["--agent", cred.as_str(), "mcp"];
+        let agent = w.cli_with_stdin("laptop", &mcp_args, input.as_bytes());
         let phone = async {
             let t = phone_ticket(&w, "photo,audio").await;
             assert!(t["detail"].as_str().unwrap().contains("拍照（一张）"), "{t}");

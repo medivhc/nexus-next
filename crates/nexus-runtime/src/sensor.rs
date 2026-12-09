@@ -374,11 +374,16 @@ impl<T: Transport, S: System> Node<T, S> {
 
     /// 采集方交回结果：只交给等着的那一次调用，常驻程序不保存。
     pub(crate) fn ctl_sensor_host_fulfil(&self, id: &str, result: Result<HardwareCapture, String>) -> Result<CtlResponse, WireError> {
+        let now = self.system.now().0;
         let mut st = self.sensors.borrow_mut();
         let Some(job) = st.job.as_mut().filter(|j| j.info.id == id && j.info.taken) else {
             return Err(err(ErrorCode::NotFound, format!("没有等待结果的采集任务 {id}")));
         };
         let result = match result {
+            Ok(HardwareCapture::Location { lat_e7, lon_e7, accuracy_cm, timestamp_ms: 0 }) => {
+                let cap = HardwareCapture::Location { lat_e7, lon_e7, accuracy_cm, timestamp_ms: now };
+                check_capture(&job.info, &cap).map(|()| cap)
+            }
             Ok(cap) => check_capture(&job.info, &cap).map(|()| cap),
             Err(why) => Err(why.chars().filter(|c| !c.is_control()).take(200).collect()),
         };

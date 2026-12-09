@@ -265,12 +265,12 @@ async fn run_inner<C: Ctl, K: Sink>(cmd: &SensorCmd, ctl: &C, sink: &mut K) -> R
                     let [lat, lon, acc] = parts[..] else {
                         return Err(fail(sink, EXIT_INVALID_INPUT, "invalid_input", "--location 的格式是 纬度,经度,精度米"));
                     };
-                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
                     Ok(HardwareCapture::Location {
                         lat_e7: (lat * 1e7).round() as i64,
                         lon_e7: (lon * 1e7).round() as i64,
                         accuracy_cm: (acc * 100.0).round().clamp(0.0, u32::MAX as f64) as u32,
-                        timestamp_ms: now,
+                        // 0：由常驻程序填上收到的时间。
+                        timestamp_ms: 0,
                     })
                 }
                 (None, None, Some(path)) => {
