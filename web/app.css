@@ -186,6 +186,19 @@ button:disabled { opacity: 0.5; cursor: default; }
 .term-key { flex: 0 0 auto; min-width: 44px; min-height: 36px; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface); color: var(--fg); font: 14px ui-monospace, monospace; touch-action: manipulation; user-select: none; -webkit-user-select: none; }
 .term-key.is-on { background: var(--action); border-color: var(--action); color: var(--action-fg); }
 
+/* R174 文件里的上传：入口、拖拽高亮、每个文件一行进度 */
+#files-upload { padding: 4px 16px; }
+.upload-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+#files-upload [hidden], #files-upload[hidden] { display: none; }
+.upload-pick { position: relative; display: inline-flex; align-items: center; min-height: 40px; padding: 8px 14px; border-radius: 10px; background: var(--action); color: var(--action-fg); cursor: pointer; }
+.upload-pick input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+.upload-rows { list-style: none; padding: 0; margin: 8px 0 0; }
+.upload-row { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; padding: 6px 0; border-top: 1px solid var(--border); }
+.upload-name { overflow-wrap: anywhere; }
+.upload-progress { flex: 1 1 8em; min-width: 6em; }
+.upload-row[data-state="failed"] .upload-state { color: var(--danger); }
+#files.drag-over { outline: 2px dashed var(--action); outline-offset: -6px; }
+
 @media (max-width: 640px) {
   main { padding: 12px; }
   header { padding: 8px 12px; }

@@ -97,3 +97,34 @@
 - F175-3 手机视口为分段标签、桌面为左侧导航，所有既有功能入口仍可达（现有浏览器 E2E 全部通过）。
 - F175-4 「退出并清理」后回到登录页，页面存储为空、转发程序已注销。
 - F175-5 访客分享页显示载入进度。
+
+## 验收记录（第三批）
+
+### R174（分支 `r174`，基线 `434bf8e`，2026-12-09，云端 Linux x86_64 容器，Chromium 1243 无头）
+
+实现：网页节点核心 `WebNode::drive_upload`（`crates/nexus-web-core/src/upload.rs`）在浏览器里切块、生成文件清单、目录和提交
+（说明“网页上传：<文件名>”，设备名为通行密钥标签，父提交为存储设备的头），用已有的 `DriveHave` + `DrivePush` 推送，
+**协议不变（仍为 19.26，未升 WIRE_MINOR）**；存储设备原有的 `drive.write@<存储设备>/drive/<工作区>` 判定已覆盖网页登录（`check_web`），运行时未改。
+被拒（别处有更新提交）时取回新头、在其上重新生成，重试一次；仍被拒返回 `InvalidState`“刚被别处修改…没有覆盖”。
+同名且未要求覆盖返回 `Exists`，不提交；目录不能被文件覆盖。100 MB 上限在任何请求之前检查。
+上传入口的判定：打开目录时发一个空的 `DriveHave`（与推送同一项授权、不传内容），被拒（Denied）就不显示入口并说明需要的 `--grant`；存储设备对每次判定记审计（允许/拒绝各一条）。
+中途断开/离开页面：存储设备只在收齐对象且新头是当前头的后代时移动头，不留半个提交（已收到的对象成为无引用对象，不可见）。
+页面逻辑在 `web/upload.mjs`，`app.js`/`index.html`/`app.css` 只加了文件分区里的挂接与上传行样式。
+
+| 项 | 命令 | 结果 |
+| --- | --- | --- |
+| F174-1…5 场景（仿真 + 真实后端各 4 个） | `cargo test -p nexus-cli --test web_upload` | PASS(sim)、PASS(real，本机回环常驻程序)；负向验证：把重试次数改成 0 时 `web_upload_retries_once_and_never_overwrites_newer_commits` 的 sim/real 均失败 |
+| 回归 | `cargo test -p nexus-cli --test web_drive --test web_inbox`；`cargo test -p nexus-web-core` | PASS |
+| 页面逻辑 | `node --test web/*.test.mjs`（新增 `web/upload.test.mjs` 7 项：本地上限与文件名、超限不读不发、覆盖/取消、失败说明不生效、无授权隐藏入口、进度行/版本/串行/拖拽、触屏拍照入口） | PASS（67/67） |
+| 门禁 | `python3 tools/check.py`、`--self-test`；clippy `-D warnings`（nexus-web-core、nexus-testkit、nexus-web 原生 `--all-targets`，nexus-web wasm32，nexus-cli `--test web_upload`）；`bash tools/build-web.sh --check` | PASS（wasm32 clippy 只有 vendored noq-udp 既有警告） |
+| 页面完整构建 | `bash tools/build-web.sh`（wasm-bindgen 0.2.130、binaryen 123） | PASS；wasm gzip 1276 KB |
+| 产品路径 | `node tools/web-e2e/upload.mjs --nexus <debug nexus> --dist web/dist --chrome /opt/pw-browsers/chromium-1243/chrome-linux64/chrome`：真实 laptop（开发锚点）+ home（存储设备）常驻程序，无头 Chromium、虚拟认证器。登录 → 文件 → 浏览 notes → 「上传」选 a.txt → 行显示“已提交 · 版本 xxxxxxxx”、进度 100%、列表刷新、home 的头与页面版本一致 → laptop `drive sync` 后内容逐字节相同、`drive log` 顶部“网页上传：a.txt”、设备 phone → 同名：行内“覆盖 / 取消”，取消不提交，覆盖后新内容、`--at <旧版本>` 读到旧内容 → 拖拽到目录区上传 → 100 MB + 1 字节本地拒绝、home 无新的 drive.write 审计且头不变 → 只读通行密钥（手机视口）不显示上传入口、说明 `drive.write@home/drive/notes`、home 审计有 reader 的拒绝 | PASS(chromium)，连续 3 次；首次运行发现 `.upload-bar` 的 `display:flex` 盖过 `hidden`（无授权仍显示入口），已加 `#files-upload [hidden]` 修复后通过 |
+| 既有 L4 收件箱 | `node tools/web-e2e/inbox.mjs …` | PASS(chromium) |
+
+未覆盖：
+
+- 真实手机浏览器的拍照/相册选择与真实通行密钥 `BLOCKED(real-device)`；触屏「拍照」入口（`accept="image/*" capture="environment"`）只有单元测试。
+- 浏览器里的中途断线/离开页面 `NOT_RUN`：由场景 `web_upload_rejects_big_files_locally_and_leaves_no_partial_commit`（上传到 1 MB 时丢弃，头不变、无半个文件、之后重传成功）覆盖到网页节点核心。
+- 持续冲突（F174-4）只在场景里制造；浏览器产品路径没有构造并发提交。
+- 浏览器内 100 MB 上传的耗时与内存（wasm 里文件内容约一份拷贝）未测量。
+- `drive_can_write` 每次打开目录都在存储设备上记一条审计（允许或拒绝）；如需减少，需另立协议改动（例如登录时下发授权摘要）。

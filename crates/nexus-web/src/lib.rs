@@ -584,6 +584,37 @@ impl Session {
         })
     }
 
+    /// 这把通行密钥能不能往工作区里写（R174）：Promise 的结果是 true / false。存储设备按 `drive.write` 判定并记审计。
+    pub fn can_upload(&self, ws: String) -> js_sys::Promise {
+        let node = self.node.clone();
+        future_to_promise(async move { Ok(JsValue::from_bool(node.drive_can_write(&ws).await.map_err(js_err)?)) })
+    }
+
+    /// 上传一个文件到工作区 `ws` 的目录 `dir`（R174）。`on_progress(已发送字节, 总字节)` 报告进度。
+    /// Promise 的结果是 JSON：`{"status":"committed","commit":"<64 位十六进制>","retried":false}`，
+    /// 或同名文件已存在且没有要求覆盖时 `{"status":"exists"}`。失败时 Promise 被拒绝，提交没有生效。
+    pub fn upload(&self, ws: String, dir: String, name: String, bytes: Vec<u8>, overwrite: bool, on_progress: Function) -> js_sys::Promise {
+        let node = self.node.clone();
+        future_to_promise(async move {
+            let up = nexus_web_core::DriveUpload { ws: &ws, dir: &dir, name: &name, bytes: &bytes, overwrite, now_ms: js_sys::Date::now() as u64 };
+            let progress = |sent: u64, total: u64| {
+                let _ = on_progress.call2(&JsValue::NULL, &JsValue::from(sent as f64), &JsValue::from(total as f64));
+            };
+            let v = match node.drive_upload(&up, progress).await.map_err(js_err)? {
+                nexus_web_core::UploadOutcome::Committed { commit, retried } => {
+                    serde_json::json!({ "status": "committed", "commit": commit, "retried": retried })
+                }
+                nexus_web_core::UploadOutcome::Exists => serde_json::json!({ "status": "exists" }),
+            };
+            Ok(JsValue::from(v.to_string()))
+        })
+    }
+
+    /// 单个上传文件的上限（字节），页面在读文件之前据此在本地拒绝（R174）。
+    pub fn upload_limit() -> f64 {
+        nexus_web_core::MAX_UPLOAD as f64
+    }
+
     /// 设备上能用的服务（M8.2）：Promise 的结果是 JSON 数组，每项有 name、proto。
     pub fn services(&self, device: String) -> js_sys::Promise {
         let node = self.node.clone();

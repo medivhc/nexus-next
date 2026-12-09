@@ -14,6 +14,7 @@ mod inbox;
 mod node;
 mod share;
 mod terminal;
+mod upload;
 mod websocket;
 pub use desktop::{is_web_desktop, DesktopInput, DesktopUi};
 pub use drive::{DriveEntry, DriveFile, DriveWorkspace};
@@ -26,6 +27,7 @@ pub use nexus_net_core::rfb;
 pub use nexus_wire::{HardwareCapture, HardwareKind};
 pub use share::{GuestShare, ShareLink};
 pub use terminal::{Notice, TerminalEnd, TerminalUi, UiEvent};
+pub use upload::{DriveUpload, UploadOutcome, MAX_UPLOAD};
 pub use websocket::{check_upgrade, encode_upgrade, WebSocketConn, WebSocketUi, WsClosed, WsInput, WsMessage};
 
 use nexus_core_proto::authz::Principal;

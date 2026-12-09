@@ -4,6 +4,7 @@ import init, { Browser } from "./pkg/nexus_web.js";
 import { classifyShareError, mountShareView, normalizeReplyHeaders, renderStateBox } from "./share.mjs";
 import { drawFrame, keysymFor, rfbButtons, toScreen, wheelButton } from "./desktop.mjs";
 import { mountInbox } from "./inbox.mjs";
+import { mountUpload } from "./upload.mjs";
 import { linkHostKey, mountSshTerminal } from "./ssh.mjs";
 import { keyboardInset, mountKeyBar, mountSessionPicker, sessionPickerModel, shouldShowKeyBar } from "./terminal-ui.mjs";
 
@@ -515,20 +516,35 @@ async function workspaces(session) {
       li.innerHTML = `<span class="name">${escapeHtml(w.name)}</span><span class="muted">${escapeHtml(w.device)}</span>`;
       const open = document.createElement("button");
       open.textContent = "浏览";
-      open.onclick = () => browse(session, w.name, "");
+      open.onclick = () => browse(session, w.name, "", w.device);
       li.append(open);
       list.append(li);
     }
   } catch (e) { fail(e); }
 }
 
-async function browse(session, ws, path) {
+// R174：当前目录的上传入口（逻辑在 upload.mjs）；同一目录刷新列表时保留进度行。
+let uploadMount = null;
+function uploadHere(session, ws, path, device) {
+  const key = `${ws}:/${path}`;
+  if (uploadMount?.key === key) return;
+  uploadMount?.dispose();
+  const touch = matchMedia("(pointer: coarse)").matches || navigator.maxTouchPoints > 0;
+  uploadMount = mountUpload(document, $("files-upload"), session, {
+    ws, dir: path, device, touch, win: window, dropTarget: $("files"),
+    onCommitted: () => browse(session, ws, path, device),
+  });
+  uploadMount.key = key;
+}
+
+async function browse(session, ws, path, device = "") {
   $("error").textContent = "";
   show("files");
   $("preview").hidden = true;
   $("files-path").textContent = `${ws}:/${path}`;
   const parent = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
-  $("files-back").onclick = () => (path ? browse(session, ws, parent) : devices(session));
+  $("files-back").onclick = () => (path ? browse(session, ws, parent, device) : (uploadMount?.dispose(), uploadMount = null, devices(session)));
+  uploadHere(session, ws, path, device);
   const list = $("file-list");
   list.innerHTML = "";
   let entries;
@@ -544,7 +560,7 @@ async function browse(session, ws, path) {
     const info = document.createElement("span");
     info.className = "muted";
     info.textContent = e.kind === "file" ? humanSize(e.size) : e.kind === "symlink" ? `→ ${e.target}` : "";
-    if (e.kind === "dir") a.onclick = (ev) => { ev.preventDefault(); browse(session, ws, full); };
+    if (e.kind === "dir") a.onclick = (ev) => { ev.preventDefault(); browse(session, ws, full, device); };
     else if (e.kind === "file") a.onclick = (ev) => { ev.preventDefault(); preview(session, ws, full, e.name); };
     else a.onclick = (ev) => ev.preventDefault();
     li.append(a, info);

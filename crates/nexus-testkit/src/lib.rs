@@ -18,7 +18,7 @@ use nexus_fabric_sim::SimTransport;
 use nexus_runtime::{ctl_session, load_or_create_device_key, CtlCall, CtlClient, Node, ProxyStream};
 use nexus_sys_sim::{SimClock, SimDisk, SimServices, SimSystem};
 pub use nexus_sys_sim::SimService as Service;
-pub use nexus_web_core::{WsClosed, WsMessage};
+pub use nexus_web_core::{UploadOutcome, WsClosed, WsMessage};
 use nexus_wire::{AgentCredential, CtlRequest};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -1006,6 +1006,78 @@ impl Browser {
     pub async fn drive_read(&self, ws: &str, path: &str, max: u64) -> Result<nexus_web_core::DriveFile, nexus_wire::WireError> {
         let node = self.node();
         on_node!(node, n => n.drive_read(ws, path, max).await)
+    }
+
+    /// 这把通行密钥能不能往工作区里写（R174：页面据此显示上传入口）。
+    pub async fn drive_can_write(&self, ws: &str) -> Result<bool, nexus_wire::WireError> {
+        let node = self.node();
+        on_node!(node, n => n.drive_can_write(ws).await)
+    }
+
+    /// 从网页往工作区上传一个文件（R174）：`path` 是 `目录/名字`。
+    pub async fn drive_upload(
+        &self,
+        w: &World,
+        ws: &str,
+        path: &str,
+        bytes: &[u8],
+        overwrite: bool,
+    ) -> Result<UploadOutcome, nexus_wire::WireError> {
+        self.drive_upload_progress(w, ws, path, bytes, overwrite, |_, _| {}).await
+    }
+
+    /// 同 [`Self::drive_upload`]，并报告进度（已发送，总共）。
+    pub async fn drive_upload_progress(
+        &self,
+        w: &World,
+        ws: &str,
+        path: &str,
+        bytes: &[u8],
+        overwrite: bool,
+        progress: impl FnMut(u64, u64),
+    ) -> Result<UploadOutcome, nexus_wire::WireError> {
+        let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let up = nexus_web_core::DriveUpload { ws, dir, name, bytes, overwrite, now_ms: w.now().0 };
+        let node = self.node();
+        on_node!(node, n => n.drive_upload(&up, progress).await)
+    }
+
+    /// 同 [`Self::drive_upload`]；每次推送之前先等 `before_push(第几次)`，用来在读到头之后制造别处的提交。
+    pub async fn drive_upload_with<F, Fut>(
+        &self,
+        w: &World,
+        ws: &str,
+        path: &str,
+        bytes: &[u8],
+        overwrite: bool,
+        before_push: F,
+    ) -> Result<UploadOutcome, nexus_wire::WireError>
+    where
+        F: FnMut(u32) -> Fut,
+        Fut: Future<Output = ()>,
+    {
+        let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let up = nexus_web_core::DriveUpload { ws, dir, name, bytes, overwrite, now_ms: w.now().0 };
+        let node = self.node();
+        on_node!(node, n => n.drive_upload_with(&up, |_, _| {}, before_push).await)
+    }
+
+    /// 上传到已发送 `after` 字节时丢弃这次上传（像页面中途被关闭）。返回是否在完成之前丢弃。
+    pub async fn drive_upload_abandoned(&self, w: &World, ws: &str, path: &str, bytes: &[u8], after: u64) -> bool {
+        let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let up = nexus_web_core::DriveUpload { ws, dir, name, bytes, overwrite: false, now_ms: w.now().0 };
+        let reached = tokio::sync::Notify::new();
+        let node = self.node();
+        let upload = async {
+            on_node!(node, n => n.drive_upload(&up, |sent, _| if sent >= after { reached.notify_one() }).await)
+        };
+        tokio::select! {
+            r = upload => {
+                let _ = r;
+                false
+            }
+            _ = reached.notified() => true,
+        }
     }
 
     /// 网页节点的临时标识与地址提示（M8.3）。
