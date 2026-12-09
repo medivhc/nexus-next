@@ -226,6 +226,12 @@ pub trait Transport {
         let _ = (provider_url, network_id, request_id, auth);
         std::future::ready(Err(io::Error::new(io::ErrorKind::Unsupported, "这个传输没有发现服务客户端")))
     }
+    /// 推送唤醒（R136）：向 UnifiedPush 推送地址 POST 一段不透明的唤醒内容，返回 HTTP 状态码。
+    /// 只带 `TTL`、`Urgency: high` 和内容类型，不带 User-Agent 或任何本机信息。不支持的传输返回 `Unsupported`。
+    fn push_post(&self, endpoint: &str, body: Vec<u8>) -> impl Future<Output = io::Result<u16>> {
+        let _ = (endpoint, body);
+        std::future::ready(Err(io::Error::new(io::ErrorKind::Unsupported, "这个传输不能发推送")))
+    }
     /// 中继候选池（R127）：按优先级排列的全部可拨号中继。之后本机在其中选 home relay、故障时自动重选，
     /// 地址提示里带上全部候选。不使用中继的传输（仿真）忽略。
     fn set_relays(&self, urls: &[String]) -> impl Future<Output = io::Result<()>> {

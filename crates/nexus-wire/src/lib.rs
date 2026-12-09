@@ -21,7 +21,7 @@ pub use service_health::{ServiceHealth, ServiceHealthCheck, ServiceHealthError, 
 /// 规则见 docs/protocol.md。
 pub const WIRE_VERSION: u16 = 19;
 /// 次版本：同一主版本内只增加请求、回应和错误码，已有的编码不变（M7.1）。
-pub const WIRE_MINOR: u16 = 24;
+pub const WIRE_MINOR: u16 = 25;
 /// 单帧上限。超过即视为协议错误。
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -325,6 +325,72 @@ pub enum Request {
     #[cfg(target_arch = "wasm32")]
     #[doc(hidden)]
     WasmPad17,
+    /// 推送唤醒（19.25，R136）：审批设备（只接受设备身份，且须是这台设备的审批设备）登记自己的推送地址
+    /// （UnifiedPush 推送地址，https）和一个随机的不透明唤醒句柄。之后这台设备上有命中 `ask` 的审批单或给本人的问题时，
+    /// 向推送地址 POST 这个句柄（不带任何业务内容）。同一设备再登记即替换。回应 `Ok`。旧设备回应 `UnsupportedVersion`。
+    #[cfg(not(target_arch = "wasm32"))]
+    PushWakeRegister { endpoint: String, handle: String },
+    /// 推送唤醒（19.25，R136）：取消发来的设备在这台设备上的推送登记（没有登记也算成功）。回应 `Ok`。
+    #[cfg(not(target_arch = "wasm32"))]
+    PushWakeUnregister,
+    // 网页节点的占位（19.25）：上面 cfg 掉的两个推送唤醒变体。
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad18,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad19,
+}
+
+/// 推送唤醒（R136）：唤醒句柄是 32 字节随机数的十六进制（64 个字符）。
+pub const PUSH_HANDLE_LEN: usize = 64;
+/// 推送地址的长度上限。
+pub const PUSH_MAX_ENDPOINT: usize = 512;
+
+/// 推送唤醒（R136）：最近一次向某台审批设备发推送的结果。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushDelivery {
+    pub at: Timestamp,
+    pub ok: bool,
+    /// 给人看的说明（HTTP 状态或连接错误），不含推送地址的路径。
+    pub detail: String,
+}
+
+/// 推送唤醒（R136）：本机上一台审批设备的推送登记（目标设备一侧）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushTargetInfo {
+    pub device: String,
+    /// 推送地址的主机名（不显示路径：UnifiedPush 地址的路径本身就是投递凭据）。
+    pub endpoint_host: String,
+    pub registered_at: Timestamp,
+    pub last: Option<PushDelivery>,
+}
+
+/// 推送唤醒（R136）：本机（手机）在一台设备上的登记结果。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushNodeState {
+    pub node: String,
+    pub registered: bool,
+    /// 没登记上的原因（不是它的审批设备、连不上、版本较旧……）。
+    pub error: Option<String>,
+}
+
+/// 推送唤醒（R136）的状态：本机作为手机的登记，以及本机作为目标设备收到的登记。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushStatus {
+    /// 本机是否打开了推送唤醒（登记了推送地址）。
+    pub enabled: bool,
+    pub endpoint_host: Option<String>,
+    /// 本机在各设备上的登记结果（只在内存里，常驻程序重启后重新登记）。
+    pub nodes: Vec<PushNodeState>,
+    /// 本机最近一次收到并认出的唤醒。
+    pub last_wake: Option<Timestamp>,
+    /// 在本机登记了推送的审批设备。
+    pub targets: Vec<PushTargetInfo>,
+    /// 本机的审批设备里没有登记推送的（它们只在 App 运行时收到审批单）。
+    pub approvers_without_push: Vec<String>,
+    /// 官方推送中继是否已部署：未部署，线上默认不可用。
+    pub official_relay_deployed: bool,
 }
 
 /// 手机传感器（R141）：短录音的上限与默认时长。
@@ -837,6 +903,8 @@ impl Request {
             | Request::VaultPullV2 => TrafficClass::Interactive,
             #[cfg(not(target_arch = "wasm32"))]
             Request::SensorCapture { .. } => TrafficClass::Interactive,
+            #[cfg(not(target_arch = "wasm32"))]
+            Request::PushWakeRegister { .. } | Request::PushWakeUnregister => TrafficClass::Interactive,
             #[cfg(target_arch = "wasm32")]
             _ => TrafficClass::Interactive,
         }
@@ -1623,6 +1691,13 @@ pub enum CtlRequest {
     SensorHostPoll { available: Vec<HardwareKind> },
     /// 采集方交回一次采集的结果或失败原因（R141）。回应 `Ok`。agent 不能用。
     SensorHostFulfil { id: String, result: Result<HardwareCapture, String> },
+    /// 推送唤醒（R136）的状态。回应 `PushStatus`。agent 不能用。
+    PushStatus,
+    /// 打开（给推送地址）或关闭（`None`）本机的推送唤醒：向名册里的设备登记或取消登记。
+    /// 关闭时本机的唤醒句柄全部作废。回应 `PushStatus`。agent 不能用。
+    PushSet { endpoint: Option<String> },
+    /// 推送到达（手机 App 收到 UnifiedPush 消息，测试里由命令行扮演）：核对唤醒句柄。回应 `PushWoken`。agent 不能用。
+    PushWake { message: String },
 }
 
 /// 一台登记的签名审批设备（R137），给人看。
@@ -1911,6 +1986,10 @@ pub enum CtlResponse {
     SensorStatus(SensorStatus),
     /// 见 [`CtlRequest::SensorHostPoll`]（R141）。
     SensorJobs(Vec<SensorJob>),
+    /// 见 [`CtlRequest::PushStatus`]（R136）。
+    PushStatus(PushStatus),
+    /// 见 [`CtlRequest::PushWake`]（R136）：`known` 为假时这条推送不是本机发出的句柄（旧句柄或伪造），应忽略。
+    PushWoken { known: bool, node: Option<String> },
 }
 
 /// 收件箱里的一台设备（本机控制通道，R140）。

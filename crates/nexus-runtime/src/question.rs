@@ -158,6 +158,8 @@ impl<T: Transport, S: System> Node<T, S> {
         let mut asking = Asking { node: self, id: id.clone(), done: false };
         let qaction = question_action(&me.name, Some(&id), ASK_CAPABILITY);
         self.audit_agent(&roster, self.me(), &principal, &qaction, Outcome::Ask);
+        // R136：唤醒登记了推送的审批设备（`--to` 时只唤醒那一台）。
+        self.push_wake_notify(to);
         let mut epoch = self.roster_epoch.subscribe();
         let sleep = tokio::time::sleep(Duration::from_millis(timeout_ms));
         tokio::pin!(sleep);
