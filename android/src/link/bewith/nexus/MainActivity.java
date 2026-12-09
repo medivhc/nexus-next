@@ -1381,6 +1381,12 @@ public class MainActivity extends Activity {
                 startActivity(new Intent(MainActivity.this, SecurityOverviewActivity.class));
             }
         }).setContentDescription("m7_agent_vault_open");
+        // R166：以访客身份打开别人发来的临时分享链接（单独进程，不用本机身份）。
+        makeActionBtn(agentSecurityRow, "打开分享链接", COLOR_CARD, COLOR_TEXT, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                startActivity(new Intent(MainActivity.this, GuestShareActivity.class));
+            }
+        }).setContentDescription("r166_entry");
         security.addView(agentSecurityRow);
         securityContent = new FrameLayout(this);
         security.addView(securityContent, new LinearLayout.LayoutParams(
