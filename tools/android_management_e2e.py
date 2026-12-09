@@ -315,7 +315,13 @@ def check_inbox(device, home):
         device.wait_tap("在收件箱里放行一次", lambda value: value == "放行一次")
         out, err = agent.communicate(timeout=60)
         assert agent.returncode == 0 and out == "ok\n", f"agent 没有得到放行：{agent.returncode} {err[-400:]}"
-        wait_for("最近的裁决里出现单次放行", lambda: "单次放行" in ui_values(device.ui()), timeout=30)
+        # WebView 里折叠线以下的节点不在 UIAutomator 树里：没看到就往下滑一屏再看。
+        def recent_shows_approved_once():
+            if "单次放行" in ui_values(device.ui()):
+                return True
+            device.shell("input", "swipe", "540", "1500", "540", "600", "300")
+            return False
+        wait_for("最近的裁决里出现单次放行", recent_shows_approved_once, timeout=45)
     finally:
         stop_process(agent)
 
