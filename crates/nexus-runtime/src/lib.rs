@@ -53,6 +53,7 @@ pub use managed_policy::{
 use flow_diagnostics::{FlowObservations, FlowTrace, SelectedPath};
 use nexus_wire::flow::{FlowOutcome, FlowProtocol};
 mod proxy_udp;
+mod question;
 pub mod port_groups;
 mod recovery;
 mod recovery_shares;
@@ -466,7 +467,7 @@ impl PublishedService {
 }
 
 /// 服务的协议：只用来告诉使用方怎么用。
-const SERVICE_PROTOS: [&str; 5] = ["tcp", "http", "udp", "vnc", "rdp"];
+const SERVICE_PROTOS: [&str; 6] = ["tcp", "http", "udp", "vnc", "rdp", "ssh"];
 /// UDP 转发（M11.5）：这么久两个方向都没有数据报就结束。
 const DATAGRAM_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
 const LOG_AUDIT: &str = "audit";
@@ -548,7 +549,9 @@ fn required_action(body: &Request, node: &str) -> Result<Option<Action>, WireErr
         | Request::ApprovalRules
         | Request::RecoveryShareStore(_)
         | Request::RecoveryShareDrop { .. }
-        | Request::RecoveryShareRequest { .. } => {
+        | Request::RecoveryShareRequest { .. }
+        | Request::QuestionList
+        | Request::QuestionAnswer { .. } => {
             return Ok(None)
         }
     };
@@ -780,6 +783,8 @@ pub struct Node<T, S: System> {
     roster_epoch: tokio::sync::watch::Sender<u64>,
     /// 随需审批（M12.1）：审批簿、挂起的请求和本机的审批设置。
     approvals: RefCell<approval::ApprovalState>,
+    /// agent 的结构化询问（R139）：等待本人回答的问题，只在内存里。
+    questions: RefCell<question::QuestionState>,
     /// 出口资料与出口策略（R107）。
     exit_policy: RefCell<exit_policy::ExitPolicyState>,
     /// 设备审批入网与发现服务状态（R122、R123）。
@@ -849,6 +854,7 @@ impl<T: Transport, S: System> Node<T, S> {
         system.random(&mut policy_epoch);
         Ok(Self {
             approvals,
+            questions: RefCell::new(question::QuestionState::default()),
             exit_policy,
             enrollment,
             enrollment_request_lock: tokio::sync::Mutex::new(()),
@@ -1355,6 +1361,9 @@ impl<T: Transport, S: System> Node<T, S> {
         if let Some(resp) = self.handle_approval_rpc(&roster, peer, &header.principal, &body) {
             return Dispatch::Reply(resp);
         }
+        if let Some(resp) = self.handle_question_rpc(&roster, peer, &header.principal, &body) {
+            return Dispatch::Reply(resp);
+        }
         let action = match required_action(&body, &me) {
             Ok(Some(action)) => action,
             Ok(None) => return Dispatch::Reply(Response::Error(err(ErrorCode::InvalidInput, "这个请求不能在此协议上使用"))),
@@ -1751,6 +1760,11 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::ApprovalDecide { node, id, decision } => self.ctl_approval_decide(node.as_deref(), &id, decision).await,
             CtlRequest::ApprovalRevokeGrants { node, agent: who } => self.ctl_approval_revoke(node.as_deref(), who.as_deref()).await,
             CtlRequest::ApprovalRules { node } => self.ctl_approval_rules(node.as_deref()).await,
+            CtlRequest::AskHuman { spec, timeout_ms, to } => {
+                self.ctl_ask_human(agent_ref, spec, timeout_ms, to, ctl_reason(), &server).await
+            }
+            CtlRequest::QuestionList { node } => self.ctl_question_list(node.as_deref()).await,
+            CtlRequest::QuestionAnswer { node, id, reply } => self.ctl_question_answer(node.as_deref(), &id, reply).await,
             CtlRequest::WithReason { .. } => Err(err(ErrorCode::InvalidInput, "带理由的命令不能嵌套")),
             CtlRequest::ApprovalTimeout { ms } => self.ctl_approval_timeout(ms),
             CtlRequest::Approver { device, on } => self.ctl_approver(device.as_deref(), on),
@@ -1802,7 +1816,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 })
             }
             CtlRequest::ShareCreate { target, ttl_ms, max_uses, page } => {
-                self.share_create(target, ttl_ms, max_uses, page).map(CtlResponse::ShareCreated)
+                self.share_create_checked(target, ttl_ms, max_uses, page).await.map(CtlResponse::ShareCreated)
             }
             CtlRequest::ShareList => self.share_list().map(CtlResponse::Shares),
             CtlRequest::ShareRevoke { id } => self.share_revoke(&id).map(CtlResponse::ShareRevoked),
@@ -2085,6 +2099,9 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::ApprovalRevokeGrants { .. } => Some("approval.revoke"),
             CtlRequest::ApprovalRules { .. } => Some("approval.list"),
             CtlRequest::ApprovalTimeout { .. } | CtlRequest::Approver { .. } => Some("approval.config"),
+            // agent 只能提问，不能看别人的问题、也不能代本人回答（R139）。
+            CtlRequest::QuestionList { .. } => Some("approval.list"),
+            CtlRequest::QuestionAnswer { .. } => Some("approval.answer"),
             _ => None,
         };
         if let Some(what) = approval_what {

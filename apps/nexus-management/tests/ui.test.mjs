@@ -119,6 +119,11 @@ test("browses a device, reads only its observed flow, and probes on explicit req
             if (request.name !== "fixture-web" || request.revision !== "a".repeat(64) || !request.confirmed) throw new Error("unexpected removal");
             data.local_service_registrations.services = [];
             reply.data = { name: request.name, removed: true };
+          } else if (request.operation === "local_share_create" && request.service === "ssh") {
+            if (!request.confirmed || request.allow_input !== false) throw new Error("unexpected ssh share create");
+            reply.data = { id: "0789abcd", url: "https://anchor.example/#share=00&node=11&hint=22&hk=SHA256:EXAMPLEfakeFingerprint", kind: "tcp",
+              target: "ssh", proto: "ssh", view_only: false, expires_at: 1733086400000, max_uses: null,
+              host_key_fingerprint: "SHA256:EXAMPLEfakeFingerprint" };
           } else if (request.operation === "local_share_create") {
             if (!request.confirmed || request.service !== "desktop" || request.ttl_minutes !== 30 || request.max_uses !== 2 || request.allow_input !== false) {
               throw new Error("unexpected share create");
@@ -365,11 +370,37 @@ test("browses a device, reads only its observed flow, and probes on explicit req
     await creator.getByRole("checkbox", { name: /允许访客操作键盘鼠标/ }).waitFor();
     await creator.getByRole("radio", { name: "30 分钟" }).check();
     await creator.getByRole("textbox", { name: "最多打开次数" }).fill("2");
+    // 先确认再创建：确认框列出服务与范围、只读、有效期、次数上限和「链接即凭据」；取消不发请求。
+    const shareCreates = () => page.evaluate(() => window.testRequests.filter(({ request }) => request?.operation === "local_share_create").length);
     await creator.getByRole("button", { name: "创建分享", exact: true }).click();
+    const confirmShare = creator.getByRole("group", { name: "确认创建分享" });
+    const facts = await confirmShare.innerText();
+    assert.match(facts, /分享的服务：desktop（VNC）· 范围：只此一个服务/);
+    assert.match(facts, /只读观看/);
+    assert.match(facts, /有效期：30 分钟/);
+    assert.match(facts, /次数上限：2 次/);
+    assert.match(facts, /链接即凭据/);
+    assert.equal(await shareCreates(), 0, "确认前不发请求");
+    assert.equal(await creator.getByRole("button", { name: "创建分享", exact: true }).isDisabled(), true);
+    await confirmShare.getByRole("button", { name: "取消", exact: true }).click();
+    assert.equal(await confirmShare.count(), 0);
+    assert.equal(await shareCreates(), 0, "取消不发请求");
+    await creator.getByRole("button", { name: "创建分享", exact: true }).click();
+    await confirmShare.getByRole("button", { name: "确认创建", exact: true }).click();
     await creator.getByText(/已创建分享 0456abcd（desktop · VNC · 只读观看）/).waitFor();
+    assert.equal(await shareCreates(), 1);
     assert.equal(await creator.getByRole("textbox", { name: "分享链接" }).inputValue(), "https://anchor.example/#share=00&node=11&hint=22");
     await sharing.getByRole("listitem").filter({ hasText: "desktop" }).getByText(/远程桌面 VNC · 只读/).waitFor();
     assert.equal(await sharing.locator("ul.rule-list").getByText("#share=").count(), 0, "列表不显示访客链接");
+    // covers: D2, R164 — SSH 服务分享：说明没有只读模式，创建结果显示主机密钥指纹（与访客页面核对用）。
+    await picker.selectOption("ssh");
+    await creator.getByText(/SSH 是交互式终端，没有只读模式/).waitFor();
+    await creator.getByRole("button", { name: "创建分享", exact: true }).click();
+    assert.match(await confirmShare.innerText(), /浏览器里的 SSH 终端/);
+    await confirmShare.getByRole("button", { name: "确认创建", exact: true }).click();
+    await creator.getByText(/已创建分享 0789abcd（ssh · SSH）/).waitFor();
+    await creator.getByText("SHA256:EXAMPLEfakeFingerprint", { exact: true }).waitFor();
+    await creator.getByText(/访客可在浏览器里直接打开 SSH 终端，也可/).waitFor();
   } finally {
     if (browser) await browser.close();
     await new Promise((resolve) => server.close(resolve));
@@ -731,6 +762,8 @@ test("manages enrollment invite, request, five-state queue, approve/reject/revok
 
     // Audit log reflects approval, rejection, revocation, and migration
     const auditSection = page.getByRole("region", { name: "入网与发现审计日志" });
+    // 审计日志在迁移完成后异步刷新：先等到迁移记录出现，再读全文。
+    await auditSection.getByText(/发现迁移/).first().waitFor();
     const auditText = await auditSection.innerText();
     assert.match(auditText, /批准入网/);
     assert.match(auditText, /拒绝申请/);

@@ -184,7 +184,11 @@ export interface VaultAuditRecord {
   at: number;
   via: string;
   principal: { kind: "device" | "agent" | "web"; label: string };
+  /** 取用（read）或授权变更（grant 新增、revoke 撤销，R157）；旧版本常驻程序没有该字段时按取用显示。 */
+  action?: "read" | "grant" | "revoke";
   entry: string;
+  /** 授权变更涉及的设备。 */
+  device?: string | null;
   outcome: "allow" | "deny" | "ask";
   reason: string | null;
 }
@@ -478,6 +482,8 @@ export interface LocalShare {
 export interface CreatedShare {
   id: string; url: string; kind: "service" | "tcp"; target: string; proto: string; view_only: boolean;
   expires_at: number; max_uses: number | null;
+  /** SSH 服务分享（R164）：创建时读到的主机密钥指纹；读不到时为 null。 */
+  host_key_fingerprint?: string | null;
 }
 
 export interface LocalDnsAnswer {
@@ -705,7 +711,32 @@ type Commands = {
     result: ConnectivityChangedResult;
   };
   connectivity_reachability: { args: {}; result: { entries: ReachabilityView[]; readAt?: number | null } };
+  question_list: { args: {}; result: { questions: HumanQuestion[]; unreachable: string[]; readAt: number | null } };
+  question_answer: {
+    args: { node: string; id: string; reply: QuestionReply };
+    result: { node: string; id: string; outcome: "answered" | "declined"; declined: boolean };
+  };
 };
+
+/** agent 提给本人的问题（R139）。 */
+export interface HumanQuestion {
+  id: string;
+  node: string;
+  agent: string;
+  type: "confirm" | "single" | "multi" | "text";
+  prompt: string;
+  options: string[];
+  reason: string | null;
+  createdAt: number;
+  deadline: number;
+}
+
+export type QuestionReply =
+  | { kind: "confirm"; value: boolean }
+  | { kind: "single"; index: number }
+  | { kind: "multi"; indices: number[] }
+  | { kind: "text"; text: string }
+  | { kind: "decline"; note: string };
 
 type Message = { kind: "query" | "open"; request: object; id?: number };
 type OpenResult = { address: string; launched: boolean; note?: string };

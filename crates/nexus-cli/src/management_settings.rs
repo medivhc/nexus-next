@@ -100,7 +100,7 @@ pub(crate) async fn vault_overview<C: Ctl>(ctl: &C) -> Result<Value, Error> {
     }))
 }
 
-/// 最近的 Vault 取用审计（允许与拒绝都列），最新的在前。
+/// 最近的 Vault 取用审计（允许与拒绝都列）与授权变更（新增、撤销），最新的在前。
 pub(crate) async fn vault_audit<C: Ctl>(ctl: &C) -> Result<Value, Error> {
     let records = match crate::management::call_local(ctl, CtlRequest::Audit { limit: Some(AUDIT_SCAN) }).await? {
         CtlResponse::Audit(records) => records,
@@ -110,7 +110,7 @@ pub(crate) async fn vault_audit<C: Ctl>(ctl: &C) -> Result<Value, Error> {
         .map(|d| (d.report.node_id.to_string(), d.report.name))
         .collect();
     let rows: Vec<Value> = records.into_iter().rev()
-        .filter(|r| r.event.capability == "vault.read")
+        .filter(|r| matches!(r.event.capability.as_str(), "vault.read" | "vault.grant" | "vault.revoke"))
         .take(AUDIT_SHOW)
         .map(|r| {
             let principal = match &r.event.principal {
@@ -121,17 +121,29 @@ pub(crate) async fn vault_audit<C: Ctl>(ctl: &C) -> Result<Value, Error> {
                 PrincipalRef::Agent { label, .. } => json!({ "kind": "agent", "label": label }),
                 PrincipalRef::Web { label } => json!({ "kind": "web", "label": label }),
             };
-            let entry = r.event.resource.rsplit('/').next().unwrap_or_default().to_string();
+            // 取用：`<设备>/vault/<条目>`；授权变更（R157）：`<管理设备>/vault/<条目>/<设备>`。
+            let tail = r.event.resource.split_once("/vault/").map(|(_, t)| t).unwrap_or_default();
+            let (action, entry, device) = match r.event.capability.as_str() {
+                "vault.grant" | "vault.revoke" => {
+                    let (entry, device) = tail.split_once('/').unwrap_or((tail, ""));
+                    let action = if r.event.capability == "vault.grant" { "grant" } else { "revoke" };
+                    (action, entry.to_string(), Some(device.to_string()))
+                }
+                _ => ("read", r.event.resource.rsplit('/').next().unwrap_or_default().to_string(), None),
+            };
             let (outcome, reason) = match &r.event.outcome {
                 Outcome::Allow | Outcome::Approved => ("allow", None),
                 Outcome::Ask => ("ask", None),
+                Outcome::Answered => ("answered", None),
                 Outcome::Deny(reason) => ("deny", Some(format!("{reason:?}"))),
             };
             json!({
                 "at": r.event.at.0,
                 "via": r.peer_name,
                 "principal": principal,
+                "action": action,
                 "entry": entry,
+                "device": device,
                 "outcome": outcome,
                 "reason": reason,
             })
@@ -150,7 +162,7 @@ pub(crate) async fn vault_remove<C: Ctl>(ctl: &C, name: String, expected: String
     Ok(json!({ "ok": true, "name": name }))
 }
 
-/// 改授权设备：只能在管理设备上；撤销某台设备时要求再输入条目名。
+/// 改授权设备（新增或撤销）：只能在管理设备上；要求再输入条目名。
 pub(crate) async fn vault_grant_set<C: Ctl>(
     ctl: &C,
     name: String,

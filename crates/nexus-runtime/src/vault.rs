@@ -166,7 +166,7 @@ impl<T: Transport, S: System> Node<T, S> {
             // 列出时：需要即时批准的条目也列出来（读取时再审批，M12.4）。
             Outcome::Ask if !record_audit => Ok(PrincipalRef::Agent { id: agent.cert.cert.agent, label: agent.cert.cert.label.clone() }),
             // 读取走 vault_read_gate；这里只剩列出之外的同步调用，不挂起：明确拒绝。
-            Outcome::Ask | Outcome::Approved => Err(err(
+            Outcome::Ask | Outcome::Approved | Outcome::Answered => Err(err(
                 ErrorCode::Denied,
                 "访问被拒绝：读取 Vault 条目需要本人即时批准，但 Vault 读取暂不支持等待审批（M12.1 只支持经节点间请求的操作）",
             )),
@@ -209,8 +209,9 @@ impl<T: Transport, S: System> Node<T, S> {
         self.vault_store_and_push(name, value, authorized, true).await
     }
 
-    /// 管理设备收窄一条条目的授权设备（R157）：不需要重新输入秘密，本机解开后按新授权重新加密推送；
-    /// 被移出的设备擦除本地密文。它们已经见过当前的秘密，所以接触记录保留，吊销时照样列入待轮换。
+    /// 管理设备改一条条目的授权设备（R157）：不需要重新输入秘密，本机解开后按新授权集重新加密推送。
+    /// 新加入的设备收到当前秘密；被移出的设备擦除本地密文。它们已经见过当前的秘密，所以接触记录保留，
+    /// 吊销时照样列入待轮换。每台新增或撤销的设备各记一条审计（`vault.grant` / `vault.revoke`）。
     pub(crate) async fn vault_grant_set(
         &self,
         name: String,
@@ -232,19 +233,38 @@ impl<T: Transport, S: System> Node<T, S> {
         let mut authorized: BTreeSet<String> = BTreeSet::new();
         authorized.insert(me_name);
         for d in devices {
-            // 只能收窄授权：加设备要重新 `nexus vault put`，由本人在终端明确给出秘密与授权。
-            if !entry.devices.contains(&d) {
-                return Err(err(ErrorCode::InvalidInput, format!("这里只能撤销授权；要授权给 {d}，请在终端用 nexus vault put")));
-            }
+            // 被吊销的设备已不在名册里，不能再拿到秘密。
             if roster.device_by_name(&d).is_none() {
                 return Err(err(ErrorCode::UnknownNode, format!("名册里没有设备 {d}")));
             }
             authorized.insert(d);
         }
+        let before: BTreeSet<String> = entry.devices.iter().cloned().collect();
+        if authorized == before {
+            return Err(err(ErrorCode::InvalidInput, "授权设备没有变化"));
+        }
         let self_secret = self.vault_shared_secret(&root, &PublicKey(self.me().0))?;
         let value = crypto_vault::open(&self_secret, &name, &entry.sealed)
             .ok_or_else(|| internal(format!("Vault 条目 {name} 密文校验失败")))?;
-        self.vault_store_and_push(name, value, authorized, false).await
+        let info = self.vault_store_and_push(name.clone(), value, authorized.clone(), false).await?;
+        // 审计：资源写成 `<管理设备>/vault/<条目>/<设备>`，每台新增或撤销的设备一条。
+        let me_name = self.me_name();
+        for (capability, changed) in [("vault.grant", authorized.difference(&before)), ("vault.revoke", before.difference(&authorized))] {
+            for device in changed {
+                self.audit(
+                    &roster,
+                    &AuditEvent {
+                        at: self.system.now(),
+                        peer: self.me(),
+                        principal: PrincipalRef::Device(self.me()),
+                        capability: capability.into(),
+                        resource: format!("{me_name}/vault/{name}/{device}"),
+                        outcome: Outcome::Allow,
+                    },
+                );
+            }
+        }
+        Ok(info)
     }
 
     /// 保存一条新版本的条目并推送给授权设备；`fresh_secret` 为真表示秘密是新写入的（轮换），

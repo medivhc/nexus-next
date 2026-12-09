@@ -24,6 +24,8 @@ serde_json.workspace = true
 nexus-term-proto.workspace = true
 vt100.workspace = true
 nix.workspace = true
+# 网页 SSH 终端（R164）：场景里的测试 SSH 服务端。
+nexus-web-ssh = { workspace = true, features = ["test-server"] }
 
 [dev-dependencies]
 nexus-sys-real.workspace = true

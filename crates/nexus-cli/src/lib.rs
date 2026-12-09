@@ -15,6 +15,7 @@ pub mod enrollment;
 pub mod launch;
 pub mod management;
 mod management_settings;
+mod management_questions;
 pub mod proxy_engine;
 pub mod share_guest;
 pub mod terminal_bridge;
@@ -69,6 +70,8 @@ pub const EXIT_UNREACHABLE: i32 = 108;
 pub const EXIT_NOT_FOUND: i32 = 109;
 /// 对方（或本机）的版本太旧，不认识这个请求或回应（M7.1）。
 pub const EXIT_VERSION: i32 = 110;
+/// `nexus ask-human`：本人拒答（R139）。
+pub const EXIT_DECLINED: i32 = 111;
 /// `nexus exec` 的命令因超时被终止（与 timeout(1) 一致）。
 pub const EXIT_TIMED_OUT: i32 = 124;
 /// `nexus exec` 的命令因输出超过上限被终止。
@@ -293,7 +296,7 @@ pub enum Cmd {
         /// 服务在本机监听的地址
         #[arg(long, default_value = "127.0.0.1")]
         host: std::net::IpAddr,
-        /// 协议，告诉使用方怎么用：tcp、http，udp（经完整节点按名字访问，M11.5），远程桌面是 vnc 或 rdp
+        /// 协议，告诉使用方怎么用：tcp、http，udp（经完整节点按名字访问，M11.5），远程桌面是 vnc 或 rdp，SSH 服务是 ssh（临时分享后访客可在浏览器里开 SSH 终端，R164）
         #[arg(long)]
         proto: Option<String>,
         /// 使用方需要的环境变量，值里的 {addr} 换成使用方访问服务的地址；可以写多次
@@ -457,6 +460,34 @@ pub enum Cmd {
     Approval {
         #[command(subcommand)]
         cmd: ApprovalCmd,
+    },
+    /// 以 agent 身份向本人提一个问题，等到回答（R139）
+    ///
+    /// 需要询问授权（签发时 --grant human.ask@<设备>）。问题挂在本机，出现在本机的审批设备上
+    /// （nexus questions、网页节点、管理页「agent 提问」、Android 通知）。退出码：0 已回答，111 拒答，
+    /// 124 超时（超时不是任何一个选项），105 没有询问授权或授权已撤销。回答只是数据，不构成任何授权。
+    AskHuman {
+        /// 题目（最长 500 字符）
+        prompt: String,
+        /// 题型：confirm（是/否）、single（单选）、multi（多选）、text（短文本）
+        #[arg(long = "type", value_name = "题型", default_value = "confirm")]
+        kind: String,
+        /// 单选、多选的一个选项；写 2 到 10 次
+        #[arg(long = "option", value_name = "选项")]
+        options: Vec<String>,
+        /// 最多等多久，例如 90s、5m（默认 2m，范围 1s 到 10m）
+        #[arg(long, value_name = "时长")]
+        timeout: Option<String>,
+        /// 只让这台审批设备看到和回答
+        #[arg(long, value_name = "设备")]
+        to: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 查看和回答 agent 提给本人的问题（R139）
+    Questions {
+        #[command(subcommand)]
+        cmd: QuestionsCmd,
     },
     /// 查看本机的审计记录：经过本机的每次访问，包括被拒绝的
     Audit {
@@ -687,6 +718,44 @@ pub enum DeviceCmd {
 }
 
 #[derive(Subcommand, Debug)]
+pub enum QuestionsCmd {
+    /// 列出等待回答的问题；不给 --node 时问遍所有在线设备
+    Ls {
+        #[arg(long, value_name = "设备")]
+        node: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 回答一个问题：确认题用 --yes 或 --no，单选、多选用 --choose（选项文字或从 1 开始的序号），短文本用 --text
+    Answer {
+        id: String,
+        #[arg(long, value_name = "设备")]
+        node: Option<String>,
+        #[arg(long, conflicts_with_all = ["no", "choose", "text"])]
+        yes: bool,
+        #[arg(long, conflicts_with_all = ["choose", "text"])]
+        no: bool,
+        #[arg(long, value_name = "选项", conflicts_with = "text")]
+        choose: Vec<String>,
+        #[arg(long, value_name = "文本")]
+        text: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 拒答一个问题：agent 得到 declined 和说明
+    Decline {
+        id: String,
+        #[arg(long, value_name = "设备")]
+        node: Option<String>,
+        /// 给 agent 的说明（最长 256 字符）
+        #[arg(long, value_name = "说明", default_value = "")]
+        note: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 pub enum ApprovalCmd {
     /// 列出等待裁决的审批单；不给 --node 时问遍所有在线设备
     Ls {
@@ -797,7 +866,8 @@ pub enum ShareCmd {
         #[arg(long, value_name = "工作区:/路径")]
         drive: Option<String>,
         /// 分享本机已发布的服务：网页服务（--proto http）在访客页面里打开；其他 TCP 服务（vnc、ssh、rdp、tcp 等，R160、R161）
-        /// 访客在浏览器里看 VNC（默认只读观看），或用 nexus connect --share 在桌面上连接；UDP 服务暂不能分享
+        /// 访客在浏览器里看 VNC（默认只读观看）、开 SSH 终端（--proto ssh 的服务，R164，输出主机密钥指纹供核对），
+        /// 或用 nexus connect --share 在桌面上连接；UDP 服务暂不能分享
         #[arg(long, value_name = "服务名")]
         service: Option<String>,
         /// 允许访客操作被分享的 VNC 远程桌面（键盘、鼠标、剪贴板）；不加时分享设备拦下这些输入，只能观看
@@ -1789,6 +1859,21 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             return connectivity_cli::run(connectivity_cli::Op::JoinVia(via.clone()), *json, ctl, sink).await
         }
         Cmd::Manage { cmd, json } => return managed_cli::run(cmd, *json, ctl, sink).await,
+        Cmd::AskHuman { prompt, kind, options, timeout, to, json } => {
+            return ask_human(ctl, prompt, kind, options, timeout.as_deref(), to.clone(), *json, sink).await
+        }
+        Cmd::Questions { cmd: QuestionsCmd::Ls { node, json } } => (CtlRequest::QuestionList { node: node.clone() }, *json),
+        Cmd::Questions { cmd: QuestionsCmd::Decline { id, node, note, json } } => (
+            CtlRequest::QuestionAnswer {
+                node: node.clone(),
+                id: id.clone(),
+                reply: nexus_core_proto::question::Reply::Decline { note: note.clone() },
+            },
+            *json,
+        ),
+        Cmd::Questions { cmd: QuestionsCmd::Answer { id, node, yes, no, choose, text, json } } => {
+            return question_answer(ctl, id, node.clone(), *yes, *no, choose, text.as_deref(), *json, sink).await
+        }
         Cmd::Path { device, json } => (CtlRequest::Paths { device: device.clone() }, *json),
         Cmd::Upgrade { status: true, json, .. } => (CtlRequest::UpgradeStatus, *json),
         Cmd::Upgrade { rollback: true, json, .. } => (CtlRequest::UpgradeRollback, *json),
@@ -2576,6 +2661,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                         "kind": r.target.kind_str(),
                         "proto": share_proto(&r.target),
                         "view_only": share_view_only(&r.target),
+                        "host_key_fingerprint": share_host_key(&r.url),
                         "expires_at_ms": r.expires_at.0,
                         "max_uses": r.max_uses,
                     })
@@ -2586,6 +2672,13 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                     if proto == "vnc" {
                         let mode = if *view_only { "只读观看（键盘、鼠标、剪贴板由本机拦下）" } else { "允许操作" };
                         text.push_str(&format!("访客可以在浏览器里直接看远程桌面：{mode}。\n"));
+                    }
+                    if proto == "ssh" {
+                        text.push_str("访客可以在浏览器里打开 SSH 终端（交互式，SSH 在访客浏览器里运行，用户名和密码/私钥由你另外告诉对方）。\n");
+                        match share_host_key(&r.url) {
+                            Some(fp) => text.push_str(&format!("SSH 主机密钥指纹：{fp}\n访客页面会显示同一个指纹，对方问起时可以核对。\n")),
+                            None => text.push_str("没能读取本机 SSH 服务的主机密钥（服务没在运行？）：访客页面会提示对方先向你核对指纹。\n"),
+                        }
                     }
                     text.push_str(&format!(
                         "访客也可以在装了 Nexus 的电脑上运行：nexus connect --share '<上面的链接>' --listen 127.0.0.1:<端口>\n\
@@ -2972,6 +3065,24 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 out
             }
         }
+        CtlResponse::Questions { questions, unreachable } => {
+            if json {
+                questions_json(&questions, &unreachable)
+            } else {
+                questions_text(&questions, &unreachable)
+            }
+        }
+        CtlResponse::QuestionAnswered { node, id, outcome } => {
+            if json {
+                doc(json!({ "schema": JSON_SCHEMA, "node": node, "id": id, "outcome": outcome.kind() }))
+            } else {
+                match outcome {
+                    nexus_core_proto::question::QuestionOutcome::Declined { .. } => format!("已拒答 {node} 上的问题 {id}\n"),
+                    _ => format!("已回答 {node} 上的问题 {id}\n"),
+                }
+            }
+        }
+        CtlResponse::HumanAnswer { .. } => return fail(sink, EXIT_INTERNAL, "internal", "常驻程序的回应无法理解"),
         CtlResponse::Approvals { approvals, unreachable } => {
             if json {
                 approvals_json(&approvals, &unreachable)
@@ -3734,6 +3845,12 @@ fn share_status_label(status: ShareStatus) -> &'static str {
     }
 }
 
+/// SSH 分享链接里的主机密钥指纹（`&hk=SHA256:…`，R164）。
+pub fn share_host_key(url: &str) -> Option<String> {
+    let fragment = url.rsplit_once('#')?.1;
+    fragment.split('&').find_map(|kv| kv.strip_prefix("hk=")).filter(|v| v.starts_with("SHA256:")).map(str::to_string)
+}
+
 /// 分享的服务协议（R160、R161）：网页服务是 http，原始 TCP 服务是创建时的协议，其他分享没有。
 fn share_proto(t: &nexus_wire::ShareTarget) -> Option<&str> {
     match t {
@@ -3834,6 +3951,7 @@ fn audit_json(records: &[AuditRecord]) -> String {
                 Outcome::Deny(r) => ("deny", Some(deny_kind(r))),
                 Outcome::Ask => ("ask", None),
                 Outcome::Approved => ("approved", None),
+                Outcome::Answered => ("answered", None),
             };
             json!({
                 "at_ms": e.at.0,
@@ -3875,8 +3993,10 @@ fn audit_text(records: &[AuditRecord]) -> String {
             let outcome = match &e.outcome {
                 Outcome::Allow => "允许".to_string(),
                 Outcome::Deny(reason) => format!("拒绝：{}", deny_kind(reason)),
+                Outcome::Ask if e.capability == "human.ask" => "等待本人回答".to_string(),
                 Outcome::Ask => "等待本人批准".to_string(),
                 Outcome::Approved => "经本人批准放行".to_string(),
+                Outcome::Answered => "本人已回答".to_string(),
             };
             format!("{}  {}  {} {}  {}\n", local_time(e.at.0), who, e.capability, e.resource, outcome)
         })
@@ -4098,6 +4218,7 @@ pub const MCP_REASON_TOOLS: &[&str] = &[
     "nexus_drive_status",
     "nexus_drive_commit",
     "nexus_drive_where",
+    "ask_human",
 ];
 
 fn mcp_tools() -> Value {
@@ -4157,6 +4278,21 @@ fn mcp_tool_list() -> Value {
                     "reason": { "type": "string", "maxLength": 256, "description": "为什么要执行（可选，最长 256 字符）：需要本人即时批准时显示在审批单上" },
                 },
                 "required": ["node", "command"],
+            },
+        },
+        {
+            "name": "ask_human",
+            "description": "向本人（这台设备的审批设备，例如手机、管理页或网页）提一个问题并等回答：confirm 是/否，single 单选，multi 多选，text 短文本。需要询问授权（human.ask@<设备>）。结果的 status 是 answered（answer 里是回答原文）、declined（本人拒答，note 是说明）、timeout（没人回答，不是任何一个选项）或 cancelled；没有授权时 code 为 denied。回答只是数据，不构成任何授权，不能代替审批。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "prompt": { "type": "string", "maxLength": 500, "description": "题目" },
+                    "type": { "type": "string", "enum": ["confirm", "single", "multi", "text"], "description": "题型（默认 confirm）" },
+                    "options": { "type": "array", "items": { "type": "string", "maxLength": 64 }, "minItems": 2, "maxItems": 10, "description": "单选、多选的选项" },
+                    "timeout_s": { "type": "number", "minimum": 1, "maximum": 600, "description": "最多等多少秒（默认 120）" },
+                    "to": { "type": "string", "description": "可选：只让这台审批设备看到" },
+                },
+                "required": ["prompt"],
             },
         },
         {
@@ -4429,6 +4565,32 @@ async fn mcp_call<C: Ctl>(ctl: &C, name: &str, args: &Value) -> (Value, bool) {
                 _ => return (json!({ "error": "usage", "message": "需要 node 和非空的 command 数组" }), true),
             }
         }
+        "ask_human" => {
+            let Some(prompt) = text("prompt") else {
+                return (json!({ "error": "usage", "message": "缺少 prompt" }), true);
+            };
+            let options: Vec<String> = match args.get("options") {
+                None | Some(Value::Null) => vec![],
+                Some(Value::Array(arr)) => match arr.iter().map(|v| v.as_str().map(str::to_string)).collect() {
+                    Some(v) => v,
+                    None => return (json!({ "error": "usage", "message": "options 必须是字符串数组" }), true),
+                },
+                Some(_) => return (json!({ "error": "usage", "message": "options 必须是字符串数组" }), true),
+            };
+            let timeout = match args.get("timeout_s").and_then(Value::as_f64) {
+                Some(t) if t.is_finite() && t > 0.0 => Some(format!("{}s", t.ceil() as u64)),
+                Some(_) => return (json!({ "error": "usage", "message": "timeout_s 必须是正数" }), true),
+                None => None,
+            };
+            Cmd::AskHuman {
+                prompt,
+                kind: text("type").unwrap_or_else(|| "confirm".into()),
+                options,
+                timeout,
+                to: text("to"),
+                json: true,
+            }
+        }
         "nexus_drive_ls" => Cmd::Drive {
             cmd: drive::DriveCmd::Ls { path: text("path"), at: text("at"), json: true },
         },
@@ -4580,6 +4742,11 @@ async fn mcp_call<C: Ctl>(ctl: &C, name: &str, args: &Value) -> (Value, bool) {
     }
     let out = String::from_utf8_lossy(&sink.stdout);
     match serde_json::from_str::<Value>(out.trim()) {
+        // 询问（R139）：只有 answered 不是错误；拒答、超时、取消都是结构化结果，isError 为真。
+        Ok(v) if name == "ask_human" && v.get("schema").is_some() => {
+            let answered = v.get("status").and_then(Value::as_str) == Some("answered");
+            (v, !answered)
+        }
         // 执行类命令即使远端命令失败也有完整的结果；那不是工具出错。
         Ok(v) if v.get("schema").is_some() => (v, false),
         _ => mcp_parse_err(&sink, code),
@@ -5102,6 +5269,227 @@ pub fn base64(bytes: &[u8]) -> String {
     out
 }
 
+
+fn question_json(q: &nexus_wire::QuestionInfo) -> Value {
+    json!({
+        "id": q.id,
+        "node": q.node,
+        "agent": q.agent_label,
+        "agent_id": nexus_core_proto::NodeId(q.agent_id.0).to_string(),
+        "type": q.spec.kind.as_str(),
+        "prompt": q.spec.prompt,
+        "options": q.spec.options,
+        "reason": q.reason,
+        "created_at_ms": q.created_at.0,
+        "deadline_ms": q.deadline.0,
+    })
+}
+
+fn questions_json(list: &[nexus_wire::QuestionInfo], unreachable: &[String]) -> String {
+    let questions: Vec<Value> = list.iter().map(question_json).collect();
+    doc(json!({ "schema": JSON_SCHEMA, "questions": questions, "unreachable": unreachable }))
+}
+
+fn question_kind_text(kind: nexus_core_proto::question::QuestionKind) -> &'static str {
+    use nexus_core_proto::question::QuestionKind::*;
+    match kind {
+        Confirm => "确认",
+        Single => "单选",
+        Multi => "多选",
+        Text => "短文本",
+    }
+}
+
+fn questions_text(list: &[nexus_wire::QuestionInfo], unreachable: &[String]) -> String {
+    let mut out = String::new();
+    if list.is_empty() {
+        out.push_str("没有等待回答的问题\n");
+    }
+    for q in list {
+        out.push_str(&format!(
+            "{}  {}  agent {}  {}\n    题目：{}\n",
+            q.id,
+            q.node,
+            q.agent_label,
+            question_kind_text(q.spec.kind),
+            q.spec.prompt.replace('\n', "\n          "),
+        ));
+        for (i, o) in q.spec.options.iter().enumerate() {
+            out.push_str(&format!("    {}. {o}\n", i + 1));
+        }
+        out.push_str(&format!(
+            "    理由：{}\n    截止：{}（超时 agent 收到 timeout）\n",
+            q.reason.as_deref().unwrap_or("未说明原因"),
+            local_time(q.deadline.0)
+        ));
+    }
+    if !unreachable.is_empty() {
+        out.push_str(&format!("没能问到：{}\n", unreachable.join("、")));
+    }
+    out
+}
+
+/// `nexus ask-human`（R139）：提问并等结局。回答写到标准输出；拒答、超时按退出码区分。
+#[allow(clippy::too_many_arguments)]
+async fn ask_human<C: Ctl, K: Sink>(
+    ctl: &C,
+    prompt: &str,
+    kind: &str,
+    options: &[String],
+    timeout: Option<&str>,
+    to: Option<String>,
+    json: bool,
+    sink: &mut K,
+) -> i32 {
+    use nexus_core_proto::question::{answer_labels, Answer, QuestionKind, QuestionOutcome, QuestionSpec};
+    let Some(kind) = QuestionKind::parse(kind) else {
+        return fail(sink, EXIT_USAGE, "usage", &format!("--type 只能是 confirm、single、multi 或 text：{kind}"));
+    };
+    let timeout_ms = match timeout {
+        None => None,
+        Some(t) => match parse_ttl(t) {
+            Some(ms) => Some(ms),
+            None => return fail(sink, EXIT_USAGE, "usage", &format!("--timeout 的格式应为 数字加单位（s、m），例如 90s：{t}")),
+        },
+    };
+    let spec = QuestionSpec { kind, prompt: prompt.to_string(), options: options.to_vec() };
+    if let Err(why) = nexus_core_proto::question::validate_spec(&spec) {
+        return fail(sink, EXIT_INVALID_INPUT, "invalid_input", why);
+    }
+    let resp = match call(ctl, CtlRequest::AskHuman { spec, timeout_ms, to }).await {
+        Err(e) => return fail(sink, EXIT_DAEMON_UNREACHABLE, "daemon_unreachable", &format!("连不上本机的常驻程序（{e}）{DAEMON_HINT}")),
+        Ok(r) => r,
+    };
+    let (node, id, spec, outcome) = match resp {
+        CtlResponse::HumanAnswer { node, id, spec, outcome } => (node, id, spec, outcome),
+        CtlResponse::Error(e) => return fail_wire(sink, &e),
+        _ => return fail(sink, EXIT_INTERNAL, "internal", "常驻程序的回应无法理解"),
+    };
+    let mut v = json!({
+        "schema": JSON_SCHEMA,
+        "status": outcome.kind(),
+        "node": node,
+        "id": id,
+        "type": spec.kind.as_str(),
+        "prompt": spec.prompt,
+    });
+    let code = match &outcome {
+        QuestionOutcome::Answered(a) => {
+            let labels = answer_labels(&spec, a);
+            v["answer"] = match a {
+                Answer::Confirm(b) => json!({ "value": b, "labels": labels }),
+                Answer::Single(i) => json!({ "index": i, "labels": labels }),
+                Answer::Multi(picks) => json!({ "indices": picks, "labels": labels }),
+                Answer::Text(t) => json!({ "text": t, "labels": labels }),
+            };
+            0
+        }
+        QuestionOutcome::Declined { note } => {
+            v["note"] = json!(note);
+            EXIT_DECLINED
+        }
+        QuestionOutcome::Timeout => EXIT_TIMED_OUT,
+        QuestionOutcome::Cancelled { reason } => {
+            v["note"] = json!(reason);
+            EXIT_DENIED
+        }
+    };
+    if code != 0 {
+        v["code"] = json!(outcome.kind());
+    }
+    if json {
+        sink.out(doc(v).as_bytes());
+        return code;
+    }
+    match &outcome {
+        QuestionOutcome::Answered(a) => {
+            let mut text = answer_labels(&spec, a).join("\n");
+            text.push('\n');
+            sink.out(text.as_bytes());
+            0
+        }
+        QuestionOutcome::Declined { note } => {
+            let message = if note.is_empty() { "本人拒答".to_string() } else { format!("本人拒答：{note}") };
+            let line = json!({ "error": "declined", "message": message, "note": note });
+            sink.err(format!("{line}\n").as_bytes());
+            code
+        }
+        QuestionOutcome::Timeout => fail(sink, code, "timeout", "没有人在时限内回答，agent 得到 timeout（不当成任何选项）"),
+        QuestionOutcome::Cancelled { reason } => fail(sink, code, "cancelled", &format!("问题已取消：{reason}")),
+    }
+}
+
+/// `nexus questions answer`：先找到问题（知道题型和选项），再按题型组织回答。
+#[allow(clippy::too_many_arguments)]
+async fn question_answer<C: Ctl, K: Sink>(
+    ctl: &C,
+    id: &str,
+    node: Option<String>,
+    yes: bool,
+    no: bool,
+    choose: &[String],
+    text: Option<&str>,
+    json: bool,
+    sink: &mut K,
+) -> i32 {
+    use nexus_core_proto::question::{Answer, QuestionKind, Reply};
+    let list = match call(ctl, CtlRequest::QuestionList { node: node.clone() }).await {
+        Err(e) => return fail(sink, EXIT_DAEMON_UNREACHABLE, "daemon_unreachable", &format!("连不上本机的常驻程序（{e}）{DAEMON_HINT}")),
+        Ok(CtlResponse::Questions { questions, .. }) => questions,
+        Ok(CtlResponse::Error(e)) => return fail_wire(sink, &e),
+        Ok(_) => return fail(sink, EXIT_INTERNAL, "internal", "常驻程序的回应无法理解"),
+    };
+    let Some(q) = list.iter().find(|q| q.id == id) else {
+        return fail(sink, EXIT_NOT_FOUND, "not_found", &format!("没有等待回答的问题 {id}（可能已回答、已超时或不对本机开放）"));
+    };
+    let pick = |c: &str| -> Option<u8> {
+        if let Some(i) = q.spec.options.iter().position(|o| o == c) {
+            return u8::try_from(i).ok();
+        }
+        c.parse::<usize>().ok().filter(|n| (1..=q.spec.options.len()).contains(n)).and_then(|n| u8::try_from(n - 1).ok())
+    };
+    let answer = match q.spec.kind {
+        QuestionKind::Confirm if yes || no => Answer::Confirm(yes),
+        QuestionKind::Confirm => return fail(sink, EXIT_USAGE, "usage", "确认题用 --yes 或 --no 回答"),
+        QuestionKind::Single | QuestionKind::Multi if !choose.is_empty() => {
+            let mut picks = Vec::new();
+            for c in choose {
+                match pick(c) {
+                    Some(i) => picks.push(i),
+                    None => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &format!("没有这个选项：{c}")),
+                }
+            }
+            if q.spec.kind == QuestionKind::Single {
+                if picks.len() != 1 {
+                    return fail(sink, EXIT_USAGE, "usage", "单选题只能 --choose 一次");
+                }
+                Answer::Single(picks[0])
+            } else {
+                Answer::Multi(picks)
+            }
+        }
+        QuestionKind::Single | QuestionKind::Multi => return fail(sink, EXIT_USAGE, "usage", "单选、多选题用 --choose 回答"),
+        QuestionKind::Text => match text {
+            Some(t) => Answer::Text(t.to_string()),
+            None => return fail(sink, EXIT_USAGE, "usage", "短文本题用 --text 回答"),
+        },
+    };
+    let req = CtlRequest::QuestionAnswer { node: Some(node.unwrap_or_else(|| q.node.clone())), id: id.to_string(), reply: Reply::Answer(answer) };
+    match call(ctl, req).await {
+        Err(e) => fail(sink, EXIT_DAEMON_UNREACHABLE, "daemon_unreachable", &format!("连不上本机的常驻程序（{e}）{DAEMON_HINT}")),
+        Ok(CtlResponse::QuestionAnswered { node, id, outcome }) => {
+            let out = if json {
+                doc(json!({ "schema": JSON_SCHEMA, "node": node, "id": id, "outcome": outcome.kind() }))
+            } else {
+                format!("已回答 {node} 上的问题 {id}\n")
+            };
+            sink.out(out.as_bytes());
+            0
+        }
+        Ok(CtlResponse::Error(e)) => fail_wire(sink, &e),
+        Ok(_) => fail(sink, EXIT_INTERNAL, "internal", "常驻程序的回应无法理解"),
+    }
+}
 
 fn approvals_json(list: &[nexus_wire::ApprovalInfo], unreachable: &[String]) -> String {
     let approvals: Vec<Value> = list

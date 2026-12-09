@@ -31,7 +31,8 @@ public final class ManagementActivity extends Activity {
     private void open(Intent intent) {
         String section = intent == null ? null : intent.getStringExtra(EXTRA_SECTION);
         if (pane == null) return;
-        if ("confirm".equals(section) || "enrollment".equals(section)) {
+        // R139：从“有问题要问你”通知打开时到「agent 提问」页（页面读 #questions）。
+        if ("confirm".equals(section) || "enrollment".equals(section) || "questions".equals(section)) {
             pane.open(section);
         } else {
             pane.open("devices");
@@ -46,6 +47,8 @@ public final class ManagementActivity extends Activity {
         String section = intent.getStringExtra(EXTRA_SECTION);
         if ("confirm".equals(section)) {
             pane.view().evaluateJavascript("location.hash = 'confirm'", null);
+        } else if ("questions".equals(section)) {
+            pane.view().evaluateJavascript("location.hash = 'questions'", null);
         } else if ("enrollment".equals(section)) {
             pane.view().evaluateJavascript(
                 "if (location.hash === '#enrollment') { location.reload(); } else { location.hash = 'enrollment'; }", null);

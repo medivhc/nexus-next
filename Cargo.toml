@@ -17,6 +17,7 @@ nexus-wire = { path = "crates/nexus-wire" }
 nexus-term-proto = { path = "crates/nexus-term-proto" }
 nexus-web-core = { path = "crates/nexus-web-core" }
 nexus-web = { path = "crates/nexus-web" }
+nexus-web-ssh = { path = "crates/nexus-web-ssh" }
 nexus-net-core = { path = "crates/nexus-net-core" }
 nexus-drive-core = { path = "crates/nexus-drive-core" }
 nexus-sys = { path = "crates/nexus-sys" }

@@ -21,7 +21,7 @@ pub use service_health::{ServiceHealth, ServiceHealthCheck, ServiceHealthError, 
 /// 规则见 docs/protocol.md。
 pub const WIRE_VERSION: u16 = 19;
 /// 次版本：同一主版本内只增加请求、回应和错误码，已有的编码不变（M7.1）。
-pub const WIRE_MINOR: u16 = 20;
+pub const WIRE_MINOR: u16 = 21;
 /// 单帧上限。超过即视为协议错误。
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -219,6 +219,61 @@ pub enum Request {
     /// 附着确切终端实例（19.20）。Explicit native peer attach; `expected` binds retries, not authorization.
     #[cfg(not(target_arch = "wasm32"))]
     SessionAttachVerified { name: String, create: bool, size: Size, expected: Option<SessionIncarnation> },
+
+    // 网页节点的占位（19.21）：上面 cfg 掉的 11 个变体在 wasm32 上各占一个序号，让后面的变体在网页节点上
+    // 与常驻设备编号一致。占位变体从不发出；之后再追加 cfg 掉的变体时这里也要补一个。
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad0,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad1,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad2,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad3,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad4,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad5,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad6,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad7,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad8,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad9,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad10,
+    /// agent 的结构化询问（19.21，R139）：列出这台设备上等待本人回答的问题。调用者和 `ApprovalList` 一样
+    /// 只能是这台设备的审批设备或有 `approval.*` 授权的网页登录；agent 凭据一律拒绝。回应 `Questions`。
+    QuestionList,
+    /// 回答或拒答这台设备上的一个问题。回应 `QuestionAnswered`；已有结局时为 `InvalidState`。
+    QuestionAnswer { id: String, reply: nexus_core_proto::question::Reply },
+}
+
+/// 一个等待本人回答的问题，给审批设备看（R139）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionInfo {
+    pub id: String,
+    /// 问题所在的设备（提问的 agent 经由的设备）。
+    pub node: String,
+    pub agent_label: String,
+    pub agent_id: nexus_core_proto::PublicKey,
+    pub spec: nexus_core_proto::question::QuestionSpec,
+    pub reason: Option<String>,
+    pub created_at: Timestamp,
+    pub deadline: Timestamp,
 }
 
 /// Server-selected terminal registration identity. Stable only in the same daemon lifetime.
@@ -606,6 +661,9 @@ impl Request {
             Request::RecoveryShareStore(_) | Request::RecoveryShareDrop { .. } | Request::RecoveryShareRequest { .. } => {
                 TrafficClass::Interactive
             }
+            Request::QuestionList | Request::QuestionAnswer { .. } => TrafficClass::Interactive,
+            #[cfg(target_arch = "wasm32")]
+            _ => TrafficClass::Interactive,
         }
     }
 }
@@ -955,6 +1013,32 @@ pub enum Response {
     /// 见 [`Request::SessionAttachVerified`]（19.20）。Precedes the usual session output; sent only for the explicit verified attach request.
     #[cfg(not(target_arch = "wasm32"))]
     SessionAttachedVerified(SessionIncarnation),
+    // 网页节点的占位（19.21）：见 `Request::WasmPad0`。上面 cfg 掉的 7 个变体各占一个序号。
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad0,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad1,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad2,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad3,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad4,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad5,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad6,
+    /// 见 [`Request::QuestionList`]（19.21，R139）。
+    Questions(Vec<QuestionInfo>),
+    /// 见 [`Request::QuestionAnswer`]：回答生效后的结局。
+    QuestionAnswered { id: String, outcome: nexus_core_proto::question::QuestionOutcome },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1297,6 +1381,14 @@ pub enum CtlRequest {
     RecoverySharesDecide { id: String, release: bool },
     /// 从持片设备收集分片，收齐后接管并轮换根（R162）。回应 `RecoverFromShares`。agent 不能用。
     RecoverFromShares,
+    /// agent 向本人提问（R139，`nexus ask-human`）：问题挂在本机，本机的审批设备回答；一直等到回答、拒答、
+    /// 超时或取消，回应 `HumanAnswer`。只接受带凭据、有 `human.ask@<本机>` 授权的 agent。
+    /// `timeout_ms` 为空时用默认的 2 分钟；`to` 给了时只让这台审批设备看到。
+    AskHuman { spec: nexus_core_proto::question::QuestionSpec, timeout_ms: Option<u64>, to: Option<String> },
+    /// 列出等待本人回答的问题（R139）；不给设备时问遍所有在线设备。回应 `Questions`。agent 不能用。
+    QuestionList { node: Option<String> },
+    /// 回答或拒答一个问题（R139）。回应 `QuestionAnswered`。agent 不能用。
+    QuestionAnswer { node: Option<String>, id: String, reply: nexus_core_proto::question::Reply },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1526,6 +1618,15 @@ pub enum CtlResponse {
     RecoverySharesStatus(recovery_shares::RecoverySharesStatus),
     RecoveryShareRequests(Vec<recovery_shares::ShareRequestInfo>),
     RecoverFromShares(recovery_shares::RecoverFromSharesReport),
+    /// `AskHuman` 的结局（R139）：问题所在设备、编号、题目和结局。
+    HumanAnswer {
+        node: String,
+        id: String,
+        spec: nexus_core_proto::question::QuestionSpec,
+        outcome: nexus_core_proto::question::QuestionOutcome,
+    },
+    Questions { questions: Vec<QuestionInfo>, unreachable: Vec<String> },
+    QuestionAnswered { node: String, id: String, outcome: nexus_core_proto::question::QuestionOutcome },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

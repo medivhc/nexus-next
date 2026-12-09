@@ -68,20 +68,24 @@ fn same_secret(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// 找管理界面的页面目录：`--dir`、`NEXUS_UI_DIR`、可执行文件旁边的 `share/nexus/management` 或 `management`。
+/// 找管理界面的页面目录：`--dir`、`NEXUS_UI_DIR`、可执行文件旁边的 `../share/nexus/management`（装到
+/// `/usr/local/bin` 时对应 `/usr/local/share/nexus/management`）或 `management`（解开发布包后原地运行）。
 pub fn find_assets(dir: Option<&Path>) -> Result<PathBuf, UiError> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(dir) = dir {
-        candidates.push(dir.to_path_buf());
-    } else {
-        if let Some(env) = std::env::var_os("NEXUS_UI_DIR") {
-            candidates.push(env.into());
-        }
-        if let Some(exe_dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
-            candidates.push(exe_dir.join("../share/nexus/management"));
-            candidates.push(exe_dir.join("management"));
-        }
-    }
+    let env = std::env::var_os("NEXUS_UI_DIR").map(PathBuf::from);
+    let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
+    find_assets_in(dir, env.as_deref(), exe_dir.as_deref())
+}
+
+/// [`find_assets`] 的查找顺序，单独拿出来便于测试。给了 `--dir` 时只看它（指错了就报错，不悄悄换成别处的页面）。
+pub fn find_assets_in(dir: Option<&Path>, env: Option<&Path>, exe_dir: Option<&Path>) -> Result<PathBuf, UiError> {
+    let candidates: Vec<PathBuf> = match dir {
+        Some(dir) => vec![dir.to_path_buf()],
+        None => env
+            .map(Path::to_path_buf)
+            .into_iter()
+            .chain(exe_dir.into_iter().flat_map(|d| [d.join("../share/nexus/management"), d.join("management")]))
+            .collect(),
+    };
     for candidate in &candidates {
         if let Ok(root) = std::fs::canonicalize(candidate) {
             if root.join("index.html").is_file() {
@@ -90,8 +94,10 @@ pub fn find_assets(dir: Option<&Path>) -> Result<PathBuf, UiError> {
         }
     }
     Err(UiError(
-        "找不到管理界面的页面文件（index.html）。在源码里先 cd apps/nexus-management && npm ci && npm run build，\
-         再用 --dir apps/nexus-management/dist 指定（或设置 NEXUS_UI_DIR）"
+        "找不到管理界面的页面文件（index.html）。发布包里它在 nexus 旁边的 management 目录：原地运行即可，\
+         或把它装到 <前缀>/share/nexus/management（例如 nexus 在 /usr/local/bin 时放 /usr/local/share/nexus/management）。\
+         从源码运行时先 cd apps/nexus-management && npm ci && npm run build，再用 --dir apps/nexus-management/dist 指定\
+         （或设置 NEXUS_UI_DIR）"
             .into(),
     ))
 }
@@ -451,6 +457,39 @@ mod tests {
         assert!(!s.session_ok(Some(&format!("{COOKIE}={}", "0".repeat(64)))));
         assert!(!s.session_ok(Some("other=1")));
         assert!(!s.session_ok(None));
+    }
+
+    /// 发布包附带页面（R158）：`--dir` 优先且不回退；其次 `NEXUS_UI_DIR`；再其次可执行文件旁的
+    /// `../share/nexus/management`（安装布局），最后 `management`（解开发布包原地运行）。
+    #[test]
+    fn page_directory_lookup_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mk = |rel: &str| {
+            let d = tmp.path().join(rel);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("index.html"), rel).unwrap();
+            std::fs::canonicalize(d).unwrap()
+        };
+        let exe = tmp.path().join("prefix/bin");
+        std::fs::create_dir_all(&exe).unwrap();
+        let none = |dir: Option<&Path>, env: Option<&Path>, exe: Option<&Path>| find_assets_in(dir, env, exe).is_err();
+        assert!(none(None, None, Some(&exe)), "什么都没有时报错");
+        assert!(none(None, None, None));
+        let beside = mk("prefix/bin/management");
+        assert_eq!(find_assets_in(None, None, Some(&exe)).unwrap(), beside);
+        let installed = mk("prefix/share/nexus/management");
+        assert_eq!(find_assets_in(None, None, Some(&exe)).unwrap(), installed, "安装布局优先于旁边的目录");
+        let env = mk("env-ui");
+        assert_eq!(find_assets_in(None, Some(&env), Some(&exe)).unwrap(), env);
+        let explicit = mk("explicit");
+        assert_eq!(find_assets_in(Some(&explicit), Some(&env), Some(&exe)).unwrap(), explicit);
+        // --dir 指错了不回退到别处；NEXUS_UI_DIR 指错了才继续往下找。
+        let missing = tmp.path().join("missing");
+        assert!(none(Some(&missing), Some(&env), Some(&exe)));
+        assert_eq!(find_assets_in(None, Some(&missing), Some(&exe)).unwrap(), installed);
+        // 目录里没有 index.html 不算。
+        std::fs::remove_file(installed.join("index.html")).unwrap();
+        assert_eq!(find_assets_in(None, None, Some(&exe)).unwrap(), beside);
     }
 
     #[test]

@@ -7,11 +7,13 @@ import { Badge, ConfirmSurface } from "./shared/ui";
 
 type Pending =
   | { kind: "remove"; entry: VaultEntryMeta }
-  | { kind: "revoke"; entry: VaultEntryMeta; device: string };
+  | { kind: "revoke"; entry: VaultEntryMeta; device: string }
+  | { kind: "grant"; entry: VaultEntryMeta; device: string };
 
 /**
  * R157 · D7：Vault 条目、授权矩阵、需轮换清单与取用审计。
- * 界面里没有任何读取秘密值的操作；撤销授权和删除条目都要再输入一遍条目名确认。
+ * 界面里没有任何读取秘密值的操作；新增授权、撤销授权和删除条目都要再输入一遍条目名确认。
+ * 新增授权由管理设备本机解开后按新授权集重新加密推送，不经界面传递秘密。
  */
 export function VaultPanel({ refresh }: { refresh: number }) {
   const [revision, setRevision] = useState(0);
@@ -25,6 +27,7 @@ export function VaultPanel({ refresh }: { refresh: number }) {
       </Response>
       <section className="panel" aria-label="取用审计">
         <h2>取用审计</h2>
+        <p className="muted">包括取用（允许、拒绝、待审批）和管理设备上的授权变更。</p>
         <Response state={audit}>
           {({ records, readAt }) => (
             <>
@@ -33,7 +36,7 @@ export function VaultPanel({ refresh }: { refresh: number }) {
                 ? <p className="muted empty-state">暂无 Vault 取用记录。</p>
                 : (
                   <table className="rule-table">
-                    <thead><tr><th>时间</th><th>主体</th><th>条目</th><th>结果</th></tr></thead>
+                    <thead><tr><th>时间</th><th>主体</th><th>条目</th><th>结果 / 变更</th></tr></thead>
                     <tbody>
                       {records.map((record, i) => (
                         <tr key={i}>
@@ -41,7 +44,9 @@ export function VaultPanel({ refresh }: { refresh: number }) {
                           <td>{record.principal.kind === "agent" ? `agent ${record.principal.label}` : record.principal.label}</td>
                           <td className="mono">{record.entry}</td>
                           <td>
-                            {record.outcome === "deny"
+                            {record.action === "grant" ? <Badge tone="warn">新增授权 · {record.device}</Badge>
+                              : record.action === "revoke" ? <Badge tone="neutral">撤销授权 · {record.device}</Badge>
+                              : record.outcome === "deny"
                               ? <Badge tone="danger">拒绝{record.reason ? ` · ${record.reason}` : ""}</Badge>
                               : record.outcome === "ask" ? <Badge tone="warn">待审批</Badge> : <Badge tone="teal">允许</Badge>}
                           </td>
@@ -83,6 +88,10 @@ function VaultBody({ data, onChanged }: { data: VaultOverview; onChanged: () => 
       if (pending.kind === "remove") {
         await query("vault_remove", { name: entry.name, expected: typed });
         setStatus(`已删除条目 ${entry.name}，已通知持有它的设备擦除。`);
+      } else if (pending.kind === "grant") {
+        const next = [...entry.devices.filter((d) => d !== self), pending.device];
+        await query("vault_grant_set", { name: entry.name, devices: next, version: entry.version, expected: typed });
+        setStatus(`已授权 ${pending.device} 读取 ${entry.name}，当前版本已加密推送给它。`);
       } else {
         const next = entry.devices.filter((d) => d !== pending.device);
         await query("vault_grant_set", { name: entry.name, devices: next.filter((d) => d !== self), version: entry.version, expected: typed });
@@ -131,7 +140,7 @@ function VaultBody({ data, onChanged }: { data: VaultOverview; onChanged: () => 
       {data.entries.length > 0 && (
         <section className="panel" aria-label="授权矩阵">
           <h2>授权矩阵</h2>
-          <p className="muted">撤销后该设备会擦除本地密文；它已经见过当前版本，建议随后轮换。管理设备自己始终持有全部条目。新增授权请在终端用 <code>nexus vault put</code>（需要本人重新给出秘密）。</p>
+          <p className="muted">新增授权：本机解开后按新的授权设备重新加密推送，不需要重新输入秘密。撤销后该设备会擦除本地密文；它已经见过当前版本，建议随后轮换。管理设备自己始终持有全部条目。{!data.isAdmin && " 成员设备只读。"}</p>
           <div className="table-scroll">
             <table className="rule-table">
               <thead><tr><th>条目</th>{devices.map((d) => <th key={d}>{d}{d === self ? "（本机）" : ""}</th>)}</tr></thead>
@@ -149,6 +158,11 @@ function VaultBody({ data, onChanged }: { data: VaultOverview; onChanged: () => 
                             <button type="button" className="btn-danger-ghost" disabled={busy}
                               aria-label={`撤销 ${device} 对 ${entry.name} 的授权`}
                               onClick={() => ask({ kind: "revoke", entry, device })}>撤销</button>
+                          )}
+                          {editable && !granted && (
+                            <button type="button" className="btn-compact" disabled={busy}
+                              aria-label={`授权 ${device} 读取 ${entry.name}`}
+                              onClick={() => ask({ kind: "grant", entry, device })}>新增授权</button>
                           )}
                         </td>
                       );
@@ -179,18 +193,27 @@ function VaultBody({ data, onChanged }: { data: VaultOverview; onChanged: () => 
       )}
 
       {pending && (
-        <ConfirmSurface tone="danger" title={pending.kind === "remove" ? "确认删除 Vault 条目" : "确认撤销授权"}>
-          <p>
-            {pending.kind === "remove" && <>删除条目 <code>{pending.entry.name}</code>，并通知持有它的 {pending.entry.devices.length} 台设备擦除本地密文。删除后无法恢复。</>}
-            {pending.kind === "revoke" && <>撤销 <strong>{pending.device}</strong> 对 <code>{pending.entry.name}</code> 的授权。它会擦除本地密文，但已经见过当前版本，建议随后轮换。</>}
-          </p>
+        <ConfirmSurface tone={pending.kind === "grant" ? "warn" : "danger"} title={pending.kind === "remove" ? "确认删除 Vault 条目" : pending.kind === "grant" ? "确认新增授权" : "确认撤销授权"}>
+          {pending.kind === "grant" ? (
+            <>
+              <p>给条目 <code>{pending.entry.name}</code>（版本 {pending.entry.version}）新增授权。</p>
+              <p>将获得访问权的设备：<strong>{pending.device}</strong></p>
+              <p className="muted">保留授权：{pending.entry.devices.join("、") || "—"}</p>
+              <p>本机会解开当前版本，按新的授权设备重新加密推送；<strong>{pending.device}</strong> 随后可以用 <code>nexus vault get {pending.entry.name}</code> 读到秘密的值。之后即使撤销，它也已经见过这个版本，需要轮换。</p>
+            </>
+          ) : (
+            <p>
+              {pending.kind === "remove" && <>删除条目 <code>{pending.entry.name}</code>，并通知持有它的 {pending.entry.devices.length} 台设备擦除本地密文。删除后无法恢复。</>}
+              {pending.kind === "revoke" && <>撤销 <strong>{pending.device}</strong> 对 <code>{pending.entry.name}</code> 的授权。它会擦除本地密文，但已经见过当前版本，建议随后轮换。</>}
+            </p>
+          )}
           <label className="field">请输入条目名 <code>{pending.entry.name}</code> 确认
             <input value={typed} autoComplete="off" onChange={(e) => setTyped(e.target.value)} />
           </label>
           <div className="actions">
             <button type="button" disabled={busy} onClick={() => setPending(undefined)}>取消</button>
-            <button type="button" className="danger" disabled={busy || typed !== pending.entry.name} onClick={() => void confirm()}>
-              {pending.kind === "remove" ? "确认删除" : "确认撤销"}
+            <button type="button" className={pending.kind === "grant" ? "primary" : "danger"} disabled={busy || typed !== pending.entry.name} onClick={() => void confirm()}>
+              {pending.kind === "remove" ? "确认删除" : pending.kind === "grant" ? "确认新增授权" : "确认撤销"}
             </button>
           </div>
         </ConfirmSurface>

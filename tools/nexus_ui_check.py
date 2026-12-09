@@ -4,7 +4,8 @@
 1. 起一个只在回环上的测试常驻程序，init，加两条规则和一个 Vault 条目；
 2. 运行 `nexus ui --dir apps/nexus-management/dist`，从终端输出里取一次性登录链接；
 3. 用浏览器打开链接：编辑第 2 条规则（预览差异 → 替换 → 恢复上一版），Vault 页只见元数据，
-   网络参数页的启动参数标「需重启生效」；第二次打开同一链接被拒绝；
+   新建分享先弹确认（取消不创建、确认后只创建一个），网络参数页的启动参数标「需重启生效」；
+   第二次打开同一链接被拒绝；
 4. 用 curl 式原始请求核对错误 Host / Origin 被拒绝。
 
 用法：python3 tools/nexus_ui_check.py --bin target/debug/nexus [--chrome /usr/bin/google-chrome]
@@ -70,6 +71,7 @@ def main():
             cli("route", "add", "--domain-exact", "a.example.org", "--reject")
             cli("route", "add", "--cidr", "10.20.0.0/16", "--direct")
             cli("vault", "put", "ui_token", "--value", SECRET)
+            cli("publish", "ui-ssh", "--port", "22", "--proto", "tcp")
 
             ui = subprocess.Popen([nexus, "ui", "--dir", str(dist)], env=env, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE, text=True, start_new_session=True)
@@ -94,6 +96,10 @@ def main():
             if browser.returncode != 0:
                 print(browser.stderr, file=sys.stderr)
                 sys.exit("浏览器验收失败")
+            # 浏览器里先取消一次、再确认一次：只应当多出一个分享。
+            shares = json.loads(cli("share", "ls", "--json"))
+            rows = shares if isinstance(shares, list) else shares.get("shares", [])
+            assert len(rows) == 1, f"取消不应创建分享，确认只创建一个：{shares}"
             routes = json.loads(cli("route", "ls", "--json"))
             print("route ls:", json.dumps(routes, ensure_ascii=False))
             # 一次性链接：浏览器用过之后再用被拒绝。

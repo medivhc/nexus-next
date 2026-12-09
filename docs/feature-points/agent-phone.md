@@ -1,6 +1,6 @@
 # Agent 增强：手机作为信任根、感官与遥控台（R136–R141）
 
-状态：**需求已定义，全部待实现**。本页给出 R136–R141 的边界、信任模型与 Given/When/Then 验收条件；
+状态：**R139 已实现（见文末「R139 实现」），R136–R138、R140、R141 待实现**。本页给出 R136–R141 的边界、信任模型与 Given/When/Then 验收条件；
 实现状态以 [FEATURES.md](../../FEATURES.md) 的 `- 状态：` 为准。
 
 ## 目标
@@ -95,3 +95,61 @@
 ## 不在本期范围
 
 iOS 客户端与 APNs、分享菜单直达 agent、代操作其他 App（无障碍/AppFunctions）、在手机上运行模型、持续推流。
+
+## R139 实现（`ask_human`，协议 19.21）
+
+实现基线 `2ec2452`。复用随需审批（R95–R99）的骨架：审批资格、投递（审批设备轮询）、超时一律不当成放行、审计；
+没有另造一套推送或授权体系。
+
+### 取舍
+
+- **询问授权用新的能力 `human.ask`，不复用 `ask.` 前缀。** 签发时写 `--grant human.ask@<设备>`（或 `human.ask@**`）。
+  资源是 agent 所在的设备：问题挂在那台设备上，由那台设备的审批设备回答。`ask.` 前缀表示“这件事要本人批准”，
+  而提问本身就是等本人回答，再套一层审批没有意义，所以 `--ask human.ask@…` 一律拒绝（105，记审计）。
+  通配授权 `*@**` 也覆盖 `human.ask`：持有它的 agent 已经能执行命令，提问不扩大授权面。旧版本节点不认识新的请求，
+  提问发生在 agent 本机的常驻程序上，不涉及旧节点。
+- **问题挂在 agent 所在的设备上**，经本机控制通道（`CtlRequest::AskHuman`）提出，不新增节点间的提问请求；
+  审批设备用节点间的 `QuestionList`、`QuestionAnswer`（19.21）来取和答，资格判定与 `ApprovalList`/`ApprovalDecide` 完全相同
+  （本机、管理设备、`set-approver` 打开的设备、有 `approval.*` 授权的网页登录；agent 凭据一律拒绝并记审计）。
+- **目标审批设备**：`--to <设备>` 让问题只对那一台审批设备可见、可答（必须是这台设备的审批设备）；网页登录看不到这类问题。
+- **结局**只有四种：`answered`（回答原样交回）、`declined`（拒答，可带说明）、`timeout`（不当成任何选项）、
+  `cancelled`（提问方断开、agent 被撤销或凭据失效）。撤销 agent 时名册更新会立即结束它挂起的问题，agent 得到 105。
+- **上限**：题目 500 字符；单选/多选 2–10 个选项、每个 64 字符、不重复；短文本回答 500 字符；拒答说明 256 字符；
+  等待 1 秒到 10 分钟（默认 2 分钟）；同时等待的问题全机 32 个、每个 agent 4 个。题目和回答不允许控制字符（换行除外，选项不许换行）。
+- **审计**（目标设备 `nexus audit`）：询问授权判定（`human.ask@<设备>` 的 allow/deny）、问题生成（`ask`，资源 `<设备>/question/<编号>`）、
+  结局（`answered` / `deny: denied_by_user|approval_timeout|approval_cancelled|agent_revoked`），以及谁回答的（`approval.answer`，资源同上）。
+  审计里不记录题目和回答的内容。
+- **Android**：只复用现有审批通知通道（`ApprovalNotifier`）：问题以“<agent> 在 <设备> 上有问题要问你”的通知出现，
+  没有回答按钮，点开进管理页 `#questions`（「安全与凭据 → agent 提问」）回答。没有改 Android 原生界面、没有做收件箱（R140）。
+- **回答只是数据**：问题簿不产生任何放行；`approval.answer` 不能裁决审批单，审批单也不能借回答接口裁决。
+
+### 功能点与验收（Given / When / Then）
+
+| 编号 | Given | When | Then | 测试 |
+| --- | --- | --- | --- | --- |
+| FP-139-01 | agent `ci` 有 `human.ask@home` | 在 home 上 `nexus ask-human "继续部署吗？"`，laptop `nexus questions answer <id> --yes` | agent 退出码 0，`status=answered`、`answer.value=true`；再回答得 106；home 审计有 allow/ask/answered 和 laptop 的 `approval.answer` | `ask_human.rs::confirm_question_is_answered_on_the_admin_device_and_audited` |
+| FP-139-02 | agent 用 `nexus mcp` | 调 `ask_human`（single，3 个选项），本人选 prod | `isError=false`，`structuredContent.answer={index:1, labels:["prod"]}`；单选选两个或不存在的选项被拒 | `ask_human.rs::single_choice_over_mcp_returns_the_chosen_option` |
+| FP-139-03 | 网页登录有 `approval.*@**` | 多选题在网页上回答 [0,2] | agent 得到 `indices=[0,2]`、`labels=["npm","pip"]`；没有审批授权的网页登录 `QuestionList` 得 denied、看不到问题 | `ask_human.rs::multi_choice_is_answered_from_a_web_login_with_approval_grant` |
+| FP-139-04 | phone 是 home 的审批设备 | 短文本题 `--to phone` | 只有 phone 能看到和回答，laptop 列表为空、回答得 109；501 字符的回答被拒（107）；回答原样（含换行）交回 | `ask_human.rs::text_question_targets_one_approver_and_limits_answer_length` |
+| FP-139-05 | 有询问授权 | 1 秒内没人回答；或本人拒答 | 超时退出码 124、`status=timeout`、没有 `answer`；拒答 111、带说明；审计分别记 `approval_timeout`、`denied_by_user` | `ask_human.rs::timeout_is_never_an_answer_and_decline_is_distinct` |
+| FP-139-06 | agent 没有 `human.ask`，或写成 `--ask human.ask@home` | 提问 | 105 `denied`，审批设备上看不到问题，审计 `no_matching_grant`；持 `*@**` 的 agent 也不能 `questions ls/decline`（105）；不带凭据提问得 107 | `ask_human.rs::agent_without_ask_grant_is_denied_and_cannot_answer` |
+| FP-139-07 | 问题等待中 | 管理设备 `nexus agent revoke ci` | agent 立即得到 105，问题从列表消失，迟到的回答得 109，审计 `agent_revoked` | `ask_human.rs::revoking_the_agent_ends_its_pending_question` |
+| FP-139-08 | 管理页（Tauri / `nexus ui` / Android 内嵌页） | 打开「安全与凭据 → agent 提问」 | 四种题型的回答控件、倒计时、拒答说明；回答后与消失后的灰卡；空态与无资格提示；`#questions` 直达 | `apps/nexus-management/tests/questions.test.mjs`；白名单管理接口 `question_list`/`question_answer` 经真实常驻程序：`ask_human.rs::management_page_lists_and_answers_through_the_whitelisted_ipc`（real） |
+| FP-139-09 | 网页节点 W2 | 审批卡片区下方的“agent 的提问” | 同款卡片；回答组织与长度上限 | `web/questions.test.mjs`（逻辑）；浏览器内端到端见下“未验证” |
+| FP-139-10 | Android 审批通知通道 | 有问题待答 | 通知标题“<agent> 在 <设备> 上有问题要问你”，无按钮，点开到 `#questions` | `crates/nexus-android` 单元测试 `approval_notices_and_decisions`（通知内容）；通知点击 `NOT_RUN` |
+
+### 验证环境与边界
+
+- `PASS(sim)`、`PASS(real)`（本机多个真实进程）：`cargo test -p nexus-cli --test ask_human`。管理页白名单接口只有 real（仿真没有操作系统控制端点）。
+- `PASS(chromium)`：管理页 `apps/nexus-management/tests/questions.test.mjs`（受控假数据的 Android 桥）。
+- 网页节点卡片只有逻辑单测；真实浏览器里的 W2 卡片端到端 `NOT_RUN`（`tools/web-e2e` 未扩展）。
+- Android 通知与点击进入管理页：`NOT_RUN`（未在 redroid/AOSP 上跑）；推送唤醒属于 R136，未做。
+
+### Stitch 设计登记
+
+- 设计待更新。2026-12-08 在 Stitch 项目 `10588054358127838992`（Nexus Next · 当前需求工作稿）用统一设计系统
+  `assets/13467485382575854519` 提交了一次生成（D7「安全与凭据 → agent 提问」：四种题型卡片、倒计时、拒答说明展开态、
+  已回答/已消失灰卡、空态与无资格提示；示例为虚构数据），工具调用超时，之后约 30 分钟内 `list_screens` 一直为空，没有拿到屏幕 ID。
+  实现（基线 `2ec2452`）按 docs/design/DESIGN.md 的统一设计系统和现有审批卡片的样式做，**未宣称与 Stitch 稿对齐**。
+- 对应历史屏：D7（桌面管理端安全与凭据）、W2（网页节点审批卡片区）；Android 只复用通知，不涉及 M 系列新屏。
+

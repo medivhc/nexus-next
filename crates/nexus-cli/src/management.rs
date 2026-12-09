@@ -228,6 +228,9 @@ pub enum Request {
     TerminalInput { handle: String, data: String },
     TerminalResize { handle: String, cols: u32, rows: u32 },
     TerminalClose { handle: String },
+    /// agent 提问（R139）：列出本机能回答的问题；回答或拒答一个问题。
+    QuestionList {},
+    QuestionAnswer { node: String, id: String, reply: crate::management_questions::UiReply },
 }
 
 #[derive(Debug, Deserialize)]
@@ -411,7 +414,8 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
                         _ => ("http".to_string(), true),
                     };
                     Ok(json!({"id": r.id, "url": r.url, "kind": r.target.kind_str(), "target": name, "proto": proto,
-                        "view_only": view_only, "expires_at": r.expires_at.0, "max_uses": r.max_uses}))
+                        "view_only": view_only, "expires_at": r.expires_at.0, "max_uses": r.max_uses,
+                        "host_key_fingerprint": crate::share_host_key(&r.url)}))
                 }
                 _ => Err(Error::new("invalid_state", "未能确认分享结果，请刷新本机分享")),
             };
@@ -534,6 +538,8 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
         Request::RuleRollback {} => CtlRequest::RouteRollback,
         Request::VaultOverview {} => return crate::management_settings::vault_overview(ctl).await,
         Request::VaultAudit {} => return crate::management_settings::vault_audit(ctl).await,
+        Request::QuestionList {} => return crate::management_questions::list(ctl).await,
+        Request::QuestionAnswer { node, id, reply } => return crate::management_questions::answer(ctl, node, id, reply).await,
         Request::VaultRemove { name, expected } => return crate::management_settings::vault_remove(ctl, name, expected).await,
         Request::VaultGrantSet { name, devices, version, expected } => {
             return crate::management_settings::vault_grant_set(ctl, name, devices, version, expected).await
@@ -1768,7 +1774,7 @@ pub async fn open_desktop_service(
         }
         return Err(Error::new("udp_requires_tun", "请先启动 Nexus 完整节点，再通过服务地址访问 UDP"));
     }
-    if !matches!(info.proto.as_str(), "tcp" | "http" | "vnc" | "rdp") {
+    if !matches!(info.proto.as_str(), "tcp" | "http" | "vnc" | "rdp" | "ssh") {
         return Err(Error::new("unsupported_protocol", "本机管理界面不支持打开此协议"));
     }
     let probe = tokio::time::timeout(Duration::from_secs(20), crate::open_connect(&ctl, &device, &service, None))

@@ -3,13 +3,13 @@
 本文档只描述系统对外可观察的行为，不描述实现方式。每条需求有一个稳定的编号，
 测试用 `covers` 标注它验证了哪些编号，`tools/check.py` 检查两者是否对得上。
 
-范围：阶段 0–5（节点与设备、终端、agent、网页节点、统一网络、文件、多路径），以及之后的易用性改进（M6）、日常可用（M7）、网页节点补齐（M8：网页里浏览工作区、打开网页服务、硬件能力）、分享与凭据（M9：临时分享、Vault）、根密钥轮换与完整 MCP（M10）、远程桌面（M11.1）、Android 应用内加入（M11.2）、macOS / Windows 版本（M11.3）、多路径补齐（M11.4）和零散的已知限制（M11.5），跨设备随需审批（M12，R95–R99；M12.1 命令行、M12.2 网页、M12.3 Android 已实现；M12.4 审批补齐与 Vault 注入进程，R116–R118），网页服务里的 WebSocket 和流式回应（M13.1，R114、R115），网络运行时的日常替代与省电（N1、N2，R100–R104），DNS 改写、连接记录、HTTP 调试与选路（N3、N5、N6，R105–R110），经 SOCKS5 转发 UDP 和 Android 按应用选择出口（R111、R112），Product V1 的服务健康、单流归因与跨平台管理（R119–R121），设备审批入网与官方兼容/自建发现服务（R122–R123），跨平台节点管理与策略下发（R124–R125），连通性韧性：中继网格、Peer Transit、LAN Gateway 与连通性诊断（R126–R135），本地代理引擎与 Android 后台保活引导（R142–R143），以及实测需求补齐（R144–R149：恢复码抄写校验与恢复就绪、daemon 保活安装、Android VPN 真实状态与自动恢复、同机归属与能力标签、本机网段自检；R150–R151：应用 × 域名/地址段交叉规则与遮蔽审计；R152–R154：远程单条规则快捷命令、Android 策略到达提示、启动参数可观测；R155–R156：Android DNS 解析探测、管理界面终端标签；R157–R158：管理界面补齐规则编辑/Vault/网络参数、无头 `nexus ui`；R159：设备级 `.internal` 多端口服务组；R160–R161：临时分享原始 TCP 服务的浏览器 VNC 与命令行访客；R162：恢复码门限分片），管理端七大分区导航与总览（R163），以及待实现的手机 Agent 增强（R136–R141），共 163 条需求，其中 157 条已实现、6 条待实现。R113 没有使用。状态注明对应的里程碑。
+范围：阶段 0–5（节点与设备、终端、agent、网页节点、统一网络、文件、多路径），以及之后的易用性改进（M6）、日常可用（M7）、网页节点补齐（M8：网页里浏览工作区、打开网页服务、硬件能力）、分享与凭据（M9：临时分享、Vault）、根密钥轮换与完整 MCP（M10）、远程桌面（M11.1）、Android 应用内加入（M11.2）、macOS / Windows 版本（M11.3）、多路径补齐（M11.4）和零散的已知限制（M11.5），跨设备随需审批（M12，R95–R99；M12.1 命令行、M12.2 网页、M12.3 Android 已实现；M12.4 审批补齐与 Vault 注入进程，R116–R118），网页服务里的 WebSocket 和流式回应（M13.1，R114、R115），网络运行时的日常替代与省电（N1、N2，R100–R104），DNS 改写、连接记录、HTTP 调试与选路（N3、N5、N6，R105–R110），经 SOCKS5 转发 UDP 和 Android 按应用选择出口（R111、R112），Product V1 的服务健康、单流归因与跨平台管理（R119–R121），设备审批入网与官方兼容/自建发现服务（R122–R123），跨平台节点管理与策略下发（R124–R125），连通性韧性：中继网格、Peer Transit、LAN Gateway 与连通性诊断（R126–R135），本地代理引擎与 Android 后台保活引导（R142–R143），以及实测需求补齐（R144–R149：恢复码抄写校验与恢复就绪、daemon 保活安装、Android VPN 真实状态与自动恢复、同机归属与能力标签、本机网段自检；R150–R151：应用 × 域名/地址段交叉规则与遮蔽审计；R152–R154：远程单条规则快捷命令、Android 策略到达提示、启动参数可观测；R155–R156：Android DNS 解析探测、管理界面终端标签；R157–R158：管理界面补齐规则编辑/Vault/网络参数、无头 `nexus ui`；R159：设备级 `.internal` 多端口服务组；R160–R161：临时分享原始 TCP 服务的浏览器 VNC 与命令行访客；R162：恢复码门限分片），管理端七大分区导航与总览（R163），临时分享 SSH 服务的浏览器内端到端终端（R164），手机 Agent 增强（R136–R141；其中 R139 `ask_human` 结构化询问已实现，其余待实现），共 164 条需求，其中 159 条已实现、5 条待实现。R113 没有使用。状态注明对应的里程碑。
 用法见 `docs/manual.md`，各里程碑的功能点见 `docs/feature-points/`。
 
 ## 需求追踪入口（2026-12-02）
 
 - **[完整需求矩阵](docs/requirements-matrix.md)**：逐 R 编号关联 Issue、PR 和验收限制；本文件每条 `- 状态：` 是唯一权威实现状态，矩阵不得独立变更其定义。
-- 本交付实现 **157 条需求**。Product V1 的 R119–R121 在 [PR #65](https://github.com/medivhc/nexus-next/pull/65) 合入 `main`，各环境结果见 [验收记录](docs/feature-points/Product-v1-acceptance.md)；R122–R123 设计见 [PR #66](https://github.com/medivhc/nexus-next/pull/66)，实现与验收已在 [PR #67](https://github.com/medivhc/nexus-next/pull/67) 合入 `main@c150f07`（官方生产托管发现服务尚未部署，验收基于官方兼容模拟实例与自建发现实例）；R124–R125 在 [PR #71](https://github.com/medivhc/nexus-next/pull/71) 合入；R126–R135（连通性韧性）见 [PR #72 设计](docs/design-relay-mesh.md) 与 [功能点与验收](docs/feature-points/relay-mesh.md)；R142–R143 本地代理引擎（精简 `clash-rs`）与 Android 后台保活引导见 [需求与验收](docs/feature-points/local-proxy-engine.md)（实体手机 8h Doze/OEM 后台保活仍为 `BLOCKED(real-device)`）；R147 Android VPN 真实连接状态与断线自动恢复见 [需求与验收](docs/feature-points/android-vpn-state.md)（Android 外壳接线 `NOT_RUN`，真机 `BLOCKED(real-device)`）。
+- 本交付实现 **159 条需求**。Product V1 的 R119–R121 在 [PR #65](https://github.com/medivhc/nexus-next/pull/65) 合入 `main`，各环境结果见 [验收记录](docs/feature-points/Product-v1-acceptance.md)；R122–R123 设计见 [PR #66](https://github.com/medivhc/nexus-next/pull/66)，实现与验收已在 [PR #67](https://github.com/medivhc/nexus-next/pull/67) 合入 `main@c150f07`（官方生产托管发现服务尚未部署，验收基于官方兼容模拟实例与自建发现实例）；R124–R125 在 [PR #71](https://github.com/medivhc/nexus-next/pull/71) 合入；R126–R135（连通性韧性）见 [PR #72 设计](docs/design-relay-mesh.md) 与 [功能点与验收](docs/feature-points/relay-mesh.md)；R142–R143 本地代理引擎（精简 `clash-rs`）与 Android 后台保活引导见 [需求与验收](docs/feature-points/local-proxy-engine.md)（实体手机 8h Doze/OEM 后台保活仍为 `BLOCKED(real-device)`）；R147 Android VPN 真实连接状态与断线自动恢复见 [需求与验收](docs/feature-points/android-vpn-state.md)（Android 外壳接线 `NOT_RUN`，真机 `BLOCKED(real-device)`）。
 - **已有自动化基线**：[#46](https://github.com/medivhc/nexus-next/pull/46) 的 Android AOSP 模拟器双 App/切网回归已于 2026-11-29 合入；[#47](https://github.com/medivhc/nexus-next/issues/47) 跟踪出口与自适应选路安全测试；后续优先复用 sim、Linux netns、redroid、AOSP、CI runner 及可选 VPS。
 - **下一阶段开发与验收**：Product V1 的服务级测量、连接归因与统一 UI 见 [开发方案](docs/feature-points/Product-v1-diagnostics.md) / [#62](https://github.com/medivhc/nexus-next/issues/62)；设备审批入网与发现服务见 [规格与验收](docs/feature-points/device-enrollment-discovery.md) / [PR #67](https://github.com/medivhc/nexus-next/pull/67)；本期仅将可复现的模拟器、redroid、netns、容器、CI runner 和可选 VPS 测试作为完成门槛，不安排实体设备测试。
 - 新需求先注册 R 编号与验收行为，再关联开发 Issue、PR 和执行证据；不要仅凭 Issue 关闭或 PR 合并推断全量验收通过。
@@ -147,7 +147,7 @@
 - 拒绝、超时或验签失败时不输出任何秘密内容，`nexus run` 不启动程序，返回结构化错误。
 
 ### R139 `ask_human` 结构化询问
-- 状态：待实现
+- 状态：已实现（协议 19.21；`PASS(sim)`、`PASS(real)`（本机多进程：四种题型、超时、拒答、无授权 agent 被拒、撤销授权结束挂起问题、审计，`crates/nexus-cli/tests/ask_human.rs`）、管理页 D7 `PASS(chromium)`、网页 W2 卡片逻辑单测；网页节点真实浏览器端到端、Android 通知与点击进入管理页 `NOT_RUN`，推送唤醒属 R136 未做。见 [功能点与验收](docs/feature-points/agent-phone.md)）
 - 有询问授权的 agent 可以通过 MCP 工具 `ask_human` 或 `nexus ask-human` 向本人提问：确认、单选、多选或短文本；问题出现在审批设备上，回答原样回到 agent，记审计。
 - 超时得到结构化的 `timeout`，不当成任何选项；没有授权得到 `denied` 且审批设备上看不到问题。回答只是数据，不构成授权，不能替代审批。
 
@@ -181,6 +181,15 @@
 - 打开管理界面默认进入 `总览与拓扑`：汇总本机节点、设备在线数、连通性（配置修订号、主中继、Peer Transit 状态）与待审批入网数，每张卡片独立读取、标注读取时间，单项读取失败只影响该卡片；待办卡片可一键跳到对应页面。
 - 未接入或未测量的数据（如守护方式、恢复就绪、同机分组）显示 `未接入` / `未测` 中性虚线标签，不显示 0 或伪造状态。
 - 验收：headless Chromium 端到端以受控假数据验证分区与页面映射、默认总览、跨页跳转、单卡失败隔离与诚实空态；窄屏（390px）与暗夜主题下导航可用。
+
+## 临时分享 SSH 服务：浏览器内终端（R164）
+
+### R164 临时分享 SSH 服务：访客在浏览器里直接用 SSH 终端
+- 状态：已实现（实测 C5 后续；**未改线上协议**。`crates/nexus-cli/tests/share_ssh.rs` `PASS(real)`（访客指纹与分享者一致、错误密码可重试、只到目标服务、撤销/过期断开、次数用尽拒绝；仿真后端没有 SSH 服务端）；`crates/nexus-web-ssh` 客户端与 `nexus-net-core` 主机密钥探测单测 `PASS`；访客页 `web/ssh.test.mjs` 与 tools/web-e2e 第 6 步 `PASS(chromium)`（真实二进制 + 测试用 SSH 服务端：三档、按需加载 SSH 模块、指纹一致、登录、`whoami`、撤销后断开、不留存储）；管理界面 `PASS(chromium)`。真实 OpenSSH `sshd`、公网锚点中继、手机浏览器键盘 `NOT_RUN`，见 [需求与验收](docs/feature-points/share-ssh-terminal.md)）
+- 服务可发布为 `ssh` 协议（`nexus publish <名> --port 22 --proto ssh`）；`nexus share create --service <ssh 服务>` 与本机管理界面“新建服务分享”选 SSH 服务时，分享设备读一次本机 SSH 服务的主机密钥，输出 OpenSSH 格式的 `SHA256:…` 指纹（`--json` 为 `host_key_fingerprint`）并写进链接 `&hk=`；读不到时照常创建并提示。SSH 没有只读模式，`--allow-input` 只用于 VNC。有效期、次数、撤销沿用 R73/R93 四态。
+- 访客落地页（W4）浏览器档出现“在浏览器里打开 SSH 终端”：点开后才按需加载独立的 SSH WebAssembly 模块（`crates/nexus-web-ssh`，russh，不占网页节点主模块的体积预算），经网页节点到分享设备的端到端加密连接直达那一个 SSH 服务；SSH 握手、加密、认证都在访客浏览器里完成，**锚点与分享设备都只转交 SSH 密文，不提供明文 WebSocket→TCP 桥**。
+- 连接前显示主机密钥类型与指纹：与链接一致标明一致；链接里没有时提示先向分享者核对；不一致时拒绝这把密钥、不发送任何凭据、没有继续按钮。登录支持密码或 OpenSSH 私钥（可带口令），失败可重试；凭据只在页面内存里使用，提交后清空输入框，不写任何浏览器存储，不发给锚点或 Nexus。
+- 终端用 xterm.js（R30），支持键入与窗口大小变化；shell 退出显示退出码；分享被撤销或过期时分享设备断开正在进行的会话，页面查询原因后显示“分享已失效或过期”，重连被拒；次数用尽后新访客打不开。
 
 ## 节点与设备
 
@@ -905,15 +914,16 @@
 - 离线设备、无终端权限、会话已结束、本机 Nexus 未启动都有明确说明。界面只能列出、附着、结束会话，不能执行任意命令；授权由目标设备按终端能力判定，agent 凭据不能经管理界面使用终端。
 
 ### R157 管理界面补齐：规则编辑、Vault 与网络参数
-- 状态：已实现（真实常驻程序上的管理 IPC `PASS(real)`；管理页受控假数据 `PASS(chromium)`；真实 `nexus ui` + 无头 Chrome 产品路径 `PASS(real)`（`tools/nexus_ui_check.py`）；Tauri 窗口与 Android WebView 外壳 `NOT_RUN`。Stitch 工作稿「设计待更新」。见 [需求与验收](docs/feature-points/management-ui-completion.md)）
+- 状态：已实现（真实常驻程序上的管理 IPC `PASS(real)`；管理页受控假数据 `PASS(chromium)`；真实 `nexus ui` + 无头 Chrome 产品路径 `PASS(real)`（`tools/nexus_ui_check.py`）；Tauri 窗口与 Android WebView 外壳 `NOT_RUN`。第四批补齐 Vault 新增授权：真实常驻程序 `PASS(real)`、管理页 `PASS(chromium)`。Stitch 工作稿 D3 `fd3edbf9…`、D7 `776d7e58…`、D8 `30815f6b…`（统一设计系统，差异见功能点文档）。见 [需求与验收](docs/feature-points/management-ui-completion.md)）
 - 本机管理界面（桌面 Tauri、Android 内嵌管理页与 R158 的 `nexus ui` 共用）的「规则诊断」页可以编辑已有的本机规则：先只读预览修改前后与冲突变化（被编辑的规则自身被遮蔽或重复时不能保存，改宽后其他规则新出现的冲突列为提醒），确认后按预览原样替换、顺序不变；规则在别处被改过时拒绝并提示重新预览；替换前保存 LKG 快照，「恢复上一版」可撤回。删除沿用既有的预览与二次确认。
-- 「安全与凭据」分区新增「Vault」页：条目列表只显示名称、版本、更新时间与授权设备数，界面与接口都不提供读取秘密值的操作；授权矩阵（条目 × 设备，及 agent 证书里的 `vault.read` 授权）；需轮换清单；最近 50 条取用审计（允许与拒绝）。管理设备可以撤销某台设备对某个条目的授权（被撤销的设备擦除本地密文，接触记录保留，吊销该设备时照样列入待轮换），也可以删除条目，两者都要再输入一遍条目名确认；界面里不能新增授权（加设备仍用 `nexus vault put`）。成员设备只读。
+- 「安全与凭据」分区新增「Vault」页：条目列表只显示名称、版本、更新时间与授权设备数，界面与接口都不提供读取秘密值的操作；授权矩阵（条目 × 设备，及 agent 证书里的 `vault.read` 授权）；需轮换清单；最近 50 条取用审计（允许与拒绝）与授权变更。管理设备可以给已有条目新增授权设备：确认框列出将获得访问权的设备，本机解开当前秘密后按新授权集重新加密推送（版本 +1，不需要重新输入秘密），新设备随后可以 `nexus vault get`；也可以撤销某台设备对某个条目的授权（被撤销的设备擦除本地密文，接触记录保留，吊销该设备时照样列入待轮换），或删除条目；三者都要再输入一遍条目名确认，条目在别处被改过（版本变了）时拒绝；新增与撤销各写一条审计。新建条目与换新秘密仍用 `nexus vault put`。成员设备只读。
 - 「网络设置」分区新增「网络参数」页：中继与碰头服务摘要（配置去「连通韧性」页）、锚点（管理设备可改，需确认，即时推送名册）、本机出口开关（需确认，即时生效）；常驻程序启动参数（R154 的本机摘要，敏感值脱敏）逐项标「需重启生效」，有待重启的设置时显示下一步命令；没有启动参数的运行环境写明原因。
 - agent 凭据不能编辑规则或修改 Vault 授权（本机控制入口按管理操作拒绝）。
 
 ### R158 无头主机的本机网页管理入口 `nexus ui`
-- 状态：已实现（安全红线由真实二进制端到端测试覆盖 `PASS(real)`：错误令牌、令牌重用、错误 Host、错误/缺失 Origin、伪造会话、非回环监听、agent 身份；产品路径 `PASS(real)`。远程经 `ssh -L` 访问未在真实远程主机上验证 `NOT_RUN`；发布包尚未附带页面文件，见 [需求与验收](docs/feature-points/management-ui-completion.md)）
+- 状态：已实现（安全红线由真实二进制端到端测试覆盖 `PASS(real)`：错误令牌、令牌重用、错误 Host、错误/缺失 Origin、伪造会话、非回环监听、agent 身份；产品路径 `PASS(real)`。远程经 `ssh -L` 访问未在真实远程主机上验证 `NOT_RUN`；第四批起发布包附带页面文件，本地拼包检查 `PASS(real)`（`tools/check_release_layout.py`），发布工作流在 GitHub runner 上 `NOT_RUN`，见 [需求与验收](docs/feature-points/management-ui-completion.md)）
 - `nexus ui [--listen 127.0.0.1:端口] [--dir 页面目录]` 在本机回环地址上提供与桌面版相同的管理界面，供没有桌面环境或没装 Tauri 运行时的主机使用；选独立命令而不是 `daemon --ui`：界面进程按需启动、随终端结束，常驻程序不多一个监听端口。
+- Linux、macOS、Windows 发布包在 `nexus` 旁边附带构建好的页面目录 `management/`：解开后原地 `./nexus ui` 即可；按发布说明安装到 `<前缀>/bin` 与 `<前缀>/share/nexus/management` 后同样可用。页面查找顺序：`--dir`（只用它）、`NEXUS_UI_DIR`、可执行文件旁的 `../share/nexus/management`、`management`；找不到时退出码 107 并说明去哪里找。
 - 每次启动生成 256 位随机令牌，只在终端打印一次登录链接；链接用一次即失效，换成只在本进程内有效的会话 Cookie（HttpOnly、SameSite=Strict）；按 Ctrl-C 结束后会话随之失效。
 - 每个请求都校验 `Host` 必须是本入口的回环地址与端口（防 DNS 重绑定）；管理接口另外要求同源 `Origin` 与 JSON 请求体（防跨站请求伪造）；页面带严格 CSP、禁止被嵌入。只接受回环监听地址，非回环的对端连接直接断开。
 - 管理接口只经白名单 `management::Request`，只连本人控制入口；以 agent 身份（`--agent` / `NEXUS_AGENT`）运行时拒绝启动（退出码 105），agent 入口与 agent 凭据无法借此调用管理接口（R16）。在无头页面里「打开服务」提示改用 `nexus open`。
@@ -928,14 +938,14 @@
 - `nexus share create --service <服务>` 可分享本机发布的非 HTTP TCP 服务（`vnc`、`rdp`、`tcp` 等；`--proto http` 仍按 R73 的网页服务分享），UDP 服务拒绝并说明。分享只授权到创建时的那一个服务与协议，有效期、次数、撤销沿用 R73/R93 四态；服务改成别的协议后访客被拒。
 - VNC 分享默认**只读观看**：分享设备在转发时解析访客发来的 RFB 消息，只放行握手与画面请求，拦下键盘、鼠标与剪贴板，并强制共享模式；无法解析（不支持的认证方式、未知消息）即断开。`--allow-input` 明确允许访客操作。
 - 访客打开链接后在页面里直接看远程桌面：浏览器里的网页节点经端到端加密连接直接对分享设备说 RFB（复用 R78），锚点只做中继，**不提供明文 WebSocket→TCP 桥**。分享被撤销或到期时，正在看的访客立即断开，重连被拒并显示失效。
-- SSH 等非 VNC 服务在浏览器档显示不可用及原因（“网页 SSH 终端尚未提供”），引导到 R161 的桌面命令行。
+- SSH 等非 VNC 服务在浏览器档显示不可用及原因，引导到 R161 的桌面命令行；以 `ssh` 协议发布的 SSH 服务改由 R164 在浏览器里打开 SSH 终端。
 
 ### R161 临时分享原始 TCP 服务的访客引导（桌面命令行与手机卡片）
-- 状态：已实现（真实二进制访客 `nexus connect --share` 端到端 `PASS(real)`（`--local-only` 直连）；落地页与管理界面 `PASS(chromium)`；经公网锚点中继、Windows/macOS 访客 `NOT_RUN`；手机 App 承接分享链接未做（后续需求），见 [需求与验收](docs/feature-points/share-tcp-services.md)）
+- 状态：已实现（真实二进制访客 `nexus connect --share` 端到端 `PASS(real)`（`--local-only` 直连）；落地页与管理界面 `PASS(chromium)`（第四批加创建前确认，`ui.test.mjs`；Stitch D2 确认稿 `dde8a50e…`）；经公网锚点中继、Windows/macOS 访客 `NOT_RUN`；手机 App 承接分享链接未做（后续需求），见 [需求与验收](docs/feature-points/share-tcp-services.md)）
 - 访客页面对 TCP 服务分享给出三档：浏览器直接打开（R160）、桌面命令行、手机 Nexus App。桌面卡给出可复制的 `nexus connect --share '<分享链接>' --listen 127.0.0.1:<端口>`（按协议建议端口）和下一步（如 `ssh -p`），未安装时链接到标准安装包（Releases）；不依赖无鉴权的本机端口探活，也不注册自定义 `nexus://` 协议。
 - `nexus connect --share <链接> [--listen <地址:端口>]` 不需要加入网络或本机常驻程序：以只在内存里的临时身份打开分享（扣一次次数），之后每个本机连接经同一令牌到那一个服务；`--listen` 只接受本机回环地址（对外地址会把分享转借给局域网，拒绝）；不给 `--listen` 时接标准输入输出（可作 SSH `ProxyCommand`）。撤销或过期后已有连接被分享设备断开，新连接被拒，命令以退出码 105 结束并说明原因。
 - 手机卡如实说明当前 App 还不能直接承接分享链接，给出 Android 安装包下载，不提供假入口。
-- 本机管理界面“本机临时分享”可新建服务分享（服务、有效期、次数、VNC 是否允许操作；UDP 置灰），链接只在创建结果里显示一次，列表仍不显示链接；经白名单 `management::Request::LocalShareServices`、`LocalShareCreate`。
+- 本机管理界面“本机临时分享”可新建服务分享（服务、有效期、次数、VNC 是否允许操作；UDP 置灰）；点“创建分享”后先确认（分享的服务与范围、只读与否、有效期、次数上限、“链接即凭据”提示），确认后才发请求，取消不发；链接只在创建结果里显示一次，列表仍不显示链接；经白名单 `management::Request::LocalShareServices`、`LocalShareCreate`。
 
 ### R162 管理身份高可用：恢复码门限分片
 - 状态：已实现（实测 A3.2，协议 19.19）。`crates/nexus-cli/tests/recovery_shares.rs` `PASS(sim)`、`PASS(real)`（2-of-3 收集接管、只有 1 片、主人拒绝、agent 被拒、rotate-root 后旧分片被拒、就位显示、持片设备数据目录无明文）；真实二进制伪终端旅程 `tools/recovery_shares_pty_check.py` `PASS(real)`（`--local-only`）。跨公网/中继的放片与管理界面卡片 `NOT_RUN`（本期不做界面）。
