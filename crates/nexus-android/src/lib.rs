@@ -12,6 +12,7 @@ mod management;
 mod managed_platform;
 mod security_overview;
 mod signed_approval;
+mod sensors;
 pub mod policy_notice;
 pub mod vpn_state;
 
@@ -814,6 +815,8 @@ fn route_audit_json(data_dir: &std::path::Path) -> String {
 /// 需本人签名的审批单（R137）：通知上的按钮打开生物识别确认，而不是直接裁决。
 fn signed_approval_notice(v: &nexus_wire::ApprovalInfoV2) -> serde_json::Value {
     let mut n = approval_notice(&v.info);
+    // R141：手机传感器的审批单写明要采集什么，只有单次放行与拒绝。
+    sensors::decorate_notice(&mut n, &v.info);
     if let Some(sig) = &v.signature {
         n["signed"] = serde_json::json!(true);
         n["max_ttl_ms"] = serde_json::json!(sig.max_ttl_ms);

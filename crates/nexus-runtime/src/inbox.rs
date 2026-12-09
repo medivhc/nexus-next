@@ -30,6 +30,8 @@ impl<T: Transport, S: System> Node<T, S> {
                 .book
                 .recent()
                 .into_iter()
+                // 手机传感器的按次审批单（R141）只给手机本机看，结局也一样。
+                .filter(|c| peer == self.me() || !c.request.per_call)
                 .map(|c| InboxOutcome {
                     kind: "approval".into(),
                     id: c.request.id,
@@ -62,7 +64,7 @@ impl<T: Transport, S: System> Node<T, S> {
             recent.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| a.id.cmp(&b.id)));
             recent.truncate(MAX_RECENT);
             InboxApproverView {
-                approvals: self.approval_list_local(roster),
+                approvals: self.approval_list_local(roster, peer),
                 questions: self.question_list_local(roster, peer, principal),
                 recent,
             }

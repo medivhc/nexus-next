@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 默认不许明文 HTTP。只放行本机回环：开发锚点的访客页在 http://localhost 上（R166）。
+     只影响 WebView 等走 Android 网络栈的请求，Nexus 核心自己的连接不经过这里。 -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">localhost</domain>
+        <domain includeSubdomains="false">127.0.0.1</domain>
+    </domain-config>
+</network-security-config>

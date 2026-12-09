@@ -32,7 +32,8 @@ public final class ManagementActivity extends Activity {
         String section = intent == null ? null : intent.getStringExtra(EXTRA_SECTION);
         if (pane == null) return;
         // R139：从“有问题要问你”通知打开时到「agent 提问」页（页面读 #questions）。
-        if ("confirm".equals(section) || "enrollment".equals(section) || "questions".equals(section)) {
+        if ("confirm".equals(section) || "enrollment".equals(section) || "questions".equals(section)
+                || "sensors".equals(section)) {
             pane.open(section);
         } else if ("inbox".equals(section)) {
             // R140：审批与提问通知点进来落在收件箱（只有收件箱与 agent 提问两个页面）。
@@ -52,6 +53,8 @@ public final class ManagementActivity extends Activity {
             pane.view().evaluateJavascript("location.hash = 'confirm'", null);
         } else if ("questions".equals(section)) {
             pane.view().evaluateJavascript("location.hash = 'questions'", null);
+        } else if ("sensors".equals(section)) {
+            pane.view().evaluateJavascript("location.hash = 'sensors'", null);
         } else if ("inbox".equals(section)) {
             pane.view().evaluateJavascript(
                 "if (location.hash === '#inbox' || location.hash === '#mobile-inbox') {"

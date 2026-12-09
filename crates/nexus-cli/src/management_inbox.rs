@@ -74,6 +74,8 @@ pub fn inbox_value(devices: &[InboxDevice], unreachable: &[String], outdated: &[
                         "id": a.id, "node": a.node, "agent": a.agent_label, "via": a.via,
                         "capability": a.capability, "resource": a.resource, "detail": a.detail,
                         "reason": a.reason, "createdAt": a.created_at.0, "deadline": a.deadline.0,
+                        // R141：手机传感器的审批单只能单次放行或拒绝。
+                        "perCall": a.capability.starts_with("sensor."),
                     })
                 }));
                 questions.extend(view.questions.iter().map(|q| {

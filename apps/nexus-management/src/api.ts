@@ -758,6 +758,8 @@ type Commands = {
     result: { id: string; released: boolean; requests: ShareRequest[] };
   };
   inbox_list: { args: {}; result: InboxView };
+  sensor_status: { args: {}; result: SensorStatus };
+  sensor_set: { args: { kind: SensorKindName; enabled: boolean; agents: string[] }; result: SensorStatus };
   inbox_decide: {
     args: { node: string; id: string; decision: InboxDecision };
     result: { node: string; id: string; outcome: string; until: number | null };
@@ -793,6 +795,8 @@ export interface InboxApproval {
   reason: string | null;
   createdAt: number;
   deadline: number;
+  /** R141：手机传感器的审批单，只能单次放行或拒绝。 */
+  perCall?: boolean;
 }
 
 export interface InboxSession {
@@ -980,4 +984,21 @@ export function errorText(error: unknown) {
     return error.message;
   }
   return typeof error === "string" ? error : "操作未完成";
+}
+
+/** 手机传感器（R141）。 */
+export type SensorKindName = "photo" | "audio" | "location";
+
+export interface SensorKindStatus {
+  kind: SensorKindName;
+  enabled: boolean;
+  agents: string[];
+  /** 手机 App 最近报告这一项能采集。 */
+  available: boolean;
+}
+
+export interface SensorStatus {
+  kinds: SensorKindStatus[];
+  hostOnline: boolean;
+  active: { id: string; kind: SensorKindName; maxMs: number; agent: string; via: string; taken: boolean } | null;
 }

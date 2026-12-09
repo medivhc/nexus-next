@@ -96,4 +96,4 @@
 - 真实 VNC 服务端（x11vnc、TigerVNC、macOS 屏幕共享）经只读过滤：`NOT_RUN`（R78 的 `tools/vnc_compat.sh` 未加只读分享的场景）。macOS 屏幕共享用 Apple 认证（类型 30）时只读分享会断开（不支持的认证方式，失败即关闭）。
 - 公网锚点 + 中继下的 CLI 访客：`NOT_RUN`（测试只覆盖 `--local-only` 直连）；链接里的中继来自分享设备的地址提示。
 - Windows/macOS 上的 `nexus connect --share`：`NOT_RUN`。
-- 后续需求：网页 SSH 终端（WASM SSH 客户端）、UDP 服务分享、Android App 承接分享链接（intent 与访客会话）。
+- 后续需求：网页 SSH 终端（已由 R164 实现）、UDP 服务分享、Android App 承接分享链接（已由 R166 实现，见 [Android 打开分享链接](share-android-app.md)）。

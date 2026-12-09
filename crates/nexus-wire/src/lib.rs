@@ -21,7 +21,7 @@ pub use service_health::{ServiceHealth, ServiceHealthCheck, ServiceHealthError, 
 /// 规则见 docs/protocol.md。
 pub const WIRE_VERSION: u16 = 19;
 /// 次版本：同一主版本内只增加请求、回应和错误码，已有的编码不变（M7.1）。
-pub const WIRE_MINOR: u16 = 23;
+pub const WIRE_MINOR: u16 = 24;
 /// 单帧上限。超过即视为协议错误。
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -314,6 +314,57 @@ pub enum Request {
     #[cfg(target_arch = "wasm32")]
     #[doc(hidden)]
     WasmPad16,
+    /// 手机传感器（19.24，R141）：以 agent 身份按次请这台手机拍一张照、录一段短音或定位一次。
+    /// 只接受 agent；手机本地要对这个 agent 打开了这一项，每次都在手机上生成只能本机裁决、只能单次放行的审批单，
+    /// 放行后由手机 App 采集，回应 `HardwareCapture`（只回传这一次，手机不留副本）。
+    /// `max_ms` 只对录音有意义（上限见 `SENSOR_MAX_AUDIO_MS`）。能力关闭、agent 不在名单里或 App 不能采集时立即失败，不排队。
+    /// 旧设备回应 `UnsupportedVersion`。网页节点不编译。
+    #[cfg(not(target_arch = "wasm32"))]
+    SensorCapture { kind: HardwareKind, max_ms: u32 },
+    // 网页节点的占位（19.24）：上面 cfg 掉的 `SensorCapture`。
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad17,
+}
+
+/// 手机传感器（R141）：短录音的上限与默认时长。
+pub const SENSOR_MAX_AUDIO_MS: u32 = 30_000;
+pub const SENSOR_DEFAULT_AUDIO_MS: u32 = 10_000;
+/// 一次采集结果的数据上限（照片、录音），留出帧头余量。
+pub const SENSOR_MAX_DATA: usize = 900 * 1024;
+
+/// 手机传感器的一项（R141）在手机上的设置与可采集状态。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SensorKindStatus {
+    pub kind: HardwareKind,
+    pub enabled: bool,
+    /// 对哪些 agent 开放（agent 名）。
+    pub agents: Vec<String>,
+    /// 手机 App 最近报告这一项能采集（有硬件、App 在运行）。
+    pub available: bool,
+}
+
+/// 手机传感器设置（R141）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SensorStatus {
+    pub kinds: Vec<SensorKindStatus>,
+    /// 手机 App（采集方）最近是否在线。
+    pub host_online: bool,
+    /// 正在等待采集或采集中的一次调用。
+    pub active: Option<SensorJob>,
+}
+
+/// 一次放行后的采集任务（R141），交给手机 App 执行。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SensorJob {
+    pub id: String,
+    pub kind: HardwareKind,
+    pub max_ms: u32,
+    pub agent_label: String,
+    /// agent 所在的设备。
+    pub via: String,
+    /// 采集方已经取走（正在采集）。
+    pub taken: bool,
 }
 
 /// 收件箱里一台设备的内容（19.22，R140）。
@@ -784,6 +835,8 @@ impl Request {
             | Request::ApprovalSignerRemove
             | Request::VaultPushV2 { .. }
             | Request::VaultPullV2 => TrafficClass::Interactive,
+            #[cfg(not(target_arch = "wasm32"))]
+            Request::SensorCapture { .. } => TrafficClass::Interactive,
             #[cfg(target_arch = "wasm32")]
             _ => TrafficClass::Interactive,
         }
@@ -1559,6 +1612,17 @@ pub enum CtlRequest {
     VaultListV2,
     /// 同 `VaultPut`，可同时设置释放策略（R138）；`policy` 为空时沿用条目原来的策略。回应 `VaultPut`。agent 不能用。
     VaultPutV2 { name: String, value: Vec<u8>, devices: Vec<String>, policy: Option<nexus_core_proto::vault::ReleasePolicy> },
+    /// 手机传感器（R141）：agent 按次请 `node`（手机）采集一项。只接受带凭据的 agent。回应 `SensorCaptured`。
+    SensorCapture { node: String, kind: HardwareKind, max_ms: u32 },
+    /// 本机的手机传感器设置与状态（R141）。回应 `SensorStatus`。agent 不能用。
+    SensorStatus,
+    /// 设置本机的一项手机传感器（R141）：打开/关闭、对哪些 agent 开放（整组替换）。回应 `SensorStatus`。agent 不能用。
+    SensorSet { kind: HardwareKind, enabled: Option<bool>, agents: Option<Vec<String>> },
+    /// 采集方（手机 App，测试里是假传感器）报到并取任务（R141）：`available` 是现在能采集的项。
+    /// 回应 `SensorJobs`（取走的任务标为 `taken`）。agent 不能用。
+    SensorHostPoll { available: Vec<HardwareKind> },
+    /// 采集方交回一次采集的结果或失败原因（R141）。回应 `Ok`。agent 不能用。
+    SensorHostFulfil { id: String, result: Result<HardwareCapture, String> },
 }
 
 /// 一台登记的签名审批设备（R137），给人看。
@@ -1841,6 +1905,12 @@ pub enum CtlResponse {
     Signers { signers: Vec<SignerInfo>, allow_software: bool },
     /// 见 [`CtlRequest::VaultListV2`]（R138）。
     VaultListV2(Vec<VaultEntryInfoV2>),
+    /// 见 [`CtlRequest::SensorCapture`]（R141）。
+    SensorCaptured { node: String, capture: HardwareCapture },
+    /// 见 [`CtlRequest::SensorStatus`]（R141）。
+    SensorStatus(SensorStatus),
+    /// 见 [`CtlRequest::SensorHostPoll`]（R141）。
+    SensorJobs(Vec<SensorJob>),
 }
 
 /// 收件箱里的一台设备（本机控制通道，R140）。

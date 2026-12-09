@@ -56,6 +56,7 @@ step "agent 结构化询问 ask_human（R139）" cargo test --locked --quiet -p 
 step "管理界面恢复分片页（R165）" cargo test --locked --quiet -p nexus-cli --test recovery_shares_ui
 step "agent 收件箱（R140）" cargo test --locked --quiet -p nexus-cli --test agent_inbox
 step "硬件签名审批与 Vault 签名释放（R137、R138）" cargo test --locked --quiet -p nexus-cli --test signed_approval
+step "手机传感器（R141）" cargo test --locked --quiet -p nexus-cli --test phone_sensors
 step "分享 SSH 服务：浏览器内终端（R164）" cargo test --locked --quiet -p nexus-web-ssh -p nexus-cli --test client --test share_ssh
 step "L3 真实场景"             cargo test --quiet --test scenarios --test terminal --test agent --test ssh --test web --test anchor --test services --test proxy --test exit $FULLNODE --test drive --test drive_sync --test drive_mount --test drive_prefetch --test join_short --test recover --test root_rotate --test mcp --test versions --test session_restart --test upgrade --test open --test web_drive --test vault --test share --test web_service --test web_hardware --test network_runtime --test n3_dns_diag --test n6_http_rewrite --test approval --test web_approval --test web_desktop --test exit_policy --test adaptive_path -- real
 step "L3 用户手册"             python3 tools/manual_check.py

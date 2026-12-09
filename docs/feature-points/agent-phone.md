@@ -1,6 +1,6 @@
 # Agent 增强：手机作为信任根、感官与遥控台（R136–R141）
 
-状态：**R137–R140 已实现（见文末「R139 实现」「R140 实现」「R137、R138 实现」），R136、R141 待实现**。本页给出 R136–R141 的边界、信任模型与 Given/When/Then 验收条件；
+状态：**R137–R141 已实现（见文末「R139 实现」「R140 实现」「R137、R138 实现」「R141 实现」），R136 待实现**。本页给出 R136–R141 的边界、信任模型与 Given/When/Then 验收条件；
 实现状态以 [FEATURES.md](../../FEATURES.md) 的 `- 状态：` 为准。
 
 ## 目标
@@ -261,9 +261,18 @@ iOS 客户端与 APNs、分享菜单直达 agent、代操作其他 App（无障�
 
 ### 设计稿
 
-**设计待更新**：2026-12-09 向 Stitch 项目 `10588054358127838992`（设计系统 `assets/13467485382575854519`）提交了「安全与凭据 → 签名审批」
-与 Vault 开关的生成请求（对应历史屏 D7 安全与凭据、M7 安全页），调用超时，之后多次查询项目没有新屏幕。实现按本页的取舍先行，
-**未与 Stitch 稿对齐**，待设计稿出来后再核对。
+2026-12-09 补出设计稿（第六批，Stitch 项目 `10588054358127838992`，统一设计系统 `assets/13467485382575854519`，模型 `GEMINI_3_5_FLASH_LITE`，
+示例为虚构数据；实现基线 `6563a6f`）：
+
+| 屏幕 ID | 历史屏 | 内容 | R 编号 |
+| --- | --- | --- | --- |
+| `0a05d927a3c240438be74705530c019d` | D7 | 桌面「安全与凭据 → 签名审批」：说明卡、本机的签名审批设备表、移除确认（输入设备名）、需本人签名的待审批单（只能在手机上放行、连不上的设备）、Vault 条目“需本人签名释放”开关与编辑说明 | R137、R138 |
+| `7372dfca2d5745f08d70667a8dab41d2` | M7 | Android「签名审批（本人签名确认）」：说明、强生物识别与密钥位置、登记/取消登记、不支持态、待签名审批单、系统生物识别弹窗、成功与密钥失效结果条 | R137、R138 |
+
+对照实现（共享管理页 `SignedApprovalPanel.tsx`、`VaultPanel.tsx`，Android `SignedApprovalActivity.java`）：
+
+- 桌面 D7：信息结构与稿一致（说明、登记表、移除前输入设备名确认、待签名审批单只读、连不上的设备、Vault 列与编辑抽屉里的“需本人签名释放”）。按稿小改：待签名审批单卡片加了灰色“只能在手机上放行”标签（`tests/signed-approval.test.mjs` 断言）。Vault 列在实现里是“需本人签名释放”徽标 +「打开/修改」按钮（改动要经确认抽屉），不是稿里可直接拨动的开关——保留实现，因为打开后旧版本设备不再持有这条秘密，需要确认。
+- Android M7：说明、能力检测、登记/取消登记、不支持时置灰并写原因、生物识别弹窗、成功/失效结果与稿一致。差异：稿把“待签名审批单”画成页内卡片（含「用指纹放行」「拒绝」），实现里审批单由通知承载，点通知上的放行/拒绝进入本页后直接弹系统生物识别，页内不列待签名单；页面沿用应用现有原生控件样式，未照搬稿的卡片与底部标签栏（本页是独立 Activity，从「安全设置」进入）。这些差异不涉及权限边界，暂不改实现。
 
 ### 未验证的边界
 
@@ -271,3 +280,62 @@ iOS 客户端与 APNs、分享菜单直达 agent、代操作其他 App（无障�
 - 推送唤醒（R136）未做：签名审批单的通知同样只在 VPN 运行时轮询出现。
 - 网页节点不参与签名审批（协议变体对 wasm32 cfg 掉），网页登录的裁决一律不被接受。
 
+
+## R141 实现（手机传感器，协议 19.24）
+
+实现基线 `6563a6f`。复用随需审批（R95–R99）的审批簿、审计与 Android 通知通道（`ApprovalNotifier`）、收件箱（R140）、
+MCP 工具框架（R76）与网页节点的硬件采集结果格式（R72 的 `HardwareCapture`）；没有另造授权或推送体系。
+
+### 取舍
+
+- **三层都要过**：① agent 证书里有 `sensor.<camera|microphone|location>@<手机>`（`allow` 或 `ask` 形式都行，例如 `--grant 'sensor.*@phone'`），
+  否则 105；② 手机本地这一项打开、并且对这个 agent（按 agent 名）开放，默认全部关闭；③ 每次调用在手机上开一张**按次审批单**
+  （`ApprovalRequest::per_call`）：只能单次放行或拒绝，限时放行（`--ttl`）和记住拒绝都被拒（107）；手机上不会因为限时放行跳过审批。
+- **只在手机本机裁决**：管理设备、别的审批设备和网页登录看不到按次审批单，裁决它得 109（与“没有这张单子”一致）并记审计。
+  需本人签名的授权（`sign`）不作用于传感器：单子本来就只能由手机本机放行。
+- **不排队**：没开放、没对这个 agent 开放、证书无授权或已撤销/过期、采集方（手机 App）10 秒内没有报到或报告没有这项硬件、
+  手机正在处理另一次调用时，立即失败并说明原因（105 / 106），不生成审批单；审批期间本人关掉这一项或 App 退出，放行后也不采集。
+- **采集方是可替换的**：放行后常驻程序把任务交给采集方（`SensorHostPoll` 取走、`SensorHostFulfil` 交回），等待 45 秒（录音另加时长）。
+  Android 上是 App：`ApprovalNotifier` 每 3 秒报到能采集的项并取走任务、打开 `SensorCaptureActivity`；测试里由命令行
+  `nexus sensor host poll/fulfil` 扮演假传感器，两者走同一条本机控制通道。交回的结果检查类型、大小（≤900 KiB）、录音时长与坐标范围。
+- **结果只回传一次，手机不留副本**：常驻程序不保存采集结果；Android 采集页把照片/录音写进 App 缓存的临时文件，核心读完即删，采集页再删一次；
+  同一任务再交回得 109。定位时间戳为 0 时由常驻程序填收到的时间。
+- **Android**：采集页按需申请权限（`CAMERA`、`RECORD_AUDIO`、`ACCESS_FINE/COARSE_LOCATION`），采集期间 `PhoneSensorService`
+  以 `camera` / `microphone` / `location` 前台服务类型显示“正在为 agent … 采集”的通知；拍照 Camera2 后置单拍（≤1600 像素，超过 900 KiB 再压缩），
+  录音 MediaRecorder AAC（`setMaxDuration` 与定时双重上限），定位 LocationManager 单次（API 30+ `getCurrentLocation`，以下 `requestSingleUpdate`；
+  App 没有打包 Google Play 服务，**不用 FusedLocation**）。通知上只有“放行一次并采集”（打开采集页）和“拒绝”。
+- **界面**：共享管理页「安全与凭据 → 手机传感器」（Android「安全」标签的“手机传感器（agent 按次借用）”打开 `#sensors`）逐项打开/关闭、
+  添加/移除开放的 agent；收件箱里传感器的审批单标为按次（`perCall`），只有“放行一次”和“拒绝”。白名单只有 `sensor_status`、`sensor_set`，
+  页面不能发起采集、也不能扮演采集方。
+- **不提供**：持续视频流、后台持续定位、读取短信/通讯录/通话记录、代操作其他 App。
+
+### 功能点与验收（Given / When / Then）
+
+| 编号 | Given | When | Then | 测试 |
+| --- | --- | --- | --- | --- |
+| FP-141-01 | 手机默认设置，采集方在线 | agent `cam`（`sensor.*@phone`）请求拍照、录音、定位 | 都立即 105 `denied`，说明“没有开放…”；手机上没有审批单；手机审计记 deny | `phone_sensors.rs::sensors_are_off_by_default_and_fail_at_once` |
+| FP-141-02 | 定位打开但只对 other 开放；或 agent 证书无 sensor 授权；或本人不带凭据 | 请求定位 | 105“没有对 agent cam 开放”；无授权 105；不带凭据 107；agent 不能改设置或扮演采集方（105） | 同上 |
+| FP-141-03 | 定位对 cam 开放 | agent 请求定位 | 手机上出现“手机传感器：定位（一次）”审批单；管理设备看不到、裁决得 109；`--ttl` 得 107；手机单次放行后假传感器取走任务交回位置，agent 得到 `lat_e7=312304000`；再交回得 109 | `phone_sensors.rs::location_is_captured_once_after_approval_on_the_phone` |
+| FP-141-04 | 同上 | 再请求一次，本人拒绝 | 照样出现新的审批单（没有记住）；agent 105 `denied_by_user`；`approval rules` 为空；审计有 approved 与 denied_by_user | 同上 |
+| FP-141-05 | 拍照、录音对 cam 开放 | App 报告没有摄像头时拍照；经 MCP `phone_capture_photo`；录音 31 秒；交回超长录音；另一次在等待中；等待中关掉拍照；撤销 agent | 106“不能拍照”且无审批单；MCP 返回 image 内容（`image/jpeg`），结构化结果不重复 base64，审批单带 reason；107；agent 106；第二次 106“不排队”；放行后 105“没有开放拍照”；撤销后 105 | `phone_sensors.rs::photo_and_audio_over_mcp_and_failures_do_not_queue` |
+| FP-141-06 | 管理页白名单（真实常驻程序） | `sensor_status`、`sensor_set`、收件箱 | 默认全关；设置生效；非法 agent 名被拒；没有 `sensor_host_poll`/`sensor_capture` 操作；收件箱里 `perCall=true`，选限时放行被拒 | `phone_sensors.rs::management_page_sets_sensors_and_inbox_marks_per_call_tickets`（real） |
+| FP-141-07 | 管理页（Chromium，受控假数据） | `#sensors` 页与收件箱 | 逐项打开、添加/移除 agent；App 不在时说明并显示“未测”；按次单子没有“放行 10 分钟” | `apps/nexus-management/tests/phone-sensors.test.mjs` |
+| FP-141-08 | Android 通知与结果解析 | 有传感器审批单；App 交回照片文件 | 通知标题“cam 想用这台手机录音”，正文写明要采集什么；照片文件读完即删；定位坐标换算正确 | `crates/nexus-android` 单元测试 `sensor_tickets_say_what_is_captured_and_results_are_parsed_once` |
+| FP-141-09 | AOSP 模拟器（可能没有摄像头/麦克风） | 默认关闭时 agent 请求定位；在「手机传感器」页打开单次定位、对 cam 开放，`adb emu geo fix`，在收件箱单次放行 | 立即 105“没有开放定位”且无审批单；采集页定位一次，agent 得到 31.2304,121.4737；App 缓存里没有采集文件；手机审计有放行 | `tools/android_management_e2e.py --check-sensors --sensors-only`（CI AOSP；本地 `NOT_RUN`） |
+
+### 验证环境与边界
+
+- `PASS(sim)`、`PASS(real)`：`cargo test -p nexus-cli --test phone_sensors`（real 为本机多个真实进程；管理页白名单用例只有 real）。
+- `PASS(chromium)`：`apps/nexus-management/tests/phone-sensors.test.mjs`。
+- Android Java（采集页、前台服务、通知按钮）本地无法编译，只在 CI 编译；AOSP 用例 `NOT_RUN`（交 CI）。拍照与录音的真实采集、
+  真实摄像头/麦克风、Android 14 前台服务限制下的行为：`NOT_RUN`（真机）。
+- App 在后台、只从别的设备的命令行放行时，Android 可能不允许打开采集页（后台启动 Activity 限制），这次调用会在 45 秒后失败；
+  从通知按钮或 App 内收件箱放行不受影响。推送唤醒（R136）未做：审批通知只在 VPN 运行时出现。
+
+### Stitch 设计登记
+
+- 项目 `10588054358127838992`（Nexus Next · 当前需求工作稿），统一设计系统 `assets/13467485382575854519`，2026-12-09，R141，实现基线 `6563a6f`：
+  - `9a4be792203f4db2917e407fb5cb5181`：Android「安全 → 手机传感器」（对应历史屏 M7 安全设置）：三张能力卡（开关、开放的 agent、可采集状态）、
+    按次审批卡（只有“放行一次并采集”“拒绝”，注明只能在这台手机上裁决）、调用失败横条（不会排队）。
+- 与稿的差异：开关用“打开/关闭”按钮（WebView 里受控复选框不便自动化验收）；按次审批卡在收件箱里，按钮文字为“放行一次”（通知上为“放行一次并采集”）；
+  调用失败只返回给 agent、手机页面不显示失败横条；可采集状态在 App 没报到时显示“未测”。示例数据均为虚构。

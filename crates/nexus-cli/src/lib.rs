@@ -19,6 +19,7 @@ mod management_questions;
 mod management_recovery;
 pub mod management_inbox;
 mod management_signed;
+mod management_sensors;
 pub mod proxy_engine;
 pub mod share_guest;
 pub mod terminal_bridge;
@@ -107,6 +108,7 @@ pub struct Cli {
 #[allow(clippy::large_enum_variant)]
 mod service_health;
 mod signed_approval_cli;
+pub mod sensor_cli;
 pub use signed_approval_cli::SignerCmd;
 pub use service_health::ServiceCmd;
 
@@ -512,6 +514,11 @@ pub enum Cmd {
     /// 提供设备/服务发现、命令执行、终端会话、工作区读写与提交、路径/路由诊断和审计查询工具。
     /// 带 --agent 或 NEXUS_AGENT 时，所有工具都以该 agent 的身份执行。
     Mcp,
+    /// 手机传感器（R141）：agent 按次借用手机拍照、短录音、单次定位；手机上逐项开放、每次本人放行
+    Sensor {
+        #[command(subcommand)]
+        cmd: sensor_cli::SensorCmd,
+    },
     /// 访问网页节点发布的硬件能力（摄像头、麦克风、位置，M8.3）
     Hw {
         #[command(subcommand)]
@@ -2316,6 +2323,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         }
         Cmd::Approval { cmd: ApprovalCmd::Ls { node, json } } => (CtlRequest::ApprovalListV2 { node: node.clone() }, *json),
         Cmd::Approval { cmd: ApprovalCmd::Signer { cmd } } => return signed_approval_cli::run_signer(cmd, ctl, sink).await,
+        Cmd::Sensor { cmd } => return sensor_cli::run(cmd, ctl, sink).await,
         Cmd::Approval { cmd: ApprovalCmd::Approve { id, node, ttl, sign_key, json } } => {
             let decision = match ttl {
                 None => nexus_core_proto::approval::Decision::Once,
@@ -3166,6 +3174,9 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             }
         }
         CtlResponse::VaultListV2(list) => signed_approval_cli::vault_list_v2_text(&list, json),
+        CtlResponse::SensorCaptured { node, capture } => format!("{}\n", sensor_cli::capture_value(&node, &capture, None)),
+        CtlResponse::SensorStatus(s) => format!("{}\n", sensor_cli::status_value(&s)),
+        CtlResponse::SensorJobs(jobs) => format!("{}\n", json!({ "jobs": jobs.iter().map(sensor_cli::job_value).collect::<Vec<_>>() })),
         CtlResponse::ApprovalSignPayload { .. } | CtlResponse::SignerEnrolled(_) | CtlResponse::Signers { .. } => {
             return fail(sink, EXIT_INTERNAL, "internal", "常驻程序的回应无法理解")
         }
@@ -4308,6 +4319,9 @@ pub const MCP_REASON_TOOLS: &[&str] = &[
     "nexus_drive_commit",
     "nexus_drive_where",
     "ask_human",
+    "phone_capture_photo",
+    "phone_record_audio",
+    "phone_get_location",
 ];
 
 fn mcp_tools() -> Value {
@@ -4383,6 +4397,28 @@ fn mcp_tool_list() -> Value {
                 },
                 "required": ["prompt"],
             },
+        },
+        {
+            "name": "phone_capture_photo",
+            "description": "按次请手机拍一张照（R141）。手机上要对你打开拍照，每次都要本人在手机上放行（不能记住或限时放行），采集时手机显示前台通知；照片只交给你这一次。没开放、没授权（sensor.camera@<手机>）、被拒绝或手机现在不能采集时立即失败并说明原因，不排队。",
+            "inputSchema": { "type": "object", "properties": { "node": { "type": "string", "description": "手机的设备名" } }, "required": ["node"] },
+        },
+        {
+            "name": "phone_record_audio",
+            "description": "按次请手机录一段短音（R141，1 到 30 秒，默认 10 秒）。规则同 phone_capture_photo；授权 sensor.microphone@<手机>。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node": { "type": "string", "description": "手机的设备名" },
+                    "seconds": { "type": "number", "minimum": 1, "maximum": 30, "description": "录音时长（秒）" },
+                },
+                "required": ["node"],
+            },
+        },
+        {
+            "name": "phone_get_location",
+            "description": "按次请手机定位一次（R141）。规则同 phone_capture_photo；授权 sensor.location@<手机>。不提供持续定位。",
+            "inputSchema": { "type": "object", "properties": { "node": { "type": "string", "description": "手机的设备名" } }, "required": ["node"] },
         },
         {
             "name": "nexus_session_ls",
@@ -4680,6 +4716,22 @@ async fn mcp_call<C: Ctl>(ctl: &C, name: &str, args: &Value) -> (Value, bool) {
                 json: true,
             }
         }
+        "phone_capture_photo" | "phone_record_audio" | "phone_get_location" => {
+            let Some(node) = text("node") else {
+                return (json!({ "error": "usage", "message": "缺少 node" }), true);
+            };
+            let seconds = match args.get("seconds").and_then(Value::as_f64) {
+                Some(s) if name == "phone_record_audio" && s.is_finite() && (1.0..=30.0).contains(&s) => Some(s.ceil() as u32),
+                Some(_) if name == "phone_record_audio" => return (json!({ "error": "usage", "message": "seconds 必须在 1 到 30 之间" }), true),
+                _ => None,
+            };
+            let kind = match name {
+                "phone_capture_photo" => "photo",
+                "phone_record_audio" => "audio",
+                _ => "location",
+            };
+            Cmd::Sensor { cmd: sensor_cli::SensorCmd::Capture { node, kind: kind.into(), seconds, out: None, json: true } }
+        }
         "nexus_drive_ls" => Cmd::Drive {
             cmd: drive::DriveCmd::Ls { path: text("path"), at: text("at"), json: true },
         },
@@ -4842,6 +4894,27 @@ async fn mcp_call<C: Ctl>(ctl: &C, name: &str, args: &Value) -> (Value, bool) {
     }
 }
 
+/// 工具结果。手机传感器的照片和录音（R141）作为 image / audio 内容交出，结构化结果里不再重复 base64。
+fn mcp_result(mut value: Value, is_error: bool) -> Value {
+    let mut content = Vec::new();
+    if !is_error {
+        let media = match value["kind"].as_str() {
+            Some("photo") => Some("image"),
+            Some("audio") => Some("audio"),
+            _ => None,
+        };
+        if let (Some(media), Some(data)) = (media, value.get("data_base64").and_then(Value::as_str).map(str::to_string)) {
+            let mime = value["mime"].as_str().unwrap_or_default().to_string();
+            content.push(json!({ "type": media, "data": data, "mimeType": mime }));
+            if let Some(obj) = value.as_object_mut() {
+                obj.remove("data_base64");
+            }
+        }
+    }
+    content.insert(0, json!({ "type": "text", "text": value.to_string() }));
+    json!({ "content": content, "structuredContent": value, "isError": is_error })
+}
+
 /// `nexus mcp`：在标准输入输出上按行读写 JSON-RPC。
 async fn mcp<C: Ctl, R: AsyncRead + Unpin, K: Sink>(ctl: &C, stdin: &mut R, sink: &mut K) -> i32 {
     let mut lines = tokio::io::BufReader::new(stdin).lines();
@@ -4867,11 +4940,7 @@ async fn mcp<C: Ctl, R: AsyncRead + Unpin, K: Sink>(ctl: &C, stdin: &mut R, sink
                         let name = params.get("name").and_then(Value::as_str).unwrap_or_default();
                         let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
                         let (value, is_error) = mcp_call(ctl, name, &args).await;
-                        Ok(json!({
-                            "content": [{ "type": "text", "text": value.to_string() }],
-                            "structuredContent": value,
-                            "isError": is_error,
-                        }))
+                        Ok(mcp_result(value, is_error))
                     }
                     other => Err((-32601, format!("不支持的方法 {other}"))),
                 };

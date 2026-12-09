@@ -244,6 +244,32 @@ impl<T: Transport, S: System> Node<T, S> {
             authz::requires_signature(principal, action)
                 .then_some(SignRequirement { max_ttl_ms: nexus_core_proto::approval::MAX_GRANT_TTL_MS })
         });
+        self.wait_approval_inner(peer, principal, action, detail, reason, signature, false).await
+    }
+
+    /// 按次审批单（R141 手机传感器）：只能在本机裁决，只能单次放行或拒绝；不看限时放行、不要签名。
+    pub(crate) async fn wait_approval_per_call(
+        &self,
+        peer: NodeId,
+        principal: &Principal,
+        action: &Action,
+        detail: String,
+        reason: Option<String>,
+    ) -> Result<(), WireError> {
+        self.wait_approval_inner(peer, principal, action, detail, reason, None, true).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn wait_approval_inner(
+        &self,
+        peer: NodeId,
+        principal: &Principal,
+        action: &Action,
+        detail: String,
+        reason: Option<String>,
+        signature: Option<SignRequirement>,
+        per_call: bool,
+    ) -> Result<(), WireError> {
         let Principal::Agent { cert, .. } = principal else {
             return Err(internal("只有 agent 的请求会进入审批"));
         };
@@ -265,6 +291,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 created_at: now,
                 deadline: Timestamp(now.0.saturating_add(timeout_ms)),
                 signature: signature.clone(),
+                per_call,
             };
             let mut st = self.approvals.borrow_mut();
             match st.book.open(request) {
@@ -399,7 +426,7 @@ impl<T: Transport, S: System> Node<T, S> {
             return Some(Response::Error(e));
         }
         Some(match body {
-            Request::ApprovalList => Response::Approvals(self.approval_list_local(roster)),
+            Request::ApprovalList => Response::Approvals(self.approval_list_local(roster, peer)),
             Request::ApprovalDecide { id, decision } => match self.approval_decide_local(roster, peer, principal, id, decision.clone()) {
                 Ok(outcome) => Response::ApprovalDecided { id: id.clone(), outcome },
                 Err(e) => Response::Error(e),
@@ -408,7 +435,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 Response::ApprovalGrantsRevoked { count: self.approvals.borrow_mut().book.revoke_grants(agent.as_ref()) as u32 }
             }
             Request::ApprovalRules => Response::ApprovalRules(self.approval_rules_local()),
-            Request::ApprovalListV2 => Response::ApprovalsV2(self.approval_list_v2_local(roster)),
+            Request::ApprovalListV2 => Response::ApprovalsV2(self.approval_list_v2_local(roster, peer)),
             Request::ApprovalDecideSigned { id, decision, signed_at, not_after, signature } => {
                 match self.approval_decide_signed_local(roster, peer, principal, id, decision.clone(), *signed_at, *not_after, signature) {
                     Ok(outcome) => Response::ApprovalDecided { id: id.clone(), outcome },
@@ -479,15 +506,18 @@ impl<T: Transport, S: System> Node<T, S> {
         }
     }
 
-    pub(crate) fn approval_list_local(&self, roster: &Roster) -> Vec<ApprovalInfo> {
+    /// `viewer` 是来问的设备：按次审批单（R141）只给本机看。
+    pub(crate) fn approval_list_local(&self, roster: &Roster, viewer: NodeId) -> Vec<ApprovalInfo> {
         let me = roster.device(self.me()).map(|d| d.name.clone()).unwrap_or_default();
         let now = self.system.now();
+        let local = viewer == self.me();
         let name = |id: NodeId| roster.device(id).map(|d| d.name.clone()).unwrap_or_else(|| id.short());
         self.approvals
             .borrow()
             .book
             .pending(now)
             .into_iter()
+            .filter(|r| local || !r.per_call)
             .map(|r| ApprovalInfo {
                 id: r.id,
                 node: me.clone(),
@@ -513,6 +543,7 @@ impl<T: Transport, S: System> Node<T, S> {
         id: &str,
         decision: Decision,
     ) -> Result<Resolution, WireError> {
+        self.per_call_local_only(roster, by, principal, id)?;
         let now = self.system.now();
         let result = {
             let mut st = self.approvals.borrow_mut();
@@ -554,6 +585,17 @@ impl<T: Transport, S: System> Node<T, S> {
         }
     }
 
+    /// 按次审批单（R141 手机传感器）只能在本机裁决：别的设备、网页登录一律拒绝并记审计，单子保持等待。
+    /// 对它们来说这张单子不存在（列表里也看不到），回答与“没有这张单子”一致。
+    fn per_call_local_only(&self, roster: &Roster, by: NodeId, principal: &Principal, id: &str) -> Result<(), WireError> {
+        let per_call = self.approvals.borrow().book.pending_request(id).is_some_and(|r| r.per_call);
+        if per_call && (by != self.me() || !matches!(principal, Principal::Device)) {
+            self.audit_decide(roster, by, principal, id, Outcome::Deny(DenyReason::NotApprover));
+            return Err(err(ErrorCode::NotFound, format!("没有审批单 {id}（手机传感器的审批单只能在手机本机裁决）")));
+        }
+        Ok(())
+    }
+
     /// 记一条针对审批单 `id` 的裁决审计（资源 `<本机>/approval/<编号>`）。
     fn audit_decide(&self, roster: &Roster, by: NodeId, principal: &Principal, id: &str, outcome: Outcome) {
         let me = roster.device(self.me()).map(|d| d.name.clone()).unwrap_or_default();
@@ -565,8 +607,8 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     /// 带签名要求的待审批单（R137）。
-    pub(crate) fn approval_list_v2_local(&self, roster: &Roster) -> Vec<ApprovalInfoV2> {
-        let infos = self.approval_list_local(roster);
+    pub(crate) fn approval_list_v2_local(&self, roster: &Roster, viewer: NodeId) -> Vec<ApprovalInfoV2> {
+        let infos = self.approval_list_local(roster, viewer);
         let st = self.approvals.borrow();
         infos
             .into_iter()
@@ -591,6 +633,7 @@ impl<T: Transport, S: System> Node<T, S> {
         not_after: Timestamp,
         signature: &[u8],
     ) -> Result<Resolution, WireError> {
+        self.per_call_local_only(roster, by, principal, id)?;
         let me = roster.device(self.me()).map(|d| d.name.clone()).unwrap_or_default();
         if !matches!(principal, Principal::Device) {
             self.audit_decide(roster, by, principal, id, Outcome::Deny(DenyReason::SignerNotEnrolled));
@@ -829,7 +872,7 @@ impl<T: Transport, S: System> Node<T, S> {
         let roster = &roster;
         let asks = devices.iter().map(|d| async move {
             if d.node_id == self.me() {
-                return (d, Ok(Response::ApprovalsV2(self.approval_list_v2_local(roster))));
+                return (d, Ok(Response::ApprovalsV2(self.approval_list_v2_local(roster, self.me()))));
             }
             let ask = |body: Request| async move {
                 tokio::time::timeout(REQUEST_TIMEOUT, self.request(d, body, None))
@@ -942,7 +985,7 @@ impl<T: Transport, S: System> Node<T, S> {
         let roster = &roster;
         let asks = devices.iter().map(|d| async move {
             if d.node_id == self.me() {
-                return (d, Ok(Response::Approvals(self.approval_list_local(roster))));
+                return (d, Ok(Response::Approvals(self.approval_list_local(roster, self.me()))));
             }
             let r = tokio::time::timeout(REQUEST_TIMEOUT, self.request(d, Request::ApprovalList, None)).await;
             (d, r.map_err(|_| ()).and_then(|r| r.map(|(resp, _)| resp).map_err(|_| ())))

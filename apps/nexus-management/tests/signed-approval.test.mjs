@@ -136,6 +136,7 @@ test("lists enrolled signers and signed tickets read-only, removing a signer nee
     const card = tickets.getByRole("article", { name: "ci-bot 在 home-demo 上的签名审批单" });
     await card.waitFor();
     assert.match(await card.innerText(), /需本人签名/);
+    assert.match(await card.innerText(), /只能在手机上放行/);
     assert.match(await card.innerText(), /限时放行最长 10 分钟/);
     assert.equal(await tickets.getByRole("article").count(), 1, "不需要签名的审批单不列在这里");
     assert.equal(await tickets.getByRole("button").count(), 0, "页面不能放行签名审批单");

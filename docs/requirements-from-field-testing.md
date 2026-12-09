@@ -21,10 +21,10 @@
 | B5 | 动态中继池与内网网关模式 | [design-relay-mesh.md](design-relay-mesh.md)、[PR #72](https://github.com/medivhc/nexus-next/pull/72) | **设计评审中** | 以 PR #72 规范为准（独立 Signed Connectivity Config + Relay 准入认证 + mDNS 新 crate） |
 | B6 | Peer Transit（同伴转接） | [design-relay-mesh.md](design-relay-mesh.md)、[PR #72](https://github.com/medivhc/nexus-next/pull/72) | **设计评审中** | 以 PR #72 规范为准（显式启用 + 授权、≤2 跳、端到端加密、审计与资源限额） |
 | B4 | 连通性与中继健康诊断 | R94、R124 / [PR #72](https://github.com/medivhc/nexus-next/pull/72) | **基础已实现**（R94），增强项评审中 | 在 `nexus doctor`（R94）基础上增量扩展中继/rendezvous 探测、远端诊断与归因 |
-| C5 | 分享链接支持 TCP/UDP 服务 | R73、R78、R160、R161、R164 | **TCP 已实现**（R160 浏览器 VNC 只读/可操作、R161 `nexus connect --share` 与三档落地页，协议 19.18；R164 浏览器内端到端 SSH 终端，未改协议） | UDP 服务分享、Android App 承接分享链接为后续需求 |
+| C5 | 分享链接支持 TCP/UDP 服务 | R73、R78、R160、R161、R164、R166 | **TCP 已实现**（R160 浏览器 VNC 只读/可操作、R161 `nexus connect --share` 与三档落地页，协议 19.18；R164 浏览器内端到端 SSH 终端，未改协议） | Android App 承接分享链接由 R166 实现（单独进程的访客 WebView，未改协议）；UDP 服务分享为后续需求 |
 | C6 | Android DNS 诊断与设备级解析 | R43、R46、R105、R155 / [#43](https://github.com/medivhc/nexus-next/issues/43) | C6a **已实现**（R155）；C6b **已实现**（R159，多端口服务组；真机待验） | C6b：`<设备>.internal` 稳定地址与多端口服务；C6a 真机验收 |
 | C7 | Android App 终端会话 UI | R04–R08、R30、R66、R156 | **已实现**（R156，管理界面终端标签） | Android 外壳 redroid 回归与真机验收 |
-| C8 | Android 设备能力发布（插件化 + MCP） | R72、R76 | 待立项（大需求） | 分阶段立项，内置四层授权与 Android 14+ 前台服务类型声明 |
+| C8 | Android 设备能力发布（插件化 + MCP） | R72、R76、R141 | **部分已实现**：R141 拍照、短录音、单次定位按次借给 agent（MCP 工具、`sensor.*` 授权、手机本地逐项开放、每次单次放行、camera/microphone/location 前台服务类型）；AOSP 用例交 CI、真机 `NOT_RUN` | 剪贴板、其他传感器与插件化接口仍待立项 |
 | D8 | daemon 系统级保活安装 | R146 | **已实现**（真机待验） | 避开已占用的 `nexus service`（R119），采用 `nexus daemon install/uninstall/status` |
 | D9 | Android 后台保活与 VPN 状态准确展示 | R104、R143、R147 / [#43](https://github.com/medivhc/nexus-next/issues/43) | **已实现**（R143 电池引导、R147 状态/重连/自启；真机待验） | 电池优化白名单引导、自动重连、修复通知栏写死“已连接”、真机 OEM 验收 |
 | E10 | 多出口分流与手机蜂窝出口 | R104、R107、R108 / [#47](https://github.com/medivhc/nexus-next/issues/47) | 暂缓 | 明确需 `Network.bindSocket` + 扩展 R108 吞吐/计费/UDP 维度 |
@@ -147,7 +147,7 @@
 ## C. 服务与访问类
 
 ### C5. 分享链接支持 TCP/UDP 服务（SSH、VNC、串流、数据库）
-> **进展**：TCP 部分由 R160、R161 实现（见 [需求与验收](feature-points/share-tcp-services.md)）：VNC 浏览器直连（默认只读，分享设备拦下输入）、桌面 `nexus connect --share` 以分享链接为唯一凭据、三档落地页、管理界面新建服务分享（第四批起点“创建分享”后先确认范围、只读与否、有效期、次数上限与“链接即凭据”，确认后才创建）。选择复制 CLI 命令而不注册 `nexus://`。网页 SSH 终端由 R164 实现（见 [需求与验收](feature-points/share-ssh-terminal.md)）：SSH 客户端（russh 编到 WebAssembly，按需加载）在访客浏览器里运行，经端到端加密连接直达分享设备的 SSH 服务，显示主机密钥指纹供核对，凭据只在浏览器内存。UDP 分享、Android App 承接分享仍待做。
+> **进展**：TCP 部分由 R160、R161 实现（见 [需求与验收](feature-points/share-tcp-services.md)）：VNC 浏览器直连（默认只读，分享设备拦下输入）、桌面 `nexus connect --share` 以分享链接为唯一凭据、三档落地页、管理界面新建服务分享（第四批起点“创建分享”后先确认范围、只读与否、有效期、次数上限与“链接即凭据”，确认后才创建）。选择复制 CLI 命令而不注册 `nexus://`。网页 SSH 终端由 R164 实现（见 [需求与验收](feature-points/share-ssh-terminal.md)）：SSH 客户端（russh 编到 WebAssembly，按需加载）在访客浏览器里运行，经端到端加密连接直达分享设备的 SSH 服务，显示主机密钥指纹供核对，凭据只在浏览器内存。Android App 承接分享由 R166 实现（见 [需求与验收](feature-points/share-android-app.md)）：`nexus://share`、系统分享与应用内粘贴进入，确认“链接即凭据”后在单独 `:guest` 进程的 WebView 里打开同一个访客页（不加载核心库、不用本机身份）；未另做原生访客客户端与进程内转发。UDP 分享仍待做。
 
 **背景**：`nexus share create`（R73）目前仅支持 Drive 文件/目录、`--proto http` 服务与只读终端观看；而登录后的网页节点已实现 **R78 浏览器看 VNC**（`web/desktop.mjs`：由浏览器 WASM WebNode 直接走端到端加密 iroh QUIC 说 RFB，**不依赖 noVNC，也不经锚点做 WebSocket→TCP 桥接**）。
 
@@ -173,6 +173,9 @@
 
 ### C8. Android 设备能力发布——插件化 + MCP 暴露（摄像头/麦克风/传感器/剪贴板）
 **背景**：网页节点已实现基础硬件能力发布（R72：摄像头/麦克风/位置，逐项同意）；Android App 作为原生设备持有者，可将传感器/摄像头/麦克风/剪贴板以统一授权模型同时暴露为 Nexus 服务与 MCP 工具（复用 R76 `nexus mcp` 与 agent 凭据/即时审批）。
+
+**状态**：第一阶段已立为 R141 并实现（拍照、短录音、单次定位；见 [agent-phone.md「R141 实现」](feature-points/agent-phone.md#r141-实现手机传感器协议-1924)）。
+逐次同意只保留“每次弹窗”一档（R141 不允许会话记住或永久放行）；剪贴板与插件化接口未做。
 
 **架构要点（大需求，实施前须拆分为阶段性 R 编号）**：
 - **① 设备端插件接口**：`CapabilityProvider`（Rust trait + JNI 注册），内置 `sensors` / `camera` / `mic` / `clipboard`，核心仅持接口与授权框架，能力按需启用。

@@ -56,6 +56,10 @@ pub struct ApprovalRequest {
     pub deadline: Timestamp,
     /// 需要本人签名确认（R137、R138）：只接受验签通过的裁决。`None` 是普通审批单。
     pub signature: Option<SignRequirement>,
+    /// 按次审批单（R141 手机传感器）：只能单次放行或拒绝，不能限时放行或记住拒绝；
+    /// 只在本机裁决由运行时保证。
+    #[serde(default)]
+    pub per_call: bool,
 }
 
 /// 签名审批单的要求（R137、R138）。
@@ -234,6 +238,9 @@ impl ApprovalBook {
             }
             (None, _) => {}
         }
+        if req.per_call && matches!(decision, Decision::Ttl { .. } | Decision::DenyFor { .. }) {
+            return Err(DecideError::Invalid("这张审批单只能单次放行或拒绝：手机传感器每次调用都要本人放行，不能记住或限时放行"));
+        }
         let resolution = match &decision {
             Decision::Once => Resolution::ApprovedOnce,
             Decision::Ttl { ttl_ms } => {
@@ -383,7 +390,29 @@ mod tests {
             created_at: Timestamp(at),
             deadline: Timestamp(at + DEFAULT_TIMEOUT_MS),
             signature: None,
+            per_call: false,
         }
+    }
+
+    #[test]
+    fn per_call_tickets_only_accept_once_or_plain_deny() {
+        // covers: R141
+        let mut b = ApprovalBook::default();
+        let mut r = req("s1", 1, 0);
+        r.per_call = true;
+        b.open(r.clone()).unwrap();
+        assert!(matches!(b.decide("s1", Decision::Ttl { ttl_ms: 60_000 }, Timestamp(1)), Err(DecideError::Invalid(_))));
+        assert!(matches!(
+            b.decide("s1", Decision::DenyFor { note: String::new(), ttl_ms: 60_000 }, Timestamp(1)),
+            Err(DecideError::Invalid(_))
+        ));
+        assert_eq!(b.decide("s1", Decision::Once, Timestamp(1)), Ok(Resolution::ApprovedOnce));
+        // 没有留下任何限时放行或记住的拒绝。
+        assert!(!b.temp_allows(&r.agent, &r.action, Timestamp(2)));
+        assert!(b.remembered(Timestamp(2)).is_empty());
+        r.id = "s2".into();
+        b.open(r).unwrap();
+        assert!(matches!(b.decide("s2", Decision::Deny { note: "不行".into() }, Timestamp(3)), Ok(Resolution::Denied { .. })));
     }
 
     #[test]

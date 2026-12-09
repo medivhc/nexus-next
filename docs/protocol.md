@@ -141,6 +141,15 @@ M7.1 起，同一协议主版本内的任何两个版本互相连得上（R65）
 
 原生端在请求/响应末尾追加 EnrollmentApproverInbox。签发方只允许当前名册中仍持有本机签发的有效设备授权的成员读取；不返回 SAS、邀请秘密、地址提示或完整历史。该请求没有批准或签发作用，旧端仍按原协议与不支持的请求处理。
 
+### 19.24：手机传感器（R141）
+
+请求末尾（`WasmPad16` 之后）追加 `SensorCapture { kind: HardwareKind, max_ms: u32 }`（`cfg(not(wasm32))`，网页节点多一个占位 `WasmPad17`），
+回应复用 `Response::HardwareCapture`。只接受 agent 身份，签署的动作是 `sensor.<camera|microphone|location>@<手机>`；手机按证书授权判定后，
+再看本地设置（该项打开且对这个 agent 开放）和采集方是否在线，任何一条不满足立即回 `Denied`/`InvalidState`，不排队；
+满足时开一张只能本机单次放行的审批单（`ApprovalRequest::per_call`，内存里的结构，不上线），放行后由 App 采集，结果只回这一次。
+`max_ms` 只对录音有意义（1–30 秒，0 为默认 10 秒）。旧设备回应 `UnsupportedVersion`：调用方说明“请升级手机”，不退回任何别的方式。
+本机控制通道追加 `CtlRequest::SensorCapture`、`SensorStatus`、`SensorSet`、`SensorHostPoll`、`SensorHostFulfil` 与对应回应（后四个 agent 不能用）。
+
 ### 19.17：多端口服务组（R159）
 
 请求末尾追加 `SvcGroups`（授权同 `SvcList`，即 `node.info`；回应 `SvcGroups(Vec<ServiceGroupInfo>)`，只含调用者有 `svc.connect@<设备>/svc/<组>` 的组，不含发布方本机地址）、

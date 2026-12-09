@@ -81,6 +81,18 @@ final class NexusCore {
     static native String nativeSignedSubmit(String dataDir, String node, String id, String kind, long ttlMs, String note,
                                             long signedAt, long notAfter, String signatureHex);
 
+    /**
+     * R141：手机传感器的采集方报到。available 是逗号分隔的 photo、audio、location（现在能采集的项）。
+     * 返回 {"ok": true, "jobs": [{id, kind, maxMs, agent, via, taken}]}（已放行、交给本 App 采集的任务）或 {"ok": false, "error"}。
+     */
+    static native String nativeSensorHostPoll(String dataDir, String available);
+
+    /**
+     * R141：交回一次采集。resultJson 是 {"error": 原因}、{"kind": "photo"|"audio", "mime", "file", "duration_ms"}
+     * 或 {"kind": "location", "lat", "lon", "accuracy_m", "timestamp_ms"}；file 由核心读完即删。返回 {"ok"} 或 {"ok": false, "error"}。
+     */
+    static native String nativeSensorHostFulfil(String dataDir, String id, String resultJson);
+
     /** R142：登记本应用 nativeLibraryDir，供查找打包的 libclashrs.so。 */
     static native void nativeSetNativeLibDir(String nativeLibDir);
 
