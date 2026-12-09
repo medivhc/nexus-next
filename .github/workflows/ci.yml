@@ -274,6 +274,10 @@ jobs:
         working-directory: tools/web-e2e
         run: node mobile-terminal.mjs --nexus ../../target/release/nexus --dist ../../web/dist --chrome "$(command -v google-chrome)"
 
+      - name: Web inbox (R171)
+        working-directory: tools/web-e2e
+        run: node inbox.mjs --nexus ../../target/release/nexus --dist ../../web/dist --chrome "$(command -v google-chrome)"
+
   platforms:
     # M11.3 (R81–R84): there are no macOS or Windows devices to test on, so
     # the hosted runners stand in for them. Build nexus there, run the unit
