@@ -224,7 +224,7 @@ new EventSource("/events").onmessage = () => { n += 1; document.getElementById("
   agent.stdout.on("data", (chunk) => { stdout += chunk; });
   agent.once("error", () => { closed = true; });
   agent.once("close", () => { closed = true; });
-  await page.click("[data-nav='inbox']"); // R175：收件箱是单独的分区
+  await page.click("[data-nav='inbox']"); // R179：收件箱是单独的分区
   const approval = page.locator("#approval-list .approval").filter({
     has: page.getByText("browser-approval 想在 home 上 term.exec", { exact: true }),
   });

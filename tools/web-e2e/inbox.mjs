@@ -119,7 +119,7 @@ try {
   log("通行密钥登录");
 
   // 收件箱：agent 会话出现。
-  await page.tap("[data-nav='inbox']"); // R175：收件箱是单独的分区
+  await page.tap("[data-nav='inbox']"); // R179：收件箱是单独的分区
   const inbox = page.locator("#inbox");
   const sessionCard = inbox.locator(".inbox-session").filter({ hasText: "home / deploy" });
   await sessionCard.waitFor({ timeout: 15000 });

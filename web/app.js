@@ -4,6 +4,7 @@ import init, { Browser } from "./pkg/nexus_web.js";
 import { classifyShareError, mountShareView, normalizeReplyHeaders, renderStateBox } from "./share.mjs";
 import { drawFrame, keysymFor, rfbButtons, toScreen, wheelButton } from "./desktop.mjs";
 import { mountInbox } from "./inbox.mjs";
+import { mountUpload } from "./upload.mjs";
 import { linkHostKey, mountSshTerminal } from "./ssh.mjs";
 import { keyboardInset, mountKeyBar, mountSessionPicker, sessionPickerModel, shouldShowKeyBar } from "./terminal-ui.mjs";
 import {
@@ -33,7 +34,7 @@ const bytes = (buf) => new Uint8Array(buf);
 const relay = location.origin;
 const rpId = location.hostname;
 
-// ---- 载入进度（R175）：状态机在 portal.mjs，这里接到真实的下载、清理、通行密钥和网页节点核心。 ----
+// ---- 载入进度（R179）：状态机在 portal.mjs，这里接到真实的下载、清理、通行密钥和网页节点核心。 ----
 
 const now = () => performance.now();
 let progress = createProgress(LOGIN_STEPS);
@@ -156,7 +157,7 @@ async function attemptLogin() {
   }
 }
 
-// ---- 门户（R175）：顶部条、分区（设备 / 收件箱 / 文件 / 本机硬件）、有效期、退出并清理。 ----
+// ---- 门户（R179）：顶部条、分区（设备 / 收件箱 / 文件 / 本机硬件）、有效期、退出并清理。 ----
 
 let sections = null;
 let portalSection = "devices";
@@ -734,20 +735,35 @@ async function workspaces(session) {
       li.innerHTML = `<span class="name">${escapeHtml(w.name)}</span><span class="muted">${escapeHtml(w.device)}</span>`;
       const open = document.createElement("button");
       open.textContent = "浏览";
-      open.onclick = () => browse(session, w.name, "");
+      open.onclick = () => browse(session, w.name, "", w.device);
       li.append(open);
       list.append(li);
     }
   } catch (e) { fail(e); }
 }
 
-async function browse(session, ws, path) {
+// R178：当前目录的上传入口（逻辑在 upload.mjs）；同一目录刷新列表时保留进度行。
+let uploadMount = null;
+function uploadHere(session, ws, path, device) {
+  const key = `${ws}:/${path}`;
+  if (uploadMount?.key === key) return;
+  uploadMount?.dispose();
+  const touch = matchMedia("(pointer: coarse)").matches || navigator.maxTouchPoints > 0;
+  uploadMount = mountUpload(document, $("files-upload"), session, {
+    ws, dir: path, device, touch, win: window, dropTarget: $("files"),
+    onCommitted: () => browse(session, ws, path, device),
+  });
+  uploadMount.key = key;
+}
+
+async function browse(session, ws, path, device = "") {
   $("error").textContent = "";
   show("files");
   $("preview").hidden = true;
   $("files-path").textContent = `${ws}:/${path}`;
   const parent = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
-  $("files-back").onclick = () => (path ? browse(session, ws, parent) : devices(session));
+  $("files-back").onclick = () => (path ? browse(session, ws, parent, device) : (uploadMount?.dispose(), uploadMount = null, devices(session)));
+  uploadHere(session, ws, path, device);
   const list = $("file-list");
   list.innerHTML = "";
   let entries;
@@ -763,7 +779,7 @@ async function browse(session, ws, path) {
     const info = document.createElement("span");
     info.className = "muted";
     info.textContent = e.kind === "file" ? humanSize(e.size) : e.kind === "symlink" ? `→ ${e.target}` : "";
-    if (e.kind === "dir") a.onclick = (ev) => { ev.preventDefault(); browse(session, ws, full); };
+    if (e.kind === "dir") a.onclick = (ev) => { ev.preventDefault(); browse(session, ws, full, device); };
     else if (e.kind === "file") a.onclick = (ev) => { ev.preventDefault(); preview(session, ws, full, e.name); };
     else a.onclick = (ev) => ev.preventDefault();
     li.append(a, info);
@@ -1131,7 +1147,7 @@ function triggerBlobDownload(data, mime, name) {
   setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 
-// 访客分享（R175 载入进度）：核心下载 → 准备本机 → 连接中继 → 打开分享。连中继失败停在进度里可重试；
+// 访客分享（R179 载入进度）：核心下载 → 准备本机 → 连接中继 → 打开分享。连中继失败停在进度里可重试；
 // 分享本身的结局（过期、撤销、无权）仍按分享页的说明显示。
 async function openShare(link) {
   if (shareCleanup) {

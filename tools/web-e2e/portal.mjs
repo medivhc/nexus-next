@@ -1,11 +1,11 @@
-// 网页门户外框（R175）的浏览器端到端检查：真实 Chromium + 虚拟认证器 + 两台设备的常驻程序（laptop 是开发用锚点，home 只以它为中继）。
-// F175-1 六步载入进度（限速下核心下载有字节与百分比）→ F175-2 中继连不上停在“连接中继”、原因与重试 →
-// F175-3 手机分段标签 / 桌面左侧导航、各分区入口可达、设备卡片不编造测量 → 到期前提示 →
-// F175-4 退出并清理（离开会话、注销转发程序、清空存储、回到登录）→ F175-5 访客分享页的载入进度。
+// 网页门户外框（R179）的浏览器端到端检查：真实 Chromium + 虚拟认证器 + 两台设备的常驻程序（laptop 是开发用锚点，home 只以它为中继）。
+// F179-1 六步载入进度（限速下核心下载有字节与百分比）→ F179-2 中继连不上停在“连接中继”、原因与重试 →
+// F179-3 手机分段标签 / 桌面左侧导航、各分区入口可达、设备卡片不编造测量 → 到期前提示 →
+// F179-4 退出并清理（离开会话、注销转发程序、清空存储、回到登录）→ F179-5 访客分享页的载入进度。
 //
 // 用法：node portal.mjs --nexus <nexus 可执行文件> --dist <web/dist> [--chrome <路径>] [--page-port 8100] [--shots <截图目录>]
 //
-// covers: R175
+// covers: R179
 import { chromium } from "playwright-core";
 import { spawn, execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync } from "node:fs";
@@ -128,7 +128,7 @@ try {
   }
   const bootLog = (page) => page.evaluate(() => window.__boot);
 
-  // ---- F175-1：手机视口，限速下打开页面 ----
+  // ---- F179-1：手机视口，限速下打开页面 ----
   const phone = await newPage(phoneOpts);
   await enrollIn(phone.page, "phone");
   // 每秒约 1.5 MB：核心下载持续一两秒，能看到中间的字节与百分比。
@@ -155,9 +155,9 @@ try {
   if (!relayRow || relayRow.detail !== `经 localhost:${opt["page-port"]}`) throw new Error(`连接中继没有显示经哪个锚点：${JSON.stringify(relayRow)}`);
   const elapsed = await phone.page.textContent("#boot .boot-elapsed");
   if (!/^已用 \d+\.\d 秒$/.test(elapsed)) throw new Error(`已用时间：${elapsed}`);
-  log(`F175-1 六步进度：核心下载 ${core.at(-1).bytes}，${relayRow.detail}，${elapsed}`);
+  log(`F179-1 六步进度：核心下载 ${core.at(-1).bytes}，${relayRow.detail}，${elapsed}`);
 
-  // ---- F175-3（手机）：分段标签、设备卡片、各分区 ----
+  // ---- F179-3（手机）：分段标签、设备卡片、各分区 ----
   const nav = phone.page.locator("#portal-nav");
   const navBox = await nav.boundingBox();
   const navDir = await nav.evaluate((e) => getComputedStyle(e).display);
@@ -184,7 +184,7 @@ try {
   }
   await shot(phone.page, "phone-hardware");
   await phone.page.tap("[data-nav='devices']");
-  log(`F175-3 手机：分段标签、卡片（${pathText}、RTT 未测）、各分区可达`);
+  log(`F179-3 手机：分段标签、卡片（${pathText}、RTT 未测）、各分区可达`);
 
   // 收件箱待办数：agent 命中 ask 时标出 1。
   const { credential } = nexus("laptop", ["agent", "issue", "--label", "ci", "--ttl", "1h", "--ask", "term.exec@home", "--json"]);
@@ -200,13 +200,13 @@ try {
   await phone.page.tap("[data-nav='devices']");
   log("收件箱待办数：出现 1、处理后消失");
 
-  // 先进终端：F175-4 要验证退出时离开会话。
+  // 先进终端：F179-4 要验证退出时离开会话。
   await card.locator(".open-terminal").tap();
   await phone.page.tap(".term-picker #term-open", { timeout: 20000 });
   const sessionsOf = () => nexus("home", ["session", "ls", "home", "--json"]).sessions || [];
   await waitFor("终端连上", () => sessionsOf().find((s) => s.name === "main")?.clients === 1, 20000);
 
-  // ---- F175-5：访客分享页的载入进度（另一个浏览器，没有登录） ----
+  // ---- F179-5：访客分享页的载入进度（另一个浏览器，没有登录） ----
   const share = nexus("home", ["share", "create", "--terminal", "main", "--ttl", "1h", "--json"]);
   const guest = await newPage(desktopOpts);
   await guest.page.goto(share.url);
@@ -216,13 +216,13 @@ try {
     if (!g.some((r) => r.step === id && r.state === "done")) throw new Error(`访客进度缺少 ${id}：${JSON.stringify(g)}`);
   }
   if (g.some((r) => ["passkey", "login", "devices"].includes(r.step))) throw new Error("访客分享不应有通行密钥/登录设备步骤");
-  log("F175-5 访客分享：核心下载 → 准备本机 → 连接中继 → 打开分享");
+  log("F179-5 访客分享：核心下载 → 准备本机 → 连接中继 → 打开分享");
   // 访客离开页面（只读查看主动离开），之后终端上只剩手机这一个客户端。
   await guest.page.goto("about:blank");
   await guest.context.close();
   await waitFor("访客离开", () => sessionsOf().find((s) => s.name === "main")?.clients === 1, 20000);
 
-  // ---- F175-4：退出并清理 ----
+  // ---- F179-4：退出并清理 ----
   await phone.page.evaluate(async () => {
     localStorage.setItem("left", "1");
     sessionStorage.setItem("left", "1");
@@ -249,7 +249,7 @@ try {
   if (Object.values(stored).some((v) => v)) throw new Error(`退出后浏览器里还有：${JSON.stringify(stored)}`);
   if ((await phone.page.textContent("#who")) !== "" || await phone.page.isVisible("#logout")) throw new Error("退出后顶部条仍显示登录信息");
   if (await phone.page.isVisible("#device-list li")) throw new Error("退出后不应看到设备");
-  log(`F175-4 退出并清理：${leftMs} 毫秒内离开会话、注销转发程序、清空存储、回到登录`);
+  log(`F179-4 退出并清理：${leftMs} 毫秒内离开会话、注销转发程序、清空存储、回到登录`);
 
   // 退出后可以重新登录。
   await phone.page.tap("#login-go");
@@ -271,7 +271,7 @@ try {
   log(`到期前提示：${warn}`);
   await phone.context.close();
 
-  // ---- F175-2：中继连不上，停在“连接中继”，重试后继续（桌面视口） ----
+  // ---- F179-2：中继连不上，停在“连接中继”，重试后继续（桌面视口） ----
   const desk = await newPage(desktopOpts);
   await enrollIn(desk.page, "desk");
   let blockRelay = true;
@@ -292,9 +292,9 @@ try {
   blockRelay = false;
   await failed.locator(".boot-retry").click();
   await desk.page.waitForSelector("#device-list li", { timeout: 30000 });
-  log(`F175-2 中继连不上：停在连接中继（${reason.trim()}），重试后登录成功`);
+  log(`F179-2 中继连不上：停在连接中继（${reason.trim()}），重试后登录成功`);
 
-  // ---- F175-3（桌面）：左侧导航 ----
+  // ---- F179-3（桌面）：左侧导航 ----
   const dnav = desk.page.locator("#portal-nav");
   const dBox = await dnav.boundingBox();
   if (dBox.x > 2 || dBox.width > 260 || dBox.height < 600) throw new Error(`桌面应为左侧导航：${JSON.stringify(dBox)}`);
@@ -308,7 +308,7 @@ try {
     await desk.page.waitForSelector(`#panel-${id}`, { state: "visible" });
   }
   await shot(desk.page, "desktop-hardware");
-  log("F175-3 桌面：左侧导航、各分区可达");
+  log("F179-3 桌面：左侧导航、各分区可达");
   await desk.context.close();
 
   console.log(JSON.stringify({ result: "通过", shots }));

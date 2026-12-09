@@ -1,6 +1,6 @@
-// 网页门户外框（R175）的页面逻辑单元测试：载入进度、分区、有效期、设备卡片。
+// 网页门户外框（R179）的页面逻辑单元测试：载入进度、分区、有效期、设备卡片。
 // 运行方式：node --test web/portal.test.mjs
-// covers: R175
+// covers: R179
 import test from "node:test";
 import assert from "node:assert/strict";
 import {

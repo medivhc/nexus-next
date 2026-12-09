@@ -315,7 +315,7 @@ impl IrohTransport {
     #[cfg(target_arch = "wasm32")]
     fn sync_health(&self) {}
 
-    /// 等到连上至少一个中继（网页节点的载入进度用，R175）。超时由调用方决定。
+    /// 等到连上至少一个中继（网页节点的载入进度用，R179）。超时由调用方决定。
     pub async fn relay_online(&self) {
         self.ep.online().await
     }

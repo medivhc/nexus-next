@@ -71,34 +71,34 @@
 
 未覆盖：真实手机浏览器与真实通行密钥（BLOCKED(real-device)）；与 19.22–19.25 旧二进制混跑（NOT_RUN）；需签名单在页面上的显示只有单元测试与场景（`signature_required`）覆盖，浏览器里未构造签名单。
 
-# 第三批：R174 上传、R175 美化与载入进度
+# 第三批：R178 上传、R179 美化与载入进度
 
 ## 设计稿（Stitch，统一设计系统）
 
 | 屏幕 ID | 内容 | R |
 | --- | --- | --- |
-| `7b06037cd508489a8af45926f8e1775e` | 手机：载入进度（六步、字节进度、失败与重试）、登录、首页（分段标签、设备卡片、本机硬件） | R175 |
-| `98d8da959dd34c14ad58cf01f012365c` | 桌面：顶部条与左侧窄导航、设备卡片网格、收件箱摘要、文件与拖拽上传（进度、已提交版本） | R174、R175 |
+| `7b06037cd508489a8af45926f8e1775e` | 手机：载入进度（六步、字节进度、失败与重试）、登录、首页（分段标签、设备卡片、本机硬件） | R179 |
+| `98d8da959dd34c14ad58cf01f012365c` | 桌面：顶部条与左侧窄导航、设备卡片网格、收件箱摘要、文件与拖拽上传（进度、已提交版本） | R178、R179 |
 
 差异：稿里设备卡片有 RTT 等测量字段，网页节点没有实测时只显示“未测”，不编造；登录有效期按 R31 实际值显示。
 
 ## 功能点
 
-### R174
-- F174-1 Given 通行密钥有 `drive.write@<存储>/drive/notes`，When 在 notes/ 上传 a.txt，Then 页面显示进度并“已提交 · 版本 xxxxxxxx”，另一台设备 `drive sync notes` 后读到相同内容，`drive log` 有“网页上传：a.txt”。
-- F174-2 没有写授权：不显示上传入口并说明；直接调用被拒（denied）且存储设备审计有记录。
-- F174-3 同名文件：提示覆盖；覆盖后历史保留旧版本。
-- F174-4 存储设备上有更新提交：自动取回重试一次成功；人为制造持续冲突时失败并说明，不覆盖。
-- F174-5 超过 100 MB 在本地拒绝，不发请求；中途断线提交不生效。
+### R178
+- F178-1 Given 通行密钥有 `drive.write@<存储>/drive/notes`，When 在 notes/ 上传 a.txt，Then 页面显示进度并“已提交 · 版本 xxxxxxxx”，另一台设备 `drive sync notes` 后读到相同内容，`drive log` 有“网页上传：a.txt”。
+- F178-2 没有写授权：不显示上传入口并说明；直接调用被拒（denied）且存储设备审计有记录。
+- F178-3 同名文件：提示覆盖；覆盖后历史保留旧版本。
+- F178-4 存储设备上有更新提交：自动取回重试一次成功；人为制造持续冲突时失败并说明，不覆盖。
+- F178-5 超过 100 MB 在本地拒绝，不发请求；中途断线提交不生效。
 
-### R175
-- F175-1 打开页面显示六步载入进度，核心下载显示字节和百分比，完成后进入登录/首页。
-- F175-2 中继连不上时停在“连接中继”并显示原因与「重试」，重试成功后继续。
-- F175-3 手机视口为分段标签、桌面为左侧导航，所有既有功能入口仍可达（现有浏览器 E2E 全部通过）。
-- F175-4 「退出并清理」后回到登录页，页面存储为空、转发程序已注销。
-- F175-5 访客分享页显示载入进度。
+### R179
+- F179-1 打开页面显示六步载入进度，核心下载显示字节和百分比，完成后进入登录/首页。
+- F179-2 中继连不上时停在“连接中继”并显示原因与「重试」，重试成功后继续。
+- F179-3 手机视口为分段标签、桌面为左侧导航，所有既有功能入口仍可达（现有浏览器 E2E 全部通过）。
+- F179-4 「退出并清理」后回到登录页，页面存储为空、转发程序已注销。
+- F179-5 访客分享页显示载入进度。
 
-### R175 验收记录（分支 `r175`，基线 `434bf8e`，2026-12-09，云端 Linux x86_64 容器，Chromium 1243 无头）
+### R179 验收记录（分支 `r175`，基线 `434bf8e`，2026-12-09，云端 Linux x86_64 容器，Chromium 1243 无头）
 
 实现：页面逻辑在 `web/portal.mjs`（进度状态机、分区、有效期、设备卡片模型、按块下载），`app.js` 挂接；`index.html`/`app.css` 按统一设计系统重做。
 网页节点核心只加了可选回调：`Browser.login(..., on_stage)`、`Browser.open_share(link, on_stage)` 在连接中继（带中继地址）和连上之后各通知一次；
@@ -110,7 +110,7 @@
 | 仓库检查 | `python3 tools/check.py`；`--self-test` | PASS |
 | Rust | `cargo clippy --locked -p nexus-web -p nexus-fabric-iroh -- -D warnings`；wasm32 目标 `cargo clippy -p nexus-web`；`cargo test -p nexus-web`；`bash tools/build-web.sh --check` | PASS |
 | 页面完整构建 | `bash tools/build-web.sh`（wasm-bindgen 0.2.130、binaryen 123） | PASS；wasm gzip 1254 KB（R169 记录为 1243 KB，+11 KB 来自等中继连上）；`run.mjs` 的预算检查 1 297 535 字节 ≤ 1.25 MB，余量约 13 KB |
-| F175-1～5 产品路径 | `node tools/web-e2e/portal.mjs`（真实常驻程序 laptop 锚点 + home；390×844 触屏与 1440×900 两个视口；虚拟认证器） | PASS(chromium)，最终代码连续 2 次：限速 1.5 MB/s 下核心下载出现中间百分比与“x MB / 2.86 MB”，六步依次进行中→完成，连接中继显示“经 localhost:8100”，已用 2.5–2.9 秒；手机为顶部分段标签、卡片“在线 / 经中继 / RTT 未测”、页面不被撑宽、四个分区可达；agent 命中 ask 时收件箱角标 1 与摘要卡出现，拒绝后消失；访客分享四步完成且没有通行密钥步骤；退出并清理 122–128 毫秒内设备上的终端客户端离开、localStorage/sessionStorage/cookie/IndexedDB/Cache/转发程序全空、顶部条清空、可再次登录；把页面时钟拨到到期前 4 分钟后出现“登录还有 5 分钟到期”提示；拦截中继 WebSocket 后停在“连接中继”（“连接中继超时（15 秒）：Failed to connect to relay server”），之后两步仍为等待，放开后「重试」登录成功；桌面为左侧导航（宽 ≤ 260、在设备列表左边）且顶部条显示经锚点路径 |
+| F179-1～5 产品路径 | `node tools/web-e2e/portal.mjs`（真实常驻程序 laptop 锚点 + home；390×844 触屏与 1440×900 两个视口；虚拟认证器） | PASS(chromium)，最终代码连续 2 次：限速 1.5 MB/s 下核心下载出现中间百分比与“x MB / 2.86 MB”，六步依次进行中→完成，连接中继显示“经 localhost:8100”，已用 2.5–2.9 秒；手机为顶部分段标签、卡片“在线 / 经中继 / RTT 未测”、页面不被撑宽、四个分区可达；agent 命中 ask 时收件箱角标 1 与摘要卡出现，拒绝后消失；访客分享四步完成且没有通行密钥步骤；退出并清理 122–128 毫秒内设备上的终端客户端离开、localStorage/sessionStorage/cookie/IndexedDB/Cache/转发程序全空、顶部条清空、可再次登录；把页面时钟拨到到期前 4 分钟后出现“登录还有 5 分钟到期”提示；拦截中继 WebSocket 后停在“连接中继”（“连接中继超时（15 秒）：Failed to connect to relay server”），之后两步仍为等待，放开后「重试」登录成功；桌面为左侧导航（宽 ≤ 260、在设备列表左边）且顶部条显示经锚点路径 |
 | 负向验证 | 退出时立即释放登录对象（`session.free()`）的版本 | `portal.mjs` 失败：“退出 13890 毫秒后才离开会话：不是主动离开”（设备靠 15 秒无心跳才判定）；改为离开后 3 秒再释放后通过 |
 | 既有浏览器 E2E（按分区导航更新了选择器：收件箱、文件、本机硬件需先点分区） | `node tools/web-e2e/run.mjs --sshd …test_sshd`（1280×720 桌面布局）；`mobile-terminal.mjs`；`inbox.mjs` | PASS(chromium)：run.mjs 全部步骤含 SSH 分享与体积预算，登录 355 毫秒、点登录到提示符 728 毫秒；mobile-terminal 与 inbox 全部通过 |
 
@@ -121,8 +121,39 @@
 - 设备卡片：稿里的 RTT 数值、“最后在线 3 小时前”网页节点拿不到，RTT 一律显示虚线“RTT 未测”；状态只分在线 / 连不上 / 状态未知（无授权或其他错误），连不上不写成“离线”（查询失败不等于设备离线）；路径为直连 / 经中继 / 路径未知。
 - 服务入口按现有实现：HTTP 服务是“名称 ↗”链接、VNC 是“名称（远程桌面）”按钮，放在卡片中部；稿里“无可用服务”的空态没有单独文案（没有服务时不显示这一行）。
 - 手机顶部条：稿里把标签、有效期、退出放在一张卡片里，实现放在顶部条（窄屏隐藏“Nexus”字样）；稿里底部的 Android 五标签不属于网页门户，未实现。
-- 桌面：稿里“文件与工作区笔记”与收件箱摘要并排在设备页；实现里设备页下方只有收件箱摘要（有待办或会话时出现），文件在“文件”分区（R174 的上传在那里接入）。
+- 桌面：稿里“文件与工作区笔记”与收件箱摘要并排在设备页；实现里设备页下方只有收件箱摘要（有待办或会话时出现），文件在“文件”分区（R178 的上传在那里接入）。
 - 载入进度：通行密钥验证需要用户点按钮，所以前两步完成后先显示登录卡片，点了再回到进度；重试连接中继或登录设备时要重新验证通行密钥（每个临时身份只能登录一次）。已用时间不计等用户点按钮的时间。
 - 失败时“查看原因”按钮没有做：原因直接写在失败的那一步里。
 
 未覆盖：真实手机浏览器、真实通行密钥与真实网络（BLOCKED(real-device)）；12 小时到期本身没有等待（只拨了页面时钟）；“浏览器不支持通行密钥”的失败文案只有单测；中继失败以浏览器内拦截 WebSocket 模拟，未用真实断网；深色主题未截图核对。
+
+## 验收记录（第三批）
+
+### R178（分支 `r174`，基线 `434bf8e`，2026-12-09，云端 Linux x86_64 容器，Chromium 1243 无头）
+
+实现：网页节点核心 `WebNode::drive_upload`（`crates/nexus-web-core/src/upload.rs`）在浏览器里切块、生成文件清单、目录和提交
+（说明“网页上传：<文件名>”，设备名为通行密钥标签，父提交为存储设备的头），用已有的 `DriveHave` + `DrivePush` 推送，
+**协议不变（仍为 19.26，未升 WIRE_MINOR）**；存储设备原有的 `drive.write@<存储设备>/drive/<工作区>` 判定已覆盖网页登录（`check_web`），运行时未改。
+被拒（别处有更新提交）时取回新头、在其上重新生成，重试一次；仍被拒返回 `InvalidState`“刚被别处修改…没有覆盖”。
+同名且未要求覆盖返回 `Exists`，不提交；目录不能被文件覆盖。100 MB 上限在任何请求之前检查。
+上传入口的判定：打开目录时发一个空的 `DriveHave`（与推送同一项授权、不传内容），被拒（Denied）就不显示入口并说明需要的 `--grant`；存储设备对每次判定记审计（允许/拒绝各一条）。
+中途断开/离开页面：存储设备只在收齐对象且新头是当前头的后代时移动头，不留半个提交（已收到的对象成为无引用对象，不可见）。
+页面逻辑在 `web/upload.mjs`，`app.js`/`index.html`/`app.css` 只加了文件分区里的挂接与上传行样式。
+
+| 项 | 命令 | 结果 |
+| --- | --- | --- |
+| F178-1…5 场景（仿真 + 真实后端各 4 个） | `cargo test -p nexus-cli --test web_upload` | PASS(sim)、PASS(real，本机回环常驻程序)；负向验证：把重试次数改成 0 时 `web_upload_retries_once_and_never_overwrites_newer_commits` 的 sim/real 均失败 |
+| 回归 | `cargo test -p nexus-cli --test web_drive --test web_inbox`；`cargo test -p nexus-web-core` | PASS |
+| 页面逻辑 | `node --test web/*.test.mjs`（新增 `web/upload.test.mjs` 7 项：本地上限与文件名、超限不读不发、覆盖/取消、失败说明不生效、无授权隐藏入口、进度行/版本/串行/拖拽、触屏拍照入口） | PASS（67/67） |
+| 门禁 | `python3 tools/check.py`、`--self-test`；clippy `-D warnings`（nexus-web-core、nexus-testkit、nexus-web 原生 `--all-targets`，nexus-web wasm32，nexus-cli `--test web_upload`）；`bash tools/build-web.sh --check` | PASS（wasm32 clippy 只有 vendored noq-udp 既有警告） |
+| 页面完整构建 | `bash tools/build-web.sh`（wasm-bindgen 0.2.130、binaryen 123） | PASS；wasm gzip 1276 KB |
+| 产品路径 | `node tools/web-e2e/upload.mjs --nexus <debug nexus> --dist web/dist --chrome /opt/pw-browsers/chromium-1243/chrome-linux64/chrome`：真实 laptop（开发锚点）+ home（存储设备）常驻程序，无头 Chromium、虚拟认证器。登录 → 文件 → 浏览 notes → 「上传」选 a.txt → 行显示“已提交 · 版本 xxxxxxxx”、进度 100%、列表刷新、home 的头与页面版本一致 → laptop `drive sync` 后内容逐字节相同、`drive log` 顶部“网页上传：a.txt”、设备 phone → 同名：行内“覆盖 / 取消”，取消不提交，覆盖后新内容、`--at <旧版本>` 读到旧内容 → 拖拽到目录区上传 → 100 MB + 1 字节本地拒绝、home 无新的 drive.write 审计且头不变 → 只读通行密钥（手机视口）不显示上传入口、说明 `drive.write@home/drive/notes`、home 审计有 reader 的拒绝 | PASS(chromium)，连续 3 次；首次运行发现 `.upload-bar` 的 `display:flex` 盖过 `hidden`（无授权仍显示入口），已加 `#files-upload [hidden]` 修复后通过 |
+| 既有 L4 收件箱 | `node tools/web-e2e/inbox.mjs …` | PASS(chromium) |
+
+未覆盖：
+
+- 真实手机浏览器的拍照/相册选择与真实通行密钥 `BLOCKED(real-device)`；触屏「拍照」入口（`accept="image/*" capture="environment"`）只有单元测试。
+- 浏览器里的中途断线/离开页面 `NOT_RUN`：由场景 `web_upload_rejects_big_files_locally_and_leaves_no_partial_commit`（上传到 1 MB 时丢弃，头不变、无半个文件、之后重传成功）覆盖到网页节点核心。
+- 持续冲突（F178-4）只在场景里制造；浏览器产品路径没有构造并发提交。
+- 浏览器内 100 MB 上传的耗时与内存（wasm 里文件内容约一份拷贝）未测量。
+- `drive_can_write` 每次打开目录都在存储设备上记一条审计（允许或拒绝）；如需减少，需另立协议改动（例如登录时下发授权摘要）。

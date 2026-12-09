@@ -88,7 +88,7 @@ impl<T: Transport> WebNode<T> {
 
     /// 工作区所在的存储设备和它的头（没有提交时为 `None`）。不在任何能读的存储设备上时：
     /// 存储设备不让读就是没有授权，否则是不存在。
-    async fn drive_head(&self, ws: &str) -> Result<(String, Option<Hash>), WireError> {
+    pub(crate) async fn drive_head(&self, ws: &str) -> Result<(String, Option<Hash>), WireError> {
         if !nexus_drive_core::path::valid_workspace(ws) {
             return Err(invalid(format!("工作区名不合法：{ws}")));
         }
@@ -145,7 +145,7 @@ impl<T: Transport> WebNode<T> {
     }
 
     /// 一个对象（提交、目录、文件清单）：先看缓存。对象按哈希寻址，不会变。
-    async fn drive_object(&self, device: &str, ws: &str, h: Hash) -> Result<Vec<u8>, WireError> {
+    pub(crate) async fn drive_object(&self, device: &str, ws: &str, h: Hash) -> Result<Vec<u8>, WireError> {
         if let Some(b) = self.drive_cache().borrow().get(&h) {
             return Ok(b.clone());
         }
