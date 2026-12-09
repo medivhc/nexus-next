@@ -633,6 +633,55 @@ async fn http_exchange(
     Err(last_err.unwrap_or_else(|| io::Error::other("发现服务不可用")))
 }
 
+/// 推送唤醒（R136）：向 UnifiedPush 推送地址 POST 不透明的唤醒内容，返回 HTTP 状态码。
+/// 只接受 https；回环地址上的明文 http 只在测试里（环境变量 `NEXUS_PUSH_ALLOW_LOOPBACK_HTTP=1`）允许，
+/// 免得审批设备借推送让本机向自己的本地服务发请求。请求只带 Host、TTL、Urgency、内容类型与长度，
+/// 不带 User-Agent、设备名或任何业务信息；不跟随重定向、不重试（推送丢失不改变授权结果）。
+pub(crate) async fn push_post(endpoint: &str, tls: &rustls::ClientConfig, body: Vec<u8>) -> io::Result<u16> {
+    let invalid_url = || io::Error::new(io::ErrorKind::InvalidInput, "推送地址无效");
+    let url = Url::parse(endpoint).map_err(|_| invalid_url())?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(invalid_url());
+    }
+    let host = match url.host().ok_or_else(invalid_url)? {
+        url::Host::Ipv6(ip) => ip.to_string(),
+        host => host.to_string(),
+    };
+    let loopback = host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    match url.scheme() {
+        "https" => {}
+        "http" if loopback && std::env::var_os("NEXUS_PUSH_ALLOW_LOOPBACK_HTTP").is_some_and(|v| v == "1") => {}
+        "http" => return Err(io::Error::new(io::ErrorKind::InvalidInput, "推送地址必须是 https（明文 http 只在测试里允许）")),
+        _ => return Err(invalid_url()),
+    }
+    let port = url.port_or_known_default().ok_or_else(invalid_url)?;
+    let target = &url[Position::BeforePath..Position::AfterQuery];
+    let request = Request::builder()
+        .method("POST")
+        .uri(if target.is_empty() { "/" } else { target })
+        .header(HOST, &url[Position::BeforeHost..Position::AfterPort])
+        .header(CONTENT_TYPE, "application/octet-stream")
+        .header("ttl", "60")
+        .header("urgency", "high")
+        .header(CONNECTION, "close")
+        .body(Full::new(Bytes::from(body)))
+        .map_err(io::Error::other)?;
+    tokio::time::timeout(CLIENT_TIMEOUT, async {
+        let stream = TcpStream::connect((host.as_str(), port)).await?;
+        if url.scheme() == "http" {
+            return exchange_request(stream, request).await;
+        }
+        let mut tls = tls.clone();
+        tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let server_name = rustls_pki_types::ServerName::try_from(host).map_err(|_| invalid_url())?;
+        let stream = tokio_rustls::TlsConnector::from(Arc::new(tls)).connect(server_name, stream).await?;
+        exchange_request(stream, request).await
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "推送中继请求超时"))?
+    .map(|(status, _)| status)
+}
+
 fn net_hex(network_id: PublicKey) -> String {
     NodeId(network_id.0).to_string()
 }

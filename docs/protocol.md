@@ -150,6 +150,20 @@ M7.1 起，同一协议主版本内的任何两个版本互相连得上（R65）
 `max_ms` 只对录音有意义（1–30 秒，0 为默认 10 秒）。旧设备回应 `UnsupportedVersion`：调用方说明“请升级手机”，不退回任何别的方式。
 本机控制通道追加 `CtlRequest::SensorCapture`、`SensorStatus`、`SensorSet`、`SensorHostPoll`、`SensorHostFulfil` 与对应回应（后四个 agent 不能用）。
 
+### 19.25：审批与询问的推送唤醒（R136）
+
+请求末尾（`WasmPad17` 之后）追加 `PushWakeRegister { endpoint: String, handle: String }` 与 `PushWakeUnregister`
+（都 `cfg(not(wasm32))`，网页节点多两个占位 `WasmPad18`、`WasmPad19`），回应 `Ok`。只接受设备身份，且发来的设备须是接收方的审批设备
+（管理设备，或接收方 `set-approver` 打开的设备；判定与 `ApprovalList` 相同，被拒的登记记审计 `approval.push.register`）。
+`endpoint` 是 UnifiedPush 推送地址：只接受 `https://`（明文 `http://` 只接受回环地址，且发送方只在测试开关 `NEXUS_PUSH_ALLOW_LOOPBACK_HTTP=1` 下真正发送），不带账号，最长 512 字符；
+`handle` 是 32 字节随机数的十六进制（64 个小写字符）。同一设备再登记即替换；`PushWakeUnregister` 删除登记。
+接收方之后有命中 `ask` 的审批单（按次审批单除外）或给本人的问题（`--to` 时只对那一台）时，向 `endpoint` POST `handle` 本身
+（`Content-Type: application/octet-stream`、`TTL: 60`、`Urgency: high`，不带 User-Agent），不重试、不跟随重定向；
+回应 404/410 时删除登记。发送前再核对审批资格，资格已撤销或设备不在名册里就删除登记。推送失败不影响审批单。
+旧设备回应 `UnsupportedVersion`：手机一侧说明“版本较旧，不支持推送唤醒”，那台设备照常只在 App 运行时被轮询。
+本机控制通道追加 `CtlRequest::PushStatus`、`PushSet { endpoint: Option<String> }`、`PushWake { message }` 与
+`CtlResponse::PushStatus(PushStatus)`、`PushWoken { known, node }`（agent 都不能用）。
+
 ### 19.17：多端口服务组（R159）
 
 请求末尾追加 `SvcGroups`（授权同 `SvcList`，即 `node.info`；回应 `SvcGroups(Vec<ServiceGroupInfo>)`，只含调用者有 `svc.connect@<设备>/svc/<组>` 的组，不含发布方本机地址）、

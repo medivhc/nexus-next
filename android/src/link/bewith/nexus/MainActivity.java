@@ -1388,6 +1388,14 @@ public class MainActivity extends Activity {
             }
         }).setContentDescription("r166_entry");
         security.addView(agentSecurityRow);
+        // R136：审批与询问的推送唤醒（UnifiedPush）。
+        LinearLayout pushRow = new LinearLayout(this);
+        makeActionBtn(pushRow, "推送唤醒", COLOR_CARD, COLOR_TEXT, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                startActivity(new Intent(MainActivity.this, PushWakeActivity.class));
+            }
+        }).setContentDescription("r136_entry");
+        security.addView(pushRow);
         securityContent = new FrameLayout(this);
         security.addView(securityContent, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));

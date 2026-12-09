@@ -11,7 +11,9 @@ pub use nexus_web_core;
 pub use nexus_cli::Output;
 
 use nexus_cli::{load_agent, parse, run_client, ssh, ssh_args, ssh_fail, Captured, Ctl, Sink, SshArgs, EXIT_USAGE};
-pub use nexus_fabric_sim::{sim_discovery_reset, sim_discovery_set_offline};
+pub use nexus_fabric_sim::{
+    sim_discovery_reset, sim_discovery_set_offline, sim_push_received, sim_push_reset, sim_push_set_offline, sim_push_set_status,
+};
 use nexus_fabric_sim::SimTransport;
 use nexus_runtime::{ctl_session, load_or_create_device_key, CtlCall, CtlClient, Node, ProxyStream};
 use nexus_sys_sim::{SimClock, SimDisk, SimServices, SimSystem};
@@ -1768,6 +1770,7 @@ where
     Fut: Future<Output = ()> + 'static,
 {
     sim_discovery_reset();
+    sim_push_reset();
     let mut builder = turmoil::Builder::new();
     builder
         .rng_seed(seed)
@@ -1940,6 +1943,8 @@ impl RealWorld {
             .env("PS1", "$ ")
             // 一台机器上的几个节点：serve_public 的「外面」就是本机网卡地址，出口要能连到（R102 默认不连）。
             .env("NEXUS_EXIT_TO_OWN_ADDRESSES", "1")
+            // 推送唤醒（R136）的假推送中继在本机回环上，用明文 http。
+            .env("NEXUS_PUSH_ALLOW_LOOPBACK_HTTP", "1")
             .env_remove("ENV")
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())

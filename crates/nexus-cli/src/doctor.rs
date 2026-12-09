@@ -82,6 +82,8 @@ pub struct DoctorSnapshot {
     pub recovery: Option<nexus_wire::RecoveryReadiness>,
     /// 管理设备上恢复分片的就位情况（R162）；不是管理设备时为空。
     pub recovery_shares: Option<nexus_wire::recovery_shares::RecoverySharesStatus>,
+    /// 推送唤醒（R136）的状态；常驻程序不支持时为空。
+    pub push: Option<nexus_wire::PushStatus>,
     /// 本机网段自检（R149）：与 Nexus 网段重叠的其他接口和路由。
     pub local_network: Option<Result<LocalNetworkReport, String>>,
 }
@@ -173,9 +175,63 @@ pub fn evaluate(snap: &DoctorSnapshot) -> DoctorReport {
     if let Some(st) = snap.recovery_shares.as_ref().filter(|st| st.admin) {
         checks.push(check_recovery_shares(st));
     }
+    if let Some(p) = &snap.push {
+        checks.extend(check_push(p));
+    }
     checks.push(check_tun_net(&snap.local_network));
 
     finish(checks)
+}
+
+/// 推送唤醒（R136）：最近一次推送失败为警告（推送不可用，但审批结果不变）；审批设备没登记推送只是提示。
+/// 没有任何审批设备、本机也没打开推送时不出现。
+fn check_push(p: &nexus_wire::PushStatus) -> Vec<CheckItem> {
+    let official = if p.official_relay_deployed { "" } else { "；官方推送中继未部署，线上默认不可用，需自建 UnifiedPush 服务器（例如 ntfy）" };
+    let mut checks = Vec::new();
+    for t in &p.targets {
+        let name = format!("push:{}", t.device);
+        match &t.last {
+            Some(l) if !l.ok => checks.push(CheckItem::warn(
+                name,
+                format!(
+                    "推送不可用：最近一次发给审批设备 {} 的推送失败（{}）。审批照常进行：{} 只在 App 运行时收到审批单，没人裁决仍按超时拒绝",
+                    t.device, l.detail, t.device
+                ),
+                format!("检查推送中继 {} 是否可达（自建 ntfy 是否在运行）{official}；或在 {} 上关闭再打开推送唤醒", t.endpoint_host, t.device),
+            )),
+            Some(l) => checks.push(CheckItem::ok(name, format!("审批设备 {} 已登记推送唤醒；{}", t.device, l.detail))),
+            None => checks.push(CheckItem::ok(
+                name,
+                format!("审批设备 {} 已登记推送唤醒（推送中继 {}），还没有发过推送（未测）", t.device, t.endpoint_host),
+            )),
+        }
+    }
+    if !p.approvers_without_push.is_empty() {
+        checks.push(CheckItem::info(
+            "push",
+            format!(
+                "推送不可用：审批设备 {} 没有登记推送唤醒，App 不在运行时收不到审批单和问题（没人裁决按超时拒绝）",
+                p.approvers_without_push.join("、")
+            ),
+            format!("可选：在这些设备上打开推送唤醒（Android：安全设置 → 推送唤醒，需要 UnifiedPush 分发器）{official}"),
+        ));
+    }
+    if p.enabled {
+        let failed: Vec<String> =
+            p.nodes.iter().filter_map(|n| n.error.as_ref().map(|e| format!("{}（{e}）", n.node))).collect();
+        let ok = p.nodes.iter().filter(|n| n.registered).count();
+        let detail = format!("本机已打开推送唤醒（推送中继 {}），在 {ok} 台设备上登记", p.endpoint_host.as_deref().unwrap_or("?"));
+        if failed.is_empty() {
+            checks.push(CheckItem::ok("push:self", detail));
+        } else {
+            checks.push(CheckItem::info(
+                "push:self",
+                format!("{detail}；没登记上：{}", failed.join("、")),
+                "只有本机是其审批设备的设备才接受登记；连不上的设备在名册变化或常驻程序重启后自动补登记",
+            ));
+        }
+    }
+    checks
 }
 
 /// 恢复就绪（R144、R145）：没有确认抄写记为警告，给出与 `nexus status` 相同的下一步。
@@ -545,6 +601,7 @@ pub async fn run<C: Ctl, K: Sink>(ctl: &C, json_out: bool, sink: &mut K) -> i32 
             supervisor: Some(crate::autostart::supervisor()),
             recovery: None,
             recovery_shares: None,
+            push: None,
             local_network: None,
         },
         Ok(st) => {
@@ -594,6 +651,10 @@ pub async fn run<C: Ctl, K: Sink>(ctl: &C, json_out: bool, sink: &mut K) -> i32 
                 Ok(CtlResponse::RecoverySharesStatus(st)) => Some(st),
                 _ => None,
             };
+            let push = match call(ctl, CtlRequest::PushStatus).await {
+                Ok(CtlResponse::PushStatus(p)) => Some(p),
+                _ => None,
+            };
                         let local_network = match call(ctl, CtlRequest::LocalNetwork).await {
                 Ok(CtlResponse::LocalNetwork(l)) => Ok(l),
                 Ok(CtlResponse::Error(e)) => Err(e.message),
@@ -603,6 +664,7 @@ pub async fn run<C: Ctl, K: Sink>(ctl: &C, json_out: bool, sink: &mut K) -> i32 
                         DoctorSnapshot {
                 recovery,
                 recovery_shares,
+                push,
                 local_network: Some(local_network),
                 cli_version: env!("CARGO_PKG_VERSION").to_string(),
                 daemon: Ok(st),
@@ -663,6 +725,7 @@ mod tests {
             supervisor: None,
             recovery: None,
             recovery_shares: None,
+            push: None,
             local_network: Some(Ok(LocalNetworkReport { tun: None, listeners: vec![], notes: vec![], conflicts: vec![] })),
         }
     }
@@ -695,6 +758,7 @@ mod tests {
             supervisor: None,
             recovery: None,
             recovery_shares: None,
+            push: None,
             local_network: None,
         };
         let report = evaluate(&snap);
@@ -934,6 +998,7 @@ mod tests {
             supervisor: None,
             recovery: None,
             recovery_shares: None,
+            push: None,
             local_network: Some(Ok(LocalNetworkReport { tun: None, listeners: vec![], notes: vec![], conflicts: vec![] })),
         };
         let report = evaluate(&snap);
@@ -943,6 +1008,35 @@ mod tests {
     }
 
     // covers: R146
+    #[test]
+    fn push_failure_warns_and_missing_registration_is_a_hint() {
+        use nexus_wire::{PushDelivery, PushStatus, PushTargetInfo};
+        let mut snap = healthy_snapshot();
+        snap.push = Some(PushStatus {
+            enabled: false,
+            endpoint_host: None,
+            nodes: Vec::new(),
+            last_wake: None,
+            targets: vec![PushTargetInfo {
+                device: "phone".into(),
+                endpoint_host: "push.example.org".into(),
+                registered_at: Timestamp(1),
+                last: Some(PushDelivery { at: Timestamp(2), ok: false, detail: "连不上推送中继 push.example.org".into() }),
+            }],
+            approvers_without_push: vec!["tablet".into()],
+            official_relay_deployed: false,
+        });
+        let report = evaluate(&snap);
+        let phone = report.checks.iter().find(|c| c.name == "push:phone").unwrap();
+        assert_eq!(phone.status, CheckStatus::Warn);
+        assert!(phone.detail.contains("推送不可用") && phone.detail.contains("超时拒绝"), "{phone:?}");
+        assert!(phone.suggestion.as_deref().unwrap().contains("官方推送中继未部署"), "{phone:?}");
+        let hint = report.checks.iter().find(|c| c.name == "push").unwrap();
+        assert_eq!(hint.status, CheckStatus::Info);
+        assert!(hint.detail.contains("tablet"), "{hint:?}");
+        assert_eq!(exit_code(&report), 0, "推送不可用不改变退出码");
+    }
+
     #[test]
     fn supervisor_check_is_a_hint_not_a_failure() {
         use crate::autostart::Supervisor;

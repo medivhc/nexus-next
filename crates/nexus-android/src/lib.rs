@@ -13,6 +13,7 @@ mod managed_platform;
 mod security_overview;
 mod signed_approval;
 mod sensors;
+mod push_wake;
 pub mod policy_notice;
 pub mod vpn_state;
 

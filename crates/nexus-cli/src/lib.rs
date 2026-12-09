@@ -109,6 +109,7 @@ pub struct Cli {
 mod service_health;
 mod signed_approval_cli;
 pub mod sensor_cli;
+pub mod push_wake_cli;
 pub use signed_approval_cli::SignerCmd;
 pub use service_health::ServiceCmd;
 
@@ -518,6 +519,11 @@ pub enum Cmd {
     Sensor {
         #[command(subcommand)]
         cmd: sensor_cli::SensorCmd,
+    },
+    /// 审批与询问的推送唤醒（R136，UnifiedPush）：手机是审批设备时登记推送，App 不在运行时也能被唤醒
+    Push {
+        #[command(subcommand)]
+        cmd: push_wake_cli::PushCmd,
     },
     /// 访问网页节点发布的硬件能力（摄像头、麦克风、位置，M8.3）
     Hw {
@@ -2324,6 +2330,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         Cmd::Approval { cmd: ApprovalCmd::Ls { node, json } } => (CtlRequest::ApprovalListV2 { node: node.clone() }, *json),
         Cmd::Approval { cmd: ApprovalCmd::Signer { cmd } } => return signed_approval_cli::run_signer(cmd, ctl, sink).await,
         Cmd::Sensor { cmd } => return sensor_cli::run(cmd, ctl, sink).await,
+        Cmd::Push { cmd } => return push_wake_cli::run(cmd, ctl, sink).await,
         Cmd::Approval { cmd: ApprovalCmd::Approve { id, node, ttl, sign_key, json } } => {
             let decision = match ttl {
                 None => nexus_core_proto::approval::Decision::Once,
@@ -3177,6 +3184,14 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         CtlResponse::SensorCaptured { node, capture } => format!("{}\n", sensor_cli::capture_value(&node, &capture, None)),
         CtlResponse::SensorStatus(s) => format!("{}\n", sensor_cli::status_value(&s)),
         CtlResponse::SensorJobs(jobs) => format!("{}\n", json!({ "jobs": jobs.iter().map(sensor_cli::job_value).collect::<Vec<_>>() })),
+        CtlResponse::PushStatus(s) => {
+            if json {
+                format!("{}\n", push_wake_cli::status_value(&s))
+            } else {
+                push_wake_cli::status_text(&s)
+            }
+        }
+        CtlResponse::PushWoken { known, node } => format!("{}\n", json!({ "known": known, "node": node })),
         CtlResponse::ApprovalSignPayload { .. } | CtlResponse::SignerEnrolled(_) | CtlResponse::Signers { .. } => {
             return fail(sink, EXIT_INTERNAL, "internal", "常驻程序的回应无法理解")
         }

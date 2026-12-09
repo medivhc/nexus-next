@@ -232,6 +232,8 @@ fn request_samples() -> Vec<(&'static str, Request)> {
         },
         Request::VaultPullV2,
         Request::SensorCapture { kind: HardwareKind::Microphone, max_ms: 10_000 },
+        Request::PushWakeRegister { endpoint: "https://push.example.org/up/abc".into(), handle: "ab".repeat(32) },
+        Request::PushWakeUnregister,
     ];
     all.into_iter()
         .map(|r| {
@@ -297,6 +299,8 @@ fn request_samples() -> Vec<(&'static str, Request)> {
                 Request::VaultPushV2 { .. } => "request.vault_push_v2",
                 Request::VaultPullV2 => "request.vault_pull_v2",
                 Request::SensorCapture { .. } => "request.sensor_capture",
+                Request::PushWakeRegister { .. } => "request.push_wake_register",
+                Request::PushWakeUnregister => "request.push_wake_unregister",
             };
             (name, r)
         })

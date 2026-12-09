@@ -23,7 +23,7 @@ R124 的目标能力、网络、应用、连接、日志、流量与延迟均可
 LAN Gateway 与 `join --via`、Peer Transit、可达性通告和 `nexus doctor --node`。功能点与验收见
 [feature-points/relay-mesh.md](feature-points/relay-mesh.md)。公网多地域中继、真实 NAT 下的转接和多主机局域网广播尚未实测。
 
-## Agent 增强：手机作为信任根、感官与遥控台（R136–R141，待实现）
+## Agent 增强：手机作为信任根、感官与遥控台（R136–R141，已实现；R136 推送通道为 UnifiedPush，官方推送中继未部署）
 
 建议顺序：R139（`ask_human`，纯协议，可先在 sim 验收）→ R136（推送唤醒与推送中继）→ R137 → R138（签名审批与 Vault 释放）→ R140（收件箱）→ R141（传感器）。
 真实 FCM、StrongBox 与真实传感器需真机，未测前记 `NOT_RUN` / `BLOCKED(real-device)`。[功能点与验收](feature-points/agent-phone.md)

@@ -55,6 +55,7 @@ use nexus_wire::flow::{FlowOutcome, FlowProtocol};
 mod proxy_udp;
 mod question;
 mod sensor;
+mod push_wake;
 mod inbox;
 pub mod port_groups;
 mod recovery;
@@ -564,7 +565,9 @@ fn required_action(body: &Request, node: &str) -> Result<Option<Action>, WireErr
         | Request::ApprovalListV2
         | Request::ApprovalDecideSigned { .. }
         | Request::ApprovalSignerEnroll(_)
-        | Request::ApprovalSignerRemove => {
+        | Request::ApprovalSignerRemove
+        | Request::PushWakeRegister { .. }
+        | Request::PushWakeUnregister => {
             return Ok(None)
         }
     };
@@ -803,6 +806,8 @@ pub struct Node<T, S: System> {
     questions: RefCell<question::QuestionState>,
     /// 手机传感器（R141）：本机设置、采集方状态和正在处理的一次调用。
     sensors: RefCell<sensor::SensorState>,
+    /// 审批与询问的推送唤醒（R136）：收到的登记、本机作为手机的推送设置与发送队列。
+    push_wake: RefCell<push_wake::PushState>,
     /// 出口资料与出口策略（R107）。
     exit_policy: RefCell<exit_policy::ExitPolicyState>,
     /// 设备审批入网与发现服务状态（R122、R123）。
@@ -874,6 +879,7 @@ impl<T: Transport, S: System> Node<T, S> {
             approvals,
             questions: RefCell::new(question::QuestionState::default()),
             sensors: RefCell::new(sensor::SensorState::load(&system)?),
+            push_wake: RefCell::new(push_wake::PushState::load(&system)?),
             exit_policy,
             enrollment,
             enrollment_request_lock: tokio::sync::Mutex::new(()),
@@ -1066,6 +1072,8 @@ impl<T: Transport, S: System> Node<T, S> {
         tasks.push(Box::pin(self.follow_managed_publications()));
         tasks.push(Box::pin(self.follow_enrollment()));
         tasks.push(Box::pin(self.retry_enrollment_deliveries()));
+        tasks.push(Box::pin(self.follow_push_wakes()));
+        tasks.push(Box::pin(self.follow_push_client()));
         // 启动时把名册和本机现在的地址推给其他设备：重启后地址变了，它们才连得回来（M7.2）。
         tasks.push(Box::pin(async {
             if self.roster().is_some() {
@@ -1390,6 +1398,9 @@ impl<T: Transport, S: System> Node<T, S> {
             return Dispatch::Reply(resp);
         }
         if let Some(resp) = self.handle_inbox_rpc(&roster, peer, &header.principal, &body) {
+            return Dispatch::Reply(resp);
+        }
+        if let Some(resp) = self.handle_push_rpc(&roster, peer, &header.principal, &body) {
             return Dispatch::Reply(resp);
         }
         if let Request::SensorCapture { kind, max_ms } = body {
@@ -1814,6 +1825,9 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::SensorSet { kind, enabled, agents } => self.ctl_sensor_set(kind, enabled, agents),
             CtlRequest::SensorHostPoll { available } => Ok(self.ctl_sensor_host_poll(available)),
             CtlRequest::SensorHostFulfil { id, result } => self.ctl_sensor_host_fulfil(&id, result),
+            CtlRequest::PushStatus => Ok(CtlResponse::PushStatus(self.push_status())),
+            CtlRequest::PushSet { endpoint } => Box::pin(self.ctl_push_set(endpoint)).await,
+            CtlRequest::PushWake { message } => Ok(self.ctl_push_wake(&message)),
             CtlRequest::WithReason { .. } => Err(err(ErrorCode::InvalidInput, "带理由的命令不能嵌套")),
             CtlRequest::ApprovalTimeout { ms } => self.ctl_approval_timeout(ms),
             CtlRequest::Approver { device, on } => self.ctl_approver(device.as_deref(), on),
@@ -2150,6 +2164,9 @@ impl<T: Transport, S: System> Node<T, S> {
                 | CtlRequest::SensorSet { .. }
                 | CtlRequest::SensorHostPoll { .. }
                 | CtlRequest::SensorHostFulfil { .. }
+                | CtlRequest::PushStatus
+                | CtlRequest::PushSet { .. }
+                | CtlRequest::PushWake { .. }
         );
         if admin {
             return Err(err(ErrorCode::Denied, "agent 不能执行管理操作"));

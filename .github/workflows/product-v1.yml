@@ -20,6 +20,8 @@ on:
       - crates/nexus-runtime/src/inbox.rs
       - crates/nexus-runtime/src/sensor.rs
       - crates/nexus-android/src/sensors.rs
+      - crates/nexus-runtime/src/push_wake.rs
+      - crates/nexus-android/src/push_wake.rs
       - crates/nexus-android/src/signed_approval.rs
       - tools/linux_remote_management_e2e.py
       - android/**
@@ -230,6 +232,18 @@ jobs:
               --relay-bin target/release/examples/local_relay 2>&1 |
               tee target/product-v1-sensors.log || sensors=$?
           fi
+          # R136: push wake (UnifiedPush) with a fake distributor and a host-side fake push relay when the push surface changes.
+          push_wake=0
+          if [[ "$IS_PULL_REQUEST" == true ]] &&
+             git diff --name-only HEAD^1 HEAD > target/product-v1-push-changed.txt &&
+             grep -Exq 'tools/android_management_e2e\.py|tools/android-management-probe/FakeDistributor\.java|android/src/link/bewith/nexus/(PushWake|PushWakeActivity|UnifiedPushReceiver|ApprovalNotifier)\.java|android/AndroidManifest\.xml|crates/nexus-runtime/src/push_wake\.rs|crates/nexus-android/src/push_wake\.rs' target/product-v1-push-changed.txt; then
+            { adb -s emulator-5554 uninstall link.bewith.nexus || true; } &&
+            python3 -u tools/android_management_e2e.py --check-push --push-only --serial emulator-5554 \
+              --relay-host "$relay_host" --sdk "$ANDROID_HOME" --apk target/android/nexus.apk \
+              --bin target/release/nexus --android-bin target/android/x86_64/nexus \
+              --relay-bin target/release/examples/local_relay 2>&1 |
+              tee target/product-v1-push-wake.log || push_wake=$?
+          fi
           network=0
           python3 tools/product_v1_acceptance.py --case aosp --serial emulator-5554 \
             --sdk "$ANDROID_HOME" --report target/product-v1-aosp.json || network=$?
@@ -263,7 +277,7 @@ jobs:
                 --dist web/dist --apk target/android/nexus.apk
             } 2>&1 | tee target/product-v1-share-link.log || share_link=$?
           fi
-          test "$share_link" -eq 0 && test "$profiles" -eq 0 && test "$network" -eq 0 && test "$enrollment" -eq 0 && test "$notice" -eq 0 && test "$notice_state" -eq 0 && test "$security_overview" -eq 0 && test "$capture" -eq 0 && test "$inbox" -eq 0 && test "$sensors" -eq 0
+          test "$share_link" -eq 0 && test "$profiles" -eq 0 && test "$network" -eq 0 && test "$enrollment" -eq 0 && test "$notice" -eq 0 && test "$notice_state" -eq 0 && test "$security_overview" -eq 0 && test "$capture" -eq 0 && test "$inbox" -eq 0 && test "$sensors" -eq 0 && test "$push_wake" -eq 0
       - name: Save Android evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -281,6 +295,7 @@ jobs:
             target/product-v1-share-link.log
             target/product-v1-vpn-confirmation.log
             target/product-v1-sensors.log
+            target/product-v1-push-wake.log
 
   desktop:
     name: Product V1 desktop window (${{ matrix.os }})

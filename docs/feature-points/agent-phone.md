@@ -1,6 +1,6 @@
 # Agent 增强：手机作为信任根、感官与遥控台（R136–R141）
 
-状态：**R137–R141 已实现（见文末「R139 实现」「R140 实现」「R137、R138 实现」「R141 实现」），R136 待实现**。本页给出 R136–R141 的边界、信任模型与 Given/When/Then 验收条件；
+状态：**R136–R141 已实现（见文末「R139 实现」「R140 实现」「R137、R138 实现」「R141 实现」「R136 实现」）**。本页给出 R136–R141 的边界、信任模型与 Given/When/Then 验收条件；
 实现状态以 [FEATURES.md](../../FEATURES.md) 的 `- 状态：` 为准。
 
 ## 目标
@@ -33,6 +33,9 @@
   验证不通过就按拒绝处理并记审计。旧版本节点不认识签名要求时按不匹配拒绝（fail-closed）。
 
 ## 推送架构（R136）
+
+> 实现时推送通道先用 **UnifiedPush**（开放标准、推送服务器可自建，例如 ntfy；不依赖 Firebase/Play 服务），通道做成可替换的一层，
+> FCM 以后再接；下面 1–5 是需求定义时的原始设想（以 FCM 为例），实际做法见文末「R136 实现」。
 
 1. 手机向推送中继登记 FCM 令牌，换回一个不透明的唤醒句柄 `wake_handle`；手机通过已有的端到端控制通道把句柄告诉本网络的设备。
 2. 目标设备生成审批单或问题后，向推送中继提交 `wake_handle`；推送中继只发一条**不带业务内容**的高优先级数据消息。
@@ -144,7 +147,7 @@ iOS 客户端与 APNs、分享菜单直达 agent、代操作其他 App（无障�
 - `PASS(sim)`、`PASS(real)`（本机多个真实进程）：`cargo test -p nexus-cli --test ask_human`。管理页白名单接口只有 real（仿真没有操作系统控制端点）。
 - `PASS(chromium)`：管理页 `apps/nexus-management/tests/questions.test.mjs`（受控假数据的 Android 桥）。
 - 网页节点卡片只有逻辑单测；真实浏览器里的 W2 卡片端到端 `NOT_RUN`（`tools/web-e2e` 未扩展）。
-- Android 通知与点击进入管理页：`NOT_RUN`（未在 redroid/AOSP 上跑）；推送唤醒属于 R136，未做。
+- Android 通知与点击进入管理页：`NOT_RUN`（未在 redroid/AOSP 上跑）；推送唤醒见 R136。
 
 ### Stitch 设计登记
 
@@ -229,7 +232,7 @@ iOS 客户端与 APNs、分享菜单直达 agent、代操作其他 App（无障�
 - `PASS(sim)`、`PASS(real)`：`cargo test -p nexus-cli --test agent_inbox`（白名单 IPC 一例只有 real）。
 - `PASS(chromium)`：`apps/nexus-management/tests/inbox.test.mjs`（受控假数据的 Android 桥）。
 - Android：`--check-inbox` 用例已加，本地无模拟器 **`NOT_RUN`**，交给 CI 的 AOSP 任务；通知栏里点通知正文本身没有自动化（用例直接以通知同一个 Intent 打开）。
-- 推送唤醒（R136）未做：App 不在运行时收件箱不会自动出现通知。网页节点（W2）没有收件箱。
+- 推送唤醒见 R136（UnifiedPush，文末「R136 实现」）。网页节点（W2）没有收件箱。
 - 最近结局与会话归属只在内存里：目标设备常驻程序重启后清空；重启后接管的会话不再标为 agent 会话。
 
 ### 验收中发现并已修的问题
@@ -277,7 +280,7 @@ iOS 客户端与 APNs、分享菜单直达 agent、代操作其他 App（无障�
 ### 未验证的边界
 
 - 真实指纹/面容签名、StrongBox、生物识别变化后密钥失效：需真机，`NOT_RUN`。Android Java 只在 CI 的 AOSP 编译，本地未编译。
-- 推送唤醒（R136）未做：签名审批单的通知同样只在 VPN 运行时轮询出现。
+- 推送唤醒见 R136：签名审批单同样经推送唤醒后由通知承载。
 - 网页节点不参与签名审批（协议变体对 wasm32 cfg 掉），网页登录的裁决一律不被接受。
 
 
@@ -330,7 +333,7 @@ MCP 工具框架（R76）与网页节点的硬件采集结果格式（R72 的 `H
 - Android Java（采集页、前台服务、通知按钮）本地无法编译，只在 CI 编译；AOSP 用例 `NOT_RUN`（交 CI）。拍照与录音的真实采集、
   真实摄像头/麦克风、Android 14 前台服务限制下的行为：`NOT_RUN`（真机）。
 - App 在后台、只从别的设备的命令行放行时，Android 可能不允许打开采集页（后台启动 Activity 限制），这次调用会在 45 秒后失败；
-  从通知按钮或 App 内收件箱放行不受影响。推送唤醒（R136）未做：审批通知只在 VPN 运行时出现。
+  从通知按钮或 App 内收件箱放行不受影响。按次审批单只能在手机本机裁决，不发推送（R136）。
 
 ### Stitch 设计登记
 
@@ -339,3 +342,78 @@ MCP 工具框架（R76）与网页节点的硬件采集结果格式（R72 的 `H
     按次审批卡（只有“放行一次并采集”“拒绝”，注明只能在这台手机上裁决）、调用失败横条（不会排队）。
 - 与稿的差异：开关用“打开/关闭”按钮（WebView 里受控复选框不便自动化验收）；按次审批卡在收件箱里，按钮文字为“放行一次”（通知上为“放行一次并采集”）；
   调用失败只返回给 agent、手机页面不显示失败横条；可采集状态在 App 没报到时显示“未测”。示例数据均为虚构。
+
+
+## R136 实现（推送唤醒，UnifiedPush，协议 19.25）
+
+实现基线 `b56b2a3`，分支 `b7-l`。复用随需审批（R95–R99）的审批资格判定、审计与 Android 通知通道（`ApprovalNotifier`）、
+R139 的问题；没有另造授权体系。**官方推送中继未部署，线上默认不可用。**
+
+### 取舍
+
+- **推送通道用 UnifiedPush，做成可替换的一层。** 推送通道的用户还没最终确认（候选：UnifiedPush / FCM / 暂不做），先做开放标准、
+  可自建、不依赖 Google Play 服务的 UnifiedPush。可替换的边界有两处：传输层的 `Transport::push_post(推送地址, 内容)`
+  （真实传输是 HTTP POST，仿真是内存里的假推送中继）和 Android 的 `PushWake`（UnifiedPush 广播协议）。接 FCM 时换这两处，
+  登记协议（推送地址 + 句柄）和目标设备的发送逻辑不变。
+- **“推送中继”就是 UnifiedPush 服务器**（例如 ntfy）。官方兼容与自建两种部署协议相同（UnifiedPush 推送地址 + HTTP POST）；
+  Nexus 不运营推送中继，官方中继未部署，文档与 `nexus push status`、`nexus doctor`、Android 页面都写明“官方推送中继未部署，线上默认不可用”。
+- **句柄**：手机给名册里每台设备各生成一个 32 字节随机句柄（十六进制），经 Nexus 端到端通道（`PushWakeRegister`）登记“推送地址 + 句柄”。
+  推送正文就是句柄本身，请求只带 Host、`TTL: 60`、`Urgency: high` 和内容类型，不带 User-Agent。推送地址只接受 https
+  （明文 http 只接受回环地址，且目标设备只在测试开关 `NEXUS_PUSH_ALLOW_LOOPBACK_HTTP=1` 下真正发送，免得审批设备借推送让目标设备向自己的本地服务发请求；局域网里的自建 ntfy 也要用 https），不带账号。负载不做 WebPush 加密：句柄本身不含信息，加密不增加保密性。
+- **谁能登记**：只接受设备身份，且必须是目标设备的审批设备（判定与 `ApprovalList` 相同：管理设备或 `set-approver` 打开的设备）；
+  网页登录、agent 一律拒绝。被拒记审计 `approval.push.register`。手机给自己不发推送。
+- **何时推送**：目标设备开出命中 `ask` 的审批单（含 R137 需签名的单子；R141 的按次审批单只能手机本机裁决，不推送）或 R139 的问题
+  （`--to` 时只推给那一台）时，向登记的推送地址 POST；并发、不等待、不重试。审计 `approval.push`（allow，peer 为审批设备）记下“已发推送”。
+- **推送只是加速**：发送失败只记在内存里（`nexus push status` 的“最近一次”与 `nexus doctor` 的 `push:<设备>` 警告“推送不可用”），
+  不改变审批单本身：App 运行时照常轮询，没人裁决仍按超时拒绝（105）。
+- **旧句柄失效**：目标设备 `set-approver <手机> off` 时立即删除登记（审计 `approval.push.unregister` deny/not_approver）；发送前再核对资格，
+  不再是审批设备或不在名册里就删除；推送中继回应 404/410（推送地址已失效）就删除。手机关闭推送时先作废本机全部句柄
+  （之后到达的旧推送 `PushWake` 一律 `known=false`），再尽力通知各设备 `PushWakeUnregister`。UnifiedPush 服务器本身不认识句柄，
+  所以“旧句柄被拒”由两端保证：目标设备不再发、手机不再认。
+- **手机一侧的补登记**：打开推送后，常驻程序启动时与名册变化时，向还没结果或上次连不上的设备补登记；明确拒绝的（不是审批设备、版本较旧）
+  等用户再次打开时重试，免得刷审计。登记结果只在内存里。
+- **Android**：`PushWake` 按 UnifiedPush 的 Android 广播协议自己实现连接方（不引入 Gradle 依赖）：找分发器
+  （`org.unifiedpush.android.distributor.REGISTER` 接收器），`REGISTER`/`UNREGISTER`（带 token、application、features、pi），
+  导出的 `UnifiedPushReceiver` 收 `NEW_ENDPOINT`/`MESSAGE`（`bytesMessage`，兼容旧的 `message` 字符串）/`UNREGISTERED`/`REGISTRATION_FAILED`，
+  只认本机登记时的 token，收到消息回 `MESSAGE_ACK`。推送地址交给核心（`nativePushSet`），核心没在运行时留到下次 VPN 启动后的轮询再交。
+  推送到达：核心在运行时核对句柄（`nativePushWake`），认得就让 `ApprovalNotifier` 马上取一次待办（不等 3 秒轮询）；核心没在运行时，
+  用户上次开着 VPN 且已授权 VPN 就以开机同样的规则在后台拉起 VPN 核心（之后照常取待办、发可直接裁决的审批通知）；系统不允许后台拉起时
+  只显示一条**不含任何内容**的提醒“有待处理的审批或问题”，点开 Nexus 连接后在收件箱处理。
+- **界面**：Android「安全设置 → 推送唤醒」（`PushWakeActivity`）：说明卡、UnifiedPush 通道与分发器单选、状态、打开/关闭、
+  没有分发器时黄色“推送不可用”说明并把“打开推送唤醒”置灰、“官方推送中继未部署”、各设备的登记结果与最近一次唤醒（没有时“未测”）。
+  桌面没有新页面：目标设备一侧用 `nexus push status` 与 `nexus doctor`。
+
+### 功能点与验收（Given / When / Then）
+
+| 编号 | Given | When | Then | 测试 |
+| --- | --- | --- | --- | --- |
+| FP-136-01 | phone 是 home 的审批设备（不是 laptop 的） | phone `nexus push enable <推送地址>` | home 登记成功；laptop 拒绝并说明“不是 laptop 的审批设备”；非回环 http 与带账号的地址 107；home `push status` 列出 phone，`approvers_without_push` 为空（管理设备总是审批设备，不算缺推送；只列 `set-approver` 打开却没登记的设备），`official_relay_deployed=false`；doctor `push:phone` ok 且“未测” | `push_wake.rs::push_wakes_the_approver_with_an_opaque_handle_only` |
+| FP-136-02 | 同上 | agent 在 home 上 exec 命中 ask | 假推送中继收到 64 位十六进制句柄；原始请求（含请求行与头，real）里没有 agent 名、命令、理由、能力、设备名、网络 ID，没有 User-Agent，有 `Urgency: high`；phone `push wake` 认出来自 home，经 Nexus 通道取回单子（含命令）并放行，agent 得到输出；伪造句柄不认；home 审计 `approval.push` allow | 同上 |
+| FP-136-03 | 同上 | agent `ask-human --to phone` | 同样推送（同一句柄）；没人回答仍是 timeout（124） | 同上 |
+| FP-136-04 | 推送中继不可用 | agent 请求命中 ask、无人裁决 | 105 `approval_timeout`，没有放行；home `push status` 最近一次失败；doctor `push:phone` 警告“推送不可用 …超时拒绝”，建议里写“官方推送中继未部署” | `push_wake.rs::lost_push_changes_nothing_and_old_handles_stop_working` |
+| FP-136-05 | 同上 | home `set-approver phone off` | 登记立即删除，之后不再推送；phone 再登记被拒 | 同上 |
+| FP-136-06 | 恢复资格、重新登记 | phone `push disable` | home 删除登记；phone 不再认旧句柄（`known=false`）；之后不再推送 | 同上 |
+| FP-136-07 | 推送中继回应 410 | 再次命中 ask | home 删除登记，doctor 回到“没有登记推送”的提示 | 同上 |
+| FP-136-08 | agent 凭据 | `push status` | 105 | 同上 |
+| FP-136-09 | 协议 | 编码 | `request.push_wake_register`、`request.push_wake_unregister` 写入 fixtures 19.25 | `crates/nexus-wire/tests/compat.rs` |
+| FP-136-10 | 推送地址与句柄格式、doctor 判定 | 单测 | https 或回环 http、无账号、≤512；句柄 64 位小写十六进制；推送失败为 warn、没登记为 info、退出码不变 | `nexus-runtime` `push_wake::tests`；`nexus-cli` `doctor::tests::push_failure_warns_and_missing_registration_is_a_hint` |
+| FP-136-11 | Android 核心桥 | 常驻程序未运行时读状态 | 返回 `ok=false` 与原因；状态 JSON 带“官方推送中继未部署” | `nexus-android` 单测 `push_status_without_a_daemon_says_why_and_never_claims_the_official_relay` |
+| FP-136-12 | AOSP：没有分发器 | 打开「推送唤醒」页 | 说明“没有找到 UnifiedPush 分发器”与“官方推送中继未部署”，“打开推送唤醒”置灰；home doctor 的 `push` 提示 phone 没登记 | `tools/android_management_e2e.py --check-push --push-only`（CI AOSP；本地 `NOT_RUN`） |
+| FP-136-13 | AOSP：装上测试用假分发器，推送地址指向宿主机假推送中继 | 页面上打开推送；agent 命中 ask；假分发器按 MESSAGE 广播投递收到的内容；页面上关闭推送 | home 收到登记；推送只含句柄、无敏感信息；App 认出句柄（`last_wake_ms`）、手机取回并放行；home 审计 `approval.push`；关闭后 home 删除登记、旧句柄 `known=false` | 同上 |
+
+### 验证环境与边界
+
+- `PASS(sim)`、`PASS(real)`：`cargo test -p nexus-cli --test push_wake`（real 为本机多个真实进程，推送中继是回环上的假 HTTP 服务）。
+- Android Java 用 android-34 的 `android.jar` 本地 `javac` 编译通过（未打包、未在设备上跑）；AOSP 用例 `NOT_RUN`（交 CI 的 `product-v1.yml` 条件步骤）。
+- `NOT_RUN`：真实分发器（ntfy App）与真实 UnifiedPush 服务器送达；App 被系统回收后经推送在后台拉起 VPN（Android 12+ 的后台前台服务限制可能不允许，
+  届时只显示不含内容的提醒）；Doze 下的唤醒延迟。FCM 未做（需带 Google Play 服务的设备，redroid 无 GMS）。iOS 不在范围。
+- 官方推送中继未部署：线上默认不可用。
+
+### Stitch 设计登记
+
+- 项目 `10588054358127838992`（Nexus Next · 当前需求工作稿），统一设计系统 `assets/13467485382575854519`，模型 `GEMINI_3_5_FLASH_LITE`，
+  2026-12-09，R136，实现基线 `b56b2a3`：
+  - `3f5f62d76f574199ae8ea547c537cabb`：Android「安全设置 → 推送唤醒（审批与询问）」（对应历史屏 M7 安全设置）：说明卡、推送通道卡
+    （UnifiedPush、分发器单选、已登记状态、打开/关闭）、没有分发器的不可用态（按钮置灰）、官方推送中继未部署、各设备登记结果（含“未测”）、doctor 提示。示例为虚构数据。
+- 与稿的差异：实现是独立的原生 Activity，沿用应用现有原生控件样式，未照搬稿的卡片阴影与底部标签栏（从「安全」标签的“推送唤醒”按钮进入）；
+  稿里每台设备的“最近送达时间”在手机上看不到（送达结果记在目标设备上，用 `nexus push status` / `nexus doctor` 看），页面改为显示本机最近一次唤醒（没有时“未测”）。

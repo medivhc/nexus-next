@@ -643,6 +643,11 @@ impl Transport for IrohTransport {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    async fn push_post(&self, endpoint: &str, body: Vec<u8>) -> io::Result<u16> {
+        discovery::push_post(endpoint, self.ep.tls_config(), body).await
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     async fn discovery_publish_record(
         &self,
         provider_url: &str,

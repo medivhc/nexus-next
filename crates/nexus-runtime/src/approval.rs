@@ -310,6 +310,10 @@ impl<T: Transport, S: System> Node<T, S> {
         };
         let mut waiting = Waiting { node: self, id: id.clone(), done: false };
         self.audit_agent(&roster, peer, principal, action, Outcome::Ask);
+        // R136：唤醒登记了推送的审批设备。按次审批单（R141）只能在本机裁决，不推送。
+        if !per_call {
+            self.push_wake_notify(None);
+        }
         let deadline = Timestamp(now.0.saturating_add(timeout_ms));
         let resolution = tokio::select! {
             r = rx => r.unwrap_or(Resolution::Cancelled),
@@ -1108,6 +1112,11 @@ impl<T: Transport, S: System> Node<T, S> {
                 st.config.approvers.push(d.node_id);
             }
             save(&self.system, KEY_APPROVAL, &st.config).map_err(internal)?;
+            drop(st);
+            // R136：撤销审批资格时，它的推送登记一并失效（管理设备始终是审批设备，不受影响）。
+            if !on && d.role != DeviceRole::Admin {
+                self.push_approver_revoked(d.node_id);
+            }
         }
         let st = self.approvals.borrow();
         let mut names: Vec<String> =

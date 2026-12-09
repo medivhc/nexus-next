@@ -41,6 +41,8 @@ final class ApprovalNotifier {
     private final NotificationManager nm;
     private HandlerThread thread;
     private Handler handler;
+    /** 正在轮询的实例：推送唤醒（R136）到达时让它马上取一次待办。 */
+    private static volatile ApprovalNotifier sActive;
     /** 现在通知栏里的单子（key）。只在轮询线程里读写。 */
     private final Set<String> shown = new HashSet<>();
 
@@ -66,6 +68,7 @@ final class ApprovalNotifier {
         thread = new HandlerThread("nexus-approvals");
         thread.start();
         handler = new Handler(thread.getLooper());
+        sActive = this;
         handler.post(new Runnable() {
             @Override
             public void run() {
@@ -84,6 +87,9 @@ final class ApprovalNotifier {
         }
         final Handler h = handler;
         handler = null;
+        if (sActive == this) {
+            sActive = null;
+        }
         h.removeCallbacksAndMessages(null);
         h.post(new Runnable() {
             @Override
@@ -98,7 +104,26 @@ final class ApprovalNotifier {
         thread = null;
     }
 
+    /** R136：推送唤醒到达，马上取一次待办（不等 3 秒的轮询）。 */
+    static void pollSoon() {
+        ApprovalNotifier active = sActive;
+        if (active == null) return;
+        synchronized (active) {
+            final Handler h = active.handler;
+            if (h == null) return;
+            final ApprovalNotifier self = active;
+            h.post(new Runnable() {
+                @Override
+                public void run() {
+                    self.poll();
+                }
+            });
+        }
+    }
+
     private void poll() {
+        // R136：推送设置有待交给核心的改动（打开、关闭、新推送地址）时补上。
+        PushWake.syncNow(context);
         pollSensors();
         String raw = NexusCore.nativeApprovalList(dataDir);
         try {
