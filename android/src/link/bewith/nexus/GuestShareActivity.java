@@ -16,6 +16,8 @@ import android.view.ViewGroup;
 import android.webkit.CookieManager;
 import android.webkit.DownloadListener;
 import android.webkit.PermissionRequest;
+import android.webkit.ServiceWorkerController;
+import android.webkit.ServiceWorkerWebSettings;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
@@ -249,6 +251,10 @@ public final class GuestShareActivity extends Activity {
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         s.setUserAgentString(s.getUserAgentString() + UA_MARK);
         CookieManager.getInstance().setAcceptThirdPartyCookies(web, false);
+        // 访客页用 Service Worker 在页内打开分享的网页服务（sw.js）：它的请求同样不许读本地文件/内容。
+        ServiceWorkerWebSettings sw = ServiceWorkerController.getInstance().getServiceWorkerWebSettings();
+        sw.setAllowFileAccess(false);
+        sw.setAllowContentAccess(false);
         final String origin = link.origin();
         web.setWebViewClient(new WebViewClient() {
             @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {

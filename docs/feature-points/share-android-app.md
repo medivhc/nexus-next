@@ -63,6 +63,19 @@
 - `web/share.test.mjs`：手机卡的 `nexus://share` 链接与“在 App 里”的说明（FP-166-06）。
 - `tools/android_share_link_e2e.py`（AOSP 模拟器，`product-v1.yml` 条件步骤）：真实 `nexus` 开发锚点 + 构建好的 `web/dist` + `adb reverse`，用例 1–3（FP-166-02～05）。
 
+## 验收记录（2026-12-09，基线 `6563a6f`，分支 `b6-k`）
+
+| 项 | 环境 | 结果 |
+| --- | --- | --- |
+| `GuestShareLinkTest`（FP-166-01 正反例 30 余条） | 本地 JDK 21 | `PASS` |
+| Android 外壳编译（含 `GuestShareActivity`、清单、`MainActivity` 入口） | 本地 `javac -source 8` + android-34 `android.jar`（未用 d8/aapt2 打包） | `PASS`（只证明能编译） |
+| 访客页手机卡（`appShareLink`、`inNexusApp`、三档） | `node --test web/share.test.mjs` 等 | `PASS` |
+| 产品路径：真实 `nexus` 开发锚点（`--anchor-dev`）+ 本地 `tools/build-web.sh` 构建的访客页；无头 Chrome，Android UA | 带 `NexusGuest/1`：网页服务分享显示“网页服务分享：web”、有效期与剩余次数（打开一次扣一次）；VNC 分享手机卡显示“你正在 Nexus App 里”，无跳转按钮；撤销链接显示“分享已失效或过期 / 这项分享已被撤销”。不带标记：手机卡给出 `nexus://share?page=…#…`，交给 `GuestShareLink.parse` 还原成原链接 | `PASS(chromium)`（不是 WebView） |
+| AOSP 模拟器 `tools/android_share_link_e2e.py` 用例 1–5 | 本地没有模拟器 | `NOT_RUN`（product-v1.yml 条件步骤） |
+| 真机、bewith.link 设为默认打开、WebView 内 VNC/SSH 软键盘、剪贴板、下载 | — | `NOT_RUN` |
+
+产品路径中的发现：`nexus anchor set` 只接受 `https://` 或 `http://localhost`，`http://127.0.0.1` 会被拒绝，所以 AOSP 用例改用 `http://localhost:<端口>` 加 `adb reverse`（应用端对明文 http 只接受 `localhost`、`127.0.0.1`、`[::1]`）。
+
 ## Stitch 设计登记
 
 | 项 | 值 |

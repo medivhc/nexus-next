@@ -2,7 +2,7 @@
 """R166：Android 应用以访客身份打开临时分享链接（AOSP 模拟器）。
 
 宿主机运行真实 `nexus` 常驻程序当开发锚点（`--anchor-dev`，同一端口上是访客页 web/dist 与中继），发布一个
-HTTP 服务并创建分享；模拟器经 `adb reverse` 在本机回环地址上访问锚点（回环地址是安全上下文，Service Worker 可用）。
+HTTP 服务并创建分享；模拟器经 `adb reverse` 在 localhost 上访问锚点（回环地址是安全上下文，Service Worker 可用）。
 
 用例：
   1. `am start -a android.intent.action.VIEW -d 'nexus://share?page=…#share=…'`（隐式意图，验证 intent-filter）
@@ -53,7 +53,8 @@ def run(args, work):
         device.adb("wait-for-device")
 
     port = free_port()
-    page = f"http://127.0.0.1:{port}"
+    # 开发锚点只接受 http://localhost（其他明文地址被 `nexus anchor set` 拒绝）；模拟器上的 localhost 经 adb reverse 回到宿主机。
+    page = f"http://localhost:{port}"
     data = work / "sharer"
     data.mkdir()
     env = {k: v for k, v in os.environ.items() if k not in ("NEXUS_AGENT", "NEXUS_AGENT_SOCKET")}
@@ -82,7 +83,7 @@ def run(args, work):
             "--agent-socket", str(data / "agent.sock"),
         ], env=env, stdout=log, stderr=subprocess.STDOUT)
         stack.callback(stop_process, daemon)
-        wait_for("开发锚点提供访客页", lambda: fetch_ok(page + "/"), timeout=60)
+        wait_for("开发锚点提供访客页", lambda: fetch_ok(f"http://127.0.0.1:{port}/"), timeout=60)
         wait_for("常驻程序就绪", lambda: nexus("status").get("name"), timeout=60)
         nexus("init", "--skip-recovery-check", "--name", "sharer")
         nexus("anchor", "set", page)
@@ -133,7 +134,7 @@ def run(args, work):
         app_link = f"nexus://share?page={quote(page + '/', safe='')}#{frag}"
         view(app_link)
         wait_for("确认页：以访客身份打开", has("链接即凭据"), timeout=30)
-        assert any(label == f"来源站点：127.0.0.1:{port}" for label in device.ui_values()), device.ui_values()
+        assert any(label == f"来源站点：localhost:{port}" for label in device.ui_values()), device.ui_values()
         device.wait_tap("取消", lambda v: v == "r166_cancel", timeout=20)
         time.sleep(2)
         assert uses(good["id"]) == 0, "取消后不应用掉分享次数"

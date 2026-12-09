@@ -965,7 +965,7 @@
 
 
 ### R166 Android 应用打开临时分享链接（访客）
-- 状态：已实现（实测 C5 第 3 档，**未改线上协议**。链接解析 `android/tests/link/bewith/nexus/GuestShareLinkTest.java` `PASS`（本地 JDK）；Android 外壳用 android-34 的 `android.jar` 本地 `javac` 编译通过（未打包）；访客页手机卡 `web/share.test.mjs` `PASS`；真实 `nexus` 开发锚点 + 构建的访客页在无头 Chrome（带应用 UA 标记）里的产品路径见 [需求与验收](docs/feature-points/share-android-app.md)；AOSP 模拟器用例 `tools/android_share_link_e2e.py` 本地 `NOT_RUN`（无模拟器，由 product-v1.yml 条件步骤运行）；真机、bewith.link 设为默认打开、WebView 内 VNC/SSH 键盘与下载 `NOT_RUN`。Stitch `632a5e79…`）
+- 状态：已实现（实测 C5 第 3 档，**未改线上协议**。链接解析 `android/tests/link/bewith/nexus/GuestShareLinkTest.java` `PASS`（本地 JDK）；Android 外壳用 android-34 的 `android.jar` 本地 `javac` 编译通过（未打包）；访客页手机卡 `web/share.test.mjs` `PASS`；真实 `nexus` 开发锚点 + 本地构建的访客页（wasm）在无头 Chrome（Android UA，带/不带应用标记）里打开网页服务分享、VNC 分享手机卡、撤销链接 `PASS(chromium)`，手机卡的 `nexus://share` 链接经 Java 解析还原成原链接 `PASS`；AOSP 模拟器用例 `tools/android_share_link_e2e.py` 本地 `NOT_RUN`（无模拟器，由 product-v1.yml 条件步骤运行）；真机、bewith.link 设为默认打开、WebView 内 VNC/SSH 键盘与下载 `NOT_RUN`。Stitch `632a5e79…`）
 - Android 上的 Nexus 应用能接住临时分享链接（R73、R160、R161、R164）：访客页「手机 Nexus App」卡的「用 Nexus App 打开」（`nexus://share?page=<页面地址>#share=…`）、在浏览器或聊天里长按链接 → 分享 → Nexus（系统分享的文字）、「安全设置」标签的「打开分享链接」粘贴框；默认页面 `https://bewith.link` 的链接声明了未自动验证的 https 过滤器，用户可在系统里设为用 Nexus 打开。自建锚点的域名不能预先列出，且 intent-filter 匹配不到 `#` 后面的凭据，所以**不认领其他网页链接**，也不做 App Links 自动验证。
 - 打开前先确认：显示来源站点、“链接即凭据：持有链接的人都能打开，不要转发；打开会用掉一次次数”、有效期与次数由分享者设定可随时撤销、“不使用本机的 Nexus 身份，不加入网络”；取消则什么都不请求。不是分享链接（缺字段、格式不对、带账号/查询、未知字段、非本机回环的明文 http 等）时说明“这不是 Nexus 分享链接”，不发请求。
 - 确认后在应用内 WebView 里打开同一个访客页（网页服务与文件页内打开，VNC、SSH 终端同样在页内），顶部横幅“访客 · <站点> · 链接即凭据”，可「在浏览器打开」或「关闭」；撤销、过期、次数用尽时显示访客页的“分享已失效或过期”与原因（如“这项分享已被撤销”“这项分享已过期”），锚点连不上时应用显示“打不开分享页面”与原因。WebView 不支持的 blob 下载提示改用浏览器。
