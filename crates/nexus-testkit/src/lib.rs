@@ -1943,6 +1943,8 @@ impl RealWorld {
             .env("PS1", "$ ")
             // 一台机器上的几个节点：serve_public 的「外面」就是本机网卡地址，出口要能连到（R102 默认不连）。
             .env("NEXUS_EXIT_TO_OWN_ADDRESSES", "1")
+            // 推送唤醒（R136）的假推送中继在本机回环上，用明文 http。
+            .env("NEXUS_PUSH_ALLOW_LOOPBACK_HTTP", "1")
             .env_remove("ENV")
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())

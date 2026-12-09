@@ -77,9 +77,6 @@ pub fn status_text(s: &PushStatus) -> String {
     } else {
         out.push_str("本机推送唤醒：未打开\n");
     }
-    if s.targets.is_empty() {
-        out.push_str("没有审批设备在本机登记推送\n");
-    }
     for t in &s.targets {
         let last = match &t.last {
             None => "还没有发过".to_string(),

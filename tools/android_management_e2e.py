@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# covers: R119, R121, R140, R155, R156
+# covers: R119, R121, R136, R140, R155, R156
 """Open an authorized HTTP service from the Android management UI in an isolated guest.
 
 可选：--check-dns-probe 在诊断页探测 home.internal 与 web.home.internal（R155）；
@@ -8,6 +8,10 @@
 --check-sensors 手机传感器（R141）：默认关闭时 agent 的调用立即失败并说明原因；在「安全 → 手机传感器」页打开单次定位，
 对 agent 开放后，agent 的调用在收件箱里单次放行，App 的采集页经 LocationManager 定位一次（位置由 adb emu geo fix 设定），
 agent 拿到这一次的位置，App 缓存里不留采集文件。
+--check-push 推送唤醒（R136，UnifiedPush）：没有分发器时「推送唤醒」页说明不可用、打开按钮置灰，home 的 nexus doctor
+说明 phone 没有登记推送；装上测试用的假分发器后在页面上打开推送，home 收到登记；agent 的请求命中 ask 时 home 向宿主机上的
+假推送中继 POST 唤醒句柄（核对其中没有 agent、命令、理由、设备名），假分发器按 UnifiedPush MESSAGE 广播投给 App，
+App 认出句柄；关闭推送后 home 删除登记。
 """
 
 import argparse
@@ -37,6 +41,7 @@ APP = "link.bewith.nexus"
 DATA = f"/data/data/{APP}/files"
 VIEWER = "link.bewith.nexus.management.probe"
 VIEWER_LABEL = "Nexus E2E Viewer"
+DISTRIBUTOR = "link.bewith.nexus.e2e.distributor"
 
 
 def build_viewer(sdk, tools, work):
@@ -74,6 +79,47 @@ def build_viewer(sdk, tools, work):
     command(tools / "zipalign", "-f", "4", unsigned, aligned)
     command("keytool", "-genkeypair", "-keystore", key, "-storepass", "android", "-keypass", "android",
             "-alias", "viewer", "-keyalg", "RSA", "-keysize", "2048", "-validity", "14", "-dname", "CN=Nexus E2E")
+    command(tools / "apksigner", "sign", "--ks", key, "--ks-pass", "pass:android", "--out", signed, aligned)
+    return signed
+
+
+def build_distributor(sdk, tools, work):
+    """R136：测试用的假 UnifiedPush 分发器（只实现广播协议，不连任何推送服务器）。"""
+    jar = sdk / "platforms/android-34/android.jar"
+    out = work / "distributor"
+    classes = out / "classes"
+    classes.mkdir(parents=True)
+    command("javac", "-source", "8", "-target", "8", "-bootclasspath", jar, "-d", classes,
+            ROOT / "tools/android-management-probe/FakeDistributor.java")
+    dex = out / "dex"
+    dex.mkdir()
+    command(tools / "d8", "--min-api", "26", "--lib", jar, "--output", dex, *sorted(classes.rglob("*.class")))
+    manifest = out / "AndroidManifest.xml"
+    manifest.write_text(f'''<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="{DISTRIBUTOR}">
+  <application android:label="Fake UnifiedPush" android:allowBackup="false">
+    <receiver android:name=".FakeDistributor" android:exported="true">
+      <intent-filter>
+        <action android:name="org.unifiedpush.android.distributor.REGISTER" />
+        <action android:name="org.unifiedpush.android.distributor.UNREGISTER" />
+        <action android:name="org.unifiedpush.android.distributor.MESSAGE_ACK" />
+        <action android:name="link.bewith.nexus.e2e.CONFIG" />
+        <action android:name="link.bewith.nexus.e2e.FORWARD" />
+      </intent-filter>
+    </receiver>
+  </application>
+</manifest>
+''', encoding="utf-8")
+    unsigned = out / "unsigned.apk"
+    aligned = out / "aligned.apk"
+    signed = out / "distributor.apk"
+    key = out / "distributor.keystore"
+    command(tools / "aapt2", "link", "--manifest", manifest, "-I", jar, "--min-sdk-version", "26",
+            "--target-sdk-version", "34", "-o", unsigned)
+    with zipfile.ZipFile(unsigned, "a") as apk:
+        apk.write(dex / "classes.dex", "classes.dex")
+    command(tools / "zipalign", "-f", "4", unsigned, aligned)
+    command("keytool", "-genkeypair", "-keystore", key, "-storepass", "android", "-keypass", "android",
+            "-alias", "dist", "-keyalg", "RSA", "-keysize", "2048", "-validity", "14", "-dname", "CN=Nexus E2E")
     command(tools / "apksigner", "sign", "--ks", key, "--ks-pass", "pass:android", "--out", signed, aligned)
     return signed
 
@@ -226,6 +272,8 @@ def host_fixture(stack, args, work, proof):
     base = [args.bin, "--data-dir", data_dir]
     environment = {key: value for key, value in os.environ.items()
                    if key not in ("NEXUS_AGENT", "NEXUS_AGENT_SOCKET")}
+    # R136：假推送中继在宿主机回环上，用明文 http（只在测试里允许）。
+    environment["NEXUS_PUSH_ALLOW_LOOPBACK_HTTP"] = "1"
     with (work / "home.log").open("w") as log:
         home = subprocess.Popen([*base, "daemon", "--name", "home", "--relay", url,
                                  "--no-discovery", "--rendezvous", "disabled"], env=environment, stdout=log, stderr=log)
@@ -396,6 +444,99 @@ def check_sensors(device, home):
                for e in audit.get("events", [])), "手机审计里应有单次放行的定位"
 
 
+def push_relay(stack):
+    """R136：宿主机回环上的假推送中继（UnifiedPush 推送地址），记下收到的完整请求。"""
+    received = []
+
+    class Relay(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            received.append((self.requestline + "\n" + str(self.headers), body.decode("utf-8", "replace")))
+            self.send_response(201)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, _format, *args):
+            return
+
+    server = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Relay))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    stack.callback(server.shutdown)
+    return f"http://127.0.0.1:{server.server_port}/up/e2eTok", received
+
+
+def node_enabled(device, desc):
+    tree = device.ui()
+    if tree is None:
+        return None
+    for node in tree.iter("node"):
+        if node.get("content-desc", "") == desc:
+            return node.get("enabled", "true") == "true"
+    return None
+
+
+def home_doctor(home, name):
+    result = subprocess.run([*home.base, "doctor", "--json"], env=home.env, capture_output=True, text=True, timeout=60)
+    checks = json.loads(result.stdout)["checks"]
+    return next((c for c in checks if c["name"] == name), None)
+
+
+def check_push(device, home, args, work, stack):
+    """R136：推送唤醒的开关、不可用说明、经 UnifiedPush 广播协议的唤醒与关闭。"""
+    home("device", "set-approver", "phone", "on")
+    home("approval", "timeout", "3m")
+    # 没有分发器：页面说明推送不可用，打开按钮置灰；home 的 doctor 说明 phone 没有登记推送。
+    device.shell("am", "start", "-n", f"{APP}/.PushWakeActivity")
+    wait_for("推送唤醒页说明没有分发器", lambda: (lambda values: any("没有找到 UnifiedPush 分发器" in v for v in values)
+                                             and any("官方推送中继未部署" in v for v in values))(ui_values(device.ui())), timeout=60)
+    assert node_enabled(device, "r136_enable") is False, "没有分发器时“打开推送唤醒”应置灰"
+    hint = home_doctor(home, "push")
+    assert hint and "推送不可用" in hint["detail"] and "phone" in hint["detail"], hint
+
+    # 装上假分发器，推送地址指向宿主机上的假推送中继；在页面上打开推送。
+    url, received = push_relay(stack)
+    device.adb("install", "-g", build_distributor(args.sdk, args.build_tools, work), timeout=180)
+    stack.callback(device.adb, "uninstall", DISTRIBUTOR, check=False)
+    device.shell("am", "broadcast", "-n", f"{DISTRIBUTOR}/.FakeDistributor", "-a", "link.bewith.nexus.e2e.CONFIG",
+                 "--es", "endpoint", url)
+    device.shell("am", "start", "-n", f"{APP}/.PushWakeActivity")
+    device.wait_tap("打开推送唤醒", lambda value: value == "r136_enable")
+    wait_for("home 收到 phone 的推送登记",
+             lambda: any(t["device"] == "phone" for t in home("push", "status")["targets"]), timeout=60)
+    assert device.nexus("push", "status")["enabled"] is True
+
+    # 命中 ask：home 向推送地址发句柄；假分发器把它按 MESSAGE 投给 App，App 认出句柄。
+    cred = home("agent", "issue", "--label", "pushbot", "--ttl", "1h", "--ask", "term.exec@home")["credential"]
+    agent = subprocess.Popen([*home.base, "--agent", cred, "exec", "home", "--reason", "r136-reason", "--", "echo", "r136-cmd"],
+                             env=home.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        wait_for("假推送中继收到唤醒", lambda: bool(received), timeout=60)
+        head, body = received[0]
+        seen = head + body
+        for secret in ("pushbot", "r136-cmd", "r136-reason", "term.exec", "home", "phone"):
+            assert secret not in seen, f"推送里出现了 {secret!r}"
+        assert re.fullmatch(r"[0-9a-f]{64}", body), f"推送内容应当只是唤醒句柄：{body!r}"
+        device.shell("am", "broadcast", "-n", f"{DISTRIBUTOR}/.FakeDistributor", "-a", "link.bewith.nexus.e2e.FORWARD",
+                     "--es", "message", body)
+        wait_for("App 认出唤醒句柄", lambda: device.nexus("push", "status").get("last_wake_ms") is not None, timeout=60)
+        ticket = wait_for("手机取回审批单", lambda: next(iter(device.nexus("approval", "ls")["approvals"]), None), timeout=60)
+        device.nexus("approval", "approve", ticket["id"])
+        out, err = agent.communicate(timeout=60)
+        assert agent.returncode == 0 and out == "r136-cmd\n", f"agent 没有得到放行：{agent.returncode} {err[-400:]}"
+    finally:
+        stop_process(agent)
+    audit = home("audit")
+    assert any(e.get("capability") == "approval.push" and e.get("outcome") == "allow" for e in audit["events"]), "home 应记下已发推送"
+
+    # 关闭推送：home 删除登记，手机不再认旧句柄。
+    device.shell("am", "start", "-n", f"{APP}/.PushWakeActivity")
+    device.wait_tap("关闭推送唤醒", lambda value: value == "r136_disable")
+    wait_for("home 删除 phone 的推送登记",
+             lambda: not any(t["device"] == "phone" for t in home("push", "status")["targets"]), timeout=60)
+    assert device.nexus("push", "wake", body)["known"] is False, "关闭推送后旧句柄应失效"
+    print(json.dumps({"push_wake": {"relay_requests": len(received)}}, ensure_ascii=False), flush=True)
+
+
 def run(args, work):
     proof = "nexus-management-" + secrets.token_hex(8)
     remote = "/data/local/tmp/" + proof
@@ -473,6 +614,10 @@ def run(args, work):
         print(json.dumps({"path": status["path"], "node_rtt_ms": status["rtt_ms"],
                           **{key: health[key] for key in ("connect_ms", "ttfb_ms", "total_ms", "observed_at")}},
                          ensure_ascii=False), flush=True)
+        if args.check_push:
+            check_push(device, home, args, work, stack)
+            if args.push_only:
+                return
         if args.check_sensors:
             check_sensors(device, home)
             if args.sensors_only and not args.check_inbox:
@@ -507,6 +652,9 @@ def main():
     parser.add_argument("--check-sensors", action="store_true",
                         help="另外验收手机传感器：默认关闭立即失败，打开定位后经单次放行得到一次定位（R141）")
     parser.add_argument("--sensors-only", action="store_true", help="和 --check-sensors 一起用：传感器验收后结束")
+    parser.add_argument("--check-push", action="store_true",
+                        help="另外验收推送唤醒：不可用说明、经假 UnifiedPush 分发器登记与唤醒、关闭后句柄失效（R136）")
+    parser.add_argument("--push-only", action="store_true", help="和 --check-push 一起用：推送唤醒验收后结束")
     parser.add_argument("--inbox-only", action="store_true", help="和 --check-inbox 一起用：收件箱验收后结束，不打开系统查看器")
     args = parser.parse_args()
     for key in ("apk", "bin", "android_bin", "relay_bin", "sdk"):

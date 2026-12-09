@@ -198,8 +198,8 @@ scenario! {
         let st = w.cli_ok("home", &["push", "status"]).await;
         let t = target(&st, "phone").expect("home 上应有 phone 的推送登记");
         assert!(t["last"].is_null(), "{st}");
-        // laptop 是管理设备（审批设备）但没登记推送：列出来。
-        assert_eq!(st["approvers_without_push"], serde_json::json!(["laptop"]), "{st}");
+        // 管理设备 laptop 总是审批设备，不算“缺了推送”；phone 已登记。
+        assert_eq!(st["approvers_without_push"], serde_json::json!([]), "{st}");
         assert_eq!(st["official_relay_deployed"], false, "{st}");
         let c = doctor_check(&w, "home", "push:phone").await;
         assert_eq!(c["status"], "ok", "{c}");

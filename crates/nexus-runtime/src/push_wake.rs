@@ -87,7 +87,8 @@ impl PushState {
     }
 }
 
-/// 推送地址是否可以接受：https（或回环地址上的 http，供本机测试与自建），不带账号，长度有限，没有空白和控制字符。
+/// 推送地址是否可以接受：https（或回环地址上的 http：只用于测试，真正发送时传输层还要求测试开关），
+/// 不带账号，长度有限，没有空白和控制字符。
 pub(crate) fn valid_endpoint(endpoint: &str) -> Result<(), &'static str> {
     if endpoint.is_empty() || endpoint.len() > PUSH_MAX_ENDPOINT {
         return Err("推送地址为空或太长");
@@ -468,8 +469,12 @@ impl<T: Transport, S: System> Node<T, S> {
         let mut approvers_without_push = Vec::new();
         if let Some(roster) = &roster {
             let approvers = self.approvals.borrow().config.approvers.clone();
+            // 只列显式打开了审批资格的设备（通常是手机）：管理设备总是审批设备，多半是电脑，不当成缺了推送。
             for d in &roster.devices {
-                if is_approver(roster, self.me(), &approvers, d.node_id) && !st.targets.records.iter().any(|r| r.device == d.node_id) {
+                if d.role != DeviceRole::Admin
+                    && is_approver(roster, self.me(), &approvers, d.node_id)
+                    && !st.targets.records.iter().any(|r| r.device == d.node_id)
+                {
                     approvers_without_push.push(d.name.clone());
                 }
             }

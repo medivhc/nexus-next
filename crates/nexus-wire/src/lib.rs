@@ -387,7 +387,7 @@ pub struct PushStatus {
     pub last_wake: Option<Timestamp>,
     /// 在本机登记了推送的审批设备。
     pub targets: Vec<PushTargetInfo>,
-    /// 本机的审批设备里没有登记推送的（它们只在 App 运行时收到审批单）。
+    /// 在本机打开了审批资格（`set-approver`，不含管理设备）却没有登记推送的设备（它们只在 App 运行时收到审批单）。
     pub approvers_without_push: Vec<String>,
     /// 官方推送中继是否已部署：未部署，线上默认不可用。
     pub official_relay_deployed: bool,

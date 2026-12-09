@@ -55,6 +55,7 @@ url = "https://stitch.googleapis.com/mcp"
 | `33116be54c21497fb705e5dd931bd189` | D7 | 安全与凭据 → 收件箱（桌面两栏 + 最近的裁决表） | R140 | 2026-12-09 / `7cc00f8` | 同上 |
 | `0a05d927a3c240438be74705530c019d` | D7 | 安全与凭据 → 签名审批（登记表、移除确认、待签名审批单只读）+ Vault“需本人签名释放” | R137、R138 | 2026-12-09 / `6563a6f` | [手机 Agent 增强](../feature-points/agent-phone.md) |
 | `7372dfca2d5745f08d70667a8dab41d2` | M7 | Android 签名审批：登记、不支持态、待签名单、生物识别、结果条 | R137、R138 | 2026-12-09 / `6563a6f` | 同上 |
+| `3f5f62d76f574199ae8ea547c537cabb` | M7 | Android「安全设置 → 推送唤醒」：说明卡、UnifiedPush 通道与分发器选择、打开/关闭、没有分发器的不可用态（按钮置灰）、官方推送中继未部署、各设备登记结果（未测） | R136 | 2026-12-09 / `b56b2a3` | [手机 Agent 增强](../feature-points/agent-phone.md) |
 | `632a5e7970664aecaa50d0a916c94d14` | W4 / M7 | Android 打开分享链接：入口（粘贴）、打开前确认、访客页、过期/撤销失败 | R166 | 2026-12-09 / `6563a6f` | [Android 打开分享链接](../feature-points/share-android-app.md) |
 
 与实现的差异写在各功能点文档里；实现已验收的部分不为贴合稿大改。经 MCP 调用 `generate_screen_from_text` 时，默认模型常在客户端 60 秒处超时且 `list_screens` 对该项目返回空、拿不到 ID；改用 `GEMINI_3_5_FLASH_LITE` 后调用在超时前返回屏幕 ID。

@@ -634,7 +634,8 @@ async fn http_exchange(
 }
 
 /// 推送唤醒（R136）：向 UnifiedPush 推送地址 POST 不透明的唤醒内容，返回 HTTP 状态码。
-/// 只接受 https，或回环地址上的 http（测试与本机自建）。请求只带 Host、TTL、Urgency、内容类型与长度，
+/// 只接受 https；回环地址上的明文 http 只在测试里（环境变量 `NEXUS_PUSH_ALLOW_LOOPBACK_HTTP=1`）允许，
+/// 免得审批设备借推送让本机向自己的本地服务发请求。请求只带 Host、TTL、Urgency、内容类型与长度，
 /// 不带 User-Agent、设备名或任何业务信息；不跟随重定向、不重试（推送丢失不改变授权结果）。
 pub(crate) async fn push_post(endpoint: &str, tls: &rustls::ClientConfig, body: Vec<u8>) -> io::Result<u16> {
     let invalid_url = || io::Error::new(io::ErrorKind::InvalidInput, "推送地址无效");
@@ -649,7 +650,8 @@ pub(crate) async fn push_post(endpoint: &str, tls: &rustls::ClientConfig, body: 
     let loopback = host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
     match url.scheme() {
         "https" => {}
-        "http" if loopback => {}
+        "http" if loopback && std::env::var_os("NEXUS_PUSH_ALLOW_LOOPBACK_HTTP").is_some_and(|v| v == "1") => {}
+        "http" => return Err(io::Error::new(io::ErrorKind::InvalidInput, "推送地址必须是 https（明文 http 只在测试里允许）")),
         _ => return Err(invalid_url()),
     }
     let port = url.port_or_known_default().ok_or_else(invalid_url)?;

@@ -3,7 +3,7 @@
 本文档只描述系统对外可观察的行为，不描述实现方式。每条需求有一个稳定的编号，
 测试用 `covers` 标注它验证了哪些编号，`tools/check.py` 检查两者是否对得上。
 
-范围：阶段 0–5（节点与设备、终端、agent、网页节点、统一网络、文件、多路径），以及之后的易用性改进（M6）、日常可用（M7）、网页节点补齐（M8：网页里浏览工作区、打开网页服务、硬件能力）、分享与凭据（M9：临时分享、Vault）、根密钥轮换与完整 MCP（M10）、远程桌面（M11.1）、Android 应用内加入（M11.2）、macOS / Windows 版本（M11.3）、多路径补齐（M11.4）和零散的已知限制（M11.5），跨设备随需审批（M12，R95–R99；M12.1 命令行、M12.2 网页、M12.3 Android 已实现；M12.4 审批补齐与 Vault 注入进程，R116–R118），网页服务里的 WebSocket 和流式回应（M13.1，R114、R115），网络运行时的日常替代与省电（N1、N2，R100–R104），DNS 改写、连接记录、HTTP 调试与选路（N3、N5、N6，R105–R110），经 SOCKS5 转发 UDP 和 Android 按应用选择出口（R111、R112），Product V1 的服务健康、单流归因与跨平台管理（R119–R121），设备审批入网与官方兼容/自建发现服务（R122–R123），跨平台节点管理与策略下发（R124–R125），连通性韧性：中继网格、Peer Transit、LAN Gateway 与连通性诊断（R126–R135），本地代理引擎与 Android 后台保活引导（R142–R143），以及实测需求补齐（R144–R149：恢复码抄写校验与恢复就绪、daemon 保活安装、Android VPN 真实状态与自动恢复、同机归属与能力标签、本机网段自检；R150–R151：应用 × 域名/地址段交叉规则与遮蔽审计；R152–R154：远程单条规则快捷命令、Android 策略到达提示、启动参数可观测；R155–R156：Android DNS 解析探测、管理界面终端标签；R157–R158：管理界面补齐规则编辑/Vault/网络参数、无头 `nexus ui`；R159：设备级 `.internal` 多端口服务组；R160–R161：临时分享原始 TCP 服务的浏览器 VNC 与命令行访客；R162：恢复码门限分片），管理端七大分区导航与总览（R163），临时分享 SSH 服务的浏览器内端到端终端（R164），管理界面的恢复码门限分片卡片（R165），Android 应用以访客身份打开临时分享链接（R166），手机 Agent 增强（R136–R141；其中 R137–R138 本人签名审批与 Vault 签名释放、R139 `ask_human` 结构化询问、R140 agent 收件箱、R141 手机传感器已实现，R136 推送唤醒待实现），共 166 条需求，其中 165 条已实现、1 条待实现。R113 没有使用。状态注明对应的里程碑。
+范围：阶段 0–5（节点与设备、终端、agent、网页节点、统一网络、文件、多路径），以及之后的易用性改进（M6）、日常可用（M7）、网页节点补齐（M8：网页里浏览工作区、打开网页服务、硬件能力）、分享与凭据（M9：临时分享、Vault）、根密钥轮换与完整 MCP（M10）、远程桌面（M11.1）、Android 应用内加入（M11.2）、macOS / Windows 版本（M11.3）、多路径补齐（M11.4）和零散的已知限制（M11.5），跨设备随需审批（M12，R95–R99；M12.1 命令行、M12.2 网页、M12.3 Android 已实现；M12.4 审批补齐与 Vault 注入进程，R116–R118），网页服务里的 WebSocket 和流式回应（M13.1，R114、R115），网络运行时的日常替代与省电（N1、N2，R100–R104），DNS 改写、连接记录、HTTP 调试与选路（N3、N5、N6，R105–R110），经 SOCKS5 转发 UDP 和 Android 按应用选择出口（R111、R112），Product V1 的服务健康、单流归因与跨平台管理（R119–R121），设备审批入网与官方兼容/自建发现服务（R122–R123），跨平台节点管理与策略下发（R124–R125），连通性韧性：中继网格、Peer Transit、LAN Gateway 与连通性诊断（R126–R135），本地代理引擎与 Android 后台保活引导（R142–R143），以及实测需求补齐（R144–R149：恢复码抄写校验与恢复就绪、daemon 保活安装、Android VPN 真实状态与自动恢复、同机归属与能力标签、本机网段自检；R150–R151：应用 × 域名/地址段交叉规则与遮蔽审计；R152–R154：远程单条规则快捷命令、Android 策略到达提示、启动参数可观测；R155–R156：Android DNS 解析探测、管理界面终端标签；R157–R158：管理界面补齐规则编辑/Vault/网络参数、无头 `nexus ui`；R159：设备级 `.internal` 多端口服务组；R160–R161：临时分享原始 TCP 服务的浏览器 VNC 与命令行访客；R162：恢复码门限分片），管理端七大分区导航与总览（R163），临时分享 SSH 服务的浏览器内端到端终端（R164），管理界面的恢复码门限分片卡片（R165），Android 应用以访客身份打开临时分享链接（R166），手机 Agent 增强（R136–R141；其中 R137–R138 本人签名审批与 Vault 签名释放、R139 `ask_human` 结构化询问、R140 agent 收件箱、R141 手机传感器、R136 推送唤醒（UnifiedPush）已实现），共 166 条需求，全部已实现。R113 没有使用。状态注明对应的里程碑。
 用法见 `docs/manual.md`，各里程碑的功能点见 `docs/feature-points/`。
 
 ## 需求追踪入口（2026-12-02）
@@ -126,14 +126,14 @@
 
 让任何一家的 agent 在授权下用上用户的手机和用户本人：高风险操作要手机上的本人签名确认，agent 能向本人提问、按次借用手机传感器，
 用户在手机上集中处理 agent 的待办。信任模型、推送架构和 Given/When/Then 验收见 [docs/feature-points/agent-phone.md](docs/feature-points/agent-phone.md)。
-推送中继与发现服务一样不可信、只做唤醒；**官方推送中继部署并独立验证前，不得宣称线上默认可用。** 本期只覆盖 Android（FCM）。
+推送中继与发现服务一样不可信、只做唤醒；**官方推送中继未部署，线上默认不可用；部署并独立验证前，不得宣称线上默认可用。** 本期只覆盖 Android，推送通道先用 UnifiedPush（开放标准、可自建，例如 ntfy），通道做成可替换的一层，FCM 以后再接。
 
 ### R136 审批与询问的推送唤醒
-- 状态：待实现
+- 状态：已实现（协议 19.25；推送通道 UnifiedPush。`PASS(sim)`、`PASS(real)`（本机多进程 + 回环上的假推送中继：推送只含 64 位十六进制句柄、原始请求里没有 agent/命令/理由/能力/设备名/网络 ID、手机认出句柄后经 Nexus 通道取回并放行、问题同样唤醒、伪造句柄不认、中继不可用时超时按拒绝且 `nexus doctor` 说明推送不可用、撤销审批资格/关闭推送/中继回 410 后删除登记且旧句柄失效，`crates/nexus-cli/tests/push_wake.rs`）；Android 外壳（UnifiedPush 连接方、「推送唤醒」页）用 android-34 的 `android.jar` 本地 `javac` 编译通过，AOSP 用例 `tools/android_management_e2e.py --check-push`（假分发器 + 宿主机假推送中继）已加、本地 `NOT_RUN`（交 CI）；真实分发器（ntfy）与真实 UnifiedPush 服务器送达、App 被系统回收后后台拉起 VPN、Doze 下的唤醒延迟 `NOT_RUN`（需真机）；FCM 未做；**官方推送中继未部署，线上默认不可用**。见 [功能点与验收](docs/feature-points/agent-phone.md)）
 - 手机是审批设备时可以登记推送；App 进程不在运行时，命中 `ask` 的审批单和 R139 的问题经推送唤醒手机并显示通知，可直接裁决。
 - 推送只带不透明的唤醒句柄，不含 agent、命令、资源、理由、网络 ID 或设备名；内容在手机被唤醒后经 Nexus 端到端通道取回。
 - 推送丢失或推送中继不可用时，授权结果与没有推送时一致，超时仍按拒绝；`nexus doctor` 能说明推送不可用。关闭推送或撤销审批资格后旧句柄失效。
-- 推送中继有官方兼容与用户自建两种部署，协议相同；自己编译 APK 的用户可以用自己的 Firebase 项目。
+- 推送中继有官方兼容与用户自建两种部署，协议相同（UnifiedPush 推送地址 + HTTP POST）；官方推送中继未部署，线上默认不可用，用户可自建（例如 ntfy）。推送通道可替换，以后接 FCM 时自己编译 APK 的用户可以用自己的 Firebase 项目。
 
 ### R137 生物识别确认的硬件签名审批
 - 状态：已实现（协议 19.23；`PASS(sim)`、`PASS(real)`（本机多进程，软件密钥扮演手机：未登记/签名不符/无签名裁决被拒并记审计、登记与移除、普通 ask 不受影响，`crates/nexus-cli/tests/signed_approval.rs`）、管理页 `PASS(chromium)`（`apps/nexus-management/tests/signed-approval.test.mjs`）；Android Keystore + BiometricPrompt 流程只在 CI 的 AOSP 编译，“不支持强生物识别不能登记”用例已加入 `tools/android_security_overview_e2e.py`，本地 `NOT_RUN`；真实指纹签名、StrongBox、生物识别变化后失效 `NOT_RUN`（需真机）。见 [功能点与验收](docs/feature-points/agent-phone.md)）
@@ -147,12 +147,12 @@
 - 拒绝、超时或验签失败时不输出任何秘密内容，`nexus run` 不启动程序，返回结构化错误。
 
 ### R139 `ask_human` 结构化询问
-- 状态：已实现（协议 19.21；`PASS(sim)`、`PASS(real)`（本机多进程：四种题型、超时、拒答、无授权 agent 被拒、撤销授权结束挂起问题、审计，`crates/nexus-cli/tests/ask_human.rs`）、管理页 D7 `PASS(chromium)`、网页 W2 卡片逻辑单测；网页节点真实浏览器端到端、Android 通知与点击进入管理页 `NOT_RUN`，推送唤醒属 R136 未做。见 [功能点与验收](docs/feature-points/agent-phone.md)）
+- 状态：已实现（协议 19.21；`PASS(sim)`、`PASS(real)`（本机多进程：四种题型、超时、拒答、无授权 agent 被拒、撤销授权结束挂起问题、审计，`crates/nexus-cli/tests/ask_human.rs`）、管理页 D7 `PASS(chromium)`、网页 W2 卡片逻辑单测；网页节点真实浏览器端到端、Android 通知与点击进入管理页 `NOT_RUN`，推送唤醒由 R136 提供（UnifiedPush）。见 [功能点与验收](docs/feature-points/agent-phone.md)）
 - 有询问授权的 agent 可以通过 MCP 工具 `ask_human` 或 `nexus ask-human` 向本人提问：确认、单选、多选或短文本；问题出现在审批设备上，回答原样回到 agent，记审计。
 - 超时得到结构化的 `timeout`，不当成任何选项；没有授权得到 `denied` 且审批设备上看不到问题。回答只是数据，不构成授权，不能替代审批。
 
 ### R140 Android 上的 agent 收件箱
-- 状态：已实现（协议 19.22；`PASS(sim)`、`PASS(real)`（本机多进程：汇总、无审批资格只看会话、最近结局、结束会话记审计、agent 被拒、白名单 IPC 与只读查看，`crates/nexus-cli/tests/agent_inbox.rs`）、管理页 D7 与 Android 内嵌页 `PASS(chromium)`；Android AOSP 用例 `tools/android_management_e2e.py --check-inbox` 已加、`NOT_RUN`（交 CI）；推送唤醒属 R136 未做。见 [功能点与验收](docs/feature-points/agent-phone.md)）
+- 状态：已实现（协议 19.22；`PASS(sim)`、`PASS(real)`（本机多进程：汇总、无审批资格只看会话、最近结局、结束会话记审计、agent 被拒、白名单 IPC 与只读查看，`crates/nexus-cli/tests/agent_inbox.rs`）、管理页 D7 与 Android 内嵌页 `PASS(chromium)`；Android AOSP 用例 `tools/android_management_e2e.py --check-inbox` 已加、`NOT_RUN`（交 CI）；推送唤醒由 R136 提供（UnifiedPush）。见 [功能点与验收](docs/feature-points/agent-phone.md)）
 - Android 应用里有一个收件箱，集中显示待审批单、待回答的问题、各 agent 正在运行的终端会话和最近的裁决（结局与时间）。它是共享管理页的一页：桌面在「安全与凭据 → 收件箱」，Android 在「安全」标签里，审批与提问通知点开也落在收件箱；命令行 `nexus inbox`。
 - 从收件箱可以只读查看会话输出（不发送按键、不改变尺寸）、进入终端（受 R04、R30 的权限约束）或结束会话，结束操作记审计；只显示本机有权看到的内容：不是某台设备的审批设备时看不到它的单子、问题和结局，界面说明原因；agent 凭据不能读收件箱。
 - 最近的结局只在各设备常驻程序的内存里（重启清空），不含回答内容与拒绝说明。
