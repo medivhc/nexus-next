@@ -246,7 +246,7 @@ mod tests {
             .await
             .unwrap_err()
             .contains("连接被拒绝"));
-        let (addr, _t) = fake([b'H', b'T'], None).await;
+        let (addr, _t) = fake(*b"HT", None).await;
         assert!(probe(&addr, PROBE_HOST, PROBE_PORT)
             .await
             .unwrap_err()
