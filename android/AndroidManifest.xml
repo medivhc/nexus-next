@@ -39,6 +39,8 @@
     </queries>
     <!-- 应用分流（N1）：列出已安装应用供用户选择绕过 VPN。 -->
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+    <!-- 应用分流（R167）：小米/HyperOS、OPPO、vivo 等国产系统另有「读取应用列表」运行时权限，未授予时只返回系统应用。 -->
+    <uses-permission android:name="com.android.permission.GET_INSTALLED_APPS" />
     <application
         android:label="Nexus"
         android:icon="@mipmap/ic_launcher"
