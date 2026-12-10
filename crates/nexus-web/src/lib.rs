@@ -26,6 +26,13 @@ fn js_err(e: WireError) -> JsError {
     JsError::new(&e.message)
 }
 
+fn web_push_text(r: nexus_web_core::WebPushResult) -> String {
+    match r {
+        nexus_web_core::WebPushResult::Refused(why) => format!("refused:{why}"),
+        other => other.kind().to_string(),
+    }
+}
+
 fn diagnostic_error(code: ErrorCode) -> &'static str {
     match code {
         ErrorCode::Denied | ErrorCode::ApprovalDenied | ErrorCode::ApprovalTimeout => "denied",
@@ -474,6 +481,23 @@ impl Session {
             let outcome = node.approval_decide(&device, &id, decision).await.map_err(js_err)?;
             Ok(JsValue::from_str(outcome.kind()))
         })
+    }
+
+    /// 网页推送（R173）：把浏览器的 Web Push 订阅登记到一台设备。参数都是页面从 `PushSubscription` 与 WebCrypto
+    /// 拿到的 base64url 文本和十六进制句柄（见 web/push.mjs），由设备校验。Promise 的结果是
+    /// `registered`、`unreachable`、`outdated` 或 `refused:<说明>`（不会 reject）。
+    pub fn web_push_register(&self, device: String, endpoint: String, p256dh: String, auth: String, vapid_key: String, handle: String) -> js_sys::Promise {
+        let node = self.node.clone();
+        future_to_promise(async move {
+            let r = node.web_push_register(&device, &endpoint, &p256dh, &auth, &vapid_key, &handle).await;
+            Ok(JsValue::from_str(&web_push_text(r)))
+        })
+    }
+
+    /// 网页推送（R173）：取消这把通行密钥在一台设备上这个推送地址的登记。结果同 `web_push_register`。
+    pub fn web_push_unregister(&self, device: String, endpoint: String) -> js_sys::Promise {
+        let node = self.node.clone();
+        future_to_promise(async move { Ok(JsValue::from_str(&web_push_text(node.web_push_unregister(&device, &endpoint).await))) })
     }
 
     /// 各设备上等待本人回答的问题（R139）：Promise 的结果是 JSON 对象 `{ questions: [...], unreachable: [...] }`，

@@ -129,7 +129,7 @@ pub(crate) fn clean_reason(reason: &str) -> Option<String> {
     (!reason.trim().is_empty()).then(|| reason.chars().take(MAX_REASON_CHARS).collect())
 }
 
-fn approval_action(me: &str, what: &str) -> Action {
+pub(crate) fn approval_action(me: &str, what: &str) -> Action {
     Action {
         capability: Capability::parse(what).expect("内置能力名合法"),
         resource: ResourcePath::parse(&format!("{me}/approval")).unwrap_or_else(|_| ResourcePath::parse("approval").expect("合法")),

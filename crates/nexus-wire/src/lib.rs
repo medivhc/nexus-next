@@ -21,7 +21,7 @@ pub use service_health::{ServiceHealth, ServiceHealthCheck, ServiceHealthError, 
 /// 规则见 docs/protocol.md。
 pub const WIRE_VERSION: u16 = 19;
 /// 次版本：同一主版本内只增加请求、回应和错误码，已有的编码不变（M7.1）。
-pub const WIRE_MINOR: u16 = 26;
+pub const WIRE_MINOR: u16 = 27;
 /// 单帧上限。超过即视为协议错误。
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -341,6 +341,16 @@ pub enum Request {
     #[cfg(target_arch = "wasm32")]
     #[doc(hidden)]
     WasmPad19,
+    /// 网页推送（19.27，R173）：有审批授权（`approval.push.register@<本机>`，`approval.*` 覆盖）的网页登录把浏览器的
+    /// Web Push 订阅登记到这台设备，与这把通行密钥绑定。字段都是浏览器给出的 base64url（无填充）：`p256dh` 是订阅的
+    /// P-256 公钥（65 字节），`auth` 是订阅的认证密钥（16 字节），`vapid_key` 是浏览器为这个订阅生成的 VAPID 私钥
+    /// （32 字节，ES256；对应的公钥就是订阅时的 applicationServerKey），`handle` 是 64 个小写十六进制字符的随机句柄。
+    /// 之后有命中 `ask` 的审批单或给本人的问题时，这台设备按 RFC 8291（aes128gcm）加密、RFC 8292（VAPID）签名，
+    /// 向 `endpoint` 推送只含 `handle` 的内容。同一把通行密钥、同一个推送地址再登记即替换。回应 `Ok`。
+    /// 只接受网页登录；旧设备回应 `UnsupportedVersion`（网页显示“版本较旧”）。网页节点也编译（它是发出方）。
+    WebPushRegister { endpoint: String, p256dh: String, auth: String, vapid_key: String, handle: String },
+    /// 网页推送（19.27，R173）：删除这把通行密钥在这台设备上、推送地址为 `endpoint` 的登记（没有也算成功）。回应 `Ok`。
+    WebPushUnregister { endpoint: String },
 }
 
 /// 推送唤醒（R136）：唤醒句柄是 32 字节随机数的十六进制（64 个字符）。
@@ -906,6 +916,7 @@ impl Request {
             Request::SensorCapture { .. } => TrafficClass::Interactive,
             #[cfg(not(target_arch = "wasm32"))]
             Request::PushWakeRegister { .. } | Request::PushWakeUnregister => TrafficClass::Interactive,
+            Request::WebPushRegister { .. } | Request::WebPushUnregister { .. } => TrafficClass::Interactive,
             #[cfg(target_arch = "wasm32")]
             _ => TrafficClass::Interactive,
         }

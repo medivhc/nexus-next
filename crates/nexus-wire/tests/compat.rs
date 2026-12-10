@@ -234,6 +234,14 @@ fn request_samples() -> Vec<(&'static str, Request)> {
         Request::SensorCapture { kind: HardwareKind::Microphone, max_ms: 10_000 },
         Request::PushWakeRegister { endpoint: "https://push.example.org/up/abc".into(), handle: "ab".repeat(32) },
         Request::PushWakeUnregister,
+        Request::WebPushRegister {
+            endpoint: "https://push.example.org/wpush/abc".into(),
+            p256dh: "BCVxsr7N".into(),
+            auth: "BTBZMqHH".into(),
+            vapid_key: "yfWPiYE-".into(),
+            handle: "cd".repeat(32),
+        },
+        Request::WebPushUnregister { endpoint: "https://push.example.org/wpush/abc".into() },
     ];
     all.into_iter()
         .map(|r| {
@@ -301,6 +309,8 @@ fn request_samples() -> Vec<(&'static str, Request)> {
                 Request::SensorCapture { .. } => "request.sensor_capture",
                 Request::PushWakeRegister { .. } => "request.push_wake_register",
                 Request::PushWakeUnregister => "request.push_wake_unregister",
+                Request::WebPushRegister { .. } => "request.web_push_register",
+                Request::WebPushUnregister { .. } => "request.web_push_unregister",
             };
             (name, r)
         })
