@@ -1,5 +1,7 @@
 # Nexus Next — Agent 协作与开发规约
 
+> **只是要在一台机器上安装、运行 Nexus（不是开发本仓库）**：按 [docs/install-for-agents.md](docs/install-for-agents.md) 执行，下面的开发规约不适用。
+
 本文件是仓库级 Agent 入口，适用于 Claude Code、Codex 以及其他能够读取仓库的编程 Agent。目标是**从真实 GitHub 状态续接开发、按需求编号交付、尽可能安全并行、基于证据验收**，而不是把某次会话里的待办当成永久事实。
 
 ## 1. 每次任务开始：先恢复当前事实
