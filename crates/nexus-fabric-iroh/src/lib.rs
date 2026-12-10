@@ -318,6 +318,16 @@ impl IrohTransport {
     #[cfg(target_arch = "wasm32")]
     fn sync_health(&self) {}
 
+    /// 等到连上至少一个中继（网页节点的载入进度用，R179）。超时由调用方决定。
+    pub async fn relay_online(&self) {
+        self.ep.online().await
+    }
+
+    /// 最近一次连中继失败的原因（没有失败过时为 `None`）。
+    pub fn relay_error(&self) -> Option<String> {
+        self.ep.home_relay_status().get().iter().find_map(|s| s.last_error().map(|e| e.to_string()))
+    }
+
     /// Prevalidate a second relay on active QUIC connections. Default is on-demand.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn set_relay_hot_standby(&self, enabled: bool) {

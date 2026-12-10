@@ -40,7 +40,7 @@ impl<T: Transport> WebNode<T> {
                 Ok(Self { transport, session, devices, drive_cache: Default::default(), svc_protos: Default::default() })
             }
             Response::Error(e) => Err(e),
-            other => Err(WireError::new(ErrorCode::Internal, format!("入口设备的回应无法理解：{other:?}"))),
+            other => Err(crate::unexpected("入口设备的", &other)),
         }
     }
 
@@ -120,7 +120,7 @@ impl<T: Transport> WebNode<T> {
     pub async fn status(&self, device: &str) -> Result<NodeInfo, WireError> {
         match self.rpc(device, Request::NodeInfo).await? {
             Response::NodeInfo(info) => Ok(info),
-            other => Err(WireError::new(ErrorCode::Internal, format!("回应无法理解：{other:?}"))),
+            other => Err(crate::unexpected("", &other)),
         }
     }
 
@@ -162,7 +162,7 @@ impl<T: Transport> WebNode<T> {
     pub async fn session_list(&self, device: &str) -> Result<Vec<SessionInfo>, WireError> {
         match self.rpc(device, Request::SessionList).await? {
             Response::Sessions(list) => Ok(list),
-            other => Err(WireError::new(ErrorCode::Internal, format!("回应无法理解：{other:?}"))),
+            other => Err(crate::unexpected("", &other)),
         }
     }
 
@@ -170,7 +170,7 @@ impl<T: Transport> WebNode<T> {
     pub async fn session_kill(&self, device: &str, session: &str) -> Result<(), WireError> {
         match self.rpc(device, Request::SessionKill { name: session.to_string() }).await? {
             Response::Ok => Ok(()),
-            other => Err(WireError::new(ErrorCode::Internal, format!("回应无法理解：{other:?}"))),
+            other => Err(crate::unexpected("", &other)),
         }
     }
 
@@ -198,7 +198,7 @@ impl<T: Transport> WebNode<T> {
                 Ok(WebTerminal { reader: FrameReader::new(rd), writer })
             }
             Response::Error(e) => Err(e),
-            other => Err(WireError::new(ErrorCode::Internal, format!("回应无法理解：{other:?}"))),
+            other => Err(crate::unexpected("", &other)),
         }
     }
 }
