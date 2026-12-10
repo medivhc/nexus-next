@@ -177,6 +177,31 @@ M7.1 起，同一协议主版本内的任何两个版本互相连得上（R65）
 去掉原来在同一序号上的占位 `Request::WasmPad11`、`Response::WasmPad7`：网页节点上各变体的序号与编码不变，常驻设备一侧没有变化。
 没有新的 fixtures（编码不变）。
 
+### 19.27：网页推送通知（R173）
+
+请求末尾（`PushWakeUnregister` / `WasmPad19` 之后）追加 `WebPushRegister { endpoint, p256dh, auth, vapid_key, handle }` 与
+`WebPushUnregister { endpoint }`，回应 `Ok`。两者在 wasm32 上也编译（网页节点是发出方），常驻设备与网页节点上序号相同。
+（R172 并行分支也申请了 19.27，由合并方重新编号。）
+
+- 只接受网页登录（`Principal::Web`）。`WebPushRegister` 要求这把通行密钥有接收方的审批授权（`approval.push.register@<本机>/approval`，
+  `approval.*` 覆盖；判定同 `ApprovalList`，被拒记审计 `approval.push.register`）；`WebPushUnregister` 只要求网页会话本身有效
+  （没有审批授权的会话也能关掉自己的推送）。设备身份回应 `Denied`（设备用 19.25 的推送唤醒），agent 凭据拒绝并记审计。
+- 字段：`endpoint` 同 19.25 的规则（https，明文 http 只接受回环且发送方只在 `NEXUS_PUSH_ALLOW_LOOPBACK_HTTP=1` 下发送，≤512 字符）；
+  `p256dh` 是订阅的 P-256 公钥（65 字节未压缩点）、`auth` 是 16 字节认证密钥、`vapid_key` 是 32 字节 P-256 私钥，三者都是 base64url；
+  `handle` 同 19.25（64 个小写十六进制字符）。不合格回应 `InvalidInput`。
+- 登记以（通行密钥凭据 ID，`endpoint`）为键，同键再登记即替换；一把通行密钥最多 8 个推送地址（超出替换最早的），本机最多 64 条。
+- 之后有命中 `ask` 的审批单或给本人的问题（`--to` 某台设备的问题除外）时，接收方按 RFC 8291 用新的临时 P-256 密钥与 16 字节盐把 `handle`
+  加密成一条 `aes128gcm` 记录（`rs` = 4096），按 RFC 8292 用 `vapid_key` 签一个 ES256 JWT（`aud` 为推送地址的源，`exp` 为 12 小时后，
+  `sub` 固定为 `mailto:webpush@nexus.invalid`），POST 到 `endpoint`：`Content-Encoding: aes128gcm`、`Authorization: vapid t=<JWT>, k=<公钥>`、
+  `TTL: 60`、`Urgency: high`，不带 User-Agent，不重试、不跟随重定向。
+- 删除登记：`WebPushUnregister`；名册变化后与每次发送前核对，通行密钥被吊销、同名重新登记（凭据 ID 不同）或授权里不再有审批授权时删除；
+  推送服务回应 404/410 时删除。推送失败只记下最近结果（`PushStatus.targets` 里设备名为 `web:<通行密钥>`，`nexus doctor` 的 `push:web:<通行密钥>`），
+  不影响审批单本身。
+- **VAPID 密钥放在哪里**：每个订阅一对，由浏览器（WebCrypto）在打开推送时生成；公钥作为订阅的 `applicationServerKey`，私钥只经 Nexus 端到端通道
+  交给这把通行密钥有审批授权的设备，页面不保存。一个订阅只能绑定一个 `applicationServerKey` 而它要登记到多台设备，这样不需要网络级共享私钥，
+  也不需要先向某台设备要公钥；拿到私钥的设备本来就能向这个订阅推送。推送服务只看到密文、这个订阅自己的 VAPID 公钥和推送地址的源。
+- 旧设备回应 `UnsupportedVersion`：网页显示“版本较旧”。新增 fixtures `19.27.txt`。
+
 ### 19.17：多端口服务组（R159）
 
 请求末尾追加 `SvcGroups`（授权同 `SvcList`，即 `node.info`；回应 `SvcGroups(Vec<ServiceGroupInfo>)`，只含调用者有 `svc.connect@<设备>/svc/<组>` 的组，不含发布方本机地址）、

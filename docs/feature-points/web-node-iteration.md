@@ -200,3 +200,43 @@
 - F173-2 Given 打开推送，When agent 命中 ask，Then 目标设备向（测试用本地）推送服务发出 RFC 8291 加密、带 VAPID 的请求，解密后只有句柄；Service Worker 显示通知，点开进入收件箱。
 - F173-3 关闭推送 / 吊销通行密钥 / 撤销审批授权 / 推送服务回 410 后登记删除、旧句柄失效。
 - F173-4 推送服务不可用时，审批照常超时拒绝；页面说明登记结果与权限被拒。
+
+### R173 验收记录（分支 `r173`，基线 `19872d7`，2026-12-10，云端 Linux x86_64 容器，Chromium 1243 无头，`nexus` 为 dev 档（opt-level 1）构建）
+
+设计：订阅的 VAPID 密钥对由浏览器在每次打开推送时生成（WebCrypto，ECDSA P-256），私钥经 Nexus 端到端通道随登记交给各设备、页面不保存；
+设备一侧做 RFC 8291 加密与 RFC 8292 签名（`crates/nexus-runtime/src/web_push_crypto.rs`，用依赖树里已有的 RustCrypto `p256`/`hkdf`/`sha2`/`aes-gcm`），
+网页节点核心（wasm）不带任何密码学代码。协议见 [protocol.md 19.27](../protocol.md)。
+
+| 项 | 结果 | 证据 |
+| --- | --- | --- |
+| RFC 8291 附录 A 样例逐字节一致、VAPID JWT 验签、base64url | `PASS` | `cargo test -p nexus-runtime --lib web_push`（5 个） |
+| 订阅校验、授权核对（撤销审批授权、同名重新登记、吊销） | `PASS` | 同上（`still_allowed` 单元测试） |
+| F173-2 场景：home 发出 aes128gcm + VAPID，假推送服务用订阅私钥解密只得到句柄、验 ES256 签名与 `aud`/`exp`；请求行、头、密文里没有 agent、命令、理由、能力、设备名、通行密钥名、网络 ID；每次推送密文不同；R139 的问题同样推送；网页从收件箱取回单子并放行 | `PASS(sim)` `PASS(real)` | `cargo test -p nexus-cli --test web_push`（`real` 后端为本机回环上的真实 HTTP） |
+| F173-3 场景：网页关闭推送、推送服务回 410、吊销通行密钥后登记删除且不再推送；重新打开只发新句柄；无审批授权的通行密钥登记被拒并记审计；agent 不能看推送状态 | `PASS(sim)` `PASS(real)` | 同上 |
+| F173-4 场景：推送服务不可用时审批照常超时拒绝（不变成放行），`nexus doctor` 的 `push:web:phone` 为警告“推送不可用…超时拒绝” | `PASS(sim)` `PASS(real)` | 同上 |
+| 撤销审批授权（不吊销）的端到端 | `NOT_RUN` | CLI 没有单独修改通行密钥授权的命令（只能吊销后重新登记，凭据 ID 不同，已覆盖）；判定由单元测试覆盖 |
+| 页面逻辑（支持判定、iPhone 主屏幕提示、权限被拒、订阅/登记/退订、清理时保留有订阅的转发程序、通知文字、卡片） | `PASS` | `node --test web/push.test.mjs`（13 个） |
+| F173-1 manifest、图标（192/512/maskable/apple-touch，`tools/web-icons.py` 只用标准库生成）、theme-color；Chromium `Page.getInstallabilityErrors` 为空 | `PASS(chromium)` | `tools/web-e2e/webpush.mjs` |
+| F173-2 浏览器：打开推送 → 两台设备“已登记 2 台”、home 的 `push status` 与 doctor 列出 `web:phone`；agent 命中 ask → 假推送服务（Node 实现）解密只得到句柄、验签通过；推送交给转发程序 → 通知“Nexus · 有新的待办，点开查看”；点开 → 门户切到收件箱、取回单子并放行 | `PASS(chromium)`（订阅与点击是替身，见下） | 同上 |
+| F173-3 浏览器：关闭推送 → home 删除登记、页面退订、之后不再推送；「退出并清理」→ 各设备删除登记、转发程序注销；只关页面不退出 → 转发程序留下，推送仍显示通知 | `PASS(chromium)` | 同上 |
+| F173-4 浏览器：通知权限被拒时说明去系统设置、开关保持关；iPhone 未添加到主屏幕时提示且开关不可用 | `PASS(chromium)` | 同上（截图手机 390×844） |
+| 既有 `run.mjs`、`mobile-terminal.mjs`、`inbox.mjs`、`upload.mjs`、`portal.mjs` | `PASS(chromium)` | `mobile-terminal.mjs` 第一次运行出现一次 `TimeoutError`，重跑通过（与本改动无关的偶发） |
+| wasm 体积 | `PASS` | `run.mjs` 测得 gzip 1 304 352 字节（预算 1 310 720） |
+| 真实推送服务（FCM / Mozilla autopush / Apple）送达、真机 iPhone 主屏幕应用与锁屏通知 | `NOT_RUN` / `BLOCKED(real-device)` | 见下 |
+
+真实与替身（如实）：
+
+- 真的：manifest 可安装判定、页面卡片与 `push.mjs`、网页节点核心经 Nexus 登记、设备的加密/签名/HTTP 发送、转发程序 `sw.js` 的 `push` 处理
+  （推送事件由 CDP `ServiceWorker.deliverPushMessage` 交给浏览器的推送派发路径）与 `showNotification`、`getNotifications` 读到的通知内容。
+- 替身：页面里的 `PushManager.subscribe/getSubscription`。无头 Chromium 在本环境**能**向 FCM 订阅（脚本先试一次，记为
+  `real_push_service: available (jmt17.google.com)`），但推送只能经 FCM 送达，测试截不到，设备也不经本机代理出网；所以订阅换成替身：用 WebCrypto
+  生成真实的 P-256 订阅密钥与 auth，推送地址指向本机假推送服务。浏览器自己解密 aes128gcm 这一步因此没有走到（解密由假推送服务按 RFC 8291 做）。
+- 替身：通知的点击。浏览器没有点击系统通知的接口，脚本在转发程序里派发合成的 `notificationclick`；页面开着时它让页面切到收件箱。
+  页面关着时 `clients.openWindow` 需要真实点击，未验证。权限被拒用 `Notification.requestPermission` 返回 `denied` 模拟（无头没有提示框）。
+
+已知差异与限制：
+
+- 推送卡片放在「收件箱」分区顶部（只在这把通行密钥至少有一台设备的审批授权时出现），稿里在“本地硬件与安全”段落；锁屏通知示意不在页面里。
+- 「退出并清理」会先关闭推送（各设备删除登记、退订），因为它要注销转发程序；只关页面不退出时推送保留。再次登录时卡片按浏览器里是否还有订阅显示开关，
+  要把推送登记到新加的设备需关闭再打开（页面不保存 VAPID 私钥）。
+- 网页推送没有“只推给某台设备”：`ask-human --to <设备>` 的问题不推给网页。
