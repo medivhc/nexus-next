@@ -220,6 +220,8 @@ jobs:
         shell: bash
     env:
       RUSTFLAGS: -C target-feature=+crt-static
+      # Windows 上 Python 默认按 cp1252 输出，打印中文会 UnicodeEncodeError（v0.6.6 发布失败）
+      PYTHONUTF8: "1"
     steps:
       - name: Resolve tag
         id: tag
