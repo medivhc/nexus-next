@@ -201,3 +201,34 @@ self.addEventListener("fetch", (event) => {
     try { return await forward(event, target); } catch (e) { return plain(502, String(e && e.message ? e.message : e)); }
   })());
 });
+
+// ---- 网页推送通知（R173）：推送内容只是设备发来的不透明句柄（浏览器已按 RFC 8291 解密），这里不读它，
+// 一律显示同一句话；点开进入门户收件箱，登录后才从设备取回内容。文字与 push.mjs 的 NOTIFY_* 一致。 ----
+const NOTIFY_TITLE = "Nexus";
+const NOTIFY_BODY = "有新的待办，点开查看";
+const INBOX_URL = new URL("./#inbox", self.registration.scope).href;
+
+self.addEventListener("push", (event) => {
+  event.waitUntil(self.registration.showNotification(NOTIFY_TITLE, {
+    body: NOTIFY_BODY,
+    tag: "nexus-inbox",
+    renotify: true,
+    icon: new URL("icons/icon-192.png", self.registration.scope).href,
+    data: { url: INBOX_URL },
+  }));
+});
+
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  event.waitUntil((async () => {
+    // 已经开着的门户页面（不在 /svc/ 下面）：带到前面并切到收件箱；没有就新开一个。
+    const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+    const app = windows.find((c) => c.url.startsWith(self.location.origin + "/") && !new URL(c.url).pathname.startsWith(PREFIX));
+    if (app) {
+      app.postMessage({ type: "nexus-open-inbox" });
+      if ("focus" in app) return app.focus();
+      return undefined;
+    }
+    return self.clients.openWindow(INBOX_URL);
+  })());
+});

@@ -363,3 +363,22 @@ button.secondary, .link-button { background: var(--surface); border-color: trans
   .share-service-frame { min-height: 55vh; height: calc(100vh - 260px); }
   .share-xterm { height: 55vh; min-height: 260px; }
 }
+
+/* ---- 推送通知（R173，Stitch 45c139a6… State 4）：开关、iPhone 主屏幕提示、各设备登记结果、权限被拒 ---- */
+.push-card { max-width: 720px; margin-bottom: 16px; display: grid; gap: 12px; }
+.push-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.push-title { margin: 0 0 2px; font-size: 16px; line-height: 22px; font-weight: 600; }
+.push-text p { margin: 0; }
+.push-hint, .push-denied { margin: 0; padding: 10px 12px; border-radius: 14px; font-size: 12.5px; line-height: 18px; font-weight: 550; display: flex; gap: 8px; align-items: flex-start; }
+.push-hint { background: var(--accent-soft); color: var(--accent); border: 1px solid color-mix(in srgb, var(--accent) 22%, transparent); }
+.push-hint::before { content: "⇪"; font-weight: 700; }
+.push-denied { background: var(--danger-soft); color: var(--danger-text); border: 1px solid color-mix(in srgb, var(--danger) 22%, transparent); }
+.push-denied::before { content: "⊘"; font-weight: 700; }
+.push-summary { display: flex; justify-content: space-between; gap: 12px; padding: 9px 12px; border-radius: 12px; background: var(--surface); color: var(--muted); font-size: 12.5px; }
+.push-summary-value { color: var(--fg); font-family: var(--mono); }
+.push-results { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 8px; }
+.push-results:empty { display: none; }
+.push-result { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; }
+.push-device { font-family: var(--mono); }
+.push-why { flex-basis: 100%; }
+.push-card[data-busy="true"] .push-switch { opacity: .6; }

@@ -56,7 +56,9 @@ export function inboxView(data, handled = new Set()) {
   // 都看不到的设备不出现；整个收件箱只在有可看的内容（或要说明的旧版本设备）时显示。
   const visible = approver.length > 0 || sessions.length > 0 || outdated.length > 0;
   const idle = !approvals.length && !questions.length && !sessions.length;
-  return { approvals, questions, sessions, recent, unreachable, outdated, noApprovalGrant, visible, idle };
+  // 这把通行密钥有审批授权的设备：推送通知（R173）登记到这些设备。
+  const approverDevices = approver.map((d) => d.node).sort();
+  return { approvals, questions, sessions, recent, unreachable, outdated, noApprovalGrant, visible, idle, approverDevices };
 }
 
 function maker(doc) {
