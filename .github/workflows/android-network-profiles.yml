@@ -9,6 +9,8 @@ on:
       - 'android/tests/link/bewith/nexus/GuestShareLinkTest.java'
       - 'android/src/link/bewith/nexus/AppRouting.java'
       - 'android/tests/link/bewith/nexus/AppRoutingTest.java'
+      - 'android/src/link/bewith/nexus/DiagReport.java'
+      - 'android/tests/link/bewith/nexus/DiagReportTest.java'
       - '.github/workflows/android-network-profiles.yml'
 
 permissions:
@@ -43,3 +45,10 @@ jobs:
           trap 'rm -rf -- "$dir"' EXIT
           javac -d "$dir" android/src/link/bewith/nexus/AppRouting.java android/tests/link/bewith/nexus/AppRoutingTest.java
           java -cp "$dir" link.bewith.nexus.AppRoutingTest
+      - name: Diagnostics report assembly (R174)
+        run: |
+          set -euo pipefail
+          dir=$(mktemp -d)
+          trap 'rm -rf -- "$dir"' EXIT
+          javac -d "$dir" android/src/link/bewith/nexus/DiagReport.java android/tests/link/bewith/nexus/DiagReportTest.java
+          java -cp "$dir" link.bewith.nexus.DiagReportTest

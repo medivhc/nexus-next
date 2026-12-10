@@ -163,6 +163,20 @@ async fn run_inner(
         managed_services,
     } = opts;
     let (data_dir, agent_socket) = (data_dir.as_path(), agent_socket.as_path());
+    // 连接诊断日志（R174）：数据目录里的 diag.jsonl；桌面上同时写一行到标准错误（Android 的标准错误本来就是 daemon.log）。
+    nexus_fabric::diag::init(data_dir.join(nexus_fabric::diag::FILE_NAME), !cfg!(target_os = "android"));
+    nexus_fabric::diag::install_panic_hook();
+    let diag_config = nexus_fabric::diag::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "wire": format!("{}.{}", nexus_wire::WIRE_VERSION, nexus_wire::WIRE_MINOR),
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "relay": format!("{:?}", config.relay),
+        "discovery": config.discovery,
+        "direct": config.direct,
+        "rendezvous": config.rendezvous.is_some(),
+        "tun": tun.is_some(),
+    });
     // 终端会话交给独立的持有进程（M7.2）：常驻程序重启后会话还在。
     // 执行的命令带着本机的二进制和数据目录（M7.3b）：在这台设备上执行的 `nexus` 找得到这里的常驻程序。
     let abs_dir = std::path::absolute(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
@@ -198,6 +212,10 @@ async fn run_inner(
             Some(relay)
         }
     };
+    let mut diag_config = diag_config;
+    diag_config["node"] = nexus_fabric::diag::json!(nexus_fabric::Transport::node_id(&transport).short());
+    diag_config["name"] = nexus_fabric::diag::json!(name);
+    nexus_fabric::diag::emit("daemon.start", diag_config);
     let node = Node::new(transport, system, &name)?;
     // 同机归属与能力标签（R148）：不进名册，只在节点自述里。
     node.set_machine_id(machine_id());
@@ -402,6 +420,16 @@ async fn run_inner(
         }
         _ = stop => Ok(()),
     };
+    nexus_fabric::diag::emit(
+        "daemon.stop",
+        nexus_fabric::diag::json!({
+            "reason": match (&result, &pending_reexec) {
+                (_, Some(_)) => "升级后重新启动".to_string(),
+                (Ok(()), None) => "收到停止请求".to_string(),
+                (Err(e), None) => format!("出错：{e}"),
+            },
+        }),
+    );
     let _ = engine_stop_tx.send(());
     let _ = tokio::time::timeout(Duration::from_secs(3), engine_task).await;
     if !ctl_endpoint::owner_loopback_only() {
