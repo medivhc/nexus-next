@@ -54,6 +54,7 @@ test("selects a remote app and confirms a VPN rebuild only on the target device"
             devices: { readAt: now, devices: [
               { id: "local-id", name: "本机", online: true, isSelf: true, kind: null, rttMs: null, observedAt: now },
               { id: phone, name: "手机", online: true, isSelf: false, kind: "relay", rttMs: 25, observedAt: now },
+              { id: "home-id", name: "home", online: false, isSelf: false, kind: null, rttMs: null, observedAt: now },
             ] },
             paths: { paths: [] },
             services: { services: [] },
@@ -101,7 +102,8 @@ test("selects a remote app and confirms a VPN rebuild only on the target device"
     // R150：同一个应用，只对 example.com 经出口设备 home。
     await page.getByRole("textbox", { name: "只对这些目标（可选）" }).fill("Example.com");
     await page.getByRole("combobox", { name: "应用出口" }).selectOption({ label: "指定出口设备" });
-    await page.getByRole("textbox", { name: "出口设备" }).fill("home");
+    // R177：出口设备从网络里的设备里选，不再手填。
+    await page.getByRole("combobox", { name: "出口设备" }).selectOption("home");
     await page.getByRole("button", { name: "加入候选规则" }).click();
     await page.getByRole("button", { name: "在目标预检" }).click();
     await page.getByText("重建 VPN，需目标本机确认").waitFor();
