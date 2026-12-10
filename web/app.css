@@ -41,7 +41,7 @@ header { position: sticky; top: 0; z-index: 20; display: flex; gap: 12px; align-
 .brand { display: flex; align-items: center; gap: 10px; font-weight: 650; letter-spacing: -.02em; font-size: 17px; flex: none; }
 .brand-mark { display: grid; place-items: center; width: 30px; height: 30px; border-radius: 9px; background: var(--action); color: #fff; font-size: 15px; font-weight: 700; }
 .path-badge { flex: none; display: none; padding: 4px 12px; border-radius: 999px; border: 1px solid var(--border); background: var(--glass); color: var(--muted); font-size: 12px; }
-#who { display: flex; align-items: center; gap: 8px; min-width: 0; margin-left: auto; color: var(--muted); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#who { display: flex; align-items: center; gap: 8px; min-width: 0; overflow: hidden; text-overflow: ellipsis; margin-left: auto; color: var(--muted); font-size: 13px; white-space: nowrap; }
 #who:empty { display: none; }
 .who-label { padding: 3px 10px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); font: 550 12px/16px var(--mono); overflow: hidden; text-overflow: ellipsis; max-width: 12em; }
 #expiry { font: 500 12.5px/18px var(--mono); font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; }
@@ -363,3 +363,37 @@ button.secondary, .link-button { background: var(--surface); border-color: trans
   .share-service-frame { min-height: 55vh; height: calc(100vh - 260px); }
   .share-xterm { height: 55vh; min-height: 260px; }
 }
+
+/* R172：签名审批设备与验签结果（Stitch 45c139a6 状态 1–3）。 */
+#signer-list { list-style: none; padding: 0; margin: 8px 0 16px; display: grid; gap: 10px; }
+.signer-row { padding: 12px 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }
+.signer-head { display: flex; align-items: center; gap: 10px; }
+.signer-node { font-weight: 600; }
+.signer-head .signer-pill { margin-left: auto; }
+.signer-note { margin: 6px 0 0; font-size: 13px; }
+.signer-banner { display: flex; flex-direction: column; gap: 2px; margin: 8px 0 12px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border); background: var(--surface); font-size: 14px; }
+.signer-banner[hidden] { display: none; }
+.signer-banner.is-pending { border-style: dashed; }
+.signer-banner.is-ok { border-color: var(--teal); background: var(--teal-soft); }
+.signer-banner.is-fail { border-color: var(--danger); }
+.signer-banner.is-cancelled { border-color: var(--warn); background: var(--warn-soft); }
+.signer-banner-detail { color: var(--muted); overflow-wrap: anywhere; }
+
+/* ---- 推送通知（R173，Stitch 45c139a6… State 4）：开关、iPhone 主屏幕提示、各设备登记结果、权限被拒 ---- */
+.push-card { max-width: 720px; margin-bottom: 16px; display: grid; gap: 12px; }
+.push-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.push-title { margin: 0 0 2px; font-size: 16px; line-height: 22px; font-weight: 600; }
+.push-text p { margin: 0; }
+.push-hint, .push-denied { margin: 0; padding: 10px 12px; border-radius: 14px; font-size: 12.5px; line-height: 18px; font-weight: 550; display: flex; gap: 8px; align-items: flex-start; }
+.push-hint { background: var(--accent-soft); color: var(--accent); border: 1px solid color-mix(in srgb, var(--accent) 22%, transparent); }
+.push-hint::before { content: "⇪"; font-weight: 700; }
+.push-denied { background: var(--danger-soft); color: var(--danger-text); border: 1px solid color-mix(in srgb, var(--danger) 22%, transparent); }
+.push-denied::before { content: "⊘"; font-weight: 700; }
+.push-summary { display: flex; justify-content: space-between; gap: 12px; padding: 9px 12px; border-radius: 12px; background: var(--surface); color: var(--muted); font-size: 12.5px; }
+.push-summary-value { color: var(--fg); font-family: var(--mono); }
+.push-results { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 8px; }
+.push-results:empty { display: none; }
+.push-result { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; }
+.push-device { font-family: var(--mono); }
+.push-why { flex-basis: 100%; }
+.push-card[data-busy="true"] .push-switch { opacity: .6; }

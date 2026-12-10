@@ -176,7 +176,7 @@ export interface VaultEntryMeta {
 
 /** R137：本机登记的签名审批设备。 */
 export interface SignerStatus {
-  signers: { device: string; kind: "strongbox" | "tee" | "software"; kindText: string; label: string; enrolledAt: number }[];
+  signers: { device: string; kind: "strongbox" | "tee" | "software" | "passkey"; kindText: string; label: string; enrolledAt: number }[];
   allowSoftware: boolean;
 }
 

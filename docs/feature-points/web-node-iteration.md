@@ -177,3 +177,107 @@
 | 浏览器端到端 | `node tools/web-e2e/{run,mobile-terminal,inbox,upload,portal}.mjs --nexus target/release/nexus --dist web/dist --chrome …` | 全部 PASS(chromium)；`run.mjs` 报 `wasm_gzip_bytes` 1 302 564（未给 `--sshd`，跳过 SSH 分享一步）；`mobile-terminal.mjs` 紧接 `run.mjs` 运行时有一次等待超时，单独重跑 4 次均通过 |
 | 场景与单测 | `cargo test -p nexus-cli --test web_upload`；`cargo test -p nexus-web-core`；`cargo test -p nexus-drive-core` | PASS |
 | 门禁 | clippy `-D warnings`（nexus-web、nexus-web-core、nexus-drive-core 原生 `--all-targets`，nexus-web/nexus-web-core wasm32）；`node --test web/*.test.mjs`（82/82）；`python3 tools/check.py` | PASS（wasm32 clippy 只有 vendored noq-udp 既有警告） |
+
+# 第四批：R172 通行密钥签名审批、R173 Web Push 与 PWA
+
+## 设计稿
+
+| 屏幕 ID | 内容 | R |
+| --- | --- | --- |
+| `45c139a6b1724dbe851228f67ec2a719` | iPhone：通行密钥登记为签名审批设备（已登记/未登记/不支持 UV）、需签名审批卡与 Face ID、验签结果、推送通知开关（主屏幕提示、各设备登记结果、权限被拒、锁屏通知） | R172、R173 |
+
+## 功能点
+
+### R172
+- F172-1 Given 通行密钥有 `approval.*`，When 登记为 home 的签名审批设备（UV 断言），Then home 的签名设备列表出现它；移除后消失。
+- F172-2 Given 需签名的审批单，When 网页用已登记通行密钥签名放行，Then 目标设备验签通过放行，审计记录签名者为该通行密钥。
+- F172-3 断言 UV 位为 0、挑战不是本裁决摘要、签名不符、签名计数回退、未登记的通行密钥：一律拒绝并记审计，单子保持等待。
+- F172-4 无签名的网页裁决仍被拒（R137 不变）；拒绝不需签名。
+- F172-5 agent 凭据登记或裁决被拒（105）。
+
+#### R172 验收记录（分支 `r172`，基线 `19872d7`，2026-12-10，云端 Linux x86_64 容器，Chromium 1243 无头）
+
+实现要点：协议 19.27（`WebSignerStatus`、`WebSignPrepare`、`WebSignerEnroll`、`WebSignerRemove`、`ApprovalDecideWebSigned`，见 docs/protocol.md）。
+挑战由目标设备给出：登记挑战绑定目标设备、浏览器临时身份、凭据编号与时间窗；裁决挑战 = SHA-256(规范 `VerdictStatement`)。
+验签（`webauthn.get`、挑战、站点/依赖方、UP+UV、ES256、签名计数不回退）全在常驻程序（`signed_approval::verify_web`），
+网页节点只转发字节（`web/signer.mjs` 调 `navigator.credentials.get`，只允许本次登录的凭据、`userVerification: "required"`）。
+页面：收件箱「签名审批设备」一节（各设备状态徽标 已登记/未登记/不支持用户验证/需升级该设备，登记/移除）、需签名卡片上
+「签名放行一次 / 签名放行 10 分钟 / 拒绝」、结果横幅三态（等待验证 / 验签通过 / 验签未通过或已取消）。
+
+| 项 | 命令 | 结果 |
+| --- | --- | --- |
+| 场景 F172-1…5 | `cargo test -p nexus-cli --test web_signed_approval`（软件 P-256 WebAuthn 认证器，`SoftAuthenticator` 可单独改 UV、计数、密钥） | PASS(sim)、PASS(real) |
+| 单测 | `cargo test -p nexus-core-proto --lib web_signature`（UV=0、挑战不符、冒用凭据编号、计数回退/恒为 0、过期、登记挑战绑定）；`cargo test -p nexus-web-core signer`（旧设备“需升级该设备”）；`cargo test -p nexus-wire --test compat`（19.27 fixtures） | PASS |
+| 回归 | `cargo test -p nexus-cli --test signed_approval --test web_inbox`；`cargo test -p nexus-runtime --lib`；`cargo test -p nexus-core-proto -p nexus-web-core -p nexus-wire` | PASS |
+| 浏览器产品路径 | `node tools/web-e2e/signed.mjs --nexus target/debug/nexus --dist web/dist --chrome …`：真实 laptop+home 常驻程序、手机视口、CDP 虚拟认证器。登录 → 收件箱 home「未登记」→ `setResponseOverrideBits(isBadUV)` 下点登记：home 拒绝、徽标「不支持用户验证」并说明、home 无登记 → 正常登记：「已登记」、`approval signer ls` 列出 phone/passkey → agent（`--sign term.exec@home`）命中 → UV=0 签名放行：横幅“验签未通过…用户验证”、单子仍在、agent 仍等待、home 审计 `bad_approval_signature` → 签名放行一次：agent 输出正确、横幅“验签通过”、审计签名者 phone → 签名放行 10 分钟 → 另一凭据的单子直接拒绝（不签名）→ 移除：「未登记」、home 列表为空 | PASS(chromium)，1 次 |
+| 既有浏览器端到端 | `node tools/web-e2e/{run,mobile-terminal,inbox,upload,portal}.mjs --nexus target/debug/nexus …` | 全部 PASS(chromium)；`run.mjs` 报 `wasm_gzip_bytes` **1 308 795**（预算 1 310 720，余量约 1.9 KB；R178+R179 后为 1 302 564，本项约 +6.2 KB）；未给 `--sshd` |
+| 门禁 | clippy `-D warnings`：nexus-web、nexus-web-core、nexus-core-proto、nexus-wire、nexus-runtime、nexus-testkit 原生 `--all-targets`，`nexus-cli --test web_signed_approval`，nexus-web/nexus-web-core wasm32；`node --test web/*.test.mjs`（88/88，含 `web/signer.test.mjs` 6 项）；`python3 tools/check.py`；`bash tools/build-web.sh` | PASS（wasm32 clippy 只有 vendored noq-udp 既有警告） |
+
+说明与未覆盖：
+
+- 拒绝不需签名只对**已登记**为该设备签名审批设备的通行密钥成立；没登记的通行密钥拒绝需签名的单子仍回“需要本人签名确认”（R137 不变）。
+- F172-5：agent 凭据经 CLI 裁决（`approval approve`）与查看签名设备被拒（105、记审计）；五个网页签名请求只接受网页登录主体，agent 没有发出它们的入口，由 `web_signer_of` 拒绝（未单独构造 agent 发这些请求的用例）。
+- 真实 iPhone / Android 浏览器与平台认证器（Face ID、指纹）`BLOCKED(real-device)`；只有虚拟认证器和软件认证器。多数同步通行密钥签名计数恒为 0，按“恒为 0 允许保持 0”处理，计数回退检测对它们无效。
+- 旧版本目标设备：只有单测（`signer::tests`），场景与浏览器里没有旧版本常驻程序 `NOT_RUN`。
+- Stitch 稿 `45c139a6…` 的 HTML/截图下载需要授权（401），本次按登记的屏幕说明实现状态 1–3，未逐像素对照：标「设计待复核」。
+- wasm 体积余量只剩约 1.9 KB；与 R173 合并时很可能超出预算，需要再省（例如合并签名相关绑定、去掉 `format!`）。
+- 与 R173 同用次版本 27，由 Lead 合并时改号。
+
+### R173
+- F173-1 门户提供 manifest 与图标，Chromium 判定可安装。
+- F173-2 Given 打开推送，When agent 命中 ask，Then 目标设备向（测试用本地）推送服务发出 RFC 8291 加密、带 VAPID 的请求，解密后只有句柄；Service Worker 显示通知，点开进入收件箱。
+- F173-3 关闭推送 / 吊销通行密钥 / 撤销审批授权 / 推送服务回 410 后登记删除、旧句柄失效。
+- F173-4 推送服务不可用时，审批照常超时拒绝；页面说明登记结果与权限被拒。
+
+### R173 验收记录（分支 `r173`，基线 `19872d7`，2026-12-10，云端 Linux x86_64 容器，Chromium 1243 无头，`nexus` 为 dev 档（opt-level 1）构建）
+
+设计：订阅的 VAPID 密钥对由浏览器在每次打开推送时生成（WebCrypto，ECDSA P-256），私钥经 Nexus 端到端通道随登记交给各设备、页面不保存；
+设备一侧做 RFC 8291 加密与 RFC 8292 签名（`crates/nexus-runtime/src/web_push_crypto.rs`，用依赖树里已有的 RustCrypto `p256`/`hkdf`/`sha2`/`aes-gcm`），
+网页节点核心（wasm）不带任何密码学代码。协议见 [protocol.md 19.28](../protocol.md)（分支上为 19.27，与 R172 合并时改为 19.28）。
+
+| 项 | 结果 | 证据 |
+| --- | --- | --- |
+| RFC 8291 附录 A 样例逐字节一致、VAPID JWT 验签、base64url | `PASS` | `cargo test -p nexus-runtime --lib web_push`（5 个） |
+| 订阅校验、授权核对（撤销审批授权、同名重新登记、吊销） | `PASS` | 同上（`still_allowed` 单元测试） |
+| F173-2 场景：home 发出 aes128gcm + VAPID，假推送服务用订阅私钥解密只得到句柄、验 ES256 签名与 `aud`/`exp`；请求行、头、密文里没有 agent、命令、理由、能力、设备名、通行密钥名、网络 ID；每次推送密文不同；R139 的问题同样推送；网页从收件箱取回单子并放行 | `PASS(sim)` `PASS(real)` | `cargo test -p nexus-cli --test web_push`（`real` 后端为本机回环上的真实 HTTP） |
+| F173-3 场景：网页关闭推送、推送服务回 410、吊销通行密钥后登记删除且不再推送；重新打开只发新句柄；无审批授权的通行密钥登记被拒并记审计；agent 不能看推送状态 | `PASS(sim)` `PASS(real)` | 同上 |
+| F173-4 场景：推送服务不可用时审批照常超时拒绝（不变成放行），`nexus doctor` 的 `push:web:phone` 为警告“推送不可用…超时拒绝” | `PASS(sim)` `PASS(real)` | 同上 |
+| 撤销审批授权（不吊销）的端到端 | `NOT_RUN` | CLI 没有单独修改通行密钥授权的命令（只能吊销后重新登记，凭据 ID 不同，已覆盖）；判定由单元测试覆盖 |
+| 页面逻辑（支持判定、iPhone 主屏幕提示、权限被拒、订阅/登记/退订、清理时保留有订阅的转发程序、通知文字、卡片） | `PASS` | `node --test web/push.test.mjs`（13 个） |
+| F173-1 manifest、图标（192/512/maskable/apple-touch，`tools/web-icons.py` 只用标准库生成）、theme-color；Chromium `Page.getInstallabilityErrors` 为空 | `PASS(chromium)` | `tools/web-e2e/webpush.mjs` |
+| F173-2 浏览器：打开推送 → 两台设备“已登记 2 台”、home 的 `push status` 与 doctor 列出 `web:phone`；agent 命中 ask → 假推送服务（Node 实现）解密只得到句柄、验签通过；推送交给转发程序 → 通知“Nexus · 有新的待办，点开查看”；点开 → 门户切到收件箱、取回单子并放行 | `PASS(chromium)`（订阅与点击是替身，见下） | 同上 |
+| F173-3 浏览器：关闭推送 → home 删除登记、页面退订、之后不再推送；「退出并清理」→ 各设备删除登记、转发程序注销；只关页面不退出 → 转发程序留下，推送仍显示通知 | `PASS(chromium)` | 同上 |
+| F173-4 浏览器：通知权限被拒时说明去系统设置、开关保持关；iPhone 未添加到主屏幕时提示且开关不可用 | `PASS(chromium)` | 同上（截图手机 390×844） |
+| 既有 `run.mjs`、`mobile-terminal.mjs`、`inbox.mjs`、`upload.mjs`、`portal.mjs` | `PASS(chromium)` | `mobile-terminal.mjs` 第一次运行出现一次 `TimeoutError`，重跑通过（与本改动无关的偶发） |
+| wasm 体积 | `PASS` | `run.mjs` 测得 gzip 1 304 352 字节（预算 1 310 720） |
+| 真实推送服务（FCM / Mozilla autopush / Apple）送达、真机 iPhone 主屏幕应用与锁屏通知 | `NOT_RUN` / `BLOCKED(real-device)` | 见下 |
+
+真实与替身（如实）：
+
+- 真的：manifest 可安装判定、页面卡片与 `push.mjs`、网页节点核心经 Nexus 登记、设备的加密/签名/HTTP 发送、转发程序 `sw.js` 的 `push` 处理
+  （推送事件由 CDP `ServiceWorker.deliverPushMessage` 交给浏览器的推送派发路径）与 `showNotification`、`getNotifications` 读到的通知内容。
+- 替身：页面里的 `PushManager.subscribe/getSubscription`。无头 Chromium 在本环境**能**向 FCM 订阅（脚本先试一次，记为
+  `real_push_service: available (jmt17.google.com)`），但推送只能经 FCM 送达，测试截不到，设备也不经本机代理出网；所以订阅换成替身：用 WebCrypto
+  生成真实的 P-256 订阅密钥与 auth，推送地址指向本机假推送服务。浏览器自己解密 aes128gcm 这一步因此没有走到（解密由假推送服务按 RFC 8291 做）。
+- 替身：通知的点击。浏览器没有点击系统通知的接口，脚本在转发程序里派发合成的 `notificationclick`；页面开着时它让页面切到收件箱。
+  页面关着时 `clients.openWindow` 需要真实点击，未验证。权限被拒用 `Notification.requestPermission` 返回 `denied` 模拟（无头没有提示框）。
+
+已知差异与限制：
+
+- 推送卡片放在「收件箱」分区顶部（只在这把通行密钥至少有一台设备的审批授权时出现），稿里在“本地硬件与安全”段落；锁屏通知示意不在页面里。
+- 「退出并清理」会先关闭推送（各设备删除登记、退订），因为它要注销转发程序；只关页面不退出时推送保留。再次登录时卡片按浏览器里是否还有订阅显示开关，
+  要把推送登记到新加的设备需关闭再打开（页面不保存 VAPID 私钥）。
+- 网页推送没有“只推给某台设备”：`ask-human --to <设备>` 的问题不推给网页。
+
+### R172 + R173 合并后（分支 `b4-merge`，基线 `e88b0b3`（main `9996bd7` + `r172`）合并 `r173`，2026-12-10，云端 Linux x86_64 容器，Chromium 1243 无头）
+
+协议：R172 保持 19.27（`19.27.txt` 不变）；R173 改为 19.28（`WIRE_MINOR = 28`），`WebPushRegister`、`WebPushUnregister` 排在 R172 的
+`ApprovalDecideWebSigned` 之后（请求种类编号 68、69），新增 `19.28.txt`。19.27 的设备收到网页推送登记回应 `UnsupportedVersion`，页面显示“版本较旧”。
+
+| 项 | 结果 | 证据 |
+| --- | --- | --- |
+| 协议兼容（19.27、19.28 fixtures） | `PASS` | `cargo test -p nexus-wire --test compat` |
+| 设备一侧与 CLI 场景 | `PASS(sim)` `PASS(real)` | `cargo test -p nexus-cli --test web_signed_approval --test web_push --test push_wake --test signed_approval --test web_inbox`；`cargo test -p nexus-runtime --lib` |
+| 页面逻辑 | `PASS` | `node --test web/*.test.mjs`（101 个） |
+| 浏览器端到端 `run`、`mobile-terminal`、`inbox`、`upload`、`portal`、`signed`、`webpush` | `PASS(chromium)` | `tools/web-e2e/*.mjs`（收件箱里签名审批设备一节与推送卡片同时存在） |
+| wasm 体积 | `PASS` | 直接合并为 gzip 1 310 613 字节（预算 1 310 720，只剩 107 字节）；两个推送绑定共用一个异步状态机、通行密钥登记与签名裁决两个绑定共用一个异步状态机后，`run.mjs` 测得 1 309 636 字节 |

@@ -167,8 +167,7 @@ final class PolicyNotifier {
         PendingIntent tap = PendingIntent.getActivity(context, confirm ? 1 : 2, open,
             PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         String text = n.getString("text");
-        return new Notification.Builder(context, CHANNEL)
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
+        return NotificationLook.apply(context, new Notification.Builder(context, CHANNEL), false)
             .setContentTitle(n.getString("title"))
             .setContentText(text)
             .setStyle(new Notification.BigTextStyle().bigText(text))

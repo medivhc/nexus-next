@@ -3,6 +3,7 @@
 // 可见范围由各目标设备按这把通行密钥的授权判定（网页节点核心的 Browser.inbox()），这里只负责显示。
 // 只用 textContent 写入设备和 agent 给的文字，不拼 HTML。轮询、只读查看与进入终端的页面切换由 app.js 提供。
 import { questionCard, questionKey, secondsLeft as questionSecondsLeft } from "./questions.mjs";
+import { resultBanner, signedActions, signersSection } from "./signer.mjs";
 
 export const POLL_MS = 3000;
 export const APPROVAL_TTL_MS = 10 * 60 * 1000;
@@ -56,7 +57,10 @@ export function inboxView(data, handled = new Set()) {
   // 都看不到的设备不出现；整个收件箱只在有可看的内容（或要说明的旧版本设备）时显示。
   const visible = approver.length > 0 || sessions.length > 0 || outdated.length > 0;
   const idle = !approvals.length && !questions.length && !sessions.length;
-  return { approvals, questions, sessions, recent, unreachable, outdated, noApprovalGrant, visible, idle };
+  // 有审批授权的设备（R172：可以把这把通行密钥登记为它们的签名审批设备；R173：推送通知登记到这些设备，按名字排序）。
+  const approverNodes = approver.map((d) => d.node);
+  const approverDevices = [...approverNodes].sort();
+  return { approvals, questions, sessions, recent, unreachable, outdated, noApprovalGrant, visible, idle, approverNodes, approverDevices };
 }
 
 function maker(doc) {
@@ -70,9 +74,9 @@ function maker(doc) {
 
 /**
  * 一张审批单卡片。`decide(kind, note)` 发出裁决（kind 是 once、ttl、deny），成功时 resolve；失败时 reject，按钮恢复。
- * 需本人签名的单子（R137）只显示，不给放行按钮。
+ * 需本人签名的单子（R137）：`signed` 为真（页面能用通行密钥签名，R172）时给出签名放行按钮，否则只显示。
  */
-export function approvalCard(doc, a, decide) {
+export function approvalCard(doc, a, decide, signed = false) {
   const el = maker(doc);
   const li = el("li", "approval");
   li.dataset.key = approvalKey(a);
@@ -87,6 +91,12 @@ export function approvalCard(doc, a, decide) {
   const detail = el("div", "approval-detail", a.detail || "（没有操作摘要）");
   const reason = el("p", "muted", a.reason ? `理由：${a.reason}` : "未说明原因");
   const actions = el("div", "approval-actions");
+  if (a.signature_required && signed) {
+    li.classList.add("is-signed");
+    const s = signedActions(doc, decide, NOTE_MAX);
+    li.append(head, detail, reason, s.hint, s.actions, s.status);
+    return li;
+  }
   if (a.signature_required) {
     li.classList.add("is-signed");
     actions.append(el("p", "muted approval-signed", "需本人签名：请在登记的签名审批设备（手机）上用生物识别放行，网页不能放行。"));
@@ -215,7 +225,8 @@ function syncList(list, items, keyOf, make, busy) {
 
 /**
  * 在 `root` 里挂上收件箱并开始轮询。`session` 是登录后的 Browser 会话（inbox、approval_decide、question_answer、
- * session_kill）；`helpers` 有 watch(s, host, onEnd) → 停止函数、enter(s)、confirm(text)，可选 onView(view)（每次刷新后，门户用来标待办数，R179）。返回停止函数。
+ * session_kill）；`helpers` 有 watch(s, host, onEnd) → 停止函数、enter(s)、confirm(text)，可选 onView(view)（每次刷新后，门户用来标待办数，R179），
+ * 可选 sign（R172：signer.mjs 的 makeSign；有它时显示「签名审批设备」一节和签名放行按钮）。返回停止函数。
  */
 export function mountInbox(doc, root, session, helpers, { pollMs = POLL_MS, setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
   const el = maker(doc);
@@ -240,7 +251,10 @@ export function mountInbox(doc, root, session, helpers, { pollMs = POLL_MS, setT
   const empty = el("p", "muted inbox-empty", "现在没有待办：没有待审批单、待回答的问题，也没有 agent 正在运行的终端会话。");
   empty.hidden = true;
   questions.box.insertBefore(el("p", "muted", "agent 只能提问，不能代答；回答原样交给 agent，只是数据，不构成任何授权。"), questions.list);
-  root.append(title, meta, notes, empty, approvals.box, questions.box, sessions.box, recent.box);
+  const banner = resultBanner(doc);
+  const signers = helpers.sign ? signersSection(doc, session, helpers.sign, banner) : null;
+  root.append(title, meta, notes, banner.el, empty, approvals.box, questions.box, sessions.box, recent.box);
+  if (signers) root.append(signers.el);
 
   const handled = new Set();
   const busy = new Set();
@@ -253,17 +267,31 @@ export function mountInbox(doc, root, session, helpers, { pollMs = POLL_MS, setT
     clearTimer(timer);
     timer = setTimer(refresh, 0);
   };
+  const signedCard = (a) => Boolean(a.signature_required && helpers.sign);
   const makeApproval = (a) => approvalCard(doc, a, async (kind, note) => {
     busy.add(approvalKey(a));
+    const signing = signedCard(a) && kind !== "deny";
     try {
-      await session.approval_decide(a.node, a.id, kind, APPROVAL_TTL_MS, note);
+      if (signing) {
+        banner.pending(`${kind === "ttl" ? "签名放行 10 分钟" : "签名放行一次"}：${a.agent} 在 ${a.node} 上 ${a.capability}`);
+        let outcome;
+        try {
+          outcome = await session.approval_decide_signed(a.node, a.id, kind, APPROVAL_TTL_MS, helpers.sign);
+        } catch (e) {
+          banner.fail(e);
+          throw e;
+        }
+        banner.ok("验签通过", `${a.node} 已核对通行密钥签名：${outcomeLabel(outcome)}（${a.agent} · ${a.capability}）。`);
+      } else {
+        await session.approval_decide(a.node, a.id, kind, APPROVAL_TTL_MS, note);
+      }
       handled.add(`a/${approvalKey(a)}`);
       for (const li of [...approvals.list.children]) if (li.dataset.key === approvalKey(a)) li.remove();
       refreshSoon();
     } finally {
       busy.delete(approvalKey(a));
     }
-  });
+  }, signedCard(a));
   const makeQuestion = (q) => questionCard(doc, q, async (reply) => {
     busy.add(questionKey(q));
     try {
@@ -309,6 +337,7 @@ export function mountInbox(doc, root, session, helpers, { pollMs = POLL_MS, setT
     sessions.box.hidden = sessions.list.children.length === 0;
     recent.box.hidden = view.recent.length === 0;
     empty.hidden = !view.idle;
+    if (signers) signers.update(view.approverNodes);
     if (helpers.onView) helpers.onView(view);
   }
 

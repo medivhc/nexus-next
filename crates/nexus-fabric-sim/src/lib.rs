@@ -204,8 +204,8 @@ impl Transport for SimTransport {
         sim_discovery_poll_decision(provider_url, network_id, request_id, auth)
     }
 
-    async fn push_post(&self, endpoint: &str, body: Vec<u8>) -> io::Result<u16> {
-        sim_push_post(endpoint, body)
+    async fn push_post(&self, endpoint: &str, headers: Vec<(String, String)>, body: Vec<u8>) -> io::Result<u16> {
+        sim_push_post(endpoint, headers, body)
     }
 }
 
@@ -491,6 +491,8 @@ struct SimPushEndpoint {
     offline: bool,
     status: Option<u16>,
     received: Vec<Vec<u8>>,
+    /// 与 `received` 一一对应：另加的请求头（R173 网页推送的加密与 VAPID 头）。
+    headers: Vec<Vec<(String, String)>>,
 }
 
 thread_local! {
@@ -498,7 +500,7 @@ thread_local! {
         const { RefCell::new(std::collections::BTreeMap::new()) };
 }
 
-fn sim_push_post(endpoint: &str, body: Vec<u8>) -> io::Result<u16> {
+fn sim_push_post(endpoint: &str, headers: Vec<(String, String)>, body: Vec<u8>) -> io::Result<u16> {
     SIM_PUSH.with(|reg| {
         let mut reg = reg.borrow_mut();
         let e = reg.entry(endpoint.to_string()).or_default();
@@ -508,6 +510,7 @@ fn sim_push_post(endpoint: &str, body: Vec<u8>) -> io::Result<u16> {
         let status = e.status.unwrap_or(201);
         if (200..300).contains(&status) {
             e.received.push(body);
+            e.headers.push(headers);
         }
         Ok(status)
     })
@@ -526,6 +529,11 @@ pub fn sim_push_set_offline(endpoint: &str, offline: bool) {
 /// 测试辅助：让某个推送地址回应指定的 HTTP 状态（`None` 为默认的 201）。
 pub fn sim_push_set_status(endpoint: &str, status: Option<u16>) {
     SIM_PUSH.with(|reg| reg.borrow_mut().entry(endpoint.to_string()).or_default().status = status);
+}
+
+/// 测试辅助：某个推送地址成功收到的各条推送另加的请求头（与 [`sim_push_received`] 一一对应）。
+pub fn sim_push_received_headers(endpoint: &str) -> Vec<Vec<(String, String)>> {
+    SIM_PUSH.with(|reg| reg.borrow().get(endpoint).map(|e| e.headers.clone()).unwrap_or_default())
 }
 
 /// 测试辅助：某个推送地址成功收到的内容。

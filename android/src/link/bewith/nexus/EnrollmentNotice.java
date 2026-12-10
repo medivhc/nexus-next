@@ -205,8 +205,7 @@ final class EnrollmentNotice {
                 .setFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 .putExtra(ManagementActivity.EXTRA_SECTION, "enrollment");
             PendingIntent open = PendingIntent.getActivity(context, ID, intent, PendingIntent.FLAG_IMMUTABLE);
-            Notification notification = new Notification.Builder(context, CHANNEL)
-                .setSmallIcon(android.R.drawable.ic_dialog_info)
+            Notification notification = NotificationLook.apply(context, new Notification.Builder(context, CHANNEL), true)
                 .setContentTitle("有待审入网申请")
                 .setContentText("解锁后打开 Nexus 核对。")
                 .setVisibility(Notification.VISIBILITY_SECRET)

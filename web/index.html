@@ -4,7 +4,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<link rel="icon" href="data:,">
+<link rel="icon" href="icons/icon-192.png" type="image/png">
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#0071e3">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Nexus">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
 <title>Nexus</title>
 <link rel="stylesheet" href="vendor/xterm.css">
 <link rel="stylesheet" href="app.css">
@@ -52,6 +59,7 @@
         <div id="inbox-summary" class="glass-card inbox-summary" hidden></div>
       </div>
       <div id="panel-inbox" class="panel" role="tabpanel" hidden>
+        <div id="push-card" class="glass-card push-card" aria-label="推送通知" hidden></div>
         <div id="inbox" hidden></div>
         <div id="inbox-unavailable" class="glass-card empty-card" hidden>
           <h1>收件箱</h1>

@@ -637,7 +637,7 @@ async fn http_exchange(
 /// 只接受 https；回环地址上的明文 http 只在测试里（环境变量 `NEXUS_PUSH_ALLOW_LOOPBACK_HTTP=1`）允许，
 /// 免得审批设备借推送让本机向自己的本地服务发请求。请求只带 Host、TTL、Urgency、内容类型与长度，
 /// 不带 User-Agent、设备名或任何业务信息；不跟随重定向、不重试（推送丢失不改变授权结果）。
-pub(crate) async fn push_post(endpoint: &str, tls: &rustls::ClientConfig, body: Vec<u8>) -> io::Result<u16> {
+pub(crate) async fn push_post(endpoint: &str, tls: &rustls::ClientConfig, headers: Vec<(String, String)>, body: Vec<u8>) -> io::Result<u16> {
     let invalid_url = || io::Error::new(io::ErrorKind::InvalidInput, "推送地址无效");
     let url = Url::parse(endpoint).map_err(|_| invalid_url())?;
     if !url.username().is_empty() || url.password().is_some() {
@@ -656,16 +656,18 @@ pub(crate) async fn push_post(endpoint: &str, tls: &rustls::ClientConfig, body: 
     }
     let port = url.port_or_known_default().ok_or_else(invalid_url)?;
     let target = &url[Position::BeforePath..Position::AfterQuery];
-    let request = Request::builder()
+    let mut builder = Request::builder()
         .method("POST")
         .uri(if target.is_empty() { "/" } else { target })
         .header(HOST, &url[Position::BeforeHost..Position::AfterPort])
         .header(CONTENT_TYPE, "application/octet-stream")
         .header("ttl", "60")
         .header("urgency", "high")
-        .header(CONNECTION, "close")
-        .body(Full::new(Bytes::from(body)))
-        .map_err(io::Error::other)?;
+        .header(CONNECTION, "close");
+    for (name, value) in &headers {
+        builder = builder.header(name.as_str(), value.as_str());
+    }
+    let request = builder.body(Full::new(Bytes::from(body))).map_err(io::Error::other)?;
     tokio::time::timeout(CLIENT_TIMEOUT, async {
         let stream = TcpStream::connect((host.as_str(), port)).await?;
         if url.scheme() == "http" {

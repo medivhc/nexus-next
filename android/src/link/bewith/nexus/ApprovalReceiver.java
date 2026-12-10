@@ -61,8 +61,7 @@ public final class ApprovalReceiver extends BroadcastReceiver {
         }
         Log.w(ApprovalNotifier.TAG, key + " 裁决失败：" + error);
         ApprovalNotifier.ensureChannel(app);
-        Notification n = new Notification.Builder(app, ApprovalNotifier.CHANNEL)
-            .setSmallIcon(android.R.drawable.ic_dialog_alert)
+        Notification n = NotificationLook.apply(app, new Notification.Builder(app, ApprovalNotifier.CHANNEL), true)
             .setContentTitle("没能裁决审批单")
             .setContentText(error)
             .setStyle(new Notification.BigTextStyle().bigText(error))

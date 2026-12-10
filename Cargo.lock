@@ -3099,6 +3099,7 @@ dependencies = [
 name = "nexus-cli"
 version = "0.6.6"
 dependencies = [
+ "aes-gcm 0.11.1",
  "chrono",
  "clap",
  "crossterm",
@@ -3106,6 +3107,7 @@ dependencies = [
  "fuser",
  "futures-util",
  "getrandom 0.3.4",
+ "hkdf",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -3125,6 +3127,7 @@ dependencies = [
  "nexus-web-ssh",
  "nexus-wire",
  "nix 0.31.3",
+ "p256 0.14.0",
  "qrcode",
  "rcgen",
  "ring",
@@ -3135,6 +3138,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sha2 0.11.1",
  "tar",
  "tempfile",
  "tokio",
@@ -3241,8 +3245,10 @@ dependencies = [
 name = "nexus-runtime"
 version = "0.6.6"
 dependencies = [
+ "aes-gcm 0.11.1",
  "blahaj",
  "futures-util",
+ "hkdf",
  "nexus-core-proto",
  "nexus-drive-core",
  "nexus-fabric",
@@ -3250,9 +3256,11 @@ dependencies = [
  "nexus-sys",
  "nexus-term-proto",
  "nexus-wire",
+ "p256 0.14.0",
  "postcard",
  "rand 0.10.3",
  "serde",
+ "sha2 0.11.1",
  "tokio",
 ]
 
