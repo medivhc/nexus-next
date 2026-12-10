@@ -189,6 +189,8 @@ public class MainActivity extends Activity {
     private TextView longCode;
     private Button copyLongCodeBtn;
     private Button renewButton;
+    /** 入网卡片底部的「中继」入口（R180）。 */
+    private Button relayButton;
     private TextView devices;
     private NetworkProfiles.Profile selectedNetwork;
 
@@ -427,9 +429,16 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void updateRelayButton() {
+        if (relayButton != null) {
+            relayButton.setText("中继：" + RelayChoice.displayName(RelayPickerActivity.selected(this)) + "（测速 / 更换）");
+        }
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
+        updateRelayButton();
         refreshSavedNetworkRows();
         if (networkDataDir == null) return;
         NexusVpnService.addStateListener(vpnStateListener);
@@ -1834,6 +1843,18 @@ public class MainActivity extends Activity {
         });
         netCard.addView(renewButton, btnLp);
         devices = makeText(netCard, "devices", 14, false, COLOR_TEXT);
+        relayButton = new Button(this);
+        relayButton.setAllCaps(false);
+        relayButton.setContentDescription("r180_relay_entry");
+        styleButton(relayButton, COLOR_BG, COLOR_TEXT);
+        relayButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                startActivity(new Intent(MainActivity.this, RelayPickerActivity.class));
+            }
+        });
+        netCard.addView(relayButton, btnLp);
+        updateRelayButton();
 
         hideNetworkViews();
         show(title, "个人设备网络");

@@ -71,6 +71,11 @@
             android:name=".DiagnosticsActivity"
             android:exported="false"
             android:label="诊断日志" />
+        <!-- 选择中继（R180）：候选中继现场测延迟，选好后 VPN 用新中继重连。不导出，从首页入网卡片进入。 -->
+        <activity
+            android:name=".RelayPickerActivity"
+            android:exported="false"
+            android:label="选择中继" />
         <!-- 分享诊断日志的只读文件（不导出，分享时临时授权）。 -->
         <provider
             android:name=".DiagFileProvider"

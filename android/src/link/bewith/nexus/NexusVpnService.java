@@ -60,6 +60,8 @@ public class NexusVpnService extends VpnService {
     /** 按应用选出口（#43）：SharedPreferences 里 `app_route:<包名>` → 出口设备名或 SOCKS5 地址。 */
     static final String APP_ROUTE_PREFIX = "app_route:";
     static final String ACTION_REBUILD = "link.bewith.nexus.REBUILD";
+    /** 用户在「选择中继」里换了中继（R180）：用新中继重建核心，VPN 网卡同 REBUILD 一样重建。 */
+    static final String ACTION_RELAY = "link.bewith.nexus.RELAY";
     static final String ACTION_POWER_MODE = "link.bewith.nexus.POWER_MODE";
     static final String BYPASS_FILE = "app_bypass.txt";
     static final String POWER_MODE_FILE = "power_mode.txt";
@@ -312,6 +314,12 @@ public class NexusVpnService extends VpnService {
             }
             return START_STICKY;
         }
+        if (ACTION_RELAY.equals(action)) {
+            String chosen = RelayPickerActivity.selected(this);
+            ShellDiag.event(this, "relay.apply", "from", lastRelay, "to", chosen, "running", sRunning);
+            lastRelay = chosen;
+            action = ACTION_REBUILD;
+        }
         if (ACTION_REBUILD.equals(action)) {
             if (!sRunning) {
                 return START_NOT_STICKY;
@@ -391,7 +399,8 @@ public class NexusVpnService extends VpnService {
         }
         String name = !profile.profile.deviceName.isEmpty() ? profile.profile.deviceName
             : intent != null && intent.getStringExtra("name") != null ? intent.getStringExtra("name") : defaultName();
-        String relay = intent != null && intent.getStringExtra("relay") != null ? intent.getStringExtra("relay") : "default";
+        String relay = intent != null && intent.getStringExtra("relay") != null ? intent.getStringExtra("relay")
+            : RelayPickerActivity.selected(this);
         boolean discovery = intent == null || intent.getBooleanExtra("discovery", true);
         String powerMode = resolvePowerMode(intent);
         String rendezvous = intent != null && intent.getStringExtra("rendezvous") != null ? intent.getStringExtra("rendezvous") : "default";
