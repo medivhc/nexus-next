@@ -268,3 +268,16 @@
 - 「退出并清理」会先关闭推送（各设备删除登记、退订），因为它要注销转发程序；只关页面不退出时推送保留。再次登录时卡片按浏览器里是否还有订阅显示开关，
   要把推送登记到新加的设备需关闭再打开（页面不保存 VAPID 私钥）。
 - 网页推送没有“只推给某台设备”：`ask-human --to <设备>` 的问题不推给网页。
+
+### R172 + R173 合并后（分支 `b4-merge`，基线 `e88b0b3`（main `9996bd7` + `r172`）合并 `r173`，2026-12-10，云端 Linux x86_64 容器，Chromium 1243 无头）
+
+协议：R172 保持 19.27（`19.27.txt` 不变）；R173 改为 19.28（`WIRE_MINOR = 28`），`WebPushRegister`、`WebPushUnregister` 排在 R172 的
+`ApprovalDecideWebSigned` 之后（请求种类编号 68、69），新增 `19.28.txt`。19.27 的设备收到网页推送登记回应 `UnsupportedVersion`，页面显示“版本较旧”。
+
+| 项 | 结果 | 证据 |
+| --- | --- | --- |
+| 协议兼容（19.27、19.28 fixtures） | `PASS` | `cargo test -p nexus-wire --test compat` |
+| 设备一侧与 CLI 场景 | `PASS(sim)` `PASS(real)` | `cargo test -p nexus-cli --test web_signed_approval --test web_push --test push_wake --test signed_approval --test web_inbox`；`cargo test -p nexus-runtime --lib` |
+| 页面逻辑 | `PASS` | `node --test web/*.test.mjs`（101 个） |
+| 浏览器端到端 `run`、`mobile-terminal`、`inbox`、`upload`、`portal`、`signed`、`webpush` | `PASS(chromium)` | `tools/web-e2e/*.mjs`（收件箱里签名审批设备一节与推送卡片同时存在） |
+| wasm 体积 | `PASS` | 直接合并为 gzip 1 310 613 字节（预算 1 310 720，只剩 107 字节）；两个推送绑定共用一个异步状态机、通行密钥登记与签名裁决两个绑定共用一个异步状态机后，`run.mjs` 测得 1 309 636 字节 |

@@ -28,8 +28,36 @@ fn js_err(e: WireError) -> JsError {
 
 fn web_push_text(r: nexus_web_core::WebPushResult) -> String {
     match r {
-        nexus_web_core::WebPushResult::Refused(why) => format!("refused:{why}"),
+        nexus_web_core::WebPushResult::Refused(why) => "refused:".to_owned() + &why,
         other => other.kind().to_string(),
+    }
+}
+
+impl Session {
+    /// 登记通行密钥与签名裁决（R172）共用一个异步状态机（WebAssembly 体积预算）：取挑战、让页面签名、交回断言。
+    /// 登记的结果是 undefined，裁决的结果是结局。
+    fn web_sign(&self, device: String, purpose: nexus_wire::WebSignPurpose, sign: Function) -> js_sys::Promise {
+        let node = self.node.clone();
+        future_to_promise(async move {
+            let c = node.sign_prepare(&device, purpose.clone()).await.map_err(js_err)?;
+            let assertion = js_sign(&sign, &c.challenge).await?;
+            match purpose {
+                nexus_wire::WebSignPurpose::Enroll => {
+                    node.signer_enroll(&device, &c, assertion).await.map_err(js_err)?;
+                    Ok(JsValue::UNDEFINED)
+                }
+                nexus_wire::WebSignPurpose::Verdict { id, decision } => {
+                    let outcome = node.approval_decide_web_signed(&device, &id, decision, &c, assertion).await.map_err(js_err)?;
+                    Ok(JsValue::from_str(outcome.kind()))
+                }
+            }
+        })
+    }
+
+    /// 两个网页推送绑定共用一个异步状态机（WebAssembly 体积预算）。
+    fn web_push(&self, device: String, body: nexus_wire::Request) -> js_sys::Promise {
+        let node = self.node.clone();
+        future_to_promise(async move { Ok(JsValue::from_str(&web_push_text(node.web_push(&device, body).await))) })
     }
 }
 
@@ -506,17 +534,12 @@ impl Session {
     /// 拿到的 base64url 文本和十六进制句柄（见 web/push.mjs），由设备校验。Promise 的结果是
     /// `registered`、`unreachable`、`outdated` 或 `refused:<说明>`（不会 reject）。
     pub fn web_push_register(&self, device: String, endpoint: String, p256dh: String, auth: String, vapid_key: String, handle: String) -> js_sys::Promise {
-        let node = self.node.clone();
-        future_to_promise(async move {
-            let r = node.web_push_register(&device, &endpoint, &p256dh, &auth, &vapid_key, &handle).await;
-            Ok(JsValue::from_str(&web_push_text(r)))
-        })
+        self.web_push(device, nexus_web_core::web_push_body(&endpoint, Some([&p256dh, &auth, &vapid_key, &handle])))
     }
 
     /// 网页推送（R173）：取消这把通行密钥在一台设备上这个推送地址的登记。结果同 `web_push_register`。
     pub fn web_push_unregister(&self, device: String, endpoint: String) -> js_sys::Promise {
-        let node = self.node.clone();
-        future_to_promise(async move { Ok(JsValue::from_str(&web_push_text(node.web_push_unregister(&device, &endpoint).await))) })
+        self.web_push(device, nexus_web_core::web_push_body(&endpoint, None))
     }
 
     /// 各设备上等待本人回答的问题（R139）：Promise 的结果是 JSON 对象 `{ questions: [...], unreachable: [...] }`，
@@ -657,13 +680,7 @@ impl Session {
     /// `navigator.credentials.get`，返回 Promise，结果有 credential_id、client_data_json、authenticator_data、signature（字节）。
     /// 验签全在目标设备上。
     pub fn signer_enroll(&self, device: String, sign: Function) -> js_sys::Promise {
-        let node = self.node.clone();
-        future_to_promise(async move {
-            let c = node.sign_prepare(&device, nexus_wire::WebSignPurpose::Enroll).await.map_err(js_err)?;
-            let assertion = js_sign(&sign, &c.challenge).await?;
-            node.signer_enroll(&device, &c, assertion).await.map_err(js_err)?;
-            Ok(JsValue::UNDEFINED)
-        })
+        self.web_sign(device, nexus_wire::WebSignPurpose::Enroll, sign)
     }
 
     /// 取消这把通行密钥在 `device` 上的签名审批登记（R172）。
@@ -679,19 +696,12 @@ impl Session {
     /// `sign` 同 [`Session::signer_enroll`]。Promise 的结果是结局（approved_once、approved_ttl）。
     pub fn approval_decide_signed(&self, device: String, id: String, decision: String, ttl_ms: f64, sign: Function) -> js_sys::Promise {
         use nexus_core_proto::approval::Decision;
-        let node = self.node.clone();
-        future_to_promise(async move {
-            let decision = match decision.as_str() {
-                "once" => Decision::Once,
-                "ttl" => Decision::Ttl { ttl_ms: ttl_ms.max(0.0) as u64 },
-                other => return Err(JsError::new(&format!("不认识的签名裁决 {other}")).into()),
-            };
-            let purpose = nexus_wire::WebSignPurpose::Verdict { id: id.clone(), decision: decision.clone() };
-            let c = node.sign_prepare(&device, purpose).await.map_err(js_err)?;
-            let assertion = js_sign(&sign, &c.challenge).await?;
-            let outcome = node.approval_decide_web_signed(&device, &id, decision, &c, assertion).await.map_err(js_err)?;
-            Ok(JsValue::from_str(outcome.kind()))
-        })
+        let decision = match decision.as_str() {
+            "once" => Decision::Once,
+            "ttl" => Decision::Ttl { ttl_ms: ttl_ms.max(0.0) as u64 },
+            _ => return js_sys::Promise::reject(&JsError::new("不认识的签名裁决").into()),
+        };
+        self.web_sign(device, nexus_wire::WebSignPurpose::Verdict { id, decision }, sign)
     }
 
     /// 能读的工作区（M8.1）：Promise 的结果是 JSON 数组，每项有 name、device（保存它的存储设备）。
