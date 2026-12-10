@@ -56,6 +56,8 @@ mod proxy_udp;
 mod question;
 mod sensor;
 mod push_wake;
+mod web_push;
+mod web_push_crypto;
 mod inbox;
 pub mod port_groups;
 mod recovery;
@@ -567,7 +569,14 @@ fn required_action(body: &Request, node: &str) -> Result<Option<Action>, WireErr
         | Request::ApprovalSignerEnroll(_)
         | Request::ApprovalSignerRemove
         | Request::PushWakeRegister { .. }
-        | Request::PushWakeUnregister => {
+        | Request::PushWakeUnregister
+        | Request::WebSignerStatus
+        | Request::WebSignPrepare(_)
+        | Request::WebSignerEnroll { .. }
+        | Request::WebSignerRemove
+        | Request::ApprovalDecideWebSigned { .. }
+        | Request::WebPushRegister { .. }
+        | Request::WebPushUnregister { .. } => {
             return Ok(None)
         }
     };
@@ -646,7 +655,7 @@ fn deny_text(reason: &DenyReason) -> &'static str {
     }
 }
 
-fn denied(reason: &DenyReason) -> WireError {
+pub(crate) fn denied(reason: &DenyReason) -> WireError {
     err(ErrorCode::Denied, format!("访问被拒绝：{}", deny_text(reason)))
 }
 

@@ -3,7 +3,7 @@
 - `index.html`、`app.js`、`share.mjs`、`desktop.mjs`（M11.6 远程桌面的键码换算与绘制）、`app.css`：页面本身（含 M9.1 临时分享访客视图 `#share=...`）。`sw.js`：打开网页服务时的转发程序（Service Worker，M8.2 & M9.1；M13.1 起回应流式交回）。`svc-ws.js`：注入到服务页面里的 WebSocket（M13.1）。通行密钥用浏览器的 WebAuthn 接口；协议、会话、重连都在
   WebAssembly 里的网页节点核心（`crates/nexus-web`，包装 `crates/nexus-web-core`）。
 - 构建：`tools/build-web.sh`，产物在 `web/dist`。
-- 前端单元测试：`node --test web/*.test.mjs`（收件箱 R171 的逻辑在 `inbox.mjs`，上传 R178 在 `upload.mjs`，手机终端与会话选择 R169/R170 在 `terminal-ui.mjs`）。
+- 前端单元测试：`node --test web/*.test.mjs`（收件箱 R171 的逻辑在 `inbox.mjs`，上传 R178 在 `upload.mjs`，推送通知 R173 在 `push.mjs`，手机终端与会话选择 R169/R170 在 `terminal-ui.mjs`）。
 - 本机试用：管理设备以开发用的锚点运行
   `nexus daemon --anchor-dev 127.0.0.1:8080 --page-dir web/dist`（同一个端口上是页面和中继），
   `nexus anchor set http://localhost:8080`，然后 `nexus web enroll --label dev`，在浏览器里打开输出的链接；或用 `nexus share create` 生成 `#share=...` 临时分享链接在浏览器里免登录打开。
@@ -23,6 +23,7 @@
 
 收件箱（R171）另有一个手机视口的专项：`node tools/web-e2e/inbox.mjs --nexus <nexus> --dist web/dist [--shots <目录>]`。
 上传（R178）另有一个专项：`node tools/web-e2e/upload.mjs --nexus <nexus> --dist web/dist [--shots <目录>]`。
+推送通知与可安装网页应用（R173）另有一个专项：`node tools/web-e2e/webpush.mjs --nexus <nexus> --dist web/dist [--shots <目录>]`（哪些是真实浏览器行为、哪些是替身见脚本开头与 docs/feature-points/web-node-iteration.md 的 R173 验收记录）。
 
 GitHub 的 CI 里有同样的一步（`web` 任务：构建页面，在无头 Chrome 里跑一遍）。
 
@@ -47,3 +48,10 @@ WebAssembly 体积预算（gzip ≤ 1.25 MB）、上手步骤和耗时。
 | 2026-11-16（M2.5） | 3 步：打开页面 59–81 毫秒，登录 99–120 毫秒，进终端 262–300 毫秒；从点登录到出现提示符 379–399 毫秒；WebAssembly gzip 1.04 MB |
 
 那 3 秒来自中继：自建中继不提供 QUIC 地址探测，设备启动后要等探测超时才选定它，期间经它连不上（M2.5 修正）。
+
+## 推送通知与添加到主屏幕（R173）
+
+- 页面带网页应用清单 `manifest.webmanifest`（独立窗口、主题色）与图标 `icons/`（`python3 tools/web-icons.py` 生成，只用标准库，不含第三方素材）、`apple-touch-icon`，可“添加到主屏幕”。
+- 有审批授权的通行密钥登录后，「收件箱」顶部有「打开推送通知」开关（逻辑在 `push.mjs`）：浏览器授予通知权限后订阅 Web Push（VAPID 密钥对由浏览器为这个订阅新生成），经 Nexus 把订阅、VAPID 私钥和随机句柄登记到各设备，并显示各设备结果（已登记 / 连不上 / 版本较旧 / 被拒绝）。iPhone 上要先添加到主屏幕、从主屏幕打开才能开启；通知权限被拒时说明去系统设置允许。
+- 设备有新的待审批单或给本人的问题时推送，内容只有句柄；转发程序 `sw.js` 显示“Nexus · 有新的待办，点开查看”，点开进入收件箱（登录后才取回内容）。
+- 页面仍不使用浏览器存储；打开推送后留在浏览器里的只有转发程序的注册和浏览器管理的推送订阅。只关页面时它们保留（这样才能收到通知）；「退出并清理」会先关闭推送（各设备删除登记、退订）再注销转发程序。

@@ -20,3 +20,9 @@ serde.workspace = true
 # 随机数由常驻程序的系统随机源播种 StdRng。
 blahaj = { version = "0.7", default-features = false, features = ["zeroize_memory"] }
 rand = { version = "0.10", default-features = false, features = ["std_rng"] }
+# 网页推送（R173）：RFC 8291 的 aes128gcm 加密（P-256 ECDH + HKDF-SHA256 + AES-128-GCM）与 RFC 8292 的 VAPID 签名（ES256）。
+# 都是依赖树里已有的 RustCrypto 版本（russh、iroh 已经用到），不新增包。
+p256-webpush = { package = "p256", version = "0.14", default-features = false, features = ["ecdh", "ecdsa", "arithmetic", "alloc", "pkcs8"] }
+hkdf-webpush = { package = "hkdf", version = "0.13", default-features = false }
+sha2-webpush = { package = "sha2", version = "0.11", default-features = false }
+aes-gcm-webpush = { package = "aes-gcm", version = "0.11", default-features = false, features = ["aes", "alloc"] }
