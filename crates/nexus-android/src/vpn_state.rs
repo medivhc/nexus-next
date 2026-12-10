@@ -95,6 +95,9 @@ pub enum Core {
     /// 本机已入网，但这次没等到其他设备的探测结果（有设备离线或很慢时，逐台探测要等满超时）。
     /// 入网与否只看本机，不因为别的设备慢而当成“核心连不上”（实测 2026-12-10：离线设备让通知一直停在“正在连接”）。
     JoinedPending,
+    /// 本机以为自己在网络里，但其他设备回应「发出请求的设备不在名册里」，且没有一台在线（R181：
+    /// 被移出、或同名设备在别处重新加入后本机的旧身份失效）。`rejected_by` 是这样回应的设备数。
+    Evicted { rejected_by: u32 },
     /// 核心报错。
     Failed(String),
 }
@@ -110,6 +113,36 @@ pub struct Peer {
 
 /// 由本机 `Status` 与（可能超时的）`List` 结果得出核心事实：入网与否只看本机；
 /// 列表超时（`list` 为 `None`）时是 [`Core::JoinedPending`]，不是“核心连不上”。
+/// 其他设备拒绝本机、说本机不在名册里时探测记下的原因片段（`deny_text` 的 `PeerNotInRoster`）。
+pub const NOT_IN_ROSTER: &str = "不在名册";
+
+/// 由最近的诊断事件数出：最后一次探测结果是「对端说本机不在名册里」的设备有几台（R181）。
+pub fn rejected_by_roster(events: &[nexus_fabric::diag::Event]) -> u32 {
+    let mut last: std::collections::HashMap<&str, bool> = std::collections::HashMap::new();
+    for e in events {
+        let Some(peer) = e.fields.get("peer").and_then(|v| v.as_str()) else { continue };
+        match e.kind.as_str() {
+            "peer.online" => {
+                last.insert(peer, false);
+            }
+            "peer.offline" => {
+                let reason = e.fields.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+                last.insert(peer, reason.contains(NOT_IN_ROSTER));
+            }
+            _ => {}
+        }
+    }
+    last.values().filter(|rejected| **rejected).count() as u32
+}
+
+/// 已入网但没有一台其他设备在线、且有设备说本机不在名册里：本机身份已失效（R181）。
+pub fn with_eviction(core: Core, rejected_by: u32) -> Core {
+    match core {
+        Core::Joined { online: 0, .. } | Core::JoinedPending if rejected_by > 0 => Core::Evicted { rejected_by },
+        core => core,
+    }
+}
+
 pub fn core_from_status(local: &nexus_wire::StatusReport, list: Option<&[nexus_wire::ListEntry]>) -> Core {
     if local.role.is_none() {
         return Core::NotJoined;
@@ -219,7 +252,7 @@ pub fn classify(facts: &ShellFacts, runtime: &Runtime, core: &Core) -> State {
     }
     match (runtime, core) {
         (Runtime::Stopping, _) | (_, Core::Unreachable | Core::Failed(_)) => State::Connecting,
-        (_, Core::NotJoined) => State::NotJoined,
+        (_, Core::NotJoined | Core::Evicted { .. }) => State::NotJoined,
         (_, Core::Joined { .. } | Core::JoinedPending) => State::Connected,
     }
 }
@@ -269,6 +302,8 @@ pub struct StatusView {
     pub online: u32,
     pub direct: u32,
     pub relay: u32,
+    /// 本机身份已不被网络认可（R181）：外壳据此显示「离开并重新加入」。
+    pub evicted: bool,
 }
 
 /// 折叠时最多点名几台在线设备，展开后最多列几台。
@@ -352,6 +387,11 @@ pub fn view(facts: &ShellFacts, runtime: &Runtime, core: &Core) -> StatusView {
     let (level, title, text) = match state {
         State::Stopped => (Level::Info, "VPN 已停止".to_string(), "打开 Nexus 重新连接".to_string()),
         State::Connecting => (Level::Info, "正在连接…".to_string(), "连上你的个人网络后显示在线设备".to_string()),
+        State::NotJoined if matches!(core, Core::Evicted { .. }) => (
+            Level::Warn,
+            "这台手机已不在网络里".to_string(),
+            "其他设备说它不在名册里。打开 Nexus 点「离开并重新加入」".to_string(),
+        ),
         State::NotJoined => (Level::Warn, "未入网".to_string(), "打开 Nexus 用加入码加入网络".to_string()),
         State::Reconnecting if !facts.has_network => {
             (Level::Warn, "等待网络".to_string(), "手机没有可用网络，恢复后自动重连".to_string())
@@ -426,6 +466,7 @@ pub fn view(facts: &ShellFacts, runtime: &Runtime, core: &Core) -> StatusView {
         online,
         direct,
         relay,
+        evicted: matches!(core, Core::Evicted { .. }),
     }
 }
 
@@ -435,6 +476,7 @@ pub fn transition_fields(facts: &ShellFacts, runtime: &Runtime, core: &Core, vie
         Core::Unreachable => "控制套接字连不上".to_string(),
         Core::NotJoined => "未入网".to_string(),
         Core::JoinedPending => "已入网，设备列表还没探测完".to_string(),
+        Core::Evicted { rejected_by } => format!("{rejected_by} 台设备说本机不在名册里"),
         Core::Joined { others, online, direct, relay, .. } => format!("其他 {others} 台，在线 {online}（直连 {direct}，中继 {relay}）"),
         Core::Failed(e) => format!("核心报错：{e}"),
     };
@@ -859,6 +901,47 @@ mod tests {
         assert_eq!(fields["core"], "控制套接字连不上");
         assert_eq!(fields["action"]["kind"], "restart");
         assert_eq!(fields["attempt"], 2);
+    }
+
+    // covers: R181
+    #[test]
+    fn phone_rejected_as_not_in_roster_is_shown_as_evicted() {
+        use nexus_fabric::diag::{json, Event, Map};
+        let ev = |kind: &str, fields: serde_json::Value| Event {
+            t: 0,
+            src: "core".into(),
+            kind: kind.into(),
+            fields: match fields {
+                serde_json::Value::Object(m) => m,
+                _ => Map::new(),
+            },
+        };
+        let deny = "对端回应错误（Denied）：访问被拒绝：发出请求的设备不在名册里（可能已被移出）";
+        let events = vec![
+            ev("peer.offline", json!({ "peer": "aaaa", "reason": deny })),
+            ev("peer.offline", json!({ "peer": "bbbb", "reason": "5 秒内没有回应" })),
+            ev("peer.offline", json!({ "peer": "cccc", "reason": deny })),
+            ev("peer.online", json!({ "peer": "cccc" })),
+            ev("conn.open", json!({ "peer": "dddd" })),
+        ];
+        assert_eq!(rejected_by_roster(&events), 1, "only the latest result per peer counts");
+        assert_eq!(rejected_by_roster(&[]), 0);
+
+        let none_online = Core::Joined { others: 3, online: 0, direct: 0, relay: 0, peers: vec![] };
+        let evicted = with_eviction(none_online.clone(), 1);
+        assert_eq!(evicted, Core::Evicted { rejected_by: 1 });
+        assert_eq!(with_eviction(none_online.clone(), 0), none_online, "plain offline peers are not eviction");
+        assert_eq!(with_eviction(Core::JoinedPending, 2), Core::Evicted { rejected_by: 2 });
+        let one_online = Core::Joined { others: 3, online: 1, direct: 1, relay: 0, peers: vec![] };
+        assert_eq!(with_eviction(one_online.clone(), 2), one_online, "someone still accepts us");
+        assert_eq!(with_eviction(Core::NotJoined, 2), Core::NotJoined);
+
+        let v = view(&facts(), &Runtime::Running, &evicted);
+        assert_eq!(v.state, State::NotJoined);
+        assert!(v.evicted);
+        assert_eq!(v.title, "这台手机已不在网络里");
+        assert!(v.text.contains("离开并重新加入"), "{}", v.text);
+        assert!(!view(&facts(), &Runtime::Running, &none_online).evicted);
     }
 
     // 实测 2026-12-10：网络里有离线设备时，设备列表要等满逐台探测的超时；本机已入网就该显示已连接。

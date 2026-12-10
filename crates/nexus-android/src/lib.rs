@@ -423,10 +423,12 @@ pub fn vpn_status_json(data_dir: &std::path::Path, facts: &str) -> String {
         match ctl_request_timeout(data_dir, nexus_wire::CtlRequest::Status, STATUS_LOCAL_TIMEOUT) {
             Ok(nexus_wire::CtlResponse::Status(local)) if local.role.is_none() => vpn_state::core_from_status(&local, None),
             Ok(nexus_wire::CtlResponse::Status(local)) => {
-                match ctl_request_timeout(data_dir, nexus_wire::CtlRequest::List, STATUS_LIST_TIMEOUT) {
+                let core = match ctl_request_timeout(data_dir, nexus_wire::CtlRequest::List, STATUS_LIST_TIMEOUT) {
                     Ok(nexus_wire::CtlResponse::List(entries)) => vpn_state::core_from_status(&local, Some(&entries)),
                     _ => vpn_state::core_from_status(&local, None),
-                }
+                };
+                // 其他设备都说本机不在名册里：本机身份已失效（R181）。
+                vpn_state::with_eviction(core, vpn_state::rejected_by_roster(&nexus_fabric::diag::recent_in_memory()))
             }
             Ok(nexus_wire::CtlResponse::Error(e)) => vpn_state::Core::Failed(e.message),
             Ok(_) => vpn_state::Core::Failed("核心的回应无法理解".into()),

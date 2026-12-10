@@ -105,6 +105,13 @@ public class NexusVpnService extends VpnService {
         return sRunning;
     }
 
+    /** R181：核心判断本机身份已不被网络认可（其他设备说本机不在名册里）。 */
+    private static volatile boolean sEvicted;
+
+    static boolean isEvicted() {
+        return sEvicted && sRunning;
+    }
+
     static int getVpnState() {
         if (sVpnState == STATE_CONNECTED && sRunning) {
             return STATE_CONNECTED;
@@ -1562,6 +1569,7 @@ public class NexusVpnService extends VpnService {
             return; // 已经停了
         }
         String state = view.optString("state");
+        sEvicted = view.optBoolean("evicted", false);
         if ("connected".equals(state) || "not_joined".equals(state)) {
             reconnectAttempt = 0;
         }

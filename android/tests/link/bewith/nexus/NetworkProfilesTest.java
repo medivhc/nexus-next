@@ -138,6 +138,35 @@ public final class NetworkProfilesTest {
             throw new AssertionError("must not start with an empty replacement identity");
         } catch (IOException expected) { }
 
+        // covers: R181 — leaving the current network starts a fresh, empty identity under a new name.
+        Path leaveRoot = Files.createTempDirectory("nexus-profile-leave");
+        NetworkProfiles leave = new NetworkProfiles(leaveRoot);
+        Files.writeString(leaveRoot.resolve("device_key.bin"), "OLD LEGACY IDENTITY");
+        NetworkProfiles.Profile fresh = leave.rejoinFresh(NetworkProfiles.LEGACY, "redmi-note");
+        NetworkProfiles.Selection now = leave.activeSelection();
+        check(now.profile.id.equals(fresh.id) && now.profile.deviceName.equals("redmi-note"), "fresh profile is active with the new name");
+        check(Files.list(now.dataDir).count() == 0, "fresh identity directory starts empty");
+        check(Files.exists(leaveRoot.resolve("device_key.bin")), "legacy directory is only unselected, never wiped");
+        check(leave.snapshot().profiles.size() == 2, "legacy stays listed");
+        Path firstDir = now.dataDir;
+        Files.writeString(firstDir.resolve("device_key.bin"), "SECOND IDENTITY");
+        NetworkProfiles.Profile again = leave.rejoinFresh(fresh.id, "redmi-2");
+        check(!Files.exists(firstDir), "a non-legacy identity being left is deleted");
+        check(leave.snapshot().profiles.size() == 2 && leave.snapshot().activeId.equals(again.id), "old non-legacy profile dropped");
+        try {
+            leave.rejoinFresh(fresh.id, "stale");
+            throw new AssertionError("stale expected selection must not leave");
+        } catch (IOException expected) { }
+        Files.writeString(leave.activeSelection().dataDir.resolve("root_key.bin"), "ADMIN");
+        try {
+            leave.rejoinFresh(again.id, "admin");
+            throw new AssertionError("a device holding the root key must not leave");
+        } catch (IOException expected) { }
+        try {
+            new NetworkProfiles(Files.createTempDirectory("nexus-profile-empty")).rejoinFresh(NetworkProfiles.LEGACY, " ");
+            throw new AssertionError("blank name rejected");
+        } catch (IOException expected) { }
+
         Files.writeString(root.resolve(NetworkProfiles.INDEX), "version=1\nactive=../outside\nids=../outside\n");
         try {
             reopened.snapshot();

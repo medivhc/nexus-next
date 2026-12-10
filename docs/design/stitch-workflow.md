@@ -61,6 +61,7 @@ url = "https://stitch.googleapis.com/mcp"
 | `6616198bc6fe472aa7a4df5a02ceded9` | M3 | 同上的修订：设备出口与 SOCKS5 改为下拉菜单；「SOCKS5 上游」卡片（已验证 / 测试失败、测试、删除）与「添加 SOCKS5」测试态；SOCKS5 下拉只列测试通过的上游 | R168 | 2026-12-09 / `2a9c9d8` | [Android 应用分流](../feature-points/android-app-routing-list.md) |
 | `6585d2455c2e4d2a84c3babf57df41d8` | M4 | Android「诊断日志」：最近一小时断开摘要、系统可能限制后台（电池优化/后台限制/上次进程退出）与去设置、分享/保存/复制摘要、最近事件（核心/外壳） | R174 | 2026-12-09 / `2a9c9d8` | [连接诊断日志](../feature-points/connection-diagnostics.md) |
 | `56599fbf78ba4e75855fa3fb307f8e5c` | M1 | Android「选择中继」：默认公共中继（最快地区与延迟）、自建中继列表（地址、延迟胶囊 绿/黄/红/测速中、删除）、添加地址并测速、重新测速、使用所选中继 | R180 | 2026-12-10 / `ec7c5e6` | [入网可选中继](../feature-points/relay-picker.md) |
+| `ed54d1caaa09408c9da72658d1be9955` | M1 | Android「这台手机已不在网络里」：首页警告卡与「离开并重新加入」底部对话框（说明、新名字、根密钥时不能离开） | R181 | 2026-12-10 / `ec7c5e6` | [离开并重新加入](../feature-points/relay-picker.md) |
 | `cb40c75550bc46698db3bea6bee1894a` | D3 | 桌面「路由与分流 → 应用分流」：摘要与筛选、应用/服务走法表、「X 走哪里？」侧边抽屉（设备出口与 SOCKS5 下拉）、「SOCKS5 上游 · 由本机测试」名单与测试并添加 | R175、R177 | 2026-12-09 / `0f24b6f` | [应用分流](../feature-points/android-app-routing-list.md#桌面r175r177) |
 | `b5cca5dea7594685b8e8db3f7ac38fa9` | M1 / M7 | Android 通知栏与锁屏：常驻状态通知（折叠/展开、各状态）、锁屏版本、审批通知，统一单色图标 | R176 | 2026-12-09 / `2a9c9d8` | [Android 通知栏内容](../feature-points/android-notifications.md) |
 
