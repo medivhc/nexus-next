@@ -15,6 +15,12 @@ use std::io;
 use std::net::SocketAddr;
 use tokio::io::Join;
 
+/// 后台握手的结果：成功的连接，或失败时对方的来路与错误。
+#[cfg(not(target_arch = "wasm32"))]
+type HandshakeDone = Result<IrohConnection, (conn_diag::IncomingFrom, String)>;
+#[cfg(target_arch = "wasm32")]
+type HandshakeDone = Result<IrohConnection, ()>;
+
 #[cfg(not(target_arch = "wasm32"))]
 mod conn_diag;
 #[cfg(not(target_arch = "wasm32"))]
@@ -116,6 +122,12 @@ pub struct IrohTransport {
     /// 本机连出去的连接：对方也会在上面发请求，交给 `accept` 一起服务。
     own_tx: tokio::sync::mpsc::UnboundedSender<IrohConnection>,
     own_rx: RefCell<Option<tokio::sync::mpsc::UnboundedReceiver<IrohConnection>>>,
+    /// 连进来的握手在后台各自进行，完成后交给 `accept`：一个卡住或失败的握手（比如有设备按旧身份反复拨号）
+    /// 不会让后面的连接排队等它超时。
+    #[cfg(not(target_arch = "wasm32"))]
+    handshake_tx: tokio::sync::mpsc::UnboundedSender<HandshakeDone>,
+    #[cfg(not(target_arch = "wasm32"))]
+    handshake_rx: RefCell<Option<tokio::sync::mpsc::UnboundedReceiver<HandshakeDone>>>,
     /// 只经中继（浏览器）：地址提示里的 IP 地址用不上，留着反而让建立连接先在它们上面空等。
     relay_only: bool,
     /// 测试升级后连不上网络时的回滚（M7.3，`NEXUS_TEST_NO_NETWORK`）：端点照常建，但不连任何设备、不接受任何连接。
@@ -144,6 +156,42 @@ fn io_err(e: impl std::fmt::Display) -> io::Error {
 }
 
 impl IrohTransport {
+    /// 握手完成的连进来的连接：按协议分流；转接、不认识的协议在这里处理掉，返回 `None`。
+    fn admit(&self, conn: IrohConnection) -> Option<(IrohConn, Proto)> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.track_relay_connection(&conn);
+        #[cfg(not(target_arch = "wasm32"))]
+        conn_diag::watch(&conn, "in");
+        #[cfg(not(target_arch = "wasm32"))]
+        if conn.alpn() == transit::TRANSIT_ALPN {
+            let remote = NodeId(*conn.remote_id().as_bytes());
+            if self.transit.is_member(remote) {
+                tokio::spawn(self.transit.clone().run_link(conn, remote, false));
+            } else {
+                conn_diag::incoming_rejected(Some(remote), "转接连接：对方不是本网络成员");
+                conn.close(1u32.into(), b"not a member");
+            }
+            return None;
+        }
+        let Some(proto) = Proto::from_alpn(conn.alpn()) else {
+            #[cfg(not(target_arch = "wasm32"))]
+            conn_diag::incoming_rejected(
+                Some(NodeId(*conn.remote_id().as_bytes())),
+                &format!("不认识的协议 {}（对方版本可能不同）", String::from_utf8_lossy(conn.alpn())),
+            );
+            return None;
+        };
+        let remote = NodeId(*conn.remote_id().as_bytes());
+        if proto == Proto::Rpc {
+            // 对方连过来的：本机到它没有可用的连接时，之后的请求也走这条。
+            let replace = self.conns.borrow().get(&remote).is_none_or(|c| c.conn.close_reason().is_some());
+            if replace {
+                self.cache_rpc_connection(remote, conn.clone());
+            }
+        }
+        Some((IrohConn { conn, remote, scheduling: self.scheduling }, proto))
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn track_relay_connection(&self, conn: &IrohConnection) {
         self.health.lock().unwrap_or_else(|e| e.into_inner())
@@ -251,6 +299,8 @@ impl IrohTransport {
         let me = NodeId(*ep.id().as_bytes());
         let (own_tx, own_rx) = tokio::sync::mpsc::unbounded_channel();
         #[cfg(not(target_arch = "wasm32"))]
+        let (handshake_tx, handshake_rx) = tokio::sync::mpsc::unbounded_channel();
+        #[cfg(not(target_arch = "wasm32"))]
         let fixed_rendezvous: Vec<String> = config.rendezvous.iter().cloned().collect();
         #[cfg(not(target_arch = "wasm32"))]
         let rendezvous = {
@@ -290,6 +340,10 @@ impl IrohTransport {
             conn_epoch: tokio::sync::watch::channel(0).0,
             own_tx,
             own_rx: RefCell::new(Some(own_rx)),
+            #[cfg(not(target_arch = "wasm32"))]
+            handshake_tx,
+            #[cfg(not(target_arch = "wasm32"))]
+            handshake_rx: RefCell::new(Some(handshake_rx)),
             relay_only: !config.direct,
             offline,
             scheduling: config.scheduling,
@@ -490,6 +544,8 @@ impl Transport for IrohTransport {
     async fn accept(&self) -> io::Result<(IrohConn, Proto)> {
         // 同一时刻只有一个 accept 在等（运行时让同一个 future 跨循环存活）。
         let mut own = self.own_rx.borrow_mut().take();
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut handshakes = self.handshake_rx.borrow_mut().take();
         let result = loop {
             let next = async {
                 match own.as_mut() {
@@ -497,11 +553,33 @@ impl Transport for IrohTransport {
                     None => std::future::pending().await,
                 }
             };
+            #[cfg(not(target_arch = "wasm32"))]
+            let handshake_done = async {
+                match handshakes.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            };
+            #[cfg(target_arch = "wasm32")]
+            let handshake_done = std::future::pending::<Option<HandshakeDone>>();
             tokio::select! {
                 // 本机连出去的连接：对方在上面发的请求也要服务。
                 Some(conn) = next => {
                     let remote = NodeId(*conn.remote_id().as_bytes());
                     break Ok((IrohConn { conn, remote, scheduling: self.scheduling }, Proto::Rpc));
+                }
+                Some(done) = handshake_done => {
+                    match done {
+                        Ok(conn) => {
+                            if let Some(accepted) = self.admit(conn) {
+                                break Ok(accepted);
+                            }
+                        }
+                        Err(_failed) => {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            conn_diag::handshake_failed(&_failed);
+                        }
+                    }
                 }
                 incoming = self.ep.accept() => {
                     let Some(incoming) = incoming else {
@@ -511,51 +589,30 @@ impl Transport for IrohTransport {
                         incoming.refuse();
                         continue;
                     }
-                    // 单个连接握手失败不影响继续接受其他连接。
-                    let conn = match incoming.await {
-                        Ok(conn) => conn,
-                        Err(_e) => {
-                            #[cfg(not(target_arch = "wasm32"))]
-                            conn_diag::incoming_rejected(None, &format!("握手失败：{_e}"));
-                            continue;
-                        }
-                    };
+                    // 握手放到后台：单个连接握手失败或卡住不影响继续接受其他连接。
                     #[cfg(not(target_arch = "wasm32"))]
-                    self.track_relay_connection(&conn);
-                    #[cfg(not(target_arch = "wasm32"))]
-                    conn_diag::watch(&conn, "in");
-                    #[cfg(not(target_arch = "wasm32"))]
-                    if conn.alpn() == transit::TRANSIT_ALPN {
-                        let remote = NodeId(*conn.remote_id().as_bytes());
-                        if self.transit.is_member(remote) {
-                            tokio::spawn(self.transit.clone().run_link(conn, remote, false));
-                        } else {
-                            conn_diag::incoming_rejected(Some(remote), "转接连接：对方不是本网络成员");
-                            conn.close(1u32.into(), b"not a member");
-                        }
-                        continue;
+                    {
+                        let from = conn_diag::IncomingFrom::of(&incoming);
+                        let tx = self.handshake_tx.clone();
+                        tokio::spawn(async move {
+                            let done = incoming.await.map_err(|e| (from, e.to_string()));
+                            let _ = tx.send(done);
+                        });
                     }
-                    let Some(proto) = Proto::from_alpn(conn.alpn()) else {
-                        #[cfg(not(target_arch = "wasm32"))]
-                        conn_diag::incoming_rejected(
-                            Some(NodeId(*conn.remote_id().as_bytes())),
-                            &format!("不认识的协议 {}（对方版本可能不同）", String::from_utf8_lossy(conn.alpn())),
-                        );
-                        continue;
-                    };
-                    let remote = NodeId(*conn.remote_id().as_bytes());
-                    if proto == Proto::Rpc {
-                        // 对方连过来的：本机到它没有可用的连接时，之后的请求也走这条。
-                        let replace = self.conns.borrow().get(&remote).is_none_or(|c| c.conn.close_reason().is_some());
-                        if replace {
-                            self.cache_rpc_connection(remote, conn.clone());
+                    #[cfg(target_arch = "wasm32")]
+                    if let Ok(conn) = incoming.await {
+                        if let Some(accepted) = self.admit(conn) {
+                            break Ok(accepted);
                         }
                     }
-                    break Ok((IrohConn { conn, remote, scheduling: self.scheduling }, proto));
                 }
             }
         };
         *self.own_rx.borrow_mut() = own;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            *self.handshake_rx.borrow_mut() = handshakes;
+        }
         result
     }
 
