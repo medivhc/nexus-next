@@ -476,6 +476,10 @@ function AppRuleEditor({ device, text, crossRules, disabled, onChange }: {
   const observed = state && "applications" in state ? state.applications.apps : [];
   const [selected, setSelected] = useState("");
   const [outbound, setOutbound] = useState("direct");
+  // R177：出口设备从网络里的设备里选（与本机「应用分流」、Android 一致），在线在前。
+  const roster = useRequest(() => query("devices", {}), []);
+  const peers = [...(roster.value?.devices ?? [])].filter((d) => d.name !== device)
+    .sort((a, b) => (a.online === b.online ? a.name.localeCompare(b.name) : a.online ? -1 : 1));
   let config: PolicySnapshot["config"] | undefined;
   try {
     const candidate = JSON.parse(text) as PolicySnapshot["config"];
@@ -509,7 +513,10 @@ function AppRuleEditor({ device, text, crossRules, disabled, onChange }: {
       </select>
     </label>
     {outbound === "exit" && <label className="field">出口设备
-      <input value={exitDevice} disabled={disabled} maxLength={128} onChange={(event) => setExitDevice(event.target.value)} />
+      <select value={exitDevice} disabled={disabled} onChange={(event) => setExitDevice(event.target.value)}>
+        <option value="">选择设备…</option>
+        {peers.map((peer) => <option key={peer.name} value={peer.name}>{peer.name} · {peer.online ? "在线" : "离线"}</option>)}
+      </select>
     </label>}
     <button type="button" disabled={disabled || !canSet} onClick={() => {
       if (!config || !selector) return;
