@@ -92,6 +92,9 @@ pub enum Core {
     /// 已入网：其他设备数、在线的其他设备数、在线设备里直连与经中继的各几台；
     /// `peers` 是其他设备逐台的名字与状况（R176：通知里写出设备名）。
     Joined { others: u32, online: u32, direct: u32, relay: u32, peers: Vec<Peer> },
+    /// 本机已入网，但这次没等到其他设备的探测结果（有设备离线或很慢时，逐台探测要等满超时）。
+    /// 入网与否只看本机，不因为别的设备慢而当成“核心连不上”（实测 2026-12-10：离线设备让通知一直停在“正在连接”）。
+    JoinedPending,
     /// 核心报错。
     Failed(String),
 }
@@ -103,6 +106,22 @@ pub struct Peer {
     pub online: bool,
     /// 在线时的路径；还不知道时为 `None`。
     pub path: Option<nexus_core_proto::PathKind>,
+}
+
+/// 由本机 `Status` 与（可能超时的）`List` 结果得出核心事实：入网与否只看本机；
+/// 列表超时（`list` 为 `None`）时是 [`Core::JoinedPending`]，不是“核心连不上”。
+pub fn core_from_status(local: &nexus_wire::StatusReport, list: Option<&[nexus_wire::ListEntry]>) -> Core {
+    if local.role.is_none() {
+        return Core::NotJoined;
+    }
+    match list {
+        Some(entries) => match core_from_entries(entries) {
+            // 两次请求之间刚好退网：以列表为准。
+            Core::NotJoined => Core::NotJoined,
+            core => core,
+        },
+        None => Core::JoinedPending,
+    }
 }
 
 /// 由 `List` 的结果得出核心事实（只读，不会生成加入码）。
@@ -201,7 +220,7 @@ pub fn classify(facts: &ShellFacts, runtime: &Runtime, core: &Core) -> State {
     match (runtime, core) {
         (Runtime::Stopping, _) | (_, Core::Unreachable | Core::Failed(_)) => State::Connecting,
         (_, Core::NotJoined) => State::NotJoined,
-        (_, Core::Joined { .. }) => State::Connected,
+        (_, Core::Joined { .. } | Core::JoinedPending) => State::Connected,
     }
 }
 
@@ -348,6 +367,9 @@ pub fn view(facts: &ShellFacts, runtime: &Runtime, core: &Core) -> StatusView {
                 format!("第 {} 次，{when} · 期间流量暂停，不会绕过 VPN", facts.attempt.saturating_add(1)),
             )
         }
+        State::Connected if matches!(core, Core::JoinedPending) => {
+            (Level::Ok, "已连接".to_string(), "正在检查其他设备…".to_string())
+        }
         State::Connected if others == 0 => (Level::Ok, "已连接".to_string(), "网络里暂无其他设备".to_string()),
         State::Connected if online == 0 => {
             big_text = peer_lines(peers);
@@ -412,6 +434,7 @@ pub fn transition_fields(facts: &ShellFacts, runtime: &Runtime, core: &Core, vie
     let core_text = match core {
         Core::Unreachable => "控制套接字连不上".to_string(),
         Core::NotJoined => "未入网".to_string(),
+        Core::JoinedPending => "已入网，设备列表还没探测完".to_string(),
         Core::Joined { others, online, direct, relay, .. } => format!("其他 {others} 台，在线 {online}（直连 {direct}，中继 {relay}）"),
         Core::Failed(e) => format!("核心报错：{e}"),
     };
@@ -836,5 +859,23 @@ mod tests {
         assert_eq!(fields["core"], "控制套接字连不上");
         assert_eq!(fields["action"]["kind"], "restart");
         assert_eq!(fields["attempt"], 2);
+    }
+
+    // 实测 2026-12-10：网络里有离线设备时，设备列表要等满逐台探测的超时；本机已入网就该显示已连接。
+    #[test]
+    fn joined_phone_is_connected_even_when_the_device_list_times_out() {
+        let me = entry("phone", true, true, None, Some(DeviceRole::Member));
+        let joined = core_from_status(&me.report, None);
+        assert_eq!(joined, Core::JoinedPending);
+        assert_eq!(classify(&facts(), &Runtime::Running, &joined), State::Connected);
+        let v = view(&facts(), &Runtime::Running, &joined);
+        assert_eq!(v.state, State::Connected);
+        assert_eq!(v.text, "正在检查其他设备…");
+        let lonely = entry("phone", true, true, None, None);
+        assert_eq!(core_from_status(&lonely.report, None), Core::NotJoined);
+        let list = [me.clone(), entry("laptop", false, true, Some(PathKind::Relay), Some(DeviceRole::Member))];
+        assert!(matches!(core_from_status(&me.report, Some(&list)), Core::Joined { online: 1, relay: 1, .. }));
+        let left = [entry("phone", true, true, None, None)];
+        assert_eq!(core_from_status(&me.report, Some(&left)), Core::NotJoined);
     }
 }

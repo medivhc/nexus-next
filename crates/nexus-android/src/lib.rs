@@ -406,6 +406,11 @@ pub fn runtime_state() -> vpn_state::Runtime {
 
 /// 只读的 VPN 状态查询（R147）：`facts` 是外壳的 [`vpn_state::ShellFacts`] JSON；
 /// 只在运行时在跑时经控制套接字发只读的 `List`（3 秒超时），不会生成加入码，也不写数据目录。
+/// 状态刷新问本机核心的超时：本机状态不联网，应当立即回应。
+const STATUS_LOCAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+/// 状态刷新等设备列表的超时：逐台探测最长 5 秒（`REQUEST_TIMEOUT`），再加节点自述最多 1.5 秒。
+const STATUS_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
 pub fn vpn_status_json(data_dir: &std::path::Path, facts: &str) -> String {
     let facts: vpn_state::ShellFacts = match serde_json::from_str(facts) {
         Ok(facts) => facts,
@@ -413,8 +418,16 @@ pub fn vpn_status_json(data_dir: &std::path::Path, facts: &str) -> String {
     };
     let runtime = runtime_state();
     let core = if facts.service_active && runtime == vpn_state::Runtime::Running && data_dir.exists() {
-        match ctl_request_timeout(data_dir, nexus_wire::CtlRequest::List, std::time::Duration::from_secs(3)) {
-            Ok(nexus_wire::CtlResponse::List(entries)) => vpn_state::core_from_entries(&entries),
+        // 先问本机（不联网，立即回应）：核心在不在、入没入网。再取设备列表：列表要逐台探测，
+        // 有离线设备时要等满探测超时（5 秒），等不到只是“还在检查设备”，不是核心连不上。
+        match ctl_request_timeout(data_dir, nexus_wire::CtlRequest::Status, STATUS_LOCAL_TIMEOUT) {
+            Ok(nexus_wire::CtlResponse::Status(local)) if local.role.is_none() => vpn_state::core_from_status(&local, None),
+            Ok(nexus_wire::CtlResponse::Status(local)) => {
+                match ctl_request_timeout(data_dir, nexus_wire::CtlRequest::List, STATUS_LIST_TIMEOUT) {
+                    Ok(nexus_wire::CtlResponse::List(entries)) => vpn_state::core_from_status(&local, Some(&entries)),
+                    _ => vpn_state::core_from_status(&local, None),
+                }
+            }
             Ok(nexus_wire::CtlResponse::Error(e)) => vpn_state::Core::Failed(e.message),
             Ok(_) => vpn_state::Core::Failed("核心的回应无法理解".into()),
             Err(_) => vpn_state::Core::Unreachable,
