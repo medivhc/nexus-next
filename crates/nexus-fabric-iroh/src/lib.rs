@@ -21,6 +21,13 @@ type HandshakeDone = Result<IrohConnection, (conn_diag::IncomingFrom, String)>;
 #[cfg(target_arch = "wasm32")]
 type HandshakeDone = Result<IrohConnection, ()>;
 
+/// 交给 `accept` 的连接：本机连出去的，或后台握手结束的连进来的。
+enum Ready {
+    Own(IrohConnection),
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    Handshake(HandshakeDone),
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod conn_diag;
 #[cfg(not(target_arch = "wasm32"))]
@@ -120,14 +127,10 @@ pub struct IrohTransport {
     /// 缓存的 RPC 连接更新时递增：正在按旧地址拨号的调用可以立刻改走对方刚连回来的新连接。
     conn_epoch: tokio::sync::watch::Sender<u64>,
     /// 本机连出去的连接：对方也会在上面发请求，交给 `accept` 一起服务。
-    own_tx: tokio::sync::mpsc::UnboundedSender<IrohConnection>,
-    own_rx: RefCell<Option<tokio::sync::mpsc::UnboundedReceiver<IrohConnection>>>,
-    /// 连进来的握手在后台各自进行，完成后交给 `accept`：一个卡住或失败的握手（比如有设备按旧身份反复拨号）
+    /// 连进来的握手也在后台各自进行，完成后经同一条通道交给 `accept`：一个卡住或失败的握手
     /// 不会让后面的连接排队等它超时。
-    #[cfg(not(target_arch = "wasm32"))]
-    handshake_tx: tokio::sync::mpsc::UnboundedSender<HandshakeDone>,
-    #[cfg(not(target_arch = "wasm32"))]
-    handshake_rx: RefCell<Option<tokio::sync::mpsc::UnboundedReceiver<HandshakeDone>>>,
+    own_tx: tokio::sync::mpsc::UnboundedSender<Ready>,
+    own_rx: RefCell<Option<tokio::sync::mpsc::UnboundedReceiver<Ready>>>,
     /// 只经中继（浏览器）：地址提示里的 IP 地址用不上，留着反而让建立连接先在它们上面空等。
     relay_only: bool,
     /// 测试升级后连不上网络时的回滚（M7.3，`NEXUS_TEST_NO_NETWORK`）：端点照常建，但不连任何设备、不接受任何连接。
@@ -299,8 +302,6 @@ impl IrohTransport {
         let me = NodeId(*ep.id().as_bytes());
         let (own_tx, own_rx) = tokio::sync::mpsc::unbounded_channel();
         #[cfg(not(target_arch = "wasm32"))]
-        let (handshake_tx, handshake_rx) = tokio::sync::mpsc::unbounded_channel();
-        #[cfg(not(target_arch = "wasm32"))]
         let fixed_rendezvous: Vec<String> = config.rendezvous.iter().cloned().collect();
         #[cfg(not(target_arch = "wasm32"))]
         let rendezvous = {
@@ -340,10 +341,6 @@ impl IrohTransport {
             conn_epoch: tokio::sync::watch::channel(0).0,
             own_tx,
             own_rx: RefCell::new(Some(own_rx)),
-            #[cfg(not(target_arch = "wasm32"))]
-            handshake_tx,
-            #[cfg(not(target_arch = "wasm32"))]
-            handshake_rx: RefCell::new(Some(handshake_rx)),
             relay_only: !config.direct,
             offline,
             scheduling: config.scheduling,
@@ -536,7 +533,7 @@ impl Transport for IrohTransport {
         conn_diag::watch(&conn, "out");
         if proto == Proto::Rpc {
             self.cache_rpc_connection(to, conn.clone());
-            let _ = self.own_tx.send(conn.clone());
+            let _ = self.own_tx.send(Ready::Own(conn.clone()));
         }
         Ok(IrohConn { conn, remote: to, scheduling: self.scheduling })
     }
@@ -544,8 +541,6 @@ impl Transport for IrohTransport {
     async fn accept(&self) -> io::Result<(IrohConn, Proto)> {
         // 同一时刻只有一个 accept 在等（运行时让同一个 future 跨循环存活）。
         let mut own = self.own_rx.borrow_mut().take();
-        #[cfg(not(target_arch = "wasm32"))]
-        let mut handshakes = self.handshake_rx.borrow_mut().take();
         let result = loop {
             let next = async {
                 match own.as_mut() {
@@ -553,34 +548,23 @@ impl Transport for IrohTransport {
                     None => std::future::pending().await,
                 }
             };
-            #[cfg(not(target_arch = "wasm32"))]
-            let handshake_done = async {
-                match handshakes.as_mut() {
-                    Some(rx) => rx.recv().await,
-                    None => std::future::pending().await,
-                }
-            };
-            #[cfg(target_arch = "wasm32")]
-            let handshake_done = std::future::pending::<Option<HandshakeDone>>();
             tokio::select! {
                 // 本机连出去的连接：对方在上面发的请求也要服务。
-                Some(conn) = next => {
-                    let remote = NodeId(*conn.remote_id().as_bytes());
-                    break Ok((IrohConn { conn, remote, scheduling: self.scheduling }, Proto::Rpc));
-                }
-                Some(done) = handshake_done => {
-                    match done {
-                        Ok(conn) => {
-                            if let Some(accepted) = self.admit(conn) {
-                                break Ok(accepted);
-                            }
-                        }
-                        Err(_failed) => {
-                            #[cfg(not(target_arch = "wasm32"))]
-                            conn_diag::handshake_failed(&_failed);
+                Some(ready) = next => match ready {
+                    Ready::Own(conn) => {
+                        let remote = NodeId(*conn.remote_id().as_bytes());
+                        break Ok((IrohConn { conn, remote, scheduling: self.scheduling }, Proto::Rpc));
+                    }
+                    Ready::Handshake(Ok(conn)) => {
+                        if let Some(accepted) = self.admit(conn) {
+                            break Ok(accepted);
                         }
                     }
-                }
+                    Ready::Handshake(Err(_failed)) => {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        conn_diag::handshake_failed(&_failed);
+                    }
+                },
                 incoming = self.ep.accept() => {
                     let Some(incoming) = incoming else {
                         break Err(io::Error::new(io::ErrorKind::BrokenPipe, "端点已关闭"));
@@ -593,10 +577,10 @@ impl Transport for IrohTransport {
                     #[cfg(not(target_arch = "wasm32"))]
                     {
                         let from = conn_diag::IncomingFrom::of(&incoming);
-                        let tx = self.handshake_tx.clone();
+                        let tx = self.own_tx.clone();
                         tokio::spawn(async move {
                             let done = incoming.await.map_err(|e| (from, e.to_string()));
-                            let _ = tx.send(done);
+                            let _ = tx.send(Ready::Handshake(done));
                         });
                     }
                     #[cfg(target_arch = "wasm32")]
@@ -609,10 +593,6 @@ impl Transport for IrohTransport {
             }
         };
         *self.own_rx.borrow_mut() = own;
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            *self.handshake_rx.borrow_mut() = handshakes;
-        }
         result
     }
 
