@@ -70,8 +70,13 @@ pub(crate) fn still_allowed(roster: &Roster, me: &str, label: &str, credential_i
         .is_some_and(|k| k.grants.iter().any(|g| g.allows(&action)))
 }
 
+/// 解出的订阅密钥：(p256dh, auth, VAPID 私钥)。
+type SubscriptionKeys = (Vec<u8>, Vec<u8>, Vec<u8>);
+/// 另加的请求头与消息体。
+type PushMessage = (Vec<(String, String)>, Vec<u8>);
+
 /// 校验并解出浏览器交来的订阅。
-fn parse_subscription(endpoint: &str, p256dh: &str, auth: &str, vapid_key: &str, handle: &str) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), &'static str> {
+fn parse_subscription(endpoint: &str, p256dh: &str, auth: &str, vapid_key: &str, handle: &str) -> Result<SubscriptionKeys, &'static str> {
     valid_endpoint(endpoint)?;
     let p256dh = b64url_decode(p256dh).filter(|k| parse_ua_public(k).is_some()).ok_or("订阅的公钥（p256dh）不是有效的 P-256 点")?;
     let auth = b64url_decode(auth).filter(|a| a.len() == 16).ok_or("订阅的认证密钥（auth）应当是 16 字节")?;
@@ -245,7 +250,7 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     /// RFC 8291 的消息体（明文只有句柄）与 RFC 8292 的请求头。每次用新的临时密钥与盐。
-    fn web_push_message(&self, record: &WebPushRecord) -> Option<(Vec<(String, String)>, Vec<u8>)> {
+    fn web_push_message(&self, record: &WebPushRecord) -> Option<PushMessage> {
         let ua = parse_ua_public(&record.p256dh)?;
         let vapid = parse_vapid_key(&record.vapid_key)?;
         let mut body = None;
