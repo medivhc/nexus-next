@@ -177,3 +177,26 @@
 | 浏览器端到端 | `node tools/web-e2e/{run,mobile-terminal,inbox,upload,portal}.mjs --nexus target/release/nexus --dist web/dist --chrome …` | 全部 PASS(chromium)；`run.mjs` 报 `wasm_gzip_bytes` 1 302 564（未给 `--sshd`，跳过 SSH 分享一步）；`mobile-terminal.mjs` 紧接 `run.mjs` 运行时有一次等待超时，单独重跑 4 次均通过 |
 | 场景与单测 | `cargo test -p nexus-cli --test web_upload`；`cargo test -p nexus-web-core`；`cargo test -p nexus-drive-core` | PASS |
 | 门禁 | clippy `-D warnings`（nexus-web、nexus-web-core、nexus-drive-core 原生 `--all-targets`，nexus-web/nexus-web-core wasm32）；`node --test web/*.test.mjs`（82/82）；`python3 tools/check.py` | PASS（wasm32 clippy 只有 vendored noq-udp 既有警告） |
+
+# 第四批：R172 通行密钥签名审批、R173 Web Push 与 PWA
+
+## 设计稿
+
+| 屏幕 ID | 内容 | R |
+| --- | --- | --- |
+| `45c139a6b1724dbe851228f67ec2a719` | iPhone：通行密钥登记为签名审批设备（已登记/未登记/不支持 UV）、需签名审批卡与 Face ID、验签结果、推送通知开关（主屏幕提示、各设备登记结果、权限被拒、锁屏通知） | R172、R173 |
+
+## 功能点
+
+### R172
+- F172-1 Given 通行密钥有 `approval.*`，When 登记为 home 的签名审批设备（UV 断言），Then home 的签名设备列表出现它；移除后消失。
+- F172-2 Given 需签名的审批单，When 网页用已登记通行密钥签名放行，Then 目标设备验签通过放行，审计记录签名者为该通行密钥。
+- F172-3 断言 UV 位为 0、挑战不是本裁决摘要、签名不符、签名计数回退、未登记的通行密钥：一律拒绝并记审计，单子保持等待。
+- F172-4 无签名的网页裁决仍被拒（R137 不变）；拒绝不需签名。
+- F172-5 agent 凭据登记或裁决被拒（105）。
+
+### R173
+- F173-1 门户提供 manifest 与图标，Chromium 判定可安装。
+- F173-2 Given 打开推送，When agent 命中 ask，Then 目标设备向（测试用本地）推送服务发出 RFC 8291 加密、带 VAPID 的请求，解密后只有句柄；Service Worker 显示通知，点开进入收件箱。
+- F173-3 关闭推送 / 吊销通行密钥 / 撤销审批授权 / 推送服务回 410 后登记删除、旧句柄失效。
+- F173-4 推送服务不可用时，审批照常超时拒绝；页面说明登记结果与权限被拒。
