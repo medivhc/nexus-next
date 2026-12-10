@@ -195,6 +195,34 @@
 - F172-4 无签名的网页裁决仍被拒（R137 不变）；拒绝不需签名。
 - F172-5 agent 凭据登记或裁决被拒（105）。
 
+#### R172 验收记录（分支 `r172`，基线 `19872d7`，2026-12-10，云端 Linux x86_64 容器，Chromium 1243 无头）
+
+实现要点：协议 19.27（`WebSignerStatus`、`WebSignPrepare`、`WebSignerEnroll`、`WebSignerRemove`、`ApprovalDecideWebSigned`，见 docs/protocol.md）。
+挑战由目标设备给出：登记挑战绑定目标设备、浏览器临时身份、凭据编号与时间窗；裁决挑战 = SHA-256(规范 `VerdictStatement`)。
+验签（`webauthn.get`、挑战、站点/依赖方、UP+UV、ES256、签名计数不回退）全在常驻程序（`signed_approval::verify_web`），
+网页节点只转发字节（`web/signer.mjs` 调 `navigator.credentials.get`，只允许本次登录的凭据、`userVerification: "required"`）。
+页面：收件箱「签名审批设备」一节（各设备状态徽标 已登记/未登记/不支持用户验证/需升级该设备，登记/移除）、需签名卡片上
+「签名放行一次 / 签名放行 10 分钟 / 拒绝」、结果横幅三态（等待验证 / 验签通过 / 验签未通过或已取消）。
+
+| 项 | 命令 | 结果 |
+| --- | --- | --- |
+| 场景 F172-1…5 | `cargo test -p nexus-cli --test web_signed_approval`（软件 P-256 WebAuthn 认证器，`SoftAuthenticator` 可单独改 UV、计数、密钥） | PASS(sim)、PASS(real) |
+| 单测 | `cargo test -p nexus-core-proto --lib web_signature`（UV=0、挑战不符、冒用凭据编号、计数回退/恒为 0、过期、登记挑战绑定）；`cargo test -p nexus-web-core signer`（旧设备“需升级该设备”）；`cargo test -p nexus-wire --test compat`（19.27 fixtures） | PASS |
+| 回归 | `cargo test -p nexus-cli --test signed_approval --test web_inbox`；`cargo test -p nexus-runtime --lib`；`cargo test -p nexus-core-proto -p nexus-web-core -p nexus-wire` | PASS |
+| 浏览器产品路径 | `node tools/web-e2e/signed.mjs --nexus target/debug/nexus --dist web/dist --chrome …`：真实 laptop+home 常驻程序、手机视口、CDP 虚拟认证器。登录 → 收件箱 home「未登记」→ `setResponseOverrideBits(isBadUV)` 下点登记：home 拒绝、徽标「不支持用户验证」并说明、home 无登记 → 正常登记：「已登记」、`approval signer ls` 列出 phone/passkey → agent（`--sign term.exec@home`）命中 → UV=0 签名放行：横幅“验签未通过…用户验证”、单子仍在、agent 仍等待、home 审计 `bad_approval_signature` → 签名放行一次：agent 输出正确、横幅“验签通过”、审计签名者 phone → 签名放行 10 分钟 → 另一凭据的单子直接拒绝（不签名）→ 移除：「未登记」、home 列表为空 | PASS(chromium)，1 次 |
+| 既有浏览器端到端 | `node tools/web-e2e/{run,mobile-terminal,inbox,upload,portal}.mjs --nexus target/debug/nexus …` | 全部 PASS(chromium)；`run.mjs` 报 `wasm_gzip_bytes` **1 308 795**（预算 1 310 720，余量约 1.9 KB；R178+R179 后为 1 302 564，本项约 +6.2 KB）；未给 `--sshd` |
+| 门禁 | clippy `-D warnings`：nexus-web、nexus-web-core、nexus-core-proto、nexus-wire、nexus-runtime、nexus-testkit 原生 `--all-targets`，`nexus-cli --test web_signed_approval`，nexus-web/nexus-web-core wasm32；`node --test web/*.test.mjs`（88/88，含 `web/signer.test.mjs` 6 项）；`python3 tools/check.py`；`bash tools/build-web.sh` | PASS（wasm32 clippy 只有 vendored noq-udp 既有警告） |
+
+说明与未覆盖：
+
+- 拒绝不需签名只对**已登记**为该设备签名审批设备的通行密钥成立；没登记的通行密钥拒绝需签名的单子仍回“需要本人签名确认”（R137 不变）。
+- F172-5：agent 凭据经 CLI 裁决（`approval approve`）与查看签名设备被拒（105、记审计）；五个网页签名请求只接受网页登录主体，agent 没有发出它们的入口，由 `web_signer_of` 拒绝（未单独构造 agent 发这些请求的用例）。
+- 真实 iPhone / Android 浏览器与平台认证器（Face ID、指纹）`BLOCKED(real-device)`；只有虚拟认证器和软件认证器。多数同步通行密钥签名计数恒为 0，按“恒为 0 允许保持 0”处理，计数回退检测对它们无效。
+- 旧版本目标设备：只有单测（`signer::tests`），场景与浏览器里没有旧版本常驻程序 `NOT_RUN`。
+- Stitch 稿 `45c139a6…` 的 HTML/截图下载需要授权（401），本次按登记的屏幕说明实现状态 1–3，未逐像素对照：标「设计待复核」。
+- wasm 体积余量只剩约 1.9 KB；与 R173 合并时很可能超出预算，需要再省（例如合并签名相关绑定、去掉 `format!`）。
+- 与 R173 同用次版本 27，由 Lead 合并时改号。
+
 ### R173
 - F173-1 门户提供 manifest 与图标，Chromium 判定可安装。
 - F173-2 Given 打开推送，When agent 命中 ask，Then 目标设备向（测试用本地）推送服务发出 RFC 8291 加密、带 VAPID 的请求，解密后只有句柄；Service Worker 显示通知，点开进入收件箱。
