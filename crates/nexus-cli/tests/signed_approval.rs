@@ -24,7 +24,11 @@ fn key_file(tag: &str, seed: u8) -> PathBuf {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(format!("key-{seed}.hex"));
     let hex: String = std::iter::repeat_n(format!("{seed:02x}"), 32).collect();
-    std::fs::write(&path, hex).unwrap();
+    // 同一场景的 sim 与 real 测试在同一进程里并行、写同名文件（内容相同）：先写临时文件再改名，
+    // 免得一边截断重写时另一边正好读到空内容。路径保持确定，仿真的事件轨迹不受影响。
+    let tmp = dir.join(format!("key-{seed}.hex.{:?}", std::thread::current().id()));
+    std::fs::write(&tmp, hex).unwrap();
+    std::fs::rename(&tmp, &path).unwrap();
     path
 }
 
