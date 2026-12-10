@@ -4,6 +4,8 @@
 //! 真实实现在 M1.2 的 `nexus-fabric-iroh`，仿真实现在 `nexus-fabric-sim`。
 #![forbid(unsafe_code)]
 
+pub mod diag;
+
 use nexus_core_proto::{NodeId, PathKind};
 use serde::de::DeserializeOwned;
 use serde::Serialize;

@@ -16,6 +16,8 @@ use std::net::SocketAddr;
 use tokio::io::Join;
 
 #[cfg(not(target_arch = "wasm32"))]
+mod conn_diag;
+#[cfg(not(target_arch = "wasm32"))]
 mod metered;
 #[cfg(not(target_arch = "wasm32"))]
 pub use metered::set_system_networks;
@@ -272,6 +274,7 @@ impl IrohTransport {
             }));
             if tokio::runtime::Handle::try_current().is_ok() {
                 tokio::spawn(pool::monitor_relays(ep.clone(), h.clone()));
+                tokio::spawn(conn_diag::watch_home_relay(ep.clone()));
             }
             h
         };
@@ -438,6 +441,8 @@ impl Transport for IrohTransport {
                             if let Some(incoming) = cached_live() {
                                 return Ok(incoming);
                             }
+                            #[cfg(not(target_arch = "wasm32"))]
+                            conn_diag::dial_failed(to, proto.alpn(), &e, self.hints.borrow().contains_key(&to));
                             return Err(io_err(e));
                         }
                     },
@@ -452,10 +457,19 @@ impl Transport for IrohTransport {
                 }
             }
         } else {
-            self.ep.connect(addr, proto.alpn()).await.map_err(io_err)?
+            match self.ep.connect(addr, proto.alpn()).await {
+                Ok(conn) => conn,
+                Err(e) => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    conn_diag::dial_failed(to, proto.alpn(), &e, self.hints.borrow().contains_key(&to));
+                    return Err(io_err(e));
+                }
+            }
         };
         #[cfg(not(target_arch = "wasm32"))]
         self.track_relay_connection(&conn);
+        #[cfg(not(target_arch = "wasm32"))]
+        conn_diag::watch(&conn, "out");
         if proto == Proto::Rpc {
             self.cache_rpc_connection(to, conn.clone());
             let _ = self.own_tx.send(conn.clone());
@@ -488,20 +502,37 @@ impl Transport for IrohTransport {
                         continue;
                     }
                     // 单个连接握手失败不影响继续接受其他连接。
-                    let Ok(conn) = incoming.await else { continue };
+                    let conn = match incoming.await {
+                        Ok(conn) => conn,
+                        Err(_e) => {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            conn_diag::incoming_rejected(None, &format!("握手失败：{_e}"));
+                            continue;
+                        }
+                    };
                     #[cfg(not(target_arch = "wasm32"))]
                     self.track_relay_connection(&conn);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    conn_diag::watch(&conn, "in");
                     #[cfg(not(target_arch = "wasm32"))]
                     if conn.alpn() == transit::TRANSIT_ALPN {
                         let remote = NodeId(*conn.remote_id().as_bytes());
                         if self.transit.is_member(remote) {
                             tokio::spawn(self.transit.clone().run_link(conn, remote, false));
                         } else {
+                            conn_diag::incoming_rejected(Some(remote), "转接连接：对方不是本网络成员");
                             conn.close(1u32.into(), b"not a member");
                         }
                         continue;
                     }
-                    let Some(proto) = Proto::from_alpn(conn.alpn()) else { continue };
+                    let Some(proto) = Proto::from_alpn(conn.alpn()) else {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        conn_diag::incoming_rejected(
+                            Some(NodeId(*conn.remote_id().as_bytes())),
+                            &format!("不认识的协议 {}（对方版本可能不同）", String::from_utf8_lossy(conn.alpn())),
+                        );
+                        continue;
+                    };
                     let remote = NodeId(*conn.remote_id().as_bytes());
                     if proto == Proto::Rpc {
                         // 对方连过来的：本机到它没有可用的连接时，之后的请求也走这条。
