@@ -234,6 +234,22 @@ fn request_samples() -> Vec<(&'static str, Request)> {
         Request::SensorCapture { kind: HardwareKind::Microphone, max_ms: 10_000 },
         Request::PushWakeRegister { endpoint: "https://push.example.org/up/abc".into(), handle: "ab".repeat(32) },
         Request::PushWakeUnregister,
+        Request::WebSignerStatus,
+        Request::WebSignPrepare(WebSignPurpose::Enroll),
+        Request::WebSignPrepare(WebSignPurpose::Verdict { id: "0a0b0c0d".into(), decision: Decision::Ttl { ttl_ms: 600_000 } }),
+        Request::WebSignerEnroll {
+            signed_at: Timestamp(1),
+            not_after: Timestamp(120_001),
+            assertion: WebAuthnAssertion { credential_id: vec![1, 2], client_data_json: b"{}".to_vec(), authenticator_data: vec![3; 37], signature: vec![4, 5] },
+        },
+        Request::WebSignerRemove,
+        Request::ApprovalDecideWebSigned {
+            id: "0a0b0c0d".into(),
+            decision: Decision::Once,
+            signed_at: Timestamp(1),
+            not_after: Timestamp(120_001),
+            assertion: WebAuthnAssertion { credential_id: vec![1, 2], client_data_json: b"{}".to_vec(), authenticator_data: vec![3; 37], signature: vec![4, 5] },
+        },
     ];
     all.into_iter()
         .map(|r| {
@@ -301,6 +317,12 @@ fn request_samples() -> Vec<(&'static str, Request)> {
                 Request::SensorCapture { .. } => "request.sensor_capture",
                 Request::PushWakeRegister { .. } => "request.push_wake_register",
                 Request::PushWakeUnregister => "request.push_wake_unregister",
+                Request::WebSignerStatus => "request.web_signer_status",
+                Request::WebSignPrepare(WebSignPurpose::Enroll) => "request.web_sign_prepare_enroll",
+                Request::WebSignPrepare(WebSignPurpose::Verdict { .. }) => "request.web_sign_prepare_verdict",
+                Request::WebSignerEnroll { .. } => "request.web_signer_enroll",
+                Request::WebSignerRemove => "request.web_signer_remove",
+                Request::ApprovalDecideWebSigned { .. } => "request.approval_decide_web_signed",
             };
             (name, r)
         })
@@ -494,6 +516,8 @@ fn response_samples() -> Vec<(&'static str, Response)> {
             entry: VaultCipherEntry { name: "openai_key".into(), version: 3, updated_at: Timestamp(5), devices: vec!["home".into()], sealed: vec![1, 2, 3] },
             policy: nexus_core_proto::vault::ReleasePolicy { signed: true, max_ttl_ms: 0 },
         }]),
+        Response::WebSigner { enrolled: true },
+        Response::WebSignChallenge { signed_at: Timestamp(1), not_after: Timestamp(120_001), challenge: vec![7; 32] },
     ];
     all.into_iter()
         .map(|r| {
@@ -535,6 +559,8 @@ fn response_samples() -> Vec<(&'static str, Response)> {
                 Response::Inbox(_) => "response.inbox",
                 Response::ApprovalsV2(_) => "response.approvals_v2",
                 Response::VaultEntriesV2(_) => "response.vault_entries_v2",
+                Response::WebSigner { .. } => "response.web_signer",
+                Response::WebSignChallenge { .. } => "response.web_sign_challenge",
             };
             (name, r)
         })

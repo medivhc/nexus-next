@@ -21,7 +21,7 @@ pub use service_health::{ServiceHealth, ServiceHealthCheck, ServiceHealthError, 
 /// 规则见 docs/protocol.md。
 pub const WIRE_VERSION: u16 = 19;
 /// 次版本：同一主版本内只增加请求、回应和错误码，已有的编码不变（M7.1）。
-pub const WIRE_MINOR: u16 = 26;
+pub const WIRE_MINOR: u16 = 27;
 /// 单帧上限。超过即视为协议错误。
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -341,6 +341,27 @@ pub enum Request {
     #[cfg(target_arch = "wasm32")]
     #[doc(hidden)]
     WasmPad19,
+    /// 网页通行密钥签名审批（19.27，R172）：这把通行密钥是否已登记为这台设备的签名审批设备。只接受网页登录，
+    /// 资格同 `ApprovalList`（`approval.list`，被拒不记审计）。回应 `WebSigner`。旧设备回应 `UnsupportedVersion`
+    /// （网页说明“需升级该设备”）。网页节点也编译。
+    WebSignerStatus,
+    /// 取一个网页签名挑战（19.27，R172）：目标设备按自己的时钟定签名时间与有效期、按自己的审批单重建签名内容，
+    /// 回应 `WebSignChallenge`（挑战交给 `navigator.credentials.get`）。只接受网页登录，资格同 `ApprovalList`。
+    WebSignPrepare(WebSignPurpose),
+    /// 把这次登录的通行密钥登记为这台设备的签名审批设备（19.27，R172），已登记的覆盖。`assertion` 是对
+    /// `WebSignPrepare(Enroll)` 给出的挑战做的带用户验证（UV）的断言。只接受网页登录、资格同 `ApprovalDecide`。回应 `Ok`。
+    WebSignerEnroll { signed_at: Timestamp, not_after: Timestamp, assertion: nexus_core_proto::webauthn::WebAuthnAssertion },
+    /// 取消这次登录的通行密钥在这台设备上的签名审批登记（19.27，R172），没有登记也算成功。回应 `Ok`。
+    WebSignerRemove,
+    /// 用登记的通行密钥签名的裁决（19.27，R172）：`assertion` 的挑战是签名内容（`VerdictStatement`，签名者是浏览器这次的
+    /// 临时身份）的 SHA-256。目标设备重建签名内容并验签（站点、UV、挑战、ES256、签名计数不回退）后才生效。回应 `ApprovalDecided`。
+    ApprovalDecideWebSigned {
+        id: String,
+        decision: nexus_core_proto::approval::Decision,
+        signed_at: Timestamp,
+        not_after: Timestamp,
+        assertion: nexus_core_proto::webauthn::WebAuthnAssertion,
+    },
 }
 
 /// 推送唤醒（R136）：唤醒句柄是 32 字节随机数的十六进制（64 个字符）。
@@ -906,6 +927,12 @@ impl Request {
             Request::SensorCapture { .. } => TrafficClass::Interactive,
             #[cfg(not(target_arch = "wasm32"))]
             Request::PushWakeRegister { .. } | Request::PushWakeUnregister => TrafficClass::Interactive,
+            #[cfg(not(target_arch = "wasm32"))]
+            Request::WebSignerStatus
+            | Request::WebSignPrepare(_)
+            | Request::WebSignerEnroll { .. }
+            | Request::WebSignerRemove
+            | Request::ApprovalDecideWebSigned { .. } => TrafficClass::Interactive,
             #[cfg(target_arch = "wasm32")]
             _ => TrafficClass::Interactive,
         }
@@ -1294,6 +1321,19 @@ pub enum Response {
     #[cfg(target_arch = "wasm32")]
     #[doc(hidden)]
     WasmPad8,
+    /// 见 [`Request::WebSignerStatus`]（19.27，R172）。
+    WebSigner { enrolled: bool },
+    /// 见 [`Request::WebSignPrepare`]（19.27，R172）：`challenge` 是 32 字节。
+    WebSignChallenge { signed_at: Timestamp, not_after: Timestamp, challenge: Vec<u8> },
+}
+
+/// 网页签名挑战的用途（19.27，R172）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WebSignPurpose {
+    /// 登记这把通行密钥。
+    Enroll,
+    /// 裁决一张需本人签名的审批单。
+    Verdict { id: String, decision: nexus_core_proto::approval::Decision },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
