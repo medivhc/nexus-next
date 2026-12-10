@@ -13,7 +13,6 @@ use nexus_drive_core::tree::{self, DriveError, Entry, Store, Tree};
 use nexus_drive_core::{chunk, Commit, FileManifest, Hash};
 use nexus_fabric::{read_response, write_msg, Connection, Proto, Transport};
 use nexus_wire::{ErrorCode, Request, RequestHeader, Response, WireError};
-use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -54,16 +53,27 @@ fn garbled(what: &str) -> WireError {
 }
 
 /// 只装着这次要用到的目录和新生成的对象；文件内容的块另外按切片引用，不复制。
+///
+/// 用列表而不是有序表：对象只有路径上的几层目录、文件清单和提交，按哈希的有序表和排序会让
+/// 网页节点的 WebAssembly 多出几十 KB（FP-2.5-04 的体积预算）。
 #[derive(Default)]
-struct Overlay(BTreeMap<Hash, Vec<u8>>);
+struct Overlay(Vec<(Hash, Vec<u8>)>);
+
+impl Overlay {
+    fn bytes(&self, hash: &Hash) -> Option<&[u8]> {
+        self.0.iter().find(|(h, _)| h == hash).map(|(_, b)| b.as_slice())
+    }
+}
 
 impl Store for Overlay {
     fn get(&self, hash: &Hash) -> Option<Vec<u8>> {
-        self.0.get(hash).cloned()
+        self.bytes(hash).map(<[u8]>::to_vec)
     }
     fn put(&mut self, bytes: Vec<u8>) -> Hash {
         let h = Hash::of(&bytes);
-        self.0.entry(h).or_insert(bytes);
+        if self.bytes(&h).is_none() {
+            self.0.push((h, bytes));
+        }
         h
     }
 }
@@ -73,12 +83,23 @@ struct Prepared<'a> {
     device: String,
     commit: Hash,
     objects: Overlay,
-    chunks: BTreeMap<Hash, &'a [u8]>,
+    chunks: &'a [(Hash, &'a [u8])],
 }
 
 impl Prepared<'_> {
     fn bytes_of(&self, h: &Hash) -> Option<&[u8]> {
-        self.objects.0.get(h).map(Vec::as_slice).or_else(|| self.chunks.get(h).copied())
+        self.objects.bytes(h).or_else(|| self.chunks.iter().find(|(c, _)| c == h).map(|(_, b)| *b))
+    }
+
+    /// 这次提交涉及的全部对象（去重）。块最多约 1600 个（100 MB ÷ 平均 64 KB），线性去重足够快。
+    fn all(&self) -> Vec<Hash> {
+        let mut all: Vec<Hash> = Vec::with_capacity(self.objects.0.len() + self.chunks.len());
+        for h in self.objects.0.iter().map(|(h, _)| h).chain(self.chunks.iter().map(|(h, _)| h)) {
+            if !all.contains(h) {
+                all.push(*h);
+            }
+        }
+        all
     }
 }
 
@@ -123,7 +144,7 @@ impl<T: Transport> WebNode<T> {
         let (device, _) = self.drive_head(ws).await?;
         match self.rpc(&device, Request::DriveHave { ws: ws.to_string(), hashes: Vec::new() }).await {
             Ok(Response::DriveMissing(_)) => Ok(true),
-            Ok(other) => Err(WireError::new(ErrorCode::Internal, format!("回应无法理解：{other:?}"))),
+            Ok(other) => Err(crate::unexpected("", &other)),
             Err(e) if e.code == ErrorCode::Denied => Ok(false),
             Err(e) => Err(e),
         }
@@ -180,7 +201,7 @@ impl<T: Transport> WebNode<T> {
         up: &DriveUpload<'_>,
         dir: &[String],
         full: &[String],
-        chunks: &[(Hash, &'a [u8])],
+        chunks: &'a [(Hash, &'a [u8])],
     ) -> Result<Option<Prepared<'a>>, WireError> {
         let (device, head) = self.drive_head(up.ws).await?;
         let mut objects = Overlay::default();
@@ -194,7 +215,7 @@ impl<T: Transport> WebNode<T> {
                 loop {
                     let bytes = self.drive_object(&device, up.ws, cur).await?;
                     let t = Tree::decode(&bytes).ok_or_else(|| garbled("目录"))?;
-                    objects.0.insert(cur, bytes);
+                    objects.0.push((cur, bytes));
                     let Some(part) = dir.get(depth) else { break };
                     match t.entries.get(part) {
                         Some(Entry::Dir { tree }) => cur = *tree,
@@ -228,26 +249,31 @@ impl<T: Transport> WebNode<T> {
             message: format!("网页上传：{}", up.name),
         };
         let commit = objects.put(commit.encode());
-        Ok(Some(Prepared { device, commit, objects, chunks: chunks.iter().copied().collect() }))
+        Ok(Some(Prepared { device, commit, objects, chunks }))
     }
 
     /// 问存储设备缺哪些对象，再推送新头和缺的对象。
     async fn push_upload(&self, ws: &str, p: &Prepared<'_>, progress: &mut impl FnMut(u64, u64)) -> Result<Pushed, WireError> {
-        let all: BTreeSet<Hash> = p.objects.0.keys().chain(p.chunks.keys()).copied().collect();
-        let all: Vec<Hash> = all.into_iter().collect();
-        let mut missing = Vec::new();
+        let all = p.all();
+        let mut missing: Vec<Hash> = Vec::new();
         for batch in all.chunks(HAVE_BATCH) {
             let body = Request::DriveHave { ws: ws.to_string(), hashes: batch.iter().map(|h| h.0).collect() };
             match self.rpc(&p.device, body).await {
-                Ok(Response::DriveMissing(m)) => missing.extend(m.into_iter().map(Hash)),
-                Ok(other) => return Err(WireError::new(ErrorCode::Internal, format!("回应无法理解：{other:?}"))),
+                Ok(Response::DriveMissing(m)) => {
+                    // 只要这次的对象，重复的只推一次。
+                    for h in m.into_iter().map(Hash) {
+                        if all.contains(&h) && !missing.contains(&h) {
+                            missing.push(h);
+                        }
+                    }
+                }
+                Ok(other) => return Err(crate::unexpected("", &other)),
                 Err(e) if e.code == ErrorCode::Denied => {
                     return Err(WireError::new(ErrorCode::Denied, format!("没有写入工作区 {ws} 的授权（{}）", e.message)));
                 }
                 Err(e) => return Err(e),
             }
         }
-        let missing: Vec<Hash> = missing.into_iter().filter(|h| all.binary_search(h).is_ok()).collect::<BTreeSet<_>>().into_iter().collect();
         let total: u64 = missing.iter().filter_map(|h| p.bytes_of(h)).map(|b| b.len() as u64).sum();
         let to = self.device(&p.device)?;
         let conn = self.transport().connect(to, Proto::Rpc).await.map_err(unreachable)?;
@@ -261,7 +287,7 @@ impl<T: Transport> WebNode<T> {
                 return Err(WireError::new(ErrorCode::Denied, format!("没有写入工作区 {ws} 的授权（{}）", e.message)));
             }
             Response::Error(e) => return Err(e),
-            other => return Err(WireError::new(ErrorCode::Internal, format!("回应无法理解：{other:?}"))),
+            other => return Err(crate::unexpected("", &other)),
         }
         let mut sent = 0u64;
         progress(0, total);
@@ -279,7 +305,7 @@ impl<T: Transport> WebNode<T> {
             Response::DrivePushed { accepted: true, .. } => Ok(Pushed::Accepted),
             Response::DrivePushed { accepted: false, .. } => Ok(Pushed::Rejected),
             Response::Error(e) => Err(e),
-            other => Err(WireError::new(ErrorCode::Internal, format!("回应无法理解：{other:?}"))),
+            other => Err(crate::unexpected("", &other)),
         }
     }
 }

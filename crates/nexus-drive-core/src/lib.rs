@@ -81,10 +81,23 @@ pub mod chunk {
         if data.is_empty() {
             return Vec::new();
         }
-        fastcdc::v2020::FastCDC::new(data, MIN as u32, AVG as u32, MAX as u32)
-            .map(|c| &data[c.offset..c.offset + c.length])
-            .collect()
+        // 与 `fastcdc::v2020::FastCDC::new(data, MIN, AVG, MAX)`（归一化 1 级、种子 0）逐块相同，
+        // 只是直接调用切点函数：不在运行时算对数、不复制两张齿轮表，网页节点的 WebAssembly 小一些。
+        let mut out = Vec::new();
+        let mut rest = data;
+        while !rest.is_empty() {
+            let (_, n) = fastcdc::v2020::cut(rest, MIN, AVG, MAX, MASK_S, MASK_L, MASK_S << 1, MASK_L << 1);
+            // 切点总在 (0, rest.len()]；万一为 0 也不会原地打转。
+            let (chunk, tail) = rest.split_at(if n == 0 { rest.len() } else { n });
+            out.push(chunk);
+            rest = tail;
+        }
+        out
     }
+
+    /// 平均 64 KB 是 2^16：归一化 1 级时小于平均长度用 17 位掩码，之后用 15 位。
+    const MASK_S: u64 = fastcdc::v2020::MASKS[AVG.trailing_zeros() as usize + 1];
+    const MASK_L: u64 = fastcdc::v2020::MASKS[AVG.trailing_zeros() as usize - 1];
 
     /// 流式切分：数据分几次到达，结果和一次性切分相同。
     /// 缓冲里的最后一块可能只是因为数据还没到齐才断开，所以留到下次或 `finish`。
@@ -109,6 +122,34 @@ pub mod chunk {
 
         pub fn finish(self) -> Vec<Vec<u8>> {
             chunk_all(&self.buf).into_iter().map(<[u8]>::to_vec).collect()
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// 与 fastcdc 自带的迭代器逐块相同（换实现不能改变已有文件的切法，否则去重失效）。
+        #[test]
+        fn chunk_all_matches_fastcdc() {
+            let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+            let random: Vec<u8> = (0..3 * 1024 * 1024 + 17)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x as u8
+                })
+                .collect();
+            let repetitive: Vec<u8> = (0..1024 * 1024).map(|i| (i % 251) as u8).collect();
+            for data in [&random[..], &random[..MIN], &random[..MIN + 1], &random[..300_000], &repetitive[..], &[7u8][..]] {
+                let want: Vec<&[u8]> = fastcdc::v2020::FastCDC::new(data, MIN as u32, AVG as u32, MAX as u32)
+                    .map(|c| &data[c.offset..c.offset + c.length])
+                    .collect();
+                assert_eq!(chunk_all(data), want, "长度 {}", data.len());
+            }
+            assert!(chunk_all(&random).len() > 10);
+            assert!(chunk_all(&[]).is_empty());
         }
     }
 }

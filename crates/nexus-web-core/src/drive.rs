@@ -67,7 +67,7 @@ impl<T: Transport> WebNode<T> {
     async fn drive_info(&self, device: &str) -> Result<(bool, Vec<(String, Option<[u8; 32]>)>), WireError> {
         match self.rpc(device, Request::DriveInfo).await? {
             Response::DriveInfo { serving, workspaces } => Ok((serving, workspaces)),
-            other => Err(WireError::new(ErrorCode::Internal, format!("回应无法理解：{other:?}"))),
+            other => Err(crate::unexpected("", &other)),
         }
     }
 
@@ -127,7 +127,7 @@ impl<T: Transport> WebNode<T> {
             match read_response(&mut stream).await.map_err(unreachable)? {
                 Response::Ok => {}
                 Response::Error(e) => return Err(e),
-                other => return Err(WireError::new(ErrorCode::Internal, format!("回应无法理解：{other:?}"))),
+                other => return Err(crate::unexpected("", &other)),
             }
             for h in batch {
                 let obj: Option<Vec<u8>> = read_msg(&mut stream).await.map_err(unreachable)?;

@@ -15,7 +15,9 @@ use nexus_web_core::{
 };
 use nexus_wire::{ErrorCode, NewCredential, Size, WireError};
 use std::cell::RefCell;
+use std::future::Future;
 use std::rc::Rc;
+use std::task::Poll;
 use tokio::sync::mpsc;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::future_to_promise;
@@ -85,13 +87,23 @@ const RELAY_WAIT_MS: u32 = 15_000;
 async fn connect(seed: [u8; 32], relay: String) -> Result<IrohTransport, JsError> {
     let config = Config { relay: Relay::Custom(relay), discovery: false, bind: None, direct: false, scheduling: true, rendezvous: None };
     let t = IrohTransport::bind(seed, config).await.map_err(|e| JsError::new(&format!("连不上中继：{e}")))?;
-    tokio::select! {
-        _ = t.relay_online() => Ok(t),
-        _ = sleep_ms(RELAY_WAIT_MS) => Err(JsError::new(&match t.relay_error() {
-            Some(e) => format!("连接中继超时（{} 秒）：{e}", RELAY_WAIT_MS / 1000),
-            None => format!("连接中继超时（{} 秒）", RELAY_WAIT_MS / 1000),
-        })),
+    // 两个里先完成的那个；不用 tokio::select!（为它要开 tokio 的 macros，WebAssembly 会变大）。
+    let online = {
+        let mut online = std::pin::pin!(t.relay_online());
+        let mut timeout = std::pin::pin!(sleep_ms(RELAY_WAIT_MS));
+        std::future::poll_fn(|cx| match online.as_mut().poll(cx) {
+            Poll::Ready(()) => Poll::Ready(true),
+            Poll::Pending => timeout.as_mut().poll(cx).map(|()| false),
+        })
+        .await
+    };
+    if online {
+        return Ok(t);
     }
+    Err(JsError::new(&match t.relay_error() {
+        Some(e) => format!("连接中继超时（{} 秒）：{e}", RELAY_WAIT_MS / 1000),
+        None => format!("连接中继超时（{} 秒）", RELAY_WAIT_MS / 1000),
+    }))
 }
 
 /// 浏览器的定时器（网页节点里没有 tokio 的计时）。

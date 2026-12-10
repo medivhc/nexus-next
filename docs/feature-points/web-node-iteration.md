@@ -157,3 +157,23 @@
 - 持续冲突（F178-4）只在场景里制造；浏览器产品路径没有构造并发提交。
 - 浏览器内 100 MB 上传的耗时与内存（wasm 里文件内容约一份拷贝）未测量。
 - `drive_can_write` 每次打开目录都在存储设备上记一条审计（允许或拒绝）；如需减少，需另立协议改动（例如登录时下发授权摘要）。
+
+### R178 + R179 合并后（分支 `web-b2`，基线 `5414a87`，2026-12-10，云端 Linux x86_64 容器，Chromium 1243 无头）
+
+合并后两处失败，已修：
+
+- `upload.mjs` 等不到 `#ws-list` 的「浏览」：R179 把工作区移进「文件」分区，用例先点 `[data-nav='files']`（与 `inbox.mjs` 点收件箱分区相同），断言不变。
+- `run.mjs` 体积预算（FP-2.5-04，gzip ≤ 1 310 720 字节）超出：合并后 1 321 443 字节（合并前基线 `79285eb` 为 1 295 421；R178 上传约 +16 KB，R179 约 +3 KB）。
+  预算不变、功能不减，降到 **1 302 564 字节（余量约 8 KB）**：
+  - 网页节点核心的“回应无法理解”不再用 `{:?}` 打印整个回应，改为 `unexpected()` 只给回应的种类序号（“回应无法理解：第 N 种回应”）：
+    去掉了所有线上消息类型的 `Debug` 实现，约 −10.6 KB；页面按“无法理解”判断“对方版本较旧”的逻辑不受影响。
+  - `upload.rs` 的对象集合从按哈希的 `BTreeMap`/`BTreeSet`（带排序、去重的整套泛型实例）改为列表线性查找（对象只有路径上的目录、清单和提交，块最多约 1600 个）；
+    `connect()` 等中继的 `tokio::select!` 改为 `poll_fn`，`nexus-web` 去掉 tokio 的 `macros`：合计约 −7 KB。
+  - `chunk::chunk_all` 直接调用 `fastcdc::v2020::cut`（掩码取常量），不在运行时算对数、不复制两张齿轮表，约 −1 KB；
+    单测 `chunk_all_matches_fastcdc` 核对与 `FastCDC::new` 逐块相同（切法不变，已有文件去重不受影响）。
+
+| 项 | 命令 | 结果 |
+| --- | --- | --- |
+| 浏览器端到端 | `node tools/web-e2e/{run,mobile-terminal,inbox,upload,portal}.mjs --nexus target/release/nexus --dist web/dist --chrome …` | 全部 PASS(chromium)；`run.mjs` 报 `wasm_gzip_bytes` 1 302 564（未给 `--sshd`，跳过 SSH 分享一步）；`mobile-terminal.mjs` 紧接 `run.mjs` 运行时有一次等待超时，单独重跑 4 次均通过 |
+| 场景与单测 | `cargo test -p nexus-cli --test web_upload`；`cargo test -p nexus-web-core`；`cargo test -p nexus-drive-core` | PASS |
+| 门禁 | clippy `-D warnings`（nexus-web、nexus-web-core、nexus-drive-core 原生 `--all-targets`，nexus-web/nexus-web-core wasm32）；`node --test web/*.test.mjs`（82/82）；`python3 tools/check.py` | PASS（wasm32 clippy 只有 vendored noq-udp 既有警告） |
