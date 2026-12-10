@@ -4,6 +4,7 @@ import init, { Browser } from "./pkg/nexus_web.js";
 import { classifyShareError, mountShareView, normalizeReplyHeaders, renderStateBox } from "./share.mjs";
 import { drawFrame, keysymFor, rfbButtons, toScreen, wheelButton } from "./desktop.mjs";
 import { mountInbox } from "./inbox.mjs";
+import { makeSign } from "./signer.mjs";
 import { mountUpload } from "./upload.mjs";
 import { linkHostKey, mountSshTerminal } from "./ssh.mjs";
 import { keyboardInset, mountKeyBar, mountSessionPicker, sessionPickerModel, shouldShowKeyBar } from "./terminal-ui.mjs";
@@ -151,6 +152,8 @@ async function attemptLogin() {
       },
     );
     progress = progressDone(progress, "login", now());
+    // R172：签名审批只用这次登录的通行密钥。
+    loginCredential = bytes(got.rawId);
     await runStep("devices", async () => enterPortal(session));
   } catch (e) {
     failRunning(e);
@@ -346,6 +349,7 @@ async function deviceDiagnostics(session, device) {
 // ---- 收件箱（R171）：待审批（M12.2）、agent 的提问（R139）、agent 的终端会话与最近的结局；逻辑在 inbox.mjs。 ----
 
 let inboxDispose = null;
+let loginCredential = null;
 
 function inboxStop() {
   if (inboxDispose) inboxDispose();
@@ -358,6 +362,7 @@ function inbox(session) {
     watch: (s, host, onEnd) => watchSession(session, s, host, onEnd),
     enter: (s) => terminal(session, s.node, s.name),
     confirm: (text) => confirm(text),
+    sign: loginCredential ? makeSign(navigator.credentials, rpId, loginCredential) : null,
     onView: (view) => {
       $("inbox-unavailable").hidden = view.visible;
       renderInboxSummary(view);

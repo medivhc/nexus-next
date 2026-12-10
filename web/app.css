@@ -363,3 +363,18 @@ button.secondary, .link-button { background: var(--surface); border-color: trans
   .share-service-frame { min-height: 55vh; height: calc(100vh - 260px); }
   .share-xterm { height: 55vh; min-height: 260px; }
 }
+
+/* R172：签名审批设备与验签结果（Stitch 45c139a6 状态 1–3）。 */
+#signer-list { list-style: none; padding: 0; margin: 8px 0 16px; display: grid; gap: 10px; }
+.signer-row { padding: 12px 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }
+.signer-head { display: flex; align-items: center; gap: 10px; }
+.signer-node { font-weight: 600; }
+.signer-head .signer-pill { margin-left: auto; }
+.signer-note { margin: 6px 0 0; font-size: 13px; }
+.signer-banner { display: flex; flex-direction: column; gap: 2px; margin: 8px 0 12px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border); background: var(--surface); font-size: 14px; }
+.signer-banner[hidden] { display: none; }
+.signer-banner.is-pending { border-style: dashed; }
+.signer-banner.is-ok { border-color: var(--teal); background: var(--teal-soft); }
+.signer-banner.is-fail { border-color: var(--danger); }
+.signer-banner.is-cancelled { border-color: var(--warn); background: var(--warn-soft); }
+.signer-banner-detail { color: var(--muted); overflow-wrap: anywhere; }
