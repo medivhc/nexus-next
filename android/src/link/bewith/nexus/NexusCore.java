@@ -121,6 +121,8 @@ final class NexusCore {
      * 只发只读的 List，不生成加入码。
      */
     static native String nativeVpnStatus(String dataDir, String factsJson);
+    /** R174：诊断日志页的核心部分（最近一小时断开摘要、崩溃次数、最近 limit 条核心事件）。 */
+    static native String nativeDiagSummary(String dataDir, long nowMs, int limit);
 
     /** R147：是否自动启动 VPN。trigger 是 user / always_on / sticky / boot / upgrade；pref 是 VPN_ENABLED（没写过为 -1）。 */
     static native boolean nativeShouldAutoStart(String trigger, int pref);

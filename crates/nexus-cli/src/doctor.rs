@@ -86,6 +86,57 @@ pub struct DoctorSnapshot {
     pub push: Option<nexus_wire::PushStatus>,
     /// 本机网段自检（R149）：与 Nexus 网段重叠的其他接口和路由。
     pub local_network: Option<Result<LocalNetworkReport, String>>,
+    /// 本机连接诊断日志（R174）：日志路径、最近的事件与现在的时间（毫秒）；读不到本人日志时为空。
+    pub diag: Option<DiagSnapshot>,
+}
+
+/// `nexus doctor` 看的连接诊断日志（R174）。
+#[derive(Clone, Debug)]
+pub struct DiagSnapshot {
+    pub path: std::path::PathBuf,
+    pub events: Vec<nexus_fabric::diag::Event>,
+    pub now_ms: u64,
+}
+
+/// 摘要看最近多久。
+const DIAG_WINDOW_MS: u64 = 60 * 60 * 1000;
+/// 连接活不过这么久就算“刚连上就断”。
+const DIAG_SHORT_LIVED_MS: u64 = 30_000;
+
+/// 最近一小时的断开与崩溃摘要（R174）。
+fn check_recent_drops(d: &DiagSnapshot) -> CheckItem {
+    use nexus_fabric::diag;
+    let since = d.now_ms.saturating_sub(DIAG_WINDOW_MS);
+    let where_ = format!("完整记录在 {}", d.path.display());
+    let phone = "手机上：Nexus 应用 → 长按图标「诊断日志」（或断连通知里的「诊断」）→ 分享日志";
+    let panics: Vec<&diag::Event> = d.events.iter().filter(|e| e.kind == "panic" && e.t >= since).collect();
+    if let Some(p) = panics.last() {
+        return CheckItem::warn(
+            "recent_drops",
+            format!("最近一小时核心崩溃 {} 次，最后一次：{} {}", panics.len(), p.str("message").unwrap_or(""), p.str("location").unwrap_or("")),
+            format!("把诊断日志发给开发者（{where_}）"),
+        );
+    }
+    let drops = diag::summarize_drops(&d.events, since);
+    if drops.is_empty() {
+        return CheckItem::ok("recent_drops", "最近一小时没有对端断开或离线");
+    }
+    let flapping = drops.iter().any(|p| p.drops >= 3 || p.shortest_ms.is_some_and(|ms| ms < DIAG_SHORT_LIVED_MS));
+    let detail = drops
+        .iter()
+        .take(5)
+        .map(|p| {
+            let lived = p.shortest_ms.map(|ms| format!("，最短只连了 {:.1} 秒", ms as f64 / 1000.0)).unwrap_or_default();
+            format!("{} 断开 {} 次{lived}，最后原因：{}", p.peer, p.drops, p.last_reason)
+        })
+        .collect::<Vec<_>>()
+        .join("；");
+    let suggestion = format!("{where_}；{phone}；对照两端同一时间的记录找原因");
+    if flapping {
+        CheckItem::warn("recent_drops", format!("最近一小时连接反复断开：{detail}"), suggestion)
+    } else {
+        CheckItem::info("recent_drops", format!("最近一小时：{detail}"), suggestion)
+    }
 }
 
 pub fn evaluate(snap: &DoctorSnapshot) -> DoctorReport {
@@ -98,6 +149,7 @@ pub fn evaluate(snap: &DoctorSnapshot) -> DoctorReport {
                 "启动本机常驻程序（nexus daemon &），或确认 --data-dir / NEXUS_DATA_DIR 与常驻程序一致",
             ));
             checks.extend(snap.supervisor.as_ref().map(check_supervisor));
+            checks.extend(snap.diag.as_ref().map(check_recent_drops));
             return finish(checks);
         }
         Ok(st) => st,
@@ -105,6 +157,7 @@ pub fn evaluate(snap: &DoctorSnapshot) -> DoctorReport {
 
     checks.push(check_daemon(local, &snap.cli_version));
     checks.extend(snap.supervisor.as_ref().map(check_supervisor));
+    checks.extend(snap.diag.as_ref().map(check_recent_drops));
 
     let local_version = local.info.as_ref().map(|i| i.version.as_str()).unwrap_or(snap.cli_version.as_str());
     let joined = local.info.as_ref().and_then(|i| i.roster_version).is_some();
@@ -582,6 +635,11 @@ pub fn format_json(report: &DoctorReport) -> String {
 }
 
 pub async fn run<C: Ctl, K: Sink>(ctl: &C, json_out: bool, sink: &mut K) -> i32 {
+    let diag = ctl.diag_log().filter(|p| p.exists() || nexus_fabric::diag::rotated(p).exists()).map(|path| DiagSnapshot {
+        events: nexus_fabric::diag::read(&path, 5000),
+        path,
+        now_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64),
+    });
     let daemon = match call(ctl, CtlRequest::Status).await {
         Ok(CtlResponse::Status(st)) => Ok(st),
         Ok(CtlResponse::Error(e)) if e.code == ErrorCode::Denied => return fail_wire(sink, &e),
@@ -603,6 +661,7 @@ pub async fn run<C: Ctl, K: Sink>(ctl: &C, json_out: bool, sink: &mut K) -> i32 
             recovery_shares: None,
             push: None,
             local_network: None,
+            diag,
         },
         Ok(st) => {
             let list = match call(ctl, CtlRequest::List).await {
@@ -666,6 +725,7 @@ pub async fn run<C: Ctl, K: Sink>(ctl: &C, json_out: bool, sink: &mut K) -> i32 
                 recovery_shares,
                 push,
                 local_network: Some(local_network),
+                diag,
                 cli_version: env!("CARGO_PKG_VERSION").to_string(),
                 daemon: Ok(st),
                 list: Some(list),
@@ -727,6 +787,7 @@ mod tests {
             recovery_shares: None,
             push: None,
             local_network: Some(Ok(LocalNetworkReport { tun: None, listeners: vec![], notes: vec![], conflicts: vec![] })),
+            diag: None,
         }
     }
 
@@ -760,6 +821,7 @@ mod tests {
             recovery_shares: None,
             push: None,
             local_network: None,
+            diag: None,
         };
         let report = evaluate(&snap);
         assert_eq!(report.overall, CheckStatus::Fail);
@@ -1000,6 +1062,7 @@ mod tests {
             recovery_shares: None,
             push: None,
             local_network: Some(Ok(LocalNetworkReport { tun: None, listeners: vec![], notes: vec![], conflicts: vec![] })),
+            diag: None,
         };
         let report = evaluate(&snap);
         assert_eq!(report.overall, CheckStatus::Warn);
@@ -1072,5 +1135,47 @@ mod tests {
         snap.supervisor = Some(ok);
         let report = evaluate(&snap);
         assert_eq!(report.checks.iter().find(|c| c.name == "supervisor").unwrap().status, CheckStatus::Ok);
+    }
+
+    fn diag_event(t: u64, kind: &str, fields: serde_json::Value) -> nexus_fabric::diag::Event {
+        nexus_fabric::diag::Event { t, src: "core".into(), kind: kind.into(), fields: fields.as_object().cloned().unwrap_or_default() }
+    }
+
+    // covers: R174
+    #[test]
+    fn recent_drops_warn_when_a_peer_flaps_and_ok_when_quiet() {
+        let now = 10_000_000;
+        let quiet = DiagSnapshot { path: "/d/diag.jsonl".into(), events: vec![diag_event(now - 5, "conn.open", json!({ "peer": "aaaa" }))], now_ms: now };
+        assert_eq!(check_recent_drops(&quiet).status, CheckStatus::Ok);
+        let flapping = DiagSnapshot {
+            path: "/d/diag.jsonl".into(),
+            events: vec![
+                // 一小时之前的不算。
+                diag_event(now - DIAG_WINDOW_MS - 1, "conn.close", json!({ "peer": "old", "reason": "x" })),
+                diag_event(now - 20, "conn.close", json!({ "peer": "abcd1234", "reason": "空闲超时（timed out）", "lived_ms": 1500, "by": "network" })),
+                diag_event(now - 10, "conn.close", json!({ "peer": "abcd1234", "reason": "本机关闭了连接", "by": "local" })),
+            ],
+            now_ms: now,
+        };
+        let item = check_recent_drops(&flapping);
+        assert_eq!(item.status, CheckStatus::Warn, "{item:?}");
+        assert!(item.detail.contains("abcd1234 断开 1 次，最短只连了 1.5 秒，最后原因：空闲超时"), "{}", item.detail);
+        assert!(!item.detail.contains("old"));
+        assert!(item.suggestion.as_deref().unwrap().contains("/d/diag.jsonl"));
+        assert!(item.suggestion.as_deref().unwrap().contains("诊断日志"));
+        let long_lived = DiagSnapshot {
+            path: "/d/diag.jsonl".into(),
+            events: vec![diag_event(now - 20, "peer.offline", json!({ "peer": "x", "peer_name": "laptop", "reason": "5 秒内没有回应" }))],
+            now_ms: now,
+        };
+        assert_eq!(check_recent_drops(&long_lived).status, CheckStatus::Info);
+        let crashed = DiagSnapshot {
+            path: "/d/diag.jsonl".into(),
+            events: vec![diag_event(now - 20, "panic", json!({ "message": "boom", "location": "a.rs:1" }))],
+            now_ms: now,
+        };
+        let item = check_recent_drops(&crashed);
+        assert_eq!(item.status, CheckStatus::Warn);
+        assert!(item.detail.contains("崩溃 1 次") && item.detail.contains("boom a.rs:1"), "{}", item.detail);
     }
 }

@@ -795,6 +795,8 @@ pub struct Node<T, S: System> {
     vault: RefCell<vault::VaultStore>,
     /// 用户对网络接口是否计费的设置（M5.2）。
     metered: RefCell<BTreeMap<String, bool>>,
+    /// 每台对端上一次探测是否在线：变化时记诊断事件（R174）。
+    peer_online: RefCell<HashMap<NodeId, bool>>,
     /// 出口可以连本机网卡上的地址（只用于在一台机器上跑多个节点的测试，见 `nexus daemon` 的
     /// `NEXUS_EXIT_TO_OWN_ADDRESSES`）。回环和链路本地地址始终不连。
     exit_to_own_addresses: Cell<bool>,
@@ -911,6 +913,7 @@ impl<T: Transport, S: System> Node<T, S> {
             shares,
             vault,
             metered,
+            peer_online: RefCell::default(),
             exit_to_own_addresses: Cell::new(false),
             tun_tx,
             tun_rx: RefCell::new(Some(tun_rx)),
@@ -1666,6 +1669,12 @@ impl<T: Transport, S: System> Node<T, S> {
 
     fn audit(&self, roster: &Roster, event: &AuditEvent) {
         let peer_name = roster.device(event.peer).map(|d| d.name.clone()).unwrap_or_else(|| event.peer.short());
+        if let Outcome::Deny(reason) = &event.outcome {
+            nexus_fabric::diag::emit(
+                "auth.deny",
+                nexus_fabric::diag::json!({ "peer": event.peer.short(), "peer_name": peer_name, "reason": deny_text(reason) }),
+            );
+        }
         let record = AuditRecord { event: event.clone(), peer_name };
         if let Ok(frame) = nexus_wire::encode(&record) {
             let _ = self.system.append_log(LOG_AUDIT, &frame, AUDIT_LOG_MAX);
@@ -5093,6 +5102,7 @@ impl<T: Transport, S: System> Node<T, S> {
             role: Some(device.role),
             profile: None,
         };
+        self.note_probe(device, &reply, rtt_ms);
         match reply {
             Ok(Ok((Response::NodeInfo(info), path))) if info.node_id == device.node_id => Ok(StatusReport {
                 info: Some(info),
@@ -5108,6 +5118,42 @@ impl<T: Transport, S: System> Node<T, S> {
             )),
             // 超时、连接失败、或对端自称是别的节点：一律视为不可达。
             _ => Ok(offline),
+        }
+    }
+
+    /// 对端在线与否变化时记一条诊断事件，带上探测失败的原因（R174）。
+    fn note_probe(
+        &self,
+        device: &Device,
+        reply: &Result<io::Result<(Response, Option<nexus_core_proto::PathKind>)>, tokio::time::error::Elapsed>,
+        rtt_ms: u64,
+    ) {
+        let (online, reason, path) = match reply {
+            Ok(Ok((Response::NodeInfo(info), path))) if info.node_id == device.node_id => (true, String::new(), *path),
+            Ok(Ok((Response::NodeInfo(_), _))) => (false, "对端自称是另一个节点".to_string(), None),
+            Ok(Ok((Response::Error(e), _))) => (false, format!("对端回应错误（{:?}）：{}", e.code, e.message), None),
+            Ok(Ok(_)) => (false, "对端回应了意外的内容".to_string(), None),
+            Ok(Err(e)) => (false, format!("连接失败：{e}"), None),
+            Err(_) => (false, format!("{} 秒内没有回应", REQUEST_TIMEOUT.as_secs()), None),
+        };
+        let previous = self.peer_online.borrow_mut().insert(device.node_id, online);
+        if previous == Some(online) {
+            return;
+        }
+        let path = path.map(|p| match p {
+            nexus_core_proto::PathKind::Direct => "direct",
+            nexus_core_proto::PathKind::Relay => "relay",
+        });
+        if online {
+            nexus_fabric::diag::emit(
+                "peer.online",
+                nexus_fabric::diag::json!({ "peer": device.node_id.short(), "peer_name": device.name, "rtt_ms": rtt_ms, "path": path }),
+            );
+        } else {
+            nexus_fabric::diag::emit(
+                "peer.offline",
+                nexus_fabric::diag::json!({ "peer": device.node_id.short(), "peer_name": device.name, "reason": reason, "first_probe": previous.is_none() }),
+            );
         }
     }
 

@@ -59,6 +59,7 @@ url = "https://stitch.googleapis.com/mcp"
 | `632a5e7970664aecaa50d0a916c94d14` | W4 / M7 | Android 打开分享链接：入口（粘贴）、打开前确认、访客页、过期/撤销失败 | R166 | 2026-12-09 / `6563a6f` | [Android 打开分享链接](../feature-points/share-android-app.md) |
 | `fb9b2f7f4d7a434a8cede79bc9898dc3` | M3 | Android「分流 → 应用分流」：读取应用列表受限横幅（授权 / 打开系统设置）、摘要、筛选胶囊、每个应用一种走法的状态胶囊列表、「X 走哪里？」底部单选面板（按规则 / 直连 / 设备出口 / SOCKS5） | R167、R168（首稿，已被 `6616198b…` 取代） | 2026-12-09 / `2a9c9d8` | [Android 应用分流](../feature-points/android-app-routing-list.md) |
 | `6616198bc6fe472aa7a4df5a02ceded9` | M3 | 同上的修订：设备出口与 SOCKS5 改为下拉菜单；「SOCKS5 上游」卡片（已验证 / 测试失败、测试、删除）与「添加 SOCKS5」测试态；SOCKS5 下拉只列测试通过的上游 | R168 | 2026-12-09 / `2a9c9d8` | [Android 应用分流](../feature-points/android-app-routing-list.md) |
-| `cb40c75550bc46698db3bea6bee1894a` | D3 | 桌面「路由与分流 → 应用分流」：摘要与筛选、应用/服务走法表、「X 走哪里？」侧边抽屉（设备出口与 SOCKS5 下拉）、「SOCKS5 上游 · 由本机测试」名单与测试并添加 | R175、R177 | 2026-12-09 / `0f24b6f` | [应用分流](../feature-points/android-app-routing-list.md#桌面r175r176) |
+| `6585d2455c2e4d2a84c3babf57df41d8` | M4 | Android「诊断日志」：最近一小时断开摘要、系统可能限制后台（电池优化/后台限制/上次进程退出）与去设置、分享/保存/复制摘要、最近事件（核心/外壳） | R174 | 2026-12-09 / `2a9c9d8` | [连接诊断日志](../feature-points/connection-diagnostics.md) |
+| `cb40c75550bc46698db3bea6bee1894a` | D3 | 桌面「路由与分流 → 应用分流」：摘要与筛选、应用/服务走法表、「X 走哪里？」侧边抽屉（设备出口与 SOCKS5 下拉）、「SOCKS5 上游 · 由本机测试」名单与测试并添加 | R175、R177 | 2026-12-09 / `0f24b6f` | [应用分流](../feature-points/android-app-routing-list.md#桌面r175r177) |
 
 与实现的差异写在各功能点文档里；实现已验收的部分不为贴合稿大改。经 MCP 调用 `generate_screen_from_text` 时，默认模型常在客户端 60 秒处超时且 `list_screens` 对该项目返回空、拿不到 ID；改用 `GEMINI_3_5_FLASH_LITE` 后调用在超时前返回屏幕 ID。

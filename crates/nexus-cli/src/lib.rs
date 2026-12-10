@@ -1686,6 +1686,11 @@ pub fn parse_ttl(text: &str) -> Option<u64> {
 /// 到本机常驻程序的控制通道。每次调用打开一个会话。
 pub trait Ctl {
     fn open(&self, req: CtlRequest) -> impl Future<Output = io::Result<CtlClient>>;
+
+    /// 本机常驻程序的连接诊断日志（R174，`<数据目录>/diag.jsonl`）；只有本人入口知道，agent 与远端为空。
+    fn diag_log(&self) -> Option<std::path::PathBuf> {
+        None
+    }
 }
 
 tokio::task_local! {
@@ -1729,6 +1734,10 @@ impl<'a, C: Ctl> ReasonedCtl<'a, C> {
 impl<C: Ctl> Ctl for ReasonedCtl<'_, C> {
     async fn open(&self, req: CtlRequest) -> io::Result<CtlClient> {
         self.inner.open(with_reason(req, self.reason.as_deref())).await
+    }
+
+    fn diag_log(&self) -> Option<std::path::PathBuf> {
+        self.inner.diag_log()
     }
 }
 
