@@ -93,6 +93,22 @@ button:disabled { opacity: 0.5; cursor: default; }
 .question-option { display: flex; gap: 6px; align-items: center; }
 .question.is-ended { border-color: var(--border); opacity: 0.7; }
 
+/* R171 收件箱 */
+#inbox { margin-bottom: 16px; }
+#inbox h2 { font-size: 16px; margin: 12px 0 4px; }
+.inbox-notes .notice { margin: 6px 0; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface); font-size: 14px; }
+#inbox-sessions, #inbox-recent { list-style: none; padding: 0; margin: 8px 0 16px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.inbox-session { min-width: 0; padding: 12px 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }
+.inbox-session.is-ended { opacity: 0.7; }
+.inbox-session .deny { background: transparent; color: var(--danger); border-color: var(--danger); }
+.inbox-watch { margin-top: 8px; }
+.inbox-watch-host { overflow-x: auto; max-width: 100%; }
+.approval.is-signed { border-style: dashed; }
+.inbox-recent-item { font-size: 14px; overflow-wrap: anywhere; }
+.inbox-outcome { font-weight: 600; }
+.outcome-denied_by_user, .outcome-declined { color: var(--danger); }
+.outcome-approval_timeout, .outcome-timeout, .outcome-cancelled { color: var(--muted); }
+
 /* M9.1 临时分享视图 */
 #share-view { max-width: 960px; margin: 0 auto; }
 .share-meta-list { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 14px; }
@@ -147,6 +163,29 @@ button:disabled { opacity: 0.5; cursor: default; }
 .share-ssh-login .share-ssh-note { flex-basis: 100%; margin: 0; font-size: 13px; }
 .share-ssh-error { flex-basis: 100%; margin: 0; color: var(--danger); }
 .share-ssh-xterm { margin-top: 8px; }
+/* R170 终端会话选择 */
+#term-picker { flex: 1; min-height: 0; overflow: auto; padding: 8px 16px 16px; }
+#term-picker[hidden], #xterm[hidden] { display: none; }
+.term-picker { max-width: 560px; }
+.term-session-list { list-style: none; padding: 0; margin: 0 0 16px; display: grid; gap: 8px; }
+.term-session { width: 100%; display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; text-align: left; padding: 12px 14px; border-radius: 12px; border: 1px solid var(--border); background: var(--surface); color: var(--fg); }
+.term-session-name { font-weight: 600; font-family: ui-monospace, monospace; }
+.term-session-agent { font-size: 12px; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--warn); color: var(--warn); }
+.term-session-meta { margin-left: auto; }
+.term-picker-empty, .term-picker-error, .term-picker-loading { margin: 8px 0 16px; padding: 14px 16px; border-radius: 12px; border: 1px solid var(--border); background: var(--glass); }
+.term-picker-error { border-color: var(--danger); color: var(--danger); white-space: pre-wrap; }
+.term-picker-new { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.term-picker-new label { flex-basis: 100%; }
+.term-picker-new input { flex: 1; min-width: 8em; font: 15px ui-monospace, monospace; padding: 8px 10px; border-radius: 10px; border: 1px solid var(--border); background: var(--bg); color: var(--fg); }
+.term-picker-new p { flex-basis: 100%; margin: 0; }
+.term-picker-invalid { color: var(--danger); }
+
+/* R169 手机终端的辅助键栏：在可见视口底部，横向滚动 */
+.term-keys { display: flex; gap: 6px; overflow-x: auto; padding: 6px 8px calc(6px + env(safe-area-inset-bottom)); background: var(--glass); border-top: 1px solid var(--border); scrollbar-width: none; -webkit-overflow-scrolling: touch; }
+.term-keys::-webkit-scrollbar { display: none; }
+.term-key { flex: 0 0 auto; min-width: 44px; min-height: 36px; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface); color: var(--fg); font: 14px ui-monospace, monospace; touch-action: manipulation; user-select: none; -webkit-user-select: none; }
+.term-key.is-on { background: var(--action); border-color: var(--action); color: var(--action-fg); }
+
 @media (max-width: 640px) {
   main { padding: 12px; }
   header { padding: 8px 12px; }
