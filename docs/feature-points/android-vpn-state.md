@@ -137,7 +137,10 @@
 
 - 网络切换时**不**主动重建 VPN 或重启健康的运行时：现有会话的路径迁移由运行时负责（R57/R86），这里只在运行时已经退出时恢复。
   不能声称任意 TCP 流可无损迁移。
-- 控制套接字连得上但核心卡死（`List` 超时）只显示为 `connecting`，不触发重启（避免与正在执行的受管 VPN 重建冲突）。
+- 状态判断分两步（2026-12-10 真机日志修正）：先用本机 `Status`（3 秒）判断是否入网；已入网再用 `List`（8 秒）数在线设备。
+  `List` 会对每台设备探测（离线设备要等满 5 秒），所以 `List` 超时或失败时显示「已连接 · 正在检查其他设备…」，
+  不再判成「控制套接字连不上 / 正在连接」。只有本机 `Status` 也不通时才是 `connecting`，且不触发重启
+  （避免与正在执行的受管 VPN 重建冲突）。测试：`vpn_state::tests::joined_phone_is_connected_even_when_the_device_list_times_out`。
 - 前台服务类型保持 `specialUse`（`PROPERTY_SPECIAL_USE_FGS_SUBTYPE=vpn`）。Android 15 起 `BOOT_COMPLETED` 不能启动
   `dataSync`/`camera`/`mediaPlayback`/`phoneCall`/`mediaProjection`/`microphone` 类型的前台服务，`specialUse` 不在限制内；
   目标 SDK 仍为 34。是否改用 `systemExempted` 留给真机验收后决定。

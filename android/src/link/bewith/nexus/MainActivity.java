@@ -189,6 +189,11 @@ public class MainActivity extends Activity {
     private TextView longCode;
     private Button copyLongCodeBtn;
     private Button renewButton;
+    /** 入网卡片底部的「中继」入口（R180）。 */
+    private Button relayButton;
+    /** 「离开这个网络并重新加入」（R181）。 */
+    private Button leaveButton;
+    private static final String PREF_REJOIN_START = "rejoin_autostart";
     private TextView devices;
     private NetworkProfiles.Profile selectedNetwork;
 
@@ -268,6 +273,99 @@ public class MainActivity extends Activity {
             if (restored >= HOME && restored < TAB_LABELS.length) switchTab(restored);
         }
         handleIncomingIntent(getIntent(), true);
+        android.content.SharedPreferences prefs = getSharedPreferences(RelayPickerActivity.PREFS, MODE_PRIVATE);
+        if (prefs.getBoolean(PREF_REJOIN_START, false)) {
+            prefs.edit().putBoolean(PREF_REJOIN_START, false).apply();
+            requestStartVpn(false);
+        }
+    }
+
+    /** R181：离开当前网络并换名字重新加入。先停 VPN，等它完全退出，再换成新的空身份并重新启动。 */
+    private void confirmLeaveAndRejoin() {
+        if (new File(networkDataDir, "root_key.bin").exists()) {
+            new AlertDialog.Builder(this).setTitle("不能离开这个网络")
+                .setMessage("这台手机持有网络的根密钥（它是建网的设备），离开会让整个网络失去管理设备。")
+                .setPositiveButton("知道了", null).show();
+            return;
+        }
+        final EditText nameInput = new EditText(this);
+        nameInput.setSingleLine(true);
+        nameInput.setHint("新名字");
+        nameInput.setContentDescription("r181_name");
+        String current = selectedNetwork != null && !selectedNetwork.deviceName.isEmpty() ? selectedNetwork.deviceName
+            : Build.MODEL == null ? "phone" : Build.MODEL.toLowerCase().replaceAll("[^a-z0-9-]", "-");
+        nameInput.setText(current);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(8), dp(20), 0);
+        TextView help = new TextView(this);
+        help.setText("会停止 VPN，换一个新的本机身份，再显示新的加入码。旧身份不会再用；管理员可以用 nexus device revoke 清掉旧记录。"
+            + "\n\n新名字（管理设备批准时看到的名字）：");
+        help.setTextColor(COLOR_MUTED);
+        box.addView(help);
+        box.addView(nameInput);
+        new AlertDialog.Builder(this).setTitle("离开这个网络并重新加入")
+            .setView(box)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("离开并重新加入", new DialogInterface.OnClickListener() {
+                @Override
+                public void onClick(DialogInterface dialog, int which) {
+                    String name = nameInput.getText().toString().trim();
+                    if (name.isEmpty() || name.length() > 64) {
+                        showVpnNote("名字不能为空，最长 64 个字。");
+                        return;
+                    }
+                    leaveAndRejoin(name);
+                }
+            }).show();
+    }
+
+    private void leaveAndRejoin(final String name) {
+        if (enrollingNetwork || selectingNetwork) {
+            showVpnNote("请等其他网络操作完成后再试。");
+            return;
+        }
+        final String expected = selectedNetwork == null ? NetworkProfiles.LEGACY : selectedNetwork.id;
+        enrollingNetwork = true;
+        ShellDiag.event(this, "network.leave", "profile", expected);
+        stopVpn();
+        showVpnNote("正在停止 VPN 并换新身份…");
+        worker.execute(new Runnable() {
+            @Override
+            public void run() {
+                String error = null;
+                // 等 VPN 与核心完全退出（最多 20 秒），否则核心还拿着旧目录。
+                for (int i = 0; i < 100 && NexusVpnService.enrollmentLocalBlockReason() != null
+                        && Build.VERSION.SDK_INT >= 29; i++) {
+                    try { Thread.sleep(200); } catch (InterruptedException e) { return; }
+                }
+                if (Build.VERSION.SDK_INT >= 29 && NexusVpnService.enrollmentLocalBlockReason() != null) {
+                    error = "VPN 还没完全停下，没有换身份。稍后再试。";
+                } else {
+                    try {
+                        new NetworkProfiles(getFilesDir().toPath()).rejoinFresh(expected, name);
+                    } catch (IOException e) {
+                        error = "没有换身份：" + (e.getMessage() != null && e.getMessage().contains("root key")
+                            ? "这台持有根密钥" : "请确认没有进行中的入网申请");
+                    }
+                }
+                final String failed = error;
+                main.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        enrollingNetwork = false;
+                        if (failed != null) {
+                            showVpnNote(failed);
+                            return;
+                        }
+                        ShellDiag.event(MainActivity.this, "network.rejoin", "name", name);
+                        getSharedPreferences(RelayPickerActivity.PREFS, MODE_PRIVATE).edit()
+                            .putBoolean(PREF_REJOIN_START, true).apply();
+                        recreate();
+                    }
+                });
+            }
+        });
     }
 
     @Override
@@ -427,9 +525,16 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void updateRelayButton() {
+        if (relayButton != null) {
+            relayButton.setText("中继：" + RelayChoice.displayName(RelayPickerActivity.selected(this)) + "（测速 / 更换）");
+        }
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
+        updateRelayButton();
         refreshSavedNetworkRows();
         if (networkDataDir == null) return;
         NexusVpnService.addStateListener(vpnStateListener);
@@ -1201,9 +1306,20 @@ public class MainActivity extends Activity {
                 lastJoinStateLabel = "已入网";
                 lastOnlineSummary = "在线 " + onlineDev + "/" + totalDev + " 台";
                 updateVpnCardUi();
-                show(title, "已加入网络");
-                show(message, "本机：" + s.optString("name") + " · 在线设备 " + onlineDev + "/" + totalDev + " 台");
+                if (NexusVpnService.isEvicted() && onlineDev <= 1) {
+                    // R181：其他设备说本机不在名册里（被移出，或在别处用同名重新加入了）。
+                    lastJoinStateLabel = "已不在网络里";
+                    show(title, "这台手机已不在网络里");
+                    show(message, "其他设备说它不在名册里（可能被移出，或在别处用同名重新加入了），所以所有设备都显示离线。"
+                        + "\n下一步：点下方「离开这个网络并重新加入」，换一个新身份拿新的加入码。");
+                    styleButton(leaveButton, COLOR_DANGER, Color.WHITE);
+                } else {
+                    show(title, "已加入网络");
+                    show(message, "本机：" + s.optString("name") + " · 在线设备 " + onlineDev + "/" + totalDev + " 台");
+                    styleButton(leaveButton, COLOR_BG, COLOR_DANGER);
+                }
                 show(devices, deviceList(devArr));
+                leaveButton.setVisibility(View.VISIBLE);
                 break;
             case "joining":
                 lastJoinStateLabel = "待批准入网";
@@ -1834,6 +1950,31 @@ public class MainActivity extends Activity {
         });
         netCard.addView(renewButton, btnLp);
         devices = makeText(netCard, "devices", 14, false, COLOR_TEXT);
+        relayButton = new Button(this);
+        relayButton.setAllCaps(false);
+        relayButton.setContentDescription("r180_relay_entry");
+        styleButton(relayButton, COLOR_BG, COLOR_TEXT);
+        relayButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                startActivity(new Intent(MainActivity.this, RelayPickerActivity.class));
+            }
+        });
+        netCard.addView(relayButton, btnLp);
+        updateRelayButton();
+        leaveButton = new Button(this);
+        leaveButton.setText("离开这个网络并重新加入");
+        leaveButton.setAllCaps(false);
+        leaveButton.setContentDescription("r181_leave");
+        styleButton(leaveButton, COLOR_BG, COLOR_DANGER);
+        leaveButton.setVisibility(View.GONE);
+        leaveButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                confirmLeaveAndRejoin();
+            }
+        });
+        netCard.addView(leaveButton, btnLp);
 
         hideNetworkViews();
         show(title, "个人设备网络");
@@ -3664,6 +3805,7 @@ public class MainActivity extends Activity {
     }
 
     private void hideNetworkViews() {
+        if (leaveButton != null) leaveButton.setVisibility(View.GONE);
         for (View v : new View[] {title, message, shortCode, shortCodeActionsRow, qr, longCode, copyLongCodeBtn, renewButton, devices}) {
             v.setVisibility(View.GONE);
         }

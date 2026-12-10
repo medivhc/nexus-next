@@ -145,6 +145,51 @@ pub(crate) fn dial_failed(peer: NodeId, alpn: &[u8], error: &dyn std::fmt::Displ
 }
 
 /// 对方连进来但握手失败或被拒绝。
+/// 连进来的连接在握手前能看到的来路：直连的 IP、经中继时的中继地址和对方节点号，以及对方要的协议。
+/// 握手失败时只有这些能说明是谁在连（R174）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct IncomingFrom {
+    pub path: &'static str,
+    pub remote: String,
+    pub peer: Option<String>,
+    pub alpn: Vec<String>,
+}
+
+impl IncomingFrom {
+    pub(crate) fn of(incoming: &iroh::endpoint::Incoming) -> Self {
+        use iroh::endpoint::IncomingAddr;
+        let (path, remote, peer) = match incoming.remote_addr() {
+            IncomingAddr::Ip(ip) => ("direct", format!("ip:{ip}"), None),
+            IncomingAddr::Relay { url, endpoint_id } => {
+                ("relay", format!("relay:{url}"), Some(NodeId(*endpoint_id.as_bytes()).short()))
+            }
+            IncomingAddr::Custom(_) => ("transit", "transit".to_string(), None),
+            #[allow(unreachable_patterns)]
+            _ => ("unknown", String::new(), None),
+        };
+        let alpn = incoming
+            .decrypt()
+            .and_then(|d| d.alpns())
+            .map(|alpns| alpns.filter_map(|a| a.ok()).map(|a| String::from_utf8_lossy(&a).into_owned()).collect())
+            .unwrap_or_default();
+        Self { path, remote, peer, alpn }
+    }
+}
+
+/// 握手失败：带上来路，方便认出是哪台设备（比如还在按本机旧身份拨号的设备）。
+pub(crate) fn handshake_failed((from, error): &(IncomingFrom, String)) {
+    diag::emit(
+        "conn.rejected",
+        json!({
+            "peer": from.peer,
+            "path": from.path,
+            "remote": from.remote,
+            "alpn": from.alpn,
+            "reason": format!("握手失败：{error}"),
+        }),
+    );
+}
+
 pub(crate) fn incoming_rejected(peer: Option<NodeId>, reason: &str) {
     diag::emit("conn.rejected", json!({ "peer": peer.map(|p| p.short()), "reason": reason }));
 }

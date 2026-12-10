@@ -11,6 +11,8 @@ on:
       - 'android/tests/link/bewith/nexus/AppRoutingTest.java'
       - 'android/src/link/bewith/nexus/DiagReport.java'
       - 'android/tests/link/bewith/nexus/DiagReportTest.java'
+      - 'android/src/link/bewith/nexus/RelayChoice.java'
+      - 'android/tests/link/bewith/nexus/RelayChoiceTest.java'
       - '.github/workflows/android-network-profiles.yml'
 
 permissions:
@@ -52,3 +54,10 @@ jobs:
           trap 'rm -rf -- "$dir"' EXIT
           javac -d "$dir" android/src/link/bewith/nexus/DiagReport.java android/tests/link/bewith/nexus/DiagReportTest.java
           java -cp "$dir" link.bewith.nexus.DiagReportTest
+      - name: Relay picker logic (R180)
+        run: |
+          set -euo pipefail
+          dir=$(mktemp -d)
+          trap 'rm -rf -- "$dir"' EXIT
+          javac -d "$dir" android/src/link/bewith/nexus/RelayChoice.java android/tests/link/bewith/nexus/RelayChoiceTest.java
+          java -cp "$dir" link.bewith.nexus.RelayChoiceTest

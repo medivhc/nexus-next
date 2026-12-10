@@ -301,6 +301,44 @@ final class NetworkProfiles {
         }
     }
 
+    /**
+     * R181 离开当前网络并重新加入：建一个空的新身份（新名字）并设为当前，下次启动 VPN 时核心生成新节点、显示新的加入码。
+     * 旧身份不是原始网络时一并删除；原始网络的目录（应用根目录）只是不再选用。持有根密钥的网络不能离开。
+     * 调用前 VPN 必须已经完全停止。
+     */
+    Profile rejoinFresh(String expectedActive, String deviceName) throws IOException {
+        synchronized (NetworkProfiles.class) {
+            Snapshot old = read();
+            if (!old.activeId.equals(expectedActive)) throw new IOException("Nexus profile changed before leaving");
+            if (!Files.notExists(root.resolve(PENDING), LinkOption.NOFOLLOW_LINKS)) {
+                throw new IOException("Resolve pending Nexus enrollment first");
+            }
+            Profile current = old.profile(old.activeId);
+            Path currentDir = checkedDataDir(current);
+            if (!Files.notExists(currentDir.resolve("root_key.bin"), LinkOption.NOFOLLOW_LINKS)
+                    || !Files.notExists(currentDir.resolve("root_key.tmp"), LinkOption.NOFOLLOW_LINKS)) {
+                throw new IOException("This device may hold the network root key");
+            }
+            boolean dropOld = !LEGACY.equals(current.id);
+            if (!dropOld && old.profiles.size() >= MAX_PROFILES) throw new IOException("Too many Nexus network profiles");
+            String network = current.networkName.isEmpty() ? "我的网络" : current.networkName;
+            Profile fresh = new Profile(UUID.randomUUID().toString(), label(network), label(deviceName));
+            Path sandbox = profileParent().resolve(fresh.id);
+            Files.createDirectory(sandbox);
+            List<Profile> updated = new ArrayList<>(old.profiles);
+            if (dropOld) updated.remove(current);
+            updated.add(fresh);
+            try {
+                write(new Snapshot(fresh.id, updated));
+            } catch (IOException error) {
+                try { Files.deleteIfExists(sandbox); } catch (IOException ignored) { }
+                throw error;
+            }
+            if (dropOld) deleteUnindexedDirectory(currentDir);
+            return fresh;
+        }
+    }
+
     private static boolean deleteUnindexedDirectory(Path directory) {
         try {
             // Does not follow symbolic links, including links placed inside the identity directory.

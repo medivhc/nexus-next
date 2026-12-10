@@ -146,6 +146,7 @@ def collect_covers(root):
         + list((root / "tools").glob("*.py"))
         + list((root / "tools").glob("*/*.mjs"))
         + list((root / "apps").glob("*/tests/*.mjs"))
+        + list((root / "android" / "tests").rglob("*.java"))
     )
     for path in files:
         if "target" in path.parts or "node_modules" in path.parts:
@@ -208,6 +209,8 @@ def self_test():
         shutil.copytree(ROOT / "tools", tmp / "tools")
         for tests in (ROOT / "apps").glob("*/tests"):
             shutil.copytree(tests, tmp / "apps" / tests.parent.name / "tests")
+        if (ROOT / "android" / "tests").is_dir():
+            shutil.copytree(ROOT / "android" / "tests", tmp / "android" / "tests")
         shutil.copy(ROOT / "FEATURES.md", tmp / "FEATURES.md")
         return tmp
 
