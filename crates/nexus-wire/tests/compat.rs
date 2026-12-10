@@ -250,6 +250,14 @@ fn request_samples() -> Vec<(&'static str, Request)> {
             not_after: Timestamp(120_001),
             assertion: WebAuthnAssertion { credential_id: vec![1, 2], client_data_json: b"{}".to_vec(), authenticator_data: vec![3; 37], signature: vec![4, 5] },
         },
+        Request::WebPushRegister {
+            endpoint: "https://push.example.org/wpush/abc".into(),
+            p256dh: "BCVxsr7N".into(),
+            auth: "BTBZMqHH".into(),
+            vapid_key: "yfWPiYE-".into(),
+            handle: "cd".repeat(32),
+        },
+        Request::WebPushUnregister { endpoint: "https://push.example.org/wpush/abc".into() },
     ];
     all.into_iter()
         .map(|r| {
@@ -323,6 +331,8 @@ fn request_samples() -> Vec<(&'static str, Request)> {
                 Request::WebSignerEnroll { .. } => "request.web_signer_enroll",
                 Request::WebSignerRemove => "request.web_signer_remove",
                 Request::ApprovalDecideWebSigned { .. } => "request.approval_decide_web_signed",
+                Request::WebPushRegister { .. } => "request.web_push_register",
+                Request::WebPushUnregister { .. } => "request.web_push_unregister",
             };
             (name, r)
         })

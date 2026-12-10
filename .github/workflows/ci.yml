@@ -257,7 +257,7 @@ jobs:
         run: bash tools/build-web.sh
 
       - name: Frontend unit tests
-        run: node --test web/share.test.mjs web/desktop.test.mjs web/questions.test.mjs web/inbox.test.mjs web/ssh.test.mjs web/terminal-ui.test.mjs web/portal.test.mjs web/upload.test.mjs web/signer.test.mjs
+        run: node --test web/share.test.mjs web/desktop.test.mjs web/questions.test.mjs web/inbox.test.mjs web/ssh.test.mjs web/terminal-ui.test.mjs web/portal.test.mjs web/upload.test.mjs web/signer.test.mjs web/push.test.mjs
 
       - name: Build nexus
         run: |
@@ -285,6 +285,10 @@ jobs:
       - name: Web passkey signed approval (R172)
         working-directory: tools/web-e2e
         run: node signed.mjs --nexus ../../target/release/nexus --dist ../../web/dist --chrome "$(command -v google-chrome)"
+
+      - name: Web Push and installable web app (R173)
+        working-directory: tools/web-e2e
+        run: node webpush.mjs --nexus ../../target/release/nexus --dist ../../web/dist --chrome "$(command -v google-chrome)"
 
       - name: Web upload (R178)
         working-directory: tools/web-e2e

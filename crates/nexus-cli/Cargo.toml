@@ -81,6 +81,11 @@ tempfile.workspace = true
 rcgen = "0.14"
 # 验证生成的二维码能被独立的识读库读出来（M11.2）。
 rqrr = "0.10"
+# 网页推送（R173）的场景里扮演推送服务：用订阅私钥按 RFC 8291 解密、按 RFC 8292 验 VAPID 签名（依赖树里已有的版本）。
+p256-webpush = { package = "p256", version = "0.14", default-features = false, features = ["ecdh", "ecdsa", "arithmetic", "alloc", "pkcs8"] }
+hkdf-webpush = { package = "hkdf", version = "0.13", default-features = false }
+sha2-webpush = { package = "sha2", version = "0.11", default-features = false }
+aes-gcm-webpush = { package = "aes-gcm", version = "0.11", default-features = false, features = ["aes", "alloc"] }
 
 # 验收场景的测试工具只在 Unix 上（伪终端、进程组、网络命名空间）。macOS 和 Windows 上跑单元测试和
 # tools/platform_check.py（M11.3）。

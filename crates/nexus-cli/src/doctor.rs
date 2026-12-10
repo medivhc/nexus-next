@@ -243,6 +243,25 @@ fn check_push(p: &nexus_wire::PushStatus) -> Vec<CheckItem> {
     let mut checks = Vec::new();
     for t in &p.targets {
         let name = format!("push:{}", t.device);
+        // 网页推送（R173）：浏览器的 Web Push 订阅，设备名写作 `web:<通行密钥>`。
+        if let Some(label) = t.device.strip_prefix("web:") {
+            checks.push(match &t.last {
+                Some(l) if !l.ok => CheckItem::warn(
+                    name,
+                    format!(
+                        "推送不可用：最近一次发给网页登录 {label} 的网页推送失败（{}）。审批照常进行：网页只在打开时看到待办，没人裁决仍按超时拒绝",
+                        l.detail
+                    ),
+                    format!("检查本机能否连上浏览器的推送服务 {}；或在网页门户里关闭再打开推送通知", t.endpoint_host),
+                ),
+                Some(l) => CheckItem::ok(name, format!("网页登录 {label} 已打开推送通知；{}", l.detail)),
+                None => CheckItem::ok(
+                    name,
+                    format!("网页登录 {label} 已打开推送通知（推送服务 {}），还没有发过推送（未测）", t.endpoint_host),
+                ),
+            });
+            continue;
+        }
         match &t.last {
             Some(l) if !l.ok => checks.push(CheckItem::warn(
                 name,

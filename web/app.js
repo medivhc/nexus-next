@@ -6,6 +6,7 @@ import { drawFrame, keysymFor, rfbButtons, toScreen, wheelButton } from "./deskt
 import { mountInbox } from "./inbox.mjs";
 import { makeSign } from "./signer.mjs";
 import { mountUpload } from "./upload.mjs";
+import { browserEnv, disablePush, enablePush, mountPush, registrationsToDrop } from "./push.mjs";
 import { linkHostKey, mountSshTerminal } from "./ssh.mjs";
 import { keyboardInset, mountKeyBar, mountSessionPicker, sessionPickerModel, shouldShowKeyBar } from "./terminal-ui.mjs";
 import {
@@ -179,7 +180,8 @@ function enterPortal(session) {
   $("logout").hidden = false;
   $("path-badge").hidden = false;
   $("logout").onclick = () => logout();
-  portalSection = "devices";
+  // 推送通知点开时进来的（#inbox）：直接到收件箱。
+  portalSection = location.hash === "#inbox" ? "inbox" : "devices";
   const tickExpiry = () => {
     const st = expiryState(session.expires_at_ms(), Date.now());
     exp.textContent = st.label;
@@ -200,6 +202,10 @@ async function logout() {
   $("logout").disabled = true;
   status("正在退出并清理…");
   try {
+    // 推送通知（R173）：退出并清理时一并关闭（在各设备上删除登记、退订），之后转发程序随清理注销。
+    if (session) {
+      await Promise.race([pushOff(session).catch(() => {}), new Promise((r) => setTimeout(r, 8000))]);
+    }
     dispatchEvent(new Event("pagehide"));
     // 登录对象稍后再释放：立即释放会让终端来不及向设备发出“离开”（设备要等 15 秒没心跳才判定断开）。
     if (session) setTimeout(() => { try { session.free(); } catch { /* 已释放 */ } }, 3000);
@@ -214,6 +220,9 @@ async function logout() {
     $("expiry-warn").hidden = true;
     if (sections) sections.setBadge("inbox", 0);
     $("inbox-summary").hidden = true;
+    $("push-card").hidden = true;
+    pushUi = null;
+    pushDevices = [];
     $("error").textContent = "";
     status("");
     progress = progressReset(progress, "passkey");
@@ -356,6 +365,46 @@ function inboxStop() {
   inboxDispose = null;
 }
 
+// ---- 推送通知（R173）：有审批授权时在收件箱顶部显示开关；逻辑在 push.mjs。 ----
+
+let pushUi = null;
+let pushDevices = [];
+
+async function pushRegistration() {
+  return navigator.serviceWorker ? navigator.serviceWorker.getRegistration("./") : undefined;
+}
+
+async function pushOff(session) {
+  const reg = await pushRegistration();
+  if (!reg || !reg.pushManager) return;
+  const devices = pushDevices.length ? pushDevices : JSON.parse(session.devices());
+  await disablePush(devices, { registration: reg, session });
+}
+
+function pushCard(session, devices) {
+  pushDevices = devices || [];
+  const root = $("push-card");
+  if (!pushDevices.length) { root.hidden = true; return; }
+  if (pushUi && pushUi.session === session) { root.hidden = false; return; }
+  pushUi = mountPush(document, root, {
+    env: () => browserEnv(self),
+    devices: () => pushDevices,
+    isOn: async () => !!(await (await pushRegistration())?.pushManager?.getSubscription()),
+    enable: async (list) => {
+      await ensureForwarder();
+      return enablePush(list, {
+        registration: await navigator.serviceWorker.ready,
+        subtle: crypto.subtle,
+        crypto,
+        session,
+        requestPermission: () => Notification.requestPermission(),
+      });
+    },
+    disable: () => pushOff(session),
+  });
+  pushUi.session = session;
+}
+
 function inbox(session) {
   inboxStop();
   inboxDispose = mountInbox(document, $("inbox"), session, {
@@ -366,6 +415,7 @@ function inbox(session) {
     onView: (view) => {
       $("inbox-unavailable").hidden = view.visible;
       renderInboxSummary(view);
+      pushCard(session, view.approverDevices);
     },
   });
   addEventListener("pagehide", inboxStop, { once: true });
@@ -535,6 +585,7 @@ async function ensureForwarder() {
 }
 
 // 清掉这个站点下的一切浏览器存储和转发程序：页面自己不用存储，网页服务的页面和它同源，可能用了。
+// 有推送订阅的转发程序注册留下（R173：页面关闭后靠它显示通知）；「退出并清理」先关闭推送，所以那时它也被注销。
 async function wipe() {
   try { localStorage.clear(); sessionStorage.clear(); } catch { /* 不可用 */ }
   for (const c of document.cookie.split(";")) {
@@ -542,7 +593,9 @@ async function wipe() {
     if (name) document.cookie = `${name}=; Max-Age=0; path=/`;
   }
   const jobs = [];
-  if (navigator.serviceWorker) jobs.push(navigator.serviceWorker.getRegistrations().then((rs) => Promise.all(rs.map((r) => r.unregister()))));
+  if (navigator.serviceWorker) {
+    jobs.push(navigator.serviceWorker.getRegistrations().then(registrationsToDrop).then((rs) => Promise.all(rs.map((r) => r.unregister()))));
+  }
   if (self.indexedDB && indexedDB.databases) jobs.push(indexedDB.databases().then((dbs) => dbs.forEach((d) => indexedDB.deleteDatabase(d.name))));
   if (self.caches) jobs.push(caches.keys().then((ks) => Promise.all(ks.map((k) => caches.delete(k)))));
   await Promise.allSettled(jobs);
@@ -574,6 +627,11 @@ const sockets = new Set();
 
 async function onForward(event) {
   const m = event.data;
+  // 推送通知被点开、门户页面已开着（R173）：切到收件箱。
+  if (m && m.type === "nexus-open-inbox") {
+    if (sections && currentSession) sections.go("inbox");
+    return;
+  }
   const port = event.ports[0];
   if (!m || !port) return;
   const svc = services.get(m.token);

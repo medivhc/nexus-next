@@ -12,7 +12,7 @@ pub use nexus_cli::Output;
 
 use nexus_cli::{load_agent, parse, run_client, ssh, ssh_args, ssh_fail, Captured, Ctl, Sink, SshArgs, EXIT_USAGE};
 pub use nexus_fabric_sim::{
-    sim_discovery_reset, sim_discovery_set_offline, sim_push_received, sim_push_reset, sim_push_set_offline, sim_push_set_status,
+    sim_discovery_reset, sim_discovery_set_offline, sim_push_received, sim_push_received_headers, sim_push_reset, sim_push_set_offline, sim_push_set_status,
 };
 use nexus_fabric_sim::SimTransport;
 use nexus_runtime::{ctl_session, load_or_create_device_key, CtlCall, CtlClient, Node, ProxyStream};
@@ -937,6 +937,26 @@ impl Browser {
     }
 
     /// 在网页上裁决一张审批单（M12.2）。
+    /// 在网页上把 Web Push 订阅登记到一台设备（R173）：参数同页面交给网页节点核心的文本。
+    pub async fn web_push_register(
+        &self,
+        device: &str,
+        endpoint: &str,
+        p256dh: &str,
+        auth: &str,
+        vapid_key: &str,
+        handle: &str,
+    ) -> nexus_web_core::WebPushResult {
+        let node = self.node();
+        on_node!(node, n => n.web_push_register(device, endpoint, p256dh, auth, vapid_key, handle).await)
+    }
+
+    /// 在网页上取消一台设备上的 Web Push 登记（R173）。
+    pub async fn web_push_unregister(&self, device: &str, endpoint: &str) -> nexus_web_core::WebPushResult {
+        let node = self.node();
+        on_node!(node, n => n.web_push_unregister(device, endpoint).await)
+    }
+
     pub async fn approval_decide(
         &self,
         device: &str,

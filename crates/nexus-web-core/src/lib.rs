@@ -12,6 +12,7 @@ mod hardware;
 mod http;
 mod inbox;
 mod node;
+mod push;
 mod share;
 mod signer;
 mod terminal;
@@ -24,6 +25,7 @@ pub use http::{encode_request, parse_response, BodyDecoder, HttpHead, HttpRespon
 pub use handle::{EntryHandle, MAX_USER_HANDLE};
 pub use hardware::{HardwareProvider, HardwareState, HardwareUsageEvent};
 pub use node::{challenge, WebNode, WebTerminal};
+pub use push::WebPushResult;
 pub use nexus_net_core::rfb;
 pub use nexus_wire::{HardwareCapture, HardwareKind};
 pub use share::{GuestShare, ShareLink};
