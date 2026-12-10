@@ -1,5 +1,5 @@
 // 从网页往工作区上传（R178）的浏览器端到端检查：真实的 Chromium（桌面视口）+ 虚拟认证器 + 两台设备的常驻程序。
-// 路径：通行密钥登录 → 文件 → 浏览 notes → 「上传」选文件 → 进度行“已提交 · 版本 xxxxxxxx”、列表刷新
+// 路径：通行密钥登录 → 「文件」分区 → 浏览 notes → 「上传」选文件 → 进度行“已提交 · 版本 xxxxxxxx”、列表刷新
 // → laptop `drive sync` 读到相同内容、历史里有“网页上传：a.txt” → 同名覆盖（覆盖 / 取消）→ 旧版本在历史里
 // → 拖拽上传 → 超过 100 MB 本地拒绝（存储设备没有新的审计记录）→ 只读的通行密钥不显示上传入口。
 // 与 inbox.mjs 相同的布置：laptop 是开发用的锚点（同一端口上提供页面和中继），home 只以它为中继，是存储设备。
@@ -114,6 +114,7 @@ try {
     return page;
   }
   async function openNotes(page) {
+    await page.click("[data-nav='files']"); // R179：工作区在「文件」分区里
     await page.locator("#ws-list li").filter({ hasText: "notes" }).getByRole("button", { name: "浏览" }).click();
     await page.locator("#file-list li").filter({ hasText: "readme.md" }).waitFor({ timeout: 15000 });
   }
