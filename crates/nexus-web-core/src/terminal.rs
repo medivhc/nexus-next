@@ -59,12 +59,23 @@ impl<T: Transport> WebNode<T> {
     /// 连接中断时自动重连，不需要再用通行密钥；设备拒绝（例如通行密钥被撤销、登录过期）时结束并返回原因。
     /// 第一次就连不上时直接返回错误。
     pub async fn run_terminal(&self, device: &str, session: &str, size: Size, ui: &mut impl TerminalUi) -> Result<TerminalEnd, WireError> {
+        self.run(device, session, size, ui, false).await
+    }
+
+    /// 只读查看一台设备上已有的会话（R171，与桌面/Android 收件箱的只读查看相同）：按 `size`（调用方给会话当前的尺寸）
+    /// 附着、不新建；页面的按键和尺寸变化一律丢弃，不发给会话，只发确认、心跳和离开。附着本身仍由目标设备按
+    /// `term.session.attach` 判定并记审计。会话不存在时返回 `NotFound`。
+    pub async fn watch_session(&self, device: &str, session: &str, size: Size, ui: &mut impl TerminalUi) -> Result<TerminalEnd, WireError> {
+        self.run(device, session, size, ui, true).await
+    }
+
+    async fn run(&self, device: &str, session: &str, size: Size, ui: &mut impl TerminalUi, read_only: bool) -> Result<TerminalEnd, WireError> {
         let mut size = size;
         let mut connected_once = false;
         let mut outage = false;
         let mut backoff = Duration::from_secs(1);
         loop {
-            match self.attach(device, session, size).await {
+            match self.attach_with(device, session, size, !read_only).await {
                 Ok(mut term) => {
                     connected_once = true;
                     backoff = Duration::from_secs(1);
@@ -72,7 +83,7 @@ impl<T: Transport> WebNode<T> {
                         outage = false;
                         ui.notice(Notice::Reconnected);
                     }
-                    match pump(&mut term, &mut size, ui).await {
+                    match pump(&mut term, &mut size, ui, read_only).await {
                         Pumped::End(end) => return Ok(end),
                         Pumped::Lost => {}
                     }
@@ -92,8 +103,8 @@ impl<T: Transport> WebNode<T> {
                     _ = sleep_until(until) => break,
                     ev = ui.event() => match ev {
                         UiEvent::Leave => return Ok(TerminalEnd::Left),
-                        UiEvent::Resize(s) => size = s,
-                        UiEvent::Keys(_) => {}
+                        UiEvent::Resize(s) if !read_only => size = s,
+                        UiEvent::Resize(_) | UiEvent::Keys(_) => {}
                     },
                 }
             }
@@ -109,7 +120,7 @@ where
     matches!(timeout(PEER_SILENT, term.send(input)).await, Ok(Ok(())))
 }
 
-async fn pump<S>(term: &mut crate::WebTerminal<S>, size: &mut Size, ui: &mut impl TerminalUi) -> Pumped
+async fn pump<S>(term: &mut crate::WebTerminal<S>, size: &mut Size, ui: &mut impl TerminalUi, read_only: bool) -> Pumped
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -141,6 +152,8 @@ where
             }
             ev = ui.event() => {
                 let input = match ev {
+                    // 只读查看：按键和尺寸变化不发给会话。
+                    UiEvent::Keys(_) | UiEvent::Resize(_) if read_only => continue,
                     UiEvent::Keys(k) if k.is_empty() => continue,
                     UiEvent::Keys(k) => Input::Stdin(k),
                     UiEvent::Resize(s) => {

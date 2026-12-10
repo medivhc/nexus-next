@@ -9,7 +9,7 @@
 ## 需求追踪入口（2026-12-02）
 
 - **[完整需求矩阵](docs/requirements-matrix.md)**：逐 R 编号关联 Issue、PR 和验收限制；本文件每条 `- 状态：` 是唯一权威实现状态，矩阵不得独立变更其定义。
-- 本交付实现 **172 条需求**。Product V1 的 R119–R121 在 [PR #65](https://github.com/medivhc/nexus-next/pull/65) 合入 `main`，各环境结果见 [验收记录](docs/feature-points/Product-v1-acceptance.md)；R122–R123 设计见 [PR #66](https://github.com/medivhc/nexus-next/pull/66)，实现与验收已在 [PR #67](https://github.com/medivhc/nexus-next/pull/67) 合入 `main@c150f07`（官方生产托管发现服务尚未部署，验收基于官方兼容模拟实例与自建发现实例）；R124–R125 在 [PR #71](https://github.com/medivhc/nexus-next/pull/71) 合入；R126–R135（连通性韧性）见 [PR #72 设计](docs/design-relay-mesh.md) 与 [功能点与验收](docs/feature-points/relay-mesh.md)；R142–R143 本地代理引擎（精简 `clash-rs`）与 Android 后台保活引导见 [需求与验收](docs/feature-points/local-proxy-engine.md)（实体手机 8h Doze/OEM 后台保活仍为 `BLOCKED(real-device)`）；R147 Android VPN 真实连接状态与断线自动恢复见 [需求与验收](docs/feature-points/android-vpn-state.md)（Android 外壳接线 `NOT_RUN`，真机 `BLOCKED(real-device)`）。
+- 本交付实现 **175 条需求**。Product V1 的 R119–R121 在 [PR #65](https://github.com/medivhc/nexus-next/pull/65) 合入 `main`，各环境结果见 [验收记录](docs/feature-points/Product-v1-acceptance.md)；R122–R123 设计见 [PR #66](https://github.com/medivhc/nexus-next/pull/66)，实现与验收已在 [PR #67](https://github.com/medivhc/nexus-next/pull/67) 合入 `main@c150f07`（官方生产托管发现服务尚未部署，验收基于官方兼容模拟实例与自建发现实例）；R124–R125 在 [PR #71](https://github.com/medivhc/nexus-next/pull/71) 合入；R126–R135（连通性韧性）见 [PR #72 设计](docs/design-relay-mesh.md) 与 [功能点与验收](docs/feature-points/relay-mesh.md)；R142–R143 本地代理引擎（精简 `clash-rs`）与 Android 后台保活引导见 [需求与验收](docs/feature-points/local-proxy-engine.md)（实体手机 8h Doze/OEM 后台保活仍为 `BLOCKED(real-device)`）；R147 Android VPN 真实连接状态与断线自动恢复见 [需求与验收](docs/feature-points/android-vpn-state.md)（Android 外壳接线 `NOT_RUN`，真机 `BLOCKED(real-device)`）。
 - **已有自动化基线**：[#46](https://github.com/medivhc/nexus-next/pull/46) 的 Android AOSP 模拟器双 App/切网回归已于 2026-11-29 合入；[#47](https://github.com/medivhc/nexus-next/issues/47) 跟踪出口与自适应选路安全测试；后续优先复用 sim、Linux netns、redroid、AOSP、CI runner 及可选 VPS。
 - **下一阶段开发与验收**：Product V1 的服务级测量、连接归因与统一 UI 见 [开发方案](docs/feature-points/Product-v1-diagnostics.md) / [#62](https://github.com/medivhc/nexus-next/issues/62)；设备审批入网与发现服务见 [规格与验收](docs/feature-points/device-enrollment-discovery.md) / [PR #67](https://github.com/medivhc/nexus-next/pull/67)；本期仅将可复现的模拟器、redroid、netns、容器、CI runner 和可选 VPS 测试作为完成门槛，不安排实体设备测试。
 - 新需求先注册 R 编号与验收行为，再关联开发 Issue、PR 和执行证据；不要仅凭 Issue 关闭或 PR 合并推断全量验收通过。
@@ -997,6 +997,30 @@
 ### R177 桌面管理界面「应用分流」：一个应用一种走法，出口与 SOCKS5 用下拉菜单
 - 状态：已实现（复用本机策略的预检与发布（`managed_policy/preview/apply`，设备 `.`），**未改线上协议**。`apps/nexus-management/tests/app-routing.test.mjs` `PASS(chromium)`：按规则 / 直连 / 出口 / SOCKS5 写入本机策略、只列测试通过的 SOCKS5、不支持的平台说明；真实 Linux 受管服务流量 `NOT_RUN`。Stitch `cb40c755…`，见 [需求与验收](docs/feature-points/android-app-routing-list.md#桌面r175r176)）
 - 与 Android（R168）一致：列出本机看到的应用/受管服务和已设置的，每个显示一种走法（按规则 / 直连 / 出口 · 设备 / SOCKS5 · 地址），有设置时默认只看「已设置」，可切「全部应用」与搜索；「修改」打开「X 走哪里？」侧边抽屉单选，设备出口是网络设备的下拉菜单（在线在前，可「其他设备名…」手填），SOCKS5 下拉只列 R175 测试通过的上游；选中即作为本机修改发布并热更新。本机平台不支持按应用分流（目前支持 Linux 受管服务与 Android）时说明原因。「跨节点管理」里给应用加整应用出口时，出口设备也改为从设备下拉选择。
+
+## 网页节点迭代（R169 起）
+
+浏览器网页节点门户（`web/`）在手机浏览器、借用电脑和没有原生应用的 iOS 上的可用性补齐。需求与验收见 [docs/feature-points/web-node-iteration.md](docs/feature-points/web-node-iteration.md)。
+
+### R169 手机浏览器上的终端辅助键与视口适配
+- 状态：已实现（未改线上协议。页面逻辑 `web/terminal-ui.test.mjs` `PASS`；真实常驻程序 + 无头 Chromium 390×844 触屏 `tools/web-e2e/mobile-terminal.mjs` `PASS(chromium)`（对端实收字节、视口模拟 Android/iOS 键盘）；真机软键盘、输入法 `NOT_RUN`。Stitch `80efa73c…`。见 [需求与验收](docs/feature-points/web-node-iteration.md)）
+- 网页终端在触屏设备（或窄屏）上显示一排可横向滚动的辅助键：Esc、Tab、Ctrl、Alt、↑ ↓ ← →、|、~、/、-、Home、End、PgUp、PgDn、粘贴。Ctrl 和 Alt 是一次性锁定键：点一下高亮，下一个按键（软键盘或辅助键）带上该修饰后自动解除，再点一下取消；发出的字节与桌面键盘按同样的键相同（例如 Ctrl+C 为 `0x03`、↑ 为 `ESC [ A`）。
+- 软键盘弹出或收起时，终端按可见视口（`visualViewport`）重新适配行列，并把尺寸变化发给对端；辅助键栏始终在可见区域底部，不被键盘遮住。
+- 粘贴键读剪贴板后按普通输入发出；浏览器拒绝读剪贴板时提示“浏览器不允许读取剪贴板，请长按终端粘贴”，不发任何东西。
+- 只读终端（访客分享、收件箱只读查看）不显示辅助键。桌面宽屏且无触屏时默认不显示，不改变现有行为。
+
+### R170 网页终端选择或新建会话
+- 状态：已实现（未改线上协议。`tools/web-e2e/mobile-terminal.mjs`、`run.mjs` `PASS(chromium)`；agent 建立的会话标注 `NOT_RUN`：线上 `SessionInfo` 无建立者字段，页面已支持可选字段。Stitch `80efa73c…`）
+- 设备列表的「终端」先打开会话选择：列出这台设备上的终端会话（名称、已连接的客户端数，agent 建立的会话标出 agent），点一项即进入该会话；也可以输入新会话名打开（不存在即新建，名称规则与 `nexus ssh <设备> --session` 相同），默认建议 `main`。
+- 没有会话时显示“这台设备上还没有会话，打开即新建 main”；读不到会话列表（对方版本较旧、无权列出、连不上）时说明原因，仍可直接打开 `main` 或输入名称。
+- 进入会话的权限仍按 R30（通行密钥的终端授权），没有授权时进入失败并说明，不因能列出会话而放宽。终端页标题显示“设备 / 会话”。
+
+### R171 网页节点的 agent 收件箱
+- 状态：已实现（协议 19.26。`crates/nexus-cli/tests/web_inbox.rs` `PASS(sim)`、`PASS(real)`；旧版本退回 `nexus-web-core` 单元 `PASS`，与旧二进制混跑 `NOT_RUN`；`tools/web-e2e/inbox.mjs` 手机视口 `PASS(chromium)`；真机 `NOT_RUN`。Stitch `ab542ad5…`）
+- 登录后的网页门户有「收件箱」，与 R140 内容一致：各设备的待审批单（仍可放行一次、放行 10 分钟、拒绝并写说明）、待回答的问题、agent 正在运行的终端会话、最近的结局（单次放行、限时放行、拒绝、超时、取消、已回答）。连不上的设备、版本较旧的设备分别列出。
+- 可见范围按这把通行密钥的授权逐台设备判定：有该设备 `approval.*` 授权才看到它的待审批单、问题和最近结局；能列出该设备终端会话的授权才看到它的 agent 会话。都没有时那台设备不出现；整页都没有审批授权时说明“这把通行密钥没有审批授权，只显示 agent 会话”。需本人签名的单子（R137）只显示，不给放行按钮，说明要在签名审批设备上放行；手机传感器的按次单（R141）不出现。
+- agent 会话可以只读查看（不发按键、不改尺寸，可随时停止）、进入终端（按 R30 授权）或结束（先确认“结束会话 X？此操作记入审计”）。结束、裁决都记入目标设备审计。agent 凭据仍不能读收件箱（R99）。
+- 目标设备版本较旧、不接受网页登录读收件箱时，退回只显示该设备的待审批单与问题，并标为“版本较旧”。
 
 ### R176 Android 通知栏内容：标题即状态、点名在线设备、锁屏隐藏设备名、统一图标
 - 状态：已实现（文案纯函数 `PASS(sim)`；外壳本地 `javac`/`aapt2` 通过，AOSP 回归由 CI 跑；真机 OEM 通知样式 `BLOCKED(real-device)`。见 [需求与验收](docs/feature-points/android-notifications.md)）
