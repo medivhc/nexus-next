@@ -16,6 +16,8 @@ pub struct UnixCtl {
     agent: Option<AgentCredential>,
     /// 命令行的 `--reason`（M12.4）：每个请求都带上它。
     reason: Option<String>,
+    /// 本人入口的数据目录（读连接诊断日志用，R174）。
+    data_dir: Option<PathBuf>,
 }
 
 impl UnixCtl {
@@ -25,12 +27,13 @@ impl UnixCtl {
             None => data_dir.join("ctl.sock"),
             Some(_) => std::env::var_os("NEXUS_AGENT_SOCKET").map(PathBuf::from).unwrap_or_else(|| data_dir.join("agent.sock")),
         };
-        Self { socket, agent, reason: None }
+        let data_dir = agent.is_none().then(|| data_dir.to_path_buf());
+        Self { socket, agent, reason: None, data_dir }
     }
 
     /// 连接到指定的控制套接字路径（避免依赖进程全局环境变量）。
     pub fn at_socket(socket: PathBuf, agent: Option<AgentCredential>) -> Self {
-        Self { socket, agent, reason: None }
+        Self { socket, agent, reason: None, data_dir: None }
     }
 
     /// 每个请求都带上这条理由（`--reason`，R116）。
@@ -41,6 +44,10 @@ impl UnixCtl {
 }
 
 impl Ctl for UnixCtl {
+    fn diag_log(&self) -> Option<PathBuf> {
+        self.data_dir.as_ref().map(|d| d.join(nexus_fabric::diag::FILE_NAME))
+    }
+
     async fn open(&self, req: CtlRequest) -> io::Result<CtlClient> {
         let mut stream = ctl_endpoint::connect(&self.socket).await?;
         let request = crate::with_reason(req, self.reason.as_deref());

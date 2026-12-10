@@ -473,6 +473,7 @@ const RELAY_PING_TIMEOUT: Duration = Duration::from_millis(1500);
 const RELAY_PING_FAILURES: u32 = 2;
 
 fn health_event(kind: &'static str, url: &RelayUrl, result: &'static str, detail: Option<String>) -> nexus_fabric::FabricEvent {
+    nexus_fabric::diag::emit(kind, nexus_fabric::diag::json!({ "relay": url.to_string(), "result": result, "detail": detail }));
     nexus_fabric::FabricEvent { kind, node: None, path: Some("relay"), candidate: Some(url.to_string()), result, detail }
 }
 

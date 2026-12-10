@@ -3166,6 +3166,20 @@ public class MainActivity extends Activity {
         daemonLogText.setTextIsSelectable(true);
         daemonLogText.setTypeface(Typeface.MONOSPACE);
 
+
+        // R174：连接诊断日志（连上又断开时看这里，并一键分享日志）。放在本页最后：前面的体检与 DNS 探测卡要留在首屏（AOSP 用例按无障碍节点找它们）。
+        LinearLayout connLogCard = makeCard(col);
+        makeText(connLogCard, "r174_card_title", 16, true, COLOR_TEXT).setText("连接诊断日志");
+        makeText(connLogCard, "r174_card_hint", 12, false, COLOR_MUTED).setText(
+            "连上又断开时打开这里：看最近一小时谁断了、为什么，系统是否限制了后台，并分享日志。");
+        LinearLayout connLogRow = new LinearLayout(this);
+        connLogRow.setOrientation(LinearLayout.HORIZONTAL);
+        Button openConnLog = makeActionBtn(connLogRow, "打开诊断日志", COLOR_PRIMARY, Color.WHITE, new View.OnClickListener() {
+            @Override public void onClick(View v) { startActivity(new Intent(MainActivity.this, DiagnosticsActivity.class)); }
+        });
+        openConnLog.setContentDescription("r174_open");
+        connLogCard.addView(connLogRow);
+
         scroll.addView(col);
         return scroll;
     }

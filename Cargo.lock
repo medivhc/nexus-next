@@ -3083,6 +3083,7 @@ dependencies = [
  "ndk-context",
  "nexus-cli",
  "nexus-core-proto",
+ "nexus-fabric",
  "nexus-fabric-iroh",
  "nexus-net-core",
  "nexus-runtime",
@@ -3179,6 +3180,7 @@ dependencies = [
  "nexus-core-proto",
  "nexus-wire",
  "serde",
+ "serde_json",
  "tokio",
 ]
 
@@ -3206,6 +3208,7 @@ dependencies = [
  "rcgen",
  "rustls",
  "rustls-pki-types",
+ "serde_json",
  "sha2 0.10.9",
  "tokio",
  "tokio-rustls",

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 长按应用图标的快捷方式（R174）：直接打开诊断日志页。 -->
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="diagnostics"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/diag_short"
+        android:shortcutLongLabel="@string/diag_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="link.bewith.nexus"
+            android:targetClass="link.bewith.nexus.DiagnosticsActivity" />
+    </shortcut>
+</shortcuts>

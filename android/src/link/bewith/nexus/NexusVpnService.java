@@ -257,6 +257,8 @@ public class NexusVpnService extends VpnService {
     private volatile boolean hadNetwork;
     private volatile boolean networkBack;
     private Runnable pendingRestart;
+    /** 上次记进诊断日志的网络概况（R174）：变化时才记。 */
+    private volatile String lastNetworkSummary = "";
 
     private static final class CaptureState {
         final boolean full;
@@ -285,6 +287,8 @@ public class NexusVpnService extends VpnService {
     @Override
     public synchronized int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
+        ShellDiag.event(this, "service.start_command", "action", action, "sticky_restart", intent == null,
+            "tun_up", tun != null, "flags", flags);
         if (ACTION_CHECK_ENROLLMENT.equals(action)) {
             return checkEnrollmentPolicy(intent, startId);
         }
@@ -543,10 +547,14 @@ public class NexusVpnService extends VpnService {
             policyNotices.start();
             startStatus();
             Log.i(TAG, "已启动：" + name);
+            ShellDiag.event(this, "vpn.started", "relay", relay, "discovery", discovery, "rendezvous", rendezvous,
+                "power_mode", powerMode, "full_capture", capture.full, "strict_apps", capture.strictApps,
+                "bypass_apps", capture.bypass.size());
             return true;
         } catch (IOException | JSONException | PackageManager.NameNotFoundException | RuntimeException e) {
             startError = e.getMessage() == null ? "无法启动 VPN" : e.getMessage();
             Log.e(TAG, "无法启动", e);
+            ShellDiag.event(this, "vpn.start_failed", "error", String.valueOf(e));
             shutdown();
             return false;
         }
@@ -601,6 +609,7 @@ public class NexusVpnService extends VpnService {
         // Android's seamless handover leaves the previous interface in place
         // if establish fails, and switches routing directly to the replacement otherwise.
         ParcelFileDescriptor fd = b.establish();
+        ShellDiag.event(this, "vpn.establish", "ok", fd != null, "full_capture", fullCapture);
         if (fd == null) {
             throw new IllegalStateException("系统没有授予 VPN 权限");
         }
@@ -930,8 +939,37 @@ public class NexusVpnService extends VpnService {
     }
 
     @Override
+    public void onCreate() {
+        super.onCreate();
+        ShellDiag.event(this, "service.create", "pid", android.os.Process.myPid());
+        ShellDiag.recordExitReasons(this);
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level >= TRIM_MEMORY_RUNNING_LOW) {
+            ShellDiag.event(this, "service.trim_memory", "level", level);
+        }
+    }
+
+    @Override
+    public void onLowMemory() {
+        super.onLowMemory();
+        ShellDiag.event(this, "service.low_memory");
+    }
+
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        super.onTaskRemoved(rootIntent);
+        // 用户从最近任务里划掉应用：部分厂商系统会随后结束整个进程。
+        ShellDiag.event(this, "service.task_removed");
+    }
+
+    @Override
     public void onRevoke() {
         // 另一个 VPN 接管或用户在系统里断开：不再自动启动（R147）。
+        ShellDiag.event(this, "vpn.revoked", "hint", "系统收回了 VPN：另一个 VPN 应用接管，或在系统设置里断开了");
         settings(this).edit().putBoolean(VPN_ENABLED, false).apply();
         shutdown();
         super.onRevoke();
@@ -939,6 +977,7 @@ public class NexusVpnService extends VpnService {
 
     @Override
     public void onDestroy() {
+        ShellDiag.event(this, "service.destroy", "user_enabled", settings(this).getBoolean(VPN_ENABLED, true));
         shutdown();
         synchronized (this) {
             if (statusThread != null) {
@@ -1308,6 +1347,12 @@ public class NexusVpnService extends VpnService {
         return PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_IMMUTABLE);
     }
 
+    /** 诊断日志页（R174）。 */
+    private PendingIntent openDiagnostics() {
+        Intent open = new Intent(this, DiagnosticsActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        return PendingIntent.getActivity(this, 3, open, PendingIntent.FLAG_IMMUTABLE);
+    }
+
     private Notification statusNotification(String text, String level) {
         return new Notification.Builder(this, STATUS_CHANNEL)
             .setContentTitle("Nexus")
@@ -1316,10 +1361,27 @@ public class NexusVpnService extends VpnService {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(openAppFromNotification())
+            .addAction(new Notification.Action.Builder(null, "诊断", openDiagnostics()).build())
             .build();
     }
 
     // ---- R147：真实连接状态与自动恢复 ----
+
+    /** 系统网络概况：每个非 VPN 网络的类型、接口、是否验证可上网、是否计费；调用方持有 ifaces 锁。 */
+    private String networkSummaryLocked() {
+        if (ifaces.isEmpty()) {
+            return "无网络";
+        }
+        java.util.List<String> parts = new java.util.ArrayList<>();
+        for (Map.Entry<Network, String> e : ifaces.entrySet()) {
+            Network n = e.getKey();
+            parts.add(networkTypes.get(n) + ":" + e.getValue()
+                + (Boolean.TRUE.equals(validatedNets.get(n)) ? "" : "(未验证)")
+                + (Boolean.TRUE.equals(meteredNets.get(n)) ? "(计费)" : ""));
+        }
+        java.util.Collections.sort(parts);
+        return android.text.TextUtils.join(",", parts);
+    }
 
     private synchronized void startStatus() {
         if (statusThread == null) {
@@ -1358,8 +1420,14 @@ public class NexusVpnService extends VpnService {
     /** 网络回调之后：网络从无到有时记下，下一次刷新按“网络恢复”处理（马上重试，退避清零）。 */
     private void onNetworkEvent() {
         boolean now;
+        String summary;
         synchronized (ifaces) {
             now = !ifaces.isEmpty();
+            summary = networkSummaryLocked();
+        }
+        if (!summary.equals(lastNetworkSummary)) {
+            ShellDiag.event(this, "network", "from", lastNetworkSummary, "to", summary);
+            lastNetworkSummary = summary;
         }
         if (now && !hadNetwork) {
             networkBack = true;
@@ -1448,6 +1516,10 @@ public class NexusVpnService extends VpnService {
         if ("connected".equals(state) || "not_joined".equals(state)) {
             reconnectAttempt = 0;
         }
+        if (!state.equals(lastState)) {
+            ShellDiag.event(this, "vpn.state", "from", lastState, "to", state, "runtime", view.optString("runtime"),
+                "online", view.optInt("online"), "others", view.optInt("others"), "text", view.optString("text"));
+        }
         lastState = state;
         String text = view.optString("text");
         if (!text.equals(lastText)) {
@@ -1468,6 +1540,7 @@ public class NexusVpnService extends VpnService {
                 .setSmallIcon(android.R.drawable.stat_sys_warning)
                 .setAutoCancel(true)
                 .setContentIntent(openAppFromNotification())
+                .addAction(new Notification.Action.Builder(null, "诊断", openDiagnostics()).build())
                 .build());
         } else if ("connected".equals(state)) {
             nm.cancel(ALERT_ID);
@@ -1504,9 +1577,11 @@ public class NexusVpnService extends VpnService {
         reconnectAttempt++;
         try {
             Log.i(TAG, "重启核心运行时（第 " + reconnectAttempt + " 次）");
+            ShellDiag.event(this, "runtime.restart", "attempt", reconnectAttempt);
             startCaptureRuntime();
         } catch (IOException | RuntimeException e) {
             Log.w(TAG, "重启核心运行时失败", e);
+            ShellDiag.event(this, "runtime.restart_failed", "attempt", reconnectAttempt, "error", String.valueOf(e));
         }
         requestStatus("tick", 2000);
     }
