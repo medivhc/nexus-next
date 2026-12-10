@@ -230,8 +230,10 @@ pub trait Transport {
     }
     /// 推送唤醒（R136）：向 UnifiedPush 推送地址 POST 一段不透明的唤醒内容，返回 HTTP 状态码。
     /// 只带 `TTL`、`Urgency: high` 和内容类型，不带 User-Agent 或任何本机信息。不支持的传输返回 `Unsupported`。
-    fn push_post(&self, endpoint: &str, body: Vec<u8>) -> impl Future<Output = io::Result<u16>> {
-        let _ = (endpoint, body);
+    /// `headers` 是另加的请求头（网页推送 R173 的 `Content-Encoding: aes128gcm` 与 `Authorization: vapid …`），
+    /// UnifiedPush 唤醒时为空。
+    fn push_post(&self, endpoint: &str, headers: Vec<(String, String)>, body: Vec<u8>) -> impl Future<Output = io::Result<u16>> {
+        let _ = (endpoint, headers, body);
         std::future::ready(Err(io::Error::new(io::ErrorKind::Unsupported, "这个传输不能发推送")))
     }
     /// 中继候选池（R127）：按优先级排列的全部可拨号中继。之后本机在其中选 home relay、故障时自动重选，

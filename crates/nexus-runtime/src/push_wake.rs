@@ -35,7 +35,7 @@ pub(crate) const KEY_PUSH_TARGETS: &str = "push-wake-targets-v1";
 /// 本机作为手机的推送设置（推送地址与发给各设备的句柄）。
 pub(crate) const KEY_PUSH_CLIENT: &str = "push-wake-client-v1";
 /// 一次推送的等待上限：推送只是加速，不等太久。
-const PUSH_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const PUSH_TIMEOUT: Duration = Duration::from_secs(10);
 /// 官方推送中继：没有部署。
 pub(crate) const OFFICIAL_RELAY_DEPLOYED: bool = false;
 
@@ -70,6 +70,9 @@ pub(crate) struct PushState {
     last_wake: Option<Timestamp>,
     tx: mpsc::UnboundedSender<Option<NodeId>>,
     rx: Option<mpsc::UnboundedReceiver<Option<NodeId>>>,
+    /// 网页推送（R173）的登记与最近一次结果（按通行密钥凭据与推送地址；结果只在内存里）。
+    pub(crate) web: crate::web_push::WebPushTargets,
+    pub(crate) web_last: HashMap<(Vec<u8>, String), PushDelivery>,
 }
 
 impl PushState {
@@ -83,6 +86,8 @@ impl PushState {
             last_wake: None,
             tx,
             rx: Some(rx),
+            web: load(sys, crate::web_push::KEY_WEB_PUSH)?.unwrap_or_default(),
+            web_last: HashMap::new(),
         })
     }
 }
@@ -131,7 +136,7 @@ pub(crate) fn endpoint_host(endpoint: &str) -> String {
     endpoint_host_of(authority).to_string()
 }
 
-fn valid_handle(handle: &str) -> bool {
+pub(crate) fn valid_handle(handle: &str) -> bool {
     handle.len() == PUSH_HANDLE_LEN && handle.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
@@ -183,6 +188,9 @@ impl<T: Transport, S: System> Node<T, S> {
 
     /// 节点间的推送登记请求（19.25）。只接受设备身份，且须是本机的审批设备。
     pub(crate) fn handle_push_rpc(&self, roster: &Roster, peer: NodeId, principal: &Principal, body: &Request) -> Option<Response> {
+        if let Some(resp) = self.handle_web_push_rpc(roster, peer, principal, body) {
+            return Some(resp);
+        }
         let register = match body {
             Request::PushWakeRegister { endpoint, handle } => Some((endpoint, handle)),
             Request::PushWakeUnregister => None,
@@ -236,7 +244,8 @@ impl<T: Transport, S: System> Node<T, S> {
     /// 有新的审批单或问题：唤醒登记了推送的审批设备（`only` 有值时只唤醒那一台）。不等结果。
     pub(crate) fn push_wake_notify(&self, only: Option<NodeId>) {
         let st = self.push_wake.borrow();
-        if !st.targets.records.is_empty() {
+        // 网页推送（R173）没有“只推给某台设备”：`--to` 某台设备的问题不推给网页。
+        if !st.targets.records.is_empty() || (only.is_none() && !st.web.records.is_empty()) {
             let _ = st.tx.send(only);
         }
     }
@@ -271,7 +280,7 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     async fn push_deliver(&self, record: PushRecord) {
-        let sent = tokio::time::timeout(PUSH_TIMEOUT, self.transport.push_post(&record.endpoint, record.handle.clone().into_bytes())).await;
+        let sent = tokio::time::timeout(PUSH_TIMEOUT, self.transport.push_post(&record.endpoint, Vec::new(), record.handle.clone().into_bytes())).await;
         let host = endpoint_host(&record.endpoint);
         let (ok, detail, gone) = match sent {
             Ok(Ok(status)) if (200..300).contains(&status) => (true, format!("推送中继 {host} 已接收（HTTP {status}）"), false),
@@ -303,14 +312,22 @@ impl<T: Transport, S: System> Node<T, S> {
     /// 常驻任务：把唤醒请求变成推送（并发，互不等待）。
     pub(crate) async fn follow_push_wakes(&self) {
         let Some(mut rx) = self.push_wake.borrow_mut().rx.take() else { return };
+        let mut epoch = self.roster_epoch.subscribe();
         let mut running: FuturesUnordered<Task<'_>> = FuturesUnordered::new();
         loop {
             tokio::select! {
                 Some(()) = running.next(), if !running.is_empty() => {}
+                // 名册变化（通行密钥吊销、授权变化）：网页推送的登记随之删除（R173）。
+                Ok(()) = epoch.changed() => self.web_push_prune(),
                 job = rx.recv() => match job {
                     Some(only) => {
                         for record in self.push_due(only) {
                             running.push(Box::pin(self.push_deliver(record)));
+                        }
+                        if only.is_none() {
+                            for record in self.web_push_due() {
+                                running.push(Box::pin(self.web_push_deliver(record)));
+                            }
                         }
                     }
                     None => return,
@@ -465,7 +482,10 @@ impl<T: Transport, S: System> Node<T, S> {
                 last: st.last.get(&r.device).cloned(),
             })
             .collect();
+        drop(st);
+        targets.extend(self.web_push_targets());
         targets.sort_by(|a, b| a.device.cmp(&b.device));
+        let st = self.push_wake.borrow();
         let mut approvers_without_push = Vec::new();
         if let Some(roster) = &roster {
             let approvers = self.approvals.borrow().config.approvers.clone();
