@@ -6,6 +6,7 @@ import { LocalShares } from "./LocalShares";
 import { LocalServicePublish } from "./LocalServicePublish";
 import { milliseconds, observationTime, pathKind, ServiceDiagnostics } from "./shared/ServiceDiagnostics";
 import { RouteEditor } from "./RouteEditor";
+import { AppRoutingPanel } from "./AppRoutingPanel";
 import { RoutePrediction } from "./RoutePrediction";
 import { DnsPanel } from "./DnsPanel";
 import { EnrollmentPanel } from "./EnrollmentPanel";
@@ -26,13 +27,13 @@ import { Response, useRequest } from "./shared/request";
 import { BrandMark, NavIcon, ThemeToggle } from "./shared/ui";
 import { useTheme } from "./theme";
 
-type Tab = "overview" | "devices" | "terminal" | "managed" | "enrollment" | "connectivity" | "proxy" | "flows" | "rules" | "dns" | "vault" | "questions" | "recovery" | "inbox" | "signed" | "network" | "sensors";
+type Tab = "overview" | "devices" | "terminal" | "managed" | "enrollment" | "connectivity" | "proxy" | "flows" | "rules" | "dns" | "vault" | "questions" | "recovery" | "inbox" | "signed" | "network" | "sensors" | "apps";
 type Section = { title: string; pages: { id: Tab; title: string }[] };
 // R163：七大分区（docs/design/DESIGN.md §5.1），页面按钮名称沿用旧标签页。
 const sections: Section[] = [
   { title: "总览与拓扑", pages: [{ id: "overview", title: "总览与拓扑" }] },
   { title: "设备与服务", pages: [{ id: "devices", title: "设备与服务" }, { id: "terminal", title: "终端" }] },
-  { title: "路由与分流", pages: [{ id: "rules", title: "规则诊断" }, { id: "dns", title: "DNS 规则" }, { id: "proxy", title: "代理订阅" }] },
+  { title: "路由与分流", pages: [{ id: "rules", title: "规则诊断" }, { id: "apps", title: "应用分流" }, { id: "dns", title: "DNS 规则" }, { id: "proxy", title: "代理订阅" }] },
   { title: "连接与诊断", pages: [{ id: "flows", title: "实际连接" }] },
   { title: "跨节点管理", pages: [{ id: "managed", title: "跨节点管理" }] },
   { title: "安全与凭据", pages: [{ id: "enrollment", title: "入网审批" }, { id: "inbox", title: "收件箱" }, { id: "questions", title: "agent 提问" }, { id: "signed", title: "签名审批" }, { id: "sensors", title: "手机传感器" }, { id: "vault", title: "Vault" }, { id: "recovery", title: "恢复分片" }] },
@@ -107,6 +108,7 @@ function initialTab(): Tab {
     case "#recovery": return "recovery";
     case "#inbox": return "inbox";
     case "#signed-approval": return "signed";
+    case "#app-routing": return "apps";
     default: return "overview";
   }
 }
@@ -240,6 +242,7 @@ export function App() {
         {visited.has("flows") && <div hidden={tab !== "flows"}><Flows refresh={refresh} active={tab === "flows"} onDoctor={() => selectTab("connectivity")} /></div>}
         {visited.has("dns") && <div hidden={tab !== "dns"}><DnsPanel refresh={refresh} /></div>}
         {visited.has("rules") && <div hidden={tab !== "rules"}><Rules /></div>}
+        {visited.has("apps") && <div hidden={tab !== "apps"}><AppRoutingPanel refresh={refresh} /></div>}
         {visited.has("vault") && <div hidden={tab !== "vault"}><VaultPanel refresh={refresh} /></div>}
         {visited.has("inbox") && <div hidden={tab !== "inbox"}><InboxPanel refresh={refresh} active={tab === "inbox"} /></div>}
         {visited.has("sensors") && <div hidden={tab !== "sensors"}><SensorsPanel refresh={refresh} /></div>}

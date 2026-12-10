@@ -3,7 +3,7 @@
 把一个人的所有设备组成一个整体，让这个人和他的 agent 用同一套身份使用其中任何一台设备上的终端、服务、网络和文件。
 每台设备运行一个常驻程序；设备之间按名字互相访问，不需要配地址、端口或 SSH 密钥。
 
-**用法见 [用户手册](docs/manual.md)。**
+**用法见 [用户手册](docs/manual.md)。** 让 AI agent 代你安装：把 [docs/install-for-agents.md](docs/install-for-agents.md) 交给它。
 
 ## 现在能做什么
 
@@ -58,6 +58,7 @@ nexus ssh-config >> ~/.ssh/config        # 之后 ssh/scp/git 用 home.nexus
 | 文档 | 内容 |
 | --- | --- |
 | [docs/manual.md](docs/manual.md) | 用户手册：怎么工作、从零开始的三台设备、所有命令、维护和排查 |
+| [docs/install-for-agents.md](docs/install-for-agents.md) | 给 AI agent 的安装手册：各系统的下载→校验→安装→常驻→建网/加入→验证，含失败分支与需要本人的步骤 |
 | [FEATURES.md](FEATURES.md) | 需求（共 137 条：R00–R112、R114–R135、R142–R143）和权威实现状态 |
 | [docs/requirements-matrix.md](docs/requirements-matrix.md) | 137 条需求的 Issue、PR 和环境验收追踪快照 |
 | [apps/nexus-management/README.md](apps/nexus-management/README.md) | 跨平台本机管理界面（桌面 Tauri 与 Android WebView，含设备/服务/入网审批/连接/规则） |

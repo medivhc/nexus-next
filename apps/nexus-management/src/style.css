@@ -1704,3 +1704,16 @@ details .field {
 .mobile-pane-nav { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
 .mobile-pane-nav button { min-height: 44px; padding: 6px 10px; }
 .mobile-pane-nav button[aria-current="page"] { border-color: var(--accent); font-weight: 700; }
+
+/* R177：应用分流（与 Android R168 同一套交互）。 */
+.app-routing { display: grid; gap: 16px; }
+.app-routing .data-table { width: 100%; border-collapse: collapse; }
+.app-routing .data-table th, .app-routing .data-table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border, rgba(15, 23, 42, 0.08)); overflow-wrap: anywhere; }
+.app-routing .plain-list { list-style: none; padding: 0; margin: 8px 0; display: grid; gap: 8px; }
+.app-routing-drawer { border-left: 3px solid var(--primary, #0071e3); }
+.app-routing-drawer fieldset { border: 0; padding: 0; margin: 0; display: grid; gap: 10px; }
+@media (min-width: 1100px) {
+  .app-routing { grid-template-columns: minmax(0, 1fr) 360px; align-items: start; }
+  .app-routing > section[aria-label="SOCKS5 上游"] { grid-column: 1; }
+  .app-routing-drawer { grid-column: 2; grid-row: 1 / span 2; position: sticky; top: 16px; }
+}

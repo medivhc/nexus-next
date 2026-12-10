@@ -158,6 +158,10 @@ pub enum Request {
     ManagedGrantSet { device: String, scopes: Vec<ManagementScope> },
     RouteDefault {},
     ProxyEngineStatus {},
+    /// R175：本机的 SOCKS5 上游名单；先测试通过才加入，应用只能选用通过的。
+    Socks5Upstreams {},
+    Socks5UpstreamTest { address: String, add: bool },
+    Socks5UpstreamRemove { address: String },
     ProxyEngineImport {
         url: Option<String>,
         yaml: Option<String>,
@@ -317,6 +321,11 @@ pub async fn query<C: Ctl>(ctl: &C, request: Request) -> Result<Value, Error> {
 
 pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: Request) -> Result<Value, Error> {
     match request {
+        Request::Socks5Upstreams {} => return Ok(crate::management_socks5::list(data_dir)),
+        Request::Socks5UpstreamTest { address, add } => {
+            return crate::management_socks5::test(data_dir, address, add).await
+        }
+        Request::Socks5UpstreamRemove { address } => return crate::management_socks5::remove(data_dir, &address),
         Request::ProxyEngineStatus {} => {
             let view = crate::proxy_engine::status(data_dir);
             return serde_json::to_value(view).map_err(|_| Error::new("internal", "无法编码代理引擎状态"));
@@ -875,6 +884,9 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
         }
         Request::ConnectivityReachability {} => CtlRequest::Connectivity(ConnectivityCtl::Reachability),
         Request::ProxyEngineStatus {}
+        | Request::Socks5Upstreams {}
+        | Request::Socks5UpstreamTest { .. }
+        | Request::Socks5UpstreamRemove { .. }
         | Request::ProxyEngineImport { .. }
         | Request::ProxyEngineToggle { .. }
         | Request::ProxyEngineGroups {}

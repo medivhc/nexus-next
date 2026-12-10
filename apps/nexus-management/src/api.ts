@@ -669,6 +669,12 @@ type Commands = {
   discovery_status: { args: {}; result: DiscoveryConfig };
   discovery_migrate: { args: { url: string; pinned_ca_sha256?: string | null }; result: DiscoveryConfig };
   proxy_engine_status: { args: {}; result: ProxyEngineStatus };
+  socks5_upstreams: { args: {}; result: Socks5UpstreamList };
+  socks5_upstream_test: {
+    args: { address: string; add: boolean };
+    result: Socks5UpstreamList & { address: string; ok: boolean; error: string | null };
+  };
+  socks5_upstream_remove: { args: { address: string }; result: Socks5UpstreamList };
   proxy_engine_import: {
     args: { url?: string | null; yaml?: string | null; name?: string | null; user_agent?: string | null };
     result: ProxyEngineImportResult;
@@ -1001,4 +1007,18 @@ export interface SensorStatus {
   kinds: SensorKindStatus[];
   hostOnline: boolean;
   active: { id: string; kind: SensorKindName; maxMs: number; agent: string; via: string; taken: boolean } | null;
+}
+
+/** R175：本机的 SOCKS5 上游名单（先测试通过才加入）。 */
+export interface Socks5Upstream {
+  address: string;
+  ok: boolean;
+  /** 最近一次测试时间（毫秒）；0 表示还没测过。 */
+  checkedAt: number;
+  error: string;
+}
+
+export interface Socks5UpstreamList {
+  upstreams: Socks5Upstream[];
+  probeTarget: string;
 }
