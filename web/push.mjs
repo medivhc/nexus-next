@@ -213,6 +213,7 @@ export function mountPush(doc, root, api) {
   root.append(head, hint, summary, list, warn);
 
   let busy = false;
+  let lastError = "";
   const setOn = (on) => toggle.setAttribute("aria-checked", on ? "true" : "false");
   const showResults = (results) => {
     list.textContent = "";
@@ -231,10 +232,13 @@ export function mountPush(doc, root, api) {
     const s = pushSupport(api.env());
     hint.hidden = s.state !== "ios-home" && s.state !== "unsupported";
     hint.textContent = hint.hidden ? "" : s.message;
-    warn.hidden = s.state !== "denied";
-    warn.textContent = warn.hidden ? "" : s.message;
+    // 上一次打开失败的说明（权限被拒或别的原因）一直显示到下一次操作；否则按浏览器的权限状态说明。
+    const text = lastError || (s.state === "denied" ? s.message : "");
+    warn.hidden = !text;
+    warn.textContent = text;
     toggle.disabled = busy || s.state === "ios-home" || s.state === "unsupported";
     root.dataset.state = s.state;
+    if (lastError === DENIED_HELP) root.dataset.state = "denied";
     return s;
   };
   async function refresh() {
@@ -246,6 +250,7 @@ export function mountPush(doc, root, api) {
     const on = toggle.getAttribute("aria-checked") === "true";
     busy = true;
     toggle.disabled = true;
+    lastError = "";
     warn.hidden = true;
     root.dataset.busy = "true";
     try {
@@ -261,13 +266,11 @@ export function mountPush(doc, root, api) {
       }
     } catch (e) {
       setOn(false);
-      warn.hidden = false;
-      warn.textContent = e && e.denied ? DENIED_HELP : `没能打开推送通知：${e && e.message ? e.message : e}`;
+      lastError = e && e.denied ? DENIED_HELP : `没能打开推送通知：${e && e.message ? e.message : e}`;
     } finally {
       busy = false;
       delete root.dataset.busy;
       showSupport();
-      if (!warn.hidden && toggle.getAttribute("aria-checked") === "false" && api.env().permission === "denied") root.dataset.state = "denied";
     }
   };
   refresh();

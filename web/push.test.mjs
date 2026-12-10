@@ -224,3 +224,23 @@ test("卡片：iPhone 未添加到主屏幕时开关不可用并提示；权限�
   assert.equal(denied.dataset.state, "denied");
   assert.equal(denied.find("push-switch").getAttribute("aria-checked"), "false");
 });
+
+test("卡片：打开失败的说明一直显示到下一次操作（浏览器权限状态没变时也是）", async () => {
+  const root = new FakeEl("div");
+  let fail = true;
+  mountPush(doc, root, {
+    env: () => ({ ...full, ua: CHROME }),
+    devices: () => ["home"],
+    isOn: async () => false,
+    enable: async () => { if (fail) { const e = new Error(DENIED_HELP); e.denied = true; throw e; } return { results: [parseResult("home", "registered")] }; },
+    disable: async () => {},
+  });
+  await tick();
+  await root.find("push-switch").onclick();
+  assert.equal(root.find("push-denied").hidden, false);
+  assert.equal(root.dataset.state, "denied");
+  fail = false;
+  await root.find("push-switch").onclick();
+  assert.equal(root.find("push-denied").hidden, true);
+  assert.equal(root.find("push-switch").getAttribute("aria-checked"), "true");
+});
