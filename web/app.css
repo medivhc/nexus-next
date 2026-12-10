@@ -41,7 +41,7 @@ header { position: sticky; top: 0; z-index: 20; display: flex; gap: 12px; align-
 .brand { display: flex; align-items: center; gap: 10px; font-weight: 650; letter-spacing: -.02em; font-size: 17px; flex: none; }
 .brand-mark { display: grid; place-items: center; width: 30px; height: 30px; border-radius: 9px; background: var(--action); color: #fff; font-size: 15px; font-weight: 700; }
 .path-badge { flex: none; display: none; padding: 4px 12px; border-radius: 999px; border: 1px solid var(--border); background: var(--glass); color: var(--muted); font-size: 12px; }
-#who { display: flex; align-items: center; gap: 8px; min-width: 0; margin-left: auto; color: var(--muted); font-size: 13px; white-space: nowrap; }
+#who { display: flex; align-items: center; gap: 8px; min-width: 0; overflow: hidden; text-overflow: ellipsis; margin-left: auto; color: var(--muted); font-size: 13px; white-space: nowrap; }
 #who:empty { display: none; }
 .who-label { padding: 3px 10px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); font: 550 12px/16px var(--mono); overflow: hidden; text-overflow: ellipsis; max-width: 12em; }
 #expiry { font: 500 12.5px/18px var(--mono); font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; }
