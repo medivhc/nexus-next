@@ -1510,9 +1510,11 @@ impl Endpoint {
 
     /// Returns the proxy that HTTP(S) traffic is sent through, if any.
     ///
-    /// The pkarr publisher and resolver send their HTTP requests through it.
+    /// A companion diagnostic endpoint can copy the effective setting rather than
+    /// reading the process environment again. The URL may include credentials;
+    /// do not serialize it into diagnostics or print it.
     #[cfg(not(wasm_browser))]
-    pub(crate) fn proxy_url(&self) -> Option<&Url> {
+    pub fn proxy_url(&self) -> Option<&Url> {
         self.inner.proxy_url.as_ref()
     }
 
