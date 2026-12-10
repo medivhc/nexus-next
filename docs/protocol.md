@@ -177,6 +177,30 @@ M7.1 起，同一协议主版本内的任何两个版本互相连得上（R65）
 去掉原来在同一序号上的占位 `Request::WasmPad11`、`Response::WasmPad7`：网页节点上各变体的序号与编码不变，常驻设备一侧没有变化。
 没有新的 fixtures（编码不变）。
 
+### 19.27：网页通行密钥签名审批（R172）
+
+请求末尾（`WasmPad19` 之后，网页节点也编译）追加 `WebSignerStatus`、`WebSignPrepare(WebSignPurpose)`、
+`WebSignerEnroll { signed_at, not_after, assertion: WebAuthnAssertion }`、`WebSignerRemove` 与
+`ApprovalDecideWebSigned { id, decision, signed_at, not_after, assertion }`；回应末尾（`WasmPad8` 之后）追加
+`WebSigner { enrolled: bool }` 与 `WebSignChallenge { signed_at, not_after, challenge: Vec<u8> }`。`WebSignPurpose` 是 `Enroll` 或
+`Verdict { id, decision }`。编码见 `crates/nexus-wire/tests/fixtures/19.27.txt`。
+五个请求只接受网页登录（`Principal::Web`）；设备与 agent 凭据回应 `Denied`（agent 照旧记审计，CLI 退出码 105）。资格：`WebSignerStatus`、
+`WebSignPrepare` 同 `ApprovalList`（`approval.list@<本机>`），其余同 `ApprovalDecide`（`approval.decide@<本机>`）。
+签名器是这次登录的通行密钥（凭据编号），公钥与依赖方取自当前名册里管理设备签过名的登记（被撤销即失效，`approval signer ls` 也不再列出）。
+目标设备按自己的时钟定 `signed_at`，有效期 2 分钟（`not_after`），时间窗规则与 R137 设备签名相同：
+- 登记挑战 = SHA-256(`nexus/v1/web-signer-enroll\0` ‖ 规范编码 {目标设备, 浏览器临时身份, 凭据编号, signed_at, not_after})；
+- 裁决挑战 = SHA-256(`VerdictStatement::message()`)，其中签名者是浏览器这次的临时身份，其余字段由目标设备按自己的待审批单重建。
+浏览器对挑战做 `navigator.credentials.get`（只允许这次登录的凭据、`userVerification: "required"`），把断言原样交回。目标设备核对：
+`clientDataJSON.type = webauthn.get`、挑战、站点与名册登记的依赖方一致、非跨站、UP 与 **UV** 标志、ES256 签名（authenticatorData ‖ SHA-256(clientDataJSON)），
+以及签名计数严格大于上次接受的值（一直为 0 的认证器允许保持 0）。任何一项不过回应 `Denied`（原因写在说明里），审批单不变，记审计
+（`approval.signer.enroll` 或 `approval.decide`，原因 `bad_approval_signature`；未登记的通行密钥为 `signer_not_enrolled`，取挑战时就拒绝）。
+通过后签名裁决按 R137 的签名裁决执行（限时放行同样受上限约束），审计主体是这把通行密钥。只有生效的签名才推进计数。
+登记存放在目标设备本机（`approval-web-signers-v1`），与设备签名审批的登记分开；`nexus approval signer ls` 列出时 `kind` 为 `passkey`，
+`nexus approval signer rm <通行密钥名>` 可在本机移除。已登记的通行密钥用普通 `ApprovalDecide` 拒绝需签名的单子时不需签名（放行仍要）；
+没登记的照旧回 `需要本人签名确认`。
+旧设备（19.26 及更早）回应 `UnsupportedVersion`：网页说明“<设备> 的版本较旧，不支持网页签名审批：需升级该设备”，不退回任何不签名的放行方式。
+网页节点只转发字节、不做密码学计算（WebAssembly 体积预算）。
+
 ### 19.17：多端口服务组（R159）
 
 请求末尾追加 `SvcGroups`（授权同 `SvcList`，即 `node.info`；回应 `SvcGroups(Vec<ServiceGroupInfo>)`，只含调用者有 `svc.connect@<设备>/svc/<组>` 的组，不含发布方本机地址）、

@@ -970,6 +970,77 @@ impl Browser {
         on_node!(node, n => n.question_answer(device, id, reply.clone()).await)
     }
 
+    /// 这把通行密钥是否已登记为 `device` 的签名审批设备（R172）。
+    pub async fn signer_status(&self, device: &str) -> Result<bool, nexus_wire::WireError> {
+        let node = self.node();
+        on_node!(node, n => n.signer_status(device).await)
+    }
+
+    /// 向 `device` 取一个网页签名挑战（R172）。
+    pub async fn sign_prepare(
+        &self,
+        device: &str,
+        purpose: nexus_wire::WebSignPurpose,
+    ) -> Result<nexus_web_core::WebSignChallenge, nexus_wire::WireError> {
+        let node = self.node();
+        on_node!(node, n => n.sign_prepare(device, purpose.clone()).await)
+    }
+
+    /// 交回一份登记断言（R172）。
+    pub async fn signer_enroll_with(
+        &self,
+        device: &str,
+        c: &nexus_web_core::WebSignChallenge,
+        assertion: nexus_core_proto::webauthn::WebAuthnAssertion,
+    ) -> Result<(), nexus_wire::WireError> {
+        let node = self.node();
+        on_node!(node, n => n.signer_enroll(device, c, assertion.clone()).await)
+    }
+
+    /// 取挑战、用 `auth` 做断言、登记（R172），和页面上的「登记这把通行密钥」相同。
+    pub async fn signer_enroll(
+        &self,
+        device: &str,
+        auth: &mut nexus_core_proto::webauthn::soft::SoftAuthenticator,
+    ) -> Result<(), nexus_wire::WireError> {
+        let c = self.sign_prepare(device, nexus_wire::WebSignPurpose::Enroll).await?;
+        let assertion = auth.sign(&c.challenge);
+        self.signer_enroll_with(device, &c, assertion).await
+    }
+
+    /// 取消登记（R172）。
+    pub async fn signer_remove(&self, device: &str) -> Result<(), nexus_wire::WireError> {
+        let node = self.node();
+        on_node!(node, n => n.signer_remove(device).await)
+    }
+
+    /// 交回一份签名裁决（R172）。
+    pub async fn approval_decide_web_signed(
+        &self,
+        device: &str,
+        id: &str,
+        decision: nexus_core_proto::approval::Decision,
+        c: &nexus_web_core::WebSignChallenge,
+        assertion: nexus_core_proto::webauthn::WebAuthnAssertion,
+    ) -> Result<nexus_core_proto::approval::Resolution, nexus_wire::WireError> {
+        let node = self.node();
+        on_node!(node, n => n.approval_decide_web_signed(device, id, decision.clone(), c, assertion.clone()).await)
+    }
+
+    /// 取挑战、用 `auth` 签名、提交裁决（R172），和页面上的「用通行密钥签名放行」相同。
+    pub async fn sign_decide(
+        &self,
+        device: &str,
+        id: &str,
+        decision: nexus_core_proto::approval::Decision,
+        auth: &mut nexus_core_proto::webauthn::soft::SoftAuthenticator,
+    ) -> Result<nexus_core_proto::approval::Resolution, nexus_wire::WireError> {
+        let purpose = nexus_wire::WebSignPurpose::Verdict { id: id.to_string(), decision: decision.clone() };
+        let c = self.sign_prepare(device, purpose).await?;
+        let assertion = auth.sign(&c.challenge);
+        self.approval_decide_web_signed(device, id, decision, &c, assertion).await
+    }
+
     /// 网页收件箱（R171）：问遍能看到的设备。
     pub async fn inbox(&self) -> nexus_web_core::WebInbox {
         let node = self.node();

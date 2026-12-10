@@ -567,7 +567,12 @@ fn required_action(body: &Request, node: &str) -> Result<Option<Action>, WireErr
         | Request::ApprovalSignerEnroll(_)
         | Request::ApprovalSignerRemove
         | Request::PushWakeRegister { .. }
-        | Request::PushWakeUnregister => {
+        | Request::PushWakeUnregister
+        | Request::WebSignerStatus
+        | Request::WebSignPrepare(_)
+        | Request::WebSignerEnroll { .. }
+        | Request::WebSignerRemove
+        | Request::ApprovalDecideWebSigned { .. } => {
             return Ok(None)
         }
     };

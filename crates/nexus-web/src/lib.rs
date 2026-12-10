@@ -236,6 +236,25 @@ pub struct Session {
     hardware_stop: RefCell<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
+/// 调用页面的 `sign(challenge)`（R172），把结果换成 WebAuthn 断言。页面的错误（例如用户取消）原样交回，页面按 `name` 判断。
+async fn js_sign(sign: &Function, challenge: &[u8]) -> Result<WebAuthnAssertion, JsValue> {
+    let promise = sign.call1(&JsValue::NULL, &js_sys::Uint8Array::from(challenge))?;
+    let v = wasm_bindgen_futures::JsFuture::from(js_sys::Promise::resolve(&promise)).await?;
+    let bytes = |key: &str| -> Result<Vec<u8>, JsValue> {
+        let d = js_field(&v, key);
+        if d.is_undefined() || d.is_null() {
+            return Err(JsError::new(&format!("通行密钥断言缺少 {key}")).into());
+        }
+        Ok(js_sys::Uint8Array::new(&d).to_vec())
+    };
+    Ok(WebAuthnAssertion {
+        credential_id: bytes("credential_id")?,
+        client_data_json: bytes("client_data_json")?,
+        authenticator_data: bytes("authenticator_data")?,
+        signature: bytes("signature")?,
+    })
+}
+
 /// 由页面提供的硬件采集：调用页面给的 `capture(kind)`，它返回 Promise。
 struct JsHardware {
     capture: Function,
@@ -600,6 +619,54 @@ impl Session {
         future_to_promise(async move {
             node.session_kill(&device, &session).await.map_err(js_err)?;
             Ok(JsValue::UNDEFINED)
+        })
+    }
+
+    /// 这把通行密钥是否已登记为 `device` 的签名审批设备（R172）：Promise 的结果是 true / false。
+    /// 旧版本设备的错误说明含“需升级该设备”。
+    pub fn signer_status(&self, device: String) -> js_sys::Promise {
+        let node = self.node.clone();
+        future_to_promise(async move { Ok(JsValue::from_bool(node.signer_status(&device).await.map_err(js_err)?)) })
+    }
+
+    /// 把这把通行密钥登记为 `device` 的签名审批设备（R172）。`sign(challenge)` 由页面提供：对挑战做一次带用户验证的
+    /// `navigator.credentials.get`，返回 Promise，结果有 credential_id、client_data_json、authenticator_data、signature（字节）。
+    /// 验签全在目标设备上。
+    pub fn signer_enroll(&self, device: String, sign: Function) -> js_sys::Promise {
+        let node = self.node.clone();
+        future_to_promise(async move {
+            let c = node.sign_prepare(&device, nexus_wire::WebSignPurpose::Enroll).await.map_err(js_err)?;
+            let assertion = js_sign(&sign, &c.challenge).await?;
+            node.signer_enroll(&device, &c, assertion).await.map_err(js_err)?;
+            Ok(JsValue::UNDEFINED)
+        })
+    }
+
+    /// 取消这把通行密钥在 `device` 上的签名审批登记（R172）。
+    pub fn signer_remove(&self, device: String) -> js_sys::Promise {
+        let node = self.node.clone();
+        future_to_promise(async move {
+            node.signer_remove(&device).await.map_err(js_err)?;
+            Ok(JsValue::UNDEFINED)
+        })
+    }
+
+    /// 用登记的通行密钥签名裁决一张需签名的审批单（R172）：`decision` 是 `once` 或 `ttl`（放行 `ttl_ms` 毫秒），
+    /// `sign` 同 [`Session::signer_enroll`]。Promise 的结果是结局（approved_once、approved_ttl）。
+    pub fn approval_decide_signed(&self, device: String, id: String, decision: String, ttl_ms: f64, sign: Function) -> js_sys::Promise {
+        use nexus_core_proto::approval::Decision;
+        let node = self.node.clone();
+        future_to_promise(async move {
+            let decision = match decision.as_str() {
+                "once" => Decision::Once,
+                "ttl" => Decision::Ttl { ttl_ms: ttl_ms.max(0.0) as u64 },
+                other => return Err(JsError::new(&format!("不认识的签名裁决 {other}")).into()),
+            };
+            let purpose = nexus_wire::WebSignPurpose::Verdict { id: id.clone(), decision: decision.clone() };
+            let c = node.sign_prepare(&device, purpose).await.map_err(js_err)?;
+            let assertion = js_sign(&sign, &c.challenge).await?;
+            let outcome = node.approval_decide_web_signed(&device, &id, decision, &c, assertion).await.map_err(js_err)?;
+            Ok(JsValue::from_str(outcome.kind()))
         })
     }
 

@@ -17,9 +17,10 @@ use nexus_sys::System;
 use nexus_core_proto::approval::Remembered;
 use nexus_core_proto::approval::SignRequirement;
 use nexus_core_proto::signed_approval::{self, SignerEnrollment, VerdictStatement};
+use nexus_core_proto::webauthn::WebAuthnAssertion;
 use nexus_wire::{
     hex_encode, ApprovalInfo, ApprovalInfoV2, ApprovalRuleInfo, CtlResponse, ErrorCode, Request, Response, SignerEnrollResult,
-    SignerInfo, WireError,
+    SignerInfo, WebSignPurpose, WireError,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -29,6 +30,22 @@ use tokio::sync::oneshot;
 pub(crate) const KEY_APPROVAL: &str = "approval-v1";
 /// 本机登记的签名审批设备（R137）。单独存放：旧的审批设置格式不变。
 pub(crate) const KEY_SIGNERS: &str = "approval-signers-v1";
+/// 登记为签名审批设备的网页通行密钥（R172）。单独存放：设备签名审批登记的格式不变。
+pub(crate) const KEY_WEB_SIGNERS: &str = "approval-web-signers-v1";
+/// 网页签名挑战的有效期：取挑战、做一次 Face ID / 指纹、交回，2 分钟足够。
+const WEB_SIGN_VALIDITY_MS: u64 = 2 * 60 * 1000;
+
+/// 一把登记为签名审批设备的网页通行密钥（R172）。它不是设备，没有节点标识：身份是名册里
+/// 管理设备签过名的通行密钥（凭据编号），公钥和依赖方在验签时从当前名册取（被撤销即失效）。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct WebSignerRecord {
+    pub credential_id: Vec<u8>,
+    /// 登记时的通行密钥名字（只用于显示；判定按凭据编号）。
+    pub label: String,
+    pub enrolled_at: Timestamp,
+    /// 上次接受的签名计数：之后的签名必须更大（一直为 0 的认证器除外）。
+    pub sign_count: u32,
+}
 
 /// 一台登记的签名审批设备（R137）。
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -62,6 +79,7 @@ pub(crate) struct ApprovalState {
     waiters: HashMap<String, oneshot::Sender<Resolution>>,
     pub config: ApprovalConfig,
     pub signers: SignerStore,
+    pub web_signers: Vec<WebSignerRecord>,
 }
 
 impl ApprovalState {
@@ -69,6 +87,7 @@ impl ApprovalState {
         Ok(Self {
             config: load(sys, KEY_APPROVAL)?.unwrap_or_default(),
             signers: load(sys, KEY_SIGNERS)?.unwrap_or_default(),
+            web_signers: load(sys, KEY_WEB_SIGNERS)?.unwrap_or_default(),
             ..Default::default()
         })
     }
@@ -424,6 +443,8 @@ impl<T: Transport, S: System> Node<T, S> {
             Request::ApprovalRules => "approval.list",
             Request::ApprovalListV2 => "approval.list",
             Request::ApprovalDecideSigned { .. } | Request::ApprovalSignerEnroll(_) | Request::ApprovalSignerRemove => "approval.decide",
+            Request::WebSignerStatus | Request::WebSignPrepare(_) => "approval.list",
+            Request::WebSignerEnroll { .. } | Request::WebSignerRemove | Request::ApprovalDecideWebSigned { .. } => "approval.decide",
             _ => return None,
         };
         if let Err(e) = self.approval_gate(roster, peer, principal, what) {
@@ -454,6 +475,30 @@ impl<T: Transport, S: System> Node<T, S> {
                 Ok(()) => Response::Ok,
                 Err(e) => Response::Error(e),
             },
+            Request::WebSignerStatus => match self.web_signer_of(principal) {
+                Ok((credential_id, _)) => Response::WebSigner { enrolled: self.web_signer_record(&credential_id).is_some() },
+                Err(e) => Response::Error(e),
+            },
+            Request::WebSignPrepare(purpose) => match self.web_sign_prepare(roster, peer, principal, purpose) {
+                Ok(r) => r,
+                Err(e) => Response::Error(e),
+            },
+            Request::WebSignerEnroll { signed_at, not_after, assertion } => {
+                match self.web_signer_enroll_local(roster, peer, principal, *signed_at, *not_after, assertion) {
+                    Ok(()) => Response::Ok,
+                    Err(e) => Response::Error(e),
+                }
+            }
+            Request::WebSignerRemove => match self.web_signer_remove_local(roster, peer, principal) {
+                Ok(()) => Response::Ok,
+                Err(e) => Response::Error(e),
+            },
+            Request::ApprovalDecideWebSigned { id, decision, signed_at, not_after, assertion } => {
+                match self.approval_decide_web_signed_local(roster, peer, principal, id, decision.clone(), *signed_at, *not_after, assertion) {
+                    Ok(outcome) => Response::ApprovalDecided { id: id.clone(), outcome },
+                    Err(e) => Response::Error(e),
+                }
+            }
             _ => unreachable!("上面已经筛过"),
         })
     }
@@ -549,9 +594,12 @@ impl<T: Transport, S: System> Node<T, S> {
     ) -> Result<Resolution, WireError> {
         self.per_call_local_only(roster, by, principal, id)?;
         let now = self.system.now();
+        // R172：登记为签名审批设备的网页通行密钥拒绝时不需要签名（放行仍要）。旧客户端和没登记的仍按 R137 要签名。
+        let unsigned_deny_ok = matches!(decision, Decision::Deny { .. })
+            && self.web_signer_of(principal).is_ok_and(|(cred, _)| self.web_signer_record(&cred).is_some());
         let result = {
             let mut st = self.approvals.borrow_mut();
-            let r = st.book.decide(id, decision, now);
+            let r = if unsigned_deny_ok { st.book.decide_signed(id, decision, now) } else { st.book.decide(id, decision, now) };
             if let Ok(resolution) = &r {
                 if let Some(tx) = st.waiters.remove(id) {
                     let _ = tx.send(resolution.clone());
@@ -763,6 +811,191 @@ impl<T: Transport, S: System> Node<T, S> {
         Ok(())
     }
 
+    // ------------------------------------------------------------ 网页通行密钥签名审批（R172）
+
+    /// 网页登录的通行密钥：（凭据编号，名字）。其他主体（设备、agent）不能用网页签名接口。
+    fn web_signer_of(&self, principal: &Principal) -> Result<(Vec<u8>, String), WireError> {
+        match principal {
+            Principal::Web { session } => Ok((session.session.credential_id.clone(), session.session.label.clone())),
+            _ => Err(err(ErrorCode::Denied, "访问被拒绝：只有网页登录的通行密钥能用网页签名审批")),
+        }
+    }
+
+    fn web_signer_record(&self, credential_id: &[u8]) -> Option<WebSignerRecord> {
+        self.approvals.borrow().web_signers.iter().find(|r| r.credential_id == credential_id).cloned()
+    }
+
+    fn save_web_signers(&self) -> Result<(), WireError> {
+        save(&self.system, KEY_WEB_SIGNERS, &self.approvals.borrow().web_signers).map_err(internal)
+    }
+
+    fn not_web_signer(&self, roster: &Roster, label: &str) -> WireError {
+        let me = roster.device(self.me()).map(|d| d.name.clone()).unwrap_or_default();
+        err(
+            ErrorCode::Denied,
+            format!("访问被拒绝：通行密钥 {label} 不是 {me} 的签名审批设备（在网页门户「收件箱 → 签名审批设备」里登记）"),
+        )
+    }
+
+    /// 重建网页签名裁决的签名内容：签名者是浏览器这次的临时身份。没有这张待审批单时给出与普通裁决一致的回答。
+    fn web_statement(&self, browser: NodeId, id: &str, decision: Decision, signed_at: Timestamp, not_after: Timestamp) -> Result<VerdictStatement, WireError> {
+        let request = self.approvals.borrow().book.pending_request(id).cloned();
+        let Some(request) = request else {
+            return match self.approvals.borrow().book.resolution(id).cloned() {
+                Some(r) => Err(err(ErrorCode::InvalidState, format!("审批单 {id} 已经有结局（{}），不能再裁决", resolution_text(&r)))),
+                None => Err(err(ErrorCode::NotFound, format!("没有审批单 {id}"))),
+            };
+        };
+        Ok(VerdictStatement {
+            ticket: id.to_string(),
+            target: self.me(),
+            signer: browser,
+            agent: request.agent,
+            capability: request.action.capability.as_str().to_string(),
+            resource: request.action.resource.as_str().to_string(),
+            decision,
+            signed_at,
+            not_after,
+        })
+    }
+
+    /// 给出一个网页签名挑战（登记或裁决）。裁决的挑战只发给已登记的通行密钥：没登记时直接说明（记审计），
+    /// 免得用户做完一次 Face ID 才被拒。
+    fn web_sign_prepare(&self, roster: &Roster, browser: NodeId, principal: &Principal, purpose: &WebSignPurpose) -> Result<Response, WireError> {
+        let (credential_id, label) = self.web_signer_of(principal)?;
+        let signed_at = self.system.now();
+        let not_after = Timestamp(signed_at.0 + WEB_SIGN_VALIDITY_MS);
+        let challenge = match purpose {
+            WebSignPurpose::Enroll => signed_approval::web_enroll_challenge(self.me(), browser, &credential_id, signed_at, not_after),
+            WebSignPurpose::Verdict { id, decision } => {
+                self.per_call_local_only(roster, browser, principal, id)?;
+                if self.web_signer_record(&credential_id).is_none() {
+                    self.audit_decide(roster, browser, principal, id, Outcome::Deny(DenyReason::SignerNotEnrolled));
+                    return Err(self.not_web_signer(roster, &label));
+                }
+                signed_approval::web_verdict_challenge(&self.web_statement(browser, id, decision.clone(), signed_at, not_after)?)
+            }
+        };
+        Ok(Response::WebSignChallenge { signed_at, not_after, challenge: challenge.to_vec() })
+    }
+
+    /// 名册里这把通行密钥的公钥与依赖方：被撤销后没有。
+    fn web_key(roster: &Roster, credential_id: &[u8]) -> Option<(nexus_core_proto::webauthn::P256Key, String)> {
+        roster.web_keys.iter().find(|k| k.credential_id == credential_id).map(|k| (k.public_key.clone(), k.rp_id.clone()))
+    }
+
+    /// 把这次登录的通行密钥登记为本机的签名审批设备（R172）：要一次带 UV 的断言，挑战绑定本机、浏览器和凭据。
+    pub(crate) fn web_signer_enroll_local(
+        &self,
+        roster: &Roster,
+        browser: NodeId,
+        principal: &Principal,
+        signed_at: Timestamp,
+        not_after: Timestamp,
+        assertion: &WebAuthnAssertion,
+    ) -> Result<(), WireError> {
+        let action = self.signer_action(roster, "approval.signer.enroll");
+        let (credential_id, label) = self.web_signer_of(principal)?;
+        let Some((key, rp_id)) = Self::web_key(roster, &credential_id) else {
+            self.audit_agent(roster, browser, principal, &action, Outcome::Deny(DenyReason::SignerNotEnrolled));
+            return Err(err(ErrorCode::Denied, "访问被拒绝：名册里没有这把通行密钥（可能已被撤销）"));
+        };
+        let last = self.web_signer_record(&credential_id).map_or(0, |r| r.sign_count);
+        let challenge = signed_approval::web_enroll_challenge(self.me(), browser, &credential_id, signed_at, not_after);
+        let count = match signed_approval::verify_web(&key, &rp_id, &credential_id, &challenge, signed_at, not_after, assertion, last, self.system.now()) {
+            Ok(count) => count,
+            Err(e) => {
+                self.audit_agent(roster, browser, principal, &action, Outcome::Deny(DenyReason::BadApprovalSignature));
+                return Err(err(ErrorCode::Denied, format!("不能登记为签名审批设备：{}", e.text())));
+            }
+        };
+        {
+            let mut st = self.approvals.borrow_mut();
+            st.web_signers.retain(|r| r.credential_id != credential_id);
+            st.web_signers.push(WebSignerRecord { credential_id, label, enrolled_at: self.system.now(), sign_count: count });
+        }
+        self.save_web_signers()?;
+        self.audit_agent(roster, browser, principal, &action, Outcome::Allow);
+        Ok(())
+    }
+
+    /// 取消这次登录的通行密钥在本机的签名审批登记（R172）。没有登记也算成功。
+    pub(crate) fn web_signer_remove_local(&self, roster: &Roster, browser: NodeId, principal: &Principal) -> Result<(), WireError> {
+        let (credential_id, _) = self.web_signer_of(principal)?;
+        let removed = {
+            let mut st = self.approvals.borrow_mut();
+            let before = st.web_signers.len();
+            st.web_signers.retain(|r| r.credential_id != credential_id);
+            st.web_signers.len() != before
+        };
+        if removed {
+            self.save_web_signers()?;
+            let action = self.signer_action(roster, "approval.signer.remove");
+            self.audit_agent(roster, browser, principal, &action, Outcome::Allow);
+        }
+        Ok(())
+    }
+
+    /// 验证并执行一份网页通行密钥签名的裁决（R172）。任何不通过都不改变审批单，并记审计。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn approval_decide_web_signed_local(
+        &self,
+        roster: &Roster,
+        browser: NodeId,
+        principal: &Principal,
+        id: &str,
+        decision: Decision,
+        signed_at: Timestamp,
+        not_after: Timestamp,
+        assertion: &WebAuthnAssertion,
+    ) -> Result<Resolution, WireError> {
+        self.per_call_local_only(roster, browser, principal, id)?;
+        let (credential_id, label) = self.web_signer_of(principal)?;
+        let record = self.web_signer_record(&credential_id);
+        let key = Self::web_key(roster, &credential_id);
+        let (Some(record), Some((key, rp_id))) = (record, key) else {
+            self.audit_decide(roster, browser, principal, id, Outcome::Deny(DenyReason::SignerNotEnrolled));
+            return Err(self.not_web_signer(roster, &label));
+        };
+        let statement = self.web_statement(browser, id, decision.clone(), signed_at, not_after)?;
+        let challenge = signed_approval::web_verdict_challenge(&statement);
+        let now = self.system.now();
+        let count = match signed_approval::verify_web(&key, &rp_id, &credential_id, &challenge, signed_at, not_after, assertion, record.sign_count, now) {
+            Ok(count) => count,
+            Err(e) => {
+                self.audit_decide(roster, browser, principal, id, Outcome::Deny(DenyReason::BadApprovalSignature));
+                return Err(err(ErrorCode::Denied, format!("签名裁决不被接受：{}", e.text())));
+            }
+        };
+        let result = {
+            let mut st = self.approvals.borrow_mut();
+            let r = st.book.decide_signed(id, decision, now);
+            if let Ok(resolution) = &r {
+                if let Some(tx) = st.waiters.remove(id) {
+                    let _ = tx.send(resolution.clone());
+                }
+            }
+            r
+        };
+        match result {
+            Ok(resolution) => {
+                // 只有生效的签名才推进计数：被拒的裁决（例如限时超过上限）不消耗计数。
+                if let Some(r) = self.approvals.borrow_mut().web_signers.iter_mut().find(|r| r.credential_id == credential_id) {
+                    r.sign_count = count;
+                }
+                self.save_web_signers()?;
+                self.audit_decide(roster, browser, principal, id, Outcome::Allow);
+                Ok(resolution)
+            }
+            Err(DecideError::NotFound) => Err(err(ErrorCode::NotFound, format!("没有审批单 {id}"))),
+            Err(DecideError::AlreadyResolved(r)) => {
+                Err(err(ErrorCode::InvalidState, format!("审批单 {id} 已经有结局（{}），不能再裁决", resolution_text(&r))))
+            }
+            Err(DecideError::Invalid(why)) => Err(err(ErrorCode::InvalidInput, why)),
+            Err(DecideError::SignatureRequired) => Err(internal("签名裁决不应要求签名")),
+        }
+    }
+
     fn signers_response(&self, roster: &Roster) -> CtlResponse {
         let st = self.approvals.borrow();
         let mut signers: Vec<SignerInfo> = st
@@ -776,6 +1009,10 @@ impl<T: Transport, S: System> Node<T, S> {
                 enrolled_at: s.enrolled_at,
             })
             .collect();
+        signers.extend(st.web_signers.iter().filter_map(|r| {
+            let key = roster.web_keys.iter().find(|k| k.credential_id == r.credential_id)?;
+            Some(SignerInfo { device: key.label.clone(), kind: signed_approval::SignerKind::Passkey, label: key.rp_id.clone(), enrolled_at: r.enrolled_at })
+        }));
         signers.sort_by(|a, b| a.device.cmp(&b.device));
         CtlResponse::Signers { signers, allow_software: st.signers.allow_software }
     }
@@ -789,6 +1026,21 @@ impl<T: Transport, S: System> Node<T, S> {
     /// `nexus approval signer rm <设备>`：本机主人移除一台设备的签名审批登记。
     pub(crate) fn ctl_signer_remove(&self, device: &str) -> Result<CtlResponse, WireError> {
         let roster = self.roster().ok_or_else(|| err(ErrorCode::InvalidState, "本机还没有加入任何网络"))?;
+        // 网页通行密钥（R172）按名字移除。
+        if let Some(key) = roster.web_key(device) {
+            let removed = {
+                let mut st = self.approvals.borrow_mut();
+                let before = st.web_signers.len();
+                st.web_signers.retain(|r| r.credential_id != key.credential_id);
+                st.web_signers.len() != before
+            };
+            if removed {
+                self.save_web_signers()?;
+                let action = self.signer_action(&roster, "approval.signer.remove");
+                self.audit_agent(&roster, self.me(), &Principal::Device, &action, Outcome::Allow);
+                return Ok(self.signers_response(&roster));
+            }
+        }
         let target = match self.resolve(device) {
             Ok(d) => Some(d.node_id),
             // 已被吊销、不在名册里的设备：按短标识或完整标识匹配。

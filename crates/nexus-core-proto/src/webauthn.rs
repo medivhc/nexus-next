@@ -180,13 +180,15 @@ pub mod soft {
         pub credential_id: Vec<u8>,
         pub user_verified: bool,
         pub user_present: bool,
+        /// 为 `Some` 时每次签名都用这个计数（测试计数回退、一直为 0 的认证器），不再自增。
+        pub fixed_counter: Option<u32>,
         seed: [u8; 32],
         counter: u32,
     }
 
     impl SoftAuthenticator {
         pub fn new(seed: [u8; 32], rp_id: &str, origin: &str) -> Self {
-            Self { rp_id: rp_id.into(), origin: origin.into(), credential_id: seed[..16].to_vec(), user_verified: true, user_present: true, seed, counter: 0 }
+            Self { rp_id: rp_id.into(), origin: origin.into(), credential_id: seed[..16].to_vec(), user_verified: true, user_present: true, fixed_counter: None, seed, counter: 0 }
         }
 
         /// 注册时交给依赖方的公钥（SubjectPublicKeyInfo，DER）。
@@ -202,7 +204,13 @@ pub mod soft {
         /// 对挑战签名，得到一次登录断言。
         pub fn sign(&mut self, challenge: &[u8]) -> WebAuthnAssertion {
             use p256::ecdsa::signature::Signer;
-            self.counter += 1;
+            let counter = match self.fixed_counter {
+                Some(c) => c,
+                None => {
+                    self.counter += 1;
+                    self.counter
+                }
+            };
             let client_data = format!(
                 r#"{{"type":"webauthn.get","challenge":"{}","origin":"{}","crossOrigin":false}}"#,
                 base64url(challenge),
@@ -211,7 +219,7 @@ pub mod soft {
             let mut ad = Sha256::digest(self.rp_id.as_bytes()).to_vec();
             let present = if self.user_present { FLAG_USER_PRESENT } else { 0 };
             ad.push(present | if self.user_verified { FLAG_USER_VERIFIED } else { 0 });
-            ad.extend_from_slice(&self.counter.to_be_bytes());
+            ad.extend_from_slice(&counter.to_be_bytes());
             let mut msg = ad.clone();
             msg.extend_from_slice(&Sha256::digest(client_data.as_bytes()));
             let sig: EcdsaSignature = self.key().sign(&msg);
