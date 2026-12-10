@@ -14,6 +14,7 @@ mod inbox;
 mod node;
 mod share;
 mod terminal;
+mod upload;
 mod websocket;
 pub use desktop::{is_web_desktop, DesktopInput, DesktopUi};
 pub use drive::{DriveEntry, DriveFile, DriveWorkspace};
@@ -26,6 +27,7 @@ pub use nexus_net_core::rfb;
 pub use nexus_wire::{HardwareCapture, HardwareKind};
 pub use share::{GuestShare, ShareLink};
 pub use terminal::{Notice, TerminalEnd, TerminalUi, UiEvent};
+pub use upload::{DriveUpload, UploadOutcome, MAX_UPLOAD};
 pub use websocket::{check_upgrade, encode_upgrade, WebSocketConn, WebSocketUi, WsClosed, WsInput, WsMessage};
 
 use nexus_core_proto::authz::Principal;
@@ -62,6 +64,24 @@ impl EnrollLink {
 
 pub(crate) fn unreachable(e: std::io::Error) -> WireError {
     WireError::new(ErrorCode::Unreachable, format!("连不上设备：{e}"))
+}
+
+/// 意外的回应（不是这个请求该有的那种）：说明里只给回应的种类序号。
+///
+/// 不用 `{:?}`：那会把所有回应类型的 `Debug` 实现带进 WebAssembly，gzip 后多出约 10 KB，
+/// 超出 FP-2.5-04 的体积预算。序号对应 `nexus_wire::Response` 的变体顺序（从 0 起）。
+pub(crate) fn unexpected(who: &str, r: &Response) -> WireError {
+    // 帧 = 4 字节长度 + postcard 编码；postcard 的枚举先写变体序号（LEB128 变长整数）。
+    let mut kind = 0u32;
+    if let Ok(frame) = nexus_wire::encode(r) {
+        for (i, b) in frame.iter().skip(4).take(5).enumerate() {
+            kind |= u32::from(b & 0x7f) << (7 * i);
+            if b & 0x80 == 0 {
+                break;
+            }
+        }
+    }
+    WireError::new(ErrorCode::Internal, format!("{who}回应无法理解：第 {kind} 种回应"))
 }
 
 /// 发一个请求、收一个回应，然后像常驻程序之间那样有序关闭这条流。
@@ -125,13 +145,21 @@ pub async fn enroll<T: Transport>(transport: &T, link: &EnrollLink, credential: 
     match call(transport, link.node, Proto::Web, Principal::Device, body).await? {
         Response::WebEnrolled { label } => Ok(label),
         Response::Error(e) => Err(e),
-        other => Err(WireError::new(ErrorCode::Internal, format!("管理设备的回应无法理解：{other:?}"))),
+        other => Err(crate::unexpected("管理设备的", &other)),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unexpected_names_the_response_kind() {
+        let e = unexpected("", &Response::Ok);
+        assert_eq!((e.code, e.message.as_str()), (ErrorCode::Internal, "回应无法理解：第 2 种回应"));
+        let e = unexpected("管理设备的", &Response::Roster { roster: None, addrs: Default::default() });
+        assert_eq!(e.message, "管理设备的回应无法理解：第 1 种回应");
+    }
 
     #[test]
     fn enroll_links_parse() {

@@ -152,7 +152,8 @@ test("the mounted inbox renders sections, notes and decides through the session"
     session_kill: async () => {},
   };
   const timers = [];
-  const stop = mountInbox(doc, root, session, { watch: () => () => {}, enter: () => {}, confirm: () => true }, {
+  const views = [];
+  const stop = mountInbox(doc, root, session, { watch: () => () => {}, enter: () => {}, confirm: () => true, onView: (v) => views.push(v) }, {
     setTimer: (fn) => { timers.push(fn); return timers.length; }, clearTimer: () => {},
   });
   await flush();
@@ -168,6 +169,8 @@ test("the mounted inbox renders sections, notes and decides through the session"
   await timers.at(-1)();
   const card = root.all().find((e) => e.dataset.key === "home/0000000a");
   assert.ok(card, "单子出现在收件箱里");
+  // R179：每次刷新把视图交给门户（标待办数）。
+  assert.deepEqual(views.map((v) => v.approvals.length), [0, 1]);
   assert.ok(!root.textContent.includes(NO_APPROVAL_GRANT));
   card.button("放行一次").onclick();
   await flush();

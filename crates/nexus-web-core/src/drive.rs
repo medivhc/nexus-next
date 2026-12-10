@@ -67,7 +67,7 @@ impl<T: Transport> WebNode<T> {
     async fn drive_info(&self, device: &str) -> Result<(bool, Vec<(String, Option<[u8; 32]>)>), WireError> {
         match self.rpc(device, Request::DriveInfo).await? {
             Response::DriveInfo { serving, workspaces } => Ok((serving, workspaces)),
-            other => Err(WireError::new(ErrorCode::Internal, format!("回应无法理解：{other:?}"))),
+            other => Err(crate::unexpected("", &other)),
         }
     }
 
@@ -88,7 +88,7 @@ impl<T: Transport> WebNode<T> {
 
     /// 工作区所在的存储设备和它的头（没有提交时为 `None`）。不在任何能读的存储设备上时：
     /// 存储设备不让读就是没有授权，否则是不存在。
-    async fn drive_head(&self, ws: &str) -> Result<(String, Option<Hash>), WireError> {
+    pub(crate) async fn drive_head(&self, ws: &str) -> Result<(String, Option<Hash>), WireError> {
         if !nexus_drive_core::path::valid_workspace(ws) {
             return Err(invalid(format!("工作区名不合法：{ws}")));
         }
@@ -127,7 +127,7 @@ impl<T: Transport> WebNode<T> {
             match read_response(&mut stream).await.map_err(unreachable)? {
                 Response::Ok => {}
                 Response::Error(e) => return Err(e),
-                other => return Err(WireError::new(ErrorCode::Internal, format!("回应无法理解：{other:?}"))),
+                other => return Err(crate::unexpected("", &other)),
             }
             for h in batch {
                 let obj: Option<Vec<u8>> = read_msg(&mut stream).await.map_err(unreachable)?;
@@ -145,7 +145,7 @@ impl<T: Transport> WebNode<T> {
     }
 
     /// 一个对象（提交、目录、文件清单）：先看缓存。对象按哈希寻址，不会变。
-    async fn drive_object(&self, device: &str, ws: &str, h: Hash) -> Result<Vec<u8>, WireError> {
+    pub(crate) async fn drive_object(&self, device: &str, ws: &str, h: Hash) -> Result<Vec<u8>, WireError> {
         if let Some(b) = self.drive_cache().borrow().get(&h) {
             return Ok(b.clone());
         }
