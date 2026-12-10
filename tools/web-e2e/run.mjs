@@ -6,7 +6,7 @@
 // --sshd：`cargo build -p nexus-web-ssh --features test-server --example test_sshd` 编出的测试用 SSH 服务端（R164，第 6 步；CI 总是给，不给时跳过第 6 步并说明）。
 // 给了 --jupyter 时另外在 home 上发布一个 JupyterLab，在页面里打开它、经 WebSocket 让内核执行代码（FP-13.1-05，手动）。
 //
-// covers: R28, R29, R30, R32, R34, R35, R36, R70, R71, R72, R73, R78, R96, R114, R115, R121, R160, R161, R164
+// covers: R28, R29, R30, R32, R34, R35, R36, R70, R71, R72, R73, R78, R96, R114, R115, R121, R160, R161, R164, R170
 import { chromium } from "playwright-core";
 import { spawn, execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
@@ -175,7 +175,7 @@ new EventSource("/events").onmessage = () => { n += 1; document.getElementById("
   if (keys.join() !== "phone") throw new Error(`home 上的通行密钥：${keys}`);
   log("登记成功");
 
-  // 上手成本（R36，FP-2.5-05）：打开页面 → 点登录并选通行密钥 → 点终端，共 3 步，每步计时。
+  // 上手成本（R36，FP-2.5-05）：打开页面 → 点登录并选通行密钥 → 点终端并在会话选择里打开 main（R170），每步计时。
   const steps = [];
   let mark = Date.now();
   const step = (name) => { const now = Date.now(); steps.push({ step: name, ms: now - mark }); mark = now; };
@@ -190,10 +190,13 @@ new EventSource("/events").onmessage = () => { n += 1; document.getElementById("
   if ([...devices].sort().join() !== "home,laptop") throw new Error(`设备列表：${devices}`);
   const loginMs = Date.now() - loginStart;
   const homeRow = page.locator("#device-list li:has-text('home')");
+  // R170：「终端」先打开会话选择；还没有会话时显示空态，打开即新建 main。
   await homeRow.locator(".open-terminal").click();
+  await page.waitForSelector(".term-picker-empty:has-text('打开即新建 main')", { timeout: 20000 });
+  await page.click("#term-open");
   const screen = () => page.$eval(".xterm-rows", (e) => e.innerText);
   await waitFor("提示符", async () => (await screen()).includes("$"), 20000);
-  step("点 home 的「终端」");
+  step("点 home 的「终端」并打开 main");
   const toPromptMs = Date.now() - loginStart;
   await page.keyboard.type("echo hello-$((6*7))\n");
   await waitFor("命令输出", async () => (await screen()).includes("hello-42"));
@@ -221,6 +224,7 @@ new EventSource("/events").onmessage = () => { n += 1; document.getElementById("
   agent.stdout.on("data", (chunk) => { stdout += chunk; });
   agent.once("error", () => { closed = true; });
   agent.once("close", () => { closed = true; });
+  await page.click("[data-nav='inbox']"); // R179：收件箱是单独的分区
   const approval = page.locator("#approval-list .approval").filter({
     has: page.getByText("browser-approval 想在 home 上 term.exec", { exact: true }),
   });
@@ -235,6 +239,7 @@ new EventSource("/events").onmessage = () => { n += 1; document.getElementById("
     throw new Error("目标设备缺少通行密钥放行的审计记录");
   }
   log("通行密钥审批：请求等待、放行一次、执行结果和目标设备审计");
+  await page.click("[data-nav='devices']");
 
   // R121：真实 WebNode 查询经过锚点，服务授权与服务转发使用同一通行密钥。
   await homeRow.locator(".open-diagnostics").click();
@@ -278,6 +283,7 @@ new EventSource("/events").onmessage = () => { n += 1; document.getElementById("
 
   // 页面被冻结 20 秒（超过设备判定断线的 15 秒）后自动恢复（R34，FP-2.5-03）。
   await homeRow.locator(".open-terminal").click();
+  await page.click(".term-session[data-session='main']", { timeout: 20000 });
   await waitFor("提示符", async () => (await screen()).includes("$"), 20000);
   const cdpPage = await context.newCDPSession(page);
   await cdpPage.send("Page.setWebLifecycleState", { state: "frozen" });
@@ -289,6 +295,7 @@ new EventSource("/events").onmessage = () => { n += 1; document.getElementById("
 
   // 浏览工作区、预览、下载（R70，FP-8.1-01、02）。
   await page.click("#term-leave");
+  await page.click("[data-nav='files']");
   await page.waitForSelector("#ws-list li:has-text('work')", { timeout: 20000 });
   await page.click("#ws-list li:has-text('work') button");
   await page.click("#file-list a[data-kind='dir']:has-text('notes')");
@@ -304,8 +311,9 @@ new EventSource("/events").onmessage = () => { n += 1; document.getElementById("
   await page.waitForSelector("#preview-image:not([hidden])");
   await waitFor("图片预览", () => page.$eval("#preview-image", (i) => i.complete && i.naturalWidth === 8));
   await page.click("#files-back");
-  await page.waitForSelector("#device-list li");
+  await page.waitForSelector("#ws-list li"); // 回到进来时的分区（文件）
   log("浏览工作区、预览、下载");
+  await page.click("[data-nav='hardware']");
 
   // 硬件能力（R72，FP-8.3-05）：页面上逐项开启；页面显示的命令原样在设备上能用；关闭后立即拒绝。
   await context.grantPermissions(["geolocation", "camera", "microphone"], { origin: pageUrl });
@@ -334,6 +342,7 @@ new EventSource("/events").onmessage = () => { n += 1; document.getElementById("
   if (refused !== 105) throw new Error(`关闭位置后采集应当被拒绝（105），实际：${refused}`);
   await page.click("#hw-camera");
   log("硬件能力：开启、设备上取用、关闭");
+  await page.click("[data-nav='devices']");
 
   // 打开网页服务（R71，FP-8.2-03）：新标签页，相对路径的图片、绝对路径的脚本、绝对路径的链接都经 Nexus 到 home。
   const link = await page.waitForSelector("#device-list li:has-text('home') a.svc:has-text('web')", { timeout: 20000 }).catch(async (error) => {
@@ -425,6 +434,7 @@ new EventSource("/events").onmessage = () => { n += 1; document.getElementById("
   await page.waitForSelector("#device-list li");
   log("远程桌面：画面、键盘、鼠标");
   await homeRow.locator(".open-terminal").click();
+  await page.click(".term-session[data-session='main']", { timeout: 20000 });
   await waitFor("提示符", async () => (await screen()).includes("$"), 20000);
 
   // 关闭即离开（R32，FP-2.5-02）：关掉页面，同一个浏览器里不留任何东西，home 上的客户端离开。

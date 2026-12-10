@@ -56,7 +56,7 @@ impl<T: Transport> GuestShare<T> {
         match call(&transport, link.node, Proto::Web, Principal::Device, body).await? {
             Response::ShareOpened(info) => Ok(Self { transport, node: link.node, token: link.token, info }),
             Response::Error(e) => Err(e),
-            other => Err(WireError::new(ErrorCode::Internal, format!("分享设备的回应无法理解：{other:?}"))),
+            other => Err(crate::unexpected("分享设备的", &other)),
         }
     }
 
@@ -70,7 +70,7 @@ impl<T: Transport> GuestShare<T> {
         match call(&self.transport, self.node, Proto::Web, Principal::Device, body).await? {
             Response::ShareDriveEntries(entries) => Ok(entries),
             Response::Error(e) => Err(e),
-            other => Err(WireError::new(ErrorCode::Internal, format!("回应无法理解：{other:?}"))),
+            other => Err(crate::unexpected("", &other)),
         }
     }
 
@@ -80,7 +80,7 @@ impl<T: Transport> GuestShare<T> {
         match call(&self.transport, self.node, Proto::Web, Principal::Device, body).await? {
             Response::ShareDriveFile { size, bytes, truncated } => Ok((size, bytes, truncated)),
             Response::Error(e) => Err(e),
-            other => Err(WireError::new(ErrorCode::Internal, format!("回应无法理解：{other:?}"))),
+            other => Err(crate::unexpected("", &other)),
         }
     }
 
@@ -94,7 +94,7 @@ impl<T: Transport> GuestShare<T> {
         match read_response(&mut stream).await.map_err(unreachable)? {
             Response::Ok => Ok((conn, stream)),
             Response::Error(e) => Err(e),
-            other => Err(WireError::new(ErrorCode::Internal, format!("回应无法理解：{other:?}"))),
+            other => Err(crate::unexpected("", &other)),
         }
     }
 
@@ -136,7 +136,7 @@ impl<T: Transport> GuestShare<T> {
         match read_response(&mut stream).await.map_err(unreachable)? {
             Response::Ok => {}
             Response::Error(e) => return Err(e),
-            other => return Err(WireError::new(ErrorCode::Internal, format!("回应无法理解：{other:?}"))),
+            other => return Err(crate::unexpected("", &other)),
         }
         let (rd, mut writer) = tokio::io::split(stream);
         let mut reader = FrameReader::new(rd);

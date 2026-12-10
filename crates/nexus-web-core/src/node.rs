@@ -40,7 +40,7 @@ impl<T: Transport> WebNode<T> {
                 Ok(Self { transport, session, devices, drive_cache: Default::default(), svc_protos: Default::default() })
             }
             Response::Error(e) => Err(e),
-            other => Err(WireError::new(ErrorCode::Internal, format!("入口设备的回应无法理解：{other:?}"))),
+            other => Err(crate::unexpected("入口设备的", &other)),
         }
     }
 
@@ -66,6 +66,12 @@ impl<T: Transport> WebNode<T> {
             .find(|d| d.name == name)
             .map(|d| d.node_id)
             .ok_or_else(|| WireError::new(ErrorCode::UnknownNode, format!("不认识设备 {name}")))
+    }
+
+    /// 同 [`Self::rpc`]，另带回应方的协议次版本；对方拒绝时也原样交回（不转成 `Err`）。
+    pub(crate) async fn rpc_minor(&self, device: &str, body: Request) -> Result<(Response, u16), WireError> {
+        let to = self.device(device)?;
+        crate::call_minor(&self.transport, to, Proto::Rpc, self.principal(), body).await
     }
 
     pub(crate) async fn rpc(&self, device: &str, body: Request) -> Result<Response, WireError> {
@@ -114,7 +120,7 @@ impl<T: Transport> WebNode<T> {
     pub async fn status(&self, device: &str) -> Result<NodeInfo, WireError> {
         match self.rpc(device, Request::NodeInfo).await? {
             Response::NodeInfo(info) => Ok(info),
-            other => Err(WireError::new(ErrorCode::Internal, format!("回应无法理解：{other:?}"))),
+            other => Err(crate::unexpected("", &other)),
         }
     }
 
@@ -156,16 +162,35 @@ impl<T: Transport> WebNode<T> {
     pub async fn session_list(&self, device: &str) -> Result<Vec<SessionInfo>, WireError> {
         match self.rpc(device, Request::SessionList).await? {
             Response::Sessions(list) => Ok(list),
-            other => Err(WireError::new(ErrorCode::Internal, format!("回应无法理解：{other:?}"))),
+            other => Err(crate::unexpected("", &other)),
+        }
+    }
+
+    /// 结束一台设备上的终端会话（R171 收件箱的“结束”）。由目标设备按 `term.session.kill` 判定并记审计。
+    pub async fn session_kill(&self, device: &str, session: &str) -> Result<(), WireError> {
+        match self.rpc(device, Request::SessionKill { name: session.to_string() }).await? {
+            Response::Ok => Ok(()),
+            other => Err(crate::unexpected("", &other)),
         }
     }
 
     /// 连上（必要时创建）一台设备上的终端会话。
     pub async fn attach(&self, device: &str, session: &str, size: Size) -> Result<WebTerminal<<T::Conn as Connection>::Stream>, WireError> {
+        self.attach_with(device, session, size, true).await
+    }
+
+    /// 连上一台设备上的终端会话；`create` 为假时会话不存在就失败（只读查看不新建，R171）。
+    pub async fn attach_with(
+        &self,
+        device: &str,
+        session: &str,
+        size: Size,
+        create: bool,
+    ) -> Result<WebTerminal<<T::Conn as Connection>::Stream>, WireError> {
         let to = self.device(device)?;
         let conn = self.transport.connect(to, Proto::Rpc).await.map_err(unreachable)?;
         let mut stream = conn.open_bi().await.map_err(unreachable)?;
-        let header = RequestHeader::new(0, self.principal(), &Request::SessionAttach { name: session.to_string(), create: true, size });
+        let header = RequestHeader::new(0, self.principal(), &Request::SessionAttach { name: session.to_string(), create, size });
         write_msg(&mut stream, &header).await.map_err(unreachable)?;
         match read_response(&mut stream).await.map_err(unreachable)? {
             Response::Ok => {
@@ -173,7 +198,7 @@ impl<T: Transport> WebNode<T> {
                 Ok(WebTerminal { reader: FrameReader::new(rd), writer })
             }
             Response::Error(e) => Err(e),
-            other => Err(WireError::new(ErrorCode::Internal, format!("回应无法理解：{other:?}"))),
+            other => Err(crate::unexpected("", &other)),
         }
     }
 }

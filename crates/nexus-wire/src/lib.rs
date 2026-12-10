@@ -21,7 +21,7 @@ pub use service_health::{ServiceHealth, ServiceHealthCheck, ServiceHealthError, 
 /// 规则见 docs/protocol.md。
 pub const WIRE_VERSION: u16 = 19;
 /// 次版本：同一主版本内只增加请求、回应和错误码，已有的编码不变（M7.1）。
-pub const WIRE_MINOR: u16 = 25;
+pub const WIRE_MINOR: u16 = 26;
 /// 单帧上限。超过即视为协议错误。
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -260,14 +260,17 @@ pub enum Request {
     QuestionList,
     /// 回答或拒答这台设备上的一个问题。回应 `QuestionAnswered`；已有结局时为 `InvalidState`。
     QuestionAnswer { id: String, reply: nexus_core_proto::question::Reply },
-    /// agent 收件箱（19.22，R140）：这台设备上调用者有权看到的 agent 待办与近况。agent 凭据和网页登录一律拒绝；
+    /// agent 收件箱（19.22，R140）：这台设备上调用者有权看到的 agent 待办与近况。agent 凭据一律拒绝；
     /// 待审批单、问题和最近结局只给这台设备的审批设备（资格同 `ApprovalList`），agent 建立的终端会话给名册内的设备。
-    /// 回应 `Inbox`。追加在末尾、不 cfg（网页节点暂不发出）。
+    /// 回应 `Inbox`。追加在末尾、不 cfg。
+    /// 19.26（R171）起也接受网页登录：有 `approval.list` 授权才带审批部分（不含按次审批单），能列出本机终端会话
+    /// 才带 agent 会话（按授权逐个过滤）。19.22–19.25 的设备对网页登录回应 `Denied`，网页据回应的次版本退回
+    /// `ApprovalList` + `QuestionList` 并标“版本较旧”。
     Inbox,
     /// 硬件签名审批（19.23，R137）：列出等待裁决的审批单，并标出哪些要本人签名确认。调用者资格同 `ApprovalList`。
     /// 回应 `ApprovalsV2`。旧设备回应 `UnsupportedVersion`，调用方退回 `ApprovalList`（旧设备没有签名审批单）。
-    /// 网页节点不参与签名审批，不编译它们。
-    #[cfg(not(target_arch = "wasm32"))]
+    /// 网页节点不参与签名审批（下面几个不编译），但网页收件箱（R171）用它标出需签名的单子、不给放行按钮，
+    /// 所以这一个在网页节点上也编译（占位 `WasmPad11` 原来就在这个序号上，编码不变）。
     ApprovalListV2,
     /// 用签名审批设备的硬件密钥签过名的裁决（R137）。目标设备按自己的审批单重建签名内容
     /// （[`nexus_core_proto::signed_approval::VerdictStatement`]）验签，通过才生效。只接受以设备身份发来、
@@ -295,10 +298,8 @@ pub enum Request {
     /// 带释放策略的 Vault 同步（R138）。回应 `VaultEntriesV2`。旧的 `VaultPull` 的回应里不含标了签名释放的条目。
     #[cfg(not(target_arch = "wasm32"))]
     VaultPullV2,
-    // 网页节点的占位（19.23）：上面 cfg 掉的 6 个变体，让之后追加的变体在网页节点上序号一致。
-    #[cfg(target_arch = "wasm32")]
-    #[doc(hidden)]
-    WasmPad11,
+    // 网页节点的占位（19.23）：上面 cfg 掉的 5 个变体，让之后追加的变体在网页节点上序号一致。
+    // （原来的 `WasmPad11` 是 `ApprovalListV2` 的位置，R171 起它在网页节点上也编译。）
     #[cfg(target_arch = "wasm32")]
     #[doc(hidden)]
     WasmPad12,
@@ -1284,16 +1285,12 @@ pub enum Response {
     QuestionAnswered { id: String, outcome: nexus_core_proto::question::QuestionOutcome },
     /// 见 [`Request::Inbox`]（19.22，R140）。
     Inbox(InboxDigest),
-    /// 见 [`Request::ApprovalListV2`]（19.23，R137）。
-    #[cfg(not(target_arch = "wasm32"))]
+    /// 见 [`Request::ApprovalListV2`]（19.23，R137）。网页节点也编译（R171，原占位 `WasmPad7` 的序号）。
     ApprovalsV2(Vec<ApprovalInfoV2>),
     /// 见 [`Request::VaultPullV2`]（19.23，R138）。
     #[cfg(not(target_arch = "wasm32"))]
     VaultEntriesV2(Vec<VaultCipherEntryV2>),
-    // 网页节点的占位（19.23）。
-    #[cfg(target_arch = "wasm32")]
-    #[doc(hidden)]
-    WasmPad7,
+    // 网页节点的占位（19.23）：上面 cfg 掉的 `VaultEntriesV2`。
     #[cfg(target_arch = "wasm32")]
     #[doc(hidden)]
     WasmPad8,

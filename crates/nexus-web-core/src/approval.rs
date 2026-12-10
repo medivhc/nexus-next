@@ -12,7 +12,7 @@ impl<T: Transport> WebNode<T> {
     pub async fn approval_list(&self, device: &str) -> Result<Vec<ApprovalInfo>, WireError> {
         match self.rpc(device, Request::ApprovalList).await? {
             Response::Approvals(list) => Ok(list),
-            other => Err(WireError::new(ErrorCode::Internal, format!("回应无法理解：{other:?}"))),
+            other => Err(crate::unexpected("", &other)),
         }
     }
 
@@ -38,7 +38,7 @@ impl<T: Transport> WebNode<T> {
     pub async fn approval_decide(&self, device: &str, id: &str, decision: Decision) -> Result<Resolution, WireError> {
         match self.rpc(device, Request::ApprovalDecide { id: id.to_string(), decision }).await? {
             Response::ApprovalDecided { outcome, .. } => Ok(outcome),
-            other => Err(WireError::new(ErrorCode::Internal, format!("回应无法理解：{other:?}"))),
+            other => Err(crate::unexpected("", &other)),
         }
     }
 }
@@ -50,7 +50,7 @@ impl<T: Transport> WebNode<T> {
     pub async fn question_list(&self, device: &str) -> Result<Vec<QuestionInfo>, WireError> {
         match self.rpc(device, Request::QuestionList).await? {
             Response::Questions(list) => Ok(list),
-            other => Err(WireError::new(ErrorCode::Internal, format!("回应无法理解：{other:?}"))),
+            other => Err(crate::unexpected("", &other)),
         }
     }
 
@@ -75,7 +75,7 @@ impl<T: Transport> WebNode<T> {
     pub async fn question_answer(&self, device: &str, id: &str, reply: Reply) -> Result<QuestionOutcome, WireError> {
         match self.rpc(device, Request::QuestionAnswer { id: id.to_string(), reply }).await? {
             Response::QuestionAnswered { outcome, .. } => Ok(outcome),
-            other => Err(WireError::new(ErrorCode::Internal, format!("回应无法理解：{other:?}"))),
+            other => Err(crate::unexpected("", &other)),
         }
     }
 }

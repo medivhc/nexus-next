@@ -15,7 +15,9 @@ use nexus_web_core::{
 };
 use nexus_wire::{ErrorCode, NewCredential, Size, WireError};
 use std::cell::RefCell;
+use std::future::Future;
 use std::rc::Rc;
+use std::task::Poll;
 use tokio::sync::mpsc;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::future_to_promise;
@@ -79,9 +81,50 @@ pub struct Browser {
     default_relay: String,
 }
 
+/// 等中继连上的时限（R179 载入进度：超过就停在“连接中继”并说明）。
+const RELAY_WAIT_MS: u32 = 15_000;
+
 async fn connect(seed: [u8; 32], relay: String) -> Result<IrohTransport, JsError> {
     let config = Config { relay: Relay::Custom(relay), discovery: false, bind: None, direct: false, scheduling: true, rendezvous: None };
-    IrohTransport::bind(seed, config).await.map_err(|e| JsError::new(&format!("连不上中继：{e}")))
+    let t = IrohTransport::bind(seed, config).await.map_err(|e| JsError::new(&format!("连不上中继：{e}")))?;
+    // 两个里先完成的那个；不用 tokio::select!（为它要开 tokio 的 macros，WebAssembly 会变大）。
+    let online = {
+        let mut online = std::pin::pin!(t.relay_online());
+        let mut timeout = std::pin::pin!(sleep_ms(RELAY_WAIT_MS));
+        std::future::poll_fn(|cx| match online.as_mut().poll(cx) {
+            Poll::Ready(()) => Poll::Ready(true),
+            Poll::Pending => timeout.as_mut().poll(cx).map(|()| false),
+        })
+        .await
+    };
+    if online {
+        return Ok(t);
+    }
+    Err(JsError::new(&match t.relay_error() {
+        Some(e) => format!("连接中继超时（{} 秒）：{e}", RELAY_WAIT_MS / 1000),
+        None => format!("连接中继超时（{} 秒）", RELAY_WAIT_MS / 1000),
+    }))
+}
+
+/// 浏览器的定时器（网页节点里没有 tokio 的计时）。
+async fn sleep_ms(ms: u32) {
+    let p = js_sys::Promise::new(&mut |resolve, _| {
+        let set_timeout = js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("setTimeout"))
+            .ok()
+            .and_then(|f| f.dyn_into::<Function>().ok());
+        if let Some(f) = set_timeout {
+            let _ = f.call2(&JsValue::NULL, &resolve, &JsValue::from(ms));
+        }
+    });
+    let _ = wasm_bindgen_futures::JsFuture::from(p).await;
+}
+
+/// 载入进度（R179）：页面可选地传入 `on_stage(stage, detail)`，在连接中继（detail 为中继地址）
+/// 与连上之后的下一步时调用。只是通知，不影响协议。
+fn stage(on_stage: &Option<Function>, name: &str, detail: &str) {
+    if let Some(f) = on_stage {
+        let _ = f.call2(&JsValue::NULL, &JsValue::from_str(name), &JsValue::from_str(detail));
+    }
 }
 
 fn entry_of(link: &EnrollLink) -> EntryHandle {
@@ -123,7 +166,8 @@ impl Browser {
     }
 
     /// 打开一条临时分享链接（M9.1）：不需要通行密钥，校验令牌后返回 GuestSession。
-    pub fn open_share(&self, link: String) -> js_sys::Promise {
+    /// `on_stage`（可选）：`("relay", 中继地址)`、`("open", "")`。
+    pub fn open_share(&self, link: String, on_stage: Option<Function>) -> js_sys::Promise {
         let (seed, default_relay, used) = (self.seed, self.default_relay.clone(), self.used.clone());
         future_to_promise(async move {
             if used.replace(true) {
@@ -131,13 +175,15 @@ impl Browser {
             }
             let parsed = ShareLink::parse(&link).map_err(|e| JsError::new(&e))?;
             let relay = share_relay(&parsed.hint, default_relay);
+            stage(&on_stage, "relay", &relay);
             let t = connect(seed, relay).await?;
+            stage(&on_stage, "open", "");
             let guest = GuestShare::open(t, &parsed).await.map_err(js_err)?;
             Ok(JsValue::from(GuestSession { guest: Rc::new(guest) }))
         })
     }
 
-    /// 用通行密钥的签名登录，Promise 的结果是 [`Session`]。`user_handle` 是通行密钥返回的用户标识。
+    /// 用通行密钥的签名登录，Promise 的结果是 [`Session`]。`on_stage`（可选）：`("relay", 中继地址)`、`("login", "")`。`user_handle` 是通行密钥返回的用户标识。
     /// 无论成败，之后这个浏览器都不能再登录（换一个新的）。
     #[allow(clippy::too_many_arguments)]
     pub fn login(
@@ -148,6 +194,7 @@ impl Browser {
         client_data_json: Vec<u8>,
         authenticator_data: Vec<u8>,
         signature: Vec<u8>,
+        on_stage: Option<Function>,
     ) -> js_sys::Promise {
         let (seed, default_relay, used) = (self.seed, self.default_relay.clone(), self.used.clone());
         future_to_promise(async move {
@@ -157,7 +204,9 @@ impl Browser {
             let entry = EntryHandle::decode(&user_handle).ok_or_else(|| JsError::new("这个通行密钥不是 Nexus 的"))?;
             let relay = entry.relay.unwrap_or(default_relay);
             let hint = nexus_fabric_iroh::relay_hint(entry.node, &relay).map_err(|e: String| JsError::new(&e))?;
+            stage(&on_stage, "relay", &relay);
             let t = connect(seed, relay).await?;
+            stage(&on_stage, "login", "");
             t.add_hint(entry.node, &hint);
             let assertion = WebAuthnAssertion { credential_id, client_data_json, authenticator_data, signature };
             let node = WebNode::login(t, entry.node, Timestamp(issued_at_ms as u64), assertion).await.map_err(js_err)?;
@@ -474,6 +523,86 @@ impl Session {
         })
     }
 
+    /// 收件箱（R171）：Promise 的结果是 JSON 对象 `{ devices: [...], unreachable: [...], outdated: [...] }`。
+    /// 每台设备有 node、approver（这把通行密钥有它的审批授权）、approvals（同 `approvals()` 的单子，另有
+    /// signature_required）、questions（同 `questions()`）、recent（kind、id、node、agent、summary、outcome、at_ms）、
+    /// sessions（node、name、agent、clients、created_at_ms、cols、rows）。可见范围由各设备按授权判定。
+    pub fn inbox(&self) -> js_sys::Promise {
+        let node = self.node.clone();
+        future_to_promise(async move {
+            let inbox = node.inbox().await;
+            let devices: Vec<_> = inbox
+                .devices
+                .iter()
+                .map(|d| {
+                    let approver = d.digest.approver.as_ref();
+                    let approvals: Vec<_> = approver
+                        .map(|a| a.approvals.as_slice())
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|a| {
+                            serde_json::json!({
+                                "id": a.id, "node": a.node, "agent": a.agent_label, "via": a.via,
+                                "capability": a.capability, "resource": a.resource, "detail": a.detail, "reason": a.reason,
+                                "created_at_ms": a.created_at.0, "deadline_ms": a.deadline.0,
+                                "signature_required": d.signature_required.contains(&a.id),
+                            })
+                        })
+                        .collect();
+                    let questions: Vec<_> = approver
+                        .map(|a| a.questions.as_slice())
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|q| {
+                            serde_json::json!({
+                                "id": q.id, "node": q.node, "agent": q.agent_label, "type": q.spec.kind.as_str(),
+                                "prompt": q.spec.prompt, "options": q.spec.options, "reason": q.reason,
+                                "created_at_ms": q.created_at.0, "deadline_ms": q.deadline.0,
+                            })
+                        })
+                        .collect();
+                    let recent: Vec<_> = approver
+                        .map(|a| a.recent.as_slice())
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|r| {
+                            serde_json::json!({
+                                "kind": r.kind, "id": r.id, "node": r.node, "agent": r.agent_label,
+                                "summary": r.summary, "outcome": r.outcome, "at_ms": r.at.0,
+                            })
+                        })
+                        .collect();
+                    let sessions: Vec<_> = d
+                        .digest
+                        .sessions
+                        .iter()
+                        .map(|s| {
+                            serde_json::json!({
+                                "node": s.node, "name": s.name, "agent": s.agent_label, "clients": s.clients,
+                                "created_at_ms": s.created_at.0, "cols": s.size.cols, "rows": s.size.rows,
+                            })
+                        })
+                        .collect();
+                    serde_json::json!({
+                        "node": d.node, "approver": approver.is_some(), "approvals": approvals,
+                        "questions": questions, "recent": recent, "sessions": sessions,
+                    })
+                })
+                .collect();
+            let v = serde_json::json!({ "devices": devices, "unreachable": inbox.unreachable, "outdated": inbox.outdated });
+            Ok(JsValue::from(v.to_string()))
+        })
+    }
+
+    /// 结束一台设备上的终端会话（R171）。由目标设备按授权判定并记审计。
+    pub fn session_kill(&self, device: String, session: String) -> js_sys::Promise {
+        let node = self.node.clone();
+        future_to_promise(async move {
+            node.session_kill(&device, &session).await.map_err(js_err)?;
+            Ok(JsValue::UNDEFINED)
+        })
+    }
+
     /// 能读的工作区（M8.1）：Promise 的结果是 JSON 数组，每项有 name、device（保存它的存储设备）。
     pub fn workspaces(&self) -> js_sys::Promise {
         let node = self.node.clone();
@@ -502,6 +631,37 @@ impl Session {
             let f = node.drive_read(&ws, &path, max as u64).await.map_err(js_err)?;
             Ok(JsValue::from(FileData { size: f.size, truncated: f.truncated, bytes: f.bytes }))
         })
+    }
+
+    /// 这把通行密钥能不能往工作区里写（R178）：Promise 的结果是 true / false。存储设备按 `drive.write` 判定并记审计。
+    pub fn can_upload(&self, ws: String) -> js_sys::Promise {
+        let node = self.node.clone();
+        future_to_promise(async move { Ok(JsValue::from_bool(node.drive_can_write(&ws).await.map_err(js_err)?)) })
+    }
+
+    /// 上传一个文件到工作区 `ws` 的目录 `dir`（R178）。`on_progress(已发送字节, 总字节)` 报告进度。
+    /// Promise 的结果是 JSON：`{"status":"committed","commit":"<64 位十六进制>","retried":false}`，
+    /// 或同名文件已存在且没有要求覆盖时 `{"status":"exists"}`。失败时 Promise 被拒绝，提交没有生效。
+    pub fn upload(&self, ws: String, dir: String, name: String, bytes: Vec<u8>, overwrite: bool, on_progress: Function) -> js_sys::Promise {
+        let node = self.node.clone();
+        future_to_promise(async move {
+            let up = nexus_web_core::DriveUpload { ws: &ws, dir: &dir, name: &name, bytes: &bytes, overwrite, now_ms: js_sys::Date::now() as u64 };
+            let progress = |sent: u64, total: u64| {
+                let _ = on_progress.call2(&JsValue::NULL, &JsValue::from(sent as f64), &JsValue::from(total as f64));
+            };
+            let v = match node.drive_upload(&up, progress).await.map_err(js_err)? {
+                nexus_web_core::UploadOutcome::Committed { commit, retried } => {
+                    serde_json::json!({ "status": "committed", "commit": commit, "retried": retried })
+                }
+                nexus_web_core::UploadOutcome::Exists => serde_json::json!({ "status": "exists" }),
+            };
+            Ok(JsValue::from(v.to_string()))
+        })
+    }
+
+    /// 单个上传文件的上限（字节），页面在读文件之前据此在本地拒绝（R178）。
+    pub fn upload_limit() -> f64 {
+        nexus_web_core::MAX_UPLOAD as f64
     }
 
     /// 设备上能用的服务（M8.2）：Promise 的结果是 JSON 数组，每项有 name、proto。
@@ -590,6 +750,21 @@ impl Session {
             let mut ui = JsUi { on_output, on_notice, rx };
             let size = Size { cols, rows };
             let (code, message) = terminal_end_result(node.run_terminal(&device, &session, size, &mut ui).await);
+            let _ = on_end.call2(&JsValue::NULL, &JsValue::from(code), &JsValue::from(message));
+        });
+        Terminal { tx }
+    }
+
+    /// 只读查看一台设备上已有的会话（R171）：按 `cols`×`rows`（会话当前的尺寸）附着、不新建；返回的终端上的
+    /// `keys`、`resize` 不发给会话，只有 `leave` 有效。回调同 `open`。
+    #[allow(clippy::too_many_arguments)]
+    pub fn watch(&self, device: String, session: String, cols: u16, rows: u16, on_output: Function, on_notice: Function, on_end: Function) -> Terminal {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let node = self.node.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let mut ui = JsUi { on_output, on_notice, rx };
+            let size = Size { cols, rows };
+            let (code, message) = terminal_end_result(node.watch_session(&device, &session, size, &mut ui).await);
             let _ = on_end.call2(&JsValue::NULL, &JsValue::from(code), &JsValue::from(message));
         });
         Terminal { tx }
