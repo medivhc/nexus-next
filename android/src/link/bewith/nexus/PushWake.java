@@ -283,10 +283,9 @@ final class PushWake {
         Intent open = new Intent(context, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         PendingIntent pi = PendingIntent.getActivity(context, 136, open,
             PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-        Notification n = new Notification.Builder(context, CHANNEL)
-            .setSmallIcon(android.R.drawable.ic_dialog_alert)
-            .setContentTitle("Nexus：有待处理的审批或问题")
-            .setContentText("打开 Nexus 连接后在收件箱查看；没人裁决时到期自动拒绝")
+        Notification n = NotificationLook.apply(context, new Notification.Builder(context, CHANNEL), true)
+            .setContentTitle("有待处理的审批或问题")
+            .setContentText("打开后在收件箱查看；没人裁决时到期自动拒绝")
             .setContentIntent(pi)
             .setAutoCancel(true)
             .setCategory(Notification.CATEGORY_REMINDER)

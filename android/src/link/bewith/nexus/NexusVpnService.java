@@ -1327,12 +1327,21 @@ public class NexusVpnService extends VpnService {
 
     private void foreground() {
         NotificationManager nm = getSystemService(NotificationManager.class);
-        nm.createNotificationChannel(new NotificationChannel(STATUS_CHANNEL, "Nexus", NotificationManager.IMPORTANCE_LOW));
+        statusChannel(nm);
         // 刚启动时还不知道连没连上（R147）：之后由状态刷新改成真实状态。
         boolean proxyEngine = profile != null && NexusCore.nativeProxyEngineEnabled(profileDirectory().getAbsolutePath());
-        String statusText = proxyEngine ? "正在连接… · 本地代理引擎托管中" : "正在连接…";
-        Notification n = statusNotification(statusText, "info");
-        Log.i(TAG, "通知：" + statusText);
+        JSONObject view = new JSONObject();
+        try {
+            view.put("title", "正在连接…").put("text", "连上你的个人网络后显示在线设备").put("level", "info")
+                .put("public_title", "正在连接…").put("public_text", "连上你的个人网络后显示在线设备");
+            if (proxyEngine) {
+                view.put("sub_text", "本地代理引擎");
+            }
+        } catch (JSONException ignored) {
+            // 常量键值不会失败
+        }
+        Notification n = statusNotification(view);
+        Log.i(TAG, "通知：" + view.optString("title") + "｜" + view.optString("text"));
         if (Build.VERSION.SDK_INT >= 34) {
             startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
         } else {
@@ -1353,16 +1362,47 @@ public class NexusVpnService extends VpnService {
         return PendingIntent.getActivity(this, 3, open, PendingIntent.FLAG_IMMUTABLE);
     }
 
-    private Notification statusNotification(String text, String level) {
-        return new Notification.Builder(this, STATUS_CHANNEL)
-            .setContentTitle("Nexus")
+    /** 常驻状态通知的频道（R176：系统设置里叫“连接状态”，不再只叫“Nexus”）。 */
+    private static void statusChannel(NotificationManager nm) {
+        NotificationChannel ch = new NotificationChannel(STATUS_CHANNEL, "连接状态", NotificationManager.IMPORTANCE_LOW);
+        ch.setDescription("常驻显示是否连上个人网络、几台设备在线");
+        ch.setShowBadge(false);
+        nm.createNotificationChannel(ch);
+    }
+
+    /**
+     * 常驻状态通知（R147 状态，R176 排版）：标题就是状态，第二行是在线设备与路径或下一步，展开看逐台列表；
+     * 头部附“本地代理引擎”；锁屏上只显示不含设备名的版本。文字都由核心给出（{@code nativeVpnStatus}）。
+     */
+    private Notification statusNotification(JSONObject view) {
+        boolean warn = "warn".equals(view.optString("level"));
+        String title = view.optString("title", "Nexus");
+        String text = view.optString("text");
+        String subText = view.isNull("sub_text") ? null : view.optString("sub_text", null);
+        Notification.Builder lock = NotificationLook.apply(this, new Notification.Builder(this, STATUS_CHANNEL), warn)
+            .setContentTitle(view.optString("public_title", title))
+            .setShowWhen(false);
+        String publicText = view.optString("public_text");
+        if (!publicText.isEmpty()) {
+            lock.setContentText(publicText);
+        }
+        Notification.Builder b = NotificationLook.apply(this, new Notification.Builder(this, STATUS_CHANNEL), warn)
+            .setContentTitle(title)
             .setContentText(text)
-            .setSmallIcon("warn".equals(level) ? android.R.drawable.stat_sys_warning : android.R.drawable.stat_sys_upload_done)
+            .setSubText(subText)
+            .setShowWhen(false)
+            .setCategory(Notification.CATEGORY_SERVICE)
+            .setVisibility(Notification.VISIBILITY_PRIVATE)
+            .setPublicVersion(lock.build())
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(openAppFromNotification())
-            .addAction(new Notification.Action.Builder(null, "诊断", openDiagnostics()).build())
-            .build();
+            .addAction(new Notification.Action.Builder(null, "诊断", openDiagnostics()).build());
+        String big = view.isNull("big_text") ? "" : view.optString("big_text");
+        if (!big.isEmpty()) {
+            b.setStyle(new Notification.BigTextStyle().bigText(text + "\n\n" + big));
+        }
+        return b.build();
     }
 
     // ---- R147：真实连接状态与自动恢复 ----
@@ -1521,23 +1561,23 @@ public class NexusVpnService extends VpnService {
                 "online", view.optInt("online"), "others", view.optInt("others"), "text", view.optString("text"));
         }
         lastState = state;
-        String text = view.optString("text");
+        String text = view.optString("title") + "｜" + view.optString("text");
         if (!text.equals(lastText)) {
             // 自动化回归（tools/android_n1_n2_e2e.py）据此核对通知文字的变化。
             Log.i(TAG, "通知：" + text);
             lastText = text;
         }
         NotificationManager nm = getSystemService(NotificationManager.class);
-        nm.notify(STATUS_ID, statusNotification(text, view.optString("level")));
+        nm.notify(STATUS_ID, statusNotification(view));
         if (view.optBoolean("alert")) {
             nm.createNotificationChannel(new NotificationChannel(ALERT_CHANNEL, "连接提醒", NotificationManager.IMPORTANCE_DEFAULT));
             String alertText = view.optString("alert_text");
             Log.i(TAG, "断连提醒：" + alertText.replace('\n', ' '));
-            nm.notify(ALERT_ID, new Notification.Builder(this, ALERT_CHANNEL)
-                .setContentTitle("Nexus 连接已断开")
+            nm.notify(ALERT_ID, NotificationLook.apply(this, new Notification.Builder(this, ALERT_CHANNEL), true)
+                .setContentTitle("连接已断开")
                 .setContentText(alertText.split("\n", 2)[0])
                 .setStyle(new Notification.BigTextStyle().bigText(alertText))
-                .setSmallIcon(android.R.drawable.stat_sys_warning)
+                .setCategory(Notification.CATEGORY_STATUS)
                 .setAutoCancel(true)
                 .setContentIntent(openAppFromNotification())
                 .addAction(new Notification.Action.Builder(null, "诊断", openDiagnostics()).build())

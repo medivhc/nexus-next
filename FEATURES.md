@@ -9,7 +9,7 @@
 ## 需求追踪入口（2026-12-02）
 
 - **[完整需求矩阵](docs/requirements-matrix.md)**：逐 R 编号关联 Issue、PR 和验收限制；本文件每条 `- 状态：` 是唯一权威实现状态，矩阵不得独立变更其定义。
-- 本交付实现 **165 条需求**。Product V1 的 R119–R121 在 [PR #65](https://github.com/medivhc/nexus-next/pull/65) 合入 `main`，各环境结果见 [验收记录](docs/feature-points/Product-v1-acceptance.md)；R122–R123 设计见 [PR #66](https://github.com/medivhc/nexus-next/pull/66)，实现与验收已在 [PR #67](https://github.com/medivhc/nexus-next/pull/67) 合入 `main@c150f07`（官方生产托管发现服务尚未部署，验收基于官方兼容模拟实例与自建发现实例）；R124–R125 在 [PR #71](https://github.com/medivhc/nexus-next/pull/71) 合入；R126–R135（连通性韧性）见 [PR #72 设计](docs/design-relay-mesh.md) 与 [功能点与验收](docs/feature-points/relay-mesh.md)；R142–R143 本地代理引擎（精简 `clash-rs`）与 Android 后台保活引导见 [需求与验收](docs/feature-points/local-proxy-engine.md)（实体手机 8h Doze/OEM 后台保活仍为 `BLOCKED(real-device)`）；R147 Android VPN 真实连接状态与断线自动恢复见 [需求与验收](docs/feature-points/android-vpn-state.md)（Android 外壳接线 `NOT_RUN`，真机 `BLOCKED(real-device)`）。
+- 本交付实现 **179 条需求**。Product V1 的 R119–R121 在 [PR #65](https://github.com/medivhc/nexus-next/pull/65) 合入 `main`，各环境结果见 [验收记录](docs/feature-points/Product-v1-acceptance.md)；R122–R123 设计见 [PR #66](https://github.com/medivhc/nexus-next/pull/66)，实现与验收已在 [PR #67](https://github.com/medivhc/nexus-next/pull/67) 合入 `main@c150f07`（官方生产托管发现服务尚未部署，验收基于官方兼容模拟实例与自建发现实例）；R124–R125 在 [PR #71](https://github.com/medivhc/nexus-next/pull/71) 合入；R126–R135（连通性韧性）见 [PR #72 设计](docs/design-relay-mesh.md) 与 [功能点与验收](docs/feature-points/relay-mesh.md)；R142–R143 本地代理引擎（精简 `clash-rs`）与 Android 后台保活引导见 [需求与验收](docs/feature-points/local-proxy-engine.md)（实体手机 8h Doze/OEM 后台保活仍为 `BLOCKED(real-device)`）；R147 Android VPN 真实连接状态与断线自动恢复见 [需求与验收](docs/feature-points/android-vpn-state.md)（Android 外壳接线 `NOT_RUN`，真机 `BLOCKED(real-device)`）。
 - **已有自动化基线**：[#46](https://github.com/medivhc/nexus-next/pull/46) 的 Android AOSP 模拟器双 App/切网回归已于 2026-11-29 合入；[#47](https://github.com/medivhc/nexus-next/issues/47) 跟踪出口与自适应选路安全测试；后续优先复用 sim、Linux netns、redroid、AOSP、CI runner 及可选 VPS。
 - **下一阶段开发与验收**：Product V1 的服务级测量、连接归因与统一 UI 见 [开发方案](docs/feature-points/Product-v1-diagnostics.md) / [#62](https://github.com/medivhc/nexus-next/issues/62)；设备审批入网与发现服务见 [规格与验收](docs/feature-points/device-enrollment-discovery.md) / [PR #67](https://github.com/medivhc/nexus-next/pull/67)；本期仅将可复现的模拟器、redroid、netns、容器、CI runner 和可选 VPS 测试作为完成门槛，不安排实体设备测试。
 - 新需求先注册 R 编号与验收行为，再关联开发 Issue、PR 和执行证据；不要仅凭 Issue 关闭或 PR 合并推断全量验收通过。
@@ -1047,3 +1047,10 @@
 - 网页门户提供网页应用清单（名称、图标、主题色、独立窗口），可“添加到主屏幕”；iPhone 上按系统要求先添加到主屏幕再打开后才能开启推送。
 - 有审批授权的通行密钥登录可「打开推送通知」：浏览器授予通知权限后订阅 Web Push，经 Nexus 通道把订阅（推送地址与加密公钥）连同一个随机唤醒句柄登记到各设备（同 R136 的设计：登记与这把通行密钥绑定）。之后有命中 `ask` 的审批单或给本人的问题时，目标设备向推送服务发送加密的 Web Push（RFC 8291 + VAPID），**内容只有不透明句柄**，不含 agent、命令、资源、理由、设备名或网络 ID；页面关闭时也会显示通知“Nexus · 有新的待办，点开查看”，点开打开门户收件箱（需登录后才取回内容）。
 - 关闭推送、通行密钥被吊销或撤销审批授权后删除登记、旧句柄失效；推送服务回应 404/410 时删除登记。推送丢失或不可用时审批结果与没有推送时一致（超时仍按拒绝）。界面显示各设备登记结果（已登记 / 连不上 / 版本较旧），通知权限被拒时说明去系统设置允许。
+
+### R176 Android 通知栏内容：标题即状态、点名在线设备、锁屏隐藏设备名、统一图标
+- 状态：已实现（文案纯函数 `PASS(sim)`；外壳本地 `javac`/`aapt2` 通过，AOSP 回归由 CI 跑；真机 OEM 通知样式 `BLOCKED(real-device)`。见 [需求与验收](docs/feature-points/android-notifications.md)）
+- 常驻状态通知的标题直接写状态（`已连接 · 2/3 台在线`、`正在连接…`、`未入网`、`等待网络`、`连接已断开 · 正在重连`、`VPN 已停止`），不再固定写“Nexus”；第二行写在线设备名与直连/中继（最多点名 3 台）或下一步怎么办，展开后逐台列出（最多 8 行）。
+- 本地代理引擎的提示放在通知头部；锁屏上只显示状态、不显示设备名；不显示时间戳；系统设置里的通知类别叫“连接状态”。
+- 所有 Nexus 通知用同一套单色小图标（正常 / 需要注意两种）与强调色，代替系统默认图标；断连提醒与推送唤醒的标题去掉重复的“Nexus”。
+- 不改连接状态判断、重连逻辑与线上协议。
