@@ -100,26 +100,26 @@ scenario! {
         let browser = logged_in(&w, "phone", &mut phone, &["approval.*@**", "node.info@**"]).await;
 
         // F172-1：还没登记。认证器没做用户验证（UV=0）时不能登记，并说明原因。
-        assert_eq!(browser.signer_status("home").await.unwrap(), false);
+        assert!(!browser.signer_status("home").await.unwrap());
         phone.user_verified = false;
         let r = browser.signer_enroll("home", &mut phone).await;
         let e = r.expect_err("UV=0 不能登记");
         assert!(e.message.contains("用户验证"), "{}", e.message);
         phone.user_verified = true;
-        assert_eq!(browser.signer_status("home").await.unwrap(), false);
+        assert!(!browser.signer_status("home").await.unwrap());
         // 挑战不是本次登记的（拿裁决挑战的形状随便签）：不能登记。
         let c = browser.sign_prepare("home", WebSignPurpose::Enroll).await.unwrap();
         let bogus = phone.sign(b"not-the-enroll-challenge-at-all!");
         assert!(browser.signer_enroll_with("home", &c, bogus).await.is_err());
-        assert_eq!(browser.signer_status("home").await.unwrap(), false);
+        assert!(!browser.signer_status("home").await.unwrap());
 
         browser.signer_enroll("home", &mut phone).await.expect("带 UV 的断言应当能登记");
-        assert_eq!(browser.signer_status("home").await.unwrap(), true);
+        assert!(browser.signer_status("home").await.unwrap());
         let v = w.cli_ok("home", &["approval", "signer", "ls"]).await;
         assert_eq!((v["signers"][0]["device"].as_str(), v["signers"][0]["kind"].as_str()), (Some("phone"), Some("passkey")), "{v}");
         // 移除后消失，再登记回来。
         browser.signer_remove("home").await.unwrap();
-        assert_eq!(browser.signer_status("home").await.unwrap(), false);
+        assert!(!browser.signer_status("home").await.unwrap());
         let v = w.cli_ok("home", &["approval", "signer", "ls"]).await;
         assert_eq!(v["signers"], serde_json::json!([]), "{v}");
         browser.signer_enroll("home", &mut phone).await.unwrap();
@@ -136,7 +136,7 @@ scenario! {
         // 另一把有审批授权、但没登记的通行密钥。
         let mut tablet = passkey(43);
         let other = logged_in(&w, "tablet", &mut tablet, &["approval.*@**", "node.info@**"]).await;
-        assert_eq!(other.signer_status("home").await.unwrap(), false);
+        assert!(!other.signer_status("home").await.unwrap());
 
         let cred = issue(&w, "ci", &[("--sign", "term.exec@home")]).await;
         let exec = ["--agent", cred.as_str(), "exec", "home", "--", "echo", "web-signed-ok"];
