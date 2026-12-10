@@ -4,8 +4,14 @@ import init, { Browser } from "./pkg/nexus_web.js";
 import { classifyShareError, mountShareView, normalizeReplyHeaders, renderStateBox } from "./share.mjs";
 import { drawFrame, keysymFor, rfbButtons, toScreen, wheelButton } from "./desktop.mjs";
 import { mountInbox } from "./inbox.mjs";
+import { mountUpload } from "./upload.mjs";
 import { linkHostKey, mountSshTerminal } from "./ssh.mjs";
 import { keyboardInset, mountKeyBar, mountSessionPicker, sessionPickerModel, shouldShowKeyBar } from "./terminal-ui.mjs";
+import {
+  BOOT_STEPS, LOGIN_STEPS, SHARE_STEPS, createProgress, deviceCardModel, describeFailure, expiryState, fetchWithProgress,
+  inboxBadge, mountProgress, mountSections, progressBytes, progressDetail, progressDone, progressFail, progressReset,
+  progressStart, progressView, relayHost,
+} from "./portal.mjs";
 
 const $ = (id) => document.getElementById(id);
 let disposeDiagnostics = null;
@@ -17,7 +23,8 @@ const show = (id) => {
     disposeDiagnostics = null;
   }
   if (id !== "devices") inboxStop();
-  for (const s of ["enroll", "login", "share-view", "devices", "diagnostics", "files", "terminal", "desktop"]) $(s).hidden = s !== id;
+  for (const s of ["boot", "enroll", "login", "share-view", "devices", "diagnostics", "files", "terminal", "desktop"]) $(s).hidden = s !== id;
+  document.body.dataset.view = id;
 };
 const status = (text) => { $("status").textContent = text; };
 const fail = (e) => { $("error").textContent = String(e && e.message ? e.message : e); };
@@ -26,6 +33,57 @@ const bytes = (buf) => new Uint8Array(buf);
 // 中继来自登记链接或通行密钥里的入口信息；都没有时是页面所在的站点（锚点在同一台机器上提供页面和中继）。
 const relay = location.origin;
 const rpId = location.hostname;
+
+// ---- 载入进度（R179）：状态机在 portal.mjs，这里接到真实的下载、清理、通行密钥和网页节点核心。 ----
+
+const now = () => performance.now();
+let progress = createProgress(LOGIN_STEPS);
+let progressUi = null;
+let coreReady = false;
+
+function renderProgress() {
+  if (progressUi) progressUi.render(progress, now());
+}
+setInterval(() => { if (progressUi && !$("boot").hidden && progressView(progress, now()).running) renderProgress(); }, 200);
+
+function startProgress(steps, title, subtitle, onRetry) {
+  progress = createProgress(steps);
+  progressUi = mountProgress(document, $("boot"), { title, subtitle, onRetry });
+  renderProgress();
+}
+
+async function runStep(id, fn, detail = "") {
+  progress = progressStart(progress, id, now(), detail);
+  renderProgress();
+  const r = await fn();
+  progress = progressDone(progress, id, now());
+  renderProgress();
+  return r;
+}
+
+// 正在进行的一步失败：停在那一步，写明原因，等「重试」。
+function failRunning(e) {
+  const running = progress.steps.find((st) => st.state === "running");
+  if (running) progress = progressFail(progress, running.id, now(), describeFailure(running.id, e));
+  show("boot");
+  renderProgress();
+}
+
+// 下载网页节点核心（边下边报字节数）并启动；准备本机：清掉上次可能留下的存储和转发程序。
+async function prepare() {
+  if (!coreReady) {
+    await runStep("core", async () => {
+      const wasm = await fetchWithProgress(fetch, new URL("pkg/nexus_web_bg.wasm", location.href), (loaded, total) => {
+        progress = progressBytes(progress, "core", loaded, total);
+      });
+      await init({ module_or_path: wasm });
+      coreReady = true;
+    });
+  } else if (progress.steps[0].state !== "done") {
+    progress = progressDone(progressStart(progress, "core", now()), "core", now());
+  }
+  await runStep("prepare", () => wipe());
+}
 
 async function enroll(link) {
   show("enroll");
@@ -48,61 +106,216 @@ async function enroll(link) {
       const label = await browser.enroll(link, bytes(cred.rawId), bytes(spki), rpId);
       history.replaceState(null, "", location.pathname + location.search);
       status("");
-      $("enroll").innerHTML = `<h1>已登记为 ${escapeHtml(label)}</h1><p>现在可以 <a href="${location.pathname + location.search}">登录</a>。</p>`;
+      $("enroll").querySelector(".gate-card").innerHTML =
+        `<div class="gate-icon is-done" aria-hidden="true"></div><h1>已登记为 ${escapeHtml(label)}</h1><p>现在可以 <a href="${location.pathname + location.search}">登录</a>。</p>`;
     } catch (e) { status(""); fail(e); }
   };
 }
 
-async function login() {
+function login() {
   show("login");
-  $("login-go").onclick = async () => {
-    $("error").textContent = "";
-    try {
-      // 每次尝试都用新的临时身份：一个身份只能登录一次。
-      const browser = new Browser(relay);
-      const issuedAt = Date.now();
-      const got = await navigator.credentials.get({
+  $("login-go").onclick = () => attemptLogin();
+}
+
+// 通行密钥验证 → 连接中继 → 登录设备 → 读取设备列表。每次尝试都用新的临时身份：一个身份只能登录一次，
+// 所以重试连接中继或登录也要重新验证通行密钥。
+async function attemptLogin() {
+  $("error").textContent = "";
+  progress = progressReset(progress, "passkey");
+  show("boot");
+  progressUi.setTitle("正在登录", "端到端安全连接初始化中");
+  renderProgress();
+  try {
+    const browser = new Browser(relay);
+    const issuedAt = Date.now();
+    const got = await runStep("passkey", async () => {
+      if (!navigator.credentials || !window.PublicKeyCredential) {
+        throw Object.assign(new Error("没有 WebAuthn"), { name: "NotSupportedError" });
+      }
+      const g = await navigator.credentials.get({
         publicKey: { challenge: browser.challenge(issuedAt), rpId, userVerification: "required" },
       });
-      const r = got.response;
-      if (!r.userHandle) throw new Error("这个通行密钥不是 Nexus 的");
-      status("连接中…");
-      const session = await browser.login(
-        bytes(r.userHandle), issuedAt, bytes(got.rawId),
-        bytes(r.clientDataJSON), bytes(r.authenticatorData), bytes(r.signature),
-      );
-      status("");
-      $("who").textContent = `${session.label()} · ${new Date(session.expires_at_ms()).toLocaleTimeString()} 前有效`;
-      currentSession = session;
-      devices(session);
-    } catch (e) { status(""); fail(e); }
+      if (!g.response.userHandle) throw new Error("这个通行密钥不是 Nexus 的");
+      return g;
+    });
+    const r = got.response;
+    progress = progressStart(progress, "relay", now());
+    renderProgress();
+    const session = await browser.login(
+      bytes(r.userHandle), issuedAt, bytes(got.rawId),
+      bytes(r.clientDataJSON), bytes(r.authenticatorData), bytes(r.signature),
+      (stage, detail) => {
+        if (stage === "relay") progress = progressDetail(progress, "relay", `经 ${relayHost(detail)}`);
+        if (stage === "login") progress = progressStart(progressDone(progress, "relay", now()), "login", now());
+        renderProgress();
+      },
+    );
+    progress = progressDone(progress, "login", now());
+    await runStep("devices", async () => enterPortal(session));
+  } catch (e) {
+    failRunning(e);
+  }
+}
+
+// ---- 门户（R179）：顶部条、分区（设备 / 收件箱 / 文件 / 本机硬件）、有效期、退出并清理。 ----
+
+let sections = null;
+let portalSection = "devices";
+let expiryTimer = null;
+
+function enterPortal(session) {
+  currentSession = session;
+  const who = $("who");
+  who.textContent = "";
+  const label = document.createElement("span");
+  label.className = "who-label";
+  label.textContent = session.label();
+  const exp = document.createElement("span");
+  exp.id = "expiry";
+  who.append(label, exp);
+  $("logout").hidden = false;
+  $("path-badge").hidden = false;
+  $("logout").onclick = () => logout();
+  portalSection = "devices";
+  const tickExpiry = () => {
+    const st = expiryState(session.expires_at_ms(), Date.now());
+    exp.textContent = st.label;
+    exp.classList.toggle("is-warn", st.warn);
+    $("expiry-warn").hidden = !st.notice;
+    $("expiry-warn").textContent = st.notice;
   };
+  clearInterval(expiryTimer);
+  tickExpiry();
+  expiryTimer = setInterval(tickExpiry, 15000);
+  devices(session);
+}
+
+// 退出并清理：离开所有会话（终端、远程桌面、只读查看、网页服务的 WebSocket、硬件）、注销转发程序、
+// 清空页面存储，回到登录页。各处在 pagehide 上挂的清理就是“离开”，这里照样触发一次。
+async function logout() {
+  const session = currentSession;
+  $("logout").disabled = true;
+  status("正在退出并清理…");
+  try {
+    dispatchEvent(new Event("pagehide"));
+    // 登录对象稍后再释放：立即释放会让终端来不及向设备发出“离开”（设备要等 15 秒没心跳才判定断开）。
+    if (session) setTimeout(() => { try { session.free(); } catch { /* 已释放 */ } }, 3000);
+    await wipe();
+  } finally {
+    clearInterval(expiryTimer);
+    currentSession = null;
+    $("who").textContent = "";
+    $("logout").hidden = true;
+    $("logout").disabled = false;
+    $("path-badge").hidden = true;
+    $("expiry-warn").hidden = true;
+    if (sections) sections.setBadge("inbox", 0);
+    $("inbox-summary").hidden = true;
+    $("error").textContent = "";
+    status("");
+    progress = progressReset(progress, "passkey");
+    login();
+  }
 }
 
 function devices(session) {
+  if (currentSession !== session) return; // 已经退出
   show("devices");
+  if (!sections) {
+    const panels = { devices: $("panel-devices"), inbox: $("panel-inbox"), files: $("panel-files"), hardware: $("panel-hardware") };
+    sections = mountSections(document, $("portal-nav"), panels, { initial: portalSection, onChange: (id) => { portalSection = id; } });
+  } else {
+    sections.go(portalSection);
+  }
   const list = $("device-list");
   list.innerHTML = "";
-  for (const name of JSON.parse(session.devices())) {
+  const names = JSON.parse(session.devices());
+  $("device-count").textContent = `共 ${names.length} 台`;
+  if (names.length === 0) {
     const li = document.createElement("li");
-    li.innerHTML = `<span class="name">${escapeHtml(name)}</span>`;
+    li.className = "device-empty muted";
+    li.textContent = "这把通行密钥没有可见的设备。";
+    list.append(li);
+  }
+  for (const name of names) {
+    const li = document.createElement("li");
+    li.className = "device-card";
+    li.dataset.device = name;
+    const head = document.createElement("div");
+    head.className = "device-head";
+    const nameEl = document.createElement("span");
+    nameEl.className = "name";
+    nameEl.textContent = name;
+    const statusPill = document.createElement("span");
+    const rtt = document.createElement("span");
+    head.append(nameEl, statusPill, rtt);
+    const sub = document.createElement("div");
+    sub.className = "device-sub";
+    const paint = (report) => {
+      const m = deviceCardModel(name, report);
+      li.dataset.status = m.status.kind;
+      statusPill.className = `pill pill-${m.status.kind}`;
+      statusPill.textContent = m.status.label;
+      rtt.className = "pill pill-unmeasured";
+      rtt.textContent = m.rtt.label;
+      sub.textContent = m.path.label;
+      sub.dataset.path = m.path.kind;
+    };
+    paint(null);
+    const serviceActions = document.createElement("div");
+    serviceActions.className = "device-services";
+    const actions = document.createElement("div");
+    actions.className = "device-actions";
     const open = document.createElement("button");
     open.textContent = "终端";
     open.className = "open-terminal";
+    open.setAttribute("aria-label", `${name} 终端`);
     open.onclick = () => pickSession(session, name);
     const detail = document.createElement("button");
-    detail.textContent = "设备详情";
-    detail.className = "open-diagnostics";
+    detail.textContent = "详情";
+    detail.className = "open-diagnostics secondary";
+    detail.setAttribute("aria-label", `${name} 设备详情`);
     detail.onclick = () => deviceDiagnostics(session, name);
-    const serviceActions = document.createElement("span");
-    serviceActions.className = "device-services";
-    li.append(open, detail, serviceActions);
+    actions.append(open, detail);
+    li.append(head, sub, serviceActions, actions);
     list.append(li);
+    session.diagnostic_path(name).then((json) => {
+      if (currentSession === session && li.isConnected) paint(JSON.parse(json));
+    }, () => { if (li.isConnected) paint({ reachable: null, error: "unknown" }); });
     webServices(session, name, serviceActions);
   }
   hardwareControls(session);
   workspaces(session);
   inbox(session);
+}
+
+function renderInboxSummary(view) {
+  const box = $("inbox-summary");
+  const n = inboxBadge(view);
+  if (sections) sections.setBadge("inbox", n);
+  const items = [];
+  if (view.approvals.length) items.push(`${view.approvals.length} 张待审批`);
+  if (view.questions.length) items.push(`${view.questions.length} 个待回答的问题`);
+  if (view.sessions.length) items.push(`${view.sessions.length} 个 agent 终端会话`);
+  box.hidden = items.length === 0;
+  box.textContent = "";
+  if (!items.length) return;
+  const h = document.createElement("h2");
+  h.textContent = "收件箱摘要";
+  if (n) {
+    const pill = document.createElement("span");
+    pill.className = "pill pill-danger";
+    pill.textContent = `${n} 待处理`;
+    h.append(pill);
+  }
+  const p = document.createElement("p");
+  p.textContent = items.join(" · ");
+  const go = document.createElement("button");
+  go.type = "button";
+  go.className = "link-button";
+  go.textContent = "打开收件箱 →";
+  go.onclick = () => sections.go("inbox");
+  box.append(h, p, go);
 }
 
 async function deviceDiagnostics(session, device) {
@@ -145,6 +358,10 @@ function inbox(session) {
     watch: (s, host, onEnd) => watchSession(session, s, host, onEnd),
     enter: (s) => terminal(session, s.node, s.name),
     confirm: (text) => confirm(text),
+    onView: (view) => {
+      $("inbox-unavailable").hidden = view.visible;
+      renderInboxSummary(view);
+    },
   });
   addEventListener("pagehide", inboxStop, { once: true });
 }
@@ -186,7 +403,10 @@ function renderHardwareStatus(session) {
   const enabled = new Set(JSON.parse(session.hardware_enabled()));
   for (const [kind, id] of [["camera", "hw-camera"], ["microphone", "hw-microphone"], ["location", "hw-location"]]) {
     const btn = $(id);
-    if (btn) btn.textContent = enabled.has(kind) ? "关闭" : "开启";
+    if (btn) {
+      btn.textContent = enabled.has(kind) ? "关闭" : "开启";
+      btn.setAttribute("aria-checked", enabled.has(kind) ? "true" : "false");
+    }
   }
   const active = JSON.parse(session.hardware_active());
   const banner = $("hw-active");
@@ -515,20 +735,35 @@ async function workspaces(session) {
       li.innerHTML = `<span class="name">${escapeHtml(w.name)}</span><span class="muted">${escapeHtml(w.device)}</span>`;
       const open = document.createElement("button");
       open.textContent = "浏览";
-      open.onclick = () => browse(session, w.name, "");
+      open.onclick = () => browse(session, w.name, "", w.device);
       li.append(open);
       list.append(li);
     }
   } catch (e) { fail(e); }
 }
 
-async function browse(session, ws, path) {
+// R178：当前目录的上传入口（逻辑在 upload.mjs）；同一目录刷新列表时保留进度行。
+let uploadMount = null;
+function uploadHere(session, ws, path, device) {
+  const key = `${ws}:/${path}`;
+  if (uploadMount?.key === key) return;
+  uploadMount?.dispose();
+  const touch = matchMedia("(pointer: coarse)").matches || navigator.maxTouchPoints > 0;
+  uploadMount = mountUpload(document, $("files-upload"), session, {
+    ws, dir: path, device, touch, win: window, dropTarget: $("files"),
+    onCommitted: () => browse(session, ws, path, device),
+  });
+  uploadMount.key = key;
+}
+
+async function browse(session, ws, path, device = "") {
   $("error").textContent = "";
   show("files");
   $("preview").hidden = true;
   $("files-path").textContent = `${ws}:/${path}`;
   const parent = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
-  $("files-back").onclick = () => (path ? browse(session, ws, parent) : devices(session));
+  $("files-back").onclick = () => (path ? browse(session, ws, parent, device) : (uploadMount?.dispose(), uploadMount = null, devices(session)));
+  uploadHere(session, ws, path, device);
   const list = $("file-list");
   list.innerHTML = "";
   let entries;
@@ -544,7 +779,7 @@ async function browse(session, ws, path) {
     const info = document.createElement("span");
     info.className = "muted";
     info.textContent = e.kind === "file" ? humanSize(e.size) : e.kind === "symlink" ? `→ ${e.target}` : "";
-    if (e.kind === "dir") a.onclick = (ev) => { ev.preventDefault(); browse(session, ws, full); };
+    if (e.kind === "dir") a.onclick = (ev) => { ev.preventDefault(); browse(session, ws, full, device); };
     else if (e.kind === "file") a.onclick = (ev) => { ev.preventDefault(); preview(session, ws, full, e.name); };
     else a.onclick = (ev) => ev.preventDefault();
     li.append(a, info);
@@ -912,27 +1147,45 @@ function triggerBlobDownload(data, mime, name) {
   setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 
+// 访客分享（R179 载入进度）：核心下载 → 准备本机 → 连接中继 → 打开分享。连中继失败停在进度里可重试；
+// 分享本身的结局（过期、撤销、无权）仍按分享页的说明显示。
 async function openShare(link) {
   if (shareCleanup) {
     shareCleanup();
     shareCleanup = null;
   }
-  show("share-view");
   $("error").textContent = "";
   $("who").textContent = "访客";
   document.title = "临时分享 · Nexus";
-  $("share-title").textContent = "临时分享（只读）";
-  $("share-meta").innerHTML = "";
-  renderStateBox($("share-body"), {
-    kind: "loading",
-    title: "正在打开分享…",
-    detail: "正在连接分享设备并校验访问权限。",
-  });
-  status("正在打开分享…");
+  progress = progressReset(progress, "relay");
+  show("boot");
+  renderProgress();
+  let guest;
   try {
     const browser = new Browser(relay);
-    const guest = await browser.open_share(link);
-    status("");
+    progress = progressStart(progress, "relay", now());
+    renderProgress();
+    guest = await browser.open_share(link, (stage, detail) => {
+      if (stage === "relay") progress = progressDetail(progress, "relay", `经 ${relayHost(detail)}`);
+      if (stage === "open") progress = progressStart(progressDone(progress, "relay", now()), "open", now());
+      renderProgress();
+    });
+    progress = progressDone(progress, "open", now());
+    renderProgress();
+  } catch (e) {
+    const atRelay = progress.steps.find((st) => st.id === "relay").state === "running";
+    if (atRelay) return failRunning(e);
+    progress = progressFail(progress, "open", now(), describeFailure("open", e));
+    show("share-view");
+    $("share-title").textContent = "临时分享（只读）";
+    $("share-meta").innerHTML = "";
+    renderStateBox($("share-body"), classifyShareError(e));
+    return;
+  }
+  show("share-view");
+  $("share-title").textContent = "临时分享（只读）";
+  $("share-meta").innerHTML = "";
+  try {
     const info = JSON.parse(guest.info());
     shareCleanup = await mountShareView({
       guest,
@@ -980,10 +1233,23 @@ addEventListener("pagehide", () => {
   services.clear();
   wipe();
 });
-await wipe();
-await init();
-
+// 打开页面：先显示载入进度（下载核心、准备本机），再按链接进入登记、访客分享或登录。
 const hash = location.hash.slice(1);
-if (hash.startsWith("enroll=")) enroll(hash);
-else if (hash.startsWith("share=")) openShare(hash);
-else login();
+const mode = hash.startsWith("enroll=") ? "enroll" : hash.startsWith("share=") ? "share" : "login";
+const afterPrepare = () => (mode === "enroll" ? enroll(hash) : mode === "share" ? openShare(hash) : login());
+const retry = (id) => {
+  if (id === "core" || id === "prepare") {
+    progress = progressReset(progress, id);
+    renderProgress();
+    prepare().then(afterPrepare, failRunning);
+  } else if (mode === "share") {
+    openShare(hash);
+  } else {
+    attemptLogin();
+  }
+};
+show("boot");
+if (mode === "share") startProgress(SHARE_STEPS, "正在打开分享", "访客临时分享 · 端到端加密", retry);
+else if (mode === "enroll") startProgress(BOOT_STEPS, "正在打开 Nexus", "准备登记通行密钥", retry);
+else startProgress(LOGIN_STEPS, "正在打开 Nexus", "端到端安全连接初始化中", retry);
+prepare().then(afterPrepare, failRunning);

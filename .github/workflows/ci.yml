@@ -257,7 +257,7 @@ jobs:
         run: bash tools/build-web.sh
 
       - name: Frontend unit tests
-        run: node --test web/share.test.mjs web/desktop.test.mjs web/questions.test.mjs web/inbox.test.mjs web/ssh.test.mjs web/terminal-ui.test.mjs
+        run: node --test web/share.test.mjs web/desktop.test.mjs web/questions.test.mjs web/inbox.test.mjs web/ssh.test.mjs web/terminal-ui.test.mjs web/portal.test.mjs web/upload.test.mjs
 
       - name: Build nexus
         run: |
@@ -277,6 +277,14 @@ jobs:
       - name: Web inbox (R171)
         working-directory: tools/web-e2e
         run: node inbox.mjs --nexus ../../target/release/nexus --dist ../../web/dist --chrome "$(command -v google-chrome)"
+
+      - name: Web portal shell and loading progress (R179)
+        working-directory: tools/web-e2e
+        run: node portal.mjs --nexus ../../target/release/nexus --dist ../../web/dist --chrome "$(command -v google-chrome)"
+
+      - name: Web upload (R178)
+        working-directory: tools/web-e2e
+        run: node upload.mjs --nexus ../../target/release/nexus --dist ../../web/dist --chrome "$(command -v google-chrome)"
 
   platforms:
     # M11.3 (R81–R84): there are no macOS or Windows devices to test on, so

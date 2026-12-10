@@ -394,7 +394,7 @@ impl<T: Transport> WebNode<T> {
         match read_response(&mut stream).await.map_err(unreachable)? {
             Response::Ok => Ok((conn, stream)),
             Response::Error(e) => Err(e),
-            other => Err(WireError::new(ErrorCode::Internal, format!("回应无法理解：{other:?}"))),
+            other => Err(crate::unexpected("", &other)),
         }
     }
 
@@ -402,7 +402,7 @@ impl<T: Transport> WebNode<T> {
     pub async fn services(&self, device: &str) -> Result<Vec<ServiceInfo>, WireError> {
         match self.rpc(device, Request::SvcList).await? {
             Response::Services(list) => Ok(list),
-            other => Err(WireError::new(ErrorCode::Internal, format!("回应无法理解：{other:?}"))),
+            other => Err(crate::unexpected("", &other)),
         }
     }
 
