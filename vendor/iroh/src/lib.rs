@@ -318,6 +318,20 @@ pub fn nexus_set_metered_ips(ips: impl IntoIterator<Item = std::net::IpAddr>) {
     }
 }
 
+/// NEXUS: 优先作为 home 的中继（整个进程，R182）：其中有测到延迟的时，home 只在它们里面按延迟选；
+/// 都测不到（不通、被移出）时照原样在全部中继里选。空集合恢复原行为。
+pub fn nexus_set_preferred_relays(urls: impl IntoIterator<Item = RelayUrl>) {
+    if let Ok(mut p) = net_report::NEXUS_PREFERRED_RELAYS.write() {
+        *p = urls.into_iter().collect();
+    }
+}
+
+/// NEXUS: 这次测到延迟的中继是 `measured` 时，`url` 能不能当 home（R182）：优先集合里有测到的，就只能选优先集合里的；
+/// 否则都可以。
+pub fn nexus_home_allowed(measured: &[RelayUrl], preferred: &[RelayUrl], url: &RelayUrl) -> bool {
+    !measured.iter().any(|m| preferred.contains(m)) || preferred.contains(url)
+}
+
 /// NEXUS: 现在按流量计费的本机地址。
 #[cfg(not(wasm_browser))]
 pub fn nexus_metered_ips() -> std::collections::BTreeSet<std::net::IpAddr> {

@@ -25,3 +25,4 @@ M11.5 起完整节点和 Android 的用户态协议栈 ipstack 1.0.1 也在这�
 | 收到对方的 FIN 只结束读方向、不替本端发 FIN；本端 shutdown 且在途数据都被确认后才发；FIN 可以带数据；去掉 CLOSE_WAIT 超时强行发 FIN；本端先关时对方的 FIN 立刻结束读方向；没 shutdown 就丢掉的连接发 RST | ipstack `src/stream/tcp.rs`（`HalfClose`） | TCP 半关闭：`echo ... \| nc` 收不到回应（M11.5，R89） |
 | Peer Transit 的自定义传输（`NEXUS_TRANSIT_TRANSPORT_ID`）按 backup 选择，再加 50ms 劣势；`with_rtt_disadvantage` 去掉测试限定 | iroh `src/lib.rs`、`src/socket/biased_rtt_path_selector.rs` | 经另一台设备转接是最后一级兜底：中继可用时优先中继，直连恢复后立刻回到直连（R132） |
 | 原 QUIC 的备用中继路径：有限额的额外注册显式使用实际 URL，验证后才接管；不把备路宣布成 home，接管后立即重排失效路径上的在途包 | iroh `src/endpoint.rs`、`src/socket/remote_map/`、`src/socket/transports/relay/`、noq `src/path.rs`、noq-proto `src/connection/mod.rs` | 单中继故障时保留已打开的 QUIC 流（R127）；默认按需，`NEXUS_RELAY_HOT_STANDBY=1` 预验证 |
+| home 中继优先在网络自有中继（`nexus_set_preferred_relays`）里按延迟选；有自有中继测到延迟时公共中继不当 home，原 home 不在优先集合里时不粘 | iroh `src/net_report.rs`（`NEXUS_PREFERRED_RELAYS`）、`src/lib.rs` | 国内网络到 n0 公共中继常常静默卡住，自有中继都不通时照原样（R182） |

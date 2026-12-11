@@ -40,6 +40,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, trace, warn};
 
 use self::reportgen::{ProbeFinished, ProbeReport};
+
+/// NEXUS: 优先作为 home 的中继（R182），由 `iroh::nexus_set_preferred_relays` 设置（整个进程）。
+pub(crate) static NEXUS_PREFERRED_RELAYS: std::sync::RwLock<Vec<RelayUrl>> = std::sync::RwLock::new(Vec::new());
 #[cfg(not(wasm_browser))]
 use self::reportgen::{QadProbeReport, SocketState};
 #[cfg_attr(not(feature = "unstable-net-report"), allow(unreachable_pub))]
@@ -788,12 +791,23 @@ impl Client {
             self.reports.prev.remove(&t);
         }
 
+        // NEXUS: 网络自有的中继（锚点、中继池）测到了延迟时，只在它们里面选 home；公共中继只作后备
+        // （国内移动网络到海外公共中继常常静默卡住，R182）。原 home 不在优先集合里时也不“粘”在原处。
+        let preferred: Vec<RelayUrl> = NEXUS_PREFERRED_RELAYS.read().map(|p| p.clone()).unwrap_or_default();
+        let measured: Vec<RelayUrl> = r.relay_latency.iter().map(|(_, url, _)| url.clone()).collect();
+        if prev_relay.as_ref().is_some_and(|p| !crate::nexus_home_allowed(&measured, &preferred, p)) {
+            prev_relay = None;
+        }
+
         // Then, pick which currently-alive relay server from the
         // current report has the best latency over the past MAX_AGE.
         let mut best_any = Duration::default();
         let mut old_relay_cur_latency = Duration::default();
         {
             for (_, url, duration) in r.relay_latency.iter() {
+                if !crate::nexus_home_allowed(&measured, &preferred, url) {
+                    continue;
+                }
                 if Some(url) == prev_relay.as_ref() {
                     old_relay_cur_latency = duration;
                 }
