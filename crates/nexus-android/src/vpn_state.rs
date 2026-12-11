@@ -380,7 +380,7 @@ pub fn view(facts: &ShellFacts, runtime: &Runtime, core: &Core) -> StatusView {
     view_with_proxy(facts, runtime, core, None)
 }
 
-/// 节点名在通知头部最多显示的字数（R183）。
+/// 节点名在通知头部最多显示的字数（R187）。
 const NODE_CHARS: usize = 16;
 
 /// 节点在通知里的叫法：`DIRECT` / `REJECT` 说人话。
@@ -406,7 +406,7 @@ fn proxy_line(route: &CurrentRoute) -> String {
     }
 }
 
-/// 同 [`view`]，另带本地代理引擎当前实际走的节点（R183）：头部显示 `代理 · 节点`，展开后显示整条选择链；
+/// 同 [`view`]，另带本地代理引擎当前实际走的节点（R187）：头部显示 `代理 · 节点`，展开后显示整条选择链；
 /// 锁屏版本不显示节点名。不知道节点时（引擎启动中、查询失败）头部仍是 `本地代理引擎`。
 pub fn view_with_proxy(facts: &ShellFacts, runtime: &Runtime, core: &Core, proxy: Option<&CurrentRoute>) -> StatusView {
     let state = classify(facts, runtime, core);
@@ -760,10 +760,10 @@ mod tests {
         }
     }
 
-    // FP-R183-02：通知头部显示代理引擎当前节点，展开看选择链，锁屏不显示
+    // FP-R187-02：通知头部显示代理引擎当前节点，展开看选择链，锁屏不显示
     #[test]
     fn notification_names_the_proxy_node() {
-        // covers: R183
+        // covers: R187
         let f = ShellFacts { proxy_engine: true, ..facts() };
         let core = Core::Joined { others: 1, online: 1, direct: 1, relay: 0, peers: vec![peer("macbook", true, Some(PathKind::Direct))] };
         let r = route(&["节点选择", "自动选择", "香港 01"], Some(86));

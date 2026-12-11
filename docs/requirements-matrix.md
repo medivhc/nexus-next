@@ -251,4 +251,4 @@
 | R178 | 从网页往工作区上传文件（经已有 DrivePush，未改协议） | 已实现 | 网页节点迭代 | `web-3` | `web_upload.rs` `PASS(sim)`/`PASS(real)`；`upload.mjs` `PASS(chromium)`；真机 `NOT_RUN`。[验收](feature-points/web-node-iteration.md) |
 | R179 | 网页门户美化（分区导航、设备卡片、退出并清理）与六步载入进度 | 已实现 | 网页节点迭代 | `web-3` | `portal.mjs` 手机/桌面 `PASS(chromium)`；真机 `NOT_RUN`。[验收](feature-points/web-node-iteration.md) |
 | R176 | Android 通知栏内容：标题即状态、点名在线设备与直连/中继、锁屏隐藏设备名、统一单色图标（未改协议） | 已实现 | 用户反馈 2026-12-09 | `r176` | 文案纯函数 `PASS(sim)`；外壳本地 `javac`/`aapt2` 通过；AOSP 回归 `android_n1_n2_e2e.py` 由 CI 跑；真机 `BLOCKED(real-device)`。见 [功能点](feature-points/android-notifications.md) |
-| R183 | Android 常驻通知头部显示本地代理引擎当前走的节点（`代理 · 节点`），展开看选择链与延迟，锁屏不显示（未改协议） | 已实现 | 用户要求 2026-12-11 | `claude/project-thread-glsj99` | 解析纯函数与通知文案单测 `PASS(sim)`；真机 `NOT_RUN`；Stitch `9b20be89…`。见 [功能点](feature-points/android-notifications.md#r183代理引擎当前节点) |
+| R187 | Android 常驻通知头部显示本地代理引擎当前走的节点（`代理 · 节点`），展开看选择链与延迟，锁屏不显示（未改协议） | 已实现 | 用户要求 2026-12-11 | `claude/project-thread-glsj99` | 解析纯函数与通知文案单测 `PASS(sim)`；真机 `NOT_RUN`；Stitch `9b20be89…`。见 [功能点](feature-points/android-notifications.md#r187代理引擎当前节点) |

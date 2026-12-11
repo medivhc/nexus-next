@@ -6317,7 +6317,7 @@ pub async fn run_proxy_engine(
         }
         ProxyEngineCmd::Groups { json } => match proxy_engine::list_groups(data_dir).await {
             Ok(groups) => {
-                // R183：主策略组顺着当前选择实际走到的节点（与 Android 通知同一来源）。
+                // R187：主策略组顺着当前选择实际走到的节点（与 Android 通知同一来源）。
                 let current = proxy_engine::current_route(data_dir, Duration::from_secs(3)).await.ok().flatten();
                 if *json {
                     sink.out(doc(json!({ "schema": JSON_SCHEMA, "groups": groups, "current": current })).as_bytes());

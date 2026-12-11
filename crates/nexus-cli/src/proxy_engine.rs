@@ -787,7 +787,7 @@ pub async fn list_groups(data_dir: &Path) -> Result<Vec<ProxyGroupView>, String>
     Ok(groups)
 }
 
-/// 本地代理引擎当前实际走的出站（R183）：从主策略组顺着各组的 `now` 走到具体节点。
+/// 本地代理引擎当前实际走的出站（R187）：从主策略组顺着各组的 `now` 走到具体节点。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CurrentRoute {
     /// 主策略组（订阅里排第一的、没有被别的组引用的策略组）。
@@ -807,7 +807,7 @@ fn is_group(item: &Value) -> bool {
     item.get("all").and_then(Value::as_array).is_some_and(|a| !a.is_empty())
 }
 
-/// 兜底规则（`MATCH`）指向的策略组或出站：从 Clash REST `GET /rules` 的回应里找（纯函数，R183）。
+/// 兜底规则（`MATCH`）指向的策略组或出站：从 Clash REST `GET /rules` 的回应里找（纯函数，R187）。
 pub fn match_target_from_rules(root: &Value) -> Option<String> {
     root.get("rules")?
         .as_array()?
@@ -820,7 +820,7 @@ pub fn match_target_from_rules(root: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
-/// 从 Clash REST `GET /proxies` 的回应里找出当前实际走的节点（纯函数，R183）。
+/// 从 Clash REST `GET /proxies` 的回应里找出当前实际走的节点（纯函数，R187）。
 ///
 /// 主策略组：`main_hint`（兜底规则 `MATCH` 指向的策略组）存在且是策略组时用它；否则按 `GLOBAL.all`
 /// 的顺序（即订阅里的顺序）取第一个策略组。没有 `GLOBAL` 又没有可用提示时不猜。
@@ -892,7 +892,7 @@ async fn match_target(data_dir: &Path, addr: &str, secret: &str) -> Option<Strin
     target
 }
 
-/// 问本机代理引擎当前实际走的节点（R183）。引擎没在跑、没有策略组或解析不出时返回错误或 `None`。
+/// 问本机代理引擎当前实际走的节点（R187）。引擎没在跑、没有策略组或解析不出时返回错误或 `None`。
 pub async fn current_route(data_dir: &Path, timeout: Duration) -> Result<Option<CurrentRoute>, String> {
     let (addr, secret) = controller_endpoint(data_dir)?;
     tokio::time::timeout(timeout, async {
@@ -1615,10 +1615,10 @@ fn percent_encode(input: &str) -> String {
 mod tests {
     use super::*;
 
-    // FP-R183-01：从 /proxies、/rules 找出当前实际走的节点
+    // FP-R187-01：从 /proxies、/rules 找出当前实际走的节点
     #[test]
     fn current_route_follows_the_main_group_to_a_node() {
-        // covers: R183
+        // covers: R187
         // clash-rs 的 GLOBAL.all：DIRECT、REJECT、节点、再按订阅顺序列策略组。
         let root = json!({ "proxies": {
             "GLOBAL": { "type": "Selector", "now": "DIRECT", "all": ["DIRECT", "REJECT", "香港 01", "日本 02", "节点选择", "自动选择", "Telegram", "漏网之鱼", "广告拦截"] },

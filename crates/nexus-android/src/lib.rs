@@ -445,7 +445,7 @@ pub fn vpn_status_json(data_dir: &std::path::Path, facts: &str) -> String {
     serde_json::to_string(&view).unwrap_or_else(|_| "{}".into())
 }
 
-/// 问本机代理引擎当前实际走的节点（R183），给常驻通知用。引擎没在跑或回应慢时不等，返回 `None`。
+/// 问本机代理引擎当前实际走的节点（R187），给常驻通知用。引擎没在跑或回应慢时不等，返回 `None`。
 fn proxy_current_route(data_dir: &std::path::Path) -> Option<nexus_cli::proxy_engine::CurrentRoute> {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
     rt.block_on(nexus_cli::proxy_engine::current_route(data_dir, PROXY_ROUTE_TIMEOUT)).ok().flatten()
