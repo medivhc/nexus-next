@@ -6317,8 +6317,10 @@ pub async fn run_proxy_engine(
         }
         ProxyEngineCmd::Groups { json } => match proxy_engine::list_groups(data_dir).await {
             Ok(groups) => {
+                // R187：主策略组顺着当前选择实际走到的节点（与 Android 通知同一来源）。
+                let current = proxy_engine::current_route(data_dir, Duration::from_secs(3)).await.ok().flatten();
                 if *json {
-                    sink.out(doc(json!({ "schema": JSON_SCHEMA, "groups": groups })).as_bytes());
+                    sink.out(doc(json!({ "schema": JSON_SCHEMA, "groups": groups, "current": current })).as_bytes());
                 } else if groups.is_empty() {
                     sink.out("当前没有可用策略组\n".as_bytes());
                 } else {
@@ -6326,6 +6328,10 @@ pub async fn run_proxy_engine(
                     for g in &groups {
                         let cur = g.now.as_deref().unwrap_or("-");
                         out.push_str(&format!("{} [{}] → {} ({} 项)\n", g.name, g.kind, cur, g.members.len()));
+                    }
+                    if let Some(c) = &current {
+                        let delay = c.delay_ms.map(|ms| format!(" · {ms} ms")).unwrap_or_default();
+                        out.push_str(&format!("当前节点：{}{delay}\n", c.chain.join(" → ")));
                     }
                     sink.out(out.as_bytes());
                 }

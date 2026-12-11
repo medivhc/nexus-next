@@ -64,5 +64,6 @@ url = "https://stitch.googleapis.com/mcp"
 | `ed54d1caaa09408c9da72658d1be9955` | M1 | Android「这台手机已不在网络里」：首页警告卡与「离开并重新加入」底部对话框（说明、新名字、根密钥时不能离开） | R181 | 2026-12-10 / `ec7c5e6` | [离开并重新加入](../feature-points/relay-picker.md) |
 | `cb40c75550bc46698db3bea6bee1894a` | D3 | 桌面「路由与分流 → 应用分流」：摘要与筛选、应用/服务走法表、「X 走哪里？」侧边抽屉（设备出口与 SOCKS5 下拉）、「SOCKS5 上游 · 由本机测试」名单与测试并添加 | R175、R177 | 2026-12-09 / `0f24b6f` | [应用分流](../feature-points/android-app-routing-list.md#桌面r175r177) |
 | `b5cca5dea7594685b8e8db3f7ac38fa9` | M1 / M7 | Android 通知栏与锁屏：常驻状态通知（折叠/展开、各状态）、锁屏版本、审批通知，统一单色图标 | R176 | 2026-12-09 / `2a9c9d8` | [Android 通知栏内容](../feature-points/android-notifications.md) |
+| `9b20be89642f43358c9525c99d412595` | M1 / M7 | Android 通知栏：常驻通知头部「代理 · 节点」、展开的代理选择链与延迟、未知节点时「本地代理引擎」、锁屏不显示节点名 | R187 | 2026-12-11 / `946b8a2` | [Android 通知栏内容](../feature-points/android-notifications.md#r187代理引擎当前节点) |
 
 与实现的差异写在各功能点文档里；实现已验收的部分不为贴合稿大改。经 MCP 调用 `generate_screen_from_text` 时，默认模型常在客户端 60 秒处超时且 `list_screens` 对该项目返回空、拿不到 ID；改用 `GEMINI_3_5_FLASH_LITE` 后调用在超时前返回屏幕 ID。
