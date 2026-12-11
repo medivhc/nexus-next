@@ -867,7 +867,9 @@ pub fn current_route_from_proxies(root: &Value, main_hint: Option<&str>) -> Opti
 }
 
 /// 兜底规则指向谁，按引擎进程缓存：规则只在引擎重启（换订阅、换配置）时变。
-static MATCH_TARGET_CACHE: OnceLock<Mutex<HashMap<PathBuf, (Option<u32>, Option<u64>, Option<String>)>>> = OnceLock::new();
+/// 键：数据目录；值：（引擎 pid，启动时间，兜底规则指向）。
+type MatchTargetCache = HashMap<PathBuf, (Option<u32>, Option<u64>, Option<String>)>;
+static MATCH_TARGET_CACHE: OnceLock<Mutex<MatchTargetCache>> = OnceLock::new();
 
 async fn match_target(data_dir: &Path, addr: &str, secret: &str) -> Option<String> {
     let rt = load_runtime_state(data_dir);
