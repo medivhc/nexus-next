@@ -45,3 +45,25 @@
 - FP-R176-02 锁屏版本不含设备名：`lock_screen_version_hides_device_names` `PASS(sim)`。
 - FP-R176-03 外壳接线：本地 `javac`（android-34）与 `aapt2 compile/link`（矢量图标）通过；AOSP 回归 `tools/android_n1_n2_e2e.py` 改为核对日志 `通知：<标题>｜<正文>` 与 dumpsys 的 `android.title`，由 CI 的模拟器跑。
 - 真机（HyperOS 等 OEM 通知样式、锁屏）`BLOCKED(real-device)`：请用户在手机上看一眼。
+
+## R187：代理引擎当前节点
+
+来源：2026-12-11 用户「Android 的通知栏显示 clash 连的节点」。基线 `main@946b8a2`。设计稿：Stitch 工作项目 `10588054358127838992`，屏幕 `9b20be89642f43358c9525c99d412595`「Android 通知栏与锁屏通知 Mockup (R187)」，统一设计系统 `assets/13467485382575854519`。
+
+| 情形 | 通知头部（应用名之后） | 展开后最后一行 |
+| --- | --- | --- |
+| 引擎在跑、找到当前节点 | `代理 · 香港 01` | `代理节点：节点选择 → 自动选择 → 香港 01 · 86 ms` |
+| 当前选的是直连 / 拒绝 | `代理 · 直连` / `代理 · 拒绝` | `代理节点：节点选择 → 直连` |
+| 引擎启动中、查询失败、解析不出 | `本地代理引擎`（同 R176） | — |
+| 没启用引擎、VPN 已停止 | 不显示 | — |
+| 锁屏 | 不显示节点名（public version 不设 sub text） | — |
+
+- 当前节点：主策略组 = 兜底规则 `MATCH` 指向的策略组（`GET /rules`，按引擎进程 pid + 启动时间缓存，请求失败不缓存）；它不是策略组时取 `GLOBAL.all` 顺序里第一个策略组（clash-rs 的顺序是 DIRECT、REJECT、节点、再按订阅顺序列策略组）；两者都没有时不猜。顺着 `now` 走，最多 8 级：下一跳不在 `/proxies` 里（proxy-provider 的节点）当作节点；没有 `now` 的组（clash-rs 的 LoadBalance、Relay）停在该组；成环不猜。延迟取该节点 `history` 最后一次大于 0 的值，没有就不写。
+- 实现：`crates/nexus-cli/src/proxy_engine.rs::current_route_from_proxies`（纯函数）/ `current_route`；`crates/nexus-android/src/vpn_state.rs::view_with_proxy`；`vpn_status_json` 在启用引擎且网卡已建立时查询，最多等 0.8 秒。外壳 Java 不变。
+- 与设计稿的差异：稿里「本地代理引擎」与「直连」画在同一张卡里作变体说明；实现中二者是不同情形。
+
+验收：
+
+- FP-R187-01 解析当前节点：`proxy_engine::tests::current_route_follows_the_main_group_to_a_node` `PASS`（订阅里第一个组、MATCH 指向的组、直连、未测延迟、provider 节点、负载均衡组、无 GLOBAL、只有节点、成环）。
+- FP-R187-02 通知文案与锁屏：`vpn_state::tests::notification_names_the_proxy_node` `PASS(sim)`。
+- FP-R187-03 产品路径：真实 `clash-rs` 控制接口 + `vpn_status_json`（见 PR 说明）；真机 `NOT_RUN`。
