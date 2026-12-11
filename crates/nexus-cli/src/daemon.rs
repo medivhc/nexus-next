@@ -136,6 +136,10 @@ pub struct MeshOptions {
     pub serve_relay: Option<std::net::SocketAddr>,
     /// `--gateway`：打开 LAN Gateway，在局域网里广播网关票据（R135）。
     pub gateway: bool,
+    /// `--transit-udp`：转接 UDP 数据面的监听地址（R183）。
+    pub transit_udp: Option<std::net::SocketAddr>,
+    /// `--transit-udp-public`：转接 UDP 对外公布的地址；空时自动。
+    pub transit_udp_public: Vec<std::net::SocketAddr>,
 }
 
 /// 运行常驻程序，直到节点停止或 `stop` 完成。
@@ -212,6 +216,10 @@ async fn run_inner(
             Some(relay)
         }
     };
+    if let Some(bind) = mesh.transit_udp {
+        let local = transport.serve_transit_udp(bind, mesh.transit_udp_public.clone()).await?;
+        eprintln!("nexus daemon: 转接 UDP 数据面在 {local}（还要 nexus transit enable 和管理策略授权本机承担转接）");
+    }
     let mut diag_config = diag_config;
     diag_config["node"] = nexus_fabric::diag::json!(nexus_fabric::Transport::node_id(&transport).short());
     diag_config["name"] = nexus_fabric::diag::json!(name);

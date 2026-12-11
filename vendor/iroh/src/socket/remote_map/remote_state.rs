@@ -399,7 +399,18 @@ impl RemoteStateActor {
                 self.handle_msg_add_connection(handle, tx);
             }
             RemoteStateMessage::ResolveRemote(addrs, tx) => {
+                // NEXUS: 转接（自定义传输）地址不靠打洞：应用给出时在已有连接上直接打开路径（R183/R184）。
+                let customs: Vec<transports::FourTuple> = addrs
+                    .iter()
+                    .filter_map(|a| match a {
+                        TransportAddr::Custom(c) => Some(transports::FourTuple::from_remote(transports::Addr::from(c.clone()))),
+                        _ => None,
+                    })
+                    .collect();
                 self.state.handle_msg_resolve_remote(addrs, tx);
+                for open in &customs {
+                    self.open_path_on_all_conns(open);
+                }
             }
             RemoteStateMessage::RemoteInfo(tx) => {
                 let addrs = self.state.paths.to_remote_addrs();

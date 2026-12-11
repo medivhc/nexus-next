@@ -67,7 +67,7 @@ fn main() {
         match &cli.cmd {
             Cmd::Daemon {
                 action: _,
-                name, local_only, preflight, relay, relay_only, no_discovery, rendezvous, serve_relay, relay_bind, gateway,
+                name, local_only, preflight, relay, relay_only, no_discovery, rendezvous, serve_relay, relay_bind, transit_udp, transit_udp_public, gateway,
                 no_scheduling, agent_socket, proxy, tun, tun_net, host_group, anchor: anchor_args,
                 #[cfg(target_os = "linux")]
                 managed_services,
@@ -150,7 +150,26 @@ fn main() {
                 } else {
                     None
                 };
-                let mesh = daemon::MeshOptions { extra_rendezvous, serve_relay, gateway: *gateway };
+                // 转接 UDP 数据面（R183）。
+                let parse_addr = |flag: &str, v: &str| -> Result<std::net::SocketAddr, i32> {
+                    v.parse::<std::net::SocketAddr>().map_err(|_| {
+                        let msg = format!("{flag} 应当是 地址:端口：{v}");
+                        Terminal.err(format!("{}\n", serde_json::json!({ "error": "invalid_input", "message": msg })).as_bytes());
+                        nexus_cli::EXIT_INVALID_INPUT
+                    })
+                };
+                let transit_udp = match transit_udp.as_deref().map(|v| parse_addr("--transit-udp", v)).transpose() {
+                    Ok(v) => v,
+                    Err(code) => return code,
+                };
+                let mut udp_public = Vec::new();
+                for v in transit_udp_public {
+                    match parse_addr("--transit-udp-public", v) {
+                        Ok(a) => udp_public.push(a),
+                        Err(code) => return code,
+                    }
+                }
+                let mesh = daemon::MeshOptions { extra_rendezvous, serve_relay, gateway: *gateway, transit_udp, transit_udp_public: udp_public };
                 // 锚点：先起中继和页面，本机也用自己的中继。
                 let _anchor = if anchor_args.enabled() {
                     if let Err(e) = std::fs::create_dir_all(&data_dir) {

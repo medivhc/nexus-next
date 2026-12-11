@@ -12,7 +12,7 @@ use nexus_wire::connectivity::{
     ConnectivityResponse, PeerConnectivity, ProbeReport, ProbeStep, ReachabilityView, RelayAddSpec, RelayStatusInfo,
     RendezvousAddSpec, RendezvousStatusInfo, TransitReport, TransitSessionInfo,
 };
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 
 pub(crate) const KEY_CONNECTIVITY: &str = "connectivity-v1";
 const KEY_TRANSIT_LOCAL: &str = "transit-local-v1";
@@ -20,8 +20,6 @@ const KEY_CONFIG_CONFLICT: &str = "connectivity-conflict-v1";
 const MAX_EVENTS: usize = 256;
 /// 探测端点在成员中继上的临时准入时长。
 const PROBE_ADMIT_MS: u64 = 60_000;
-/// 转接凭证默认有效期。
-const TRANSIT_TTL_MS: u64 = 10 * 60_000;
 /// 后台检查连通性状态的间隔。
 const FOLLOW_EVERY: Duration = Duration::from_secs(2);
 
@@ -57,6 +55,9 @@ pub(crate) struct ConnectivityState {
     pub routes: HashMap<NodeId, NodeId>,
     /// 本机是 LAN Gateway（`daemon --gateway`，R135）。
     pub gateway: bool,
+    /// 自动转接与续期（R184）。
+    pub(crate) auto: crate::transit_auto::TransitAuto,
+    pub(crate) auto_settings: crate::transit_auto::TransitAutoSettings,
     /// 网关：经本机入网、还在等批准的新设备和过期时间。
     gateway_pending: HashMap<NodeId, Timestamp>,
     /// 管理设备：新设备的加入请求在哪个网关等着。
@@ -82,6 +83,7 @@ impl ConnectivityState {
             config: load(system, KEY_CONNECTIVITY)?,
             config_conflict: load(system, KEY_CONFIG_CONFLICT)?,
             transit: load(system, KEY_TRANSIT_LOCAL)?.unwrap_or_default(),
+            auto_settings: crate::transit_auto::TransitAutoSettings::from_env(),
             ..Self::default()
         })
     }
@@ -265,7 +267,62 @@ impl<T: Transport, S: System> Node<T, S> {
 
     /// 配置对账独立等待网络，不延迟本地健康检测、路径观察或配置应用。
     pub(crate) async fn follow_connectivity(&self) {
-        tokio::join!(self.follow_connectivity_state(), self.follow_connectivity_sync());
+        tokio::join!(self.follow_connectivity_state(), self.follow_connectivity_sync(), self.follow_transit_auto());
+    }
+
+    /// 自动转接（R184）：与某台设备只有中继路径一段时间后，自动经共同邻居转接；授权到期前续期。
+    /// 只以本机设备身份发起（不会代表 agent）。
+    async fn follow_transit_auto(&self) {
+        loop {
+            let settings = self.connectivity.borrow().auto_settings;
+            tokio::time::sleep(Duration::from_millis(settings.period_ms)).await;
+            self.transit_auto_tick().await;
+        }
+    }
+
+    pub(crate) async fn transit_auto_tick(&self) {
+        // 浏览器里的网页节点没有转接传输。
+        if cfg!(target_arch = "wasm32") {
+            return;
+        }
+        let settings = self.connectivity.borrow().auto_settings;
+        let Some(roster) = self.roster() else { return };
+        let me = self.me();
+        let members: HashSet<NodeId> = roster.devices.iter().map(|d| d.node_id).filter(|n| *n != me).collect();
+        let requests_allowed = self.connectivity_config().is_none_or(|c| c.transit_policy.requests_allowed);
+        let peers = self.transport.active_peers();
+        let now = self.system.now().0;
+        let plan = {
+            let mut st = self.connectivity.borrow_mut();
+            let routes = st.routes.clone();
+            let settings = crate::transit_auto::TransitAutoSettings { enabled: settings.enabled && requests_allowed, ..settings };
+            st.auto.plan(now, &settings, me, &peers, &members, &routes)
+        };
+        for target in plan.drop {
+            self.connectivity.borrow_mut().routes.remove(&target);
+        }
+        let dials = plan.dial.into_iter().map(|t| (t, None)).chain(plan.renew.into_iter().map(|(t, via)| (t, Some(via))));
+        let results = join_all(dials.map(|(target, via)| async move { (target, via, self.transit_to(target, via).await) })).await;
+        let now = self.system.now().0;
+        for (target, via, result) in results {
+            match (result, via) {
+                // 成功时 transit_to 已记下授权与路由。
+                (Ok(_), _) => {}
+                (Err(_), None) => {
+                    let mut st = self.connectivity.borrow_mut();
+                    let settings = st.auto_settings;
+                    st.auto.dial_failed(now, &settings, target);
+                }
+                (Err(e), Some(_)) => {
+                    {
+                        let mut st = self.connectivity.borrow_mut();
+                        st.auto.renew_failed(target);
+                        st.routes.remove(&target);
+                    }
+                    self.record_connectivity_event("transit.denied", Some(target), Some("transit"), None, "renew_failed", Some(e.message.clone()));
+                }
+            }
+        }
     }
 
     async fn follow_connectivity_state(&self) {
@@ -830,13 +887,14 @@ impl<T: Transport, S: System> Node<T, S> {
         }
         let mut last = None;
         for b in candidates {
-            let body = Request::Connectivity(ConnectivityRequest::TransitDial { target, ttl_ms: TRANSIT_TTL_MS });
+            let ttl_ms = self.connectivity.borrow().auto_settings.ttl_ms;
+            let body = Request::Connectivity(ConnectivityRequest::TransitDial { target, ttl_ms });
             let resp = tokio::time::timeout(REQUEST_TIMEOUT, self.request_once(b, Proto::Rpc, Principal::Device, body)).await;
             match resp {
                 Ok(Ok((Response::Connectivity(ConnectivityResponse::TransitGranted { capability }), _))) => {
                     let now = self.system.now();
-                    match capability.verify(&root, now) {
-                        Ok(c) if c.transit == b && c.target == target && c.requester == self.me() => {}
+                    let granted_ttl = match capability.verify(&root, now) {
+                        Ok(c) if c.transit == b && c.target == target && c.requester == self.me() => c.not_after.millis_since(c.issued_at),
                         Ok(_) => {
                             last = Some(err(ErrorCode::Denied, "转接凭证与请求不符"));
                             continue;
@@ -845,12 +903,17 @@ impl<T: Transport, S: System> Node<T, S> {
                             last = Some(err(ErrorCode::Denied, e.to_string()));
                             continue;
                         }
-                    }
+                    };
                     if let Err(e) = self.transport.transit_route(target, b).await {
                         last = Some(err(ErrorCode::Unreachable, format!("到转接节点的连接失败：{e}")));
                         continue;
                     }
-                    self.connectivity.borrow_mut().routes.insert(target, b);
+                    {
+                        let at = self.system.now().0;
+                        let mut st = self.connectivity.borrow_mut();
+                        st.routes.insert(target, b);
+                        st.auto.granted(at, target, b, granted_ttl);
+                    }
                     self.record_connectivity_event("transit.established", Some(target), Some("transit"), Some(b.short()), "established", None);
                     return Ok(b);
                 }
@@ -875,20 +938,21 @@ impl<T: Transport, S: System> Node<T, S> {
         }))
         .await;
         let now = self.system.now();
-        let mut out: Vec<(u32, NodeId)> = Vec::new();
+        // 本机到各候选的往返（R184）：按「本机→候选」+「候选→目标」之和选最近的。
+        let local_rtt: HashMap<NodeId, Option<u32>> = self.transport.active_peers().into_iter().map(|(n, _, rtt)| (n, rtt)).collect();
+        let mut out: Vec<(NodeId, Option<u32>, Option<u32>)> = Vec::new();
         for (b, r) in results {
             if let Ok(Ok((Response::Connectivity(ConnectivityResponse::Reachability(Some(ad))), _))) = r {
                 if let Some(a) = ad.verify(root, now) {
                     if a.publisher == b && a.transit_available {
                         if let Some(e) = a.entries.iter().find(|e| e.target == target) {
-                            out.push((e.rtt_ms.unwrap_or(u32::MAX), b));
+                            out.push((b, local_rtt.get(&b).copied().flatten(), e.rtt_ms));
                         }
                     }
                 }
             }
         }
-        out.sort();
-        out.into_iter().map(|(_, b)| b).collect()
+        crate::transit_auto::rank_transit_candidates(out)
     }
 
     /// 本机的连通性诊断（R134）：配置、运行时状态、对端路径和有证据支持的归因。

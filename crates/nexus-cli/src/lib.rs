@@ -152,6 +152,13 @@ pub enum Cmd {
         /// 成员中继的监听地址
         #[arg(long, value_name = "地址:端口", default_value = "0.0.0.0:3340")]
         relay_bind: String,
+        /// 转接 UDP 数据面（R183）：本机作为转接节点时在这个地址上收发 UDP（例如 0.0.0.0:3478），
+        /// 经本机转接的设备把数据直接作为 UDP 包发过来，没有 TCP 的队头阻塞。还要 nexus transit enable 和管理策略授权
+        #[arg(long, value_name = "地址:端口")]
+        transit_udp: Option<String>,
+        /// 转接 UDP 对外公布的地址（可重复，例如 124.221.50.187:3478）；省略时公布本机已知的地址（含公网地址）加端口
+        #[arg(long, value_name = "地址:端口")]
+        transit_udp_public: Vec<String>,
         /// 打开 LAN Gateway（R135）：在局域网里广播网关票据，帮局域网里的新设备经本机入网。
         /// 要让局域网设备经本机中转，再加 --serve-relay
         #[arg(long)]

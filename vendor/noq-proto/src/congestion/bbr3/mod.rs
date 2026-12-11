@@ -334,6 +334,11 @@ pub struct Bbr3 {
     /// equivalent to BBR.PacingMarginPercent: The static discount factor of 1% used to scale
     /// BBR.bw to produce C.pacing_rate.
     pacing_margin_percent: f64,
+    /// NEXUS: 丢包门限（R185），默认 [`LOSS_THRESH`]。
+    loss_thresh: f64,
+    /// NEXUS: 本轮开始时的累计丢失、累计送达字节（R185：按本轮丢包率决定是否下调下限）。
+    nexus_round_lost0: u64,
+    nexus_round_delivered0: u64,
     /// equivalent to BBR.cwnd_gain: The dynamic gain factor used to scale the estimated BDP to
     /// produce a congestion window (C.cwnd).
     cwnd_gain: f64,
@@ -627,6 +632,9 @@ impl Bbr3 {
             probe_bw_up_pacing_gain,
             drain_pacing_gain,
             pacing_margin_percent,
+            loss_thresh: config.loss_thresh.unwrap_or(LOSS_THRESH),
+            nexus_round_lost0: 0,
+            nexus_round_delivered0: 0,
             cwnd_gain: default_cwnd_gain,
             default_cwnd_gain,
             probe_rng,
@@ -744,6 +752,19 @@ impl Bbr3 {
         }
         self.adapt_lower_bounds_from_congestion();
         self.loss_in_round = false;
+        self.nexus_round_lost0 = self.lost;
+        self.nexus_round_delivered0 = self.delivered;
+    }
+
+    /// NEXUS（R185）：门限调高时（随机丢包多的网络），本轮丢包率不超过门限就不当作拥塞、不下调下限；
+    /// 默认门限下保持草案原样（有丢包就下调）。
+    fn nexus_round_loss_is_congestion(&self) -> bool {
+        if self.loss_thresh <= LOSS_THRESH {
+            return true;
+        }
+        let lost = self.lost.saturating_sub(self.nexus_round_lost0) as f64;
+        let delivered = self.delivered.saturating_sub(self.nexus_round_delivered0) as f64;
+        lost > self.loss_thresh * (lost + delivered)
     }
 
     /// equivalent to BBRUpdateMaxBw <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.5.5>
@@ -783,7 +804,7 @@ impl Bbr3 {
             | BbrState::ProbeBw(ProbeBwSubstate::Up)
             | BbrState::Startup => {}
             _ => {
-                if self.loss_in_round {
+                if self.loss_in_round && self.nexus_round_loss_is_congestion() {
                     self.init_lower_bounds();
                     self.loss_lower_bounds();
                 }
@@ -1536,7 +1557,7 @@ impl Bbr3 {
     /// equivalent to IsInflightTooHigh <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.5.10.2-1>
     fn is_inflight_too_high(&self) -> bool {
         if let Some(rate_sample) = self.rs {
-            return rate_sample.lost as f64 > rate_sample.tx_in_flight as f64 * LOSS_THRESH;
+            return rate_sample.lost as f64 > rate_sample.tx_in_flight as f64 * self.loss_thresh;
         }
         false
     }
@@ -1549,7 +1570,7 @@ impl Bbr3 {
         };
         let inflight_prev = rate_sample.tx_in_flight.saturating_sub(packet_size) as f64;
         let lost_prev = rate_sample.lost.saturating_sub(packet_size) as f64;
-        let lost_prefix = (LOSS_THRESH * inflight_prev - lost_prev) / (1.0 - LOSS_THRESH);
+        let lost_prefix = (self.loss_thresh * inflight_prev - lost_prev) / (1.0 - self.loss_thresh);
         (inflight_prev + lost_prefix) as u64
     }
 
@@ -2014,6 +2035,7 @@ pub struct Bbr3Config {
     drain_pacing_gain: Option<f64>,
     pacing_margin_percent: Option<f64>,
     default_cwnd_gain: Option<f64>,
+    loss_thresh: Option<f64>,
 }
 
 impl Bbr3Config {
@@ -2022,6 +2044,13 @@ impl Bbr3Config {
     /// Recommended value: `min(10 * max_datagram_size, max(2 * max_datagram_size, 14720))`
     pub fn initial_window(&mut self, value: u64) -> &mut Self {
         self.initial_window = value;
+        self
+    }
+
+    /// NEXUS（R185）：一个往返内丢包超过在途数据的这个比例才当作拥塞（默认 2%）。
+    /// 手机网络的随机丢包常在 2% 以上，门限太低会把随机丢包当拥塞而大幅降速。取值限制在 [0.005, 0.5]。
+    pub fn loss_thresh(&mut self, value: f64) -> &mut Self {
+        self.loss_thresh = Some(value.clamp(0.005, 0.5));
         self
     }
 }
@@ -2042,6 +2071,7 @@ impl Default for Bbr3Config {
             drain_pacing_gain: None,
             pacing_margin_percent: None,
             default_cwnd_gain: None,
+            loss_thresh: None,
         }
     }
 }
@@ -2210,6 +2240,20 @@ mod test {
         }
     }
 
+    /// NEXUS（R185）：丢包门限可配置，默认仍是 2%，越界值被限制。
+    #[test]
+    fn nexus_loss_thresh_config() {
+        let bbr = Bbr3::new(Arc::new(Bbr3Config::default()), 1200);
+        assert_eq!(bbr.loss_thresh, LOSS_THRESH);
+        let mut cfg = Bbr3Config::default();
+        cfg.loss_thresh(0.10);
+        assert_eq!(Bbr3::new(Arc::new(cfg.clone()), 1200).loss_thresh, 0.10);
+        cfg.loss_thresh(0.9);
+        assert_eq!(Bbr3::new(Arc::new(cfg.clone()), 1200).loss_thresh, 0.5);
+        cfg.loss_thresh(0.0);
+        assert_eq!(Bbr3::new(Arc::new(cfg), 1200).loss_thresh, 0.005);
+    }
+
     #[test]
     fn test_probe_rng() {
         let seed: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
@@ -2225,6 +2269,7 @@ mod test {
             drain_pacing_gain: None,
             pacing_margin_percent: None,
             default_cwnd_gain: None,
+            loss_thresh: None,
         };
         let mut bbr3 = Bbr3::new(Arc::new(config), 2500);
         bbr3.pick_probe_wait();

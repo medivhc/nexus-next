@@ -3192,6 +3192,7 @@ dependencies = [
 name = "nexus-fabric-iroh"
 version = "0.6.9"
 dependencies = [
+ "blake3",
  "futures-util",
  "getrandom 0.3.4",
  "http-body-util",

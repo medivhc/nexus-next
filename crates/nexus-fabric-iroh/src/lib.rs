@@ -44,6 +44,8 @@ mod peer_lookup;
 pub mod pool;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod transit;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod transit_udp;
 
 /// 每条路径的心跳间隔。
 const PATH_KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(1);
@@ -241,7 +243,11 @@ impl IrohTransport {
             // 默认的拥塞控制（CUBIC）一直加大发送量直到丢包，排队就推到了瓶颈处的缓冲里：
             // 大下载时终端的每个字都要排在几百毫秒的队尾。BBR 按测得的带宽和最小时延发送，队列留在本端，
             // 在本端再按流的优先级发。
-            quic = quic.congestion_controller_factory(std::sync::Arc::new(noq_proto::congestion::Bbr3Config::default()));
+            // R185：手机网络的随机丢包常超过 BBRv3 默认的 2% 门限，会被当成拥塞而大幅降速。
+            // 门限提到 10%（`NEXUS_BBR_LOSS_THRESH` 可调），真正的拥塞仍由带宽/时延模型识别。
+            let mut bbr = noq_proto::congestion::Bbr3Config::default();
+            bbr.loss_thresh(bbr_loss_thresh());
+            quic = quic.congestion_controller_factory(std::sync::Arc::new(bbr));
         }
         builder = builder.transport_config(quic.build());
         let mut relay = Vec::new();
@@ -316,6 +322,27 @@ impl IrohTransport {
         };
         #[cfg(not(target_arch = "wasm32"))]
         transit.set_me(me);
+        // R183：UDP 转接会话就绪后把路径告诉 iroh（两端都做：只有连接的 QUIC 客户端能开新路径）。
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let ep = ep.clone();
+            let t = transit.clone();
+            tokio::spawn(async move {
+                let notify = t.ready_notified();
+                loop {
+                    let notified = notify.notified();
+                    for (via, peer) in t.take_udp_ready() {
+                        let Ok(id) = iroh::EndpointId::from_bytes(&peer.0) else { continue };
+                        let addr = EndpointAddr::new(id).with_addrs([iroh::TransportAddr::Custom(transit::transit_udp_addr(via, peer))]);
+                        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), ep.nexus_add_remote_addr(addr)).await;
+                    }
+                    if ep.is_closed() {
+                        return;
+                    }
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), notified).await;
+                }
+            });
+        }
         #[cfg(not(target_arch = "wasm32"))]
         let health = {
             let h = std::sync::Arc::new(std::sync::Mutex::new(pool::RelayHealth {
@@ -400,6 +427,41 @@ impl IrohTransport {
         self.fixed_rendezvous.push(url.to_string());
         self.rendezvous.borrow_mut().slots.push(pool::RendezvousSlot { url: url.to_string(), client, ok_at: None, error: None });
         Ok(())
+    }
+
+    /// R183：本机作为转接节点开 UDP 端口。`public` 为空时公布本机已知的地址（含经中继探测到的公网地址）加这个端口，并定期刷新。
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn serve_transit_udp(&self, bind: SocketAddr, public: Vec<SocketAddr>) -> io::Result<SocketAddr> {
+        let auto = public.is_empty();
+        let local = self.transit.serve_udp(bind, public).await?;
+        if auto {
+            let ep = self.ep.clone();
+            let t = self.transit.clone();
+            let port = local.port();
+            tokio::spawn(async move {
+                loop {
+                    let mut addrs: Vec<SocketAddr> = ep.addr().ip_addrs().map(|a| SocketAddr::new(a.ip(), port)).collect();
+                    if !local.ip().is_unspecified() {
+                        addrs.push(local);
+                    }
+                    addrs.sort();
+                    addrs.dedup();
+                    if !addrs.is_empty() {
+                        t.set_udp_public(addrs);
+                    }
+                    if ep.is_closed() {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                }
+            });
+        }
+        Ok(local)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn transit_udp_public(&self) -> Vec<SocketAddr> {
+        self.transit.udp_public()
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -626,7 +688,8 @@ impl Transport for IrohTransport {
         list.iter()
             .map(|p| {
                 let stats = p.stats();
-                let local = match p.local_addr() {
+                #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+                let mut local = match p.local_addr() {
                     iroh::endpoint::LocalTransportAddr::Ip(Some(ip)) => ip.to_string(),
                     iroh::endpoint::LocalTransportAddr::Ip(None) => "?".to_string(),
                     iroh::endpoint::LocalTransportAddr::Relay(_) => "relay".to_string(),
@@ -635,6 +698,14 @@ impl Transport for IrohTransport {
                 let remote = match p.remote_addr() {
                     iroh::TransportAddr::Ip(a) => a.to_string(),
                     iroh::TransportAddr::Relay(u) => u.to_string(),
+                    #[cfg(not(target_arch = "wasm32"))]
+                    iroh::TransportAddr::Custom(c) if transit::parse_transit_addr(c).is_some() => {
+                        // 转接路径（R132/R183）：本端写明是 UDP 还是可靠流，对端写经哪台设备。
+                        let (via, _) = transit::parse_transit_addr(c).expect("checked");
+                        let udp = c.id() == iroh::NEXUS_UDP_TRANSIT_TRANSPORT_ID;
+                        local = if udp { "transit-udp" } else { "transit" }.to_string();
+                        format!("via {}", via.short())
+                    }
                     other => other.to_string(),
                 };
                 let metered = local.parse::<std::net::IpAddr>().is_ok_and(|ip| self.metered_ips.borrow().contains(&ip));
@@ -946,14 +1017,35 @@ impl Transport for IrohTransport {
         if via == target || via == self.me {
             return Err(io_err("转接节点无效"));
         }
+        // R183：先登记「本机请求了经 via 到 target 的转接」，转接节点下发的 UDP 会话参数才会被接受。
+        self.transit.want_udp(via, target);
         self.ensure_transit_link(via).await?;
+        // R183：转接节点开了 UDP 端口时，它在控制连接上下发会话参数，本端登记成功即可走 UDP。稍等一下再定路径，
+        // 后就绪的由后台任务补上。
+        for _ in 0..30 {
+            if self.transit.udp_ready(via, target) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
         let id = iroh::EndpointId::from_bytes(&target.0).map_err(io_err)?;
-        let custom = iroh::TransportAddr::Custom(transit::transit_addr(via, target));
-        let mut hints = self.hints.borrow_mut();
-        let addr = hints.entry(target).or_insert_with(|| EndpointAddr::new(id));
-        addr.addrs.insert(custom);
+        let mut customs = vec![iroh::TransportAddr::Custom(transit::transit_addr(via, target))];
+        if self.transit.udp_ready(via, target) {
+            customs.push(iroh::TransportAddr::Custom(transit::transit_udp_addr(via, target)));
+        }
+        {
+            let mut hints = self.hints.borrow_mut();
+            let addr = hints.entry(target).or_insert_with(|| EndpointAddr::new(id));
+            for c in &customs {
+                addr.addrs.insert(c.clone());
+            }
+        }
+        // 已有连接（例如经中继的）上立刻加上这条路径（R184 自动转接时连接通常已经在）。
+        let addr = EndpointAddr::new(id).with_addrs(customs);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), self.ep.nexus_add_remote_addr(addr)).await;
         Ok(())
     }
+
 
     #[cfg(not(target_arch = "wasm32"))]
     fn take_events(&self) -> Vec<nexus_fabric::FabricEvent> {
@@ -978,6 +1070,28 @@ impl Transport for IrohTransport {
                 Some((node, kind, Some(selected.stats().rtt.as_millis().min(u32::MAX as u128) as u32)))
             })
             .collect()
+    }
+}
+
+/// R185：BBR 的丢包门限，默认 10%；环境变量 `NEXUS_BBR_LOSS_THRESH`（0.005–0.5）可调。
+pub fn bbr_loss_thresh() -> f64 {
+    parse_loss_thresh(std::env::var("NEXUS_BBR_LOSS_THRESH").ok().as_deref())
+}
+
+fn parse_loss_thresh(v: Option<&str>) -> f64 {
+    v.and_then(|v| v.trim().parse::<f64>().ok()).filter(|x| x.is_finite()).map(|x| x.clamp(0.005, 0.5)).unwrap_or(0.10)
+}
+
+#[cfg(test)]
+mod loss_thresh_tests {
+    // covers: R185
+    #[test]
+    fn parse() {
+        assert_eq!(super::parse_loss_thresh(None), 0.10);
+        assert_eq!(super::parse_loss_thresh(Some("0.02")), 0.02);
+        assert_eq!(super::parse_loss_thresh(Some("7")), 0.5);
+        assert_eq!(super::parse_loss_thresh(Some("abc")), 0.10);
+        assert_eq!(super::parse_loss_thresh(Some("NaN")), 0.10);
     }
 }
 

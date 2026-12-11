@@ -511,3 +511,59 @@ async fn peer_transit_carries_an_end_to_end_connection_through_one_member() {
         })
         .await;
 }
+
+// covers: R183
+#[tokio::test(flavor = "current_thread")]
+async fn peer_transit_uses_the_udp_data_plane_when_the_transit_node_opens_a_port() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            // 与上面的拓扑相同：A、C 没有共同中继也没有直连，B 两边都连得上。B 另外开一个 UDP 转接端口。
+            let (_ra, url_a) = local_relay().await;
+            let (_rc, url_c) = local_relay().await;
+            let a = relay_only(1, vec![url_a.clone()]).await;
+            let c = std::rc::Rc::new(relay_only(3, vec![url_c.clone()]).await);
+            let b = std::rc::Rc::new(relay_only(2, vec![url_a.clone(), url_c.clone()]).await);
+            let ids = [a.node_id(), b.node_id(), c.node_id()];
+            for t in [&a, &*b, &*c] {
+                t.set_members(&ids);
+            }
+            let udp = b.serve_transit_udp(([127, 0, 0, 1], 0).into(), Vec::new()).await.unwrap();
+            b.serve_transit_udp(([127, 0, 0, 1], 0).into(), Vec::new()).await.expect_err("只能开一次");
+            // 公布地址省略时用本机已知地址加端口；绑定在回环地址上时至少有它。
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(b.transit_udp_public().contains(&udp), "{:?}", b.transit_udp_public());
+            tokio::time::sleep(Duration::from_millis(1300)).await;
+            b.add_hint(a.node_id(), &a.local_hint());
+            b.add_hint(c.node_id(), &c.local_hint());
+            a.add_hint(b.node_id(), &b.local_hint());
+            spawn_echo(b.clone());
+            spawn_echo(c.clone());
+            b.transit_serve(true, TransitLimits::default());
+            b.transit_authorize(a.node_id(), c.node_id(), 60_000).unwrap();
+            a.transit_route(c.node_id(), b.node_id()).await.unwrap();
+            echo_within(&a, c.node_id(), Duration::from_secs(20)).await;
+            // UDP 会话就绪后，A 到 C 的连接上出现经 B 的 UDP 转接路径，并且被选用（比可靠流转接优先）。
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+            loop {
+                let _ = echo_once(&a, c.node_id()).await;
+                let paths = a.managed_paths(c.node_id());
+                if paths.iter().any(|p| p.path.local == "transit-udp" && p.selected == Some(true)) {
+                    let p = paths.iter().find(|p| p.path.local == "transit-udp").unwrap();
+                    assert_eq!(p.path.remote, format!("via {}", b.node_id().short()));
+                    break;
+                }
+                assert!(tokio::time::Instant::now() < deadline, "没有选用 UDP 转接路径：{:?}", paths.iter().map(|p| (&p.path.local, &p.path.remote, p.selected)).collect::<Vec<_>>());
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            let before = b.transit_sessions()[0].bytes;
+            for _ in 0..5 {
+                echo_once(&a, c.node_id()).await.unwrap();
+            }
+            assert!(b.transit_sessions()[0].bytes > before, "经 UDP 转发的字节也按授权记账");
+            // B 关掉转接服务：UDP 会话随授权一起删除，A–C 不再经 B 通。
+            b.transit_serve(false, TransitLimits::default());
+            assert!(tokio::time::timeout(Duration::from_secs(4), echo_once(&a, c.node_id())).await.map_or(true, |r| r.is_err()));
+        })
+        .await;
+}
