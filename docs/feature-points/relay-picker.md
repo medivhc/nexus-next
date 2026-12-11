@@ -40,3 +40,18 @@
 | FP-R181-06 | 点「离开并重新加入」 | VPN 停止并完全退出后换身份、界面重建并自动启动 VPN、显示新加入码 | 外壳 `javac` 编译通过；AOSP/真机 `NOT_RUN` |
 
 边界：不撤销管理员端的旧成员记录（本机做不到），提示管理员用 `nexus device revoke`。原始网络目录在应用根目录里，和其他应用文件混在一起，所以只是不再选用。
+
+## R182 自动优先网络自有中继
+
+背景（2026-12-11 手机日志）：v0.6.8 手机选「默认（公共中继）」入网，名册下发的中继池里有上海中继，但 iroh 选 home 只看延迟且「粘」在原 home，home 一直是 usw1 / euc1；国内移动网络到这些地址常常建连超时，对端经 home 回包，10–20 秒后全部「5 秒内没有回应」。
+
+| 编号 | 场景 | 期望 | 证据 |
+| --- | --- | --- | --- |
+| FP-R182-01 | 自有中继 a、b 都正常 | 优先集合 = [a, b]（配置顺序） | `pool::preferred_tests::own_relays_that_are_not_quarantined_are_preferred_as_home` `PASS` |
+| FP-R182-02 | a 被健康检查移出；再 b 也移出；没有自有中继 | [b]；空集合（恢复原行为）；空集合 | 同上 |
+| FP-R182-03 | 这次测到公共中继和自有中继 | 只有自有中继能当 home，公共中继不能 | `pool::preferred_tests::home_selection_only_considers_measured_own_relays` `PASS` |
+| FP-R182-04 | 只测到公共中继（自有中继不通）；或没有优先集合 | 公共中继可以当 home（不断网） | 同上 |
+| FP-R182-05 | 原 home 是公共中继，自有中继测到了 | 不粘在原 home，本轮换到自有中继 | `net_report` 代码路径（vendor iroh 不是工作区成员，单测放在 `nexus-fabric-iroh`）；真机 `NOT_RUN` |
+
+边界：只影响 home 选择（别人经哪个中继找到本机），不影响到对端的路径（仍由对端 home 决定）。优先集合是整个进程共享的（同一进程只有一个端点）。
+

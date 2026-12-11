@@ -482,15 +482,34 @@ async fn tcp_alive(url: &RelayUrl) -> bool {
     matches!(tokio::time::timeout(Duration::from_millis(800), tokio::net::TcpStream::connect((host.as_str(), port))).await, Ok(Ok(_)))
 }
 
+/// 优先作为 home 的中继：配置的（网络自有的）里没被移出的，按配置顺序。
+pub(crate) fn preferred_relays(configured: &[RelayUrl], quarantined: &HashMap<RelayUrl, (Instant, Duration)>) -> Vec<RelayUrl> {
+    configured.iter().filter(|u| !quarantined.contains_key(*u)).cloned().collect()
+}
+
 /// 后台检查中继健康，直到端点关闭。
 pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>) {
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     let mut ping_due = Instant::now();
     let mut applied_assist: Option<(Option<RelayUrl>, Option<RelayUrl>, Vec<RelayUrl>)> = None;
+    let mut applied_preferred: Option<Vec<RelayUrl>> = None;
     loop {
         tokio::select! {
             _ = ep.closed() => return,
             _ = tick.tick() => {}
+        }
+        // R182：网络自有的中继（启动参数、锚点、中继池）没被移出的，优先作为 home；公共中继只作后备。
+        let preferred = {
+            let h = health.lock().unwrap_or_else(|e| e.into_inner());
+            preferred_relays(&h.configured, &h.quarantined)
+        };
+        if applied_preferred.as_ref() != Some(&preferred) {
+            nexus_fabric::diag::emit(
+                "relay.preferred",
+                nexus_fabric::diag::json!({ "relays": preferred.iter().map(|u| u.to_string()).collect::<Vec<_>>() }),
+            );
+            iroh::nexus_set_preferred_relays(preferred.clone());
+            applied_preferred = Some(preferred);
         }
         let statuses = ep.home_relay_status().get();
         // Home is where peers are told to find us, not necessarily where a
@@ -617,5 +636,37 @@ pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>
                 ep.insert_relay(url.clone(), Arc::new(iroh::RelayConfig::new(url, None))).await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod preferred_tests {
+    use super::*;
+
+    // covers: R182
+    #[test]
+    fn own_relays_that_are_not_quarantined_are_preferred_as_home() {
+        let a: RelayUrl = "http://124.221.50.187:3343".parse().unwrap();
+        let b: RelayUrl = "https://signal.example".parse().unwrap();
+        let mut q = HashMap::new();
+        assert_eq!(preferred_relays(&[a.clone(), b.clone()], &q), vec![a.clone(), b.clone()]);
+        q.insert(a.clone(), (Instant::now(), Duration::from_secs(1)));
+        assert_eq!(preferred_relays(&[a.clone(), b.clone()], &q), vec![b.clone()], "a failing own relay is not preferred");
+        q.insert(b.clone(), (Instant::now(), Duration::from_secs(1)));
+        assert!(preferred_relays(&[a, b], &q).is_empty(), "all own relays down: fall back to every relay (public included)");
+        assert!(preferred_relays(&[], &HashMap::new()).is_empty(), "no own relays: unchanged behaviour");
+    }
+
+    // covers: R182
+    #[test]
+    fn home_selection_only_considers_measured_own_relays() {
+        let public: RelayUrl = "https://euc1-1.relay.n0.iroh.link".parse().unwrap();
+        let own: RelayUrl = "http://124.221.50.187:3343".parse().unwrap();
+        let both = [public.clone(), own.clone()];
+        let preferred = [own.clone()];
+        assert!(iroh::nexus_home_allowed(&both, &preferred, &own));
+        assert!(!iroh::nexus_home_allowed(&both, &preferred, &public), "public relay is only a fallback");
+        assert!(iroh::nexus_home_allowed(std::slice::from_ref(&public), &preferred, &public), "own relay unmeasured: public allowed");
+        assert!(iroh::nexus_home_allowed(&both, &[], &public), "no preference: original behaviour");
     }
 }
