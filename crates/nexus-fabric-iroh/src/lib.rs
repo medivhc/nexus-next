@@ -1074,12 +1074,19 @@ impl Transport for IrohTransport {
 }
 
 /// R185：BBR 的丢包门限，默认 10%；环境变量 `NEXUS_BBR_LOSS_THRESH`（0.005–0.5）可调。
+/// 浏览器里没有环境变量，直接用默认值（也省掉浮点解析进 WebAssembly 的体积）。
 pub fn bbr_loss_thresh() -> f64 {
-    parse_loss_thresh(std::env::var("NEXUS_BBR_LOSS_THRESH").ok().as_deref())
+    #[cfg(not(target_arch = "wasm32"))]
+    return parse_loss_thresh(std::env::var("NEXUS_BBR_LOSS_THRESH").ok().as_deref());
+    #[cfg(target_arch = "wasm32")]
+    return DEFAULT_LOSS_THRESH;
 }
 
+const DEFAULT_LOSS_THRESH: f64 = 0.10;
+
+#[cfg(not(target_arch = "wasm32"))]
 fn parse_loss_thresh(v: Option<&str>) -> f64 {
-    v.and_then(|v| v.trim().parse::<f64>().ok()).filter(|x| x.is_finite()).map(|x| x.clamp(0.005, 0.5)).unwrap_or(0.10)
+    v.and_then(|v| v.trim().parse::<f64>().ok()).filter(|x| x.is_finite()).map(|x| x.clamp(0.005, 0.5)).unwrap_or(DEFAULT_LOSS_THRESH)
 }
 
 #[cfg(test)]
