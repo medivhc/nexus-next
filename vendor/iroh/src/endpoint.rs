@@ -1012,6 +1012,15 @@ impl Endpoint {
         self.inner.nexus_relay_continuity(standby, hot_home, failed).await;
     }
 
+    /// NEXUS: 告诉 iroh 对端的新地址（例如 Peer Transit 路径，R183/R184），不新建连接。
+    /// 自定义传输的地址不靠打洞：已有连接上（本端是该连接的 QUIC 客户端时）立刻打开这条路径。
+    pub async fn nexus_add_remote_addr(&self, addr: EndpointAddr) {
+        if self.is_closed() {
+            return;
+        }
+        let _ = self.inner.resolve_remote(addr).await;
+    }
+
     /// Removes the configuration from the [`RelayMap`] for the provided [`RelayUrl`].
     ///
     /// Returns any existing configuration if it exists. Will also return `None` if the endpoint is closed.

@@ -24,6 +24,8 @@ const RTT_SWITCHING_MIN: Duration = Duration::from_millis(5);
 
 /// NEXUS: 转接路径相对中继的 RTT 劣势。
 const NEXUS_TRANSIT_RTT_PENALTY: Duration = Duration::from_millis(50);
+/// NEXUS: UDP 转接（R183）相对中继（TCP）的优势：没有队头阻塞，往返相近时优先它。
+const NEXUS_UDP_TRANSIT_RTT_ADVANTAGE: Duration = Duration::from_millis(20);
 
 /// Whether a transport is a primary path or a backup.
 ///
@@ -107,6 +109,10 @@ impl Default for BiasedRttPathSelector {
         map.insert(
             AddrKind::Custom(crate::NEXUS_TRANSIT_TRANSPORT_ID),
             TransportBias::backup().with_rtt_advantage(Duration::ZERO).with_rtt_disadvantage(NEXUS_TRANSIT_RTT_PENALTY),
+        );
+        map.insert(
+            AddrKind::Custom(crate::NEXUS_UDP_TRANSIT_TRANSPORT_ID),
+            TransportBias::backup().with_rtt_advantage(NEXUS_UDP_TRANSIT_RTT_ADVANTAGE),
         );
         Self {
             biases: Arc::new(map),

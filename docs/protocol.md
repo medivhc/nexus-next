@@ -31,6 +31,10 @@ M7.1 起，同一协议主版本内的任何两个版本互相连得上（R65）
   经 LAN Gateway 入网的 `GatewayJoin`/`JoinPending`/`JoinForward`），以及本机控制通道的 `CtlRequest::Connectivity`。
   签名用新的用途标签 `nexus/v1/connectivity-config`、`transit-capability`、`reachability`。
   转接在 iroh 上是自定义传输（ALPN `nexus/transit/1`），A–C 之间仍是端到端的 QUIC 连接。
+  R183 起（不改 `WIRE_MINOR`、不改 `nexus-wire`）：`nexus/transit/1` 的帧（2 字节长度 + 1 字节种类 + 32 字节对端 + 负载）加种类 3
+  `UDP_OFFER`（转接节点 → 端点；负载 = 会话号 8 + 会话密钥 32 + 方向 1 + 地址个数 1 + 每个地址〔族 4/6、IP、端口 2〕），旧版本按未知种类忽略。
+  端点随后经 UDP 与转接节点交换 `魔数 0xA7 | 种类(DATA 0/BIND 1/BIND_ACK 2) | 方向 | 会话号 8 | 校验 8 | 负载`，
+  校验 = `BLAKE3-keyed(会话密钥, 魔数‖种类‖方向‖会话号‖负载)` 前 8 字节；UDP 转接路径是 iroh 自定义传输 `0x6e787475`。
   旧设备不认识这些请求，回应 `UnsupportedVersion`；连接配置推送失败的设备上线后会向管理设备补拉。
   19.12（R148）：加了节点自述的补充 `NodeProfile` 请求和回应（同机归属、运行时能力标签，授权同 `NodeInfo`），
   不进名册、不签名。`nexus ls` 在 `NodeInfo` 成功后再问它；旧设备回应 `UnsupportedVersion` 时同机与能力显示为未知。

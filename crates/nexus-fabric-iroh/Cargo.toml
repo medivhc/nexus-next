@@ -38,6 +38,9 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 sha2.workspace = true
 url = "2"
+# 转接 UDP 数据面（R183）：会话号、会话密钥与逐包校验。
+getrandom.workspace = true
+blake3 = { version = "1", default-features = false, features = ["std"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }

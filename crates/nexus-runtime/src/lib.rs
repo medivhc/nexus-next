@@ -64,6 +64,7 @@ mod recovery;
 mod recovery_shares;
 mod service_health;
 mod share;
+mod transit_auto;
 mod vault;
 
 use serde::de::DeserializeOwned;

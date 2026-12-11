@@ -308,6 +308,10 @@ pub mod test_utils;
 /// NEXUS: Peer Transit（R132）自定义传输的标识。这种地址的路径按 backup 选择，排在中继之后。
 pub const NEXUS_TRANSIT_TRANSPORT_ID: u64 = 0x6e78_7472;
 
+/// NEXUS: Peer Transit 的 UDP 数据面（R183）：A–C 的 QUIC 包作为 UDP 包经转接节点转发（没有队头阻塞）。
+/// 和中继同为 backup，带 20ms 优势：往返相近时优先它，直连恢复后立刻回到直连。
+pub const NEXUS_UDP_TRANSIT_TRANSPORT_ID: u64 = 0x6e78_7475;
+
 /// NEXUS: 设置按流量计费的本机地址（整个进程）。从这些地址出去的直连路径只在没有别的直连路径时承担数据，
 /// 交互流量的冗余副本照样经过它们。几秒内（下一次检查连接时）生效。
 #[cfg(not(wasm_browser))]

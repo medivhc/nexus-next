@@ -3,13 +3,13 @@
 本文档只描述系统对外可观察的行为，不描述实现方式。每条需求有一个稳定的编号，
 测试用 `covers` 标注它验证了哪些编号，`tools/check.py` 检查两者是否对得上。
 
-范围：阶段 0–5（节点与设备、终端、agent、网页节点、统一网络、文件、多路径），以及之后的易用性改进（M6）、日常可用（M7）、网页节点补齐（M8：网页里浏览工作区、打开网页服务、硬件能力）、分享与凭据（M9：临时分享、Vault）、根密钥轮换与完整 MCP（M10）、远程桌面（M11.1）、Android 应用内加入（M11.2）、macOS / Windows 版本（M11.3）、多路径补齐（M11.4）和零散的已知限制（M11.5），跨设备随需审批（M12，R95–R99；M12.1 命令行、M12.2 网页、M12.3 Android 已实现；M12.4 审批补齐与 Vault 注入进程，R116–R118），网页服务里的 WebSocket 和流式回应（M13.1，R114、R115），网络运行时的日常替代与省电（N1、N2，R100–R104），DNS 改写、连接记录、HTTP 调试与选路（N3、N5、N6，R105–R110），经 SOCKS5 转发 UDP 和 Android 按应用选择出口（R111、R112），Product V1 的服务健康、单流归因与跨平台管理（R119–R121），设备审批入网与官方兼容/自建发现服务（R122–R123），跨平台节点管理与策略下发（R124–R125），连通性韧性：中继网格、Peer Transit、LAN Gateway 与连通性诊断（R126–R135），本地代理引擎与 Android 后台保活引导（R142–R143），以及实测需求补齐（R144–R149：恢复码抄写校验与恢复就绪、daemon 保活安装、Android VPN 真实状态与自动恢复、同机归属与能力标签、本机网段自检；R150–R151：应用 × 域名/地址段交叉规则与遮蔽审计；R152–R154：远程单条规则快捷命令、Android 策略到达提示、启动参数可观测；R155–R156：Android DNS 解析探测、管理界面终端标签；R157–R158：管理界面补齐规则编辑/Vault/网络参数、无头 `nexus ui`；R159：设备级 `.internal` 多端口服务组；R160–R161：临时分享原始 TCP 服务的浏览器 VNC 与命令行访客；R162：恢复码门限分片），管理端七大分区导航与总览（R163），临时分享 SSH 服务的浏览器内端到端终端（R164），管理界面的恢复码门限分片卡片（R165），Android 应用以访客身份打开临时分享链接（R166），Android 应用分流的读取应用列表受限修复与「一个应用一种走法」（R167、R168），桌面管理界面的应用分流与本机 SOCKS5 上游测试（R175、R177），手机 Agent 增强（R136–R141；其中 R137–R138 本人签名审批与 Vault 签名释放、R139 `ask_human` 结构化询问、R140 agent 收件箱、R141 手机传感器、R136 推送唤醒（UnifiedPush）已实现），连接诊断日志与手机日志导出（R174），入网可选中继并测速（R180），手机离开当前网络并换名字重新加入（R181），自动优先用网络自有的中继作 home（R182），Android 通知栏显示本地代理引擎当前节点（R187；R183–R186 留给 PR #175），共 183 条需求，全部已实现。R113 没有使用。状态注明对应的里程碑。
+范围：阶段 0–5（节点与设备、终端、agent、网页节点、统一网络、文件、多路径），以及之后的易用性改进（M6）、日常可用（M7）、网页节点补齐（M8：网页里浏览工作区、打开网页服务、硬件能力）、分享与凭据（M9：临时分享、Vault）、根密钥轮换与完整 MCP（M10）、远程桌面（M11.1）、Android 应用内加入（M11.2）、macOS / Windows 版本（M11.3）、多路径补齐（M11.4）和零散的已知限制（M11.5），跨设备随需审批（M12，R95–R99；M12.1 命令行、M12.2 网页、M12.3 Android 已实现；M12.4 审批补齐与 Vault 注入进程，R116–R118），网页服务里的 WebSocket 和流式回应（M13.1，R114、R115），网络运行时的日常替代与省电（N1、N2，R100–R104），DNS 改写、连接记录、HTTP 调试与选路（N3、N5、N6，R105–R110），经 SOCKS5 转发 UDP 和 Android 按应用选择出口（R111、R112），Product V1 的服务健康、单流归因与跨平台管理（R119–R121），设备审批入网与官方兼容/自建发现服务（R122–R123），跨平台节点管理与策略下发（R124–R125），连通性韧性：中继网格、Peer Transit、LAN Gateway 与连通性诊断（R126–R135），本地代理引擎与 Android 后台保活引导（R142–R143），以及实测需求补齐（R144–R149：恢复码抄写校验与恢复就绪、daemon 保活安装、Android VPN 真实状态与自动恢复、同机归属与能力标签、本机网段自检；R150–R151：应用 × 域名/地址段交叉规则与遮蔽审计；R152–R154：远程单条规则快捷命令、Android 策略到达提示、启动参数可观测；R155–R156：Android DNS 解析探测、管理界面终端标签；R157–R158：管理界面补齐规则编辑/Vault/网络参数、无头 `nexus ui`；R159：设备级 `.internal` 多端口服务组；R160–R161：临时分享原始 TCP 服务的浏览器 VNC 与命令行访客；R162：恢复码门限分片），管理端七大分区导航与总览（R163），临时分享 SSH 服务的浏览器内端到端终端（R164），管理界面的恢复码门限分片卡片（R165），Android 应用以访客身份打开临时分享链接（R166），Android 应用分流的读取应用列表受限修复与「一个应用一种走法」（R167、R168），桌面管理界面的应用分流与本机 SOCKS5 上游测试（R175、R177），手机 Agent 增强（R136–R141；其中 R137–R138 本人签名审批与 Vault 签名释放、R139 `ask_human` 结构化询问、R140 agent 收件箱、R141 手机传感器、R136 推送唤醒（UnifiedPush）已实现），连接诊断日志与手机日志导出（R174），入网可选中继并测速（R180），手机离开当前网络并换名字重新加入（R181），自动优先用网络自有的中继作 home（R182），经中继的连接超过 EasyTier：转接 UDP 数据面、自动转接、抗随机丢包与对照测量（R183–R186），Android 通知栏显示本地代理引擎当前节点（R187），共 187 条需求，全部已实现。R113 没有使用。状态注明对应的里程碑。
 用法见 `docs/manual.md`，各里程碑的功能点见 `docs/feature-points/`。
 
 ## 需求追踪入口（2026-12-02）
 
 - **[完整需求矩阵](docs/requirements-matrix.md)**：逐 R 编号关联 Issue、PR 和验收限制；本文件每条 `- 状态：` 是唯一权威实现状态，矩阵不得独立变更其定义。
-- 本交付实现 **181 条需求**。Product V1 的 R119–R121 在 [PR #65](https://github.com/medivhc/nexus-next/pull/65) 合入 `main`，各环境结果见 [验收记录](docs/feature-points/Product-v1-acceptance.md)；R122–R123 设计见 [PR #66](https://github.com/medivhc/nexus-next/pull/66)，实现与验收已在 [PR #67](https://github.com/medivhc/nexus-next/pull/67) 合入 `main@c150f07`（官方生产托管发现服务尚未部署，验收基于官方兼容模拟实例与自建发现实例）；R124–R125 在 [PR #71](https://github.com/medivhc/nexus-next/pull/71) 合入；R126–R135（连通性韧性）见 [PR #72 设计](docs/design-relay-mesh.md) 与 [功能点与验收](docs/feature-points/relay-mesh.md)；R142–R143 本地代理引擎（精简 `clash-rs`）与 Android 后台保活引导见 [需求与验收](docs/feature-points/local-proxy-engine.md)（实体手机 8h Doze/OEM 后台保活仍为 `BLOCKED(real-device)`）；R147 Android VPN 真实连接状态与断线自动恢复见 [需求与验收](docs/feature-points/android-vpn-state.md)（Android 外壳接线 `NOT_RUN`，真机 `BLOCKED(real-device)`）。
+- 本交付实现 **187 条需求**。Product V1 的 R119–R121 在 [PR #65](https://github.com/medivhc/nexus-next/pull/65) 合入 `main`，各环境结果见 [验收记录](docs/feature-points/Product-v1-acceptance.md)；R122–R123 设计见 [PR #66](https://github.com/medivhc/nexus-next/pull/66)，实现与验收已在 [PR #67](https://github.com/medivhc/nexus-next/pull/67) 合入 `main@c150f07`（官方生产托管发现服务尚未部署，验收基于官方兼容模拟实例与自建发现实例）；R124–R125 在 [PR #71](https://github.com/medivhc/nexus-next/pull/71) 合入；R126–R135（连通性韧性）见 [PR #72 设计](docs/design-relay-mesh.md) 与 [功能点与验收](docs/feature-points/relay-mesh.md)；R142–R143 本地代理引擎（精简 `clash-rs`）与 Android 后台保活引导见 [需求与验收](docs/feature-points/local-proxy-engine.md)（实体手机 8h Doze/OEM 后台保活仍为 `BLOCKED(real-device)`）；R147 Android VPN 真实连接状态与断线自动恢复见 [需求与验收](docs/feature-points/android-vpn-state.md)（Android 外壳接线 `NOT_RUN`，真机 `BLOCKED(real-device)`）。
 - **已有自动化基线**：[#46](https://github.com/medivhc/nexus-next/pull/46) 的 Android AOSP 模拟器双 App/切网回归已于 2026-11-29 合入；[#47](https://github.com/medivhc/nexus-next/issues/47) 跟踪出口与自适应选路安全测试；后续优先复用 sim、Linux netns、redroid、AOSP、CI runner 及可选 VPS。
 - **下一阶段开发与验收**：Product V1 的服务级测量、连接归因与统一 UI 见 [开发方案](docs/feature-points/Product-v1-diagnostics.md) / [#62](https://github.com/medivhc/nexus-next/issues/62)；设备审批入网与发现服务见 [规格与验收](docs/feature-points/device-enrollment-discovery.md) / [PR #67](https://github.com/medivhc/nexus-next/pull/67)；本期仅将可复现的模拟器、redroid、netns、容器、CI runner 和可选 VPS 测试作为完成门槛，不安排实体设备测试。
 - 新需求先注册 R 编号与验收行为，再关联开发 Issue、PR 和执行证据；不要仅凭 Issue 关闭或 PR 合并推断全量验收通过。
@@ -1009,6 +1009,28 @@
 - 节点的自有中继 = 启动参数 `--relay` 加上入网后网络下发的中继池（锚点、中继候选，R127）。只要其中有一个这次测到了延迟（没被健康检查移出），home 就只在自有中继里按延迟选；原 home 是公共中继时不再「粘」在原处，下一轮测量就换过来。自有中继全部不通或被移出时，照原样在全部中继（含 n0 公共中继）里选，不会因此断网。
 - 背景：手机选「默认（公共中继）」时，入网后虽然拿到了上海中继，home 仍停在海外公共中继（usw1/euc1），国内移动网络下 10–20 秒就静默卡住，对端全部「5 秒内没有回应」。现在不用手动在 R180 里选中继。
 - 优先集合变化记入诊断日志 `relay.preferred`。实现见 `vendor/iroh/src/net_report.rs`（`NEXUS:` 标注）与 `crates/nexus-fabric-iroh/src/pool.rs`。
+
+## 经中继的连接超过 EasyTier（R183 起）
+
+需求与验收见 [relay-beyond-easytier](docs/feature-points/relay-beyond-easytier.md)，对照测量见 [relay-vs-easytier](docs/measurements/relay-vs-easytier.md)。
+
+### R183 转接 UDP 数据面：经转接节点直接转发 UDP 包，没有 TCP 队头阻塞
+- 状态：已实现（**未改 `nexus-wire` 协议**，转接控制连接 `nexus/transit/1` 加一种帧 `UDP_OFFER`，旧版本忽略。`transit_udp` 单测 3 条、集成测试 `peer_transit_uses_the_udp_data_plane_when_the_transit_node_opens_a_port` `PASS`；`tools/relay_bench.py --check` `PASS(sim)`；上海 VPS 与真机 `NOT_RUN`）
+- 承担转接的设备加 `daemon --transit-udp <地址:端口>`（可加 `--transit-udp-public <公网地址:端口>`，省略时公布本机已知地址）后，经它转接的两台设备把端到端 QUIC 包直接作为 UDP 包发给它，它原样转给另一侧：不重传、不排序、没有外层拥塞控制，丢包只由端到端 QUIC 处理。每包 19 字节头，带每次授权一把的会话密钥校验；转接节点看不到负载内容，不认识的包一律丢弃且不回应。转发量照旧按 R133 的连接数、带宽、总量上限计费，授权到期或撤销即停止转发。
+- 300 字节以内的小包（按键、终端输出、确认帧）发两份，丢一份不用等重传。
+- `nexus path` 把这条路径显示为本端 `transit-udp`、对端 `via <转接设备>`；它和中继同一层级、往返相近时优先它，直连恢复后立刻回到直连。UDP 不通时仍有可靠流转接和中继兜底。
+
+### R184 转接自动建立、选最近的转接节点、到期前续期
+- 状态：已实现（未改协议。`transit_auto` 单测 8 条 `PASS`；`tools/relay_bench.py --check` 无手动操作 5 秒内建立并承载下载 `PASS(sim)`；真机 `NOT_RUN`）
+- 与某台设备只经中继连着满 5 秒、网络策略允许发起转接时，常驻程序自动向「打开了转接服务并连着目标」的设备申请转接，不再需要 `nexus transit connect`。候选按「本机到转接节点的往返 + 转接节点到目标的往返」之和排序。失败后 30 秒起倍增退避，最长 5 分钟；授权用掉 70% 时自动续期，续不上就撤掉这条转接路线。`NEXUS_TRANSIT_AUTO=0` 关掉。
+
+### R185 抗随机丢包的拥塞控制
+- 状态：已实现（未改协议。`loss_thresh_tests` `PASS`；vendored noq `nexus_loss_thresh_config` 已加，`NOT_RUN`（noq-proto 不是工作区成员，测不了）；5% 丢包下载对照见测量记录 `PASS(sim)`）
+- BBRv3 把一个往返内丢包超过 10%（原 2%，`NEXUS_BBR_LOSS_THRESH` 可调 0.005–0.5）才当作拥塞；门限调高时，本轮丢包率不超过门限也不下调速率下限。手机网络上 1%–5% 的随机丢包不再让大流量传输成倍降速。
+
+### R186 经中继连接的对照测量工具
+- 状态：已实现（`tools/relay_bench.py` 与 `tools/netemu.py`，测量记录见 [relay-vs-easytier](docs/measurements/relay-vs-easytier.md)。仿真 `PASS(sim)`，不是真机测量）
+- 三个网络命名空间（手机、中继、电脑）经用户态链路仿真相连（不依赖内核 netem），注入单向延迟与丢包、封掉手机↔电脑直连；在同一拓扑下跑 EasyTier（装了时，可选内层拥塞控制与加速参数）和 Nexus 各种路径，输出交互往返 p50/p90/p99、空载与满载下载吞吐。
 
 ### R175 本机 SOCKS5 上游名单：先测试通过才能选用
 - 状态：已实现（与 Android R168 的 SOCKS5 名单同一规则，**未改线上协议**：只在本机管理白名单 `management::Request` 加 `Socks5Upstreams`、`Socks5UpstreamTest`、`Socks5UpstreamRemove`。探测与名单 `crates/nexus-cli/src/management_socks5.rs` 单元测试 `PASS`（本地假 SOCKS5）；管理界面 `apps/nexus-management/tests/app-routing.test.mjs` `PASS(chromium)`；真实上游代理 `NOT_RUN`。Stitch `cb40c755…`）
