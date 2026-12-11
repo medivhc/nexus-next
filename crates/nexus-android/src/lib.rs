@@ -437,12 +437,22 @@ pub fn vpn_status_json(data_dir: &std::path::Path, facts: &str) -> String {
     } else {
         vpn_state::Core::Unreachable
     };
-    let view = vpn_state::view(&facts, &runtime, &core);
+    let proxy = if facts.proxy_engine && facts.service_active { proxy_current_route(data_dir) } else { None };
+    let view = vpn_state::view_with_proxy(&facts, &runtime, &core, proxy.as_ref());
     if facts.prev_state != Some(view.state) {
         nexus_fabric::diag::emit("vpn.state", vpn_state::transition_fields(&facts, &runtime, &core, &view));
     }
     serde_json::to_string(&view).unwrap_or_else(|_| "{}".into())
 }
+
+/// 问本机代理引擎当前实际走的节点（R183），给常驻通知用。引擎没在跑或回应慢时不等，返回 `None`。
+fn proxy_current_route(data_dir: &std::path::Path) -> Option<nexus_cli::proxy_engine::CurrentRoute> {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
+    rt.block_on(nexus_cli::proxy_engine::current_route(data_dir, PROXY_ROUTE_TIMEOUT)).ok().flatten()
+}
+
+/// 常驻通知查询代理节点最多等多久（本机回环，正常几毫秒）。
+const PROXY_ROUTE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(800);
 
 /// 诊断日志页（R174）要的核心部分：最近一小时每台对端的断开摘要、崩溃次数、最近的核心事件（给人看的行）。
 pub fn diag_summary_json(data_dir: &std::path::Path, now_ms: u64, limit: usize) -> String {

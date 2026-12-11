@@ -787,6 +787,127 @@ pub async fn list_groups(data_dir: &Path) -> Result<Vec<ProxyGroupView>, String>
     Ok(groups)
 }
 
+/// 本地代理引擎当前实际走的出站（R183）：从主策略组顺着各组的 `now` 走到具体节点。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CurrentRoute {
+    /// 主策略组（订阅里排第一的、没有被别的组引用的策略组）。
+    pub group: String,
+    /// 从主策略组到节点经过的组与节点，首项是 `group`，末项是 `node`。
+    pub chain: Vec<String>,
+    /// 最终的具体节点（可能是 `DIRECT` / `REJECT`）。
+    pub node: String,
+    /// 节点最近一次测得的延迟；没测过或失败时为空（不编造）。
+    pub delay_ms: Option<u32>,
+}
+
+/// 链条最多走几层，防止配置里的组互相引用成环。
+const MAX_ROUTE_DEPTH: usize = 8;
+
+fn is_group(item: &Value) -> bool {
+    item.get("all").and_then(Value::as_array).is_some_and(|a| !a.is_empty())
+}
+
+/// 兜底规则（`MATCH`）指向的策略组或出站：从 Clash REST `GET /rules` 的回应里找（纯函数，R183）。
+pub fn match_target_from_rules(root: &Value) -> Option<String> {
+    root.get("rules")?
+        .as_array()?
+        .iter()
+        .rev()
+        .find(|r| r.get("type").and_then(Value::as_str).is_some_and(|t| t.eq_ignore_ascii_case("Match")))?
+        .get("proxy")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+}
+
+/// 从 Clash REST `GET /proxies` 的回应里找出当前实际走的节点（纯函数，R183）。
+///
+/// 主策略组：`main_hint`（兜底规则 `MATCH` 指向的策略组）存在且是策略组时用它；否则按 `GLOBAL.all`
+/// 的顺序（即订阅里的顺序）取第一个策略组。没有 `GLOBAL` 又没有可用提示时不猜。
+/// 顺着各组的 `now` 走：下一跳不在列表里（来自 proxy-provider 的节点）就当它是节点；
+/// 某个组没有 `now`（负载均衡、链式等）就停在这个组。成环时不猜。
+pub fn current_route_from_proxies(root: &Value, main_hint: Option<&str>) -> Option<CurrentRoute> {
+    let proxies = root.get("proxies")?.as_object()?;
+    let group = match main_hint.filter(|h| *h != "GLOBAL" && proxies.get(*h).is_some_and(is_group)) {
+        Some(hint) => hint.to_string(),
+        None => proxies
+            .get("GLOBAL")?
+            .get("all")?
+            .as_array()?
+            .iter()
+            .filter_map(Value::as_str)
+            .find(|name| *name != "GLOBAL" && proxies.get(*name).is_some_and(is_group))?
+            .to_string(),
+    };
+    let mut chain = vec![group.clone()];
+    for _ in 0..MAX_ROUTE_DEPTH {
+        let current = chain.last()?.as_str();
+        let Some(item) = proxies.get(current) else { break };
+        if !is_group(item) {
+            break;
+        }
+        let Some(next) = item.get("now").and_then(Value::as_str).filter(|n| !n.is_empty()) else {
+            break;
+        };
+        if chain.iter().any(|seen| seen == next) {
+            return None;
+        }
+        chain.push(next.to_string());
+    }
+    let node = chain.last()?.clone();
+    let delay_ms = proxies
+        .get(node.as_str())
+        .and_then(|d| d.get("history"))
+        .and_then(Value::as_array)
+        .and_then(|h| h.last())
+        .and_then(|entry| entry.get("delay"))
+        .and_then(Value::as_u64)
+        .and_then(|d| (d > 0 && d <= u32::MAX as u64).then_some(d as u32));
+    Some(CurrentRoute { group, chain, node, delay_ms })
+}
+
+/// 兜底规则指向谁，按引擎进程缓存：规则只在引擎重启（换订阅、换配置）时变。
+static MATCH_TARGET_CACHE: OnceLock<Mutex<HashMap<PathBuf, (Option<u32>, Option<u64>, Option<String>)>>> = OnceLock::new();
+
+async fn match_target(data_dir: &Path, addr: &str, secret: &str) -> Option<String> {
+    let rt = load_runtime_state(data_dir);
+    let key = (rt.pid, rt.started_at_ms);
+    let cache = MATCH_TARGET_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some((pid, started, target)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(data_dir) {
+        if (*pid, *started) == key {
+            return target.clone();
+        }
+    }
+    // 请求失败（超时等）不缓存，下次再问。
+    let (code, body) = local_api_request(addr, secret, "GET", "/rules", None).await.ok()?;
+    let target = if code < 400 {
+        serde_json::from_slice::<Value>(&body).ok().as_ref().and_then(match_target_from_rules)
+    } else {
+        None
+    };
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(data_dir.to_path_buf(), (key.0, key.1, target.clone()));
+    target
+}
+
+/// 问本机代理引擎当前实际走的节点（R183）。引擎没在跑、没有策略组或解析不出时返回错误或 `None`。
+pub async fn current_route(data_dir: &Path, timeout: Duration) -> Result<Option<CurrentRoute>, String> {
+    let (addr, secret) = controller_endpoint(data_dir)?;
+    tokio::time::timeout(timeout, async {
+        let hint = match_target(data_dir, &addr, &secret).await;
+        let (code, body) = local_api_request(&addr, &secret, "GET", "/proxies", None).await?;
+        if code >= 400 {
+            return Err(format!("查询代理节点失败（HTTP {code}）"));
+        }
+        let root: Value = serde_json::from_slice(&body).map_err(|e| format!("解析代理引擎节点列表失败：{e}"))?;
+        Ok(current_route_from_proxies(&root, hint.as_deref()))
+    })
+    .await
+    .map_err(|_| "本地代理引擎控制请求超时".to_string())?
+}
+
 /// 切换策略组的当前选中节点。
 pub async fn select_proxy(data_dir: &Path, group: &str, proxy: &str) -> Result<(), String> {
     let group = group.trim();
@@ -1493,6 +1614,72 @@ fn percent_encode(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // FP-R183-01：从 /proxies、/rules 找出当前实际走的节点
+    #[test]
+    fn current_route_follows_the_main_group_to_a_node() {
+        // covers: R183
+        // clash-rs 的 GLOBAL.all：DIRECT、REJECT、节点、再按订阅顺序列策略组。
+        let root = json!({ "proxies": {
+            "GLOBAL": { "type": "Selector", "now": "DIRECT", "all": ["DIRECT", "REJECT", "香港 01", "日本 02", "节点选择", "自动选择", "Telegram", "漏网之鱼", "广告拦截"] },
+            "节点选择": { "type": "Selector", "now": "自动选择", "all": ["自动选择", "香港 01", "日本 02", "DIRECT"] },
+            "自动选择": { "type": "URLTest", "now": "香港 01", "all": ["香港 01", "日本 02"] },
+            "Telegram": { "type": "Selector", "now": "节点选择", "all": ["节点选择", "DIRECT"] },
+            "漏网之鱼": { "type": "Selector", "now": "节点选择", "all": ["节点选择", "DIRECT"] },
+            "广告拦截": { "type": "Selector", "now": "REJECT", "all": ["REJECT", "DIRECT"] },
+            "香港 01": { "type": "Shadowsocks", "history": [{ "delay": 120 }, { "delay": 86 }] },
+            "日本 02": { "type": "Vmess", "history": [] },
+            "DIRECT": { "type": "Direct" }, "REJECT": { "type": "Reject" }
+        }});
+        // 没有兜底规则提示：订阅里第一个策略组（被别的组引用也照样是它）。
+        let r = current_route_from_proxies(&root, None).unwrap();
+        assert_eq!(r.group, "节点选择");
+        assert_eq!(r.chain, ["节点选择", "自动选择", "香港 01"]);
+        assert_eq!((r.node.as_str(), r.delay_ms), ("香港 01", Some(86)));
+        // 兜底规则 MATCH 指向的组优先；它不是策略组（DIRECT）或不存在时退回第一个策略组。
+        let rules = json!({ "rules": [
+            { "type": "DomainSuffix", "payload": "t.me", "proxy": "Telegram" },
+            { "type": "Match", "payload": "", "proxy": "漏网之鱼" } ] });
+        let hint = match_target_from_rules(&rules);
+        assert_eq!(hint.as_deref(), Some("漏网之鱼"));
+        let r = current_route_from_proxies(&root, hint.as_deref()).unwrap();
+        assert_eq!(r.chain, ["漏网之鱼", "节点选择", "自动选择", "香港 01"]);
+        assert_eq!(current_route_from_proxies(&root, Some("DIRECT")).unwrap().group, "节点选择");
+        assert_eq!(current_route_from_proxies(&root, Some("不存在")).unwrap().group, "节点选择");
+        assert_eq!(match_target_from_rules(&json!({ "rules": [] })), None);
+
+        // 手动选了直连：如实报 DIRECT；没测过延迟不编造。
+        let mut direct = root.clone();
+        direct["proxies"]["节点选择"]["now"] = json!("DIRECT");
+        let r = current_route_from_proxies(&direct, None).unwrap();
+        assert_eq!((r.node.as_str(), r.delay_ms), ("DIRECT", None));
+        let mut untested = root.clone();
+        untested["proxies"]["自动选择"]["now"] = json!("日本 02");
+        assert_eq!(current_route_from_proxies(&untested, None).unwrap().delay_ms, None);
+
+        // proxy-provider 的节点不在 /proxies 里：当作节点，延迟未知。
+        let mut provider = root.clone();
+        provider["proxies"]["自动选择"]["now"] = json!("机场 新加坡 03");
+        let r = current_route_from_proxies(&provider, None).unwrap();
+        assert_eq!((r.node.as_str(), r.delay_ms), ("机场 新加坡 03", None));
+        // 负载均衡等没有 now 的组：停在这个组。
+        let mut lb = root.clone();
+        lb["proxies"]["自动选择"] = json!({ "type": "LoadBalance", "all": ["香港 01", "日本 02"] });
+        assert_eq!(current_route_from_proxies(&lb, None).unwrap().node, "自动选择");
+
+        // 没有 GLOBAL 又没有提示、只有节点、组互相引用成环：都不猜。
+        let mut no_global = root.clone();
+        no_global["proxies"].as_object_mut().unwrap().remove("GLOBAL");
+        assert_eq!(current_route_from_proxies(&no_global, None), None);
+        assert_eq!(current_route_from_proxies(&no_global, Some("节点选择")).unwrap().node, "香港 01");
+        assert_eq!(current_route_from_proxies(&json!({ "proxies": { "a": { "type": "Shadowsocks" } } }), None), None);
+        let cyc = json!({ "proxies": {
+            "GLOBAL": { "type": "Selector", "all": ["A", "B"] },
+            "A": { "type": "Selector", "now": "B", "all": ["B"] },
+            "B": { "type": "Selector", "now": "A", "all": ["A"] } } });
+        assert_eq!(current_route_from_proxies(&cyc, None), None);
+        assert_eq!(current_route_from_proxies(&json!({}), None), None);
+    }
 
     #[test]
     fn subscription_ua_validation_distinguishes_keep_reset_and_invalid() {

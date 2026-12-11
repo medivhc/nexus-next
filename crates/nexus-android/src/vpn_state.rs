@@ -4,6 +4,7 @@
 //! 合成前台通知要显示的状态、断连提醒、下一次刷新的间隔，以及要不要按退避重启核心运行时。
 //! Java 一侧只负责收集事实、显示结果、执行动作。
 
+use nexus_cli::proxy_engine::CurrentRoute;
 use serde::{Deserialize, Serialize};
 
 /// 本次刷新的原因（外壳给出）。
@@ -376,6 +377,38 @@ fn peer_lines(peers: &[Peer]) -> Option<String> {
 
 /// 由外壳与核心的事实得出通知内容和动作。
 pub fn view(facts: &ShellFacts, runtime: &Runtime, core: &Core) -> StatusView {
+    view_with_proxy(facts, runtime, core, None)
+}
+
+/// 节点名在通知头部最多显示的字数（R183）。
+const NODE_CHARS: usize = 16;
+
+/// 节点在通知里的叫法：`DIRECT` / `REJECT` 说人话。
+fn node_label(name: &str) -> String {
+    match name {
+        "DIRECT" => "直连".to_string(),
+        "REJECT" | "REJECT-DROP" => "拒绝".to_string(),
+        other => short(other, NODE_CHARS),
+    }
+}
+
+/// 展开后的代理节点行：`代理节点：节点选择 → 自动选择 → 香港 01 · 86 ms`；链太长时只留首尾。
+fn proxy_line(route: &CurrentRoute) -> String {
+    let names: Vec<String> = route.chain.iter().map(|n| node_label(n)).collect();
+    let path = if names.len() > 4 {
+        format!("{} → … → {}", names[0], names[names.len() - 1])
+    } else {
+        names.join(" → ")
+    };
+    match route.delay_ms {
+        Some(ms) => format!("代理节点：{path} · {ms} ms"),
+        None => format!("代理节点：{path}"),
+    }
+}
+
+/// 同 [`view`]，另带本地代理引擎当前实际走的节点（R183）：头部显示 `代理 · 节点`，展开后显示整条选择链；
+/// 锁屏版本不显示节点名。不知道节点时（引擎启动中、查询失败）头部仍是 `本地代理引擎`。
+pub fn view_with_proxy(facts: &ShellFacts, runtime: &Runtime, core: &Core, proxy: Option<&CurrentRoute>) -> StatusView {
     let state = classify(facts, runtime, core);
     let action = reconnect_action(facts, runtime);
     let empty = Vec::new();
@@ -420,7 +453,18 @@ pub fn view(facts: &ShellFacts, runtime: &Runtime, core: &Core) -> StatusView {
             (Level::Ok, format!("已连接 · {online}/{others} 台在线"), online_line(peers, online, direct, relay))
         }
     };
-    let sub_text = (facts.proxy_engine && state != State::Stopped).then(|| "本地代理引擎".to_string());
+    let proxy = proxy.filter(|_| facts.proxy_engine && state != State::Stopped);
+    let sub_text = match proxy {
+        Some(route) => Some(format!("代理 · {}", node_label(&route.node))),
+        None => (facts.proxy_engine && state != State::Stopped).then(|| "本地代理引擎".to_string()),
+    };
+    if let Some(route) = proxy {
+        let line = proxy_line(route);
+        big_text = Some(match big_text {
+            Some(list) => format!("{list}\n\n{line}"),
+            None => line,
+        });
+    }
     // 锁屏上只说状态：设备名只在解锁后看到。
     let public_text = match state {
         State::Connected => String::new(),
@@ -705,6 +749,47 @@ mod tests {
         // 都不在线时展开也列出来。
         let core = Core::Joined { others: 1, online: 0, direct: 0, relay: 0, peers: vec![peer("nas", false, None)] };
         assert_eq!(view(&facts(), &Runtime::Running, &core).big_text.as_deref(), Some("nas · 不在线"));
+    }
+
+    fn route(chain: &[&str], delay_ms: Option<u32>) -> CurrentRoute {
+        CurrentRoute {
+            group: chain[0].into(),
+            chain: chain.iter().map(|s| s.to_string()).collect(),
+            node: chain[chain.len() - 1].into(),
+            delay_ms,
+        }
+    }
+
+    // FP-R183-02：通知头部显示代理引擎当前节点，展开看选择链，锁屏不显示
+    #[test]
+    fn notification_names_the_proxy_node() {
+        // covers: R183
+        let f = ShellFacts { proxy_engine: true, ..facts() };
+        let core = Core::Joined { others: 1, online: 1, direct: 1, relay: 0, peers: vec![peer("macbook", true, Some(PathKind::Direct))] };
+        let r = route(&["节点选择", "自动选择", "香港 01"], Some(86));
+        let v = view_with_proxy(&f, &Runtime::Running, &core, Some(&r));
+        assert_eq!(v.sub_text.as_deref(), Some("代理 · 香港 01"));
+        assert_eq!(v.title, "已连接 · 1/1 台在线", "标题仍是连接状态");
+        assert_eq!(v.big_text.as_deref(), Some("macbook · 直连\n\n代理节点：节点选择 → 自动选择 → 香港 01 · 86 ms"));
+        // 锁屏版本不含节点名（外壳也不给锁屏版本设 sub_text）。
+        assert!(!v.public_title.contains("香港") && !v.public_text.contains("香港"), "{v:?}");
+
+        // 直连、没测过延迟：说人话，不编造延迟；没有其他设备时展开只有这一行。
+        let v = view_with_proxy(&f, &Runtime::Running, &joined(0, 0, 0, 0), Some(&route(&["节点选择", "DIRECT"], None)));
+        assert_eq!(v.sub_text.as_deref(), Some("代理 · 直连"));
+        assert_eq!(v.big_text.as_deref(), Some("代理节点：节点选择 → 直连"));
+        // 很长的节点名截断；链太长只留首尾。
+        let long = route(&["a", "b", "c", "d", "🇭🇰 香港 IPLC 专线 01 | 倍率 1.5x | 解锁流媒体"], Some(40));
+        let v = view_with_proxy(&f, &Runtime::Running, &joined(0, 0, 0, 0), Some(&long));
+        assert_eq!(v.sub_text.as_deref(), Some("代理 · 🇭🇰 香港 IPLC 专线 01…"));
+        assert_eq!(v.big_text.as_deref(), Some("代理节点：a → … → 🇭🇰 香港 IPLC 专线 01… · 40 ms"));
+
+        // 不知道节点：仍是「本地代理引擎」；没启用引擎或 VPN 已停止：不显示节点。
+        assert_eq!(view_with_proxy(&f, &Runtime::Running, &core, None).sub_text.as_deref(), Some("本地代理引擎"));
+        assert_eq!(view_with_proxy(&facts(), &Runtime::Running, &core, Some(&r)).sub_text, None);
+        let stopped = ShellFacts { service_active: false, user_enabled: false, ..f.clone() };
+        let v = view_with_proxy(&stopped, &Runtime::Idle, &Core::Unreachable, Some(&r));
+        assert_eq!((v.sub_text, v.big_text), (None, None));
     }
 
     // FP-R176-02：锁屏版本不含设备名

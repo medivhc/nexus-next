@@ -12,7 +12,7 @@
      同时 .internal 保持可用，随后监督器自动拉起 clash-rs 恢复服务；
   6. 停用引擎后子进程干净退出、默认出站恢复直连。
 """
-# covers: R142
+# covers: R142, R183
 
 import argparse
 import http.server
@@ -370,7 +370,13 @@ rules:
         groups = run_cli(nexus_bin, data_dir, ["proxy-engine", "groups", "--json"])["groups"]
         proxy_grp = next((g for g in groups if g["name"] == "Proxy"), None)
         assert proxy_grp and proxy_grp["now"] == "node-a", groups
+        # R183：当前实际走的节点（MATCH,Proxy → node-a），与 Android 通知同一来源。
+        current = run_cli(nexus_bin, data_dir, ["proxy-engine", "groups", "--json"])["current"]
+        assert current and current["chain"] == ["Proxy", "node-a"] and current["node"] == "node-a", current
         run_cli(nexus_bin, data_dir, ["proxy-engine", "select", "Proxy", "node-b", "--json"])
+        current = run_cli(nexus_bin, data_dir, ["proxy-engine", "groups", "--json"])["current"]
+        assert current and current["node"] == "node-b", f"current node not updated after switch: {current}"
+        print("[PASS] 4a. R183 当前节点 node-a -> node-b 随切换更新")
         resp_pub2 = socks5_http_get(proxy_port, "after-switch.example.test", 80)
         assert resp_pub2 == "via-node-B:after-switch.example.test:80", f"switch did not apply: {resp_pub2!r}"
         print("[PASS] 4. 策略组查询与节点切换 node-a -> node-b 立即生效")
