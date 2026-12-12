@@ -22,7 +22,7 @@ async fn issue_agent(w: &World, admin: &str) -> String {
 
 scenario! {
     name: relay_pool_is_managed_by_the_admin_and_synced_to_members,
-    covers: "R126, R127, R128",
+    covers: "R126, R127, R128, R131",
     nodes: ["laptop", "home"],
     real: (pending "真实后端的 relay add 要探测真实中继"),
     run: |w: World| async move {
