@@ -1,4 +1,5 @@
-//! Kani harness: clock skew boundary is exactly MAX_CLOCK_SKEW_MS (300,000ms)
+//! Kani harness: clock skew boundary is exactly `nexus_core_proto::authz::MAX_CLOCK_SKEW_MS` (5 min = 300,000 ms).
+//! Not to be confused with `nexus_core_proto::signed_approval::MAX_CLOCK_SKEW_MS` (2 min, signed approvals).
 
 #[cfg(kani)]
 #[kani::proof]
@@ -8,7 +9,8 @@ fn clock_skew_boundary() {
     use nexus_core_proto::path::{Capability, CapabilityPattern, ResourcePath, ResourcePattern};
     use nexus_core_proto::roster::{Device, DeviceRole, Roster};
 
-    const MAX_SKEW: u64 = 300_000; // MAX_CLOCK_SKEW_MS
+    const MAX_SKEW: u64 = 300_000; // must equal authz::MAX_CLOCK_SKEW_MS
+    assert!(MAX_SKEW == MAX_CLOCK_SKEW_MS);
 
     // Fixed valid setup
     let root_sk = SecretKey::from_seed([1; 32]);

@@ -8,9 +8,11 @@
 # run all suites on main/nightly; PR changes select suites by risk.
 #
 # The workflow intentionally calls tools/ci.sh instead of duplicating its
-# steps, so local CI and Actions CI can never drift apart. If a step needs
-# to change, change tools/ci.sh, not this file. Runner-environment prep
-# (e.g. freeing disk) is the exception: it lives here, before the build.
+# steps, so local CI and Actions CI do not drift apart. If a step needs
+# to change, change tools/ci.sh, not this file. Exceptions that live only
+# here: runner-environment prep (e.g. freeing disk) before the build, and
+# the informational public rendezvous test (needs the public internet,
+# continue-on-error) after it.
 name: CI
 
 # Always run sanity and a required gate. Native full coverage remains on main, nightly,

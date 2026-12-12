@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# 每晚运行的慢检查（测试方案中的 L4）：大量种子与变异测试。
+# 慢检查（测试方案中的 L4）：大量种子与变异测试。目前**没有任何工作流自动调用它**
+# （ci.yml 的每日 schedule 跑的是 tools/ci.sh），需要时手动运行：bash tools/nightly.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
 echo "== 每个仿真场景 1000 个种子"
