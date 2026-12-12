@@ -837,7 +837,7 @@ pub enum ApprovalCmd {
         #[arg(long)]
         json: bool,
     },
-    /// 清除一台设备（默认本机）内存里的限时放行
+    /// 清除一台设备（默认本机）内存里记住的裁决：限时放行和记住的拒绝
     RevokeGrant {
         #[arg(long, value_name = "设备")]
         node: Option<String>,
@@ -6416,6 +6416,18 @@ mod tests {
     }
 
     use super::*;
+
+    // covers: R97, R117
+    // revoke-grant 同时清除限时放行和记住的拒绝（ApprovalState::revoke_grants），帮助要如实说。
+    #[test]
+    fn revoke_grant_help_mentions_remembered_denials() {
+        use clap::CommandFactory;
+        let mut cmd = Cli::command();
+        let approval = cmd.find_subcommand_mut("approval").expect("approval");
+        let revoke = approval.find_subcommand_mut("revoke-grant").expect("revoke-grant");
+        let about = revoke.get_about().map(|a| a.to_string()).unwrap_or_default();
+        assert!(about.contains("限时放行") && about.contains("记住的拒绝"), "{about}");
+    }
 
     /// FP-7.1-04：版本不同的设备标出来；本机、离线的不标。
     #[test]
