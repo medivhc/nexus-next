@@ -242,7 +242,7 @@ def host_fixture(stack, args, work, proof):
     env = {k: v for k, v in os.environ.items() if k not in ("NEXUS_AGENT", "NEXUS_AGENT_SOCKET")}
     with (work / "admin.log").open("w") as log:
         admin_proc = subprocess.Popen(
-            [*base, "daemon", "--name", "admin", "--relay", r_url, "--no-discovery", "--rendezvous", "disabled"],
+            [*base, "daemon", "--name", "admin", "--relay", r_url, "--insecure-relay", "--no-discovery", "--rendezvous", "disabled"],
             env=env,
             stdout=log,
             stderr=log,
@@ -273,7 +273,7 @@ def check_delegated_enrollment(stack, args, work, device, r_url, disc_url, admin
     base = [str(args.bin), "--data-dir", str(applicant_dir)]
     with (work / "notice-applicant.log").open("w") as log:
         proc = subprocess.Popen(
-            [*base, "daemon", "--name", "notice-applicant", "--relay", r_url, "--no-discovery", "--rendezvous", "disabled"],
+            [*base, "daemon", "--name", "notice-applicant", "--relay", r_url, "--insecure-relay", "--no-discovery", "--rendezvous", "disabled"],
             stdout=log, stderr=log,
         )
     stack.callback(stop_process, proc)

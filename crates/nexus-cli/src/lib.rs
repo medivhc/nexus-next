@@ -146,6 +146,10 @@ pub enum Cmd {
         /// 可重复：短加入码发布到全部，查询任意一个返回有效记录即可（R130）
         #[arg(long, value_name = "地址")]
         rendezvous: Vec<String>,
+        /// 允许不在本机回环地址上的明文 http 中继、碰头服务（只适合测试网和内网）：链路上的观察者能看到
+        /// 设备公钥、连接时间和流量规模等元数据。不加时这样的地址拒绝启动；回环地址上的 http 不需要它
+        #[arg(long)]
+        insecure_relay: bool,
         /// 在本机提供成员中继，只准入名册里的设备（R129）；管理设备再用 nexus relay add --served-by 加入候选池
         #[arg(long)]
         serve_relay: bool,
