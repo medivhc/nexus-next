@@ -5,7 +5,7 @@ use super::*;
 use nexus_core_proto::connectivity::{
     ipv4_in_prefix, parse_service_url, ConnectivityConfig, ReachabilityAdvertisement, ReachabilityEntry, RelayCandidate,
     RelayCapability, RelayScope, RendezvousCandidate, SignedConnectivityConfig, SignedReachability, TransitCapability,
-    TransitLimits, TransitServers, REACHABILITY_MIN_PERIOD_MS, REACHABILITY_TTL_MS, TRANSIT_CAPABILITY_MAX_TTL_MS,
+    TransitLimits, TransitPolicy, TransitServers, REACHABILITY_MIN_PERIOD_MS, REACHABILITY_TTL_MS, TRANSIT_CAPABILITY_MAX_TTL_MS,
 };
 use nexus_wire::connectivity::{
     ConnectivityCtl, ConnectivityCtlResponse, ConnectivityDiagnostics, ConnectivityEvent, ConnectivityRequest,
@@ -16,6 +16,8 @@ use std::collections::{BTreeSet, HashSet, VecDeque};
 
 pub(crate) const KEY_CONNECTIVITY: &str = "connectivity-v1";
 const KEY_TRANSIT_LOCAL: &str = "transit-local-v1";
+/// R188：管理设备已检查过「旧网络的转接策略要不要升级到新默认值」（只做一次，之后尊重管理员的显式设置）。
+const KEY_TRANSIT_DEFAULT_MIGRATED: &str = "transit-default-any-v1";
 const KEY_CONFIG_CONFLICT: &str = "connectivity-conflict-v1";
 const MAX_EVENTS: usize = 256;
 /// 探测端点在成员中继上的临时准入时长。
@@ -39,6 +41,10 @@ pub(crate) struct ConnectivityState {
     pub config: Option<SignedConnectivityConfig>,
     config_conflict: Option<(PublicKey, u64)>,
     pub transit: TransitLocal,
+    /// 本机的转接服务设置是用户显式保存过的（`nexus transit enable/disable`）；没保存过时用宿主给的默认值（R188）。
+    transit_saved: bool,
+    /// R188 的策略升级已检查过（本次运行内）。
+    transit_migrated: bool,
     pub probes: HashMap<String, ProbeReport>,
     pub events: VecDeque<ConnectivityEvent>,
     /// 上次应用到传输层的 (中继, 碰头服务, 转接服务开关)。
@@ -79,10 +85,12 @@ pub fn parse_gateway_ticket(text: &str) -> Option<(NodeId, String)> {
 
 impl ConnectivityState {
     pub(crate) fn load<S: System>(system: &S) -> io::Result<Self> {
+        let transit: Option<TransitLocal> = load(system, KEY_TRANSIT_LOCAL)?;
         Ok(Self {
             config: load(system, KEY_CONNECTIVITY)?,
             config_conflict: load(system, KEY_CONFIG_CONFLICT)?,
-            transit: load(system, KEY_TRANSIT_LOCAL)?.unwrap_or_default(),
+            transit_saved: transit.is_some(),
+            transit: transit.unwrap_or_default(),
             auto_settings: crate::transit_auto::TransitAutoSettings::from_env(),
             ..Self::default()
         })
@@ -220,7 +228,8 @@ impl<T: Transport, S: System> Node<T, S> {
             Vec::new()
         };
         let (mut relays, mut rendezvous) = (Vec::new(), Vec::new());
-        let mut serve = false;
+        // 还没有签发过连接配置的网络按默认策略（R188：任何成员都可承担）。
+        let mut serve = config.is_none() && self.transit_policy().server_authorized(self.me());
         if let Some(cfg) = &config {
             let mut cands: Vec<&RelayCandidate> = cfg.relay_candidates.iter().collect();
             cands.sort_by_key(|c| c.priority);
@@ -280,6 +289,48 @@ impl<T: Transport, S: System> Node<T, S> {
         }
     }
 
+    /// 生效的转接策略：还没有签发过连接配置的网络用默认策略（R188：任何成员设备可承担）。
+    pub(crate) fn transit_policy(&self) -> TransitPolicy {
+        self.connectivity_config().map(|c| c.transit_policy).unwrap_or_default()
+    }
+
+    /// 宿主给的本机转接服务默认值（R188）：电脑和服务器上的 daemon 默认承担转接，手机默认不承担（耗电和流量）。
+    /// 用户显式 `nexus transit enable/disable` 过的设置优先。
+    pub fn set_transit_default(&self, enabled: bool) {
+        let mut c = self.connectivity.borrow_mut();
+        if !c.transit_saved {
+            c.transit.enabled = enabled;
+        }
+    }
+
+    /// R188：持有根密钥的设备把旧网络的转接策略（R188 之前的默认值：没有设备被授权承担）升级成任何成员可承担，
+    /// 并推送给全网。只检查一次；之后管理员显式设置的策略（包括再次关掉）不再被改动。
+    pub(crate) async fn migrate_transit_default(&self) {
+        if self.connectivity.borrow().transit_migrated || self.admin_key().is_err() || self.roster().is_none() {
+            return;
+        }
+        let checked = load::<_, bool>(&self.system, KEY_TRANSIT_DEFAULT_MIGRATED).ok().flatten().is_some();
+        let policy = self.connectivity_config().map(|c| c.transit_policy);
+        if crate::transit_auto::needs_transit_default_migration(checked, true, policy.as_ref()) {
+            let r = self
+                .issue_connectivity(|c| {
+                    c.transit_policy.servers = TransitServers::AnyMember;
+                    Ok(())
+                })
+                .await;
+            if let Err(e) = r {
+                self.record_connectivity_event("config.applied", None, Some("transit"), None, "migrate_failed", Some(e.message));
+                // 本次运行不再重试（避免每轮都签发和推送），下次启动再试。
+                self.connectivity.borrow_mut().transit_migrated = true;
+                return;
+            }
+            self.record_connectivity_event("config.applied", None, Some("transit"), None, "migrated", Some("转接策略升级为任何成员设备可承担（R188）".into()));
+        }
+        if save(&self.system, KEY_TRANSIT_DEFAULT_MIGRATED, &true).is_ok() {
+            self.connectivity.borrow_mut().transit_migrated = true;
+        }
+    }
+
     pub(crate) async fn transit_auto_tick(&self) {
         // 浏览器里的网页节点没有转接传输。
         if cfg!(target_arch = "wasm32") {
@@ -289,7 +340,7 @@ impl<T: Transport, S: System> Node<T, S> {
         let Some(roster) = self.roster() else { return };
         let me = self.me();
         let members: HashSet<NodeId> = roster.devices.iter().map(|d| d.node_id).filter(|n| *n != me).collect();
-        let requests_allowed = self.connectivity_config().is_none_or(|c| c.transit_policy.requests_allowed);
+        let requests_allowed = self.transit_policy().requests_allowed;
         let peers = self.transport.active_peers();
         let now = self.system.now().0;
         let plan = {
@@ -328,6 +379,7 @@ impl<T: Transport, S: System> Node<T, S> {
     async fn follow_connectivity_state(&self) {
         loop {
             self.apply_members();
+            self.migrate_transit_default().await;
             self.apply_connectivity().await;
             if self.observe_connectivity() {
                 // home relay 换了：重新通告名册和当前地址提示（R127）。
@@ -783,11 +835,11 @@ impl<T: Transport, S: System> Node<T, S> {
         if roster.device(target).is_none() {
             return deny("目标不在本网络的名册里");
         }
-        let Some(config) = self.connectivity_config() else { return deny("网络没有连接配置：转接未授权") };
-        if !config.transit_policy.requests_allowed {
+        let policy = self.transit_policy();
+        if !policy.requests_allowed {
             return deny("网络策略不允许成员发起转接");
         }
-        if !config.transit_policy.server_authorized(self.me()) {
+        if !policy.server_authorized(self.me()) {
             return deny("管理策略没有授权本机承担转接");
         }
         let local = self.connectivity.borrow().transit.clone();
@@ -799,11 +851,12 @@ impl<T: Transport, S: System> Node<T, S> {
             return deny(&e.to_string());
         }
         let Ok(key) = self.device_key() else { return Response::Error(internal("读不到本机设备密钥")) };
+        let Some(network_root) = self.trust.borrow().root else { return deny("本机没有根") };
         let mut nonce = [0u8; 16];
         self.system.random(&mut nonce);
         let now = self.system.now();
         let capability = TransitCapability {
-            network_root: config.network_root,
+            network_root,
             requester: peer,
             target,
             transit: self.me(),
@@ -885,8 +938,13 @@ impl<T: Transport, S: System> Node<T, S> {
         if candidates.is_empty() {
             return Err(err(ErrorCode::Unreachable, "没有可以承担转接、且当前连着目标的共同邻居（可达性通告为空或已过期）"));
         }
+        let auto = via.is_none();
+        let count = candidates.len();
         let mut last = None;
-        for b in candidates {
+        // R188：自动选时，拿到授权但转接 UDP 没打通（例如转接节点在 NAT 后面）的先记下，继续试后面的候选；
+        // 都不能走 UDP 时退回第一个可用的（经可靠流转接）。
+        let mut fallback: Option<(NodeId, u64)> = None;
+        for (i, b) in candidates.into_iter().enumerate() {
             let ttl_ms = self.connectivity.borrow().auto_settings.ttl_ms;
             let body = Request::Connectivity(ConnectivityRequest::TransitDial { target, ttl_ms });
             let resp = tokio::time::timeout(REQUEST_TIMEOUT, self.request_once(b, Proto::Rpc, Principal::Device, body)).await;
@@ -908,13 +966,12 @@ impl<T: Transport, S: System> Node<T, S> {
                         last = Some(err(ErrorCode::Unreachable, format!("到转接节点的连接失败：{e}")));
                         continue;
                     }
-                    {
-                        let at = self.system.now().0;
-                        let mut st = self.connectivity.borrow_mut();
-                        st.routes.insert(target, b);
-                        st.auto.granted(at, target, b, granted_ttl);
+                    let udp = self.transport.transit_udp_ready(target, b);
+                    if crate::transit_auto::grant_choice(auto, udp, i + 1 < count) == crate::transit_auto::GrantChoice::KeepAsFallback {
+                        fallback.get_or_insert((b, granted_ttl));
+                        continue;
                     }
-                    self.record_connectivity_event("transit.established", Some(target), Some("transit"), Some(b.short()), "established", None);
+                    self.transit_established(target, b, granted_ttl, udp);
                     return Ok(b);
                 }
                 Ok(Ok((Response::Error(e), _))) => last = Some(e),
@@ -923,9 +980,24 @@ impl<T: Transport, S: System> Node<T, S> {
                 Err(_) => last = Some(err(ErrorCode::Unreachable, "转接节点没有回应")),
             }
         }
+        if let Some((b, granted_ttl)) = fallback {
+            self.transit_established(target, b, granted_ttl, false);
+            return Ok(b);
+        }
         let e = last.unwrap_or_else(|| err(ErrorCode::Unreachable, "转接失败"));
         self.record_connectivity_event("transit.denied", Some(target), Some("transit"), None, "denied", Some(e.message.clone()));
         Err(e)
+    }
+
+    fn transit_established(&self, target: NodeId, via: NodeId, granted_ttl: u64, udp: bool) {
+        {
+            let at = self.system.now().0;
+            let mut st = self.connectivity.borrow_mut();
+            st.routes.insert(target, via);
+            st.auto.granted(at, target, via, granted_ttl);
+        }
+        let detail = if udp { "UDP 数据面" } else { "可靠流" };
+        self.record_connectivity_event("transit.established", Some(target), Some("transit"), Some(via.short()), "established", Some(detail.into()));
     }
 
     /// 自动选转接节点：向在线的其他设备查询与目标相关的可达性通告，验证签名和有效期。
@@ -1029,7 +1101,7 @@ impl<T: Transport, S: System> Node<T, S> {
         TransitReport {
             local_enabled: st.transit.enabled,
             limits: st.transit.limits,
-            admin_authorized: cfg.as_ref().is_some_and(|c| c.transit_policy.server_authorized(self.me())),
+            admin_authorized: cfg.as_ref().map(|c| c.transit_policy.clone()).unwrap_or_default().server_authorized(self.me()),
             requests_allowed: cfg.as_ref().is_none_or(|c| c.transit_policy.requests_allowed),
             active: self
                 .transport
@@ -1352,7 +1424,11 @@ impl<T: Transport, S: System> Node<T, S> {
             ConnectivityCtl::TransitEnable { limits } => {
                 let local = TransitLocal { enabled: true, limits };
                 save(&self.system, KEY_TRANSIT_LOCAL, &local).map_err(internal)?;
-                self.connectivity.borrow_mut().transit = local;
+                {
+                    let mut c = self.connectivity.borrow_mut();
+                    c.transit = local;
+                    c.transit_saved = true;
+                }
                 self.apply_connectivity().await;
                 ok(ConnectivityCtlResponse::Transit(self.transit_report()))
             }
@@ -1360,12 +1436,19 @@ impl<T: Transport, S: System> Node<T, S> {
                 let limits = self.connectivity.borrow().transit.limits;
                 let local = TransitLocal { enabled: false, limits };
                 save(&self.system, KEY_TRANSIT_LOCAL, &local).map_err(internal)?;
-                self.connectivity.borrow_mut().transit = local;
+                {
+                    let mut c = self.connectivity.borrow_mut();
+                    c.transit = local;
+                    c.transit_saved = true;
+                }
                 self.apply_connectivity().await;
                 ok(ConnectivityCtlResponse::Transit(self.transit_report()))
             }
             ConnectivityCtl::TransitPolicy { requests_allowed, servers, deny, undeny } => {
                 self.admin_key()?;
+                // 管理员显式设置过策略：以后不再做 R188 的默认值升级。
+                save(&self.system, KEY_TRANSIT_DEFAULT_MIGRATED, &true).map_err(internal)?;
+                self.connectivity.borrow_mut().transit_migrated = true;
                 let resolve = |names: &[String]| -> Result<Vec<NodeId>, WireError> {
                     names.iter().map(|n| self.resolve(n).map(|d| d.node_id)).collect()
                 };

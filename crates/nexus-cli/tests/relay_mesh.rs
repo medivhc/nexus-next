@@ -147,20 +147,21 @@ scenario! {
 }
 
 scenario! {
-    name: transit_service_needs_local_opt_in_and_admin_policy,
-    covers: "R132",
+    name: transit_service_is_on_by_default_and_admin_or_device_can_turn_it_off,
+    covers: "R132, R188",
     nodes: ["laptop", "home", "nas"],
     real: yes,
     run: |w: World| async move {
         w.network("laptop", &["home", "nas"]).await;
 
-        // 默认：成员可以发起，没有设备被授权承担转接。
+        // R188 默认：daemon 本机打开转接服务，管理策略默认任何成员设备都可承担。
         let st = w.cli_ok("home", &["transit", "status"]).await;
-        assert_eq!(st["Transit"]["local_enabled"], false, "{st}");
-        assert_eq!(st["Transit"]["admin_authorized"], false, "{st}");
+        assert_eq!(st["Transit"]["local_enabled"], true, "{st}");
+        assert_eq!(st["Transit"]["admin_authorized"], true, "{st}");
         assert_eq!(st["Transit"]["requests_allowed"], true, "{st}");
 
-        // 本机打开，但管理策略没授权：仍然不能承担。
+        // 管理员显式关掉：本机打开也不能承担。
+        w.cli_ok("laptop", &["transit", "policy", "--servers", "disabled"]).await;
         let st = w.cli_ok("home", &["transit", "enable", "--max-connections", "4", "--max-bandwidth", "10MB/s"]).await;
         assert_eq!(st["Transit"]["local_enabled"], true, "{st}");
         assert_eq!(st["Transit"]["limits"]["max_connections"], 4, "{st}");
@@ -288,5 +289,57 @@ scenario! {
         // 已经入网的设备不能再经网关入网。
         let out = w.cli("kiosk", &["join", "--via", &ticket, "--json"]).await;
         assert_eq!(out.code, 106, "{}", out.stderr);
+    },
+}
+
+/// 在 `dir` 下找名为 `file` 的文件（存储目录的层级不固定）。
+fn find_file(dir: &std::path::Path, file: &str) -> Option<std::path::PathBuf> {
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(p) = find_file(&path, file) {
+                return Some(p);
+            }
+        } else if path.file_name().is_some_and(|n| n == file) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+scenario! {
+    name: admin_upgrades_an_old_networks_transit_policy_once,
+    covers: "R188",
+    nodes: ["laptop", "home"],
+    sim: (pending "deleting a stored marker and restarting the daemon needs the real backend"),
+    real: yes,
+    run: |w: World| async move {
+        w.network("laptop", &["home"]).await;
+        // 造一个 R188 之前的网络：连接配置里的策略是「没有设备被授权承担」。
+        w.cli_ok("laptop", &["transit", "policy", "--servers", "disabled"]).await;
+        let st = w.cli_ok("home", &["transit", "status"]).await;
+        assert_eq!(st["Transit"]["admin_authorized"], false, "{st}");
+        // 显式设置会记下「已检查」；删掉它、重启管理设备，模拟旧版本留下的网络升级到新版本。
+        let marker = find_file(&w.data_dir("laptop"), "transit-default-any-v1.bin").expect("显式设置策略后应当记下已检查");
+        // 正在运行的进程已在内存里记下，不会再写回。
+        std::fs::remove_file(&marker).unwrap();
+        w.restart("laptop", &["--local-only"]).await;
+        // 管理设备把旧默认策略升级成任何成员设备可承担，并推送给全网。
+        let mut ok = false;
+        for _ in 0..50 {
+            let st = w.cli_ok("home", &["transit", "status"]).await;
+            if st["Transit"]["admin_authorized"] == true {
+                ok = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert!(ok, "home 应当收到升级后的策略");
+        // 只升级一次：管理员再次显式关掉后保持关闭，重启也不再改。
+        w.cli_ok("laptop", &["transit", "policy", "--servers", "disabled"]).await;
+        w.restart("laptop", &["--local-only"]).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let st = w.cli_ok("home", &["transit", "status"]).await;
+        assert_eq!(st["Transit"]["admin_authorized"], false, "{st}");
     },
 }

@@ -1990,6 +1990,8 @@ where
                 let key = load_or_create_device_key(&system)?;
                 let transport = SimTransport::bind(nexus_core_proto::NodeId(key.public().0), &name).await?;
                 let node = Node::new(transport, system, &name)?;
+                // 和真实 daemon 一样：默认承担转接（R188）。
+                node.set_transit_default(true);
                 let mut rx = rx.lock().await;
                 // 入口上的连接转给这一次启动的节点（节点重启后换成新的节点）。
                 let entry = node.proxy_entry();
