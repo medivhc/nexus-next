@@ -670,3 +670,65 @@ mod preferred_tests {
         assert!(iroh::nexus_home_allowed(&both, &[], &public), "no preference: original behaviour");
     }
 }
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    fn id(b: u8) -> NodeId {
+        NodeId([b; 32])
+    }
+
+    // covers: R129
+    // 名册变化后准入随之变化：新加入的设备可以连，被移出名册的设备再连被拒。
+    #[test]
+    fn admission_follows_roster_changes() {
+        let adm = Admission::default();
+        adm.set_members(&[id(1), id(2)]);
+        assert!(adm.check([1; 32]).is_ok());
+        assert!(adm.check([3; 32]).is_err(), "名册外的设备被拒");
+        adm.set_members(&[id(2), id(3)]);
+        assert!(adm.check([3; 32]).is_ok(), "新加入名册的设备可以连");
+        let err = adm.check([1; 32]).unwrap_err();
+        assert!(err.contains("名册"), "{err}");
+        assert!(adm.check([2; 32]).is_ok(), "仍在名册里的设备不受影响");
+        let (denied, last) = adm.denials();
+        assert_eq!(denied, 2);
+        assert!(last.unwrap_or_default().contains(&id(1).short()));
+    }
+
+    // covers: R129
+    // 单台设备的并发连接上限是 8 条：第 9 条被拒，断开一条后又能连；上限按设备计，不影响别的设备。
+    #[test]
+    fn per_device_connection_limit_is_eight() {
+        assert_eq!(RELAY_MAX_CONNECTIONS_PER_NODE, 8);
+        let adm = Admission::default();
+        adm.set_members(&[id(1), id(2)]);
+        for i in 0..RELAY_MAX_CONNECTIONS_PER_NODE {
+            assert!(adm.check([1; 32]).is_ok(), "第 {} 条连接应准入", i + 1);
+        }
+        let err = adm.check([1; 32]).unwrap_err();
+        assert!(err.contains("上限"), "{err}");
+        assert!(adm.check([2; 32]).is_ok(), "别的设备不受影响");
+        adm.release([1; 32]);
+        assert!(adm.check([1; 32]).is_ok(), "断开一条后可以再连");
+        assert!(adm.check([1; 32]).is_err());
+    }
+
+    // covers: R129
+    // 管理设备临时登记的探测端点只在有效期内准入；到期后被拒，名册成员不受影响。
+    #[test]
+    fn probe_endpoints_expire_after_ttl() {
+        let adm = Admission::default();
+        adm.set_members(&[id(1)]);
+        adm.admit_probe(&[id(7), id(8)], Duration::from_secs(60));
+        assert!(adm.check([7; 32]).is_ok(), "60 秒有效期内准入");
+        adm.admit_probe(&[id(9)], Duration::from_millis(30));
+        assert!(adm.check([9; 32]).is_ok());
+        std::thread::sleep(Duration::from_millis(60));
+        let err = adm.check([9; 32]).unwrap_err();
+        assert!(err.contains("名册"), "{err}");
+        assert!(adm.check([8; 32]).is_ok(), "未到期的探测端点仍准入");
+        assert!(adm.check([1; 32]).is_ok(), "名册成员不受探测端点到期影响");
+    }
+}

@@ -759,12 +759,11 @@ impl Bbr3 {
     /// NEXUS（R185）：门限调高时（随机丢包多的网络），本轮丢包率不超过门限就不当作拥塞、不下调下限；
     /// 默认门限下保持草案原样（有丢包就下调）。
     fn nexus_round_loss_is_congestion(&self) -> bool {
-        if self.loss_thresh <= LOSS_THRESH {
-            return true;
-        }
-        let lost = self.lost.saturating_sub(self.nexus_round_lost0) as f64;
-        let delivered = self.delivered.saturating_sub(self.nexus_round_delivered0) as f64;
-        lost > self.loss_thresh * (lost + delivered)
+        round_loss_is_congestion(
+            self.loss_thresh,
+            self.lost.saturating_sub(self.nexus_round_lost0),
+            self.delivered.saturating_sub(self.nexus_round_delivered0),
+        )
     }
 
     /// equivalent to BBRUpdateMaxBw <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.5.5>
@@ -2080,6 +2079,16 @@ impl ControllerFactory for Bbr3Config {
     fn build(self: Arc<Self>, _now: Instant, current_mtu: u16) -> Box<dyn Controller> {
         Box::new(Bbr3::new(self, current_mtu))
     }
+}
+
+/// NEXUS（R185）：一轮里丢了 `lost`、送达 `delivered` 个包时，是否当作拥塞而下调速率下限。
+/// 门限不高于草案默认（2%）时保持草案原样（有丢包就下调）；门限调高时只有丢包率超过门限才下调。
+pub fn round_loss_is_congestion(loss_thresh: f64, lost: u64, delivered: u64) -> bool {
+    if loss_thresh <= LOSS_THRESH {
+        return true;
+    }
+    let (lost, delivered) = (lost as f64, delivered as f64);
+    lost > loss_thresh * (lost + delivered)
 }
 
 #[cfg(test)]

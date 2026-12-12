@@ -141,7 +141,7 @@ class Net:
         os.makedirs(d, exist_ok=True)
         log = open(os.path.join(d, "daemon.log"), "a")
         p = subprocess.Popen(["ip", "netns", "exec", self.ns[node], self.bin, "daemon", "--name", node,
-                              "--relay", self.relay_url or "disabled", "--no-discovery", *self.args.daemon_arg], env=self.env(node), stdout=log, stderr=log)
+                              "--relay", self.relay_url or "disabled", *(["--insecure-relay"] if self.relay_url else []), "--no-discovery", *self.args.daemon_arg], env=self.env(node), stdout=log, stderr=log)
         self.procs.append(p)
         sock = os.path.join(d, "ctl.sock")
         deadline = time.time() + 15

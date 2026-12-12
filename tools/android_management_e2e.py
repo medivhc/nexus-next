@@ -275,7 +275,7 @@ def host_fixture(stack, args, work, proof):
     # R136：假推送中继在宿主机回环上，用明文 http（只在测试里允许）。
     environment["NEXUS_PUSH_ALLOW_LOOPBACK_HTTP"] = "1"
     with (work / "home.log").open("w") as log:
-        home = subprocess.Popen([*base, "daemon", "--name", "home", "--relay", url,
+        home = subprocess.Popen([*base, "daemon", "--name", "home", "--relay", url, "--insecure-relay",
                                  "--no-discovery", "--rendezvous", "disabled"], env=environment, stdout=log, stderr=log)
     stack.callback(stop_process, home)
     wait_for("home 常驻程序已启动", lambda: (data_dir / "ctl.sock").is_socket(), timeout=30)

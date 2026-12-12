@@ -62,7 +62,7 @@ pub enum ManageCmd {
     Preview {
         node: String,
         file: PathBuf,
-        #[arg(long)]
+        #[arg(long, alias = "expect-revision")]
         expected_revision: u64,
     },
     /// 提交已预检的策略。重试同一预检和文件时沿用同一个操作 ID
@@ -175,7 +175,7 @@ pub struct CommitArgs {
     #[arg(long)]
     pub yes: bool,
     /// 只在目标当前版本正是这个时继续（先预览再提交时用，保证提交的是看过的那份差异）
-    #[arg(long, value_name = "版本")]
+    #[arg(long, value_name = "版本", alias = "expected-revision")]
     pub expect_revision: Option<u64>,
 }
 
@@ -1006,6 +1006,37 @@ mod tests {
             if node == "."));
         assert_eq!(management::event_cursor("23:99").unwrap().sequence, 99);
         assert!(management::event_cursor("23:99:2").is_err());
+    }
+
+    // covers: R124, R152
+    // manage preview 用 --expected-revision，rule/rollback 用 --expect-revision：两种写法都接受。
+    #[test]
+    fn both_revision_flag_spellings_are_accepted() {
+        use clap::Parser;
+        let parse = |args: &[&str]| {
+            crate::Cli::try_parse_from(std::iter::once("nexus").chain(args.iter().copied()))
+                .unwrap_or_else(|e| panic!("{args:?} 应能解析：{e}"))
+        };
+        for flag in ["--expected-revision", "--expect-revision"] {
+            let cli = parse(&["manage", "preview", "phone", "p.json", flag, "7"]);
+            assert!(
+                matches!(cli.cmd, crate::Cmd::Manage { cmd: ManageCmd::Preview { expected_revision: 7, .. }, .. }),
+                "{flag}: {:?}",
+                cli.cmd
+            );
+            let cli = parse(&["manage", "rollback", "phone", flag, "9"]);
+            assert!(
+                matches!(cli.cmd, crate::Cmd::Manage { cmd: ManageCmd::Rollback { commit: CommitArgs { expect_revision: Some(9), .. }, .. }, .. }),
+                "{flag}: {:?}",
+                cli.cmd
+            );
+            let cli = parse(&["manage", "rule", "rm", "phone", "1", flag, "4"]);
+            assert!(
+                matches!(cli.cmd, crate::Cmd::Manage { cmd: ManageCmd::Rule { cmd: RuleCmd::Rm { commit: CommitArgs { expect_revision: Some(4), .. }, .. } }, .. }),
+                "{flag}: {:?}",
+                cli.cmd
+            );
+        }
     }
 
     fn rule(m: &str, o: Outbound) -> Rule {

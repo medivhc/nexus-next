@@ -1100,6 +1100,28 @@ mod loss_thresh_tests {
         assert_eq!(super::parse_loss_thresh(Some("abc")), 0.10);
         assert_eq!(super::parse_loss_thresh(Some("NaN")), 0.10);
     }
+
+    // covers: R185
+    // BBR 一轮里丢包率不超过门限（10%）时不当作拥塞、不下调速率下限，超过才下调；
+    // 默认门限（2%，草案原样）下本轮有丢包就下调。判定就是 vendored noq 的 Bbr3 实际调用的那个函数。
+    #[test]
+    fn round_loss_lowers_bounds_only_above_threshold() {
+        use noq_proto::congestion::bbr3_round_loss_is_congestion as congested;
+        let thresh = super::parse_loss_thresh(None);
+        // 手机网络常见的 1%–5% 随机丢包：不下调。
+        assert!(!congested(thresh, 1, 99));
+        assert!(!congested(thresh, 5, 95));
+        // 恰好等于门限：不下调（要「超过」才算）。
+        assert!(!congested(thresh, 10, 90));
+        // 超过门限：下调。
+        assert!(congested(thresh, 11, 89));
+        assert!(congested(thresh, 30, 70));
+        // 门限可调（NEXUS_BBR_LOSS_THRESH）：调到 20% 时 15% 丢包也不下调。
+        assert!(!congested(super::parse_loss_thresh(Some("0.2")), 15, 85));
+        // 默认 2% 门限（未调高）：保持草案原样，有丢包就下调。
+        assert!(congested(0.02, 1, 999));
+        assert!(congested(super::parse_loss_thresh(Some("0.01")), 1, 999));
+    }
 }
 
 /// 以 `seed` 为私钥的节点的标识（与 [`IrohTransport::bind`] 得到的一致），不需要先建立端点。

@@ -148,6 +148,8 @@ class Node:
                 "--relay", "disabled",
                 "--no-discovery",
                 "--rendezvous", rendezvous,
+                # 命名空间里的自建发现服务是非回环的明文 http 地址，要显式授权（R128）。
+                *(["--insecure-relay"] if rendezvous.startswith("http://") else []),
                 *extra,
             ],
             env=self.env(),

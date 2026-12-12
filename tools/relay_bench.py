@@ -223,10 +223,10 @@ class Bench:
     def start_nexus(self, mode):
         relay = f"http://{NET['B']}.2:3340"
         udp = ["--transit-udp", "0.0.0.0:3478", "--transit-udp-public", f"{NET['B']}.2:3478"] if mode in ("nexus-udp", "nexus-auto") else []
-        self.daemon("B", "--serve-relay", "--relay-bind", "0.0.0.0:3340", "--relay", relay, *udp)
+        self.daemon("B", "--serve-relay", "--relay-bind", "0.0.0.0:3340", "--relay", relay, "--insecure-relay", *udp)
         time.sleep(1)
-        self.daemon("A", "--relay", relay, "--proxy", "127.0.0.1:1080")
-        self.daemon("C", "--relay", relay)
+        self.daemon("A", "--relay", relay, "--insecure-relay", "--proxy", "127.0.0.1:1080")
+        self.daemon("C", "--relay", relay, "--insecure-relay")
         self.nx("B", "init", "--skip-recovery-check", "--name", "b")
         for node in ("A", "C"):
             code = self.nx(node, "join")["code"]

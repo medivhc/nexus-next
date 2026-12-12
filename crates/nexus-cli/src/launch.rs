@@ -46,7 +46,7 @@ fn list(values: &[String], default: &str) -> String {
 pub fn params(cmd: &Cmd) -> Option<Vec<LaunchParam>> {
     let Cmd::Daemon {
         action: None,
-        name, local_only, relay, relay_only, no_discovery, rendezvous, serve_relay, relay_bind, gateway,
+        name, local_only, relay, relay_only, no_discovery, rendezvous, insecure_relay, serve_relay, relay_bind, gateway,
         no_scheduling, agent_socket, proxy, tun, tun_net, host_group, anchor,
         #[cfg(target_os = "linux")]
         managed_services,
@@ -97,6 +97,9 @@ pub fn params(cmd: &Cmd) -> Option<Vec<LaunchParam>> {
     }
     if *no_scheduling {
         out.push(param("scheduling", OFF));
+    }
+    if *insecure_relay {
+        out.push(param("insecure_relay", "on"));
     }
     Some(out)
 }

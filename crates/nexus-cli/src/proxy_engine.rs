@@ -970,7 +970,17 @@ pub async fn test_delay(
 pub async fn run_supervisor(
     data_dir: PathBuf,
     ctl_tx: mpsc::Sender<CtlCall>,
+    stop: oneshot::Receiver<()>,
+) {
+    run_supervisor_with(data_dir, ctl_tx, stop, allocate_loopback_ports).await
+}
+
+/// [`run_supervisor`] 的实现；回环端口分配可注入，便于测试分配失败时的 fail-closed 行为。
+async fn run_supervisor_with(
+    data_dir: PathBuf,
+    ctl_tx: mpsc::Sender<CtlCall>,
     mut stop: oneshot::Receiver<()>,
+    allocate_ports: fn() -> Result<(u16, u16), String>,
 ) {
     let notify = notifier_for(&data_dir);
     let mut managed: Option<ManagedChild> = None;
@@ -988,8 +998,12 @@ pub async fn run_supervisor(
             if let Some(child) = managed.take() {
                 stop_child(child).await;
             }
+            // 关闭引擎即恢复直连出站（Direct），不恢复启用引擎之前的默认出站设置。
+            // 恢复失败时默认出站仍指向已停止的回环 SOCKS5 端口，连接失败而不是泄露（仍是 fail-closed）。
             if active_ports.take().is_some() || last_generation.is_some_and(|g| g != cfg.generation) {
-                let _ = set_daemon_default_outbound(&ctl_tx, Outbound::Direct).await;
+                if let Err(e) = set_daemon_default_outbound(&ctl_tx, Outbound::Direct).await {
+                    eprintln!("nexus proxy-engine: 停用引擎后恢复直连出站失败：{e}");
+                }
             }
             let _ = std::fs::remove_file(engine_dir(&data_dir).join(SECRET_FILE));
             let bin = discover_binary(&data_dir, cfg.binary_path.as_deref());
@@ -1017,17 +1031,23 @@ pub async fn run_supervisor(
             // 只要用户启用了本地代理引擎，就锁定回环 SOCKS5 端口并确保默认出站指向它（fail-closed）。
             let (socks_port, controller_port) = match active_ports {
                 Some(ports) => ports,
-                None => match allocate_loopback_ports() {
+                None => match allocate_ports() {
                     Ok(ports) => {
                         active_ports = Some(ports);
                         ports
                     }
                     Err(e) => {
+                        // 没有回环端口可指向：把默认出站锁到阻断，绝不保持原值（可能是直连）。
+                        let last_error = match set_daemon_default_outbound(&ctl_tx, Outbound::Reject).await {
+                            Ok(()) => format!("{e}（默认出站已阻断，稍后重试）"),
+                            Err(lock) => format!("{e}；且无法把默认出站锁定为阻断：{lock}（稍后重试）"),
+                        };
+                        eprintln!("nexus proxy-engine: {last_error}");
                         save_runtime_state(
                             &data_dir,
                             &EngineRuntimeState {
                                 state: "error".into(),
-                                last_error: Some(e),
+                                last_error: Some(last_error),
                                 generation: cfg.generation,
                                 restart_count,
                                 ..Default::default()
@@ -1043,7 +1063,22 @@ pub async fn run_supervisor(
             };
             let socks_addr = format!("127.0.0.1:{socks_port}");
             let controller_addr = format!("127.0.0.1:{controller_port}");
-            let _ = set_daemon_default_outbound(&ctl_tx, Outbound::Socks5(socks_addr.clone())).await;
+            if let Err(e) = set_daemon_default_outbound(&ctl_tx, Outbound::Socks5(socks_addr.clone())).await {
+                // 没锁上就不能假装已锁定：如实记进运行态，不继续启动/重启子进程，下一轮重试。
+                let msg = format!("无法把默认出站锁定到本地代理引擎 {socks_addr}：{e}（稍后重试）");
+                eprintln!("nexus proxy-engine: {msg}");
+                let mut rt = load_runtime_state(&data_dir);
+                rt.state = "error".into();
+                rt.generation = cfg.generation;
+                rt.restart_count = restart_count;
+                rt.last_error = Some(msg);
+                save_runtime_state(&data_dir, &rt);
+                tokio::select! {
+                    _ = &mut stop => break,
+                    _ = notify.notified() => continue,
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => continue,
+                }
+            }
 
             // 先检查已有子进程是否已经退出。
             if let Some(ref mut m) = managed {
@@ -1681,6 +1716,95 @@ mod tests {
             "B": { "type": "Selector", "now": "A", "all": ["A"] } } });
         assert_eq!(current_route_from_proxies(&cyc, None), None);
         assert_eq!(current_route_from_proxies(&json!({}), None), None);
+    }
+
+    /// 扮演 daemon 的控制面：记下每次 `RouteDefaultSet`，并按 `reply_err` 决定成功还是失败。
+    fn fake_daemon(
+        reply_err: Option<&'static str>,
+    ) -> (mpsc::Sender<CtlCall>, Arc<Mutex<Vec<Outbound>>>) {
+        let (tx, mut rx) = mpsc::channel::<CtlCall>(16);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        tokio::spawn(async move {
+            while let Some((req, _, server)) = rx.recv().await {
+                if let CtlRequest::RouteDefaultSet { outbound } = req {
+                    seen2.lock().unwrap().push(outbound.clone());
+                    let resp = match reply_err {
+                        Some(msg) => CtlResponse::Error(nexus_wire::WireError::new(
+                            nexus_wire::ErrorCode::Internal,
+                            msg,
+                        )),
+                        None => CtlResponse::DefaultOutbound(outbound),
+                    };
+                    let _ = server.tx.send(resp).await;
+                }
+            }
+        });
+        (tx, seen)
+    }
+
+    fn enable_engine_without_binary(dir: &Path) {
+        let cfg = EngineConfig {
+            enabled: true,
+            generation: 1,
+            binary_path: Some(dir.join("no-such-clash-rs").display().to_string()),
+            ..Default::default()
+        };
+        save_config(dir, &cfg).unwrap();
+    }
+
+    // 启用引擎但分配不到回环端口：默认出站必须被锁到阻断，不能保持原值（可能是直连）。
+    #[tokio::test]
+    async fn port_allocation_failure_locks_default_outbound_to_reject() {
+        // covers: R142
+        let dir = tempfile::tempdir().unwrap();
+        enable_engine_without_binary(dir.path());
+        let (ctl_tx, seen) = fake_daemon(None);
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let sup = tokio::spawn(run_supervisor_with(
+            dir.path().to_path_buf(),
+            ctl_tx,
+            stop_rx,
+            || Err("模拟：无法分配本地 SOCKS5 端口".into()),
+        ));
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let rt = load_runtime_state(dir.path());
+        let _ = stop_tx.send(());
+        sup.await.unwrap();
+        let seen = seen.lock().unwrap().clone();
+        assert!(seen.contains(&Outbound::Reject), "默认出站未被锁到阻断：{seen:?}");
+        assert!(
+            seen.iter().all(|o| *o == Outbound::Reject),
+            "分配失败期间不应设成别的出站：{seen:?}"
+        );
+        assert_eq!(rt.state, "error");
+        assert!(rt.last_error.unwrap_or_default().contains("模拟：无法分配"));
+    }
+
+    // 锁定默认出站失败时不能假装已锁定：记进运行态 last_error，并在下一轮重试。
+    #[tokio::test]
+    async fn default_outbound_lock_failure_is_recorded_and_retried() {
+        // covers: R142
+        let dir = tempfile::tempdir().unwrap();
+        enable_engine_without_binary(dir.path());
+        let (ctl_tx, seen) = fake_daemon(Some("模拟：daemon 拒绝更新默认出站"));
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let sup = tokio::spawn(run_supervisor_with(
+            dir.path().to_path_buf(),
+            ctl_tx,
+            stop_rx,
+            || Ok((40001, 40002)),
+        ));
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        let rt = load_runtime_state(dir.path());
+        let _ = stop_tx.send(());
+        sup.await.unwrap();
+        assert_eq!(rt.state, "error", "锁定失败时不应报告其他状态：{rt:?}");
+        let err = rt.last_error.unwrap_or_default();
+        assert!(err.contains("模拟：daemon 拒绝更新默认出站"), "last_error 未记录锁定失败：{err}");
+        let seen = seen.lock().unwrap().clone();
+        assert!(seen.len() >= 2, "锁定失败后应在下一轮重试：{seen:?}");
+        assert!(seen.iter().all(|o| *o == Outbound::Socks5("127.0.0.1:40001".into())));
     }
 
     #[test]

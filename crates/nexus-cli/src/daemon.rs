@@ -37,6 +37,41 @@ pub fn transport_config(local_only: bool, relay: &[String], no_discovery: bool) 
     Config { relay, discovery: !no_discovery, bind: None, direct: true, scheduling: true, rendezvous }
 }
 
+/// 非 TLS（`http://`）中继与碰头服务地址的显式授权（docs/design-relay-mesh.md：非 TLS Relay 仅允许
+/// 通过 insecure 显式配置，不能静默降级）。返回启动时要打印到 stderr 的风险提示；不允许时返回错误说明。
+pub fn check_plaintext_endpoints(
+    relay: &[String],
+    rendezvous: &[String],
+    insecure_relay: bool,
+) -> Result<Vec<String>, String> {
+    let mut warnings = Vec::new();
+    let endpoints = relay.iter().map(|u| ("中继", u)).chain(rendezvous.iter().map(|u| ("碰头服务", u)));
+    for (kind, raw) in endpoints {
+        let Ok(url) = url::Url::parse(raw) else { continue };
+        if url.scheme() != "http" {
+            continue;
+        }
+        let loopback = match url.host() {
+            Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        };
+        if !loopback && !insecure_relay {
+            return Err(format!(
+                "{kind}地址 {raw} 是明文 http 且不在本机回环地址上：链路上的观察者能看到设备公钥、连接时间和流量规模等元数据。\
+                 请改用 https；确实要用（测试网、内网）时显式加 --insecure-relay"
+            ));
+        }
+        warnings.push(format!(
+            "nexus daemon: 警告：{kind} {raw} 使用明文 http，链路上的观察者能看到设备公钥、连接时间和流量规模等元数据\
+             （Nexus 业务流量仍端到端加密）{}",
+            if loopback { "；仅限本机回环地址" } else { "；已由 --insecure-relay 显式允许" }
+        ));
+    }
+    Ok(warnings)
+}
+
 /// `--tun-net`：网段的起点加前缀。
 pub fn parse_tun_net(s: &str) -> Option<nexus_net_core::fakeip::FakePool> {
     let (ip, prefix) = s.split_once('/')?;
@@ -662,4 +697,70 @@ async fn serve_ctl(
         let _ = wr.shutdown().await;
     };
     tokio::join!(forward_inputs, forward_responses);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_plaintext_endpoints;
+
+    fn v(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    // 回环地址上的 http 中继/碰头服务（本机开发、测试）允许，但要提示明文风险。
+    #[test]
+    fn loopback_http_relay_is_allowed_with_a_warning() {
+        // covers: R127, R128, R130
+        for url in ["http://127.0.0.1:3340", "http://127.8.0.1/", "http://localhost:3340", "http://[::1]:3340"] {
+            let warnings = check_plaintext_endpoints(&v(&[url]), &[], false)
+                .unwrap_or_else(|e| panic!("{url} 应被允许：{e}"));
+            assert_eq!(warnings.len(), 1, "{url} 应打印一条风险提示：{warnings:?}");
+            assert!(warnings[0].contains(url) && warnings[0].contains("明文"), "{warnings:?}");
+        }
+        let warnings = check_plaintext_endpoints(&[], &v(&["http://127.0.0.1:8080/pkarr"]), false).unwrap();
+        assert_eq!(warnings.len(), 1);
+    }
+
+    // 非回环 http 地址没有 --insecure-relay 时拒绝启动，并说清楚原因和开关名。
+    #[test]
+    fn non_loopback_http_without_flag_is_rejected() {
+        // covers: R127, R128, R130
+        let err = check_plaintext_endpoints(&v(&["http://203.0.113.5:3340"]), &[], false).unwrap_err();
+        assert!(err.contains("http://203.0.113.5:3340") && err.contains("--insecure-relay"), "{err}");
+        let err = check_plaintext_endpoints(&v(&["default"]), &v(&["http://relay.example.com/pkarr"]), false)
+            .unwrap_err();
+        assert!(err.contains("http://relay.example.com/pkarr") && err.contains("--insecure-relay"), "{err}");
+        // 中继池里只要有一个是非回环 http 也拒绝。
+        assert!(check_plaintext_endpoints(&v(&["https://a.example.com", "http://10.0.0.2:3340"]), &[], false).is_err());
+        // 形似回环的域名不算回环。
+        assert!(check_plaintext_endpoints(&v(&["http://localhost.example.com"]), &[], false).is_err());
+        assert!(check_plaintext_endpoints(&v(&["HTTP://203.0.113.5"]), &[], false).is_err());
+    }
+
+    // 带 --insecure-relay 时允许非回环 http，但每个地址都打印风险警告。
+    #[test]
+    fn non_loopback_http_with_flag_is_allowed_with_warning() {
+        // covers: R127, R128, R130
+        let warnings = check_plaintext_endpoints(
+            &v(&["http://203.0.113.5:3340"]),
+            &v(&["http://198.51.100.7/pkarr"]),
+            true,
+        )
+        .unwrap();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings.iter().all(|w| w.contains("明文") && w.contains("元数据")), "{warnings:?}");
+    }
+
+    // https、default、disabled 不受影响，也不打印提示。
+    #[test]
+    fn https_and_keywords_are_unaffected() {
+        // covers: R127, R128, R130
+        let warnings = check_plaintext_endpoints(
+            &v(&["default", "disabled", "https://relay.example.com", "https://203.0.113.5:443"]),
+            &v(&["default", "disabled", "https://anchor.example.com/pkarr"]),
+            false,
+        )
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
 }

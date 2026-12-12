@@ -146,6 +146,10 @@ pub enum Cmd {
         /// 可重复：短加入码发布到全部，查询任意一个返回有效记录即可（R130）
         #[arg(long, value_name = "地址")]
         rendezvous: Vec<String>,
+        /// 允许不在本机回环地址上的明文 http 中继、碰头服务（只适合测试网和内网）：链路上的观察者能看到
+        /// 设备公钥、连接时间和流量规模等元数据。不加时这样的地址拒绝启动；回环地址上的 http 不需要它
+        #[arg(long)]
+        insecure_relay: bool,
         /// 在本机提供成员中继，只准入名册里的设备（R129）；管理设备再用 nexus relay add --served-by 加入候选池
         #[arg(long)]
         serve_relay: bool,
@@ -833,7 +837,7 @@ pub enum ApprovalCmd {
         #[arg(long)]
         json: bool,
     },
-    /// 清除一台设备（默认本机）内存里的限时放行
+    /// 清除一台设备（默认本机）内存里记住的裁决：限时放行和记住的拒绝
     RevokeGrant {
         #[arg(long, value_name = "设备")]
         node: Option<String>,
@@ -6412,6 +6416,18 @@ mod tests {
     }
 
     use super::*;
+
+    // covers: R97, R117
+    // revoke-grant 同时清除限时放行和记住的拒绝（ApprovalState::revoke_grants），帮助要如实说。
+    #[test]
+    fn revoke_grant_help_mentions_remembered_denials() {
+        use clap::CommandFactory;
+        let mut cmd = Cli::command();
+        let approval = cmd.find_subcommand_mut("approval").expect("approval");
+        let revoke = approval.find_subcommand_mut("revoke-grant").expect("revoke-grant");
+        let about = revoke.get_about().map(|a| a.to_string()).unwrap_or_default();
+        assert!(about.contains("限时放行") && about.contains("记住的拒绝"), "{about}");
+    }
 
     /// FP-7.1-04：版本不同的设备标出来；本机、离线的不标。
     #[test]

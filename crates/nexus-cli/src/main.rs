@@ -67,7 +67,7 @@ fn main() {
         match &cli.cmd {
             Cmd::Daemon {
                 action: _,
-                name, local_only, preflight, relay, relay_only, no_discovery, rendezvous, serve_relay, relay_bind, transit_udp, transit_udp_public, gateway,
+                name, local_only, preflight, relay, relay_only, no_discovery, rendezvous, insecure_relay, serve_relay, relay_bind, transit_udp, transit_udp_public, gateway,
                 no_scheduling, agent_socket, proxy, tun, tun_net, host_group, anchor: anchor_args,
                 #[cfg(target_os = "linux")]
                 managed_services,
@@ -118,6 +118,18 @@ fn main() {
                         }
                     },
                 };
+                // 明文 http 中继/碰头服务：回环地址允许但提示，其余要 --insecure-relay（R128），不能静默降级。
+                match nexus_cli::daemon::check_plaintext_endpoints(relay, rendezvous, *insecure_relay) {
+                    Ok(warnings) => {
+                        for w in warnings {
+                            Terminal.err(format!("{w}\n").as_bytes());
+                        }
+                    }
+                    Err(msg) => {
+                        Terminal.err(format!("{}\n", serde_json::json!({ "error": "invalid_input", "message": msg })).as_bytes());
+                        return nexus_cli::EXIT_INVALID_INPUT;
+                    }
+                }
                 let agent_socket = agent_socket.clone().unwrap_or_else(|| data_dir.join("agent.sock"));
                 let mut config = transport_config(*local_only, relay, *no_discovery);
                 if *relay_only {
