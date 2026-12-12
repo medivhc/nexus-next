@@ -405,7 +405,8 @@ pub fn runtime_state() -> vpn_state::Runtime {
 }
 
 /// 只读的 VPN 状态查询（R147）：`facts` 是外壳的 [`vpn_state::ShellFacts`] JSON；
-/// 只在运行时在跑时经控制套接字发只读的 `List`（3 秒超时），不会生成加入码，也不写数据目录。
+/// 只在运行时在跑时经控制套接字先发只读的 `Status`（3 秒超时），已入网再发只读的 `List`（8 秒超时）；
+/// 不会生成加入码，也不写数据目录。
 /// 状态刷新问本机核心的超时：本机状态不联网，应当立即回应。
 const STATUS_LOCAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 /// 状态刷新等设备列表的超时：逐台探测最长 5 秒（`REQUEST_TIMEOUT`），再加节点自述最多 1.5 秒。

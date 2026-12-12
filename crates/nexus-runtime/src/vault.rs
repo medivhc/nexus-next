@@ -223,7 +223,7 @@ impl<T: Transport, S: System> Node<T, S> {
             // 读取走 vault_read_gate；这里只剩列出之外的同步调用，不挂起：明确拒绝。
             Outcome::Ask | Outcome::Approved | Outcome::Answered => Err(err(
                 ErrorCode::Denied,
-                "访问被拒绝：读取 Vault 条目需要本人即时批准，但 Vault 读取暂不支持等待审批（M12.1 只支持经节点间请求的操作）",
+                "访问被拒绝：这个 Vault 操作需要本人即时批准；只有读取条目（经节点间请求）能等待审批，这类本机同步操作不能等待",
             )),
         }
     }

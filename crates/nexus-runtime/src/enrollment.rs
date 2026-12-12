@@ -63,6 +63,8 @@ pub(crate) struct OutgoingEnrollment {
 pub(crate) struct EnrollmentState {
     pub queue: EnrollmentQueue,
     pub discovery_url: Option<String>,
+    /// 发现服务 TLS **叶证书**（服务端证书链第一张）DER 的 SHA-256 指纹，见 `discovery::http_exchange`。
+    /// 字段名里的 `ca` 是历史遗留；它存在本机状态文件里，为兼容不改名。
     pub pinned_ca_sha256: Option<String>,
     pub record_revision: u64,
     pub outgoing: Option<OutgoingEnrollment>,

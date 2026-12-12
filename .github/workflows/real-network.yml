@@ -1,7 +1,8 @@
 name: Real network check
 
 # M7.0：两台不在同一网络的机器（GitHub 的 Linux 和 macOS runner）经公共中继和地址发现组网，
-# 走一遍 docs/real-network-check.md，结果写进运行摘要和 report artifact。只手动触发。
+# 走一遍 docs/real-network-check.md，结果写进运行摘要和 report artifact。平时手动触发；
+# 另外 push 改动本工作流或 tools/real_network_check.py 时也自动跑一次（见下面的 push.paths）。
 # 两个 job 同时跑，经本次运行的 artifact 交换加入码（join-code）和完成信号（admin-done）。
 
 on:

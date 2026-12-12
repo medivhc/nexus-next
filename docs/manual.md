@@ -3,8 +3,8 @@
 Nexus 把你的所有设备组成一个整体。每台设备上运行一个常驻程序，设备之间按名字互相访问；
 你和你的 agent 用同一套身份使用任何一台设备上的终端、服务、网络和文件。不需要配地址、端口或 SSH 密钥。
 
-本手册覆盖当前已合入 `main` 的全部功能（共 137 条需求，包含阶段 0–9、M10–M13.1、N1–N6、Product V1（R119–R121）、设备审批入网与发现服务（R122–R123）、跨平台节点管理（R124–R125）、连通性韧性（R126–R135）以及本地代理引擎与 Android 后台保活（R142–R143），见 `FEATURES.md` 和 `docs/roadmap.md`）。第一次用，先读第 2 节（怎么工作）和第 3 节（从零开始），
-之后的章节是按功能的参考。每条命令都有 `--help`，加 `--json` 得到结构化输出。
+本手册按功能介绍当前 `main` 上的用法；有哪些需求、各自是否已实现，以 `FEATURES.md` 每条的「状态」为准（里程碑见 `docs/roadmap.md`）。第一次用，先读第 2 节（怎么工作）和第 3 节（从零开始），
+之后的章节是按功能的参考。手册写的是常用命令和参数；每条命令的完整参数以 `nexus <命令> --help` 为准，加 `--json` 得到结构化输出。
 
 > 手册里写成 ` ```sh laptop ` 这类带设备名的代码块，CI 每次都会在本机起几台设备、照着从上到下执行一遍
 > （`tools/manual_check.py`），所以它们和当前的程序一致。没有设备名的代码块要 root、要域名或一直在前台运行，没有自动执行。
@@ -14,12 +14,12 @@ Nexus 把你的所有设备组成一个整体。每台设备上运行一个常�
 1. [概念](#1-概念)
 2. [怎么工作](#2-怎么工作)
 3. [从零开始：三台设备](#3-从零开始三台设备)
-4. [安装、运行与维护](#4-安装运行与维护)
+4. [安装、运行与维护](#4-安装运行与维护)（含[本机网页管理界面 `nexus ui`](#本机网页管理界面nexus-ui)、[环境变量](#环境变量)）
 5. [组网](#5-组网)
 6. [终端与执行](#6-终端与执行)
 7. [agent](#7-agent)
 8. [发布和使用服务](#8-发布和使用服务)
-9. [统一入口、路由与出口](#9-统一入口路由与出口)
+9. [统一入口、路由与出口](#9-统一入口路由与出口)（含[本地代理引擎](#本地代理引擎r142)、[跨节点管理](#跨节点管理r124r125r152r153)）
 10. [完整节点（虚拟网卡）](#10-完整节点虚拟网卡)
 11. [锚点与网页节点](#11-锚点与网页节点)
 12. [文件（Drive）](#12-文件drive)
@@ -370,14 +370,26 @@ nexus daemon --name home
 | --- | --- |
 | `--name <名字>` | 设备名（字母、数字、`-`、`_`），默认取主机名 |
 | `--data-dir <目录>` | 数据目录，默认 `$NEXUS_DATA_DIR` 或 `~/.local/share/nexus`。命令行要用同一个（同样的选项或环境变量） |
-| `--relay default\|disabled\|<地址>` | 中继：iroh 的公共中继（默认）、不用，或自建的中继 |
+| `--relay default\|disabled\|<地址>` | 中继：iroh 的公共中继（默认）、不用，或自建的中继；可写多次组成中继候选池（第 17 节「连通性」） |
+| `--insecure-relay` | 允许 `--relay` / `--rendezvous` 用非回环的 `http://` 地址（明文，只用于受控的测试网络）。不加时这类地址拒绝启动；回环地址（`http://127.0.0.1:…`、`http://localhost:…`）不用加，启动时打印风险提示 |
 | `--no-discovery` | 不用公共地址发现服务（也就默认不用公共的碰头服务） |
 | `--relay-only` | 只经中继通信，不开 UDP 直连（禁用 UDP 的沙箱、受限网络） |
-| `--rendezvous default\|disabled\|<地址>` | 短加入码用的碰头服务：公共的（用了地址发现时的默认）、不用，或自建的（锚点的 `https://<锚点>/pkarr`） |
+| `--local-only` | 只在本机回环地址上通信，不用中继和地址发现（测试用） |
+| `--rendezvous default\|disabled\|<地址>` | 短加入码用的碰头服务：公共的（用了地址发现时的默认）、不用，或自建的（锚点的 `https://<锚点>/pkarr`）；可写多次 |
+| `--serve-relay` | 在本机提供只准入名册成员的中继（R129）；管理设备再 `nexus relay add --served-by` 加入候选池 |
+| `--relay-bind <地址:端口>` | `--serve-relay` 的监听地址，默认 `0.0.0.0:3340` |
+| `--transit-udp <地址:端口>` | 作为转接设备时的 UDP 数据面监听地址（R183，例如 `0.0.0.0:3478`）；还要 `nexus transit enable` 和管理设备授权（第 17 节） |
+| `--transit-udp-public <地址:端口>` | 转接 UDP 对外公布的地址，可写多次；不写时公布本机已知的地址（含公网地址）加上述端口 |
+| `--gateway` | 打开 LAN Gateway，在局域网里广播网关票据（第 17 节）；要让局域网设备经本机中转，再加 `--serve-relay` |
 | `--proxy 127.0.0.1:1080` | 开本机统一入口（第 9 节） |
 | `--tun nexus0` | 成为完整节点（第 10 节，需要 root） |
+| `--tun-net <地址/前缀>` | 完整节点的网段，默认 `198.18.0.0/16`；第三个地址是名字服务 |
+| `--managed-service <单元.service=/run/netns/名字>` | 接管一个 Linux 受管服务所在的独立网络命名空间，可写多次，每个服务一个命名空间（第 9 节「应用内按域名分流」） |
+| `--host-group <标签>` | 同机标签（R148）：同一台物理主机上的几个常驻程序设同一个，`nexus ls` 会提示它们同机；启动时保存，见第 5 节 `nexus host-group` |
 | `--anchor <域名>` | 作为锚点运行（第 11 节） |
 | `--agent-socket <路径>` | 给其他系统账号下的 agent 用的入口（第 7 节） |
+
+锚点相关的 `--anchor-dev`、`--page-dir`、`--tls-cert`、`--tls-key`、`--acme-*`、`--https-listen`、`--http-listen` 见第 11 节；完整列表见 `nexus daemon --help`。
 
 `nexus status` 查看本机状态；`nexus status <设备>` 查看另一台设备（在线与否、走直连还是中继、往返时间）。
 排查问题时设 `NEXUS_LOG=info` 再启动，日志写到标准错误。
@@ -478,6 +490,53 @@ nexus upgrade --file nexus-0.2.0-linux-x86_64.tar.gz                  # 最后�
 在管理设备上 `nexus device revoke <设备>`：名册推到各设备后，其他设备不再接受它的连接和请求。
 它自己的数据目录不会被远程清除；要彻底清掉，在那台设备上停掉常驻程序并删除数据目录。
 
+### 本机网页管理界面（nexus ui）
+
+没有桌面的主机（服务器、NAS）用 `nexus ui` 打开和桌面版相同的管理界面。发布包（Linux、macOS 的 `.tar.gz`，Windows 的 `.zip`）
+里 `nexus` 旁边带着页面目录 `management`：在解开的目录里直接 `./nexus ui` 就能用；按发布说明安装时把它一起装到
+`<前缀>/share/nexus/management`（`nexus` 在 `/usr/local/bin` 时就是 `/usr/local/share/nexus/management`）：
+
+```sh
+sudo install nexus-<版本>-<系统>-<架构>/nexus /usr/local/bin/
+sudo mkdir -p /usr/local/share/nexus && sudo cp -R nexus-<版本>-<系统>-<架构>/management /usr/local/share/nexus/
+nexus ui
+```
+
+`nexus ui` 依次找：`--dir <目录>`（给了就只用它）、环境变量 `NEXUS_UI_DIR`、`nexus` 所在目录的 `../share/nexus/management`、
+`nexus` 旁边的 `management`。从源码运行时先在 `apps/nexus-management` 里 `npm ci && npm run build`，再 `nexus ui --dir apps/nexus-management/dist`。
+
+它只监听 `127.0.0.1`，在终端打印一次登录链接（`http://127.0.0.1:<端口>/login?token=…`），链接用一次就失效；按 Ctrl-C 结束后页面立即失效，
+再用要重新运行。远程主机在你的电脑上用两端端口相同的转发再打开链接：`ssh -L <端口>:127.0.0.1:<端口> <主机>`（端口不同会被 Host 校验拒绝）。
+不能以 agent 身份运行（`--agent` 或 `NEXUS_AGENT` 时拒绝启动）。页面里「打开服务」请改用 `nexus open`。
+
+管理界面的「路由与分流 → 规则诊断」可以编辑已有规则：先预览修改前后与冲突，确认后替换，替换前保存上一版，可「恢复上一版」。
+「网络设置 → 网络参数」显示中继与碰头服务、锚点、本机出口（这三项即时生效），以及常驻程序的启动参数——这些标着「需重启生效」，
+要改就带新参数重新 `nexus daemon install …` 或重新运行 `nexus daemon`。
+
+### 环境变量
+
+| 变量 | 作用 |
+| --- | --- |
+| `NEXUS_DATA_DIR` | 数据目录（同全局 `--data-dir`）。常驻程序执行的命令里也带着它和 `NEXUS_EXE`（常驻程序自己的二进制） |
+| `NEXUS_LOG` | 常驻程序的日志级别，例如 `info`、`iroh=debug`，写到标准错误 |
+| `SSL_CERT_FILE` | 连中继和地址发现服务时额外信任的证书包 |
+| `NEXUS_AGENT`、`NEXUS_REASON`、`NEXUS_AGENT_SOCKET` | 以 agent 身份运行、给出操作理由、agent 入口的位置（第 7 节） |
+| `NEXUS_UI_DIR` | `nexus ui` 的页面目录（见上） |
+| `BROWSER`、`NEXUS_DESKTOP_VIEWER` | `nexus open` 用的浏览器、`nexus desktop open` 用的查看器（第 8 节） |
+| `NEXUS_SERVICE_MANAGER_DRY_RUN`、`NEXUS_AUTOSTART_DIR` | `nexus daemon install` 只演练、定义文件写到别处（见上） |
+| `NEXUS_GATEWAY_BEACON_PORT` | LAN Gateway 局域网广播用的 UDP 端口，默认 `3341`；网关和 `nexus join --via lan` 的新设备要设成一样（第 17 节） |
+| `NEXUS_PROXY_ENGINE_BIN` | 本地代理引擎（`clash-rs`）二进制的路径，`proxy-engine enable --binary` 没给时用它（第 9 节「本地代理引擎」） |
+| `NEXUS_LOCAL_CONTROL_TCP`、`NEXUS_RELAY_PROXY_FROM_ENV` | 实验性的 Linux 沙盒模式，见 `docs/sandbox-node.md` |
+
+下面几个是**调试与实验用**的，可能随版本变化或去掉，日常不要设：
+
+| 变量 | 作用 |
+| --- | --- |
+| `NEXUS_RELAY_HOT_STANDBY=1` | 中继候选池有多个中继时，没有故障也在已建立的连接上预先备好经备用中继的路径 |
+| `NEXUS_TRANSIT_UDP_DUP_MAX` | 经转接 UDP 数据面（R183）时，不超过这么多字节的包发两份，默认 `300`；`0` 关掉 |
+| `NEXUS_BBR_LOSS_THRESH` | 拥塞控制把丢包当成拥塞的门限，默认 `0.1`（10%），可设 `0.005`–`0.5` |
+| `NEXUS_TRACE` | Android 核心：把各个库的调试日志也写进 `daemon.log`（通常用在数据目录里放一个 `trace` 文件的办法，见 `docs/android.md`） |
+
 ## 5. 组网
 
 ```sh
@@ -533,6 +592,28 @@ nexus discovery migrate https://discovery-new.example.com --pin-sha256 <64位十
 - 发现服务只中转信令，不能签发成员授权、不能修改名册，也不提供公开网络列表（防枚举）。
 - 发现服务宕机期间，已获批且授权未过期的设备仍可凭本地缓存授权继续连接与重连；缓存授权过期或设备被撤销后严格 fail-closed（退出码 `105`）。
 - 上述全部 9 项入网与发现管理操作均禁止 agent 凭据调用。
+
+**让一台成员设备（例如手机）也能审批普通设备入网**：管理设备给它授予「普通设备入网审批」，它不复制根密钥，
+裁决仍由在线的管理设备核验后签发（见 `docs/feature-points/mobile-enrollment-approver.md`）：
+
+```sh
+nexus enroll approver grant phone --ttl-secs 604800   # 管理设备上：授予（默认 7 天），revoke 撤销，list 列出
+nexus enroll approver inbox laptop                    # phone 上：从授权自己的在线管理设备 laptop 读待审申请
+echo XXXX-XXXX | nexus enroll approver approve laptop <request_id>   # 从标准输入给出申请设备上显示的完整核对码
+nexus enroll approver deny laptop <request_id>
+```
+
+### 同机标签（R148）
+
+同一台物理主机上跑了几个常驻程序（例如不同的数据目录或容器）时，给它们设同一个标签，`nexus ls` 会提示它们同机：
+
+```sh
+nexus host-group rack1        # 设置（1–32 个字符）；也可以启动时 nexus daemon --host-group rack1
+nexus host-group              # 查看本机的同机归属与能力标签
+nexus host-group --clear      # 清除手工标签（Linux 上回到 machine-id 的加盐摘要，其他平台为未知）
+```
+
+标签只保存在本机，不进名册。
 
 ## 6. 终端与执行
 
@@ -608,8 +689,20 @@ agent 使用凭据（凭据文本或凭据文件的路径都可以）：
 ```sh
 NEXUS_AGENT=<凭据或凭据文件> nexus exec home -- make
 nexus --agent builder.cred ls
-nexus mcp                                # MCP 服务器（标准输入输出）：nexus_ls、nexus_status、nexus_exec、nexus_session_ls
+nexus mcp                                # MCP 服务器（标准输入输出），工具见下
 ```
+
+`nexus mcp` 提供的工具（带 `--agent` 或 `NEXUS_AGENT` 时都以那个 agent 的身份执行）：
+
+| 类别 | 工具 |
+| --- | --- |
+| 设备与服务 | `nexus_ls`、`nexus_status`、`nexus_services` |
+| 终端与执行 | `nexus_exec`、`nexus_session_ls`、`nexus_session_kill` |
+| 工作区 | `nexus_drive_ls`、`nexus_drive_read`、`nexus_drive_write`、`nexus_drive_rm`、`nexus_drive_status`、`nexus_drive_commit`、`nexus_drive_where` |
+| 网络诊断（只读） | `nexus_path`、`nexus_route_explain`、`nexus_route_audit`、`nexus_dns_explain`、`nexus_flow_summary`、`nexus_policy_simulate`、`nexus_audit` |
+| 问本人与手机传感器 | `ask_human`（R139）、`phone_capture_photo`、`phone_record_audio`、`phone_get_location`（R141） |
+
+`nexus_policy_simulate` 只在内存里试算一份 Clash/Mihomo 规则草案，不改生效配置。各工具的参数见 MCP 的 `tools/list`。
 
 - agent 只能看到和做凭据里授权的事：没有授权的设备对它来说不存在（103），授权了设备但没有这项能力是 105。
 - agent 不能做任何管理操作；撤销后名册推送到各设备，它的请求一律被拒绝；过了期限自动失效。
@@ -833,6 +926,18 @@ nexus run --secret OPENAI_API_KEY=vault:openai -- python app.py   # 在 home 上
 `nexus` 自己不在任何输出里打印秘密；条目不存在、没有授权或被拒绝时程序不启动。以 agent 身份运行时和 `nexus vault get` 一样
 按 `vault.read` 判定、可以即时审批（带上 `--reason`），每次取用都记入审计。程序自己把秘密打印出来不归 `nexus` 管。
 
+### 服务健康检查（R119）
+
+```sh
+nexus service health home/web                 # 这个服务最近一次健康检查：可达与否、建连和首字节时间
+nexus service health home/web --probe         # 现在手动检查一次
+nexus service health-check web --http-path /health   # 在 home 上：HTTP 服务改用 HEAD 这个本站路径检查
+nexus service health-check dns --udp-request-hex <请求> --udp-response-hex <期望回应>   # UDP 服务：发这个数据报、必须收到这个回应（各最多 256 字节）
+nexus service health-check web --clear        # 去掉应用层检查：HTTP 回到只测 TCP 建连，UDP 显示未知
+```
+
+`health-check` 只配置本机发布的服务，只发你给的这一个请求，不访问别的业务路径。没有配置时 UDP 服务的健康状态显示未知。
+
 ### 一台主机多端口的应用：端口组（R159）
 
 Sunshine/Moonlight 这类应用在一台主机上同时用多个 TCP 与 UDP 端口，客户端只填一个主机名。在这台主机上把它要用的端口发布成一个**端口组**：
@@ -917,8 +1022,56 @@ nexus route explain www.example.com:443                # 这个目标会走哪�
 nexus route rm 1
 ```
 
-按编号从小到大，第一条匹配的规则生效，都不匹配时直连。被拒绝时 SOCKS5 回应「规则不允许」，HTTP 代理回应 403。
-规则对本机的统一入口和完整节点生效。
+按编号从小到大，第一条匹配的规则生效，都不匹配时走默认出站（默认直连，见下面的 `route default`）。被拒绝时 SOCKS5 回应「规则不允许」，HTTP 代理回应 403。
+规则对本机的统一入口和完整节点生效。`--domain` 匹配这个域名和它的子域名，`--domain-exact` 只匹配域名本身（例如
+`nexus route add --domain-exact api.example.com --via vps`）。
+
+```sh
+nexus route default                          # 看未命中任何规则时的默认出站
+nexus route default --via vps                # 改成经 vps；也可以 --direct、--reject、--policy <策略>、--socks5 <主机:端口>
+nexus route import clash.yaml --via vps --dry-run   # 从 Clash/Mihomo 规则子集导入：先只看审计报告
+nexus route import clash.yaml --via vps             # 追加（--replace 替换，替换前自动保存快照）；代理组映射到 --via 或 --socks5
+nexus route rollback                         # 恢复导入（或 route app add/rm）之前的规则
+```
+
+**统一分流（试用）**：把一份 Clash 风格的规则表（`DOMAIN`、`DOMAIN-SUFFIX`、带 `no-resolve` 的 `IP-CIDR`/`IP-CIDR6`，最后一条 `MATCH`）
+整体作为本机的公网兜底，每个代理组绑定一个本机回环 SOCKS5 入口。文件格式和注意事项见 `docs/feature-points/unified-dispatch.md`：
+
+```sh
+nexus route preview-unified routes.json      # 只检查和预览，不改任何东西、不拨号
+nexus route enable-unified routes.json       # 显式启用：替换未命中显式规则时的公网出站；无效的计划整份拒绝
+nexus route unified-status                   # 是否启用（不检查代理监听是否可用）
+nexus route disable-unified                  # 恢复原来的公网默认出站，不删普通规则
+```
+
+已有的显式规则、出口策略、`.internal` 和应用规则仍然优先；上游 SOCKS5 不可用时不降级直连。
+
+### DNS 改写与过滤（R105）
+
+完整节点（第 10 节）的名字服务按这些规则改写或拦截查询；改写和拦截的域名不向公网解析，`.internal` 始终按 Nexus 的规则处理：
+
+```sh
+nexus dns add --id ads --domain ads.example --block          # 拦截：回 NXDOMAIN（--nodata 回空应答）
+nexus dns add --id nas --domain-exact nas.lan --override 192.168.1.10 --ttl 300   # 改写成这个地址（IPv4 或 IPv6）
+nexus dns add --id ok --domain cdn.ads.example --allow       # 白名单，优先于拦截
+nexus dns ls
+nexus dns explain cdn.ads.example                            # 这个域名命中哪条
+nexus dns rm ads
+```
+
+同一个 `--id` 再 `add` 一次就是更新。`nexus flow ls [--limit N]` 列出最近的连接与 DNS 事件（脱敏，只有元数据）。
+
+### HTTP 调试规则（R109）
+
+只对经本机统一入口当 HTTP 代理时的明文 HTTP 请求生效，按域名和路径前缀（`--path`，默认 `/`）匹配，用于开发调试；命中记进连接记录：
+
+```sh
+nexus http add --id mock --domain api.example.com --path /v1/user --mock-json '{"id":1}'   # 直接回这段 JSON（--status 改状态码，默认 200）
+nexus http add --id dev --domain-exact api.example.com --redirect 127.0.0.1:3000          # 转给本机的开发服务
+nexus http add --id flaky --domain api.example.com --fault 503                            # 故障注入：回这个状态码
+nexus http ls
+nexus http rm mock
+```
 
 ### 应用内按域名分流（R150、R151）
 
@@ -936,7 +1089,7 @@ nexus route app rm 1
 ③ 应用的整体出口（远程策略的 `app_routes`，Android 上还有应用里设的按应用出口）；④ 其余全局规则与默认出站。
 
 - 应用要能被认出来：Linux 上是用 `nexus daemon --managed-service browser.service=/run/netns/browser` 放进独占网络命名空间的受管服务；
-  Android 上（10 及以上）由管理设备远程下发策略里的 `app_domain_routes`（`nexus manage policy preview/apply`，或管理界面“联网策略”里
+  Android 上（10 及以上）由管理设备远程下发策略里的 `app_domain_routes`（`nexus manage preview` / `nexus manage apply`，见本节「跨节点管理」；或管理界面“联网策略”里
   选应用后填“只对这些目标”），该应用会被按应用接管，首次需要在手机上确认重建 VPN。被接管却认不出归属的连接一律拒绝。
 - **域名规则依赖系统 DNS**：应用必须用 Nexus 的名字服务（`198.18.0.2`）解析才能按域名命中。浏览器打开了内置的“安全 DNS / DoH”时，
   Nexus 只看得到目标 IP，域名规则命不中——请在浏览器里关闭安全 DNS，或改用 `--cidr` 地址段规则。
@@ -977,6 +1130,8 @@ nexus exit tags
 nexus exit policy set claude --fixed jp-vps --stable   # 或 --region JP
 nexus route add --domain claude.ai --policy claude
 nexus exit policy explain claude                       # 现在会选哪台，其他为什么不用
+nexus exit policy ls                                   # 列出出口策略
+nexus exit policy rm claude                            # 删除（还有规则在用时不能删）
 ```
 
 - 命中 `--policy` 的连接（统一入口、完整节点的 TCP 和 UDP）只经满足全部约束的出口出去；连某台失败后 30 秒内视为不健康，
@@ -997,6 +1152,80 @@ nexus route paths                                            # 每个目标的�
 - 只有明显更好（至少改善 15%）、当前路径驻留满 30 秒、样本足够时才切换；样本不够时先直连。当前路径连不上时，
   本次连接立刻改用其他候选里最好的一条。
 - 只测建立连接的耗时，不测吞吐；UDP 不参与比较，走该目标当前选中的路径。出口策略（`--policy`）的流量不参与自适应。
+
+### 本地代理引擎（R142）
+
+Nexus 可以托管一个本机的 Clash 兼容代理引擎（默认 `clash-rs`，独立子进程），把机场订阅当作默认的公网出站：
+
+```sh
+nexus proxy-engine import --url https://sub.example.com/... --name 机场   # 导入订阅（或 --file 本地 YAML）；不带参数时刷新已保存的订阅
+nexus proxy-engine enable                    # 启用：默认公网出站改为引擎的本机 SOCKS5（--binary 指定引擎路径）
+nexus proxy-engine status                    # 运行状态与脱敏后的订阅信息
+nexus proxy-engine groups                    # 策略组与当前选中的节点
+nexus proxy-engine select 节点选择 香港01     # 切换策略组里的节点
+nexus proxy-engine delay 香港01               # 测延迟；--group 按策略组批量测，--url、--timeout-ms 可改
+nexus proxy-engine disable                   # 停用
+```
+
+- 订阅导入时先做安全清洗；引擎只监听 `127.0.0.1` 的随机端口，控制密钥只存在数据目录的 `proxy-engine/` 里（权限 600），不写进日志和输出。
+- 启用期间默认出站锁定到引擎：引擎启动、重启或崩溃时**阻断**（fail-closed），不会悄悄改成直连；连续崩溃过多会停下并说明原因。
+  已有的显式规则（`--via`、`--policy`、`.internal` 等）照常优先。
+- **停用后默认出站恢复为直连**，不会恢复成启用前用 `route default` 设的值；需要的话停用后重新 `nexus route default …`。
+- 引擎二进制按顺序找：`--binary`、环境变量 `NEXUS_PROXY_ENGINE_BIN`、Android 应用自带的库、数据目录的 `proxy-engine/` 下、`nexus` 同目录、`PATH`（`clash-rs`；Windows 是 `clash-rs.exe` 或 `clash.exe`）。找不到时 `enable` 报错。
+
+### 跨节点管理（R124、R125、R152、R153）
+
+两台设备入网后，在目标设备上为管理设备授予所需权限。以下示例中 `phone` 是目标，`admin` 是管理设备。Linux 目标的用法相同。
+
+```bash
+# 在目标设备 phone 上授予权限
+nexus manage grant admin --scope read-state --scope read-diagnostics \
+  --scope read-policy --scope write-policy --scope probe
+
+# 在管理设备 admin 上查看目标
+nexus manage capabilities phone
+nexus manage state phone --view network
+nexus manage state phone --view applications
+nexus manage state phone --view flows
+nexus manage events phone
+nexus manage probe phone published-web
+```
+
+- `manage state` 的 `--view`：`summary`（默认）、`network`、`applications`、`flows`、`peers`、`traffic`、`services`、`exits`、
+  `runtime`（常驻程序的启动参数与待重启标记，R154）；`--limit` 条数，`flows` 视图用 `--cursor` 接着读新连接。
+- `manage events` 可按 `--level info|warning|error`、`--module <模块>`、`--since`/`--until <Unix 毫秒>` 过滤，`--cursor <启动编号:事件序号>` 接着读，`--limit` 条数。
+
+管理页的「跨节点管理」支持同一流程。节点往返、路径 RTT、服务建连和 HTTP 首字节时间分别显示。主动探测使用目标已经发布并配置检查的服务。日志可以按级别、模块、时间过滤并跟随后续记录。CLI 可用采样结果的 `next_cursor` 继续读取日志或新连接。
+
+从目标配置开始编辑，保留本次无需修改的字段。应用规则中的 `selector` 可写成 `{"android_package":"com.example.work"}` 或 `{"linux_service":"work.service"}`。对应的 `action` 例如 `{"route":{"Policy":"jp-vps"}}`，其中 `jp-vps` 来自同一份配置的出口策略。Linux 目标的 daemon 可通过 `--managed-service work.service=/run/netns/work` 绑定服务专用的网络命名空间。daemon 需要创建 TUN 的权限，接管前命名空间仅含回环接口。应用观察页可核对可用标识和实际连接。
+
+```bash
+nexus manage policy phone --json > current.json
+# 复制 current.json 的 policy.config 至 candidate.json 并编辑
+nexus manage preview phone candidate.json --expected-revision 3 --json > preview.json
+nexus manage apply phone candidate.json --preview preview.json --queue --json
+nexus manage operation phone <返回的操作标识>
+```
+
+示例中的 `3` 应替换为目标当前生效版本（`--expected-revision` 也可以写成 `--expect-revision`）。已预检的发布可用 `--queue` 保存在管理设备上，目标重连后会按授权和版本处理。变更失败后可读取失败原因和目标仍在使用的版本。回滚时执行 `nexus manage policy phone --previous --json`，对其中的配置使用当前版本重新预检和发布。
+
+Android 在已接管应用内可热换出口。扩大接管范围时，先在 Android 系统设置为 Nexus 开启「始终开启 VPN」和「阻止未使用 VPN 的连接」。在目标设备的「本机 VPN 确认」核对候选配置并批准。CLI 本机确认使用 `nexus manage pending` 读取候选，再执行 `nexus manage confirm <发布节点ID> <操作标识> approve` 或 `reject`。Android 的绕过名单由本机维护。
+
+只改一条路由规则或回滚时不用编辑整份 JSON（R152）：命令先读目标当前快照、只改这一条，在目标上预检并显示差异，**加 `--yes` 才提交**：
+
+```bash
+nexus manage rule ls phone                                    # 目标当前的路由规则（序号同 nexus route ls）
+nexus manage rule add phone --domain example.com --via jp     # 默认加在最后；--at <序号> 插到第几条
+nexus manage rule add phone --cidr 10.0.0.0/8 --reject --at 1 --expect-revision 7 --yes
+nexus manage rule rm phone exact:example.com --yes            # 给序号或匹配（example.com、exact:example.com、10.0.0.0/8）
+nexus manage rollback phone --yes                             # 回滚到上一版：作为一次新发布，版本号继续增加
+```
+
+`rule add` 的动作和匹配与 `nexus route add` 相同（`--socks5` 的地址按目标设备理解，`--policy` 用目标上的出口策略）。
+`--expect-revision <版本>` 保证提交的是刚才看过的那份差异：目标版本变了就不提交（也可以写成 `--expected-revision`）。
+在目标设备上，`nexus manage status` 显示本机当前生效的策略版本、由哪台设备管理，以及等待本机确认的变更（R153）。
+
+用目标本机的 `nexus manage grants` 核对授权，用 `nexus manage revoke admin` 撤回权限。 [跨平台节点管理需求](feature-points/remote-node-management.md)
 
 ## 10. 完整节点（虚拟网卡）
 
@@ -1286,35 +1515,12 @@ nexus vault sync                         # 写入时不在线的设备：从管�
 nexus vault rm openai-key                # 管理设备上：删除，并通知各设备擦掉
 ```
 
-本机管理界面（桌面窗口、Android 管理页或下面的 `nexus ui`）的「安全与凭据 → Vault」页列出条目名、版本、更新时间、
+本机管理界面（桌面窗口、Android 管理页或第 4 节的 `nexus ui`）的「安全与凭据 → Vault」页列出条目名、版本、更新时间、
 授权矩阵（含 agent 的 `vault.read` 授权）、需轮换清单与最近的取用记录和授权变更，**永远不显示秘密的值**。管理设备上可以在矩阵里
 给已有条目**新增授权设备**（确认框列出将获得访问权的设备；管理设备在本机解开当前版本，按新的授权设备重新加密推送，不用重新输入秘密，
 对方随后就能 `nexus vault get`），也可以撤销某台设备的授权（它会擦掉本地密文；它见过当前版本，之后吊销它时这个条目照样列入需轮换），
 还可以删除条目；这三种操作都要再输入一遍条目名确认，新增与撤销都记进审计。条目在别处被改过（版本变了）时操作被拒绝，刷新后重做。
 成员设备上这一页只读；agent 凭据不能改授权。新建条目或换新秘密仍用 `nexus vault put`。
-
-## 本机网页管理界面（nexus ui）
-
-没有桌面的主机（服务器、NAS）用 `nexus ui` 打开和桌面版相同的管理界面。发布包（Linux、macOS 的 `.tar.gz`，Windows 的 `.zip`）
-里 `nexus` 旁边带着页面目录 `management`：在解开的目录里直接 `./nexus ui` 就能用；按发布说明安装时把它一起装到
-`<前缀>/share/nexus/management`（`nexus` 在 `/usr/local/bin` 时就是 `/usr/local/share/nexus/management`）：
-
-```sh
-sudo install nexus-<版本>-<系统>-<架构>/nexus /usr/local/bin/
-sudo mkdir -p /usr/local/share/nexus && sudo cp -R nexus-<版本>-<系统>-<架构>/management /usr/local/share/nexus/
-nexus ui
-```
-
-`nexus ui` 依次找：`--dir <目录>`（给了就只用它）、环境变量 `NEXUS_UI_DIR`、`nexus` 所在目录的 `../share/nexus/management`、
-`nexus` 旁边的 `management`。从源码运行时先在 `apps/nexus-management` 里 `npm ci && npm run build`，再 `nexus ui --dir apps/nexus-management/dist`。
-
-它只监听 `127.0.0.1`，在终端打印一次登录链接（`http://127.0.0.1:<端口>/login?token=…`），链接用一次就失效；按 Ctrl-C 结束后页面立即失效，
-再用要重新运行。远程主机在你的电脑上用两端端口相同的转发再打开链接：`ssh -L <端口>:127.0.0.1:<端口> <主机>`（端口不同会被 Host 校验拒绝）。
-不能以 agent 身份运行（`--agent` 或 `NEXUS_AGENT` 时拒绝启动）。页面里「打开服务」请改用 `nexus open`。
-
-管理界面的「路由与分流 → 规则诊断」可以编辑已有规则：先预览修改前后与冲突，确认后替换，替换前保存上一版，可「恢复上一版」。
-「网络设置 → 网络参数」显示中继与碰头服务、锚点、本机出口（这三项即时生效），以及常驻程序的启动参数——这些标着「需重启生效」，
-要改就带新参数重新 `nexus daemon install …` 或重新运行 `nexus daemon`。
 
 - 条目名只能用字母、数字、`-` 和 `_`。不给 `--value` 时从标准输入读，避免秘密留在 shell 历史里。
 - 写入时管理设备把条目分别加密推给每台被授权的设备；没被授权的设备磁盘上不会有它，`vault sync` 也取不到。
@@ -1344,7 +1550,7 @@ nexus vault rotate-needed --device old-laptop
 - **交互冗余**：终端会话、按键、查询这类交互流量在每条可用路径上都发，取先到的。
 - **批量分摊**：大传输按各路径的容量分摊，两条一样的链路时接近两倍（包括刚连上后的第一次传输）。
 - **计费网络**：蜂窝网络和手机热点（`wwan`、`rmnet`、`ccmni`、`usb`、`rndis` 等接口，或系统标明的蜂窝设备）
-  自动识别为计费，只承担交互流量和故障接管，不承担批量传输。Android 上按系统的判断（第 14 节）。
+  自动识别为计费，只承担交互流量和故障接管，不承担批量传输。Android 上按系统的判断（第 16 节）。
 - **经中继**：设置了中继时，连接里一直备着一条经中继的路径。直连都不通时（例如所在网络挡住了 UDP），
   会话在几秒内（通常不到一秒）转到中继上继续；直连恢复后 5 秒内回到直连。`nexus path` 里标为「中继」。
 
@@ -1369,45 +1575,11 @@ Android 上是一个应用（`link.bewith.nexus`）：系统的 VPN 是入口，
 - 首页直接显示的短加入码与二维码（在管理设备上 `nexus device approve <短码>` 或扫二维码）；
 - 点右上角 **「设备与服务」** 打开跨平台管理界面（`apps/nexus-management`），进入 **「入网审批」** 页提交邀请申请、核对 SAS 并一键完成自动入网（同页也支持查看设备链路、服务健康检查、实际连接与规则诊断）。
 
-**多条网络**（第 15 节）：系统在连着 Wi-Fi 时通常会关掉移动数据，应用会请求蜂窝网络一直在线，
-这样到别的设备的连接同时经过 Wi-Fi 和 5G。蜂窝网络按系统的判断计费（不限量的套餐不算），计费的 Wi-Fi 热点也计费；
-它们只承担交互流量和故障接管。不想让蜂窝网络一直在线时，启动时加 `--ez multipath false`（或在首页切换电源模式）。
-
-## 跨节点管理
-
-两台设备入网后，在目标设备上为管理设备授予所需权限。以下示例中 `phone` 是目标，`admin` 是管理设备。Linux 目标的用法相同。
-
-```bash
-# 在目标设备 phone 上授予权限
-nexus manage grant admin --scope read-state --scope read-diagnostics \
-  --scope read-policy --scope write-policy --scope probe
-
-# 在管理设备 admin 上查看目标
-nexus manage capabilities phone
-nexus manage state phone --view network
-nexus manage state phone --view applications
-nexus manage state phone --view flows
-nexus manage events phone
-nexus manage probe phone published-web
-```
-
-管理页的「跨节点管理」支持同一流程。节点往返、路径 RTT、服务建连和 HTTP 首字节时间分别显示。主动探测使用目标已经发布并配置检查的服务。日志可以按级别、模块、时间过滤并跟随后续记录。CLI 可用采样结果的 `next_cursor` 继续读取日志或新连接。
-
-从目标配置开始编辑，保留本次无需修改的字段。应用规则中的 `selector` 可写成 `{"android_package":"com.example.work"}` 或 `{"linux_service":"work.service"}`。对应的 `action` 例如 `{"route":{"Policy":"jp-vps"}}`，其中 `jp-vps` 来自同一份配置的出口策略。Linux 目标的 daemon 可通过 `--managed-service work.service=/run/netns/work` 绑定服务专用的网络命名空间。daemon 需要创建 TUN 的权限，接管前命名空间仅含回环接口。应用观察页可核对可用标识和实际连接。
-
-```bash
-nexus manage policy phone --json > current.json
-# 复制 current.json 的 policy.config 至 candidate.json 并编辑
-nexus manage preview phone candidate.json --expected-revision 3 --json > preview.json
-nexus manage apply phone candidate.json --preview preview.json --queue --json
-nexus manage operation phone <返回的操作标识>
-```
-
-示例中的 `3` 应替换为目标当前生效版本。已预检的发布可用 `--queue` 保存在管理设备上，目标重连后会按授权和版本处理。变更失败后可读取失败原因和目标仍在使用的版本。回滚时执行 `nexus manage policy phone --previous --json`，对其中的配置使用当前版本重新预检和发布。
-
-Android 在已接管应用内可热换出口。扩大接管范围时，先在 Android 系统设置为 Nexus 开启「始终开启 VPN」和「阻止未使用 VPN 的连接」。在目标设备的「本机 VPN 确认」核对候选配置并批准。CLI 本机确认使用 `nexus manage pending` 读取候选，再执行 `nexus manage confirm <发布节点ID> <操作标识> approve` 或 `reject`。Android 的绕过名单由本机维护。
-
-用目标本机的 `nexus manage grants` 核对授权，用 `nexus manage revoke admin` 撤回权限。 [跨平台节点管理需求](feature-points/remote-node-management.md)
+**多条网络**（第 15 节）：系统在连着 Wi-Fi 时通常会关掉移动数据。首页的电源模式决定应用是否请求蜂窝网络一直在线：
+默认「平衡省电」（`balanced`）和「极致省电」（`powersave`）不请求；「实时多路径」（`realtime`）请求蜂窝网络在有 Wi-Fi 时也保持在线，
+这样到别的设备的连接同时经过 Wi-Fi 和 5G，交互流量在多条路径上冗余发送。蜂窝网络按系统的判断计费（不限量的套餐不算），计费的 Wi-Fi 热点也计费；
+它们只承担交互流量和故障接管。用 adb 启动时可以加 `--es power_mode realtime|balanced|powersave`，或旧写法 `--ez multipath true`（等于 `realtime`）/ `false`（等于 `balanced`）；
+两者都给时 `power_mode` 优先。选过的模式保存在当前网络配置的数据目录里，下次启动沿用（见 `docs/android.md`）。
 
 ## 17. 排查问题
 
@@ -1419,10 +1591,11 @@ nexus doctor --json
 ```
 
 每项检查显示 `ok`、`warn` 或 `fail`；没有 `fail` 时退出码为 `0`（只有 `warn` 仍为 `0`），存在 `fail` 时退出码为 `1`。
+本机常驻程序没在运行时 `doctor` 也照常输出，把它记作 `daemon` 一项 `fail`，退出码是 `1` 而不是 101。
 
 | 现象 | 看什么、怎么办 |
 | --- | --- |
-| 命令报退出码 101 | 本机的常驻程序没在运行，或 `--data-dir` / `NEXUS_DATA_DIR` 和常驻程序不一致 |
+| 命令报退出码 101（`doctor` 这时是 1，见上） | 本机的常驻程序没在运行，或 `--data-dir` / `NEXUS_DATA_DIR` 和常驻程序不一致 |
 | 批准时连不上、超时 | 两边连不上同一个中继：设锚点或用 `--relay <自建中继>`，必要时加 `--no-discovery` |
 | 短加入码报「找不到」（109） | 输错了、过了 10 分钟、已经用过，或新设备又执行了一次 `join`（只有最新的有效）；也可能两边用的不是同一个碰头服务 |
 | `join` 只给出长码 | 新设备没有碰头服务（`--no-discovery` 又没有 `--rendezvous`），或连不上它：原因在输出里；用长码 |
@@ -1494,6 +1667,8 @@ nexus device approve <加入码>   # 在管理设备上照常批准，邀请经�
 ```
 
 经网关入网仍然要管理设备批准；新设备只接受包含这个网关的名册。在不可信的局域网里请用票据明确指定网关。
+网关每 2 秒在局域网里广播一次票据，用的是 UDP `3341` 端口（环境变量 `NEXUS_GATEWAY_BEACON_PORT` 可改，网关和新设备要一致）；
+主机防火墙要允许这个端口的局域网广播，否则 `join --via lan` 收不到，改用票据。
 
 ## 18. 退出码
 
@@ -1501,7 +1676,7 @@ nexus device approve <加入码>   # 在管理设备上照常批准，邀请经�
 | --- | --- |
 | 0 | 成功（`nexus doctor` 无失败项，含仅有警告时也为 0） |
 | 1 | `nexus doctor` 发现至少一项检查失败 |
-| 101 | 连不上本机的常驻程序 |
+| 101 | 连不上本机的常驻程序（`nexus doctor` 例外：这时它返回 1，把常驻程序算作一项失败） |
 | 102 | 用法错误 |
 | 103 | 不认识这台设备 |
 | 104 | 内部错误 |

@@ -1,6 +1,6 @@
 # 统一入口、路由规则、出口与完整节点
 
-手册第 7、8 节的细节。
+手册第 9 节（统一入口、路由与出口）和第 10 节（完整节点）的细节；`nexus run` 见手册第 8 节。
 
 ## 本机统一入口（M3.2）
 
@@ -26,7 +26,7 @@ curl -x http://127.0.0.1:1080 http://web.home.internal/
 
 ### 路由规则
 
-其余连接按规则走，第一条匹配的规则生效，都不匹配时直连：
+其余连接按规则走，第一条匹配的规则生效，都不匹配时走默认出站（默认直连，`nexus route default` 可改，见手册第 9 节）：
 
 ```sh
 nexus route add --domain example.com --reject   # 这个域名和它的子域名
@@ -81,4 +81,5 @@ curl http://web.home.internal/                    # 不设代理
 - 有 systemd-resolved 时常驻程序自动把 `.internal` 交给名字服务；否则按日志里的说明配置
   （例如 dnsmasq 的 `server=/internal/198.18.0.2`）。想让规则里的域名也经虚拟网卡，把系统的名字服务整个换成它。
 - `nexus status` 显示虚拟网卡、网段和名字服务的地址。
-- 第一版只接 TCP；地址段规则（`--cidr`）只在统一入口生效。
+- TCP 和 UDP 都接：发给 `--proto udp` 服务临时地址的 UDP 数据报转发到那个服务；规则送去出口设备的域名，UDP 经出口设备转发（R102），送去上游 SOCKS5 的经 `UDP ASSOCIATE`（R111），上游不支持 UDP 时丢弃并记录原因，不改直连（见手册第 10 节）。
+- 地址段规则（`--cidr`）只在统一入口生效。

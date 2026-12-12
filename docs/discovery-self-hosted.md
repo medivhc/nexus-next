@@ -32,7 +32,7 @@ discovery.example.com {
     reverse_proxy 127.0.0.1:8080
 }
 ```
-客户端会校验 TLS 证书信任链、有效期和主机名。使用私有 CA 时，在各端常驻程序的环境中设置 `SSL_CERT_FILE` 指向信任的 PEM 证书包。可以在管理员配置发现端点时额外锁定服务端叶证书的 SHA-256 指纹。
+客户端会校验 TLS 证书信任链、有效期和主机名。使用私有 CA 时，在各端常驻程序的环境中设置 `SSL_CERT_FILE` 指向信任的 PEM 证书包。可以在管理员配置发现端点时额外锁定服务端**叶证书**（证书链第一张，不是 CA）的 SHA-256 指纹；本机状态里对应的字段叫 `pinned_ca_sha256`，名字是历史遗留，存的仍是叶证书指纹。证书续期后指纹会变，需要重新执行 `migrate --pin-sha256`。
 ```bash
 # 由服务端已知的证书文件计算指纹
 openssl x509 -in discovery-server.pem -noout -fingerprint -sha256

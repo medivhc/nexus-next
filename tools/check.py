@@ -121,8 +121,14 @@ def check_arch(root):
     return errors
 
 
+STATUSES = ("已实现", "部分实现", "待实现")
+
+
 def parse_features(root):
-    """返回 {编号: 是否已实现}。"""
+    """返回 {编号: 状态}，状态取 STATUSES 之一；没写状态的为 None。
+
+    只读取 `- 状态：` 行开头的词。括号里的限定（如“尚未部署”“NOT_RUN”）不参与统计，
+    但“部分实现”必须写成状态词本身，不能只写在括号里。"""
     reqs = {}
     current = None
     for line in (root / "FEATURES.md").read_text(encoding="utf-8").splitlines():
@@ -131,9 +137,9 @@ def parse_features(root):
             current = m.group(1)
             reqs[current] = None
             continue
-        m = re.match(r"-\s*状态：(已实现|待实现)", line)
+        m = re.match(r"-\s*状态：(已实现|部分实现|待实现)", line)
         if m and current and reqs[current] is None:
-            reqs[current] = m.group(1) == "已实现"
+            reqs[current] = m.group(1)
     return reqs
 
 
@@ -147,6 +153,7 @@ def collect_covers(root):
         + list((root / "tools").glob("*/*.mjs"))
         + list((root / "apps").glob("*/tests/*.mjs"))
         + list((root / "android" / "tests").rglob("*.java"))
+        + list((root / "web").glob("*.test.mjs"))
     )
     for path in files:
         if "target" in path.parts or "node_modules" in path.parts:
@@ -161,11 +168,11 @@ def check_trace(root):
     errors = []
     reqs = parse_features(root)
     covers = collect_covers(root)
-    for rid, implemented in sorted(reqs.items()):
-        if implemented is None:
+    for rid, status in sorted(reqs.items()):
+        if status is None:
             errors.append(f"FEATURES.md: {rid} 没有写状态")
-        elif implemented and rid not in covers:
-            errors.append(f"FEATURES.md: {rid} 标为已实现，但没有任何测试用 covers 标注它")
+        elif status != "待实现" and rid not in covers:
+            errors.append(f"FEATURES.md: {rid} 标为{status}，但没有任何测试用 covers 标注它")
     for rid, files in sorted(covers.items()):
         if rid not in reqs:
             errors.append(f"{files[0]}: 引用了 FEATURES.md 中不存在的需求 {rid}")
@@ -211,10 +218,16 @@ def self_test():
             shutil.copytree(tests, tmp / "apps" / tests.parent.name / "tests")
         if (ROOT / "android" / "tests").is_dir():
             shutil.copytree(ROOT / "android" / "tests", tmp / "android" / "tests")
+        (tmp / "web").mkdir()
+        for test in (ROOT / "web").glob("*.test.mjs"):
+            shutil.copy(test, tmp / "web" / test.name)
         shutil.copy(ROOT / "FEATURES.md", tmp / "FEATURES.md")
         return tmp
 
+    checks = [0]
+
     def expect(label, mutate, check, needle):
+        checks[0] += 1
         tmp = scratch()
         try:
             if check(tmp):
@@ -251,22 +264,30 @@ def self_test():
         p = tmp / "FEATURES.md"
         p.write_text(p.read_text(encoding="utf-8") + "\n### R998 自检用的需求\n- 状态：已实现（自检）\n- 没有任何测试覆盖它。\n", encoding="utf-8")
     expect("已实现的需求没有测试", add_untested, check_trace, "R998 标为已实现")
+
+    def add_partial_untested(tmp):
+        p = tmp / "FEATURES.md"
+        p.write_text(p.read_text(encoding="utf-8") + "\n### R997 自检用的需求\n- 状态：部分实现（自检）\n- 没有任何测试覆盖它。\n", encoding="utf-8")
+    expect("部分实现的需求没有测试", add_partial_untested, check_trace, "R997 标为部分实现")
+    expect("网页单元测试引用不存在的需求",
+           append("web/inbox.test.mjs", "\n// covers" + ": R" + "996\n"),
+           check_trace, "不存在的需求 R" + "996")
     expect("测试引用不存在的需求",
            append("crates/nexus-cli/tests/scenarios.rs", "\n// covers" + ": R" + "999\n"),
            check_trace, "不存在的需求 R" + "999")
 
     if license_ok("GPL-3.0") or not license_ok("MIT OR Apache-2.0") or license_ok("MIT AND GPL-3.0"):
         failures.append("许可证表达式的判断不正确")
-    return failures
+    return failures, checks[0] + 1
 
 
 def main():
     args = set(sys.argv[1:])
     if "--self-test" in args:
-        failures = self_test()
+        failures, total = self_test()
         for f in failures:
             print(f"自检失败  {f}")
-        print("自检通过：7 类故意制造的违规都被拦住" if not failures else f"自检失败：{len(failures)} 项")
+        print(f"自检通过：{total} 类故意制造的违规都被拦住" if not failures else f"自检失败：{len(failures)} 项")
         return 1 if failures else 0
 
     errors = check_arch(ROOT) + check_trace(ROOT)
@@ -275,11 +296,15 @@ def main():
     for e in errors:
         print(e)
     reqs = parse_features(ROOT)
-    done = sum(1 for v in reqs.values() if v)
+    counts = {s: sum(1 for v in reqs.values() if v == s) for s in STATUSES}
     if errors:
         print(f"\n检查失败：{len(errors)} 个问题")
         return 1
-    print(f"检查通过：结构约束、需求追溯（{done}/{len(reqs)} 条需求已实现并有测试）、依赖许可证")
+    print(
+        f"检查通过：结构约束、需求追溯（共 {len(reqs)} 条：已实现 {counts['已实现']}、"
+        f"部分实现 {counts['部分实现']}、待实现 {counts['待实现']}；"
+        "已实现与部分实现的都有 covers 标注，covers 只是追溯，不代表测试已在目标环境通过）、依赖许可证"
+    )
     return 0
 
 

@@ -144,6 +144,7 @@ impl SignedEnrollmentApproverVote {
 mod tests {
     use super::*;
 
+    // covers: R188
     #[test]
     fn vote_requires_current_grant_member_pending_request_and_intact_signature() {
         let root = SecretKey::from_seed([1; 32]);

@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
-/// 服务级健康状态（独立于节点级在线状态 `NodeHealth`）。
+/// 服务级健康状态（独立于节点级的在线状态，后者见 `nexus ls` / `NodeInfo`）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ServiceStatus {

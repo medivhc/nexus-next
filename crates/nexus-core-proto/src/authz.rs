@@ -271,7 +271,7 @@ impl Verdict {
 
 /// 记住近期见过的 agent 请求，拒绝重复使用。
 ///
-/// 只需要记住签署时间离现在不超过 [`MAX_CLOCK_SKEW_MS`] 的请求：更早的会被判定为过时。
+/// 签署时间离现在超过 [`MAX_CLOCK_SKEW_MS`] 的请求会被判定为过时；为留余量，记录保留两倍容差（见 `first_use`）。
 #[derive(Default, Debug)]
 pub struct ReplayGuard {
     seen: std::collections::BTreeMap<(PublicKey, [u8; 16]), Timestamp>,

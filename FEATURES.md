@@ -3,13 +3,13 @@
 本文档只描述系统对外可观察的行为，不描述实现方式。每条需求有一个稳定的编号，
 测试用 `covers` 标注它验证了哪些编号，`tools/check.py` 检查两者是否对得上。
 
-范围：阶段 0–5（节点与设备、终端、agent、网页节点、统一网络、文件、多路径），以及之后的易用性改进（M6）、日常可用（M7）、网页节点补齐（M8：网页里浏览工作区、打开网页服务、硬件能力）、分享与凭据（M9：临时分享、Vault）、根密钥轮换与完整 MCP（M10）、远程桌面（M11.1）、Android 应用内加入（M11.2）、macOS / Windows 版本（M11.3）、多路径补齐（M11.4）和零散的已知限制（M11.5），跨设备随需审批（M12，R95–R99；M12.1 命令行、M12.2 网页、M12.3 Android 已实现；M12.4 审批补齐与 Vault 注入进程，R116–R118），网页服务里的 WebSocket 和流式回应（M13.1，R114、R115），网络运行时的日常替代与省电（N1、N2，R100–R104），DNS 改写、连接记录、HTTP 调试与选路（N3、N5、N6，R105–R110），经 SOCKS5 转发 UDP 和 Android 按应用选择出口（R111、R112），Product V1 的服务健康、单流归因与跨平台管理（R119–R121），设备审批入网与官方兼容/自建发现服务（R122–R123），跨平台节点管理与策略下发（R124–R125），连通性韧性：中继网格、Peer Transit、LAN Gateway 与连通性诊断（R126–R135），本地代理引擎与 Android 后台保活引导（R142–R143），以及实测需求补齐（R144–R149：恢复码抄写校验与恢复就绪、daemon 保活安装、Android VPN 真实状态与自动恢复、同机归属与能力标签、本机网段自检；R150–R151：应用 × 域名/地址段交叉规则与遮蔽审计；R152–R154：远程单条规则快捷命令、Android 策略到达提示、启动参数可观测；R155–R156：Android DNS 解析探测、管理界面终端标签；R157–R158：管理界面补齐规则编辑/Vault/网络参数、无头 `nexus ui`；R159：设备级 `.internal` 多端口服务组；R160–R161：临时分享原始 TCP 服务的浏览器 VNC 与命令行访客；R162：恢复码门限分片），管理端七大分区导航与总览（R163），临时分享 SSH 服务的浏览器内端到端终端（R164），管理界面的恢复码门限分片卡片（R165），Android 应用以访客身份打开临时分享链接（R166），Android 应用分流的读取应用列表受限修复与「一个应用一种走法」（R167、R168），桌面管理界面的应用分流与本机 SOCKS5 上游测试（R175、R177），手机 Agent 增强（R136–R141；其中 R137–R138 本人签名审批与 Vault 签名释放、R139 `ask_human` 结构化询问、R140 agent 收件箱、R141 手机传感器、R136 推送唤醒（UnifiedPush）已实现），连接诊断日志与手机日志导出（R174），入网可选中继并测速（R180），手机离开当前网络并换名字重新加入（R181），自动优先用网络自有的中继作 home（R182），经中继的连接超过 EasyTier：转接 UDP 数据面、自动转接、抗随机丢包与对照测量（R183–R186），Android 通知栏显示本地代理引擎当前节点（R187），共 187 条需求，全部已实现。R113 没有使用。状态注明对应的里程碑。
+范围：阶段 0–5（节点与设备、终端、agent、网页节点、统一网络、文件、多路径），以及之后的易用性改进（M6）、日常可用（M7）、网页节点补齐（M8：网页里浏览工作区、打开网页服务、硬件能力）、分享与凭据（M9：临时分享、Vault）、根密钥轮换与完整 MCP（M10）、远程桌面（M11.1）、Android 应用内加入（M11.2）、macOS / Windows 版本（M11.3）、多路径补齐（M11.4）和零散的已知限制（M11.5），跨设备随需审批（M12，R95–R99；M12.1 命令行、M12.2 网页、M12.3 Android 已实现；M12.4 审批补齐与 Vault 注入进程，R116–R118），网页服务里的 WebSocket 和流式回应（M13.1，R114、R115），网络运行时的日常替代与省电（N1、N2，R100–R104），DNS 改写、连接记录、HTTP 调试与选路（N3、N5、N6，R105–R110），经 SOCKS5 转发 UDP 和 Android 按应用选择出口（R111、R112），Product V1 的服务健康、单流归因与跨平台管理（R119–R121），设备审批入网与官方兼容/自建发现服务（R122–R123），跨平台节点管理与策略下发（R124–R125），连通性韧性：中继网格、Peer Transit、LAN Gateway 与连通性诊断（R126–R135），本地代理引擎与 Android 后台保活引导（R142–R143），以及实测需求补齐（R144–R149：恢复码抄写校验与恢复就绪、daemon 保活安装、Android VPN 真实状态与自动恢复、同机归属与能力标签、本机网段自检；R150–R151：应用 × 域名/地址段交叉规则与遮蔽审计；R152–R154：远程单条规则快捷命令、Android 策略到达提示、启动参数可观测；R155–R156：Android DNS 解析探测、管理界面终端标签；R157–R158：管理界面补齐规则编辑/Vault/网络参数、无头 `nexus ui`；R159：设备级 `.internal` 多端口服务组；R160–R161：临时分享原始 TCP 服务的浏览器 VNC 与命令行访客；R162：恢复码门限分片），管理端七大分区导航与总览（R163），临时分享 SSH 服务的浏览器内端到端终端（R164），管理界面的恢复码门限分片卡片（R165），Android 应用以访客身份打开临时分享链接（R166），Android 应用分流的读取应用列表受限修复与「一个应用一种走法」（R167、R168），桌面管理界面的应用分流与本机 SOCKS5 上游测试（R175、R177），手机 Agent 增强（R136–R141；其中 R137–R138 本人签名审批与 Vault 签名释放、R139 `ask_human` 结构化询问、R140 agent 收件箱、R141 手机传感器、R136 推送唤醒（UnifiedPush）已实现），连接诊断日志与手机日志导出（R174），入网可选中继并测速（R180），手机离开当前网络并换名字重新加入（R181），自动优先用网络自有的中继作 home（R182），经中继的连接超过 EasyTier：转接 UDP 数据面、自动转接、抗随机丢包与对照测量（R183–R186），Android 通知栏显示本地代理引擎当前节点（R187），手机代为审批普通设备入网、Linux 沙盒节点与 Android 多网络配置（R188–R190），共 190 条需求。各条实现状态以其 `- 状态：` 为准（已实现 / 部分实现 / 待实现），`python3 tools/check.py` 输出当前统计；“已实现”也可能附带尚未部署或未在真机验收的限定，见各条括号。R113 没有使用。状态注明对应的里程碑。
 用法见 `docs/manual.md`，各里程碑的功能点见 `docs/feature-points/`。
 
 ## 需求追踪入口（2026-12-02）
 
 - **[完整需求矩阵](docs/requirements-matrix.md)**：逐 R 编号关联 Issue、PR 和验收限制；本文件每条 `- 状态：` 是唯一权威实现状态，矩阵不得独立变更其定义。
-- 本交付实现 **187 条需求**。Product V1 的 R119–R121 在 [PR #65](https://github.com/medivhc/nexus-next/pull/65) 合入 `main`，各环境结果见 [验收记录](docs/feature-points/Product-v1-acceptance.md)；R122–R123 设计见 [PR #66](https://github.com/medivhc/nexus-next/pull/66)，实现与验收已在 [PR #67](https://github.com/medivhc/nexus-next/pull/67) 合入 `main@c150f07`（官方生产托管发现服务尚未部署，验收基于官方兼容模拟实例与自建发现实例）；R124–R125 在 [PR #71](https://github.com/medivhc/nexus-next/pull/71) 合入；R126–R135（连通性韧性）见 [PR #72 设计](docs/design-relay-mesh.md) 与 [功能点与验收](docs/feature-points/relay-mesh.md)；R142–R143 本地代理引擎（精简 `clash-rs`）与 Android 后台保活引导见 [需求与验收](docs/feature-points/local-proxy-engine.md)（实体手机 8h Doze/OEM 后台保活仍为 `BLOCKED(real-device)`）；R147 Android VPN 真实连接状态与断线自动恢复见 [需求与验收](docs/feature-points/android-vpn-state.md)（Android 外壳接线 `NOT_RUN`，真机 `BLOCKED(real-device)`）。
+- 本交付登记 **190 条需求**（R113 未使用；R108、R170、R188、R190 为部分实现，其余已实现，限定见各条状态）。Product V1 的 R119–R121 在 [PR #65](https://github.com/medivhc/nexus-next/pull/65) 合入 `main`，各环境结果见 [验收记录](docs/feature-points/Product-v1-acceptance.md)；R122–R123 设计见 [PR #66](https://github.com/medivhc/nexus-next/pull/66)，实现与验收已在 [PR #67](https://github.com/medivhc/nexus-next/pull/67) 合入 `main@c150f07`（官方生产托管发现服务尚未部署，验收基于官方兼容模拟实例与自建发现实例）；R124–R125 在 [PR #71](https://github.com/medivhc/nexus-next/pull/71) 合入；R126–R135（连通性韧性）见 [PR #72 设计](docs/design-relay-mesh.md) 与 [功能点与验收](docs/feature-points/relay-mesh.md)；R142–R143 本地代理引擎（精简 `clash-rs`）与 Android 后台保活引导见 [需求与验收](docs/feature-points/local-proxy-engine.md)（实体手机 8h Doze/OEM 后台保活仍为 `BLOCKED(real-device)`）；R147 Android VPN 真实连接状态与断线自动恢复见 [需求与验收](docs/feature-points/android-vpn-state.md)（Android 外壳接线 `NOT_RUN`，真机 `BLOCKED(real-device)`）。
 - **已有自动化基线**：[#46](https://github.com/medivhc/nexus-next/pull/46) 的 Android AOSP 模拟器双 App/切网回归已于 2026-11-29 合入；[#47](https://github.com/medivhc/nexus-next/issues/47) 跟踪出口与自适应选路安全测试；后续优先复用 sim、Linux netns、redroid、AOSP、CI runner 及可选 VPS。
 - **下一阶段开发与验收**：Product V1 的服务级测量、连接归因与统一 UI 见 [开发方案](docs/feature-points/Product-v1-diagnostics.md) / [#62](https://github.com/medivhc/nexus-next/issues/62)；设备审批入网与发现服务见 [规格与验收](docs/feature-points/device-enrollment-discovery.md) / [PR #67](https://github.com/medivhc/nexus-next/pull/67)；本期仅将可复现的模拟器、redroid、netns、容器、CI runner 和可选 VPS 测试作为完成门槛，不安排实体设备测试。
 - 新需求先注册 R 编号与验收行为，再关联开发 Issue、PR 和执行证据；不要仅凭 Issue 关闭或 PR 合并推断全量验收通过。
@@ -48,7 +48,7 @@
 ### R123 官方兼容与用户自建发现服务及迁移
 - 状态：已实现（设计 [PR #66](https://github.com/medivhc/nexus-next/pull/66)，实现合入 [PR #67](https://github.com/medivhc/nexus-next/pull/67)；官方生产托管发现服务尚未部署，仅完成官方兼容 `hosted` 模拟模式与自建 `self-hosted` 服务端及部署验证）
 - 发现服务仅承担入网信令与网络碰头记录中转，属于不可信组件（无法签发成员授权或修改名册，不承载用户数据面流量，不公开枚举私有网络）；官方兼容托管模式与用户自建模式共用同一协议与代码库（`nexus discovery serve --mode hosted|self-hosted` 与 Docker 部署），同端口继续兼容 `/pkarr/*`（R62 短加入码）。
-- 支持选择默认或自定义发现服务地址与可选固定服务端 TLS 证书指纹（`--pin-sha256`）；执行 `nexus discovery migrate` 在新版签名碰头记录发布成功后切换端点，保留 `network_id` 和现有成员授权，并报告成员名册的通知情况。
+- 发现服务地址目前必须显式指定（`nexus enroll invite --discovery <地址>`，官方托管服务上线前没有内置默认），可选固定服务端 TLS 证书指纹（`--pin-sha256`）；执行 `nexus discovery migrate` 在新版签名碰头记录发布成功后切换端点，保留 `network_id` 和现有成员授权，并报告成员名册的通知情况。
 - 发现服务不可用时，已获批且授权未过期的设备可凭缓存授权继续连接与重连；过期或已撤销设备严格 fail-closed。
 - 原生已入网节点还可使用显式配置的独立 PKARR 候选重新发现彼此：按节点公钥读取新鲜签名中继地址，首选目录不可用时尝试备用；短码入网验收与已入网设备重新拨号分开。
 
@@ -383,7 +383,7 @@
 ### R22 解释连接
 - 状态：已实现（M1.2）
 - 能解释到另一个节点的连接：是否在线、直连还是中继、往返时间。
-- 说明：自动化测试目前只覆盖直连；经中继的情况尚未纳入测试。
+- 说明：本条的自动化测试只覆盖直连；经中继的路径与诊断另见 R86（跨网络 runner 经公共中继的实测记录见 [需求矩阵](docs/requirements-matrix.md) 的 R86 行）。
 
 ### R94 一键体检
 - 状态：已实现（M11.5）
@@ -503,7 +503,7 @@
 - 限时放行只在目标设备的内存里，重启即失效；撤销 agent 或执行 `nexus approval revoke-grant` 后立即失效。
 
 ### R98 MCP 传递理由与区分拒绝原因
-- 状态：已实现（M12.1；理由目前只有 `exec` / `nexus_exec` 能传）；Issue #51
+- 状态：已实现（M12.1；M12.4 起所有可能触发审批的 MCP 工具都能传理由，见 R116）；Issue #51
 - `nexus mcp` 里可能触发审批的工具接受可选的 `reason`（最长 256 字符），显示在审批单上。
 - 失败时结构化结果区分「没有授权」（`denied`）、「被本人拒绝」（`denied_by_user`，带拒绝时写的说明）和「审批超时」（`approval_timeout`）。
 
@@ -598,7 +598,7 @@
 - 经网络里的某台设备访问外网（按授权），或交给上游 SOCKS5 代理。
 
 ### R111 经上游 SOCKS5 转发 UDP
-- 状态：已实现（PR #45 已合入；PR #46 模拟器回归待合入；真机待验）
+- 状态：已实现（PR #45 已合入；PR #46 模拟器回归已合入；真机待验）
 - 规则把一个域名交给上游 SOCKS5 代理时，完整节点和 Android 上发往它的 UDP 数据报经代理的 `UDP ASSOCIATE` 中继转发，目标域名原样交给代理、不在本机解析；
   代理不支持 UDP 或握手失败时数据报丢弃并记录原因，绝不改成直连。
 
@@ -607,7 +607,7 @@
 - 虚拟网卡；系统里的任何程序不设代理，按名字访问服务；规则里不直连的域名经虚拟网卡按规则走。
 
 ### R44 流量调度
-- 状态：已实现（M3.5；直连路径。经中继的路径待在锚点上实测）
+- 状态：已实现（M3.5；直连路径。经中继的路径见 R86，本条在锚点上的中继实测仍 `NOT_RUN`）
 - 后台批量传输占满链路时，交互流量的延迟增加有上限，有测量记录。
 
 ### R45 nexus run
@@ -664,12 +664,16 @@
   不记录请求正文、Cookie 或令牌。Android 应用里也能看到。
 
 ### R107 出口的地域与固定约束
-- 状态：已实现（N3.1：`nexus exit tag`、`nexus exit policy`、`route add --policy`，统一入口与完整节点的 TCP/UDP 共用决策；地域为手工声明；Issue #47）
+- 状态：已实现（N3.1，PR #53：`nexus exit tag`、`nexus exit policy`、`route add --policy`，统一入口与完整节点的 TCP/UDP 共用决策；地域为手工声明。Issue #47 仍在做运行时闭环与无真机安全 E2E；R107 约束与 R108 自适应目前不能组合，见 R108）
 - 可以要求某类流量只走某个地域的出口，或固定走某个出口；满足不了时阻断并说明原因，绝不换到别的地域或改成直连。
 
 ### R108 按实测自适应选路
-- 状态：已实现（N5.1：`route add --adaptive --via`、`route paths`；只测建立连接的耗时，sim 验收；tc netem 弱网实测 PASS(real)，tools/adaptive_netem.py；Issue #47）
-- 直连和经自有 VPS 中继等候选路径按实测的延迟、抖动和丢包比较，只有明显更好时才切换，避免来回震荡。
+- 状态：部分实现（N5.1，PR #53：`route add --adaptive --via`、`route paths`；sim 验收；tc netem 弱网实测 PASS(real)，tools/adaptive_netem.py。**未实现**：在 R107 出口约束之内只换路径（同一出口的直连/中继/转接）的选路，`--adaptive` 与 `--policy` 互斥；Issue #47）
+- 已实现的部分：命中 `--adaptive --via <设备>…` 规则的代理 TCP 连接，在“直连”和“经所列出口设备”这些候选之间选。这些候选是不同的出口身份，所以这类规则本身就授权了直连和所列出口，不受 R107 约束。
+- 比较的是按“目标 × 候选”记录的建立连接耗时：最近 60 秒内样本的 p95、相邻样本差的平均（抖动）和建连失败率；不测吞吐，也不测应用层延迟。
+- 只有候选比当前路径至少好 15%、当前路径已驻留满 30 秒、样本足够新（≤120 秒）时才切换，避免来回震荡；当前路径失败时立即改选。
+- 样本不够（冷启动）时先保持当前路径，没有当前路径就直连；UDP 不参与自适应，按规则里的直连处理。
+- 待实现的部分：在 R107 选定出口之后，只在到该出口的多条路径之间按实测选择，失败、冷启动、样本过期时都不换出口、不改直连。
 
 ### R109 显式 HTTP 代理的调试改写
 - 状态：已实现（N6）
@@ -739,7 +743,7 @@
 - 交互流量（按键、终端输出、请求）在每条可用的路径上都发，取先到的：一条路径偶发丢包或变慢时交互延迟不受影响。
 
 ### R59 批量分摊
-- 状态：已实现（M5.3）
+- 状态：已实现（M5.3；M5.3 没有单独的功能点文件，验收见 docs/measurements/M5.md 与 R61）
 - 批量传输按各路径的容量分摊，两条路径时总吞吐接近两者之和。
 
 ### R60 计费网络
@@ -935,7 +939,7 @@
 - 只放行已发布组内的端口与协议，其余拒绝；每条连接按组做服务级授权（`svc.connect@<设备>/svc/<组>`，本人的设备默认允许，agent/网页登录需显式授权）并在发布方写审计；不提供全端口放行。
 - `nexus route explain <设备>.internal:<端口>` 说明端口的 TCP/UDP 分别属于哪个组或为何被拒（并列出开放的组）；连接记录写 `device_port_not_published` 等原因；Android DNS 探测（R155）对两段式名字给出设备地址已解析与端口组的说明。`nexus connect <设备>/<组> --port <端口>` 不经 TUN 访问组内 TCP 端口。协议 19.17；对方版本较旧时说明升级哪台设备。验收见 [需求与验收](docs/feature-points/device-port-groups.md)。
 ### R160 临时分享原始 TCP 服务：浏览器直连（VNC 只读观看）
-- 状态：已实现（协议 19.18；VNC 浏览器直连、只读过滤、撤销/过期/次数用尽断开与拒绝 `PASS(sim)`、`PASS(real)`，访客页三档与只读画面 `PASS(chromium)`（tools/web-e2e）；**网页 SSH 终端未做**，拆为后续需求（待编号）；真实 VNC 服务端经只读过滤 `NOT_RUN`，见 [需求与验收](docs/feature-points/share-tcp-services.md)）
+- 状态：已实现（协议 19.18；VNC 浏览器直连、只读过滤、撤销/过期/次数用尽断开与拒绝 `PASS(sim)`、`PASS(real)`，访客页三档与只读画面 `PASS(chromium)`（tools/web-e2e）；网页 SSH 终端已拆为 R164 并实现；真实 VNC 服务端经只读过滤 `NOT_RUN`，见 [需求与验收](docs/feature-points/share-tcp-services.md)）
 - `nexus share create --service <服务>` 可分享本机发布的非 HTTP TCP 服务（`vnc`、`rdp`、`tcp` 等；`--proto http` 仍按 R73 的网页服务分享），UDP 服务拒绝并说明。分享只授权到创建时的那一个服务与协议，有效期、次数、撤销沿用 R73/R93 四态；服务改成别的协议后访客被拒。
 - VNC 分享默认**只读观看**：分享设备在转发时解析访客发来的 RFB 消息，只放行握手与画面请求，拦下键盘、鼠标与剪贴板，并强制共享模式；无法解析（不支持的认证方式、未知消息）即断开。`--allow-input` 明确允许访客操作。
 - 访客打开链接后在页面里直接看远程桌面：浏览器里的网页节点经端到端加密连接直接对分享设备说 RFB（复用 R78），锚点只做中继，**不提供明文 WebSocket→TCP 桥**。分享被撤销或到期时，正在看的访客立即断开，重连被拒并显示失效。
@@ -1052,7 +1056,7 @@
 - 只读终端（访客分享、收件箱只读查看）不显示辅助键。桌面宽屏且无触屏时默认不显示，不改变现有行为。
 
 ### R170 网页终端选择或新建会话
-- 状态：已实现（未改线上协议。`tools/web-e2e/mobile-terminal.mjs`、`run.mjs` `PASS(chromium)`；agent 建立的会话标注 `NOT_RUN`：线上 `SessionInfo` 无建立者字段，页面已支持可选字段。Stitch `80efa73c…`）
+- 状态：部分实现（未改线上协议。`tools/web-e2e/mobile-terminal.mjs`、`run.mjs` `PASS(chromium)`；**未实现**：标出 agent 建立的会话——线上 `SessionInfo` 还没有建立者字段，页面只预留了可选字段。Stitch `80efa73c…`）
 - 设备列表的「终端」先打开会话选择：列出这台设备上的终端会话（名称、已连接的客户端数，agent 建立的会话标出 agent），点一项即进入该会话；也可以输入新会话名打开（不存在即新建，名称规则与 `nexus ssh <设备> --session` 相同），默认建议 `main`。
 - 没有会话时显示“这台设备上还没有会话，打开即新建 main”；读不到会话列表（对方版本较旧、无权列出、连不上）时说明原因，仍可直接打开 `main` 或输入名称。
 - 进入会话的权限仍按 R30（通行密钥的终端授权），没有授权时进入失败并说明，不因能列出会话而放宽。终端页标题显示“设备 / 会话”。
@@ -1102,3 +1106,19 @@
 - 启用本地代理引擎（R142）时，常驻状态通知头部由 `本地代理引擎` 改为 `代理 · <节点名>`（`DIRECT` 显示「直连」、`REJECT` 显示「拒绝」，节点名最多 16 字）；展开后最后一行是整条选择链与最近测得的延迟：`代理节点：节点选择 → 自动选择 → 香港 01 · 86 ms`（没测过不写延迟，链超过 4 级只留首尾）。
 - 「当前节点」= 主策略组顺着各组当前选择（`now`）走到的具体节点。主策略组是兜底规则 `MATCH` 指向的策略组（经本机控制接口 `GET /rules`，每个引擎进程问一次）；它不是策略组（如 `MATCH,DIRECT`）时取订阅里第一个策略组。来自 proxy-provider、不在 `/proxies` 里的节点照样显示；负载均衡等没有「当前选择」的组就显示组名。每次状态刷新经 `GET /proxies` 查一次（最多等 0.8 秒），在手机上切换节点后下次刷新即更新。
 - 引擎没在跑、查询失败或解析不出（找不到主策略组、组互相引用成环）时仍显示 `本地代理引擎`，不猜。锁屏版本不显示节点名。
+
+### R188 手机代为审批普通设备入网
+- 状态：部分实现（PR #109；协议 19.15 `EnrollmentApproverInbox` / `EnrollmentApproverDecide`。授权、撤销、委托收件箱、核对完整 SAS 后签名投票与签发 `PASS(sim)`（`crates/nexus-cli/tests/enrollment.rs`、`nexus-core-proto` 单测）；Android 本次连接期间的待审提醒待模拟器验收，AOSP 用例 `tools/android_enrollment_e2e.py` 交 CI；**未实现**：已绑定设备公钥的邀请一键确认。见 [功能点](docs/feature-points/mobile-enrollment-approver.md)）
+- 管理员可以把「普通设备入网审批」授给某台已入网的普通成员（`nexus enroll approver grant <设备>`），也可以撤销（`revoke`）；该权限属于指定设备身份，不能转授，不能改全网配置。
+- 获授权的设备打开管理设备上的委托收件箱（`nexus enroll approver inbox <签发设备>`），与申请方核对完整 SAS 后签名批准或拒绝（`approve` / `deny`）；裁决由在线的签发设备核验授权、成员身份、申请仍待处理和签名后才签发。授权撤销后立即不能再裁决；没有在线签发方不得报完成。
+- 通知只说有待审申请，不带“批准”按钮、不显示申请详情，不从锁屏直接裁决。
+
+### R189 Linux 沙盒节点（实验）
+- 状态：已实现（实验，PR #108。本机控制入口回环 TCP 双向认证 `ctl_tcp::tests::rejects_wrong_credential_then_accepts_owner` `PASS`；`.github/workflows/sandbox-linux.yml` 在 CI 跑；真实受限沙盒与企业代理 `NOT_RUN`。见 [docs/sandbox-node.md](docs/sandbox-node.md)）
+- 两端都设 `NEXUS_LOCAL_CONTROL_TCP=1` 时，本机控制入口改为只绑定 `127.0.0.1` 临时端口，凭数据目录里 0600 的端点文件双向认证；未认证的连接进不了管理协议，不另开 Agent 控制入口。
+- `NEXUS_RELAY_PROXY_FROM_ENV=1` 时中继与碰头客户端读取已有 HTTP(S) 代理环境变量，不关闭 TLS 校验。普通 Linux、macOS、Windows 的默认路径不变。
+
+### R190 Android 多网络配置
+- 状态：部分实现（纯逻辑与目录规则 `android/tests/link/bewith/nexus/NetworkProfilesTest.java` `PASS(sim)`；`.github/workflows/android-network-profiles.yml`、`tools/android_enrollment_e2e.py` 交 CI；**未实现**：手机上创建新网、扫码与完整真入网，删除流程待模拟器验收。见 [功能点](docs/feature-points/android-network-profiles.md)）
+- 断开 VPN 时可以查看、选择已保存的网络（按网络名显示，后端按网络根身份识别），也可以验证邀请并申请；获批并验签后只保存，不自动切换。每个配置用独立目录（`files/network-profiles/<uuid>`），原有单网络映射为默认配置，身份与密钥不复制。
+- 一次最多启用一个配置；切换先停旧 VPN 与旧运行时，目标启动并验证成功才提交，失败保留选择并报告。可以显式放弃尚未保存的申请（不撤销远端记录）；可以确认忘记非当前的次要配置，但不能删除原始目录、当前配置、申请待处理的配置和可能持有根密钥的配置。

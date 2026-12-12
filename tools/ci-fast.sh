@@ -13,9 +13,9 @@
 #   crates/nexus-cli, nexus-runtime, nexus-fabric-iroh
 #     -> 拉起 iroh / russh 重型依赖树，默认不进快车道；
 #        确实改了它们时可以显式追加，但暖缓存下也可能超过 10 分钟目标，
-#        以实测为准（见 tasks/ci-slow-001/measurements.md）。
+#        以实测为准（当时的测量记录未入库）。
 #
-# 不包含（仍走 GitHub Actions 全量 tools/ci.sh，PR #2 的 workflow）：
+# 不包含（仍走 GitHub Actions 全量 tools/ci.sh，见 .github/workflows/ci.yml）：
 #   全量 cargo clippy --all-targets（本地实测 602.7s）
 #   全量 cargo test --no-run（本地实测 1549.5s）
 #   L2 仿真场景、L3 本机中继、L3 真实场景

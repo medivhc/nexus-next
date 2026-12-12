@@ -184,7 +184,7 @@ scenario! {
 
 scenario! {
     name: ordinary_enrollment_requires_a_live_delegation_and_full_confirmation,
-    covers: "R122",
+    covers: "R122, R188",
     nodes: ["admin", "phone", "applicant", "second"],
     real: yes,
     run: |w: World| async move {

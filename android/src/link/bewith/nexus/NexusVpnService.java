@@ -816,7 +816,10 @@ public class NexusVpnService extends VpnService {
         configuredUids = force;
     }
 
-    /** JNI 查询连接的 UID。未知、缺少归属或共享 UID 策略冲突返回 null，核心关闭该流。 */
+    /**
+     * JNI 查询连接的 UID。未知、缺少归属或共享 UID 策略冲突返回 null：严格按应用模式下核心关闭该流；
+     * 非严格模式下核心按全局规则处理（`FullCapture`，见 nexus-android `app_router`）。
+     */
     private String[] routeForConnection(int protocol, String src, int srcPort, String dst, int dstPort) {
         if (Build.VERSION.SDK_INT < 29) {
             return null;

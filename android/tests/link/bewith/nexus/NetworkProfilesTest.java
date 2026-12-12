@@ -10,7 +10,7 @@ public final class NetworkProfilesTest {
     }
 
     public static void main(String[] args) throws IOException {
-        // covers: R122 — a scanned URI is only a container, never an approval or a redirect.
+        // covers: R122, R190 — a scanned URI is only a container, never an approval or a redirect.
         check("nxi1-ABC123".equals(NetworkInviteLink.parse("nexus://join?invite=nxi1-ABC123")), "valid link container");
         check(NetworkInviteLink.parse("https://join?invite=nxi1-X") == null, "foreign scheme");
         check(NetworkInviteLink.parse("nexus://join@outside?invite=nxi1-X") == null, "userinfo");
@@ -74,7 +74,7 @@ public final class NetworkProfilesTest {
         check(stagedAfterRestart.dataDir(stage.profile.id).equals(stage.dataDir), "identity directory stays put");
         check(stagedAfterRestart.activeSelection().profile.id.equals(home.id), "successful enrollment does not switch");
 
-        // covers: R122; abandoning a staged workspace cannot forget a saved network.
+        // covers: R122, R190; abandoning a staged workspace cannot forget a saved network.
         NetworkProfiles.StagedEnrollment abandoned = reopened.stageEnrollment("临时网", "待核验", "c".repeat(64));
         Files.writeString(abandoned.dataDir.resolve("device_key.bin"), "FIXTURE ONLY");
         Files.createSymbolicLink(abandoned.dataDir.resolve("do-not-follow"), keySentinel);

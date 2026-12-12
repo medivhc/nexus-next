@@ -31,7 +31,7 @@ nexus device approve <加入码> --name anchor
 nexus anchor set https://bewith.link
 ```
 
-之后各设备自动把锚点加为中继；`nexus web enroll --label phone` 的链接指向 `https://bewith.link/`。
+之后各设备自动把锚点加为中继。锚点自带的中继要服务浏览器网页节点的临时身份，所以**不做名册准入**、只按客户端限速；它只转发端到端加密的数据，但能看到连接元数据。设备默认优先用网络自有的成员中继（`daemon --serve-relay`，只准入名册成员）作 home（R182），锚点中继作兜底，见 [设计 §3.3](design-relay-mesh.md#33-relay-接入授权与安全)。`nexus web enroll --label phone` 的链接指向 `https://bewith.link/`。
 
 锚点还在 `https://bewith.link/pkarr` 提供碰头服务（短加入码用）。不想依赖 iroh 的公共服务时，
 所有设备用 `nexus daemon --no-discovery --rendezvous https://bewith.link/pkarr` 启动。

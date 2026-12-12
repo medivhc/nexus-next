@@ -1,5 +1,5 @@
 //! 手机作为签名审批设备（R137、R138）：核心只准备要签名的字节、转交签好的裁决和登记；
-//! 密钥在 Android Keystore 里生成、不可导出，每次签名都要强生物识别（见 `SignedApproval.java`）。
+//! 密钥在 Android Keystore 里生成、不可导出，每次签名都要强生物识别（见 `SignedApprovalActivity.java`）。
 //!
 //! 这些 JNI 入口只给 Java 外壳调用，不在管理页的白名单 `management::Request` 里：页面不能自己塞公钥或签名进来。
 
