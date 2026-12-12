@@ -1169,6 +1169,7 @@ nexus proxy-engine disable                   # 停用
 
 - 订阅导入时先做安全清洗；引擎只监听 `127.0.0.1` 的随机端口，控制密钥只存在数据目录的 `proxy-engine/` 里（权限 600），不写进日志和输出。
 - 启用期间默认出站锁定到引擎：引擎启动、重启或崩溃时**阻断**（fail-closed），不会悄悄改成直连；连续崩溃过多会停下并说明原因。
+  分配不到本机端口时默认出站设为阻断；锁定默认出站失败时不启动引擎，错误写进 `nexus proxy-engine status`，之后自动重试。
   已有的显式规则（`--via`、`--policy`、`.internal` 等）照常优先。
 - **停用后默认出站恢复为直连**，不会恢复成启用前用 `route default` 设的值；需要的话停用后重新 `nexus route default …`。
 - 引擎二进制按顺序找：`--binary`、环境变量 `NEXUS_PROXY_ENGINE_BIN`、Android 应用自带的库、数据目录的 `proxy-engine/` 下、`nexus` 同目录、`PATH`（`clash-rs`；Windows 是 `clash-rs.exe` 或 `clash.exe`）。找不到时 `enable` 报错。

@@ -81,17 +81,17 @@
 ### R128 中继探测
 - 状态：已实现（relay-mesh P1）
 - `nexus relay probe <标识|地址>` 分步报告 TCP 连接、中继握手（两个临时端点各自完成中继分配）和一次真实转发及其往返时间；`relay add` 先探测，探测失败的中继不入池。
-- http 中继或不校验证书的中继必须明确 `--insecure` 并给出风险提示。
+- http 中继或不校验证书的中继必须明确授权并给出风险提示：签名配置里的候选用 `relay add --insecure`；`daemon --relay` / `--rendezvous` 的非回环 `http://` 地址要加 `--insecure-relay`，否则拒绝启动（回环地址上的 `http://` 不用加，但仍打印风险提示）。已知缺口：Android 应用内选择的中继不经命令行启动，目前没有这项检查。
 - 验收：本地中继探测三步全部通过；不可达地址在 TCP 一步失败；sim 里离线的地址无法入池。
 
 ### R129 成员中继只准入名册成员
-- 状态：已实现（relay-mesh P2）
+- 状态：已实现（relay-mesh P2；准入规则单测 `pool::admission_tests` 3 条 `PASS`：名册变化、单设备 8 条上限、探测端点到期）
 - `daemon --serve-relay` 在本机提供中继，只准入当前名册里的设备，以及管理设备为探测临时登记的两个端点（60 秒内有效）；名册变化后准入随之变化，单台设备的并发连接有上限。
 - 验收：真实 iroh 中继服务上，非成员连接被拒、成员和探测端点可以经它转发。
 
 ### R130 碰头服务候选池
 - 状态：已实现（relay-mesh P2）
-- 短加入码发布到池里全部碰头服务，查询时并行查询、任一返回有效记录即可；单个服务不可用不影响加入。`daemon --rendezvous` 可重复，管理设备可用 `nexus rendezvous add/rm/probe` 维护签名配置里的候选。
+- 短加入码发布到池里全部碰头服务，查询时并行查询、任一返回有效记录即可；单个服务不可用不影响加入。`daemon --rendezvous` 可重复（非回环 `http://` 地址同样要 `--insecure-relay`，见 R128），管理设备可用 `nexus rendezvous add/rm/probe` 维护签名配置里的候选。
 - 验收：sim 里管理设备增删候选、成员同步；离线服务的探测报告失败并以 108 退出。
 
 ### R131 局域网候选不外泄
@@ -1029,7 +1029,7 @@
 - 与某台设备只经中继连着满 5 秒、网络策略允许发起转接时，常驻程序自动向「打开了转接服务并连着目标」的设备申请转接，不再需要 `nexus transit connect`。候选按「本机到转接节点的往返 + 转接节点到目标的往返」之和排序。失败后 30 秒起倍增退避，最长 5 分钟；授权用掉 70% 时自动续期，续不上就撤掉这条转接路线。`NEXUS_TRANSIT_AUTO=0` 关掉。
 
 ### R185 抗随机丢包的拥塞控制
-- 状态：已实现（未改协议。`loss_thresh_tests` `PASS`；vendored noq `nexus_loss_thresh_config` 已加，`NOT_RUN`（noq-proto 不是工作区成员，测不了）；5% 丢包下载对照见测量记录 `PASS(sim)`）
+- 状态：已实现（未改协议。`loss_thresh_tests` `PASS`；门限判定纯函数 `round_loss_lowers_bounds_only_above_threshold` `PASS`；vendored noq `nexus_loss_thresh_config` 已加，`NOT_RUN`（noq-proto 不是工作区成员，测不了）；5% 丢包下载对照见测量记录 `PASS(sim)`）
 - BBRv3 把一个往返内丢包超过 10%（原 2%，`NEXUS_BBR_LOSS_THRESH` 可调 0.005–0.5）才当作拥塞；门限调高时，本轮丢包率不超过门限也不下调速率下限。手机网络上 1%–5% 的随机丢包不再让大流量传输成倍降速。
 
 ### R186 经中继连接的对照测量工具

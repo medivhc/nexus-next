@@ -144,7 +144,7 @@ Relay 入口必须实际验证 Admission Capability，或使用等效的受控�
 
 端到端加密保护设备间业务内容，但 Relay 仍可能观察到连接双方标识、源地址、连接时间、流量大小和持续时间等元数据。Relay 不得获得设备间业务明文。
 
-生产环境默认要求 TLS。非 TLS Relay 仅允许通过 insecure = true 显式配置（签名连接配置里的候选用 `insecure` 字段；`nexus daemon` 的 `--relay` / `--rendezvous` 用 `--insecure-relay` 开关）；CLI 和管理 UI 必须明确提示其元数据暴露风险，不能静默降级。唯一例外是回环地址（127.0.0.0/8、::1、localhost）上的 `http://`：流量不出本机，允许不带开关，但仍打印风险提示。Anchor 网页和 Passkey 入口继续要求 HTTPS；浏览器临时访客权限与设备 Relay 权限相互隔离。
+生产环境默认要求 TLS。非 TLS Relay 仅允许通过 insecure = true 显式配置（签名连接配置里的候选用 `insecure` 字段；`nexus daemon` 的 `--relay` / `--rendezvous` 用 `--insecure-relay` 开关）；CLI 和管理 UI 必须明确提示其元数据暴露风险，不能静默降级。唯一例外是回环地址（127.0.0.0/8、::1、localhost）上的 `http://`：流量不出本机，允许不带开关，但仍打印风险提示。已知缺口：Android 应用内选择的中继由 `nexus-android` 直接组装传输配置、不经命令行，目前没有这项检查。Anchor 网页和 Passkey 入口继续要求 HTTPS；浏览器临时访客权限与设备 Relay 权限相互隔离。
 
 ### 3.4 CLI 与管理接口
 
