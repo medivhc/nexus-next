@@ -1475,11 +1475,12 @@ nexus daemon --serve-relay --relay-bind 0.0.0.0:3340   # 本机提供只准入�
 
 home relay 故障（退出或不通）时设备在 10 秒内换到下一个候选，故障的中继在后台退避探测，恢复后放回。
 
-**转接（Peer Transit）**：直连和中继都不通时，可以经一台共同在线的设备转接，端到端加密不变，中间的设备只转发密文。承担转接的设备要自己打开，还要管理设备授权：
+**转接（Peer Transit）**：直连不通、只能经中继时，常驻程序会在几秒内自动经一台共同在线的设备转接，端到端加密不变，中间的设备只转发密文。默认就开着（R188）：电脑和服务器上的常驻程序都可以承担转接，并在 UDP 34342 开转接数据面（没有 TCP 队头阻塞；公网服务器要在防火墙/安全组放行这个 UDP 端口，`nexus daemon --transit-udp off` 关闭）；手机和网页默认不承担。需要限制或关掉时：
 
 ```sh
-nexus transit enable --max-connections 4 --max-bandwidth 10MB/s   # 在 home 上
-nexus transit policy --servers home        # 在管理设备上；any 表示任何成员，disabled 关闭
+nexus transit enable --max-connections 4 --max-bandwidth 10MB/s   # 在 home 上：设上限
+nexus transit disable                      # 这台设备不承担转接
+nexus transit policy --servers home        # 在管理设备上：只让 home 承担；any 任何成员（默认），disabled 关闭
 nexus transit policy --deny home           # 撤销 home 的转接服务权限
 nexus transit connect nas --via home       # 在 laptop 上；省略 --via 时按可达性通告自动选
 nexus transit reachability                 # 管理设备看全网可达性矩阵

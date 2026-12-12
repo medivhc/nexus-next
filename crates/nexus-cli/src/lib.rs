@@ -152,9 +152,10 @@ pub enum Cmd {
         /// 成员中继的监听地址
         #[arg(long, value_name = "地址:端口", default_value = "0.0.0.0:3340")]
         relay_bind: String,
-        /// 转接 UDP 数据面（R183）：本机作为转接节点时在这个地址上收发 UDP（例如 0.0.0.0:3478），
-        /// 经本机转接的设备把数据直接作为 UDP 包发过来，没有 TCP 的队头阻塞。还要 nexus transit enable 和管理策略授权
-        #[arg(long, value_name = "地址:端口")]
+        /// 转接 UDP 数据面（R183）：本机作为转接节点时在这个地址上收发 UDP，经本机转接的设备把数据直接作为
+        /// UDP 包发过来，没有 TCP 的队头阻塞。默认 0.0.0.0:34342（R188，被占用时换随机端口）；off 关闭。
+        /// 公网服务器要在防火墙/安全组放行这个 UDP 端口
+        #[arg(long, value_name = "地址:端口|off")]
         transit_udp: Option<String>,
         /// 转接 UDP 对外公布的地址（可重复，例如 124.221.50.187:3478）；省略时公布本机已知的地址（含公网地址）加端口
         #[arg(long, value_name = "地址:端口")]

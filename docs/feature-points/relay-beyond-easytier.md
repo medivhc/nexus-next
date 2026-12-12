@@ -47,6 +47,24 @@ A（手机） ──UDP──▶ B（中继节点：公网 VPS 上的 Nexus 设�
 | FP-R185-01 | 5% 随机丢包、无拥塞 | 吞吐不因丢包减半（与 2% 门限对比） | `relay_bench.py` |
 | FP-R186-01 | 同一拓扑、同一丢包率 | 输出 EasyTier 与 Nexus 的对照表 | `relay_bench.py` 记录 |
 
+## R188 所有节点默认开启转接
+
+用户要求（2026-12-12）：不用手动 `--transit-udp`、`nexus transit enable`、`nexus transit policy`，所有节点默认就能互相当转接点。
+
+- **管理策略默认值**：`TransitPolicy::default()` 改为任何成员设备可承担（原来是没有设备被授权）。还没签发过连接配置的网络按默认值。管理员仍可 `nexus transit policy --servers disabled|<名单>`、`--deny <设备>` 收回。
+- **旧网络升级**：持有根密钥的设备启动后检查一次：现有连接配置的策略恰好是旧默认值（没授权任何设备、没有撤销名单、允许发起）时，签发新一版改成任何成员可承担并推送全网。检查过就记下（`transit-default-any-v1`），管理员显式设置过策略也记下，以后不再改动。
+- **本机默认值**：电脑和服务器上的 `nexus daemon`（含 `nexus ui`）默认打开转接服务；Android 应用和网页节点默认不承担（耗电、流量、后台限制）。用户显式 `nexus transit enable/disable` 过的设置优先。
+- **UDP 数据面默认开**：`daemon` 默认在 `0.0.0.0:34342` 收发转接 UDP，端口被占用（同机第二个节点）时换随机端口；`--transit-udp off` 关闭。公布地址自动取本机已知地址（接口地址和观察到的公网地址）加端口。没有会话授权时任何包都被丢弃且不回应，开着端口的代价只是一个空闲套接字。
+- **NAT 后面的转接节点**：它的 UDP 端口从外面通常进不来，发起方 BIND 收不到确认（约 10 秒、几百字节后放弃）就只用可靠流转接。自动选转接节点时，拿到授权但 UDP 没打通的先记作退路，继续试下一个候选，优先用能走 UDP 的（例如公网 VPS）；都不行才退回可靠流。
+- **防火墙**：公网服务器（腾讯云、阿里云等）要在安全组放行 UDP 34342，否则只能走可靠流转接。
+
+| 编号 | 场景 | 期望 | 证据 |
+| --- | --- | --- | --- |
+| FP-R188-01 | 新网络，不做任何转接设置 | `transit status` 显示本机打开、管理授权；A、C 只有中继时数秒内自动走上 `transit-udp` | `relay_mesh.rs::transit_service_is_on_by_default_and_admin_or_device_can_turn_it_off`；`relay_bench.py --check`（已去掉所有手动开启步骤） |
+| FP-R188-02 | 管理员显式关掉、本机显式关掉 | 不再承担；显式设置不被默认值或升级改回 | 同上；`admin_upgrades_an_old_networks_transit_policy_once` |
+| FP-R188-03 | 旧网络（策略为旧默认值）升级 | 管理设备签发一次新策略，其他设备收到后变为已授权；之后管理员再关掉保持关闭 | `admin_upgrades_an_old_networks_transit_policy_once`（真实后端） |
+| FP-R188-04 | 两个候选，第一个 UDP 不通 | 用第二个（UDP），第一个只作退路 | `transit_auto::r188_tests` |
+
 ## 目标
 
 在「手机—中继 40ms、中继—电脑 30ms、手机链路 50Mbit/s」拓扑下，丢包 0%、1%、5% 三档，Nexus 自动选出的路径要同时做到：

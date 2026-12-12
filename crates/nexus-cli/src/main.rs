@@ -158,9 +158,14 @@ fn main() {
                         nexus_cli::EXIT_INVALID_INPUT
                     })
                 };
-                let transit_udp = match transit_udp.as_deref().map(|v| parse_addr("--transit-udp", v)).transpose() {
-                    Ok(v) => v,
-                    Err(code) => return code,
+                // R188：默认开转接 UDP 数据面；off 关闭。
+                let (transit_udp, transit_udp_fallback) = match transit_udp.as_deref().map(str::trim) {
+                    None => (Some(daemon::DEFAULT_TRANSIT_UDP), true),
+                    Some("off") => (None, false),
+                    Some(v) => match parse_addr("--transit-udp", v) {
+                        Ok(a) => (Some(a), false),
+                        Err(code) => return code,
+                    },
                 };
                 let mut udp_public = Vec::new();
                 for v in transit_udp_public {
@@ -169,7 +174,7 @@ fn main() {
                         Err(code) => return code,
                     }
                 }
-                let mesh = daemon::MeshOptions { extra_rendezvous, serve_relay, gateway: *gateway, transit_udp, transit_udp_public: udp_public };
+                let mesh = daemon::MeshOptions { extra_rendezvous, serve_relay, gateway: *gateway, transit_udp, transit_udp_fallback, transit_udp_public: udp_public };
                 // 锚点：先起中继和页面，本机也用自己的中继。
                 let _anchor = if anchor_args.enabled() {
                     if let Err(e) = std::fs::create_dir_all(&data_dir) {

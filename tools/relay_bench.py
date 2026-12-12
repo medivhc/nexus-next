@@ -13,9 +13,10 @@ C 上有回显服务（9200）和一直写数据的服务（9100）。A 上测�
 模式：
   easytier       B 是公网节点（UDP 11010），A、C 连它；需要 easytier-core 在 PATH 里（没有时跳过）
   nexus-derp     B 起成员中继（DERP，TCP），A、C 只经它
-  nexus-transit  B 承担可靠流转接（R132），手动 transit connect，A 到中继的 TCP 被拒
-  nexus-udp      B 开 --transit-udp（R183），手动 transit connect
-  nexus-auto     B 开 --transit-udp 和转接服务，A 不做任何操作，等自动转接（R184）
+  nexus-derp     关掉转接（--transit-udp off、transit policy --servers disabled），只走 DERP 中继（基线）
+  nexus-transit  B 只有可靠流转接（--transit-udp off，R132），手动 transit connect，A 到中继的 TCP 被拒
+  nexus-udp      默认设置（R188：转接服务和 UDP 数据面默认开），手动 transit connect（R183）
+  nexus-auto     默认设置，三台都不做任何转接相关操作，等自动转接（R184、R188）
 
 用法：
   tools/relay_bench.py --check                        # R183/R184 检查：自动出现并选用 UDP 转接路径
@@ -222,7 +223,8 @@ class Bench:
 
     def start_nexus(self, mode):
         relay = f"http://{NET['B']}.2:3340"
-        udp = ["--transit-udp", "0.0.0.0:3478", "--transit-udp-public", f"{NET['B']}.2:3478"] if mode in ("nexus-udp", "nexus-auto") else []
+        # R188：转接 UDP 数据面默认开在 0.0.0.0:34342，公布地址自动；只有基线和可靠流对照要关掉。
+        udp = ["--transit-udp", "off"] if mode in ("nexus-derp", "nexus-transit") else []
         self.daemon("B", "--serve-relay", "--relay-bind", "0.0.0.0:3340", "--relay", relay, *udp)
         time.sleep(1)
         self.daemon("A", "--relay", relay, "--proxy", "127.0.0.1:1080")
@@ -234,10 +236,10 @@ class Bench:
         time.sleep(2)
         self.nx("C", "publish", "echo", "--port", "9200")
         self.nx("C", "publish", "bulk", "--port", "9100")
-        if mode != "nexus-derp":
-            self.nx("B", "transit", "policy", "--servers", "any", "--requests", "allow")
-            self.nx("B", "transit", "enable")
-            time.sleep(2)
+        if mode == "nexus-derp":
+            # 基线：不让任何设备承担转接。
+            self.nx("B", "transit", "policy", "--servers", "disabled")
+        time.sleep(2)
         if mode in ("nexus-transit", "nexus-udp"):
             self.nx("A", "transit", "connect", "c", "--via", "b")
         if mode == "nexus-transit":

@@ -174,7 +174,8 @@ scenario! {
         assert!(diag["relays"].is_array());
         assert!(diag["rendezvous"].is_array());
         assert!(diag["peers"].as_array().unwrap().iter().any(|p| p["name"] == "home"));
-        assert_eq!(diag["transit"]["local_enabled"], false);
+        // R188：daemon 默认打开转接服务。
+        assert_eq!(diag["transit"]["local_enabled"], true);
         assert!(diag["readAt"].is_u64());
 
         // Peer Transit two-key opt-in + admin authorization + disable.
@@ -186,7 +187,8 @@ scenario! {
             "max_duration": "30m"
         }))).await.unwrap();
         assert_eq!(enabled["transit"]["local_enabled"], true);
-        assert_eq!(enabled["transit"]["admin_authorized"], false);
+        // R188：还没有连接配置时按默认策略（任何成员设备可承担）。
+        assert_eq!(enabled["transit"]["admin_authorized"], true);
         assert_eq!(enabled["transit"]["limits"]["max_connections"], 4);
         assert_eq!(enabled["transit"]["limits"]["max_bandwidth"], 10_000_000);
         assert_eq!(enabled["transit"]["limits"]["max_bytes"], 1_000_000_000);

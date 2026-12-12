@@ -40,7 +40,7 @@
 | 成员中继只准入名册成员和探测端点 | R129 | `...::member_relay_only_admits_roster_members_and_probe_keys` | `PASS(real-iroh-loopback)` |
 | 碰头服务候选增删与同步、离线服务探测失败 | R130 | `relay_mesh.rs::rendezvous_pool_is_managed_by_the_admin` | `PASS(sim)` |
 | A 经 B 转接到 C，端到端 echo，路径为 transit，B 计字节、上限生效 | R132 | `connectivity.rs::peer_transit_carries_an_end_to_end_connection_through_one_member` | `PASS(real-iroh-loopback)` |
-| 转接需要本机打开和管理授权；撤销；agent 拒绝 | R132 | `relay_mesh.rs::transit_service_needs_local_opt_in_and_admin_policy` | `PASS(sim)`、`PASS(real)` |
+| 转接默认开启（R188）；管理员/本机可关；撤销；agent 拒绝 | R132、R188 | `relay_mesh.rs::transit_service_is_on_by_default_and_admin_or_device_can_turn_it_off` | `PASS(sim)`、`PASS(real)` |
 | 完整可达性矩阵只对管理设备；远端诊断需诊断权限；归因有证据 | R133、R134 | `relay_mesh.rs::reachability_matrix_and_remote_diagnostics_need_admin` | `PASS(sim)`、`PASS(real)` |
 | 新设备与管理设备断网、只连得上网关时经网关入网；网关未开被拒；已入网设备不能再入网 | R135 | `relay_mesh.rs::new_device_joins_through_a_lan_gateway_with_admin_approval` | `PASS(sim)`（断网隔离）、`PASS(real)`（流程） |
 | 局域网广播的票据解析 | R135 | `nexus-cli/src/gateway_beacon.rs` 单元测试 | `PASS(unit)` |

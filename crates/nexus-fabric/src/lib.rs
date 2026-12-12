@@ -290,6 +290,11 @@ pub trait Transport {
         let _ = (target, via);
         std::future::ready(Err(io::Error::new(io::ErrorKind::Unsupported, "这个传输不支持转接")))
     }
+    /// 经 `via` 到 `target` 的转接 UDP 数据面已打通（R183/R188）：自动转接据此优先选能走 UDP 的转接节点。
+    fn transit_udp_ready(&self, target: NodeId, via: NodeId) -> bool {
+        let _ = (target, via);
+        false
+    }
     /// 当前有活跃连接的设备和它们的实际路径（R133）：(设备, direct/relay/transit, RTT 毫秒)。
     fn active_peers(&self) -> Vec<(NodeId, &'static str, Option<u32>)> {
         Vec::new()

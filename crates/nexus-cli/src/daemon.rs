@@ -127,6 +127,10 @@ fn machine_id() -> Result<String, String> {
     }
 }
 
+/// 转接 UDP 数据面的默认监听地址（R188）。
+pub const DEFAULT_TRANSIT_UDP: std::net::SocketAddr =
+    std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 34342);
+
 /// `daemon` 的连通性韧性参数（R127–R135）。
 #[derive(Clone, Debug, Default)]
 pub struct MeshOptions {
@@ -138,6 +142,8 @@ pub struct MeshOptions {
     pub gateway: bool,
     /// `--transit-udp`：转接 UDP 数据面的监听地址（R183）。
     pub transit_udp: Option<std::net::SocketAddr>,
+    /// 没给 `--transit-udp` 时用默认端口：被占用就换随机端口（R188）。
+    pub transit_udp_fallback: bool,
     /// `--transit-udp-public`：转接 UDP 对外公布的地址；空时自动。
     pub transit_udp_public: Vec<std::net::SocketAddr>,
 }
@@ -217,14 +223,32 @@ async fn run_inner(
         }
     };
     if let Some(bind) = mesh.transit_udp {
-        let local = transport.serve_transit_udp(bind, mesh.transit_udp_public.clone()).await?;
-        eprintln!("nexus daemon: 转接 UDP 数据面在 {local}（还要 nexus transit enable 和管理策略授权本机承担转接）");
+        let local = match transport.serve_transit_udp(bind, mesh.transit_udp_public.clone()).await {
+            Ok(local) => Some(local),
+            // 默认端口被占用（例如同机第二个节点）：换随机端口，局域网和端口保持型 NAT 仍可用。
+            Err(e) if mesh.transit_udp_fallback => {
+                let any = std::net::SocketAddr::new(bind.ip(), 0);
+                match transport.serve_transit_udp(any, mesh.transit_udp_public.clone()).await {
+                    Ok(local) => Some(local),
+                    Err(e2) => {
+                        eprintln!("nexus daemon: 转接 UDP 数据面没有打开（{e}；{e2}），转接只走可靠流");
+                        None
+                    }
+                }
+            }
+            Err(e) => return Err(e),
+        };
+        if let Some(local) = local {
+            eprintln!("nexus daemon: 转接 UDP 数据面在 {local}（公网服务器要放行这个 UDP 端口；--transit-udp off 关闭）");
+        }
     }
     let mut diag_config = diag_config;
     diag_config["node"] = nexus_fabric::diag::json!(nexus_fabric::Transport::node_id(&transport).short());
     diag_config["name"] = nexus_fabric::diag::json!(name);
     nexus_fabric::diag::emit("daemon.start", diag_config);
     let node = Node::new(transport, system, &name)?;
+    // R188：电脑和服务器上的 daemon 默认承担转接（手机应用默认不承担）；nexus transit disable 显式关掉的优先。
+    node.set_transit_default(true);
     // 同机归属与能力标签（R148）：不进名册，只在节点自述里。
     node.set_machine_id(machine_id());
     if let Some(label) = &host.host_group {

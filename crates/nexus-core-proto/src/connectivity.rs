@@ -115,9 +115,17 @@ pub struct TransitPolicy {
 }
 
 impl Default for TransitPolicy {
-    /// 默认：成员可以发起，但没有设备被授权承担（必须管理员显式授权，设计 §6.3）。
+    /// 默认：成员可以发起，任何成员设备都可以承担（R188：所有节点默认开启转接；本机仍可 `nexus transit disable`，
+    /// 管理员仍可 `nexus transit policy --servers disabled` 或 `--deny` 收回）。
     fn default() -> Self {
-        Self { requests_allowed: true, servers: TransitServers::Disabled, denied_servers: Vec::new() }
+        Self { requests_allowed: true, servers: TransitServers::AnyMember, denied_servers: Vec::new() }
+    }
+}
+
+impl TransitPolicy {
+    /// R188 之前的默认策略（没有设备被授权承担）。管理设备据此把旧网络升级到新默认值，只做一次。
+    pub fn is_legacy_default(&self) -> bool {
+        self.requests_allowed && self.servers == TransitServers::Disabled && self.denied_servers.is_empty()
     }
 }
 
@@ -579,10 +587,15 @@ mod tests {
     }
 
     #[test]
-    fn transit_policy_requires_explicit_server_authorization() {
+    fn transit_policy_authorizes_any_member_by_default_and_can_be_revoked() {
+        // covers: R188
         let b = NodeId([7; 32]);
         let p = TransitPolicy::default();
-        assert!(p.requests_allowed && !p.server_authorized(b));
+        assert!(p.requests_allowed && p.server_authorized(b) && !p.is_legacy_default());
+        let p = TransitPolicy { servers: TransitServers::Disabled, ..TransitPolicy::default() };
+        assert!(!p.server_authorized(b) && p.is_legacy_default());
+        let p = TransitPolicy { servers: TransitServers::Disabled, denied_servers: vec![b], ..TransitPolicy::default() };
+        assert!(!p.is_legacy_default());
         let p = TransitPolicy { servers: TransitServers::AnyMember, ..TransitPolicy::default() };
         assert!(p.server_authorized(b));
         let p = TransitPolicy { servers: TransitServers::AnyMember, denied_servers: vec![b], ..TransitPolicy::default() };

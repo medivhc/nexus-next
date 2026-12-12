@@ -190,6 +190,66 @@ pub(crate) fn rank_transit_candidates(mut c: Vec<(NodeId, Option<u32>, Option<u3
     c.into_iter().map(|(n, _, _)| n).collect()
 }
 
+/// 拿到某个候选的转接授权后怎么办（R188）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GrantChoice {
+    /// 就用它。
+    Use,
+    /// 先记作退路，继续试后面的候选（自动选、UDP 没打通、后面还有候选）。
+    KeepAsFallback,
+}
+
+/// 自动选转接节点时优先能走 UDP 数据面的：经可靠流的转接有队头阻塞，只作退路。手动指定 `--via` 时照用。
+pub(crate) fn grant_choice(auto: bool, udp_ready: bool, more_candidates: bool) -> GrantChoice {
+    if auto && !udp_ready && more_candidates {
+        GrantChoice::KeepAsFallback
+    } else {
+        GrantChoice::Use
+    }
+}
+
+/// 管理设备要不要把旧网络的转接策略升级到 R188 的默认值：只在持有根密钥、还没检查过、
+/// 并且现有配置的策略恰好是旧默认值（没有设备被授权、没有撤销名单）时。
+pub(crate) fn needs_transit_default_migration(
+    already_checked: bool,
+    is_admin: bool,
+    policy: Option<&nexus_core_proto::connectivity::TransitPolicy>,
+) -> bool {
+    !already_checked && is_admin && policy.is_some_and(|p| p.is_legacy_default())
+}
+
+#[cfg(test)]
+mod r188_tests {
+    // covers: R188
+    use super::*;
+    use nexus_core_proto::connectivity::{TransitPolicy, TransitServers};
+
+    #[test]
+    fn auto_transit_prefers_a_candidate_with_the_udp_data_plane() {
+        assert_eq!(grant_choice(true, false, true), GrantChoice::KeepAsFallback);
+        assert_eq!(grant_choice(true, true, true), GrantChoice::Use);
+        // 最后一个候选也没 UDP：用它（或前面记下的退路）。
+        assert_eq!(grant_choice(true, false, false), GrantChoice::Use);
+        // 手动 --via：照用。
+        assert_eq!(grant_choice(false, false, true), GrantChoice::Use);
+    }
+
+    #[test]
+    fn admin_upgrades_only_the_legacy_default_policy_once() {
+        let legacy = TransitPolicy { servers: TransitServers::Disabled, ..TransitPolicy::default() };
+        assert!(needs_transit_default_migration(false, true, Some(&legacy)));
+        // 已检查过（含管理员显式设置过策略）、不是管理设备、没有配置、策略已被定制：都不动。
+        assert!(!needs_transit_default_migration(true, true, Some(&legacy)));
+        assert!(!needs_transit_default_migration(false, false, Some(&legacy)));
+        assert!(!needs_transit_default_migration(false, true, None));
+        assert!(!needs_transit_default_migration(false, true, Some(&TransitPolicy::default())));
+        let custom = TransitPolicy { servers: TransitServers::Disabled, denied_servers: vec![NodeId([9; 32])], ..TransitPolicy::default() };
+        assert!(!needs_transit_default_migration(false, true, Some(&custom)));
+        let no_requests = TransitPolicy { requests_allowed: false, servers: TransitServers::Disabled, denied_servers: vec![] };
+        assert!(!needs_transit_default_migration(false, true, Some(&no_requests)));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     // covers: R184

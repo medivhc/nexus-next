@@ -1048,6 +1048,11 @@ impl Transport for IrohTransport {
 
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn transit_udp_ready(&self, target: NodeId, via: NodeId) -> bool {
+        self.transit.udp_ready(via, target)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn take_events(&self) -> Vec<nexus_fabric::FabricEvent> {
         let mut events = std::mem::take(&mut self.health.lock().unwrap_or_else(|e| e.into_inner()).events);
         events.extend(self.transit.take_events());
