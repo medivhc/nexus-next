@@ -9,7 +9,7 @@ mod bbr3;
 mod cubic;
 mod new_reno;
 
-pub use bbr3::{Bbr3, Bbr3Config};
+pub use bbr3::{round_loss_is_congestion as bbr3_round_loss_is_congestion, Bbr3, Bbr3Config};
 pub use cubic::{Cubic, CubicConfig};
 pub use new_reno::{NewReno, NewRenoConfig};
 
