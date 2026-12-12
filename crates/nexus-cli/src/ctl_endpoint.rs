@@ -118,9 +118,19 @@ pub async fn connect(path: &Path) -> io::Result<BoxedCtlStream> {
         let target = std::fs::read_to_string(path)?.trim().to_string();
         if target.starts_with(r"\\.\pipe\") || target.starts_with("\\??\\") {
             use tokio::net::windows::named_pipe::ClientOptions;
-            // `open` 就是 CreateFile：等到有实例可用并连上；模式默认字节流，与创建端一致。
-            let client = ClientOptions::new().open(&target)?;
-            Ok(Box::new(client))
+            // `open` 就是 CreateFile；模式默认字节流，与创建端一致。所有实例都忙（ERROR_PIPE_BUSY）时
+            // 并不等待而是立刻失败：常驻程序刚接下一个连接、还没建好下一个实例时也会这样，所以稍等重试。
+            const ERROR_PIPE_BUSY: i32 = 231;
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+            loop {
+                match ClientOptions::new().open(&target) {
+                    Ok(client) => return Ok(Box::new(client)),
+                    Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && tokio::time::Instant::now() < deadline => {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
         } else {
             let s = tokio::net::TcpStream::connect(target).await?;
             let _ = s.set_nodelay(true);

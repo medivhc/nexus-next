@@ -359,6 +359,8 @@ async fn run_inner(
     let ask_tx = tx.clone();
     // 刚升级过（M7.3）：确认新版本连得上网络，连不上就换回。
     tokio::spawn(confirm_upgrade(data_dir.to_path_buf(), tx.clone(), reexec_tx.clone()));
+    // 主循环卡死看门狗（#174）：自检连续答不上就退出进程，让服务管理器重新拉起，而不是活着却不应答。
+    stall::start(tx.clone());
     let owner_dir = data_dir.to_path_buf();
     let owner_reexec = reexec_tx.clone();
     let owner_tx = tx.clone();
@@ -617,7 +619,8 @@ async fn serve_ctl(
     owner_dir: Option<PathBuf>,
     reexec_tx: Option<mpsc::Sender<PathBuf>>,
 ) {
-    let Ok(hello) = read_msg::<_, CtlHello>(&mut stream).await else { return };
+    // 连上却迟迟不说话的客户端不能一直占着入口（Windows 命名管道实例有上限，#174）。
+    let Ok(Ok(hello)) = tokio::time::timeout(HELLO_TIMEOUT, read_msg::<_, CtlHello>(&mut stream)).await else { return };
     if agent_only && hello.agent.is_none() {
         let e = WireError::new(ErrorCode::Denied, "agent 入口只接受 agent 凭据（--agent 或 NEXUS_AGENT）");
         let _ = write_msg(&mut stream, &CtlResponse::Error(e)).await;
@@ -661,5 +664,208 @@ async fn serve_ctl(
         }
         let _ = wr.shutdown().await;
     };
-    tokio::join!(forward_inputs, forward_responses);
+    // 节点答完（回应通道关闭）就整条断开，不再等命令行先断：Windows 命名管道没有半关闭，
+    // 本端 `shutdown` 不会让对方读到结尾，两边会互等，管道实例越积越多直到耗尽（#174）。
+    // 命令行先断开输入时照旧把回应送完。
+    let inputs_then_wait = async move {
+        forward_inputs.await;
+        std::future::pending::<()>().await
+    };
+    tokio::select! {
+        _ = forward_responses => {}
+        _ = inputs_then_wait => {}
+    }
 }
+
+/// 等客户端第一条消息（hello）的上限。
+const HELLO_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_millis(300)
+} else {
+    Duration::from_secs(10)
+};
+
+/// 主循环卡死看门狗（#174）。
+///
+/// 运行时是单线程的：任何一处阻塞或死锁都会让整个常驻程序既不应答本机命令、也不应答网络，
+/// 进程却还活着，服务管理器以为一切正常。这里用运行时里的任务定期经主循环问一次本机状态，
+/// 另起一个系统线程看最近一次答上的时间；超过上限就记一条诊断并退出，交给服务管理器重启。
+pub(crate) mod stall {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::OnceLock;
+    use std::time::Instant;
+
+    /// 自检间隔。
+    pub const PROBE_EVERY: Duration = Duration::from_secs(15);
+    /// 默认多久答不上算卡死。`NEXUS_STALL_EXIT_SECS` 可改，`0` 关闭。
+    pub const DEFAULT_LIMIT: Duration = Duration::from_secs(180);
+
+    static START: OnceLock<Instant> = OnceLock::new();
+    /// 最近一次自检答上时，距 `START` 的毫秒数。
+    static LAST_OK_MS: AtomicU64 = AtomicU64::new(0);
+
+    fn now_ms() -> u64 {
+        START.get_or_init(Instant::now).elapsed().as_millis() as u64
+    }
+
+    /// 由环境变量得出上限；`None` 表示关闭。
+    pub fn limit_from(var: Option<&str>) -> Option<Duration> {
+        match var.map(str::trim) {
+            None | Some("") => Some(DEFAULT_LIMIT),
+            Some(v) => match v.parse::<u64>() {
+                Ok(0) => None,
+                Ok(secs) => Some(Duration::from_secs(secs.max(30))),
+                Err(_) => Some(DEFAULT_LIMIT),
+            },
+        }
+    }
+
+    /// 距最近一次答上已经超过上限。
+    pub fn stalled(last_ok_ms: u64, now_ms: u64, limit: Duration) -> bool {
+        now_ms.saturating_sub(last_ok_ms) > limit.as_millis() as u64
+    }
+
+    /// 看门狗线程的检查间隔。
+    const WATCH_EVERY: Duration = Duration::from_secs(5);
+
+    /// 两次检查之间远超间隔：进程整体被挂起过（休眠、调试器），期间没机会自检。
+    pub fn resumed_from_suspend(prev_tick_ms: u64, now_ms: u64) -> bool {
+        now_ms.saturating_sub(prev_tick_ms) > 6 * WATCH_EVERY.as_millis() as u64
+    }
+
+    pub fn start(tx: mpsc::Sender<CtlCall>) {
+        let Some(limit) = limit_from(std::env::var("NEXUS_STALL_EXIT_SECS").ok().as_deref()) else {
+            return;
+        };
+        LAST_OK_MS.store(now_ms(), Ordering::Relaxed);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(PROBE_EVERY).await;
+                if let Ok(Some(_)) =
+                    tokio::time::timeout(PROBE_EVERY, ask(&tx, CtlRequest::Status)).await
+                {
+                    LAST_OK_MS.store(now_ms(), Ordering::Relaxed);
+                }
+            }
+        });
+        let _ = std::thread::Builder::new()
+            .name("nexus-stall-watchdog".into())
+            .spawn(move || {
+                let mut prev_tick = now_ms();
+                loop {
+                    std::thread::sleep(WATCH_EVERY);
+                    let now = now_ms();
+                    // 看门狗自己也睡过了头：整机休眠/挂起刚恢复，不是主循环卡住，从现在重新计时。
+                    if resumed_from_suspend(prev_tick, now) {
+                        LAST_OK_MS.store(now, Ordering::Relaxed);
+                    }
+                    prev_tick = now;
+                    let last = LAST_OK_MS.load(Ordering::Relaxed);
+                    if stalled(last, now, limit) {
+                        exit_stalled(now - last);
+                    }
+                }
+            });
+    }
+
+    /// 记下原因后退出。卡住的线程可能正拿着日志或标准错误的锁，所以写日志放到另一个线程，最多等两秒。
+    fn exit_stalled(silent_ms: u64) -> ! {
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let _ = std::thread::Builder::new()
+            .name("nexus-stall-report".into())
+            .spawn(move || {
+                nexus_fabric::diag::emit(
+                    "daemon.stall",
+                    nexus_fabric::diag::json!({ "silent_ms": silent_ms, "action": "exit" }),
+                );
+                eprintln!(
+                    "nexus daemon: 主循环 {} 秒没有应答，退出以便服务管理器重启（#174）",
+                    silent_ms / 1000
+                );
+                let _ = done_tx.send(());
+            });
+        let _ = done_rx.recv_timeout(Duration::from_secs(2));
+        std::process::exit(70)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn stall_limit_and_decision() {
+            assert_eq!(limit_from(None), Some(DEFAULT_LIMIT));
+            assert_eq!(limit_from(Some("0")), None);
+            assert_eq!(
+                limit_from(Some("5")),
+                Some(Duration::from_secs(30)),
+                "过短的上限会误杀，最少 30 秒"
+            );
+            assert_eq!(limit_from(Some("600")), Some(Duration::from_secs(600)));
+            assert_eq!(limit_from(Some("x")), Some(DEFAULT_LIMIT));
+            assert!(!stalled(1_000, 181_000, DEFAULT_LIMIT));
+            assert!(stalled(1_000, 181_001, DEFAULT_LIMIT));
+            assert!(
+                !stalled(5_000, 1_000, DEFAULT_LIMIT),
+                "时间不会倒退，但也不能因此误判"
+            );
+            assert!(!resumed_from_suspend(0, 5_200));
+            assert!(
+                resumed_from_suspend(0, 40_000),
+                "笔记本合盖休眠后醒来不能当成卡死"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod ctl_close_tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+
+    /// #174：节点答完后，常驻程序一侧要主动断开整条连接；命令行一侧不半关闭（Windows 命名管道做不到）也能读到结尾。
+    #[tokio::test]
+    async fn serve_ctl_closes_after_node_answers_without_client_half_close() {
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let (tx, mut rx) = mpsc::channel::<CtlCall>(4);
+        let serving = tokio::spawn(serve_ctl(Box::new(server), tx, false, None, None));
+        write_msg(
+            &mut client,
+            &CtlHello {
+                agent: None,
+                request: CtlRequest::Status,
+            },
+        )
+        .await
+        .unwrap();
+        let (req, _agent, ctl) = rx.recv().await.unwrap();
+        assert!(matches!(req, CtlRequest::Status));
+        ctl.tx
+            .send(CtlResponse::Error(WireError::new(ErrorCode::Internal, "x")))
+            .await
+            .unwrap();
+        drop(ctl);
+        // 客户端从不 shutdown，也不断开；服务端仍应写完回应后关闭。
+        let mut buf = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut buf))
+            .await
+            .expect("服务端没有主动断开：Windows 上管道实例会泄漏")
+            .unwrap();
+        assert!(!buf.is_empty(), "回应要先送到");
+        tokio::time::timeout(Duration::from_secs(5), serving)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    /// 连上不说话的客户端在 hello 超时后被断开，不一直占着入口。
+    #[tokio::test]
+    async fn serve_ctl_drops_silent_client() {
+        let (_client, server) = tokio::io::duplex(1024);
+        let (tx, _rx) = mpsc::channel::<CtlCall>(4);
+        let serving = tokio::spawn(serve_ctl(Box::new(server), tx, false, None, None));
+        tokio::time::sleep(HELLO_TIMEOUT + Duration::from_secs(1)).await;
+        assert!(serving.is_finished());
+    }
+}
+
