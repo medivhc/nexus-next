@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""经中继的连接：Nexus 与 EasyTier 同拓扑对比（R186），以及 UDP 转接自动建立的检查（R183、R184）。
+"""经中继的连接：Nexus 与 EasyTier 同拓扑对比（R186），以及 UDP 转接自动建立（R183、R184）、成员中继准入（R129）、抗随机丢包（R185）的检查。
 
 拓扑：A（手机）—R—B（公网中继 / VPS）—R—C（电脑），三台各在一个网络命名空间，经路由命名空间 R 相连。
 R 里的用户态链路仿真（tools/netemu.py，不依赖内核 netem）给每段加单向延迟和丢包，并封掉 A↔C 直连（模拟对称 NAT），
@@ -20,11 +20,13 @@ C 上有回显服务（9200）和一直写数据的服务（9100）。A 上测�
 
 用法：
   tools/relay_bench.py --check                        # R183/R184 检查：自动出现并选用 UDP 转接路径
+  tools/relay_bench.py --check-admission              # R129 检查：成员中继只准入名册成员，吊销后重连被拒
+  tools/relay_bench.py --check-loss                   # R185 检查：5% 随机丢包时下载不低于不丢包时的一半
   tools/relay_bench.py --modes easytier,nexus-auto --loss 0,0.01,0.05 [--record docs/measurements/x.jsonl]
 
 需要 root、ip、tc、iptables、/dev/net/tun。条件不满足时说明原因并跳过（退出码 0），除非给出 --require。
 """
-# covers: R183, R184, R186
+# covers: R129, R183, R184, R185, R186
 import argparse
 import json
 import os
@@ -37,6 +39,8 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EMU = os.path.join(ROOT, "tools", "netemu.py")
 NS = {"R": "rbR", "A": "rbA", "B": "rbB", "C": "rbC"}
+# R129 检查里那台「不在名册里」的设备：和手机 A 同一个网络命名空间，自己的数据目录。
+NS_EXTRA = {"X": "rbA"}
 NET = {"A": "10.90.1", "B": "10.90.2", "C": "10.90.3"}
 
 SERVICE = r"""
@@ -105,7 +109,7 @@ def sh(*cmd, check=True):
 
 
 def in_ns(node, *cmd):
-    return ["ip", "netns", "exec", NS[node], *cmd]
+    return ["ip", "netns", "exec", NS.get(node) or NS_EXTRA[node], *cmd]
 
 
 class Bench:
@@ -113,6 +117,7 @@ class Bench:
         self.args = args
         self.tmp = tempfile.mkdtemp(prefix="nexus-rb-")
         self.procs = []
+        self.daemons = {}
         self.run = 0
         self.emu_cfg = os.path.join(self.tmp, "emu.json")
         self.script = {}
@@ -211,12 +216,23 @@ class Bench:
     def daemon(self, node, *extra):
         env = self.env(node)
         sock = os.path.join(env["NEXUS_DATA_DIR"], "ctl.sock")
-        self.spawn(node, self.args.bin, "daemon", "--name", node.lower(), "--no-discovery", *extra, env=env, name="nexus")
+        p = self.spawn(node, self.args.bin, "daemon", "--name", node.lower(), "--no-discovery", *extra, env=env, name="nexus")
+        self.daemons[node] = p
         deadline = time.time() + 15
         while not os.path.exists(sock):
             if time.time() > deadline:
                 raise RuntimeError(f"{node} 的常驻程序没有就绪")
             time.sleep(0.05)
+
+    def restart_daemon(self, node, *extra):
+        """停掉 node 的常驻程序再用同一数据目录启动，迫使它重新建立连接。"""
+        p = self.daemons.pop(node)
+        p.kill()
+        p.wait(timeout=10)
+        sock = os.path.join(self.env(node)["NEXUS_DATA_DIR"], "ctl.sock")
+        if os.path.exists(sock):
+            os.unlink(sock)
+        self.daemon(node, *extra)
 
     def paths(self):
         return self.nx("A", "path", "c")["devices"][0]["paths"]
@@ -337,6 +353,90 @@ class Bench:
             self.down()
 
 
+    def relay(self, node):
+        """本机 `nexus relay ls` 里 B 上的成员中继那一行（没有时 None）。"""
+        url = f"http://{NET['B']}.2:3340"
+        for r in self.nx(node, "relay", "ls").get("Relays", []):
+            if r["url"].rstrip("/") == url:
+                return r
+        return None
+
+    def wait_relay(self, node, want, secs):
+        """等到 node 到 B 中继的 connected 等于 want；返回最后看到的那一行和是否等到。"""
+        deadline = time.time() + secs
+        while True:
+            r = self.relay(node)
+            if r is not None and bool(r.get("connected")) == want:
+                return r, True
+            if time.time() > deadline:
+                return r, False
+            time.sleep(1)
+
+    def check_admission(self):
+        """R129：`--serve-relay` 只准入名册里的设备；名册变化后准入随之变化。只经命令行观察。"""
+        self.up()
+        failures = []
+        try:
+            self.start_nexus("nexus-derp")
+            for node in ("A", "C"):
+                r, ok = self.wait_relay(node, True, 30)
+                print(f"成员 {node.lower()} 连上成员中继：{ok}（{r}）")
+                if not ok:
+                    failures.append(f"成员 {node.lower()} 30 秒内没有连上 B 的成员中继：{r}")
+            # 不在名册里的设备：同样指向 B 的中继，但没有入网。
+            self.daemon("X", "--relay", f"http://{NET['B']}.2:3340")
+            r, ok = self.wait_relay("X", True, 20)
+            print(f"非成员连上成员中继：{ok}（{r}）")
+            if ok:
+                failures.append(f"非成员设备连上了只准入成员的中继：{r}")
+            # 名册变化：吊销 c 之后，c 重新连接时被这台中继拒绝。准入在建连时检查，
+            # 吊销前已建立的连接不会被主动断开（这里只记录，不算失败）。
+            self.nx("B", "device", "revoke", "c")
+            time.sleep(5)
+            r = self.relay("C")
+            print(f"吊销后 5 秒，c 已有的中继连接：{'仍连着' if r and r.get('connected') else '已断开'}")
+            self.restart_daemon("C", "--relay", f"http://{NET['B']}.2:3340")
+            r, ok = self.wait_relay("C", True, 30)
+            print(f"吊销并重启后 c 重新连上成员中继：{ok}（{r}）")
+            if ok:
+                failures.append(f"吊销 c 后它重新连接仍被成员中继准入：{r}")
+            elif "名册" not in str((r or {}).get("last_error")):
+                failures.append(f"吊销 c 后它没连上，但没看到名册拒绝的原因：{r}")
+            r, ok = self.wait_relay("A", True, 5)
+            if not ok:
+                failures.append(f"吊销 c 后，仍是成员的 a 不应受影响：{r}")
+            return failures
+        finally:
+            self.down()
+
+    def bulk_under_loss(self, loss):
+        """nexus-auto（自动 UDP 转接）在手机链路丢包率 loss 下的下载吞吐（Mbit/s）。"""
+        self.up()
+        try:
+            target = self.start_nexus("nexus-auto")
+            t = time.time()
+            while time.time() - t < 40 and not any(p["local"] == "transit-udp" for p in self.paths()):
+                time.sleep(1)
+            self.emu(loss)
+            time.sleep(1)
+            return self.client("bulk", self.args.secs, target)["mbit"]
+        finally:
+            self.down()
+
+    def check_loss(self):
+        """R185：手机链路 5% 随机丢包时，经中继的下载不比不丢包时成倍下降（不低于一半）。"""
+        clean = self.bulk_under_loss(0.0)
+        lossy = self.bulk_under_loss(0.05)
+        ratio = lossy / clean if clean else 0.0
+        print(f"下载：不丢包 {clean} Mbit/s，5% 丢包 {lossy} Mbit/s，比值 {ratio:.2f}"
+              f"（NEXUS_BBR_LOSS_THRESH={os.environ.get('NEXUS_BBR_LOSS_THRESH', '默认')}）")
+        if clean < 5:
+            return [f"不丢包时下载只有 {clean} Mbit/s，环境有问题，无法判断"]
+        if ratio < 0.5:
+            return [f"5% 随机丢包让下载降到不丢包时的 {ratio:.0%}（{lossy} / {clean} Mbit/s），成倍降速"]
+        return []
+
+
 def missing_requirements(need_easytier):
     if os.geteuid() != 0:
         return "需要 root（建网络命名空间和限速）"
@@ -354,6 +454,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--bin", default=os.path.join(ROOT, "target", "release", "nexus"))
     ap.add_argument("--check", action="store_true", help="只做 R183/R184 检查")
+    ap.add_argument("--check-admission", action="store_true", help="只做 R129 检查：成员中继只准入名册成员")
+    ap.add_argument("--check-loss", action="store_true", help="只做 R185 检查：5%% 随机丢包下下载不成倍降速")
     ap.add_argument("--modes", default="easytier,nexus-derp,nexus-auto")
     ap.add_argument("--loss", default="0,0.01,0.05", help="手机链路丢包率（每个方向），逗号分隔")
     ap.add_argument("--delay-a", type=float, default=20, help="手机–中继单向延迟（毫秒）")
@@ -366,7 +468,8 @@ def main():
     ap.add_argument("--require", action="store_true", help="条件不满足时失败而不是跳过")
     args = ap.parse_args()
     modes = [m for m in args.modes.split(",") if m]
-    why = missing_requirements(not args.check and "easytier" in modes)
+    checking = args.check or args.check_admission or args.check_loss
+    why = missing_requirements(not checking and "easytier" in modes)
     if why:
         print(f"跳过：{why}")
         return 1 if args.require else 0
@@ -375,8 +478,14 @@ def main():
         return 1 if args.require else 0
     b = Bench(args)
     try:
-        if args.check:
-            failures = b.check()
+        if checking:
+            failures = []
+            if args.check:
+                failures += b.check()
+            if args.check_admission:
+                failures += b.check_admission()
+            if args.check_loss:
+                failures += b.check_loss()
             for f in failures:
                 print("FAIL", f)
             print("PASS" if not failures else "FAIL")
