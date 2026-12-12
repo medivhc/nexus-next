@@ -136,7 +136,7 @@ nexus device set-approver phone on
 | 层级 / Crate | 文件路径 | 改动内容与边界约束 |
 | --- | --- | --- |
 | **纯逻辑层** `nexus-core-proto` | [crates/nexus-core-proto/src/authz.rs](https://github.com/medivhc/nexus-next/blob/main/crates/nexus-core-proto/src/authz.rs) + `approval.rs` | 以 `ask.<cap>` 编码 `ask` 授权，零破坏兼容 `AgentCert` 签名与 19.0–19.5 快照；新增纯状态机 `ApprovalBook`，严守 R25/R26 确定性仿真。 |
-| **协议层** `nexus-wire` | [crates/nexus-wire/src/lib.rs](https://github.com/medivhc/nexus-next/blob/main/crates/nexus-wire/src/lib.rs) | 升至 `WIRE_MINOR = 6`（19.6）：末尾新增 `ApprovalList`、`ApprovalDecide`、`ApprovalRevokeGrants`、`ExecWithReason` 及对应回应与错误码，生成 `fixtures/19.6.txt`。 |
+| **协议层** `nexus-wire` | [crates/nexus-wire/src/lib.rs](https://github.com/medivhc/nexus-next/blob/main/crates/nexus-wire/src/lib.rs) | 升至 `WIRE_MINOR = 7`（19.7；规划时写 19.6，但 19.6 已被 N1 的 `ExitDatagram` 占用）：末尾新增 `ApprovalList`、`ApprovalDecide`、`ApprovalRevokeGrants`、`ExecWithReason` 及对应回应与错误码，生成 `fixtures/19.7.txt`。 |
 | **运行时层** `nexus-runtime` | [crates/nexus-runtime/src/lib.rs](https://github.com/medivhc/nexus-next/blob/main/crates/nexus-runtime/src/lib.rs) + `approval.rs` | 异步审批挂起、内存 TTL 缓存、撤销联动、防自批校验与全链路审计。 |
 | **CLI 与 MCP 层** `nexus-cli` | [crates/nexus-cli/src/lib.rs](https://github.com/medivhc/nexus-next/blob/main/crates/nexus-cli/src/lib.rs) | 扩展 `agent issue --ask`、`exec --reason`、`approval` 子命令、`device set-approver`、`nexus mcp` `reason` 透传与结构化错误。 |
 | **Web 与移动端** `nexus-web-core` / `web/` / `nexus-android` / `android/` | WebAssembly 节点与 Android 客户端 | M12.2 / M12.3 接入审批订阅与一键裁决卡片。 |
@@ -150,6 +150,6 @@ nexus device set-approver phone on
 
 | 里程碑 | 交付范围 | 验收方式 |
 | --- | --- | --- |
-| **M12.1 核心与 CLI/MCP** | `nexus-core-proto` 状态机、`nexus-wire` 19.6 扩展、`nexus-runtime` 挂起与审计、CLI 审批命令、`nexus mcp` `reason` 与错误语义 | `crates/nexus-cli/tests/approval.rs` 同时通过 `sim`（双跑确定性）与 `real` 后端，覆盖新旧版本混跑。 |
+| **M12.1 核心与 CLI/MCP** | `nexus-core-proto` 状态机、`nexus-wire` 19.7 扩展、`nexus-runtime` 挂起与审计、CLI 审批命令、`nexus mcp` `reason` 与错误语义 | `crates/nexus-cli/tests/approval.rs` 同时通过 `sim`（双跑确定性）与 `real` 后端，覆盖新旧版本混跑。 |
 | **M12.2 网页节点审批** | `nexus-web-core` 订阅审批流、`web/` 审批弹窗与实时倒计时、可选 Passkey 复验开关 | `tools/web-e2e` 真实浏览器端到端验证。 |
 | **M12.3 Android 移动端审批** | `nexus-android` JNI 回调、Android 本地通知栏提醒与 App 内一键放行/拒绝、生物识别确认 | `tools/android_e2e.py` 与 redroid 实测。 |

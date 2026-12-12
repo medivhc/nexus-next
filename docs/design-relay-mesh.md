@@ -76,7 +76,7 @@ Relay Candidate 的稳定配置字段：
 
 Rendezvous Candidate 至少包含唯一标识、服务地址、区域、优先级和安全传输属性。
 
-Connectivity Config 必须由网络根密钥签名，并绑定 network_root、roster_version 和单调递增的 revision。客户端验证签名、网络归属和版本后才能应用配置；旧客户端忽略独立配置对象并继续使用其支持的连接配置，不要求旧客户端解析新字段。
+Connectivity Config 必须由网络根密钥签名，并绑定 network_root、roster_version 和单调递增的 revision。客户端验证签名、网络归属和 revision（必须严格大于本机已接受的版本；同一 revision 内容不同按冲突处理、保留现有配置）后才能应用配置。roster_version 只随签名记录签发时的名册版本、供诊断与审计，客户端**不**拿它和本机名册比对（配置与名册各自独立分发，根签名已证明配置的权威性）；旧客户端忽略独立配置对象并继续使用其支持的连接配置，不要求旧客户端解析新字段。
 
 ### 2.3 配置与运行时状态分离
 
@@ -110,9 +110,9 @@ Relay 进入网络候选池必须满足：
 
 客户端将所有当前有效且本地可达的候选配置到 iroh RelayMap，由 iroh 的 home-relay 机制选择和管理具体 Relay。Nexus 不重复实现一套与 iroh 冲突的单 Relay RTT 选择器。
 
-路径层复用 R108 自适应策略：
+路径层计划复用 R108 自适应策略（**尚未实现**：当前 R108 只用于代理 TCP 在直连与所列出口之间的选择，见 FEATURES R108 与 [#47](https://github.com/medivhc/nexus-next/issues/47)）。R108 现有的滞回规则是：
 
-- 新候选路径比当前路径的实测 RTT 改善至少 15%，并持续满足条件 30 秒，才允许主动迁移。
+- 候选路径比当前路径的实测 RTT 改善至少 15%，且当前路径已驻留满 30 秒（不要求候选的优势连续保持 30 秒），才允许主动迁移。
 - 当前路径明确失效时立即启动故障切换，不等待滞回窗口。
 - Relay 不可用时对该候选执行退避探测；恢复并通过健康检查后重新进入候选集合。
 - 对同一网络中的不同对端，允许选择不同的 home relay，不要求全网固定使用同一台 Relay。
@@ -134,9 +134,17 @@ Relay Admission Capability 至少绑定：
 
 Relay 入口必须实际验证 Admission Capability，或使用等效的受控接入机制。不能仅因为 iroh RelayMap 已配置候选，便声称 Relay Server 已完成名册成员认证。未实现入口授权前，不得将该 Relay 作为面向公网的受控成员 Relay 发布。
 
+**当前实现（R129）采用的等效机制**：成员中继（`nexus daemon --serve-relay`）在 iroh-relay 的接入回调里按连接方的设备身份（NodeId）放行，`crates/nexus-fabric-iroh/src/pool.rs` 的 `Admission`：
+
+- 只准入当前签名名册里的设备，名册变化时随之更新；管理设备探测中继时临时准入的探测端点，最多 60 秒有效；
+- 每台设备最多 8 条中继连接；超出或不在名册里的连接被拒绝并计入拒绝次数（`nexus relay ls` 可见）；
+- 没有单独签发、带 relay_id 和 nonce 的 Admission Capability 对象，撤销即“从名册移除”。速率与流量限制沿用 iroh-relay 的默认配置。
+
+**锚点自带的中继（`nexus anchor serve`）不是受控成员 Relay**：它要服务浏览器网页节点的临时身份（不在名册里），所以不做名册准入，只按客户端限速（`crates/nexus-cli/src/anchor.rs`）。它只转发端到端加密数据；设备默认优先使用网络自有的成员中继作 home（R182），锚点中继作为兜底。
+
 端到端加密保护设备间业务内容，但 Relay 仍可能观察到连接双方标识、源地址、连接时间、流量大小和持续时间等元数据。Relay 不得获得设备间业务明文。
 
-生产环境默认要求 TLS。非 TLS Relay 仅允许通过 insecure = true 显式配置；CLI 和管理 UI 必须明确提示其元数据暴露风险，不能静默降级。Anchor 网页和 Passkey 入口继续要求 HTTPS；浏览器临时访客权限与设备 Relay 权限相互隔离。
+生产环境默认要求 TLS。非 TLS Relay 仅允许通过 insecure = true 显式配置（签名连接配置里的候选用 `insecure` 字段；`nexus daemon` 的 `--relay` / `--rendezvous` 用 `--insecure-relay` 开关）；CLI 和管理 UI 必须明确提示其元数据暴露风险，不能静默降级。唯一例外是回环地址（127.0.0.0/8、::1、localhost）上的 `http://`：流量不出本机，允许不带开关，但仍打印风险提示。Anchor 网页和 Passkey 入口继续要求 HTTPS；浏览器临时访客权限与设备 Relay 权限相互隔离。
 
 ### 3.4 CLI 与管理接口
 
@@ -249,9 +257,14 @@ Transit 发起权限与 Transit 服务权限分开管理：
 
 ~~~text
 nexus transit status
-nexus transit enable --max-connections <n> --max-bandwidth <rate>
+nexus transit enable [--max-connections <n>（默认 8，0 不限）] [--max-bandwidth <rate>] [--max-bytes <量>] [--max-duration <时长>]
 nexus transit disable
+nexus transit policy [--requests allow|deny] [--servers disabled|any|<设备,...>] [--deny <设备>] [--undeny <设备>]   # 管理设备
+nexus transit connect <目标> [--via <转接设备>]
+nexus transit reachability   # 全网可达性矩阵，仅管理设备
 ~~~
+
+参数名以 `nexus transit <子命令> --help` 为准。
 
 ### 6.4 Reachability Advertisement
 
@@ -274,10 +287,10 @@ nexus transit disable
 
 已知可达路径时，可以采用带短暂启动间隔的并发拨号，减少串行失败带来的建连等待。无论采用串行还是并发，最终都必须经过身份验证和策略授权。
 
-稳态路径选择复用 R108：
+稳态路径选择计划复用 R108（**尚未实现**，见 FEATURES R108 与 [#47](https://github.com/medivhc/nexus-next/issues/47)；当前直连/Relay 之间由 iroh 自身切换，Transit 由 R184 的自动转接规则建立）：
 
 - 对直连、Relay 和 Transit 路径测量 RTT、丢包和抖动。
-- 候选路径相对当前路径至少改善 15%，并持续 30 秒，才触发主动迁移。
+- 候选路径相对当前路径至少改善 15%，且当前路径已驻留满 30 秒，才触发主动迁移。
 - 当前路径失效时立即切换，不等待 30 秒。
 - Relay Pool 内部的 home-relay 选择由 iroh RelayMap 管理；R108 负责不同路径类型之间的选择，避免重复实现同一层的 Relay 选择器。
 - 直连恢复后，经过滞回确认再迁回直连，避免路径频繁抖动。

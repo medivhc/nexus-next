@@ -8,6 +8,8 @@ This phase adds the server-side session incarnation and an explicit native peer 
 
 ## Next boundary
 
+Status: items below are **not implemented yet** (planned). In particular, the shipped `Request::SessionAttachVerified { name, create, size, expected }` (19.20) carries no node identity field; item 2 describes a future request shape.
+
 1. The native-only peer request/response are appended and coexist with legacy attach; the compatibility test freezes their encoding. The first verified attach replies with the server-selected incarnation. Extend the local control transport separately so it can pass both the selected authenticated device ID and the incarnation to the client. Legacy peers remain manual attach only; on a peer that lacks this feature do not silently use name-based automatic reconnect.
 2. Exact attach requests carry a typed node identity (resolve directly, never interpreting it as a name alias), session name and expected incarnation. Before the server's atomic match, repeat the existing `term.session.attach` authorization checks; continue the original authorization guard throughout the new stream. The identity is not a credential. Test denial/revocation independently of the incarnation match.
 3. Retrying must never resend, buffer or reuse old input, and must stop on explicit cancellation, revocation, mismatch, exit or host restart. Only transient transport errors trigger bounded retries. Do not call this preservation of the original QUIC connection.

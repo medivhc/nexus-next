@@ -6,7 +6,9 @@ M7.1 起，同一协议主版本内的任何两个版本互相连得上（R65）
 
 - **主版本** `WIRE_VERSION`（`crates/nexus-wire/src/lib.rs`，现在是 19）：变了就互不兼容。
   连接的协议名（ALPN，`crates/nexus-fabric/src/lib.rs` 的 `Proto::alpn`）也一起改，旧版本的设备根本连不上，
-  而不是连上之后读到看不懂的数据。
+  而不是连上之后读到看不懂的数据。现在的 ALPN：`nexus/rpc/5`（设备间请求）、`nexus/join/5`（加入）、`nexus/web/4`（网页节点）。
+  另有不随主版本变的辅助 ALPN：`nexus/transit/1`（Peer Transit 转接控制，见 19.11）、`nexus/relay-probe/1`（成员中继探测准入，
+  `crates/nexus-fabric-iroh/src/pool.rs`）。
 - **次版本** `WIRE_MINOR`：同一主版本内单调增加，只能**增加**东西。
   19.1（M8.3）：加了 `HardwareList`、`HardwareCapture` 请求和回应。
   19.2（M9.1）：加了临时分享的 `Share*` 请求和回应。
@@ -31,10 +33,15 @@ M7.1 起，同一协议主版本内的任何两个版本互相连得上（R65）
   经 LAN Gateway 入网的 `GatewayJoin`/`JoinPending`/`JoinForward`），以及本机控制通道的 `CtlRequest::Connectivity`。
   签名用新的用途标签 `nexus/v1/connectivity-config`、`transit-capability`、`reachability`。
   转接在 iroh 上是自定义传输（ALPN `nexus/transit/1`），A–C 之间仍是端到端的 QUIC 连接。
+  `nexus/transit/1` 的帧是 2 字节长度 + 1 字节种类 + 32 字节对端 + 负载；种类 0 `FORWARD`（端点 → 转接节点，转给对端）、
+  1 `DELIVER`（转接节点 → 端点，来自对端）、2 `HELLO`（建立转接会话）（`crates/nexus-fabric-iroh/src/transit.rs`）。
   R183 起（不改 `WIRE_MINOR`、不改 `nexus-wire`）：`nexus/transit/1` 的帧（2 字节长度 + 1 字节种类 + 32 字节对端 + 负载）加种类 3
-  `UDP_OFFER`（转接节点 → 端点；负载 = 会话号 8 + 会话密钥 32 + 方向 1 + 地址个数 1 + 每个地址〔族 4/6、IP、端口 2〕），旧版本按未知种类忽略。
+  `UDP_OFFER`（转接节点 → 端点；负载 = 会话号 8 + **本方向**密钥 32 + 方向 1 + 地址个数 1（最多 8）+ 每个地址〔族 4/6、IP、端口 2〕），旧版本按未知种类忽略。
   端点随后经 UDP 与转接节点交换 `魔数 0xA7 | 种类(DATA 0/BIND 1/BIND_ACK 2) | 方向 | 会话号 8 | 校验 8 | 负载`，
-  校验 = `BLAKE3-keyed(会话密钥, 魔数‖种类‖方向‖会话号‖负载)` 前 8 字节；UDP 转接路径是 iroh 自定义传输 `0x6e787475`。
+  校验 = `BLAKE3-keyed(方向密钥, 魔数‖种类‖方向‖会话号‖负载)` 前 8 字节。方向密钥 = `BLAKE3-derive_key("nexus transit udp v1 requester" 或 "… target", 会话主密钥)`：
+  每次授权一把主密钥，留在转接节点；每个端点只拿到自己方向的那把，转接节点验过校验后用另一侧的方向密钥重签再转出（负载不变）。
+  `BIND` 的负载是 8 字节递增计数（防重放改地址），`BIND_ACK` 原样带回。UDP 转接路径是 iroh 自定义传输 `0x6e787475`
+  （`crates/nexus-fabric-iroh/src/transit_udp.rs`）。
   旧设备不认识这些请求，回应 `UnsupportedVersion`；连接配置推送失败的设备上线后会向管理设备补拉。
   19.12（R148）：加了节点自述的补充 `NodeProfile` 请求和回应（同机归属、运行时能力标签，授权同 `NodeInfo`），
   不进名册、不签名。`nexus ls` 在 `NodeInfo` 成功后再问它；旧设备回应 `UnsupportedVersion` 时同机与能力显示为未知。
@@ -46,6 +53,7 @@ M7.1 起，同一协议主版本内的任何两个版本互相连得上（R65）
   目标只对协议 ≥ 19.13 的管理节点声明 `AppDomainRoutes`（旧管理节点解不了这个变体）；管理节点预检带交叉规则的策略前先读能力，没有时说明升级哪台设备。
   19.14（R154）：远程管理只读状态 `ManagedRequest::GetState` 新增视图 `StateView::Runtime` 与回应 `ManagedState::Runtime`（常驻程序启动参数摘要、待重启标记，
   敏感值在目标上脱敏；授权 `read-diagnostics`），都追加在嵌套枚举末尾，网页节点同样编译。旧目标回应 `UnsupportedVersion`。
+  19.15（R188）、19.17（R159）见下文「各次版本的细节」；19.16 未使用。
   19.18（R160、R161）：临时分享目标 `ShareTarget` 末尾追加 `Tcp { name, proto, view_only }`（非 HTTP 的 TCP 服务分享），
   访客仍用 `ShareServiceConnect { token }` 连接（不加 `Request` 变体，网页节点的序号不受影响）。19.17 及更早的访客/设备解不了
   这个变体：访客打开这类分享得到“对方版本较新，请升级本机”的说明。只读 VNC 分享由分享设备过滤访客的 RFB 输入，线上格式不变。
@@ -141,9 +149,28 @@ M7.1 起，同一协议主版本内的任何两个版本互相连得上（R65）
 （`crates/nexus-sys-real/tests/holder_compat.rs`）。连上时持有进程先发 `Hello { version }`；
 `HOLDER_VERSION` 不同时常驻程序不接管这个会话（它照常运行，`session ls` 里看不到）。
 
-### 19.15：普通入网审批员收件箱
+## 各次版本的细节
 
-原生端在请求/响应末尾追加 EnrollmentApproverInbox。签发方只允许当前名册中仍持有本机签发的有效设备授权的成员读取；不返回 SAS、邀请秘密、地址提示或完整历史。该请求没有批准或签发作用，旧端仍按原协议与不支持的请求处理。
+按次版本排列；上面「版本」一节只列到 19.23 的摘要。
+
+### 19.15：普通入网审批员收件箱与签名投票（R188）
+
+原生端在请求/回应末尾追加（都 `#[cfg(not(target_arch = "wasm32"))]`）：
+
+- `Request::EnrollmentApproverInbox` → `Response::EnrollmentApproverInbox(EnrollmentApproverInbox)`：只读。签发方只允许当前名册中仍持有本机签发的有效「普通设备入网审批」授权的成员读取；不返回 SAS、邀请秘密、地址提示或完整历史。
+- `Request::EnrollmentApproverDecide(SignedEnrollmentApproverVote)` → `Response::EnrollmentApproverDecided { request_id, roster_version, delivered }`：**能推进入网裁决**。获授权的手机在核对完整 SAS 后签名批准或拒绝；签发方核验授权仍有效且属于这台投票设备、申请仍待处理且未过期、授权与投票签名完整（批准时还核验 SAS 证明）后，才由签发方自己签发成员授权与新名册（批准时 `roster_version` 为新名册版本），`delivered` 表示裁决已成功送出给申请方（经发现服务）。投票本身不是成员授权。
+
+旧端仍按原协议与不支持的请求处理（`UnsupportedVersion`）。编码见 `crates/nexus-wire/tests/fixtures/19.15.txt`。
+本机控制通道追加 `CtlRequest::EnrollmentApproverManage`、`EnrollmentApproverReadInbox`、`EnrollmentApproverSubmit`。
+
+### 19.17：多端口服务组（R159）
+
+请求末尾追加 `SvcGroups`（授权同 `SvcList`，即 `node.info`；回应 `SvcGroups(Vec<ServiceGroupInfo>)`，只含调用者有 `svc.connect@<设备>/svc/<组>` 的组，不含发布方本机地址）、
+`SvcGroupConnect { name, port }` 与 `SvcGroupDatagram { name, port }`（授权 `svc.connect@<设备>/svc/<组>`，与同名服务共用名字空间；端口或协议不在组里回 `NotFound`；
+之后的流分别与 `SvcConnect`、`SvcDatagram` 相同）。三者与回应都 `#[cfg(not(target_arch = "wasm32"))]`。
+旧设备回应 `UnsupportedVersion`：使用方说明“对方版本较旧，不支持多端口服务组，请升级对方”，不退回任何放行方式。
+本机控制通道追加 `CtlRequest::PublishGroup`、`ServiceGroups`、`ConnectGroup`，`CtlResponse::ServiceGroups`，`RouteExplanation::Device`。
+（19.16 未使用：原留给 #141，合并时改为 19.20。）
 
 ### 19.24：手机传感器（R141）
 
@@ -229,13 +256,3 @@ M7.1 起，同一协议主版本内的任何两个版本互相连得上（R65）
   交给这把通行密钥有审批授权的设备，页面不保存。一个订阅只能绑定一个 `applicationServerKey` 而它要登记到多台设备，这样不需要网络级共享私钥，
   也不需要先向某台设备要公钥；拿到私钥的设备本来就能向这个订阅推送。推送服务只看到密文、这个订阅自己的 VAPID 公钥和推送地址的源。
 - 旧设备回应 `UnsupportedVersion`：网页显示“版本较旧”。新增 fixtures `19.28.txt`。
-
-### 19.17：多端口服务组（R159）
-
-请求末尾追加 `SvcGroups`（授权同 `SvcList`，即 `node.info`；回应 `SvcGroups(Vec<ServiceGroupInfo>)`，只含调用者有 `svc.connect@<设备>/svc/<组>` 的组，不含发布方本机地址）、
-`SvcGroupConnect { name, port }` 与 `SvcGroupDatagram { name, port }`（授权 `svc.connect@<设备>/svc/<组>`，与同名服务共用名字空间；端口或协议不在组里回 `NotFound`；
-之后的流分别与 `SvcConnect`、`SvcDatagram` 相同）。三者与回应都 `#[cfg(not(target_arch = "wasm32"))]`。
-旧设备回应 `UnsupportedVersion`：使用方说明“对方版本较旧，不支持多端口服务组，请升级对方”，不退回任何放行方式。
-本机控制通道追加 `CtlRequest::PublishGroup`、`ServiceGroups`、`ConnectGroup`，`CtlResponse::ServiceGroups`，`RouteExplanation::Device`。
-（19.16 未使用：原留给 #141，合并时改为 19.20。）
-

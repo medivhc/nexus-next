@@ -123,7 +123,7 @@ flowchart TB
   - 授权检查：与 `Request::ExitConnect` 完全一致——要求 `net.exit@<device>/exit` 能力，且目标节点 `exit_enabled == true`，所有连接写入审计日志。
 - 出口端处理（`nexus-runtime::serve_exit_datagram`）：
   1. 解析 `target`（`Host::Ip` 或经出口侧 `system.resolve` 解析 `Host::Name`）。
-  2. **安全过滤**：剔除所有 `is_own_address(&ip)`（`127.0.0.0/8`、`::1`、`0.0.0.0`、`::`）；若过滤后为空，返回 `ErrorCode::Denied`（「出口不连本机地址」）。
+  2. **安全过滤**：剔除所有 `is_own_address(&ip)`（回环、未指定地址、链路本地地址〔含 `169.254.169.254` 云元数据〕、IPv4 映射的 IPv6 地址按 IPv4 判断，以及出口机网卡上的本机地址）；若过滤后为空，返回 `ErrorCode::Denied`（「出口不连本机地址」）。
   3. 调用 `system.udp_connect(SocketAddr::new(ip, target.port))` 建立 UDP 套接字。
   4. 回复 `Response::Ok`，通过既有 `datagrams::relay` 进行 2 字节长度前缀的双向数据报转发（带 60 秒空闲回收，复用 R91 帧格式）。
 - 客户端处理（`nexus-runtime::serve_tun_udp`）：
@@ -164,8 +164,8 @@ flowchart TB
 ## 4. 安全与回退设计
 
 1. **防 VPN 环路**：无论用户如何编辑应用绕过列表，`link.bewith.nexus` 始终位于 `disallowed_packages` 中。
-2. **防出口 SSRF / 本机访问**：`serve_exit_datagram` 与 `serve_exit` 共享 `is_own_address` 校验，禁止任何远程节点借出口访问出口机 `127.0.0.0/8` / `::1` / `0.0.0.0`。
-3. **防非授权直连泄露**：`serve_tun_udp` 对 `Reject` 与暂不支持 UDP 的 `Socks5` 上游直接丢弃，不降级直连；Clash 导入对未映射节点组跳过而非改写为 `DIRECT`。
+2. **防出口 SSRF / 本机访问**：`serve_exit_datagram` 与 `serve_exit` 共享 `is_own_address` 校验，禁止任何远程节点借出口访问出口机的回环、未指定、链路本地（含云元数据地址）和本机网卡地址（IPv4 映射地址按 IPv4 判断）。
+3. **防非授权直连泄露**：`serve_tun_udp` 对 `Reject` 直接丢弃，不降级直连；`Socks5` 上游的 UDP 自 R111 起经代理的 `UDP ASSOCIATE` 转发（`crates/nexus-runtime/src/proxy_udp.rs`），代理不支持或失败时同样丢弃、不改直连；Clash 导入对未映射节点组跳过而非改写为 `DIRECT`。
 4. **快速回退**：
    - 规则层面：`nexus route rollback` 原子恢复 LKG 快照。
    - 手机网络层面：应用内点击「停止 VPN」或 `am start ... --es action stop` 立即释放 TUN 与全部 `NetworkCallback`，恢复手机原有网络或原 Clash/EasyTier VPN（无需卸载原软件）。
