@@ -1,6 +1,6 @@
 # Product V1：跨平台服务网络的诊断与产品化开发方案
 
-> 2026-11-30；状态：**规划 / 待实现**。需求定义和状态以 [FEATURES.md](../../FEATURES.md) 的 R119–R121 为准；本文件给出问题、技术方案、可执行的仿真/模拟器/VPS 验收与交付顺序。关联 [#62](https://github.com/medivhc/nexus-next/issues/62)（产品化）及 [#47](https://github.com/medivhc/nexus-next/issues/47)（出口/选路）。**本 PR 不要求、也不安排实体手机或用户设备测试，完成门槛仅由现有可用环境承担；文档规划不是代码实现或测试通过的证明。**
+> 2026-11-30；状态：**已实现**（R119–R121 已由 [PR #65](https://github.com/medivhc/nexus-next/pull/65) 合入 `main`；本文件保留原规划，环境结果见 [验收记录](Product-v1-acceptance.md)）。需求定义和状态以 [FEATURES.md](../../FEATURES.md) 的 R119–R121 为准；本文件给出问题、技术方案、可执行的仿真/模拟器/VPS 验收与交付顺序。关联 [#62](https://github.com/medivhc/nexus-next/issues/62)（产品化）及 [#47](https://github.com/medivhc/nexus-next/issues/47)（出口/选路）。**本 PR 不要求、也不安排实体手机或用户设备测试，完成门槛仅由现有可用环境承担；文档规划不是代码实现或测试通过的证明。**
 
 ## 1. 产品目标及非目标
 

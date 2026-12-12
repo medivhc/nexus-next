@@ -132,6 +132,7 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    // covers: R189
     #[tokio::test]
     async fn rejects_wrong_credential_then_accepts_owner() {
         let dir = tempfile::tempdir().unwrap();

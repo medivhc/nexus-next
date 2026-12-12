@@ -42,7 +42,7 @@ C 的关键约束：
 ### 诊断
 
 - `nexus route explain <设备>.internal:<端口>`：向对方问一次可见的组，说明这个端口的 TCP / UDP 分别属于哪个组（放行）或不在任何对本机开放的组里（拒绝），并列出对本机开放的组和端口；对方离线或版本较旧时如实说明，不猜测。`--json` 给 `outbound`（`nexus` / `reject` / `unknown`）、`device`、`port`、`tcp_group`、`udp_group`、`groups`、`error`。
-- 连接记录（`nexus flows` / R106）：组外端口记 `device_port_not_published`；授权被拒记 `authorization_denied`；对方版本旧记失败原因。发布方的审计（`nexus audit`）每条连接一条 `svc.connect <设备>/svc/<组>`。
+- 连接记录（`nexus flow ls` / R106）：组外端口记 `device_port_not_published`；授权被拒记 `authorization_denied`；对方版本旧记失败原因。发布方的审计（`nexus audit`）每条连接一条 `svc.connect <设备>/svc/<组>`。
 - DNS 探测（R155）：`<设备>.internal` 的路由判定为 `device`，A 为临时地址；Android 诊断页的结论为 `device_address_ok`，并提示“端口由对方用 `nexus publish <组> --ports` 发布，未发布的端口会被拒绝”。
 
 ### 协议（19.17）

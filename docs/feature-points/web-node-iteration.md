@@ -50,9 +50,9 @@
 
 未覆盖与差异：
 
-- agent 建立的会话标“agent”：线上 `SessionInfo` 只有 name、clients、created_at、size，没有建立者；按约定不改协议，页面与视图模型已支持可选 `agent` 字段，当前不会出现标签。F170-1 的 agent 标注 `NOT_RUN`，需另立协议改动。
+- agent 建立的会话标“agent”：线上 `SessionInfo` 只有 name、clients、created_at、size，没有建立者；按约定不改协议，页面与视图模型已支持可选 `agent` 字段，当前不会出现标签。F170-1 的 agent 标注未实现（FEATURES 中 R170 因此标为部分实现），需另立协议改动。
 - 真实手机软键盘（iOS Safari、Android Chrome）、输入法组合输入与长按粘贴 `NOT_RUN`；上面的键盘为无头浏览器里的视口模拟。
-- 收件箱只读查看（R171）尚未实现；只读终端不挂辅助键的约定：调用方不调用 `mountKeyBar`，或以 `shouldShowKeyBar({ readOnly: true })` 判定。
+- 收件箱只读查看在本节写成时尚未实现，后来随 R171 实现（见下节）；只读终端不挂辅助键的约定：调用方不调用 `mountKeyBar`，或以 `shouldShowKeyBar({ readOnly: true })` 判定。
 
 ### R171（基线 `8959f24`，云端 Linux 容器，2026-12-09）
 

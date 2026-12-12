@@ -4,7 +4,7 @@
 
 ## 需求与开发验收追踪（2026-12-01）
 
-以 [FEATURES.md](../FEATURES.md) 的 R 编号作为权威需求身份；[需求追踪矩阵](requirements-matrix.md) 同步 **123 条需求**、Issue、PR 与环境证据（基线 `main@c150f07`）。Product V1 的 R119–R121 已在 [PR #65](https://github.com/medivhc/nexus-next/pull/65) 合入 `main`，环境验证见 [验收记录](feature-points/Product-v1-acceptance.md)。设备审批入网与发现服务 R122–R123（设计见 [PR #66](https://github.com/medivhc/nexus-next/pull/66)）已在 [PR #67](https://github.com/medivhc/nexus-next/pull/67) 合入 `main` 且全量 CI 绿灯，环境验证见 [规格与验收](feature-points/device-enrollment-discovery.md)（**官方生产托管发现服务尚未部署**）。现阶段以 Linux netns/veth/tc、Docker 容器、redroid、AOSP emulator、GitHub runner、headless Chromium 与可选 VPS 做自动化验收，**真机硬件与生产托管发现服务仍为独立待验项**。R95–R99 的审批能力已实现，见 [#51](https://github.com/medivhc/nexus-next/issues/51)；[PR #46](https://github.com/medivhc/nexus-next/pull/46) 的 AOSP 双应用模拟器回归已合入，复用而非重复构建测试工具。
+以 [FEATURES.md](../FEATURES.md) 的 R 编号作为权威需求身份；[需求追踪矩阵](requirements-matrix.md) 同步各 R 编号的 Issue、PR 与环境证据（2026-12-12 校正时共 190 条需求，其中 4 条部分实现；以 FEATURES.md 为准）。Product V1 的 R119–R121 已在 [PR #65](https://github.com/medivhc/nexus-next/pull/65) 合入 `main`，环境验证见 [验收记录](feature-points/Product-v1-acceptance.md)。设备审批入网与发现服务 R122–R123（设计见 [PR #66](https://github.com/medivhc/nexus-next/pull/66)）已在 [PR #67](https://github.com/medivhc/nexus-next/pull/67) 合入 `main` 且全量 CI 绿灯，环境验证见 [规格与验收](feature-points/device-enrollment-discovery.md)（**官方生产托管发现服务尚未部署**）。现阶段以 Linux netns/veth/tc、Docker 容器、redroid、AOSP emulator、GitHub runner、headless Chromium 与可选 VPS 做自动化验收，**真机硬件与生产托管发现服务仍为独立待验项**。R95–R99 的审批能力已实现，见 [#51](https://github.com/medivhc/nexus-next/issues/51)；[PR #46](https://github.com/medivhc/nexus-next/pull/46) 的 AOSP 双应用模拟器回归已合入，复用而非重复构建测试工具。
 
 ## 审批入网与发现服务（R122–R123，已合入）
 
@@ -42,17 +42,17 @@ R142 在统一路由决策链引入默认公网出站与独立精简 `clash-rs`�
 2026-11-25：阶段 7 除 M7.0 外完成（R65–R69），阶段 8、9 完成（R70–R74），下面的差距表里只剩第一行和最后一行的远程桌面。
 所有测试都在同一台机器上（回环地址、网络命名空间、仿真）。
 
-和产品文档对照，差距按影响排序：
+和产品文档对照，差距按影响排序（2026-11-21 的快照；“现状”列已于 2026-12-12 按当时代码更新，保留作历史）：
 
 | 差距 | 产品文档 | 现状 |
 | --- | --- | --- |
-| 没有在真实的跨网络设备上用过 | 第 13 节「上手」「连接」指标 | 只有 `docs/real-network-check.md` 的清单 |
-| 升级要所有设备一起换 | 11：「不同时升级所有节点，相邻版本必须能互通」 | 每次协议变化 wire 版本 +1，版本不同就拒绝 |
-| 常驻程序重启，终端会话就没了 | 7.1：会话由独立的持有进程管理；11：「升级不中断终端会话」 | 会话在常驻程序进程里 |
-| 没有升级和回滚 | 11：「升级失败自动回滚」 | 手动换二进制 |
-| 网页节点只有终端 | 7.3：文件浏览、打开已发布的网页服务 | 终端和状态 |
-| 没有 `nexus open` | 4.1：`nexus open home/web` | 要 `connect --listen` 再开浏览器 |
-| 临时分享、凭据、硬件能力、远程桌面 | 7.4、7.5、9 | 都没做 |
+| 没有在真实的跨网络设备上用过 | 第 13 节「上手」「连接」指标 | 部分解决：跨网络 runner 实测见 `docs/real-network-check.md`（R27）；家庭网络、蜂窝真机仍待验 |
+| 升级要所有设备一起换 | 11：「不同时升级所有节点，相邻版本必须能互通」 | 已解决（M7.1，R65：主版本内只加不改，次版本互通） |
+| 常驻程序重启，终端会话就没了 | 7.1：会话由独立的持有进程管理；11：「升级不中断终端会话」 | 已解决（R66） |
+| 没有升级和回滚 | 11：「升级失败自动回滚」 | 已解决（R67、R68） |
+| 网页节点只有终端 | 7.3：文件浏览、打开已发布的网页服务 | 已解决（M8：浏览工作区、打开网页服务） |
+| 没有 `nexus open` | 4.1：`nexus open home/web` | 已解决（`nexus open`，R69） |
+| 临时分享、凭据、硬件能力、远程桌面 | 7.4、7.5、9 | 已解决（M8 硬件能力、M9 临时分享与 Vault、M11.1 远程桌面） |
 
 ## 阶段 7：日常可用（先做）
 
@@ -130,8 +130,8 @@ M7.1 要先定下兼容规则：请求和回应带能力列表或可忽略的扩
 | N0（完成） | 对照现有代码核实差距（路由、出口、完整节点、Android 单 VPN、多路径） |
 | N1（完成） | 精确域名规则与规则审计（R100）、Clash / Mihomo 规则导入与回滚（R101）、经出口转发公网 UDP（R102，协议 19.6）、Android 按应用绕过（R103） |
 | N2（完成） | Android 电源模式，默认不保持蜂窝网络，一键停止（R104）；耗电对比待真机实测 |
-| N3（完成） | DNS 改写与过滤（R105）、脱敏连接记录（R106）（`docs/feature-points/N3.md`）；N3.1 出口的地域与固定约束接入运行时（R107，`docs/feature-points/N3.1.md`，`crates/nexus-cli/tests/exit_policy.rs`） |
-| N5（完成） | 按实测自适应选路（R108）：N5 纯逻辑，N5.1 接入运行时（`docs/feature-points/N5.md`、`N5.1.md`、`tools/adaptive_netem.py` 弱网实测通过） |
+| N3（完成；R107 的运行时闭环与无真机安全 E2E 仍在 [#47](https://github.com/medivhc/nexus-next/issues/47)） | DNS 改写与过滤（R105）、脱敏连接记录（R106）（`docs/feature-points/N3.md`）；N3.1 出口的地域与固定约束接入运行时（R107，`docs/feature-points/N3.1.md`，`crates/nexus-cli/tests/exit_policy.rs`） |
+| N5（部分完成） | 按实测自适应选路（R108）：N5 纯逻辑，N5.1 接入运行时，只在直连与所列出口之间选；在 R107 出口约束之内只换路径的选路未实现（[#47](https://github.com/medivhc/nexus-next/issues/47)）（`docs/feature-points/N5.md`、`N5.1.md`、`tools/adaptive_netem.py` 弱网实测通过） |
 | N6（完成） | 显式 HTTP 代理的调试改写（R109）、agent 只读的网络诊断与策略模拟（R110）（`docs/feature-points/N6.md`） |
 
 ## 建议的顺序
