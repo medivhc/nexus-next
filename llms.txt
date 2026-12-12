@@ -9,7 +9,7 @@
 
 ## 使用
 
-- [用户手册](https://github.com/medivhc/nexus-next/blob/main/docs/manual.md): 概念、所有命令、排查与退出码
+- [用户手册](https://github.com/medivhc/nexus-next/blob/main/docs/manual.md): 概念、按功能的命令参考、环境变量、排查与退出码
 - [Android](https://github.com/medivhc/nexus-next/blob/main/docs/android.md): 应用的安装、加入与自动化参数
 
 ## 开发

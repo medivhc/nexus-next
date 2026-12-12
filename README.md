@@ -7,7 +7,7 @@
 
 ## 现在能做什么
 
-`FEATURES.md` 中已登记的 **137 条需求**（R00–R112、R114–R135、R142–R143；R113 未使用，R136–R141 为在途 PR #78 预留）均已实现并有自动化测试覆盖，已合入 `main`：
+`FEATURES.md` 登记的需求（编号 R00 起连续编排，R113 未使用）及每条的实现状态以该文件为准；下表按阶段概括已合入 `main` 的功能，逐条与自动化测试覆盖见 `FEATURES.md` 和 [需求追踪矩阵](docs/requirements-matrix.md)：
 
 | 阶段 / 里程碑 | 内容 |
 | --- | --- |
@@ -25,6 +25,7 @@
 | N1–N6 | 精确域名规则与审计、Clash/Mihomo 导入与回滚、经出口/SOCKS5 转发公网 UDP、Android 按应用绕过/按应用出口与电源模式、DNS 改写与脱敏连接记录、固定地域/出口约束（R107）、按实测自适应选路（R108）、HTTP 调试与 agent 只读网络诊断 |
 | Product V1 | 已发布服务可达性与首字节延迟检查（R119）、单条连接的规则/出口/路径追溯（R120）、跨平台本机管理界面 `apps/nexus-management`（R121，Linux / Windows / Android 复用） |
 | 审批入网与发现 | 设备主动提交 PoP 申请 + 8 位 SAS 校验 + 管理员审批自动入网与五态/审计（R122，保留 R62/R63 长短码）；官方兼容托管模式与用户自建发现服务及迁移（R123，同端口兼容 `/pkarr/*`） |
+| R124 及以后 | 跨节点管理与策略下发、连通性韧性（中继候选池、成员中继、Peer Transit、LAN Gateway、转接 UDP 数据面）、本地代理引擎、手机 Agent 增强（推送唤醒、本人签名审批与 Vault 签名释放、`ask_human`、收件箱、手机传感器）、恢复码抄写校验与门限分片、daemon 保活安装、端口组、临时分享 VNC/SSH 等；逐条见 `FEATURES.md` |
 
 **当前仍未覆盖的环境与边界（诚实标注）：**
 - **官方生产托管发现服务尚未部署**（`official_default_deployed: false`）；R122/R123 当前使用自建或托管兼容实例验证（见 [自建发现服务指南](docs/discovery-self-hosted.md)）。
@@ -57,10 +58,10 @@ nexus ssh-config >> ~/.ssh/config        # 之后 ssh/scp/git 用 home.nexus
 
 | 文档 | 内容 |
 | --- | --- |
-| [docs/manual.md](docs/manual.md) | 用户手册：怎么工作、从零开始的三台设备、所有命令、维护和排查 |
+| [docs/manual.md](docs/manual.md) | 用户手册：怎么工作、从零开始的三台设备、按功能的命令参考、环境变量、维护和排查 |
 | [docs/install-for-agents.md](docs/install-for-agents.md) | 给 AI agent 的安装手册：各系统的下载→校验→安装→常驻→建网/加入→验证，含失败分支与需要本人的步骤 |
-| [FEATURES.md](FEATURES.md) | 需求（共 137 条：R00–R112、R114–R135、R142–R143）和权威实现状态 |
-| [docs/requirements-matrix.md](docs/requirements-matrix.md) | 137 条需求的 Issue、PR 和环境验收追踪快照 |
+| [FEATURES.md](FEATURES.md) | 全部需求（R 编号）和权威实现状态 |
+| [docs/requirements-matrix.md](docs/requirements-matrix.md) | 各条需求的 Issue、PR 和环境验收追踪快照 |
 | [apps/nexus-management/README.md](apps/nexus-management/README.md) | 跨平台本机管理界面（桌面 Tauri 与 Android WebView，含设备/服务/入网审批/连接/规则） |
 | [docs/discovery-self-hosted.md](docs/discovery-self-hosted.md) | 自建发现服务部署（Docker Compose / CLI）、TLS 反代与迁移指南（R123） |
 | [docs/anchor.md](docs/anchor.md) | 在 VPS 上部署锚点 |
@@ -76,7 +77,7 @@ nexus ssh-config >> ~/.ssh/config        # 之后 ssh/scp/git 用 home.nexus
 
 ## 升级兼容性
 
-当前协议：主版本 19、次版本 9（连接的协议名 `nexus/rpc/5`、`nexus/join/5`、`nexus/web/4`）。
+协议版本见 `crates/nexus-wire/src/lib.rs` 的 `WIRE_VERSION`（主版本）和 `WIRE_MINOR`（次版本），写这段时是 19.28；连接的协议名是 `nexus/rpc/5`、`nexus/join/5`、`nexus/web/4`。
 同一主版本内新旧版本互通，设备可以一台一台升级；改协议的规则见 [docs/protocol.md](docs/protocol.md)。
 升级保留已有的设备密钥、名册和工作区，浏览器需要重新登录。
 
