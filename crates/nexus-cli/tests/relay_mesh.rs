@@ -343,3 +343,33 @@ scenario! {
         assert_eq!(st["Transit"]["admin_authorized"], false, "{st}");
     },
 }
+
+scenario! {
+    name: lan_relay_candidates_are_listed_but_not_dialed_outside_their_subnet,
+    covers: "R131",
+    nodes: ["laptop", "home"],
+    real: (pending "真实后端的 relay add 要探测真实中继"),
+    run: |w: World| async move {
+        w.network("laptop", &["home"]).await;
+        w.cli_ok("laptop", &["relay", "add", "https://relay-wan.example.net", "--id", "wan"]).await;
+        let v = w.cli_ok("laptop", &["relay", "add", "http://192.168.7.2:3340", "--id", "lan", "--insecure", "--lan", "192.168.7.0/24"]).await;
+        assert_eq!(v["Changed"]["pushed"], 1, "LAN 候选和其他候选一样下发给成员：{v}");
+
+        // 管理设备和成员都不在 192.168.7.0/24：列出来，但标为不可拨号并说明原因；广域网候选不受影响。
+        for node in ["laptop", "home"] {
+            let list = w.cli_ok(node, &["relay", "ls"]).await;
+            let relays = list["Relays"].as_array().expect("Relays 应当是数组");
+            let find = |id: &str| relays.iter().find(|r| r["id"] == id).cloned().unwrap_or_else(|| panic!("{node} 上应当有候选 {id}：{list}"));
+            let lan = find("lan");
+            assert_eq!(lan["scope"], "Lan", "{lan}");
+            assert_eq!(lan["source"], "config", "{lan}");
+            assert_eq!(lan["dialable"], false, "{node} 不在网段里，不应拨 LAN 候选：{lan}");
+            let why = lan["excluded"].as_str().unwrap_or_else(|| panic!("不可拨号要说明原因：{lan}"));
+            assert!(why.contains("192.168.7.0/24"), "原因要写出网段：{why}");
+            assert_ne!(lan["connected"], true, "{lan}");
+            let wan = find("wan");
+            assert_eq!(wan["dialable"], true, "{wan}");
+            assert!(wan["excluded"].is_null(), "{wan}");
+        }
+    },
+}

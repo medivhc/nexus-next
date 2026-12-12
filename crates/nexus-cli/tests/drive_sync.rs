@@ -197,3 +197,71 @@ scenario! {
         assert!(audit["events"].as_array().unwrap().iter().any(|e| e["capability"] == "drive.write" && e["resource"] == "anchor/drive/work"), "{audit}");
     },
 }
+
+/// 工作区某个目录下的条目：(名字, 类型)，按名字排序。
+async fn entries(w: &World, node: &str, path: &str) -> Vec<(String, String)> {
+    let v = w.cli_ok(node, &["drive", "ls", path]).await;
+    let mut out: Vec<(String, String)> = v["entries"]
+        .as_array()
+        .unwrap_or_else(|| panic!("ls {path} 应当返回 entries：{v}"))
+        .iter()
+        .map(|e| (e["name"].as_str().unwrap().to_string(), e["kind"].as_str().unwrap().to_string()))
+        .collect();
+    out.sort();
+    out
+}
+
+/// 在工作区里留下一个空目录：命令行没有 mkdir，放一个文件再删掉，目录留下。
+async fn empty_dir(w: &World, node: &str, ws: &str, dir: &str) {
+    let file = format!("{ws}:/{dir}/.placeholder");
+    w.cli_with_stdin(node, &["drive", "put", &file, "--json"], b"x").await;
+    w.cli_ok(node, &["drive", "rm", &file]).await;
+}
+
+scenario! {
+    name: merging_diverged_heads_keeps_empty_directories,
+    covers: "R92",
+    nodes: ["laptop", "anchor", "desktop"],
+    real: yes,
+    run: |w: World| async move {
+        setup(&w).await;
+        w.cli_ok("laptop", &["drive", "create", "work"]).await;
+        for d in ["keep", "gone", "fill"] {
+            empty_dir(&w, "laptop", "work", d).await;
+        }
+        w.cli_with_stdin("laptop", &["drive", "put", "work:/readme.txt", "--json"], b"base").await;
+        w.cli_ok("laptop", &["drive", "commit", "work", "-m", "base"]).await;
+        assert_eq!(w.cli_ok("desktop", &["drive", "sync", "work"]).await["state"], "pulled");
+        let dir = |n: &str| (n.to_string(), "dir".to_string());
+        let file = |n: &str| (n.to_string(), "file".to_string());
+        assert_eq!(entries(&w, "desktop", "work:/").await, vec![dir("fill"), dir("gone"), dir("keep"), file("readme.txt")], "空目录随提交同步");
+
+        // laptop：新建空目录 mine，删掉空目录 gone，往空目录 fill 里放文件。
+        empty_dir(&w, "laptop", "work", "mine").await;
+        w.cli_ok("laptop", &["drive", "rm", "-r", "work:/gone"]).await;
+        w.cli_with_stdin("laptop", &["drive", "put", "work:/fill/new.txt", "--json"], b"o").await;
+        assert_eq!(w.cli_ok("laptop", &["drive", "commit", "work", "-m", "laptop"]).await["sync"]["state"], "pushed");
+
+        // desktop：同时新建空目录 theirs，也改一个文件。
+        // （只新建空目录时 commit 报「没有可提交的改动」，所以带上一个文件改动。）
+        empty_dir(&w, "desktop", "work", "theirs").await;
+        w.cli_with_stdin("desktop", &["drive", "put", "work:/desk.txt", "--json"], b"d").await;
+        let desk = w.cli_ok("desktop", &["drive", "commit", "work", "-m", "desktop"]).await;
+        assert_eq!(desk["sync"]["state"], "diverged", "{desk}");
+        assert_eq!(w.cli_ok("desktop", &["drive", "sync", "work"]).await["state"], "diverged");
+
+        let m = w.cli_ok("desktop", &["drive", "merge", "work"]).await;
+        assert_eq!(m["conflicts"], serde_json::json!([]), "只有目录变化，不应有冲突：{m}");
+        assert_eq!(m["sync"]["state"], "pushed", "{m}");
+        let want = vec![file("desk.txt"), dir("fill"), dir("keep"), dir("mine"), file("readme.txt"), dir("theirs")];
+        assert_eq!(entries(&w, "desktop", "work:/").await, want, "一边新建的空目录在、一边删掉的不在、没人动的还在");
+        assert_eq!(entries(&w, "desktop", "work:/fill").await, vec![file("new.txt")], "放进了文件的目录随文件存在");
+        for d in ["keep", "mine", "theirs"] {
+            assert_eq!(entries(&w, "desktop", &format!("work:/{d}")).await, Vec::<(String, String)>::new(), "{d} 仍是空目录");
+        }
+
+        // 另一台设备同步到合并结果，看到同样的目录。
+        assert_eq!(w.cli_ok("laptop", &["drive", "sync", "work"]).await["state"], "pulled");
+        assert_eq!(entries(&w, "laptop", "work:/").await, want);
+    },
+}
