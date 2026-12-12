@@ -124,7 +124,7 @@ $env:Path = "$env:Path;$Dest"
 nexus --version
 ```
 
-压缩包里是 `nexus-<VER>-windows-x86_64\` 目录，含 `nexus.exe`、`wintun.dll`、`wintun-LICENSE.txt`、`LICENSE`、`README.md`、`manual.md`。
+压缩包里是 `nexus-<VER>-windows-x86_64\` 目录，含 `nexus.exe`、`wintun.dll`、`wintun-LICENSE.txt`、`LICENSE`、`README.md`、`manual.md` 和管理页面目录 `management\`（`nexus ui` 用，要和 `nexus.exe` 留在同一目录；上面的 `Copy-Item … -Recurse` 已一起复制）。
 上面会把安装目录加进**当前用户**的 PATH（这是安装的一部分；用户不同意就跳过那两行，之后写全路径）。
 
 ### Android
@@ -288,7 +288,9 @@ adb shell am start -n link.bewith.nexus/.Automation --es name phone
 3. **【需要本人】** 在管理设备上 `nexus device approve <短码> --name phone`（同第 5B 步）。
 4. 验证：在管理设备上 `nexus ls --json` 里 `phone` 的 `"online": true`；手机首页变成「已加入网络」。
 
-`.Automation` 的其他参数：`--es relay default|disabled|<地址>`、`--ez discovery true|false`、`--ez multipath true|false`、
+`.Automation` 的其他参数：`--es relay default|disabled|<地址>`、`--ez discovery true|false`、
+`--es power_mode realtime|balanced|powersave`（默认沿用上次保存的模式，从没设过是 `balanced`，不让蜂窝网络常在线；`realtime` 才请求蜂窝常在线）、
+`--ez multipath true|false`（旧写法，`true`=`realtime`、`false`=`balanced`，与 `power_mode` 同时给时以 `power_mode` 为准）、
 `--es rendezvous default|disabled|<地址>`；停止：`--es action stop`（见 [android.md](android.md)）。
 
 | 失败 | 处理 |
@@ -305,7 +307,7 @@ adb shell am start -n link.bewith.nexus/.Automation --es name phone
 | --- | --- | --- |
 | 0 | 成功（`doctor`：无失败项） | 继续 |
 | 1 | `doctor` 至少一项 `fail` | 按该项 `suggestion` 处理 |
-| 101 | 连不上本机常驻程序 | 第 4 步；或数据目录不一致 |
+| 101 | 连不上本机常驻程序（`doctor` 例外：这时返回 1，`daemon` 项为 `fail`） | 第 4 步；或数据目录不一致 |
 | 102 | 用法错误（含 `recovery_check_required`） | 修正参数 |
 | 104 | 内部错误（含服务管理器命令失败并已回滚） | 第 4 步后备分支 |
 | 105 | 没有授权 | 不是管理设备上执行管理命令等 |

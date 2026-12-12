@@ -5,7 +5,7 @@ Android 上的 Nexus 是一个应用（`link.bewith.nexus`）：系统的 VPN �
 
 ## 构建
 
-需要 JDK 17+（JDK 21 建议使用 `build-tools;35.0.0` 及以上）、Android SDK（`platforms;android-34`、`build-tools`、NDK）、Node.js 22+ / npm（用于构建内嵌的 `apps/nexus-management` 前端）以及 rustup 的 Android 目标：
+需要 JDK 17、Android SDK（`platforms;android-34`、`build-tools;34.0.0`、NDK；CI 与发布用的是 JDK 17、`build-tools;34.0.0`、NDK `27.3.13750724`。`tools/build-android.sh` 默认取 SDK 里最新的 build-tools，可用 `ANDROID_BUILD_TOOLS` 指定）、Node.js 22+ / npm（用于构建内嵌的 `apps/nexus-management` 前端）以及 rustup 的 Android 目标：
 
 ```sh
 rustup target add aarch64-linux-android x86_64-linux-android
@@ -31,11 +31,14 @@ adb shell am start -n link.bewith.nexus/.Automation --es name phone   # 第一�
    管理设备批准后，几秒内屏幕变成「已加入网络」，列出网络里的设备。不需要 root，也不需要在手机上运行命令行。
 2. **审批入网与发现服务（R122/R123）**：点击首页右上角 **「设备与服务」** 打开跨平台管理界面（`ManagementActivity`），切换到 **「入网审批」** 标签页，可粘贴管理员签发的私有网络邀请（`nxi1-...`）、选择邀请默认或自定义自建发现地址提交 PoP 申请，核对 8 位 SAS 校验串后点击「检查本机审批状态」自动校验授权并入网（亦可通过同页管理待审批队列、撤销设备与发现迁移；官方生产默认发现服务尚未部署）。管理界面详见 [apps/nexus-management/README.md](../apps/nexus-management/README.md)。
 
-调试时仍然可以用命令行（要 root 读应用的数据目录）：
+调试时仍然可以用命令行（要 root 读应用的数据目录）。数据目录随当前选中的网络配置而定：最早的（旧版升级来的）配置是
+`/data/data/link.bewith.nexus/files`，之后新建的网络配置在 `/data/data/link.bewith.nexus/files/network-profiles/<配置编号>/`；
+`daemon.log`、`trace`、`power_mode.txt` 等文件都在当前配置的数据目录里：
 
 ```sh
 adb push target/android/arm64-v8a/nexus /data/local/tmp/nexus
-adb shell "NEXUS_DATA_DIR=/data/data/link.bewith.nexus/files /data/local/tmp/nexus status"
+adb shell su 0 ls /data/data/link.bewith.nexus/files/network-profiles    # 有哪些配置目录
+adb shell "NEXUS_DATA_DIR=/data/data/link.bewith.nexus/files /data/local/tmp/nexus status"   # 新配置换成 files/network-profiles/<配置编号>
 ```
 
 之后手机上的任何应用都能按名字访问服务（`http://web.home.internal/`），规则里送去出口的域名经出口设备出去
@@ -46,12 +49,14 @@ DNS 引流的公网域名同时支持 TCP 和 UDP。设备出口的 UDP 要求�
 `daemon.log` 中显示原因，数据报只会发往规则指定的出口。已发布的私有 UDP 服务仍可按 `.internal` 名称访问。
 
 启动时的参数：`--es name <设备名>`、`--es relay default|disabled|<中继地址>`、`--ez discovery true|false`、
-`--ez multipath true|false`（默认 true：请求蜂窝网络在有 Wi-Fi 时也保持在线，见下）。
+`--es power_mode realtime|balanced|powersave`（电源模式，见下面「多条网络和计费网络」）、
+`--ez multipath true|false`（旧写法：`true` 等于 `realtime`，`false` 等于 `balanced`；同时给了 `power_mode` 时以 `power_mode` 为准）。
+都不给时沿用上次保存的模式（当前配置数据目录里的 `power_mode.txt`），从没设过就是 `balanced`：不请求蜂窝网络常在线。
 `--es rendezvous default|disabled|<碰头服务地址>`（短加入码用；自建网络里是 `https://<锚点>/pkarr`）。
 停止：`adb shell am start -n link.bewith.nexus/.Automation --es action stop`。
 这些参数只从 `.Automation` 入口生效：它要求 `android.permission.DUMP`，adb shell 有、第三方应用没有。
 从图标或其他应用打开 `MainActivity` 时带的这些参数一律忽略，别的应用不能停掉 VPN、改电源模式或换中继。
-核心的日志在 `/data/data/link.bewith.nexus/files/daemon.log`；数据目录里放一个名为 `trace` 的文件，
+核心的日志在当前配置数据目录（见上）的 `daemon.log`；在同一目录里放一个名为 `trace` 的文件（或核心进程带环境变量 `NEXUS_TRACE`），
 下次启动时各个库的调试日志也会写进去。
 
 通知栏里的 Nexus 常驻通知显示真实连接状态（R147，`docs/feature-points/android-vpn-state.md`）：正在连接、未入网、已连接（其他设备在线数，直连/中继各几台）、
@@ -167,8 +172,9 @@ python3 tools/android_proxy_e2e.py --serial emulator-5554 --local-http-port 1918
 - 应用用 ConnectivityManager 跟踪系统的每个网络（不含 VPN），把接口名和「是否计费」交给核心
   （没有 `NET_CAPABILITY_NOT_METERED`、也不是运营商临时不计费的就算计费）。`nexus iface` 里这些接口的自动识别按系统的；
   系统没报告的接口仍按名字识别。手动设置（`nexus iface <接口> --metered on|off|auto`）照样优先。
-- 系统在有 Wi-Fi 时会关掉移动数据。应用请求蜂窝网络（`CHANGE_NETWORK_STATE`），让它一直在线；
-  计费的蜂窝网络只承担交互流量和故障接管，平时只有心跳和交互冗余的流量。`--ez multipath false` 时不请求。
-- 可在手机上打开「按需保持蜂窝备用链路」，下次启用 VPN 时生效。此模式在 Wi-Fi 可用且虚拟网卡有应用出站流量时请求蜂窝网络，连续 90 秒未检测到流量便释放请求。核心自身的组网包不经过虚拟网卡，因而不延长这段时间。
+- 系统在有 Wi-Fi 时会关掉移动数据。只有电源模式是「实时多路径」（`realtime`）时，应用才请求蜂窝网络（`CHANGE_NETWORK_STATE`）让它一直在线，
+  并允许交互流量多路径冗余；计费的蜂窝网络只承担交互流量和故障接管，平时只有心跳和交互冗余的流量。
+  默认的「平衡省电」（`balanced`）和「极致省电」（`powersave`）不请求蜂窝网络，空闲探测间隔分别约 60 秒和 180 秒（`realtime` 约 15 秒）。
+  首页切换模式立即生效并保存；adb 启动参数见上（`power_mode` 优先于 `multipath`）。
 - 核心的多路径和 Linux 是同一份代码：每个接口的地址都打洞，包从源地址所在的接口发出（`IP_PKTINFO`）。
   真机上这依赖 Android 按出口接口选路由表的规则，还没有在有 Wi-Fi 和 5G 的真机上验证。

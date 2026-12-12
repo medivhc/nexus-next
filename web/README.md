@@ -5,9 +5,9 @@
 - 构建：`tools/build-web.sh`，产物在 `web/dist`。
 - 前端单元测试：`node --test web/*.test.mjs`（收件箱 R171 的逻辑在 `inbox.mjs`，上传 R178 在 `upload.mjs`，推送通知 R173 在 `push.mjs`，手机终端与会话选择 R169/R170 在 `terminal-ui.mjs`）。
 - 本机试用：管理设备以开发用的锚点运行
-  `nexus daemon --anchor-dev 127.0.0.1:8080 --page-dir web/dist`（同一个端口上是页面和中继），
-  `nexus anchor set http://localhost:8080`，然后 `nexus web enroll --label dev`，在浏览器里打开输出的链接；或用 `nexus share create` 生成 `#share=...` 临时分享链接在浏览器里免登录打开。
-  只要页面不要中继时也可以 `nexus web serve --dir web/dist`。
+  `nexus daemon --anchor-dev 127.0.0.1:3340 --page-dir web/dist`（同一个端口上是页面和中继；端口与手册第 11 节一致，避开 `nexus web serve` 默认的 8080），
+  `nexus anchor set http://localhost:3340`，然后 `nexus web enroll --label dev`，在浏览器里打开输出的链接；或用 `nexus share create` 生成 `#share=...` 临时分享链接在浏览器里免登录打开。
+  只要页面不要中继时也可以 `nexus web serve --dir web/dist`（默认 `127.0.0.1:8080`）。
   中继来自登记链接、分享链接或通行密钥里的入口信息，都没有时用页面所在的站点。
 - 正式部署：见 docs/anchor.md。
 - 页面不使用任何浏览器存储：临时身份、登录凭证与访客分享会话只在内存里。
