@@ -40,13 +40,15 @@ pub(super) async fn lookup<C: Ctl>(ctl: &C, node: &str, reason: Option<&str>) ->
         if !valid_segment(&name) {
             return error("invalid_input");
         }
-        let proto = match service.proto.as_str() {
-            p @ ("tcp" | "http" | "udp" | "vnc" | "rdp" | "ssh") => p,
-            _ => "unknown",
+        // nexus connect 只接受 TCP 流。服务可见与有可用的 CLI 连接路径是两件事。
+        let (proto, path) = match service.proto.as_str() {
+            p @ ("tcp" | "http" | "vnc" | "rdp" | "ssh") => (p, Some(format!("{selector}/{name}"))),
+            "udp" => ("udp", None),
+            _ => ("unknown", None),
         };
         items.push(json!({
             "id": format!("svc:{key}/{name}"),
-            "path": format!("{selector}/{name}"),
+            "path": path,
             "name": name,
             "proto": proto,
         }));

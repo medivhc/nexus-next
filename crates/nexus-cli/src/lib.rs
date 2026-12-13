@@ -4406,7 +4406,7 @@ fn mcp_tool_list() -> Value {
                     "catalog": {
                         "type": "boolean",
                         "default": false,
-                        "description": "为 true 时 node 须是完整 node_id。仅返回服务标识和连接路径、名字、协议，不返回环境模板、地址或端口组。"
+                        "description": "为 true 时 node 须是完整 node_id。每项仅含 id、name、proto 和 path，不返回环境模板、地址或端口组。仅 TCP 类服务的 path 可传给 nexus connect；UDP 和未知协议的 path 为 null，不支持该连接方式。"
                     }
                 },
                 "required": ["node"]

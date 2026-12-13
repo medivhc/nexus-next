@@ -273,10 +273,13 @@ scenario! {
             let port = w.serve(node, nexus_testkit::Service::Http(node.into())).await.to_string();
             w.cli_ok(node, &["publish", "web", "--port", &port, "--proto", "http", "--env", "NOTE=private-template"]).await;
             w.cli_ok(node, &["publish", "hidden-web", "--port", &port]).await;
+            // 仅发布目录元数据，不启动 UDP 服务。两端同名，仅授权 home 这一个。
+            w.cli_ok(node, &["publish", "zone", "--port", &port, "--proto", "udp", "--env", "NOTE=private-udp"]).await;
         }
         let issued = w.cli_ok("laptop", &[
             "agent", "issue", "--label", "reader", "--ttl", "1h",
             "--grant", "node.info@home", "--grant", "svc.connect@home/svc/web",
+            "--grant", "svc.connect@home/svc/zone",
             "--grant", &format!("node.info@{office_name}"), "--grant", &format!("svc.connect@{office_name}/svc/web"),
         ]).await;
         let agent = ["--agent", issued["credential"].as_str().unwrap()];
@@ -296,22 +299,32 @@ scenario! {
         assert_eq!(home, office_name);
         assert_ne!(home, office);
         let catalog = |n, node: &str| req_call(n, "nexus_services", serde_json::json!({"node":node, "catalog":true}));
-        // 两次单独查询。没有第二台的细节、端口组、环境模板、地址或隐藏服务；路径可直接复用。
+        // 两次单独查询。只有 TCP 类服务有连接路径；UDP 可发现不代表能用 nexus connect。
         for (fixture, node, key) in [("home", "home", home), ("office", office_name, office)] {
             let replies = mcp(&w, "laptop", &agent, &[req_init(1), catalog(2, key)]).await;
             let result = &replies[1]["result"];
             assert_eq!(result["isError"], false, "{result}");
             let data = &result["structuredContent"];
             assert_eq!(json(result["content"][0]["text"].as_str().unwrap()), *data);
+            let mut expected = vec![serde_json::json!({
+                "id":format!("svc:{key}/web"), "name":"web", "proto":"http", "path":format!("id:{key}/web"),
+            })];
+            if fixture == "home" {
+                expected.push(serde_json::json!({
+                    "id":format!("svc:{key}/zone"), "name":"zone", "proto":"udp", "path":null,
+                }));
+            }
             assert_eq!(*data, serde_json::json!({
                 "schema": nexus_cli::JSON_SCHEMA, "node": node, "node_id": key,
-                "services": [{"id":format!("svc:{key}/web"), "name":"web", "proto":"http", "path":format!("id:{key}/web")}],
+                "services": expected,
             }));
             let path = data["services"][0]["path"].as_str().unwrap();
             let response = w.cli_with_stdin("laptop", &[agent[0], agent[1], "connect", path], b"GET / HTTP/1.0\r\n\r\n").await;
             assert_eq!(response.code, 0, "{}", response.stderr);
             assert_eq!(response.stdout.split_once("\r\n\r\n").unwrap().1, fixture);
             if fixture == "home" {
+                let unsupported = w.cli_with_stdin("laptop", &[agent[0], agent[1], "connect", &format!("id:{key}/zone")], b"").await;
+                assert_eq!(unsupported.code, nexus_cli::EXIT_INVALID_INPUT, "UDP 不可按 TCP 连接");
                 let wrong = w.cli_ok("office", &["audit"]).await;
                 assert!(wrong["events"].as_array().unwrap().iter().all(|e| e["principal"]["agent_id"] != issued["agent_id"]),
                     "目录及随后的连接都不能先请求同名设备再回退");
