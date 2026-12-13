@@ -328,7 +328,12 @@ impl<T: Transport, S: System> Node<T, S> {
             }
         };
         let mut waiting = Waiting { node: self, id: id.clone(), done: false };
-        self.audit_agent(&roster, peer, principal, action, Outcome::Ask);
+        // 只有目标节点成功开单后才关联编号；不从请求参数、理由或客户端 RPC 编号取值。
+        let audit = |roster: &Roster, outcome| {
+            let event = self.agent_event(peer, principal, action, outcome);
+            self.audit_with_approval(roster, &event, Some(&id));
+        };
+        audit(&roster, Outcome::Ask);
         // R136：唤醒登记了推送的审批设备。按次审批单（R141）只能在本机裁决，不推送。
         if !per_call {
             self.push_wake_notify(None);
@@ -352,42 +357,45 @@ impl<T: Transport, S: System> Node<T, S> {
             Resolution::ApprovedOnce | Resolution::ApprovedTtl { .. } => {
                 // 等待期间凭据可能已被撤销或过期：放行前再验一次。
                 if let Err(reason) = cert.validate(&roster, self.system.now()) {
-                    self.audit_agent(&roster, peer, principal, action, Outcome::Deny(reason.clone()));
+                    audit(&roster, Outcome::Deny(reason.clone()));
                     return Err(denied(&reason));
                 }
-                self.audit_agent(&roster, peer, principal, action, Outcome::Approved);
+                audit(&roster, Outcome::Approved);
                 Ok(())
             }
             Resolution::Denied { note } => {
-                self.audit_agent(&roster, peer, principal, action, Outcome::Deny(DenyReason::DeniedByUser));
+                audit(&roster, Outcome::Deny(DenyReason::DeniedByUser));
                 Err(err(ErrorCode::ApprovalDenied, note))
             }
             Resolution::Expired => {
-                self.audit_agent(&roster, peer, principal, action, Outcome::Deny(DenyReason::ApprovalTimeout));
+                audit(&roster, Outcome::Deny(DenyReason::ApprovalTimeout));
                 Err(approval_timeout_error(timeout_ms))
             }
             Resolution::Cancelled => {
-                self.audit_agent(&roster, peer, principal, action, Outcome::Deny(DenyReason::ApprovalCancelled));
+                audit(&roster, Outcome::Deny(DenyReason::ApprovalCancelled));
                 Err(err(ErrorCode::Denied, "审批单已取消"))
             }
         }
     }
 
     pub(crate) fn audit_agent(&self, roster: &Roster, peer: NodeId, principal: &Principal, action: &Action, outcome: Outcome) {
+        self.audit(roster, &self.agent_event(peer, principal, action, outcome));
+    }
+
+    fn agent_event(&self, peer: NodeId, principal: &Principal, action: &Action, outcome: Outcome) -> AuditEvent {
         let principal = match principal {
             Principal::Agent { cert, .. } => PrincipalRef::Agent { id: cert.cert.agent, label: cert.cert.label.clone() },
             Principal::Device => PrincipalRef::Device(peer),
             Principal::Web { session } => PrincipalRef::Web { label: session.session.label.clone() },
         };
-        let event = AuditEvent {
+        AuditEvent {
             at: self.system.now(),
             peer,
             principal,
             capability: action.capability.as_str().to_string(),
             resource: action.resource.as_str().to_string(),
             outcome,
-        };
-        self.audit(roster, &event);
+        }
     }
 
     /// 谁能使用本机的审批接口（R96、R99）：本机、管理设备、在本机被显式打开的设备，

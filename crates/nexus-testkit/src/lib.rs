@@ -2122,8 +2122,14 @@ impl RealWorld {
         let rendezvous: Vec<&str> = if extra.contains(&"--rendezvous") { vec![] } else { vec!["--rendezvous", &self.rendezvous] };
         let bin = self.own_bins.borrow().get(name).cloned().unwrap_or_else(|| self.bin.clone());
         let mut cmd = Command::new(&bin);
-        cmd.args(["--data-dir", dir.to_str().unwrap(), "daemon", "--name", name])
-            .args(extra)
+        cmd.args(["--data-dir", dir.to_str().unwrap(), "daemon", "--name", name]);
+        // 仅独占测试机上的 MCP 目录验收显式选择；不改变其他场景的 R188 默认值。
+        if std::env::var("NEXUS_TEST_MCP_NO_TRANSIT_UDP").as_deref() == Ok("1")
+            && extra.contains(&"--local-only") && !extra.contains(&"--transit-udp")
+        {
+            cmd.args(["--transit-udp", "off"]);
+        }
+        cmd.args(extra)
             .args(&rendezvous)
             .args(&proxy)
             .arg("--agent-socket")
