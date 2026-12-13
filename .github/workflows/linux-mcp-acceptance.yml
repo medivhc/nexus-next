@@ -3,6 +3,11 @@ on:
   push:
     branches:
       - 'dot/linux-mcp-acceptance-*'
+  pull_request:
+    paths:
+      - '.github/workflows/linux-mcp-acceptance.yml'
+      - 'tools/mcp_catalog_real.sh'
+      - 'crates/nexus-cli/tests/mcp.rs'
   workflow_dispatch:
 
 permissions:
@@ -14,6 +19,7 @@ concurrency:
 
 jobs:
   real-ipc:
+    if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'dot/linux-mcp-acceptance-'))
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
