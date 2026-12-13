@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
 """Android 模拟器定向回归。用两个应用 UID 验证代理、绕过、失败关闭和切网。"""
 
-# covers: R147
+# covers: R111, R112, R147, R176
+# R111：被指定 SOCKS5 上游的应用发出的 UDP（IPv4、IPv6、域名）经上游 UDP ASSOCIATE 转发，域名原样交给上游；
+#       上游拒绝 UDP 时核心记下原因，目标端收不到回退直连的数据报（check_scenarios、check_refusal_and_stop）。
+# R112：按应用选择出口：指定了 SOCKS5 出口的应用全部走它，绕过的应用直连（check_scenarios）。
+#       「确认不了归属的连接关闭」这里没有覆盖。
+# R176：只覆盖「常驻通知的标题就是连接状态」（STATUS_TITLE）；锁屏隐藏设备名、展开列表、统一图标没有覆盖。
 
 import argparse
 import json

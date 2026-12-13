@@ -35,6 +35,7 @@
     "drive_sync::agents_need_grants_for_workspaces::sim",
     "drive_sync::commits_are_replicated_to_the_storage_device::sim",
     "drive_sync::diverged_heads_are_reported_and_merged::sim",
+    "drive_sync::merging_diverged_heads_keeps_empty_directories::sim",
     "drive_sync::other_devices_read_on_demand::sim",
     "exit::an_exit_does_not_reach_its_own_local_addresses::sim",
     "exit::exits_must_be_other_devices_in_the_roster::sim",
