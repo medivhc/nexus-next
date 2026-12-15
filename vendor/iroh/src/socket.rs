@@ -67,7 +67,7 @@ use crate::dns::DnsResolver;
 use crate::net_report::QuicConfig;
 use crate::{
     address_lookup::{self, AddressLookupFailed, EndpointData, UserData},
-    defaults::timeouts::NET_REPORT_TIMEOUT,
+    defaults::timeouts::net_report_timeout,
     endpoint::{
         LocalTransportAddr, RelayStatus, hooks::EndpointHooksList, quic::QuicTransportConfig,
     },
@@ -812,7 +812,8 @@ impl DirectAddrUpdateState {
         task::spawn(
             async move {
                 let fut = token.run_until_cancelled(time::timeout(
-                    NET_REPORT_TIMEOUT,
+                    // NEXUS: proxied probes run longer; wait for the report accordingly.
+                    net_report_timeout(sock.proxy_url.is_some()),
                     net_reporter.get_report(if_state, why.is_major(), inner_token),
                 ));
 

@@ -127,6 +127,19 @@ pub(crate) mod timeouts {
 
     /// Maximum duration to wait for a net_report.
     pub(crate) const NET_REPORT_TIMEOUT: Duration = Duration::from_secs(10);
+
+    // NEXUS: with an explicitly configured proxy the net_report probe budget
+    // is longer (see net_report::defaults), so waiting for the report must
+    // outlast it or the report is discarded before probes finish.
+    pub(crate) const NET_REPORT_TIMEOUT_PROXY: Duration = Duration::from_secs(25);
+
+    pub(crate) fn net_report_timeout(proxied: bool) -> Duration {
+        if proxied {
+            NET_REPORT_TIMEOUT_PROXY
+        } else {
+            NET_REPORT_TIMEOUT
+        }
+    }
 }
 
 #[cfg(test)]

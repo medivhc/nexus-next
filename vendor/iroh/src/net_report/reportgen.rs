@@ -57,7 +57,7 @@ use super::{
 use crate::address_lookup::DNS_STAGGERING_MS;
 use crate::{
     net_report::defaults::timeouts::{
-        CAPTIVE_PORTAL_DELAY, CAPTIVE_PORTAL_TIMEOUT, OVERALL_REPORT_TIMEOUT, PROBES_TIMEOUT,
+        CAPTIVE_PORTAL_DELAY, CAPTIVE_PORTAL_TIMEOUT, overall_report_timeout, probes_timeout,
     },
     util::reqwest_client_builder,
 };
@@ -207,9 +207,14 @@ pub(super) enum ProbeFinished {
 
 impl Actor {
     async fn run(self, shutdown_token: CancellationToken) {
+        // NEXUS: proxied HTTPS probes get a longer budget (see defaults.rs).
+        #[cfg(not(wasm_browser))]
+        let overall_timeout = overall_report_timeout(self.socket_state.proxy_url.is_some());
+        #[cfg(wasm_browser)]
+        let overall_timeout = overall_report_timeout(false);
         shutdown_token
             .run_until_cancelled_owned(async {
-                match time::timeout(OVERALL_REPORT_TIMEOUT, self.run_inner()).await {
+                match time::timeout(overall_timeout, self.run_inner()).await {
                     Ok(()) => trace!("reportgen actor finished"),
                     Err(time::Elapsed { .. }) => {
                         debug!("reportgen timed out");
@@ -381,6 +386,11 @@ impl Actor {
         trace!(%plan, "probe plan");
 
         let token = CancellationToken::new();
+        // NEXUS: proxied HTTPS probes get a longer budget (see defaults.rs).
+        #[cfg(not(wasm_browser))]
+        let probe_timeout = probes_timeout(self.socket_state.proxy_url.is_some());
+        #[cfg(wasm_browser)]
+        let probe_timeout = probes_timeout(false);
 
         for probe_set in plan.iter() {
             let set_token = token.child_token();
@@ -389,7 +399,7 @@ impl Actor {
                 let probe_token = set_token.child_token();
 
                 let fut = probe_token.run_until_cancelled_owned(time::timeout(
-                    PROBES_TIMEOUT,
+                    probe_timeout,
                     proto.run(
                         *delay,
                         relay.clone(),
