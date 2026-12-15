@@ -76,7 +76,7 @@ export function LocalServicePublish({ onPublished, selfName }: { onPublished: ()
   return <section className="panel" aria-label="发布本机服务">
     <h2>发布本机服务</h2>
     <p className="muted">只登记 127.0.0.1 上的应用。获现有网络规则授权的设备可访问；不会创建公网分享。仅发布你确认要提供给这些设备的端口。</p>
-    <p className="muted">例如把手机无线调试的 ADB 端口以 TCP 发布为服务名 adb 后，其它设备先运行 <code>nexus connect {selfName ?? "<本机名>"}/adb --listen 127.0.0.1:15555</code>（保持前台运行），再 <code>adb connect 127.0.0.1:15555</code>。</p>
+    <p className="muted">例如把手机无线调试的 ADB 端口以 TCP 发布为服务名 adb 后，其它设备先运行 <code>nexus connect {selfName ?? "<本机名>"}/adb --listen 127.0.0.1:15555</code>（保持前台运行），再 <code>adb connect 127.0.0.1:15555</code>。注意：发布 ADB 端口意味着获授权设备可以调试本机，请只在需要时发布；无线调试端口每次重新开启都会变化，端口变化后需要重新发布。</p>
     <form className="actions rule-form" onSubmit={prepare}>
       <label className="field">服务名<input name="name" required maxLength={63} disabled={!!draft || !!removal || busy} /></label>
       <label className="field">本机端口<input name="port" type="number" min={1} max={65535} required disabled={!!draft || !!removal || busy} /></label>

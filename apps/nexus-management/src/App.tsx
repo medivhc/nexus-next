@@ -270,8 +270,8 @@ function Devices({ refresh, visit = 0, managed }: { refresh: number; visit?: num
         return (
           <>
             <p className="metadata">{state.error ? "保留上次设备状态 · " : ""}读取时间 {observationTime(readAt)}</p>
-            <div className="device-layout">
-              <section className="panel" aria-label="设备列表">
+            <div className={!managed && self ? "device-layout device-layout-publish" : "device-layout"}>
+              <section className="panel device-list" aria-label="设备列表">
                 <h2>设备</h2>
                 <ul className="choices">
                   {devices.map((item) => (
@@ -298,6 +298,18 @@ function Devices({ refresh, visit = 0, managed }: { refresh: number; visit?: num
                   ))}
                 </ul>
               </section>
+              {/* R189: 只要有本机设备就直接展示发布入口，不依赖选中本机；
+                  渲染在设备列表之后、详情区之前，移动端少滚动（桌面端靠
+                  device-layout-publish 把面板与详情叠进右列，见 style.css）。
+                  跨节点管理（managed）管的是别的节点，不在这里发布本机端口。 */}
+              {!managed && self && (
+                <div className="device-publish">
+                  <LocalServicePublish
+                    selfName={self.name}
+                    onPublished={() => setServiceRevision((n) => n + 1)}
+                  />
+                </div>
+              )}
               {managed
                 ? <ManagedNode key={device.id} device={device} devices={devices} />
                 : <div key={device.id} className="detail-layout">
@@ -305,14 +317,6 @@ function Devices({ refresh, visit = 0, managed }: { refresh: number; visit?: num
                     {device.isSelf && <LocalShares refresh={refresh} />}
                   </div>}
             </div>
-            {/* R189: 只要有本机设备就直接展示发布入口，不依赖选中本机；
-                跨节点管理（managed）管的是别的节点，不在这里发布本机端口。 */}
-            {!managed && self && (
-              <LocalServicePublish
-                selfName={self.name}
-                onPublished={() => setServiceRevision((n) => n + 1)}
-              />
-            )}
           </>
         );
       }}

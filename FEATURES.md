@@ -1111,7 +1111,7 @@
 - 引擎没在跑、查询失败或解析不出（找不到主策略组、组互相引用成环）时仍显示 `本地代理引擎`，不猜。锁屏版本不显示节点名。
 
 ### R189 管理界面发布本机端口入口在设备页直接可达
-- 状态：已实现（未改协议、未改常驻程序：复用 R37 的 `LocalServicePublish` / `LocalServiceRegistrations` / `LocalServiceRemove` 管理请求与 Android JNI 透传。管理页 `apps/nexus-management/tests/ui.test.mjs` 断言未选中本机时面板可见并完成发布/取消流程，`PASS(chromium)`（3/3，本机 headless shell）；k60 真机无线调试 ADB 端到端 `NOT_RUN` / `BLOCKED(real-device)`。见 [需求与验收](docs/feature-points/local-service-publish-entry.md)）
-- 「设备与服务」页只要设备列表里有本机设备，就在设备列表与详情区之外直接显示「发布本机服务」面板，不需要先在列表里选中本机；选中本机时也只有一个面板，不重复。跨节点管理页不显示这个面板（那里管的是别的节点，发布的是本机端口容易误解）。
+- 状态：已实现（未改协议、未改常驻程序：复用 R37 的 `LocalServicePublish` / `LocalServiceRegistrations` / `LocalServiceRemove` 管理请求与 Android JNI 透传。管理页 `apps/nexus-management/tests/ui.test.mjs` 断言跨节点管理页无此面板、未选中本机时面板可见并完成发布/取消流程、选中本机发布后详情区「已发布服务」刷新出现新服务，`PASS(chromium)`（3/3，本机 headless shell）；k60 真机无线调试 ADB 端到端 `NOT_RUN` / `BLOCKED(real-device)`。见 [需求与验收](docs/feature-points/local-service-publish-entry.md)）
+- 「设备与服务」页只要设备列表里有本机设备，就在设备列表之后、详情区之前直接显示「发布本机服务」面板（移动端少滚动），不需要先在列表里选中本机；选中本机时也只有一个面板，不重复。跨节点管理页不显示这个面板（那里管的是别的节点，发布的是本机端口容易误解）。
 - 面板说明里给出无线调试 ADB 的用法：把手机无线调试的 ADB 端口以 TCP 发布为服务名 `adb` 后，其它设备运行 `nexus connect <本机名>/adb --listen 127.0.0.1:15555`（保持前台），再 `adb connect 127.0.0.1:15555`。原有安全说明不变：只登记 127.0.0.1、获现有网络规则授权的设备可访问、不创建公网分享。
 - 发布或取消发布后，详情区的「已发布服务」列表随之刷新（与改动前选中本机时一致）。
