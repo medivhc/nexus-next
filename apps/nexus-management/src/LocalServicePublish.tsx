@@ -8,7 +8,7 @@ const registrations = () => query("local_service_registrations", {});
 
 type Draft = { name: string; port: number; protocol: "tcp" | "http" };
 
-export function LocalServicePublish({ onPublished }: { onPublished: () => void }) {
+export function LocalServicePublish({ onPublished, selfName }: { onPublished: () => void; selfName?: string }) {
   const [draft, setDraft] = useState<Draft>();
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
@@ -76,6 +76,7 @@ export function LocalServicePublish({ onPublished }: { onPublished: () => void }
   return <section className="panel" aria-label="发布本机服务">
     <h2>发布本机服务</h2>
     <p className="muted">只登记 127.0.0.1 上的应用。获现有网络规则授权的设备可访问；不会创建公网分享。仅发布你确认要提供给这些设备的端口。</p>
+    <p className="muted">例如把手机无线调试的 ADB 端口以 TCP 发布为服务名 adb 后，其它设备先运行 <code>nexus connect {selfName ?? "<本机名>"}/adb --listen 127.0.0.1:15555</code>（保持前台运行），再 <code>adb connect 127.0.0.1:15555</code>。</p>
     <form className="actions rule-form" onSubmit={prepare}>
       <label className="field">服务名<input name="name" required maxLength={63} disabled={!!draft || !!removal || busy} /></label>
       <label className="field">本机端口<input name="port" type="number" min={1} max={65535} required disabled={!!draft || !!removal || busy} /></label>

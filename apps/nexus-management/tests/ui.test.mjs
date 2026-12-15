@@ -329,8 +329,13 @@ test("browses a device, reads only its observed flow, and probes on explicit req
     await page.getByText("当前没有自定义规则。", { exact: true }).waitFor();
     await page.getByRole("button", { name: "设备与服务", exact: true }).click();
     assert.equal(await page.getByRole("region", { name: "本机临时分享" }).count(), 0);
-    await page.getByRole("region", { name: "设备列表" }).getByRole("button", { name: /phone/ }).click();
+    // covers: R189 — 当前选中的是 laptop（非本机），发布本机服务面板仍直接可见且只有一个，
+    // 带 ADB 引导文案；下面的 publish/取消流程就在未选中本机时完成。
+    assert.equal(await page.getByRole("region", { name: "设备列表" }).getByRole("button", { name: /laptop/ }).getAttribute("aria-pressed"), "true");
     const publisher = page.getByRole("region", { name: "发布本机服务" });
+    assert.equal(await publisher.count(), 1);
+    await publisher.getByText(/nexus connect phone\/adb --listen 127\.0\.0\.1:15555/).waitFor();
+    await publisher.getByText(/adb connect 127\.0\.0\.1:15555/).waitFor();
     await publisher.getByRole("textbox", { name: "服务名" }).fill("fixture-web");
     await publisher.getByRole("spinbutton", { name: "本机端口" }).fill("8081");
     await publisher.getByRole("button", { name: "预览发布" }).click();
@@ -348,6 +353,9 @@ test("browses a device, reads only its observed flow, and probes on explicit req
     await publisher.getByRole("button", { name: "确认取消发布", exact: true }).click();
     await publisher.getByRole("status").filter({ hasText: "已取消发布 fixture-web" }).waitFor();
     await publisher.getByText("本机暂无可取消发布的回环 HTTP/TCP 服务。").waitFor();
+    // 选中本机后发布面板仍只有一个（不与详情区重复渲染）。
+    await page.getByRole("region", { name: "设备列表" }).getByRole("button", { name: /phone/ }).click();
+    assert.equal(await page.getByRole("region", { name: "发布本机服务" }).count(), 1);
     const sharing = page.getByRole("region", { name: "本机临时分享" });
     for (const status of ["有效", "已过期", "已用尽", "已撤销"]) await sharing.getByText(new RegExp(status)).first().waitFor();
     assert.equal(await sharing.getByRole("button", { name: "撤销分享", exact: true }).count(), 1);

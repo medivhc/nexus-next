@@ -258,11 +258,15 @@ export function App() {
 function Devices({ refresh, visit = 0, managed }: { refresh: number; visit?: number; managed?: boolean }) {
   const state = useRequest(() => query("devices", {}), [refresh, visit]);
   const [selected, setSelected] = useState<string>();
+  // R189: publish 入口在设备页层统一渲染，revision 提升到这里，
+  // 发布/取消后仍能刷新详情区的已发布服务列表。
+  const [serviceRevision, setServiceRevision] = useState(0);
   return (
     <Response state={state}>
       {({ devices, readAt }) => {
         if (!devices.length) return <p className="notice">当前网络没有设备。请先在 Nexus 中创建或加入网络。</p>;
         const device = devices.find((item) => item.id === selected) ?? devices.find((item) => !item.isSelf) ?? devices[0];
+        const self = devices.find((item) => item.isSelf);
         return (
           <>
             <p className="metadata">{state.error ? "保留上次设备状态 · " : ""}读取时间 {observationTime(readAt)}</p>
@@ -297,10 +301,18 @@ function Devices({ refresh, visit = 0, managed }: { refresh: number; visit?: num
               {managed
                 ? <ManagedNode key={device.id} device={device} devices={devices} />
                 : <div key={device.id} className="detail-layout">
-                    <DeviceDetail device={device} refresh={refresh} />
+                    <DeviceDetail device={device} refresh={refresh} serviceRevision={serviceRevision} />
                     {device.isSelf && <LocalShares refresh={refresh} />}
                   </div>}
             </div>
+            {/* R189: 只要有本机设备就直接展示发布入口，不依赖选中本机；
+                跨节点管理（managed）管的是别的节点，不在这里发布本机端口。 */}
+            {!managed && self && (
+              <LocalServicePublish
+                selfName={self.name}
+                onPublished={() => setServiceRevision((n) => n + 1)}
+              />
+            )}
           </>
         );
       }}
@@ -308,12 +320,11 @@ function Devices({ refresh, visit = 0, managed }: { refresh: number; visit?: num
   );
 }
 
-function DeviceDetail({ device, refresh }: { device: Device; refresh: number }) {
+function DeviceDetail({ device, refresh, serviceRevision }: { device: Device; refresh: number; serviceRevision: number }) {
   const paths = useRequest<{ paths: Path[]; readAt: number | null }>(
     () => device.isSelf ? Promise.resolve({ paths: [], readAt: null }) : query("paths", { device: device.id }),
     [device.id, device.isSelf, refresh],
   );
-  const [serviceRevision, setServiceRevision] = useState(0);
   const services = useRequest(() => query("services", { device: device.id }), [device.id, refresh, serviceRevision]);
   const [selectedPath, setSelectedPath] = useState(0);
   const [selectedService, setSelectedService] = useState<string>();
@@ -355,7 +366,6 @@ function DeviceDetail({ device, refresh }: { device: Device; refresh: number }) 
             : <p className="muted">{device.isSelf ? "本机没有对端路径。" : "尚无活动链路样本。"}</p>}
         </Response>
       </section>
-      {device.isSelf && <LocalServicePublish onPublished={() => setServiceRevision((n) => n + 1)} />}
       <section className="panel">
         <h2>已发布服务</h2>
         <Response state={services}>
