@@ -131,8 +131,9 @@ pub enum Cmd {
         /// 只检查能不能读数据目录，然后退出（升级时检查新版本用）
         #[arg(long, hide = true)]
         preflight: bool,
-        /// 中继：default（公共中继）、disabled，或自建中继的地址。可重复：给出多个地址时组成中继候选池，
-        /// home relay 故障时自动切换到下一个（R127）
+        /// 中继：default（公共中继）、disabled，或自建中继的地址。可重复：多个候选组成中继候选池，
+        /// home relay 故障时自动切换到下一个（R127）。default 可以和自建地址混写，公共中继只作后备、
+        /// 自建优先；disabled 只能单独用，混写报错
         #[arg(long, default_value = "default")]
         relay: Vec<String>,
         /// 只经中继通信，不打开 UDP 直连套接字（适用于禁用 UDP 的沙箱或受限网络）
@@ -143,7 +144,8 @@ pub enum Cmd {
         no_discovery: bool,
         /// 碰头服务（短加入码用）：default（公共的地址发现服务）、disabled，或自建的地址，例如锚点的
         /// https://<锚点>/pkarr。默认：用了地址发现时是 default，否则 disabled
-        /// 可重复：短加入码发布到全部，查询任意一个返回有效记录即可（R130）
+        /// 可重复：短加入码发布到全部，查询任意一个返回有效记录即可（R130）。default 可以和自建地址混写；
+        /// disabled 只能单独用，混写报错
         #[arg(long, value_name = "地址")]
         rendezvous: Vec<String>,
         /// 在本机提供成员中继，只准入名册里的设备（R129）；管理设备再用 nexus relay add --served-by 加入候选池

@@ -58,6 +58,8 @@ pub struct RelayRuntime {
     pub home: bool,
     pub connected: bool,
     pub last_error: Option<String>,
+    /// 公共后备中继（`--relay default` 混用展开的）：只作后备，不进自有优先集。
+    pub fallback: bool,
 }
 
 /// 一次探测的结果（R128、R130）。

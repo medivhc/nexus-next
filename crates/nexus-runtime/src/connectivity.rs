@@ -1041,7 +1041,8 @@ impl<T: Transport, S: System> Node<T, S> {
         let transit = self.transit_report();
         let active: HashMap<NodeId, (&'static str, Option<u32>)> =
             self.transport.active_peers().into_iter().map(|(n, k, r)| (n, (k, r))).collect();
-        let relay_down = !relays.is_empty() && relays.iter().filter(|r| r.dialable).all(|r| !r.connected && r.last_error.is_some());
+        // 非 home 的公共后备没有连接状态，不计入「全部中继不可达」的判定。
+        let relay_down = !relays.is_empty() && relays.iter().filter(|r| r.dialable && (r.source != "public" || r.home)).all(|r| !r.connected && r.last_error.is_some());
         let rendezvous_down = !rendezvous.is_empty() && rendezvous.iter().all(|r| r.last_error.is_some() && r.last_ok.is_none());
         let no_iface = self.transport.has_interfaces() && interfaces.iter().all(|i| i.trim_end().ends_with(' ') || !i.contains('.'));
         let peers = self
@@ -1164,7 +1165,13 @@ impl<T: Transport, S: System> Node<T, S> {
             if out.iter().any(|o: &RelayStatusInfo| norm(&o.url) == norm(&r.url)) {
                 continue;
             }
-            let source = if anchor.as_deref() == Some(norm(&r.url).as_str()) { "anchor" } else { "cli" };
+            let source = if r.fallback {
+                "public"
+            } else if anchor.as_deref() == Some(norm(&r.url).as_str()) {
+                "anchor"
+            } else {
+                "cli"
+            };
             out.push(RelayStatusInfo {
                 id: candidate_id(&r.url),
                 url: r.url.clone(),
