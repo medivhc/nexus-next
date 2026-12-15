@@ -5180,7 +5180,7 @@ impl<T: Transport, S: System> Node<T, S> {
             return vec![ListEntry { report: self.local_status(), is_self: true }];
         };
         let devices = roster.devices.iter().filter(|d| agent.is_none_or(|a| visible(a, &d.name)));
-        let reports = join_all(devices.map(|d| async move {
+        let mut reports = join_all(devices.map(|d| async move {
             if d.node_id == self.me() {
                 return ListEntry { report: self.local_status(), is_self: true };
             }
@@ -5197,6 +5197,9 @@ impl<T: Transport, S: System> Node<T, S> {
             ListEntry { report, is_self: false }
         }))
         .await;
+        // R190：本机第一、在线其次、离线最后，组内保持名册序。
+        // ls 与管理页设备列表都从这里取，排序一处实现、两处生效。
+        nexus_wire::sort_list_entries(&mut reports);
         reports
     }
 }

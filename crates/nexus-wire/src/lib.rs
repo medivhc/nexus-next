@@ -2206,6 +2206,23 @@ pub struct ListEntry {
     pub is_self: bool,
 }
 
+/// 设备列表排序（R190）：本机第一、在线其次、离线最后。
+/// 组内保持输入的稳定序（名册序），在线状态变化时只跨组移动，组内不引入抖动。
+/// `nexus ls`、管理页设备列表共用这一处逻辑：常驻程序在源头排，
+/// CLI 渲染时再排一次，旧版常驻程序返回的列表也同样有序。
+pub fn sort_list_entries(entries: &mut [ListEntry]) {
+    fn rank(e: &ListEntry) -> u8 {
+        if e.is_self {
+            0
+        } else if e.report.online {
+            1
+        } else {
+            2
+        }
+    }
+    entries.sort_by_key(rank);
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InitReport {
     pub name: String,
@@ -2492,6 +2509,47 @@ mod tests {
             now: Timestamp(1_700_000_000_500),
             roster_version: Some(3),
         })
+    }
+
+    // covers: R190
+    #[test]
+    fn list_entries_sort_self_then_online_then_offline_stably() {
+        let entry = |name: &str, is_self: bool, online: bool| ListEntry {
+            report: StatusReport {
+                name: name.into(),
+                node_id: NodeId([name.as_bytes()[0]; 32]),
+                info: None,
+                online,
+                rtt_ms: None,
+                path: None,
+                role: None,
+                profile: None,
+            },
+            is_self,
+        };
+        // 名册序输入：离线、在线、本机、离线、在线。
+        let mut entries = vec![
+            entry("away-1", false, false),
+            entry("home", false, true),
+            entry("laptop", true, true),
+            entry("away-2", false, false),
+            entry("office", false, true),
+        ];
+        sort_list_entries(&mut entries);
+        let names: Vec<&str> = entries.iter().map(|e| e.report.name.as_str()).collect();
+        // 本机第一、在线其次、离线最后；组内保持名册序。
+        assert_eq!(names, ["laptop", "home", "office", "away-1", "away-2"]);
+        // 本机报告离线（未入网等）时仍排第一。
+        let mut entries = vec![entry("home", false, true), entry("laptop", true, false)];
+        sort_list_entries(&mut entries);
+        assert_eq!(entries[0].report.name, "laptop");
+        // 已有序输入不变；空列表与单元素不 panic。
+        sort_list_entries(&mut entries);
+        assert_eq!(entries[0].report.name, "laptop");
+        sort_list_entries(&mut []);
+        let mut single = vec![entry("only", false, false)];
+        sort_list_entries(&mut single);
+        assert_eq!(single[0].report.name, "only");
     }
 
     #[test]
