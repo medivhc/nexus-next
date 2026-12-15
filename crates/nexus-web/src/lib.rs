@@ -120,7 +120,7 @@ pub struct Browser {
 const RELAY_WAIT_MS: u32 = 15_000;
 
 async fn connect(seed: [u8; 32], relay: String) -> Result<IrohTransport, JsError> {
-    let config = Config { relay: Relay::Custom(relay), discovery: false, bind: None, direct: false, scheduling: true, rendezvous: None };
+    let config = Config { relay: Relay::Custom(relay), discovery: false, bind: None, direct: false, scheduling: true, rendezvous: None, allow_virtual_direct: false };
     let t = IrohTransport::bind(seed, config).await.map_err(|e| JsError::new(&format!("连不上中继：{e}")))?;
     // 两个里先完成的那个；不用 tokio::select!（为它要开 tokio 的 macros，WebAssembly 会变大）。
     let online = {

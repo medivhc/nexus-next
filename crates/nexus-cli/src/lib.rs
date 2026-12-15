@@ -138,6 +138,10 @@ pub enum Cmd {
         /// 只经中继通信，不打开 UDP 直连套接字（适用于禁用 UDP 的沙箱或受限网络）
         #[arg(long)]
         relay_only: bool,
+        /// 允许虚拟网卡（TUN/TAP、WireGuard 等，如 EasyTier/Tailscale）上的地址作直连候选。
+        /// 默认排除：隧道地址经转发到达、与中继同级，还会和中继路径反复切换（R189）
+        #[arg(long)]
+        allow_virtual_direct: bool,
         /// 不使用公共地址发现服务
         #[arg(long)]
         no_discovery: bool,

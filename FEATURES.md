@@ -1039,6 +1039,14 @@
 - 管理员仍可 `nexus transit policy --servers disabled`、`--deny <设备>` 收回，单台设备仍可 `nexus transit disable` 关掉，显式设置优先于默认值。
 - 自动转接优先选 UDP 数据面打通的转接节点（例如放行了 UDP 34342 的公网服务器）；NAT 后面、UDP 进不来的只作退路（经可靠流转接）。
 
+### R189 虚拟网卡地址默认不作直连候选
+- 状态：已实现（未改线上协议。接口分类与虚拟网段判定 `metered::tests`（covers: R189）`PASS`；hermes-wb/anchor 真机升级后 diag 无虚拟直连路径 `NOT_RUN`，待合并后实测）
+- 虚拟网卡（TUN/TAP、WireGuard 及同类隧道接口，如 EasyTier/Tailscale/ZeroTier）上的地址经隧道转发到达，延迟与丢包和中继同级。此前它被当作直连候选，与中继路径反复切换（实测一晚 path.closed 428 次）。
+- 默认排除：本机不通告虚拟网卡上的地址；对端通告的地址落在本机虚拟网段里时也不尝试；转接 UDP 数据面的公布地址同样不带。按接口类型判定、不按地址段判定：物理网卡上的局域网私网地址仍是真直连，照常使用。判不准的接口一律保留（宁可误留，不可误杀真直连）。
+- `nexus daemon --allow-virtual-direct` 显式打开后恢复旧行为；开关状态记在 diag 的 `daemon.start`（`virtual_direct`）。
+- 平台覆盖：Linux 按 sysfs（`tun_flags`、uevent `DEVTYPE`）加接口名判定，并用经虚拟接口的系统路由与点对点对端地址识别主机路由隧道（Tailscale/WireGuard 的 /32）；Android 按接口名（不读 sysfs），默认排除且暂无打开开关；macOS 按接口名（utun 等）；Windows 暂不判定（保守保留，行为与旧版相同，diag `daemon.start` 的 `virtual_direct_supported` 为 false）。容器桥（docker0/br0）有意保守保留。
+- 已知限制：对端（旧版或显式打开开关）主动拨本机虚拟 IP 时，入站连接仍可经隧道建立并成为选中路径，本期不拦截；两端都升级且默认排除时不会发生。
+
 ### R175 本机 SOCKS5 上游名单：先测试通过才能选用
 - 状态：已实现（与 Android R168 的 SOCKS5 名单同一规则，**未改线上协议**：只在本机管理白名单 `management::Request` 加 `Socks5Upstreams`、`Socks5UpstreamTest`、`Socks5UpstreamRemove`。探测与名单 `crates/nexus-cli/src/management_socks5.rs` 单元测试 `PASS`（本地假 SOCKS5）；管理界面 `apps/nexus-management/tests/app-routing.test.mjs` `PASS(chromium)`；真实上游代理 `NOT_RUN`。Stitch `cb40c755…`）
 - 桌面、`nexus ui` 的「路由与分流 → 应用分流」有「SOCKS5 上游」名单：添加时由本机（实际经它转发流量的这台）做无认证握手，再经它连接 `www.gstatic.com:80`，通过才加入；失败说明原因（连接被拒、要求用户名密码、不是 SOCKS5、代理回应错误码、超时）且不加入。已加入的可重新测试（记下最新结果）、删除；有应用在用时先提示改掉再删。名单存在数据目录 `socks5-upstreams.json`。
