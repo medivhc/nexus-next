@@ -169,6 +169,35 @@ rules:
     assert!(!yaml.contains("name: rogue"));
     assert!(yaml.contains("name: node-a"));
     assert!(yaml.contains("MATCH,Proxy"));
+    // rules 段不被清洗剥掉，条数与实际模式必须可报告。
+    assert_eq!(report.mode, "rule");
+    assert_eq!(report.rule_count, 2);
+}
+
+#[test]
+fn sanitize_reports_global_mode_so_rules_not_executed_is_visible() {
+    // 订阅自带 mode: global 时 rules 保留在配置里但引擎不执行；
+    // 报告必须如实给出 global，状态面才能提示用户。
+    let raw = "mode: global\nproxies:\n  - { name: n1, type: socks5, server: 1.2.3.4, port: 1080 }\nrules:\n  - DOMAIN-SUFFIX,example.com,DIRECT\n  - MATCH,n1\n";
+    let report = sanitize_clash_subscription(raw, &opts()).expect("valid subscription");
+    assert!(report.has_rules);
+    assert_eq!(report.mode, "global");
+    assert_eq!(report.rule_count, 2);
+    assert!(report.sanitized_yaml.contains("mode: global\n"));
+}
+
+#[test]
+fn sanitize_reports_invalid_and_duplicate_mode_truthfully() {
+    let invalid = "mode: script\nproxies:\n  - { name: n1, type: socks5, server: 1.2.3.4, port: 1080 }\nrules:\n  - MATCH,n1\n";
+    let report = sanitize_clash_subscription(invalid, &opts()).expect("valid subscription");
+    assert_eq!(report.mode, "script");
+
+    // 重复 mode 只保留最后一个，报告与清洗后 YAML 一致。
+    let dup = "mode: global\nmode: rule\nproxies:\n  - { name: n1, type: socks5, server: 1.2.3.4, port: 1080 }\nrules:\n  - MATCH,n1\n";
+    let report = sanitize_clash_subscription(dup, &opts()).expect("valid subscription");
+    assert_eq!(report.mode, "rule");
+    assert_eq!(report.sanitized_yaml.matches("mode:").count(), 1);
+    assert!(report.sanitized_yaml.contains("mode: rule\n"));
 }
 
 #[test]

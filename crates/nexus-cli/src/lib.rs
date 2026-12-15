@@ -6246,6 +6246,17 @@ pub async fn run_proxy_engine(
                 if let Some(url) = &view.subscription_url_redacted {
                     out.push_str(&format!("订阅来源：{url}\n"));
                 }
+                if view.has_subscription {
+                    out.push_str(&format!(
+                        "分流规则：{}（模式 {}，共 {} 条）\n",
+                        if view.has_rules { "已导入" } else { "订阅未带 rules" },
+                        view.mode.as_deref().unwrap_or("未知，重新导入订阅后可见"),
+                        view.rule_count
+                    ));
+                    if view.has_rules && view.mode.as_deref().is_some_and(|m| m != "rule") {
+                        out.push_str("注意：当前模式不是 rule，订阅的 rules 不会被引擎执行。\n");
+                    }
+                }
                 out.push_str(&format!(
                     "内核二进制：{}\n",
                     view.binary_path.as_deref().unwrap_or("未找到（需 clash-rs / libclashrs.so）")

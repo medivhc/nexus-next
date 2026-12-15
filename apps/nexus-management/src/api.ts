@@ -336,6 +336,9 @@ export interface ProxyEngineStatus {
   stripped_keys: string[];
   last_error: string | null;
   fail_closed: boolean;
+  has_rules?: boolean;
+  mode?: string | null;
+  rule_count?: number;
 }
 
 export interface ProxyEngineImportResult {
@@ -346,6 +349,8 @@ export interface ProxyEngineImportResult {
   has_proxy_providers: boolean;
   has_proxy_groups: boolean;
   has_rules: boolean;
+  mode?: string | null;
+  rule_count?: number;
   updated_at_ms: number;
   status: ProxyEngineStatus;
 }

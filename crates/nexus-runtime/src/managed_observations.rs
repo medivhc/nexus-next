@@ -220,6 +220,26 @@ fn counter_delta(
     })
 }
 
+fn flow_event_kind(outcome: FlowOutcome, error_code: Option<&str>) -> Option<String> {
+    let base = match outcome {
+        FlowOutcome::Blocked => "flow_blocked",
+        FlowOutcome::Failed => "flow_failed",
+        _ => return None,
+    };
+    // ManagedEvent 是 postcard 位置编码，不能随意加字段；失败原因拼进 kind，
+    // 远程诊断（如 manage events）才能区分 unreachable / connection_refused /
+    // dns_resolution_failed / transfer_failed，而不是一串无细节的 flow_failed。
+    // error_code 只来自内部固定词表，仍做字符白名单防止意外内容进入事件流。
+    Some(match error_code.filter(|code| {
+        !code.is_empty()
+            && code.len() <= 64
+            && code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    }) {
+        Some(code) => format!("{base}:{code}"),
+        None => base.to_string(),
+    })
+}
+
 fn bounded_limit(limit: u32) -> usize {
     if limit == 0 {
         DEFAULT_PAGE
@@ -450,20 +470,18 @@ impl<T: Transport, S: System> Node<T, S> {
         self.record_managed_event(level, "policy", kind, Some(operation.operation_id), Some(operation.active_revision));
     }
 
-    pub(crate) fn record_managed_flow_event(&self, outcome: FlowOutcome) {
-        let kind = match outcome {
-            FlowOutcome::Blocked => "flow_blocked",
-            FlowOutcome::Failed => "flow_failed",
-            _ => return,
+    pub(crate) fn record_managed_flow_event(&self, outcome: FlowOutcome, error_code: Option<&str>) {
+        let Some(kind) = flow_event_kind(outcome, error_code) else {
+            return;
         };
-        self.record_managed_event(EventLevel::Warning, "forwarding", kind, None, None);
+        self.record_managed_event(EventLevel::Warning, "forwarding", &kind, None, None);
     }
 
     pub(super) fn record_managed_event(
         &self,
         level: EventLevel,
         module: &'static str,
-        kind: &'static str,
+        kind: &str,
         operation_id: Option<[u8; 16]>,
         active_revision: Option<u64>,
     ) {
@@ -494,6 +512,25 @@ mod tests {
             operation_id: None,
             active_revision: None,
         }
+    }
+
+    #[test]
+    fn flow_event_kind_carries_sanitized_error_code() {
+        assert_eq!(
+            flow_event_kind(FlowOutcome::Failed, Some("unreachable")).as_deref(),
+            Some("flow_failed:unreachable")
+        );
+        assert_eq!(
+            flow_event_kind(FlowOutcome::Blocked, Some("rule_rejected")).as_deref(),
+            Some("flow_blocked:rule_rejected")
+        );
+        assert_eq!(flow_event_kind(FlowOutcome::Failed, None).as_deref(), Some("flow_failed"));
+        // 白名单外的内容不进事件流。
+        assert_eq!(
+            flow_event_kind(FlowOutcome::Failed, Some("host example.com:443")).as_deref(),
+            Some("flow_failed")
+        );
+        assert_eq!(flow_event_kind(FlowOutcome::Established, Some("unreachable")), None);
     }
 
     #[test]

@@ -901,7 +901,10 @@ public class NexusVpnService extends VpnService {
         JSONObject snapshot = new JSONObject();
         CaptureState current = capture;
         snapshot.put("vpn_active", current != null);
-        snapshot.put("full_capture", current != null && current.full && current.strictApps);
+        // full（0.0.0.0/0 全量接管）与 strictApps（按应用归因、未知归属拒绝）是两件事：
+        // 代理引擎全量接管时 full=true 而 strictApps=false，合并上报会把状态误报成 fake_ip。
+        snapshot.put("full_capture", current != null && current.full);
+        snapshot.put("strict_apps", current != null && current.strictApps);
         snapshot.put("api_level", Build.VERSION.SDK_INT);
         snapshot.put("protected_rebuild", current != null && canRebuildManagedCapture());
 
