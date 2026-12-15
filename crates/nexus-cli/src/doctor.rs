@@ -88,6 +88,8 @@ pub struct DoctorSnapshot {
     pub local_network: Option<Result<LocalNetworkReport, String>>,
     /// 本机连接诊断日志（R174）：日志路径、最近的事件与现在的时间（毫秒）；读不到本人日志时为空。
     pub diag: Option<DiagSnapshot>,
+    /// 本机订阅命中摘要（R190）；不知道本机数据目录（agent/远端入口）时为空，不显示这一项。
+    pub subscription_hits: Option<crate::proxy_engine::HitsStatsView>,
 }
 
 /// `nexus doctor` 看的连接诊断日志（R174）。
@@ -139,6 +141,47 @@ fn check_recent_drops(d: &DiagSnapshot) -> CheckItem {
     }
 }
 
+/// 订阅命中摘要（R190）：引擎状态、记录开关、总决策、Top 规则/域名与直连占比（采样）。
+fn check_subscription_hits(view: &crate::proxy_engine::HitsStatsView) -> CheckItem {
+    if !view.engine_enabled {
+        return CheckItem::info(
+            "subscription_hits",
+            "本地代理引擎未启用，没有订阅命中记录",
+            "导入订阅并启用后用 nexus proxy-engine hits / stats 查看规则命中归因",
+        );
+    }
+    let engine = if view.engine_running { "运行中" } else { "已启用但未运行" };
+    let recording = if view.recording { "记录开" } else { "记录关" };
+    let top_rule = view.rules.first().map(|r| {
+        if r.payload.is_empty() {
+            format!("{} ×{}", r.rule_type, r.count)
+        } else {
+            format!("{},{} ×{}", r.rule_type, r.payload, r.count)
+        }
+    });
+    let top_host = view.hosts.first().map(|h| format!("{} ×{}", h.name, h.count));
+    let mut detail = format!(
+        "代理引擎{engine}，{recording}；总决策 {} 条（采样），直连占比 {:.1}%",
+        view.total,
+        view.direct_ratio * 100.0
+    );
+    if let Some(rule) = top_rule {
+        detail.push_str(&format!("；Top 规则 {rule}"));
+    }
+    if let Some(host) = top_host {
+        detail.push_str(&format!("；Top 域名 {host}"));
+    }
+    if view.total == 0 {
+        CheckItem::info(
+            "subscription_hits",
+            detail,
+            "产生公网流量后用 nexus proxy-engine hits 查看；记录关闭时先 nexus proxy-engine hits-record on",
+        )
+    } else {
+        CheckItem::ok("subscription_hits", detail)
+    }
+}
+
 pub fn evaluate(snap: &DoctorSnapshot) -> DoctorReport {
     let mut checks = Vec::new();
     let local = match &snap.daemon {
@@ -150,6 +193,7 @@ pub fn evaluate(snap: &DoctorSnapshot) -> DoctorReport {
             ));
             checks.extend(snap.supervisor.as_ref().map(check_supervisor));
             checks.extend(snap.diag.as_ref().map(check_recent_drops));
+            checks.extend(snap.subscription_hits.as_ref().map(check_subscription_hits));
             return finish(checks);
         }
         Ok(st) => st,
@@ -158,6 +202,7 @@ pub fn evaluate(snap: &DoctorSnapshot) -> DoctorReport {
     checks.push(check_daemon(local, &snap.cli_version));
     checks.extend(snap.supervisor.as_ref().map(check_supervisor));
     checks.extend(snap.diag.as_ref().map(check_recent_drops));
+    checks.extend(snap.subscription_hits.as_ref().map(check_subscription_hits));
 
     let local_version = local.info.as_ref().map(|i| i.version.as_str()).unwrap_or(snap.cli_version.as_str());
     let joined = local.info.as_ref().and_then(|i| i.roster_version).is_some();
@@ -654,6 +699,10 @@ pub fn format_json(report: &DoctorReport) -> String {
 }
 
 pub async fn run<C: Ctl, K: Sink>(ctl: &C, json_out: bool, sink: &mut K) -> i32 {
+    // R190：diag 日志的父目录就是本机数据目录，订阅命中快照也读那里（与 proxy-engine CLI 一致直读）。
+    let subscription_hits = ctl
+        .diag_log()
+        .and_then(|path| path.parent().map(|dir| crate::proxy_engine::hits_stats_sync(dir)));
     let diag = ctl.diag_log().filter(|p| p.exists() || nexus_fabric::diag::rotated(p).exists()).map(|path| DiagSnapshot {
         events: nexus_fabric::diag::read(&path, 5000),
         path,
@@ -681,6 +730,7 @@ pub async fn run<C: Ctl, K: Sink>(ctl: &C, json_out: bool, sink: &mut K) -> i32 
             push: None,
             local_network: None,
             diag,
+            subscription_hits: subscription_hits.clone(),
         },
         Ok(st) => {
             let list = match call(ctl, CtlRequest::List).await {
@@ -745,6 +795,7 @@ pub async fn run<C: Ctl, K: Sink>(ctl: &C, json_out: bool, sink: &mut K) -> i32 
                 push,
                 local_network: Some(local_network),
                 diag,
+                subscription_hits,
                 cli_version: env!("CARGO_PKG_VERSION").to_string(),
                 daemon: Ok(st),
                 list: Some(list),
@@ -807,6 +858,7 @@ mod tests {
             push: None,
             local_network: Some(Ok(LocalNetworkReport { tun: None, listeners: vec![], notes: vec![], conflicts: vec![] })),
             diag: None,
+            subscription_hits: None,
         }
     }
 
@@ -827,6 +879,53 @@ mod tests {
     }
 
     #[test]
+    fn subscription_hits_summary_names_engine_top_rule_and_direct_ratio() {
+        // covers: R190
+        let view = crate::proxy_engine::HitsStatsView {
+            engine_enabled: true,
+            engine_running: true,
+            recording: true,
+            total: 4,
+            direct: 1,
+            proxy: 3,
+            reject: 0,
+            direct_ratio: 0.25,
+            proxy_ratio: 0.75,
+            reject_ratio: 0.0,
+            upload: 10,
+            download: 20,
+            rules: vec![crate::proxy_engine::RuleHitAgg {
+                rule_type: "DOMAIN-SUFFIX".into(),
+                payload: "example.com".into(),
+                count: 3,
+                ..Default::default()
+            }],
+            hosts: vec![crate::proxy_engine::NameHitAgg {
+                name: "www.example.com".into(),
+                count: 3,
+                ..Default::default()
+            }],
+            groups: vec![],
+            nodes: vec![],
+            never_hit: None,
+            all_rules: None,
+        };
+        let item = check_subscription_hits(&view);
+        assert_eq!(item.status, CheckStatus::Ok);
+        assert!(item.detail.contains("运行中") && item.detail.contains("记录开"), "{}", item.detail);
+        assert!(item.detail.contains("总决策 4 条") && item.detail.contains("直连占比 25.0%"), "{}", item.detail);
+        assert!(item.detail.contains("DOMAIN-SUFFIX,example.com ×3"), "{}", item.detail);
+        assert!(item.detail.contains("www.example.com ×3"), "{}", item.detail);
+
+        let mut disabled = view.clone();
+        disabled.engine_enabled = false;
+        disabled.engine_running = false;
+        let item = check_subscription_hits(&disabled);
+        assert_eq!(item.status, CheckStatus::Info);
+        assert!(item.detail.contains("未启用"), "{}", item.detail);
+    }
+
+    #[test]
     fn unreachable_daemon_fails_with_nonzero_exit() {
         let snap = DoctorSnapshot {
             cli_version: "0.1.0".into(),
@@ -841,6 +940,7 @@ mod tests {
             push: None,
             local_network: None,
             diag: None,
+            subscription_hits: None,
         };
         let report = evaluate(&snap);
         assert_eq!(report.overall, CheckStatus::Fail);
@@ -1082,6 +1182,7 @@ mod tests {
             push: None,
             local_network: Some(Ok(LocalNetworkReport { tun: None, listeners: vec![], notes: vec![], conflicts: vec![] })),
             diag: None,
+            subscription_hits: None,
         };
         let report = evaluate(&snap);
         assert_eq!(report.overall, CheckStatus::Warn);

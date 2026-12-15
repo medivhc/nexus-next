@@ -1389,6 +1389,7 @@ nexus manage state phone --view applications
 nexus manage state phone --view flows
 nexus manage events phone
 nexus manage probe phone published-web
+nexus manage hits phone          # 订阅规则命中聚合与最近决策（R190，需 read-diagnostics）
 ```
 
 管理页的「跨节点管理」支持同一流程。节点往返、路径 RTT、服务建连和 HTTP 首字节时间分别显示。主动探测使用目标已经发布并配置检查的服务。日志可以按级别、模块、时间过滤并跟随后续记录。CLI 可用采样结果的 `next_cursor` 继续读取日志或新连接。
@@ -1418,7 +1419,22 @@ nexus doctor
 nexus doctor --json
 ```
 
-每项检查显示 `ok`、`warn` 或 `fail`；没有 `fail` 时退出码为 `0`（只有 `warn` 仍为 `0`），存在 `fail` 时退出码为 `1`。
+每项检查显示 `ok`、`warn` 或 `fail`；没有 `fail` 时退出码为 `0`（只有 `warn` 仍为 `0`），存在 `fail` 时退出码为 `1`。其中 `subscription_hits` 一项汇总本地代理引擎的订阅命中（引擎状态、记录开关、总决策、Top 规则/域名、直连占比；引擎未启用时明确标注）。
+
+### 订阅命中：流量命中了哪条规则、走了哪个节点（R190）
+
+启用本地代理引擎（机场订阅）后，daemon 每秒采样引擎连接，记录每条流量的命中规则、策略组链与实际节点（采样采集，短连接可能漏采；只记域名/IP 与规则归因，不记 URL 与内容）。管理页「代理订阅 → 订阅命中」有同样的统计、规则列表（从未命中的规则会标出）、域名测试与记录开关。
+
+```sh
+nexus proxy-engine hits                 # 最近决策（--limit N、--json）
+nexus proxy-engine stats                # 聚合：规则/域名/策略组/节点、直连占比、从未命中的规则
+nexus proxy-engine test www.example.com # 这个域名会命中哪条规则、走哪个节点（可带 :端口）
+nexus proxy-engine hits-record off      # 关闭记录（on 重新开启，默认开）
+nexus proxy-engine hits-clear           # 清空全部命中记录与聚合
+nexus manage hits phone                 # 远程看另一台设备的命中（需 read-diagnostics 授权）
+```
+
+域名测试在本地按运行配置的规则顺序匹配；`GEOIP`、`RULE-SET`、`PROCESS-NAME` 等无法本地判定的规则会被跳过并列出，结果标注为近似，实际可能先命中它们。
 
 | 现象 | 看什么、怎么办 |
 | --- | --- |

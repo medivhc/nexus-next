@@ -1482,6 +1482,39 @@ pub enum ProxyEngineCmd {
         #[arg(long)]
         json: bool,
     },
+    /// 查看最近的订阅规则命中决策（R190，采样：每秒轮询引擎连接，短连接可能漏采）
+    Hits {
+        /// 最多显示条数
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 查看订阅命中聚合统计：规则/域名/策略组/节点、直连占比与从未命中的规则（R190）
+    Stats {
+        #[arg(long)]
+        json: bool,
+    },
+    /// 域名测试：这个域名或 IP 会命中哪条订阅规则、走哪个策略组与当前节点（R190）
+    Test {
+        /// 域名或 IP，可带 :端口
+        target: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 清空全部订阅命中记录与聚合（R190）
+    HitsClear {
+        #[arg(long)]
+        json: bool,
+    },
+    /// 开/关订阅命中记录（R190，默认开；关闭后不再采集）
+    HitsRecord {
+        /// on 或 off
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// 测试节点或策略组延迟
     Delay {
         /// 节点名或策略组名
@@ -6216,6 +6249,123 @@ fn list_text(entries: &[ListEntry]) -> String {
     out
 }
 
+fn hits_engine_line(enabled: bool, running: bool, recording: bool) -> String {
+    let engine = if running {
+        "运行中"
+    } else if enabled {
+        "已启用但未运行"
+    } else {
+        "未启用"
+    };
+    format!("本地代理引擎：{engine}；命中记录：{}\n", if recording { "开" } else { "关" })
+}
+
+fn hits_text(view: &proxy_engine::HitsView) -> String {
+    let mut out = hits_engine_line(view.engine_enabled, view.engine_running, view.recording);
+    out.push_str(&format!("总决策 {} 条（采样采集，短连接可能漏采），最近 {} 条：\n", view.total, view.recent.len()));
+    if view.recent.is_empty() {
+        out.push_str("  暂无命中记录。启用引擎并产生公网流量后再看；记录关闭时不会采集。\n");
+    }
+    for d in &view.recent {
+        let rule = if d.rule_payload.is_empty() {
+            d.rule_type.clone()
+        } else {
+            format!("{},{}", d.rule_type, d.rule_payload)
+        };
+        out.push_str(&format!(
+            "  {} {}:{} [{}] {} → {}（↑{} ↓{}{}）\n",
+            local_time(d.at_ms),
+            d.host,
+            d.port,
+            d.network,
+            rule,
+            if d.chain.is_empty() { "未知".to_string() } else { d.chain.join(" → ") },
+            d.upload,
+            d.download,
+            if d.closed { "" } else { "，进行中" },
+        ));
+    }
+    out
+}
+
+fn hits_stats_text(view: &proxy_engine::HitsStatsView) -> String {
+    let mut out = hits_engine_line(view.engine_enabled, view.engine_running, view.recording);
+    out.push_str(&format!(
+        "总决策 {} 条（采样）：直连 {}（{:.1}%）、代理 {}（{:.1}%）、拒绝 {}（{:.1}%）；流量 ↑{} ↓{}\n",
+        view.total,
+        view.direct,
+        view.direct_ratio * 100.0,
+        view.proxy,
+        view.proxy_ratio * 100.0,
+        view.reject,
+        view.reject_ratio * 100.0,
+        view.upload,
+        view.download,
+    ));
+    let section = |out: &mut String, title: &str, lines: Vec<String>| {
+        if !lines.is_empty() {
+            out.push_str(&format!("{title}：\n"));
+            for line in lines {
+                out.push_str(&format!("  {line}\n"));
+            }
+        }
+    };
+    section(&mut out, "规则 Top", view.rules.iter().take(10).map(|r| {
+        let rule = if r.payload.is_empty() { r.rule_type.clone() } else { format!("{},{}", r.rule_type, r.payload) };
+        format!("{rule} ×{}（↑{} ↓{}）", r.count, r.upload, r.download)
+    }).collect());
+    section(&mut out, "域名 Top", view.hosts.iter().take(10).map(|h| {
+        format!("{} ×{}（↑{} ↓{}）", h.name, h.count, h.upload, h.download)
+    }).collect());
+    section(&mut out, "策略组", view.groups.iter().take(10).map(|g| format!("{} ×{}", g.name, g.count)).collect());
+    section(&mut out, "节点", view.nodes.iter().take(10).map(|n| format!("{} ×{}", n.name, n.count)).collect());
+    match &view.never_hit {
+        Some(never) => {
+            out.push_str(&format!("从未命中的规则 {} 条", never.len()));
+            if never.is_empty() {
+                out.push('\n');
+            } else {
+                out.push_str("：\n");
+                for r in never.iter().take(20) {
+                    let rule = if r.payload.is_empty() { r.rule_type.clone() } else { format!("{},{}", r.rule_type, r.payload) };
+                    out.push_str(&format!("  {rule} → {}\n", r.target));
+                }
+                if never.len() > 20 {
+                    out.push_str(&format!("  …另有 {} 条（--json 看全部）\n", never.len() - 20));
+                }
+            }
+        }
+        None => out.push_str("从未命中的规则：引擎未运行，无法读取规则全集\n"),
+    }
+    out
+}
+
+fn domain_test_text(result: &proxy_engine::DomainTestResult) -> String {
+    let mut out = format!("测试 {}（host {}{}）\n", result.target, result.host,
+        result.port.map(|p| format!(":{p}")).unwrap_or_default());
+    match &result.matched {
+        Some(rule) => {
+            out.push_str(&format!("命中规则：{}\n目标策略组：{}\n", rule.raw, rule.target));
+            if let Some(node) = &result.current_node {
+                out.push_str(&format!("当前节点：{}（{}）\n", node, result.chain.join(" → ")));
+            } else if !result.engine_running {
+                out.push_str("当前节点：引擎未运行，无法解析策略组当前选择\n");
+            }
+        }
+        None => out.push_str("没有命中任何可本地判定的规则（订阅可能没有 MATCH 兜底）\n"),
+    }
+    if result.approximate {
+        out.push_str(&format!(
+            "注意：结果为近似——命中前跳过了 {} 条无法本地判定的规则，实际可能先命中它们：\n",
+            result.skipped.len()
+        ));
+        for skipped in &result.skipped {
+            out.push_str(&format!("  {skipped}\n"));
+        }
+    }
+    out
+}
+
 /// 本地代理引擎管理子命令（R142）。
 pub async fn run_proxy_engine(
     data_dir: &std::path::Path,
@@ -6358,6 +6508,83 @@ pub async fn run_proxy_engine(
                     0
                 }
                 Err(msg) => fail(sink, EXIT_INVALID_STATE, "proxy_engine", &msg),
+            }
+        }
+        // R190：命中数据由 daemon 进程内的 supervisor 伴随轮询采集并落盘到
+        // proxy-engine/hits.json；与现有 proxy-engine 命令一致，CLI 直读 data_dir
+        // 快照（不走 ctl），清空/记录开关经 generation 同步回 daemon。
+        ProxyEngineCmd::Hits { limit, json } => {
+            let view = proxy_engine::hits_recent(data_dir, *limit);
+            if *json {
+                sink.out(doc(json!({
+                    "schema": JSON_SCHEMA,
+                    "engine_enabled": view.engine_enabled,
+                    "engine_running": view.engine_running,
+                    "recording": view.recording,
+                    "total": view.total,
+                    "sampled": true,
+                    "recent": view.recent,
+                })).as_bytes());
+            } else {
+                sink.out(hits_text(&view).as_bytes());
+            }
+            0
+        }
+        ProxyEngineCmd::Stats { json } => {
+            let view = proxy_engine::hits_stats(data_dir).await;
+            if *json {
+                let mut val = serde_json::to_value(&view).unwrap_or_else(|_| json!({}));
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("schema".into(), json!(JSON_SCHEMA));
+                    obj.insert("sampled".into(), json!(true));
+                }
+                sink.out(doc(val).as_bytes());
+            } else {
+                sink.out(hits_stats_text(&view).as_bytes());
+            }
+            0
+        }
+        ProxyEngineCmd::Test { target, json } => {
+            match proxy_engine::test_domain(data_dir, target).await {
+                Ok(result) => {
+                    if *json {
+                        let mut val = serde_json::to_value(&result).unwrap_or_else(|_| json!({}));
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert("schema".into(), json!(JSON_SCHEMA));
+                        }
+                        sink.out(doc(val).as_bytes());
+                    } else {
+                        sink.out(domain_test_text(&result).as_bytes());
+                    }
+                    0
+                }
+                Err(msg) => fail(sink, EXIT_INVALID_STATE, "proxy_engine", &msg),
+            }
+        }
+        ProxyEngineCmd::HitsClear { json } => match proxy_engine::hits_clear(data_dir) {
+            Ok(()) => {
+                if *json {
+                    sink.out(doc(json!({ "schema": JSON_SCHEMA, "ok": true })).as_bytes());
+                } else {
+                    sink.out("已清空全部订阅命中记录与聚合\n".as_bytes());
+                }
+                0
+            }
+            Err(msg) => fail(sink, EXIT_INTERNAL, "internal", &msg),
+        },
+        ProxyEngineCmd::HitsRecord { state, json } => {
+            match proxy_engine::hits_set_recording(data_dir, state == "on") {
+                Ok(on) => {
+                    if *json {
+                        sink.out(doc(json!({ "schema": JSON_SCHEMA, "recording": on })).as_bytes());
+                    } else if on {
+                        sink.out("已开启订阅命中记录（采样采集，只记域名/IP 与规则归因）\n".as_bytes());
+                    } else {
+                        sink.out("已关闭订阅命中记录，不再采集新的命中\n".as_bytes());
+                    }
+                    0
+                }
+                Err(msg) => fail(sink, EXIT_INTERNAL, "internal", &msg),
             }
         }
         ProxyEngineCmd::Delay { target, group, url, timeout_ms, json } => {

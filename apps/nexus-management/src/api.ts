@@ -365,6 +365,91 @@ export interface ProxyGroup {
   members: ProxyMember[];
 }
 
+// 订阅命中可观测性（R190，采样采集）
+export interface FlowDecision {
+  at_ms: number;
+  host: string;
+  port: number;
+  network: string;
+  rule_type: string;
+  rule_payload: string;
+  chain: string[];
+  upload: number;
+  download: number;
+  closed: boolean;
+}
+
+export interface ProxyEngineHits {
+  engine_enabled: boolean;
+  engine_running: boolean;
+  recording: boolean;
+  total: number;
+  recent: FlowDecision[];
+}
+
+export interface RuleHitAgg {
+  rule_type: string;
+  payload: string;
+  count: number;
+  upload: number;
+  download: number;
+  last_at_ms: number;
+  recent_hosts: string[];
+}
+
+export interface NameHitAgg {
+  name: string;
+  count: number;
+  upload: number;
+  download: number;
+  last_at_ms: number;
+}
+
+export interface AllRuleStat {
+  rule_type: string;
+  payload: string;
+  target: string;
+  count: number;
+  upload: number;
+  download: number;
+  last_at_ms: number;
+  recent_hosts: string[];
+  never_hit: boolean;
+}
+
+export interface ProxyEngineStats {
+  engine_enabled: boolean;
+  engine_running: boolean;
+  recording: boolean;
+  total: number;
+  direct: number;
+  proxy: number;
+  reject: number;
+  direct_ratio: number;
+  proxy_ratio: number;
+  reject_ratio: number;
+  upload: number;
+  download: number;
+  rules: RuleHitAgg[];
+  hosts: NameHitAgg[];
+  groups: NameHitAgg[];
+  nodes: NameHitAgg[];
+  never_hit: { rule_type: string; payload: string; target: string }[] | null;
+  all_rules: AllRuleStat[] | null;
+}
+
+export interface DomainTestResult {
+  target: string;
+  host: string;
+  port: number | null;
+  matched: { rule_type: string; payload: string; target: string; raw: string } | null;
+  approximate: boolean;
+  skipped: string[];
+  engine_running: boolean;
+  chain: string[];
+  current_node: string | null;
+}
+
 export interface ProbeStep {
   name: string;
   ok: boolean;
@@ -699,6 +784,11 @@ type Commands = {
     args: { target: string; is_group: boolean; url?: string | null; timeout_ms?: number | null };
     result: { target: string; is_group: boolean; result: unknown };
   };
+  proxy_engine_hits: { args: { limit?: number }; result: ProxyEngineHits };
+  proxy_engine_stats: { args: {}; result: ProxyEngineStats };
+  proxy_engine_test: { args: { target: string }; result: DomainTestResult };
+  proxy_engine_hits_clear: { args: {}; result: { ok: true } };
+  proxy_engine_hits_record: { args: { recording: boolean }; result: { recording: boolean } };
   connectivity_doctor: { args: { node?: string | null }; result: ConnectivityDiagnostics };
   connectivity_gateway_status: { args: {}; result: GatewayTicketInfo };
   connectivity_gateway_set: { args: { on: boolean }; result: GatewayTicketInfo };

@@ -295,11 +295,27 @@ async fn run_inner(
         )?;
         Some(platform.unwrap_or(local))
     };
-    if let Some(platform) = platform {
-        node.set_managed_platform(platform);
-        node.reconcile_managed_capture_startup()
-            .map_err(|error| io::Error::other(error.message))?;
-    }
+    // R190：远程 `manage hits` 的数据提供者——runtime 不知道 data_dir，由 daemon 注入
+    // 直读本机 proxy-engine/hits.json 快照的读取函数（同进程时为 supervisor 的最新数据）。
+    let hits_dir = data_dir.to_path_buf();
+    let platform = platform
+        .unwrap_or_else(|| {
+            ManagedPlatform::new(
+                nexus_runtime::node_management::ManagedPlatformSnapshot::default,
+                |_| {
+                    Err(nexus_wire::WireError::new(
+                        nexus_wire::ErrorCode::InvalidState,
+                        "目标设备没有启用应用流量接管",
+                    ))
+                },
+            )
+        })
+        .with_subscription_hits(move |limit| {
+            crate::proxy_engine::subscription_hits_wire(&hits_dir, limit)
+        });
+    node.set_managed_platform(platform);
+    node.reconcile_managed_capture_startup()
+        .map_err(|error| io::Error::other(error.message))?;
 
     // 虚拟网卡先于控制套接字：控制套接字出现时完整节点已经可用。
     // 名字解析配置（macOS、Windows）在常驻程序正常退出时撤掉：守卫活到本函数结束。
