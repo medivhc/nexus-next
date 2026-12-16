@@ -490,8 +490,7 @@ async fn run_inner(
     ));
     let ask_tx = tx.clone();
     // 刚升级过（M7.3）：确认新版本连得上网络，连不上就换回。
-    // confirm_upgrade 生命周期较短、自己会检查 daemon 是否还活着，不强制绑定 shutdown。
-    let _ = (shutdown_notify.clone(), shutdown_flag.clone());
+    // confirm_upgrade 生命周期较短、自己会检查 daemon 是否还活着，不绑定 shutdown。
     tokio::spawn(confirm_upgrade(data_dir.to_path_buf(), tx.clone(), reexec_tx.clone()));
     // 主循环卡死看门狗（#174）：自检连续答不上就退出进程，让服务管理器重新拉起，而不是活着却不应答。
     stall::start(tx.clone());

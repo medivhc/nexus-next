@@ -203,17 +203,8 @@ async fn hold(data_dir: &Path, name: &str, size: Size, created_at: Timestamp, re
     let saved = if restore { load_state(&dir, name) } else { None };
     let cwd = saved.as_ref().and_then(|s| s.cwd.clone()).filter(|c| c.is_dir());
     let mut pty = RealPty::spawn_in(size, cwd.as_deref())?;
-    // 先写 pid 文件再 listen：避免 listen 成功后、write pid 之前被 kill 留下 orphan sock 文件。
-    // 如果 listen 失败，下面会显式清理 pid 文件。
+    let mut accepted = transport::listen(&sock).await?;
     std::fs::write(&pid, std::process::id().to_string())?;
-    let mut accepted = match transport::listen(&sock).await {
-        Ok(a) => a,
-        Err(e) => {
-            let _ = std::fs::remove_file(&pid);
-            let _ = std::fs::remove_file(&sock);
-            return Err(e);
-        }
-    };
     // 走到哪一步都要删掉这两个文件：常驻程序靠它们找会话。记下的状态只在会话真的结束时删（见下面 `ended`）。
     struct Cleanup(PathBuf, PathBuf, PathBuf, bool);
     impl Drop for Cleanup {
