@@ -107,6 +107,12 @@ public class NexusVpnService extends VpnService {
 
     /** R181：核心判断本机身份已不被网络认可（其他设备说本机不在名册里）。 */
     private static volatile boolean sEvicted;
+    /** R196：最近一次状态刷新给出的延迟（核心的 {@code latency}，JSON 文本）；首页据此显示。 */
+    private static volatile String sLatency = "";
+
+    static String getLatencyJson() {
+        return sRunning ? sLatency : "";
+    }
 
     static boolean isEvicted() {
         return sEvicted && sRunning;
@@ -1280,6 +1286,7 @@ public class NexusVpnService extends VpnService {
         runningCaptureService = null;
         runningProfile = null;
         sRunning = false;
+        sLatency = "";
         EnrollmentNotice.stop();
         setVpnState(STATE_DISCONNECTED);
         capture = null;
@@ -1575,6 +1582,8 @@ public class NexusVpnService extends VpnService {
         }
         String state = view.optString("state");
         sEvicted = view.optBoolean("evicted", false);
+        JSONObject latency = view.optJSONObject("latency");
+        sLatency = latency == null ? "" : latency.toString();
         if ("connected".equals(state) || "not_joined".equals(state)) {
             reconnectAttempt = 0;
         }

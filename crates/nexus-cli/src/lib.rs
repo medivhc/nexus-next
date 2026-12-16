@@ -705,6 +705,19 @@ pub enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// 测到另一台设备的下载、上传速率（经 Nexus 通道传真实数据，R196）
+    ///
+    /// 省略设备时选在线、往返最小的那台。会真实消耗流量：默认各方向 4 秒。
+    Speedtest {
+        /// 设备的名字或标识；省略时自动选
+        device: Option<String>,
+        /// 每个方向测几秒（1–10）
+        #[arg(long, default_value_t = nexus_wire::SPEED_TEST_DEFAULT_SECS)]
+        seconds: u32,
+        /// 以 JSON 输出
+        #[arg(long)]
+        json: bool,
+    },
     /// 把本机的常驻程序换成新版本，并重新启动（终端会话不断）
     ///
     /// 先检查新版本能运行、协议主版本相同、能读数据目录；换上之后要在 --confirm-within 内连上升级前在线的设备，
@@ -2018,6 +2031,12 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             return question_answer(ctl, id, node.clone(), *yes, *no, choose, text.as_deref(), *json, sink).await
         }
         Cmd::Path { device, json } => (CtlRequest::Paths { device: device.clone() }, *json),
+        Cmd::Speedtest { device, seconds, json } => {
+            if !(1..=10).contains(seconds) {
+                return fail(sink, EXIT_USAGE, "usage", &format!("--seconds 只接受 1–10：{seconds}"));
+            }
+            (CtlRequest::SpeedTest { device: device.clone(), seconds: *seconds }, *json)
+        }
         Cmd::Upgrade { status: true, json, .. } => (CtlRequest::UpgradeStatus, *json),
         Cmd::Upgrade { rollback: true, json, .. } => (CtlRequest::UpgradeRollback, *json),
         Cmd::Upgrade { file, confirm_within, force, json, to, all, .. } => {
@@ -3769,6 +3788,13 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                     "none" => "还没有升级过。\n".to_string(),
                     other => format!("{other}：{}\n", r.message),
                 }
+            }
+        }
+        CtlResponse::SpeedTest(r) => {
+            if json {
+                doc(json!({ "schema": JSON_SCHEMA, "speedtest": speedtest_json(&r) }))
+            } else {
+                speedtest_text(&r)
             }
         }
         CtlResponse::Paths(devices) => {
@@ -5831,6 +5857,38 @@ fn last_exit_cmd<C: Ctl, K: Sink>(ctl: &C, all: bool, json_out: bool, sink: &mut
     let text: String = shown.iter().map(|e| e.human()).collect::<Vec<_>>().join("\n");
     sink.out(text.as_bytes());
     0
+/// 测速结果（R196）的 JSON：原始字节与毫秒，另给算好的 Mbit/s（时长为 0 时为空）。
+pub fn speedtest_json(r: &nexus_wire::SpeedTestReport) -> Value {
+    json!({
+        "device": r.device,
+        "path": path_str(r.path),
+        "rtt_ms": r.rtt_ms,
+        "down_bytes": r.down_bytes,
+        "down_ms": r.down_ms,
+        "up_bytes": r.up_bytes,
+        "up_ms": r.up_ms,
+        "down_mbps": r.down_mbps(),
+        "up_mbps": r.up_mbps(),
+    })
+}
+
+/// 测速结果（R196）给人看的一行：`到 laptop（直连，往返 38 ms）：下载 42.1 Mbit/s，上传 18.3 Mbit/s`。
+pub fn speedtest_text(r: &nexus_wire::SpeedTestReport) -> String {
+    let mut how = Vec::new();
+    match r.path {
+        Some(PathKind::Direct) => how.push("直连".to_string()),
+        Some(PathKind::Relay) => how.push("中继".to_string()),
+        None => {}
+    }
+    if let Some(ms) = r.rtt_ms {
+        how.push(format!("往返 {ms} ms"));
+    }
+    let rate = |v: Option<f64>| match v {
+        Some(v) => format!("{v:.1} Mbit/s"),
+        None => "未测出".to_string(),
+    };
+    let head = if how.is_empty() { format!("到 {}", r.device) } else { format!("到 {}（{}）", r.device, how.join("，")) };
+    format!("{head}：下载 {}，上传 {}\n", rate(r.down_mbps()), rate(r.up_mbps()))
 }
 
 fn doc(v: Value) -> String {
@@ -6992,5 +7050,31 @@ mod tests {
         assert_eq!((shares[2]["revoked"].as_bool(), shares[2]["expired"].as_bool(), shares[2]["state"].as_str()), (Some(false), Some(false), Some("exhausted")));
         assert_eq!((shares[3]["revoked"].as_bool(), shares[3]["expired"].as_bool(), shares[3]["state"].as_str()), (Some(true), Some(false), Some("revoked")));
         assert_eq!((shares[4]["revoked"].as_bool(), shares[4]["expired"].as_bool(), shares[4]["state"].as_str()), (Some(true), Some(true), Some("revoked")));
+    }
+
+    // covers: R196
+    // FP-R196-08：测速结果给人看的一行与 JSON。
+    #[test]
+    fn speedtest_output() {
+        let r = nexus_wire::SpeedTestReport {
+            device: "laptop".into(),
+            path: Some(PathKind::Direct),
+            rtt_ms: Some(38),
+            down_bytes: 21_050_000,
+            down_ms: 4_000,
+            up_bytes: 9_150_000,
+            up_ms: 4_000,
+        };
+        assert_eq!(speedtest_text(&r), "到 laptop（直连，往返 38 ms）：下载 42.1 Mbit/s，上传 18.3 Mbit/s\n");
+        let j = speedtest_json(&r);
+        assert_eq!(j["path"], "direct");
+        assert_eq!(j["rtt_ms"], 38);
+        assert!((j["down_mbps"].as_f64().unwrap() - 42.1).abs() < 1e-9);
+        // 没有往返、路径不知道、时长为 0（测不出）。
+        let r = nexus_wire::SpeedTestReport { path: None, rtt_ms: None, up_ms: 0, ..r };
+        assert_eq!(speedtest_text(&r), "到 laptop：下载 42.1 Mbit/s，上传 未测出\n");
+        assert!(speedtest_json(&r)["up_mbps"].is_null());
+        let relay = nexus_wire::SpeedTestReport { path: Some(PathKind::Relay), ..r };
+        assert!(speedtest_text(&relay).starts_with("到 laptop（中继）："));
     }
 }
