@@ -649,6 +649,8 @@ public class NexusVpnService extends VpnService {
         if (nativeLibDir == null) {
             nativeLibDir = "";
         }
+        // 上次运行核心的进程是怎么结束的（R250）：系统的记录交给核心对账。
+        ShellDiag.handExitReasonToCore(this, profileDirectory());
         // 蜂窝网络按电源模式保持（R104），不用核心的流量采样，所以 adaptiveCellular 为 false。
         nativeStart(profileDirectory().getAbsolutePath(), lastName, ownedFd, lastRelay, lastDiscovery, lastRendezvous,
             capture.full, capture.strictApps, false, capture.activating ? captureGeneration : 0, nativeLibDir);
