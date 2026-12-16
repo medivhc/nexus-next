@@ -78,6 +78,8 @@ pub struct RelayRuntime {
     /// 传输层实际生效的优先级（R191）：双来源时取数值最小的那条；不在自有候选
     /// 集合里（如只有 home 状态的公共中继）时为 `None`。
     pub priority: Option<u8>,
+    /// 公共后备中继（`--relay default` 混用展开的）：只作后备，不进自有优先集。
+    pub fallback: bool,
 }
 
 /// 一次探测的结果（R128、R130）。
