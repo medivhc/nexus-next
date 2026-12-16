@@ -313,7 +313,7 @@ impl IrohTransport {
         builder = builder.transport_config(quic.build());
         let mut relay = Vec::new();
         #[allow(unused_mut, unused_variables)]
-        let mut fallback_relays = Vec::new();
+        let mut fallback_relays: Vec<RelayUrl> = Vec::new();
         builder = match &config.relay {
             Relay::Default => builder.relay_mode(RelayMode::Default),
             Relay::Disabled => builder.relay_mode(RelayMode::Disabled),

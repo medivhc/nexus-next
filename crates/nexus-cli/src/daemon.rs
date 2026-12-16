@@ -75,7 +75,10 @@ fn parse_relay(relay: &[String]) -> Result<Relay, String> {
 /// `--rendezvous` 可以给多个（R130）：第一个是主碰头服务，其余是额外的；
 /// `default` 展开为公共碰头服务，可以和自建混写，短码发布到全部、查询任意一个。
 /// 没给时返回 `None`（调用方保留按发现开关定的默认值）。`disabled` 只能单独用，混写报错。
-pub fn parse_rendezvous(values: &[String]) -> Result<Option<(Option<String>, Vec<String>)>, String> {
+/// 解析结果：外层 `None` 表示没给；内层是（主碰头服务，其余候选），主为 `None` 表示禁用。
+pub type RendezvousCandidates = Option<(Option<String>, Vec<String>)>;
+
+pub fn parse_rendezvous(values: &[String]) -> Result<RendezvousCandidates, String> {
     if values.is_empty() {
         return Ok(None);
     }
