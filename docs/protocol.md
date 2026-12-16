@@ -239,6 +239,20 @@ M7.1 起，同一协议主版本内的任何两个版本互相连得上（R65）
 不含 URL、路径、源地址、订阅地址与控制器 secret。旧设备（19.28 及更早）解不出新请求，
 回应 `UnsupportedVersion`（「版本较旧，请升级」），不误读。新增 fixtures `19.29.txt`。
 
+### 19.31：工作区目录与管理（R220–R223）
+
+请求末尾（`WebPushUnregister` 之后）追加 `DriveCatalog` 与 `DriveManage { ws, op: DriveManageOp }`；回应末尾（`WebSignChallenge` 之后）追加
+`DriveCatalog { serving, workspaces: Vec<DriveCatalogEntry> }`。`DriveManageOp` 是 `Delete { force }`、`Rename { to }` 或 `Archive { on }`；
+`DriveCatalogEntry` 是 `{ name, head: Option<[u8; 32]>, archived }`。编码见 `crates/nexus-wire/tests/fixtures/19.31.txt`。
+（19.30 由并行中的 R196 测速 PR 占用；两者谁后合并谁把自己的变体排到对方之后并重新生成 fixtures。）
+
+- `DriveCatalog`：和 `DriveInfo` 相同的授权（`node.info`），存储设备按对方的 `drive.read` 过滤后列出，另带是否已归档。
+  对 `DriveCatalog` 回应 `UnsupportedVersion` 的旧存储设备，请求方回落到 `DriveInfo`（看不到归档状态）。
+- `DriveManage`：只接受名册里的设备身份（`Principal::Device`）；agent 与网页登录回应 `Denied`。之后按 `drive.write@<存储设备>/drive/<工作区>`
+  判定并记审计。工作区不存在回应 `NotFound`；改名的新名字已存在、存储设备自己有未提交的改动时删除（未带 `force`）或归档，回应 `InvalidState`。
+  归档后存储设备对该工作区的 `DrivePush` 回应 `InvalidState`。
+- 旧设备（19.30 及更早）回应 `UnsupportedVersion`；请求方在改动任何东西之前先确认所有存储设备都认识新请求，否则整个拒绝（「版本较旧，请先升级」）。
+
 ### 19.17：多端口服务组（R159）
 
 请求末尾追加 `SvcGroups`（授权同 `SvcList`，即 `node.info`；回应 `SvcGroups(Vec<ServiceGroupInfo>)`，只含调用者有 `svc.connect@<设备>/svc/<组>` 的组，不含发布方本机地址）、

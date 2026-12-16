@@ -1,0 +1,6 @@
+# 协议 19.31 新增的消息的编码（tests/compat.rs 生成，不要手改）
+request.drive_catalog 46
+request.drive_manage_archive 4704776f726b0201
+request.drive_manage_delete 4704776f726b0000
+request.drive_manage_rename 4704776f726b0104646f6373
+response.drive_catalog 27010204776f726b01050505050505050505050505050505050505050505050505050505050505050500036f6c640001

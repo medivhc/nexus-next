@@ -258,6 +258,11 @@ fn request_samples() -> Vec<(&'static str, Request)> {
             handle: "cd".repeat(32),
         },
         Request::WebPushUnregister { endpoint: "https://push.example.org/wpush/abc".into() },
+        // 19.31（R220–R223）：工作区目录与管理。
+        Request::DriveCatalog,
+        Request::DriveManage { ws: "work".into(), op: DriveManageOp::Delete { force: false } },
+        Request::DriveManage { ws: "work".into(), op: DriveManageOp::Rename { to: "docs".into() } },
+        Request::DriveManage { ws: "work".into(), op: DriveManageOp::Archive { on: true } },
     ];
     all.into_iter()
         .map(|r| {
@@ -333,6 +338,10 @@ fn request_samples() -> Vec<(&'static str, Request)> {
                 Request::ApprovalDecideWebSigned { .. } => "request.approval_decide_web_signed",
                 Request::WebPushRegister { .. } => "request.web_push_register",
                 Request::WebPushUnregister { .. } => "request.web_push_unregister",
+                Request::DriveCatalog => "request.drive_catalog",
+                Request::DriveManage { op: DriveManageOp::Delete { .. }, .. } => "request.drive_manage_delete",
+                Request::DriveManage { op: DriveManageOp::Rename { .. }, .. } => "request.drive_manage_rename",
+                Request::DriveManage { op: DriveManageOp::Archive { .. }, .. } => "request.drive_manage_archive",
             };
             (name, r)
         })
@@ -528,6 +537,13 @@ fn response_samples() -> Vec<(&'static str, Response)> {
         }]),
         Response::WebSigner { enrolled: true },
         Response::WebSignChallenge { signed_at: Timestamp(1), not_after: Timestamp(120_001), challenge: vec![7; 32] },
+        Response::DriveCatalog {
+            serving: true,
+            workspaces: vec![
+                DriveCatalogEntry { name: "work".into(), head: Some([5; 32]), archived: false },
+                DriveCatalogEntry { name: "old".into(), head: None, archived: true },
+            ],
+        },
     ];
     all.into_iter()
         .map(|r| {
@@ -571,6 +587,7 @@ fn response_samples() -> Vec<(&'static str, Response)> {
                 Response::VaultEntriesV2(_) => "response.vault_entries_v2",
                 Response::WebSigner { .. } => "response.web_signer",
                 Response::WebSignChallenge { .. } => "response.web_sign_challenge",
+                Response::DriveCatalog { .. } => "response.drive_catalog",
             };
             (name, r)
         })

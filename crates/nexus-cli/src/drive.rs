@@ -53,10 +53,13 @@ pub enum DriveCmd {
     },
     /// 列出工作区，或者工作区里的一个目录
     ///
-    /// 例：nexus drive ls；nexus drive ls work:/src
+    /// 例：nexus drive ls；nexus drive ls --remote（加上存储设备上本机还没有的）；nexus drive ls work:/src
     Ls {
         /// <工作区>:/<路径>；不写时列出工作区
         path: Option<String>,
+        /// 列工作区时也问网络里的存储设备：新设备不用事先知道名字，看到后 nexus drive sync <名字> 取过来
+        #[arg(long, conflicts_with_all = ["path", "at"])]
+        remote: bool,
         /// 看某次提交（提交号或至少 8 位的前缀），默认看还没提交的工作树
         #[arg(long, value_name = "提交号")]
         at: Option<String>,
@@ -167,6 +170,46 @@ pub enum DriveCmd {
         #[arg(long)]
         json: bool,
     },
+    /// 删除整个工作区：本机和存储设备上的一起删（--local 只让本机忘掉它）
+    ///
+    /// 不可撤销，要用 --confirm 再写一遍工作区名。有未提交的改动、或者 --local 时本机有没推送的提交，会拒绝，除非 --force。
+    /// 例：nexus drive delete scratch --confirm scratch
+    Delete {
+        ws: String,
+        /// 再写一遍工作区名，确认要删
+        #[arg(long, value_name = "工作区名")]
+        confirm: Option<String>,
+        /// 只删本机的（内容已经在存储设备上），存储设备和别的设备上的不动
+        #[arg(long)]
+        local: bool,
+        /// 连未提交的改动、没推送的提交一起删
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 工作区改名：本机和存储设备上的一起改（--local 只改本机，跟上在别的设备上做的改名）
+    ///
+    /// 分享链接和授权里写的旧名字不会跟着改。
+    /// 例：nexus drive rename work docs
+    Rename {
+        from: String,
+        to: String,
+        #[arg(long)]
+        local: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 归档工作区：之后只能读和同步，不能写入、提交；--off 取消归档
+    ///
+    /// 例：nexus drive archive old-project；nexus drive archive old-project --off
+    Archive {
+        ws: String,
+        #[arg(long)]
+        off: bool,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// 一次请求、一次回应。
@@ -194,6 +237,15 @@ impl Failure {
             Failure::Wire(e) => fail_wire(sink, &e),
             Failure::Other(code, kind, msg) => fail(sink, code, kind, &msg),
         }
+    }
+}
+
+/// 工作区目录；常驻程序还不认识目录请求（比命令行旧）时，不问存储设备的列表退回旧请求。
+async fn catalog<C: Ctl>(ctl: &C, remote: bool) -> Result<DriveResponse, Failure> {
+    match ask(ctl, DriveRequest::Catalog { remote }).await {
+        Err(Failure::Other(EXIT_DAEMON_UNREACHABLE, k, m)) => Err(Failure::Other(EXIT_DAEMON_UNREACHABLE, k, m)),
+        Err(_) if !remote => ask(ctl, DriveRequest::List).await,
+        other => other,
     }
 }
 
@@ -261,8 +313,8 @@ pub(crate) async fn run<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &DriveCmd, c
         DriveCmd::Sync { ws, json } => (ask(ctl, DriveRequest::Sync { ws: ws.clone() }).await, *json),
         DriveCmd::Merge { ws, json } => (ask(ctl, DriveRequest::Merge { ws: ws.clone() }).await, *json),
         DriveCmd::Where { path, json } => (ask(ctl, DriveRequest::Where { path: path.clone() }).await, *json),
-        DriveCmd::Ls { path: None, json, .. } => (ask(ctl, DriveRequest::List).await, *json),
-        DriveCmd::Ls { path: Some(path), at, json } => {
+        DriveCmd::Ls { path: None, remote, json, .. } => (catalog(ctl, *remote).await, *json),
+        DriveCmd::Ls { path: Some(path), at, json, .. } => {
             (ask(ctl, DriveRequest::Ls { path: path.clone(), at: at.clone() }).await, *json)
         }
         DriveCmd::Rm { path, recursive, json } => {
@@ -273,6 +325,21 @@ pub(crate) async fn run<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &DriveCmd, c
             (ask(ctl, DriveRequest::Commit { ws: ws.clone(), message: message.clone() }).await, *json)
         }
         DriveCmd::Log { ws, json } => (ask(ctl, DriveRequest::Log { ws: ws.clone() }).await, *json),
+        DriveCmd::Delete { ws, confirm, local, force, json } => {
+            let Some(confirm) = confirm else {
+                let msg = format!("删除工作区不可撤销：确认要删就再写一遍名字，nexus drive delete {ws} --confirm {ws}");
+                return fail(sink, crate::EXIT_USAGE, "usage", &msg);
+            };
+            let req = DriveRequest::DeleteWorkspace { ws: ws.clone(), confirm: confirm.clone(), local_only: *local, force: *force };
+            (ask(ctl, req).await, *json)
+        }
+        DriveCmd::Rename { from, to, local, json } => {
+            if from.contains(':') || to.contains(':') {
+                return fail(sink, EXIT_INVALID_INPUT, "invalid_input", "rename 改的是工作区的名字，不是文件：写工作区名，不带 :/");
+            }
+            (ask(ctl, DriveRequest::RenameWorkspace { from: from.clone(), to: to.clone(), local_only: *local }).await, *json)
+        }
+        DriveCmd::Archive { ws, off, json } => (ask(ctl, DriveRequest::ArchiveWorkspace { ws: ws.clone(), on: !off }).await, *json),
         DriveCmd::Record { ws, name, stop, json } => {
             let name = (!stop).then(|| name.clone());
             (ask(ctl, DriveRequest::Record { ws: ws.clone(), name }).await, *json)
@@ -312,6 +379,65 @@ fn render(r: &DriveResponse, json: bool) -> String {
                     .collect();
             }
             json!({ "workspaces": list.iter().map(|w| json!({ "name": w.name, "head": w.head, "changes": w.changes })).collect::<Vec<_>>() })
+        }
+        DriveResponse::Catalog { workspaces, unreachable } => {
+            if !json {
+                let mut t = String::new();
+                if workspaces.is_empty() {
+                    t.push_str("没有工作区（nexus drive create <名字>；nexus drive ls --remote 看存储设备上的）\n");
+                }
+                for w in workspaces {
+                    let head = w.head.as_deref().map_or("（没有提交）".to_string(), |h| h[..12].to_string());
+                    let mut line = if w.local {
+                        format!("{:<20} {:<14} 未提交的改动 {}", w.name, head, w.changes)
+                    } else {
+                        format!("{:<20} {:<14} 本机还没有：nexus drive sync {}", w.name, "", w.name)
+                    };
+                    if w.archived {
+                        line.push_str("  已归档");
+                    }
+                    if !w.copies.is_empty() {
+                        let on: Vec<&str> = w.copies.iter().map(|c| c.device.as_str()).collect();
+                        line.push_str(&format!("  存储设备 {}", on.join("、")));
+                    }
+                    t.push_str(line.trim_end());
+                    t.push('\n');
+                }
+                if !unreachable.is_empty() {
+                    t.push_str(&format!("没有回应的设备（上面可能还有工作区）：{}\n", unreachable.join("、")));
+                }
+                return t;
+            }
+            let list: Vec<Value> = workspaces
+                .iter()
+                .map(|w| {
+                    json!({
+                        "name": w.name, "local": w.local, "head": w.head, "changes": w.changes, "archived": w.archived,
+                        "copies": w.copies.iter().map(|c| json!({ "device": c.device, "head": c.head, "archived": c.archived })).collect::<Vec<_>>(),
+                    })
+                })
+                .collect();
+            json!({ "workspaces": list, "unreachable": unreachable })
+        }
+        DriveResponse::Managed { ws, action, devices, message } => {
+            if !json {
+                let what = match action.as_str() {
+                    "deleted" => format!("已删除工作区 {ws}"),
+                    "renamed" => format!("已改名为 {ws}"),
+                    "archived" => format!("已归档工作区 {ws}"),
+                    _ => format!("已取消归档工作区 {ws}"),
+                };
+                let mut t = what;
+                if !devices.is_empty() {
+                    t.push_str(&format!("（存储设备 {} 上也改了）", devices.join("、")));
+                }
+                if !message.is_empty() {
+                    t.push_str(&format!("；{message}"));
+                }
+                t.push('\n');
+                return t;
+            }
+            json!({ "workspace": ws, "action": action, "devices": devices, "message": message })
         }
         DriveResponse::Entries { path, entries } => {
             if !json {

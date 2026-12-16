@@ -4805,7 +4805,7 @@ async fn mcp_call<C: Ctl>(ctl: &C, name: &str, args: &Value) -> (Value, bool) {
             Cmd::Sensor { cmd: sensor_cli::SensorCmd::Capture { node, kind: kind.into(), seconds, out: None, json: true } }
         }
         "nexus_drive_ls" => Cmd::Drive {
-            cmd: drive::DriveCmd::Ls { path: text("path"), at: text("at"), json: true },
+            cmd: drive::DriveCmd::Ls { path: text("path"), at: text("at"), remote: false, json: true },
         },
         "nexus_drive_read" => match text("path") {
             Some(path) => {

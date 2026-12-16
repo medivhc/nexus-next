@@ -13,16 +13,19 @@ use nexus_fabric::{read_msg, read_response, write_msg, write_response, Transport
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use nexus_sys::System;
 use nexus_wire::{
-    AgentCredential, CtlResponse, DriveChange, DriveCommitInfo, DriveEntryInfo, DriveRequest, DriveResponse, DriveSyncReport, DriveWhere,
-    ErrorCode, Input, Request, Response, WireError, WorkspaceInfo,
+    AgentCredential, CtlResponse, DriveChange, DriveCommitInfo, DriveEntryInfo, DriveRequest, DriveResponse, DriveSyncReport, DriveWhere, ErrorCode, Input, Request, Response, WireError, WorkspaceInfo,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io;
 
+mod manage;
+
 pub(crate) const KEY_DRIVE: &str = "drive-v2";
 /// 预读清单单独保存：工作区 → 名字 → 文件（按第一次读到的顺序）。
 pub(crate) const KEY_PROFILES: &str = "drive-profiles-v1";
+/// 已归档的工作区（R223）单独保存：`WsState` 的编码不能加字段（旧数据要能读）。
+pub(crate) const KEY_ARCHIVED: &str = "drive-archived-v1";
 
 type Profiles = BTreeMap<String, BTreeMap<String, Vec<String>>>;
 
@@ -49,6 +52,9 @@ pub(crate) struct DriveState {
     pub serving: bool,
     #[serde(skip)]
     pub profiles: Profiles,
+    /// 已归档的工作区（R223）：只能读和同步，不能写入、提交；存储设备拒收推送。
+    #[serde(skip)]
+    pub archived: std::collections::BTreeSet<String>,
     /// 工作区 → 正在记录的清单（不保存：重启后不再记录）。
     #[serde(skip)]
     pub recording: BTreeMap<String, Recording>,
@@ -68,6 +74,7 @@ impl DriveState {
     pub fn load<S: System>(sys: &S) -> io::Result<Self> {
         let mut state: Self = load(sys, KEY_DRIVE)?.unwrap_or_default();
         state.profiles = load(sys, KEY_PROFILES)?.unwrap_or_default();
+        state.archived = load(sys, KEY_ARCHIVED)?.unwrap_or_default();
         Ok(state)
     }
 }
@@ -150,6 +157,10 @@ impl<T: Transport, S: System> Node<T, S> {
             let _ = server.tx.send(CtlResponse::Error(e)).await;
             return;
         }
+        if let Err(e) = self.drive_writable(&req) {
+            let _ = server.tx.send(CtlResponse::Error(e)).await;
+            return;
+        }
         let result = match req {
             DriveRequest::Cat { path, at, offset, length } => return self.drive_cat(&path, at.as_deref(), offset, length, server).await,
             DriveRequest::Put { path, exec } => self.drive_put(&path, exec, &mut server).await,
@@ -173,6 +184,10 @@ impl<T: Transport, S: System> Node<T, S> {
             DriveRequest::Status { ws } => self.drive_status(&ws),
             DriveRequest::Commit { ws, message } => self.drive_commit(&ws, message).await,
             DriveRequest::Log { ws } => self.drive_log(&ws),
+            DriveRequest::Catalog { remote } => self.drive_catalog(remote, agent.as_ref()).await,
+            DriveRequest::DeleteWorkspace { ws, confirm, local_only, force } => self.drive_delete(&ws, &confirm, local_only, force).await,
+            DriveRequest::RenameWorkspace { from, to, local_only } => self.drive_rename_ws(&from, &to, local_only).await,
+            DriveRequest::ArchiveWorkspace { ws, on } => self.drive_archive(&ws, on).await,
         };
         let resp = match result {
             Ok(r) => CtlResponse::Drive(r),
@@ -549,8 +564,13 @@ impl<T: Transport, S: System> Node<T, S> {
         }
         let ws_of = |p: &str| p.split_once(':').map_or(p.to_string(), |(w, _)| w.to_string());
         match req {
-            DriveRequest::Create { .. } | DriveRequest::Serve { .. } => Err(err(ErrorCode::Denied, "agent 不能执行管理操作")),
-            DriveRequest::List => Ok(()),
+            DriveRequest::Create { .. }
+            | DriveRequest::Serve { .. }
+            | DriveRequest::DeleteWorkspace { .. }
+            | DriveRequest::RenameWorkspace { .. }
+            | DriveRequest::ArchiveWorkspace { .. } => Err(err(ErrorCode::Denied, "agent 不能执行管理操作")),
+            // 目录按 agent 能读的工作区过滤（drive_catalog）。
+            DriveRequest::List | DriveRequest::Catalog { .. } => Ok(()),
             DriveRequest::Ls { path, .. } | DriveRequest::Cat { path, .. } | DriveRequest::Where { path } => {
                 self.drive_agent_may(agent, &ws_of(path), false).await
             }
@@ -755,7 +775,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 }
             }
             if found.is_empty() {
-                return Err(err(ErrorCode::NotFound, format!("本机和存储设备上都没有工作区 {name}")));
+                return Err(err(ErrorCode::NotFound, format!("本机和存储设备上都没有工作区 {name}（nexus drive ls --remote 列出存储设备上的）")));
             }
             self.insert_ws(name, found)?;
         }
@@ -1068,6 +1088,9 @@ impl<T: Transport, S: System> Node<T, S> {
                 Ok(w) => w,
                 Err(e) => return Response::Error(e),
             };
+            if self.is_archived(&ws) {
+                return Response::Error(err(ErrorCode::InvalidState, format!("工作区 {ws} 已归档，存储设备不再接收新的提交")));
+            }
             let get = |h: &Hash| self.commit(*h).ok();
             let accept = match w.head {
                 None => true,

@@ -1146,7 +1146,19 @@ nexus drive create work                  # 之后创建的工作区自动以开�
 nexus drive commit work -m "..."         # 提交后自动推到存储设备
 nexus drive sync work                    # 别的设备：取回历史和目录结构（内容用到时再取），或推送本机的提交
 nexus drive where work:/data             # 副本在哪、是否已同步、本机有多少内容；只在本机时明确写出来
+nexus drive ls --remote                  # 再列出存储设备上有、本机还没有的工作区（新设备不用先知道名字）
 ```
+
+管理工作区（只接受设备身份，agent 不行）：
+
+```sh
+nexus drive rename draft final           # 本机和存储设备一起改名；新名字已存在时拒绝
+nexus drive archive old                  # 归档：还能读和同步，不能写入、提交，存储设备拒收推送；--off 取消
+nexus drive delete old --confirm old     # 删除本机和存储设备上的 old；有未提交的改动时要加 --force
+nexus drive delete old --confirm old --local   # 只让本机忘掉它（提交必须已经在存储设备上）
+```
+
+删除不回收存储设备上的内容对象；别的设备上已经取回的副本要在那台设备上用 `--local` 删除或改名。
 
 没有存储设备时提交只在本机，`commit` 和 `where` 会写明「只在本机」。
 
