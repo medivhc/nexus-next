@@ -370,6 +370,7 @@ nexus daemon --name home
 | `--relay default\|disabled\|<地址>` | 中继：iroh 的公共中继（默认）、不用，或自建的中继 |
 | `--no-discovery` | 不用公共地址发现服务（也就默认不用公共的碰头服务） |
 | `--relay-only` | 只经中继通信，不开 UDP 直连（禁用 UDP 的沙箱、受限网络） |
+| `--allow-virtual-direct` | 允许虚拟网卡（TUN/TAP、WireGuard 等，如 EasyTier/Tailscale）上的地址作直连候选。默认排除：隧道地址经转发到达、与中继同级，还会和中继路径反复切换；物理网卡上的局域网地址不受影响（R189） |
 | `--rendezvous default\|disabled\|<地址>` | 短加入码用的碰头服务：公共的（用了地址发现时的默认）、不用，或自建的（锚点的 `https://<锚点>/pkarr`） |
 | `--proxy 127.0.0.1:1080` | 开本机统一入口（第 9 节） |
 | `--tun nexus0` | 成为完整节点（第 10 节，需要 root） |

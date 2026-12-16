@@ -34,7 +34,7 @@ pub fn transport_config(local_only: bool, relay: &[String], no_discovery: bool) 
         many => Relay::Pool(many.iter().filter(|u| *u != "default" && *u != "disabled").cloned().collect()),
     };
     let rendezvous = (!no_discovery).then(|| nexus_fabric_iroh::rendezvous::DEFAULT_URL.to_string());
-    Config { relay, discovery: !no_discovery, bind: None, direct: true, scheduling: true, rendezvous }
+    Config { relay, discovery: !no_discovery, bind: None, direct: true, scheduling: true, rendezvous, allow_virtual_direct: false }
 }
 
 /// `--tun-net`：网段的起点加前缀。
@@ -184,6 +184,9 @@ async fn run_inner(
         "relay": format!("{:?}", config.relay),
         "discovery": config.discovery,
         "direct": config.direct,
+        "virtual_direct": config.allow_virtual_direct,
+        // 本平台是否判定虚拟网卡（R189）：Windows 暂不判定，开关在那里是空操作，日志里要看得出。
+        "virtual_direct_supported": cfg!(any(target_os = "linux", target_os = "android", target_os = "macos")),
         "rendezvous": config.rendezvous.is_some(),
         "tun": tun.is_some(),
     });
