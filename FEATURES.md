@@ -716,6 +716,32 @@
 - 两边分叉后合并时，空目录和文件一样按三方合并：一边新建或删除的空目录在结果里照办，没人动的空目录还在；
   目录里放进了文件时随文件存在。
 
+### R210 自动同步：别的设备和挂载自动跟上
+- 状态：已实现（**未改节点间协议**：用已有的 DriveInfo/DriveGet/DrivePush 轮询；本机控制协议新增 `AutoSync`。`crates/nexus-cli/tests/drive_autosync.rs` `PASS(sim)`、`PASS(real)`；真机 `NOT_RUN`。见 [需求与验收](docs/feature-points/drive-autosync-conflicts.md)）
+- 常驻程序每 10 秒和存储设备同步一次本机打开过的每个工作区：存储设备上有新提交就取回（本机未提交的改动带到新的头上），本机有没推上去的提交就推上去；挂载跟着工作树走，所以挂载里也随之可见。
+- 两边分叉、本机没有未提交的改动时自动合并并推上去（两边都改的文件按 R213 处理）；本机有未提交的改动时不合并，状态里说明提交后会自动合并。
+- `nexus drive autosync [on|off|status]`：默认开着；关掉后保存，重启后仍关着，手动 `nexus drive sync` 照常可用；`status` 列出每个工作区最近一次自动同步的结果和未处理的冲突数。agent 凭据不能开关。
+- 挂载里的写入仍然要 `nexus drive commit` 才会同步（不自动提交）。
+
+### R211 改动对比
+- 状态：已实现（本机控制协议新增 `Diff`，未改节点间协议。`drive_autosync.rs` `PASS(sim)`、`PASS(real)`；`nexus-drive-core` 单测 `PASS`）
+- `nexus drive diff <工作区>:/<路径>`：默认比较最近一次提交和还没提交的工作树；`--from`、`--to` 指定两次提交；`--with <路径>` 改成比较同一工作区里的两个文件（例如冲突副本）。路径可以是目录，列出其下每个改动的文件。
+- 文本文件逐行比较，输出和 `diff -u` 一样的块；二进制、超过 1 MiB、改动太多、改动的文件超过 100 个时只列出改动类型并说明原因。本机没有的内容从存储设备取。
+
+### R212 回到旧版本
+- 状态：已实现（本机控制协议新增 `Restore`。`drive_autosync.rs` `PASS(sim)`、`PASS(real)`）
+- `nexus drive restore <工作区>:/<路径> --at <提交号>`：把文件、目录或整个工作区（`work:/`）恢复成那次提交里的样子；那次提交里没有它就删掉。结果是未提交的改动，可以先 `diff` 看过再提交，历史不被改写。
+
+### R213 冲突列表和处理
+- 状态：已实现（本机控制协议新增 `Conflicts`、`Resolve`；冲突记录单独保存，工作区状态格式不变。`drive_autosync.rs` `PASS(sim)`、`PASS(real)`；`nexus-drive-core` 单测 `PASS`）
+- 同步时本机未提交的改动和取回的提交改了同一个文件：不再拒绝同步，本机的版本保留，取回的版本另存为 `<文件>.conflict-<设备>`，同步结果里说明。
+- `nexus drive conflicts <工作区>` 列出还没处理的冲突：哪个文件、对方的版本在哪个副本（对方删除了时说明）、来自哪台设备、合并还是同步产生的；别的设备同步来的冲突副本按名字认出。副本被删掉或改名后自动不再列出。
+- `nexus drive resolve <路径> --keep mine|theirs`：mine 删掉冲突副本；theirs 用副本替换原文件（对方删除的就删除）。路径写原文件或副本都可以。结果是未提交的改动。
+
+### R214 历史显示合并的两边
+- 状态：已实现（`DriveCommitInfo` 增加 `parents`。`drive_autosync.rs` `PASS(sim)`、`PASS(real)`；`nexus-drive-core` 单测 `PASS`）
+- `nexus drive log` 列出所有祖先提交（不再只沿第一个父提交），子提交总在父提交前，同时可选时新的在前；合并提交标出两个父提交（`--json` 里每个提交带 `parents`）。
+
 ### R54 预读
 - 状态：已实现（M4.4：按文件记录和预读）
 - 记录一次任务用到的内容，在新设备上提前取好。

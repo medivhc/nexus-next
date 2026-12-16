@@ -6,6 +6,10 @@ async fn setup(w: &World) {
     w.network("laptop", &["anchor", "desktop"]).await;
     let v = w.cli_ok("anchor", &["drive", "serve", "on"]).await;
     assert_eq!(v["serving"], true, "{v}");
+    // 这里的场景演示手动同步和分叉；自动同步（R210）见 drive_autosync.rs。
+    for n in ["laptop", "desktop"] {
+        w.cli_ok(n, &["drive", "autosync", "off"]).await;
+    }
 }
 
 async fn head(w: &World, node: &str, ws: &str) -> Option<String> {

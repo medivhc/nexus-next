@@ -157,3 +157,47 @@ fn merge_keeps_empty_directories() {
     assert_eq!(got, ["deep/a/b", "fill2", "keep", "mine", "theirs"], "gone 被本机删掉；fill 里有了文件");
     assert!(tree::files(&s, merged).unwrap().contains_key("fill/new"));
 }
+
+fn commit_at(s: &mut MemStore, tree: Hash, parents: Vec<Hash>, msg: &str, time_ms: u64) -> Hash {
+    s.put(Commit { tree, parents, device: "d".into(), time_ms, message: msg.into() }.encode())
+}
+
+// covers: R214
+#[test]
+fn log_shows_both_sides_of_a_merge() {
+    let mut s = MemStore::default();
+    let t = tree::empty(&mut s);
+    let a = commit_at(&mut s, t, vec![], "a", 1);
+    let b = commit_at(&mut s, t, vec![a], "b", 2);
+    let x = commit_at(&mut s, t, vec![a], "x", 3);
+    let y = commit_at(&mut s, t, vec![x], "y", 4);
+    let m = commit_at(&mut s, t, vec![b, y], "merge", 5);
+    let log: Vec<String> = history::log(&get(&s), m).unwrap().into_iter().map(|(_, c)| c.message).collect();
+    assert_eq!(log, ["merge", "y", "x", "b", "a"], "合并进来的一条线也在，按时间新的在前");
+    // 时钟不准（父提交时间更晚）时仍然先排子提交。
+    let p = commit_at(&mut s, t, vec![], "parent", 100);
+    let c = commit_at(&mut s, t, vec![p], "child", 50);
+    let log: Vec<String> = history::log(&get(&s), c).unwrap().into_iter().map(|(_, c)| c.message).collect();
+    assert_eq!(log, ["child", "parent"]);
+}
+
+// covers: R213
+#[test]
+fn merge_reports_where_conflict_copies_went() {
+    let mut s = MemStore::default();
+    let base = tree_of(&mut s, &[("a.txt", b"0"), ("del.txt", b"0")]);
+    let ours = tree_of(&mut s, &[("a.txt", b"ours"), ("a.txt.conflict-desk", b"already here"), ("del.txt", b"ours")]);
+    let theirs = tree_of(&mut s, &[("a.txt", b"theirs")]);
+    let (merged, conflicts) = tree::merge_detailed(&mut s, Some(base), ours, theirs, "desk").unwrap();
+    assert_eq!(
+        conflicts,
+        vec![
+            tree::Conflict { path: "a.txt".into(), copy: Some("a.txt.conflict-desk-1".into()) },
+            tree::Conflict { path: "del.txt".into(), copy: None },
+        ],
+        "名字被占用时另存的路径带序号；对方删除时没有副本"
+    );
+    let files = tree::files(&s, merged).unwrap();
+    assert!(files.contains_key("a.txt.conflict-desk-1"));
+    assert!(files.contains_key("del.txt"));
+}

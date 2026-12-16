@@ -988,7 +988,21 @@ pub enum DriveRequest {
     /// 未提交的改动。
     Status { ws: String },
     Commit { ws: String, message: String },
+    /// 提交历史，新的在前；合并进来的两条线都列出（R214）。
     Log { ws: String },
+    /// 冲突列表（R213）：合并或同步时两边都改了的文件，以及它们另存的对方版本。
+    Conflicts { ws: String },
+    /// 处理一处冲突（R213）：`keep` 是 mine（留本机的版本，删掉另存的副本）或 theirs（用对方的版本）。
+    /// `path` 写原文件或另存的副本都可以。结果是未提交的改动。
+    Resolve { path: String, keep: String },
+    /// 改动对比（R211）：`from`（默认最近的提交）到 `to`（默认工作树）之间，`path` 下每个文件改了什么。
+    /// `with` 有值时改为比较同一棵树里的两个文件（例如原文件和冲突副本），此时不能给 `from`。
+    Diff { path: String, from: Option<String>, to: Option<String>, with: Option<String> },
+    /// 回到旧版本（R212）：把工作树里的 `path`（工作区的根表示整个工作区）恢复成提交 `at` 里的样子；
+    /// 那次提交里没有它时删除。结果是未提交的改动。
+    Restore { path: String, at: String },
+    /// 自动同步（R210）：本机定期和存储设备同步所有工作区。`on` 为空时只查询。
+    AutoSync { on: Option<bool> },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1013,6 +1027,78 @@ pub enum DriveResponse {
     Synced(DriveSyncReport),
     Merged { commit: String, conflicts: Vec<String>, sync: DriveSyncReport },
     Where(DriveWhere),
+    Conflicts(Vec<DriveConflict>),
+    /// Resolve 完成：`path` 现在的内容来自 `kept`（mine 或 theirs）。
+    Resolved { path: String, kept: String },
+    Diff(DriveDiff),
+    /// Restore 完成：`commit` 是完整的提交号；`changes` 是之后未提交的改动数。
+    Restored { path: String, commit: String, changes: u32 },
+    AutoSync(DriveAutoSync),
+}
+
+/// 一处冲突（R213）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveConflict {
+    /// 保留了本机版本的文件（工作区里的路径，不带工作区名）。
+    pub path: String,
+    /// 对方的版本另存在哪里；对方删除了这个文件时为空。
+    pub copy: Option<String>,
+    /// 对方的设备。
+    pub from: String,
+    /// 产生冲突的合并提交（merge），或同步来的提交（sync）；从别的设备同步来的冲突副本为空。
+    pub commit: Option<String>,
+    /// merge（合并分叉）、sync（同步时和本机未提交的改动冲突）或 found（工作树里的冲突副本，没有本机记录）。
+    pub kind: String,
+    pub time_ms: u64,
+}
+
+/// 改动对比（R211）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveDiff {
+    /// 两边是什么：提交号、「工作树」或文件路径。
+    pub from: String,
+    pub to: String,
+    pub files: Vec<DriveFileDiff>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveFileDiff {
+    pub path: String,
+    /// added、modified 或 deleted。
+    pub kind: String,
+    /// 没有逐行列出的原因：binary、too_large、too_many_changes、too_many_files；为空时 `hunks` 就是全部改动。
+    pub note: Option<String>,
+    pub hunks: Vec<DriveHunk>,
+}
+
+/// 和 `diff -u` 一样的改动块；`lines` 每行第一个字符是 ' '、'-' 或 '+'。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveHunk {
+    pub old_start: u32,
+    pub old_lines: u32,
+    pub new_start: u32,
+    pub new_lines: u32,
+    pub lines: Vec<String>,
+}
+
+/// 自动同步的设置和每个工作区最近一次的结果（R210）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveAutoSync {
+    pub on: bool,
+    /// 多久同步一次。
+    pub every_secs: u32,
+    pub workspaces: Vec<DriveAutoSyncState>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveAutoSyncState {
+    pub ws: String,
+    /// 同 [`DriveSyncReport::state`]，另有 merged（自动合并了分叉）和 error。
+    pub state: String,
+    pub message: String,
+    /// 自动合并时的冲突数。
+    pub conflicts: u32,
+    pub at_ms: u64,
 }
 
 /// 一次同步的结果。
@@ -1083,6 +1169,8 @@ pub struct DriveCommitInfo {
     pub message: String,
     pub device: String,
     pub time_ms: u64,
+    /// 父提交；合并提交有两个（R214）。
+    pub parents: Vec<String>,
 }
 
 /// 完整节点的虚拟网卡。
