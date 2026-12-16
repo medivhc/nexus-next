@@ -26,17 +26,18 @@
 | 编号 | Given | When | Then | 证据 |
 | --- | --- | --- | --- | --- |
 | FP-R197-01 | VPN 已授权、未连接 | 看图块 / 点按（锁屏或解锁均可） | 灰色「未连接」；点按直接启动 VPN，不需解锁 | `quick_tile` 单测 `disconnected_with_permission_starts_directly_even_when_locked` |
-| FP-R197-02 | 从未授权 VPN | 点按 | 「点按授权并连接」；打开系统授权框，同意后启动；锁屏时先解锁 | 单测 `missing_permission_opens_consent_and_needs_unlock_on_lock_screen`；真机 `NOT_RUN` |
-| FP-R197-03 | VPN 连接中或已连接 | 点按 | 高亮；点按停止（连接中则取消）；锁屏时先解锁 | 单测 `running_tile_is_active_and_stops_but_needs_unlock_when_locked` |
+| FP-R197-02 | 从未授权 VPN | 点按 | 「点按授权并连接」；打开系统授权框，同意后启动；锁屏时先解锁 | 单测 `missing_permission_opens_consent_and_needs_unlock_on_lock_screen`；`PASS(redroid)`：点图块弹出系统「Connection request」，点 OK 后服务启动 |
+| FP-R197-03 | VPN 连接中或已连接 | 点按 | 高亮；点按停止（连接中则取消）；锁屏时先解锁 | 单测 `running_tile_is_active_and_stops_but_needs_unlock_when_locked`；`PASS(redroid)`：设 PIN 锁屏后点图块弹「Enter your PIN」、VPN 未停，输入 PIN 后才停止 |
 | FP-R197-04 | 已连接，通知状态为已连接 / 其他不在线 / 未入网 / 重连 | 看图块第二行 | 「3 台在线」「其他设备不在线」「未入网 · 长按打开」「正在重连」，不含设备名 | 单测 `connected_subtitle_follows_notification_state_without_device_names` |
 | FP-R197-05 | 任意状态 | 无障碍朗读 | 「Nexus 个人网络，<状态>，<点按会做什么>」 | 单测 `description_says_state_and_action` |
 | FP-R197-06 | 外壳给出不合法的事实 | 计算图块 | 退回最保守的「灰色、点按打开授权页」 | 单测 `json_roundtrip_and_bad_input_falls_back_to_consent` |
-| FP-R197-07 | Android 13+，图块未添加 | 首页点「添加到下拉快捷开关」 | 系统弹框；添加后按钮隐藏；拒绝时保持；系统报错时显示手动三步 | `NOT_RUN`（需真机或 AOSP 系统界面） |
-| FP-R197-08 | 下拉展开、图块可见 | 在应用里启停 VPN | 图块随之变化 | `NOT_RUN`（真机） |
-| FP-R197-09 | 长按图块 | — | 打开 Nexus 首页 | `NOT_RUN`（真机） |
+| FP-R197-07 | Android 13+，图块未添加 | 首页点「添加到下拉快捷开关」 | 系统弹框；添加后按钮隐藏；拒绝时保持；系统报错时显示手动三步 | `PASS(redroid)`：移除图块后按钮出现，点按弹「Nexus wants to add the following tile」，ADD TILE 后结果码 2、按钮隐藏；拒绝与手动三步 `NOT_RUN` |
+| FP-R197-08 | 下拉展开、图块可见 | 在应用里启停 VPN | 图块随之变化 | `PASS(redroid)`：点按启动后同一次展开内由「未连接」变为「未入网 · 长按打开」 |
+| FP-R197-09 | 长按图块 | — | 打开 Nexus 首页 | `PASS(redroid)`：长按后前台为 `link.bewith.nexus/.MainActivity` |
 
 ## 验证
 
 - `cargo test -p nexus-android --lib quick_tile`：见 PR。
 - 本地 `javac`（android-34、source 8）与 `aapt2 link` 通过；本机 d8 在任何类上内部错误（环境问题，非本改动），APK 打包以 CI 为准。
-- 真机 / AOSP 交互 `NOT_RUN`：本环境没有 Android 模拟器；系统快捷设置面板不在 UIAutomator 现有用例覆盖范围内。
+- 2026-12-16 在 box 的 redroid（Android 14，x86_64，CI 打的 APK `f223bda`）上手动走查，`PASS(redroid)`：`cmd statusbar add-tile` 后图块显示「Nexus, 点按授权并连接」；点按→系统 VPN 授权→服务启动；已授权后点按直接启动、点按停止；长按开首页；首页一键添加走系统弹框；设 PIN 锁屏时点按先要求解锁。redroid 默认没有 `/dev/tun` 时 `establish()` 报 Cannot create interface，需宿主 `modprobe tun` 并在容器里 `mknod /dev/tun c 10 200`。
+- 未验：真机（含国产系统后台限制）、Android 12 及以下的手动三步、拒绝添加。redroid 不是真机。

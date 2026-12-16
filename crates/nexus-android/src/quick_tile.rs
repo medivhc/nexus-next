@@ -87,7 +87,15 @@ pub fn tile_view(f: &TileFacts) -> TileView {
     TileView {
         state,
         label: "Nexus".to_string(),
-        description: format!("Nexus 个人网络，{subtitle}，{action}"),
+        // 未授权时第二行本身就是动作，朗读时先说状态再说动作，不把同一句念两遍。
+        description: format!(
+            "Nexus 个人网络，{}，{action}",
+            if click == Click::Consent {
+                "未连接"
+            } else {
+                subtitle.as_str()
+            }
+        ),
         subtitle,
         click,
         unlock_first,
@@ -199,6 +207,10 @@ mod tests {
             "Nexus 个人网络，连接中…，点按取消连接"
         );
         assert_eq!(v.label, "Nexus");
+        assert_eq!(
+            tile_view(&TileFacts::default()).description,
+            "Nexus 个人网络，未连接，点按打开授权并连接"
+        );
     }
 
     #[test]
