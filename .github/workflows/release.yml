@@ -1,11 +1,9 @@
-# Prebuilt binaries: pushing a tag vX.Y.Z builds `nexus` for Linux, macOS and
-# Windows and publishes them as a GitHub release.
+# Prebuilt binaries: pushing a tag vX.Y.Z builds `nexus` for Linux, Windows and
+# Android and publishes them as a GitHub release.
 #
 # - Linux: x86_64 and aarch64, musl, statically linked (runs on any Linux
 #   distribution). Both are cross-built on one x86_64 runner with
 #   cargo-zigbuild; the x86_64 binary is smoke-tested on the runner.
-# - macOS (M11.3, R81): aarch64 and x86_64, built on a macOS runner; the
-#   aarch64 binary is smoke-tested there. .tar.gz like Linux.
 # - Windows (M11.3, R82): x86_64 MSVC with the C runtime linked statically
 #   (no VC++ redistributable needed), smoke-tested on the runner. A .zip with
 #   nexus.exe, wintun.dll (checksum-verified by tools/fetch_wintun.py) and
@@ -114,90 +112,6 @@ jobs:
           cp docs/manual.md "dist/$d/manual.md"
           cp -R apps/nexus-management/dist "dist/$d/management"
           if [ "${{ matrix.target }}" = x86_64-unknown-linux-musl ]; then
-            python3 tools/check_release_layout.py --package "dist/$d"
-          else
-            python3 tools/check_release_layout.py --package "dist/$d" --files-only
-          fi
-          tar -C dist -czf "dist/$d.tar.gz" "$d"
-          ls -l dist
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.name }}
-          path: dist/*.tar.gz
-          if-no-files-found: error
-
-  build-macos:
-    name: Build ${{ matrix.target }}
-    runs-on: macos-15
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: aarch64-apple-darwin
-            name: macos-aarch64
-          - target: x86_64-apple-darwin
-            name: macos-x86_64
-    steps:
-      - name: Resolve tag
-        id: tag
-        run: |
-          if [ "${{ github.event_name }}" = push ]; then tag="${{ github.ref_name }}"; else tag="${{ github.event.inputs.tag }}"; fi
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          if [ -n "$tag" ]; then echo "version=${tag#v}" >> "$GITHUB_OUTPUT"; else echo "version=dev" >> "$GITHUB_OUTPUT"; fi
-
-      - name: Check out
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ steps.tag.outputs.tag || github.sha }}
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: release-${{ matrix.target }}
-
-      - name: Build
-        run: cargo build --release --locked -p nexus-cli --bin nexus --target ${{ matrix.target }}
-
-      - name: Check the binary
-        run: |
-          bin=target/${{ matrix.target }}/release/nexus
-          file "$bin"
-          if [ "${{ matrix.target }}" = aarch64-apple-darwin ]; then
-            file "$bin" | grep -q arm64
-            out=$("$bin" --version); echo "$out"
-            if [ "${{ steps.tag.outputs.version }}" != dev ]; then test "$out" = "nexus ${{ steps.tag.outputs.version }}"; fi
-            "$bin" --help > /dev/null
-          else
-            file "$bin" | grep -q x86_64
-          fi
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: apps/nexus-management/package-lock.json
-
-      - name: Build management pages for nexus ui (R158)
-        run: |
-          npm --prefix apps/nexus-management ci
-          npm --prefix apps/nexus-management run build
-
-      - name: Package
-        run: |
-          d=nexus-${{ steps.tag.outputs.version }}-${{ matrix.name }}
-          mkdir -p "dist/$d"
-          cp target/${{ matrix.target }}/release/nexus LICENSE README.md "dist/$d/"
-          cp docs/manual.md "dist/$d/manual.md"
-          cp -R apps/nexus-management/dist "dist/$d/management"
-          if [ "${{ matrix.target }}" = aarch64-apple-darwin ]; then
             python3 tools/check_release_layout.py --package "dist/$d"
           else
             python3 tools/check_release_layout.py --package "dist/$d" --files-only
@@ -357,7 +271,7 @@ jobs:
 
   release:
     name: Publish release
-    needs: [build, build-macos, build-windows, build-android]
+    needs: [build, build-windows, build-android]
     if: github.event_name == 'push' || github.event.inputs.tag != ''
     runs-on: ubuntu-24.04
     steps:
@@ -376,14 +290,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
-          notes="预编译的二进制：Linux（x86_64、aarch64，静态链接，任何发行版都能用）、macOS（Apple 芯片、Intel）、Windows（x86_64）、Android（APK，含 arm64-v8a 与 x86_64 及内置精简 clash-rs 本地代理引擎）。
+          notes="预编译的二进制：Linux（x86_64、aarch64，静态链接，任何发行版都能用）、Windows（x86_64）、Android（APK，含 arm64-v8a 与 x86_64 及内置精简 clash-rs 本地代理引擎）。
 
-          Linux、macOS：
+          Linux：
               tar xzf nexus-<版本>-<系统>-<架构>.tar.gz
               sudo install nexus-<版本>-<系统>-<架构>/nexus /usr/local/bin/
               sudo mkdir -p /usr/local/share/nexus && sudo cp -R nexus-<版本>-<系统>-<架构>/management /usr/local/share/nexus/
           （第二行装的是 nexus ui 的本机网页管理界面；也可以不安装，在解开的目录里直接运行 ./nexus ui。）
-          macOS 上第一次运行如果被拦（没有签名）：xattr -d com.apple.quarantine /usr/local/bin/nexus
           Windows：解开 nexus-<版本>-windows-x86_64.zip，nexus.exe、wintun.dll 和 management 目录放在同一个目录（虚拟网卡要用 wintun.dll，nexus ui 要用 management）。
 
           用法见压缩包里的 manual.md。所有设备要用同一个版本。校验：sha256sum -c SHA256SUMS"

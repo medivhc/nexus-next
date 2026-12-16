@@ -32,7 +32,9 @@
 
 ## 上手
 
-预编译的 Linux / macOS / Windows 二进制在 Releases 页面；或者从源码构建：
+当前支持 Linux、Windows 和 Android，官方预编译包在 Releases 页面。macOS 暂不受支持，不再构建、验证或发布新的 macOS 包；历史版本仍可下载。
+
+也可以从源码构建：
 
 ```sh
 cargo build --release -p nexus-cli       # target/release/nexus
@@ -101,7 +103,7 @@ NEXUS_SIM_SEED=7 cargo test --test scenarios node_sees_peer_status::sim   # 复�
 `tools/android_management_e2e.py`、`tools/android_enrollment_e2e.py`（Android 容器/模拟器验收）。
 
 发布：改根目录 `Cargo.toml` 的 `version`，CI 通过后打标签 `v<版本>` 并推送；`.github/workflows/release.yml` 构建
-Linux / macOS / Windows 预编译包发布到 Releases。不带标签手动运行这个工作流只构建、不发布。
+Linux / Windows 预编译包和 Android APK 发布到 Releases。不带标签手动运行这个工作流只构建、不发布。
 
 开发按「功能文档 → 功能点 → 验收场景 → 实现」的顺序：先在 `FEATURES.md` 写需求，在 `docs/feature-points/` 写功能点，
 再写失败的验收场景，最后实现。

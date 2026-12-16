@@ -121,7 +121,7 @@
 | R88 | Android 的计费网络识别 | 已实现 | [#43](https://github.com/medivhc/nexus-next/issues/43) | [#33](https://github.com/medivhc/nexus-next/pull/33) | 虚拟多路径已测；真实 Wi-Fi/蜂窝未验 |
 | R104 | Android 电源模式与一键停止 | 已实现 | [#43](https://github.com/medivhc/nexus-next/issues/43) | [#38](https://github.com/medivhc/nexus-next/pull/38) | 电源模式有测试，真实 8h 功耗 A/B 尚未验证 |
 | R112 | Android 按应用选择出口 | 已实现 | [#43](https://github.com/medivhc/nexus-next/issues/43)、[#47](https://github.com/medivhc/nexus-next/issues/47) | [#45](https://github.com/medivhc/nexus-next/pull/45)、[#46](https://github.com/medivhc/nexus-next/pull/46) | 代码已合入；PR #46 的 AOSP 双 App 回归已合入；真机、AAAA 语义仍待验 |
-| R81 | macOS 版本 | 已实现 | — | [#31](https://github.com/medivhc/nexus-next/pull/31) | GitHub 平台 runner 验证，不等于真实用户设备验收 |
+| R81 | macOS 版本 | 已实现 | — | [#31](https://github.com/medivhc/nexus-next/pull/31) | 历史 GitHub runner 验证；当前暂停 macOS 支持、CI 与新包发布 |
 | R82 | Windows 版本 | 已实现 | — | [#31](https://github.com/medivhc/nexus-next/pull/31) | GitHub 平台 runner 验证，不等于真实用户设备验收 |
 | R83 | Windows 的虚拟网卡 | 已实现 | — | [#31](https://github.com/medivhc/nexus-next/pull/31) | GitHub 平台 runner 验证，不等于真实用户设备验收 |
 | R84 | Windows 的升级与会话保持 | 已实现 | — | [#31](https://github.com/medivhc/nexus-next/pull/31) | GitHub 平台 runner 验证，不等于真实用户设备验收 |
