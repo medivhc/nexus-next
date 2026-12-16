@@ -669,6 +669,20 @@ impl Drop for IrohTransport {
     }
 }
 
+/// 发起连接的超时（原生构建）。浏览器里的 wasm 没有 tokio 的计时器（std 时间未实现，会 panic），
+/// 网页节点只经中继的 WebSocket 连接，由浏览器自己的超时兜底，这里不加。
+async fn dial_timeout<F: std::future::Future>(dur: std::time::Duration, fut: F) -> Result<F::Output, ()> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        tokio::time::timeout(dur, fut).await.map_err(|_| ())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = dur;
+        Ok(fut.await)
+    }
+}
+
 /// 去掉落在虚拟网段里的 IP 地址（R189）；中继与自定义传输地址不动。
 fn strip_virtual_addrs(addr: &mut EndpointAddr, nets: &[(std::net::IpAddr, u8)]) {
     #[cfg(not(target_arch = "wasm32"))]
@@ -730,7 +744,7 @@ impl Transport for IrohTransport {
             tokio::pin!(dial);
             // async 块返回 io::Result<IrohConnection>（即 iroh::endpoint::Connection，
             // 本文件顶部 alias 为 IrohConnection；nexus_fabric::Connection 是 trait，同名冲突）。
-            let timeout_result: io::Result<IrohConnection> = tokio::time::timeout(CONNECT_TIMEOUT, async {
+            let timeout_result: io::Result<IrohConnection> = dial_timeout(CONNECT_TIMEOUT, async {
                 loop {
                     tokio::select! {
                         res = &mut dial => match res {
@@ -759,7 +773,7 @@ impl Transport for IrohTransport {
             .map_err(|_| io_err("连接超时（15 秒内没有建立）"))?;
             timeout_result?
         } else {
-            match tokio::time::timeout(CONNECT_TIMEOUT, self.ep.connect(addr, proto.alpn())).await {
+            match dial_timeout(CONNECT_TIMEOUT, self.ep.connect(addr, proto.alpn())).await {
                 Ok(Ok(conn)) => conn,
                 Ok(Err(e)) => {
                     #[cfg(not(target_arch = "wasm32"))]
