@@ -1769,6 +1769,9 @@ pub enum CtlRequest {
     /// （0 为默认 [`SPEED_TEST_DEFAULT_SECS`]）。回应 `SpeedTest`。
     #[cfg(not(target_arch = "wasm32"))]
     SpeedTest { device: Option<String>, seconds: u32 },
+    /// 同 `Upgrade`，另带 `allow_unverified`（R167）：缺校验文件的归档包只有在它为真时才放行。
+    /// 旧版常驻程序不认识它，命令行在 `UnsupportedVersion` 时回退到 `Upgrade`。
+    UpgradeV2 { file: String, confirm_ms: u64, force: bool, allow_unverified: bool },
 }
 
 /// 一台登记的签名审批设备（R137），给人看。

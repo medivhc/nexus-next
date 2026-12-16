@@ -342,6 +342,19 @@ impl ApprovalBook {
         grants.into_iter().map(Remembered::Allow).chain(denials.into_iter().map(Remembered::Deny)).collect()
     }
 
+    /// 导出仍有效的限时放行与记住的拒绝，并清理过期项（R200，写盘用）。
+    pub fn export_remembered(&mut self, now: Timestamp) -> (Vec<TempGrant>, Vec<TempDenial>) {
+        self.grants.retain(|g| now < g.until);
+        self.denials.retain(|d| now < d.until);
+        (self.grants.clone(), self.denials.clone())
+    }
+
+    /// 从磁盘恢复限时放行与记住的拒绝（R200）：丢掉已过期的，保留 `signed` 约束。
+    pub fn import_remembered(&mut self, grants: Vec<TempGrant>, denials: Vec<TempDenial>, now: Timestamp) {
+        self.grants = grants.into_iter().filter(|g| now < g.until).collect();
+        self.denials = denials.into_iter().filter(|d| now < d.until).collect();
+    }
+
     /// 清除记住的裁决（限时放行和记住的拒绝）：某个 agent 的，或者全部（`None`）。返回清除的条数。
     pub fn revoke_grants(&mut self, agent: Option<&PublicKey>) -> usize {
         let before = self.grants.len() + self.denials.len();
@@ -638,5 +651,62 @@ mod tests {
             log
         };
         assert_eq!(run(), run());
+    }
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::*;
+    use crate::crypto::SecretKey;
+    use crate::path::{Capability, ResourcePath};
+
+    fn action(cap: &str, res: &str) -> Action {
+        Action { capability: Capability::parse(cap).unwrap(), resource: ResourcePath::parse(res).unwrap() }
+    }
+
+    #[test]
+    fn remembered_grants_and_denials_round_trip_and_expire() {
+        // covers: R200
+        let who = SecretKey::from_seed([7; 32]).public();
+        let act = action("term.exec", "home");
+        let mut b = ApprovalBook::default();
+        let req = ApprovalRequest {
+            id: "r1".into(),
+            agent: who,
+            agent_label: "ci".into(),
+            via: NodeId([2; 32]),
+            action: act.clone(),
+            detail: "echo ok".into(),
+            reason: Some("检查版本".into()),
+            created_at: Timestamp(0),
+            deadline: Timestamp(DEFAULT_TIMEOUT_MS),
+            signature: None,
+            per_call: false,
+        };
+        b.open(req.clone()).unwrap();
+        b.decide("r1", Decision::Ttl { ttl_ms: 60_000 }, Timestamp(10)).unwrap();
+        let mut r2 = req.clone();
+        r2.id = "r2".into();
+        r2.action = action("term.exec", "other");
+        b.open(r2).unwrap();
+        b.decide("r2", Decision::DenyFor { note: "今天别动".into(), ttl_ms: 60_000 }, Timestamp(10)).unwrap();
+        let (grants, denials) = b.export_remembered(Timestamp(20));
+        assert_eq!(grants.len(), 1);
+        assert_eq!(denials.len(), 1);
+        // 恢复到一个新的审批簿：还在有效期的保留、过期的丢掉；pending 不会跟着回来。
+        let mut b2 = ApprovalBook::default();
+        b2.import_remembered(grants.clone(), denials.clone(), Timestamp(20));
+        assert!(b2.temp_allows(&who, &act, Timestamp(20)));
+        assert_eq!(b2.temp_denies(&who, &action("term.exec", "other"), Timestamp(20)).as_deref(), Some("今天别动"));
+        assert!(b2.pending(Timestamp(20)).is_empty());
+        let mut b3 = ApprovalBook::default();
+        b3.import_remembered(grants, denials, Timestamp(60_011));
+        assert!(b3.remembered(Timestamp(60_011)).is_empty());
+        // signed 约束随记录保留（限时放行不能被当成签名放行）
+        let signed = TempGrant { agent: who, agent_label: "ci".into(), action: act.clone(), until: Timestamp(999), signed: false };
+        let mut b4 = ApprovalBook::default();
+        b4.import_remembered(vec![signed], vec![], Timestamp(1));
+        assert!(b4.temp_allows(&who, &act, Timestamp(1)));
+        assert!(!b4.temp_allows_signed(&who, &act, Timestamp(1)));
     }
 }

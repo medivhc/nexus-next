@@ -47,6 +47,19 @@ pub(crate) struct WebSignerRecord {
     pub sign_count: u32,
 }
 
+/// 限时放行与记住的拒绝（R200）。只落这两类；pending、waiters、recent 留在内存里。
+pub(crate) const KEY_APPROVAL_BOOK: &str = "approval-book-v1";
+
+/// 落盘的审批规则（R200）：身份（agent 公钥 + 动作）、到期时间、签名放行标记与拒绝说明。
+/// 不含 `ApprovalRequest` 的自由文本 `reason`。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct BookStore {
+    #[serde(default)]
+    pub grants: Vec<nexus_core_proto::approval::TempGrant>,
+    #[serde(default)]
+    pub denials: Vec<nexus_core_proto::approval::TempDenial>,
+}
+
 /// 一台登记的签名审批设备（R137）。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct SignerRecord {
@@ -84,13 +97,26 @@ pub(crate) struct ApprovalState {
 
 impl ApprovalState {
     pub fn load<S: System>(sys: &S) -> std::io::Result<Self> {
+        let mut book = ApprovalBook::default();
+        // R200：恢复限时放行与记住的拒绝，丢掉已过期的；旧数据目录没有这个 key 时当作空。
+        let store: Option<BookStore> = load(sys, KEY_APPROVAL_BOOK)?;
+        if let Some(store) = store {
+            book.import_remembered(store.grants, store.denials, sys.now());
+        }
         Ok(Self {
+            book,
             config: load(sys, KEY_APPROVAL)?.unwrap_or_default(),
             signers: load(sys, KEY_SIGNERS)?.unwrap_or_default(),
             web_signers: load(sys, KEY_WEB_SIGNERS)?.unwrap_or_default(),
             ..Default::default()
         })
     }
+}
+
+/// 把仍有效的限时放行与记住的拒绝写回磁盘（R200）。写失败不改变已经生效的裁决，只返回错误。
+fn save_book<S: System>(sys: &S, book: &mut ApprovalBook) -> Result<(), WireError> {
+    let (grants, denials) = book.export_remembered(sys.now());
+    save(sys, KEY_APPROVAL_BOOK, &BookStore { grants, denials }).map_err(internal)
 }
 
 /// 判定的结果：直接放行，或者要等本人批准。
@@ -457,7 +483,10 @@ impl<T: Transport, S: System> Node<T, S> {
                 Err(e) => Response::Error(e),
             },
             Request::ApprovalRevokeGrants { agent } => {
-                Response::ApprovalGrantsRevoked { count: self.approvals.borrow_mut().book.revoke_grants(agent.as_ref()) as u32 }
+                let mut st = self.approvals.borrow_mut();
+                let count = st.book.revoke_grants(agent.as_ref()) as u32;
+                let _ = save_book(&self.system, &mut st.book);
+                Response::ApprovalGrantsRevoked { count }
             }
             Request::ApprovalRules => Response::ApprovalRules(self.approval_rules_local()),
             Request::ApprovalListV2 => Response::ApprovalsV2(self.approval_list_v2_local(roster, peer)),
@@ -600,6 +629,10 @@ impl<T: Transport, S: System> Node<T, S> {
         let result = {
             let mut st = self.approvals.borrow_mut();
             let r = if unsigned_deny_ok { st.book.decide_signed(id, decision, now) } else { st.book.decide(id, decision, now) };
+            if r.is_ok() {
+                // R200：记住的放行/拒绝落盘，重启后仍然有效。
+                let _ = save_book(&self.system, &mut st.book);
+            }
             if let Ok(resolution) = &r {
                 if let Some(tx) = st.waiters.remove(id) {
                     let _ = tx.send(resolution.clone());
@@ -730,6 +763,9 @@ impl<T: Transport, S: System> Node<T, S> {
         let result = {
             let mut st = self.approvals.borrow_mut();
             let r = st.book.decide_signed(id, decision, now);
+            if r.is_ok() {
+                let _ = save_book(&self.system, &mut st.book);
+            }
             if let Ok(resolution) = &r {
                 if let Some(tx) = st.waiters.remove(id) {
                     let _ = tx.send(resolution.clone());
@@ -1312,7 +1348,12 @@ impl<T: Transport, S: System> Node<T, S> {
             None => roster.device(self.me()).cloned().ok_or_else(|| internal("本机不在名册里"))?,
         };
         if device.node_id == self.me() {
-            let count = self.approvals.borrow_mut().book.revoke_grants(agent.as_ref()) as u32;
+            let count = {
+                let mut st = self.approvals.borrow_mut();
+                let count = st.book.revoke_grants(agent.as_ref()) as u32;
+                let _ = save_book(&self.system, &mut st.book);
+                count
+            };
             return Ok(CtlResponse::ApprovalGrantsRevoked { node: device.name, count });
         }
         let reply = tokio::time::timeout(REQUEST_TIMEOUT, self.request(&device, Request::ApprovalRevokeGrants { agent }, None))

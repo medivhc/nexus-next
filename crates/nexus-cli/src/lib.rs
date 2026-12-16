@@ -724,6 +724,9 @@ pub enum Cmd {
         /// 不升级本机，升级其他所有在线的设备（按名字顺序，一台换回了就停）
         #[arg(long)]
         all: bool,
+        /// 升级件（归档包）缺少校验文件时也放行（记审计，状态里 verified=false；确认来源可信再用）
+        #[arg(long)]
+        allow_unverified: bool,
         /// 查看最近一次升级的状态
         #[arg(long, conflicts_with_all = ["file", "rollback", "to", "all"])]
         status: bool,
@@ -1746,6 +1749,10 @@ pub fn parse_ttl(text: &str) -> Option<u64> {
 /// 到本机常驻程序的控制通道。每次调用打开一个会话。
 pub trait Ctl {
     fn open(&self, req: CtlRequest) -> impl Future<Output = io::Result<CtlClient>>;
+    /// 本机数据目录（R197：读 upgrade.json 的校验结果等本机状态）；测试替身或没有本机目录时为 `None`。
+    fn data_dir(&self) -> Option<&std::path::Path> {
+        None
+    }
 
     /// 本机常驻程序的连接诊断日志（R174，`<数据目录>/diag.jsonl`）；只有本人入口知道，agent 与远端为空。
     fn diag_log(&self) -> Option<std::path::PathBuf> {
@@ -1769,6 +1776,7 @@ pub fn with_reason(req: CtlRequest, reason: Option<&str>) -> CtlRequest {
                 CtlRequest::WithReason { .. }
                     | CtlRequest::ExecWithReason { .. }
                     | CtlRequest::Upgrade { .. }
+                    | CtlRequest::UpgradeV2 { .. }
                     | CtlRequest::UpgradeStatus
                     | CtlRequest::UpgradeRollback
             ) =>
@@ -2009,19 +2017,27 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         }
         Cmd::Upgrade { status: true, json, .. } => (CtlRequest::UpgradeStatus, *json),
         Cmd::Upgrade { rollback: true, json, .. } => (CtlRequest::UpgradeRollback, *json),
-        Cmd::Upgrade { file, confirm_within, force, json, to, all, .. } => {
+        Cmd::Upgrade { file, confirm_within, force, json, to, all, allow_unverified, .. } => {
             let Some(confirm_ms) = parse_ttl(confirm_within) else {
                 return fail(sink, EXIT_USAGE, "usage", &format!("--confirm-within 的格式不对：{confirm_within}（例如 60s、5m）"));
             };
             if *all || !to.is_empty() {
                 let file = std::path::PathBuf::from(file.clone().unwrap_or_default());
-                let opts = push::Options { file, confirm_ms, force: *force, to: to.clone(), all: *all, json: *json };
+                let opts = push::Options {
+                    file,
+                    confirm_ms,
+                    force: *force,
+                    to: to.clone(),
+                    all: *all,
+                    json: *json,
+                    allow_unverified: *allow_unverified,
+                };
                 return push::run(ctl, &opts, sink).await;
             }
             let file = file.clone().unwrap_or_default();
             // 常驻程序的工作目录不一定和这里一样：给它绝对路径。
             let file = std::path::absolute(&file).map(|p| p.display().to_string()).unwrap_or(file);
-            (CtlRequest::Upgrade { file, confirm_ms, force: *force }, *json)
+            (CtlRequest::UpgradeV2 { file, confirm_ms, force: *force, allow_unverified: *allow_unverified }, *json)
         }
         Cmd::Iface { name, metered, json } => {
             let set = match (name, metered.as_deref()) {
@@ -2632,6 +2648,15 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         Err(e) => {
             let message = format!("连不上本机的常驻程序（{e}）{DAEMON_HINT}");
             return fail_for(plain, sink, EXIT_DAEMON_UNREACHABLE, "daemon_unreachable", &message);
+        }
+        Ok(CtlResponse::Error(e)) if e.code == ErrorCode::UnsupportedVersion && matches!(cmd, Cmd::Upgrade { .. }) => {
+            return fail_for(
+                plain,
+                sink,
+                EXIT_INVALID_STATE,
+                "invalid_state",
+                &format!("本机的常驻程序版本较旧，不支持带校验状态的升级：请先重启常驻程序（nexus daemon）后再试（{}）", e.message),
+            );
         }
         Ok(r) => r,
     };
@@ -3746,7 +3771,9 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         }
         CtlResponse::Upgrade(r) => {
             if json {
-                doc(json!({ "schema": JSON_SCHEMA, "state": r.state, "from": r.from, "to": r.to, "exe": r.exe, "message": r.message, "id": r.id }))
+                // R197：校验结果在本机的 upgrade.json 里（协议里的 UpgradeReport 不加字段）。
+                let verified = ctl.data_dir().and_then(upgrade::load).and_then(|s| s.verified);
+                doc(json!({ "schema": JSON_SCHEMA, "state": r.state, "from": r.from, "to": r.to, "exe": r.exe, "message": r.message, "id": r.id, "verified": verified }))
             } else {
                 match r.state.as_str() {
                     "pending" => format!(
@@ -5428,14 +5455,27 @@ async fn exec<C: Ctl, R: AsyncRead + Unpin, K: Sink>(ctl: &C, req: CtlRequest, j
     let mut buf = vec![0u8; 64 * 1024];
     let mut stdin_open = true;
     let mut pending: Option<Input> = None;
+    let mut saw_event = false;
     let result: ExecResult = loop {
         tokio::select! {
             biased;
             resp = session.rx.recv() => match resp {
-                Some(CtlResponse::Exec(ExecEvent::Stdout(b))) => if json { collected.out(&b) } else { sink.out(&b) },
-                Some(CtlResponse::Exec(ExecEvent::Stderr(b))) => if json { collected.err(&b) } else { sink.err(&b) },
+                Some(CtlResponse::Exec(ExecEvent::Stdout(b))) => {
+                    saw_event = true;
+                    if json { collected.out(&b) } else { sink.out(&b) }
+                }
+                Some(CtlResponse::Exec(ExecEvent::Stderr(b))) => {
+                    saw_event = true;
+                    if json { collected.err(&b) } else { sink.err(&b) }
+                }
                 Some(CtlResponse::Exec(ExecEvent::Exit(r))) => break r,
-                Some(CtlResponse::Error(e)) => return fail_wire(sink, &e),
+                Some(CtlResponse::Error(e)) => {
+                    // R206：会话还没建立就超时（5 秒内连不上）与命令执行超时分开说，JSON 带 timeout_stage。
+                    if !saw_event && e.code == ErrorCode::Unreachable && e.message.contains("超时") {
+                        return fail_session_open_timeout(sink, &e);
+                    }
+                    return fail_wire(sink, &e);
+                }
                 Some(_) => return fail(sink, EXIT_INTERNAL, "internal", "常驻程序的回应无法理解"),
                 None => return fail(sink, EXIT_INTERNAL, "internal", "常驻程序提前结束了会话"),
             },
@@ -5466,6 +5506,7 @@ async fn exec<C: Ctl, R: AsyncRead + Unpin, K: Sink>(ctl: &C, req: CtlRequest, j
             "exit_code": result.exit_code,
             "signal": result.signal,
             "timed_out": result.timed_out,
+            "timeout_stage": if result.timed_out { Some("command") } else { None },
             "truncated": result.truncated,
             "duration_ms": result.duration_ms,
             "stdout": stdout,
@@ -5478,6 +5519,17 @@ async fn exec<C: Ctl, R: AsyncRead + Unpin, K: Sink>(ctl: &C, req: CtlRequest, j
     exec_exit_code(&result, json, sink)
 }
 
+/// 会话建立超时（R176）：5 秒内连不上目标设备；退出码仍是 108（不可达），JSON 带 timeout_stage。
+fn fail_session_open_timeout<K: Sink>(sink: &mut K, e: &nexus_wire::WireError) -> i32 {
+    let message = format!(
+        "建立到目标设备的会话超时（5 秒内没连上，不是命令执行超时）：{}。设备可能离线、路径不通，或在等待审批；可重试",
+        e.message
+    );
+    let line = json!({ "error": "timeout", "message": message, "timeout_stage": "session_open" });
+    sink.err(format!("{line}\n").as_bytes());
+    EXIT_UNREACHABLE
+}
+
 fn exec_exit_code<K: Sink>(r: &ExecResult, json: bool, sink: &mut K) -> i32 {
     let note = |sink: &mut K, kind: &str, msg: String| {
         if !json {
@@ -5485,7 +5537,11 @@ fn exec_exit_code<K: Sink>(r: &ExecResult, json: bool, sink: &mut K) -> i32 {
         }
     };
     if r.timed_out {
-        note(sink, "timed_out", format!("命令在 {} 毫秒后因超时被终止", r.duration_ms));
+        note(
+            sink,
+            "timed_out",
+            format!("命令在 {} 毫秒后因超时被终止（上限来自 --timeout；不是会话建立超时，可调大 --timeout 后重试）", r.duration_ms),
+        );
         return EXIT_TIMED_OUT;
     }
     if r.truncated {
@@ -6747,6 +6803,36 @@ fn read_unified_input(file: &std::path::Path) -> Result<nexus_net_core::import::
 
 #[cfg(test)]
 mod tests {
+
+    /// R206：命令超时（124，--timeout）与会话建立超时（108，timeout_stage=session_open）区分开。
+    #[test]
+    fn exec_timeout_stage_is_reported() {
+        // covers: R206
+        use nexus_wire::ExecResult;
+        struct Collect(Vec<u8>);
+        impl Sink for Collect {
+            fn out(&mut self, bytes: &[u8]) {
+                self.0.extend_from_slice(bytes)
+            }
+            fn err(&mut self, bytes: &[u8]) {
+                self.0.extend_from_slice(bytes)
+            }
+        }
+        let r = ExecResult { exit_code: None, signal: Some(9), timed_out: true, truncated: false, duration_ms: 5_000 };
+        let mut sink = Collect(Vec::new());
+        let code = super::exec_exit_code(&r, false, &mut sink);
+        assert_eq!(code, EXIT_TIMED_OUT);
+        let text = String::from_utf8_lossy(&sink.0);
+        assert!(text.contains("--timeout") && text.contains("不是会话建立超时"), "{text}");
+        // 会话建立超时的错误对象：带 timeout_stage: "session_open"，退出码仍是 108（不可达）。
+        let mut sink = Collect(Vec::new());
+        let e = nexus_wire::WireError::new(ErrorCode::Unreachable, "连不上 home：超时");
+        let code = super::fail_session_open_timeout(&mut sink, &e);
+        assert_eq!(code, EXIT_UNREACHABLE);
+        let v: Value = serde_json::from_slice(&sink.0).unwrap();
+        assert_eq!(v["timeout_stage"], "session_open", "{v}");
+        assert!(v["message"].as_str().unwrap_or_default().contains("不是命令执行超时"), "{v}");
+    }
     #[test]
     fn open_url_prefers_path_then_template_then_root() {
         let env = vec![("TOKEN".to_string(), "x".to_string()), ("BASE_URL".to_string(), "http://{addr}/v1".to_string())];

@@ -29,6 +29,9 @@ pub enum DaemonAction {
         /// 本机已有不受服务管理的常驻程序（例如前台运行的 nexus daemon）时，请它退出，再由服务接管
         #[arg(long)]
         replace: bool,
+        /// 给服务进程设置的环境变量 KEY=VALUE（可重复，例如 NEXUS_LOCAL_CONTROL_TCP=1）；安装记录只存键名
+        #[arg(long = "env", value_name = "KEY=VALUE")]
+        env: Vec<String>,
         /// 常驻程序的启动参数（同 `nexus daemon` 的选项）
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "常驻程序参数")]
         args: Vec<String>,
@@ -250,6 +253,10 @@ pub struct Spec {
     pub scope: Scope,
     /// 日志写到哪里（launchd 用；其他平台由服务管理器收集）。
     pub log: PathBuf,
+    /// 透传给服务进程的环境变量（R199）；为空时三个平台的输出与之前逐字节一致。
+    pub env: Vec<(String, String)>,
+    /// Windows 有 env 时使用的包装脚本（R199）；其它平台或空 env 时为 None。
+    pub wrapper: Option<PathBuf>,
 }
 
 /// 生成定义文件的内容（字节）。计划任务的 XML 用带 BOM 的 UTF-16LE，`schtasks /XML` 才认。
@@ -266,6 +273,92 @@ pub fn render(env: &Env, spec: &Spec) -> Vec<u8> {
             out
         }
     }
+}
+
+/// 解析 `--env KEY=VALUE`（R199）：键名是合法环境变量名；值里不能有换行或双引号。
+pub fn parse_env_pairs(items: &[String]) -> Result<Vec<(String, String)>, String> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for item in items {
+        let Some((k, v)) = item.split_once('=') else {
+            return Err(format!("--env 的格式应为 KEY=VALUE：{item}"));
+        };
+        if !env_name_ok(k) {
+            return Err(format!("--env 的键名不合法（字母或下划线开头，只含字母、数字、下划线）：{k}"));
+        }
+        if v.contains(['\n', '\r', '\0', '"']) {
+            return Err(format!("--env {k} 的值里不能有换行、回车、NUL 或双引号"));
+        }
+        out.retain(|(ek, _)| ek != k);
+        out.push((k.to_string(), v.to_string()));
+    }
+    Ok(out)
+}
+
+fn env_name_ok(k: &str) -> bool {
+    let mut chars = k.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Windows 计划任务没有环境注入点（R199）：生成一个 .cmd 包装脚本，先 set 再转调 nexus。
+pub fn render_windows_wrapper(spec: &Spec) -> String {
+    let mut out = String::from("@echo off\r\n");
+    for (k, v) in &spec.env {
+        out.push_str(&format!("set \"{k}={}\"\r\n", v.replace('%', "%%")));
+    }
+    let args: Vec<String> = spec.args.iter().map(|a| windows_quote(a)).collect();
+    let line = std::iter::once(format!("\"{}\"", spec.exe.display()))
+        .chain(args)
+        .collect::<Vec<_>>()
+        .join(" ");
+    out.push_str(&format!("{line}\r\n"));
+    out
+}
+
+/// 写文件并尽量收紧权限（R199）：Unix 上 0600；Windows 的 DACL 由 icacls 命令处理。
+fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    std::fs::write(path, bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // 定义文件可能与旧版本权限不同；能设就设，不支持的平台（Windows）忽略。
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+/// 已安装服务定义里声明的环境变量名（R199，只读键名，供 doctor 与终端环境比较）。
+pub fn definition_env_keys(definition: &Path) -> Vec<String> {
+    let mut keys = Vec::new();
+    if let Ok(text) = std::fs::read_to_string(definition) {
+        for line in text.lines() {
+            let line = line.trim();
+            if let Some(rest) = line.strip_prefix("Environment=") {
+                let rest = rest.trim().trim_matches('"');
+                if let Some((k, _)) = rest.split_once('=') {
+                    keys.push(k.to_string());
+                }
+            } else if let Some(k) = line.strip_prefix("<key>").and_then(|l| l.strip_suffix("</key>")) {
+                if env_name_ok(k) && k.starts_with("NEXUS_") {
+                    keys.push(k.to_string());
+                }
+            }
+        }
+    }
+    // Windows：环境变量在包装脚本里（与定义文件同目录）。
+    let wrapper = definition.with_file_name("nexus-service.cmd");
+    if let Ok(text) = std::fs::read_to_string(wrapper) {
+        for line in text.lines() {
+            let line = line.trim();
+            if let Some(rest) = line.strip_prefix("set \"") {
+                let rest = rest.trim_end_matches('"');
+                if let Some((k, _)) = rest.split_once('=') {
+                    keys.push(k.to_string());
+                }
+            }
+        }
+    }
+    keys
 }
 
 fn systemd_quote(s: &str) -> String {
@@ -291,6 +384,12 @@ pub fn render_systemd(spec: &Spec) -> String {
         Scope::User => "default.target",
         Scope::System => "multi-user.target",
     };
+    // R199：每个 --env 一行 Environment="KEY=VALUE"；没有时输出与之前逐字节一致。
+    let env_lines: String = spec
+        .env
+        .iter()
+        .map(|(k, v)| format!("Environment={}\n", systemd_quote(&format!("{k}={v}"))))
+        .collect();
     format!(
         "# 由 nexus daemon install 生成（R146）；用 nexus daemon uninstall 移除，重新 install 会覆盖。\n\
          [Unit]\n\
@@ -307,7 +406,7 @@ pub fn render_systemd(spec: &Spec) -> String {
          # 只结束常驻程序本身：终端会话的持有进程要在重启服务时留下来（R66）\n\
          KillMode=process\n\
          Environment=NEXUS_SUPERVISOR={manager}\n\
-         \n\
+         {env_lines}\n\
          [Install]\n\
          WantedBy={wanted}\n",
         exec.join(" ")
@@ -335,6 +434,12 @@ pub fn render_launchd(spec: &Spec) -> String {
         args.push_str(&format!("    <string>{}</string>\n", xml_escape(&a)));
     }
     let log = xml_escape(&spec.log.display().to_string());
+    // R199：EnvironmentVariables 里追加 --env；没有时输出与之前逐字节一致。
+    let env_lines: String = spec
+        .env
+        .iter()
+        .map(|(k, v)| format!("  <key>{}</key>\n  <string>{}</string>\n", xml_escape(k), xml_escape(v)))
+        .collect();
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
@@ -351,6 +456,7 @@ pub fn render_launchd(spec: &Spec) -> String {
          \x20 <dict>\n\
          \x20   <key>NEXUS_SUPERVISOR</key>\n\
          \x20   <string>launchd</string>\n\
+         {env_lines}\
          \x20 </dict>\n\
          \x20 <key>RunAtLoad</key>\n\
          \x20 <true/>\n\
@@ -401,6 +507,11 @@ pub fn windows_quote(arg: &str) -> String {
 
 pub fn render_task_xml(spec: &Spec, user: Option<&str>) -> String {
     let args: Vec<String> = spec.args.iter().map(|a| windows_quote(a)).collect();
+    // R199：有包装脚本时 Command 指向它，Arguments 留空；没有时与之前相同。
+    let (command, arguments) = match &spec.wrapper {
+        Some(w) => (w.display().to_string(), String::new()),
+        None => (spec.exe.display().to_string(), args.join(" ")),
+    };
     let (trigger, principal) = match spec.scope {
         Scope::User => {
             let uid = user.map(|u| format!("<UserId>{}</UserId>", xml_escape(u))).unwrap_or_default();
@@ -431,8 +542,8 @@ pub fn render_task_xml(spec: &Spec, user: Option<&str>) -> String {
          \x20 </Settings>\r\n\
          \x20 <Actions Context=\"Author\"><Exec><Command>{}</Command><Arguments>{}</Arguments></Exec></Actions>\r\n\
          </Task>\r\n",
-        xml_escape(&spec.exe.display().to_string()),
-        xml_escape(&args.join(" "))
+        xml_escape(&command),
+        xml_escape(&arguments)
     )
 }
 
@@ -802,14 +913,24 @@ pub fn install(
     exe: &Path,
     data_dir: &Path,
     daemon_args: &[String],
+    env_pairs: &[(String, String)],
     running: Option<Running>,
     replace: bool,
     wait_gone: &mut dyn FnMut() -> bool,
 ) -> Result<Value, Failure> {
     validate_daemon_args(daemon_args).map_err(usage)?;
     check_scope(env.platform, scope, env.is_root).map_err(usage)?;
-    let spec = Spec { exe: exe.to_path_buf(), args: full_args(data_dir, daemon_args), scope, log: data_dir.join("daemon.log") };
     let path = env.definition_path(scope);
+    // R199：Windows 有 env 时用包装脚本（计划任务没有环境注入点）。
+    let wrapper = (env.platform == Platform::Windows && !env_pairs.is_empty()).then(|| path.with_file_name("nexus-service.cmd"));
+    let spec = Spec {
+        exe: exe.to_path_buf(),
+        args: full_args(data_dir, daemon_args),
+        scope,
+        log: data_dir.join("daemon.log"),
+        env: env_pairs.to_vec(),
+        wrapper: wrapper.clone(),
+    };
     let manager = manager_name(env.platform, scope);
     let content = render(env, &spec);
     let old_def = std::fs::read(&path).ok();
@@ -859,12 +980,33 @@ pub fn install(
     };
     let record_path = data_dir.join(RECORD_FILE);
     let old_record = std::fs::read(&record_path).ok();
-    if action != InstallAction::Unchanged {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| internal(format!("无法创建目录 {}：{e}", dir.display())))?;
-        }
-        std::fs::write(&path, &content).map_err(|e| internal(format!("无法写入 {}：{e}", path.display())))?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| internal(format!("无法创建目录 {}：{e}", dir.display())))?;
     }
+    // R199：Windows 包装脚本（有 env 时写；没有时清掉之前留下的）与 DACL。
+    let mut wrapper_cmds: Vec<SysCommand> = Vec::new();
+    if let Some(w) = &wrapper {
+        let text = render_windows_wrapper(&spec);
+        write_private(w, text.as_bytes()).map_err(|e| internal(format!("无法写入 {}：{e}", w.display())))?;
+        let principal = match scope {
+            Scope::User => env.win_user.clone().or_else(|| env.user.clone()).unwrap_or_else(|| "USERNAME".into()),
+            Scope::System => "SYSTEM".into(),
+        };
+        wrapper_cmds.push(sys(&[
+            "icacls",
+            &w.display().to_string(),
+            "/inheritance:r",
+            "/grant:r",
+            &format!("{principal}:F"),
+        ]));
+    } else if env.platform == Platform::Windows {
+        // 之前带 env 装过、这次没带：清掉旧的包装脚本。
+        let _ = std::fs::remove_file(path.with_file_name("nexus-service.cmd"));
+    }
+    if action != InstallAction::Unchanged {
+        write_private(&path, &content).map_err(|e| internal(format!("无法写入 {}：{e}", path.display())))?;
+    }
+    let env_keys: Vec<&str> = env_pairs.iter().map(|(k, _)| k.as_str()).collect();
     let record = json!({
         "manager": manager,
         "scope": scope.as_str(),
@@ -872,11 +1014,14 @@ pub fn install(
         "exe": exe.display().to_string(),
         "args": spec.args,
         "daemon_args": daemon_args,
+        "env_keys": env_keys,
     });
     let _ = std::fs::create_dir_all(data_dir);
     let wrote_record = std::fs::write(&record_path, format!("{record:#}\n"))
         .map_err(|e| internal(format!("无法写入安装记录 {}：{e}", record_path.display())));
-    let result = wrote_record.and_then(|()| run_all(runner, &install_commands(env, scope, action, &path), &mut done));
+    let mut cmds = wrapper_cmds;
+    cmds.extend(install_commands(env, scope, action, &path));
+    let result = wrote_record.and_then(|()| run_all(runner, &cmds, &mut done));
     if let Err(mut f) = result {
         // 回滚：定义和安装记录恢复成安装前的样子，再让服务管理器重新读取。
         let def_ok = restore(&path, old_def.as_deref()).is_ok();
@@ -941,6 +1086,8 @@ pub fn uninstall(env: &Env, runner: &mut dyn Runner, scope: Option<Scope>, data_
     let (before, after) = uninstall_commands(env, scope);
     run_all(runner, &before, &mut done)?;
     std::fs::remove_file(&path).map_err(|e| internal(format!("无法删除 {}：{e}", path.display())))?;
+    // R199：Windows 包装脚本随服务定义一并清理。
+    let _ = std::fs::remove_file(path.with_file_name("nexus-service.cmd"));
     run_all(runner, &after, &mut done)?;
     let record = data_dir.join(RECORD_FILE);
     if read_record(data_dir).is_some_and(|r| r["manager"] == manager && r["definition_path"] == path.display().to_string()) {
@@ -1103,7 +1250,11 @@ pub fn run<K: Sink>(action: &DaemonAction, data_dir: &Path, sink: &mut K) -> i32
     let runner: &mut dyn Runner = if env.dry_run { &mut dry } else { &mut real };
     let data_dir = std::path::absolute(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
     let (result, json) = match action {
-        DaemonAction::Install { user, system, json, replace, args } => {
+        DaemonAction::Install { user, system, json, replace, env: env_args, args } => {
+            let env_pairs = match parse_env_pairs(env_args) {
+                Ok(p) => p,
+                Err(msg) => return fail(sink, EXIT_USAGE, "usage", &msg),
+            };
             // 常驻程序没有 --json/--user/--system/--replace 选项：写在常驻程序参数之间的也算作 install 自己的。
             let (mut user, mut system, mut json, mut replace) = (*user, *system, *json, *replace);
             let mut daemon_args = Vec::new();
@@ -1134,7 +1285,7 @@ pub fn run<K: Sink>(action: &DaemonAction, data_dir: &Path, sink: &mut K) -> i32
                 }
                 false
             };
-            let r = install(&env, runner, scope, &exe, &data_dir, &daemon_args, running, replace, &mut wait_gone);
+            let r = install(&env, runner, scope, &exe, &data_dir, &daemon_args, &env_pairs, running, replace, &mut wait_gone);
             (r.map(|v| (install_text(&v), v)), json)
         }
         DaemonAction::Uninstall { user, system, json } => {
@@ -1181,6 +1332,8 @@ mod tests {
             args: full_args(Path::new("/var/lib/nexus"), &["--name".into(), "50%$x\"y".into()]),
             scope,
             log: PathBuf::from("/var/lib/nexus/daemon.log"),
+            env: Vec::new(),
+            wrapper: None,
         }
     }
 
@@ -1330,18 +1483,18 @@ mod tests {
         };
         // 新装失败：定义和记录都删掉
         let mut r = Scripted { calls: vec![], f: fail_enable };
-        let e = install(&env, &mut r, Scope::User, exe, &data, &args(&["--name", "a"]), None, false, &mut || true).unwrap_err();
+        let e = install(&env, &mut r, Scope::User, exe, &data, &args(&["--name", "a"]), &[], None, false, &mut || true).unwrap_err();
         assert!(e.message.contains("已回滚") && e.message.contains("删除了刚写入的服务定义"), "{}", e.message);
         assert!(!env.definition_path(Scope::User).exists());
         assert!(!data.join(RECORD_FILE).exists());
         assert_eq!(r.calls.last().unwrap(), &args(&["systemctl", "--user", "daemon-reload"]), "回滚后重新读取");
         // 更新失败：恢复旧定义和旧记录
         let mut ok = DryRunner::default();
-        install(&env, &mut ok, Scope::User, exe, &data, &args(&["--name", "a"]), None, false, &mut || true).unwrap();
+        install(&env, &mut ok, Scope::User, exe, &data, &args(&["--name", "a"]), &[], None, false, &mut || true).unwrap();
         let old_def = std::fs::read(env.definition_path(Scope::User)).unwrap();
         let old_rec = std::fs::read(data.join(RECORD_FILE)).unwrap();
         let mut r = Scripted { calls: vec![], f: fail_enable };
-        let e = install(&env, &mut r, Scope::User, exe, &data, &args(&["--name", "b"]), None, false, &mut || true).unwrap_err();
+        let e = install(&env, &mut r, Scope::User, exe, &data, &args(&["--name", "b"]), &[], None, false, &mut || true).unwrap_err();
         assert!(e.message.contains("恢复了原来的服务定义"), "{}", e.message);
         assert_eq!(std::fs::read(env.definition_path(Scope::User)).unwrap(), old_def);
         assert_eq!(std::fs::read(data.join(RECORD_FILE)).unwrap(), old_rec);
@@ -1355,19 +1508,19 @@ mod tests {
         let exe = Path::new("/usr/bin/nexus");
         let fg = Some(Running { pid: Some(42) });
         let mut dry = DryRunner::default();
-        let e = install(&env, &mut dry, Scope::User, exe, &data, &[], fg, false, &mut || true).unwrap_err();
+        let e = install(&env, &mut dry, Scope::User, exe, &data, &[], &[], fg, false, &mut || true).unwrap_err();
         assert_eq!((e.code, e.kind), (EXIT_INVALID_STATE, "daemon_running"));
         assert!(e.message.contains("--replace") && e.message.contains("kill 42"), "{}", e.message);
         assert!(!env.definition_path(Scope::User).exists(), "拒绝时不写文件");
         assert!(dry.calls.is_empty());
-        let v = install(&env, &mut dry, Scope::User, exe, &data, &[], fg, true, &mut || true).unwrap();
+        let v = install(&env, &mut dry, Scope::User, exe, &data, &[], &[], fg, true, &mut || true).unwrap();
         assert_eq!(v["replaced_pid"], 42);
         assert_eq!(dry.calls[0], args(&["kill", "-TERM", "42"]));
         // 真实执行：前台进程 15 秒内不退出 → 不安装
         let tmp2 = tempfile::tempdir().unwrap();
         let env2 = tmp_env(tmp2.path());
         let mut r = Scripted { calls: vec![], f: |_: &[String]| RunResult::default() };
-        let e = install(&env2, &mut r, Scope::User, exe, &data, &[], fg, true, &mut || false).unwrap_err();
+        let e = install(&env2, &mut r, Scope::User, exe, &data, &[], &[], fg, true, &mut || false).unwrap_err();
         assert!(e.message.contains("没有结束"), "{}", e.message);
         assert!(!env2.definition_path(Scope::User).exists());
     }
@@ -1379,17 +1532,17 @@ mod tests {
         let data = tmp.path().join("data");
         let exe = Path::new("/usr/bin/nexus");
         let mut dry = DryRunner::default();
-        install(&env, &mut dry, Scope::User, exe, &data, &[], None, false, &mut || true).unwrap();
+        install(&env, &mut dry, Scope::User, exe, &data, &[], &[], None, false, &mut || true).unwrap();
         let main = |a: &[String]| RunResult {
             code: 0,
             stdout: if a.iter().any(|x| x == "MainPID") { "42\n".into() } else { String::new() },
             stderr: String::new(),
         };
         let mut r = Scripted { calls: vec![], f: main };
-        let v = install(&env, &mut r, Scope::User, exe, &data, &[], Some(Running { pid: Some(42) }), false, &mut || true).unwrap();
+        let v = install(&env, &mut r, Scope::User, exe, &data, &[], &[], Some(Running { pid: Some(42) }), false, &mut || true).unwrap();
         assert_eq!(v["action"], "unchanged");
         let mut r = Scripted { calls: vec![], f: main };
-        let e = install(&env, &mut r, Scope::User, exe, &data, &[], Some(Running { pid: Some(7) }), false, &mut || true).unwrap_err();
+        let e = install(&env, &mut r, Scope::User, exe, &data, &[], &[], Some(Running { pid: Some(7) }), false, &mut || true).unwrap_err();
         assert_eq!(e.kind, "daemon_running", "服务在跑 42，控制通道上却是 7：另有前台进程");
     }
 
@@ -1411,5 +1564,76 @@ mod tests {
         let x = render_task_xml(&spec(Scope::User), None);
         assert!(x.contains("<TimeTrigger><Repetition><Interval>PT5M</Interval>"), "{x}");
         assert!(x.contains("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"), "{x}");
+    }
+
+    #[test]
+    fn env_is_written_to_all_three_platforms() {
+        // covers: R199
+        let mut s = spec(Scope::User);
+        // 没有 --env 时不会出现额外 Environment 行（保持原输出）。
+        assert!(!render_systemd(&s).contains("Environment=\"FOO="));
+        assert!(!render_launchd(&s).contains("<key>FOO</key>"));
+        s.env = vec![("FOO".into(), "a b".into()), ("BAR".into(), "1".into())];
+        let unit = render_systemd(&s);
+        assert!(unit.lines().any(|l| l == "Environment=\"FOO=a b\""), "{unit}");
+        assert!(unit.lines().any(|l| l == "Environment=\"BAR=1\""), "{unit}");
+        let plist = render_launchd(&s);
+        assert!(plist.contains("<key>FOO</key>\n  <string>a b</string>"), "{plist}");
+        assert!(plist.contains("<key>BAR</key>\n  <string>1</string>"), "{plist}");
+        // Windows：包装脚本内容 + 计划任务指向它。
+        s.wrapper = Some(PathBuf::from("/var/lib/nexus/nexus-service.cmd"));
+        let xml = render_task_xml(&s, Some("PC\\u"));
+        assert!(xml.contains("<Command>/var/lib/nexus/nexus-service.cmd</Command><Arguments></Arguments>"), "{xml}");
+        let w = render_windows_wrapper(&s);
+        assert!(w.contains("@echo off") && w.contains("set \"FOO=a b\""), "{w}");
+        // 解析 --env：合法、重复覆盖、非法拒绝。
+        let pairs = parse_env_pairs(&args(&["A=1", "B=x=y", "A=2"])).unwrap();
+        assert_eq!(pairs, vec![("B".to_string(), "x=y".to_string()), ("A".to_string(), "2".to_string())]);
+        assert!(parse_env_pairs(&args(&["NOEQUALS"])).is_err());
+        assert!(parse_env_pairs(&args(&["1BAD=x"])).is_err());
+        assert!(parse_env_pairs(&args(&["A=x\"y"])).is_err());
+        // 定义文件里的键名（doctor 比较用）。
+        let tmp = tempfile::tempdir().unwrap();
+        let def = tmp.path().join("unit");
+        std::fs::write(&def, render_systemd(&s)).unwrap();
+        let keys = definition_env_keys(&def);
+        assert!(keys.contains(&"FOO".to_string()) && keys.contains(&"NEXUS_SUPERVISOR".to_string()), "{keys:?}");
+    }
+
+    #[test]
+    fn install_passes_env_and_records_only_keys() {
+        // covers: R199
+        let tmp = tempfile::tempdir().unwrap();
+        let env = tmp_env(tmp.path());
+        let data = tmp.path().join("data");
+        let exe = Path::new("/usr/bin/nexus");
+        let pairs = parse_env_pairs(&args(&["NEXUS_LOCAL_CONTROL_TCP=1", "NEXUS_RELAY_PROXY_FROM_ENV=1"])).unwrap();
+        let mut dry = DryRunner::default();
+        install(&env, &mut dry, Scope::User, exe, &data, &args(&["--name", "a"]), &pairs, None, false, &mut || true).unwrap();
+        let def = std::fs::read_to_string(env.definition_path(Scope::User)).unwrap();
+        assert!(def.contains("Environment=\"NEXUS_LOCAL_CONTROL_TCP=1\""), "{def}");
+        assert!(def.contains("Environment=\"NEXUS_RELAY_PROXY_FROM_ENV=1\""), "{def}");
+        let rec = std::fs::read_to_string(data.join(RECORD_FILE)).unwrap();
+        assert!(rec.contains("NEXUS_LOCAL_CONTROL_TCP") && rec.contains("env_keys"), "{rec}");
+        assert!(!rec.contains("NEXUS_LOCAL_CONTROL_TCP=1"), "安装记录只存键名：{rec}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let md = std::fs::metadata(env.definition_path(Scope::User)).unwrap();
+            assert_eq!(md.permissions().mode() & 0o777, 0o600);
+        }
+        // Windows：有 env 时生成包装脚本与 icacls 命令，卸载时清理。
+        let tmp = tempfile::tempdir().unwrap();
+        let win_env = Env { platform: Platform::Windows, ..tmp_env(tmp.path()) };
+        let win_data = tmp.path().join("dataw");
+        let mut dry = DryRunner::default();
+        install(&win_env, &mut dry, Scope::User, exe, &win_data, &args(&["--name", "a"]), &pairs, None, false, &mut || true).unwrap();
+        let wrapper = win_env.definition_path(Scope::User).with_file_name("nexus-service.cmd");
+        let text = std::fs::read_to_string(&wrapper).unwrap();
+        assert!(text.contains("set \"NEXUS_LOCAL_CONTROL_TCP=1\""), "{text}");
+        assert!(dry.calls.iter().any(|c| c[0] == "icacls" && c.iter().any(|a| a == "/inheritance:r")), "{:?}", dry.calls);
+        let mut dry2 = DryRunner::default();
+        uninstall(&win_env, &mut dry2, Some(Scope::User), &win_data).unwrap();
+        assert!(!wrapper.exists(), "卸载后包装脚本应删除");
     }
 }
