@@ -1155,3 +1155,9 @@
 - 状态：已实现（待真机验收。未改线上协议，凭证格式不变，只改校验。`nexus-core-proto` 单测 `transit_capability_tolerates_issuer_clock_ahead_within_leeway` 以虚拟时间覆盖亚秒/数秒偏移、容差边界与过期边界，沙盒 `cargo test -p nexus-core-proto` 96/96、`cargo clippy -p nexus-core-proto --all-targets` 无警告、`python3 tools/check.py` 195/195 与 `--self-test` 均 `PASS`；真机 `NOT_RUN`。见 [需求与验收](docs/feature-points/transit-clock-leeway.md)）
 - 转接凭证由转接节点签发、发起方校验；两台机器时钟可以差一点。`issued_at` 在发起方看来最多在未来 30 秒内时，凭证照常接受，不再报「转接凭证尚未生效」；超出 30 秒仍拒绝。
 - 过期侧不给容差：`not_after` 一到即过期，与 agent 凭据生效侧放宽、过期侧严格的既有做法一致。签名、网络归属与最长有效期（15 分钟）校验不变。
+### R198 Drive 的 MCP 工具补齐：历史、改动对比、同步、合并、建目录、移动
+- 状态：已实现（**未改线上协议**，只在 `nexus mcp` 和命令行里包装已有请求。沙盒仿真场景 `PASS(sim)`，真机 `NOT_RUN`。见 [需求与验收](docs/feature-points/drive-mcp-tools.md)）
+- `nexus mcp` 新增 `nexus_drive_log`（提交历史）、`nexus_drive_diff`（按行比较一个文件的两个版本）、`nexus_drive_sync`、`nexus_drive_merge`、`nexus_drive_mkdir`、`nexus_drive_mv`，agent 不用命令行也能看历史、参与同步和分叉合并、整理目录。
+- `nexus_drive_diff` 默认比较工作区当前的提交和工作树（还没提交的改动）；可指定两边各看哪次提交，或用 `base_path` 把旧的一边换成另一个文件（例如合并留下的 `<文件>.conflict-<设备>`）。返回统一格式文本和增删行数；超过 1 MiB 不逐行比较（`too_large`），二进制只说是否相同。
+- `nexus_drive_mv` 目标已经存在时拒绝，`overwrite: true` 才替换；命令行同样新增 `nexus drive mkdir`、`nexus drive mv [--force]`。
+- 授权与审批照旧：历史和对比按 `drive.read`，建目录、移动、同步、合并按 `drive.write`，命中 `ask` 时挂起等本人批准；新工具都接受可选的 `reason`（R116）。
