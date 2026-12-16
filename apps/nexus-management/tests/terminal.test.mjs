@@ -62,7 +62,7 @@ function bridge(data) {
         case "devices": return ok(data.devices);
         case "paths": return ok({ paths: [], readAt: null });
         case "services": return ok({ services: [], readAt: null });
-        // R189：发布本机服务面板在设备页常驻挂载，进终端前就会读本机登记；
+        // R192：发布本机服务面板在设备页常驻挂载，进终端前就会读本机登记；
         // 夹具须按真实契约返回 services 数组，默认的 { ok: true } 会让面板渲染抛错。
         case "local_service_registrations": return ok({ services: [] });
         case "session_list":
@@ -120,7 +120,7 @@ test("terminal tab lists sessions, attaches, types, sends extra keys, detaches a
     page.on("pageerror", (error) => pageErrors.push(error.message));
     await page.addInitScript(bridge, fixture);
     await page.goto(`http://127.0.0.1:${server.address().port}/#devices`);
-    // covers: R189 — 未选中本机（默认 home）时发布面板已在设备页挂载，
+    // covers: R192 — 未选中本机（默认 home）时发布面板已在设备页挂载，
     // 且不影响侧栏「终端」入口可达。
     await page.getByRole("region", { name: "发布本机服务" }).waitFor();
     await page.getByRole("button", { name: "终端" }).click();

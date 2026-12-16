@@ -528,7 +528,7 @@ p {
   align-items: start;
 }
 
-/* R189: 发布面板在 DOM 里位于设备列表之后、详情之前；桌面端列表占左列两行，
+/* R192: 发布面板在 DOM 里位于设备列表之后、详情之前；桌面端列表占左列两行，
    面板与详情叠进右列。移动端单列时在下方媒体查询里重置为自然顺序。 */
 .device-layout-publish > .device-list {
   grid-row: 1 / span 2;

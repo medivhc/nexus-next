@@ -258,7 +258,7 @@ export function App() {
 function Devices({ refresh, visit = 0, managed }: { refresh: number; visit?: number; managed?: boolean }) {
   const state = useRequest(() => query("devices", {}), [refresh, visit]);
   const [selected, setSelected] = useState<string>();
-  // R189: publish 入口在设备页层统一渲染，revision 提升到这里，
+  // R192: publish 入口在设备页层统一渲染，revision 提升到这里，
   // 发布/取消后仍能刷新详情区的已发布服务列表。
   const [serviceRevision, setServiceRevision] = useState(0);
   return (
@@ -298,7 +298,7 @@ function Devices({ refresh, visit = 0, managed }: { refresh: number; visit?: num
                   ))}
                 </ul>
               </section>
-              {/* R189: 只要有本机设备就直接展示发布入口，不依赖选中本机；
+              {/* R192: 只要有本机设备就直接展示发布入口，不依赖选中本机；
                   渲染在设备列表之后、详情区之前，移动端少滚动（桌面端靠
                   device-layout-publish 把面板与详情叠进右列，见 style.css）。
                   跨节点管理（managed）管的是别的节点，不在这里发布本机端口。 */}

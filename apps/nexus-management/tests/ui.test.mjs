@@ -190,7 +190,7 @@ test("browses a device, reads only its observed flow, and probes on explicit req
       });
     }, fixture);
     await page.goto(`http://127.0.0.1:${server.address().port}`);
-    // covers: R189 — 跨节点管理（managed）页不显示发布本机服务面板。此刻还没访问过
+    // covers: R192 — 跨节点管理（managed）页不显示发布本机服务面板。此刻还没访问过
     // 设备页，不存在 hidden 的同名面板混淆计数；managed_* 夹具未提供，面板区停在
     // 读取状态不影响守卫断言。
     await page.getByRole("button", { name: "跨节点管理" }).click();
@@ -339,7 +339,7 @@ test("browses a device, reads only its observed flow, and probes on explicit req
     await page.getByText("当前没有自定义规则。", { exact: true }).waitFor();
     await page.getByRole("button", { name: "设备与服务", exact: true }).click();
     assert.equal(await page.getByRole("region", { name: "本机临时分享" }).count(), 0);
-    // covers: R189 — 当前选中的是 laptop（非本机），发布本机服务面板仍直接可见且只有一个，
+    // covers: R192 — 当前选中的是 laptop（非本机），发布本机服务面板仍直接可见且只有一个，
     // 带 ADB 引导文案；下面的 publish/取消流程就在未选中本机时完成。
     assert.equal(await page.getByRole("region", { name: "设备列表" }).getByRole("button", { name: /laptop/ }).getAttribute("aria-pressed"), "true");
     const publisher = page.getByRole("region", { name: "发布本机服务" });
@@ -377,7 +377,7 @@ test("browses a device, reads only its observed flow, and probes on explicit req
     // 选中本机后发布面板仍只有一个（不与详情区重复渲染）。
     await page.getByRole("region", { name: "设备列表" }).getByRole("button", { name: /phone/ }).click();
     assert.equal(await page.getByRole("region", { name: "发布本机服务" }).count(), 1);
-    // covers: R189 — serviceRevision 刷新：选中本机后再发布，详情区「已发布服务」
+    // covers: R192 — serviceRevision 刷新：选中本机后再发布，详情区「已发布服务」
     // 重新读取并出现新服务（发布前详情里没有 fixture-web）。
     const published = page.locator("section.panel").filter({
       has: page.getByRole("heading", { name: "已发布服务", exact: true }),

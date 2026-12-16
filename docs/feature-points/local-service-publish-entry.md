@@ -1,4 +1,4 @@
-# 管理界面发布本机端口入口可达性（R189）
+# 管理界面发布本机端口入口可达性（R192）
 
 来源：用户 2026-12-16 要求——k60 开无线调试，把 ADB 端口 publish 成 TCP 服务，
 沙箱 `nexus connect k60/adb` 后 adb 连转发端口；但 Android 管理页里找不到 publish 入口。
@@ -38,7 +38,7 @@
 
 ## 用例（Given/When/Then）
 
-### FP-R189-01 未选中本机也能发布
+### FP-R192-01 未选中本机也能发布
 
 - Given 设备列表里有本机 `phone` 和其它设备，当前选中的是非本机设备
   （或刚进设备页、默认选中第一台非本机设备）。
@@ -47,9 +47,9 @@
   （`nexus connect phone/adb --listen 127.0.0.1:15555` 与
   `adb connect 127.0.0.1:15555`）；填服务名/端口、预览、确认后发出
   `local_service_publish` 请求并显示登记结果；取消发布流程同样可用。
-- 覆盖：`apps/nexus-management/tests/ui.test.mjs`（`covers: R189`）。
+- 覆盖：`apps/nexus-management/tests/ui.test.mjs`（`covers: R192`）。
 
-### FP-R189-02 选中本机不重复、发布后列表刷新
+### FP-R192-02 选中本机不重复、发布后列表刷新
 
 - Given 同上。
 - When 在设备列表里选中本机。
@@ -58,7 +58,7 @@
 - 覆盖：`ui.test.mjs` 选中本机后发布，断言发布前详情区无该服务、发布后
   「已发布服务」出现新服务名。
 
-### FP-R189-03 跨节点管理页不出现本机发布面板
+### FP-R192-03 跨节点管理页不出现本机发布面板
 
 - Given 打开跨节点管理页（`managed`）。
 - When 查看任意节点。
@@ -66,7 +66,7 @@
 - 覆盖：`ui.test.mjs` 先进跨节点管理页（未访问设备页，无 hidden 面板混淆），
   断言 `getByRole("region", { name: "发布本机服务" }).count() === 0`。
 
-### FP-R189-04 k60 无线调试 ADB 真机验收口径
+### FP-R192-04 k60 无线调试 ADB 真机验收口径
 
 - Given k60 已入网且在线，开启无线调试并记下其 ADB 端口；沙箱（或另一台
   已入网设备）装有同版本 `nexus` 且已入网。
@@ -83,7 +83,7 @@
 
 | 项 | 结果 |
 | --- | --- |
-| 管理页 UI 测试（`ui.test.mjs`，含 R189 断言） | `PASS(chromium)` 3/3（`npm run build` 后 `CHROMIUM=<headless-shell> node --test tests/ui.test.mjs`） |
+| 管理页 UI 测试（`ui.test.mjs`，含 R192 断言） | `PASS(chromium)` 3/3（`npm run build` 后 `CHROMIUM=<headless-shell> node --test tests/ui.test.mjs`） |
 | `python3 tools/check.py` / `--self-test` | `PASS`（需求追溯 189/189；自检 7 类违规全拦） |
-| k60 真机 ADB 端到端（FP-R189-04） | `NOT_RUN` / `BLOCKED(real-device)` |
+| k60 真机 ADB 端到端（FP-R192-04） | `NOT_RUN` / `BLOCKED(real-device)` |
 | Stitch 设计稿 | 未更新：本次是把既有面板移到设备页直接展示并补一句引导文案，无新交互形态；是否补稿由协调者决定 |

@@ -4,7 +4,7 @@ import { errorText, query } from "./api";
 import { Response, useRequest } from "./shared/request";
 
 type Registration = Awaited<ReturnType<typeof registrations>>["services"][number];
-// R189 起面板在设备页常驻挂载（不依赖选中本机）：登记读取的异常响应必须
+// R192 起面板在设备页常驻挂载（不依赖选中本机）：登记读取的异常响应必须
 // 落到本面板的错误状态，不能在渲染时抛错把整棵管理界面卸载（侧栏一并消失）。
 const registrations = async () => {
   const result = await query("local_service_registrations", {});
