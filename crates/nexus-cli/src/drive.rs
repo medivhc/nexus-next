@@ -167,6 +167,13 @@ pub enum DriveCmd {
         #[arg(long)]
         json: bool,
     },
+    /// 检查本机保存的内容：逐个核对，删掉损坏的（用到时会从存储设备重新取），报告存储设备上不完整的工作区
+    ///
+    /// 例：nexus drive verify
+    Verify {
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// 一次请求、一次回应。
@@ -273,6 +280,7 @@ pub(crate) async fn run<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &DriveCmd, c
             (ask(ctl, DriveRequest::Commit { ws: ws.clone(), message: message.clone() }).await, *json)
         }
         DriveCmd::Log { ws, json } => (ask(ctl, DriveRequest::Log { ws: ws.clone() }).await, *json),
+        DriveCmd::Verify { json } => (ask(ctl, DriveRequest::Verify).await, *json),
         DriveCmd::Record { ws, name, stop, json } => {
             let name = (!stop).then(|| name.clone());
             (ask(ctl, DriveRequest::Record { ws: ws.clone(), name }).await, *json)
@@ -445,6 +453,24 @@ fn render(r: &DriveResponse, json: bool) -> String {
                 return list.iter().map(|c| format!("{}  {:<12} {}\n", &c.commit[..12], c.device, c.message)).collect();
             }
             json!({ "commits": list.iter().map(|c| json!({ "commit": c.commit, "message": c.message, "device": c.device, "time_ms": c.time_ms })).collect::<Vec<_>>() })
+        }
+        DriveResponse::Verified(r) => {
+            if !json {
+                let mut t = format!("检查了 {} 个对象，共 {} 字节\n", r.objects, r.bytes);
+                if r.corrupt.is_empty() {
+                    t.push_str("  没有损坏的对象\n");
+                } else {
+                    t.push_str(&format!("  {} 个对象损坏，已删除（用到时会从存储设备重新取）\n", r.corrupt.len()));
+                }
+                for (ws, n) in &r.incomplete {
+                    t.push_str(&format!("  工作区 {ws} 在本机缺 {n} 个对象，需要从其他副本补回\n"));
+                }
+                return t;
+            }
+            json!({
+                "objects": r.objects, "bytes": r.bytes, "corrupt": r.corrupt,
+                "incomplete": r.incomplete.iter().map(|(ws, n)| json!({ "ws": ws, "missing": n })).collect::<Vec<_>>(),
+            })
         }
     };
     let mut v = v;

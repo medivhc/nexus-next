@@ -91,9 +91,20 @@ impl<'a, S: System> Cas<'a, S> {
     }
 }
 
+/// 读一个对象并按内容核对哈希（R233）。内容不符（断电留下的坏文件、磁盘出错）时删掉它、当作没有：
+/// 用到的对象之后会从存储设备重新取。
+pub(crate) fn read_verified<S: System>(sys: &S, hash: &Hash) -> Option<Vec<u8>> {
+    let bytes = sys.cas_get(&hash.0).ok().flatten()?;
+    if Hash::of(&bytes) == *hash {
+        return Some(bytes);
+    }
+    let _ = sys.cas_delete(&hash.0);
+    None
+}
+
 impl<S: System> Store for Cas<'_, S> {
     fn get(&self, hash: &Hash) -> Option<Vec<u8>> {
-        self.sys.cas_get(&hash.0).ok().flatten()
+        read_verified(self.sys, hash)
     }
     fn put(&mut self, bytes: Vec<u8>) -> Hash {
         let h = Hash::of(&bytes);
@@ -173,6 +184,7 @@ impl<T: Transport, S: System> Node<T, S> {
             DriveRequest::Status { ws } => self.drive_status(&ws),
             DriveRequest::Commit { ws, message } => self.drive_commit(&ws, message).await,
             DriveRequest::Log { ws } => self.drive_log(&ws),
+            DriveRequest::Verify => self.drive_verify().map(DriveResponse::Verified),
         };
         let resp = match result {
             Ok(r) => CtlResponse::Drive(r),
@@ -371,8 +383,14 @@ impl<T: Transport, S: System> Node<T, S> {
         if server.tx.send(CtlResponse::Ok).await.is_err() {
             return;
         }
+        let ws = path.split_once(':').map(|(w, _)| w.to_string()).unwrap_or_default();
         for span in spans {
-            let Some(chunk) = self.system.cas_get(&span.hash.0).ok().flatten() else {
+            // 本机的块坏了（R233）：已经删掉，从存储设备重新取一次。
+            let mut chunk = read_verified(&self.system, &span.hash);
+            if chunk.is_none() && self.fetch(&ws, &[span.hash]).await.is_ok() {
+                chunk = read_verified(&self.system, &span.hash);
+            }
+            let Some(chunk) = chunk else {
                 let _ = server.tx.send(CtlResponse::Error(internal(format!("本机缺少块 {}", span.hash.short())))).await;
                 return;
             };
@@ -549,7 +567,9 @@ impl<T: Transport, S: System> Node<T, S> {
         }
         let ws_of = |p: &str| p.split_once(':').map_or(p.to_string(), |(w, _)| w.to_string());
         match req {
-            DriveRequest::Create { .. } | DriveRequest::Serve { .. } => Err(err(ErrorCode::Denied, "agent 不能执行管理操作")),
+            DriveRequest::Create { .. } | DriveRequest::Serve { .. } | DriveRequest::Verify => {
+                Err(err(ErrorCode::Denied, "agent 不能执行管理操作"))
+            }
             DriveRequest::List => Ok(()),
             DriveRequest::Ls { path, .. } | DriveRequest::Cat { path, .. } | DriveRequest::Where { path } => {
                 self.drive_agent_may(agent, &ws_of(path), false).await
@@ -721,7 +741,7 @@ impl<T: Transport, S: System> Node<T, S> {
             crate::OpenError::Io(e) => err(ErrorCode::Unreachable, e.to_string()),
         })?;
         for h in &missing {
-            let bytes = self.system.cas_get(h).ok().flatten().ok_or_else(|| internal("本机缺少要推送的对象"))?;
+            let bytes = read_verified(&self.system, &Hash(*h)).ok_or_else(|| internal("本机缺少要推送的对象"))?;
             write_msg(&mut stream, &bytes).await.map_err(|e| err(ErrorCode::Unreachable, e.to_string()))?;
         }
         read_response(&mut stream).await.map_err(|e| err(ErrorCode::Unreachable, e.to_string()))
@@ -982,6 +1002,35 @@ impl<T: Transport, S: System> Node<T, S> {
         Ok(DriveResponse::Where(DriveWhere { path: p.to_string(), replicas: ws.replicas, synced, uncommitted, total_bytes: total, local_bytes: local }))
     }
 
+    /// 检查本机对象存储（R233）：逐个重算哈希，删掉坏的；再看本机作为存储设备的工作区缺不缺对象。
+    fn drive_verify(&self) -> Result<nexus_wire::DriveVerify, WireError> {
+        let objects = self.system.cas_list().map_err(|e| internal(format!("列不出本机的对象：{e}")))?;
+        let (mut count, mut bytes, mut corrupt) = (0u64, 0u64, Vec::new());
+        for o in &objects {
+            count += 1;
+            bytes += o.size;
+            let hash = Hash(o.hash);
+            let Some(b) = self.system.cas_get(&o.hash).ok().flatten() else { continue };
+            if Hash::of(&b) != hash {
+                let _ = self.system.cas_delete(&o.hash);
+                corrupt.push(hash.to_string());
+            }
+        }
+        // 存储设备上登记的工作区（副本列表为空）要有从头可以到达的全部对象，包括块。
+        let state = self.drive_state.borrow().clone();
+        let mut incomplete = Vec::new();
+        if state.serving {
+            for (name, ws) in &state.workspaces {
+                let Some(head) = ws.head.filter(|_| ws.replicas.is_empty()) else { continue };
+                let (_, missing) = self.closure(head, true);
+                if !missing.is_empty() {
+                    incomplete.push((name.clone(), missing.len() as u64));
+                }
+            }
+        }
+        Ok(nexus_wire::DriveVerify { objects: count, bytes, corrupt, incomplete })
+    }
+
     // ------------------------------------------------------------ 存储设备一侧
 
     /// 对方问：是不是存储设备、有哪些工作区（只列出对方能读的）。
@@ -1036,7 +1085,7 @@ impl<T: Transport, S: System> Node<T, S> {
             return;
         }
         for h in hashes {
-            let obj = self.system.cas_get(&h).ok().flatten();
+            let obj = read_verified(&self.system, &Hash(h));
             if write_msg(&mut stream, &obj).await.is_err() {
                 return;
             }

@@ -989,6 +989,9 @@ pub enum DriveRequest {
     Status { ws: String },
     Commit { ws: String, message: String },
     Log { ws: String },
+    /// 检查本机对象存储（R233）：逐个按内容重算哈希，删掉内容不符的，
+    /// 并报告本机作为存储设备的工作区缺了哪些对象。回应 `Verified`。管理操作，agent 不能用。
+    Verify,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1013,6 +1016,19 @@ pub enum DriveResponse {
     Synced(DriveSyncReport),
     Merged { commit: String, conflicts: Vec<String>, sync: DriveSyncReport },
     Where(DriveWhere),
+    Verified(DriveVerify),
+}
+
+/// 本机对象存储的检查结果（R233）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveVerify {
+    /// 检查了多少个对象、一共多少字节。
+    pub objects: u64,
+    pub bytes: u64,
+    /// 内容和哈希不符、已经删掉的对象（十六进制哈希）。用到时会从存储设备重新取。
+    pub corrupt: Vec<String>,
+    /// 本机作为存储设备、却缺了对象的工作区：工作区名和缺的对象数。
+    pub incomplete: Vec<(String, u64)>,
 }
 
 /// 一次同步的结果。
