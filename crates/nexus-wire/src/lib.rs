@@ -2198,6 +2198,12 @@ pub struct StatusReport {
     pub role: Option<DeviceRole>,
     /// 节点自述的补充（R148）；离线、对方版本较旧或没回应时为 `None`。
     pub profile: Option<NodeProfile>,
+    /// 本机上次与这台设备成功通信的时间（R193）；从没联系上过、或本机时为 `None`。
+    /// 只由本机常驻程序填写，不进节点间协议。注意本机控制通道是 postcard 顺序编码：
+    /// 命令行与常驻程序版本不一致时这条回应可能解码失败，升级后需重启常驻程序
+    /// （同 R148 `profile`；`nexus doctor` 会指出版本不一致）。
+    #[serde(default)]
+    pub last_seen: Option<Timestamp>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2492,6 +2498,67 @@ mod tests {
             now: Timestamp(1_700_000_000_500),
             roster_version: Some(3),
         })
+    }
+
+    // covers: R193
+    #[test]
+    fn status_report_last_seen_mixed_ctl_versions_fail_loudly() {
+        // 本机控制通道是 postcard 顺序编码：StatusReport 末尾加 last_seen 后，
+        // 新旧命令行/常驻程序混跑时 List 回应解码失败（而不是悄悄错位出垃圾数据），
+        // 升级后重启常驻程序即恢复；节点间协议未动。钉住这个实际行为。
+        #[derive(Serialize)]
+        struct LegacyStatusReport {
+            name: String,
+            node_id: NodeId,
+            info: Option<NodeInfo>,
+            online: bool,
+            rtt_ms: Option<u64>,
+            path: Option<PathKind>,
+            role: Option<nexus_core_proto::roster::DeviceRole>,
+            profile: Option<NodeProfile>,
+        }
+        #[derive(Serialize)]
+        struct LegacyListEntry {
+            report: LegacyStatusReport,
+            is_self: bool,
+        }
+        // CtlResponse::List 的变体序号是 7（Status=0、Paths=1、Upgrade=2、Interfaces=3、
+        // Init=4、JoinCode=5、Membership=6、List=7）；旧格式字节 = 序号 + 条目列表。
+        let legacy_entries = vec![LegacyListEntry {
+            report: LegacyStatusReport {
+                name: "home".into(),
+                node_id: NodeId([1; 32]),
+                info: None,
+                online: false,
+                rtt_ms: None,
+                path: None,
+                role: None,
+                profile: None,
+            },
+            is_self: false,
+        }];
+        let mut bytes = vec![7u8];
+        bytes.extend(postcard::to_allocvec(&legacy_entries).unwrap());
+        assert!(decode_body::<CtlResponse>(&bytes).is_err(), "旧格式 List 不应被新代码静默接受");
+        // 同版本往返正常，last_seen 原样保留。
+        let current = CtlResponse::List(vec![ListEntry {
+            report: StatusReport {
+                name: "home".into(),
+                node_id: NodeId([1; 32]),
+                info: None,
+                online: false,
+                rtt_ms: None,
+                path: None,
+                role: None,
+                profile: None,
+                last_seen: Some(Timestamp(42)),
+            },
+            is_self: false,
+        }]);
+        let frame = encode(&current).unwrap();
+        let mut dec = FrameDecoder::default();
+        dec.push(&frame);
+        assert_eq!(dec.next_frame::<CtlResponse>().unwrap(), Some(current));
     }
 
     #[test]

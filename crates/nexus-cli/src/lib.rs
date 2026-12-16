@@ -59,8 +59,8 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
-/// `--json` 输出的结构版本。结构发生不兼容变化时递增。
-pub const JSON_SCHEMA: u32 = 2;
+/// `--json` 输出的结构版本。结构发生不兼容变化时递增（R193 加 `last_seen_ms` 递增到 3）。
+pub const JSON_SCHEMA: u32 = 3;
 
 /// 服务名字的后缀：home 上的 web 是 web.home.internal。
 pub const SERVICE_SUFFIX: &str = "internal";
@@ -5798,6 +5798,7 @@ fn report_fields(r: &StatusReport) -> serde_json::Map<String, Value> {
         "uptime_ms": r.info.as_ref().map(|i| i.now.millis_since(i.started_at)),
         "rtt_ms": r.rtt_ms,
         "path": path_str(r.path),
+        "last_seen_ms": r.last_seen.map(|t| t.0),
     });
     let Value::Object(mut m) = v else { unreachable!() };
     // 节点自述的补充（R148）：信任角色在 role，运行时能力在 capabilities，两者分开。
@@ -6173,14 +6174,42 @@ fn list_json(entries: &[ListEntry]) -> String {
     doc(json!({ "schema": JSON_SCHEMA, "devices": devices }))
 }
 
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// 最后在线的相对说法（R193）：`刚刚` / `12 分钟前` / `3 小时前` / `3 天前`。
+/// 记录时间在未来（本机时钟回拨过）按「刚刚」算，不编造负数。
+fn last_seen_text(last_seen: Timestamp, now_ms: u64) -> String {
+    let ago = now_ms.saturating_sub(last_seen.0);
+    match ago {
+        0..=59_999 => "刚刚".to_string(),
+        60_000..=3_599_999 => format!("{} 分钟前", ago / 60_000),
+        3_600_000..=86_399_999 => format!("{} 小时前", ago / 3_600_000),
+        _ => format!("{} 天前", ago / 86_400_000),
+    }
+}
+
+/// 离线设备的状态说法（R193）：记过最后在线就带上相对时间，从没联系上过只说「离线」。
+fn offline_text(r: &StatusReport, now_ms: u64) -> String {
+    match r.last_seen {
+        Some(at) => format!("离线，最后在线 {}", last_seen_text(at, now_ms)),
+        None => "离线".to_string(),
+    }
+}
+
 fn status_text(r: &StatusReport) -> String {
+    status_text_at(r, now_ms())
+}
+
+fn status_text_at(r: &StatusReport, now_ms: u64) -> String {
     let mut out = format!("{}  {}", r.name, r.node_id.short());
     if let Some(role) = r.role {
         out.push_str(if role == DeviceRole::Admin { "  管理设备" } else { "  成员" });
     }
     out.push('\n');
     if !r.online {
-        out.push_str("  离线\n");
+        out.push_str(&format!("  {}\n", offline_text(r, now_ms)));
         return out;
     }
     out.push_str("  在线");
@@ -6211,12 +6240,16 @@ fn status_text(r: &StatusReport) -> String {
 }
 
 fn list_text(entries: &[ListEntry]) -> String {
+    list_text_at(entries, now_ms())
+}
+
+fn list_text_at(entries: &[ListEntry], now_ms: u64) -> String {
     let mut out = String::new();
     let own = own_version(entries);
     for e in entries {
         let r = &e.report;
         let state = if !r.online {
-            "离线".to_string()
+            offline_text(r, now_ms)
         } else if e.is_self {
             "本机".to_string()
         } else {
@@ -6678,6 +6711,7 @@ mod tests {
                 path: Some(PathKind::Direct),
                 role: Some(DeviceRole::Member),
                 profile: None,
+                last_seen: None,
             },
             is_self,
         };
@@ -6710,6 +6744,7 @@ mod tests {
                 path: None,
                 role: Some(role),
                 profile,
+                last_seen: None,
             },
             is_self: id == 1,
         };
@@ -6736,6 +6771,59 @@ mod tests {
         let text = list_text(&entries);
         assert!(text.lines().any(|l| l.starts_with("anchor") && l.contains("[anchor] [relay]") && l.contains("同机：laptop")), "{text}");
         assert!(!text.lines().any(|l| l.starts_with("phone") && l.contains("同机")), "{text}");
+    }
+
+    // covers: R193
+    #[test]
+    fn list_shows_last_seen_for_offline_devices() {
+        let now = 10 * 86_400_000u64;
+        let entry = |name: &str, id: u8, online: bool, last_seen: Option<u64>| ListEntry {
+            report: StatusReport {
+                name: name.into(),
+                node_id: nexus_core_proto::NodeId([id; 32]),
+                info: None,
+                online,
+                rtt_ms: None,
+                path: None,
+                role: Some(DeviceRole::Member),
+                profile: None,
+                last_seen: last_seen.map(Timestamp),
+            },
+            is_self: false,
+        };
+        let entries = vec![
+            entry("nas", 1, false, Some(now - 3 * 86_400_000)),
+            entry("phone", 2, false, Some(now - 12 * 60_000)),
+            entry("ghost", 3, false, None),
+            entry("home", 4, true, Some(now)),
+        ];
+        let text = list_text_at(&entries, now);
+        assert!(text.lines().any(|l| l.starts_with("nas") && l.contains("离线，最后在线 3 天前")), "{text}");
+        assert!(text.lines().any(|l| l.starts_with("phone") && l.contains("离线，最后在线 12 分钟前")), "{text}");
+        assert!(text.lines().any(|l| l.starts_with("ghost") && l.trim_end().ends_with("离线")), "{text}");
+        assert!(!text.lines().any(|l| l.starts_with("home") && l.contains("最后在线")), "{text}");
+        let v: Value = serde_json::from_str(&list_json(&entries)).unwrap();
+        let d = |n: &str| v["devices"].as_array().unwrap().iter().find(|e| e["name"] == n).unwrap().clone();
+        assert_eq!(d("nas")["last_seen_ms"], json!(now - 3 * 86_400_000));
+        assert!(d("ghost")["last_seen_ms"].is_null());
+        // JSON 一律带 last_seen_ms，在线设备约为当前时间；文本行不显示。
+        assert_eq!(d("home")["last_seen_ms"], json!(now));
+        assert!(status_text_at(&entries[0].report, now).contains("离线，最后在线 3 天前"));
+        assert!(status_text_at(&entries[2].report, now).contains("  离线\n"));
+    }
+
+    // covers: R193
+    #[test]
+    fn last_seen_text_boundaries() {
+        let now = 100 * 86_400_000u64;
+        assert_eq!(last_seen_text(Timestamp(now), now), "刚刚");
+        assert_eq!(last_seen_text(Timestamp(now + 60_000), now), "刚刚");
+        assert_eq!(last_seen_text(Timestamp(now - 59_999), now), "刚刚");
+        assert_eq!(last_seen_text(Timestamp(now - 60_000), now), "1 分钟前");
+        assert_eq!(last_seen_text(Timestamp(now - 3_599_999), now), "59 分钟前");
+        assert_eq!(last_seen_text(Timestamp(now - 3_600_000), now), "1 小时前");
+        assert_eq!(last_seen_text(Timestamp(now - 86_399_999), now), "23 小时前");
+        assert_eq!(last_seen_text(Timestamp(now - 86_400_000), now), "1 天前");
     }
 
     #[test]

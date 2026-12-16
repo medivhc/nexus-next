@@ -836,6 +836,7 @@ mod tests {
             path,
             role: joined.then_some(DeviceRole::Member),
             profile: None,
+            last_seen: None,
         }
     }
 
