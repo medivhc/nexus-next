@@ -1155,3 +1155,26 @@
 - 状态：已实现（待真机验收。未改线上协议，凭证格式不变，只改校验。`nexus-core-proto` 单测 `transit_capability_tolerates_issuer_clock_ahead_within_leeway` 以虚拟时间覆盖亚秒/数秒偏移、容差边界与过期边界，沙盒 `cargo test -p nexus-core-proto` 96/96、`cargo clippy -p nexus-core-proto --all-targets` 无警告、`python3 tools/check.py` 195/195 与 `--self-test` 均 `PASS`；真机 `NOT_RUN`。见 [需求与验收](docs/feature-points/transit-clock-leeway.md)）
 - 转接凭证由转接节点签发、发起方校验；两台机器时钟可以差一点。`issued_at` 在发起方看来最多在未来 30 秒内时，凭证照常接受，不再报「转接凭证尚未生效」；超出 30 秒仍拒绝。
 - 过期侧不给容差：`not_after` 一到即过期，与 agent 凭据生效侧放宽、过期侧严格的既有做法一致。签名、网络归属与最长有效期（15 分钟）校验不变。
+### R220 发现存储设备上的工作区
+- 状态：已实现（待真机验收。协议 19.31 新增 `Request::DriveCatalog` / `Response::DriveCatalog`（append-only；旧存储设备回落到 `DriveInfo`，只是看不到归档状态）。sim 场景 `drive_manage::new_device_discovers_workspaces_on_storage`、`agents_cannot_manage_workspaces`；真机 `NOT_RUN`。见 [需求与验收](docs/feature-points/drive-workspace-manage.md)）
+- `nexus drive ls --remote`：除了本机的工作区，再并行问名册里的其它设备，列出开着 serve 的存储设备上有哪些工作区、各自的头和是否已归档。本机还没有的标出来并给出 `nexus drive sync <名字>`，新设备不用事先知道名字。
+- 只列出问的人能读的：设备看到全部；agent 只看到有 `drive.read` 授权的工作区（存储设备一侧按 `drive.read` 过滤，本机再按 agent 的授权过滤一次）。
+- 存储设备离线或超时不影响本机的结果，写进 `unreachable`；不带 `--remote` 的 `ls` 不问别的设备，和以前一样。
+- 常驻程序一侧给出 `DriveRequest::Catalog { remote }`，供资源目录、MCP 等直接使用。
+
+### R221 删除工作区
+- 状态：已实现（待真机验收。协议 19.31 新增 `Request::DriveManage`（`DriveManageOp::Delete`）。sim 场景 `drive_manage::delete_needs_confirmation_and_removes_everywhere`、`delete_local_copy_only`；真机 `NOT_RUN`。见 [需求与验收](docs/feature-points/drive-workspace-manage.md)）
+- `nexus drive delete <名字> --confirm <名字>`：必须再写一遍名字，否则是用法错误、什么都不删。删掉本机和它的存储设备上的这个工作区（头、工作树、预读清单）。
+- 防误删：有没提交的改动时拒绝（`--force` 才删）；任何一台存储设备离线、没开 serve 或版本太旧时整个拒绝、什么都没改；`--local` 只让本机忘掉它，前提是提交都已经在存储设备上，只在本机的工作区不能用 `--local` 删。
+- 不做：内容寻址存储里的对象不回收（属于存储空间回收）；别的设备上已经取回的本地副本不会自动消失，要在那台设备上 `nexus drive delete <名字> --confirm <名字> --local --force`。
+- 只接受名册里的设备身份；agent、网页登录一律拒绝。
+
+### R222 工作区改名
+- 状态：已实现（待真机验收。协议 19.31，`DriveManageOp::Rename`。sim 场景 `drive_manage::rename_on_this_device_and_storage`；真机 `NOT_RUN`。见 [需求与验收](docs/feature-points/drive-workspace-manage.md)）
+- `nexus drive rename <旧名> <新名>`：本机和它的存储设备一起改，历史和内容不变；新名字在本机或任何一台存储设备上已存在时拒绝。`--local` 只改本机的名字（用来跟上别的设备做的改名）。
+- 不做：引用旧名字的分享、授权与预读记录不跟着改，消息里提醒。
+
+### R223 工作区归档
+- 状态：已实现（待真机验收。协议 19.31，`DriveManageOp::Archive`；归档名单单独存放（`drive-archived-v1`），旧数据照常读取。sim 场景 `drive_manage::archived_workspace_is_read_only`；真机 `NOT_RUN`。见 [需求与验收](docs/feature-points/drive-workspace-manage.md)）
+- `nexus drive archive <名字>` / `--off`：归档后仍然可以读、同步、列出（标「已归档」），本机拒绝写入、提交、合并，存储设备拒收推送。有未提交的改动或没推送的提交时拒绝归档。
+- 归档状态记在执行的设备和它的存储设备上；别的设备从 `ls --remote` 看到，推送时被存储设备拒绝。

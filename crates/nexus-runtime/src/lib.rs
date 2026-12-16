@@ -507,9 +507,10 @@ fn required_action(body: &Request, node: &str) -> Result<Option<Action>, WireErr
         Request::SessionAttach { name, .. } | Request::SessionAttachVerified { name, .. } => ("term.session.attach", Some(name)),
         Request::SessionList => ("term.session.list", None),
         Request::SessionKill { name } => ("term.session.kill", Some(name)),
-        Request::SvcList | Request::DriveInfo | Request::VaultPush { .. } | Request::VaultPull => ("node.info", None),
+        Request::SvcList | Request::DriveInfo | Request::DriveCatalog | Request::VaultPush { .. } | Request::VaultPull => ("node.info", None),
         Request::VaultPushV2 { .. } | Request::VaultPullV2 => ("node.info", None),
         Request::DriveRegister { ws }
+        | Request::DriveManage { ws, .. }
         | Request::DriveHave { ws, .. }
         | Request::DrivePush { ws, .. }
         | Request::DriveGet { ws, .. }
@@ -1423,6 +1424,10 @@ impl<T: Transport, S: System> Node<T, S> {
         ) {
             return Dispatch::Reply(self.handle_recovery_share_rpc(&roster, peer, &header.principal, body));
         }
+        // 工作区的删除、改名、归档（R221–R223）：只接受名册里的设备身份，之后照常按 drive.write 判定并记审计。
+        if matches!(body, Request::DriveManage { .. }) && (!matches!(header.principal, Principal::Device) || roster.device(peer).is_none()) {
+            return Dispatch::Reply(Response::Error(err(ErrorCode::Denied, "工作区的删除、改名、归档只接受设备身份")));
+        }
         if let Request::Managed(request) = body {
             if !matches!(header.principal, Principal::Device) {
                 return Dispatch::Reply(Response::Error(err(ErrorCode::Denied, "设备管理要求设备身份")));
@@ -1494,6 +1499,17 @@ impl<T: Transport, S: System> Node<T, S> {
                 };
                 principal_may(&roster, &header.principal, &action)
             }),
+            Request::DriveCatalog => self.drive_catalog_reply(|ws| {
+                let action = Action {
+                    capability: Capability::parse("drive.read").expect("内置能力名合法"),
+                    resource: match ResourcePath::parse(&format!("{me}/drive/{ws}")) {
+                        Ok(r) => r,
+                        Err(_) => return false,
+                    },
+                };
+                principal_may(&roster, &header.principal, &action)
+            }),
+            Request::DriveManage { ws, op } => self.drive_manage(&ws, op),
             Request::DriveRegister { ws } => self.drive_register(&ws),
             Request::DriveHave { ws, hashes } => self.drive_have(&ws, hashes),
             Request::DriveProfilePut { ws, name, files } => self.drive_profile_put(&ws, &name, files),

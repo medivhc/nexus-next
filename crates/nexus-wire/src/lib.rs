@@ -21,7 +21,7 @@ pub use service_health::{ServiceHealth, ServiceHealthCheck, ServiceHealthError, 
 /// 规则见 docs/protocol.md。
 pub const WIRE_VERSION: u16 = 19;
 /// 次版本：同一主版本内只增加请求、回应和错误码，已有的编码不变（M7.1）。
-pub const WIRE_MINOR: u16 = 29;
+pub const WIRE_MINOR: u16 = 31;
 /// 单帧上限。超过即视为协议错误。
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -372,6 +372,32 @@ pub enum Request {
     WebPushRegister { endpoint: String, p256dh: String, auth: String, vapid_key: String, handle: String },
     /// 网页推送（19.28，R173）：删除这把通行密钥在这台设备上、推送地址为 `endpoint` 的登记（没有也算成功）。回应 `Ok`。
     WebPushUnregister { endpoint: String },
+    /// 工作区目录（19.31，R220）：和 `DriveInfo` 一样列出这台设备上对方能读的工作区，另外带上是否已归档。
+    /// 授权同 `DriveInfo`（`node.info`，再按 `drive.read@<设备>/drive/<工作区>` 过滤）。回应 `DriveCatalog`。
+    /// 旧设备回应 `UnsupportedVersion`，调用方退回 `DriveInfo`。网页节点也编译。
+    DriveCatalog,
+    /// 管理存储设备上的工作区（19.31，R221–R223）：删除、改名、归档。只接受名册里的设备身份（agent、网页登录一律拒绝）。
+    /// 回应 `Ok`。旧设备回应 `UnsupportedVersion`：调用方说明哪台存储设备要升级，不做本机一侧的改动。
+    DriveManage { ws: String, op: DriveManageOp },
+}
+
+/// 存储设备上一个工作区的管理操作（19.31）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DriveManageOp {
+    /// 删除（R221）：忘掉这个工作区的头、工作树和预读清单。存储设备自己有未提交的改动时拒绝，除非 `force`。
+    Delete { force: bool },
+    /// 改名（R222）：`to` 已存在时拒绝。
+    Rename { to: String },
+    /// 归档或取消归档（R223）。归档后存储设备拒收推送；存储设备自己有未提交的改动时拒绝归档。
+    Archive { on: bool },
+}
+
+/// `DriveCatalog` 回应里的一个工作区（19.31）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveCatalogEntry {
+    pub name: String,
+    pub head: Option<[u8; 32]>,
+    pub archived: bool,
 }
 
 /// 推送唤醒（R136）：唤醒句柄是 32 字节随机数的十六进制（64 个字符）。
@@ -886,6 +912,8 @@ impl Request {
                 TrafficClass::Bulk
             }
             Request::DriveInfo
+            | Request::DriveCatalog
+            | Request::DriveManage { .. }
             | Request::DriveRegister { .. }
             | Request::DriveHave { .. }
             | Request::DriveProfilePut { .. }
@@ -989,6 +1017,16 @@ pub enum DriveRequest {
     Status { ws: String },
     Commit { ws: String, message: String },
     Log { ws: String },
+    /// 工作区目录（R220）：本机的工作区，`remote` 时再问网络里的存储设备有哪些（只列本机能读的），
+    /// 新设备不用事先知道名字。回应 `Catalog`。
+    Catalog { remote: bool },
+    /// 删除工作区（R221）。`confirm` 必须等于工作区名。`local_only` 时只让本机忘掉它（内容必须已经在存储设备上），
+    /// 否则存储设备上的也一起删。本机或存储设备上有未提交的改动、本机有没推送的提交时拒绝，除非 `force`。
+    DeleteWorkspace { ws: String, confirm: String, local_only: bool, force: bool },
+    /// 工作区改名（R222）。`local_only` 时只改本机的名字（跟上别的设备在存储设备上做的改名）。
+    RenameWorkspace { from: String, to: String, local_only: bool },
+    /// 归档或取消归档（R223）：归档后本机拒绝写入和提交，存储设备拒收推送；仍然可以读和同步。
+    ArchiveWorkspace { ws: String, on: bool },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1013,6 +1051,31 @@ pub enum DriveResponse {
     Synced(DriveSyncReport),
     Merged { commit: String, conflicts: Vec<String>, sync: DriveSyncReport },
     Where(DriveWhere),
+    /// 见 [`DriveRequest::Catalog`]。`unreachable` 是开着 serve 却没回应目录的设备（连不上或版本较旧时的说明）。
+    Catalog { workspaces: Vec<DriveCatalogItem>, unreachable: Vec<String> },
+    /// 删除、改名、归档完成。`action` 是 deleted、renamed、archived、unarchived；`devices` 是一起改了的存储设备。
+    Managed { ws: String, action: String, devices: Vec<String>, message: String },
+}
+
+/// 工作区目录里的一项（R220）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveCatalogItem {
+    pub name: String,
+    /// 本机是否已经有这个工作区（没有时 `nexus drive sync <名字>` 取过来）。
+    pub local: bool,
+    /// 本机的头和未提交的改动数（本机没有时为空、0）。
+    pub head: Option<String>,
+    pub changes: u32,
+    pub archived: bool,
+    /// 有这个工作区的存储设备，以及它们上面的头。
+    pub copies: Vec<DriveCatalogCopy>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveCatalogCopy {
+    pub device: String,
+    pub head: Option<String>,
+    pub archived: bool,
 }
 
 /// 一次同步的结果。
@@ -1336,6 +1399,8 @@ pub enum Response {
     WebSigner { enrolled: bool },
     /// 见 [`Request::WebSignPrepare`]（19.27，R172）：`challenge` 是 32 字节。
     WebSignChallenge { signed_at: Timestamp, not_after: Timestamp, challenge: Vec<u8> },
+    /// 见 [`Request::DriveCatalog`]（19.31，R220）。
+    DriveCatalog { serving: bool, workspaces: Vec<DriveCatalogEntry> },
 }
 
 /// 网页签名挑战的用途（19.27，R172）。
