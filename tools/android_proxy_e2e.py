@@ -298,6 +298,33 @@ class Emulator:
         wait_for("回到总览保留原网络与 VPN 会话", lambda: self.vpn_id() == vpn
                  and self.text_position(None, content_description="selected_network"))
         print("通过  Android 五栏功能入口可达，切换不重启 VPN", flush=True)
+        self.check_home_measurements(vpn)
+
+    def check_home_measurements(self, vpn):
+        """R196：已连接、网络里只有本机时，首页如实显示没有可测的设备，测速给出失败原因而不是假数据。"""
+        def honest():
+            # 这台测试手机的网络里没有其他设备（或档案还没入网）：只能如实说，不能给数字或「未测」。
+            for text in ("没有在线设备", "未入网"):
+                if self.text_position(text, content_description="m1_latency"):
+                    return text
+            return None
+        try:
+            shown = wait_for("首页延迟如实显示没有在线设备或未入网", honest)
+        except RuntimeError:
+            xml = self.shell(f"uiautomator dump {self.remote}/m1.xml >/dev/null; cat {self.remote}/m1.xml", check=False)
+            # 只打印测量面板与 VPN 状态控件的文字。
+            print("首页测量面板:", re.findall(r'text="([^"]*)"[^>]*content-desc="(m1_[a-z_]+|vpn_badge)"', xml), flush=True)
+            print(self.shell("logcat -d -t 400 | grep -E 'vpn.state|状态查询失败' | tail -8", check=False), flush=True)
+            raise
+        if shown == "没有在线设备":
+            x, y = wait_for("已连接时测速按钮可点", lambda: self.text_position("测速", content_description="m1_speedtest"))
+            self.shell(f"input tap {x} {y}")
+            wait_for("没有其他设备时测速给出失败原因",
+                     lambda: self.text_position(None, content_description="m1_throughput", pattern="测速失败："),
+                     timeout=40)
+        if self.vpn_id() != vpn:
+            raise RuntimeError("测速后 VPN 会话发生变化")
+        print("通过  首页延迟与测速在只有本机时如实显示（R196）", flush=True)
 
     def check_management_lifecycle(self, vpn):
         self.open_management()
@@ -667,8 +694,13 @@ def capture_m1_themes(device, evidence_dir):
             wait_for("M1 当前网络和 VPN 状态可见",
                      lambda: device.text_position("已有网络", content_description="selected_network")
                      and device.text_position(None, content_description="m1_vpn_state"))
-            wait_for("M1 状态明确未测，四个导航入口仍存在",
-                     lambda: device.text_position("延迟：未测    ·    吞吐：未测", content_description="m1_measurements")
+            # R196：VPN 未连接时延迟写「未连接」，吞吐写「未连接」（或上次的结果），不编造数字；测速按钮在。
+            # covers: R196
+            wait_for("M1 测量面板如实显示未连接，四个导航入口仍存在",
+                     lambda: device.text_position("未连接", content_description="m1_latency")
+                     and device.text_position(None, content_description="m1_throughput",
+                                              pattern=r"^(未连接|未测|↓ .* Mbit/s)")
+                     and device.text_position("测速", content_description="m1_speedtest")
                      and all(device.text_position(None, content_description=f"tab_{i}") for i in range(4)))
             device.shell(f"screencap -p {remote_png}")
             local_png = evidence_dir / f"android-m1-{theme}.png"
