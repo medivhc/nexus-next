@@ -6121,7 +6121,7 @@ fn version_differs(e: &ListEntry, own: Option<&str>) -> bool {
 
 fn list_json(entries: &[ListEntry]) -> String {
     let own = own_version(entries);
-    // R190：与常驻程序同一排序；旧版常驻程序返回名册序时这里也排好。
+    // R194：与常驻程序同一排序；旧版常驻程序返回名册序时这里也排好。
     let mut sorted: Vec<ListEntry> = entries.to_vec();
     nexus_wire::sort_list_entries(&mut sorted);
     let devices: Vec<Value> = sorted
@@ -6177,7 +6177,7 @@ fn status_text(r: &StatusReport) -> String {
 fn list_text(entries: &[ListEntry]) -> String {
     let mut out = String::new();
     let own = own_version(entries);
-    // R190：本机第一、在线其次、离线最后，组内保持名册序。
+    // R194：本机第一、在线其次、离线最后，组内保持名册序。
     let mut sorted: Vec<ListEntry> = entries.to_vec();
     nexus_wire::sort_list_entries(&mut sorted);
     for e in &sorted {
@@ -6452,7 +6452,7 @@ mod tests {
         assert_eq!(differs, [false, true, false, false]);
     }
 
-    // covers: R190
+    // covers: R194
     #[test]
     fn list_orders_self_online_offline() {
         let entry = |name: &str, is_self: bool, online: bool| ListEntry {

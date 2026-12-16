@@ -2206,7 +2206,7 @@ pub struct ListEntry {
     pub is_self: bool,
 }
 
-/// 设备列表排序（R190）：本机第一、在线其次、离线最后。
+/// 设备列表排序（R194）：本机第一、在线其次、离线最后。
 /// 组内保持输入的稳定序（名册序），在线状态变化时只跨组移动，组内不引入抖动。
 /// `nexus ls`、管理页设备列表共用这一处逻辑：常驻程序在源头排，
 /// CLI 渲染时再排一次，旧版常驻程序返回的列表也同样有序。
@@ -2511,7 +2511,7 @@ mod tests {
         })
     }
 
-    // covers: R190
+    // covers: R194
     #[test]
     fn list_entries_sort_self_then_online_then_offline_stably() {
         let entry = |name: &str, is_self: bool, online: bool| ListEntry {

@@ -5197,7 +5197,7 @@ impl<T: Transport, S: System> Node<T, S> {
             ListEntry { report, is_self: false }
         }))
         .await;
-        // R190：本机第一、在线其次、离线最后，组内保持名册序。
+        // R194：本机第一、在线其次、离线最后，组内保持名册序。
         // ls 与管理页设备列表都从这里取，排序一处实现、两处生效。
         nexus_wire::sort_list_entries(&mut reports);
         reports
