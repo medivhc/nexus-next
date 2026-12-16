@@ -11,6 +11,7 @@ pub mod daemon;
 pub mod desktop;
 pub mod doctor;
 pub mod drive;
+mod drive_diff;
 pub mod enrollment;
 pub mod launch;
 pub mod management;
@@ -4390,6 +4391,12 @@ pub const MCP_REASON_TOOLS: &[&str] = &[
     "nexus_drive_status",
     "nexus_drive_commit",
     "nexus_drive_where",
+    "nexus_drive_log",
+    "nexus_drive_diff",
+    "nexus_drive_sync",
+    "nexus_drive_merge",
+    "nexus_drive_mkdir",
+    "nexus_drive_mv",
     "ask_human",
     "phone_capture_photo",
     "phone_record_audio",
@@ -4581,6 +4588,54 @@ fn mcp_tool_list() -> Value {
             "name": "nexus_drive_where",
             "description": "查看工作区或路径的数据分布、副本列表、同步状态与本机缓存量。",
             "inputSchema": { "type": "object", "properties": { "path": drive_path }, "required": ["path"] },
+        },
+        {
+            "name": "nexus_drive_log",
+            "description": "工作区的提交历史，新的在前：提交号、说明、提交的设备和时间（毫秒）。合并提交只沿第一个父提交往下列。",
+            "inputSchema": { "type": "object", "properties": { "ws": ws }, "required": ["ws"] },
+        },
+        {
+            "name": "nexus_drive_diff",
+            "description": "按行比较一个文件的两个版本，返回统一格式（unified diff）。默认比较工作区当前的提交和工作树，也就是还没提交的改动；给 base 比较某次提交，给 at 让新的一边也看某次提交；给 base_path 时旧的一边换成另一个文件（例如合并留下的 <文件>.conflict-<设备>），这时 base 默认看工作树。status 是 same、modified、added、deleted 或 too_large（超过 1 MiB 不逐行比较）；二进制文件 binary 为 true，只说是否相同。要知道改了哪些文件用 nexus_drive_status。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": drive_path,
+                    "at": { "type": "string", "description": "可选：新的一边看这次提交（默认工作树）" },
+                    "base": { "type": "string", "description": "可选：旧的一边看这次提交（默认工作区当前的提交；给了 base_path 时默认工作树）" },
+                    "base_path": { "type": "string", "description": "可选：旧的一边换成这个文件，格式同 path" },
+                    "context": { "type": "integer", "minimum": 0, "maximum": 20, "description": "每处改动前后带几行上下文（默认 3）" },
+                },
+                "required": ["path"],
+            },
+        },
+        {
+            "name": "nexus_drive_sync",
+            "description": "和存储设备同步工作区：取回新的提交和目录结构（文件内容用到时再取），推送本机的提交，或报告分叉。新设备上第一次打开工作区也用它。state 是 local（没有存储设备）、same、pulled、pushed、diverged（分叉，用 nexus_drive_merge）或 offline。本机未提交的改动会带到取回的提交上；和取回的修改冲突时拒绝，先提交再同步。",
+            "inputSchema": { "type": "object", "properties": { "ws": ws }, "required": ["ws"] },
+        },
+        {
+            "name": "nexus_drive_merge",
+            "description": "分叉时把存储设备上的提交合并进来并推送。两边都改了的文件保留本机的版本，对方的另存为 <文件>.conflict-<设备>，列在 conflicts 里；用 nexus_drive_diff 的 base_path 比较两份，处理后删掉冲突副本再提交。需要先 nexus_drive_sync 发现分叉，并且本机没有未提交的改动；没有分叉时报错。",
+            "inputSchema": { "type": "object", "properties": { "ws": ws }, "required": ["ws"] },
+        },
+        {
+            "name": "nexus_drive_mkdir",
+            "description": "在工作区里新建空目录（中间的目录自动建立）。已经存在时报错。改动还没提交，用 nexus_drive_commit 提交。",
+            "inputSchema": { "type": "object", "properties": { "path": drive_path }, "required": ["path"] },
+        },
+        {
+            "name": "nexus_drive_mv",
+            "description": "在同一个工作区里移动或改名文件、目录。to 写完整的新路径（不是“移进某个目录”）；目标已经存在时拒绝，overwrite 为 true 才替换（目录只能替换空目录）。改动还没提交，用 nexus_drive_commit 提交。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "from": drive_path,
+                    "to": { "type": "string", "description": "新的路径，格式 <工作区>:/<路径>，和 from 在同一个工作区" },
+                    "overwrite": { "type": "boolean", "description": "目标已经存在时替换它（默认 false）" },
+                },
+                "required": ["from", "to"],
+            },
         },
         {
             "name": "nexus_path",
@@ -4853,6 +4908,55 @@ async fn mcp_call<C: Ctl>(ctl: &C, name: &str, args: &Value) -> (Value, bool) {
             Some(path) => Cmd::Drive { cmd: drive::DriveCmd::Where { path, json: true } },
             None => return (json!({ "error": "usage", "message": "缺少 path" }), true),
         },
+        "nexus_drive_log" => match text("ws") {
+            Some(ws) => Cmd::Drive { cmd: drive::DriveCmd::Log { ws, json: true } },
+            None => return (json!({ "error": "usage", "message": "缺少 ws" }), true),
+        },
+        "nexus_drive_sync" => match text("ws") {
+            Some(ws) => Cmd::Drive { cmd: drive::DriveCmd::Sync { ws, json: true } },
+            None => return (json!({ "error": "usage", "message": "缺少 ws" }), true),
+        },
+        "nexus_drive_merge" => match text("ws") {
+            Some(ws) => Cmd::Drive { cmd: drive::DriveCmd::Merge { ws, json: true } },
+            None => return (json!({ "error": "usage", "message": "缺少 ws" }), true),
+        },
+        "nexus_drive_mkdir" => match text("path") {
+            Some(path) => Cmd::Drive { cmd: drive::DriveCmd::Mkdir { path, json: true } },
+            None => return (json!({ "error": "usage", "message": "缺少 path" }), true),
+        },
+        "nexus_drive_mv" => match (text("from"), text("to")) {
+            (Some(from), Some(to)) => Cmd::Drive { cmd: drive::DriveCmd::Mv { from, to, force: flag("overwrite"), json: true } },
+            _ => return (json!({ "error": "usage", "message": "需要 from 和 to" }), true),
+        },
+        "nexus_drive_diff" => {
+            let Some(path) = text("path") else {
+                return (json!({ "error": "usage", "message": "缺少 path" }), true);
+            };
+            let context = match args.get("context") {
+                None | Some(Value::Null) => 3,
+                Some(v) => match v.as_u64() {
+                    Some(n) if n <= 20 => n as usize,
+                    _ => return (json!({ "error": "usage", "message": "context 必须是 0 到 20 的整数" }), true),
+                },
+            };
+            if text("reason").is_some_and(|r| r.chars().count() > nexus_core_proto::approval::MAX_REASON_CHARS) {
+                return (json!({ "error": "invalid_input", "code": "invalid_input", "message": "reason 最长 256 个字符" }), true);
+            }
+            let diff_args = drive::DiffArgs { path, at: text("at"), base: text("base"), base_path: text("base_path"), context };
+            let run = Box::pin(drive::diff(ctl, &diff_args));
+            let result = match text("reason") {
+                Some(r) => TOOL_REASON.scope(r, run).await,
+                None => run.await,
+            };
+            return match result {
+                Ok(v) => (v, false),
+                Err(f) => {
+                    let mut sink = Captured::default();
+                    let code = f.report(&mut sink);
+                    mcp_parse_err(&sink, code)
+                }
+            };
+        }
         "nexus_path" => Cmd::Path { device: text("device"), json: true },
         "nexus_route_explain" => match text("target") {
             Some(target) => Cmd::Route { cmd: RouteCmd::Explain { target, app: text("app"), json: true } },

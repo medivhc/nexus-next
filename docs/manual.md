@@ -1136,6 +1136,8 @@ nexus drive import ~/src/project work:/          # 导入本地目录（保留�
 nexus drive cat work:/big.bin --offset 1048576 --length 4096   # 只读一段
 nexus drive cat work:/notes/hi.txt --at 56f005ed # 读旧版本：提交号（nexus drive log 里的）开头几位
 nexus drive rm -r work:/tmp
+nexus drive mkdir work:/docs/drafts              # 新建空目录（中间的目录自动建立）
+nexus drive mv work:/notes/hi.txt work:/docs/hi.txt   # 移动或改名；目标已经存在时拒绝，--force 才替换
 ```
 
 ### 跨设备
@@ -1167,6 +1169,9 @@ nexus drive ls notes:/
 
 按文件三方合并：只有一边改的文件取改过的；两边都改了的文件保留本机版本，对方的另存为 `<文件>.conflict-<设备>`。
 合并后提交并推送，别的设备 `sync` 就拿到合并结果。
+
+agent 经 `nexus mcp` 也能做这些：`nexus_drive_log`、`nexus_drive_sync`、`nexus_drive_merge`、`nexus_drive_mkdir`、`nexus_drive_mv`，
+以及 `nexus_drive_diff`（按行比较一个文件的两个版本：默认是还没提交的改动；`base_path` 可以对比 `.conflict-*` 冲突副本）。
 
 ### 挂载（Linux）
 
