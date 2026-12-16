@@ -487,8 +487,9 @@ async fn tcp_alive(url: &RelayUrl) -> bool {
     matches!(tokio::time::timeout(Duration::from_millis(800), tokio::net::TcpStream::connect((host.as_str(), port))).await, Ok(Ok(_)))
 }
 
-/// 一次优先档选择的结果（R191）：(优先档中继, 当前档优先级, 全部候选及优先级)。
-type PreferredSelection = (Vec<RelayUrl>, Option<u8>, Vec<(RelayUrl, u8)>);
+/// 一次优先档选择的结果（R191）：(优先档中继, 当前档优先级, 全部候选及优先级与隔离状态)。
+/// 同一地址双来源时候选保留两条，靠 priority 区分（隔离按地址记，两条的 quarantined 相同）。
+type PreferredSelection = (Vec<RelayUrl>, Option<u8>, Vec<(RelayUrl, u8, bool)>);
 
 /// 当前优先档的优先级数值（R191）：未被隔离的候选中最小的优先级；没有未隔离候选时为 `None`。
 pub(crate) fn preferred_priority(configured: &[(RelayUrl, u8)], quarantined: &HashMap<RelayUrl, (Instant, Duration)>) -> Option<u8> {
@@ -530,7 +531,7 @@ pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>
             (
                 preferred_relays(&h.configured, &h.quarantined),
                 preferred_priority(&h.configured, &h.quarantined),
-                h.configured.clone(),
+                h.configured.iter().map(|(u, p)| (u.clone(), *p, h.quarantined.contains_key(u))).collect(),
             )
         };
         let selection = (preferred, tier, candidates);
@@ -546,7 +547,7 @@ pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>
                 nexus_fabric::diag::json!({
                     "relays": preferred.iter().map(|u| u.to_string()).collect::<Vec<_>>(),
                     "priority": tier,
-                    "candidates": candidates.iter().map(|(u, p)| nexus_fabric::diag::json!({ "url": u.to_string(), "priority": p })).collect::<Vec<_>>(),
+                    "candidates": candidates.iter().map(|(u, p, quarantined)| nexus_fabric::diag::json!({ "url": u.to_string(), "priority": p, "quarantined": quarantined })).collect::<Vec<_>>(),
                     "reason": reason,
                 }),
             );
@@ -745,7 +746,22 @@ mod preferred_tests {
 
     // covers: R191
     #[test]
-    fn same_tier_relays_are_all_preferred_and_vendor_picks_by_latency() {
+    fn dual_source_same_url_counts_once_at_best_tier() {
+        // 同一地址既是启动参数/锚点（0）又在连接配置池（100）：优先集合只含一条、
+        // 档位按 0 算；该地址被隔离后两条同时失效，优先集合为空回退全部中继。
+        let u: RelayUrl = "https://signal.example".parse().unwrap();
+        let configured = [(u.clone(), 0), (u.clone(), 100)];
+        let mut q = HashMap::new();
+        assert_eq!(preferred_priority(&configured, &q), Some(0));
+        assert_eq!(preferred_relays(&configured, &q), vec![u.clone()]);
+        q.insert(u, (Instant::now(), Duration::from_secs(1)));
+        assert_eq!(preferred_priority(&configured, &q), None);
+        assert!(preferred_relays(&configured, &q).is_empty(), "dual-source relay quarantined: fall back to every relay");
+    }
+
+    // covers: R191
+    #[test]
+    fn same_tier_relays_are_all_allowed_as_home() {
         let a: RelayUrl = "https://a.example".parse().unwrap();
         let b: RelayUrl = "https://b.example".parse().unwrap();
         let backup: RelayUrl = "https://backup.example".parse().unwrap();
@@ -753,7 +769,8 @@ mod preferred_tests {
         let q = HashMap::new();
         let preferred = preferred_relays(&configured, &q);
         assert_eq!(preferred, vec![a.clone(), b.clone()], "same tier: all preferred, backup excluded");
-        // 同档两者都允许当 home，vendor 在档内按测得延迟选；备份档不允许。
+        // 同档两者都允许当 home、备份档不允许。本用例只验全部允许；档内按测得
+        // 延迟选是复用的 R182 vendor 机制，不在此验。
         let measured = [a.clone(), b.clone(), backup.clone()];
         assert!(iroh::nexus_home_allowed(&measured, &preferred, &a));
         assert!(iroh::nexus_home_allowed(&measured, &preferred, &b));

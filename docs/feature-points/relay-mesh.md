@@ -16,7 +16,7 @@
 ## 关键行为
 
 - **iroh 不会自己换 home relay。** Nexus 的健康检查每 1.5 秒对每个中继做一次 `/ping`，连续 2 次失败或断开超过 1.5 秒就把它移出 RelayMap，iroh 随即选下一个；故障中继按指数退避（最长 30 秒）探测，恢复后放回。存活的 QUIC 连接优先在同一连接内补路或切到已验证的备用路径，故障中继不自动触发关闭整个仍存活的 RPC 连接。home relay 变化后 runtime 重新通告名册和地址；已建立连接的故障检测不依赖全网故障通知。
-- **优先级分档选 home（R191）**：候选优先级随连接配置下发到传输层，启动参数与锚点中继为 0。home 只在未被隔离的最低优先级数值档里选（同档按测得延迟，复用 R182 优先集合）；最优档全部隔离落到下一档，全部隔离回退全部中继（含公共）。纯分档不做延迟阈值：优先中继可达但慢仍是 home，黑洞靠 `/ping` 隔离兜底。`relay.preferred` 诊断记录当前档、全部候选优先级与选择理由；`relay ls` 已有优先级列，未改 wire 协议。
+- **优先级分档选 home（R191）**：候选优先级随连接配置下发到传输层，启动参数与锚点中继为 0。home 只在未被隔离的最低优先级数值档里选（同档按测得延迟，复用 R182 优先集合）；最优档全部隔离落到下一档，全部隔离回退全部中继（含公共）。纯分档不做延迟阈值：优先中继可达但慢仍是 home，黑洞靠 `/ping` 隔离兜底。`relay.preferred` 诊断记录当前档、全部候选的优先级与隔离状态和选择理由（同一地址双来源保留两条、靠优先级区分）；`relay ls` 已有优先级列，同一地址双来源时合并显示实际档（两来源最小值）与 cli/anchor 来源，未改 wire 协议。
 - **配置补拉（R126）**：管理设备探测成功后签发新修订并推送；在线成员可以提供已签名配置。设备有界轮询已知成员，验签、校验根和版本，首个候选不可达、返回空配置或旧版本时不会停止寻找其他候选。成员仍不能替管理端签发。
 - **已入网设备重新发现（R123/R130）**：原生端点通过显式配置的 PKARR 候选发布和解析带签名、有效期的中继地址，不发布局域网直连地址；与短码查找区分。没有共同可达入口时，不承诺两端同时换网后仍能找到彼此。
 - **按需与热备（R127）**：默认故障后按需在仍存活的 QUIC 上补路径；原生端点设置 `NEXUS_RELAY_HOT_STANDBY=1` 可在活跃连接上提前验证额外中继路径。两种模式均以原连接与原流保留为通过标准；单纯重新拨号只算新请求恢复。热备不承诺零丢包、零停顿或在无备路时不断线。
@@ -47,7 +47,8 @@
 | 局域网广播的票据解析 | R135 | `nexus-cli/src/gateway_beacon.rs` 单元测试 | `PASS(unit)` |
 | 优先档可达时 home 只在该档选：启动参数中继（优先级 0）压过配置备份（100），两者都测到延迟时备份不允许当 home；优先档未测到时备份可暂当 home | R191 | `pool::preferred_tests::cli_priority_zero_beats_config_priority_100` | `PASS(unit)` |
 | 最优档被隔离后故障转移到下一档，逐档落完后优先集合为空、回退全部中继 | R191 | `pool::preferred_tests::quarantined_best_tier_fails_over_to_next_tier` | `PASS(unit)` |
-| 同档多个全部进入优先集合且都允许当 home（档内按延迟选），备份档不允许；同档一个被隔离不落到备份档 | R191 | `pool::preferred_tests::same_tier_relays_are_all_preferred_and_vendor_picks_by_latency` | `PASS(unit)` |
+| 同档多个全部进入优先集合且都允许当 home，备份档不允许；同档一个被隔离不落到备份档（档内延迟选择复用 R182 vendor 机制，本用例只验全部允许、不验延迟选择本身） | R191 | `pool::preferred_tests::same_tier_relays_are_all_allowed_as_home` | `PASS(unit)` |
+| 同一地址双来源（启动参数/锚点 0 + 配置池 100）优先集合只含一条且档位为 0，隔离后优先集合为空；`relay ls` 同址合并显示实际档 0 与 cli/anchor 来源 | R191 | `pool::preferred_tests::dual_source_same_url_counts_once_at_best_tier`、`nexus-runtime` `relay_status_merges_dual_source_by_actual_tier` | `PASS(unit)` |
 | 公网形态下优先中继延迟输给备份时 home 仍选优先中继、隔离后切换与恢复 | R191 | — | `NOT_RUN`（需真实双中继环境） |
 | 公网多地域中继切换、真实 NAT 下的转接、多主机局域网广播 | R127、R132、R135 | — | `NOT_RUN`（需要第二台物理设备或多台 VPS） |
 

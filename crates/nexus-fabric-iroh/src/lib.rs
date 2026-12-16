@@ -925,6 +925,17 @@ impl Transport for IrohTransport {
             let quarantined = self.health.lock().unwrap_or_else(|e| e.into_inner()).is_quarantined(&url);
             #[cfg(target_arch = "wasm32")]
             let quarantined = false;
+            // 双来源（启动参数/锚点 + 连接配置池）同一地址只出一条：实际档位取
+            // 数值最小的来源，fixed 标记让上层显示按 cli/anchor 来源标注（R191）。
+            let fixed = self.relay.borrow().contains(&url);
+            let priority = self
+                .pool_relays
+                .borrow()
+                .iter()
+                .filter(|(u, _)| u == &url)
+                .map(|(_, p)| *p)
+                .chain(fixed.then_some(0))
+                .min();
             out.push(nexus_fabric::RelayRuntime {
                 url: url.to_string(),
                 home: status.is_some(),
@@ -934,6 +945,8 @@ impl Transport for IrohTransport {
                 } else {
                     status.and_then(|s| s.last_error().map(|e| format!("{e:#}")))
                 },
+                fixed,
+                priority,
             });
         }
         for s in statuses.iter() {
@@ -943,6 +956,8 @@ impl Transport for IrohTransport {
                     home: true,
                     connected: s.is_connected(),
                     last_error: s.last_error().map(|e| format!("{e:#}")),
+                    fixed: false,
+                    priority: None,
                 });
             }
         }

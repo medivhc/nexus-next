@@ -72,6 +72,12 @@ pub struct RelayRuntime {
     pub home: bool,
     pub connected: bool,
     pub last_error: Option<String>,
+    /// 是否也是启动参数/锚点中继（`use_relay`，优先级 0，R191）。同一地址同时在
+    /// 连接配置池里时，实际档位由这一来源决定，显示须以它为准，不能只看配置优先级。
+    pub fixed: bool,
+    /// 传输层实际生效的优先级（R191）：双来源时取数值最小的那条；不在自有候选
+    /// 集合里（如只有 home 状态的公共中继）时为 `None`。
+    pub priority: Option<u8>,
 }
 
 /// 一次探测的结果（R128、R130）。
