@@ -116,6 +116,8 @@ public class MainActivity extends Activity {
     private String lastOnlineSummary = "";
     private String lastJoinStateLabel = "";
     private String logFilterMode = "core";
+    /** R197：首页「添加到下拉快捷开关」。 */
+    private Button quickTileButton;
     private final NexusVpnService.StateListener vpnStateListener = new NexusVpnService.StateListener() {
         @Override
         public void onVpnStateChanged(int state, long changedAtMs) {
@@ -535,6 +537,7 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         updateRelayButton();
+        updateQuickTileButton();
         refreshSavedNetworkRows();
         if (networkDataDir == null) return;
         NexusVpnService.addStateListener(vpnStateListener);
@@ -1739,6 +1742,16 @@ public class MainActivity extends Activity {
         btnLp.topMargin = 16;
         vpnCard.addView(vpnToggleButton, btnLp);
         makeText(vpnCard, "m1_identity_hint", 12, false, COLOR_MUTED).setText("断开 VPN 会保留本机身份");
+        quickTileButton = new Button(this);
+        quickTileButton.setText("添加到下拉快捷开关");
+        quickTileButton.setAllCaps(false);
+        quickTileButton.setContentDescription("r197_add_quick_tile");
+        styleButton(quickTileButton, COLOR_BG, COLOR_TEXT);
+        quickTileButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { requestAddQuickTile(); }
+        });
+        vpnCard.addView(quickTileButton, btnLp);
+        updateQuickTileButton();
 
         pendingEnrollmentHome = new Button(this);
         pendingEnrollmentHome.setAllCaps(false);
@@ -1982,6 +1995,56 @@ public class MainActivity extends Activity {
 
         scroll.addView(col);
         return scroll;
+    }
+
+    /** R197：已经加进快捷设置后不再显示「添加到下拉快捷开关」。 */
+    private void updateQuickTileButton() {
+        if (quickTileButton == null) return;
+        boolean added = NexusVpnService.settings(this).getBoolean(NexusTileService.TILE_ADDED, false);
+        quickTileButton.setVisibility(added ? View.GONE : View.VISIBLE);
+    }
+
+    /** R197：Android 13 起由系统弹框一键添加图块；更早的系统给出手动添加的三步。 */
+    private void requestAddQuickTile() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            android.app.StatusBarManager bar = getSystemService(android.app.StatusBarManager.class);
+            if (bar != null) {
+                try {
+                    int icon = getResources().getIdentifier("ic_stat_nexus", "drawable", getPackageName());
+                    bar.requestAddTileService(new ComponentName(this, NexusTileService.class), "Nexus",
+                        android.graphics.drawable.Icon.createWithResource(this, icon), getMainExecutor(),
+                        new java.util.function.Consumer<Integer>() {
+                            @Override public void accept(Integer result) { onQuickTileResult(result == null ? -1 : result); }
+                        });
+                    return;
+                } catch (RuntimeException e) {
+                    android.util.Log.w("nexus", "请求添加快捷开关失败，改为手动添加说明", e);
+                }
+            }
+        }
+        showManualQuickTileSteps();
+    }
+
+    private void onQuickTileResult(int result) {
+        ShellDiag.event(this, "quick_tile.request_result", "result", result);
+        if (result == android.app.StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED
+                || result == android.app.StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED) {
+            NexusVpnService.settings(this).edit().putBoolean(NexusTileService.TILE_ADDED, true).apply();
+            updateQuickTileButton();
+            Toast.makeText(this, "已添加：下拉通知栏即可一键连接 / 断开", Toast.LENGTH_SHORT).show();
+        } else if (result != android.app.StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_NOT_ADDED) {
+            // 系统拒绝（例如在后台、厂商系统不支持）：退回手动添加。
+            showManualQuickTileSteps();
+        }
+    }
+
+    private void showManualQuickTileSteps() {
+        new AlertDialog.Builder(this)
+            .setTitle("手动添加快捷开关")
+            .setMessage("1. 从屏幕顶部下拉两次，展开快捷设置\n2. 点铅笔图标「编辑」\n3. 把「Nexus」拖到上方已启用区域\n\n"
+                + "之后点按图块即可连接 / 断开，长按打开 Nexus。")
+            .setPositiveButton("知道了", null)
+            .show();
     }
 
     private void refreshSavedNetworkRows() {

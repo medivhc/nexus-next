@@ -15,6 +15,7 @@ mod signed_approval;
 mod sensors;
 mod push_wake;
 pub mod policy_notice;
+pub mod quick_tile;
 pub mod vpn_state;
 
 use jni::objects::{JBooleanArray, JClass, JObject, JObjectArray, JString, JValue};
@@ -539,6 +540,17 @@ pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeVpnStatus(
     let (dir, facts) = (string(&mut env, &data_dir), string(&mut env, &facts));
     let json = vpn_status_json(std::path::Path::new(&dir), &facts);
     env.new_string(json).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
+}
+
+/// 下拉快捷开关（R197）：外壳事实 JSON → 图块样子与点按动作 JSON。纯计算，不碰网络与文件。
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeQuickTile(
+    mut env: JNIEnv,
+    _class: JClass,
+    facts: JString,
+) -> jstring {
+    let facts = string(&mut env, &facts);
+    env.new_string(quick_tile::tile_view_json(&facts)).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
 }
 
 /// 要不要自动启动 VPN（R147）：`trigger` 是 user / always_on / sticky / boot / upgrade；`pref` 是 `VPN_ENABLED`，

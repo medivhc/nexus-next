@@ -124,6 +124,12 @@ final class NexusCore {
     /** R174：诊断日志页的核心部分（最近一小时断开摘要、崩溃次数、最近 limit 条核心事件）。 */
     static native String nativeDiagSummary(String dataDir, long nowMs, int limit);
 
+    /**
+     * R197：下拉快捷开关的样子与点按动作。factsJson：{service: disconnected|connecting|connected, last_state, others, online,
+     * vpn_permission, locked}；返回 {state: active|inactive, label, subtitle, description, click: start|stop|consent, unlock_first}。
+     */
+    static native String nativeQuickTile(String factsJson);
+
     /** R147：是否自动启动 VPN。trigger 是 user / always_on / sticky / boot / upgrade；pref 是 VPN_ENABLED（没写过为 -1）。 */
     static native boolean nativeShouldAutoStart(String trigger, int pref);
 
