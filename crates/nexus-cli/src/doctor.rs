@@ -702,7 +702,7 @@ pub async fn run<C: Ctl, K: Sink>(ctl: &C, json_out: bool, sink: &mut K) -> i32 
     // R190：diag 日志的父目录就是本机数据目录，订阅命中快照也读那里（与 proxy-engine CLI 一致直读）。
     let subscription_hits = ctl
         .diag_log()
-        .and_then(|path| path.parent().map(|dir| crate::proxy_engine::hits_stats_sync(dir)));
+        .and_then(|path| path.parent().map(crate::proxy_engine::hits_stats_sync));
     let diag = ctl.diag_log().filter(|p| p.exists() || nexus_fabric::diag::rotated(p).exists()).map(|path| DiagSnapshot {
         events: nexus_fabric::diag::read(&path, 5000),
         path,
