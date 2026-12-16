@@ -230,6 +230,17 @@ M7.1 起，同一协议主版本内的任何两个版本互相连得上（R65）
   也不需要先向某台设备要公钥；拿到私钥的设备本来就能向这个订阅推送。推送服务只看到密文、这个订阅自己的 VAPID 公钥和推送地址的源。
 - 旧设备回应 `UnsupportedVersion`：网页显示“版本较旧”。新增 fixtures `19.28.txt`。
 
+### 19.30：Drive 清除误提交的内容（R231）
+
+请求末尾追加 `DrivePurge { ws, hashes }`（授权 `drive.write@<设备>/drive/<ws>`，回应 `Ok`）与
+`DrivePurgedList { ws }`（授权 `drive.read@<设备>/drive/<ws>`，回应 `DriveMissing`，即这个工作区已清除的对象）。
+收到 `DrivePurge` 的存储设备删掉这些对象并记为已清除：之后 `DriveHave` 把它们当作已有（对方不再送来），
+`DrivePush` 里送来的也不保存，`DriveGet` 给不出。同步时设备用 `DrivePurgedList` 跟上副本上清除过的内容，
+并把副本还没删的补发给它。两者与占位 `WasmPad20`、`WasmPad21` 都 `#[cfg(not(target_arch = "wasm32"))]`。
+旧设备回应 `UnsupportedVersion`：清除时把这个副本列为没清除成功，同步照常进行。新增 fixtures `19.30.txt`。
+本机控制通道 `DriveRequest` 追加 `Gc { apply }`、`Purge { path, apply }`，`DriveResponse` 追加 `Collected`、`Purged`。
+（#195 也用了 19.30：后合并的那个顺延到 19.31。）
+
 ### 19.29：订阅命中可观测性（R190）
 
 `ManagedRequest` 末尾追加 `GetSubscriptionHits { limit }`，`ManagedResponse` 末尾追加

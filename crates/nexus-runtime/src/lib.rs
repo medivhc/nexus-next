@@ -514,11 +514,13 @@ fn required_action(body: &Request, node: &str) -> Result<Option<Action>, WireErr
         | Request::DrivePush { ws, .. }
         | Request::DriveGet { ws, .. }
         | Request::DriveProfilePut { ws, .. }
-        | Request::DriveProfileGet { ws, .. } => {
+        | Request::DriveProfileGet { ws, .. }
+        | Request::DrivePurge { ws, .. }
+        | Request::DrivePurgedList { ws } => {
             if !nexus_drive_core::path::valid_workspace(ws) {
                 return Err(err(ErrorCode::InvalidInput, format!("工作区名不合法：{ws}")));
             }
-            let read = matches!(body, Request::DriveGet { .. } | Request::DriveProfileGet { .. });
+            let read = matches!(body, Request::DriveGet { .. } | Request::DriveProfileGet { .. } | Request::DrivePurgedList { .. });
             let cap = if read { "drive.read" } else { "drive.write" };
             return Ok(Some(Action {
                 capability: Capability::parse(cap).expect("内置能力名合法"),
@@ -1498,6 +1500,8 @@ impl<T: Transport, S: System> Node<T, S> {
             Request::DriveHave { ws, hashes } => self.drive_have(&ws, hashes),
             Request::DriveProfilePut { ws, name, files } => self.drive_profile_put(&ws, &name, files),
             Request::DriveProfileGet { ws, name } => self.drive_profile_get(&ws, &name),
+            Request::DrivePurge { ws, hashes } => self.serve_drive_purge(&ws, hashes),
+            Request::DrivePurgedList { ws } => self.serve_drive_purged_list(&ws),
             Request::HardwareList | Request::HardwareCapture { .. } => {
                 Response::Error(err(ErrorCode::Denied, "常驻设备不提供网页硬件能力"))
             }

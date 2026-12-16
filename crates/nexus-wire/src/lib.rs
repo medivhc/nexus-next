@@ -21,7 +21,7 @@ pub use service_health::{ServiceHealth, ServiceHealthCheck, ServiceHealthError, 
 /// 规则见 docs/protocol.md。
 pub const WIRE_VERSION: u16 = 19;
 /// 次版本：同一主版本内只增加请求、回应和错误码，已有的编码不变（M7.1）。
-pub const WIRE_MINOR: u16 = 29;
+pub const WIRE_MINOR: u16 = 30;
 /// 单帧上限。超过即视为协议错误。
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -372,6 +372,20 @@ pub enum Request {
     WebPushRegister { endpoint: String, p256dh: String, auth: String, vapid_key: String, handle: String },
     /// 网页推送（19.28，R173）：删除这把通行密钥在这台设备上、推送地址为 `endpoint` 的登记（没有也算成功）。回应 `Ok`。
     WebPushUnregister { endpoint: String },
+    /// Drive 清除误提交的内容（19.30，R231）：请存储设备删掉这些对象，并记为「已清除」，之后不再收下、不再给出。
+    /// 授权 `drive.write@<设备>/drive/<ws>`。回应 `Ok`。旧设备回应 `UnsupportedVersion`。网页节点不编译。
+    #[cfg(not(target_arch = "wasm32"))]
+    DrivePurge { ws: String, hashes: Vec<[u8; 32]> },
+    /// Drive（19.30，R231）：这个工作区已清除的对象。授权 `drive.read@<设备>/drive/<ws>`。回应 `DriveMissing`。
+    #[cfg(not(target_arch = "wasm32"))]
+    DrivePurgedList { ws: String },
+    // 网页节点的占位（19.30）：上面 cfg 掉的两个 Drive 变体。
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad20,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    WasmPad21,
 }
 
 /// 推送唤醒（R136）：唤醒句柄是 32 字节随机数的十六进制（64 个字符）。
@@ -944,6 +958,8 @@ impl Request {
             | Request::WebSignerRemove
             | Request::ApprovalDecideWebSigned { .. } => TrafficClass::Interactive,
             Request::WebPushRegister { .. } | Request::WebPushUnregister { .. } => TrafficClass::Interactive,
+            #[cfg(not(target_arch = "wasm32"))]
+            Request::DrivePurge { .. } | Request::DrivePurgedList { .. } => TrafficClass::Interactive,
             #[cfg(target_arch = "wasm32")]
             _ => TrafficClass::Interactive,
         }
@@ -992,6 +1008,12 @@ pub enum DriveRequest {
     /// 检查本机对象存储（R233）：逐个按内容重算哈希，删掉内容不符的，
     /// 并报告本机作为存储设备的工作区缺了哪些对象。回应 `Verified`。管理操作，agent 不能用。
     Verify,
+    /// 回收空间（R231）：找出没有用处的对象（任何工作区的历史、工作树都用不到的；以及本机已同步的工作区里，
+    /// 存储设备上有、本机只是缓存的旧版本内容）。`apply` 时删掉，否则只报告。回应 `Collected`。管理操作，agent 不能用。
+    Gc { apply: bool },
+    /// 清除误提交的内容（R231）：删掉 `path` 在工作区全部历史里的文件内容（提交和目录结构保留），
+    /// 同时请副本删掉。`path` 必须已经不在当前内容里。`apply` 时执行，否则只报告。回应 `Purged`。管理操作，agent 不能用。
+    Purge { path: String, apply: bool },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1017,6 +1039,38 @@ pub enum DriveResponse {
     Merged { commit: String, conflicts: Vec<String>, sync: DriveSyncReport },
     Where(DriveWhere),
     Verified(DriveVerify),
+    Collected(DriveGc),
+    Purged(DrivePurge),
+}
+
+/// 回收空间的结果（R231）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveGc {
+    /// 可以删（`applied` 时已删）的对象数和字节数。
+    pub objects: u64,
+    pub bytes: u64,
+    /// 其中本机只是缓存、存储设备上还有的旧版本内容（之后要看时会重新取）。
+    pub cached: u64,
+    /// 用不到、但写入还不到一小时的对象：可能正在用，这次不动。
+    pub recent: u64,
+    /// 本机一共有多少个对象。
+    pub total: u64,
+    pub applied: bool,
+}
+
+/// 清除误提交内容的结果（R231）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrivePurge {
+    pub path: String,
+    /// 历史里这个路径出现过多少个不同版本。
+    pub versions: u64,
+    /// 要删（`applied` 时已删）的对象数和本机上这些对象的字节数。
+    pub objects: u64,
+    pub bytes: u64,
+    /// 已经一起清除的副本，和没清除成功的（设备名和原因）。
+    pub replicas: Vec<String>,
+    pub failed: Vec<String>,
+    pub applied: bool,
 }
 
 /// 本机对象存储的检查结果（R233）。

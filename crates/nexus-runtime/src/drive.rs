@@ -20,6 +20,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io;
 
+mod gc;
+
 pub(crate) const KEY_DRIVE: &str = "drive-v2";
 /// 预读清单单独保存：工作区 → 名字 → 文件（按第一次读到的顺序）。
 pub(crate) const KEY_PROFILES: &str = "drive-profiles-v1";
@@ -185,6 +187,8 @@ impl<T: Transport, S: System> Node<T, S> {
             DriveRequest::Commit { ws, message } => self.drive_commit(&ws, message).await,
             DriveRequest::Log { ws } => self.drive_log(&ws),
             DriveRequest::Verify => self.drive_verify().map(DriveResponse::Verified),
+            DriveRequest::Gc { apply } => self.drive_gc(apply).map(DriveResponse::Collected),
+            DriveRequest::Purge { path, apply } => self.drive_purge(&path, apply).await.map(DriveResponse::Purged),
         };
         let resp = match result {
             Ok(r) => CtlResponse::Drive(r),
@@ -354,6 +358,9 @@ impl<T: Transport, S: System> Node<T, S> {
                 None => Err(err(ErrorCode::NotFound, format!("没有 {p}"))),
                 Some(Entry::Dir { .. }) => Err(err(ErrorCode::InvalidInput, format!("{p} 是目录"))),
                 Some(Entry::Symlink { target }) => Err(err(ErrorCode::InvalidInput, format!("{p} 是指向 {target} 的符号链接"))),
+                Some(Entry::File { manifest, .. }) if self.purged_all().contains(&manifest.0) => {
+                    Err(err(ErrorCode::NotFound, format!("{p} 这个版本的内容已经清除（nexus drive purge）")))
+                }
                 Some(Entry::File { manifest, .. }) => cas
                     .get(&manifest)
                     .and_then(|b| FileManifest::decode(&b))
@@ -567,7 +574,11 @@ impl<T: Transport, S: System> Node<T, S> {
         }
         let ws_of = |p: &str| p.split_once(':').map_or(p.to_string(), |(w, _)| w.to_string());
         match req {
-            DriveRequest::Create { .. } | DriveRequest::Serve { .. } | DriveRequest::Verify => {
+            DriveRequest::Create { .. }
+            | DriveRequest::Serve { .. }
+            | DriveRequest::Verify
+            | DriveRequest::Gc { .. }
+            | DriveRequest::Purge { .. } => {
                 Err(err(ErrorCode::Denied, "agent 不能执行管理操作"))
             }
             DriveRequest::List => Ok(()),
@@ -603,11 +614,13 @@ impl<T: Transport, S: System> Node<T, S> {
     /// 从 `head` 可以到达的对象（提交、树、清单，`chunks` 时还有块），以及其中本机没有的。
     fn closure(&self, head: Hash, chunks: bool) -> (Vec<Hash>, Vec<Hash>) {
         let cas = Cas::new(&self.system);
+        // 已清除的内容（R231）不算缺，也不再传。
+        let purged = self.purged_all();
         let mut seen = std::collections::BTreeSet::new();
         let mut missing = Vec::new();
         let mut queue = vec![(head, 'c')];
         while let Some((h, kind)) = queue.pop() {
-            if !seen.insert(h) {
+            if purged.contains(&h.0) || !seen.insert(h) {
                 continue;
             }
             if kind == 'k' {
@@ -786,6 +799,10 @@ impl<T: Transport, S: System> Node<T, S> {
         let Some(remote) = self.remote_head(name, &ws.replicas).await? else {
             return Ok(report("offline", ws.head, ws.remote, "存储设备都连不上"));
         };
+        // 先跟上副本上已清除的内容，取目录结构时就不会去要它们（R231）。
+        for r in &ws.replicas {
+            self.follow_purged(name, r).await;
+        }
         let Some(remote) = remote else {
             // 存储设备上还没有提交。
             return Ok(if ws.head.is_some() { self.push(name).await } else { report("same", None, None, "") });
@@ -1076,7 +1093,9 @@ impl<T: Transport, S: System> Node<T, S> {
         if self.ws(ws).is_err() {
             return Response::Error(err(ErrorCode::NotFound, format!("没有工作区 {ws}")));
         }
-        Response::DriveMissing(hashes.into_iter().filter(|h| !self.system.cas_has(h).unwrap_or(false)).collect())
+        // 已清除的对象说成「有」，对方就不会再送来（R231）。
+        let purged = self.purged_all();
+        Response::DriveMissing(hashes.into_iter().filter(|h| !purged.contains(h) && !self.system.cas_has(h).unwrap_or(false)).collect())
     }
 
     /// 给对象。哈希就是内容的身份：拿得到哈希，说明对方读到过引用它的目录结构。
@@ -1098,9 +1117,13 @@ impl<T: Transport, S: System> Node<T, S> {
         if write_response(&mut stream, &Response::Ok).await.is_err() {
             return;
         }
+        let purged = self.purged_all();
         for _ in 0..count {
             let Ok(bytes) = read_msg::<_, Vec<u8>>(&mut stream).await else { return };
             let h = Hash::of(&bytes);
+            if purged.contains(&h.0) {
+                continue;
+            }
             if let Err(e) = self.system.cas_put(&h.0, &bytes) {
                 let _ = write_response(&mut stream, &Response::Error(internal(format!("写入对象存储失败：{e}")))).await;
                 let _ = stream.shutdown().await;

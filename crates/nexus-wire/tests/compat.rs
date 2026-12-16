@@ -258,6 +258,9 @@ fn request_samples() -> Vec<(&'static str, Request)> {
             handle: "cd".repeat(32),
         },
         Request::WebPushUnregister { endpoint: "https://push.example.org/wpush/abc".into() },
+        // 19.30（R231）：清除误提交的内容。
+        Request::DrivePurge { ws: "work".into(), hashes: vec![[5; 32], [6; 32]] },
+        Request::DrivePurgedList { ws: "work".into() },
     ];
     all.into_iter()
         .map(|r| {
@@ -333,6 +336,8 @@ fn request_samples() -> Vec<(&'static str, Request)> {
                 Request::ApprovalDecideWebSigned { .. } => "request.approval_decide_web_signed",
                 Request::WebPushRegister { .. } => "request.web_push_register",
                 Request::WebPushUnregister { .. } => "request.web_push_unregister",
+                Request::DrivePurge { .. } => "request.drive_purge",
+                Request::DrivePurgedList { .. } => "request.drive_purged_list",
             };
             (name, r)
         })
