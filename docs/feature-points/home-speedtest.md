@@ -1,4 +1,4 @@
-# 首页实测延迟与一键测吞吐（R195）
+# 首页实测延迟与一键测吞吐（R196）
 
 ## 背景
 
@@ -7,7 +7,7 @@ Android 首页「当前网络」卡片里一直写死着 `延迟：未测    · 
 
 ## 行为
 
-见 [FEATURES.md R195](../../FEATURES.md)。Stitch 稿 `50f5883305a448bea3ae9cad14585664`（项目 10588054358127838992，M1）。
+见 [FEATURES.md R196](../../FEATURES.md)。Stitch 稿 `50f5883305a448bea3ae9cad14585664`（项目 10588054358127838992，M1）。
 
 ### 选哪台设备
 
@@ -53,16 +53,16 @@ Android 首页「当前网络」卡片里一直写死着 `延迟：未测    · 
 
 | 编号 | 场景 | 期望 | 证据 |
 | --- | --- | --- | --- |
-| FP-R195-01 | 设备列表里 a（在线 80 ms 中继）、b（在线 30 ms 直连）、c（离线）、本机 | 延迟 `measured`，30 ms，到 b，直连 | `vpn_state` 单测 `PASS` |
-| FP-R195-02 | 列表超时；没有在线设备；VPN 没在跑/未入网 | `pending`；`no_peer`；`not_joined`；`disconnected`，都不带数字 | `vpn_state` 单测 `PASS` |
-| FP-R195-03 | 两台设备入网后 `nexus speedtest --seconds 1` | 自动选中对端；下载、上传字节都 > 0，时长 > 0；JSON 带设备、路径 | `crates/nexus-cli/tests/speedtest.rs` `PASS(sim)`、`PASS(real)` |
-| FP-R195-04 | 两台设备同时对同一台测速 | 一个成功，另一个失败并说明「正在进行另一次测速」 | 同上 `PASS(sim)`、`PASS(real)` |
-| FP-R195-05 | 请求 30 秒、0 秒 | 对端按 10 秒、1 秒处理 | `speed_test` 单测 `PASS` |
-| FP-R195-06 | 对端回应 `UnsupportedVersion` | 错误说明「对方版本太旧，不支持测速」 | `speed_test` 单测 `PASS` |
-| FP-R195-07 | `--seconds 0`、`--seconds 11` | 用法错误，不发请求 | `speedtest.rs` `PASS(sim)`、`PASS(real)` |
-| FP-R195-08 | 人看的输出 | `到 laptop（直连，往返 38 ms）：下载 42.1 Mbit/s，上传 18.3 Mbit/s`；没有往返时不写往返 | `nexus-cli` 单测 `speedtest_output` `PASS` |
-| FP-R195-09 | 首页格式化 | 42.06 → `42.1`；0.06 → `0.1`；0.01 → `<0.1`；不知道 → `—`；刚刚/3 分钟前/2 小时前/1 天前；38/150/400 ms 圆点绿/黄/橙 | `SpeedPanelTest` `PASS` |
-| FP-R195-10 | VPN 连上到对端后打开首页 | `m1_latency` 显示 `N ms`，`m1_throughput` 显示「未测」或上次结果，`m1_speedtest` 可点 | 外壳 `javac` 通过；`tools/android_proxy_e2e.py` 只断言未连接态（AOSP，CI，本地 `NOT_RUN`）；连着对端与真机 `NOT_RUN` |
+| FP-R196-01 | 设备列表里 a（在线 80 ms 中继）、b（在线 30 ms 直连）、c（离线）、本机 | 延迟 `measured`，30 ms，到 b，直连 | `vpn_state` 单测 `PASS` |
+| FP-R196-02 | 列表超时；没有在线设备；VPN 没在跑/未入网 | `pending`；`no_peer`；`not_joined`；`disconnected`，都不带数字 | `vpn_state` 单测 `PASS` |
+| FP-R196-03 | 两台设备入网后 `nexus speedtest --seconds 1` | 自动选中对端；下载、上传字节都 > 0，时长 > 0；JSON 带设备、路径 | `crates/nexus-cli/tests/speedtest.rs` `PASS(sim)`、`PASS(real)` |
+| FP-R196-04 | 两台设备同时对同一台测速 | 一个成功，另一个失败并说明「正在进行另一次测速」 | 同上 `PASS(sim)`、`PASS(real)` |
+| FP-R196-05 | 请求 30 秒、0 秒 | 对端按 10 秒、1 秒处理 | `speed_test` 单测 `PASS` |
+| FP-R196-06 | 对端回应 `UnsupportedVersion` | 错误说明「对方版本太旧，不支持测速」 | `speed_test` 单测 `PASS` |
+| FP-R196-07 | `--seconds 0`、`--seconds 11` | 用法错误，不发请求 | `speedtest.rs` `PASS(sim)`、`PASS(real)` |
+| FP-R196-08 | 人看的输出 | `到 laptop（直连，往返 38 ms）：下载 42.1 Mbit/s，上传 18.3 Mbit/s`；没有往返时不写往返 | `nexus-cli` 单测 `speedtest_output` `PASS` |
+| FP-R196-09 | 首页格式化 | 42.06 → `42.1`；0.06 → `0.1`；0.01 → `<0.1`；不知道 → `—`；刚刚/3 分钟前/2 小时前/1 天前；38/150/400 ms 圆点绿/黄/橙 | `SpeedPanelTest` `PASS` |
+| FP-R196-10 | VPN 连上到对端后打开首页 | `m1_latency` 显示 `N ms`，`m1_throughput` 显示「未测」或上次结果，`m1_speedtest` 可点 | 外壳 `javac` 通过；`tools/android_proxy_e2e.py` 只断言未连接态（AOSP，CI，本地 `NOT_RUN`）；连着对端与真机 `NOT_RUN` |
 
 ## 边界
 

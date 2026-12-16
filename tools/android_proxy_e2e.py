@@ -301,7 +301,7 @@ class Emulator:
         self.check_home_measurements(vpn)
 
     def check_home_measurements(self, vpn):
-        """R195：已连接、网络里只有本机时，首页如实显示没有可测的设备，测速给出失败原因而不是假数据。"""
+        """R196：已连接、网络里只有本机时，首页如实显示没有可测的设备，测速给出失败原因而不是假数据。"""
         def honest():
             # 这台测试手机的网络里没有其他设备（或档案还没入网）：只能如实说，不能给数字或「未测」。
             for text in ("没有在线设备", "未入网"):
@@ -324,7 +324,7 @@ class Emulator:
                      timeout=40)
         if self.vpn_id() != vpn:
             raise RuntimeError("测速后 VPN 会话发生变化")
-        print("通过  首页延迟与测速在只有本机时如实显示（R195）", flush=True)
+        print("通过  首页延迟与测速在只有本机时如实显示（R196）", flush=True)
 
     def check_management_lifecycle(self, vpn):
         self.open_management()
@@ -694,8 +694,8 @@ def capture_m1_themes(device, evidence_dir):
             wait_for("M1 当前网络和 VPN 状态可见",
                      lambda: device.text_position("已有网络", content_description="selected_network")
                      and device.text_position(None, content_description="m1_vpn_state"))
-            # R195：VPN 未连接时延迟写「未连接」，吞吐写「未连接」（或上次的结果），不编造数字；测速按钮在。
-            # covers: R195
+            # R196：VPN 未连接时延迟写「未连接」，吞吐写「未连接」（或上次的结果），不编造数字；测速按钮在。
+            # covers: R196
             wait_for("M1 测量面板如实显示未连接，四个导航入口仍存在",
                      lambda: device.text_position("未连接", content_description="m1_latency")
                      and device.text_position(None, content_description="m1_throughput",

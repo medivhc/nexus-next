@@ -239,7 +239,7 @@ M7.1 起，同一协议主版本内的任何两个版本互相连得上（R65）
 不含 URL、路径、源地址、订阅地址与控制器 secret。旧设备（19.28 及更早）解不出新请求，
 回应 `UnsupportedVersion`（「版本较旧，请升级」），不误读。新增 fixtures `19.29.txt`。
 
-### 19.30：设备间测速（R195）
+### 19.30：设备间测速（R196）
 
 请求末尾（19.28 的 `WebPushUnregister` 之后）追加 `SpeedTest { duration_ms: u32 }`，回应末尾（`WebSignChallenge` 之后）追加
 `SpeedTestReceived { bytes: u64, elapsed_us: u64 }`；两者都 `#[cfg(not(target_arch = "wasm32"))]`（都是最后一个变体，网页节点不需要占位）。

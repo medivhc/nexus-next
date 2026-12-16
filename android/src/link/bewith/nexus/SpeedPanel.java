@@ -3,7 +3,7 @@ package link.bewith.nexus;
 import java.util.Locale;
 
 /**
- * 首页「当前网络」测量面板（R195）的纯逻辑：延迟与吞吐两行显示什么、圆点颜色、Mbit/s 与多久前。
+ * 首页「当前网络」测量面板（R196）的纯逻辑：延迟与吞吐两行显示什么、圆点颜色、Mbit/s 与多久前。
  * 不依赖 Android，可以用普通 JDK 测试（SpeedPanelTest）。没测过的一律是「未测」，不编造数字。
  */
 public final class SpeedPanel {

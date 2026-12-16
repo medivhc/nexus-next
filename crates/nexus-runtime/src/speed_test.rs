@@ -1,4 +1,4 @@
-//! 设备间测速（R195，协议 19.30）。见 docs/feature-points/home-speedtest.md。
+//! 设备间测速（R196，协议 19.30）。见 docs/feature-points/home-speedtest.md。
 //!
 //! 回应 `Ok` 之后：对端发 `Vec<u8>` 填充帧满时长再发空帧（下载），调用方同样发满时长再发空帧（上传）；
 //! 每个方向都由**接收方**从第一帧到空帧计时，字节数不含第一帧，发送方缓冲里的字节不会把速率算高。
@@ -232,10 +232,10 @@ impl<T: Transport, S: System> Node<T, S> {
 
 #[cfg(test)]
 mod tests {
-    // covers: R195
+    // covers: R196
     use super::*;
 
-    // FP-R195-05：对端按 1–10 秒处理。
+    // FP-R196-05：对端按 1–10 秒处理。
     #[test]
     fn duration_is_clamped_to_one_to_ten_seconds() {
         assert_eq!(clamp_duration(0), Duration::from_secs(1));
@@ -245,7 +245,7 @@ mod tests {
         assert_eq!(clamp_duration(u32::MAX), Duration::from_secs(10));
     }
 
-    // FP-R195-06：旧对端回应「不认识」时说清楚。
+    // FP-R196-06：旧对端回应「不认识」时说清楚。
     #[test]
     fn old_peer_is_reported_as_too_old() {
         let old = OpenError::Remote(err(

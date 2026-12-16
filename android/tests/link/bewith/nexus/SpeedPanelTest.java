@@ -12,7 +12,7 @@ public final class SpeedPanelTest {
     }
 
     public static void main(String[] args) {
-        // covers: R195 — FP-R195-09 格式化
+        // covers: R196 — FP-R196-09 格式化
         check(SpeedPanel.mbps(42.06).equals("42.1"), "one decimal");
         check(SpeedPanel.mbps(0.06).equals("0.1"), "round up small");
         check(SpeedPanel.mbps(0.01).equals("<0.1"), "below 0.1");
@@ -29,7 +29,7 @@ public final class SpeedPanelTest {
         check(SpeedPanel.latencyDot(400) == SpeedPanel.DOT_SLOW, "orange");
         check(SpeedPanel.latencyDot(-1) == SpeedPanel.DOT_NONE, "none");
 
-        // covers: R195 — 延迟行的几种状态，不编造数字
+        // covers: R196 — 延迟行的几种状态，不编造数字
         eq(SpeedPanel.latencyLine("measured", 38, "laptop", "直连"), new String[] {"38 ms", "到 laptop · 直连"}, "measured");
         eq(SpeedPanel.latencyLine("measured", 38, "laptop", null), new String[] {"38 ms", "到 laptop"}, "no path");
         eq(SpeedPanel.latencyLine("pending", -1, null, null), new String[] {"检查中…", ""}, "pending");
@@ -38,7 +38,7 @@ public final class SpeedPanelTest {
         eq(SpeedPanel.latencyLine("disconnected", -1, null, null), new String[] {"未连接", ""}, "disconnected");
         eq(SpeedPanel.latencyLine("", -1, null, null), new String[] {"未连接", ""}, "unknown state");
 
-        // covers: R195 — 吞吐行的几种状态
+        // covers: R196 — 吞吐行的几种状态
         long at = now - 2 * 60_000;
         eq(SpeedPanel.throughputLine(true, SpeedPanel.IDLE, null, false, 0, 0, null, null, 0, now),
             new String[] {"未测", "", "测速", "1"}, "never measured");

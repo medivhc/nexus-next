@@ -1,15 +1,15 @@
-//! 设备间测速（R195，协议 19.30）。功能点见 docs/feature-points/home-speedtest.md。
+//! 设备间测速（R196，协议 19.30）。功能点见 docs/feature-points/home-speedtest.md。
 
 use nexus_testkit::{scenario, World};
 
 scenario! {
     name: speedtest_measures_both_directions_to_the_lowest_rtt_peer,
-    covers: "R195",
+    covers: "R196",
     nodes: ["laptop", "home"],
     real: yes,
     run: |w: World| async move {
         w.network("laptop", &["home"]).await;
-        // FP-R195-03：不指定设备时自动选在线、往返最小的那台（这里只有 home）。
+        // FP-R196-03：不指定设备时自动选在线、往返最小的那台（这里只有 home）。
         let out = w.cli_ok("laptop", &["speedtest", "--seconds", "1"]).await;
         let r = &out["speedtest"];
         assert_eq!(r["device"], "home", "{out}");
@@ -29,7 +29,7 @@ scenario! {
         assert!(text.stdout.starts_with("到 laptop（"), "{}", text.stdout);
         assert!(text.stdout.contains("下载 ") && text.stdout.contains("上传 ") && text.stdout.contains("Mbit/s"), "{}", text.stdout);
 
-        // FP-R195-07：秒数超出范围是用法错误。
+        // FP-R196-07：秒数超出范围是用法错误。
         for bad in ["0", "11"] {
             let out = w.cli("laptop", &["speedtest", "--seconds", bad]).await;
             assert_ne!(out.code, 0, "--seconds {bad} 应当被拒绝");
@@ -45,12 +45,12 @@ scenario! {
 
 scenario! {
     name: speedtest_serves_one_test_at_a_time,
-    covers: "R195",
+    covers: "R196",
     nodes: ["laptop", "home", "phone"],
     real: yes,
     run: |w: World| async move {
         w.network("laptop", &["home", "phone"]).await;
-        // FP-R195-04：两台设备同时对 home 测速，home 只接受一个。
+        // FP-R196-04：两台设备同时对 home 测速，home 只接受一个。
         let (a, b) = tokio::join!(
             w.cli("laptop", &["speedtest", "home", "--seconds", "2"]),
             w.cli("phone", &["speedtest", "home", "--seconds", "2"]),

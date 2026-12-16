@@ -1361,7 +1361,7 @@ nexus iface wlan0 --metered on           # 手动设置：on、off，或 auto �
 
 什么都不用配。在 Linux 和 Android 上可用；两边都要是这个版本。
 
-**测速**（R195）：`nexus speedtest [设备] [--seconds N] [--json]` 经 Nexus 通道向那台设备传真实数据，先测下载、再测上传，
+**测速**（R196）：`nexus speedtest [设备] [--seconds N] [--json]` 经 Nexus 通道向那台设备传真实数据，先测下载、再测上传，
 每个方向默认 4 秒（`--seconds` 只接受 1–10）。省略设备时选在线、往返最小的那台。输出如
 `到 laptop（直连，往返 38 ms）：下载 42.1 Mbit/s，上传 18.3 Mbit/s`；`--json` 给出字节数、毫秒数和 Mbit/s。
 每个方向都由接收方从第一帧到最后一帧计时。会真实消耗流量；一台设备同时只接受一次测速，第二个会被拒绝

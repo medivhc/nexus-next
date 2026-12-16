@@ -125,7 +125,7 @@ final class NexusCore {
     static native String nativeDiagSummary(String dataDir, long nowMs, int limit);
 
     /**
-     * R195：对 device（空串为自动选在线、往返最小的设备）各测下载、上传 seconds 秒（会阻塞 2×seconds+10 秒以内，放后台线程）。
+     * R196：对 device（空串为自动选在线、往返最小的设备）各测下载、上传 seconds 秒（会阻塞 2×seconds+10 秒以内，放后台线程）。
      * 返回 {ok, device, path, path_label, rtt_ms, down_mbps, up_mbps, down_bytes, down_ms, up_bytes, up_ms} 或 {ok:false, error}。
      */
     static native String nativeSpeedTest(String dataDir, String device, int seconds);
