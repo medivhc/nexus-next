@@ -2,7 +2,7 @@
 
 use nexus_core_proto::connectivity::TransitLimits;
 use nexus_core_proto::NodeId;
-use nexus_fabric::{Connection, Proto, Transport};
+use nexus_fabric::{Connection, Proto, RelayChoice, Transport};
 use nexus_fabric_iroh::pool::{Admission, MemberRelay};
 use nexus_fabric_iroh::{Config, IrohTransport, Relay};
 use std::time::{Duration, Instant};
@@ -197,7 +197,7 @@ async fn relay_pool_blackhole_of_peers_home_preserves_the_original_stream() {
             .and_then(|p| p.generation.as_ref().map(|(id, _)| *id))
             .expect("夹具：A 的原连接必须走 B 的 home，而不是 A 自己的 home");
         hole.store(true, std::sync::atomic::Ordering::SeqCst);
-        let candidates = [backup.clone(), old.clone()];
+        let candidates = [RelayChoice::new(backup.clone(), 0), RelayChoice::new(old.clone(), 0)];
         a.set_relays(&candidates).await.unwrap();
         b.set_relays(&candidates).await.unwrap();
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -278,7 +278,7 @@ async fn relay_stream_continuity(mode: StandbyMode, fault: RelayFault) {
     assert!(!paths.iter().any(|p| same_relay(&p.path.remote, &backup)),
             "夹具：备用路径不应在配置之前出现");
 
-    let candidates = [primary.clone(), backup.clone()];
+    let candidates = [RelayChoice::new(primary.clone(), 0), RelayChoice::new(backup.clone(), 0)];
     if matches!(mode, StandbyMode::Prevalidated) {
         a.set_relay_hot_standby(true);
         b.set_relay_hot_standby(true);

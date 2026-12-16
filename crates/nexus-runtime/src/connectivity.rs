@@ -47,8 +47,8 @@ pub(crate) struct ConnectivityState {
     transit_migrated: bool,
     pub probes: HashMap<String, ProbeReport>,
     pub events: VecDeque<ConnectivityEvent>,
-    /// 上次应用到传输层的 (中继, 碰头服务, 转接服务开关)。
-    applied: Option<(Vec<String>, Vec<String>, bool)>,
+    /// 上次应用到传输层的 (中继（含优先级，R191）, 碰头服务, 转接服务开关)。
+    applied: Option<(Vec<nexus_fabric::RelayChoice>, Vec<String>, bool)>,
     applied_members: Vec<NodeId>,
     home: BTreeSet<String>,
     unhealthy: BTreeSet<String>,
@@ -235,7 +235,9 @@ impl<T: Transport, S: System> Node<T, S> {
             cands.sort_by_key(|c| c.priority);
             for c in cands {
                 if relay_dialable(c, &local_v4).is_none() {
-                    relays.push(c.url.clone());
+                    // R191：优先级随候选一起下发传输层，决定 home relay 的档位，
+                    // 不再只用来排序后丢弃。
+                    relays.push(nexus_fabric::RelayChoice::new(c.url.clone(), c.priority));
                 }
             }
             let mut rv: Vec<&RendezvousCandidate> = cfg.rendezvous_candidates.iter().collect();

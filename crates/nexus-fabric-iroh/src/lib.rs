@@ -61,7 +61,7 @@ pub enum Relay {
     Disabled,
     /// 自己部署的中继。
     Custom(String),
-    /// 多个候选中继（R127）：按优先级排列，iroh 在其中选 home relay，Nexus 在它故障时切换。
+    /// 多个候选中继（R127）：启动时指定的，优先级均为 0（R191），iroh 在其中选 home relay，Nexus 在它故障时切换。
     /// 网页节点只用一个中继，不编译（页面体积）。
     #[cfg(not(target_arch = "wasm32"))]
     Pool(Vec<String>),
@@ -118,9 +118,9 @@ pub struct IrohTransport {
     me: NodeId,
     /// 自建中继（启动时指定的，或网络的锚点）：它们总在本节点的地址提示里，哪怕还没连上。
     relay: RefCell<Vec<RelayUrl>>,
-    /// 连接配置下发的中继候选（R127）：随配置替换。
+    /// 连接配置下发的中继候选及优先级（R127、R191）：随配置替换，按优先级排序。
     #[cfg(not(target_arch = "wasm32"))]
-    pool_relays: RefCell<Vec<RelayUrl>>,
+    pool_relays: RefCell<Vec<(RelayUrl, u8)>>,
     hints: RefCell<HashMap<NodeId, EndpointAddr>>,
     /// 复用到同一节点的连接，避免每次调用都重新握手。对方连过来的连接也放在这里：两台设备之间一条连接，
     /// 两个方向的请求都走它（M7.2：重启后地址变了的设备先连回来，另一边就不用再按新地址去连）。
@@ -346,7 +346,8 @@ impl IrohTransport {
         #[cfg(not(target_arch = "wasm32"))]
         let health = {
             let h = std::sync::Arc::new(std::sync::Mutex::new(pool::RelayHealth {
-                configured: relay.clone(),
+                // 启动参数指定的中继优先级为 0（R191）。
+                configured: relay.iter().map(|u| (u.clone(), 0)).collect(),
                 hot_standby: std::env::var_os("NEXUS_RELAY_HOT_STANDBY").is_some_and(|value| value == "1"),
                 ..Default::default()
             }));
@@ -389,7 +390,14 @@ impl IrohTransport {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn sync_health(&self) {
-        let all: Vec<RelayUrl> = self.relay.borrow().iter().chain(self.pool_relays.borrow().iter()).cloned().collect();
+        // 启动参数与锚点中继优先级为 0、在前；连接配置候选已按优先级排序（R191）。
+        let all: Vec<(RelayUrl, u8)> = self
+            .relay
+            .borrow()
+            .iter()
+            .map(|u| (u.clone(), 0))
+            .chain(self.pool_relays.borrow().iter().cloned())
+            .collect();
         self.health.lock().unwrap_or_else(|e| e.into_inner()).configured = all;
     }
 
@@ -499,7 +507,7 @@ impl IrohTransport {
             addr = addr.with_relay_url(url.clone());
         }
         #[cfg(not(target_arch = "wasm32"))]
-        for url in self.pool_relays.borrow().iter() {
+        for (url, _) in self.pool_relays.borrow().iter() {
             addr = addr.with_relay_url(url.clone());
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -860,7 +868,8 @@ impl Transport for IrohTransport {
         if self.relay.borrow().contains(&url) {
             return Ok(());
         }
-        // 锚点只提供中继，不提供 QUIC 地址发现。
+        // 锚点只提供中继，不提供 QUIC 地址发现。锚点与启动参数中继同属优先级 0（R191，
+        // 见 sync_health）；同一地址也在连接配置池里时，0 档的那条决定档位。
         self.ep.insert_relay(url.clone(), std::sync::Arc::new(iroh::RelayConfig::new(url.clone(), None))).await;
         self.relay.borrow_mut().push(url);
         self.sync_health();
@@ -868,23 +877,31 @@ impl Transport for IrohTransport {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    async fn set_relays(&self, urls: &[String]) -> io::Result<()> {
-        let mut parsed = Vec::new();
-        for u in urls {
-            let url: RelayUrl = u.parse().map_err(|e| io_err(format!("中继地址无效：{e}")))?;
-            if !parsed.contains(&url) {
-                parsed.push(url);
-            }
+    async fn set_relays(&self, relays: &[nexus_fabric::RelayChoice]) -> io::Result<()> {
+        let mut parsed: Vec<(RelayUrl, u8)> = Vec::new();
+        for choice in relays {
+            let url: RelayUrl = choice.url.parse().map_err(|e| io_err(format!("中继地址无效：{e}")))?;
+            parsed.push((url, choice.priority));
         }
-        let old = self.pool_relays.borrow().clone();
+        // 按优先级稳定排序后去重：同一地址出现多次时保留数值最小（最优先）的那条（R191）。
+        parsed.sort_by_key(|(_, priority)| *priority);
+        let mut seen: Vec<RelayUrl> = Vec::new();
+        parsed.retain(|(url, _)| {
+            let fresh = !seen.contains(url);
+            if fresh {
+                seen.push(url.clone());
+            }
+            fresh
+        });
+        let old: Vec<RelayUrl> = self.pool_relays.borrow().iter().map(|(u, _)| u.clone()).collect();
         let fixed = self.relay.borrow().clone();
-        for url in &parsed {
+        for (url, _) in &parsed {
             if !old.contains(url) && !fixed.contains(url) {
                 self.ep.insert_relay(url.clone(), std::sync::Arc::new(iroh::RelayConfig::new(url.clone(), None))).await;
             }
         }
         for url in &old {
-            if !parsed.contains(url) && !fixed.contains(url) {
+            if !parsed.iter().any(|(u, _)| u == url) && !fixed.contains(url) {
                 self.ep.remove_relay(url).await;
             }
         }
@@ -897,7 +914,8 @@ impl Transport for IrohTransport {
     fn relay_runtime(&self) -> Vec<nexus_fabric::RelayRuntime> {
         let statuses = self.ep.home_relay_status().get();
         let mut out: Vec<nexus_fabric::RelayRuntime> = Vec::new();
-        let configured: Vec<RelayUrl> = self.relay.borrow().iter().chain(self.pool_relays.borrow().iter()).cloned().collect();
+        let configured: Vec<RelayUrl> =
+            self.relay.borrow().iter().cloned().chain(self.pool_relays.borrow().iter().map(|(u, _)| u.clone())).collect();
         for url in configured {
             if out.iter().any(|r| r.url == url.to_string()) {
                 continue;

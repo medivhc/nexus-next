@@ -445,8 +445,9 @@ pub async fn probe_rendezvous(url: &str, ep: &Endpoint, seed: [u8; 32]) -> Endpo
 /// 被移出的候选按退避做 TCP 探测，恢复后放回。
 #[derive(Default)]
 pub(crate) struct RelayHealth {
-    /// 全部配置的候选（启动时的、锚点、连接配置下发的）。
-    pub(crate) configured: Vec<RelayUrl>,
+    /// 全部配置的候选及优先级（R191，数值越小越优先）：启动参数与锚点在前（优先级 0），
+    /// 连接配置下发的按优先级排序在后。
+    pub(crate) configured: Vec<(RelayUrl, u8)>,
     pub(crate) hot_standby: bool,
     // A connection can use its peer's home, not our local home relay.
     pub(crate) connections: HashMap<usize, iroh::endpoint::WeakConnectionHandle>,
@@ -461,6 +462,10 @@ pub(crate) struct RelayHealth {
 impl RelayHealth {
     pub(crate) fn is_quarantined(&self, url: &RelayUrl) -> bool {
         self.quarantined.contains_key(url)
+    }
+
+    pub(crate) fn is_configured(&self, url: &RelayUrl) -> bool {
+        self.configured.iter().any(|(u, _)| u == url)
     }
 }
 
@@ -482,9 +487,28 @@ async fn tcp_alive(url: &RelayUrl) -> bool {
     matches!(tokio::time::timeout(Duration::from_millis(800), tokio::net::TcpStream::connect((host.as_str(), port))).await, Ok(Ok(_)))
 }
 
-/// 优先作为 home 的中继：配置的（网络自有的）里没被移出的，按配置顺序。
-pub(crate) fn preferred_relays(configured: &[RelayUrl], quarantined: &HashMap<RelayUrl, (Instant, Duration)>) -> Vec<RelayUrl> {
-    configured.iter().filter(|u| !quarantined.contains_key(*u)).cloned().collect()
+/// 一次优先档选择的结果（R191）：(优先档中继, 当前档优先级, 全部候选及优先级)。
+type PreferredSelection = (Vec<RelayUrl>, Option<u8>, Vec<(RelayUrl, u8)>);
+
+/// 当前优先档的优先级数值（R191）：未被隔离的候选中最小的优先级；没有未隔离候选时为 `None`。
+pub(crate) fn preferred_priority(configured: &[(RelayUrl, u8)], quarantined: &HashMap<RelayUrl, (Instant, Duration)>) -> Option<u8> {
+    configured.iter().filter(|(u, _)| !quarantined.contains_key(u)).map(|(_, p)| *p).min()
+}
+
+/// 优先作为 home 的中继（R182、R191）：只取未被隔离候选中优先级数值最小的那一档，
+/// 按配置顺序去重；同档多个交给 vendor 在档内按测得的延迟选。最优档全部被隔离时
+/// 自动落到下一档；全部被隔离或没有候选时为空（回退到全部中继，含公共中继）。
+pub(crate) fn preferred_relays(configured: &[(RelayUrl, u8)], quarantined: &HashMap<RelayUrl, (Instant, Duration)>) -> Vec<RelayUrl> {
+    let Some(tier) = preferred_priority(configured, quarantined) else {
+        return Vec::new();
+    };
+    let mut out: Vec<RelayUrl> = Vec::new();
+    for (url, priority) in configured {
+        if *priority == tier && !quarantined.contains_key(url) && !out.contains(url) {
+            out.push(url.clone());
+        }
+    }
+    out
 }
 
 /// 后台检查中继健康，直到端点关闭。
@@ -492,24 +516,44 @@ pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     let mut ping_due = Instant::now();
     let mut applied_assist: Option<(Option<RelayUrl>, Option<RelayUrl>, Vec<RelayUrl>)> = None;
-    let mut applied_preferred: Option<Vec<RelayUrl>> = None;
+    // 任一变化都记 diag 说明选择理由（R191）。
+    let mut applied_preferred: Option<PreferredSelection> = None;
     loop {
         tokio::select! {
             _ = ep.closed() => return,
             _ = tick.tick() => {}
         }
-        // R182：网络自有的中继（启动参数、锚点、中继池）没被移出的，优先作为 home；公共中继只作后备。
-        let preferred = {
+        // R182、R191：网络自有的中继（启动参数、锚点、中继池）中，未被移出的最低优先级
+        // 数值档优先作为 home，同档按延迟选；公共中继只作后备。
+        let (preferred, tier, candidates) = {
             let h = health.lock().unwrap_or_else(|e| e.into_inner());
-            preferred_relays(&h.configured, &h.quarantined)
+            (
+                preferred_relays(&h.configured, &h.quarantined),
+                preferred_priority(&h.configured, &h.quarantined),
+                h.configured.clone(),
+            )
         };
-        if applied_preferred.as_ref() != Some(&preferred) {
+        let selection = (preferred, tier, candidates);
+        if applied_preferred.as_ref() != Some(&selection) {
+            let (preferred, tier, candidates) = &selection;
+            let reason = match tier {
+                Some(tier) => format!("未被隔离的候选中最低优先级档 {tier}，同档按测得延迟选 home"),
+                None if candidates.is_empty() => "没有配置自有中继候选，照原样在全部中继里选 home".to_string(),
+                None => "自有中继候选全部被隔离，回退到全部中继（含公共中继）选 home".to_string(),
+            };
             nexus_fabric::diag::emit(
                 "relay.preferred",
-                nexus_fabric::diag::json!({ "relays": preferred.iter().map(|u| u.to_string()).collect::<Vec<_>>() }),
+                nexus_fabric::diag::json!({
+                    "relays": preferred.iter().map(|u| u.to_string()).collect::<Vec<_>>(),
+                    "priority": tier,
+                    "candidates": candidates.iter().map(|(u, p)| nexus_fabric::diag::json!({ "url": u.to_string(), "priority": p })).collect::<Vec<_>>(),
+                    "reason": reason,
+                }),
             );
-            iroh::nexus_set_preferred_relays(preferred.clone());
-            applied_preferred = Some(preferred);
+            if applied_preferred.as_ref().map(|(relays, _, _)| relays) != Some(preferred) {
+                iroh::nexus_set_preferred_relays(preferred.clone());
+            }
+            applied_preferred = Some(selection);
         }
         let statuses = ep.home_relay_status().get();
         // Home is where peers are told to find us, not necessarily where a
@@ -530,7 +574,7 @@ pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>
                 }
                 true
             });
-            monitored.retain(|url| h.configured.contains(url) && !h.quarantined.contains_key(url));
+            monitored.retain(|url| h.is_configured(url) && !h.quarantined.contains_key(url));
         }
         if let Some((Some(pinned), Some(_), _)) = applied_assist.as_ref() {
             monitored.insert(pinned.clone());
@@ -567,8 +611,8 @@ pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>
                     continue;
                 }
                 let since = if ping_dead { now - RELAY_FAIL_GRACE } else { *h.failing_since.entry(url.clone()).or_insert(now) };
-                let alternatives = h.configured.iter().filter(|u| **u != url && !h.quarantined.contains_key(*u)).count();
-                if now.duration_since(since) >= RELAY_FAIL_GRACE && alternatives > 0 && h.configured.contains(&url) {
+                let alternatives = h.configured.iter().filter(|(u, _)| *u != url && !h.quarantined.contains_key(u)).count();
+                if now.duration_since(since) >= RELAY_FAIL_GRACE && alternatives > 0 && h.is_configured(&url) {
                     let detail = if ping_dead {
                         Some("中继应用层探测连续失败（可能是网络黑洞）".to_string())
                     } else {
@@ -589,12 +633,14 @@ pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>
             let h = health.lock().unwrap_or_else(|e| e.into_inner());
             let mut failed: Vec<_> = h.quarantined.keys().cloned().collect();
             failed.sort();
+            // configured 已按优先档顺序排列（启动参数/锚点在前、池内按优先级），
+            // 第一个符合条件的即当前最优先的可用候选（R191）。
             let standby = if !failed.is_empty() {
                 // Both endpoints know the pool; after a failure probe the first
                 // allowed alternate on the same QUIC connection.
-                h.configured.iter().find(|u| !h.quarantined.contains_key(*u)).cloned()
+                h.configured.iter().find(|(u, _)| !h.quarantined.contains_key(u)).map(|(u, _)| u.clone())
             } else if h.hot_standby {
-                h.configured.iter().find(|u| !statuses.iter().any(|s| s.url() == *u)).cloned()
+                h.configured.iter().find(|(u, _)| !statuses.iter().any(|s| s.url() == u)).map(|(u, _)| u.clone())
             } else {
                 None
             };
@@ -602,7 +648,7 @@ pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>
             // established connection: it need not match that connection's
             // incumbent. Probe it in addition to the pinned alternate.
             let hot_home = if h.hot_standby && failed.is_empty() && h.configured.len() > 1 {
-                statuses.iter().find(|s| s.is_connected() && h.configured.contains(s.url())).map(|s| s.url().clone())
+                statuses.iter().find(|s| s.is_connected() && h.is_configured(s.url())).map(|s| s.url().clone())
             } else {
                 None
             };
@@ -620,7 +666,7 @@ pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>
             let alive = tcp_alive(&url).await && crate::discovery::relay_ping(url.as_str(), ep.tls_config(), RELAY_PING_TIMEOUT).await.is_ok();
             let still_configured = {
                 let mut h = health.lock().unwrap_or_else(|e| e.into_inner());
-                let configured = h.configured.contains(&url);
+                let configured = h.is_configured(&url);
                 if alive || !configured {
                     h.quarantined.remove(&url);
                     if configured {
@@ -648,13 +694,74 @@ mod preferred_tests {
     fn own_relays_that_are_not_quarantined_are_preferred_as_home() {
         let a: RelayUrl = "http://124.221.50.187:3343".parse().unwrap();
         let b: RelayUrl = "https://signal.example".parse().unwrap();
+        // 同档（同为优先级 0）时与 R182 一致：没被移出的自有中继全部优先。
+        let configured = [(a.clone(), 0), (b.clone(), 0)];
         let mut q = HashMap::new();
-        assert_eq!(preferred_relays(&[a.clone(), b.clone()], &q), vec![a.clone(), b.clone()]);
+        assert_eq!(preferred_relays(&configured, &q), vec![a.clone(), b.clone()]);
         q.insert(a.clone(), (Instant::now(), Duration::from_secs(1)));
-        assert_eq!(preferred_relays(&[a.clone(), b.clone()], &q), vec![b.clone()], "a failing own relay is not preferred");
+        assert_eq!(preferred_relays(&configured, &q), vec![b.clone()], "a failing own relay is not preferred");
         q.insert(b.clone(), (Instant::now(), Duration::from_secs(1)));
-        assert!(preferred_relays(&[a, b], &q).is_empty(), "all own relays down: fall back to every relay (public included)");
+        assert!(preferred_relays(&configured, &q).is_empty(), "all own relays down: fall back to every relay (public included)");
         assert!(preferred_relays(&[], &HashMap::new()).is_empty(), "no own relays: unchanged behaviour");
+    }
+
+    // covers: R191
+    #[test]
+    fn cli_priority_zero_beats_config_priority_100() {
+        // 实测形态：启动参数 signal（优先级 0）与连接配置下发的腾讯中继（优先级 100）
+        // 同属自有集合时，优先集合只含 signal，延迟更低的备份不能抢 home。
+        let signal: RelayUrl = "https://signal.example".parse().unwrap();
+        let backup: RelayUrl = "http://124.221.50.187:3343".parse().unwrap();
+        let configured = [(signal.clone(), 0), (backup.clone(), 100)];
+        let q = HashMap::new();
+        assert_eq!(preferred_priority(&configured, &q), Some(0));
+        assert_eq!(preferred_relays(&configured, &q), vec![signal.clone()]);
+        // 两者都测到了延迟时，vendor 只允许优先档的 signal 当 home。
+        let measured = [signal.clone(), backup.clone()];
+        let preferred = preferred_relays(&configured, &q);
+        assert!(iroh::nexus_home_allowed(&measured, &preferred, &signal));
+        assert!(!iroh::nexus_home_allowed(&measured, &preferred, &backup), "priority 100 backup must not win on latency");
+        // signal 还没测到延迟时备份可暂当 home，故障转移不等待隔离。
+        assert!(iroh::nexus_home_allowed(std::slice::from_ref(&backup), &preferred, &backup));
+    }
+
+    // covers: R191
+    #[test]
+    fn quarantined_best_tier_fails_over_to_next_tier() {
+        let a: RelayUrl = "https://a.example".parse().unwrap();
+        let b: RelayUrl = "https://b.example".parse().unwrap();
+        let c: RelayUrl = "https://c.example".parse().unwrap();
+        let configured = [(a.clone(), 0), (b.clone(), 10), (c.clone(), 100)];
+        let mut q = HashMap::new();
+        q.insert(a.clone(), (Instant::now(), Duration::from_secs(1)));
+        assert_eq!(preferred_priority(&configured, &q), Some(10));
+        assert_eq!(preferred_relays(&configured, &q), vec![b.clone()], "best tier quarantined: next tier takes over");
+        q.insert(b.clone(), (Instant::now(), Duration::from_secs(1)));
+        assert_eq!(preferred_relays(&configured, &q), vec![c.clone()]);
+        q.insert(c, (Instant::now(), Duration::from_secs(1)));
+        assert_eq!(preferred_priority(&configured, &q), None);
+        assert!(preferred_relays(&configured, &q).is_empty(), "all quarantined: fall back to every relay (public included)");
+    }
+
+    // covers: R191
+    #[test]
+    fn same_tier_relays_are_all_preferred_and_vendor_picks_by_latency() {
+        let a: RelayUrl = "https://a.example".parse().unwrap();
+        let b: RelayUrl = "https://b.example".parse().unwrap();
+        let backup: RelayUrl = "https://backup.example".parse().unwrap();
+        let configured = [(a.clone(), 10), (b.clone(), 10), (backup.clone(), 100)];
+        let q = HashMap::new();
+        let preferred = preferred_relays(&configured, &q);
+        assert_eq!(preferred, vec![a.clone(), b.clone()], "same tier: all preferred, backup excluded");
+        // 同档两者都允许当 home，vendor 在档内按测得延迟选；备份档不允许。
+        let measured = [a.clone(), b.clone(), backup.clone()];
+        assert!(iroh::nexus_home_allowed(&measured, &preferred, &a));
+        assert!(iroh::nexus_home_allowed(&measured, &preferred, &b));
+        assert!(!iroh::nexus_home_allowed(&measured, &preferred, &backup));
+        // 同档一个被隔离时另一个仍在优先档，不落到备份档。
+        let mut q = HashMap::new();
+        q.insert(a, (Instant::now(), Duration::from_secs(1)));
+        assert_eq!(preferred_relays(&configured, &q), vec![b]);
     }
 
     // covers: R182

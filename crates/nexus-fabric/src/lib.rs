@@ -50,6 +50,20 @@ pub struct ManagedTransportPath {
     pub selected: Option<bool>,
 }
 
+/// 一个带优先级的中继候选（R191）：数值越小越优先。home relay 只在未被隔离的
+/// 候选中数值最小的那一档里选；同档多个时按测得的延迟选（R182 的优先集合机制）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelayChoice {
+    pub url: String,
+    pub priority: u8,
+}
+
+impl RelayChoice {
+    pub fn new(url: impl Into<String>, priority: u8) -> Self {
+        Self { url: url.into(), priority }
+    }
+}
+
 /// 一个中继候选在本机的运行时状态（R127）。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RelayRuntime {
@@ -115,7 +129,7 @@ pub trait Transport {
     /// 等待下一个进入的连接。
     fn accept(&self) -> impl Future<Output = io::Result<(Self::Conn, Proto)>>;
     /// 改用 `url` 这个中继（网络的锚点）：之后经它可达，地址提示里也带上它。
-    /// 不使用中继的传输（仿真）忽略。
+    /// 与启动参数指定的中继一样优先级为 0（R191）。不使用中继的传输（仿真）忽略。
     fn use_relay(&self, url: &str) -> impl Future<Output = io::Result<()>> {
         let _ = url;
         std::future::ready(Ok(()))
@@ -236,10 +250,12 @@ pub trait Transport {
         let _ = (endpoint, headers, body);
         std::future::ready(Err(io::Error::new(io::ErrorKind::Unsupported, "这个传输不能发推送")))
     }
-    /// 中继候选池（R127）：按优先级排列的全部可拨号中继。之后本机在其中选 home relay、故障时自动重选，
-    /// 地址提示里带上全部候选。不使用中继的传输（仿真）忽略。
-    fn set_relays(&self, urls: &[String]) -> impl Future<Output = io::Result<()>> {
-        let _ = urls;
+    /// 中继候选池（R127、R191）：全部可拨号中继，各带优先级（数值越小越优先）。
+    /// 之后本机在未被隔离的最低优先级数值档里选 home relay、故障时自动重选到下一档，
+    /// 地址提示里带上全部候选。启动参数与锚点中继（`use_relay`）的优先级为 0。
+    /// 不使用中继的传输（仿真）忽略。
+    fn set_relays(&self, relays: &[RelayChoice]) -> impl Future<Output = io::Result<()>> {
+        let _ = relays;
         std::future::ready(Ok(()))
     }
     /// 本机各中继的运行时状态。
