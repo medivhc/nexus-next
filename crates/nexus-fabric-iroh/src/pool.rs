@@ -38,6 +38,15 @@ fn host_port(url: &RelayUrl) -> Option<(String, u16)> {
 /// 2. `relay_handshake`：两个临时端点以它为唯一中继完成 TLS（https 时）与中继握手、分配到它；
 /// 3. `relay_forward`：两个只经中继的临时端点之间一次真实的端到端加密往返。
 pub async fn probe_relay(url: &str, seeds: [[u8; 32]; 2], extra_roots: &[rustls_pki_types::CertificateDer<'static>]) -> EndpointProbe {
+    probe_relay_with_proxy(url, seeds, extra_roots, None).await
+}
+
+pub async fn probe_relay_with_proxy(
+    url: &str,
+    seeds: [[u8; 32]; 2],
+    extra_roots: &[rustls_pki_types::CertificateDer<'static>],
+    proxy_url: Option<&url::Url>,
+) -> EndpointProbe {
     let mut steps = Vec::new();
     let url: RelayUrl = match url.parse() {
         Ok(u) => u,
@@ -50,16 +59,25 @@ pub async fn probe_relay(url: &str, seeds: [[u8; 32]; 2], extra_roots: &[rustls_
         steps.push(ProbeStep { name: "parse".into(), ok: false, elapsed_ms: None, detail: "地址里没有主机".into() });
         return EndpointProbe { ok: false, steps, rtt_ms: None };
     };
-    let started = Instant::now();
-    match tokio::time::timeout(PROBE_STEP_TIMEOUT, tokio::net::TcpStream::connect((host.as_str(), port))).await {
-        Ok(Ok(_)) => steps.push(step("tcp", true, started, format!("{host}:{port}"))),
-        Ok(Err(e)) => {
-            steps.push(step("tcp", false, started, format!("{host}:{port}：{e}")));
-            return EndpointProbe { ok: false, steps, rtt_ms: None };
-        }
-        Err(_) => {
-            steps.push(step("tcp", false, started, format!("{host}:{port}：超时（黑洞或被丢弃）")));
-            return EndpointProbe { ok: false, steps, rtt_ms: None };
+    if proxy_url.is_some() {
+        steps.push(ProbeStep {
+            name: "network_path".into(),
+            ok: true,
+            elapsed_ms: None,
+            detail: "沿用守护进程代理配置；不做目标直连。此项只是路径选择，不表示握手成功。".into(),
+        });
+    } else {
+        let started = Instant::now();
+        match tokio::time::timeout(PROBE_STEP_TIMEOUT, tokio::net::TcpStream::connect((host.as_str(), port))).await {
+            Ok(Ok(_)) => steps.push(step("tcp", true, started, format!("{host}:{port}"))),
+            Ok(Err(e)) => {
+                steps.push(step("tcp", false, started, format!("{host}:{port}：{e}")));
+                return EndpointProbe { ok: false, steps, rtt_ms: None };
+            }
+            Err(_) => {
+                steps.push(step("tcp", false, started, format!("{host}:{port}：超时（黑洞或被丢弃）")));
+                return EndpointProbe { ok: false, steps, rtt_ms: None };
+            }
         }
     }
     let started = Instant::now();
@@ -71,6 +89,9 @@ pub async fn probe_relay(url: &str, seeds: [[u8; 32]; 2], extra_roots: &[rustls_
                 .alpns(vec![PROBE_ALPN.to_vec()])
                 .relay_mode(RelayMode::Custom(iroh::RelayMap::from(iroh::RelayConfig::new(url, None))))
                 .clear_ip_transports();
+            if let Some(proxy_url) = proxy_url {
+                b = b.proxy_url(proxy_url.clone());
+            }
             if !extra_roots.is_empty() {
                 b = b.ca_tls_config(iroh::tls::CaTlsConfig::embedded().with_extra_roots(extra_roots.to_vec()));
             }

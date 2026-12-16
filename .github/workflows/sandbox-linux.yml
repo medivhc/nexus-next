@@ -60,6 +60,8 @@ jobs:
           # This fixture creates a disposable off-network roster; never emit its recovery code.
           target/debug/nexus init --skip-recovery-check --name scout-ci >/dev/null
           target/debug/nexus ls
+      - name: Verify relay probe does not bypass the selected proxy
+        run: cargo test --locked -p nexus-fabric-iroh --test relay
       - name: Package Linux CI build
         run: |
           mkdir -p dist
