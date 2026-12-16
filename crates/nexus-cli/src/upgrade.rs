@@ -113,6 +113,11 @@ fn replace_for(src: &Path, dst: &Path, aside: &Path, windows: bool) -> io::Resul
 /// 给的文件：发布的 `.tar.gz`（解出里面的 `nexus`），或者二进制本身。返回放好的、可执行的新二进制
 /// （和 `exe` 同一目录的 `.new`）。
 fn stage(file: &Path, exe: &Path) -> Result<PathBuf, WireError> {
+    // 拒绝符号链接跟随：避免攻击者通过 symlink 把 daemon 读写引到任意路径。
+    // daemon data_dir 0o700 降低了实际风险，但代码层面必须防御。
+    if is_symlink_any(file) {
+        return Err(invalid(format!("{} 是符号链接，拒绝升级", file.display())));
+    }
     let bytes = std::fs::read(file).map_err(|e| invalid(format!("读不了 {}：{e}", file.display())))?;
     verify_checksum(file, &bytes)?;
     let binary = if bytes.starts_with(&[0x1f, 0x8b]) {
@@ -123,6 +128,9 @@ fn stage(file: &Path, exe: &Path) -> Result<PathBuf, WireError> {
         bytes
     };
     let new = sibling(exe, "new");
+    if is_symlink_any(&new) {
+        return Err(invalid(format!("{} 是符号链接，拒绝写入", new.display())));
+    }
     let write = || -> io::Result<()> {
         std::fs::write(&new, &binary)?;
         #[cfg(unix)]
@@ -140,6 +148,15 @@ fn stage(file: &Path, exe: &Path) -> Result<PathBuf, WireError> {
     })?;
     Ok(new)
 }
+
+/// 跨平台的 symlink 检查：path 不存在时返回 false（不是 symlink），存在时返回 true 表示是 symlink。
+#[cfg(unix)]
+fn is_symlink_any(path: &Path) -> bool {
+    // is_symlink() 是 FileType 内置方法（1.58+），不需要 FileTypeExt trait。
+    std::fs::symlink_metadata(path).map(|m| m.file_type().is_symlink()).unwrap_or(false)
+}
+#[cfg(not(unix))]
+fn is_symlink_any(_path: &Path) -> bool { false }
 
 /// 压缩包旁边有 `SHA256SUMS`（发布流程生成的）就校验。
 pub fn verify_checksum(file: &Path, bytes: &[u8]) -> Result<(), WireError> {
