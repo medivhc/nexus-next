@@ -135,6 +135,75 @@ test("imports subscription, enables local proxy engine, and switches proxy group
             case "proxy_engine_delay":
               data = { target: request.target, is_group: request.is_group, result: { "HK-01": 39, "JP-02": 55 } };
               break;
+            // covers: R190
+            case "proxy_engine_hits":
+              data = {
+                engine_enabled: state.enabled,
+                engine_running: state.running,
+                recording: state.recording !== false,
+                total: state.hitsCleared ? 0 : 4,
+                recent: state.hitsCleared ? [] : [{
+                  at_ms: 1733000002000, host: "www.example.com", port: 443, network: "tcp",
+                  rule_type: "DOMAIN-SUFFIX", rule_payload: "example.com",
+                  chain: ["Proxy", "HK-01"], upload: 10, download: 20, closed: true,
+                }],
+              };
+              break;
+            case "proxy_engine_stats":
+              data = {
+                engine_enabled: state.enabled,
+                engine_running: state.running,
+                recording: state.recording !== false,
+                total: state.hitsCleared ? 0 : 4,
+                direct: state.hitsCleared ? 0 : 1,
+                proxy: state.hitsCleared ? 0 : 3,
+                reject: 0,
+                direct_ratio: state.hitsCleared ? 0 : 0.25,
+                proxy_ratio: state.hitsCleared ? 0 : 0.75,
+                reject_ratio: 0,
+                upload: state.hitsCleared ? 0 : 40,
+                download: state.hitsCleared ? 0 : 80,
+                rules: state.hitsCleared ? [] : [{
+                  rule_type: "DOMAIN-SUFFIX", payload: "example.com", count: 3,
+                  upload: 30, download: 60, last_at_ms: 1733000002000,
+                  recent_hosts: ["www.example.com"],
+                }],
+                hosts: state.hitsCleared ? [] : [{
+                  name: "www.example.com", count: 3, upload: 30, download: 60,
+                  last_at_ms: 1733000002000,
+                }],
+                groups: [], nodes: [],
+                never_hit: state.running ? [{ rule_type: "GEOIP", payload: "CN", target: "DIRECT" }] : null,
+                all_rules: state.running ? [
+                  {
+                    rule_type: "DOMAIN-SUFFIX", payload: "example.com", target: "Proxy",
+                    count: state.hitsCleared ? 0 : 3, upload: 30, download: 60,
+                    last_at_ms: 1733000002000, recent_hosts: ["www.example.com"],
+                    never_hit: state.hitsCleared === true,
+                  },
+                  {
+                    rule_type: "GEOIP", payload: "CN", target: "DIRECT", count: 0,
+                    upload: 0, download: 0, last_at_ms: 0, recent_hosts: [], never_hit: true,
+                  },
+                ] : null,
+              };
+              break;
+            case "proxy_engine_test":
+              data = {
+                target: request.target, host: "www.example.com", port: null,
+                matched: { rule_type: "DOMAIN-SUFFIX", payload: "example.com", target: "Proxy", raw: "DOMAIN-SUFFIX,example.com,Proxy" },
+                approximate: true, skipped: ["GEOIP,CN,DIRECT"],
+                engine_running: true, chain: ["Proxy", "HK-01"], current_node: "HK-01",
+              };
+              break;
+            case "proxy_engine_hits_record":
+              state.recording = request.recording;
+              data = { recording: request.recording };
+              break;
+            case "proxy_engine_hits_clear":
+              state.hitsCleared = true;
+              data = { ok: true };
+              break;
             default:
               data = {};
           }
@@ -188,6 +257,43 @@ test("imports subscription, enables local proxy engine, and switches proxy group
       ),
     );
     assert.equal(selectCalls.length, 1, "expected proxy_engine_select call for JP-02");
+
+    // R190：订阅命中区——统计概览、规则列表与从未命中标识、点规则看最近域名、
+    // 域名测试（近似标注）、记录开关与清空。
+    const hitsSection = page.getByRole("region", { name: "订阅命中" });
+    await hitsSection.getByText("订阅命中（R190 · 采样）").waitFor();
+    await hitsSection.getByText("4 条", { exact: true }).waitFor();
+    await hitsSection.getByText(/1（25\.0%）/).waitFor();
+    await hitsSection.getByText("GEOIP,CN", { exact: false }).first().waitFor();
+    await hitsSection.getByText(/从未命中/).first().waitFor();
+    await hitsSection.getByRole("button", { name: /DOMAIN-SUFFIX,example\.com/ }).click();
+    await hitsSection.getByText(/最近命中域名：www\.example\.com/).waitFor();
+    await hitsSection.getByText(/www\.example\.com:443/).waitFor();
+
+    await hitsSection.getByLabel("域名或 IP（可带 :端口）").fill("www.example.com");
+    await hitsSection.getByRole("button", { name: "测试命中规则" }).click();
+    await hitsSection.getByText(/命中规则 DOMAIN-SUFFIX/).waitFor();
+    await hitsSection.getByText(/当前节点 HK-01/).waitFor();
+    await hitsSection.getByText(/结果为近似/).waitFor();
+
+    await hitsSection.getByRole("button", { name: "关闭命中记录" }).click();
+    await hitsSection.getByRole("button", { name: "开启命中记录" }).waitFor();
+    await hitsSection.getByRole("button", { name: "开启命中记录" }).click();
+    await hitsSection.getByRole("button", { name: "关闭命中记录" }).waitFor();
+
+    await hitsSection.getByRole("button", { name: "清空命中记录" }).click();
+    await hitsSection.getByText("0 条", { exact: true }).waitFor();
+    const hitsOps = await page.evaluate(() =>
+      window.testRequests
+        .map((entry) => entry.request?.operation)
+        .filter((op) => ["proxy_engine_test", "proxy_engine_hits_record", "proxy_engine_hits_clear"].includes(op)),
+    );
+    assert.deepEqual(hitsOps, [
+      "proxy_engine_test",
+      "proxy_engine_hits_record",
+      "proxy_engine_hits_record",
+      "proxy_engine_hits_clear",
+    ]);
   } finally {
     await browser?.close();
     server.close();

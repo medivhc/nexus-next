@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
 import { errorText, query } from "./api";
-import type { ProxyEngineStatus, ProxyGroup } from "./api";
+import type { DomainTestResult, ProxyEngineHits, ProxyEngineStats, ProxyEngineStatus, ProxyGroup } from "./api";
 import { observationTime } from "./shared/ServiceDiagnostics";
 import { UnifiedRoutePanel } from "./UnifiedRoutePanel";
 
@@ -24,6 +24,11 @@ export function ProxyEnginePanel({ refresh }: { refresh: number }) {
   const [subYaml, setSubYaml] = useState("");
   const [subUa, setSubUa] = useState<string | null>(null);
   const [delays, setDelays] = useState<Record<string, string>>({});
+  const [hits, setHits] = useState<ProxyEngineHits | null>(null);
+  const [stats, setStats] = useState<ProxyEngineStats | null>(null);
+  const [selectedRule, setSelectedRule] = useState<string>("");
+  const [testTarget, setTestTarget] = useState("");
+  const [testResult, setTestResult] = useState<DomainTestResult | null>(null);
 
   async function reload() {
     setLoading(true);
@@ -35,6 +40,17 @@ export function ProxyEnginePanel({ refresh }: { refresh: number }) {
       ]);
       setStatus(st);
       setDefaultOutbound(def.outbound);
+      try {
+        const [h, s] = await Promise.all([
+          query("proxy_engine_hits", { limit: 20 }),
+          query("proxy_engine_stats", {}),
+        ]);
+        setHits(h);
+        setStats(s);
+      } catch {
+        setHits(null);
+        setStats(null);
+      }
       if (st.running) {
         try {
           const g = await query("proxy_engine_groups", {});
@@ -155,9 +171,58 @@ export function ProxyEnginePanel({ refresh }: { refresh: number }) {
     }
   }
 
+  async function handleRecordToggle(recording: boolean) {
+    setBusy(true);
+    setError("");
+    try {
+      await query("proxy_engine_hits_record", { recording });
+      setNotice(recording ? "已开启订阅命中记录。" : "已关闭订阅命中记录，不再采集。");
+      await reload();
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleHitsClear() {
+    setBusy(true);
+    setError("");
+    try {
+      await query("proxy_engine_hits_clear", {});
+      setNotice("已清空全部订阅命中记录与聚合。");
+      setSelectedRule("");
+      await reload();
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDomainTest(event: FormEvent) {
+    event.preventDefault();
+    setBusy(true);
+    setError("");
+    try {
+      setTestResult(await query("proxy_engine_test", { target: testTarget.trim() }));
+    } catch (err) {
+      setTestResult(null);
+      setError(errorText(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   if (loading && !status) {
     return <p className="muted">正在读取本地代理引擎状态…</p>;
   }
+
+  const ruleRows = stats
+    ? (stats.all_rules ??
+      stats.rules.map((r) => ({ ...r, target: "", never_hit: r.count === 0 })))
+    : [];
+  const selectedRuleRow = ruleRows.find((r) => `${r.rule_type}\0${r.payload}` === selectedRule);
 
   return (
     <div className="detail-layout">
@@ -329,6 +394,157 @@ export function ProxyEnginePanel({ refresh }: { refresh: number }) {
               </ul>
             </div>
           ))
+        )}
+      </section>
+
+      <section className="panel" aria-label="订阅命中">
+        <h2>订阅命中（R190 · 采样）</h2>
+        <p className="muted">
+          每秒采样引擎连接并记录命中的规则与节点；短连接可能漏采。只记域名/IP 与规则归因，不记 URL 与内容。
+        </p>
+        {!stats ? (
+          <p className="muted">暂无命中数据。</p>
+        ) : (
+          <>
+            <dl className="facts">
+              <dt>记录开关</dt><dd>{stats.recording ? "开" : "关"}</dd>
+              <dt>总决策</dt><dd>{stats.total} 条</dd>
+              <dt>直连 / 代理 / 拒绝</dt>
+              <dd>
+                {stats.direct}（{(stats.direct_ratio * 100).toFixed(1)}%）/ {stats.proxy}（
+                {(stats.proxy_ratio * 100).toFixed(1)}%）/ {stats.reject}（
+                {(stats.reject_ratio * 100).toFixed(1)}%）
+              </dd>
+              <dt>流量</dt><dd>↑{stats.upload} ↓{stats.download}</dd>
+              {stats.never_hit && (
+                <>
+                  <dt>从未命中的规则</dt><dd>{stats.never_hit.length} 条</dd>
+                </>
+              )}
+            </dl>
+            <div className="actions">
+              {stats.recording ? (
+                <button type="button" disabled={busy} onClick={() => void handleRecordToggle(false)}>
+                  关闭命中记录
+                </button>
+              ) : (
+                <button type="button" disabled={busy} onClick={() => void handleRecordToggle(true)}>
+                  开启命中记录
+                </button>
+              )}
+              <button type="button" disabled={busy} onClick={() => void handleHitsClear()}>
+                清空命中记录
+              </button>
+            </div>
+
+            <h3>规则命中</h3>
+            {ruleRows.length === 0 ? (
+              <p className="muted">
+                {stats.engine_running
+                  ? "当前订阅没有规则或尚未产生命中。"
+                  : "引擎未运行，无法读取规则全集；产生流量后这里会显示命中计数。"}
+              </p>
+            ) : (
+              <ul className="choices service-choices">
+                {ruleRows.map((rule, index) => {
+                  const key = `${rule.rule_type}\0${rule.payload}`;
+                  const label = rule.payload ? `${rule.rule_type},${rule.payload}` : rule.rule_type;
+                  return (
+                    <li key={`${key}-${index}`}>
+                      <button
+                        type="button"
+                        className="choice"
+                        aria-pressed={selectedRule === key}
+                        onClick={() => setSelectedRule(selectedRule === key ? "" : key)}
+                      >
+                        <strong>{label}</strong>
+                        <span>
+                          {rule.target ? `→ ${rule.target} · ` : ""}
+                          {rule.never_hit ? "从未命中" : `命中 ${rule.count} 次`}
+                        </span>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+            {selectedRuleRow && (
+              <p className="muted">
+                最近命中域名：
+                {selectedRuleRow.recent_hosts.length
+                  ? selectedRuleRow.recent_hosts.join("、")
+                  : "暂无（从未命中或记录已清空）"}
+              </p>
+            )}
+
+            {stats.hosts.length > 0 && (
+              <>
+                <h3>域名 Top</h3>
+                <ul>
+                  {stats.hosts.slice(0, 10).map((host) => (
+                    <li key={host.name}>{host.name} ×{host.count}（↑{host.upload} ↓{host.download}）</li>
+                  ))}
+                </ul>
+              </>
+            )}
+
+            {hits && hits.recent.length > 0 && (
+              <>
+                <h3>最近决策</h3>
+                <ul>
+                  {hits.recent.map((d, index) => (
+                    <li key={`${d.at_ms}-${d.host}-${index}`}>
+                      {d.host}:{d.port} [{d.network}]{" "}
+                      {d.rule_payload ? `${d.rule_type},${d.rule_payload}` : d.rule_type} →{" "}
+                      {d.chain.length ? d.chain.join(" → ") : "未知"}
+                      {d.closed ? "" : "（进行中）"}
+                    </li>
+                  ))}
+                </ul>
+              </>
+            )}
+          </>
+        )}
+
+        <h3>域名测试</h3>
+        <form onSubmit={(e) => void handleDomainTest(e)} className="stack">
+          <label className="field">
+            域名或 IP（可带 :端口）
+            <input
+              type="text"
+              value={testTarget}
+              onChange={(e) => setTestTarget(e.target.value)}
+              placeholder="例如 www.example.com 或 10.1.2.3:8443"
+            />
+          </label>
+          <div className="actions">
+            <button type="submit" className="primary" disabled={busy || !testTarget.trim()}>
+              测试命中规则
+            </button>
+          </div>
+        </form>
+        {testResult && (
+          <div role="status">
+            {testResult.matched ? (
+              <p>
+                命中规则 <code>{testResult.matched.raw}</code>，目标策略组 {testResult.matched.target}
+                {testResult.current_node
+                  ? `，当前节点 ${testResult.current_node}（${testResult.chain.join(" → ")}）`
+                  : testResult.engine_running
+                    ? "，当前节点未知"
+                    : "（引擎未运行，无法解析当前节点）"}
+                。
+              </p>
+            ) : (
+              <p>没有命中任何可本地判定的规则。</p>
+            )}
+            {testResult.approximate && (
+              <p className="muted">
+                结果为近似：跳过了 {testResult.skipped.length} 条无法本地判定的规则（
+                {testResult.skipped.join("；")}），实际可能先命中它们。
+              </p>
+            )}
+          </div>
         )}
       </section>
     </div>

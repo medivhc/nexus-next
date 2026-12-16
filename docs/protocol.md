@@ -230,6 +230,15 @@ M7.1 起，同一协议主版本内的任何两个版本互相连得上（R65）
   也不需要先向某台设备要公钥；拿到私钥的设备本来就能向这个订阅推送。推送服务只看到密文、这个订阅自己的 VAPID 公钥和推送地址的源。
 - 旧设备回应 `UnsupportedVersion`：网页显示“版本较旧”。新增 fixtures `19.28.txt`。
 
+### 19.29：订阅命中可观测性（R190）
+
+`ManagedRequest` 末尾追加 `GetSubscriptionHits { limit }`，`ManagedResponse` 末尾追加
+`SubscriptionHits(SubscriptionHits)`（聚合计数、规则/域名/策略组/节点 Top 与最近决策，
+目标侧截断到帧上限内）。要求管理授权 `read-diagnostics`，无授权回应 `Denied`。
+数据为目标本机代理引擎的采样记录，只含 host（域名/IP）、端口、规则归因与流量计数，
+不含 URL、路径、源地址、订阅地址与控制器 secret。旧设备（19.28 及更早）解不出新请求，
+回应 `UnsupportedVersion`（「版本较旧，请升级」），不误读。新增 fixtures `19.29.txt`。
+
 ### 19.17：多端口服务组（R159）
 
 请求末尾追加 `SvcGroups`（授权同 `SvcList`，即 `node.info`；回应 `SvcGroups(Vec<ServiceGroupInfo>)`，只含调用者有 `svc.connect@<设备>/svc/<组>` 的组，不含发布方本机地址）、
