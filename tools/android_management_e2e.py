@@ -587,13 +587,28 @@ def run(args, work):
 
         # R192 起设备页在详情前多了「发布本机服务」面板，服务控制更靠下：每次找不到就再往上滑一屏，
         # 直到按钮离开系统导航区可点（WebView 屏外节点不在 UIAutomator 里）。
+        seen = {}
+
         def tap_health_check():
-            if device.tap(device.ui(), lambda value: value == "检查服务"):
+            tree = device.ui()
+            if device.tap(tree, lambda value: value == "检查服务"):
                 return True
+            seen["tree"] = tree
             device.shell("input", "swipe", 360, 2820, 360, 1620, 450)
             return False
 
-        wait_for("用户触发服务健康检查", tap_health_check, timeout=75)
+        try:
+            wait_for("用户触发服务健康检查", tap_health_check, timeout=75)
+        except RuntimeError:
+            # 留下最后一屏可见的按钮与文字（含是否可点），便于定位是屏外、置灰还是页面没到服务详情。
+            tree = seen.get("tree")
+            if tree is not None:
+                for node in tree.iter("node"):
+                    label = (node.get("text") or node.get("content-desc") or "").strip()
+                    if label:
+                        print(f"  界面：{label[:60]!r} enabled={node.get('enabled')} clickable={node.get('clickable')} "
+                              f"bounds={node.get('bounds')}", flush=True)
+            raise
 
         def health_observation():
             health = device.nexus("service", "health", "home/web", check=False)
