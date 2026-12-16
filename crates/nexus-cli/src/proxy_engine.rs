@@ -77,6 +77,11 @@ pub struct EngineConfig {
     pub has_proxy_groups: bool,
     #[serde(default)]
     pub has_rules: bool,
+    /// 清洗后实际生效的引擎模式；旧配置没有此字段时为 None（未知，需重新导入才知道）。
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub rule_count: usize,
 }
 
 /// 持久化在 `<data_dir>/proxy-engine/runtime.json` 的运行态快照（不含 secret）。
@@ -116,6 +121,14 @@ pub struct EngineStatusView {
     pub stripped_keys: Vec<String>,
     pub last_error: Option<String>,
     pub fail_closed: bool,
+    /// 订阅是否带 rules 段、清洗后实际模式与规则条数。
+    /// mode 不是 rule 时 rules 不会被引擎执行，状态面必须可见。
+    #[serde(default)]
+    pub has_rules: bool,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub rule_count: usize,
 }
 
 /// 导入订阅返回摘要。
@@ -129,6 +142,10 @@ pub struct ImportSummary {
     pub has_proxy_providers: bool,
     pub has_proxy_groups: bool,
     pub has_rules: bool,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub rule_count: usize,
     pub updated_at_ms: u64,
     pub status: EngineStatusView,
 }
@@ -474,7 +491,24 @@ fn read_engine_log_tail(data_dir: &Path, max_lines: usize) -> String {
 
 /// 返回本机代理引擎的脱敏状态视图。
 pub fn status(data_dir: &Path) -> EngineStatusView {
-    let cfg = load_config(data_dir).unwrap_or_default();
+    let mut cfg = load_config(data_dir).unwrap_or_default();
+    // 旧版本导入的订阅 config.json 没有 mode/rule_count：从已落盘的原始订阅回填，
+    // 升级后立即可诊断，不要求用户重新导入（粘贴导入未必能重导）。
+    if cfg.mode.is_none() {
+        if let Ok(raw) = std::fs::read_to_string(engine_dir(data_dir).join(RAW_SUB_FILE)) {
+            let dry_opts = SanitizeOptions {
+                socks_port: 17891,
+                controller_port: 19091,
+                controller_secret: "dry-run-secret-0000".into(),
+                allow_ipv6: false,
+            };
+            if let Ok(report) = sanitize_clash_subscription(&raw, &dry_opts) {
+                cfg.has_rules = report.has_rules;
+                cfg.mode = Some(report.mode);
+                cfg.rule_count = report.rule_count;
+            }
+        }
+    }
     let mut rt = load_runtime_state(data_dir);
     let binary = discover_binary(data_dir, cfg.binary_path.as_deref());
     let has_subscription = engine_dir(data_dir).join(RAW_SUB_FILE).is_file();
@@ -513,6 +547,9 @@ pub fn status(data_dir: &Path) -> EngineStatusView {
         stripped_keys: cfg.stripped_keys,
         last_error: rt.last_error,
         fail_closed: cfg.enabled,
+        has_rules: cfg.has_rules,
+        mode: cfg.mode,
+        rule_count: cfg.rule_count,
     }
 }
 
@@ -597,6 +634,8 @@ fn import_subscription_yaml_with_options(
     cfg.has_proxy_providers = report.has_proxy_providers;
     cfg.has_proxy_groups = report.has_proxy_groups;
     cfg.has_rules = report.has_rules;
+    cfg.mode = Some(report.mode.clone());
+    cfg.rule_count = report.rule_count;
     save_config(data_dir, &cfg)?;
     notify_dir(data_dir);
 
@@ -609,6 +648,8 @@ fn import_subscription_yaml_with_options(
         has_proxy_providers: report.has_proxy_providers,
         has_proxy_groups: report.has_proxy_groups,
         has_rules: report.has_rules,
+        mode: Some(report.mode),
+        rule_count: report.rule_count,
         updated_at_ms: ts,
         status: status(data_dir),
     })

@@ -30,6 +30,13 @@ const scopes: { id: ManagementScope; label: string }[] = [
 ];
 
 const readiness = { ready: "已就绪", unsupported: "不支持", prerequisite_missing: "接管条件未满足", permission_required: "需要本机授权" };
+const captureScopes: Record<string, string> = {
+  vpn_captured_apps: "全量接管（按应用归因）",
+  vpn_full_capture: "全量接管（未开按应用归因；按应用规则需先配置受管应用并重建 VPN）",
+  fake_ip: "仅 fake-ip 网段（流量未全量接管）",
+  none: "未接管",
+  isolated_service_network_namespace: "隔离服务网络命名空间",
+};
 const statuses = { queued: "等待目标上线", awaiting_local_confirmation: "等待目标本机确认", applied: "已生效", rejected: "目标拒绝应用" };
 const levels: Record<EventLevel, string> = { info: "信息", warning: "警告", error: "错误" };
 const platformNames = { linux: "Linux", android: "Android", other: "其他" };
@@ -109,7 +116,7 @@ function Capabilities({ capabilities: caps }: { capabilities: ManagedCapabilitie
     <dt>规则类型</dt><dd>{caps.policy_fields.map((field) => policyFields[field]).join("、") || "未提供"}</dd>
     <dt>路由动作</dt><dd>{caps.route_actions.map((action) => routeActions[action]).join("、") || "未提供"}</dd>
     <dt>应用分流</dt><dd>{readiness[app.readiness]}</dd>
-    <dt>接管范围</dt><dd>{app.capture_scope || "未知"}</dd>
+    <dt>接管范围</dt><dd>{captureScopes[app.capture_scope] || app.capture_scope || "未知"}</dd>
     <dt>应用标识</dt><dd>{app.selectors.map((kind) => kind === "android_package" ? "Android 包名" : "Linux 受管服务").join("、") || "未提供"}</dd>
     <dt>应用转发协议</dt><dd>{[app.tcp ? "TCP" : "", app.udp ? "UDP" : ""].filter(Boolean).join(" / ") || "未提供"}</dd>
   </dl>;

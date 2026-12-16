@@ -317,12 +317,12 @@ impl<T: Transport, S: System> Node<T, S> {
             trace.0.outcome = outcome;
         }
         trace.0.observed_at = self.system.now().0;
-        self.record_managed_flow_event(trace.0.outcome);
+        self.record_managed_flow_event(trace.0.outcome, trace.0.error_code.as_deref());
         self.flow_observations.borrow_mut().record(trace.0)
     }
 
     pub(crate) fn update_flow(&self, id: u64, outcome: FlowOutcome, error: Option<&str>) {
-        self.record_managed_flow_event(outcome);
+        self.record_managed_flow_event(outcome, error);
         self.flow_observations
             .borrow_mut()
             .update(id, outcome, error);

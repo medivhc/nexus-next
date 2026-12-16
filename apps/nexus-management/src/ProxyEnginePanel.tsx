@@ -5,6 +5,12 @@ import type { ProxyEngineStatus, ProxyGroup } from "./api";
 import { observationTime } from "./shared/ServiceDiagnostics";
 import { UnifiedRoutePanel } from "./UnifiedRoutePanel";
 
+function rulesWarning(mode: string | null | undefined, hasRules: boolean | undefined): string {
+  if (!hasRules) return "";
+  if (mode === "rule") return "";
+  return `；警告：订阅含分流规则但模式为 ${mode ?? "未知"}，规则不会被执行（全部流量走单一出口），请将订阅 mode 改为 rule 后重新导入`;
+}
+
 export function ProxyEnginePanel({ refresh }: { refresh: number }) {
   const [status, setStatus] = useState<ProxyEngineStatus | null>(null);
   const [defaultOutbound, setDefaultOutbound] = useState<string>("");
@@ -64,7 +70,7 @@ export function ProxyEnginePanel({ refresh }: { refresh: number }) {
         user_agent: subYaml.trim() ? null : subUa,
       });
       const stripped = res.stripped_keys.length ? `，已安全剥离：${res.stripped_keys.join(", ")}` : "";
-      setNotice(`订阅已校验并缓存${stripped}`);
+      setNotice(`订阅已校验并缓存${stripped}${rulesWarning(res.mode, res.has_rules)}`);
       setSubYaml("");
       setSubUa(null);
       await reload();
@@ -82,7 +88,7 @@ export function ProxyEnginePanel({ refresh }: { refresh: number }) {
     try {
       const res = await query("proxy_engine_import", { url: null, yaml: null, name: null, user_agent: subUa });
       const stripped = res.stripped_keys.length ? `，已安全剥离：${res.stripped_keys.join(", ")}` : "";
-      setNotice(`已刷新订阅${stripped}`);
+      setNotice(`已刷新订阅${stripped}${rulesWarning(res.mode, res.has_rules)}`);
       setSubUa(null);
       await reload();
     } catch (err) {
@@ -178,6 +184,7 @@ export function ProxyEnginePanel({ refresh }: { refresh: number }) {
               <dt>订阅名</dt><dd>{status.has_subscription ? (status.subscription_name || "未命名订阅") : "未导入"}</dd>
               <dt>订阅缓存状态</dt><dd>{status.has_subscription ? "已缓存" : "未导入"}</dd>
               <dt>订阅来源（已隐藏凭据）</dt><dd>{status.subscription_url_redacted ?? "仅本地粘贴"}</dd>
+              <dt>分流规则</dt><dd>{status.has_subscription ? (status.has_rules ? `已导入（模式 ${status.mode ?? "未知"}，共 ${status.rule_count ?? 0} 条）${status.mode !== "rule" ? "；警告：模式不是 rule，规则不会被执行" : ""}` : "未导入（全局模式）") : "未导入订阅"}</dd>
               <dt>订阅 User-Agent</dt><dd>{status.has_custom_subscription_user_agent ? "已自定义" : "默认"}</dd>
               <dt>更新时间</dt><dd>{observationTime(status.updated_at_ms)}</dd>
               <dt>自动重启次数</dt><dd>{status.restart_count}</dd>
