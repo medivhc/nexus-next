@@ -25,7 +25,7 @@ fn tree_of(s: &mut MemStore, files: &[(&str, &[u8])]) -> Hash {
 }
 
 fn commit(s: &mut MemStore, tree: Hash, parents: Vec<Hash>, msg: &str) -> Hash {
-    s.put(Commit { tree, parents, device: "d".into(), time_ms: 0, message: msg.into() }.encode())
+    s.put(Commit { tree, parents, device: "d".into(), time_ms: 0, message: msg.into(), agent: None }.encode())
 }
 
 fn get(s: &MemStore) -> impl Fn(&Hash) -> Option<Commit> + '_ {

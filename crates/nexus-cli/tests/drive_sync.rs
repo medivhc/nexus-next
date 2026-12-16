@@ -265,3 +265,129 @@ scenario! {
         assert_eq!(entries(&w, "laptop", "work:/").await, want);
     },
 }
+
+/// 签发一个能读写工作区 work 的 agent，返回它的凭据。
+async fn drive_agent(w: &World, label: &str) -> String {
+    let args = ["agent", "issue", "--label", label, "--ttl", "4h", "--grant", "drive.read@*/drive/work", "--grant", "drive.write@*/drive/work"];
+    w.cli_ok("laptop", &args).await["credential"].as_str().unwrap().to_string()
+}
+
+/// 某个调用方（`None` 是人）看到的未提交改动：路径，排好序。
+async fn pending(w: &World, agent: Option<&str>) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(a) = agent {
+        args.extend(["--agent", a]);
+    }
+    args.extend(["drive", "status", "work"]);
+    let v = w.cli_ok("laptop", &args).await;
+    let mut out: Vec<String> = v["changes"].as_array().unwrap().iter().map(|c| c["path"].as_str().unwrap().to_string()).collect();
+    out.sort();
+    out
+}
+
+scenario! {
+    name: agents_on_one_device_keep_their_changes_apart,
+    covers: "R199",
+    nodes: ["laptop"],
+    real: yes,
+    run: |w: World| async move {
+        w.network("laptop", &[]).await;
+        w.cli_ok("laptop", &["drive", "create", "work"]).await;
+        w.cli_with_stdin("laptop", &["drive", "put", "work:/base.txt"], b"base").await;
+        w.cli_ok("laptop", &["drive", "commit", "work", "-m", "base"]).await;
+        let a = drive_agent(&w, "writer-a").await;
+        let b = drive_agent(&w, "writer-b").await;
+
+        // 人还没提交的草稿：agent 能读到，但不会被 agent 提交。
+        w.cli_with_stdin("laptop", &["drive", "put", "work:/draft.txt"], b"draft").await;
+        let out = w.cli("laptop", &["--agent", &a, "drive", "cat", "work:/draft.txt"]).await;
+        assert_eq!((out.code, out.stdout.as_str()), (0, "draft"), "{}", out.stderr);
+
+        assert_eq!(w.cli_with_stdin("laptop", &["--agent", &a, "drive", "put", "work:/a.txt"], b"from a").await.code, 0);
+        assert_eq!(w.cli_with_stdin("laptop", &["--agent", &b, "drive", "put", "work:/b.txt"], b"from b").await.code, 0);
+
+        // 每个 agent 只看到自己的改动；人看不到 agent 还没提交的改动，但知道谁有。
+        assert_eq!(pending(&w, Some(&a)).await, ["a.txt"]);
+        assert_eq!(pending(&w, Some(&b)).await, ["b.txt"]);
+        assert_eq!(pending(&w, None).await, ["draft.txt"]);
+        assert_eq!(w.cli("laptop", &["--agent", &b, "drive", "cat", "work:/a.txt"]).await.code, 109, "看不到别的 agent 没提交的文件");
+        assert_eq!(w.cli("laptop", &["drive", "cat", "work:/a.txt"]).await.code, 109);
+        let ls = w.cli_ok("laptop", &["drive", "ls"]).await;
+        let mut agents: Vec<(String, u64)> = ls["workspaces"][0]["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| (x["agent"].as_str().unwrap().to_string(), x["changes"].as_u64().unwrap()))
+            .collect();
+        agents.sort();
+        assert_eq!(agents, [("writer-a".to_string(), 1), ("writer-b".to_string(), 1)], "{ls}");
+        let ls = w.cli_ok("laptop", &["--agent", &a, "drive", "ls"]).await;
+        assert_eq!(ls["workspaces"][0]["agents"], serde_json::json!([]), "agent 看不到别的 agent：{ls}");
+
+        // a 提交：只交 a.txt，提交记下是 a。
+        let first = w.cli_ok("laptop", &["--agent", &a, "drive", "commit", "work", "-m", "a"]).await["commit"].as_str().unwrap().to_string();
+        assert_eq!(w.cli("laptop", &["drive", "cat", "work:/a.txt", "--at", &first]).await.stdout, "from a");
+        assert_eq!(w.cli("laptop", &["drive", "cat", "work:/b.txt", "--at", &first]).await.code, 109, "不带上 b 的半成品");
+        assert_eq!(w.cli("laptop", &["drive", "cat", "work:/draft.txt", "--at", &first]).await.code, 109, "不带上人的草稿");
+        assert_eq!(pending(&w, Some(&a)).await, Vec::<String>::new());
+        assert_eq!(pending(&w, Some(&b)).await, ["b.txt"]);
+        assert_eq!(pending(&w, None).await, ["draft.txt"], "人的草稿还在");
+        assert_eq!(w.cli("laptop", &["drive", "cat", "work:/a.txt"]).await.stdout, "from a", "设备的工作树跟上新提交");
+
+        let second = w.cli_ok("laptop", &["--agent", &b, "drive", "commit", "work", "-m", "b"]).await["commit"].as_str().unwrap().to_string();
+        assert_eq!(w.cli("laptop", &["drive", "cat", "work:/a.txt", "--at", &second]).await.stdout, "from a");
+        assert_eq!(w.cli("laptop", &["drive", "cat", "work:/b.txt", "--at", &second]).await.stdout, "from b");
+
+        let log = w.cli_ok("laptop", &["drive", "log", "work"]).await;
+        let who: Vec<(String, serde_json::Value)> = log["commits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| (c["device"].as_str().unwrap().to_string(), c["agent"].clone()))
+            .collect();
+        assert_eq!(
+            who,
+            [
+                ("laptop".to_string(), serde_json::json!("writer-b")),
+                ("laptop".to_string(), serde_json::json!("writer-a")),
+                ("laptop".to_string(), serde_json::Value::Null),
+            ],
+            "{log}"
+        );
+        let text = w.cli("laptop", &["drive", "log", "work"]).await.stdout;
+        assert!(text.contains("laptop/writer-a"), "{text}");
+    },
+}
+
+scenario! {
+    name: two_agents_changing_one_file_get_a_conflict_not_a_lost_update,
+    covers: "R199",
+    nodes: ["laptop"],
+    real: yes,
+    run: |w: World| async move {
+        w.network("laptop", &[]).await;
+        w.cli_ok("laptop", &["drive", "create", "work"]).await;
+        w.cli_with_stdin("laptop", &["drive", "put", "work:/plan.txt"], b"v0").await;
+        w.cli_ok("laptop", &["drive", "commit", "work", "-m", "v0"]).await;
+        let a = drive_agent(&w, "writer-a").await;
+        let b = drive_agent(&w, "writer-b").await;
+        w.cli_with_stdin("laptop", &["--agent", &a, "drive", "put", "work:/plan.txt"], b"a's plan").await;
+        w.cli_with_stdin("laptop", &["--agent", &b, "drive", "put", "work:/plan.txt"], b"b's plan").await;
+        w.cli_ok("laptop", &["--agent", &a, "drive", "commit", "work", "-m", "a"]).await;
+
+        // b 提交时 plan.txt 已被 a 改过：不覆盖，b 的工作树搬到新头上，a 的版本另存。
+        let out = w.cli("laptop", &["--agent", &b, "drive", "commit", "work", "-m", "b"]).await;
+        assert_eq!(out.code, 106, "{}", out.stderr);
+        assert!(out.stderr.contains("plan.txt"), "{}", out.stderr);
+        assert_eq!(w.cli("laptop", &["drive", "cat", "work:/plan.txt"]).await.stdout, "a's plan");
+        assert_eq!(w.cli("laptop", &["--agent", &b, "drive", "cat", "work:/plan.txt"]).await.stdout, "b's plan");
+        assert_eq!(w.cli("laptop", &["--agent", &b, "drive", "cat", "work:/plan.txt.conflict-writer-a"]).await.stdout, "a's plan");
+
+        // b 看过后合好再提交。
+        w.cli_with_stdin("laptop", &["--agent", &b, "drive", "put", "work:/plan.txt"], b"merged plan").await;
+        w.cli_ok("laptop", &["--agent", &b, "drive", "rm", "work:/plan.txt.conflict-writer-a"]).await;
+        w.cli_ok("laptop", &["--agent", &b, "drive", "commit", "work", "-m", "b"]).await;
+        assert_eq!(w.cli("laptop", &["drive", "cat", "work:/plan.txt"]).await.stdout, "merged plan");
+        assert_eq!(w.cli("laptop", &["drive", "cat", "work:/plan.txt.conflict-writer-a"]).await.code, 109);
+    },
+}
