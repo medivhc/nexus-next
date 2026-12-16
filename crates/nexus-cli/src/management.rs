@@ -124,6 +124,9 @@ pub enum Request {
         sas: Option<nexus_wire::EnrollmentSas>,
     },
     EnrollmentApprove { request_id: String, name: Option<String> },
+    /// R198：用新设备显示的短加入码、长加入码或二维码里的文字批准（与 `nexus device approve` 同一后端）。
+    /// 只有持根密钥的管理设备能批准；界面先让人确认，`confirmed` 不为真时拒绝。
+    JoinCodeApprove { code: String, name: Option<String>, confirmed: bool },
     EnrollmentReject { request_id: String, reason: Option<String> },
     EnrollmentRevoke { device: String, reason: Option<String> },
     DiscoveryStatus {},
@@ -727,6 +730,17 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
             };
             CtlRequest::EnrollmentApprove { request_id, name }
         }
+        Request::JoinCodeApprove { code, name, confirmed } => {
+            if !confirmed {
+                return Err(Error::new("invalid_input", "批准前请先确认"));
+            }
+            let code = validated_join_code(code)?;
+            let name = match name {
+                Some(n) if !n.trim().is_empty() => Some(identifier(n.trim().to_string())?),
+                _ => None,
+            };
+            CtlRequest::Approve { code, name }
+        }
         Request::EnrollmentReject { request_id, reason } => {
             let request_id = validated_request_id(request_id)?;
             let reason = match reason {
@@ -1122,6 +1136,22 @@ fn validated_url(value: String) -> Result<String, Error> {
     let trimmed = value.trim();
     if !nexus_core_proto::enrollment::valid_discovery_url(trimmed) {
         return Err(Error::new("invalid_input", "发现服务地址应为 http:// 或 https:// 地址"));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// R198：只接受格式正确的加入码（长码含校验位，短码 10 个字符）。不在这里查碰头服务，
+/// 也不批准；批准、过期与是否用过由常驻程序判断，与 `nexus device approve` 相同。
+fn validated_join_code(value: String) -> Result<String, Error> {
+    let trimmed = value.trim();
+    let ok = trimmed.len() <= 1024
+        && if nexus_wire::JoinCode::looks_like(trimmed) {
+            nexus_wire::JoinCode::decode(trimmed).is_some()
+        } else {
+            nexus_core_proto::joincode::ShortCode::parse(trimmed).is_some()
+        };
+    if !ok {
+        return Err(Error::new("invalid_input", "加入码格式不对：请粘贴新设备上显示的短加入码、长加入码，或二维码里的文字"));
     }
     Ok(trimmed.to_string())
 }
@@ -1943,6 +1973,73 @@ mod tests {
         assert!(validated_request_id("not-hex".into()).is_err());
         assert!(validated_url("http://127.0.0.1:8080".into()).is_ok());
         assert!(validated_url("ftp://bad.example.com".into()).is_err());
+    }
+
+    #[tokio::test]
+    async fn join_code_approval_is_confirmed_well_formed_and_maps_to_device_approve() {
+        // covers: R198
+        struct Recorder(std::sync::Mutex<Vec<CtlRequest>>);
+        impl Ctl for Recorder {
+            async fn open(&self, req: CtlRequest) -> std::io::Result<nexus_runtime::CtlClient> {
+                let response = CtlResponse::Membership(nexus_wire::MembershipReport {
+                    name: "phone".into(),
+                    node_id: nexus_core_proto::NodeId([7; 32]),
+                    roster_version: 3,
+                    pushed: 1,
+                    unreachable: vec![],
+                });
+                self.0.lock().unwrap().push(req);
+                let (tx, _) = tokio::sync::mpsc::channel(1);
+                let (resp_tx, rx) = tokio::sync::mpsc::channel(1);
+                resp_tx.try_send(response).unwrap();
+                Ok(nexus_runtime::CtlClient { tx, rx })
+            }
+        }
+        let long = nexus_wire::JoinCode {
+            node_id: nexus_core_proto::NodeId([7; 32]),
+            nonce: [9; 16],
+            name: "phone".into(),
+            addr: "0a0b".into(),
+        }
+        .encode();
+        // 二维码里是长加入码的大写形式（R80），也能直接粘贴。
+        let scanned = crate::app::qr_text(&long);
+        let ctl = Recorder(Default::default());
+        let dir = std::path::Path::new("/nonexistent");
+        let ask = |code: &str, name: Option<&str>, confirmed: bool| -> Request {
+            serde_json::from_value(json!({"operation": "join_code_approve", "code": code, "name": name, "confirmed": confirmed})).unwrap()
+        };
+
+        let value = query_in_dir(dir, &ctl, ask(&format!("  {scanned}\n"), Some("phone"), true)).await.unwrap();
+        assert_eq!(value["name"], "phone");
+        assert_eq!(value["roster_version"], 3);
+        query_in_dir(dir, &ctl, ask("7kq4m 9xz21", None, true)).await.unwrap();
+
+        // 没确认、格式不对、名字不合法：不会发到常驻程序。
+        for (code, name, confirmed) in [
+            (long.as_str(), None, false),
+            ("7KQ4M-9XZ2", None, true),
+            ("nxj2-not-a-code", None, true),
+            ("", None, true),
+            (long.as_str(), Some("a/b"), true),
+        ] {
+            let err = query_in_dir(dir, &ctl, ask(code, name, confirmed)).await.unwrap_err();
+            assert_eq!(err.code, "invalid_input", "{code:?} {name:?} {confirmed}");
+        }
+        // 入网邀请（R122）不是加入码。
+        let invite = format!("nxi1-{}", "abcdefghijkmnpqrstuvwxyz234567".repeat(4));
+        assert_eq!(query_in_dir(dir, &ctl, ask(&invite, None, true)).await.unwrap_err().code, "invalid_input");
+        let too_long = "A".repeat(2048);
+        assert_eq!(query_in_dir(dir, &ctl, ask(&too_long, None, true)).await.unwrap_err().code, "invalid_input");
+        assert!(serde_json::from_str::<Request>(r#"{"operation":"join_code_approve","code":"7KQ4M-9XZ21","confirmed":true,"role":"admin"}"#).is_err());
+
+        assert_eq!(
+            *ctl.0.lock().unwrap(),
+            vec![
+                CtlRequest::Approve { code: scanned.clone(), name: Some("phone".into()) },
+                CtlRequest::Approve { code: "7kq4m 9xz21".into(), name: None },
+            ]
+        );
     }
 
     #[test]

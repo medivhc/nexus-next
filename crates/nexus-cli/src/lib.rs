@@ -12,6 +12,7 @@ pub mod desktop;
 pub mod doctor;
 pub mod drive;
 pub mod enrollment;
+pub mod join_text;
 pub mod launch;
 pub mod management;
 mod management_settings;
@@ -1792,6 +1793,11 @@ impl<C: Ctl> Ctl for ReasonedCtl<'_, C> {
 pub trait Sink {
     fn out(&mut self, bytes: &[u8]);
     fn err(&mut self, bytes: &[u8]);
+    /// 标准输出是能显示颜色的交互式终端：`nexus join` 据此附上二维码（R199）。
+    /// 测试收集输出、重定向到文件或管道时为假。
+    fn shows_qr(&self) -> bool {
+        false
+    }
 }
 
 /// 把输出收集到内存里的 [`Sink`]。
@@ -3907,17 +3913,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 "expires_at_ms": expires_at.0,
             }))
         } else {
-            match (short_code, short_code_error) {
-                (Some(short), _) => format!(
-                    "加入码（10 分钟内有效）：\n\n    {short}\n\n在管理设备上运行：nexus device approve {short}\n\n\
-                     管理设备连不上碰头服务时，改用长加入码：\n{code}\n"
-                ),
-                (None, why) => format!(
-                    "加入码（10 分钟内有效）：\n\n{code}\n\n在管理设备上运行：nexus device approve <加入码>\n\n\
-                     只能用长加入码：{}\n",
-                    why.unwrap_or_default()
-                ),
-            }
+            join_text::join_code_text(&code, short_code.as_deref(), short_code_error.as_deref(), false, sink.shows_qr())
         },
         CtlResponse::Membership(m) => {
             let v = json!({

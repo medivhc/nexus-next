@@ -756,6 +756,8 @@ type Commands = {
   enrollment_approve: { args: { request_id: string; name?: string | null }; result: EnrollmentDecisionResult };
   enrollment_reject: { args: { request_id: string; reason?: string | null }; result: EnrollmentDecisionResult };
   enrollment_revoke: { args: { device: string; reason?: string | null }; result: EnrollmentRevokeResult };
+  /** R198：粘贴短加入码、长加入码或二维码里的文字批准新设备（只有管理设备能批准）。 */
+  join_code_approve: { args: { code: string; name: string | null; confirmed: boolean }; result: EnrollmentRevokeResult };
   discovery_status: { args: {}; result: DiscoveryConfig };
   discovery_migrate: { args: { url: string; pinned_ca_sha256?: string | null }; result: DiscoveryConfig };
   proxy_engine_status: { args: {}; result: ProxyEngineStatus };

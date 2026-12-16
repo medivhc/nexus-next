@@ -137,3 +137,46 @@ scenario! {
         assert_eq!(again.code, 109, "stderr: {}", again.stderr);
     },
 }
+
+scenario! {
+    name: management_ui_approves_with_a_pasted_join_code,
+    covers: "R198",
+    nodes: ["laptop", "home", "office"],
+    sim: (pending "管理界面的适配层经本机控制套接字连常驻程序，只在真实后端测"),
+    real: yes,
+    run: |w: World| async move {
+        use nexus_cli::management::{query, Request};
+        w.cli_ok("laptop", &["init", "--skip-recovery-check", "--name", "laptop"]).await;
+        let ctl = nexus_cli::UnixCtl::new(&w.data_dir("laptop"), None);
+        let ask = |code: &str, name: Option<&str>, confirmed: bool| -> Request {
+            serde_json::from_value(serde_json::json!({
+                "operation": "join_code_approve", "code": code, "name": name, "confirmed": confirmed,
+            }))
+            .unwrap()
+        };
+
+        // 没确认就不批准，名册不变。
+        let code = short_code(&w, "home").await;
+        let refused = query(&ctl, ask(&code, None, false)).await.unwrap_err();
+        assert_eq!(refused.code, "invalid_input");
+        assert_eq!(names(&w.cli_ok("laptop", &["ls"]).await), ["laptop"]);
+
+        // 粘贴短加入码批准：和 nexus device approve 效果相同。
+        let ok = query(&ctl, ask(&code, Some("home"), true)).await.unwrap();
+        assert_eq!(ok["name"], "home");
+        assert_eq!(ok["roster_version"], 2);
+        assert_eq!(names(&w.cli_ok("laptop", &["ls"]).await), ["home", "laptop"]);
+        assert_eq!(w.cli_ok("home", &["status"]).await["roster_version"], 2);
+        // 用过的短码再粘贴一次：说明原因，不重复加入。
+        let again = query(&ctl, ask(&code, Some("home2"), true)).await.unwrap_err();
+        assert!(again.message.contains("短加入码"), "{again:?}");
+
+        // 粘贴二维码里的文字（长加入码的大写形式），不经碰头服务。
+        let joined = w.cli_ok("office", &["join"]).await;
+        let scanned = nexus_cli::app::qr_text(joined["code"].as_str().unwrap());
+        let ok = query(&ctl, ask(&format!("{scanned}\n"), None, true)).await.unwrap();
+        assert_eq!(ok["name"], "office");
+        assert_eq!(names(&w.cli_ok("laptop", &["ls"]).await), ["home", "laptop", "office"]);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    },
+}

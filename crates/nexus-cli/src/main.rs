@@ -26,6 +26,9 @@ impl Sink for Terminal {
         let _ = err.write_all(bytes);
         let _ = err.flush();
     }
+    fn shows_qr(&self) -> bool {
+        io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
+    }
 }
 
 fn main() {

@@ -567,10 +567,19 @@ test("manages enrollment invite, request, five-state queue, approve/reject/revok
           const envelope = JSON.parse(raw);
           const { request, id } = envelope;
           window.testRequests.push(envelope);
-          const reply = { id, ok: true, data: null };
+          let reply = { id, ok: true, data: null };
           if (request.operation === "devices") {
             reply.data = window.testSignerKnown !== false ? data.devices :
               { ...data.devices, devices: data.devices.devices.filter((device) => device.role !== "admin") };
+          } else if (request.operation === "join_code_approve") {
+            // covers: R198
+            if (!request.confirmed) throw new Error("unconfirmed join code approval");
+            if (request.code === "7KQ4M-9XZ21") {
+              reply = { id, ok: false, error: { code: "not_found", message: "找不到这个短加入码：已过期、已经用过，或者输错了" } };
+            } else {
+              if (request.code !== "NXJ2-FIXTURECODE" || request.name !== "home-pc") throw new Error("unexpected join code approval");
+              reply.data = { name: "home-pc", node_id: "b".repeat(64), roster_version: 4, pushed: 1, unreachable: ["laptop-fixture"] };
+            }
           } else if (request.operation === "enrollment_grant_set") {
             if (!request.confirmed || request.device_id !== "member-id") throw new Error("unexpected grant");
             data.enrollment_grants.grants = request.days == null ? [] : [
@@ -714,6 +723,27 @@ test("manages enrollment invite, request, five-state queue, approve/reject/revok
     await page.goto("https://appassets.androidplatform.net/index.html#enrollment");
     const queue = page.getByRole("region", { name: "入网审批队列" });
     const grants = page.getByRole("region", { name: "管理入网审批员" });
+    // R198：粘贴加入码批准。先确认才发请求；失败如实显示；成功后清空表单并说明结果。
+    const byCode = page.getByRole("region", { name: "用加入码批准" });
+    const joinRequests = () => page.evaluate(() => window.testRequests.filter((entry) => entry.request?.operation === "join_code_approve").length);
+    await byCode.getByLabel("加入码").fill("  7KQ4M-9XZ21 ");
+    await byCode.getByRole("button", { name: "准备批准" }).click();
+    await byCode.getByRole("group", { name: "确认批准" }).getByText("7KQ4M-9XZ21").waitFor();
+    assert.equal(await joinRequests(), 0);
+    await byCode.getByRole("button", { name: "取消" }).click();
+    assert.equal(await byCode.getByRole("group", { name: "确认批准" }).count(), 0);
+    await byCode.getByRole("button", { name: "准备批准" }).click();
+    await byCode.getByRole("button", { name: "确认批准" }).click();
+    await byCode.getByRole("alert").filter({ hasText: "找不到这个短加入码" }).waitFor();
+    assert.equal(await joinRequests(), 1);
+    await byCode.getByLabel("加入码").fill("NXJ2-FIXTURECODE");
+    await byCode.getByLabel(/设备名/).fill("home-pc");
+    await byCode.getByRole("button", { name: "准备批准" }).click();
+    await byCode.getByText(/名字设为 home-pc/).waitFor();
+    await byCode.getByRole("button", { name: "确认批准" }).click();
+    await byCode.getByRole("status").filter({ hasText: "已批准 home-pc 加入网络，名册版本 4，暂时没联系上 laptop-fixture。" }).waitFor();
+    assert.equal(await byCode.getByLabel("加入码").inputValue(), "");
+    assert.equal(await byCode.getByRole("alert").count(), 0);
     await grants.getByLabel("授权设备").selectOption({ label: "member-fixture" });
     await grants.getByLabel("授权期限").selectOption("1");
     await grants.getByRole("button", { name: "准备授权" }).click();

@@ -11,6 +11,7 @@ import type {
   EnrollmentStatus,
 } from "./api";
 import { EnrollmentGrants } from "./EnrollmentGrants";
+import { JoinCodeApprove } from "./JoinCodeApprove";
 import { DelegatedEnrollment } from "./DelegatedEnrollment";
 import { observationTime } from "./shared/ServiceDiagnostics";
 
@@ -310,6 +311,8 @@ export function EnrollmentPanel({ refresh }: { refresh: number }) {
           {failure}
         </p>
       )}
+
+      <JoinCodeApprove refresh={refresh} onApproved={() => setReloadTick((n) => n + 1)} />
 
       <section className="panel" aria-label="入网审批队列">
         <h2>待审批与设备入网队列</h2>

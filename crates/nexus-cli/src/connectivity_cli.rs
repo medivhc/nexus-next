@@ -237,17 +237,7 @@ pub(crate) async fn run<C: Ctl, K: Sink>(op: Op<'_>, json_out: bool, ctl: &C, si
                 .to_string()
                     + "\n"
             } else {
-                match (short_code, short_code_error) {
-                    (Some(short), _) => format!(
-                        "加入请求已交给网关。加入码（10 分钟内有效）：\n\n    {short}\n\n在管理设备上运行：nexus device approve {short}\n\n\
-                         管理设备连不上碰头服务时，改用长加入码：\n{code}\n"
-                    ),
-                    (None, why) => format!(
-                        "加入请求已交给网关。加入码（10 分钟内有效）：\n\n{code}\n\n在管理设备上运行：nexus device approve <加入码>\n\n\
-                         只能用长加入码：{}\n",
-                        why.unwrap_or_default()
-                    ),
-                }
+                crate::join_text::join_code_text(&code, short_code.as_deref(), short_code_error.as_deref(), true, sink.shows_qr())
             };
             sink.out(out.as_bytes());
             return 0;
