@@ -542,7 +542,7 @@ impl World {
             Inner::Sim { .. } => {
                 // 仿真里身份由种子决定，保持可复现。
                 let key = nexus_core_proto::SecretKey::from_seed([(n % 200) as u8 + 50; 32]);
-                BrowserTransport::Sim(SimTransport::bind_port(nexus_core_proto::NodeId(key.public().0), SCENARIO_HOST, 19100 + (n as u16)).await.expect("仿真浏览器监听端口失败"))
+                BrowserTransport::Sim(Box::new(SimTransport::bind_port(nexus_core_proto::NodeId(key.public().0), SCENARIO_HOST, 19100 + (n as u16)).await.expect("仿真浏览器监听端口失败")))
             }
             Inner::Real(_) => {
                 let mut seed = [0u8; 32];
@@ -550,7 +550,7 @@ impl World {
                 let t = nexus_fabric_iroh::IrohTransport::bind(seed, nexus_fabric_iroh::Config::local_only())
                     .await
                     .expect("浏览器的传输无法启动");
-                BrowserTransport::Real(t)
+                BrowserTransport::Real(Box::new(t))
             }
         };
         Browser { state: RefCell::new(BrowserState::Fresh(transport)), label: format!("browser{n}") }
@@ -572,7 +572,7 @@ impl World {
         };
         let t = nexus_fabric_iroh::IrohTransport::bind(seed, config).await.expect("浏览器的传输无法启动");
         self.trace.borrow_mut().push("browser".into());
-        Browser { state: RefCell::new(BrowserState::Fresh(BrowserTransport::Real(t))), label: "browser-relayed".into() }
+        Browser { state: RefCell::new(BrowserState::Fresh(BrowserTransport::Real(Box::new(t)))), label: "browser-relayed".into() }
     }
 
     /// 以新的参数（`daemon` 之后的部分，替换默认的 `--local-only`）重启节点的常驻程序，保留数据目录。
@@ -662,9 +662,10 @@ enum BrowserState {
     Spent,
 }
 
+// 两种传输大小差得多（真实传输大），都装箱，免得枚举按最大的算（clippy large_enum_variant）。
 enum BrowserGuest {
-    Sim(nexus_web_core::GuestShare<SimTransport>),
-    Real(nexus_web_core::GuestShare<nexus_fabric_iroh::IrohTransport>),
+    Sim(Box<nexus_web_core::GuestShare<SimTransport>>),
+    Real(Box<nexus_web_core::GuestShare<nexus_fabric_iroh::IrohTransport>>),
 }
 
 macro_rules! on_guest {
@@ -677,13 +678,13 @@ macro_rules! on_guest {
 }
 
 enum BrowserTransport {
-    Sim(SimTransport),
-    Real(nexus_fabric_iroh::IrohTransport),
+    Sim(Box<SimTransport>),
+    Real(Box<nexus_fabric_iroh::IrohTransport>),
 }
 
 enum BrowserNode {
-    Sim(nexus_web_core::WebNode<SimTransport>),
-    Real(nexus_web_core::WebNode<nexus_fabric_iroh::IrohTransport>),
+    Sim(Box<nexus_web_core::WebNode<SimTransport>>),
+    Real(Box<nexus_web_core::WebNode<nexus_fabric_iroh::IrohTransport>>),
 }
 
 /// 对两种传输各写一遍同样的调用。
@@ -717,8 +718,8 @@ impl Browser {
         let state = std::mem::replace(&mut *self.state.borrow_mut(), BrowserState::Spent);
         let BrowserState::Fresh(t) = state else { panic!("{}：登记只能在登录之前", self.label) };
         let result = match &t {
-            BrowserTransport::Sim(t) => nexus_web_core::enroll(t, &link, credential).await,
-            BrowserTransport::Real(t) => nexus_web_core::enroll(t, &link, credential).await,
+            BrowserTransport::Sim(t) => nexus_web_core::enroll(&**t, &link, credential).await,
+            BrowserTransport::Real(t) => nexus_web_core::enroll(&**t, &link, credential).await,
         };
         *self.state.borrow_mut() = BrowserState::Fresh(t);
         result
@@ -733,8 +734,8 @@ impl Browser {
         let state = self.state.borrow();
         let BrowserState::Fresh(t) = &*state else { panic!("{}：已经登录过", self.label) };
         let challenge = match t {
-            BrowserTransport::Sim(t) => nexus_web_core::challenge(t, at),
-            BrowserTransport::Real(t) => nexus_web_core::challenge(t, at),
+            BrowserTransport::Sim(t) => nexus_web_core::challenge(&**t, at),
+            BrowserTransport::Real(t) => nexus_web_core::challenge(&**t, at),
         };
         auth.sign(&challenge)
     }
@@ -763,12 +764,12 @@ impl Browser {
         let BrowserState::Fresh(t) = state else { panic!("{}：每个浏览器只能登录一次", self.label) };
         let node = match t {
             BrowserTransport::Sim(t) => {
-                nexus_fabric::Transport::add_hint(&t, link.node, &link.hint);
-                BrowserNode::Sim(nexus_web_core::WebNode::login(t, link.node, at, assertion).await?)
+                nexus_fabric::Transport::add_hint(&*t, link.node, &link.hint);
+                BrowserNode::Sim(Box::new(nexus_web_core::WebNode::login(*t, link.node, at, assertion).await?))
             }
             BrowserTransport::Real(t) => {
-                nexus_fabric::Transport::add_hint(&t, link.node, &link.hint);
-                BrowserNode::Real(nexus_web_core::WebNode::login(t, link.node, at, assertion).await?)
+                nexus_fabric::Transport::add_hint(&*t, link.node, &link.hint);
+                BrowserNode::Real(Box::new(nexus_web_core::WebNode::login(*t, link.node, at, assertion).await?))
             }
         };
         *self.state.borrow_mut() = BrowserState::LoggedIn(Rc::new(node));
@@ -795,8 +796,8 @@ impl Browser {
         let state = std::mem::replace(&mut *self.state.borrow_mut(), BrowserState::Spent);
         let BrowserState::Fresh(t) = state else { panic!("{}：每个浏览器只能打开一次分享", self.label) };
         let guest = match t {
-            BrowserTransport::Sim(t) => BrowserGuest::Sim(nexus_web_core::GuestShare::open(t, &parsed).await?),
-            BrowserTransport::Real(t) => BrowserGuest::Real(nexus_web_core::GuestShare::open(t, &parsed).await?),
+            BrowserTransport::Sim(t) => BrowserGuest::Sim(Box::new(nexus_web_core::GuestShare::open(*t, &parsed).await?)),
+            BrowserTransport::Real(t) => BrowserGuest::Real(Box::new(nexus_web_core::GuestShare::open(*t, &parsed).await?)),
         };
         let info = on_guest!(&guest, g => g.info().clone());
         *self.state.borrow_mut() = BrowserState::Guest(Rc::new(guest));
