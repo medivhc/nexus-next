@@ -67,7 +67,7 @@ fn main() {
         match &cli.cmd {
             Cmd::Daemon {
                 action: _,
-                name, local_only, preflight, relay, relay_only, no_discovery, rendezvous, serve_relay, relay_bind, transit_udp, transit_udp_public, gateway,
+                name, local_only, preflight, relay, relay_only, allow_virtual_direct, no_discovery, rendezvous, serve_relay, relay_bind, transit_udp, transit_udp_public, gateway,
                 no_scheduling, agent_socket, proxy, tun, tun_net, host_group, anchor: anchor_args,
                 #[cfg(target_os = "linux")]
                 managed_services,
@@ -123,6 +123,7 @@ fn main() {
                 if *relay_only {
                     config.direct = false;
                 }
+                config.allow_virtual_direct = *allow_virtual_direct;
                 config.scheduling = !*no_scheduling;
                 let mut extra_rendezvous = Vec::new();
                 for (i, r) in rendezvous.iter().enumerate() {

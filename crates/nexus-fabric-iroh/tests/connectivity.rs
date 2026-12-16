@@ -18,7 +18,7 @@ async fn local_relay() -> (iroh_relay::server::Server, String) {
 
 /// 只经中继的节点（没有 UDP 直连），中继池是 `relays`。
 async fn relay_only(seed: u8, relays: Vec<String>) -> IrohTransport {
-    IrohTransport::bind([seed; 32], Config { relay: Relay::Pool(relays), discovery: false, bind: None, direct: false, scheduling: true, rendezvous: None })
+    IrohTransport::bind([seed; 32], Config { relay: Relay::Pool(relays), discovery: false, bind: None, direct: false, scheduling: true, rendezvous: None, allow_virtual_direct: false })
         .await
         .unwrap()
 }

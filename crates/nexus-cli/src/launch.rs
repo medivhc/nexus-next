@@ -46,7 +46,7 @@ fn list(values: &[String], default: &str) -> String {
 pub fn params(cmd: &Cmd) -> Option<Vec<LaunchParam>> {
     let Cmd::Daemon {
         action: None,
-        name, local_only, relay, relay_only, no_discovery, rendezvous, serve_relay, relay_bind, gateway,
+        name, local_only, relay, relay_only, allow_virtual_direct, no_discovery, rendezvous, serve_relay, relay_bind, gateway,
         no_scheduling, agent_socket, proxy, tun, tun_net, host_group, anchor,
         #[cfg(target_os = "linux")]
         managed_services,
@@ -61,6 +61,7 @@ pub fn params(cmd: &Cmd) -> Option<Vec<LaunchParam>> {
         // --local-only 时不用中继与地址发现：如实写关闭，而不是 default。
         param("relay", if *local_only { OFF.to_string() } else { list(relay, "default") }),
         param("relay_only", flag(*relay_only)),
+        param("allow_virtual_direct", flag(*allow_virtual_direct)),
         param("discovery", if *no_discovery || *local_only { OFF } else { "default" }),
         param("rendezvous", list(rendezvous, "default")),
         param("serve_relay", if *serve_relay { relay_bind.clone() } else { OFF.into() }),

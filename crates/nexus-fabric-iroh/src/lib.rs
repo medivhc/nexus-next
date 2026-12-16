@@ -82,12 +82,16 @@ pub struct Config {
     pub scheduling: bool,
     /// 碰头服务（短加入码，M6.1）的地址；`None` 时不用。
     pub rendezvous: Option<String>,
+    /// 允许虚拟网卡（TUN/TAP、WireGuard 等）上的地址作直连候选（R189）。
+    /// 默认 `false`：隧道地址经转发到达，延迟丢包与中继同级，还会和中继路径反复切换；
+    /// 物理网卡上的私网地址不受影响。显式打开才恢复旧行为。
+    pub allow_virtual_direct: bool,
 }
 
 impl Config {
     /// 只在本机回环地址上通信，不连任何外部服务。用于测试。
     pub fn local_only() -> Self {
-        Self { relay: Relay::Disabled, discovery: false, bind: Some(([127, 0, 0, 1], 0).into()), direct: true, scheduling: true, rendezvous: None }
+        Self { relay: Relay::Disabled, discovery: false, bind: Some(([127, 0, 0, 1], 0).into()), direct: true, scheduling: true, rendezvous: None, allow_virtual_direct: true }
     }
 }
 
@@ -103,6 +107,7 @@ impl Default for Config {
             rendezvous: Some(rendezvous::DEFAULT_URL.to_string()),
             #[cfg(target_arch = "wasm32")]
             rendezvous: None,
+            allow_virtual_direct: false,
         }
     }
 }
@@ -112,6 +117,10 @@ struct CachedRpcConnection {
     conn: IrohConnection,
     generation: u64,
 }
+
+/// 虚拟网段缓存（R189）：（扫描时刻，本机虚拟地址，虚拟网段）。
+type VirtualNetsCache =
+    RefCell<Option<(std::time::Instant, Vec<std::net::IpAddr>, Vec<(std::net::IpAddr, u8)>)>>;
 
 pub struct IrohTransport {
     ep: Endpoint,
@@ -135,6 +144,14 @@ pub struct IrohTransport {
     own_rx: RefCell<Option<tokio::sync::mpsc::UnboundedReceiver<Ready>>>,
     /// 只经中继（浏览器）：地址提示里的 IP 地址用不上，留着反而让建立连接先在它们上面空等。
     relay_only: bool,
+    /// 虚拟网卡地址可作直连候选（R189，`--allow-virtual-direct`）。默认关：
+    /// 通告时不带本机虚拟地址，拨号时不用落在虚拟网段里的对端地址。
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    allow_virtual_direct: bool,
+    /// 虚拟网段缓存（R189）：接口扫描读 sysfs，5 秒内复用。
+    /// 内容是（本机虚拟地址，虚拟网段）。
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    virtual_nets_cache: VirtualNetsCache,
     /// 测试升级后连不上网络时的回滚（M7.3，`NEXUS_TEST_NO_NETWORK`）：端点照常建，但不连任何设备、不接受任何连接。
     offline: bool,
     scheduling: bool,
@@ -322,6 +339,8 @@ impl IrohTransport {
         };
         #[cfg(not(target_arch = "wasm32"))]
         transit.set_me(me);
+        #[cfg(not(target_arch = "wasm32"))]
+        transit.set_allow_virtual_direct(config.allow_virtual_direct);
         // R183：UDP 转接会话就绪后把路径告诉 iroh（两端都做：只有连接的 QUIC 客户端能开新路径）。
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -370,6 +389,8 @@ impl IrohTransport {
             own_tx,
             own_rx: RefCell::new(Some(own_rx)),
             relay_only: !config.direct,
+            allow_virtual_direct: config.allow_virtual_direct,
+            virtual_nets_cache: RefCell::default(),
             offline,
             scheduling: config.scheduling,
             metered_ips: RefCell::default(),
@@ -446,9 +467,17 @@ impl IrohTransport {
             let ep = self.ep.clone();
             let t = self.transit.clone();
             let port = local.port();
+            let allow_virtual = self.allow_virtual_direct;
             tokio::spawn(async move {
                 loop {
-                    let mut addrs: Vec<SocketAddr> = ep.addr().ip_addrs().map(|a| SocketAddr::new(a.ip(), port)).collect();
+                    // R189：转接数据面的公布地址同样不带虚拟网卡地址。
+                    let nets = if allow_virtual { Vec::new() } else { metered::virtual_nets(&metered::scan()) };
+                    let mut addrs: Vec<SocketAddr> = ep
+                        .addr()
+                        .ip_addrs()
+                        .map(|a| SocketAddr::new(a.ip(), port))
+                        .filter(|a| !metered::in_virtual_net(a.ip(), &nets))
+                        .collect();
                     if !local.ip().is_unspecified() {
                         addrs.push(local);
                     }
@@ -484,7 +513,7 @@ impl IrohTransport {
             return Ok(());
         }
         let id = iroh::EndpointId::from_bytes(&node.0).map_err(io_err)?;
-        let mut addr = self.hints.borrow().get(&node).cloned().unwrap_or_else(|| EndpointAddr::new(id));
+        let mut addr = self.hint_addr(node).unwrap_or_else(|| EndpointAddr::new(id));
         // 转接连接本身不能再经转接（最多一个中间节点）。
         addr.addrs.retain(|a| !matches!(a, iroh::TransportAddr::Custom(_)));
         let conn = self.ep.connect(addr, transit::TRANSIT_ALPN).await.map_err(io_err)?;
@@ -497,6 +526,32 @@ impl IrohTransport {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         Err(io_err("转接连接没有建立"))
+    }
+
+    /// 本机虚拟地址与虚拟网段（R189）：默认排除时通告与拨号都绕开。开关打开或浏览器里为空。
+    fn virtual_filter(&self) -> (Vec<std::net::IpAddr>, Vec<(std::net::IpAddr, u8)>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.allow_virtual_direct {
+            if let Some((at, own, nets)) = &*self.virtual_nets_cache.borrow() {
+                if at.elapsed() < std::time::Duration::from_secs(5) {
+                    return (own.clone(), nets.clone());
+                }
+            }
+            let ifaces = metered::scan();
+            let own = metered::own_virtual_addrs(&ifaces);
+            let nets = metered::virtual_nets(&ifaces);
+            *self.virtual_nets_cache.borrow_mut() = Some((std::time::Instant::now(), own.clone(), nets.clone()));
+            return (own, nets);
+        }
+        (Vec::new(), Vec::new())
+    }
+
+    /// 取对端的地址提示，拨号前再剥一次虚拟网段地址（R189）：
+    /// hint 入库后隧道才起来时，入库时的过滤看不见新接口。
+    fn hint_addr(&self, node: NodeId) -> Option<EndpointAddr> {
+        let mut addr = self.hints.borrow().get(&node).cloned()?;
+        strip_virtual_addrs(&mut addr, &self.virtual_filter().1);
+        Some(addr)
     }
 
     /// 本端点当前的完整地址。直连地址在没有外部服务时也包含绑定的本地套接字。
@@ -516,8 +571,24 @@ impl IrohTransport {
                 addr = addr.with_ip_addr(sock);
             }
         }
+        // R189：不通告本机虚拟网卡上的地址（对端拿它当直连会和中继路径反复切换）。
+        // 精确匹配本机虚拟地址，不按网段，免得误剥重叠网段里的物理地址。
+        let own = self.virtual_filter().0;
+        if !own.is_empty() {
+            addr.addrs.retain(|a| !matches!(a, iroh::TransportAddr::Ip(s) if own.contains(&s.ip())));
+        }
         addr
     }
+}
+
+/// 去掉落在虚拟网段里的 IP 地址（R189）；中继与自定义传输地址不动。
+fn strip_virtual_addrs(addr: &mut EndpointAddr, nets: &[(std::net::IpAddr, u8)]) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if !nets.is_empty() {
+        addr.addrs.retain(|a| !matches!(a, iroh::TransportAddr::Ip(s) if metered::in_virtual_net(s.ip(), nets)));
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = (addr, nets);
 }
 
 impl Transport for IrohTransport {
@@ -536,6 +607,8 @@ impl Transport for IrohTransport {
         if self.relay_only {
             addr.addrs.retain(|a| a.is_relay());
         }
+        // R189：对端通告了虚拟网段里的地址也不尝试（经隧道才够得着，不是真直连）。
+        strip_virtual_addrs(&mut addr, &self.virtual_filter().1);
         if node != self.me {
             self.hints.borrow_mut().insert(node, addr);
         }
@@ -559,7 +632,7 @@ impl Transport for IrohTransport {
             return Ok(conn);
         }
         let id = iroh::EndpointId::from_bytes(&to.0).map_err(io_err)?;
-        let addr = self.hints.borrow().get(&to).cloned().unwrap_or_else(|| EndpointAddr::new(id));
+        let addr = self.hint_addr(to).unwrap_or_else(|| EndpointAddr::new(id));
         let conn = if proto == Proto::Rpc {
             let mut epoch = self.conn_epoch.subscribe();
             let dial = self.ep.connect(addr, proto.alpn());
@@ -1027,7 +1100,7 @@ impl Transport for IrohTransport {
         // 转接节点到目标也要有一条转接连接：在后台建立。
         if !self.transit.has_link(target) {
             let id = iroh::EndpointId::from_bytes(&target.0).map_err(io_err)?;
-            let mut addr = self.hints.borrow().get(&target).cloned().unwrap_or_else(|| EndpointAddr::new(id));
+            let mut addr = self.hint_addr(target).unwrap_or_else(|| EndpointAddr::new(id));
             addr.addrs.retain(|a| !matches!(a, iroh::TransportAddr::Custom(_)));
             let ep = self.ep.clone();
             let t = self.transit.clone();
@@ -1324,5 +1397,25 @@ mod tests {
         let other = NodeId(*SecretKey::from_bytes(&[4; 32]).public().as_bytes());
         assert_eq!(decode_hint(other, &legacy), None);
         assert_eq!(hint_relay(&legacy).as_deref(), Some("https://bewith.link/"));
+    }
+
+    // covers: R189
+    #[test]
+    fn strip_virtual_addrs_keeps_physical_and_relay() {
+        let node = NodeId(*SecretKey::from_bytes(&[5; 32]).public().as_bytes());
+        let id = iroh::EndpointId::from_bytes(&node.0).unwrap();
+        let mut addr = EndpointAddr::new(id)
+            .with_relay_url("https://signal.bewith.link".parse().unwrap())
+            .with_ip_addr("10.144.144.11:4433".parse().unwrap())
+            .with_ip_addr("192.168.1.20:4433".parse().unwrap());
+        let nets = vec![("10.144.144.133".parse().unwrap(), 24u8)];
+        strip_virtual_addrs(&mut addr, &nets);
+        let ips: Vec<String> = addr.ip_addrs().map(|a| a.to_string()).collect();
+        assert_eq!(ips, vec!["192.168.1.20:4433".to_string()]);
+        assert!(addr.addrs.iter().any(|a| a.is_relay()));
+        // 开关打开时 virtual_filter 为空，strip 不动任何地址。
+        let mut addr2 = EndpointAddr::new(id).with_ip_addr("10.144.144.11:4433".parse().unwrap());
+        strip_virtual_addrs(&mut addr2, &[]);
+        assert_eq!(addr2.ip_addrs().count(), 1);
     }
 }
