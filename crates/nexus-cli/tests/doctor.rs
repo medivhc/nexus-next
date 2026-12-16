@@ -30,7 +30,7 @@ scenario! {
         assert_eq!(out.stderr, "");
 
         let v = json(&out.stdout);
-        assert_eq!(v["schema"], 2, "{v}");
+        assert_eq!(v["schema"], 3, "{v}");
         assert_eq!(v["overall"], "ok", "{v}");
 
         let checks = v["checks"].as_array().expect("checks 应当是数组");
@@ -64,7 +64,7 @@ scenario! {
         assert_eq!(out.stderr, "");
 
         let v = json(&out.stdout);
-        assert_eq!(v["schema"], 2, "{v}");
+        assert_eq!(v["schema"], 3, "{v}");
         assert_eq!(v["overall"], "fail", "{v}");
 
         let checks = v["checks"].as_array().expect("checks 应当是数组");
