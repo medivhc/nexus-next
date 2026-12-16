@@ -1469,7 +1469,7 @@ pub fn normalize_rule_type(raw: &str) -> String {
             out.extend(ch.to_uppercase());
         }
     }
-    out.replace("IP-CIDR", "IP-CIDR").replace("GEO-IP", "GEOIP").replace("GEO-SITE", "GEOSITE")
+    out.replace("IPCIDR6", "IP-CIDR6").replace("IPCIDR", "IP-CIDR").replace("GEO-IP", "GEOIP").replace("GEO-SITE", "GEOSITE")
 }
 
 fn truncate_chars(text: &str, max: usize) -> String {
@@ -1529,7 +1529,10 @@ fn parse_connection(item: &Value, now_ms: u64) -> Option<(String, FlowDecision)>
         .and_then(Value::as_str)
         .unwrap_or("tcp")
         .to_ascii_lowercase();
-    let chain: Vec<String> = item
+    // clash-rs /connections 的 chains 是叶子在前（真实样本：嵌套组为
+    // ["node-a", "Proxy", "Nested"]，2026-12-16 InstaBox box 验证 M1）；
+    // 内部 FlowDecision.chain 约定组在前、节点在末端，与域名测试 chain 一致，故反转。
+    let mut chain: Vec<String> = item
         .get("chains")
         .and_then(Value::as_array)
         .map(|arr| {
@@ -1541,6 +1544,7 @@ fn parse_connection(item: &Value, now_ms: u64) -> Option<(String, FlowDecision)>
                 .collect()
         })
         .unwrap_or_default();
+    chain.reverse();
     let at_ms = item
         .get("start")
         .and_then(Value::as_str)
@@ -3350,7 +3354,7 @@ mod tests {
     fn hits_diff_records_new_and_completes_closed() {
         // covers: R190
         let first = json!({ "connections": [
-            conn("a", "www.example.com", "DomainSuffix", "example.com", &["节点选择", "香港 01"], 10, 20),
+            conn("a", "www.example.com", "DomainSuffix", "example.com", &["香港 01", "节点选择"], 10, 20),
             conn("b", "cdn.test", "Match", "", &["DIRECT"], 1, 2),
         ]});
         let (prev, diff) = diff_connections(&HashMap::new(), &first, 1_000);
@@ -3358,11 +3362,15 @@ mod tests {
         assert!(diff.updates.is_empty());
         assert_eq!(diff.new[0].1.rule_type, "DOMAIN-SUFFIX");
         assert_eq!(diff.new[0].1.host, "www.example.com");
+        // /connections chains 叶子在前，内部 chain 组在前、节点在末端。
+        assert_eq!(diff.new[0].1.chain, ["节点选择", "香港 01"]);
+        assert_eq!(normalize_rule_type("IPCIDR"), "IP-CIDR");
+        assert_eq!(normalize_rule_type("IPCIDR6"), "IP-CIDR6");
 
         // 第二轮：a 流量增长，b 消失（关闭补全），c 新出现；两次采样间生灭的短连接漏采（采样边界）。
         let second = json!({ "connections": [
-            conn("a", "www.example.com", "DomainSuffix", "example.com", &["节点选择", "香港 01"], 30, 90),
-            conn("c", "ads.test", "DomainKeyword", "ads", &["广告拦截", "REJECT"], 0, 0),
+            conn("a", "www.example.com", "DomainSuffix", "example.com", &["香港 01", "节点选择"], 30, 90),
+            conn("c", "ads.test", "DomainKeyword", "ads", &["REJECT", "广告拦截"], 0, 0),
         ]});
         let (_prev, diff) = diff_connections(&prev, &second, 2_000);
         assert_eq!(diff.new.len(), 1);
@@ -3379,15 +3387,15 @@ mod tests {
         // covers: R190
         let mut store = HitsStore::new();
         let first = json!({ "connections": [
-            conn("a", "www.example.com", "DomainSuffix", "example.com", &["节点选择", "香港 01"], 10, 20),
-            conn("b", "www.example.com", "DomainSuffix", "example.com", &["节点选择", "香港 01"], 5, 5),
+            conn("a", "www.example.com", "DomainSuffix", "example.com", &["香港 01", "节点选择"], 10, 20),
+            conn("b", "www.example.com", "DomainSuffix", "example.com", &["香港 01", "节点选择"], 5, 5),
             conn("c", "cdn.test", "Match", "", &["DIRECT"], 1, 2),
-            conn("d", "ads.test", "DomainKeyword", "ads", &["广告拦截", "REJECT"], 0, 0),
+            conn("d", "ads.test", "DomainKeyword", "ads", &["REJECT", "广告拦截"], 0, 0),
         ]});
         let (prev, diff) = diff_connections(&HashMap::new(), &first, 1_000);
         store.apply_diff(diff);
         let second = json!({ "connections": [
-            conn("a", "www.example.com", "DomainSuffix", "example.com", &["节点选择", "香港 01"], 30, 90),
+            conn("a", "www.example.com", "DomainSuffix", "example.com", &["香港 01", "节点选择"], 30, 90),
         ]});
         let (_prev, diff) = diff_connections(&prev, &second, 2_000);
         store.apply_diff(diff);
