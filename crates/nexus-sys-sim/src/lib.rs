@@ -287,18 +287,54 @@ impl System for SimSystem {
     }
 
     fn cas_put(&self, hash: &[u8; 32], bytes: &[u8]) -> io::Result<()> {
-        self.disk.0.borrow_mut().entry(cas_key(hash)).or_insert_with(|| bytes.to_vec());
+        let now = self.clock.now().0;
+        let mut disk = self.disk.0.borrow_mut();
+        if !disk.contains_key(&cas_key(hash)) {
+            disk.insert(cas_key(hash), bytes.to_vec());
+            disk.insert(cas_time_key(hash), now.to_le_bytes().to_vec());
+        }
         Ok(())
     }
 
     fn cas_has(&self, hash: &[u8; 32]) -> io::Result<bool> {
         Ok(self.disk.0.borrow().contains_key(&cas_key(hash)))
     }
+
+    fn cas_delete(&self, hash: &[u8; 32]) -> io::Result<()> {
+        let mut disk = self.disk.0.borrow_mut();
+        disk.remove(&cas_key(hash));
+        disk.remove(&cas_time_key(hash));
+        Ok(())
+    }
+
+    fn cas_list(&self) -> io::Result<Vec<nexus_sys::CasObject>> {
+        let disk = self.disk.0.borrow();
+        let mut out = Vec::new();
+        for (key, bytes) in disk.range("cas:".to_string().."cas;".to_string()) {
+            let hex = &key["cas:".len()..];
+            let mut hash = [0u8; 32];
+            for (i, b) in hash.iter_mut().enumerate() {
+                *b = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).expect("仿真对象的键是十六进制");
+            }
+            let modified = disk
+                .get(&cas_time_key(&hash))
+                .and_then(|t| <[u8; 8]>::try_from(t.as_slice()).ok())
+                .map_or(0, u64::from_le_bytes);
+            out.push(nexus_sys::CasObject { hash, size: bytes.len() as u64, modified: Timestamp(modified) });
+        }
+        Ok(out)
+    }
 }
 
 fn cas_key(hash: &[u8; 32]) -> String {
     let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
     format!("cas:{hex}")
+}
+
+/// 对象的写入时间单独记一条（不和 `cas:` 前缀混在一起）。
+fn cas_time_key(hash: &[u8; 32]) -> String {
+    let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+    format!("casmt:{hex}")
 }
 
 // ---------------------------------------------------------------- 仿真的进程
@@ -992,6 +1028,12 @@ mod tests {
     fn logs_rotate_at_the_limit() {
         let sys = SimSystem::new(SimDisk::default(), 1, SimClock::default());
         nexus_sys::check_log_rotation(&sys);
+    }
+
+    #[test]
+    fn cas_objects_can_be_listed_and_deleted() {
+        let sys = SimSystem::new(SimDisk::default(), 1, SimClock::default());
+        nexus_sys::check_cas_delete_and_list(&sys);
     }
 
     #[test]
