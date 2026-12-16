@@ -17,8 +17,8 @@ class Plan:
     full: bool = False
     compat: bool = False
     web: bool = False
-    # M11.3：在 macOS 和 Windows 的 runner 上编译并跑 tools/platform_check.py（代替真机）。
-    # 和 compat 一样只看会进 nexus 二进制的改动；macOS 的 runner 按 10 倍计时，文档和网页改动不跑。
+    # M11.3：在 Windows runner 上编译并跑 tools/platform_check.py（代替真机）。
+    # 和 compat 一样只看会进 nexus 二进制的改动；文档和网页改动不跑。
     platforms: bool = False
 
 

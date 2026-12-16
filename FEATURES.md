@@ -784,6 +784,9 @@
 ## 平台
 
 ### R81 macOS 版本
+
+当前暂停支持 macOS：下述内容是历史交付记录，新版本不跑 macOS CI、不提供 macOS 发布包。
+
 - 状态：已实现（M11.3：在 GitHub 的 macOS、Windows runner 上验证，没有真机）
 - 发布时同时有 macOS 的预编译版本（Apple 芯片和 Intel 各一个 `.tar.gz`），在 macOS 上编译、在 macOS 上检查过能运行。
 - 常驻程序、加入网络、终端（`ssh`、`exec`、`session`）、服务（`publish`、`connect`、`run --use`）、工作区同步、
@@ -924,7 +927,7 @@
 ### R158 无头主机的本机网页管理入口 `nexus ui`
 - 状态：已实现（安全红线由真实二进制端到端测试覆盖 `PASS(real)`：错误令牌、令牌重用、错误 Host、错误/缺失 Origin、伪造会话、非回环监听、agent 身份；产品路径 `PASS(real)`。远程经 `ssh -L` 访问未在真实远程主机上验证 `NOT_RUN`；第四批起发布包附带页面文件，本地拼包检查 `PASS(real)`（`tools/check_release_layout.py`），发布工作流在 GitHub runner 上 `NOT_RUN`，见 [需求与验收](docs/feature-points/management-ui-completion.md)）
 - `nexus ui [--listen 127.0.0.1:端口] [--dir 页面目录]` 在本机回环地址上提供与桌面版相同的管理界面，供没有桌面环境或没装 Tauri 运行时的主机使用；选独立命令而不是 `daemon --ui`：界面进程按需启动、随终端结束，常驻程序不多一个监听端口。
-- Linux、macOS、Windows 发布包在 `nexus` 旁边附带构建好的页面目录 `management/`：解开后原地 `./nexus ui` 即可；按发布说明安装到 `<前缀>/bin` 与 `<前缀>/share/nexus/management` 后同样可用。页面查找顺序：`--dir`（只用它）、`NEXUS_UI_DIR`、可执行文件旁的 `../share/nexus/management`、`management`；找不到时退出码 107 并说明去哪里找。
+- Linux、Windows 发布包在 `nexus` 旁边附带构建好的页面目录 `management/`：解开后原地 `./nexus ui` 即可；按发布说明安装到 `<前缀>/bin` 与 `<前缀>/share/nexus/management` 后同样可用。页面查找顺序：`--dir`（只用它）、`NEXUS_UI_DIR`、可执行文件旁的 `../share/nexus/management`、`management`；找不到时退出码 107 并说明去哪里找。
 - 每次启动生成 256 位随机令牌，只在终端打印一次登录链接；链接用一次即失效，换成只在本进程内有效的会话 Cookie（HttpOnly、SameSite=Strict）；按 Ctrl-C 结束后会话随之失效。
 - 每个请求都校验 `Host` 必须是本入口的回环地址与端口（防 DNS 重绑定）；管理接口另外要求同源 `Origin` 与 JSON 请求体（防跨站请求伪造）；页面带严格 CSP、禁止被嵌入。只接受回环监听地址，非回环的对端连接直接断开。
 - 管理接口只经白名单 `management::Request`，只连本人控制入口；以 agent 身份（`--agent` / `NEXUS_AGENT`）运行时拒绝启动（退出码 105），agent 入口与 agent 凭据无法借此调用管理接口（R16）。在无头页面里「打开服务」提示改用 `nexus open`。

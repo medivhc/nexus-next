@@ -354,13 +354,8 @@ mod tests {
         let listener = bind(&path).await.unwrap();
         let before = std::fs::read(marker(&path)).unwrap();
         let server = tokio::spawn(async move {
-            loop {
-                match listener.accept().await {
-                    Ok(mut client) => {
-                        let _ = client.write_all(b"ok").await;
-                    }
-                    Err(_) => break,
-                }
+            while let Ok(mut client) = listener.accept().await {
+                let _ = client.write_all(b"ok").await;
             }
         });
         let err = bind(&path).await.err().expect("second bind must be refused");

@@ -7,7 +7,8 @@
 > 验证记录：2026-12-09 在 Linux x86_64 容器里用发布版 `v0.6.5` 原样执行了第 2–6 步的代码块：root 账号（`/usr/local`）建网、
 > 普通账号（`~/.local`）`join` 后由管理设备用短码批准（长码另测通过），`doctor` 为 `ok`、`exec` 互通，结果 `PASS(container)`；
 > 容器里没有 systemd，所以「交给服务管理器」只验证了失败回滚和后备分支，以及 `NEXUS_SERVICE_MANAGER_DRY_RUN=1` 下生成的 systemd 命令。
-> macOS、Windows、Android 的命令按发布包内容与源码核对，没有在真机上执行（`NOT_RUN`）。
+> 当前不支持 macOS，也不再发布 macOS 安装包。
+> Windows、Android 的命令按发布包内容与源码核对，没有在真机上执行（`NOT_RUN`）。
 
 ## 0. 规则（先读）
 
@@ -31,7 +32,7 @@
 
 ## 2. 探测现状（幂等：已装好的部分跳过）
 
-Linux / macOS：
+Linux：
 
 ```sh
 uname -s; uname -m
@@ -50,7 +51,7 @@ nexus status --json; echo "exit=$?"          # 常驻程序的状态
 
 ## 3. 下载、校验、安装
 
-### Linux / macOS
+### Linux
 
 整段在 `sh`（或 bash/zsh）里执行。默认装最新发布；要固定版本时先 `export NEXUS_TAG=v0.6.5`。
 root 装到 `/usr/local`，普通用户装到 `~/.local`（不需要 sudo，而且常驻程序能写这个目录，`nexus upgrade` 才能原地换二进制）。
@@ -64,8 +65,6 @@ VER="${TAG#v}"
 case "$(uname -s)-$(uname -m)" in
   Linux-x86_64|Linux-amd64)  PLAT=linux-x86_64 ;;
   Linux-aarch64|Linux-arm64) PLAT=linux-aarch64 ;;
-  Darwin-arm64)              PLAT=macos-aarch64 ;;
-  Darwin-x86_64)             PLAT=macos-x86_64 ;;
   *) echo "没有这个平台的预编译包：$(uname -s)-$(uname -m)" >&2; exit 2 ;;
 esac
 PKG="nexus-$VER-$PLAT"
@@ -81,7 +80,6 @@ install -m 0755 "$WORK/$PKG/nexus" "$PREFIX/bin/nexus"
 if [ -d "$WORK/$PKG/management" ]; then
   mkdir -p "$PREFIX/share/nexus" && rm -rf "$PREFIX/share/nexus/management" && cp -R "$WORK/$PKG/management" "$PREFIX/share/nexus/"
 fi
-if [ "$(uname -s)" = Darwin ]; then xattr -d com.apple.quarantine "$PREFIX/bin/nexus" 2>/dev/null || true; fi
 export PATH="$PREFIX/bin:$PATH"
 nexus --version
 ```
@@ -95,7 +93,6 @@ nexus --version
 | `grep` 无输出、脚本退出 | `SHA256SUMS` 里没有这个包：同上，核对文件名 |
 | `FAILED` / `checksum did NOT match` | **停止**，报告用户；删掉 `$WORK` 重新下载一次，仍不一致就不要安装 |
 | 平台不支持（退出码 2） | 只能从源码构建：`cargo build --release -p nexus-cli`（需要 Rust 1.85+），二进制在 `target/release/nexus` |
-| macOS 运行被系统拦截（「无法验证开发者」） | **【需要本人】** 在「系统设置 → 隐私与安全性」里点「仍要打开」；或由用户同意后执行上面的 `xattr` 命令 |
 
 `$PREFIX/bin` 不在 `PATH` 里时，后续命令写全路径（`$PREFIX/bin/nexus`），或请用户自己把它加进 shell 配置。服务定义里记录的是绝对路径，不受 `PATH` 影响。
 
@@ -140,7 +137,7 @@ NAME="${NEXUS_NAME:-$(hostname -s | tr 'A-Z' 'a-z' | tr -c 'a-z0-9\n_-' '-')}"
 echo "$NAME"
 ```
 
-### Linux / macOS
+### Linux
 
 优先交给系统服务管理器（开机/登录自启、崩溃自动拉起）；`install` 会立即启动常驻程序。
 root 用 `--system`，普通用户用 `--user`。`--replace` 让已经在前台跑着的 `nexus daemon` 退出后由服务接管（没有时无影响）。
@@ -150,7 +147,7 @@ if [ "$(id -u)" = 0 ]; then SCOPE=--system; else SCOPE=--user; fi
 if nexus daemon install $SCOPE --replace --name "$NAME" --json; then
   echo "supervised"
 else
-  # 没有可用的服务管理器（容器、没有 systemd 用户总线、macOS 没有图形登录会话等）：install 已自动回滚，改为后台运行
+  # 没有可用的服务管理器（容器、没有 systemd 用户总线等）：install 已自动回滚，改为后台运行
   LOG="${NEXUS_DATA_DIR:-$HOME/.local/share/nexus}"; mkdir -p "$LOG"
   nohup nexus daemon --name "$NAME" >> "$LOG/daemon.log" 2>&1 &
   echo "unsupervised"
@@ -167,7 +164,7 @@ nexus status --json
 | `install` 退出码 `104`，信息里有「已回滚」 | 服务管理器不可用，脚本已转后台运行；在最终报告里写明「未托管：重启后不会自动运行」 |
 | `install` 退出码 `106`（`daemon_running`） | 有一个前台常驻程序没能被替换：结束它（`kill <进程号>`，进程号在信息里）后重跑 |
 | `install` 的 JSON 里 `next_steps` 有 `loginctl enable-linger <账号>` | 用户级服务只在登录期间运行。无头服务器要常驻：**【需要本人】** 同意后执行（通常要 sudo） |
-| 60 秒后 `nexus status` 仍是 `101` | 看日志：服务时 `journalctl --user -u nexus -n 50`（`--system` 时去掉 `--user`），macOS 看数据目录下 `daemon.log`，后备分支看 `$LOG/daemon.log` |
+| 60 秒后 `nexus status` 仍是 `101` | 看日志：服务时 `journalctl --user -u nexus -n 50`（`--system` 时去掉 `--user`），后备分支看 `$LOG/daemon.log` |
 | 网络禁用 UDP（沙箱、部分公司网络） | 加 `--relay-only` 重新 `nexus daemon install $SCOPE --name "$NAME" --relay-only`（参数变化时会更新并重启） |
 
 `nexus daemon status --json` 显示托管方式、定义文件和记录的启动命令；只想看会生成什么时：
