@@ -2198,7 +2198,7 @@ pub struct StatusReport {
     pub role: Option<DeviceRole>,
     /// 节点自述的补充（R148）；离线、对方版本较旧或没回应时为 `None`。
     pub profile: Option<NodeProfile>,
-    /// 本机上次与这台设备成功通信的时间（R189）；从没联系上过、或本机时为 `None`。
+    /// 本机上次与这台设备成功通信的时间（R193）；从没联系上过、或本机时为 `None`。
     /// 只由本机常驻程序填写，不进节点间协议。注意本机控制通道是 postcard 顺序编码：
     /// 命令行与常驻程序版本不一致时这条回应可能解码失败，升级后需重启常驻程序
     /// （同 R148 `profile`；`nexus doctor` 会指出版本不一致）。
@@ -2500,7 +2500,7 @@ mod tests {
         })
     }
 
-    // covers: R189
+    // covers: R193
     #[test]
     fn status_report_last_seen_mixed_ctl_versions_fail_loudly() {
         // 本机控制通道是 postcard 顺序编码：StatusReport 末尾加 last_seen 后，

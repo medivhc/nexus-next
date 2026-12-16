@@ -59,7 +59,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
-/// `--json` 输出的结构版本。结构发生不兼容变化时递增（R189 加 `last_seen_ms` 递增到 3）。
+/// `--json` 输出的结构版本。结构发生不兼容变化时递增（R193 加 `last_seen_ms` 递增到 3）。
 pub const JSON_SCHEMA: u32 = 3;
 
 /// 服务名字的后缀：home 上的 web 是 web.home.internal。
@@ -6139,7 +6139,7 @@ fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
-/// 最后在线的相对说法（R189）：`刚刚` / `12 分钟前` / `3 小时前` / `3 天前`。
+/// 最后在线的相对说法（R193）：`刚刚` / `12 分钟前` / `3 小时前` / `3 天前`。
 /// 记录时间在未来（本机时钟回拨过）按「刚刚」算，不编造负数。
 fn last_seen_text(last_seen: Timestamp, now_ms: u64) -> String {
     let ago = now_ms.saturating_sub(last_seen.0);
@@ -6151,7 +6151,7 @@ fn last_seen_text(last_seen: Timestamp, now_ms: u64) -> String {
     }
 }
 
-/// 离线设备的状态说法（R189）：记过最后在线就带上相对时间，从没联系上过只说「离线」。
+/// 离线设备的状态说法（R193）：记过最后在线就带上相对时间，从没联系上过只说「离线」。
 fn offline_text(r: &StatusReport, now_ms: u64) -> String {
     match r.last_seen {
         Some(at) => format!("离线，最后在线 {}", last_seen_text(at, now_ms)),
@@ -6529,7 +6529,7 @@ mod tests {
         assert!(!text.lines().any(|l| l.starts_with("phone") && l.contains("同机")), "{text}");
     }
 
-    // covers: R189
+    // covers: R193
     #[test]
     fn list_shows_last_seen_for_offline_devices() {
         let now = 10 * 86_400_000u64;
@@ -6568,7 +6568,7 @@ mod tests {
         assert!(status_text_at(&entries[2].report, now).contains("  离线\n"));
     }
 
-    // covers: R189
+    // covers: R193
     #[test]
     fn last_seen_text_boundaries() {
         let now = 100 * 86_400_000u64;

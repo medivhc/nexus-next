@@ -1,4 +1,4 @@
-# 离线设备显示最后在线时间（R189）
+# 离线设备显示最后在线时间（R193）
 
 ## 背景
 
@@ -7,7 +7,7 @@
 
 ## 行为
 
-见 [FEATURES.md R189](../../FEATURES.md)。要点：
+见 [FEATURES.md R193](../../FEATURES.md)。要点：
 
 - 常驻程序记录与名册设备的成功通信：出站 RPC/长流（终端、执行、服务连接）
   收到回应（拒绝也算，对方活着；但探测 NodeInfo 被拒或对方自称是别的节点不算，
@@ -32,13 +32,13 @@
 
 | 编号 | 场景 | 期望 | 证据 |
 | --- | --- | --- | --- |
-| FP-R189-01 | 离线设备有 3 天前的记录 / 12 分钟前的记录 / 无记录 | 分别显示「离线，最后在线 3 天前」「离线，最后在线 12 分钟前」、光「离线」；在线设备不带最后在线 | `nexus-cli` 单测 `list_shows_last_seen_for_offline_devices` `PASS` |
-| FP-R189-02 | `--json` 输出 | 有记录的设备 `last_seen_ms` 为毫秒时间戳，无记录为 `null` | 同上 |
-| FP-R189-03 | 相对时间边界：59.999 秒 / 60 秒 / 59 分 59 秒 / 1 小时 / 23 小时 / 1 天 / 记录在未来 | 刚刚 / 1 分钟前 / 59 分钟前 / 1 小时前 / 23 小时前 / 1 天前 / 刚刚 | `nexus-cli` 单测 `last_seen_text_boundaries` `PASS` |
-| FP-R189-04 | 与名册设备成功通信后重启常驻程序 | 记录还在；名册外设备与本机不记 | `nexus-runtime` 单测 `last_seen_records_roster_peers_and_survives_restart` `PASS` |
-| FP-R189-05 | 每 30 秒持续通信两分钟；时钟回拨 | 落盘跟得上（重启读到至多旧一分钟）；记录不倒退 | `nexus-runtime` 单测 `last_seen_persist_throttle`、`last_seen_persists_under_continuous_contact` `PASS` |
-| FP-R189-06 | 旧格式（无 `last_seen`）的 List 回应被新代码解码 | 明确报错，不静默错位 | `nexus-wire` 单测 `status_report_last_seen_mixed_ctl_versions_fail_loudly` `PASS` |
-| FP-R189-07 | 真机网络里设备下线后 `nexus ls` | 显示下线前最后一次通信的相对时间 | `NOT_RUN`（待合并后真机验收） |
+| FP-R193-01 | 离线设备有 3 天前的记录 / 12 分钟前的记录 / 无记录 | 分别显示「离线，最后在线 3 天前」「离线，最后在线 12 分钟前」、光「离线」；在线设备不带最后在线 | `nexus-cli` 单测 `list_shows_last_seen_for_offline_devices` `PASS` |
+| FP-R193-02 | `--json` 输出 | 有记录的设备 `last_seen_ms` 为毫秒时间戳，无记录为 `null` | 同上 |
+| FP-R193-03 | 相对时间边界：59.999 秒 / 60 秒 / 59 分 59 秒 / 1 小时 / 23 小时 / 1 天 / 记录在未来 | 刚刚 / 1 分钟前 / 59 分钟前 / 1 小时前 / 23 小时前 / 1 天前 / 刚刚 | `nexus-cli` 单测 `last_seen_text_boundaries` `PASS` |
+| FP-R193-04 | 与名册设备成功通信后重启常驻程序 | 记录还在；名册外设备与本机不记 | `nexus-runtime` 单测 `last_seen_records_roster_peers_and_survives_restart` `PASS` |
+| FP-R193-05 | 每 30 秒持续通信两分钟；时钟回拨 | 落盘跟得上（重启读到至多旧一分钟）；记录不倒退 | `nexus-runtime` 单测 `last_seen_persist_throttle`、`last_seen_persists_under_continuous_contact` `PASS` |
+| FP-R193-06 | 旧格式（无 `last_seen`）的 List 回应被新代码解码 | 明确报错，不静默错位 | `nexus-wire` 单测 `status_report_last_seen_mixed_ctl_versions_fail_loudly` `PASS` |
+| FP-R193-07 | 真机网络里设备下线后 `nexus ls` | 显示下线前最后一次通信的相对时间 | `NOT_RUN`（待合并后真机验收） |
 
 ## 边界
 

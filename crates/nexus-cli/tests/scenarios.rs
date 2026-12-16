@@ -30,7 +30,7 @@ fn error_kind(stderr: &str) -> String {
 }
 
 // R148 加了 capabilities、host、profile_observed_at_ms（只增不改，schema 不变）；
-// R189 加了 last_seen_ms，JSON_SCHEMA 递增到 3。
+// R193 加了 last_seen_ms，JSON_SCHEMA 递增到 3。
 const STATUS_KEYS: [&str; 15] = [
     "capabilities", "host", "last_seen_ms", "name", "node_id", "online", "path", "profile_observed_at_ms", "role", "roster_version", "rtt_ms",
     "schema", "started_at_ms", "uptime_ms", "version",
