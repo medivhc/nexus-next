@@ -118,6 +118,10 @@ struct CachedRpcConnection {
     generation: u64,
 }
 
+/// 虚拟网段缓存（R189）：（扫描时刻，本机虚拟地址，虚拟网段）。
+type VirtualNetsCache =
+    RefCell<Option<(std::time::Instant, Vec<std::net::IpAddr>, Vec<(std::net::IpAddr, u8)>)>>;
+
 pub struct IrohTransport {
     ep: Endpoint,
     me: NodeId,
@@ -147,7 +151,7 @@ pub struct IrohTransport {
     /// 虚拟网段缓存（R189）：接口扫描读 sysfs，5 秒内复用。
     /// 内容是（本机虚拟地址，虚拟网段）。
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    virtual_nets_cache: RefCell<Option<(std::time::Instant, Vec<std::net::IpAddr>, Vec<(std::net::IpAddr, u8)>)>>,
+    virtual_nets_cache: VirtualNetsCache,
     /// 测试升级后连不上网络时的回滚（M7.3，`NEXUS_TEST_NO_NETWORK`）：端点照常建，但不连任何设备、不接受任何连接。
     offline: bool,
     scheduling: bool,
