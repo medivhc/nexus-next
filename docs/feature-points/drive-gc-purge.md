@@ -22,7 +22,7 @@ Drive 的内容按哈希保存，提交不可变。原来没有任何回收：`n
   - 提交和目录结构不变，所以提交号不变、其他设备不需要合并。读到已清除的版本时说明「这个版本的内容已经清除」。
   - 其他设备 `nexus drive sync` 时跟着删掉；之后取对象、推送、`verify` 都跳过已清除的对象，存储设备也不再收下它们。
 - gc、purge 都是管理操作，agent 不能执行。
-- 设备间协议 19.30 新增 `DrivePurge`、`DrivePurgedList`（见 docs/protocol.md）。
+- 设备间协议 19.31 新增 `DrivePurge`、`DrivePurgedList`（见 docs/protocol.md）。
 
 ## 验收（Given / When / Then）
 
@@ -48,5 +48,5 @@ Drive 的内容按哈希保存，提交不可变。原来没有任何回收：`n
 ## 测试结果
 
 - `PASS(sim)`、`PASS(real)`：`cargo test -p nexus-cli --test drive_gc`（6 个，含真实后端里检查数据目录）。
-- 回归：`cargo test -p nexus-cli --test drive --test drive_sync --test drive_durable`、`cargo test -p nexus-wire`（含 19.30 fixtures）、`cargo test -p nexus-runtime --lib` 都通过；`python3 tools/check.py` 与 `--self-test` 通过；`clippy --all-targets -D warnings` 无警告。
+- 回归：`cargo test -p nexus-cli --test drive --test drive_sync --test drive_durable`、`cargo test -p nexus-wire`（含 19.31 fixtures）、`cargo test -p nexus-runtime --lib` 都通过；`python3 tools/check.py` 与 `--self-test` 通过；`clippy --all-targets -D warnings` 无警告。
 - `NOT_RUN`：wasm32 编译检查（本机没装目标，等 CI）。

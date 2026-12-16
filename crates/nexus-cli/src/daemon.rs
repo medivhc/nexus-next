@@ -11,6 +11,8 @@ use nexus_wire::{CtlHello, CtlRequest, CtlResponse, ErrorCode, Input, WireError}
 use std::time::Duration;
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 
@@ -440,24 +442,38 @@ async fn run_inner(
         Some(listener)
     };
 
+    // 统一的 shutdown token：所有独立 spawn 任务（accept 循环、beacon、confirm_upgrade 等）
+    // 都监听它，daemon 主循环 select! 退出时触发它。避免 spawn 任务在进程生命周期内无差别泄漏。
+    // tokio 1.x 的 Notify 没有同步 is_notified()，所以搭配 AtomicBool 做循环头快速检查。
+    let shutdown_notify = Arc::new(tokio::sync::Notify::new());
+    let shutdown_flag = Arc::new(AtomicBool::new(false));
+
     if let Some(listener) = proxy {
         let entry = node.proxy_entry();
         if let Ok(a) = listener.local_addr() {
             eprintln!("nexus daemon: 统一入口 {a}（SOCKS5 / HTTP 代理）");
             node.add_listener("unified_entry", &a.to_string(), &["socks5", "http"]);
         }
+        let shutdown_notify = shutdown_notify.clone();
+        let shutdown_flag = shutdown_flag.clone();
         tokio::spawn(async move {
             loop {
-                match listener.accept().await {
-                    Ok((stream, _)) => {
-                        let _ = stream.set_nodelay(true);
-                        if entry.send(Box::new(stream)).is_err() {
-                            return;
+                if shutdown_flag.load(Ordering::Acquire) { return; }
+                tokio::select! {
+                    _ = shutdown_notify.notified() => return,
+                    result = listener.accept() => {
+                        match result {
+                            Ok((stream, _)) => {
+                                let _ = stream.set_nodelay(true);
+                                if entry.send(Box::new(stream)).is_err() {
+                                    return;
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("nexus daemon: 统一入口 accept 出错：{e}");
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                            }
                         }
-                    }
-                    Err(e) => {
-                        eprintln!("nexus daemon: 统一入口 accept 出错：{e}");
-                        tokio::time::sleep(Duration::from_millis(50)).await;
                     }
                 }
             }
@@ -474,50 +490,77 @@ async fn run_inner(
     ));
     let ask_tx = tx.clone();
     // 刚升级过（M7.3）：确认新版本连得上网络，连不上就换回。
+    // confirm_upgrade 生命周期较短、自己会检查 daemon 是否还活着，不绑定 shutdown。
     tokio::spawn(confirm_upgrade(data_dir.to_path_buf(), tx.clone(), reexec_tx.clone()));
     // 主循环卡死看门狗（#174）：自检连续答不上就退出进程，让服务管理器重新拉起，而不是活着却不应答。
     stall::start(tx.clone());
     let owner_dir = data_dir.to_path_buf();
     let owner_reexec = reexec_tx.clone();
     let owner_tx = tx.clone();
-    tokio::spawn(async move {
-        loop {
-            match listener.accept().await {
-                Ok(stream) => {
-                    tokio::spawn(serve_ctl(stream, owner_tx.clone(), false, Some(owner_dir.clone()), Some(owner_reexec.clone())));
-                }
-                Err(e) => {
-                    eprintln!("nexus daemon: 控制入口 accept 出错：{e}");
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            }
-        }
-    });
-    if let Some(mut agent_listener) = agent_listener {
-        let agent_tx = tx.clone();
+    {
+        let shutdown_notify = shutdown_notify.clone();
+        let shutdown_flag = shutdown_flag.clone();
         tokio::spawn(async move {
             loop {
-                match agent_listener.accept().await {
-                    Ok(stream) => {
-                        tokio::spawn(serve_ctl(stream, agent_tx.clone(), true, None, None));
-                    }
-                    Err(e) => {
-                        eprintln!("nexus daemon: agent 入口 accept 出错：{e}");
-                        tokio::time::sleep(Duration::from_millis(50)).await;
+                if shutdown_flag.load(Ordering::Acquire) { return; }
+                tokio::select! {
+                    _ = shutdown_notify.notified() => return,
+                    result = listener.accept() => {
+                        match result {
+                            Ok(stream) => {
+                                tokio::spawn(serve_ctl(stream, owner_tx.clone(), false, Some(owner_dir.clone()), Some(owner_reexec.clone())));
+                            }
+                            Err(e) => {
+                                eprintln!("nexus daemon: 控制入口 accept 出错：{e}");
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                            }
+                        }
                     }
                 }
             }
         });
+    }
+    if let Some(mut agent_listener) = agent_listener {
+        let agent_tx = tx.clone();
+        {
+            let shutdown_notify = shutdown_notify.clone();
+            let shutdown_flag = shutdown_flag.clone();
+            tokio::spawn(async move {
+                loop {
+                    if shutdown_flag.load(Ordering::Acquire) { return; }
+                    tokio::select! {
+                        _ = shutdown_notify.notified() => return,
+                        result = agent_listener.accept() => {
+                            match result {
+                                Ok(stream) => {
+                                    tokio::spawn(serve_ctl(stream, agent_tx.clone(), true, None, None));
+                                }
+                                Err(e) => {
+                                    eprintln!("nexus daemon: agent 入口 accept 出错：{e}");
+                                    tokio::time::sleep(Duration::from_millis(50)).await;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
     }
 
     // LAN Gateway 的局域网广播（R135）：只在网关打开时广播（daemon --gateway 或 nexus gateway on）。
     {
         let beacon_tx = ask_tx.clone();
         let beacon_name = name.clone();
+        let shutdown_notify = shutdown_notify.clone();
+        let shutdown_flag = shutdown_flag.clone();
         tokio::spawn(async move {
             let mut sock = None;
             loop {
-                tokio::time::sleep(crate::gateway_beacon::EVERY_BEACON).await;
+                if shutdown_flag.load(Ordering::Acquire) { return; }
+                tokio::select! {
+                    _ = tokio::time::sleep(crate::gateway_beacon::EVERY_BEACON) => {}
+                    _ = shutdown_notify.notified() => return,
+                }
                 let req = CtlRequest::Connectivity(nexus_wire::connectivity::ConnectivityCtl::GatewayTicket);
                 let Some(CtlResponse::Connectivity(nexus_wire::connectivity::ConnectivityCtlResponse::GatewayTicket {
                     ticket,
@@ -546,6 +589,9 @@ async fn run_inner(
         }
         _ = stop => Ok(()),
     };
+    // 通知所有独立 spawn 任务尽快退出，让下次重启时没有残留。
+    shutdown_flag.store(true, Ordering::SeqCst);
+    shutdown_notify.notify_waiters();
     nexus_fabric::diag::emit(
         "daemon.stop",
         nexus_fabric::diag::json!({
