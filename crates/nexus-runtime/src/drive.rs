@@ -20,7 +20,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io;
 
+mod autosync;
+mod review;
+
+
 pub(crate) const KEY_DRIVE: &str = "drive-v2";
+/// 冲突记录（R213）单独保存：工作区 → 冲突。
+pub(crate) const KEY_CONFLICTS: &str = "drive-conflicts-v1";
+/// 关掉了自动同步（R210）时保存 `true`。
+pub(crate) const KEY_AUTOSYNC_OFF: &str = "drive-autosync-off-v1";
 /// 预读清单单独保存：工作区 → 名字 → 文件（按第一次读到的顺序）。
 pub(crate) const KEY_PROFILES: &str = "drive-profiles-v1";
 
@@ -52,6 +60,15 @@ pub(crate) struct DriveState {
     /// 工作区 → 正在记录的清单（不保存：重启后不再记录）。
     #[serde(skip)]
     pub recording: BTreeMap<String, Recording>,
+    /// 工作区 → 本机记下的冲突（R213）。
+    #[serde(skip)]
+    pub conflicts: BTreeMap<String, Vec<review::ConflictRecord>>,
+    /// 关掉了自动同步（R210）。
+    #[serde(skip)]
+    pub autosync_off: bool,
+    /// 工作区 → 最近一次自动同步的结果（不保存）。
+    #[serde(skip)]
+    pub autosync_last: BTreeMap<String, nexus_wire::DriveAutoSyncState>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -68,6 +85,8 @@ impl DriveState {
     pub fn load<S: System>(sys: &S) -> io::Result<Self> {
         let mut state: Self = load(sys, KEY_DRIVE)?.unwrap_or_default();
         state.profiles = load(sys, KEY_PROFILES)?.unwrap_or_default();
+        state.conflicts = load(sys, KEY_CONFLICTS)?.unwrap_or_default();
+        state.autosync_off = load(sys, KEY_AUTOSYNC_OFF)?.unwrap_or(false);
         Ok(state)
     }
 }
@@ -173,6 +192,13 @@ impl<T: Transport, S: System> Node<T, S> {
             DriveRequest::Status { ws } => self.drive_status(&ws),
             DriveRequest::Commit { ws, message } => self.drive_commit(&ws, message).await,
             DriveRequest::Log { ws } => self.drive_log(&ws),
+            DriveRequest::Conflicts { ws } => self.drive_conflicts(&ws).map(DriveResponse::Conflicts),
+            DriveRequest::Resolve { path, keep } => self.drive_resolve(&path, &keep),
+            DriveRequest::Diff { path, from, to, with } => {
+                self.drive_diff(&path, from.as_deref(), to.as_deref(), with.as_deref()).await.map(DriveResponse::Diff)
+            }
+            DriveRequest::Restore { path, at } => self.drive_restore(&path, &at),
+            DriveRequest::AutoSync { on } => self.drive_autosync(on).map(DriveResponse::AutoSync),
         };
         let resp = match result {
             Ok(r) => CtlResponse::Drive(r),
@@ -294,6 +320,11 @@ impl<T: Transport, S: System> Node<T, S> {
 
     /// 在提交历史里按前缀找提交（从头沿父提交往回走）。
     fn find_commit(&self, ws: &WsState, prefix: &str) -> Result<Commit, WireError> {
+        self.find_commit_hash(ws, prefix).map(|(_, c)| c)
+    }
+
+    /// 同 [`Self::find_commit`]，同时给出完整的提交号。
+    fn find_commit_hash(&self, ws: &WsState, prefix: &str) -> Result<(Hash, Commit), WireError> {
         let prefix = prefix.to_ascii_lowercase();
         if prefix.len() < MIN_PREFIX || !prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(err(ErrorCode::InvalidInput, format!("提交号至少写 {MIN_PREFIX} 个十六进制字符：{prefix}")));
@@ -302,7 +333,7 @@ impl<T: Transport, S: System> Node<T, S> {
         let all = history::ancestors(&|h: &Hash| self.commit(*h).ok(), head)
             .map_err(|h| internal(format!("本机缺少提交 {}", h.short())))?;
         match all.into_iter().find(|h| h.to_string().starts_with(&prefix)) {
-            Some(h) => self.commit(h),
+            Some(h) => Ok((h, self.commit(h)?)),
             None => Err(err(ErrorCode::NotFound, format!("没有提交 {prefix}"))),
         }
     }
@@ -525,15 +556,21 @@ impl<T: Transport, S: System> Node<T, S> {
         Ok(DriveResponse::Committed { commit: h.to_string(), sync })
     }
 
+    /// 全部历史（R214）：合并进来的那条线也列出，子提交总在父提交前面。
     fn drive_log(&self, name: &str) -> Result<DriveResponse, WireError> {
         let ws = self.ws(name)?;
-        let mut out = Vec::new();
-        let mut next = ws.head;
-        while let Some(h) = next {
-            let c = self.commit(h)?;
-            next = c.parents.first().copied();
-            out.push(DriveCommitInfo { commit: h.to_string(), message: c.message, device: c.device, time_ms: c.time_ms });
-        }
+        let Some(head) = ws.head else { return Ok(DriveResponse::Log(Vec::new())) };
+        let all = history::log(&|h: &Hash| self.commit(*h).ok(), head).map_err(|h| internal(format!("本机缺少提交 {}", h.short())))?;
+        let out = all
+            .into_iter()
+            .map(|(h, c)| DriveCommitInfo {
+                commit: h.to_string(),
+                parents: c.parents.iter().map(Hash::to_string).collect(),
+                message: c.message,
+                device: c.device,
+                time_ms: c.time_ms,
+            })
+            .collect();
         Ok(DriveResponse::Log(out))
     }
 }
@@ -549,13 +586,21 @@ impl<T: Transport, S: System> Node<T, S> {
         }
         let ws_of = |p: &str| p.split_once(':').map_or(p.to_string(), |(w, _)| w.to_string());
         match req {
-            DriveRequest::Create { .. } | DriveRequest::Serve { .. } => Err(err(ErrorCode::Denied, "agent 不能执行管理操作")),
+            DriveRequest::Create { .. } | DriveRequest::Serve { .. } | DriveRequest::AutoSync { .. } => {
+                Err(err(ErrorCode::Denied, "agent 不能执行管理操作"))
+            }
             DriveRequest::List => Ok(()),
             DriveRequest::Ls { path, .. } | DriveRequest::Cat { path, .. } | DriveRequest::Where { path } => {
                 self.drive_agent_may(agent, &ws_of(path), false).await
             }
-            DriveRequest::Status { ws } | DriveRequest::Log { ws } | DriveRequest::Stamp { ws } | DriveRequest::Prefetch { ws, .. } => {
-                self.drive_agent_may(agent, ws, false).await
+            DriveRequest::Status { ws }
+            | DriveRequest::Log { ws }
+            | DriveRequest::Stamp { ws }
+            | DriveRequest::Prefetch { ws, .. }
+            | DriveRequest::Conflicts { ws } => self.drive_agent_may(agent, ws, false).await,
+            DriveRequest::Diff { path, .. } => self.drive_agent_may(agent, &ws_of(path), false).await,
+            DriveRequest::Resolve { path, .. } | DriveRequest::Restore { path, .. } => {
+                self.drive_agent_may(agent, &ws_of(path), true).await
             }
             DriveRequest::Record { ws, .. } => self.drive_agent_may(agent, ws, true).await,
             DriveRequest::Put { path, .. }
@@ -772,18 +817,22 @@ impl<T: Transport, S: System> Node<T, S> {
         };
         self.fetch_structure(name, remote).await?;
         self.update_ws(name, |w| w.remote = Some(remote))?;
+        let pulled = |n: usize| {
+            let msg = if n == 0 {
+                String::new()
+            } else {
+                format!("{n} 个文件本机未提交的改动和取回的提交都改了：本机的版本保留，取回的另存为 .conflict-*（nexus drive conflicts {name}）")
+            };
+            report("pulled", Some(remote), Some(remote), &msg)
+        };
         let Some(local) = ws.head else {
-            self.fast_forward(name, remote)?;
-            return Ok(report("pulled", Some(remote), Some(remote), ""));
+            return Ok(pulled(self.fast_forward(name, ws.head, remote)?));
         };
         let get = |h: &Hash| self.commit(*h).ok();
         match history::relation(&get, local, remote).map_err(|h| internal(format!("本机缺少提交 {}", h.short())))? {
             Relation::Same => Ok(report("same", Some(local), Some(remote), "")),
             Relation::Ahead => Ok(self.push(name).await),
-            Relation::Behind => {
-                self.fast_forward(name, remote)?;
-                Ok(report("pulled", Some(remote), Some(remote), ""))
-            }
+            Relation::Behind => Ok(pulled(self.fast_forward(name, ws.head, remote)?)),
             Relation::Diverged { .. } => Ok(report(
                 "diverged",
                 Some(local),
@@ -793,30 +842,36 @@ impl<T: Transport, S: System> Node<T, S> {
         }
     }
 
-    /// 头快进到 `to`；本机有未提交的改动时把它们带到新的头上（冲突时拒绝）。
-    fn fast_forward(&self, name: &str, to: Hash) -> Result<(), WireError> {
+    /// 头快进到 `to`；本机有未提交的改动时把它们带到新的头上。两边都改了的文件（R213）留本机未提交的版本，
+    /// 同步来的版本另存为 `<文件>.conflict-<设备>`，记进冲突列表，不拒绝同步。
+    ///
+    /// `from` 是开始同步时本机的头：等待存储设备期间本机又有了新提交（自动同步和手动提交同时发生）时不快进，
+    /// 免得丢掉那次提交；下一次同步再来。
+    fn fast_forward(&self, name: &str, from: Option<Hash>, to: Hash) -> Result<usize, WireError> {
         let ws = self.ws(name)?;
-        let new_tree = self.commit(to)?.tree;
+        if ws.head != from {
+            return Err(err(ErrorCode::InvalidState, "同步期间本机有了新的提交：请再同步一次"));
+        }
+        let target = self.commit(to)?;
+        let new_tree = target.tree;
         let old_tree = self.head_tree(&ws)?;
+        let mut conflicts = Vec::new();
         let work = if Some(ws.work) == old_tree || (old_tree.is_none() && self.changes(&ws)?.is_empty()) {
             new_tree
         } else {
             let mut cas = Cas::new(&self.system);
-            let (merged, conflicts) = tree::merge(&mut cas, old_tree, ws.work, new_tree, "remote")
+            let (merged, found) = tree::merge_detailed(&mut cas, old_tree, ws.work, new_tree, &target.device)
                 .map_err(|e| internal(format!("{e:?}")))?;
-            if !conflicts.is_empty() {
-                return Err(err(
-                    ErrorCode::InvalidState,
-                    format!("本机未提交的改动和同步来的修改冲突（{}）：先提交本机的改动再同步", conflicts.join("、")),
-                ));
-            }
             cas.finish()?;
+            conflicts = found;
             merged
         };
         self.update_ws(name, |w| {
             w.head = Some(to);
             w.work = work;
-        })
+        })?;
+        self.record_conflicts(name, &conflicts, &target.device, to, "sync")?;
+        Ok(conflicts.len())
     }
 
     async fn drive_merge(&self, name: &str) -> Result<DriveResponse, WireError> {
@@ -836,7 +891,7 @@ impl<T: Transport, S: System> Node<T, S> {
         let base_tree = base.map(|b| self.commit(b).map(|c| c.tree)).transpose()?;
         let ours_tree = self.commit(local)?.tree;
         let mut cas = Cas::new(&self.system);
-        let (merged, conflicts) = tree::merge(&mut cas, base_tree, ours_tree, theirs.tree, &theirs.device)
+        let (merged, found) = tree::merge_detailed(&mut cas, base_tree, ours_tree, theirs.tree, &theirs.device)
             .map_err(|e| match e {
                 DriveError::Missing(_) => err(ErrorCode::Unreachable, "合并需要的目录结构不在本机：先同步"),
                 e => internal(format!("{e:?}")),
@@ -854,7 +909,9 @@ impl<T: Transport, S: System> Node<T, S> {
             w.head = Some(h);
             w.work = merged;
         })?;
+        self.record_conflicts(name, &found, &theirs.device, h, "merge")?;
         let sync = self.push(name).await;
+        let conflicts = found.into_iter().map(|c| c.path).collect();
         Ok(DriveResponse::Merged { commit: h.to_string(), conflicts, sync })
     }
 

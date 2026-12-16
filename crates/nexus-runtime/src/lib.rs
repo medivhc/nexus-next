@@ -1104,6 +1104,7 @@ impl<T: Transport, S: System> Node<T, S> {
         self.adopt_sessions().await;
         let mut tasks: FuturesUnordered<Task<'_>> = FuturesUnordered::new();
         tasks.push(Box::pin(self.follow_anchor()));
+        tasks.push(Box::pin(self.follow_drive_autosync()));
         tasks.push(Box::pin(self.follow_connectivity()));
         tasks.push(Box::pin(self.follow_managed_publications()));
         tasks.push(Box::pin(self.follow_enrollment()));

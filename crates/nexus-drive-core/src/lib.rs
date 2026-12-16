@@ -234,6 +234,8 @@ impl Commit {
     }
 }
 
+pub mod textdiff;
+
 /// 提交历史。
 pub mod history {
     use super::{Commit, Hash};
@@ -290,6 +292,40 @@ pub mod history {
             queue.extend(get(&h).ok_or(h)?.parents);
         }
         Ok(Relation::Diverged { base: None })
+    }
+
+    /// 从 `head` 能到达的全部提交，新的在前（R214）：一个提交总排在它的所有父提交前面；
+    /// 同时可以排的几个里先排时间新的。合并进来的两条线都在里面。
+    pub fn log(get: &impl Fn(&Hash) -> Option<Commit>, head: Hash) -> Result<Vec<(Hash, Commit)>, Hash> {
+        use std::collections::BTreeMap;
+        let all = ancestors(get, head)?;
+        let mut commits: BTreeMap<Hash, Commit> = BTreeMap::new();
+        for h in &all {
+            commits.insert(*h, get(h).ok_or(*h)?);
+        }
+        // 还有几个子提交没排出来。
+        let mut pending: BTreeMap<Hash, usize> = all.iter().map(|h| (*h, 0)).collect();
+        for c in commits.values() {
+            for p in &c.parents {
+                *pending.entry(*p).or_default() += 1;
+            }
+        }
+        let mut ready: BTreeSet<(u64, Hash)> = BTreeSet::new();
+        ready.insert((commits[&head].time_ms, head));
+        let mut out = Vec::with_capacity(commits.len());
+        while let Some(&(t, h)) = ready.iter().next_back() {
+            ready.remove(&(t, h));
+            let c = commits[&h].clone();
+            for p in &c.parents {
+                let n = pending.get_mut(p).expect("父提交在祖先里");
+                *n -= 1;
+                if *n == 0 {
+                    ready.insert((commits[p].time_ms, *p));
+                }
+            }
+            out.push((h, c));
+        }
+        Ok(out)
     }
 }
 
@@ -491,6 +527,19 @@ pub mod tree {
     /// `<路径>.conflict-<label>`（一边删除、另一边修改时同样）。返回合并后的根和冲突的路径。
     /// 空目录（M11.5）和文件一样参与三方合并：一边新建或删掉的空目录照办；放进了文件的目录随文件存在。
     pub fn merge(store: &mut impl Store, base: Option<Hash>, ours: Hash, theirs: Hash, label: &str) -> Result<(Hash, Vec<String>), DriveError> {
+        let (root, conflicts) = merge_detailed(store, base, ours, theirs, label)?;
+        Ok((root, conflicts.into_iter().map(|c| c.path).collect()))
+    }
+
+    /// 合并时的一处冲突：`path` 保留本机的版本，对方的版本另存在 `copy`（对方删除了这个文件时为空）。
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Conflict {
+        pub path: String,
+        pub copy: Option<String>,
+    }
+
+    /// 同 [`merge`]，并给出每处冲突另存的路径（R213）。
+    pub fn merge_detailed(store: &mut impl Store, base: Option<Hash>, ours: Hash, theirs: Hash, label: &str) -> Result<(Hash, Vec<Conflict>), DriveError> {
         let leaves = |store: &mut _, h| -> Result<BTreeMap<String, Entry>, DriveError> {
             let mut out = BTreeMap::new();
             collect_leaves(store, h, "", &mut out)?;
@@ -513,7 +562,7 @@ pub mod tree {
             } else if eo == eb {
                 et
             } else {
-                conflicts.push(p.clone());
+                let mut copy = None;
                 if let Some(e) = et {
                     let stem = format!("{p}.conflict-{label}");
                     let mut candidate = stem.clone();
@@ -529,8 +578,10 @@ pub mod tree {
                         candidate = format!("{stem}-{suffix}");
                     }
                     occupied.insert(candidate.clone());
-                    merged.insert(candidate, e.clone());
+                    merged.insert(candidate.clone(), e.clone());
+                    copy = Some(candidate);
                 }
+                conflicts.push(Conflict { path: p.clone(), copy });
                 // 本机删除、对方修改：保留对方的修改（另存），本机这边没有文件。
                 eo
             };

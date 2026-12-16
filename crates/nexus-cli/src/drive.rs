@@ -161,9 +161,66 @@ pub enum DriveCmd {
         #[arg(long)]
         json: bool,
     },
-    /// 提交历史，新的在前
+    /// 提交历史，新的在前；合并的两边都列出来，合并提交标出它的两个父提交
     Log {
         ws: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 还没处理的冲突：两边都改了的文件和另存的冲突副本
+    ///
+    /// 例：nexus drive conflicts work
+    Conflicts {
+        ws: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 处理一处冲突：mine 留本机的版本（删掉冲突副本），theirs 用对方的版本（冲突副本移回原处）
+    ///
+    /// 结果是未提交的改动，之后照常提交。例：nexus drive resolve work:/a.txt --keep theirs
+    Resolve {
+        /// 原文件或冲突副本的路径
+        path: String,
+        #[arg(long, value_parser = ["mine", "theirs"])]
+        keep: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 改动对比：默认比较最近一次提交和还没提交的工作树
+    ///
+    /// 例：nexus drive diff work:/a.txt；nexus drive diff work:/ --from 1a2b3c4d --to 5e6f7a8b；
+    /// nexus drive diff work:/a.txt --with work:/a.txt.conflict-laptop
+    Diff {
+        /// <工作区>:/<路径>，可以是目录
+        path: String,
+        /// 旧的一边：提交号或至少 8 位的前缀，默认最近一次提交
+        #[arg(long, value_name = "提交号")]
+        from: Option<String>,
+        /// 新的一边：提交号，默认还没提交的工作树
+        #[arg(long, value_name = "提交号")]
+        to: Option<String>,
+        /// 改成比较同一工作区里的两个文件（比如冲突副本）
+        #[arg(long, value_name = "路径", conflicts_with = "from")]
+        with: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 把文件或目录恢复成某次提交里的样子（那次提交里没有就删掉），结果是未提交的改动
+    ///
+    /// 例：nexus drive restore work:/a.txt --at 1a2b3c4d；nexus drive restore work:/ --at 1a2b3c4d
+    Restore {
+        path: String,
+        /// 提交号或至少 8 位的前缀
+        #[arg(long, value_name = "提交号")]
+        at: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 自动同步：节点在后台定时和存储设备同步每个工作区（默认开着）
+    Autosync {
+        /// on、off 或 status
+        #[arg(value_parser = ["on", "off", "status"], default_value = "status")]
+        state: String,
         #[arg(long)]
         json: bool,
     },
@@ -273,6 +330,25 @@ pub(crate) async fn run<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &DriveCmd, c
             (ask(ctl, DriveRequest::Commit { ws: ws.clone(), message: message.clone() }).await, *json)
         }
         DriveCmd::Log { ws, json } => (ask(ctl, DriveRequest::Log { ws: ws.clone() }).await, *json),
+        DriveCmd::Conflicts { ws, json } => (ask(ctl, DriveRequest::Conflicts { ws: ws.clone() }).await, *json),
+        DriveCmd::Resolve { path, keep, json } => {
+            (ask(ctl, DriveRequest::Resolve { path: path.clone(), keep: keep.clone() }).await, *json)
+        }
+        DriveCmd::Diff { path, from, to, with, json } => {
+            let req = DriveRequest::Diff { path: path.clone(), from: from.clone(), to: to.clone(), with: with.clone() };
+            (ask(ctl, req).await, *json)
+        }
+        DriveCmd::Restore { path, at, json } => {
+            (ask(ctl, DriveRequest::Restore { path: path.clone(), at: at.clone() }).await, *json)
+        }
+        DriveCmd::Autosync { state, json } => {
+            let on = match state.as_str() {
+                "on" => Some(true),
+                "off" => Some(false),
+                _ => None,
+            };
+            (ask(ctl, DriveRequest::AutoSync { on }).await, *json)
+        }
         DriveCmd::Record { ws, name, stop, json } => {
             let name = (!stop).then(|| name.clone());
             (ask(ctl, DriveRequest::Record { ws: ws.clone(), name }).await, *json)
@@ -442,14 +518,127 @@ fn render(r: &DriveResponse, json: bool) -> String {
         }
         DriveResponse::Log(list) => {
             if !json {
-                return list.iter().map(|c| format!("{}  {:<12} {}\n", &c.commit[..12], c.device, c.message)).collect();
+                return list
+                    .iter()
+                    .map(|c| {
+                        let merge = if c.parents.len() > 1 {
+                            let ps: Vec<&str> = c.parents.iter().map(|p| &p[..12.min(p.len())]).collect();
+                            format!("  （合并 {}）", ps.join(" + "))
+                        } else {
+                            String::new()
+                        };
+                        format!("{}  {:<12} {}{merge}\n", &c.commit[..12], c.device, c.message)
+                    })
+                    .collect();
             }
-            json!({ "commits": list.iter().map(|c| json!({ "commit": c.commit, "message": c.message, "device": c.device, "time_ms": c.time_ms })).collect::<Vec<_>>() })
+            json!({ "commits": list.iter().map(|c| json!({
+                "commit": c.commit, "message": c.message, "device": c.device, "time_ms": c.time_ms, "parents": c.parents,
+            })).collect::<Vec<_>>() })
+        }
+        DriveResponse::Conflicts(list) => {
+            if !json {
+                if list.is_empty() {
+                    return "没有未处理的冲突\n".into();
+                }
+                let mut t = String::new();
+                for c in list {
+                    let other = match &c.copy {
+                        Some(copy) => format!("{} 的版本在 {copy}", c.from),
+                        None => format!("{} 删除了它", c.from),
+                    };
+                    t.push_str(&format!("{}  {other}\n", c.path));
+                }
+                t.push_str("处理：nexus drive resolve <工作区>:/<文件> --keep mine|theirs；对比：nexus drive diff <文件> --with <冲突副本>\n");
+                return t;
+            }
+            json!({ "conflicts": list.iter().map(|c| json!({
+                "path": c.path, "copy": c.copy, "from": c.from, "commit": c.commit, "kind": c.kind, "time_ms": c.time_ms,
+            })).collect::<Vec<_>>() })
+        }
+        DriveResponse::Resolved { path, kept } => {
+            if !json {
+                let which = if kept == "mine" { "本机的版本" } else { "对方的版本" };
+                return format!("{path} 留下了{which}（未提交）\n");
+            }
+            json!({ "path": path, "kept": kept })
+        }
+        DriveResponse::Diff(d) => {
+            if !json {
+                return diff_text(d);
+            }
+            json!({
+                "from": d.from, "to": d.to,
+                "files": d.files.iter().map(|f| json!({ "path": f.path, "kind": f.kind, "note": f.note, "hunks": f.hunks.iter().map(|h| json!({
+                    "old_start": h.old_start, "old_lines": h.old_lines, "new_start": h.new_start, "new_lines": h.new_lines, "lines": h.lines,
+                })).collect::<Vec<_>>() })).collect::<Vec<_>>(),
+            })
+        }
+        DriveResponse::Restored { path, commit, changes } => {
+            if !json {
+                return format!("{path} 已恢复成提交 {} 里的样子；现在有 {changes} 处未提交的改动\n", &commit[..12.min(commit.len())]);
+            }
+            json!({ "path": path, "commit": commit, "changes": changes })
+        }
+        DriveResponse::AutoSync(a) => {
+            if !json {
+                let mut t = if a.on {
+                    format!("自动同步开着：每 {} 秒同步一次\n", a.every_secs)
+                } else {
+                    "自动同步关着：用 nexus drive sync 手动同步\n".to_string()
+                };
+                for w in &a.workspaces {
+                    let mut line = format!("  {}  {}", w.ws, w.state);
+                    if !w.message.is_empty() {
+                        line.push_str(&format!("：{}", w.message));
+                    }
+                    if w.conflicts > 0 {
+                        line.push_str(&format!("（{} 处冲突未处理）", w.conflicts));
+                    }
+                    t.push_str(&line);
+                    t.push('\n');
+                }
+                return t;
+            }
+            json!({ "on": a.on, "every_secs": a.every_secs, "workspaces": a.workspaces.iter().map(|w| json!({
+                "ws": w.ws, "state": w.state, "message": w.message, "conflicts": w.conflicts, "at_ms": w.at_ms,
+            })).collect::<Vec<_>>() })
         }
     };
     let mut v = v;
     v["schema"] = json!(JSON_SCHEMA);
     doc(v)
+}
+
+/// 像 `diff -u` 那样的文字。
+fn diff_text(d: &nexus_wire::DriveDiff) -> String {
+    if d.files.is_empty() {
+        return format!("{} 和 {} 没有不同\n", d.from, d.to);
+    }
+    let mut t = String::new();
+    for f in &d.files {
+        let kind = match f.kind.as_str() {
+            "added" => "新增",
+            "deleted" => "删除",
+            "modified" => "修改",
+            other => other,
+        };
+        t.push_str(&format!("=== {} （{kind}）\n", f.path));
+        match f.note.as_deref() {
+            Some("binary") => t.push_str("二进制文件，不逐行比较\n"),
+            Some("too_large") => t.push_str("文件太大，不逐行比较\n"),
+            Some("too_many_changes") => t.push_str("改动太多，不逐行列出\n"),
+            Some("too_many_files") => t.push_str("改动的文件太多，这个文件不逐行比较\n"),
+            _ => {}
+        }
+        for h in &f.hunks {
+            t.push_str(&format!("@@ -{},{} +{},{} @@\n", h.old_start, h.old_lines, h.new_start, h.new_lines));
+            for l in &h.lines {
+                t.push_str(l);
+                t.push('\n');
+            }
+        }
+    }
+    t
 }
 
 fn sync_json(r: &nexus_wire::DriveSyncReport) -> Value {

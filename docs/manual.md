@@ -299,6 +299,8 @@ nexus drive sync notes
 nexus drive cat notes:/todo.txt
 ```
 
+之后 home 会自己跟上：常驻程序每 10 秒和存储设备同步一次打开过的工作区，laptop 再提交，home 不用再敲 `sync`。
+
 在 Linux 上可以把工作区挂成一个目录，编辑器和编译器直接用（第 12 节）。
 
 ### 第六步：给 agent 一个受限的身份
@@ -1150,7 +1152,22 @@ nexus drive where work:/data             # 副本在哪、是否已同步、本�
 
 没有存储设备时提交只在本机，`commit` 和 `where` 会写明「只在本机」。
 
-两台设备各自提交了对方没有的修改时，`sync` 报告**分叉**，不覆盖任何一边。合并：
+**自动同步**：常驻程序每 10 秒和存储设备同步一次本机打开过的工作区（第一次在新设备上打开仍用 `sync`）：
+存储设备上有新提交就取回，挂载里也随之可见；本机有没推上去的提交就推上去；两边分叉、本机又没有未提交的改动时自动合并。
+挂载里的写入仍然要 `commit` 才会同步。
+
+```sh
+nexus drive autosync                     # 开着没有、每个工作区最近一次自动同步的结果
+nexus drive autosync off                 # 关掉（重启后仍关着），之后用 nexus drive sync 手动同步；on 再打开
+```
+
+本机有未提交的改动、取回的提交又改了同一个文件时，同步照常进行：本机的版本留着，取回的另存为 `<文件>.conflict-<设备>`。
+
+两台设备各自提交了对方没有的修改时，`sync` 报告**分叉**，不覆盖任何一边。下面关掉 laptop 的自动同步，演示手动合并：
+
+```sh laptop
+nexus drive autosync off
+```
 
 ```sh home
 echo "home 改的" | nexus drive put notes:/todo.txt
@@ -1166,7 +1183,22 @@ nexus drive ls notes:/
 ```
 
 按文件三方合并：只有一边改的文件取改过的；两边都改了的文件保留本机版本，对方的另存为 `<文件>.conflict-<设备>`。
-合并后提交并推送，别的设备 `sync` 就拿到合并结果。
+合并后提交并推送，别的设备 `sync` 就拿到合并结果。看冲突、比较两个版本、决定留哪个：
+
+```sh laptop
+nexus drive conflicts notes                                          # 还没处理的冲突
+nexus drive diff notes:/todo.txt --with notes:/todo.txt.conflict-home # 本机的版本和 home 的版本差在哪
+nexus drive resolve notes:/todo.txt --keep theirs                    # 用 home 的版本；--keep mine 留本机的
+nexus drive commit notes -m "用 home 的版本"
+nexus drive log notes                                                # 合并的两边都列出来
+nexus drive autosync on
+```
+
+```sh
+nexus drive diff work:/                                  # 还没提交的改动，逐行
+nexus drive diff work:/src --from 1a2b3c4d --to 5e6f7a8b # 两次提交之间
+nexus drive restore work:/notes/hi.txt --at 1a2b3c4d     # 回到旧版本（之后照常提交；整个工作区写 work:/）
+```
 
 ### 挂载（Linux）
 
@@ -1175,7 +1207,7 @@ nexus drive mount work:/ ~/work          # 前台运行；fusermount -u ~/work �
 ```
 
 编辑器、编译器直接用这个目录。挂载里的新建、修改、删除、改名、`chmod +x` 都成为本机的未提交改动，
-`nexus drive commit` 之后才复制到别的设备。`drive sync` 进来的修改约 1.5 秒内在挂载里可见。
+`nexus drive commit` 之后才复制到别的设备。同步进来的修改（自动同步或 `drive sync`）约 1.5 秒内在挂载里可见。
 修改时间不保存在工作区里：挂载开始时是挂载的时间，内容变了才变（`make`、`cargo` 能看出改动）。
 
 ### 预读
