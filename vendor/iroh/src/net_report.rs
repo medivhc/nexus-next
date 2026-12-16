@@ -689,6 +689,18 @@ impl Client {
             }
         }
 
+        // NEXUS: 优先中继（R182）还没测到延迟时不算 enough：公共中继的 QAD 探针
+        // 先成功会提前结束探针，自建中继的 HTTPS 测量被丢弃，home 长期停在公共
+        // 中继。等 HTTPS 探针跑完（每个中继一个）或优先中继测到为止；探针全部
+        // 结束时循环自然退出，不会无限等。
+        let preferred: Vec<RelayUrl> = NEXUS_PREFERRED_RELAYS.read().map(|p| p.clone()).unwrap_or_default();
+        if !preferred.is_empty()
+            && num_https < num_relays
+            && !report.relay_latency.iter().any(|(_, url, _)| preferred.contains(url))
+        {
+            return false;
+        }
+
         if do_full {
             // Full report, require more probes
             match (state.have_v4, state.have_v6) {

@@ -67,7 +67,7 @@ fn main() {
         match &cli.cmd {
             Cmd::Daemon {
                 action: _,
-                name, local_only, preflight, relay, relay_only, no_discovery, rendezvous, serve_relay, relay_bind, transit_udp, transit_udp_public, gateway,
+                name, local_only, preflight, relay, relay_only, allow_virtual_direct, no_discovery, rendezvous, serve_relay, relay_bind, transit_udp, transit_udp_public, gateway,
                 no_scheduling, agent_socket, proxy, tun, tun_net, host_group, anchor: anchor_args,
                 #[cfg(target_os = "linux")]
                 managed_services,
@@ -119,22 +119,28 @@ fn main() {
                     },
                 };
                 let agent_socket = agent_socket.clone().unwrap_or_else(|| data_dir.join("agent.sock"));
-                let mut config = transport_config(*local_only, relay, *no_discovery);
+                let mut config = match transport_config(*local_only, relay, *no_discovery) {
+                    Ok(c) => c,
+                    Err(msg) => {
+                        Terminal.err(format!("{}\n", serde_json::json!({ "error": "invalid_input", "message": msg })).as_bytes());
+                        return nexus_cli::EXIT_INVALID_INPUT;
+                    }
+                };
                 if *relay_only {
                     config.direct = false;
                 }
+                config.allow_virtual_direct = *allow_virtual_direct;
                 config.scheduling = !*no_scheduling;
                 let mut extra_rendezvous = Vec::new();
-                for (i, r) in rendezvous.iter().enumerate() {
-                    let url = match r.as_str() {
-                        "disabled" => None,
-                        "default" => Some(nexus_fabric_iroh::rendezvous::DEFAULT_URL.to_string()),
-                        url => Some(url.to_string()),
-                    };
-                    if i == 0 {
-                        config.rendezvous = url;
-                    } else if let Some(url) = url {
-                        extra_rendezvous.push(url);
+                match daemon::parse_rendezvous(rendezvous) {
+                    Ok(Some((main_rendezvous, extra))) => {
+                        config.rendezvous = main_rendezvous;
+                        extra_rendezvous = extra;
+                    }
+                    Ok(None) => {}
+                    Err(msg) => {
+                        Terminal.err(format!("{}\n", serde_json::json!({ "error": "invalid_input", "message": msg })).as_bytes());
+                        return nexus_cli::EXIT_INVALID_INPUT;
                     }
                 }
                 // 成员中继（R129）、LAN Gateway（R135）。
@@ -192,8 +198,21 @@ fn main() {
                         }
                         Ok(Ok(a)) => {
                             eprintln!("nexus daemon: 锚点 {}（页面和中继）", a.url);
-                            if relay.len() == 1 && relay[0] == "default" && !*local_only {
-                                config.relay = Relay::Custom(a.url.clone());
+                            if !*local_only {
+                                // 锚点本机也用自己的中继：纯公共（只写 default）时换成锚点地址，
+                                // 混写时把锚点地址作为自有候选并入池子。
+                                config.relay = match std::mem::replace(&mut config.relay, Relay::Disabled) {
+                                    Relay::Default => Relay::Custom(a.url.clone()),
+                                    Relay::Custom(u) if u == a.url => Relay::Custom(u),
+                                    Relay::Custom(u) => Relay::Pool(vec![a.url.clone(), u]),
+                                    Relay::Pool(mut pool) => {
+                                        if !pool.contains(&a.url) {
+                                            pool.insert(0, a.url.clone());
+                                        }
+                                        Relay::Pool(pool)
+                                    }
+                                    other => other,
+                                };
                             }
                             Some(a)
                         }

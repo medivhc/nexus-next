@@ -91,7 +91,7 @@ fn start(
                         // SAFETY: VpnService.establish() 给出的描述符，所有权交给我们（Java 一侧 detachFd）。
                         let device = unsafe { tun_rs::AsyncDevice::from_fd(tun_fd.into_raw_fd()) }
                             .map_err(|e| format!("网卡：{e}"))?;
-                        let mut config = daemon::transport_config(false, std::slice::from_ref(&relay), !discovery);
+                        let mut config = daemon::transport_config(false, std::slice::from_ref(&relay), !discovery)?;
                         if let Some(r) = rendezvous_override(&rendezvous) {
                             config.rendezvous = r;
                         }

@@ -45,9 +45,9 @@ Evidence written to `$RUN_ROOT/evidence/cli/`:
 - `session-ls-home.json` — session list with `created_at_ms` and client count
 
 ## Gotchas
-- **`exec --json` 的退出码字段是 `exit_code`**，不是 `code`。同时输出 `schema: 2`, `duration_ms`, `signal`, `timed_out`, `truncated`, `stdout`, `stderr`。
+- **`exec --json` 的退出码字段是 `exit_code`**，不是 `code`。同时输出 `schema: 3`, `duration_ms`, `signal`, `timed_out`, `truncated`, `stdout`, `stderr`。
 - **`nexus ssh` 不接受 `-- <cmd>` 尾随命令参数** — `Cmd::Ssh` 仅接受 `node`, `--session`, `--size`。要在远程执行一条命令，请使用 `nexus exec <device> -- <cmd>` 或通过 `ssh_proxy.rs`。
 - **会话默认名为 `main`** — `nexus ssh` 不指定 `--session` 时连接 `main`。断开用 Ctrl-]（0x1d），终端打印 `[已断开，会话 main 仍在运行]` 并退出 0。
-- **会话时间戳字段是 `created_at_ms`** — `nexus session ls --json` 输出 `{"schema": 2, "sessions": [{"name": ..., "clients": ..., "created_at_ms": ...}]}`。
+- **会话时间戳字段是 `created_at_ms`** — `nexus session ls --json` 输出 `{"schema": 3, "sessions": [{"name": ..., "clients": ..., "created_at_ms": ...}]}`。
 - **Agent 凭据前缀是 `nxa1-`** — 由 `nexus agent issue` 签发，包含用根密钥签发的证书、grants 和 TTL。未授权的动作（如无 grant 访问 `session ls`）会被拒绝，退出码 105（`EXIT_DENIED`）。
 - **Windows PTY** — `nexus ssh` 在 Windows 上使用 `portable-pty` + `crossterm`。自动化驱动应使用 `exec` 或基于 Web 的 xterm.js 流。

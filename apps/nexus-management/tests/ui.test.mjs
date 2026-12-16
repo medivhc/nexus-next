@@ -114,10 +114,14 @@ test("browses a device, reads only its observed flow, and probes on explicit req
               throw new Error("unexpected publish request");
             }
             data.local_service_registrations.services = [{ name: "fixture-web", port: 8081, protocol: "http", revision: "a".repeat(64) }];
+            if (!data.services.services.some((row) => row.name === "fixture-web")) {
+              data.services.services.push({ name: "fixture-web", protocol: "http" });
+            }
             reply.data = { path: "phone/fixture-web" };
           } else if (request.operation === "local_service_remove") {
             if (request.name !== "fixture-web" || request.revision !== "a".repeat(64) || !request.confirmed) throw new Error("unexpected removal");
             data.local_service_registrations.services = [];
+            data.services.services = data.services.services.filter((row) => row.name !== "fixture-web");
             reply.data = { name: request.name, removed: true };
           } else if (request.operation === "local_share_create" && request.service === "ssh") {
             if (!request.confirmed || request.allow_input !== false) throw new Error("unexpected ssh share create");
@@ -186,6 +190,12 @@ test("browses a device, reads only its observed flow, and probes on explicit req
       });
     }, fixture);
     await page.goto(`http://127.0.0.1:${server.address().port}`);
+    // covers: R192 — 跨节点管理（managed）页不显示发布本机服务面板。此刻还没访问过
+    // 设备页，不存在 hidden 的同名面板混淆计数；managed_* 夹具未提供，面板区停在
+    // 读取状态不影响守卫断言。
+    await page.getByRole("button", { name: "跨节点管理" }).click();
+    await page.getByRole("region", { name: "目标与能力" }).waitFor();
+    assert.equal(await page.getByRole("region", { name: "发布本机服务" }).count(), 0);
     await page.getByRole("button", { name: "设备与服务" }).click();
     const health = page.getByRole("region", { name: "服务诊断" });
     await health.waitFor();
@@ -329,8 +339,24 @@ test("browses a device, reads only its observed flow, and probes on explicit req
     await page.getByText("当前没有自定义规则。", { exact: true }).waitFor();
     await page.getByRole("button", { name: "设备与服务", exact: true }).click();
     assert.equal(await page.getByRole("region", { name: "本机临时分享" }).count(), 0);
-    await page.getByRole("region", { name: "设备列表" }).getByRole("button", { name: /phone/ }).click();
+    // covers: R192 — 当前选中的是 laptop（非本机），发布本机服务面板仍直接可见且只有一个，
+    // 带 ADB 引导文案；下面的 publish/取消流程就在未选中本机时完成。
+    assert.equal(await page.getByRole("region", { name: "设备列表" }).getByRole("button", { name: /laptop/ }).getAttribute("aria-pressed"), "true");
     const publisher = page.getByRole("region", { name: "发布本机服务" });
+    assert.equal(await publisher.count(), 1);
+    await publisher.getByText(/nexus connect phone\/adb --listen 127\.0\.0\.1:15555/).waitFor();
+    await publisher.getByText(/adb connect 127\.0\.0\.1:15555/).waitFor();
+    await publisher.getByText(/发布 ADB 端口意味着获授权设备可以调试本机/).waitFor();
+    await publisher.getByText(/无线调试端口每次重新开启都会变化，端口变化后需要重新发布/).waitFor();
+    // 面板在设备列表之后、详情区之前（移动端少滚动）。
+    assert.equal(await page.evaluate(() => {
+      const panel = document.querySelector('[aria-label="发布本机服务"]');
+      const list = document.querySelector('[aria-label="设备列表"]');
+      const detail = [...document.querySelectorAll("h2")].find((node) => node.textContent === "已发布服务");
+      return Boolean(panel && list && detail
+        && (list.compareDocumentPosition(panel) & Node.DOCUMENT_POSITION_FOLLOWING)
+        && (panel.compareDocumentPosition(detail) & Node.DOCUMENT_POSITION_FOLLOWING));
+    }), true);
     await publisher.getByRole("textbox", { name: "服务名" }).fill("fixture-web");
     await publisher.getByRole("spinbutton", { name: "本机端口" }).fill("8081");
     await publisher.getByRole("button", { name: "预览发布" }).click();
@@ -348,6 +374,21 @@ test("browses a device, reads only its observed flow, and probes on explicit req
     await publisher.getByRole("button", { name: "确认取消发布", exact: true }).click();
     await publisher.getByRole("status").filter({ hasText: "已取消发布 fixture-web" }).waitFor();
     await publisher.getByText("本机暂无可取消发布的回环 HTTP/TCP 服务。").waitFor();
+    // 选中本机后发布面板仍只有一个（不与详情区重复渲染）。
+    await page.getByRole("region", { name: "设备列表" }).getByRole("button", { name: /phone/ }).click();
+    assert.equal(await page.getByRole("region", { name: "发布本机服务" }).count(), 1);
+    // covers: R192 — serviceRevision 刷新：选中本机后再发布，详情区「已发布服务」
+    // 重新读取并出现新服务（发布前详情里没有 fixture-web）。
+    const published = page.locator("section.panel").filter({
+      has: page.getByRole("heading", { name: "已发布服务", exact: true }),
+    });
+    await published.getByRole("button", { name: /web/ }).first().waitFor();
+    assert.equal(await published.getByRole("button", { name: /fixture-web/ }).count(), 0);
+    await publisher.getByRole("textbox", { name: "服务名" }).fill("fixture-web");
+    await publisher.getByRole("spinbutton", { name: "本机端口" }).fill("8081");
+    await publisher.getByRole("button", { name: "预览发布" }).click();
+    await publisher.getByRole("button", { name: "确认发布", exact: true }).click();
+    await published.getByRole("button", { name: /fixture-web/ }).waitFor();
     const sharing = page.getByRole("region", { name: "本机临时分享" });
     for (const status of ["有效", "已过期", "已用尽", "已撤销"]) await sharing.getByText(new RegExp(status)).first().waitFor();
     assert.equal(await sharing.getByRole("button", { name: "撤销分享", exact: true }).count(), 1);

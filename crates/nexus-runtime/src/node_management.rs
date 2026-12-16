@@ -86,12 +86,17 @@ pub struct AndroidCaptureObservation {
 type CaptureObserver = dyn Fn() -> Option<AndroidCaptureObservation> + Send + Sync;
 type CaptureRebuilder =
     dyn Fn(&AndroidCapture, &AndroidCapture) -> Result<(), WireError> + Send + Sync;
+/// 订阅命中摘要提供者（R190）：runtime 不知道本机 data_dir，由 daemon 注入读取函数；
+/// 参数是最近决策条数上限。未注入时回应空摘要（引擎未启用）。
+type SubscriptionHitsProvider =
+    dyn Fn(u32) -> nexus_wire::management::SubscriptionHits + Send + Sync;
 
 #[derive(Clone)]
 pub struct ManagedPlatform {
     snapshot: Arc<dyn Fn() -> ManagedPlatformSnapshot + Send + Sync>,
     validate: Arc<AppValidator>,
     capture: Option<(Arc<CaptureObserver>, Arc<CaptureRebuilder>)>,
+    subscription_hits: Option<Arc<SubscriptionHitsProvider>>,
 }
 
 impl ManagedPlatform {
@@ -103,6 +108,29 @@ impl ManagedPlatform {
             snapshot: Arc::new(snapshot),
             validate: Arc::new(validate),
             capture: None,
+            subscription_hits: None,
+        }
+    }
+
+    /// 注入订阅命中摘要读取（R190）；daemon 用本机 data_dir 的落盘快照实现。
+    pub fn with_subscription_hits(
+        mut self,
+        provider: impl Fn(u32) -> nexus_wire::management::SubscriptionHits + Send + Sync + 'static,
+    ) -> Self {
+        self.subscription_hits = Some(Arc::new(provider));
+        self
+    }
+
+    pub(crate) fn subscription_hits(
+        &self,
+        limit: u32,
+    ) -> nexus_wire::management::SubscriptionHits {
+        match &self.subscription_hits {
+            Some(provider) => provider(limit),
+            None => nexus_wire::management::SubscriptionHits {
+                recording: true,
+                ..Default::default()
+            },
         }
     }
 
@@ -392,6 +420,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 | ManagedRequest::GetEvents { .. }
                 | ManagedRequest::GetPolicy { .. }
                 | ManagedRequest::GetPolicyOperation { .. }
+                | ManagedRequest::GetSubscriptionHits { .. }
         )
         .then(|| request.clone());
         let exchange = async {
@@ -532,6 +561,19 @@ impl<T: Transport, S: System> Node<T, S> {
             ManagedRequest::GetPolicyOperation { operation_id } => self
                 .managed_policy_operation(operation_id, peer)
                 .map(ManagedResponse::Operation),
+            // R190：scope 已由 required_scope 要求 ReadDiagnostics 并在上面校验。
+            ManagedRequest::GetSubscriptionHits { limit } => {
+                let hits = self
+                    .managed_platform
+                    .borrow()
+                    .as_ref()
+                    .map(|platform| platform.subscription_hits(limit.min(500)))
+                    .unwrap_or_else(|| nexus_wire::management::SubscriptionHits {
+                        recording: true,
+                        ..Default::default()
+                    });
+                Ok(ManagedResponse::SubscriptionHits(hits))
+            }
             ManagedRequest::PullPolicy | ManagedRequest::ReportPolicyOperation(_) => {
                 Err(internal("策略邮箱请求没有走专用授权路径"))
             }

@@ -682,6 +682,7 @@ mod tests {
                 path,
                 role,
                 profile: None,
+                last_seen: None,
             },
             is_self,
         }

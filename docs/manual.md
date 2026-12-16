@@ -232,7 +232,10 @@ nexus status home
 ```
 
 `nexus ls` 列出所有设备：在线与否、直连还是经中继、往返时间。home 和 laptop 都在 NAT 后面时，
-一开始是「经中继」，打洞成功后几秒内变成「直连」。
+一开始是「经中继」，打洞成功后几秒内变成「直连」。离线的设备还会标出它上次和本机
+成功通信的时间（「离线，最后在线 3 天前」），从没联系上过的只写「离线」；
+`nexus status <设备>` 同样会标，`--json` 里是 `last_seen_ms`。
+这是本机视角的记录，不在设备之间共享。
 
 ### 第三步：用另一台设备的终端
 
@@ -367,10 +370,11 @@ nexus daemon --name home
 | --- | --- |
 | `--name <名字>` | 设备名（字母、数字、`-`、`_`），默认取主机名 |
 | `--data-dir <目录>` | 数据目录，默认 `$NEXUS_DATA_DIR` 或 `~/.local/share/nexus`。命令行要用同一个（同样的选项或环境变量） |
-| `--relay default\|disabled\|<地址>` | 中继：iroh 的公共中继（默认）、不用，或自建的中继 |
+| `--relay default\|disabled\|<地址>` | 中继：iroh 的公共中继（默认）、不用，或自建的中继。可重复组候选池；`default` 可与自建地址混写，公共中继只作后备、自建优先；`disabled` 只能单独用，混写报错 |
 | `--no-discovery` | 不用公共地址发现服务（也就默认不用公共的碰头服务） |
 | `--relay-only` | 只经中继通信，不开 UDP 直连（禁用 UDP 的沙箱、受限网络） |
-| `--rendezvous default\|disabled\|<地址>` | 短加入码用的碰头服务：公共的（用了地址发现时的默认）、不用，或自建的（锚点的 `https://<锚点>/pkarr`） |
+| `--allow-virtual-direct` | 允许虚拟网卡（TUN/TAP、WireGuard 等，如 EasyTier/Tailscale）上的地址作直连候选。默认排除：隧道地址经转发到达、与中继同级，还会和中继路径反复切换；物理网卡上的局域网地址不受影响（R189） |
+| `--rendezvous default\|disabled\|<地址>` | 短加入码用的碰头服务：公共的（用了地址发现时的默认）、不用，或自建的（锚点的 `https://<锚点>/pkarr`）。可重复，`default` 可与自建混写；`disabled` 只能单独用，混写报错 |
 | `--proxy 127.0.0.1:1080` | 开本机统一入口（第 9 节） |
 | `--tun nexus0` | 成为完整节点（第 10 节，需要 root） |
 | `--anchor <域名>` | 作为锚点运行（第 11 节） |
@@ -1392,6 +1396,7 @@ nexus manage state phone --view applications
 nexus manage state phone --view flows
 nexus manage events phone
 nexus manage probe phone published-web
+nexus manage hits phone          # 订阅规则命中聚合与最近决策（R190，需 read-diagnostics）
 ```
 
 管理页的「跨节点管理」支持同一流程。节点往返、路径 RTT、服务建连和 HTTP 首字节时间分别显示。主动探测使用目标已经发布并配置检查的服务。日志可以按级别、模块、时间过滤并跟随后续记录。CLI 可用采样结果的 `next_cursor` 继续读取日志或新连接。
@@ -1421,7 +1426,22 @@ nexus doctor
 nexus doctor --json
 ```
 
-每项检查显示 `ok`、`warn` 或 `fail`；没有 `fail` 时退出码为 `0`（只有 `warn` 仍为 `0`），存在 `fail` 时退出码为 `1`。
+每项检查显示 `ok`、`warn` 或 `fail`；没有 `fail` 时退出码为 `0`（只有 `warn` 仍为 `0`），存在 `fail` 时退出码为 `1`。其中 `subscription_hits` 一项汇总本地代理引擎的订阅命中（引擎状态、记录开关、总决策、Top 规则/域名、直连占比；引擎未启用时明确标注）。
+
+### 订阅命中：流量命中了哪条规则、走了哪个节点（R190）
+
+启用本地代理引擎（机场订阅）后，daemon 每秒采样引擎连接，记录每条流量的命中规则、策略组链与实际节点（采样采集，短连接可能漏采；只记域名/IP 与规则归因，不记 URL 与内容）。管理页「代理订阅 → 订阅命中」有同样的统计、规则列表（从未命中的规则会标出）、域名测试与记录开关。
+
+```sh
+nexus proxy-engine hits                 # 最近决策（--limit N、--json）
+nexus proxy-engine stats                # 聚合：规则/域名/策略组/节点、直连占比、从未命中的规则
+nexus proxy-engine test www.example.com # 这个域名会命中哪条规则、走哪个节点（可带 :端口）
+nexus proxy-engine hits-record off      # 关闭记录（on 重新开启，默认开）
+nexus proxy-engine hits-clear           # 清空全部命中记录与聚合
+nexus manage hits phone                 # 远程看另一台设备的命中（需 read-diagnostics 授权）
+```
+
+域名测试在本地按运行配置的规则顺序匹配；`GEOIP`、`RULE-SET`、`PROCESS-NAME` 等无法本地判定的规则会被跳过并列出，结果标注为近似，实际可能先命中它们。
 
 | 现象 | 看什么、怎么办 |
 | --- | --- |
@@ -1474,6 +1494,7 @@ nexus relay probe relay-a.example.com     # TCP、中继握手、真实转发，
 nexus relay add http://192.168.1.2:3340 --lan 192.168.1.0/24 --insecure   # 只在这个网段内使用
 nexus rendezvous add https://pkarr.example.com
 nexus daemon --relay https://relay-a.example.com --relay https://relay-b.example.com   # 启动参数里的中继池
+nexus daemon --relay default --relay https://relay-a.example.com   # 公共中继作后备、自建优先，两者混用
 nexus daemon --serve-relay --relay-bind 0.0.0.0:3340   # 本机提供只准入名册成员的中继
 ```
 

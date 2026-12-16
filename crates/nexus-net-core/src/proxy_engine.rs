@@ -79,6 +79,11 @@ pub struct SanitizeReport {
     pub has_proxy_providers: bool,
     pub has_proxy_groups: bool,
     pub has_rules: bool,
+    /// 清洗后实际生效的运行模式（`rule` / `global` / `direct`）。
+    /// 订阅自带 `mode: global` 时 rules 段即使保留也不会被引擎执行，
+    /// 状态面必须能看出这一点，否则用户只会觉得「规则没生效」。
+    pub mode: String,
+    pub rule_count: usize,
 }
 
 /// 校验并清洗一份 Clash / Mihomo YAML 订阅，生成只绑定 `127.0.0.1`、关闭 TUN/DNS 监听的受控配置。
@@ -252,6 +257,11 @@ pub fn sanitize_clash_subscription(raw: &str, opts: &SanitizeOptions) -> Result<
                         .find(':')
                         .map(|i| line[i + 1..].trim())
                         .unwrap_or("");
+                    // 重复 mode 键：只保留最后一个（与报告值一致），
+                    // 避免 YAML 解析器取第一个而状态面报最后一个。
+                    if let Some(prev) = mode_line_index {
+                        body_lines[prev] = "# duplicate mode removed by Nexus sanitize".to_string();
+                    }
                     mode_line_index = Some(body_lines.len());
                     raw_mode = Some(
                         unquote_yaml_scalar(strip_inline_comment(after_colon)).to_ascii_lowercase(),
@@ -319,6 +329,17 @@ pub fn sanitize_clash_subscription(raw: &str, opts: &SanitizeOptions) -> Result<
         has_proxy_providers,
         has_proxy_groups,
         has_rules,
+        mode: if fallback_to_global {
+            "global".to_string()
+        } else {
+            // 如实报告订阅写明的模式（含非法值如 script），
+            // 状态面据此警告 rules 不会按 rule 模式执行；未写明时注入的是 rule。
+            match raw_mode.as_deref() {
+                Some(mode) if !mode.is_empty() => mode.to_string(),
+                _ => "rule".to_string(),
+            }
+        },
+        rule_count,
     })
 }
 

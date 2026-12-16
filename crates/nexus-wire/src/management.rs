@@ -62,6 +62,9 @@ pub enum ManagedRequest {
     },
     PullPolicy,
     ReportPolicyOperation(PolicyOperation),
+    /// 订阅命中可观测性（R190，协议 19.29）：读取目标本机代理引擎的规则命中聚合与最近决策。
+    /// 追加在末尾，旧版本解码失败并回应「版本较旧」，不会误读。`limit` 是最近决策条数上限。
+    GetSubscriptionHits { limit: u32 },
 }
 
 impl ManagedRequest {
@@ -73,7 +76,9 @@ impl ManagedRequest {
                 view: StateView::Summary | StateView::Network,
                 ..
             } => ManagementScope::ReadState,
-            Self::GetState { .. } | Self::GetEvents { .. } => ManagementScope::ReadDiagnostics,
+            Self::GetState { .. } | Self::GetEvents { .. } | Self::GetSubscriptionHits { .. } => {
+                ManagementScope::ReadDiagnostics
+            }
             Self::RunProbe { .. } => ManagementScope::Probe,
             Self::GetPolicy { .. } | Self::GetPolicyOperation { .. } => ManagementScope::ReadPolicy,
             Self::PreviewPolicy { .. } | Self::ApplyPolicy(_) => ManagementScope::WritePolicy,
@@ -94,6 +99,68 @@ pub enum ManagedResponse {
     Operation(PolicyOperation),
     Publication(Option<Box<SignedPolicyPublication>>),
     Ok,
+    /// R190，协议 19.29。追加在末尾。
+    SubscriptionHits(SubscriptionHits),
+}
+
+/// 目标本机代理引擎的订阅命中摘要（R190）：聚合计数 + 最近决策（采样，见设计稿）。
+/// 只含 host（域名/IP）、端口、规则归因与流量计数；不含 URL、路径、源地址、订阅地址与控制器 secret。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscriptionHits {
+    pub engine_enabled: bool,
+    pub engine_running: bool,
+    /// 是否正在记录命中（本机开关，默认开）。
+    pub recording: bool,
+    pub total: u64,
+    pub direct: u64,
+    pub proxy: u64,
+    pub reject: u64,
+    pub upload: u64,
+    pub download: u64,
+    /// 按命中次数降序的规则聚合（目标侧截断）。
+    pub rules: Vec<SubscriptionRuleHits>,
+    pub hosts: Vec<SubscriptionNameHits>,
+    /// 按策略组（链首元素）聚合。
+    pub groups: Vec<SubscriptionNameHits>,
+    /// 按实际节点（链末元素）聚合。
+    pub nodes: Vec<SubscriptionNameHits>,
+    /// 最近决策，新的在前。
+    pub recent: Vec<SubscriptionFlow>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscriptionRuleHits {
+    pub rule_type: String,
+    pub payload: String,
+    pub count: u64,
+    pub upload: u64,
+    pub download: u64,
+    pub last_at_ms: u64,
+    pub recent_hosts: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscriptionNameHits {
+    pub name: String,
+    pub count: u64,
+    pub upload: u64,
+    pub download: u64,
+    pub last_at_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscriptionFlow {
+    pub at_ms: u64,
+    pub host: String,
+    pub port: u16,
+    pub network: String,
+    pub rule_type: String,
+    pub rule_payload: String,
+    /// 策略组链，末端为实际节点；DIRECT/REJECT 为单元素。
+    pub chain: Vec<String>,
+    pub upload: u64,
+    pub download: u64,
+    pub closed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -759,6 +826,62 @@ mod tests {
             assert!(postcard::from_bytes::<LegacyPolicyConfig>(&bytes).is_err());
         }
         // JSON 的兼容（缺省字段、往返）在 nexus-cli 的 policy_config 测试里（本 crate 不依赖 JSON 库）。
+    }
+
+    #[test]
+    fn subscription_hits_require_read_diagnostics_and_round_trip() {
+        // covers: R190
+        let request = ManagedRequest::GetSubscriptionHits { limit: 50 };
+        assert_eq!(request.required_scope(), Some(ManagementScope::ReadDiagnostics));
+        let bytes = postcard::to_allocvec(&request).unwrap();
+        assert_eq!(postcard::from_bytes::<ManagedRequest>(&bytes).unwrap(), request);
+        // 19.28 的 ManagedRequest 没有这个变体：旧编码表解不出新请求（优雅报版本较旧，而不是误读）。
+        #[derive(Debug, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        #[allow(dead_code)]
+        enum LegacyManagedRequest {
+            GetCapabilities,
+            GetState { view: StateView, limit: u32, flow_cursor: Option<EventCursor> },
+            GetEvents {
+                cursor: Option<EventCursor>,
+                limit: u32,
+                level: Option<EventLevel>,
+                module: Option<String>,
+                since: Option<Timestamp>,
+                until: Option<Timestamp>,
+            },
+            RunProbe { service: String },
+            GetPolicy { previous: bool },
+            PreviewPolicy { expected_revision: u64, candidate: PolicyConfig },
+            ApplyPolicy(Box<SignedPolicyPublication>),
+            GetPolicyOperation { operation_id: [u8; 16] },
+            PullPolicy,
+            ReportPolicyOperation(PolicyOperation),
+        }
+        assert!(postcard::from_bytes::<LegacyManagedRequest>(&bytes).is_err());
+        let response = ManagedResponse::SubscriptionHits(SubscriptionHits {
+            engine_enabled: true,
+            engine_running: true,
+            recording: true,
+            total: 3,
+            direct: 1,
+            proxy: 2,
+            recent: vec![SubscriptionFlow {
+                at_ms: 1_000,
+                host: "example.com".into(),
+                port: 443,
+                network: "tcp".into(),
+                rule_type: "DOMAIN-SUFFIX".into(),
+                rule_payload: "example.com".into(),
+                chain: vec!["节点选择".into(), "香港 01".into()],
+                upload: 10,
+                download: 20,
+                closed: true,
+            }],
+            ..Default::default()
+        });
+        let bytes = postcard::to_allocvec(&response).unwrap();
+        assert_eq!(postcard::from_bytes::<ManagedResponse>(&bytes).unwrap(), response);
     }
 
     #[test]

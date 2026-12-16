@@ -59,8 +59,8 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
-/// `--json` 输出的结构版本。结构发生不兼容变化时递增。
-pub const JSON_SCHEMA: u32 = 2;
+/// `--json` 输出的结构版本。结构发生不兼容变化时递增（R193 加 `last_seen_ms` 递增到 3）。
+pub const JSON_SCHEMA: u32 = 3;
 
 /// 服务名字的后缀：home 上的 web 是 web.home.internal。
 pub const SERVICE_SUFFIX: &str = "internal";
@@ -131,19 +131,25 @@ pub enum Cmd {
         /// 只检查能不能读数据目录，然后退出（升级时检查新版本用）
         #[arg(long, hide = true)]
         preflight: bool,
-        /// 中继：default（公共中继）、disabled，或自建中继的地址。可重复：给出多个地址时组成中继候选池，
-        /// home relay 故障时自动切换到下一个（R127）
+        /// 中继：default（公共中继）、disabled，或自建中继的地址。可重复：多个候选组成中继候选池，
+        /// home relay 故障时自动切换到下一个（R127）。default 可以和自建地址混写，公共中继只作后备、
+        /// 自建优先；disabled 只能单独用，混写报错
         #[arg(long, default_value = "default")]
         relay: Vec<String>,
         /// 只经中继通信，不打开 UDP 直连套接字（适用于禁用 UDP 的沙箱或受限网络）
         #[arg(long)]
         relay_only: bool,
+        /// 允许虚拟网卡（TUN/TAP、WireGuard 等，如 EasyTier/Tailscale）上的地址作直连候选。
+        /// 默认排除：隧道地址经转发到达、与中继同级，还会和中继路径反复切换（R189）
+        #[arg(long)]
+        allow_virtual_direct: bool,
         /// 不使用公共地址发现服务
         #[arg(long)]
         no_discovery: bool,
         /// 碰头服务（短加入码用）：default（公共的地址发现服务）、disabled，或自建的地址，例如锚点的
         /// https://<锚点>/pkarr。默认：用了地址发现时是 default，否则 disabled
-        /// 可重复：短加入码发布到全部，查询任意一个返回有效记录即可（R130）
+        /// 可重复：短加入码发布到全部，查询任意一个返回有效记录即可（R130）。default 可以和自建地址混写；
+        /// disabled 只能单独用，混写报错
         #[arg(long, value_name = "地址")]
         rendezvous: Vec<String>,
         /// 在本机提供成员中继，只准入名册里的设备（R129）；管理设备再用 nexus relay add --served-by 加入候选池
@@ -1492,6 +1498,39 @@ pub enum ProxyEngineCmd {
         group: String,
         /// 目标节点名
         proxy: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 查看最近的订阅规则命中决策（R190，采样：每秒轮询引擎连接，短连接可能漏采）
+    Hits {
+        /// 最多显示条数
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 查看订阅命中聚合统计：规则/域名/策略组/节点、直连占比与从未命中的规则（R190）
+    Stats {
+        #[arg(long)]
+        json: bool,
+    },
+    /// 域名测试：这个域名或 IP 会命中哪条订阅规则、走哪个策略组与当前节点（R190）
+    Test {
+        /// 域名或 IP，可带 :端口
+        target: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 清空全部订阅命中记录与聚合（R190）
+    HitsClear {
+        #[arg(long)]
+        json: bool,
+    },
+    /// 开/关订阅命中记录（R190，默认开；关闭后不再采集）
+    HitsRecord {
+        /// on 或 off
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
         #[arg(long)]
         json: bool,
     },
@@ -5819,6 +5858,7 @@ fn report_fields(r: &StatusReport) -> serde_json::Map<String, Value> {
         "uptime_ms": r.info.as_ref().map(|i| i.now.millis_since(i.started_at)),
         "rtt_ms": r.rtt_ms,
         "path": path_str(r.path),
+        "last_seen_ms": r.last_seen.map(|t| t.0),
     });
     let Value::Object(mut m) = v else { unreachable!() };
     // 节点自述的补充（R148）：信任角色在 role，运行时能力在 capabilities，两者分开。
@@ -6181,7 +6221,10 @@ fn version_differs(e: &ListEntry, own: Option<&str>) -> bool {
 
 fn list_json(entries: &[ListEntry]) -> String {
     let own = own_version(entries);
-    let devices: Vec<Value> = entries
+    // R194：与常驻程序同一排序；旧版常驻程序返回名册序时这里也排好。
+    let mut sorted: Vec<ListEntry> = entries.to_vec();
+    nexus_wire::sort_list_entries(&mut sorted);
+    let devices: Vec<Value> = sorted
         .iter()
         .map(|e| {
             let mut m = report_fields(&e.report);
@@ -6194,14 +6237,42 @@ fn list_json(entries: &[ListEntry]) -> String {
     doc(json!({ "schema": JSON_SCHEMA, "devices": devices }))
 }
 
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// 最后在线的相对说法（R193）：`刚刚` / `12 分钟前` / `3 小时前` / `3 天前`。
+/// 记录时间在未来（本机时钟回拨过）按「刚刚」算，不编造负数。
+fn last_seen_text(last_seen: Timestamp, now_ms: u64) -> String {
+    let ago = now_ms.saturating_sub(last_seen.0);
+    match ago {
+        0..=59_999 => "刚刚".to_string(),
+        60_000..=3_599_999 => format!("{} 分钟前", ago / 60_000),
+        3_600_000..=86_399_999 => format!("{} 小时前", ago / 3_600_000),
+        _ => format!("{} 天前", ago / 86_400_000),
+    }
+}
+
+/// 离线设备的状态说法（R193）：记过最后在线就带上相对时间，从没联系上过只说「离线」。
+fn offline_text(r: &StatusReport, now_ms: u64) -> String {
+    match r.last_seen {
+        Some(at) => format!("离线，最后在线 {}", last_seen_text(at, now_ms)),
+        None => "离线".to_string(),
+    }
+}
+
 fn status_text(r: &StatusReport) -> String {
+    status_text_at(r, now_ms())
+}
+
+fn status_text_at(r: &StatusReport, now_ms: u64) -> String {
     let mut out = format!("{}  {}", r.name, r.node_id.short());
     if let Some(role) = r.role {
         out.push_str(if role == DeviceRole::Admin { "  管理设备" } else { "  成员" });
     }
     out.push('\n');
     if !r.online {
-        out.push_str("  离线\n");
+        out.push_str(&format!("  {}\n", offline_text(r, now_ms)));
         return out;
     }
     out.push_str("  在线");
@@ -6232,12 +6303,19 @@ fn status_text(r: &StatusReport) -> String {
 }
 
 fn list_text(entries: &[ListEntry]) -> String {
+    list_text_at(entries, now_ms())
+}
+
+fn list_text_at(entries: &[ListEntry], now_ms: u64) -> String {
     let mut out = String::new();
     let own = own_version(entries);
-    for e in entries {
+    // R194：本机第一、在线其次、离线最后，组内保持名册序。
+    let mut sorted: Vec<ListEntry> = entries.to_vec();
+    nexus_wire::sort_list_entries(&mut sorted);
+    for e in &sorted {
         let r = &e.report;
         let state = if !r.online {
-            "离线".to_string()
+            offline_text(r, now_ms)
         } else if e.is_self {
             "本机".to_string()
         } else {
@@ -6276,6 +6354,123 @@ fn list_text(entries: &[ListEntry]) -> String {
     out
 }
 
+fn hits_engine_line(enabled: bool, running: bool, recording: bool) -> String {
+    let engine = if running {
+        "运行中"
+    } else if enabled {
+        "已启用但未运行"
+    } else {
+        "未启用"
+    };
+    format!("本地代理引擎：{engine}；命中记录：{}\n", if recording { "开" } else { "关" })
+}
+
+fn hits_text(view: &proxy_engine::HitsView) -> String {
+    let mut out = hits_engine_line(view.engine_enabled, view.engine_running, view.recording);
+    out.push_str(&format!("总决策 {} 条（采样采集，短连接可能漏采），最近 {} 条：\n", view.total, view.recent.len()));
+    if view.recent.is_empty() {
+        out.push_str("  暂无命中记录。启用引擎并产生公网流量后再看；记录关闭时不会采集。\n");
+    }
+    for d in &view.recent {
+        let rule = if d.rule_payload.is_empty() {
+            d.rule_type.clone()
+        } else {
+            format!("{},{}", d.rule_type, d.rule_payload)
+        };
+        out.push_str(&format!(
+            "  {} {}:{} [{}] {} → {}（↑{} ↓{}{}）\n",
+            local_time(d.at_ms),
+            d.host,
+            d.port,
+            d.network,
+            rule,
+            if d.chain.is_empty() { "未知".to_string() } else { d.chain.join(" → ") },
+            d.upload,
+            d.download,
+            if d.closed { "" } else { "，进行中" },
+        ));
+    }
+    out
+}
+
+fn hits_stats_text(view: &proxy_engine::HitsStatsView) -> String {
+    let mut out = hits_engine_line(view.engine_enabled, view.engine_running, view.recording);
+    out.push_str(&format!(
+        "总决策 {} 条（采样）：直连 {}（{:.1}%）、代理 {}（{:.1}%）、拒绝 {}（{:.1}%）；流量 ↑{} ↓{}\n",
+        view.total,
+        view.direct,
+        view.direct_ratio * 100.0,
+        view.proxy,
+        view.proxy_ratio * 100.0,
+        view.reject,
+        view.reject_ratio * 100.0,
+        view.upload,
+        view.download,
+    ));
+    let section = |out: &mut String, title: &str, lines: Vec<String>| {
+        if !lines.is_empty() {
+            out.push_str(&format!("{title}：\n"));
+            for line in lines {
+                out.push_str(&format!("  {line}\n"));
+            }
+        }
+    };
+    section(&mut out, "规则 Top", view.rules.iter().take(10).map(|r| {
+        let rule = if r.payload.is_empty() { r.rule_type.clone() } else { format!("{},{}", r.rule_type, r.payload) };
+        format!("{rule} ×{}（↑{} ↓{}）", r.count, r.upload, r.download)
+    }).collect());
+    section(&mut out, "域名 Top", view.hosts.iter().take(10).map(|h| {
+        format!("{} ×{}（↑{} ↓{}）", h.name, h.count, h.upload, h.download)
+    }).collect());
+    section(&mut out, "策略组", view.groups.iter().take(10).map(|g| format!("{} ×{}", g.name, g.count)).collect());
+    section(&mut out, "节点", view.nodes.iter().take(10).map(|n| format!("{} ×{}", n.name, n.count)).collect());
+    match &view.never_hit {
+        Some(never) => {
+            out.push_str(&format!("从未命中的规则 {} 条", never.len()));
+            if never.is_empty() {
+                out.push('\n');
+            } else {
+                out.push_str("：\n");
+                for r in never.iter().take(20) {
+                    let rule = if r.payload.is_empty() { r.rule_type.clone() } else { format!("{},{}", r.rule_type, r.payload) };
+                    out.push_str(&format!("  {rule} → {}\n", r.target));
+                }
+                if never.len() > 20 {
+                    out.push_str(&format!("  …另有 {} 条（--json 看全部）\n", never.len() - 20));
+                }
+            }
+        }
+        None => out.push_str("从未命中的规则：引擎未运行，无法读取规则全集\n"),
+    }
+    out
+}
+
+fn domain_test_text(result: &proxy_engine::DomainTestResult) -> String {
+    let mut out = format!("测试 {}（host {}{}）\n", result.target, result.host,
+        result.port.map(|p| format!(":{p}")).unwrap_or_default());
+    match &result.matched {
+        Some(rule) => {
+            out.push_str(&format!("命中规则：{}\n目标策略组：{}\n", rule.raw, rule.target));
+            if let Some(node) = &result.current_node {
+                out.push_str(&format!("当前节点：{}（{}）\n", node, result.chain.join(" → ")));
+            } else if !result.engine_running {
+                out.push_str("当前节点：引擎未运行，无法解析策略组当前选择\n");
+            }
+        }
+        None => out.push_str("没有命中任何可本地判定的规则（订阅可能没有 MATCH 兜底）\n"),
+    }
+    if result.approximate {
+        out.push_str(&format!(
+            "注意：结果为近似——命中前跳过了 {} 条无法本地判定的规则，实际可能先命中它们：\n",
+            result.skipped.len()
+        ));
+        for skipped in &result.skipped {
+            out.push_str(&format!("  {skipped}\n"));
+        }
+    }
+    out
+}
+
 /// 本地代理引擎管理子命令（R142）。
 pub async fn run_proxy_engine(
     data_dir: &std::path::Path,
@@ -6305,6 +6500,17 @@ pub async fn run_proxy_engine(
                 }
                 if let Some(url) = &view.subscription_url_redacted {
                     out.push_str(&format!("订阅来源：{url}\n"));
+                }
+                if view.has_subscription {
+                    out.push_str(&format!(
+                        "分流规则：{}（模式 {}，共 {} 条）\n",
+                        if view.has_rules { "已导入" } else { "订阅未带 rules" },
+                        view.mode.as_deref().unwrap_or("未知，重新导入订阅后可见"),
+                        view.rule_count
+                    ));
+                    if view.has_rules && view.mode.as_deref().is_some_and(|m| m != "rule") {
+                        out.push_str("注意：当前模式不是 rule，订阅的 rules 不会被引擎执行。\n");
+                    }
                 }
                 out.push_str(&format!(
                     "内核二进制：{}\n",
@@ -6420,6 +6626,83 @@ pub async fn run_proxy_engine(
                 Err(msg) => fail(sink, EXIT_INVALID_STATE, "proxy_engine", &msg),
             }
         }
+        // R190：命中数据由 daemon 进程内的 supervisor 伴随轮询采集并落盘到
+        // proxy-engine/hits.json；与现有 proxy-engine 命令一致，CLI 直读 data_dir
+        // 快照（不走 ctl），清空/记录开关经 generation 同步回 daemon。
+        ProxyEngineCmd::Hits { limit, json } => {
+            let view = proxy_engine::hits_recent(data_dir, *limit);
+            if *json {
+                sink.out(doc(json!({
+                    "schema": JSON_SCHEMA,
+                    "engine_enabled": view.engine_enabled,
+                    "engine_running": view.engine_running,
+                    "recording": view.recording,
+                    "total": view.total,
+                    "sampled": true,
+                    "recent": view.recent,
+                })).as_bytes());
+            } else {
+                sink.out(hits_text(&view).as_bytes());
+            }
+            0
+        }
+        ProxyEngineCmd::Stats { json } => {
+            let view = proxy_engine::hits_stats(data_dir).await;
+            if *json {
+                let mut val = serde_json::to_value(&view).unwrap_or_else(|_| json!({}));
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("schema".into(), json!(JSON_SCHEMA));
+                    obj.insert("sampled".into(), json!(true));
+                }
+                sink.out(doc(val).as_bytes());
+            } else {
+                sink.out(hits_stats_text(&view).as_bytes());
+            }
+            0
+        }
+        ProxyEngineCmd::Test { target, json } => {
+            match proxy_engine::test_domain(data_dir, target).await {
+                Ok(result) => {
+                    if *json {
+                        let mut val = serde_json::to_value(&result).unwrap_or_else(|_| json!({}));
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert("schema".into(), json!(JSON_SCHEMA));
+                        }
+                        sink.out(doc(val).as_bytes());
+                    } else {
+                        sink.out(domain_test_text(&result).as_bytes());
+                    }
+                    0
+                }
+                Err(msg) => fail(sink, EXIT_INVALID_STATE, "proxy_engine", &msg),
+            }
+        }
+        ProxyEngineCmd::HitsClear { json } => match proxy_engine::hits_clear(data_dir) {
+            Ok(()) => {
+                if *json {
+                    sink.out(doc(json!({ "schema": JSON_SCHEMA, "ok": true })).as_bytes());
+                } else {
+                    sink.out("已清空全部订阅命中记录与聚合\n".as_bytes());
+                }
+                0
+            }
+            Err(msg) => fail(sink, EXIT_INTERNAL, "internal", &msg),
+        },
+        ProxyEngineCmd::HitsRecord { state, json } => {
+            match proxy_engine::hits_set_recording(data_dir, state == "on") {
+                Ok(on) => {
+                    if *json {
+                        sink.out(doc(json!({ "schema": JSON_SCHEMA, "recording": on })).as_bytes());
+                    } else if on {
+                        sink.out("已开启订阅命中记录（采样采集，只记域名/IP 与规则归因）\n".as_bytes());
+                    } else {
+                        sink.out("已关闭订阅命中记录，不再采集新的命中\n".as_bytes());
+                    }
+                    0
+                }
+                Err(msg) => fail(sink, EXIT_INTERNAL, "internal", &msg),
+            }
+        }
         ProxyEngineCmd::Delay { target, group, url, timeout_ms, json } => {
             match proxy_engine::test_delay(data_dir, target, *group, url.as_deref(), *timeout_ms).await {
                 Ok(result) => {
@@ -6494,6 +6777,7 @@ mod tests {
                 path: Some(PathKind::Direct),
                 role: Some(DeviceRole::Member),
                 profile: None,
+                last_seen: None,
             },
             is_self,
         };
@@ -6504,6 +6788,37 @@ mod tests {
         let v: Value = serde_json::from_str(&list_json(&entries)).unwrap();
         let differs: Vec<bool> = v["devices"].as_array().unwrap().iter().map(|d| d["version_differs"].as_bool().unwrap()).collect();
         assert_eq!(differs, [false, true, false, false]);
+    }
+
+    // covers: R194
+    #[test]
+    fn list_orders_self_online_offline() {
+        let entry = |name: &str, is_self: bool, online: bool| ListEntry {
+            report: StatusReport {
+                name: name.into(),
+                node_id: nexus_core_proto::NodeId([name.as_bytes()[0]; 32]),
+                info: None,
+                online,
+                rtt_ms: None,
+                path: None,
+                role: Some(DeviceRole::Member),
+                profile: None,
+                last_seen: None,
+            },
+            is_self,
+        };
+        let entries = vec![
+            entry("away", false, false),
+            entry("home", false, true),
+            entry("laptop", true, true),
+            entry("office", false, true),
+        ];
+        let text = list_text(&entries);
+        let order: Vec<&str> = text.lines().map(|l| l.split_whitespace().next().unwrap()).collect();
+        assert_eq!(order, ["laptop", "home", "office", "away"], "{text}");
+        let v: Value = serde_json::from_str(&list_json(&entries)).unwrap();
+        let names: Vec<&str> = v["devices"].as_array().unwrap().iter().map(|d| d["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["laptop", "home", "office", "away"]);
     }
 
     /// FP-R148-03：对方版本较旧（没有节点自述补充）或离线时，同机与能力都是未知，不与任何设备同机。
@@ -6526,6 +6841,7 @@ mod tests {
                 path: None,
                 role: Some(role),
                 profile,
+                last_seen: None,
             },
             is_self: id == 1,
         };
@@ -6552,6 +6868,59 @@ mod tests {
         let text = list_text(&entries);
         assert!(text.lines().any(|l| l.starts_with("anchor") && l.contains("[anchor] [relay]") && l.contains("同机：laptop")), "{text}");
         assert!(!text.lines().any(|l| l.starts_with("phone") && l.contains("同机")), "{text}");
+    }
+
+    // covers: R193
+    #[test]
+    fn list_shows_last_seen_for_offline_devices() {
+        let now = 10 * 86_400_000u64;
+        let entry = |name: &str, id: u8, online: bool, last_seen: Option<u64>| ListEntry {
+            report: StatusReport {
+                name: name.into(),
+                node_id: nexus_core_proto::NodeId([id; 32]),
+                info: None,
+                online,
+                rtt_ms: None,
+                path: None,
+                role: Some(DeviceRole::Member),
+                profile: None,
+                last_seen: last_seen.map(Timestamp),
+            },
+            is_self: false,
+        };
+        let entries = vec![
+            entry("nas", 1, false, Some(now - 3 * 86_400_000)),
+            entry("phone", 2, false, Some(now - 12 * 60_000)),
+            entry("ghost", 3, false, None),
+            entry("home", 4, true, Some(now)),
+        ];
+        let text = list_text_at(&entries, now);
+        assert!(text.lines().any(|l| l.starts_with("nas") && l.contains("离线，最后在线 3 天前")), "{text}");
+        assert!(text.lines().any(|l| l.starts_with("phone") && l.contains("离线，最后在线 12 分钟前")), "{text}");
+        assert!(text.lines().any(|l| l.starts_with("ghost") && l.trim_end().ends_with("离线")), "{text}");
+        assert!(!text.lines().any(|l| l.starts_with("home") && l.contains("最后在线")), "{text}");
+        let v: Value = serde_json::from_str(&list_json(&entries)).unwrap();
+        let d = |n: &str| v["devices"].as_array().unwrap().iter().find(|e| e["name"] == n).unwrap().clone();
+        assert_eq!(d("nas")["last_seen_ms"], json!(now - 3 * 86_400_000));
+        assert!(d("ghost")["last_seen_ms"].is_null());
+        // JSON 一律带 last_seen_ms，在线设备约为当前时间；文本行不显示。
+        assert_eq!(d("home")["last_seen_ms"], json!(now));
+        assert!(status_text_at(&entries[0].report, now).contains("离线，最后在线 3 天前"));
+        assert!(status_text_at(&entries[2].report, now).contains("  离线\n"));
+    }
+
+    // covers: R193
+    #[test]
+    fn last_seen_text_boundaries() {
+        let now = 100 * 86_400_000u64;
+        assert_eq!(last_seen_text(Timestamp(now), now), "刚刚");
+        assert_eq!(last_seen_text(Timestamp(now + 60_000), now), "刚刚");
+        assert_eq!(last_seen_text(Timestamp(now - 59_999), now), "刚刚");
+        assert_eq!(last_seen_text(Timestamp(now - 60_000), now), "1 分钟前");
+        assert_eq!(last_seen_text(Timestamp(now - 3_599_999), now), "59 分钟前");
+        assert_eq!(last_seen_text(Timestamp(now - 3_600_000), now), "1 小时前");
+        assert_eq!(last_seen_text(Timestamp(now - 86_399_999), now), "23 小时前");
+        assert_eq!(last_seen_text(Timestamp(now - 86_400_000), now), "1 天前");
     }
 
     #[test]

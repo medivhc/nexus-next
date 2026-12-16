@@ -18,6 +18,12 @@ use std::sync::Arc;
 struct Snapshot {
     vpn_active: bool,
     full_capture: bool,
+    /// 按应用归因（未知归属拒绝）。旧外壳不报此字段时按 false 处理：
+    /// 旧外壳的 full_capture 本身就是 full&&strict 的合并值，full 非 strict 时上报 false，
+    /// 新 core 仍会报 fake_ip（与旧行为一致）；外壳与 native 同 APK 原子更新，
+    /// 该 skew 只在跨版本混装时出现，readiness 保守停在 PrerequisiteMissing。
+    #[serde(default)]
+    strict_apps: bool,
     #[serde(default)]
     protected_rebuild: bool,
     api_level: u32,
@@ -28,16 +34,21 @@ struct Snapshot {
 
 impl Snapshot {
     fn into_platform(self) -> ManagedPlatformSnapshot {
+        // readiness 回答的是「按应用规则能否热更新」：需要全量接管 + 按应用归因（strict）。
+        // 代理引擎模式是全量接管但不做按应用归因（未知归属走默认出站），
+        // 此时 readiness 仍为 PrerequisiteMissing，但 capture_scope 必须如实报全量接管，
+        // 不能与只接管 fake_ip 网段混为一谈，否则远程诊断会误判流量没被接管。
+        let full_capture = self.vpn_active && self.full_capture;
+        let strict_apps = full_capture && self.strict_apps;
         let (readiness, selectors) = if self.api_level < 29 {
             (Readiness::Unsupported, Vec::new())
-        } else if self.vpn_active && self.full_capture {
+        } else if strict_apps {
             (Readiness::Ready, vec![AppSelectorKind::AndroidPackage])
         } else {
             (Readiness::PrerequisiteMissing, vec![AppSelectorKind::AndroidPackage])
         };
-        let full_capture = self.vpn_active && self.full_capture;
         let mut activation = Vec::new();
-        if full_capture && readiness != Readiness::Unsupported {
+        if strict_apps && readiness != Readiness::Unsupported {
             activation.push(Activation::HotUpdate);
         }
         if self.vpn_active && self.protected_rebuild && readiness != Readiness::Unsupported {
@@ -52,8 +63,10 @@ impl Snapshot {
             app_routing: ApplicationCapability {
                 readiness,
                 selectors,
-                capture_scope: if full_capture {
+                capture_scope: if strict_apps {
                     "vpn_captured_apps"
+                } else if full_capture {
+                    "vpn_full_capture"
                 } else if self.vpn_active {
                     "fake_ip"
                 } else {
@@ -232,6 +245,7 @@ mod tests {
         let snapshot: Snapshot = serde_json::from_str(r#"{
             "vpn_active": true,
             "full_capture": true,
+            "strict_apps": true,
             "api_level": 34,
             "network_observed_at": 1700000000000,
             "links": [{"name": "wlan0", "transport": "wifi", "metered": false, "validated": true}],
@@ -258,6 +272,7 @@ mod tests {
             let snapshot = Snapshot {
                 vpn_active: true,
                 full_capture,
+                strict_apps: full_capture,
                 protected_rebuild: false,
                 api_level,
                 network_observed_at: None,
@@ -268,5 +283,42 @@ mod tests {
             assert!(!snapshot.app_routing.tcp && !snapshot.app_routing.udp);
             assert!(!snapshot.app_routing.activation.contains(&Activation::HotUpdate));
         }
+    }
+
+    #[test]
+    fn proxy_engine_full_capture_without_strict_apps_is_not_reported_as_fake_ip() {
+        // k60 实测形态：代理引擎全量接管（0.0.0.0/0）但未开按应用归因。
+        // 流量确实被接管并转发，capture_scope/tcp/udp 必须如实；
+        // readiness 仍为 PrerequisiteMissing，因为按应用规则不能热更新。
+        let snapshot = Snapshot {
+            vpn_active: true,
+            full_capture: true,
+            strict_apps: false,
+            protected_rebuild: false,
+            api_level: 34,
+            network_observed_at: None,
+            links: Vec::new(),
+            apps: Vec::new(),
+        }.into_platform();
+        assert_eq!(snapshot.app_routing.readiness, Readiness::PrerequisiteMissing);
+        assert_eq!(snapshot.app_routing.capture_scope, "vpn_full_capture");
+        assert!(snapshot.app_routing.tcp && snapshot.app_routing.udp);
+        assert!(!snapshot.app_routing.activation.contains(&Activation::HotUpdate));
+    }
+
+    #[test]
+    fn legacy_shell_without_strict_apps_field_still_parses() {
+        let snapshot: Snapshot = serde_json::from_str(r#"{
+            "vpn_active": true,
+            "full_capture": true,
+            "api_level": 34,
+            "network_observed_at": null,
+            "links": [],
+            "apps": []
+        }"#).unwrap();
+        assert!(!snapshot.strict_apps);
+        let observed = snapshot.into_platform();
+        assert_eq!(observed.app_routing.capture_scope, "vpn_full_capture");
+        assert_eq!(observed.app_routing.readiness, Readiness::PrerequisiteMissing);
     }
 }

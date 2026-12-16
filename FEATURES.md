@@ -3,13 +3,13 @@
 本文档只描述系统对外可观察的行为，不描述实现方式。每条需求有一个稳定的编号，
 测试用 `covers` 标注它验证了哪些编号，`tools/check.py` 检查两者是否对得上。
 
-范围：阶段 0–5（节点与设备、终端、agent、网页节点、统一网络、文件、多路径），以及之后的易用性改进（M6）、日常可用（M7）、网页节点补齐（M8：网页里浏览工作区、打开网页服务、硬件能力）、分享与凭据（M9：临时分享、Vault）、根密钥轮换与完整 MCP（M10）、远程桌面（M11.1）、Android 应用内加入（M11.2）、macOS / Windows 版本（M11.3）、多路径补齐（M11.4）和零散的已知限制（M11.5），跨设备随需审批（M12，R95–R99；M12.1 命令行、M12.2 网页、M12.3 Android 已实现；M12.4 审批补齐与 Vault 注入进程，R116–R118），网页服务里的 WebSocket 和流式回应（M13.1，R114、R115），网络运行时的日常替代与省电（N1、N2，R100–R104），DNS 改写、连接记录、HTTP 调试与选路（N3、N5、N6，R105–R110），经 SOCKS5 转发 UDP 和 Android 按应用选择出口（R111、R112），Product V1 的服务健康、单流归因与跨平台管理（R119–R121），设备审批入网与官方兼容/自建发现服务（R122–R123），跨平台节点管理与策略下发（R124–R125），连通性韧性：中继网格、Peer Transit、LAN Gateway 与连通性诊断（R126–R135），本地代理引擎与 Android 后台保活引导（R142–R143），以及实测需求补齐（R144–R149：恢复码抄写校验与恢复就绪、daemon 保活安装、Android VPN 真实状态与自动恢复、同机归属与能力标签、本机网段自检；R150–R151：应用 × 域名/地址段交叉规则与遮蔽审计；R152–R154：远程单条规则快捷命令、Android 策略到达提示、启动参数可观测；R155–R156：Android DNS 解析探测、管理界面终端标签；R157–R158：管理界面补齐规则编辑/Vault/网络参数、无头 `nexus ui`；R159：设备级 `.internal` 多端口服务组；R160–R161：临时分享原始 TCP 服务的浏览器 VNC 与命令行访客；R162：恢复码门限分片），管理端七大分区导航与总览（R163），临时分享 SSH 服务的浏览器内端到端终端（R164），管理界面的恢复码门限分片卡片（R165），Android 应用以访客身份打开临时分享链接（R166），Android 应用分流的读取应用列表受限修复与「一个应用一种走法」（R167、R168），桌面管理界面的应用分流与本机 SOCKS5 上游测试（R175、R177），手机 Agent 增强（R136–R141；其中 R137–R138 本人签名审批与 Vault 签名释放、R139 `ask_human` 结构化询问、R140 agent 收件箱、R141 手机传感器、R136 推送唤醒（UnifiedPush）已实现），连接诊断日志与手机日志导出（R174），入网可选中继并测速（R180），手机离开当前网络并换名字重新加入（R181），自动优先用网络自有的中继作 home（R182），经中继的连接超过 EasyTier：转接 UDP 数据面、自动转接、抗随机丢包与对照测量（R183–R186），Android 通知栏显示本地代理引擎当前节点（R187），所有节点默认开启转接（R188），Android 首页实测延迟与一键测吞吐（R195），共 189 条需求，全部已实现。R113 没有使用。状态注明对应的里程碑。
+范围：阶段 0–5（节点与设备、终端、agent、网页节点、统一网络、文件、多路径），以及之后的易用性改进（M6）、日常可用（M7）、网页节点补齐（M8：网页里浏览工作区、打开网页服务、硬件能力）、分享与凭据（M9：临时分享、Vault）、根密钥轮换与完整 MCP（M10）、远程桌面（M11.1）、Android 应用内加入（M11.2）、macOS / Windows 版本（M11.3）、多路径补齐（M11.4）和零散的已知限制（M11.5），跨设备随需审批（M12，R95–R99；M12.1 命令行、M12.2 网页、M12.3 Android 已实现；M12.4 审批补齐与 Vault 注入进程，R116–R118），网页服务里的 WebSocket 和流式回应（M13.1，R114、R115），网络运行时的日常替代与省电（N1、N2，R100–R104），DNS 改写、连接记录、HTTP 调试与选路（N3、N5、N6，R105–R110），经 SOCKS5 转发 UDP 和 Android 按应用选择出口（R111、R112），Product V1 的服务健康、单流归因与跨平台管理（R119–R121），设备审批入网与官方兼容/自建发现服务（R122–R123），跨平台节点管理与策略下发（R124–R125），连通性韧性：中继网格、Peer Transit、LAN Gateway 与连通性诊断（R126–R135），本地代理引擎与 Android 后台保活引导（R142–R143），以及实测需求补齐（R144–R149：恢复码抄写校验与恢复就绪、daemon 保活安装、Android VPN 真实状态与自动恢复、同机归属与能力标签、本机网段自检；R150–R151：应用 × 域名/地址段交叉规则与遮蔽审计；R152–R154：远程单条规则快捷命令、Android 策略到达提示、启动参数可观测；R155–R156：Android DNS 解析探测、管理界面终端标签；R157–R158：管理界面补齐规则编辑/Vault/网络参数、无头 `nexus ui`；R159：设备级 `.internal` 多端口服务组；R160–R161：临时分享原始 TCP 服务的浏览器 VNC 与命令行访客；R162：恢复码门限分片），管理端七大分区导航与总览（R163），临时分享 SSH 服务的浏览器内端到端终端（R164），管理界面的恢复码门限分片卡片（R165），Android 应用以访客身份打开临时分享链接（R166），Android 应用分流的读取应用列表受限修复与「一个应用一种走法」（R167、R168），桌面管理界面的应用分流与本机 SOCKS5 上游测试（R175、R177），手机 Agent 增强（R136–R141；其中 R137–R138 本人签名审批与 Vault 签名释放、R139 `ask_human` 结构化询问、R140 agent 收件箱、R141 手机传感器、R136 推送唤醒（UnifiedPush）已实现），连接诊断日志与手机日志导出（R174），入网可选中继并测速（R180），手机离开当前网络并换名字重新加入（R181），自动优先用网络自有的中继作 home（R182），经中继的连接超过 EasyTier：转接 UDP 数据面、自动转接、抗随机丢包与对照测量（R183–R186），Android 通知栏显示本地代理引擎当前节点（R187），所有节点默认开启转接（R188），中继优先级分档决定 home relay（R191），管理界面发布本机端口入口在设备页直接可达（R192），离线设备显示最后在线时间（R193），Android 首页实测延迟与一键测吞吐（R195），共 195 条需求，全部已实现。R113 没有使用。状态注明对应的里程碑。
 用法见 `docs/manual.md`，各里程碑的功能点见 `docs/feature-points/`。
 
 ## 需求追踪入口（2026-12-02）
 
 - **[完整需求矩阵](docs/requirements-matrix.md)**：逐 R 编号关联 Issue、PR 和验收限制；本文件每条 `- 状态：` 是唯一权威实现状态，矩阵不得独立变更其定义。
-- 本交付实现 **189 条需求**。Product V1 的 R119–R121 在 [PR #65](https://github.com/medivhc/nexus-next/pull/65) 合入 `main`，各环境结果见 [验收记录](docs/feature-points/Product-v1-acceptance.md)；R122–R123 设计见 [PR #66](https://github.com/medivhc/nexus-next/pull/66)，实现与验收已在 [PR #67](https://github.com/medivhc/nexus-next/pull/67) 合入 `main@c150f07`（官方生产托管发现服务尚未部署，验收基于官方兼容模拟实例与自建发现实例）；R124–R125 在 [PR #71](https://github.com/medivhc/nexus-next/pull/71) 合入；R126–R135（连通性韧性）见 [PR #72 设计](docs/design-relay-mesh.md) 与 [功能点与验收](docs/feature-points/relay-mesh.md)；R142–R143 本地代理引擎（精简 `clash-rs`）与 Android 后台保活引导见 [需求与验收](docs/feature-points/local-proxy-engine.md)（实体手机 8h Doze/OEM 后台保活仍为 `BLOCKED(real-device)`）；R147 Android VPN 真实连接状态与断线自动恢复见 [需求与验收](docs/feature-points/android-vpn-state.md)（Android 外壳接线 `NOT_RUN`，真机 `BLOCKED(real-device)`）。
+- 本交付实现 **195 条需求**。Product V1 的 R119–R121 在 [PR #65](https://github.com/medivhc/nexus-next/pull/65) 合入 `main`，各环境结果见 [验收记录](docs/feature-points/Product-v1-acceptance.md)；R122–R123 设计见 [PR #66](https://github.com/medivhc/nexus-next/pull/66)，实现与验收已在 [PR #67](https://github.com/medivhc/nexus-next/pull/67) 合入 `main@c150f07`（官方生产托管发现服务尚未部署，验收基于官方兼容模拟实例与自建发现实例）；R124–R125 在 [PR #71](https://github.com/medivhc/nexus-next/pull/71) 合入；R126–R135（连通性韧性）见 [PR #72 设计](docs/design-relay-mesh.md) 与 [功能点与验收](docs/feature-points/relay-mesh.md)；R142–R143 本地代理引擎（精简 `clash-rs`）与 Android 后台保活引导见 [需求与验收](docs/feature-points/local-proxy-engine.md)（实体手机 8h Doze/OEM 后台保活仍为 `BLOCKED(real-device)`）；R147 Android VPN 真实连接状态与断线自动恢复见 [需求与验收](docs/feature-points/android-vpn-state.md)（Android 外壳接线 `NOT_RUN`，真机 `BLOCKED(real-device)`）。- 本交付实现 **195 条需求**。
 - **已有自动化基线**：[#46](https://github.com/medivhc/nexus-next/pull/46) 的 Android AOSP 模拟器双 App/切网回归已于 2026-11-29 合入；[#47](https://github.com/medivhc/nexus-next/issues/47) 跟踪出口与自适应选路安全测试；后续优先复用 sim、Linux netns、redroid、AOSP、CI runner 及可选 VPS。
 - **下一阶段开发与验收**：Product V1 的服务级测量、连接归因与统一 UI 见 [开发方案](docs/feature-points/Product-v1-diagnostics.md) / [#62](https://github.com/medivhc/nexus-next/issues/62)；设备审批入网与发现服务见 [规格与验收](docs/feature-points/device-enrollment-discovery.md) / [PR #67](https://github.com/medivhc/nexus-next/pull/67)；本期仅将可复现的模拟器、redroid、netns、容器、CI runner 和可选 VPS 测试作为完成门槛，不安排实体设备测试。
 - 新需求先注册 R 编号与验收行为，再关联开发 Issue、PR 和执行证据；不要仅凭 Issue 关闭或 PR 合并推断全量验收通过。
@@ -74,7 +74,7 @@
 
 ### R127 中继候选池与故障切换
 - 状态：已实现（relay-mesh P1）
-- 设备可以同时使用多个中继（`daemon --relay` 可重复，或签名配置下发的候选）。当前 home relay 断开或不响应（进程退出、TCP 黑洞）时，在 10 秒内把它暂时移出候选、换到下一个可用中继，已有到对端的连接借此恢复；故障中继在后台退避探测，恢复后重新加入候选。
+- 设备可以同时使用多个中继（`daemon --relay` 可重复，或签名配置下发的候选）。`--relay default`（公共中继）可以和自建地址混写：公共中继展开并入候选池只作后备，自建中继可用时 home 仍优先选自建的（R182）；`--relay disabled` 只能单独用，与别的候选混写报错。当前 home relay 断开或不响应（进程退出、TCP 黑洞）时，在 10 秒内把它暂时移出候选、换到下一个可用中继，已有到对端的连接借此恢复；故障中继在后台退避探测，恢复后重新加入候选。
 - home relay 变化后设备重新通告地址；已建立会话应在原 QUIC 连接上验证并切换备用路径，不得仅因当前中继故障或收到地址公告而关闭原连接。默认按需补路；`NEXUS_RELAY_HOT_STANDBY=1` 为原生端点启用单备用中继预热。
 - 验收：真实 iroh 两中继环境里分别让 home relay 退出和黑洞，新 echo 在 10 秒内恢复；另验按需与热备的原连接及原流保持，统计最大回包间隔。无可达备用路径、对端进程退出或连接已超时不在不断线条件内。
 
@@ -91,7 +91,7 @@
 
 ### R130 碰头服务候选池
 - 状态：已实现（relay-mesh P2）
-- 短加入码发布到池里全部碰头服务，查询时并行查询、任一返回有效记录即可；单个服务不可用不影响加入。`daemon --rendezvous` 可重复，管理设备可用 `nexus rendezvous add/rm/probe` 维护签名配置里的候选。
+- 短加入码发布到池里全部碰头服务，查询时并行查询、任一返回有效记录即可；单个服务不可用不影响加入。`daemon --rendezvous` 可重复，`default`（公共）可以和自建地址混写，`disabled` 只能单独用、混写报错。管理设备可用 `nexus rendezvous add/rm/probe` 维护签名配置里的候选。
 - 验收：sim 里管理设备增删候选、成员同步；离线服务的探测报告失败并以 108 退出。
 
 ### R131 局域网候选不外泄
@@ -1009,9 +1009,18 @@
 
 ### R182 自动优先用网络自有的中继作 home，公共中继只作后备
 - 状态：已实现（**未改线上协议**。`nexus-fabric-iroh` `pool::preferred_tests` 两条 `PASS`（没被移出的自有中继按配置顺序优先；有自有中继测到延迟时公共中继不能当 home，自有中继都测不到时照原样）；真机 `NOT_RUN`）
-- 节点的自有中继 = 启动参数 `--relay` 加上入网后网络下发的中继池（锚点、中继候选，R127）。只要其中有一个这次测到了延迟（没被健康检查移出），home 就只在自有中继里按延迟选；原 home 是公共中继时不再「粘」在原处，下一轮测量就换过来。自有中继全部不通或被移出时，照原样在全部中继（含 n0 公共中继）里选，不会因此断网。
+- 节点的自有中继 = 启动参数 `--relay` 里的自建地址（`default` 展开的公共中继不算自有，只作后备）加上入网后网络下发的中继池里的自建候选（锚点、中继候选，R127；下发候选里的公共地址同样只作后备）。只要其中有一个这次测到了延迟（没被健康检查移出），home 就只在自有中继里按延迟选；原 home 是公共中继时不再「粘」在原处，下一轮测量就换过来。自有中继全部不通或被移出时，照原样在全部中继（含 n0 公共中继）里选，不会因此断网。
 - 背景：手机选「默认（公共中继）」时，入网后虽然拿到了上海中继，home 仍停在海外公共中继（usw1/euc1），国内移动网络下 10–20 秒就静默卡住，对端全部「5 秒内没有回应」。现在不用手动在 R180 里选中继。
 - 优先集合变化记入诊断日志 `relay.preferred`。实现见 `vendor/iroh/src/net_report.rs`（`NEXUS:` 标注）与 `crates/nexus-fabric-iroh/src/pool.rs`。
+
+
+### R191 中继优先级分档决定 home relay，低优先级数值档可达时不被延迟更低的备份抢走
+- 状态：已实现（**未改线上/wire 协议**，`relay ls` 已有优先级列、只在诊断日志 `relay.preferred` 增加选择理由，不加 `home_reason` 等 wire 字段。`nexus-fabric-iroh` `pool::preferred_tests` 新增 R191 用例；真机 `NOT_RUN`）
+- 背景：优先级此前只在运行时给连接配置候选排序，随后下发传输层时被丢弃；启动参数中继在 `relay ls` 显示优先级 0 也只是展示。启动参数（0）与配置候选（100）同属 R182「自有中继」优先集合，home 只按测得延迟选，显式指定的主中继延迟输给备份后就再也选不回来，自动切换只做故障容灾、不择优。
+- 行为：优先级随候选贯通到传输层。home 只在未被健康检查隔离的候选中**优先级数值最小的那一档**里选；同档多个时在档内按测得延迟选（复用 R182 优先集合机制）；最优档全部被隔离时落到下一档，全部被隔离或没有自有候选时回退到全部中继（含公共中继），不断网。启动参数中继与锚点中继（`use_relay`）优先级为 0；同一地址既是启动参数/锚点又在配置池里时按 0 档算。最优档还没测到延迟时，备份可暂当 home，故障转移不等待隔离。
+- 取舍：纯分档意味着优先中继可达但很慢时仍是 home——这是显式优先级的语义，不做延迟阈值（阈值需要 vendor 延迟数据、扩大改动面）；黑洞/持续失败由现有 `/ping` 健康检查隔离兜底，隔离后自动落到下一档，恢复后放回最优档。想让延迟决定时，把候选设成同一优先级即可。
+- 可观测：诊断日志 `relay.preferred` 在优先集合变化时记录当前档优先级、全部候选的地址与优先级和选择理由（最低未隔离档 / 全部隔离回退 / 无自有候选）；`nexus relay ls` 的优先级列与当前活跃状态可对照看出 home 是否落在最优档。
+- 验收：优先档可达时优先集合只含它（启动参数 0 压配置 100 的实测形态）；优先档被隔离时故障转移到下一档；同档多个全部进入优先集合且都允许当 home、备份档不允许；全部隔离时优先集合为空回退全部中继。见 [功能点与验收](docs/feature-points/relay-mesh.md)。
 
 ## 经中继的连接超过 EasyTier（R183 起）
 
@@ -1041,6 +1050,19 @@
 - 旧网络：持有根密钥的设备启动后，若连接配置里的策略还是旧默认值（没有设备被授权），自动签发一次新策略改成任何成员可承担；只做一次，管理员显式设置过的策略不会被改。
 - 管理员仍可 `nexus transit policy --servers disabled`、`--deny <设备>` 收回，单台设备仍可 `nexus transit disable` 关掉，显式设置优先于默认值。
 - 自动转接优先选 UDP 数据面打通的转接节点（例如放行了 UDP 34342 的公网服务器）；NAT 后面、UDP 进不来的只作退路（经可靠流转接）。
+
+### R189 虚拟网卡地址默认不作直连候选
+- 状态：已实现（未改线上协议。接口分类与虚拟网段判定 `metered::tests`（covers: R189）`PASS`；hermes-wb/anchor 真机升级后 diag 无虚拟直连路径 `NOT_RUN`，待合并后实测）
+- 虚拟网卡（TUN/TAP、WireGuard 及同类隧道接口，如 EasyTier/Tailscale/ZeroTier）上的地址经隧道转发到达，延迟与丢包和中继同级。此前它被当作直连候选，与中继路径反复切换（实测一晚 path.closed 428 次）。
+- 默认排除：本机不通告虚拟网卡上的地址；对端通告的地址落在本机虚拟网段里时也不尝试；转接 UDP 数据面的公布地址同样不带。按接口类型判定、不按地址段判定：物理网卡上的局域网私网地址仍是真直连，照常使用。判不准的接口一律保留（宁可误留，不可误杀真直连）。
+- `nexus daemon --allow-virtual-direct` 显式打开后恢复旧行为；开关状态记在 diag 的 `daemon.start`（`virtual_direct`）。
+- 平台覆盖：Linux 按 sysfs（`tun_flags`、uevent `DEVTYPE`）加接口名判定，并用经虚拟接口的系统路由与点对点对端地址识别主机路由隧道（Tailscale/WireGuard 的 /32）；Android 按接口名（不读 sysfs），默认排除且暂无打开开关；macOS 按接口名（utun 等）；Windows 暂不判定（保守保留，行为与旧版相同，diag `daemon.start` 的 `virtual_direct_supported` 为 false）。容器桥（docker0/br0）有意保守保留。
+- 已知限制：对端（旧版或显式打开开关）主动拨本机虚拟 IP 时，入站连接仍可经隧道建立并成为选中路径，本期不拦截；两端都升级且默认排除时不会发生。
+### R193 离线设备显示最后在线时间
+- 状态：已实现（未改节点间协议：只在本机控制回应的 `StatusReport` 末尾加可选字段 `last_seen`，同 R148 `profile` 的加法；本机控制通道是 postcard 顺序编码，命令行与常驻程序版本不一致时 `ls`/`status` 回应可能解码失败，升级后需重启常驻程序，`nexus doctor` 会指出版本不一致。`nexus-cli` 列表/状态/JSON 单测、`nexus-runtime` 记录/节流/重启恢复单测、`nexus-wire` 混版解码单测 `PASS`；真机混跑 `NOT_RUN`。见 [需求与验收](docs/feature-points/last-seen.md)）
+- 常驻程序记录每台名册设备上次与本机成功通信的时间：出站 RPC/长流（终端、执行、服务连接）收到回应、或名册内对端发来 RPC 请求，都算一次（探测被拒或对方自称是别的节点不算；数据面流量不算，长流只记建立时刻）。记录持久化在数据目录（`last-seen-v1`），常驻程序重启后还在；落盘节流一分钟一次，时钟回拨不让记录倒退，已移出名册的设备记录会被清掉。
+- `nexus ls` 与 `nexus status <设备>` 的离线行带相对时间：「离线，最后在线 12 分钟前 / 3 小时前 / 3 天前 / 刚刚」；从没联系上过的设备只显示「离线」，不编造时间。在线设备和本机的文本行不显示这一项；`--json` 一律增加 `last_seen_ms`（在线设备约为当前时间，没有记录时为 `null`），`schema` 递增到 3。
+- 记录只在本机：不经名册或 gossip 传播，所以一台从没和本机通过话的设备在本机仍是「离线」无时间，哪怕它刚和别的设备通过话。跨设备共享最后在线不在本需求内。
 
 ### R175 本机 SOCKS5 上游名单：先测试通过才能选用
 - 状态：已实现（与 Android R168 的 SOCKS5 名单同一规则，**未改线上协议**：只在本机管理白名单 `management::Request` 加 `Socks5Upstreams`、`Socks5UpstreamTest`、`Socks5UpstreamRemove`。探测与名单 `crates/nexus-cli/src/management_socks5.rs` 单元测试 `PASS`（本地假 SOCKS5）；管理界面 `apps/nexus-management/tests/app-routing.test.mjs` `PASS(chromium)`；真实上游代理 `NOT_RUN`。Stitch `cb40c755…`）
@@ -1112,6 +1134,23 @@
 - 启用本地代理引擎（R142）时，常驻状态通知头部由 `本地代理引擎` 改为 `代理 · <节点名>`（`DIRECT` 显示「直连」、`REJECT` 显示「拒绝」，节点名最多 16 字）；展开后最后一行是整条选择链与最近测得的延迟：`代理节点：节点选择 → 自动选择 → 香港 01 · 86 ms`（没测过不写延迟，链超过 4 级只留首尾）。
 - 「当前节点」= 主策略组顺着各组当前选择（`now`）走到的具体节点。主策略组是兜底规则 `MATCH` 指向的策略组（经本机控制接口 `GET /rules`，每个引擎进程问一次）；它不是策略组（如 `MATCH,DIRECT`）时取订阅里第一个策略组。来自 proxy-provider、不在 `/proxies` 里的节点照样显示；负载均衡等没有「当前选择」的组就显示组名。每次状态刷新经 `GET /proxies` 查一次（最多等 0.8 秒），在手机上切换节点后下次刷新即更新。
 - 引擎没在跑、查询失败或解析不出（找不到主策略组、组互相引用成环）时仍显示 `本地代理引擎`，不猜。锁屏版本不显示节点名。
+
+### R190 订阅命中可观测性：这条流量命中了哪条规则、走了哪个节点
+- 状态：已实现（待真机验收。协议 19.29 新增 `ManagedRequest::GetSubscriptionHits` / `ManagedResponse::SubscriptionHits`（append-only，旧版本回应「版本较旧」）。差分采集、聚合、环形缓冲、落盘恢复、清空/记录开关、从未命中识别、域名匹配器单测见 `proxy_engine::tests::hits_*` / `domain_test_*`；wire scope 与旧编码拒绝见 `management::tests::subscription_hits_*`；doctor 摘要单测；管理页 `apps/nexus-management/tests/proxy-engine.test.mjs`。沙盒实测（2026-12-16）：`cargo test -p nexus-cli --lib proxy_engine` 15/15、`doctor`+`managed_cli` 18/18、`cargo test -p nexus-wire`（lib 12/12、compat 2/2，fixtures/19.29.txt 已 bless）、`cargo check -p nexus-cli/-runtime/-wire/-android`、`python3 tools/check.py`（189/189）与 `--self-test`、管理页 `tsc --noEmit`+vite build+`proxy-engine.test.mjs`（headless chromium）均 PASS。真实订阅流量归因与真机（k60）`manage hits` 验收 `NOT_RUN` / `BLOCKED(real-device)`。见 [设计与验收](docs/feature-points/subscription-observability.md)）
+- 采集：daemon 内的代理引擎 supervisor 伴随任务每 1 秒轮询 clash-rs 本机控制接口 `GET /connections` 并按连接 id 差分：新连接记一条决策（时间、host、端口、tcp/udp、命中规则类型与内容、策略组链与实际节点、上下行流量），消失的连接用最后一次采样补全流量。**采样采集**：两次采样之间生灭的短连接（<1 秒）可能漏采，CLI/UI/远程输出均标注采样。轮询失败静默退避，不影响引擎主流程；记录关闭时跳过采集，重新开启时先建基线、不补记关闭期间已存在的连接。
+- 存储与隐私：进程内环形缓冲 2000 条 + 增量聚合（按规则/域名/策略组/节点、直连/代理/拒绝占比），快照落盘 `<数据目录>/proxy-engine/hits.json`（0600 私有权限、原子写、节流 ≥5 秒），daemon 重启后聚合保留、最近记录恢复。只记 host（域名/IP）+ 端口 + 规则归因 + 流量计数，不记 URL、路径、query、源地址、内容；控制器 secret 与订阅 URL 不进命中数据、不出本机。可关闭记录（默认开）、可一键清空。
+- 暴露面：CLI `nexus proxy-engine hits [--limit N] [--json]`（最近决策）、`stats [--json]`（聚合 + 从未命中的规则，引擎运行时由 `GET /rules` 全集减命中集）、`test <域名或IP[:端口]> [--json]`（域名测试）、`hits-clear`、`hits-record on|off`；`nexus doctor` 增加订阅命中摘要项（引擎状态/记录开关/总决策/Top 规则域名/直连占比，未启用时明确标注）；远程 `nexus manage hits <设备> [--limit N]`（需 `read-diagnostics` 授权）；管理页「代理订阅」新增「订阅命中」区（统计概览、规则列表+命中计数与从未命中标识、点规则看最近命中域名、域名测试输入框、记录开关与清空）。
+- 域名测试：本地解析清洗后运行配置的 `rules` 顺序匹配 `DOMAIN`/`DOMAIN-SUFFIX`/`DOMAIN-KEYWORD`/`IP-CIDR`/`IP-CIDR6`/`DST-PORT`/`MATCH`；`GEOIP`/`RULE-SET`/`PROCESS-NAME` 等无法本地判定的规则跳过并列出清单，结果带近似标注；命中策略组后经 `/proxies` 解析当前节点，引擎未运行时如实说无法解析、不编造。
+- 本机读取方式与现有 proxy-engine 命令一致：CLI/UI 直读数据目录落盘快照（同进程时读 supervisor 的最新数据），不新增 daemon ctl 变体；清空/记录开关经快照 generation 同步回 daemon，避免已清空记录被写回。
+### R192 管理界面发布本机端口入口在设备页直接可达
+- 状态：已实现（未改协议、未改常驻程序：复用 R37 的 `LocalServicePublish` / `LocalServiceRegistrations` / `LocalServiceRemove` 管理请求与 Android JNI 透传。管理页 `apps/nexus-management/tests/ui.test.mjs` 断言跨节点管理页无此面板、未选中本机时面板可见并完成发布/取消流程、选中本机发布后详情区「已发布服务」刷新出现新服务，`PASS(chromium)`（3/3，本机 headless shell）；k60 真机无线调试 ADB 端到端 `NOT_RUN` / `BLOCKED(real-device)`。见 [需求与验收](docs/feature-points/local-service-publish-entry.md)）
+- 「设备与服务」页只要设备列表里有本机设备，就在设备列表之后、详情区之前直接显示「发布本机服务」面板（移动端少滚动），不需要先在列表里选中本机；选中本机时也只有一个面板，不重复。跨节点管理页不显示这个面板（那里管的是别的节点，发布的是本机端口容易误解）。
+- 面板说明里给出无线调试 ADB 的用法：把手机无线调试的 ADB 端口以 TCP 发布为服务名 `adb` 后，其它设备运行 `nexus connect <本机名>/adb --listen 127.0.0.1:15555`（保持前台），再 `adb connect 127.0.0.1:15555`。原有安全说明不变：只登记 127.0.0.1、获现有网络规则授权的设备可访问、不创建公网分享。
+- 发布或取消发布后，详情区的「已发布服务」列表随之刷新（与改动前选中本机时一致）。
+### R194 设备列表排序：本机第一、在线其次、离线最后
+- 状态：已实现（**未改线上协议**。排序纯函数 `nexus-wire::sort_list_entries` 单测与 CLI 渲染单测 `PASS`；真机 `NOT_RUN`。见 [需求与验收](docs/feature-points/device-list-order.md)）
+- `nexus ls`（文本与 `--json`）与管理页设备列表统一排序：本机第一、在线设备其次、离线设备最后；组内保持名册序，在线状态变化时只跨组移动，组内不引入抖动。
+- 排序一处实现（`nexus-wire`）：常驻程序在 `CtlRequest::List` 源头排，CLI 渲染前用同一函数再排，旧版常驻程序下 `ls` 也同样有序。本机报告离线（未入网等）时仍排第一。
 
 ## 首页实测延迟与吞吐（R195）
 

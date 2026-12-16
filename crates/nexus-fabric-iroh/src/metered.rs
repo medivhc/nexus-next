@@ -27,17 +27,24 @@ fn auto_metered(name: &str, system: Option<&BTreeMap<String, bool>>) -> bool {
     }
 }
 
-/// 一个接口：名字、地址、自动识别的结果。
+/// 一个接口：名字、地址（含前缀长度）、自动识别的结果。
 pub(crate) struct Iface {
     pub name: String,
     pub addrs: Vec<IpAddr>,
+    /// 每个地址所在网段的前缀长度，与 `addrs` 一一对应；读不到掩码时是主机路由（/32、/128）。
+    pub prefixes: Vec<u8>,
     pub auto_metered: bool,
+    /// 虚拟网卡（TUN/TAP、WireGuard 等，R189）：上面的地址是隧道另一端的转发，不是真直连。
+    pub virtual_iface: bool,
+    /// 点对点接口的对端地址（主机路由隧道如 Tailscale/WireGuard 的 /32 配置靠它识别对端）。
+    pub dst_addrs: Vec<IpAddr>,
 }
 
 /// 现在启用的、不是回环的接口（按名字排序）。
 pub(crate) fn scan() -> Vec<Iface> {
     #[cfg_attr(not(any(target_os = "linux", target_os = "android", target_os = "macos")), allow(unused_mut))]
-    let mut by_name: BTreeMap<String, Vec<IpAddr>> = BTreeMap::new();
+    let mut by_name: BTreeMap<String, Vec<(IpAddr, u8)>> = BTreeMap::new();
+    let mut dst_by_name: BTreeMap<String, Vec<IpAddr>> = BTreeMap::new();
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     if let Ok(list) = nix::ifaddrs::getifaddrs() {
         use nix::net::if_::InterfaceFlags;
@@ -46,22 +53,40 @@ pub(crate) fn scan() -> Vec<Iface> {
                 continue;
             }
             let Some(addr) = ifa.address else { continue };
-            let ip = if let Some(a) = addr.as_sockaddr_in() {
-                IpAddr::V4(a.ip())
+            let (ip, host_prefix) = if let Some(a) = addr.as_sockaddr_in() {
+                (IpAddr::V4(a.ip()), 32u8)
             } else if let Some(a) = addr.as_sockaddr_in6() {
-                IpAddr::V6(a.ip())
+                (IpAddr::V6(a.ip()), 128u8)
             } else {
                 continue;
             };
-            by_name.entry(ifa.interface_name).or_default().push(ip);
+            let prefix = ifa
+                .netmask
+                .and_then(|m| {
+                    if let Some(a) = m.as_sockaddr_in() {
+                        Some(u32::from(a.ip()).count_ones() as u8)
+                    } else {
+                        m.as_sockaddr_in6().map(|a| u128::from(a.ip()).count_ones() as u8)
+                    }
+                })
+                .unwrap_or(host_prefix);
+            if let Some(dst) = ifa.destination.and_then(|d| {
+                d.as_sockaddr_in().map(|a| IpAddr::V4(a.ip())).or_else(|| d.as_sockaddr_in6().map(|a| IpAddr::V6(a.ip())))
+            }) {
+                dst_by_name.entry(ifa.interface_name.clone()).or_default().push(dst);
+            }
+            by_name.entry(ifa.interface_name).or_default().push((ip, prefix));
         }
     }
     let system = SYSTEM.lock().unwrap_or_else(|e| e.into_inner()).clone();
     by_name
         .into_iter()
-        .map(|(name, addrs)| {
+        .map(|(name, nets)| {
             let auto_metered = auto_metered(&name, system.as_ref());
-            Iface { name, addrs, auto_metered }
+            let virtual_iface = looks_virtual(&name);
+            let (addrs, prefixes) = nets.into_iter().unzip();
+            let dst_addrs = dst_by_name.remove(&name).unwrap_or_default();
+            Iface { name, addrs, prefixes, auto_metered, virtual_iface, dst_addrs }
         })
         .collect()
 }
@@ -89,10 +114,124 @@ pub(crate) fn looks_metered(name: &str) -> bool {
     }
 }
 
+/// 是不是虚拟网卡（R189）：TUN/TAP、WireGuard 及同类隧道接口。上面的地址经隧道转发
+/// （EasyTier、Tailscale、ZeroTier 等），延迟和丢包与中继同级，不算真直连。
+/// 只认确凿的虚拟接口；判不准一律当物理网卡（宁可误留，不可误杀真直连）。
+/// 按接口类型判、不按地址段判：物理网卡上的私网地址是真直连，照常保留。
+pub(crate) fn looks_virtual(name: &str) -> bool {
+    // 常见隧道接口名：Linux 的 tun/tap/wg、macOS 的 utun、ZeroTier 的 zt…、PPP、IPsec。
+    const PREFIXES: [&str; 11] = ["tun", "tap", "wg", "utun", "zt", "tailscale", "ppp", "ipsec", "easytier", "gif", "stf"];
+    if PREFIXES.iter().any(|p| name.starts_with(p)) {
+        return true;
+    }
+    // Android 同 looks_metered：不读 sysfs，避免 SELinux 拒绝日志刷屏；名字已覆盖 tun0。
+    #[cfg(target_os = "android")]
+    {
+        false
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let sys = format!("/sys/class/net/{name}");
+        // TUN/TAP 驱动暴露 tun_flags；WireGuard 等在 uevent 里报 DEVTYPE。
+        if std::path::Path::new(&format!("{sys}/tun_flags")).exists() {
+            return true;
+        }
+        std::fs::read_to_string(format!("{sys}/uevent")).is_ok_and(|u| {
+            u.lines().any(|l| matches!(l.trim(), "DEVTYPE=tun" | "DEVTYPE=wireguard" | "DEVTYPE=ipip" | "DEVTYPE=gre" | "DEVTYPE=sit" | "DEVTYPE=vti" | "DEVTYPE=vxlan" | "DEVTYPE=xfrm"))
+        })
+    }
+}
+
+/// 本机虚拟网卡上的网段（地址、前缀长度）：接口网段、点对点对端地址，
+/// 以及经虚拟接口的系统路由（Linux）。主机路由隧道（Tailscale/WireGuard 的 /32）
+/// 靠后两项才能识别对端地址。
+pub(crate) fn virtual_nets(ifaces: &[Iface]) -> Vec<(IpAddr, u8)> {
+    let mut nets: Vec<(IpAddr, u8)> = ifaces
+        .iter()
+        .filter(|i| i.virtual_iface)
+        .flat_map(|i| {
+            i.addrs
+                .iter()
+                .copied()
+                .zip(i.prefixes.iter().copied())
+                .chain(i.dst_addrs.iter().map(|d| (*d, if d.is_ipv4() { 32 } else { 128 })))
+        })
+        .collect();
+    #[cfg(target_os = "linux")]
+    {
+        let names: Vec<&str> = ifaces.iter().filter(|i| i.virtual_iface).map(|i| i.name.as_str()).collect();
+        if !names.is_empty() {
+            if let Ok(text) = std::fs::read_to_string("/proc/net/route") {
+                nets.extend(parse_routes(&text, &names));
+            }
+        }
+    }
+    nets
+}
+
+/// 解析 /proc/net/route 里经指定接口的 IPv4 路由网段（纯函数，可测）。
+#[cfg(any(target_os = "linux", test))]
+fn parse_routes(text: &str, ifaces: &[&str]) -> Vec<(IpAddr, u8)> {
+    text.lines()
+        .skip(1)
+        .filter_map(|line| {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if !ifaces.contains(&f.first().copied()?) {
+                return None;
+            }
+            let dest = u32::from_str_radix(f.get(1)?, 16).ok()?;
+            let mask = u32::from_str_radix(f.get(7)?, 16).ok()?;
+            // 内核把网络字节序的地址当作本机整数打印：按本机字节序还原成字节就是地址。
+            Some((IpAddr::V4(std::net::Ipv4Addr::from(dest.to_ne_bytes())), mask.count_ones() as u8))
+        })
+        .collect()
+}
+
+/// 本机虚拟网卡上的地址（通告时精确剥掉，不按网段，免得误剥重叠网段里的物理地址）。
+pub(crate) fn own_virtual_addrs(ifaces: &[Iface]) -> Vec<IpAddr> {
+    ifaces.iter().filter(|i| i.virtual_iface).flat_map(|i| i.addrs.iter().copied()).collect()
+}
+
+/// `ip` 是否落在本机某个虚拟网段里（即经隧道才够得着）。
+/// 过宽或特殊的网段不参与判定（保守保留）：/0 默认路由、链路本地网段。
+pub(crate) fn in_virtual_net(ip: IpAddr, nets: &[(IpAddr, u8)]) -> bool {
+    nets.iter().any(|&(net, prefix)| {
+        if prefix == 0 {
+            return false;
+        }
+        let link_local_net = match net {
+            IpAddr::V4(n) => n.octets()[0] == 169 && n.octets()[1] == 254,
+            IpAddr::V6(n) => (n.segments()[0] & 0xffc0) == 0xfe80,
+        };
+        !link_local_net && in_subnet(ip, net, prefix)
+    })
+}
+
+fn in_subnet(ip: IpAddr, net: IpAddr, prefix: u8) -> bool {
+    match (ip, net) {
+        (IpAddr::V4(ip), IpAddr::V4(net)) => {
+            if prefix == 0 {
+                return true;
+            }
+            let shift = 32 - u32::from(prefix.min(32));
+            (u32::from(ip) >> shift) == (u32::from(net) >> shift)
+        }
+        (IpAddr::V6(ip), IpAddr::V6(net)) => {
+            if prefix == 0 {
+                return true;
+            }
+            let shift = 128 - u32::from(prefix.min(128));
+            (u128::from(ip) >> shift) == (u128::from(net) >> shift)
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{auto_metered, looks_metered};
+    use super::{auto_metered, in_virtual_net, looks_metered, looks_virtual, own_virtual_addrs, parse_routes, virtual_nets, Iface};
     use std::collections::BTreeMap;
+    use std::net::IpAddr;
 
     // covers: R88
     #[test]
@@ -117,5 +256,63 @@ mod tests {
         for n in ["eth0", "wlan0", "enp3s0", "wlp2s0", "docker0"] {
             assert!(!looks_metered(n), "{n}");
         }
+    }
+
+    // covers: R189
+    #[test]
+    fn tunnel_names_are_virtual_and_physical_names_are_not() {
+        for n in ["tun0", "tap0", "wg0", "utun3", "ztabc123", "tailscale0", "ppp0"] {
+            assert!(looks_virtual(n), "{n}");
+        }
+        // 物理网卡（含私网地址的局域网口）与判不准的接口一律保留。
+        for n in ["eth0", "wlan0", "enp3s0", "wlp2s0", "en0", "docker0", "br0", "bond0"] {
+            assert!(!looks_virtual(n), "{n}");
+        }
+    }
+
+    // covers: R189
+    #[test]
+    fn virtual_nets_cover_only_virtual_interfaces() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let ifaces = vec![
+            Iface { name: "eth0".into(), addrs: vec![ip("192.168.1.10")], prefixes: vec![24], auto_metered: false, virtual_iface: false, dst_addrs: vec![] },
+            Iface { name: "tun0".into(), addrs: vec![ip("10.144.144.133")], prefixes: vec![24], auto_metered: false, virtual_iface: true, dst_addrs: vec![] },
+        ];
+        let nets = virtual_nets(&ifaces);
+        // EasyTier 网段里的对端经隧道才够得着；同局域网的物理地址不算虚拟。
+        assert!(in_virtual_net(ip("10.144.144.11"), &nets));
+        assert!(!in_virtual_net(ip("192.168.1.20"), &nets));
+        assert!(!in_virtual_net(ip("10.144.145.11"), &nets));
+        assert!(!in_virtual_net(ip("2001:db8::1"), &nets));
+        // 通告侧精确匹配本机虚拟地址，不连带物理地址。
+        assert_eq!(own_virtual_addrs(&ifaces), vec![ip("10.144.144.133")]);
+    }
+
+    // covers: R189
+    #[test]
+    fn host_route_tunnels_and_overbroad_nets() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        // Tailscale 式 /32：靠点对点对端地址识别。
+        let ifaces = vec![Iface {
+            name: "tailscale0".into(),
+            addrs: vec![ip("100.101.102.103")],
+            prefixes: vec![32],
+            auto_metered: false,
+            virtual_iface: true,
+            dst_addrs: vec![ip("100.104.105.106")],
+        }];
+        let nets = virtual_nets(&ifaces);
+        assert!(in_virtual_net(ip("100.104.105.106"), &nets));
+        // 过宽/链路本地网段不参与判定，保守保留真直连。
+        assert!(!in_virtual_net(ip("192.168.1.20"), &[(ip("0.0.0.0"), 0)]));
+        assert!(!in_virtual_net(ip("fe80::2"), &[(ip("fe80::1"), 64)]));
+        assert!(!in_virtual_net(ip("169.254.1.2"), &[(ip("169.254.1.1"), 16)]));
+        // 经虚拟接口的系统路由（WireGuard AllowedIPs）补上对端网段。
+        let route_text = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\
+            wg0\t0000A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n\
+            eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n";
+        let routes = parse_routes(route_text, &["wg0"]);
+        assert_eq!(routes, vec![(ip("192.168.0.0"), 24)]);
+        assert!(in_virtual_net(ip("192.168.0.9"), &routes));
     }
 }

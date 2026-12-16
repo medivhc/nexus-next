@@ -173,6 +173,37 @@ class Device:
     def wait_tap(self, what, predicate, timeout=60):
         wait_for(what, lambda: self.tap(self.ui(), predicate), timeout=timeout, interval=1.0)
 
+    def wait_tap_scrolling(self, what, predicate, timeout=30):
+        # An element that appears below the fold when a panel expands (the
+        # delegated inbox list on the 320x640 emulator) is absent from the
+        # accessibility tree until scrolled into view, so waiting in place
+        # can never succeed. Scroll down in small steps between attempts;
+        # if the label is already visible but not tappable (e.g. disabled),
+        # wait in place instead of scrolling past it.
+        deadline = time.monotonic() + timeout
+        match = re.findall(r"(\d+)x(\d+)", self.shell("wm", "size", check=False))
+        width, height = map(int, match[-1]) if match else (320, 640)
+        while True:
+            tree = self.ui()
+            if self.tap(tree, predicate):
+                return
+            if time.monotonic() > deadline:
+                raise RuntimeError(f"超时未就绪：{what}（可见文本：{self.ui_values()[:40]}）")
+            visible = tree is not None and any(
+                predicate(value.strip())
+                for node in tree.iter("node")
+                for value in (node.get("text", ""), node.get("content-desc", ""))
+                if value.strip()
+            )
+            if visible:
+                time.sleep(1.0)
+                continue
+            self.shell(
+                "input", "swipe", width // 2, height * 3 // 5, width // 2, height * 2 // 5, 400,
+                check=False,
+            )
+            time.sleep(0.8)
+
 
 def host_fixture(stack, args, work, proof):
     records = []
@@ -314,13 +345,13 @@ def check_delegated_enrollment(stack, args, work, device, r_url, disc_url, admin
         else:
             roles = [row.get("role") for row in device.nexus("ls").get("devices", [])]
             raise AssertionError(f"cannot open signer picker: {diagnostics}; trust roles={roles}")
-        device.wait_tap("查阅核验后的收件箱", lambda v: v == "查看委托收件箱", timeout=30)
+        device.wait_tap_scrolling("查阅核验后的收件箱", lambda v: v == "查看委托收件箱", timeout=30)
         wait_for("手机收件箱确实看见测试申请", lambda: "notice-applicant" in device.ui_values(), timeout=35)
 
     if args.delegated_approval:
         open_delegated_inbox()
         print("通过  Android 选择签发设备并通过真实委托收件箱读取待审申请")
-        device.wait_tap("在手机收件箱核对并批准", lambda v: v == "核对并批准", timeout=30)
+        device.wait_tap_scrolling("在手机收件箱核对并批准", lambda v: v == "核对并批准", timeout=30)
         # WebView may omit the DOM id on the accessibility EditText. Limit any
         # fallback to the unique password field in the visible approval form.
         diagnostics = {"tree": False, "confirm": False, "exact_field": False, "password_field": False}
@@ -391,7 +422,7 @@ def check_delegated_enrollment(stack, args, work, device, r_url, disc_url, admin
 
     def enable_notice_on_phone():
         open_delegated_inbox()
-        device.wait_tap("显式启用本次连接提醒", lambda v: v == "开启本次连接的入网提醒", timeout=25)
+        device.wait_tap_scrolling("显式启用本次连接提醒", lambda v: v == "开启本次连接的入网提醒", timeout=25)
     enable_notice_on_phone()
     # Check the unlocked overview using the same authenticated inbox observation.
     device.shell("am", "start", "-n", f"{APP}/.MainActivity")
