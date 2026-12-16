@@ -59,8 +59,8 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
-/// `--json` 输出的结构版本。结构发生不兼容变化时递增。
-pub const JSON_SCHEMA: u32 = 2;
+/// `--json` 输出的结构版本。结构发生不兼容变化时递增（R189 加 `last_seen_ms` 递增到 3）。
+pub const JSON_SCHEMA: u32 = 3;
 
 /// 服务名字的后缀：home 上的 web 是 web.home.internal。
 pub const SERVICE_SUFFIX: &str = "internal";

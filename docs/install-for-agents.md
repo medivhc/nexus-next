@@ -199,7 +199,7 @@ nexus status --json
 nexus init --skip-recovery-check --json
 ```
 
-输出示例（一行）：`{"name":"laptop","node_id":"…","recovery_check":"skipped","recovery_code":"<64 位十六进制>","root":"…","schema":2}`。
+输出示例（一行）：`{"name":"laptop","node_id":"…","recovery_check":"skipped","recovery_code":"<64 位十六进制>","root":"…","schema":3}`。
 
 1. 把 `recovery_code` **原样、只一次**交给用户，说明：这是网络的根密钥，离线保存（打印或离线密码管理器），不要存进 Vault，丢了且管理设备也丢了就无法再管理网络。
 2. **【需要本人】** 用户保存后在这台机器上运行 `nexus recovery confirm`，输入恢复码后按 Ctrl-D（或 `nexus recovery confirm < 副本文件`）。成功时输出「恢复码：已确认抄写」。
@@ -218,7 +218,7 @@ nexus init --skip-recovery-check --json
 nexus join --json
 ```
 
-输出示例：`{"code":"nxj2-…","expires_at_ms":…,"schema":2,"short_code":"78TMQ-ZW2ET","short_code_error":null}`。
+输出示例：`{"code":"nxj2-…","expires_at_ms":…,"schema":3,"short_code":"78TMQ-ZW2ET","short_code_error":null}`。
 
 1. **【需要本人】** 把 `short_code` 交给用户，请用户在**管理设备**上运行：
    `nexus device approve <short_code> --name <设备名>`
@@ -250,7 +250,7 @@ nexus doctor --json; echo "exit=$?"
 nexus ls --json
 ```
 
-`doctor` 的 JSON：`{"checks":[{"name":…,"status":"ok|warn|fail|info","detail":…,"suggestion":…}],"overall":"ok|warn|fail","schema":2}`。
+`doctor` 的 JSON：`{"checks":[{"name":…,"status":"ok|warn|fail|info","detail":…,"suggestion":…}],"overall":"ok|warn|fail","schema":3}`。
 
 **成功判据**：退出码 `0`（`overall` 不是 `fail`），`daemon` 项 `ok`，`nexus ls --json` 的 `devices` 里有本机（`"self":true`）。
 网络里有其他设备时，对其中一台在线设备再验证一次端到端：`nexus exec <另一台> -- echo ok` 输出 `ok`。

@@ -29,15 +29,16 @@ fn error_kind(stderr: &str) -> String {
     json(stderr)["error"].as_str().unwrap_or_default().to_string()
 }
 
-// R148 加了 capabilities、host、profile_observed_at_ms（只增不改，schema 不变）。
-const STATUS_KEYS: [&str; 14] = [
-    "capabilities", "host", "name", "node_id", "online", "path", "profile_observed_at_ms", "role", "roster_version", "rtt_ms", "schema",
-    "started_at_ms", "uptime_ms", "version",
+// R148 加了 capabilities、host、profile_observed_at_ms（只增不改，schema 不变）；
+// R189 加了 last_seen_ms，JSON_SCHEMA 递增到 3。
+const STATUS_KEYS: [&str; 15] = [
+    "capabilities", "host", "last_seen_ms", "name", "node_id", "online", "path", "profile_observed_at_ms", "role", "roster_version", "rtt_ms",
+    "schema", "started_at_ms", "uptime_ms", "version",
 ];
 // 查看本机时还有本机网段与监听端口自检（R149）和守护方式（R146）。
-const LOCAL_STATUS_KEYS: [&str; 19] = [
-    "capabilities", "host", "local_network", "name", "node_id", "online", "path", "profile_observed_at_ms", "role", "roster_version",
-    "rtt_ms", "schema", "started_at_ms", "supervisor", "supervisor_definition", "supervisor_linger", "supervisor_next_steps",
+const LOCAL_STATUS_KEYS: [&str; 20] = [
+    "capabilities", "host", "last_seen_ms", "local_network", "name", "node_id", "online", "path", "profile_observed_at_ms", "role",
+    "roster_version", "rtt_ms", "schema", "started_at_ms", "supervisor", "supervisor_definition", "supervisor_linger", "supervisor_next_steps",
     "uptime_ms", "version",
 ];
 
@@ -55,7 +56,7 @@ scenario! {
         assert_eq!(out.stderr, "");
         let v = json(&out.stdout);
         assert_eq!(keys(&v), LOCAL_STATUS_KEYS, "--json 的结构发生了变化；如果是有意的，请递增 JSON_SCHEMA");
-        assert_eq!(v["schema"], 2);
+        assert_eq!(v["schema"], 3);
         assert_eq!(v["name"], "laptop");
         assert_eq!(v["online"], true);
         assert_eq!(v["role"], Value::Null);
