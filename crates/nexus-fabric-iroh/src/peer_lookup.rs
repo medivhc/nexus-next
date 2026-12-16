@@ -26,6 +26,8 @@ pub(crate) struct PeerLookup(Arc<Mutex<State>>);
 struct State {
     slots: Vec<Arc<Slot>>,
     last_data: Option<EndpointData>,
+    /// 出站代理（R197）：PKARR 经 endpoint 代理出站，这里只定超时预算。
+    proxy: Option<crate::egress_proxy::ProxyEndpoint>,
 }
 
 #[derive(Debug)]
@@ -36,6 +38,10 @@ struct Slot {
 }
 
 impl PeerLookup {
+    pub(crate) fn new(proxy: Option<crate::egress_proxy::ProxyEndpoint>) -> Self {
+        Self(Arc::new(Mutex::new(State { proxy, ..State::default() })))
+    }
+
     /// Atomically apply the configured services. Removed publishers are dropped,
     /// while kept services keep their republish timers and client connections.
     pub(crate) fn set_urls(&self, ep: &Endpoint, urls: &[String]) -> io::Result<()> {
@@ -111,9 +117,9 @@ fn timestamp_in_window(timestamp: u64, now: u64) -> bool {
         && timestamp.saturating_sub(now) <= MAX_CLOCK_SKEW.as_micros() as u64
 }
 
-async fn resolve(client: PkarrRelayClient, id: EndpointId) -> Result<Item, Error> {
+async fn resolve(client: PkarrRelayClient, id: EndpointId, proxy: Option<crate::egress_proxy::ProxyEndpoint>) -> Result<Item, Error> {
     // resolve() verifies the PKARR packet's signature against the requested key.
-    let packet = tokio::time::timeout(crate::rendezvous::request_timeout(REQUEST_TIMEOUT), client.resolve(id))
+    let packet = tokio::time::timeout(crate::egress_proxy::request_timeout(proxy.as_ref(), REQUEST_TIMEOUT), client.resolve(id))
         .await
         .map_err(lookup_error)??;
     let timestamp = packet.timestamp().as_micros();
@@ -147,20 +153,16 @@ impl AddressLookup for PeerLookup {
     }
 
     fn resolve(&self, id: EndpointId) -> Option<BoxStream<'static, Result<Item, Error>>> {
-        let clients: Vec<_> = self
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .slots
-            .iter()
-            .map(|slot| slot.client.clone())
-            .collect();
+        let (clients, proxy): (Vec<_>, _) = {
+            let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            (state.slots.iter().map(|slot| slot.client.clone()).collect(), state.proxy.clone())
+        };
         if clients.is_empty() {
             return None;
         }
         Some(
             stream::iter(clients)
-                .map(move |client| resolve(client, id))
+                .map(move |client| resolve(client, id, proxy.clone()))
                 .buffer_unordered(MAX_CONCURRENT_LOOKUPS)
                 .boxed(),
         )

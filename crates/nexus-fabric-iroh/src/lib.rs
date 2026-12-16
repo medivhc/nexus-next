@@ -35,6 +35,10 @@ mod metered;
 #[cfg(not(target_arch = "wasm32"))]
 pub use metered::set_system_networks;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod egress_proxy;
+#[cfg(not(target_arch = "wasm32"))]
+pub use egress_proxy::EgressProxy;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod discovery;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod rendezvous;
@@ -148,12 +152,16 @@ pub struct Config {
     /// 默认 `false`：隧道地址经转发到达，延迟丢包与中继同级，还会和中继路径反复切换；
     /// 物理网卡上的私网地址不受影响。显式打开才恢复旧行为。
     pub allow_virtual_direct: bool,
+    /// 出站代理（R197）：中继、PKARR、发现服务等全部出站 HTTP(S) 共用。
+    /// 默认直连；`NEXUS_RELAY_PROXY_FROM_ENV=1` 兼容等价于 `Env`。
+    #[cfg(not(target_arch = "wasm32"))]
+    pub egress_proxy: EgressProxy,
 }
 
 impl Config {
     /// 只在本机回环地址上通信，不连任何外部服务。用于测试。
     pub fn local_only() -> Self {
-        Self { relay: Relay::Disabled, discovery: false, bind: Some(([127, 0, 0, 1], 0).into()), direct: true, scheduling: true, rendezvous: None, allow_virtual_direct: true }
+        Self { relay: Relay::Disabled, discovery: false, bind: Some(([127, 0, 0, 1], 0).into()), direct: true, scheduling: true, rendezvous: None, allow_virtual_direct: true, #[cfg(not(target_arch = "wasm32"))] egress_proxy: EgressProxy::Off }
     }
 }
 
@@ -170,6 +178,8 @@ impl Default for Config {
             #[cfg(target_arch = "wasm32")]
             rendezvous: None,
             allow_virtual_direct: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            egress_proxy: EgressProxy::Direct,
         }
     }
 }
@@ -267,6 +277,9 @@ pub struct IrohTransport {
     /// 中继候选的健康状态（R127），后台任务维护。
     #[cfg(not(target_arch = "wasm32"))]
     health: std::sync::Arc<std::sync::Mutex<pool::RelayHealth>>,
+    /// 解析后的出站代理（R197）：`None` 直连。发现/推送/探测/健康检查共用。
+    #[cfg(not(target_arch = "wasm32"))]
+    egress_proxy: Option<egress_proxy::ProxyEndpoint>,
 }
 
 fn io_err(e: impl std::fmt::Display) -> io::Error {
@@ -411,11 +424,14 @@ impl IrohTransport {
             builder = builder.clear_ip_transports().bind_addr(addr).map_err(io_err)?;
         }
         #[cfg(not(target_arch = "wasm32"))]
+        let egress_proxy;
+        #[cfg(not(target_arch = "wasm32"))]
         {
-            // Relay egress through an existing HTTP(S) CONNECT proxy is opt-in.
-            // This does not remove endpoint TLS verification or change PKARR.
-            if std::env::var_os("NEXUS_RELAY_PROXY_FROM_ENV").is_some_and(|v| v == "1") {
-                builder = builder.proxy_from_env();
+            // 出站代理（R197）：一个配置收拢中继、PKARR 与发现服务。
+            // 解析失败在这里明确报错，不静默直连；TLS 校验不关。
+            egress_proxy = config.egress_proxy.resolve()?;
+            if let Some(proxy) = &egress_proxy {
+                builder = builder.proxy_url(proxy.url());
             }
             let extra_roots = load_extra_ca_roots();
             if !extra_roots.is_empty() {
@@ -423,7 +439,7 @@ impl IrohTransport {
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
-        let peer_lookup = peer_lookup::PeerLookup::default();
+        let peer_lookup = peer_lookup::PeerLookup::new(egress_proxy.clone());
         let offline = std::env::var_os("NEXUS_TEST_NO_NETWORK").is_some();
         #[cfg(not(target_arch = "wasm32"))]
         if !offline {
@@ -439,7 +455,7 @@ impl IrohTransport {
             if !offline {
                 peer_lookup.set_urls(&ep, &fixed_rendezvous)?;
             }
-            let mut p = pool::RendezvousPool::default();
+            let mut p = pool::RendezvousPool { proxy: egress_proxy.clone(), ..Default::default() };
             for url in &fixed_rendezvous {
                 p.slots.push(pool::RendezvousSlot { url: url.clone(), client: rendezvous::Client::new(url, &ep)?, ok_at: None, error: None });
             }
@@ -480,7 +496,7 @@ impl IrohTransport {
                 ..Default::default()
             }));
             if tokio::runtime::Handle::try_current().is_ok() {
-                tokio::spawn(pool::monitor_relays(ep.clone(), h.clone()));
+                tokio::spawn(pool::monitor_relays(ep.clone(), h.clone(), egress_proxy.clone()));
                 tokio::spawn(conn_diag::watch_home_relay(ep.clone()));
             }
             h
@@ -519,6 +535,8 @@ impl IrohTransport {
             admission: pool::Admission::default(),
             #[cfg(not(target_arch = "wasm32"))]
             health,
+            #[cfg(not(target_arch = "wasm32"))]
+            egress_proxy,
         })
     }
 
@@ -1121,8 +1139,8 @@ impl Transport for IrohTransport {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn rendezvous_timeout(&self, default: std::time::Duration) -> std::time::Duration {
-        let budget = rendezvous::request_timeout(default);
+    fn egress_timeout(&self, default: std::time::Duration) -> std::time::Duration {
+        let budget = egress_proxy::request_timeout(self.egress_proxy.as_ref(), default);
         if budget > default {
             // Allow the individual proxied request to report its own timeout.
             budget + std::time::Duration::from_secs(2)
@@ -1143,7 +1161,7 @@ impl Transport for IrohTransport {
 
     #[cfg(not(target_arch = "wasm32"))]
     async fn push_post(&self, endpoint: &str, headers: Vec<(String, String)>, body: Vec<u8>) -> io::Result<u16> {
-        discovery::push_post(endpoint, self.ep.tls_config(), headers, body).await
+        discovery::push_post(endpoint, self.ep.tls_config(), headers, body, self.egress_proxy.as_ref()).await
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1153,7 +1171,7 @@ impl Transport for IrohTransport {
         record: &nexus_core_proto::enrollment::SignedNetworkRendezvousRecord,
         auth: &nexus_core_proto::enrollment::SignedDiscoveryAuth,
     ) -> io::Result<()> {
-        discovery::publish_record(provider_url, Some(self.ep.tls_config()), record, auth).await
+        discovery::publish_record(provider_url, Some(self.ep.tls_config()), record, auth, self.egress_proxy.as_ref()).await
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1162,7 +1180,7 @@ impl Transport for IrohTransport {
         provider_url: &str,
         network_id: nexus_core_proto::PublicKey,
     ) -> io::Result<Option<nexus_core_proto::enrollment::SignedNetworkRendezvousRecord>> {
-        discovery::resolve_record(provider_url, Some(self.ep.tls_config()), network_id).await
+        discovery::resolve_record(provider_url, Some(self.ep.tls_config()), network_id, self.egress_proxy.as_ref()).await
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1171,7 +1189,7 @@ impl Transport for IrohTransport {
         provider_url: &str,
         request: &nexus_core_proto::enrollment::SignedEnrollmentRequest,
     ) -> io::Result<bool> {
-        discovery::submit_request(provider_url, Some(self.ep.tls_config()), request).await
+        discovery::submit_request(provider_url, Some(self.ep.tls_config()), request, self.egress_proxy.as_ref()).await
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1181,7 +1199,7 @@ impl Transport for IrohTransport {
         network_id: nexus_core_proto::PublicKey,
         auth: &nexus_core_proto::enrollment::SignedDiscoveryAuth,
     ) -> io::Result<Vec<nexus_core_proto::enrollment::SignedEnrollmentRequest>> {
-        discovery::poll_requests(provider_url, Some(self.ep.tls_config()), network_id, auth).await
+        discovery::poll_requests(provider_url, Some(self.ep.tls_config()), network_id, auth, self.egress_proxy.as_ref()).await
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1191,7 +1209,7 @@ impl Transport for IrohTransport {
         decision: &nexus_core_proto::enrollment::SignedEnrollmentDecision,
         auth: &nexus_core_proto::enrollment::SignedDiscoveryAuth,
     ) -> io::Result<()> {
-        discovery::deliver_decision(provider_url, Some(self.ep.tls_config()), decision, auth).await
+        discovery::deliver_decision(provider_url, Some(self.ep.tls_config()), decision, auth, self.egress_proxy.as_ref()).await
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1202,7 +1220,7 @@ impl Transport for IrohTransport {
         request_id: nexus_core_proto::enrollment::RequestId,
         auth: &nexus_core_proto::enrollment::SignedDiscoveryAuth,
     ) -> io::Result<Option<nexus_core_proto::enrollment::SignedEnrollmentDecision>> {
-        discovery::poll_decision(provider_url, Some(self.ep.tls_config()), network_id, request_id, auth).await
+        discovery::poll_decision(provider_url, Some(self.ep.tls_config()), network_id, request_id, auth, self.egress_proxy.as_ref()).await
     }
 
     async fn use_relay(&self, url: &str) -> io::Result<()> {
@@ -1344,7 +1362,7 @@ impl Transport for IrohTransport {
 
     #[cfg(not(target_arch = "wasm32"))]
     async fn probe_relay(&self, url: &str, probe_seeds: [[u8; 32]; 2]) -> nexus_fabric::EndpointProbe {
-        pool::probe_relay(url, probe_seeds, &load_extra_ca_roots()).await
+        pool::probe_relay(url, probe_seeds, &load_extra_ca_roots(), self.egress_proxy.as_ref()).await
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1380,7 +1398,7 @@ impl Transport for IrohTransport {
 
     #[cfg(not(target_arch = "wasm32"))]
     async fn probe_rendezvous(&self, url: &str, seed: [u8; 32]) -> nexus_fabric::EndpointProbe {
-        pool::probe_rendezvous(url, &self.ep, seed).await
+        pool::probe_rendezvous(url, &self.ep, seed, self.egress_proxy.as_ref()).await
     }
 
     #[cfg(not(target_arch = "wasm32"))]

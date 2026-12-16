@@ -30,7 +30,7 @@ pub fn transport_config(local_only: bool, relay: &[String], no_discovery: bool) 
     }
     let relay = parse_relay(relay)?;
     let rendezvous = (!no_discovery).then(|| nexus_fabric_iroh::rendezvous::DEFAULT_URL.to_string());
-    Ok(Config { relay, discovery: !no_discovery, bind: None, direct: true, scheduling: true, rendezvous, allow_virtual_direct: false })
+    Ok(Config { relay, discovery: !no_discovery, bind: None, direct: true, scheduling: true, rendezvous, allow_virtual_direct: false, egress_proxy: nexus_fabric_iroh::EgressProxy::Direct })
 }
 
 fn parse_relay(relay: &[String]) -> Result<Relay, String> {
@@ -263,6 +263,7 @@ async fn run_inner(
         // 本平台是否判定虚拟网卡（R189）：Windows 暂不判定，开关在那里是空操作，日志里要看得出。
         "virtual_direct_supported": cfg!(any(target_os = "linux", target_os = "android", target_os = "macos")),
         "rendezvous": config.rendezvous.is_some(),
+        "egress_proxy": config.egress_proxy.describe(),
         "tun": tun.is_some(),
     });
     // 终端会话交给独立的持有进程（M7.2）：常驻程序重启后会话还在。
@@ -276,6 +277,8 @@ async fn run_inner(
         }
         Err(_) => RealSystem::new(data_dir)?.with_exec_env(exec_env),
     };
+    // 订阅拉取等传输层外的出站 HTTP 共用同一出站代理配置（R197）。
+    nexus_fabric_iroh::egress_proxy::set_global(config.egress_proxy.resolve()?);
     let key = load_or_create_device_key(&system)?;
     let name = name
         .or_else(default_node_name)

@@ -1,5 +1,6 @@
 //! 中继池与碰头服务池（R127–R130）：多候选中继的探测、成员中继的准入、多碰头服务的发布与查询。
 
+use crate::egress_proxy::{self, ProxyEndpoint};
 use crate::rendezvous;
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, RelayMode, RelayUrl, SecretKey, Watcher};
@@ -37,7 +38,7 @@ fn host_port(url: &RelayUrl) -> Option<(String, u16)> {
 /// 1. `tcp`：TCP 握手；
 /// 2. `relay_handshake`：两个临时端点以它为唯一中继完成 TLS（https 时）与中继握手、分配到它；
 /// 3. `relay_forward`：两个只经中继的临时端点之间一次真实的端到端加密往返。
-pub async fn probe_relay(url: &str, seeds: [[u8; 32]; 2], extra_roots: &[rustls_pki_types::CertificateDer<'static>]) -> EndpointProbe {
+pub async fn probe_relay(url: &str, seeds: [[u8; 32]; 2], extra_roots: &[rustls_pki_types::CertificateDer<'static>], proxy: Option<&ProxyEndpoint>) -> EndpointProbe {
     let mut steps = Vec::new();
     let url: RelayUrl = match url.parse() {
         Ok(u) => u,
@@ -51,7 +52,7 @@ pub async fn probe_relay(url: &str, seeds: [[u8; 32]; 2], extra_roots: &[rustls_
         return EndpointProbe { ok: false, steps, rtt_ms: None };
     };
     let started = Instant::now();
-    match tokio::time::timeout(PROBE_STEP_TIMEOUT, tokio::net::TcpStream::connect((host.as_str(), port))).await {
+    match tokio::time::timeout(PROBE_STEP_TIMEOUT, egress_proxy::connect(proxy, &host, port)).await {
         Ok(Ok(_)) => steps.push(step("tcp", true, started, format!("{host}:{port}"))),
         Ok(Err(e)) => {
             steps.push(step("tcp", false, started, format!("{host}:{port}：{e}")));
@@ -73,6 +74,9 @@ pub async fn probe_relay(url: &str, seeds: [[u8; 32]; 2], extra_roots: &[rustls_
                 .clear_ip_transports();
             if !extra_roots.is_empty() {
                 b = b.ca_tls_config(iroh::tls::CaTlsConfig::embedded().with_extra_roots(extra_roots.to_vec()));
+            }
+            if let Some(proxy) = proxy {
+                b = b.proxy_url(proxy.url());
             }
             b.bind().await.map_err(io_err)
         }
@@ -300,6 +304,8 @@ impl RendezvousSlot {
 #[derive(Default)]
 pub(crate) struct RendezvousPool {
     pub(crate) slots: Vec<RendezvousSlot>,
+    /// 出站代理（R197）：PKARR 经 endpoint 代理出站，这里只定超时预算。
+    pub(crate) proxy: Option<ProxyEndpoint>,
 }
 
 impl RendezvousPool {
@@ -320,11 +326,11 @@ pub(crate) async fn pool_put(pool: &std::cell::RefCell<RendezvousPool>, seed: [u
         if p.slots.is_empty() {
             return Err(io::Error::new(io::ErrorKind::Unsupported, "启动时关闭了地址发现，也没有用 --rendezvous 指定"));
         }
-        p.slots.iter().map(|s| (s.url.clone(), s.client.clone())).collect()
+        p.slots.iter().map(|s| (s.url.clone(), s.client.clone(), p.proxy.clone())).collect()
     };
-    let results = futures_util::future::join_all(jobs.into_iter().map(|(url, client)| {
+    let results = futures_util::future::join_all(jobs.into_iter().map(|(url, client, proxy)| {
         let data = data.clone();
-        async move { (url, tokio::time::timeout(rendezvous::request_timeout(PROBE_STEP_TIMEOUT), client.put(seed, data)).await) }
+        async move { (url, tokio::time::timeout(egress_proxy::request_timeout(proxy.as_ref(), PROBE_STEP_TIMEOUT), client.put(seed, data)).await) }
     }))
     .await;
     let mut errors = Vec::new();
@@ -360,11 +366,11 @@ pub(crate) async fn pool_get(pool: &std::cell::RefCell<RendezvousPool>, seed: [u
         if p.slots.is_empty() {
             return Err(io::Error::new(io::ErrorKind::Unsupported, "启动时关闭了地址发现，也没有用 --rendezvous 指定"));
         }
-        p.slots.iter().map(|s| (s.url.clone(), s.client.clone())).collect()
+        p.slots.iter().map(|s| (s.url.clone(), s.client.clone(), p.proxy.clone())).collect()
     };
     let mut pending: futures_util::stream::FuturesUnordered<_> = jobs
         .into_iter()
-        .map(|(url, client)| async move { (url, tokio::time::timeout(rendezvous::request_timeout(PROBE_STEP_TIMEOUT), client.get(seed)).await) })
+        .map(|(url, client, proxy)| async move { (url, tokio::time::timeout(egress_proxy::request_timeout(proxy.as_ref(), PROBE_STEP_TIMEOUT), client.get(seed)).await) })
         .collect();
     use futures_util::StreamExt;
     let mut errors = Vec::new();
@@ -397,7 +403,7 @@ pub(crate) async fn pool_get(pool: &std::cell::RefCell<RendezvousPool>, seed: [u
 }
 
 /// 探测碰头服务（R130）：发布一条临时记录再查回来。
-pub async fn probe_rendezvous(url: &str, ep: &Endpoint, seed: [u8; 32]) -> EndpointProbe {
+pub async fn probe_rendezvous(url: &str, ep: &Endpoint, seed: [u8; 32], proxy: Option<&ProxyEndpoint>) -> EndpointProbe {
     let mut steps = Vec::new();
     let client = match rendezvous::Client::new(url, ep) {
         Ok(c) => c,
@@ -408,7 +414,7 @@ pub async fn probe_rendezvous(url: &str, ep: &Endpoint, seed: [u8; 32]) -> Endpo
     };
     let token = seed[..8].to_vec();
     let started = Instant::now();
-    match tokio::time::timeout(rendezvous::request_timeout(PROBE_STEP_TIMEOUT), client.put(seed, token.clone())).await {
+    match tokio::time::timeout(egress_proxy::request_timeout(proxy, PROBE_STEP_TIMEOUT), client.put(seed, token.clone())).await {
         Ok(Ok(())) => steps.push(step("publish", true, started, "发布临时签名记录")),
         Ok(Err(e)) => {
             steps.push(step("publish", false, started, e.to_string()));
@@ -420,7 +426,7 @@ pub async fn probe_rendezvous(url: &str, ep: &Endpoint, seed: [u8; 32]) -> Endpo
         }
     }
     let started = Instant::now();
-    match tokio::time::timeout(rendezvous::request_timeout(PROBE_STEP_TIMEOUT), client.get(seed)).await {
+    match tokio::time::timeout(egress_proxy::request_timeout(proxy, PROBE_STEP_TIMEOUT), client.get(seed)).await {
         Ok(Ok(Some(back))) if back == token => {
             let ms = started.elapsed().as_millis() as u32;
             steps.push(step("resolve", true, started, "查回同一条记录"));
@@ -496,14 +502,21 @@ const RELAY_PING_EVERY: Duration = Duration::from_millis(1500);
 const RELAY_PING_TIMEOUT: Duration = Duration::from_millis(1500);
 const RELAY_PING_FAILURES: u32 = 2;
 
+/// 健康检查超时：经代理时 CONNECT+TLS 可能几秒，1.5 秒会把活中继误判死并隔离。
+fn ping_timeout(proxy: Option<&ProxyEndpoint>) -> Duration {
+    egress_proxy::probe_timeout(proxy, RELAY_PING_TIMEOUT)
+}
+
 fn health_event(kind: &'static str, url: &RelayUrl, result: &'static str, detail: Option<String>) -> nexus_fabric::FabricEvent {
     nexus_fabric::diag::emit(kind, nexus_fabric::diag::json!({ "relay": url.to_string(), "result": result, "detail": detail }));
     nexus_fabric::FabricEvent { kind, node: None, path: Some("relay"), candidate: Some(url.to_string()), result, detail }
 }
 
-async fn tcp_alive(url: &RelayUrl) -> bool {
+async fn tcp_alive(url: &RelayUrl, proxy: Option<&ProxyEndpoint>) -> bool {
     let Some((host, port)) = host_port(url) else { return false };
-    matches!(tokio::time::timeout(Duration::from_millis(800), tokio::net::TcpStream::connect((host.as_str(), port))).await, Ok(Ok(_)))
+    // 经代理时 CONNECT 本身就可能几秒（沙箱实测 6.41 秒），800ms 必然误判死。
+    let budget = egress_proxy::probe_timeout(proxy, Duration::from_millis(800));
+    matches!(tokio::time::timeout(budget, egress_proxy::connect(proxy, &host, port)).await, Ok(Ok(_)))
 }
 
 /// 一次优先档选择的结果（R191）：(优先档中继, 当前档优先级, 全部候选及优先级与隔离状态)。
@@ -532,7 +545,7 @@ pub(crate) fn preferred_relays(configured: &[(RelayUrl, u8)], quarantined: &Hash
 }
 
 /// 后台检查中继健康，直到端点关闭。
-pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>) {
+pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>, proxy: Option<ProxyEndpoint>) {
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     let mut ping_due = Instant::now();
     let mut applied_assist: Option<(Option<RelayUrl>, Option<RelayUrl>, Vec<RelayUrl>)> = None;
@@ -599,13 +612,16 @@ pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>
         if let Some((Some(pinned), Some(_), _)) = applied_assist.as_ref() {
             monitored.insert(pinned.clone());
         }
-        if ping_due.elapsed() >= RELAY_PING_EVERY {
+        if ping_due.elapsed() >= ping_timeout(proxy.as_ref()).max(RELAY_PING_EVERY) {
             ping_due = Instant::now();
             let tls = ep.tls_config();
             let results = futures_util::future::join_all(monitored.iter().filter(|url|
                 !statuses.iter().any(|s| s.url() == *url && !s.is_connected())
-            ).map(|url| async move {
-                (url, crate::discovery::relay_ping(url.as_str(), tls, RELAY_PING_TIMEOUT).await.is_ok())
+            ).map(|url| {
+                let proxy = proxy.clone();
+                async move {
+                    (url, crate::discovery::relay_ping(url.as_str(), tls, ping_timeout(proxy.as_ref()), proxy.as_ref()).await.is_ok())
+                }
             })).await;
             let mut h = health.lock().unwrap_or_else(|e| e.into_inner());
             for (url, ok) in results {
@@ -683,7 +699,7 @@ pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>
             h.quarantined.iter().filter(|(_, (next, _))| *next <= now).map(|(u, _)| u.clone()).collect()
         };
         for url in due {
-            let alive = tcp_alive(&url).await && crate::discovery::relay_ping(url.as_str(), ep.tls_config(), RELAY_PING_TIMEOUT).await.is_ok();
+            let alive = tcp_alive(&url, proxy.as_ref()).await && crate::discovery::relay_ping(url.as_str(), ep.tls_config(), ping_timeout(proxy.as_ref()), proxy.as_ref()).await.is_ok();
             let still_configured = {
                 let mut h = health.lock().unwrap_or_else(|e| e.into_inner());
                 let configured = h.is_candidate(&url);

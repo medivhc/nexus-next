@@ -6,6 +6,7 @@
 //! - 管理拉取/裁决接口要求网络根密钥 PoP 鉴权；设备拉取裁决接口要求申请设备私钥 PoP 鉴权；
 //! - 同端口同时兼容 `/pkarr/*`（R62 短加入码）。
 
+use crate::egress_proxy::{self, ProxyEndpoint};
 use crate::rendezvous;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes;
@@ -24,7 +25,9 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
+#[cfg(test)]
+use tokio::net::TcpStream;
 use url::{Position, Url};
 
 /// 单条 HTTP 请求体最大字节数（256 KiB）。
@@ -490,6 +493,7 @@ async fn http_exchange_once(
     path: &str,
     auth: Option<&SignedDiscoveryAuth>,
     body: &[u8],
+    proxy: Option<&ProxyEndpoint>,
 ) -> io::Result<(u16, Vec<u8>)> {
     let invalid_url = || io::Error::new(io::ErrorKind::InvalidInput, "发现服务地址无效");
     if !valid_discovery_url(provider_url) {
@@ -514,8 +518,8 @@ async fn http_exchange_once(
     }
     let request = request.body(Full::new(Bytes::copy_from_slice(body))).map_err(io::Error::other)?;
 
-    tokio::time::timeout(CLIENT_TIMEOUT, async {
-        let stream = TcpStream::connect((host.as_str(), port)).await?;
+    tokio::time::timeout(egress_proxy::request_timeout(proxy, CLIENT_TIMEOUT), async {
+        let stream = egress_proxy::connect(proxy, &host, port).await?;
         if url.scheme() == "http" {
             return exchange_request(stream, request).await;
         }
@@ -558,7 +562,7 @@ async fn exchange_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 }
 
 /// 中继健康检查（R127）：GET `<中继>/ping`，在 `timeout` 内回 200 才算活着。
-pub(crate) async fn relay_ping(relay_url: &str, tls: &rustls::ClientConfig, timeout: Duration) -> io::Result<()> {
+pub(crate) async fn relay_ping(relay_url: &str, tls: &rustls::ClientConfig, timeout: Duration, proxy: Option<&ProxyEndpoint>) -> io::Result<()> {
     let invalid_url = || io::Error::new(io::ErrorKind::InvalidInput, "中继地址无效");
     let url = Url::parse(relay_url).map_err(|_| invalid_url())?;
     let host = match url.host().ok_or_else(invalid_url)? {
@@ -574,7 +578,7 @@ pub(crate) async fn relay_ping(relay_url: &str, tls: &rustls::ClientConfig, time
         .body(Full::new(Bytes::new()))
         .map_err(io::Error::other)?;
     let status = tokio::time::timeout(timeout, async {
-        let stream = TcpStream::connect((host.as_str(), port)).await?;
+        let stream = egress_proxy::connect(proxy, &host, port).await?;
         if url.scheme() == "http" {
             return exchange_request(stream, request).await;
         }
@@ -601,10 +605,11 @@ async fn http_exchange(
     path: &str,
     auth: Option<&SignedDiscoveryAuth>,
     body: &[u8],
+    proxy: Option<&ProxyEndpoint>,
 ) -> io::Result<(u16, Vec<u8>)> {
     let mut last_err = None;
     for attempt in 0..MAX_RETRIES {
-        match http_exchange_once(provider_url, tls, method, path, auth, body).await {
+        match http_exchange_once(provider_url, tls, method, path, auth, body, proxy).await {
             Ok((status, data)) if status < 500 => return Ok((status, data)),
             Ok((status, data)) => {
                 last_err = Some(io::Error::other(format!(
@@ -637,7 +642,7 @@ async fn http_exchange(
 /// 只接受 https；回环地址上的明文 http 只在测试里（环境变量 `NEXUS_PUSH_ALLOW_LOOPBACK_HTTP=1`）允许，
 /// 免得审批设备借推送让本机向自己的本地服务发请求。请求只带 Host、TTL、Urgency、内容类型与长度，
 /// 不带 User-Agent、设备名或任何业务信息；不跟随重定向、不重试（推送丢失不改变授权结果）。
-pub(crate) async fn push_post(endpoint: &str, tls: &rustls::ClientConfig, headers: Vec<(String, String)>, body: Vec<u8>) -> io::Result<u16> {
+pub(crate) async fn push_post(endpoint: &str, tls: &rustls::ClientConfig, headers: Vec<(String, String)>, body: Vec<u8>, proxy: Option<&ProxyEndpoint>) -> io::Result<u16> {
     let invalid_url = || io::Error::new(io::ErrorKind::InvalidInput, "推送地址无效");
     let url = Url::parse(endpoint).map_err(|_| invalid_url())?;
     if !url.username().is_empty() || url.password().is_some() {
@@ -668,8 +673,8 @@ pub(crate) async fn push_post(endpoint: &str, tls: &rustls::ClientConfig, header
         builder = builder.header(name.as_str(), value.as_str());
     }
     let request = builder.body(Full::new(Bytes::from(body))).map_err(io::Error::other)?;
-    tokio::time::timeout(CLIENT_TIMEOUT, async {
-        let stream = TcpStream::connect((host.as_str(), port)).await?;
+    tokio::time::timeout(egress_proxy::request_timeout(proxy, CLIENT_TIMEOUT), async {
+        let stream = egress_proxy::connect(proxy, &host, port).await?;
         if url.scheme() == "http" {
             return exchange_request(stream, request).await;
         }
@@ -693,10 +698,11 @@ pub(crate) async fn publish_record(
     tls: Option<&rustls::ClientConfig>,
     record: &SignedNetworkRendezvousRecord,
     auth: &SignedDiscoveryAuth,
+    proxy: Option<&ProxyEndpoint>,
 ) -> io::Result<()> {
     let path = format!("/v1/networks/{}/record", net_hex(record.record.network_id));
     let body = postcard::to_allocvec(record).map_err(|e| io::Error::other(e.to_string()))?;
-    let (status, reply) = http_exchange(provider_url, tls, "PUT", &path, Some(auth), &body).await?;
+    let (status, reply) = http_exchange(provider_url, tls, "PUT", &path, Some(auth), &body, proxy).await?;
     if status == 200 {
         Ok(())
     } else {
@@ -711,9 +717,10 @@ pub(crate) async fn resolve_record(
     provider_url: &str,
     tls: Option<&rustls::ClientConfig>,
     network_id: PublicKey,
+    proxy: Option<&ProxyEndpoint>,
 ) -> io::Result<Option<SignedNetworkRendezvousRecord>> {
     let path = format!("/v1/networks/{}/record", net_hex(network_id));
-    let (status, reply) = http_exchange(provider_url, tls, "GET", &path, None, &[]).await?;
+    let (status, reply) = http_exchange(provider_url, tls, "GET", &path, None, &[], proxy).await?;
     match status {
         200 => postcard::from_bytes(&reply)
             .map(Some)
@@ -730,10 +737,11 @@ pub(crate) async fn submit_request(
     provider_url: &str,
     tls: Option<&rustls::ClientConfig>,
     request: &SignedEnrollmentRequest,
+    proxy: Option<&ProxyEndpoint>,
 ) -> io::Result<bool> {
     let path = format!("/v1/networks/{}/requests", net_hex(request.request.network_id));
     let body = postcard::to_allocvec(request).map_err(|e| io::Error::other(e.to_string()))?;
-    let (status, reply) = http_exchange(provider_url, tls, "POST", &path, None, &body).await?;
+    let (status, reply) = http_exchange(provider_url, tls, "POST", &path, None, &body, proxy).await?;
     match status {
         201 => Ok(true),
         200 => Ok(false),
@@ -749,9 +757,10 @@ pub(crate) async fn poll_requests(
     tls: Option<&rustls::ClientConfig>,
     network_id: PublicKey,
     auth: &SignedDiscoveryAuth,
+    proxy: Option<&ProxyEndpoint>,
 ) -> io::Result<Vec<SignedEnrollmentRequest>> {
     let path = format!("/v1/networks/{}/requests", net_hex(network_id));
-    let (status, reply) = http_exchange(provider_url, tls, "GET", &path, Some(auth), &[]).await?;
+    let (status, reply) = http_exchange(provider_url, tls, "GET", &path, Some(auth), &[], proxy).await?;
     if status == 200 {
         postcard::from_bytes(&reply).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     } else {
@@ -767,6 +776,7 @@ pub(crate) async fn deliver_decision(
     tls: Option<&rustls::ClientConfig>,
     decision: &SignedEnrollmentDecision,
     auth: &SignedDiscoveryAuth,
+    proxy: Option<&ProxyEndpoint>,
 ) -> io::Result<()> {
     let path = format!(
         "/v1/networks/{}/requests/{}/decision",
@@ -774,7 +784,7 @@ pub(crate) async fn deliver_decision(
         decision.decision.request_id
     );
     let body = postcard::to_allocvec(decision).map_err(|e| io::Error::other(e.to_string()))?;
-    let (status, reply) = http_exchange(provider_url, tls, "POST", &path, Some(auth), &body).await?;
+    let (status, reply) = http_exchange(provider_url, tls, "POST", &path, Some(auth), &body, proxy).await?;
     if status == 200 {
         Ok(())
     } else {
@@ -791,13 +801,14 @@ pub(crate) async fn poll_decision(
     network_id: PublicKey,
     request_id: RequestId,
     auth: &SignedDiscoveryAuth,
+    proxy: Option<&ProxyEndpoint>,
 ) -> io::Result<Option<SignedEnrollmentDecision>> {
     let path = format!(
         "/v1/networks/{}/requests/{}/decision",
         net_hex(network_id),
         request_id
     );
-    let (status, reply) = http_exchange(provider_url, tls, "GET", &path, Some(auth), &[]).await?;
+    let (status, reply) = http_exchange(provider_url, tls, "GET", &path, Some(auth), &[], proxy).await?;
     match status {
         200 => postcard::from_bytes(&reply)
             .map(Some)
@@ -870,17 +881,17 @@ mod tests {
 
         let url = format!("https://localhost:{port}/discovery");
         let pinned = nexus_core_proto::enrollment::discovery_url_with_pin(&url, Some(&pin));
-        let (status, body) = http_exchange(&pinned, Some(&client), "GET", "/v1/health", None, &[]).await.unwrap();
+        let (status, body) = http_exchange(&pinned, Some(&client), "GET", "/v1/health", None, &[], None).await.unwrap();
         assert_eq!((status, body.as_slice()), (200, b"ok".as_slice()));
 
         let bad_pin = nexus_core_proto::enrollment::discovery_url_with_pin(&url, Some(&"0".repeat(64)));
         assert_eq!(
-            http_exchange(&bad_pin, Some(&client), "GET", "/v1/health", None, &[]).await.unwrap_err().kind(),
+            http_exchange(&bad_pin, Some(&client), "GET", "/v1/health", None, &[], None).await.unwrap_err().kind(),
             io::ErrorKind::PermissionDenied,
         );
-        assert!(http_exchange(&pinned, Some(&untrusted), "GET", "/v1/health", None, &[]).await.is_err());
+        assert!(http_exchange(&pinned, Some(&untrusted), "GET", "/v1/health", None, &[], None).await.is_err());
         let ip = pinned.replace("localhost", "127.0.0.1");
-        assert!(http_exchange(&ip, Some(&client), "GET", "/v1/health", None, &[]).await.is_err());
+        assert!(http_exchange(&ip, Some(&client), "GET", "/v1/health", None, &[], None).await.is_err());
         assert_eq!(requests.load(Ordering::SeqCst), 1);
         srv.abort();
     }
@@ -892,11 +903,11 @@ mod tests {
         let store = DiscoveryStore::new(mode);
         let srv = tokio::spawn(serve(listener, store.clone()));
 
-        let (st, health_body) = http_exchange(&url, None, "GET", "/v1/health", None, &[]).await.unwrap();
+        let (st, health_body) = http_exchange(&url, None, "GET", "/v1/health", None, &[], None).await.unwrap();
         assert_eq!(st, 200);
         let health_str = String::from_utf8_lossy(&health_body);
         assert!(health_str.contains(mode.as_str()), "{health_str}");
-        let (st_enum, _) = http_exchange(&url, None, "GET", "/v1/networks", None, &[]).await.unwrap();
+        let (st_enum, _) = http_exchange(&url, None, "GET", "/v1/networks", None, &[], None).await.unwrap();
         assert_eq!(st_enum, 404, "must never enumerate private networks");
 
         let root = key(1);
@@ -926,8 +937,8 @@ mod tests {
             nonce: [1; 16],
         }
         .sign(&root);
-        publish_record(&url, None, &rec, &auth_put).await.unwrap();
-        let resolved = resolve_record(&url, None, net_id).await.unwrap().unwrap();
+        publish_record(&url, None, &rec, &auth_put, None).await.unwrap();
+        let resolved = resolve_record(&url, None, net_id, None).await.unwrap().unwrap();
         assert_eq!(resolved, rec);
 
         let req_id = RequestId([9; 16]);
@@ -944,11 +955,11 @@ mod tests {
             expires_at: Timestamp(now.0 + DEFAULT_REQUEST_TTL_MS),
         }
         .sign(&dev);
-        assert!(submit_request(&url, None, &req).await.unwrap());
-        assert!(!submit_request(&url, None, &req).await.unwrap(), "duplicate submit must be idempotent");
+        assert!(submit_request(&url, None, &req, None).await.unwrap());
+        assert!(!submit_request(&url, None, &req, None).await.unwrap(), "duplicate submit must be idempotent");
 
         let list_path = format!("/v1/networks/{net_str}/requests");
-        let (st_no_auth, _) = http_exchange(&url, None, "GET", &list_path, None, &[]).await.unwrap();
+        let (st_no_auth, _) = http_exchange(&url, None, "GET", &list_path, None, &[], None).await.unwrap();
         assert_eq!(st_no_auth, 401);
         let bad_auth = DiscoveryAuthPayload {
             signer: attacker.public(),
@@ -959,7 +970,7 @@ mod tests {
             nonce: [2; 16],
         }
         .sign(&attacker);
-        assert!(poll_requests(&url, None, net_id, &bad_auth).await.is_err());
+        assert!(poll_requests(&url, None, net_id, &bad_auth, None).await.is_err());
 
         let admin_auth = DiscoveryAuthPayload {
             signer: net_id,
@@ -970,7 +981,7 @@ mod tests {
             nonce: [3; 16],
         }
         .sign(&root);
-        let pending = poll_requests(&url, None, net_id, &admin_auth).await.unwrap();
+        let pending = poll_requests(&url, None, net_id, &admin_auth, None).await.unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].request.request_id, req_id);
 
@@ -1012,8 +1023,8 @@ mod tests {
             nonce: [4; 16],
         }
         .sign(&root);
-        deliver_decision(&url, None, &decision, &dec_auth).await.unwrap();
-        deliver_decision(&url, None, &decision, &dec_auth).await.unwrap();
+        deliver_decision(&url, None, &decision, &dec_auth, None).await.unwrap();
+        deliver_decision(&url, None, &decision, &dec_auth, None).await.unwrap();
 
         let snoop_auth = DiscoveryAuthPayload {
             signer: attacker.public(),
@@ -1024,7 +1035,7 @@ mod tests {
             nonce: [5; 16],
         }
         .sign(&attacker);
-        assert!(poll_decision(&url, None, net_id, req_id, &snoop_auth).await.is_err());
+        assert!(poll_decision(&url, None, net_id, req_id, &snoop_auth, None).await.is_err());
 
         let dev_auth = DiscoveryAuthPayload {
             signer: dev.public(),
@@ -1035,7 +1046,7 @@ mod tests {
             nonce: [6; 16],
         }
         .sign(&dev);
-        let fetched = poll_decision(&url, None, net_id, req_id, &dev_auth).await.unwrap().unwrap();
+        let fetched = poll_decision(&url, None, net_id, req_id, &dev_auth, None).await.unwrap().unwrap();
         assert!(fetched.verify(&net_id, &req_id, &NodeId(dev.public().0), now).is_ok());
         assert_eq!(fetched, decision);
         {
@@ -1046,7 +1057,7 @@ mod tests {
             assert!(bucket.decisions.is_empty());
         }
         assert_eq!(
-            poll_decision(&url, None, net_id, req_id, &dev_auth).await.unwrap_err().kind(),
+            poll_decision(&url, None, net_id, req_id, &dev_auth, None).await.unwrap_err().kind(),
             io::ErrorKind::NotFound,
         );
 
@@ -1057,5 +1068,124 @@ mod tests {
     async fn hosted_mode_and_self_hosted_pass_identical_contract_suite() {
         run_discovery_contract_suite(DiscoveryMode::Hosted).await;
         run_discovery_contract_suite(DiscoveryMode::SelfHosted).await;
+    }
+    /// 真隧道假代理：记录 CONNECT 目标，200 后双向转发到目标。
+    async fn tunneling_proxy() -> (u16, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let targets = Arc::new(Mutex::new(Vec::new()));
+        let seen = targets.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let Ok(head) = rendezvous::read_head(&mut stream).await else { return };
+                    let text = String::from_utf8_lossy(&head).into_owned();
+                    let target = text.split_whitespace().nth(1).unwrap_or("").to_string();
+                    seen.lock().unwrap().push(target.clone());
+                    let Ok(mut upstream) = TcpStream::connect(&target).await else { return };
+                    if stream.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await.is_err() {
+                        return;
+                    }
+                    // CONNECT 头之后同段到达的隧道字节不能丢。
+                    let end = head.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4).unwrap_or(head.len());
+                    if end < head.len() && upstream.write_all(&head[end..]).await.is_err() {
+                        return;
+                    }
+                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+                });
+            }
+        });
+        (port, targets)
+    }
+
+    /// R197：发现服务客户端经出站代理 CONNECT 到达（旧代码裸 TcpStream 直连，
+    /// 本测试在旧代码下必失败：代理收不到 CONNECT）。直连形态由契约套件覆盖。
+    #[tokio::test]
+    async fn discovery_submit_goes_through_egress_proxy() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}");
+        let srv = tokio::spawn(serve(listener, DiscoveryStore::new(DiscoveryMode::SelfHosted)));
+        let (proxy_port, targets) = tunneling_proxy().await;
+        let proxy = crate::egress_proxy::EgressProxy::parse(&format!("http://127.0.0.1:{proxy_port}"))
+            .unwrap()
+            .resolve()
+            .unwrap()
+            .unwrap();
+
+        let root = key(11);
+        let dev = key(12);
+        let now = now_ms();
+        let req = EnrollmentRequest {
+            request_id: RequestId([21; 16]),
+            network_id: root.public(),
+            device_id: NodeId(dev.public().0),
+            device_name: "sandbox-node".into(),
+            platform: "linux".into(),
+            addr_hint: String::new(),
+            challenge_nonce: [7; 16],
+            provider_url: url.clone(),
+            created_at: now,
+            expires_at: Timestamp(now.0 + DEFAULT_REQUEST_TTL_MS),
+        }
+        .sign(&dev);
+        assert!(submit_request(&url, None, &req, Some(&proxy)).await.unwrap());
+        assert_eq!(targets.lock().unwrap().as_slice(), [addr.to_string()], "申请必须经代理 CONNECT 到达发现服务");
+
+        // 代理不可达：明确报错，不静默直连（直连本来能通，报错即证明没回退）。
+        let dead = crate::egress_proxy::ProxyEndpoint::parse("http://127.0.0.1:9").unwrap();
+        let err = submit_request(&url, None, &req, Some(&dead)).await.unwrap_err();
+        assert!(err.to_string().contains("出站代理"), "{err}");
+        srv.abort();
+    }
+
+    /// R197 盲评修复：慢代理（CONNECT 延迟 6 秒，超过旧外层 5 秒预算）下，
+    /// 用 egress_timeout 放大后的预算 submit 仍成功。
+    #[tokio::test]
+    async fn discovery_submit_survives_slow_proxy_with_egress_budget() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}");
+        let srv = tokio::spawn(serve(listener, DiscoveryStore::new(DiscoveryMode::SelfHosted)));
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = proxy_listener.accept().await {
+                tokio::spawn(async move {
+                    let Ok(head) = rendezvous::read_head(&mut stream).await else { return };
+                    let text = String::from_utf8_lossy(&head).into_owned();
+                    let target = text.split_whitespace().nth(1).unwrap_or("").to_string();
+                    tokio::time::sleep(Duration::from_secs(6)).await;
+                    let Ok(mut upstream) = TcpStream::connect(&target).await else { return };
+                    if stream.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await.is_err() {
+                        return;
+                    }
+                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+                });
+            }
+        });
+        let proxy = crate::egress_proxy::ProxyEndpoint::parse(&format!("http://127.0.0.1:{proxy_port}")).unwrap();
+        let root = key(13);
+        let dev = key(14);
+        let now = now_ms();
+        let req = EnrollmentRequest {
+            request_id: RequestId([22; 16]),
+            network_id: root.public(),
+            device_id: NodeId(dev.public().0),
+            device_name: "slow-proxy".into(),
+            platform: "linux".into(),
+            addr_hint: String::new(),
+            challenge_nonce: [7; 16],
+            provider_url: url.clone(),
+            created_at: now,
+            expires_at: Timestamp(now.0 + DEFAULT_REQUEST_TTL_MS),
+        }
+        .sign(&dev);
+        let budget = crate::egress_proxy::request_timeout(Some(&proxy), Duration::from_secs(5));
+        assert!(budget >= Duration::from_secs(20));
+        let ok = tokio::time::timeout(budget, submit_request(&url, None, &req, Some(&proxy))).await;
+        assert!(matches!(ok, Ok(Ok(true))), "{ok:?}");
+        srv.abort();
     }
 }
