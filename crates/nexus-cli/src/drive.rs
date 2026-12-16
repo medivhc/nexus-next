@@ -167,6 +167,38 @@ pub enum DriveCmd {
         #[arg(long)]
         json: bool,
     },
+    /// 检查本机保存的内容：逐个核对，删掉损坏的（用到时会从存储设备重新取），报告存储设备上不完整的工作区
+    ///
+    /// 例：nexus drive verify
+    Verify {
+        #[arg(long)]
+        json: bool,
+    },
+    /// 回收空间：找出用不到的内容（以及已同步工作区里存储设备上还有的旧版本缓存）；加 --yes 才删除
+    ///
+    /// 例：nexus drive gc          （只报告）
+    ///     nexus drive gc --yes    （删除）
+    Gc {
+        /// 确认删除。不加时只报告能回收多少
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 彻底清除误提交的文件或目录在全部历史里的内容（本机和副本上都删，不能恢复）；加 --yes 才执行
+    ///
+    /// 先 nexus drive rm 并提交，让它不在当前内容里，再清除历史里的。提交和目录结构保留，读到时说明已清除。
+    ///
+    /// 例：nexus drive purge work:/secrets.env          （只报告会删什么）
+    ///     nexus drive purge work:/secrets.env --yes    （执行）
+    Purge {
+        path: String,
+        /// 确认清除。不加时只报告
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// 一次请求、一次回应。
@@ -273,6 +305,11 @@ pub(crate) async fn run<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &DriveCmd, c
             (ask(ctl, DriveRequest::Commit { ws: ws.clone(), message: message.clone() }).await, *json)
         }
         DriveCmd::Log { ws, json } => (ask(ctl, DriveRequest::Log { ws: ws.clone() }).await, *json),
+        DriveCmd::Verify { json } => (ask(ctl, DriveRequest::Verify).await, *json),
+        DriveCmd::Gc { yes, json } => (ask(ctl, DriveRequest::Gc { apply: *yes }).await, *json),
+        DriveCmd::Purge { path, yes, json } => {
+            (ask(ctl, DriveRequest::Purge { path: path.clone(), apply: *yes }).await, *json)
+        }
         DriveCmd::Record { ws, name, stop, json } => {
             let name = (!stop).then(|| name.clone());
             (ask(ctl, DriveRequest::Record { ws: ws.clone(), name }).await, *json)
@@ -445,6 +482,66 @@ fn render(r: &DriveResponse, json: bool) -> String {
                 return list.iter().map(|c| format!("{}  {:<12} {}\n", &c.commit[..12], c.device, c.message)).collect();
             }
             json!({ "commits": list.iter().map(|c| json!({ "commit": c.commit, "message": c.message, "device": c.device, "time_ms": c.time_ms })).collect::<Vec<_>>() })
+        }
+        DriveResponse::Verified(r) => {
+            if !json {
+                let mut t = format!("检查了 {} 个对象，共 {} 字节\n", r.objects, r.bytes);
+                if r.corrupt.is_empty() {
+                    t.push_str("  没有损坏的对象\n");
+                } else {
+                    t.push_str(&format!("  {} 个对象损坏，已删除（用到时会从存储设备重新取）\n", r.corrupt.len()));
+                }
+                for (ws, n) in &r.incomplete {
+                    t.push_str(&format!("  工作区 {ws} 在本机缺 {n} 个对象，需要从其他副本补回\n"));
+                }
+                return t;
+            }
+            json!({
+                "objects": r.objects, "bytes": r.bytes, "corrupt": r.corrupt,
+                "incomplete": r.incomplete.iter().map(|(ws, n)| json!({ "ws": ws, "missing": n })).collect::<Vec<_>>(),
+            })
+        }
+        DriveResponse::Collected(r) => {
+            if !json {
+                let verb = if r.applied { "已回收" } else { "可以回收" };
+                let mut t = format!("本机共 {} 个对象，{verb} {} 个，共 {} 字节
+", r.total, r.objects, r.bytes);
+                if r.cached > 0 {
+                    t.push_str(&format!("  其中 {} 个是旧版本内容的缓存，存储设备上还有，之后要看时会重新取
+", r.cached));
+                }
+                if r.recent > 0 {
+                    t.push_str(&format!("  另有 {} 个写入不到一小时，这次不动
+", r.recent));
+                }
+                if !r.applied && r.objects > 0 {
+                    t.push_str("  确认删除：nexus drive gc --yes\n");
+                }
+                return t;
+            }
+            json!({ "objects": r.objects, "bytes": r.bytes, "cached": r.cached, "recent": r.recent, "total": r.total, "applied": r.applied })
+        }
+        DriveResponse::Purged(r) => {
+            if !json {
+                if !r.applied {
+                    return format!(
+                        "{} 在历史里有 {} 个版本，将删除 {} 个对象（本机 {} 字节），副本上也会删，不能恢复\n  确认清除：nexus drive purge {} --yes\n",
+                        r.path, r.versions, r.objects, r.bytes, r.path
+                    );
+                }
+                let mut t = format!("已清除 {} 在历史里的 {} 个版本（{} 个对象，本机 {} 字节）\n", r.path, r.versions, r.objects, r.bytes);
+                if !r.replicas.is_empty() {
+                    t.push_str(&format!("  副本也已清除：{}\n", r.replicas.join("、")));
+                }
+                if !r.failed.is_empty() {
+                    t.push_str(&format!("  这些副本没清除成功，之后 nexus drive sync 时会补上：{}\n", r.failed.join("、")));
+                }
+                return t;
+            }
+            json!({
+                "path": r.path, "versions": r.versions, "objects": r.objects, "bytes": r.bytes,
+                "replicas": r.replicas, "failed": r.failed, "applied": r.applied,
+            })
         }
     };
     let mut v = v;

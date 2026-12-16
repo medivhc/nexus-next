@@ -118,8 +118,25 @@ pub trait System {
     /// 存入一个对象；调用方保证 `hash` 是它的哈希。已有时什么也不做。
     fn cas_put(&self, hash: &[u8; 32], bytes: &[u8]) -> io::Result<()>;
     fn cas_has(&self, hash: &[u8; 32]) -> io::Result<bool>;
+    /// 删除一个对象；不存在时视为成功（R233：校验出损坏的对象删掉后重新取）。
+    fn cas_delete(&self, _hash: &[u8; 32]) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "这里的对象存储不能删除"))
+    }
+    /// 列出全部对象：哈希、大小、写入时间（R233 校验；空间回收用写入时间留出宽限期）。
+    fn cas_list(&self) -> io::Result<Vec<CasObject>> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "这里的对象存储不能列出"))
+    }
     /// 解析主机名（统一入口直连时用）。
     fn resolve(&self, host: &str) -> impl Future<Output = io::Result<Vec<std::net::IpAddr>>>;
+}
+
+/// 对象存储里的一个对象（[`System::cas_list`]）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CasObject {
+    pub hash: [u8; 32],
+    pub size: u64,
+    /// 写入的时间；拿不到时为 0。
+    pub modified: Timestamp,
 }
 
 /// 一个「连上」了对端的数据报套接字：只和那一个地址收发，每次收发一个完整的数据报。
@@ -159,6 +176,8 @@ impl<S: System + ?Sized> System for std::rc::Rc<S> {
     fn cas_get(&self, hash: &[u8; 32]) -> io::Result<Option<Vec<u8>>> { (**self).cas_get(hash) }
     fn cas_put(&self, hash: &[u8; 32], bytes: &[u8]) -> io::Result<()> { (**self).cas_put(hash, bytes) }
     fn cas_has(&self, hash: &[u8; 32]) -> io::Result<bool> { (**self).cas_has(hash) }
+    fn cas_delete(&self, hash: &[u8; 32]) -> io::Result<()> { (**self).cas_delete(hash) }
+    fn cas_list(&self) -> io::Result<Vec<CasObject>> { (**self).cas_list() }
     fn random(&self, buf: &mut [u8]) { (**self).random(buf) }
     fn store_get(&self, key: &str) -> io::Result<Option<Vec<u8>>> { (**self).store_get(key) }
     fn store_put(&self, key: &str, value: &[u8]) -> io::Result<()> { (**self).store_put(key, value) }
@@ -203,4 +222,26 @@ pub fn check_log_rotation<S: System>(sys: &S) {
     sys.append_log("other", b"z", 10).unwrap();
     assert_eq!(read("other"), "z");
     assert_eq!(read("audit"), "eeee0123456789xx");
+}
+
+/// 对象存储的删除和列出的约定（R233），真实和仿真两种实现都用它测试。
+#[doc(hidden)]
+pub fn check_cas_delete_and_list<S: System>(sys: &S) {
+    assert_eq!(sys.cas_list().unwrap(), Vec::new(), "空的对象存储");
+    let (a, b) = ([0xa1; 32], [0x0b; 32]);
+    sys.cas_put(&a, b"alpha").unwrap();
+    sys.cas_put(&b, b"bravo!").unwrap();
+    sys.cas_put(&a, b"ignored").unwrap();
+    let mut list = sys.cas_list().unwrap();
+    list.sort_by_key(|o| o.hash);
+    assert_eq!(list.iter().map(|o| (o.hash, o.size)).collect::<Vec<_>>(), vec![(b, 6), (a, 5)], "已有的对象不被覆盖");
+    assert!(list.iter().all(|o| o.modified.0 > 0), "有写入时间：{list:?}");
+    sys.cas_delete(&a).unwrap();
+    sys.cas_delete(&a).unwrap();
+    assert!(!sys.cas_has(&a).unwrap());
+    assert_eq!(sys.cas_get(&a).unwrap(), None);
+    assert_eq!(sys.cas_list().unwrap().iter().map(|o| o.hash).collect::<Vec<_>>(), vec![b]);
+    // 删掉之后可以重新写入（损坏的对象就这样换成好的）。
+    sys.cas_put(&a, b"alpha").unwrap();
+    assert_eq!(sys.cas_get(&a).unwrap().as_deref(), Some(&b"alpha"[..]));
 }

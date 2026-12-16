@@ -80,6 +80,63 @@ impl RealSystem {
     }
 }
 
+/// 先写临时文件并落盘，再改名，再让目录落盘（R233）：断电后要么是旧内容，要么是完整的新内容，
+/// 不会留下改名已生效、内容却还没写到盘上的文件。`private` 时文件权限是 0600（Unix）。
+fn write_durable(path: &Path, bytes: &[u8], private: bool) -> io::Result<()> {
+    use std::io::Write;
+    let tmp = unique_tmp(path);
+    let result = (|| {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        #[cfg(not(unix))]
+        let _ = private;
+        let mut file = options.open(&tmp)?;
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result?;
+    sync_dir(path.parent().expect("有上级目录"))
+}
+
+/// 让目录里的改名、新建落盘。Windows 上打不开目录句柄，改名由文件系统自己保证。
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::File::open(dir)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(())
+    }
+}
+
+fn parse_hex32(s: &str) -> Option<[u8; 32]> {
+    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
 fn default_cwd() -> PathBuf {
     #[cfg(unix)]
     {
@@ -239,33 +296,64 @@ impl System for RealSystem {
         if path.exists() {
             return Ok(());
         }
-        std::fs::create_dir_all(path.parent().expect("有上级目录"))?;
-        let tmp = unique_tmp(&path);
-        std::fs::write(&tmp, bytes)?;
-        std::fs::rename(tmp, path)
+        let dir = path.parent().expect("有上级目录");
+        if !dir.exists() {
+            std::fs::create_dir_all(dir)?;
+            // 新建的分桶目录本身也要落盘，否则断电后对象所在的目录项可能不见（R233）。
+            sync_dir(dir.parent().expect("cas 目录有上级"))?;
+        }
+        write_durable(&path, bytes, false)
     }
 
     fn cas_has(&self, hash: &[u8; 32]) -> io::Result<bool> {
         Ok(self.cas_path(hash).exists())
     }
 
+    fn cas_delete(&self, hash: &[u8; 32]) -> io::Result<()> {
+        match std::fs::remove_file(self.cas_path(hash)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn cas_list(&self) -> io::Result<Vec<nexus_sys::CasObject>> {
+        let root = self.dir.join("cas");
+        let mut out = Vec::new();
+        let buckets = match std::fs::read_dir(&root) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(e),
+        };
+        for bucket in buckets {
+            let bucket = bucket?;
+            let Some(prefix) = bucket.file_name().to_str().map(str::to_string) else { continue };
+            if prefix.len() != 2 || !bucket.file_type()?.is_dir() {
+                continue;
+            }
+            for obj in std::fs::read_dir(bucket.path())? {
+                let obj = obj?;
+                let Some(rest) = obj.file_name().to_str().map(str::to_string) else { continue };
+                // 写了一半的临时文件（名字带 .tmp.）不是对象。
+                let Some(hash) = parse_hex32(&format!("{prefix}{rest}")) else { continue };
+                let meta = obj.metadata()?;
+                if !meta.is_file() {
+                    continue;
+                }
+                let modified = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_millis() as u64);
+                out.push(nexus_sys::CasObject { hash, size: meta.len(), modified: Timestamp(modified) });
+            }
+        }
+        Ok(out)
+    }
+
     fn store_put(&self, key: &str, value: &[u8]) -> io::Result<()> {
         let path = self.path(key)?;
-        let tmp = unique_tmp(&path);
-        use std::io::Write;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-            file.write_all(value)?;
-        }
-        #[cfg(windows)]
-        {
-            let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&tmp)?;
-            file.write_all(value)?;
-        }
-        std::fs::rename(tmp, path)
+        write_durable(&path, value, true)
     }
 
     fn store_delete(&self, key: &str) -> io::Result<()> {
@@ -603,5 +691,41 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sys = RealSystem::new(dir.path()).unwrap();
         nexus_sys::check_log_rotation(&sys);
+    }
+
+    #[test]
+    fn cas_objects_can_be_listed_and_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = RealSystem::new(dir.path()).unwrap();
+        nexus_sys::check_cas_delete_and_list(&sys);
+        // 断电留下的临时文件不算对象。
+        let leftover = sys.cas_path(&[0x0b; 32]).with_extension("tmp.1.2");
+        std::fs::write(&leftover, b"half").unwrap();
+        assert_eq!(sys.cas_list().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn durable_writes_leave_no_temporary_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = RealSystem::new(dir.path()).unwrap();
+        sys.store_put("drive-v2", b"state").unwrap();
+        sys.store_put("drive-v2", b"state 2").unwrap();
+        sys.cas_put(&[7; 32], b"object").unwrap();
+        assert_eq!(sys.store_get("drive-v2").unwrap().as_deref(), Some(&b"state 2"[..]));
+        let mut names = Vec::new();
+        let mut stack = vec![dir.path().to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(d).unwrap() {
+                let e = e.unwrap();
+                if e.file_type().unwrap().is_dir() {
+                    stack.push(e.path());
+                } else {
+                    names.push(e.file_name().to_string_lossy().to_string());
+                }
+            }
+        }
+        assert!(names.iter().all(|n| !n.contains(".tmp.")), "{names:?}");
+        // 写不进去时不留下临时文件。
+        assert!(sys.store_put("bad key", b"x").is_err());
     }
 }
