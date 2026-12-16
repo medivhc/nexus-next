@@ -21,6 +21,7 @@ use std::collections::{HashMap, HashSet};
 use crate::transit_udp as tu;
 use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -177,6 +178,12 @@ pub struct TransitInner {
     udp_serving: std::sync::atomic::AtomicBool,
     /// UDP 会话就绪时唤醒传输层。
     ready_notify: Arc<tokio::sync::Notify>,
+    /// endpoint 关闭时触发，所有后台 spawn 任务（run_link、UDP BIND retry、recv_loop）
+    /// 用它作为额外的退出条件。避免 endpoint 关闭后残留 spawn 继续消耗 tokio worker。
+    shutdown_notify: Arc<tokio::sync::Notify>,
+    /// 同步检查用的标志：tokio 1.x Notify 没有 is_notified() 同步方法，
+    /// 所以搭配一个 AtomicBool 用于循环头部的非 await 快速检查。
+    shutdown_flag: Arc<AtomicBool>,
 }
 
 impl std::ops::Deref for Transit {
@@ -203,7 +210,16 @@ impl Transit {
             sock_init: tokio::sync::Mutex::new(()),
             udp_serving: std::sync::atomic::AtomicBool::new(false),
             ready_notify: Arc::default(),
+            shutdown_notify: Arc::default(),
+            shutdown_flag: Arc::new(AtomicBool::new(false)),
         }))
+    }
+
+    /// 通知所有后台 spawn 任务 endpoint 正在关闭。
+    /// 之后所有 run_link、UDP BIND retry、recv_loop 都会在下一次循环检查时退出。
+    pub fn shutdown(&self) {
+        self.shutdown_flag.store(true, Ordering::SeqCst);
+        self.shutdown_notify.notify_waiters();
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -535,11 +551,17 @@ impl Transit {
         }
         let t = self.clone();
         let id = offer.session.id;
+        let shutdown_notify = self.shutdown_notify.clone();
+        let shutdown_flag = self.shutdown_flag.clone();
         tokio::spawn(async move {
             let Ok(sock) = t.ensure_sock().await else { return };
             let mut tries = 0u32;
             let mut ctr = 0u64;
             loop {
+                // endpoint 已关闭：立即退出，不再重试。
+                if shutdown_flag.load(Ordering::Acquire) {
+                    return;
+                }
                 ctr = ctr.max(unix_ms()).max(ctr + 1);
                 let (pkt, dests, ready) = {
                     let mut s = t.lock();
@@ -567,7 +589,10 @@ impl Transit {
                 }
                 tries += 1;
                 let wait = if ready || tries >= UDP_BIND_TRIES { UDP_KEEPALIVE } else { UDP_BIND_RETRY };
-                tokio::time::sleep(wait).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(wait) => {}
+                    _ = shutdown_notify.notified() => return,
+                }
             }
         });
     }

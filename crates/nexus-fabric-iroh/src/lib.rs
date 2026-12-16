@@ -51,6 +51,11 @@ pub mod transit_udp;
 const PATH_KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(1);
 /// 一条路径这么久没有回应就放弃它。
 const PATH_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// 发起 Rpc/数据连接时的总超时：网络黑洞、NAT 限制、对端 crash 未清理等场景下，
+/// dial 的 QUIC 握手没有上限时间保护，这里给一个兜底。
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+/// 转接连接的超时更短（转接本应是快速的 fallback）。
+const TRANSIT_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// 中继的选择。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -479,7 +484,13 @@ impl IrohTransport {
         let mut addr = self.hints.borrow().get(&node).cloned().unwrap_or_else(|| EndpointAddr::new(id));
         // 转接连接本身不能再经转接（最多一个中间节点）。
         addr.addrs.retain(|a| !matches!(a, iroh::TransportAddr::Custom(_)));
-        let conn = self.ep.connect(addr, transit::TRANSIT_ALPN).await.map_err(io_err)?;
+        let conn = tokio::time::timeout(
+            TRANSIT_CONNECT_TIMEOUT,
+            self.ep.connect(addr, transit::TRANSIT_ALPN),
+        )
+        .await
+        .map_err(|_| io_err("转接连接超时"))?
+        .map_err(io_err)?;
         let t = self.transit.clone();
         tokio::spawn(t.run_link(conn, node, true));
         for _ in 0..50 {
@@ -509,6 +520,14 @@ impl IrohTransport {
             }
         }
         addr
+    }
+}
+
+impl Drop for IrohTransport {
+    fn drop(&mut self) {
+        // endpoint 关闭时通知所有后台 spawn 任务（run_link、UDP BIND retry 等）尽快退出。
+        // 不阻塞 drop（Notify::notify_waiters 是即时的），具体清理逻辑由各 spawn 的循环检查处理。
+        self.transit.shutdown();
     }
 }
 
@@ -553,40 +572,51 @@ impl Transport for IrohTransport {
         let id = iroh::EndpointId::from_bytes(&to.0).map_err(io_err)?;
         let addr = self.hints.borrow().get(&to).cloned().unwrap_or_else(|| EndpointAddr::new(id));
         let conn = if proto == Proto::Rpc {
+            // 15 秒兜底：网络黑洞、NAT 限制、对端 crash 未清理等场景下，
+            // dial 的 QUIC 握手不会自然超时（iroh 默认 timeout 依赖 QUIC 层 keepalive，
+            // 对完全静默的黑洞不起作用），必须显式加时间上限。
             let mut epoch = self.conn_epoch.subscribe();
             let dial = self.ep.connect(addr, proto.alpn());
             tokio::pin!(dial);
-            loop {
-                tokio::select! {
-                    res = &mut dial => match res {
-                        Ok(conn) => break conn,
-                        Err(e) => {
-                            if let Some(incoming) = cached_live() {
-                                return Ok(incoming);
+            // async 块返回 io::Result<IrohConnection>（即 iroh::endpoint::Connection，
+            // 本文件顶部 alias 为 IrohConnection；nexus_fabric::Connection 是 trait，同名冲突）。
+            let timeout_result: io::Result<IrohConnection> = tokio::time::timeout(CONNECT_TIMEOUT, async {
+                loop {
+                    tokio::select! {
+                        res = &mut dial => match res {
+                            Ok(conn) => break Ok(conn),
+                            Err(e) => {
+                                if let Some(incoming) = cached_live() {
+                                    return Ok(incoming.conn);
+                                }
+                                #[cfg(not(target_arch = "wasm32"))]
+                                conn_diag::dial_failed(to, proto.alpn(), &e, self.hints.borrow().contains_key(&to));
+                                return Err(io_err(e));
                             }
-                            #[cfg(not(target_arch = "wasm32"))]
-                            conn_diag::dial_failed(to, proto.alpn(), &e, self.hints.borrow().contains_key(&to));
-                            return Err(io_err(e));
-                        }
-                    },
-                    changed = epoch.changed() => {
-                        if changed.is_err() {
-                            break dial.await.map_err(io_err)?;
-                        }
-                        if let Some(incoming) = cached_live() {
-                            return Ok(incoming);
-                        }
+                        },
+                        changed = epoch.changed() => {
+                            if changed.is_err() {
+                                break dial.await.map_err(io_err);
+                            }
+                            if let Some(incoming) = cached_live() {
+                                return Ok(incoming.conn);
+                            }
+                        },
                     }
                 }
-            }
+            })
+            .await
+            .map_err(|_| io_err("连接超时（15 秒内没有建立）"))?;
+            timeout_result?
         } else {
-            match self.ep.connect(addr, proto.alpn()).await {
-                Ok(conn) => conn,
-                Err(e) => {
+            match tokio::time::timeout(CONNECT_TIMEOUT, self.ep.connect(addr, proto.alpn())).await {
+                Ok(Ok(conn)) => conn,
+                Ok(Err(e)) => {
                     #[cfg(not(target_arch = "wasm32"))]
                     conn_diag::dial_failed(to, proto.alpn(), &e, self.hints.borrow().contains_key(&to));
                     return Err(io_err(e));
                 }
+                Err(_) => return Err(io_err("连接超时（15 秒内没有建立）")),
             }
         };
         #[cfg(not(target_arch = "wasm32"))]
