@@ -64,6 +64,7 @@ mod recovery;
 mod recovery_shares;
 mod service_health;
 mod share;
+mod speed_test;
 mod transit_auto;
 mod vault;
 
@@ -122,6 +123,8 @@ enum Dispatch {
     ExitDatagram { target: Target },
     DriveGet { hashes: Vec<[u8; 32]> },
     DrivePush { ws: String, head: [u8; 32], count: u32 },
+    /// 测速（R192）：已拿到本机的测速占位。
+    SpeedTest { duration: Duration, slot: speed_test::SpeedSlot },
     WebEnroll { token: [u8; 16], credential: NewCredential },
     ShareSession { name: String, size: Size, token: [u8; 16], expires_at: Timestamp },
     /// 访客经临时分享连原始 TCP 服务（R160、R161）：撤销或到期时断开，只读时过滤 VNC 输入。
@@ -488,7 +491,7 @@ const AUDIT_LOG_MAX: u64 = 8 << 20;
 /// 调用方和被调用方用同一个函数算，agent 签署的动作因此与被调用方判定的动作一致。
 fn required_action(body: &Request, node: &str) -> Result<Option<Action>, WireError> {
     let (capability, session) = match body {
-        Request::NodeInfo | Request::NodeProfile => ("node.info", None),
+        Request::NodeInfo | Request::NodeProfile | Request::SpeedTest { .. } => ("node.info", None),
         Request::EnrollmentApproverInbox | Request::EnrollmentApproverDecide(_) => return Err(err(ErrorCode::Denied, "手机入网审批使用独立的设备授权")),
         Request::Managed(_) => return Err(err(ErrorCode::Denied, "设备管理只允许设备身份和本机专门授权")),
         Request::RosterSync => ("roster.sync", None),
@@ -774,6 +777,8 @@ pub struct Node<T, S: System> {
     service_health: service_health::HealthState,
     /// 本机是否开放出口（M3.3）。
     exit_enabled: Cell<bool>,
+    /// 正在服务一次测速（R192）：同时只服务一次。
+    speed_test_busy: Rc<Cell<bool>>,
     /// 本机的路由规则（M3.2）。
     routes: RefCell<RouteTable>,
     /// 未命中显式路由规则时的默认公网出站（R142）。
@@ -916,6 +921,7 @@ impl<T: Transport, S: System> Node<T, S> {
             managed_policy: RefCell::new(managed_policy),
             managed_policy_flows: RefCell::default(),
             exit_enabled: Cell::new(exit_enabled),
+            speed_test_busy: Rc::default(),
             proxy_tx,
             proxy_rx: RefCell::new(Some(proxy_rx)),
             tun: RefCell::new(None),
@@ -1295,6 +1301,7 @@ impl<T: Transport, S: System> Node<T, S> {
             Dispatch::ExitDatagram { target } => return self.serve_exit_datagram(stream, target).await,
             Dispatch::DriveGet { hashes } => return self.serve_drive_get(stream, hashes).await,
             Dispatch::DrivePush { ws, head, count } => return self.serve_drive_push(stream, ws, head, count).await,
+            Dispatch::SpeedTest { duration, slot } => return self.serve_speed_test(stream, duration, slot).await,
             Dispatch::WebEnroll { token, credential } => match self.web_enroll_finish(token, credential).await {
                 Ok(label) => Response::WebEnrolled { label },
                 Err(e) => Response::Error(e),
@@ -1547,6 +1554,10 @@ impl<T: Transport, S: System> Node<T, S> {
                     }
                 }
             }
+            Request::SpeedTest { duration_ms } => match speed_test::SpeedSlot::take(&self.speed_test_busy) {
+                Some(slot) => return Dispatch::SpeedTest { duration: speed_test::clamp_duration(duration_ms), slot },
+                None => Response::Error(err(ErrorCode::InvalidState, format!("{me} 正在进行另一次测速，请稍后再试"))),
+            },
             Request::SessionKill { name } => match self.session_kill(&name) {
                 Ok(()) => Response::Ok,
                 Err(e) => Response::Error(e),
@@ -2080,6 +2091,7 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::NodeProfile => Ok(CtlResponse::NodeProfile(self.node_profile())),
             CtlRequest::HostGroupSet { label } => self.ctl_host_group_set(label),
             CtlRequest::LocalNetwork => Ok(CtlResponse::LocalNetwork(self.local_network())),
+            CtlRequest::SpeedTest { device, seconds } => Box::pin(self.ctl_speed_test(device.as_deref(), seconds, agent_ref)).await,
             CtlRequest::DnsProbe { name, full_capture } => self
                 .dns_probe(&name, full_capture, DNS_PROBE_TIMEOUT)
                 .await
