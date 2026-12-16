@@ -6161,7 +6161,10 @@ fn version_differs(e: &ListEntry, own: Option<&str>) -> bool {
 
 fn list_json(entries: &[ListEntry]) -> String {
     let own = own_version(entries);
-    let devices: Vec<Value> = entries
+    // R194：与常驻程序同一排序；旧版常驻程序返回名册序时这里也排好。
+    let mut sorted: Vec<ListEntry> = entries.to_vec();
+    nexus_wire::sort_list_entries(&mut sorted);
+    let devices: Vec<Value> = sorted
         .iter()
         .map(|e| {
             let mut m = report_fields(&e.report);
@@ -6246,7 +6249,10 @@ fn list_text(entries: &[ListEntry]) -> String {
 fn list_text_at(entries: &[ListEntry], now_ms: u64) -> String {
     let mut out = String::new();
     let own = own_version(entries);
-    for e in entries {
+    // R194：本机第一、在线其次、离线最后，组内保持名册序。
+    let mut sorted: Vec<ListEntry> = entries.to_vec();
+    nexus_wire::sort_list_entries(&mut sorted);
+    for e in &sorted {
         let r = &e.report;
         let state = if !r.online {
             offline_text(r, now_ms)
@@ -6722,6 +6728,37 @@ mod tests {
         let v: Value = serde_json::from_str(&list_json(&entries)).unwrap();
         let differs: Vec<bool> = v["devices"].as_array().unwrap().iter().map(|d| d["version_differs"].as_bool().unwrap()).collect();
         assert_eq!(differs, [false, true, false, false]);
+    }
+
+    // covers: R194
+    #[test]
+    fn list_orders_self_online_offline() {
+        let entry = |name: &str, is_self: bool, online: bool| ListEntry {
+            report: StatusReport {
+                name: name.into(),
+                node_id: nexus_core_proto::NodeId([name.as_bytes()[0]; 32]),
+                info: None,
+                online,
+                rtt_ms: None,
+                path: None,
+                role: Some(DeviceRole::Member),
+                profile: None,
+                last_seen: None,
+            },
+            is_self,
+        };
+        let entries = vec![
+            entry("away", false, false),
+            entry("home", false, true),
+            entry("laptop", true, true),
+            entry("office", false, true),
+        ];
+        let text = list_text(&entries);
+        let order: Vec<&str> = text.lines().map(|l| l.split_whitespace().next().unwrap()).collect();
+        assert_eq!(order, ["laptop", "home", "office", "away"], "{text}");
+        let v: Value = serde_json::from_str(&list_json(&entries)).unwrap();
+        let names: Vec<&str> = v["devices"].as_array().unwrap().iter().map(|d| d["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["laptop", "home", "office", "away"]);
     }
 
     /// FP-R148-03：对方版本较旧（没有节点自述补充）或离线时，同机与能力都是未知，不与任何设备同机。
