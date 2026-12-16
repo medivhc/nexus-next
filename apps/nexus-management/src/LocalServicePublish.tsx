@@ -4,7 +4,13 @@ import { errorText, query } from "./api";
 import { Response, useRequest } from "./shared/request";
 
 type Registration = Awaited<ReturnType<typeof registrations>>["services"][number];
-const registrations = () => query("local_service_registrations", {});
+// R189 起面板在设备页常驻挂载（不依赖选中本机）：登记读取的异常响应必须
+// 落到本面板的错误状态，不能在渲染时抛错把整棵管理界面卸载（侧栏一并消失）。
+const registrations = async () => {
+  const result = await query("local_service_registrations", {});
+  if (!Array.isArray(result?.services)) throw new Error("本机服务登记读取结果格式异常，请刷新重试。");
+  return result;
+};
 
 type Draft = { name: string; port: number; protocol: "tcp" | "http" };
 
