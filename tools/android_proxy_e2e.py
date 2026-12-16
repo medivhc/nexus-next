@@ -298,6 +298,20 @@ class Emulator:
         wait_for("回到总览保留原网络与 VPN 会话", lambda: self.vpn_id() == vpn
                  and self.text_position(None, content_description="selected_network"))
         print("通过  Android 五栏功能入口可达，切换不重启 VPN", flush=True)
+        self.check_home_measurements(vpn)
+
+    def check_home_measurements(self, vpn):
+        """R192：已连接、网络里只有本机时，首页如实显示没有可测的设备，测速给出失败原因而不是假数据。"""
+        wait_for("首页延迟如实显示没有在线设备",
+                 lambda: self.text_position("没有在线设备", content_description="m1_latency"))
+        x, y = wait_for("已连接时测速按钮可点", lambda: self.text_position("测速", content_description="m1_speedtest"))
+        self.shell(f"input tap {x} {y}")
+        wait_for("没有其他设备时测速给出失败原因",
+                 lambda: self.text_position(None, content_description="m1_throughput", pattern="测速失败："),
+                 timeout=40)
+        if self.vpn_id() != vpn:
+            raise RuntimeError("测速后 VPN 会话发生变化")
+        print("通过  首页延迟与测速在只有本机时如实显示（R192）", flush=True)
 
     def check_management_lifecycle(self, vpn):
         self.open_management()
