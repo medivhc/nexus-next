@@ -20,6 +20,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io;
 
+mod replicas;
+
 pub(crate) const KEY_DRIVE: &str = "drive-v2";
 /// 预读清单单独保存：工作区 → 名字 → 文件（按第一次读到的顺序）。
 pub(crate) const KEY_PROFILES: &str = "drive-profiles-v1";
@@ -173,6 +175,12 @@ impl<T: Transport, S: System> Node<T, S> {
             DriveRequest::Status { ws } => self.drive_status(&ws),
             DriveRequest::Commit { ws, message } => self.drive_commit(&ws, message).await,
             DriveRequest::Log { ws } => self.drive_log(&ws),
+            DriveRequest::Replicas { ws } => self.drive_replicas(&ws).await.map(DriveResponse::Replicas),
+            DriveRequest::ReplicaAdd { ws, device } => self.drive_replica_add(&ws, &device).await.map(DriveResponse::Replicas),
+            DriveRequest::ReplicaRemove { ws, device, force } => {
+                self.drive_replica_remove(&ws, &device, force).await.map(DriveResponse::Replicas)
+            }
+            DriveRequest::Reconcile => Ok(DriveResponse::Reconciled(self.drive_reconcile().await)),
         };
         let resp = match result {
             Ok(r) => CtlResponse::Drive(r),
@@ -549,7 +557,12 @@ impl<T: Transport, S: System> Node<T, S> {
         }
         let ws_of = |p: &str| p.split_once(':').map_or(p.to_string(), |(w, _)| w.to_string());
         match req {
-            DriveRequest::Create { .. } | DriveRequest::Serve { .. } => Err(err(ErrorCode::Denied, "agent 不能执行管理操作")),
+            DriveRequest::Create { .. }
+            | DriveRequest::Serve { .. }
+            | DriveRequest::ReplicaAdd { .. }
+            | DriveRequest::ReplicaRemove { .. }
+            | DriveRequest::Reconcile => Err(err(ErrorCode::Denied, "agent 不能执行管理操作")),
+            DriveRequest::Replicas { ws } => self.drive_agent_may(agent, ws, false).await,
             DriveRequest::List => Ok(()),
             DriveRequest::Ls { path, .. } | DriveRequest::Cat { path, .. } | DriveRequest::Where { path } => {
                 self.drive_agent_may(agent, &ws_of(path), false).await
@@ -641,6 +654,12 @@ impl<T: Transport, S: System> Node<T, S> {
                 Err(e) => last = format!("{r}：{}", e.message),
             }
         }
+        // 列出的副本都取不到：改用网络里其他保存着这个工作区的存储设备（R230）。
+        for r in self.adopt_holders(ws).await {
+            if self.fetch_from(&r, ws, hashes).await.is_ok() {
+                return Ok(());
+            }
+        }
         Err(err(ErrorCode::Unreachable, format!("内容不在本机，存储设备也取不到（{last}）")))
     }
 
@@ -684,22 +703,35 @@ impl<T: Transport, S: System> Node<T, S> {
             return report("local", head, None, "没有存储设备：只在本机");
         }
         let Some(h) = head else { return report("same", None, ws.remote, "") };
-        let mut out = report("pushed", head, Some(h), "");
+        // 推给每个副本，一个出问题不影响其他的（R230）。
+        let (mut pushed, mut offline, mut diverged) = (Vec::new(), Vec::new(), None);
         for r in &ws.replicas {
             match self.push_to(r, name, h).await {
-                Ok(Response::DrivePushed { accepted: true, .. }) => {
-                    let _ = self.update_ws(name, |w| w.remote = Some(h));
-                }
+                Ok(Response::DrivePushed { accepted: true, .. }) => pushed.push(r.clone()),
                 Ok(Response::DrivePushed { accepted: false, head: theirs }) => {
-                    let theirs = theirs.map(Hash);
-                    let _ = self.update_ws(name, |w| w.remote = theirs);
-                    return report("diverged", head, theirs, &format!("{r} 上有本机没有的提交：先 nexus drive sync {name}，再 merge"));
+                    if diverged.is_none() {
+                        diverged = Some((r.clone(), theirs.map(Hash)));
+                    }
                 }
-                Ok(other) => return report("offline", head, ws.remote, &format!("{r} 的回应无法理解：{other:?}")),
-                Err(e) => out = report("offline", head, ws.remote, &format!("连不上 {r}（{}）：提交只在本机，之后 nexus drive sync {name}", e.message)),
+                Ok(other) => offline.push(format!("{r}（回应无法理解：{other:?}）")),
+                Err(e) => offline.push(format!("{r}（{}）", e.message)),
             }
         }
-        out
+        if let Some((r, theirs)) = diverged {
+            let _ = self.update_ws(name, |w| w.remote = theirs);
+            return report("diverged", head, theirs, &format!("{r} 上有本机没有的提交：先 nexus drive sync {name}，再 merge"));
+        }
+        if pushed.is_empty() {
+            return report(
+                "offline",
+                head,
+                ws.remote,
+                &format!("连不上 {}：提交只在本机，之后 nexus drive sync {name}", offline.join("、")),
+            );
+        }
+        let _ = self.update_ws(name, |w| w.remote = Some(h));
+        let message = if offline.is_empty() { String::new() } else { format!("{} 这次没推到：之后 nexus drive sync {name}", offline.join("、")) };
+        report("pushed", head, Some(h), &message)
     }
 
     async fn push_to(&self, replica: &str, ws: &str, head: Hash) -> Result<Response, WireError> {
@@ -713,6 +745,11 @@ impl<T: Transport, S: System> Node<T, S> {
                 (Response::Error(e), _) => return Err(e),
                 _ => return Err(internal("存储设备的回应无法理解")),
             }
+        }
+        // 对方缺、本机也只有目录结构的内容（按需读的设备）：先从其他副本取来（R230）。
+        let absent: Vec<Hash> = missing.iter().map(|h| Hash(*h)).filter(|h| !self.system.cas_has(&h.0).unwrap_or(false)).collect();
+        if !absent.is_empty() {
+            self.fetch(ws, &absent).await?;
         }
         let body = Request::DrivePush { ws: ws.to_string(), head: head.0, count: missing.len() as u32 };
         let mut stream = self.open_stream(&device, body, None).await.map_err(|e| match e {
@@ -728,18 +765,19 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     /// 存储设备上这个工作区的头；没有存储设备或都连不上时为空。
+    /// 几个副本的头不一样时，用有本机没有的提交的那个（其余的同步后补齐，R230）。
     async fn remote_head(&self, ws: &str, replicas: &[String]) -> Result<Option<Option<Hash>>, WireError> {
+        let mine = self.ws(ws).ok().and_then(|w| w.head);
+        let mut first = None;
         for r in replicas {
-            let Ok(device) = self.resolve(r) else { continue };
-            if let Ok(Ok((Response::DriveInfo { workspaces, .. }, _))) =
-                tokio::time::timeout(PROBE_TIMEOUT, self.request(&device, Request::DriveInfo, None)).await
-            {
-                if let Some((_, head)) = workspaces.into_iter().find(|(n, _)| n == ws) {
-                    return Ok(Some(head.map(Hash)));
+            if let replicas::Seen::Head(h) = self.seen_on(r, ws).await {
+                if h.is_some() && h != mine && !matches!(self.compare(mine, h), "behind" | "same" | "empty") {
+                    return Ok(Some(h));
                 }
+                first.get_or_insert(h);
             }
         }
-        Ok(None)
+        Ok(first)
     }
 
     async fn drive_sync(&self, name: &str) -> Result<DriveSyncReport, WireError> {
@@ -763,9 +801,35 @@ impl<T: Transport, S: System> Node<T, S> {
         if ws.replicas.is_empty() {
             return Ok(report("local", ws.head, None, "没有存储设备：只在本机"));
         }
-        let Some(remote) = self.remote_head(name, &ws.replicas).await? else {
-            return Ok(report("offline", ws.head, ws.remote, "存储设备都连不上"));
+        let mut adopted = String::new();
+        let remote = match self.remote_head(name, &ws.replicas).await? {
+            Some(r) => r,
+            None => {
+                // 副本都连不上：改用网络里其他保存着这个工作区的存储设备（R230）。
+                let found = self.adopt_holders(name).await;
+                match self.remote_head(name, &found).await? {
+                    Some(r) => {
+                        adopted = format!("{} 都连不上，改用 {}", ws.replicas.join("、"), found.join("、"));
+                        r
+                    }
+                    None => return Ok(report("offline", ws.head, ws.remote, "存储设备都连不上")),
+                }
+            }
         };
+        let out = self.sync_with(name, &ws, remote).await?;
+        let out = if adopted.is_empty() {
+            out
+        } else {
+            let message = if out.message.is_empty() { adopted } else { format!("{adopted}；{}", out.message) };
+            DriveSyncReport { message, ..out }
+        };
+        Ok(match out.state.as_str() {
+            "same" | "pulled" => self.top_up(name, out).await,
+            _ => out,
+        })
+    }
+
+    async fn sync_with(&self, name: &str, ws: &WsState, remote: Option<Hash>) -> Result<DriveSyncReport, WireError> {
         let Some(remote) = remote else {
             // 存储设备上还没有提交。
             return Ok(if ws.head.is_some() { self.push(name).await } else { report("same", None, None, "") });

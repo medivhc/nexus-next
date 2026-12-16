@@ -989,6 +989,14 @@ pub enum DriveRequest {
     Status { ws: String },
     Commit { ws: String, message: String },
     Log { ws: String },
+    /// 工作区的副本和它们的状态（R230）。
+    Replicas { ws: String },
+    /// 加一个保存完整副本的设备：在它上面登记，把完整的内容交给它（R230）。
+    ReplicaAdd { ws: String, device: String },
+    /// 不再把这个设备当副本；会只剩本机时要 `force`（R230）。
+    ReplicaRemove { ws: String, device: String, force: bool },
+    /// 本机作为存储设备时，马上和其他存储设备对齐登记在这里的工作区（R232；平时定时进行）。
+    Reconcile,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1013,6 +1021,41 @@ pub enum DriveResponse {
     Synced(DriveSyncReport),
     Merged { commit: String, conflicts: Vec<String>, sync: DriveSyncReport },
     Where(DriveWhere),
+    Replicas(DriveReplicas),
+    Reconciled(Vec<DriveReconcile>),
+}
+
+/// 一个工作区的副本（R230）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveReplicas {
+    pub ws: String,
+    /// 本机的头。
+    pub head: Option<String>,
+    pub replicas: Vec<DriveReplica>,
+    /// 网络里开了 serve、还不是副本的设备，可以用 `replica add` 加上。
+    pub candidates: Vec<String>,
+    /// 副本不够时的提醒（没有副本：只在本机；只有一个副本：那台设备坏了就只剩本机）。没有问题时为空。
+    pub warning: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveReplica {
+    pub device: String,
+    /// same（和本机一致）、behind（比本机旧）、ahead（有本机没有的提交）、diverged、
+    /// empty（登记了但还没有提交）、missing（没有登记这个工作区）、not_serving、offline。
+    pub state: String,
+    pub head: Option<String>,
+}
+
+/// 存储设备之间对齐一个工作区的结果（R232）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveReconcile {
+    pub ws: String,
+    /// 对方设备。
+    pub device: String,
+    /// same、pulled（取到对方更新的提交）、pushed（对方缺的补给了对方）、diverged（两边各有对方没有的提交，不覆盖）、offline。
+    pub state: String,
+    pub message: String,
 }
 
 /// 一次同步的结果。

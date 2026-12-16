@@ -1110,6 +1110,8 @@ impl<T: Transport, S: System> Node<T, S> {
         tasks.push(Box::pin(self.retry_enrollment_deliveries()));
         tasks.push(Box::pin(self.follow_push_wakes()));
         tasks.push(Box::pin(self.follow_push_client()));
+        // 存储设备之间定时对齐（R232）。
+        tasks.push(Box::pin(self.follow_drive_reconcile()));
         // 启动时把名册和本机现在的地址推给其他设备：重启后地址变了，它们才连得回来（M7.2）。
         tasks.push(Box::pin(async {
             if self.roster().is_some() {
