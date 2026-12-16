@@ -1,12 +1,17 @@
-// R178：在「文件」里往当前目录上传。提交在网页节点核心里生成（Session.upload），推到工作区的存储设备，
-// 与 `nexus drive commit` + 推送的结果相同；这里只负责：本地检查（100 MB 上限、文件名）、读文件、
+// R178：在「文件」里往当前目录上传。提交在网页节点核心里生成（Session.upload_file），推到工作区的存储设备，
+// 与 `nexus drive commit` + 推送的结果相同；这里只负责：本地检查（1 GB 上限、文件名）、按段读文件、
 // 同名时问“覆盖 / 取消”、每个文件一行进度与结果、拖拽与手机拍照入口、没有写授权时说明。
 // 一次只传一个文件：同一页面的几次上传不会互相冲突。只用 textContent 写入文件名和错误说明，不拼 HTML。
 //
 // 有没有写授权：页面打开目录时调用一次 Session.can_upload(ws)，它向存储设备发一个空的 DriveHave
 // （与推送要同一项 drive.write 授权，不传内容）；被拒就不显示上传入口。存储设备每次都记审计。
 
-export const MAX_UPLOAD = 100 * 1024 * 1024;
+// R242：文件按段读（File.slice），浏览器不把整个文件读进内存，所以上限从 100 MB 提到 1 GB
+// （与网页节点核心的 MAX_STREAM_UPLOAD 相同；真正的限制是文件清单要装进一帧）。
+export const MAX_UPLOAD = 1024 * 1024 * 1024;
+
+/** 读文件的一段：[offset, offset + len)。 */
+export const readSlice = async (file, offset, len) => new Uint8Array(await file.slice(offset, offset + len).arrayBuffer());
 
 export function humanSize(n) {
   if (n < 1024) return `${n} B`;
@@ -50,20 +55,23 @@ export const INTERRUPTED = `上传还没完成：离开页面会中断，${NOT_A
  * 结果：{ status: "committed", commit, retried } | { status: "cancelled" } | { status: "failed", message }。
  */
 export async function uploadOne(session, { ws, dir, file, confirmOverwrite, onProgress = () => {}, onPhase = () => {},
-  readBytes = async (f) => new Uint8Array(await f.arrayBuffer()), limit = MAX_UPLOAD }) {
+  onRead = () => {}, read = readSlice, limit = MAX_UPLOAD }) {
   const bad = checkFile(file, limit);
   if (bad) return { status: "failed", message: bad, local: true };
-  let bytes;
-  onPhase("reading");
-  try { bytes = await readBytes(file); } catch (e) { return { status: "failed", message: `读不了这个文件：${e.message ?? e}` }; }
-  const send = async (overwrite) => JSON.parse(await session.upload(ws, dir, file.name, bytes, overwrite, onProgress));
+  // 内容分两遍读：先切块（onRead 报进度），再只读存储设备缺的块（onProgress 报进度）。读失败或文件
+  // 在两遍之间被改动时，网页节点核心拒绝，提交不生效。
+  let phase = "";
+  const enter = (p) => { if (phase !== p) { phase = p; onPhase(p); } };
+  const reading = (done, total) => { enter("reading"); onRead(done, total); };
+  const sending = (sent, total) => { enter("uploading"); onProgress(sent, total); };
+  const slice = (offset, len) => read(file, offset, len);
+  const send = async (overwrite) => JSON.parse(await session.upload_file(ws, dir, file.name, file.size, slice, overwrite, reading, sending));
   try {
-    onPhase("uploading");
+    enter("reading");
     let r = await send(false);
     if (r.status === "exists") {
-      onPhase("confirm");
+      enter("confirm");
       if (!(await confirmOverwrite(file.name))) return { status: "cancelled" };
-      onPhase("uploading");
       r = await send(true);
       if (r.status === "exists") return { status: "failed", message: "同名文件仍然存在，没有覆盖" };
     }
@@ -103,6 +111,10 @@ export function uploadRow(doc, file) {
       if (p === "reading") set("reading", "读取文件…");
       else if (p === "uploading") set("uploading", "上传中 0%");
       else if (p === "confirm") set("confirm", "等你决定");
+    },
+    reading(done, total) {
+      bar.value = percent(done, total);
+      set("reading", `读取文件 ${percent(done, total)}%`);
     },
     progress(sent, total) {
       bar.value = percent(sent, total);
@@ -181,6 +193,7 @@ export function mountUpload(doc, root, session, opts) {
           ws, dir, file,
           confirmOverwrite: (name) => row.ask(OVERWRITE_PROMPT(name)),
           onProgress: (sent, total) => row.progress(sent, total),
+          onRead: (done, total) => row.reading(done, total),
           onPhase: (p) => row.phase(p),
         });
         busy -= 1;

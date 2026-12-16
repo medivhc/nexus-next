@@ -7,6 +7,8 @@ use serde_json::{json, Value};
 use std::path::Path;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
+mod files;
+
 #[derive(Subcommand, Debug)]
 pub enum DriveCmd {
     /// 创建一个空的工作区
@@ -88,11 +90,12 @@ pub enum DriveCmd {
         #[arg(long)]
         json: bool,
     },
-    /// 把本地目录导入工作区（文件、子目录、符号链接，保留可执行位）
+    /// 把本地目录或文件导入工作区（文件、子目录、符号链接，保留可执行位）
     ///
-    /// 例：nexus drive import ~/src/nexus-next work:/
+    /// 导入单个文件时，目标是完整的新路径，或已有的目录（放进去，名字不变）。
+    /// 例：nexus drive import ~/src/nexus-next work:/；nexus drive import ./photo.jpg work:/photos
     Import {
-        /// 本地目录
+        /// 本地目录或文件
         dir: String,
         /// 放到工作区的哪里，例如 work:/ 或 work:/vendor/x
         dest: String,
@@ -101,7 +104,8 @@ pub enum DriveCmd {
     },
     /// 把工作区（或其中一个目录）挂到一个空目录上（Linux）；在前台运行，fusermount -u 或 Ctrl-C 卸载
     ///
-    /// 挂载里的写入只落本机，用 nexus drive commit 提交。
+    /// 挂载里的写入只落本机，用 nexus drive commit 提交。Windows、macOS 上没有挂载：用 import、export、
+    /// cp、chmod、ln 和网页门户的「文件」。
     /// 例：nexus drive mount work:/ ~/work
     Mount {
         path: String,
@@ -134,6 +138,67 @@ pub enum DriveCmd {
         /// 取整个工作区（之后可以离线用）
         #[arg(long)]
         all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 把工作区里的文件或目录导出到本地（import 的反方向，可以导出某次提交里的样子）
+    ///
+    /// 文件：本地目标是已有目录时放进去，名字不变。目录：在本地目录下重建，本地目录不空时要 --force。
+    /// 例：nexus drive export work:/src ./src；nexus drive export work:/a.txt . --at 1a2b3c4d
+    Export {
+        /// <工作区>:/<路径>
+        path: String,
+        /// 本地的文件或目录
+        local: String,
+        /// 导出某次提交里的样子（提交号或至少 8 位的前缀），默认是工作树
+        #[arg(long, value_name = "提交号")]
+        at: Option<String>,
+        /// 覆盖本地已有的文件，或导出到不空的本地目录
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 复制文件、链接或目录（目录要加 -r）；可以跨工作区。目标写完整的新路径，已经存在时要 --force
+    ///
+    /// 内容按块去重，复制不会多占存储。例：nexus drive cp work:/a.txt work:/b.txt；
+    /// nexus drive cp -r work:/src work:/src-old --at 1a2b3c4d
+    Cp {
+        from: String,
+        to: String,
+        #[arg(short = 'r', long)]
+        recursive: bool,
+        /// 从某次提交里复制（提交号或至少 8 位的前缀），默认是工作树
+        #[arg(long, value_name = "提交号")]
+        at: Option<String>,
+        /// 目标已经存在时覆盖
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 设（+x）或清（-x）文件的可执行位
+    ///
+    /// 例：nexus drive chmod +x work:/run.sh
+    Chmod {
+        /// +x 或 -x
+        #[arg(allow_hyphen_values = true, value_parser = ["+x", "-x"])]
+        mode: String,
+        path: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 建符号链接：<链接> 指向 <目标>（和 ln -s 目标 链接 的顺序相同）
+    ///
+    /// 例：nexus drive ln src/main.rs work:/main-link
+    Ln {
+        /// 链接指向的路径（相对链接所在的目录，原样保存）
+        target: String,
+        /// <工作区>:/<路径>：链接本身
+        path: String,
+        /// 同名的文件或链接已经存在时替换
+        #[arg(long)]
+        force: bool,
         #[arg(long)]
         json: bool,
     },
@@ -233,7 +298,16 @@ async fn put<C: Ctl, R: AsyncRead + Unpin>(ctl: &C, path: &str, exec: bool, mut 
 pub(crate) async fn run<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &DriveCmd, ctl: &C, stdin: &mut R, sink: &mut K) -> i32 {
     let (result, json) = match cmd {
         DriveCmd::Cat { path, at, offset, length } => return cat(ctl, path, at.clone(), *offset, *length, sink).await,
-        DriveCmd::Mount { .. } => return fail(sink, crate::EXIT_USAGE, "usage", "挂载只能在真实设备上运行（Linux）"),
+        DriveCmd::Mount { .. } => {
+            let msg = "挂载只在 Linux 上能用；这里可以用 nexus drive import、export、cp、chmod、ln，或网页门户的「文件」";
+            return fail(sink, crate::EXIT_USAGE, "usage", msg);
+        }
+        DriveCmd::Export { path, local, at, force, json } => return emit(files::export(ctl, path, local, at.clone(), *force).await, *json, sink),
+        DriveCmd::Cp { from, to, recursive, at, force, json } => {
+            return emit(files::cp(ctl, from, to, at.clone(), *recursive, *force).await, *json, sink);
+        }
+        DriveCmd::Chmod { mode, path, json } => return emit(files::chmod(ctl, path, mode).await, *json, sink),
+        DriveCmd::Ln { target, path, force, json } => return emit(files::ln(ctl, target, path, *force).await, *json, sink),
         DriveCmd::Import { dir, dest, json } => match import(ctl, dir, dest).await {
             Ok((files, bytes)) => {
                 let text = if *json {
@@ -284,6 +358,23 @@ pub(crate) async fn run<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &DriveCmd, c
     match result {
         Ok(r) => {
             sink.out(render(&r, json).as_bytes());
+            0
+        }
+        Err(f) => f.report(sink),
+    }
+}
+
+/// 输出 [`files`] 里各个操作的结果。
+fn emit<K: Sink>(r: Result<files::Done, Failure>, json: bool, sink: &mut K) -> i32 {
+    match r {
+        Ok(d) if json => {
+            let mut v = d.json;
+            v["schema"] = json!(JSON_SCHEMA);
+            sink.out(doc(v).as_bytes());
+            0
+        }
+        Ok(d) => {
+            sink.out(d.text.as_bytes());
             0
         }
         Err(f) => f.report(sink),
@@ -495,8 +586,11 @@ async fn import<C: Ctl>(ctl: &C, dir: &str, dest: &str) -> Result<(u64, u64), Fa
         dest.parse().map_err(|m: String| Failure::Other(EXIT_INVALID_INPUT, "invalid_input", m))?;
     ask(ctl, DriveRequest::Ls { path: format!("{}:/", base.ws), at: None }).await?;
     let root = Path::new(dir);
+    if root.is_file() {
+        return files::import_file(ctl, root, dest).await;
+    }
     if !root.is_dir() {
-        return Err(Failure::Other(EXIT_INVALID_INPUT, "invalid_input", format!("不是本地目录：{dir}")));
+        return Err(Failure::Other(EXIT_INVALID_INPUT, "invalid_input", format!("不是本地目录或文件：{dir}")));
     }
     let mut files = Vec::new();
     walk(root, root, &mut files).map_err(|e| Failure::Other(EXIT_INVALID_INPUT, "invalid_input", format!("读不了 {dir}：{e}")))?;

@@ -1155,3 +1155,16 @@
 - 状态：已实现（待真机验收。未改线上协议，凭证格式不变，只改校验。`nexus-core-proto` 单测 `transit_capability_tolerates_issuer_clock_ahead_within_leeway` 以虚拟时间覆盖亚秒/数秒偏移、容差边界与过期边界，沙盒 `cargo test -p nexus-core-proto` 96/96、`cargo clippy -p nexus-core-proto --all-targets` 无警告、`python3 tools/check.py` 195/195 与 `--self-test` 均 `PASS`；真机 `NOT_RUN`。见 [需求与验收](docs/feature-points/transit-clock-leeway.md)）
 - 转接凭证由转接节点签发、发起方校验；两台机器时钟可以差一点。`issued_at` 在发起方看来最多在未来 30 秒内时，凭证照常接受，不再报「转接凭证尚未生效」；超出 30 秒仍拒绝。
 - 过期侧不给容差：`not_after` 一到即过期，与 agent 凭据生效侧放宽、过期侧严格的既有做法一致。签名、网络归属与最长有效期（15 分钟）校验不变。
+
+### R240 不挂载也能整理工作区文件：CLI 补齐 chmod、ln、cp、export，import 收单个文件
+- 状态：已实现（**未改线上协议**：用已有的 `Cat`/`Put`/`Ls`/`Mkdir`/`Chmod`/`Symlink`。`crates/nexus-cli/tests/drive_files.rs` `PASS(sim)`/`PASS(real)`（Linux 沙盒）；Windows、macOS 上实际运行 `NOT_RUN`（Windows 只在 CI 编译）。`mkdir`、`mv` 由 R198 补齐。见 [需求与验收](docs/feature-points/drive-cross-platform.md#r240-cli-文件操作补齐)）
+- `nexus drive chmod +x|-x`、`ln <目标> <路径>`（顺序同 `ln -s`）、`cp [-r] [--at] [--force]`（可跨工作区、可从旧版本复制）、`export <路径> <本地路径> [--at] [--force]`（`import` 的反方向，保留可执行位和链接，Windows 上跳过链接并列出），`import` 也收单个本地文件。都只改本机工作树，之后 `commit`。
+- 目标已存在时拒绝、`--force` 才覆盖；`cp` 读失败时取消写入，`export` 先写临时文件再改名，都不留半个文件。非 Linux 上 `drive mount` 说明挂载只在 Linux，并指向这些命令和网页门户。
+
+### R241 网页分段预览与分段下载
+- 状态：已实现（**未改线上协议**：网页节点核心 `drive_read_range` 经已有 `DriveGet` 只取覆盖这段的块。`crates/nexus-cli/tests/web_drive_stream.rs` `PASS(sim)`/`PASS(real)`；页面的「显示更多」和下载进度 `NOT_RUN`（无浏览器端到端测试）。界面没走 Stitch：设计待更新。见 [需求与验收](docs/feature-points/drive-cross-platform.md#r241-网页分段预览与分段下载)）
+- 文本预览先取开头 1 MiB，没读完时可「显示更多」每次再取 1 MiB 接着显示；下载每次取 8 MiB 显示进度，拼成完整文件，不再只下载开头。
+
+### R242 网页大文件分段上传（单个文件最大 1 GB）
+- 状态：已实现（**未改线上协议**：仍是 `DriveHave` + `DrivePush`。`crates/nexus-cli/tests/web_drive_stream.rs`（110 MB 上传、1 GB 上限、两遍之间文件被改）`PASS(sim)`/`PASS(real)`；`web/upload.test.mjs` `PASS(node)`；真实浏览器上传大文件 `NOT_RUN`。界面没走 Stitch：设计待更新。见 [需求与验收](docs/feature-points/drive-cross-platform.md#r242-网页大文件分段上传单个文件最大-1-gb)）
+- 页面用 `File.slice()` 按 4 MiB 一段读两遍：第一遍切块算哈希，第二遍只读存储设备缺的块，整份文件不进内存；两遍之间文件被改了（块哈希对不上）就不提交。单个文件上限从 100 MB 提到 1 GB（文件清单要放进一帧，约 1.9 GB 以内）；超出在本地拒绝、不读文件。

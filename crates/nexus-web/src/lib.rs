@@ -734,6 +734,15 @@ impl Session {
         })
     }
 
+    /// 从第 `offset` 个字节起读最多 `max` 字节（R241：预览“显示更多”、分段下载）：Promise 的结果是 [`FileData`]。
+    pub fn read_range(&self, ws: String, path: String, offset: f64, max: f64) -> js_sys::Promise {
+        let node = self.node.clone();
+        future_to_promise(async move {
+            let f = node.drive_read_range(&ws, &path, offset.max(0.0) as u64, max.max(0.0) as u64).await.map_err(js_err)?;
+            Ok(JsValue::from(FileData { size: f.size, truncated: f.truncated, bytes: f.bytes }))
+        })
+    }
+
     /// 这把通行密钥能不能往工作区里写（R178）：Promise 的结果是 true / false。存储设备按 `drive.write` 判定并记审计。
     pub fn can_upload(&self, ws: String) -> js_sys::Promise {
         let node = self.node.clone();
@@ -758,6 +767,46 @@ impl Session {
             };
             Ok(JsValue::from(v.to_string()))
         })
+    }
+
+    /// 分段读文件上传（R242）：浏览器不用把整个文件读进内存。`read(offset, len)` 返回
+    /// `Promise<Uint8Array>`（页面里是 `file.slice(offset, offset + len).arrayBuffer()`），内容读两遍：
+    /// 先切块（`on_read(已读, 总共)`），再只读存储设备缺的块（`on_progress(已发送, 总共)`）。
+    /// Promise 的结果与 [`Session::upload`] 相同。
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_file(
+        &self,
+        ws: String,
+        dir: String,
+        name: String,
+        size: f64,
+        read: Function,
+        overwrite: bool,
+        on_read: Function,
+        on_progress: Function,
+    ) -> js_sys::Promise {
+        let node = self.node.clone();
+        future_to_promise(async move {
+            let to = nexus_web_core::UploadTarget { ws: &ws, dir: &dir, name: &name, overwrite, now_ms: js_sys::Date::now() as u64 };
+            let source = JsFileSource { size: size.max(0.0) as u64, read };
+            let call = |f: &Function, done: u64, total: u64| {
+                let _ = f.call2(&JsValue::NULL, &JsValue::from(done as f64), &JsValue::from(total as f64));
+            };
+            let reading = |d, t| call(&on_read, d, t);
+            let sending = |d, t| call(&on_progress, d, t);
+            let v = match node.drive_upload_from(&to, &source, reading, sending).await.map_err(js_err)? {
+                nexus_web_core::UploadOutcome::Committed { commit, retried } => {
+                    serde_json::json!({ "status": "committed", "commit": commit, "retried": retried })
+                }
+                nexus_web_core::UploadOutcome::Exists => serde_json::json!({ "status": "exists" }),
+            };
+            Ok(JsValue::from(v.to_string()))
+        })
+    }
+
+    /// 分段上传时单个文件的上限（字节，R242），页面据此在本地拒绝。
+    pub fn upload_file_limit() -> f64 {
+        nexus_web_core::MAX_STREAM_UPLOAD as f64
     }
 
     /// 单个上传文件的上限（字节），页面在读文件之前据此在本地拒绝（R178）。
@@ -1084,6 +1133,25 @@ impl HttpResult {
 
     pub fn body(&self) -> Vec<u8> {
         self.body.clone()
+    }
+}
+
+/// 分段上传的内容来源：页面给的 `read(offset, len) -> Promise<Uint8Array>`（R242）。
+struct JsFileSource {
+    size: u64,
+    read: Function,
+}
+
+impl nexus_web_core::UploadSource for JsFileSource {
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    async fn read(&self, offset: u64, len: u64) -> Result<Vec<u8>, String> {
+        let text = |e: JsValue| e.as_string().or_else(|| js_sys::Error::from(e).message().as_string()).unwrap_or_else(|| "读文件失败".into());
+        let p = self.read.call2(&JsValue::NULL, &JsValue::from(offset as f64), &JsValue::from(len as f64)).map_err(text)?;
+        let v = wasm_bindgen_futures::JsFuture::from(js_sys::Promise::resolve(&p)).await.map_err(text)?;
+        Ok(js_sys::Uint8Array::new(&v).to_vec())
     }
 }
 

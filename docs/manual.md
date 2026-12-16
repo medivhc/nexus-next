@@ -1066,7 +1066,7 @@ nexus web ls
 | 痕迹 | 页面不用任何浏览器存储；关掉页面，临时身份和凭证就没了 |
 | 断网 | 自动重连会话 |
 | 网页服务 | 设备后面列出它的网页服务，点开在新标签页打开 |
-| 工作区 | 能读的工作区列在设备下面：逐级浏览目录，文本和图片直接预览（只取开头 1 MiB），任何文件都能下载；只读 |
+| 工作区 | 能读的工作区列在设备下面：逐级浏览目录，文本和图片直接预览（先取开头 1 MiB，文本可以「显示更多」接着读），任何文件都能下载（按段取，不受大小限制）；只读 |
 | 硬件 | 摄像头、麦克风、位置默认都关着，逐项开启；页面显示哪台设备在用 |
 
 **网页服务**：设备后面列出它上面用 `--proto http` 发布的服务，点开在新标签页里打开（地址是 `/svc/<随机令牌>/`），
@@ -1138,6 +1138,22 @@ nexus drive cat work:/notes/hi.txt --at 56f005ed # 读旧版本：提交号（ne
 nexus drive rm -r work:/tmp
 ```
 
+不挂载也能整理文件（R240，Windows、macOS 上同样可用；`mkdir`、`mv` 见 R198）：
+
+```sh
+nexus drive import ./photo.jpg work:/photos      # 导入单个文件：给目录时放进去，或写完整的新路径
+nexus drive export work:/src ./src-copy          # 导出到本地（import 的反方向）；不空的目录要 --force
+nexus drive export work:/report.pdf . --at 56f005ed   # 导出某次提交里的版本
+nexus drive cp work:/a.txt work:/b.txt           # 复制文件；目录加 -r；目标已存在时要 --force
+nexus drive cp work:/plan.md work:/plan.v1.md --at 56f005ed   # 把旧版本拿回来另存一份
+nexus drive cp -r work:/templates other:/templates   # 也可以复制到别的工作区
+nexus drive chmod +x work:/run.sh                # 设或清可执行位（+x / -x）
+nexus drive ln ../src/main.rs work:/docs/main.rs # 建符号链接（顺序同 ln -s）
+```
+
+这些都只改本机工作树，之后照常 `nexus drive commit`。`export` 直接写本地文件，不经过 shell 重定向，
+Windows PowerShell 下二进制内容也不会被改。Windows 上建符号链接要特别权限，`export` 遇到链接时跳过并列出来。
+
 ### 跨设备
 
 ```sh
@@ -1173,6 +1189,9 @@ nexus drive ls notes:/
 ```sh
 nexus drive mount work:/ ~/work          # 前台运行；fusermount -u ~/work 或 Ctrl-C 卸载
 ```
+
+挂载目前只在 Linux 上可用。Windows、macOS 上用上面的 `import`、`export`、`cp`、`chmod`、`ln`，或网页门户的「文件」；
+原生挂载的评估见 [跨平台体验](feature-points/drive-cross-platform.md#macos-与-windows-原生挂载评估)。
 
 编辑器、编译器直接用这个目录。挂载里的新建、修改、删除、改名、`chmod +x` 都成为本机的未提交改动，
 `nexus drive commit` 之后才复制到别的设备。`drive sync` 进来的修改约 1.5 秒内在挂载里可见。

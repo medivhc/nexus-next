@@ -5,19 +5,31 @@
 //! - 推送时存储设备上已有更新的提交：取回新的头，在它上面重新生成提交，重试一次；仍不行就失败，不覆盖。
 //! - 推送中途断开：存储设备只在收齐对象、历史完整并且是现在的头的后代时才移动头，所以不留半个提交。
 //!
-//! 功能点见 docs/feature-points/web-node-iteration.md（F178-1…5）。
+//! - 分段上传（R242）：内容分段读两遍（切块；推送缺的块），浏览器内存里只放一段，单个文件最大 1 GiB。
+//!
+//! 功能点见 docs/feature-points/web-node-iteration.md（F178-1…5）和 docs/feature-points/drive-cross-platform.md（R242）。
 
 use crate::node::WebNode;
 use crate::unreachable;
 use nexus_drive_core::tree::{self, DriveError, Entry, Store, Tree};
-use nexus_drive_core::{chunk, Commit, FileManifest, Hash};
+use nexus_drive_core::{chunk, ChunkRef, Commit, FileManifest, Hash};
 use nexus_fabric::{read_response, write_msg, Connection, Proto, Transport};
 use nexus_wire::{ErrorCode, Request, RequestHeader, Response, WireError};
 use std::future::Future;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// 单个文件的上限：100 MB。超出时在本地拒绝，不发任何请求。
+/// 整个文件读进内存再上传（[`WebNode::drive_upload`]）时单个文件的上限：100 MB。超出时在本地拒绝，不发任何请求。
 pub const MAX_UPLOAD: u64 = 100 * 1024 * 1024;
+
+/// 分段读文件上传（[`WebNode::drive_upload_from`]，R242）时单个文件的上限：1 GiB。
+///
+/// 内容分段从来源读，浏览器内存里只放一段（[`WINDOW`]）和块的列表，所以不受内存限制；
+/// 真正的上限是文件清单要装进一帧（`nexus_wire::MAX_FRAME`，1 MiB，大约三万块，按平均块长约 1.9 GB），
+/// 留出余量取 1 GiB。块偏小时清单仍可能超出一帧：那时在推送之前拒绝。
+pub const MAX_STREAM_UPLOAD: u64 = 1024 * 1024 * 1024;
+
+/// 分段上传时一次从来源读多少。
+pub const WINDOW: u64 = 4 * 1024 * 1024;
 
 /// 一次问存储设备缺哪些对象时最多带多少个。
 const HAVE_BATCH: usize = 256;
@@ -42,6 +54,48 @@ pub struct DriveUpload<'a> {
     pub overwrite: bool,
     /// 提交时间（毫秒）。
     pub now_ms: u64,
+}
+
+/// 分段上传的目标（内容另由 [`UploadSource`] 给）。
+#[derive(Clone, Copy, Debug)]
+pub struct UploadTarget<'a> {
+    pub ws: &'a str,
+    pub dir: &'a str,
+    pub name: &'a str,
+    pub overwrite: bool,
+    pub now_ms: u64,
+}
+
+/// 上传内容从哪里读（R242）：浏览器里是 `File.slice()`，测试里是内存。
+///
+/// 内容读两遍：第一遍切块、算哈希，第二遍只读存储设备缺的块。两遍之间文件被改了，
+/// 第二遍读到的块哈希对不上，这次上传失败，不会提交拼凑出来的内容。
+pub trait UploadSource {
+    /// 文件的总长度。
+    fn size(&self) -> u64;
+    /// 读 `[offset, offset + len)`；调用方保证不越过末尾。失败时给说明。
+    fn read(&self, offset: u64, len: u64) -> impl Future<Output = Result<Vec<u8>, String>>;
+}
+
+impl UploadSource for [u8] {
+    fn size(&self) -> u64 {
+        self.len() as u64
+    }
+    fn read(&self, offset: u64, len: u64) -> impl Future<Output = Result<Vec<u8>, String>> {
+        let r = self
+            .get(offset as usize..(offset + len) as usize)
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| "读取范围越过了文件末尾".to_string());
+        std::future::ready(r)
+    }
+}
+
+/// 文件里的一块：哈希、位置和长度。
+#[derive(Clone, Copy, Debug)]
+struct ChunkPos {
+    hash: Hash,
+    offset: u64,
+    len: u32,
 }
 
 fn invalid(msg: String) -> WireError {
@@ -78,27 +132,20 @@ impl Store for Overlay {
     }
 }
 
-/// 在某个头上生成好的提交：要推的对象（块按切片引用）。
+/// 在某个头上生成好的提交：要推的对象（块只记位置，推送时再从来源读）。
 struct Prepared<'a> {
     device: String,
     commit: Hash,
     objects: Overlay,
-    chunks: &'a [(Hash, &'a [u8])],
+    chunks: &'a [ChunkPos],
 }
 
 impl Prepared<'_> {
-    fn bytes_of(&self, h: &Hash) -> Option<&[u8]> {
-        self.objects.bytes(h).or_else(|| self.chunks.iter().find(|(c, _)| c == h).map(|(_, b)| *b))
-    }
-
-    /// 这次提交涉及的全部对象（去重）。块最多约 1600 个（100 MB ÷ 平均 64 KB），线性去重足够快。
+    /// 这次提交涉及的全部对象，排好序、去重（块可能重复，比如文件里有重复的内容）。
     fn all(&self) -> Vec<Hash> {
-        let mut all: Vec<Hash> = Vec::with_capacity(self.objects.0.len() + self.chunks.len());
-        for h in self.objects.0.iter().map(|(h, _)| h).chain(self.chunks.iter().map(|(h, _)| h)) {
-            if !all.contains(h) {
-                all.push(*h);
-            }
-        }
+        let mut all: Vec<Hash> = self.objects.0.iter().map(|(h, _)| *h).chain(self.chunks.iter().map(|c| c.hash)).collect();
+        all.sort_unstable();
+        all.dedup();
         all
     }
 }
@@ -119,7 +166,7 @@ fn tree_error(e: DriveError, ws: &str, dir: &[String]) -> WireError {
 }
 
 /// 检查名字和目录，拆成路径段。
-fn target(up: &DriveUpload<'_>) -> Result<(Vec<String>, Vec<String>), WireError> {
+fn target(up: &UploadTarget<'_>) -> Result<(Vec<String>, Vec<String>), WireError> {
     if !nexus_drive_core::path::valid_workspace(up.ws) {
         return Err(invalid(format!("工作区名不合法：{}", up.ws)));
     }
@@ -133,6 +180,86 @@ fn target(up: &DriveUpload<'_>) -> Result<(Vec<String>, Vec<String>), WireError>
     let mut full = dir.clone();
     full.push(up.name.to_string());
     Ok((dir, full))
+}
+
+fn too_big(name: &str, size: u64, limit: u64) -> WireError {
+    let mb = |n: u64| n as f64 / 1024.0 / 1024.0;
+    let cap = if limit >= 1024 * 1024 * 1024 { format!("{} GB", limit / (1024 * 1024 * 1024)) } else { format!("{:.0} MB", mb(limit)) };
+    invalid(format!("{name} 有 {:.1} MB，超过单个文件 {cap} 的上限", mb(size)))
+}
+
+fn unreadable(name: &str, e: String) -> WireError {
+    invalid(format!("读不了 {name}：{e}"))
+}
+
+fn changed(name: &str) -> WireError {
+    WireError::new(ErrorCode::InvalidState, format!("{name} 在上传过程中被改动了：这次上传没有生效，请重新选择文件"))
+}
+
+/// 第一遍：分段读完整个文件，切块、算哈希，只留块的位置（不留内容）。
+async fn scan<S: UploadSource + ?Sized>(
+    name: &str,
+    source: &S,
+    mut on_read: impl FnMut(u64, u64),
+) -> Result<(FileManifest, Vec<ChunkPos>), WireError> {
+    let size = source.size();
+    let mut chunker = chunk::Chunker::default();
+    let mut positions = Vec::new();
+    let mut at = 0u64;
+    let mut record = |c: Vec<u8>, positions: &mut Vec<ChunkPos>| {
+        positions.push(ChunkPos { hash: Hash::of(&c), offset: at, len: c.len() as u32 });
+        at += c.len() as u64;
+    };
+    let mut offset = 0u64;
+    on_read(0, size);
+    while offset < size {
+        let len = WINDOW.min(size - offset);
+        let bytes = source.read(offset, len).await.map_err(|e| unreadable(name, e))?;
+        if bytes.len() as u64 != len {
+            return Err(changed(name));
+        }
+        for c in chunker.push(&bytes) {
+            record(c, &mut positions);
+        }
+        offset += len;
+        on_read(offset, size);
+    }
+    for c in chunker.finish() {
+        record(c, &mut positions);
+    }
+    let manifest = FileManifest { size, chunks: positions.iter().map(|c| ChunkRef { hash: c.hash, len: c.len }).collect() };
+    Ok((manifest, positions))
+}
+
+/// 第二遍推送时读块：按文件顺序读，一次读一段，缓存最近读的一段。
+struct Reader<'s, S: ?Sized> {
+    source: &'s S,
+    start: u64,
+    buf: Vec<u8>,
+}
+
+impl<S: UploadSource + ?Sized> Reader<'_, S> {
+    async fn chunk(&mut self, name: &str, c: &ChunkPos) -> Result<Vec<u8>, WireError> {
+        let end = c.offset + c.len as u64;
+        if c.offset < self.start || end > self.start + self.buf.len() as u64 {
+            let size = self.source.size();
+            if end > size {
+                return Err(changed(name));
+            }
+            let len = WINDOW.max(c.len as u64).min(size - c.offset);
+            self.buf = self.source.read(c.offset, len).await.map_err(|e| unreadable(name, e))?;
+            self.start = c.offset;
+            if (self.buf.len() as u64) < end - c.offset {
+                return Err(changed(name));
+            }
+        }
+        let from = (c.offset - self.start) as usize;
+        let bytes = self.buf[from..from + c.len as usize].to_vec();
+        if Hash::of(&bytes) != c.hash {
+            return Err(changed(name));
+        }
+        Ok(bytes)
+    }
 }
 
 impl<T: Transport> WebNode<T> {
@@ -160,29 +287,63 @@ impl<T: Transport> WebNode<T> {
     pub async fn drive_upload_with<F, Fut>(
         &self,
         up: &DriveUpload<'_>,
-        mut progress: impl FnMut(u64, u64),
-        mut before_push: F,
+        progress: impl FnMut(u64, u64),
+        before_push: F,
     ) -> Result<UploadOutcome, WireError>
     where
         F: FnMut(u32) -> Fut,
         Fut: Future<Output = ()>,
     {
         if up.bytes.len() as u64 > MAX_UPLOAD {
-            return Err(invalid(format!(
-                "{} 有 {:.1} MB，超过单个文件 100 MB 的上限",
-                up.name,
-                up.bytes.len() as f64 / 1024.0 / 1024.0
-            )));
+            return Err(too_big(up.name, up.bytes.len() as u64, MAX_UPLOAD));
         }
-        let (dir, full) = target(up)?;
+        let to = UploadTarget { ws: up.ws, dir: up.dir, name: up.name, overwrite: up.overwrite, now_ms: up.now_ms };
+        self.upload_source(&to, up.bytes, |_, _| {}, progress, before_push).await
+    }
+
+    /// 分段读文件上传（R242）：内容从 `source` 分段读，浏览器不用把整个文件读进内存，单个文件最大
+    /// [`MAX_STREAM_UPLOAD`]。`on_read(已读, 总共)` 报告第一遍（切块）的进度，`progress(已发送, 总共)`
+    /// 报告推送的进度。提交、授权、重试和中途断开的行为与 [`Self::drive_upload`] 相同。
+    pub async fn drive_upload_from<S: UploadSource + ?Sized>(
+        &self,
+        to: &UploadTarget<'_>,
+        source: &S,
+        on_read: impl FnMut(u64, u64),
+        progress: impl FnMut(u64, u64),
+    ) -> Result<UploadOutcome, WireError> {
+        if source.size() > MAX_STREAM_UPLOAD {
+            return Err(too_big(to.name, source.size(), MAX_STREAM_UPLOAD));
+        }
+        self.upload_source(to, source, on_read, progress, |_| std::future::ready(())).await
+    }
+
+    async fn upload_source<S, F, Fut>(
+        &self,
+        to: &UploadTarget<'_>,
+        source: &S,
+        on_read: impl FnMut(u64, u64),
+        mut progress: impl FnMut(u64, u64),
+        mut before_push: F,
+    ) -> Result<UploadOutcome, WireError>
+    where
+        S: UploadSource + ?Sized,
+        F: FnMut(u32) -> Fut,
+        Fut: Future<Output = ()>,
+    {
+        let (dir, full) = target(to)?;
         // 块只算一次：重试时内容不变。
-        let chunks: Vec<(Hash, &[u8])> = chunk::chunk_all(up.bytes).into_iter().map(|c| (Hash::of(c), c)).collect();
+        let (manifest, chunks) = scan(to.name, source, on_read).await?;
+        let manifest = manifest.encode();
+        // 文件清单作为一个对象推送，要装进一帧。
+        if manifest.len() + 16 > nexus_wire::MAX_FRAME {
+            return Err(invalid(format!("{} 切出的块太多（{} 块），文件清单超过一帧的上限，没有上传", to.name, chunks.len())));
+        }
         for attempt in 0..2u32 {
-            let Some(prepared) = self.prepare_upload(up, &dir, &full, &chunks).await? else {
+            let Some(prepared) = self.prepare_upload(to, &dir, &full, &manifest, &chunks).await? else {
                 return Ok(UploadOutcome::Exists);
             };
             before_push(attempt).await;
-            match self.push_upload(up.ws, &prepared, &mut progress).await? {
+            match self.push_upload(to, source, &prepared, &mut progress).await? {
                 Pushed::Accepted => {
                     return Ok(UploadOutcome::Committed { commit: prepared.commit.to_string(), retried: attempt > 0 });
                 }
@@ -191,17 +352,18 @@ impl<T: Transport> WebNode<T> {
         }
         Err(WireError::new(
             ErrorCode::InvalidState,
-            format!("工作区 {} 刚被别处修改，取回重试后仍有更新的提交：这次上传没有生效，也没有覆盖别处的修改，请刷新后重试", up.ws),
+            format!("工作区 {} 刚被别处修改，取回重试后仍有更新的提交：这次上传没有生效，也没有覆盖别处的修改，请刷新后重试", to.ws),
         ))
     }
 
     /// 读存储设备现在的头，在它上面生成这次的提交。同名文件已存在且不覆盖时为 `None`。
     async fn prepare_upload<'a>(
         &self,
-        up: &DriveUpload<'_>,
+        up: &UploadTarget<'_>,
         dir: &[String],
         full: &[String],
-        chunks: &'a [(Hash, &'a [u8])],
+        manifest: &[u8],
+        chunks: &'a [ChunkPos],
     ) -> Result<Option<Prepared<'a>>, WireError> {
         let (device, head) = self.drive_head(up.ws).await?;
         let mut objects = Overlay::default();
@@ -236,9 +398,8 @@ impl<T: Transport> WebNode<T> {
             Ok(_) | Err(DriveError::Missing(_)) => {}
             Err(e) => return Err(tree_error(e, up.ws, dir)),
         }
-        let manifest = FileManifest::from_chunks(&chunks.iter().map(|(_, c)| *c).collect::<Vec<_>>());
-        let size = manifest.size;
-        let manifest = objects.put(manifest.encode());
+        let size = chunks.iter().map(|c| c.len as u64).sum();
+        let manifest = objects.put(manifest.to_vec());
         let root = tree::set(&mut objects, root, full, Entry::File { manifest, size, exec: false })
             .map_err(|e| tree_error(e, up.ws, dir))?;
         let commit = Commit {
@@ -252,21 +413,22 @@ impl<T: Transport> WebNode<T> {
         Ok(Some(Prepared { device, commit, objects, chunks }))
     }
 
-    /// 问存储设备缺哪些对象，再推送新头和缺的对象。
-    async fn push_upload(&self, ws: &str, p: &Prepared<'_>, progress: &mut impl FnMut(u64, u64)) -> Result<Pushed, WireError> {
+    /// 问存储设备缺哪些对象，再推送新头和缺的对象：先推目录、清单和提交，再按文件顺序推缺的块。
+    async fn push_upload<S: UploadSource + ?Sized>(
+        &self,
+        up: &UploadTarget<'_>,
+        source: &S,
+        p: &Prepared<'_>,
+        progress: &mut impl FnMut(u64, u64),
+    ) -> Result<Pushed, WireError> {
+        let ws = up.ws;
         let all = p.all();
         let mut missing: Vec<Hash> = Vec::new();
         for batch in all.chunks(HAVE_BATCH) {
             let body = Request::DriveHave { ws: ws.to_string(), hashes: batch.iter().map(|h| h.0).collect() };
             match self.rpc(&p.device, body).await {
-                Ok(Response::DriveMissing(m)) => {
-                    // 只要这次的对象，重复的只推一次。
-                    for h in m.into_iter().map(Hash) {
-                        if all.contains(&h) && !missing.contains(&h) {
-                            missing.push(h);
-                        }
-                    }
-                }
+                // 只要这次的对象。
+                Ok(Response::DriveMissing(m)) => missing.extend(m.into_iter().map(Hash).filter(|h| all.binary_search(h).is_ok())),
                 Ok(other) => return Err(crate::unexpected("", &other)),
                 Err(e) if e.code == ErrorCode::Denied => {
                     return Err(WireError::new(ErrorCode::Denied, format!("没有写入工作区 {ws} 的授权（{}）", e.message)));
@@ -274,11 +436,31 @@ impl<T: Transport> WebNode<T> {
                 Err(e) => return Err(e),
             }
         }
-        let total: u64 = missing.iter().filter_map(|h| p.bytes_of(h)).map(|b| b.len() as u64).sum();
+        missing.sort_unstable();
+        missing.dedup();
+        // 要发的：目录、清单、提交（在内存里），和缺的块（每个只发一次，记文件里第一次出现的位置）。
+        let objects: Vec<&(Hash, Vec<u8>)> = p.objects.0.iter().filter(|(h, _)| missing.binary_search(h).is_ok()).collect();
+        let mut sent_flag = vec![false; missing.len()];
+        for (h, _) in &objects {
+            if let Ok(i) = missing.binary_search(h) {
+                sent_flag[i] = true;
+            }
+        }
+        let mut chunks: Vec<&ChunkPos> = Vec::new();
+        for c in p.chunks {
+            if let Ok(i) = missing.binary_search(&c.hash) {
+                if !sent_flag[i] {
+                    sent_flag[i] = true;
+                    chunks.push(c);
+                }
+            }
+        }
+        let count = objects.len() + chunks.len();
+        let total: u64 = objects.iter().map(|(_, b)| b.len() as u64).sum::<u64>() + chunks.iter().map(|c| c.len as u64).sum::<u64>();
         let to = self.device(&p.device)?;
         let conn = self.transport().connect(to, Proto::Rpc).await.map_err(unreachable)?;
         let mut stream = conn.open_bi().await.map_err(unreachable)?;
-        let body = Request::DrivePush { ws: ws.to_string(), head: p.commit.0, count: missing.len() as u32 };
+        let body = Request::DrivePush { ws: ws.to_string(), head: p.commit.0, count: count as u32 };
         let header = RequestHeader::new(0, self.principal(), &body);
         write_msg(&mut stream, &header).await.map_err(unreachable)?;
         match read_response(&mut stream).await.map_err(unreachable)? {
@@ -291,8 +473,15 @@ impl<T: Transport> WebNode<T> {
         }
         let mut sent = 0u64;
         progress(0, total);
-        for h in &missing {
-            let bytes = p.bytes_of(h).ok_or_else(|| WireError::new(ErrorCode::Internal, "存储设备要了不属于这次上传的对象"))?;
+        for (_, bytes) in objects {
+            write_msg(&mut stream, bytes).await.map_err(unreachable)?;
+            sent += bytes.len() as u64;
+            progress(sent, total);
+        }
+        // 读失败或内容变了：直接返回，丢掉流；存储设备没收齐对象，不会移动头。
+        let mut reader = Reader { source, start: 0, buf: Vec::new() };
+        for c in chunks {
+            let bytes = reader.chunk(up.name, c).await?;
             write_msg(&mut stream, &bytes).await.map_err(unreachable)?;
             sent += bytes.len() as u64;
             progress(sent, total);

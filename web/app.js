@@ -771,7 +771,9 @@ async function webServices(session, device, actions) {
 
 // ---- 工作区（M8.1）：只读浏览、预览、下载。内容只在内存里。 ----
 
+// R241：预览每次读 1 MiB，文本可以「显示更多」接着读；下载按 8 MiB 一段读，拼成 Blob（网页节点核心里不留整个文件）。
 const PREVIEW_MAX = 1 << 20;
+const DOWNLOAD_STEP = 8 << 20;
 const IMAGE_TYPES = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", svg: "image/svg+xml" };
 
 function humanSize(n) {
@@ -854,8 +856,9 @@ let previewUrl = null;
 async function preview(session, ws, path, name) {
   $("error").textContent = "";
   if (previewUrl) { URL.revokeObjectURL(previewUrl); previewUrl = null; }
-  const [text, img, note] = [$("preview-text"), $("preview-image"), $("preview-note")];
-  text.hidden = img.hidden = true;
+  const [text, img, note, more] = [$("preview-text"), $("preview-image"), $("preview-note"), $("preview-more")];
+  text.hidden = img.hidden = more.hidden = true;
+  more.onclick = null;
   text.textContent = note.textContent = "";
   $("preview").hidden = false;
   $("preview-name").textContent = name;
@@ -875,23 +878,53 @@ async function preview(session, ws, path, name) {
     img.hidden = false;
     return;
   }
+  // 分段读：一个字符可能跨两段，用 stream 模式解码，没读完的字节留到下一段。
+  const decoder = new TextDecoder("utf-8", { fatal: true });
   let decoded = null;
   if (!data.includes(0)) {
-    // 只读了开头时，最后一个字符可能被截断：那时不要求严格。
-    try { decoded = new TextDecoder("utf-8", { fatal: !f.truncated() }).decode(data); } catch { decoded = null; }
+    try { decoded = decoder.decode(data, { stream: f.truncated() }); } catch { decoded = null; }
   }
   if (decoded === null) { note.textContent = "不是文本或图片，没有预览；可以下载。"; return; }
   text.textContent = decoded;
   text.hidden = false;
-  if (f.truncated()) note.textContent = `只显示了开头的 ${humanSize(data.length)}；完整的文件可以下载。`;
+  let shown = data.length;
+  const total = f.size();
+  const showMore = (truncated) => {
+    more.hidden = !truncated;
+    note.textContent = truncated ? `已显示 ${humanSize(shown)}，共 ${humanSize(total)}；可以继续显示，或下载完整的文件。` : "";
+  };
+  showMore(f.truncated());
+  more.onclick = async () => {
+    more.disabled = true;
+    status("读取中…");
+    try {
+      const next = await session.read_range(ws, path, shown, PREVIEW_MAX);
+      const part = next.bytes();
+      if (part.includes(0)) throw new Error("后面的内容不是文本，没有继续显示；可以下载");
+      text.append(decoder.decode(part, { stream: next.truncated() }));
+      shown += part.length;
+      showMore(next.truncated() && part.length > 0);
+    } catch (e) { fail(e); } finally { status(""); more.disabled = false; }
+  };
 }
 
 async function download(session, ws, path, name) {
   $("error").textContent = "";
   status("下载中…");
   try {
-    const f = await session.read(ws, path, Number.MAX_SAFE_INTEGER);
-    const url = URL.createObjectURL(new Blob([f.bytes()], { type: typeOf(name) }));
+    // 按段读，每段交给 Blob（浏览器可以把它放到磁盘上），网页节点核心只拿着一段。
+    const parts = [];
+    let offset = 0;
+    for (;;) {
+      const f = await session.read_range(ws, path, offset, DOWNLOAD_STEP);
+      const part = f.bytes();
+      parts.push(part);
+      offset += part.length;
+      const total = f.size();
+      status(`下载中 ${total ? Math.floor((offset / total) * 100) : 100}%`);
+      if (!f.truncated() || part.length === 0) break;
+    }
+    const url = URL.createObjectURL(new Blob(parts, { type: typeOf(name) }));
     const a = document.createElement("a");
     a.href = url;
     a.download = name;

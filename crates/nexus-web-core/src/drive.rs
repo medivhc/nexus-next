@@ -202,6 +202,12 @@ impl<T: Transport> WebNode<T> {
 
     /// 读文件开头的最多 `max` 字节。
     pub async fn drive_read(&self, ws: &str, path: &str, max: u64) -> Result<DriveFile, WireError> {
+        self.drive_read_range(ws, path, 0, max).await
+    }
+
+    /// 从第 `offset` 个字节起读最多 `max` 字节（R241：网页分段预览、分段下载）。`offset` 越过末尾时读到空。
+    /// `truncated` 表示这一段之后还有内容。
+    pub async fn drive_read_range(&self, ws: &str, path: &str, offset: u64, max: u64) -> Result<DriveFile, WireError> {
         let (device, entry) = self.drive_lookup(ws, path).await?;
         let manifest = match entry {
             Entry::File { manifest, .. } => manifest,
@@ -209,7 +215,7 @@ impl<T: Transport> WebNode<T> {
             Entry::Symlink { target } => return Err(invalid(format!("{ws}:/{} 是链接（指向 {target}）", path.trim_matches('/')))),
         };
         let m = FileManifest::decode(&self.drive_object(&device, ws, manifest).await?).ok_or_else(|| garbled("文件清单"))?;
-        let spans = m.spans(0, max);
+        let spans = m.spans(offset, max);
         let hashes: Vec<Hash> = spans.iter().map(|s| s.hash).collect();
         let chunks = self.drive_get(&device, ws, &hashes).await?;
         let mut bytes = Vec::new();
@@ -217,7 +223,7 @@ impl<T: Transport> WebNode<T> {
             let part = c.get(s.from as usize..s.to as usize).ok_or_else(|| garbled("块"))?;
             bytes.extend_from_slice(part);
         }
-        let truncated = (bytes.len() as u64) < m.size;
+        let truncated = offset.saturating_add(bytes.len() as u64) < m.size;
         Ok(DriveFile { size: m.size, bytes, truncated })
     }
 }

@@ -31,7 +31,7 @@ pub use nexus_wire::{HardwareCapture, HardwareKind};
 pub use share::{GuestShare, ShareLink};
 pub use signer::WebSignChallenge;
 pub use terminal::{Notice, TerminalEnd, TerminalUi, UiEvent};
-pub use upload::{DriveUpload, UploadOutcome, MAX_UPLOAD};
+pub use upload::{DriveUpload, UploadOutcome, UploadSource, UploadTarget, MAX_STREAM_UPLOAD, MAX_UPLOAD, WINDOW as UPLOAD_WINDOW};
 pub use websocket::{check_upgrade, encode_upgrade, WebSocketConn, WebSocketUi, WsClosed, WsInput, WsMessage};
 
 use nexus_core_proto::authz::Principal;

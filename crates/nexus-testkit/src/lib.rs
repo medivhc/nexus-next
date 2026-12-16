@@ -18,7 +18,7 @@ use nexus_fabric_sim::SimTransport;
 use nexus_runtime::{ctl_session, load_or_create_device_key, CtlCall, CtlClient, Node, ProxyStream};
 use nexus_sys_sim::{SimClock, SimDisk, SimServices, SimSystem};
 pub use nexus_sys_sim::SimService as Service;
-pub use nexus_web_core::{UploadOutcome, WsClosed, WsMessage};
+pub use nexus_web_core::{UploadOutcome, UploadSource, WsClosed, WsMessage};
 use nexus_wire::{AgentCredential, CtlRequest};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -1101,6 +1101,12 @@ impl Browser {
         on_node!(node, n => n.drive_read(ws, path, max).await)
     }
 
+    /// 从 `offset` 起读文件的最多 `max` 字节（R241：网页分段预览和分段下载）。
+    pub async fn drive_read_range(&self, ws: &str, path: &str, offset: u64, max: u64) -> Result<nexus_web_core::DriveFile, nexus_wire::WireError> {
+        let node = self.node();
+        on_node!(node, n => n.drive_read_range(ws, path, offset, max).await)
+    }
+
     /// 这把通行密钥能不能往工作区里写（R178：页面据此显示上传入口）。
     pub async fn drive_can_write(&self, ws: &str) -> Result<bool, nexus_wire::WireError> {
         let node = self.node();
@@ -1153,6 +1159,24 @@ impl Browser {
         let up = nexus_web_core::DriveUpload { ws, dir, name, bytes, overwrite, now_ms: w.now().0 };
         let node = self.node();
         on_node!(node, n => n.drive_upload_with(&up, |_, _| {}, before_push).await)
+    }
+
+    /// 从网页按段读一个文件并上传（R242）：内容来自 `source`，像页面用 `File.slice()` 读。
+    /// 返回结果和读文件的进度（已读，总共）。
+    pub async fn drive_upload_from<S: UploadSource + ?Sized>(
+        &self,
+        w: &World,
+        ws: &str,
+        path: &str,
+        source: &S,
+        overwrite: bool,
+    ) -> (Result<UploadOutcome, nexus_wire::WireError>, Vec<(u64, u64)>) {
+        let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let to = nexus_web_core::UploadTarget { ws, dir, name, overwrite, now_ms: w.now().0 };
+        let mut reads = Vec::new();
+        let node = self.node();
+        let r = on_node!(node, n => n.drive_upload_from(&to, source, |d, t| reads.push((d, t)), |_, _| {}).await);
+        (r, reads)
     }
 
     /// 上传到已发送 `after` 字节时丢弃这次上传（像页面中途被关闭）。返回是否在完成之前丢弃。

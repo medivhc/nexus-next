@@ -35,7 +35,10 @@ class FakeEl {
 }
 const doc = { createElement: (t) => new FakeEl(t) };
 const flush = async () => { for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0)); };
-const file = (name, size = 5, body = "hello") => ({ name, size, arrayBuffer: async () => new TextEncoder().encode(body).buffer });
+const file = (name, size = 5, body = "hello") => {
+  const bytes = new TextEncoder().encode(body);
+  return { name, size, slice: (a, b) => ({ arrayBuffer: async () => bytes.slice(a, b).buffer }) };
+};
 
 /** 假的网页节点：记下调用；`replies` 依次给出 upload 的结果（字符串 JSON 或 Error）。 */
 function fakeSession({ canUpload = true, replies = [] } = {}) {
@@ -43,7 +46,10 @@ function fakeSession({ canUpload = true, replies = [] } = {}) {
   return {
     calls,
     can_upload: async (ws) => { calls.push(["can_upload", ws]); if (canUpload instanceof Error) throw canUpload; return canUpload; },
-    upload: async (ws, dir, name, bytes, overwrite, onProgress) => {
+    // 与 Session.upload_file 一样分段读：先读完整个文件（onRead），再推送（onProgress）。
+    upload_file: async (ws, dir, name, size, read, overwrite, onRead, onProgress) => {
+      const bytes = await read(0, size);
+      onRead(size, size);
       calls.push(["upload", ws, dir, name, bytes.length, overwrite]);
       onProgress(0, 10);
       onProgress(10, 10);
@@ -55,12 +61,13 @@ function fakeSession({ canUpload = true, replies = [] } = {}) {
 }
 
 // covers: R178
-test("names and the 100 MB limit are checked locally", () => {
-  assert.equal(MAX_UPLOAD, 100 * 1024 * 1024);
+test("names and the 1 GB limit are checked locally", () => {
+  assert.equal(MAX_UPLOAD, 1024 * 1024 * 1024, "R242：按段读，上限 1 GB");
   assert.ok(validName("照片 1.jpg"));
   for (const bad of ["", ".", "..", "a/b", "a\0b", "x".repeat(256)]) assert.ok(!validName(bad), bad);
   assert.equal(checkFile({ name: "a.txt", size: MAX_UPLOAD }), null);
-  assert.match(checkFile({ name: "big.iso", size: MAX_UPLOAD + 1 }), /超过单个文件 100\.0 MB 的上限/);
+  assert.match(checkFile({ name: "big.iso", size: MAX_UPLOAD + 1 }), /超过单个文件 1\.0 GB 的上限/);
+  assert.equal(checkFile({ name: "video.mp4", size: 500 * 1024 * 1024 }), null, "500 MB 不再被拒");
   assert.equal(committedText("0123456789abcdef"), "已提交 · 版本 01234567");
   assert.equal(percent(5, 10), 50);
   assert.equal(percent(0, 0), 100, "没有要发的内容（存储设备已有）算完成");
@@ -71,7 +78,7 @@ test("names and the 100 MB limit are checked locally", () => {
 test("too big: rejected without reading the file or sending anything", async () => {
   const s = fakeSession();
   let read = false;
-  const r = await uploadOne(s, { ws: "notes", dir: "", file: { name: "big", size: MAX_UPLOAD + 1 }, readBytes: async () => { read = true; } });
+  const r = await uploadOne(s, { ws: "notes", dir: "", file: { name: "big", size: MAX_UPLOAD + 1 }, read: async () => { read = true; } });
   assert.equal(r.status, "failed");
   assert.ok(r.local && !read && s.calls.length === 0, JSON.stringify(s.calls));
 });
@@ -89,6 +96,26 @@ test("same name asks; cancel sends nothing more, overwrite resends with overwrit
   const r2 = await uploadOne(s2, { ws: "notes", dir: "d", file: file("a.txt"), confirmOverwrite: async () => true });
   assert.deepEqual(r2, { status: "committed", commit: "abcdef0123456789", retried: false });
   assert.deepEqual(s2.calls.map((c) => c[5]), [false, true]);
+});
+
+// covers: R242
+test("the file is read in slices, and reading progress is shown before sending", async () => {
+  const s = fakeSession({ replies: [{ status: "committed", commit: "abcdef0123456789", retried: false }] });
+  const slices = [];
+  const phases = [];
+  const reads = [];
+  const body = "x".repeat(10);
+  const f = { name: "v.bin", size: 10, slice: (a, b) => { slices.push([a, b]); return { arrayBuffer: async () => new TextEncoder().encode(body).slice(a, b).buffer }; } };
+  const r = await uploadOne(s, { ws: "notes", dir: "", file: f, onPhase: (p) => phases.push(p), onRead: (d, t) => reads.push([d, t]) });
+  assert.equal(r.status, "committed");
+  assert.deepEqual(slices, [[0, 10]], "只按网页节点要的范围读，不调用 arrayBuffer() 读整个文件");
+  assert.deepEqual(phases, ["reading", "uploading"]);
+  assert.deepEqual(reads, [[10, 10]]);
+
+  const broken = { name: "gone.bin", size: 4, slice: () => ({ arrayBuffer: async () => { throw new Error("NotReadableError"); } }) };
+  const r2 = await uploadOne(fakeSession(), { ws: "notes", dir: "", file: broken });
+  assert.equal(r2.status, "failed");
+  assert.ok(r2.message.includes("NotReadableError") && r2.message.includes(NOT_APPLIED), r2.message);
 });
 
 // covers: R178
