@@ -750,6 +750,60 @@ fn ctl_request_timeout(
     })
 }
 
+/// 首页「测速」（R192）：对 `device`（空串为自动选在线、往返最小的设备）各测下载、上传 `seconds` 秒。
+/// 返回 `{ok, device, path, path_label, rtt_ms, down_mbps, up_mbps, down_bytes, down_ms, up_bytes, up_ms}` 或 `{ok:false, error}`。
+pub fn speed_test_json(data_dir: &std::path::Path, device: &str, seconds: u32) -> String {
+    let device = device.trim();
+    let req = nexus_wire::CtlRequest::SpeedTest {
+        device: (!device.is_empty()).then(|| device.to_string()),
+        seconds,
+    };
+    // 两个方向各 `seconds` 秒，加上选设备、建连和收尾。
+    let secs = if seconds == 0 { nexus_wire::SPEED_TEST_DEFAULT_SECS } else { seconds.min(10) };
+    let timeout = std::time::Duration::from_secs(u64::from(secs) * 2 + 10);
+    match ctl_request_timeout(data_dir, req, timeout) {
+        Ok(nexus_wire::CtlResponse::SpeedTest(r)) => speed_report_json(&r).to_string(),
+        Ok(nexus_wire::CtlResponse::Error(e)) => serde_json::json!({ "ok": false, "error": e.message }).to_string(),
+        Ok(_) => serde_json::json!({ "ok": false, "error": "核心的回应无法理解" }).to_string(),
+        Err(e) => serde_json::json!({ "ok": false, "error": e }).to_string(),
+    }
+}
+
+fn speed_report_json(r: &nexus_wire::SpeedTestReport) -> serde_json::Value {
+    let (path, label) = match r.path {
+        Some(nexus_core_proto::PathKind::Direct) => (Some("direct"), Some("直连")),
+        Some(nexus_core_proto::PathKind::Relay) => (Some("relay"), Some("中继")),
+        None => (None, None),
+    };
+    serde_json::json!({
+        "ok": true,
+        "device": r.device,
+        "path": path,
+        "path_label": label,
+        "rtt_ms": r.rtt_ms,
+        "down_mbps": r.down_mbps(),
+        "up_mbps": r.up_mbps(),
+        "down_bytes": r.down_bytes,
+        "down_ms": r.down_ms,
+        "up_bytes": r.up_bytes,
+        "up_ms": r.up_ms,
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeSpeedTest(
+    mut env: JNIEnv,
+    _class: JClass,
+    data_dir: JString,
+    device: JString,
+    seconds: jint,
+) -> jstring {
+    let dir = string(&mut env, &data_dir);
+    let device = string(&mut env, &device);
+    let json = speed_test_json(std::path::Path::new(&dir), &device, seconds.max(0) as u32);
+    env.new_string(json).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
+}
+
 fn route_list_json(data_dir: &std::path::Path) -> String {
     match ctl_request_sync(data_dir, nexus_wire::CtlRequest::RouteList) {
         Ok(nexus_wire::CtlResponse::Routes(rules)) => {
@@ -1225,6 +1279,30 @@ pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeProxyEngineSummary
 mod tests {
     // covers: R79, R142, R143, R147
     use super::*;
+
+    // covers: R192
+    // 首页测速：结果 JSON 带 Mbit/s 与中文路径；核心没起来时如实报错，不编造数字。
+    #[test]
+    fn speed_test_json_reports_rates_or_error() {
+        let r = nexus_wire::SpeedTestReport {
+            device: "laptop".into(),
+            path: Some(nexus_core_proto::PathKind::Relay),
+            rtt_ms: Some(120),
+            down_bytes: 1_000_000,
+            down_ms: 1_000,
+            up_bytes: 0,
+            up_ms: 0,
+        };
+        let j = speed_report_json(&r);
+        assert_eq!(j["ok"], true);
+        assert_eq!(j["path_label"], "中继");
+        assert!((j["down_mbps"].as_f64().unwrap() - 8.0).abs() < 1e-9);
+        assert!(j["up_mbps"].is_null());
+        let dir = std::env::temp_dir().join(format!("nexus-android-speed-{}", std::process::id()));
+        let out: serde_json::Value = serde_json::from_str(&speed_test_json(&dir, "", 1)).unwrap();
+        assert_eq!(out["ok"], false, "{out}");
+        assert!(out["down_mbps"].is_null(), "{out}");
+    }
 
     // FP-R155-03：核心没起来时的 DNS 探测
     #[test]
