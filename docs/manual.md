@@ -330,11 +330,9 @@ vps 有域名（例如 `bewith.link`）时，把它设为锚点：它在 443 端
 
 ### 下载预编译版本
 
-仓库的 Releases 页面有每个版本的预编译版本，压缩包里有 `nexus`、本手册和许可证：
+当前支持 Linux、Windows 和 Android，官方包见 Releases。macOS 暂不受支持：不构建、测试或发布新的 macOS 版本，已有发布不变。下文提到的 macOS 本机操作仅适用于历史版本，不代表当前支持。桌面压缩包里有 `nexus`、本手册和许可证：
 
 - Linux：`linux-x86_64` 和 `linux-aarch64`（ARM 服务器、树莓派），静态二进制，不依赖系统库，任何发行版都能用；
-- macOS：`macos-aarch64`（Apple 芯片）和 `macos-x86_64`（Intel），装法同 Linux；没有签名，第一次运行被拦时
-  `xattr -d com.apple.quarantine /usr/local/bin/nexus`；
 - Windows：`windows-x86_64.zip`，解开后 `nexus.exe` 和 `wintun.dll`（虚拟网卡用）放在同一个目录，把这个目录加到 PATH。
   数据目录默认在 `%LOCALAPPDATA%\nexus`（其他系统是 `~/.local/share/nexus`）。
 
@@ -356,8 +354,7 @@ cargo build --release -p nexus-cli      # 二进制在 target/release/nexus
 sudo install target/release/nexus /usr/local/bin/
 ```
 
-挂载和多路径只在 Linux 上可用。macOS 和 Windows 上其余功能都有（包括完整节点、会话保持、升级），
-但只在 GitHub 的 macOS、Windows runner 上自动检查过（`tools/platform_check.py`），还没有在真机上用过。
+挂载和多路径只在 Linux 上可用。Windows 的完整节点、会话保持和升级由 GitHub Windows runner 自动检查（`tools/platform_check.py`），不等于用户设备验收。
 
 ### 运行常驻程序
 
@@ -1295,7 +1292,7 @@ nexus vault rm openai-key                # 管理设备上：删除，并通知�
 
 ## 本机网页管理界面（nexus ui）
 
-没有桌面的主机（服务器、NAS）用 `nexus ui` 打开和桌面版相同的管理界面。发布包（Linux、macOS 的 `.tar.gz`，Windows 的 `.zip`）
+没有桌面的主机（服务器、NAS）用 `nexus ui` 打开和桌面版相同的管理界面。发布包（Linux 的 `.tar.gz`，Windows 的 `.zip`）
 里 `nexus` 旁边带着页面目录 `management`：在解开的目录里直接 `./nexus ui` 就能用；按发布说明安装时把它一起装到
 `<前缀>/share/nexus/management`（`nexus` 在 `/usr/local/bin` 时就是 `/usr/local/share/nexus/management`）：
 
@@ -1531,7 +1528,7 @@ nexus device approve <加入码>   # 在管理设备上照常批准，邀请经�
 - 临时分享只读，只能分享本机上的东西。
 - Vault 只能在管理设备上写入，写入时不在线的设备要等管理设备在线时 `nexus vault sync`。
   用恢复码换了管理设备后，「吊销后要轮换哪些条目」的记录留在原来的管理设备上，新的管理设备从收回的条目重新开始记。
-- 预编译版本有 Linux、macOS、Windows，但没有安装包，macOS 版没有签名；macOS 和 Windows 只在 CI 的 runner 上检查过，没在真机上用过。
+- Linux 和 Windows 提供预编译压缩包，Android 提供 APK；macOS 暂不受支持。
   `nexus upgrade` 不会自己下载新版本（先下载到一台设备上，再用 `--to`/`--all` 送到其他设备），送的包要和那台设备的系统相同。
 - 远程桌面让现成的 VNC / RDP 经 Nexus 连通；网页里只能看 VNC（x11vnc、TigerVNC 实测过），没有在真实的 macOS 屏幕共享、
   Windows 远程桌面和 wayvnc 上验证过。

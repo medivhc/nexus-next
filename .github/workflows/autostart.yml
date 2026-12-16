@@ -1,7 +1,6 @@
 # R146: nexus daemon install/uninstall against the real service managers.
 #
-# The unit and scenario tests only exercise a dry run (no systemctl / launchctl
-# / schtasks). This workflow runs tools/autostart_check.py on hosted runners,
+# The unit and scenario tests only exercise a dry run (no systemctl / schtasks). This workflow runs tools/autostart_check.py on hosted runners,
 # which really register a service, SIGTERM it, assert it comes back, and
 # uninstall it. Hosted runners are disposable, so changing system services is
 # fine here; do not run the script on a machine you care about.
@@ -49,9 +48,6 @@ jobs:
           - name: Linux systemd --system
             os: ubuntu-24.04
             exe: nexus
-          - name: macOS launchd (user)
-            os: macos-15
-            exe: nexus
           - name: Windows scheduled task
             os: windows-2022
             exe: nexus.exe
@@ -77,6 +73,5 @@ jobs:
         run: |
           case "$RUNNER_OS" in
             Linux) sudo python3 tools/autostart_check.py --bin "$PWD/target/release/${{ matrix.exe }}" --scope system ;;
-            macOS) python3 tools/autostart_check.py --bin "$PWD/target/release/${{ matrix.exe }}" --scope user ;;
             Windows) python tools/autostart_check.py --bin "target/release/${{ matrix.exe }}" --scope system ;;
           esac
