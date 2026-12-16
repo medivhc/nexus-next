@@ -322,13 +322,18 @@ pub enum Latency {
     Pending,
     /// 已入网，没有在线的其他设备。
     NoPeer,
-    /// VPN 没在跑、在连接/重连、未入网。
+    /// VPN 在跑，但本机还没有加入网络：「未入网」。
+    NotJoined,
+    /// VPN 没在跑、在连接/重连。
     Disconnected,
 }
 
 /// 由状态与核心事实得出延迟（R195）。选设备的规则与 [`nexus_wire::lowest_rtt_peer`] 相同：
 /// 在线、有往返时间的设备里往返最小的，相同时按名字。
 pub fn latency(state: State, core: &Core) -> Latency {
+    if state == State::NotJoined || (state == State::Connected && matches!(core, Core::NotJoined)) {
+        return Latency::NotJoined;
+    }
     if state != State::Connected {
         return Latency::Disconnected;
     }
@@ -1144,13 +1149,14 @@ mod tests {
         let offline = core_from_entries(&[me.clone(), timed("a", false, None, None)]);
         assert_eq!(view(&facts(), &Runtime::Running, &offline).latency, Latency::NoPeer);
         assert_eq!(latency(State::Connected, &core_from_entries(&[me])), Latency::NoPeer);
-        // VPN 没在跑、在重连、未入网、连接中。
+        // VPN 没在跑、在重连、连接中：未连接；VPN 在跑但未入网：未入网。
         let stopped = ShellFacts { service_active: false, ..facts() };
         assert_eq!(view(&stopped, &Runtime::Idle, &joined(1, 1, 1, 0)).latency, Latency::Disconnected);
         assert_eq!(view(&facts(), &exited(), &Core::Unreachable).latency, Latency::Disconnected);
-        assert_eq!(view(&facts(), &Runtime::Running, &Core::NotJoined).latency, Latency::Disconnected);
+        assert_eq!(view(&facts(), &Runtime::Running, &Core::NotJoined).latency, Latency::NotJoined);
+        assert_eq!(serde_json::to_value(Latency::NotJoined).unwrap(), serde_json::json!({ "state": "not_joined" }));
         assert_eq!(view(&facts(), &Runtime::Running, &Core::Unreachable).latency, Latency::Disconnected);
         let json = serde_json::to_value(view(&facts(), &Runtime::Running, &Core::NotJoined)).unwrap();
-        assert_eq!(json["latency"], serde_json::json!({ "state": "disconnected" }));
+        assert_eq!(json["latency"], serde_json::json!({ "state": "not_joined" }));
     }
 }

@@ -25,7 +25,7 @@ public final class SpeedPanel {
         return DOT_SLOW;
     }
 
-    /** 延迟行：{数值, 说明}。state 是核心给的 measured / pending / no_peer / disconnected。 */
+    /** 延迟行：{数值, 说明}。state 是核心给的 measured / pending / no_peer / not_joined / disconnected。 */
     public static String[] latencyLine(String state, long ms, String device, String path) {
         if ("measured".equals(state) && ms >= 0) {
             String caption = "到 " + (device == null ? "" : device);
@@ -34,6 +34,7 @@ public final class SpeedPanel {
         }
         if ("pending".equals(state)) return new String[] {"检查中…", ""};
         if ("no_peer".equals(state)) return new String[] {"没有在线设备", ""};
+        if ("not_joined".equals(state)) return new String[] {"未入网", ""};
         return new String[] {"未连接", ""};
     }
 

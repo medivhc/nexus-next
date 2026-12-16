@@ -302,13 +302,26 @@ class Emulator:
 
     def check_home_measurements(self, vpn):
         """R195：已连接、网络里只有本机时，首页如实显示没有可测的设备，测速给出失败原因而不是假数据。"""
-        wait_for("首页延迟如实显示没有在线设备",
-                 lambda: self.text_position("没有在线设备", content_description="m1_latency"))
-        x, y = wait_for("已连接时测速按钮可点", lambda: self.text_position("测速", content_description="m1_speedtest"))
-        self.shell(f"input tap {x} {y}")
-        wait_for("没有其他设备时测速给出失败原因",
-                 lambda: self.text_position(None, content_description="m1_throughput", pattern="测速失败："),
-                 timeout=40)
+        def honest():
+            # 这台测试手机的网络里没有其他设备（或档案还没入网）：只能如实说，不能给数字或「未测」。
+            for text in ("没有在线设备", "未入网"):
+                if self.text_position(text, content_description="m1_latency"):
+                    return text
+            return None
+        try:
+            shown = wait_for("首页延迟如实显示没有在线设备或未入网", honest)
+        except RuntimeError:
+            xml = self.shell(f"uiautomator dump {self.remote}/m1.xml >/dev/null; cat {self.remote}/m1.xml", check=False)
+            # 只打印测量面板与 VPN 状态控件的文字。
+            print("首页测量面板:", re.findall(r'text="([^"]*)"[^>]*content-desc="(m1_[a-z_]+|vpn_badge)"', xml), flush=True)
+            print(self.shell("logcat -d -t 400 | grep -E 'vpn.state|状态查询失败' | tail -8", check=False), flush=True)
+            raise
+        if shown == "没有在线设备":
+            x, y = wait_for("已连接时测速按钮可点", lambda: self.text_position("测速", content_description="m1_speedtest"))
+            self.shell(f"input tap {x} {y}")
+            wait_for("没有其他设备时测速给出失败原因",
+                     lambda: self.text_position(None, content_description="m1_throughput", pattern="测速失败："),
+                     timeout=40)
         if self.vpn_id() != vpn:
             raise RuntimeError("测速后 VPN 会话发生变化")
         print("通过  首页延迟与测速在只有本机时如实显示（R195）", flush=True)

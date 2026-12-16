@@ -34,6 +34,7 @@ public final class SpeedPanelTest {
         eq(SpeedPanel.latencyLine("measured", 38, "laptop", null), new String[] {"38 ms", "到 laptop"}, "no path");
         eq(SpeedPanel.latencyLine("pending", -1, null, null), new String[] {"检查中…", ""}, "pending");
         eq(SpeedPanel.latencyLine("no_peer", -1, null, null), new String[] {"没有在线设备", ""}, "no peer");
+        eq(SpeedPanel.latencyLine("not_joined", -1, null, null), new String[] {"未入网", ""}, "not joined");
         eq(SpeedPanel.latencyLine("disconnected", -1, null, null), new String[] {"未连接", ""}, "disconnected");
         eq(SpeedPanel.latencyLine("", -1, null, null), new String[] {"未连接", ""}, "unknown state");
 

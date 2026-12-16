@@ -21,7 +21,8 @@ Android 首页「当前网络」卡片里一直写死着 `延迟：未测    · 
 | `measured` | 已入网，有符合规则的设备 | `38 ms`，说明「到 <设备> · 直连/中继」，圆点 <150 绿、<400 黄、其余橙 |
 | `pending` | 已入网，但设备列表这次没等到（探测超时），或在线设备还没有往返时间 | 「检查中…」 |
 | `no_peer` | 已入网，没有在线的其他设备 | 「没有在线设备」 |
-| `disconnected` | VPN 没有在跑、正在连接/重连、未入网 | 「未连接」 |
+| `not_joined` | VPN 在跑，但本机还没加入网络 | 「未入网」 |
+| `disconnected` | VPN 没有在跑、正在连接/重连 | 「未连接」 |
 
 ### 测速协议（19.30）
 
@@ -53,7 +54,7 @@ Android 首页「当前网络」卡片里一直写死着 `延迟：未测    · 
 | 编号 | 场景 | 期望 | 证据 |
 | --- | --- | --- | --- |
 | FP-R195-01 | 设备列表里 a（在线 80 ms 中继）、b（在线 30 ms 直连）、c（离线）、本机 | 延迟 `measured`，30 ms，到 b，直连 | `vpn_state` 单测 `PASS` |
-| FP-R195-02 | 列表超时；没有在线设备；VPN 没在跑/未入网 | `pending`；`no_peer`；`disconnected`，都不带数字 | `vpn_state` 单测 `PASS` |
+| FP-R195-02 | 列表超时；没有在线设备；VPN 没在跑/未入网 | `pending`；`no_peer`；`not_joined`；`disconnected`，都不带数字 | `vpn_state` 单测 `PASS` |
 | FP-R195-03 | 两台设备入网后 `nexus speedtest --seconds 1` | 自动选中对端；下载、上传字节都 > 0，时长 > 0；JSON 带设备、路径 | `crates/nexus-cli/tests/speedtest.rs` `PASS(sim)`、`PASS(real)` |
 | FP-R195-04 | 两台设备同时对同一台测速 | 一个成功，另一个失败并说明「正在进行另一次测速」 | 同上 `PASS(sim)`、`PASS(real)` |
 | FP-R195-05 | 请求 30 秒、0 秒 | 对端按 10 秒、1 秒处理 | `speed_test` 单测 `PASS` |
