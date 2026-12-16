@@ -425,6 +425,23 @@ systemd 单元保留 `KillMode=process`：只结束常驻程序本身，终端�
 只想看会生成什么、不想动系统时：`NEXUS_SERVICE_MANAGER_DRY_RUN=1 nexus daemon install --name home` 照常写定义文件，
 但不调用 `systemctl`/`launchctl`/`schtasks`，只列出会执行的命令；再加 `NEXUS_AUTOSTART_DIR=<目录>` 把定义文件写到别处。
 
+### 上次是怎么结束的（R250）
+
+```
+nexus last-exit            # 上次结束的原因、时间、运行了多久，以及重启后恢复了什么
+nexus last-exit --all      # 最近 20 次
+nexus last-exit --json     # 给脚本和 agent：reason / hint 是固定英文
+nexus doctor --bundle exits.json   # 证据包：历次结论 + 每次结束前后的诊断日志，报告问题时附上
+```
+
+常驻程序被 `kill -9`、内存不足、断电或手机后台清理结束时来不及留下任何话，所以它在启动时写 `run.json`、每 30 秒刷新
+最后存活时间，下次启动时对账：有记下的原因就照实报告；没有时，诊断日志里有崩溃记录就是崩溃，开机号变了是断电/强制关机，
+开机号没变是被直接结束（这时时间是最后存活时间，实际在之后 30 秒内）。Android 上用系统的进程退出记录给出低内存、厂商清理、
+强行停止等原因。10 分钟内异常结束 3 次时 `nexus doctor` 判失败，桌面常驻程序先等 30 秒再启动。
+
+`nexus last-exit` 直接读数据目录，常驻程序没起来时也能用；与常驻程序同一账号的 agent 也读得到（MCP 工具 `nexus_last_exit`），
+别的账号的 agent 读不到。
+
 ### 升级
 
 下载新版本的压缩包（和 `SHA256SUMS` 放在一起），在要升级的设备上：

@@ -90,6 +90,8 @@ pub struct DoctorSnapshot {
     pub diag: Option<DiagSnapshot>,
     /// 本机订阅命中摘要（R190）；不知道本机数据目录（agent/远端入口）时为空，不显示这一项。
     pub subscription_hits: Option<crate::proxy_engine::HitsStatsView>,
+    /// 常驻程序上次是怎么结束的（R250）；不知道本机数据目录或首次运行时为空。
+    pub last_exit: Option<crate::last_exit::LastExit>,
 }
 
 /// `nexus doctor` 看的连接诊断日志（R174）。
@@ -182,6 +184,43 @@ fn check_subscription_hits(view: &crate::proxy_engine::HitsStatsView) -> CheckIt
     }
 }
 
+/// 异常结束多久以内算“最近”，要提醒。
+const LAST_EXIT_RECENT_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// 常驻程序上次怎么结束（R250）：崩溃循环失败；一天内的异常结束警告；其余只是提示。
+fn check_last_exit(e: &crate::last_exit::LastExit, now_ms: u64) -> CheckItem {
+    let when = chrono_local(e.at_ms);
+    let detail = match &e.detail {
+        Some(d) => format!("上次结束：{}（{}，{when}；{d}）", e.reason.label(), e.reason.as_str()),
+        None => format!("上次结束：{}（{}，{when}）", e.reason.label(), e.reason.as_str()),
+    };
+    let suggestion = match e.hint.as_str() {
+        "report_bug" => "用 nexus doctor --bundle <文件> 导出证据，附到 issue 里",
+        "check_memory" => "看看系统日志里有没有内存不足（OOM）记录，或是否有人手动 kill -9",
+        "wait_user:battery_whitelist" => "在手机系统设置里允许 Nexus 自启动，并把电池设为“无限制”",
+        _ => "nexus last-exit --all 查看历次结束记录",
+    };
+    if e.crash_loop {
+        return CheckItem::fail("last_exit", format!("{detail}；最近 10 分钟异常结束 {} 次", e.recent_abnormal), suggestion);
+    }
+    if e.reason.expected() {
+        return CheckItem::ok("last_exit", detail);
+    }
+    if now_ms.saturating_sub(e.detected_ms) <= LAST_EXIT_RECENT_MS {
+        CheckItem::warn("last_exit", detail, suggestion)
+    } else {
+        CheckItem::info("last_exit", detail, suggestion)
+    }
+}
+
+fn chrono_local(ms: u64) -> String {
+    use chrono::TimeZone;
+    match chrono::Local.timestamp_millis_opt(ms as i64) {
+        chrono::LocalResult::Single(t) => t.format("%m-%d %H:%M").to_string(),
+        _ => nexus_fabric::diag::utc_time(ms),
+    }
+}
+
 pub fn evaluate(snap: &DoctorSnapshot) -> DoctorReport {
     let mut checks = Vec::new();
     let local = match &snap.daemon {
@@ -194,6 +233,7 @@ pub fn evaluate(snap: &DoctorSnapshot) -> DoctorReport {
             checks.extend(snap.supervisor.as_ref().map(check_supervisor));
             checks.extend(snap.diag.as_ref().map(check_recent_drops));
             checks.extend(snap.subscription_hits.as_ref().map(check_subscription_hits));
+            checks.extend(snap.last_exit.as_ref().map(|e| check_last_exit(e, crate::last_exit::now_ms())));
             return finish(checks);
         }
         Ok(st) => st,
@@ -203,6 +243,7 @@ pub fn evaluate(snap: &DoctorSnapshot) -> DoctorReport {
     checks.extend(snap.supervisor.as_ref().map(check_supervisor));
     checks.extend(snap.diag.as_ref().map(check_recent_drops));
     checks.extend(snap.subscription_hits.as_ref().map(check_subscription_hits));
+    checks.extend(snap.last_exit.as_ref().map(|e| check_last_exit(e, crate::last_exit::now_ms())));
 
     let local_version = local.info.as_ref().map(|i| i.version.as_str()).unwrap_or(snap.cli_version.as_str());
     let joined = local.info.as_ref().and_then(|i| i.roster_version).is_some();
@@ -699,6 +740,24 @@ pub fn format_json(report: &DoctorReport) -> String {
 }
 
 pub async fn run<C: Ctl, K: Sink>(ctl: &C, json_out: bool, sink: &mut K) -> i32 {
+    run_with(ctl, json_out, None, sink).await
+}
+
+/// `bundle` 给出时另外把证据包（R250）写到那个文件。
+pub async fn run_with<C: Ctl, K: Sink>(ctl: &C, json_out: bool, bundle: Option<&std::path::Path>, sink: &mut K) -> i32 {
+    let data_dir = ctl.diag_log().and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+    let last_exit = ctl.exit_records_dir().as_deref().and_then(crate::last_exit::latest);
+    if let Some(out) = bundle {
+        let Some(dir) = data_dir.as_deref() else {
+            sink.err(format!("{}\n", json!({ "error": "denied", "message": "只有本人能导出证据包（agent 读不到本机数据目录）" })).as_bytes());
+            return crate::EXIT_DENIED;
+        };
+        let text = serde_json::to_string_pretty(&crate::last_exit::bundle(dir)).unwrap_or_default();
+        if let Err(e) = std::fs::write(out, text) {
+            sink.err(format!("{}\n", json!({ "error": "internal", "message": format!("写不了 {}：{e}", out.display()) })).as_bytes());
+            return crate::EXIT_INTERNAL;
+        }
+    }
     // R190：diag 日志的父目录就是本机数据目录，订阅命中快照也读那里（与 proxy-engine CLI 一致直读）。
     let subscription_hits = ctl
         .diag_log()
@@ -731,6 +790,7 @@ pub async fn run<C: Ctl, K: Sink>(ctl: &C, json_out: bool, sink: &mut K) -> i32 
             local_network: None,
             diag,
             subscription_hits: subscription_hits.clone(),
+            last_exit: last_exit.clone(),
         },
         Ok(st) => {
             let list = match call(ctl, CtlRequest::List).await {
@@ -796,6 +856,7 @@ pub async fn run<C: Ctl, K: Sink>(ctl: &C, json_out: bool, sink: &mut K) -> i32 
                 local_network: Some(local_network),
                 diag,
                 subscription_hits,
+                last_exit,
                 cli_version: env!("CARGO_PKG_VERSION").to_string(),
                 daemon: Ok(st),
                 list: Some(list),
@@ -808,7 +869,21 @@ pub async fn run<C: Ctl, K: Sink>(ctl: &C, json_out: bool, sink: &mut K) -> i32 
     };
 
     let report = evaluate(&snap);
-    let rendered = if json_out { format_json(&report) } else { format_text(&report) };
+    let rendered = if json_out {
+        let mut v: Value = serde_json::from_str(&format_json(&report)).unwrap_or(Value::Null);
+        // 给 agent：上次结束的完整结论（固定英文枚举 reason / hint，以及恢复与没恢复的东西）。
+        v["last_exit"] = snap.last_exit.as_ref().map_or(Value::Null, crate::last_exit::LastExit::to_json);
+        if let Some(out) = bundle {
+            v["bundle"] = json!(out.display().to_string());
+        }
+        format!("{v}\n")
+    } else {
+        let mut t = format_text(&report);
+        if let Some(out) = bundle {
+            t.push_str(&format!("证据包已写到 {}\n", out.display()));
+        }
+        t
+    };
     sink.out(rendered.as_bytes());
     exit_code(&report)
 }
@@ -860,6 +935,7 @@ mod tests {
             local_network: Some(Ok(LocalNetworkReport { tun: None, listeners: vec![], notes: vec![], conflicts: vec![] })),
             diag: None,
             subscription_hits: None,
+            last_exit: None,
         }
     }
 
@@ -942,6 +1018,7 @@ mod tests {
             local_network: None,
             diag: None,
             subscription_hits: None,
+            last_exit: None,
         };
         let report = evaluate(&snap);
         assert_eq!(report.overall, CheckStatus::Fail);
@@ -1184,6 +1261,7 @@ mod tests {
             local_network: Some(Ok(LocalNetworkReport { tun: None, listeners: vec![], notes: vec![], conflicts: vec![] })),
             diag: None,
             subscription_hits: None,
+            last_exit: None,
         };
         let report = evaluate(&snap);
         assert_eq!(report.overall, CheckStatus::Warn);

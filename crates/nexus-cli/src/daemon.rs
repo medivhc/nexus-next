@@ -251,6 +251,18 @@ async fn run_inner(
     // 连接诊断日志（R174）：数据目录里的 diag.jsonl；桌面上同时写一行到标准错误（Android 的标准错误本来就是 daemon.log）。
     nexus_fabric::diag::init(data_dir.join(nexus_fabric::diag::FILE_NAME), !cfg!(target_os = "android"));
     nexus_fabric::diag::install_panic_hook();
+    // 上次是怎么结束的（R250）：先对账再开始这次的运行记录。
+    if let Some(last) = crate::last_exit::begin(data_dir) {
+        if !last.reason.expected() {
+            eprint!("nexus daemon: {}", last.human());
+        }
+        // 崩溃循环：桌面上先等 30 秒再继续，免得服务管理器每秒拉起一次把日志刷满；手机上不等（核心与界面同进程）。
+        if last.crash_loop && !cfg!(target_os = "android") {
+            eprintln!("nexus daemon: 最近 10 分钟异常结束 {} 次，30 秒后继续启动", last.recent_abnormal);
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+    }
+    crate::last_exit::start_heartbeat();
     let diag_config = nexus_fabric::diag::json!({
         "version": env!("CARGO_PKG_VERSION"),
         "wire": format!("{}.{}", nexus_wire::WIRE_VERSION, nexus_wire::WIRE_MINOR),
@@ -602,6 +614,14 @@ async fn run_inner(
             },
         }),
     );
+    {
+        use crate::last_exit::{mark, stop_signal, Reason};
+        match (&result, &pending_reexec) {
+            (_, Some(_)) => mark(Reason::Upgrade, None),
+            (Err(e), None) => mark(Reason::Error, Some(e.to_string())),
+            (Ok(()), None) => mark(stop_signal::reason().unwrap_or(Reason::CleanStop), None),
+        }
+    }
     let _ = engine_stop_tx.send(());
     let _ = tokio::time::timeout(Duration::from_secs(3), engine_task).await;
     if !ctl_endpoint::owner_loopback_only() {
@@ -635,8 +655,8 @@ fn default_node_name() -> Option<String> {
 /// 等到收到 SIGINT 或 SIGTERM。
 pub async fn signalled() {
     tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        _ = terminate() => {}
+        _ = tokio::signal::ctrl_c() => crate::last_exit::stop_signal::set_interrupt(),
+        _ = terminate() => crate::last_exit::stop_signal::set_terminate(),
     }
 }
 
@@ -936,6 +956,10 @@ pub(crate) mod stall {
         let _ = std::thread::Builder::new()
             .name("nexus-stall-report".into())
             .spawn(move || {
+                crate::last_exit::mark(
+                    crate::last_exit::Reason::StallWatchdog,
+                    Some(format!("主循环 {} 秒没有应答", silent_ms / 1000)),
+                );
                 nexus_fabric::diag::emit(
                     "daemon.stall",
                     nexus_fabric::diag::json!({ "silent_ms": silent_ms, "action": "exit" }),
