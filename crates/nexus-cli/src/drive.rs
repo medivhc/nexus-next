@@ -464,11 +464,18 @@ fn render(r: &DriveResponse, json: bool) -> String {
                     .iter()
                     .map(|w| {
                         let head = w.head.as_deref().map_or("（没有提交）".to_string(), |h| h[..12].to_string());
-                        format!("{:<20} {:<14} 未提交的改动 {}\n", w.name, head, w.changes)
+                        let mut line = format!("{:<20} {:<14} 未提交的改动 {}\n", w.name, head, w.changes);
+                        for a in &w.agents {
+                            line.push_str(&format!("  agent {} 未提交的改动 {}\n", a.agent, a.changes));
+                        }
+                        line
                     })
                     .collect();
             }
-            json!({ "workspaces": list.iter().map(|w| json!({ "name": w.name, "head": w.head, "changes": w.changes })).collect::<Vec<_>>() })
+            json!({ "workspaces": list.iter().map(|w| json!({
+                "name": w.name, "head": w.head, "changes": w.changes,
+                "agents": w.agents.iter().map(|a| json!({ "agent": a.agent, "agent_key": a.agent_key, "changes": a.changes })).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>() })
         }
         DriveResponse::Discovered(nodes) => {
             if !json {
@@ -633,9 +640,22 @@ fn render(r: &DriveResponse, json: bool) -> String {
         }
         DriveResponse::Log(list) => {
             if !json {
-                return list.iter().map(|c| format!("{}  {:<12} {}\n", &c.commit[..12], c.device, c.message)).collect();
+                return list
+                    .iter()
+                    .map(|c| {
+                        // 作者：设备，agent 提交的再写上是哪个 agent（R199）。
+                        let who = match &c.agent {
+                            Some(a) => format!("{}/{a}", c.device),
+                            None => c.device.clone(),
+                        };
+                        format!("{}  {:<12} {}\n", &c.commit[..12], who, c.message)
+                    })
+                    .collect();
             }
-            json!({ "commits": list.iter().map(|c| json!({ "commit": c.commit, "message": c.message, "device": c.device, "time_ms": c.time_ms })).collect::<Vec<_>>() })
+            json!({ "commits": list.iter().map(|c| json!({
+                "commit": c.commit, "message": c.message, "device": c.device, "time_ms": c.time_ms,
+                "agent": c.agent, "agent_key": c.agent_key,
+            })).collect::<Vec<_>>() })
         }
     };
     let mut v = v;

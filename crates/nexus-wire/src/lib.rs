@@ -1128,6 +1128,18 @@ pub struct WorkspaceInfo {
     pub head: Option<String>,
     /// 未提交的改动数。
     pub changes: u32,
+    /// 本机哪些 agent 还有没提交的改动（R199；只给人看，agent 调用时为空）。
+    pub agents: Vec<DriveAgentChanges>,
+}
+
+/// 一个 agent 在一个工作区里还没提交的改动数（R199）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveAgentChanges {
+    /// 签发时的名字。
+    pub agent: String,
+    /// agent 公钥（十六进制）。
+    pub agent_key: String,
+    pub changes: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1166,6 +1178,10 @@ pub struct DriveCommitInfo {
     pub message: String,
     pub device: String,
     pub time_ms: u64,
+    /// 哪个 agent 提交的（R199；人提交的是 `None`）。
+    pub agent: Option<String>,
+    /// 那个 agent 的公钥（十六进制）。
+    pub agent_key: Option<String>,
 }
 
 /// 完整节点的虚拟网卡。

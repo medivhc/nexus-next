@@ -314,7 +314,7 @@ impl FileManifest {
 }
 
 /// 一次提交：不可变的快照。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Commit {
     pub tree: Hash,
     pub parents: Vec<Hash>,
@@ -322,15 +322,60 @@ pub struct Commit {
     pub device: String,
     pub time_ms: u64,
     pub message: String,
+    /// 由哪个 agent 提交（R199）。人在设备上直接提交时为空。
+    pub agent: Option<CommitAgent>,
+}
+
+/// 提交的 agent：证书上的名字和 agent 公钥（名字可能重复，公钥不会）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitAgent {
+    pub label: String,
+    pub key: [u8; 32],
+}
+
+/// 提交的原有编码（R199 之前）。`agent` 为空的提交仍按它编码，哈希不变；有 agent 时在它后面追加，
+/// 旧版本按它解码时忽略末尾，照样读得懂（看不到 agent）。
+#[derive(Serialize, Deserialize)]
+struct CommitV1 {
+    tree: Hash,
+    parents: Vec<Hash>,
+    device: String,
+    time_ms: u64,
+    message: String,
 }
 
 impl Commit {
     pub fn encode(&self) -> Vec<u8> {
-        encode_tagged(TAG_COMMIT, self)
+        let v1 = CommitV1 {
+            tree: self.tree,
+            parents: self.parents.clone(),
+            device: self.device.clone(),
+            time_ms: self.time_ms,
+            message: self.message.clone(),
+        };
+        let mut out = encode_tagged(TAG_COMMIT, &v1);
+        if let Some(agent) = &self.agent {
+            out.extend(postcard::to_allocvec(agent).expect("内存里的结构总能编码"));
+        }
+        out
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        decode_tagged(TAG_COMMIT, bytes)
+        let (&tag, rest) = bytes.split_first()?;
+        if tag != TAG_COMMIT {
+            return None;
+        }
+        let (v1, tail): (CommitV1, &[u8]) = postcard::take_from_bytes(rest).ok()?;
+        let agent = if tail.is_empty() {
+            None
+        } else {
+            let (agent, tail): (CommitAgent, &[u8]) = postcard::take_from_bytes(tail).ok()?;
+            if !tail.is_empty() {
+                return None;
+            }
+            Some(agent)
+        };
+        Some(Self { tree: v1.tree, parents: v1.parents, device: v1.device, time_ms: v1.time_ms, message: v1.message, agent })
     }
 }
 
@@ -713,6 +758,133 @@ pub mod tree {
             root = set(store, root, &parts, e)?;
         }
         Ok((root, conflicts))
+    }
+
+    /// 文件、符号链接和空目录（见 [`merge`]）；`None` 是空树。
+    pub fn leaves(store: &impl Store, root: Option<Hash>) -> Result<BTreeMap<String, Entry>, DriveError> {
+        let mut out = BTreeMap::new();
+        if let Some(root) = root {
+            collect_leaves(store, root, "", &mut out)?;
+        }
+        Ok(out)
+    }
+
+    /// 一份工作树相对它的起点（`fork`）的改动，搬到另一个根（`onto`）上（R199）。
+    ///
+    /// 同一台设备上每个 agent 有自己的工作树，提交时只把自己的改动放到当前的头上，别人写了一半的文件不会一起交上去；
+    /// 设备共用的工作树在头前进后也用它跟上。
+    #[derive(Clone, Copy, Debug)]
+    pub struct Rebase {
+        /// 这份工作树从哪个根开始改的。
+        pub fork: Option<Hash>,
+        /// 现在的工作树。
+        pub ours: Hash,
+        /// 开始改时的头的树：`onto` 上一个路径和它不同，说明之后有人提交过这个路径。
+        pub seen: Option<Hash>,
+        /// 搬到哪个根上（通常是现在的头的树）。
+        pub onto: Option<Hash>,
+        /// 可选：`ours` 上一个路径和它相同时，`onto` 在这个路径上的版本就是在它之上改出来的，直接采用、不算冲突。
+        pub superseded: Option<Hash>,
+    }
+
+    /// 把 `ours` 相对 `fork` 改过的路径（新增、修改、删除，含空目录）照搬到 `onto` 上，其余路径都取 `onto` 的。
+    /// 本方改过的路径在 `onto` 上也被别人改过（与 `seen` 不同）且结果不同，算冲突：保留本方的，`onto` 的版本另存为
+    /// `<路径>.conflict-<label>`（`onto` 上已经没有它时不另存）。返回新的根和冲突的路径。
+    pub fn rebase(store: &mut impl Store, r: Rebase, label: &str) -> Result<(Hash, Vec<String>), DriveError> {
+        let fork = leaves(store, r.fork)?;
+        let ours = leaves(store, Some(r.ours))?;
+        let seen = leaves(store, r.seen)?;
+        let onto = leaves(store, r.onto)?;
+        let superseded = r.superseded.map(|h| leaves(store, Some(h))).transpose()?;
+        let changed: std::collections::BTreeSet<&String> =
+            fork.keys().chain(ours.keys()).filter(|p| fork.get(*p) != ours.get(*p)).collect();
+
+        let mut out = onto.clone();
+        let mut conflicts = Vec::new();
+        // 冲突时另存的对方版本。
+        let mut saved: Vec<(String, Entry)> = Vec::new();
+        let is_dir_leaf = |e: &Entry| matches!(e, Entry::Dir { .. });
+        // 先删后加：本方把目录换成文件（或反过来）时，删掉的那些路径不和加的冲突。
+        // 对方（`seen` 之后）也改了这个路径，且结果和本方不同。
+        let theirs_differ = |p: &str| seen.get(p) != onto.get(p) && onto.get(p) != ours.get(p);
+        for p in changed.iter().filter(|p| !ours.contains_key(**p)) {
+            if theirs_differ(p) {
+                if superseded_by(&superseded, &ours, p) {
+                    continue;
+                }
+                conflicts.push((*p).clone());
+                saved.push((format!("{p}.conflict-{label}"), onto[*p].clone()));
+            }
+            out.remove(*p);
+        }
+        for p in changed.iter().filter(|p| ours.contains_key(**p)) {
+            let mine = &ours[*p];
+            let theirs = onto.get(*p);
+            if theirs_differ(p) {
+                if superseded_by(&superseded, &ours, p) {
+                    continue;
+                }
+                conflicts.push((*p).clone());
+                if let Some(e) = theirs {
+                    saved.push((format!("{p}.conflict-{label}"), e.clone()));
+                }
+            }
+            // 路径上的上级如果是空目录，放进东西后就不再是叶子；是文件时那是对方新建的，另存。
+            let parts: Vec<&str> = p.split('/').collect();
+            for i in 1..parts.len() {
+                let up = parts[..i].join("/");
+                if let Some(e) = out.get(&up).cloned() {
+                    out.remove(&up);
+                    if !is_dir_leaf(&e) {
+                        conflicts.push(up.clone());
+                        saved.push((format!("{up}.conflict-{label}"), e));
+                    }
+                }
+            }
+            // 本方放的是文件、符号链接或空目录，而对方在它下面还有东西。
+            let prefix = format!("{p}/");
+            let below: Vec<String> = out.range(prefix.clone()..).take_while(|(k, _)| k.starts_with(&prefix)).map(|(k, _)| k.clone()).collect();
+            if is_dir_leaf(mine) && !below.is_empty() {
+                // 空目录：对方在里面放了东西，目录本来就在。
+                continue;
+            }
+            for k in below {
+                let e = out.remove(&k).expect("刚列出的路径");
+                conflicts.push(k.clone());
+                // 放到 `<路径>.conflict-<label>/` 下面：原来的上级现在是本方的文件。
+                saved.push((format!("{p}.conflict-{label}/{}", &k[prefix.len()..]), e));
+            }
+            out.insert((*p).clone(), mine.clone());
+        }
+        conflicts.sort();
+        conflicts.dedup();
+        for (stem, e) in saved {
+            let mut candidate = stem.clone();
+            let mut suffix = 0u64;
+            while occupied(&out, &candidate) {
+                suffix += 1;
+                candidate = format!("{stem}-{suffix}");
+            }
+            out.insert(candidate, e);
+        }
+        let mut root = empty(store);
+        for (p, e) in out {
+            let parts: Vec<String> = p.split('/').map(str::to_string).collect();
+            root = set(store, root, &parts, e)?;
+        }
+        Ok((root, conflicts))
+    }
+
+    /// 这个路径已经有东西，或者它下面、上面（上级是文件或空目录）有东西。
+    fn occupied(out: &BTreeMap<String, Entry>, path: &str) -> bool {
+        let below = format!("{path}/");
+        out.contains_key(path)
+            || out.range(below.clone()..).next().is_some_and(|(k, _)| k.starts_with(&below))
+            || path.match_indices('/').any(|(i, _)| out.contains_key(&path[..i]))
+    }
+
+    fn superseded_by(superseded: &Option<BTreeMap<String, Entry>>, ours: &BTreeMap<String, Entry>, p: &str) -> bool {
+        superseded.as_ref().is_some_and(|s| s.get(p) == ours.get(p))
     }
 
     /// 文件、符号链接和空目录（空目录是一个没有项的 `Entry::Dir`）。合并用。

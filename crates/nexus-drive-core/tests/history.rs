@@ -25,7 +25,7 @@ fn tree_of(s: &mut MemStore, files: &[(&str, &[u8])]) -> Hash {
 }
 
 fn commit(s: &mut MemStore, tree: Hash, parents: Vec<Hash>, msg: &str) -> Hash {
-    s.put(Commit { tree, parents, device: "d".into(), time_ms: 0, message: msg.into() }.encode())
+    s.put(Commit { tree, parents, device: "d".into(), time_ms: 0, message: msg.into(), agent: None }.encode())
 }
 
 fn get(s: &MemStore) -> impl Fn(&Hash) -> Option<Commit> + '_ {
@@ -159,7 +159,7 @@ fn merge_keeps_empty_directories() {
 }
 
 fn commit_at(s: &mut MemStore, tree: Hash, parents: Vec<Hash>, msg: &str, time_ms: u64) -> Hash {
-    s.put(Commit { tree, parents, device: "d".into(), time_ms, message: msg.into() }.encode())
+    s.put(Commit { tree, parents, device: "d".into(), time_ms, message: msg.into(), agent: None }.encode())
 }
 
 // covers: R286
@@ -183,7 +183,7 @@ fn log_fails_closed_on_missing_cycle_and_budgets() {
     let a = Hash([1; 32]);
     let b = Hash([2; 32]);
     let fixture = |parents: Vec<Hash>, message: String| Commit {
-        tree: Hash([0; 32]), parents, device: "d".into(), time_ms: 0, message
+        tree: Hash([0; 32]), parents, device: "d".into(), time_ms: 0, message, agent: None
     };
     assert_eq!(history::log(&|h| (*h == a).then(|| fixture(vec![b], String::new())), a),
         Err(LogError::Missing(b)));
