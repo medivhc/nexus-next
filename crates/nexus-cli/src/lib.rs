@@ -685,7 +685,7 @@ pub enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// 测到另一台设备的下载、上传速率（经 Nexus 通道传真实数据，R192）
+    /// 测到另一台设备的下载、上传速率（经 Nexus 通道传真实数据，R195）
     ///
     /// 省略设备时选在线、往返最小的那台。会真实消耗流量：默认各方向 4 秒。
     Speedtest {
@@ -5755,7 +5755,7 @@ fn approvals_text(list: &[nexus_wire::ApprovalInfo], unreachable: &[String]) -> 
     out
 }
 
-/// 测速结果（R192）的 JSON：原始字节与毫秒，另给算好的 Mbit/s（时长为 0 时为空）。
+/// 测速结果（R195）的 JSON：原始字节与毫秒，另给算好的 Mbit/s（时长为 0 时为空）。
 pub fn speedtest_json(r: &nexus_wire::SpeedTestReport) -> Value {
     json!({
         "device": r.device,
@@ -5770,7 +5770,7 @@ pub fn speedtest_json(r: &nexus_wire::SpeedTestReport) -> Value {
     })
 }
 
-/// 测速结果（R192）给人看的一行：`到 laptop（直连，往返 38 ms）：下载 42.1 Mbit/s，上传 18.3 Mbit/s`。
+/// 测速结果（R195）给人看的一行：`到 laptop（直连，往返 38 ms）：下载 42.1 Mbit/s，上传 18.3 Mbit/s`。
 pub fn speedtest_text(r: &nexus_wire::SpeedTestReport) -> String {
     let mut how = Vec::new();
     match r.path {
@@ -6620,8 +6620,8 @@ mod tests {
         assert_eq!((shares[4]["revoked"].as_bool(), shares[4]["expired"].as_bool(), shares[4]["state"].as_str()), (Some(true), Some(true), Some("revoked")));
     }
 
-    // covers: R192
-    // FP-R192-08：测速结果给人看的一行与 JSON。
+    // covers: R195
+    // FP-R195-08：测速结果给人看的一行与 JSON。
     #[test]
     fn speedtest_output() {
         let r = nexus_wire::SpeedTestReport {

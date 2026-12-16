@@ -107,7 +107,7 @@ public class NexusVpnService extends VpnService {
 
     /** R181：核心判断本机身份已不被网络认可（其他设备说本机不在名册里）。 */
     private static volatile boolean sEvicted;
-    /** R192：最近一次状态刷新给出的延迟（核心的 {@code latency}，JSON 文本）；首页据此显示。 */
+    /** R195：最近一次状态刷新给出的延迟（核心的 {@code latency}，JSON 文本）；首页据此显示。 */
     private static volatile String sLatency = "";
 
     static String getLatencyJson() {

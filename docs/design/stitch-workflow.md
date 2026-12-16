@@ -65,6 +65,6 @@ url = "https://stitch.googleapis.com/mcp"
 | `cb40c75550bc46698db3bea6bee1894a` | D3 | 桌面「路由与分流 → 应用分流」：摘要与筛选、应用/服务走法表、「X 走哪里？」侧边抽屉（设备出口与 SOCKS5 下拉）、「SOCKS5 上游 · 由本机测试」名单与测试并添加 | R175、R177 | 2026-12-09 / `0f24b6f` | [应用分流](../feature-points/android-app-routing-list.md#桌面r175r177) |
 | `b5cca5dea7594685b8e8db3f7ac38fa9` | M1 / M7 | Android 通知栏与锁屏：常驻状态通知（折叠/展开、各状态）、锁屏版本、审批通知，统一单色图标 | R176 | 2026-12-09 / `2a9c9d8` | [Android 通知栏内容](../feature-points/android-notifications.md) |
 | `9b20be89642f43358c9525c99d412595` | M1 / M7 | Android 通知栏：常驻通知头部「代理 · 节点」、展开的代理选择链与延迟、未知节点时「本地代理引擎」、锁屏不显示节点名 | R187 | 2026-12-11 / `946b8a2` | [Android 通知栏内容](../feature-points/android-notifications.md#r187代理引擎当前节点) |
-| `50f5883305a448bea3ae9cad14585664` | M1 | Android 首页「当前网络」测量面板：延迟行（数值、到哪台设备与路径、绿/黄/橙圆点；未连接 / 检查中 / 没有在线设备）与吞吐行（↓↑ Mbit/s、设备 · 路径 · 多久前、「测速」按钮；未测 / 测速中 / 未连接 / 测速失败与重试） | R192 | 2026-12-16 / `d0d2ca1` | [首页实测延迟与吞吐](../feature-points/home-speedtest.md) |
+| `50f5883305a448bea3ae9cad14585664` | M1 | Android 首页「当前网络」测量面板：延迟行（数值、到哪台设备与路径、绿/黄/橙圆点；未连接 / 检查中 / 没有在线设备）与吞吐行（↓↑ Mbit/s、设备 · 路径 · 多久前、「测速」按钮；未测 / 测速中 / 未连接 / 测速失败与重试） | R195 | 2026-12-16 / `d0d2ca1` | [首页实测延迟与吞吐](../feature-points/home-speedtest.md) |
 
 与实现的差异写在各功能点文档里；实现已验收的部分不为贴合稿大改。经 MCP 调用 `generate_screen_from_text` 时，默认模型常在客户端 60 秒处超时且 `list_screens` 对该项目返回空、拿不到 ID；改用 `GEMINI_3_5_FLASH_LITE` 后调用在超时前返回屏幕 ID。

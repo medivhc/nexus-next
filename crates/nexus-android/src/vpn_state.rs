@@ -110,7 +110,7 @@ pub struct Peer {
     pub online: bool,
     /// 在线时的路径；还不知道时为 `None`。
     pub path: Option<nexus_core_proto::PathKind>,
-    /// 在线时探测到的往返时间（R192）。
+    /// 在线时探测到的往返时间（R195）。
     pub rtt_ms: Option<u64>,
 }
 
@@ -308,11 +308,11 @@ pub struct StatusView {
     pub relay: u32,
     /// 本机身份已不被网络认可（R181）：外壳据此显示「离开并重新加入」。
     pub evicted: bool,
-    /// 首页测量面板的延迟（R192）。
+    /// 首页测量面板的延迟（R195）。
     pub latency: Latency,
 }
 
-/// 首页「当前网络」的延迟（R192）：到在线、往返最小的其他设备的节点往返。没测到时不给数字。
+/// 首页「当前网络」的延迟（R195）：到在线、往返最小的其他设备的节点往返。没测到时不给数字。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Latency {
@@ -326,7 +326,7 @@ pub enum Latency {
     Disconnected,
 }
 
-/// 由状态与核心事实得出延迟（R192）。选设备的规则与 [`nexus_wire::lowest_rtt_peer`] 相同：
+/// 由状态与核心事实得出延迟（R195）。选设备的规则与 [`nexus_wire::lowest_rtt_peer`] 相同：
 /// 在线、有往返时间的设备里往返最小的，相同时按名字。
 pub fn latency(state: State, core: &Core) -> Latency {
     if state != State::Connected {
@@ -1105,8 +1105,8 @@ mod tests {
         e
     }
 
-    // covers: R192
-    // FP-R192-01：选在线、往返最小的设备，与 `lowest_rtt_peer` 同一规则。
+    // covers: R195
+    // FP-R195-01：选在线、往返最小的设备，与 `lowest_rtt_peer` 同一规则。
     #[test]
     fn latency_is_the_lowest_rtt_online_peer() {
         let entries = vec![
@@ -1130,7 +1130,7 @@ mod tests {
         assert_eq!(latency(State::Connected, &relay), Latency::Measured { ms: 80, device: "a".into(), path: Some("中继") });
     }
 
-    // FP-R192-02：没测到时不给数字。
+    // FP-R195-02：没测到时不给数字。
     #[test]
     fn latency_states_without_a_number() {
         let me = entry("phone", true, true, None, Some(DeviceRole::Member));

@@ -230,7 +230,7 @@ M7.1 起，同一协议主版本内的任何两个版本互相连得上（R65）
   也不需要先向某台设备要公钥；拿到私钥的设备本来就能向这个订阅推送。推送服务只看到密文、这个订阅自己的 VAPID 公钥和推送地址的源。
 - 旧设备回应 `UnsupportedVersion`：网页显示“版本较旧”。新增 fixtures `19.28.txt`。
 
-### 19.29：设备间测速（R192）
+### 19.30：设备间测速（R195）
 
 请求末尾（19.28 的 `WebPushUnregister` 之后）追加 `SpeedTest { duration_ms: u32 }`，回应末尾（`WebSignChallenge` 之后）追加
 `SpeedTestReceived { bytes: u64, elapsed_us: u64 }`；两者都 `#[cfg(not(target_arch = "wasm32"))]`（都是最后一个变体，网页节点不需要占位）。
@@ -243,7 +243,7 @@ M7.1 起，同一协议主版本内的任何两个版本互相连得上（R65）
 
 任一方向超过时长加 15 秒没结束，对端放弃这次测速并释放占用。旧设备回应 `UnsupportedVersion`：调用方说明“对方版本太旧，不支持测速”。
 本机控制通道追加 `CtlRequest::SpeedTest { device: Option<String>, seconds: u32 }` 与 `CtlResponse::SpeedTest(SpeedTestReport)`
-（`device` 为空时选在线、往返最小的其他设备；`seconds` 为 0 时取 4）。新增 fixtures `19.29.txt`。
+（`device` 为空时选在线、往返最小的其他设备；`seconds` 为 0 时取 4）。新增 fixtures `19.30.txt`。
 
 ### 19.17：多端口服务组（R159）
 

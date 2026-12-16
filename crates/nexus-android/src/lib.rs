@@ -750,7 +750,7 @@ fn ctl_request_timeout(
     })
 }
 
-/// 首页「测速」（R192）：对 `device`（空串为自动选在线、往返最小的设备）各测下载、上传 `seconds` 秒。
+/// 首页「测速」（R195）：对 `device`（空串为自动选在线、往返最小的设备）各测下载、上传 `seconds` 秒。
 /// 返回 `{ok, device, path, path_label, rtt_ms, down_mbps, up_mbps, down_bytes, down_ms, up_bytes, up_ms}` 或 `{ok:false, error}`。
 pub fn speed_test_json(data_dir: &std::path::Path, device: &str, seconds: u32) -> String {
     let device = device.trim();
@@ -1280,7 +1280,7 @@ mod tests {
     // covers: R79, R142, R143, R147
     use super::*;
 
-    // covers: R192
+    // covers: R195
     // 首页测速：结果 JSON 带 Mbit/s 与中文路径；核心没起来时如实报错，不编造数字。
     #[test]
     fn speed_test_json_reports_rates_or_error() {

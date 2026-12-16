@@ -63,7 +63,7 @@ jobs:
           trap 'rm -rf -- "$dir"' EXIT
           javac -d "$dir" android/src/link/bewith/nexus/RelayChoice.java android/tests/link/bewith/nexus/RelayChoiceTest.java
           java -cp "$dir" link.bewith.nexus.RelayChoiceTest
-      - name: Home measurement panel logic (R192)
+      - name: Home measurement panel logic (R195)
         run: |
           set -euo pipefail
           dir=$(mktemp -d)

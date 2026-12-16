@@ -21,7 +21,7 @@ pub use service_health::{ServiceHealth, ServiceHealthCheck, ServiceHealthError, 
 /// 规则见 docs/protocol.md。
 pub const WIRE_VERSION: u16 = 19;
 /// 次版本：同一主版本内只增加请求、回应和错误码，已有的编码不变（M7.1）。
-pub const WIRE_MINOR: u16 = 29;
+pub const WIRE_MINOR: u16 = 30;
 /// 单帧上限。超过即视为协议错误。
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -372,7 +372,7 @@ pub enum Request {
     WebPushRegister { endpoint: String, p256dh: String, auth: String, vapid_key: String, handle: String },
     /// 网页推送（19.28，R173）：删除这把通行密钥在这台设备上、推送地址为 `endpoint` 的登记（没有也算成功）。回应 `Ok`。
     WebPushUnregister { endpoint: String },
-    /// 设备间测速（19.29，R192）。授权与 `NodeInfo` 相同（`node.info`）。对端把时长限制在
+    /// 设备间测速（19.30，R195）。授权与 `NodeInfo` 相同（`node.info`）。对端把时长限制在
     /// [`SPEED_TEST_MIN_MS`]–[`SPEED_TEST_MAX_MS`]，同时只服务一次（正在测时回应 `InvalidState`）。回应 `Ok` 之后：
     /// 对端连续发 `Vec<u8>` 帧（[`SPEED_TEST_CHUNK`] 字节）满时长，再发一个空帧（下载）；然后调用方同样发满时长再发空帧（上传），
     /// 对端按收到的第一帧到空帧计时，回应 `SpeedTestReceived`。旧设备回应 `UnsupportedVersion`。网页节点不编译（最后一个变体，无需占位）。
@@ -380,7 +380,7 @@ pub enum Request {
     SpeedTest { duration_ms: u32 },
 }
 
-/// 测速（R192）：对端接受的时长范围（毫秒）。
+/// 测速（R195）：对端接受的时长范围（毫秒）。
 pub const SPEED_TEST_MIN_MS: u32 = 1_000;
 pub const SPEED_TEST_MAX_MS: u32 = 10_000;
 /// 测速默认每个方向的秒数（省流量）。
@@ -1352,7 +1352,7 @@ pub enum Response {
     WebSigner { enrolled: bool },
     /// 见 [`Request::WebSignPrepare`]（19.27，R172）：`challenge` 是 32 字节。
     WebSignChallenge { signed_at: Timestamp, not_after: Timestamp, challenge: Vec<u8> },
-    /// 见 [`Request::SpeedTest`]（19.29，R192）：对端收到的上传字节（不含第一帧）与从第一帧到结束帧的时长（微秒）。
+    /// 见 [`Request::SpeedTest`]（19.30，R195）：对端收到的上传字节（不含第一帧）与从第一帧到结束帧的时长（微秒）。
     #[cfg(not(target_arch = "wasm32"))]
     SpeedTestReceived { bytes: u64, elapsed_us: u64 },
 }
@@ -1765,7 +1765,7 @@ pub enum CtlRequest {
     PushSet { endpoint: Option<String> },
     /// 推送到达（手机 App 收到 UnifiedPush 消息，测试里由命令行扮演）：核对唤醒句柄。回应 `PushWoken`。agent 不能用。
     PushWake { message: String },
-    /// 测速（R192）：对 `device`（为空时选在线、往返最小的其他设备，见 [`lowest_rtt_peer`]）各测下载、上传 `seconds` 秒
+    /// 测速（R195）：对 `device`（为空时选在线、往返最小的其他设备，见 [`lowest_rtt_peer`]）各测下载、上传 `seconds` 秒
     /// （0 为默认 [`SPEED_TEST_DEFAULT_SECS`]）。回应 `SpeedTest`。
     #[cfg(not(target_arch = "wasm32"))]
     SpeedTest { device: Option<String>, seconds: u32 },
@@ -2061,12 +2061,12 @@ pub enum CtlResponse {
     PushStatus(PushStatus),
     /// 见 [`CtlRequest::PushWake`]（R136）：`known` 为假时这条推送不是本机发出的句柄（旧句柄或伪造），应忽略。
     PushWoken { known: bool, node: Option<String> },
-    /// 见 [`CtlRequest::SpeedTest`]（R192）。
+    /// 见 [`CtlRequest::SpeedTest`]（R195）。
     #[cfg(not(target_arch = "wasm32"))]
     SpeedTest(SpeedTestReport),
 }
 
-/// 一次测速的结果（R192）。字节数不含每个方向的第一帧，时长从第一帧到结束帧。
+/// 一次测速的结果（R195）。字节数不含每个方向的第一帧，时长从第一帧到结束帧。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpeedTestReport {
     pub device: String,
@@ -2094,7 +2094,7 @@ pub fn mbps(bytes: u64, ms: u64) -> Option<f64> {
     (ms > 0).then(|| bytes as f64 * 8.0 / (ms as f64 * 1000.0))
 }
 
-/// 延迟与测速选哪台设备（R192）：在线、不是本机、有往返时间的设备里往返最小的；相同时按名字。
+/// 延迟与测速选哪台设备（R195）：在线、不是本机、有往返时间的设备里往返最小的；相同时按名字。
 pub fn lowest_rtt_peer(entries: &[ListEntry]) -> Option<&ListEntry> {
     entries
         .iter()

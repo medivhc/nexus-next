@@ -123,7 +123,7 @@ enum Dispatch {
     ExitDatagram { target: Target },
     DriveGet { hashes: Vec<[u8; 32]> },
     DrivePush { ws: String, head: [u8; 32], count: u32 },
-    /// 测速（R192）：已拿到本机的测速占位。
+    /// 测速（R195）：已拿到本机的测速占位。
     SpeedTest { duration: Duration, slot: speed_test::SpeedSlot },
     WebEnroll { token: [u8; 16], credential: NewCredential },
     ShareSession { name: String, size: Size, token: [u8; 16], expires_at: Timestamp },
@@ -777,7 +777,7 @@ pub struct Node<T, S: System> {
     service_health: service_health::HealthState,
     /// 本机是否开放出口（M3.3）。
     exit_enabled: Cell<bool>,
-    /// 正在服务一次测速（R192）：同时只服务一次。
+    /// 正在服务一次测速（R195）：同时只服务一次。
     speed_test_busy: Rc<Cell<bool>>,
     /// 本机的路由规则（M3.2）。
     routes: RefCell<RouteTable>,

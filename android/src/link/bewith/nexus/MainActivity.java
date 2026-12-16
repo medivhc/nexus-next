@@ -114,7 +114,7 @@ public class MainActivity extends Activity {
     // Only read/written on the main thread. Survives activity recreation during native enrollment.
     private static boolean enrollingNetwork;
     private String lastOnlineSummary = "";
-    /** R192：首页测量面板。 */
+    /** R195：首页测量面板。 */
     private View latencyDotView;
     private TextView latencyValue;
     private TextView latencyCaption;
@@ -1090,7 +1090,7 @@ public class MainActivity extends Activity {
         });
     }
 
-    /** R192：「当前网络」里的测量面板：延迟一行、吞吐一行（右侧「测速」）。 */
+    /** R195：「当前网络」里的测量面板：延迟一行、吞吐一行（右侧「测速」）。 */
     private void buildMeasurementPanel(LinearLayout parent) {
         LinearLayout panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
@@ -1186,7 +1186,7 @@ public class MainActivity extends Activity {
         return t;
     }
 
-    /** R192：按 VPN 状态、核心给出的延迟、保存的最近一次测速结果刷新面板。 */
+    /** R195：按 VPN 状态、核心给出的延迟、保存的最近一次测速结果刷新面板。 */
     private void updateMeasurementPanel() {
         if (latencyValue == null) return;
         boolean connected = NexusVpnService.getVpnState() == NexusVpnService.STATE_CONNECTED;
@@ -1238,7 +1238,7 @@ public class MainActivity extends Activity {
         speedTestButton.setAlpha(enabled ? 1f : 0.4f);
     }
 
-    /** R192：在后台线程里测速（默认各 4 秒），完成后保存并刷新。 */
+    /** R195：在后台线程里测速（默认各 4 秒），完成后保存并刷新。 */
     private void startSpeedTest() {
         if (speedStatus == SpeedPanel.RUNNING || networkDataDir == null
             || NexusVpnService.getVpnState() != NexusVpnService.STATE_CONNECTED) {
