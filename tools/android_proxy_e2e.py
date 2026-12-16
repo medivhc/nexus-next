@@ -667,8 +667,13 @@ def capture_m1_themes(device, evidence_dir):
             wait_for("M1 当前网络和 VPN 状态可见",
                      lambda: device.text_position("已有网络", content_description="selected_network")
                      and device.text_position(None, content_description="m1_vpn_state"))
-            wait_for("M1 状态明确未测，四个导航入口仍存在",
-                     lambda: device.text_position("延迟：未测    ·    吞吐：未测", content_description="m1_measurements")
+            # R192：VPN 未连接时延迟写「未连接」，吞吐写「未连接」（或上次的结果），不编造数字；测速按钮在。
+            # covers: R192
+            wait_for("M1 测量面板如实显示未连接，四个导航入口仍存在",
+                     lambda: device.text_position("未连接", content_description="m1_latency")
+                     and device.text_position(None, content_description="m1_throughput",
+                                              pattern=r"^(未连接|未测|↓ .* Mbit/s)")
+                     and device.text_position("测速", content_description="m1_speedtest")
                      and all(device.text_position(None, content_description=f"tab_{i}") for i in range(4)))
             device.shell(f"screencap -p {remote_png}")
             local_png = evidence_dir / f"android-m1-{theme}.png"

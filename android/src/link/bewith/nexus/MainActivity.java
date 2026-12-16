@@ -114,6 +114,16 @@ public class MainActivity extends Activity {
     // Only read/written on the main thread. Survives activity recreation during native enrollment.
     private static boolean enrollingNetwork;
     private String lastOnlineSummary = "";
+    /** R192：首页测量面板。 */
+    private View latencyDotView;
+    private TextView latencyValue;
+    private TextView latencyCaption;
+    private TextView throughputValue;
+    private TextView throughputCaption;
+    private Button speedTestButton;
+    private int speedStatus = SpeedPanel.IDLE;
+    private String speedError = "";
+    private static final String SPEED_PREFS = "nexus_speedtest";
     private String lastJoinStateLabel = "";
     private String logFilterMode = "core";
     private final NexusVpnService.StateListener vpnStateListener = new NexusVpnService.StateListener() {
@@ -1080,6 +1090,208 @@ public class MainActivity extends Activity {
         });
     }
 
+    /** R192：「当前网络」里的测量面板：延迟一行、吞吐一行（右侧「测速」）。 */
+    private void buildMeasurementPanel(LinearLayout parent) {
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setContentDescription("m1_measurements");
+        panel.setBackground(rounded(COLOR_BG, COLOR_BORDER, 8));
+        panel.setPadding(dp(12), dp(6), dp(8), dp(6));
+        LinearLayout.LayoutParams panelLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        panelLp.topMargin = dp(4);
+        panelLp.bottomMargin = dp(4);
+        parent.addView(panel, panelLp);
+
+        LinearLayout latencyRow = measurementRow(panel, "延迟");
+        latencyDotView = new View(this);
+        GradientDrawable dot = new GradientDrawable();
+        dot.setShape(GradientDrawable.OVAL);
+        dot.setColor(SpeedPanel.DOT_NONE);
+        latencyDotView.setBackground(dot);
+        LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(8), dp(8));
+        dotLp.rightMargin = dp(6);
+        latencyRow.addView(latencyDotView, dotLp);
+        LinearLayout latencyCol = measurementColumn(latencyRow);
+        latencyValue = measurementValue(latencyCol, "m1_latency");
+        latencyCaption = measurementCaption(latencyCol, "m1_latency_caption");
+
+        View divider = new View(this);
+        divider.setBackgroundColor(COLOR_BORDER);
+        LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
+        divLp.topMargin = dp(4);
+        divLp.bottomMargin = dp(4);
+        panel.addView(divider, divLp);
+
+        LinearLayout throughputRow = measurementRow(panel, "吞吐");
+        LinearLayout throughputCol = measurementColumn(throughputRow);
+        throughputValue = measurementValue(throughputCol, "m1_throughput");
+        throughputCaption = measurementCaption(throughputCol, "m1_throughput_caption");
+        speedTestButton = new Button(this);
+        speedTestButton.setText("测速");
+        speedTestButton.setTextSize(12);
+        speedTestButton.setAllCaps(false);
+        speedTestButton.setMinHeight(0);
+        speedTestButton.setMinimumHeight(0);
+        speedTestButton.setMinWidth(0);
+        speedTestButton.setMinimumWidth(0);
+        speedTestButton.setPadding(dp(12), dp(4), dp(12), dp(4));
+        speedTestButton.setContentDescription("m1_speedtest");
+        styleButton(speedTestButton, COLOR_CARD, COLOR_PRIMARY);
+        speedTestButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { startSpeedTest(); }
+        });
+        throughputRow.addView(speedTestButton, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        updateMeasurementPanel();
+    }
+
+    private LinearLayout measurementRow(LinearLayout panel, String label) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        TextView name = new TextView(this);
+        name.setText(label);
+        name.setTextSize(12);
+        name.setTextColor(COLOR_MUTED);
+        row.addView(name, new LinearLayout.LayoutParams(dp(40), ViewGroup.LayoutParams.WRAP_CONTENT));
+        panel.addView(row, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return row;
+    }
+
+    private LinearLayout measurementColumn(LinearLayout row) {
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        row.addView(col, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        return col;
+    }
+
+    private TextView measurementValue(LinearLayout col, String tag) {
+        TextView t = new TextView(this);
+        t.setTextSize(15);
+        t.setTypeface(Typeface.DEFAULT_BOLD);
+        t.setTextColor(COLOR_TEXT);
+        t.setContentDescription(tag);
+        col.addView(t);
+        return t;
+    }
+
+    private TextView measurementCaption(LinearLayout col, String tag) {
+        TextView t = new TextView(this);
+        t.setTextSize(12);
+        t.setTextColor(COLOR_MUTED);
+        t.setContentDescription(tag);
+        col.addView(t);
+        return t;
+    }
+
+    /** R192：按 VPN 状态、核心给出的延迟、保存的最近一次测速结果刷新面板。 */
+    private void updateMeasurementPanel() {
+        if (latencyValue == null) return;
+        boolean connected = NexusVpnService.getVpnState() == NexusVpnService.STATE_CONNECTED;
+        String state = "disconnected";
+        long ms = -1;
+        String device = null;
+        String path = null;
+        if (connected) {
+            String json = NexusVpnService.getLatencyJson();
+            if (json.isEmpty()) {
+                state = "pending";
+            } else {
+                try {
+                    JSONObject latency = new JSONObject(json);
+                    state = latency.optString("state", "pending");
+                    ms = latency.optLong("ms", -1);
+                    device = latency.optString("device", null);
+                    path = latency.isNull("path") ? null : latency.optString("path", null);
+                } catch (JSONException e) {
+                    state = "pending";
+                }
+            }
+        }
+        String[] line = SpeedPanel.latencyLine(state, ms, device, path);
+        latencyValue.setText(line[0]);
+        latencyValue.setTextColor("measured".equals(state) ? COLOR_TEXT : COLOR_MUTED);
+        latencyCaption.setText(line[1]);
+        latencyCaption.setVisibility(line[1].isEmpty() ? View.GONE : View.VISIBLE);
+        GradientDrawable dot = (GradientDrawable) latencyDotView.getBackground();
+        dot.setColor(SpeedPanel.latencyDot("measured".equals(state) ? ms : -1));
+
+        android.content.SharedPreferences prefs = getSharedPreferences(SPEED_PREFS, MODE_PRIVATE);
+        boolean has = prefs.contains("at_ms");
+        String[] tp = SpeedPanel.throughputLine(connected, speedStatus, speedError, has,
+            Double.longBitsToDouble(prefs.getLong("down", Double.doubleToLongBits(-1))),
+            Double.longBitsToDouble(prefs.getLong("up", Double.doubleToLongBits(-1))),
+            prefs.getString("device", ""), prefs.getString("path", ""), prefs.getLong("at_ms", 0L),
+            System.currentTimeMillis());
+        throughputValue.setText(tp[0]);
+        boolean failed = connected && speedStatus == SpeedPanel.FAILED;
+        boolean measured = tp[0].startsWith("↓");
+        throughputValue.setTextColor(failed ? COLOR_WARN : measured && connected ? COLOR_TEXT : COLOR_MUTED);
+        throughputValue.setTextSize(failed ? 13 : 15);
+        throughputCaption.setText(tp[1]);
+        throughputCaption.setVisibility(tp[1].isEmpty() ? View.GONE : View.VISIBLE);
+        speedTestButton.setText(tp[2]);
+        boolean enabled = "1".equals(tp[3]);
+        speedTestButton.setEnabled(enabled);
+        speedTestButton.setAlpha(enabled ? 1f : 0.4f);
+    }
+
+    /** R192：在后台线程里测速（默认各 4 秒），完成后保存并刷新。 */
+    private void startSpeedTest() {
+        if (speedStatus == SpeedPanel.RUNNING || networkDataDir == null
+            || NexusVpnService.getVpnState() != NexusVpnService.STATE_CONNECTED) {
+            return;
+        }
+        speedStatus = SpeedPanel.RUNNING;
+        speedError = "";
+        updateMeasurementPanel();
+        final String dir = networkDataDir.getAbsolutePath();
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                String json;
+                try {
+                    json = NexusCore.nativeSpeedTest(dir, "", 4);
+                } catch (RuntimeException e) {
+                    json = "{\"ok\":false,\"error\":\"核心调用失败\"}";
+                }
+                final String result = json;
+                main.post(new Runnable() {
+                    @Override
+                    public void run() { finishSpeedTest(result); }
+                });
+            }
+        }, "nexus-speedtest").start();
+    }
+
+    private void finishSpeedTest(String json) {
+        try {
+            JSONObject r = new JSONObject(json);
+            if (r.optBoolean("ok")) {
+                speedStatus = SpeedPanel.IDLE;
+                speedError = "";
+                double down = r.isNull("down_mbps") ? -1 : r.optDouble("down_mbps", -1);
+                double up = r.isNull("up_mbps") ? -1 : r.optDouble("up_mbps", -1);
+                getSharedPreferences(SPEED_PREFS, MODE_PRIVATE).edit()
+                    .putLong("down", Double.doubleToLongBits(down))
+                    .putLong("up", Double.doubleToLongBits(up))
+                    .putString("device", r.optString("device", ""))
+                    .putString("path", r.isNull("path_label") ? "" : r.optString("path_label", ""))
+                    .putLong("at_ms", System.currentTimeMillis())
+                    .apply();
+            } else {
+                speedStatus = SpeedPanel.FAILED;
+                speedError = r.optString("error", "");
+            }
+        } catch (JSONException e) {
+            speedStatus = SpeedPanel.FAILED;
+            speedError = "核心的回应无法理解";
+        }
+        if (!isFinishing() && !isDestroyed()) updateMeasurementPanel();
+    }
+
     private void updateVpnCardUi() {
         String nativeLibDir = getApplicationInfo().nativeLibraryDir;
         if (nativeLibDir != null && !nativeLibDir.isEmpty()) {
@@ -1124,6 +1336,7 @@ public class MainActivity extends Activity {
             styleButton(vpnToggleButton, COLOR_PRIMARY, Color.WHITE);
         }
         updateProxyEngineSummaryUi();
+        updateMeasurementPanel();
         if (pendingEnrollmentHome != null) {
             int pending = running && networkDataDir != null
                 ? EnrollmentNotice.pendingCount(networkDataDir.getAbsolutePath()) : 0;
@@ -1713,10 +1926,7 @@ public class MainActivity extends Activity {
                 .setText("本机名称：" + selectedNetwork.deviceName);
         }
         headerVpnState = makeText(vpnCard, "m1_vpn_state", 13, true, COLOR_MUTED);
-        TextView measurements = makeText(vpnCard, "m1_measurements", 13, false, COLOR_MUTED);
-        measurements.setBackground(rounded(COLOR_BG, COLOR_BORDER, 8));
-        measurements.setPadding(dp(12), dp(8), dp(12), dp(8));
-        measurements.setText("延迟：未测    ·    吞吐：未测");
+        buildMeasurementPanel(vpnCard);
         makeText(vpnCard, "m1_single_vpn", 13, false, COLOR_MUTED)
             .setText("同一时间仅可保持一个 VPN 连接");
         vpnBadge = makeText(vpnCard, "vpn_badge", 14, true, COLOR_MUTED);
