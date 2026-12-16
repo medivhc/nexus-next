@@ -105,6 +105,7 @@ agent 和网页登录只能用授权里写明的。经过一台设备的每次�
 | `shares-v1.bin` | 这台设备创建的临时分享（到期时间、次数、是否撤销） |
 | `vault-v1.bin` | 这台设备被授权的 Vault 条目（只有密文）；管理设备上还有每条给过哪些设备 |
 | `drive-v2.bin`、`cas/` | 工作区的提交、目录和本机有的文件内容 |
+| `drive-agent-work-v1.bin` | 本机各个 agent 还没提交的改动（每个 agent 一份工作树） |
 | `ctl.sock` | 命令行和常驻程序之间的控制套接字 |
 | `upgrade.json` | 最近一次升级的状态（`nexus upgrade --status`） |
 | `sessions/` | 每个终端会话的持有进程的套接字、pid 和日志 |
@@ -1194,6 +1195,12 @@ nexus drive prefetch work --all             # 取整个工作区（之后可以�
 预读适合提前做（例如同步之后在后台）；在慢网络上，临用前才预读并不比边用边取快。
 
 agent 读写工作区要有 `drive.read` / `drive.write`，`drive ls` 只列出它能读的工作区。
+
+同一台设备上的每个 agent 有自己的未提交改动：它读写看到的是设备的工作树加上它自己的改动，
+`drive status` 只列它自己的，提交也只交它自己改过的文件，人的草稿和别的 agent 的半成品不会被带上。
+`drive log` 里 agent 的提交显示成 `设备/agent名字`。人用 `drive ls` 能看到哪些 agent 还有没提交的改动。
+两个 agent 改了同一个文件时，后提交的那个会被拒绝（退出码 106）：对方的版本另存为 `<文件>.conflict-<对方>`，
+它看过、改好后再提交就行。
 
 ## 13. 临时分享
 
