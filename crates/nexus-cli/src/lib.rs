@@ -5857,6 +5857,8 @@ fn last_exit_cmd<C: Ctl, K: Sink>(ctl: &C, all: bool, json_out: bool, sink: &mut
     let text: String = shown.iter().map(|e| e.human()).collect::<Vec<_>>().join("\n");
     sink.out(text.as_bytes());
     0
+}
+
 /// 测速结果（R196）的 JSON：原始字节与毫秒，另给算好的 Mbit/s（时长为 0 时为空）。
 pub fn speedtest_json(r: &nexus_wire::SpeedTestReport) -> Value {
     json!({
