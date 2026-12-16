@@ -594,7 +594,15 @@ def run(args, work):
             if device.tap(tree, lambda value: value == "检查服务"):
                 return True
             seen["tree"] = tree
-            device.shell("input", "swipe", 360, 2820, 360, 1620, 450)
+            # 按实际屏幕高度滑：wm size 不一定生效（CI 上曾是 1864 高），固定的 y=2820 会落在屏外、滑不动。
+            height = 0
+            if tree is not None:
+                for node in tree.iter("node"):
+                    numbers = re.findall(r"\d+", node.get("bounds", ""))
+                    if len(numbers) == 4:
+                        height = max(height, int(numbers[3]))
+            height = height or 1600
+            device.shell("input", "swipe", 360, height * 4 // 5, 360, height * 3 // 10, 450)
             return False
 
         try:
