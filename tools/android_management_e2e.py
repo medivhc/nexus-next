@@ -583,10 +583,17 @@ def run(args, work):
 
         status = wait_for("界面显示与 CLI 一致的 home 传输类型和链路详情", matching_path, timeout=60)
         device.wait_tap("选择 home/web", lambda value: value == "web" or value.startswith("web HTTP"))
-        # Scroll the service controls above the system navigation area before touching them.
-        device.shell("input", "swipe", 360, 2820, 360, 1620, 450)
         assert "head-health" not in records, "页面读取缓存时不应发送探测请求"
-        device.wait_tap("用户触发服务健康检查", lambda value: value == "检查服务")
+
+        # R192 起设备页在详情前多了「发布本机服务」面板，服务控制更靠下：每次找不到就再往上滑一屏，
+        # 直到按钮离开系统导航区可点（WebView 屏外节点不在 UIAutomator 里）。
+        def tap_health_check():
+            if device.tap(device.ui(), lambda value: value == "检查服务"):
+                return True
+            device.shell("input", "swipe", 360, 2820, 360, 1620, 450)
+            return False
+
+        wait_for("用户触发服务健康检查", tap_health_check, timeout=75)
 
         def health_observation():
             health = device.nexus("service", "health", "home/web", check=False)
