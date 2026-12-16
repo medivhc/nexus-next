@@ -112,6 +112,13 @@ pub enum ManageCmd {
     },
     /// 本机当前生效的策略版本、管理来源与等待本机确认的变更（R153）
     Status,
+    /// 读取目标的订阅规则命中聚合与最近决策（R190，需 read-diagnostics 授权；采样数据）
+    Hits {
+        node: String,
+        /// 最近决策最多显示条数
+        #[arg(long, default_value_t = 50)]
+        limit: u32,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -336,6 +343,7 @@ impl ManageCmd {
             }
             Self::Grants => return Ok(CtlRequest::ManagedGrantList),
             Self::Status => return Ok(CtlRequest::ManagedPolicyStatus),
+            Self::Hits { node, limit } => (node, R::GetSubscriptionHits { limit: *limit }),
             Self::Rule { .. } | Self::Rollback { .. } => {
                 return Err(Error::new("internal", "规则快捷命令不是单个请求"));
             }
@@ -355,6 +363,9 @@ pub(super) async fn run<C: Ctl, K: Sink>(cmd: &ManageCmd, json_output: bool, ctl
         ManageCmd::Status if !json_output => return status_text(ctl, sink).await,
         ManageCmd::State { node, view: View::Runtime, .. } if !json_output => {
             return runtime_text(node, cmd, ctl, sink).await;
+        }
+        ManageCmd::Hits { node, .. } if !json_output => {
+            return hits_text(node, cmd, ctl, sink).await;
         }
         _ => {}
     }
@@ -945,6 +956,77 @@ fn supervisor_label(s: &str) -> String {
     }
 }
 
+/// `nexus manage hits <device>` 文本输出（R190）。
+async fn hits_text<C: Ctl, K: Sink>(node: &str, cmd: &ManageCmd, ctl: &C, sink: &mut K) -> i32 {
+    let request = match cmd.request() {
+        Ok(r) => r,
+        Err(e) => return fail(sink, EXIT_INVALID_INPUT, e.code, &e.message),
+    };
+    let hits = match ask(ctl, request).await {
+        Ok(CtlResponse::Managed(ManagedResponse::SubscriptionHits(hits))) => hits,
+        Ok(_) => return fail(sink, EXIT_INTERNAL, "unsupported_response", "目标没有返回订阅命中数据"),
+        Err(f) => return fail_with(sink, f),
+    };
+    let engine = if hits.engine_running {
+        "运行中"
+    } else if hits.engine_enabled {
+        "已启用但未运行"
+    } else {
+        "未启用"
+    };
+    let ratio = |n: u64| if hits.total == 0 { 0.0 } else { n as f64 / hits.total as f64 * 100.0 };
+    let mut text = format!(
+        "{node} 的订阅命中（采样）：引擎{engine}，记录{}；总决策 {} 条，直连 {}（{:.1}%）、代理 {}（{:.1}%）、拒绝 {}（{:.1}%）；流量 ↑{} ↓{}\n",
+        if hits.recording { "开" } else { "关" },
+        hits.total,
+        hits.direct,
+        ratio(hits.direct),
+        hits.proxy,
+        ratio(hits.proxy),
+        hits.reject,
+        ratio(hits.reject),
+        hits.upload,
+        hits.download,
+    );
+    if !hits.rules.is_empty() {
+        text.push_str("规则 Top：\n");
+        for r in hits.rules.iter().take(10) {
+            let rule = if r.payload.is_empty() { r.rule_type.clone() } else { format!("{},{}", r.rule_type, r.payload) };
+            text.push_str(&format!("  {rule} ×{}（↑{} ↓{}）\n", r.count, r.upload, r.download));
+        }
+    }
+    if !hits.hosts.is_empty() {
+        text.push_str("域名 Top：\n");
+        for h in hits.hosts.iter().take(10) {
+            text.push_str(&format!("  {} ×{}（↑{} ↓{}）\n", h.name, h.count, h.upload, h.download));
+        }
+    }
+    if !hits.recent.is_empty() {
+        text.push_str(&format!("最近 {} 条决策：\n", hits.recent.len()));
+        for d in &hits.recent {
+            let rule = if d.rule_payload.is_empty() {
+                d.rule_type.clone()
+            } else {
+                format!("{},{}", d.rule_type, d.rule_payload)
+            };
+            text.push_str(&format!(
+                "  {} {}:{} [{}] {} → {}（↑{} ↓{}{}）\n",
+                crate::local_time(d.at_ms),
+                d.host,
+                d.port,
+                d.network,
+                rule,
+                if d.chain.is_empty() { "未知".to_string() } else { d.chain.join(" → ") },
+                d.upload,
+                d.download,
+                if d.closed { "" } else { "，进行中" },
+            ));
+        }
+    }
+    sink.out(text.as_bytes());
+    0
+}
+
 async fn runtime_text<C: Ctl, K: Sink>(node: &str, cmd: &ManageCmd, ctl: &C, sink: &mut K) -> i32 {
     let request = match cmd.request() {
         Ok(r) => r,
@@ -1004,6 +1086,10 @@ mod tests {
         let cmd = ManageCmd::Capabilities { node: ".".into() };
         assert!(matches!(cmd.request().unwrap(), CtlRequest::ManagedNode { node, request: ManagedRequest::GetCapabilities }
             if node == "."));
+        // covers: R190
+        let cmd = ManageCmd::Hits { node: "phone".into(), limit: 20 };
+        assert!(matches!(cmd.request().unwrap(), CtlRequest::ManagedNode { node, request: ManagedRequest::GetSubscriptionHits { limit: 20 } }
+            if node == "phone"));
         assert_eq!(management::event_cursor("23:99").unwrap().sequence, 99);
         assert!(management::event_cursor("23:99:2").is_err());
     }

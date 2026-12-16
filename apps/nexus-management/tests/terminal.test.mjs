@@ -62,6 +62,9 @@ function bridge(data) {
         case "devices": return ok(data.devices);
         case "paths": return ok({ paths: [], readAt: null });
         case "services": return ok({ services: [], readAt: null });
+        // R192：发布本机服务面板在设备页常驻挂载，进终端前就会读本机登记；
+        // 夹具须按真实契约返回 services 数组，默认的 { ok: true } 会让面板渲染抛错。
+        case "local_service_registrations": return ok({ services: [] });
         case "session_list":
           if (request.device === "vault") return fail("denied", "没有授权");
           return ok({ sessions: data.sessions.filter((s) => !s.killed), readAt: 1733000000000 });
@@ -117,6 +120,9 @@ test("terminal tab lists sessions, attaches, types, sends extra keys, detaches a
     page.on("pageerror", (error) => pageErrors.push(error.message));
     await page.addInitScript(bridge, fixture);
     await page.goto(`http://127.0.0.1:${server.address().port}/#devices`);
+    // covers: R192 — 未选中本机（默认 home）时发布面板已在设备页挂载，
+    // 且不影响侧栏「终端」入口可达。
+    await page.getByRole("region", { name: "发布本机服务" }).waitFor();
     await page.getByRole("button", { name: "终端" }).click();
 
     // 默认选中第一台在线的远端设备，列出它的会话。
@@ -226,10 +232,10 @@ test("terminal tab lists sessions, attaches, types, sends extra keys, detaches a
     const kill = (await page.evaluate(() => testRequests)).find((r) => r.operation === "session_kill");
     assert.deepEqual(kill, { operation: "session_kill", device: "home", session: "main" });
 
-    // 只用了白名单里的操作（paths/services 来自默认打开的“设备与服务”）。
+    // 只用了白名单里的操作（paths/services/local_service_registrations 来自默认打开的“设备与服务”）。
     const used = new Set((await page.evaluate(() => testRequests)).map((r) => r.operation));
     for (const operation of used) {
-      assert.ok(["devices", "paths", "services", "session_list", "session_kill", "terminal_open", "terminal_read", "terminal_input", "terminal_resize", "terminal_close"].includes(operation), operation);
+      assert.ok(["devices", "paths", "services", "local_service_registrations", "session_list", "session_kill", "terminal_open", "terminal_read", "terminal_input", "terminal_resize", "terminal_close"].includes(operation), operation);
     }
     assert.deepEqual(violations, []);
     assert.deepEqual(pageErrors, []);

@@ -690,6 +690,51 @@ fn encoded_samples() -> BTreeMap<&'static str, Vec<u8>> {
         unavailable: Some("android".into()),
     }));
     out.insert("response.managed_state_runtime_unavailable", postcard::to_allocvec(&unavailable).unwrap());
+    // 19.29（R190）：订阅命中可观测性，ManagedRequest/ManagedResponse 末尾追加变体。
+    let hits_req = Request::Managed(management::ManagedRequest::GetSubscriptionHits { limit: 50 });
+    out.insert("request.managed_subscription_hits", postcard::to_allocvec(&hits_req).unwrap());
+    let hits_resp = Response::Managed(management::ManagedResponse::SubscriptionHits(management::SubscriptionHits {
+        engine_enabled: true,
+        engine_running: true,
+        recording: true,
+        total: 3,
+        direct: 1,
+        proxy: 2,
+        reject: 0,
+        upload: 30,
+        download: 60,
+        rules: vec![management::SubscriptionRuleHits {
+            rule_type: "DOMAIN-SUFFIX".into(),
+            payload: "example.com".into(),
+            count: 2,
+            upload: 20,
+            download: 40,
+            last_at_ms: 5_000,
+            recent_hosts: vec!["www.example.com".into()],
+        }],
+        hosts: vec![management::SubscriptionNameHits {
+            name: "www.example.com".into(), count: 2, upload: 20, download: 40, last_at_ms: 5_000,
+        }],
+        groups: vec![management::SubscriptionNameHits {
+            name: "节点选择".into(), count: 2, upload: 20, download: 40, last_at_ms: 5_000,
+        }],
+        nodes: vec![management::SubscriptionNameHits {
+            name: "香港 01".into(), count: 2, upload: 20, download: 40, last_at_ms: 5_000,
+        }],
+        recent: vec![management::SubscriptionFlow {
+            at_ms: 5_000,
+            host: "www.example.com".into(),
+            port: 443,
+            network: "tcp".into(),
+            rule_type: "DOMAIN-SUFFIX".into(),
+            rule_payload: "example.com".into(),
+            chain: vec!["节点选择".into(), "香港 01".into()],
+            upload: 10,
+            download: 20,
+            closed: true,
+        }],
+    }));
+    out.insert("response.managed_subscription_hits", postcard::to_allocvec(&hits_resp).unwrap());
     // 19.18（R160、R161）：原始 TCP 服务的临时分享，`ShareTarget::Tcp` 追加在末尾。
     let tcp_share = Response::ShareOpened(ShareInfo {
         id: "05060708".into(),

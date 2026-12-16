@@ -47,8 +47,8 @@ pub(crate) struct ConnectivityState {
     transit_migrated: bool,
     pub probes: HashMap<String, ProbeReport>,
     pub events: VecDeque<ConnectivityEvent>,
-    /// 上次应用到传输层的 (中继, 碰头服务, 转接服务开关)。
-    applied: Option<(Vec<String>, Vec<String>, bool)>,
+    /// 上次应用到传输层的 (中继（含优先级，R191）, 碰头服务, 转接服务开关)。
+    applied: Option<(Vec<nexus_fabric::RelayChoice>, Vec<String>, bool)>,
     applied_members: Vec<NodeId>,
     home: BTreeSet<String>,
     unhealthy: BTreeSet<String>,
@@ -152,6 +152,64 @@ fn freshest_connectivity(
     Ok(best.filter(|b| current.is_none_or(|c| b.config.revision > c.config.revision)))
 }
 
+fn norm_relay_url(u: &str) -> String {
+    u.trim_end_matches('/').to_string()
+}
+
+/// 把运行时状态合并进配置候选的显示列表（R191）：同一地址既是启动参数/锚点
+/// 中继（实际 0 档）又在连接配置池里（如优先级 100）时只显示一条，优先级取
+/// 两来源的最小值、来源标注 cli/anchor（实际档位的来源），其余字段仍用配置
+/// 候选的。只在配置池里的候选运行时条目 `fixed` 为假，显示不变。运行时独有
+/// 的条目（启动参数/锚点/公共 home）照旧补在后面。
+fn merge_relay_status(
+    mut out: Vec<RelayStatusInfo>,
+    runtime: &[nexus_fabric::RelayRuntime],
+    anchor: Option<&str>,
+    probes: &HashMap<String, ProbeReport>,
+) -> Vec<RelayStatusInfo> {
+    for entry in &mut out {
+        let Some(rt) = runtime.iter().find(|r| norm_relay_url(&r.url) == norm_relay_url(&entry.url)) else {
+            continue;
+        };
+        if rt.fixed {
+            entry.priority = entry.priority.min(rt.priority.unwrap_or(0));
+            entry.source = if anchor == Some(norm_relay_url(&entry.url).as_str()) { "anchor".into() } else { "cli".into() };
+        }
+    }
+    for r in runtime {
+        if out.iter().any(|o: &RelayStatusInfo| norm_relay_url(&o.url) == norm_relay_url(&r.url)) {
+            continue;
+        }
+        let source = if r.fallback {
+            "public"
+        } else if anchor == Some(norm_relay_url(&r.url).as_str()) {
+            "anchor"
+        } else {
+            "cli"
+        };
+        out.push(RelayStatusInfo {
+            id: candidate_id(&r.url),
+            url: r.url.clone(),
+            region: None,
+            scope: RelayScope::Wan,
+            insecure: r.url.starts_with("http://"),
+            priority: 0,
+            source: source.into(),
+            served_by: None,
+            dialable: true,
+            excluded: None,
+            home: r.home,
+            connected: r.connected,
+            last_error: r.last_error.clone(),
+            last_probe: probes.get(&r.url).cloned(),
+        });
+    }
+    // 签名配置里的候选按优先级排在前面，启动参数和锚点的在后面（双来源合并后
+    // 按 cli/anchor 来源归组，与其实际档位一致）。
+    out.sort_by(|a, b| (a.source != "config", a.priority, &a.id).cmp(&(b.source != "config", b.priority, &b.id)));
+    out
+}
+
 impl<T: Transport, S: System> Node<T, S> {
     fn signed_connectivity(&self) -> Option<SignedConnectivityConfig> {
         self.connectivity.borrow().config.clone()
@@ -235,7 +293,9 @@ impl<T: Transport, S: System> Node<T, S> {
             cands.sort_by_key(|c| c.priority);
             for c in cands {
                 if relay_dialable(c, &local_v4).is_none() {
-                    relays.push(c.url.clone());
+                    // R191：优先级随候选一起下发传输层，决定 home relay 的档位，
+                    // 不再只用来排序后丢弃。
+                    relays.push(nexus_fabric::RelayChoice::new(c.url.clone(), c.priority));
                 }
             }
             let mut rv: Vec<&RendezvousCandidate> = cfg.rendezvous_candidates.iter().collect();
@@ -1041,7 +1101,8 @@ impl<T: Transport, S: System> Node<T, S> {
         let transit = self.transit_report();
         let active: HashMap<NodeId, (&'static str, Option<u32>)> =
             self.transport.active_peers().into_iter().map(|(n, k, r)| (n, (k, r))).collect();
-        let relay_down = !relays.is_empty() && relays.iter().filter(|r| r.dialable).all(|r| !r.connected && r.last_error.is_some());
+        // 非 home 的公共后备没有连接状态，不计入「全部中继不可达」的判定。
+        let relay_down = !relays.is_empty() && relays.iter().filter(|r| r.dialable && (r.source != "public" || r.home)).all(|r| !r.connected && r.last_error.is_some());
         let rendezvous_down = !rendezvous.is_empty() && rendezvous.iter().all(|r| r.last_error.is_some() && r.last_ok.is_none());
         let no_iface = self.transport.has_interfaces() && interfaces.iter().all(|i| i.trim_end().ends_with(' ') || !i.contains('.'));
         let peers = self
@@ -1160,31 +1221,7 @@ impl<T: Transport, S: System> Node<T, S> {
             }
         }
         let anchor = self.roster().and_then(|r| r.anchor).map(|a| norm(&a));
-        for r in &runtime {
-            if out.iter().any(|o: &RelayStatusInfo| norm(&o.url) == norm(&r.url)) {
-                continue;
-            }
-            let source = if anchor.as_deref() == Some(norm(&r.url).as_str()) { "anchor" } else { "cli" };
-            out.push(RelayStatusInfo {
-                id: candidate_id(&r.url),
-                url: r.url.clone(),
-                region: None,
-                scope: RelayScope::Wan,
-                insecure: r.url.starts_with("http://"),
-                priority: 0,
-                source: source.into(),
-                served_by: None,
-                dialable: true,
-                excluded: None,
-                home: r.home,
-                connected: r.connected,
-                last_error: r.last_error.clone(),
-                last_probe: st.probes.get(&r.url).cloned(),
-            });
-        }
-        // 签名配置里的候选按优先级排在前面，启动参数和锚点的在后面。
-        out.sort_by(|a, b| (a.source != "config", a.priority, &a.id).cmp(&(b.source != "config", b.priority, &b.id)));
-        out
+        merge_relay_status(out, &runtime, anchor.as_deref(), &st.probes)
     }
 
     fn rendezvous_status_list(&self) -> Vec<RendezvousStatusInfo> {
@@ -1713,5 +1750,61 @@ mod tests {
     fn candidate_ids_derive_from_the_host() {
         assert_eq!(candidate_id("https://relay.example.com:8443"), "relay-example-com");
         assert_eq!(candidate_id("http://[::1]:3340"), "1");
+    }
+
+    // covers: R191
+    #[test]
+    fn relay_status_merges_dual_source_by_actual_tier() {
+        fn config_status(url: &str, priority: u8) -> RelayStatusInfo {
+            RelayStatusInfo {
+                id: "signal".into(),
+                url: url.into(),
+                region: None,
+                scope: RelayScope::Wan,
+                insecure: false,
+                priority,
+                source: "config".into(),
+                served_by: None,
+                dialable: true,
+                excluded: None,
+                home: true,
+                connected: true,
+                last_error: None,
+                last_probe: None,
+            }
+        }
+        fn runtime(url: &str, fixed: bool, priority: Option<u8>) -> nexus_fabric::RelayRuntime {
+            nexus_fabric::RelayRuntime { url: url.into(), home: true, connected: true, last_error: None, fixed, priority, fallback: false }
+        }
+        let probes = HashMap::new();
+        // 双来源：配置池 100 + 启动参数 0，显示实际档 0、来源 cli，只一条且保留配置 id。
+        let merged = merge_relay_status(
+            vec![config_status("https://signal.example", 100)],
+            &[runtime("https://signal.example/", true, Some(0))],
+            None,
+            &probes,
+        );
+        assert_eq!(merged.len(), 1);
+        assert_eq!((merged[0].id.as_str(), merged[0].priority, merged[0].source.as_str()), ("signal", 0, "cli"));
+        // 双来源且是名册锚点：来源标 anchor。
+        let merged = merge_relay_status(
+            vec![config_status("https://signal.example", 100)],
+            &[runtime("https://signal.example/", true, Some(0))],
+            Some("https://signal.example"),
+            &probes,
+        );
+        assert_eq!((merged[0].priority, merged[0].source.as_str()), (0, "anchor"));
+        // 只在配置池：运行时条目存在不等于 cli 来源，仍显示配置优先级与来源。
+        let merged = merge_relay_status(
+            vec![config_status("https://signal.example", 100)],
+            &[runtime("https://signal.example/", false, Some(100))],
+            None,
+            &probes,
+        );
+        assert_eq!((merged[0].priority, merged[0].source.as_str()), (100, "config"));
+        // 只有启动参数：照旧补一条 0 档 cli。
+        let merged = merge_relay_status(Vec::new(), &[runtime("https://signal.example/", true, Some(0))], None, &probes);
+        assert_eq!(merged.len(), 1);
+        assert_eq!((merged[0].priority, merged[0].source.as_str()), (0, "cli"));
     }
 }

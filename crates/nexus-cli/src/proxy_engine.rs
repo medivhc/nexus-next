@@ -20,7 +20,7 @@ use nexus_runtime::{CtlCall, CtlServer};
 use nexus_wire::{CtlRequest, CtlResponse};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
@@ -77,6 +77,11 @@ pub struct EngineConfig {
     pub has_proxy_groups: bool,
     #[serde(default)]
     pub has_rules: bool,
+    /// 清洗后实际生效的引擎模式；旧配置没有此字段时为 None（未知，需重新导入才知道）。
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub rule_count: usize,
 }
 
 /// 持久化在 `<data_dir>/proxy-engine/runtime.json` 的运行态快照（不含 secret）。
@@ -116,6 +121,14 @@ pub struct EngineStatusView {
     pub stripped_keys: Vec<String>,
     pub last_error: Option<String>,
     pub fail_closed: bool,
+    /// 订阅是否带 rules 段、清洗后实际模式与规则条数。
+    /// mode 不是 rule 时 rules 不会被引擎执行，状态面必须可见。
+    #[serde(default)]
+    pub has_rules: bool,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub rule_count: usize,
 }
 
 /// 导入订阅返回摘要。
@@ -129,6 +142,10 @@ pub struct ImportSummary {
     pub has_proxy_providers: bool,
     pub has_proxy_groups: bool,
     pub has_rules: bool,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub rule_count: usize,
     pub updated_at_ms: u64,
     pub status: EngineStatusView,
 }
@@ -230,9 +247,21 @@ fn create_private_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// 原子写临时文件路径：带 pid（及进程内序号）避免多进程/多线程并发写同一目标时
+/// 共用一个 tmp 互相交错覆盖；rename 仍是同目录原子替换，各调用方目标文件名不变。
+fn atomic_tmp_path(path: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    path.with_extension(format!("tmp.{}.{seq}", std::process::id()))
+}
+
 fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes).map_err(|e| format!("写入 {} 失败：{e}", path.display()))?;
+    let tmp = atomic_tmp_path(path);
+    std::fs::write(&tmp, bytes).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("写入 {} 失败：{e}", path.display())
+    })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -474,7 +503,24 @@ fn read_engine_log_tail(data_dir: &Path, max_lines: usize) -> String {
 
 /// 返回本机代理引擎的脱敏状态视图。
 pub fn status(data_dir: &Path) -> EngineStatusView {
-    let cfg = load_config(data_dir).unwrap_or_default();
+    let mut cfg = load_config(data_dir).unwrap_or_default();
+    // 旧版本导入的订阅 config.json 没有 mode/rule_count：从已落盘的原始订阅回填，
+    // 升级后立即可诊断，不要求用户重新导入（粘贴导入未必能重导）。
+    if cfg.mode.is_none() {
+        if let Ok(raw) = std::fs::read_to_string(engine_dir(data_dir).join(RAW_SUB_FILE)) {
+            let dry_opts = SanitizeOptions {
+                socks_port: 17891,
+                controller_port: 19091,
+                controller_secret: "dry-run-secret-0000".into(),
+                allow_ipv6: false,
+            };
+            if let Ok(report) = sanitize_clash_subscription(&raw, &dry_opts) {
+                cfg.has_rules = report.has_rules;
+                cfg.mode = Some(report.mode);
+                cfg.rule_count = report.rule_count;
+            }
+        }
+    }
     let mut rt = load_runtime_state(data_dir);
     let binary = discover_binary(data_dir, cfg.binary_path.as_deref());
     let has_subscription = engine_dir(data_dir).join(RAW_SUB_FILE).is_file();
@@ -513,6 +559,9 @@ pub fn status(data_dir: &Path) -> EngineStatusView {
         stripped_keys: cfg.stripped_keys,
         last_error: rt.last_error,
         fail_closed: cfg.enabled,
+        has_rules: cfg.has_rules,
+        mode: cfg.mode,
+        rule_count: cfg.rule_count,
     }
 }
 
@@ -597,6 +646,8 @@ fn import_subscription_yaml_with_options(
     cfg.has_proxy_providers = report.has_proxy_providers;
     cfg.has_proxy_groups = report.has_proxy_groups;
     cfg.has_rules = report.has_rules;
+    cfg.mode = Some(report.mode.clone());
+    cfg.rule_count = report.rule_count;
     save_config(data_dir, &cfg)?;
     notify_dir(data_dir);
 
@@ -609,6 +660,8 @@ fn import_subscription_yaml_with_options(
         has_proxy_providers: report.has_proxy_providers,
         has_proxy_groups: report.has_proxy_groups,
         has_rules: report.has_rules,
+        mode: Some(report.mode),
+        rule_count: report.rule_count,
         updated_at_ms: ts,
         status: status(data_dir),
     })
@@ -966,6 +1019,1581 @@ pub async fn test_delay(
     Ok(parsed)
 }
 
+// ---------------------------------------------------------------------------
+// 订阅命中可观测性（R190）
+//
+// 数据来源：clash-rs external-controller 的 `GET /connections`（与 `/proxies`、`/rules`
+// 同一本机回环通道，secret 不出本机）。supervisor 伴随轮询每 1s 差分采集；短连接（<1s）
+// 可能漏采，这是轮询方案的已知边界，对外一律标注「采样」。
+// 只记 host（域名/IP）+ 端口 + 规则归因 + 流量计数，不记 URL/路径/query/源地址/内容。
+//
+// CLI 与 UI 的读取方式与现有 proxy-engine 命令一致：直读 data_dir（落盘快照
+// `proxy-engine/hits.json`），不走 daemon ctl；同进程时经进程内 store 读到最新数据，
+// 跨进程靠落盘快照（节流 ≥5s）+ generation 同步清空/记录开关，避免 daemon 把已清空的
+// 记录写回来。
+
+const HITS_FILE: &str = "hits.json";
+const HITS_CAPACITY: usize = 2000;
+const HITS_PERSIST_INTERVAL_MS: u64 = 5_000;
+const HITS_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const HITS_POLL_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// 一条流量决策记录（R190）。`chain` 末端为实际节点，DIRECT/REJECT 为单元素。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlowDecision {
+    pub at_ms: u64,
+    pub host: String,
+    pub port: u16,
+    pub network: String,
+    pub rule_type: String,
+    pub rule_payload: String,
+    pub chain: Vec<String>,
+    pub upload: u64,
+    pub download: u64,
+    pub closed: bool,
+}
+
+/// 按规则聚合的命中统计。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleHitAgg {
+    pub rule_type: String,
+    pub payload: String,
+    pub count: u64,
+    pub upload: u64,
+    pub download: u64,
+    pub last_at_ms: u64,
+    /// 最近命中的域名（新的在前，最多 20 个）。
+    pub recent_hosts: Vec<String>,
+}
+
+/// 按域名 / 策略组 / 节点聚合的命中统计。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NameHitAgg {
+    pub name: String,
+    pub count: u64,
+    pub upload: u64,
+    pub download: u64,
+    pub last_at_ms: u64,
+}
+
+/// 引擎规则全集里的一条（`GET /rules`）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleRef {
+    pub rule_type: String,
+    pub payload: String,
+    pub target: String,
+}
+
+/// 规则全集与命中聚合合并后的一行（管理页规则列表用）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AllRuleStat {
+    pub rule_type: String,
+    pub payload: String,
+    pub target: String,
+    pub count: u64,
+    pub upload: u64,
+    pub download: u64,
+    pub last_at_ms: u64,
+    pub recent_hosts: Vec<String>,
+    pub never_hit: bool,
+}
+
+/// 最近决策视图（CLI `hits` / 管理页）。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HitsView {
+    pub engine_enabled: bool,
+    pub engine_running: bool,
+    pub recording: bool,
+    pub total: u64,
+    pub recent: Vec<FlowDecision>,
+}
+
+/// 聚合统计视图（CLI `stats` / 管理页 / doctor 摘要）。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HitsStatsView {
+    pub engine_enabled: bool,
+    pub engine_running: bool,
+    pub recording: bool,
+    pub total: u64,
+    pub direct: u64,
+    pub proxy: u64,
+    pub reject: u64,
+    pub direct_ratio: f64,
+    pub proxy_ratio: f64,
+    pub reject_ratio: f64,
+    pub upload: u64,
+    pub download: u64,
+    pub rules: Vec<RuleHitAgg>,
+    pub hosts: Vec<NameHitAgg>,
+    pub groups: Vec<NameHitAgg>,
+    pub nodes: Vec<NameHitAgg>,
+    /// 引擎运行时由 `GET /rules` 全集减去命中集；引擎未运行或查询失败时为 `None`（不编造）。
+    pub never_hit: Option<Vec<RuleRef>>,
+    /// 规则全集 + 命中计数（含从未命中标识）；同上，拿不到全集时为 `None`。
+    pub all_rules: Option<Vec<AllRuleStat>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredRecord {
+    id: String,
+    #[serde(flatten)]
+    decision: FlowDecision,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct HitsSnapshot {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    generation: u64,
+    #[serde(default = "default_true")]
+    recording: bool,
+    #[serde(default)]
+    persisted_at_ms: u64,
+    #[serde(default)]
+    total: u64,
+    #[serde(default)]
+    direct: u64,
+    #[serde(default)]
+    proxy: u64,
+    #[serde(default)]
+    reject: u64,
+    #[serde(default)]
+    upload: u64,
+    #[serde(default)]
+    download: u64,
+    #[serde(default)]
+    records: Vec<StoredRecord>,
+    #[serde(default)]
+    rules: Vec<RuleHitAgg>,
+    #[serde(default)]
+    hosts: Vec<NameHitAgg>,
+    #[serde(default)]
+    groups: Vec<NameHitAgg>,
+    #[serde(default)]
+    nodes: Vec<NameHitAgg>,
+}
+
+impl Default for HitsSnapshot {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            generation: 0,
+            recording: true,
+            persisted_at_ms: 0,
+            total: 0,
+            direct: 0,
+            proxy: 0,
+            reject: 0,
+            upload: 0,
+            download: 0,
+            records: Vec::new(),
+            rules: Vec::new(),
+            hosts: Vec::new(),
+            groups: Vec::new(),
+            nodes: Vec::new(),
+        }
+    }
+}
+
+/// 进程内命中存储：环形缓冲 + 增量聚合。落盘与恢复见 `persist_hits` / `load_hits_snapshot`。
+#[derive(Debug)]
+pub struct HitsStore {
+    generation: u64,
+    recording: bool,
+    total: u64,
+    direct: u64,
+    proxy: u64,
+    reject: u64,
+    upload: u64,
+    download: u64,
+    records: VecDeque<StoredRecord>,
+    /// 仍打开的连接（流量增量归因用）；恢复时一律视为已关闭，不跨重启续记。
+    open: HashMap<String, FlowDecision>,
+    rules: HashMap<(String, String), RuleHitAgg>,
+    hosts: HashMap<String, NameHitAgg>,
+    groups: HashMap<String, NameHitAgg>,
+    nodes: HashMap<String, NameHitAgg>,
+    dirty: bool,
+    persisted_at_ms: u64,
+    last_persist_ms: u64,
+    /// 上次见到的 hits.json 文件戳（mtime 纳秒, 长度），避免每秒轮询全量解析快照。
+    file_stamp: Option<(u128, u64)>,
+}
+
+impl Default for HitsStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HitsStore {
+    pub fn new() -> Self {
+        Self {
+            generation: 0,
+            recording: true,
+            total: 0,
+            direct: 0,
+            proxy: 0,
+            reject: 0,
+            upload: 0,
+            download: 0,
+            records: VecDeque::new(),
+            open: HashMap::new(),
+            rules: HashMap::new(),
+            hosts: HashMap::new(),
+            groups: HashMap::new(),
+            nodes: HashMap::new(),
+            dirty: false,
+            persisted_at_ms: 0,
+            last_persist_ms: 0,
+            file_stamp: None,
+        }
+    }
+
+    fn from_snapshot(snap: HitsSnapshot) -> Self {
+        let mut store = Self::new();
+        store.generation = snap.generation;
+        store.recording = snap.recording;
+        store.total = snap.total;
+        store.direct = snap.direct;
+        store.proxy = snap.proxy;
+        store.reject = snap.reject;
+        store.upload = snap.upload;
+        store.download = snap.download;
+        store.persisted_at_ms = snap.persisted_at_ms;
+        store.last_persist_ms = snap.persisted_at_ms;
+        for mut record in snap.records {
+            record.decision.closed = true;
+            store.records.push_back(record);
+        }
+        while store.records.len() > HITS_CAPACITY {
+            store.records.pop_front();
+        }
+        store.rules = snap
+            .rules
+            .into_iter()
+            .map(|r| ((r.rule_type.clone(), r.payload.clone()), r))
+            .collect();
+        store.hosts = snap.hosts.into_iter().map(|h| (h.name.clone(), h)).collect();
+        store.groups = snap.groups.into_iter().map(|g| (g.name.clone(), g)).collect();
+        store.nodes = snap.nodes.into_iter().map(|n| (n.name.clone(), n)).collect();
+        store
+    }
+
+    fn to_snapshot(&self, persisted_at_ms: u64) -> HitsSnapshot {
+        HitsSnapshot {
+            version: 1,
+            generation: self.generation,
+            recording: self.recording,
+            persisted_at_ms,
+            total: self.total,
+            direct: self.direct,
+            proxy: self.proxy,
+            reject: self.reject,
+            upload: self.upload,
+            download: self.download,
+            records: self.records.iter().cloned().collect(),
+            rules: self.sorted_rules(),
+            hosts: sorted_names(&self.hosts),
+            groups: sorted_names(&self.groups),
+            nodes: sorted_names(&self.nodes),
+        }
+    }
+
+    fn sorted_rules(&self) -> Vec<RuleHitAgg> {
+        let mut rules: Vec<RuleHitAgg> = self.rules.values().cloned().collect();
+        rules.sort_by(|a, b| {
+            b.count
+                .cmp(&a.count)
+                .then_with(|| b.last_at_ms.cmp(&a.last_at_ms))
+                .then_with(|| a.rule_type.cmp(&b.rule_type))
+                .then_with(|| a.payload.cmp(&b.payload))
+        });
+        rules
+    }
+
+    /// 记录一条新决策（计数 + 初始流量）。
+    pub fn record_new(&mut self, id: String, decision: FlowDecision) {
+        if self.open.contains_key(&id) {
+            return;
+        }
+        self.total = self.total.saturating_add(1);
+        match decision.chain.last().map(String::as_str) {
+            Some("DIRECT") => self.direct = self.direct.saturating_add(1),
+            Some("REJECT") | Some("REJECT-DROP") => self.reject = self.reject.saturating_add(1),
+            _ => self.proxy = self.proxy.saturating_add(1),
+        }
+        let at = decision.at_ms;
+        let rule = self
+            .rules
+            .entry((decision.rule_type.clone(), decision.rule_payload.clone()))
+            .or_insert_with(|| RuleHitAgg {
+                rule_type: decision.rule_type.clone(),
+                payload: decision.rule_payload.clone(),
+                ..Default::default()
+            });
+        rule.count = rule.count.saturating_add(1);
+        rule.last_at_ms = rule.last_at_ms.max(at);
+        if !decision.host.is_empty() {
+            rule.recent_hosts.retain(|h| h != &decision.host);
+            rule.recent_hosts.insert(0, decision.host.clone());
+            rule.recent_hosts.truncate(20);
+        }
+        bump_name(&mut self.hosts, &decision.host, at);
+        if let Some(group) = decision.chain.first() {
+            bump_name(&mut self.groups, group, at);
+        }
+        if let Some(node) = decision.chain.last() {
+            bump_name(&mut self.nodes, node, at);
+        }
+        let (upload, download) = (decision.upload, decision.download);
+        let mut stored = decision.clone();
+        stored.upload = 0;
+        stored.download = 0;
+        stored.closed = false;
+        self.open.insert(id.clone(), stored.clone());
+        self.records.push_back(StoredRecord { id: id.clone(), decision: stored });
+        while self.records.len() > HITS_CAPACITY {
+            self.records.pop_front();
+        }
+        self.dirty = true;
+        self.apply_traffic(&id, upload, download, false);
+    }
+
+    /// 用最新累计流量补全一条已记录决策（增量计入聚合）；`closed` 时移出打开集。
+    pub fn apply_traffic(&mut self, id: &str, upload: u64, download: u64, closed: bool) {
+        let Some(current) = self.open.get(id).cloned() else {
+            return;
+        };
+        let up_delta = upload.saturating_sub(current.upload);
+        let down_delta = download.saturating_sub(current.download);
+        if up_delta > 0 || down_delta > 0 {
+            self.upload = self.upload.saturating_add(up_delta);
+            self.download = self.download.saturating_add(down_delta);
+            if let Some(rule) = self.rules.get_mut(&(current.rule_type.clone(), current.rule_payload.clone())) {
+                rule.upload = rule.upload.saturating_add(up_delta);
+                rule.download = rule.download.saturating_add(down_delta);
+            }
+            add_name_traffic(&mut self.hosts, &current.host, up_delta, down_delta);
+            if let Some(group) = current.chain.first() {
+                add_name_traffic(&mut self.groups, group, up_delta, down_delta);
+            }
+            if let Some(node) = current.chain.last() {
+                add_name_traffic(&mut self.nodes, node, up_delta, down_delta);
+            }
+            self.dirty = true;
+        }
+        if let Some(open) = self.open.get_mut(id) {
+            open.upload = open.upload.max(upload);
+            open.download = open.download.max(download);
+            open.closed = closed;
+        }
+        if let Some(record) = self.records.iter_mut().rev().find(|r| r.id == id) {
+            record.decision.upload = record.decision.upload.max(upload);
+            record.decision.download = record.decision.download.max(download);
+            if closed {
+                record.decision.closed = true;
+            }
+        }
+        if closed {
+            self.open.remove(id);
+            self.dirty = true;
+        }
+    }
+
+    pub fn apply_diff(&mut self, diff: ConnectionDiff) {
+        for (id, decision) in diff.new {
+            self.record_new(id, decision);
+        }
+        for update in diff.updates {
+            self.apply_traffic(&update.id, update.upload, update.download, update.closed);
+        }
+    }
+
+    /// 引擎停止/记录关闭时把仍打开的记录标为已关闭（流量以最后一次采样为准）。
+    pub fn finalize_open(&mut self) {
+        if self.open.is_empty() {
+            return;
+        }
+        let ids: Vec<String> = self.open.keys().cloned().collect();
+        for id in ids {
+            if let Some(current) = self.open.get(&id).cloned() {
+                self.apply_traffic(&id, current.upload, current.download, true);
+            }
+        }
+        self.dirty = true;
+    }
+
+    pub fn clear(&mut self) {
+        self.total = 0;
+        self.direct = 0;
+        self.proxy = 0;
+        self.reject = 0;
+        self.upload = 0;
+        self.download = 0;
+        self.records.clear();
+        self.open.clear();
+        self.rules.clear();
+        self.hosts.clear();
+        self.groups.clear();
+        self.nodes.clear();
+        self.dirty = true;
+    }
+
+    pub fn recent(&self, limit: usize) -> Vec<FlowDecision> {
+        self.records.iter().rev().take(limit).map(|r| r.decision.clone()).collect()
+    }
+}
+
+fn bump_name(map: &mut HashMap<String, NameHitAgg>, name: &str, at_ms: u64) {
+    if name.is_empty() {
+        return;
+    }
+    let entry = map.entry(name.to_string()).or_insert_with(|| NameHitAgg {
+        name: name.to_string(),
+        ..Default::default()
+    });
+    entry.count = entry.count.saturating_add(1);
+    entry.last_at_ms = entry.last_at_ms.max(at_ms);
+}
+
+fn add_name_traffic(map: &mut HashMap<String, NameHitAgg>, name: &str, up: u64, down: u64) {
+    if let Some(entry) = map.get_mut(name) {
+        entry.upload = entry.upload.saturating_add(up);
+        entry.download = entry.download.saturating_add(down);
+    }
+}
+
+fn sorted_names(map: &HashMap<String, NameHitAgg>) -> Vec<NameHitAgg> {
+    let mut names: Vec<NameHitAgg> = map.values().cloned().collect();
+    names.sort_by(|a, b| {
+        b.count
+            .cmp(&a.count)
+            .then_with(|| b.last_at_ms.cmp(&a.last_at_ms))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    names
+}
+
+/// 把 clash-rs 的规则类型（`DomainSuffix` / `DOMAIN-SUFFIX` / `Match` 等）归一为大写连字符形式，
+/// 使 `/connections`、`/rules` 与运行配置 YAML 三处能对齐比较。
+pub fn normalize_rule_type(raw: &str) -> String {
+    let upper = raw.trim().to_ascii_uppercase().replace('_', "-");
+    match upper.as_str() {
+        "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "DOMAIN-REGEX" | "GEOIP" | "GEOSITE"
+        | "IP-CIDR" | "IP-CIDR6" | "SRC-IP-CIDR" | "DST-PORT" | "SRC-PORT" | "PROCESS-NAME"
+        | "PROCESS-PATH" | "RULE-SET" | "MATCH" | "FINAL" | "AND" | "OR" | "NOT" | "IN-TYPE"
+        | "IN-NAME" | "IN-USER" | "NETWORK" | "UID" | "DSCP" => {
+            return if upper == "FINAL" { "MATCH".into() } else { upper };
+        }
+        _ => {}
+    }
+    // CamelCase → KEBAB-CASE（DomainSuffix → DOMAIN-SUFFIX、IPCidr → IP-CIDR）。
+    let mut out = String::new();
+    let chars: Vec<char> = raw.trim().chars().collect();
+    for (i, ch) in chars.iter().enumerate() {
+        if ch.is_ascii_uppercase() && i > 0 {
+            let prev = chars[i - 1];
+            let next_is_lower = chars.get(i + 1).is_some_and(|c| c.is_ascii_lowercase());
+            if prev.is_ascii_lowercase() || prev.is_ascii_digit() || (prev.is_ascii_uppercase() && next_is_lower) {
+                out.push('-');
+            }
+        }
+        if *ch == '_' || *ch == ' ' {
+            out.push('-');
+        } else {
+            out.extend(ch.to_uppercase());
+        }
+    }
+    out.replace("IPCIDR6", "IP-CIDR6").replace("IPCIDR", "IP-CIDR").replace("GEO-IP", "GEOIP").replace("GEO-SITE", "GEOSITE")
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
+
+/// 清洗连接 host：只保留主机名/IP 本身。
+/// `example.com/path?token=x#frag`、`user:pass@example.com:443`、`[fd00::1]:443`
+/// 分别收敛为 `example.com`、`example.com`、`fd00::1`；裸 IPv6（含冒号）原样保留，
+/// 不能按域名那样在第一个 `:` 处截断。
+fn clean_connection_host(raw: &str) -> &str {
+    let host = raw.trim();
+    // 路径 / query / fragment 及其后内容一律切除（可能含 token 等敏感串）。
+    let host = host.split(['/', '?', '#']).next().unwrap_or(host);
+    // userinfo（`user:pass@`）切除，只留 `@` 之后的主机部分。
+    let host = host.rsplit('@').next().unwrap_or(host);
+    if let Some(rest) = host.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or(rest);
+    }
+    if host.parse::<IpAddr>().is_ok() {
+        return host;
+    }
+    // 域名或 IPv4 后跟 `:端口`：切除冒号及其后内容。
+    host.split(':').next().unwrap_or(host)
+}
+
+fn parse_connection(item: &Value, now_ms: u64) -> Option<(String, FlowDecision)> {
+    let id = item.get("id").and_then(Value::as_str)?.trim().to_string();
+    if id.is_empty() {
+        return None;
+    }
+    let metadata = item.get("metadata");
+    let host = metadata
+        .and_then(|m| m.get("host"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .or_else(|| {
+            metadata
+                .and_then(|m| m.get("destinationIP"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|h| !h.is_empty())
+        })?;
+    // 只记 host：切除路径/query/fragment/userinfo/端口残留，绝不把 URL 记进来。
+    let host = clean_connection_host(host);
+    if host.is_empty() || host.chars().any(char::is_control) {
+        return None;
+    }
+    let port = metadata
+        .and_then(|m| m.get("destinationPort"))
+        .and_then(|p| p.as_u64().or_else(|| p.as_str().and_then(|s| s.parse().ok())))
+        .and_then(|p| u16::try_from(p).ok())
+        .unwrap_or(0);
+    let network = metadata
+        .and_then(|m| m.get("network"))
+        .and_then(Value::as_str)
+        .unwrap_or("tcp")
+        .to_ascii_lowercase();
+    // clash-rs /connections 的 chains 是叶子在前（真实样本：嵌套组为
+    // ["node-a", "Proxy", "Nested"]，2026-12-16 InstaBox box 验证 M1）；
+    // 内部 FlowDecision.chain 约定组在前、节点在末端，与域名测试 chain 一致，故反转。
+    let mut chain: Vec<String> = item
+        .get("chains")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|s| truncate_chars(s.trim(), 256))
+                .filter(|s| !s.is_empty())
+                .take(16)
+                .collect()
+        })
+        .unwrap_or_default();
+    chain.reverse();
+    let at_ms = item
+        .get("start")
+        .and_then(Value::as_str)
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|t| t.timestamp_millis().max(0) as u64)
+        .filter(|t| *t > 0)
+        .unwrap_or(now_ms);
+    Some((
+        id,
+        FlowDecision {
+            at_ms,
+            host: truncate_chars(host, 253),
+            port,
+            network: if network == "udp" { "udp".into() } else { "tcp".into() },
+            rule_type: normalize_rule_type(item.get("rule").and_then(Value::as_str).unwrap_or("MATCH")),
+            rule_payload: truncate_chars(
+                item.get("rulePayload").and_then(Value::as_str).unwrap_or_default().trim(),
+                512,
+            ),
+            chain,
+            upload: item.get("upload").and_then(Value::as_u64).unwrap_or(0),
+            download: item.get("download").and_then(Value::as_u64).unwrap_or(0),
+            closed: false,
+        },
+    ))
+}
+
+/// 一次差分的结果：新出现的连接 + 已有连接的流量补全/关闭。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConnectionDiff {
+    pub new: Vec<(String, FlowDecision)>,
+    pub updates: Vec<ConnectionUpdate>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectionUpdate {
+    pub id: String,
+    pub upload: u64,
+    pub download: u64,
+    pub closed: bool,
+}
+
+/// 差分采集纯函数：上轮快照 + 本轮 `GET /connections` JSON → 本轮快照 + 新决策/关闭补全。
+/// 两次采样之间出现又消失的短连接不在任何一轮快照里，会被漏采（采样边界）。
+pub fn diff_connections(
+    prev: &HashMap<String, FlowDecision>,
+    root: &Value,
+    now_ms: u64,
+) -> (HashMap<String, FlowDecision>, ConnectionDiff) {
+    let items = root
+        .get("connections")
+        .and_then(Value::as_array)
+        .cloned()
+        .or_else(|| root.as_array().cloned())
+        .unwrap_or_default();
+    let mut current: HashMap<String, FlowDecision> = HashMap::new();
+    let mut diff = ConnectionDiff::default();
+    for item in &items {
+        let Some((id, decision)) = parse_connection(item, now_ms) else {
+            continue;
+        };
+        match prev.get(&id) {
+            None => diff.new.push((id.clone(), decision.clone())),
+            Some(old) => {
+                if decision.upload != old.upload || decision.download != old.download {
+                    diff.updates.push(ConnectionUpdate {
+                        id: id.clone(),
+                        upload: decision.upload,
+                        download: decision.download,
+                        closed: false,
+                    });
+                }
+            }
+        }
+        current.insert(id, decision);
+    }
+    for (id, old) in prev {
+        if !current.contains_key(id) {
+            diff.updates.push(ConnectionUpdate {
+                id: id.clone(),
+                upload: old.upload,
+                download: old.download,
+                closed: true,
+            });
+        }
+    }
+    (current, diff)
+}
+
+// ---- 落盘与进程内 store 注册表 ----
+
+static HITS_STORES: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<HitsStore>>>>> = OnceLock::new();
+
+/// hits.json 的加载结果。区分「文件不存在（首次运行，默认记录开）」与
+/// 「文件存在但解析失败」：后者绝不能默认 `recording=true`，否则用户已关闭的
+/// 记录会因文件损坏/撕裂读而悄悄复活。损坏时尽量抢救可读的开关与 generation，
+/// 抢救不到则回落 `recording=false`（fail-closed）并报错日志。
+enum HitsSnapshotLoad {
+    Missing,
+    Loaded(HitsSnapshot),
+    /// 携带抢救出的快照（记录为空，开关/generation 为可读值或 fail-closed 默认）。
+    Corrupt(HitsSnapshot),
+}
+
+fn salvage_hits_snapshot(bytes: &[u8]) -> HitsSnapshot {
+    let mut snap = HitsSnapshot { recording: false, ..Default::default() };
+    if let Ok(value) = serde_json::from_slice::<Value>(bytes) {
+        if let Some(recording) = value.get("recording").and_then(Value::as_bool) {
+            snap.recording = recording;
+        }
+        if let Some(generation) = value.get("generation").and_then(Value::as_u64) {
+            snap.generation = generation;
+        }
+    }
+    snap
+}
+
+fn load_hits_snapshot_state(data_dir: &Path) -> HitsSnapshotLoad {
+    let path = engine_dir(data_dir).join(HITS_FILE);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return HitsSnapshotLoad::Missing,
+        Err(e) => {
+            eprintln!(
+                "nexus proxy-engine: 读取订阅命中记录 {} 失败（{e}），记录开关回落为关",
+                path.display()
+            );
+            return HitsSnapshotLoad::Corrupt(HitsSnapshot { recording: false, ..Default::default() });
+        }
+    };
+    match serde_json::from_slice::<HitsSnapshot>(&bytes) {
+        Ok(snap) => HitsSnapshotLoad::Loaded(snap),
+        Err(e) => {
+            let salvage = salvage_hits_snapshot(&bytes);
+            eprintln!(
+                "nexus proxy-engine: 订阅命中记录 {} 解析失败（{e}），保留可读开关={}、generation={}，其余记录丢弃",
+                path.display(),
+                salvage.recording,
+                salvage.generation
+            );
+            HitsSnapshotLoad::Corrupt(salvage)
+        }
+    }
+}
+
+#[cfg(test)]
+fn load_hits_snapshot(data_dir: &Path) -> Option<HitsSnapshot> {
+    match load_hits_snapshot_state(data_dir) {
+        HitsSnapshotLoad::Loaded(snap) => Some(snap),
+        _ => None,
+    }
+}
+
+fn hits_store(data_dir: &Path) -> Arc<Mutex<HitsStore>> {
+    let map = HITS_STORES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(data_dir.to_path_buf())
+        .or_insert_with(|| {
+            // 首次运行（文件不存在）默认记录开；文件损坏则采用抢救快照
+            // （开关可读则保留、不可读回落为关），不默认打开记录。
+            let store = match load_hits_snapshot_state(data_dir) {
+                HitsSnapshotLoad::Missing => HitsStore::new(),
+                HitsSnapshotLoad::Loaded(snap) | HitsSnapshotLoad::Corrupt(snap) => {
+                    HitsStore::from_snapshot(snap)
+                }
+            };
+            Arc::new(Mutex::new(store))
+        })
+        .clone()
+}
+
+/// 跨进程同步：别的进程清空/切换记录开关会 bump generation 并落盘，这里整表采用其快照
+/// （清空意图优先于本进程未落盘的 ≤5s 数据）；无本地未落盘数据时也采用更新的落盘快照。
+fn hits_file_stamp(data_dir: &Path) -> Option<(u128, u64)> {
+    let meta = std::fs::metadata(engine_dir(data_dir).join(HITS_FILE)).ok()?;
+    let modified = meta
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((modified, meta.len()))
+}
+
+fn sync_hits_store(data_dir: &Path, store: &mut HitsStore) {
+    let stamp = hits_file_stamp(data_dir);
+    if stamp.is_some() && stamp == store.file_stamp {
+        return;
+    }
+    match load_hits_snapshot_state(data_dir) {
+        HitsSnapshotLoad::Missing => {}
+        HitsSnapshotLoad::Loaded(snap) => {
+            // 只采用更新的 generation；文件 generation 更旧说明是竞态下被旧写覆盖，
+            // 采用它会让已清空/已关闭的状态复活。同 generation 时无本地未落盘数据
+            // 才采用更新的落盘快照（别的进程采集落盘）。
+            if snap.generation > store.generation
+                || (snap.generation == store.generation
+                    && !store.dirty
+                    && snap.persisted_at_ms > store.persisted_at_ms)
+            {
+                *store = HitsStore::from_snapshot(snap);
+            }
+        }
+        HitsSnapshotLoad::Corrupt(salvage) => {
+            if salvage.generation > store.generation {
+                *store = HitsStore::from_snapshot(salvage);
+            } else if store.recording && !salvage.recording {
+                // 损坏文件里开关为关（或不可读回落为关）：保留内存记录，
+                // 但立即停记并收尾，不让已关闭的记录因解析失败继续。
+                store.finalize_open();
+                store.recording = false;
+            }
+        }
+    }
+    store.file_stamp = stamp;
+}
+
+fn persist_hits(data_dir: &Path, store: &mut HitsStore) -> Result<(), String> {
+    let dir = engine_dir(data_dir);
+    create_private_dir(&dir)?;
+    // 落盘前复查文件 generation：别的进程在我们上次同步之后清空/切换开关并
+    // bump 了 generation 时，放弃本次写并整表采用文件快照，避免旧数据写回
+    // 把清空/关闭意图覆盖掉。（无文件锁，复查到 rename 之间仍有极小窗口；
+    // sync 只采用更新 generation，旧写即使落盘也不会被其他进程采用。）
+    match load_hits_snapshot_state(data_dir) {
+        HitsSnapshotLoad::Loaded(snap) if snap.generation > store.generation => {
+            *store = HitsStore::from_snapshot(snap);
+            store.file_stamp = hits_file_stamp(data_dir);
+            return Ok(());
+        }
+        HitsSnapshotLoad::Corrupt(salvage) if salvage.generation > store.generation => {
+            *store = HitsStore::from_snapshot(salvage);
+            store.file_stamp = hits_file_stamp(data_dir);
+            return Ok(());
+        }
+        HitsSnapshotLoad::Corrupt(salvage)
+            if !salvage.recording && store.recording && salvage.generation >= store.generation =>
+        {
+            // 损坏文件显示记录已关（或开关不可读）：先停记，再继续落盘把文件修复为
+            // recording=false 的完好快照，不把开关写回开。
+            store.finalize_open();
+            store.recording = false;
+        }
+        _ => {}
+    }
+    let persisted_at = now_ms();
+    let bytes = serde_json::to_vec(&store.to_snapshot(persisted_at))
+        .map_err(|e| format!("编码订阅命中记录失败：{e}"))?;
+    atomic_write_private(&dir.join(HITS_FILE), &bytes)?;
+    store.dirty = false;
+    store.persisted_at_ms = persisted_at;
+    store.last_persist_ms = persisted_at;
+    store.file_stamp = hits_file_stamp(data_dir);
+    Ok(())
+}
+
+fn with_hits_store<R>(data_dir: &Path, f: impl FnOnce(&mut HitsStore) -> R) -> R {
+    let store = hits_store(data_dir);
+    let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
+    sync_hits_store(data_dir, &mut guard);
+    f(&mut guard)
+}
+
+/// 是否正在记录订阅命中（默认开，持久化在 hits.json）。
+pub fn hits_recording(data_dir: &Path) -> bool {
+    with_hits_store(data_dir, |store| store.recording)
+}
+
+/// 开/关记录。关闭时把仍打开的记录收尾；开关落盘并 bump generation 通知 daemon。
+pub fn hits_set_recording(data_dir: &Path, on: bool) -> Result<bool, String> {
+    let store = hits_store(data_dir);
+    let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
+    sync_hits_store(data_dir, &mut guard);
+    if !on {
+        guard.finalize_open();
+    }
+    guard.recording = on;
+    guard.generation = guard.generation.saturating_add(1);
+    guard.dirty = true;
+    persist_hits(data_dir, &mut guard)?;
+    // 竞态下 persist 可能放弃本次写并采用别的进程更新的快照，如实返回实际开关。
+    Ok(guard.recording)
+}
+
+/// 清空全部命中记录与聚合。落盘文件保留为空快照（generation 墓碑），
+/// 否则 daemon 进程内旧数据会在下次落盘时把已清空的记录写回来。
+pub fn hits_clear(data_dir: &Path) -> Result<(), String> {
+    let store = hits_store(data_dir);
+    let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
+    sync_hits_store(data_dir, &mut guard);
+    guard.clear();
+    guard.generation = guard.generation.saturating_add(1);
+    persist_hits(data_dir, &mut guard)
+}
+
+/// 最近决策（新的在前）。
+pub fn hits_recent(data_dir: &Path, limit: usize) -> HitsView {
+    let st = status(data_dir);
+    with_hits_store(data_dir, |store| HitsView {
+        engine_enabled: st.enabled,
+        engine_running: st.running,
+        recording: store.recording,
+        total: store.total,
+        recent: store.recent(limit.min(HITS_CAPACITY)),
+    })
+}
+
+fn stats_view(data_dir: &Path, store: &HitsStore) -> HitsStatsView {
+    let st = status(data_dir);
+    let ratio = |n: u64| if store.total == 0 { 0.0 } else { n as f64 / store.total as f64 };
+    HitsStatsView {
+        engine_enabled: st.enabled,
+        engine_running: st.running,
+        recording: store.recording,
+        total: store.total,
+        direct: store.direct,
+        proxy: store.proxy,
+        reject: store.reject,
+        direct_ratio: ratio(store.direct),
+        proxy_ratio: ratio(store.proxy),
+        reject_ratio: ratio(store.reject),
+        upload: store.upload,
+        download: store.download,
+        rules: store.sorted_rules(),
+        hosts: sorted_names(&store.hosts),
+        groups: sorted_names(&store.groups),
+        nodes: sorted_names(&store.nodes),
+        never_hit: None,
+        all_rules: None,
+    }
+}
+
+/// 聚合统计（不查引擎规则全集；doctor 摘要用）。
+pub fn hits_stats_sync(data_dir: &Path) -> HitsStatsView {
+    with_hits_store(data_dir, |store| stats_view(data_dir, store))
+}
+
+/// 从未命中规则：规则全集减去聚合命中集（纯函数）。
+pub fn never_hit_rules(all: &[RuleRef], agg: &[RuleHitAgg]) -> Vec<RuleRef> {
+    let hit: std::collections::HashSet<(String, String)> = agg
+        .iter()
+        .filter(|r| r.count > 0)
+        .map(|r| (r.rule_type.clone(), r.payload.to_ascii_lowercase()))
+        .collect();
+    all.iter()
+        .filter(|r| !hit.contains(&(r.rule_type.clone(), r.payload.to_ascii_lowercase())))
+        .cloned()
+        .collect()
+}
+
+fn merge_all_rules(all: &[RuleRef], agg: &[RuleHitAgg]) -> Vec<AllRuleStat> {
+    let by_key: HashMap<(String, String), &RuleHitAgg> = agg
+        .iter()
+        .map(|r| ((r.rule_type.clone(), r.payload.to_ascii_lowercase()), r))
+        .collect();
+    all.iter()
+        .map(|r| {
+            let found = by_key.get(&(r.rule_type.clone(), r.payload.to_ascii_lowercase()));
+            AllRuleStat {
+                rule_type: r.rule_type.clone(),
+                payload: r.payload.clone(),
+                target: r.target.clone(),
+                count: found.map_or(0, |a| a.count),
+                upload: found.map_or(0, |a| a.upload),
+                download: found.map_or(0, |a| a.download),
+                last_at_ms: found.map_or(0, |a| a.last_at_ms),
+                recent_hosts: found.map_or_else(Vec::new, |a| a.recent_hosts.clone()),
+                never_hit: found.is_none_or(|a| a.count == 0),
+            }
+        })
+        .collect()
+}
+
+async fn fetch_all_rules(data_dir: &Path) -> Result<Vec<RuleRef>, String> {
+    let (addr, secret) = controller_endpoint(data_dir)?;
+    let (code, body) = tokio::time::timeout(
+        Duration::from_secs(3),
+        local_api_request(&addr, &secret, "GET", "/rules", None),
+    )
+    .await
+    .map_err(|_| "查询代理引擎规则超时".to_string())??;
+    if code >= 400 {
+        return Err(format!("查询代理引擎规则失败（HTTP {code}）"));
+    }
+    let root: Value = serde_json::from_slice(&body).map_err(|e| format!("解析代理引擎规则失败：{e}"))?;
+    Ok(parse_rules_json(&root))
+}
+
+/// 解析 `GET /rules` 回应（纯函数）。
+pub fn parse_rules_json(root: &Value) -> Vec<RuleRef> {
+    root.get("rules")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let rule_type = normalize_rule_type(item.get("type").and_then(Value::as_str)?);
+                    Some(RuleRef {
+                        rule_type,
+                        payload: truncate_chars(
+                            item.get("payload").and_then(Value::as_str).unwrap_or_default().trim(),
+                            512,
+                        ),
+                        target: truncate_chars(
+                            item.get("proxy").and_then(Value::as_str).unwrap_or_default().trim(),
+                            256,
+                        ),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 聚合统计 + 从未命中规则（引擎运行时查 `GET /rules` 全集；查不到时如实为 `None`）。
+pub async fn hits_stats(data_dir: &Path) -> HitsStatsView {
+    let mut view = hits_stats_sync(data_dir);
+    if view.engine_running {
+        if let Ok(all) = fetch_all_rules(data_dir).await {
+            view.never_hit = Some(never_hit_rules(&all, &view.rules));
+            view.all_rules = Some(merge_all_rules(&all, &view.rules));
+        }
+    }
+    view
+}
+
+/// 远程回应字节预算：帧上限 `MAX_FRAME`（1MiB）减去信封余量。
+/// 条数上限（rules 100 / names 各 50 / recent 500）本身挡不住长字符串撑爆帧，
+/// 必须再按字节逐条累加截断。用 JSON 序列化长度估算条目成本：JSON 带字段名、
+/// 引号与十进制数字，对同一结构的 postcard 编码是保守上界，JSON 不超预算则
+/// 实际帧必然不超。
+const HITS_WIRE_BUDGET: usize = nexus_wire::MAX_FRAME - 4096;
+
+fn take_within_wire_budget<T: Serialize>(items: Vec<T>, budget: &mut usize) -> Vec<T> {
+    let mut out = Vec::new();
+    for item in items {
+        let cost = serde_json::to_vec(&item).map(|bytes| bytes.len() + 1).unwrap_or(usize::MAX);
+        if cost > *budget {
+            break;
+        }
+        *budget -= cost;
+        out.push(item);
+    }
+    out
+}
+
+/// 把线格式摘要截断到字节预算内：聚合（rules/names）最多占一半预算，
+/// recent 至少留一半（新的在前逐条填充），聚合没用完的份额也归 recent，
+/// 避免长字符串聚合把最近决策整段饿死（反之亦然）。
+fn apply_hits_wire_budget(
+    mut hits: nexus_wire::management::SubscriptionHits,
+    budget: usize,
+) -> nexus_wire::management::SubscriptionHits {
+    let rules = std::mem::take(&mut hits.rules);
+    let hosts = std::mem::take(&mut hits.hosts);
+    let groups = std::mem::take(&mut hits.groups);
+    let nodes = std::mem::take(&mut hits.nodes);
+    let recent = std::mem::take(&mut hits.recent);
+    let base = serde_json::to_vec(&hits).map(|bytes| bytes.len()).unwrap_or(1024);
+    let remaining = budget.saturating_sub(base);
+    let mut aggregate_budget = remaining / 2;
+    hits.rules = take_within_wire_budget(rules, &mut aggregate_budget);
+    hits.hosts = take_within_wire_budget(hosts, &mut aggregate_budget);
+    hits.groups = take_within_wire_budget(groups, &mut aggregate_budget);
+    hits.nodes = take_within_wire_budget(nodes, &mut aggregate_budget);
+    let mut recent_budget = remaining / 2 + aggregate_budget;
+    hits.recent = take_within_wire_budget(recent, &mut recent_budget);
+    hits
+}
+
+/// 远程管理（R190）用的线格式摘要：聚合截断到帧上限内，最近决策按 `limit`（上限 500），
+/// 且整体按字节预算截断，保证不超 `MAX_FRAME`。
+pub fn subscription_hits_wire(
+    data_dir: &Path,
+    limit: u32,
+) -> nexus_wire::management::SubscriptionHits {
+    use nexus_wire::management::{SubscriptionFlow, SubscriptionHits, SubscriptionNameHits, SubscriptionRuleHits};
+    let view = hits_stats_sync(data_dir);
+    let recent = hits_recent(data_dir, (limit as usize).min(500)).recent;
+    let names = |items: &[NameHitAgg]| -> Vec<SubscriptionNameHits> {
+        items
+            .iter()
+            .take(50)
+            .map(|n| SubscriptionNameHits {
+                name: n.name.clone(),
+                count: n.count,
+                upload: n.upload,
+                download: n.download,
+                last_at_ms: n.last_at_ms,
+            })
+            .collect()
+    };
+    let hits = SubscriptionHits {
+        engine_enabled: view.engine_enabled,
+        engine_running: view.engine_running,
+        recording: view.recording,
+        total: view.total,
+        direct: view.direct,
+        proxy: view.proxy,
+        reject: view.reject,
+        upload: view.upload,
+        download: view.download,
+        rules: view
+            .rules
+            .iter()
+            .take(100)
+            .map(|r| SubscriptionRuleHits {
+                rule_type: r.rule_type.clone(),
+                payload: r.payload.clone(),
+                count: r.count,
+                upload: r.upload,
+                download: r.download,
+                last_at_ms: r.last_at_ms,
+                recent_hosts: r.recent_hosts.clone(),
+            })
+            .collect(),
+        hosts: names(&view.hosts),
+        groups: names(&view.groups),
+        nodes: names(&view.nodes),
+        recent: recent
+            .into_iter()
+            .map(|d| SubscriptionFlow {
+                at_ms: d.at_ms,
+                host: d.host,
+                port: d.port,
+                network: d.network,
+                rule_type: d.rule_type,
+                rule_payload: d.rule_payload,
+                chain: d.chain,
+                upload: d.upload,
+                download: d.download,
+                closed: d.closed,
+            })
+            .collect(),
+    };
+    apply_hits_wire_budget(hits, HITS_WIRE_BUDGET)
+}
+
+// ---- 域名测试（本地规则匹配器） ----
+
+/// 运行配置里解析出的一条规则。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParsedRule {
+    pub raw: String,
+    pub rule_type: String,
+    pub payload: String,
+    pub target: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatchedRule {
+    pub rule_type: String,
+    pub payload: String,
+    pub target: String,
+    pub raw: String,
+}
+
+/// 域名测试结果。`approximate` 为真表示命中前跳过了无法本地判定的规则，
+/// 实际结果可能与引擎不一致；`skipped` 列出被跳过的规则原文。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DomainTestResult {
+    pub target: String,
+    pub host: String,
+    pub port: Option<u16>,
+    pub matched: Option<MatchedRule>,
+    pub approximate: bool,
+    pub skipped: Vec<String>,
+    pub engine_running: bool,
+    /// 命中策略组顺着当前选择走到的链（引擎未运行或查不到时为空，不编造）。
+    pub chain: Vec<String>,
+    pub current_node: Option<String>,
+}
+
+fn unquote_yaml_scalar(raw: &str) -> String {
+    let text = raw.trim();
+    if text.len() >= 2 && text.starts_with('\'') && text.ends_with('\'') {
+        return text[1..text.len() - 1].replace("''", "'");
+    }
+    if text.len() >= 2 && text.starts_with('"') && text.ends_with('"') {
+        return text[1..text.len() - 1].replace("\\\"", "\"").replace("\\\\", "\\");
+    }
+    // 未加引号时去掉行内注释（` #` 之后）。
+    match text.find(" #") {
+        Some(idx) => text[..idx].trim().to_string(),
+        None => text.to_string(),
+    }
+}
+
+fn parse_rule_text(raw: &str) -> Option<ParsedRule> {
+    let text = unquote_yaml_scalar(raw);
+    if text.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = text.split(',').map(str::trim).collect();
+    let rule_type = normalize_rule_type(parts.first()?);
+    if rule_type.is_empty() {
+        return None;
+    }
+    let (payload, target) = if rule_type == "MATCH" {
+        (String::new(), parts.get(1).copied().unwrap_or_default())
+    } else {
+        (
+            parts.get(1).copied().unwrap_or_default().to_string(),
+            parts.get(2).copied().unwrap_or_default(),
+        )
+    };
+    let target = target.to_string();
+    Some(ParsedRule {
+        raw: text,
+        rule_type,
+        payload,
+        target,
+    })
+}
+
+/// 解析清洗后运行配置 YAML 的 `rules` 段（纯函数；只认顶层 `rules:` 的序列与内联流式写法）。
+pub fn parse_rules_yaml(yaml: &str) -> Vec<ParsedRule> {
+    let mut rules = Vec::new();
+    let mut in_rules = false;
+    for line in yaml.lines() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indented = line.starts_with(' ') || line.starts_with('\t');
+        if !indented && !trimmed.starts_with('-') {
+            // 顶层 key
+            let key = trimmed.split(':').next().unwrap_or_default().trim().to_ascii_lowercase();
+            if key == "rules" {
+                let after = trimmed.split_once(':').map(|(_, v)| v.trim()).unwrap_or_default();
+                if let Some(inner) = after.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                    for item in split_flow_items(inner) {
+                        if let Some(rule) = parse_rule_text(&item) {
+                            rules.push(rule);
+                        }
+                    }
+                    in_rules = false;
+                } else {
+                    in_rules = true;
+                }
+            } else {
+                in_rules = false;
+            }
+            continue;
+        }
+        if in_rules {
+            if let Some(item) = trimmed.strip_prefix('-') {
+                if item.is_empty() || item.starts_with(' ') || item.starts_with('\t') {
+                    if let Some(rule) = parse_rule_text(item.trim()) {
+                        rules.push(rule);
+                    }
+                }
+            }
+        }
+    }
+    rules
+}
+
+fn split_flow_items(inner: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for ch in inner.chars() {
+        match quote {
+            Some(q) => {
+                current.push(ch);
+                if ch == q {
+                    quote = None;
+                }
+            }
+            None if ch == '\'' || ch == '"' => {
+                quote = Some(ch);
+                current.push(ch);
+            }
+            None if ch == ',' => {
+                items.push(std::mem::take(&mut current));
+            }
+            None => current.push(ch),
+        }
+    }
+    if !current.trim().is_empty() {
+        items.push(current);
+    }
+    items
+}
+
+fn ip_in_cidr(ip: IpAddr, cidr: &str) -> bool {
+    let Some((addr, prefix)) = cidr.trim().split_once('/') else {
+        return cidr.trim().parse::<IpAddr>().is_ok_and(|a| a == ip);
+    };
+    let Ok(network) = addr.trim().parse::<IpAddr>() else {
+        return false;
+    };
+    let Ok(prefix) = prefix.trim().parse::<u32>() else {
+        return false;
+    };
+    match (ip, network) {
+        (IpAddr::V4(ip), IpAddr::V4(net)) => {
+            if prefix > 32 {
+                return false;
+            }
+            let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
+            (u32::from(ip) & mask) == (u32::from(net) & mask)
+        }
+        (IpAddr::V6(ip), IpAddr::V6(net)) => {
+            if prefix > 128 {
+                return false;
+            }
+            let mask = if prefix == 0 { 0 } else { u128::MAX << (128 - prefix) };
+            (u128::from(ip) & mask) == (u128::from(net) & mask)
+        }
+        _ => false,
+    }
+}
+
+fn dst_port_matches(payload: &str, port: u16) -> bool {
+    payload.split('/').any(|part| {
+        let part = part.trim();
+        match part.split_once('-') {
+            Some((lo, hi)) => {
+                let lo = lo.trim().parse::<u16>().unwrap_or(0);
+                let hi = hi.trim().parse::<u16>().unwrap_or(0);
+                lo <= port && port <= hi
+            }
+            None => part.parse::<u16>().is_ok_and(|p| p == port),
+        }
+    })
+}
+
+/// 规则是否带 `no-resolve` 选项（Clash 语法：`IP-CIDR,10.0.0.0/8,DIRECT,no-resolve`，
+/// 选项在目标策略之后；`parse_rule_text` 只保留原文，故从 raw 解析）。
+fn rule_has_no_resolve(rule: &ParsedRule) -> bool {
+    rule.raw
+        .split(',')
+        .skip(3)
+        .any(|part| part.trim().eq_ignore_ascii_case("no-resolve"))
+}
+
+/// 本地规则匹配（纯函数）：顺序匹配可本地判定的子集，无法判定的标注跳过并继续向后。
+pub fn match_rules(
+    rules: &[ParsedRule],
+    host: &str,
+    port: Option<u16>,
+) -> (Option<ParsedRule>, Vec<String>) {
+    let host_lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let ip = host_lower.parse::<IpAddr>().ok();
+    let mut skipped = Vec::new();
+    for rule in rules {
+        let payload = rule.payload.trim();
+        let payload_lower = payload.to_ascii_lowercase();
+        let matched = match rule.rule_type.as_str() {
+            "DOMAIN" => ip.is_none() && host_lower == payload_lower.trim_end_matches('.'),
+            "DOMAIN-SUFFIX" => {
+                let suffix = payload_lower.trim_start_matches('.').trim_end_matches('.');
+                ip.is_none()
+                    && (host_lower == suffix
+                        || host_lower.strip_suffix(suffix).is_some_and(|p| p.ends_with('.')))
+            }
+            "DOMAIN-KEYWORD" => !payload_lower.is_empty() && host_lower.contains(&payload_lower),
+            "IP-CIDR" | "IP-CIDR6" => match ip {
+                Some(addr) => ip_in_cidr(addr, payload),
+                // 域名输入 + 无 no-resolve：引擎会先解析域名再比 CIDR，本地无法判定，
+                // 跳过并标近似；带 no-resolve 时引擎不解析、域名确定不命中。
+                None if rule_has_no_resolve(rule) => false,
+                None => {
+                    skipped.push(rule.raw.clone());
+                    continue;
+                }
+            },
+            "DST-PORT" => match port {
+                Some(p) => dst_port_matches(payload, p),
+                None => {
+                    skipped.push(rule.raw.clone());
+                    continue;
+                }
+            },
+            "MATCH" => true,
+            // GEOIP / GEOSITE / RULE-SET / PROCESS-NAME / DOMAIN-REGEX / AND / OR / NOT 等
+            // 需要引擎内部数据（地理库、规则集、进程归属），本地无法判定。
+            _ => {
+                skipped.push(rule.raw.clone());
+                continue;
+            }
+        };
+        if matched {
+            return (Some(rule.clone()), skipped);
+        }
+    }
+    (None, skipped)
+}
+
+/// 解析域名测试输入：域名或 IP，可带 `:端口`，也接受粘贴的 URL（只取 host）。
+pub fn parse_test_target(input: &str) -> Result<(String, Option<u16>), String> {
+    let mut text = input.trim().to_string();
+    if let Some(idx) = text.find("://") {
+        text = text[idx + 3..].to_string();
+    }
+    if let Some(idx) = text.find(['/', '?', '#']) {
+        text.truncate(idx);
+    }
+    if let Some(idx) = text.rfind('@') {
+        text = text[idx + 1..].to_string();
+    }
+    let (host, port) = if let Some(rest) = text.strip_prefix('[') {
+        let Some(end) = rest.find(']') else {
+            return Err("IPv6 地址应写成 [地址] 或 [地址]:端口".into());
+        };
+        let host = rest[..end].to_string();
+        let port = match rest[end + 1..].strip_prefix(':') {
+            Some(p) => Some(p.parse::<u16>().map_err(|_| "端口应为 0–65535 的数字".to_string())?),
+            None if rest[end + 1..].is_empty() => None,
+            None => return Err("地址格式不对，应为域名、IP 或 主机:端口".into()),
+        };
+        (host, port)
+    } else if text.matches(':').count() == 1 {
+        let (host, port) = text.split_once(':').unwrap();
+        (
+            host.to_string(),
+            Some(port.parse::<u16>().map_err(|_| "端口应为 0–65535 的数字".to_string())?),
+        )
+    } else {
+        (text, None)
+    };
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() || host.len() > 253 || host.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("请输入域名或 IP（可带 :端口）".into());
+    }
+    Ok((host, port))
+}
+
+/// 从 `GET /proxies` 回应顺着策略组当前选择走到节点（纯函数）。
+pub fn resolve_target_chain(root: &Value, target: &str) -> Vec<String> {
+    let mut chain = vec![target.to_string()];
+    let Some(proxies) = root.get("proxies").and_then(Value::as_object) else {
+        return chain;
+    };
+    for _ in 0..MAX_ROUTE_DEPTH {
+        let current = chain.last().cloned().unwrap_or_default();
+        let Some(item) = proxies.get(&current) else { break };
+        if !is_group(item) {
+            break;
+        }
+        let Some(next) = item.get("now").and_then(Value::as_str).filter(|n| !n.is_empty()) else {
+            break;
+        };
+        if chain.iter().any(|seen| seen == next) {
+            break;
+        }
+        chain.push(next.to_string());
+    }
+    chain
+}
+
+/// 域名测试：本地匹配运行配置规则，命中策略组后经 `/proxies` 解析当前节点。
+/// 注意：运行配置含控制器 secret，这里只解析 rules 段，绝不把配置内容带出。
+pub async fn test_domain(data_dir: &Path, target: &str) -> Result<DomainTestResult, String> {
+    let (host, port) = parse_test_target(target)?;
+    let dir = engine_dir(data_dir);
+    // 引擎运行时以实际运行配置为准；未运行时用最新缓存订阅清洗后的规则（避免旧 runtime.yaml 过期）。
+    let yaml = if status(data_dir).running {
+        std::fs::read_to_string(dir.join(RUNTIME_YAML_FILE))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let yaml = if !yaml.is_empty() {
+        yaml
+    } else if let Ok(raw) = std::fs::read_to_string(dir.join(RAW_SUB_FILE)) {
+        // 引擎还没跑过：对缓存订阅做同样的安全清洗后解析 rules（不落盘）。
+        sanitize_clash_subscription(
+            &raw,
+            &SanitizeOptions {
+                socks_port: 17891,
+                controller_port: 19091,
+                controller_secret: "0123456789abcdef0123456789abcdef".into(),
+                allow_ipv6: false,
+            },
+        )?
+        .sanitized_yaml
+    } else {
+        return Err("尚未导入订阅，无法做域名测试；请先导入 Clash/Mihomo 订阅".into());
+    };
+    let rules = parse_rules_yaml(&yaml);
+    if rules.is_empty() {
+        return Err("当前订阅没有可解析的 rules 规则，无法做域名测试".into());
+    }
+    let (matched, skipped) = match_rules(&rules, &host, port);
+    let st = status(data_dir);
+    let mut chain = Vec::new();
+    let mut current_node = None;
+    if let (true, Some(rule)) = (st.running, &matched) {
+        if let Ok((addr, secret)) = controller_endpoint(data_dir) {
+            let fetched = tokio::time::timeout(
+                Duration::from_secs(3),
+                local_api_request(&addr, &secret, "GET", "/proxies", None),
+            )
+            .await;
+            if let Ok(Ok((code, body))) = fetched {
+                if code < 400 {
+                    if let Ok(root) = serde_json::from_slice::<Value>(&body) {
+                        chain = resolve_target_chain(&root, &rule.target);
+                        current_node = chain.last().cloned();
+                    }
+                }
+            }
+        }
+    }
+    Ok(DomainTestResult {
+        target: target.trim().to_string(),
+        host,
+        port,
+        approximate: !skipped.is_empty(),
+        skipped,
+        matched: matched.map(|r| MatchedRule {
+            rule_type: r.rule_type,
+            payload: r.payload,
+            target: r.target,
+            raw: r.raw,
+        }),
+        engine_running: st.running,
+        chain,
+        current_node,
+    })
+}
+
+// ---- supervisor 伴随轮询 ----
+
+/// 伴随轮询任务：引擎运行时每 1s 差分 `GET /connections` 入 store。
+/// 记录关闭时跳过（重新开启后先建基线，不补记关闭期间已存在的连接）；
+/// 轮询失败静默退避（最长 30s），绝不影响引擎主流程。
+async fn run_hits_poller(data_dir: PathBuf, controller_addr: String, secret: String) {
+    let mut prev: Option<HashMap<String, FlowDecision>> = None;
+    let mut was_recording: Option<bool> = None;
+    let mut baseline_pending = false;
+    let mut backoff = HITS_POLL_INTERVAL;
+    loop {
+        tokio::time::sleep(backoff).await;
+        let recording = hits_recording(&data_dir);
+        match (was_recording, recording) {
+            (Some(true), false) => {
+                // 刚关闭：收尾打开中的记录，之后不再采集。
+                with_hits_store(&data_dir, |store| store.finalize_open());
+                prev = None;
+            }
+            (Some(false), true) => baseline_pending = true,
+            _ => {}
+        }
+        was_recording = Some(recording);
+        if !recording {
+            backoff = HITS_POLL_INTERVAL;
+            continue;
+        }
+        let fetched = tokio::time::timeout(
+            HITS_POLL_TIMEOUT,
+            local_api_request(&controller_addr, &secret, "GET", "/connections", None),
+        )
+        .await;
+        let root = match fetched {
+            Ok(Ok((code, body))) if code < 400 => match serde_json::from_slice::<Value>(&body) {
+                Ok(root) => root,
+                Err(_) => {
+                    backoff = (backoff * 2).min(Duration::from_secs(30));
+                    continue;
+                }
+            },
+            _ => {
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+                continue;
+            }
+        };
+        backoff = HITS_POLL_INTERVAL;
+        let (current, diff) = diff_connections(prev.as_ref().unwrap_or(&HashMap::new()), &root, now_ms());
+        prev = Some(current);
+        if baseline_pending {
+            baseline_pending = false;
+            continue;
+        }
+        let store = hits_store(&data_dir);
+        let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
+        sync_hits_store(&data_dir, &mut guard);
+        if !guard.recording {
+            continue;
+        }
+        guard.apply_diff(diff);
+        if guard.dirty && now_ms().saturating_sub(guard.last_persist_ms) >= HITS_PERSIST_INTERVAL_MS {
+            let _ = persist_hits(&data_dir, &mut guard);
+        }
+    }
+}
+
+fn stop_hits_poller(
+    poller: &mut Option<(u64, tokio::task::JoinHandle<()>)>,
+    data_dir: &Path,
+) {
+    if let Some((_, handle)) = poller.take() {
+        handle.abort();
+        // 引擎停止：打开中的记录以最后一次采样收尾并落盘。
+        let store = hits_store(data_dir);
+        let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
+        sync_hits_store(data_dir, &mut guard);
+        guard.finalize_open();
+        if guard.dirty {
+            let _ = persist_hits(data_dir, &mut guard);
+        }
+    }
+}
+
 /// 随 daemon 运行的本地代理引擎监督循环。
 pub async fn run_supervisor(
     data_dir: PathBuf,
@@ -981,10 +2609,13 @@ pub async fn run_supervisor(
     let mut consecutive_crashes: u32 = 0;
     let mut backoff_secs: u64 = 1;
     let mut retry_after: Option<tokio::time::Instant> = None;
+    // R190：命中采集伴随任务，随引擎子进程启停（键为子进程启动时间）。
+    let mut hits_poller: Option<(u64, tokio::task::JoinHandle<()>)> = None;
 
     loop {
         let cfg = load_config(&data_dir).unwrap_or_default();
         if !cfg.enabled {
+            stop_hits_poller(&mut hits_poller, &data_dir);
             if let Some(child) = managed.take() {
                 stop_child(child).await;
             }
@@ -1209,6 +2840,23 @@ pub async fn run_supervisor(
             }
         }
 
+        // R190：命中采集伴随任务与引擎子进程同生共死；子进程重启（新 secret）时换新任务。
+        match &managed {
+            Some(m) if hits_poller.as_ref().is_none_or(|(started, _)| *started != m.started_at_ms) => {
+                stop_hits_poller(&mut hits_poller, &data_dir);
+                if let Some(addr) = load_runtime_state(&data_dir).controller_addr {
+                    let handle = tokio::spawn(run_hits_poller(
+                        data_dir.clone(),
+                        addr,
+                        m.secret.clone(),
+                    ));
+                    hits_poller = Some((m.started_at_ms, handle));
+                }
+            }
+            None => stop_hits_poller(&mut hits_poller, &data_dir),
+            _ => {}
+        }
+
         tokio::select! {
             _ = &mut stop => break,
             _ = notify.notified() => {}
@@ -1216,6 +2864,7 @@ pub async fn run_supervisor(
         }
     }
 
+    stop_hits_poller(&mut hits_poller, &data_dir);
     if let Some(child) = managed.take() {
         stop_child(child).await;
     }
@@ -1727,6 +3376,460 @@ mod tests {
         assert!(!serde_json::to_string(&imported).unwrap().contains("secret-path"));
         assert!(import_subscription_url(dir.path(), None, None).await.unwrap().status.has_subscription);
         server.await.unwrap();
+    }
+
+    fn conn(id: &str, host: &str, rule: &str, payload: &str, chain: &[&str], up: u64, down: u64) -> Value {
+        json!({
+            "id": id,
+            "metadata": { "host": host, "destinationPort": "443", "network": "tcp" },
+            "chains": chain,
+            "rule": rule,
+            "rulePayload": payload,
+            "upload": up,
+            "download": down,
+            "start": "2026-12-16T00:00:00.000Z"
+        })
+    }
+
+    #[test]
+    fn hits_diff_records_new_and_completes_closed() {
+        // covers: R190
+        let first = json!({ "connections": [
+            conn("a", "www.example.com", "DomainSuffix", "example.com", &["香港 01", "节点选择"], 10, 20),
+            conn("b", "cdn.test", "Match", "", &["DIRECT"], 1, 2),
+        ]});
+        let (prev, diff) = diff_connections(&HashMap::new(), &first, 1_000);
+        assert_eq!(diff.new.len(), 2);
+        assert!(diff.updates.is_empty());
+        assert_eq!(diff.new[0].1.rule_type, "DOMAIN-SUFFIX");
+        assert_eq!(diff.new[0].1.host, "www.example.com");
+        // /connections chains 叶子在前，内部 chain 组在前、节点在末端。
+        assert_eq!(diff.new[0].1.chain, ["节点选择", "香港 01"]);
+        assert_eq!(normalize_rule_type("IPCIDR"), "IP-CIDR");
+        assert_eq!(normalize_rule_type("IPCIDR6"), "IP-CIDR6");
+
+        // 第二轮：a 流量增长，b 消失（关闭补全），c 新出现；两次采样间生灭的短连接漏采（采样边界）。
+        let second = json!({ "connections": [
+            conn("a", "www.example.com", "DomainSuffix", "example.com", &["香港 01", "节点选择"], 30, 90),
+            conn("c", "ads.test", "DomainKeyword", "ads", &["REJECT", "广告拦截"], 0, 0),
+        ]});
+        let (_prev, diff) = diff_connections(&prev, &second, 2_000);
+        assert_eq!(diff.new.len(), 1);
+        assert_eq!(diff.new[0].0, "c");
+        let closed: Vec<_> = diff.updates.iter().filter(|u| u.closed).collect();
+        assert_eq!(closed.len(), 1);
+        assert_eq!((closed[0].id.as_str(), closed[0].upload, closed[0].download), ("b", 1, 2));
+        let grown = diff.updates.iter().find(|u| u.id == "a").unwrap();
+        assert_eq!((grown.upload, grown.download, grown.closed), (30, 90, false));
+    }
+
+    #[test]
+    fn hits_store_aggregates_and_caps_ring() {
+        // covers: R190
+        let mut store = HitsStore::new();
+        let first = json!({ "connections": [
+            conn("a", "www.example.com", "DomainSuffix", "example.com", &["香港 01", "节点选择"], 10, 20),
+            conn("b", "www.example.com", "DomainSuffix", "example.com", &["香港 01", "节点选择"], 5, 5),
+            conn("c", "cdn.test", "Match", "", &["DIRECT"], 1, 2),
+            conn("d", "ads.test", "DomainKeyword", "ads", &["REJECT", "广告拦截"], 0, 0),
+        ]});
+        let (prev, diff) = diff_connections(&HashMap::new(), &first, 1_000);
+        store.apply_diff(diff);
+        let second = json!({ "connections": [
+            conn("a", "www.example.com", "DomainSuffix", "example.com", &["香港 01", "节点选择"], 30, 90),
+        ]});
+        let (_prev, diff) = diff_connections(&prev, &second, 2_000);
+        store.apply_diff(diff);
+
+        assert_eq!((store.total, store.direct, store.proxy, store.reject), (4, 1, 2, 1));
+        // 流量只计增量：a 30/90 + b 5/5 + c 1/2。
+        assert_eq!((store.upload, store.download), (36, 97));
+        let rule = store.sorted_rules().into_iter().find(|r| r.payload == "example.com").unwrap();
+        assert_eq!((rule.count, rule.upload, rule.download), (2, 35, 95));
+        assert_eq!(rule.recent_hosts, ["www.example.com"]);
+        let host = sorted_names(&store.hosts).into_iter().find(|h| h.name == "www.example.com").unwrap();
+        assert_eq!(host.count, 2);
+        assert_eq!(sorted_names(&store.groups)[0].name, "节点选择");
+        assert_eq!(sorted_names(&store.nodes).iter().find(|n| n.name == "DIRECT").unwrap().count, 1);
+        // b/c/d 已关闭，a 仍打开。
+        let recent = store.recent(10);
+        assert_eq!(recent.iter().filter(|d| d.closed).count(), 3);
+        store.finalize_open();
+        assert!(store.recent(10).iter().all(|d| d.closed));
+
+        // 环形缓冲上限：聚合保留全部计数，记录只留最近 2000 条。
+        let mut big = HitsStore::new();
+        for i in 0..(HITS_CAPACITY + 5) {
+            big.record_new(
+                format!("id-{i}"),
+                FlowDecision { host: format!("h{i}.test"), chain: vec!["DIRECT".into()], ..Default::default() },
+            );
+        }
+        assert_eq!(big.records.len(), HITS_CAPACITY);
+        assert_eq!(big.total, (HITS_CAPACITY + 5) as u64);
+        assert_eq!(big.recent(1)[0].host, format!("h{}.test", HITS_CAPACITY + 4));
+    }
+
+    #[test]
+    fn hits_persist_restore_clear_and_record_toggle() {
+        // covers: R190
+        let dir = tempfile::tempdir().unwrap();
+        // 模拟 daemon 采集后落盘。
+        {
+            let store = hits_store(dir.path());
+            let mut guard = store.lock().unwrap();
+            guard.record_new(
+                "a".into(),
+                FlowDecision {
+                    at_ms: 1_000,
+                    host: "www.example.com".into(),
+                    port: 443,
+                    network: "tcp".into(),
+                    rule_type: "DOMAIN-SUFFIX".into(),
+                    rule_payload: "example.com".into(),
+                    chain: vec!["节点选择".into(), "香港 01".into()],
+                    upload: 10,
+                    download: 20,
+                    closed: false,
+                },
+            );
+            persist_hits(dir.path(), &mut guard).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(engine_dir(dir.path()).join(HITS_FILE)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // 从落盘快照恢复：聚合保留，打开中的记录视为已关闭。
+        let restored = HitsStore::from_snapshot(load_hits_snapshot(dir.path()).unwrap());
+        assert_eq!(restored.total, 1);
+        assert_eq!(restored.recent(1)[0].host, "www.example.com");
+        assert!(restored.recent(1)[0].closed);
+        assert!(restored.recording);
+
+        // 关闭记录开关持久化；清空后聚合与记录归零且落盘为空快照。
+        assert!(!hits_set_recording(dir.path(), false).unwrap());
+        assert!(!HitsStore::from_snapshot(load_hits_snapshot(dir.path()).unwrap()).recording);
+        hits_clear(dir.path()).unwrap();
+        let cleared = HitsStore::from_snapshot(load_hits_snapshot(dir.path()).unwrap());
+        assert_eq!(cleared.total, 0);
+        assert!(cleared.recent(10).is_empty());
+        assert!(!cleared.recording, "清空不应擅自打开记录开关");
+        assert_eq!(hits_stats_sync(dir.path()).total, 0);
+    }
+
+    #[test]
+    fn hits_persist_adopts_newer_file_generation_instead_of_overwriting() {
+        // covers: R190
+        // 模拟两个进程同目录交错写：daemon 进程 store A 与 CLI 进程 store B。
+        let dir = tempfile::tempdir().unwrap();
+        let decision = |host: &str| FlowDecision {
+            at_ms: 1_000,
+            host: host.into(),
+            port: 443,
+            network: "tcp".into(),
+            rule_type: "MATCH".into(),
+            chain: vec!["DIRECT".into()],
+            ..Default::default()
+        };
+        let mut daemon = HitsStore::new();
+        daemon.record_new("a".into(), decision("a.test"));
+        persist_hits(dir.path(), &mut daemon).unwrap();
+
+        // CLI 进程从落盘快照起步，清空并 bump generation 落盘。
+        let mut cli = HitsStore::from_snapshot(load_hits_snapshot(dir.path()).unwrap());
+        cli.clear();
+        cli.generation = cli.generation.saturating_add(1);
+        persist_hits(dir.path(), &mut cli).unwrap();
+        assert_eq!(load_hits_snapshot(dir.path()).unwrap().total, 0);
+
+        // daemon 不知情地继续记录并落盘：复查发现文件 generation 更新，
+        // 放弃本次写并整表采用文件快照，已清空的记录不被写回。
+        daemon.record_new("b".into(), decision("b.test"));
+        persist_hits(dir.path(), &mut daemon).unwrap();
+        assert_eq!(daemon.total, 0);
+        assert_eq!(daemon.generation, cli.generation);
+        assert_eq!(load_hits_snapshot(dir.path()).unwrap().total, 0);
+
+        // CLI 再关闭记录开关（bump generation）；daemon 旧 generation 落盘同样被放弃，
+        // 开关不被写回开。
+        cli.recording = false;
+        cli.generation = cli.generation.saturating_add(1);
+        persist_hits(dir.path(), &mut cli).unwrap();
+        daemon.record_new("c".into(), decision("c.test"));
+        persist_hits(dir.path(), &mut daemon).unwrap();
+        assert!(!daemon.recording);
+        assert_eq!(daemon.total, 0);
+        assert!(!load_hits_snapshot(dir.path()).unwrap().recording);
+
+        // 原子写 tmp 带 pid 且不留残留文件。
+        let tmp_name = atomic_tmp_path(&engine_dir(dir.path()).join(HITS_FILE));
+        assert!(
+            tmp_name.file_name().unwrap().to_string_lossy().contains(&std::process::id().to_string()),
+            "{tmp_name:?}"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(engine_dir(dir.path()))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn hits_corrupt_snapshot_fails_closed_instead_of_defaulting_recording_on() {
+        // covers: R190
+        // 完全不可解析：开关回落为关，不默认开。
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(engine_dir(dir.path())).unwrap();
+        std::fs::write(engine_dir(dir.path()).join(HITS_FILE), b"{\"recording\": tru").unwrap();
+        assert!(!hits_recording(dir.path()));
+
+        // 开关可读但其余字段损坏：保留可读开关（关）。
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(engine_dir(dir.path())).unwrap();
+        std::fs::write(
+            engine_dir(dir.path()).join(HITS_FILE),
+            br#"{"generation": 7, "recording": false, "records": "broken"}"#,
+        )
+        .unwrap();
+        assert!(!hits_recording(dir.path()));
+        assert_eq!(hits_stats_sync(dir.path()).total, 0);
+
+        // 损坏文件落盘修复：旧 store 记录开、文件开关关（同 generation），
+        // persist 先停记再写出完好快照，不把开关写回开。
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(engine_dir(dir.path())).unwrap();
+        std::fs::write(
+            engine_dir(dir.path()).join(HITS_FILE),
+            br#"{"generation": 0, "recording": false, "records": "broken"}"#,
+        )
+        .unwrap();
+        let mut store = HitsStore::new();
+        assert!(store.recording);
+        persist_hits(dir.path(), &mut store).unwrap();
+        assert!(!store.recording);
+        assert!(!load_hits_snapshot(dir.path()).unwrap().recording);
+
+        // 用户显式重新开启仍可覆盖损坏文件。
+        assert!(hits_set_recording(dir.path(), true).unwrap());
+        assert!(load_hits_snapshot(dir.path()).unwrap().recording);
+    }
+
+    #[test]
+    fn hits_wire_truncates_to_byte_budget() {
+        // covers: R190
+        use nexus_wire::management::{SubscriptionFlow, SubscriptionHits, SubscriptionNameHits, SubscriptionRuleHits};
+        let long = "x".repeat(2_000);
+        let hits = SubscriptionHits {
+            recording: true,
+            total: 500,
+            rules: (0..100)
+                .map(|i| SubscriptionRuleHits {
+                    rule_type: "DOMAIN-SUFFIX".into(),
+                    payload: format!("{i}-{long}"),
+                    count: 1,
+                    upload: 0,
+                    download: 0,
+                    last_at_ms: 1,
+                    recent_hosts: vec![long.clone(); 20],
+                })
+                .collect(),
+            hosts: (0..50)
+                .map(|i| SubscriptionNameHits {
+                    name: format!("{i}-{long}"),
+                    count: 1,
+                    upload: 0,
+                    download: 0,
+                    last_at_ms: 1,
+                })
+                .collect(),
+            groups: Vec::new(),
+            nodes: Vec::new(),
+            recent: (0..500)
+                .map(|i| SubscriptionFlow {
+                    at_ms: i,
+                    host: long.clone(),
+                    port: 443,
+                    network: "tcp".into(),
+                    rule_type: "MATCH".into(),
+                    rule_payload: long.clone(),
+                    chain: vec![long.clone(); 4],
+                    upload: 0,
+                    download: 0,
+                    closed: true,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        assert!(serde_json::to_vec(&hits).unwrap().len() > nexus_wire::MAX_FRAME);
+        let truncated = apply_hits_wire_budget(hits, HITS_WIRE_BUDGET);
+        let encoded = serde_json::to_vec(&truncated).unwrap().len();
+        assert!(encoded <= HITS_WIRE_BUDGET, "JSON 估算 {encoded} 应不超预算 {HITS_WIRE_BUDGET}");
+        assert!(encoded < nexus_wire::MAX_FRAME);
+        // 聚合优先占预算、recent 用余量：两者都被截断但不为空。
+        assert!(!truncated.rules.is_empty() && truncated.rules.len() < 100);
+        assert!(!truncated.recent.is_empty() && truncated.recent.len() < 500);
+        // 小预算下同样不超（只剩标量基座）。
+        let tiny = apply_hits_wire_budget(truncated, 512);
+        assert!(serde_json::to_vec(&tiny).unwrap().len() <= 512);
+    }
+
+    #[test]
+    fn hits_never_hit_rules_subtracts_aggregates() {
+        // covers: R190
+        let all = parse_rules_json(&json!({ "rules": [
+            { "type": "DomainSuffix", "payload": "example.com", "proxy": "节点选择" },
+            { "type": "GeoIP", "payload": "CN", "proxy": "DIRECT" },
+            { "type": "Match", "payload": "", "proxy": "漏网之鱼" },
+        ]}));
+        assert_eq!(all[0].rule_type, "DOMAIN-SUFFIX");
+        assert_eq!(all[1].rule_type, "GEOIP");
+        let agg = vec![RuleHitAgg {
+            rule_type: "DOMAIN-SUFFIX".into(),
+            payload: "Example.COM".into(),
+            count: 3,
+            ..Default::default()
+        }];
+        let never = never_hit_rules(&all, &agg);
+        assert_eq!(never.len(), 2);
+        assert_eq!(never[0].rule_type, "GEOIP");
+        assert_eq!(never[1].rule_type, "MATCH");
+        let merged = merge_all_rules(&all, &agg);
+        assert_eq!(merged[0].count, 3);
+        assert!(!merged[0].never_hit);
+        assert!(merged[1].never_hit);
+    }
+
+    #[test]
+    fn domain_test_matches_rule_subset_and_marks_approximate() {
+        // covers: R190
+        let yaml = "\
+mode: rule
+proxies:
+  - name: 香港 01
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+rules:
+  - DOMAIN,exact.test,DIRECT
+  - DOMAIN-SUFFIX,example.com,节点选择
+  - DOMAIN-KEYWORD,tracker,广告拦截
+  - GEOIP,CN,DIRECT
+  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR6,fd00::/8,DIRECT
+  - DST-PORT,8443,节点选择
+  - RULE-SET,ads,REJECT
+  - MATCH,漏网之鱼
+";
+        let rules = parse_rules_yaml(yaml);
+        assert_eq!(rules.len(), 9);
+        assert_eq!(rules[8].target, "漏网之鱼");
+
+        let (m, skipped) = match_rules(&rules, "www.example.com", Some(443));
+        assert_eq!(m.unwrap().target, "节点选择");
+        assert!(skipped.is_empty(), "命中前没有跳过规则时不标近似：{skipped:?}");
+
+        let (m, _) = match_rules(&rules, "exact.test", None);
+        assert_eq!(m.unwrap().rule_type, "DOMAIN");
+        let (m, _) = match_rules(&rules, "notexact.test", None);
+        assert_eq!(m.unwrap().rule_type, "MATCH");
+
+        // GEOIP/RULE-SET 无法本地判定；IP-CIDR6 无 no-resolve、域名输入需解析后才能
+        // 比 CIDR，同样跳过标注（带 no-resolve 的 IP-CIDR 确定不命中、不算跳过）。
+        // MATCH 仍给出但结果近似。
+        let (m, skipped) = match_rules(&rules, "other.test", Some(443));
+        assert_eq!(m.unwrap().rule_type, "MATCH");
+        assert_eq!(skipped.len(), 3, "{skipped:?}");
+        assert!(skipped[0].contains("GEOIP"));
+        assert!(skipped[1].contains("IP-CIDR6"));
+        assert!(skipped[2].contains("RULE-SET"));
+        assert!(!skipped.iter().any(|s| s.contains("no-resolve")));
+
+        // IP 输入走 CIDR；IPv6 走 IP-CIDR6。
+        let (m, _) = match_rules(&rules, "10.1.2.3", Some(443));
+        assert_eq!(m.unwrap().rule_type, "IP-CIDR");
+        let (m, _) = match_rules(&rules, "fd00::1", Some(443));
+        assert_eq!(m.unwrap().rule_type, "IP-CIDR6");
+        // DST-PORT 需要端口：给了端口命中，没给则跳过标注。
+        let (m, _) = match_rules(&rules, "other.test", Some(8443));
+        assert_eq!(m.unwrap().rule_type, "DST-PORT");
+        let (_m, skipped) = match_rules(&rules, "other.test", None);
+        assert!(skipped.iter().any(|s| s.contains("DST-PORT")));
+
+        assert_eq!(parse_test_target("https://WWW.Example.com/path?q=1").unwrap(), ("www.example.com".into(), None));
+        assert_eq!(parse_test_target("example.com:8443").unwrap(), ("example.com".into(), Some(8443)));
+        assert_eq!(parse_test_target("[fd00::1]:443").unwrap(), ("fd00::1".into(), Some(443)));
+        assert!(parse_test_target("").is_err());
+        assert!(parse_test_target("example.com:notaport").is_err());
+    }
+
+    #[test]
+    fn domain_test_ip_cidr_without_no_resolve_is_approximate_for_domain_input() {
+        // covers: R190
+        // 无 no-resolve：域名输入时引擎会解析后比 CIDR，本地无法判定 → skipped/近似。
+        let rules = parse_rules_yaml(
+            "rules:\n  - IP-CIDR,10.0.0.0/8,DIRECT\n  - IP-CIDR6,fd00::/8,DIRECT\n  - MATCH,漏网之鱼\n",
+        );
+        let (m, skipped) = match_rules(&rules, "www.example.com", Some(443));
+        assert_eq!(m.unwrap().rule_type, "MATCH");
+        assert_eq!(skipped.len(), 2, "{skipped:?}");
+        assert!(skipped[0].contains("IP-CIDR,") && skipped[1].contains("IP-CIDR6"));
+
+        // 带 no-resolve：域名确定不命中，不跳过、不标近似。
+        let rules = parse_rules_yaml(
+            "rules:\n  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve\n  - IP-CIDR6,fd00::/8,DIRECT, no-resolve\n  - MATCH,漏网之鱼\n",
+        );
+        let (m, skipped) = match_rules(&rules, "www.example.com", Some(443));
+        assert_eq!(m.unwrap().rule_type, "MATCH");
+        assert!(skipped.is_empty(), "{skipped:?}");
+
+        // IP 输入不受 no-resolve 影响，两种写法都正常命中 CIDR。
+        for rules in [
+            parse_rules_yaml("rules:\n  - IP-CIDR,10.0.0.0/8,DIRECT\n  - MATCH,漏网之鱼\n"),
+            parse_rules_yaml("rules:\n  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve\n  - MATCH,漏网之鱼\n"),
+        ] {
+            let (m, skipped) = match_rules(&rules, "10.1.2.3", Some(443));
+            assert_eq!(m.unwrap().rule_type, "IP-CIDR");
+            assert!(skipped.is_empty());
+        }
+    }
+
+    #[test]
+    fn parse_connection_cleans_host_path_query_userinfo_and_port() {
+        // covers: R190
+        let host_of = |host: &str| {
+            parse_connection(&conn("x", host, "Match", "", &["DIRECT"], 0, 0), 1_000)
+                .unwrap()
+                .1
+                .host
+        };
+        assert_eq!(host_of("www.example.com/path/to?token=secret"), "www.example.com");
+        assert_eq!(host_of("www.example.com?token=secret"), "www.example.com");
+        assert_eq!(host_of("www.example.com#fragment"), "www.example.com");
+        assert_eq!(host_of("user:pass@www.example.com:443/path?token=secret"), "www.example.com");
+        assert_eq!(host_of("www.example.com:443"), "www.example.com");
+        assert_eq!(host_of("[fd00::1]:443"), "fd00::1");
+        // 裸 IPv6 含冒号，不能在第一个冒号处截断。
+        assert_eq!(host_of("fd00::1"), "fd00::1");
+        assert_eq!(host_of("10.1.2.3:8443"), "10.1.2.3");
+    }
+
+    #[tokio::test]
+    async fn domain_test_without_subscription_errors_clearly() {
+        // covers: R190
+        let dir = tempfile::tempdir().unwrap();
+        let err = test_domain(dir.path(), "example.com").await.unwrap_err();
+        assert!(err.contains("尚未导入订阅"), "{err}");
+        // 导入带 rules 的订阅后（引擎未运行）也能本地测试，节点如实为空。
+        let raw = "proxies:\n  - name: p1\n    type: socks5\n    server: 127.0.0.1\n    port: 1080\nrules:\n  - DOMAIN-SUFFIX,example.com,DIRECT\n  - MATCH,REJECT\n";
+        import_subscription_yaml(dir.path(), raw, None, None).unwrap();
+        let result = test_domain(dir.path(), "www.example.com").await.unwrap();
+        assert_eq!(result.matched.unwrap().target, "DIRECT");
+        assert!(!result.approximate);
+        assert!(!result.engine_running);
+        assert_eq!(result.current_node, None);
     }
 
     #[test]

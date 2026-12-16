@@ -51,7 +51,7 @@ Linux CLI、桌面管理页和 Android 管理页都通过本机控制接口访�
 }
 ```
 
-上例描述目标具备的能力集合。具体动作与协议的组合由目标逐项校验，应用范围改变时以 `PreviewPolicy` 的结果为准。能力状态可返回 `unsupported`、`prerequisite_missing` 或 `permission_required`。共享 UID 无法唯一确认包名时，状态报告归属不确定。有冲突的绑定拒绝应用。管理 UI 直接使用这些原因。
+上例描述目标具备的能力集合。具体动作与协议的组合由目标逐项校验，应用范围改变时以 `PreviewPolicy` 的结果为准。能力状态可返回 `unsupported`、`prerequisite_missing` 或 `permission_required`。`capture_scope` 取值：`vpn_captured_apps`（全量接管且按应用归因）、`vpn_full_capture`（全量接管、未开按应用归因，如内置代理引擎模式）、`fake_ip`（仅 fake-IP 段）、`none`。共享 UID 无法唯一确认包名时，状态报告归属不确定。有冲突的绑定拒绝应用。管理 UI 直接使用这些原因。
 
 ## 3. 日志、连接、流量与延迟
 

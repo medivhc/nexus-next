@@ -21,7 +21,7 @@ pub use service_health::{ServiceHealth, ServiceHealthCheck, ServiceHealthError, 
 /// 规则见 docs/protocol.md。
 pub const WIRE_VERSION: u16 = 19;
 /// 次版本：同一主版本内只增加请求、回应和错误码，已有的编码不变（M7.1）。
-pub const WIRE_MINOR: u16 = 28;
+pub const WIRE_MINOR: u16 = 29;
 /// 单帧上限。超过即视为协议错误。
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -2198,12 +2198,35 @@ pub struct StatusReport {
     pub role: Option<DeviceRole>,
     /// 节点自述的补充（R148）；离线、对方版本较旧或没回应时为 `None`。
     pub profile: Option<NodeProfile>,
+    /// 本机上次与这台设备成功通信的时间（R193）；从没联系上过、或本机时为 `None`。
+    /// 只由本机常驻程序填写，不进节点间协议。注意本机控制通道是 postcard 顺序编码：
+    /// 命令行与常驻程序版本不一致时这条回应可能解码失败，升级后需重启常驻程序
+    /// （同 R148 `profile`；`nexus doctor` 会指出版本不一致）。
+    #[serde(default)]
+    pub last_seen: Option<Timestamp>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListEntry {
     pub report: StatusReport,
     pub is_self: bool,
+}
+
+/// 设备列表排序（R194）：本机第一、在线其次、离线最后。
+/// 组内保持输入的稳定序（名册序），在线状态变化时只跨组移动，组内不引入抖动。
+/// `nexus ls`、管理页设备列表共用这一处逻辑：常驻程序在源头排，
+/// CLI 渲染时再排一次，旧版常驻程序返回的列表也同样有序。
+pub fn sort_list_entries(entries: &mut [ListEntry]) {
+    fn rank(e: &ListEntry) -> u8 {
+        if e.is_self {
+            0
+        } else if e.report.online {
+            1
+        } else {
+            2
+        }
+    }
+    entries.sort_by_key(rank);
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2492,6 +2515,109 @@ mod tests {
             now: Timestamp(1_700_000_000_500),
             roster_version: Some(3),
         })
+    }
+
+    // covers: R193
+    #[test]
+    fn status_report_last_seen_mixed_ctl_versions_fail_loudly() {
+        // 本机控制通道是 postcard 顺序编码：StatusReport 末尾加 last_seen 后，
+        // 新旧命令行/常驻程序混跑时 List 回应解码失败（而不是悄悄错位出垃圾数据），
+        // 升级后重启常驻程序即恢复；节点间协议未动。钉住这个实际行为。
+        #[derive(Serialize)]
+        struct LegacyStatusReport {
+            name: String,
+            node_id: NodeId,
+            info: Option<NodeInfo>,
+            online: bool,
+            rtt_ms: Option<u64>,
+            path: Option<PathKind>,
+            role: Option<nexus_core_proto::roster::DeviceRole>,
+            profile: Option<NodeProfile>,
+        }
+        #[derive(Serialize)]
+        struct LegacyListEntry {
+            report: LegacyStatusReport,
+            is_self: bool,
+        }
+        // CtlResponse::List 的变体序号是 7（Status=0、Paths=1、Upgrade=2、Interfaces=3、
+        // Init=4、JoinCode=5、Membership=6、List=7）；旧格式字节 = 序号 + 条目列表。
+        let legacy_entries = vec![LegacyListEntry {
+            report: LegacyStatusReport {
+                name: "home".into(),
+                node_id: NodeId([1; 32]),
+                info: None,
+                online: false,
+                rtt_ms: None,
+                path: None,
+                role: None,
+                profile: None,
+            },
+            is_self: false,
+        }];
+        let mut bytes = vec![7u8];
+        bytes.extend(postcard::to_allocvec(&legacy_entries).unwrap());
+        assert!(decode_body::<CtlResponse>(&bytes).is_err(), "旧格式 List 不应被新代码静默接受");
+        // 同版本往返正常，last_seen 原样保留。
+        let current = CtlResponse::List(vec![ListEntry {
+            report: StatusReport {
+                name: "home".into(),
+                node_id: NodeId([1; 32]),
+                info: None,
+                online: false,
+                rtt_ms: None,
+                path: None,
+                role: None,
+                profile: None,
+                last_seen: Some(Timestamp(42)),
+            },
+            is_self: false,
+        }]);
+        let frame = encode(&current).unwrap();
+        let mut dec = FrameDecoder::default();
+        dec.push(&frame);
+        assert_eq!(dec.next_frame::<CtlResponse>().unwrap(), Some(current));
+    }
+
+    // covers: R194
+    #[test]
+    fn list_entries_sort_self_then_online_then_offline_stably() {
+        let entry = |name: &str, is_self: bool, online: bool| ListEntry {
+            report: StatusReport {
+                name: name.into(),
+                node_id: NodeId([name.as_bytes()[0]; 32]),
+                info: None,
+                online,
+                rtt_ms: None,
+                path: None,
+                role: None,
+                profile: None,
+                last_seen: None,
+            },
+            is_self,
+        };
+        // 名册序输入：离线、在线、本机、离线、在线。
+        let mut entries = vec![
+            entry("away-1", false, false),
+            entry("home", false, true),
+            entry("laptop", true, true),
+            entry("away-2", false, false),
+            entry("office", false, true),
+        ];
+        sort_list_entries(&mut entries);
+        let names: Vec<&str> = entries.iter().map(|e| e.report.name.as_str()).collect();
+        // 本机第一、在线其次、离线最后；组内保持名册序。
+        assert_eq!(names, ["laptop", "home", "office", "away-1", "away-2"]);
+        // 本机报告离线（未入网等）时仍排第一。
+        let mut entries = vec![entry("home", false, true), entry("laptop", true, false)];
+        sort_list_entries(&mut entries);
+        assert_eq!(entries[0].report.name, "laptop");
+        // 已有序输入不变；空列表与单元素不 panic。
+        sort_list_entries(&mut entries);
+        assert_eq!(entries[0].report.name, "laptop");
+        sort_list_entries(&mut []);
+        let mut single = vec![entry("only", false, false)];
+        sort_list_entries(&mut single);
+        assert_eq!(single[0].report.name, "only");
     }
 
     #[test]

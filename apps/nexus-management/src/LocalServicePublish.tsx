@@ -4,11 +4,17 @@ import { errorText, query } from "./api";
 import { Response, useRequest } from "./shared/request";
 
 type Registration = Awaited<ReturnType<typeof registrations>>["services"][number];
-const registrations = () => query("local_service_registrations", {});
+// R192 起面板在设备页常驻挂载（不依赖选中本机）：登记读取的异常响应必须
+// 落到本面板的错误状态，不能在渲染时抛错把整棵管理界面卸载（侧栏一并消失）。
+const registrations = async () => {
+  const result = await query("local_service_registrations", {});
+  if (!Array.isArray(result?.services)) throw new Error("本机服务登记读取结果格式异常，请刷新重试。");
+  return result;
+};
 
 type Draft = { name: string; port: number; protocol: "tcp" | "http" };
 
-export function LocalServicePublish({ onPublished }: { onPublished: () => void }) {
+export function LocalServicePublish({ onPublished, selfName }: { onPublished: () => void; selfName?: string }) {
   const [draft, setDraft] = useState<Draft>();
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
@@ -76,6 +82,7 @@ export function LocalServicePublish({ onPublished }: { onPublished: () => void }
   return <section className="panel" aria-label="发布本机服务">
     <h2>发布本机服务</h2>
     <p className="muted">只登记 127.0.0.1 上的应用。获现有网络规则授权的设备可访问；不会创建公网分享。仅发布你确认要提供给这些设备的端口。</p>
+    <p className="muted">例如把手机无线调试的 ADB 端口以 TCP 发布为服务名 adb 后，其它设备先运行 <code>nexus connect {selfName ?? "<本机名>"}/adb --listen 127.0.0.1:15555</code>（保持前台运行），再 <code>adb connect 127.0.0.1:15555</code>。注意：发布 ADB 端口意味着获授权设备可以调试本机，请只在需要时发布；无线调试端口每次重新开启都会变化，端口变化后需要重新发布。</p>
     <form className="actions rule-form" onSubmit={prepare}>
       <label className="field">服务名<input name="name" required maxLength={63} disabled={!!draft || !!removal || busy} /></label>
       <label className="field">本机端口<input name="port" type="number" min={1} max={65535} required disabled={!!draft || !!removal || busy} /></label>

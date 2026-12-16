@@ -21,22 +21,95 @@ use crate::ctl_endpoint::{self, BoxedCtlStream, CtlKind};
 pub use crate::linux_management::ServiceBinding as ManagedServiceBinding;
 
 /// 命令行参数对应的传输设置。`relay` 可以给多个：多于一个时是中继候选池（R127），iroh 选 home relay，
-/// Nexus 在它故障时切换。
-pub fn transport_config(local_only: bool, relay: &[String], no_discovery: bool) -> Config {
+/// Nexus 在它故障时切换。`default`（公共中继）可以和自建地址混写：展开为公共中继地址并入池子，
+/// 公共中继只作后备、自建优先（R182）。`disabled` 只能单独用，混写报错——
+/// 它和别的候选同时出现时意图不明，静默丢弃任何一边都会误导。
+pub fn transport_config(local_only: bool, relay: &[String], no_discovery: bool) -> Result<Config, String> {
     if local_only {
-        return Config::local_only();
+        return Ok(Config::local_only());
     }
-    let relay = match relay {
-        [] => Relay::Default,
-        [one] => match one.as_str() {
-            "default" => Relay::Default,
-            "disabled" => Relay::Disabled,
-            url => Relay::Custom(url.to_string()),
-        },
-        many => Relay::Pool(many.iter().filter(|u| *u != "default" && *u != "disabled").cloned().collect()),
-    };
+    let relay = parse_relay(relay)?;
     let rendezvous = (!no_discovery).then(|| nexus_fabric_iroh::rendezvous::DEFAULT_URL.to_string());
-    Config { relay, discovery: !no_discovery, bind: None, direct: true, scheduling: true, rendezvous }
+    Ok(Config { relay, discovery: !no_discovery, bind: None, direct: true, scheduling: true, rendezvous, allow_virtual_direct: false })
+}
+
+fn parse_relay(relay: &[String]) -> Result<Relay, String> {
+    // 先去重：重复写同一个候选（包括 disabled）是脚本叠加参数的常见形态，容忍。
+    let mut values: Vec<&str> = Vec::new();
+    for u in relay {
+        if !values.contains(&u.as_str()) {
+            values.push(u.as_str());
+        }
+    }
+    if values.contains(&"disabled") {
+        return if values.len() == 1 {
+            Ok(Relay::Disabled)
+        } else {
+            Err("--relay disabled 不能和别的候选混写：要么不用中继，要么给出候选".to_string())
+        };
+    }
+    let saw_default = values.contains(&"default");
+    let mut pool: Vec<String> = Vec::new();
+    for u in &values {
+        if *u == "default" {
+            for public in nexus_fabric_iroh::public_relay_urls() {
+                if !pool.contains(&public) {
+                    pool.push(public);
+                }
+            }
+        } else if saw_default && nexus_fabric_iroh::canonical_public_relay(u).is_some() {
+            // 手写的公共中继地址（无尾点等价形式）已包含在 default 展开里，不重复进池。
+            continue;
+        } else if !pool.contains(&u.to_string()) {
+            pool.push(u.to_string());
+        }
+    }
+    let only_default = values.iter().all(|u| *u == "default");
+    Ok(match pool.len() {
+        // 没给、或只给了 default：纯公共中继，和从前一样走 RelayMode::Default。
+        0 => Relay::Default,
+        1 if !saw_default => Relay::Custom(pool.pop().unwrap()),
+        _ if only_default => Relay::Default,
+        _ => Relay::Pool(pool),
+    })
+}
+
+/// `--rendezvous` 可以给多个（R130）：第一个是主碰头服务，其余是额外的；
+/// `default` 展开为公共碰头服务，可以和自建混写，短码发布到全部、查询任意一个。
+/// 没给时返回 `None`（调用方保留按发现开关定的默认值）。`disabled` 只能单独用，混写报错。
+/// 解析结果：外层 `None` 表示没给；内层是（主碰头服务，其余候选），主为 `None` 表示禁用。
+pub type RendezvousCandidates = Option<(Option<String>, Vec<String>)>;
+
+pub fn parse_rendezvous(values: &[String]) -> Result<RendezvousCandidates, String> {
+    if values.is_empty() {
+        return Ok(None);
+    }
+    let mut deduped: Vec<&str> = Vec::new();
+    for v in values {
+        if !deduped.contains(&v.as_str()) {
+            deduped.push(v.as_str());
+        }
+    }
+    if deduped.contains(&"disabled") {
+        return if deduped.len() == 1 {
+            Ok(Some((None, Vec::new())))
+        } else {
+            Err("--rendezvous disabled 不能和别的候选混写：要么不用碰头服务，要么给出候选".to_string())
+        };
+    }
+    let mut urls: Vec<String> = Vec::new();
+    for v in &deduped {
+        let url = if *v == "default" {
+            nexus_fabric_iroh::rendezvous::DEFAULT_URL.to_string()
+        } else {
+            v.to_string()
+        };
+        if !urls.contains(&url) {
+            urls.push(url);
+        }
+    }
+    let mut iter = urls.into_iter();
+    Ok(Some((iter.next(), iter.collect())))
 }
 
 /// `--tun-net`：网段的起点加前缀。
@@ -186,6 +259,9 @@ async fn run_inner(
         "relay": format!("{:?}", config.relay),
         "discovery": config.discovery,
         "direct": config.direct,
+        "virtual_direct": config.allow_virtual_direct,
+        // 本平台是否判定虚拟网卡（R189）：Windows 暂不判定，开关在那里是空操作，日志里要看得出。
+        "virtual_direct_supported": cfg!(any(target_os = "linux", target_os = "android", target_os = "macos")),
         "rendezvous": config.rendezvous.is_some(),
         "tun": tun.is_some(),
     });
@@ -297,11 +373,27 @@ async fn run_inner(
         )?;
         Some(platform.unwrap_or(local))
     };
-    if let Some(platform) = platform {
-        node.set_managed_platform(platform);
-        node.reconcile_managed_capture_startup()
-            .map_err(|error| io::Error::other(error.message))?;
-    }
+    // R190：远程 `manage hits` 的数据提供者——runtime 不知道 data_dir，由 daemon 注入
+    // 直读本机 proxy-engine/hits.json 快照的读取函数（同进程时为 supervisor 的最新数据）。
+    let hits_dir = data_dir.to_path_buf();
+    let platform = platform
+        .unwrap_or_else(|| {
+            ManagedPlatform::new(
+                nexus_runtime::node_management::ManagedPlatformSnapshot::default,
+                |_| {
+                    Err(nexus_wire::WireError::new(
+                        nexus_wire::ErrorCode::InvalidState,
+                        "目标设备没有启用应用流量接管",
+                    ))
+                },
+            )
+        })
+        .with_subscription_hits(move |limit| {
+            crate::proxy_engine::subscription_hits_wire(&hits_dir, limit)
+        });
+    node.set_managed_platform(platform);
+    node.reconcile_managed_capture_startup()
+        .map_err(|error| io::Error::other(error.message))?;
 
     // 虚拟网卡先于控制套接字：控制套接字出现时完整节点已经可用。
     // 名字解析配置（macOS、Windows）在常驻程序正常退出时撤掉：守卫活到本函数结束。
@@ -938,5 +1030,85 @@ mod ctl_close_tests {
         tokio::time::sleep(HELLO_TIMEOUT + Duration::from_secs(1)).await;
         assert!(serving.is_finished());
     }
+
 }
 
+#[cfg(test)]
+mod mix_tests {
+    use super::*;
+
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    // covers: R127
+    #[test]
+    fn relay_default_and_custom_can_mix() {
+        let public = nexus_fabric_iroh::public_relay_urls();
+        assert!(!public.is_empty());
+        // 纯公共：没给、只给 default 都还是 Relay::Default。
+        assert_eq!(parse_relay(&[]).unwrap(), Relay::Default);
+        assert_eq!(parse_relay(&strings(&["default"])).unwrap(), Relay::Default);
+        assert_eq!(parse_relay(&strings(&["default", "default"])).unwrap(), Relay::Default);
+        // 纯自建：一个是 Custom，多个是池。
+        assert_eq!(
+            parse_relay(&strings(&["https://relay-a.example"])).unwrap(),
+            Relay::Custom("https://relay-a.example".to_string())
+        );
+        assert_eq!(
+            parse_relay(&strings(&["https://relay-a.example", "https://relay-b.example"])).unwrap(),
+            Relay::Pool(strings(&["https://relay-a.example", "https://relay-b.example"]))
+        );
+        // 混用：default 展开为公共中继并入池子，书写顺序保留、去重。
+        let Relay::Pool(pool) = parse_relay(&strings(&["default", "https://relay-a.example"])).unwrap() else {
+            panic!("混用应当是候选池");
+        };
+        assert_eq!(&pool[..public.len()], &public[..]);
+        assert_eq!(pool.last().map(String::as_str), Some("https://relay-a.example"));
+        let Relay::Pool(pool) = parse_relay(&strings(&["https://relay-a.example", "default", "https://relay-a.example"])).unwrap() else {
+            panic!("混用应当是候选池");
+        };
+        assert_eq!(pool.first().map(String::as_str), Some("https://relay-a.example"));
+        assert_eq!(pool.len(), public.len() + 1, "重复的自建地址只留一个");
+        // disabled 只能单独用；重复写同一个 disabled 容忍。
+        assert_eq!(parse_relay(&strings(&["disabled"])).unwrap(), Relay::Disabled);
+        assert_eq!(parse_relay(&strings(&["disabled", "disabled"])).unwrap(), Relay::Disabled);
+        assert!(parse_relay(&strings(&["disabled", "https://relay-a.example"])).is_err());
+        assert!(parse_relay(&strings(&["default", "disabled"])).is_err());
+        // 手写公共地址与 default 混写不重复进池。
+        let Relay::Pool(pool) =
+            parse_relay(&strings(&["default", "https://use1-1.relay.n0.iroh.link", "https://relay-a.example"])).unwrap()
+        else {
+            panic!("混用应当是候选池");
+        };
+        assert_eq!(pool.len(), public.len() + 1);
+    }
+
+    // covers: R130
+    #[test]
+    fn rendezvous_default_and_custom_can_mix() {
+        let public = nexus_fabric_iroh::rendezvous::DEFAULT_URL.to_string();
+        // 没给：保留调用方的默认值。
+        assert_eq!(parse_rendezvous(&[]).unwrap(), None);
+        // 纯公共 / 纯自建。
+        assert_eq!(parse_rendezvous(&strings(&["default"])).unwrap(), Some((Some(public.clone()), Vec::new())));
+        assert_eq!(
+            parse_rendezvous(&strings(&["https://pkarr.example"])).unwrap(),
+            Some((Some("https://pkarr.example".to_string()), Vec::new()))
+        );
+        // 混用：全部保留，第一个是主碰头服务。
+        assert_eq!(
+            parse_rendezvous(&strings(&["default", "https://pkarr.example"])).unwrap(),
+            Some((Some(public.clone()), strings(&["https://pkarr.example"])))
+        );
+        assert_eq!(
+            parse_rendezvous(&strings(&["https://pkarr.example", "default"])).unwrap(),
+            Some((Some("https://pkarr.example".to_string()), vec![public]))
+        );
+        // disabled 只能单独用；重复写同一个 disabled 容忍。
+        assert_eq!(parse_rendezvous(&strings(&["disabled"])).unwrap(), Some((None, Vec::new())));
+        assert_eq!(parse_rendezvous(&strings(&["disabled", "disabled"])).unwrap(), Some((None, Vec::new())));
+        assert!(parse_rendezvous(&strings(&["disabled", "default"])).is_err());
+        assert!(parse_rendezvous(&strings(&["https://pkarr.example", "disabled"])).is_err());
+    }
+}

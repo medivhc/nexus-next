@@ -184,6 +184,19 @@ pub enum Request {
         url: Option<String>,
         timeout_ms: Option<u32>,
     },
+    /// R190：订阅命中最近决策（采样）。
+    ProxyEngineHits {
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+    /// R190：订阅命中聚合 + 从未命中规则。
+    ProxyEngineStats {},
+    /// R190：域名测试（本地规则匹配 + 当前节点）。
+    ProxyEngineTest { target: String },
+    /// R190：清空命中记录与聚合。
+    ProxyEngineHitsClear {},
+    /// R190：开/关命中记录。
+    ProxyEngineHitsRecord { recording: bool },
     ConnectivityDoctor { node: Option<String> },
     ConnectivityGatewayStatus {},
     ConnectivityGatewaySet { on: bool },
@@ -363,6 +376,30 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
                 .await
                 .map_err(|msg| Error::new("proxy_engine", msg))?;
             return Ok(json!({ "target": target, "is_group": is_group, "result": delay }));
+        }
+        // R190：与 proxy-engine CLI 一致直读 data_dir 落盘快照（同进程时为最新数据）。
+        Request::ProxyEngineHits { limit } => {
+            let view = crate::proxy_engine::hits_recent(data_dir, limit.unwrap_or(50) as usize);
+            return serde_json::to_value(view).map_err(|_| Error::new("internal", "无法编码订阅命中记录"));
+        }
+        Request::ProxyEngineStats {} => {
+            let view = crate::proxy_engine::hits_stats(data_dir).await;
+            return serde_json::to_value(view).map_err(|_| Error::new("internal", "无法编码订阅命中统计"));
+        }
+        Request::ProxyEngineTest { target } => {
+            let result = crate::proxy_engine::test_domain(data_dir, &target)
+                .await
+                .map_err(|msg| Error::new("proxy_engine", msg))?;
+            return serde_json::to_value(result).map_err(|_| Error::new("internal", "无法编码域名测试结果"));
+        }
+        Request::ProxyEngineHitsClear {} => {
+            crate::proxy_engine::hits_clear(data_dir).map_err(|msg| Error::new("internal", msg))?;
+            return Ok(json!({ "ok": true }));
+        }
+        Request::ProxyEngineHitsRecord { recording } => {
+            let on = crate::proxy_engine::hits_set_recording(data_dir, recording)
+                .map_err(|msg| Error::new("internal", msg))?;
+            return Ok(json!({ "recording": on }));
         }
         Request::TerminalOpen { device, session, cols, rows, create } => {
             return crate::terminal_bridge::hub()
@@ -892,6 +929,11 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
         | Request::ProxyEngineGroups {}
         | Request::ProxyEngineSelect { .. }
         | Request::ProxyEngineDelay { .. }
+        | Request::ProxyEngineHits { .. }
+        | Request::ProxyEngineStats {}
+        | Request::ProxyEngineTest { .. }
+        | Request::ProxyEngineHitsClear {}
+        | Request::ProxyEngineHitsRecord { .. }
         | Request::TerminalOpen { .. }
         | Request::TerminalRead { .. }
         | Request::TerminalInput { .. }

@@ -21,6 +21,12 @@ pub const REACHABILITY_MIN_PERIOD_MS: u64 = 30_000;
 pub const REACHABILITY_TTL_MS: u64 = 90_000;
 /// 转接凭证的最长有效期。
 pub const TRANSIT_CAPABILITY_MAX_TTL_MS: u64 = 15 * 60_000;
+/// 转接凭证 `issued_at` 的时钟容差（R195）：签发节点（转接节点）与校验方（发起方）
+/// 是两台机器，时钟可以差一点。实测远端节点比发起方快约 0.85 秒时，零容差校验会把
+/// 刚签发的凭证判为「尚未生效」，发起方永远连不上。30 秒与 agent 凭据
+/// `authz::CERT_NOT_BEFORE_SKEW_MS` 的既有取值一致，足够覆盖 NTP 校准范围内的偏移，
+/// 又只占凭证最长有效期（15 分钟）的 1/30。只放宽生效侧，过期侧不放宽（见 `verify`）。
+pub const TRANSIT_CAPABILITY_CLOCK_LEEWAY_MS: u64 = 30_000;
 /// 每类候选的上限：防止一份配置撑爆 RelayMap 和探测预算。
 pub const MAX_CANDIDATES: usize = 32;
 
@@ -430,10 +436,17 @@ impl SignedTransitCapability {
         if c.not_after.millis_since(c.issued_at) > TRANSIT_CAPABILITY_MAX_TTL_MS {
             return Err(TransitCapabilityError::TooLong);
         }
-        if now < c.issued_at {
+        // 生效侧给时钟容差（R195）：签发节点的时钟比本机快时，刚签发的凭证
+        // issued_at 在本机看来还在未来。凭证是转接节点响应本次请求当场签发的，
+        // 容差内提前接受不等于在授权决定之前放行。
+        if now.0.saturating_add(TRANSIT_CAPABILITY_CLOCK_LEEWAY_MS) < c.issued_at.0 {
             return Err(TransitCapabilityError::NotYetValid);
         }
-        if now >= c.not_after {
+        // 过期侧不给容差（与 agent 凭据 not_before 放宽、not_after 严格的既有做法一致）：
+        // 凭证签发后立即校验、默认有效期 10 分钟，校验方时钟偏快几十秒不会让新凭证
+        // 误判过期；给过期侧容差只会把凭证的可用窗口延长到签发方意图之外。
+        // not_after <= issued_at 的空窗口也在这里拒绝：生效侧容差下它否则可能被接受。
+        if c.not_after <= c.issued_at || now >= c.not_after {
             return Err(TransitCapabilityError::Expired);
         }
         Ok(c)
@@ -626,6 +639,52 @@ mod tests {
         assert_eq!(forged.verify(&root().public(), Timestamp(2_000)), Err(TransitCapabilityError::BadSignature));
         let long = TransitCapability { not_after: Timestamp(1_000 + TRANSIT_CAPABILITY_MAX_TTL_MS + 1), ..cap }.sign(&b);
         assert_eq!(long.verify(&root().public(), Timestamp(2_000)), Err(TransitCapabilityError::TooLong));
+    }
+
+    // covers: R195
+    #[test]
+    fn transit_capability_tolerates_issuer_clock_ahead_within_leeway() {
+        // 虚拟时间：校验方 now 固定，签发方时钟相对偏移只体现在 issued_at 上。
+        let b = SecretKey::from_seed([3; 32]);
+        let now = Timestamp(1_000_000);
+        let signed_at = |issued_at: u64, not_after: u64| {
+            TransitCapability {
+                network_root: root().public(),
+                requester: NodeId([4; 32]),
+                target: NodeId([5; 32]),
+                transit: NodeId(b.public().0),
+                issued_at: Timestamp(issued_at),
+                not_after: Timestamp(not_after),
+                nonce: [9; 16],
+                limits: TransitLimits::default(),
+            }
+            .sign(&b)
+        };
+        let ttl = 600_000; // 默认 10 分钟
+        // 实测形态：签发方快约 0.85 秒，凭证回到校验方时 issued_at 还在未来。
+        assert!(signed_at(now.0 + 850, now.0 + 850 + ttl).verify(&root().public(), now).is_ok());
+        // 数秒偏移、容差边界内（含恰好等于容差）都通过。
+        assert!(signed_at(now.0 + 1_000, now.0 + 1_000 + ttl).verify(&root().public(), now).is_ok());
+        let edge = now.0 + TRANSIT_CAPABILITY_CLOCK_LEEWAY_MS;
+        assert!(signed_at(edge, edge + ttl).verify(&root().public(), now).is_ok());
+        // 超出容差 1 毫秒仍拒绝：容差不是无限放行未来凭证。
+        assert_eq!(
+            signed_at(edge + 1, edge + 1 + ttl).verify(&root().public(), now),
+            Err(TransitCapabilityError::NotYetValid)
+        );
+        // 过期侧不给容差：not_after 恰到、或刚过（容差内）都算过期。
+        assert_eq!(signed_at(now.0 - ttl, now.0).verify(&root().public(), now), Err(TransitCapabilityError::Expired));
+        assert_eq!(
+            signed_at(now.0 - ttl, now.0 - TRANSIT_CAPABILITY_CLOCK_LEEWAY_MS).verify(&root().public(), now),
+            Err(TransitCapabilityError::Expired)
+        );
+        // 过期边界前 1 毫秒仍有效。
+        assert!(signed_at(now.0 + 1 - ttl, now.0 + 1).verify(&root().public(), now).is_ok());
+        // 空窗口（not_after <= issued_at）不因生效侧容差被接受。
+        assert_eq!(
+            signed_at(now.0 + 10_000, now.0 + 5_000).verify(&root().public(), now),
+            Err(TransitCapabilityError::Expired)
+        );
     }
 
     #[test]

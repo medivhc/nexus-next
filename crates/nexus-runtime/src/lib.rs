@@ -395,6 +395,10 @@ const KEY_HTTP_RULES: &str = "http_rules";
 const KEY_EXIT: &str = "exit";
 /// 用户对网络接口是否计费的设置（M5.2）：接口名 → 是否计费。
 const KEY_METERED: &str = "metered-v1";
+/// 每台对端上次与本机成功通信的时间（R193）：`Vec<(NodeId, Timestamp)>`。
+const KEY_LAST_SEEN: &str = "last-seen-v1";
+/// 最后在线时间最多多久落盘一次：显示只到分钟粒度，不必每次通信都写盘。
+const LAST_SEEN_PERSIST_EVERY_MS: u64 = 60_000;
 /// 多长时间重新查看一次本机的网络接口（地址和计费的接口可能变了）。
 const INTERFACES_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -807,6 +811,12 @@ pub struct Node<T, S: System> {
     metered: RefCell<BTreeMap<String, bool>>,
     /// 每台对端上一次探测是否在线：变化时记诊断事件（R174）。
     peer_online: RefCell<HashMap<NodeId, bool>>,
+    /// 每台对端上次与本机成功通信的时间（R193），持久化在数据目录；
+    /// `nexus ls` 据此给离线设备标「最后在线 …前」。只记名册内的设备。
+    last_seen: RefCell<BTreeMap<NodeId, Timestamp>>,
+    /// 上次把 `last_seen` 落盘的时间（R193）：节流的比较基准，必须与内存记录值解耦，
+    /// 否则持续通信（间隔 <60 秒）时记录永远不落盘。
+    last_seen_persisted_at: Cell<Option<Timestamp>>,
     /// 出口可以连本机网卡上的地址（只用于在一台机器上跑多个节点的测试，见 `nexus daemon` 的
     /// `NEXUS_EXIT_TO_OWN_ADDRESSES`）。回环和链路本地地址始终不连。
     exit_to_own_addresses: Cell<bool>,
@@ -877,6 +887,17 @@ impl<T: Transport, S: System> Node<T, S> {
         let shares = RefCell::new(share::ShareStore::load(&system)?);
         let vault = RefCell::new(vault::VaultStore::load(&system)?);
         let metered = RefCell::new(load(&system, KEY_METERED)?.unwrap_or_default());
+        // 最后在线（R193）：文件损坏不该让常驻程序起不来，丢弃重记即可；
+        // 已不在名册里的设备记录启动时就清掉，不等下一次通信。
+        let last_seen = RefCell::new(
+            load::<_, Vec<(NodeId, Timestamp)>>(&system, KEY_LAST_SEEN)
+                .ok()
+                .flatten()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|(id, _)| trust.roster.as_ref().is_none_or(|s| s.roster.device(*id).is_some()))
+                .collect(),
+        );
         let approvals = RefCell::new(approval::ApprovalState::load(&system)?);
         let exit_policy = RefCell::new(exit_policy::ExitPolicyState::from_config(managed_policy.exit_config()));
         let enrollment = RefCell::new(enrollment::EnrollmentState::load(&system)?);
@@ -924,6 +945,8 @@ impl<T: Transport, S: System> Node<T, S> {
             vault,
             metered,
             peer_online: RefCell::default(),
+            last_seen,
+            last_seen_persisted_at: Cell::new(None),
             exit_to_own_addresses: Cell::new(false),
             tun_tx,
             tun_rx: RefCell::new(Some(tun_rx)),
@@ -1227,6 +1250,10 @@ impl<T: Transport, S: System> Node<T, S> {
             && self.roster().is_some_and(|r| r.device(peer).is_some())
         {
             self.transport.peer_announced(conn);
+        }
+        // 名册内对端发来请求即证明它活着（R193）；访客协议不算。
+        if proto == Proto::Rpc {
+            self.note_contact(peer);
         }
         let dispatch = match proto {
             Proto::Rpc => self.handle_rpc(peer, header, body),
@@ -1737,6 +1764,17 @@ impl<T: Transport, S: System> Node<T, S> {
                 Err(e) => return Err(e),
             };
             drain(&mut stream).await;
+            // 收到回应（哪怕是拒绝）就证明对端活着（R193）。例外是探测本身：
+            // NodeInfo 被拒或对方自称是别的节点时这次不算，免得 ls 显示
+            // 自相矛盾的「离线，最后在线 刚刚」。
+            let identified = match &resp {
+                Response::NodeInfo(info) => info.node_id == to,
+                Response::Error(_) => !matches!(body, Request::NodeInfo),
+                _ => true,
+            };
+            if identified {
+                self.note_contact(to);
+            }
             return Ok((resp, conn.path_kind()));
         }
         unreachable!()
@@ -2716,6 +2754,9 @@ impl<T: Transport, S: System> Node<T, S> {
                 Err(_) if retry_on_replace && self.transport.connection_replaced(to.node_id, &conn) => continue,
                 Err(_) => return Err(timed_out()),
             };
+            // 长流（终端/执行/服务连接）收到回应同样证明对端活着（R193）；
+            // 只记建立时刻，流持续期间不刷新。
+            self.note_contact(to.node_id);
             let path = if observe && matches!(&resp, Response::Ok) { conn.selected_path() } else { (None, None) };
             return Ok((resp, stream, path));
         }
@@ -4732,6 +4773,7 @@ impl<T: Transport, S: System> Node<T, S> {
             path: None,
             role,
             profile: Some(self.node_profile()),
+            last_seen: None,
         }
     }
 
@@ -5111,6 +5153,8 @@ impl<T: Transport, S: System> Node<T, S> {
             path: None,
             role: Some(device.role),
             profile: None,
+            // 探测成功时 request_once 已记过这次通信，这里读到的就是最新值（R193）。
+            last_seen: self.last_seen_of(device.node_id),
         };
         self.note_probe(device, &reply, rtt_ms);
         match reply {
@@ -5167,6 +5211,43 @@ impl<T: Transport, S: System> Node<T, S> {
         }
     }
 
+    /// 记一次与对端的成功通信（R193）：出站请求收到回应、或名册内对端发来请求时调用。
+    /// 只记名册内的设备（网页/加入访客不算）；落盘节流见 `LAST_SEEN_PERSIST_EVERY_MS`。
+    fn note_contact(&self, peer: NodeId) {
+        if peer == self.me() {
+            return;
+        }
+        let Some(roster) = self.roster() else { return };
+        if roster.device(peer).is_none() {
+            return;
+        }
+        let now = self.system.now();
+        {
+            let mut map = self.last_seen.borrow_mut();
+            let old = map.get(&peer).copied();
+            // 时钟回拨时不让记录倒退。
+            if old.is_none_or(|o| now >= o) {
+                map.insert(peer, now);
+            }
+            // 顺手清掉已不在名册里的设备，免得记录无限长。
+            map.retain(|id, _| roster.device(*id).is_some());
+        }
+        if last_seen_should_persist(self.last_seen_persisted_at.get(), now) {
+            let entries: Vec<(NodeId, Timestamp)> = self.last_seen.borrow().iter().map(|(id, at)| (*id, *at)).collect();
+            match save(&self.system, KEY_LAST_SEEN, &entries) {
+                Ok(()) => self.last_seen_persisted_at.set(Some(now)),
+                Err(e) => nexus_fabric::diag::emit(
+                    "last_seen.persist_failed",
+                    nexus_fabric::diag::json!({ "error": e.to_string() }),
+                ),
+            }
+        }
+    }
+
+    fn last_seen_of(&self, peer: NodeId) -> Option<Timestamp> {
+        self.last_seen.borrow().get(&peer).copied()
+    }
+
     async fn remote_status(&self, name_or_id: &str, agent: Option<&AgentCredential>) -> Result<StatusReport, WireError> {
         let device = self.resolve_for(name_or_id, agent)?;
         if device.node_id == self.me() {
@@ -5180,7 +5261,7 @@ impl<T: Transport, S: System> Node<T, S> {
             return vec![ListEntry { report: self.local_status(), is_self: true }];
         };
         let devices = roster.devices.iter().filter(|d| agent.is_none_or(|a| visible(a, &d.name)));
-        let reports = join_all(devices.map(|d| async move {
+        let mut reports = join_all(devices.map(|d| async move {
             if d.node_id == self.me() {
                 return ListEntry { report: self.local_status(), is_self: true };
             }
@@ -5193,10 +5274,14 @@ impl<T: Transport, S: System> Node<T, S> {
                 path: None,
                 role: Some(d.role),
                 profile: None,
+                last_seen: self.last_seen_of(d.node_id),
             });
             ListEntry { report, is_self: false }
         }))
         .await;
+        // R194：本机第一、在线其次、离线最后，组内保持名册序。
+        // ls 与管理页设备列表都从这里取，排序一处实现、两处生效。
+        nexus_wire::sort_list_entries(&mut reports);
         reports
     }
 }
@@ -5205,6 +5290,13 @@ impl<T: Transport, S: System> Node<T, S> {
 /// `ls` 对各设备并发探测，所以整条命令最多比以前多 1.5 秒（对方慢或卡住时），通常只多一个往返。
 const PROFILE_TIMEOUT_MIN: Duration = Duration::from_millis(500);
 const PROFILE_TIMEOUT_MAX: Duration = Duration::from_millis(1500);
+/// 最后在线时间（R193）这次要不要落盘：从没落过盘、或距上次落盘已够久才写。
+/// 基准是上次落盘时间，不是内存里的记录值——后者每次通信都刷新，
+/// 拿它作基准会让持续通信的记录永远不落盘。
+fn last_seen_should_persist(last_persisted: Option<Timestamp>, now: Timestamp) -> bool {
+    last_persisted.is_none_or(|o| now.millis_since(o) >= LAST_SEEN_PERSIST_EVERY_MS)
+}
+
 fn profile_timeout(rtt_ms: u64) -> Duration {
     Duration::from_millis(rtt_ms.saturating_mul(4).saturating_add(300)).clamp(PROFILE_TIMEOUT_MIN, PROFILE_TIMEOUT_MAX)
 }
@@ -5294,6 +5386,8 @@ mod tests {
         store: RefCell<BTreeMap<String, Vec<u8>>>,
         logs: RefCell<BTreeMap<String, Vec<u8>>>,
         fail_route_write: Cell<bool>,
+        /// 测试时钟（毫秒）；默认 0，需要推进时间的测试自己拨。
+        now_ms: Cell<u64>,
     }
 
     #[derive(Clone)]
@@ -5383,7 +5477,7 @@ mod tests {
                 .ok_or_else(|| io::ErrorKind::NotFound.into())
         }
         fn now(&self) -> Timestamp {
-            Timestamp(0)
+            Timestamp(self.0.now_ms.get())
         }
         fn random(&self, bytes: &mut [u8]) {
             bytes.fill(0x42);
@@ -5423,6 +5517,73 @@ mod tests {
         fn spawn_pty(&self, _: &str, _: Size, _: Timestamp) -> io::Result<TestPty> {
             unreachable!()
         }
+    }
+
+    // covers: R193
+    #[test]
+    fn last_seen_records_roster_peers_and_survives_restart() {
+        let state = Rc::new(TestState::default());
+        let node = Node::new(TestTransport::default(), TestSystem(state.clone()), "home").unwrap();
+        node.init(None).unwrap();
+        let peer = NodeId([9; 32]);
+        let stranger = NodeId([7; 32]);
+        // 名册外的设备和本机都不记。
+        node.note_contact(peer);
+        node.note_contact(node.me());
+        assert_eq!(node.last_seen_of(peer), None);
+        let mut roster = node.roster().unwrap();
+        let root = SecretKey::from_seed(node.trust.borrow().root_key.unwrap());
+        roster.devices.push(Device { node_id: peer, name: "phone".into(), role: DeviceRole::Member, added_at: Timestamp(1) });
+        roster.version += 1;
+        let signed = roster.sign(&root);
+        save(&node.system, KEY_ROSTER, &signed).unwrap();
+        node.trust.borrow_mut().roster = Some(signed);
+        node.note_contact(peer);
+        node.note_contact(stranger);
+        // TestSystem 的时钟恒为 0。
+        assert_eq!(node.last_seen_of(peer), Some(Timestamp(0)));
+        assert_eq!(node.last_seen_of(stranger), None);
+        // 重启（同一数据目录新建 Node）后记录还在。
+        let node2 = Node::new(TestTransport::default(), TestSystem(state), "home").unwrap();
+        assert_eq!(node2.last_seen_of(peer), Some(Timestamp(0)));
+    }
+
+    // covers: R193
+    #[test]
+    fn last_seen_persist_throttle() {
+        assert!(last_seen_should_persist(None, Timestamp(0)));
+        assert!(!last_seen_should_persist(Some(Timestamp(1_000)), Timestamp(1_000 + LAST_SEEN_PERSIST_EVERY_MS - 1)));
+        assert!(last_seen_should_persist(Some(Timestamp(1_000)), Timestamp(1_000 + LAST_SEEN_PERSIST_EVERY_MS)));
+        // 时钟回拨不落盘。
+        assert!(!last_seen_should_persist(Some(Timestamp(2_000)), Timestamp(1_000)));
+    }
+
+    // covers: R193
+    #[test]
+    fn last_seen_persists_under_continuous_contact() {
+        // 每 30 秒通信一次：节流基准若错用内存记录值，第一次之后永远不落盘。
+        let state = Rc::new(TestState::default());
+        let node = Node::new(TestTransport::default(), TestSystem(state.clone()), "home").unwrap();
+        node.init(None).unwrap();
+        let peer = NodeId([9; 32]);
+        let mut roster = node.roster().unwrap();
+        let root = SecretKey::from_seed(node.trust.borrow().root_key.unwrap());
+        roster.devices.push(Device { node_id: peer, name: "phone".into(), role: DeviceRole::Member, added_at: Timestamp(1) });
+        roster.version += 1;
+        let signed = roster.sign(&root);
+        save(&node.system, KEY_ROSTER, &signed).unwrap();
+        node.trust.borrow_mut().roster = Some(signed);
+        for t in [0, 30_000, 60_000, 90_000, 120_000] {
+            state.now_ms.set(t);
+            node.note_contact(peer);
+        }
+        // 重启后读到的应是 120 秒那次（或至多旧一分钟），不是第一次的 0。
+        let node2 = Node::new(TestTransport::default(), TestSystem(state.clone()), "home").unwrap();
+        assert_eq!(node2.last_seen_of(peer), Some(Timestamp(120_000)));
+        // 时钟回拨：记录不倒退。
+        state.now_ms.set(10_000);
+        node.note_contact(peer);
+        assert_eq!(node.last_seen_of(peer), Some(Timestamp(120_000)));
     }
 
     // covers: R156

@@ -176,6 +176,8 @@ pub struct TransitInner {
     sock_init: tokio::sync::Mutex<()>,
     /// 本机是否作为转接节点开了 UDP 端口。
     udp_serving: std::sync::atomic::AtomicBool,
+    /// 虚拟网卡地址可作转接候选（R189，默认关）：offer 里的虚拟网段地址不尝试。
+    allow_virtual_direct: std::sync::atomic::AtomicBool,
     /// UDP 会话就绪时唤醒传输层。
     ready_notify: Arc<tokio::sync::Notify>,
     /// endpoint 关闭时触发，所有后台 spawn 任务（run_link、UDP BIND retry、recv_loop）
@@ -209,6 +211,7 @@ impl Transit {
             sock: std::sync::OnceLock::new(),
             sock_init: tokio::sync::Mutex::new(()),
             udp_serving: std::sync::atomic::AtomicBool::new(false),
+            allow_virtual_direct: std::sync::atomic::AtomicBool::new(false),
             ready_notify: Arc::default(),
             shutdown_notify: Arc::default(),
             shutdown_flag: Arc::new(AtomicBool::new(false)),
@@ -228,6 +231,10 @@ impl Transit {
 
     pub fn set_me(&self, me: NodeId) {
         self.lock().me = Some(me);
+    }
+
+    pub fn set_allow_virtual_direct(&self, allow: bool) {
+        self.allow_virtual_direct.store(allow, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn set_members(&self, members: &[NodeId]) {
@@ -536,7 +543,18 @@ impl Transit {
                 }
                 return;
             }
-            let candidates: Vec<SocketAddr> = offer.addrs.iter().copied().filter(|a| a.is_ipv4()).collect();
+            // R189：旧版转接节点公布的虚拟网段地址不尝试（经隧道才够得着）。
+            let nets = if self.allow_virtual_direct.load(std::sync::atomic::Ordering::Relaxed) {
+                Vec::new()
+            } else {
+                crate::metered::virtual_nets(&crate::metered::scan())
+            };
+            let candidates: Vec<SocketAddr> = offer
+                .addrs
+                .iter()
+                .copied()
+                .filter(|a| a.is_ipv4() && !crate::metered::in_virtual_net(a.ip(), &nets))
+                .collect();
             if let Some(old) = s.udp_ep.get_mut(&(via, peer)) {
                 if old.key == offer.session && old.dir == offer.dir {
                     // 同一会话：只更新候选地址（转接节点的公布地址变了）。
