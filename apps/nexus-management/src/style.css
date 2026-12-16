@@ -528,6 +528,18 @@ p {
   align-items: start;
 }
 
+/* R192: 发布面板在 DOM 里位于设备列表之后、详情之前；桌面端列表占左列两行，
+   面板与详情叠进右列。移动端单列时在下方媒体查询里重置为自然顺序。 */
+.device-layout-publish > .device-list {
+  grid-row: 1 / span 2;
+}
+
+.device-layout-publish > .device-publish,
+.device-layout-publish > .detail-layout {
+  grid-column: 2;
+  min-width: 0;
+}
+
 .detail-layout {
   display: grid;
   gap: 16px;
@@ -1307,6 +1319,13 @@ details .field {
   .device-layout,
   .flow-layout {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .device-layout-publish > .device-list,
+  .device-layout-publish > .device-publish,
+  .device-layout-publish > .detail-layout {
+    grid-column: 1;
+    grid-row: auto;
   }
 
   .flow-layout ul {
