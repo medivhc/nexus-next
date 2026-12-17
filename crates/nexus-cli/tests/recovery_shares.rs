@@ -400,3 +400,44 @@ scenario! {
         assert_eq!(role(&w.cli_ok("office", &["ls"]).await, "office"), "admin");
     },
 }
+
+scenario! {
+    name: recovery_shares_takeover_keeps_connectivity_config,
+    covers: "R162, R75, R126, R132",
+    nodes: ["laptop", "home", "office", "nas"],
+    real: (pending "真实后端的 relay add 要探测真实中继"),
+    run: |w: World| async move {
+        network(&w, &["home", "office", "nas"]).await;
+
+        // 非默认连接配置：中继候选 + 显式 disabled 且带 deny 名单的转接策略。
+        w.cli_ok("laptop", &["relay", "add", "https://relay-keep.example.net", "--id", "keep-relay"]).await;
+        w.cli_ok("laptop", &["transit", "policy", "--servers", "disabled"]).await;
+        w.cli_ok("laptop", &["transit", "policy", "--deny", "home"]).await;
+        let before = w.cli_ok("home", &["doctor", "--node", "home"]).await["Doctor"]["config_revision"].as_u64().expect("接管前应有连接配置修订号");
+        assert_eq!(w.cli_ok("home", &["transit", "status"]).await["Transit"]["admin_authorized"], false);
+
+        w.cli_ok("laptop", &["recovery", "shares", "create", "--to", "home,office,nas"]).await;
+        w.take_offline("laptop");
+
+        // office 分片接管并在同一步轮换根。
+        let first = recover_from_shares(&w, "office").await;
+        assert_eq!(first.code, 124, "{}", first.stderr);
+        let id = pending_request(&w, "home", "office").await;
+        w.cli_ok("home", &["recovery", "shares", "release", &id]).await;
+        let done = recover_from_shares(&w, "office").await;
+        assert_eq!(done.code, 0, "{}", done.stderr);
+        assert_eq!(role(&w.cli_ok("office", &["ls"]).await, "office"), "admin");
+
+        // 接管轮换后，连接配置内容保留并以新根重签：修订号递增、候选在、显式策略不翻转。
+        for node in ["office", "home"] {
+            let d = w.cli_ok(node, &["doctor", "--node", node]).await;
+            assert_eq!(d["Doctor"]["config_revision"].as_u64(), Some(before + 1), "{node} 接管后配置修订号应递增：{d}");
+            let relays = w.cli_ok(node, &["relay", "ls"]).await;
+            assert!(
+                relays["Relays"].as_array().unwrap().iter().any(|r| r["id"] == "keep-relay" && r["source"] == "config"),
+                "{node} 接管后中继候选应保留：{relays}"
+            );
+        }
+        assert_eq!(w.cli_ok("home", &["transit", "status"]).await["Transit"]["admin_authorized"], false);
+    },
+}

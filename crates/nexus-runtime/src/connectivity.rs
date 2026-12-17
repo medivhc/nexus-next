@@ -152,6 +152,33 @@ fn freshest_connectivity(
     Ok(best.filter(|b| current.is_none_or(|c| b.config.revision > c.config.revision)))
 }
 
+/// 根轮换时重签连接配置的纯逻辑：内容（候选池、转接策略含 deny 名单）原样保留，
+/// 只换 network_root、递增 revision（不低于已记录的同根冲突修订下限）、
+/// 更新 roster_version 与 issued_at，再以新根签名。
+/// 无配置或旧配置不属于旧根/签名无效时返回 None，不中断轮换。
+fn resign_connectivity(
+    current: Option<&SignedConnectivityConfig>,
+    old_root: &SecretKey,
+    new_root: &SecretKey,
+    roster_version: u64,
+    issued_at: Timestamp,
+    conflict_floor: Option<u64>,
+) -> Result<Option<SignedConnectivityConfig>, WireError> {
+    let Some(current) = current else { return Ok(None) };
+    let Ok(old) = current.verify(&old_root.public()) else { return Ok(None) };
+    let mut config = old.clone();
+    config.revision = config
+        .revision
+        .max(conflict_floor.unwrap_or(0))
+        .checked_add(1)
+        .ok_or_else(|| err(ErrorCode::InvalidInput, "连接配置修订号已到上限"))?;
+    config.network_root = new_root.public();
+    config.roster_version = roster_version;
+    config.issued_at = issued_at;
+    config.validate().map_err(|e| err(ErrorCode::InvalidInput, e.to_string()))?;
+    Ok(Some(config.sign(new_root)))
+}
+
 fn norm_relay_url(u: &str) -> String {
     u.trim_end_matches('/').to_string()
 }
@@ -589,6 +616,27 @@ impl<T: Transport, S: System> Node<T, S> {
         Ok(())
     }
 
+    /// 根轮换（R75）时把现有连接配置内容原样以新根重签（R126）：
+    /// 配置由根签名，换根后旧签名失效；不重签的话全网会静默回落默认策略，
+    /// 管理员显式设的 transit disabled/deny 名单会被默认策略翻转。
+    /// 本机没有配置、或存的配置不属于旧根/签名无效时返回 None：
+    /// 不凭空签发、不中断轮换，保持回落默认的现状。
+    pub(crate) fn resign_connectivity_for_rotation(
+        &self,
+        old_root: &SecretKey,
+        new_root: &SecretKey,
+        roster_version: u64,
+    ) -> Result<Option<SignedConnectivityConfig>, WireError> {
+        resign_connectivity(
+            self.signed_connectivity().as_ref(),
+            old_root,
+            new_root,
+            roster_version,
+            self.system.now(),
+            self.conflicting_config_revision(old_root.public()),
+        )
+    }
+
     /// 管理设备：在当前配置上修改并签发新版本，推送给各设备。
     async fn issue_connectivity(
         &self,
@@ -624,7 +672,7 @@ impl<T: Transport, S: System> Node<T, S> {
         }
     }
 
-    async fn broadcast_connectivity(&self) -> (u32, Vec<String>) {
+    pub(crate) async fn broadcast_connectivity(&self) -> (u32, Vec<String>) {
         let Some(roster) = self.roster() else { return (0, vec![]) };
         let targets: Vec<Device> = roster.devices.into_iter().filter(|d| d.node_id != self.me()).collect();
         let results = join_all(targets.iter().map(|d| async move {
@@ -1744,6 +1792,72 @@ mod tests {
         assert_eq!(freshest_connectivity(Some(&current), [b.clone(), a.clone()], &root.public()), Err(3));
         assert_eq!(freshest_connectivity(Some(&a), [b.clone()], &root.public()), Err(3));
         assert_eq!(freshest_connectivity(Some(&current), [a, b, resolved.clone()], &root.public()), Ok(Some(resolved)));
+    }
+
+    // covers: R75, R126
+    #[test]
+    fn rotation_resigns_connectivity_content_under_new_root() {
+        let old_root = SecretKey::from_seed([41; 32]);
+        let new_root = SecretKey::from_seed([42; 32]);
+        let denied = NodeId([7; 32]);
+        let mut config = ConnectivityConfig::empty(old_root.public(), 3, Timestamp(10));
+        config.revision = 4;
+        config.relay_candidates.push(RelayCandidate {
+            id: "keep-relay".into(),
+            url: "https://relay-keep.example.net".into(),
+            region: Some("sh".into()),
+            scope: RelayScope::Wan,
+            insecure: false,
+            priority: 50,
+            capabilities: vec![RelayCapability::Forward],
+            served_by: None,
+            lan_prefix: None,
+        });
+        config.rendezvous_candidates.push(RendezvousCandidate {
+            id: "keep-pkarr".into(),
+            url: "https://pkarr-keep.example.net".into(),
+            region: None,
+            priority: 0,
+            insecure: false,
+        });
+        config.transit_policy = TransitPolicy { requests_allowed: true, servers: TransitServers::Disabled, denied_servers: vec![denied] };
+        let signed = config.clone().sign(&old_root);
+
+        let resigned = resign_connectivity(Some(&signed), &old_root, &new_root, 9, Timestamp(20), None)
+            .expect("重签不应报错")
+            .expect("有旧根验证通过的配置时应重签");
+        let verified = resigned.verify(&new_root.public()).expect("重签后应属新根");
+        assert_eq!(verified.revision, 5);
+        assert_eq!(verified.network_root, new_root.public());
+        assert_eq!(verified.roster_version, 9);
+        assert_eq!(verified.issued_at, Timestamp(20));
+        assert_eq!(verified.relay_candidates, config.relay_candidates);
+        assert_eq!(verified.rendezvous_candidates, config.rendezvous_candidates);
+        assert_eq!(verified.transit_policy, config.transit_policy);
+        assert!(!verified.transit_policy.server_authorized(denied), "显式 disabled/deny 不得被默认策略翻转");
+        assert!(resigned.verify(&old_root.public()).is_err(), "重签后不应再属旧根");
+
+        // 已记录的同根冲突修订是下限：新修订必须越过它。
+        let resigned = resign_connectivity(Some(&signed), &old_root, &new_root, 9, Timestamp(20), Some(7))
+            .expect("重签不应报错")
+            .expect("应重签");
+        assert_eq!(resigned.config.revision, 8);
+    }
+
+    // covers: R75, R126
+    #[test]
+    fn rotation_without_valid_connectivity_issues_none() {
+        let old_root = SecretKey::from_seed([41; 32]);
+        let new_root = SecretKey::from_seed([42; 32]);
+        // 没有配置：不凭空签发。
+        assert_eq!(resign_connectivity(None, &old_root, &new_root, 9, Timestamp(20), None).expect("不应报错"), None);
+        // 配置不属于旧根：不重签、不中断轮换。
+        let foreign = signed_config(&new_root, 4, 10);
+        assert_eq!(resign_connectivity(Some(&foreign), &old_root, &new_root, 9, Timestamp(20), None).expect("不应报错"), None);
+        // 签名被篡改：同上。
+        let mut forged = signed_config(&old_root, 4, 10);
+        forged.config.revision = 100;
+        assert_eq!(resign_connectivity(Some(&forged), &old_root, &new_root, 9, Timestamp(20), None).expect("不应报错"), None);
     }
 
     #[test]
