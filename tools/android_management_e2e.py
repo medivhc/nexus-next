@@ -583,10 +583,40 @@ def run(args, work):
 
         status = wait_for("界面显示与 CLI 一致的 home 传输类型和链路详情", matching_path, timeout=60)
         device.wait_tap("选择 home/web", lambda value: value == "web" or value.startswith("web HTTP"))
-        # Scroll the service controls above the system navigation area before touching them.
-        device.shell("input", "swipe", 360, 2820, 360, 1620, 450)
         assert "head-health" not in records, "页面读取缓存时不应发送探测请求"
-        device.wait_tap("用户触发服务健康检查", lambda value: value == "检查服务")
+
+        # R192 起设备页在详情前多了「发布本机服务」面板，服务控制更靠下：每次找不到就再往上滑一屏，
+        # 直到按钮离开系统导航区可点（WebView 屏外节点不在 UIAutomator 里）。
+        seen = {}
+
+        def tap_health_check():
+            tree = device.ui()
+            if device.tap(tree, lambda value: value == "检查服务"):
+                return True
+            seen["tree"] = tree
+            # 按实际屏幕高度滑：wm size 不一定生效（CI 上曾是 1864 高），固定的 y=2820 会落在屏外、滑不动。
+            height = 0
+            if tree is not None:
+                for node in tree.iter("node"):
+                    numbers = re.findall(r"\d+", node.get("bounds", ""))
+                    if len(numbers) == 4:
+                        height = max(height, int(numbers[3]))
+            height = height or 1600
+            device.shell("input", "swipe", 360, height * 4 // 5, 360, height * 3 // 10, 450)
+            return False
+
+        try:
+            wait_for("用户触发服务健康检查", tap_health_check, timeout=75)
+        except RuntimeError:
+            # 留下最后一屏可见的按钮与文字（含是否可点），便于定位是屏外、置灰还是页面没到服务详情。
+            tree = seen.get("tree")
+            if tree is not None:
+                for node in tree.iter("node"):
+                    label = (node.get("text") or node.get("content-desc") or "").strip()
+                    if label:
+                        print(f"  界面：{label[:60]!r} enabled={node.get('enabled')} clickable={node.get('clickable')} "
+                              f"bounds={node.get('bounds')}", flush=True)
+            raise
 
         def health_observation():
             health = device.nexus("service", "health", "home/web", check=False)
