@@ -108,6 +108,7 @@ pub struct Cli {
 // 命令行只解析一次，变体大小不重要。
 #[allow(clippy::large_enum_variant)]
 mod service_health;
+mod job_cli;
 mod signed_approval_cli;
 pub mod sensor_cli;
 pub mod push_wake_cli;
@@ -534,6 +535,11 @@ pub enum Cmd {
     Sensor {
         #[command(subcommand)]
         cmd: sensor_cli::SensorCmd,
+    },
+    /// 统一异步任务（R209）：提交、查询、取结果、取消、列出，或作为 worker 领取任务
+    Job {
+        #[command(subcommand)]
+        cmd: job_cli::JobCmd,
     },
     /// 审批与询问的推送唤醒（R136，UnifiedPush）：手机是审批设备时登记推送，App 不在运行时也能被唤醒
     Push {
@@ -2406,6 +2412,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         Cmd::Approval { cmd: ApprovalCmd::Ls { node, json } } => (CtlRequest::ApprovalListV2 { node: node.clone() }, *json),
         Cmd::Approval { cmd: ApprovalCmd::Signer { cmd } } => return signed_approval_cli::run_signer(cmd, ctl, sink).await,
         Cmd::Sensor { cmd } => return sensor_cli::run(cmd, ctl, sink).await,
+        Cmd::Job { cmd } => return job_cli::run(cmd, ctl, stdin, sink).await,
         Cmd::Push { cmd } => return push_wake_cli::run(cmd, ctl, sink).await,
         Cmd::Approval { cmd: ApprovalCmd::Approve { id, node, ttl, sign_key, json } } => {
             let decision = match ttl {
@@ -2651,6 +2658,9 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         | CtlResponse::RecoverySharesStatus(_)
         | CtlResponse::RecoveryShareRequests(_)
         | CtlResponse::RecoverFromShares(_)
+        | CtlResponse::Job(_)
+        | CtlResponse::JobResult { .. }
+        | CtlResponse::Jobs(_)
         | CtlResponse::Drive(_) => {
             return fail(sink, EXIT_INTERNAL, "internal", "常驻程序的回应无法理解")
         }
@@ -4420,6 +4430,7 @@ pub const MCP_REASON_TOOLS: &[&str] = &[
     "phone_capture_photo",
     "phone_record_audio",
     "phone_get_location",
+    "nexus_job_submit",
 ];
 
 fn mcp_tools() -> Value {
@@ -4673,6 +4684,68 @@ fn mcp_tool_list() -> Value {
                 "required": ["rules_yaml"],
             },
         },
+        {
+            "name": "nexus_job_submit",
+            "description": "提交一个异步任务，立即返回 job_id；之后用 nexus_job_status / nexus_job_result 查询。授权复用 svc.connect@<设备>/svc/<能力>。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node": { "type": "string", "description": "任务所在设备；省略时为本机" },
+                    "capability": { "type": "string", "description": "目标能力名（发布的服务名或 worker 能力名）" },
+                    "input": { "type": "string", "description": "任务输入文本（默认空）" },
+                    "idempotency_key": { "type": "string", "description": "可选幂等键：重复提交返回原任务" },
+                    "ttl": { "type": "string", "description": "任务有效期，例如 30m、24h（默认 24h）" },
+                },
+                "required": ["capability"],
+            },
+        },
+        {
+            "name": "nexus_job_status",
+            "description": "查询异步任务的状态、尝试次数与错误。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "job_id": { "type": "string", "description": "任务编号" },
+                    "node": { "type": "string", "description": "任务所在设备；省略时为本机" },
+                },
+                "required": ["job_id"],
+            },
+        },
+        {
+            "name": "nexus_job_result",
+            "description": "取异步任务的结果；成功时返回 result_text（UTF-8）和 result_base64。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "job_id": { "type": "string", "description": "任务编号" },
+                    "node": { "type": "string", "description": "任务所在设备；省略时为本机" },
+                },
+                "required": ["job_id"],
+            },
+        },
+        {
+            "name": "nexus_job_cancel",
+            "description": "取消一个尚未结束的异步任务。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "job_id": { "type": "string", "description": "任务编号" },
+                    "node": { "type": "string", "description": "任务所在设备；省略时为本机" },
+                },
+                "required": ["job_id"],
+            },
+        },
+        {
+            "name": "nexus_job_ls",
+            "description": "列出你的异步任务，可按能力过滤。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node": { "type": "string", "description": "任务所在设备；省略时为本机" },
+                    "capability": { "type": "string", "description": "只看这个能力" },
+                },
+            },
+        },
     ])
 }
 
@@ -4897,6 +4970,45 @@ async fn mcp_call<C: Ctl>(ctl: &C, name: &str, args: &Value) -> (Value, bool) {
             let limit = args.get("limit").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).unwrap_or(20);
             Cmd::Flow { cmd: FlowCmd::Ls { limit, json: true } }
         }
+        "nexus_job_submit" => {
+            let Some(capability) = text("capability") else {
+                return (json!({ "error": "usage", "message": "缺少 capability" }), true);
+            };
+            let node = text("node");
+            let target = match &node {
+                Some(n) => format!("{n}/{capability}"),
+                None => capability,
+            };
+            Cmd::Job {
+                cmd: job_cli::JobCmd::Submit {
+                    target,
+                    input: Some(text("input").unwrap_or_default()),
+                    input_file: None,
+                    idempotency_key: text("idempotency_key"),
+                    ttl: text("ttl").unwrap_or_else(|| "24h".into()),
+                    wait: false,
+                    poll_interval: 1.0,
+                    json: true,
+                },
+            }
+        }
+        "nexus_job_status" => match text("job_id") {
+            Some(job_id) => Cmd::Job { cmd: job_cli::JobCmd::Status { job_id, node: text("node"), json: true } },
+            None => return (json!({ "error": "usage", "message": "缺少 job_id" }), true),
+        },
+        "nexus_job_result" => match text("job_id") {
+            Some(job_id) => Cmd::Job {
+                cmd: job_cli::JobCmd::Result { job_id, node: text("node"), out: None, json: true },
+            },
+            None => return (json!({ "error": "usage", "message": "缺少 job_id" }), true),
+        },
+        "nexus_job_cancel" => match text("job_id") {
+            Some(job_id) => Cmd::Job { cmd: job_cli::JobCmd::Cancel { job_id, node: text("node"), json: true } },
+            None => return (json!({ "error": "usage", "message": "缺少 job_id" }), true),
+        },
+        "nexus_job_ls" => Cmd::Job {
+            cmd: job_cli::JobCmd::Ls { node: text("node"), capability: text("capability"), json: true },
+        },
         "nexus_policy_simulate" => {
             let Some(yaml) = text("rules_yaml") else {
                 return (json!({ "error": "usage", "message": "缺少 rules_yaml" }), true);
