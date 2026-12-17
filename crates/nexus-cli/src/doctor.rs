@@ -90,6 +90,10 @@ pub struct DoctorSnapshot {
     pub diag: Option<DiagSnapshot>,
     /// 本机订阅命中摘要（R190）；不知道本机数据目录（agent/远端入口）时为空，不显示这一项。
     pub subscription_hits: Option<crate::proxy_engine::HitsStatsView>,
+    /// 上次升级是否通过校验（R197）：`Some(false)` 时一直提醒到下一次已校验的升级。
+    pub upgrade_verified: Option<bool>,
+    /// 终端环境里有、已安装服务定义里没有的开关（R199，只有键名）；没有差异时为 `None`。
+    pub env_missing: Option<Vec<String>>,
 }
 
 /// `nexus doctor` 看的连接诊断日志（R174）。
@@ -203,6 +207,25 @@ pub fn evaluate(snap: &DoctorSnapshot) -> DoctorReport {
     checks.extend(snap.supervisor.as_ref().map(check_supervisor));
     checks.extend(snap.diag.as_ref().map(check_recent_drops));
     checks.extend(snap.subscription_hits.as_ref().map(check_subscription_hits));
+    if let Some(missing) = &snap.env_missing {
+        if !missing.is_empty() {
+            checks.push(CheckItem::info(
+                "service-env",
+                format!(
+                    "终端环境设置了 {}，但已安装的服务定义里没有（只列键名，不显示值）；服务化后这些开关会丢失",
+                    missing.join("、")
+                ),
+                "用 nexus daemon install --env KEY=VALUE 重新安装，把开关带进服务定义",
+            ));
+        }
+    }
+    if snap.upgrade_verified == Some(false) {
+        checks.push(CheckItem::warn(
+            "upgrade",
+            "上次升级的二进制没有校验（缺少 SHA256SUMS 或 .sha256 文件，以 --allow-unverified 放行）",
+            "核对发布包来源；到下一次已校验的升级前，这项会一直提醒",
+        ));
+    }
 
     let local_version = local.info.as_ref().map(|i| i.version.as_str()).unwrap_or(snap.cli_version.as_str());
     let joined = local.info.as_ref().and_then(|i| i.roster_version).is_some();
@@ -716,8 +739,21 @@ pub async fn run<C: Ctl, K: Sink>(ctl: &C, json_out: bool, sink: &mut K) -> i32 
         Err(e) => Err(e.to_string()),
     };
 
+    let upgrade_verified = ctl.data_dir().and_then(crate::upgrade::load).and_then(|s| s.verified);
+    // R199：终端环境里有、已安装服务定义里没有的开关（只比较键名）。
+    let env_missing: Option<Vec<String>> = crate::autostart::supervisor().definition.as_ref().and_then(|p| {
+        let have = crate::autostart::definition_env_keys(p);
+        let missing: Vec<String> = ["NEXUS_LOCAL_CONTROL_TCP", "NEXUS_RELAY_PROXY_FROM_ENV"]
+            .into_iter()
+            .filter(|k| std::env::var_os(k).is_some() && !have.iter().any(|h| h == k))
+            .map(String::from)
+            .collect();
+        (!missing.is_empty()).then_some(missing)
+    });
     let snap = match daemon {
         Err(err) => DoctorSnapshot {
+            upgrade_verified: None,
+            env_missing: None,
             cli_version: env!("CARGO_PKG_VERSION").to_string(),
             daemon: Err(err),
             list: None,
@@ -790,6 +826,8 @@ pub async fn run<C: Ctl, K: Sink>(ctl: &C, json_out: bool, sink: &mut K) -> i32 
                 Err(e) => Err(e.to_string()),
             };
                         DoctorSnapshot {
+                upgrade_verified,
+                env_missing,
                 recovery,
                 recovery_shares,
                 push,
@@ -844,6 +882,8 @@ mod tests {
         let local = status_report("laptop", Some("0.1.0"), true, None, None, true);
         let peer = status_report("home", Some("0.1.0"), true, Some(PathKind::Direct), Some(4), true);
         DoctorSnapshot {
+            upgrade_verified: None,
+            env_missing: None,
             cli_version: "0.1.0".into(),
             daemon: Ok(local.clone()),
             list: Some(Ok(vec![
@@ -929,6 +969,8 @@ mod tests {
     #[test]
     fn unreachable_daemon_fails_with_nonzero_exit() {
         let snap = DoctorSnapshot {
+            upgrade_verified: None,
+            env_missing: None,
             cli_version: "0.1.0".into(),
             daemon: Err("connection refused".into()),
             list: None,
@@ -1171,6 +1213,8 @@ mod tests {
     fn unjoined_node_warns_instead_of_failing() {
         let local = status_report("laptop", Some("0.1.0"), true, None, None, false);
         let snap = DoctorSnapshot {
+            upgrade_verified: None,
+            env_missing: None,
             cli_version: "0.1.0".into(),
             daemon: Ok(local.clone()),
             list: Some(Ok(vec![ListEntry { report: local, is_self: true }])),

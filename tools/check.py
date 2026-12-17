@@ -9,7 +9,7 @@
 
 用法：tools/check.py [--self-test] [--no-license]
 """
-# covers: R25
+# covers: R25, R204, R205
 import json
 import pathlib
 import re
@@ -172,6 +172,73 @@ def check_trace(root):
     return errors
 
 
+# 文档计数一致性（R174）：以 FEATURES.md 的 R 集合为唯一权威，按固定语境锚定检查五处计数句。
+DOC_COUNT_SPECS = [
+    ("README.md", r"已登记 \*\*(\d+) 条需求\*\*，其中 \*\*(\d+) 条已实现\*\*"),
+    ("README.md", r"已登记 (\d+) 条，其中 (\d+) 条已实现"),
+    ("FEATURES.md", r"已登记 (\d+) 条需求，其中 (\d+) 条已实现"),
+    ("docs/requirements-matrix.md", r"当前登记 \*\*(\d+) 条需求\*\*，其中 \*\*(\d+) 条已实现\*\*"),
+    ("docs/manual.md", r"已登记 (\d+) 条需求，其中 (\d+) 条已实现"),
+]
+
+
+def check_doc_counts(root):
+    """五处文档的「已登记 N 条，其中 M 条已实现」必须与 FEATURES.md 的解析结果一致。"""
+    reqs = parse_features(root)
+    total = len(reqs)
+    done = sum(1 for v in reqs.values() if v)
+    errors = []
+    for rel, pattern in DOC_COUNT_SPECS:
+        path = root / rel
+        if not path.exists():
+            errors.append(f"{rel}: 找不到文档")
+            continue
+        found = False
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            for m in re.finditer(pattern, line):
+                found = True
+                n, k = int(m.group(1)), int(m.group(2))
+                if n != total:
+                    errors.append(f"{rel}:{lineno} 期望 N={total} 实际 N={n}（需求总数与 FEATURES.md 不一致）")
+                if k != done:
+                    errors.append(f"{rel}:{lineno} 期望 M={done} 实际 M={k}（已实现数与 FEATURES.md 不一致）")
+        if not found:
+            errors.append(f"{rel}: 没有找到计数句（按锚定语境 {pattern} 查找）")
+    feats = root / "FEATURES.md"
+    if feats.exists():
+        found = False
+        for lineno, line in enumerate(feats.read_text(encoding="utf-8").splitlines(), 1):
+            for m in re.finditer(r"本交付实现 \*\*(\d+) 条需求\*\*", line):
+                found = True
+                if int(m.group(1)) != done:
+                    errors.append(f"FEATURES.md:{lineno} 期望 M={done} 实际 M={m.group(1)}（已实现数与 FEATURES.md 不一致）")
+        if not found:
+            errors.append("FEATURES.md: 没有找到「本交付实现 N 条需求」计数句")
+    return errors
+
+
+def check_acceptance_index(root):
+    """验收声明索引（R175）必须与重新生成的结果逐字节一致。"""
+    tools = str(root / "tools")
+    if tools not in sys.path:
+        sys.path.insert(0, tools)
+    import acceptance_index
+    path = root / "docs" / "acceptance-index.md"
+    if not path.exists():
+        return ["docs/acceptance-index.md 不存在：运行 python3 tools/acceptance_index.py 生成"]
+    expected = acceptance_index.render(root)
+    actual = path.read_text(encoding="utf-8")
+    if actual == expected:
+        return []
+    a_lines, e_lines = actual.splitlines(), expected.splitlines()
+    for i in range(max(len(a_lines), len(e_lines))):
+        a = a_lines[i] if i < len(a_lines) else "<缺行>"
+        e = e_lines[i] if i < len(e_lines) else "<多出行>"
+        if a != e:
+            return [f"docs/acceptance-index.md:{i + 1} 与重新生成的结果不一致：运行 python3 tools/acceptance_index.py 更新"]
+    return ["docs/acceptance-index.md 与重新生成的结果不一致：运行 python3 tools/acceptance_index.py 更新"]
+
+
 def license_ok(expr):
     expr = expr.replace("(", " ").replace(")", " ")
     for part in re.split(r"\s+AND\s+", expr.strip()):
@@ -212,6 +279,12 @@ def self_test():
         if (ROOT / "android" / "tests").is_dir():
             shutil.copytree(ROOT / "android" / "tests", tmp / "android" / "tests")
         shutil.copy(ROOT / "FEATURES.md", tmp / "FEATURES.md")
+        shutil.copy(ROOT / "README.md", tmp / "README.md")
+        (tmp / "docs").mkdir(parents=True, exist_ok=True)
+        for rel in ("manual.md", "requirements-matrix.md", "acceptance-index.md"):
+            src = ROOT / "docs" / rel
+            if src.exists():
+                shutil.copy(src, tmp / "docs" / rel)
         return tmp
 
     def expect(label, mutate, check, needle):
@@ -255,6 +328,19 @@ def self_test():
            append("crates/nexus-cli/tests/scenarios.rs", "\n// covers" + ": R" + "999\n"),
            check_trace, "不存在的需求 R" + "999")
 
+    def bump_readme_count(tmp):
+        p = tmp / "README.md"
+        text = p.read_text(encoding="utf-8")
+        total = len(parse_features(tmp))
+        p.write_text(text.replace(f"已登记 **{total} 条需求**", f"已登记 **{total + 1} 条需求**"), encoding="utf-8")
+    expect("文档计数与 FEATURES 不一致", bump_readme_count, check_doc_counts, f"期望 N={len(parse_features(ROOT))}")
+    expect(
+        "验收索引过期",
+        append("FEATURES.md", "\n### R997 自检用需求\n- 状态：待实现\n"),
+        check_acceptance_index,
+        "与重新生成的结果不一致",
+    )
+
     if license_ok("GPL-3.0") or not license_ok("MIT OR Apache-2.0") or license_ok("MIT AND GPL-3.0"):
         failures.append("许可证表达式的判断不正确")
     return failures
@@ -266,10 +352,10 @@ def main():
         failures = self_test()
         for f in failures:
             print(f"自检失败  {f}")
-        print("自检通过：7 类故意制造的违规都被拦住" if not failures else f"自检失败：{len(failures)} 项")
+        print("自检通过：故意制造的违规都被拦住" if not failures else f"自检失败：{len(failures)} 项")
         return 1 if failures else 0
 
-    errors = check_arch(ROOT) + check_trace(ROOT)
+    errors = check_arch(ROOT) + check_trace(ROOT) + check_doc_counts(ROOT) + check_acceptance_index(ROOT)
     if "--no-license" not in args:
         errors += check_licenses(ROOT)
     for e in errors:
@@ -279,7 +365,7 @@ def main():
     if errors:
         print(f"\n检查失败：{len(errors)} 个问题")
         return 1
-    print(f"检查通过：结构约束、需求追溯（{done}/{len(reqs)} 条需求已实现并有测试）、依赖许可证")
+    print(f"检查通过：结构约束、需求追溯（{done}/{len(reqs)} 条需求已实现并有测试）、文档计数与验收索引一致、依赖许可证")
     return 0
 
 

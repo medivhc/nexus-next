@@ -4,6 +4,7 @@
 //! 带着 `NEXUS_EXE` 和 `NEXUS_DATA_DIR`），新版本从标准输入送过去。
 
 use super::{call, doc, exit_for, fail, Ctl, Sink, EXIT_INVALID_INPUT, EXIT_INVALID_STATE, EXIT_TIMED_OUT, EXIT_UNREACHABLE, JSON_SCHEMA};
+use crate::upgrade::Checksum;
 use nexus_wire::{CtlRequest, CtlResponse, ExecEvent, ExecSpec, Input, WireError};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -16,6 +17,8 @@ pub struct Options {
     pub to: Vec<String>,
     pub all: bool,
     pub json: bool,
+    /// 归档包缺少校验文件时也放行（R197）。
+    pub allow_unverified: bool,
 }
 
 const OLD: &str = "[ -n \"$NEXUS_EXE\" ] || { echo '{\"error\":\"version\",\"message\":\"这台设备的 nexus 版本较旧，还不能从别的设备升级：先在它上面运行一次 nexus upgrade --file\"}' >&2; exit 110; }";
@@ -24,11 +27,12 @@ fn status_script() -> String {
     format!("{OLD}\nexec \"$NEXUS_EXE\" upgrade --status --json")
 }
 
-/// `$1`：确认期限；`$2`：`--force` 或空。
+/// `$1`：确认期限；`$2`：`--force` 或空；`$3`：发送端算出的 SHA-256（已校验时，写进旁车）；`$4`：`--allow-unverified` 或空。
 fn push_script() -> String {
     format!(
         "{OLD}\nf=\"$NEXUS_DATA_DIR/upgrade-incoming\"\ncat > \"$f\" || exit 106\n\
-         \"$NEXUS_EXE\" upgrade --file \"$f\" --confirm-within \"$1\" $2 --json\nc=$?\nrm -f \"$f\"\nexit $c"
+         if [ -n \"$3\" ]; then printf '%s' \"$3\" > \"$f.sha256\"; else rm -f \"$f.sha256\"; fi\n\
+         \"$NEXUS_EXE\" upgrade --file \"$f\" --confirm-within \"$1\" $2 $4 --json\nc=$?\nrm -f \"$f\" \"$f.sha256\"\nexit $c"
     )
 }
 
@@ -40,6 +44,7 @@ struct Outcome {
     to: String,
     message: String,
     code: i32,
+    verified: Option<bool>,
 }
 
 /// 在目标设备上执行的一条命令的结果。
@@ -95,12 +100,20 @@ struct Report {
     to: String,
     message: String,
     id: u64,
+    verified: Option<bool>,
 }
 
 fn report(stdout: &[u8]) -> Option<Report> {
     let v: Value = serde_json::from_slice(stdout).ok()?;
     let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
-    Some(Report { state: s("state"), from: s("from"), to: s("to"), message: s("message"), id: v["id"].as_u64().unwrap_or(0) })
+    Some(Report {
+        state: s("state"),
+        from: s("from"),
+        to: s("to"),
+        message: s("message"),
+        id: v["id"].as_u64().unwrap_or(0),
+        verified: v.get("verified").and_then(|x| x.as_bool()),
+    })
 }
 
 /// 没有成功的命令：退出码和原因。
@@ -131,24 +144,29 @@ async fn status<C: Ctl>(ctl: &C, node: &str) -> Result<Report, (i32, String)> {
 }
 
 async fn upgrade_one<C: Ctl>(ctl: &C, node: &str, data: &[u8], opts: &Options) -> Outcome {
-    let out = |state, code, from: String, to: String, message: String| Outcome { device: node.to_string(), state, from, to, message, code };
+    let out = |state, code, from: String, to: String, message: String, verified: Option<bool>| Outcome { device: node.to_string(), state, from, to, message, code, verified };
     let before = match status(ctl, node).await {
         Ok(r) => r,
-        Err((code, message)) => return out("failed", code, String::new(), String::new(), message),
+        Err((code, message)) => return out("failed", code, String::new(), String::new(), message, None),
     };
     let confirm = format!("{}s", opts.confirm_ms.div_ceil(1000).max(1));
     let force = if opts.force { "--force" } else { "" }.to_string();
-    match run_remote(ctl, node, push_script(), vec![confirm, force], Some(data.to_vec()), None).await {
+    let sha = match crate::upgrade::verify_checksum(&opts.file, data) {
+        Checksum::Verified => crate::upgrade::sha256_hex(data),
+        _ => String::new(),
+    };
+    let allow = if opts.allow_unverified { "--allow-unverified" } else { "" }.to_string();
+    match run_remote(ctl, node, push_script(), vec![confirm, force, sha, allow], Some(data.to_vec()), None).await {
         Ok(ran) if ran.code == Some(0) => {}
         Ok(ran) => {
             let (code, message) = failure(&ran);
-            return out("failed", code, String::new(), String::new(), message);
+            return out("failed", code, String::new(), String::new(), message, None);
         }
         // 执行过程中连接断了：对方回答之前就开始重新启动了，看状态（离线的设备在问状态时已经报告了）。
         Err(RunErr::Wire(e)) if e.code == nexus_wire::ErrorCode::Unreachable => {}
         Err(RunErr::Wire(e)) => {
             let (code, message) = run_failure(RunErr::Wire(e));
-            return out("failed", code, String::new(), String::new(), message);
+            return out("failed", code, String::new(), String::new(), message, None);
         }
         Err(RunErr::Broken) => {}
     }
@@ -159,12 +177,12 @@ async fn upgrade_one<C: Ctl>(ctl: &C, node: &str, data: &[u8], opts: &Options) -
         if let Ok(r) = status(ctl, node).await {
             if r.id != before.id && (r.state == "confirmed" || r.state == "rolled_back") {
                 let (state, code) = if r.state == "confirmed" { ("confirmed", 0) } else { ("rolled_back", EXIT_INVALID_STATE) };
-                return out(state, code, r.from, r.to, r.message);
+                return out(state, code, r.from, r.to, r.message, r.verified);
             }
         }
         if tokio::time::Instant::now() >= deadline {
             let message = format!("等了 {} 秒，还不知道升级的结果：稍后用 nexus exec {node} -- nexus upgrade --status 查看", wait.as_secs());
-            return out("timed_out", EXIT_TIMED_OUT, String::new(), String::new(), message);
+            return out("timed_out", EXIT_TIMED_OUT, String::new(), String::new(), message, None);
         }
     }
 }
@@ -200,8 +218,19 @@ pub async fn run<C: Ctl, K: Sink>(ctl: &C, opts: &Options, sink: &mut K) -> i32 
         Ok(d) => d,
         Err(e) => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &format!("读不了 {}：{e}", opts.file.display())),
     };
-    if let Err(e) = crate::upgrade::verify_checksum(&opts.file, &data) {
-        return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &e.message);
+    let archive = data.starts_with(&[0x1f, 0x8b]) || data.starts_with(b"PK\x03\x04");
+    match crate::upgrade::verify_checksum(&opts.file, &data) {
+        Checksum::Verified => {}
+        Checksum::Mismatch(reason) => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &reason),
+        Checksum::Unverified(reason) if archive && !opts.allow_unverified => {
+            return fail(
+                sink,
+                EXIT_INVALID_INPUT,
+                "invalid_input",
+                &format!("{reason}：归档包没有校验，默认不推送。确认来源可信就加 --allow-unverified"),
+            );
+        }
+        Checksum::Unverified(_) => {}
     }
     let devices = match targets(ctl, opts).await {
         Ok(d) => d,
@@ -212,7 +241,7 @@ pub async fn run<C: Ctl, K: Sink>(ctl: &C, opts: &Options, sink: &mut K) -> i32 
     for d in &devices {
         if stopped {
             let message = "前面的设备升级后换回了，没有继续".to_string();
-            results.push(Outcome { device: d.clone(), state: "skipped", from: String::new(), to: String::new(), message, code: 0 });
+            results.push(Outcome { device: d.clone(), state: "skipped", from: String::new(), to: String::new(), message, code: 0, verified: None });
             continue;
         }
         if !opts.json {
@@ -228,7 +257,7 @@ pub async fn run<C: Ctl, K: Sink>(ctl: &C, opts: &Options, sink: &mut K) -> i32 
     if opts.json {
         let list: Vec<Value> = results
             .iter()
-            .map(|r| json!({ "device": r.device, "state": r.state, "from": r.from, "to": r.to, "message": r.message }))
+            .map(|r| json!({ "device": r.device, "state": r.state, "from": r.from, "to": r.to, "message": r.message, "verified": r.verified }))
             .collect();
         sink.out(doc(json!({ "schema": JSON_SCHEMA, "devices": list })).as_bytes());
     }

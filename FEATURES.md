@@ -3,13 +3,13 @@
 本文档只描述系统对外可观察的行为，不描述实现方式。每条需求有一个稳定的编号，
 测试用 `covers` 标注它验证了哪些编号，`tools/check.py` 检查两者是否对得上。
 
-范围：阶段 0–5（节点与设备、终端、agent、网页节点、统一网络、文件、多路径），以及之后的易用性改进（M6）、日常可用（M7）、网页节点补齐（M8：网页里浏览工作区、打开网页服务、硬件能力）、分享与凭据（M9：临时分享、Vault）、根密钥轮换与完整 MCP（M10）、远程桌面（M11.1）、Android 应用内加入（M11.2）、macOS / Windows 版本（M11.3）、多路径补齐（M11.4）和零散的已知限制（M11.5），跨设备随需审批（M12，R95–R99；M12.1 命令行、M12.2 网页、M12.3 Android 已实现；M12.4 审批补齐与 Vault 注入进程，R116–R118），网页服务里的 WebSocket 和流式回应（M13.1，R114、R115），网络运行时的日常替代与省电（N1、N2，R100–R104），DNS 改写、连接记录、HTTP 调试与选路（N3、N5、N6，R105–R110），经 SOCKS5 转发 UDP 和 Android 按应用选择出口（R111、R112），Product V1 的服务健康、单流归因与跨平台管理（R119–R121），设备审批入网与官方兼容/自建发现服务（R122–R123），跨平台节点管理与策略下发（R124–R125），连通性韧性：中继网格、Peer Transit、LAN Gateway 与连通性诊断（R126–R135），本地代理引擎与 Android 后台保活引导（R142–R143），以及实测需求补齐（R144–R149：恢复码抄写校验与恢复就绪、daemon 保活安装、Android VPN 真实状态与自动恢复、同机归属与能力标签、本机网段自检；R150–R151：应用 × 域名/地址段交叉规则与遮蔽审计；R152–R154：远程单条规则快捷命令、Android 策略到达提示、启动参数可观测；R155–R156：Android DNS 解析探测、管理界面终端标签；R157–R158：管理界面补齐规则编辑/Vault/网络参数、无头 `nexus ui`；R159：设备级 `.internal` 多端口服务组；R160–R161：临时分享原始 TCP 服务的浏览器 VNC 与命令行访客；R162：恢复码门限分片），管理端七大分区导航与总览（R163），临时分享 SSH 服务的浏览器内端到端终端（R164），管理界面的恢复码门限分片卡片（R165），Android 应用以访客身份打开临时分享链接（R166），Android 应用分流的读取应用列表受限修复与「一个应用一种走法」（R167、R168），桌面管理界面的应用分流与本机 SOCKS5 上游测试（R175、R177），手机 Agent 增强（R136–R141；其中 R137–R138 本人签名审批与 Vault 签名释放、R139 `ask_human` 结构化询问、R140 agent 收件箱、R141 手机传感器、R136 推送唤醒（UnifiedPush）已实现），连接诊断日志与手机日志导出（R174），入网可选中继并测速（R180），手机离开当前网络并换名字重新加入（R181），自动优先用网络自有的中继作 home（R182），经中继的连接超过 EasyTier：转接 UDP 数据面、自动转接、抗随机丢包与对照测量（R183–R186），Android 通知栏显示本地代理引擎当前节点（R187），所有节点默认开启转接（R188），中继优先级分档决定 home relay（R191），管理界面发布本机端口入口在设备页直接可达（R192），离线设备显示最后在线时间（R193），设备列表排序（R194），转接凭证时钟容差（R195），Android 首页实测延迟与一键测吞吐（R196），共 196 条需求，全部已实现。R113 没有使用。状态注明对应的里程碑。
+范围：阶段 0–5（节点与设备、终端、agent、网页节点、统一网络、文件、多路径），以及之后的易用性改进（M6）、日常可用（M7）、网页节点补齐（M8：网页里浏览工作区、打开网页服务、硬件能力）、分享与凭据（M9：临时分享、Vault）、根密钥轮换与完整 MCP（M10）、远程桌面（M11.1）、Android 应用内加入（M11.2）、macOS / Windows 版本（M11.3）、多路径补齐（M11.4）和零散的已知限制（M11.5），跨设备随需审批（M12，R95–R99；M12.1 命令行、M12.2 网页、M12.3 Android 已实现；M12.4 审批补齐与 Vault 注入进程，R116–R118），网页服务里的 WebSocket 和流式回应（M13.1，R114、R115），网络运行时的日常替代与省电（N1、N2，R100–R104），DNS 改写、连接记录、HTTP 调试与选路（N3、N5、N6，R105–R110），经 SOCKS5 转发 UDP 和 Android 按应用选择出口（R111、R112），Product V1 的服务健康、单流归因与跨平台管理（R119–R121），设备审批入网与官方兼容/自建发现服务（R122–R123），跨平台节点管理与策略下发（R124–R125），连通性韧性：中继网格、Peer Transit、LAN Gateway 与连通性诊断（R126–R135），本地代理引擎与 Android 后台保活引导（R142–R143），以及实测需求补齐（R144–R149：恢复码抄写校验与恢复就绪、daemon 保活安装、Android VPN 真实状态与自动恢复、同机归属与能力标签、本机网段自检；R150–R151：应用 × 域名/地址段交叉规则与遮蔽审计；R152–R154：远程单条规则快捷命令、Android 策略到达提示、启动参数可观测；R155–R156：Android DNS 解析探测、管理界面终端标签；R157–R158：管理界面补齐规则编辑/Vault/网络参数、无头 `nexus ui`；R159：设备级 `.internal` 多端口服务组；R160–R161：临时分享原始 TCP 服务的浏览器 VNC 与命令行访客；R162：恢复码门限分片），管理端七大分区导航与总览（R163），临时分享 SSH 服务的浏览器内端到端终端（R164），管理界面的恢复码门限分片卡片（R165），Android 应用以访客身份打开临时分享链接（R166），Android 应用分流的读取应用列表受限修复与「一个应用一种走法」（R167、R168），桌面管理界面的应用分流与本机 SOCKS5 上游测试（R175、R177），手机 Agent 增强（R136–R141；其中 R137–R138 本人签名审批与 Vault 签名释放、R139 `ask_human` 结构化询问、R140 agent 收件箱、R141 手机传感器、R136 推送唤醒（UnifiedPush）已实现），连接诊断日志与手机日志导出（R174），入网可选中继并测速（R180），手机离开当前网络并换名字重新加入（R181），自动优先用网络自有的中继作 home（R182），经中继的连接超过 EasyTier：转接 UDP 数据面、自动转接、抗随机丢包与对照测量（R183–R186），Android 通知栏显示本地代理引擎当前节点（R187），所有节点默认开启转接（R188），中继优先级分档决定 home relay（R191），管理界面发布本机端口入口在设备页直接可达（R192），离线设备显示最后在线时间（R193），设备列表排序（R194），转接凭证时钟容差（R195），Android 首页实测延迟与一键测吞吐（R196），已登记 208 条需求，其中 204 条已实现（R197–R208 改进批次中 R201、R202、R207、R208 待实现）。R113 没有使用。状态注明对应的里程碑。
 用法见 `docs/manual.md`，各里程碑的功能点见 `docs/feature-points/`。
 
 ## 需求追踪入口（2026-12-02）
 
 - **[完整需求矩阵](docs/requirements-matrix.md)**：逐 R 编号关联 Issue、PR 和验收限制；本文件每条 `- 状态：` 是唯一权威实现状态，矩阵不得独立变更其定义。
-- 本交付实现 **196 条需求**。Product V1 的 R119–R121 在 [PR #65](https://github.com/medivhc/nexus-next/pull/65) 合入 `main`，各环境结果见 [验收记录](docs/feature-points/Product-v1-acceptance.md)；R122–R123 设计见 [PR #66](https://github.com/medivhc/nexus-next/pull/66)，实现与验收已在 [PR #67](https://github.com/medivhc/nexus-next/pull/67) 合入 `main@c150f07`（官方生产托管发现服务尚未部署，验收基于官方兼容模拟实例与自建发现实例）；R124–R125 在 [PR #71](https://github.com/medivhc/nexus-next/pull/71) 合入；R126–R135（连通性韧性）见 [PR #72 设计](docs/design-relay-mesh.md) 与 [功能点与验收](docs/feature-points/relay-mesh.md)；R142–R143 本地代理引擎（精简 `clash-rs`）与 Android 后台保活引导见 [需求与验收](docs/feature-points/local-proxy-engine.md)（实体手机 8h Doze/OEM 后台保活仍为 `BLOCKED(real-device)`）；R147 Android VPN 真实连接状态与断线自动恢复见 [需求与验收](docs/feature-points/android-vpn-state.md)（Android 外壳接线 `NOT_RUN`，真机 `BLOCKED(real-device)`）。- 本交付实现 **195 条需求**。
+- 本交付实现 **204 条需求**（已登记的 208 条中 R201、R202、R207、R208 待实现）。Product V1 的 R119–R121 在 [PR #65](https://github.com/medivhc/nexus-next/pull/65) 合入 `main`，各环境结果见 [验收记录](docs/feature-points/Product-v1-acceptance.md)；R122–R123 设计见 [PR #66](https://github.com/medivhc/nexus-next/pull/66)，实现与验收已在 [PR #67](https://github.com/medivhc/nexus-next/pull/67) 合入 `main@c150f07`（官方生产托管发现服务尚未部署，验收基于官方兼容模拟实例与自建发现实例）；R124–R125 在 [PR #71](https://github.com/medivhc/nexus-next/pull/71) 合入；R126–R135（连通性韧性）见 [PR #72 设计](docs/design-relay-mesh.md) 与 [功能点与验收](docs/feature-points/relay-mesh.md)；R142–R143 本地代理引擎（精简 `clash-rs`）与 Android 后台保活引导见 [需求与验收](docs/feature-points/local-proxy-engine.md)（实体手机 8h Doze/OEM 后台保活仍为 `BLOCKED(real-device)`）；R147 Android VPN 真实连接状态与断线自动恢复见 [需求与验收](docs/feature-points/android-vpn-state.md)（Android 外壳接线 `NOT_RUN`，真机 `BLOCKED(real-device)`）。
 - **已有自动化基线**：[#46](https://github.com/medivhc/nexus-next/pull/46) 的 Android AOSP 模拟器双 App/切网回归已于 2026-11-29 合入；[#47](https://github.com/medivhc/nexus-next/issues/47) 跟踪出口与自适应选路安全测试；后续优先复用 sim、Linux netns、redroid、AOSP、CI runner 及可选 VPS。
 - **下一阶段开发与验收**：Product V1 的服务级测量、连接归因与统一 UI 见 [开发方案](docs/feature-points/Product-v1-diagnostics.md) / [#62](https://github.com/medivhc/nexus-next/issues/62)；设备审批入网与发现服务见 [规格与验收](docs/feature-points/device-enrollment-discovery.md) / [PR #67](https://github.com/medivhc/nexus-next/pull/67)；本期仅将可复现的模拟器、redroid、netns、容器、CI runner 和可选 VPS 测试作为完成门槛，不安排实体设备测试。
 - 新需求先注册 R 编号与验收行为，再关联开发 Issue、PR 和执行证据；不要仅凭 Issue 关闭或 PR 合并推断全量验收通过。
@@ -1165,3 +1165,79 @@
 - **吞吐**：右侧「测速」按钮（VPN 连上时可点）对上面那台设备（同一规则：在线、往返最小）各测下载、上传默认 4 秒（省流量），显示 `↓ 42.1 Mbit/s  ↑ 18.3 Mbit/s` 与说明「到 <设备> · <路径> · 2 分钟前」（刚刚 / N 分钟前 / N 小时前 / N 天前）。测速中显示「测速中…」且按钮不可点；VPN 没连上显示「未连接」且按钮不可点；从没测过显示「未测」；失败显示橙色「测速失败：<原因>」，按钮变「重试」。对端版本太旧不认识测速请求时原因是「对方版本太旧，不支持测速」。最近一次结果（数值、设备、路径、时间）保存在本机，重启 App 后仍显示。
 - 测速经 Nexus 通道在两台设备之间传真实数据：对端先发 N 秒（下载），再收本机发的 N 秒（上传）；上传速率由**接收方**按第一个到最后一个字节计时，下载由本机按同样方式计时，不按发送方缓冲计。对端每次只接受一个测速，第二个立即被拒并说明「正在进行另一次测速」；时长限制在 1–10 秒。授权与查看设备状态相同（`node.info`）。
 - 命令行 `nexus speedtest [设备] [--seconds N] [--json]`：省略设备时同上规则自动选；输出如 `到 laptop（直连，往返 38 ms）：下载 42.1 Mbit/s，上传 18.3 Mbit/s`。`--seconds` 只接受 1–10。
+
+- `nexus connect --share <链接> [--listen <地址:端口>]` 不需要加入网络或本机常驻程序：以只在内存里的临时身份打开分享（扣一次次数），之后每个本机连接经同一令牌到那一个服务；`--listen` 只接受本机回环地址（对外地址会把分享转借给局域网，拒绝）；不给 `--listen` 时接标准输入输出（可作 SSH `ProxyCommand`）。撤销或过期后已有连接被分享设备断开，新连接被拒，命令以退出码 105 结束并说明原因。
+- 手机卡给出 Android 安装包下载；R166 起另有「用 Nexus App 打开」（`nexus://share?page=…#…`），在应用里打开时说明正在以访客身份打开。
+- 本机管理界面“本机临时分享”可新建服务分享（服务、有效期、次数、VNC 是否允许操作；UDP 置灰）；点“创建分享”后先确认（分享的服务与范围、只读与否、有效期、次数上限、“链接即凭据”提示），确认后才发请求，取消不发；链接只在创建结果里显示一次，列表仍不显示链接；经白名单 `management::Request::LocalShareServices`、`LocalShareCreate`。
+
+### R162 管理身份高可用：恢复码门限分片
+- 状态：已实现（实测 A3.2，协议 19.19）。`crates/nexus-cli/tests/recovery_shares.rs` `PASS(sim)`、`PASS(real)`（2-of-3 收集接管、只有 1 片、主人拒绝、agent 被拒、rotate-root 后旧分片被拒、就位显示、持片设备数据目录无明文）；真实二进制伪终端旅程 `tools/recovery_shares_pty_check.py` `PASS(real)`（`--local-only`）。跨公网/中继的放片与管理界面卡片 `NOT_RUN`（本期不做界面）。
+- 管理设备用 `nexus recovery shares create [--threshold 2] --to a,b,c` 把恢复秘密做 k-of-n Shamir 分片（默认 2-of-3）分给指定的其他成员设备，每片只对接收设备加密，单独一片不泄露根密钥；分片不进 Vault。
+- `nexus status`（含 `--json` 的 `recovery_shares`）在管理设备上显示已确认放置片数 / 总片数与还原所需阈值、根轮换后旧分片已失效；持片设备显示本机持片与待确认的放片请求；`nexus doctor` 在管理设备上增加分片就位检查。
+- 管理设备失联时在任一成员设备上 `nexus recover --from-shares`：持片设备主人在本机 `nexus recovery shares requests` / `release` / `deny` 确认或拒绝放片（写审计）；收齐 ≥k 片后还原并校验等于当前网络根，按 R64 接管并在同一步按 R75 轮换根（旧分片全部失效），新恢复码按 R144 抄写校验，并提示重新分发。没收齐时 124 并列出等待/拒绝/离线的设备，已不可能收齐时 105/107/109，本机不变。
+- 任何单台设备（含持片设备、agent、网页登录）都不能独自重建管理身份：k ≥ 2、管理设备不给自己发片、每片要持片设备主人确认；agent 凭据的所有分片操作被拒（105），设备之间的分片请求只接受设备身份。轮换根后旧分片被拒并提示重新分发。设计取舍（与“备用管理员”的比较）与验收见 [需求与验收](docs/feature-points/recovery-shares.md)。
+
+### R165 管理界面：恢复码门限分片卡片
+- 状态：已实现（R162 的界面入口，实测 A3 后续；**未改线上协议**。真实常驻程序上的白名单 IPC `crates/nexus-cli/tests/recovery_shares_ui.rs` `PASS(real)`（仿真后端没有操作系统控制入口，pending）；管理页受控假数据 `apps/nexus-management/tests/recovery-shares.test.mjs` `PASS(chromium)`；真实二进制 + 真实 `nexus ui` + 无头 Chrome 产品路径 `tools/recovery_shares_ui_check.py` `PASS(real)`（`--local-only`）。Tauri 窗口与 Android WebView 外壳 `NOT_RUN`，跨公网放片沿用 R162 `NOT_RUN`。Stitch D7 `b6053c99…`（统一设计系统，差异见 [需求与验收](docs/feature-points/recovery-shares-ui.md)））
+- 本机管理界面（桌面 Tauri、`nexus ui`、Android 内嵌页共用）「安全与凭据」分区新增「恢复分片」页：管理设备上显示已确认放置 p/n 片、还原需要 k 片与“可还原 / 不够还原 / 已失效（根已轮换）”，每台持片设备是否已确认放置、当前是否在线（读不到写“未知”，不写离线），以及 R162 的下一步；未分发时显示空态。
+- 管理设备可在页面上分发或重新分发：确认区勾选持片设备（名册里除本机以外的设备）与阈值 k，列出“生成新的一组替换旧的、旧持片设备尽力删除（彻底作废用 `nexus rotate-root`）、任意 k 台持片设备主人同时同意即可接管管理身份、离线设备放不上”，勾选“我已了解”后才发请求，取消不发；页面看到的分片集合在别处已被替换时拒绝（请刷新）。结果显示放置数与没放上的设备及原因。
+- 持片设备上列出放片请求（请求编号、请求设备、时间、状态，约每 5 秒刷新）：“放片…”先显示带外核实提示与后果（对方凑齐 k 片即可接管并轮换根），输入请求编号后才能确认；“拒绝…”另需确认；请求设备与页面显示的不一致、请求已过期或已决定时拒绝。放片与拒绝写入本机审计，与 `nexus recovery shares release/deny` 相同。分片已因根轮换失效时说明不能放片。
+- “在新设备上用分片恢复”只给命令行说明（`nexus recover --from-shares --wait 120` 与步骤）；管理界面不提供一键接管（接管要在终端抄写校验新恢复码）。
+- 只经白名单 `management::Request` 新增 `RecoverySharesOverview`、`RecoverySharesCreate`、`RecoverySharesDecide` 三个操作，没有收集接管的操作，界面数据里没有分片本身；agent 凭据仍被常驻程序拒绝，设备之间的放片请求仍只接受设备身份（浏览器网页节点登录不能放片）。
+
+
+### R166 Android 应用打开临时分享链接（访客）
+- 状态：已实现（实测 C5 第 3 档，**未改线上协议**。链接解析 `android/tests/link/bewith/nexus/GuestShareLinkTest.java` `PASS`（本地 JDK）；Android 外壳用 android-34 的 `android.jar` 本地 `javac` 编译通过（未打包）；访客页手机卡 `web/share.test.mjs` `PASS`；真实 `nexus` 开发锚点 + 本地构建的访客页（wasm）在无头 Chrome（Android UA，带/不带应用标记）里打开网页服务分享、VNC 分享手机卡、撤销链接 `PASS(chromium)`，手机卡的 `nexus://share` 链接经 Java 解析还原成原链接 `PASS`；AOSP 模拟器用例 `tools/android_share_link_e2e.py` 本地 `NOT_RUN`（无模拟器，由 product-v1.yml 条件步骤运行）；真机、bewith.link 设为默认打开、WebView 内 VNC/SSH 键盘与下载 `NOT_RUN`。Stitch `632a5e79…`）
+- Android 上的 Nexus 应用能接住临时分享链接（R73、R160、R161、R164）：访客页「手机 Nexus App」卡的「用 Nexus App 打开」（`nexus://share?page=<页面地址>#share=…`）、在浏览器或聊天里长按链接 → 分享 → Nexus（系统分享的文字）、「安全设置」标签的「打开分享链接」粘贴框；默认页面 `https://bewith.link` 的链接声明了未自动验证的 https 过滤器，用户可在系统里设为用 Nexus 打开。自建锚点的域名不能预先列出，且 intent-filter 匹配不到 `#` 后面的凭据，所以**不认领其他网页链接**，也不做 App Links 自动验证。
+- 打开前先确认：显示来源站点、“链接即凭据：持有链接的人都能打开，不要转发；打开会用掉一次次数”、有效期与次数由分享者设定可随时撤销、“不使用本机的 Nexus 身份，不加入网络”；取消则什么都不请求。不是分享链接（缺字段、格式不对、带账号/查询、未知字段、非本机回环的明文 http 等）时说明“这不是 Nexus 分享链接”，不发请求。
+- 确认后在应用内 WebView 里打开同一个访客页（网页服务与文件页内打开，VNC、SSH 终端同样在页内），顶部横幅“访客 · <站点> · 链接即凭据”，可「在浏览器打开」或「关闭」；撤销、过期、次数用尽时显示访客页的“分享已失效或过期”与原因（如“这项分享已被撤销”“这项分享已过期”），锚点连不上时应用显示“打不开分享页面”与原因。WebView 不支持的 blob 下载提示改用浏览器。
+- 不扩大授权面：访客页在单独的 `:guest` 进程与单独的 WebView 数据目录里运行，不加载 Nexus 核心库、没有 JavaScript 桥、拒绝摄像头/麦克风/定位授权，只放行同源导航，关闭时清空网页存储；应用不保存链接；访客不是网络成员，只有链接授予的那一项分享。访客页在 WebView 里的可行性（WebAssembly、WebSocket、Service Worker、不用 WebTransport/`crypto.subtle`）与取舍见 [需求与验收](docs/feature-points/share-android-app.md)。
+### R197 升级校验三态化与推送升级旁车校验
+- 状态：已实现（`PASS(unit)`：`crates/nexus-cli/src/upgrade.rs` 的三态校验（Verified/Unverified/Mismatch）、旁车优先、缺校验归档默认拒与 `--allow-unverified` 放行、裸二进制保留 WARN、`verified` 写入 upgrade.json 与审计；推送升级两端旁车校验与途中篡改回滚 `NOT_RUN`（需多设备与弱网），见 [需求与验收](docs/feature-points/improvements-2026-12.md)）
+- `nexus upgrade --file` 的校验结果为三态：与 `.sha256` 旁车或 `SHA256SUMS` 一致（已校验）、有期望值但不符（拒绝，二进制不动）、找不到校验（未校验）。归档包（`.tar.gz`/`.zip`）未校验时默认拒绝，提示 `--allow-unverified`；显式加 `--allow-unverified` 才放行，并写一条审计事件；裸二进制未校验仍放行但记警告。
+- 升级状态（`upgrade.json` 与 `nexus upgrade --status --json` 的 `verified`）记录这次升级是否校验过；以 `--allow-unverified` 放行后，`nexus doctor` 持续给出警告，直到下一次已校验的升级。
+- 经 Nexus 推送升级（`nexus upgrade --to/--all`）时，发送端把算出的 SHA-256 作为旁车与归档一同送到目标设备的数据目录，接收端优先校验旁车；发送端校验不符的包不向任何设备发送。
+
+### R198 daemon 启动端口冲突预检与报错指路
+- 状态：已实现（`PASS(unit)`：`crates/nexus-cli/src/daemon.rs` 的预检与提示文案；同机锚点占用 3340 的端到端场景 `NOT_RUN`（需本机起锚点与 daemon），见 [需求与验收](docs/feature-points/improvements-2026-12.md)）
+- `nexus daemon --serve-relay` 启动前预检 `--relay-bind` 地址（默认 `0.0.0.0:3340`）：端口已被占用时以 `invalid_input` 退出，提示同机锚点或另一个常驻程序可能占用了端口，并给出 `--relay-bind 0.0.0.0:0` 的建议；不改默认端口。
+- 预检与真正绑定之间有竞争窗口，绑定失败时给出同样的说明。`--relay-bind 0.0.0.0:0` 时由系统分配端口，启动后打印实际地址。
+
+### R199 daemon install 透传关键环境变量（--env）
+- 状态：已实现（`PASS(unit)`：`crates/nexus-cli/src/autostart.rs` 三平台渲染、`--env` 解析、0600 权限、安装记录只存键名、Windows wrapper 与 icacls 命令、卸载清理；Windows 真实 DACL 与另一账号读取失败、受限沙箱安装后可达 `NOT_RUN`，见 [需求与验收](docs/feature-points/improvements-2026-12.md)）
+- `nexus daemon install --env KEY=VALUE`（可重复）把环境变量带进服务定义：Linux systemd 写 `Environment="KEY=VALUE"`，macOS launchd 写 `EnvironmentVariables`，Windows 生成包装脚本 `.cmd`（`set` 后转调 nexus）并让计划任务指向它；安装记录 `autostart.json` 只存键名，不存值。
+- 定义文件与包装脚本在 Unix 上为 0600；Windows 对包装脚本执行 `icacls /inheritance:r /grant:r <主体>:F`（用户级为当前用户，系统级为 SYSTEM），重复安装重新应用；卸载时删除包装脚本。不带 `--env` 时三平台输出与之前逐字节一致。
+- `nexus doctor` 比较终端环境与已安装服务定义：终端里设置了 `NEXUS_LOCAL_CONTROL_TCP` / `NEXUS_RELAY_PROXY_FROM_ENV` 而服务定义里没有时给出提示（只列键名，不显示值）。
+
+### R200 审批规则与限时放行持久化
+- 状态：已实现（`PASS(unit)`：`crates/nexus-core-proto/src/approval.rs` 的导入/导出与过期过滤、`crates/nexus-runtime/src/lib.rs` 重启恢复测试；真实 SIGKILL 崩溃下的落盘时序 `NOT_RUN`，见 [需求与验收](docs/feature-points/improvements-2026-12.md)）
+- 限时放行与记住的拒绝（`TempGrant`/`TempDenial`，含 `until` 与 `signed`）写入磁盘 key `approval-book-v1`，daemon 重启后恢复，已过期的丢弃；`pending` 审批单、等待者与最近结局（`recent`，含 `ApprovalRequest` 自由文本 `reason`）仍只在内存里，重启后不残留。旧数据目录没有该 key 时当作空。
+
+### R203 drive import 支持排除规则与干跑
+- 状态：已实现（`PASS(unit)`：`crates/nexus-drive-core/src/exclude.rs` 的匹配与路径语义；`--dry-run` 不写工作区，见 [需求与验收](docs/feature-points/improvements-2026-12.md)）
+- `nexus drive import <目录> <目标>` 新增 `--exclude <模式>`（可重复，gitignore 风格：不含 `/` 的匹配任意层级同名项，`*` 不跨 `/`，`**` 跨层）、`--exclude-from <文件>`（每行一个模式，只在显式给出时读取，不自动读 `.gitignore`）与 `--dry-run`。被排除的目录整棵剪枝，其中的文件计入排除数；`--dry-run` 只做遍历与元数据统计，不发出任何写入请求，输出将上传的文件数、字节数与被排除项数。
+- 未给排除规则且根目录下存在 `.git`、`target` 或 `node_modules` 时，向标准错误输出一次聚合提示（给出 `--exclude`、`--dry-run` 示例）；不改变 stdout 与退出码（`--json` 时仍为单行 JSON），不加交互确认。无参数时原有输出与行为不变。
+
+### R204 文档计数一致性自动校验
+- 状态：已实现（`PASS(unit)`：`tools/check.py` 的 `check_doc_counts` 与自测，见 [需求与验收](docs/feature-points/improvements-2026-12.md)）
+- `tools/check.py` 以 `FEATURES.md` 解析出的需求总数为唯一权威，按固定语境锚定校验 `README.md`、`FEATURES.md`、`docs/requirements-matrix.md`、`docs/manual.md` 中的「已登记 N 条需求，其中 M 条已实现」句子，以及 `FEATURES.md` 的「本交付实现 N 条需求」；不一致时报出 `文件:行号 期望 N/M 实际 N/M` 并失败。自测覆盖：改动任一处计数会被拦下。
+
+### R205 验收声明索引与交叉核对器
+- 状态：已实现（`PASS(unit)`：`tools/acceptance_index.py` 生成 `docs/acceptance-index.md`，`tools/check.py` 校验索引未过期，见 [需求与验收](docs/feature-points/improvements-2026-12.md)）
+- `docs/acceptance-index.md` 逐条列出全部 R 编号、标题、状态行括号内的声明原文（逐字摘录，不扩写）、`covers` 标注的测试文件与核对结论（已实现且有 `covers` 为 covered；已实现无 `covers` 为 uncovered；待实现为 pending）。它只做声明索引与交叉核对，不把声明当作真机通过证据，也不构成通过门禁。`tools/check.py` 断言提交的索引与重新生成结果一致，索引过期时失败并提示运行生成器。
+
+### R206 exec 会话建立超时与命令超时的归因区分
+- 状态：已实现（`PASS(unit)`：`crates/nexus-cli/src/lib.rs` 的 `timeout_stage` 输出与文案，见 [需求与验收](docs/feature-points/improvements-2026-12.md)）
+- `nexus exec` 区分两种超时：会话建立超时（5 秒内连不上目标设备，退出码仍为 108，说明中写明不是命令执行超时、可重试）与命令执行超时（`--timeout` 上限，退出码 124，说明上限来自 `--timeout`）。`--json` 结果带 `timeout_stage` 字段（`command` 或 `null`），会话建立超时的错误对象带 `timeout_stage: "session_open"`。
+
+### R201 成员中继拒绝原因可诊断（DiagnosticsV2）
+- 状态：待实现（协议 19.26）
+
+### R202 远程查看代理引擎状态（ProxyState）
+- 状态：待实现（协议 19.26）
+
+### R207 Android 访客分享页应用内下载
+- 状态：待实现
+
+### R208 访客分享页响应流式化
+- 状态：待实现

@@ -10,6 +10,7 @@ Linux 上也能跑（不加 --tun），用来检查脚本本身。
 """
 # covers: R81, R82, R83, R84
 import argparse
+import hashlib
 import json
 import os
 import random
@@ -313,6 +314,11 @@ def upgrade(b, tmp):
     pkg = os.path.join(tmp, "nexus-new.zip")
     with zipfile.ZipFile(pkg, "w", zipfile.ZIP_DEFLATED) as z:
         z.write(b.bin, f"nexus-new/{EXE}")
+    # R197：归档包旁边没有 SHA256SUMS 时默认拒绝；这里按发布包的样子写一份校验。
+    with open(pkg, "rb") as f:
+        digest = hashlib.sha256(f.read()).hexdigest()
+    with open(os.path.join(tmp, "SHA256SUMS"), "w", encoding="utf-8") as f:
+        f.write(f"{digest}  {os.path.basename(pkg)}\n")
     r = b.run("upgrade", "--file", pkg)
     assert r["state"] == "pending", r
     st = wait("升级确认", lambda: upgrade_state(b, "confirmed"), within=60, every=0.5)

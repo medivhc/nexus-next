@@ -7,7 +7,7 @@
 
 ## 现在能做什么
 
-`FEATURES.md` 中已登记的 **137 条需求**（R00–R112、R114–R135、R142–R143；R113 未使用，R136–R141 为在途 PR #78 预留）均已实现并有自动化测试覆盖，已合入 `main`：
+`FEATURES.md` 中已登记 **208 条需求**，其中 **204 条已实现**并有自动化测试覆盖，已合入 `main`（R113 未使用；R201、R202、R207、R208 待实现）：
 
 | 阶段 / 里程碑 | 内容 |
 | --- | --- |
@@ -61,8 +61,8 @@ nexus ssh-config >> ~/.ssh/config        # 之后 ssh/scp/git 用 home.nexus
 | --- | --- |
 | [docs/manual.md](docs/manual.md) | 用户手册：怎么工作、从零开始的三台设备、所有命令、维护和排查 |
 | [docs/install-for-agents.md](docs/install-for-agents.md) | 给 AI agent 的安装手册：各系统的下载→校验→安装→常驻→建网/加入→验证，含失败分支与需要本人的步骤 |
-| [FEATURES.md](FEATURES.md) | 需求（共 137 条：R00–R112、R114–R135、R142–R143）和权威实现状态 |
-| [docs/requirements-matrix.md](docs/requirements-matrix.md) | 137 条需求的 Issue、PR 和环境验收追踪快照 |
+| [FEATURES.md](FEATURES.md) | 需求（已登记 208 条，其中 204 条已实现）和权威实现状态 |
+| [docs/requirements-matrix.md](docs/requirements-matrix.md) | 需求追踪快照（已登记 208 条，其中 204 条已实现） |
 | [apps/nexus-management/README.md](apps/nexus-management/README.md) | 跨平台本机管理界面（桌面 Tauri 与 Android WebView，含设备/服务/入网审批/连接/规则） |
 | [docs/discovery-self-hosted.md](docs/discovery-self-hosted.md) | 自建发现服务部署（Docker Compose / CLI）、TLS 反代与迁移指南（R123） |
 | [docs/anchor.md](docs/anchor.md) | 在 VPS 上部署锚点 |

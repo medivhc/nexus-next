@@ -44,6 +44,10 @@ impl UnixCtl {
 }
 
 impl Ctl for UnixCtl {
+    fn data_dir(&self) -> Option<&std::path::Path> {
+        self.data_dir.as_deref()
+    }
+
     fn diag_log(&self) -> Option<PathBuf> {
         self.data_dir.as_ref().map(|d| d.join(nexus_fabric::diag::FILE_NAME))
     }
