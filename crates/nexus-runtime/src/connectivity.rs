@@ -412,26 +412,40 @@ impl<T: Transport, S: System> Node<T, S> {
         for target in plan.drop {
             self.connectivity.borrow_mut().routes.remove(&target);
         }
-        let dials = plan.dial.into_iter().map(|t| (t, None)).chain(plan.renew.into_iter().map(|(t, via)| (t, Some(via))));
-        let results = join_all(dials.map(|(target, via)| async move { (target, via, self.transit_to(target, via).await) })).await;
+        // R252：评估与续期并行；评估收益不达标不拨号、进冷却，拨号失败进退避，
+        // 两者都不触碰现有连接（选路是优化层，不是依赖层）。
+        let evals = plan.evaluate.into_iter().map(|(t, rtt)| async move {
+            (t, rtt, self.transit_auto_evaluate(t, rtt).await)
+        });
+        let renews = plan.renew.into_iter().map(|(t, via)| async move {
+            (t, self.transit_to(t, Some(via)).await)
+        });
+        let (eval_results, renew_results) = tokio::join!(join_all(evals), join_all(renews));
         let now = self.system.now().0;
-        for (target, via, result) in results {
-            match (result, via) {
+        for (target, current_rtt, result) in eval_results {
+            match result {
                 // 成功时 transit_to 已记下授权与路由。
-                (Ok(_), _) => {}
-                (Err(_), None) => {
+                Ok(true) => {}
+                Ok(false) => {
+                    let mut st = self.connectivity.borrow_mut();
+                    let settings = st.auto_settings;
+                    st.auto.evaluated_no_benefit(now, &settings, target, current_rtt);
+                }
+                Err(_) => {
                     let mut st = self.connectivity.borrow_mut();
                     let settings = st.auto_settings;
                     st.auto.dial_failed(now, &settings, target);
                 }
-                (Err(e), Some(_)) => {
-                    {
-                        let mut st = self.connectivity.borrow_mut();
-                        st.auto.renew_failed(target);
-                        st.routes.remove(&target);
-                    }
-                    self.record_connectivity_event("transit.denied", Some(target), Some("transit"), None, "renew_failed", Some(e.message.clone()));
+            }
+        }
+        for (target, result) in renew_results {
+            if let Err(e) = result {
+                {
+                    let mut st = self.connectivity.borrow_mut();
+                    st.auto.renew_failed(target);
+                    st.routes.remove(&target);
                 }
+                self.record_connectivity_event("transit.denied", Some(target), Some("transit"), None, "renew_failed", Some(e.message.clone()));
             }
         }
     }
@@ -993,12 +1007,75 @@ impl<T: Transport, S: System> Node<T, S> {
         }
         let candidates: Vec<NodeId> = match via {
             Some(v) => vec![v],
-            None => self.transit_candidates(target, &roster, &root).await,
+            None => self
+                .transit_candidates(target, &roster, &root)
+                .await
+                .into_iter()
+                .map(|(n, _)| n)
+                .collect(),
         };
+        self.transit_dial_candidates(target, candidates, via.is_none(), &root).await.map(|(via, _)| via)
+    }
+
+    /// R252 自动选路评估：查候选预测往返，只对收益达标的候选拨号（按预测升序）。
+    /// 返回 `Ok(true)` 已拨通、`Ok(false)` 无达标候选（不拨号、保持当前路径）。
+    async fn transit_auto_evaluate(
+        &self,
+        target: NodeId,
+        current_rtt: Option<u32>,
+    ) -> Result<bool, WireError> {
+        let roster = self.roster().ok_or_else(|| err(ErrorCode::InvalidState, "本机还没有加入任何网络"))?;
+        let root = self.trust.borrow().root.ok_or_else(|| err(ErrorCode::InvalidState, "本机没有根"))?;
+        if let Some(cfg) = self.connectivity_config() {
+            if !cfg.transit_policy.requests_allowed {
+                return Ok(false);
+            }
+        }
+        let settings = self.connectivity.borrow().auto_settings;
+        let ranked: Vec<(NodeId, Option<u32>)> = self
+            .transit_candidates(target, &roster, &root)
+            .await
+            .into_iter()
+            .filter(|(_, predicted)| {
+                crate::transit_auto::predicted_benefit_ok(&settings, current_rtt, *predicted)
+            })
+            .collect();
+        if ranked.is_empty() {
+            return Ok(false);
+        }
+        let predicted_of: std::collections::HashMap<NodeId, Option<u32>> =
+            ranked.iter().copied().collect();
+        let candidates: Vec<NodeId> = ranked.into_iter().map(|(n, _)| n).collect();
+        let (via, udp) = self.transit_dial_candidates(target, candidates, true, &root).await?;
+        // R252：收益门按 UDP 数据面预测；实际只通可靠流时带 +50ms 选择器
+        // 惩罚复核，复核不达标说明这条路径对当前路径选不上——回收本机
+        // 路由记录并按无收益冷却，避免周期性重拨同一候选（via 名额靠
+        // 授权 TTL 释放，路径留在连接里作后备、不断联）。
+        if !udp {
+            let predicted = predicted_of.get(&via).copied().flatten().map(|p| p.saturating_add(50));
+            if !crate::transit_auto::predicted_benefit_ok(&settings, current_rtt, predicted) {
+                let mut st = self.connectivity.borrow_mut();
+                st.routes.remove(&target);
+                st.auto.renew_failed(target);
+                return Ok(false);
+            }
+        }
+        self.connectivity.borrow_mut().auto.mark_auto(target);
+        Ok(true)
+    }
+
+    /// 按序向候选转接节点申请授权并把转接路径加入已有连接（make-before-break：
+    /// 只加路径、从不先删旧路径；全部失败时现有连接不受影响）。
+    async fn transit_dial_candidates(
+        &self,
+        target: NodeId,
+        candidates: Vec<NodeId>,
+        auto: bool,
+        root: &PublicKey,
+    ) -> Result<(NodeId, bool), WireError> {
         if candidates.is_empty() {
             return Err(err(ErrorCode::Unreachable, "没有可以承担转接、且当前连着目标的共同邻居（可达性通告为空或已过期）"));
         }
-        let auto = via.is_none();
         let count = candidates.len();
         let mut last = None;
         // R188：自动选时，拿到授权但转接 UDP 没打通（例如转接节点在 NAT 后面）的先记下，继续试后面的候选；
@@ -1011,7 +1088,7 @@ impl<T: Transport, S: System> Node<T, S> {
             match resp {
                 Ok(Ok((Response::Connectivity(ConnectivityResponse::TransitGranted { capability }), _))) => {
                     let now = self.system.now();
-                    let granted_ttl = match capability.verify(&root, now) {
+                    let granted_ttl = match capability.verify(root, now) {
                         Ok(c) if c.transit == b && c.target == target && c.requester == self.me() => c.not_after.millis_since(c.issued_at),
                         Ok(_) => {
                             last = Some(err(ErrorCode::Denied, "转接凭证与请求不符"));
@@ -1032,7 +1109,7 @@ impl<T: Transport, S: System> Node<T, S> {
                         continue;
                     }
                     self.transit_established(target, b, granted_ttl, udp);
-                    return Ok(b);
+                    return Ok((b, udp));
                 }
                 Ok(Ok((Response::Error(e), _))) => last = Some(e),
                 Ok(Ok((other, _))) => last = Some(internal(format!("转接节点的回应无法理解：{other:?}"))),
@@ -1042,7 +1119,7 @@ impl<T: Transport, S: System> Node<T, S> {
         }
         if let Some((b, granted_ttl)) = fallback {
             self.transit_established(target, b, granted_ttl, false);
-            return Ok(b);
+            return Ok((b, false));
         }
         let e = last.unwrap_or_else(|| err(ErrorCode::Unreachable, "转接失败"));
         self.record_connectivity_event("transit.denied", Some(target), Some("transit"), None, "denied", Some(e.message.clone()));
@@ -1061,7 +1138,7 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     /// 自动选转接节点：向在线的其他设备查询与目标相关的可达性通告，验证签名和有效期。
-    async fn transit_candidates(&self, target: NodeId, roster: &Roster, root: &PublicKey) -> Vec<NodeId> {
+    async fn transit_candidates(&self, target: NodeId, roster: &Roster, root: &PublicKey) -> Vec<(NodeId, Option<u32>)> {
         let others: Vec<NodeId> = roster.devices.iter().map(|d| d.node_id).filter(|n| *n != self.me() && *n != target).collect();
         let results = join_all(others.iter().map(|b| async move {
             let body = Request::Connectivity(ConnectivityRequest::Reachability { target: Some(target) });
