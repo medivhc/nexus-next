@@ -21,7 +21,7 @@ pub use service_health::{ServiceHealth, ServiceHealthCheck, ServiceHealthError, 
 /// 规则见 docs/protocol.md。
 pub const WIRE_VERSION: u16 = 19;
 /// 次版本：同一主版本内只增加请求、回应和错误码，已有的编码不变（M7.1）。
-pub const WIRE_MINOR: u16 = 30;
+pub const WIRE_MINOR: u16 = 31;
 /// 单帧上限。超过即视为协议错误。
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -375,9 +375,25 @@ pub enum Request {
     /// 设备间测速（19.30，R196）。授权与 `NodeInfo` 相同（`node.info`）。对端把时长限制在
     /// [`SPEED_TEST_MIN_MS`]–[`SPEED_TEST_MAX_MS`]，同时只服务一次（正在测时回应 `InvalidState`）。回应 `Ok` 之后：
     /// 对端连续发 `Vec<u8>` 帧（[`SPEED_TEST_CHUNK`] 字节）满时长，再发一个空帧（下载）；然后调用方同样发满时长再发空帧（上传），
-    /// 对端按收到的第一帧到空帧计时，回应 `SpeedTestReceived`。旧设备回应 `UnsupportedVersion`。网页节点不编译（最后一个变体，无需占位）。
+    /// 对端按收到的第一帧到空帧计时，回应 `SpeedTestReceived`。旧设备回应 `UnsupportedVersion`。网页节点不编译。
     #[cfg(not(target_arch = "wasm32"))]
     SpeedTest { duration_ms: u32 },
+    /// 统一异步任务（19.31，R209）：提交一个任务，立即返回 `Job`（202 语义，`status` 为 `queued`）。
+    /// 权限复用 `svc.connect@<设备>/svc/<能力名>`；同一调用方、能力与幂等键重复提交返回原任务。网页节点不编译。
+    #[cfg(not(target_arch = "wasm32"))]
+    JobSubmit { capability: String, input: Vec<u8>, idempotency_key: Option<String>, ttl_ms: u64 },
+    /// 查询任务状态（R209）。只有任务所有者能查；回应 `Job`。
+    #[cfg(not(target_arch = "wasm32"))]
+    JobStatus { job_id: String },
+    /// 取任务结果（R209）。只有任务所有者能取；回应 `JobResult`（未完成时 `result` 为空）。
+    #[cfg(not(target_arch = "wasm32"))]
+    JobResult { job_id: String },
+    /// 取消任务（R209）。只有任务所有者能取消；回应 `Job`。
+    #[cfg(not(target_arch = "wasm32"))]
+    JobCancel { job_id: String },
+    /// 列出调用方自己的任务（R209），可按能力过滤；回应 `Jobs`。
+    #[cfg(not(target_arch = "wasm32"))]
+    JobList { capability: Option<String> },
 }
 
 /// 测速（R196）：对端接受的时长范围（毫秒）。
@@ -960,6 +976,13 @@ impl Request {
             Request::WebPushRegister { .. } | Request::WebPushUnregister { .. } => TrafficClass::Interactive,
             #[cfg(not(target_arch = "wasm32"))]
             Request::SpeedTest { .. } => TrafficClass::Bulk,
+            #[cfg(not(target_arch = "wasm32"))]
+            Request::JobSubmit { .. }
+            | Request::JobStatus { .. }
+            | Request::JobCancel { .. }
+            | Request::JobList { .. } => TrafficClass::Interactive,
+            #[cfg(not(target_arch = "wasm32"))]
+            Request::JobResult { .. } => TrafficClass::Normal,
             #[cfg(target_arch = "wasm32")]
             _ => TrafficClass::Interactive,
         }
@@ -1355,6 +1378,15 @@ pub enum Response {
     /// 见 [`Request::SpeedTest`]（19.30，R196）：对端收到的上传字节（不含第一帧）与从第一帧到结束帧的时长（微秒）。
     #[cfg(not(target_arch = "wasm32"))]
     SpeedTestReceived { bytes: u64, elapsed_us: u64 },
+    /// 见 [`Request::JobSubmit`]、[`Request::JobStatus`]、[`Request::JobCancel`]（19.31，R209）。
+    #[cfg(not(target_arch = "wasm32"))]
+    Job(nexus_core_proto::job::Job),
+    /// 见 [`Request::JobResult`]（R209）。
+    #[cfg(not(target_arch = "wasm32"))]
+    JobResult { job: nexus_core_proto::job::Job, result: Option<Vec<u8>> },
+    /// 见 [`Request::JobList`]（R209）。
+    #[cfg(not(target_arch = "wasm32"))]
+    Jobs(Vec<nexus_core_proto::job::Job>),
 }
 
 /// 网页签名挑战的用途（19.27，R172）。
@@ -1769,6 +1801,22 @@ pub enum CtlRequest {
     /// （0 为默认 [`SPEED_TEST_DEFAULT_SECS`]）。回应 `SpeedTest`。
     #[cfg(not(target_arch = "wasm32"))]
     SpeedTest { device: Option<String>, seconds: u32 },
+    /// 统一异步任务（R209）：提交任务。`node` 为空时提交到本机；回应 `Job`。
+    JobSubmit { node: Option<String>, capability: String, input: Vec<u8>, idempotency_key: Option<String>, ttl_ms: u64 },
+    /// 查询任务状态（R209）。回应 `Job`。
+    JobStatus { node: Option<String>, job_id: String },
+    /// 取任务结果（R209）。回应 `JobResult`。
+    JobResult { node: Option<String>, job_id: String },
+    /// 取消任务（R209）。回应 `Job`。
+    JobCancel { node: Option<String>, job_id: String },
+    /// 列出任务（R209）。回应 `Jobs`。
+    JobList { node: Option<String>, capability: Option<String> },
+    /// worker 领取一个任务（R209，仅本机）。回应 `Job`；没有任务时回应 `Ok`。
+    JobClaim { capability: String, worker: String, lease_ms: u64 },
+    /// worker 完成任务（R209，仅本机）。回应 `Job`。
+    JobComplete { job_id: String, worker: String, result: Vec<u8> },
+    /// worker 报告失败（R209，仅本机）。回应 `Job`。
+    JobFail { job_id: String, worker: String, code: String, message: String, retryable: bool },
 }
 
 /// 一台登记的签名审批设备（R137），给人看。
@@ -2064,6 +2112,12 @@ pub enum CtlResponse {
     /// 见 [`CtlRequest::SpeedTest`]（R196）。
     #[cfg(not(target_arch = "wasm32"))]
     SpeedTest(SpeedTestReport),
+    /// 见 [`CtlRequest::JobSubmit`] 等（R209）。
+    Job(nexus_core_proto::job::Job),
+    /// 见 [`CtlRequest::JobResult`]（R209）。
+    JobResult { job: nexus_core_proto::job::Job, result: Option<Vec<u8>> },
+    /// 见 [`CtlRequest::JobList`]（R209）。
+    Jobs(Vec<nexus_core_proto::job::Job>),
 }
 
 /// 一次测速的结果（R196）。字节数不含每个方向的第一帧，时长从第一帧到结束帧。

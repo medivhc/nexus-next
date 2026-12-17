@@ -82,6 +82,19 @@ fn size() -> Size {
     Size { cols: 80, rows: 24 }
 }
 
+fn job_sample() -> nexus_core_proto::job::Job {
+    nexus_core_proto::job::Job::new(
+        "0102".into(),
+        "cartoon".into(),
+        "device:laptop".into(),
+        b"input".to_vec(),
+        Some("req-1".into()),
+        Timestamp(100),
+        60_000,
+    )
+    .unwrap()
+}
+
 /// 每种请求一个样例，名字和种类一一对应（穷举匹配：加了新请求不加样例就编译不过）。
 fn request_samples() -> Vec<(&'static str, Request)> {
     let all = vec![
@@ -259,6 +272,16 @@ fn request_samples() -> Vec<(&'static str, Request)> {
         },
         Request::WebPushUnregister { endpoint: "https://push.example.org/wpush/abc".into() },
         Request::SpeedTest { duration_ms: 4_000 },
+        Request::JobSubmit {
+            capability: "cartoon".into(),
+            input: b"input".to_vec(),
+            idempotency_key: Some("req-1".into()),
+            ttl_ms: 60_000,
+        },
+        Request::JobStatus { job_id: "0102".into() },
+        Request::JobResult { job_id: "0102".into() },
+        Request::JobCancel { job_id: "0102".into() },
+        Request::JobList { capability: Some("cartoon".into()) },
     ];
     all.into_iter()
         .map(|r| {
@@ -335,6 +358,11 @@ fn request_samples() -> Vec<(&'static str, Request)> {
                 Request::WebPushRegister { .. } => "request.web_push_register",
                 Request::WebPushUnregister { .. } => "request.web_push_unregister",
                 Request::SpeedTest { .. } => "request.speed_test",
+                Request::JobSubmit { .. } => "request.job_submit",
+                Request::JobStatus { .. } => "request.job_status",
+                Request::JobResult { .. } => "request.job_result",
+                Request::JobCancel { .. } => "request.job_cancel",
+                Request::JobList { .. } => "request.job_list",
             };
             (name, r)
         })
@@ -531,6 +559,9 @@ fn response_samples() -> Vec<(&'static str, Response)> {
         Response::WebSigner { enrolled: true },
         Response::WebSignChallenge { signed_at: Timestamp(1), not_after: Timestamp(120_001), challenge: vec![7; 32] },
         Response::SpeedTestReceived { bytes: 5_000_000, elapsed_us: 4_000_123 },
+        Response::Job(job_sample()),
+        Response::JobResult { job: job_sample(), result: Some(b"ok".to_vec()) },
+        Response::Jobs(vec![job_sample()]),
     ];
     all.into_iter()
         .map(|r| {
@@ -575,6 +606,9 @@ fn response_samples() -> Vec<(&'static str, Response)> {
                 Response::WebSigner { .. } => "response.web_signer",
                 Response::WebSignChallenge { .. } => "response.web_sign_challenge",
                 Response::SpeedTestReceived { .. } => "response.speed_test_received",
+                Response::Job(_) => "response.job",
+                Response::JobResult { .. } => "response.job_result",
+                Response::Jobs(_) => "response.jobs",
             };
             (name, r)
         })

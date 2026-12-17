@@ -45,6 +45,7 @@ mod management_publications;
 pub mod node_management;
 mod flow_diagnostics;
 mod host_labels;
+mod jobs;
 pub use host_labels::RouteSource;
 mod managed_policy;
 pub use managed_policy::{
@@ -542,6 +543,16 @@ fn required_action(body: &Request, node: &str) -> Result<Option<Action>, WireErr
             }));
         }
         Request::SvcGroups => ("node.info", None),
+        Request::JobSubmit { capability, .. } => {
+            if !valid_segment(capability) {
+                return Err(err(ErrorCode::InvalidInput, format!("能力名 {capability:?} 不合法：只能用字母、数字、- 和 _")));
+            }
+            return Ok(Some(Action {
+                capability: Capability::parse("svc.connect").expect("内置能力名合法"),
+                resource: ResourcePath::parse(&format!("{node}/svc/{capability}")).map_err(|_| internal("本机不在名册里"))?,
+            }));
+        }
+        Request::JobStatus { .. } | Request::JobResult { .. } | Request::JobCancel { .. } | Request::JobList { .. } => ("node.info", None),
         Request::SvcGroupConnect { name, .. } | Request::SvcGroupDatagram { name, .. } => {
             return port_groups::group_action(name, node).map(Some);
         }
@@ -850,6 +861,8 @@ pub struct Node<T, S: System> {
     host_labels: RefCell<host_labels::HostLabels>,
     /// 恢复码门限分片（R162）：放片请求与收集会话，只在内存里。
     recovery_shares: RefCell<recovery_shares::SharesState>,
+    /// 统一异步任务（R209）：任务簿，持久化在数据目录。
+    jobs: RefCell<jobs::JobStore>,
 }
 
 impl<T: Transport, S: System> Node<T, S> {
@@ -909,6 +922,7 @@ impl<T: Transport, S: System> Node<T, S> {
         let management_access = RefCell::new(node_management::ManagementAccess::load(&system)?);
         let managed_observations = managed_observations::ManagedObservations::new(&system);
         let management_publications = RefCell::new(management_publications::ManagementPublications::load(&system)?);
+        let jobs = RefCell::new(jobs::JobStore::load(&system)?);
         let mut flow_salt = [0; 32];
         system.random(&mut flow_salt);
         let mut policy_epoch = [0; 16];
@@ -979,6 +993,7 @@ impl<T: Transport, S: System> Node<T, S> {
             push_tx,
             push_rx: RefCell::new(Some(push_rx)),
             recovery_shares: RefCell::default(),
+            jobs,
         })
     }
 
@@ -1589,6 +1604,13 @@ impl<T: Transport, S: System> Node<T, S> {
                 Ok(()) => Response::Ok,
                 Err(e) => Response::Error(e),
             },
+            Request::JobSubmit { capability, input, idempotency_key, ttl_ms } => {
+                self.job_rpc_submit(peer, &header.principal, &roster, capability, input, idempotency_key, ttl_ms)
+            }
+            Request::JobStatus { job_id } => self.job_rpc_status(peer, &header.principal, &roster, &job_id),
+            Request::JobResult { job_id } => self.job_rpc_result(peer, &header.principal, &roster, &job_id),
+            Request::JobCancel { job_id } => self.job_rpc_cancel(peer, &header.principal, &roster, &job_id),
+            Request::JobList { capability } => self.job_rpc_list(peer, &header.principal, &roster, capability),
             _ => Response::Roster {
                 roster: (mine > header.roster_version).then(|| self.trust.borrow().roster.clone()).flatten(),
                 addrs: self.addr_hints(),
@@ -1893,6 +1915,18 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::SensorSet { kind, enabled, agents } => self.ctl_sensor_set(kind, enabled, agents),
             CtlRequest::SensorHostPoll { available } => Ok(self.ctl_sensor_host_poll(available)),
             CtlRequest::SensorHostFulfil { id, result } => self.ctl_sensor_host_fulfil(&id, result),
+            CtlRequest::JobSubmit { node, capability, input, idempotency_key, ttl_ms } => {
+                Box::pin(self.ctl_job_submit(agent_ref, node, capability, input, idempotency_key, ttl_ms)).await
+            }
+            CtlRequest::JobStatus { node, job_id } => Box::pin(self.ctl_job_status(agent_ref, node, job_id)).await,
+            CtlRequest::JobResult { node, job_id } => Box::pin(self.ctl_job_result(agent_ref, node, job_id)).await,
+            CtlRequest::JobCancel { node, job_id } => Box::pin(self.ctl_job_cancel(agent_ref, node, job_id)).await,
+            CtlRequest::JobList { node, capability } => Box::pin(self.ctl_job_list(agent_ref, node, capability)).await,
+            CtlRequest::JobClaim { capability, worker, lease_ms } => self.ctl_job_claim(capability, worker, lease_ms),
+            CtlRequest::JobComplete { job_id, worker, result } => self.ctl_job_complete(job_id, worker, result),
+            CtlRequest::JobFail { job_id, worker, code, message, retryable } => {
+                self.ctl_job_fail(job_id, worker, code, message, retryable)
+            }
             CtlRequest::PushStatus => Ok(CtlResponse::PushStatus(self.push_status())),
             CtlRequest::PushSet { endpoint } => Box::pin(self.ctl_push_set(endpoint)).await,
             CtlRequest::PushWake { message } => Ok(self.ctl_push_wake(&message)),
@@ -2236,6 +2270,9 @@ impl<T: Transport, S: System> Node<T, S> {
                 | CtlRequest::PushStatus
                 | CtlRequest::PushSet { .. }
                 | CtlRequest::PushWake { .. }
+                | CtlRequest::JobClaim { .. }
+                | CtlRequest::JobComplete { .. }
+                | CtlRequest::JobFail { .. }
         );
         if admin {
             return Err(err(ErrorCode::Denied, "agent 不能执行管理操作"));
