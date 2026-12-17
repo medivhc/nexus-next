@@ -125,7 +125,13 @@ final class NexusCore {
     static native String nativeDiagSummary(String dataDir, long nowMs, int limit);
 
     /**
-     * R197：下拉快捷开关的样子与点按动作。factsJson：{service: disconnected|connecting|connected, last_state, others, online,
+     * R196：对 device（空串为自动选在线、往返最小的设备）各测下载、上传 seconds 秒（会阻塞 2×seconds+10 秒以内，放后台线程）。
+     * 返回 {ok, device, path, path_label, rtt_ms, down_mbps, up_mbps, down_bytes, down_ms, up_bytes, up_ms} 或 {ok:false, error}。
+     */
+    static native String nativeSpeedTest(String dataDir, String device, int seconds);
+
+    /**
+     * R251：下拉快捷开关的样子与点按动作。factsJson：{service: disconnected|connecting|connected, last_state, others, online,
      * vpn_permission, locked}；返回 {state: active|inactive, label, subtitle, description, click: start|stop|consent, unlock_first}。
      */
     static native String nativeQuickTile(String factsJson);

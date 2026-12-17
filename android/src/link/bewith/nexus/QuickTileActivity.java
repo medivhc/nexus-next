@@ -7,7 +7,7 @@ import android.os.Bundle;
 import android.widget.Toast;
 
 /**
- * 下拉快捷开关（R197）的不可见启动页：不导出，只由 {@link NexusTileService} 打开。
+ * 下拉快捷开关（R251）的不可见启动页：不导出，只由 {@link NexusTileService} 打开。
  * 还没有 VPN 授权时弹出系统授权框，同意后启动 VPN；已授权时直接启动。做完就关掉，不停留在任何页面上。
  */
 public class QuickTileActivity extends Activity {

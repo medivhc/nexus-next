@@ -13,7 +13,7 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 /**
- * 下拉快捷开关（R197）：在系统下拉的快捷设置里一键连接 / 断开 Nexus。
+ * 下拉快捷开关（R251）：在系统下拉的快捷设置里一键连接 / 断开 Nexus。
  *
  * 显示什么、点按做什么都由核心给出（{@code NexusCore.nativeQuickTile}），这里只收集事实、画图块、执行。
  * 点按：已授权时直接启动 VPN；运行中（含连接中）时停止；没有 VPN 授权时打开授权页，同意后启动。

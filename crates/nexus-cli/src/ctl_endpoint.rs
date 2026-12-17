@@ -70,6 +70,12 @@ pub async fn bind(path: &Path, kind: CtlKind) -> io::Result<CtlListener> {
     }
     #[cfg(unix)]
     {
+        // 控制入口路径是符号链接时拒绝（不该出现，出现就是被人动过）。普通的遗留文件
+        // （上次异常退出残留的 socket）照旧删掉再绑定，否则 daemon 重启会因 EADDRINUSE 起不来。
+        // remove_file 本身不跟随符号链接（删的是链接本身），这里只是不让入口落在链接上。
+        if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{} 是符号链接，拒绝创建控制入口", path.display())));
+        }
         let _ = std::fs::remove_file(path);
         let listener = tokio::net::UnixListener::bind(path)?;
         // 本人入口只给自己；agent 入口给本机所有账号（它们仍需凭据）。

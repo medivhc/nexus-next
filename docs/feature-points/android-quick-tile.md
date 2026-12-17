@@ -1,4 +1,4 @@
-# Android 下拉快捷开关（R197）
+# Android 下拉快捷开关（R251）
 
 来源：2026-12-16 用户要求「Android 增加一个应用开关，可以在下拉的快捷开关中添加，具体细节你来定，要求是方便易用」。基线 `main@3e9ef95`，分支 `claude/project-thread-dn8q1f`。未改线上协议，未改常驻程序。
 
@@ -17,23 +17,23 @@
 | 怎么加到下拉 | 首页 VPN 卡片下「添加到下拉快捷开关」：Android 13+ 调 `StatusBarManager.requestAddTileService` 由系统弹框一键添加；更早系统或系统拒绝时弹三步手动说明。已添加（`onTileAdded` 或系统返回已添加）后按钮隐藏，移除图块后再次出现 | 用户不知道有这个图块就等于没有；一键添加最省事 |
 | 后台拉起前台服务被拒 | 退回 `QuickTileActivity` 在前台启动 | 个别系统限制后台启动前台服务，退路保证点按总有结果 |
 | 图块模式 | 普通图块（下拉展开时 `onStartListening` 刷新），展开期间监听 VPN 状态与通知状态变化实时更新 | 不需要常驻；声明 `TOGGLEABLE_TILE` 让无障碍把它读成开关 |
-| 编号 | R197 | `main@3e9ef95` 已登记到 R195；开放 PR #195 也写 R195、合并时将改号，预计占 R196，故本需求取 R197 避免再撞号 |
+| 编号 | R251 | 与出站代理、升级改进等开放 PR 的需求编号分开。 |
 
 ## 功能点
 
-### R197 Android 下拉快捷开关
+### R251 Android 下拉快捷开关
 
-| 编号 | Given | When | Then | 证据 |
+| 编号 | R251 | 与出站代理、升级改进等开放 PR 的需求编号分开。 |
 | --- | --- | --- | --- | --- |
-| FP-R197-01 | VPN 已授权、未连接 | 看图块 / 点按（锁屏或解锁均可） | 灰色「未连接」；点按直接启动 VPN，不需解锁 | `quick_tile` 单测 `disconnected_with_permission_starts_directly_even_when_locked` |
-| FP-R197-02 | 从未授权 VPN | 点按 | 「点按授权并连接」；打开系统授权框，同意后启动；锁屏时先解锁 | 单测 `missing_permission_opens_consent_and_needs_unlock_on_lock_screen`；`PASS(redroid)`：点图块弹出系统「Connection request」，点 OK 后服务启动 |
-| FP-R197-03 | VPN 连接中或已连接 | 点按 | 高亮；点按停止（连接中则取消）；锁屏时先解锁 | 单测 `running_tile_is_active_and_stops_but_needs_unlock_when_locked`；`PASS(redroid)`：设 PIN 锁屏后点图块弹「Enter your PIN」、VPN 未停，输入 PIN 后才停止 |
-| FP-R197-04 | 已连接，通知状态为已连接 / 其他不在线 / 未入网 / 重连 | 看图块第二行 | 「3 台在线」「其他设备不在线」「未入网 · 长按打开」「正在重连」，不含设备名 | 单测 `connected_subtitle_follows_notification_state_without_device_names` |
-| FP-R197-05 | 任意状态 | 无障碍朗读 | 「Nexus 个人网络，<状态>，<点按会做什么>」 | 单测 `description_says_state_and_action` |
-| FP-R197-06 | 外壳给出不合法的事实 | 计算图块 | 退回最保守的「灰色、点按打开授权页」 | 单测 `json_roundtrip_and_bad_input_falls_back_to_consent` |
-| FP-R197-07 | Android 13+，图块未添加 | 首页点「添加到下拉快捷开关」 | 系统弹框；添加后按钮隐藏；拒绝时保持；系统报错时显示手动三步 | `PASS(redroid)`：移除图块后按钮出现，点按弹「Nexus wants to add the following tile」，ADD TILE 后结果码 2、按钮隐藏；拒绝与手动三步 `NOT_RUN` |
-| FP-R197-08 | 下拉展开、图块可见 | 在应用里启停 VPN | 图块随之变化 | `PASS(redroid)`：点按启动后同一次展开内由「未连接」变为「未入网 · 长按打开」 |
-| FP-R197-09 | 长按图块 | — | 打开 Nexus 首页 | `PASS(redroid)`：长按后前台为 `link.bewith.nexus/.MainActivity` |
+| FP-R251-01 | VPN 已授权、未连接 | 看图块 / 点按（锁屏或解锁均可） | 灰色「未连接」；点按直接启动 VPN，不需解锁 | `quick_tile` 单测 `disconnected_with_permission_starts_directly_even_when_locked` |
+| FP-R251-02 | 从未授权 VPN | 点按 | 「点按授权并连接」；打开系统授权框，同意后启动；锁屏时先解锁 | 单测 `missing_permission_opens_consent_and_needs_unlock_on_lock_screen`；`PASS(redroid)`：点图块弹出系统「Connection request」，点 OK 后服务启动 |
+| FP-R251-03 | VPN 连接中或已连接 | 点按 | 高亮；点按停止（连接中则取消）；锁屏时先解锁 | 单测 `running_tile_is_active_and_stops_but_needs_unlock_when_locked`；`PASS(redroid)`：设 PIN 锁屏后点图块弹「Enter your PIN」、VPN 未停，输入 PIN 后才停止 |
+| FP-R251-04 | 已连接，通知状态为已连接 / 其他不在线 / 未入网 / 重连 | 看图块第二行 | 「3 台在线」「其他设备不在线」「未入网 · 长按打开」「正在重连」，不含设备名 | 单测 `connected_subtitle_follows_notification_state_without_device_names` |
+| FP-R251-05 | 任意状态 | 无障碍朗读 | 「Nexus 个人网络，<状态>，<点按会做什么>」 | 单测 `description_says_state_and_action` |
+| FP-R251-06 | 外壳给出不合法的事实 | 计算图块 | 退回最保守的「灰色、点按打开授权页」 | 单测 `json_roundtrip_and_bad_input_falls_back_to_consent` |
+| FP-R251-07 | Android 13+，图块未添加 | 首页点「添加到下拉快捷开关」 | 系统弹框；添加后按钮隐藏；拒绝时保持；系统报错时显示手动三步 | `PASS(redroid)`：移除图块后按钮出现，点按弹「Nexus wants to add the following tile」，ADD TILE 后结果码 2、按钮隐藏；拒绝与手动三步 `NOT_RUN` |
+| FP-R251-08 | 下拉展开、图块可见 | 在应用里启停 VPN | 图块随之变化 | `PASS(redroid)`：点按启动后同一次展开内由「未连接」变为「未入网 · 长按打开」 |
+| FP-R251-09 | 长按图块 | — | 打开 Nexus 首页 | `PASS(redroid)`：长按后前台为 `link.bewith.nexus/.MainActivity` |
 
 ## 验证
 

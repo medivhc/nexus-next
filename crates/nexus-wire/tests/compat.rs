@@ -258,6 +258,7 @@ fn request_samples() -> Vec<(&'static str, Request)> {
             handle: "cd".repeat(32),
         },
         Request::WebPushUnregister { endpoint: "https://push.example.org/wpush/abc".into() },
+        Request::SpeedTest { duration_ms: 4_000 },
     ];
     all.into_iter()
         .map(|r| {
@@ -333,6 +334,7 @@ fn request_samples() -> Vec<(&'static str, Request)> {
                 Request::ApprovalDecideWebSigned { .. } => "request.approval_decide_web_signed",
                 Request::WebPushRegister { .. } => "request.web_push_register",
                 Request::WebPushUnregister { .. } => "request.web_push_unregister",
+                Request::SpeedTest { .. } => "request.speed_test",
             };
             (name, r)
         })
@@ -528,6 +530,7 @@ fn response_samples() -> Vec<(&'static str, Response)> {
         }]),
         Response::WebSigner { enrolled: true },
         Response::WebSignChallenge { signed_at: Timestamp(1), not_after: Timestamp(120_001), challenge: vec![7; 32] },
+        Response::SpeedTestReceived { bytes: 5_000_000, elapsed_us: 4_000_123 },
     ];
     all.into_iter()
         .map(|r| {
@@ -571,6 +574,7 @@ fn response_samples() -> Vec<(&'static str, Response)> {
                 Response::VaultEntriesV2(_) => "response.vault_entries_v2",
                 Response::WebSigner { .. } => "response.web_signer",
                 Response::WebSignChallenge { .. } => "response.web_sign_challenge",
+                Response::SpeedTestReceived { .. } => "response.speed_test_received",
             };
             (name, r)
         })

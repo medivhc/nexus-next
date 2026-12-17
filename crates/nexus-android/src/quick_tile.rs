@@ -1,4 +1,4 @@
-//! 下拉快捷开关（R197，`docs/feature-points/android-quick-tile.md`）。
+//! 下拉快捷开关（R251，`docs/feature-points/android-quick-tile.md`）。
 //!
 //! 纯函数：外壳（`NexusTileService`）交来它知道的事实（VPN 服务状态、上次通知的状态与在线数、有没有 VPN 授权、
 //! 是否锁屏），这里给出图块要显示的样子和点按时要做的事。图块的文字与常驻通知（R176）同源：都只说状态和台数，
@@ -122,7 +122,7 @@ pub fn tile_view_json(facts: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    // covers: R197
+    // covers: R251
     use super::*;
 
     fn facts(service: Service) -> TileFacts {
