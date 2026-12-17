@@ -309,12 +309,12 @@ pub fn boot_id() -> Option<String> {
     }
     #[cfg(windows)]
     {
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn GetTickCount64() -> u64;
-        }
-        // SAFETY: 无参数、只读系统计数。
-        let up = unsafe { GetTickCount64() };
+        // 保持 #![forbid(unsafe_code)]，与 macOS 一致在启动时调用一次系统命令获取开机毫秒数。
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", "[Environment]::TickCount64"])
+            .output()
+            .ok()?;
+        let up = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>().ok()?;
         Some(format!("t:{}", now_ms().saturating_sub(up) / 1000))
     }
     #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", windows)))]
