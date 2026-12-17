@@ -7,6 +7,7 @@
 //! 这里有 unsafe：JNI 导出函数要求不改名（`no_mangle`），网卡来自一个原始文件描述符。
 
 mod dns_probe;
+mod local_forward;
 mod network_invite;
 mod management;
 mod managed_platform;
@@ -198,6 +199,8 @@ impl log::Log for StderrLog {
 
 /// 停止常驻程序，退出运行时后释放 VPN 网卡。
 pub fn stop() {
+    // 手机上打开服务时起的本机回环端口也跟着关掉（R209）。
+    local_forward::stop_all();
     if let Ok(mut s) = STOP.lock() {
         if let Some(tx) = s.as_mut().and_then(|daemon| daemon.signal.take()) {
             let _ = tx.send(());

@@ -162,6 +162,8 @@ final class ManagementPane {
     private void runRequest(WebMessagePort port, int id, String kind, JSONObject request) {
         try {
             if (!stillOnSameNetwork()) {
+                // 换了网络：上一张网络的已发布服务映射立刻作废（R209）。
+                if (networkDataDir != null) NexusCore.nativeLocalForwardStop(networkDataDir, "", "");
                 replyError(port, id, "state_changed", "网络已切换，请重新打开设备与服务");
                 return;
             }
@@ -178,6 +180,11 @@ final class ManagementPane {
                     raw = EnrollmentNotice.status().toString();
                 } else if ("android_enrollment_notice_status".equals(operation)) {
                     raw = EnrollmentNotice.status().toString();
+                } else if ("android_local_forward_state".equals(operation)) {
+                    raw = NexusCore.nativeLocalForwardState(dataDir);
+                } else if ("android_local_forward_stop".equals(operation)) {
+                    raw = NexusCore.nativeLocalForwardStop(dataDir,
+                        request.optString("device", ""), request.optString("service", ""));
                 } else {
                     raw = NexusCore.nativeManagement(dataDir, request.toString());
                 }
