@@ -101,7 +101,11 @@ jobs:
     needs: plan
     if: ${{ needs.plan.outputs.full == 'true' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    # main 分支的完整 CI 比 PR 模式多一遍全量测试编译（cargo test --no-run），
+    # 2026-12-16 #196 合入后 sccache 命中率因大量合并改动只有 38%，
+    # 编译测试一步就花了 79.5 分钟，整轮在 120 分钟超时被取消，Required CI gate 变红。
+    # 放宽到 180 分钟（runner 上限 360），给全量编译 + 全部 L1-L3 留余量。
+    timeout-minutes: 180
     env:
       NEXUS_CI_PR_MODE: ${{ github.event_name == 'pull_request' && '1' || '0' }}
       # Compilation-object cache across commits; complements existing Cargo target cache.
