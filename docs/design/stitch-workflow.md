@@ -66,5 +66,6 @@ url = "https://stitch.googleapis.com/mcp"
 | `b5cca5dea7594685b8e8db3f7ac38fa9` | M1 / M7 | Android 通知栏与锁屏：常驻状态通知（折叠/展开、各状态）、锁屏版本、审批通知，统一单色图标 | R176 | 2026-12-09 / `2a9c9d8` | [Android 通知栏内容](../feature-points/android-notifications.md) |
 | `9b20be89642f43358c9525c99d412595` | M1 / M7 | Android 通知栏：常驻通知头部「代理 · 节点」、展开的代理选择链与延迟、未知节点时「本地代理引擎」、锁屏不显示节点名 | R187 | 2026-12-11 / `946b8a2` | [Android 通知栏内容](../feature-points/android-notifications.md#r187代理引擎当前节点) |
 | `50f5883305a448bea3ae9cad14585664` | M1 | Android 首页「当前网络」测量面板：延迟行（数值、到哪台设备与路径、绿/黄/橙圆点；未连接 / 检查中 / 没有在线设备）与吞吐行（↓↑ Mbit/s、设备 · 路径 · 多久前、「测速」按钮；未测 / 测速中 / 未连接 / 测速失败与重试） | R196 | 2026-12-16 / `d0d2ca1` | [首页实测延迟与吞吐](../feature-points/home-speedtest.md) |
+| `a60e017006e147199923d8fefe6df905` | M1 | Android 下拉快捷开关：系统快捷设置里「Nexus」图块四态（已连接 N 台在线 / 连接中 / 未连接 / 需处理）、首页「添加到下拉快捷开关」、Android 13+ 系统添加确认框、旧系统手动添加三步 | R251 | 2026-12-16 / `3e9ef95` | [Android 下拉快捷开关](../feature-points/android-quick-tile.md) |
 
 与实现的差异写在各功能点文档里；实现已验收的部分不为贴合稿大改。经 MCP 调用 `generate_screen_from_text` 时，默认模型常在客户端 60 秒处超时且 `list_screens` 对该项目返回空、拿不到 ID；改用 `GEMINI_3_5_FLASH_LITE` 后调用在超时前返回屏幕 ID。
