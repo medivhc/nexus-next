@@ -6,8 +6,10 @@
 
 use std::{
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
+
+use n0_future::time::Instant;
 
 use rustc_hash::FxHashMap;
 use tracing::trace;
