@@ -4,7 +4,12 @@
 //! stickiness against flapping" behaviour and is what's installed when no custom
 //! selector is provided.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use n0_future::time::Instant;
 
 use rustc_hash::FxHashMap;
 use tracing::trace;
@@ -22,10 +27,30 @@ const IPV6_RTT_ADVANTAGE: Duration = Duration::from_millis(3);
 /// happens when its biased RTT is at least this much better than the current path's.
 const RTT_SWITCHING_MIN: Duration = Duration::from_millis(5);
 
-/// NEXUS: 转接路径相对中继的 RTT 劣势。
+/// NEXUS (R252): 可靠流转接的 RTT 劣势：队头阻塞 + 多一跳依赖，往返相近时优先直连。
 const NEXUS_TRANSIT_RTT_PENALTY: Duration = Duration::from_millis(50);
-/// NEXUS: UDP 转接（R183）相对中继（TCP）的优势：没有队头阻塞，往返相近时优先它。
-const NEXUS_UDP_TRANSIT_RTT_ADVANTAGE: Duration = Duration::from_millis(20);
+/// NEXUS (R252): UDP 转接（R183）的 RTT 劣势：无队头阻塞，但多一跳依赖，
+/// 往返相近时优先直连；明显更低时仍按最低延迟胜出。
+const NEXUS_UDP_TRANSIT_RTT_PENALTY: Duration = Duration::from_millis(10);
+
+/// NEXUS (R252): 同层切换的最小驻留时间。切到一条路径后，驻留期内不再因
+/// 一般性的 RTT 差异切走，避免抖动下来回跳；逃逸条件见 `select`。
+const NEXUS_SWITCH_DWELL: Duration = Duration::from_secs(10);
+
+/// NEXUS (R252): 严重劣化逃逸：当前路径 biased RTT 比全场最优差 ≥100ms 且
+/// ≥1.5 倍、或差 ≥50ms 且 ≥2 倍时，不等驻留与层级、立即切换（转接节点
+/// 劣化/将死，或中继明显快于当前 primary 时回退）。与层级提升守卫
+/// （`NEXUS_PROMOTION_MARGIN_*`）成对，保证同一组 RTT 下选择有不动点：
+/// 逃逸到 backup 后不会被无条件提升回 primary。
+const NEXUS_SEVERE_GAP_LARGE: Duration = Duration::from_millis(100);
+const NEXUS_SEVERE_GAP_SMALL: Duration = Duration::from_millis(50);
+
+/// NEXUS (R252): 层级提升守卫：当前是 backup（中继）时，只有 primary 的
+/// biased RTT 不比当前差超过 max(20ms, 当前的 20%) 才提升。否则留在明显
+/// 更快的中继上（relay 15ms 时不被 235ms 直连/310ms 转接抢走），避免
+/// 严重劣化逃逸与层级提升之间无限振荡，也避免转接对中继的层级碾压
+/// （relay 90ms 时不锁死 170ms 转接）。与控制面收益门同量级。
+const NEXUS_PROMOTION_MARGIN_MIN: Duration = Duration::from_millis(20);
 
 /// Whether a transport is a primary path or a backup.
 ///
@@ -87,12 +112,23 @@ impl TransportBias {
 /// at least 5ms better than the currently-selected path — this avoids flapping under
 /// jitter.  Across tiers, switching is immediate.
 ///
+/// NEXUS (R252): Peer Transit paths are primary, so they compete with direct paths on
+/// biased RTT (lowest latency wins) instead of only serving as a last resort; relay
+/// stays backup.  Same-tier switches additionally respect a minimum dwell time since
+/// the current path was selected, with escapes for a vanished current path, a tier
+/// improvement, and severe degradation (see `NEXUS_SEVERE_GAP`) — fallback is never
+/// delayed by the dwell.
+///
 /// The biases are configured per [`AddrKind`].  Defaults: IPv4 and IPv6 are primary
 /// (IPv6 has a 3ms RTT advantage), Relay is backup, custom transports are primary with
 /// no advantage.
 #[derive(Debug, Clone)]
 pub(crate) struct BiasedRttPathSelector {
     biases: Arc<FxHashMap<AddrKind, TransportBias>>,
+    /// NEXUS (R252): when each path was last switched to, for the dwell check.
+    /// Keyed by the path tuple itself: distinct remotes have distinct tuples, and a
+    /// rare tuple reuse only delays an optimization switch, never a fallback.
+    switched_at: Arc<Mutex<FxHashMap<FourTuple, Instant>>>,
 }
 
 impl Default for BiasedRttPathSelector {
@@ -104,18 +140,20 @@ impl Default for BiasedRttPathSelector {
             TransportBias::primary().with_rtt_advantage(IPV6_RTT_ADVANTAGE),
         );
         map.insert(AddrKind::Relay, TransportBias::backup());
-        // NEXUS: Peer Transit（经另一台设备转接，R132）是最后一级兜底：和中继同为 backup，
-        // 再加 50ms 劣势，中继可用时优先中继，直连恢复后立刻回到直连。
+        // NEXUS (R252): Peer Transit（经另一台设备转接，R132）与直连同为 primary，
+        // 按 biased RTT 选最低延迟：慢直连（矩阵实测 235–384ms）可以输给快转接，
+        // 快直连仍靠惩罚项胜出；中继保持 backup，只在 primary 全灭或严重劣化时接管。
         map.insert(
             AddrKind::Custom(crate::NEXUS_TRANSIT_TRANSPORT_ID),
-            TransportBias::backup().with_rtt_advantage(Duration::ZERO).with_rtt_disadvantage(NEXUS_TRANSIT_RTT_PENALTY),
+            TransportBias::primary().with_rtt_disadvantage(NEXUS_TRANSIT_RTT_PENALTY),
         );
         map.insert(
             AddrKind::Custom(crate::NEXUS_UDP_TRANSIT_TRANSPORT_ID),
-            TransportBias::backup().with_rtt_advantage(NEXUS_UDP_TRANSIT_RTT_ADVANTAGE),
+            TransportBias::primary().with_rtt_disadvantage(NEXUS_UDP_TRANSIT_RTT_PENALTY),
         );
         Self {
             biases: Arc::new(map),
+            switched_at: Arc::new(Mutex::new(FxHashMap::default())),
         }
     }
 }
@@ -128,6 +166,7 @@ impl BiasedRttPathSelector {
         map.insert(kind, bias);
         Self {
             biases: Arc::new(map),
+            switched_at: self.switched_at,
         }
     }
 
@@ -155,6 +194,9 @@ impl PathSelector for BiasedRttPathSelector {
         // naturally picks the lowest-RTT instance — no separate aggregation needed.
         let current = ctx.current();
         let mut best: Option<(PathSelectionData<'_>, (TransportType, i128))> = None;
+        // NEXUS (R252): lowest biased RTT ignoring tier, for the severe-degradation
+        // escape (a backup relay can be far faster than a degraded primary).
+        let mut best_any: Option<(PathSelectionData<'_>, i128)> = None;
         let mut current_key: Option<(TransportType, i128)> = None;
 
         trace!("dumping path RTTs");
@@ -172,7 +214,10 @@ impl PathSelector for BiasedRttPathSelector {
                 current_key = Some(key);
             }
             if best.as_ref().is_none_or(|(_, b)| key < *b) {
-                best = Some((psd, key));
+                best = Some((psd.clone(), key));
+            }
+            if best_any.as_ref().is_none_or(|(_, b)| key.1 < *b) {
+                best_any = Some((psd, key.1));
             }
         }
 
@@ -181,18 +226,104 @@ impl PathSelector for BiasedRttPathSelector {
             return selection;
         };
 
+        // NEXUS (R252): record every switch we emit, for the dwell check
+        // below.  If the caller vetoes the pick (relay-assist guard in
+        // remote_state), the record is for a path that was not selected:
+        // harmless, because the dwell check keys on the *current* path,
+        // and at worst a later real switch to this path dwells slightly
+        // less than the full interval.
+        let emit = |selection: &mut PathSelection, psd: &PathSelectionData<'_>| {
+            if current != Some(psd.network_path()) {
+                let mut at = self.switched_at.lock().unwrap_or_else(|e| e.into_inner());
+                // Bound the table: entries older than the dwell no longer matter.
+                let now = Instant::now();
+                at.retain(|_, t| now.duration_since(*t) < NEXUS_SWITCH_DWELL);
+                at.insert(psd.network_path().clone(), now);
+            }
+            selection.set(psd);
+        };
+
         // If we have no current path or no data for it, switch to the best.
+        // NEXUS (R252): this is also the via-died fallback — the current path
+        // vanished, so switching to the retained relay/direct path is immediate
+        // and never delayed by the dwell.
         let Some((current_tier, current_biased)) = current_key else {
-            selection.set(&best_psd);
+            emit(&mut selection, &best_psd);
             return selection;
         };
 
-        if current_tier != best_tier {
-            // Always switch across tiers (e.g. relay -> primary).
-            selection.set(&best_psd);
-        } else if best_biased + RTT_SWITCHING_MIN.as_nanos() as i128 <= current_biased {
-            // For the same tier, only switch when biased RTT is meaningfully better.
-            selection.set(&best_psd);
+        // NEXUS (R252): severe degradation escapes both dwell and tier
+        // preference (e.g. a dying transit via, or a fast relay under a
+        // degraded transit path).  Paired with the promotion guard below so
+        // selection has a fixed point for any fixed set of RTTs: escaping to
+        // a backup never bounces straight back to the degraded primary.
+        if let Some((any_psd, any_biased)) = best_any {
+            let gap = current_biased - any_biased;
+            let severe = any_biased > 0
+                && ((gap >= NEXUS_SEVERE_GAP_LARGE.as_nanos() as i128
+                    && current_biased.saturating_mul(2) >= any_biased.saturating_mul(3))
+                    || (gap >= NEXUS_SEVERE_GAP_SMALL.as_nanos() as i128
+                        && current_biased >= any_biased.saturating_mul(2)));
+            if severe && current != Some(any_psd.network_path()) {
+                emit(&mut selection, &any_psd);
+                return selection;
+            }
+        }
+
+        if current == Some(best_psd.network_path()) {
+            return selection;
+        }
+        if best_tier < current_tier {
+            // Tier improvement (relay -> primary) is immediate when the
+            // primary is not moderately worse than the current backup
+            // (R252 promotion guard): recovery must not wait out a dwell,
+            // but a much faster relay keeps carrying traffic instead of
+            // oscillating with the severe-degradation escape or being
+            // tier-crushed by a slower transit path.
+            let margin = (NEXUS_PROMOTION_MARGIN_MIN.as_nanos() as i128)
+                .max(current_biased / 5);
+            if best_biased <= current_biased + margin {
+                emit(&mut selection, &best_psd);
+            }
+        } else if best_tier == current_tier
+            && best_biased + RTT_SWITCHING_MIN.as_nanos() as i128 <= current_biased
+        {
+            // Same tier: only switch when biased RTT is meaningfully better
+            // (hysteresis) and the current path has dwelt long enough (R252).
+            // Exception: switching between the two Nexus transit data planes
+            // (reliable-stream <-> UDP, same via) is a data-plane upgrade of
+            // the same route, not route flapping — and the UDP path's
+            // validation window can close while waiting out a dwell, so it
+            // is exempt.
+            let transit_upgrade = current.is_some_and(|c| {
+                // Same via only: transit addr data is via(32) || target(32).
+                fn via_of<'a>(p: &'a FourTuple) -> Option<&'a [u8]> {
+                    match p {
+                    FourTuple::Custom { remote, .. }
+                        if matches!(
+                            remote.id(),
+                            crate::NEXUS_TRANSIT_TRANSPORT_ID
+                                | crate::NEXUS_UDP_TRANSIT_TRANSPORT_ID
+                        ) =>
+                    {
+                        remote.data().get(..32)
+                    }
+                        _ => None,
+                    }
+                }
+                via_of(c).is_some() && via_of(c) == via_of(best_psd.network_path())
+            });
+            let dwelt = transit_upgrade
+                || current.is_none_or(|c| {
+                    self.switched_at
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(c)
+                        .is_none_or(|t| t.elapsed() >= NEXUS_SWITCH_DWELL)
+                });
+            if dwelt {
+                emit(&mut selection, &best_psd);
+            }
         }
         selection
     }
@@ -323,6 +454,228 @@ mod tests {
         let v4_2 = v4(2);
         let chosen = select_with_default(None, vec![psd(&v4_1, 20), psd(&v4_2, 10)]);
         assert_eq!(chosen.as_ref(), Some(&v4_2));
+    }
+
+    // covers: R252
+    fn transit_udp(tag: u8) -> transports::FourTuple {
+        transports::FourTuple::from_remote(Addr::Custom(iroh_base::CustomAddr::from_parts(
+            crate::NEXUS_UDP_TRANSIT_TRANSPORT_ID,
+            &[tag; 64],
+        )))
+    }
+
+    // covers: R252
+    fn transit_stream(tag: u8) -> transports::FourTuple {
+        transports::FourTuple::from_remote(Addr::Custom(iroh_base::CustomAddr::from_parts(
+            crate::NEXUS_TRANSIT_TRANSPORT_ID,
+            &[tag; 64],
+        )))
+    }
+
+    #[test]
+    fn r252_transit_competes_with_direct_on_biased_rtt() {
+        // Slow direct (235ms, field matrix) loses to fast UDP transit (77+10 penalty).
+        let direct = v4(1);
+        let via = transit_udp(1);
+        let chosen = select_with_default(Some(&direct), vec![psd(&direct, 235), psd(&via, 77)]);
+        assert_eq!(chosen.as_ref(), Some(&via));
+        // Fast direct keeps winning: transit penalty means near-equal RTT stays direct.
+        let chosen = select_with_default(Some(&direct), vec![psd(&direct, 80), psd(&via, 77)]);
+        assert_eq!(chosen, None);
+        // Stream transit carries the 50ms head-of-line penalty.
+        let stream = transit_stream(2);
+        let chosen = select_with_default(Some(&direct), vec![psd(&direct, 100), psd(&stream, 77)]);
+        assert_eq!(chosen, None, "77+50 biased must not beat 100 direct");
+        let chosen = select_with_default(Some(&direct), vec![psd(&direct, 200), psd(&stream, 77)]);
+        assert_eq!(chosen.as_ref(), Some(&stream));
+        // Transit promotes over relay only within the promotion margin
+        // (biased 110 vs relay 90: diff = margin 20ms), not by tier crush.
+        let relay = relay(1);
+        let chosen = select_with_default(Some(&relay), vec![psd(&relay, 90), psd(&via, 100)]);
+        assert_eq!(chosen.as_ref(), Some(&via));
+        let chosen = select_with_default(Some(&relay), vec![psd(&relay, 90), psd(&via, 120)]);
+        assert_eq!(chosen, None, "biased 130 vs relay 90 exceeds the promotion margin");
+    }
+
+    #[test]
+    fn r252_severe_degradation_escapes_tier_and_dwell() {
+        // Degraded transit (300+10) under a fast relay (15): fall back immediately.
+        let via = transit_udp(1);
+        let relay = relay(1);
+        let chosen = select_with_default(Some(&via), vec![psd(&via, 300), psd(&relay, 15)]);
+        assert_eq!(chosen.as_ref(), Some(&relay));
+        // Merely worse relay does not steal from a primary: 120 vs 90 is not severe.
+        let chosen = select_with_default(Some(&via), vec![psd(&via, 120), psd(&relay, 90)]);
+        assert_eq!(chosen, None);
+        // Gap without 2x is not severe either: 210 vs 150.
+        let direct = v4(1);
+        let chosen = select_with_default(Some(&direct), vec![psd(&direct, 210), psd(&relay, 150)]);
+        assert_eq!(chosen, None);
+    }
+
+    #[test]
+    fn r252_dwell_blocks_same_tier_flapping_but_not_fallback() {
+        let direct = v4(1);
+        let via = transit_udp(1);
+        let selector = BiasedRttPathSelector::default();
+        // Switch direct -> transit (severe gap, immediate), recording the switch.
+        let ctx =
+            PathSelectionContext::for_test(Some(&direct), vec![psd(&direct, 235), psd(&via, 77)]);
+        assert_eq!(selector.select(&ctx).selected(), Some(&via));
+        // Direct recovers to slightly better within the dwell: no flap back.
+        let ctx = PathSelectionContext::for_test(Some(&via), vec![psd(&via, 77), psd(&direct, 60)]);
+        assert_eq!(
+            selector.select(&ctx).selected(),
+            None,
+            "dwell must block the switch back"
+        );
+        // Via dies (path vanished): fallback to direct is immediate despite dwell.
+        let relay = relay(1);
+        let ctx =
+            PathSelectionContext::for_test(Some(&via), vec![psd(&direct, 60), psd(&relay, 90)]);
+        assert_eq!(selector.select(&ctx).selected(), Some(&direct));
+        // Severe degradation also escapes the dwell on the same selector.
+        let ctx =
+            PathSelectionContext::for_test(Some(&direct), vec![psd(&direct, 60), psd(&via, 77)]);
+        assert_eq!(
+            selector.select(&ctx).selected(),
+            None,
+            "60 direct stays over 77+10 transit"
+        );
+        let ctx =
+            PathSelectionContext::for_test(Some(&via), vec![psd(&via, 400), psd(&direct, 60)]);
+        assert_eq!(
+            selector.select(&ctx).selected(),
+            Some(&direct),
+            "severe gap escapes dwell"
+        );
+    }
+
+    #[test]
+    fn r252_transit_data_plane_upgrade_skips_dwell() {
+        // Stream transit selected first (records the switch), UDP transit of the
+        // same via appears moments later: upgrade immediately, dwell or not.
+        let direct = v4(1);
+        let stream = transit_stream(1);
+        let udp = transit_udp(1);
+        let selector = BiasedRttPathSelector::default();
+        let ctx = PathSelectionContext::for_test(
+            Some(&direct),
+            vec![psd(&direct, 400), psd(&stream, 77)],
+        );
+        assert_eq!(selector.select(&ctx).selected(), Some(&stream));
+        let ctx = PathSelectionContext::for_test(
+            Some(&stream),
+            vec![psd(&stream, 77), psd(&udp, 77), psd(&direct, 400)],
+        );
+        assert_eq!(
+            selector.select(&ctx).selected(),
+            Some(&udp),
+            "77+10 must upgrade over 77+50 without dwell"
+        );
+    }
+
+    #[test]
+    fn r252_selection_has_a_fixed_point() {
+        // For a fixed set of RTTs, repeatedly applying select (feeding the
+        // pick back as current) must stabilize within two steps — no
+        // severe-escape <-> tier-promotion oscillation.
+        let direct = v4(1);
+        let relay = relay(1);
+        let via = transit_udp(1);
+        let scenarios: Vec<Vec<(&transports::FourTuple, u64)>> = vec![
+            // Reviewer scenario: degraded transit, slow direct, fast relay.
+            vec![(&via, 310), (&direct, 235), (&relay, 15)],
+            // Moderate transit vs relay (tier-crush case).
+            vec![(&via, 170), (&relay, 90)],
+            vec![(&via, 100), (&relay, 90)],
+            vec![(&direct, 60), (&via, 77), (&relay, 90)],
+            vec![(&direct, 235), (&via, 77), (&relay, 300)],
+            vec![(&direct, 14), (&via, 77), (&relay, 15)],
+        ];
+        for paths in scenarios {
+            for (start, _) in &paths {
+                let selector = BiasedRttPathSelector::default();
+                let mut current = (*start).clone();
+                for step in 0..4 {
+                    let ctx = PathSelectionContext::for_test(
+                        Some(&current),
+                        paths.iter().map(|(p, r)| psd(p, *r)).collect(),
+                    );
+                    match selector.select(&ctx).selected() {
+                        None => break,
+                        Some(next) => {
+                            assert!(step < 2, "no fixed point from {start:?} in {paths:?}");
+                            current = next.clone();
+                        }
+                    }
+                }
+                // One more application at the fixed point changes nothing.
+                let ctx = PathSelectionContext::for_test(
+                    Some(&current),
+                    paths.iter().map(|(p, r)| psd(p, *r)).collect(),
+                );
+                assert_eq!(selector.select(&ctx).selected(), None, "fixed point from {start:?}");
+            }
+        }
+        // Explicit second step: escape transit 310 -> relay 15, then the
+        // promotion guard keeps relay (direct 235 / transit 320 biased are
+        // far beyond the margin).
+        let selector = BiasedRttPathSelector::default();
+        let paths = vec![psd(&via, 310), psd(&direct, 235), psd(&relay, 15)];
+        let ctx = PathSelectionContext::for_test(Some(&via), paths);
+        assert_eq!(selector.select(&ctx).selected(), Some(&relay));
+        let paths = vec![psd(&via, 310), psd(&direct, 235), psd(&relay, 15)];
+        let ctx = PathSelectionContext::for_test(Some(&relay), paths);
+        assert_eq!(selector.select(&ctx).selected(), None);
+    }
+
+    #[test]
+    fn r252_moderate_transit_vs_relay_both_directions() {
+        let via = transit_udp(1);
+        let relay = relay(1);
+        // Current relay 90: transit 170 (biased 180) does not tier-crush.
+        assert_eq!(
+            select_with_default(Some(&relay), vec![psd(&relay, 90), psd(&via, 170)]),
+            None
+        );
+        // Current transit 170: relay 90 is severely better (gap 90, 2x) -> escape.
+        assert_eq!(
+            select_with_default(Some(&via), vec![psd(&via, 170), psd(&relay, 90)]).as_ref(),
+            Some(&relay)
+        );
+    }
+
+    #[test]
+    fn r252_dwell_expiry_allows_switch_and_upgrade_needs_same_via() {
+        let direct = v4(1);
+        let via = transit_udp(1);
+        let selector = BiasedRttPathSelector::default();
+        let ctx = PathSelectionContext::for_test(Some(&direct), vec![psd(&direct, 235), psd(&via, 77)]);
+        assert_eq!(selector.select(&ctx).selected(), Some(&via));
+        // Within dwell: direct slightly better does not switch back.
+        let ctx = PathSelectionContext::for_test(Some(&via), vec![psd(&via, 77), psd(&direct, 60)]);
+        assert_eq!(selector.select(&ctx).selected(), None);
+        // Backdate the switch record past the dwell: now it switches.
+        selector
+            .switched_at
+            .lock()
+            .unwrap()
+            .insert(via.clone(), Instant::now() - NEXUS_SWITCH_DWELL - Duration::from_secs(1));
+        let ctx = PathSelectionContext::for_test(Some(&via), vec![psd(&via, 77), psd(&direct, 60)]);
+        assert_eq!(selector.select(&ctx).selected(), Some(&direct));
+        // Transit upgrade exemption requires the same via (addr prefix):
+        // stream via tag 1 -> UDP via tag 2 is a route change, dwell applies.
+        let stream = transit_stream(1);
+        let udp_other_via = transit_udp(2);
+        let selector = BiasedRttPathSelector::default();
+        let ctx = PathSelectionContext::for_test(Some(&direct), vec![psd(&direct, 400), psd(&stream, 77)]);
+        assert_eq!(selector.select(&ctx).selected(), Some(&stream));
+        let ctx = PathSelectionContext::for_test(
+            Some(&stream),
+            vec![psd(&stream, 77), psd(&udp_other_via, 77), psd(&direct, 400)],
+        );
+        assert_eq!(selector.select(&ctx).selected(), None, "different via must respect dwell");
     }
 
     #[test]

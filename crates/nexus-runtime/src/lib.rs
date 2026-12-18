@@ -5036,17 +5036,26 @@ impl<T: Transport, S: System> Node<T, S> {
         rotations.push((signed_rotation.clone(), signed_roster.clone()));
         // Vault 条目按「根密钥 × 设备密钥」加密：先在内存里重新加密好，和新根一起落盘。
         let vault = self.vault_resealed(&old_root, &new_root)?;
+        // 连接配置由根签名：内容原样以新根重签，和新根一起落盘（R126）。
+        // 不重签的话换根后旧签名失效，全网静默回落默认策略，显式 disabled/deny 会被翻转。
+        let connectivity = self.resign_connectivity_for_rotation(&old_root, &new_root, signed_roster.roster.version)?;
         let persist = || -> io::Result<()> {
             save(&self.system, KEY_ROOT_KEY, &new_seed)?;
             save(&self.system, KEY_ROOT_PUB, &new_pub)?;
             save(&self.system, KEY_ROSTER, &signed_roster)?;
             save(&self.system, KEY_ROTATIONS, &rotations)?;
             save(&self.system, vault::KEY_VAULT, &vault)?;
+            if let Some(config) = &connectivity {
+                save(&self.system, connectivity::KEY_CONNECTIVITY, config)?;
+            }
             self.recovery_record(new_pub, nexus_wire::RecoveryCheck::Unconfirmed, Some(self.system.now()))?;
             Ok(())
         };
         persist().map_err(internal)?;
         *self.vault.borrow_mut() = vault;
+        if let Some(config) = &connectivity {
+            self.connectivity.borrow_mut().config = Some(config.clone());
+        }
         {
             let mut t = self.trust.borrow_mut();
             t.root = Some(new_pub);
@@ -5056,7 +5065,16 @@ impl<T: Transport, S: System> Node<T, S> {
         }
         self.roster_epoch.send_modify(|v| *v += 1);
         drop(_write);
+        if connectivity.is_some() {
+            self.apply_connectivity().await;
+        }
+        // 先广播名册（节点先认新根），再广播新根重签的连接配置；
+        // push_roster 本身也会在名册后跟推配置，这里再推一次补上那次的静默失败。
+        // 离线节点上线时经名册补推与 ConfigSync 轮询拿到新配置。
         let (pushed, unreachable) = self.broadcast_roster(None).await;
+        if connectivity.is_some() {
+            let _ = self.broadcast_connectivity().await;
+        }
         self.vault_repush_all(&unreachable).await;
         Ok(nexus_wire::RootRotateReport {
             old_root: old_pub,

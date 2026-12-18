@@ -862,6 +862,14 @@ impl RemoteStateActor {
     ///
     /// Currently we need to have 1 IP path, with a good enough latency.
     fn check_connections(&mut self) {
+        // NEXUS (R252): periodic re-selection (5s tick).  Path events alone
+        // never re-run the selector, so dwell expiry, gradual RTT
+        // degradation, and moderate-benefit switches could wait forever.
+        // The selector's fixed-point guards (promotion margin + severe
+        // escape) keep this from oscillating.
+        if !self.connections.is_empty() {
+            self.select_path();
+        }
         let mut is_goodenough = true;
         for conn_state in self.connections.values() {
             let mut is_conn_goodenough = false;
