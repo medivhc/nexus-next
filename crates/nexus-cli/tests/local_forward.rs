@@ -90,5 +90,17 @@ scenario! {
         let opened = forwards.open(&ctl, "home", "web").await.unwrap();
         assert_eq!(forwards.stop(None, Some("web")), 1);
         assert!(http_get(opened.port, "/").await.is_none(), "按服务名停止后端口应当关闭");
+
+        // FP-R209-04：授权/发布被撤销后，已开端口的新连接被常驻程序拒绝，原因记在 last_error；
+        // 再点一次先预检，立即报错而不是拿到一个刷新的有效期。
+        let opened = forwards.open(&ctl, "home", "web").await.unwrap();
+        assert_eq!(http_get(opened.port, "/").await.as_deref(), Some("hello from home"));
+        w.cli_ok("home", &["unpublish", "web"]).await;
+        assert!(http_get(opened.port, "/").await.is_none(), "撤销发布后新连接应当被拒");
+        let state = forwards.state();
+        assert_eq!(state.len(), 1, "端口还开着，只是新连接被拒");
+        assert!(state[0].last_error.is_some(), "被拒原因应当记下来给界面显示");
+        assert_eq!(forwards.open(&ctl, "home", "web").await.unwrap_err().code, "not_found", "复用也要先预检");
+        assert_eq!(forwards.stop(None, None), 1);
     },
 }

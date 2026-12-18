@@ -1183,8 +1183,8 @@
 ## 手机安全上下文（R209）
 
 ### R209 Android 打开已发布的 HTTP 服务：映射到本机回环端口
-- 状态：已实现（未改线上协议、未改常驻程序；每个连接仍是 `svc.connect@<设备>/svc/<服务>` 授权与审计。`nexus-cli` 回环转发表由 `crates/nexus-cli/tests/local_forward.rs` 两个场景 `PASS(real)`（`sim` 不适用：要真的绑本机端口）覆盖：127.0.0.1 端口与内容、复用端口并刷新到期、非 http/不存在服务预检失败不开端口、并发上限 `too_many_services`、停止与到期关端口；`nexus-android` 单测 `local_forward::tests` `PASS`；管理页 `tsc --noEmit` + `vite build` `PASS`；Android 外壳 `javac` 与 AOSP/真机 `isSecureContext` 断言 `NOT_RUN`（本环境没有 Android SDK）。见 [设计与验收](docs/feature-points/android-localhost-forward.md)）
+- 状态：已实现（未改线上协议、未改常驻程序；每个连接仍是 `svc.connect@<设备>/svc/<服务>` 授权与审计。`nexus-cli` 回环转发表由 `crates/nexus-cli/tests/local_forward.rs` 两个场景 `PASS(real)`（`sim` 不适用：要真的绑本机端口）覆盖：127.0.0.1 端口与内容、复用端口并刷新到期、非 http/不存在服务预检失败不开端口、并发上限 `too_many_services`、停止与到期关端口、撤销发布后新连接被拒且 `last_error` 有值、复用路径同样先预检；`nexus-android` 单测 `local_forward::tests` `PASS`；管理页 `tsc --noEmit` + `vite build` `PASS`；Android 外壳 `javac` 与 AOSP/真机 `isSecureContext` 断言 `NOT_RUN`（本环境没有 Android SDK）。见 [设计与验收](docs/feature-points/android-localhost-forward.md)）
 - 在 Android 应用里对 `--proto http` 的服务点「打开服务」，Nexus 在本机 `127.0.0.1` 上开一个端口并打开 `http://127.0.0.1:<端口>`：浏览器把它当安全上下文（Service Worker / PWA 安装、`crypto.subtle`、摄像头、剪贴板等可用）。`http://<服务>.<设备>.internal` 直连仍可用，只是不是安全上下文。
-- 点开前先预检（服务存在、有授权、发布方在线），失败立即报错且不开端口。只映射 `http`；`tcp` / `vnc` / `rdp` / `ssh` / `udp` 仍返回原来的 `.internal` 地址；网页节点、临时分享、`nexus open`、`nexus connect` 不变。
+- 点开前先预检（服务存在、有授权、发布方在线），失败立即报错且不开端口；复用已开着的端口时也一样预检，撤销发布或授权后再点一次立即报错，不会拿到刷新的有效期。只映射 `http`；`tcp` / `vnc` / `rdp` / `ssh` / `udp` 仍返回原来的 `.internal` 地址；网页节点、临时分享、`nexus open`、`nexus connect` 不变。
 - 同一 `(设备, 服务)` 再点一次复用同一个本机端口并从当前时刻重新算 30 分钟；最多同时 4 个（超出 `too_many_services`）；停止 VPN、切换网络、点管理页「停止本机转发」或到期后端口立即关闭。管理页显示本机端口、剩余时间、停止按钮与最近一次连接被拒的原因。
 - 边界：`Host` 头不改写（只认自己域名的服务可能拒绝；绝对地址重定向到 `*.internal` 会离开安全上下文）；不做 TLS；回环端口不按调用方鉴权（手机上其他应用也能连，远端授权仍是本机身份）。

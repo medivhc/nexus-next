@@ -130,8 +130,8 @@ C 与 R159 遵循同一条原则：**不放宽授权边界，只换承载**。�
 
 | 文件 | 内容 |
 |---|---|
-| `crates/nexus-cli/src/local_forward.rs` | `LocalForwards`：表与转发都在这里。`open`（预检 `authorized_service` + `open_connect` → 绑 `127.0.0.1:0` → 起任务）、`state`、`stop`；只接受 `UnixCtl`（与 `open_desktop_service` 一致，`Ctl::open` 的 future 没有 `Send` 约束，`tokio::spawn` 需要具体类型）；并发上限 4、有效期 30 分钟、重复打开复用端口并刷新到期、每个连接各走 `svc.connect@<设备>/svc/<服务>`，被拒原因记在 `last_error`（成功连上清空） |
-| `crates/nexus-android/src/local_forward.rs` | 应用进程里的常驻运行时（1 个 worker 线程，`OnceLock`）+ 单例表；`open_service`（`http` 走回环，其它协议保持 `.internal`）、`state_json`、`stop_json`、`stop_all` |
+| `crates/nexus-cli/src/local_forward.rs` | `LocalForwards`：表与转发都在这里。`open`（自己预检后转 `open_checked`）、`open_checked`（调用方已预检过协议时用，省掉一次最长 20 秒的服务列表查询；**预检在复用之前**，复用已有端口也要先确认服务存在、有授权、发布方在线）、`state`、`stop`；只接受 `UnixCtl`（与 `open_desktop_service` 一致，`Ctl::open` 的 future 没有 `Send` 约束，`tokio::spawn` 需要具体类型）；并发上限 4、有效期 30 分钟、重复打开复用端口并刷新到期、每个连接各走 `svc.connect@<设备>/svc/<服务>`，被拒原因记在 `last_error`（成功连上清空） |
+| `crates/nexus-android/src/local_forward.rs` | 应用进程里的常驻运行时（1 个 worker 线程，`OnceLock`）+ 单例表；`open_service`（查一次服务列表后把协议传给 `open_checked`，`http` 走回环，其它协议保持 `.internal`；最坏耗时由三段串行 60 秒降到两段 40 秒）、`state_json`、`stop_json`、`stop_all` |
 | `crates/nexus-android/src/management.rs` | `nativeManagementService` 改为调 `local_forward::open_service`（回复多带 `port`、`expires_at_ms`）；新增 `nativeLocalForwardState`、`nativeLocalForwardStop` |
 | `crates/nexus-android/src/lib.rs` | `stop()` 先 `local_forward::stop_all()`：停止 VPN 即关本机端口 |
 | `android/src/link/bewith/nexus/NexusCore.java` | 两个新 native 声明 |
@@ -155,11 +155,22 @@ C 与 R159 遵循同一条原则：**不放宽授权边界，只换承载**。�
 | FP-R209-01 安全上下文 | `NOT_RUN` | 需要 Android 模拟器（redroid/AOSP）+ 浏览器；本环境没有 Android SDK / 模拟器。`tools/android_management_e2e.py` 已更新查看器 intent-filter 接受 `127.0.0.1`，由 CI 跑 |
 | FP-R209-02 透明转发 | `PASS(real)`（GET 内容） | `crates/nexus-cli/tests/local_forward.rs`：`http_get(port, "/") == "hello from home"`；chunked / WebSocket / 重定向沿用既有 `nexus open` 同一套 `pipe`/转发实现，未在本轮重跑 |
 | FP-R209-03 Host 与绝对重定向提示 | 实现（界面文案）；行为 `NOT_RUN` | 管理页转发块提示「Host 头不改写…绝对地址重定向到原域名会离开安全上下文」；真实跳转行为需模拟器 |
-| FP-R209-04 授权先行 | `PASS(real)`（未授权/不存在/非 http 预检失败不开端口）；撤销场景实现未自动化 | `local_forwards.rs` 断言 `unsupported_protocol` / `not_found` 后 `state()` 条数不变；撤销后新连接被拒原因写入 `last_error` 并显示在界面 |
+| FP-R209-04 授权先行 | `PASS(real)`（未授权/不存在/非 http 预检失败不开端口；撤销发布后新连接被拒且 `last_error` 非空；复用路径也预检） | `local_forward.rs` 断言 `unsupported_protocol` / `not_found` 后 `state()` 条数不变；第二个场景 `unpublish` 后断言端口不可连、`last_error` 有值、再 `open` 报 `not_found` |
 | FP-R209-05 生命周期 | `PASS(real)`（复用、刷新到期、到期关闭、停止、并发上限）；VPN 停止/切网未自动化 | `local_forwards.rs` 两个场景；`stop()` 与 `ManagementPane` 的切网清理由实现与外壳调用保证 |
-| FP-R209-06 与 `.internal` 不冲突 | 既有测试回归 | `cargo test -p nexus-cli --test open --test management`（`open_desktop_service` 未改）、`python3 tools/check.py`（198/198）、`python3 tools/manual_check.py` |
-| FP-R209-07 协议与旧端 | `PASS` | 未改 `nexus-wire` / `nexus-runtime`；`FEATURES.md` 198 条与 covers 对齐（`tools/check.py`）；管理页 `tsc --noEmit` + `vite build` 通过 |
+| FP-R209-06 与 `.internal` 不冲突 | 既有测试回归 | `cargo test -p nexus-cli --test open --test management`（`open_desktop_service` 未改）、`python3 tools/check.py`（199/199）、`python3 tools/manual_check.py` |
+| FP-R209-07 协议与旧端 | `PASS` | 未改 `nexus-wire` / `nexus-runtime`；`FEATURES.md` 199 条与 covers 对齐（`tools/check.py`）；管理页 `tsc --noEmit` + `vite build` 通过 |
 | FP-R209-08 分流/出口边界 | `NOT_RUN` | 需要模拟器/真机开按应用分流验证回环不经 TUN |
 | Android 外壳编译（`javac`）与真机 | `NOT_RUN` / `BLOCKED(real-device)` | 本环境没有 Android SDK（`android.jar`），只做了代码走查与 Rust 侧单测 |
+
+### 已知限制（合入前记录，未在本轮修）
+
+| 位置 | 限制 | 影响 |
+|---|---|---|
+| `local_forward.rs` `remove(key, port)` | 用端口相等做代际守卫：`stop()` 返回后旧任务才被调度，若此时新 `open` 恰好绑到刚释放的同一端口，旧任务的 `remove` 会误删新条目 | 窗口极窄（`select` 结束与 `remove` 之间没有 await）；改成递增 generation id 更稳 |
+| `local_forward.rs` `now_ms()` | TTL 判定与 `wait_until_expired` 依赖墙钟（`SystemTime`） | 手机改时间或 NTP 跳变会让映射提前失效或超期存活；前端 `Date.now()` 用同一时钟，显示仍一致 |
+| `local_forward.rs` `open` 上限判断 | 已到期但任务未收尾的条目仍计入 `limit`（`state()` 会过滤掉它们） | 极端情况下界面显示 2 个却返回 `too_many_services`，窗口约等于任务唤醒延迟 |
+| `local_forward.rs` `serve` | 每个转发端口的并发连接数无上限（与桌面 `forward_forever` 一致；桌面 Tauri 侧有 `Semaphore::new(12)`，Android 侧没有） | 本机其他应用可以打满 |
+| `management.rs` `nativeLocalForwardState` / `Stop` | 接收 `dataDir` 但 Rust 侧忽略（进程级单例） | 切网靠 `ManagementPane.stillOnSameNetwork()` 清空，语义正确但签名有误导性 |
+| `open_service` 整体耗时 | 查服务列表（20 秒上限）+ 探活（20 秒上限）仍串行 | 管理页 `worker` 只有 2 个线程、16 队列，两次「打开服务」并发仍会占住查询；本轮只去掉了重复的那一次预检（60 秒 → 40 秒） |
 
 本机已执行：`cargo test -p nexus-cli --test local_forward`（2 个 real 场景通过）、`cargo test -p nexus-android`（55 项通过，含 `local_forward::tests`）、`cargo check -p nexus-android --all-targets`、`npm run build`、`python3 tools/check.py`、`python3 tools/manual_check.py`。

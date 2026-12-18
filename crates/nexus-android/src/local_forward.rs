@@ -38,6 +38,9 @@ pub fn stop_all() {
 
 /// 打开一个服务：`http` 走本机回环映射，返回 `http://127.0.0.1:<端口>`；
 /// 其它协议保持原来的 `.internal` 地址（查看器、命令行自己按协议访问）。
+///
+/// 这里已经查过一次服务列表（`authorized_service`，最长 20 秒），所以把协议直接传给
+/// `open_checked`，不再让转发表重复查一遍；最坏耗时从三段串行（60 秒）降到两段（40 秒）。
 pub fn open_service(data_dir: &str, device: &str, service: &str) -> Result<Value, Error> {
     let ctl = UnixCtl::new(Path::new(data_dir), None);
     let info = runtime().block_on(management::authorized_service(&ctl, device, service))?;
@@ -45,7 +48,7 @@ pub fn open_service(data_dir: &str, device: &str, service: &str) -> Result<Value
         return Err(Error::new("unsupported_protocol", "不支持打开此协议"));
     }
     if info.proto == "http" {
-        let opened = runtime().block_on(forwards().open(&ctl, device, service))?;
+        let opened = runtime().block_on(forwards().open_checked(&ctl, device, service, &info.proto))?;
         return Ok(json!({
             "address": opened.address,
             "launched": false,

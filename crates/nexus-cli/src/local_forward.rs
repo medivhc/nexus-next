@@ -72,20 +72,32 @@ impl LocalForwards {
         Self { entries: Mutex::new(HashMap::new()), limit, ttl }
     }
 
-    /// 打开一个 `http` 服务的本机映射。
-    ///
-    /// 顺序：同键已开着就复用端口并把到期时间刷新为「现在 + 有效期」；否则先预检（服务存在、有授权、发布方在线），
-    /// 再绑 `127.0.0.1:0` 并在当前运行时里起转发任务。预检失败时不会绑任何端口。
+    /// 打开一个 `http` 服务的本机映射：先自己预检（服务存在、有授权、发布方在线），再交给 [`Self::open_checked`]。
     pub async fn open(self: &Arc<Self>, ctl: &UnixCtl, device: &str, service: &str) -> Result<Opened, Error> {
+        let info = authorized_service(ctl, device, service).await?;
+        self.open_checked(ctl, device, service, &info.proto).await
+    }
+
+    /// 同 [`Self::open`]，但调用方已经预检过这个服务（拿得到它的协议）时用这个，省掉一次最长 20 秒的服务列表查询。
+    ///
+    /// 顺序：**先预检**（服务存在、有授权、发布方在线）——复用已有端口时也一样预检，服务被取消发布或授权被撤销后
+    /// 再点一次立即报错，不会拿到一个刷新的有效期；预检通过后同键已开着就复用端口并把到期时间刷新为
+    /// 「现在 + 有效期」，否则再探活、绑 `127.0.0.1:0` 并在当前运行时里起转发任务。预检失败时不会绑任何端口。
+    pub async fn open_checked(
+        self: &Arc<Self>,
+        ctl: &UnixCtl,
+        device: &str,
+        service: &str,
+        proto: &str,
+    ) -> Result<Opened, Error> {
         let device = identifier(device.to_string())?;
         let service = identifier(service.to_string())?;
+        if proto != "http" {
+            return Err(Error::new("unsupported_protocol", "只有 HTTP 服务能映射到本机回环端口"));
+        }
         let key = (device.clone(), service.clone());
         if let Some(opened) = self.reuse(&key, now_ms()) {
             return Ok(opened);
-        }
-        let info = authorized_service(ctl, &device, &service).await?;
-        if info.proto != "http" {
-            return Err(Error::new("unsupported_protocol", "只有 HTTP 服务能映射到本机回环端口"));
         }
         // 先确认能连上（授权、发布端在线、对方程序在运行），再开端口；连不上就立即报错，不留半开的端口。
         let probe = tokio::time::timeout(Duration::from_secs(20), crate::open_connect(ctl, &device, &service, None))
