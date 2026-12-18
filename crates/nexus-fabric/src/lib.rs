@@ -153,6 +153,22 @@ pub trait Transport {
         let _ = (peer, conn);
         false
     }
+    /// 淘汰到 `peer` 的缓存连接，但只在缓存仍是 `conn` 这一条时（R253）。
+    /// 请求在缓存连接上超时/失败后调用：这条连接可能已是僵尸（路径黑洞但
+    /// 尚未被 QUIC 空闲超时关闭），继续复用会让后续探针反复离线。
+    /// 只影响后续取连接，不主动关闭连接本身——其他并发请求在它上面的
+    /// 在途流不受影响。返回是否真的淘汰了。
+    fn evict_connection(&self, peer: NodeId, conn: &Self::Conn) -> bool {
+        let _ = (peer, conn);
+        false
+    }
+    /// 淘汰到 `peer` 的当前缓存连接（不指定是哪一条，R253）。
+    /// 探针整体超时、拿不到具体连接时调用，让下一次探针重新拨号，
+    /// 而不是继续复用可能已僵尸的缓存。返回是否真的淘汰了。
+    fn evict_cached_connection(&self, peer: NodeId) -> bool {
+        let _ = peer;
+        false
+    }
     /// 到 `node` 的连接现在的路径（M5.1）。没有连接时为空；不区分路径的传输（仿真）给出一条。
     fn paths(&self, node: NodeId) -> Vec<nexus_wire::PathInfo> {
         let _ = node;

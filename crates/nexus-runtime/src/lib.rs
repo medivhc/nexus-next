@@ -1750,6 +1750,8 @@ impl<T: Transport, S: System> Node<T, S> {
         body: Request,
     ) -> io::Result<(Response, Option<nexus_core_proto::PathKind>)> {
         // 建连和发送有自己的时限；等回应的时限由调用方定（agent 的请求可能要等审批，M12.1）。
+        // R253：失败时若连接已被新连接取代，或淘汰掉这条（可能已僵尸的）缓存连接，
+        // 就重新拨号重试一次；新拨连接再失败则如实报错，不无限重试。
         for retry_on_replace in [proto == Proto::Rpc, false] {
             let conn = tokio::time::timeout(REQUEST_TIMEOUT, self.transport.connect(to, proto))
                 .await
@@ -1764,14 +1766,14 @@ impl<T: Transport, S: System> Node<T, S> {
             };
             let mut stream = match tokio::time::timeout(REQUEST_TIMEOUT, send).await {
                 Ok(Ok(stream)) => stream,
-                Ok(Err(_)) if retry_on_replace && self.transport.connection_replaced(to, &conn) => continue,
+                Ok(Err(_)) if retry_on_replace && (self.transport.connection_replaced(to, &conn) || self.transport.evict_connection(to, &conn)) => continue,
                 Ok(Err(e)) => return Err(e),
-                Err(_) if retry_on_replace && self.transport.connection_replaced(to, &conn) => continue,
+                Err(_) if retry_on_replace && (self.transport.connection_replaced(to, &conn) || self.transport.evict_connection(to, &conn)) => continue,
                 Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "超时")),
             };
             let resp = match read_response(&mut stream).await {
                 Ok(resp) => resp,
-                Err(_) if retry_on_replace && self.transport.connection_replaced(to, &conn) => continue,
+                Err(_) if retry_on_replace && (self.transport.connection_replaced(to, &conn) || self.transport.evict_connection(to, &conn)) => continue,
                 Err(e) => return Err(e),
             };
             drain(&mut stream).await;
@@ -5161,7 +5163,13 @@ impl<T: Transport, S: System> Node<T, S> {
     async fn probe(&self, device: &Device) -> Result<StatusReport, WireError> {
         let started = self.system.now();
         // 探测总是以本机设备的身份进行；agent 能看到什么，由调用方按授权过滤。
-        let reply = tokio::time::timeout(REQUEST_TIMEOUT, self.request(device, Request::NodeInfo, None)).await;
+        // R253：探针超时先淘汰缓存连接再重探一次——超时可能只是缓存连接已僵尸
+        // （路径黑洞但未被空闲超时关闭），直接判离线会让后续探针反复复用它横跳。
+        // 淘汰只影响后续取连接，不关闭连接本身，在途流不受影响。
+        let mut reply = tokio::time::timeout(REQUEST_TIMEOUT, self.request(device, Request::NodeInfo, None)).await;
+        if reply.is_err() && self.transport.evict_cached_connection(device.node_id) {
+            reply = tokio::time::timeout(REQUEST_TIMEOUT, self.request(device, Request::NodeInfo, None)).await;
+        }
         let rtt_ms = self.system.now().millis_since(started);
         // 节点自述的补充（R148）：在线时在已建好的连接上再问一次（不计入往返时间），只等一个按往返时间算的短超时：
         // 旧版本立即回应「不认识」，慢的对方最多拖 PROFILE_TIMEOUT_MAX，都当作没有上报。
