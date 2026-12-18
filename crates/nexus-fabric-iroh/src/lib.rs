@@ -180,14 +180,19 @@ struct CachedRpcConnection {
     generation: u64,
     /// 这条连接是本机拨出去的（true）还是对方连进来的（false）。
     /// 双边同时拨号的平局裁决（R253）按方向决定保留哪条。
+    /// 浏览器节点不做平局裁决（见 `connect`），不编这个字段。
+    #[cfg(not(target_arch = "wasm32"))]
     outbound: bool,
 }
 
 /// 一次拨号的完成通知：Ok 表示已连上并进缓存，Err 是给等待方的同一错误。
+/// 浏览器节点不做 singleflight（见 `connect`），不编这套通知类型，省 WASM 体积。
+#[cfg(not(target_arch = "wasm32"))]
 type DialDone = tokio::sync::watch::Sender<Option<Result<(), String>>>;
 
 /// 双边同时拨号的确定性裁决（R253）：node id 较小一方的出站连接胜出，
 /// 两边算出的结论一致，最终只保留较小方 → 较大方这一条。
+#[cfg(not(target_arch = "wasm32"))]
 fn outbound_preferred(me: NodeId, peer: NodeId) -> bool {
     me.0 < peer.0
 }
@@ -195,6 +200,7 @@ fn outbound_preferred(me: NodeId, peer: NodeId) -> bool {
 /// 新连接（方向 `new_outbound`）是否应取代已缓存的连接。
 /// 同方向保留已有（先到先得，避免无谓切换）；方向不同时按平局裁决：
 /// 胜出方向取代落败方向。
+#[cfg(not(target_arch = "wasm32"))]
 fn should_replace_cached(me: NodeId, peer: NodeId, cached_outbound: bool, new_outbound: bool) -> bool {
     cached_outbound != new_outbound && new_outbound == outbound_preferred(me, peer)
 }
@@ -221,7 +227,8 @@ pub struct IrohTransport {
     conns: RefCell<HashMap<NodeId, CachedRpcConnection>>,
     /// 正在拨号的 peer（R253 singleflight）：同一 peer 并发 connect 只拨一条，
     /// 其余等拨号结果后复用缓存。值是完成通知；拨号方被取消时条目残留，
-    /// 等待方在拨号上限后清掉残留并重新竞争。
+    /// 等待方在拨号上限后清掉残留并重新竞争。浏览器节点不编（见 `connect`）。
+    #[cfg(not(target_arch = "wasm32"))]
     dialing: RefCell<HashMap<NodeId, (u64, DialDone)>>,
     next_connection_generation: Cell<u64>,
     /// 缓存的 RPC 连接更新时递增：正在按旧地址拨号的调用可以立刻改走对方刚连回来的新连接。
@@ -297,9 +304,12 @@ impl IrohTransport {
             // 对方连过来的：本机到它没有可用的连接时，之后的请求也走这条。
             // 双边同时拨号时按平局裁决（R253）：入站是胜出方向才取代已缓存的出站，
             // 落败的入站只服务、不进缓存，避免两条连接反复互相取代。
+            #[cfg(not(target_arch = "wasm32"))]
             let replace = self.conns.borrow().get(&remote).is_none_or(|c| {
                 c.conn.close_reason().is_some() || should_replace_cached(self.me, remote, c.outbound, false)
             });
+            #[cfg(target_arch = "wasm32")]
+            let replace = self.conns.borrow().get(&remote).is_none_or(|c| c.conn.close_reason().is_some());
             if replace {
                 self.cache_rpc_connection(remote, conn.clone(), false);
             }
@@ -313,14 +323,22 @@ impl IrohTransport {
             .connections.insert(conn.stable_id(), conn.weak_handle());
     }
 
-    fn cache_rpc_connection(&self, peer: NodeId, conn: IrohConnection, outbound: bool) -> Option<CachedRpcConnection> {
+    fn cache_rpc_connection(&self, peer: NodeId, conn: IrohConnection, #[cfg_attr(target_arch = "wasm32", allow(unused_variables))] outbound: bool) -> Option<CachedRpcConnection> {
         let mut connections = self.conns.borrow_mut();
         if connections.get(&peer).is_some_and(|old| old.conn.stable_id() == conn.stable_id()) {
             return None;
         }
         let generation = self.next_connection_generation.get() + 1;
         self.next_connection_generation.set(generation);
-        let replaced = connections.insert(peer, CachedRpcConnection { conn, generation, outbound });
+        let replaced = connections.insert(
+            peer,
+            CachedRpcConnection {
+                conn,
+                generation,
+                #[cfg(not(target_arch = "wasm32"))]
+                outbound,
+            },
+        );
         drop(connections);
         self.conn_epoch.send_modify(|v| *v += 1);
         replaced
@@ -477,6 +495,7 @@ impl IrohTransport {
             pool_relays: RefCell::default(),
             hints: RefCell::default(),
             conns: RefCell::default(),
+            #[cfg(not(target_arch = "wasm32"))]
             dialing: RefCell::default(),
             next_connection_generation: Cell::new(0),
             conn_epoch: tokio::sync::watch::channel(0).0,
@@ -792,7 +811,9 @@ impl IrohTransport {
             // 双边同时拨号平局裁决（R253）：拨号期间对方连进来的连接已进缓存时，
             // 只有本机出站是胜出方向才取代它；落败时复用已缓存的入站连接，
             // 本机这条只交给 accept 服务、不进缓存。
+            #[cfg(not(target_arch = "wasm32"))]
             let cached = self.conns.borrow().get(&to).cloned();
+            #[cfg(not(target_arch = "wasm32"))]
             if let Some(cached) = cached.filter(|c| c.conn.close_reason().is_none() && c.conn.stable_id() != conn.stable_id()) {
                 let _ = self.own_tx.send(Ready::Own(conn.clone()));
                 if should_replace_cached(self.me, to, cached.outbound, true) {
@@ -840,7 +861,18 @@ impl Transport for IrohTransport {
         if proto != Proto::Rpc {
             return self.dial(to, proto).await;
         }
+        // 浏览器节点（wasm32）不做 singleflight：它只经中继、连接数少，
+        // 并发拨号的代价是多一条连接，平局裁决与僵尸淘汰仍在；
+        // 省下 watch 通知与等待逻辑的体积，守 1.25MB WASM 预算。
+        #[cfg(target_arch = "wasm32")]
+        {
+            if let Some(conn) = self.cached_live(to) {
+                return Ok(conn);
+            }
+            return self.dial(to, proto).await;
+        }
         // R253 singleflight：同一 peer 并发 connect 只拨一条，其余等待后复用。
+        #[cfg(not(target_arch = "wasm32"))]
         loop {
             if let Some(conn) = self.cached_live(to) {
                 return Ok(conn);
