@@ -567,3 +567,58 @@ async fn peer_transit_uses_the_udp_data_plane_when_the_transit_node_opens_a_port
         })
         .await;
 }
+// covers: R253
+#[tokio::test(flavor = "current_thread")]
+async fn concurrent_connect_to_same_peer_dials_once() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (_server, relay) = local_relay().await;
+            let a = std::rc::Rc::new(relay_only(41, vec![relay.clone()]).await);
+            let b = std::rc::Rc::new(relay_only(42, vec![relay]).await);
+            a.add_hint(b.node_id(), &b.local_hint());
+            spawn_echo(b.clone());
+            let peer = b.node_id();
+            let dials: Vec<_> = (0..8)
+                .map(|_| {
+                    let a = a.clone();
+                    tokio::task::spawn_local(async move { a.connect(peer, Proto::Rpc).await })
+                })
+                .collect();
+            let mut ids = Vec::new();
+            for d in dials {
+                ids.push(d.await.unwrap().unwrap().stable_id());
+            }
+            assert!(
+                ids.iter().all(|id| *id == ids[0]),
+                "并发 connect 应复用同一条连接，实际 {ids:?}"
+            );
+        })
+        .await;
+}
+
+// covers: R253
+#[tokio::test(flavor = "current_thread")]
+async fn evicting_cached_connection_forces_a_fresh_dial() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (_server, relay) = local_relay().await;
+            let a = relay_only(43, vec![relay.clone()]).await;
+            let b = std::rc::Rc::new(relay_only(44, vec![relay]).await);
+            a.add_hint(b.node_id(), &b.local_hint());
+            spawn_echo(b.clone());
+            let first = a.connect(b.node_id(), Proto::Rpc).await.unwrap();
+            let again = a.connect(b.node_id(), Proto::Rpc).await.unwrap();
+            assert_eq!(first.stable_id(), again.stable_id(), "健康缓存应复用");
+            assert!(
+                a.evict_connection(b.node_id(), &first),
+                "缓存仍是这条时应淘汰成功"
+            );
+            assert!(
+                !a.evict_connection(b.node_id(), &first),
+                "重复淘汰同一条应返回 false"
+            );
+            let fresh = a.connect(b.node_id(), Proto::Rpc).await.unwrap();
+            assert_ne!(first.stable_id(), fresh.stable_id(), "淘汰后应重新拨号");
+        })
+        .await;
+}
