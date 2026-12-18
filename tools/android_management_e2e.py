@@ -63,6 +63,7 @@ def build_viewer(sdk, tools, work):
         <category android:name="android.intent.category.DEFAULT" />
         <category android:name="android.intent.category.BROWSABLE" />
         <data android:scheme="http" android:host="web.home.internal" />
+        <data android:scheme="http" android:host="127.0.0.1" />
       </intent-filter>
     </activity>
   </application>
@@ -307,7 +308,8 @@ def open_service(device, proof, records):
             device.tap(device.ui(), lambda val: val.lower() in ("just once", "仅此一次"))
         return "viewer-get" in records and proof in ui_values(device.ui())
 
-    wait_for("Android 系统查看器通过 VPN 显示 web.home.internal 的服务内容", shows_response, timeout=75)
+    # 自 R209 起 App 的「打开服务」把 http 服务映射到本机回环端口（安全上下文），查看器收到的是 127.0.0.1:<端口>。
+    wait_for("Android 系统查看器显示映射到本机端口的服务内容", shows_response, timeout=75)
 
 
 def type_text(device, text):

@@ -18,7 +18,7 @@ nexus-runtime.workspace = true
 nexus-sys-real.workspace = true
 nexus-wire.workspace = true
 tun-rs.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 serde_json.workspace = true
 serde.workspace = true
 jni = { version = "0.21", default-features = false }

@@ -19,8 +19,12 @@ final class NexusCore {
         String deviceName, String inviteOrEmptyForStatus);
     /** 管理界面只接收封闭的结构化请求。 */
     static native String nativeManagement(String dataDir, String requestJson);
-    /** 根据已授权的服务说明构造系统应用的访问地址。 */
+    /** 根据已授权的服务说明构造系统应用的访问地址：http 服务映射到本机回环端口（R209）。 */
     static native String nativeManagementService(String dataDir, String device, String service);
+    /** R209：现在开着的本机回环服务映射（端口、剩余时间、最近一次被拒原因）。 */
+    static native String nativeLocalForwardState(String dataDir);
+    /** R209：停掉本机回环服务映射；device / service 为空串表示不限。 */
+    static native String nativeLocalForwardStop(String dataDir, String device, String service);
     /** N2：判断给定电源模式（balanced / powersave / realtime）是否需要在有 Wi-Fi 时保持蜂窝在线。 */
     static native boolean nativeShouldKeepCellular(String powerMode);
 

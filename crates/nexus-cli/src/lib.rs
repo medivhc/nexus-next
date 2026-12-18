@@ -13,6 +13,7 @@ pub mod doctor;
 pub mod drive;
 pub mod enrollment;
 pub mod launch;
+pub mod local_forward;
 pub mod management;
 mod management_settings;
 mod management_questions;

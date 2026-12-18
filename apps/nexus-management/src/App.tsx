@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
-import { errorText, openService, query } from "./api";
-import type { Device, Flow, Path, Service, ServiceHealth } from "./api";
+import { errorText, isAndroidApp, openService, query } from "./api";
+import type { Device, Flow, LocalForward, Path, Service, ServiceHealth } from "./api";
 import { LocalShares } from "./LocalShares";
 import { LocalServicePublish } from "./LocalServicePublish";
 import { milliseconds, observationTime, pathKind, ServiceDiagnostics } from "./shared/ServiceDiagnostics";
@@ -420,7 +420,39 @@ function ServiceDetail({ device, service }: { device: Device; service: Service }
   const [opened, setOpened] = useState<Awaited<ReturnType<typeof openService>>>();
   const [copied, setCopied] = useState(false);
   const [failure, setFailure] = useState("");
+  // R209：Android 上 http 服务映射到本机回环端口，这里显示端口、剩余时间与停止按钮。
+  const android = isAndroidApp();
+  const [forward, setForward] = useState<LocalForward>();
+  const [, tick] = useState(0);
+  async function loadForward() {
+    if (!android) return;
+    try {
+      const state = await query("android_local_forward_state", {});
+      setForward(state.forwards.find((row) => row.device === device.name && row.service === service.name));
+    } catch {
+      // 状态查不到时只是不显示这一行；打开与停止各自会报错。
+    }
+  }
+  useEffect(() => { void loadForward(); }, [device.name, service.name, android]);
+  useEffect(() => {
+    if (!forward) return;
+    const timer = window.setInterval(() => tick((n) => n + 1), 1000);
+    return () => window.clearInterval(timer);
+  }, [forward?.expires_at_ms, forward?.port]);
+  const remaining = forward ? Math.max(0, Math.ceil((forward.expires_at_ms - Date.now()) / 1000)) : 0;
+  useEffect(() => {
+    if (forward && remaining === 0) void loadForward();
+  }, [forward?.expires_at_ms, remaining === 0]);
   const result: ServiceHealth | undefined = health.value?.health;
+  async function stopForward() {
+    try {
+      await query("android_local_forward_stop", { device: device.name, service: service.name });
+      setForward(undefined);
+      setOpened(undefined);
+    } catch (error) {
+      setFailure(errorText(error));
+    }
+  }
   async function open() {
     setOpening(true);
     setFailure("");
@@ -428,6 +460,7 @@ function ServiceDetail({ device, service }: { device: Device; service: Service }
     setCopied(false);
     try {
       setOpened(await openService(device.name, service.name));
+      await loadForward();
     } catch (error) {
       setFailure(errorText(error));
     } finally {
@@ -482,6 +515,16 @@ function ServiceDetail({ device, service }: { device: Device; service: Service }
           <p role="status">{opened.launched ? "已交给本机应用" : "服务地址"} · <code className="mono">{opened.address}</code></p>
           {opened.note && <p>{opened.note}</p>}
           <button type="button" onClick={() => void copyAddress()}>{copied ? "已复制" : "复制地址"}</button>
+        </div>
+      )}
+      {android && forward && (
+        <div className="service-address">
+          <p role="status">
+            本机端口 <code className="mono">{forward.port}</code> · 剩余 {Math.floor(remaining / 60)}:{String(remaining % 60).padStart(2, "0")}{" "}
+            <button type="button" onClick={() => void stopForward()}>停止本机转发</button>
+          </p>
+          <p className="muted">仅本机可访问，其他应用也能连；停止 Nexus、切换网络或到期后端口关闭。地址栏是 127.0.0.1:端口、Host 头不改写：只认自己域名的应用可能拒绝，绝对地址重定向到原域名会离开安全上下文。</p>
+          {forward.last_error && <p className="notice" role="alert">最近一次连接被拒绝：{forward.last_error}</p>}
         </div>
       )}
     </div>

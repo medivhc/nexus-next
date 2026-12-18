@@ -1,5 +1,5 @@
 use jni::{objects::{JClass, JString}, sys::jstring, JNIEnv};
-use nexus_cli::management::{self, Error, OpenedService, Request};
+use nexus_cli::management::{self, Error, Request};
 use nexus_cli::UnixCtl;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -52,15 +52,30 @@ pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeManagementService(
         super::string(&mut env, &device),
         super::string(&mut env, &service),
     );
-    let response = (|| {
-        let (ctl, runtime) = controller(&dir);
-        let info = runtime?.block_on(management::authorized_service(&ctl, &device, &service))?;
-        if !matches!(info.proto.as_str(), "http" | "tcp" | "udp" | "vnc" | "rdp" | "ssh") {
-            return Err(Error::new("unsupported_protocol", "不支持打开此协议"));
-        }
-        let address = format!("{}://{service}.{device}.internal", info.proto);
-        let opened = OpenedService { address, launched: false, note: None };
-        serde_json::to_value(opened).map_err(|_| Error::new("internal", "无法编码服务地址"))
-    })();
+    // R209：http 服务映射到本机回环端口（浏览器的安全上下文）；其它协议仍返回 .internal 地址。
+    let response = crate::local_forward::open_service(&dir, &device, &service);
     envelope(env, response)
+}
+
+/// 现在开着的本机回环映射（R209）。
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeLocalForwardState(
+    env: JNIEnv,
+    _class: JClass,
+    _dir: JString,
+) -> jstring {
+    envelope(env, Ok(crate::local_forward::state_json()))
+}
+
+/// 停掉本机回环映射（R209）：`device` / `service` 为空串表示不限。
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeLocalForwardStop(
+    mut env: JNIEnv,
+    _class: JClass,
+    _dir: JString,
+    device: JString,
+    service: JString,
+) -> jstring {
+    let (device, service) = (super::string(&mut env, &device), super::string(&mut env, &service));
+    envelope(env, Ok(crate::local_forward::stop_json(&device, &service)))
 }
