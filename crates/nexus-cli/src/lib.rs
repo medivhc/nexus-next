@@ -23,6 +23,7 @@ mod management_signed;
 mod management_sensors;
 mod management_socks5;
 pub mod proxy_engine;
+pub mod deep_explain_cli;
 pub mod share_guest;
 pub mod terminal_bridge;
 pub mod ui_server;
@@ -1317,6 +1318,9 @@ pub enum RouteCmd {
         /// 按这个应用说明：Linux 受管服务（例如 browser.service）或 Android 包名
         #[arg(long, value_name = "应用")]
         app: Option<String>,
+        /// 两段决策深度解释：同时呈现 nexus 决策与本地代理引擎命中（deep route explain）
+        #[arg(long)]
+        deep: bool,
         #[arg(long)]
         json: bool,
     },
@@ -2153,7 +2157,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         Cmd::Route { cmd: RouteCmd::Rm { index, json } } => (CtlRequest::RouteRm { index: *index }, *json),
         Cmd::Route { cmd: RouteCmd::Ls { json } } => (CtlRequest::RouteList, *json),
         Cmd::Route { cmd: RouteCmd::Paths { json } } => (CtlRequest::RoutePaths, *json),
-        Cmd::Route { cmd: RouteCmd::Explain { target, app, json } } => {
+        Cmd::Route { cmd: RouteCmd::Explain { target, app, json, deep: _ } } => {
             if nexus_net_core::Target::parse(target).is_none() {
                 return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &format!("目标应当写成 主机:端口：{target}"));
             }
@@ -4882,7 +4886,7 @@ async fn mcp_call<C: Ctl>(ctl: &C, name: &str, args: &Value) -> (Value, bool) {
         },
         "nexus_path" => Cmd::Path { device: text("device"), json: true },
         "nexus_route_explain" => match text("target") {
-            Some(target) => Cmd::Route { cmd: RouteCmd::Explain { target, app: text("app"), json: true } },
+            Some(target) => Cmd::Route { cmd: RouteCmd::Explain { target, app: text("app"), deep: false, json: true } },
             None => return (json!({ "error": "usage", "message": "缺少 target" }), true),
         },
         "nexus_audit" => {
