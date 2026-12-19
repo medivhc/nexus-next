@@ -276,9 +276,9 @@ fn main() {
             Cmd::Discovery { cmd: nexus_cli::enrollment::DiscoveryCmd::Serve { listen, mode } } => {
                 nexus_cli::enrollment::run_discovery_serve(&mut Terminal, listen, mode).await
             }
-            Cmd::Route { cmd: RouteCmd::Optimize { json } } => {
+            Cmd::Route { cmd: RouteCmd::Optimize { apply, json } } => {
                 let ctl = UnixCtl::new(&data_dir, agent.clone()).with_reason(cli.reason.clone());
-                nexus_cli::route_optimize_cli::run_route_optimize(&ctl, *json, &mut Terminal).await
+                nexus_cli::route_optimize_cli::run_route_optimize(&ctl, *apply, *json, &mut Terminal).await
             }
             Cmd::ProxyEngine { cmd } => nexus_cli::run_proxy_engine(&data_dir, cmd, &mut Terminal).await,
             Cmd::SshConfig => {

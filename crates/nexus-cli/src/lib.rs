@@ -1418,6 +1418,9 @@ pub enum RouteCmd {
     },
     /// 预览规则集的等价优化：删死规则、合并同出口规则、规范化（R255 P1）；只预览不应用
     Optimize {
+        /// 等价性通过时原子应用优化结果，并保存 LKG 供回滚
+        #[arg(long)]
+        apply: bool,
         #[arg(long)]
         json: bool,
     },
