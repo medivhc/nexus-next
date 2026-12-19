@@ -1201,8 +1201,8 @@
 
 ## 规则集等价优化（R255）
 
-### R255 规则集优化器（P1 预览）：等价精简建议
+### R255 规则集优化器：等价精简建议与应用
 - 状态：已实现（纯逻辑 + CLI 预览；未改 wire 协议、未改规则执行与 fail-closed；cargo test 7 项 PASS，cargo check PASS；真机/应用落地 NOT_RUN。见 docs/feature-points/route-set-optimizer.md）
 - nexus route optimize 读取当前规则表与默认出站，输出等价精简建议：规范化域名/CIDR、删除被前序同出口规则遮蔽的死规则、合并相邻同出口 CIDR；给出逐条变更与等价性判定，--json 输出结构化字段。
 - 等价性由结构化保证（只删同出口遮蔽、只合并严格相邻 CIDR）+ 样本目标出口比对双重验证；不等价时明确放弃优化。
-- 只读预览：不改动规则表。整表原子应用需新增 wire 请求（P2 阶段），本需求不实现，避免无原子替换时的部分写入风险。
+- 默认只读预览；`nexus route optimize --apply` 在等价性通过时复用现有 `CtlRequest::RouteImport{replace:true}` 原子替换整表并自动保存 LKG，可用 `nexus route rollback` 回滚；不等价时拒绝应用。无需新增 wire 请求。
