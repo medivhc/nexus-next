@@ -1,0 +1,48 @@
+name: Linux MCP real IPC acceptance
+on:
+  push:
+    branches:
+      - 'dot/linux-mcp-acceptance-*'
+  pull_request:
+    paths:
+      - '.github/workflows/linux-mcp-acceptance.yml'
+      - 'tools/mcp_catalog_real.sh'
+      - 'crates/nexus-cli/tests/mcp.rs'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-mcp-acceptance-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  real-ipc:
+    if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'dot/linux-mcp-acceptance-'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-mcp-real-v1
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build the exact candidate once
+        run: cargo test --locked -p nexus-cli --test mcp --no-run
+      - name: Verify two real MCP cases with loopback only
+        shell: bash
+        run: |
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            exec runuser -u "$1" -- env HOME="$2" PATH="$3" \
+              CARGO_HOME="$4" RUSTUP_HOME="$5" CARGO_NET_OFFLINE=true \
+              bash -ceu "
+                python3 -c \"import socket; socket.socket(socket.AF_UNIX).close()\"
+                bash tools/mcp_catalog_real.sh
+                bash tools/mcp_catalog_real.sh --services
+              "
+          ' _ "$(id -un)" "$HOME" "$PATH" "${CARGO_HOME:-$HOME/.cargo}" "${RUSTUP_HOME:-$HOME/.rustup}"

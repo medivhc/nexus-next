@@ -1716,6 +1716,10 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     fn audit(&self, roster: &Roster, event: &AuditEvent) {
+        self.audit_with_approval(roster, event, None);
+    }
+
+    fn audit_with_approval(&self, roster: &Roster, event: &AuditEvent, ticket: Option<&str>) {
         let peer_name = roster.device(event.peer).map(|d| d.name.clone()).unwrap_or_else(|| event.peer.short());
         if let Outcome::Deny(reason) = &event.outcome {
             nexus_fabric::diag::emit(
@@ -1724,7 +1728,29 @@ impl<T: Transport, S: System> Node<T, S> {
             );
         }
         let record = AuditRecord { event: event.clone(), peer_name };
-        if let Ok(frame) = nexus_wire::encode(&record) {
+        if let Ok(mut frame) = nexus_wire::encode(&record) {
+            // 不扩展 postcard 的 AuditRecord：旧日志和旧控制客户端都能逐帧解码。
+            // 目标节点的 trace 是关联前缀，不是 agent 的第二次访问或一次授权。两帧一次追加，
+            // 不在中间轮转；原事件仍在末尾（--limit 1）。不复制操作参数、资源后缀、理由或备注。
+            if let (Some(ticket), authz::PrincipalRef::Agent { id, .. }) = (ticket, &event.principal) {
+                let me = self.me();
+                let name = roster.device(me).map(|d| d.name.clone()).unwrap_or_else(|| me.short());
+                let trace = AuditRecord {
+                    event: AuditEvent {
+                        at: event.at,
+                        peer: me,
+                        principal: authz::PrincipalRef::Device(me),
+                        capability: format!("approval.trace.{}", event.capability),
+                        resource: format!("{name}/approval/{ticket}/agent/{}", NodeId(id.0)),
+                        outcome: event.outcome.clone(),
+                    },
+                    peer_name: name,
+                };
+                if let Ok(mut prefix) = nexus_wire::encode(&trace) {
+                    prefix.append(&mut frame);
+                    frame = prefix;
+                }
+            }
             let _ = self.system.append_log(LOG_AUDIT, &frame, AUDIT_LOG_MAX);
         }
     }
@@ -2288,7 +2314,10 @@ impl<T: Transport, S: System> Node<T, S> {
 
     /// 按名字找设备；agent 看不到的设备和不存在的设备得到同样的结果。
     fn resolve_for(&self, node: &str, agent: Option<&AgentCredential>) -> Result<Device, WireError> {
-        let device = self.resolve(node)?;
+        Self::check_visible(node, self.resolve(node)?, agent)
+    }
+
+    fn check_visible(node: &str, device: Device, agent: Option<&AgentCredential>) -> Result<Device, WireError> {
         match agent {
             Some(a) if !visible(a, &device.name) => Err(err(ErrorCode::UnknownNode, format!("不认识节点 {node}"))),
             _ => Ok(device),
@@ -3476,8 +3505,18 @@ impl<T: Transport, S: System> Node<T, S> {
         self.services.borrow().iter().find(|s| s.name == name).map(|s| s.addr)
     }
 
+    // 服务目录和连接共用显式标识选择器。设备名不能含冒号；即使有人用另一设备的
+    // 64 位十六进制标识命名，也不能截获请求。标识无效或不在名册时绝不按名字回退。
+    fn resolve_service_for(&self, node: &str, agent: Option<&AgentCredential>) -> Result<Device, WireError> {
+        let Some(key) = node.strip_prefix("id:") else { return self.resolve_for(node, agent) };
+        let roster = self.roster().ok_or_else(|| err(ErrorCode::InvalidState, "本机还没有加入任何网络"))?;
+        let device = key.parse::<NodeId>().ok().and_then(|id| roster.device(id).cloned())
+            .ok_or_else(|| err(ErrorCode::UnknownNode, format!("不认识节点 {node}")))?;
+        Self::check_visible(node, device, agent)
+    }
+
     async fn remote_services(&self, node: &str, agent: Option<&AgentCredential>) -> Result<(String, Vec<ServiceInfo>), WireError> {
-        let device = self.resolve_for(node, agent)?;
+        let device = self.resolve_service_for(node, agent)?;
         if device.node_id == self.me() {
             self.authorize_local_wait(agent, &Request::SvcList).await?;
             let list = self.service_list(&device.name, |a| agent.is_none_or(|ag| ag.cert.cert.grants.iter().any(|g| g.allows(a))));
@@ -3702,7 +3741,7 @@ impl<T: Transport, S: System> Node<T, S> {
             None => Request::SvcConnect { name: name.to_string() },
             Some(port) => Request::SvcGroupConnect { name: name.to_string(), port },
         };
-        let device = match self.resolve_for(node, agent.as_ref()) {
+        let device = match self.resolve_service_for(node, agent.as_ref()) {
             Ok(d) => d,
             Err(e) => {
                 let _ = server.tx.send(CtlResponse::Error(e)).await;

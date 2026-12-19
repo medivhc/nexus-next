@@ -29,6 +29,7 @@ pub mod ui_server;
 #[cfg(target_os = "linux")]
 mod linux_management;
 mod managed_cli;
+mod mcp_service_catalog;
 mod connectivity_cli;
 pub mod recovery_shares_cli;
 pub mod gateway_beacon;
@@ -4463,8 +4464,19 @@ fn mcp_tool_list() -> Value {
         },
         {
             "name": "nexus_services",
-            "description": "列出一台设备上发布的、当前身份有权使用的服务。",
-            "inputSchema": { "type": "object", "properties": { "node": node }, "required": ["node"] },
+            "description": "列出一台设备上发布的、当前身份有权使用的服务。目录可读不代表服务已探活。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node": node,
+                    "catalog": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "为 true 时 node 须是完整 node_id。每项仅含 id、name、proto 和 path，不返回环境模板、地址或端口组。仅 TCP 类服务的 path 可传给 nexus connect；UDP 和未知协议的 path 为 null，不支持该连接方式。"
+                    }
+                },
+                "required": ["node"]
+            },
         },
         {
             "name": "nexus_exec",
@@ -4538,7 +4550,7 @@ fn mcp_tool_list() -> Value {
         },
         {
             "name": "nexus_drive_ls",
-            "description": "列出所有工作区（不给 path），或列出工作区里的一个目录。",
+            "description": "传 path 列目录；不传时只列出当前身份在本机可直接读取的工作区，不触发审批。用 workspaces[].path 列根目录，再拼上文件名交给 nexus_drive_read。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -4941,6 +4953,14 @@ async fn mcp_call<C: Ctl>(ctl: &C, name: &str, args: &Value) -> (Value, bool) {
         return (json!({ "error": "invalid_input", "code": "invalid_input", "message": "reason 最长 256 个字符" }), true);
     }
     let reason = if MCP_REASON_TOOLS.contains(&name) { text("reason") } else { None };
+    if let ("nexus_services", Cmd::Ls { node: Some(node), .. }) = (name, &cmd) {
+        match args.get("catalog") {
+            Some(Value::Bool(true)) => return mcp_service_catalog::lookup(ctl, node, reason.as_deref()).await,
+            None | Some(Value::Bool(false)) => {}
+            // 非布尔值不能悄悄退回包含环境模板的完整视图。
+            Some(_) => return (json!({"error": "invalid_input", "code": "invalid_input", "message": "catalog 必须为布尔值"}), true),
+        }
+    }
     // run_client 里也会调用到这里（nexus mcp），装箱以打断异步函数的递归。
     let code = if let Some(bytes) = stdin_bytes {
         let mut input = std::io::Cursor::new(bytes);

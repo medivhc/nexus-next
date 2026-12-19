@@ -311,7 +311,16 @@ fn render(r: &DriveResponse, json: bool) -> String {
                     })
                     .collect();
             }
-            json!({ "workspaces": list.iter().map(|w| json!({ "name": w.name, "head": w.head, "changes": w.changes })).collect::<Vec<_>>() })
+            let workspaces: Vec<Value> = list
+                .iter()
+                .map(|w| json!({
+                    "name": w.name,
+                    "path": format!("{}:/", w.name),
+                    "head": w.head,
+                    "changes": w.changes,
+                }))
+                .collect();
+            json!({ "workspaces": workspaces })
         }
         DriveResponse::Entries { path, entries } => {
             if !json {

@@ -177,6 +177,231 @@ scenario! {
 }
 
 scenario! {
+    name: mcp_local_write_requires_a_decision_and_audits_each_outcome,
+    covers: "R17, R95, R96, R98, R99, R116",
+    nodes: ["laptop"],
+    real: yes,
+    run: |w: World| async move {
+        w.network("laptop", &[]).await;
+        w.cli_ok("laptop", &["drive", "create", "notes"]).await;
+        let issued = w.cli_ok("laptop", &[
+            "agent", "issue", "--label", "scribe", "--ttl", "4h", "--ask", "drive.write@laptop/drive/notes",
+        ]).await;
+        let agent_id = issued["agent_id"].as_str().unwrap();
+        let args = ["--agent", issued["credential"].as_str().unwrap(), "mcp"];
+        let path = "notes:/draft.txt";
+        let read = ["drive", "cat", path];
+        let seed = w.cli_with_stdin("laptop", &["drive", "put", path], b"seed").await;
+        assert_eq!(seed.code, 0, "{}", seed.stderr);
+
+        // 同一个 agent、同一个文件：单次批准不能被下一次写入沿用。
+        for (rpc_id, content, error) in [
+            (1, "accepted", None),
+            (2, "declined", Some("denied_by_user")),
+            (3, "expired", Some("approval_timeout")),
+        ] {
+            if error == Some("approval_timeout") {
+                w.cli_ok("laptop", &["approval", "timeout", "1s"]).await;
+            }
+            let offset = w.cli_ok("laptop", &["audit"]).await["events"].as_array().unwrap().len();
+            let reason = format!("更新草稿 {rpc_id}");
+            let input = mcp_call(rpc_id, "nexus_drive_write", serde_json::json!({
+                "path": path, "content": content, "reason": reason,
+            }));
+            let agent = w.cli_with_stdin("laptop", &args, input.as_bytes());
+            let reviewer = async {
+                // 超时由目标节点自己裁决，不依赖轮询在一秒内抢到审批单。
+                if error == Some("approval_timeout") {
+                    return None;
+                }
+                let a = wait_for_approval(&w, "laptop", &[]).await;
+                assert_eq!(a["agent_id"], agent_id, "{a}");
+                assert_eq!(a["node"], "laptop", "{a}");
+                assert_eq!(a["capability"], "drive.write", "{a}");
+                assert_eq!(a["resource"], "laptop/drive/notes", "{a}");
+                assert_eq!(a["reason"], reason, "{a}");
+                let before = w.cli("laptop", &read).await;
+                assert_eq!(before.code, 0, "{}", before.stderr);
+                assert_eq!(before.stdout, if error.is_none() { "seed" } else { "accepted" }, "待批期间工作区不能改变");
+                let id = a["id"].as_str().unwrap();
+                if error.is_none() {
+                    let v = w.cli_ok("laptop", &["approval", "approve", id]).await;
+                    assert_eq!(v["outcome"], "approved_once", "{v}");
+                } else {
+                    let v = w.cli_ok("laptop", &["approval", "deny", id, "--note", "保留原稿"]).await;
+                    assert_eq!(v["outcome"], "denied_by_user", "{v}");
+                }
+                Some(id.to_owned())
+            };
+            let (out, decision) = tokio::join!(agent, reviewer);
+            assert_eq!(out.code, 0, "{}", out.stderr);
+            let reply = json(&out.stdout);
+            assert_eq!(reply["id"], rpc_id, "{reply}");
+            assert_eq!(reply["result"]["isError"], error.is_some(), "{reply}");
+            let data = &reply["result"]["structuredContent"];
+            if let Some(code) = error {
+                assert_eq!(data["code"], code, "{reply}");
+                if code == "denied_by_user" {
+                    assert_eq!(data["note"], "保留原稿", "{reply}");
+                }
+            } else {
+                assert_eq!(data["size"], content.len(), "{reply}");
+            }
+            let after = w.cli("laptop", &read).await;
+            assert_eq!((after.code, after.stdout.as_str()), (0, "accepted"), "请求 {rpc_id} 后的实际文件内容");
+            let pending = w.cli_ok("laptop", &["approval", "ls"]).await;
+            assert_eq!(pending["approvals"], serde_json::json!([]), "{pending}");
+
+            let audit = w.cli_ok("laptop", &["audit"]).await;
+            let events = &audit["events"].as_array().unwrap()[offset..];
+            let writes: Vec<_> = events.iter().filter(|e| e["capability"] == "drive.write").collect();
+            assert_eq!(writes.len(), 2, "{events:?}");
+            for e in &writes {
+                assert_eq!(e["principal"]["agent_id"], agent_id, "{e}");
+                assert_eq!(e["resource"], "laptop/drive/notes", "{e}");
+            }
+            assert_eq!(writes[0]["outcome"], "ask", "{events:?}");
+            assert_eq!(writes[1]["outcome"], if error.is_none() { "approved" } else { "deny" }, "{events:?}");
+            assert_eq!(writes[1]["reason"], serde_json::json!(error), "{events:?}");
+            let submitted = events.iter().filter(|e| e["capability"] == "approval.decide").count();
+            assert_eq!(submitted, usize::from(decision.is_some()), "{events:?}");
+            let last = w.cli_ok("laptop", &["audit", "--limit", "1"]).await;
+            assert_eq!(last["events"], serde_json::json!([writes[1]]), "末条仍是原访问记录");
+            // 超时没有人工裁决，从目标节点保留的最近结局反查它颁发的编号。
+            let id = match decision {
+                Some(id) => id,
+                None => {
+                    let inbox = w.cli_ok("laptop", &["inbox"]).await;
+                    let closed = &inbox["recent"][0];
+                    assert_eq!(closed["outcome"], "approval_timeout", "{inbox}");
+                    closed["id"].as_str().unwrap().to_owned()
+                }
+            };
+            assert_write_trace(events, agent_id, &id, error);
+        }
+    },
+}
+
+/// trace 是目标节点写的关联元数据，不是 agent 的另一次访问，也不是审批设备的裁决。
+/// 按审批单编号定位关联记录；同次写入的下一帧才是原始访问（资源后缀不用复制到 trace）。
+fn assert_write_trace(events: &[Value], agent_id: &str, id: &str, error: Option<&str>) {
+    let trace = format!("laptop/approval/{id}/agent/{agent_id}");
+    let pairs: Vec<_> = events.windows(2)
+        .filter(|pair| pair[0]["capability"] == "approval.trace.drive.write" && pair[0]["resource"] == trace)
+        .collect();
+    assert_eq!(pairs.len(), 2, "每张单只有开单、结案两条关联：{events:?}");
+    for (pair, outcome, reason) in [
+        (pairs[0], "ask", None),
+        (pairs[1], if error.is_none() { "approved" } else { "deny" }, error),
+    ] {
+        let (meta, original) = (&pair[0], &pair[1]);
+        assert_eq!(meta["principal"]["device"], "laptop", "{meta}");
+        assert_eq!(original["principal"]["agent_id"], agent_id, "{original}");
+        assert_eq!(original["capability"], "drive.write", "{original}");
+        assert_eq!(original["resource"], "laptop/drive/notes", "{original}");
+        assert_eq!(meta["at_ms"], original["at_ms"], "{pair:?}");
+        for e in pair {
+            assert_eq!(e["outcome"], outcome, "{e}");
+            assert_eq!(e["reason"], serde_json::json!(reason), "{e}");
+        }
+    }
+    let decisions: Vec<_> = events.iter()
+        .filter(|e| e["capability"] == "approval.decide" && e["resource"] == format!("laptop/approval/{id}"))
+        .collect();
+    if error == Some("approval_timeout") {
+        assert!(decisions.is_empty(), "超时没有人工裁决：{decisions:?}");
+    } else {
+        assert_eq!(decisions.len(), 1, "{decisions:?}");
+        assert_eq!(decisions[0]["principal"]["device"], "laptop");
+        assert_eq!(decisions[0]["outcome"], "allow", "有权裁决不等于放行");
+    }
+}
+
+scenario! {
+    name: mcp_local_write_concurrent_approvals_bind_to_their_own_call,
+    covers: "R17, R95, R96, R98, R99, R116",
+    nodes: ["laptop"],
+    real: yes,
+    run: |w: World| async move {
+        w.network("laptop", &[]).await;
+        w.cli_ok("laptop", &["drive", "create", "notes"]).await;
+        let issued = w.cli_ok("laptop", &[
+            "agent", "issue", "--label", "scribe", "--ttl", "4h", "--ask", "drive.write@laptop/drive/notes",
+        ]).await;
+        let agent_id = issued["agent_id"].as_str().unwrap();
+        let args = ["--agent", issued["credential"].as_str().unwrap(), "mcp"];
+        // 两条独立 stdio 调用甚至使用相同的 JSON-RPC 编号、凭据、能力、资源。用户参数不是可信的关联键。
+        let request = |path: &str, content: &str, reason: &str| mcp_call(7, "nexus_drive_write", serde_json::json!({
+            "path": path, "content": content, "reason": reason, "approval_id": "caller-supplied-id",
+        }));
+        let first = request("notes:/keep.txt", "not-written", "保留第一份");
+        let second = request("notes:/edit.txt", "written-once", "更新第二份");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let reject = w.cli_with_stdin("laptop", &args, first.as_bytes());
+        let accept = async {
+            let out = w.cli_with_stdin("laptop", &args, second.as_bytes()).await;
+            let _ = tx.send(());
+            out
+        };
+        let review = async {
+            let mut pending = Vec::new();
+            for _ in 0..100 {
+                let list = w.cli_ok("laptop", &["approval", "ls"]).await;
+                pending = list["approvals"].as_array().unwrap().clone();
+                if pending.len() == 2 {
+                    break;
+                }
+                w.run_for(Duration::from_millis(200)).await;
+            }
+            assert_eq!(pending.len(), 2, "须同时挂起两张单，不能合并：{pending:?}");
+            let ticket = |reason: &str| {
+                let item = pending.iter().find(|a| a["reason"] == reason).unwrap();
+                assert_eq!(item["agent_id"], agent_id);
+                assert_eq!(item["capability"], "drive.write");
+                assert_eq!(item["resource"], "laptop/drive/notes");
+                item["id"].as_str().unwrap().to_owned()
+            };
+            let keep = ticket("保留第一份");
+            let edit = ticket("更新第二份");
+            assert_ne!(keep, edit);
+            w.cli_ok("laptop", &["approval", "approve", &edit]).await;
+            // 第二个调用已返回，第一张单必须仍然挂起；这比只比对最终结果更能发现串单。
+            tokio::time::timeout(Duration::from_secs(15), rx).await.expect("只放行第二个调用").unwrap();
+            let left = w.cli_ok("laptop", &["approval", "ls"]).await;
+            assert_eq!(left["approvals"].as_array().unwrap().len(), 1, "{left}");
+            assert_eq!(left["approvals"][0]["id"], keep, "{left}");
+            assert_eq!(w.cli("laptop", &["drive", "cat", "notes:/keep.txt"]).await.code, 109);
+            w.cli_ok("laptop", &["approval", "deny", &keep, "--note", "拒绝第一份"]).await;
+            (keep, edit)
+        };
+        let (rejected, accepted, (keep, edit)) = tokio::join!(reject, accept, review);
+        for out in [&rejected, &accepted] {
+            assert_eq!(out.code, 0, "{}", out.stderr);
+            assert_eq!(json(&out.stdout)["id"], 7);
+        }
+        let no = json(&rejected.stdout);
+        assert_eq!(no["result"]["isError"], true, "{no}");
+        assert_eq!(no["result"]["structuredContent"]["code"], "denied_by_user", "{no}");
+        assert_eq!(no["result"]["structuredContent"]["note"], "拒绝第一份", "{no}");
+        let yes = json(&accepted.stdout);
+        assert_eq!(yes["result"]["isError"], false, "{yes}");
+        assert_eq!(yes["result"]["structuredContent"]["size"], "written-once".len(), "{yes}");
+        assert_eq!(w.cli("laptop", &["drive", "cat", "notes:/keep.txt"]).await.code, 109);
+        assert_eq!(w.cli("laptop", &["drive", "cat", "notes:/edit.txt"]).await.stdout, "written-once");
+        let audit = w.cli_ok("laptop", &["audit"]).await;
+        let events = audit["events"].as_array().unwrap();
+        assert_eq!(events.iter().filter(|e| e["principal"]["agent_id"] == agent_id).count(), 4,
+            "两次请求各有一次 ask 和一个结局，关联记录不能冒充 agent 访问：{events:?}");
+        let encoded = audit.to_string();
+        for private in ["caller-supplied-id", "keep.txt", "edit.txt", "not-written", "written-once", "保留第一份", "更新第二份", "拒绝第一份"] {
+            assert!(!encoded.contains(private), "审计不应复制入参或备注：{audit}");
+        }
+        assert_write_trace(events, agent_id, &keep, Some("denied_by_user"));
+        assert_write_trace(events, agent_id, &edit, None);
+    },
+}
+
+scenario! {
     name: remembered_denial_skips_later_asks_until_revoked,
     covers: "R117",
     nodes: ["laptop", "home"],

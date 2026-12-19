@@ -5,6 +5,8 @@ use nexus_core_proto::NodeId;
 use nexus_fabric::{Connection, Proto, RelayChoice, Transport};
 use nexus_fabric_iroh::pool::{Admission, MemberRelay};
 use nexus_fabric_iroh::{Config, IrohTransport, Relay};
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -23,16 +25,23 @@ async fn relay_only(seed: u8, relays: Vec<String>) -> IrohTransport {
         .unwrap()
 }
 
-/// 对端：回显同一条流上的多个固定长度帧，直到发送端结束。
-fn spawn_echo(t: std::rc::Rc<IrohTransport>) {
+/// 对端：回显同一条流上的多个固定长度帧，另记最近一帧带序号的回显所在的流。
+fn spawn_echo(t: Rc<IrohTransport>) -> Rc<Cell<Option<u64>>> {
+    let observed = Rc::new(Cell::new(None));
+    let numbered_stream = observed.clone();
     tokio::task::spawn_local(async move {
         loop {
             let Ok((conn, _)) = t.accept().await else { return };
+            let numbered_stream = numbered_stream.clone();
             tokio::task::spawn_local(async move {
                 while let Ok(Some(mut s)) = conn.accept_bi().await {
+                    let numbered_stream = numbered_stream.clone();
                     tokio::task::spawn_local(async move {
                         let mut buf = [0u8; 5];
                         while s.read_exact(&mut buf).await.is_ok() {
+                            if buf[4] == 0xC1 {
+                                numbered_stream.set(Some(u64::from(s.reader().id())));
+                            }
                             if s.write_all(&buf).await.is_err() {
                                 return;
                             }
@@ -43,6 +52,7 @@ fn spawn_echo(t: std::rc::Rc<IrohTransport>) {
             });
         }
     });
+    observed
 }
 
 async fn echo_once(t: &IrohTransport, to: NodeId) -> std::io::Result<()> {
@@ -222,6 +232,8 @@ async fn relay_pool_blackhole_of_peers_home_preserves_the_original_stream() {
 enum StandbyMode {
     OnDemand,
     Prevalidated,
+    /// Both relays are present at bind time. No hint or pool updates after injection.
+    Preconfigured,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -243,15 +255,54 @@ async fn echo_number<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     Ok(())
 }
 
+// The R174 journal is process-wide; only use distinct fixture peers for this
+// check. Compare iroh's stable instance IDs without logging process addresses.
+fn check_relay_switch(peer: NodeId, backup: &str) {
+    let events = nexus_fabric::diag::recent_in_memory();
+    let peer = peer.short();
+    let mut events = events.iter().filter(|e| e.str("peer") == Some(peer.as_str()));
+    let opened = events.find(|e| e.kind == "conn.open").expect("未记录原连接");
+    let id = opened.fields["conn"].as_u64().expect("原连接没有实例 ID");
+    let wanted = format!("relay:{}/", backup.trim_end_matches('/'));
+    let mut switched = false;
+    for event in events {
+        assert_ne!(event.kind, "conn.open", "对端出现额外拨号");
+        assert_ne!(event.kind, "conn.close", "原连接已关闭");
+        if event.kind == "path.selected" && event.str("remote") == Some(wanted.as_str()) {
+            assert_eq!(event.fields["conn"].as_u64(), Some(id), "备用路径不属于原连接");
+            switched = true;
+        }
+    }
+    assert!(switched, "未记录原连接切换到备用中继");
+}
+
 async fn relay_stream_continuity(mode: StandbyMode, fault: RelayFault) {
     let (r1, _) = local_relay().await;
-    let (r2, backup) = local_relay().await;
-    let (primary, hole) = blackholable(r1.http_addr().unwrap()).await;
-
-    let a = relay_only(21, vec![primary.clone()]).await;
-    let b = std::rc::Rc::new(relay_only(22, vec![primary.clone()]).await);
+    let (r2, url2) = local_relay().await;
+    let (url1, hole1) = blackholable(r1.http_addr().unwrap()).await;
+    let preconfigured = matches!(mode, StandbyMode::Preconfigured);
+    let mut hole2 = None;
+    let url2 = if preconfigured {
+        let (url, hole) = blackholable(r2.http_addr().unwrap()).await;
+        hole2 = Some(hole);
+        url
+    } else {
+        url2
+    };
+    let initial = if preconfigured { vec![url1.clone(), url2.clone()] } else { vec![url1.clone()] };
+    let seed = match (mode, fault) {
+        (StandbyMode::Preconfigured, RelayFault::Exit) => 31,
+        (StandbyMode::Preconfigured, RelayFault::Blackhole) => 33,
+        _ => 21,
+    };
+    let a = relay_only(seed, initial.clone()).await;
+    let b = Rc::new(relay_only(seed + 1, initial).await);
+    if preconfigured {
+        a.set_relay_hot_standby(false);
+        b.set_relay_hot_standby(false);
+    }
     let target = b.node_id();
-    spawn_echo(b.clone());
+    let peer_stream = spawn_echo(b.clone());
 
     tokio::time::timeout(Duration::from_secs(15), async {
         while !b.relay_runtime().iter().any(|r| r.home && r.connected) {
@@ -271,12 +322,21 @@ async fn relay_stream_continuity(mode: StandbyMode, fault: RelayFault) {
 
     let same_relay = |remote: &str, url: &str| remote.trim_end_matches('/') == url.trim_end_matches('/');
     let paths = a.managed_paths(target);
+    // Kill the relay actually carrying this stream, not whichever happens to
+    // be first in the pool or registered as the local endpoint's home.
+    let (primary, backup, r1, r2, hole) = match hole2 {
+        Some(hole) if paths.iter().any(|p| p.selected == Some(true) && same_relay(&p.path.remote, &url2)) =>
+            (url2, url1, r2, r1, hole),
+        _ => (url1, url2, r1, r2, hole1),
+    };
     let generation = paths.iter()
         .find(|p| p.selected == Some(true) && same_relay(&p.path.remote, &primary))
         .and_then(|p| p.generation.as_ref().map(|(id, _)| *id))
         .expect("夹具：原流没有选中主中继");
-    assert!(!paths.iter().any(|p| same_relay(&p.path.remote, &backup)),
-            "夹具：备用路径不应在配置之前出现");
+    if !preconfigured {
+        assert!(!paths.iter().any(|p| same_relay(&p.path.remote, &backup)),
+                "夹具：备用路径不应在配置之前出现");
+    }
 
     let candidates = [RelayChoice::new(primary.clone(), 0), RelayChoice::new(backup.clone(), 0)];
     if matches!(mode, StandbyMode::Prevalidated) {
@@ -304,10 +364,28 @@ async fn relay_stream_continuity(mode: StandbyMode, fault: RelayFault) {
         .expect("热备未就绪：备用中继没有在原连接上出现双向传输");
     }
 
-    tokio::time::timeout(Duration::from_secs(3), echo_number(&mut original, 1))
-        .await
-        .expect("夹具：故障注入前原流已不响应")
-        .expect("夹具：故障注入前原流已关闭");
+    for sequence in 1..=2 {
+        tokio::time::timeout(Duration::from_secs(3), echo_number(&mut original, sequence))
+            .await
+            .expect("夹具：故障注入前原流已不响应")
+            .expect("夹具：故障注入前原流已关闭");
+    }
+    let stream_id = u64::from(original.writer().id());
+    assert_eq!(stream_id, u64::from(original.reader().id()));
+    assert_eq!(peer_stream.get(), Some(stream_id));
+    let before = a.managed_paths(target);
+    assert!(before.iter().any(|p| p.selected == Some(true)
+        && same_relay(&p.path.remote, &primary)
+        && p.generation.as_ref().is_some_and(|(id, _)| *id == generation)),
+        "夹具：注入前原连接必须仍选中即将失效的中继");
+    let backup_present = before.iter().any(|p| same_relay(&p.path.remote, &backup));
+    let peer_generation = || b.managed_paths(a.node_id()).into_iter()
+        .find_map(|p| p.generation.map(|(id, _)| id));
+    let peer_before = peer_generation().expect("夹具：B 未记录原连接");
+    eprintln!(
+        "R127_PRE mode={mode:?} fault={fault:?} primary={primary} backup={backup} \
+         backup_present={backup_present} generation={generation} peer_generation={peer_before} stream_id={stream_id}"
+    );
     let mut last_ack = Instant::now();
     let mut longest_gap = Duration::ZERO;
     let injected_at = Instant::now();
@@ -324,7 +402,9 @@ async fn relay_stream_continuity(mode: StandbyMode, fault: RelayFault) {
     // 复现故障期间调用 connect() 主动回收原连接的情况。
     let fresh = tokio::time::timeout(Duration::from_secs(14), async {
         loop {
-            a.add_hint(target, &b.local_hint());
+            if !preconfigured {
+                a.add_hint(target, &b.local_hint());
+            }
             if let Ok(Ok(())) =
                 tokio::time::timeout(Duration::from_secs(2), echo_once(&a, target)).await
             {
@@ -336,7 +416,7 @@ async fn relay_stream_continuity(mode: StandbyMode, fault: RelayFault) {
     let continuity = tokio::time::timeout(Duration::from_secs(14), async {
         let mut consecutive_backup_acks = 0;
         let mut first_backup_ack = None;
-        for sequence in 2.. {
+        for sequence in 3.. {
             echo_number(&mut original, sequence).await
                 .expect("单个中继故障后原流关闭，重拨不能算通过");
             longest_gap = longest_gap.max(last_ack.elapsed());
@@ -370,16 +450,39 @@ async fn relay_stream_continuity(mode: StandbyMode, fault: RelayFault) {
     let fresh_recovery = fresh_result.expect("新请求未恢复");
     assert!(a.managed_paths(target).iter().any(|p| p.generation.as_ref().is_some_and(|(id, _)| *id == generation)),
             "并发新 RPC 不得换掉原连接");
+    assert_eq!(peer_generation(), Some(peer_before), "B 更换了原连接");
+    assert_eq!(stream_id, u64::from(original.reader().id()));
+    assert_eq!(stream_id, u64::from(original.writer().id()));
+    assert_eq!(peer_stream.get(), Some(stream_id));
+    if preconfigured {
+        check_relay_switch(target, &backup);
+        check_relay_switch(a.node_id(), &backup);
+    }
     assert!(fresh_recovery < Duration::from_secs(10), "新请求恢复超过 R127 门槛");
     eprintln!(
         "R127_EVIDENCE environment=iroh-loopback mode={mode:?} fault={fault:?} \
-         same_connection=true same_stream=true consecutive_backup_acks=3 \
+         same_connection=true same_stream=true generation={generation} peer_generation={peer_before} \
+         stream_id={stream_id} both_stable_ids_checked={preconfigured} consecutive_backup_acks=3 \
          last_sequence={last_sequence} original_recovery_ms={} longest_ack_gap_ms={} fresh_recovery_ms={}",
         original_recovery.as_millis(),
         longest_gap.as_millis(),
         fresh_recovery.as_millis()
     );
     r2.shutdown().await.unwrap();
+}
+
+// covers: R127
+#[tokio::test(flavor = "current_thread")]
+async fn relay_stream_continuity_preconfigured_exit() {
+    tokio::task::LocalSet::new()
+        .run_until(relay_stream_continuity(StandbyMode::Preconfigured, RelayFault::Exit)).await;
+}
+
+// covers: R127
+#[tokio::test(flavor = "current_thread")]
+async fn relay_stream_continuity_preconfigured_blackhole() {
+    tokio::task::LocalSet::new()
+        .run_until(relay_stream_continuity(StandbyMode::Preconfigured, RelayFault::Blackhole)).await;
 }
 
 // covers: R127
