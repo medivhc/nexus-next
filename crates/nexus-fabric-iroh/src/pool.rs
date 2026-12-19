@@ -463,6 +463,9 @@ pub(crate) struct RelayHealth {
     // A connection can use its peer's home, not our local home relay.
     pub(crate) connections: HashMap<usize, iroh::endpoint::WeakConnectionHandle>,
     pub(crate) failing_since: HashMap<RelayUrl, Instant>,
+    /// home relay 自何时起持续 connected（R254：稳定满阈值后清 failing 计时，
+    /// 避免陈旧 failing_since 让一次瞬时断开立刻触发隔离）。
+    pub(crate) connected_since: HashMap<RelayUrl, Instant>,
     /// 被移出的候选 → (下次探测时间, 退避)。
     pub(crate) quarantined: HashMap<RelayUrl, (Instant, Duration)>,
     pub(crate) events: Vec<nexus_fabric::FabricEvent>,
@@ -502,6 +505,9 @@ const RELAY_BACKOFF_MAX: Duration = Duration::from_secs(30);
 const RELAY_PING_EVERY: Duration = Duration::from_millis(1500);
 const RELAY_PING_TIMEOUT: Duration = Duration::from_millis(1500);
 const RELAY_PING_FAILURES: u32 = 2;
+/// connected 持续多久算稳定（R254）：稳定后清 failing 计时；未稳定就
+/// 反复断开重连（flap）时保留计时，断开后能及时隔离而不是永远豁免。
+const RELAY_CONNECTED_STABLE: Duration = Duration::from_secs(10);
 
 /// 健康检查超时：经代理时 CONNECT+TLS 可能几秒，1.5 秒会把活中继误判死并隔离。
 fn ping_timeout(proxy: Option<&ProxyEndpoint>) -> Duration {
@@ -559,6 +565,24 @@ pub(crate) fn should_quarantine(connected: bool, proxied: bool, ping_dead: bool,
         return false;
     }
     (ping_dead || has_error) && failing_for >= RELAY_FAIL_GRACE && alternatives > 0
+}
+
+/// monitor 每 tick 见到 connected 的 home 时更新健康累计（R254）。
+/// 返回 true 表示本 tick 豁免隔离判定（经代理已连接）；直连返回 false，
+/// 走原判定（ping 黑洞信号照常隔离，R127）。
+/// 经代理时清 ping 累计（断开后旧计数不立刻触发隔离）；failing 计时
+/// 只在 connected 稳定满 RELAY_CONNECTED_STABLE 后才清——flap 时保留
+/// 计时使断开后及时隔离，长期稳定后清掉免得陈旧计时误伤瞬时断开。
+fn on_connected_tick(h: &mut RelayHealth, url: &RelayUrl, proxied: bool, now: Instant) -> bool {
+    let since = *h.connected_since.entry(url.clone()).or_insert(now);
+    if !proxied {
+        return false;
+    }
+    h.ping_failures.remove(url);
+    if now.duration_since(since) >= RELAY_CONNECTED_STABLE {
+        h.failing_since.remove(url);
+    }
+    true
 }
 
 /// 后台检查中继健康，直到端点关闭。
@@ -632,8 +656,10 @@ pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>
         if ping_due.elapsed() >= ping_timeout(proxy.as_ref()).max(RELAY_PING_EVERY) {
             ping_due = Instant::now();
             let tls = ep.tls_config();
+            // R254：经代理已连接的 home 不 ping——结果会被豁免逻辑丢弃，
+            // 还白白阻塞 monitor 一个探针预算（经代理最长 15 秒）。
             let results = futures_util::future::join_all(monitored.iter().filter(|url|
-                !statuses.iter().any(|s| s.url() == *url && !s.is_connected())
+                !statuses.iter().any(|s| s.url() == *url && (!s.is_connected() || proxy.is_some()))
             ).map(|url| {
                 let proxy = proxy.clone();
                 async move {
@@ -659,13 +685,12 @@ pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>
                 }
                 let status = statuses.iter().find(|s| s.url() == &url);
                 let connected = status.is_some_and(|s| s.is_connected());
-                if connected && proxy.is_some() {
-                    // R254：经代理时已连接的 home 不因 ping 失败被隔离，
-                    // 清掉 ping 累计免得断开后旧计数立刻触发隔离；
-                    // failing_since 不清，反复断开重连（flap）时保留
-                    // 失败计时，断开后能及时隔离而不是永远豁免。
-                    h.ping_failures.remove(&url);
-                    continue;
+                if connected {
+                    if on_connected_tick(&mut h, &url, proxy.is_some(), now) {
+                        continue;
+                    }
+                } else {
+                    h.connected_since.remove(&url);
                 }
                 let ping_dead = h.ping_failures.get(&url).copied().unwrap_or(0) >= RELAY_PING_FAILURES;
                 if !ping_dead && status.is_none_or(|s| s.last_error().is_none()) {
@@ -683,6 +708,7 @@ pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>
                     };
                     h.failing_since.remove(&url);
                     h.ping_failures.remove(&url);
+                    h.connected_since.remove(&url);
                     h.quarantined.insert(url.clone(), (now + Duration::from_secs(1), Duration::from_secs(1)));
                     h.events.push(health_event("relay.candidate.unhealthy", &url, "failed", detail));
                     to_remove.push(url);
@@ -803,6 +829,31 @@ mod preferred_tests {
         assert!(!should_quarantine(false, false, true, false, grace / 2, 1));
         assert!(!should_quarantine(false, false, true, false, grace, 0));
         assert!(!should_quarantine(false, false, false, false, grace * 10, 2));
+    }
+
+    // covers: R254
+    #[test]
+    fn connected_tick_clears_ping_and_stale_failing_only_when_stable() {
+        let url: RelayUrl = "https://signal.example".parse().unwrap();
+        let t0 = Instant::now();
+        let mut h = RelayHealth::default();
+        h.ping_failures.insert(url.clone(), 5);
+        h.failing_since.insert(url.clone(), t0 - Duration::from_secs(60));
+        // 经代理刚连上：豁免、清 ping 累计，但 failing 计时保留（flap 防护）。
+        assert!(on_connected_tick(&mut h, &url, true, t0));
+        assert!(!h.ping_failures.contains_key(&url));
+        assert!(h.failing_since.contains_key(&url), "flap window keeps failing timer");
+        // 稳定未满阈值：仍保留。
+        assert!(on_connected_tick(&mut h, &url, true, t0 + RELAY_CONNECTED_STABLE - Duration::from_millis(1)));
+        assert!(h.failing_since.contains_key(&url));
+        // 稳定满阈值：清陈旧 failing 计时，瞬时断开不立刻隔离。
+        assert!(on_connected_tick(&mut h, &url, true, t0 + RELAY_CONNECTED_STABLE));
+        assert!(!h.failing_since.contains_key(&url), "stable connection clears stale failing timer");
+        // 直连不豁免（R127 黑洞判定照常走），也不清 ping 累计。
+        let mut h2 = RelayHealth::default();
+        h2.ping_failures.insert(url.clone(), 2);
+        assert!(!on_connected_tick(&mut h2, &url, false, t0));
+        assert_eq!(h2.ping_failures.get(&url), Some(&2));
     }
 
     // covers: R191
