@@ -14,6 +14,7 @@ pub mod policy;
 pub mod port_group;
 pub mod power;
 pub mod proxy_engine;
+pub mod route_optimizer;
 pub mod rfb;
 pub mod ssh_hostkey;
 pub mod ws;
