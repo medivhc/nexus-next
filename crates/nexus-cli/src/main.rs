@@ -130,7 +130,7 @@ fn main() {
                     config.direct = false;
                 }
                 config.allow_virtual_direct = *allow_virtual_direct;
-                if let Some(spec) = egress_proxy.as_deref().filter(|_| !*local_only) {
+                if let Some(spec) = egress_proxy.as_deref() {
                     match nexus_fabric_iroh::EgressProxy::parse(spec) {
                         Ok(parsed) => config.egress_proxy = parsed,
                         Err(e) => {

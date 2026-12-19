@@ -304,10 +304,11 @@ pub async fn connect(
 
 /// 经代理出站的超时预算：CONNECT + TLS 比直连慢，至少给 20 秒
 /// （与原 rendezvous 的代理预算一致，收拢到这里一份）。
-/// 健康检查/探测类短预算：经代理至少 8 秒（CONNECT 实测可达 6.41 秒），直连保持原值。
+/// 健康检查/探测类短预算：经代理至少 15 秒（CONNECT+TLS 沙箱实测 6.41 秒，
+/// 与 vendor iroh net_report 的 proxied probes 15 秒对齐），直连保持原值。
 pub fn probe_timeout(proxy: Option<&ProxyEndpoint>, direct: Duration) -> Duration {
     if proxy.is_some() {
-        direct.max(Duration::from_secs(8))
+        direct.max(Duration::from_secs(15))
     } else {
         direct
     }
@@ -505,5 +506,19 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(resolved.describe(), "http://127.0.0.1:3128");
+    }
+
+    // covers: R197
+    #[test]
+    fn probe_budget_floor_and_redaction() {
+        let proxy = ProxyEndpoint::parse("http://user:secret@127.0.0.1:3128").unwrap();
+        // 经代理探针预算至少 15 秒：CONNECT+TLS 实测 6.41 秒，8 秒余量不足。
+        assert_eq!(probe_timeout(Some(&proxy), Duration::from_millis(800)), Duration::from_secs(15));
+        assert_eq!(probe_timeout(Some(&proxy), Duration::from_secs(8)), Duration::from_secs(15));
+        assert_eq!(probe_timeout(None, Duration::from_millis(800)), Duration::from_millis(800));
+        assert_eq!(request_timeout(Some(&proxy), Duration::from_secs(5)), Duration::from_secs(20));
+        // 脱敏：describe 与 Debug 都不含口令。
+        assert!(!proxy.describe().contains("secret"), "{}", proxy.describe());
+        assert!(!format!("{proxy:?}").contains("secret"));
     }
 }

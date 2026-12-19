@@ -263,7 +263,7 @@ async fn run_inner(
         // 本平台是否判定虚拟网卡（R189）：Windows 暂不判定，开关在那里是空操作，日志里要看得出。
         "virtual_direct_supported": cfg!(any(target_os = "linux", target_os = "android", target_os = "macos")),
         "rendezvous": config.rendezvous.is_some(),
-        "egress_proxy": config.egress_proxy.describe(),
+        "egress_proxy": config.egress_proxy.resolve().ok().flatten().map(|p| p.describe()).unwrap_or_else(|| "direct".to_string()),
         "tun": tun.is_some(),
     });
     // 终端会话交给独立的持有进程（M7.2）：常驻程序重启后会话还在。

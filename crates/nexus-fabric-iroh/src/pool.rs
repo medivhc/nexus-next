@@ -51,8 +51,9 @@ pub async fn probe_relay(url: &str, seeds: [[u8; 32]; 2], extra_roots: &[rustls_
         steps.push(ProbeStep { name: "parse".into(), ok: false, elapsed_ms: None, detail: "地址里没有主机".into() });
         return EndpointProbe { ok: false, steps, rtt_ms: None };
     };
+    let step_timeout = egress_proxy::probe_timeout(proxy, PROBE_STEP_TIMEOUT);
     let started = Instant::now();
-    match tokio::time::timeout(PROBE_STEP_TIMEOUT, egress_proxy::connect(proxy, &host, port)).await {
+    match tokio::time::timeout(step_timeout, egress_proxy::connect(proxy, &host, port)).await {
         Ok(Ok(_)) => steps.push(step("tcp", true, started, format!("{host}:{port}"))),
         Ok(Err(e)) => {
             steps.push(step("tcp", false, started, format!("{host}:{port}：{e}")));
@@ -105,7 +106,7 @@ pub async fn probe_relay(url: &str, seeds: [[u8; 32]; 2], extra_roots: &[rustls_
             }
         }
     };
-    let handshake = tokio::time::timeout(PROBE_STEP_TIMEOUT, async { tokio::try_join!(homed(&a), homed(&b)) }).await;
+    let handshake = tokio::time::timeout(step_timeout, async { tokio::try_join!(homed(&a), homed(&b)) }).await;
     match handshake {
         Ok(Ok(_)) => steps.push(step("relay_handshake", true, started, "两个临时端点都以它为 home relay")),
         Ok(Err(e)) => {
@@ -148,7 +149,7 @@ pub async fn probe_relay(url: &str, seeds: [[u8; 32]; 2], extra_roots: &[rustls_
         }
         Ok(rtt)
     };
-    let forward = tokio::time::timeout(PROBE_STEP_TIMEOUT, async {
+    let forward = tokio::time::timeout(step_timeout, async {
         tokio::select! {
             r = client => r,
             r = server => r.and(Err(io_err("对端提前结束"))),
@@ -698,8 +699,18 @@ pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>
             let h = health.lock().unwrap_or_else(|e| e.into_inner());
             h.quarantined.iter().filter(|(_, (next, _))| *next <= now).map(|(u, _)| u.clone()).collect()
         };
-        for url in due {
-            let alive = tcp_alive(&url, proxy.as_ref()).await && crate::discovery::relay_ping(url.as_str(), ep.tls_config(), ping_timeout(proxy.as_ref()), proxy.as_ref()).await.is_ok();
+        // 恢复探测并行跑：经代理每条最长两个预算周期，串行会把 monitor
+        // 循环拖住一分钟量级，期间优先档选择与隔离判定都不更新。
+        let recovery = futures_util::future::join_all(due.into_iter().map(|url| {
+            let proxy = proxy.clone();
+            let tls = ep.tls_config();
+            async move {
+                let alive = tcp_alive(&url, proxy.as_ref()).await && crate::discovery::relay_ping(url.as_str(), tls, ping_timeout(proxy.as_ref()), proxy.as_ref()).await.is_ok();
+                (url, alive)
+            }
+        }))
+        .await;
+        for (url, alive) in recovery {
             let still_configured = {
                 let mut h = health.lock().unwrap_or_else(|e| e.into_inner());
                 let configured = h.is_candidate(&url);
