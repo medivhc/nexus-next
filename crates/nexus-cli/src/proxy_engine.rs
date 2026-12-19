@@ -3152,8 +3152,10 @@ async fn fetch_url(initial: &str, user_agent: &str) -> Result<Vec<u8>, String> {
             .body(Full::new(Bytes::new()))
             .map_err(|e| format!("构造订阅请求失败：{e}"))?;
 
-        let (status, headers, body) = tokio::time::timeout(FETCH_TIMEOUT, async {
-            let stream = TcpStream::connect((host.as_str(), port))
+        let proxy = nexus_fabric_iroh::egress_proxy::global().map_err(|e| e.to_string())?;
+        let budget = nexus_fabric_iroh::egress_proxy::request_timeout(proxy.as_ref(), FETCH_TIMEOUT);
+        let (status, headers, body) = tokio::time::timeout(budget, async {
+            let stream = nexus_fabric_iroh::egress_proxy::connect(proxy.as_ref(), &host, port)
                 .await
                 .map_err(|e| format!("连接订阅服务器失败：{e}"))?;
             if current.scheme() == "http" {

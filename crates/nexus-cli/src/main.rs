@@ -67,7 +67,7 @@ fn main() {
         match &cli.cmd {
             Cmd::Daemon {
                 action: _,
-                name, local_only, preflight, relay, relay_only, allow_virtual_direct, no_discovery, rendezvous, serve_relay, relay_bind, transit_udp, transit_udp_public, gateway,
+                name, local_only, preflight, relay, relay_only, egress_proxy, allow_virtual_direct, no_discovery, rendezvous, serve_relay, relay_bind, transit_udp, transit_udp_public, gateway,
                 no_scheduling, agent_socket, proxy, tun, tun_net, host_group, anchor: anchor_args,
                 #[cfg(target_os = "linux")]
                 managed_services,
@@ -130,6 +130,15 @@ fn main() {
                     config.direct = false;
                 }
                 config.allow_virtual_direct = *allow_virtual_direct;
+                if let Some(spec) = egress_proxy.as_deref() {
+                    match nexus_fabric_iroh::EgressProxy::parse(spec) {
+                        Ok(parsed) => config.egress_proxy = parsed,
+                        Err(e) => {
+                            Terminal.err(format!("{}\n", serde_json::json!({ "error": "invalid_input", "message": format!("--egress-proxy {e}") })).as_bytes());
+                            return nexus_cli::EXIT_INVALID_INPUT;
+                        }
+                    }
+                }
                 config.scheduling = !*no_scheduling;
                 let mut extra_rendezvous = Vec::new();
                 match daemon::parse_rendezvous(rendezvous) {

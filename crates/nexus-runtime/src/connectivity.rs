@@ -819,7 +819,7 @@ impl<T: Transport, S: System> Node<T, S> {
         self.transport.add_hint(peer, &code.addr);
         let short_code_error = match short {
             None => None,
-            Some((seed, sealed)) => match tokio::time::timeout(REQUEST_TIMEOUT, self.transport.rendezvous_put(seed, sealed)).await {
+            Some((seed, sealed)) => match tokio::time::timeout(self.transport.egress_timeout(REQUEST_TIMEOUT), self.transport.rendezvous_put(seed, sealed)).await {
                 Ok(Ok(())) => None,
                 Ok(Err(e)) => Some(format!("网关连不上碰头服务：{e}")),
                 Err(_) => Some("网关连接碰头服务超时".to_string()),

@@ -221,7 +221,7 @@ impl<T: Transport, S: System> Node<T, S> {
         let host = endpoint_host(&record.endpoint);
         let sent = match self.web_push_message(&record) {
             Some((headers, body)) => {
-                tokio::time::timeout(PUSH_TIMEOUT, self.transport.push_post(&record.endpoint, headers, body)).await
+                tokio::time::timeout(self.transport.egress_timeout(PUSH_TIMEOUT), self.transport.push_post(&record.endpoint, headers, body)).await
             }
             None => Ok(Err(std::io::Error::other("登记里的密钥无效"))),
         };

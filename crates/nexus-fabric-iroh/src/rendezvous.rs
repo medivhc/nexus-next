@@ -16,13 +16,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub const DEFAULT_URL: &str = "https://dns.iroh.link/pkarr";
 const TXT_NAME: &str = "_nexus";
 
-pub(crate) fn request_timeout(direct: Duration) -> Duration {
-    if std::env::var_os("NEXUS_RELAY_PROXY_FROM_ENV").is_some_and(|v| v == "1") {
-        direct.max(Duration::from_secs(20))
-    } else {
-        direct
-    }
-}
+// 超时预算收拢在 egress_proxy::request_timeout（R197），这里不再单独读环境变量。
 const CHUNK: usize = 200;
 /// 服务端保留一条记录的时间（比加入码的有效期长一些）。
 pub const RECORD_TTL: Duration = Duration::from_secs(15 * 60);

@@ -140,6 +140,12 @@ pub enum Cmd {
         /// 只经中继通信，不打开 UDP 直连套接字（适用于禁用 UDP 的沙箱或受限网络）
         #[arg(long)]
         relay_only: bool,
+        /// 出站代理（R197）：节点全部出站连接（中继、碰头、发现服务、推送）共用一个 HTTP CONNECT 代理。
+        /// env 读 http_proxy/https_proxy 环境变量；off 显式直连；也可直接给 http://[user:pass@]host:port。
+        /// 不给时直连（旧开关 NEXUS_RELAY_PROXY_FROM_ENV=1 仍等价于 env）。给了就必须经代理，
+        /// 代理不可达明确报错，不静默回退直连。注意与 --proxy（本机统一入口）不是一回事
+        #[arg(long, value_name = "env|off|http://host:port")]
+        egress_proxy: Option<String>,
         /// 允许虚拟网卡（TUN/TAP、WireGuard 等，如 EasyTier/Tailscale）上的地址作直连候选。
         /// 默认排除：隧道地址经转发到达、与中继同级，还会和中继路径反复切换（R189）
         #[arg(long)]

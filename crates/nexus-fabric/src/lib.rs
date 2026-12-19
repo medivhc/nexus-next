@@ -124,6 +124,13 @@ pub trait Transport {
 
     /// Budget for one short-code rendezvous operation on this transport.
     fn rendezvous_timeout(&self, default: std::time::Duration) -> std::time::Duration {
+        self.egress_timeout(default)
+    }
+
+    /// Budget for one outbound HTTP operation (discovery, push, rendezvous).
+    /// 经出站代理时 CONNECT+TLS 可能几秒，外层超时必须随之放大（R197），
+    /// 否则内层预算再大也会被外层截断。
+    fn egress_timeout(&self, default: std::time::Duration) -> std::time::Duration {
         default
     }
 
