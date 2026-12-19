@@ -1198,3 +1198,11 @@
 - 状态：已实现（待真机验收。未改线上协议。`egress_proxy` 单测覆盖 CONNECT 认证/拒绝不回退/三种参数形态，`discovery` 回归断言入网申请经代理 CONNECT 到达发现服务、代理不可达明确报错；真机沙箱 enroll 全流程 `NOT_RUN`。见 [需求与验收](docs/feature-points/egress-proxy.md)）
 - `nexus daemon --egress-proxy <env|off|http://[user:pass@]host:port>`：一个参数收拢节点全部出站 HTTP(S)——iroh 中继、PKARR 碰头/地址发现、发现服务客户端（审批入网提交/轮询/裁决）、UnifiedPush 推送、中继健康检查与探测，共用一份解析/认证/CONNECT/超时预算。`env` 读 `http_proxy`/`https_proxy` 环境变量；不给直连；旧开关 `NEXUS_RELAY_PROXY_FROM_ENV=1` 兼容等价于 `env`。
 - 给了代理就必须经代理：参数写错启动报错，代理变量缺失、代理不可达或 CONNECT 被拒明确报错，不静默回退直连。https 目标隧道内仍做 TLS 与证书指纹校验。启动参数摘要只记脱敏形态。
+
+## 规则集等价优化（R255）
+
+### R255 规则集优化器（P1 预览）：等价精简建议
+- 状态：已实现（纯逻辑 + CLI 预览；未改 wire 协议、未改规则执行与 fail-closed；cargo test 7 项 PASS，cargo check PASS；真机/应用落地 NOT_RUN。见 docs/feature-points/route-set-optimizer.md）
+- nexus route optimize 读取当前规则表与默认出站，输出等价精简建议：规范化域名/CIDR、删除被前序同出口规则遮蔽的死规则、合并相邻同出口 CIDR；给出逐条变更与等价性判定，--json 输出结构化字段。
+- 等价性由结构化保证（只删同出口遮蔽、只合并严格相邻 CIDR）+ 样本目标出口比对双重验证；不等价时明确放弃优化。
+- 只读预览：不改动规则表。整表原子应用需新增 wire 请求（P2 阶段），本需求不实现，避免无原子替换时的部分写入风险。
