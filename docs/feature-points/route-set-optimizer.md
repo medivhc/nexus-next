@@ -1,6 +1,6 @@
-# R255 规则集等价优化器（P1 预览）
+# R255 规则集等价优化器（P1 预览 + P2 应用）
 
-状态：已实现（纯逻辑 + CLI 预览；未改 wire 协议、未改规则执行与 fail-closed；`nexus-net-core` 单测 `PASS`，`cargo check -p nexus-cli` `PASS`；真机/应用落地 `NOT_RUN`。见方案 `route-optimizer-proposal.md`）。
+状态：已实现（纯逻辑 + CLI 预览/应用；未改 wire 协议、未改规则执行与 fail-closed；`nexus-net-core` 单测 `PASS`，`cargo check -p nexus-cli` `PASS`，`--apply`/`--rollback` 端到端实测 `PASS`；真机/公网落地 `NOT_RUN`。见方案 `route-optimizer-proposal.md`）。
 
 ## 背景
 
@@ -13,7 +13,8 @@
   - 逐条变更（`normalize` / `remove-shadowed` / `merge-cidr`）
   - 等价性判定（通过/未通过）
   - `--json` 输出结构化字段（`original_count`/`optimized_count`/`saved`/`equivalent`/`changes`/`optimized`）
-- **只读**：不改动规则表。应用整表优化需 P2（新增原子替换 wire 请求），本需求明确不实现。
+- 默认只读预览，不改动规则表。
+- `nexus route optimize --apply`：仅当等价性通过时，复用现有 `CtlRequest::RouteImport{rules, replace:true}` **原子替换整表并自动保存 LKG**（无需新增 wire 请求）；输出成功信息并提示 `nexus route rollback` 可回滚。等价性未通过时拒绝应用、规则表不变。
 
 ## 优化操作（保守）
 
@@ -44,7 +45,8 @@
 - 不改 `Matcher`/`AuditKind` 变体顺序（postcard 兼容）。
 - 不触碰 Reject/R107 固定出口/`.internal` 硬约束（优化只在规则表内做等价变换）。
 - O4 重排不做（`第一条匹配` 语义下不安全）。
-- P1 不应用改动——避免无原子整表替换时的部分写入风险。
+- 应用走现有 `RouteImport{replace:true}` 事务（原子替换 + LKG），不自建写入路径；等价性在 CLI 侧保证（optimizer 已验证）。
+- 不等价时拒绝应用，避免部分写入；`--apply` 失败时提示检查 `route ls` 确认状态。
 
 ## 覆盖
 
