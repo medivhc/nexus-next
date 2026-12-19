@@ -1201,5 +1201,5 @@
 
 ### R254 探针不隔离已连接的 home relay
 - 状态：已实现（待真机验收。未改线上协议。判定纯函数 `should_quarantine` 单测覆盖已连接不隔离/未连接满 grace 隔离/无备选不隔离；真机 htch-m33 部署验收见 PR。见 [需求与验收](docs/feature-points/relay-home-no-quarantine.md)）
-- home relay 处于 connected 时，应用层 ping 连续失败不触发隔离与 home 切换，ping 累计清零；ping 每次新建 CONNECT+TLS，代理慢时失败与已建立连接是否在转发无关。
+- 经出站代理时 home relay 处于 connected，应用层 ping 连续失败不触发隔离与 home 切换，ping 累计清零；ping 每次新建 CONNECT+TLS，代理慢时失败与已建立连接是否在转发无关。直连时 ping 失败仍是黑洞信号、照常隔离（R127 不变）。
 - 连接本身断开/报错后持续失败满 grace 且有备选，照常隔离故障切换（R127 不变）。

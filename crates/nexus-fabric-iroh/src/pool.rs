@@ -545,13 +545,17 @@ pub(crate) fn preferred_relays(configured: &[(RelayUrl, u8)], quarantined: &Hash
     out
 }
 
-/// 是否把一条中继隔离（R254）：已连接的 home relay 不因应用层 ping
-/// 单独失败被隔离。ping 每次新建 CONNECT+TLS，代理慢时 ping 失败与
-/// 已建立的中继连接是否在转发无关；拿它推翻 connected 状态会亲手
-/// 制造 home 横跳（htch-m33 孤岛形态）。ping 只作辅助信号：连接
-/// 本身断开/报错后，持续失败满 grace 且有备选时才隔离。
-pub(crate) fn should_quarantine(connected: bool, ping_dead: bool, has_error: bool, failing_for: Duration, alternatives: usize) -> bool {
-    if connected {
+/// 是否把一条中继隔离（R254）：经出站代理时，已连接的 home relay
+/// 不因应用层 ping 单独失败被隔离。ping 每次新建 CONNECT+TLS，
+/// 代理慢时 ping 失败与已建立的中继连接是否在转发无关；拿它推翻
+/// connected 状态会亲手制造 home 横跳（htch-m33 孤岛形态）。
+/// 直连时 ping 失败仍是可信的黑洞信号（R127：TCP 不断、数据不通，
+/// 10 秒内故障切换），已连接也照常隔离。
+pub(crate) fn should_quarantine(connected: bool, proxied: bool, ping_dead: bool, has_error: bool, failing_for: Duration, alternatives: usize) -> bool {
+    if connected && proxied {
+        return false;
+    }
+    if connected && !ping_dead {
         return false;
     }
     (ping_dead || has_error) && failing_for >= RELAY_FAIL_GRACE && alternatives > 0
@@ -655,11 +659,12 @@ pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>
                 }
                 let status = statuses.iter().find(|s| s.url() == &url);
                 let connected = status.is_some_and(|s| s.is_connected());
-                if connected {
-                    // R254：已连接的 home 不因 ping 失败被隔离，清掉累计，
-                    // 免得连接刚断开时旧 ping 计数立刻触发隔离。
+                if connected && proxy.is_some() {
+                    // R254：经代理时已连接的 home 不因 ping 失败被隔离，
+                    // 清掉 ping 累计免得断开后旧计数立刻触发隔离；
+                    // failing_since 不清，反复断开重连（flap）时保留
+                    // 失败计时，断开后能及时隔离而不是永远豁免。
                     h.ping_failures.remove(&url);
-                    h.failing_since.remove(&url);
                     continue;
                 }
                 let ping_dead = h.ping_failures.get(&url).copied().unwrap_or(0) >= RELAY_PING_FAILURES;
@@ -670,7 +675,7 @@ pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>
                 let since = if ping_dead { now - RELAY_FAIL_GRACE } else { *h.failing_since.entry(url.clone()).or_insert(now) };
                 let alternatives = h.candidates().iter().filter(|u| **u != url && !h.quarantined.contains_key(*u)).count();
                 let has_error = status.is_some_and(|s| s.last_error().is_some());
-                if should_quarantine(connected, ping_dead, has_error, now.duration_since(since), alternatives) && h.is_candidate(&url) {
+                if should_quarantine(connected, proxy.is_some(), ping_dead, has_error, now.duration_since(since), alternatives) && h.is_candidate(&url) {
                     let detail = if ping_dead {
                         Some("中继应用层探测连续失败（可能是网络黑洞）".to_string())
                     } else {
@@ -782,17 +787,22 @@ mod preferred_tests {
     #[test]
     fn connected_home_is_never_quarantined_by_ping_alone() {
         let grace = RELAY_FAIL_GRACE;
-        // 已连接：ping 连续失败、甚至同时有历史错误，都不隔离。
-        assert!(!should_quarantine(true, true, false, grace * 10, 2));
-        assert!(!should_quarantine(true, true, true, grace * 10, 2));
-        assert!(!should_quarantine(true, false, true, grace * 10, 2));
+        // 经代理已连接：ping 连续失败、甚至同时有历史错误，都不隔离
+        // （ping 新建 CONNECT 失败与已建立连接是否转发无关）。
+        assert!(!should_quarantine(true, true, true, false, grace * 10, 2));
+        assert!(!should_quarantine(true, true, true, true, grace * 10, 2));
+        assert!(!should_quarantine(true, true, false, true, grace * 10, 2));
+        // 直连已连接 + ping 判定死亡 = 黑洞信号，照常隔离（R127）。
+        assert!(should_quarantine(true, false, true, false, grace, 1));
+        // 直连已连接但 ping 没死：历史错误不隔离。
+        assert!(!should_quarantine(true, false, false, true, grace * 10, 2));
         // 未连接：ping 判定死亡或连接报错，满 grace 且有备选才隔离。
-        assert!(should_quarantine(false, true, false, grace, 1));
-        assert!(should_quarantine(false, false, true, grace, 1));
+        assert!(should_quarantine(false, true, true, false, grace, 1));
+        assert!(should_quarantine(false, false, false, true, grace, 1));
         // 未满 grace、无备选、或无失败信号：不隔离。
-        assert!(!should_quarantine(false, true, false, grace / 2, 1));
-        assert!(!should_quarantine(false, true, false, grace, 0));
-        assert!(!should_quarantine(false, false, false, grace * 10, 2));
+        assert!(!should_quarantine(false, false, true, false, grace / 2, 1));
+        assert!(!should_quarantine(false, false, true, false, grace, 0));
+        assert!(!should_quarantine(false, false, false, false, grace * 10, 2));
     }
 
     // covers: R191
