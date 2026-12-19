@@ -167,6 +167,18 @@ pub enum DriveCmd {
         #[arg(long)]
         json: bool,
     },
+    /// 删除工作区的登记（本机）。存储设备上删掉后，网络里也查不到它了；内容对象不回收
+    ///
+    /// 例：nexus drive delete bench
+    Delete {
+        /// 工作区名
+        ws: String,
+        /// 有未提交的改动也删掉
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// 一次请求、一次回应。
@@ -273,6 +285,7 @@ pub(crate) async fn run<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &DriveCmd, c
             (ask(ctl, DriveRequest::Commit { ws: ws.clone(), message: message.clone() }).await, *json)
         }
         DriveCmd::Log { ws, json } => (ask(ctl, DriveRequest::Log { ws: ws.clone() }).await, *json),
+        DriveCmd::Delete { ws, force, json } => (ask(ctl, DriveRequest::Delete { ws: ws.clone(), force: *force }).await, *json),
         DriveCmd::Record { ws, name, stop, json } => {
             let name = (!stop).then(|| name.clone());
             (ask(ctl, DriveRequest::Record { ws: ws.clone(), name }).await, *json)
@@ -440,6 +453,12 @@ fn render(r: &DriveResponse, json: bool) -> String {
                 "total_bytes": w.total_bytes, "local_bytes": w.local_bytes,
             })
         }
+        DriveResponse::Deleted { ws } => {
+            if !json {
+                return format!("已删除工作区 {ws}（内容对象还在对象存储里，暂不回收）\n");
+            }
+            json!({ "deleted": ws })
+        }
         DriveResponse::Log(list) => {
             if !json {
                 return list.iter().map(|c| format!("{}  {:<12} {}\n", &c.commit[..12], c.device, c.message)).collect();
@@ -463,6 +482,7 @@ fn sync_text(r: &nexus_wire::DriveSyncReport) -> String {
         "pulled" => "已取回存储设备上的提交",
         "pushed" => "已推送到存储设备",
         "diverged" => "分叉",
+        "missing" => "存储设备上已经没有这个工作区",
         _ => "存储设备连不上",
     };
     if r.message.is_empty() || r.state == "local" {

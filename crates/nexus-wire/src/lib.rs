@@ -1005,6 +1005,8 @@ pub enum DriveRequest {
     Status { ws: String },
     Commit { ws: String, message: String },
     Log { ws: String },
+    /// 删掉本机的工作区登记。在存储设备上删掉后，网络里就查不到这个工作区了；内容对象不回收。
+    Delete { ws: String, force: bool },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1029,6 +1031,7 @@ pub enum DriveResponse {
     Synced(DriveSyncReport),
     Merged { commit: String, conflicts: Vec<String>, sync: DriveSyncReport },
     Where(DriveWhere),
+    Deleted { ws: String },
 }
 
 /// 一次同步的结果。
