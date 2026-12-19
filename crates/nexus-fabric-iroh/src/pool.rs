@@ -512,6 +512,9 @@ const RELAY_PING_FAILURES: u32 = 2;
 /// connected 持续多久算稳定（R254）：稳定后清 failing 计时；未稳定就
 /// 反复断开重连（flap）时保留计时，断开后能及时隔离而不是永远豁免。
 const RELAY_CONNECTED_STABLE: Duration = Duration::from_secs(10);
+/// flap 累计窗口（R254）：两次不稳定断开相隔超过窗口不算 flap，
+/// 累计过期清掉，避免陈旧计数在数小时后误隔离。
+const RELAY_FLAP_WINDOW: Duration = Duration::from_secs(60);
 
 /// 健康检查超时：经代理时 CONNECT+TLS 可能几秒，1.5 秒会把活中继误判死并隔离。
 fn ping_timeout(proxy: Option<&ProxyEndpoint>) -> Duration {
@@ -571,22 +574,73 @@ pub(crate) fn should_quarantine(connected: bool, proxied: bool, ping_dead: bool,
     (ping_dead || has_error || flap_dead) && failing_for >= RELAY_FAIL_GRACE && alternatives > 0
 }
 
-/// 经代理 flap 判定：不稳定断开至少 2 次且距首次满 grace（R254）。
+/// flap 累计是否仍在窗口内（R254）。
+fn flap_active(h: &RelayHealth, url: &RelayUrl, proxied: bool, now: Instant) -> bool {
+    proxied && h.flap.get(url).is_some_and(|(since, _)| now.duration_since(*since) <= RELAY_FLAP_WINDOW)
+}
+
+/// 经代理 flap 判定：窗口内不稳定断开至少 2 次且距首次满 grace（R254）。
 /// 单次瞬时断开不算；重连后稳定满阈值会清掉累计（on_connected_tick）。
 fn flap_dead(h: &RelayHealth, url: &RelayUrl, proxied: bool, now: Instant) -> bool {
-    proxied
+    flap_active(h, url, proxied, now)
         && h.flap.get(url).is_some_and(|(since, count)| *count >= 2 && now.duration_since(*since) >= RELAY_FAIL_GRACE)
 }
 
 /// monitor 每 tick 见到未 connected 的 home 时更新累计（R254）：
 /// 若上一段 connected 未满稳定阈值就断开，记一次不稳定断开并保留
 /// failing 计时（Connecting 的 last_error 为空也不能清，见调用点）。
-fn on_disconnected_tick(h: &mut RelayHealth, url: &RelayUrl, proxied: bool, now: Instant) {
-    let Some(since) = h.connected_since.remove(url) else { return };
+/// status 消失（home 被主动降级/移出 home 集合）不是断开，不计 flap
+/// 并清累计，避免降级被误判成 flap 隔离。
+fn on_disconnected_tick(h: &mut RelayHealth, url: &RelayUrl, status_present: bool, proxied: bool, now: Instant) {
+    let connected_since = h.connected_since.remove(url);
+    if !status_present {
+        h.flap.remove(url);
+        h.failing_since.remove(url);
+        return;
+    }
+    let Some(since) = connected_since else { return };
     if proxied && now.duration_since(since) < RELAY_CONNECTED_STABLE {
+        // 窗口外的旧累计先过期，再从本次重新计。
+        if h.flap.get(url).is_some_and(|(first, _)| now.duration_since(*first) > RELAY_FLAP_WINDOW) {
+            h.flap.remove(url);
+            h.failing_since.remove(url);
+        }
         let entry = h.flap.entry(url.clone()).or_insert((now, 0));
         entry.1 += 1;
         h.failing_since.entry(url.clone()).or_insert(entry.0);
+    }
+}
+
+/// monitor 对一条候选的单 tick 隔离判定（R254，抽出以便测 tick 序列）：
+/// status 为 None 表示不在 home 集合（peer home/已降级），
+/// Some((connected, has_error)) 为 home 状态。返回 Some(原因) 表示隔离。
+fn evaluate_relay(h: &mut RelayHealth, url: &RelayUrl, status: Option<(bool, bool)>, proxied: bool, now: Instant, alternatives: usize) -> Option<&'static str> {
+    let (connected, has_error) = status.unwrap_or((false, false));
+    if connected {
+        if on_connected_tick(h, url, proxied, now) {
+            return None;
+        }
+    } else {
+        on_disconnected_tick(h, url, status.is_some(), proxied, now);
+    }
+    let ping_dead = h.ping_failures.get(url).copied().unwrap_or(0) >= RELAY_PING_FAILURES;
+    let flap = flap_dead(h, url, proxied, now);
+    if !ping_dead && !flap && !has_error {
+        // R254：flap 窗口内不许 Connecting 态清 failing 计时，否则
+        // 连上→断开→重连的 established flap 永远不隔离；窗口过期则清。
+        if flap_active(h, url, proxied, now) {
+            // 保留计时
+        } else {
+            h.flap.remove(url);
+            h.failing_since.remove(url);
+        }
+        return None;
+    }
+    let since = if ping_dead { now - RELAY_FAIL_GRACE } else { *h.failing_since.entry(url.clone()).or_insert(now) };
+    if should_quarantine(connected, proxied, ping_dead, has_error, flap, now.duration_since(since), alternatives) {
+        Some(if ping_dead { "ping" } else if flap { "flap" } else { "error" })
+    } else {
+        None
     }
 }
 
@@ -708,34 +762,23 @@ pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>
                     continue;
                 }
                 let status = statuses.iter().find(|s| s.url() == &url);
-                let connected = status.is_some_and(|s| s.is_connected());
-                if connected {
-                    if on_connected_tick(&mut h, &url, proxy.is_some(), now) {
+                let alternatives = h.candidates().iter().filter(|u| **u != url && !h.quarantined.contains_key(*u)).count();
+                let verdict = evaluate_relay(
+                    &mut h,
+                    &url,
+                    status.map(|s| (s.is_connected(), s.last_error().is_some())),
+                    proxy.is_some(),
+                    now,
+                    alternatives,
+                );
+                if let Some(reason) = verdict {
+                    if !h.is_candidate(&url) {
                         continue;
                     }
-                } else {
-                    on_disconnected_tick(&mut h, &url, proxy.is_some(), now);
-                }
-                let ping_dead = h.ping_failures.get(&url).copied().unwrap_or(0) >= RELAY_PING_FAILURES;
-                let flap = flap_dead(&h, &url, proxy.is_some(), now);
-                if !ping_dead && !flap && status.is_none_or(|s| s.last_error().is_none()) {
-                    // R254：flap 累计未清前不许 Connecting 态清 failing 计时，
-                    // 否则连上→断开→重连的 established flap 永远不隔离。
-                    if !(proxy.is_some() && h.flap.contains_key(&url)) {
-                        h.failing_since.remove(&url);
-                    }
-                    continue;
-                }
-                let since = if ping_dead { now - RELAY_FAIL_GRACE } else { *h.failing_since.entry(url.clone()).or_insert(now) };
-                let alternatives = h.candidates().iter().filter(|u| **u != url && !h.quarantined.contains_key(*u)).count();
-                let has_error = status.is_some_and(|s| s.last_error().is_some());
-                if should_quarantine(connected, proxy.is_some(), ping_dead, has_error, flap, now.duration_since(since), alternatives) && h.is_candidate(&url) {
-                    let detail = if ping_dead {
-                        Some("中继应用层探测连续失败（可能是网络黑洞）".to_string())
-                    } else if flap {
-                        Some("home relay 反复断开重连（flap）".to_string())
-                    } else {
-                        status.and_then(|s| s.last_error()).map(|e| format!("{e:#}"))
+                    let detail = match reason {
+                        "ping" => Some("中继应用层探测连续失败（可能是网络黑洞）".to_string()),
+                        "flap" => Some("home relay 反复断开重连（flap）".to_string()),
+                        _ => status.and_then(|s| s.last_error()).map(|e| format!("{e:#}")),
                     };
                     h.failing_since.remove(&url);
                     h.ping_failures.remove(&url);
@@ -896,12 +939,12 @@ mod preferred_tests {
         let mut h = RelayHealth::default();
         // 第一段 connected 1 秒就断：记 1 次不稳定断开，还不隔离。
         assert!(on_connected_tick(&mut h, &url, true, t0));
-        on_disconnected_tick(&mut h, &url, true, t0 + Duration::from_secs(1));
+        on_disconnected_tick(&mut h, &url, true, true, t0 + Duration::from_secs(1));
         assert!(!flap_dead(&h, &url, true, t0 + Duration::from_secs(3)));
         assert!(h.failing_since.contains_key(&url), "connecting must not clear flap timer");
         // 重连 1 秒又断：2 次不稳定断开，距首次满 grace 后判定 flap 死亡。
         assert!(on_connected_tick(&mut h, &url, true, t0 + Duration::from_secs(2)));
-        on_disconnected_tick(&mut h, &url, true, t0 + Duration::from_secs(3));
+        on_disconnected_tick(&mut h, &url, true, true, t0 + Duration::from_secs(3));
         assert!(flap_dead(&h, &url, true, t0 + Duration::from_secs(3)));
         assert!(should_quarantine(false, true, false, false, true, RELAY_FAIL_GRACE, 1));
         // 直连不走 flap 判定（ping 黑洞信号覆盖）。
@@ -912,7 +955,46 @@ mod preferred_tests {
         assert!(!h.flap.contains_key(&url));
         assert!(!h.failing_since.contains_key(&url));
         // 稳定连接后断开不记 flap。
-        on_disconnected_tick(&mut h, &url, true, t0 + Duration::from_secs(20));
+        on_disconnected_tick(&mut h, &url, true, true, t0 + Duration::from_secs(20));
+        assert!(!h.flap.contains_key(&url));
+    }
+
+    // covers: R254
+    #[test]
+    fn evaluate_relay_tick_sequences_flap_demotion_and_expiry() {
+        let url: RelayUrl = "https://signal.example".parse().unwrap();
+        let t0 = Instant::now();
+        let sec = Duration::from_secs;
+        // established flap 全序列（含 Connecting tick）：最终隔离。
+        let mut h = RelayHealth::default();
+        assert_eq!(evaluate_relay(&mut h, &url, Some((true, false)), true, t0, 1), None);
+        assert_eq!(evaluate_relay(&mut h, &url, Some((false, true)), true, t0 + sec(1), 1), None);
+        // Connecting（无 error）不清 flap 计时。
+        assert_eq!(evaluate_relay(&mut h, &url, Some((false, false)), true, t0 + sec(1), 1), None);
+        assert!(h.flap.contains_key(&url));
+        assert_eq!(evaluate_relay(&mut h, &url, Some((true, false)), true, t0 + sec(2), 1), None);
+        assert_eq!(evaluate_relay(&mut h, &url, Some((false, true)), true, t0 + sec(3), 1), Some("flap"));
+        // 主动降级（status 消失）不计 flap、不隔离，累计清掉。
+        let mut h = RelayHealth::default();
+        assert_eq!(evaluate_relay(&mut h, &url, Some((true, false)), true, t0, 1), None);
+        assert_eq!(evaluate_relay(&mut h, &url, None, true, t0 + sec(1), 1), None);
+        assert!(!h.flap.contains_key(&url));
+        assert_eq!(evaluate_relay(&mut h, &url, Some((true, false)), true, t0 + sec(2), 1), None);
+        assert_eq!(evaluate_relay(&mut h, &url, None, true, t0 + sec(3), 1), None);
+        // 窗口外第二次不稳定断开重新计数，不误隔离。
+        let mut h = RelayHealth::default();
+        assert_eq!(evaluate_relay(&mut h, &url, Some((true, false)), true, t0, 1), None);
+        assert_eq!(evaluate_relay(&mut h, &url, Some((false, true)), true, t0 + sec(1), 1), None);
+        let t1 = t0 + RELAY_FLAP_WINDOW + sec(10);
+        assert_eq!(evaluate_relay(&mut h, &url, Some((true, false)), true, t1, 1), None);
+        assert_eq!(evaluate_relay(&mut h, &url, Some((false, true)), true, t1 + sec(1), 1), None);
+        assert_eq!(h.flap.get(&url).map(|(_, c)| *c), Some(1));
+        // 单次瞬时断开后重连稳定：不隔离，累计清。
+        let mut h = RelayHealth::default();
+        assert_eq!(evaluate_relay(&mut h, &url, Some((true, false)), true, t0, 1), None);
+        assert_eq!(evaluate_relay(&mut h, &url, Some((false, true)), true, t0 + sec(1), 1), None);
+        assert_eq!(evaluate_relay(&mut h, &url, Some((true, false)), true, t0 + sec(2), 1), None);
+        assert_eq!(evaluate_relay(&mut h, &url, Some((true, false)), true, t0 + sec(2) + RELAY_CONNECTED_STABLE, 1), None);
         assert!(!h.flap.contains_key(&url));
     }
 
