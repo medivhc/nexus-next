@@ -23,6 +23,7 @@ mod management_signed;
 mod management_sensors;
 mod management_socks5;
 pub mod proxy_engine;
+pub mod route_optimize_cli;
 pub mod status_all;
 pub mod share_guest;
 pub mod terminal_bridge;
@@ -1415,6 +1416,14 @@ pub enum RouteCmd {
         #[arg(long)]
         json: bool,
     },
+    /// 预览规则集的等价优化：删死规则、合并同出口规则、规范化（R255 P1）；只预览不应用
+    Optimize {
+        /// 等价性通过时原子应用优化结果，并保存 LKG 供回滚
+        #[arg(long)]
+        apply: bool,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -2659,6 +2668,9 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         }
         Cmd::ProxyEngine { .. } => {
             return fail(sink, EXIT_USAGE, "usage", "proxy-engine 需由 nexus 可执行文件直接运行");
+        }
+        Cmd::Route { cmd: RouteCmd::Optimize { .. } } => {
+            return fail(sink, EXIT_USAGE, "usage", "route optimize 需由 nexus 可执行文件直接运行");
         }
     };
     let plain = plain_errors(cmd);

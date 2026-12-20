@@ -1,5 +1,5 @@
 use nexus_cli::daemon::{self, parse_tun_net, transport_config};
-use nexus_cli::{load_agent, parse, run_client, ssh, ssh_args, ssh_fail, Cli, Cmd, Sink, EXIT_INTERNAL, EXIT_USAGE};
+use nexus_cli::{load_agent, parse, run_client, ssh, ssh_args, ssh_fail, Cli, Cmd, RouteCmd, Sink, EXIT_INTERNAL, EXIT_USAGE};
 use nexus_fabric_iroh::Relay;
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
@@ -275,6 +275,10 @@ fn main() {
             Cmd::Ui { listen, dir } => run_ui(&data_dir, agent.is_some(), listen, dir.as_deref()).await,
             Cmd::Discovery { cmd: nexus_cli::enrollment::DiscoveryCmd::Serve { listen, mode } } => {
                 nexus_cli::enrollment::run_discovery_serve(&mut Terminal, listen, mode).await
+            }
+            Cmd::Route { cmd: RouteCmd::Optimize { apply, json } } => {
+                let ctl = UnixCtl::new(&data_dir, agent.clone()).with_reason(cli.reason.clone());
+                nexus_cli::route_optimize_cli::run_route_optimize(&ctl, *apply, *json, &mut Terminal).await
             }
             Cmd::ProxyEngine { cmd } => nexus_cli::run_proxy_engine(&data_dir, cmd, &mut Terminal).await,
             Cmd::SshConfig => {
