@@ -7052,7 +7052,6 @@ fn read_unified_input(file: &std::path::Path) -> Result<nexus_net_core::import::
 
 #[cfg(test)]
 mod tests {
-<<<<<<< ours
     // covers: R256
     #[test]
     fn script_exec_spec_feeds_sh_via_stdin() {
@@ -7084,9 +7083,6 @@ mod tests {
         std::io::Read::read_to_end(&mut input, &mut got).unwrap();
         assert_eq!(got, script);
     }
-
-=======
-
     /// R206：命令超时（124，--timeout）与会话建立超时（108，timeout_stage=session_open）区分开。
     #[test]
     fn exec_timeout_stage_is_reported() {
@@ -7116,7 +7112,6 @@ mod tests {
         assert_eq!(v["timeout_stage"], "session_open", "{v}");
         assert!(v["message"].as_str().unwrap_or_default().contains("不是命令执行超时"), "{v}");
     }
->>>>>>> theirs
     #[test]
     fn open_url_prefers_path_then_template_then_root() {
         let env = vec![("TOKEN".to_string(), "x".to_string()), ("BASE_URL".to_string(), "http://{addr}/v1".to_string())];

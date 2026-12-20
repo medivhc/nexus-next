@@ -90,15 +90,12 @@ pub struct DoctorSnapshot {
     pub diag: Option<DiagSnapshot>,
     /// 本机订阅命中摘要（R190）；不知道本机数据目录（agent/远端入口）时为空，不显示这一项。
     pub subscription_hits: Option<crate::proxy_engine::HitsStatsView>,
-<<<<<<< ours
     /// 常驻程序上次是怎么结束的（R250）；不知道本机数据目录或首次运行时为空。
     pub last_exit: Option<crate::last_exit::LastExit>,
-=======
     /// 上次升级是否通过校验（R262）：`Some(false)` 时一直提醒到下一次已校验的升级。
     pub upgrade_verified: Option<bool>,
     /// 终端环境里有、已安装服务定义里没有的开关（R199，只有键名）；没有差异时为 `None`。
     pub env_missing: Option<Vec<String>>,
->>>>>>> theirs
 }
 
 /// `nexus doctor` 看的连接诊断日志（R174）。
@@ -250,9 +247,7 @@ pub fn evaluate(snap: &DoctorSnapshot) -> DoctorReport {
     checks.extend(snap.supervisor.as_ref().map(check_supervisor));
     checks.extend(snap.diag.as_ref().map(check_recent_drops));
     checks.extend(snap.subscription_hits.as_ref().map(check_subscription_hits));
-<<<<<<< ours
     checks.extend(snap.last_exit.as_ref().map(|e| check_last_exit(e, crate::last_exit::now_ms())));
-=======
     if let Some(missing) = &snap.env_missing {
         if !missing.is_empty() {
             checks.push(CheckItem::info(
@@ -272,7 +267,6 @@ pub fn evaluate(snap: &DoctorSnapshot) -> DoctorReport {
             "核对发布包来源；到下一次已校验的升级前，这项会一直提醒",
         ));
     }
->>>>>>> theirs
 
     let local_version = local.info.as_ref().map(|i| i.version.as_str()).unwrap_or(snap.cli_version.as_str());
     let joined = local.info.as_ref().and_then(|i| i.roster_version).is_some();

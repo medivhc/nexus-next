@@ -285,6 +285,7 @@ fn main() {
             Cmd::Route { cmd: RouteCmd::Optimize { apply, json } } => {
                 let ctl = UnixCtl::new(&data_dir, agent.clone()).with_reason(cli.reason.clone());
                 nexus_cli::route_optimize_cli::run_route_optimize(&ctl, *apply, *json, &mut Terminal).await
+                }
             Cmd::Route { cmd: RouteCmd::Explain { target, deep: true, json, .. } } => {
                 let ctl = UnixCtl::new(&data_dir, agent.clone()).with_reason(cli.reason.clone());
                 nexus_cli::deep_explain_cli::run_deep_explain_main(&data_dir, &ctl, target, *json, &mut Terminal).await

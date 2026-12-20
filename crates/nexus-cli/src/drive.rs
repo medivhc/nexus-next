@@ -176,7 +176,6 @@ pub enum DriveCmd {
         #[arg(long)]
         json: bool,
     },
-<<<<<<< HEAD
     /// 改名或移动（同一个工作区里）：目标是非空目录时拒绝
     ///
     /// 例：nexus drive mv work:/a.txt work:/b.txt
@@ -218,7 +217,9 @@ pub enum DriveCmd {
         /// 清掉可执行位
         #[arg(long)]
         off: bool,
-=======
+        #[arg(long)]
+        json: bool,
+    },
     /// 删除工作区的登记（本机）。存储设备上删掉后，网络里也查不到它了；内容对象不回收
     ///
     /// 例：nexus drive delete bench
@@ -228,7 +229,6 @@ pub enum DriveCmd {
         /// 有未提交的改动也删掉
         #[arg(long)]
         force: bool,
->>>>>>> a18cc61 (feat(drive): R255 工作区删除，并区分「存储设备上已经没有」与「离线」)
         #[arg(long)]
         json: bool,
     },
@@ -369,16 +369,13 @@ pub(crate) async fn run<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &DriveCmd, c
             (ask(ctl, DriveRequest::Commit { ws: ws.clone(), message: message.clone() }).await, *json)
         }
         DriveCmd::Log { ws, json } => (ask(ctl, DriveRequest::Log { ws: ws.clone() }).await, *json),
-<<<<<<< HEAD
         DriveCmd::Mv { from, to, json } => (ask(ctl, DriveRequest::Rename { from: from.clone(), to: to.clone() }).await, *json),
         DriveCmd::Cp { from, to, json } => (ask(ctl, DriveRequest::Copy { from: from.clone(), to: to.clone() }).await, *json),
         DriveCmd::Mkdir { path, json } => (ask(ctl, DriveRequest::Mkdir { path: path.clone() }).await, *json),
         DriveCmd::Chmod { path, exec, off, json } => {
             (ask(ctl, DriveRequest::Chmod { path: path.clone(), exec: *exec && !*off }).await, *json)
         }
-=======
         DriveCmd::Delete { ws, force, json } => (ask(ctl, DriveRequest::Delete { ws: ws.clone(), force: *force }).await, *json),
->>>>>>> a18cc61 (feat(drive): R255 工作区删除，并区分「存储设备上已经没有」与「离线」)
         DriveCmd::Record { ws, name, stop, json } => {
             let name = (!stop).then(|| name.clone());
             (ask(ctl, DriveRequest::Record { ws: ws.clone(), name }).await, *json)
