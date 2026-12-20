@@ -167,6 +167,50 @@ pub enum DriveCmd {
         #[arg(long)]
         json: bool,
     },
+    /// 改名或移动（同一个工作区里）：目标是非空目录时拒绝
+    ///
+    /// 例：nexus drive mv work:/a.txt work:/b.txt
+    Mv {
+        /// <工作区>:/<路径>
+        from: String,
+        to: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 复制文件或目录（同一个工作区里）：内容按对象共享，复制目录不搬字节
+    ///
+    /// 例：nexus drive cp work:/src work:/src-备份
+    Cp {
+        /// <工作区>:/<路径>
+        from: String,
+        to: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 新建空目录（中间的目录自动建立）
+    ///
+    /// 例：nexus drive mkdir work:/notes/2026/12
+    Mkdir {
+        /// <工作区>:/<路径>
+        path: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 设文件的可执行位（--off 清掉）
+    ///
+    /// 例：nexus drive chmod work:/build.sh --exec
+    Chmod {
+        /// <工作区>:/<路径>
+        path: String,
+        /// 设上可执行位
+        #[arg(long)]
+        exec: bool,
+        /// 清掉可执行位
+        #[arg(long)]
+        off: bool,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// 一次请求、一次回应。
@@ -273,6 +317,12 @@ pub(crate) async fn run<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &DriveCmd, c
             (ask(ctl, DriveRequest::Commit { ws: ws.clone(), message: message.clone() }).await, *json)
         }
         DriveCmd::Log { ws, json } => (ask(ctl, DriveRequest::Log { ws: ws.clone() }).await, *json),
+        DriveCmd::Mv { from, to, json } => (ask(ctl, DriveRequest::Rename { from: from.clone(), to: to.clone() }).await, *json),
+        DriveCmd::Cp { from, to, json } => (ask(ctl, DriveRequest::Copy { from: from.clone(), to: to.clone() }).await, *json),
+        DriveCmd::Mkdir { path, json } => (ask(ctl, DriveRequest::Mkdir { path: path.clone() }).await, *json),
+        DriveCmd::Chmod { path, exec, off, json } => {
+            (ask(ctl, DriveRequest::Chmod { path: path.clone(), exec: *exec && !*off }).await, *json)
+        }
         DriveCmd::Record { ws, name, stop, json } => {
             let name = (!stop).then(|| name.clone());
             (ask(ctl, DriveRequest::Record { ws: ws.clone(), name }).await, *json)
