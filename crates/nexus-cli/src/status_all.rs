@@ -1,0 +1,240 @@
+//! `nexus status --all`：全网健康一屏（R257 / 现场问题 F17）。
+//!
+//! 把散落在 `ls` / `state --view` / `relay ls` / `manage events` 的关键状态聚合成
+//! 每设备一行：版本 / 在线 / 路径 / RTT / 角色 / 告警信号。
+//! 复用 `CtlRequest::List` 已返回的 `ListEntry`（其中 `StatusReport` 已含版本、在线、
+//! 路径、RTT、角色），纯 CLI 聚合，零 wire / runtime 改动。
+//!
+//! 告警信号是从现有字段**派生**的，不伪造精确中继名/策略 revision：
+//! - 版本与本机不同 → `version`
+//! - 离线过久 → `offline`
+//! - 走中继 → `relay`（F5 关心的"非预期中继"信号）
+//!
+//! 没有异常则告警列为空。精确中继名与策略 revision 需 wire 扩展，属后续需求。
+
+use crate::{call, fail, path_str, version_differs, Ctl, CtlRequest, CtlResponse, Sink};
+use nexus_core_proto::PathKind;
+use nexus_wire::{ListEntry, StatusReport};
+use serde_json::json;
+
+/// 一屏表中的一行。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HealthRow {
+    pub name: String,
+    pub node: String,
+    pub online: bool,
+    pub path: Option<String>,
+    pub rtt_ms: Option<u64>,
+    pub version: Option<String>,
+    pub role: Option<String>,
+    /// 从现有字段派生的告警信号（可多个）。
+    pub warnings: Vec<String>,
+}
+
+/// 离线多久算"告警"（毫秒）。24 小时。
+const OFFLINE_WARN_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// 从单个 ListEntry 派生一行。纯函数，便于单测。
+///
+/// `own_version` 为本机版本（用于版本不同告警）；`now_ms` 为当前时间（用于离线时长）。
+pub fn health_row(e: &ListEntry, own_version: Option<&str>, now_ms: u64) -> HealthRow {
+    let r: &StatusReport = &e.report;
+    let path = path_str(r.path).map(str::to_string);
+    let version = r.info.as_ref().map(|i| i.version.clone());
+    let role = crate::role_str(r.role).map(str::to_string);
+
+    let mut warnings = Vec::new();
+    if version_differs(e, own_version) {
+        warnings.push("version".to_string());
+    }
+    if !r.online {
+        let stale = r
+            .last_seen
+            .map(|t| now_ms.saturating_sub(t.0) > OFFLINE_WARN_MS)
+            .unwrap_or(true);
+        if stale {
+            warnings.push("offline".to_string());
+        }
+    } else if r.path == Some(PathKind::Relay) {
+        warnings.push("relay".to_string());
+    }
+
+    HealthRow {
+        name: r.name.clone(),
+        node: r.node_id.short(),
+        online: r.online,
+        path,
+        rtt_ms: r.rtt_ms,
+        version,
+        role,
+        warnings,
+    }
+}
+
+/// 按本机第一、在线其次、离线最后排序，并派生所有行。
+pub fn health_rows(entries: &[ListEntry], now_ms: u64) -> Vec<HealthRow> {
+    let own = crate::own_version(entries);
+    let mut sorted: Vec<ListEntry> = entries.to_vec();
+    nexus_wire::sort_list_entries(&mut sorted);
+    sorted.iter().map(|e| health_row(e, own, now_ms)).collect()
+}
+
+/// 渲染一屏文本表。
+pub fn render_table(rows: &[HealthRow]) -> String {
+    let mut out = String::new();
+    out.push_str("设备             状态            路径     RTT     版本     角色      告警\n");
+    for r in rows {
+        let state = if r.online { "在线" } else { "离线" };
+        let rtt = r.rtt_ms.map(|ms| format!("{ms}ms")).unwrap_or_else(|| "-".into());
+        let path = r.path.clone().unwrap_or_else(|| "-".into());
+        let ver = r.version.clone().unwrap_or_else(|| "-".into());
+        let role = r.role.clone().unwrap_or_else(|| "-".into());
+        let warn = if r.warnings.is_empty() {
+            String::new()
+        } else {
+            format!("⚠ {}", r.warnings.join(","))
+        };
+        out.push_str(&format!(
+            "{:<16} {:<15} {:<7} {:<7} {:<8} {:<9} {}\n",
+            r.name, state, path, rtt, ver, role, warn
+        ));
+    }
+    out
+}
+
+/// JSON 输出。
+pub fn render_json(rows: &[HealthRow]) -> String {
+    let arr: Vec<_> = rows
+        .iter()
+        .map(|r| {
+            json!({
+                "name": r.name,
+                "node": r.node,
+                "online": r.online,
+                "path": r.path,
+                "rtt_ms": r.rtt_ms,
+                "version": r.version,
+                "role": r.role,
+                "warnings": r.warnings,
+            })
+        })
+        .collect();
+    json!({ "schema": crate::JSON_SCHEMA, "rows": arr }).to_string()
+}
+
+/// CLI 入口：发 List 请求并渲染一屏。
+pub async fn run<C: Ctl, K: Sink>(ctl: &C, json: bool, sink: &mut K) -> i32 {
+    let resp = match call(ctl, CtlRequest::List).await {
+        Ok(r) => r,
+        Err(e) => return fail(sink, crate::EXIT_DAEMON_UNREACHABLE, "daemon_unreachable", &format!("连不上本机常驻程序（{e}）")),
+    };
+    let entries = match resp {
+        CtlResponse::List(entries) => entries,
+        _ => return fail(sink, crate::EXIT_INTERNAL, "internal", "常驻程序的回应无法理解"),
+    };
+    let rows = health_rows(&entries, crate::now_ms());
+    let text = if json { render_json(&rows) } else { render_table(&rows) };
+    sink.out(text.as_bytes());
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nexus_core_proto::{NodeId, NodeInfo, Timestamp};
+    use nexus_core_proto::roster::DeviceRole;
+    use nexus_wire::StatusReport;
+
+    fn node_id(seed: u8) -> NodeId {
+        NodeId([seed; 32])
+    }
+
+    fn info(seed: u8, version: &str) -> NodeInfo {
+        NodeInfo {
+            node_id: node_id(seed),
+            name: format!("n{seed}"),
+            version: version.into(),
+            started_at: Timestamp(0),
+            now: Timestamp(0),
+            roster_version: None,
+        }
+    }
+
+    fn entry(seed: u8, version: &str, online: bool, path: Option<PathKind>, last_seen: Option<u64>, is_self: bool) -> ListEntry {
+        ListEntry {
+            report: StatusReport {
+                name: format!("n{seed}"),
+                node_id: node_id(seed),
+                info: if online { Some(info(seed, version)) } else { None },
+                online,
+                rtt_ms: if online { Some(42) } else { None },
+                path,
+                role: Some(DeviceRole::Member),
+                profile: None,
+                last_seen: last_seen.map(Timestamp),
+            },
+            is_self,
+        }
+    }
+
+    // covers: R257
+    #[test]
+    fn relay_path_warns() {
+        let e = entry(1, "0.6.11", true, Some(PathKind::Relay), Some(1000), false);
+        let row = health_row(&e, Some("0.6.11"), 2000);
+        assert!(row.warnings.contains(&"relay".to_string()));
+        assert!(!row.warnings.contains(&"version".to_string()));
+    }
+
+    // covers: R257
+    #[test]
+    fn version_mismatch_warns() {
+        let e = entry(2, "0.5.0", true, Some(PathKind::Direct), Some(1000), false);
+        let row = health_row(&e, Some("0.6.11"), 2000);
+        assert!(row.warnings.contains(&"version".to_string()));
+        assert!(!row.warnings.contains(&"relay".to_string()));
+    }
+
+    // covers: R257
+    #[test]
+    fn long_offline_warns_but_recent_offline_does_not() {
+        let now = 100 * 24 * 60 * 60 * 1000;
+        let old = entry(3, "0.6.11", false, None, Some(1000), false);
+        assert!(health_row(&old, Some("0.6.11"), now).warnings.contains(&"offline".to_string()));
+        let fresh = entry(4, "0.6.11", false, None, Some(now - 1000), false);
+        assert!(!health_row(&fresh, Some("0.6.11"), now).warnings.contains(&"offline".to_string()));
+    }
+
+    // covers: R257
+    #[test]
+    fn healthy_direct_node_has_no_warnings() {
+        let e = entry(5, "0.6.11", true, Some(PathKind::Direct), Some(1000), false);
+        let row = health_row(&e, Some("0.6.11"), 2000);
+        assert!(row.warnings.is_empty());
+        assert_eq!(row.path, Some("direct".to_string()));
+    }
+
+    // covers: R257
+    #[test]
+    fn rows_are_sorted_self_first_then_online() {
+        let entries = vec![
+            entry(1, "0.6.11", true, Some(PathKind::Direct), Some(1), false),
+            entry(2, "0.6.11", false, None, Some(1), false),
+            entry(3, "0.6.11", true, Some(PathKind::Direct), Some(1), true),
+        ];
+        let rows = health_rows(&entries, 2000);
+        assert!(rows[0].name == "n3", "本机应排第一");
+        assert!(rows[1].online && !rows[2].online, "在线应排在离线前");
+    }
+
+    // covers: R257
+    #[test]
+    fn render_json_includes_warnings() {
+        let rows = vec![health_row(
+            &entry(6, "0.6.11", true, Some(PathKind::Relay), Some(1), false),
+            Some("0.6.11"), 2000,
+        )];
+        let v: serde_json::Value = serde_json::from_str(&render_json(&rows)).unwrap();
+        assert_eq!(v["rows"][0]["warnings"][0], "relay");
+    }
+}
