@@ -18,6 +18,8 @@ pub struct UnixCtl {
     reason: Option<String>,
     /// 本人入口的数据目录（读连接诊断日志用，R174）。
     data_dir: Option<PathBuf>,
+    /// 数据目录（不论身份）：读运行与结束记录用（R250），能否读由文件权限决定。
+    records_dir: Option<PathBuf>,
 }
 
 impl UnixCtl {
@@ -27,13 +29,14 @@ impl UnixCtl {
             None => data_dir.join("ctl.sock"),
             Some(_) => std::env::var_os("NEXUS_AGENT_SOCKET").map(PathBuf::from).unwrap_or_else(|| data_dir.join("agent.sock")),
         };
+        let records_dir = Some(data_dir.to_path_buf());
         let data_dir = agent.is_none().then(|| data_dir.to_path_buf());
-        Self { socket, agent, reason: None, data_dir }
+        Self { socket, agent, reason: None, data_dir, records_dir }
     }
 
     /// 连接到指定的控制套接字路径（避免依赖进程全局环境变量）。
     pub fn at_socket(socket: PathBuf, agent: Option<AgentCredential>) -> Self {
-        Self { socket, agent, reason: None, data_dir: None }
+        Self { socket, agent, reason: None, data_dir: None, records_dir: None }
     }
 
     /// 每个请求都带上这条理由（`--reason`，R116）。
@@ -46,6 +49,10 @@ impl UnixCtl {
 impl Ctl for UnixCtl {
     fn diag_log(&self) -> Option<PathBuf> {
         self.data_dir.as_ref().map(|d| d.join(nexus_fabric::diag::FILE_NAME))
+    }
+
+    fn exit_records_dir(&self) -> Option<PathBuf> {
+        self.records_dir.clone()
     }
 
     async fn open(&self, req: CtlRequest) -> io::Result<CtlClient> {

@@ -111,6 +111,76 @@ final class ShellDiag {
         }
     }
 
+    /**
+     * R250：核心启动前，把系统记下的“上次运行核心的那个进程”的退出原因交给核心（数据目录里的 process-exit.json），
+     * 核心据此判断上次是被低内存杀、厂商清理、强行停止还是崩溃。按 run.json 里的进程号查，对不上就不写。
+     */
+    static void handExitReasonToCore(Context context, File dataDir) {
+        if (Build.VERSION.SDK_INT < 30) {
+            return;
+        }
+        File out = new File(dataDir, "process-exit.json");
+        //noinspection ResultOfMethodCallIgnored
+        out.delete();
+        try {
+            int pid = readRunPid(new File(dataDir, "run.json"));
+            if (pid <= 0 || pid == android.os.Process.myPid()) {
+                return;
+            }
+            List<ApplicationExitInfo> list = context.getSystemService(ActivityManager.class)
+                .getHistoricalProcessExitReasons(null, pid, 1);
+            if (list.isEmpty()) {
+                return;
+            }
+            ApplicationExitInfo info = list.get(0);
+            JSONObject o = new JSONObject();
+            o.put("pid", info.getPid());
+            o.put("reason", exitReasonCode(info.getReason()));
+            o.put("description", info.getDescription() == null ? JSONObject.NULL : info.getDescription());
+            o.put("timestamp_ms", info.getTimestamp());
+            o.put("status", info.getStatus());
+            FileOutputStream w = new FileOutputStream(out);
+            try {
+                w.write(o.toString().getBytes(StandardCharsets.UTF_8));
+            } finally {
+                w.close();
+            }
+        } catch (IOException | JSONException | RuntimeException e) {
+            Log.w(LOG_TAG, "交不了进程退出原因给核心", e);
+        }
+    }
+
+    private static int readRunPid(File run) throws IOException, JSONException {
+        if (!run.isFile() || run.length() > 64 * 1024) {
+            return 0;
+        }
+        byte[] bytes = java.nio.file.Files.readAllBytes(run.toPath());
+        return new JSONObject(new String(bytes, StandardCharsets.UTF_8)).optInt("pid", 0);
+    }
+
+    /** 给核心的退出原因：固定的小写英文名（与核心 last_exit.rs 的对应表一致）。 */
+    static String exitReasonCode(int reason) {
+        switch (reason) {
+            case ApplicationExitInfo.REASON_EXIT_SELF: return "exit_self";
+            case ApplicationExitInfo.REASON_SIGNALED: return "signaled";
+            case ApplicationExitInfo.REASON_LOW_MEMORY: return "low_memory";
+            case ApplicationExitInfo.REASON_CRASH: return "crash";
+            case ApplicationExitInfo.REASON_CRASH_NATIVE: return "crash_native";
+            case ApplicationExitInfo.REASON_ANR: return "anr";
+            case ApplicationExitInfo.REASON_INITIALIZATION_FAILURE: return "initialization_failure";
+            case ApplicationExitInfo.REASON_PERMISSION_CHANGE: return "permission_change";
+            case ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE: return "excessive_resource_usage";
+            case ApplicationExitInfo.REASON_USER_REQUESTED: return "user_requested";
+            case ApplicationExitInfo.REASON_USER_STOPPED: return "user_stopped";
+            case ApplicationExitInfo.REASON_DEPENDENCY_DIED: return "dependency_died";
+            case ApplicationExitInfo.REASON_OTHER: return "other";
+            case ApplicationExitInfo.REASON_FREEZER: return "freezer";
+            case ApplicationExitInfo.REASON_PACKAGE_STATE_CHANGE: return "package_state_change";
+            case ApplicationExitInfo.REASON_PACKAGE_UPDATED: return "package_updated";
+            default: return "unknown";
+        }
+    }
+
     /** 最近一次进程退出（给诊断页显示），没有时为 null。 */
     static String lastExitText(Context context) {
         if (Build.VERSION.SDK_INT < 30) {

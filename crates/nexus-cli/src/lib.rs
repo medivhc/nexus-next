@@ -8,6 +8,7 @@ pub mod app;
 pub mod autostart;
 pub mod ctl_endpoint;
 pub mod daemon;
+pub mod last_exit;
 pub mod desktop;
 pub mod doctor;
 pub mod drive;
@@ -653,6 +654,19 @@ pub enum Cmd {
         /// 只看最近的连通性事件
         #[arg(long, value_name = "条数", num_args = 0..=1, default_missing_value = "50")]
         events: Option<u32>,
+        /// 另外把证据包写到这个文件（R250）：历次结束记录与每次结束前后的诊断日志，用来报告问题
+        #[arg(long, value_name = "文件")]
+        bundle: Option<PathBuf>,
+        /// 以 JSON 输出
+        #[arg(long)]
+        json: bool,
+    },
+    /// 常驻程序上次是怎么结束的（R250）：本人停止、升级、关机重启、断电、被 kill、内存不足、崩溃、卡死……
+    /// 以及重启后恢复了什么、没恢复什么。--all 列出最近 20 次
+    LastExit {
+        /// 列出最近 20 次（旧的在前）
+        #[arg(long)]
+        all: bool,
         /// 以 JSON 输出
         #[arg(long)]
         json: bool,
@@ -1780,6 +1794,12 @@ pub trait Ctl {
     fn diag_log(&self) -> Option<std::path::PathBuf> {
         None
     }
+
+    /// 本机常驻程序的运行与结束记录所在的目录（R250）。agent 也给：记录文件能不能读由文件权限决定
+    /// （与常驻程序同一账号的 agent 读得到，别的账号读不到）。远端与测试为空。
+    fn exit_records_dir(&self) -> Option<std::path::PathBuf> {
+        self.diag_log().and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+    }
 }
 
 tokio::task_local! {
@@ -1827,6 +1847,10 @@ impl<C: Ctl> Ctl for ReasonedCtl<'_, C> {
 
     fn diag_log(&self) -> Option<std::path::PathBuf> {
         self.inner.diag_log()
+    }
+
+    fn exit_records_dir(&self) -> Option<std::path::PathBuf> {
+        self.inner.exit_records_dir()
     }
 }
 
@@ -2011,10 +2035,16 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             };
             return exec(ctl, CtlRequest::Exec { node: node.clone(), spec }, *json, stdin, sink).await;
         }
+        Cmd::LastExit { all, json } => return last_exit_cmd(ctl, *all, *json, sink),
         Cmd::Status { node: None, all: true, json } => return status_all::run(ctl, *json, sink).await,
         Cmd::Status { node: None, all: false, json } => (CtlRequest::Status, *json),
-        Cmd::Doctor { node: None, events: None, json } => return doctor::run(ctl, *json, sink).await,
-        Cmd::Doctor { node, events, json } => {
+        Cmd::Doctor { node: None, events: None, bundle, json } => {
+            return doctor::run_with(ctl, *json, bundle.as_deref(), sink).await
+        }
+        Cmd::Doctor { bundle: Some(_), .. } => {
+            return fail(sink, EXIT_USAGE, "usage", "--bundle 只用于本机体检，不能和 --node、--events 一起用");
+        }
+        Cmd::Doctor { node, events, json, .. } => {
             let op = connectivity_cli::Op::Doctor { node: node.clone(), events: *events };
             return connectivity_cli::run(op, *json, ctl, sink).await;
         }
@@ -3928,6 +3958,10 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 if let Some(l) = &local {
                     v["local_network"] = local_network_json(l);
                 }
+                // 上次怎么结束（R250）：只在查看本机时，读本机数据目录里的记录。
+                if let (Cmd::Status { node: None, .. }, Some(dir)) = (cmd, ctl.exit_records_dir()) {
+                    v["last_exit"] = last_exit::latest(&dir).map_or(Value::Null, |e| e.to_json());
+                }
                 doc(v)
             } else {
                 let mut out = status_text(&r);
@@ -4511,6 +4545,11 @@ fn mcp_tool_list() -> Value {
             "inputSchema": { "type": "object", "properties": { "node": node } },
         },
         {
+            "name": "nexus_last_exit",
+            "description": "本机常驻程序上次是怎么结束的（R250）。reason 是固定英文枚举：clean_stop、terminated、interrupted、upgrade、error、stall_watchdog、panic、reboot、power_loss、killed、low_memory、system_killed、user_force_stop、crash、anr、unknown；hint 是建议的下一步：none、retry、check_memory、report_bug、wait_user:battery_whitelist（需要本人去手机设置里放行，可用 ask_human 请本人处理）；restored / not_restored 列出重启后恢复了的和没恢复的东西（terminal:<会话>:programs 表示会话里原来运行的程序已经没了）；crash_loop 为真时不要反复重试重操作。all 为真时列出最近 20 次。",
+            "inputSchema": { "type": "object", "properties": { "all": { "type": "boolean" } } },
+        },
+        {
             "name": "nexus_services",
             "description": "列出一台设备上发布的、当前身份有权使用的服务。",
             "inputSchema": { "type": "object", "properties": { "node": node }, "required": ["node"] },
@@ -4800,6 +4839,7 @@ async fn mcp_call<C: Ctl>(ctl: &C, name: &str, args: &Value) -> (Value, bool) {
     let cmd = match name {
         "nexus_ls" => Cmd::Ls { node: None, json: true },
         "nexus_status" => Cmd::Status { node: text("node"), all: false, json: true },
+        "nexus_last_exit" => Cmd::LastExit { all: flag("all"), json: true },
         "nexus_services" => match text("node") {
             Some(node) => Cmd::Ls { node: Some(node), json: true },
             None => return (json!({ "error": "usage", "message": "缺少 node" }), true),
@@ -5864,6 +5904,31 @@ fn approvals_text(list: &[nexus_wire::ApprovalInfo], unreachable: &[String]) -> 
         out.push_str(&format!("没能问到：{}\n", unreachable.join("、")));
     }
     out
+}
+
+/// `nexus last-exit`（R250）：直接读本机数据目录里的结束记录，不经常驻程序（常驻程序可能正没起来）。
+fn last_exit_cmd<C: Ctl, K: Sink>(ctl: &C, all: bool, json_out: bool, sink: &mut K) -> i32 {
+    let Some(dir) = ctl.exit_records_dir() else {
+        return fail(sink, EXIT_INVALID_INPUT, "invalid_input", "不知道本机的数据目录：用 --data-dir 或 NEXUS_DATA_DIR 指定");
+    };
+    let hist = last_exit::history(&dir);
+    if json_out {
+        let v = if all {
+            json!({ "schema": JSON_SCHEMA, "exits": hist.iter().map(last_exit::LastExit::to_json).collect::<Vec<_>>() })
+        } else {
+            json!({ "schema": JSON_SCHEMA, "last_exit": hist.last().map_or(Value::Null, last_exit::LastExit::to_json) })
+        };
+        sink.out(doc(v).as_bytes());
+        return 0;
+    }
+    if hist.is_empty() {
+        sink.out("还没有结束记录（常驻程序第一次运行，或是 0.6.9 及更早的版本）\n".as_bytes());
+        return 0;
+    }
+    let shown: Vec<&last_exit::LastExit> = if all { hist.iter().collect() } else { hist.last().into_iter().collect() };
+    let text: String = shown.iter().map(|e| e.human()).collect::<Vec<_>>().join("\n");
+    sink.out(text.as_bytes());
+    0
 }
 
 /// 测速结果（R196）的 JSON：原始字节与毫秒，另给算好的 Mbit/s（时长为 0 时为空）。
