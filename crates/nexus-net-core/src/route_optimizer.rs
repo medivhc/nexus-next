@@ -56,19 +56,6 @@ fn normalize_all(rules: &[Rule]) -> Vec<Rule> {
     rules.iter().map(|r| normalize_rule(r).unwrap_or_else(|| r.clone())).collect()
 }
 
-/// 判断规则 `i` 是否被前序规则完全遮蔽且出口相同（可安全删除）。
-///
-/// 第一条匹配语义：若存在 j < i，其 matcher 覆盖 i 的 matcher，且两者 outbound 相同，
-/// 则删除 i 不改变任何目标的最终出口——因为凡是 i 会命中的目标，j 先命中且给出相同出口。
-fn shadowed_same_outbound(rules: &[Rule], i: usize) -> Option<usize> {
-    for j in 0..i {
-        if rules[j].outbound == rules[i].outbound && matcher_covers(&rules[j].matcher, &rules[i].matcher) {
-            return Some(j);
-        }
-    }
-    None
-}
-
 /// O2：删除被前序同出口规则遮蔽的规则。
 fn remove_shadowed(rules: Vec<Rule>, changes: &mut Vec<Change>) -> Vec<Rule> {
     let mut kept: Vec<Rule> = Vec::new();
@@ -149,7 +136,7 @@ fn merge_cidrs(rules: Vec<Rule>, changes: &mut Vec<Change>) -> Vec<Rule> {
 ///
 /// - 结构化证据：每条被删除规则都被前序同出口规则覆盖（O2 已保证）；
 /// - 样本验证：构造覆盖域名/CIDR 的目标集，用 `decide_with_default` 比较出口。
-/// 任一样本不一致即判不等价（调用方应放弃优化）。
+///   任一样本不一致即判不等价（调用方应放弃优化）。
 pub fn equivalent(before: &[Rule], after: &[Rule], default: &Outbound) -> bool {
     let samples = sample_targets(before, after);
     for t in &samples {
