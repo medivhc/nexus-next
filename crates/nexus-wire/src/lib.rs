@@ -1005,6 +1005,8 @@ pub enum DriveRequest {
     Status { ws: String },
     Commit { ws: String, message: String },
     Log { ws: String },
+    /// 复制文件或目录（同一个工作区里），目标是已存在的文件时被替换，已存在的非空目录拒绝。
+    Copy { from: String, to: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

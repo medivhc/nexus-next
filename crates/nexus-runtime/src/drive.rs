@@ -165,6 +165,7 @@ impl<T: Transport, S: System> Node<T, S> {
             }
             DriveRequest::Mkdir { path } => self.drive_mkdir(&path),
             DriveRequest::Rename { from, to } => self.drive_rename(&from, &to),
+            DriveRequest::Copy { from, to } => self.drive_copy(&from, &to),
             DriveRequest::Chmod { path, exec } => self.drive_chmod(&path, exec),
             DriveRequest::Stamp { ws } => self.ws(&ws).map(|w| DriveResponse::Stamp { tree: w.work.0 }),
             DriveRequest::Record { ws, name } => self.drive_record(&ws, name).await,
@@ -487,6 +488,35 @@ impl<T: Transport, S: System> Node<T, S> {
         Ok(DriveResponse::Done { path: b.to_string() })
     }
 
+    /// 复制文件或目录（R258）。内容按对象共享，目录是整棵树的引用，复制不搬字节。源不变。
+    fn drive_copy(&self, from: &str, to: &str) -> Result<DriveResponse, WireError> {
+        let (a, b) = (parse(from)?, parse(to)?);
+        if a.ws != b.ws {
+            return Err(err(ErrorCode::InvalidInput, "只能在同一个工作区里复制"));
+        }
+        if a.parts.is_empty() || b.parts.is_empty() {
+            return Err(err(ErrorCode::InvalidInput, "不能复制工作区的根"));
+        }
+        if a.parts == b.parts {
+            return Err(err(ErrorCode::InvalidInput, format!("{a} 和目标 {b} 是同一个路径")));
+        }
+        if b.parts.len() > a.parts.len() && b.parts[..a.parts.len()] == a.parts[..] {
+            return Err(err(ErrorCode::InvalidInput, format!("不能把 {a} 复制到它自己里面")));
+        }
+        let ws = self.ws(&a.ws)?;
+        let mut cas = Cas::new(&self.system);
+        let entry = tree::lookup(&cas, ws.work, &a.parts).map_err(|e| tree_err(e, &a))?.ok_or_else(|| tree_err(DriveError::NotFound, &a))?;
+        if let Some(Entry::Dir { tree }) = tree::lookup(&cas, ws.work, &b.parts).map_err(|e| tree_err(e, &b))? {
+            if !tree::load(&cas, tree).map_err(|e| tree_err(e, &b))?.entries.is_empty() {
+                return Err(err(ErrorCode::InvalidInput, format!("{b} 是非空目录")));
+            }
+        }
+        let work = tree::set(&mut cas, ws.work, &b.parts, entry).map_err(|e| tree_err(e, &b))?;
+        cas.finish()?;
+        self.update_ws(&a.ws, |w| w.work = work)?;
+        Ok(DriveResponse::Done { path: b.to_string() })
+    }
+
     fn drive_chmod(&self, path: &str, exec: bool) -> Result<DriveResponse, WireError> {
         let p = parse(path)?;
         let ws = self.ws(&p.ws)?;
@@ -563,7 +593,7 @@ impl<T: Transport, S: System> Node<T, S> {
             | DriveRequest::Rm { path, .. }
             | DriveRequest::Mkdir { path }
             | DriveRequest::Chmod { path, .. } => self.drive_agent_may(agent, &ws_of(path), true).await,
-            DriveRequest::Rename { from, to } => {
+            DriveRequest::Rename { from, to } | DriveRequest::Copy { from, to } => {
                 self.drive_agent_may(agent, &ws_of(from), true).await?;
                 self.drive_agent_may(agent, &ws_of(to), true).await
             }
