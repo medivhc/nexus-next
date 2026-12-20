@@ -36,6 +36,13 @@ pub struct UpgradeState {
     /// 换上时的毫秒时间，用作这次升级的编号。
     #[serde(default)]
     pub id: u64,
+    /// 校验结果（R262）：`Some(true)` 与 `.sha256`/`SHA256SUMS` 相符；`Some(false)` 没有校验文件而放行（裸二进制或
+    /// `--allow-unverified`）；旧版本写的 upgrade.json 没有这个字段时为 `None`。
+    #[serde(default)]
+    pub verified: Option<bool>,
+    /// `verified == Some(false)` 时的原因。
+    #[serde(default)]
+    pub unverified_reason: String,
 }
 
 impl UpgradeState {
@@ -112,14 +119,25 @@ fn replace_for(src: &Path, dst: &Path, aside: &Path, windows: bool) -> io::Resul
 
 /// 给的文件：发布的 `.tar.gz`（解出里面的 `nexus`），或者二进制本身。返回放好的、可执行的新二进制
 /// （和 `exe` 同一目录的 `.new`）。
-fn stage(file: &Path, exe: &Path) -> Result<PathBuf, WireError> {
+fn stage(file: &Path, exe: &Path, allow_unverified: bool) -> Result<(PathBuf, Checksum), WireError> {
     // 拒绝符号链接跟随：避免攻击者通过 symlink 把 daemon 读写引到任意路径。
     // daemon data_dir 0o700 降低了实际风险，但代码层面必须防御。
     if is_symlink_any(file) {
         return Err(invalid(format!("{} 是符号链接，拒绝升级", file.display())));
     }
     let bytes = std::fs::read(file).map_err(|e| invalid(format!("读不了 {}：{e}", file.display())))?;
-    verify_checksum(file, &bytes)?;
+    let checksum = verify_checksum(file, &bytes);
+    if let Checksum::Mismatch(msg) = &checksum {
+        return Err(invalid(msg.clone()));
+    }
+    let archive = bytes.starts_with(&[0x1f, 0x8b]) || bytes.starts_with(b"PK\x03\x04");
+    if let Checksum::Unverified(reason) = &checksum {
+        if archive && !allow_unverified {
+            return Err(invalid(format!(
+                "{reason}：归档包没有校验，默认不升级。确认来源可信就加 --allow-unverified"
+            )));
+        }
+    }
     let binary = if bytes.starts_with(&[0x1f, 0x8b]) {
         extract(&bytes)?
     } else if bytes.starts_with(b"PK\x03\x04") {
@@ -146,7 +164,7 @@ fn stage(file: &Path, exe: &Path) -> Result<PathBuf, WireError> {
             format!("没法在 {} 旁边写新版本（{e}）：常驻程序要能写它所在的目录，比如用 sudo 运行，或者把 nexus 装在自己的目录里", exe.display()),
         )
     })?;
-    Ok(new)
+    Ok((new, checksum))
 }
 
 /// 跨平台的 symlink 检查：path 不存在时返回 false（不是 symlink），存在时返回 true 表示是 symlink。
@@ -158,23 +176,59 @@ fn is_symlink_any(path: &Path) -> bool {
 #[cfg(not(unix))]
 fn is_symlink_any(_path: &Path) -> bool { false }
 
-/// 压缩包旁边有 `SHA256SUMS`（发布流程生成的）就校验。
-pub fn verify_checksum(file: &Path, bytes: &[u8]) -> Result<(), WireError> {
-    let Some(sums) = file.parent().map(|d| d.join("SHA256SUMS")) else { return Ok(()) };
-    let Ok(text) = std::fs::read_to_string(&sums) else { return Ok(()) };
-    let name = file.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    let Some(want) = text.lines().find_map(|l| {
-        let (hash, n) = l.split_once(char::is_whitespace)?;
-        (n.trim().trim_start_matches('*') == name).then(|| hash.to_ascii_lowercase())
-    }) else {
-        return Ok(());
-    };
+/// 升级件的校验结果（R262）。没有校验文件时不再当作通过。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Checksum {
+    /// 与旁边 `.sha256` 或 `SHA256SUMS` 里的值一致。
+    Verified,
+    /// 找不到校验文件，或校验文件里没有这个文件。
+    Unverified(String),
+    /// 有期望值但与内容不符。
+    Mismatch(String),
+}
+
+/// `bytes` 的 SHA-256（小写十六进制）。
+pub fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::Digest;
-    let got: String = sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
+    sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// 校验升级件：优先读旁边的 `<文件>.sha256`（推送升级时发送端写入的旁车），其次读同目录的 `SHA256SUMS`；
+/// 都没有时返回 `Unverified`，由调用方决定放不放行。
+pub fn verify_checksum(file: &Path, bytes: &[u8]) -> Checksum {
+    let name = file.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let mut sidecar_os = file.as_os_str().to_os_string();
+    sidecar_os.push(".sha256");
+    let sidecar = PathBuf::from(sidecar_os);
+    let want = if let Ok(text) = std::fs::read_to_string(&sidecar) {
+        match text.split_whitespace().next().map(|h| h.to_ascii_lowercase()) {
+            Some(h) if is_sha256_hex(&h) => Some(h),
+            _ => return Checksum::Unverified(format!("{} 的内容不是 SHA256 十六进制", sidecar.display())),
+        }
+    } else {
+        let Some(sums) = file.parent().map(|d| d.join("SHA256SUMS")) else {
+            return Checksum::Unverified(format!("{} 旁边没有校验文件", file.display()));
+        };
+        let Ok(text) = std::fs::read_to_string(&sums) else {
+            return Checksum::Unverified(format!("{} 旁边没有 SHA256SUMS 或 {}.sha256", file.display(), file.display()));
+        };
+        text.lines().find_map(|l| {
+            let (hash, n) = l.split_once(char::is_whitespace)?;
+            (n.trim().trim_start_matches('*') == name).then(|| hash.to_ascii_lowercase())
+        })
+    };
+    let Some(want) = want else {
+        return Checksum::Unverified(format!("SHA256SUMS 里没有 {name}"));
+    };
+    let got = sha256_hex(bytes);
     if got != want {
-        return Err(invalid(format!("{name} 的 SHA256 和 SHA256SUMS 里的不一样：文件可能下载不完整或被改过")));
+        return Checksum::Mismatch(format!("{name} 的 SHA256 和校验文件里的不一样：文件可能下载不完整或被改过"));
     }
-    Ok(())
+    Checksum::Verified
 }
 
 fn extract(gz: &[u8]) -> Result<Vec<u8>, WireError> {
@@ -306,8 +360,17 @@ fn preflight(new: &Path, data_dir: &Path, force: bool) -> Result<String, WireErr
 }
 
 /// 换上新版本，记下 `upgrade.json`。之后由调用方用同样的参数执行 `exe`。
-pub fn install(file: &Path, exe: &Path, data_dir: &Path, peers: Vec<String>, confirm_ms: u64, force: bool) -> Result<UpgradeState, WireError> {
-    let new = stage(file, exe)?;
+/// `allow_unverified`：归档包缺少校验文件时是否放行（`--allow-unverified`）。
+pub fn install(
+    file: &Path,
+    exe: &Path,
+    data_dir: &Path,
+    peers: Vec<String>,
+    confirm_ms: u64,
+    force: bool,
+    allow_unverified: bool,
+) -> Result<UpgradeState, WireError> {
+    let (new, checksum) = stage(file, exe, allow_unverified)?;
     let version = match preflight(&new, data_dir, force) {
         Ok(v) => v,
         Err(e) => {
@@ -334,6 +397,11 @@ pub fn install(file: &Path, exe: &Path, data_dir: &Path, peers: Vec<String>, con
         let _ = std::fs::remove_file(&new);
         WireError::new(ErrorCode::InvalidState, format!("换不了 {}：{e}", exe.display()))
     })?;
+    let verified = checksum == Checksum::Verified;
+    let unverified_reason = match &checksum {
+        Checksum::Unverified(reason) => reason.clone(),
+        _ => String::new(),
+    };
     let state = UpgradeState {
         state: "pending".into(),
         from: env!("CARGO_PKG_VERSION").into(),
@@ -345,11 +413,29 @@ pub fn install(file: &Path, exe: &Path, data_dir: &Path, peers: Vec<String>, con
         attempts: 0,
         message: String::new(),
         id: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64),
+        verified: Some(verified),
+        unverified_reason: unverified_reason.clone(),
     };
     if let Err(e) = save(data_dir, &state) {
         // 状态文件写失败时立刻换回旧二进制，避免没有 upgrade.json 导致无法自动回滚。
         let _ = std::fs::rename(&state.prev, &state.exe).or_else(|_| std::fs::copy(&state.prev, &state.exe).map(|_| ()));
         return Err(WireError::new(ErrorCode::Internal, format!("写不了 upgrade.json：{e}")));
+    }
+    if !verified {
+        // 审计（R262）：放行未校验升级时留一条记录；doctor 读到 verified=false 会一直提醒到下次已校验升级。
+        let ts_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        let line = serde_json::json!({
+            "event": "upgrade_unverified",
+            "ts_ms": ts_ms,
+            "from": state.from,
+            "to": state.to,
+            "allow_unverified": allow_unverified,
+            "reason": unverified_reason,
+        });
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(data_dir.join("upgrade-audit.jsonl")) {
+            use std::io::Write;
+            let _ = writeln!(f, "{line}");
+        }
     }
     Ok(state)
 }
@@ -495,8 +581,10 @@ mod tests {
         assert_eq!(extract(&tar_bytes).unwrap(), b"bin");
     }
 
+    // covers: R262
     #[test]
-    fn checksum_mismatch_is_refused() {
+    fn checksum_has_three_states_and_sidecar_wins() {
+        // covers: R262
         let path = std::env::temp_dir().join(format!("nexus-upgrade-test-{}", std::process::id()));
         std::fs::create_dir_all(&path).unwrap();
         let dir = Dir(path);
@@ -505,9 +593,42 @@ mod tests {
         // sha256("abc")
         let good = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
         std::fs::write(dir.path().join("SHA256SUMS"), format!("{good}  nexus-0.2.0-linux-x86_64.tar.gz\n")).unwrap();
-        assert!(verify_checksum(&file, b"abc").is_ok());
-        assert!(verify_checksum(&file, b"abd").is_err());
-        // 不在 SHA256SUMS 里的文件：不校验
-        assert!(verify_checksum(&dir.path().join("other"), b"x").is_ok());
+        assert_eq!(verify_checksum(&file, b"abc"), Checksum::Verified);
+        assert!(matches!(verify_checksum(&file, b"abd"), Checksum::Mismatch(_)));
+        // 不在 SHA256SUMS 里的文件：未校验，不再当作通过（R262）
+        assert!(matches!(verify_checksum(&dir.path().join("other"), b"x"), Checksum::Unverified(_)));
+        // 旁边没有 SHA256SUMS：未校验
+        let bare = dir.path().join("plain");
+        std::fs::write(&bare, b"x").unwrap();
+        assert!(matches!(verify_checksum(&bare, b"x"), Checksum::Unverified(_)));
+        // 旁车（推送升级写入）优先于 SHA256SUMS
+        let sidecar = dir.path().join("nexus-0.2.0-linux-x86_64.tar.gz.sha256");
+        std::fs::write(&sidecar, format!("{good}\n")).unwrap();
+        assert_eq!(verify_checksum(&file, b"abc"), Checksum::Verified);
+        std::fs::write(&sidecar, "0".repeat(64)).unwrap();
+        assert!(matches!(verify_checksum(&file, b"abc"), Checksum::Mismatch(_)));
+        let _ = std::fs::remove_file(&sidecar);
+    }
+
+    // covers: R262
+    #[test]
+    fn archive_without_checksum_is_refused_unless_allowed() {
+        // covers: R262
+        let dir = temp_dir("unverified");
+        // gzip 头后面是垃圾：校验在解压之前就拒绝，不必是有效归档。
+        let file = dir.path().join("nexus-0.2.0-linux-x86_64.tar.gz");
+        std::fs::write(&file, [0x1f, 0x8b, 0x08, 0x00, 0x00]).unwrap();
+        let exe = dir.path().join("nexus");
+        let err = stage(&file, &exe, false).unwrap_err();
+        assert!(err.message.contains("--allow-unverified"), "{}", err.message);
+        assert!(!sibling(&exe, "new").exists());
+        // 显式放行才继续（这里是坏归档，报解压错误而不是校验错误）
+        let err = stage(&file, &exe, true).unwrap_err();
+        assert!(!err.message.contains("--allow-unverified"), "{}", err.message);
+        // 裸二进制没有校验文件仍可继续（WARN，verified=false）
+        let binary = dir.path().join("nexus-0.2.0");
+        std::fs::write(&binary, b"not-a-release-archive").unwrap();
+        let (_, checksum) = stage(&binary, &exe, false).unwrap();
+        assert!(matches!(checksum, Checksum::Unverified(_)));
     }
 }

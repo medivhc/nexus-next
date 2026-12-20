@@ -96,6 +96,15 @@ pub enum DriveCmd {
         dir: String,
         /// 放到工作区的哪里，例如 work:/ 或 work:/vendor/x
         dest: String,
+        /// 排除匹配的文件或目录（gitignore 风格，可重复；不含 / 的匹配任意层级同名项，例如 .git、target、node_modules）
+        #[arg(long, value_name = "模式")]
+        exclude: Vec<String>,
+        /// 从文件读取排除规则（每行一个；只在显式给出时读，不自动读 .gitignore）
+        #[arg(long, value_name = "文件")]
+        exclude_from: Option<String>,
+        /// 只统计会上传的文件数与字节数，不写入工作区
+        #[arg(long)]
+        dry_run: bool,
         #[arg(long)]
         json: bool,
     },
@@ -290,18 +299,49 @@ pub(crate) async fn run<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &DriveCmd, c
     let (result, json) = match cmd {
         DriveCmd::Cat { path, at, offset, length } => return cat(ctl, path, at.clone(), *offset, *length, sink).await,
         DriveCmd::Mount { .. } => return fail(sink, crate::EXIT_USAGE, "usage", "挂载只能在真实设备上运行（Linux）"),
-        DriveCmd::Import { dir, dest, json } => match import(ctl, dir, dest).await {
-            Ok((files, bytes)) => {
-                let text = if *json {
-                    doc(json!({ "schema": JSON_SCHEMA, "files": files, "bytes": bytes }))
-                } else {
-                    format!("导入了 {files} 个文件，{bytes} 字节（还没提交：nexus drive commit）\n")
-                };
-                sink.out(text.as_bytes());
-                return 0;
+        DriveCmd::Import { dir, dest, exclude, exclude_from, dry_run, json } => {
+            let mut patterns: Vec<String> = exclude.clone();
+            if let Some(path) = exclude_from {
+                match std::fs::read_to_string(path) {
+                    Ok(text) => patterns.extend(nexus_drive_core::exclude::Exclude::parse_text(&text)),
+                    Err(e) => {
+                        return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &format!("读不了排除规则文件 {path}：{e}"));
+                    }
+                }
             }
-            Err(f) => return f.report(sink),
-        },
+            let matcher = nexus_drive_core::exclude::Exclude::new(patterns);
+            // 默认不改行为：只提示一次到 stderr（JSON 模式下 stdout 仍是单行 JSON）。
+            if !*dry_run && matcher.is_empty() {
+                if let Some(hint) = common_ignored_dirs(std::path::Path::new(dir)) {
+                    sink.err(
+                        format!(
+                            "提示：{dir} 里有{hint}，会被一并导入工作区；可用 --exclude <模式> 或 --dry-run 先看要上传什么\n"
+                        )
+                        .as_bytes(),
+                    );
+                }
+            }
+            match import(ctl, dir, dest, &matcher, *dry_run).await {
+                Ok(s) => {
+                    let text = if *json {
+                        doc(json!({
+                            "schema": JSON_SCHEMA,
+                            "files": s.files,
+                            "bytes": s.bytes,
+                            "excluded": s.excluded,
+                            "dry_run": s.dry_run,
+                        }))
+                    } else if s.dry_run {
+                        format!("将导入 {} 个文件，{} 字节（排除 {} 项）；没有写入工作区\n", s.files, s.bytes, s.excluded)
+                    } else {
+                        format!("导入了 {} 个文件，{} 字节（还没提交：nexus drive commit）\n", s.files, s.bytes)
+                    };
+                    sink.out(text.as_bytes());
+                    return 0;
+                }
+                Err(f) => return f.report(sink),
+            }
+        }
         DriveCmd::Put { path, exec, json } => (put(ctl, path, *exec, Source::Stream(stdin)).await, *json),
         DriveCmd::Create { ws, replicas, json } => {
             (ask(ctl, DriveRequest::Create { ws: ws.clone(), replicas: replicas.clone() }).await, *json)
@@ -562,17 +602,63 @@ async fn cat<C: Ctl, K: Sink>(ctl: &C, path: &str, at: Option<String>, offset: u
     }
 }
 
-/// 把本地目录导入：先确认工作区存在，再逐个写入文件和符号链接。返回（文件数，字节数）。
-async fn import<C: Ctl>(ctl: &C, dir: &str, dest: &str) -> Result<(u64, u64), Failure> {
+/// 导入的统计结果（R203）。
+struct ImportSummary {
+    files: u64,
+    bytes: u64,
+    /// 被排除规则跳过的文件数（含被剪枝目录里的文件）。
+    excluded: u64,
+    dry_run: bool,
+}
+
+/// 根目录下常见的被忽略目录（只用于提示，不替用户决定排除什么）。
+fn common_ignored_dirs(root: &Path) -> Option<String> {
+    let found: Vec<&str> = [".git", "target", "node_modules"]
+        .into_iter()
+        .filter(|name| root.join(name).is_dir())
+        .collect();
+    (!found.is_empty()).then(|| found.iter().map(|n| format!("「{n}」")).collect::<Vec<_>>().join("、"))
+}
+
+/// 把本地目录导入：先确认工作区存在，再逐个写入文件和符号链接（R203：可排除、可干跑）。
+/// 返回文件数、字节数与排除项数；`dry_run` 时不发任何写请求。
+async fn import<C: Ctl>(
+    ctl: &C,
+    dir: &str,
+    dest: &str,
+    matcher: &nexus_drive_core::exclude::Exclude,
+    dry_run: bool,
+) -> Result<ImportSummary, Failure> {
     let base: nexus_drive_core::path::DrivePath =
         dest.parse().map_err(|m: String| Failure::Other(EXIT_INVALID_INPUT, "invalid_input", m))?;
-    ask(ctl, DriveRequest::Ls { path: format!("{}:/", base.ws), at: None }).await?;
     let root = Path::new(dir);
+    if dry_run {
+        if !root.is_dir() {
+            return Err(Failure::Other(EXIT_INVALID_INPUT, "invalid_input", format!("不是本地目录：{dir}")));
+        }
+        let mut files = Vec::new();
+        let mut excluded = 0u64;
+        walk(root, root, matcher, &mut files, &mut excluded)
+            .map_err(|e| Failure::Other(EXIT_INVALID_INPUT, "invalid_input", format!("读不了 {dir}：{e}")))?;
+        let mut bytes = 0u64;
+        for rel in &files {
+            let local = root.join(rel);
+            let md = std::fs::symlink_metadata(&local)
+                .map_err(|e| Failure::Other(EXIT_INVALID_INPUT, "invalid_input", format!("{}：{e}", local.display())))?;
+            if !md.file_type().is_symlink() {
+                bytes += md.len();
+            }
+        }
+        return Ok(ImportSummary { files: files.len() as u64, bytes, excluded, dry_run: true });
+    }
+    ask(ctl, DriveRequest::Ls { path: format!("{}:/", base.ws), at: None }).await?;
     if !root.is_dir() {
         return Err(Failure::Other(EXIT_INVALID_INPUT, "invalid_input", format!("不是本地目录：{dir}")));
     }
     let mut files = Vec::new();
-    walk(root, root, &mut files).map_err(|e| Failure::Other(EXIT_INVALID_INPUT, "invalid_input", format!("读不了 {dir}：{e}")))?;
+    let mut excluded = 0u64;
+    walk(root, root, matcher, &mut files, &mut excluded)
+        .map_err(|e| Failure::Other(EXIT_INVALID_INPUT, "invalid_input", format!("读不了 {dir}：{e}")))?;
     let (mut count, mut bytes) = (0u64, 0u64);
     for rel in files {
         let local = root.join(&rel);
@@ -602,21 +688,55 @@ async fn import<C: Ctl>(ctl: &C, dir: &str, dest: &str) -> Result<(u64, u64), Fa
         }
         count += 1;
     }
-    Ok((count, bytes))
+    Ok(ImportSummary { files: count, bytes, excluded, dry_run: false })
 }
 
 /// 目录里的文件和符号链接（相对路径），按名字排序；不跟随符号链接。
-fn walk(root: &Path, dir: &Path, out: &mut Vec<std::path::PathBuf>) -> std::io::Result<()> {
+/// 被排除规则命中的目录整棵剪枝，其中的文件计入 `excluded`（R203）。
+fn walk(
+    root: &Path,
+    dir: &Path,
+    matcher: &nexus_drive_core::exclude::Exclude,
+    out: &mut Vec<std::path::PathBuf>,
+    excluded: &mut u64,
+) -> std::io::Result<()> {
     let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<Result<_, _>>()?;
     entries.sort_by_key(|e| e.file_name());
     for e in entries {
         let ft = e.file_type()?;
         let p = e.path();
+        let rel = p.strip_prefix(root).expect("在根下面");
+        let rel_text = rel.to_string_lossy().replace('\\', "/");
+        if matcher.matches(&rel_text) {
+            if ft.is_dir() {
+                *excluded += count_tree(&p)?;
+            } else {
+                *excluded += 1;
+            }
+            continue;
+        }
         if ft.is_dir() {
-            walk(root, &p, out)?;
+            walk(root, &p, matcher, out, excluded)?;
         } else if ft.is_file() || ft.is_symlink() {
-            out.push(p.strip_prefix(root).expect("在根下面").to_path_buf());
+            out.push(rel.to_path_buf());
         }
     }
     Ok(())
+}
+
+/// 目录下（不含目录本身）的文件与符号链接数量（被排除目录的计数）。
+fn count_tree(dir: &Path) -> std::io::Result<u64> {
+    let mut n = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d)? {
+            let e = e?;
+            if e.file_type()?.is_dir() {
+                stack.push(e.path());
+            } else {
+                n += 1;
+            }
+        }
+    }
+    Ok(n)
 }

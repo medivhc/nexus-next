@@ -1806,6 +1806,7 @@ pub enum CtlRequest {
     /// （0 为默认 [`SPEED_TEST_DEFAULT_SECS`]）。回应 `SpeedTest`。
     #[cfg(not(target_arch = "wasm32"))]
     SpeedTest { device: Option<String>, seconds: u32 },
+<<<<<<< ours
     /// 统一异步任务（R261）：提交任务。`node` 为空时提交到本机；回应 `Job`。
     JobSubmit { node: Option<String>, capability: String, input: Vec<u8>, idempotency_key: Option<String>, ttl_ms: u64 },
     /// 查询任务状态（R261）。回应 `Job`。
@@ -1822,6 +1823,11 @@ pub enum CtlRequest {
     JobComplete { job_id: String, worker: String, result: Vec<u8> },
     /// worker 报告失败（R261，仅本机）。回应 `Job`。
     JobFail { job_id: String, worker: String, code: String, message: String, retryable: bool },
+=======
+    /// 同 `Upgrade`，另带 `allow_unverified`（R167）：缺校验文件的归档包只有在它为真时才放行。
+    /// 旧版常驻程序不认识它，命令行在 `UnsupportedVersion` 时回退到 `Upgrade`。
+    UpgradeV2 { file: String, confirm_ms: u64, force: bool, allow_unverified: bool },
+>>>>>>> theirs
 }
 
 /// 一台登记的签名审批设备（R137），给人看。

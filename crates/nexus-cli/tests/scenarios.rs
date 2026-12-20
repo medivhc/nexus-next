@@ -334,8 +334,9 @@ fn sim_is_deterministic_per_seed_and_varies_across_seeds() {
 
 // ---------------------------------------------------------------- M1.3 结构化执行
 
-const EXEC_KEYS: [&str; 10] = [
-    "duration_ms", "exit_code", "schema", "signal", "stderr", "stderr_base64", "stdout", "stdout_base64", "timed_out", "truncated",
+const EXEC_KEYS: [&str; 11] = [
+    "duration_ms", "exit_code", "schema", "signal", "stderr", "stderr_base64", "stdout", "stdout_base64", "timed_out", "timeout_stage",
+    "truncated",
 ];
 
 scenario! {

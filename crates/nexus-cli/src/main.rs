@@ -234,6 +234,12 @@ fn main() {
                     }
                     None
                 };
+                if let Some(bind) = mesh.serve_relay {
+                    if let Err(message) = daemon::check_relay_bind(bind) {
+                        Terminal.err(format!("{}\n", serde_json::json!({ "error": "invalid_input", "message": message })).as_bytes());
+                        return nexus_cli::EXIT_INVALID_INPUT;
+                    }
+                }
                 let opts = daemon::Options {
                     data_dir: data_dir.clone(),
                     agent_socket,

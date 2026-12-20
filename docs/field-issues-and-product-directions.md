@@ -84,9 +84,9 @@
 ### F16. 角色标签（[anchor]/[storage]/[exit]/[relay]）0.6.0 落地，体验好
 - **正向反馈**：machine-id 同机标注直接避免"同机多身份"误判；继续扩展：`relay ls` 显示每候选的 served-by 与最近探测时间。
 
-### F17. 管理端缺少"全网健康一屏"
+### F17. 管理端缺少"全网健康一屏"（已由 `nexus ls` 覆盖，不再立项 `nexus status --all`）
 - **现象**：排障要在 ls / state --view / relay ls / manage events 间来回切。
-- **改进**：`nexus status --all`：每节点一行（版本/在线/路径/中继/策略 revision/告警）。〔B4 doctor 扩展〕
+- **改进**：~~`nexus status --all`~~ 已由 `nexus ls` 覆盖：它逐设备给出在线、中继/直连、RTT、角色、版本差异、能力标签与同机归属；策略 revision 与告警等诊断信息归 `nexus doctor` / `nexus diag`，不再新增重复命令（见 `crates/nexus-cli/src/lib.rs` 的 `list_text`）。
 
 ### F18. 连接配置 revision 推送无"哪些设备已收到"回执
 - **现象**：relay add 显示"已下发 5 台"，但哪台真正收到未知（F4 死循环即因此难排查）。

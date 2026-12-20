@@ -1939,7 +1939,7 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::Attach { node, session, size, create } => return self.attach(&node, session, size, create, agent, server).await,
             CtlRequest::Status => Ok(CtlResponse::Status(self.local_status())),
             CtlRequest::Paths { device } => self.paths(device.as_deref()).map(CtlResponse::Paths),
-            CtlRequest::Upgrade { .. } | CtlRequest::UpgradeStatus | CtlRequest::UpgradeRollback => {
+            CtlRequest::Upgrade { .. } | CtlRequest::UpgradeV2 { .. } | CtlRequest::UpgradeStatus | CtlRequest::UpgradeRollback => {
                 Err(err(ErrorCode::InvalidState, "这个常驻程序不支持升级（只有命令行的 nexus daemon 支持）"))
             }
             CtlRequest::Interfaces { set } => self.interfaces(set).map(CtlResponse::Interfaces),
@@ -5436,6 +5436,52 @@ fn principal_sees(roster: &Roster, principal: &Principal, path: &ResourcePath) -
 
 #[cfg(test)]
 mod tests {
+
+    /// R200：限时放行与记住的拒绝写到磁盘，重启后加载仍有效；pending/recent 不落盘。
+    #[test]
+    fn approval_book_persists_across_restart() {
+        // covers: R200
+        use nexus_core_proto::approval::{ApprovalBook, TempDenial, TempGrant};
+        use nexus_core_proto::path::{Capability, ResourcePath};
+        let sys = TestSystem(Rc::default());
+        let now = sys.now();
+        let action = nexus_core_proto::authz::Action {
+            capability: Capability::parse("term.exec").unwrap(),
+            resource: ResourcePath::parse("home").unwrap(),
+        };
+        let key = nexus_core_proto::crypto::SecretKey::from_seed([5; 32]).public();
+        let grant = TempGrant {
+            agent: key,
+            agent_label: "ci".into(),
+            action: action.clone(),
+            until: Timestamp(now.0 + 60_000),
+            signed: true,
+        };
+        let denial = TempDenial {
+            agent: key,
+            agent_label: "ci".into(),
+            action: action.clone(),
+            note: "不行".into(),
+            until: Timestamp(now.0 + 90_000),
+        };
+        let mut book = ApprovalBook::default();
+        book.import_remembered(vec![grant], vec![denial], now);
+        let (grants, denials) = book.export_remembered(now);
+        sys.store_put(
+            approval::KEY_APPROVAL_BOOK,
+            &postcard::to_allocvec(&approval::BookStore { grants, denials }).unwrap(),
+        )
+        .unwrap();
+        // 新的 ApprovalState 从磁盘恢复（模拟重启）。
+        let loaded = approval::ApprovalState::load(&sys).unwrap();
+        let mut st = loaded;
+        assert!(st.book.temp_allows(&key, &action, now));
+        // signed 约束随记录保留（这条是签名放行）。
+        assert!(st.book.temp_allows_signed(&key, &action, now));
+        assert_eq!(st.book.temp_denies(&key, &action, now).as_deref(), Some("不行"));
+        assert!(st.book.pending(now).is_empty());
+        assert!(st.book.recent().is_empty());
+    }
     use super::*;
     use nexus_sys::{ExitStatus, Size};
     use tokio::io::DuplexStream;

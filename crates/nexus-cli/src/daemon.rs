@@ -223,6 +223,38 @@ pub struct MeshOptions {
     pub transit_udp_public: Vec<std::net::SocketAddr>,
 }
 
+/// 成员中继监听失败时的说明（R198）：把端口冲突指向 `--relay-bind`，不再只抛出一句 `Address in use`。
+fn relay_bind_hint(bind: std::net::SocketAddr, detail: &str) -> String {
+    format!(
+        "成员中继监听 {bind} 失败（{detail}）：端口可能已被同机的锚点或另一个常驻程序占用。\
+         改用 --relay-bind 0.0.0.0:0 让系统分配端口（启动后会打印实际地址），或换一个空闲端口"
+    )
+}
+
+fn relay_bind_error(bind: std::net::SocketAddr, e: io::Error) -> io::Error {
+    let occupied = e.kind() == io::ErrorKind::AddrInUse || e.to_string().to_ascii_lowercase().contains("in use");
+    if occupied {
+        io::Error::new(io::ErrorKind::AddrInUse, relay_bind_hint(bind, &e.to_string()))
+    } else {
+        e
+    }
+}
+
+/// 启动前预检成员中继的监听地址（R198）：端口非 0 且已被占用时返回可直接展示的说明。
+/// 与真正绑定之间有竞争窗口，`run_inner` 里绑定失败仍会给出同样的提示。
+pub fn check_relay_bind(bind: std::net::SocketAddr) -> Result<(), String> {
+    if bind.port() == 0 {
+        return Ok(());
+    }
+    match std::net::TcpListener::bind(bind) {
+        Ok(listener) => {
+            drop(listener);
+            Ok(())
+        }
+        Err(e) => Err(relay_bind_hint(bind, &e.to_string())),
+    }
+}
+
 /// 运行常驻程序，直到节点停止或 `stop` 完成。
 pub async fn run(opts: Options, stop: impl std::future::Future<Output = ()>) -> io::Result<()> {
     run_inner(opts, stop, None).await
@@ -307,7 +339,9 @@ async fn run_inner(
     let _member_relay = match mesh.serve_relay {
         None => None,
         Some(bind) => {
-            let relay = nexus_fabric_iroh::pool::MemberRelay::spawn(bind, transport.admission()).await?;
+            let relay = nexus_fabric_iroh::pool::MemberRelay::spawn(bind, transport.admission())
+                .await
+                .map_err(|e| relay_bind_error(bind, e))?;
             if let Some(addr) = relay.addr() {
                 eprintln!("nexus daemon: 成员中继在 http://{addr}（只准入名册成员；用 nexus relay add --served-by 加入候选池）");
                 member_relay_addr = Some(addr.to_string());
@@ -730,10 +764,15 @@ async fn handle_upgrade(req: &CtlRequest, data_dir: &std::path::Path, tx: &mpsc:
             let exe = state.exe.clone();
             (CtlResponse::Upgrade(state.report()), Some(exe))
         }
-        CtlRequest::Upgrade { file, confirm_ms, force } => {
+        CtlRequest::Upgrade { .. } | CtlRequest::UpgradeV2 { .. } => {
             if !cfg!(any(unix, windows)) {
                 return (CtlResponse::Error(WireError::new(ErrorCode::InvalidState, "这个系统上还不支持 nexus upgrade：手动换二进制再重启服务")), None);
             }
+            let (file, confirm_ms, force, allow_unverified) = match req {
+                CtlRequest::UpgradeV2 { file, confirm_ms, force, allow_unverified } => (file, *confirm_ms, *force, *allow_unverified),
+                CtlRequest::Upgrade { file, confirm_ms, force } => (file, *confirm_ms, *force, false),
+                _ => unreachable!(),
+            };
             let exe = match std::env::current_exe() {
                 Ok(e) => e,
                 Err(e) => return (CtlResponse::Error(WireError::new(ErrorCode::Internal, format!("不知道本机的二进制在哪：{e}"))), None),
@@ -741,8 +780,10 @@ async fn handle_upgrade(req: &CtlRequest, data_dir: &std::path::Path, tx: &mpsc:
             let peers = online_peers(tx).await;
             let file = PathBuf::from(file);
             let (exe2, dir) = (exe.clone(), data_dir.to_path_buf());
-            let (confirm_ms, force) = (*confirm_ms, *force);
-            let installed = tokio::task::spawn_blocking(move || crate::upgrade::install(&file, &exe2, &dir, peers, confirm_ms, force)).await;
+            let installed = tokio::task::spawn_blocking(move || {
+                crate::upgrade::install(&file, &exe2, &dir, peers, confirm_ms, force, allow_unverified)
+            })
+            .await;
             match installed {
                 Ok(Ok(state)) => (CtlResponse::Upgrade(state.report()), Some(exe)),
                 Ok(Err(e)) => (CtlResponse::Error(e), None),
@@ -812,7 +853,10 @@ async fn serve_ctl(
         let _ = stream.shutdown().await;
         return;
     }
-    if matches!(hello.request, CtlRequest::Upgrade { .. } | CtlRequest::UpgradeStatus | CtlRequest::UpgradeRollback) {
+    if matches!(
+        hello.request,
+        CtlRequest::Upgrade { .. } | CtlRequest::UpgradeV2 { .. } | CtlRequest::UpgradeStatus | CtlRequest::UpgradeRollback
+    ) {
         let (resp, then) = match (&owner_dir, &hello.agent) {
             (Some(dir), None) => handle_upgrade(&hello.request, dir, &tx).await,
             _ => (CtlResponse::Error(WireError::new(ErrorCode::Denied, "只有本人能升级常驻程序")), None),
@@ -1136,5 +1180,23 @@ mod mix_tests {
         assert_eq!(parse_rendezvous(&strings(&["disabled", "disabled"])).unwrap(), Some((None, Vec::new())));
         assert!(parse_rendezvous(&strings(&["disabled", "default"])).is_err());
         assert!(parse_rendezvous(&strings(&["https://pkarr.example", "disabled"])).is_err());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn relay_bind_precheck_points_at_relay_bind_flag() {
+        // covers: R198
+        let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = busy.local_addr().unwrap();
+        let err = super::check_relay_bind(addr).unwrap_err();
+        assert!(err.contains("--relay-bind 0.0.0.0:0"), "{err}");
+        assert!(err.contains("占用"), "{err}");
+        assert!(super::check_relay_bind("127.0.0.1:0".parse().unwrap()).is_ok());
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let free_addr = free.local_addr().unwrap();
+        drop(free);
+        assert!(super::check_relay_bind(free_addr).is_ok());
     }
 }
