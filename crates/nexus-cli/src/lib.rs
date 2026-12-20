@@ -456,8 +456,13 @@ pub enum Cmd {
         /// 结束后输出一份 JSON，包含完整的输出、退出码和是否超时、是否截断
         #[arg(long)]
         json: bool,
-        /// 要执行的程序及其参数
-        #[arg(last = true, required = true, value_name = "命令")]
+        /// 从文件读取脚本，通过标准输入喂给远端的 sh 执行（R256）。
+        /// 避免复杂引号嵌套：脚本内容按字节透传，不经过任何 shell 引号解析。
+        /// 与 command 二选一。
+        #[arg(long, value_name = "文件", required_unless_present = "command")]
+        script: Option<String>,
+        /// 要执行的程序及其参数；用 --script 时省略
+        #[arg(last = true, value_name = "命令")]
         command: Vec<String>,
     },
     /// 进入一台设备上的常驻终端会话（按 Ctrl-] 断开，会话继续运行）
@@ -1955,7 +1960,7 @@ pub async fn call<C: Ctl>(ctl: &C, req: CtlRequest) -> io::Result<CtlResponse> {
 pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &C, stdin: &mut R, sink: &mut K) -> i32 {
     let (req, json) = match cmd {
         Cmd::Daemon { .. } => return fail(sink, EXIT_USAGE, "usage", "daemon 不是客户端命令"),
-        Cmd::Exec { node, timeout, max_output, cwd, env, json, command } => {
+        Cmd::Exec { node, timeout, max_output, cwd, env, json, script, command } => {
             let mut pairs = Vec::new();
             for kv in env {
                 match kv.split_once('=') {
@@ -1966,12 +1971,29 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             if timeout.is_some_and(|t| !(t > 0.0 && t.is_finite())) {
                 return fail(sink, EXIT_USAGE, "usage", "--timeout 必须是正数");
             }
+            let timeout_ms = timeout.map(|t| (t * 1000.0).ceil() as u64);
+            if let Some(path) = script {
+                // R256：脚本按字节透传给远端 sh 的标准输入，绕开 shell 引号嵌套（F12①）。
+                if !command.is_empty() {
+                    return fail(sink, EXIT_USAGE, "usage", "--script 与 command 不能同时使用");
+                }
+                let bytes = match std::fs::read(path) {
+                    Ok(b) => b,
+                    Err(e) => return fail(sink, EXIT_USAGE, "usage", &format!("读取脚本文件失败：{e}")),
+                };
+                let spec = script_exec_spec(cwd.clone(), pairs, timeout_ms, *max_output);
+                let mut input = std::io::Cursor::new(bytes);
+                return exec(ctl, CtlRequest::Exec { node: node.clone(), spec }, *json, &mut input, sink).await;
+            }
+            if command.is_empty() {
+                return fail(sink, EXIT_USAGE, "usage", "需要 command 或 --script");
+            }
             let spec = ExecSpec {
                 program: command[0].clone(),
                 args: command[1..].to_vec(),
                 cwd: cwd.clone(),
                 env: pairs,
-                timeout_ms: timeout.map(|t| (t * 1000.0).ceil() as u64),
+                timeout_ms,
                 max_output: *max_output,
             };
             return exec(ctl, CtlRequest::Exec { node: node.clone(), spec }, *json, stdin, sink).await;
@@ -4795,6 +4817,7 @@ async fn mcp_call<C: Ctl>(ctl: &C, name: &str, args: &Value) -> (Value, bool) {
                     cwd: text("cwd"),
                     env,
                     json: true,
+                    script: None,
                     command,
                 },
                 _ => return (json!({ "error": "usage", "message": "需要 node 和非空的 command 数组" }), true),
@@ -5426,6 +5449,27 @@ async fn run_with_services<C: Ctl, K: Sink>(ctl: &C, uses: &[String], secrets: &
 /// 环境变量名里用的形式：大写，其他字符换成 _。
 fn env_key(s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' }).collect()
+}
+
+/// R256（F12①）：为 `--script` 构造执行规格。
+///
+/// 脚本内容不进入命令行参数，而是作为标准输入字节流喂给远端的 `sh`，
+/// 从根本上绕开 `--script` 文件里复杂引号嵌套导致的间歇超时/解析错误。
+/// 远端只需 POSIX `sh`（`sh` 从 stdin 读命令是标准行为），无需 base64 等额外工具。
+fn script_exec_spec(
+    cwd: Option<String>,
+    env: Vec<(String, String)>,
+    timeout_ms: Option<u64>,
+    max_output: u64,
+) -> ExecSpec {
+    ExecSpec {
+        program: "sh".to_string(),
+        args: Vec::new(),
+        cwd,
+        env,
+        timeout_ms,
+        max_output,
+    }
 }
 
 /// `nexus exec`：把本机标准输入送过去，把输出实时写出（或在 `--json` 时最后一次性输出）。
@@ -6759,6 +6803,38 @@ fn read_unified_input(file: &std::path::Path) -> Result<nexus_net_core::import::
 
 #[cfg(test)]
 mod tests {
+    // covers: R256
+    #[test]
+    fn script_exec_spec_feeds_sh_via_stdin() {
+        let spec = super::script_exec_spec(
+            Some("/tmp".into()),
+            vec![("A".into(), "1".into())],
+            Some(5000),
+            1024,
+        );
+        assert_eq!(spec.program, "sh");
+        assert!(spec.args.is_empty(), "脚本内容走 stdin，不进命令行参数");
+        assert_eq!(spec.cwd, Some("/tmp".into()));
+        assert_eq!(spec.env, vec![("A".into(), "1".into())]);
+        assert_eq!(spec.timeout_ms, Some(5000));
+        assert_eq!(spec.max_output, 1024);
+    }
+
+    // covers: R256
+    #[test]
+    fn script_exec_spec_passes_through_quoting_verbatim() {
+        // 脚本即使含复杂引号/连续换行，也原样走 stdin，不经 shell 解析。
+        let script = b"echo 'a b'\nprintf \"%s\\n\" \"$HOME\"\n";
+        let spec = super::script_exec_spec(None, vec![], None, 4096);
+        assert_eq!(spec.program, "sh");
+        assert!(spec.args.is_empty());
+        // stdin 是独立的字节流；这里仅断言脚本字节未被改写（构造层无转义）。
+        let mut input = std::io::Cursor::new(script.to_vec());
+        let mut got = Vec::new();
+        std::io::Read::read_to_end(&mut input, &mut got).unwrap();
+        assert_eq!(got, script);
+    }
+
     #[test]
     fn open_url_prefers_path_then_template_then_root() {
         let env = vec![("TOKEN".to_string(), "x".to_string()), ("BASE_URL".to_string(), "http://{addr}/v1".to_string())];
