@@ -1259,3 +1259,9 @@
 ### R261 统一异步任务
 
 - 状态：已实现（MVP，待真机验收）。任务支持提交、查询、结果、取消、列表和本地 worker，见 `docs/feature-points/jobs.md`。原 R209 已用于 Android localhost 转发，异步任务重新编号为 R261。
+
+### R262 exec 超时提示救援通道（F11③）
+- 状态：已实现（纯 CLI 渲染改动；未改 wire/runtime/规则执行；单测 2 项 PASS，cargo check PASS。见 [需求与验收](docs/feature-points/exec-timeout-hint.md)）
+- `nexus exec` 超时时，文本模式提示"可试 nexus ssh <节点> 进入常驻会话排查（长任务建议用 sandbox_exec_async / --script）"，JSON 模式在输出对象增加 `hint` 字段。
+- 提高 F11 救援通道（nexus ssh 常驻会话）的发现性：agent 超时后不再只知道"被杀了"，而是知道下一步怎么排查。JSON 模式不在 stderr 重复输出提示。
+- 诚实边界：提示是引导性的，不保证 ssh 一定可达（daemon 全灭且无隧道仍需其他手段）；不改超时判定本身（F12② 属另一需求）。

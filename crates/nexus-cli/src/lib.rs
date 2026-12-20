@@ -5685,7 +5685,7 @@ async fn exec<C: Ctl, R: AsyncRead + Unpin, K: Sink>(ctl: &C, req: CtlRequest, j
     if json {
         let (stdout, stdout_b64) = text_or_base64(&collected.stdout);
         let (stderr, stderr_b64) = text_or_base64(&collected.stderr);
-        let v = json!({
+        let mut v = json!({
             "schema": JSON_SCHEMA,
             "exit_code": result.exit_code,
             "signal": result.signal,
@@ -5697,6 +5697,9 @@ async fn exec<C: Ctl, R: AsyncRead + Unpin, K: Sink>(ctl: &C, req: CtlRequest, j
             "stderr": stderr,
             "stderr_base64": stderr_b64,
         });
+        if result.timed_out {
+            v["hint"] = json!("命令超时：可试 nexus ssh <节点> 进入常驻会话排查（长任务建议用 sandbox_exec_async / --script）");
+        }
         sink.out(doc(v).as_bytes());
     }
     exec_exit_code(&result, json, sink)
@@ -5709,7 +5712,7 @@ fn exec_exit_code<K: Sink>(r: &ExecResult, json: bool, sink: &mut K) -> i32 {
         }
     };
     if r.timed_out {
-        note(sink, "timed_out", format!("命令在 {} 毫秒后因超时被终止", r.duration_ms));
+        note(sink, "timed_out", format!("命令在 {} 毫秒后因超时被终止；可试 nexus ssh <节点> 进入常驻会话排查（长任务建议用 sandbox_exec_async / --script）", r.duration_ms));
         return EXIT_TIMED_OUT;
     }
     if r.truncated {
@@ -6996,6 +6999,30 @@ fn read_unified_input(file: &std::path::Path) -> Result<nexus_net_core::import::
 
 #[cfg(test)]
 mod tests {
+    // covers: R262
+    #[test]
+    fn exec_timeout_hint_mentions_ssh_and_async() {
+        use nexus_wire::ExecResult;
+        let r = ExecResult { exit_code: None, signal: None, timed_out: true, truncated: false, duration_ms: 300_000 };
+        let mut sink = Captured::default();
+        let code = super::exec_exit_code(&r, false, &mut sink);
+        assert_eq!(code, EXIT_TIMED_OUT);
+        let err = String::from_utf8_lossy(&sink.stderr);
+        assert!(err.contains("nexus ssh"), "超时提示应引导救援通道: {err}");
+        assert!(err.contains("sandbox_exec_async"), "超时提示应引导异步执行: {err}");
+    }
+
+    // covers: R262
+    #[test]
+    fn exec_timeout_hint_json_mode_has_no_stderr_note() {
+        use nexus_wire::ExecResult;
+        let r = ExecResult { exit_code: None, signal: None, timed_out: true, truncated: false, duration_ms: 300_000 };
+        let mut sink = Captured::default();
+        let code = super::exec_exit_code(&r, true, &mut sink);
+        assert_eq!(code, EXIT_TIMED_OUT);
+        assert!(sink.stderr.is_empty(), "JSON 模式不在 stderr 重复输出提示");
+    }
+
     // covers: R256
     #[test]
     fn script_exec_spec_feeds_sh_via_stdin() {
