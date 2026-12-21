@@ -520,6 +520,8 @@ nexus device revoke home                 # 把一台设备移出名册
 前提是**两边都能连上同一个中继**。默认的公共中继在有些网络里连不上，表现为批准时报「连不上这台设备」或超时。
 这时设一个锚点（第 11 节）当中继，或者所有设备都用 `--relay <自建中继地址>` 启动。
 
+批准失败时 `nexus device approve` 会按阶段归因并给出下一步提示：加入码格式不对或过期/无效（`code_format` / `code_expired`）、碰头服务不可用或不可达（`rendezvous_unavailable` / `rendezvous_unreachable`）、加入设备不在线或连不上（`device_offline`）等；加 `--json` 时错误对象带 `stage` 与 `hint` 字段。短码过期或碰头服务不可达时，让对方重新 `nexus join` 或直接改用长加入码。
+
 ### 审批入网与发现服务（R122、R123）
 
 除了上述短/长加入码，也可以由管理设备签发私有网络邀请（`nxi1-...`），新设备提交带私钥持有证明（PoP）与 8 位 SAS 校验串的入网申请，管理员在 CLI 或跨平台本机管理界面（`apps/nexus-management` 的「入网审批」页）核对后批准，新设备自动校验设备绑定授权（`MembershipGrant`）并入网。
@@ -1437,6 +1439,13 @@ nexus manage hits phone          # 订阅规则命中聚合与最近决策（R19
 
 从目标配置开始编辑，保留本次无需修改的字段。应用规则中的 `selector` 可写成 `{"android_package":"com.example.work"}` 或 `{"linux_service":"work.service"}`。对应的 `action` 例如 `{"route":{"Policy":"jp-vps"}}`，其中 `jp-vps` 来自同一份配置的出口策略。Linux 目标的 daemon 可通过 `--managed-service work.service=/run/netns/work` 绑定服务专用的网络命名空间。daemon 需要创建 TUN 的权限，接管前命名空间仅含回环接口。应用观察页可核对可用标识和实际连接。
 
+候选策略的字段名与枚举变体区分大小写：路由写作 `{"matcher":{"Domain":"example.com"},"outbound":{"Exit":"home"}}`（无参数动作直接写字符串 `"Direct"`/`"Reject"`）；应用规则写作 `{"selector":{"android_package":"com.android.chrome"},"action":{"route":{"Exit":"home"}}}` 或 `"bypass_capture"`。改完先在本地校验（不连节点，出错会给修正建议）：
+
+```bash
+nexus policy validate candidate.json
+nexus policy validate candidate.json --json
+```
+
 ```bash
 nexus manage policy phone --json > current.json
 # 复制 current.json 的 policy.config 至 candidate.json 并编辑
@@ -1536,6 +1545,8 @@ nexus daemon --serve-relay --relay-bind 0.0.0.0:3340   # 本机提供只准入�
 ```
 
 home relay 故障（退出或不通）时设备在 10 秒内换到下一个候选，故障的中继在后台退避探测，恢复后放回。
+
+提供成员中继（`--serve-relay`）的设备运行 `nexus relay ls` 时，末尾（`--json` 的 `member_relay`）会显示本机成员中继的准入统计：已拒绝次数与最近一次拒绝的端点/原因（名册外设备或超过每台设备连接上限）；新增拒绝同时记入连通性事件 `relay.admission.denied`（`nexus doctor --events` 与管理端 events 可见）。
 
 **转接（Peer Transit）**：当前路径（中继或直连）持续偏慢、且经一台共同在线的设备转接预测明显更快时，常驻程序会自动转接，数据面按实测延迟（带惩罚项、滞回与驻留防抖）在直连/转接之间选更低的，中继明显更快时回退中继（R252；旧路径保留为后备，转接节点掉线立即回退、不断联；手动 `transit connect` 的路由不会被自动回收，`NEXUS_TRANSIT_AUTO=0` 时自动评估与续期都停、已有路由靠授权到期），端到端加密不变，中间的设备只转发密文。默认就开着（R188）：电脑和服务器上的常驻程序都可以承担转接，并在 UDP 34342 开转接数据面（没有 TCP 队头阻塞；公网服务器要在防火墙/安全组放行这个 UDP 端口，`nexus daemon --transit-udp off` 关闭）；手机和网页默认不承担。需要限制或关掉时：
 

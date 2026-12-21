@@ -5,8 +5,8 @@ use crate::{call, fail, fail_wire, parse_ttl, Ctl, Sink, EXIT_DAEMON_UNREACHABLE
 use clap::Subcommand;
 use nexus_core_proto::connectivity::{RelayScope, TransitLimits};
 use nexus_wire::connectivity::{
-    ConnectivityCtl, ConnectivityCtlResponse, ConnectivityDiagnostics, ConnectivityEvent, ProbeReport, RelayAddSpec,
-    RendezvousAddSpec, TransitServersSpec,
+    ConnectivityCtl, ConnectivityCtlResponse, ConnectivityDiagnostics, ConnectivityEvent, MemberRelayAdmission,
+    ProbeReport, RelayAddSpec, RendezvousAddSpec, TransitServersSpec,
 };
 use nexus_wire::{CtlRequest, CtlResponse};
 use serde_json::{json, Value};
@@ -254,6 +254,15 @@ pub(crate) async fn run<C: Ctl, K: Sink>(op: Op<'_>, json_out: bool, ctl: &C, si
         }
         other => return fail(sink, crate::EXIT_INTERNAL, "internal", &format!("常驻程序的回应无法理解：{other:?}")),
     };
+    // relay ls 顺带读本机成员中继准入统计（R266，F6③）；老常驻程序不认识时忽略。
+    let member_relay = if matches!(&r, ConnectivityCtlResponse::Relays(_)) {
+        match call(ctl, CtlRequest::Connectivity(ConnectivityCtl::MemberRelayStatus)).await {
+            Ok(CtlResponse::Connectivity(ConnectivityCtlResponse::MemberRelay(a))) => Some(a),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let failed_probe = matches!(&r, ConnectivityCtlResponse::Probe(p) if !p.ok);
     if json_out {
         let mut v = serde_json::to_value(&r).unwrap_or(Value::Null);
@@ -262,9 +271,16 @@ pub(crate) async fn run<C: Ctl, K: Sink>(op: Op<'_>, json_out: bool, ctl: &C, si
         } else {
             v = json!({ "schema": JSON_SCHEMA, "result": v });
         }
+        if let Some(a) = &member_relay {
+            attach_member_relay(&mut v, a);
+        }
         sink.out(format!("{v}\n").as_bytes());
     } else {
-        sink.out(human(&r).as_bytes());
+        let mut text = human(&r);
+        if let Some(line) = member_relay.as_ref().and_then(relay_admission_line) {
+            text.push_str(&line);
+        }
+        sink.out(text.as_bytes());
     }
     if failed_probe {
         crate::EXIT_UNREACHABLE
@@ -353,6 +369,29 @@ fn diagnostics_text(d: &ConnectivityDiagnostics) -> String {
         out.push_str(&events_text(&d.events));
     }
     out
+}
+
+/// `relay ls` 文本末尾的成员中继准入统计（R266）；`serving=false` 且未拒绝过时不显示。
+fn relay_admission_line(a: &MemberRelayAdmission) -> Option<String> {
+    if !a.serving && a.denied == 0 {
+        return None;
+    }
+    let mut line = if a.serving {
+        format!("本机成员中继：运行中，已拒绝 {} 次", a.denied)
+    } else {
+        format!("本机成员中继：已拒绝 {} 次", a.denied)
+    };
+    if let Some(last) = &a.last_denied {
+        line.push_str(&format!("，最近拒绝：{last}"));
+    }
+    line.push('\n');
+    Some(line)
+}
+
+fn attach_member_relay(value: &mut Value, admission: &MemberRelayAdmission) {
+    if let Value::Object(map) = value {
+        map.insert("member_relay".into(), json!(admission));
+    }
 }
 
 fn human(r: &ConnectivityCtlResponse) -> String {
@@ -450,6 +489,9 @@ fn human(r: &ConnectivityCtlResponse) -> String {
             }
             out
         }
+        ConnectivityCtlResponse::MemberRelay(a) => {
+            relay_admission_line(a).unwrap_or_else(|| "本机没有提供成员中继\n".into())
+        }
         ConnectivityCtlResponse::GatewayTicket { ticket, enabled, name } => {
             if *enabled {
                 format!("{name} 是 LAN Gateway。新设备在局域网里运行：\n\n    nexus join --via lan\n\n或者直接给出网关票据：\n\n    nexus join --via {ticket}\n")
@@ -472,5 +514,32 @@ mod tests {
         assert_eq!(parse_amount("50Mbit"), Some(6_250_000));
         assert_eq!(parse_amount("1GB"), Some(1_000_000_000));
         assert_eq!(parse_amount("1 parsec"), None);
+    }
+}
+
+#[cfg(test)]
+mod relay_admission_tests {
+    // covers: R266
+    use super::*;
+
+    #[test]
+    fn relay_ls_shows_member_relay_admission_denials() {
+        let none = MemberRelayAdmission::default();
+        assert_eq!(relay_admission_line(&none), None);
+        let running = MemberRelayAdmission { serving: true, denied: 0, last_denied: None };
+        let line = relay_admission_line(&running).unwrap();
+        assert!(line.contains("运行中") && line.contains("0 次"), "{line}");
+        let denied = MemberRelayAdmission {
+            serving: true,
+            denied: 2,
+            last_denied: Some("abcd1234：不是本网络名册里的设备：成员中继不提供匿名转发".into()),
+        };
+        let line = relay_admission_line(&denied).unwrap();
+        assert!(line.contains("已拒绝 2 次") && line.contains("最近拒绝：abcd1234：不是本网络名册里的设备"), "{line}");
+        let mut value = json!({ "Relays": [] });
+        attach_member_relay(&mut value, &denied);
+        assert_eq!(value["member_relay"]["serving"], true);
+        assert_eq!(value["member_relay"]["denied"], 2);
+        assert!(value["member_relay"]["last_denied"].as_str().unwrap().contains("不是本网络名册里的设备"));
     }
 }

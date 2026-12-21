@@ -1272,9 +1272,28 @@
 - 不加 `--install` 时行为不变：仍只打印配置块到 stdout（可 `>> ~/.ssh/config` 手工追加）。
 - 配套 F11 救援通道发现性（③已由 R262 exec 超时提示覆盖）：不用再手动复制粘贴 `ssh-config` 输出。
 
+### R264 policy validate 与策略 JSON 错误指路（F13①②）
+- 状态：已实现（纯 CLI；未改 wire/runtime/规则执行；单测 6 项 PASS，cargo check PASS。见 [需求与验收](docs/feature-points/policy-validate.md)）
+- 新增 `nexus policy validate <文件|-> [--json]`：本地校验远程管理策略 JSON，输出规模摘要或带修正建议的错误（退出码 107），不连接节点。
+- `nexus manage preview/apply` 等策略解析失败时附带修正提示（如 `domain 应为 Domain`、`{"exit":…}` → `{"Exit":…}`、`action` 的 `{"route":{"Exit":"home"}}` / `"bypass_capture"` 写法）。
+- `validate` 额外拒绝无法识别的字段（serde 默认忽略），避免拼错字段名后配置静默失效。未发布独立 JSON Schema 文件（F13③）。
+
+### R265 device approve 失败按阶段归因（F1③）
+- 状态：已实现（纯 CLI 文案归因；未改 wire/runtime；单测 5 项 PASS，cargo check PASS。见 [需求与验收](docs/feature-points/join-error-attribution.md)）
+- `nexus device approve` 失败时按阶段归类并给下一步提示：`code_format`、`code_expired`、`rendezvous_unavailable` / `rendezvous_unreachable` / `rendezvous_record_invalid`、`device_offline`、`code_mismatch` / `device_not_waiting` 等；文本模式输出 `错误：<阶段>：<原始说明>` + `提示：…`。
+- `--json` 错误对象保留 `error`/`message`，新增 `stage` 与 `hint`；退出码不变。
+- 诚实边界：按 daemon 返回的错误码/文案归类，不二次探测；短码「过期/已用/输错」同为记录不存在，合并为 `code_expired`。
+
+### R266 成员中继准入拒绝可见：last_denied 透出（F6③）
+- 状态：已实现（wire 仅新增本机控制通道请求/回应；未改设备间协议；单测 3 项 PASS，cargo check PASS。见 [需求与验收](docs/feature-points/relay-admission-observability.md)）
+- `nexus relay ls` 追加本机成员中继准入统计：已拒绝次数与最近一次拒绝的端点/原因；`--json` 增加 `member_relay: { serving, denied, last_denied }`。
+- 新增准入拒绝记连通性事件 `relay.admission.denied`（`nexus doctor --events` / 管理端 events 可见）；`MemberRelay::spawn/shutdown` 维护 serving，`Admission::denials()` 经 `Transport::member_relay_admission()` 透出。
+- 诚实边界：设备间 `Diagnostics` 协议未改，远端诊断暂不含成员中继准入统计（在提供成员中继的设备本机 `relay ls` 或查其 events）。
+
 ### R267 连接配置 revision 到位回执（F18）
 - 状态：已实现（纯 CLI 聚合，复用已有的远程诊断；未改 wire/runtime；单测 1 项 PASS，cargo test/check PASS。见 [需求与验收](docs/feature-points/config-revision-receipts.md)）
 - `nexus status --all --revisions`：以本机 `config_revision` 为基准，逐设备显示已应用的配置 revision，滞后设备标 `⚠ revision`；`--json` 顶层加 `baseline_revision`、每行加 `revision`。
 - 离线或读不到诊断的设备显示 `-`，不误判为滞后；不加 `--revisions` 时 `status --all` 行为与输出完全不变。
 - 诚实边界：revision 是设备自述的已应用签名配置版本，不是逐条 `relay add` 的确认回执；改动间隔很短时只看到最终版本。
+
 

@@ -187,6 +187,7 @@ struct AdmissionInner {
     members: HashSet<[u8; 32]>,
     probes: HashMap<[u8; 32], Instant>,
     connections: HashMap<[u8; 32], usize>,
+    serving: bool,
     denied: u64,
     last_denied: Option<String>,
 }
@@ -243,6 +244,19 @@ impl Admission {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         (g.denied, g.last_denied.clone())
     }
+
+    /// 记录本机正在提供成员中继（`--serve-relay`），供 `relay ls` 与事件显示（R266）。
+    pub(crate) fn mark_serving(&self) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).serving = true;
+    }
+
+    pub(crate) fn clear_serving(&self) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).serving = false;
+    }
+
+    pub fn serving(&self) -> bool {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).serving
+    }
 }
 
 impl iroh_relay::server::AccessControl for Admission {
@@ -261,17 +275,19 @@ impl iroh_relay::server::AccessControl for Admission {
 /// 设备自己运行的成员中继（`daemon --serve-relay`，R129）。
 pub struct MemberRelay {
     server: iroh_relay::server::Server,
+    admission: Admission,
 }
 
 impl MemberRelay {
     /// 在 `bind` 上以 http 提供中继，只准入 `admission` 里的端点。
     pub async fn spawn(bind: SocketAddr, admission: Admission) -> io::Result<Self> {
+        admission.mark_serving();
         let mut relay = iroh_relay::server::RelayConfig::new(bind);
-        relay.access = Arc::new(admission);
+        relay.access = Arc::new(admission.clone());
         let mut config = iroh_relay::server::ServerConfig::default();
         config.relay = Some(relay);
         let server = iroh_relay::server::Server::spawn(config).await.map_err(io_err)?;
-        Ok(Self { server })
+        Ok(Self { server, admission })
     }
 
     pub fn addr(&self) -> Option<SocketAddr> {
@@ -279,6 +295,7 @@ impl MemberRelay {
     }
 
     pub async fn shutdown(self) {
+        self.admission.clear_serving();
         let _ = self.server.shutdown().await;
     }
 }
@@ -1126,5 +1143,27 @@ mod preferred_tests {
         assert!(!iroh::nexus_home_allowed(&both, &preferred, &public), "public relay is only a fallback");
         assert!(iroh::nexus_home_allowed(std::slice::from_ref(&public), &preferred, &public), "own relay unmeasured: public allowed");
         assert!(iroh::nexus_home_allowed(&both, &[], &public), "no preference: original behaviour");
+    }
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    // covers: R266
+    #[test]
+    fn admission_exposes_serving_and_last_denied_reason() {
+        let admission = Admission::default();
+        assert!(!admission.serving());
+        let id = crate::node_id_from_seed(&[9; 32]);
+        assert!(admission.check(id.0).is_err(), "名册为空时任何端点都应被拒");
+        let (denied, last) = admission.denials();
+        assert_eq!(denied, 1);
+        let last = last.expect("应记录最近一次拒绝");
+        assert!(last.contains(&id.short()) && last.contains("不是本网络名册里的设备"), "{last}");
+        admission.mark_serving();
+        assert!(admission.serving());
+        admission.clear_serving();
+        assert!(!admission.serving());
     }
 }

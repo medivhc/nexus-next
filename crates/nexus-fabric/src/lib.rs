@@ -293,6 +293,10 @@ pub trait Transport {
     fn relay_runtime(&self) -> Vec<RelayRuntime> {
         Vec::new()
     }
+    /// 本机成员中继（`--serve-relay`）的准入统计（R266，F6③）。不提供成员中继的传输为零值。
+    fn member_relay_admission(&self) -> nexus_wire::connectivity::MemberRelayAdmission {
+        nexus_wire::connectivity::MemberRelayAdmission::default()
+    }
     /// 探测中继（R128）：TCP/TLS 握手、两个临时端点经它分配和一次真实转发往返。
     /// `probe_seeds` 是两个临时端点的私钥（成员中继要先准入它们）。
     fn probe_relay(&self, url: &str, probe_seeds: [[u8; 32]; 2]) -> impl Future<Output = EndpointProbe> {
