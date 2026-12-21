@@ -1265,3 +1265,9 @@
 - `nexus exec` 超时时，文本模式提示"可试 nexus ssh <节点> 进入常驻会话排查（长任务建议用 sandbox_exec_async / --script）"，JSON 模式在输出对象增加 `hint` 字段。
 - 提高 F11 救援通道（nexus ssh 常驻会话）的发现性：agent 超时后不再只知道"被杀了"，而是知道下一步怎么排查。JSON 模式不在 stderr 重复输出提示。
 - 诚实边界：提示是引导性的，不保证 ssh 一定可达（daemon 全灭且无隧道仍需其他手段）；不改超时判定本身（F12② 属另一需求）。
+
+### R265 device approve 失败按阶段归因（F1③）
+- 状态：已实现（纯 CLI 文案归因；未改 wire/runtime；单测 5 项 PASS，cargo check PASS。见 [需求与验收](docs/feature-points/join-error-attribution.md)）
+- `nexus device approve` 失败时按阶段归类并给下一步提示：`code_format`、`code_expired`、`rendezvous_unavailable` / `rendezvous_unreachable` / `rendezvous_record_invalid`、`device_offline`、`code_mismatch` / `device_not_waiting` 等；文本模式输出 `错误：<阶段>：<原始说明>` + `提示：…`。
+- `--json` 错误对象保留 `error`/`message`，新增 `stage` 与 `hint`；退出码不变。
+- 诚实边界：按 daemon 返回的错误码/文案归类，不二次探测；短码「过期/已用/输错」同为记录不存在，合并为 `code_expired`。
