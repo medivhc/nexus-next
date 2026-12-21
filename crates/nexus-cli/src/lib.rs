@@ -23,6 +23,7 @@ pub mod management_inbox;
 mod management_signed;
 mod management_sensors;
 mod management_socks5;
+pub mod policy_validate;
 pub mod proxy_engine;
 pub mod route_optimize_cli;
 pub mod status_all;
@@ -35,6 +36,7 @@ mod linux_management;
 mod managed_cli;
 mod connectivity_cli;
 pub mod recovery_shares_cli;
+pub mod join_diagnose;
 pub mod gateway_beacon;
 pub mod tun;
 pub mod upgrade;
@@ -644,6 +646,11 @@ pub enum Cmd {
         /// ssh 传入的主机名，形如 home.nexus
         host: String,
     },
+    /// 本地校验远程管理策略 JSON（F13②）：不连接节点，出错时给出字段与枚举写法的修正建议
+    Policy {
+        #[command(subcommand)]
+        cmd: PolicyCmd,
+    },
     /// 查看本机或另一个节点的状态
     Status {
         /// 节点的名字或标识；省略时为本机
@@ -1200,6 +1207,20 @@ pub enum AnchorCmd {
     },
     /// 查看网络的锚点
     Show {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum PolicyCmd {
+    /// 校验策略 JSON 文件：结构、字段名与枚举写法；出错时给出修正建议
+    ///
+    /// 例：nexus policy validate candidate.json
+    Validate {
+        /// 策略 JSON 文件路径；`-` 表示从标准输入读取
+        file: String,
+        /// 以 JSON 输出校验结果（valid / summary / hints）
         #[arg(long)]
         json: bool,
     },
@@ -1956,7 +1977,7 @@ fn fail_for<K: Sink>(plain: bool, sink: &mut K, code: i32, kind: &str, message: 
 }
 
 /// 错误码对应的退出码和错误种类。
-fn exit_for(code: ErrorCode) -> (i32, &'static str) {
+pub(crate) fn exit_for(code: ErrorCode) -> (i32, &'static str) {
     match code {
         ErrorCode::UnknownNode => (EXIT_UNKNOWN_NODE, "unknown_node"),
         ErrorCode::Denied => (EXIT_DENIED, "denied"),
@@ -2470,7 +2491,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             };
         }
         Cmd::Mcp => return mcp(ctl, stdin, sink).await,
-        Cmd::SshConfig { .. } | Cmd::SshProxy { .. } | Cmd::SessionHold { .. } | Cmd::ProtocolVersion | Cmd::Ui { .. } | Cmd::Web { cmd: WebCmd::Serve { .. } } => {
+        Cmd::Policy { .. } | Cmd::SshConfig { .. } | Cmd::SshProxy { .. } | Cmd::SessionHold { .. } | Cmd::ProtocolVersion | Cmd::Ui { .. } | Cmd::Web { cmd: WebCmd::Serve { .. } } => {
             return fail(sink, EXIT_USAGE, "usage", "这条命令只能由 nexus 程序直接运行")
         }
         Cmd::Agent { cmd: AgentCmd::Issue { label, grants, asks, signs, ttl, json, .. } } => {
@@ -2727,8 +2748,15 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         Ok(r) => r,
     };
     let text = match resp {
-        CtlResponse::Error(e) if plain => return fail_plain(sink, exit_for(e.code).0, &e.message),
-        CtlResponse::Error(e) => return fail_wire(sink, &e),
+        CtlResponse::Error(e) => {
+            if let Cmd::Device { cmd: DeviceCmd::Approve { json, .. } } = cmd {
+                return join_diagnose::fail_approve(sink, &e, *json);
+            }
+            if plain {
+                return fail_plain(sink, exit_for(e.code).0, &e.message);
+            }
+            return fail_wire(sink, &e);
+        }
         CtlResponse::Exec(_)
         | CtlResponse::Session(_)
         | CtlResponse::SshHostKey(_)

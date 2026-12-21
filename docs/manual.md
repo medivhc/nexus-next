@@ -520,6 +520,8 @@ nexus device revoke home                 # 把一台设备移出名册
 前提是**两边都能连上同一个中继**。默认的公共中继在有些网络里连不上，表现为批准时报「连不上这台设备」或超时。
 这时设一个锚点（第 11 节）当中继，或者所有设备都用 `--relay <自建中继地址>` 启动。
 
+批准失败时 `nexus device approve` 会按阶段归因并给出下一步提示：加入码格式不对或过期/无效（`code_format` / `code_expired`）、碰头服务不可用或不可达（`rendezvous_unavailable` / `rendezvous_unreachable`）、加入设备不在线或连不上（`device_offline`）等；加 `--json` 时错误对象带 `stage` 与 `hint` 字段。短码过期或碰头服务不可达时，让对方重新 `nexus join` 或直接改用长加入码。
+
 ### 审批入网与发现服务（R122、R123）
 
 除了上述短/长加入码，也可以由管理设备签发私有网络邀请（`nxi1-...`），新设备提交带私钥持有证明（PoP）与 8 位 SAS 校验串的入网申请，管理员在 CLI 或跨平台本机管理界面（`apps/nexus-management` 的「入网审批」页）核对后批准，新设备自动校验设备绑定授权（`MembershipGrant`）并入网。
@@ -1436,6 +1438,13 @@ nexus manage hits phone          # 订阅规则命中聚合与最近决策（R19
 管理页的「跨节点管理」支持同一流程。节点往返、路径 RTT、服务建连和 HTTP 首字节时间分别显示。主动探测使用目标已经发布并配置检查的服务。日志可以按级别、模块、时间过滤并跟随后续记录。CLI 可用采样结果的 `next_cursor` 继续读取日志或新连接。
 
 从目标配置开始编辑，保留本次无需修改的字段。应用规则中的 `selector` 可写成 `{"android_package":"com.example.work"}` 或 `{"linux_service":"work.service"}`。对应的 `action` 例如 `{"route":{"Policy":"jp-vps"}}`，其中 `jp-vps` 来自同一份配置的出口策略。Linux 目标的 daemon 可通过 `--managed-service work.service=/run/netns/work` 绑定服务专用的网络命名空间。daemon 需要创建 TUN 的权限，接管前命名空间仅含回环接口。应用观察页可核对可用标识和实际连接。
+
+候选策略的字段名与枚举变体区分大小写：路由写作 `{"matcher":{"Domain":"example.com"},"outbound":{"Exit":"home"}}`（无参数动作直接写字符串 `"Direct"`/`"Reject"`）；应用规则写作 `{"selector":{"android_package":"com.android.chrome"},"action":{"route":{"Exit":"home"}}}` 或 `"bypass_capture"`。改完先在本地校验（不连节点，出错会给修正建议）：
+
+```bash
+nexus policy validate candidate.json
+nexus policy validate candidate.json --json
+```
 
 ```bash
 nexus manage policy phone --json > current.json
