@@ -1271,3 +1271,10 @@
 - `nexus ssh-config --install`：把 Nexus 的 `Host *.nexus` 配置块写入 `~/.ssh/config`。已有 Nexus 段则跳过（幂等）；原文件非空时先备份为 `config.nexus-bak`；Unix 下目录 0700、文件 0600；写临时文件再 rename。
 - 不加 `--install` 时行为不变：仍只打印配置块到 stdout（可 `>> ~/.ssh/config` 手工追加）。
 - 配套 F11 救援通道发现性（③已由 R262 exec 超时提示覆盖）：不用再手动复制粘贴 `ssh-config` 输出。
+
+### R264 policy validate 与策略 JSON 错误指路（F13①②）
+- 状态：已实现（纯 CLI；未改 wire/runtime/规则执行；单测 6 项 PASS，cargo check PASS。见 [需求与验收](docs/feature-points/policy-validate.md)）
+- 新增 `nexus policy validate <文件|-> [--json]`：本地校验远程管理策略 JSON，输出规模摘要或带修正建议的错误（退出码 107），不连接节点。
+- `nexus manage preview/apply` 等策略解析失败时附带修正提示（如 `domain 应为 Domain`、`{"exit":…}` → `{"Exit":…}`、`action` 的 `{"route":{"Exit":"home"}}` / `"bypass_capture"` 写法）。
+- `validate` 额外拒绝无法识别的字段（serde 默认忽略），避免拼错字段名后配置静默失效。未发布独立 JSON Schema 文件（F13③）。
+

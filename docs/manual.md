@@ -1437,6 +1437,13 @@ nexus manage hits phone          # 订阅规则命中聚合与最近决策（R19
 
 从目标配置开始编辑，保留本次无需修改的字段。应用规则中的 `selector` 可写成 `{"android_package":"com.example.work"}` 或 `{"linux_service":"work.service"}`。对应的 `action` 例如 `{"route":{"Policy":"jp-vps"}}`，其中 `jp-vps` 来自同一份配置的出口策略。Linux 目标的 daemon 可通过 `--managed-service work.service=/run/netns/work` 绑定服务专用的网络命名空间。daemon 需要创建 TUN 的权限，接管前命名空间仅含回环接口。应用观察页可核对可用标识和实际连接。
 
+候选策略的字段名与枚举变体区分大小写：路由写作 `{"matcher":{"Domain":"example.com"},"outbound":{"Exit":"home"}}`（无参数动作直接写字符串 `"Direct"`/`"Reject"`）；应用规则写作 `{"selector":{"android_package":"com.android.chrome"},"action":{"route":{"Exit":"home"}}}` 或 `"bypass_capture"`。改完先在本地校验（不连节点，出错会给修正建议）：
+
+```bash
+nexus policy validate candidate.json
+nexus policy validate candidate.json --json
+```
+
 ```bash
 nexus manage policy phone --json > current.json
 # 复制 current.json 的 policy.config 至 candidate.json 并编辑
