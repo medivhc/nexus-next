@@ -520,6 +520,8 @@ nexus device revoke home                 # 把一台设备移出名册
 前提是**两边都能连上同一个中继**。默认的公共中继在有些网络里连不上，表现为批准时报「连不上这台设备」或超时。
 这时设一个锚点（第 11 节）当中继，或者所有设备都用 `--relay <自建中继地址>` 启动。
 
+批准失败时 `nexus device approve` 会按阶段归因并给出下一步提示：加入码格式不对或过期/无效（`code_format` / `code_expired`）、碰头服务不可用或不可达（`rendezvous_unavailable` / `rendezvous_unreachable`）、加入设备不在线或连不上（`device_offline`）等；加 `--json` 时错误对象带 `stage` 与 `hint` 字段。短码过期或碰头服务不可达时，让对方重新 `nexus join` 或直接改用长加入码。
+
 ### 审批入网与发现服务（R122、R123）
 
 除了上述短/长加入码，也可以由管理设备签发私有网络邀请（`nxi1-...`），新设备提交带私钥持有证明（PoP）与 8 位 SAS 校验串的入网申请，管理员在 CLI 或跨平台本机管理界面（`apps/nexus-management` 的「入网审批」页）核对后批准，新设备自动校验设备绑定授权（`MembershipGrant`）并入网。

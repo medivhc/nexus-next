@@ -36,6 +36,7 @@ mod linux_management;
 mod managed_cli;
 mod connectivity_cli;
 pub mod recovery_shares_cli;
+pub mod join_diagnose;
 pub mod gateway_beacon;
 pub mod tun;
 pub mod upgrade;
@@ -1976,7 +1977,7 @@ fn fail_for<K: Sink>(plain: bool, sink: &mut K, code: i32, kind: &str, message: 
 }
 
 /// 错误码对应的退出码和错误种类。
-fn exit_for(code: ErrorCode) -> (i32, &'static str) {
+pub(crate) fn exit_for(code: ErrorCode) -> (i32, &'static str) {
     match code {
         ErrorCode::UnknownNode => (EXIT_UNKNOWN_NODE, "unknown_node"),
         ErrorCode::Denied => (EXIT_DENIED, "denied"),
@@ -2747,8 +2748,15 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         Ok(r) => r,
     };
     let text = match resp {
-        CtlResponse::Error(e) if plain => return fail_plain(sink, exit_for(e.code).0, &e.message),
-        CtlResponse::Error(e) => return fail_wire(sink, &e),
+        CtlResponse::Error(e) => {
+            if let Cmd::Device { cmd: DeviceCmd::Approve { json, .. } } = cmd {
+                return join_diagnose::fail_approve(sink, &e, *json);
+            }
+            if plain {
+                return fail_plain(sink, exit_for(e.code).0, &e.message);
+            }
+            return fail_wire(sink, &e);
+        }
         CtlResponse::Exec(_)
         | CtlResponse::Session(_)
         | CtlResponse::SshHostKey(_)

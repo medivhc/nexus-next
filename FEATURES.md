@@ -1278,3 +1278,10 @@
 - `nexus manage preview/apply` 等策略解析失败时附带修正提示（如 `domain 应为 Domain`、`{"exit":…}` → `{"Exit":…}`、`action` 的 `{"route":{"Exit":"home"}}` / `"bypass_capture"` 写法）。
 - `validate` 额外拒绝无法识别的字段（serde 默认忽略），避免拼错字段名后配置静默失效。未发布独立 JSON Schema 文件（F13③）。
 
+### R265 device approve 失败按阶段归因（F1③）
+- 状态：已实现（纯 CLI 文案归因；未改 wire/runtime；单测 5 项 PASS，cargo check PASS。见 [需求与验收](docs/feature-points/join-error-attribution.md)）
+- `nexus device approve` 失败时按阶段归类并给下一步提示：`code_format`、`code_expired`、`rendezvous_unavailable` / `rendezvous_unreachable` / `rendezvous_record_invalid`、`device_offline`、`code_mismatch` / `device_not_waiting` 等；文本模式输出 `错误：<阶段>：<原始说明>` + `提示：…`。
+- `--json` 错误对象保留 `error`/`message`，新增 `stage` 与 `hint`；退出码不变。
+- 诚实边界：按 daemon 返回的错误码/文案归类，不二次探测；短码「过期/已用/输错」同为记录不存在，合并为 `code_expired`。
+
+
