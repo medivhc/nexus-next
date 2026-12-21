@@ -1290,4 +1290,10 @@
 - 新增准入拒绝记连通性事件 `relay.admission.denied`（`nexus doctor --events` / 管理端 events 可见）；`MemberRelay::spawn/shutdown` 维护 serving，`Admission::denials()` 经 `Transport::member_relay_admission()` 透出。
 - 诚实边界：设备间 `Diagnostics` 协议未改，远端诊断暂不含成员中继准入统计（在提供成员中继的设备本机 `relay ls` 或查其 events）。
 
+### R267 连接配置 revision 到位回执（F18）
+- 状态：已实现（纯 CLI 聚合，复用已有的远程诊断；未改 wire/runtime；单测 1 项 PASS，cargo test/check PASS。见 [需求与验收](docs/feature-points/config-revision-receipts.md)）
+- `nexus status --all --revisions`：以本机 `config_revision` 为基准，逐设备显示已应用的配置 revision，滞后设备标 `⚠ revision`；`--json` 顶层加 `baseline_revision`、每行加 `revision`。
+- 离线或读不到诊断的设备显示 `-`，不误判为滞后；不加 `--revisions` 时 `status --all` 行为与输出完全不变。
+- 诚实边界：revision 是设备自述的已应用签名配置版本，不是逐条 `relay add` 的确认回执；改动间隔很短时只看到最终版本。
+
 
