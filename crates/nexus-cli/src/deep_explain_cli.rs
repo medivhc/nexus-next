@@ -98,7 +98,7 @@ pub async fn run_deep_explain<C: Ctl, K: Sink>(
         })
         .collect();
 
-    let links = deep_link::associate(&[nexus.clone()], &engine_hits, 5000);
+    let links = deep_link::associate(std::slice::from_ref(&nexus), &engine_hits, 5000);
     let link = &links[0];
 
     if json {
