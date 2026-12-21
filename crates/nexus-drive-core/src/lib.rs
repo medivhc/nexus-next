@@ -154,6 +154,104 @@ pub mod chunk {
     }
 }
 
+/// 可交付内容的来源。来源只描述“从哪里取”，不改变 Workspace 的内容身份。
+pub mod delivery {
+    use super::Hash;
+    use serde::{Deserialize, Serialize};
+    use std::collections::BTreeMap;
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum SourceKind {
+        Http,
+        Workspace,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Source {
+        pub kind: SourceKind,
+        pub locator: String,
+        /// 只有声明的内容哈希一致时，来源才允许进入竞速池。
+        pub content: Hash,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct FilePlan {
+        pub path: String,
+        pub content: Hash,
+        pub sources: Vec<Source>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct DirectoryPlan {
+        pub files: Vec<FilePlan>,
+        pub already_present: Vec<String>,
+    }
+
+    /// 为一个快照文件筛选可竞速的来源，并拒绝内容身份不一致的来源。
+    pub fn plan_file(path: impl Into<String>, content: Hash, sources: impl IntoIterator<Item = Source>) -> FilePlan {
+        let sources = sources.into_iter().filter(|s| s.content == content).collect();
+        FilePlan { path: path.into(), content, sources }
+    }
+
+    /// 按目标快照清单生成增量交付计划；目标已有同哈希文件时不再传输。
+    pub fn plan_directory<I, J>(desired: I, present: &BTreeMap<String, Hash>, sources: J) -> DirectoryPlan
+    where
+        I: IntoIterator<Item = (String, Hash)>,
+        J: IntoIterator<Item = (String, Vec<Source>)>,
+    {
+        let source_map: BTreeMap<_, _> = sources.into_iter().collect();
+        let mut files = Vec::new();
+        let mut already_present = Vec::new();
+        for (path, content) in desired {
+            if present.get(&path) == Some(&content) {
+                already_present.push(path);
+            } else {
+                files.push(plan_file(path.clone(), content, source_map.get(&path).cloned().unwrap_or_default()));
+            }
+        }
+        DirectoryPlan { files, already_present }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn only_same_content_enters_race_pool() {
+            let wanted = Hash::of(b"wanted");
+            let other = Hash::of(b"other");
+            let plan = plan_file(
+                "bin/app",
+                wanted,
+                [
+                    Source { kind: SourceKind::Http, locator: "https://a/app".into(), content: wanted },
+                    Source { kind: SourceKind::Workspace, locator: "ws:/bin/app".into(), content: wanted },
+                    Source { kind: SourceKind::Http, locator: "https://bad/app".into(), content: other },
+                ],
+            );
+            assert_eq!(plan.sources.len(), 2);
+            assert!(plan.sources.iter().any(|s| s.kind == SourceKind::Http));
+            assert!(plan.sources.iter().any(|s| s.kind == SourceKind::Workspace));
+        }
+
+        #[test]
+        fn directory_plan_only_transfers_missing_or_changed_files() {
+            let old = Hash::of(b"old");
+            let new = Hash::of(b"new");
+            let mut present = BTreeMap::new();
+            present.insert("keep.txt".into(), old);
+            let plan = plan_directory(
+                vec![("keep.txt".into(), old), ("change.txt".into(), new)],
+                &present,
+                vec![("change.txt".into(), vec![Source { kind: SourceKind::Http, locator: "https://a/change".into(), content: new }])],
+            );
+            assert_eq!(plan.already_present, vec!["keep.txt"]);
+            assert_eq!(plan.files.len(), 1);
+            assert_eq!(plan.files[0].path, "change.txt");
+        }
+    }
+}
+
 /// 文件清单里的一块。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChunkRef {

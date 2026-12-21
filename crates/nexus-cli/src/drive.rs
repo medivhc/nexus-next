@@ -7,6 +7,10 @@ use serde_json::{json, Value};
 use std::path::Path;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
+#[cfg(target_os = "linux")]
+#[path = "drive_delivery.rs"]
+mod delivery;
+
 #[derive(Subcommand, Debug)]
 pub enum DriveCmd {
     /// 创建一个空的工作区
@@ -96,6 +100,23 @@ pub enum DriveCmd {
         dir: String,
         /// 放到工作区的哪里，例如 work:/ 或 work:/vendor/x
         dest: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 把指定提交里的工作区目录交付到本地专用目录（Linux）
+    Deliver {
+        /// <工作区>:/<目录>
+        path: String,
+        dest: std::path::PathBuf,
+        /// 要交付的完整提交号
+        #[arg(long)]
+        at: String,
+        /// 现有交付目录对应的完整提交号（增量更新时指定）
+        #[arg(long)]
+        from: Option<String>,
+        /// JSON 文件：按快照相对路径列出可选的 HTTP 或 Workspace 来源
+        #[arg(long)]
+        sources: Option<std::path::PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -289,6 +310,25 @@ async fn put<C: Ctl, R: AsyncRead + Unpin>(ctl: &C, path: &str, exec: bool, mut 
 pub(crate) async fn run<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &DriveCmd, ctl: &C, stdin: &mut R, sink: &mut K) -> i32 {
     let (result, json) = match cmd {
         DriveCmd::Cat { path, at, offset, length } => return cat(ctl, path, at.clone(), *offset, *length, sink).await,
+        #[cfg(target_os = "linux")]
+        DriveCmd::Deliver { path, dest, at, from, sources, json } => {
+            return match delivery::deliver(ctl, path, dest, at, from.as_deref(), sources.as_deref()).await {
+                Ok(report) => {
+                    let text = if *json {
+                        let mut value = serde_json::to_value(&report).expect("交付报告可序列化");
+                        value["schema"] = json!(JSON_SCHEMA);
+                        doc(value)
+                    } else {
+                        report.summary()
+                    };
+                    sink.out(text.as_bytes());
+                    0
+                }
+                Err(f) => f.report(sink),
+            };
+        }
+        #[cfg(not(target_os = "linux"))]
+        DriveCmd::Deliver { .. } => return fail(sink, crate::EXIT_USAGE, "usage", "目录交付只在 Linux 上运行"),
         DriveCmd::Mount { .. } => return fail(sink, crate::EXIT_USAGE, "usage", "挂载只能在真实设备上运行（Linux）"),
         DriveCmd::Import { dir, dest, json } => match import(ctl, dir, dest).await {
             Ok((files, bytes)) => {
@@ -393,6 +433,9 @@ fn render(r: &DriveResponse, json: bool) -> String {
                     let mut v = json!({ "name": e.name, "kind": e.kind, "size": e.size, "exec": e.exec });
                     if let Some(t) = &e.target {
                         v["target"] = json!(t);
+                    }
+                    if let Some(content) = e.content {
+                        v["content"] = json!(nexus_drive_core::Hash(content).to_string());
                     }
                     v
                 })
