@@ -1265,3 +1265,9 @@
 - `nexus exec` 超时时，文本模式提示"可试 nexus ssh <节点> 进入常驻会话排查（长任务建议用 sandbox_exec_async / --script）"，JSON 模式在输出对象增加 `hint` 字段。
 - 提高 F11 救援通道（nexus ssh 常驻会话）的发现性：agent 超时后不再只知道"被杀了"，而是知道下一步怎么排查。JSON 模式不在 stderr 重复输出提示。
 - 诚实边界：提示是引导性的，不保证 ssh 一定可达（daemon 全灭且无隧道仍需其他手段）；不改超时判定本身（F12② 属另一需求）。
+
+### R264 policy validate 与策略 JSON 错误指路（F13①②）
+- 状态：已实现（纯 CLI；未改 wire/runtime/规则执行；单测 6 项 PASS，cargo check PASS。见 [需求与验收](docs/feature-points/policy-validate.md)）
+- 新增 `nexus policy validate <文件|-> [--json]`：本地校验远程管理策略 JSON，输出规模摘要或带修正建议的错误（退出码 107），不连接节点。
+- `nexus manage preview/apply` 等策略解析失败时附带修正提示（如 `domain 应为 Domain`、`{"exit":…}` → `{"Exit":…}`、`action` 的 `{"route":{"Exit":"home"}}` / `"bypass_capture"` 写法）。
+- `validate` 额外拒绝无法识别的字段（serde 默认忽略），避免拼错字段名后配置静默失效。未发布独立 JSON Schema 文件（F13③）。
