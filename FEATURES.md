@@ -1266,8 +1266,15 @@
 - 提高 F11 救援通道（nexus ssh 常驻会话）的发现性：agent 超时后不再只知道"被杀了"，而是知道下一步怎么排查。JSON 模式不在 stderr 重复输出提示。
 - 诚实边界：提示是引导性的，不保证 ssh 一定可达（daemon 全灭且无隧道仍需其他手段）；不改超时判定本身（F12② 属另一需求）。
 
+### R263 ssh-config --install：一键写入 ~/.ssh/config（F11②）
+- 状态：已实现（纯 CLI；未改 wire/runtime/规则执行；单测 4 项 PASS，cargo check PASS。见 [需求与验收](docs/feature-points/ssh-config-install.md)）
+- `nexus ssh-config --install`：把 Nexus 的 `Host *.nexus` 配置块写入 `~/.ssh/config`。已有 Nexus 段则跳过（幂等）；原文件非空时先备份为 `config.nexus-bak`；Unix 下目录 0700、文件 0600；写临时文件再 rename。
+- 不加 `--install` 时行为不变：仍只打印配置块到 stdout（可 `>> ~/.ssh/config` 手工追加）。
+- 配套 F11 救援通道发现性（③已由 R262 exec 超时提示覆盖）：不用再手动复制粘贴 `ssh-config` 输出。
+
 ### R266 成员中继准入拒绝可见：last_denied 透出（F6③）
 - 状态：已实现（wire 仅新增本机控制通道请求/回应；未改设备间协议；单测 3 项 PASS，cargo check PASS。见 [需求与验收](docs/feature-points/relay-admission-observability.md)）
 - `nexus relay ls` 追加本机成员中继准入统计：已拒绝次数与最近一次拒绝的端点/原因；`--json` 增加 `member_relay: { serving, denied, last_denied }`。
 - 新增准入拒绝记连通性事件 `relay.admission.denied`（`nexus doctor --events` / 管理端 events 可见）；`MemberRelay::spawn/shutdown` 维护 serving，`Admission::denials()` 经 `Transport::member_relay_admission()` 透出。
 - 诚实边界：设备间 `Diagnostics` 协议未改，远端诊断暂不含成员中继准入统计（在提供成员中继的设备本机 `relay ls` 或查其 events）。
+
