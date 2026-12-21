@@ -286,6 +286,8 @@ fn main() {
             }
             Cmd::ProxyEngine { cmd } => nexus_cli::run_proxy_engine(&data_dir, cmd, &mut Terminal).await,
             Cmd::Policy { cmd: nexus_cli::PolicyCmd::Validate { file, json } } => {
+                nexus_cli::policy_validate::run_file(file, *json, &mut Terminal)
+            }
             Cmd::SshConfig { install } => {
                 let exe = std::env::current_exe().unwrap_or_else(|_| "nexus".into());
                 let dir = std::fs::canonicalize(&data_dir).unwrap_or(data_dir.clone());
