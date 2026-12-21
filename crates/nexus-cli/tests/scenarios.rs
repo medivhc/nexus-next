@@ -55,7 +55,14 @@ scenario! {
         assert_eq!(out.code, 0, "stderr: {}", out.stderr);
         assert_eq!(out.stderr, "");
         let v = json(&out.stdout);
-        assert_eq!(keys(&v), LOCAL_STATUS_KEYS, "--json 的结构发生了变化；如果是有意的，请递增 JSON_SCHEMA");
+        let mut expected = LOCAL_STATUS_KEYS.to_vec();
+        // R250 adds an optional local-only field. The simulator has no exit-record directory.
+        if w.is_real() {
+            expected.push("last_exit");
+            expected.sort_unstable();
+            assert_eq!(v.get("last_exit"), Some(&Value::Null), "首次运行不应有退出记录");
+        }
+        assert_eq!(keys(&v), expected, "--json 的结构发生了变化；如果不兼容，请递增 JSON_SCHEMA");
         assert_eq!(v["schema"], 3);
         assert_eq!(v["name"], "laptop");
         assert_eq!(v["online"], true);
