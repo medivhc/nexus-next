@@ -9,7 +9,7 @@ use nexus_core_proto::connectivity::{
 };
 use nexus_wire::connectivity::{
     ConnectivityCtl, ConnectivityCtlResponse, ConnectivityDiagnostics, ConnectivityEvent, ConnectivityRequest,
-    ConnectivityResponse, PeerConnectivity, ProbeReport, ProbeStep, ReachabilityView, RelayAddSpec, RelayStatusInfo,
+    ConnectivityResponse, MemberRelayAdmission, PeerConnectivity, ProbeReport, ProbeStep, ReachabilityView, RelayAddSpec, RelayStatusInfo,
     RendezvousAddSpec, RendezvousStatusInfo, TransitReport, TransitSessionInfo,
 };
 use std::collections::{BTreeSet, HashSet, VecDeque};
@@ -56,6 +56,8 @@ pub(crate) struct ConnectivityState {
     peer_paths: HashMap<NodeId, &'static str>,
     transit_denied: u64,
     last_denial: Option<String>,
+    /// 已经记过事件的成员中继准入拒绝次数（R266）。
+    relay_admission_seen: u64,
     reachability: Option<SignedReachability>,
     /// 本机经哪台设备转接到哪台设备（发起方）。
     pub routes: HashMap<NodeId, NodeId>,
@@ -291,6 +293,7 @@ impl<T: Transport, S: System> Node<T, S> {
             "transit.requested" => "transit.requested",
             "transit.established" => "transit.established",
             "transit.denied" => "transit.denied",
+            "relay.admission.denied" => "relay.admission.denied",
             "path.changed" => "path.changed",
             "config.applied" => "config.applied",
             "config.revision.conflict" => "config.revision.conflict",
@@ -550,6 +553,14 @@ impl<T: Transport, S: System> Node<T, S> {
     fn observe_connectivity(&self) -> bool {
         for e in self.transport.take_events() {
             self.record_connectivity_event(e.kind, e.node, e.path, e.candidate, e.result, e.detail);
+        }
+        let admission = self.transport.member_relay_admission();
+        let admission_detail = {
+            let mut st = self.connectivity.borrow_mut();
+            new_relay_admission_detail(&mut st.relay_admission_seen, &admission)
+        };
+        if let Some(detail) = admission_detail {
+            self.record_connectivity_event("relay.admission.denied", None, Some("relay"), None, "denied", Some(detail));
         }
         let runtime = self.transport.relay_runtime();
         let home: BTreeSet<String> = runtime.iter().filter(|r| r.home && r.connected).map(|r| r.url.clone()).collect();
@@ -1534,6 +1545,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 ok(ConnectivityCtlResponse::Changed { revision, pushed, unreachable, probe: None })
             }
             ConnectivityCtl::RelayList => ok(ConnectivityCtlResponse::Relays(self.relay_status_list())),
+            ConnectivityCtl::MemberRelayStatus => ok(ConnectivityCtlResponse::MemberRelay(self.transport.member_relay_admission())),
             ConnectivityCtl::RelayProbe { target } => {
                 let cfg = self.connectivity_config();
                 let cand = cfg.as_ref().and_then(|c| c.relay(&target).cloned());
@@ -1801,6 +1813,19 @@ pub(crate) fn relay_dialable(c: &RelayCandidate, local_v4: &[[u8; 4]]) -> Option
     None
 }
 
+/// 成员中继准入拒绝有新增时返回事件 detail（R266，F6③）。`seen` 记录上次的拒绝次数。
+fn new_relay_admission_detail(seen: &mut u64, admission: &MemberRelayAdmission) -> Option<String> {
+    if admission.denied <= *seen {
+        return None;
+    }
+    let delta = admission.denied - *seen;
+    *seen = admission.denied;
+    Some(match &admission.last_denied {
+        Some(last) => format!("本机成员中继拒绝 {delta} 次，最近：{last}"),
+        None => format!("本机成员中继拒绝 {delta} 次"),
+    })
+}
+
 #[allow(dead_code)]
 fn _assert_servers(_: TransitServers) {}
 
@@ -1997,5 +2022,33 @@ mod tests {
         let merged = merge_relay_status(Vec::new(), &[runtime("https://signal.example/", true, Some(0))], None, &probes);
         assert_eq!(merged.len(), 1);
         assert_eq!((merged[0].priority, merged[0].source.as_str()), (0, "cli"));
+    }
+}
+
+#[cfg(test)]
+mod relay_admission_tests {
+    use super::*;
+
+    // covers: R266
+    #[test]
+    fn admission_denials_emit_once_per_new_rejection() {
+        let mut seen = 0;
+        let first = MemberRelayAdmission {
+            serving: true,
+            denied: 2,
+            last_denied: Some("abcd1234：不是本网络名册里的设备：成员中继不提供匿名转发".into()),
+        };
+        let detail = new_relay_admission_detail(&mut seen, &first).expect("新增拒绝应产生事件");
+        assert!(detail.contains("拒绝 2 次") && detail.contains("不是本网络名册里的设备"), "{detail}");
+        assert_eq!(seen, 2);
+        assert!(new_relay_admission_detail(&mut seen, &first).is_none(), "没有新增不应重复记事件");
+        let second = MemberRelayAdmission {
+            serving: true,
+            denied: 3,
+            last_denied: Some("abcd1234：超过每台设备 8 条中继连接的上限".into()),
+        };
+        let detail = new_relay_admission_detail(&mut seen, &second).expect("第二次新增应产生事件");
+        assert!(detail.contains("拒绝 1 次") && detail.contains("中继连接的上限"), "{detail}");
+        assert_eq!(seen, 3);
     }
 }

@@ -1612,6 +1612,7 @@ fn connectivity_json(resp: ConnectivityCtlResponse, read_at: Option<u64>) -> Res
             Ok(value)
         }
         ConnectivityCtlResponse::Relays(relays) => Ok(json!({ "relays": relays, "readAt": read_at })),
+        ConnectivityCtlResponse::MemberRelay(admission) => Ok(json!({ "member_relay": admission, "readAt": read_at })),
         ConnectivityCtlResponse::Rendezvous(rendezvous) => Ok(json!({ "rendezvous": rendezvous, "readAt": read_at })),
         ConnectivityCtlResponse::Probe(probe) => Ok(json!({ "probe": probe })),
         ConnectivityCtlResponse::Changed { revision, pushed, unreachable, probe } => Ok(json!({

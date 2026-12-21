@@ -1284,4 +1284,10 @@
 - `--json` 错误对象保留 `error`/`message`，新增 `stage` 与 `hint`；退出码不变。
 - 诚实边界：按 daemon 返回的错误码/文案归类，不二次探测；短码「过期/已用/输错」同为记录不存在，合并为 `code_expired`。
 
+### R266 成员中继准入拒绝可见：last_denied 透出（F6③）
+- 状态：已实现（wire 仅新增本机控制通道请求/回应；未改设备间协议；单测 3 项 PASS，cargo check PASS。见 [需求与验收](docs/feature-points/relay-admission-observability.md)）
+- `nexus relay ls` 追加本机成员中继准入统计：已拒绝次数与最近一次拒绝的端点/原因；`--json` 增加 `member_relay: { serving, denied, last_denied }`。
+- 新增准入拒绝记连通性事件 `relay.admission.denied`（`nexus doctor --events` / 管理端 events 可见）；`MemberRelay::spawn/shutdown` 维护 serving，`Admission::denials()` 经 `Transport::member_relay_admission()` 透出。
+- 诚实边界：设备间 `Diagnostics` 协议未改，远端诊断暂不含成员中继准入统计（在提供成员中继的设备本机 `relay ls` 或查其 events）。
+
 
