@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run all existing simulated CLI scenarios in one opt-in libtest target."""
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -47,9 +48,12 @@ def check_suite_membership():
 def run(stage, suffix, capture=False):
     tick = time.monotonic()
     log = OUT / (stage + ".log")
+    # The bundled, unoptimized CLI scenarios need more stack than libtest's default.
+    # Scope the increase to test execution, leaving builds and production unchanged.
+    env = {**os.environ, "RUST_MIN_STACK": str(8 * 1024 * 1024)} if stage == "bundle_execution" else None
     with log.open("w") as output:
         result = subprocess.run([*BASE, *suffix], cwd=ROOT, stdout=output,
-                                stderr=subprocess.STDOUT, check=False)
+                                stderr=subprocess.STDOUT, check=False, env=env)
     elapsed = time.monotonic() - tick
     print("CI_L2_FAST " + json.dumps({"step": stage, "elapsed_s": round(elapsed, 3),
                                         "status": result.returncode}), flush=True)
