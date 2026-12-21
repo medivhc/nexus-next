@@ -620,7 +620,11 @@ pub enum Cmd {
     ///
     /// 用法：nexus ssh-config >> ~/.ssh/config，之后 ssh home.nexus、scp f home.nexus:/tmp/、
     /// git clone home.nexus:/path/repo 都能用，不需要任何密钥。交互式登录进入常驻会话 main。
-    SshConfig,
+    SshConfig {
+        /// 一键写入 ~/.ssh/config（R263）：已有 Nexus 段则跳过（幂等）；原文件非空时先备份
+        #[arg(long)]
+        install: bool,
+    },
     /// 终端会话的持有进程（M7.2），由常驻程序启动，不直接运行
     #[command(hide = true)]
     SessionHold {
@@ -2467,7 +2471,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             };
         }
         Cmd::Mcp => return mcp(ctl, stdin, sink).await,
-        Cmd::SshConfig | Cmd::SshProxy { .. } | Cmd::SessionHold { .. } | Cmd::ProtocolVersion | Cmd::Ui { .. } | Cmd::Web { cmd: WebCmd::Serve { .. } } => {
+        Cmd::SshConfig { .. } | Cmd::SshProxy { .. } | Cmd::SessionHold { .. } | Cmd::ProtocolVersion | Cmd::Ui { .. } | Cmd::Web { cmd: WebCmd::Serve { .. } } => {
             return fail(sink, EXIT_USAGE, "usage", "这条命令只能由 nexus 程序直接运行")
         }
         Cmd::Agent { cmd: AgentCmd::Issue { label, grants, asks, signs, ttl, json, .. } } => {
@@ -7005,8 +7009,172 @@ fn read_unified_input(file: &std::path::Path) -> Result<nexus_net_core::import::
     })
 }
 
+/// R263（F11②）：生成写入 ~/.ssh/config 的 Nexus 配置块（与 `nexus ssh-config` 打印内容一致）。
+pub fn ssh_config_block(exe: &std::path::Path, data_dir: &std::path::Path) -> String {
+    format!(
+        "\n# Nexus：ssh <设备名>.nexus（由 nexus ssh-config 生成）\n\
+         Host *.nexus\n\
+         \x20   ProxyCommand \"{exe}\" --data-dir \"{dir}\" ssh-proxy %h\n\
+         \x20   UserKnownHostsFile \"{dir}/ssh_known_hosts\"\n\
+         \x20   StrictHostKeyChecking accept-new\n\
+         \x20   LogLevel ERROR\n",
+        exe = exe.display(),
+        dir = data_dir.display(),
+    )
+}
+
+/// R263：已有 ssh config 内容里是否已经包含 Nexus 段。
+pub fn ssh_config_installed(existing: &str) -> bool {
+    existing.contains("Host *.nexus") && existing.contains("ssh-proxy")
+}
+
+/// R263：把 Nexus 配置块幂等并入已有 config 内容；返回 (合并结果, 是否发生变化)。
+pub fn merge_ssh_config(existing: &str, block: &str) -> (String, bool) {
+    if ssh_config_installed(existing) {
+        return (existing.to_string(), false);
+    }
+    let block = block.trim_start_matches('\n');
+    if existing.trim().is_empty() {
+        return (block.to_string(), true);
+    }
+    let mut out = existing.to_string();
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push('\n');
+    out.push_str(block);
+    (out, true)
+}
+
+/// R263：~/.ssh/config 路径（HOME；Windows 用 USERPROFILE）。
+pub fn ssh_config_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|h| std::path::PathBuf::from(h).join(".ssh").join("config"))
+}
+
+/// R263：把 Nexus 配置块幂等写入指定 ssh config 文件。
+/// - 已含 Nexus 段 → 不改动，返回 (false, None)
+/// - 原文件非空 → 先备份为 <配置>.nexus-bak
+/// - 写临时文件再 rename（Unix 下 0600）
+pub fn install_ssh_config_at(
+    path: &std::path::Path,
+    block: &str,
+) -> std::io::Result<(bool, Option<std::path::PathBuf>)> {
+    let existing = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    let (merged, changed) = merge_ssh_config(&existing, block);
+    if !changed {
+        return Ok((false, None));
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let backup = if existing.is_empty() {
+        None
+    } else {
+        let b = path.with_extension("nexus-bak");
+        std::fs::write(&b, &existing)?;
+        Some(b)
+    };
+    let tmp = path.with_extension("nexus-tmp");
+    std::fs::write(&tmp, &merged)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok((true, backup))
+}
+
 #[cfg(test)]
 mod tests {
+    // covers: R263
+    #[test]
+    fn ssh_config_block_contains_expected_entries() {
+        let b = super::ssh_config_block(
+            std::path::Path::new("/usr/bin/nexus"),
+            std::path::Path::new("/home/u/.local/share/nexus"),
+        );
+        assert!(b.contains("Host *.nexus"));
+        assert!(b.contains("ProxyCommand \"/usr/bin/nexus\" --data-dir \"/home/u/.local/share/nexus\" ssh-proxy %h"), "{b}");
+        assert!(b.contains("UserKnownHostsFile \"/home/u/.local/share/nexus/ssh_known_hosts\""), "{b}");
+    }
+
+    // covers: R263
+    #[test]
+    fn ssh_config_merge_is_idempotent() {
+        let block = super::ssh_config_block(
+            std::path::Path::new("/usr/bin/nexus"),
+            std::path::Path::new("/data/nexus"),
+        );
+        let (m1, c1) = super::merge_ssh_config("", &block);
+        assert!(c1);
+        assert!(m1.starts_with("# Nexus"), "{m1}");
+        let (m2, c2) = super::merge_ssh_config(&m1, &block);
+        assert!(!c2, "已有 Nexus 段时不应再改");
+        assert_eq!(m1, m2);
+    }
+
+    // covers: R263
+    #[test]
+    fn ssh_config_merge_keeps_existing_content() {
+        let block = super::ssh_config_block(
+            std::path::Path::new("/usr/bin/nexus"),
+            std::path::Path::new("/data/nexus"),
+        );
+        let existing = "Host foo\n  HostName 1.2.3.4\n";
+        let (merged, changed) = super::merge_ssh_config(existing, &block);
+        assert!(changed);
+        assert!(merged.starts_with("Host foo"), "{merged}");
+        assert!(merged.contains("Host *.nexus"));
+        assert!(super::ssh_config_installed(&merged));
+    }
+
+    // covers: R263
+    #[test]
+    fn install_ssh_config_at_is_idempotent_and_backs_up() {
+        let dir = std::env::temp_dir().join(format!("nexus-ssh-config-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("config");
+        let block = super::ssh_config_block(
+            std::path::Path::new("/usr/bin/nexus"),
+            std::path::Path::new("/data/nexus"),
+        );
+
+        // 第一次：创建
+        let (changed, backup) = super::install_ssh_config_at(&path, &block).unwrap();
+        assert!(changed);
+        assert!(backup.is_none());
+        assert!(std::fs::read_to_string(&path).unwrap().contains("Host *.nexus"));
+
+        // 第二次：幂等
+        let (changed, backup) = super::install_ssh_config_at(&path, &block).unwrap();
+        assert!(!changed);
+        assert!(backup.is_none());
+
+        // 已有其它配置：备份后追加
+        std::fs::write(&path, "Host old\n  HostName 10.0.0.1\n").unwrap();
+        let (changed, backup) = super::install_ssh_config_at(&path, &block).unwrap();
+        assert!(changed);
+        let bak = backup.expect("应备份原文件");
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), "Host old\n  HostName 10.0.0.1\n");
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(after.starts_with("Host old"));
+        assert!(after.contains("Host *.nexus"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // covers: R262
     #[test]
     fn exec_timeout_hint_mentions_ssh_and_async() {
