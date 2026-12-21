@@ -286,22 +286,38 @@ fn main() {
             }
             Cmd::ProxyEngine { cmd } => nexus_cli::run_proxy_engine(&data_dir, cmd, &mut Terminal).await,
             Cmd::Policy { cmd: nexus_cli::PolicyCmd::Validate { file, json } } => {
-                nexus_cli::policy_validate::run_file(file, *json, &mut Terminal)
-            }
-            Cmd::SshConfig => {
+            Cmd::SshConfig { install } => {
                 let exe = std::env::current_exe().unwrap_or_else(|_| "nexus".into());
                 let dir = std::fs::canonicalize(&data_dir).unwrap_or(data_dir.clone());
-                print!(
-                    "\n# Nexus：ssh <设备名>.nexus（由 nexus ssh-config 生成）\n\
-                     Host *.nexus\n\
-                     \x20   ProxyCommand \"{exe}\" --data-dir \"{dir}\" ssh-proxy %h\n\
-                     \x20   UserKnownHostsFile \"{dir}/ssh_known_hosts\"\n\
-                     \x20   StrictHostKeyChecking accept-new\n\
-                     \x20   LogLevel ERROR\n",
-                    exe = exe.display(),
-                    dir = dir.display(),
-                );
-                0
+                let block = nexus_cli::ssh_config_block(&exe, &dir);
+                if !install {
+                    print!("{block}");
+                    0
+                } else {
+                    match nexus_cli::ssh_config_path() {
+                        None => {
+                            eprintln!("找不到 HOME/USERPROFILE，无法定位 ~/.ssh/config");
+                            1
+                        }
+                        Some(path) => match nexus_cli::install_ssh_config_at(&path, &block) {
+                            Ok((true, backup)) => {
+                                println!("已写入 {}", path.display());
+                                if let Some(b) = backup {
+                                    println!("原文件已备份到 {}", b.display());
+                                }
+                                0
+                            }
+                            Ok((false, _)) => {
+                                println!("{} 已包含 Nexus 配置，未改动", path.display());
+                                0
+                            }
+                            Err(e) => {
+                                eprintln!("写入 {} 失败：{e}", path.display());
+                                1
+                            }
+                        },
+                    }
+                }
             }
             #[cfg(target_os = "linux")]
             Cmd::Drive { cmd: nexus_cli::drive::DriveCmd::Mount { path, dir, record } } => {
