@@ -1361,6 +1361,12 @@ impl Transport for IrohTransport {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn member_relay_admission(&self) -> nexus_wire::connectivity::MemberRelayAdmission {
+        let (denied, last_denied) = self.admission.denials();
+        nexus_wire::connectivity::MemberRelayAdmission { serving: self.admission.serving(), denied, last_denied }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     async fn probe_relay(&self, url: &str, probe_seeds: [[u8; 32]; 2]) -> nexus_fabric::EndpointProbe {
         pool::probe_relay(url, probe_seeds, &load_extra_ca_roots(), self.egress_proxy.as_ref()).await
     }
