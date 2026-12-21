@@ -647,6 +647,9 @@ pub enum Cmd {
         /// 全网健康一屏：每设备一行（版本/在线/路径/告警），与 node 互斥（R257/F17）
         #[arg(long, conflicts_with = "node")]
         all: bool,
+        /// 聚合连接配置 revision 到位表（R267/F18）：只在 --all 下有效，滞后设备标 ⚠ revision
+        #[arg(long, requires = "all")]
+        revisions: bool,
         /// 以 JSON 输出
         #[arg(long)]
         json: bool,
@@ -2042,8 +2045,8 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             return exec(ctl, CtlRequest::Exec { node: node.clone(), spec }, *json, stdin, sink).await;
         }
         Cmd::LastExit { all, json } => return last_exit_cmd(ctl, *all, *json, sink),
-        Cmd::Status { node: None, all: true, json } => return status_all::run(ctl, *json, sink).await,
-        Cmd::Status { node: None, all: false, json } => (CtlRequest::Status, *json),
+        Cmd::Status { node: None, all: true, json, revisions } => return status_all::run(ctl, *revisions, *json, sink).await,
+        Cmd::Status { node: None, all: false, json, .. } => (CtlRequest::Status, *json),
         Cmd::Doctor { node: None, events: None, bundle, json } => {
             return doctor::run_with(ctl, *json, bundle.as_deref(), sink).await
         }
@@ -2117,7 +2120,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             };
             (CtlRequest::Interfaces { set }, *json)
         }
-        Cmd::Status { node: Some(n), all: _, json } => (CtlRequest::RemoteStatus { node: n.clone() }, *json),
+        Cmd::Status { node: Some(n), all: _, json, .. } => (CtlRequest::RemoteStatus { node: n.clone() }, *json),
         // 这里是非交互的入口（交互式见 run_recovery_interactive）：抄写校验必须显式跳过（R144）。
         Cmd::Init { skip_recovery_check: false, .. }
         | Cmd::RotateRoot { skip_recovery_check: false, .. }
@@ -4911,7 +4914,7 @@ async fn mcp_call<C: Ctl>(ctl: &C, name: &str, args: &Value) -> (Value, bool) {
 
     let cmd = match name {
         "nexus_ls" => Cmd::Ls { node: None, json: true },
-        "nexus_status" => Cmd::Status { node: text("node"), all: false, json: true },
+        "nexus_status" => Cmd::Status { node: text("node"), all: false, revisions: false, json: true },
         "nexus_last_exit" => Cmd::LastExit { all: flag("all"), json: true },
         "nexus_services" => match text("node") {
             Some(node) => Cmd::Ls { node: Some(node), json: true },

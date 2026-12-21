@@ -1265,3 +1265,9 @@
 - `nexus exec` 超时时，文本模式提示"可试 nexus ssh <节点> 进入常驻会话排查（长任务建议用 sandbox_exec_async / --script）"，JSON 模式在输出对象增加 `hint` 字段。
 - 提高 F11 救援通道（nexus ssh 常驻会话）的发现性：agent 超时后不再只知道"被杀了"，而是知道下一步怎么排查。JSON 模式不在 stderr 重复输出提示。
 - 诚实边界：提示是引导性的，不保证 ssh 一定可达（daemon 全灭且无隧道仍需其他手段）；不改超时判定本身（F12② 属另一需求）。
+
+### R267 连接配置 revision 到位回执（F18）
+- 状态：已实现（纯 CLI 聚合，复用已有的远程诊断；未改 wire/runtime；单测 1 项 PASS，cargo test/check PASS。见 [需求与验收](docs/feature-points/config-revision-receipts.md)）
+- `nexus status --all --revisions`：以本机 `config_revision` 为基准，逐设备显示已应用的配置 revision，滞后设备标 `⚠ revision`；`--json` 顶层加 `baseline_revision`、每行加 `revision`。
+- 离线或读不到诊断的设备显示 `-`，不误判为滞后；不加 `--revisions` 时 `status --all` 行为与输出完全不变。
+- 诚实边界：revision 是设备自述的已应用签名配置版本，不是逐条 `relay add` 的确认回执；改动间隔很短时只看到最终版本。

@@ -1511,6 +1511,7 @@ nexus manage hits phone                 # 远程看另一台设备的命中（�
 ```sh laptop
 nexus doctor --node laptop
 nexus doctor --events 20
+nexus status --all --revisions     # 连接配置 revision 到位表，滞后设备标 ⚠ revision
 nexus relay ls
 nexus rendezvous ls
 nexus transit status
@@ -1518,6 +1519,8 @@ nexus gateway
 ```
 
 `doctor --node <设备>` 也可以读别的设备（需要管理设备或管理诊断权限）：中继候选分已配置、可拨号、当前活跃和最近失败，到每台设备的路径都给出归因和证据，证据不足时说「证据不足」。
+
+`nexus status --all --revisions` 以本机当前 revision 为基准聚合各设备已应用的连接配置 revision：一致的到位，落后的标 `⚠ revision`（`--json` 里是 `baseline_revision` 与每行的 `revision`）；离线或读不到诊断的设备显示 `-`，不算滞后。不加 `--revisions` 时 `status --all` 不会额外请求远程诊断。
 
 管理设备维护网络的中继和碰头服务候选，修改后由根密钥签名下发给所有设备；`add` 先探测，探测失败的不入池：
 
