@@ -206,6 +206,23 @@ fn machine_id() -> Result<String, String> {
 pub const DEFAULT_TRANSIT_UDP: std::net::SocketAddr =
     std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 34342);
 
+/// 成员中继的默认监听地址（R129）；cli 的 `--relay-bind` 默认值与它保持一致。
+pub const DEFAULT_RELAY_BIND: std::net::SocketAddr =
+    std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 3340);
+
+/// R269 / F7: 端口冲突时是否允许换空闲端口。只有用默认地址（没显式指定，或显式写了默认值）
+/// 才自动换；显式指定别的地址端口被占用时报错指路，避免悄悄换到用户没预期的端口。
+fn relay_bind_fallback_allowed(bind: std::net::SocketAddr) -> bool {
+    bind == DEFAULT_RELAY_BIND
+}
+
+/// R269 / F7: 端口被占用且不允许换端口时的错误文案，引导用户用 `--relay-bind`。
+fn relay_bind_conflict_hint(bind: std::net::SocketAddr, err: &str) -> String {
+    format!(
+        "成员中继端口 {bind} 被占用（{err}）；同机锚点默认也用 3340。用 --relay-bind <地址:端口> 指定空闲端口，例如 --relay-bind 0.0.0.0:3341"
+    )
+}
+
 /// `daemon` 的连通性韧性参数（R127–R135）。
 #[derive(Clone, Debug, Default)]
 pub struct MeshOptions {
@@ -307,7 +324,24 @@ async fn run_inner(
     let _member_relay = match mesh.serve_relay {
         None => None,
         Some(bind) => {
-            let relay = nexus_fabric_iroh::pool::MemberRelay::spawn(bind, transport.admission()).await?;
+            // R269 / F7: 默认端口被同机锚点/其他进程占用时换空闲端口并打印实际地址；
+            // 显式 --relay-bind 的端口被占用则报错指路，不悄悄换端口。
+            let relay = match nexus_fabric_iroh::pool::MemberRelay::spawn(bind, transport.admission()).await {
+                Ok(r) => r,
+                Err(e) if relay_bind_fallback_allowed(bind) => {
+                    let any = std::net::SocketAddr::new(bind.ip(), 0);
+                    match nexus_fabric_iroh::pool::MemberRelay::spawn(any, transport.admission()).await {
+                        Ok(r) => {
+                            eprintln!("nexus daemon: 成员中继默认端口 {bind} 被占用，已换到空闲端口");
+                            r
+                        }
+                        Err(e2) => {
+                            return Err(io::Error::new(e2.kind(), relay_bind_conflict_hint(bind, &format!("{e}；{e2}"))));
+                        }
+                    }
+                }
+                Err(e) => return Err(io::Error::new(e.kind(), relay_bind_conflict_hint(bind, &e.to_string()))),
+            };
             if let Some(addr) = relay.addr() {
                 eprintln!("nexus daemon: 成员中继在 http://{addr}（只准入名册成员；用 nexus relay add --served-by 加入候选池）");
                 member_relay_addr = Some(addr.to_string());
@@ -1136,5 +1170,27 @@ mod mix_tests {
         assert_eq!(parse_rendezvous(&strings(&["disabled", "disabled"])).unwrap(), Some((None, Vec::new())));
         assert!(parse_rendezvous(&strings(&["disabled", "default"])).is_err());
         assert!(parse_rendezvous(&strings(&["https://pkarr.example", "disabled"])).is_err());
+    }
+}
+
+#[cfg(test)]
+mod relay_bind_tests {
+    // covers: R269
+    use super::*;
+
+    #[test]
+    fn default_bind_falls_back_explicit_bind_reports() {
+        // 默认地址允许换端口；显式指定别的地址端口被占用时指路。
+        assert!(relay_bind_fallback_allowed(DEFAULT_RELAY_BIND));
+        let explicit = std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 3340);
+        assert!(!relay_bind_fallback_allowed(explicit));
+    }
+
+    #[test]
+    fn conflict_hint_points_to_relay_bind() {
+        let hint = relay_bind_conflict_hint(DEFAULT_RELAY_BIND, "Address already in use (os error 98)");
+        assert!(hint.contains("被占用") && hint.contains("--relay-bind"), "{hint}");
+        assert!(hint.contains("3341"), "{hint}");
+        assert!(hint.contains("同机锚点"), "{hint}");
     }
 }
