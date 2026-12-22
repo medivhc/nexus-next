@@ -9,7 +9,7 @@ use clap::{Subcommand, ValueEnum};
 use nexus_net_core::route::{audit_rules, AuditKind, Matcher, Outbound, Rule};
 use nexus_wire::management::{
     Activation, EventLevel, ManagedRequest, ManagedResponse, ManagedState, PolicyOperationStatus, PolicyPreview,
-    PolicySnapshot, PolicySource, StateView, MAX_POLICY_BYTES,
+    PolicySnapshot, PolicySource, ProxyEngineObservation, StateView, MAX_POLICY_BYTES,
 };
 use nexus_wire::{CtlRequest, CtlResponse};
 use serde_json::{json, Value};
@@ -225,6 +225,8 @@ pub enum View {
     Exits,
     /// 常驻程序启动参数与待重启标记（R154）
     Runtime,
+    /// 代理引擎运行状态、模式、规则数与选中节点（R271 / F22③）
+    Proxy,
 }
 
 impl From<View> for StateView {
@@ -239,6 +241,7 @@ impl From<View> for StateView {
             View::Services => Self::Services,
             View::Exits => Self::Exits,
             View::Runtime => Self::Runtime,
+            View::Proxy => Self::Proxy,
         }
     }
 }
@@ -363,6 +366,9 @@ pub(super) async fn run<C: Ctl, K: Sink>(cmd: &ManageCmd, json_output: bool, ctl
         ManageCmd::Status if !json_output => return status_text(ctl, sink).await,
         ManageCmd::State { node, view: View::Runtime, .. } if !json_output => {
             return runtime_text(node, cmd, ctl, sink).await;
+        }
+        ManageCmd::State { node, view: View::Proxy, .. } if !json_output => {
+            return proxy_text(node, cmd, ctl, sink).await;
         }
         ManageCmd::Hits { node, .. } if !json_output => {
             return hits_text(node, cmd, ctl, sink).await;
@@ -1073,6 +1079,108 @@ async fn runtime_text<C: Ctl, K: Sink>(node: &str, cmd: &ManageCmd, ctl: &C, sin
     0
 }
 
+/// `nexus manage state --view proxy` 的纯文本渲染（R271/F22③），便于单测固定输出。
+fn proxy_state_text(
+    node: &str,
+    proxy: Option<&ProxyEngineObservation>,
+    unavailable: Option<&str>,
+) -> String {
+    let Some(p) = proxy else {
+        return format!(
+            "{node} 没有代理引擎状态可看：{}\n",
+            unavailable.unwrap_or("目标没有说明原因")
+        );
+    };
+    let engine = if p.running {
+        "运行中"
+    } else if p.enabled {
+        "已启用但未运行"
+    } else {
+        "未启用"
+    };
+    let mut text = format!("{node} 的代理引擎：{engine}（落盘状态 {}）\n", p.state);
+
+    match p.mode.as_deref() {
+        Some(mode) => {
+            let label = match mode {
+                "rule" => "rule（按规则分流）",
+                "global" => "global（全部走选中节点）",
+                "direct" => "direct（全部直连）",
+                other => other,
+            };
+            text.push_str(&format!("生效模式：{label}；规则 {} 条\n", p.rule_count));
+            if mode == "rule" && !p.has_rules {
+                text.push_str(
+                    "  注意：订阅没有 rules 段，rule 模式下可能没有任何流量被匹配（应回退 global 或补规则）。\n",
+                );
+            }
+        }
+        None => text.push_str("生效模式：未知（旧订阅缓存未记录模式，重新导入订阅后可见）\n"),
+    }
+
+    let subscription = p.subscription_name.as_deref().filter(|name| !name.is_empty()).unwrap_or("无");
+    text.push_str(&format!("订阅：{subscription}\n"));
+
+    if p.selections.is_empty() {
+        let reason = if p.running {
+            "本地控制面超时或未返回策略组"
+        } else {
+            "引擎未运行"
+        };
+        text.push_str(&format!("选中节点：暂不可读（{reason}；来源 {}）\n", p.selections_source));
+    } else {
+        text.push_str("选中节点：\n");
+        for selection in &p.selections {
+            let kind = if selection.kind.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", selection.kind)
+            };
+            text.push_str(&format!("  {} → {}{kind}\n", selection.group, selection.node));
+        }
+    }
+
+    if p.restart_count > 0 {
+        text.push_str(&format!("重启次数：{}\n", p.restart_count));
+    }
+    if let Some(started_at_ms) = p.started_at_ms {
+        text.push_str(&format!("本次启动：{}\n", crate::local_time(started_at_ms)));
+    }
+    if let Some(updated_at_ms) = p.updated_at_ms {
+        text.push_str(&format!("订阅更新：{}\n", crate::local_time(updated_at_ms)));
+    }
+    if let Some(error) = p.last_error.as_deref().filter(|e| !e.is_empty()) {
+        text.push_str(&format!("最近错误：{error}\n"));
+    }
+    text
+}
+
+/// `nexus manage state --view proxy` 远程请求与输出（R271/F22③）。
+async fn proxy_text<C: Ctl, K: Sink>(node: &str, cmd: &ManageCmd, ctl: &C, sink: &mut K) -> i32 {
+    let request = match cmd.request() {
+        Ok(r) => r,
+        Err(e) => return fail(sink, EXIT_INVALID_INPUT, e.code, &e.message),
+    };
+    let (proxy, unavailable) = match ask(ctl, request).await {
+        Ok(CtlResponse::Managed(ManagedResponse::State(ManagedState::Proxy {
+            proxy,
+            unavailable,
+            ..
+        }))) => (proxy, unavailable),
+        Ok(_) => {
+            return fail(
+                sink,
+                EXIT_INTERNAL,
+                "unsupported_response",
+                "目标没有返回代理引擎状态（目标版本可能较旧，需升级到支持 proxy 视图的版本）",
+            )
+        }
+        Err(f) => return fail_with(sink, f),
+    };
+    sink.out(proxy_state_text(node, proxy.as_ref(), unavailable.as_deref()).as_bytes());
+    0
+}
+
 #[cfg(test)]
 mod tests {
     // covers: R124, R125
@@ -1129,5 +1237,82 @@ mod tests {
         let ambiguous = select_rule(&rules, "b.example").err().unwrap();
         assert_eq!(ambiguous.kind, "rule_ambiguous");
         assert!(ambiguous.message.contains("3、4"), "{}", ambiguous.message);
+    }
+
+    // covers: R271
+    #[test]
+    fn proxy_view_request_and_text_render_diagnostics() {
+        let cmd = ManageCmd::State {
+            node: "boxd-l1".into(),
+            view: View::Proxy,
+            limit: 50,
+            cursor: None,
+        };
+        assert!(matches!(
+            cmd.request().unwrap(),
+            CtlRequest::ManagedNode {
+                request: ManagedRequest::GetState { view: StateView::Proxy, .. },
+                ..
+            }
+        ));
+
+        let observation = ProxyEngineObservation {
+            enabled: true,
+            running: true,
+            state: "running".into(),
+            mode: Some("global".into()),
+            has_rules: false,
+            rule_count: 0,
+            subscription_name: Some("demo-sub".into()),
+            selections: vec![nexus_wire::management::ProxySelection {
+                group: "GLOBAL".into(),
+                node: "hk-01".into(),
+                kind: "Selector".into(),
+            }],
+            selections_source: "controller".into(),
+            restart_count: 2,
+            started_at_ms: Some(1_797_000_000_000),
+            updated_at_ms: None,
+            last_error: Some("新订阅应用失败，保留旧配置运行".into()),
+        };
+        let text = proxy_state_text("boxd-l1", Some(&observation), None);
+        assert!(text.contains("boxd-l1 的代理引擎：运行中"));
+        assert!(text.contains("global"));
+        assert!(text.contains("规则 0 条"));
+        assert!(text.contains("demo-sub"));
+        assert!(text.contains("GLOBAL → hk-01 [Selector]"));
+        assert!(text.contains("重启次数：2"));
+        assert!(text.contains("新订阅应用失败"));
+
+        // rule 模式但无 rules 段时必须显式提示 F22① 的丢流量风险。
+        let broken = ProxyEngineObservation {
+            enabled: true,
+            running: true,
+            state: "running".into(),
+            mode: Some("rule".into()),
+            has_rules: false,
+            rule_count: 0,
+            selections_source: "controller".into(),
+            ..Default::default()
+        };
+        let warn = proxy_state_text("phone", Some(&broken), None);
+        assert!(warn.contains("没有 rules 段"));
+
+        // 引擎停止时选中节点不可读，但不报错。
+        let stopped = ProxyEngineObservation {
+            enabled: false,
+            running: false,
+            state: "stopped".into(),
+            selections_source: "unavailable".into(),
+            ..Default::default()
+        };
+        let stopped_text = proxy_state_text("phone", Some(&stopped), None);
+        assert!(stopped_text.contains("未启用"));
+        assert!(stopped_text.contains("选中节点：暂不可读"));
+
+        // 未注入提供者（如 Android 应用内运行时）显示不可用原因。
+        let unavailable = proxy_state_text("phone", None, Some("Android 应用内运行时不读取状态文件"));
+        assert!(unavailable.contains("没有代理引擎状态可看"));
+        assert!(unavailable.contains("Android"));
     }
 }

@@ -565,6 +565,113 @@ pub fn status(data_dir: &Path) -> EngineStatusView {
     }
 }
 
+/// R271/F22③：组装远程 `manage state --view proxy` 的脱敏观察快照。
+///
+/// 选中节点只在引擎确实运行、且本地控制面在短超时内响应时采集；引擎停止、控制面超时
+/// 或平台不支持时 `selections` 为空、`selections_source = "unavailable"`，不因此让整个
+/// 状态请求失败。错误文本先经 [`redact_remote_error`] 去除 URL 凭据。
+pub async fn remote_observation(
+    data_dir: &Path,
+) -> nexus_wire::management::ProxyEngineObservation {
+    use nexus_wire::management::{ProxyEngineObservation, ProxySelection};
+
+    let view = status(data_dir);
+    let mut selections = Vec::new();
+    let mut selections_source = "unavailable".to_string();
+    if view.running {
+        let groups =
+            tokio::time::timeout(std::time::Duration::from_secs(2), list_groups(data_dir)).await;
+        if let Ok(Ok(groups)) = groups {
+            selections = groups
+                .into_iter()
+                .filter_map(|group| {
+                    group.now.map(|node| ProxySelection {
+                        group: group.name,
+                        node,
+                        kind: group.kind,
+                    })
+                })
+                .take(32)
+                .collect();
+            selections_source = "controller".to_string();
+        }
+    }
+    ProxyEngineObservation {
+        enabled: view.enabled,
+        running: view.running,
+        state: if view.state.is_empty() { "stopped".to_string() } else { view.state },
+        mode: view.mode,
+        has_rules: view.has_rules,
+        rule_count: view.rule_count,
+        subscription_name: view.subscription_name,
+        selections,
+        selections_source,
+        restart_count: view.restart_count,
+        started_at_ms: view.started_at_ms,
+        updated_at_ms: view.updated_at_ms,
+        last_error: view.last_error.map(|error| redact_remote_error(&error)),
+    }
+}
+
+/// 远程诊断错误文本脱敏（R271）：订阅导入/引擎错误里可能直接带出带 token 的订阅 URL
+/// （userinfo 或 `?token=` query）。去掉 http(s) URL 的 userinfo、query 与 fragment，
+/// 并按字符截断，避免管理端远程读取时把订阅凭据带离目标。
+pub(crate) fn redact_remote_error(raw: &str) -> String {
+    const MAX_CHARS: usize = 500;
+
+    fn sanitize_url_token(token: &str) -> String {
+        let Some((scheme, rest)) = token.split_once("://") else {
+            return token.to_string();
+        };
+        if !matches!(scheme, "http" | "https") {
+            return token.to_string();
+        }
+        let (authority, tail) = match rest.find('/') {
+            Some(i) => (&rest[..i], &rest[i..]),
+            None => (rest, ""),
+        };
+        // userinfo 以最后一个 `@` 为界（权威段里 `@` 只可能是 userinfo 分隔符）。
+        let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+        let path = tail
+            .find(|c| c == '?' || c == '#')
+            .map_or(tail, |cut| &tail[..cut]);
+        format!("{scheme}://{host}{path}")
+    }
+
+    let mut out = String::with_capacity(raw.len().min(MAX_CHARS * 2));
+    let mut cursor = 0usize;
+    while cursor < raw.len() {
+        let tail = &raw[cursor..];
+        let next_http = tail.find("http://");
+        let next_https = tail.find("https://");
+        let relative = match (next_http, next_https) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let Some(relative) = relative else {
+            out.push_str(tail);
+            break;
+        };
+        let start = cursor + relative;
+        out.push_str(&raw[cursor..start]);
+        let url_tail = &raw[start..];
+        let end = url_tail
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`'))
+            .unwrap_or(url_tail.len());
+        out.push_str(&sanitize_url_token(&url_tail[..end]));
+        cursor = start + end;
+    }
+
+    if out.chars().count() > MAX_CHARS {
+        let truncated: String = out.chars().take(MAX_CHARS).collect();
+        format!("{truncated}…")
+    } else {
+        out
+    }
+}
+
 /// 验证并保存一份 Clash/Mihomo YAML 订阅（仅清洗校验通过后才覆盖缓存；默认拒绝空订阅覆盖已有有效配置）。
 pub fn import_subscription_yaml(
     data_dir: &Path,
@@ -3926,5 +4033,47 @@ rules:
         let secret_msg = diagnose_engine_exit("exit status: 1", "ERROR Bearer super_secret_token_123");
         assert!(!secret_msg.contains("super_secret_token_123"), "{secret_msg}");
         assert!(secret_msg.contains("下一步"), "{secret_msg}");
+    }
+}
+
+#[cfg(test)]
+mod r271_remote_observation_tests {
+    // covers: R271
+    use super::*;
+
+    #[test]
+    fn redacts_subscription_credentials_in_errors() {
+        let raw = "导入失败：Get \"https://user:secret-token@sub.example.com/api/v1?token=abc123&flag=1#frag\": dial error";
+        let out = redact_remote_error(raw);
+        assert!(!out.contains("secret-token"), "userinfo 必须去除：{out}");
+        assert!(!out.contains("abc123"), "query token 必须去除：{out}");
+        assert!(!out.contains("frag"), "fragment 必须去除：{out}");
+        assert!(out.contains("https://sub.example.com/api/v1"), "保留 scheme/host/path：{out}");
+        assert!(out.contains("dial error"), "保留错误上下文：{out}");
+
+        // 非 http(s) 文本与普通错误不受影响。
+        let plain = redact_remote_error("引擎退出：Address already in use");
+        assert_eq!(plain, "引擎退出：Address already in use");
+    }
+
+    #[test]
+    fn truncates_long_error_by_chars() {
+        let raw = "错".repeat(800);
+        let out = redact_remote_error(&raw);
+        assert!(out.chars().count() <= 501, "应截断到 500 字符加省略号");
+        assert!(out.ends_with('…'));
+    }
+
+    #[tokio::test]
+    async fn empty_data_dir_yields_safe_stopped_observation() {
+        let dir = tempfile::tempdir().unwrap();
+        let obs = remote_observation(dir.path()).await;
+        assert!(!obs.enabled);
+        assert!(!obs.running);
+        assert_eq!(obs.state, "stopped");
+        assert!(obs.selections.is_empty());
+        assert_eq!(obs.selections_source, "unavailable");
+        assert!(obs.last_error.is_none());
+        assert_eq!(obs.rule_count, 0);
     }
 }

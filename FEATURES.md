@@ -1310,3 +1310,10 @@
 - vendor `nexus_home_allowed` 同步收紧回退：local-only 地址在 `preferred` 显式包含它、或本 endpoint 实测（`measured`）非空且全部为 local-only 且它在 measured 中时允许（同进程多 endpoint 全局 preferred 覆写场景下 loopback 池内 failover 必须工作；非本机中继测到后的下一轮 report 立即拒绝切换）；`measured` 混合且它不在 `preferred` 时拒绝；`preferred` 为空时 measured 仅 loopback 允许、混合拒绝 loopback/unspecified 但允许非本机。仅 loopback 自有候选时保留 loopback 档，公共后备只在自有候选为空/全隔离时接管（R182）。
 - `nexus relay ls`（文本末尾提示与 `--json` 的 `loopback_home_notice`）和 `nexus doctor`（`relay_home` 警告）在只有 loopback 候选、或 home 实际落在 loopback 时明示：外部设备无法经此 home 到达本机，仅本机开发/测试可用。
 - 诚实边界：`--serve-relay` / `--anchor-dev` 提供中继、LAN 候选、R191 分档与故障转移、R268 告警语义不变；vendor 在优先集合全部未测到延迟时仍可能暂选其他已测非本机中继（沿用 R191「备份可暂当 home」语义）；未加方括号 IPv6 由 `RelayUrl` 上游拒绝，不进入候选集；真机和公网部署需另行验收。
+
+### R271 远程代理引擎状态视图（F22③）
+- 状态：已实现（协议 19.32：`StateView::Proxy`/`ManagedState::Proxy` 末尾追加；覆盖渲染/脱敏/空目录等用例，wire `proxy_state` 1 项、compat 2 项（含 19.32 fixture）、CLI `proxy` 过滤 25 项测试 PASS，runtime `cargo check -p nexus-runtime --tests` PASS，`tools/check.py` 218/218 与 `--self-test` PASS。见 [需求与验收](docs/feature-points/proxy-remote-state.md)）
+- `nexus manage state <node> --view proxy`（需 `read-diagnostics`）返回引擎运行状态、生效模式、规则数、订阅名、策略组选中节点、重启次数、启动/更新时间与最近错误；`--json` 输出同一结构。
+- runtime 不持有 data_dir，沿用 R190 注入模式由 daemon 提供异步状态读取；选中节点仅在引擎运行且本地控制面 2 秒内响应时采集，否则标记 `unavailable`，不拖垮整个状态请求。
+- 最近错误在离开目标前去除 http(s) URL 的 userinfo/query/fragment 并截断；不返回订阅地址、控制器 secret 与流量明细。
+- 诚实边界：选中节点依赖运行中引擎的本地控制面，停止态不解析 mihomo cache；Android 应用内运行时返回不可用说明（App 代理页展示属 F22②）；本需求不含远程切换/延迟探测，命中明细见 R190 `manage hits`。

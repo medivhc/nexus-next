@@ -1430,10 +1430,13 @@ nexus manage capabilities phone
 nexus manage state phone --view network
 nexus manage state phone --view applications
 nexus manage state phone --view flows
+nexus manage state phone --view proxy   # 代理引擎运行状态/模式/规则数/选中节点/最近错误（R271，需 read-diagnostics）
 nexus manage events phone
 nexus manage probe phone published-web
 nexus manage hits phone          # 订阅规则命中聚合与最近决策（R190，需 read-diagnostics）
 ```
+
+`--view proxy` 读取目标本机代理引擎的落盘状态：运行/停止、生效模式（`rule`/`global`/`direct`）、规则条数、订阅名、策略组当前选中节点、重启次数与最近错误；订阅 URL、控制器密钥等不带出目标，错误文本中的 URL 凭据与 query 会被脱敏。引擎未运行或本地控制面超时时选中节点显示为暂不可读，不影响其余字段；`--json` 返回结构化结果。旧版本目标不认识该视图，会回应版本较旧并提示升级目标。
 
 管理页的「跨节点管理」支持同一流程。节点往返、路径 RTT、服务建连和 HTTP 首字节时间分别显示。主动探测使用目标已经发布并配置检查的服务。日志可以按级别、模块、时间过滤并跟随后续记录。CLI 可用采样结果的 `next_cursor` 继续读取日志或新连接。
 

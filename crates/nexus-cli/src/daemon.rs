@@ -391,6 +391,7 @@ async fn run_inner(
     // R190：远程 `manage hits` 的数据提供者——runtime 不知道 data_dir，由 daemon 注入
     // 直读本机 proxy-engine/hits.json 快照的读取函数（同进程时为 supervisor 的最新数据）。
     let hits_dir = data_dir.to_path_buf();
+    let proxy_dir = data_dir.to_path_buf();
     let platform = platform
         .unwrap_or_else(|| {
             ManagedPlatform::new(
@@ -405,6 +406,11 @@ async fn run_inner(
         })
         .with_subscription_hits(move |limit| {
             crate::proxy_engine::subscription_hits_wire(&hits_dir, limit)
+        })
+        // R271/F22③：远程 `manage state --view proxy` 的本机状态提供者（含异步控制面查询）。
+        .with_proxy_status(move || {
+            let dir = proxy_dir.clone();
+            Box::pin(async move { crate::proxy_engine::remote_observation(&dir).await })
         });
     node.set_managed_platform(platform);
     node.reconcile_managed_capture_startup()
