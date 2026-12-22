@@ -1325,3 +1325,10 @@
 ### R272 Android 私有 Workspace 下载
 - 状态：已实现（固定提交私有下载；Linux 核心、Java 状态测试、x86_64 APK 构建及 AOSP 实际下载通过；不含跨进程恢复和多路径竞速。见 [需求与验收](docs/feature-points/android-workspace-download.md)）
 - Android 在用户授权网络的应用私有目录下载已提交的工作区文件或目录，校验完整后才显示可用；不覆盖旧任务。失败明确反馈。
+
+### R273 远程代理引擎状态视图（F22③）
+- 状态：已实现（协议 19.32：`StateView::Proxy`/`ManagedState::Proxy` 末尾追加；覆盖渲染/脱敏/空目录等用例，wire `proxy_state` 1 项、compat 2 项（含 19.32 fixture）、CLI `proxy` 过滤 25 项测试 PASS，runtime `cargo check -p nexus-runtime --tests` PASS，`tools/check.py` 218/218 与 `--self-test` PASS。见 [需求与验收](docs/feature-points/proxy-remote-state.md)）
+- `nexus manage state <node> --view proxy`（需 `read-diagnostics`）返回引擎运行状态、生效模式、规则数、订阅名、策略组选中节点、重启次数、启动/更新时间与最近错误；`--json` 输出同一结构。
+- runtime 不持有 data_dir，沿用 R190 注入模式由 daemon 提供异步状态读取；选中节点仅在引擎运行且本地控制面 2 秒内响应时采集，否则标记 `unavailable`，不拖垮整个状态请求。
+- 最近错误在离开目标前去除 http(s) URL 的 userinfo/query/fragment 并截断；不返回订阅地址、控制器 secret 与流量明细。
+- 诚实边界：选中节点依赖运行中引擎的本地控制面，停止态不解析 mihomo cache；Android 应用内运行时返回不可用说明（App 代理页展示属 F22②）；本需求不含远程切换/延迟探测，命中明细见 R190 `manage hits`。
