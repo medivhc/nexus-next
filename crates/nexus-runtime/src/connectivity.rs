@@ -58,6 +58,8 @@ pub(crate) struct ConnectivityState {
     last_denial: Option<String>,
     /// 已经记过事件的成员中继准入拒绝次数（R266）。
     relay_admission_seen: u64,
+    /// 当前 home 落在公共后备中继上的集合（R268/F5）：只在状态变化时告警。
+    unexpected_relay: BTreeSet<String>,
     reachability: Option<SignedReachability>,
     /// 本机经哪台设备转接到哪台设备（发起方）。
     pub routes: HashMap<NodeId, NodeId>,
@@ -294,6 +296,8 @@ impl<T: Transport, S: System> Node<T, S> {
             "transit.established" => "transit.established",
             "transit.denied" => "transit.denied",
             "relay.admission.denied" => "relay.admission.denied",
+            "relay.unexpected" => "relay.unexpected",
+            "relay.unexpected.recovered" => "relay.unexpected.recovered",
             "path.changed" => "path.changed",
             "config.applied" => "config.applied",
             "config.revision.conflict" => "config.revision.conflict",
@@ -569,6 +573,30 @@ impl<T: Transport, S: System> Node<T, S> {
             let st = self.connectivity.borrow();
             (st.home.clone(), st.unhealthy.clone())
         };
+        // R268 / F5: 存在自有中继池却用了公共后备中继（如 win 用上 EU 公共中继）→ 显式告警。
+        let unexpected_relay = unexpected_home_relays(&runtime);
+        let old_unexpected_relay = self.connectivity.borrow().unexpected_relay.clone();
+        for url in unexpected_relay.difference(&old_unexpected_relay) {
+            self.record_connectivity_event(
+                "relay.unexpected",
+                None,
+                Some("relay"),
+                Some(url.clone()),
+                "unexpected",
+                Some("当前 home 是公共后备中继，不在下发的自有中继池里；请检查私有中继健康或连接配置下发".into()),
+            );
+        }
+        for url in old_unexpected_relay.difference(&unexpected_relay) {
+            self.record_connectivity_event(
+                "relay.unexpected.recovered",
+                None,
+                Some("relay"),
+                Some(url.clone()),
+                "recovered",
+                None,
+            );
+        }
+        self.connectivity.borrow_mut().unexpected_relay = unexpected_relay;
         let home_changed = home != old_home && !home.is_empty() && !old_home.is_empty();
         if home != old_home && !home.is_empty() {
             self.record_connectivity_event(
@@ -2025,6 +2053,17 @@ mod tests {
     }
 }
 
+/// R268 / F5: 找出"非预期中继 home" —— 存在自有中继候选（启动参数/锚点或配置池），
+/// 但 home 却落在公共后备中继（iroh 官方 EU/NA/AP）上。纯公共模式（没有自有候选）
+/// 不告警，避免把正常部署误判为异常。只依赖传输层上报的 `fallback` 标记，不解析 URL。
+fn unexpected_home_relays(runtime: &[nexus_fabric::RelayRuntime]) -> BTreeSet<String> {
+    let has_own = runtime.iter().any(|r| !r.fallback && (r.fixed || r.priority.is_some()));
+    if !has_own {
+        return BTreeSet::new();
+    }
+    runtime.iter().filter(|r| r.home && r.fallback).map(|r| r.url.clone()).collect()
+}
+
 #[cfg(test)]
 mod relay_admission_tests {
     use super::*;
@@ -2050,5 +2089,42 @@ mod relay_admission_tests {
         let detail = new_relay_admission_detail(&mut seen, &second).expect("第二次新增应产生事件");
         assert!(detail.contains("拒绝 1 次") && detail.contains("中继连接的上限"), "{detail}");
         assert_eq!(seen, 3);
+    }
+}
+
+#[cfg(test)]
+mod unexpected_relay_tests {
+    // covers: R268
+    use super::*;
+
+    fn rt(url: &str, home: bool, fallback: bool, own: bool) -> nexus_fabric::RelayRuntime {
+        nexus_fabric::RelayRuntime {
+            url: url.into(),
+            home,
+            connected: true,
+            fallback,
+            fixed: own,
+            priority: own.then_some(0),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn unexpected_relay_detection() {
+        let own = rt("https://own.example/", false, false, true);
+        let public_home = rt("https://euw1.relay.iroh.network/", true, true, false);
+        // home 在公共后备中继，且存在自有池 → 告警
+        assert_eq!(
+            unexpected_home_relays(&[own.clone(), public_home.clone()]),
+            BTreeSet::from(["https://euw1.relay.iroh.network/".to_string()])
+        );
+        // home 在自有中继 → 无告警
+        let own_home = rt("https://own.example/", true, false, true);
+        assert!(unexpected_home_relays(&[own_home]).is_empty());
+        // 纯公共模式（无自有池）→ 不误报
+        assert!(unexpected_home_relays(&[public_home]).is_empty());
+        // 公共中继非 home → 无告警
+        let public_idle = rt("https://euw1.relay.iroh.network/", false, true, false);
+        assert!(unexpected_home_relays(&[own, public_idle]).is_empty());
     }
 }

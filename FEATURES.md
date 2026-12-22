@@ -1297,3 +1297,9 @@
 - 诚实边界：revision 是设备自述的已应用签名配置版本，不是逐条 `relay add` 的确认回执；改动间隔很短时只看到最终版本。
 
 
+
+### R268 成员走非预期中继显式告警（F5）
+- 状态：已实现（仅 runtime 事件；未改 wire/设备间协议；单测 1 项 PASS，cargo check PASS。见 [需求与验收](docs/feature-points/unexpected-relay-alert.md)）
+- 存在自有中继候选、但本机 home 落在公共后备中继（如 iroh EU 公共中继）上时，记连通性事件 `relay.unexpected`（Warning），切回自有中继记 `relay.unexpected.recovered`（Info）；`nexus doctor --events` 与管理端 events 可见。
+- 纯公共模式（无自有候选）不告警；用集合差集去重，只在状态变化时记事件。
+- 诚实边界：判定基于传输层 `fallback` 标记（iroh 官方 EU/NA/AP 公共中继），不识别第三方公共中继；远端诊断需管理设备或 manage-diagnostics 权限。
