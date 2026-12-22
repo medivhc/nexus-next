@@ -3210,7 +3210,7 @@ async fn fetch_url(initial: &str, user_agent: &str) -> Result<Vec<u8>, String> {
     Err("订阅重定向次数过多".into())
 }
 
-fn webpki_tls_config() -> Result<rustls::ClientConfig, String> {
+pub(crate) fn webpki_tls_config() -> Result<rustls::ClientConfig, String> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
@@ -3224,7 +3224,7 @@ fn webpki_tls_config() -> Result<rustls::ClientConfig, String> {
     Ok(cfg)
 }
 
-async fn exchange_http1<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+pub(crate) async fn exchange_http1<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     stream: S,
     request: Request<Full<Bytes>>,
     max_bytes: usize,
