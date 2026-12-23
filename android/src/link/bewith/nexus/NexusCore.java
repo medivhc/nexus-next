@@ -12,6 +12,8 @@ final class NexusCore {
      * 刷新一次。held 是上次返回的 JSON（没有时为空串），renew 要求换一个加入码，nowMs 是现在的时间。
      * 返回 {"state": "starting"|"joined"|"joining"|"failed", ...}，字段见 nexus_cli::app::Screen。
      */
+    /** 固定提交的 Workspace 只读下载；调用者使用后台线程、当前应用私有 dataDir 及独立任务号。 */
+    static native String nativeDriveDownload(String dataDir, String job, String path, String commit);
     static native String nativeScreen(String dataDir, String held, boolean renew, long nowMs);
     /** 离线核验 R122 原始邀请码；不入网、不联网、不保存凭据。 */
     static native String nativePreviewNetworkInvite(String invite);

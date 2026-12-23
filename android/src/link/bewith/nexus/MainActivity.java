@@ -1991,6 +1991,24 @@ public class MainActivity extends Activity {
             }
         });
         col.addView(pendingPolicyHome);
+
+        LinearLayout downloadCard = makeCard(col);
+        makeText(downloadCard, "workspace_download_heading", 17, true, COLOR_TEXT)
+            .setText("Workspace 文件交付");
+        makeText(downloadCard, "workspace_download_hint", 13, false, COLOR_MUTED)
+            .setText("将指定提交的文件或目录下载到当前网络的应用私有存储。");
+        Button workspaceDownload = new Button(this);
+        workspaceDownload.setAllCaps(false);
+        workspaceDownload.setText("下载 Workspace 文件或目录");
+        workspaceDownload.setContentDescription("workspace_download_open");
+        styleButton(workspaceDownload, COLOR_BG, COLOR_TEXT);
+        workspaceDownload.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                startActivity(new Intent(MainActivity.this, WorkspaceDownloadActivity.class));
+            }
+        });
+        downloadCard.addView(workspaceDownload);
+
         makeText(col, "m1_saved_heading", 13, true, COLOR_MUTED).setText("已保存网络");
         LinearLayout savedCard = makeCard(col);
         savedNetworkRows = new LinearLayout(this);

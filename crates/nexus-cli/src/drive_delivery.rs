@@ -1,26 +1,33 @@
-//! Deliver an immutable Drive snapshot into a dedicated Linux directory, without changing Drive state.
+//! Deliver an immutable Drive snapshot without changing Drive state.
 
 use super::{ask, Failure};
 use crate::{Ctl, EXIT_INTERNAL, EXIT_INVALID_INPUT};
 use nexus_drive_core::{
     chunk,
-    delivery::{plan_directory, Source, SourceKind},
     path::{valid_part, DrivePath},
     FileManifest, Hash,
 };
 use nexus_wire::{CtlRequest, CtlResponse, DriveRequest, DriveResponse};
+#[cfg(target_os = "linux")]
+use nexus_drive_core::delivery::{plan_directory, Source, SourceKind};
+#[cfg(target_os = "linux")]
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{self, Read},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
-    path::{Component, Path, PathBuf},
-    sync::Arc,
+    io,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    path::{Path, PathBuf},
     time::Duration,
 };
 
+#[cfg(target_os = "linux")]
+use std::{io::Read, os::unix::fs::{MetadataExt, PermissionsExt}, path::Component, sync::Arc};
+
 const MAX_FILE: u64 = 128 * 1024 * 1024;
+// Racing keeps two complete bodies in flight; leave larger files sequential.
+#[cfg(target_os = "linux")]
+const MAX_RACE_FILE: u64 = 16 * 1024 * 1024;
 
 // Allow 30s for connection/setup, plus one second for every partial 64 KiB.
 // At the 128 MiB maximum this is bounded at 34m38s per source.
@@ -64,6 +71,7 @@ async fn checked_attempt(
 struct File {
     content: Hash,
     size: u64,
+    #[cfg_attr(target_os = "android", allow(dead_code))]
     exec: bool,
 }
 
@@ -73,6 +81,7 @@ struct Snapshot {
     files: BTreeMap<String, File>,
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Kind {
@@ -80,6 +89,7 @@ enum Kind {
     Workspace,
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Alternate {
@@ -88,6 +98,7 @@ struct Alternate {
     content: String,
 }
 
+#[cfg(target_os = "linux")]
 #[derive(serde::Serialize)]
 pub(super) struct Report {
     snapshot: String,
@@ -96,6 +107,7 @@ pub(super) struct Report {
     transferred_bytes: u64,
 }
 
+#[cfg(target_os = "linux")]
 impl Report {
     pub(super) fn summary(&self) -> String {
         format!("已交付 {}：传输 {} 个文件（{} 字节），复用 {} 个文件\n",
@@ -138,6 +150,10 @@ async fn snapshot<C: Ctl>(ctl: &C, base: &DrivePath, commit: &str) -> Result<Sna
     let mut pending = vec![String::new()];
     while let Some(prefix) = pending.pop() {
         for e in entries(ctl, remote_path(base, &prefix), commit).await? {
+            #[cfg(target_os = "android")]
+            if out.files.len().saturating_add(out.dirs.len()) >= 10000 {
+                return Err(invalid("本版任务上限为 10000 条目"));
+            }
             if !valid_part(&e.name) {
                 return Err(invalid("工作区快照包含不安全的路径"));
             }
@@ -174,6 +190,7 @@ fn matches(bytes: &[u8], file: &File) -> bool {
     bytes.len() as u64 == file.size && identity(bytes) == file.content
 }
 
+#[cfg(target_os = "linux")]
 fn read_local(path: &Path, file: &File) -> Result<Vec<u8>, Failure> {
     let handle = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).map_err(local)?;
     let meta = handle.metadata().map_err(local)?;
@@ -188,6 +205,7 @@ fn read_local(path: &Path, file: &File) -> Result<Vec<u8>, Failure> {
     Ok(bytes)
 }
 
+#[cfg(target_os = "linux")]
 fn mount_id(path: &Path) -> Result<u64, Failure> {
     use rustix::fs::{statx, AtFlags, StatxFlags, CWD};
     let stat = statx(CWD, path, AtFlags::NO_AUTOMOUNT | AtFlags::SYMLINK_NOFOLLOW, StatxFlags::MNT_ID)
@@ -198,6 +216,7 @@ fn mount_id(path: &Path) -> Result<u64, Failure> {
     Ok(stat.stx_mnt_id)
 }
 
+#[cfg(target_os = "linux")]
 fn validate_old(dest: &Path, old: &Snapshot) -> Result<BTreeMap<String, Hash>, Failure> {
     let parent = dest.parent().expect("目标有上级目录");
     let mount = mount_id(parent)?;
@@ -233,6 +252,7 @@ fn validate_old(dest: &Path, old: &Snapshot) -> Result<BTreeMap<String, Hash>, F
     Ok(present)
 }
 
+#[cfg(target_os = "linux")]
 fn destination(path: &Path) -> Result<PathBuf, Failure> {
     let name = path.file_name().ok_or_else(|| invalid("请指定一个专用的交付目录"))?;
     if path.components().any(|part| matches!(part, Component::ParentDir)) {
@@ -249,6 +269,7 @@ fn destination(path: &Path) -> Result<PathBuf, Failure> {
     Ok(partial.join(name))
 }
 
+#[cfg(target_os = "linux")]
 fn dir_identity(dest: &Path) -> Result<Option<(u64, u64)>, Failure> {
     match fs::symlink_metadata(dest) {
         Ok(m) if m.is_dir() => Ok(Some((m.dev(), m.ino()))),
@@ -285,10 +306,40 @@ async fn workspace<C: Ctl>(ctl: &C, locator: &str, size: u64) -> Result<Vec<u8>,
     }
 }
 
+// Only the delivery HTTP client uses this cancellation guard. A losing race
+// must also shut down the Hyper connection driver (not just drop its body).
+#[cfg(target_os = "linux")]
+struct AbortDriver(tokio::task::AbortHandle);
+#[cfg(target_os = "linux")]
+impl Drop for AbortDriver {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn delivery_http1<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(
+    stream: S,
+    request: hyper::Request<http_body_util::Full<hyper::body::Bytes>>,
+    max: usize,
+) -> Result<Vec<u8>, String> {
+    use http_body_util::{BodyExt, Limited};
+    use hyper_util::rt::TokioIo;
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await.map_err(|e| e.to_string())?;
+    let driver = tokio::spawn(conn);
+    let _abort = AbortDriver(driver.abort_handle());
+    let resp = sender.send_request(request).await.map_err(|e| e.to_string())?;
+    let status = resp.status().as_u16();
+    let collected = Limited::new(resp.into_body(), max).collect().await.map_err(|e| e.to_string())?;
+    if status == 200 { Ok(collected.to_bytes().to_vec()) } else { Err(format!("HTTP {status}")) }
+}
+
+#[cfg(target_os = "linux")]
 async fn http(locator: &str, size: u64) -> Result<Vec<u8>, String> {
     use http_body_util::Full;
     use hyper::{body::Bytes, header, Request};
-    use crate::proxy_engine::{exchange_http1, webpki_tls_config};
+    use crate::proxy_engine::webpki_tls_config;
     let url = url::Url::parse(locator).map_err(|e| e.to_string())?;
     let scheme = url.scheme();
     if !matches!(scheme, "https" | "http") || !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
@@ -308,19 +359,70 @@ async fn http(locator: &str, size: u64) -> Result<Vec<u8>, String> {
     let request = Request::get(target).header(header::HOST, authority).body(Full::new(Bytes::new())).map_err(|e| e.to_string())?;
     let host = host.trim_matches(['[', ']']);
     let stream = tokio::net::TcpStream::connect((host, port)).await.map_err(|e| e.to_string())?;
-    let (status, _, bytes) = if scheme == "https" {
+    if scheme == "https" {
         let name = rustls_pki_types::ServerName::try_from(host.to_owned()).map_err(|e| e.to_string())?;
         let tls = tokio_rustls::TlsConnector::from(Arc::new(webpki_tls_config()?))
             .connect(name, stream).await.map_err(|e| e.to_string())?;
-        exchange_http1(tls, request, size as usize).await?
+        delivery_http1(tls, request, size as usize).await
     } else {
-        exchange_http1(stream, request, size as usize).await?
-    };
-    if status == 200 { Ok(bytes) } else { Err(format!("HTTP {status}")) }
+        delivery_http1(stream, request, size as usize).await
+    }
 }
 
+// An exact duplicate of the same kind and locator must not be attempted twice.
+// Keep the original order and avoid logging locators (they may be signed URLs).
+#[cfg(target_os = "linux")]
+fn unique_sources(sources: Vec<Source>) -> Vec<Source> {
+    let mut seen = BTreeSet::new();
+    sources.into_iter().filter(|source| {
+        let kind = if source.kind == SourceKind::Http { 0u8 } else { 1u8 };
+        seen.insert((kind, source.locator.clone()))
+    }).collect()
+}
+
+#[cfg(target_os = "linux")]
+fn can_race(race: bool, size: u64, first: &Source, second: &Source) -> bool {
+    race && size <= MAX_RACE_FILE && first.kind == SourceKind::Http && second.kind == SourceKind::Http
+}
+
+#[cfg(target_os = "linux")]
+async fn race_two(
+    first: impl std::future::Future<Output = Result<Vec<u8>, AttemptFailure>>,
+    second: impl std::future::Future<Output = Result<Vec<u8>, AttemptFailure>>,
+) -> Result<Vec<u8>, (AttemptFailure, AttemptFailure)> {
+    tokio::pin!(first, second);
+    tokio::select! {
+        a = &mut first => match a {
+            Ok(bytes) => Ok(bytes),
+            Err(a) => second.await.map_err(|b| (a, b)),
+        },
+        b = &mut second => match b {
+            Ok(bytes) => Ok(bytes),
+            Err(b) => first.await.map_err(|a| (a, b)),
+        },
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn attempt_source<C: Ctl>(ctl: &C, file: &File, source: &Source) -> Result<Vec<u8>, AttemptFailure> {
+    let attempt = async {
+        match source.kind {
+            SourceKind::Http => http(&source.locator, file.size).await.map_err(|_| AttemptFailure::Transport),
+            SourceKind::Workspace => workspace(ctl, &source.locator, file.size).await,
+        }
+    };
+    checked_attempt(file, source_deadline(file.size), attempt).await
+}
+
+#[cfg(target_os = "linux")]
+fn source_failure(index: usize, source: &Source, failure: AttemptFailure) -> String {
+    let kind = if source.kind == SourceKind::Http { "HTTP" } else { "Workspace" };
+    format!("#{} {kind}: {}", index + 1, failure.label())
+}
+
+#[cfg(target_os = "linux")]
 pub(super) async fn deliver<C: Ctl>(
-    ctl: &C, path: &str, dest: &Path, at: &str, from: Option<&str>, sources: Option<&Path>,
+    ctl: &C, path: &str, dest: &Path, at: &str, from: Option<&str>, sources: Option<&Path>, race: bool,
 ) -> Result<Report, Failure> {
     let base: DrivePath = path.parse().map_err(invalid)?;
     let dest = destination(dest)?;
@@ -385,24 +487,33 @@ pub(super) async fn deliver<C: Ctl>(
         let file = &desired.files[&file_plan.path];
         let mut accepted = None;
         let mut failures = Vec::new();
-        for (index, source) in file_plan.sources.into_iter().enumerate() {
-            let kind = match &source.kind { SourceKind::Http => "HTTP", SourceKind::Workspace => "Workspace" };
-            let attempt = async {
-                match source.kind {
-                    SourceKind::Http => http(&source.locator, file.size).await.map_err(|_| AttemptFailure::Transport),
-                    SourceKind::Workspace => workspace(ctl, &source.locator, file.size).await,
+        let sources = if race { unique_sources(file_plan.sources) } else { file_plan.sources };
+        let mut index = 0;
+        while let Some(source) = sources.get(index) {
+            // Only race adjacent HTTP sources. A daemon can prefetch all CAS
+            // chunks before answering Cat, so dropping a Workspace client's
+            // future is not sufficient to cancel that underlying transfer.
+            if let Some(second) = sources.get(index + 1).filter(|s| can_race(race, file.size, source, s)) {
+                match race_two(attempt_source(ctl, file, source), attempt_source(ctl, file, second)).await {
+                    Ok(bytes) => {
+                        accepted = Some(bytes);
+                        break;
+                    }
+                    Err((a, b)) => {
+                        failures.push(source_failure(index, source, a));
+                        failures.push(source_failure(index + 1, second, b));
+                    }
                 }
-            };
-            match checked_attempt(file, source_deadline(file.size), attempt).await {
-                Ok(bytes) => {
-                    accepted = Some(bytes);
-                    break;
+                index += 2;
+            } else {
+                match attempt_source(ctl, file, source).await {
+                    Ok(bytes) => {
+                        accepted = Some(bytes);
+                        break;
+                    }
+                    Err(failure) => failures.push(source_failure(index, source, failure)),
                 }
-                Err(failure) => {
-                    // Never expose the locator or underlying error, which may contain
-                    // a signed URL or private query parameters.
-                    failures.push(format!("#{} {kind}: {}", index + 1, failure.label()));
-                }
+                index += 1;
             }
         }
         let bytes = accepted.ok_or_else(|| invalid(format!(
@@ -428,9 +539,133 @@ pub(super) async fn deliver<C: Ctl>(
     Ok(Report { snapshot: at.to_owned(), transferred, reused: plan.already_present, transferred_bytes })
 }
 
+/** Download a fixed snapshot into an exclusive app-owned job directory.
+ * Only the existing Workspace control channel is used (never direct HTTP).
+ * The caller must supply its own canonical app-private root, not a remote path.
+ */
+pub(super) async fn private_download<C: Ctl>(
+    ctl: &C, root: &Path, job: &str, path: &str, at: &str,
+) -> Result<serde_json::Value, Failure> {
+    use std::io::Write;
+    if job.is_empty() || job.len() > 64 || !job.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return Err(invalid("下载任务号无效"));
+    }
+    pinned(at)?;
+    let mut base: DrivePath = path.parse().map_err(invalid)?;
+    let mut one = None;
+    if let Some(name) = base.parts.last().cloned() {
+        let mut parent = base.clone();
+        parent.parts.pop();
+        let entry = entries(ctl, parent.to_string(), at).await?
+            .into_iter().find(|e| e.name == name).ok_or_else(|| invalid("快照路径不存在"))?;
+        match entry.kind.as_str() {
+            "dir" => {}
+            "file" => {
+                if !valid_part(&name) { return Err(invalid("快照文件名无效")); }
+                let content = Hash(entry.content.ok_or_else(|| invalid("文件缺少内容标识"))?);
+                one = Some((name, File { content, size: entry.size, exec: entry.exec }));
+                base = parent;
+            }
+            _ => return Err(invalid("暂不支持符号链接及特殊文件")),
+        }
+    }
+    let desired = if let Some((name, file)) = one {
+        Snapshot { dirs: BTreeSet::new(), files: BTreeMap::from([(name, file)]) }
+    } else { snapshot(ctl, &base, at).await? };
+    let mut total = 0u64;
+    for file in desired.files.values() {
+        if file.size > MAX_FILE { return Err(invalid("本版单文件上限为 128 MiB")); }
+        total = total.checked_add(file.size).ok_or_else(|| invalid("大小溢出"))?;
+    }
+    if total > 512 * 1024 * 1024 || desired.files.len().saturating_add(desired.dirs.len()) > 10000 {
+        return Err(invalid("本版任务上限为 512 MiB / 10000 条目"));
+    }
+    let root = fs::canonicalize(root).map_err(local)?;
+    let root = root.join("downloads");
+    match fs::DirBuilder::new().mode(0o700).create(&root) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(local(e)),
+    }
+    if !fs::symlink_metadata(&root).map_err(local)?.is_dir() {
+        return Err(invalid("下载根目录不是普通目录"));
+    }
+    let owner = root.join(job);
+    fs::DirBuilder::new().mode(0o700).create(&owner).map_err(local)?;
+    struct Guard { path: PathBuf, committed: bool }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if !self.committed { let _ = fs::remove_dir_all(&self.path); }
+        }
+    }
+    let mut guard = Guard { path: owner.clone(), committed: false };
+    let stage = owner.join(".partial");
+    fs::DirBuilder::new().mode(0o700).create(&stage).map_err(local)?;
+    for rel in &desired.dirs {
+        fs::DirBuilder::new().mode(0o700).create(stage.join(rel)).map_err(local)?;
+    }
+    for (rel, file) in &desired.files {
+        let locator = format!("{}@{at}", remote_path(&base, rel));
+        let bytes = checked_attempt(file, source_deadline(file.size), workspace(ctl, &locator, file.size))
+            .await.map_err(|failure| invalid(format!("文件下载失败：{} ({})", rel, failure.label())))?;
+        let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+            .open(stage.join(rel)).map_err(local)?;
+        f.write_all(&bytes).map_err(local)?;
+        f.sync_all().map_err(local)?;
+    }
+    let result = owner.join("content");
+    fs::rename(&stage, &result).map_err(local)?;
+    guard.committed = true;
+    Ok(serde_json::json!({"ok": true, "snapshot": at, "job": job,
+        "files": desired.files.len(), "bytes": total, "path": result}))
+
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn racing_is_opt_in_small_http_only_and_deduplicated() {
+        let source = Source { kind: SourceKind::Http, locator: "http://test/a".into(), content: identity(b"x") };
+        let other = Source { locator: "http://test/b".into(), ..source.clone() };
+        let workspace = Source { kind: SourceKind::Workspace, ..source.clone() };
+        assert_eq!(unique_sources(vec![source.clone(), source.clone(), other.clone(), workspace.clone()]),
+            vec![source.clone(), other.clone(), workspace.clone()]);
+        assert!(can_race(true, MAX_RACE_FILE, &source, &other));
+        assert!(!can_race(false, 1, &source, &other));
+        assert!(!can_race(true, MAX_RACE_FILE + 1, &source, &other));
+        assert!(!can_race(true, 1, &source, &workspace));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn race_requires_verified_success_and_drops_loser() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct OnDrop<'a>(&'a AtomicBool);
+        impl Drop for OnDrop<'_> { fn drop(&mut self) { self.0.store(true, Ordering::SeqCst); } }
+        let expected = b"expected";
+        let file = File { content: identity(expected), size: expected.len() as u64, exec: false };
+        let budget = Duration::from_secs(1);
+        let answer = race_two(
+            checked_attempt(&file, budget, async { Ok(b"mismatch".to_vec()) }),
+            checked_attempt(&file, budget, async { Ok(expected.to_vec()) }),
+        ).await.unwrap();
+        assert_eq!(answer, expected.to_vec());
+        let dropped = AtomicBool::new(false);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let slow = async {
+            let _drop = OnDrop(&dropped);
+            tx.send(()).unwrap();
+            std::future::pending::<Result<Vec<u8>, AttemptFailure>>().await
+        };
+        let fast = async { rx.await.unwrap(); Ok(expected.to_vec()) };
+        assert_eq!(race_two(slow, fast).await.unwrap(), expected.to_vec());
+        assert!(dropped.load(Ordering::SeqCst));
+        assert_eq!(race_two(async { Err(AttemptFailure::Transport) }, async { Err(AttemptFailure::Integrity) }).await,
+            Err((AttemptFailure::Transport, AttemptFailure::Integrity)));
+    }
 
     #[test]
     fn source_budget_scales_but_is_bounded() {

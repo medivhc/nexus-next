@@ -1,0 +1,249 @@
+package link.bewith.nexus;
+
+import android.app.Activity;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.text.InputType;
+import android.view.View;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.concurrent.Executors;
+import org.json.JSONObject;
+
+/** Explicit pinned-snapshot download into the selected network's app-private data directory. */
+public final class WorkspaceDownloadActivity extends Activity {
+    private static final WorkspaceDownloadJob JOBS =
+        new WorkspaceDownloadJob(Executors.newSingleThreadExecutor());
+    private static final WorkspaceDownloadJob.Runner RUNNER = new WorkspaceDownloadJob.Runner() {
+        @Override public WorkspaceDownloadJob.Result run(WorkspaceDownloadJob.Request request) throws Exception {
+            return download(request);
+        }
+    };
+
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private NetworkProfiles.Selection selection;
+    private EditText path;
+    private EditText commit;
+    private Button start;
+    private TextView state;
+    private TextView detail;
+    private TextView jobId;
+    private ProgressBar progress;
+    private WorkspaceDownloadJob.Snapshot renderedJob;
+    private boolean rendered;
+    private final Runnable refresh = new Runnable() {
+        @Override public void run() {
+            render();
+            main.postDelayed(this, 250);
+        }
+    };
+
+    @Override protected void onCreate(Bundle saved) {
+        super.onCreate(saved);
+        try {
+            selection = activeSelection();
+        } catch (IOException error) {
+            Toast.makeText(this, "无法读取当前网络身份", Toast.LENGTH_LONG).show();
+            finish();
+            return;
+        }
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout column = new LinearLayout(this);
+        column.setOrientation(LinearLayout.VERTICAL);
+        column.setPadding(dp(16), dp(16), dp(16), dp(24));
+        scroll.addView(column);
+
+        TextView heading = addText(column, "Workspace 下载");
+        heading.setTextSize(24);
+        String name = selection.profile.networkName;
+        String device = selection.profile.deviceName;
+        TextView network = addText(column, "当前网络：" + (name.isEmpty() ? "已有网络" : name)
+                + (device.isEmpty() ? "" : "\n本机：" + device));
+        network.setContentDescription("workspace_download_network");
+        addText(column, "工作区及指定提交须已在当前网络同步。此操作不会自动 sync 或 commit。");
+        addText(column, "文件或目录路径（例如 demo:/folder）");
+        path = addInput(column, "workspace_download_path", "demo:/folder");
+        addText(column, "固定提交（完整的 64 位十六进制提交号）");
+        commit = addInput(column, "workspace_download_commit", "完整提交号");
+        start = new Button(this);
+        start.setAllCaps(false);
+        start.setText("开始下载");
+        start.setContentDescription("workspace_download_start");
+        start.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { submit(); }
+        });
+        column.addView(start);
+
+        addText(column, "当前网络最近一次下载");
+        progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progress.setIndeterminate(true);
+        progress.setContentDescription("workspace_download_progress");
+        column.addView(progress);
+        state = addText(column, "");
+        state.setTextSize(18);
+        state.setContentDescription("workspace_download_state");
+        addText(column, "任务号");
+        jobId = addText(column, "—");
+        jobId.setTextIsSelectable(true);
+        jobId.setContentDescription("workspace_download_job");
+        detail = addText(column, "");
+        detail.setContentDescription("workspace_download_detail");
+        addText(column, "下载到应用私有存储；此版不提供系统目录导出或文件浏览。离开页面后可继续查看本进程中的任务，应用进程结束后不会自动恢复。");
+        setContentView(scroll);
+
+        WorkspaceDownloadJob.Snapshot job = JOBS.snapshot();
+        if (job != null && job.request.belongsTo(selection.profile.id, selection.dataDir)) {
+            path.setText(job.request.path);
+            commit.setText(job.request.commit);
+        }
+        if (saved != null && selection.profile.id.equals(saved.getString("network_id"))) {
+            path.setText(saved.getString("path", path.getText().toString()));
+            commit.setText(saved.getString("commit", commit.getText().toString()));
+        }
+        render();
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        if (selection == null) return;
+        try {
+            if (!sameSelection(activeSelection())) throw new IOException("网络已切换");
+        } catch (IOException error) {
+            Toast.makeText(this, "当前网络已变更，请重新打开下载页", Toast.LENGTH_LONG).show();
+            finish();
+            return;
+        }
+        main.removeCallbacks(refresh);
+        main.post(refresh);
+    }
+
+    @Override protected void onPause() {
+        main.removeCallbacks(refresh);
+        super.onPause();
+    }
+
+    @Override protected void onSaveInstanceState(Bundle state) {
+        if (selection != null && path != null) {
+            state.putString("network_id", selection.profile.id);
+            state.putString("path", path.getText().toString());
+            state.putString("commit", commit.getText().toString());
+        }
+        super.onSaveInstanceState(state);
+    }
+
+    private NetworkProfiles.Selection activeSelection() throws IOException {
+        return new NetworkProfiles(getFilesDir().toPath()).activeSelection();
+    }
+
+    private boolean sameSelection(NetworkProfiles.Selection other) {
+        return selection.profile.id.equals(other.profile.id) && selection.dataDir.equals(other.dataDir);
+    }
+
+    private void submit() {
+        try {
+            NetworkProfiles.Selection current = activeSelection();
+            if (!sameSelection(current)) {
+                Toast.makeText(this, "当前网络已变更，请重新打开下载页", Toast.LENGTH_LONG).show();
+                finish();
+                return;
+            }
+            JOBS.start(current.profile.id, current.dataDir, path.getText().toString(),
+                commit.getText().toString(), RUNNER);
+            render();
+        } catch (IllegalArgumentException | IllegalStateException validation) {
+            Toast.makeText(this, validation.getMessage(), Toast.LENGTH_LONG).show();
+        } catch (IOException error) {
+            Toast.makeText(this, "无法读取当前网络身份", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    /** No Activity reference crosses onto the worker; it reads only the pinned request. */
+    private static WorkspaceDownloadJob.Result download(WorkspaceDownloadJob.Request request) throws Exception {
+        String raw = NexusCore.nativeDriveDownload(request.dataDir.toString(), request.jobId,
+                request.path, request.commit);
+        if (raw == null) return WorkspaceDownloadJob.Result.failed("未收到下载回执");
+        JSONObject receipt = new JSONObject(raw);
+        if (!Boolean.TRUE.equals(receipt.opt("ok"))) {
+            return WorkspaceDownloadJob.Result.failed(receipt.optString("error", "下载失败"));
+        }
+        // Require the native verified-and-published receipt for this exact job and snapshot.
+        Path expected = request.dataDir.toRealPath().resolve("downloads").resolve(request.jobId)
+                .resolve("content");
+        if (!request.jobId.equals(receipt.getString("job"))
+                || !request.commit.equals(receipt.getString("snapshot"))
+                || !expected.equals(Paths.get(receipt.getString("path")))
+                || !Files.isDirectory(expected, LinkOption.NOFOLLOW_LINKS)) {
+            return WorkspaceDownloadJob.Result.failed("下载回执与当前任务不一致");
+        }
+        return WorkspaceDownloadJob.Result.success(receipt.getLong("files"), receipt.getLong("bytes"));
+    }
+
+    private void render() {
+        if (selection == null || start == null) return;
+        WorkspaceDownloadJob.Snapshot job = JOBS.snapshot();
+        if (rendered && renderedJob == job) return;
+        rendered = true;
+        renderedJob = job;
+        boolean running = job != null && job.result.phase == WorkspaceDownloadJob.Phase.RUNNING;
+        boolean own = job != null && job.request.belongsTo(selection.profile.id, selection.dataDir);
+        path.setEnabled(!running);
+        commit.setEnabled(!running);
+        start.setEnabled(!running);
+        progress.setVisibility(running && own ? View.VISIBLE : View.GONE);
+        if (!own) {
+            state.setText("等待下载");
+            jobId.setText("—");
+            detail.setText(running ? "其他网络已有下载正在运行，请等待完成。" : "尚未提交本网络的下载任务。");
+            return;
+        }
+        jobId.setText(job.request.jobId);
+        String pinned = "路径：" + job.request.path + "\n提交：" + job.request.commit;
+        switch (job.result.phase) {
+        case RUNNING:
+            state.setText("正在下载并校验");
+            detail.setText(pinned + "\n完成校验前内容不会发布。");
+            break;
+        case SUCCEEDED:
+            state.setText("下载完成");
+            detail.setText(pinned + "\n已校验 " + job.result.files + " 个文件，"
+                    + job.result.bytes + " 字节。已写入应用私有存储。");
+            break;
+        default:
+            state.setText("下载失败");
+            detail.setText(pinned + "\n" + job.result.error + "\n可重新提交，将生成新任务号。");
+        }
+    }
+
+    private TextView addText(LinearLayout column, String text) {
+        TextView view = new TextView(this);
+        view.setText(text);
+        view.setPadding(0, dp(8), 0, dp(4));
+        column.addView(view);
+        return view;
+    }
+
+    private EditText addInput(LinearLayout column, String description, String hint) {
+        EditText field = new EditText(this);
+        field.setSingleLine(true);
+        field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        field.setContentDescription(description);
+        field.setHint(hint);
+        column.addView(field);
+        return field;
+    }
+
+    private int dp(int value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+}
