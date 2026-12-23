@@ -166,3 +166,47 @@ fn runtime_power_policy_switches_with_mode_and_keeps_desktop_default() {
     assert_eq!(node.power_policy().mode, nexus_net_core::power::PowerMode::Balanced);
     assert_eq!(node.power_policy().transit_auto_period_ms, 30_000);
 }
+
+#[tokio::test]
+async fn set_power_mode_validates_agent_certificate_and_local_shell_still_passes() {
+    use nexus_core_proto::authz::AgentCert;
+    use nexus_net_core::power::PowerMode;
+    use nexus_wire::{AgentCredential, CtlRequest, CtlResponse, ErrorCode};
+
+    let (node, _, _) = node_with_roster(vec![]);
+    // node_with_roster 用 [3; 32] 签根；有效 agent 证书由同一根签发且密钥与 cert.agent 一致。
+    let root = SecretKey::from_seed([3; 32]);
+    let agent_key = SecretKey::from_seed([4; 32]);
+    let cert = |issuer: &SecretKey| {
+        AgentCert {
+            agent: agent_key.public(),
+            label: "bot".into(),
+            not_before: Timestamp(0),
+            not_after: Timestamp(1_000_000),
+            grants: Vec::new(),
+        }
+        .issue(issuer)
+    };
+    let req = CtlRequest::SetPowerMode { mode: "powersave".into() };
+    let valid = AgentCredential { cert: cert(&root), secret: [4; 32] };
+    node.check_credential(&valid, &req).expect("有效 agent 凭据与 List/Status 一样通过 validate");
+
+    // 其他根签的伪造证书：与 Status/List 一样被凭据校验拒绝。
+    let forged = AgentCredential { cert: cert(&SecretKey::from_seed([9; 32])), secret: [4; 32] };
+    let err = node.check_credential(&forged, &req).unwrap_err();
+    assert_eq!(err.code, ErrorCode::Denied, "{err:?}");
+    let (call, mut client) = crate::ctl_session(req.clone(), Some(forged));
+    let (req, agent, server) = call;
+    node.handle_ctl(req, agent, server).await;
+    let resp = client.rx.recv().await.unwrap();
+    assert!(matches!(resp, CtlResponse::Error(ref e) if e.code == ErrorCode::Denied), "{resp:?}");
+    assert_eq!(node.power_policy().mode, PowerMode::Balanced, "伪造凭据不得改电源策略");
+
+    // Android 本机外壳不带 agent 凭据（同 Status/List 的本地调用），照常生效。
+    let (call, mut client) = crate::ctl_session(CtlRequest::SetPowerMode { mode: "powersave".into() }, None);
+    let (req, agent, server) = call;
+    node.handle_ctl(req, agent, server).await;
+    let resp = client.rx.recv().await.unwrap();
+    assert!(matches!(resp, CtlResponse::Ok), "{resp:?}");
+    assert_eq!(node.power_policy().mode, PowerMode::PowerSave);
+}

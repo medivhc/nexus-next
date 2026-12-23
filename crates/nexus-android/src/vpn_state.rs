@@ -378,7 +378,7 @@ const NAME_CHARS: usize = 16;
 
 fn path_label(peer: &Peer) -> &'static str {
     match (peer.online, peer.path) {
-        (false, _) => "不在线",
+        (false, _) => "暂未在线",
         (true, Some(nexus_core_proto::PathKind::Direct)) => "直连",
         (true, Some(nexus_core_proto::PathKind::Relay)) => "中继",
         (true, None) => "连接中",
@@ -421,7 +421,7 @@ fn online_line(peers: &[Peer], online: u32, direct: u32, relay: u32) -> String {
     parts.join(" · ")
 }
 
-/// 展开后的逐台列表：每行 `名字 · 直连/中继/连接中/不在线`，最多 8 行，多出的合成一行。
+/// 展开后的逐台列表：每行 `名字 · 直连/中继/连接中/暂未在线`，最多 8 行，多出的合成一行。
 fn peer_lines(peers: &[Peer]) -> Option<String> {
     if peers.is_empty() {
         return None;
@@ -509,7 +509,7 @@ pub fn view_with_proxy(facts: &ShellFacts, runtime: &Runtime, core: &Core, proxy
         State::Connected if others == 0 => (Level::Ok, "已连接".to_string(), "网络里暂无其他设备".to_string()),
         State::Connected if online == 0 => {
             big_text = peer_lines(peers);
-            (Level::Info, "已入网 · 其他设备都不在线".to_string(), format!("{others} 台设备均不在线"))
+            (Level::Info, "已入网 · 暂未看到其他设备在线".to_string(), format!("暂未看到 {others} 台设备在线"))
         }
         State::Connected => {
             big_text = peer_lines(peers);
@@ -772,8 +772,8 @@ mod tests {
         let v = view(&facts(), &Runtime::Running, &joined(0, 0, 0, 0));
         assert_eq!((v.level, v.title.as_str(), v.text.as_str()), (Level::Ok, "已连接", "网络里暂无其他设备"));
         let v = view(&facts(), &Runtime::Running, &joined(3, 0, 0, 0));
-        assert_eq!((v.level, v.title.as_str()), (Level::Info, "已入网 · 其他设备都不在线"));
-        assert_eq!(v.text, "3 台设备均不在线");
+        assert_eq!((v.level, v.title.as_str()), (Level::Info, "已入网 · 暂未看到其他设备在线"));
+        assert_eq!(v.text, "暂未看到 3 台设备在线");
         // R142/R143 的本地代理引擎提示保留，R176 起放在通知头部。
         let v = view(&ShellFacts { proxy_engine: true, ..facts() }, &Runtime::Running, &joined(1, 1, 0, 1));
         assert_eq!(v.sub_text.as_deref(), Some("本地代理引擎"));
@@ -797,7 +797,7 @@ mod tests {
         let v = view(&facts(), &Runtime::Running, &core);
         assert_eq!(v.title, "已连接 · 约 2/3 台在线");
         assert_eq!(v.text, "macbook 直连 · nas 中继");
-        assert_eq!(v.big_text.as_deref(), Some("macbook · 直连\nnas · 中继\nold-phone · 不在线"));
+        assert_eq!(v.big_text.as_deref(), Some("macbook · 直连\nnas · 中继\nold-phone · 暂未在线"));
         // 在线但路径未知的写“连接中”；超过 3 台在线时折叠行只点名前 3 台。
         let peers: Vec<Peer> = ["a", "b", "c", "d", "e"].iter().map(|n| peer(n, true, None)).collect();
         let core = Core::Joined { others: 5, online: 5, direct: 0, relay: 0, peers };
@@ -811,9 +811,9 @@ mod tests {
         assert_eq!(big.lines().count(), 9);
         assert_eq!(big.lines().last(), Some("…另有 3 台"));
         assert!(big.lines().next().unwrap().starts_with("device-with-a-ve…"), "{big}");
-        // 都不在线时展开也列出来。
+        // 暂未看到在线时展开也列出来。
         let core = Core::Joined { others: 1, online: 0, direct: 0, relay: 0, peers: vec![peer("nas", false, None)] };
-        assert_eq!(view(&facts(), &Runtime::Running, &core).big_text.as_deref(), Some("nas · 不在线"));
+        assert_eq!(view(&facts(), &Runtime::Running, &core).big_text.as_deref(), Some("nas · 暂未在线"));
     }
 
     fn route(chain: &[&str], delay_ms: Option<u32>) -> CurrentRoute {

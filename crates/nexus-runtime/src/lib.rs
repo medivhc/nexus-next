@@ -1968,6 +1968,8 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::RootRotate => self.rotate_root().await.map(CtlResponse::RootRotated),
             CtlRequest::List => Ok(CtlResponse::List(self.list(agent_ref, ProbeMode::Explicit).await)),
             CtlRequest::CachedList => Ok(CtlResponse::List(self.cached_list(agent_ref))),
+            // R270：保留的后台主动探测面（受 `ProbeMode::Background` 失败退避约束，当前无生产调用方；
+            // 桌面升级确认有 `confirm_ms` 截止，改走显式 `List` 豁免退避，避免退避窗口造成伪回滚）。
             CtlRequest::BackgroundList => Ok(CtlResponse::List(self.list(agent_ref, ProbeMode::Background).await)),
             CtlRequest::SetPowerMode { mode } => {
                 let mode = nexus_net_core::power::PowerMode::parse(&mode);
@@ -2337,7 +2339,7 @@ impl<T: Transport, S: System> Node<T, S> {
         let roster = self.roster().ok_or_else(|| err(ErrorCode::InvalidState, "本机还没有加入任何网络"))?;
         // 发现接口以设备身份探测，不能把未经验证的 grants 当作可见性凭证。
         // 执行和会话请求仍交给目标设备完整判定并审计，包括无效凭据的拒绝。
-        if matches!(req, CtlRequest::Status | CtlRequest::RemoteStatus { .. } | CtlRequest::Paths { .. } | CtlRequest::List | CtlRequest::CachedList | CtlRequest::BackgroundList | CtlRequest::SshHostKey { .. }) {
+        if matches!(req, CtlRequest::Status | CtlRequest::RemoteStatus { .. } | CtlRequest::Paths { .. } | CtlRequest::List | CtlRequest::CachedList | CtlRequest::BackgroundList | CtlRequest::SetPowerMode { .. } | CtlRequest::SshHostKey { .. }) {
             agent.cert.validate(&roster, self.system.now()).map_err(|reason| denied(&reason))?;
         }
         if SecretKey::from_seed(agent.secret).public() != agent.cert.cert.agent {

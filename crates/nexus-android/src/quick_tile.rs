@@ -109,7 +109,7 @@ fn connected_subtitle(f: &TileFacts) -> String {
         Some(State::Connecting) => "连接中…".to_string(),
         Some(State::Stopped) | None => "已连接".to_string(),
         Some(State::Connected) if f.others == 0 => "已连接".to_string(),
-        Some(State::Connected) if f.online == 0 => "其他设备不在线".to_string(),
+        Some(State::Connected) if f.online == 0 => "暂未看到其他设备在线".to_string(),
         Some(State::Connected) => format!("约 {} 台在线", f.online),
     }
 }
@@ -185,7 +185,7 @@ mod tests {
             .subtitle
         };
         assert_eq!(with(State::Connected, 4, 3), "约 3 台在线");
-        assert_eq!(with(State::Connected, 2, 0), "其他设备不在线");
+        assert_eq!(with(State::Connected, 2, 0), "暂未看到其他设备在线");
         assert_eq!(with(State::Connected, 0, 0), "已连接");
         assert_eq!(with(State::NotJoined, 0, 0), "未入网 · 长按打开");
         assert_eq!(with(State::Reconnecting, 3, 0), "正在重连");

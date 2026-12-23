@@ -429,7 +429,9 @@ pub fn vpn_status_json(data_dir: &std::path::Path, facts: &str) -> String {
     let runtime = runtime_state();
     let core = if facts.service_active && runtime == vpn_state::Runtime::Running && data_dir.exists() {
         // 先问本机（不联网，立即回应）：核心在不在、入没入网。再读本地缓存设备列表（R270：
-        // `CachedList` 不逐台探测，不因离线设备等满 5 秒 × N；在线数允许分钟级陈旧，通知文案写“约”）。
+        // `CachedList` 不逐台探测，不因离线设备等满 5 秒 × N；缓存只在显式探测时写入，
+        // 没有后台探测源，离线变化直到打开 App/显式命令才刷新，最坏小时级。
+        // 在线数写“约”，零在线/逐台离线文案写“暂未看到/暂未在线”，不对陈旧或空缓存断言全部离线）。
         // 全台探测只在用户打开 App 界面或显式命令（`CtlRequest::List`）时发生。
         match ctl_request_timeout(data_dir, nexus_wire::CtlRequest::Status, STATUS_LOCAL_TIMEOUT) {
             Ok(nexus_wire::CtlResponse::Status(local)) if local.role.is_none() => vpn_state::core_from_status(&local, None),

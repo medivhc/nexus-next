@@ -21,7 +21,7 @@ pub use service_health::{ServiceHealth, ServiceHealthCheck, ServiceHealthError, 
 /// 规则见 docs/protocol.md。
 pub const WIRE_VERSION: u16 = 19;
 /// 次版本：同一主版本内只增加请求、回应和错误码，已有的编码不变（M7.1）。
-pub const WIRE_MINOR: u16 = 31;
+pub const WIRE_MINOR: u16 = 32;
 /// 单帧上限。超过即视为协议错误。
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -1822,13 +1822,15 @@ pub enum CtlRequest {
     JobComplete { job_id: String, worker: String, result: Vec<u8> },
     /// worker 报告失败（R261，仅本机）。回应 `Job`。
     JobFail { job_id: String, worker: String, code: String, message: String, retryable: bool },
-    /// 只读缓存设备列表（R270）：不发起任何探测，返回最近一次探测结果、传输层活跃连接和最后在线时间。
-    /// Android 通知/状态刷新据此显示在线数（允许分钟级陈旧）；显式 `List` 仍实时探测。回应 `List`。
+    /// 只读缓存设备列表（19.32，R270）：不发起任何探测，返回最近一次探测结果、传输层活跃连接和最后在线时间。
+    /// Android 通知/状态刷新据此显示在线数（离线变化直到打开 App/显式命令才刷新，在线数带“约”）；显式 `List` 仍实时探测。回应 `List`。
     CachedList,
-    /// 后台主动探测设备列表（R270）：对处于失败退避期的 peer 跳过探测、返回最近结果+`last_seen`；
-    /// 显式 `List` / `RemoteStatus` 强制探测、不受退避阻挡。回应 `List`。
+    /// 后台主动探测设备列表（19.32，R270）：对处于失败退避期的 peer 跳过探测、返回最近结果+`last_seen`；
+    /// 面向可接受退避期内陈旧结果的后台探测调用方（受 `ProbeMode::Background` 退避约束），不得用于有截止时间的
+    /// 确认流程。当前无生产调用方：桌面升级确认走显式 `List` 以豁免退避。显式 `List` / `RemoteStatus`
+    /// 强制探测、不受退避阻挡。回应 `List`。
     BackgroundList,
-    /// 运行时更新电源模式档位（R270）：Android 外壳切换模式时调用，更新探测退避与自动转接
+    /// 运行时更新电源模式档位（19.32，R270）：Android 外壳切换模式时调用，更新探测退避与自动转接
     /// tick 周期等动态策略（传输层心跳配置在下次运行时启动/重连生效）。回应 `Ok`。
     SetPowerMode { mode: String },
 }

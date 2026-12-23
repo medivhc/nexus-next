@@ -722,8 +722,11 @@ async fn ask(tx: &mpsc::Sender<CtlCall>, req: CtlRequest) -> Option<CtlResponse>
 
 /// 现在在线的其他设备的名字。
 async fn online_peers(tx: &mpsc::Sender<CtlCall>) -> Vec<String> {
-    // R270：升级确认是后台主动探测，走带失败退避的调用面；用户显式命令仍走 `List`。
-    match ask(tx, CtlRequest::BackgroundList).await {
+    // R270 豁免：升级确认是显式、有截止时间（`confirm_ms`，每 2 秒查一次）的一次性事件，
+    // 桌面/服务器也没有省电诉求。必须用不受后台失败退避限制的 `List`（ProbeMode::Explicit）；
+    // 若走 `BackgroundList`，对等机在确认窗口内先失败进入 15s→300s 退避后再上线，
+    // 探测会被推迟到退避到期，最坏被误判「没连上」而触发伪回滚。
+    match ask(tx, CtlRequest::List).await {
         Some(CtlResponse::List(entries)) => entries.into_iter().filter(|e| !e.is_self && e.report.online).map(|e| e.report.name).collect(),
         _ => Vec::new(),
     }
@@ -1190,5 +1193,16 @@ mod power_mode_tests {
         let k = realtime.keepalive.unwrap();
         assert_eq!((k.path_keep_alive.as_secs(), k.path_idle_timeout.as_secs()), (1, 5));
         assert_eq!((k.connection_keep_alive.as_secs(), k.connection_idle_timeout.as_secs()), (5, 30));
+    }
+
+    #[tokio::test]
+    async fn upgrade_confirmation_probes_with_explicit_list_not_background() {
+        let (tx, mut rx) = mpsc::channel::<CtlCall>(4);
+        let waiter = tokio::spawn(async move { online_peers(&tx).await });
+        let (req, agent, server) = rx.recv().await.expect("online_peers 应当发起一次控制调用");
+        assert!(agent.is_none(), "升级确认由常驻程序本机发起");
+        assert!(matches!(req, CtlRequest::List), "升级确认必须走显式 List，不受后台失败退避阻挡：{req:?}");
+        server.tx.send(CtlResponse::List(vec![])).await.unwrap();
+        assert!(waiter.await.unwrap().is_empty());
     }
 }
