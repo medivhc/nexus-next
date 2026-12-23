@@ -1330,3 +1330,10 @@
 - 状态：已实现（本地复测与 VM 实测通过，见 [需求与验收](docs/feature-points/enrollment-approval-progress.md)）
 - 共享管理页「入网审批」改用 `enrollment_approve_start` 立即取 `operation_id`，再轮询 `enrollment_approve_progress` 读取阶段快照（preparing / writing_roster / connecting / broadcasting / done）；桌面 Tauri、`nexus ui`、Android 复用同一 React 页面，无需消息流改造。
 - 旧同步 `enrollment_approve` 保留；同一申请运行中重复 start 复用操作；快照仅内存保留：完成/失败保留 60 秒、最多 16 条；运行中操作 5 分钟无进展清理，表满拒绝新操作且不驱逐运行中快照。
+
+### R279 本机控制入口 marker 竞态与单实例自愈（S 级 bugfix）
+- 状态：已实现（仅改 nexus-cli Linux 本机控制入口；未改 wire/设备间协议；`ctl_tcp` 单测 9 项 PASS，见 [需求与验收](docs/feature-points/ctl-tcp-marker-self-heal.md)）
+- 同一数据目录只允许一个 daemon：`bind` 先持有 `ctl.sock.lock` 的 `flock` 实例锁；marker 被外部删除后第二个实例仍被拒绝，且不写 marker。
+- 活 daemon 的 marker 被删除或被其他端口/key 覆盖时，`accept` 循环 500ms 内重建/原子替换回自己的 marker；`Drop` 只删除属于自己 `(dev, ino)` 的 marker。
+- 强杀残留 marker（死端口、过期半截、认证不符）仍按原探测逻辑回收；端口有人监听但不完成认证握手时保守拒绝并保留 marker。
+
