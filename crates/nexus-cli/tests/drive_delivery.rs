@@ -130,6 +130,7 @@ fn pinned_directory_delivery() {
     });
 }
 
+// covers: R270
 #[test]
 fn private_android_download_core() {
     run_real(&["laptop"], env!("CARGO_BIN_EXE_nexus"), |w| async move {
