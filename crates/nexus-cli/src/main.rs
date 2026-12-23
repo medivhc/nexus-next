@@ -154,6 +154,7 @@ fn main() {
                 }
                 // 成员中继（R129）、LAN Gateway（R135）。
                 let serve_relay = if *serve_relay {
+                    let relay_bind = relay_bind.as_deref().unwrap_or("0.0.0.0:3340");
                     match relay_bind.parse::<std::net::SocketAddr>() {
                         Ok(a) => Some(a),
                         Err(_) => {
@@ -189,7 +190,7 @@ fn main() {
                         Err(code) => return code,
                     }
                 }
-                let mesh = daemon::MeshOptions { extra_rendezvous, serve_relay, gateway: *gateway, transit_udp, transit_udp_fallback, transit_udp_public: udp_public };
+                let mesh = daemon::MeshOptions { extra_rendezvous, serve_relay, serve_relay_fallback: relay_bind.is_none(), gateway: *gateway, transit_udp, transit_udp_fallback, transit_udp_public: udp_public };
                 // 锚点：先起中继和页面，本机也用自己的中继。
                 let _anchor = if anchor_args.enabled() {
                     if let Err(e) = std::fs::create_dir_all(&data_dir) {

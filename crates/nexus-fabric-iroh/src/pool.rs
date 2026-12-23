@@ -281,12 +281,17 @@ pub struct MemberRelay {
 impl MemberRelay {
     /// 在 `bind` 上以 http 提供中继，只准入 `admission` 里的端点。
     pub async fn spawn(bind: SocketAddr, admission: Admission) -> io::Result<Self> {
-        admission.mark_serving();
         let mut relay = iroh_relay::server::RelayConfig::new(bind);
         relay.access = Arc::new(admission.clone());
         let mut config = iroh_relay::server::ServerConfig::default();
         config.relay = Some(relay);
-        let server = iroh_relay::server::Server::spawn(config).await.map_err(io_err)?;
+        let server = iroh_relay::server::Server::spawn(config).await.map_err(|error| {
+            match error {
+                iroh_relay::server::SpawnError::BindTcpListener { source, .. } => source,
+                other => io_err(other),
+            }
+        })?;
+        admission.mark_serving();
         Ok(Self { server, admission })
     }
 

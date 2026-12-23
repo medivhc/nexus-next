@@ -1550,6 +1550,8 @@ home relay 故障（退出或不通）时设备在 10 秒内换到下一个候�
 
 提供成员中继（`--serve-relay`）的设备运行 `nexus relay ls` 时，末尾（`--json` 的 `member_relay`）会显示本机成员中继的准入统计：已拒绝次数与最近一次拒绝的端点/原因（名册外设备或超过每台设备连接上限）；新增拒绝同时记入连通性事件 `relay.admission.denied`（`nexus doctor --events` 与管理端 events 可见）。
 
+未指定 `--relay-bind` 时，成员中继默认 `0.0.0.0:3340` 若被同机锚点占用，将换到空闲端口（按打印地址 `relay add --served-by` 加入候选池）。显式指定任意地址（包括默认地址）时，端口占用只报错指路，非占用错误原样报告。
+
 设备若配置了下发的自有中继、却改用公共后备中继（例如 win 用上 iroh 官方 EU 中继），会记连通性事件 `relay.unexpected`（Warning）并在切回自有中继时记 `relay.unexpected.recovered`（Info）；`nexus doctor --events` 与管理端 events 可见。纯公共模式（没有自有中继候选）不告警，避免误报。
 
 中继候选里的本机回环地址（`localhost`、`127.0.0.0/8`、`::1`，包括 `--anchor-dev` 自带地址与 `--relay` 回环地址）不会在存在非回环候选时被选为 home relay（R269）；只有回环候选或非回环候选全部被隔离时才保留作最后手段，此时 `nexus relay ls`（`--json` 的 `loopback_home_notice`）与 `nexus doctor`（`relay_home`）会提示外部设备无法经此 home 到达本机，仅本机开发/测试可用。
