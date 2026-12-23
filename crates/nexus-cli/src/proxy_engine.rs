@@ -633,7 +633,7 @@ pub(crate) fn redact_remote_error(raw: &str) -> String {
         // userinfo 以最后一个 `@` 为界（权威段里 `@` 只可能是 userinfo 分隔符）。
         let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
         let path = tail
-            .find(|c| c == '?' || c == '#')
+            .find(['?', '#'])
             .map_or(tail, |cut| &tail[..cut]);
         format!("{scheme}://{host}{path}")
     }
