@@ -587,6 +587,8 @@ nexus exec home --timeout 60 --cwd /tmp --env RUST_LOG=info -- sh -c 'pwd; echo 
 命令不经过 shell（要 shell 就像上面一样写 `sh -c`）；本机的标准输入转发给远端命令；退出码就是远端命令的退出码。
 超时退出码 124，输出超过 `--max-output`（默认 64 MB）为 125，无法启动为 127。
 
+超时有两种，退出码都是 124，但 `--json` 的 `error` 字段不同：5 秒内连不上目标节点（执行通道还没建立、命令尚未开始）为 `connect_timeout`，提示检查网络或中继；连上了但命令在 `--timeout` 内没返回为 `timed_out`，提示用 `nexus ssh` 或长任务改 `sandbox_exec_async` / `exec --script`（R270）。
+
 ### 系统自带的 ssh、scp、git
 
 ```sh

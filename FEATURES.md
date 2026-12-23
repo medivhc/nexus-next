@@ -1315,3 +1315,9 @@
 - 状态：待实现（代码及真实 TCP 端口冲突回归测试已准备；待 Rust CI 验收。见 [需求与验收](docs/feature-points/relay-bind-conflict.md)）
 - 仅未指定 `--relay-bind` 时，默认 `0.0.0.0:3340` 遇到真实 AddrInUse 后自动换空闲端口，打印实际监听地址。
 - 显式指定包括默认值，冲突则报错指路；非端口占用错误不重试、不误报。绑定成功才发布成员中继状态。
+
+### R270 exec 超时区分「连接超时」与「命令未返回」（F12②）
+- 状态：已实现（wire 新增 `ErrorCode::ConnectTimeout`，本机控制通道；单测 3 项 PASS，cargo check/test PASS。见 [需求与验收](docs/feature-points/exec-timeout-distinction.md)）
+- 连接目标节点超时（5 秒内未建立执行通道、命令尚未开始）返回 `ErrorCode::ConnectTimeout`（`--json` 的 `error: "connect_timeout"`，退出码 124）；命令启动后超过 `--timeout` 未返回仍是 `ExecResult.timed_out`（`timed_out: true`），文案明确「命令已启动，与连接超时不同」。
+- `nexus-wire/tests/compat.rs` 同步新增错误码序列化样例。
+- 诚实边界：连接超时只覆盖建连/打开流/等回应阶段；命令一旦启动，其超时仍由 `--timeout` 在目标节点侧判定。

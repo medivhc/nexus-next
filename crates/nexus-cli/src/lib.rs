@@ -1989,6 +1989,7 @@ pub(crate) fn exit_for(code: ErrorCode) -> (i32, &'static str) {
         ErrorCode::InvalidState => (EXIT_INVALID_STATE, "invalid_state"),
         ErrorCode::InvalidInput => (EXIT_INVALID_INPUT, "invalid_input"),
         ErrorCode::Unreachable => (EXIT_UNREACHABLE, "unreachable"),
+        ErrorCode::ConnectTimeout => (EXIT_TIMED_OUT, "connect_timeout"),
         ErrorCode::SpawnFailed => (EXIT_SPAWN_FAILED, "spawn_failed"),
         ErrorCode::NotFound => (EXIT_NOT_FOUND, "not_found"),
         ErrorCode::UnsupportedVersion => (EXIT_VERSION, "version"),
@@ -5733,7 +5734,7 @@ async fn exec<C: Ctl, R: AsyncRead + Unpin, K: Sink>(ctl: &C, req: CtlRequest, j
             "stderr_base64": stderr_b64,
         });
         if result.timed_out {
-            v["hint"] = json!("命令超时：可试 nexus ssh <节点> 进入常驻会话排查（长任务建议用 sandbox_exec_async / --script）");
+            v["hint"] = json!("命令已启动但未在 --timeout 内返回：可试 nexus ssh <节点> 进入常驻会话排查（长任务建议用 sandbox_exec_async / --script）");
         }
         sink.out(doc(v).as_bytes());
     }
@@ -5747,7 +5748,7 @@ fn exec_exit_code<K: Sink>(r: &ExecResult, json: bool, sink: &mut K) -> i32 {
         }
     };
     if r.timed_out {
-        note(sink, "timed_out", format!("命令在 {} 毫秒后因超时被终止；可试 nexus ssh <节点> 进入常驻会话排查（长任务建议用 sandbox_exec_async / --script）", r.duration_ms));
+        note(sink, "timed_out", format!("命令已启动，但在 {} 毫秒后仍未返回，已被终止（与连接超时不同）；可试 nexus ssh <节点> 进入常驻会话排查（长任务建议用 sandbox_exec_async / --script）", r.duration_ms));
         return EXIT_TIMED_OUT;
     }
     if r.truncated {
@@ -7520,5 +7521,26 @@ mod tests {
         assert!(speedtest_json(&r)["up_mbps"].is_null());
         let relay = nexus_wire::SpeedTestReport { path: Some(PathKind::Relay), ..r };
         assert!(speedtest_text(&relay).starts_with("到 laptop（中继）："));
+    }
+}
+
+#[cfg(test)]
+mod exec_timeout_distinction {
+    // covers: R270
+    use super::*;
+
+    #[test]
+    fn connect_timeout_and_command_timeout_are_distinct() {
+        // 连接超时：error=connect_timeout，退出码与"命令未返回"同为超时但 kind 不同。
+        assert_eq!(exit_for(ErrorCode::ConnectTimeout), (EXIT_TIMED_OUT, "connect_timeout"));
+        assert_eq!(exit_for(ErrorCode::Unreachable), (EXIT_UNREACHABLE, "unreachable"));
+
+        // 命令已启动但未返回：timed_out 提示明确区分"与连接超时不同"并引导救援通道。
+        let r = nexus_wire::ExecResult { exit_code: None, signal: None, timed_out: true, truncated: false, duration_ms: 300_000 };
+        let mut sink = Captured::default();
+        let code = exec_exit_code(&r, false, &mut sink);
+        assert_eq!(code, EXIT_TIMED_OUT);
+        let err = String::from_utf8_lossy(&sink.stderr);
+        assert!(err.contains("连接超时") && err.contains("nexus ssh"), "{err}");
     }
 }
