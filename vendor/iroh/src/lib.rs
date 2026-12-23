@@ -330,10 +330,57 @@ pub fn nexus_set_preferred_relays(urls: impl IntoIterator<Item = RelayUrl>) {
     }
 }
 
-/// NEXUS: 这次测到延迟的中继是 `measured` 时，`url` 能不能当 home（R182）：优先集合里有测到的，就只能选优先集合里的；
-/// 否则都可以。
+/// NEXUS: `url` 是否是本机不可被外部设备到达的地址（R269）：`localhost`、loopback
+/// （含 IPv4-mapped IPv6 回环）或 unspecified（`0.0.0.0`/`::`）。
+///
+/// 与 `nexus_fabric::relay_url_is_loopback` 同语义；两份实现由 `nexus-fabric-iroh`
+/// 的共享测试向量锁定一致。未直接依赖 `nexus-fabric`：vendor 是底层传输实现，
+/// `nexus-fabric` 是其上层契约，反向路径依赖会造成层级倒置（并拖入 workspace 依赖图），
+/// 因此把这段纯地址文本判定集中在 nexus 补丁函数里而不是复制到多处调用点。
+pub fn nexus_relay_url_is_local_only(url: &RelayUrl) -> bool {
+    let raw = url.as_str();
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return false;
+    };
+    if scheme.is_empty() {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit_once('@').map(|(_, host)| host).unwrap_or(authority);
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let host = host.trim_end_matches('.');
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let Ok(ip) = host.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    if ip.is_loopback() || ip.is_unspecified() {
+        return true;
+    }
+    match ip {
+        std::net::IpAddr::V4(_) => false,
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified()),
+    }
+}
+
+/// NEXUS: 这次测到延迟的中继是 `measured` 时，`url` 能不能当 home（R182/R269）：
+/// 非本机不可达地址沿用原逻辑——优先集合里有测到的，就只能选优先集合里的；否则都可以。
+/// 本机不可达地址（loopback/unspecified，R269）只有被显式放进 `preferred` 时才可作 home
+/// （仅本机开发/最后手段场景，`preferred=[loopback]` 仍允许）；`preferred` 为空（回退全集/
+/// 公共中继）或 `preferred` 只含非本机地址时一律拒绝。
 pub fn nexus_home_allowed(measured: &[RelayUrl], preferred: &[RelayUrl], url: &RelayUrl) -> bool {
-    !measured.iter().any(|m| preferred.contains(m)) || preferred.contains(url)
+    let allowed = !measured.iter().any(|m| preferred.contains(m)) || preferred.contains(url);
+    if nexus_relay_url_is_local_only(url) {
+        return allowed && preferred.contains(url);
+    }
+    allowed
 }
 
 /// NEXUS: 现在按流量计费的本机地址。

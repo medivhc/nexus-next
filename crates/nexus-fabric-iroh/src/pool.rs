@@ -1189,8 +1189,15 @@ mod preferred_tests {
             "http://127.0.0.2:3343",
             "https://[::1]:3443/",
             "http://localhost",
+            // IPv4-mapped IPv6 必须按映射后的 IPv4 判定（CRITICAL-1）。
+            "http://[::ffff:127.0.0.1]:3340",
+            "http://[::ffff:7f00:1]:3340",
+            // unspecified 监听地址对外部 peer 同样不可达，与 loopback 同等排除（SUGGESTION-1）。
+            "http://0.0.0.0:3340",
+            "https://[::]:3443/",
+            "http://[::ffff:0.0.0.0]:3340",
         ] {
-            assert!(nexus_fabric::relay_url_is_loopback(u), "{u} 应判定为 loopback");
+            assert!(nexus_fabric::relay_url_is_loopback(u), "{u} 应判定为 loopback/本机不可达");
         }
         for u in [
             "https://signal.example",
@@ -1199,8 +1206,77 @@ mod preferred_tests {
             "http://[2001:db8::1]:3340/",
             "http://localhost.evil.com:3340",
             "https://127.example",
+            "http://[::ffff:10.0.0.1]:3340",
+            "http://[::ffff:a00:1]:3340",
         ] {
             assert!(!nexus_fabric::relay_url_is_loopback(u), "{u} 不应判定为 loopback");
+        }
+        // 未加方括号的 IPv6 literal 不是合法 URL authority：RelayUrl 上游解析即拒绝，
+        // 因此不会进入候选集；这里锁定该事实，不给非法输入加解析分支。
+        for invalid in ["http://::1", "http://::1:3341", "http://[::1:3341"] {
+            assert!(invalid.parse::<RelayUrl>().is_err(), "{invalid} 不应被 RelayUrl 接受");
+        }
+    }
+
+    // covers: R269
+    #[test]
+    fn vendor_home_fallback_never_selects_local_only_addresses() {
+        let localhost: RelayUrl = "http://localhost:3340".parse().unwrap();
+        let signal: RelayUrl = "https://signal.example".parse().unwrap();
+        let public: RelayUrl = "https://euc1-1.relay.n0.iroh.link".parse().unwrap();
+        let measured = [localhost.clone(), signal.clone(), public.clone()];
+        // CRITICAL-2：preferred 为空（回退全集/公共中继）时，loopback/unspecified 一律不可作 home。
+        assert!(!iroh::nexus_home_allowed(&measured, &[], &localhost), "empty preferred must reject loopback");
+        let unspecified: RelayUrl = "http://0.0.0.0:3340".parse().unwrap();
+        assert!(!iroh::nexus_home_allowed(&measured, &[], &unspecified), "empty preferred must reject unspecified");
+        assert!(iroh::nexus_home_allowed(&measured, &[], &public), "empty preferred still allows public relays");
+        // preferred 非空：仅本机候选（最后手段）时仍允许；preferred 只有非本机地址时 loopback 不允许。
+        assert!(iroh::nexus_home_allowed(&measured, std::slice::from_ref(&localhost), &localhost));
+        assert!(!iroh::nexus_home_allowed(&measured, std::slice::from_ref(&signal), &localhost));
+        // preferred 里非本机候选尚未测到延迟时，也不因「回退」放行 loopback。
+        assert!(!iroh::nexus_home_allowed(std::slice::from_ref(&localhost), std::slice::from_ref(&signal), &localhost));
+        // CRITICAL-3：loopback 被 quarantine 后，优先集合排除它（仅 loopback 时为空、混合时只剩
+        // 非 loopback），vendor 在非空/空 preferred 下都不允许它作 home；retain 同时停止对
+        // 已隔离候选的常规 ping，恢复探测走独立的有界退避路径。
+        let mut q = HashMap::new();
+        q.insert(localhost.clone(), (Instant::now(), Duration::from_secs(1)));
+        let only_loopback = [(localhost.clone(), 0)];
+        let empty = preferred_relays(&only_loopback, &q);
+        assert!(empty.is_empty());
+        assert!(!iroh::nexus_home_allowed(&[localhost.clone()], &empty, &localhost));
+        let mixed = [(localhost.clone(), 0), (signal.clone(), 0)];
+        let preferred = preferred_relays(&mixed, &q);
+        assert_eq!(preferred, vec![signal.clone()]);
+        assert!(!iroh::nexus_home_allowed(&[localhost.clone(), signal.clone()], &preferred, &localhost));
+        assert!(iroh::nexus_home_allowed(&[localhost.clone(), signal.clone()], &preferred, &signal));
+        // 双侧判定函数锁定同一组输入（vendor 与 nexus-fabric 语义一致）。
+        for u in [
+            "http://localhost:3340",
+            "http://LOCALHOST:3340",
+            "http://127.0.0.1:3341",
+            "http://127.0.0.2:3343",
+            "https://[::1]:3443/",
+            "http://localhost",
+            "http://[::ffff:127.0.0.1]:3340",
+            "http://[::ffff:7f00:1]:3340",
+            "http://0.0.0.0:3340",
+            "https://[::]:3443/",
+            "http://[::ffff:0.0.0.0]:3340",
+            "https://signal.example",
+            "http://10.144.144.100:3340",
+            "http://192.168.1.1:3340",
+            "http://[2001:db8::1]:3340/",
+            "http://localhost.evil.com:3340",
+            "https://127.example",
+            "http://[::ffff:10.0.0.1]:3340",
+            "http://[::ffff:a00:1]:3340",
+        ] {
+            let parsed: RelayUrl = u.parse().unwrap();
+            assert_eq!(
+                nexus_fabric::relay_url_is_loopback(u),
+                iroh::nexus_relay_url_is_local_only(&parsed),
+                "{u} 两侧判定必须一致"
+            );
         }
     }
 
