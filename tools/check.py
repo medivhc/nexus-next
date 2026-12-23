@@ -137,38 +137,112 @@ def parse_features(root):
     return reqs
 
 
-def collect_covers(root):
-    """返回 {编号: [引用它的文件]}。识别 `covers: "R01, R02"` 和 `// covers: R01`。"""
-    found = {}
+FEATURE_POINT_RE = re.compile(r"\b(F\d{2,3}-\d+|FP-R\d{2,3}-\d+)\b")
+
+
+def _cover_files(root):
     # 浏览器端到端测试（tools/web-e2e/*.mjs）也算：有些需求只能在真实浏览器里验证。
-    files = (
+    return (
         list((root / "crates").rglob("*.rs"))
         + list((root / "tools").glob("*.py"))
         + list((root / "tools").glob("*/*.mjs"))
         + list((root / "apps").glob("*/tests/*.mjs"))
         + list((root / "android" / "tests").rglob("*.java"))
     )
-    for path in files:
+
+
+def collect_covers(root):
+    """返回 {编号: [引用它的文件]}。识别 `covers: "R01, R02"` 和 `// covers: R01 F279-1`。"""
+    found = {}
+    for path in _cover_files(root):
         if "target" in path.parts or "node_modules" in path.parts:
             continue
-        for m in re.finditer(r"covers:\s*\"?((?:R\d{2,3})(?:\s*,\s*R\d{2,3})*)", path.read_text(encoding="utf-8")):
+        for m in re.finditer(r"covers:\s*\"?([^\n\"']*)", path.read_text(encoding="utf-8")):
             for rid in re.findall(r"R\d{2,3}", m.group(1)):
                 found.setdefault(rid, []).append(str(path.relative_to(root)))
     return found
+
+
+def collect_covered_points(root):
+    """返回 {R编号: {F点: [引用文件]}}：从 covers 行中抽取 Fxxx-n / FP-Rxxx-nn。"""
+    covered = {}
+    for path in _cover_files(root):
+        if "target" in path.parts or "node_modules" in path.parts:
+            continue
+        for m in re.finditer(r"covers:\s*\"?([^\n\"']*)", path.read_text(encoding="utf-8")):
+            line = m.group(1)
+            for token in FEATURE_POINT_RE.findall(line):
+                rid = "R" + re.search(r"(\d{2,3})-", token).group(1)
+                covered.setdefault(rid, {}).setdefault(token, []).append(str(path.relative_to(root)))
+    return covered
+
+
+def parse_feature_points(root):
+    """解析 docs/feature-points/*.md 里的功能点编号（F169-1 或 FP-R176-01）。"""
+    points = {}
+    docs = root / "docs" / "feature-points"
+    if not docs.is_dir():
+        return points
+    for path in sorted(docs.glob("*.md")):
+        for token in FEATURE_POINT_RE.findall(path.read_text(encoding="utf-8")):
+            rid = "R" + re.search(r"(\d{2,3})-", token).group(1)
+            points.setdefault(rid, set()).add(token)
+    return points
+
+
+def parse_trace_baseline(root):
+    """历史 R 的 F 点基线：这些 R 暂不强制 F 点级覆盖，只保留 R 级检查。"""
+    path = root / "tools" / "check_trace_baseline.json"
+    if not path.is_file():
+        return set()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return set(data.get("legacy_r_ids", []))
 
 
 def check_trace(root):
     errors = []
     reqs = parse_features(root)
     covers = collect_covers(root)
+    covered_points = collect_covered_points(root)
+    feature_points = parse_feature_points(root)
+    baseline = parse_trace_baseline(root)
     for rid, implemented in sorted(reqs.items()):
         if implemented is None:
             errors.append(f"FEATURES.md: {rid} 没有写状态")
         elif implemented and rid not in covers:
             errors.append(f"FEATURES.md: {rid} 标为已实现，但没有任何测试用 covers 标注它")
+    for rid, tokens in sorted(feature_points.items()):
+        if rid in baseline:
+            continue
+        if rid not in reqs:
+            errors.append(f"docs/feature-points: 功能点 {sorted(tokens)[0]} 引用了 FEATURES.md 中不存在的需求 {rid}")
+            continue
+        if not reqs[rid]:
+            continue
+        missing = sorted(tokens - set(covered_points.get(rid, {})))
+        if missing:
+            errors.append(
+                f"{rid} 的功能点缺少 covers 标注：{', '.join(missing)}（在测试中用 `// covers: {rid} {' '.join(missing[:2])}` 标注，或把历史 R 加入 tools/check_trace_baseline.json）"
+            )
     for rid, files in sorted(covers.items()):
         if rid not in reqs:
             errors.append(f"{files[0]}: 引用了 FEATURES.md 中不存在的需求 {rid}")
+    return errors
+
+
+def check_notes(root):
+    """TODO/FIXME/HACK 必须带 R 编号或 #issue 号，避免临时补丁无跟踪地扩散。"""
+    errors = []
+    pattern = re.compile(r"\b(TODO|FIXME|HACK)\b")
+    files = list((root / "crates").rglob("*.rs")) + list((root / "tools").glob("*.py")) + list((root / "tools").glob("*/*.mjs")) + list((root / "apps").glob("*/src/**/*.ts")) + list((root / "apps").glob("*/src/**/*.tsx"))
+    for path in files:
+        if "target" in path.parts or "node_modules" in path.parts:
+            continue
+        if path.name == "check.py" or path.name.startswith("test_"):
+            continue
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if pattern.search(line) and not re.search(r"(?:R\d{2,3}|#\d+)", line):
+                errors.append(f"{path.relative_to(root)}:{lineno}: TODO/FIXME/HACK 必须带 R 编号或 #issue 号：{line.strip()}")
     return errors
 
 
@@ -212,6 +286,8 @@ def self_test():
         if (ROOT / "android" / "tests").is_dir():
             shutil.copytree(ROOT / "android" / "tests", tmp / "android" / "tests")
         shutil.copy(ROOT / "FEATURES.md", tmp / "FEATURES.md")
+        if (ROOT / "docs" / "feature-points").is_dir():
+            shutil.copytree(ROOT / "docs" / "feature-points", tmp / "docs" / "feature-points")
         return tmp
 
     def expect(label, mutate, check, needle):
@@ -255,6 +331,19 @@ def self_test():
            append("crates/nexus-cli/tests/scenarios.rs", "\n// covers" + ": R" + "999\n"),
            check_trace, "不存在的需求 R" + "999")
 
+    def add_missing_feature_point(tmp):
+        with open(tmp / "FEATURES.md", "a", encoding="utf-8") as f:
+            f.write("\n### R997 自检用的功能点需求\n- 状态：已实现（自检）\n")
+        with open(tmp / "docs/feature-points/selftest.md", "w", encoding="utf-8") as f:
+            f.write("# 自检\n### R997 自检\n- F997-1 Given x, Then y。\n")
+        with open(tmp / "crates/nexus-cli/tests/scenarios.rs", "a", encoding="utf-8") as f:
+            f.write("\n// covers" + ": R" + "997\n")
+    expect("功能点缺少 covers", add_missing_feature_point, check_trace, "F997-1")
+
+    expect("TODO 没有票据号",
+           append("crates/nexus-core-proto/src/lib.rs", "\n// TODO 以后清理\n"),
+           check_notes, "TODO/FIXME/HACK")
+
     if license_ok("GPL-3.0") or not license_ok("MIT OR Apache-2.0") or license_ok("MIT AND GPL-3.0"):
         failures.append("许可证表达式的判断不正确")
     return failures
@@ -266,10 +355,10 @@ def main():
         failures = self_test()
         for f in failures:
             print(f"自检失败  {f}")
-        print("自检通过：7 类故意制造的违规都被拦住" if not failures else f"自检失败：{len(failures)} 项")
+        print("自检通过：9 类故意制造的违规都被拦住" if not failures else f"自检失败：{len(failures)} 项")
         return 1 if failures else 0
 
-    errors = check_arch(ROOT) + check_trace(ROOT)
+    errors = check_arch(ROOT) + check_trace(ROOT) + check_notes(ROOT)
     if "--no-license" not in args:
         errors += check_licenses(ROOT)
     for e in errors:
