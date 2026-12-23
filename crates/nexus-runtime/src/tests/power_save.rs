@@ -53,11 +53,12 @@ impl Connection for CountingConn {
 
 fn node_with_roster(
     active: Vec<(NodeId, &'static str, Option<u32>)>,
-) -> (Node<CountingTransport, TestSystem>, Rc<Cell<u32>>, Vec<(NodeId, String)>) {
+) -> (Node<CountingTransport, TestSystem>, Rc<Cell<u32>>, TestSystem) {
     let connects = Rc::new(Cell::new(0));
+    let system = TestSystem(Rc::new(TestState::default()));
     let node = Node::new(
         CountingTransport { id: 1, connects: connects.clone(), active },
-        TestSystem(Rc::new(TestState::default())),
+        system.clone(),
         "phone",
     )
     .unwrap();
@@ -80,7 +81,7 @@ fn node_with_roster(
             .into(),
     };
     node.trust.borrow_mut().roster = Some(roster.sign(&key));
-    (node, connects, devices.iter().map(|(n, id, _)| (*id, (*n).to_string())).collect())
+    (node, connects, system)
 }
 
 #[test]
@@ -119,4 +120,32 @@ fn cached_list_reads_cache_without_probing_and_merges_active_and_last_seen() {
     assert_eq!(n.report.role, Some(DeviceRole::Member));
     // 输出排序：本机第一。
     assert!(entries[0].is_self);
+}
+
+#[tokio::test]
+async fn background_probe_backs_off_explicit_bypasses_and_contact_resets() {
+    let laptop = NodeId([2; 32]);
+    let (node, connects, _) = node_with_roster(vec![]);
+    // 首次后台探测：两台其他设备各拨一次（都失败）。
+    let entries = node.list(None, ProbeMode::Background).await;
+    assert_eq!(connects.get(), 2);
+    assert!(entries.iter().filter(|e| !e.is_self).all(|e| !e.report.online));
+    // 退避期内再次后台探测：不再拨号，沿用最近结果。
+    let entries = node.list(None, ProbeMode::Background).await;
+    assert_eq!(connects.get(), 2, "15s 退避期内不应重复探测");
+    assert!(entries.iter().all(|e| !e.is_self || e.report.online));
+    // 显式用户命令绕过退避，强制再探测。
+    let _ = node.list(None, ProbeMode::Explicit).await;
+    assert_eq!(connects.get(), 4, "显式探测不受后台退避阻挡");
+    // 显式失败会继续累计退避，随后的后台探测仍跳过。
+    let _ = node.list(None, ProbeMode::Background).await;
+    assert_eq!(connects.get(), 4);
+    // 入站联系立即重置该 peer 的退避，下一次后台探测只重试它。
+    node.note_contact(laptop);
+    let _ = node.list(None, ProbeMode::Background).await;
+    assert_eq!(connects.get(), 5);
+    // 时间推进过退避窗口后到期重试；封顶与翻倍见 net-core 单测。
+    node.system.0.now_ms.set(16_000);
+    let _ = node.list(None, ProbeMode::Background).await;
+    assert_eq!(connects.get(), 6);
 }

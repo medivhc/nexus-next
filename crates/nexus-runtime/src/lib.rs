@@ -762,6 +762,13 @@ struct PendingJoin {
 type Task<'a> = Pin<Box<dyn Future<Output = ()> + 'a>>;
 type OpenedProxy<'a, T, S> = managed_policy::OpenedPolicyStream<'a, Upstream<<S as System>::Tcp, <<T as Transport>::Conn as Connection>::Stream>>;
 
+/// 探测调用面（R270）：显式用户命令强制探测；后台主动探测受连续失败退避约束。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeMode {
+    Explicit,
+    Background,
+}
+
 pub struct Node<T, S: System> {
     transport: T,
     system: S,
@@ -829,6 +836,10 @@ pub struct Node<T, S: System> {
     peer_online: RefCell<HashMap<NodeId, bool>>,
     /// 每台对端最近一次探测结果（R270）：只读缓存查询使用，不发起高频任务。
     probe_cache: RefCell<HashMap<NodeId, StatusReport>>,
+    /// 后台探测连续失败退避状态（R270）：(连续失败次数, 下次允许后台探测时刻)。
+    probe_failures: RefCell<HashMap<NodeId, (u32, Timestamp)>>,
+    /// 运行时电源模式档位（R270）：默认桌面行为；Android 外壳启动时注入，切换时更新。
+    power_policy: RefCell<nexus_net_core::power::PowerPolicy>,
     /// 每台对端上次与本机成功通信的时间（R193），持久化在数据目录；
     /// `nexus ls` 据此给离线设备标「最后在线 …前」。只记名册内的设备。
     last_seen: RefCell<BTreeMap<NodeId, Timestamp>>,
@@ -968,6 +979,8 @@ impl<T: Transport, S: System> Node<T, S> {
             metered,
             peer_online: RefCell::default(),
             probe_cache: RefCell::default(),
+            probe_failures: RefCell::default(),
+            power_policy: RefCell::new(nexus_net_core::power::PowerPolicy::desktop_default()),
             last_seen,
             last_seen_persisted_at: Cell::new(None),
             exit_to_own_addresses: Cell::new(false),
@@ -1953,8 +1966,9 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::Revoke { name } => self.revoke(&name).await.map(CtlResponse::Membership),
             CtlRequest::Recover { code } => self.recover(&code).await.map(CtlResponse::Membership),
             CtlRequest::RootRotate => self.rotate_root().await.map(CtlResponse::RootRotated),
-            CtlRequest::List => Ok(CtlResponse::List(self.list(agent_ref).await)),
+            CtlRequest::List => Ok(CtlResponse::List(self.list(agent_ref, ProbeMode::Explicit).await)),
             CtlRequest::CachedList => Ok(CtlResponse::List(self.cached_list(agent_ref))),
+            CtlRequest::BackgroundList => Ok(CtlResponse::List(self.list(agent_ref, ProbeMode::Background).await)),
             CtlRequest::SessionList { node } => self.remote_session_list(&node, agent_ref).await.map(CtlResponse::Sessions),
             CtlRequest::SessionKill { node, session } => {
                 self.remote_session_kill(&node, &session, agent_ref).await.map(|()| CtlResponse::Ok)
@@ -2318,7 +2332,7 @@ impl<T: Transport, S: System> Node<T, S> {
         let roster = self.roster().ok_or_else(|| err(ErrorCode::InvalidState, "本机还没有加入任何网络"))?;
         // 发现接口以设备身份探测，不能把未经验证的 grants 当作可见性凭证。
         // 执行和会话请求仍交给目标设备完整判定并审计，包括无效凭据的拒绝。
-        if matches!(req, CtlRequest::Status | CtlRequest::RemoteStatus { .. } | CtlRequest::Paths { .. } | CtlRequest::List | CtlRequest::CachedList | CtlRequest::SshHostKey { .. }) {
+        if matches!(req, CtlRequest::Status | CtlRequest::RemoteStatus { .. } | CtlRequest::Paths { .. } | CtlRequest::List | CtlRequest::CachedList | CtlRequest::BackgroundList | CtlRequest::SshHostKey { .. }) {
             agent.cert.validate(&roster, self.system.now()).map_err(|reason| denied(&reason))?;
         }
         if SecretKey::from_seed(agent.secret).public() != agent.cert.cert.agent {
@@ -5201,7 +5215,26 @@ impl<T: Transport, S: System> Node<T, S> {
             .ok_or_else(|| err(ErrorCode::UnknownNode, format!("不认识节点 {name_or_id}")))
     }
 
-    async fn probe(&self, device: &Device) -> Result<StatusReport, WireError> {
+    /// 设置运行时电源模式策略（R270）：ProbeMode 的退避参数与后续转接 tick 档位使用。
+    pub fn set_power_policy(&self, policy: nexus_net_core::power::PowerPolicy) {
+        *self.power_policy.borrow_mut() = policy;
+    }
+
+    /// 当前电源策略（R270）。
+    pub(crate) fn power_policy(&self) -> nexus_net_core::power::PowerPolicy {
+        *self.power_policy.borrow()
+    }
+
+    /// 探测调用面（R270）：显式用户命令强制探测；后台主动探测受连续失败退避约束。
+    async fn probe(&self, device: &Device, mode: ProbeMode) -> Result<StatusReport, WireError> {
+        let now = self.system.now();
+        if mode == ProbeMode::Background {
+            if let Some((_, next_at)) = self.probe_failures.borrow().get(&device.node_id).copied() {
+                if now < next_at {
+                    return Ok(self.cached_report(device));
+                }
+            }
+        }
         let started = self.system.now();
         // 探测总是以本机设备的身份进行；agent 能看到什么，由调用方按授权过滤。
         // R253：探针超时先淘汰缓存连接再重探一次——超时可能只是缓存连接已僵尸
@@ -5253,10 +5286,50 @@ impl<T: Transport, S: System> Node<T, S> {
             _ => Ok(offline),
         };
         // R270：记下最近一次探测结果供只读缓存查询（`CachedList`）使用，不新起任务。
-        if let Ok(report) = &result {
-            self.probe_cache.borrow_mut().insert(device.node_id, report.clone());
+        match &result {
+            Ok(report) => {
+                self.probe_cache.borrow_mut().insert(device.node_id, report.clone());
+                if report.online {
+                    self.probe_failures.borrow_mut().remove(&device.node_id);
+                } else {
+                    self.note_probe_failure(device.node_id);
+                }
+            }
+            Err(_) => self.note_probe_failure(device.node_id),
         }
         result
+    }
+
+    fn note_probe_failure(&self, peer: NodeId) {
+        let policy = self.power_policy();
+        let now = self.system.now();
+        let mut failures = self.probe_failures.borrow_mut();
+        let consecutive = failures.get(&peer).map_or(1, |(n, _)| n.saturating_add(1));
+        let delay_secs = nexus_net_core::power::probe_backoff_secs(
+            consecutive,
+            policy.probe_backoff_base_secs,
+            policy.probe_backoff_max_secs,
+        );
+        failures.insert(peer, (consecutive, Timestamp(now.0.saturating_add(delay_secs * 1_000))));
+    }
+
+    /// 一台设备最近一次探测结果（没有缓存时为离线报告），总带上最新的 `last_seen`（R270）。
+    fn cached_report(&self, device: &Device) -> StatusReport {
+        let mut report = self.probe_cache.borrow().get(&device.node_id).cloned().unwrap_or_else(|| StatusReport {
+            name: device.name.clone(),
+            node_id: device.node_id,
+            info: None,
+            online: false,
+            rtt_ms: None,
+            path: None,
+            role: Some(device.role),
+            profile: None,
+            last_seen: None,
+        });
+        report.name = device.name.clone();
+        report.role = Some(device.role);
+        report.last_seen = self.last_seen_of(device.node_id);
+        report
     }
 
     /// 对端在线与否变化时记一条诊断事件，带上探测失败的原因（R174）。
@@ -5301,6 +5374,8 @@ impl<T: Transport, S: System> Node<T, S> {
         if peer == self.me() {
             return;
         }
+        // R270：成功通信或入站联系立即清除后台探测退避。
+        self.probe_failures.borrow_mut().remove(&peer);
         let Some(roster) = self.roster() else { return };
         if roster.device(peer).is_none() {
             return;
@@ -5337,7 +5412,7 @@ impl<T: Transport, S: System> Node<T, S> {
         if device.node_id == self.me() {
             return Ok(self.local_status());
         }
-        self.probe(&device).await
+        self.probe(&device, ProbeMode::Explicit).await
     }
 
     /// 只读缓存设备列表（R270）：不探测任何对端。
@@ -5386,7 +5461,7 @@ impl<T: Transport, S: System> Node<T, S> {
         reports
     }
 
-    async fn list(&self, agent: Option<&AgentCredential>) -> Vec<ListEntry> {
+    async fn list(&self, agent: Option<&AgentCredential>, mode: ProbeMode) -> Vec<ListEntry> {
         let Some(roster) = self.roster() else {
             return vec![ListEntry { report: self.local_status(), is_self: true }];
         };
@@ -5395,7 +5470,7 @@ impl<T: Transport, S: System> Node<T, S> {
             if d.node_id == self.me() {
                 return ListEntry { report: self.local_status(), is_self: true };
             }
-            let report = self.probe(d).await.unwrap_or(StatusReport {
+            let report = self.probe(d, mode).await.unwrap_or(StatusReport {
                 name: d.name.clone(),
                 node_id: d.node_id,
                 info: None,

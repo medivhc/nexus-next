@@ -266,3 +266,23 @@ fn audit_rules_flags_overbroad_and_loopback_reject_is_protected() {
     let pub_ip = Target::parse("1.1.1.1:443").unwrap();
     assert_eq!(decide(&pub_ip, &rules), Decision::Rule { index: 0, outbound: Outbound::Reject });
 }
+
+// covers: R270
+#[test]
+fn probe_failure_backoff_starts_at_15s_doubles_and_caps_at_5min() {
+    use nexus_net_core::power::probe_backoff_secs;
+    let base = 15;
+    let max = 300;
+    assert_eq!(probe_backoff_secs(0, base, max), 0);
+    assert_eq!(probe_backoff_secs(1, base, max), 15);
+    assert_eq!(probe_backoff_secs(2, base, max), 30);
+    assert_eq!(probe_backoff_secs(3, base, max), 60);
+    assert_eq!(probe_backoff_secs(4, base, max), 120);
+    assert_eq!(probe_backoff_secs(5, base, max), 240);
+    assert_eq!(probe_backoff_secs(6, base, max), 300);
+    assert_eq!(probe_backoff_secs(u32::MAX, base, max), 300);
+    let balanced = PowerPolicy::for_mode(PowerMode::Balanced);
+    let powersave = PowerPolicy::for_mode(PowerMode::PowerSave);
+    assert_eq!(probe_backoff_secs(1, balanced.probe_backoff_base_secs, balanced.probe_backoff_max_secs), 15);
+    assert_eq!(probe_backoff_secs(7, powersave.probe_backoff_base_secs, powersave.probe_backoff_max_secs), 300);
+}

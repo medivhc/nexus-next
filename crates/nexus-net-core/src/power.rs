@@ -66,11 +66,24 @@ pub struct PowerPolicy {
     pub busy_poll_base_ms: u64,
     /// 连接中/重连中状态轮询退避的上限（毫秒，R270）：不能永远停在 5 秒。
     pub busy_poll_max_ms: u64,
+    /// 后台主动探测连续失败的起始退避（秒，R270）：15s 起翻倍、封顶 5min。
+    pub probe_backoff_base_secs: u64,
+    /// 后台主动探测退避上限（秒，R270）。
+    pub probe_backoff_max_secs: u64,
 }
 
 /// 连接中/重连中状态轮询间隔（R270）：第 `round` 轮起按 2 倍退避，封顶 `max_ms`。
 pub fn busy_poll_interval_ms(base_ms: u64, max_ms: u64, round: u32) -> u64 {
     base_ms.saturating_mul(1u64 << round.min(16)).min(max_ms)
+}
+
+/// 后台主动探测连续 `failures` 次失败后的退避秒数（R270）：15s、30s、60s… 封顶 5min。
+/// 成功通信或入站联系后由调用方清零；显式用户命令不走此退避。
+pub fn probe_backoff_secs(failures: u32, base_secs: u64, max_secs: u64) -> u64 {
+    if failures == 0 {
+        return 0;
+    }
+    base_secs.saturating_mul(1u64 << (failures - 1).min(16)).min(max_secs)
 }
 
 impl PowerPolicy {
@@ -85,6 +98,8 @@ impl PowerPolicy {
                 connection_idle_timeout_secs: 125,
                 allow_multipath_redundancy: false,
                 status_poll_interval_ms: 60_000,
+                probe_backoff_base_secs: 15,
+                probe_backoff_max_secs: 300,
                 busy_poll_base_ms: 5_000,
                 busy_poll_max_ms: 60_000,
             },
@@ -97,6 +112,8 @@ impl PowerPolicy {
                 connection_idle_timeout_secs: 300,
                 allow_multipath_redundancy: false,
                 status_poll_interval_ms: 180_000,
+                probe_backoff_base_secs: 15,
+                probe_backoff_max_secs: 300,
                 busy_poll_base_ms: 5_000,
                 busy_poll_max_ms: 120_000,
             },
@@ -109,6 +126,8 @@ impl PowerPolicy {
                 connection_idle_timeout_secs: 30,
                 allow_multipath_redundancy: true,
                 status_poll_interval_ms: 10_000,
+                probe_backoff_base_secs: 15,
+                probe_backoff_max_secs: 300,
                 busy_poll_base_ms: 5_000,
                 busy_poll_max_ms: 30_000,
             },
@@ -129,6 +148,8 @@ impl PowerPolicy {
             status_poll_interval_ms: 60_000,
             busy_poll_base_ms: 5_000,
             busy_poll_max_ms: 60_000,
+            probe_backoff_base_secs: 15,
+            probe_backoff_max_secs: 300,
         }
     }
 }

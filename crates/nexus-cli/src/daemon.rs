@@ -358,6 +358,10 @@ async fn run_inner(
     diag_config["name"] = nexus_fabric::diag::json!(name);
     nexus_fabric::diag::emit("daemon.start", diag_config);
     let node = Node::new(transport, system, &name)?;
+    node.set_power_policy(match power_mode {
+        Some(mode) => nexus_net_core::power::PowerPolicy::for_mode(mode),
+        None => nexus_net_core::power::PowerPolicy::desktop_default(),
+    });
     // R188：电脑和服务器上的 daemon 默认承担转接（手机应用默认不承担）；nexus transit disable 显式关掉的优先。
     node.set_transit_default(true);
     // 同机归属与能力标签（R148）：不进名册，只在节点自述里。
@@ -718,7 +722,8 @@ async fn ask(tx: &mpsc::Sender<CtlCall>, req: CtlRequest) -> Option<CtlResponse>
 
 /// 现在在线的其他设备的名字。
 async fn online_peers(tx: &mpsc::Sender<CtlCall>) -> Vec<String> {
-    match ask(tx, CtlRequest::List).await {
+    // R270：升级确认是后台主动探测，走带失败退避的调用面；用户显式命令仍走 `List`。
+    match ask(tx, CtlRequest::BackgroundList).await {
         Some(CtlResponse::List(entries)) => entries.into_iter().filter(|e| !e.is_self && e.report.online).map(|e| e.report.name).collect(),
         _ => Vec::new(),
     }
