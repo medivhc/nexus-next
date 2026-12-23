@@ -1344,3 +1344,6 @@
 - 活 daemon 的 marker 被删除或被其他端口/key 覆盖时，`accept` 循环 500ms 内重建/原子替换回自己的 marker；`Drop` 只删除属于自己 `(dev, ino)` 的 marker。
 - 强杀残留 marker（死端口、过期半截、认证不符）仍按原探测逻辑回收；端口有人监听但不完成认证握手时保守拒绝并保留 marker。
 
+### R280 工作区 MCP 历史、同步、合并、建目录
+- 状态：已实现（#198 完整 CI 8 项通过；复用现有 CLI 和权限的四项 MCP 工具。实际 Agent 宿主接入待验证；对比与安全移动另行设计。）
+- 新工具 nexus_drive_log（读）、nexus_drive_sync / nexus_drive_merge / nexus_drive_mkdir（写），沿用常驻程序授权、审批及审计。不更改线上协议、持久化或默认同步行为。

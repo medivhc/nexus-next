@@ -4549,6 +4549,10 @@ pub const MCP_REASON_TOOLS: &[&str] = &[
     "nexus_drive_status",
     "nexus_drive_commit",
     "nexus_drive_where",
+    "nexus_drive_log",
+    "nexus_drive_sync",
+    "nexus_drive_merge",
+    "nexus_drive_mkdir",
     "ask_human",
     "phone_capture_photo",
     "phone_record_audio",
@@ -4745,6 +4749,26 @@ fn mcp_tool_list() -> Value {
         {
             "name": "nexus_drive_where",
             "description": "查看工作区或路径的数据分布、副本列表、同步状态与本机缓存量。",
+            "inputSchema": { "type": "object", "properties": { "path": drive_path }, "required": ["path"] },
+        },
+        {
+            "name": "nexus_drive_log",
+            "description": "工作区的提交历史，新的在前：提交号、说明、提交设备和时间。",
+            "inputSchema": { "type": "object", "properties": { "ws": ws }, "required": ["ws"] },
+        },
+        {
+            "name": "nexus_drive_sync",
+            "description": "和存储设备同步工作区：取回目录结构、推送本机提交或报告分叉。需要写权限；有冲突时不自动覆盖未提交修改。",
+            "inputSchema": { "type": "object", "properties": { "ws": ws }, "required": ["ws"] },
+        },
+        {
+            "name": "nexus_drive_merge",
+            "description": "显式合并分叉的工作区提交并推送；冲突保留副本，使用前确认分叉且没有未提交修改。",
+            "inputSchema": { "type": "object", "properties": { "ws": ws }, "required": ["ws"] },
+        },
+        {
+            "name": "nexus_drive_mkdir",
+            "description": "在工作区新建空目录及必要的父目录，改动需另外提交。",
             "inputSchema": { "type": "object", "properties": { "path": drive_path }, "required": ["path"] },
         },
         {
@@ -5080,6 +5104,22 @@ async fn mcp_call<C: Ctl>(ctl: &C, name: &str, args: &Value) -> (Value, bool) {
         },
         "nexus_drive_where" => match text("path") {
             Some(path) => Cmd::Drive { cmd: drive::DriveCmd::Where { path, json: true } },
+            None => return (json!({ "error": "usage", "message": "缺少 path" }), true),
+        },
+        "nexus_drive_log" => match text("ws") {
+            Some(ws) => Cmd::Drive { cmd: drive::DriveCmd::Log { ws, json: true } },
+            None => return (json!({ "error": "usage", "message": "缺少 ws" }), true),
+        },
+        "nexus_drive_sync" => match text("ws") {
+            Some(ws) => Cmd::Drive { cmd: drive::DriveCmd::Sync { ws, json: true } },
+            None => return (json!({ "error": "usage", "message": "缺少 ws" }), true),
+        },
+        "nexus_drive_merge" => match text("ws") {
+            Some(ws) => Cmd::Drive { cmd: drive::DriveCmd::Merge { ws, json: true } },
+            None => return (json!({ "error": "usage", "message": "缺少 ws" }), true),
+        },
+        "nexus_drive_mkdir" => match text("path") {
+            Some(path) => Cmd::Drive { cmd: drive::DriveCmd::Mkdir { path, json: true } },
             None => return (json!({ "error": "usage", "message": "缺少 path" }), true),
         },
         "nexus_path" => Cmd::Path { device: text("device"), json: true },
