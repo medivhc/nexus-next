@@ -3394,6 +3394,7 @@ dependencies = [
  "nexus-net-core",
  "nexus-term-proto",
  "postcard",
+ "proptest",
  "serde",
 ]
 
