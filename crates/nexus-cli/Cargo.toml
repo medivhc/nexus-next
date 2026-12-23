@@ -68,6 +68,9 @@ libc = "0.2"
 ring = "0.17"
 nix = { workspace = true, features = ["sched"] }
 
+[target.'cfg(target_os = "android")'.dependencies]
+libc = "0.2"
+
 [[bin]]
 name = "nexus"
 path = "src/main.rs"

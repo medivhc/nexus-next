@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import shutil
 import tempfile
+import time
 
 from android_management_e2e import APP, DATA, Device, host_fixture, type_text
 from android_proxy_e2e import wait_for
@@ -67,8 +68,7 @@ def fill(device, name, value):
         device.shell("input", "keyevent", "KEYCODE_BACK")
 
 
-def check_ui(device, ws, pin, expected_hash):
-    device.shell("am", "start", "-n", f"{APP}/.MainActivity")
+def check_ui(device, ws, pin, expected_hash, relay):
     def open_download():
         tree = device.ui()
         if device.tap(tree, lambda item: item == "workspace_download_open"):
@@ -82,7 +82,33 @@ def check_ui(device, ws, pin, expected_hash):
         height = height or 1600
         device.shell("input", "swipe", 360, height * 4 // 5, 360, height // 3, 450)
         return False
-    wait_for("open real Workspace download UI", open_download, timeout=75)
+    def open_page():
+        device.shell("am", "start", "-n", f"{APP}/.MainActivity")
+        wait_for("open real Workspace download UI", open_download, timeout=75)
+
+    def force_stop_reconnect():
+        # Same enrolled identity and relay. No fresh enrollment or data clear.
+        device.shell("am", "force-stop", APP)
+        device.shell("am", "start", "-n", f"{APP}/.Automation", "--es", "name", "phone",
+                     "--es", "relay", relay, "--ez", "discovery", "false", "--es", "rendezvous", "disabled")
+        wait_for("same enrolled Android sees home after restart",
+                 lambda: device.nexus("status", "home", check=False).get("online"), timeout=100)
+        open_page()
+
+    def resume(job_dir):
+        job = job_dir.rsplit("/", 1)[-1]
+        wait_for("same job restored but not started",
+                 lambda: field_text(device, "workspace_download_job") == job
+                 and field_text(device, "workspace_download_state") == "下载失败", timeout=35)
+        # A restored request is a prompt, not a background job.
+        time.sleep(1)
+        assert field_text(device, "workspace_download_state") == "下载失败"
+        device.wait_tap("explicit continue same job", lambda item: item == "workspace_download_resume")
+        wait_for("same pinned job completed",
+                 lambda: field_text(device, "workspace_download_job") == job
+                 and field_text(device, "workspace_download_state") == "下载完成", timeout=330)
+
+    open_page()
 
     def submit(path, expected_state):
         prior_job = field_text(device, "workspace_download_job")
@@ -103,6 +129,27 @@ def check_ui(device, ws, pin, expected_hash):
     dir_job = submit(ws + ":/", "下载完成")
     assert_file(device, dir_job + "/content/nested/payload.bin", expected_hash)
     assert device.shell("stat", "-c", "%a", dir_job + "/content/empty") == "700"
+    # Verify real process-death recovery of the already published receipt. Its
+    # immutable ID and contents survive, and an explicit retry is idempotent.
+    force_stop_reconnect()
+    resume(dir_job)
+    assert_file(device, dir_job + "/content/nested/payload.bin", expected_hash)
+    assert device.adb("shell", f"test ! -e {dir_job}/.partial && echo absent") == "absent"
+
+    # Submit while the VPN/daemon is stopped. This is an actual offline task
+    # submission (not a fake stage), followed by app process death/reconnect.
+    # Completed-file reuse after an interruption *mid-directory* is covered
+    # separately by the native fault-injection integration test.
+    device.shell("am", "start", "-n", f"{APP}/.Automation", "--es", "action", "stop")
+    wait_for("VPN core stopped", lambda: not device.nexus("status", check=False).get("name"), timeout=45)
+    open_page()
+    offline_job = submit(ws + ":/nested/payload.bin", "下载失败")
+    assert device.adb("shell", f"test ! -e {offline_job}/content && echo absent") == "absent"
+    force_stop_reconnect()
+    # Before explicit Resume the offline task still has no published content.
+    assert device.adb("shell", f"test ! -e {offline_job}/content && echo absent") == "absent"
+    resume(offline_job)
+    assert_file(device, offline_job + "/content/payload.bin", expected_hash)
     empty_job = submit(ws + ":/empty", "下载完成")
     assert device.shell("stat", "-c", "%a", empty_job + "/content") == "700"
     assert device.shell("ls", "-A", empty_job + "/content") == "", "empty directory not empty"
@@ -143,10 +190,10 @@ def run(args, work):
         assert before, "could not inspect pinned snapshot"
 
         # UI interaction and independent file verification are provided below.
-        check_ui(device, ws, pin, expected_hash)
+        check_ui(device, ws, pin, expected_hash, relay)
         after = device.nexus("drive", "ls", ws + ":/", "--at", pin)
         assert after == before, "download mutated pinned tree metadata"
-        print(json.dumps({"verified": "Android pinned Workspace file + directory; old content hash; empty directory; private storage; failed path does not publish",
+        print(json.dumps({"verified": "Android pinned Workspace file + directory; old content hash; empty directory; private storage; failed path does not publish; process restart restores same job; explicit retry of published and offline tasks",
                           "old_commit": pin, "latest_commit": latest}, ensure_ascii=False), flush=True)
 
 
