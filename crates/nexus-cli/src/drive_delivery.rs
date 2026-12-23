@@ -22,6 +22,44 @@ use std::{
 
 const MAX_FILE: u64 = 128 * 1024 * 1024;
 
+// Allow 30s for connection/setup, plus one second for every partial 64 KiB.
+// At the 128 MiB maximum this is bounded at 34m38s per source.
+fn source_deadline(size: u64) -> Duration {
+    Duration::from_secs(30 + size.min(MAX_FILE).div_ceil(64 * 1024))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AttemptFailure {
+    Timeout,
+    Transport,
+    Integrity,
+}
+
+impl AttemptFailure {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Timeout => "timeout",
+            Self::Transport => "transport",
+            Self::Integrity => "integrity",
+        }
+    }
+}
+
+// A Workspace Cat may fetch all missing CAS chunks before sending its first
+// response. Do not use a 30s idle timeout while that fetch is in progress.
+async fn checked_attempt(
+    file: &File,
+    deadline: Duration,
+    attempt: impl std::future::Future<Output = Result<Vec<u8>, AttemptFailure>>,
+) -> Result<Vec<u8>, AttemptFailure> {
+    match tokio::time::timeout(deadline, attempt).await {
+        Err(_) => Err(AttemptFailure::Timeout),
+        Ok(Err(failure)) => Err(failure),
+        Ok(Ok(bytes)) if matches(&bytes, file) => Ok(bytes),
+        Ok(Ok(_)) => Err(AttemptFailure::Integrity),
+    }
+}
+
 #[derive(Clone)]
 struct File {
     content: Hash,
@@ -220,28 +258,29 @@ fn dir_identity(dest: &Path) -> Result<Option<(u64, u64)>, Failure> {
     }
 }
 
-async fn workspace<C: Ctl>(ctl: &C, locator: &str, size: u64) -> Result<Vec<u8>, String> {
-    let (path, at) = locator.rsplit_once('@').ok_or("Workspace 来源缺少 @提交号")?;
-    let _: DrivePath = path.parse()?;
-    at.parse::<Hash>().map_err(|_| "Workspace 来源需要完整提交号")?;
+async fn workspace<C: Ctl>(ctl: &C, locator: &str, size: u64) -> Result<Vec<u8>, AttemptFailure> {
+    let (path, at) = locator.rsplit_once('@').ok_or(AttemptFailure::Transport)?;
+    let _: DrivePath = path.parse().map_err(|_| AttemptFailure::Transport)?;
+    at.parse::<Hash>().map_err(|_| AttemptFailure::Transport)?;
     let mut s = ctl.open(CtlRequest::Drive(DriveRequest::Cat {
         path: path.to_owned(),
         at: Some(at.to_owned()),
         offset: 0,
         length: Some(size + 1),
-    })).await.map_err(|e| e.to_string())?;
+    })).await.map_err(|_| AttemptFailure::Transport)?;
     match s.rx.recv().await {
         Some(CtlResponse::Ok) => {}
-        Some(CtlResponse::Error(e)) => return Err(e.message),
-        _ => return Err("常驻程序未开始传输".into()),
+        Some(CtlResponse::Error(_)) => return Err(AttemptFailure::Transport),
+        _ => return Err(AttemptFailure::Transport),
     }
     let mut bytes = Vec::new();
     loop {
         match s.rx.recv().await {
             Some(CtlResponse::PipeData(b)) if bytes.len() as u64 + b.len() as u64 <= size => bytes.extend(b),
             Some(CtlResponse::PipeEnd) => return Ok(bytes),
-            Some(CtlResponse::Error(e)) => return Err(e.message),
-            _ => return Err("Workspace 文件传输中断或超出快照长度".into()),
+            Some(CtlResponse::PipeData(_)) => return Err(AttemptFailure::Integrity),
+            Some(CtlResponse::Error(_)) => return Err(AttemptFailure::Transport),
+            _ => return Err(AttemptFailure::Transport),
         }
     }
 }
@@ -345,21 +384,31 @@ pub(super) async fn deliver<C: Ctl>(
     for file_plan in plan.files {
         let file = &desired.files[&file_plan.path];
         let mut accepted = None;
-        for source in file_plan.sources {
+        let mut failures = Vec::new();
+        for (index, source) in file_plan.sources.into_iter().enumerate() {
+            let kind = match &source.kind { SourceKind::Http => "HTTP", SourceKind::Workspace => "Workspace" };
             let attempt = async {
                 match source.kind {
-                    SourceKind::Http => http(&source.locator, file.size).await,
+                    SourceKind::Http => http(&source.locator, file.size).await.map_err(|_| AttemptFailure::Transport),
                     SourceKind::Workspace => workspace(ctl, &source.locator, file.size).await,
                 }
             };
-            if let Ok(Ok(bytes)) = tokio::time::timeout(Duration::from_secs(30), attempt).await {
-                if matches(&bytes, file) {
+            match checked_attempt(file, source_deadline(file.size), attempt).await {
+                Ok(bytes) => {
                     accepted = Some(bytes);
                     break;
                 }
+                Err(failure) => {
+                    // Never expose the locator or underlying error, which may contain
+                    // a signed URL or private query parameters.
+                    failures.push(format!("#{} {kind}: {}", index + 1, failure.label()));
+                }
             }
         }
-        let bytes = accepted.ok_or_else(|| invalid(format!("无法从任何来源取得经过验证的文件：{}", file_plan.path)))?;
+        let bytes = accepted.ok_or_else(|| invalid(format!(
+            "无法从任何来源取得经过验证的文件：{}（{}）",
+            file_plan.path, failures.join(", ")
+        )))?;
         write_file(&file_plan.path, &bytes)?;
         transferred_bytes += file.size;
         transferred.push(file_plan.path);
@@ -377,4 +426,33 @@ pub(super) async fn deliver<C: Ctl>(
     let flags = if original.is_some() { RenameFlags::EXCHANGE } else { RenameFlags::NOREPLACE };
     renameat_with(CWD, &target, CWD, &dest, flags).map_err(|e| local(e.into()))?;
     Ok(Report { snapshot: at.to_owned(), transferred, reused: plan.already_present, transferred_bytes })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_budget_scales_but_is_bounded() {
+        assert_eq!(source_deadline(0).as_secs(), 30);
+        assert_eq!(source_deadline(1).as_secs(), 31);
+        assert_eq!(source_deadline(8 * 1024 * 1024).as_secs(), 158);
+        assert_eq!(source_deadline(MAX_FILE).as_secs(), 2078);
+        assert_eq!(source_deadline(u64::MAX), source_deadline(MAX_FILE));
+    }
+
+    #[tokio::test]
+    async fn checked_attempt_classifies_timeout_transport_and_integrity() {
+        let bytes = b"expected";
+        let file = File { size: bytes.len() as u64, content: identity(bytes), exec: false };
+        let budget = Duration::from_millis(5);
+        assert_eq!(checked_attempt(&file, budget, std::future::pending()).await,
+            Err(AttemptFailure::Timeout));
+        assert_eq!(checked_attempt(&file, budget, async { Err(AttemptFailure::Transport) }).await,
+            Err(AttemptFailure::Transport));
+        assert_eq!(checked_attempt(&file, budget, async { Ok(b"mismatch".to_vec()) }).await,
+            Err(AttemptFailure::Integrity));
+        assert_eq!(checked_attempt(&file, budget, async { Ok(bytes.to_vec()) }).await,
+            Ok(bytes.to_vec()));
+    }
 }

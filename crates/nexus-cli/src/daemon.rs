@@ -206,21 +206,22 @@ fn machine_id() -> Result<String, String> {
 pub const DEFAULT_TRANSIT_UDP: std::net::SocketAddr =
     std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 34342);
 
-/// 成员中继的默认监听地址（R129）；cli 的 `--relay-bind` 默认值与它保持一致。
-pub const DEFAULT_RELAY_BIND: std::net::SocketAddr =
-    std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 3340);
-
-/// R269 / F7: 端口冲突时是否允许换空闲端口。只有用默认地址（没显式指定，或显式写了默认值）
-/// 才自动换；显式指定别的地址端口被占用时报错指路，避免悄悄换到用户没预期的端口。
-fn relay_bind_fallback_allowed(bind: std::net::SocketAddr) -> bool {
-    bind == DEFAULT_RELAY_BIND
+fn member_relay_can_retry(error: &io::Error, implicit: bool) -> bool {
+    implicit && error.kind() == io::ErrorKind::AddrInUse
 }
 
-/// R269 / F7: 端口被占用且不允许换端口时的错误文案，引导用户用 `--relay-bind`。
-fn relay_bind_conflict_hint(bind: std::net::SocketAddr, err: &str) -> String {
-    format!(
-        "成员中继端口 {bind} 被占用（{err}）；同机锚点默认也用 3340。用 --relay-bind <地址:端口> 指定空闲端口，例如 --relay-bind 0.0.0.0:3341"
-    )
+async fn spawn_member_relay(bind: std::net::SocketAddr, implicit: bool, admission: nexus_fabric_iroh::pool::Admission) -> io::Result<nexus_fabric_iroh::pool::MemberRelay> {
+    use nexus_fabric_iroh::pool::MemberRelay;
+    match MemberRelay::spawn(bind, admission.clone()).await {
+        Ok(relay) => Ok(relay),
+        Err(error) if member_relay_can_retry(&error, implicit) => {
+            let relay = MemberRelay::spawn(std::net::SocketAddr::new(bind.ip(), 0), admission).await?;
+            eprintln!("nexus daemon: 成员中继默认端口 {bind} 被占用，已换到空闲端口");
+            Ok(relay)
+        }
+        Err(error) if error.kind() == io::ErrorKind::AddrInUse => Err(io::Error::new(error.kind(), format!("成员中继端口 {bind} 被占用（{error}）；用 --relay-bind <地址:端口> 指定空闲端口，例如 0.0.0.0:3341"))),
+        Err(error) => Err(error),
+    }
 }
 
 /// `daemon` 的连通性韧性参数（R127–R135）。
@@ -230,6 +231,8 @@ pub struct MeshOptions {
     pub extra_rendezvous: Vec<String>,
     /// `--serve-relay`：在这个地址上提供只准入名册成员的中继（R129）。
     pub serve_relay: Option<std::net::SocketAddr>,
+    /// 未显式指定 --relay-bind 时，端口冲突可自动回退（R271）。
+    pub serve_relay_fallback: bool,
     /// `--gateway`：打开 LAN Gateway，在局域网里广播网关票据（R135）。
     pub gateway: bool,
     /// `--transit-udp`：转接 UDP 数据面的监听地址（R183）。
@@ -324,24 +327,7 @@ async fn run_inner(
     let _member_relay = match mesh.serve_relay {
         None => None,
         Some(bind) => {
-            // R269 / F7: 默认端口被同机锚点/其他进程占用时换空闲端口并打印实际地址；
-            // 显式 --relay-bind 的端口被占用则报错指路，不悄悄换端口。
-            let relay = match nexus_fabric_iroh::pool::MemberRelay::spawn(bind, transport.admission()).await {
-                Ok(r) => r,
-                Err(e) if relay_bind_fallback_allowed(bind) => {
-                    let any = std::net::SocketAddr::new(bind.ip(), 0);
-                    match nexus_fabric_iroh::pool::MemberRelay::spawn(any, transport.admission()).await {
-                        Ok(r) => {
-                            eprintln!("nexus daemon: 成员中继默认端口 {bind} 被占用，已换到空闲端口");
-                            r
-                        }
-                        Err(e2) => {
-                            return Err(io::Error::new(e2.kind(), relay_bind_conflict_hint(bind, &format!("{e}；{e2}"))));
-                        }
-                    }
-                }
-                Err(e) => return Err(io::Error::new(e.kind(), relay_bind_conflict_hint(bind, &e.to_string()))),
-            };
+            let relay = spawn_member_relay(bind, mesh.serve_relay_fallback, transport.admission()).await?;
             if let Some(addr) = relay.addr() {
                 eprintln!("nexus daemon: 成员中继在 http://{addr}（只准入名册成员；用 nexus relay add --served-by 加入候选池）");
                 member_relay_addr = Some(addr.to_string());
@@ -1175,22 +1161,45 @@ mod mix_tests {
 
 #[cfg(test)]
 mod relay_bind_tests {
-    // covers: R269
+    // covers: R271
     use super::*;
+    use clap::Parser;
 
     #[test]
-    fn default_bind_falls_back_explicit_bind_reports() {
-        // 默认地址允许换端口；显式指定别的地址端口被占用时指路。
-        assert!(relay_bind_fallback_allowed(DEFAULT_RELAY_BIND));
-        let explicit = std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 3340);
-        assert!(!relay_bind_fallback_allowed(explicit));
+    fn cli_distinguishes_implicit_and_explicit_default() {
+        let implicit = crate::Cli::try_parse_from(["nexus", "daemon", "--serve-relay"]).unwrap();
+        assert!(matches!(implicit.cmd, crate::Cmd::Daemon { relay_bind: None, .. }));
+        let explicit = crate::Cli::try_parse_from(["nexus", "daemon", "--serve-relay", "--relay-bind", "0.0.0.0:3340"]).unwrap();
+        assert!(matches!(explicit.cmd, crate::Cmd::Daemon { relay_bind: Some(ref bind), .. } if bind == "0.0.0.0:3340"));
+        for kind in [io::ErrorKind::PermissionDenied, io::ErrorKind::AddrNotAvailable, io::ErrorKind::Other] {
+            assert!(!member_relay_can_retry(&io::Error::from(kind), true));
+        }
     }
 
-    #[test]
-    fn conflict_hint_points_to_relay_bind() {
-        let hint = relay_bind_conflict_hint(DEFAULT_RELAY_BIND, "Address already in use (os error 98)");
-        assert!(hint.contains("被占用") && hint.contains("--relay-bind"), "{hint}");
-        assert!(hint.contains("3341"), "{hint}");
-        assert!(hint.contains("同机锚点"), "{hint}");
+    #[tokio::test]
+    async fn occupied_port_only_retries_when_implicit() {
+        use nexus_fabric_iroh::pool::Admission;
+
+        // Hold a real listening socket on an OS-assigned port: no fixed port dependency.
+        let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let occupied = holder.local_addr().unwrap();
+        let admission = Admission::default();
+        let error = spawn_member_relay(occupied, false, admission.clone()).await.err().expect("explicit bind must fail");
+        assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+        assert!(error.to_string().contains("--relay-bind"));
+        assert!(!admission.serving(), "failed bind must not advertise serving");
+
+        let relay = spawn_member_relay(occupied, true, admission.clone()).await.unwrap();
+        let bound = relay.addr().expect("running relay must expose its bind address");
+        assert_ne!(bound.port(), occupied.port());
+        assert_ne!(bound.port(), 0);
+        assert_eq!(bound.ip(), occupied.ip());
+        assert!(admission.serving());
+        // Confirm the returned actual address accepts TCP connections while original port remains held.
+        let connection = tokio::net::TcpStream::connect(bound).await.unwrap();
+        drop(connection);
+        relay.shutdown().await;
+        assert!(!admission.serving(), "shutdown must clear serving");
+        drop(holder);
     }
 }

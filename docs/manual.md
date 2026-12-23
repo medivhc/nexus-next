@@ -1548,7 +1548,7 @@ home relay 故障（退出或不通）时设备在 10 秒内换到下一个候�
 
 提供成员中继（`--serve-relay`）的设备运行 `nexus relay ls` 时，末尾（`--json` 的 `member_relay`）会显示本机成员中继的准入统计：已拒绝次数与最近一次拒绝的端点/原因（名册外设备或超过每台设备连接上限）；新增拒绝同时记入连通性事件 `relay.admission.denied`（`nexus doctor --events` 与管理端 events 可见）。
 
-同机跑多个角色（锚点 + 成员中继 + 转接 udp）时，默认端口冲突会自动换空闲端口并打印实际地址；成员中继默认 `0.0.0.0:3340` 若被同机锚点占用，会换到空闲端口（按打印的地址 `relay add --served-by` 加入候选池）。若用 `--relay-bind <地址:端口>` 显式指定且端口被占用，会报错并提示换端口，不会悄悄改用别的端口。
+未指定 `--relay-bind` 时，成员中继默认 `0.0.0.0:3340` 若被同机锚点占用，将换到空闲端口（按打印地址 `relay add --served-by` 加入候选池）。显式指定任意地址（包括默认地址）时，端口占用只报错指路，非占用错误原样报告。
 
 设备若配置了下发的自有中继、却改用公共后备中继（例如 win 用上 iroh 官方 EU 中继），会记连通性事件 `relay.unexpected`（Warning）并在切回自有中继时记 `relay.unexpected.recovered`（Info）；`nexus doctor --events` 与管理端 events 可见。纯公共模式（没有自有中继候选）不告警，避免误报。
 

@@ -1304,8 +1304,7 @@
 - 纯公共模式（无自有候选）不告警；用集合差集去重，只在状态变化时记事件。
 - 诚实边界：判定基于传输层 `fallback` 标记（iroh 官方 EU/NA/AP 公共中继），不识别第三方公共中继；远端诊断需管理设备或 manage-diagnostics 权限。
 
-### R269 `--serve-relay` 端口冲突预检/自动换端口（F7）
-- 状态：已实现（纯 CLI + 单测；未改 wire/协议；单测 2 项 PASS，cargo check PASS。见 [需求与验收](docs/feature-points/relay-bind-conflict.md)）
-- 默认 `--relay-bind 0.0.0.0:3340` 被同机锚点/其他进程占用时，自动换空闲端口并打印实际监听地址（对齐转接 UDP 的 fallback 模式）。
-- 显式指定 `--relay-bind <地址:端口>` 且被占用时，报错指路 `--relay-bind`（含同机锚点默认 3340 的提示与示例端口 3341），不再裸退。
-- 诚实边界：换端口后成员中继地址变化，需按打印的实际地址 `relay add --served-by` 加入候选池；显式端口冲突尊重用户意图、不自动换。
+### R271 成员中继端口冲突处理（F7）
+- 状态：待实现（代码及真实 TCP 端口冲突回归测试已准备；待 Rust CI 验收。见 [需求与验收](docs/feature-points/relay-bind-conflict.md)）
+- 仅未指定 `--relay-bind` 时，默认 `0.0.0.0:3340` 遇到真实 AddrInUse 后自动换空闲端口，打印实际监听地址。
+- 显式指定包括默认值，冲突则报错指路；非端口占用错误不重试、不误报。绑定成功才发布成员中继状态。
