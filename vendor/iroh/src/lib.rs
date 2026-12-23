@@ -330,10 +330,71 @@ pub fn nexus_set_preferred_relays(urls: impl IntoIterator<Item = RelayUrl>) {
     }
 }
 
-/// NEXUS: 这次测到延迟的中继是 `measured` 时，`url` 能不能当 home（R182）：优先集合里有测到的，就只能选优先集合里的；
-/// 否则都可以。
+/// NEXUS: `url` 是否是本机不可被外部设备到达的地址（R269）：`localhost`、loopback
+/// （含 IPv4-mapped IPv6 回环）或 unspecified（`0.0.0.0`/`::`）。
+///
+/// 与 `nexus_fabric::relay_url_is_loopback` 同语义；两份实现由 `nexus-fabric-iroh`
+/// 的共享测试向量锁定一致。未直接依赖 `nexus-fabric`：vendor 是底层传输实现，
+/// `nexus-fabric` 是其上层契约，反向路径依赖会造成层级倒置（并拖入 workspace 依赖图），
+/// 因此把这段纯地址文本判定集中在 nexus 补丁函数里而不是复制到多处调用点。
+pub fn nexus_relay_url_is_local_only(url: &RelayUrl) -> bool {
+    let raw = url.as_str();
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return false;
+    };
+    if scheme.is_empty() {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit_once('@').map(|(_, host)| host).unwrap_or(authority);
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let host = host.trim_end_matches('.');
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let Ok(ip) = host.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    if ip.is_loopback() || ip.is_unspecified() {
+        return true;
+    }
+    match ip {
+        std::net::IpAddr::V4(_) => false,
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified()),
+    }
+}
+
+/// NEXUS: 这次测到延迟的中继是 `measured` 时，`url` 能不能当 home（R182/R269）：
+/// 非本机不可达地址沿用原逻辑——优先集合里有测到的，就只能选优先集合里的；否则都可以。
+/// 本机不可达地址（loopback/unspecified，R269）只在以下情况可作 home：
+/// - `preferred` 显式包含 `url`（原语义，含 `preferred=[loopback]` 的仅本机开发/最后手段场景）；
+/// - `measured` 非空、`measured` 全部都是本机不可达地址且 `url` 在 `measured` 中：
+///   `NEXUS_PREFERRED_RELAYS` 是进程全局（R182），同进程多个 endpoint 会互相覆写 `preferred`；
+///   本 endpoint 实测到的只有 loopback 时必须能在自己的 loopback 池内 failover，不受别的
+///   endpoint 覆写的全局 `preferred` 影响。
+///
+/// 时序语义：`preferred=[signal]` 但 signal 尚未测到时，本 endpoint 的 `measured` 仅 loopback，
+/// 会按上一条临时允许 loopback；signal 一旦测到，`measured` 含非本机地址，下一轮 report
+/// 立即拒绝 loopback 并切换。`measured` 混合（含非本机地址）且 `url` 不在 `preferred` 时
+/// 一律拒绝（tencent 场景 localhost 仍被拒，R269 不回退）。`preferred` 为空时同理：measured
+/// 仅 loopback 允许（仅本机/全局 preferred 为空），measured 混合拒绝 loopback、非本机维持允许。
 pub fn nexus_home_allowed(measured: &[RelayUrl], preferred: &[RelayUrl], url: &RelayUrl) -> bool {
-    !measured.iter().any(|m| preferred.contains(m)) || preferred.contains(url)
+    let allowed = !measured.iter().any(|m| preferred.contains(m)) || preferred.contains(url);
+    if nexus_relay_url_is_local_only(url) {
+        if preferred.contains(url) {
+            return true;
+        }
+        return !measured.is_empty()
+            && measured.iter().all(nexus_relay_url_is_local_only)
+            && measured.contains(url);
+    }
+    allowed
 }
 
 /// NEXUS: 现在按流量计费的本机地址。
