@@ -1828,6 +1828,9 @@ pub enum CtlRequest {
     /// 后台主动探测设备列表（R270）：对处于失败退避期的 peer 跳过探测、返回最近结果+`last_seen`；
     /// 显式 `List` / `RemoteStatus` 强制探测、不受退避阻挡。回应 `List`。
     BackgroundList,
+    /// 运行时更新电源模式档位（R270）：Android 外壳切换模式时调用，更新探测退避与自动转接
+    /// tick 周期等动态策略（传输层心跳配置在下次运行时启动/重连生效）。回应 `Ok`。
+    SetPowerMode { mode: String },
 }
 
 /// 一台登记的签名审批设备（R137），给人看。

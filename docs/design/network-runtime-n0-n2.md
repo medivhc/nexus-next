@@ -101,9 +101,9 @@ flowchart TB
 #### 3.2.3 电源模式模型（`nexus_net_core::power`）
 - `PowerMode`: `Balanced`（默认） | `PowerSave` | `Realtime`
 - `PowerPolicy`:
-  - `Balanced`: `keep_cellular_with_wifi = false`, `idle_probe_interval_secs = 60`, `allow_multipath_redundancy = false`
-  - `PowerSave`: `keep_cellular_with_wifi = false`, `idle_probe_interval_secs = 180`, `allow_multipath_redundancy = false`
-  - `Realtime`: `keep_cellular_with_wifi = true`, `idle_probe_interval_secs = 15`, `allow_multipath_redundancy = true`
+  - `Balanced`: `keep_cellular_with_wifi = false`, `path_keep_alive_secs = 25`, `path_idle_timeout_secs = 125`, `allow_multipath_redundancy = false`
+  - `PowerSave`: `keep_cellular_with_wifi = false`, `path_keep_alive_secs = 60`, `path_idle_timeout_secs = 300`, `allow_multipath_redundancy = false`
+  - `Realtime`: `keep_cellular_with_wifi = true`, `path_keep_alive_secs = 1`, `path_idle_timeout_secs = 5`, `allow_multipath_redundancy = true`
 - 解决 RFC 第 2/9/14 节的核心问题：移动端在 `Balanced` 与 `PowerSave` 下**不主动调用 `requestNetwork(TRANSPORT_CELLULAR)` 维持蜂窝电台**。
 
 #### 3.2.4 Android 应用绕过策略（`nexus_net_core::app_policy`）

@@ -1212,6 +1212,13 @@ public class NexusVpnService extends VpnService {
         if (persist) {
             writeSmallFile(new File(profileDirectory(), POWER_MODE_FILE), sPowerMode);
         }
+        // R270：同步给运行中的核心；核心尚未就绪时记录并等下次启动（nativeStart 已带模式）。
+        if (sRunning && profile != null) {
+            boolean synced = NexusCore.nativeSetPowerMode(profileDirectory().getAbsolutePath(), sPowerMode);
+            if (!synced) {
+                Log.w(TAG, "核心运行时未就绪，电源模式 " + sPowerMode + " 将在下次启动生效");
+            }
+        }
         if (cm == null) {
             return;
         }

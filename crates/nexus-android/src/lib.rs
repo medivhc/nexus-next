@@ -706,6 +706,28 @@ pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeScreen(
 }
 
 
+/// R270：通知运行中的核心切换电源模式档位（探测退避与自动转接 tick 即时生效；
+/// 传输层心跳在下次运行时启动/重连生效）。核心未运行或切换失败返回 false，外壳记录原因。
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeSetPowerMode(
+    mut env: JNIEnv,
+    _class: JClass,
+    data_dir: JString,
+    power_mode: JString,
+) -> jboolean {
+    let dir = string(&mut env, &data_dir);
+    let mode = string(&mut env, &power_mode);
+    if dir.trim().is_empty() {
+        return jboolean::from(false);
+    }
+    let result = ctl_request_timeout(
+        std::path::Path::new(dir.trim()),
+        nexus_wire::CtlRequest::SetPowerMode { mode },
+        std::time::Duration::from_secs(2),
+    );
+    jboolean::from(matches!(result, Ok(nexus_wire::CtlResponse::Ok)))
+}
+
 /// N2 电源模式查询：判断当前模式在有 Wi-Fi 时是否需要主动请求蜂窝网络。
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeShouldKeepCellular(

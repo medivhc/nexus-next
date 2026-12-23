@@ -1969,6 +1969,11 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::List => Ok(CtlResponse::List(self.list(agent_ref, ProbeMode::Explicit).await)),
             CtlRequest::CachedList => Ok(CtlResponse::List(self.cached_list(agent_ref))),
             CtlRequest::BackgroundList => Ok(CtlResponse::List(self.list(agent_ref, ProbeMode::Background).await)),
+            CtlRequest::SetPowerMode { mode } => {
+                let mode = nexus_net_core::power::PowerMode::parse(&mode);
+                self.set_power_policy(nexus_net_core::power::PowerPolicy::for_mode(mode));
+                Ok(CtlResponse::Ok)
+            }
             CtlRequest::SessionList { node } => self.remote_session_list(&node, agent_ref).await.map(CtlResponse::Sessions),
             CtlRequest::SessionKill { node, session } => {
                 self.remote_session_kill(&node, &session, agent_ref).await.map(|()| CtlResponse::Ok)

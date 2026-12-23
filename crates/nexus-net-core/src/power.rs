@@ -70,6 +70,9 @@ pub struct PowerPolicy {
     pub probe_backoff_base_secs: u64,
     /// 后台主动探测退避上限（秒，R270）。
     pub probe_backoff_max_secs: u64,
+    /// 移动端自动转接 tick 周期（毫秒，R270）：平衡 30s、省电 90s、实时 5s；
+    /// 桌面/服务器默认保持 5s，确保 R252 收益门与 make-before-break 评估不因降频误过期。
+    pub transit_auto_period_ms: u64,
 }
 
 /// 连接中/重连中状态轮询间隔（R270）：第 `round` 轮起按 2 倍退避，封顶 `max_ms`。
@@ -102,6 +105,7 @@ impl PowerPolicy {
                 probe_backoff_max_secs: 300,
                 busy_poll_base_ms: 5_000,
                 busy_poll_max_ms: 60_000,
+                transit_auto_period_ms: 30_000,
             },
             PowerMode::PowerSave => Self {
                 mode,
@@ -116,6 +120,7 @@ impl PowerPolicy {
                 probe_backoff_max_secs: 300,
                 busy_poll_base_ms: 5_000,
                 busy_poll_max_ms: 120_000,
+                transit_auto_period_ms: 90_000,
             },
             PowerMode::Realtime => Self {
                 mode,
@@ -130,6 +135,7 @@ impl PowerPolicy {
                 probe_backoff_max_secs: 300,
                 busy_poll_base_ms: 5_000,
                 busy_poll_max_ms: 30_000,
+                transit_auto_period_ms: 5_000,
             },
         }
     }
@@ -150,6 +156,7 @@ impl PowerPolicy {
             busy_poll_max_ms: 60_000,
             probe_backoff_base_secs: 15,
             probe_backoff_max_secs: 300,
+            transit_auto_period_ms: 5_000,
         }
     }
 }

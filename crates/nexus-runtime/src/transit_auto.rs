@@ -20,6 +20,8 @@ use std::collections::{HashMap, HashSet};
 pub(crate) struct TransitAutoSettings {
     pub enabled: bool,
     pub period_ms: u64,
+    /// 周期是否由环境变量显式覆盖（R270）：显式覆盖优先于电源模式档位。
+    pub period_from_env: bool,
     pub relay_grace_ms: u64,
     pub ttl_ms: u64,
     pub backoff_min_ms: u64,
@@ -42,6 +44,7 @@ impl Default for TransitAutoSettings {
         Self {
             enabled: true,
             period_ms: 5_000,
+            period_from_env: false,
             relay_grace_ms: 5_000,
             ttl_ms: 10 * 60_000,
             backoff_min_ms: 30_000,
@@ -69,6 +72,7 @@ impl TransitAutoSettings {
         }
         if let Some(v) = num("NEXUS_TRANSIT_AUTO_PERIOD_MS") {
             s.period_ms = v.max(100);
+            s.period_from_env = true;
         }
         if let Some(v) = num("NEXUS_TRANSIT_AUTO_GRACE_MS") {
             s.relay_grace_ms = v;
@@ -81,6 +85,20 @@ impl TransitAutoSettings {
         }
         s
     }
+}
+
+/// 生效的自动转接 tick 周期（R270）：环境变量显式覆盖优先，否则由电源模式策略给出
+/// （移动端平衡 30s、省电 90s、实时 5s；桌面默认 5s）。
+pub(crate) fn effective_period_ms(settings: &TransitAutoSettings, policy_period_ms: u64) -> u64 {
+    if settings.period_from_env { settings.period_ms } else { policy_period_ms }
+}
+
+/// 授权续期检查点（TTL 的 70%）到 TTL 到期之间的最坏缺口（毫秒，R270）：
+/// `ttl_ms - (ttl_ms * 7 / 10 + tick_period_ms)`，测试据此证明降频不会让续期过期。
+#[cfg(test)]
+pub(crate) fn renew_checkpoint_gap_ms(ttl_ms: u64, tick_period_ms: u64) -> u64 {
+    let checkpoint = ttl_ms.saturating_mul(7) / 10;
+    ttl_ms.saturating_sub(checkpoint.saturating_add(tick_period_ms))
 }
 
 /// 一次检查的结论。
@@ -923,5 +941,36 @@ mod r252_tests {
             .plan(60_000, &s, ME, &peers, &members(), &routes)
             .evaluate
             .is_empty());
+    }
+}
+
+#[cfg(test)]
+mod r270_tests {
+    // covers: R270
+    use super::*;
+    use nexus_net_core::power::{PowerMode, PowerPolicy};
+
+    #[test]
+    fn effective_period_follows_power_mode_unless_env_overrides() {
+        let default = TransitAutoSettings::default();
+        assert_eq!(effective_period_ms(&default, PowerPolicy::for_mode(PowerMode::Balanced).transit_auto_period_ms), 30_000);
+        assert_eq!(effective_period_ms(&default, PowerPolicy::for_mode(PowerMode::PowerSave).transit_auto_period_ms), 90_000);
+        assert_eq!(effective_period_ms(&default, PowerPolicy::for_mode(PowerMode::Realtime).transit_auto_period_ms), 5_000);
+        assert_eq!(effective_period_ms(&default, PowerPolicy::desktop_default().transit_auto_period_ms), 5_000);
+        let env = TransitAutoSettings::from_lookup(|k| (k == "NEXUS_TRANSIT_AUTO_PERIOD_MS").then(|| "250".into()));
+        assert_eq!(effective_period_ms(&env, 90_000), 250, "环境变量显式覆盖优先");
+    }
+
+    #[test]
+    fn renewal_checkpoint_keeps_margin_under_powersave_tick() {
+        let ttl = TransitAutoSettings::default().ttl_ms;
+        assert_eq!(ttl, 10 * 60_000);
+        for mode in [PowerMode::Balanced, PowerMode::PowerSave, PowerMode::Realtime] {
+            let period = PowerPolicy::for_mode(mode).transit_auto_period_ms;
+            let gap = renew_checkpoint_gap_ms(ttl, period);
+            assert!(gap >= 60_000, "{mode:?} tick {period}ms 续期余量不足：{gap}ms");
+        }
+        assert_eq!(renew_checkpoint_gap_ms(ttl, PowerPolicy::for_mode(PowerMode::PowerSave).transit_auto_period_ms), 90_000);
+        assert_eq!(renew_checkpoint_gap_ms(ttl, PowerPolicy::desktop_default().transit_auto_period_ms), 175_000);
     }
 }

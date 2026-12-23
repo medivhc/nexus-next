@@ -149,3 +149,20 @@ async fn background_probe_backs_off_explicit_bypasses_and_contact_resets() {
     let _ = node.list(None, ProbeMode::Background).await;
     assert_eq!(connects.get(), 6);
 }
+
+#[test]
+fn runtime_power_policy_switches_with_mode_and_keeps_desktop_default() {
+    let (node, _, _) = node_with_roster(vec![]);
+    assert_eq!(node.power_policy().path_keep_alive_secs, 1, "默认桌面 1s 不变");
+    assert_eq!(node.power_policy().transit_auto_period_ms, 5_000);
+    node.set_power_policy(nexus_net_core::power::PowerPolicy::for_mode(
+        nexus_net_core::power::PowerMode::PowerSave,
+    ));
+    assert_eq!(node.power_policy().path_keep_alive_secs, 60);
+    assert_eq!(node.power_policy().transit_auto_period_ms, 90_000);
+    // 模式解析与切换边界：未知模式安全回到平衡档。
+    let parsed = nexus_net_core::power::PowerMode::parse("unknown");
+    node.set_power_policy(nexus_net_core::power::PowerPolicy::for_mode(parsed));
+    assert_eq!(node.power_policy().mode, nexus_net_core::power::PowerMode::Balanced);
+    assert_eq!(node.power_policy().transit_auto_period_ms, 30_000);
+}

@@ -286,3 +286,16 @@ fn probe_failure_backoff_starts_at_15s_doubles_and_caps_at_5min() {
     assert_eq!(probe_backoff_secs(1, balanced.probe_backoff_base_secs, balanced.probe_backoff_max_secs), 15);
     assert_eq!(probe_backoff_secs(7, powersave.probe_backoff_base_secs, powersave.probe_backoff_max_secs), 300);
 }
+
+// covers: R270
+#[test]
+fn transit_auto_tick_follows_power_mode_and_desktop_stays_5s() {
+    let balanced = PowerPolicy::for_mode(PowerMode::Balanced);
+    let powersave = PowerPolicy::for_mode(PowerMode::PowerSave);
+    let realtime = PowerPolicy::for_mode(PowerMode::Realtime);
+    assert_eq!(balanced.transit_auto_period_ms, 30_000);
+    assert_eq!(powersave.transit_auto_period_ms, 90_000);
+    assert_eq!(realtime.transit_auto_period_ms, 5_000);
+    assert!(powersave.transit_auto_period_ms > balanced.transit_auto_period_ms);
+    assert_eq!(PowerPolicy::desktop_default().transit_auto_period_ms, 5_000);
+}
