@@ -1243,12 +1243,13 @@ mod preferred_tests {
         let only_loopback = [(localhost.clone(), 0)];
         let empty = preferred_relays(&only_loopback, &q);
         assert!(empty.is_empty());
-        assert!(!iroh::nexus_home_allowed(&[localhost.clone()], &empty, &localhost));
+        assert!(!iroh::nexus_home_allowed(std::slice::from_ref(&localhost), &empty, &localhost));
         let mixed = [(localhost.clone(), 0), (signal.clone(), 0)];
         let preferred = preferred_relays(&mixed, &q);
         assert_eq!(preferred, vec![signal.clone()]);
-        assert!(!iroh::nexus_home_allowed(&[localhost.clone(), signal.clone()], &preferred, &localhost));
-        assert!(iroh::nexus_home_allowed(&[localhost.clone(), signal.clone()], &preferred, &signal));
+        let measured = [localhost.clone(), signal.clone()];
+        assert!(!iroh::nexus_home_allowed(&measured, &preferred, &localhost));
+        assert!(iroh::nexus_home_allowed(&measured, &preferred, &signal));
         // 双侧判定函数锁定同一组输入（vendor 与 nexus-fabric 语义一致）。
         for u in [
             "http://localhost:3340",
