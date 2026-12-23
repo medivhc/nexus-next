@@ -1,0 +1,58 @@
+{
+  "schema": 1,
+  "updated": "2026-12-23",
+  "notes": "机器可判定红线。artifact 超限即失败；缺产物记 NOT_RUN，不伪装 PASS。benchmark 阈值需要同环境实测数据，先提供比较接口。",
+  "artifacts": [
+    {
+      "id": "wasm_gzip",
+      "path": "web/dist/nexus_web_bg.wasm.gz",
+      "max_bytes": 1310720,
+      "required": false,
+      "note": "与 tools/web-e2e/run.mjs 的 1.25 MB WebAssembly gzip 预算一致（FP-2.5-04）。"
+    },
+    {
+      "id": "release_nexus_linux_x64",
+      "path": "dist/nexus-x86_64-unknown-linux-gnu/nexus",
+      "max_bytes": null,
+      "required": false,
+      "note": "待用 release 工作流产物 --record 后填写基线；未配置时不阻断。"
+    },
+    {
+      "id": "release_nexus_windows_x64",
+      "path": "dist/nexus-x86_64-pc-windows-msvc/nexus.exe",
+      "max_bytes": null,
+      "required": false,
+      "note": "待用 release 工作流产物 --record 后填写基线。"
+    },
+    {
+      "id": "android_apk_x86_64",
+      "path": "android/build/outputs/apk/debug/nexus-x86_64.apk",
+      "max_bytes": null,
+      "required": false,
+      "note": "待 CI 实测后填写基线；APK 体积受构建工具链影响，应在同环境记录。"
+    }
+  ],
+  "benchmarks": [
+    {
+      "id": "relay_p95",
+      "source": "tools/relay_bench.py",
+      "metric": "p95_ms",
+      "max_relative": 1.2,
+      "note": "相对同环境基线退化超过 20% 失败；需要先 --record-benchmark 或 --measurements-json 提供实测。"
+    },
+    {
+      "id": "drive_throughput",
+      "source": "tools/drive_bench.py",
+      "metric": "throughput_mbps",
+      "min_relative": 0.8,
+      "note": "相对同环境基线吞吐下降超过 20% 失败。"
+    },
+    {
+      "id": "daemon_idle_rss",
+      "source": "nexus status --json",
+      "metric": "rss_bytes",
+      "max_relative": 1.2,
+      "note": "常驻内存回归红线；需在稳定环境采集。"
+    }
+  ]
+}
