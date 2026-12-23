@@ -72,7 +72,7 @@ jobs:
           trap 'rm -rf -- "$dir"' EXIT
           javac -d "$dir" android/src/link/bewith/nexus/SpeedPanel.java android/tests/link/bewith/nexus/SpeedPanelTest.java
           java -cp "$dir" link.bewith.nexus.SpeedPanelTest
-      - name: Workspace download job state (R270)
+      - name: Workspace download job state (R272)
         run: |
           set -euo pipefail
           dir=$(mktemp -d)

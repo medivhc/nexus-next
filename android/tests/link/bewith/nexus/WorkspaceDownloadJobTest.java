@@ -4,7 +4,7 @@ import java.nio.file.Paths;
 import java.util.ArrayDeque;
 import java.util.concurrent.Executor;
 
-/** covers: R270 */
+/** covers: R272 */
 public final class WorkspaceDownloadJobTest {
     private static final String COMMIT =
         "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
