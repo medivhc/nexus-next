@@ -48,7 +48,12 @@ fn acquire_instance_lock(path: &Path) -> io::Result<Flock<File>> {
         .create(true)
         .truncate(false)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(lock_path(path))?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.mode() & 0o777 != 0o600 {
+        return Err(format_error());
+    }
     Flock::lock(file, FlockArg::LockExclusiveNonblock).map_err(|(_, errno)| {
         if errno == Errno::EAGAIN || errno == Errno::EACCES {
             io::Error::new(
@@ -310,23 +315,16 @@ async fn authenticate_server(stream: &mut TcpStream, secret: &[u8; 32]) -> io::R
 }
 
 impl Listener {
-    fn expected_marker(&self) -> Vec<u8> {
-        let mut contents = self.port.to_be_bytes().to_vec();
-        contents.extend_from_slice(&self.key);
-        contents
-    }
-
     /// marker 被外部删除（如启动脚本无条件 rm 清理遗留文件）或被其他残留覆盖时重新写回。
     /// 实例锁保证同一数据目录只有一个活 daemon，因此内容不是我们这份就是损坏/残留；
     /// 用临时文件原子替换，避免出现半截 marker 或删掉并发连接正在读的路径。
     fn repair_marker_if_needed(&self) {
-        let expected = self.expected_marker();
         let existing = std::fs::symlink_metadata(&self.endpoint);
         match &existing {
             Ok(meta)
                 if meta.file_type().is_file()
-                    && std::fs::read(&self.endpoint).ok().as_deref()
-                        == Some(expected.as_slice()) =>
+                    && read_marker_file(&self.endpoint)
+                        .is_ok_and(|(port, key)| port == self.port && key == self.key) =>
             {
                 return;
             }
@@ -334,7 +332,11 @@ impl Listener {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(_) => return,
         }
-        let suffix: String = self.key[..4].iter().map(|b| format!("{b:02x}")).collect();
+        // Temporary filenames must never include authentication material.
+        let Ok(nonce) = random() else {
+            return;
+        };
+        let suffix: String = nonce[..8].iter().map(|b| format!("{b:02x}")).collect();
         let tmp = self
             .endpoint
             .with_extension(format!("sock.tcp.tmp.{}.{suffix}", std::process::id()));
@@ -383,10 +385,14 @@ impl Listener {
 }
 
 fn endpoint_config(path: &Path) -> io::Result<(u16, [u8; 32])> {
+    read_marker_file(&marker(path))
+}
+
+fn read_marker_file(endpoint: &Path) -> io::Result<(u16, [u8; 32])> {
     let mut file: File = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(marker(path))?;
+        .open(endpoint)?;
     let meta = file.metadata()?;
     if !meta.is_file() || meta.mode() & 0o777 != 0o600 || meta.len() != 34 {
         return Err(format_error());
@@ -612,6 +618,36 @@ mod tests {
         owner.read_exact(&mut result).await.unwrap();
         assert_eq!(&result, b"ok");
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    // covers: R279 F279-4, F279-5
+    async fn marker_mode_is_checked_during_repair() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ctl.sock");
+        let listener = bind(&path).await.unwrap();
+        std::fs::set_permissions(marker(&path), std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        assert!(endpoint_config(&path).is_err());
+        listener.repair_marker_if_needed();
+        assert!(endpoint_config(&path).is_ok());
+        assert_eq!(
+            std::fs::metadata(marker(&path)).unwrap().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[tokio::test]
+    // covers: R279 F279-1, F279-5
+    async fn instance_lock_rejects_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ctl.sock");
+        let other = dir.path().join("other");
+        std::fs::write(&other, b"untouched").unwrap();
+        std::os::unix::fs::symlink(&other, lock_path(&path)).unwrap();
+        assert!(bind(&path).await.is_err());
+        assert!(!marker(&path).exists());
+        assert_eq!(std::fs::read(&other).unwrap(), b"untouched");
     }
 
     #[tokio::test]
