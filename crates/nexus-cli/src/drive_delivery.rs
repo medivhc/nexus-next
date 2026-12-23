@@ -21,6 +21,8 @@ use std::{
 };
 
 const MAX_FILE: u64 = 128 * 1024 * 1024;
+// Racing keeps two complete bodies in flight; leave larger files sequential.
+const MAX_RACE_FILE: u64 = 16 * 1024 * 1024;
 
 // Allow 30s for connection/setup, plus one second for every partial 64 KiB.
 // At the 128 MiB maximum this is bounded at 34m38s per source.
@@ -285,10 +287,36 @@ async fn workspace<C: Ctl>(ctl: &C, locator: &str, size: u64) -> Result<Vec<u8>,
     }
 }
 
+// Only the delivery HTTP client uses this cancellation guard. A losing race
+// must also shut down the Hyper connection driver (not just drop its body).
+struct AbortDriver(tokio::task::AbortHandle);
+impl Drop for AbortDriver {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+async fn delivery_http1<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(
+    stream: S,
+    request: hyper::Request<http_body_util::Full<hyper::body::Bytes>>,
+    max: usize,
+) -> Result<Vec<u8>, String> {
+    use http_body_util::{BodyExt, Limited};
+    use hyper_util::rt::TokioIo;
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await.map_err(|e| e.to_string())?;
+    let driver = tokio::spawn(conn);
+    let _abort = AbortDriver(driver.abort_handle());
+    let resp = sender.send_request(request).await.map_err(|e| e.to_string())?;
+    let status = resp.status().as_u16();
+    let collected = Limited::new(resp.into_body(), max).collect().await.map_err(|e| e.to_string())?;
+    if status == 200 { Ok(collected.to_bytes().to_vec()) } else { Err(format!("HTTP {status}")) }
+}
+
 async fn http(locator: &str, size: u64) -> Result<Vec<u8>, String> {
     use http_body_util::Full;
     use hyper::{body::Bytes, header, Request};
-    use crate::proxy_engine::{exchange_http1, webpki_tls_config};
+    use crate::proxy_engine::webpki_tls_config;
     let url = url::Url::parse(locator).map_err(|e| e.to_string())?;
     let scheme = url.scheme();
     if !matches!(scheme, "https" | "http") || !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
@@ -308,19 +336,64 @@ async fn http(locator: &str, size: u64) -> Result<Vec<u8>, String> {
     let request = Request::get(target).header(header::HOST, authority).body(Full::new(Bytes::new())).map_err(|e| e.to_string())?;
     let host = host.trim_matches(['[', ']']);
     let stream = tokio::net::TcpStream::connect((host, port)).await.map_err(|e| e.to_string())?;
-    let (status, _, bytes) = if scheme == "https" {
+    if scheme == "https" {
         let name = rustls_pki_types::ServerName::try_from(host.to_owned()).map_err(|e| e.to_string())?;
         let tls = tokio_rustls::TlsConnector::from(Arc::new(webpki_tls_config()?))
             .connect(name, stream).await.map_err(|e| e.to_string())?;
-        exchange_http1(tls, request, size as usize).await?
+        delivery_http1(tls, request, size as usize).await
     } else {
-        exchange_http1(stream, request, size as usize).await?
+        delivery_http1(stream, request, size as usize).await
+    }
+}
+
+// An exact duplicate of the same kind and locator must not be attempted twice.
+// Keep the original order and avoid logging locators (they may be signed URLs).
+fn unique_sources(sources: Vec<Source>) -> Vec<Source> {
+    let mut seen = BTreeSet::new();
+    sources.into_iter().filter(|source| {
+        let kind = if source.kind == SourceKind::Http { 0u8 } else { 1u8 };
+        seen.insert((kind, source.locator.clone()))
+    }).collect()
+}
+
+fn can_race(race: bool, size: u64, first: &Source, second: &Source) -> bool {
+    race && size <= MAX_RACE_FILE && first.kind == SourceKind::Http && second.kind == SourceKind::Http
+}
+
+async fn race_two(
+    first: impl std::future::Future<Output = Result<Vec<u8>, AttemptFailure>>,
+    second: impl std::future::Future<Output = Result<Vec<u8>, AttemptFailure>>,
+) -> Result<Vec<u8>, (AttemptFailure, AttemptFailure)> {
+    tokio::pin!(first, second);
+    tokio::select! {
+        a = &mut first => match a {
+            Ok(bytes) => Ok(bytes),
+            Err(a) => second.await.map_err(|b| (a, b)),
+        },
+        b = &mut second => match b {
+            Ok(bytes) => Ok(bytes),
+            Err(b) => first.await.map_err(|a| (a, b)),
+        },
+    }
+}
+
+async fn attempt_source<C: Ctl>(ctl: &C, file: &File, source: &Source) -> Result<Vec<u8>, AttemptFailure> {
+    let attempt = async {
+        match source.kind {
+            SourceKind::Http => http(&source.locator, file.size).await.map_err(|_| AttemptFailure::Transport),
+            SourceKind::Workspace => workspace(ctl, &source.locator, file.size).await,
+        }
     };
-    if status == 200 { Ok(bytes) } else { Err(format!("HTTP {status}")) }
+    checked_attempt(file, source_deadline(file.size), attempt).await
+}
+
+fn source_failure(index: usize, source: &Source, failure: AttemptFailure) -> String {
+    let kind = if source.kind == SourceKind::Http { "HTTP" } else { "Workspace" };
+    format!("#{} {kind}: {}", index + 1, failure.label())
 }
 
 pub(super) async fn deliver<C: Ctl>(
-    ctl: &C, path: &str, dest: &Path, at: &str, from: Option<&str>, sources: Option<&Path>,
+    ctl: &C, path: &str, dest: &Path, at: &str, from: Option<&str>, sources: Option<&Path>, race: bool,
 ) -> Result<Report, Failure> {
     let base: DrivePath = path.parse().map_err(invalid)?;
     let dest = destination(dest)?;
@@ -385,24 +458,33 @@ pub(super) async fn deliver<C: Ctl>(
         let file = &desired.files[&file_plan.path];
         let mut accepted = None;
         let mut failures = Vec::new();
-        for (index, source) in file_plan.sources.into_iter().enumerate() {
-            let kind = match &source.kind { SourceKind::Http => "HTTP", SourceKind::Workspace => "Workspace" };
-            let attempt = async {
-                match source.kind {
-                    SourceKind::Http => http(&source.locator, file.size).await.map_err(|_| AttemptFailure::Transport),
-                    SourceKind::Workspace => workspace(ctl, &source.locator, file.size).await,
+        let sources = if race { unique_sources(file_plan.sources) } else { file_plan.sources };
+        let mut index = 0;
+        while let Some(source) = sources.get(index) {
+            // Only race adjacent HTTP sources. A daemon can prefetch all CAS
+            // chunks before answering Cat, so dropping a Workspace client's
+            // future is not sufficient to cancel that underlying transfer.
+            if let Some(second) = sources.get(index + 1).filter(|s| can_race(race, file.size, source, s)) {
+                match race_two(attempt_source(ctl, file, source), attempt_source(ctl, file, second)).await {
+                    Ok(bytes) => {
+                        accepted = Some(bytes);
+                        break;
+                    }
+                    Err((a, b)) => {
+                        failures.push(source_failure(index, source, a));
+                        failures.push(source_failure(index + 1, second, b));
+                    }
                 }
-            };
-            match checked_attempt(file, source_deadline(file.size), attempt).await {
-                Ok(bytes) => {
-                    accepted = Some(bytes);
-                    break;
+                index += 2;
+            } else {
+                match attempt_source(ctl, file, source).await {
+                    Ok(bytes) => {
+                        accepted = Some(bytes);
+                        break;
+                    }
+                    Err(failure) => failures.push(source_failure(index, source, failure)),
                 }
-                Err(failure) => {
-                    // Never expose the locator or underlying error, which may contain
-                    // a signed URL or private query parameters.
-                    failures.push(format!("#{} {kind}: {}", index + 1, failure.label()));
-                }
+                index += 1;
             }
         }
         let bytes = accepted.ok_or_else(|| invalid(format!(
@@ -431,6 +513,46 @@ pub(super) async fn deliver<C: Ctl>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn racing_is_opt_in_small_http_only_and_deduplicated() {
+        let source = Source { kind: SourceKind::Http, locator: "http://test/a".into(), content: identity(b"x") };
+        let other = Source { locator: "http://test/b".into(), ..source.clone() };
+        let workspace = Source { kind: SourceKind::Workspace, ..source.clone() };
+        assert_eq!(unique_sources(vec![source.clone(), source.clone(), other.clone(), workspace.clone()]),
+            vec![source.clone(), other.clone(), workspace.clone()]);
+        assert!(can_race(true, MAX_RACE_FILE, &source, &other));
+        assert!(!can_race(false, 1, &source, &other));
+        assert!(!can_race(true, MAX_RACE_FILE + 1, &source, &other));
+        assert!(!can_race(true, 1, &source, &workspace));
+    }
+
+    #[tokio::test]
+    async fn race_requires_verified_success_and_drops_loser() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct OnDrop<'a>(&'a AtomicBool);
+        impl Drop for OnDrop<'_> { fn drop(&mut self) { self.0.store(true, Ordering::SeqCst); } }
+        let expected = b"expected";
+        let file = File { content: identity(expected), size: expected.len() as u64, exec: false };
+        let budget = Duration::from_secs(1);
+        let answer = race_two(
+            checked_attempt(&file, budget, async { Ok(b"mismatch".to_vec()) }),
+            checked_attempt(&file, budget, async { Ok(expected.to_vec()) }),
+        ).await.unwrap();
+        assert_eq!(answer, expected.to_vec());
+        let dropped = AtomicBool::new(false);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let slow = async {
+            let _drop = OnDrop(&dropped);
+            tx.send(()).unwrap();
+            std::future::pending::<Result<Vec<u8>, AttemptFailure>>().await
+        };
+        let fast = async { rx.await.unwrap(); Ok(expected.to_vec()) };
+        assert_eq!(race_two(slow, fast).await.unwrap(), expected.to_vec());
+        assert!(dropped.load(Ordering::SeqCst));
+        assert_eq!(race_two(async { Err(AttemptFailure::Transport) }, async { Err(AttemptFailure::Integrity) }).await,
+            Err((AttemptFailure::Transport, AttemptFailure::Integrity)));
+    }
 
     #[test]
     fn source_budget_scales_but_is_bounded() {

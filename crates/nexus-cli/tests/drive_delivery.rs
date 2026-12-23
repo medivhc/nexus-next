@@ -129,3 +129,111 @@ fn pinned_directory_delivery() {
         server.abort();
     });
 }
+
+#[test]
+fn opt_in_http_race_cancels_loser_and_rejects_bad_content() {
+    run_real(&["laptop"], env!("CARGO_BIN_EXE_nexus"), |w| async move {
+        use tokio::io::AsyncReadExt;
+        use std::{sync::Arc, time::Duration};
+        use tokio::sync::Notify;
+        let dir = tempfile::tempdir().unwrap();
+        let sources = dir.path().join("sources.json");
+        w.cli_ok("laptop", &["drive", "create", "work"]).await;
+        assert_eq!(w.cli_with_stdin("laptop", &["drive", "put", "work:/file"], b"new").await.code, 0);
+        assert_eq!(w.cli_with_stdin("laptop", &["drive", "put", "work:/z-tail"], b"new").await.code, 0);
+        let v = w.cli_ok("laptop", &["drive", "commit", "work", "-m", "race"]).await;
+        let pin = v["commit"].as_str().unwrap();
+        let hash = content(&w, pin, "work:/file").await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let slow_seen = Arc::new(Notify::new());
+        let bad_seen = Arc::new(Notify::new());
+        let close_seen = Arc::new(Notify::new());
+        let (requests_tx, mut requests) = mpsc::unbounded_channel();
+        let (closed_tx, mut closed) = mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let slow_seen = slow_seen.clone();
+                let bad_seen = bad_seen.clone();
+                let close_seen = close_seen.clone();
+                let requests_tx = requests_tx.clone();
+                let closed_tx = closed_tx.clone();
+                tokio::spawn(async move {
+                    let mut stream = BufReader::new(stream);
+                    let mut line = String::new();
+                    stream.read_line(&mut line).await.unwrap();
+                    let Some(name) = line.split_whitespace().nth(1).map(str::to_owned) else { return };
+                    while !line.is_empty() && line != "\r\n" {
+                        line.clear();
+                        stream.read_line(&mut line).await.unwrap();
+                    }
+                    requests_tx.send(name.clone()).unwrap();
+                    let mut stream = stream.into_inner();
+                    if name == "/hold" {
+                        // No response completion until the client cancels.
+                        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nn").await.unwrap();
+                        slow_seen.notify_one();
+                        let mut byte = [0u8; 1];
+                        let result = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut byte)).await;
+                        let cancelled = matches!(&result, Ok(Ok(0)))
+                            || matches!(&result, Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionReset);
+                        if cancelled { close_seen.notify_one(); }
+                        closed_tx.send(cancelled).unwrap();
+                        return;
+                    }
+                    if name == "/winner" {
+                        slow_seen.notified().await;
+                    } else if name == "/good" {
+                        bad_seen.notified().await;
+                    } else if name == "/tail" {
+                        // This later file cannot finish until the loser socket closes,
+                        // so the CLI process itself must still be alive at cancellation.
+                        close_seen.notified().await;
+                    }
+                    let body = if name.starts_with("/bad") { b"bad" } else { b"new" };
+                    // Ensure the response leaves the socket before notifying /good.
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n").await;
+                    let _ = stream.write_all(body).await;
+                    if name == "/bad" { bad_seen.notify_one(); }
+                });
+            }
+        });
+        let http = |name: &str| json!({"kind":"http","locator":format!("http://{endpoint}/{name}"),"content":hash});
+        let deliver = |dest: &Path| dest.to_str().unwrap().to_owned();
+        let output = dir.path().join("fast");
+        write_sources(&sources, json!({"file":[http("hold"), http("winner")], "z-tail":[http("tail")]}));
+        let result = tokio::time::timeout(Duration::from_secs(10),
+            w.cli_ok("laptop", &["drive", "deliver", "work:/", &deliver(&output), "--at", pin, "--sources", sources.to_str().unwrap(), "--race"])).await.unwrap();
+        assert_eq!(result["transferred_bytes"], 6);
+        assert_eq!(fs::read(output.join("file")).unwrap(), b"new");
+        assert_eq!(fs::read(output.join("z-tail")).unwrap(), b"new");
+        assert!(tokio::time::timeout(Duration::from_secs(5), closed.recv()).await.unwrap().unwrap(),
+            "the unfinished HTTP body must be disconnected, not just ignored by the caller");
+        let mut seen = vec![requests.try_recv().unwrap(), requests.try_recv().unwrap(), requests.try_recv().unwrap()];
+        seen.sort();
+        assert_eq!(seen, vec!["/hold", "/tail", "/winner"]);
+        assert!(requests.try_recv().is_err());
+
+        let output = dir.path().join("verified");
+        write_sources(&sources, json!({"file":[http("bad"), http("bad"), http("good")]}));
+        w.cli_ok("laptop", &["drive", "deliver", "work:/", &deliver(&output), "--at", pin, "--sources", sources.to_str().unwrap(), "--race"]).await;
+        assert_eq!(fs::read(output.join("file")).unwrap(), b"new");
+        let mut seen = vec![requests.try_recv().unwrap(), requests.try_recv().unwrap()];
+        seen.sort();
+        assert_eq!(seen, vec!["/bad", "/good"]);
+        assert!(requests.try_recv().is_err(), "duplicate locator must not be requested twice");
+
+        // Both HTTP replies are corrupt. Only then may the pinned Workspace
+        // fallback run, and its content must remain the exact target snapshot.
+        let output = dir.path().join("fallback");
+        write_sources(&sources, json!({"file":[http("bad1"), http("bad2")]}));
+        w.cli_ok("laptop", &["drive", "deliver", "work:/", &deliver(&output), "--at", pin, "--sources", sources.to_str().unwrap(), "--race"]).await;
+        assert_eq!(fs::read(output.join("file")).unwrap(), b"new");
+        let mut seen = vec![requests.try_recv().unwrap(), requests.try_recv().unwrap()];
+        seen.sort();
+        assert_eq!(seen, vec!["/bad1", "/bad2"]);
+        assert!(requests.try_recv().is_err());
+        server.abort();
+    });
+}
