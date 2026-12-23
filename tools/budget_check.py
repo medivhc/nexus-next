@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import pathlib
 import sys
 import tempfile
@@ -32,8 +33,17 @@ def load_config(path: pathlib.Path) -> dict[str, Any]:
     return data
 
 
+def finite_number(value: Any, *, positive: bool = True) -> bool:
+    if type(value) not in (int, float):
+        return False
+    try:
+        return math.isfinite(value) and (value > 0 if positive else value >= 0)
+    except OverflowError:
+        return False
+
+
 def validate_config(data: dict[str, Any]) -> None:
-    if data.get("schema") != 1:
+    if not isinstance(data, dict) or type(data.get("schema")) is not int or data["schema"] != 1:
         raise ValueError("预算配置 schema 必须为 1")
     artifacts = data.get("artifacts")
     benchmarks = data.get("benchmarks")
@@ -49,17 +59,26 @@ def validate_config(data: dict[str, Any]) -> None:
     for item in artifacts:
         if not isinstance(item.get("path"), str) or not item["path"]:
             raise ValueError(f"artifact {item['id']} 缺少 path")
+        relative = pathlib.PurePath(item["path"])
+        if relative.is_absolute() or ".." in relative.parts:
+            raise ValueError(f"artifact {item['id']} 的 path 必须在工作区内")
+        if "required" in item and type(item["required"]) is not bool:
+            raise ValueError(f"artifact {item['id']} 的 required 必须是布尔值")
         if "max_bytes" not in item:
             raise ValueError(f"artifact {item['id']} 缺少 max_bytes（未配置请显式写 null）")
         max_bytes = item.get("max_bytes")
-        if max_bytes is not None and (not isinstance(max_bytes, int) or max_bytes <= 0):
+        if max_bytes is not None and (type(max_bytes) is not int or max_bytes <= 0):
             raise ValueError(f"artifact {item['id']} 的 max_bytes 必须是正整数或 null")
+        if item.get("required") and max_bytes is None:
+            raise ValueError(f"artifact {item['id']} required=true 时必须设置 max_bytes")
     for item in benchmarks:
         if "max_relative" not in item and "min_relative" not in item:
             raise ValueError(f"benchmark {item['id']} 需要 max_relative 或 min_relative")
         for key in ("max_relative", "min_relative"):
-            if key in item and (not isinstance(item[key], (int, float)) or item[key] <= 0):
-                raise ValueError(f"benchmark {item['id']} 的 {key} 必须为正数")
+            if key in item and not finite_number(item[key]):
+                raise ValueError(f"benchmark {item['id']} 的 {key} 必须为有限正数")
+        if item.get("baseline") is not None and not finite_number(item["baseline"]):
+            raise ValueError(f"benchmark {item['id']} 的 baseline 必须为有限正数")
         if "max_relative" in item and "min_relative" in item:
             raise ValueError(f"benchmark {item['id']} 不能同时设置 max_relative 和 min_relative")
 
@@ -88,7 +107,13 @@ def check_artifacts(config: dict[str, Any], root: pathlib.Path) -> list[dict[str
 
 def check_benchmarks(config: dict[str, Any], measurements: dict[str, Any] | None) -> list[dict[str, Any]]:
     results = []
-    measurements = measurements or {}
+    if measurements is None:
+        measurements = {}
+    if not isinstance(measurements, dict):
+        raise ValueError("benchmark measurements 必须是 id 到数值的对象")
+    for key, value in measurements.items():
+        if not finite_number(value, positive=False):
+            raise ValueError(f"benchmark {key} 的实测值必须为有限非负数")
     for item in config["benchmarks"]:
         if item.get("baseline") is None:
             results.append({"id": item["id"], "status": "NOT_CONFIGURED", "reason": "no baseline"})
@@ -100,10 +125,14 @@ def check_benchmarks(config: dict[str, Any], measurements: dict[str, Any] | None
         actual = float(measurements[item["id"]])
         if "max_relative" in item:
             limit = baseline * float(item["max_relative"])
+            if not math.isfinite(limit):
+                raise ValueError(f"benchmark {item['id']} 的阈值溢出")
             ok = actual <= limit
             threshold = f"<= {limit:g} ({item['max_relative']}x baseline)"
         else:
             limit = baseline * float(item["min_relative"])
+            if not math.isfinite(limit):
+                raise ValueError(f"benchmark {item['id']} 的阈值溢出")
             ok = actual >= limit
             threshold = f">= {limit:g} ({item['min_relative']}x baseline)"
         results.append({
@@ -122,6 +151,7 @@ def record_artifact(config_path: pathlib.Path, artifact_id: str, artifact_path: 
     if not artifact_path.is_file():
         raise ValueError(f"产物不存在: {artifact_path}")
     matches[0]["max_bytes"] = artifact_path.stat().st_size
+    validate_config(data)
     config_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
@@ -160,6 +190,11 @@ def self_test() -> None:
             {"schema": 2, "artifacts": [], "benchmarks": []},
             {"schema": 1, "artifacts": [{"id": "a", "path": "a"}], "benchmarks": []},
             {"schema": 1, "artifacts": [{"id": "a", "path": "a"}, {"id": "a", "path": "b"}], "benchmarks": []},
+            {"schema": 1, "artifacts": [{"id": "a", "path": "a", "max_bytes": None, "required": True}], "benchmarks": []},
+            {"schema": 1, "artifacts": [{"id": "a", "path": "../a", "max_bytes": 1}], "benchmarks": []},
+            {"schema": 1, "artifacts": [{"id": "a", "path": "a", "max_bytes": True}], "benchmarks": []},
+            {"schema": 1, "artifacts": [], "benchmarks": [{"id": "b", "max_relative": float("inf")}]},
+            {"schema": 1, "artifacts": [], "benchmarks": [{"id": "b", "min_relative": 0.8, "baseline": 0}]},
         ):
             try:
                 validate_config(broken)
@@ -167,6 +202,13 @@ def self_test() -> None:
                 pass
             else:
                 raise AssertionError(f"invalid config accepted: {broken!r}")
+        for bad in (float("nan"), float("inf"), -1, True, "100"):
+            try:
+                check_benchmarks(config, {"lat": bad})
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"invalid measurement accepted: {bad!r}")
     print("budget_check self-test PASS：超预算失败、缺产物 NOT_RUN、required 缺失失败、相对阈值与配置校验均有效")
 
 
@@ -199,11 +241,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.config_only:
         print(f"预算配置有效：{len(config['artifacts'])} 个产物，{len(config['benchmarks'])} 个基准")
         return 0
-    measurements = None
-    if args.measurements_json:
-        measurements = json.loads(pathlib.Path(args.measurements_json).read_text(encoding="utf-8"))
-    artifacts = check_artifacts(config, pathlib.Path(args.root))
-    benchmarks = check_benchmarks(config, measurements)
+    try:
+        measurements = None
+        if args.measurements_json:
+            measurements = json.loads(pathlib.Path(args.measurements_json).read_text(encoding="utf-8"))
+        artifacts = check_artifacts(config, pathlib.Path(args.root))
+        benchmarks = check_benchmarks(config, measurements)
+    except (OSError, ValueError) as error:
+        print(f"预算检查错误：{error}", file=sys.stderr)
+        return 1
     report = {"artifacts": artifacts, "benchmarks": benchmarks}
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
