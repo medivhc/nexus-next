@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
 import { errorText, query } from "./api";
 import type {
+  EnrollmentApproveStatus,
   DiscoveryConfig,
   EnrollmentAuditEntry,
   EnrollmentInviteResult,
@@ -67,6 +68,8 @@ export function EnrollmentPanel({ refresh }: { refresh: number }) {
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState("");
   const [failure, setFailure] = useState("");
+  const [approveOpId, setApproveOpId] = useState<string>();
+  const [approveStatus, setApproveStatus] = useState<EnrollmentApproveStatus>();
 
   useEffect(() => {
     let active = true;
@@ -140,6 +143,53 @@ export function EnrollmentPanel({ refresh }: { refresh: number }) {
     };
   }, [pendingId]);
 
+  useEffect(() => {
+    if (!approveOpId) return;
+    const opId: string = approveOpId;
+    let active = true;
+    let timer: number;
+    async function poll() {
+      try {
+        const status = await query("enrollment_approve_progress", { operation_id: opId });
+        if (!active) return;
+        setApproveStatus(status);
+        if (status.done) {
+          setApproveOpId(undefined);
+          setBusy(false);
+          if (status.error) {
+            setFailure(status.error.message);
+            setApproveName("");
+            bumpReload();
+          } else if (status.result) {
+            const res = status.result;
+            setApproveName("");
+            setFeedback(
+              res.delivered
+                ? `已批准 ${res.record.device_name} 入网（名册版本 ${res.roster_version ?? "-"}）。`
+                : `已批准 ${res.record.device_name}，裁决投递暂未成功，常驻程序会自动重试：${res.delivery_error ?? "未知错误"}`,
+            );
+            bumpReload();
+          }
+          return;
+        }
+      } catch (error) {
+        if (!active) return;
+        setFailure(errorText(error));
+        setApproveStatus(undefined);
+        setBusy(false);
+        setApproveOpId(undefined);
+        bumpReload();
+        return;
+      }
+      if (active) timer = window.setTimeout(poll, 400);
+    }
+    timer = window.setTimeout(poll, 300);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [approveOpId]);
+
   async function runAction(action: () => Promise<void>) {
     setBusy(true);
     setFeedback("");
@@ -210,19 +260,22 @@ export function EnrollmentPanel({ refresh }: { refresh: number }) {
   }
 
   function handleApprove(record: EnrollmentRecord) {
-    void runAction(async () => {
-      const res = await query("enrollment_approve", {
-        request_id: record.request_id,
-        name: approveName.trim() || null,
-      });
-      setApproveName("");
-      setFeedback(
-        res.delivered
-          ? `已批准 ${res.record.device_name} 入网（名册版本 ${res.roster_version ?? "-"}）。`
-          : `已批准 ${res.record.device_name}，裁决投递暂未成功，常驻程序会自动重试：${res.delivery_error ?? "未知错误"}`,
-      );
-      bumpReload();
-    });
+    setBusy(true);
+    setFeedback("");
+    setFailure("");
+    setApproveStatus(undefined);
+    setApproveOpId(undefined);
+    void query("enrollment_approve_start", {
+      request_id: record.request_id,
+      name: approveName.trim() || null,
+    }).then(
+      (started) => setApproveOpId(started.operation_id),
+      (error: unknown) => {
+        setFailure(errorText(error));
+        setBusy(false);
+        bumpReload();
+      },
+    );
   }
 
   function handleReject(record: EnrollmentRecord) {
@@ -313,6 +366,11 @@ export function EnrollmentPanel({ refresh }: { refresh: number }) {
 
       <section className="panel" aria-label="入网审批队列">
         <h2>待审批与设备入网队列</h2>
+        {approveStatus && !approveStatus.done && (
+          <p className="service-address" role="status" aria-live="polite" data-phase={approveStatus.phase}>
+            {approveStatus.message}
+          </p>
+        )}
         {listData?.readAt && <p className="metadata">读取时间 {observationTime(listData.readAt)}</p>}
         {listData?.sync_error && (
           <p className="notice" role="alert">
@@ -435,7 +493,7 @@ export function EnrollmentPanel({ refresh }: { refresh: number }) {
                       disabled={busy}
                       onClick={() => handleApprove(selectedRecord)}
                     >
-                      批准入网
+                      {approveOpId ? "批准中…" : "批准入网"}
                     </button>
                     <button
                       type="button"
