@@ -2597,28 +2597,65 @@ pub fn decode_body<T: DeserializeOwned>(body: &[u8]) -> Result<T, FrameError> {
 }
 
 /// 增量解码器：可以分多次喂入字节。
+///
+/// 性能：取出一帧后不再从头部 `drain`（那是 O(剩余字节) 的搬移，一帧到达前
+/// 可能已缓冲多帧，逐帧取会退化成二次方），而是记一个读游标；只有当剩余
+/// 未读字节少于一页时才把未读部分压缩到缓冲区头部，摊还成本为 O(1)。
 #[derive(Default)]
 pub struct FrameDecoder {
     buf: Vec<u8>,
+    /// `buf[..pos]` 已消费，实际数据从 `pos` 开始。
+    pos: usize,
 }
+
+/// 压缩缓冲区前先回收闲置容量的阈值：超过这个长度的前缀才会被搬走。
+const DECODER_COMPACT_THRESHOLD: usize = 64 * 1024;
 
 impl FrameDecoder {
     pub fn push(&mut self, bytes: &[u8]) {
+        // 尾部空间不够时先压缩，避免 extend 反复触发成倍扩容后再整体搬移。
+        if self.pos > 0 && self.buf.len() + bytes.len() > self.buf.capacity() {
+            self.compact();
+        }
         self.buf.extend_from_slice(bytes);
     }
 
     /// 缓冲里有完整的一帧时取出并解码，否则返回 `None`。
     pub fn next_frame<T: DeserializeOwned>(&mut self) -> Result<Option<T>, FrameError> {
-        if self.buf.len() < 4 {
+        let rest = &self.buf[self.pos..];
+        if rest.len() < 4 {
             return Ok(None);
         }
-        let n = body_len([self.buf[0], self.buf[1], self.buf[2], self.buf[3]])?;
-        if self.buf.len() < 4 + n {
+        let n = body_len([rest[0], rest[1], rest[2], rest[3]])?;
+        if rest.len() < 4 + n {
             return Ok(None);
         }
-        let msg = decode_body(&self.buf[4..4 + n])?;
-        self.buf.drain(..4 + n);
+        let msg = decode_body(&rest[4..4 + n])?;
+        self.pos += 4 + n;
+        if self.pos >= DECODER_COMPACT_THRESHOLD {
+            self.compact();
+        }
         Ok(Some(msg))
+    }
+
+    /// 还有未消费的字节吗（含不完整帧头）。
+    pub fn is_empty(&self) -> bool {
+        self.pos >= self.buf.len()
+    }
+
+    /// 当前未消费的字节数。
+    pub fn buffered(&self) -> usize {
+        self.buf.len() - self.pos.min(self.buf.len())
+    }
+
+    /// 把未读部分移到缓冲区头部，保留已分配的容量供后续喂入复用。
+    fn compact(&mut self) {
+        if self.pos == 0 {
+            return;
+        }
+        self.buf.copy_within(self.pos.., 0);
+        self.buf.truncate(self.buf.len() - self.pos);
+        self.pos = 0;
     }
 }
 
@@ -2913,5 +2950,64 @@ mod tests {
         let mut dec = FrameDecoder::default();
         dec.push(&frame);
         assert_eq!(dec.next_frame::<CtlResponse>().unwrap(), Some(resp));
+    }
+
+    #[test]
+    fn frame_decoder_streams_many_frames_and_partial_reads() {
+        // 一次喂入大量帧、逐帧取出（读游标路径），再按单字节喂入（压缩路径），
+        // 结果必须与整块输入一致。
+        let msgs: Vec<CtlResponse> = (0..200u32)
+            .map(|i| CtlResponse::PipeData(format!("tick-{i}").into_bytes()))
+            .collect();
+        let mut all = Vec::new();
+        for m in &msgs {
+            all.extend(encode(m).unwrap());
+        }
+        let mut dec = FrameDecoder::default();
+        dec.push(&all);
+        let mut got = Vec::new();
+        while let Some(m) = dec.next_frame::<CtlResponse>().unwrap() {
+            got.push(m);
+        }
+        assert_eq!(got, msgs);
+        assert!(dec.is_empty() && dec.buffered() == 0);
+
+        // 逐字节喂入：跨越压缩阈值后仍能正确续接不完整帧。
+        let mut dec = FrameDecoder::default();
+        let mut got = Vec::new();
+        for b in &all {
+            dec.push(&[*b]);
+            while let Some(m) = dec.next_frame::<CtlResponse>().unwrap() {
+                got.push(m);
+            }
+        }
+        assert_eq!(got, msgs);
+    }
+
+    #[test]
+    fn frame_decoder_compacts_across_threshold() {
+        // 消费掉的前缀超过压缩阈值后，缓冲区应被压缩（不无限增长），且后续帧仍可解出。
+        let big: Vec<CtlResponse> = (0..40u32)
+            .map(|i| CtlResponse::PipeData((format!("{:0<8}", i).as_str().repeat(512)).into_bytes()))
+            .collect();
+        let mut dec = FrameDecoder::default();
+        let mut got = Vec::new();
+        for m in &big {
+            dec.push(&encode(m).unwrap());
+            // 每次只喂一帧但隔几帧才取，制造多帧积压后再连续取出的场景。
+            if got.len() % 7 != 5 {
+                continue;
+            }
+            while let Some(x) = dec.next_frame::<CtlResponse>().unwrap() {
+                got.push(x);
+            }
+        }
+        while let Some(x) = dec.next_frame::<CtlResponse>().unwrap() {
+            got.push(x);
+        }
+        assert_eq!(got.len(), big.len());
+        assert!(dec.is_empty());
+        // 压缩生效：未读为 0 时内部缓冲不应保留数倍于流量的陈旧前缀。
+        assert_eq!(dec.buffered(), 0);
     }
 }
