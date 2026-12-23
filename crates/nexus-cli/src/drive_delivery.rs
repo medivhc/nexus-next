@@ -17,12 +17,12 @@ use std::{
     fs,
     io::{self, Read},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
-    path::{Path, PathBuf},
+    path::Path,
     time::Duration,
 };
 
 #[cfg(target_os = "linux")]
-use std::{os::unix::fs::MetadataExt, path::Component, sync::Arc};
+use std::{os::unix::fs::MetadataExt, path::{Component, PathBuf}, sync::Arc};
 
 const MAX_FILE: u64 = 128 * 1024 * 1024;
 // Racing keeps two complete bodies in flight; leave larger files sequential.
@@ -609,8 +609,8 @@ fn private_regular(path: &Path) -> Result<fs::File, Failure> {
     Ok(f)
 }
 
-fn private_job_lock(owner: &Path) -> Result<fs::File, Failure> {
-    use std::os::fd::AsRawFd;
+fn private_job_lock(owner: &Path) -> Result<nix::fcntl::Flock<fs::File>, Failure> {
+    use nix::fcntl::{Flock, FlockArg};
     let lock = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
         .mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(owner.join(".lock")).map_err(local)?;
@@ -620,10 +620,8 @@ fn private_job_lock(owner: &Path) -> Result<fs::File, Failure> {
     }
     // The open descriptor owns this nonblocking exclusive lock. Dropping it
     // (including process death) releases the lock; never unlink the lock file.
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(local(io::Error::last_os_error()));
-    }
-    Ok(lock)
+    Flock::lock(lock, FlockArg::LockExclusiveNonblock)
+        .map_err(|(_, errno)| local(io::Error::from_raw_os_error(errno as i32)))
 }
 
 fn private_job_request(owner: &Path, path: &str, at: &str) -> Result<(), Failure> {
@@ -848,6 +846,21 @@ mod tests {
         assert_eq!(source_deadline(u64::MAX), source_deadline(MAX_FILE));
     }
 
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn private_job_lock_is_exclusive_and_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = private_job_lock(dir.path()).ok().expect("job lock should be available");
+        assert!(private_job_lock(dir.path()).is_err());
+        drop(first);
+        let next = private_job_lock(dir.path()).ok().expect("job lock should be available");
+        drop(next);
+        fs::remove_file(dir.path().join(".lock")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("other"), dir.path().join(".lock")).unwrap();
+        assert!(private_job_lock(dir.path()).is_err());
+        assert!(!dir.path().join("other").exists());
+    }
 
     #[test]
     fn private_wire_retry_classification_is_fail_closed() {

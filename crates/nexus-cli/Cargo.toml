@@ -66,10 +66,11 @@ tempfile.workspace = true
 rustix = { version = "1", features = ["fs"] }
 libc = "0.2"
 ring = "0.17"
-nix = { workspace = true, features = ["sched"] }
+nix = { workspace = true, features = ["fs", "sched"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 libc = "0.2"
+nix = { workspace = true, features = ["fs"] }
 
 [[bin]]
 name = "nexus"
