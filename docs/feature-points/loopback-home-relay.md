@@ -36,4 +36,3 @@
 
 - 复用 R191 的既有语义：优先集合里的中继都还没测到延迟时，非本机中继仍可能按原逻辑被 vendor 暂选；但 loopback/unspecified 只在被显式放进 preferred、或本 endpoint 实测仅 local-only 且 url 在实测中时才可作 home（后者在测到非本机地址后的下一轮 report 立即失效）。真机和公网多中继环境 `NOT_RUN`。
 - 不改线上/wire 协议；`loopback_home_notice` 只在 CLI JSON 输出层追加字段。
-
