@@ -338,10 +338,10 @@ scenario! {
     },
 }
 
-// R274: MCP sync and merge use the existing CLI transport and authorization.
+// R280: MCP sync and merge use the existing CLI transport and authorization.
 scenario! {
     name: mcp_drive_sync_merge_history,
-    covers: "R274",
+    covers: "R280",
     nodes: ["laptop", "anchor", "desktop"],
     real: yes,
     run: |w: World| async move {

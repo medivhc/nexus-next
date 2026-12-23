@@ -2825,6 +2825,9 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             }
         }
         CtlResponse::EnrollmentDecision(r) => enrollment::decision_output(&r, json),
+        CtlResponse::EnrollmentApproveStart { .. } | CtlResponse::EnrollmentApproveStatus(_) => {
+            return fail(sink, EXIT_INTERNAL, "internal", "本机管理请求得到了不相符的回应");
+        }
         CtlResponse::DiscoveryConfig(r) if r.publish_error.is_some() => {
             sink.out(enrollment::discovery_output(&r, json).as_bytes());
             return EXIT_UNREACHABLE;
