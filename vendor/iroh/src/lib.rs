@@ -372,13 +372,27 @@ pub fn nexus_relay_url_is_local_only(url: &RelayUrl) -> bool {
 
 /// NEXUS: 这次测到延迟的中继是 `measured` 时，`url` 能不能当 home（R182/R269）：
 /// 非本机不可达地址沿用原逻辑——优先集合里有测到的，就只能选优先集合里的；否则都可以。
-/// 本机不可达地址（loopback/unspecified，R269）只有被显式放进 `preferred` 时才可作 home
-/// （仅本机开发/最后手段场景，`preferred=[loopback]` 仍允许）；`preferred` 为空（回退全集/
-/// 公共中继）或 `preferred` 只含非本机地址时一律拒绝。
+/// 本机不可达地址（loopback/unspecified，R269）只在以下情况可作 home：
+/// - `preferred` 显式包含 `url`（原语义，含 `preferred=[loopback]` 的仅本机开发/最后手段场景）；
+/// - `measured` 非空、`measured` 全部都是本机不可达地址且 `url` 在 `measured` 中：
+///   `NEXUS_PREFERRED_RELAYS` 是进程全局（R182），同进程多个 endpoint 会互相覆写 `preferred`；
+///   本 endpoint 实测到的只有 loopback 时必须能在自己的 loopback 池内 failover，不受别的
+///   endpoint 覆写的全局 `preferred` 影响。
+///
+/// 时序语义：`preferred=[signal]` 但 signal 尚未测到时，本 endpoint 的 `measured` 仅 loopback，
+/// 会按上一条临时允许 loopback；signal 一旦测到，`measured` 含非本机地址，下一轮 report
+/// 立即拒绝 loopback 并切换。`measured` 混合（含非本机地址）且 `url` 不在 `preferred` 时
+/// 一律拒绝（tencent 场景 localhost 仍被拒，R269 不回退）。`preferred` 为空时同理：measured
+/// 仅 loopback 允许（仅本机/全局 preferred 为空），measured 混合拒绝 loopback、非本机维持允许。
 pub fn nexus_home_allowed(measured: &[RelayUrl], preferred: &[RelayUrl], url: &RelayUrl) -> bool {
     let allowed = !measured.iter().any(|m| preferred.contains(m)) || preferred.contains(url);
     if nexus_relay_url_is_local_only(url) {
-        return allowed && preferred.contains(url);
+        if preferred.contains(url) {
+            return true;
+        }
+        return !measured.is_empty()
+            && measured.iter().all(nexus_relay_url_is_local_only)
+            && measured.contains(url);
     }
     allowed
 }

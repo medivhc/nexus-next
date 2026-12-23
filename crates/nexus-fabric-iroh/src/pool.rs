@@ -604,23 +604,13 @@ pub(crate) fn preferred_relays(configured: &[(RelayUrl, u8)], quarantined: &Hash
     out
 }
 
-/// 使用自有非回环中继的 R191 优先档；仅剩回环自有中继时，优先非回环公共后备。
+/// 使用自有中继的 R191 优先档（R269）；仅剩回环自有中继时仍保留回环自有档，
+/// 公共后备不抢自有候选——只有自有候选为空或全部被隔离（优先集为空）时，
+/// 才由 vendor R182「优先集合为空回退全集」语义让公共后备接管。
 fn preferred_home(
-    configured: &[(RelayUrl, u8)], fallback: &[RelayUrl], quarantined: &HashMap<RelayUrl, (Instant, Duration)>,
+    configured: &[(RelayUrl, u8)], _fallback: &[RelayUrl], quarantined: &HashMap<RelayUrl, (Instant, Duration)>,
 ) -> (Vec<RelayUrl>, Option<u8>) {
-    let own = preferred_relays(configured, quarantined);
-    if !own.is_empty() && own.iter().all(is_loopback_relay) {
-        let mut external = Vec::new();
-        for url in fallback {
-            if !is_loopback_relay(url) && !quarantined.contains_key(url) && !external.contains(url) {
-                external.push(url.clone());
-            }
-        }
-        if !external.is_empty() {
-            return (external, None);
-        }
-    }
-    (own, preferred_priority(configured, quarantined))
+    (preferred_relays(configured, quarantined), preferred_priority(configured, quarantined))
 }
 
 /// 是否把一条中继隔离（R254）：经出站代理时，已连接的 home relay
@@ -774,12 +764,11 @@ pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>
         if applied_preferred.as_ref() != Some(&selection) {
             let (preferred, tier, candidates, fallback) = &selection;
             let only_loopback = !preferred.is_empty() && preferred.iter().all(is_loopback_relay);
-            let has_non_loopback_configured = candidates.iter().any(|(u, _, _)| !is_loopback_relay(u))
-                || fallback.iter().any(|(u, _)| !is_loopback_relay(u));
+            let has_non_loopback_configured = candidates.iter().any(|(u, _, _)| !is_loopback_relay(u));
             let reason = if only_loopback {
                 if has_non_loopback_configured {
                     format!(
-                        "非 loopback 中继全部被隔离，退回 loopback 中继作最后手段（档 {}）；外部设备无法经此回环地址到达本机，仅本机开发/测试可用",
+                        "非 loopback 自有中继全部被隔离，退回 loopback 中继作最后手段（档 {}）；外部设备无法经此回环地址到达本机，仅本机开发/测试可用",
                         tier.map_or("-".to_string(), |t| t.to_string())
                     )
                 } else {
@@ -791,7 +780,6 @@ pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>
             } else {
                 match tier {
                     Some(tier) => format!("未被隔离的候选中最低优先级档 {tier}，同档按测得延迟选 home"),
-                    None if !preferred.is_empty() => "仅剩回环自有中继，优先非回环公共后备中继".to_string(),
                     None if candidates.is_empty() => "没有配置自有中继候选，照原样在全部中继里选 home".to_string(),
                     None => "自有中继候选全部被隔离，回退到全部中继（含公共中继）选 home".to_string(),
                 }
@@ -1214,19 +1202,27 @@ mod preferred_tests {
         let fallback = [public.clone(), public.clone(), local.clone()];
         let mut q = HashMap::new();
         assert_eq!(preferred_home(&only, &[], &q), (vec![local.clone()], Some(0)));
+        // 自有候选仅 loopback：公共后备只在自有候选为空/全隔离时接管；
+        // 存在公共后备也不得抢走 loopback 自有档（R269 原 spec）。
         let (preferred, tier) = preferred_home(&only, &fallback, &q);
-        assert_eq!(preferred, vec![public.clone()]);
-        assert_eq!(tier, None);
-        assert!(!iroh::nexus_home_allowed(std::slice::from_ref(&local), &preferred, &local));
-        assert!(iroh::nexus_home_allowed(std::slice::from_ref(&public), &preferred, &public));
+        assert_eq!(preferred, vec![local.clone()], "仅 loopback 自有候选时不得切到公共后备");
+        assert_eq!(tier, Some(0));
+        assert!(iroh::nexus_home_allowed(std::slice::from_ref(&local), &preferred, &local));
+        assert!(iroh::nexus_home_allowed(&[local.clone(), public.clone()], &preferred, &local));
+        assert!(!iroh::nexus_home_allowed(&[local.clone(), public.clone()], &preferred, &public));
+        // 有非 loopback 自有候选时按 R191 档位选，公共后备同样不抢。
         assert_eq!(preferred_home(&mixed, &fallback, &q), (vec![signal.clone()], Some(100)));
+        // 非 loopback 自有候选被隔离：回落到 loopback 自有档，不优先公共后备。
         q.insert(signal, (Instant::now(), Duration::from_secs(1)));
-        assert_eq!(preferred_home(&mixed, &fallback, &q), (vec![public.clone()], None));
-        q.insert(public, (Instant::now(), Duration::from_secs(1)));
         assert_eq!(preferred_home(&mixed, &fallback, &q), (vec![local.clone()], Some(0)));
-        assert!(iroh::nexus_home_allowed(std::slice::from_ref(&local), std::slice::from_ref(&local), &local));
-        q.insert(local, (Instant::now(), Duration::from_secs(1)));
-        assert_eq!(preferred_home(&mixed, &fallback, &q), (vec![], None));
+        // 自有候选全部被隔离（优先集为空）后才由 vendor R182 回退全集，公共后备接管。
+        q.insert(local.clone(), (Instant::now(), Duration::from_secs(1)));
+        let (preferred, tier) = preferred_home(&mixed, &fallback, &q);
+        assert_eq!(preferred, Vec::new(), "自有候选全部隔离时优先集为空，交给原有公共回退");
+        assert_eq!(tier, None);
+        assert!(!iroh::nexus_home_allowed(&[local.clone(), public.clone()], &preferred, &local));
+        assert!(iroh::nexus_home_allowed(&[local.clone(), public.clone()], &preferred, &public));
+        assert!(iroh::nexus_home_allowed(std::slice::from_ref(&public), &preferred, &public));
     }
 
     // covers: R269
@@ -1275,25 +1271,27 @@ mod preferred_tests {
         let signal: RelayUrl = "https://signal.example".parse().unwrap();
         let public: RelayUrl = "https://euc1-1.relay.n0.iroh.link".parse().unwrap();
         let measured = [localhost.clone(), signal.clone(), public.clone()];
-        // CRITICAL-2：preferred 为空（回退全集/公共中继）时，loopback/unspecified 一律不可作 home。
+        // CRITICAL-2：preferred 为空（回退全集/公共中继）且 measured 混合时，loopback/unspecified 不可作 home。
         assert!(!iroh::nexus_home_allowed(&measured, &[], &localhost), "empty preferred must reject loopback");
         let unspecified: RelayUrl = "http://0.0.0.0:3340".parse().unwrap();
         assert!(!iroh::nexus_home_allowed(&measured, &[], &unspecified), "empty preferred must reject unspecified");
         assert!(iroh::nexus_home_allowed(&measured, &[], &public), "empty preferred still allows public relays");
-        // preferred 非空：仅本机候选（最后手段）时仍允许；preferred 只有非本机地址时 loopback 不允许。
+        // preferred 含本机（最后手段）时允许；preferred 只有非本机且 measured 混合时 loopback 不允许。
         assert!(iroh::nexus_home_allowed(&measured, std::slice::from_ref(&localhost), &localhost));
         assert!(!iroh::nexus_home_allowed(&measured, std::slice::from_ref(&signal), &localhost));
-        // preferred 里非本机候选尚未测到延迟时，也不因「回退」放行 loopback。
-        assert!(!iroh::nexus_home_allowed(std::slice::from_ref(&localhost), std::slice::from_ref(&signal), &localhost));
+        // preferred 里非本机候选尚未测到延迟（measured 仅 loopback）时临时允许 loopback；
+        // signal 测到后 measured 变混合，下一轮 report 即拒绝并切走（多 endpoint 时序语义）。
+        assert!(iroh::nexus_home_allowed(std::slice::from_ref(&localhost), std::slice::from_ref(&signal), &localhost));
         // CRITICAL-3：loopback 被 quarantine 后，优先集合排除它（仅 loopback 时为空、混合时只剩
-        // 非 loopback），vendor 在非空/空 preferred 下都不允许它作 home；retain 同时停止对
-        // 已隔离候选的常规 ping，恢复探测走独立的有界退避路径。
+        // 非 loopback）；vendor 对混合 measured 不允许它作 home，而仅本机 loopback 实测按 (d)
+        // 保留可用。retain 同时停止对已隔离候选的常规 ping，恢复探测走独立的有界退避路径。
         let mut q = HashMap::new();
         q.insert(localhost.clone(), (Instant::now(), Duration::from_secs(1)));
         let only_loopback = [(localhost.clone(), 0)];
         let empty = preferred_relays(&only_loopback, &q);
         assert!(empty.is_empty());
-        assert!(!iroh::nexus_home_allowed(std::slice::from_ref(&localhost), &empty, &localhost));
+        // (d) preferred 为空但本 endpoint 实测仅 loopback：仍允许（仅本机/全局 preferred 为空）。
+        assert!(iroh::nexus_home_allowed(std::slice::from_ref(&localhost), &empty, &localhost));
         let mixed = [(localhost.clone(), 0), (signal.clone(), 0)];
         let preferred = preferred_relays(&mixed, &q);
         assert_eq!(preferred, vec![signal.clone()]);
@@ -1329,6 +1327,49 @@ mod preferred_tests {
                 "{u} 两侧判定必须一致"
             );
         }
+    }
+
+    // covers: R269
+    #[test]
+    fn vendor_home_allowed_multi_endpoint_loopback_semantics() {
+        let own_a: RelayUrl = "http://127.0.0.1:41001".parse().unwrap();
+        let own_b: RelayUrl = "http://localhost:41002".parse().unwrap();
+        let other_loopback: RelayUrl = "http://127.0.0.1:42001".parse().unwrap();
+        let localhost: RelayUrl = "http://localhost:3340".parse().unwrap();
+        let unspecified: RelayUrl = "http://0.0.0.0:3340".parse().unwrap();
+        let signal: RelayUrl = "https://signal.example".parse().unwrap();
+
+        // (a) preferred 是同进程另一个 endpoint 的 loopback 端口，本 endpoint 实测只有自己的
+        // 两个 loopback → 两者都允许（loopback 池内 failover 不受全局 preferred 覆写影响）。
+        let measured = [own_a.clone(), own_b.clone()];
+        let preferred = [other_loopback.clone()];
+        assert!(iroh::nexus_home_allowed(&measured, &preferred, &own_a));
+        assert!(iroh::nexus_home_allowed(&measured, &preferred, &own_b));
+        // 不在本 endpoint 实测里的地址不因此放行。
+        assert!(!iroh::nexus_home_allowed(&measured, &preferred, &localhost));
+
+        // (b) measured 混合 signal + localhost、preferred=[signal] → localhost 拒绝（tencent 形态）。
+        let mixed = [signal.clone(), localhost.clone()];
+        assert!(!iroh::nexus_home_allowed(&mixed, std::slice::from_ref(&signal), &localhost));
+        assert!(iroh::nexus_home_allowed(&mixed, std::slice::from_ref(&signal), &signal));
+        let mixed_unspecified = [signal.clone(), unspecified.clone()];
+        assert!(!iroh::nexus_home_allowed(&mixed_unspecified, std::slice::from_ref(&signal), &unspecified));
+
+        // (c) preferred 显式含 localhost，即使 measured 混合 → 允许（原语义）。
+        assert!(iroh::nexus_home_allowed(&mixed, std::slice::from_ref(&localhost), &localhost));
+
+        // (d) preferred 空、measured 仅 loopback → 允许。
+        assert!(iroh::nexus_home_allowed(&measured, &[], &own_a));
+        assert!(iroh::nexus_home_allowed(&measured, &[], &own_b));
+
+        // (e) preferred 空、measured 混合 → localhost 拒绝、signal 允许。
+        assert!(!iroh::nexus_home_allowed(&mixed, &[], &localhost));
+        assert!(iroh::nexus_home_allowed(&mixed, &[], &signal));
+
+        // 时序：measured 仅 loopback 但 preferred=[signal]（signal 尚未测到）时临时允许；
+        // signal 测到后测集变混合，下一轮 report 即拒绝 loopback 并切到 signal。
+        assert!(iroh::nexus_home_allowed(std::slice::from_ref(&localhost), std::slice::from_ref(&signal), &localhost));
+        assert!(!iroh::nexus_home_allowed(&mixed, std::slice::from_ref(&signal), &localhost));
     }
 
     // covers: R191
