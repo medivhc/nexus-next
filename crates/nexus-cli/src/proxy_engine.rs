@@ -565,6 +565,60 @@ pub fn status(data_dir: &Path) -> EngineStatusView {
     }
 }
 
+/// R273/F22③：组装远程 `manage state --view proxy` 的脱敏观察快照。
+///
+/// 选中节点只在引擎确实运行、且本地控制面在短超时内响应时采集；引擎停止、控制面超时
+/// 或平台不支持时 `selections` 为空、`selections_source = "unavailable"`，不因此让整个
+/// 状态请求失败。错误文本仅返回固定提示，详情留在本机。
+pub async fn remote_observation(
+    data_dir: &Path,
+) -> nexus_wire::management::ProxyEngineObservation {
+    use nexus_wire::management::{ProxyEngineObservation, ProxySelection};
+
+    let view = status(data_dir);
+    let mut selections = Vec::new();
+    let mut selections_source = "unavailable".to_string();
+    if view.running {
+        let groups =
+            tokio::time::timeout(std::time::Duration::from_secs(2), list_groups(data_dir)).await;
+        if let Ok(Ok(groups)) = groups {
+            selections = groups
+                .into_iter()
+                .filter_map(|group| {
+                    group.now.map(|node| ProxySelection {
+                        group: group.name,
+                        node,
+                        kind: group.kind,
+                    })
+                })
+                .take(32)
+                .collect();
+            selections_source = "controller".to_string();
+        }
+    }
+    ProxyEngineObservation {
+        enabled: view.enabled,
+        running: view.running,
+        state: if view.state.is_empty() { "stopped".to_string() } else { view.state },
+        mode: view.mode,
+        has_rules: view.has_rules,
+        rule_count: view.rule_count,
+        subscription_name: view.subscription_name,
+        selections,
+        selections_source,
+        restart_count: view.restart_count,
+        started_at_ms: view.started_at_ms,
+        updated_at_ms: view.updated_at_ms,
+        last_error: view.last_error.map(|error| remote_error_summary(&error)),
+    }
+}
+
+/// Remote status must not export unstructured local error strings. Credentials
+/// may occur in paths, query strings or arbitrary engine output.
+fn remote_error_summary(_raw: &str) -> String {
+    "代理引擎报告错误；请在目标本机查看详情".to_string()
+}
+
 /// 验证并保存一份 Clash/Mihomo YAML 订阅（仅清洗校验通过后才覆盖缓存；默认拒绝空订阅覆盖已有有效配置）。
 pub fn import_subscription_yaml(
     data_dir: &Path,
@@ -3926,5 +3980,45 @@ rules:
         let secret_msg = diagnose_engine_exit("exit status: 1", "ERROR Bearer super_secret_token_123");
         assert!(!secret_msg.contains("super_secret_token_123"), "{secret_msg}");
         assert!(secret_msg.contains("下一步"), "{secret_msg}");
+    }
+}
+
+#[cfg(test)]
+mod r271_remote_observation_tests {
+    // covers: R273
+    use super::*;
+
+    #[test]
+    fn remote_errors_never_export_unstructured_credentials() {
+        for raw in [
+            "Get https://host?token=secret",
+            "https://user:secret@host/path?token=secret#frag",
+            "HTTPS://host/secret",
+            "Authorization: Bearer secret",
+            "proxy error: secret",
+            "普通错误",
+        ] {
+            assert_eq!(
+                remote_error_summary(raw),
+                "代理引擎报告错误；请在目标本机查看详情"
+            );
+        }
+        assert_eq!(
+            remote_error_summary(&"错".repeat(800)),
+            "代理引擎报告错误；请在目标本机查看详情"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_data_dir_yields_safe_stopped_observation() {
+        let dir = tempfile::tempdir().unwrap();
+        let obs = remote_observation(dir.path()).await;
+        assert!(!obs.enabled);
+        assert!(!obs.running);
+        assert_eq!(obs.state, "stopped");
+        assert!(obs.selections.is_empty());
+        assert_eq!(obs.selections_source, "unavailable");
+        assert!(obs.last_error.is_none());
+        assert_eq!(obs.rule_count, 0);
     }
 }
