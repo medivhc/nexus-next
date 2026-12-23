@@ -28,7 +28,8 @@ def setup_snapshot(home, work):
     old = b"old Android Workspace fixture\x00\xff\n"
     (source / "nested/payload.bin").write_bytes(old)
     home("drive", "serve", "on")
-    home("drive", "create", ws, "--replica", "home")
+    # A serving device can expose its local workspace. Explicit self replicas are invalid.
+    home("drive", "create", ws)
     home("drive", "import", str(source), ws + ":/")
     # drive import intentionally omits empty directories. Create this entry explicitly.
     home("drive", "mkdir", ws + ":/empty")

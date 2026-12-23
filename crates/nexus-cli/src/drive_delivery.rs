@@ -448,35 +448,6 @@ pub(super) async fn deliver<C: Ctl>(
     Ok(Report { snapshot: at.to_owned(), transferred, reused: plan.already_present, transferred_bytes })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn source_budget_scales_but_is_bounded() {
-        assert_eq!(source_deadline(0).as_secs(), 30);
-        assert_eq!(source_deadline(1).as_secs(), 31);
-        assert_eq!(source_deadline(8 * 1024 * 1024).as_secs(), 158);
-        assert_eq!(source_deadline(MAX_FILE).as_secs(), 2078);
-        assert_eq!(source_deadline(u64::MAX), source_deadline(MAX_FILE));
-    }
-
-    #[tokio::test]
-    async fn checked_attempt_classifies_timeout_transport_and_integrity() {
-        let bytes = b"expected";
-        let file = File { size: bytes.len() as u64, content: identity(bytes), exec: false };
-        let budget = Duration::from_millis(5);
-        assert_eq!(checked_attempt(&file, budget, std::future::pending()).await,
-            Err(AttemptFailure::Timeout));
-        assert_eq!(checked_attempt(&file, budget, async { Err(AttemptFailure::Transport) }).await,
-            Err(AttemptFailure::Transport));
-        assert_eq!(checked_attempt(&file, budget, async { Ok(b"mismatch".to_vec()) }).await,
-            Err(AttemptFailure::Integrity));
-        assert_eq!(checked_attempt(&file, budget, async { Ok(bytes.to_vec()) }).await,
-            Ok(bytes.to_vec()));
-    }
-}
-
 /** Download a fixed snapshot into an exclusive app-owned job directory.
  * Only the existing Workspace control channel is used (never direct HTTP).
  * The caller must supply its own canonical app-private root, not a remote path.
@@ -557,4 +528,33 @@ pub(super) async fn private_download<C: Ctl>(
     Ok(serde_json::json!({"ok": true, "snapshot": at, "job": job,
         "files": desired.files.len(), "bytes": total, "path": result}))
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_budget_scales_but_is_bounded() {
+        assert_eq!(source_deadline(0).as_secs(), 30);
+        assert_eq!(source_deadline(1).as_secs(), 31);
+        assert_eq!(source_deadline(8 * 1024 * 1024).as_secs(), 158);
+        assert_eq!(source_deadline(MAX_FILE).as_secs(), 2078);
+        assert_eq!(source_deadline(u64::MAX), source_deadline(MAX_FILE));
+    }
+
+    #[tokio::test]
+    async fn checked_attempt_classifies_timeout_transport_and_integrity() {
+        let bytes = b"expected";
+        let file = File { size: bytes.len() as u64, content: identity(bytes), exec: false };
+        let budget = Duration::from_millis(5);
+        assert_eq!(checked_attempt(&file, budget, std::future::pending()).await,
+            Err(AttemptFailure::Timeout));
+        assert_eq!(checked_attempt(&file, budget, async { Err(AttemptFailure::Transport) }).await,
+            Err(AttemptFailure::Transport));
+        assert_eq!(checked_attempt(&file, budget, async { Ok(b"mismatch".to_vec()) }).await,
+            Err(AttemptFailure::Integrity));
+        assert_eq!(checked_attempt(&file, budget, async { Ok(bytes.to_vec()) }).await,
+            Ok(bytes.to_vec()));
+    }
 }
