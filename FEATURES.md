@@ -773,7 +773,7 @@
   计费的规则同 R60。
 
 ### R104 Android 电源模式与一键停止
-- 状态：已实现（N2；模式的策略有纯逻辑测试，Android 上见 `tools/android_n1_n2_e2e.py`，耗电对比待真机实测；R270 起心跳/状态轮询/离线探测退避/自动转接 tick 均随模式分档）
+- 状态：已实现（N2；模式的策略有纯逻辑测试，Android 上见 `tools/android_n1_n2_e2e.py`，耗电对比待真机实测；R281 起心跳/状态轮询/离线探测退避/自动转接 tick 均随模式分档）
 - 应用有平衡（默认）、省电、实时三种电源模式：只有实时模式在有 Wi-Fi 时仍保持蜂窝网络在线；平衡和省电不保持，空闲时探测更少。
 - 模式可以在应用里随时切换：状态/通知轮询 60s/180s/10s、路径心跳 25s/60s/1s、自动转接 tick 30s/90s/5s（实时与桌面保持短档/默认），模式切换即时更新运行时轮询/退避/转接策略，传输层心跳在下次核心启动/重连生效。
 - 应用里一键停止 VPN 后几秒内释放虚拟网卡和所有网络回调，手机回到原来的网络。
@@ -1312,12 +1312,42 @@
 - `nexus relay ls`（文本末尾提示与 `--json` 的 `loopback_home_notice`）和 `nexus doctor`（`relay_home` 警告）在只有 loopback 候选、或 home 实际落在 loopback 时明示：外部设备无法经此 home 到达本机，仅本机开发/测试可用。
 - 诚实边界：`--serve-relay` / `--anchor-dev` 提供中继、LAN 候选、R191 分档与故障转移、R268 告警语义不变；vendor 在优先集合全部未测到延迟时仍可能暂选其他已测非本机中继（沿用 R191「备份可暂当 home」语义）；未加方括号 IPv6 由 `RelayUrl` 上游拒绝，不进入候选集；真机和公网部署需另行验收。
 
-### R270 移动端省电四件套：状态缓存轮询、心跳接线电源模式、离线探测退避、转接 tick 降频
-- 状态：已实现（待真机耗电对比验收；传输层心跳/空闲超时与转接 tick 按移动端电源模式分档，桌面/服务器默认行为不变；状态通知只读本地缓存并标明“约”，零在线/逐台离线文案对冲为“暂未看到/暂未在线”；离线变化直到打开 App 或显式命令才刷新（无后台探测源，最坏小时级）；离线探测指数退避且显式命令绕过，桌面升级确认走显式 `List` 豁免退避；真机耗电 %/h `NOT_RUN`。见 [需求与验收](docs/feature-points/android-power-save.md)）
-- Android 前台状态/通知刷新改读 `CachedList` 本地缓存（最近探测结果 + 活跃连接 + `last_seen`），不再每轮触发全名册 `List` 探测；在线数带“约”，零在线/逐台离线写“暂未看到/暂未在线”以对冲陈旧或空缓存；`probe_cache` 只有显式 `probe()` 一个写入点，离线变化直到打开 App 或显式命令才刷新，最坏小时级；全台探测只保留在用户打开 App 界面或显式命令。
+### R270 exec 超时区分「连接超时」与「命令未返回」（F12②）
+- 状态：已实现（wire 新增 `ErrorCode::ConnectTimeout`，本机控制通道；单测 3 项 PASS，cargo check/test PASS。见 [需求与验收](docs/feature-points/exec-timeout-distinction.md)）
+- 连接目标节点超时（5 秒内未建立执行通道、命令尚未开始）返回 `ErrorCode::ConnectTimeout`（`--json` 的 `error: "connect_timeout"`，退出码 124）；命令启动后超过 `--timeout` 未返回仍是 `ExecResult.timed_out`（`timed_out: true`），文案明确「命令已启动，与连接超时不同」。
+- `nexus-wire/tests/compat.rs` 同步新增错误码序列化样例。
+- 诚实边界：连接超时只覆盖建连/打开流/等回应阶段；命令一旦启动，其超时仍由 `--timeout` 在目标节点侧判定。
+
+### R271 成员中继端口冲突处理（F7）
+- 状态：已实现（仅改 nexus-cli；未改 wire/协议；真实 TCP 端口冲突回归测试 2 项 PASS，cargo check PASS。见 [需求与验收](docs/feature-points/relay-bind-conflict.md)）
+- 仅未指定 `--relay-bind` 时，默认 `0.0.0.0:3340` 遇到真实 AddrInUse 后自动换空闲端口，打印实际监听地址。
+- 显式指定包括默认值，冲突则报错指路；非端口占用错误不重试、不误报。绑定成功才发布成员中继状态。
+
+### R272 Android 私有 Workspace 下载
+- 状态：已实现（固定提交私有下载；Linux 核心、Java 状态测试、x86_64 APK 构建及 AOSP 实际下载通过；不含跨进程恢复和多路径竞速。见 [需求与验收](docs/feature-points/android-workspace-download.md)）
+- Android 在用户授权网络的应用私有目录下载已提交的工作区文件或目录，校验完整后才显示可用；不覆盖旧任务。失败明确反馈。
+
+### R273 远程代理引擎状态视图（F22③）
+- 状态：已实现（协议 19.32：`StateView::Proxy`/`ManagedState::Proxy` 末尾追加；覆盖渲染/脱敏/空目录等用例，wire `proxy_state` 1 项、compat 2 项（含 19.32 fixture）、CLI `proxy` 过滤 25 项测试 PASS，runtime `cargo check -p nexus-runtime --tests` PASS，`tools/check.py` 218/218 与 `--self-test` PASS。见 [需求与验收](docs/feature-points/proxy-remote-state.md)）
+- `nexus manage state <node> --view proxy`（需 `read-diagnostics`）返回引擎运行状态、生效模式、规则数、订阅名、策略组选中节点、重启次数、启动/更新时间与最近错误；`--json` 输出同一结构。
+- runtime 不持有 data_dir，沿用 R190 注入模式由 daemon 提供异步状态读取；选中节点仅在引擎运行且本地控制面 2 秒内响应时采集，否则标记 `unavailable`，不拖垮整个状态请求。
+- 最近错误只返回固定提示，原始错误留在目标本机，避免未知格式凭据泄露；不返回订阅地址、控制器 secret 与流量明细。
+- 诚实边界：选中节点依赖运行中引擎的本地控制面，停止态不解析 mihomo cache；Android 应用内运行时返回不可用说明（App 代理页展示属 F22②）；本需求不含远程切换/延迟探测，命中明细见 R190 `manage hits`。
+
+### R274 管理端入网审批进度快照（F3 后续）
+- 状态：已实现（本地复测与 VM 实测通过，见 [需求与验收](docs/feature-points/enrollment-approval-progress.md)）
+- 共享管理页「入网审批」改用 `enrollment_approve_start` 立即取 `operation_id`，再轮询 `enrollment_approve_progress` 读取阶段快照（preparing / writing_roster / connecting / broadcasting / done）；桌面 Tauri、`nexus ui`、Android 复用同一 React 页面，无需消息流改造。
+- 旧同步 `enrollment_approve` 保留；同一申请运行中重复 start 复用操作；快照仅内存保留：完成/失败保留 60 秒、最多 16 条；运行中操作 5 分钟无进展清理，表满拒绝新操作且不驱逐运行中快照。
+
+### R280 工作区 MCP 历史、同步、合并、建目录
+- 状态：待实现（已准备复用现有 CLI 和权限的四项 MCP 工具及测试；本版本须实际通过 CI。对比与安全移动另行设计。）
+- 新工具 nexus_drive_log（读）、nexus_drive_sync / nexus_drive_merge / nexus_drive_mkdir（写），沿用常驻程序授权、审批及审计。不更改线上协议、持久化或默认同步行为。
+
+### R281 移动端省电四件套：状态缓存轮询、心跳接线电源模式、离线探测退避、转接 tick 降频
+- 状态：已实现（待真机耗电对比验收；传输层心跳/空闲超时与转接 tick 按移动端电源模式分档，桌面/服务器默认行为不变；状态通知只读本地缓存并标明“约”，零在线/逐台离线文案对冲为“暂未看到/暂未在线”；无后台探测源；无活跃连接时正向探测缓存 5 分钟过期，明确拒绝优先于活跃连接；离线探测指数退避且显式命令绕过，桌面升级确认走显式 `List` 豁免退避；真机耗电 %/h `NOT_RUN`。见 [需求与验收](docs/feature-points/android-power-save.md)）
+- Android 前台状态/通知刷新改读 `CachedList` 本地缓存（最近探测结果 + 活跃连接 + `last_seen`），不再每轮触发全名册 `List` 探测；在线数带“约”，零在线/逐台离线写“暂未看到/暂未在线”以对冲陈旧或空缓存；`probe_cache` 只有显式 `probe()` 一个写入点，无活跃连接时正向探测缓存 5 分钟过期，明确拒绝优先于活跃连接；全台探测只保留在用户打开 App 界面或显式命令。
 - 状态轮询稳定档位放宽为平衡 60s / 省电 180s / 实时 10s；连接中/重连中从 5s 起按轮次翻倍封顶（平衡/实时 60/30s、省电 120s）；核心运行时的模式切换经 `CtlRequest::SetPowerMode` 更新探测退避与转接 tick，传输层心跳在下次启动/重连生效。
 - `PowerPolicy` 的移动端路径心跳与空闲超时参数真正下发到 iroh 端点：平衡 25s/125s、省电 60s/300s、实时 1s/5s（连接级保活/空闲超时同步）；桌面/服务器保持 1s/5s。心跳档位在核心运行时启动时生效，模式切换通过运行时控制请求更新其余运行时策略，传输层心跳在下次启动/重连生效。
 - 离线 peer 后台探测失败指数退避（15s 起、翻倍、封顶 5min），成功通信/入站联系立即重置；`ls`、`doctor --node`、`status --all`、桌面升级确认等显式路径走 `List` 强制探测、不受退避阻挡（升级确认有 `confirm_ms` 截止，走退避会伪回滚；`BackgroundList` 保留为受退避约束的后台探测面，当前无生产调用方）。
 - 自动转接 tick 移动端分档：平衡 30s / 省电 90s / 实时与桌面 5s；授权续期检查点（TTL 的 70%）在省电最慢 tick 下仍留 ≥60s 提前量，保留 R252 收益门与 make-before-break。
 - 诚实边界：未测真实手机耗电 %/h、CPU/射频占比与修复后 A/B；Android Java 编译与真机验证见验收文档。
-

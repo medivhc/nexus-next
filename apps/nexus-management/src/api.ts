@@ -298,6 +298,16 @@ export interface EnrollmentDecisionResult {
   delivery_error: string | null;
 }
 
+export interface EnrollmentApproveStatus {
+  operation_id: string;
+  phase: string;
+  message: string;
+  history: string[];
+  done: boolean;
+  result: EnrollmentDecisionResult | null;
+  error: { code: string; message: string } | null;
+}
+
 export interface EnrollmentRevokeResult {
   name: string;
   node_id: string;
@@ -759,6 +769,8 @@ type Commands = {
   };
   enrollment_list: { args: {}; result: EnrollmentListResult };
   enrollment_approve: { args: { request_id: string; name?: string | null }; result: EnrollmentDecisionResult };
+  enrollment_approve_start: { args: { request_id: string; name?: string | null }; result: { operation_id: string } };
+  enrollment_approve_progress: { args: { operation_id: string }; result: EnrollmentApproveStatus };
   enrollment_reject: { args: { request_id: string; reason?: string | null }; result: EnrollmentDecisionResult };
   enrollment_revoke: { args: { device: string; reason?: string | null }; result: EnrollmentRevokeResult };
   discovery_status: { args: {}; result: DiscoveryConfig };

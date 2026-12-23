@@ -417,7 +417,7 @@ pub fn runtime_state() -> vpn_state::Runtime {
 /// 只在运行时在跑时经控制套接字发只读的 `List`（3 秒超时），不会生成加入码，也不写数据目录。
 /// 状态刷新问本机核心的超时：本机状态不联网，应当立即回应。
 const STATUS_LOCAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
-/// 状态刷新读本地缓存设备列表的超时（R270）：`CachedList` 不探测，正常立即回应；
+/// 状态刷新读本地缓存设备列表的超时（R281）：`CachedList` 不探测，正常立即回应；
 /// 给 3 秒只是状态刷新问本机控制通道的兜底，不再承担逐台探测的 5 秒 × N。
 const STATUS_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
@@ -428,9 +428,9 @@ pub fn vpn_status_json(data_dir: &std::path::Path, facts: &str) -> String {
     };
     let runtime = runtime_state();
     let core = if facts.service_active && runtime == vpn_state::Runtime::Running && data_dir.exists() {
-        // 先问本机（不联网，立即回应）：核心在不在、入没入网。再读本地缓存设备列表（R270：
+        // 先问本机（不联网，立即回应）：核心在不在、入没入网。再读本地缓存设备列表（R281：
         // `CachedList` 不逐台探测，不因离线设备等满 5 秒 × N；缓存只在显式探测时写入，
-        // 没有后台探测源，离线变化直到打开 App/显式命令才刷新，最坏小时级。
+        // 没有后台探测源；无活跃连接时正向探测缓存 5 分钟过期；明确拒绝优先。
         // 在线数写“约”，零在线/逐台离线文案写“暂未看到/暂未在线”，不对陈旧或空缓存断言全部离线）。
         // 全台探测只在用户打开 App 界面或显式命令（`CtlRequest::List`）时发生。
         match ctl_request_timeout(data_dir, nexus_wire::CtlRequest::Status, STATUS_LOCAL_TIMEOUT) {
@@ -708,7 +708,7 @@ pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeScreen(
 }
 
 
-/// R270：通知运行中的核心切换电源模式档位（探测退避与自动转接 tick 即时生效；
+/// R281：通知运行中的核心切换电源模式档位（探测退避与自动转接 tick 即时生效；
 /// 传输层心跳在下次运行时启动/重连生效）。核心未运行或切换失败返回 false，外壳记录原因。
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeSetPowerMode(
@@ -1522,4 +1522,37 @@ mod diag_tests {
         assert!(v["recent"][1]["text"].as_str().unwrap().contains("conn.close"));
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeDriveDownload(
+    mut env: JNIEnv, _class: JClass, data_dir: JString, job: JString, path: JString, commit: JString,
+) -> jstring {
+    let dir = string(&mut env, &data_dir);
+    let job = string(&mut env, &job);
+    let path = string(&mut env, &path);
+    let commit = string(&mut env, &commit);
+    let result = drive_download_json(std::path::Path::new(&dir), &job, &path, &commit);
+    env.new_string(result).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
+}
+
+/// Synchronous native bridge. Java must use a worker thread.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn drive_download_json(data_dir: &std::path::Path, job: &str, path: &str, commit: &str) -> String {
+    let ctl = nexus_cli::UnixCtl::new(data_dir, None);
+    match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        Ok(rt) => rt.block_on(async {
+            match tokio::time::timeout(std::time::Duration::from_secs(300),
+                nexus_cli::drive::download_private(&ctl, data_dir, job, path, commit)).await {
+                Ok(result) => result.to_string(),
+                Err(_) => serde_json::json!({"ok": false, "error": "下载任务超时"}).to_string(),
+            }
+        }),
+        Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn drive_download_json(_data_dir: &std::path::Path, _job: &str, _path: &str, _commit: &str) -> String {
+    serde_json::json!({"ok": false, "error": "该平台不支持 Android 私有下载"}).to_string()
 }

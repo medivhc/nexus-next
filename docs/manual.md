@@ -587,6 +587,8 @@ nexus exec home --timeout 60 --cwd /tmp --env RUST_LOG=info -- sh -c 'pwd; echo 
 命令不经过 shell（要 shell 就像上面一样写 `sh -c`）；本机的标准输入转发给远端命令；退出码就是远端命令的退出码。
 超时退出码 124，输出超过 `--max-output`（默认 64 MB）为 125，无法启动为 127。
 
+超时有两种，退出码都是 124，但 `--json` 的 `error` 字段不同：5 秒内连不上目标节点（执行通道还没建立、命令尚未开始）为 `connect_timeout`，提示检查网络或中继；连上了但命令在 `--timeout` 内没返回为 `timed_out`，提示用 `nexus ssh` 或长任务改 `sandbox_exec_async` / `exec --script`（R270）。
+
 ### 系统自带的 ssh、scp、git
 
 ```sh
@@ -1430,10 +1432,13 @@ nexus manage capabilities phone
 nexus manage state phone --view network
 nexus manage state phone --view applications
 nexus manage state phone --view flows
+nexus manage state phone --view proxy   # 代理引擎运行状态/模式/规则数/选中节点/最近错误（R273，需 read-diagnostics）
 nexus manage events phone
 nexus manage probe phone published-web
 nexus manage hits phone          # 订阅规则命中聚合与最近决策（R190，需 read-diagnostics）
 ```
+
+`--view proxy` 读取目标本机代理引擎的落盘状态：运行/停止、生效模式（`rule`/`global`/`direct`）、规则条数、订阅名、策略组当前选中节点、重启次数与最近错误；订阅 URL、控制器密钥等不带出目标，最近错误只返回固定提示，原始详情留在目标本机。引擎未运行或本地控制面超时时选中节点显示为暂不可读，不影响其余字段；`--json` 返回结构化结果。旧版本目标不认识该视图，会回应版本较旧并提示升级目标。
 
 管理页的「跨节点管理」支持同一流程。节点往返、路径 RTT、服务建连和 HTTP 首字节时间分别显示。主动探测使用目标已经发布并配置检查的服务。日志可以按级别、模块、时间过滤并跟随后续记录。CLI 可用采样结果的 `next_cursor` 继续读取日志或新连接。
 
@@ -1547,6 +1552,8 @@ nexus daemon --serve-relay --relay-bind 0.0.0.0:3340   # 本机提供只准入�
 home relay 故障（退出或不通）时设备在 10 秒内换到下一个候选，故障的中继在后台退避探测，恢复后放回。
 
 提供成员中继（`--serve-relay`）的设备运行 `nexus relay ls` 时，末尾（`--json` 的 `member_relay`）会显示本机成员中继的准入统计：已拒绝次数与最近一次拒绝的端点/原因（名册外设备或超过每台设备连接上限）；新增拒绝同时记入连通性事件 `relay.admission.denied`（`nexus doctor --events` 与管理端 events 可见）。
+
+未指定 `--relay-bind` 时，成员中继默认 `0.0.0.0:3340` 若被同机锚点占用，将换到空闲端口（按打印地址 `relay add --served-by` 加入候选池）。显式指定任意地址（包括默认地址）时，端口占用只报错指路，非占用错误原样报告。
 
 设备若配置了下发的自有中继、却改用公共后备中继（例如 win 用上 iroh 官方 EU 中继），会记连通性事件 `relay.unexpected`（Warning）并在切回自有中继时记 `relay.unexpected.recovered`（Info）；`nexus doctor --events` 与管理端 events 可见。纯公共模式（没有自有中继候选）不告警，避免误报。
 

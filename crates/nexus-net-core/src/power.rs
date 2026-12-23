@@ -43,7 +43,7 @@ pub struct PowerPolicy {
     pub mode: PowerMode,
     /// 在 Wi-Fi 可用时是否额外向系统请求保持蜂窝网络活跃。
     pub keep_cellular_with_wifi: bool,
-    /// 移动端传输层单条路径心跳间隔（秒，R270）：由 `nexus-fabric-iroh` 的端点配置真正消费。
+    /// 移动端传输层单条路径心跳间隔（秒，R281）：由 `nexus-fabric-iroh` 的端点配置真正消费。
     ///
     /// NAT 保活取舍：蜂窝 CGNAT / 家用 Wi-Fi NAT 的 UDP 映射常见空闲上限约 30–60 秒；
     /// 平衡档 25 秒低于常见 30 秒下限，避免把直连 UDP 路径睡丢。省电档 60 秒有意超过
@@ -52,35 +52,35 @@ pub struct PowerPolicy {
     /// 传输层（iroh 端点）不能按 direct/relay 分开设置心跳，因此所有路径统一用本档位；
     /// 中继本可更长，但统一档位避免两套参数与路径类型判定漂移。
     pub path_keep_alive_secs: u64,
-    /// 移动端单条路径空闲超时（秒，R270）：与心跳成比例（5x），保证心跳间隔内路径不会被误弃。
+    /// 移动端单条路径空闲超时（秒，R281）：与心跳成比例（5x），保证心跳间隔内路径不会被误弃。
     pub path_idle_timeout_secs: u64,
-    /// 移动端连接级 QUIC keepalive（秒，R270）：必须小于两端协商后的连接空闲超时。
+    /// 移动端连接级 QUIC keepalive（秒，R281）：必须小于两端协商后的连接空闲超时。
     pub connection_keep_alive_secs: u64,
-    /// 移动端连接级最大空闲超时（秒，R270）：与连接级心跳成比例；与旧端协商时取较小值。
+    /// 移动端连接级最大空闲超时（秒，R281）：与连接级心跳成比例；与旧端协商时取较小值。
     pub connection_idle_timeout_secs: u64,
     /// 是否允许交互流量多路径冗余发送。
     pub allow_multipath_redundancy: bool,
-    /// Android 前台通知/状态本地缓存轮询间隔（毫秒，R270）：只读缓存，不探测名册。
+    /// Android 前台通知/状态本地缓存轮询间隔（毫秒，R281）：只读缓存，不探测名册。
     pub status_poll_interval_ms: u64,
-    /// 连接中/重连中状态轮询的起始间隔（毫秒，R270）。
+    /// 连接中/重连中状态轮询的起始间隔（毫秒，R281）。
     pub busy_poll_base_ms: u64,
-    /// 连接中/重连中状态轮询退避的上限（毫秒，R270）：不能永远停在 5 秒。
+    /// 连接中/重连中状态轮询退避的上限（毫秒，R281）：不能永远停在 5 秒。
     pub busy_poll_max_ms: u64,
-    /// 后台主动探测连续失败的起始退避（秒，R270）：15s 起翻倍、封顶 5min。
+    /// 后台主动探测连续失败的起始退避（秒，R281）：15s 起翻倍、封顶 5min。
     pub probe_backoff_base_secs: u64,
-    /// 后台主动探测退避上限（秒，R270）。
+    /// 后台主动探测退避上限（秒，R281）。
     pub probe_backoff_max_secs: u64,
-    /// 移动端自动转接 tick 周期（毫秒，R270）：平衡 30s、省电 90s、实时 5s；
+    /// 移动端自动转接 tick 周期（毫秒，R281）：平衡 30s、省电 90s、实时 5s；
     /// 桌面/服务器默认保持 5s，确保 R252 收益门与 make-before-break 评估不因降频误过期。
     pub transit_auto_period_ms: u64,
 }
 
-/// 连接中/重连中状态轮询间隔（R270）：第 `round` 轮起按 2 倍退避，封顶 `max_ms`。
+/// 连接中/重连中状态轮询间隔（R281）：第 `round` 轮起按 2 倍退避，封顶 `max_ms`。
 pub fn busy_poll_interval_ms(base_ms: u64, max_ms: u64, round: u32) -> u64 {
     base_ms.saturating_mul(1u64 << round.min(16)).min(max_ms)
 }
 
-/// 后台主动探测连续 `failures` 次失败后的退避秒数（R270）：15s、30s、60s… 封顶 5min。
+/// 后台主动探测连续 `failures` 次失败后的退避秒数（R281）：15s、30s、60s… 封顶 5min。
 /// 成功通信或入站联系后由调用方清零；显式用户命令不走此退避。
 pub fn probe_backoff_secs(failures: u32, base_secs: u64, max_secs: u64) -> u64 {
     if failures == 0 {
@@ -140,7 +140,7 @@ impl PowerPolicy {
         }
     }
 
-    /// 桌面/服务器默认行为（R270 边界）：保持现有 1s 路径心跳、5s 路径空闲、5s/30s 连接级参数；
+    /// 桌面/服务器默认行为（R281 边界）：保持现有 1s 路径心跳、5s 路径空闲、5s/30s 连接级参数；
     /// 不因移动端电源模式改动而变化。
     pub const fn desktop_default() -> Self {
         Self {

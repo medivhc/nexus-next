@@ -1,5 +1,5 @@
 //! 双后端（sim / real）运行时集成测试：覆盖设备审批入网与官方兼容/自建发现服务闭环。
-// covers: R122, R123
+// covers: R122, R123, R274
 
 use nexus_core_proto::enrollment::{
     EnrollmentAuditAction, EnrollmentDecision, EnrollmentDecisionKind, EnrollmentQueue,
@@ -9,7 +9,7 @@ use nexus_core_proto::enrollment::{
 use nexus_core_proto::roster::{Device, DeviceRole, Roster};
 use nexus_core_proto::{NodeId, SecretKey, Timestamp};
 use nexus_fabric_iroh::{discovery, Config as IrohConfig, IrohTransport};
-use nexus_fabric_sim::{sim_discovery_reset, sim_discovery_set_offline, SimTransport};
+use nexus_fabric_sim::{sim_discovery_reset, sim_discovery_set_deliver_delay_ms, sim_discovery_set_offline, SimTransport};
 use nexus_runtime::{ctl_session, load_or_create_device_key, CtlCall, Node};
 use nexus_sys_real::RealSystem;
 use nexus_sys_sim::{SimClock, SimDisk, SimSystem};
@@ -183,6 +183,11 @@ fn sim_full_enrollment_lifecycle_outage_expiry_revocation_migration_and_security
                 request_id: "00112233445566778899aabbccddeeff".into(),
                 name: None,
             },
+            CtlRequest::EnrollmentApproveStart {
+                request_id: "00112233445566778899aabbccddeeff".into(),
+                name: None,
+            },
+            CtlRequest::EnrollmentApproveProgress { operation_id: "a".repeat(32) },
             CtlRequest::EnrollmentReject {
                 request_id: "00112233445566778899aabbccddeeff".into(),
                 reason: None,
@@ -274,11 +279,12 @@ fn sim_full_enrollment_lifecycle_outage_expiry_revocation_migration_and_security
             other => panic!("non-admin EnrollmentList must fail, got {other:?}"),
         }
 
-        // 5. Approval survives an offline provider and administrator restart.
+        // 5. R274：批准以操作快照异步推进（离线发现服务 + 投递延迟下仍能观察各阶段并断点轮询）。
         sim_discovery_set_offline("http://disc-a.sim", true);
-        let approve_a = match ctl(
+        sim_discovery_set_deliver_delay_ms("http://disc-a.sim", 300);
+        let operation_id = match ctl(
             &admin,
-            CtlRequest::EnrollmentApprove {
+            CtlRequest::EnrollmentApproveStart {
                 request_id: req_a_1.record.request_id.to_hex(),
                 name: None,
             },
@@ -286,18 +292,120 @@ fn sim_full_enrollment_lifecycle_outage_expiry_revocation_migration_and_security
         )
         .await
         {
-            CtlResponse::EnrollmentDecision(d) => d,
-            other => panic!("expected EnrollmentDecision, got {other:?}"),
+            CtlResponse::EnrollmentApproveStart { operation_id } => operation_id,
+            other => panic!("expected EnrollmentApproveStart, got {other:?}"),
         };
+        assert_eq!(operation_id.len(), 32);
+        // 同一申请在批准中重复 start 复用同一操作，不会双写名册。
+        match ctl(
+            &admin,
+            CtlRequest::EnrollmentApproveStart {
+                request_id: req_a_1.record.request_id.to_hex(),
+                name: None,
+            },
+            None,
+        )
+        .await
+        {
+            CtlResponse::EnrollmentApproveStart { operation_id: same } => assert_eq!(same, operation_id),
+            other => panic!("expected reused EnrollmentApproveStart, got {other:?}"),
+        }
+        let mut seen_phases = Vec::new();
+        let status = loop {
+            let status = match ctl(
+                &admin,
+                CtlRequest::EnrollmentApproveProgress { operation_id: operation_id.clone() },
+                None,
+            )
+            .await
+            {
+                CtlResponse::EnrollmentApproveStatus(status) => status,
+                other => panic!("expected EnrollmentApproveStatus, got {other:?}"),
+            };
+            if seen_phases.last().map(String::as_str) != Some(status.phase.as_str()) {
+                seen_phases.push(status.phase.clone());
+            }
+            if status.phase == "connecting" {
+                assert!(!status.done, "connecting snapshot must not be done");
+                assert!(status.result.is_none() && status.error.is_none());
+            }
+            if status.done {
+                break status;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert_eq!(status.operation_id, operation_id);
+        assert_eq!(
+            status.history.iter().map(String::as_str).collect::<Vec<_>>(),
+            vec!["preparing", "writing_roster", "connecting", "broadcasting", "done"]
+        );
+        assert!(seen_phases.contains(&"connecting".to_string()), "seen={seen_phases:?}");
+        let approve_a = status.result.expect("done status carries decision report");
         assert!(!approve_a.delivered);
         assert!(approve_a.delivery_error.is_some());
         assert_eq!(approve_a.record.status, EnrollmentStatus::Approved);
         assert_eq!(approve_a.roster_version, Some(2));
+        assert!(status.error.is_none());
+        // 不存在的操作与非法操作编号返回明确错误。
+        match ctl(&admin, CtlRequest::EnrollmentApproveProgress { operation_id: "f".repeat(32) }, None).await {
+            CtlResponse::Error(e) => assert_eq!(e.code, ErrorCode::NotFound),
+            other => panic!("unknown operation must be NotFound, got {other:?}"),
+        }
+        match ctl(&admin, CtlRequest::EnrollmentApproveProgress { operation_id: "../bad".into() }, None).await {
+            CtlResponse::Error(e) => assert_eq!(e.code, ErrorCode::InvalidInput),
+            other => panic!("invalid operation id must be InvalidInput, got {other:?}"),
+        }
+        // 后台批准失败时同样落 done 快照：页面能通过 error 与成功结果区分。
+        let failed_op = match ctl(
+            &admin,
+            CtlRequest::EnrollmentApproveStart { request_id: "0".repeat(32), name: None },
+            None,
+        )
+        .await
+        {
+            CtlResponse::EnrollmentApproveStart { operation_id } => operation_id,
+            other => panic!("expected EnrollmentApproveStart for failing operation, got {other:?}"),
+        };
+        let failed_status = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let status = match ctl(
+                    &admin,
+                    CtlRequest::EnrollmentApproveProgress { operation_id: failed_op.clone() },
+                    None,
+                )
+                .await
+                {
+                    CtlResponse::EnrollmentApproveStatus(status) => status,
+                    other => panic!("expected EnrollmentApproveStatus, got {other:?}"),
+                };
+                if status.done {
+                    break status;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("failed approval must still finish");
+        assert_eq!(failed_status.phase, "done");
+        assert_eq!(
+            failed_status.history.iter().map(String::as_str).collect::<Vec<_>>(),
+            vec!["preparing", "writing_roster", "done"]
+        );
+        assert!(failed_status.result.is_none());
+        let failure = failed_status.error.expect("failed approval carries an explicit error");
+        assert_eq!(failure.code, ErrorCode::NotFound);
+        assert!(failure.message.contains("入网"), "message={}", failure.message);
 
+        sim_discovery_set_deliver_delay_ms("http://disc-a.sim", 0);
         admin_stop_tx.send(()).await.unwrap();
         admin = admin_rx_out.recv().await.unwrap();
         sim_discovery_set_offline("http://disc-a.sim", false);
         clk.jump(Duration::from_secs(4));
+        // 重启后操作表只在内存里，旧操作编号已不可查。
+        match ctl(&admin, CtlRequest::EnrollmentApproveProgress { operation_id }, None).await {
+            CtlResponse::Error(e) => assert_eq!(e.code, ErrorCode::NotFound),
+            other => panic!("restart must drop approval operations, got {other:?}"),
+        }
 
         // Re-approving same request must fail (replay / already decided).
         match ctl(

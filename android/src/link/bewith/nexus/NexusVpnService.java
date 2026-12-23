@@ -309,7 +309,7 @@ public class NexusVpnService extends VpnService {
     private volatile String lastState;
     private String lastText;
     private volatile int reconnectAttempt;
-    /** R270：连接中/重连中已连续刷新几轮，给核心做有上限的轮询退避。 */
+    /** R281：连接中/重连中已连续刷新几轮，给核心做有上限的轮询退避。 */
     private volatile int busyRound;
     private volatile boolean hadNetwork;
     private volatile boolean networkBack;
@@ -1212,7 +1212,7 @@ public class NexusVpnService extends VpnService {
         if (persist) {
             writeSmallFile(new File(profileDirectory(), POWER_MODE_FILE), sPowerMode);
         }
-        // R270：同步给运行中的核心；核心尚未就绪时记录并等下次启动（nativeStart 已带模式）。
+        // R281：同步给运行中的核心；核心尚未就绪时记录并等下次启动（nativeStart 已带模式）。
         if (sRunning && profile != null) {
             boolean synced = NexusCore.nativeSetPowerMode(profileDirectory().getAbsolutePath(), sPowerMode);
             if (!synced) {

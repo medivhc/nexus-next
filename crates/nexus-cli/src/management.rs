@@ -13,7 +13,7 @@ use nexus_wire::management::{
     EventCursor, EventLevel, ManagedRequest, ManagedResponse, ManagedState, ManagementScope, PolicyConfig,
     PolicyPreview, StateView,
 };
-use nexus_wire::{CtlRequest, CtlResponse, ServiceInfo};
+use nexus_wire::{CtlRequest, CtlResponse, EnrollmentDecisionReport, ServiceInfo};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -124,6 +124,8 @@ pub enum Request {
         sas: Option<nexus_wire::EnrollmentSas>,
     },
     EnrollmentApprove { request_id: String, name: Option<String> },
+    EnrollmentApproveStart { request_id: String, name: Option<String> },
+    EnrollmentApproveProgress { operation_id: String },
     EnrollmentReject { request_id: String, reason: Option<String> },
     EnrollmentRevoke { device: String, reason: Option<String> },
     DiscoveryStatus {},
@@ -727,6 +729,17 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
             };
             CtlRequest::EnrollmentApprove { request_id, name }
         }
+        Request::EnrollmentApproveStart { request_id, name } => {
+            let request_id = validated_request_id(request_id)?;
+            let name = match name {
+                Some(n) if !n.trim().is_empty() => Some(identifier(n.trim().to_string())?),
+                _ => None,
+            };
+            CtlRequest::EnrollmentApproveStart { request_id, name }
+        }
+        Request::EnrollmentApproveProgress { operation_id } => {
+            CtlRequest::EnrollmentApproveProgress { operation_id: validated_operation_id(operation_id)? }
+        }
         Request::EnrollmentReject { request_id, reason } => {
             let request_id = validated_request_id(request_id)?;
             let reason = match reason {
@@ -1114,6 +1127,14 @@ fn validated_request_id(value: String) -> Result<String, Error> {
     let trimmed = value.trim();
     if nexus_core_proto::enrollment::RequestId::from_hex(trimmed).is_none() {
         return Err(Error::new("invalid_input", "request_id 应为 32 位十六进制字符"));
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+fn validated_operation_id(value: String) -> Result<String, Error> {
+    let trimmed = value.trim();
+    if trimmed.len() != 32 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Error::new("invalid_input", "operation_id 应为 32 位十六进制字符"));
     }
     Ok(trimmed.to_ascii_lowercase())
 }
@@ -1567,11 +1588,16 @@ async fn read<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<Value, Error> {
             "audit": rep.audit.iter().map(crate::enrollment::audit_json).collect::<Vec<_>>(),
             "readAt": read_at,
         })),
-        CtlResponse::EnrollmentDecision(rep) => Ok(json!({
-            "record": crate::enrollment::record_json(&rep.record),
-            "roster_version": rep.roster_version,
-            "delivered": rep.delivered,
-            "delivery_error": rep.delivery_error,
+        CtlResponse::EnrollmentDecision(rep) => Ok(enrollment_decision_json(rep)),
+        CtlResponse::EnrollmentApproveStart { operation_id } => Ok(json!({ "operation_id": operation_id })),
+        CtlResponse::EnrollmentApproveStatus(status) => Ok(json!({
+            "operation_id": status.operation_id,
+            "phase": status.phase,
+            "message": status.message,
+            "history": status.history,
+            "done": status.done,
+            "result": status.result.map(enrollment_decision_json),
+            "error": status.error.map(|e| json!({ "code": e.code, "message": e.message })),
         })),
         CtlResponse::Membership(m) => Ok(json!({
             "name": m.name,
@@ -1599,6 +1625,15 @@ async fn read<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<Value, Error> {
         CtlResponse::Ok => Ok(json!({ "ok": true })),
         _ => Err(Error::new("unsupported_response", "本机常驻程序不支持这一诊断请求")),
     }
+}
+
+fn enrollment_decision_json(rep: EnrollmentDecisionReport) -> Value {
+    json!({
+        "record": crate::enrollment::record_json(&rep.record),
+        "roster_version": rep.roster_version,
+        "delivered": rep.delivered,
+        "delivery_error": rep.delivery_error,
+    })
 }
 
 fn connectivity_json(resp: ConnectivityCtlResponse, read_at: Option<u64>) -> Result<Value, Error> {
@@ -1901,6 +1936,7 @@ fn valid_enrollment_confirmation(value: &str) -> bool {
 mod tests {
     use super::*;
 
+    // covers: R274
     #[test]
     fn accepts_only_explicit_management_actions() {
         assert!(serde_json::from_str::<Request>(r#"{"operation":"devices"}"#).is_ok());
@@ -1908,6 +1944,9 @@ mod tests {
         assert!(serde_json::from_str::<Request>(r#"{"operation":"discovery_status"}"#).is_ok());
         assert!(serde_json::from_str::<Request>(r#"{"operation":"enrollment_invite","ttl_secs":3600,"discovery_url":"http://127.0.0.1:8080"}"#).is_ok());
         assert!(serde_json::from_str::<Request>(r#"{"operation":"enrollment_approve","request_id":"00112233445566778899aabbccddeeff","name":"phone"}"#).is_ok());
+        assert!(serde_json::from_str::<Request>(r#"{"operation":"enrollment_approve_start","request_id":"00112233445566778899aabbccddeeff","name":"phone"}"#).is_ok());
+        assert!(serde_json::from_str::<Request>(r#"{"operation":"enrollment_approve_progress","operation_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#).is_ok());
+        assert!(serde_json::from_str::<Request>(r#"{"operation":"enrollment_approve_progress","operation_id":"../../etc/passwd"}"#).is_ok());
         assert!(serde_json::from_str::<Request>(r#"{"operation":"enrollment_reject","request_id":"00112233445566778899aabbccddeeff","reason":"unknown"}"#).is_ok());
         assert!(serde_json::from_str::<Request>(r#"{"operation":"enrollment_revoke","device":"phone","reason":"lost"}"#).is_ok());
         assert!(serde_json::from_str::<Request>(r#"{"operation":"discovery_migrate","url":"https://disc.example.com","pinned_ca_sha256":null}"#).is_ok());
@@ -1925,6 +1964,9 @@ mod tests {
         assert!(identifier("home-NAS".into()).is_ok());
         assert!(identifier("home/other".into()).is_err());
         assert!(validated_request_id("00112233445566778899aabbccddeeff".into()).is_ok());
+        assert!(validated_operation_id("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into()).is_ok());
+        assert!(validated_operation_id("../../etc/passwd".into()).is_err());
+        assert!(validated_operation_id("a".repeat(31)).is_err());
         assert!(validated_request_id("not-hex".into()).is_err());
         assert!(validated_url("http://127.0.0.1:8080".into()).is_ok());
         assert!(validated_url("ftp://bad.example.com".into()).is_err());

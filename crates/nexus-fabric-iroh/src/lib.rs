@@ -56,7 +56,7 @@ const PATH_KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(1);
 /// 一条路径这么久没有回应就放弃它。
 const PATH_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// 桌面默认与移动端电源模式（R270）的路径保活参数。
+/// 桌面默认与移动端电源模式（R281）的路径保活参数。
 /// 桌面默认由 `Config::keepalive = None` 保持现有 1s/5s 行为；移动端由常驻程序按
 /// `PowerPolicy` 注入（见 `nexus-net-core::power` 的 NAT/中继论证）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,7 +163,7 @@ pub struct Config {
     /// 默认 `false`：隧道地址经转发到达，延迟丢包与中继同级，还会和中继路径反复切换；
     /// 物理网卡上的私网地址不受影响。显式打开才恢复旧行为。
     pub allow_virtual_direct: bool,
-    /// 移动端电源模式路径保活（R270）；`None` 保持桌面默认 1s/5s。
+    /// 移动端电源模式路径保活（R281）；`None` 保持桌面默认 1s/5s。
     pub keepalive: Option<PathKeepAlive>,
     /// 出站代理（R197）：中继、PKARR、发现服务等全部出站 HTTP(S) 共用。
     /// 默认直连；`NEXUS_RELAY_PROXY_FROM_ENV=1` 兼容等价于 `Env`。
@@ -391,7 +391,7 @@ impl IrohTransport {
         }
         // 多路径（M5.1）：桌面默认每条路径每秒一次心跳，5 秒没有回应就放弃这条路径。
         // 路径断了不靠它发现（丢的包在别的路径上重传），它让空闲的路径保持打开、让死掉的路径及时关掉。
-        // R270：移动端电源模式由 `Config::keepalive` 注入分档值，走 vendored iroh 的放宽接口
+        // R281：移动端电源模式由 `Config::keepalive` 注入分档值，走 vendored iroh 的放宽接口
         // （上游 builder 默认把路径心跳钳在 5s、空闲钳在 15s）；桌面 `None` 保持原样。
         let mut quic = QuicTransportConfig::builder();
         quic = match config.keepalive {

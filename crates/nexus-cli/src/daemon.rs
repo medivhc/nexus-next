@@ -148,7 +148,7 @@ pub struct Options {
     pub mesh: MeshOptions,
     /// 同机归属与能力标签（R148）。
     pub host: HostOptions,
-    /// 移动端电源模式（R270）：`Some` 时按 `PowerPolicy` 注入传输层路径心跳/空闲超时；
+    /// 移动端电源模式（R281）：`Some` 时按 `PowerPolicy` 注入传输层路径心跳/空闲超时；
     /// `None` 是桌面/服务器默认（保持 1s/5s）。
     pub power_mode: Option<nexus_net_core::power::PowerMode>,
 }
@@ -209,6 +209,24 @@ fn machine_id() -> Result<String, String> {
 pub const DEFAULT_TRANSIT_UDP: std::net::SocketAddr =
     std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 34342);
 
+fn member_relay_can_retry(error: &io::Error, implicit: bool) -> bool {
+    implicit && error.kind() == io::ErrorKind::AddrInUse
+}
+
+async fn spawn_member_relay(bind: std::net::SocketAddr, implicit: bool, admission: nexus_fabric_iroh::pool::Admission) -> io::Result<nexus_fabric_iroh::pool::MemberRelay> {
+    use nexus_fabric_iroh::pool::MemberRelay;
+    match MemberRelay::spawn(bind, admission.clone()).await {
+        Ok(relay) => Ok(relay),
+        Err(error) if member_relay_can_retry(&error, implicit) => {
+            let relay = MemberRelay::spawn(std::net::SocketAddr::new(bind.ip(), 0), admission).await?;
+            eprintln!("nexus daemon: 成员中继默认端口 {bind} 被占用，已换到空闲端口");
+            Ok(relay)
+        }
+        Err(error) if error.kind() == io::ErrorKind::AddrInUse => Err(io::Error::new(error.kind(), format!("成员中继端口 {bind} 被占用（{error}）；用 --relay-bind <地址:端口> 指定空闲端口，例如 0.0.0.0:3341"))),
+        Err(error) => Err(error),
+    }
+}
+
 /// `daemon` 的连通性韧性参数（R127–R135）。
 #[derive(Clone, Debug, Default)]
 pub struct MeshOptions {
@@ -216,6 +234,8 @@ pub struct MeshOptions {
     pub extra_rendezvous: Vec<String>,
     /// `--serve-relay`：在这个地址上提供只准入名册成员的中继（R129）。
     pub serve_relay: Option<std::net::SocketAddr>,
+    /// 未显式指定 --relay-bind 时，端口冲突可自动回退（R271）。
+    pub serve_relay_fallback: bool,
     /// `--gateway`：打开 LAN Gateway，在局域网里广播网关票据（R135）。
     pub gateway: bool,
     /// `--transit-udp`：转接 UDP 数据面的监听地址（R183）。
@@ -226,7 +246,7 @@ pub struct MeshOptions {
     pub transit_udp_public: Vec<std::net::SocketAddr>,
 }
 
-/// 把移动端电源模式（R270）翻译成传输层端点参数。
+/// 把移动端电源模式（R281）翻译成传输层端点参数。
 /// `None` 是桌面/服务器默认：不改 `Config`，保持现有 1s/5s 心跳与默认连接级参数。
 pub fn apply_power_mode(config: &mut Config, power_mode: Option<nexus_net_core::power::PowerMode>) {
     if let Some(mode) = power_mode {
@@ -325,7 +345,7 @@ async fn run_inner(
     let _member_relay = match mesh.serve_relay {
         None => None,
         Some(bind) => {
-            let relay = nexus_fabric_iroh::pool::MemberRelay::spawn(bind, transport.admission()).await?;
+            let relay = spawn_member_relay(bind, mesh.serve_relay_fallback, transport.admission()).await?;
             if let Some(addr) = relay.addr() {
                 eprintln!("nexus daemon: 成员中继在 http://{addr}（只准入名册成员；用 nexus relay add --served-by 加入候选池）");
                 member_relay_addr = Some(addr.to_string());
@@ -413,6 +433,7 @@ async fn run_inner(
     // R190：远程 `manage hits` 的数据提供者——runtime 不知道 data_dir，由 daemon 注入
     // 直读本机 proxy-engine/hits.json 快照的读取函数（同进程时为 supervisor 的最新数据）。
     let hits_dir = data_dir.to_path_buf();
+    let proxy_dir = data_dir.to_path_buf();
     let platform = platform
         .unwrap_or_else(|| {
             ManagedPlatform::new(
@@ -427,6 +448,11 @@ async fn run_inner(
         })
         .with_subscription_hits(move |limit| {
             crate::proxy_engine::subscription_hits_wire(&hits_dir, limit)
+        })
+        // R273/F22③：远程 `manage state --view proxy` 的本机状态提供者（含异步控制面查询）。
+        .with_proxy_status(move || {
+            let dir = proxy_dir.clone();
+            Box::pin(async move { crate::proxy_engine::remote_observation(&dir).await })
         });
     node.set_managed_platform(platform);
     node.reconcile_managed_capture_startup()
@@ -722,7 +748,7 @@ async fn ask(tx: &mpsc::Sender<CtlCall>, req: CtlRequest) -> Option<CtlResponse>
 
 /// 现在在线的其他设备的名字。
 async fn online_peers(tx: &mpsc::Sender<CtlCall>) -> Vec<String> {
-    // R270 豁免：升级确认是显式、有截止时间（`confirm_ms`，每 2 秒查一次）的一次性事件，
+    // R281 豁免：升级确认是显式、有截止时间（`confirm_ms`，每 2 秒查一次）的一次性事件，
     // 桌面/服务器也没有省电诉求。必须用不受后台失败退避限制的 `List`（ProbeMode::Explicit）；
     // 若走 `BackgroundList`，对等机在确认窗口内先失败进入 15s→300s 退避后再上线，
     // 探测会被推迟到退避到期，最坏被误判「没连上」而触发伪回滚。
@@ -1167,7 +1193,7 @@ mod mix_tests {
 
 #[cfg(test)]
 mod power_mode_tests {
-    // covers: R270
+    // covers: R281
     use super::*;
 
     #[test]
@@ -1204,5 +1230,50 @@ mod power_mode_tests {
         assert!(matches!(req, CtlRequest::List), "升级确认必须走显式 List，不受后台失败退避阻挡：{req:?}");
         server.tx.send(CtlResponse::List(vec![])).await.unwrap();
         assert!(waiter.await.unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod relay_bind_tests {
+    // covers: R271
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn cli_distinguishes_implicit_and_explicit_default() {
+        let implicit = crate::Cli::try_parse_from(["nexus", "daemon", "--serve-relay"]).unwrap();
+        assert!(matches!(implicit.cmd, crate::Cmd::Daemon { relay_bind: None, .. }));
+        let explicit = crate::Cli::try_parse_from(["nexus", "daemon", "--serve-relay", "--relay-bind", "0.0.0.0:3340"]).unwrap();
+        assert!(matches!(explicit.cmd, crate::Cmd::Daemon { relay_bind: Some(ref bind), .. } if bind == "0.0.0.0:3340"));
+        for kind in [io::ErrorKind::PermissionDenied, io::ErrorKind::AddrNotAvailable, io::ErrorKind::Other] {
+            assert!(!member_relay_can_retry(&io::Error::from(kind), true));
+        }
+    }
+
+    #[tokio::test]
+    async fn occupied_port_only_retries_when_implicit() {
+        use nexus_fabric_iroh::pool::Admission;
+
+        // Hold a real listening socket on an OS-assigned port: no fixed port dependency.
+        let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let occupied = holder.local_addr().unwrap();
+        let admission = Admission::default();
+        let error = spawn_member_relay(occupied, false, admission.clone()).await.err().expect("explicit bind must fail");
+        assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+        assert!(error.to_string().contains("--relay-bind"));
+        assert!(!admission.serving(), "failed bind must not advertise serving");
+
+        let relay = spawn_member_relay(occupied, true, admission.clone()).await.unwrap();
+        let bound = relay.addr().expect("running relay must expose its bind address");
+        assert_ne!(bound.port(), occupied.port());
+        assert_ne!(bound.port(), 0);
+        assert_eq!(bound.ip(), occupied.ip());
+        assert!(admission.serving());
+        // Confirm the returned actual address accepts TCP connections while original port remains held.
+        let connection = tokio::net::TcpStream::connect(bound).await.unwrap();
+        drop(connection);
+        relay.shutdown().await;
+        assert!(!admission.serving(), "shutdown must clear serving");
+        drop(holder);
     }
 }

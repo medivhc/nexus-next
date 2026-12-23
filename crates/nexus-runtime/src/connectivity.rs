@@ -378,7 +378,7 @@ impl<T: Transport, S: System> Node<T, S> {
     async fn follow_transit_auto(&self) {
         loop {
             let settings = self.connectivity.borrow().auto_settings;
-            // R270：移动端按电源模式降频；桌面默认策略 5s，环境变量显式覆盖优先。
+            // R281：移动端按电源模式降频；桌面默认策略 5s，环境变量显式覆盖优先。
             let period = crate::transit_auto::effective_period_ms(&settings, self.power_policy().transit_auto_period_ms);
             tokio::time::sleep(Duration::from_millis(period)).await;
             self.transit_auto_tick().await;

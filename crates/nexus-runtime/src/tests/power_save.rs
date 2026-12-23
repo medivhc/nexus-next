@@ -1,5 +1,5 @@
-// covers: R270
-//! 移动端省电四件套的运行时部分（R270）：缓存列表不探测名册；离线探测退避与显式绕过。
+// covers: R281
+//! 移动端省电四件套的运行时部分（R281）：缓存列表不探测名册；离线探测退避与显式绕过。
 use super::*;
 use nexus_core_proto::roster::{Device, DeviceRole, Roster};
 use nexus_fabric::{Connection, Proto, Transport};
@@ -77,8 +77,7 @@ fn node_with_roster(
         devices: devices
             .iter()
             .map(|(name, id, role)| Device { node_id: *id, name: (*name).into(), role: *role, added_at: Timestamp(0) })
-            .collect::<Vec<_>>()
-            .into(),
+            .collect::<Vec<_>>(),
     };
     node.trust.borrow_mut().roster = Some(roster.sign(&key));
     (node, connects, system)
@@ -168,7 +167,7 @@ fn runtime_power_policy_switches_with_mode_and_keeps_desktop_default() {
 }
 
 #[tokio::test]
-async fn set_power_mode_validates_agent_certificate_and_local_shell_still_passes() {
+async fn set_power_mode_rejects_agents_and_local_shell_still_passes() {
     use nexus_core_proto::authz::AgentCert;
     use nexus_net_core::power::PowerMode;
     use nexus_wire::{AgentCredential, CtlRequest, CtlResponse, ErrorCode};
@@ -189,7 +188,14 @@ async fn set_power_mode_validates_agent_certificate_and_local_shell_still_passes
     };
     let req = CtlRequest::SetPowerMode { mode: "powersave".into() };
     let valid = AgentCredential { cert: cert(&root), secret: [4; 32] };
-    node.check_credential(&valid, &req).expect("有效 agent 凭据与 List/Status 一样通过 validate");
+    node.check_credential(&valid, &CtlRequest::Status).expect("same valid agent may read Status");
+    assert_eq!(node.check_credential(&valid, &req).unwrap_err().code, ErrorCode::Denied);
+    let (call, mut client) = crate::ctl_session(req.clone(), Some(valid));
+    let (call_req, agent, server) = call;
+    node.handle_ctl(call_req, agent, server).await;
+    let resp = client.rx.recv().await.unwrap();
+    assert!(matches!(resp, CtlResponse::Error(ref e) if e.code == ErrorCode::Denied), "{resp:?}");
+    assert_eq!(node.power_policy().mode, PowerMode::Balanced, "valid agent must not change global power policy");
 
     // 其他根签的伪造证书：与 Status/List 一样被凭据校验拒绝。
     let forged = AgentCredential { cert: cert(&SecretKey::from_seed([9; 32])), secret: [4; 32] };
@@ -209,4 +215,47 @@ async fn set_power_mode_validates_agent_certificate_and_local_shell_still_passes
     let resp = client.rx.recv().await.unwrap();
     assert!(matches!(resp, CtlResponse::Ok), "{resp:?}");
     assert_eq!(node.power_policy().mode, PowerMode::PowerSave);
+}
+
+#[test]
+fn cached_positive_expires_and_denial_dominates_active_transport() {
+    let laptop = NodeId([2; 32]);
+    let report = |at| StatusReport {
+        name: "laptop".into(),
+        node_id: laptop,
+        info: None,
+        online: true,
+        rtt_ms: Some(37),
+        path: Some(nexus_core_proto::PathKind::Direct),
+        role: Some(DeviceRole::Member),
+        profile: None,
+        last_seen: Some(Timestamp(at)),
+    };
+    let (node, connects, system) = node_with_roster(vec![]);
+    system.0.now_ms.set(1_000);
+    node.record_probe_result(laptop, &Ok(report(1_000)));
+    let online = || node.cached_list(None).into_iter().find(|e| e.report.node_id == laptop).unwrap().report;
+    assert!(online().online);
+    system.0.now_ms.set(300_999);
+    assert!(online().online);
+    system.0.now_ms.set(301_000);
+    let stale = online();
+    assert!(!stale.online);
+    assert_eq!(stale.rtt_ms, None);
+    assert_eq!(stale.path, None);
+    assert_eq!(connects.get(), 0);
+
+    let (node, connects, system) = node_with_roster(vec![(laptop, "direct", Some(37))]);
+    system.0.now_ms.set(1_000);
+    node.record_probe_result(laptop, &Ok(report(1_000)));
+    let online = || node.cached_list(None).into_iter().find(|e| e.report.node_id == laptop).unwrap().report;
+    assert!(online().online);
+    node.record_probe_result(laptop, &Err(err(ErrorCode::Denied, "denied")));
+    assert!(!node.probe_cache.borrow().contains_key(&laptop));
+    assert!(!online().online, "active transport cannot override an application-level denial");
+    node.note_contact(laptop);
+    assert!(!online().online, "generic contact is not proof that authorization was restored");
+    node.record_probe_result(laptop, &Ok(report(1_000)));
+    assert!(online().online);
+    assert_eq!(connects.get(), 0);
 }

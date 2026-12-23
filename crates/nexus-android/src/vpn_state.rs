@@ -43,7 +43,7 @@ pub struct ShellFacts {
     pub trigger: Trigger,
     /// 电源模式（R104）：balanced / powersave / realtime。
     pub power_mode: String,
-    /// 连接中/重连中已经连续刷新了几轮（R270）：外壳据此做有上限的退避，避免永远每 5 秒唤醒。
+    /// 连接中/重连中已经连续刷新了几轮（R281）：外壳据此做有上限的退避，避免永远每 5 秒唤醒。
     pub busy_round: u32,
 }
 
@@ -268,7 +268,7 @@ pub fn should_alert(prev: Option<State>, next: State) -> bool {
     prev == Some(State::Connected) && next == State::Reconnecting
 }
 
-/// 下一次刷新的间隔（R270）：档位统一由 [`nexus_net_core::power::PowerPolicy`] 决定。
+/// 下一次刷新的间隔（R281）：档位统一由 [`nexus_net_core::power::PowerPolicy`] 决定。
 /// 状态刷新只读本地缓存（不探测名册），因此稳定状态按分钟级：
 /// 平衡 60 秒、省电 180 秒、实时 10 秒；连接中/重连中从 5 秒起按轮次翻倍并封顶
 /// （平衡/实时 60/30 秒、省电 120 秒），不会永远每 5 秒唤醒一次。
@@ -978,7 +978,7 @@ mod tests {
         assert_eq!(view(&f, &Runtime::Running, &joined(1, 1, 1, 0)).action, Action::None);
     }
 
-    // covers: R104, R270
+    // covers: R104, R281
     #[test]
     fn poll_interval_follows_state_and_power_mode() {
         // 稳定状态只读缓存，轮询放宽到分钟级；模式切换立即反映在下一次间隔。

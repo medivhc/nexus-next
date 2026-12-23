@@ -208,7 +208,7 @@ fn power_policy_defaults_to_balanced_without_cellular_keepalive() {
     assert_eq!((desktop.connection_keep_alive_secs, desktop.connection_idle_timeout_secs), (5, 30));
 }
 
-// covers: R270
+// covers: R281
 #[test]
 fn status_poll_and_busy_backoff_follow_power_mode() {
     let balanced = PowerPolicy::for_mode(PowerMode::Balanced);
@@ -267,7 +267,7 @@ fn audit_rules_flags_overbroad_and_loopback_reject_is_protected() {
     assert_eq!(decide(&pub_ip, &rules), Decision::Rule { index: 0, outbound: Outbound::Reject });
 }
 
-// covers: R270
+// covers: R281
 #[test]
 fn probe_failure_backoff_starts_at_15s_doubles_and_caps_at_5min() {
     use nexus_net_core::power::probe_backoff_secs;
@@ -287,7 +287,7 @@ fn probe_failure_backoff_starts_at_15s_doubles_and_caps_at_5min() {
     assert_eq!(probe_backoff_secs(7, powersave.probe_backoff_base_secs, powersave.probe_backoff_max_secs), 300);
 }
 
-// covers: R270
+// covers: R281
 #[test]
 fn transit_auto_tick_follows_power_mode_and_desktop_stays_5s() {
     let balanced = PowerPolicy::for_mode(PowerMode::Balanced);

@@ -21,7 +21,9 @@ pub use service_health::{ServiceHealth, ServiceHealthCheck, ServiceHealthError, 
 /// 规则见 docs/protocol.md。
 pub const WIRE_VERSION: u16 = 19;
 /// 次版本：同一主版本内只增加请求、回应和错误码，已有的编码不变（M7.1）。
-pub const WIRE_MINOR: u16 = 32;
+/// 19.32（R273）：`StateView::Proxy` 与 `ManagedState::Proxy` 追加在末尾。
+/// 19.33（R281）：本机控制新增缓存列表、后台列表、电源档位。
+pub const WIRE_MINOR: u16 = 33;
 /// 单帧上限。超过即视为协议错误。
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -1424,6 +1426,8 @@ pub enum ErrorCode {
     ApprovalDenied,
     /// 审批超时，按拒绝处理（M12.1，R95）。
     ApprovalTimeout,
+    /// 连接目标节点超时（F12②/R270）：执行通道还没建立，命令尚未开始；与 ExecResult.timed_out（命令已启动但未返回）区分。
+    ConnectTimeout,
     /// 对方给的错误码本机不认识（对方版本较新，M7.1）。永远是最后一个：新的错误码加在它前面，它从不发出去。
     #[serde(other)]
     Unknown,
@@ -1822,15 +1826,19 @@ pub enum CtlRequest {
     JobComplete { job_id: String, worker: String, result: Vec<u8> },
     /// worker 报告失败（R261，仅本机）。回应 `Job`。
     JobFail { job_id: String, worker: String, code: String, message: String, retryable: bool },
-    /// 只读缓存设备列表（19.32，R270）：不发起任何探测，返回最近一次探测结果、传输层活跃连接和最后在线时间。
-    /// Android 通知/状态刷新据此显示在线数（离线变化直到打开 App/显式命令才刷新，在线数带“约”）；显式 `List` 仍实时探测。回应 `List`。
+    /// 启动一次带进度快照的入网批准（R274）。立即回应 `EnrollmentApproveStart`，后台继续执行。
+    EnrollmentApproveStart { request_id: String, name: Option<String> },
+    /// 查询一次入网批准操作的当前阶段与结果（R274）。回应 `EnrollmentApproveStatus`。
+    EnrollmentApproveProgress { operation_id: String },
+    /// 只读缓存设备列表（19.33，R281）：不发起任何探测，返回最近一次探测结果、传输层活跃连接和最后在线时间。
+    /// Android 通知/状态刷新据此显示在线数（无活跃连接时正向缓存 5 分钟过期，明确拒绝优先，在线数带“约”）；显式 `List` 仍实时探测。回应 `List`。
     CachedList,
-    /// 后台主动探测设备列表（19.32，R270）：对处于失败退避期的 peer 跳过探测、返回最近结果+`last_seen`；
+    /// 后台主动探测设备列表（19.33，R281）：对处于失败退避期的 peer 跳过探测、返回最近结果+`last_seen`；
     /// 面向可接受退避期内陈旧结果的后台探测调用方（受 `ProbeMode::Background` 退避约束），不得用于有截止时间的
     /// 确认流程。当前无生产调用方：桌面升级确认走显式 `List` 以豁免退避。显式 `List` / `RemoteStatus`
     /// 强制探测、不受退避阻挡。回应 `List`。
     BackgroundList,
-    /// 运行时更新电源模式档位（19.32，R270）：Android 外壳切换模式时调用，更新探测退避与自动转接
+    /// 运行时更新电源模式档位（19.33，R281）：Android 外壳切换模式时调用，更新探测退避与自动转接
     /// tick 周期等动态策略（传输层心跳配置在下次运行时启动/重连生效）。回应 `Ok`。
     SetPowerMode { mode: String },
 }
@@ -2134,6 +2142,10 @@ pub enum CtlResponse {
     JobResult { job: nexus_core_proto::job::Job, result: Option<Vec<u8>> },
     /// 见 [`CtlRequest::JobList`]（R261）。
     Jobs(Vec<nexus_core_proto::job::Job>),
+    /// 见 [`CtlRequest::EnrollmentApproveStart`]（R274）。
+    EnrollmentApproveStart { operation_id: String },
+    /// 见 [`CtlRequest::EnrollmentApproveProgress`]（R274）。
+    EnrollmentApproveStatus(EnrollmentApproveStatus),
 }
 
 /// 一次测速的结果（R196）。字节数不含每个方向的第一帧，时长从第一帧到结束帧。
@@ -2302,6 +2314,19 @@ pub struct EnrollmentDecisionReport {
     pub roster_version: Option<u64>,
     pub delivered: bool,
     pub delivery_error: Option<String>,
+}
+
+/// 一次带进度快照的入网批准操作状态（R274）。
+/// 轮询到 `done == true` 后，`result` 或 `error` 至少有一个非空。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentApproveStatus {
+    pub operation_id: String,
+    pub phase: String,
+    pub message: String,
+    pub history: Vec<String>,
+    pub done: bool,
+    pub result: Option<EnrollmentDecisionReport>,
+    pub error: Option<WireError>,
 }
 
 /// 发现服务状态与迁移结果报告（R123）。
@@ -2895,6 +2920,8 @@ mod tests {
             CtlRequest::EnrollmentStatus { request_id: Some("00112233445566778899aabbccddeeff".into()) },
             CtlRequest::EnrollmentList,
             CtlRequest::EnrollmentApprove { request_id: "00112233445566778899aabbccddeeff".into(), name: Some("phone".into()) },
+            CtlRequest::EnrollmentApproveStart { request_id: "00112233445566778899aabbccddeeff".into(), name: Some("phone".into()) },
+            CtlRequest::EnrollmentApproveProgress { operation_id: "a".repeat(32) },
             CtlRequest::EnrollmentReject { request_id: "00112233445566778899aabbccddeeff".into(), reason: Some("unknown".into()) },
             CtlRequest::EnrollmentRevoke { device: "phone".into(), reason: Some("lost".into()) },
             CtlRequest::DiscoveryStatus,

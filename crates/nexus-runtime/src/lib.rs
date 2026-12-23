@@ -72,7 +72,7 @@ mod vault;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -362,6 +362,21 @@ enum OpenError {
     StaleRoster,
     Remote(WireError),
     Io(io::Error),
+}
+
+/// R270 / F12②: 把打开执行通道的失败归类成 wire 错误。
+/// 连接超时（5 秒内没建立通道，命令尚未开始）单独标 `ConnectTimeout`，
+/// 与命令启动后超过 `--timeout` 未返回的 `ExecResult.timed_out` 区分开。
+fn exec_open_error(name: &str, e: OpenError) -> WireError {
+    match e {
+        OpenError::StaleRoster => internal("对方的名册始终比本机旧"),
+        OpenError::Remote(e) => e,
+        OpenError::Io(e) if e.kind() == io::ErrorKind::TimedOut => err(
+            ErrorCode::ConnectTimeout,
+            format!("连接 {name} 超时（{} 秒内未建立执行通道，命令尚未开始执行）；检查网络或中继、稍后重试", REQUEST_TIMEOUT.as_secs()),
+        ),
+        OpenError::Io(e) => err(ErrorCode::Unreachable, format!("连不上 {name}：{e}")),
+    }
 }
 
 /// 等待对端响应的上限。
@@ -762,7 +777,7 @@ struct PendingJoin {
 type Task<'a> = Pin<Box<dyn Future<Output = ()> + 'a>>;
 type OpenedProxy<'a, T, S> = managed_policy::OpenedPolicyStream<'a, Upstream<<S as System>::Tcp, <<T as Transport>::Conn as Connection>::Stream>>;
 
-/// 探测调用面（R270）：显式用户命令强制探测；后台主动探测受连续失败退避约束。
+/// 探测调用面（R281）：显式用户命令强制探测；后台主动探测受连续失败退避约束。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProbeMode {
     Explicit,
@@ -834,11 +849,13 @@ pub struct Node<T, S: System> {
     metered: RefCell<BTreeMap<String, bool>>,
     /// 每台对端上一次探测是否在线：变化时记诊断事件（R174）。
     peer_online: RefCell<HashMap<NodeId, bool>>,
-    /// 每台对端最近一次探测结果（R270）：只读缓存查询使用，不发起高频任务。
+    /// 每台对端最近一次探测结果（R281）：只读缓存查询使用，不发起高频任务。
     probe_cache: RefCell<HashMap<NodeId, StatusReport>>,
-    /// 后台探测连续失败退避状态（R270）：(连续失败次数, 下次允许后台探测时刻)。
+    /// Explicit auth denial dominates transport connectivity until a fresh successful probe.
+    probe_denied: RefCell<HashSet<NodeId>>,
+    /// 后台探测连续失败退避状态（R281）：(连续失败次数, 下次允许后台探测时刻)。
     probe_failures: RefCell<HashMap<NodeId, (u32, Timestamp)>>,
-    /// 运行时电源模式档位（R270）：默认桌面行为；Android 外壳启动时注入，切换时更新。
+    /// 运行时电源模式档位（R281）：默认桌面行为；Android 外壳启动时注入，切换时更新。
     power_policy: RefCell<nexus_net_core::power::PowerPolicy>,
     /// 每台对端上次与本机成功通信的时间（R193），持久化在数据目录；
     /// `nexus ls` 据此给离线设备标「最后在线 …前」。只记名册内的设备。
@@ -863,6 +880,8 @@ pub struct Node<T, S: System> {
     exit_policy: RefCell<exit_policy::ExitPolicyState>,
     /// 设备审批入网与发现服务状态（R122、R123）。
     enrollment: RefCell<enrollment::EnrollmentState>,
+    /// 管理端入网批准操作的进度快照（R274），只在内存里，完成后保留 60 秒。
+    enrollment_approvals: RefCell<enrollment::EnrollmentApprovalOps>,
     enrollment_request_lock: tokio::sync::Mutex<()>,
     discovery_config_lock: tokio::sync::Mutex<()>,
     enrollment_delivery_lock: tokio::sync::Mutex<()>,
@@ -932,6 +951,7 @@ impl<T: Transport, S: System> Node<T, S> {
         let approvals = RefCell::new(approval::ApprovalState::load(&system)?);
         let exit_policy = RefCell::new(exit_policy::ExitPolicyState::from_config(managed_policy.exit_config()));
         let enrollment = RefCell::new(enrollment::EnrollmentState::load(&system)?);
+        let enrollment_approvals = RefCell::new(enrollment::EnrollmentApprovalOps::default());
         let management_access = RefCell::new(node_management::ManagementAccess::load(&system)?);
         let managed_observations = managed_observations::ManagedObservations::new(&system);
         let management_publications = RefCell::new(management_publications::ManagementPublications::load(&system)?);
@@ -947,6 +967,7 @@ impl<T: Transport, S: System> Node<T, S> {
             push_wake: RefCell::new(push_wake::PushState::load(&system)?),
             exit_policy,
             enrollment,
+            enrollment_approvals,
             enrollment_request_lock: tokio::sync::Mutex::new(()),
             discovery_config_lock: tokio::sync::Mutex::new(()),
             enrollment_delivery_lock: tokio::sync::Mutex::new(()),
@@ -979,6 +1000,7 @@ impl<T: Transport, S: System> Node<T, S> {
             metered,
             peer_online: RefCell::default(),
             probe_cache: RefCell::default(),
+            probe_denied: RefCell::default(),
             probe_failures: RefCell::default(),
             power_policy: RefCell::new(nexus_net_core::power::PowerPolicy::desktop_default()),
             last_seen,
@@ -1968,7 +1990,7 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::RootRotate => self.rotate_root().await.map(CtlResponse::RootRotated),
             CtlRequest::List => Ok(CtlResponse::List(self.list(agent_ref, ProbeMode::Explicit).await)),
             CtlRequest::CachedList => Ok(CtlResponse::List(self.cached_list(agent_ref))),
-            // R270：保留的后台主动探测面（受 `ProbeMode::Background` 失败退避约束，当前无生产调用方；
+            // R281：保留的后台主动探测面（受 `ProbeMode::Background` 失败退避约束，当前无生产调用方；
             // 桌面升级确认有 `confirm_ms` 截止，改走显式 `List` 豁免退避，避免退避窗口造成伪回滚）。
             CtlRequest::BackgroundList => Ok(CtlResponse::List(self.list(agent_ref, ProbeMode::Background).await)),
             CtlRequest::SetPowerMode { mode } => {
@@ -2145,6 +2167,11 @@ impl<T: Transport, S: System> Node<T, S> {
                 self.submit_mobile_enrollment_decision(&signer, &request_id, decision).await
             }
             CtlRequest::EnrollmentApprove { request_id, name } => self.enrollment_approve(&request_id, name).await,
+            CtlRequest::EnrollmentApproveStart { request_id, name } => {
+                self.enrollment_approve_start(request_id, name, server).await;
+                return;
+            }
+            CtlRequest::EnrollmentApproveProgress { operation_id } => self.enrollment_approve_progress(&operation_id),
             CtlRequest::EnrollmentReject { request_id, reason } => self.enrollment_reject(&request_id, reason).await,
             CtlRequest::EnrollmentRevoke { device, reason } => {
                 self.enrollment_revoke(&device, reason).await.map(CtlResponse::Membership)
@@ -2272,6 +2299,8 @@ impl<T: Transport, S: System> Node<T, S> {
                 | CtlRequest::EnrollmentApproverReadInbox { .. }
                 | CtlRequest::EnrollmentApproverSubmit { .. }
                 | CtlRequest::EnrollmentApprove { .. }
+                | CtlRequest::EnrollmentApproveStart { .. }
+                | CtlRequest::EnrollmentApproveProgress { .. }
                 | CtlRequest::EnrollmentReject { .. }
                 | CtlRequest::EnrollmentRevoke { .. }
                 | CtlRequest::ManagedNode { .. }
@@ -2300,6 +2329,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 | CtlRequest::JobClaim { .. }
                 | CtlRequest::JobComplete { .. }
                 | CtlRequest::JobFail { .. }
+                | CtlRequest::SetPowerMode { .. }
         );
         if admin {
             return Err(err(ErrorCode::Denied, "agent 不能执行管理操作"));
@@ -2339,7 +2369,7 @@ impl<T: Transport, S: System> Node<T, S> {
         let roster = self.roster().ok_or_else(|| err(ErrorCode::InvalidState, "本机还没有加入任何网络"))?;
         // 发现接口以设备身份探测，不能把未经验证的 grants 当作可见性凭证。
         // 执行和会话请求仍交给目标设备完整判定并审计，包括无效凭据的拒绝。
-        if matches!(req, CtlRequest::Status | CtlRequest::RemoteStatus { .. } | CtlRequest::Paths { .. } | CtlRequest::List | CtlRequest::CachedList | CtlRequest::BackgroundList | CtlRequest::SetPowerMode { .. } | CtlRequest::SshHostKey { .. }) {
+        if matches!(req, CtlRequest::Status | CtlRequest::RemoteStatus { .. } | CtlRequest::Paths { .. } | CtlRequest::List | CtlRequest::CachedList | CtlRequest::BackgroundList | CtlRequest::SshHostKey { .. }) {
             agent.cert.validate(&roster, self.system.now()).map_err(|reason| denied(&reason))?;
         }
         if SecretKey::from_seed(agent.secret).public() != agent.cert.cert.agent {
@@ -2740,9 +2770,7 @@ impl<T: Transport, S: System> Node<T, S> {
                     reason = None;
                     continue;
                 }
-                Err(OpenError::StaleRoster) => internal("对方的名册始终比本机旧"),
-                Err(OpenError::Remote(e)) => e,
-                Err(OpenError::Io(e)) => err(ErrorCode::Unreachable, format!("连不上 {}：{e}", device.name)),
+                Err(e) => exec_open_error(&device.name, e),
             };
             let _ = server.tx.send(CtlResponse::Error(failure)).await;
             return;
@@ -5222,17 +5250,17 @@ impl<T: Transport, S: System> Node<T, S> {
             .ok_or_else(|| err(ErrorCode::UnknownNode, format!("不认识节点 {name_or_id}")))
     }
 
-    /// 设置运行时电源模式策略（R270）：ProbeMode 的退避参数与后续转接 tick 档位使用。
+    /// 设置运行时电源模式策略（R281）：ProbeMode 的退避参数与后续转接 tick 档位使用。
     pub fn set_power_policy(&self, policy: nexus_net_core::power::PowerPolicy) {
         *self.power_policy.borrow_mut() = policy;
     }
 
-    /// 当前电源策略（R270）。
+    /// 当前电源策略（R281）。
     pub(crate) fn power_policy(&self) -> nexus_net_core::power::PowerPolicy {
         *self.power_policy.borrow()
     }
 
-    /// 探测调用面（R270）：显式用户命令强制探测；后台主动探测受连续失败退避约束。
+    /// 探测调用面（R281）：显式用户命令强制探测；后台主动探测受连续失败退避约束。
     async fn probe(&self, device: &Device, mode: ProbeMode) -> Result<StatusReport, WireError> {
         let now = self.system.now();
         if mode == ProbeMode::Background {
@@ -5292,19 +5320,30 @@ impl<T: Transport, S: System> Node<T, S> {
             // 超时、连接失败、或对端自称是别的节点：一律视为不可达。
             _ => Ok(offline),
         };
-        // R270：记下最近一次探测结果供只读缓存查询（`CachedList`）使用，不新起任务。
-        match &result {
+        self.record_probe_result(device.node_id, &result);
+        result
+    }
+
+    /// Only a successful application-level probe can clear a previous explicit denial.
+    fn record_probe_result(&self, peer: NodeId, result: &Result<StatusReport, WireError>) {
+        match result {
             Ok(report) => {
-                self.probe_cache.borrow_mut().insert(device.node_id, report.clone());
+                self.probe_cache.borrow_mut().insert(peer, report.clone());
                 if report.online {
-                    self.probe_failures.borrow_mut().remove(&device.node_id);
+                    self.probe_denied.borrow_mut().remove(&peer);
+                    self.probe_failures.borrow_mut().remove(&peer);
                 } else {
-                    self.note_probe_failure(device.node_id);
+                    self.note_probe_failure(peer);
                 }
             }
-            Err(_) => self.note_probe_failure(device.node_id),
+            Err(error) => {
+                self.probe_cache.borrow_mut().remove(&peer);
+                if error.code == ErrorCode::Denied {
+                    self.probe_denied.borrow_mut().insert(peer);
+                }
+                self.note_probe_failure(peer);
+            }
         }
-        result
     }
 
     fn note_probe_failure(&self, peer: NodeId) {
@@ -5320,7 +5359,7 @@ impl<T: Transport, S: System> Node<T, S> {
         failures.insert(peer, (consecutive, Timestamp(now.0.saturating_add(delay_secs * 1_000))));
     }
 
-    /// 一台设备最近一次探测结果（没有缓存时为离线报告），总带上最新的 `last_seen`（R270）。
+    /// 一台设备最近一次探测结果（没有缓存时为离线报告），总带上最新的 `last_seen`（R281）。
     fn cached_report(&self, device: &Device) -> StatusReport {
         let mut report = self.probe_cache.borrow().get(&device.node_id).cloned().unwrap_or_else(|| StatusReport {
             name: device.name.clone(),
@@ -5335,6 +5374,18 @@ impl<T: Transport, S: System> Node<T, S> {
         });
         report.name = device.name.clone();
         report.role = Some(device.role);
+        // The timestamp on the stored probe report is the evidence time, not
+        // the most recent arbitrary transport contact. Unknown/clock rollback
+        // makes the positive cache stale; do not present stale peer metadata.
+        let now = self.system.now();
+        let fresh = report.last_seen.is_some_and(|at| now.0 >= at.0 && now.0 - at.0 < 300_000);
+        if !fresh || self.probe_denied.borrow().contains(&device.node_id) {
+            report.online = false;
+            report.rtt_ms = None;
+            report.path = None;
+            report.info = None;
+            report.profile = None;
+        }
         report.last_seen = self.last_seen_of(device.node_id);
         report
     }
@@ -5381,7 +5432,7 @@ impl<T: Transport, S: System> Node<T, S> {
         if peer == self.me() {
             return;
         }
-        // R270：成功通信或入站联系立即清除后台探测退避。
+        // R281：成功通信或入站联系立即清除后台探测退避。
         self.probe_failures.borrow_mut().remove(&peer);
         let Some(roster) = self.roster() else { return };
         if roster.device(peer).is_none() {
@@ -5422,37 +5473,25 @@ impl<T: Transport, S: System> Node<T, S> {
         self.probe(&device, ProbeMode::Explicit).await
     }
 
-    /// 只读缓存设备列表（R270）：不探测任何对端。
+    /// 只读缓存设备列表（R281）：不探测任何对端。
     /// 合并最近一次 probe 结果、传输层当前活跃连接（`active_peers`，提供在线/路径/RTT）
-    /// 和持久化的 `last_seen`；没有证据的设备保持最近结果，不因缓存刷新改变「在线」语义。
+    /// 和持久化的 `last_seen`；无活跃连接时正向证据 5 分钟过期，明确拒绝优先于活跃连接。
     fn cached_list(&self, agent: Option<&AgentCredential>) -> Vec<ListEntry> {
         let Some(roster) = self.roster() else {
             return vec![ListEntry { report: self.local_status(), is_self: true }];
         };
         let active: HashMap<NodeId, (&'static str, Option<u32>)> =
             self.transport.active_peers().into_iter().map(|(n, k, r)| (n, (k, r))).collect();
-        let cached = self.probe_cache.borrow().clone();
         let devices = roster.devices.iter().filter(|d| agent.is_none_or(|a| visible(a, &d.name)));
         let mut reports: Vec<ListEntry> = devices
             .map(|d| {
                 if d.node_id == self.me() {
                     return ListEntry { report: self.local_status(), is_self: true };
                 }
-                let mut report = cached.get(&d.node_id).cloned().unwrap_or_else(|| StatusReport {
-                    name: d.name.clone(),
-                    node_id: d.node_id,
-                    info: None,
-                    online: false,
-                    rtt_ms: None,
-                    path: None,
-                    role: Some(d.role),
-                    profile: None,
-                    last_seen: None,
-                });
-                report.name = d.name.clone();
-                report.role = Some(d.role);
-                if let Some((kind, rtt)) = active.get(&d.node_id) {
-                    // 有活跃连接的证据即可认为在线；路径与 RTT 取当前选中路径。
+                let mut report = self.cached_report(d);
+                // Transport connectivity is only an approximate positive; a
+                // known application-level authorization denial takes precedence.
+                if let Some((kind, rtt)) = active.get(&d.node_id).filter(|_| !self.probe_denied.borrow().contains(&d.node_id)) {
                     report.online = true;
                     report.rtt_ms = rtt.map(u64::from);
                     report.path = Some(match *kind {
@@ -6156,5 +6195,24 @@ fn sanitize_error_echo(raw: &str) -> String {
         format!("{prefix}…")
     } else {
         escaped
+    }
+}
+
+#[cfg(test)]
+mod exec_open_error_tests {
+    // covers: R270
+    use super::*;
+
+    #[test]
+    fn open_timeout_is_connect_timeout_not_unreachable() {
+        let e = exec_open_error("home", OpenError::Io(io::Error::new(io::ErrorKind::TimedOut, "超时")));
+        assert_eq!(e.code, ErrorCode::ConnectTimeout);
+        assert!(e.message.contains("命令尚未开始执行"), "{}", e.message);
+
+        let e = exec_open_error("home", OpenError::Io(io::Error::new(io::ErrorKind::ConnectionRefused, "拒绝")));
+        assert_eq!(e.code, ErrorCode::Unreachable);
+
+        let e = exec_open_error("home", OpenError::Remote(WireError::new(ErrorCode::Denied, "不行")));
+        assert_eq!(e.code, ErrorCode::Denied);
     }
 }

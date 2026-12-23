@@ -12,6 +12,8 @@ final class NexusCore {
      * 刷新一次。held 是上次返回的 JSON（没有时为空串），renew 要求换一个加入码，nowMs 是现在的时间。
      * 返回 {"state": "starting"|"joined"|"joining"|"failed", ...}，字段见 nexus_cli::app::Screen。
      */
+    /** 固定提交的 Workspace 只读下载；调用者使用后台线程、当前应用私有 dataDir 及独立任务号。 */
+    static native String nativeDriveDownload(String dataDir, String job, String path, String commit);
     static native String nativeScreen(String dataDir, String held, boolean renew, long nowMs);
     /** 离线核验 R122 原始邀请码；不入网、不联网、不保存凭据。 */
     static native String nativePreviewNetworkInvite(String invite);
@@ -27,7 +29,7 @@ final class NexusCore {
     static native String nativeLocalForwardStop(String dataDir, String device, String service);
     /** N2：判断给定电源模式（balanced / powersave / realtime）是否需要在有 Wi-Fi 时保持蜂窝在线。 */
     static native boolean nativeShouldKeepCellular(String powerMode);
-    /** R270：把电源模式切换通知运行中的核心（探测退避/转接 tick 即时生效；心跳下次启动生效）。 */
+    /** R281：把电源模式切换通知运行中的核心（探测退避/转接 tick 即时生效；心跳下次启动生效）。 */
     static native boolean nativeSetPowerMode(String dataDir, String powerMode);
 
     /** N1：将用户配置的绕过应用文本归一化为换行分隔包名，并强制包含自身包名防 VPN 环路。 */

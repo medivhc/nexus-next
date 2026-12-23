@@ -268,7 +268,7 @@ fn sampled_rtt_ms(path: &PathInfo) -> Option<u64> {
 }
 
 impl<T: Transport, S: System> Node<T, S> {
-    pub(crate) fn managed_state(
+    pub(crate) async fn managed_state(
         &self,
         view: StateView,
         limit: u32,
@@ -426,6 +426,24 @@ impl<T: Transport, S: System> Node<T, S> {
                     }
                 });
                 ManagedState::Runtime { observed_at: now, launch, unavailable }
+            }
+            StateView::Proxy => {
+                // 提供者可能查询本地引擎控制面（带超时），先取出句柄再 await，不持 Ref 跨 await。
+                let managed_platform = self.managed_platform.borrow().clone();
+                let proxy = match managed_platform {
+                    Some(adapter) => adapter.proxy_status().await,
+                    None => None,
+                };
+                let unavailable = proxy.is_none().then(|| {
+                    if platform == Platform::Android {
+                        "Android 应用内运行时不读取桌面版代理引擎状态文件；模式与规则数请在 App 代理页查看"
+                            .to_string()
+                    } else {
+                        "这个运行环境没有接入本机代理引擎状态（未通过 nexus daemon 启动，或未使用代理引擎）"
+                            .to_string()
+                    }
+                });
+                ManagedState::Proxy { observed_at: now, proxy, unavailable }
             }
         }
     }

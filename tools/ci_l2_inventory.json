@@ -50,6 +50,7 @@
     "join_short::only_the_latest_short_code_works::sim",
     "join_short::short_code_expires::sim",
     "mcp::mcp_drive_read_write_commit_and_binary::sim",
+    "mcp::mcp_drive_sync_merge_history::sim",
     "mcp::mcp_lists_all_full_tools::sim",
     "mcp::mcp_network_diagnostics_are_read_only::sim",
     "mcp::mcp_services_diagnostics_and_agent_least_privilege::sim",

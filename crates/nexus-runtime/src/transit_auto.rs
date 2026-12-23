@@ -20,7 +20,7 @@ use std::collections::{HashMap, HashSet};
 pub(crate) struct TransitAutoSettings {
     pub enabled: bool,
     pub period_ms: u64,
-    /// 周期是否由环境变量显式覆盖（R270）：显式覆盖优先于电源模式档位。
+    /// 周期是否由环境变量显式覆盖（R281）：显式覆盖优先于电源模式档位。
     pub period_from_env: bool,
     pub relay_grace_ms: u64,
     pub ttl_ms: u64,
@@ -87,13 +87,13 @@ impl TransitAutoSettings {
     }
 }
 
-/// 生效的自动转接 tick 周期（R270）：环境变量显式覆盖优先，否则由电源模式策略给出
+/// 生效的自动转接 tick 周期（R281）：环境变量显式覆盖优先，否则由电源模式策略给出
 /// （移动端平衡 30s、省电 90s、实时 5s；桌面默认 5s）。
 pub(crate) fn effective_period_ms(settings: &TransitAutoSettings, policy_period_ms: u64) -> u64 {
     if settings.period_from_env { settings.period_ms } else { policy_period_ms }
 }
 
-/// 授权续期检查点（TTL 的 70%）到 TTL 到期之间的最坏缺口（毫秒，R270）：
+/// 授权续期检查点（TTL 的 70%）到 TTL 到期之间的最坏缺口（毫秒，R281）：
 /// `ttl_ms - (ttl_ms * 7 / 10 + tick_period_ms)`，测试据此证明降频不会让续期过期。
 #[cfg(test)]
 pub(crate) fn renew_checkpoint_gap_ms(ttl_ms: u64, tick_period_ms: u64) -> u64 {
@@ -945,8 +945,8 @@ mod r252_tests {
 }
 
 #[cfg(test)]
-mod r270_tests {
-    // covers: R270
+mod r281_tests {
+    // covers: R281
     use super::*;
     use nexus_net_core::power::{PowerMode, PowerPolicy};
 

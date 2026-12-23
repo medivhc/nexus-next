@@ -7,11 +7,13 @@ use nexus_sys::System;
 use nexus_wire::management::{
     Activation, AppSelector, ApplicationCapability, ManagedAppRule, ManagedCapabilities,
     ManagedRequest, ManagedResponse, ManagementGrant, ManagementScope, NetworkLink, Platform,
-    PolicyField, Readiness, RouteAction, SCHEMA_VERSION,
+    PolicyField, ProxyEngineObservation, Readiness, RouteAction, SCHEMA_VERSION,
 };
 use nexus_wire::{CtlResponse, ErrorCode, Request, Response, WireError};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 const ACCESS_KEY: &str = "node-management-access-v1";
@@ -91,12 +93,18 @@ type CaptureRebuilder =
 type SubscriptionHitsProvider =
     dyn Fn(u32) -> nexus_wire::management::SubscriptionHits + Send + Sync;
 
+/// 代理引擎状态提供者（R273/F22③）：状态文件直读 + 可能的本地控制面查询是异步的，
+/// 由 daemon 注入；未注入时 `manage state --view proxy` 回应不可用说明。
+type ProxyStatusFuture = Pin<Box<dyn Future<Output = ProxyEngineObservation> + Send>>;
+type ProxyStatusProvider = dyn Fn() -> ProxyStatusFuture + Send + Sync;
+
 #[derive(Clone)]
 pub struct ManagedPlatform {
     snapshot: Arc<dyn Fn() -> ManagedPlatformSnapshot + Send + Sync>,
     validate: Arc<AppValidator>,
     capture: Option<(Arc<CaptureObserver>, Arc<CaptureRebuilder>)>,
     subscription_hits: Option<Arc<SubscriptionHitsProvider>>,
+    proxy_status: Option<Arc<ProxyStatusProvider>>,
 }
 
 impl ManagedPlatform {
@@ -109,6 +117,7 @@ impl ManagedPlatform {
             validate: Arc::new(validate),
             capture: None,
             subscription_hits: None,
+            proxy_status: None,
         }
     }
 
@@ -131,6 +140,22 @@ impl ManagedPlatform {
                 recording: true,
                 ..Default::default()
             },
+        }
+    }
+
+    /// 注入代理引擎状态读取（R273/F22③）；daemon 用本机 data_dir 的状态文件与本地控制面实现。
+    pub fn with_proxy_status(
+        mut self,
+        provider: impl Fn() -> ProxyStatusFuture + Send + Sync + 'static,
+    ) -> Self {
+        self.proxy_status = Some(Arc::new(provider));
+        self
+    }
+
+    pub(crate) async fn proxy_status(&self) -> Option<ProxyEngineObservation> {
+        match &self.proxy_status {
+            Some(provider) => Some(provider().await),
+            None => None,
         }
     }
 
@@ -516,13 +541,10 @@ impl<T: Transport, S: System> Node<T, S> {
                     return Err(err(ErrorCode::InvalidInput, "连接游标仅适用于连接视图"));
                 }
                 let platform = self.managed_platform_snapshot().platform;
-                Ok(ManagedResponse::State(self.managed_state(
-                    view,
-                    limit,
-                    active_revision,
-                    platform,
-                    flow_cursor,
-                )))
+                Ok(ManagedResponse::State(
+                    self.managed_state(view, limit, active_revision, platform, flow_cursor)
+                        .await,
+                ))
             }
             ManagedRequest::GetEvents {
                 cursor,

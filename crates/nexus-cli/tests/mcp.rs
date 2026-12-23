@@ -75,6 +75,10 @@ scenario! {
             "nexus_drive_status",
             "nexus_drive_commit",
             "nexus_drive_where",
+            "nexus_drive_log",
+            "nexus_drive_sync",
+            "nexus_drive_merge",
+            "nexus_drive_mkdir",
             "nexus_path",
             "nexus_route_explain",
             "nexus_audit",
@@ -129,11 +133,13 @@ scenario! {
                 })),
                 req_call(11, "nexus_drive_where", serde_json::json!({ "path": "work:/notes/hello.txt" })),
                 req_call(12, "nexus_drive_rm", serde_json::json!({ "path": "work:/bin/blob.dat" })),
+                req_call(13, "nexus_drive_log", serde_json::json!({ "ws": "work" })),
+                req_call(14, "nexus_drive_mkdir", serde_json::json!({ "path": "work:/docs/empty" })),
             ],
         )
         .await;
 
-        assert_eq!(replies.len(), 12);
+        assert_eq!(replies.len(), 14);
         // 写文本
         assert_eq!(replies[1]["result"]["isError"], false, "{}", replies[1]);
         assert_eq!(replies[1]["result"]["structuredContent"]["size"], 15);
@@ -174,6 +180,10 @@ scenario! {
         assert_eq!(replies[10]["result"]["isError"], false, "{}", replies[10]);
         // rm
         assert_eq!(replies[11]["result"]["isError"], false, "{}", replies[11]);
+        assert_eq!(replies[12]["result"]["isError"], false, "{}", replies[12]);
+        assert_eq!(replies[12]["result"]["structuredContent"]["commits"][0]["message"], "mcp initial commit");
+        assert_eq!(replies[13]["result"]["isError"], false, "{}", replies[13]);
+        assert_eq!(replies[13]["result"]["structuredContent"]["path"], "work:/docs/empty");
     },
 }
 
@@ -251,6 +261,10 @@ scenario! {
                     "content": "nope"
                 })),
                 req_call(5, "nexus_audit", serde_json::json!({})),
+                req_call(6, "nexus_drive_log", serde_json::json!({ "ws": "work" })),
+                req_call(7, "nexus_drive_sync", serde_json::json!({ "ws": "work" })),
+                req_call(8, "nexus_drive_merge", serde_json::json!({ "ws": "work" })),
+                req_call(9, "nexus_drive_mkdir", serde_json::json!({ "path": "work:/denied" })),
             ],
         )
         .await;
@@ -262,6 +276,11 @@ scenario! {
         assert_eq!(agent_replies[3]["result"]["structuredContent"]["error"], "denied");
         assert_eq!(agent_replies[4]["result"]["isError"], true, "{}", agent_replies[4]);
         assert_eq!(agent_replies[4]["result"]["structuredContent"]["error"], "denied");
+        assert_eq!(agent_replies[5]["result"]["isError"], false, "{}", agent_replies[5]);
+        for i in [6, 7, 8] {
+            assert_eq!(agent_replies[i]["result"]["isError"], true, "{}", agent_replies[i]);
+            assert_eq!(agent_replies[i]["result"]["structuredContent"]["error"], "denied");
+        }
     },
 }
 
@@ -316,5 +335,39 @@ scenario! {
         let rules = routes["rules"].as_array().unwrap();
         assert_eq!(rules.len(), 1, "{routes}");
         assert_eq!(rules[0]["match"], "old.test", "{routes}");
+    },
+}
+
+// R280: MCP sync and merge use the existing CLI transport and authorization.
+scenario! {
+    name: mcp_drive_sync_merge_history,
+    covers: "R280",
+    nodes: ["laptop", "anchor", "desktop"],
+    real: yes,
+    run: |w: World| async move {
+        w.network("laptop", &["anchor", "desktop"]).await;
+        w.cli_ok("anchor", &["drive", "serve", "on"]).await;
+        w.cli_ok("laptop", &["drive", "create", "work"]).await;
+        w.cli_with_stdin("laptop", &["drive", "put", "work:/shared.txt", "--json"], b"base\n").await;
+        w.cli_ok("laptop", &["drive", "commit", "work", "-m", "base"]).await;
+        let r = mcp(&w, "desktop", &[], &[req_init(1), req_call(2, "nexus_drive_sync", serde_json::json!({ "ws": "work" }))]).await;
+        assert_eq!(r[1]["result"]["isError"], false, "{}", r[1]);
+        assert_eq!(r[1]["result"]["structuredContent"]["state"], "pulled");
+        w.cli_with_stdin("laptop", &["drive", "put", "work:/shared.txt", "--json"], b"from laptop\n").await;
+        assert_eq!(w.cli_ok("laptop", &["drive", "commit", "work", "-m", "laptop edit"]).await["sync"]["state"], "pushed");
+        w.cli_with_stdin("desktop", &["drive", "put", "work:/shared.txt", "--json"], b"from desktop\n").await;
+        assert_eq!(w.cli_ok("desktop", &["drive", "commit", "work", "-m", "desktop edit"]).await["sync"]["state"], "diverged");
+        let r = mcp(&w, "desktop", &[], &[
+            req_init(1),
+            req_call(2, "nexus_drive_sync", serde_json::json!({ "ws": "work" })),
+            req_call(3, "nexus_drive_merge", serde_json::json!({ "ws": "work" })),
+            req_call(4, "nexus_drive_log", serde_json::json!({ "ws": "work" })),
+        ]).await;
+        for i in [1, 2, 3] { assert_eq!(r[i]["result"]["isError"], false, "{}", r[i]); }
+        assert_eq!(r[1]["result"]["structuredContent"]["state"], "diverged");
+        assert_eq!(r[2]["result"]["structuredContent"]["conflicts"], serde_json::json!(["shared.txt"]));
+        assert_eq!(r[2]["result"]["structuredContent"]["sync"]["state"], "pushed");
+        assert!(r[3]["result"]["structuredContent"]["commits"][0]["message"].as_str().unwrap().contains("合并"));
+        assert_eq!(w.cli_ok("desktop", &["drive", "ls", "work:/"]).await["entries"].as_array().unwrap().len(), 2);
     },
 }
