@@ -69,6 +69,8 @@ const TAG_MANIFEST: u8 = b'M';
 const TAG_TREE: u8 = b'T';
 const TAG_COMMIT: u8 = b'C';
 
+pub mod exclude;
+
 /// 分块。
 pub mod chunk {
     /// 块的最小、平均、最大长度（FastCDC）。小于最小长度的文件就是一块。
