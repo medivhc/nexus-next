@@ -1303,3 +1303,7 @@
 - 存在自有中继候选、但本机 home 落在公共后备中继（如 iroh EU 公共中继）上时，记连通性事件 `relay.unexpected`（Warning），切回自有中继记 `relay.unexpected.recovered`（Info）；`nexus doctor --events` 与管理端 events 可见。
 - 纯公共模式（无自有候选）不告警；用集合差集去重，只在状态变化时记事件。
 - 诚实边界：判定基于传输层 `fallback` 标记（iroh 官方 EU/NA/AP 公共中继），不识别第三方公共中继；远端诊断需管理设备或 manage-diagnostics 权限。
+
+### R270 Android 私有 Workspace 下载
+- 状态：实现中（共享核心、JNI 和首页下载入口已实现；Linux 核心及 Java 状态测试通过，x86_64 调试 APK 构建与签名验证通过，Android 端到端待验收；见 [需求与验收](docs/feature-points/android-workspace-download.md)）
+- Android 在用户授权网络的应用私有目录下载已提交的工作区文件或目录，校验完整后才显示可用；不覆盖旧任务。失败明确反馈。

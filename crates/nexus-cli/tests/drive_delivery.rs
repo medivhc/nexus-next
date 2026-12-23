@@ -129,3 +129,33 @@ fn pinned_directory_delivery() {
         server.abort();
     });
 }
+
+#[test]
+fn private_android_download_core() {
+    run_real(&["laptop"], env!("CARGO_BIN_EXE_nexus"), |w| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let data = w.data_dir("laptop");
+        let ctl = nexus_cli::UnixCtl::new(&data, None);
+        w.cli_ok("laptop", &["drive", "create", "work"]).await;
+        w.cli_ok("laptop", &["drive", "mkdir", "work:/empty"]).await;
+        assert_eq!(w.cli_with_stdin("laptop", &["drive", "put", "work:/nested/payload"], b"old").await.code, 0);
+        let old = w.cli_ok("laptop", &["drive", "commit", "work", "-m", "old"]).await;
+        let pin = old["commit"].as_str().unwrap();
+        assert_eq!(w.cli_with_stdin("laptop", &["drive", "put", "work:/nested/payload"], b"dirty").await.code, 0);
+        macro_rules! run { ($job:literal, $path:literal) => { nexus_cli::drive::download_private(&ctl, dir.path(), $job, $path, pin) }; }
+        let file = run!("file-1", "work:/nested/payload").await;
+        assert_eq!(file["ok"], true, "{file}");
+        let content = dir.path().join("downloads/file-1/content/payload");
+        assert_eq!(fs::read(&content).unwrap(), b"old");
+        assert_eq!(fs::metadata(&content).unwrap().permissions().mode() & 0o777, 0o600);
+        let tree = run!("tree-1", "work:/").await;
+        assert_eq!(tree["ok"], true, "{tree}");
+        assert_eq!(fs::read(dir.path().join("downloads/tree-1/content/nested/payload")).unwrap(), b"old");
+        assert!(dir.path().join("downloads/tree-1/content/empty").is_dir());
+        assert_eq!(run!("file-1", "work:/").await["ok"], false);
+        assert_eq!(fs::read(&content).unwrap(), b"old");
+        assert_eq!(run!("../escape", "work:/").await["ok"], false);
+        assert_eq!(run!("bad", "work:/missing").await["ok"], false);
+        assert!(!dir.path().join("downloads/bad/content").exists());
+    });
+}

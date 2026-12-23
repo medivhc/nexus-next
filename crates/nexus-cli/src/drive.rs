@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[path = "drive_delivery.rs"]
 mod delivery;
 
@@ -659,4 +659,14 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<std::path::PathBuf>) -> std::io::
         }
     }
     Ok(())
+}
+
+/// Download to the caller's app-private root, never changing the pinned snapshot.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub async fn download_private<C: Ctl>(ctl: &C, root: &Path, job: &str, path: &str, at: &str) -> serde_json::Value {
+    match delivery::private_download(ctl, root, job, path, at).await {
+        Ok(value) => value,
+        Err(Failure::Wire(e)) => json!({"ok": false, "error": e.message}),
+        Err(Failure::Other(_, _, message)) => json!({"ok": false, "error": message}),
+    }
 }

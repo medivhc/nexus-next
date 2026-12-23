@@ -1,24 +1,28 @@
-//! Deliver an immutable Drive snapshot into a dedicated Linux directory, without changing Drive state.
+//! Deliver an immutable Drive snapshot without changing Drive state.
 
 use super::{ask, Failure};
 use crate::{Ctl, EXIT_INTERNAL, EXIT_INVALID_INPUT};
 use nexus_drive_core::{
     chunk,
-    delivery::{plan_directory, Source, SourceKind},
     path::{valid_part, DrivePath},
     FileManifest, Hash,
 };
 use nexus_wire::{CtlRequest, CtlResponse, DriveRequest, DriveResponse};
+#[cfg(target_os = "linux")]
+use nexus_drive_core::delivery::{plan_directory, Source, SourceKind};
+#[cfg(target_os = "linux")]
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{self, Read},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
-    path::{Component, Path, PathBuf},
-    sync::Arc,
+    io,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    path::{Path, PathBuf},
     time::Duration,
 };
+
+#[cfg(target_os = "linux")]
+use std::{io::Read, os::unix::fs::{MetadataExt, PermissionsExt}, path::Component, sync::Arc};
 
 const MAX_FILE: u64 = 128 * 1024 * 1024;
 
@@ -64,6 +68,7 @@ async fn checked_attempt(
 struct File {
     content: Hash,
     size: u64,
+    #[cfg_attr(target_os = "android", allow(dead_code))]
     exec: bool,
 }
 
@@ -73,6 +78,7 @@ struct Snapshot {
     files: BTreeMap<String, File>,
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Kind {
@@ -80,6 +86,7 @@ enum Kind {
     Workspace,
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Alternate {
@@ -88,6 +95,7 @@ struct Alternate {
     content: String,
 }
 
+#[cfg(target_os = "linux")]
 #[derive(serde::Serialize)]
 pub(super) struct Report {
     snapshot: String,
@@ -96,6 +104,7 @@ pub(super) struct Report {
     transferred_bytes: u64,
 }
 
+#[cfg(target_os = "linux")]
 impl Report {
     pub(super) fn summary(&self) -> String {
         format!("已交付 {}：传输 {} 个文件（{} 字节），复用 {} 个文件\n",
@@ -138,6 +147,10 @@ async fn snapshot<C: Ctl>(ctl: &C, base: &DrivePath, commit: &str) -> Result<Sna
     let mut pending = vec![String::new()];
     while let Some(prefix) = pending.pop() {
         for e in entries(ctl, remote_path(base, &prefix), commit).await? {
+            #[cfg(target_os = "android")]
+            if out.files.len().saturating_add(out.dirs.len()) >= 10000 {
+                return Err(invalid("本版任务上限为 10000 条目"));
+            }
             if !valid_part(&e.name) {
                 return Err(invalid("工作区快照包含不安全的路径"));
             }
@@ -174,6 +187,7 @@ fn matches(bytes: &[u8], file: &File) -> bool {
     bytes.len() as u64 == file.size && identity(bytes) == file.content
 }
 
+#[cfg(target_os = "linux")]
 fn read_local(path: &Path, file: &File) -> Result<Vec<u8>, Failure> {
     let handle = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).map_err(local)?;
     let meta = handle.metadata().map_err(local)?;
@@ -188,6 +202,7 @@ fn read_local(path: &Path, file: &File) -> Result<Vec<u8>, Failure> {
     Ok(bytes)
 }
 
+#[cfg(target_os = "linux")]
 fn mount_id(path: &Path) -> Result<u64, Failure> {
     use rustix::fs::{statx, AtFlags, StatxFlags, CWD};
     let stat = statx(CWD, path, AtFlags::NO_AUTOMOUNT | AtFlags::SYMLINK_NOFOLLOW, StatxFlags::MNT_ID)
@@ -198,6 +213,7 @@ fn mount_id(path: &Path) -> Result<u64, Failure> {
     Ok(stat.stx_mnt_id)
 }
 
+#[cfg(target_os = "linux")]
 fn validate_old(dest: &Path, old: &Snapshot) -> Result<BTreeMap<String, Hash>, Failure> {
     let parent = dest.parent().expect("目标有上级目录");
     let mount = mount_id(parent)?;
@@ -233,6 +249,7 @@ fn validate_old(dest: &Path, old: &Snapshot) -> Result<BTreeMap<String, Hash>, F
     Ok(present)
 }
 
+#[cfg(target_os = "linux")]
 fn destination(path: &Path) -> Result<PathBuf, Failure> {
     let name = path.file_name().ok_or_else(|| invalid("请指定一个专用的交付目录"))?;
     if path.components().any(|part| matches!(part, Component::ParentDir)) {
@@ -249,6 +266,7 @@ fn destination(path: &Path) -> Result<PathBuf, Failure> {
     Ok(partial.join(name))
 }
 
+#[cfg(target_os = "linux")]
 fn dir_identity(dest: &Path) -> Result<Option<(u64, u64)>, Failure> {
     match fs::symlink_metadata(dest) {
         Ok(m) if m.is_dir() => Ok(Some((m.dev(), m.ino()))),
@@ -285,6 +303,7 @@ async fn workspace<C: Ctl>(ctl: &C, locator: &str, size: u64) -> Result<Vec<u8>,
     }
 }
 
+#[cfg(target_os = "linux")]
 async fn http(locator: &str, size: u64) -> Result<Vec<u8>, String> {
     use http_body_util::Full;
     use hyper::{body::Bytes, header, Request};
@@ -319,6 +338,7 @@ async fn http(locator: &str, size: u64) -> Result<Vec<u8>, String> {
     if status == 200 { Ok(bytes) } else { Err(format!("HTTP {status}")) }
 }
 
+#[cfg(target_os = "linux")]
 pub(super) async fn deliver<C: Ctl>(
     ctl: &C, path: &str, dest: &Path, at: &str, from: Option<&str>, sources: Option<&Path>,
 ) -> Result<Report, Failure> {
@@ -455,4 +475,86 @@ mod tests {
         assert_eq!(checked_attempt(&file, budget, async { Ok(bytes.to_vec()) }).await,
             Ok(bytes.to_vec()));
     }
+}
+
+/** Download a fixed snapshot into an exclusive app-owned job directory.
+ * Only the existing Workspace control channel is used (never direct HTTP).
+ * The caller must supply its own canonical app-private root, not a remote path.
+ */
+pub(super) async fn private_download<C: Ctl>(
+    ctl: &C, root: &Path, job: &str, path: &str, at: &str,
+) -> Result<serde_json::Value, Failure> {
+    use std::io::Write;
+    if job.is_empty() || job.len() > 64 || !job.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return Err(invalid("下载任务号无效"));
+    }
+    pinned(at)?;
+    let mut base: DrivePath = path.parse().map_err(invalid)?;
+    let mut one = None;
+    if let Some(name) = base.parts.last().cloned() {
+        let mut parent = base.clone();
+        parent.parts.pop();
+        let entry = entries(ctl, parent.to_string(), at).await?
+            .into_iter().find(|e| e.name == name).ok_or_else(|| invalid("快照路径不存在"))?;
+        match entry.kind.as_str() {
+            "dir" => {}
+            "file" => {
+                if !valid_part(&name) { return Err(invalid("快照文件名无效")); }
+                let content = Hash(entry.content.ok_or_else(|| invalid("文件缺少内容标识"))?);
+                one = Some((name, File { content, size: entry.size, exec: entry.exec }));
+                base = parent;
+            }
+            _ => return Err(invalid("暂不支持符号链接及特殊文件")),
+        }
+    }
+    let desired = if let Some((name, file)) = one {
+        Snapshot { dirs: BTreeSet::new(), files: BTreeMap::from([(name, file)]) }
+    } else { snapshot(ctl, &base, at).await? };
+    let mut total = 0u64;
+    for file in desired.files.values() {
+        if file.size > MAX_FILE { return Err(invalid("本版单文件上限为 128 MiB")); }
+        total = total.checked_add(file.size).ok_or_else(|| invalid("大小溢出"))?;
+    }
+    if total > 512 * 1024 * 1024 || desired.files.len().saturating_add(desired.dirs.len()) > 10000 {
+        return Err(invalid("本版任务上限为 512 MiB / 10000 条目"));
+    }
+    let root = fs::canonicalize(root).map_err(local)?;
+    let root = root.join("downloads");
+    match fs::DirBuilder::new().mode(0o700).create(&root) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(local(e)),
+    }
+    if !fs::symlink_metadata(&root).map_err(local)?.is_dir() {
+        return Err(invalid("下载根目录不是普通目录"));
+    }
+    let owner = root.join(job);
+    fs::DirBuilder::new().mode(0o700).create(&owner).map_err(local)?;
+    struct Guard { path: PathBuf, committed: bool }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if !self.committed { let _ = fs::remove_dir_all(&self.path); }
+        }
+    }
+    let mut guard = Guard { path: owner.clone(), committed: false };
+    let stage = owner.join(".partial");
+    fs::DirBuilder::new().mode(0o700).create(&stage).map_err(local)?;
+    for rel in &desired.dirs {
+        fs::DirBuilder::new().mode(0o700).create(stage.join(rel)).map_err(local)?;
+    }
+    for (rel, file) in &desired.files {
+        let locator = format!("{}@{at}", remote_path(&base, rel));
+        let bytes = checked_attempt(file, source_deadline(file.size), workspace(ctl, &locator, file.size))
+            .await.map_err(|failure| invalid(format!("文件下载失败：{} ({})", rel, failure.label())))?;
+        let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+            .open(stage.join(rel)).map_err(local)?;
+        f.write_all(&bytes).map_err(local)?;
+        f.sync_all().map_err(local)?;
+    }
+    let result = owner.join("content");
+    fs::rename(&stage, &result).map_err(local)?;
+    guard.committed = true;
+    Ok(serde_json::json!({"ok": true, "snapshot": at, "job": job,
+        "files": desired.files.len(), "bytes": total, "path": result}))
+
 }
