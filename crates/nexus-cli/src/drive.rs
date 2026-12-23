@@ -117,6 +117,9 @@ pub enum DriveCmd {
         /// JSON 文件：按快照相对路径列出可选的 HTTP 或 Workspace 来源
         #[arg(long)]
         sources: Option<std::path::PathBuf>,
+        /// 仅对不超过 16 MiB 的相邻 HTTP 候选，最多两路竞速
+        #[arg(long)]
+        race: bool,
         #[arg(long)]
         json: bool,
     },
@@ -311,8 +314,8 @@ pub(crate) async fn run<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &DriveCmd, c
     let (result, json) = match cmd {
         DriveCmd::Cat { path, at, offset, length } => return cat(ctl, path, at.clone(), *offset, *length, sink).await,
         #[cfg(target_os = "linux")]
-        DriveCmd::Deliver { path, dest, at, from, sources, json } => {
-            return match delivery::deliver(ctl, path, dest, at, from.as_deref(), sources.as_deref()).await {
+        DriveCmd::Deliver { path, dest, at, from, sources, race, json } => {
+            return match delivery::deliver(ctl, path, dest, at, from.as_deref(), sources.as_deref(), *race).await {
                 Ok(report) => {
                     let text = if *json {
                         let mut value = serde_json::to_value(&report).expect("交付报告可序列化");

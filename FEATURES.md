@@ -1304,6 +1304,13 @@
 - 纯公共模式（无自有候选）不告警；用集合差集去重，只在状态变化时记事件。
 - 诚实边界：判定基于传输层 `fallback` 标记（iroh 官方 EU/NA/AP 公共中继），不识别第三方公共中继；远端诊断需管理设备或 manage-diagnostics 权限。
 
-### R270 Android 私有 Workspace 下载
+### R269 loopback 中继不作 home relay（S 级 bugfix）
+- 状态：已实现（**未改线上/wire 协议**。`nexus-fabric-iroh` `pool::preferred_tests`、`nexus-cli` `connectivity_cli::loopback_home_tests` / `doctor::tests` / `anchor::tests` 单测 PASS；`cargo check --workspace --all-targets` PASS；真机 / 公网 VPS `NOT_RUN`。见 [需求与验收](docs/feature-points/loopback-home-relay.md)）
+- 存在未隔离的非 loopback 中继候选时，本机不可达候选（host 为 `localhost`、`127.0.0.0/8`、`::1`、IPv4-mapped IPv6 回环，以及 unspecified 监听地址 `0.0.0.0`/`::`；包括 `--anchor-dev` 自带候选与 `cli --relay` 回环）不进入 home 优先集，不参与 R191 档内延迟竞争（即使同为 0 档或优先级数值更小）；只有这类候选，或非 loopback 候选全部被隔离时，仍保留可用作最后手段。
+- vendor `nexus_home_allowed` 同步收紧回退：local-only 地址在 `preferred` 显式包含它、或本 endpoint 实测（`measured`）非空且全部为 local-only 且它在 measured 中时允许（同进程多 endpoint 全局 preferred 覆写场景下 loopback 池内 failover 必须工作；非本机中继测到后的下一轮 report 立即拒绝切换）；`measured` 混合且它不在 `preferred` 时拒绝；`preferred` 为空时 measured 仅 loopback 允许、混合拒绝 loopback/unspecified 但允许非本机。仅 loopback 自有候选时保留 loopback 档，公共后备只在自有候选为空/全隔离时接管（R182）。
+- `nexus relay ls`（文本末尾提示与 `--json` 的 `loopback_home_notice`）和 `nexus doctor`（`relay_home` 警告）在只有 loopback 候选、或 home 实际落在 loopback 时明示：外部设备无法经此 home 到达本机，仅本机开发/测试可用。
+- 诚实边界：`--serve-relay` / `--anchor-dev` 提供中继、LAN 候选、R191 分档与故障转移、R268 告警语义不变；vendor 在优先集合全部未测到延迟时仍可能暂选其他已测非本机中继（沿用 R191「备份可暂当 home」语义）；未加方括号 IPv6 由 `RelayUrl` 上游拒绝，不进入候选集；真机和公网部署需另行验收。
+
+### R272 Android 私有 Workspace 下载
 - 状态：已实现（固定提交私有下载；Linux 核心、Java 状态测试、x86_64 APK 构建及 AOSP 实际下载通过；不含跨进程恢复和多路径竞速。见 [需求与验收](docs/feature-points/android-workspace-download.md)）
 - Android 在用户授权网络的应用私有目录下载已提交的工作区文件或目录，校验完整后才显示可用；不覆盖旧任务。失败明确反馈。
