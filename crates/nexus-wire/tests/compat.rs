@@ -775,6 +775,50 @@ fn encoded_samples() -> BTreeMap<&'static str, Vec<u8>> {
         }],
     }));
     out.insert("response.managed_subscription_hits", postcard::to_allocvec(&hits_resp).unwrap());
+    // 19.32（R273/F22③）：代理引擎状态视图，StateView/ManagedState 末尾追加变体。
+    let proxy_req = Request::Managed(management::ManagedRequest::GetState {
+        view: management::StateView::Proxy,
+        limit: 50,
+        flow_cursor: None,
+    });
+    out.insert("request.managed_state_proxy", postcard::to_allocvec(&proxy_req).unwrap());
+    let proxy_resp = Response::Managed(management::ManagedResponse::State(
+        management::ManagedState::Proxy {
+            observed_at: Timestamp(5_000),
+            proxy: Some(management::ProxyEngineObservation {
+                enabled: true,
+                running: true,
+                state: "running".into(),
+                mode: Some("global".into()),
+                has_rules: false,
+                rule_count: 0,
+                subscription_name: Some("demo".into()),
+                selections: vec![management::ProxySelection {
+                    group: "GLOBAL".into(),
+                    node: "hk-01".into(),
+                    kind: "Selector".into(),
+                }],
+                selections_source: "controller".into(),
+                restart_count: 1,
+                started_at_ms: Some(4_000),
+                updated_at_ms: Some(3_000),
+                last_error: None,
+            }),
+            unavailable: None,
+        },
+    ));
+    out.insert("response.managed_state_proxy", postcard::to_allocvec(&proxy_resp).unwrap());
+    let proxy_unavailable = Response::Managed(management::ManagedResponse::State(
+        management::ManagedState::Proxy {
+            observed_at: Timestamp(5_000),
+            proxy: None,
+            unavailable: Some("android".into()),
+        },
+    ));
+    out.insert(
+        "response.managed_state_proxy_unavailable",
+        postcard::to_allocvec(&proxy_unavailable).unwrap(),
+    );
     // 19.18（R160、R161）：原始 TCP 服务的临时分享，`ShareTarget::Tcp` 追加在末尾。
     let tcp_share = Response::ShareOpened(ShareInfo {
         id: "05060708".into(),
