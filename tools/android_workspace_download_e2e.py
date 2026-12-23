@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""Fixed-commit Android Workspace acceptance on a dedicated AOSP/redroid guest.
+Uses the production MainActivity UI and checks actual app-private files independently.
+Do not run on a user's phone. CLI sync is fixture setup, not a UI capability.
+"""
+from contextlib import ExitStack
+import argparse
+import hashlib
+from ipaddress import IPv4Address
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import tempfile
+
+from android_management_e2e import APP, DATA, Device, host_fixture, type_text
+from android_proxy_e2e import wait_for
+import secrets
+
+ROOT = Path(__file__).resolve().parent.parent
+
+def setup_snapshot(home, work):
+    ws = "android-fixture"
+    source = work / "source"
+    (source / "nested").mkdir(parents=True)
+    (source / "empty").mkdir()
+    old = b"old Android Workspace fixture\x00\xff\n"
+    (source / "nested/payload.bin").write_bytes(old)
+    home("drive", "serve", "on")
+    # A serving device can expose its local workspace. Explicit self replicas are invalid.
+    home("drive", "create", ws)
+    home("drive", "import", str(source), ws + ":/")
+    # drive import intentionally omits empty directories. Create this entry explicitly.
+    home("drive", "mkdir", ws + ":/empty")
+    pin = home("drive", "commit", ws, "-m", "fixture-old")["commit"]
+    (source / "nested/payload.bin").write_bytes(b"new value, must never appear in pinned download")
+    home("drive", "import", str(source), ws + ":/")
+    latest = home("drive", "commit", ws, "-m", "fixture-new")["commit"]
+    assert pin != latest and re.fullmatch(r"[0-9a-f]{64}", pin), "fixture history invalid"
+    return ws, pin, latest, hashlib.sha256(old).hexdigest()
+
+
+def assert_file(device, path, expected_hash):
+    digest = device.shell("sha256sum", path).split()[0]
+    assert digest == expected_hash, "on-disk content is not the pinned commit"
+    assert device.shell("stat", "-c", "%a", path) == "600", "file not private"
+
+
+def field_text(device, name):
+    tree = device.ui()
+    if tree is None:
+        return ""
+    for node in tree.iter("node"):
+        if node.get("content-desc") == name:
+            return node.get("text", "")
+    return ""
+
+
+def fill(device, name, value):
+    device.wait_tap("focus " + name, lambda item: item == name)
+    device.shell("input", "keyevent", "KEYCODE_MOVE_END", *(["KEYCODE_DEL"] * 96))
+    type_text(device, value)
+    wait_for("input " + name, lambda: field_text(device, name) == value, timeout=35)
+    ime = device.adb("shell", "dumpsys input_method", check=False)
+    if re.search(r"mInputShown=true|mIsInputViewShown=true", ime):
+        device.shell("input", "keyevent", "KEYCODE_BACK")
+
+
+def check_ui(device, ws, pin, expected_hash):
+    device.shell("am", "start", "-n", f"{APP}/.MainActivity")
+    def open_download():
+        tree = device.ui()
+        if device.tap(tree, lambda item: item == "workspace_download_open"):
+            return True
+        height = 0
+        if tree is not None:
+            for node in tree.iter("node"):
+                bounds = re.findall(r"\d+", node.get("bounds", ""))
+                if len(bounds) == 4:
+                    height = max(height, int(bounds[3]))
+        height = height or 1600
+        device.shell("input", "swipe", 360, height * 4 // 5, 360, height // 3, 450)
+        return False
+    wait_for("open real Workspace download UI", open_download, timeout=75)
+
+    def submit(path, expected_state):
+        prior_job = field_text(device, "workspace_download_job")
+        fill(device, "workspace_download_path", path)
+        fill(device, "workspace_download_commit", pin)
+        device.wait_tap("start pinned Workspace download", lambda item: item == "workspace_download_start")
+        def complete():
+            job = field_text(device, "workspace_download_job")
+            if not job or job == prior_job or not re.fullmatch(r"[0-9a-f-]{36}", job):
+                return None
+            return job if field_text(device, "workspace_download_state") == expected_state else None
+        job = wait_for("download status " + expected_state, complete, timeout=330)
+        return f"{DATA}/downloads/{job}"
+
+    file_job = submit(ws + ":/nested/payload.bin", "下载完成")
+    assert_file(device, file_job + "/content/payload.bin", expected_hash)
+    assert device.shell("stat", "-c", "%a", file_job + "/content") == "700"
+    dir_job = submit(ws + ":/", "下载完成")
+    assert_file(device, dir_job + "/content/nested/payload.bin", expected_hash)
+    assert device.shell("stat", "-c", "%a", dir_job + "/content/empty") == "700"
+    empty_job = submit(ws + ":/empty", "下载完成")
+    assert device.shell("stat", "-c", "%a", empty_job + "/content") == "700"
+    assert device.shell("ls", "-A", empty_job + "/content") == "", "empty directory not empty"
+    bad_job = submit(ws + ":/not-present", "下载失败")
+    # test -e prints no output; explicitly ask the shell to report the result.
+    assert device.adb("shell", f"test ! -e {bad_job}/content && echo absent") == "absent"
+    assert_file(device, file_job + "/content/payload.bin", expected_hash)
+
+
+def run(args, work):
+    proof = "nexus-workspace-download-" + secrets.token_hex(8)
+    device = Device(args.adb, args.serial, "/data/local/tmp/" + proof)
+    device.require_clean_fixture()
+    with ExitStack() as stack:
+        relay, home, _records = host_fixture(stack, args, work, proof)
+        ws, pin, latest, expected_hash = setup_snapshot(home, work)
+        device.shell("mkdir", device.remote)
+        stack.callback(device.shell, "rm", "-r", device.remote, check=False)
+        device.adb("install", "-g", args.apk, timeout=180)
+        stack.callback(device.adb, "uninstall", APP, check=False)
+        device.adb("push", args.android_bin, f"{device.remote}/nexus")
+        device.shell("chmod", "755", f"{device.remote}/nexus")
+        previous_size = re.search(r"Override size:\s*(\d+x\d+)", device.shell("wm", "size"))
+        device.shell("wm", "size", "720x3400")
+        stack.callback(device.shell, "wm", "size", previous_size[1] if previous_size else "reset", check=False)
+        device.shell("input", "keyevent", "KEYCODE_WAKEUP")
+        device.shell("wm", "dismiss-keyguard", check=False)
+        device.shell("appops", "set", APP, "ACTIVATE_VPN", "allow")
+        device.shell("am", "start", "-n", f"{APP}/.Automation", "--es", "name", "phone",
+                     "--es", "relay", relay, "--ez", "discovery", "false", "--es", "rendezvous", "disabled")
+        wait_for("Android VPN core started", lambda: bool(device.nexus("status", check=False).get("name")), timeout=45)
+        home("device", "approve", device.nexus("join")["code"], "--name", "phone")
+        wait_for("Android sees home online", lambda: device.nexus("status", "home", check=False).get("online"), timeout=100)
+        synced = device.nexus("drive", "sync", ws)
+        assert synced.get("state") == "pulled", synced
+        # Actual pinned tree is established independently from the UI.
+        before = device.nexus("drive", "ls", ws + ":/", "--at", pin)
+        assert before, "could not inspect pinned snapshot"
+
+        # UI interaction and independent file verification are provided below.
+        check_ui(device, ws, pin, expected_hash)
+        after = device.nexus("drive", "ls", ws + ":/", "--at", pin)
+        assert after == before, "download mutated pinned tree metadata"
+        print(json.dumps({"verified": "Android pinned Workspace file + directory; old content hash; empty directory; private storage; failed path does not publish",
+                          "old_commit": pin, "latest_commit": latest}, ensure_ascii=False), flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--serial", required=True, help="dedicated clean AOSP/redroid guest only")
+    parser.add_argument("--relay-host", required=True, type=IPv4Address)
+    parser.add_argument("--sdk", type=Path, default=Path(os.environ.get("ANDROID_HOME", Path.home() / "android-sdk")))
+    parser.add_argument("--adb", type=Path, default=None)
+    parser.add_argument("--apk", type=Path, default=ROOT / "target/android/nexus.apk")
+    parser.add_argument("--bin", type=Path, default=ROOT / "target/release/nexus")
+    parser.add_argument("--android-bin", type=Path, default=ROOT / "target/android/x86_64/nexus")
+    parser.add_argument("--relay-bin", type=Path, default=ROOT / "target/release/examples/local_relay")
+    args = parser.parse_args()
+    for key in ("apk", "bin", "android_bin", "relay_bin", "sdk"):
+        setattr(args, key, getattr(args, key).resolve(strict=True))
+    if args.adb is None:
+        sdk_adb = args.sdk / "platform-tools/adb"
+        args.adb = sdk_adb if sdk_adb.is_file() else shutil.which("adb")
+    if not args.adb:
+        parser.error("adb is required")
+    if args.relay_host.is_loopback or args.relay_host.is_unspecified or args.relay_host.is_multicast:
+        parser.error("relay-host must be reachable from the Android guest")
+    with tempfile.TemporaryDirectory(prefix="nexus-android-workspace-download-") as directory:
+        run(args, Path(directory))
+
+
+if __name__ == "__main__":
+    main()

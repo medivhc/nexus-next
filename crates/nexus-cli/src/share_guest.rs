@@ -48,7 +48,7 @@ async fn guest_transport(link: &ShareLink) -> std::io::Result<IrohTransport> {
     getrandom::fill(&mut seed).map_err(|e| std::io::Error::other(e.to_string()))?;
     // 只用链接里给出的中继；没有中继时只直连，不去联系任何公共服务。
     let relay = nexus_fabric_iroh::hint_relay(&link.hint).map_or(Relay::Disabled, Relay::Custom);
-    let config = Config { relay, discovery: false, bind: None, direct: true, scheduling: true, rendezvous: None, allow_virtual_direct: false };
+    let config = Config { relay, discovery: false, bind: None, direct: true, scheduling: true, rendezvous: None, allow_virtual_direct: false, egress_proxy: nexus_fabric_iroh::EgressProxy::Direct };
     IrohTransport::bind(seed, config).await
 }
 

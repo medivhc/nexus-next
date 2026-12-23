@@ -30,7 +30,7 @@ pub fn transport_config(local_only: bool, relay: &[String], no_discovery: bool) 
     }
     let relay = parse_relay(relay)?;
     let rendezvous = (!no_discovery).then(|| nexus_fabric_iroh::rendezvous::DEFAULT_URL.to_string());
-    Ok(Config { relay, discovery: !no_discovery, bind: None, direct: true, scheduling: true, rendezvous, allow_virtual_direct: false })
+    Ok(Config { relay, discovery: !no_discovery, bind: None, direct: true, scheduling: true, rendezvous, allow_virtual_direct: false, egress_proxy: nexus_fabric_iroh::EgressProxy::Direct })
 }
 
 fn parse_relay(relay: &[String]) -> Result<Relay, String> {
@@ -206,6 +206,24 @@ fn machine_id() -> Result<String, String> {
 pub const DEFAULT_TRANSIT_UDP: std::net::SocketAddr =
     std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 34342);
 
+fn member_relay_can_retry(error: &io::Error, implicit: bool) -> bool {
+    implicit && error.kind() == io::ErrorKind::AddrInUse
+}
+
+async fn spawn_member_relay(bind: std::net::SocketAddr, implicit: bool, admission: nexus_fabric_iroh::pool::Admission) -> io::Result<nexus_fabric_iroh::pool::MemberRelay> {
+    use nexus_fabric_iroh::pool::MemberRelay;
+    match MemberRelay::spawn(bind, admission.clone()).await {
+        Ok(relay) => Ok(relay),
+        Err(error) if member_relay_can_retry(&error, implicit) => {
+            let relay = MemberRelay::spawn(std::net::SocketAddr::new(bind.ip(), 0), admission).await?;
+            eprintln!("nexus daemon: 成员中继默认端口 {bind} 被占用，已换到空闲端口");
+            Ok(relay)
+        }
+        Err(error) if error.kind() == io::ErrorKind::AddrInUse => Err(io::Error::new(error.kind(), format!("成员中继端口 {bind} 被占用（{error}）；用 --relay-bind <地址:端口> 指定空闲端口，例如 0.0.0.0:3341"))),
+        Err(error) => Err(error),
+    }
+}
+
 /// `daemon` 的连通性韧性参数（R127–R135）。
 #[derive(Clone, Debug, Default)]
 pub struct MeshOptions {
@@ -213,6 +231,8 @@ pub struct MeshOptions {
     pub extra_rendezvous: Vec<String>,
     /// `--serve-relay`：在这个地址上提供只准入名册成员的中继（R129）。
     pub serve_relay: Option<std::net::SocketAddr>,
+    /// 未显式指定 --relay-bind 时，端口冲突可自动回退（R271）。
+    pub serve_relay_fallback: bool,
     /// `--gateway`：打开 LAN Gateway，在局域网里广播网关票据（R135）。
     pub gateway: bool,
     /// `--transit-udp`：转接 UDP 数据面的监听地址（R183）。
@@ -251,6 +271,18 @@ async fn run_inner(
     // 连接诊断日志（R174）：数据目录里的 diag.jsonl；桌面上同时写一行到标准错误（Android 的标准错误本来就是 daemon.log）。
     nexus_fabric::diag::init(data_dir.join(nexus_fabric::diag::FILE_NAME), !cfg!(target_os = "android"));
     nexus_fabric::diag::install_panic_hook();
+    // 上次是怎么结束的（R250）：先对账再开始这次的运行记录。
+    if let Some(last) = crate::last_exit::begin(data_dir) {
+        if !last.reason.expected() {
+            eprint!("nexus daemon: {}", last.human());
+        }
+        // 崩溃循环：桌面上先等 30 秒再继续，免得服务管理器每秒拉起一次把日志刷满；手机上不等（核心与界面同进程）。
+        if last.crash_loop && !cfg!(target_os = "android") {
+            eprintln!("nexus daemon: 最近 10 分钟异常结束 {} 次，30 秒后继续启动", last.recent_abnormal);
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+    }
+    crate::last_exit::start_heartbeat();
     let diag_config = nexus_fabric::diag::json!({
         "version": env!("CARGO_PKG_VERSION"),
         "wire": format!("{}.{}", nexus_wire::WIRE_VERSION, nexus_wire::WIRE_MINOR),
@@ -263,6 +295,7 @@ async fn run_inner(
         // 本平台是否判定虚拟网卡（R189）：Windows 暂不判定，开关在那里是空操作，日志里要看得出。
         "virtual_direct_supported": cfg!(any(target_os = "linux", target_os = "android", target_os = "macos")),
         "rendezvous": config.rendezvous.is_some(),
+        "egress_proxy": config.egress_proxy.resolve().ok().flatten().map(|p| p.describe()).unwrap_or_else(|| "direct".to_string()),
         "tun": tun.is_some(),
     });
     // 终端会话交给独立的持有进程（M7.2）：常驻程序重启后会话还在。
@@ -276,6 +309,8 @@ async fn run_inner(
         }
         Err(_) => RealSystem::new(data_dir)?.with_exec_env(exec_env),
     };
+    // 订阅拉取等传输层外的出站 HTTP 共用同一出站代理配置（R197）。
+    nexus_fabric_iroh::egress_proxy::set_global(config.egress_proxy.resolve()?);
     let key = load_or_create_device_key(&system)?;
     let name = name
         .or_else(default_node_name)
@@ -292,7 +327,7 @@ async fn run_inner(
     let _member_relay = match mesh.serve_relay {
         None => None,
         Some(bind) => {
-            let relay = nexus_fabric_iroh::pool::MemberRelay::spawn(bind, transport.admission()).await?;
+            let relay = spawn_member_relay(bind, mesh.serve_relay_fallback, transport.admission()).await?;
             if let Some(addr) = relay.addr() {
                 eprintln!("nexus daemon: 成员中继在 http://{addr}（只准入名册成员；用 nexus relay add --served-by 加入候选池）");
                 member_relay_addr = Some(addr.to_string());
@@ -602,6 +637,14 @@ async fn run_inner(
             },
         }),
     );
+    {
+        use crate::last_exit::{mark, stop_signal, Reason};
+        match (&result, &pending_reexec) {
+            (_, Some(_)) => mark(Reason::Upgrade, None),
+            (Err(e), None) => mark(Reason::Error, Some(e.to_string())),
+            (Ok(()), None) => mark(stop_signal::reason().unwrap_or(Reason::CleanStop), None),
+        }
+    }
     let _ = engine_stop_tx.send(());
     let _ = tokio::time::timeout(Duration::from_secs(3), engine_task).await;
     if !ctl_endpoint::owner_loopback_only() {
@@ -635,8 +678,8 @@ fn default_node_name() -> Option<String> {
 /// 等到收到 SIGINT 或 SIGTERM。
 pub async fn signalled() {
     tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        _ = terminate() => {}
+        _ = tokio::signal::ctrl_c() => crate::last_exit::stop_signal::set_interrupt(),
+        _ = terminate() => crate::last_exit::stop_signal::set_terminate(),
     }
 }
 
@@ -936,6 +979,10 @@ pub(crate) mod stall {
         let _ = std::thread::Builder::new()
             .name("nexus-stall-report".into())
             .spawn(move || {
+                crate::last_exit::mark(
+                    crate::last_exit::Reason::StallWatchdog,
+                    Some(format!("主循环 {} 秒没有应答", silent_ms / 1000)),
+                );
                 nexus_fabric::diag::emit(
                     "daemon.stall",
                     nexus_fabric::diag::json!({ "silent_ms": silent_ms, "action": "exit" }),
@@ -1109,5 +1156,50 @@ mod mix_tests {
         assert_eq!(parse_rendezvous(&strings(&["disabled", "disabled"])).unwrap(), Some((None, Vec::new())));
         assert!(parse_rendezvous(&strings(&["disabled", "default"])).is_err());
         assert!(parse_rendezvous(&strings(&["https://pkarr.example", "disabled"])).is_err());
+    }
+}
+
+#[cfg(test)]
+mod relay_bind_tests {
+    // covers: R271
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn cli_distinguishes_implicit_and_explicit_default() {
+        let implicit = crate::Cli::try_parse_from(["nexus", "daemon", "--serve-relay"]).unwrap();
+        assert!(matches!(implicit.cmd, crate::Cmd::Daemon { relay_bind: None, .. }));
+        let explicit = crate::Cli::try_parse_from(["nexus", "daemon", "--serve-relay", "--relay-bind", "0.0.0.0:3340"]).unwrap();
+        assert!(matches!(explicit.cmd, crate::Cmd::Daemon { relay_bind: Some(ref bind), .. } if bind == "0.0.0.0:3340"));
+        for kind in [io::ErrorKind::PermissionDenied, io::ErrorKind::AddrNotAvailable, io::ErrorKind::Other] {
+            assert!(!member_relay_can_retry(&io::Error::from(kind), true));
+        }
+    }
+
+    #[tokio::test]
+    async fn occupied_port_only_retries_when_implicit() {
+        use nexus_fabric_iroh::pool::Admission;
+
+        // Hold a real listening socket on an OS-assigned port: no fixed port dependency.
+        let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let occupied = holder.local_addr().unwrap();
+        let admission = Admission::default();
+        let error = spawn_member_relay(occupied, false, admission.clone()).await.err().expect("explicit bind must fail");
+        assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+        assert!(error.to_string().contains("--relay-bind"));
+        assert!(!admission.serving(), "failed bind must not advertise serving");
+
+        let relay = spawn_member_relay(occupied, true, admission.clone()).await.unwrap();
+        let bound = relay.addr().expect("running relay must expose its bind address");
+        assert_ne!(bound.port(), occupied.port());
+        assert_ne!(bound.port(), 0);
+        assert_eq!(bound.ip(), occupied.ip());
+        assert!(admission.serving());
+        // Confirm the returned actual address accepts TCP connections while original port remains held.
+        let connection = tokio::net::TcpStream::connect(bound).await.unwrap();
+        drop(connection);
+        relay.shutdown().await;
+        assert!(!admission.serving(), "shutdown must clear serving");
+        drop(holder);
     }
 }

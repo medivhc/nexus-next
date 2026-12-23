@@ -280,7 +280,7 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     async fn push_deliver(&self, record: PushRecord) {
-        let sent = tokio::time::timeout(PUSH_TIMEOUT, self.transport.push_post(&record.endpoint, Vec::new(), record.handle.clone().into_bytes())).await;
+        let sent = tokio::time::timeout(self.transport.egress_timeout(PUSH_TIMEOUT), self.transport.push_post(&record.endpoint, Vec::new(), record.handle.clone().into_bytes())).await;
         let host = endpoint_host(&record.endpoint);
         let (ok, detail, gone) = match sent {
             Ok(Ok(status)) if (200..300).contains(&status) => (true, format!("推送中继 {host} 已接收（HTTP {status}）"), false),

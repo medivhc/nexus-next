@@ -3,7 +3,7 @@
 Nexus 把你的所有设备组成一个整体。每台设备上运行一个常驻程序，设备之间按名字互相访问；
 你和你的 agent 用同一套身份使用任何一台设备上的终端、服务、网络和文件。不需要配地址、端口或 SSH 密钥。
 
-本手册覆盖当前已合入 `main` 的全部功能（共 137 条需求，包含阶段 0–9、M10–M13.1、N1–N6、Product V1（R119–R121）、设备审批入网与发现服务（R122–R123）、跨平台节点管理（R124–R125）、连通性韧性（R126–R135）以及本地代理引擎与 Android 后台保活（R142–R143），见 `FEATURES.md` 和 `docs/roadmap.md`）。第一次用，先读第 2 节（怎么工作）和第 3 节（从零开始），
+本手册覆盖当前已合入 `main` 的全部功能（共 210 条需求，包含阶段 0–9、M10–M13.1、N1–N6、Product V1（R119–R121）、设备审批入网与发现服务（R122–R123）、跨平台节点管理（R124–R125）、连通性韧性（R126–R135）以及本地代理引擎与 Android 后台保活（R142–R143），见 `FEATURES.md` 和 `docs/roadmap.md`）。第一次用，先读第 2 节（怎么工作）和第 3 节（从零开始），
 之后的章节是按功能的参考。每条命令都有 `--help`，加 `--json` 得到结构化输出。
 
 > 手册里写成 ` ```sh laptop ` 这类带设备名的代码块，CI 每次都会在本机起几台设备、照着从上到下执行一遍
@@ -425,6 +425,23 @@ systemd 单元保留 `KillMode=process`：只结束常驻程序本身，终端�
 只想看会生成什么、不想动系统时：`NEXUS_SERVICE_MANAGER_DRY_RUN=1 nexus daemon install --name home` 照常写定义文件，
 但不调用 `systemctl`/`launchctl`/`schtasks`，只列出会执行的命令；再加 `NEXUS_AUTOSTART_DIR=<目录>` 把定义文件写到别处。
 
+### 上次是怎么结束的（R250）
+
+```
+nexus last-exit            # 上次结束的原因、时间、运行了多久，以及重启后恢复了什么
+nexus last-exit --all      # 最近 20 次
+nexus last-exit --json     # 给脚本和 agent：reason / hint 是固定英文
+nexus doctor --bundle exits.json   # 证据包：历次结论 + 每次结束前后的诊断日志，报告问题时附上
+```
+
+常驻程序被 `kill -9`、内存不足、断电或手机后台清理结束时来不及留下任何话，所以它在启动时写 `run.json`、每 30 秒刷新
+最后存活时间，下次启动时对账：有记下的原因就照实报告；没有时，诊断日志里有崩溃记录就是崩溃，开机号变了是断电/强制关机，
+开机号没变是被直接结束（这时时间是最后存活时间，实际在之后 30 秒内）。Android 上用系统的进程退出记录给出低内存、厂商清理、
+强行停止等原因。10 分钟内异常结束 3 次时 `nexus doctor` 判失败，桌面常驻程序先等 30 秒再启动。
+
+`nexus last-exit` 直接读数据目录，常驻程序没起来时也能用；与常驻程序同一账号的 agent 也读得到（MCP 工具 `nexus_last_exit`），
+别的账号的 agent 读不到。
+
 ### 升级
 
 下载新版本的压缩包（和 `SHA256SUMS` 放在一起），在要升级的设备上：
@@ -503,6 +520,8 @@ nexus device revoke home                 # 把一台设备移出名册
 前提是**两边都能连上同一个中继**。默认的公共中继在有些网络里连不上，表现为批准时报「连不上这台设备」或超时。
 这时设一个锚点（第 11 节）当中继，或者所有设备都用 `--relay <自建中继地址>` 启动。
 
+批准失败时 `nexus device approve` 会按阶段归因并给出下一步提示：加入码格式不对或过期/无效（`code_format` / `code_expired`）、碰头服务不可用或不可达（`rendezvous_unavailable` / `rendezvous_unreachable`）、加入设备不在线或连不上（`device_offline`）等；加 `--json` 时错误对象带 `stage` 与 `hint` 字段。短码过期或碰头服务不可达时，让对方重新 `nexus join` 或直接改用长加入码。
+
 ### 审批入网与发现服务（R122、R123）
 
 除了上述短/长加入码，也可以由管理设备签发私有网络邀请（`nxi1-...`），新设备提交带私钥持有证明（PoP）与 8 位 SAS 校验串的入网申请，管理员在 CLI 或跨平台本机管理界面（`apps/nexus-management` 的「入网审批」页）核对后批准，新设备自动校验设备绑定授权（`MembershipGrant`）并入网。
@@ -567,6 +586,8 @@ nexus exec home --timeout 60 --cwd /tmp --env RUST_LOG=info -- sh -c 'pwd; echo 
 
 命令不经过 shell（要 shell 就像上面一样写 `sh -c`）；本机的标准输入转发给远端命令；退出码就是远端命令的退出码。
 超时退出码 124，输出超过 `--max-output`（默认 64 MB）为 125，无法启动为 127。
+
+超时有两种，退出码都是 124，但 `--json` 的 `error` 字段不同：5 秒内连不上目标节点（执行通道还没建立、命令尚未开始）为 `connect_timeout`，提示检查网络或中继；连上了但命令在 `--timeout` 内没返回为 `timed_out`，提示用 `nexus ssh` 或长任务改 `sandbox_exec_async` / `exec --script`（R270）。
 
 ### 系统自带的 ssh、scp、git
 
@@ -893,6 +914,23 @@ Windows 用 `mstsc`（RDP）或 `vncviewer`（VNC），Linux 依次试 `vncviewe
 `svc.connect` 的授权，例如登记时加 `--grant 'svc.connect@home/desktop'`。断网后自动重连；通行密钥被撤销后重连会被拒绝。
 网页里只支持 Raw 和 CopyRect 编码，弱网下比本机查看器费流量；macOS 屏幕共享要在共享设置里打开
 「VNC 查看器可以使用密码控制屏幕」。
+
+### 手机上打开网页服务：映射到本机端口（R209）
+
+浏览器只把 `https://` 与 `localhost` / `127.0.0.1` / `::1` 当作安全上下文（Service Worker、PWA 安装、`crypto.subtle`、
+摄像头、剪贴板等需要它），`http://web.home.internal` 不算。Android 应用里对 `--proto http` 的服务点 **「打开服务」** 时，
+Nexus 在手机本机 `127.0.0.1` 上开一个端口，把 `http://127.0.0.1:<端口>` 交给浏览器：
+
+- 每个连接仍由常驻程序按 `svc.connect@<设备>/svc/<服务>` 判定并审计（主体是本机身份），不改线上协议；
+- 点开前先预检（服务存在、有授权、发布方在线），失败立即报错且不开端口；**复用已开着的端口时也一样预检**——服务被取消发布
+  或授权被撤销后再点一次会立即报错，不会拿到一个刷新的 30 分钟；
+- 同一台设备的同一个服务再点一次复用同一个端口，并从当前时刻重新算 30 分钟；最多同时 4 个，每个到期、停止 VPN、
+  切换网络或点管理页里的 **「停止本机转发」** 后端口立即关闭；
+- 管理页「设备与服务 → 打开服务」下面显示本机端口、剩余时间与停止按钮；被拒绝的连接会在那里显示最近一次的原因；
+- 安全边界：回环端口不按调用方鉴权，手机上的其他应用也能连它（远端授权仍是本机身份，不会越权到别的设备）；
+- 浏览器地址栏是 `127.0.0.1:<端口>`，`Host` 头不改写：只认自己域名的服务可能拒绝，绝对地址重定向到 `*.internal`
+  时会离开安全上下文。这类服务仍可用 `web.home.internal`（第 10 节）或网页节点（第 11 节）；
+- `tcp` / `vnc` / `rdp` / `ssh` / `udp` 仍返回原来的 `.internal` 地址；网页节点、临时分享、`nexus open`、`nexus connect` 不变。
 
 ## 9. 统一入口、路由与出口
 
@@ -1361,6 +1399,12 @@ nexus iface wlan0 --metered on           # 手动设置：on、off，或 auto �
 
 什么都不用配。在 Linux 和 Android 上可用；两边都要是这个版本。
 
+**测速**（R196）：`nexus speedtest [设备] [--seconds N] [--json]` 经 Nexus 通道向那台设备传真实数据，先测下载、再测上传，
+每个方向默认 4 秒（`--seconds` 只接受 1–10）。省略设备时选在线、往返最小的那台。输出如
+`到 laptop（直连，往返 38 ms）：下载 42.1 Mbit/s，上传 18.3 Mbit/s`；`--json` 给出字节数、毫秒数和 Mbit/s。
+每个方向都由接收方从第一帧到最后一帧计时。会真实消耗流量；一台设备同时只接受一次测速，第二个会被拒绝
+（「正在进行另一次测速」）；对方版本太旧时说明「对方版本太旧，不支持测速」。Android 首页「当前网络」的「测速」按钮做的是同一件事。
+
 ## 16. Android
 
 Android 上是一个应用（`link.bewith.nexus`）：系统的 VPN 是入口，手机上的任何应用都能按名字访问服务
@@ -1396,6 +1440,13 @@ nexus manage hits phone          # 订阅规则命中聚合与最近决策（R19
 管理页的「跨节点管理」支持同一流程。节点往返、路径 RTT、服务建连和 HTTP 首字节时间分别显示。主动探测使用目标已经发布并配置检查的服务。日志可以按级别、模块、时间过滤并跟随后续记录。CLI 可用采样结果的 `next_cursor` 继续读取日志或新连接。
 
 从目标配置开始编辑，保留本次无需修改的字段。应用规则中的 `selector` 可写成 `{"android_package":"com.example.work"}` 或 `{"linux_service":"work.service"}`。对应的 `action` 例如 `{"route":{"Policy":"jp-vps"}}`，其中 `jp-vps` 来自同一份配置的出口策略。Linux 目标的 daemon 可通过 `--managed-service work.service=/run/netns/work` 绑定服务专用的网络命名空间。daemon 需要创建 TUN 的权限，接管前命名空间仅含回环接口。应用观察页可核对可用标识和实际连接。
+
+候选策略的字段名与枚举变体区分大小写：路由写作 `{"matcher":{"Domain":"example.com"},"outbound":{"Exit":"home"}}`（无参数动作直接写字符串 `"Direct"`/`"Reject"`）；应用规则写作 `{"selector":{"android_package":"com.android.chrome"},"action":{"route":{"Exit":"home"}}}` 或 `"bypass_capture"`。改完先在本地校验（不连节点，出错会给修正建议）：
+
+```bash
+nexus policy validate candidate.json
+nexus policy validate candidate.json --json
+```
 
 ```bash
 nexus manage policy phone --json > current.json
@@ -1449,6 +1500,7 @@ nexus manage hits phone                 # 远程看另一台设备的命中（�
 | 设备被 `enroll revoke` 后报 105 | 设备已从名册移除或缓存 `MembershipGrant` 已过期（fail-closed）；需管理员重新批准入网 |
 | 一直走中继、延迟高 | `nexus status <设备>` 看路径；两边都是对称 NAT 时打洞会失败，把中继（锚点）放在离两边近的地方 |
 | 想知道连接走了哪条路 | `nexus path <设备>` |
+| 想知道到某台设备实际能跑多快 | `nexus speedtest <设备>`（会消耗流量） |
 | agent 报「不认识节点」（103） | 凭据里没有这台设备的任何授权 |
 | 访问被拒绝（105） | 看目标设备上的 `nexus audit`：记着主体、能力和资源；给 agent 或通行密钥补授权 |
 | 连服务报 108「本机程序没有在运行」 | 服务所在设备上，发布的端口没有程序在监听 |
@@ -1470,6 +1522,7 @@ nexus manage hits phone                 # 远程看另一台设备的命中（�
 ```sh laptop
 nexus doctor --node laptop
 nexus doctor --events 20
+nexus status --all --revisions     # 连接配置 revision 到位表，滞后设备标 ⚠ revision
 nexus relay ls
 nexus rendezvous ls
 nexus transit status
@@ -1477,6 +1530,8 @@ nexus gateway
 ```
 
 `doctor --node <设备>` 也可以读别的设备（需要管理设备或管理诊断权限）：中继候选分已配置、可拨号、当前活跃和最近失败，到每台设备的路径都给出归因和证据，证据不足时说「证据不足」。
+
+`nexus status --all --revisions` 以本机当前 revision 为基准聚合各设备已应用的连接配置 revision：一致的到位，落后的标 `⚠ revision`（`--json` 里是 `baseline_revision` 与每行的 `revision`）；离线或读不到诊断的设备显示 `-`，不算滞后。不加 `--revisions` 时 `status --all` 不会额外请求远程诊断。
 
 管理设备维护网络的中继和碰头服务候选，修改后由根密钥签名下发给所有设备；`add` 先探测，探测失败的不入池：
 
@@ -1493,7 +1548,15 @@ nexus daemon --serve-relay --relay-bind 0.0.0.0:3340   # 本机提供只准入�
 
 home relay 故障（退出或不通）时设备在 10 秒内换到下一个候选，故障的中继在后台退避探测，恢复后放回。
 
-**转接（Peer Transit）**：直连不通、只能经中继时，常驻程序会在几秒内自动经一台共同在线的设备转接，端到端加密不变，中间的设备只转发密文。默认就开着（R188）：电脑和服务器上的常驻程序都可以承担转接，并在 UDP 34342 开转接数据面（没有 TCP 队头阻塞；公网服务器要在防火墙/安全组放行这个 UDP 端口，`nexus daemon --transit-udp off` 关闭）；手机和网页默认不承担。需要限制或关掉时：
+提供成员中继（`--serve-relay`）的设备运行 `nexus relay ls` 时，末尾（`--json` 的 `member_relay`）会显示本机成员中继的准入统计：已拒绝次数与最近一次拒绝的端点/原因（名册外设备或超过每台设备连接上限）；新增拒绝同时记入连通性事件 `relay.admission.denied`（`nexus doctor --events` 与管理端 events 可见）。
+
+未指定 `--relay-bind` 时，成员中继默认 `0.0.0.0:3340` 若被同机锚点占用，将换到空闲端口（按打印地址 `relay add --served-by` 加入候选池）。显式指定任意地址（包括默认地址）时，端口占用只报错指路，非占用错误原样报告。
+
+设备若配置了下发的自有中继、却改用公共后备中继（例如 win 用上 iroh 官方 EU 中继），会记连通性事件 `relay.unexpected`（Warning）并在切回自有中继时记 `relay.unexpected.recovered`（Info）；`nexus doctor --events` 与管理端 events 可见。纯公共模式（没有自有中继候选）不告警，避免误报。
+
+中继候选里的本机回环地址（`localhost`、`127.0.0.0/8`、`::1`，包括 `--anchor-dev` 自带地址与 `--relay` 回环地址）不会在存在非回环候选时被选为 home relay（R269）；只有回环候选或非回环候选全部被隔离时才保留作最后手段，此时 `nexus relay ls`（`--json` 的 `loopback_home_notice`）与 `nexus doctor`（`relay_home`）会提示外部设备无法经此 home 到达本机，仅本机开发/测试可用。
+
+**转接（Peer Transit）**：当前路径（中继或直连）持续偏慢、且经一台共同在线的设备转接预测明显更快时，常驻程序会自动转接，数据面按实测延迟（带惩罚项、滞回与驻留防抖）在直连/转接之间选更低的，中继明显更快时回退中继（R252；旧路径保留为后备，转接节点掉线立即回退、不断联；手动 `transit connect` 的路由不会被自动回收，`NEXUS_TRANSIT_AUTO=0` 时自动评估与续期都停、已有路由靠授权到期），端到端加密不变，中间的设备只转发密文。默认就开着（R188）：电脑和服务器上的常驻程序都可以承担转接，并在 UDP 34342 开转接数据面（没有 TCP 队头阻塞；公网服务器要在防火墙/安全组放行这个 UDP 端口，`nexus daemon --transit-udp off` 关闭）；手机和网页默认不承担。需要限制或关掉时：
 
 ```sh
 nexus transit enable --max-connections 4 --max-bandwidth 10MB/s   # 在 home 上：设上限

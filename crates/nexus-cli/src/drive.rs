@@ -7,6 +7,10 @@ use serde_json::{json, Value};
 use std::path::Path;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[path = "drive_delivery.rs"]
+mod delivery;
+
 #[derive(Subcommand, Debug)]
 pub enum DriveCmd {
     /// 创建一个空的工作区
@@ -99,6 +103,26 @@ pub enum DriveCmd {
         #[arg(long)]
         json: bool,
     },
+    /// 把指定提交里的工作区目录交付到本地专用目录（Linux）
+    Deliver {
+        /// <工作区>:/<目录>
+        path: String,
+        dest: std::path::PathBuf,
+        /// 要交付的完整提交号
+        #[arg(long)]
+        at: String,
+        /// 现有交付目录对应的完整提交号（增量更新时指定）
+        #[arg(long)]
+        from: Option<String>,
+        /// JSON 文件：按快照相对路径列出可选的 HTTP 或 Workspace 来源
+        #[arg(long)]
+        sources: Option<std::path::PathBuf>,
+        /// 仅对不超过 16 MiB 的相邻 HTTP 候选，最多两路竞速
+        #[arg(long)]
+        race: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// 把工作区（或其中一个目录）挂到一个空目录上（Linux）；在前台运行，fusermount -u 或 Ctrl-C 卸载
     ///
     /// 挂载里的写入只落本机，用 nexus drive commit 提交。
@@ -164,6 +188,62 @@ pub enum DriveCmd {
     /// 提交历史，新的在前
     Log {
         ws: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 改名或移动（同一个工作区里）：目标是非空目录时拒绝
+    ///
+    /// 例：nexus drive mv work:/a.txt work:/b.txt
+    Mv {
+        /// <工作区>:/<路径>
+        from: String,
+        to: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 复制文件或目录（同一个工作区里）：内容按对象共享，复制目录不搬字节
+    ///
+    /// 例：nexus drive cp work:/src work:/src-备份
+    Cp {
+        /// <工作区>:/<路径>
+        from: String,
+        to: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 新建空目录（中间的目录自动建立）
+    ///
+    /// 例：nexus drive mkdir work:/notes/2026/12
+    Mkdir {
+        /// <工作区>:/<路径>
+        path: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 设文件的可执行位（--off 清掉）
+    ///
+    /// 例：nexus drive chmod work:/build.sh --exec
+    Chmod {
+        /// <工作区>:/<路径>
+        path: String,
+        /// 设上可执行位
+        #[arg(long)]
+        exec: bool,
+        /// 清掉可执行位
+        #[arg(long)]
+        off: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 删除工作区的登记（本机）。存储设备上删掉后，网络里也查不到它了；内容对象不回收
+    ///
+    /// 例：nexus drive delete bench
+    Delete {
+        /// 工作区名
+        ws: String,
+        /// 有未提交的改动也删掉
+        #[arg(long)]
+        force: bool,
         #[arg(long)]
         json: bool,
     },
@@ -233,6 +313,25 @@ async fn put<C: Ctl, R: AsyncRead + Unpin>(ctl: &C, path: &str, exec: bool, mut 
 pub(crate) async fn run<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &DriveCmd, ctl: &C, stdin: &mut R, sink: &mut K) -> i32 {
     let (result, json) = match cmd {
         DriveCmd::Cat { path, at, offset, length } => return cat(ctl, path, at.clone(), *offset, *length, sink).await,
+        #[cfg(target_os = "linux")]
+        DriveCmd::Deliver { path, dest, at, from, sources, race, json } => {
+            return match delivery::deliver(ctl, path, dest, at, from.as_deref(), sources.as_deref(), *race).await {
+                Ok(report) => {
+                    let text = if *json {
+                        let mut value = serde_json::to_value(&report).expect("交付报告可序列化");
+                        value["schema"] = json!(JSON_SCHEMA);
+                        doc(value)
+                    } else {
+                        report.summary()
+                    };
+                    sink.out(text.as_bytes());
+                    0
+                }
+                Err(f) => f.report(sink),
+            };
+        }
+        #[cfg(not(target_os = "linux"))]
+        DriveCmd::Deliver { .. } => return fail(sink, crate::EXIT_USAGE, "usage", "目录交付只在 Linux 上运行"),
         DriveCmd::Mount { .. } => return fail(sink, crate::EXIT_USAGE, "usage", "挂载只能在真实设备上运行（Linux）"),
         DriveCmd::Import { dir, dest, json } => match import(ctl, dir, dest).await {
             Ok((files, bytes)) => {
@@ -273,6 +372,13 @@ pub(crate) async fn run<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &DriveCmd, c
             (ask(ctl, DriveRequest::Commit { ws: ws.clone(), message: message.clone() }).await, *json)
         }
         DriveCmd::Log { ws, json } => (ask(ctl, DriveRequest::Log { ws: ws.clone() }).await, *json),
+        DriveCmd::Mv { from, to, json } => (ask(ctl, DriveRequest::Rename { from: from.clone(), to: to.clone() }).await, *json),
+        DriveCmd::Cp { from, to, json } => (ask(ctl, DriveRequest::Copy { from: from.clone(), to: to.clone() }).await, *json),
+        DriveCmd::Mkdir { path, json } => (ask(ctl, DriveRequest::Mkdir { path: path.clone() }).await, *json),
+        DriveCmd::Chmod { path, exec, off, json } => {
+            (ask(ctl, DriveRequest::Chmod { path: path.clone(), exec: *exec && !*off }).await, *json)
+        }
+        DriveCmd::Delete { ws, force, json } => (ask(ctl, DriveRequest::Delete { ws: ws.clone(), force: *force }).await, *json),
         DriveCmd::Record { ws, name, stop, json } => {
             let name = (!stop).then(|| name.clone());
             (ask(ctl, DriveRequest::Record { ws: ws.clone(), name }).await, *json)
@@ -330,6 +436,9 @@ fn render(r: &DriveResponse, json: bool) -> String {
                     let mut v = json!({ "name": e.name, "kind": e.kind, "size": e.size, "exec": e.exec });
                     if let Some(t) = &e.target {
                         v["target"] = json!(t);
+                    }
+                    if let Some(content) = e.content {
+                        v["content"] = json!(nexus_drive_core::Hash(content).to_string());
                     }
                     v
                 })
@@ -440,6 +549,12 @@ fn render(r: &DriveResponse, json: bool) -> String {
                 "total_bytes": w.total_bytes, "local_bytes": w.local_bytes,
             })
         }
+        DriveResponse::Deleted { ws } => {
+            if !json {
+                return format!("已删除工作区 {ws}（内容对象还在对象存储里，暂不回收）\n");
+            }
+            json!({ "deleted": ws })
+        }
         DriveResponse::Log(list) => {
             if !json {
                 return list.iter().map(|c| format!("{}  {:<12} {}\n", &c.commit[..12], c.device, c.message)).collect();
@@ -463,6 +578,7 @@ fn sync_text(r: &nexus_wire::DriveSyncReport) -> String {
         "pulled" => "已取回存储设备上的提交",
         "pushed" => "已推送到存储设备",
         "diverged" => "分叉",
+        "missing" => "存储设备上已经没有这个工作区",
         _ => "存储设备连不上",
     };
     if r.message.is_empty() || r.state == "local" {
@@ -546,4 +662,14 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<std::path::PathBuf>) -> std::io::
         }
     }
     Ok(())
+}
+
+/// Download to the caller's app-private root, never changing the pinned snapshot.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub async fn download_private<C: Ctl>(ctl: &C, root: &Path, job: &str, path: &str, at: &str) -> serde_json::Value {
+    match delivery::private_download(ctl, root, job, path, at).await {
+        Ok(value) => value,
+        Err(Failure::Wire(e)) => json!({"ok": false, "error": e.message}),
+        Err(Failure::Other(_, _, message)) => json!({"ok": false, "error": message}),
+    }
 }

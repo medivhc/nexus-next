@@ -15,6 +15,7 @@ pub mod crypto;
 pub mod enrollment;
 pub mod enrollment_approver;
 pub mod host;
+pub mod job;
 pub mod joincode;
 pub mod path;
 pub mod question;

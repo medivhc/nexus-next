@@ -306,7 +306,7 @@ impl<T: Transport, S: System> Node<T, S> {
         let path = format!("/v1/networks/{}/record", net_hex(roster.root));
         let auth = self.sign_discovery_auth(root, roster.root, "PUT", &path);
         match tokio::time::timeout(
-            REQUEST_TIMEOUT,
+            self.transport.egress_timeout(REQUEST_TIMEOUT),
             self.transport.discovery_publish_record(provider_url, &record, &auth),
         )
         .await
@@ -474,7 +474,7 @@ impl<T: Transport, S: System> Node<T, S> {
         };
 
         let created = match tokio::time::timeout(
-            REQUEST_TIMEOUT,
+            self.transport.egress_timeout(REQUEST_TIMEOUT),
             self.transport.discovery_submit_request(&provider_url, &signed_req),
         )
         .await
@@ -642,7 +642,7 @@ impl<T: Transport, S: System> Node<T, S> {
         );
         let auth = self.sign_discovery_auth(&dev_key, outgoing.network_id, "GET", &path);
         let decision = match tokio::time::timeout(
-            REQUEST_TIMEOUT,
+            self.transport.egress_timeout(REQUEST_TIMEOUT),
             self.transport.discovery_poll_decision(
                 &outgoing.provider_url,
                 outgoing.network_id,
@@ -657,7 +657,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 let request = outgoing.signed_request.as_ref()
                     .ok_or_else(|| err(ErrorCode::Unreachable, error.to_string()))?;
                 match tokio::time::timeout(
-                    REQUEST_TIMEOUT,
+                    self.transport.egress_timeout(REQUEST_TIMEOUT),
                     self.transport.discovery_submit_request(&outgoing.provider_url, request),
                 )
                 .await
@@ -781,7 +781,7 @@ impl<T: Transport, S: System> Node<T, S> {
         let results = futures_util::future::join_all(providers.iter().enumerate().map(|(index, provider)| {
             let auth = self.sign_discovery_auth(root, network_id, "GET", &path);
             async move {
-                let timeout = if index == 0 { REQUEST_TIMEOUT } else { Duration::from_secs(2) };
+                let timeout = self.transport.egress_timeout(if index == 0 { REQUEST_TIMEOUT } else { Duration::from_secs(2) });
                 tokio::time::timeout(timeout, self.transport.discovery_poll_requests(provider, network_id, &auth)).await
             }
         })).await;
@@ -1021,7 +1021,7 @@ impl<T: Transport, S: System> Node<T, S> {
         let path = format!("/v1/networks/{}/requests/{id}/decision", net_hex(network_id));
         let auth = self.sign_discovery_auth(&root, network_id, "POST", &path);
         let result = tokio::time::timeout(
-            REQUEST_TIMEOUT,
+            self.transport.egress_timeout(REQUEST_TIMEOUT),
             self.transport.discovery_deliver_decision(&provider, &delivery.decision, &auth),
         )
         .await

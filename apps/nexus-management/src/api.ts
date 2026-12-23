@@ -744,6 +744,11 @@ type Commands = {
   android_enrollment_notice_enable: { args: { signer: string }; result: { enabled: boolean } };
   android_enrollment_notice_disable: { args: {}; result: { enabled: boolean } };
   android_enrollment_notice_status: { args: {}; result: { enabled: boolean } };
+  android_local_forward_state: { args: {}; result: { forwards: LocalForward[] } };
+  android_local_forward_stop: {
+    args: { device?: string; service?: string };
+    result: { stopped: number; forwards: LocalForward[] };
+  };
   enrollment_approver_inbox: {
     args: { signer: string };
     result: { grant_expires_at: number; pending: { request_id: string; device: string; platform: string; fingerprint: string; expires_at: number }[] };
@@ -983,7 +988,30 @@ export type QuestionReply =
   | { kind: "decline"; note: string };
 
 type Message = { kind: "query" | "open"; request: object; id?: number };
-type OpenResult = { address: string; launched: boolean; note?: string };
+type OpenResult = {
+  address: string;
+  launched: boolean;
+  note?: string;
+  /** R209：Android 上 http 服务映射到本机回环端口时的端口号与到期时间。 */
+  port?: number;
+  expires_at_ms?: number;
+};
+
+/** R209：Android 应用把已发布的 HTTP 服务映射到本机回环端口的一条记录。 */
+export interface LocalForward {
+  device: string;
+  service: string;
+  port: number;
+  address: string;
+  expires_at_ms: number;
+  remaining_secs: number;
+  last_error: string | null;
+}
+
+/** 打包在 Android 应用里的管理页：Android 专属操作只在这里可用。 */
+export function isAndroidApp() {
+  return location.origin === "https://appassets.androidplatform.net";
+}
 
 let androidPort: MessagePort | undefined;
 let nextId = 0;

@@ -9,7 +9,7 @@ use nexus_core_proto::connectivity::{
 };
 use nexus_wire::connectivity::{
     ConnectivityCtl, ConnectivityCtlResponse, ConnectivityDiagnostics, ConnectivityEvent, ConnectivityRequest,
-    ConnectivityResponse, PeerConnectivity, ProbeReport, ProbeStep, ReachabilityView, RelayAddSpec, RelayStatusInfo,
+    ConnectivityResponse, MemberRelayAdmission, PeerConnectivity, ProbeReport, ProbeStep, ReachabilityView, RelayAddSpec, RelayStatusInfo,
     RendezvousAddSpec, RendezvousStatusInfo, TransitReport, TransitSessionInfo,
 };
 use std::collections::{BTreeSet, HashSet, VecDeque};
@@ -56,6 +56,10 @@ pub(crate) struct ConnectivityState {
     peer_paths: HashMap<NodeId, &'static str>,
     transit_denied: u64,
     last_denial: Option<String>,
+    /// 已经记过事件的成员中继准入拒绝次数（R266）。
+    relay_admission_seen: u64,
+    /// 当前 home 落在公共后备中继上的集合（R268/F5）：只在状态变化时告警。
+    unexpected_relay: BTreeSet<String>,
     reachability: Option<SignedReachability>,
     /// 本机经哪台设备转接到哪台设备（发起方）。
     pub routes: HashMap<NodeId, NodeId>,
@@ -150,6 +154,33 @@ fn freshest_connectivity(
         return Err(best.expect("检测到分叉时必有候选").config.revision);
     }
     Ok(best.filter(|b| current.is_none_or(|c| b.config.revision > c.config.revision)))
+}
+
+/// 根轮换时重签连接配置的纯逻辑：内容（候选池、转接策略含 deny 名单）原样保留，
+/// 只换 network_root、递增 revision（不低于已记录的同根冲突修订下限）、
+/// 更新 roster_version 与 issued_at，再以新根签名。
+/// 无配置或旧配置不属于旧根/签名无效时返回 None，不中断轮换。
+fn resign_connectivity(
+    current: Option<&SignedConnectivityConfig>,
+    old_root: &SecretKey,
+    new_root: &SecretKey,
+    roster_version: u64,
+    issued_at: Timestamp,
+    conflict_floor: Option<u64>,
+) -> Result<Option<SignedConnectivityConfig>, WireError> {
+    let Some(current) = current else { return Ok(None) };
+    let Ok(old) = current.verify(&old_root.public()) else { return Ok(None) };
+    let mut config = old.clone();
+    config.revision = config
+        .revision
+        .max(conflict_floor.unwrap_or(0))
+        .checked_add(1)
+        .ok_or_else(|| err(ErrorCode::InvalidInput, "连接配置修订号已到上限"))?;
+    config.network_root = new_root.public();
+    config.roster_version = roster_version;
+    config.issued_at = issued_at;
+    config.validate().map_err(|e| err(ErrorCode::InvalidInput, e.to_string()))?;
+    Ok(Some(config.sign(new_root)))
 }
 
 fn norm_relay_url(u: &str) -> String {
@@ -264,6 +295,9 @@ impl<T: Transport, S: System> Node<T, S> {
             "transit.requested" => "transit.requested",
             "transit.established" => "transit.established",
             "transit.denied" => "transit.denied",
+            "relay.admission.denied" => "relay.admission.denied",
+            "relay.unexpected" => "relay.unexpected",
+            "relay.unexpected.recovered" => "relay.unexpected.recovered",
             "path.changed" => "path.changed",
             "config.applied" => "config.applied",
             "config.revision.conflict" => "config.revision.conflict",
@@ -412,26 +446,40 @@ impl<T: Transport, S: System> Node<T, S> {
         for target in plan.drop {
             self.connectivity.borrow_mut().routes.remove(&target);
         }
-        let dials = plan.dial.into_iter().map(|t| (t, None)).chain(plan.renew.into_iter().map(|(t, via)| (t, Some(via))));
-        let results = join_all(dials.map(|(target, via)| async move { (target, via, self.transit_to(target, via).await) })).await;
+        // R252：评估与续期并行；评估收益不达标不拨号、进冷却，拨号失败进退避，
+        // 两者都不触碰现有连接（选路是优化层，不是依赖层）。
+        let evals = plan.evaluate.into_iter().map(|(t, rtt)| async move {
+            (t, rtt, self.transit_auto_evaluate(t, rtt).await)
+        });
+        let renews = plan.renew.into_iter().map(|(t, via)| async move {
+            (t, self.transit_to(t, Some(via)).await)
+        });
+        let (eval_results, renew_results) = tokio::join!(join_all(evals), join_all(renews));
         let now = self.system.now().0;
-        for (target, via, result) in results {
-            match (result, via) {
+        for (target, current_rtt, result) in eval_results {
+            match result {
                 // 成功时 transit_to 已记下授权与路由。
-                (Ok(_), _) => {}
-                (Err(_), None) => {
+                Ok(true) => {}
+                Ok(false) => {
+                    let mut st = self.connectivity.borrow_mut();
+                    let settings = st.auto_settings;
+                    st.auto.evaluated_no_benefit(now, &settings, target, current_rtt);
+                }
+                Err(_) => {
                     let mut st = self.connectivity.borrow_mut();
                     let settings = st.auto_settings;
                     st.auto.dial_failed(now, &settings, target);
                 }
-                (Err(e), Some(_)) => {
-                    {
-                        let mut st = self.connectivity.borrow_mut();
-                        st.auto.renew_failed(target);
-                        st.routes.remove(&target);
-                    }
-                    self.record_connectivity_event("transit.denied", Some(target), Some("transit"), None, "renew_failed", Some(e.message.clone()));
+            }
+        }
+        for (target, result) in renew_results {
+            if let Err(e) = result {
+                {
+                    let mut st = self.connectivity.borrow_mut();
+                    st.auto.renew_failed(target);
+                    st.routes.remove(&target);
                 }
+                self.record_connectivity_event("transit.denied", Some(target), Some("transit"), None, "renew_failed", Some(e.message.clone()));
             }
         }
     }
@@ -510,6 +558,14 @@ impl<T: Transport, S: System> Node<T, S> {
         for e in self.transport.take_events() {
             self.record_connectivity_event(e.kind, e.node, e.path, e.candidate, e.result, e.detail);
         }
+        let admission = self.transport.member_relay_admission();
+        let admission_detail = {
+            let mut st = self.connectivity.borrow_mut();
+            new_relay_admission_detail(&mut st.relay_admission_seen, &admission)
+        };
+        if let Some(detail) = admission_detail {
+            self.record_connectivity_event("relay.admission.denied", None, Some("relay"), None, "denied", Some(detail));
+        }
         let runtime = self.transport.relay_runtime();
         let home: BTreeSet<String> = runtime.iter().filter(|r| r.home && r.connected).map(|r| r.url.clone()).collect();
         let unhealthy: BTreeSet<String> = runtime.iter().filter(|r| r.last_error.is_some() && !r.connected).map(|r| r.url.clone()).collect();
@@ -517,6 +573,30 @@ impl<T: Transport, S: System> Node<T, S> {
             let st = self.connectivity.borrow();
             (st.home.clone(), st.unhealthy.clone())
         };
+        // R268 / F5: 存在自有中继池却用了公共后备中继（如 win 用上 EU 公共中继）→ 显式告警。
+        let unexpected_relay = unexpected_home_relays(&runtime);
+        let old_unexpected_relay = self.connectivity.borrow().unexpected_relay.clone();
+        for url in unexpected_relay.difference(&old_unexpected_relay) {
+            self.record_connectivity_event(
+                "relay.unexpected",
+                None,
+                Some("relay"),
+                Some(url.clone()),
+                "unexpected",
+                Some("当前 home 是公共后备中继，不在下发的自有中继池里；请检查私有中继健康或连接配置下发".into()),
+            );
+        }
+        for url in old_unexpected_relay.difference(&unexpected_relay) {
+            self.record_connectivity_event(
+                "relay.unexpected.recovered",
+                None,
+                Some("relay"),
+                Some(url.clone()),
+                "recovered",
+                None,
+            );
+        }
+        self.connectivity.borrow_mut().unexpected_relay = unexpected_relay;
         let home_changed = home != old_home && !home.is_empty() && !old_home.is_empty();
         if home != old_home && !home.is_empty() {
             self.record_connectivity_event(
@@ -589,6 +669,27 @@ impl<T: Transport, S: System> Node<T, S> {
         Ok(())
     }
 
+    /// 根轮换（R75）时把现有连接配置内容原样以新根重签（R126）：
+    /// 配置由根签名，换根后旧签名失效；不重签的话全网会静默回落默认策略，
+    /// 管理员显式设的 transit disabled/deny 名单会被默认策略翻转。
+    /// 本机没有配置、或存的配置不属于旧根/签名无效时返回 None：
+    /// 不凭空签发、不中断轮换，保持回落默认的现状。
+    pub(crate) fn resign_connectivity_for_rotation(
+        &self,
+        old_root: &SecretKey,
+        new_root: &SecretKey,
+        roster_version: u64,
+    ) -> Result<Option<SignedConnectivityConfig>, WireError> {
+        resign_connectivity(
+            self.signed_connectivity().as_ref(),
+            old_root,
+            new_root,
+            roster_version,
+            self.system.now(),
+            self.conflicting_config_revision(old_root.public()),
+        )
+    }
+
     /// 管理设备：在当前配置上修改并签发新版本，推送给各设备。
     async fn issue_connectivity(
         &self,
@@ -624,7 +725,7 @@ impl<T: Transport, S: System> Node<T, S> {
         }
     }
 
-    async fn broadcast_connectivity(&self) -> (u32, Vec<String>) {
+    pub(crate) async fn broadcast_connectivity(&self) -> (u32, Vec<String>) {
         let Some(roster) = self.roster() else { return (0, vec![]) };
         let targets: Vec<Device> = roster.devices.into_iter().filter(|d| d.node_id != self.me()).collect();
         let results = join_all(targets.iter().map(|d| async move {
@@ -757,7 +858,7 @@ impl<T: Transport, S: System> Node<T, S> {
         self.transport.add_hint(peer, &code.addr);
         let short_code_error = match short {
             None => None,
-            Some((seed, sealed)) => match tokio::time::timeout(REQUEST_TIMEOUT, self.transport.rendezvous_put(seed, sealed)).await {
+            Some((seed, sealed)) => match tokio::time::timeout(self.transport.egress_timeout(REQUEST_TIMEOUT), self.transport.rendezvous_put(seed, sealed)).await {
                 Ok(Ok(())) => None,
                 Ok(Err(e)) => Some(format!("网关连不上碰头服务：{e}")),
                 Err(_) => Some("网关连接碰头服务超时".to_string()),
@@ -993,12 +1094,75 @@ impl<T: Transport, S: System> Node<T, S> {
         }
         let candidates: Vec<NodeId> = match via {
             Some(v) => vec![v],
-            None => self.transit_candidates(target, &roster, &root).await,
+            None => self
+                .transit_candidates(target, &roster, &root)
+                .await
+                .into_iter()
+                .map(|(n, _)| n)
+                .collect(),
         };
+        self.transit_dial_candidates(target, candidates, via.is_none(), &root).await.map(|(via, _)| via)
+    }
+
+    /// R252 自动选路评估：查候选预测往返，只对收益达标的候选拨号（按预测升序）。
+    /// 返回 `Ok(true)` 已拨通、`Ok(false)` 无达标候选（不拨号、保持当前路径）。
+    async fn transit_auto_evaluate(
+        &self,
+        target: NodeId,
+        current_rtt: Option<u32>,
+    ) -> Result<bool, WireError> {
+        let roster = self.roster().ok_or_else(|| err(ErrorCode::InvalidState, "本机还没有加入任何网络"))?;
+        let root = self.trust.borrow().root.ok_or_else(|| err(ErrorCode::InvalidState, "本机没有根"))?;
+        if let Some(cfg) = self.connectivity_config() {
+            if !cfg.transit_policy.requests_allowed {
+                return Ok(false);
+            }
+        }
+        let settings = self.connectivity.borrow().auto_settings;
+        let ranked: Vec<(NodeId, Option<u32>)> = self
+            .transit_candidates(target, &roster, &root)
+            .await
+            .into_iter()
+            .filter(|(_, predicted)| {
+                crate::transit_auto::predicted_benefit_ok(&settings, current_rtt, *predicted)
+            })
+            .collect();
+        if ranked.is_empty() {
+            return Ok(false);
+        }
+        let predicted_of: std::collections::HashMap<NodeId, Option<u32>> =
+            ranked.iter().copied().collect();
+        let candidates: Vec<NodeId> = ranked.into_iter().map(|(n, _)| n).collect();
+        let (via, udp) = self.transit_dial_candidates(target, candidates, true, &root).await?;
+        // R252：收益门按 UDP 数据面预测；实际只通可靠流时带 +50ms 选择器
+        // 惩罚复核，复核不达标说明这条路径对当前路径选不上——回收本机
+        // 路由记录并按无收益冷却，避免周期性重拨同一候选（via 名额靠
+        // 授权 TTL 释放，路径留在连接里作后备、不断联）。
+        if !udp {
+            let predicted = predicted_of.get(&via).copied().flatten().map(|p| p.saturating_add(50));
+            if !crate::transit_auto::predicted_benefit_ok(&settings, current_rtt, predicted) {
+                let mut st = self.connectivity.borrow_mut();
+                st.routes.remove(&target);
+                st.auto.renew_failed(target);
+                return Ok(false);
+            }
+        }
+        self.connectivity.borrow_mut().auto.mark_auto(target);
+        Ok(true)
+    }
+
+    /// 按序向候选转接节点申请授权并把转接路径加入已有连接（make-before-break：
+    /// 只加路径、从不先删旧路径；全部失败时现有连接不受影响）。
+    async fn transit_dial_candidates(
+        &self,
+        target: NodeId,
+        candidates: Vec<NodeId>,
+        auto: bool,
+        root: &PublicKey,
+    ) -> Result<(NodeId, bool), WireError> {
         if candidates.is_empty() {
             return Err(err(ErrorCode::Unreachable, "没有可以承担转接、且当前连着目标的共同邻居（可达性通告为空或已过期）"));
         }
-        let auto = via.is_none();
         let count = candidates.len();
         let mut last = None;
         // R188：自动选时，拿到授权但转接 UDP 没打通（例如转接节点在 NAT 后面）的先记下，继续试后面的候选；
@@ -1011,7 +1175,7 @@ impl<T: Transport, S: System> Node<T, S> {
             match resp {
                 Ok(Ok((Response::Connectivity(ConnectivityResponse::TransitGranted { capability }), _))) => {
                     let now = self.system.now();
-                    let granted_ttl = match capability.verify(&root, now) {
+                    let granted_ttl = match capability.verify(root, now) {
                         Ok(c) if c.transit == b && c.target == target && c.requester == self.me() => c.not_after.millis_since(c.issued_at),
                         Ok(_) => {
                             last = Some(err(ErrorCode::Denied, "转接凭证与请求不符"));
@@ -1032,7 +1196,7 @@ impl<T: Transport, S: System> Node<T, S> {
                         continue;
                     }
                     self.transit_established(target, b, granted_ttl, udp);
-                    return Ok(b);
+                    return Ok((b, udp));
                 }
                 Ok(Ok((Response::Error(e), _))) => last = Some(e),
                 Ok(Ok((other, _))) => last = Some(internal(format!("转接节点的回应无法理解：{other:?}"))),
@@ -1042,7 +1206,7 @@ impl<T: Transport, S: System> Node<T, S> {
         }
         if let Some((b, granted_ttl)) = fallback {
             self.transit_established(target, b, granted_ttl, false);
-            return Ok(b);
+            return Ok((b, false));
         }
         let e = last.unwrap_or_else(|| err(ErrorCode::Unreachable, "转接失败"));
         self.record_connectivity_event("transit.denied", Some(target), Some("transit"), None, "denied", Some(e.message.clone()));
@@ -1061,7 +1225,7 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     /// 自动选转接节点：向在线的其他设备查询与目标相关的可达性通告，验证签名和有效期。
-    async fn transit_candidates(&self, target: NodeId, roster: &Roster, root: &PublicKey) -> Vec<NodeId> {
+    async fn transit_candidates(&self, target: NodeId, roster: &Roster, root: &PublicKey) -> Vec<(NodeId, Option<u32>)> {
         let others: Vec<NodeId> = roster.devices.iter().map(|d| d.node_id).filter(|n| *n != self.me() && *n != target).collect();
         let results = join_all(others.iter().map(|b| async move {
             let body = Request::Connectivity(ConnectivityRequest::Reachability { target: Some(target) });
@@ -1409,6 +1573,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 ok(ConnectivityCtlResponse::Changed { revision, pushed, unreachable, probe: None })
             }
             ConnectivityCtl::RelayList => ok(ConnectivityCtlResponse::Relays(self.relay_status_list())),
+            ConnectivityCtl::MemberRelayStatus => ok(ConnectivityCtlResponse::MemberRelay(self.transport.member_relay_admission())),
             ConnectivityCtl::RelayProbe { target } => {
                 let cfg = self.connectivity_config();
                 let cand = cfg.as_ref().and_then(|c| c.relay(&target).cloned());
@@ -1676,6 +1841,19 @@ pub(crate) fn relay_dialable(c: &RelayCandidate, local_v4: &[[u8; 4]]) -> Option
     None
 }
 
+/// 成员中继准入拒绝有新增时返回事件 detail（R266，F6③）。`seen` 记录上次的拒绝次数。
+fn new_relay_admission_detail(seen: &mut u64, admission: &MemberRelayAdmission) -> Option<String> {
+    if admission.denied <= *seen {
+        return None;
+    }
+    let delta = admission.denied - *seen;
+    *seen = admission.denied;
+    Some(match &admission.last_denied {
+        Some(last) => format!("本机成员中继拒绝 {delta} 次，最近：{last}"),
+        None => format!("本机成员中继拒绝 {delta} 次"),
+    })
+}
+
 #[allow(dead_code)]
 fn _assert_servers(_: TransitServers) {}
 
@@ -1746,6 +1924,72 @@ mod tests {
         assert_eq!(freshest_connectivity(Some(&current), [a, b, resolved.clone()], &root.public()), Ok(Some(resolved)));
     }
 
+    // covers: R75, R126
+    #[test]
+    fn rotation_resigns_connectivity_content_under_new_root() {
+        let old_root = SecretKey::from_seed([41; 32]);
+        let new_root = SecretKey::from_seed([42; 32]);
+        let denied = NodeId([7; 32]);
+        let mut config = ConnectivityConfig::empty(old_root.public(), 3, Timestamp(10));
+        config.revision = 4;
+        config.relay_candidates.push(RelayCandidate {
+            id: "keep-relay".into(),
+            url: "https://relay-keep.example.net".into(),
+            region: Some("sh".into()),
+            scope: RelayScope::Wan,
+            insecure: false,
+            priority: 50,
+            capabilities: vec![RelayCapability::Forward],
+            served_by: None,
+            lan_prefix: None,
+        });
+        config.rendezvous_candidates.push(RendezvousCandidate {
+            id: "keep-pkarr".into(),
+            url: "https://pkarr-keep.example.net".into(),
+            region: None,
+            priority: 0,
+            insecure: false,
+        });
+        config.transit_policy = TransitPolicy { requests_allowed: true, servers: TransitServers::Disabled, denied_servers: vec![denied] };
+        let signed = config.clone().sign(&old_root);
+
+        let resigned = resign_connectivity(Some(&signed), &old_root, &new_root, 9, Timestamp(20), None)
+            .expect("重签不应报错")
+            .expect("有旧根验证通过的配置时应重签");
+        let verified = resigned.verify(&new_root.public()).expect("重签后应属新根");
+        assert_eq!(verified.revision, 5);
+        assert_eq!(verified.network_root, new_root.public());
+        assert_eq!(verified.roster_version, 9);
+        assert_eq!(verified.issued_at, Timestamp(20));
+        assert_eq!(verified.relay_candidates, config.relay_candidates);
+        assert_eq!(verified.rendezvous_candidates, config.rendezvous_candidates);
+        assert_eq!(verified.transit_policy, config.transit_policy);
+        assert!(!verified.transit_policy.server_authorized(denied), "显式 disabled/deny 不得被默认策略翻转");
+        assert!(resigned.verify(&old_root.public()).is_err(), "重签后不应再属旧根");
+
+        // 已记录的同根冲突修订是下限：新修订必须越过它。
+        let resigned = resign_connectivity(Some(&signed), &old_root, &new_root, 9, Timestamp(20), Some(7))
+            .expect("重签不应报错")
+            .expect("应重签");
+        assert_eq!(resigned.config.revision, 8);
+    }
+
+    // covers: R75, R126
+    #[test]
+    fn rotation_without_valid_connectivity_issues_none() {
+        let old_root = SecretKey::from_seed([41; 32]);
+        let new_root = SecretKey::from_seed([42; 32]);
+        // 没有配置：不凭空签发。
+        assert_eq!(resign_connectivity(None, &old_root, &new_root, 9, Timestamp(20), None).expect("不应报错"), None);
+        // 配置不属于旧根：不重签、不中断轮换。
+        let foreign = signed_config(&new_root, 4, 10);
+        assert_eq!(resign_connectivity(Some(&foreign), &old_root, &new_root, 9, Timestamp(20), None).expect("不应报错"), None);
+        // 签名被篡改：同上。
+        let mut forged = signed_config(&old_root, 4, 10);
+        forged.config.revision = 100;
+        assert_eq!(resign_connectivity(Some(&forged), &old_root, &new_root, 9, Timestamp(20), None).expect("不应报错"), None);
+    }
+
     #[test]
     fn candidate_ids_derive_from_the_host() {
         assert_eq!(candidate_id("https://relay.example.com:8443"), "relay-example-com");
@@ -1806,5 +2050,81 @@ mod tests {
         let merged = merge_relay_status(Vec::new(), &[runtime("https://signal.example/", true, Some(0))], None, &probes);
         assert_eq!(merged.len(), 1);
         assert_eq!((merged[0].priority, merged[0].source.as_str()), (0, "cli"));
+    }
+}
+
+/// R268 / F5: 找出"非预期中继 home" —— 存在自有中继候选（启动参数/锚点或配置池），
+/// 但 home 却落在公共后备中继（iroh 官方 EU/NA/AP）上。纯公共模式（没有自有候选）
+/// 不告警，避免把正常部署误判为异常。只依赖传输层上报的 `fallback` 标记，不解析 URL。
+fn unexpected_home_relays(runtime: &[nexus_fabric::RelayRuntime]) -> BTreeSet<String> {
+    let has_own = runtime.iter().any(|r| !r.fallback && (r.fixed || r.priority.is_some()));
+    if !has_own {
+        return BTreeSet::new();
+    }
+    runtime.iter().filter(|r| r.home && r.fallback).map(|r| r.url.clone()).collect()
+}
+
+#[cfg(test)]
+mod relay_admission_tests {
+    use super::*;
+
+    // covers: R266
+    #[test]
+    fn admission_denials_emit_once_per_new_rejection() {
+        let mut seen = 0;
+        let first = MemberRelayAdmission {
+            serving: true,
+            denied: 2,
+            last_denied: Some("abcd1234：不是本网络名册里的设备：成员中继不提供匿名转发".into()),
+        };
+        let detail = new_relay_admission_detail(&mut seen, &first).expect("新增拒绝应产生事件");
+        assert!(detail.contains("拒绝 2 次") && detail.contains("不是本网络名册里的设备"), "{detail}");
+        assert_eq!(seen, 2);
+        assert!(new_relay_admission_detail(&mut seen, &first).is_none(), "没有新增不应重复记事件");
+        let second = MemberRelayAdmission {
+            serving: true,
+            denied: 3,
+            last_denied: Some("abcd1234：超过每台设备 8 条中继连接的上限".into()),
+        };
+        let detail = new_relay_admission_detail(&mut seen, &second).expect("第二次新增应产生事件");
+        assert!(detail.contains("拒绝 1 次") && detail.contains("中继连接的上限"), "{detail}");
+        assert_eq!(seen, 3);
+    }
+}
+
+#[cfg(test)]
+mod unexpected_relay_tests {
+    // covers: R268
+    use super::*;
+
+    fn rt(url: &str, home: bool, fallback: bool, own: bool) -> nexus_fabric::RelayRuntime {
+        nexus_fabric::RelayRuntime {
+            url: url.into(),
+            home,
+            connected: true,
+            fallback,
+            fixed: own,
+            priority: own.then_some(0),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn unexpected_relay_detection() {
+        let own = rt("https://own.example/", false, false, true);
+        let public_home = rt("https://euw1.relay.iroh.network/", true, true, false);
+        // home 在公共后备中继，且存在自有池 → 告警
+        assert_eq!(
+            unexpected_home_relays(&[own.clone(), public_home.clone()]),
+            BTreeSet::from(["https://euw1.relay.iroh.network/".to_string()])
+        );
+        // home 在自有中继 → 无告警
+        let own_home = rt("https://own.example/", true, false, true);
+        assert!(unexpected_home_relays(&[own_home]).is_empty());
+        // 纯公共模式（无自有池）→ 不误报
+        assert!(unexpected_home_relays(&[public_home]).is_empty());
+        // 公共中继非 home → 无告警
+        let public_idle = rt("https://euw1.relay.iroh.network/", false, true, false);
+        assert!(unexpected_home_relays(&[own, public_idle]).is_empty());
     }
 }

@@ -13,6 +13,10 @@ on:
       - 'android/tests/link/bewith/nexus/DiagReportTest.java'
       - 'android/src/link/bewith/nexus/RelayChoice.java'
       - 'android/tests/link/bewith/nexus/RelayChoiceTest.java'
+      - 'android/src/link/bewith/nexus/SpeedPanel.java'
+      - 'android/tests/link/bewith/nexus/SpeedPanelTest.java'
+      - 'android/src/link/bewith/nexus/WorkspaceDownloadJob.java'
+      - 'android/tests/link/bewith/nexus/WorkspaceDownloadJobTest.java'
       - '.github/workflows/android-network-profiles.yml'
 
 permissions:
@@ -61,3 +65,17 @@ jobs:
           trap 'rm -rf -- "$dir"' EXIT
           javac -d "$dir" android/src/link/bewith/nexus/RelayChoice.java android/tests/link/bewith/nexus/RelayChoiceTest.java
           java -cp "$dir" link.bewith.nexus.RelayChoiceTest
+      - name: Home measurement panel logic (R196)
+        run: |
+          set -euo pipefail
+          dir=$(mktemp -d)
+          trap 'rm -rf -- "$dir"' EXIT
+          javac -d "$dir" android/src/link/bewith/nexus/SpeedPanel.java android/tests/link/bewith/nexus/SpeedPanelTest.java
+          java -cp "$dir" link.bewith.nexus.SpeedPanelTest
+      - name: Workspace download job state (R272)
+        run: |
+          set -euo pipefail
+          dir=$(mktemp -d)
+          trap 'rm -rf -- "$dir"' EXIT
+          javac -d "$dir" android/src/link/bewith/nexus/WorkspaceDownloadJob.java android/tests/link/bewith/nexus/WorkspaceDownloadJobTest.java
+          java -cp "$dir" link.bewith.nexus.WorkspaceDownloadJobTest

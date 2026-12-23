@@ -3152,8 +3152,10 @@ async fn fetch_url(initial: &str, user_agent: &str) -> Result<Vec<u8>, String> {
             .body(Full::new(Bytes::new()))
             .map_err(|e| format!("构造订阅请求失败：{e}"))?;
 
-        let (status, headers, body) = tokio::time::timeout(FETCH_TIMEOUT, async {
-            let stream = TcpStream::connect((host.as_str(), port))
+        let proxy = nexus_fabric_iroh::egress_proxy::global().map_err(|e| e.to_string())?;
+        let budget = nexus_fabric_iroh::egress_proxy::request_timeout(proxy.as_ref(), FETCH_TIMEOUT);
+        let (status, headers, body) = tokio::time::timeout(budget, async {
+            let stream = nexus_fabric_iroh::egress_proxy::connect(proxy.as_ref(), &host, port)
                 .await
                 .map_err(|e| format!("连接订阅服务器失败：{e}"))?;
             if current.scheme() == "http" {
@@ -3208,7 +3210,7 @@ async fn fetch_url(initial: &str, user_agent: &str) -> Result<Vec<u8>, String> {
     Err("订阅重定向次数过多".into())
 }
 
-fn webpki_tls_config() -> Result<rustls::ClientConfig, String> {
+pub(crate) fn webpki_tls_config() -> Result<rustls::ClientConfig, String> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
@@ -3222,7 +3224,7 @@ fn webpki_tls_config() -> Result<rustls::ClientConfig, String> {
     Ok(cfg)
 }
 
-async fn exchange_http1<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+pub(crate) async fn exchange_http1<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     stream: S,
     request: Request<Full<Bytes>>,
     max_bytes: usize,

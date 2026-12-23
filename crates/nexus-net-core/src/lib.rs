@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod app_policy;
+pub mod deep_link;
 pub mod app_route;
 pub mod diag;
 pub mod dns_policy;
@@ -14,6 +15,7 @@ pub mod policy;
 pub mod port_group;
 pub mod power;
 pub mod proxy_engine;
+pub mod route_optimizer;
 pub mod rfb;
 pub mod ssh_hostkey;
 pub mod ws;

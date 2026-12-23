@@ -1,0 +1,53 @@
+# 统一异步任务（R261）
+
+## 目标
+
+把“异步调用”做成 Nexus 的一等能力：调用方提交任务后立即拿到 `job_id`，目标设备上的 worker 领取并执行，调用方随时查询状态、取结果或取消。连接断开、常驻程序重启、Nexus 中继重连都不影响任务。
+
+## 行为
+
+### 任务模型与状态机
+
+- 任务记录包含：`id`、`capability`、`owner`、`status`、`input`、`result`、`error`、`idempotency_key`、`worker`、`lease_until`、`attempts`、创建/更新/过期时间。
+- 状态：`queued → running → succeeded | failed | canceled | expired`；进入终态后不再改变。
+- 任务输入与结果各不超过 256 KiB；更大的内容应放 Drive/CAS，任务里只放引用。
+- 默认有效期 24 小时，范围 1 秒到 7 天；到期未结束的任务变为 `expired`。
+- 同一调用方、同一能力、同一幂等键重复提交返回原任务。
+
+### 执行模型
+
+- 目标设备上的 worker 用 `nexus job work <能力> -- <命令...>` 领取任务；任务输入从标准输入传入，命令标准输出作为任务结果，`NEXUS_JOB_ID` / `NEXUS_JOB_CAPABILITY` 通过环境变量传入。
+- worker 领取任务时获得租约（默认 60 秒）；租约过期自动重新入队，最多领取 3 次，超过后失败。
+- worker 报告可重试失败且未超过次数时重新入队；不可重试或超过次数时变为 `failed`。
+- 任务簿持久化在数据目录的 `jobs-v1` 键里，常驻程序重启后仍在；最多保留 1024 条，超出时先清理最旧的已结束任务。
+
+### 权限与审计
+
+- 提交任务复用 `svc.connect@<设备>/svc/<能力>` 授权；查询、取结果、取消和列出按调用方身份隔离：远端设备与 agent 只能访问自己的任务，本机普通用户可管理本机全部任务。
+- worker 的领取/完成/失败只经本机控制通道，agent 凭据不能调用；远端节点没有对应请求。
+- 提交、读取、取消、列出写入审计（能力 `job.submit` / `job.read` / `job.cancel` / `job.list`，资源含 `job_id`）。
+
+### 入口
+
+- CLI：
+  - `nexus job submit <设备>/<能力> [--input 文本 | --input-file 文件] [--idempotency-key 键] [--ttl 24h] [--wait] [--json]`
+  - `nexus job status <job_id> [--node 设备] [--json]`
+  - `nexus job result <job_id> [--node 设备] [--out 文件] [--json]`
+  - `nexus job cancel <job_id> [--node 设备] [--json]`
+  - `nexus job ls [--node 设备] [--capability 能力] [--json]`
+  - `nexus job work <能力> [--worker 名称] [--lease 60s] [--once] -- <命令...>`
+- MCP：`nexus_job_submit`、`nexus_job_status`、`nexus_job_result`、`nexus_job_cancel`、`nexus_job_ls`。
+- 节点间协议 19.31 新增 `JobSubmit` / `JobStatus` / `JobResult` / `JobCancel` / `JobList`，回应 `Job` / `JobResult` / `Jobs`；追加在末尾，旧版本回应“版本较旧”。
+
+## 验收
+
+| 编号 | 场景 | 期望 | 证据 |
+| --- | --- | --- | --- |
+| FP-R261-01 | 提交任务、worker 领取、完成 | 状态按 `queued → running → succeeded` 变化，结果可取 | `nexus-core-proto` 单测 `job_lifecycle_claim_complete` |
+| FP-R261-02 | 租约过期 | 未超过 3 次时重新排队，第 3 次后失败为 `lease_expired` | 单测 `job_lease_expiry_requeues_then_fails` |
+| FP-R261-03 | worker 报告可重试/不可重试失败 | 可重试重新排队，不可重试直接失败 | 单测 `job_retryable_failure_requeues_until_limit` |
+| FP-R261-04 | 非当前 worker 完成任务 | 拒绝，任务保持运行 | 单测 `job_wrong_worker_cannot_complete` |
+| FP-R261-05 | 任务过期、超限输入、非法有效期 | 过期变为 `expired`；非法输入被拒绝 | 单测 `job_expires_and_rejects_bad_input` |
+| FP-R261-06 | 协议兼容 | 19.31 新消息编码固定，旧消息编码不变 | `cargo test -p nexus-wire --test compat`（fixtures/19.31.txt） |
+| FP-R261-07 | 真实常驻程序 + 本地 worker | 提交、领取、完成、取结果闭环 | 沙盒实测 `PASS`（临时数据目录启动 `nexus daemon --local-only`，提交 `echo` 任务、`nexus job work echo --once -- cat`、`job status/result/ls` 均符合预期）；真机与跨节点 `NOT_RUN` |
+| FP-R261-08 | 网页节点构建 | 新变体都是 `cfg(not(wasm32))`，网页节点不受影响 | `bash tools/build-web.sh --check` 在本环境 `BLOCKED`（未安装 `wasm32-unknown-unknown`）；未执行 |

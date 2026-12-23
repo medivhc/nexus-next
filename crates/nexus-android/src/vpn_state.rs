@@ -110,6 +110,8 @@ pub struct Peer {
     pub online: bool,
     /// 在线时的路径；还不知道时为 `None`。
     pub path: Option<nexus_core_proto::PathKind>,
+    /// 在线时探测到的往返时间（R196）。
+    pub rtt_ms: Option<u64>,
 }
 
 /// 由本机 `Status` 与（可能超时的）`List` 结果得出核心事实：入网与否只看本机；
@@ -171,6 +173,7 @@ pub fn core_from_entries(entries: &[nexus_wire::ListEntry]) -> Core {
             name: e.report.name.clone(),
             online: e.report.online,
             path: if e.report.online { e.report.path } else { None },
+            rtt_ms: if e.report.online { e.report.rtt_ms } else { None },
         });
         if !e.report.online {
             continue;
@@ -305,6 +308,59 @@ pub struct StatusView {
     pub relay: u32,
     /// 本机身份已不被网络认可（R181）：外壳据此显示「离开并重新加入」。
     pub evicted: bool,
+    /// 首页测量面板的延迟（R196）。
+    pub latency: Latency,
+}
+
+/// 首页「当前网络」的延迟（R196）：到在线、往返最小的其他设备的节点往返。没测到时不给数字。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Latency {
+    /// `path` 是给人看的「直连」「中继」，不知道时为空。
+    Measured { ms: u64, device: String, path: Option<&'static str> },
+    /// 已入网，但设备列表这次没等到，或在线设备还没有往返时间：「检查中…」。
+    Pending,
+    /// 已入网，没有在线的其他设备。
+    NoPeer,
+    /// VPN 在跑，但本机还没有加入网络：「未入网」。
+    NotJoined,
+    /// VPN 没在跑、在连接/重连。
+    Disconnected,
+}
+
+/// 由状态与核心事实得出延迟（R196）。选设备的规则与 [`nexus_wire::lowest_rtt_peer`] 相同：
+/// 在线、有往返时间的设备里往返最小的，相同时按名字。
+pub fn latency(state: State, core: &Core) -> Latency {
+    if state == State::NotJoined || (state == State::Connected && matches!(core, Core::NotJoined)) {
+        return Latency::NotJoined;
+    }
+    if state != State::Connected {
+        return Latency::Disconnected;
+    }
+    let peers = match core {
+        Core::Joined { peers, .. } => peers,
+        Core::JoinedPending => return Latency::Pending,
+        _ => return Latency::Disconnected,
+    };
+    if !peers.iter().any(|p| p.online) {
+        return Latency::NoPeer;
+    }
+    let best = peers
+        .iter()
+        .filter(|p| p.online)
+        .filter_map(|p| p.rtt_ms.map(|ms| (ms, p)))
+        .min_by(|(a, pa), (b, pb)| a.cmp(b).then_with(|| pa.name.cmp(&pb.name)));
+    match best {
+        Some((ms, p)) => Latency::Measured {
+            ms,
+            device: p.name.clone(),
+            path: p.path.map(|k| match k {
+                nexus_core_proto::PathKind::Direct => "直连",
+                nexus_core_proto::PathKind::Relay => "中继",
+            }),
+        },
+        None => Latency::Pending,
+    }
 }
 
 /// 折叠时最多点名几台在线设备，展开后最多列几台。
@@ -511,6 +567,7 @@ pub fn view_with_proxy(facts: &ShellFacts, runtime: &Runtime, core: &Core, proxy
         direct,
         relay,
         evicted: matches!(core, Core::Evicted { .. }),
+        latency: latency(state, core),
     }
 }
 
@@ -616,7 +673,7 @@ mod tests {
     }
 
     fn peer(name: &str, online: bool, path: Option<PathKind>) -> Peer {
-        Peer { name: name.into(), online, path }
+        Peer { name: name.into(), online, path, rtt_ms: None }
     }
 
     fn entry(name: &str, is_self: bool, online: bool, path: Option<PathKind>, role: Option<DeviceRole>) -> ListEntry {
@@ -1046,5 +1103,60 @@ mod tests {
         assert!(matches!(core_from_status(&me.report, Some(&list)), Core::Joined { online: 1, relay: 1, .. }));
         let left = [entry("phone", true, true, None, None)];
         assert_eq!(core_from_status(&me.report, Some(&left)), Core::NotJoined);
+    }
+
+    fn timed(name: &str, online: bool, path: Option<PathKind>, rtt: Option<u64>) -> ListEntry {
+        let mut e = entry(name, false, online, path, Some(DeviceRole::Member));
+        e.report.rtt_ms = rtt;
+        e
+    }
+
+    // covers: R196
+    // FP-R196-01：选在线、往返最小的设备，与 `lowest_rtt_peer` 同一规则。
+    #[test]
+    fn latency_is_the_lowest_rtt_online_peer() {
+        let entries = vec![
+            entry("phone", true, true, None, Some(DeviceRole::Member)),
+            timed("a", true, Some(PathKind::Relay), Some(80)),
+            timed("b", true, Some(PathKind::Direct), Some(30)),
+            timed("c", false, None, Some(5)),
+            timed("d", true, Some(PathKind::Relay), Some(30)),
+        ];
+        let core = core_from_entries(&entries);
+        let v = view(&facts(), &Runtime::Running, &core);
+        assert_eq!(v.latency, Latency::Measured { ms: 30, device: "b".into(), path: Some("直连") });
+        assert_eq!(nexus_wire::lowest_rtt_peer(&entries).map(|e| e.report.name.as_str()), Some("b"));
+        let json = serde_json::to_value(&v).unwrap();
+        assert_eq!(json["latency"]["state"], "measured");
+        assert_eq!(json["latency"]["ms"], 30);
+        assert_eq!(json["latency"]["device"], "b");
+        assert_eq!(json["latency"]["path"], "直连");
+        // 中继。
+        let relay = core_from_entries(&[entry("phone", true, true, None, Some(DeviceRole::Member)), timed("a", true, Some(PathKind::Relay), Some(80))]);
+        assert_eq!(latency(State::Connected, &relay), Latency::Measured { ms: 80, device: "a".into(), path: Some("中继") });
+    }
+
+    // FP-R196-02：没测到时不给数字。
+    #[test]
+    fn latency_states_without_a_number() {
+        let me = entry("phone", true, true, None, Some(DeviceRole::Member));
+        // 列表没等到。
+        assert_eq!(view(&facts(), &Runtime::Running, &Core::JoinedPending).latency, Latency::Pending);
+        // 在线设备还没有往返时间。
+        let no_rtt = core_from_entries(&[me.clone(), timed("a", true, Some(PathKind::Direct), None)]);
+        assert_eq!(latency(State::Connected, &no_rtt), Latency::Pending);
+        // 没有在线的其他设备；网络里只有本机。
+        let offline = core_from_entries(&[me.clone(), timed("a", false, None, None)]);
+        assert_eq!(view(&facts(), &Runtime::Running, &offline).latency, Latency::NoPeer);
+        assert_eq!(latency(State::Connected, &core_from_entries(&[me])), Latency::NoPeer);
+        // VPN 没在跑、在重连、连接中：未连接；VPN 在跑但未入网：未入网。
+        let stopped = ShellFacts { service_active: false, ..facts() };
+        assert_eq!(view(&stopped, &Runtime::Idle, &joined(1, 1, 1, 0)).latency, Latency::Disconnected);
+        assert_eq!(view(&facts(), &exited(), &Core::Unreachable).latency, Latency::Disconnected);
+        assert_eq!(view(&facts(), &Runtime::Running, &Core::NotJoined).latency, Latency::NotJoined);
+        assert_eq!(serde_json::to_value(Latency::NotJoined).unwrap(), serde_json::json!({ "state": "not_joined" }));
+        assert_eq!(view(&facts(), &Runtime::Running, &Core::Unreachable).latency, Latency::Disconnected);
+        let json = serde_json::to_value(view(&facts(), &Runtime::Running, &Core::NotJoined)).unwrap();
+        assert_eq!(json["latency"], serde_json::json!({ "state": "not_joined" }));
     }
 }

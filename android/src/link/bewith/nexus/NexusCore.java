@@ -12,6 +12,8 @@ final class NexusCore {
      * 刷新一次。held 是上次返回的 JSON（没有时为空串），renew 要求换一个加入码，nowMs 是现在的时间。
      * 返回 {"state": "starting"|"joined"|"joining"|"failed", ...}，字段见 nexus_cli::app::Screen。
      */
+    /** 固定提交的 Workspace 只读下载；调用者使用后台线程、当前应用私有 dataDir 及独立任务号。 */
+    static native String nativeDriveDownload(String dataDir, String job, String path, String commit);
     static native String nativeScreen(String dataDir, String held, boolean renew, long nowMs);
     /** 离线核验 R122 原始邀请码；不入网、不联网、不保存凭据。 */
     static native String nativePreviewNetworkInvite(String invite);
@@ -19,8 +21,12 @@ final class NexusCore {
         String deviceName, String inviteOrEmptyForStatus);
     /** 管理界面只接收封闭的结构化请求。 */
     static native String nativeManagement(String dataDir, String requestJson);
-    /** 根据已授权的服务说明构造系统应用的访问地址。 */
+    /** 根据已授权的服务说明构造系统应用的访问地址：http 服务映射到本机回环端口（R209）。 */
     static native String nativeManagementService(String dataDir, String device, String service);
+    /** R209：现在开着的本机回环服务映射（端口、剩余时间、最近一次被拒原因）。 */
+    static native String nativeLocalForwardState(String dataDir);
+    /** R209：停掉本机回环服务映射；device / service 为空串表示不限。 */
+    static native String nativeLocalForwardStop(String dataDir, String device, String service);
     /** N2：判断给定电源模式（balanced / powersave / realtime）是否需要在有 Wi-Fi 时保持蜂窝在线。 */
     static native boolean nativeShouldKeepCellular(String powerMode);
 
@@ -123,6 +129,18 @@ final class NexusCore {
     static native String nativeVpnStatus(String dataDir, String factsJson);
     /** R174：诊断日志页的核心部分（最近一小时断开摘要、崩溃次数、最近 limit 条核心事件）。 */
     static native String nativeDiagSummary(String dataDir, long nowMs, int limit);
+
+    /**
+     * R196：对 device（空串为自动选在线、往返最小的设备）各测下载、上传 seconds 秒（会阻塞 2×seconds+10 秒以内，放后台线程）。
+     * 返回 {ok, device, path, path_label, rtt_ms, down_mbps, up_mbps, down_bytes, down_ms, up_bytes, up_ms} 或 {ok:false, error}。
+     */
+    static native String nativeSpeedTest(String dataDir, String device, int seconds);
+
+    /**
+     * R251：下拉快捷开关的样子与点按动作。factsJson：{service: disconnected|connecting|connected, last_state, others, online,
+     * vpn_permission, locked}；返回 {state: active|inactive, label, subtitle, description, click: start|stop|consent, unlock_first}。
+     */
+    static native String nativeQuickTile(String factsJson);
 
     /** R147：是否自动启动 VPN。trigger 是 user / always_on / sticky / boot / upgrade；pref 是 VPN_ENABLED（没写过为 -1）。 */
     static native boolean nativeShouldAutoStart(String trigger, int pref);

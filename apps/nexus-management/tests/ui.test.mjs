@@ -96,6 +96,7 @@ test("browses a device, reads only its observed flow, and probes on explicit req
       window.testRequests = [];
       window.flowFixture = data.flows;
       window.deviceFixture = data.devices;
+      window.healthFixture = data.health;
       window.addEventListener("DOMContentLoaded", () => {
         const channel = new MessageChannel();
         channel.port1.onmessage = ({ data: raw }) => {
@@ -106,7 +107,10 @@ test("browses a device, reads only its observed flow, and probes on explicit req
           if (kind === "open") {
             reply.data = { address: "http://web.home.internal", launched: true };
           } else if (request.operation === "service_health") {
-            reply.data = { health: request.probe ? data.health : { ...data.health, probe_type: "tcp_connect", state: "unknown", observed_at: null, reachable: null } };
+            // Like the daemon: an unprobed read keeps the publisher's probe type but carries no timings.
+            const health = window.healthFixture;
+            reply.data = { health: request.probe ? health : { ...health, state: "unknown", observed_at: null, reachable: null,
+              connect_ms: null, ttfb_ms: null, total_ms: null } };
           } else if (request.operation === "services" && request.device === "laptop-id") {
             reply = { id, ok: false, error: { code: "unreachable", message: "设备离线" } };
           } else if (request.operation === "local_service_publish") {
@@ -207,12 +211,31 @@ test("browses a device, reads only its observed flow, and probes on explicit req
     assert.match(await page.getByRole("region", { name: "设备列表" }).innerText(), /同机：nas/);
     assert.match(await page.locator("main").innerText(), /路径往返时间估计\s+39 毫秒/);
     assert.match(await health.innerText(), /HTTP 首字节耗时\s+未测/);
-    assert.equal(await health.getByText("HTTP 首字节耗时", { exact: true }).locator("xpath=following-sibling::dd").getAttribute("title"), "仅 HTTP 探测提供");
+    assert.match(await health.innerText(), /HTTP 总耗时\s+未测/);
+    // R119：已登记 HTTP 检查、只是还没检查时，不提示去登记。
+    assert.equal(await health.getByRole("note").count(), 0);
     assert.equal(await page.evaluate(() => testRequests.filter((entry) => entry.request.probe).length), 0);
     await page.getByRole("button", { name: "检查服务" }).click();
     await health.getByText("123 毫秒", { exact: true }).waitFor();
     assert.equal(await page.evaluate(() => testRequests.filter((entry) => entry.request.probe).length), 1);
     assert.match(await health.innerText(), /服务观测设备\s+phone/);
+    assert.match(await health.innerText(), /HTTP 总耗时\s+128 毫秒/);
+    // covers: R119, R121 — 发布方没登记 HTTP 健康检查时，只测建连；首字节和总耗时为何没结果要直接显示
+    // （Android WebView 触屏看不到 title 悬停提示）。
+    await page.evaluate(() => {
+      window.healthFixture = { ...window.healthFixture, probe_type: "tcp_connect", ttfb_ms: null, total_ms: null };
+    });
+    await page.getByRole("button", { name: "检查服务" }).click();
+    const note = health.getByRole("note");
+    await note.waitFor();
+    assert.match(await note.innerText(), /没有为这个服务登记 HTTP 健康检查路径/);
+    assert.match(await note.innerText(), /nexus service health-check web --http-path \/health/);
+    assert.match(await health.innerText(), /服务连接耗时\s+55 毫秒/);
+    assert.match(await health.innerText(), /HTTP 首字节耗时\s+未测/);
+    assert.match(await health.innerText(), /HTTP 总耗时\s+未测/);
+    await page.evaluate(() => {
+      window.healthFixture = { ...window.healthFixture, probe_type: "http_head", ttfb_ms: 123, total_ms: 128 };
+    });
     await page.getByRole("button", { name: "打开服务" }).click();
     await page.getByText("http://web.home.internal", { exact: true }).waitFor();
     // Device list stays mounted while navigating away. Returning must see the new daemon snapshot.

@@ -35,6 +35,10 @@ mod metered;
 #[cfg(not(target_arch = "wasm32"))]
 pub use metered::set_system_networks;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod egress_proxy;
+#[cfg(not(target_arch = "wasm32"))]
+pub use egress_proxy::EgressProxy;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod discovery;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod rendezvous;
@@ -148,12 +152,16 @@ pub struct Config {
     /// 默认 `false`：隧道地址经转发到达，延迟丢包与中继同级，还会和中继路径反复切换；
     /// 物理网卡上的私网地址不受影响。显式打开才恢复旧行为。
     pub allow_virtual_direct: bool,
+    /// 出站代理（R197）：中继、PKARR、发现服务等全部出站 HTTP(S) 共用。
+    /// 默认直连；`NEXUS_RELAY_PROXY_FROM_ENV=1` 兼容等价于 `Env`。
+    #[cfg(not(target_arch = "wasm32"))]
+    pub egress_proxy: EgressProxy,
 }
 
 impl Config {
     /// 只在本机回环地址上通信，不连任何外部服务。用于测试。
     pub fn local_only() -> Self {
-        Self { relay: Relay::Disabled, discovery: false, bind: Some(([127, 0, 0, 1], 0).into()), direct: true, scheduling: true, rendezvous: None, allow_virtual_direct: true }
+        Self { relay: Relay::Disabled, discovery: false, bind: Some(([127, 0, 0, 1], 0).into()), direct: true, scheduling: true, rendezvous: None, allow_virtual_direct: true, #[cfg(not(target_arch = "wasm32"))] egress_proxy: EgressProxy::Off }
     }
 }
 
@@ -170,6 +178,8 @@ impl Default for Config {
             #[cfg(target_arch = "wasm32")]
             rendezvous: None,
             allow_virtual_direct: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            egress_proxy: EgressProxy::Direct,
         }
     }
 }
@@ -178,6 +188,31 @@ impl Default for Config {
 struct CachedRpcConnection {
     conn: IrohConnection,
     generation: u64,
+    /// 这条连接是本机拨出去的（true）还是对方连进来的（false）。
+    /// 双边同时拨号的平局裁决（R253）按方向决定保留哪条。
+    /// 浏览器节点不做平局裁决（见 `connect`），不编这个字段。
+    #[cfg(not(target_arch = "wasm32"))]
+    outbound: bool,
+}
+
+/// 一次拨号的完成通知：Ok 表示已连上并进缓存，Err 是给等待方的同一错误。
+/// 浏览器节点不做 singleflight（见 `connect`），不编这套通知类型，省 WASM 体积。
+#[cfg(not(target_arch = "wasm32"))]
+type DialDone = tokio::sync::watch::Sender<Option<Result<(), String>>>;
+
+/// 双边同时拨号的确定性裁决（R253）：node id 较小一方的出站连接胜出，
+/// 两边算出的结论一致，最终只保留较小方 → 较大方这一条。
+#[cfg(not(target_arch = "wasm32"))]
+fn outbound_preferred(me: NodeId, peer: NodeId) -> bool {
+    me.0 < peer.0
+}
+
+/// 新连接（方向 `new_outbound`）是否应取代已缓存的连接。
+/// 同方向保留已有（先到先得，避免无谓切换）；方向不同时按平局裁决：
+/// 胜出方向取代落败方向。
+#[cfg(not(target_arch = "wasm32"))]
+fn should_replace_cached(me: NodeId, peer: NodeId, cached_outbound: bool, new_outbound: bool) -> bool {
+    cached_outbound != new_outbound && new_outbound == outbound_preferred(me, peer)
 }
 
 /// 虚拟网段缓存（R189）：（扫描时刻，本机虚拟地址，虚拟网段）。
@@ -200,6 +235,11 @@ pub struct IrohTransport {
     /// 复用到同一节点的连接，避免每次调用都重新握手。对方连过来的连接也放在这里：两台设备之间一条连接，
     /// 两个方向的请求都走它（M7.2：重启后地址变了的设备先连回来，另一边就不用再按新地址去连）。
     conns: RefCell<HashMap<NodeId, CachedRpcConnection>>,
+    /// 正在拨号的 peer（R253 singleflight）：同一 peer 并发 connect 只拨一条，
+    /// 其余等拨号结果后复用缓存。值是完成通知；拨号方被取消时条目残留，
+    /// 等待方在拨号上限后清掉残留并重新竞争。浏览器节点不编（见 `connect`）。
+    #[cfg(not(target_arch = "wasm32"))]
+    dialing: RefCell<HashMap<NodeId, (u64, DialDone)>>,
     next_connection_generation: Cell<u64>,
     /// 缓存的 RPC 连接更新时递增：正在按旧地址拨号的调用可以立刻改走对方刚连回来的新连接。
     conn_epoch: tokio::sync::watch::Sender<u64>,
@@ -237,6 +277,9 @@ pub struct IrohTransport {
     /// 中继候选的健康状态（R127），后台任务维护。
     #[cfg(not(target_arch = "wasm32"))]
     health: std::sync::Arc<std::sync::Mutex<pool::RelayHealth>>,
+    /// 解析后的出站代理（R197）：`None` 直连。发现/推送/探测/健康检查共用。
+    #[cfg(not(target_arch = "wasm32"))]
+    egress_proxy: Option<egress_proxy::ProxyEndpoint>,
 }
 
 fn io_err(e: impl std::fmt::Display) -> io::Error {
@@ -272,9 +315,16 @@ impl IrohTransport {
         let remote = NodeId(*conn.remote_id().as_bytes());
         if proto == Proto::Rpc {
             // 对方连过来的：本机到它没有可用的连接时，之后的请求也走这条。
+            // 双边同时拨号时按平局裁决（R253）：入站是胜出方向才取代已缓存的出站，
+            // 落败的入站只服务、不进缓存，避免两条连接反复互相取代。
+            #[cfg(not(target_arch = "wasm32"))]
+            let replace = self.conns.borrow().get(&remote).is_none_or(|c| {
+                c.conn.close_reason().is_some() || should_replace_cached(self.me, remote, c.outbound, false)
+            });
+            #[cfg(target_arch = "wasm32")]
             let replace = self.conns.borrow().get(&remote).is_none_or(|c| c.conn.close_reason().is_some());
             if replace {
-                self.cache_rpc_connection(remote, conn.clone());
+                self.cache_rpc_connection(remote, conn.clone(), false);
             }
         }
         Some((IrohConn { conn, remote, scheduling: self.scheduling }, proto))
@@ -286,14 +336,22 @@ impl IrohTransport {
             .connections.insert(conn.stable_id(), conn.weak_handle());
     }
 
-    fn cache_rpc_connection(&self, peer: NodeId, conn: IrohConnection) -> Option<CachedRpcConnection> {
+    fn cache_rpc_connection(&self, peer: NodeId, conn: IrohConnection, #[cfg_attr(target_arch = "wasm32", allow(unused_variables))] outbound: bool) -> Option<CachedRpcConnection> {
         let mut connections = self.conns.borrow_mut();
         if connections.get(&peer).is_some_and(|old| old.conn.stable_id() == conn.stable_id()) {
             return None;
         }
         let generation = self.next_connection_generation.get() + 1;
         self.next_connection_generation.set(generation);
-        let replaced = connections.insert(peer, CachedRpcConnection { conn, generation });
+        let replaced = connections.insert(
+            peer,
+            CachedRpcConnection {
+                conn,
+                generation,
+                #[cfg(not(target_arch = "wasm32"))]
+                outbound,
+            },
+        );
         drop(connections);
         self.conn_epoch.send_modify(|v| *v += 1);
         replaced
@@ -366,11 +424,14 @@ impl IrohTransport {
             builder = builder.clear_ip_transports().bind_addr(addr).map_err(io_err)?;
         }
         #[cfg(not(target_arch = "wasm32"))]
+        let egress_proxy;
+        #[cfg(not(target_arch = "wasm32"))]
         {
-            // Relay egress through an existing HTTP(S) CONNECT proxy is opt-in.
-            // This does not remove endpoint TLS verification or change PKARR.
-            if std::env::var_os("NEXUS_RELAY_PROXY_FROM_ENV").is_some_and(|v| v == "1") {
-                builder = builder.proxy_from_env();
+            // 出站代理（R197）：一个配置收拢中继、PKARR 与发现服务。
+            // 解析失败在这里明确报错，不静默直连；TLS 校验不关。
+            egress_proxy = config.egress_proxy.resolve()?;
+            if let Some(proxy) = &egress_proxy {
+                builder = builder.proxy_url(proxy.url());
             }
             let extra_roots = load_extra_ca_roots();
             if !extra_roots.is_empty() {
@@ -378,7 +439,7 @@ impl IrohTransport {
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
-        let peer_lookup = peer_lookup::PeerLookup::default();
+        let peer_lookup = peer_lookup::PeerLookup::new(egress_proxy.clone());
         let offline = std::env::var_os("NEXUS_TEST_NO_NETWORK").is_some();
         #[cfg(not(target_arch = "wasm32"))]
         if !offline {
@@ -394,7 +455,7 @@ impl IrohTransport {
             if !offline {
                 peer_lookup.set_urls(&ep, &fixed_rendezvous)?;
             }
-            let mut p = pool::RendezvousPool::default();
+            let mut p = pool::RendezvousPool { proxy: egress_proxy.clone(), ..Default::default() };
             for url in &fixed_rendezvous {
                 p.slots.push(pool::RendezvousSlot { url: url.clone(), client: rendezvous::Client::new(url, &ep)?, ok_at: None, error: None });
             }
@@ -435,7 +496,7 @@ impl IrohTransport {
                 ..Default::default()
             }));
             if tokio::runtime::Handle::try_current().is_ok() {
-                tokio::spawn(pool::monitor_relays(ep.clone(), h.clone()));
+                tokio::spawn(pool::monitor_relays(ep.clone(), h.clone(), egress_proxy.clone()));
                 tokio::spawn(conn_diag::watch_home_relay(ep.clone()));
             }
             h
@@ -450,6 +511,8 @@ impl IrohTransport {
             pool_relays: RefCell::default(),
             hints: RefCell::default(),
             conns: RefCell::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            dialing: RefCell::default(),
             next_connection_generation: Cell::new(0),
             conn_epoch: tokio::sync::watch::channel(0).0,
             own_tx,
@@ -472,6 +535,8 @@ impl IrohTransport {
             admission: pool::Admission::default(),
             #[cfg(not(target_arch = "wasm32"))]
             health,
+            #[cfg(not(target_arch = "wasm32"))]
+            egress_proxy,
         })
     }
 
@@ -693,6 +758,97 @@ fn strip_virtual_addrs(addr: &mut EndpointAddr, nets: &[(std::net::IpAddr, u8)])
     let _ = (addr, nets);
 }
 
+impl IrohTransport {
+    fn cached_live(&self, to: NodeId) -> Option<IrohConn> {
+        let cached = self.conns.borrow().get(&to).cloned();
+        if let Some(cached) = cached {
+            if cached.conn.close_reason().is_none() {
+                return Some(IrohConn { conn: cached.conn, remote: to, scheduling: self.scheduling });
+            }
+            self.conns.borrow_mut().remove(&to);
+        }
+        None
+    }
+
+    async fn dial(&self, to: NodeId, proto: Proto) -> io::Result<IrohConn> {
+        let id = iroh::EndpointId::from_bytes(&to.0).map_err(io_err)?;
+        let addr = self.hint_addr(to).unwrap_or_else(|| EndpointAddr::new(id));
+        let conn = if proto == Proto::Rpc {
+            // 15 秒兜底：网络黑洞、NAT 限制、对端 crash 未清理等场景下，
+            // dial 的 QUIC 握手不会自然超时（iroh 默认 timeout 依赖 QUIC 层 keepalive，
+            // 对完全静默的黑洞不起作用），必须显式加时间上限。
+            let mut epoch = self.conn_epoch.subscribe();
+            let dial = self.ep.connect(addr, proto.alpn());
+            tokio::pin!(dial);
+            // async 块返回 io::Result<IrohConnection>（即 iroh::endpoint::Connection，
+            // 本文件顶部 alias 为 IrohConnection；nexus_fabric::Connection 是 trait，同名冲突）。
+            let timeout_result: io::Result<IrohConnection> = dial_timeout(CONNECT_TIMEOUT, async {
+                loop {
+                    tokio::select! {
+                        res = &mut dial => match res {
+                            Ok(conn) => break Ok(conn),
+                            Err(e) => {
+                                if let Some(incoming) = self.cached_live(to) {
+                                    return Ok(incoming.conn);
+                                }
+                                #[cfg(not(target_arch = "wasm32"))]
+                                conn_diag::dial_failed(to, proto.alpn(), &e, self.hints.borrow().contains_key(&to));
+                                return Err(io_err(e));
+                            }
+                        },
+                        changed = epoch.changed() => {
+                            if changed.is_err() {
+                                break dial.await.map_err(io_err);
+                            }
+                            if let Some(incoming) = self.cached_live(to) {
+                                return Ok(incoming.conn);
+                            }
+                        },
+                    }
+                }
+            })
+            .await
+            .map_err(|_| io_err("连接超时（15 秒内没有建立）"))?;
+            timeout_result?
+        } else {
+            match dial_timeout(CONNECT_TIMEOUT, self.ep.connect(addr, proto.alpn())).await {
+                Ok(Ok(conn)) => conn,
+                Ok(Err(e)) => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    conn_diag::dial_failed(to, proto.alpn(), &e, self.hints.borrow().contains_key(&to));
+                    return Err(io_err(e));
+                }
+                Err(_) => return Err(io_err("连接超时（15 秒内没有建立）")),
+            }
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        self.track_relay_connection(&conn);
+        #[cfg(not(target_arch = "wasm32"))]
+        conn_diag::watch(&conn, "out");
+        if proto == Proto::Rpc {
+            // 双边同时拨号平局裁决（R253）：拨号期间对方连进来的连接已进缓存时，
+            // 只有本机出站是胜出方向才取代它；落败时复用已缓存的入站连接，
+            // 本机这条只交给 accept 服务、不进缓存。
+            #[cfg(not(target_arch = "wasm32"))]
+            let cached = self.conns.borrow().get(&to).cloned();
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(cached) = cached.filter(|c| c.conn.close_reason().is_none() && c.conn.stable_id() != conn.stable_id()) {
+                let _ = self.own_tx.send(Ready::Own(conn.clone()));
+                if should_replace_cached(self.me, to, cached.outbound, true) {
+                    self.cache_rpc_connection(to, conn.clone(), true);
+                    return Ok(IrohConn { conn, remote: to, scheduling: self.scheduling });
+                }
+                return Ok(IrohConn { conn: cached.conn, remote: to, scheduling: self.scheduling });
+            }
+            self.cache_rpc_connection(to, conn.clone(), true);
+            let _ = self.own_tx.send(Ready::Own(conn.clone()));
+        }
+        Ok(IrohConn { conn, remote: to, scheduling: self.scheduling })
+    }
+
+
+}
+
 impl Transport for IrohTransport {
     type Conn = IrohConn;
 
@@ -720,78 +876,71 @@ impl Transport for IrohTransport {
         if self.offline {
             return Err(io::Error::new(io::ErrorKind::NetworkUnreachable, "NEXUS_TEST_NO_NETWORK：不用网络"));
         }
-        let cached_live = || {
-            let cached = self.conns.borrow().get(&to).cloned();
-            if let Some(cached) = cached {
-                if cached.conn.close_reason().is_none() {
-                    return Some(IrohConn { conn: cached.conn, remote: to, scheduling: self.scheduling });
-                }
-                self.conns.borrow_mut().remove(&to);
-            }
-            None
-        };
-        if let Some(conn) = (proto == Proto::Rpc).then(cached_live).flatten() {
-            return Ok(conn);
+        if proto != Proto::Rpc {
+            return self.dial(to, proto).await;
         }
-        let id = iroh::EndpointId::from_bytes(&to.0).map_err(io_err)?;
-        let addr = self.hint_addr(to).unwrap_or_else(|| EndpointAddr::new(id));
-        let conn = if proto == Proto::Rpc {
-            // 15 秒兜底：网络黑洞、NAT 限制、对端 crash 未清理等场景下，
-            // dial 的 QUIC 握手不会自然超时（iroh 默认 timeout 依赖 QUIC 层 keepalive，
-            // 对完全静默的黑洞不起作用），必须显式加时间上限。
-            let mut epoch = self.conn_epoch.subscribe();
-            let dial = self.ep.connect(addr, proto.alpn());
-            tokio::pin!(dial);
-            // async 块返回 io::Result<IrohConnection>（即 iroh::endpoint::Connection，
-            // 本文件顶部 alias 为 IrohConnection；nexus_fabric::Connection 是 trait，同名冲突）。
-            let timeout_result: io::Result<IrohConnection> = dial_timeout(CONNECT_TIMEOUT, async {
-                loop {
-                    tokio::select! {
-                        res = &mut dial => match res {
-                            Ok(conn) => break Ok(conn),
-                            Err(e) => {
-                                if let Some(incoming) = cached_live() {
-                                    return Ok(incoming.conn);
-                                }
-                                #[cfg(not(target_arch = "wasm32"))]
-                                conn_diag::dial_failed(to, proto.alpn(), &e, self.hints.borrow().contains_key(&to));
-                                return Err(io_err(e));
-                            }
-                        },
-                        changed = epoch.changed() => {
-                            if changed.is_err() {
-                                break dial.await.map_err(io_err);
-                            }
-                            if let Some(incoming) = cached_live() {
-                                return Ok(incoming.conn);
-                            }
-                        },
+        // 浏览器节点（wasm32）不做 singleflight：它只经中继、连接数少，
+        // 并发拨号的代价是多一条连接，平局裁决与僵尸淘汰仍在；
+        // 省下 watch 通知与等待逻辑的体积，守 1.25MB WASM 预算。
+        #[cfg(target_arch = "wasm32")]
+        {
+            if let Some(conn) = self.cached_live(to) {
+                return Ok(conn);
+            }
+            return self.dial(to, proto).await;
+        }
+        // R253 singleflight：同一 peer 并发 connect 只拨一条，其余等待后复用。
+        #[cfg(not(target_arch = "wasm32"))]
+        loop {
+            if let Some(conn) = self.cached_live(to) {
+                return Ok(conn);
+            }
+            let wait = self.dialing.borrow().get(&to).map(|(gen, tx)| (*gen, tx.subscribe()));
+            if let Some((gen, mut rx)) = wait {
+                // 拨号最长 CONNECT_TIMEOUT；等待方多等一点，超时说明拨号方
+                // 已被取消（条目残留），清掉残留后重新竞争。
+                let waited = dial_timeout(CONNECT_TIMEOUT + std::time::Duration::from_secs(5), async {
+                    loop {
+                        if rx.borrow().is_some() {
+                            return;
+                        }
+                        if rx.changed().await.is_err() {
+                            return;
+                        }
                     }
+                })
+                .await;
+                if waited.is_err() {
+                    let mut dialing = self.dialing.borrow_mut();
+                    if dialing.get(&to).is_some_and(|(cur, _)| *cur == gen) {
+                        dialing.remove(&to);
+                    }
+                    continue;
                 }
-            })
-            .await
-            .map_err(|_| io_err("连接超时（15 秒内没有建立）"))?;
-            timeout_result?
-        } else {
-            match dial_timeout(CONNECT_TIMEOUT, self.ep.connect(addr, proto.alpn())).await {
-                Ok(Ok(conn)) => conn,
-                Ok(Err(e)) => {
-                    #[cfg(not(target_arch = "wasm32"))]
-                    conn_diag::dial_failed(to, proto.alpn(), &e, self.hints.borrow().contains_key(&to));
-                    return Err(io_err(e));
+                if let Some(conn) = self.cached_live(to) {
+                    return Ok(conn);
                 }
-                Err(_) => return Err(io_err("连接超时（15 秒内没有建立）")),
+                match &*rx.borrow() {
+                    // 拨号失败：等待方拿到同一个错误，不再各自重拨形成风暴。
+                    Some(Err(e)) => return Err(io_err(e.clone())),
+                    // 拨号成功但缓存已被淘汰/关闭，或拨号方被取消：重新竞争。
+                    _ => continue,
+                }
             }
-        };
-        #[cfg(not(target_arch = "wasm32"))]
-        self.track_relay_connection(&conn);
-        #[cfg(not(target_arch = "wasm32"))]
-        conn_diag::watch(&conn, "out");
-        if proto == Proto::Rpc {
-            self.cache_rpc_connection(to, conn.clone());
-            let _ = self.own_tx.send(Ready::Own(conn.clone()));
+            let (tx, _rx) = tokio::sync::watch::channel(None);
+            let gen = self.next_connection_generation.get() + 1;
+            self.next_connection_generation.set(gen);
+            self.dialing.borrow_mut().insert(to, (gen, tx.clone()));
+            let result = self.dial(to, proto).await;
+            {
+                let mut dialing = self.dialing.borrow_mut();
+                if dialing.get(&to).is_some_and(|(cur, _)| *cur == gen) {
+                    dialing.remove(&to);
+                }
+            }
+            let _ = tx.send(Some(result.as_ref().map(|_| ()).map_err(|e| e.to_string())));
+            return result;
         }
-        Ok(IrohConn { conn, remote: to, scheduling: self.scheduling })
     }
 
     async fn accept(&self) -> io::Result<(IrohConn, Proto)> {
@@ -856,7 +1005,7 @@ impl Transport for IrohTransport {
         // A roster push authenticates the peer, not a process restart. Reuse the
         // newly announced connection for new requests, without closing active
         // streams on the previous connection solely because addresses changed.
-        self.cache_rpc_connection(conn.remote, conn.conn.clone());
+        self.cache_rpc_connection(conn.remote, conn.conn.clone(), false);
     }
 
     fn connection_replaced(&self, peer: NodeId, conn: &IrohConn) -> bool {
@@ -867,12 +1016,37 @@ impl Transport for IrohTransport {
             })
     }
 
+    fn evict_connection(&self, peer: NodeId, conn: &IrohConn) -> bool {
+        // 只淘汰缓存条目，不 close 连接：在途流继续用它，后续 connect 重新拨号（R253）。
+        let evicted = {
+            let mut conns = self.conns.borrow_mut();
+            if conns.get(&peer).is_some_and(|c| c.conn.stable_id() == conn.conn.stable_id()) {
+                conns.remove(&peer);
+                true
+            } else {
+                false
+            }
+        };
+        if evicted {
+            self.conn_epoch.send_modify(|v| *v += 1);
+        }
+        evicted
+    }
+
+    fn evict_cached_connection(&self, peer: NodeId) -> bool {
+        let evicted = self.conns.borrow_mut().remove(&peer).is_some();
+        if evicted {
+            self.conn_epoch.send_modify(|v| *v += 1);
+        }
+        evicted
+    }
+
     fn paths(&self, node: NodeId) -> Vec<nexus_wire::PathInfo> {
         self.managed_paths(node).into_iter().map(|sample| sample.path).collect()
     }
 
     fn managed_paths(&self, node: NodeId) -> Vec<nexus_fabric::ManagedTransportPath> {
-        let Some(CachedRpcConnection { conn, generation }) = self.conns.borrow().get(&node).cloned() else {
+        let Some(CachedRpcConnection { conn, generation, .. }) = self.conns.borrow().get(&node).cloned() else {
             return Vec::new();
         };
         if conn.close_reason().is_some() {
@@ -965,8 +1139,8 @@ impl Transport for IrohTransport {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn rendezvous_timeout(&self, default: std::time::Duration) -> std::time::Duration {
-        let budget = rendezvous::request_timeout(default);
+    fn egress_timeout(&self, default: std::time::Duration) -> std::time::Duration {
+        let budget = egress_proxy::request_timeout(self.egress_proxy.as_ref(), default);
         if budget > default {
             // Allow the individual proxied request to report its own timeout.
             budget + std::time::Duration::from_secs(2)
@@ -987,7 +1161,7 @@ impl Transport for IrohTransport {
 
     #[cfg(not(target_arch = "wasm32"))]
     async fn push_post(&self, endpoint: &str, headers: Vec<(String, String)>, body: Vec<u8>) -> io::Result<u16> {
-        discovery::push_post(endpoint, self.ep.tls_config(), headers, body).await
+        discovery::push_post(endpoint, self.ep.tls_config(), headers, body, self.egress_proxy.as_ref()).await
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -997,7 +1171,7 @@ impl Transport for IrohTransport {
         record: &nexus_core_proto::enrollment::SignedNetworkRendezvousRecord,
         auth: &nexus_core_proto::enrollment::SignedDiscoveryAuth,
     ) -> io::Result<()> {
-        discovery::publish_record(provider_url, Some(self.ep.tls_config()), record, auth).await
+        discovery::publish_record(provider_url, Some(self.ep.tls_config()), record, auth, self.egress_proxy.as_ref()).await
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1006,7 +1180,7 @@ impl Transport for IrohTransport {
         provider_url: &str,
         network_id: nexus_core_proto::PublicKey,
     ) -> io::Result<Option<nexus_core_proto::enrollment::SignedNetworkRendezvousRecord>> {
-        discovery::resolve_record(provider_url, Some(self.ep.tls_config()), network_id).await
+        discovery::resolve_record(provider_url, Some(self.ep.tls_config()), network_id, self.egress_proxy.as_ref()).await
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1015,7 +1189,7 @@ impl Transport for IrohTransport {
         provider_url: &str,
         request: &nexus_core_proto::enrollment::SignedEnrollmentRequest,
     ) -> io::Result<bool> {
-        discovery::submit_request(provider_url, Some(self.ep.tls_config()), request).await
+        discovery::submit_request(provider_url, Some(self.ep.tls_config()), request, self.egress_proxy.as_ref()).await
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1025,7 +1199,7 @@ impl Transport for IrohTransport {
         network_id: nexus_core_proto::PublicKey,
         auth: &nexus_core_proto::enrollment::SignedDiscoveryAuth,
     ) -> io::Result<Vec<nexus_core_proto::enrollment::SignedEnrollmentRequest>> {
-        discovery::poll_requests(provider_url, Some(self.ep.tls_config()), network_id, auth).await
+        discovery::poll_requests(provider_url, Some(self.ep.tls_config()), network_id, auth, self.egress_proxy.as_ref()).await
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1035,7 +1209,7 @@ impl Transport for IrohTransport {
         decision: &nexus_core_proto::enrollment::SignedEnrollmentDecision,
         auth: &nexus_core_proto::enrollment::SignedDiscoveryAuth,
     ) -> io::Result<()> {
-        discovery::deliver_decision(provider_url, Some(self.ep.tls_config()), decision, auth).await
+        discovery::deliver_decision(provider_url, Some(self.ep.tls_config()), decision, auth, self.egress_proxy.as_ref()).await
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1046,7 +1220,7 @@ impl Transport for IrohTransport {
         request_id: nexus_core_proto::enrollment::RequestId,
         auth: &nexus_core_proto::enrollment::SignedDiscoveryAuth,
     ) -> io::Result<Option<nexus_core_proto::enrollment::SignedEnrollmentDecision>> {
-        discovery::poll_decision(provider_url, Some(self.ep.tls_config()), network_id, request_id, auth).await
+        discovery::poll_decision(provider_url, Some(self.ep.tls_config()), network_id, request_id, auth, self.egress_proxy.as_ref()).await
     }
 
     async fn use_relay(&self, url: &str) -> io::Result<()> {
@@ -1187,8 +1361,14 @@ impl Transport for IrohTransport {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn member_relay_admission(&self) -> nexus_wire::connectivity::MemberRelayAdmission {
+        let (denied, last_denied) = self.admission.denials();
+        nexus_wire::connectivity::MemberRelayAdmission { serving: self.admission.serving(), denied, last_denied }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     async fn probe_relay(&self, url: &str, probe_seeds: [[u8; 32]; 2]) -> nexus_fabric::EndpointProbe {
-        pool::probe_relay(url, probe_seeds, &load_extra_ca_roots()).await
+        pool::probe_relay(url, probe_seeds, &load_extra_ca_roots(), self.egress_proxy.as_ref()).await
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1224,7 +1404,7 @@ impl Transport for IrohTransport {
 
     #[cfg(not(target_arch = "wasm32"))]
     async fn probe_rendezvous(&self, url: &str, seed: [u8; 32]) -> nexus_fabric::EndpointProbe {
-        pool::probe_rendezvous(url, &self.ep, seed).await
+        pool::probe_rendezvous(url, &self.ep, seed, self.egress_proxy.as_ref()).await
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1420,6 +1600,13 @@ pub struct IrohConn {
     scheduling: bool,
 }
 
+impl IrohConn {
+    /// 本端视角的连接标识：同一条连接多次取到时相同，不同连接不同。
+    pub fn stable_id(&self) -> usize {
+        self.conn.stable_id()
+    }
+}
+
 impl Connection for IrohConn {
     type Stream = Join<RecvStream, SendStream>;
 
@@ -1595,5 +1782,24 @@ mod tests {
         let public_config = configs.iter().find(|c| c.url == fallback[0]).unwrap();
         assert!(public_config.quic.is_some(), "公共后备保留 QUIC 探测配置");
         assert!(configs.iter().filter(|c| c.url != fallback[0]).all(|c| c.quic.is_none()));
+    }
+
+    // covers: R253
+    #[test]
+    fn simultaneous_dial_tie_break_is_deterministic() {
+        let small = NodeId([1; 32]);
+        let large = NodeId([2; 32]);
+        // 较小方的出站胜出：两边对同一条连接的保留结论一致。
+        assert!(outbound_preferred(small, large));
+        assert!(!outbound_preferred(large, small));
+        // 小方：已缓存入站（大方拨来的）应被自己的出站取代；已缓存出站不被入站取代。
+        assert!(should_replace_cached(small, large, false, true));
+        assert!(!should_replace_cached(small, large, true, false));
+        // 大方：已缓存出站应被小方拨来的入站取代；已缓存入站不被自己的出站取代。
+        assert!(should_replace_cached(large, small, true, false));
+        assert!(!should_replace_cached(large, small, false, true));
+        // 同方向先到先得，不无谓切换。
+        assert!(!should_replace_cached(small, large, true, true));
+        assert!(!should_replace_cached(large, small, false, false));
     }
 }

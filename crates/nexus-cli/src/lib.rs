@@ -8,11 +8,13 @@ pub mod app;
 pub mod autostart;
 pub mod ctl_endpoint;
 pub mod daemon;
+pub mod last_exit;
 pub mod desktop;
 pub mod doctor;
 pub mod drive;
 pub mod enrollment;
 pub mod launch;
+pub mod local_forward;
 pub mod management;
 mod management_settings;
 mod management_questions;
@@ -21,7 +23,11 @@ pub mod management_inbox;
 mod management_signed;
 mod management_sensors;
 mod management_socks5;
+pub mod policy_validate;
 pub mod proxy_engine;
+pub mod route_optimize_cli;
+pub mod status_all;
+pub mod deep_explain_cli;
 pub mod share_guest;
 pub mod terminal_bridge;
 pub mod ui_server;
@@ -30,6 +36,7 @@ mod linux_management;
 mod managed_cli;
 mod connectivity_cli;
 pub mod recovery_shares_cli;
+pub mod join_diagnose;
 pub mod gateway_beacon;
 pub mod tun;
 pub mod upgrade;
@@ -108,6 +115,7 @@ pub struct Cli {
 // 命令行只解析一次，变体大小不重要。
 #[allow(clippy::large_enum_variant)]
 mod service_health;
+mod job_cli;
 mod signed_approval_cli;
 pub mod sensor_cli;
 pub mod push_wake_cli;
@@ -139,6 +147,12 @@ pub enum Cmd {
         /// 只经中继通信，不打开 UDP 直连套接字（适用于禁用 UDP 的沙箱或受限网络）
         #[arg(long)]
         relay_only: bool,
+        /// 出站代理（R197）：节点全部出站连接（中继、碰头、发现服务、推送）共用一个 HTTP CONNECT 代理。
+        /// env 读 http_proxy/https_proxy 环境变量；off 显式直连；也可直接给 http://[user:pass@]host:port。
+        /// 不给时直连（旧开关 NEXUS_RELAY_PROXY_FROM_ENV=1 仍等价于 env）。给了就必须经代理，
+        /// 代理不可达明确报错，不静默回退直连。注意与 --proxy（本机统一入口）不是一回事
+        #[arg(long, value_name = "env|off|http://host:port")]
+        egress_proxy: Option<String>,
         /// 允许虚拟网卡（TUN/TAP、WireGuard 等，如 EasyTier/Tailscale）上的地址作直连候选。
         /// 默认排除：隧道地址经转发到达、与中继同级，还会和中继路径反复切换（R189）
         #[arg(long)]
@@ -156,8 +170,8 @@ pub enum Cmd {
         #[arg(long)]
         serve_relay: bool,
         /// 成员中继的监听地址
-        #[arg(long, value_name = "地址:端口", default_value = "0.0.0.0:3340")]
-        relay_bind: String,
+        #[arg(long, value_name = "地址:端口", help = "成员中继监听地址（默认 0.0.0.0:3340；未指定且端口占用时自动换端口）")]
+        relay_bind: Option<String>,
         /// 转接 UDP 数据面（R183）：本机作为转接节点时在这个地址上收发 UDP，经本机转接的设备把数据直接作为
         /// UDP 包发过来，没有 TCP 的队头阻塞。默认 0.0.0.0:34342（R188，被占用时换随机端口）；off 关闭。
         /// 公网服务器要在防火墙/安全组放行这个 UDP 端口
@@ -448,8 +462,13 @@ pub enum Cmd {
         /// 结束后输出一份 JSON，包含完整的输出、退出码和是否超时、是否截断
         #[arg(long)]
         json: bool,
-        /// 要执行的程序及其参数
-        #[arg(last = true, required = true, value_name = "命令")]
+        /// 从文件读取脚本，通过标准输入喂给远端的 sh 执行（R256）。
+        /// 避免复杂引号嵌套：脚本内容按字节透传，不经过任何 shell 引号解析。
+        /// 与 command 二选一。
+        #[arg(long, value_name = "文件", required_unless_present = "command")]
+        script: Option<String>,
+        /// 要执行的程序及其参数；用 --script 时省略
+        #[arg(last = true, value_name = "命令")]
         command: Vec<String>,
     },
     /// 进入一台设备上的常驻终端会话（按 Ctrl-] 断开，会话继续运行）
@@ -535,6 +554,11 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: sensor_cli::SensorCmd,
     },
+    /// 统一异步任务（R261）：提交、查询、取结果、取消、列出，或作为 worker 领取任务
+    Job {
+        #[command(subcommand)]
+        cmd: job_cli::JobCmd,
+    },
     /// 审批与询问的推送唤醒（R136，UnifiedPush）：手机是审批设备时登记推送，App 不在运行时也能被唤醒
     Push {
         #[command(subcommand)]
@@ -597,7 +621,11 @@ pub enum Cmd {
     ///
     /// 用法：nexus ssh-config >> ~/.ssh/config，之后 ssh home.nexus、scp f home.nexus:/tmp/、
     /// git clone home.nexus:/path/repo 都能用，不需要任何密钥。交互式登录进入常驻会话 main。
-    SshConfig,
+    SshConfig {
+        /// 一键写入 ~/.ssh/config（R263）：已有 Nexus 段则跳过（幂等）；原文件非空时先备份
+        #[arg(long)]
+        install: bool,
+    },
     /// 终端会话的持有进程（M7.2），由常驻程序启动，不直接运行
     #[command(hide = true)]
     SessionHold {
@@ -618,10 +646,21 @@ pub enum Cmd {
         /// ssh 传入的主机名，形如 home.nexus
         host: String,
     },
+    /// 本地校验远程管理策略 JSON（F13②）：不连接节点，出错时给出字段与枚举写法的修正建议
+    Policy {
+        #[command(subcommand)]
+        cmd: PolicyCmd,
+    },
     /// 查看本机或另一个节点的状态
     Status {
         /// 节点的名字或标识；省略时为本机
         node: Option<String>,
+        /// 全网健康一屏：每设备一行（版本/在线/路径/告警），与 node 互斥（R257/F17）
+        #[arg(long, conflicts_with = "node")]
+        all: bool,
+        /// 聚合连接配置 revision 到位表（R267/F18）：只在 --all 下有效，滞后设备标 ⚠ revision
+        #[arg(long, requires = "all")]
+        revisions: bool,
         /// 以 JSON 输出
         #[arg(long)]
         json: bool,
@@ -635,6 +674,19 @@ pub enum Cmd {
         /// 只看最近的连通性事件
         #[arg(long, value_name = "条数", num_args = 0..=1, default_missing_value = "50")]
         events: Option<u32>,
+        /// 另外把证据包写到这个文件（R250）：历次结束记录与每次结束前后的诊断日志，用来报告问题
+        #[arg(long, value_name = "文件")]
+        bundle: Option<PathBuf>,
+        /// 以 JSON 输出
+        #[arg(long)]
+        json: bool,
+    },
+    /// 常驻程序上次是怎么结束的（R250）：本人停止、升级、关机重启、断电、被 kill、内存不足、崩溃、卡死……
+    /// 以及重启后恢复了什么、没恢复什么。--all 列出最近 20 次
+    LastExit {
+        /// 列出最近 20 次（旧的在前）
+        #[arg(long)]
+        all: bool,
         /// 以 JSON 输出
         #[arg(long)]
         json: bool,
@@ -687,6 +739,19 @@ pub enum Cmd {
     Path {
         /// 设备的名字或标识；省略时列出所有设备
         device: Option<String>,
+        /// 以 JSON 输出
+        #[arg(long)]
+        json: bool,
+    },
+    /// 测到另一台设备的下载、上传速率（经 Nexus 通道传真实数据，R196）
+    ///
+    /// 省略设备时选在线、往返最小的那台。会真实消耗流量：默认各方向 4 秒。
+    Speedtest {
+        /// 设备的名字或标识；省略时自动选
+        device: Option<String>,
+        /// 每个方向测几秒（1–10）
+        #[arg(long, default_value_t = nexus_wire::SPEED_TEST_DEFAULT_SECS)]
+        seconds: u32,
         /// 以 JSON 输出
         #[arg(long)]
         json: bool,
@@ -1151,6 +1216,20 @@ pub enum AnchorCmd {
 }
 
 #[derive(Subcommand, Debug)]
+pub enum PolicyCmd {
+    /// 校验策略 JSON 文件：结构、字段名与枚举写法；出错时给出修正建议
+    ///
+    /// 例：nexus policy validate candidate.json
+    Validate {
+        /// 策略 JSON 文件路径；`-` 表示从标准输入读取
+        file: String,
+        /// 以 JSON 输出校验结果（valid / summary / hints）
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 pub enum ExitCmd {
     /// 开放出口
     On {
@@ -1303,6 +1382,9 @@ pub enum RouteCmd {
         /// 按这个应用说明：Linux 受管服务（例如 browser.service）或 Android 包名
         #[arg(long, value_name = "应用")]
         app: Option<String>,
+        /// 两段决策深度解释：同时呈现 nexus 决策与本地代理引擎命中（deep route explain）
+        #[arg(long)]
+        deep: bool,
         #[arg(long)]
         json: bool,
     },
@@ -1383,6 +1465,14 @@ pub enum RouteCmd {
         /// 默认交给指定上游 SOCKS5 代理（主机:端口）
         #[arg(long, value_name = "主机:端口", group = "default_outbound")]
         socks5: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 预览规则集的等价优化：删死规则、合并同出口规则、规范化（R255 P1）；只预览不应用
+    Optimize {
+        /// 等价性通过时原子应用优化结果，并保存 LKG 供回滚
+        #[arg(long)]
+        apply: bool,
         #[arg(long)]
         json: bool,
     },
@@ -1738,6 +1828,12 @@ pub trait Ctl {
     fn diag_log(&self) -> Option<std::path::PathBuf> {
         None
     }
+
+    /// 本机常驻程序的运行与结束记录所在的目录（R250）。agent 也给：记录文件能不能读由文件权限决定
+    /// （与常驻程序同一账号的 agent 读得到，别的账号读不到）。远端与测试为空。
+    fn exit_records_dir(&self) -> Option<std::path::PathBuf> {
+        self.diag_log().and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+    }
 }
 
 tokio::task_local! {
@@ -1785,6 +1881,10 @@ impl<C: Ctl> Ctl for ReasonedCtl<'_, C> {
 
     fn diag_log(&self) -> Option<std::path::PathBuf> {
         self.inner.diag_log()
+    }
+
+    fn exit_records_dir(&self) -> Option<std::path::PathBuf> {
+        self.inner.exit_records_dir()
     }
 }
 
@@ -1880,7 +1980,7 @@ fn fail_for<K: Sink>(plain: bool, sink: &mut K, code: i32, kind: &str, message: 
 }
 
 /// 错误码对应的退出码和错误种类。
-fn exit_for(code: ErrorCode) -> (i32, &'static str) {
+pub(crate) fn exit_for(code: ErrorCode) -> (i32, &'static str) {
     match code {
         ErrorCode::UnknownNode => (EXIT_UNKNOWN_NODE, "unknown_node"),
         ErrorCode::Denied => (EXIT_DENIED, "denied"),
@@ -1889,6 +1989,7 @@ fn exit_for(code: ErrorCode) -> (i32, &'static str) {
         ErrorCode::InvalidState => (EXIT_INVALID_STATE, "invalid_state"),
         ErrorCode::InvalidInput => (EXIT_INVALID_INPUT, "invalid_input"),
         ErrorCode::Unreachable => (EXIT_UNREACHABLE, "unreachable"),
+        ErrorCode::ConnectTimeout => (EXIT_TIMED_OUT, "connect_timeout"),
         ErrorCode::SpawnFailed => (EXIT_SPAWN_FAILED, "spawn_failed"),
         ErrorCode::NotFound => (EXIT_NOT_FOUND, "not_found"),
         ErrorCode::UnsupportedVersion => (EXIT_VERSION, "version"),
@@ -1931,7 +2032,7 @@ pub async fn call<C: Ctl>(ctl: &C, req: CtlRequest) -> io::Result<CtlResponse> {
 pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &C, stdin: &mut R, sink: &mut K) -> i32 {
     let (req, json) = match cmd {
         Cmd::Daemon { .. } => return fail(sink, EXIT_USAGE, "usage", "daemon 不是客户端命令"),
-        Cmd::Exec { node, timeout, max_output, cwd, env, json, command } => {
+        Cmd::Exec { node, timeout, max_output, cwd, env, json, script, command } => {
             let mut pairs = Vec::new();
             for kv in env {
                 match kv.split_once('=') {
@@ -1942,19 +2043,43 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             if timeout.is_some_and(|t| !(t > 0.0 && t.is_finite())) {
                 return fail(sink, EXIT_USAGE, "usage", "--timeout 必须是正数");
             }
+            let timeout_ms = timeout.map(|t| (t * 1000.0).ceil() as u64);
+            if let Some(path) = script {
+                // R256：脚本按字节透传给远端 sh 的标准输入，绕开 shell 引号嵌套（F12①）。
+                if !command.is_empty() {
+                    return fail(sink, EXIT_USAGE, "usage", "--script 与 command 不能同时使用");
+                }
+                let bytes = match std::fs::read(path) {
+                    Ok(b) => b,
+                    Err(e) => return fail(sink, EXIT_USAGE, "usage", &format!("读取脚本文件失败：{e}")),
+                };
+                let spec = script_exec_spec(cwd.clone(), pairs, timeout_ms, *max_output);
+                let mut input = std::io::Cursor::new(bytes);
+                return exec(ctl, CtlRequest::Exec { node: node.clone(), spec }, *json, &mut input, sink).await;
+            }
+            if command.is_empty() {
+                return fail(sink, EXIT_USAGE, "usage", "需要 command 或 --script");
+            }
             let spec = ExecSpec {
                 program: command[0].clone(),
                 args: command[1..].to_vec(),
                 cwd: cwd.clone(),
                 env: pairs,
-                timeout_ms: timeout.map(|t| (t * 1000.0).ceil() as u64),
+                timeout_ms,
                 max_output: *max_output,
             };
             return exec(ctl, CtlRequest::Exec { node: node.clone(), spec }, *json, stdin, sink).await;
         }
-        Cmd::Status { node: None, json } => (CtlRequest::Status, *json),
-        Cmd::Doctor { node: None, events: None, json } => return doctor::run(ctl, *json, sink).await,
-        Cmd::Doctor { node, events, json } => {
+        Cmd::LastExit { all, json } => return last_exit_cmd(ctl, *all, *json, sink),
+        Cmd::Status { node: None, all: true, json, revisions } => return status_all::run(ctl, *revisions, *json, sink).await,
+        Cmd::Status { node: None, all: false, json, .. } => (CtlRequest::Status, *json),
+        Cmd::Doctor { node: None, events: None, bundle, json } => {
+            return doctor::run_with(ctl, *json, bundle.as_deref(), sink).await
+        }
+        Cmd::Doctor { bundle: Some(_), .. } => {
+            return fail(sink, EXIT_USAGE, "usage", "--bundle 只用于本机体检，不能和 --node、--events 一起用");
+        }
+        Cmd::Doctor { node, events, json, .. } => {
             let op = connectivity_cli::Op::Doctor { node: node.clone(), events: *events };
             return connectivity_cli::run(op, *json, ctl, sink).await;
         }
@@ -1988,6 +2113,12 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             return question_answer(ctl, id, node.clone(), *yes, *no, choose, text.as_deref(), *json, sink).await
         }
         Cmd::Path { device, json } => (CtlRequest::Paths { device: device.clone() }, *json),
+        Cmd::Speedtest { device, seconds, json } => {
+            if !(1..=10).contains(seconds) {
+                return fail(sink, EXIT_USAGE, "usage", &format!("--seconds 只接受 1–10：{seconds}"));
+            }
+            (CtlRequest::SpeedTest { device: device.clone(), seconds: *seconds }, *json)
+        }
         Cmd::Upgrade { status: true, json, .. } => (CtlRequest::UpgradeStatus, *json),
         Cmd::Upgrade { rollback: true, json, .. } => (CtlRequest::UpgradeRollback, *json),
         Cmd::Upgrade { file, confirm_within, force, json, to, all, .. } => {
@@ -2015,7 +2146,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             };
             (CtlRequest::Interfaces { set }, *json)
         }
-        Cmd::Status { node: Some(n), json } => (CtlRequest::RemoteStatus { node: n.clone() }, *json),
+        Cmd::Status { node: Some(n), all: _, json, .. } => (CtlRequest::RemoteStatus { node: n.clone() }, *json),
         // 这里是非交互的入口（交互式见 run_recovery_interactive）：抄写校验必须显式跳过（R144）。
         Cmd::Init { skip_recovery_check: false, .. }
         | Cmd::RotateRoot { skip_recovery_check: false, .. }
@@ -2133,7 +2264,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         Cmd::Route { cmd: RouteCmd::Rm { index, json } } => (CtlRequest::RouteRm { index: *index }, *json),
         Cmd::Route { cmd: RouteCmd::Ls { json } } => (CtlRequest::RouteList, *json),
         Cmd::Route { cmd: RouteCmd::Paths { json } } => (CtlRequest::RoutePaths, *json),
-        Cmd::Route { cmd: RouteCmd::Explain { target, app, json } } => {
+        Cmd::Route { cmd: RouteCmd::Explain { target, app, json, deep: _ } } => {
             if nexus_net_core::Target::parse(target).is_none() {
                 return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &format!("目标应当写成 主机:端口：{target}"));
             }
@@ -2364,7 +2495,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             };
         }
         Cmd::Mcp => return mcp(ctl, stdin, sink).await,
-        Cmd::SshConfig | Cmd::SshProxy { .. } | Cmd::SessionHold { .. } | Cmd::ProtocolVersion | Cmd::Ui { .. } | Cmd::Web { cmd: WebCmd::Serve { .. } } => {
+        Cmd::Policy { .. } | Cmd::SshConfig { .. } | Cmd::SshProxy { .. } | Cmd::SessionHold { .. } | Cmd::ProtocolVersion | Cmd::Ui { .. } | Cmd::Web { cmd: WebCmd::Serve { .. } } => {
             return fail(sink, EXIT_USAGE, "usage", "这条命令只能由 nexus 程序直接运行")
         }
         Cmd::Agent { cmd: AgentCmd::Issue { label, grants, asks, signs, ttl, json, .. } } => {
@@ -2387,6 +2518,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         Cmd::Approval { cmd: ApprovalCmd::Ls { node, json } } => (CtlRequest::ApprovalListV2 { node: node.clone() }, *json),
         Cmd::Approval { cmd: ApprovalCmd::Signer { cmd } } => return signed_approval_cli::run_signer(cmd, ctl, sink).await,
         Cmd::Sensor { cmd } => return sensor_cli::run(cmd, ctl, sink).await,
+        Cmd::Job { cmd } => return job_cli::run(cmd, ctl, stdin, sink).await,
         Cmd::Push { cmd } => return push_wake_cli::run(cmd, ctl, sink).await,
         Cmd::Approval { cmd: ApprovalCmd::Approve { id, node, ttl, sign_key, json } } => {
             let decision = match ttl {
@@ -2607,6 +2739,9 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         Cmd::ProxyEngine { .. } => {
             return fail(sink, EXIT_USAGE, "usage", "proxy-engine 需由 nexus 可执行文件直接运行");
         }
+        Cmd::Route { cmd: RouteCmd::Optimize { .. } } => {
+            return fail(sink, EXIT_USAGE, "usage", "route optimize 需由 nexus 可执行文件直接运行");
+        }
     };
     let plain = plain_errors(cmd);
     let resp = match call(ctl, req).await {
@@ -2617,8 +2752,15 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         Ok(r) => r,
     };
     let text = match resp {
-        CtlResponse::Error(e) if plain => return fail_plain(sink, exit_for(e.code).0, &e.message),
-        CtlResponse::Error(e) => return fail_wire(sink, &e),
+        CtlResponse::Error(e) => {
+            if let Cmd::Device { cmd: DeviceCmd::Approve { json, .. } } = cmd {
+                return join_diagnose::fail_approve(sink, &e, *json);
+            }
+            if plain {
+                return fail_plain(sink, exit_for(e.code).0, &e.message);
+            }
+            return fail_wire(sink, &e);
+        }
         CtlResponse::Exec(_)
         | CtlResponse::Session(_)
         | CtlResponse::SshHostKey(_)
@@ -2632,6 +2774,9 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         | CtlResponse::RecoverySharesStatus(_)
         | CtlResponse::RecoveryShareRequests(_)
         | CtlResponse::RecoverFromShares(_)
+        | CtlResponse::Job(_)
+        | CtlResponse::JobResult { .. }
+        | CtlResponse::Jobs(_)
         | CtlResponse::Drive(_) => {
             return fail(sink, EXIT_INTERNAL, "internal", "常驻程序的回应无法理解")
         }
@@ -3741,6 +3886,13 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 }
             }
         }
+        CtlResponse::SpeedTest(r) => {
+            if json {
+                doc(json!({ "schema": JSON_SCHEMA, "speedtest": speedtest_json(&r) }))
+            } else {
+                speedtest_text(&r)
+            }
+        }
         CtlResponse::Paths(devices) => {
             if json {
                 let list: Vec<Value> = devices
@@ -3851,6 +4003,10 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 }
                 if let Some(l) = &local {
                     v["local_network"] = local_network_json(l);
+                }
+                // 上次怎么结束（R250）：只在查看本机时，读本机数据目录里的记录。
+                if let (Cmd::Status { node: None, .. }, Some(dir)) = (cmd, ctl.exit_records_dir()) {
+                    v["last_exit"] = last_exit::latest(&dir).map_or(Value::Null, |e| e.to_json());
                 }
                 doc(v)
             } else {
@@ -4394,6 +4550,7 @@ pub const MCP_REASON_TOOLS: &[&str] = &[
     "phone_capture_photo",
     "phone_record_audio",
     "phone_get_location",
+    "nexus_job_submit",
 ];
 
 fn mcp_tools() -> Value {
@@ -4433,6 +4590,11 @@ fn mcp_tool_list() -> Value {
             "name": "nexus_status",
             "description": "查看一台设备的状态；不给 node 时为本机。",
             "inputSchema": { "type": "object", "properties": { "node": node } },
+        },
+        {
+            "name": "nexus_last_exit",
+            "description": "本机常驻程序上次是怎么结束的（R250）。reason 是固定英文枚举：clean_stop、terminated、interrupted、upgrade、error、stall_watchdog、panic、reboot、power_loss、killed、low_memory、system_killed、user_force_stop、crash、anr、unknown；hint 是建议的下一步：none、retry、check_memory、report_bug、wait_user:battery_whitelist（需要本人去手机设置里放行，可用 ask_human 请本人处理）；restored / not_restored 列出重启后恢复了的和没恢复的东西（terminal:<会话>:programs 表示会话里原来运行的程序已经没了）；crash_loop 为真时不要反复重试重操作。all 为真时列出最近 20 次。",
+            "inputSchema": { "type": "object", "properties": { "all": { "type": "boolean" } } },
         },
         {
             "name": "nexus_services",
@@ -4647,6 +4809,68 @@ fn mcp_tool_list() -> Value {
                 "required": ["rules_yaml"],
             },
         },
+        {
+            "name": "nexus_job_submit",
+            "description": "提交一个异步任务，立即返回 job_id；之后用 nexus_job_status / nexus_job_result 查询。授权复用 svc.connect@<设备>/svc/<能力>。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node": { "type": "string", "description": "任务所在设备；省略时为本机" },
+                    "capability": { "type": "string", "description": "目标能力名（发布的服务名或 worker 能力名）" },
+                    "input": { "type": "string", "description": "任务输入文本（默认空）" },
+                    "idempotency_key": { "type": "string", "description": "可选幂等键：重复提交返回原任务" },
+                    "ttl": { "type": "string", "description": "任务有效期，例如 30m、24h（默认 24h）" },
+                },
+                "required": ["capability"],
+            },
+        },
+        {
+            "name": "nexus_job_status",
+            "description": "查询异步任务的状态、尝试次数与错误。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "job_id": { "type": "string", "description": "任务编号" },
+                    "node": { "type": "string", "description": "任务所在设备；省略时为本机" },
+                },
+                "required": ["job_id"],
+            },
+        },
+        {
+            "name": "nexus_job_result",
+            "description": "取异步任务的结果；成功时返回 result_text（UTF-8）和 result_base64。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "job_id": { "type": "string", "description": "任务编号" },
+                    "node": { "type": "string", "description": "任务所在设备；省略时为本机" },
+                },
+                "required": ["job_id"],
+            },
+        },
+        {
+            "name": "nexus_job_cancel",
+            "description": "取消一个尚未结束的异步任务。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "job_id": { "type": "string", "description": "任务编号" },
+                    "node": { "type": "string", "description": "任务所在设备；省略时为本机" },
+                },
+                "required": ["job_id"],
+            },
+        },
+        {
+            "name": "nexus_job_ls",
+            "description": "列出你的异步任务，可按能力过滤。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node": { "type": "string", "description": "任务所在设备；省略时为本机" },
+                    "capability": { "type": "string", "description": "只看这个能力" },
+                },
+            },
+        },
     ])
 }
 
@@ -4723,7 +4947,8 @@ async fn mcp_call<C: Ctl>(ctl: &C, name: &str, args: &Value) -> (Value, bool) {
 
     let cmd = match name {
         "nexus_ls" => Cmd::Ls { node: None, json: true },
-        "nexus_status" => Cmd::Status { node: text("node"), json: true },
+        "nexus_status" => Cmd::Status { node: text("node"), all: false, revisions: false, json: true },
+        "nexus_last_exit" => Cmd::LastExit { all: flag("all"), json: true },
         "nexus_services" => match text("node") {
             Some(node) => Cmd::Ls { node: Some(node), json: true },
             None => return (json!({ "error": "usage", "message": "缺少 node" }), true),
@@ -4757,6 +4982,7 @@ async fn mcp_call<C: Ctl>(ctl: &C, name: &str, args: &Value) -> (Value, bool) {
                     cwd: text("cwd"),
                     env,
                     json: true,
+                    script: None,
                     command,
                 },
                 _ => return (json!({ "error": "usage", "message": "需要 node 和非空的 command 数组" }), true),
@@ -4855,7 +5081,7 @@ async fn mcp_call<C: Ctl>(ctl: &C, name: &str, args: &Value) -> (Value, bool) {
         },
         "nexus_path" => Cmd::Path { device: text("device"), json: true },
         "nexus_route_explain" => match text("target") {
-            Some(target) => Cmd::Route { cmd: RouteCmd::Explain { target, app: text("app"), json: true } },
+            Some(target) => Cmd::Route { cmd: RouteCmd::Explain { target, app: text("app"), deep: false, json: true } },
             None => return (json!({ "error": "usage", "message": "缺少 target" }), true),
         },
         "nexus_audit" => {
@@ -4871,6 +5097,45 @@ async fn mcp_call<C: Ctl>(ctl: &C, name: &str, args: &Value) -> (Value, bool) {
             let limit = args.get("limit").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).unwrap_or(20);
             Cmd::Flow { cmd: FlowCmd::Ls { limit, json: true } }
         }
+        "nexus_job_submit" => {
+            let Some(capability) = text("capability") else {
+                return (json!({ "error": "usage", "message": "缺少 capability" }), true);
+            };
+            let node = text("node");
+            let target = match &node {
+                Some(n) => format!("{n}/{capability}"),
+                None => capability,
+            };
+            Cmd::Job {
+                cmd: job_cli::JobCmd::Submit {
+                    target,
+                    input: Some(text("input").unwrap_or_default()),
+                    input_file: None,
+                    idempotency_key: text("idempotency_key"),
+                    ttl: text("ttl").unwrap_or_else(|| "24h".into()),
+                    wait: false,
+                    poll_interval: 1.0,
+                    json: true,
+                },
+            }
+        }
+        "nexus_job_status" => match text("job_id") {
+            Some(job_id) => Cmd::Job { cmd: job_cli::JobCmd::Status { job_id, node: text("node"), json: true } },
+            None => return (json!({ "error": "usage", "message": "缺少 job_id" }), true),
+        },
+        "nexus_job_result" => match text("job_id") {
+            Some(job_id) => Cmd::Job {
+                cmd: job_cli::JobCmd::Result { job_id, node: text("node"), out: None, json: true },
+            },
+            None => return (json!({ "error": "usage", "message": "缺少 job_id" }), true),
+        },
+        "nexus_job_cancel" => match text("job_id") {
+            Some(job_id) => Cmd::Job { cmd: job_cli::JobCmd::Cancel { job_id, node: text("node"), json: true } },
+            None => return (json!({ "error": "usage", "message": "缺少 job_id" }), true),
+        },
+        "nexus_job_ls" => Cmd::Job {
+            cmd: job_cli::JobCmd::Ls { node: text("node"), capability: text("capability"), json: true },
+        },
         "nexus_policy_simulate" => {
             let Some(yaml) = text("rules_yaml") else {
                 return (json!({ "error": "usage", "message": "缺少 rules_yaml" }), true);
@@ -5390,6 +5655,27 @@ fn env_key(s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' }).collect()
 }
 
+/// R256（F12①）：为 `--script` 构造执行规格。
+///
+/// 脚本内容不进入命令行参数，而是作为标准输入字节流喂给远端的 `sh`，
+/// 从根本上绕开 `--script` 文件里复杂引号嵌套导致的间歇超时/解析错误。
+/// 远端只需 POSIX `sh`（`sh` 从 stdin 读命令是标准行为），无需 base64 等额外工具。
+fn script_exec_spec(
+    cwd: Option<String>,
+    env: Vec<(String, String)>,
+    timeout_ms: Option<u64>,
+    max_output: u64,
+) -> ExecSpec {
+    ExecSpec {
+        program: "sh".to_string(),
+        args: Vec::new(),
+        cwd,
+        env,
+        timeout_ms,
+        max_output,
+    }
+}
+
 /// `nexus exec`：把本机标准输入送过去，把输出实时写出（或在 `--json` 时最后一次性输出）。
 async fn exec<C: Ctl, R: AsyncRead + Unpin, K: Sink>(ctl: &C, req: CtlRequest, json: bool, stdin: &mut R, sink: &mut K) -> i32 {
     let mut session = match ctl.open(req).await {
@@ -5435,7 +5721,7 @@ async fn exec<C: Ctl, R: AsyncRead + Unpin, K: Sink>(ctl: &C, req: CtlRequest, j
     if json {
         let (stdout, stdout_b64) = text_or_base64(&collected.stdout);
         let (stderr, stderr_b64) = text_or_base64(&collected.stderr);
-        let v = json!({
+        let mut v = json!({
             "schema": JSON_SCHEMA,
             "exit_code": result.exit_code,
             "signal": result.signal,
@@ -5447,6 +5733,9 @@ async fn exec<C: Ctl, R: AsyncRead + Unpin, K: Sink>(ctl: &C, req: CtlRequest, j
             "stderr": stderr,
             "stderr_base64": stderr_b64,
         });
+        if result.timed_out {
+            v["hint"] = json!("命令已启动但未在 --timeout 内返回：可试 nexus ssh <节点> 进入常驻会话排查（长任务建议用 sandbox_exec_async / --script）");
+        }
         sink.out(doc(v).as_bytes());
     }
     exec_exit_code(&result, json, sink)
@@ -5459,7 +5748,7 @@ fn exec_exit_code<K: Sink>(r: &ExecResult, json: bool, sink: &mut K) -> i32 {
         }
     };
     if r.timed_out {
-        note(sink, "timed_out", format!("命令在 {} 毫秒后因超时被终止", r.duration_ms));
+        note(sink, "timed_out", format!("命令已启动，但在 {} 毫秒后仍未返回，已被终止（与连接超时不同）；可试 nexus ssh <节点> 进入常驻会话排查（长任务建议用 sandbox_exec_async / --script）", r.duration_ms));
         return EXIT_TIMED_OUT;
     }
     if r.truncated {
@@ -5766,6 +6055,65 @@ fn approvals_text(list: &[nexus_wire::ApprovalInfo], unreachable: &[String]) -> 
         out.push_str(&format!("没能问到：{}\n", unreachable.join("、")));
     }
     out
+}
+
+/// `nexus last-exit`（R250）：直接读本机数据目录里的结束记录，不经常驻程序（常驻程序可能正没起来）。
+fn last_exit_cmd<C: Ctl, K: Sink>(ctl: &C, all: bool, json_out: bool, sink: &mut K) -> i32 {
+    let Some(dir) = ctl.exit_records_dir() else {
+        return fail(sink, EXIT_INVALID_INPUT, "invalid_input", "不知道本机的数据目录：用 --data-dir 或 NEXUS_DATA_DIR 指定");
+    };
+    let hist = last_exit::history(&dir);
+    if json_out {
+        let v = if all {
+            json!({ "schema": JSON_SCHEMA, "exits": hist.iter().map(last_exit::LastExit::to_json).collect::<Vec<_>>() })
+        } else {
+            json!({ "schema": JSON_SCHEMA, "last_exit": hist.last().map_or(Value::Null, last_exit::LastExit::to_json) })
+        };
+        sink.out(doc(v).as_bytes());
+        return 0;
+    }
+    if hist.is_empty() {
+        sink.out("还没有结束记录（常驻程序第一次运行，或是 0.6.9 及更早的版本）\n".as_bytes());
+        return 0;
+    }
+    let shown: Vec<&last_exit::LastExit> = if all { hist.iter().collect() } else { hist.last().into_iter().collect() };
+    let text: String = shown.iter().map(|e| e.human()).collect::<Vec<_>>().join("\n");
+    sink.out(text.as_bytes());
+    0
+}
+
+/// 测速结果（R196）的 JSON：原始字节与毫秒，另给算好的 Mbit/s（时长为 0 时为空）。
+pub fn speedtest_json(r: &nexus_wire::SpeedTestReport) -> Value {
+    json!({
+        "device": r.device,
+        "path": path_str(r.path),
+        "rtt_ms": r.rtt_ms,
+        "down_bytes": r.down_bytes,
+        "down_ms": r.down_ms,
+        "up_bytes": r.up_bytes,
+        "up_ms": r.up_ms,
+        "down_mbps": r.down_mbps(),
+        "up_mbps": r.up_mbps(),
+    })
+}
+
+/// 测速结果（R196）给人看的一行：`到 laptop（直连，往返 38 ms）：下载 42.1 Mbit/s，上传 18.3 Mbit/s`。
+pub fn speedtest_text(r: &nexus_wire::SpeedTestReport) -> String {
+    let mut how = Vec::new();
+    match r.path {
+        Some(PathKind::Direct) => how.push("直连".to_string()),
+        Some(PathKind::Relay) => how.push("中继".to_string()),
+        None => {}
+    }
+    if let Some(ms) = r.rtt_ms {
+        how.push(format!("往返 {ms} ms"));
+    }
+    let rate = |v: Option<f64>| match v {
+        Some(v) => format!("{v:.1} Mbit/s"),
+        None => "未测出".to_string(),
+    };
+    let head = if how.is_empty() { format!("到 {}", r.device) } else { format!("到 {}（{}）", r.device, how.join("，")) };
+    format!("{head}：下载 {}，上传 {}\n", rate(r.down_mbps()), rate(r.up_mbps()))
 }
 
 fn doc(v: Value) -> String {
@@ -6685,8 +7033,228 @@ fn read_unified_input(file: &std::path::Path) -> Result<nexus_net_core::import::
     })
 }
 
+/// R263（F11②）：生成写入 ~/.ssh/config 的 Nexus 配置块（与 `nexus ssh-config` 打印内容一致）。
+pub fn ssh_config_block(exe: &std::path::Path, data_dir: &std::path::Path) -> String {
+    format!(
+        "\n# Nexus：ssh <设备名>.nexus（由 nexus ssh-config 生成）\n\
+         Host *.nexus\n\
+         \x20   ProxyCommand \"{exe}\" --data-dir \"{dir}\" ssh-proxy %h\n\
+         \x20   UserKnownHostsFile \"{dir}/ssh_known_hosts\"\n\
+         \x20   StrictHostKeyChecking accept-new\n\
+         \x20   LogLevel ERROR\n",
+        exe = exe.display(),
+        dir = data_dir.display(),
+    )
+}
+
+/// R263：已有 ssh config 内容里是否已经包含 Nexus 段。
+pub fn ssh_config_installed(existing: &str) -> bool {
+    existing.contains("Host *.nexus") && existing.contains("ssh-proxy")
+}
+
+/// R263：把 Nexus 配置块幂等并入已有 config 内容；返回 (合并结果, 是否发生变化)。
+pub fn merge_ssh_config(existing: &str, block: &str) -> (String, bool) {
+    if ssh_config_installed(existing) {
+        return (existing.to_string(), false);
+    }
+    let block = block.trim_start_matches('\n');
+    if existing.trim().is_empty() {
+        return (block.to_string(), true);
+    }
+    let mut out = existing.to_string();
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push('\n');
+    out.push_str(block);
+    (out, true)
+}
+
+/// R263：~/.ssh/config 路径（HOME；Windows 用 USERPROFILE）。
+pub fn ssh_config_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|h| std::path::PathBuf::from(h).join(".ssh").join("config"))
+}
+
+/// R263：把 Nexus 配置块幂等写入指定 ssh config 文件。
+/// - 已含 Nexus 段 → 不改动，返回 (false, None)
+/// - 原文件非空 → 先备份为 <配置>.nexus-bak
+/// - 写临时文件再 rename（Unix 下 0600）
+pub fn install_ssh_config_at(
+    path: &std::path::Path,
+    block: &str,
+) -> std::io::Result<(bool, Option<std::path::PathBuf>)> {
+    let existing = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    let (merged, changed) = merge_ssh_config(&existing, block);
+    if !changed {
+        return Ok((false, None));
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let backup = if existing.is_empty() {
+        None
+    } else {
+        let b = path.with_extension("nexus-bak");
+        std::fs::write(&b, &existing)?;
+        Some(b)
+    };
+    let tmp = path.with_extension("nexus-tmp");
+    std::fs::write(&tmp, &merged)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok((true, backup))
+}
+
 #[cfg(test)]
 mod tests {
+    // covers: R263
+    #[test]
+    fn ssh_config_block_contains_expected_entries() {
+        let b = super::ssh_config_block(
+            std::path::Path::new("/usr/bin/nexus"),
+            std::path::Path::new("/home/u/.local/share/nexus"),
+        );
+        assert!(b.contains("Host *.nexus"));
+        assert!(b.contains("ProxyCommand \"/usr/bin/nexus\" --data-dir \"/home/u/.local/share/nexus\" ssh-proxy %h"), "{b}");
+        assert!(b.contains("UserKnownHostsFile \"/home/u/.local/share/nexus/ssh_known_hosts\""), "{b}");
+    }
+
+    // covers: R263
+    #[test]
+    fn ssh_config_merge_is_idempotent() {
+        let block = super::ssh_config_block(
+            std::path::Path::new("/usr/bin/nexus"),
+            std::path::Path::new("/data/nexus"),
+        );
+        let (m1, c1) = super::merge_ssh_config("", &block);
+        assert!(c1);
+        assert!(m1.starts_with("# Nexus"), "{m1}");
+        let (m2, c2) = super::merge_ssh_config(&m1, &block);
+        assert!(!c2, "已有 Nexus 段时不应再改");
+        assert_eq!(m1, m2);
+    }
+
+    // covers: R263
+    #[test]
+    fn ssh_config_merge_keeps_existing_content() {
+        let block = super::ssh_config_block(
+            std::path::Path::new("/usr/bin/nexus"),
+            std::path::Path::new("/data/nexus"),
+        );
+        let existing = "Host foo\n  HostName 1.2.3.4\n";
+        let (merged, changed) = super::merge_ssh_config(existing, &block);
+        assert!(changed);
+        assert!(merged.starts_with("Host foo"), "{merged}");
+        assert!(merged.contains("Host *.nexus"));
+        assert!(super::ssh_config_installed(&merged));
+    }
+
+    // covers: R263
+    #[test]
+    fn install_ssh_config_at_is_idempotent_and_backs_up() {
+        let dir = std::env::temp_dir().join(format!("nexus-ssh-config-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("config");
+        let block = super::ssh_config_block(
+            std::path::Path::new("/usr/bin/nexus"),
+            std::path::Path::new("/data/nexus"),
+        );
+
+        // 第一次：创建
+        let (changed, backup) = super::install_ssh_config_at(&path, &block).unwrap();
+        assert!(changed);
+        assert!(backup.is_none());
+        assert!(std::fs::read_to_string(&path).unwrap().contains("Host *.nexus"));
+
+        // 第二次：幂等
+        let (changed, backup) = super::install_ssh_config_at(&path, &block).unwrap();
+        assert!(!changed);
+        assert!(backup.is_none());
+
+        // 已有其它配置：备份后追加
+        std::fs::write(&path, "Host old\n  HostName 10.0.0.1\n").unwrap();
+        let (changed, backup) = super::install_ssh_config_at(&path, &block).unwrap();
+        assert!(changed);
+        let bak = backup.expect("应备份原文件");
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), "Host old\n  HostName 10.0.0.1\n");
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(after.starts_with("Host old"));
+        assert!(after.contains("Host *.nexus"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // covers: R262
+    #[test]
+    fn exec_timeout_hint_mentions_ssh_and_async() {
+        use nexus_wire::ExecResult;
+        let r = ExecResult { exit_code: None, signal: None, timed_out: true, truncated: false, duration_ms: 300_000 };
+        let mut sink = Captured::default();
+        let code = super::exec_exit_code(&r, false, &mut sink);
+        assert_eq!(code, EXIT_TIMED_OUT);
+        let err = String::from_utf8_lossy(&sink.stderr);
+        assert!(err.contains("nexus ssh"), "超时提示应引导救援通道: {err}");
+        assert!(err.contains("sandbox_exec_async"), "超时提示应引导异步执行: {err}");
+    }
+
+    // covers: R262
+    #[test]
+    fn exec_timeout_hint_json_mode_has_no_stderr_note() {
+        use nexus_wire::ExecResult;
+        let r = ExecResult { exit_code: None, signal: None, timed_out: true, truncated: false, duration_ms: 300_000 };
+        let mut sink = Captured::default();
+        let code = super::exec_exit_code(&r, true, &mut sink);
+        assert_eq!(code, EXIT_TIMED_OUT);
+        assert!(sink.stderr.is_empty(), "JSON 模式不在 stderr 重复输出提示");
+    }
+
+    // covers: R256
+    #[test]
+    fn script_exec_spec_feeds_sh_via_stdin() {
+        let spec = super::script_exec_spec(
+            Some("/tmp".into()),
+            vec![("A".into(), "1".into())],
+            Some(5000),
+            1024,
+        );
+        assert_eq!(spec.program, "sh");
+        assert!(spec.args.is_empty(), "脚本内容走 stdin，不进命令行参数");
+        assert_eq!(spec.cwd, Some("/tmp".into()));
+        assert_eq!(spec.env, vec![("A".into(), "1".into())]);
+        assert_eq!(spec.timeout_ms, Some(5000));
+        assert_eq!(spec.max_output, 1024);
+    }
+
+    // covers: R256
+    #[test]
+    fn script_exec_spec_passes_through_quoting_verbatim() {
+        // 脚本即使含复杂引号/连续换行，也原样走 stdin，不经 shell 解析。
+        let script = b"echo 'a b'\nprintf \"%s\\n\" \"$HOME\"\n";
+        let spec = super::script_exec_spec(None, vec![], None, 4096);
+        assert_eq!(spec.program, "sh");
+        assert!(spec.args.is_empty());
+        // stdin 是独立的字节流；这里仅断言脚本字节未被改写（构造层无转义）。
+        let mut input = std::io::Cursor::new(script.to_vec());
+        let mut got = Vec::new();
+        std::io::Read::read_to_end(&mut input, &mut got).unwrap();
+        assert_eq!(got, script);
+    }
+
     #[test]
     fn open_url_prefers_path_then_template_then_root() {
         let env = vec![("TOKEN".to_string(), "x".to_string()), ("BASE_URL".to_string(), "http://{addr}/v1".to_string())];
@@ -6927,5 +7495,52 @@ mod tests {
         assert_eq!((shares[2]["revoked"].as_bool(), shares[2]["expired"].as_bool(), shares[2]["state"].as_str()), (Some(false), Some(false), Some("exhausted")));
         assert_eq!((shares[3]["revoked"].as_bool(), shares[3]["expired"].as_bool(), shares[3]["state"].as_str()), (Some(true), Some(false), Some("revoked")));
         assert_eq!((shares[4]["revoked"].as_bool(), shares[4]["expired"].as_bool(), shares[4]["state"].as_str()), (Some(true), Some(true), Some("revoked")));
+    }
+
+    // covers: R196
+    // FP-R196-08：测速结果给人看的一行与 JSON。
+    #[test]
+    fn speedtest_output() {
+        let r = nexus_wire::SpeedTestReport {
+            device: "laptop".into(),
+            path: Some(PathKind::Direct),
+            rtt_ms: Some(38),
+            down_bytes: 21_050_000,
+            down_ms: 4_000,
+            up_bytes: 9_150_000,
+            up_ms: 4_000,
+        };
+        assert_eq!(speedtest_text(&r), "到 laptop（直连，往返 38 ms）：下载 42.1 Mbit/s，上传 18.3 Mbit/s\n");
+        let j = speedtest_json(&r);
+        assert_eq!(j["path"], "direct");
+        assert_eq!(j["rtt_ms"], 38);
+        assert!((j["down_mbps"].as_f64().unwrap() - 42.1).abs() < 1e-9);
+        // 没有往返、路径不知道、时长为 0（测不出）。
+        let r = nexus_wire::SpeedTestReport { path: None, rtt_ms: None, up_ms: 0, ..r };
+        assert_eq!(speedtest_text(&r), "到 laptop：下载 42.1 Mbit/s，上传 未测出\n");
+        assert!(speedtest_json(&r)["up_mbps"].is_null());
+        let relay = nexus_wire::SpeedTestReport { path: Some(PathKind::Relay), ..r };
+        assert!(speedtest_text(&relay).starts_with("到 laptop（中继）："));
+    }
+}
+
+#[cfg(test)]
+mod exec_timeout_distinction {
+    // covers: R270
+    use super::*;
+
+    #[test]
+    fn connect_timeout_and_command_timeout_are_distinct() {
+        // 连接超时：error=connect_timeout，退出码与"命令未返回"同为超时但 kind 不同。
+        assert_eq!(exit_for(ErrorCode::ConnectTimeout), (EXIT_TIMED_OUT, "connect_timeout"));
+        assert_eq!(exit_for(ErrorCode::Unreachable), (EXIT_UNREACHABLE, "unreachable"));
+
+        // 命令已启动但未返回：timed_out 提示明确区分"与连接超时不同"并引导救援通道。
+        let r = nexus_wire::ExecResult { exit_code: None, signal: None, timed_out: true, truncated: false, duration_ms: 300_000 };
+        let mut sink = Captured::default();
+        let code = exec_exit_code(&r, false, &mut sink);
+        assert_eq!(code, EXIT_TIMED_OUT);
+        let err = String::from_utf8_lossy(&sink.stderr);
+        assert!(err.contains("连接超时") && err.contains("nexus ssh"), "{err}");
     }
 }

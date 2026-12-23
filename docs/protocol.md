@@ -239,6 +239,21 @@ M7.1 起，同一协议主版本内的任何两个版本互相连得上（R65）
 不含 URL、路径、源地址、订阅地址与控制器 secret。旧设备（19.28 及更早）解不出新请求，
 回应 `UnsupportedVersion`（「版本较旧，请升级」），不误读。新增 fixtures `19.29.txt`。
 
+### 19.30：设备间测速（R196）
+
+请求末尾（19.28 的 `WebPushUnregister` 之后）追加 `SpeedTest { duration_ms: u32 }`，回应末尾（`WebSignChallenge` 之后）追加
+`SpeedTestReceived { bytes: u64, elapsed_us: u64 }`；两者都 `#[cfg(not(target_arch = "wasm32"))]`（都是最后一个变体，网页节点不需要占位）。
+授权与 `NodeInfo` 相同（`node.info@<对端>`）。对端把 `duration_ms` 限制在 1000–10000；同时只服务一次测速，正在测时回应
+`InvalidState`（“<对端> 正在进行另一次测速，请稍后再试”）。否则回应 `Ok`，之后这条流：
+
+1. 下载：对端连续发 `Vec<u8>` 帧（每帧 64 KiB 填充）满时长，再发一个空的 `Vec<u8>` 帧表示结束；
+2. 上传：调用方同样发满时长，再发空帧；对端从收到第一帧起计时到空帧止，回应 `SpeedTestReceived`（字节数不含第一帧）。
+   上传由接收方计时，发送方缓冲里的字节不会把速率算高；下载由调用方按同样方式计时。
+
+任一方向超过时长加 15 秒没结束，对端放弃这次测速并释放占用。旧设备回应 `UnsupportedVersion`：调用方说明“对方版本太旧，不支持测速”。
+本机控制通道追加 `CtlRequest::SpeedTest { device: Option<String>, seconds: u32 }` 与 `CtlResponse::SpeedTest(SpeedTestReport)`
+（`device` 为空时选在线、往返最小的其他设备；`seconds` 为 0 时取 4）。新增 fixtures `19.30.txt`。
+
 ### 19.17：多端口服务组（R159）
 
 请求末尾追加 `SvcGroups`（授权同 `SvcList`，即 `node.info`；回应 `SvcGroups(Vec<ServiceGroupInfo>)`，只含调用者有 `svc.connect@<设备>/svc/<组>` 的组，不含发布方本机地址）、

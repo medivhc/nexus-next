@@ -88,6 +88,9 @@ export function ServiceDiagnostics({ data }: { data: ServiceDiagnosticsData }) {
   const connectMs = milliseconds(fresh ? health?.connectMs : null);
   const ttfbMs = milliseconds(fresh ? health?.ttfbMs : null);
   const totalMs = milliseconds(fresh ? health?.totalMs : null);
+  // R119：HTTP 首字节和总耗时只来自发布方登记的 HEAD 健康检查。没登记时只测 TCP 建连，
+  // 这两项永远“未测”。原因要直接写在页面上：Android WebView 等触屏环境看不到 title 悬停提示。
+  const httpCheckMissing = Boolean(data.service && isHttp && health?.probeType === "tcp_connect");
 
   return (
     <section className="service-diagnostics" aria-label={data.service ? "服务诊断" : "链路诊断"}>
@@ -106,12 +109,7 @@ export function ServiceDiagnostics({ data }: { data: ServiceDiagnosticsData }) {
           <>
             <div className="metric-cell">
               <dt>HTTP 首字节耗时</dt>
-              <dd
-                className={ttfbMs === "未测" ? "metric-value is-unmeasured" : "metric-value mono"}
-                title={ttfbMs === "未测" && health?.probeType && health.probeType !== "http_head" ? "仅 HTTP 探测提供" : undefined}
-              >
-                {ttfbMs}
-              </dd>
+              <dd className={ttfbMs === "未测" ? "metric-value is-unmeasured" : "metric-value mono"}>{ttfbMs}</dd>
             </div>
             <div className="metric-cell">
               <dt>HTTP 总耗时</dt>
@@ -120,6 +118,13 @@ export function ServiceDiagnostics({ data }: { data: ServiceDiagnosticsData }) {
           </>
         )}
       </dl>
+      {httpCheckMissing && (
+        <p className="muted metric-note" role="note">
+          发布方没有为这个服务登记 HTTP 健康检查路径，检查只测服务建连，所以 HTTP 首字节和总耗时没有结果。
+          在发布设备上运行 <code className="mono">nexus service health-check {data.service} --http-path /health</code>
+          （换成该服务对 HEAD 请求返回 2xx 的路径）后再检查一次。
+        </p>
+      )}
       <dl className="facts">
         <dt>设备</dt>
         <dd>{data.device}</dd>

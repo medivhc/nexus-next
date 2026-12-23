@@ -13,6 +13,48 @@ use std::future::Future;
 use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+/// IP 是否是「只能在本机到达 / 外部 peer 不可达」的地址（R269）：
+/// loopback（含 IPv4-mapped IPv6 `::ffff:127.0.0.1`）或 unspecified 监听地址
+/// （`0.0.0.0`、`::` 及其 IPv4-mapped 形式）。
+fn ip_is_local_only(ip: std::net::IpAddr) -> bool {
+    if ip.is_loopback() || ip.is_unspecified() {
+        return true;
+    }
+    match ip {
+        std::net::IpAddr::V4(_) => false,
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified()),
+    }
+}
+
+/// 判断中继地址是否是本机不可被外部设备到达的地址（R269）：host 为 `localhost`、
+/// loopback（`127.0.0.0/8`、`::1`、IPv4-mapped IPv6 回环）或 unspecified 监听地址
+/// （`0.0.0.0`、`::`，SUGGESTION-1：作为中继 host 对端同样不可达，与回环同等排除）。
+///
+/// 这类中继只能被本机到达：把它选为 home relay 后，外部设备无法经该地址连到本机。
+/// 因此传输层在存在非本机候选时不把它放进 home 优先集合；判定集中在这里，
+/// 由 `nexus-fabric-iroh` 选 home、`relay ls` 与 `nexus doctor` 展示共用。
+/// 未加方括号的 IPv6 literal 不是合法 URL authority（`RelayUrl` 上游已拒绝），
+/// 不会进入候选集，这里不为其做额外解析。
+pub fn relay_url_is_loopback(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    if scheme.is_empty() {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit_once('@').map(|(_, host)| host).unwrap_or(authority);
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let host = host.trim_end_matches('.');
+    host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(ip_is_local_only)
+}
+
 /// 连接上承载的协议。真实传输里对应不同的 ALPN。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Proto {
@@ -124,6 +166,13 @@ pub trait Transport {
 
     /// Budget for one short-code rendezvous operation on this transport.
     fn rendezvous_timeout(&self, default: std::time::Duration) -> std::time::Duration {
+        self.egress_timeout(default)
+    }
+
+    /// Budget for one outbound HTTP operation (discovery, push, rendezvous).
+    /// 经出站代理时 CONNECT+TLS 可能几秒，外层超时必须随之放大（R197），
+    /// 否则内层预算再大也会被外层截断。
+    fn egress_timeout(&self, default: std::time::Duration) -> std::time::Duration {
         default
     }
 
@@ -151,6 +200,22 @@ pub trait Transport {
     /// 只在这种情况下，尚未收到回应的请求可以安全地在新连接上重发一次。
     fn connection_replaced(&self, peer: NodeId, conn: &Self::Conn) -> bool {
         let _ = (peer, conn);
+        false
+    }
+    /// 淘汰到 `peer` 的缓存连接，但只在缓存仍是 `conn` 这一条时（R253）。
+    /// 请求在缓存连接上超时/失败后调用：这条连接可能已是僵尸（路径黑洞但
+    /// 尚未被 QUIC 空闲超时关闭），继续复用会让后续探针反复离线。
+    /// 只影响后续取连接，不主动关闭连接本身——其他并发请求在它上面的
+    /// 在途流不受影响。返回是否真的淘汰了。
+    fn evict_connection(&self, peer: NodeId, conn: &Self::Conn) -> bool {
+        let _ = (peer, conn);
+        false
+    }
+    /// 淘汰到 `peer` 的当前缓存连接（不指定是哪一条，R253）。
+    /// 探针整体超时、拿不到具体连接时调用，让下一次探针重新拨号，
+    /// 而不是继续复用可能已僵尸的缓存。返回是否真的淘汰了。
+    fn evict_cached_connection(&self, peer: NodeId) -> bool {
+        let _ = peer;
         false
     }
     /// 到 `node` 的连接现在的路径（M5.1）。没有连接时为空；不区分路径的传输（仿真）给出一条。
@@ -269,6 +334,10 @@ pub trait Transport {
     /// 本机各中继的运行时状态。
     fn relay_runtime(&self) -> Vec<RelayRuntime> {
         Vec::new()
+    }
+    /// 本机成员中继（`--serve-relay`）的准入统计（R266，F6③）。不提供成员中继的传输为零值。
+    fn member_relay_admission(&self) -> nexus_wire::connectivity::MemberRelayAdmission {
+        nexus_wire::connectivity::MemberRelayAdmission::default()
     }
     /// 探测中继（R128）：TCP/TLS 握手、两个临时端点经它分配和一次真实转发往返。
     /// `probe_seeds` 是两个临时端点的私钥（成员中继要先准入它们）。

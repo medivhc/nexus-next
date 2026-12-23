@@ -105,8 +105,54 @@ public class NexusVpnService extends VpnService {
         return sRunning;
     }
 
+    /** 下拉快捷开关（R251）：常驻通知上一次显示的状态与台数；VPN 停了就清掉。 */
+    private static volatile String sLastStatusState;
+    private static volatile int sLastOthers;
+    private static volatile int sLastOnline;
+    /** 通知状态刷新后要通知的地方（快捷开关正显示时），在主线程上调用。 */
+    private static final CopyOnWriteArrayList<Runnable> sStatusListeners = new CopyOnWriteArrayList<>();
+
+    static String lastStatusState() {
+        return sLastStatusState;
+    }
+
+    static int lastOthers() {
+        return sLastOthers;
+    }
+
+    static int lastOnline() {
+        return sLastOnline;
+    }
+
+    static void addStatusListener(Runnable listener) {
+        if (listener != null) {
+            sStatusListeners.addIfAbsent(listener);
+        }
+    }
+
+    static void removeStatusListener(Runnable listener) {
+        if (listener != null) {
+            sStatusListeners.remove(listener);
+        }
+    }
+
+    private static void publishStatus(String state, int others, int online) {
+        sLastStatusState = state;
+        sLastOthers = others;
+        sLastOnline = online;
+        for (Runnable listener : sStatusListeners) {
+            sMainHandler.post(listener);
+        }
+    }
+
     /** R181：核心判断本机身份已不被网络认可（其他设备说本机不在名册里）。 */
     private static volatile boolean sEvicted;
+    /** R196：最近一次状态刷新给出的延迟（核心的 {@code latency}，JSON 文本）；首页据此显示。 */
+    private static volatile String sLatency = "";
+
+    static String getLatencyJson() {
+        return sRunning ? sLatency : "";
+    }
 
     static boolean isEvicted() {
         return sEvicted && sRunning;
@@ -649,6 +695,8 @@ public class NexusVpnService extends VpnService {
         if (nativeLibDir == null) {
             nativeLibDir = "";
         }
+        // 上次运行核心的进程是怎么结束的（R250）：系统的记录交给核心对账。
+        ShellDiag.handExitReasonToCore(this, profileDirectory());
         // 蜂窝网络按电源模式保持（R104），不用核心的流量采样，所以 adaptiveCellular 为 false。
         nativeStart(profileDirectory().getAbsolutePath(), lastName, ownedFd, lastRelay, lastDiscovery, lastRendezvous,
             capture.full, capture.strictApps, false, capture.activating ? captureGeneration : 0, nativeLibDir);
@@ -1278,7 +1326,9 @@ public class NexusVpnService extends VpnService {
         runningCaptureService = null;
         runningProfile = null;
         sRunning = false;
+        sLatency = "";
         EnrollmentNotice.stop();
+        publishStatus(null, 0, 0);
         setVpnState(STATE_DISCONNECTED);
         capture = null;
         sCapture = null;
@@ -1573,6 +1623,8 @@ public class NexusVpnService extends VpnService {
         }
         String state = view.optString("state");
         sEvicted = view.optBoolean("evicted", false);
+        JSONObject latency = view.optJSONObject("latency");
+        sLatency = latency == null ? "" : latency.toString();
         if ("connected".equals(state) || "not_joined".equals(state)) {
             reconnectAttempt = 0;
         }
@@ -1581,6 +1633,7 @@ public class NexusVpnService extends VpnService {
                 "online", view.optInt("online"), "others", view.optInt("others"), "text", view.optString("text"));
         }
         lastState = state;
+        publishStatus(state, view.optInt("others"), view.optInt("online"));
         String text = view.optString("title") + "｜" + view.optString("text");
         if (!text.equals(lastText)) {
             // 自动化回归（tools/android_n1_n2_e2e.py）据此核对通知文字的变化。

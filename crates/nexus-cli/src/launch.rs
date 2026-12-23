@@ -46,7 +46,7 @@ fn list(values: &[String], default: &str) -> String {
 pub fn params(cmd: &Cmd) -> Option<Vec<LaunchParam>> {
     let Cmd::Daemon {
         action: None,
-        name, local_only, relay, relay_only, allow_virtual_direct, no_discovery, rendezvous, serve_relay, relay_bind, gateway,
+        name, local_only, relay, relay_only, egress_proxy, allow_virtual_direct, no_discovery, rendezvous, serve_relay, relay_bind, gateway,
         no_scheduling, agent_socket, proxy, tun, tun_net, host_group, anchor,
         #[cfg(target_os = "linux")]
         managed_services,
@@ -61,10 +61,17 @@ pub fn params(cmd: &Cmd) -> Option<Vec<LaunchParam>> {
         // --local-only 时不用中继与地址发现：如实写关闭，而不是 default。
         param("relay", if *local_only { OFF.to_string() } else { list(relay, "default") }),
         param("relay_only", flag(*relay_only)),
+        // 出站代理只记脱敏形态（env/off/脱敏 URL），口令不进摘要（R197）。
+        param("egress_proxy", match egress_proxy.as_deref() {
+            Some(spec) => redact_url(spec),
+            // 未给参数但兼容开关开着时实际经代理，摘要如实写 env（R197）。
+            None if std::env::var_os("NEXUS_RELAY_PROXY_FROM_ENV").is_some_and(|v| v == "1") => "env".into(),
+            None => OFF.into(),
+        }),
         param("allow_virtual_direct", flag(*allow_virtual_direct)),
         param("discovery", if *no_discovery || *local_only { OFF } else { "default" }),
         param("rendezvous", list(rendezvous, "default")),
-        param("serve_relay", if *serve_relay { relay_bind.clone() } else { OFF.into() }),
+        param("serve_relay", if *serve_relay { relay_bind.clone().unwrap_or_else(|| "0.0.0.0:3340".into()) } else { OFF.into() }),
         param("gateway", flag(*gateway)),
         param("proxy", proxy.clone().unwrap_or_else(|| OFF.into())),
         param("tun", tun.clone().unwrap_or_else(|| OFF.into())),

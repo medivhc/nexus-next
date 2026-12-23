@@ -1,0 +1,53 @@
+# Linux 工作区目录交付
+
+先用常规 Drive 命令创建或同步工作区，让本机常驻程序能看到要交付的提交。交付不自动提交、合并或同步，不从未提交的工作树读文件。
+
+```sh
+nexus drive log work --json
+nexus drive deliver work:/src ./out --at <完整提交号> --json
+nexus drive deliver work:/src ./out --at <下一个完整提交号> --from <上次完整提交号> --json
+```
+
+首次目标可以不存在，或者是一个空目录；目标父目录必须已经存在。增量交付需要明确给出原交付版本，当前目录必须仍与原快照相符。实际文件内容会重新校验；未变化的文件使用本地数据，内容变化的文件才会向来源请求。新目录完整建好后再原子替换，快照删除的文件也不会留在新目录。本地改动、额外条目、目标符号链接或目标内的挂载点都会使交付拒绝执行。覆盖已有目录需要内核支持读取挂载 ID（Linux 5.8 或更新），交付后的根目录权限为 0700。请使用专用目录并避免交付期间有其他进程修改目标或其上级路径。
+
+可用 `--sources sources.json` 给个别文件填写多个可替换来源，默认按顺序尝试，最后尝试目标工作区本身。内容标识是 `nexus drive ls work:/src --at <提交号> --json` 输出中的文件 `content` 值（Drive 文件清单的 BLAKE3 哈希），不是单独计算的文件字节哈希。
+
+```json
+{
+  "nested/file.bin": [
+    {"kind": "http", "locator": "https://example.com/artifacts/file.bin", "content": "<完整文件内容标识>"},
+    {"kind": "workspace", "locator": "mirror:/file.bin@<完整提交号>", "content": "<相同文件内容标识>"}
+  ]
+}
+```
+
+每个候选都必须与目标快照内容标识一致；返回的数据也会重新验长和校验。如果 HTTP 返回错误、超时、重定向或错误内容，会继续下一候选。 每个来源的时间预算为 30 秒准备时间加上按 64 KiB/s 计算的文件大小预算（128 MiB 时上限 2078 秒），超出则回退。如果所有来源都失败，错误按来源序号和类型给出 `timeout`、`transport` 或 `integrity`，不包含来源 URL 或底层错误内容。这个预算不是带宽保证，也不是流式进度。仅支持全文件交付，不支持断点续传；单个文件上限 128 MiB。保留空目录和文件的可执行位，不交付符号链接或特殊文件。JSON 报告中的 `transferred_bytes` 是成功交付的远端文件逻辑字节数，不统计失败候选的额外流量。
+
+### Independent Linux hosts (2026-12-22)
+
+The delivery implementation at `fa69f10` passed a synthetic transfer from
+InstaBox to Simular Box using two separately placed Linux hosts. The default
+transport attempt failed at approval (CLI exit 108). In the successful run both
+nodes used the same explicit relay in relay-only mode, with the receiver using
+its existing outbound proxy. No production node or public fixture port was used.
+
+To replay the topology, run `tools/drive_delivery_two_nodes.py` in `produce`
+and `receive` modes with `--network default --relay-only <same-relay-URL>`,
+using `--proxy-from-env` only where a proxy is configured. Use a fresh
+`--plan-file` and `--join-file` on each side: copy the plan JSON from producer
+to receiver and copy the temporary join code back over an authorized control
+channel. No file contents are in the plan. Remove the handoff files when done.
+
+The HTTP fixture was receiver-local, while Workspace bytes came over the
+cross-host Nexus link. First delivery produced two files (1,212,416 logical
+bytes). The second reused the unchanged file, rejected the corrupt HTTP
+response, and received only the changed file through Workspace (688,128
+logical bytes, also observed as new receiver-local Workspace bytes).
+The attempted replacement of a locally edited tree was rejected. These are
+correctness checks, not direct-path or throughput results.
+
+### 可选 HTTP 来源竞速
+
+`nexus drive deliver work:/src ./out --at <提交号> --sources sources.json --race --json`：指定 `--race` 时，对不超过 16 MiB 的同一快照文件，仅将相邻的两个 HTTP 候选同时尝试，完整验证成功的第一个结果胜出并取消另一条 HTTP 连接；都失败才处理后续候选。启用竞速时，精确重复的来源类型与 locator 只尝试一次。大文件、单来源以及 Workspace 来源仍按顺序尝试，默认不加参数时也保持顺序。
+
+竞速最多两份请求的完整响应体并行，16 MiB 限制并非整个进程内存的硬上限，可能产生额外流量。暂不竞速 Workspace 与 HTTP（常驻程序可能在返回 Cat 回应之前预取远程 CAS，客户端尚不能可靠取消该预取），不等于多网卡聚合或分块并行；交付报告中的字节数仍为已交付逻辑内容，未包含失败或取消来源的网络流量。
