@@ -105,6 +105,7 @@ fn start(
                             agent_socket: data_dir.join("agent.sock"),
                             name: Some(name),
                             config,
+                            no_discovery: !discovery,
                             proxy: None,
                             tun: Some(daemon::Tun::Device {
                                 device,

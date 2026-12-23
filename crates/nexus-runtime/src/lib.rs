@@ -867,6 +867,10 @@ pub struct Node<T, S: System> {
     enrollment: RefCell<enrollment::EnrollmentState>,
     /// 管理端入网批准操作的进度快照（R274），只在内存里，完成后保留 60 秒。
     enrollment_approvals: RefCell<enrollment::EnrollmentApprovalOps>,
+    /// 官方托管发现服务基地址（R275）；`None` 表示官方托管默认未部署。
+    official_discovery_url: RefCell<Option<String>>,
+    /// `nexus daemon --no-discovery`（R275）：关闭后不自动回退到官方托管发现。
+    discovery_disabled: Cell<bool>,
     enrollment_request_lock: tokio::sync::Mutex<()>,
     discovery_config_lock: tokio::sync::Mutex<()>,
     enrollment_delivery_lock: tokio::sync::Mutex<()>,
@@ -953,6 +957,8 @@ impl<T: Transport, S: System> Node<T, S> {
             exit_policy,
             enrollment,
             enrollment_approvals,
+            official_discovery_url: RefCell::new(None),
+            discovery_disabled: Cell::new(false),
             enrollment_request_lock: tokio::sync::Mutex::new(()),
             discovery_config_lock: tokio::sync::Mutex::new(()),
             enrollment_delivery_lock: tokio::sync::Mutex::new(()),

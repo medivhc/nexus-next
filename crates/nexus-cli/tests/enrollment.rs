@@ -236,3 +236,47 @@ scenario! {
         if let Some(server) = server { server.abort(); }
     },
 }
+
+#[test]
+fn official_hosted_invite_and_discovery_status_notice() {
+    // covers: R275
+    use nexus_cli::enrollment::{discovery_output, invite_output};
+    use nexus_core_proto::Timestamp;
+    use nexus_wire::{DiscoveryConfigReport, EnrollmentInviteReport};
+
+    let invite = EnrollmentInviteReport {
+        invite: "nxi1-test".into(),
+        network_id: "net-test".into(),
+        discovery_url: Some("https://disc.example.com".into()),
+        expires_at: Timestamp(1),
+    };
+    let hosted_text = invite_output(&invite, true, false);
+    assert!(hosted_text.contains("官方托管发现服务"), "{hosted_text}");
+    assert!(hosted_text.contains("不承载、不查看你的数据流量"), "{hosted_text}");
+    assert!(hosted_text.contains("--discovery"), "{hosted_text}");
+    let hosted_json: Value = serde_json::from_str(&invite_output(&invite, true, true)).unwrap();
+    assert_eq!(hosted_json["official_hosted"], true);
+    assert_eq!(hosted_json["discovery_url"], "https://disc.example.com");
+    let plain = invite_output(&invite, false, false);
+    assert!(!plain.contains("官方托管"), "{plain}");
+    let plain_json: Value = serde_json::from_str(&invite_output(&invite, false, true)).unwrap();
+    assert_eq!(plain_json["official_hosted"], false);
+
+    let mut disc = DiscoveryConfigReport {
+        discovery_url: None,
+        pinned_ca_sha256: None,
+        official_default_deployed: true,
+        revision: 0,
+        published: false,
+        publish_error: None,
+        peers_notified: 0,
+        peers_unreachable: Vec::new(),
+    };
+    let deployed = discovery_output(&disc, false);
+    assert!(deployed.contains("官方生产默认服务：已部署"), "{deployed}");
+    assert!(deployed.contains("不承载、不查看数据流量"), "{deployed}");
+    disc.official_default_deployed = false;
+    let undeployed = discovery_output(&disc, false);
+    assert!(undeployed.contains("官方生产默认服务：尚未部署（需使用自建或托管兼容地址）"), "{undeployed}");
+    assert!(!undeployed.contains("不承载"), "{undeployed}");
+}

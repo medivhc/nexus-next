@@ -324,6 +324,24 @@ fn parse_operation_id(text: &str) -> Option<[u8; 16]> {
 }
 
 impl<T: Transport, S: System> Node<T, S> {
+    /// 设置官方托管发现服务基地址（R275）；传入已校验的地址，`None` 保持官方托管默认未部署。
+    pub fn set_official_discovery_url(&self, url: Option<String>) {
+        self.official_discovery_url.replace(url);
+    }
+
+    /// 关闭自动使用托管发现（R275 / `nexus daemon --no-discovery`）：不覆盖显式 `--discovery` 与已配置地址。
+    pub fn set_discovery_disabled(&self, disabled: bool) {
+        self.discovery_disabled.set(disabled);
+    }
+
+    /// 当前是否启用官方托管发现默认：官方服务已配置（`official_default_deployed`）且本机未禁用。
+    fn official_discovery_provider(&self) -> Option<String> {
+        if self.discovery_disabled.get() {
+            return None;
+        }
+        self.official_discovery_url.borrow().clone()
+    }
+
     fn sign_discovery_auth(
         &self,
         key: &SecretKey,
@@ -386,24 +404,43 @@ impl<T: Transport, S: System> Node<T, S> {
             .map(|s| s.clamp(60, 7 * 24 * 3600) * 1000)
             .unwrap_or(DEFAULT_INVITE_TTL_MS);
 
-        let effective_url = match discovery_url {
+        let (effective_url, via_official) = match discovery_url {
             Some(url) => {
                 if !valid_discovery_url(&url) {
                     return Err(err(ErrorCode::InvalidInput, "发现服务地址不合法，应为 http:// 或 https:// 地址"));
                 }
                 let normalized = normalize_discovery_url(&url);
                 let configured = self.enrollment.borrow().provider_url();
-                match configured {
-                    Some(current) if split_discovery_pin(&current).0 == normalized => Some(current),
-                    _ => Some(normalized),
+                let effective = match configured {
+                    Some(current) if split_discovery_pin(&current).0 == normalized => current,
+                    _ => normalized,
+                };
+                (Some(effective), false)
+            }
+            None => {
+                // R275：显式 --discovery > 已配置/已发布的发现服务 > 官方托管发现默认（需已部署且未 --no-discovery）。
+                match self.enrollment.borrow().provider_url() {
+                    Some(current) => (Some(current), false),
+                    None => match self.official_discovery_provider() {
+                        Some(official) => (Some(official), true),
+                        None => (None, false),
+                    },
                 }
             }
-            None => self.enrollment.borrow().provider_url(),
         };
 
         if let Some(url) = &effective_url {
             let revision = self.publish_network_record(&root, &roster, url).await
-                .map_err(|error| err(ErrorCode::Unreachable, error))?;
+                .map_err(|error| {
+                    let message = if via_official {
+                        format!(
+                            "无法访问官方托管发现服务（{error}）：可稍后重试，或用 --discovery <地址> 指定自建发现服务（见 docs/discovery-self-hosted.md）"
+                        )
+                    } else {
+                        error
+                    };
+                    err(ErrorCode::Unreachable, message)
+                })?;
             self.record_discovery_publication(url, revision)?;
         }
 
@@ -537,10 +574,11 @@ impl<T: Transport, S: System> Node<T, S> {
                 .invite
                 .discovery_url
                 .clone()
+                .or_else(|| self.official_discovery_provider())
                 .ok_or_else(|| {
                     err(
                         ErrorCode::InvalidInput,
-                        "邀请未包含发现服务地址且官方发现服务尚未部署，请通过 --discovery 指定自建或托管兼容地址",
+                        "邀请未包含发现服务地址且本机未启用官方托管发现服务（尚未部署，或已用 --no-discovery 关闭），请通过 --discovery 指定自建或托管兼容地址（见 docs/discovery-self-hosted.md）",
                     )
                 })?,
         };
@@ -1298,7 +1336,7 @@ impl<T: Transport, S: System> Node<T, S> {
             pinned_ca_sha256: st.pinned_ca_sha256.clone().filter(|_| {
                 st.discovery_url.as_deref().is_some_and(|url| url.starts_with("https://"))
             }),
-            official_default_deployed: false,
+            official_default_deployed: self.official_discovery_url.borrow().is_some(),
             revision: st.record_revision,
             published: st.record_revision > 0,
             publish_error: None,

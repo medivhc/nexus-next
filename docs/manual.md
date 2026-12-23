@@ -526,7 +526,7 @@ nexus device revoke home                 # 把一台设备移出名册
 
 除了上述短/长加入码，也可以由管理设备签发私有网络邀请（`nxi1-...`），新设备提交带私钥持有证明（PoP）与 8 位 SAS 校验串的入网申请，管理员在 CLI 或跨平台本机管理界面（`apps/nexus-management` 的「入网审批」页）核对后批准，新设备自动校验设备绑定授权（`MembershipGrant`）并入网。
 
-> **注意**：官方生产托管发现服务**尚未部署**（`nexus discovery status` 中 `official_default_deployed` 为 `false`）。当前使用自建或托管兼容发现服务，部署与 TLS 反代见 `docs/discovery-self-hosted.md`。
+> **注意**：官方生产托管发现服务默认**尚未部署**（`nexus discovery status` 中 `official_default_deployed` 为 `false`）。部署方可用 `NEXUS_OFFICIAL_DISCOVERY_URL`（HTTPS，或回环 HTTP 供本机测试）开启托管默认：开启后 `enroll invite` 未给 `--discovery` 且未配置发现服务时默认使用该地址，并提示「只中转入网信令与碰头记录，不承载、不查看数据流量」；`nexus daemon --no-discovery` 可关闭默认。未开启时使用自建或托管兼容发现服务，部署与 TLS 反代见 `docs/discovery-self-hosted.md`。
 
 ```sh
 # 1. 启动自建发现服务（单二进制或 deploy/discovery Docker Compose，同端口兼容 /pkarr/*）
@@ -1498,7 +1498,7 @@ nexus manage hits phone                 # 远程看另一台设备的命中（�
 | 短加入码报「找不到」（109） | 输错了、过了 10 分钟、已经用过，或新设备又执行了一次 `join`（只有最新的有效）；也可能两边用的不是同一个碰头服务 |
 | `join` 只给出长码 | 新设备没有碰头服务（`--no-discovery` 又没有 `--rendezvous`），或连不上它：原因在输出里；用长码 |
 | 管理设备报「连不上碰头服务」（108） | 用长码，或者让两边都用锚点的碰头服务 |
-| `enroll request` 提示未配置发现服务或连接失败 | 官方生产托管发现服务尚未部署：按 `docs/discovery-self-hosted.md` 启动自建服务，并在邀请或申请时用 `--discovery <地址>` 指定 |
+| `enroll request` 提示未配置发现服务或连接失败 | 官方托管默认未启用（未设置 `NEXUS_OFFICIAL_DISCOVERY_URL`）或本机用了 `--no-discovery`：按 `docs/discovery-self-hosted.md` 启动自建服务，并在邀请或申请时用 `--discovery <地址>` 指定；或由部署方设置 `NEXUS_OFFICIAL_DISCOVERY_URL` 后重启常驻程序 |
 | `enroll request` 或 `enroll approve` 报 106 | 邀请/申请已过期、重复审批已被防重放拦截，或本机已加入网络；重新签发邀请或检查 `nexus enroll list` |
 | 设备被 `enroll revoke` 后报 105 | 设备已从名册移除或缓存 `MembershipGrant` 已过期（fail-closed）；需管理员重新批准入网 |
 | 一直走中继、延迟高 | `nexus status <设备>` 看路径；两边都是对称 NAT 时打洞会失败，把中继（锚点）放在离两边近的地方 |
@@ -1602,7 +1602,7 @@ nexus device approve <加入码>   # 在管理设备上照常批准，邀请经�
 
 ## 19. 已知限制
 
-- **官方生产托管发现服务尚未部署**（`discovery_status.official_default_deployed` 固定为 `false`）：审批入网（R122/R123）目前需配合用户自建或托管兼容发现服务使用（见 `docs/discovery-self-hosted.md`），尚未提供线上默认托管端点。
+- **官方生产托管发现服务默认尚未部署**（`discovery_status.official_default_deployed` 默认 `false`；仅在部署方设置 `NEXUS_OFFICIAL_DISCOVERY_URL` 后为 `true`，见 R275）：审批入网（R122/R123）默认仍需配合用户自建或托管兼容发现服务使用（见 `docs/discovery-self-hosted.md`），仓库不内置线上默认托管域名。
 - **跨网络只在 GitHub 的两个 runner 之间测过**（经公共中继，见 `docs/real-network-check.md`）：没有在家庭网络、蜂窝网络和真实设备上验证过，直连打洞也还没在真实网络上测到。
 - 恢复后看不到原来签发的 agent 列表（第 2 节）。
 - 设备重启后终端会话会恢复，但里面原来运行的程序不保留（shell 重新启动，见第 6 节；只有 Linux 上会回到原来的工作目录）；在 Android 上，常驻程序重启时会话会结束。

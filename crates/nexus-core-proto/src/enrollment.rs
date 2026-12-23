@@ -182,6 +182,36 @@ pub fn normalize_discovery_url(url: &str) -> String {
     discovery_url_with_pin(base, pin)
 }
 
+/// 官方托管发现服务基地址的环境变量名（R275）：运行时读取；构建时也可用同名环境变量注入内置地址。
+pub const OFFICIAL_DISCOVERY_URL_ENV: &str = "NEXUS_OFFICIAL_DISCOVERY_URL";
+
+/// 编译时注入的内置官方托管发现服务地址；未注入时为 `None`（默认：官方托管默认未部署）。
+pub const BUILTIN_OFFICIAL_DISCOVERY_URL: Option<&str> = option_env!("NEXUS_OFFICIAL_DISCOVERY_URL");
+
+/// 校验并规范化官方托管发现服务地址（R275 零配置开箱）。
+///
+/// 公网地址必须走 HTTPS（官方托管服务按 TLS 部署）；仅回环地址（`127.0.0.1`、`localhost`、`[::1]`）
+/// 允许 HTTP，用于本机预发与测试。空值、非法地址或明文公网地址返回 `None`，视为官方托管默认未启用。
+pub fn parse_official_discovery_url(raw: Option<&str>) -> Option<String> {
+    let url = raw?.trim();
+    if !valid_discovery_url(url) {
+        return None;
+    }
+    let (base, _) = split_discovery_pin(url);
+    if base.starts_with("https://") {
+        return Some(normalize_discovery_url(url));
+    }
+    let host_port = base.strip_prefix("http://")?.split('/').next().unwrap_or("");
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        let end = rest.find(']')?;
+        format!("[{}]", &rest[..end])
+    } else {
+        host_port.split(':').next().unwrap_or("").to_string()
+    };
+    let host = host.to_ascii_lowercase();
+    matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]").then(|| normalize_discovery_url(url))
+}
+
 /// 管理员签发的私有网络关联邀请（不含公开枚举能力，可放进链接或二维码）。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkInvite {
@@ -929,6 +959,39 @@ impl EnrollmentQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn official_discovery_url_requires_https_or_loopback() {
+        // covers: R275
+        assert_eq!(parse_official_discovery_url(None), None);
+        assert_eq!(parse_official_discovery_url(Some("")), None);
+        assert_eq!(parse_official_discovery_url(Some("ftp://disc.example.com")), None);
+        // 明文公网地址不能当官方托管默认。
+        assert_eq!(parse_official_discovery_url(Some("http://disc.example.com")), None);
+        assert_eq!(parse_official_discovery_url(Some("http://10.0.0.2:8080")), None);
+        // HTTPS 正常接受并规范化（去末尾斜杠）。
+        assert_eq!(
+            parse_official_discovery_url(Some(" https://disc.example.com/ ")),
+            Some("https://disc.example.com".into())
+        );
+        assert_eq!(
+            parse_official_discovery_url(Some("https://disc.example.com/base/")),
+            Some("https://disc.example.com/base".into())
+        );
+        // 回环地址允许 HTTP，用于本机预发与测试。
+        assert_eq!(
+            parse_official_discovery_url(Some("http://127.0.0.1:8080/")),
+            Some("http://127.0.0.1:8080".into())
+        );
+        assert_eq!(
+            parse_official_discovery_url(Some("http://localhost:8080")),
+            Some("http://localhost:8080".into())
+        );
+        assert_eq!(
+            parse_official_discovery_url(Some("http://[::1]:8080")),
+            Some("http://[::1]:8080".into())
+        );
+    }
 
     fn key(seed: u8) -> SecretKey {
         SecretKey::from_seed([seed; 32])

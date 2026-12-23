@@ -2744,6 +2744,16 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         }
     };
     let plain = plain_errors(cmd);
+    // R275：本次 `enroll invite` 若未显式给 --discovery，且当前未配置发现服务、官方托管默认已部署，
+    // 服务端才会落到官方托管发现。是否真的落到官方托管要结合邀请结果是否带上了地址判断：
+    // `--no-discovery` 时服务端仍如实报告「已部署」，但不会自动使用（邀请不带发现服务地址）。
+    let invite_official_available = matches!(
+        cmd,
+        Cmd::Enroll { cmd: enrollment::EnrollCmd::Invite { discovery: None, .. } }
+    ) && matches!(
+        call(ctl, CtlRequest::DiscoveryStatus).await,
+        Ok(CtlResponse::DiscoveryConfig(d)) if d.discovery_url.is_none() && d.official_default_deployed
+    );
     let resp = match call(ctl, req).await {
         Err(e) => {
             let message = format!("连不上本机的常驻程序（{e}）{DAEMON_HINT}");
@@ -2780,7 +2790,10 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         | CtlResponse::Drive(_) => {
             return fail(sink, EXIT_INTERNAL, "internal", "常驻程序的回应无法理解")
         }
-        CtlResponse::EnrollmentInvite(r) => enrollment::invite_output(&r, json),
+        CtlResponse::EnrollmentInvite(r) => {
+            let via_official = invite_official_available && r.discovery_url.is_some();
+            enrollment::invite_output(&r, via_official, json)
+        }
         CtlResponse::EnrollmentRequest(r) => enrollment::request_output(&r, json),
         CtlResponse::EnrollmentList(r) => enrollment::list_output(&r, json),
         CtlResponse::EnrollmentApproverInbox(inbox) => {
@@ -7569,7 +7582,7 @@ mod tests {
 
 #[cfg(test)]
 mod exec_timeout_distinction {
-    // covers: R270
+    // covers: R275
     use super::*;
 
     #[test]

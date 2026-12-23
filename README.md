@@ -27,7 +27,7 @@
 | 审批入网与发现 | 设备主动提交 PoP 申请 + 8 位 SAS 校验 + 管理员审批自动入网与五态/审计（R122，保留 R62/R63 长短码）；官方兼容托管模式与用户自建发现服务及迁移（R123，同端口兼容 `/pkarr/*`） |
 
 **当前仍未覆盖的环境与边界（诚实标注）：**
-- **官方生产托管发现服务尚未部署**（`official_default_deployed: false`）；R122/R123 当前使用自建或托管兼容实例验证（见 [自建发现服务指南](docs/discovery-self-hosted.md)）。
+- **官方生产托管发现服务默认尚未部署**（`official_default_deployed` 默认 `false`；R275 起部署方可用 `NEXUS_OFFICIAL_DISCOVERY_URL` 开启托管默认，仓库不内置线上默认域名）；R122/R123 当前使用自建或托管兼容实例验证（见 [自建发现服务指南](docs/discovery-self-hosted.md)）。
 - 跨网络仅在 GitHub Linux/macOS runner 之间经公共中继验证过（见 `docs/real-network-check.md`）；**真实用户硬件**（家庭宽带、蜂窝直连打洞、Android 真机功耗与后台驻留、macOS/Windows 真机与原生远程桌面）仍为 `NOT_RUN`。详情见 [需求追踪矩阵](docs/requirements-matrix.md) 与手册第 19 节。
 
 ## 上手
