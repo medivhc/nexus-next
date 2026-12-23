@@ -42,6 +42,13 @@ static STOP: Mutex<Option<DaemonStop>> = Mutex::new(None);
 /// 核心运行时上一次异常退出的原因（R147）：重新启动时清掉。
 static LAST_EXIT: Mutex<Option<String>> = Mutex::new(None);
 
+struct StartNetwork {
+    relay: String,
+    discovery: bool,
+    rendezvous: String,
+    power_mode: nexus_net_core::power::PowerMode,
+}
+
 struct StartAdapters {
     router: Option<AppRouter>,
     traffic: Option<TrafficObserver>,
@@ -56,12 +63,10 @@ fn start(
     data_dir: PathBuf,
     name: String,
     tun_fd: OwnedFd,
-    relay: String,
-    discovery: bool,
-    rendezvous: String,
-    power_mode: nexus_net_core::power::PowerMode,
+    network: StartNetwork,
     adapters: StartAdapters,
 ) -> Result<(), String> {
+    let StartNetwork { relay, discovery, rendezvous, power_mode } = network;
     let mut stop = STOP.lock().map_err(|_| "状态损坏".to_string())?;
     if stop.is_some() {
         return Err("已经在运行".into());
@@ -384,10 +389,7 @@ pub extern "system" fn Java_link_bewith_nexus_NexusVpnService_nativeStart(
         data_dir.into(),
         name,
         tun_fd,
-        relay,
-        discovery != 0,
-        rendezvous,
-        power_mode,
+        StartNetwork { relay, discovery: discovery != 0, rendezvous, power_mode },
         observers,
     ) {
         Ok(()) => 0,
