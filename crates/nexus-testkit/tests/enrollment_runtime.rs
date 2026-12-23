@@ -1322,3 +1322,62 @@ fn sim_official_hosted_discovery_default_opt_out_and_explicit_override() {
         Ok(())
     });
 }
+
+#[test]
+fn sim_r278_persisted_and_self_hosted_take_precedence_over_official_default() {
+    // covers: R278
+    sim_discovery_reset();
+    let clock = SimClock::default();
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(300))
+        .build();
+
+    let (persist_tx, mut persist_rx) = mpsc::channel::<mpsc::Sender<CtlCall>>(2);
+    let (none_tx, mut none_rx) = mpsc::channel::<mpsc::Sender<CtlCall>>(2);
+
+    spawn_official_test_node(&mut sim, "persist", 21, clock.clone(), Some("http://official.sim"), false, persist_tx);
+    spawn_official_test_node(&mut sim, "undeployed", 22, clock.clone(), None, false, none_tx);
+
+    sim.client("driver", async move {
+        let persist = persist_rx.recv().await.unwrap();
+        let undeployed = none_rx.recv().await.unwrap();
+
+        for (node, name) in [(&persist, "persist"), (&undeployed, "undeployed")] {
+            match ctl(node, CtlRequest::Init { name: Some(name.into()) }, None).await {
+                CtlResponse::Init(_) => {}
+                other => panic!("expected Init, got {other:?}"),
+            }
+        }
+
+        // 1. 已持久化/迁移到的自建发现服务优先于官方托管默认：托管地址永远不会覆盖显式或持久化配置。
+        match ctl(&persist, CtlRequest::DiscoveryMigrate { url: "http://self-hosted.sim".into(), pinned_ca_sha256: None }, None).await {
+            CtlResponse::DiscoveryConfig(cfg) => assert_eq!(cfg.discovery_url.as_deref(), Some("http://self-hosted.sim")),
+            other => panic!("expected DiscoveryConfig, got {other:?}"),
+        }
+        match ctl(&persist, CtlRequest::DiscoveryStatus, None).await {
+            CtlResponse::DiscoveryConfig(cfg) => {
+                assert!(cfg.official_default_deployed);
+                assert_eq!(cfg.discovery_url.as_deref(), Some("http://self-hosted.sim"));
+            }
+            other => panic!("expected DiscoveryConfig, got {other:?}"),
+        }
+        match ctl(&persist, CtlRequest::EnrollmentInvite { ttl_secs: Some(600), discovery_url: None }, None).await {
+            CtlResponse::EnrollmentInvite(rep) => assert_eq!(rep.discovery_url.as_deref(), Some("http://self-hosted.sim")),
+            other => panic!("expected invite with persisted self-hosted URL, got {other:?}"),
+        }
+
+        // 2. 官方托管默认未部署（旧行为）：邀请不带发现服务地址，与改动前一致。
+        match ctl(&undeployed, CtlRequest::DiscoveryStatus, None).await {
+            CtlResponse::DiscoveryConfig(cfg) => {
+                assert!(!cfg.official_default_deployed);
+                assert!(cfg.discovery_url.is_none());
+            }
+            other => panic!("expected DiscoveryConfig, got {other:?}"),
+        }
+        match ctl(&undeployed, CtlRequest::EnrollmentInvite { ttl_secs: Some(600), discovery_url: None }, None).await {
+            CtlResponse::EnrollmentInvite(rep) => assert!(rep.discovery_url.is_none()),
+            other => panic!("expected invite without discovery URL, got {other:?}"),
+        }
+        Ok(())
+    });
+}

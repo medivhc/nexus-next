@@ -2,7 +2,7 @@
 
 Nexus Next 的官方兼容托管发现服务与用户自建发现服务共用同一套代码库和 HTTP 协议。
 注意：**官方生产托管发现服务尚未部署**，在正式上线并验证前不会作为默认线上能力宣称；当前可通过本指南自建或本地起服务进行完整入网审批。
-托管默认开关（R275）：部署方设置 `NEXUS_OFFICIAL_DISCOVERY_URL`（运行时环境变量，或编译期同名环境变量）后，`official_default_deployed` 变为 `true`，未显式给 `--discovery` 且未 `--no-discovery` 的管理设备会默认使用该地址；只接受 HTTPS（回环地址允许 HTTP 供本机测试）。未设置时行为与旧版一致（默认关闭）。
+托管默认开关（R275）：部署方设置 `NEXUS_OFFICIAL_DISCOVERY_URL`（运行时环境变量，或编译期同名环境变量）后，`official_default_deployed` 变为 `true`，未显式给 `--discovery` 且未 `--no-discovery` 的管理设备会默认使用该地址；只接受 HTTPS（回环地址允许 HTTP 供本机测试）。未设置时行为与旧版一致（默认关闭）。首装引导隐私说明、`--no-discovery` 出站零请求验收与诚实边界见 [privacy-discovery.md](privacy-discovery.md)。
 
 ## 信任边界
 - 发现服务只中转入网信令与网络碰头记录，**不承载用户数据面流量**。
@@ -51,3 +51,4 @@ nexus discovery migrate https://discovery.example.com --pin-sha256 <sha256>
 ## 验收与参考
 - 完整规格与环境验收记录见 [docs/feature-points/device-enrollment-discovery.md](feature-points/device-enrollment-discovery.md)。
 - 隔离端到端验证脚本：`tools/enrollment_netns_e2e.py`（Linux `netns`）、`tools/enrollment_docker_e2e.py`（Docker 容器隔离）、`tools/android_enrollment_e2e.py`（Android 14 容器）。
+- `--no-discovery` / 托管默认出站零请求验收：`tools/no_discovery_egress_check.py`（R278，回环哨兵计数 + 可选 netns；真实 tcpdump 抓包 NOT_RUN）。
