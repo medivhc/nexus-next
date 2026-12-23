@@ -1352,3 +1352,9 @@
 - 状态：待实现（实现候选已准备；纯 Java 状态测试通过，Rust 完整 CI / AOSP 新场景待验证。见 [需求与验收](docs/feature-points/android-workspace-resume.md)）
 - 同网络固定路径、提交和任务号持久保存；进程重启后手动继续，不能自动执行。已校验的完整文件可复用，损坏检查点重新取数；完整目录校验后原子发布，不覆盖旧结果。短时网络异常有界重试，审批拒绝/完整性错误不重试。
 - 仅 app 私有存储，单文件 128 MiB、单任务 512 MiB / 10000 条目、JNI 300 秒限制不变；不含单文件分块续传、多网络竞速、自动后台恢复或跨断电保证。
+
+### R277 doctor 入网分阶段诊断（P0-3）
+- 状态：已实现（wire 新增纯类型诊断结构；CLI doctor 分阶段检查与 `--json` 透出；管理端复用同一结构展示诊断摘要；wire/CLI lib 定向测试通过，见 [需求与验收](docs/feature-points/doctor-enrollment-diagnosis.md)）
+- `nexus doctor` 按入网旅程给出唯一阶段诊断：发现不可达 / TLS 证书校验失败 / 短码解析失败 / 过期 / 等待审批 / 被拒绝 / 已撤销 / 名册未同步 / 中继不可达 / 未在流程中 / 状态未知 / 正常，每类带可执行下一步；`fail` 沿用现有退出码规则，`info`/`warn` 不影响退出码。
+- 诊断结构定义在 `nexus-wire`（CLI `--json` 与管理端 API/UI 共用）；未新增 Ctl 枚举变体，不改数据面协议，不升 `WIRE_MINOR`；旧 daemon 缺字段时降级为 `unavailable` 信息项，不误报失败。
+- 诚实边界：doctor 不对发现端点主动做 TLS 握手探测；管理端摘要只附本机记录级诊断，不展示发现/中继阶段；`bad_short_code` 用于 `enroll request` 错误归因；CLI 集成测试、check.py、管理端浏览器测试与真实二进制 E2E 本轮未跑完（详见 feature-points 文档）。

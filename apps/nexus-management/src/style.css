@@ -1181,6 +1181,41 @@ details .field {
   border-top: 1px solid var(--border-hairline);
 }
 
+/* R277 入网分阶段诊断摘要条 */
+.enrollment-diagnosis {
+  display: grid;
+  gap: 4px;
+  margin-bottom: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-well);
+  border: 1px solid var(--border-hairline);
+  font-size: 13.5px;
+  overflow-wrap: anywhere;
+}
+
+.enrollment-diagnosis strong {
+  display: block;
+}
+
+.enrollment-diagnosis.diagnosis-fail {
+  background: var(--status-danger-soft);
+  border-color: var(--status-danger-border);
+  color: var(--status-danger-text);
+}
+
+.enrollment-diagnosis.diagnosis-warn {
+  background: var(--status-warn-soft);
+  border-color: var(--status-warn-border);
+  color: var(--status-warn-text);
+}
+
+.enrollment-diagnosis.diagnosis-info,
+.enrollment-diagnosis.diagnosis-ok {
+  background: var(--accent-teal-soft);
+  border-color: var(--accent-teal-border);
+  color: var(--text-primary);
+}
+
 .badge-pending {
   color: var(--status-warn);
   font-weight: 600;

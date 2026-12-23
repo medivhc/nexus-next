@@ -11,6 +11,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 pub mod connectivity;
+pub mod enrollment_diagnosis;
 pub mod flow;
 pub mod management;
 pub mod recovery_shares;
