@@ -629,6 +629,7 @@ fn error_code_samples() -> Vec<(&'static str, ErrorCode)> {
         ErrorCode::NotFound,
         ErrorCode::ApprovalDenied,
         ErrorCode::ApprovalTimeout,
+        ErrorCode::ConnectTimeout,
     ];
     all.into_iter()
         .filter_map(|c| {
@@ -645,6 +646,7 @@ fn error_code_samples() -> Vec<(&'static str, ErrorCode)> {
                 ErrorCode::NotFound => "error.not_found",
                 ErrorCode::ApprovalDenied => "error.approval_denied",
                 ErrorCode::ApprovalTimeout => "error.approval_timeout",
+                ErrorCode::ConnectTimeout => "error.connect_timeout",
                 // 只在解码时出现，从不发出去。
                 ErrorCode::Unknown => return None,
             };

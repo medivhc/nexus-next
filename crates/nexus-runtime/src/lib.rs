@@ -364,6 +364,21 @@ enum OpenError {
     Io(io::Error),
 }
 
+/// R270 / F12②: 把打开执行通道的失败归类成 wire 错误。
+/// 连接超时（5 秒内没建立通道，命令尚未开始）单独标 `ConnectTimeout`，
+/// 与命令启动后超过 `--timeout` 未返回的 `ExecResult.timed_out` 区分开。
+fn exec_open_error(name: &str, e: OpenError) -> WireError {
+    match e {
+        OpenError::StaleRoster => internal("对方的名册始终比本机旧"),
+        OpenError::Remote(e) => e,
+        OpenError::Io(e) if e.kind() == io::ErrorKind::TimedOut => err(
+            ErrorCode::ConnectTimeout,
+            format!("连接 {name} 超时（{} 秒内未建立执行通道，命令尚未开始执行）；检查网络或中继、稍后重试", REQUEST_TIMEOUT.as_secs()),
+        ),
+        OpenError::Io(e) => err(ErrorCode::Unreachable, format!("连不上 {name}：{e}")),
+    }
+}
+
 /// 等待对端响应的上限。
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -2715,9 +2730,7 @@ impl<T: Transport, S: System> Node<T, S> {
                     reason = None;
                     continue;
                 }
-                Err(OpenError::StaleRoster) => internal("对方的名册始终比本机旧"),
-                Err(OpenError::Remote(e)) => e,
-                Err(OpenError::Io(e)) => err(ErrorCode::Unreachable, format!("连不上 {}：{e}", device.name)),
+                Err(e) => exec_open_error(&device.name, e),
             };
             let _ = server.tx.send(CtlResponse::Error(failure)).await;
             return;
@@ -6018,5 +6031,24 @@ fn sanitize_error_echo(raw: &str) -> String {
         format!("{prefix}…")
     } else {
         escaped
+    }
+}
+
+#[cfg(test)]
+mod exec_open_error_tests {
+    // covers: R270
+    use super::*;
+
+    #[test]
+    fn open_timeout_is_connect_timeout_not_unreachable() {
+        let e = exec_open_error("home", OpenError::Io(io::Error::new(io::ErrorKind::TimedOut, "超时")));
+        assert_eq!(e.code, ErrorCode::ConnectTimeout);
+        assert!(e.message.contains("命令尚未开始执行"), "{}", e.message);
+
+        let e = exec_open_error("home", OpenError::Io(io::Error::new(io::ErrorKind::ConnectionRefused, "拒绝")));
+        assert_eq!(e.code, ErrorCode::Unreachable);
+
+        let e = exec_open_error("home", OpenError::Remote(WireError::new(ErrorCode::Denied, "不行")));
+        assert_eq!(e.code, ErrorCode::Denied);
     }
 }
