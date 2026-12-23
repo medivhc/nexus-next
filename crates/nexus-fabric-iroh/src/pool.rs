@@ -550,9 +550,9 @@ async fn tcp_alive(url: &RelayUrl, proxy: Option<&ProxyEndpoint>) -> bool {
     matches!(tokio::time::timeout(budget, egress_proxy::connect(proxy, &host, port)).await, Ok(Ok(_)))
 }
 
-/// 一次优先档选择的结果（R191）：(优先档中继, 当前档优先级, 全部候选及优先级与隔离状态)。
+/// 一次优先档选择的结果（R191）：(优先档中继, 当前档优先级, 自有候选及优先级与隔离状态, 公共后备及隔离状态)。
 /// 同一地址双来源时候选保留两条，靠 priority 区分（隔离按地址记，两条的 quarantined 相同）。
-type PreferredSelection = (Vec<RelayUrl>, Option<u8>, Vec<(RelayUrl, u8, bool)>);
+type PreferredSelection = (Vec<RelayUrl>, Option<u8>, Vec<(RelayUrl, u8, bool)>, Vec<(RelayUrl, bool)>);
 
 /// 当前优先档的优先级数值（R191）：未被隔离的候选中最小的优先级；没有未隔离候选时为 `None`。
 /// R269：只要还有未隔离的非 loopback 候选，loopback 候选不参与档位计算（不因同为 0 档而
@@ -602,6 +602,25 @@ pub(crate) fn preferred_relays(configured: &[(RelayUrl, u8)], quarantined: &Hash
         }
     }
     out
+}
+
+/// 使用自有非回环中继的 R191 优先档；仅剩回环自有中继时，优先非回环公共后备。
+fn preferred_home(
+    configured: &[(RelayUrl, u8)], fallback: &[RelayUrl], quarantined: &HashMap<RelayUrl, (Instant, Duration)>,
+) -> (Vec<RelayUrl>, Option<u8>) {
+    let own = preferred_relays(configured, quarantined);
+    if !own.is_empty() && own.iter().all(is_loopback_relay) {
+        let mut external = Vec::new();
+        for url in fallback {
+            if !is_loopback_relay(url) && !quarantined.contains_key(url) && !external.contains(url) {
+                external.push(url.clone());
+            }
+        }
+        if !external.is_empty() {
+            return (external, None);
+        }
+    }
+    (own, preferred_priority(configured, quarantined))
 }
 
 /// 是否把一条中继隔离（R254）：经出站代理时，已连接的 home relay
@@ -741,23 +760,26 @@ pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>
         }
         // R182、R191：网络自有的中继（启动参数、锚点、中继池）中，未被移出的最低优先级
         // 数值档优先作为 home，同档按延迟选；公共中继只作后备。
-        let (preferred, tier, candidates) = {
+        let (preferred, tier, candidates, fallback) = {
             let h = health.lock().unwrap_or_else(|e| e.into_inner());
+            let (preferred, tier) = preferred_home(&h.configured, &h.fallback, &h.quarantined);
             (
-                preferred_relays(&h.configured, &h.quarantined),
-                preferred_priority(&h.configured, &h.quarantined),
+                preferred,
+                tier,
                 h.configured.iter().map(|(u, p)| (u.clone(), *p, h.quarantined.contains_key(u))).collect(),
+                h.fallback.iter().map(|u| (u.clone(), h.quarantined.contains_key(u))).collect(),
             )
         };
-        let selection = (preferred, tier, candidates);
+        let selection = (preferred, tier, candidates, fallback);
         if applied_preferred.as_ref() != Some(&selection) {
-            let (preferred, tier, candidates) = &selection;
+            let (preferred, tier, candidates, fallback) = &selection;
             let only_loopback = !preferred.is_empty() && preferred.iter().all(is_loopback_relay);
-            let has_non_loopback_configured = candidates.iter().any(|(u, _, _)| !is_loopback_relay(u));
+            let has_non_loopback_configured = candidates.iter().any(|(u, _, _)| !is_loopback_relay(u))
+                || fallback.iter().any(|(u, _)| !is_loopback_relay(u));
             let reason = if only_loopback {
                 if has_non_loopback_configured {
                     format!(
-                        "非 loopback 自有中继全部被隔离，退回 loopback 中继作最后手段（档 {}）；外部设备无法经此回环地址到达本机，仅本机开发/测试可用",
+                        "非 loopback 中继全部被隔离，退回 loopback 中继作最后手段（档 {}）；外部设备无法经此回环地址到达本机，仅本机开发/测试可用",
                         tier.map_or("-".to_string(), |t| t.to_string())
                     )
                 } else {
@@ -769,6 +791,7 @@ pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>
             } else {
                 match tier {
                     Some(tier) => format!("未被隔离的候选中最低优先级档 {tier}，同档按测得延迟选 home"),
+                    None if !preferred.is_empty() => "仅剩回环自有中继，优先非回环公共后备中继".to_string(),
                     None if candidates.is_empty() => "没有配置自有中继候选，照原样在全部中继里选 home".to_string(),
                     None => "自有中继候选全部被隔离，回退到全部中继（含公共中继）选 home".to_string(),
                 }
@@ -779,10 +802,11 @@ pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>
                     "relays": preferred.iter().map(|u| u.to_string()).collect::<Vec<_>>(),
                     "priority": tier,
                     "candidates": candidates.iter().map(|(u, p, quarantined)| nexus_fabric::diag::json!({ "url": u.to_string(), "priority": p, "quarantined": quarantined, "loopback": is_loopback_relay(u) })).collect::<Vec<_>>(),
+                    "fallback_candidates": fallback.iter().map(|(u, quarantined)| nexus_fabric::diag::json!({ "url": u.to_string(), "quarantined": quarantined, "loopback": is_loopback_relay(u) })).collect::<Vec<_>>(),
                     "reason": reason,
                 }),
             );
-            if applied_preferred.as_ref().map(|(relays, _, _)| relays) != Some(preferred) {
+            if applied_preferred.as_ref().map(|(relays, _, _, _)| relays) != Some(preferred) {
                 iroh::nexus_set_preferred_relays(preferred.clone());
             }
             applied_preferred = Some(selection);
@@ -1181,6 +1205,32 @@ mod preferred_tests {
 
     // covers: R269
     #[test]
+    fn public_fallback_precedes_loopback_only_own_tier() {
+        let local: RelayUrl = "http://localhost:3340".parse().unwrap();
+        let signal: RelayUrl = "https://signal.example".parse().unwrap();
+        let public: RelayUrl = "https://use1-1.relay.iroh.network".parse().unwrap();
+        let only = [(local.clone(), 0)];
+        let mixed = [(local.clone(), 0), (signal.clone(), 100)];
+        let fallback = [public.clone(), public.clone(), local.clone()];
+        let mut q = HashMap::new();
+        assert_eq!(preferred_home(&only, &[], &q), (vec![local.clone()], Some(0)));
+        let (preferred, tier) = preferred_home(&only, &fallback, &q);
+        assert_eq!(preferred, vec![public.clone()]);
+        assert_eq!(tier, None);
+        assert!(!iroh::nexus_home_allowed(std::slice::from_ref(&local), &preferred, &local));
+        assert!(iroh::nexus_home_allowed(std::slice::from_ref(&public), &preferred, &public));
+        assert_eq!(preferred_home(&mixed, &fallback, &q), (vec![signal.clone()], Some(100)));
+        q.insert(signal, (Instant::now(), Duration::from_secs(1)));
+        assert_eq!(preferred_home(&mixed, &fallback, &q), (vec![public.clone()], None));
+        q.insert(public, (Instant::now(), Duration::from_secs(1)));
+        assert_eq!(preferred_home(&mixed, &fallback, &q), (vec![local.clone()], Some(0)));
+        assert!(iroh::nexus_home_allowed(std::slice::from_ref(&local), std::slice::from_ref(&local), &local));
+        q.insert(local, (Instant::now(), Duration::from_secs(1)));
+        assert_eq!(preferred_home(&mixed, &fallback, &q), (vec![], None));
+    }
+
+    // covers: R269
+    #[test]
     fn loopback_host_detection_matches_localhost_and_loopback_ips_only() {
         for u in [
             "http://localhost:3340",
@@ -1353,3 +1403,4 @@ mod admission_tests {
         assert!(!admission.serving());
     }
 }
+
