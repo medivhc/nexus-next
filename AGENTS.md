@@ -23,6 +23,8 @@
 - 每个实施 PR 应关联对应 R 编号与 Issue、说明改动范围、实际执行的测试及尚未覆盖的环境。禁止把“实现代码”和“用真实网络验证”混成同一个未加说明的完成状态。
 - `FEATURES.md` 中每条 `- 状态：` 是实现状态的唯一权威来源；`docs/requirements-matrix.md` 是索引，不独立决定需求状态。代码/验收状态变化时，同步矩阵、相应 Issue、PR 及证据链接；如果只是补测试，保留原来的功能实现状态。
 - 既有 `tools/check.py` 使用 `covers: Rxx` 做需求到测试的基础追溯。新增或修改相关测试时维护 `covers`，保证编号存在、覆盖有意义；`covers` 不是某个硬件环境通过的证明。
+- 功能点级追溯：feature-point 文档中声明的 `Fxxx-n` / `FP-Rxxx-nn` 需要被测试的 `covers` 行覆盖（例如 `// covers: R279 F279-1, F279-2`）。历史 R 暂列在 `tools/check_trace_baseline.json`，新 R 不要加入基线；未覆盖的功能点会被 `python3 tools/check.py` 拦下，确需真机验收的写 `NOT_RUN` / `BLOCKED(real-device)` 并在验收表说明，而不是假造测试。
+- `TODO` / `FIXME` / `HACK` 必须带 `Rxx` 或 `#issue` 号；无票据号的临时补丁注释由 `tools/check.py` 拦截。
 - 未确定的扩展（如完整 DoH/DoQ、完整 IPv6 AAAA/FakeIPv6、跨设备策略分发）不得假定被现有 R 定义全部覆盖；必须先明确行为与边界，再新增需求。
 - 涉及用户界面或交互的需求，先依 [Stitch 设计先行流程](docs/design/stitch-workflow.md) 更新受影响页面的工作稿并登记版本，之后才改实现。历史 19 屏是参考，不覆盖最新确认的需求；无交互变化的修复、内部重构及回归测试不必等设计稿。
 
