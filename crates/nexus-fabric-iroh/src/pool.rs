@@ -555,20 +555,49 @@ async fn tcp_alive(url: &RelayUrl, proxy: Option<&ProxyEndpoint>) -> bool {
 type PreferredSelection = (Vec<RelayUrl>, Option<u8>, Vec<(RelayUrl, u8, bool)>);
 
 /// 当前优先档的优先级数值（R191）：未被隔离的候选中最小的优先级；没有未隔离候选时为 `None`。
+/// R269：只要还有未隔离的非 loopback 候选，loopback 候选不参与档位计算（不因同为 0 档而
+/// 抢 home）；只有 loopback 候选可用时才退回 loopback（最后手段，展示层会明示）。
 pub(crate) fn preferred_priority(configured: &[(RelayUrl, u8)], quarantined: &HashMap<RelayUrl, (Instant, Duration)>) -> Option<u8> {
-    configured.iter().filter(|(u, _)| !quarantined.contains_key(u)).map(|(_, p)| *p).min()
+    let external = has_unquarantined_non_loopback(configured, quarantined);
+    configured
+        .iter()
+        .filter(|(u, _)| !quarantined.contains_key(u))
+        .filter(|(u, _)| !external || !is_loopback_relay(u))
+        .map(|(_, p)| *p)
+        .min()
 }
 
-/// 优先作为 home 的中继（R182、R191）：只取未被隔离候选中优先级数值最小的那一档，
+/// 是否存在未隔离的非 loopback 自有候选（R269）。
+fn has_unquarantined_non_loopback(configured: &[(RelayUrl, u8)], quarantined: &HashMap<RelayUrl, (Instant, Duration)>) -> bool {
+    configured.iter().any(|(u, _)| !quarantined.contains_key(u) && !is_loopback_relay(u))
+}
+
+/// 中继地址是否是本机回环（R269）：统一走 `nexus_fabric::relay_url_is_loopback`。
+fn is_loopback_relay(url: &RelayUrl) -> bool {
+    nexus_fabric::relay_url_is_loopback(url.as_str())
+}
+
+/// 优先作为 home 的中继（R182、R191、R269）：只取未被隔离候选中优先级数值最小的那一档，
 /// 按配置顺序去重；同档多个交给 vendor 在档内按测得的延迟选。最优档全部被隔离时
 /// 自动落到下一档；全部被隔离或没有候选时为空（回退到全部中继，含公共中继）。
+///
+/// R269：loopback 候选（localhost / 127.0.0.0/8 / ::1）不作为 R191 的普通档位参与延迟竞争——
+/// 只要存在未隔离的非 loopback 候选，就把 loopback 排除出优先集（即使它的优先级数值更小或同为 0）。
+/// 这样在 `--anchor-dev`（localhost，0 档）与 signal 等中继并存时，home 只在非 loopback 中选。
+/// 只有当没有可用非 loopback 候选（完全没有，或全部被隔离）时，loopback 才按最后手段保留可用；
+/// 它只对本机开发/测试有意义，外部设备无法经回环地址到达本机，`relay ls` / `doctor` 会明示。
 pub(crate) fn preferred_relays(configured: &[(RelayUrl, u8)], quarantined: &HashMap<RelayUrl, (Instant, Duration)>) -> Vec<RelayUrl> {
     let Some(tier) = preferred_priority(configured, quarantined) else {
         return Vec::new();
     };
+    let external = has_unquarantined_non_loopback(configured, quarantined);
     let mut out: Vec<RelayUrl> = Vec::new();
     for (url, priority) in configured {
-        if *priority == tier && !quarantined.contains_key(url) && !out.contains(url) {
+        if *priority == tier
+            && !quarantined.contains_key(url)
+            && (!external || !is_loopback_relay(url))
+            && !out.contains(url)
+        {
             out.push(url.clone());
         }
     }
@@ -723,17 +752,33 @@ pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>
         let selection = (preferred, tier, candidates);
         if applied_preferred.as_ref() != Some(&selection) {
             let (preferred, tier, candidates) = &selection;
-            let reason = match tier {
-                Some(tier) => format!("未被隔离的候选中最低优先级档 {tier}，同档按测得延迟选 home"),
-                None if candidates.is_empty() => "没有配置自有中继候选，照原样在全部中继里选 home".to_string(),
-                None => "自有中继候选全部被隔离，回退到全部中继（含公共中继）选 home".to_string(),
+            let only_loopback = !preferred.is_empty() && preferred.iter().all(is_loopback_relay);
+            let has_non_loopback_configured = candidates.iter().any(|(u, _, _)| !is_loopback_relay(u));
+            let reason = if only_loopback {
+                if has_non_loopback_configured {
+                    format!(
+                        "非 loopback 自有中继全部被隔离，退回 loopback 中继作最后手段（档 {}）；外部设备无法经此回环地址到达本机，仅本机开发/测试可用",
+                        tier.map_or("-".to_string(), |t| t.to_string())
+                    )
+                } else {
+                    format!(
+                        "只有 loopback 中继候选（档 {}）；外部设备无法经此回环地址到达本机，仅本机开发/测试可用",
+                        tier.map_or("-".to_string(), |t| t.to_string())
+                    )
+                }
+            } else {
+                match tier {
+                    Some(tier) => format!("未被隔离的候选中最低优先级档 {tier}，同档按测得延迟选 home"),
+                    None if candidates.is_empty() => "没有配置自有中继候选，照原样在全部中继里选 home".to_string(),
+                    None => "自有中继候选全部被隔离，回退到全部中继（含公共中继）选 home".to_string(),
+                }
             };
             nexus_fabric::diag::emit(
                 "relay.preferred",
                 nexus_fabric::diag::json!({
                     "relays": preferred.iter().map(|u| u.to_string()).collect::<Vec<_>>(),
                     "priority": tier,
-                    "candidates": candidates.iter().map(|(u, p, quarantined)| nexus_fabric::diag::json!({ "url": u.to_string(), "priority": p, "quarantined": quarantined })).collect::<Vec<_>>(),
+                    "candidates": candidates.iter().map(|(u, p, quarantined)| nexus_fabric::diag::json!({ "url": u.to_string(), "priority": p, "quarantined": quarantined, "loopback": is_loopback_relay(u) })).collect::<Vec<_>>(),
                     "reason": reason,
                 }),
             );
@@ -1093,6 +1138,70 @@ mod preferred_tests {
         q.insert(c, (Instant::now(), Duration::from_secs(1)));
         assert_eq!(preferred_priority(&configured, &q), None);
         assert!(preferred_relays(&configured, &q).is_empty(), "all quarantined: fall back to every relay (public included)");
+    }
+
+    // covers: R269
+    #[test]
+    fn loopback_is_excluded_from_preferred_home_when_a_non_loopback_candidate_exists() {
+        let localhost: RelayUrl = "http://localhost:3340".parse().unwrap();
+        let loopback_v4: RelayUrl = "http://127.0.0.1:3341".parse().unwrap();
+        let signal: RelayUrl = "https://signal.example".parse().unwrap();
+        // 实测形态：--anchor-dev 的 localhost（0 档）、cli 回环（0 档）与 signal（0 档）同档。
+        let configured = [(localhost.clone(), 0), (loopback_v4.clone(), 0), (signal.clone(), 0)];
+        let q = HashMap::new();
+        assert_eq!(preferred_priority(&configured, &q), Some(0));
+        assert_eq!(preferred_relays(&configured, &q), vec![signal.clone()], "localhost must not compete on latency");
+        let measured = [localhost.clone(), loopback_v4.clone(), signal.clone()];
+        let preferred = preferred_relays(&configured, &q);
+        assert!(iroh::nexus_home_allowed(&measured, &preferred, &signal));
+        assert!(!iroh::nexus_home_allowed(&measured, &preferred, &localhost), "loopback must not win home by low latency");
+        assert!(!iroh::nexus_home_allowed(&measured, &preferred, &loopback_v4));
+        // 不是把 loopback 降到某个更低数值档：非 loopback 即使优先级数值更大也仍然胜过 loopback。
+        let configured = [(localhost.clone(), 0), (signal.clone(), 100)];
+        assert_eq!(preferred_priority(&configured, &q), Some(100));
+        assert_eq!(preferred_relays(&configured, &q), vec![signal.clone()]);
+    }
+
+    // covers: R269
+    #[test]
+    fn loopback_only_candidates_remain_usable_and_non_loopback_quarantine_allows_last_resort() {
+        let localhost: RelayUrl = "http://localhost:3340".parse().unwrap();
+        let signal: RelayUrl = "https://signal.example".parse().unwrap();
+        // 只有 loopback：保留可用（本机开发/测试）。
+        let only = [(localhost.clone(), 0)];
+        let q = HashMap::new();
+        assert_eq!(preferred_priority(&only, &q), Some(0));
+        assert_eq!(preferred_relays(&only, &q), vec![localhost.clone()]);
+        // 非 loopback 候选全部被隔离：loopback 作为最后手段（可由展示层明示状态）。
+        let mixed = [(localhost.clone(), 0), (signal.clone(), 0)];
+        let mut q = HashMap::new();
+        q.insert(signal.clone(), (Instant::now(), Duration::from_secs(1)));
+        assert_eq!(preferred_relays(&mixed, &q), vec![localhost]);
+    }
+
+    // covers: R269
+    #[test]
+    fn loopback_host_detection_matches_localhost_and_loopback_ips_only() {
+        for u in [
+            "http://localhost:3340",
+            "http://LOCALHOST:3340",
+            "http://127.0.0.1:3341",
+            "http://127.0.0.2:3343",
+            "https://[::1]:3443/",
+            "http://localhost",
+        ] {
+            assert!(nexus_fabric::relay_url_is_loopback(u), "{u} 应判定为 loopback");
+        }
+        for u in [
+            "https://signal.example",
+            "http://10.144.144.100:3340",
+            "http://192.168.1.1:3340",
+            "http://[2001:db8::1]:3340/",
+            "http://localhost.evil.com:3340",
+            "https://127.example",
+        ] {
+            assert!(!nexus_fabric::relay_url_is_loopback(u), "{u} 不应判定为 loopback");
+        }
     }
 
     // covers: R191

@@ -13,6 +13,32 @@ use std::future::Future;
 use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+/// 判断中继地址是否落在本机回环（R269）：host 为 `localhost`、`127.0.0.0/8` 或 `::1`。
+///
+/// 回环中继只能被本机到达：把它选为 home relay 后，外部设备无法经该地址连到本机。
+/// 因此传输层在存在非 loopback 候选时不把回环放进 home 优先集合；判定集中在这里，
+/// 由 `nexus-fabric-iroh` 选 home、`relay ls` 与 `nexus doctor` 展示共用。
+pub fn relay_url_is_loopback(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    if scheme.is_empty() {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit_once('@').map(|(_, host)| host).unwrap_or(authority);
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else if authority.matches(':').count() > 1 {
+        // 未加方括号的 IPv6 字面量。
+        authority
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let host = host.trim_end_matches('.');
+    host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
 /// 连接上承载的协议。真实传输里对应不同的 ALPN。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Proto {
