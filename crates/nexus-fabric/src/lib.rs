@@ -13,6 +13,48 @@ use std::future::Future;
 use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+/// IP 是否是「只能在本机到达 / 外部 peer 不可达」的地址（R269）：
+/// loopback（含 IPv4-mapped IPv6 `::ffff:127.0.0.1`）或 unspecified 监听地址
+/// （`0.0.0.0`、`::` 及其 IPv4-mapped 形式）。
+fn ip_is_local_only(ip: std::net::IpAddr) -> bool {
+    if ip.is_loopback() || ip.is_unspecified() {
+        return true;
+    }
+    match ip {
+        std::net::IpAddr::V4(_) => false,
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified()),
+    }
+}
+
+/// 判断中继地址是否是本机不可被外部设备到达的地址（R269）：host 为 `localhost`、
+/// loopback（`127.0.0.0/8`、`::1`、IPv4-mapped IPv6 回环）或 unspecified 监听地址
+/// （`0.0.0.0`、`::`，SUGGESTION-1：作为中继 host 对端同样不可达，与回环同等排除）。
+///
+/// 这类中继只能被本机到达：把它选为 home relay 后，外部设备无法经该地址连到本机。
+/// 因此传输层在存在非本机候选时不把它放进 home 优先集合；判定集中在这里，
+/// 由 `nexus-fabric-iroh` 选 home、`relay ls` 与 `nexus doctor` 展示共用。
+/// 未加方括号的 IPv6 literal 不是合法 URL authority（`RelayUrl` 上游已拒绝），
+/// 不会进入候选集，这里不为其做额外解析。
+pub fn relay_url_is_loopback(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    if scheme.is_empty() {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit_once('@').map(|(_, host)| host).unwrap_or(authority);
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let host = host.trim_end_matches('.');
+    host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(ip_is_local_only)
+}
+
 /// 连接上承载的协议。真实传输里对应不同的 ALPN。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Proto {

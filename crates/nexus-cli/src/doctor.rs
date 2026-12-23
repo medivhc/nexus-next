@@ -1,5 +1,6 @@
 use crate::{call, doc, fail_wire, Ctl, Sink, JSON_SCHEMA};
 use nexus_core_proto::PathKind;
+use nexus_wire::connectivity::{ConnectivityCtl, ConnectivityCtlResponse, RelayStatusInfo};
 use nexus_wire::{
     CtlRequest, CtlResponse, DevicePaths, ErrorCode, ListEntry, LocalNetworkReport, PathInfo, RouteExplanation, StatusReport, TunReport,
     WIRE_MINOR, WIRE_VERSION,
@@ -86,6 +87,8 @@ pub struct DoctorSnapshot {
     pub push: Option<nexus_wire::PushStatus>,
     /// 本机网段自检（R149）：与 Nexus 网段重叠的其他接口和路由。
     pub local_network: Option<Result<LocalNetworkReport, String>>,
+    /// 本机中继候选列表（R269）：用于检查是否只有 loopback 或 loopback 实际作 home；取不到时为空。
+    pub relays: Option<Result<Vec<RelayStatusInfo>, String>>,
     /// 本机连接诊断日志（R174）：日志路径、最近的事件与现在的时间（毫秒）；读不到本人日志时为空。
     pub diag: Option<DiagSnapshot>,
     /// 本机订阅命中摘要（R190）；不知道本机数据目录（agent/远端入口）时为空，不显示这一项。
@@ -141,6 +144,17 @@ fn check_recent_drops(d: &DiagSnapshot) -> CheckItem {
     } else {
         CheckItem::info("recent_drops", format!("最近一小时：{detail}"), suggestion)
     }
+}
+
+/// loopback home（R269）：只有 loopback 中继候选，或 home 实际落在 loopback 上时给警告；
+/// 外部设备无法经回环地址到达本机，正常非 loopback home 不产生检查项。
+fn check_relay_home(relays: &[RelayStatusInfo]) -> Option<CheckItem> {
+    let notice = crate::connectivity_cli::loopback_home_notice(relays)?;
+    Some(CheckItem::warn(
+        "relay_home",
+        notice,
+        "配置可被其他设备访问的非回环中继（例如 nexus daemon --relay https://… 或 nexus relay add）；--anchor-dev / 回环中继只用于本机开发",
+    ))
 }
 
 /// 订阅命中摘要（R190）：引擎状态、记录开关、总决策、Top 规则/域名与直连占比（采样）。
@@ -244,6 +258,15 @@ pub fn evaluate(snap: &DoctorSnapshot) -> DoctorReport {
     checks.extend(snap.diag.as_ref().map(check_recent_drops));
     checks.extend(snap.subscription_hits.as_ref().map(check_subscription_hits));
     checks.extend(snap.last_exit.as_ref().map(|e| check_last_exit(e, crate::last_exit::now_ms())));
+    match &snap.relays {
+        Some(Ok(relays)) => checks.extend(check_relay_home(relays)),
+        Some(Err(err)) => checks.push(CheckItem::warn(
+            "relay_home",
+            format!("无法读取中继候选列表（{err}），不能确认 home 是否落在回环中继"),
+            "确认本机常驻程序可响应 nexus relay ls 后重试 nexus doctor",
+        )),
+        None => {}
+    }
 
     let local_version = local.info.as_ref().map(|i| i.version.as_str()).unwrap_or(snap.cli_version.as_str());
     let joined = local.info.as_ref().and_then(|i| i.roster_version).is_some();
@@ -788,6 +811,7 @@ pub async fn run_with<C: Ctl, K: Sink>(ctl: &C, json_out: bool, bundle: Option<&
             recovery_shares: None,
             push: None,
             local_network: None,
+            relays: None,
             diag,
             subscription_hits: subscription_hits.clone(),
             last_exit: last_exit.clone(),
@@ -849,11 +873,18 @@ pub async fn run_with<C: Ctl, K: Sink>(ctl: &C, json_out: bool, bundle: Option<&
                 Ok(_) => Err("常驻程序的回应无法理解".to_string()),
                 Err(e) => Err(e.to_string()),
             };
-                        DoctorSnapshot {
+            let relays = match call(ctl, CtlRequest::Connectivity(ConnectivityCtl::RelayList)).await {
+                Ok(CtlResponse::Connectivity(ConnectivityCtlResponse::Relays(list))) => Some(Ok(list)),
+                Ok(CtlResponse::Error(e)) => Some(Err(e.message)),
+                Ok(_) => Some(Err("常驻程序的回应无法理解".to_string())),
+                Err(e) => Some(Err(e.to_string())),
+            };
+            DoctorSnapshot {
                 recovery,
                 recovery_shares,
                 push,
                 local_network: Some(local_network),
+                relays,
                 diag,
                 subscription_hits,
                 last_exit,
@@ -933,6 +964,7 @@ mod tests {
             recovery_shares: None,
             push: None,
             local_network: Some(Ok(LocalNetworkReport { tun: None, listeners: vec![], notes: vec![], conflicts: vec![] })),
+            relays: None,
             diag: None,
             subscription_hits: None,
             last_exit: None,
@@ -1016,6 +1048,7 @@ mod tests {
             recovery_shares: None,
             push: None,
             local_network: None,
+            relays: None,
             diag: None,
             subscription_hits: None,
             last_exit: None,
@@ -1259,6 +1292,7 @@ mod tests {
             recovery_shares: None,
             push: None,
             local_network: Some(Ok(LocalNetworkReport { tun: None, listeners: vec![], notes: vec![], conflicts: vec![] })),
+            relays: None,
             diag: None,
             subscription_hits: None,
             last_exit: None,
@@ -1376,5 +1410,53 @@ mod tests {
         let item = check_recent_drops(&crashed);
         assert_eq!(item.status, CheckStatus::Warn);
         assert!(item.detail.contains("崩溃 1 次") && item.detail.contains("boom a.rs:1"), "{}", item.detail);
+    }
+
+    // covers: R269
+    #[test]
+    fn relay_home_warns_when_only_loopback_or_loopback_is_selected() {
+        let status = |url: &str, home: bool| nexus_wire::connectivity::RelayStatusInfo {
+            id: url.into(),
+            url: url.into(),
+            region: None,
+            scope: nexus_core_proto::connectivity::RelayScope::Wan,
+            insecure: url.starts_with("http://"),
+            priority: 0,
+            source: "anchor".into(),
+            served_by: None,
+            dialable: true,
+            excluded: None,
+            home,
+            connected: home,
+            last_error: None,
+            last_probe: None,
+        };
+        // 只有 loopback 候选 → 警告，明示外部设备无法经此 home 到达本机。
+        let mut snap = healthy_snapshot();
+        snap.relays = Some(Ok(vec![status("http://localhost:3340", true)]));
+        let report = evaluate(&snap);
+        let item = report.checks.iter().find(|c| c.name == "relay_home").expect("只有 loopback 时应给 relay_home 检查");
+        assert_eq!(item.status, CheckStatus::Warn);
+        assert!(item.detail.contains("loopback") && item.detail.contains("外部设备无法经此") && item.detail.contains("仅本机开发"), "{item:?}");
+        assert!(item.suggestion.as_deref().unwrap().contains("非回环中继"), "{item:?}");
+        assert_eq!(exit_code(&report), 0, "警告不改变退出码");
+
+        // 混合候选但 loopback 实际作 home → 同样警告。
+        snap.relays = Some(Ok(vec![status("http://localhost:3340", true), status("https://signal.example", false)]));
+        let report = evaluate(&snap);
+        assert!(report.checks.iter().any(|c| c.name == "relay_home" && c.status == CheckStatus::Warn));
+
+        // 非 loopback 当 home → 不误报；没有候选数据 → 不添加检查；读取失败 → 显式提示而不是静默。
+        snap.relays = Some(Ok(vec![status("http://localhost:3340", false), status("https://signal.example", true)]));
+        let report = evaluate(&snap);
+        assert!(!report.checks.iter().any(|c| c.name == "relay_home"), "非 loopback home 不应告警");
+        snap.relays = None;
+        let report = evaluate(&snap);
+        assert!(!report.checks.iter().any(|c| c.name == "relay_home"));
+        snap.relays = Some(Err("unsupported".into()));
+        let report = evaluate(&snap);
+        let item = report.checks.iter().find(|c| c.name == "relay_home").expect("读取失败不应静默");
+        assert_eq!(item.status, CheckStatus::Warn);
+        assert!(item.detail.contains("无法读取中继候选列表") && item.detail.contains("不能确认"), "{item:?}");
     }
 }

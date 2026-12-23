@@ -1552,6 +1552,8 @@ home relay 故障（退出或不通）时设备在 10 秒内换到下一个候�
 
 设备若配置了下发的自有中继、却改用公共后备中继（例如 win 用上 iroh 官方 EU 中继），会记连通性事件 `relay.unexpected`（Warning）并在切回自有中继时记 `relay.unexpected.recovered`（Info）；`nexus doctor --events` 与管理端 events 可见。纯公共模式（没有自有中继候选）不告警，避免误报。
 
+中继候选里的本机回环地址（`localhost`、`127.0.0.0/8`、`::1`，包括 `--anchor-dev` 自带地址与 `--relay` 回环地址）不会在存在非回环候选时被选为 home relay（R269）；只有回环候选或非回环候选全部被隔离时才保留作最后手段，此时 `nexus relay ls`（`--json` 的 `loopback_home_notice`）与 `nexus doctor`（`relay_home`）会提示外部设备无法经此 home 到达本机，仅本机开发/测试可用。
+
 **转接（Peer Transit）**：当前路径（中继或直连）持续偏慢、且经一台共同在线的设备转接预测明显更快时，常驻程序会自动转接，数据面按实测延迟（带惩罚项、滞回与驻留防抖）在直连/转接之间选更低的，中继明显更快时回退中继（R252；旧路径保留为后备，转接节点掉线立即回退、不断联；手动 `transit connect` 的路由不会被自动回收，`NEXUS_TRANSIT_AUTO=0` 时自动评估与续期都停、已有路由靠授权到期），端到端加密不变，中间的设备只转发密文。默认就开着（R188）：电脑和服务器上的常驻程序都可以承担转接，并在 UDP 34342 开转接数据面（没有 TCP 队头阻塞；公网服务器要在防火墙/安全组放行这个 UDP 端口，`nexus daemon --transit-udp off` 关闭）；手机和网页默认不承担。需要限制或关掉时：
 
 ```sh
