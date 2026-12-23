@@ -1303,3 +1303,9 @@
 - 存在自有中继候选、但本机 home 落在公共后备中继（如 iroh EU 公共中继）上时，记连通性事件 `relay.unexpected`（Warning），切回自有中继记 `relay.unexpected.recovered`（Info）；`nexus doctor --events` 与管理端 events 可见。
 - 纯公共模式（无自有候选）不告警；用集合差集去重，只在状态变化时记事件。
 - 诚实边界：判定基于传输层 `fallback` 标记（iroh 官方 EU/NA/AP 公共中继），不识别第三方公共中继；远端诊断需管理设备或 manage-diagnostics 权限。
+
+### R269 loopback 中继不作 home relay（S 级 bugfix）
+- 状态：已实现（**未改线上/wire 协议**。`nexus-fabric-iroh` `pool::preferred_tests`、`nexus-cli` `connectivity_cli::loopback_home_tests` / `doctor::tests` / `anchor::tests` 单测 PASS；`cargo check --workspace --all-targets` PASS；真机 / 公网 VPS `NOT_RUN`。见 [需求与验收](docs/feature-points/loopback-home-relay.md)）
+- 存在未隔离的非 loopback 中继候选时，loopback 候选（host 为 `localhost`、`127.0.0.0/8`、`::1`；包括 `--anchor-dev` 自带候选与 `cli --relay` 回环）不进入 home 优先集，不参与 R191 档内延迟竞争（即使同为 0 档或优先级数值更小）；只有 loopback 候选，或非 loopback 候选全部被隔离时，loopback 仍保留可用作最后手段。
+- `nexus relay ls`（文本末尾提示与 `--json` 的 `loopback_home_notice`）和 `nexus doctor`（`relay_home` 警告）在只有 loopback 候选、或 home 实际落在 loopback 时明示：外部设备无法经此 home 到达本机，仅本机开发/测试可用。
+- 诚实边界：`--serve-relay` / `--anchor-dev` 提供中继、LAN 候选、R191 分档与故障转移、R268 告警语义不变；vendor 在优先集合全部未测到延迟时仍可能暂选其他已测中继（沿用 R191「备份可暂当 home」语义）；真机和公网部署需另行验收。
