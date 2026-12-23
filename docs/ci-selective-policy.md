@@ -87,3 +87,9 @@ PR 的 Full CI 仍执行 Clippy、L1、L2、L3，但跳过独立的 cargo test -
 ## 观测与后续收敛
 
 每次记录 plan 输出、各 Job 排队/执行时间、PR 反馈时间、CI 失败类别，以及 Full CI 的每个阶段耗时。至少对 5–10 次包含 Rust 改动的 PR 比较暖/冷缓存，并针对一次相同输入（非并行）做 PR 模式与完整模式对照。目标是普通文档/Web PR 不再等 44 分钟；网络/协议变更仍保留高风险测试。**在没有数据证明覆盖和耗时收益前，不应继续删除 L2/L3、兼容性、多路径与浏览器回归。**
+
+## 机器红线预算（2026-12-23 增补）
+
+- `docs/measurements/budgets.json` 是产物体积与性能基线的版本化配置；`tools/budget_check.py --config-only` 和 `--self-test` 在 sanity 中运行，不需要编译产物。
+- 有构建产物时运行 `python3 tools/budget_check.py --json`：超预算 FAIL；产物未构建 NOT_RUN；`required: true` 缺失 FAIL；benchmark 有实测但无基线/无实测分别 NOT_CONFIGURED / NOT_RUN。
+- 新增基线用 `python3 tools/budget_check.py --record-artifact <id> <path>` 在当前环境记录，并在 PR 中写明产物路径与平台；性能基准通过 `--measurements-json` 传入同一环境采集的数据比较。
