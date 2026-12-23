@@ -865,6 +865,8 @@ pub struct Node<T, S: System> {
     exit_policy: RefCell<exit_policy::ExitPolicyState>,
     /// 设备审批入网与发现服务状态（R122、R123）。
     enrollment: RefCell<enrollment::EnrollmentState>,
+    /// 管理端入网批准操作的进度快照（R274），只在内存里，完成后保留 60 秒。
+    enrollment_approvals: RefCell<enrollment::EnrollmentApprovalOps>,
     enrollment_request_lock: tokio::sync::Mutex<()>,
     discovery_config_lock: tokio::sync::Mutex<()>,
     enrollment_delivery_lock: tokio::sync::Mutex<()>,
@@ -934,6 +936,7 @@ impl<T: Transport, S: System> Node<T, S> {
         let approvals = RefCell::new(approval::ApprovalState::load(&system)?);
         let exit_policy = RefCell::new(exit_policy::ExitPolicyState::from_config(managed_policy.exit_config()));
         let enrollment = RefCell::new(enrollment::EnrollmentState::load(&system)?);
+        let enrollment_approvals = RefCell::new(enrollment::EnrollmentApprovalOps::default());
         let management_access = RefCell::new(node_management::ManagementAccess::load(&system)?);
         let managed_observations = managed_observations::ManagedObservations::new(&system);
         let management_publications = RefCell::new(management_publications::ManagementPublications::load(&system)?);
@@ -949,6 +952,7 @@ impl<T: Transport, S: System> Node<T, S> {
             push_wake: RefCell::new(push_wake::PushState::load(&system)?),
             exit_policy,
             enrollment,
+            enrollment_approvals,
             enrollment_request_lock: tokio::sync::Mutex::new(()),
             discovery_config_lock: tokio::sync::Mutex::new(()),
             enrollment_delivery_lock: tokio::sync::Mutex::new(()),
@@ -2135,6 +2139,11 @@ impl<T: Transport, S: System> Node<T, S> {
                 self.submit_mobile_enrollment_decision(&signer, &request_id, decision).await
             }
             CtlRequest::EnrollmentApprove { request_id, name } => self.enrollment_approve(&request_id, name).await,
+            CtlRequest::EnrollmentApproveStart { request_id, name } => {
+                self.enrollment_approve_start(request_id, name, server).await;
+                return;
+            }
+            CtlRequest::EnrollmentApproveProgress { operation_id } => self.enrollment_approve_progress(&operation_id),
             CtlRequest::EnrollmentReject { request_id, reason } => self.enrollment_reject(&request_id, reason).await,
             CtlRequest::EnrollmentRevoke { device, reason } => {
                 self.enrollment_revoke(&device, reason).await.map(CtlResponse::Membership)
@@ -2262,6 +2271,8 @@ impl<T: Transport, S: System> Node<T, S> {
                 | CtlRequest::EnrollmentApproverReadInbox { .. }
                 | CtlRequest::EnrollmentApproverSubmit { .. }
                 | CtlRequest::EnrollmentApprove { .. }
+                | CtlRequest::EnrollmentApproveStart { .. }
+                | CtlRequest::EnrollmentApproveProgress { .. }
                 | CtlRequest::EnrollmentReject { .. }
                 | CtlRequest::EnrollmentRevoke { .. }
                 | CtlRequest::ManagedNode { .. }

@@ -35,7 +35,7 @@ test("browses a device, reads only its observed flow, and probes on explicit req
       args: ["--no-sandbox"],
     });
     const page = await browser.newPage({ viewport: { width: 385, height: 740 } });
-    // covers: D4, R155. The bridge is a fixture; native CAS has a real IPC test.
+    // covers: D4, R155, R274. The bridge is a fixture; native CAS has a real IPC test.
     const fixture = {
       devices: {
         readAt: 1733000000000,
@@ -654,20 +654,48 @@ test("manages enrollment invite, request, five-state queue, approve/reject/revok
               roster_version: 8,
               note: "管理员已批准，本机已加入网络",
             };
-          } else if (request.operation === "enrollment_approve") {
+          } else if (request.operation === "enrollment_approve_start") {
             const rec = data.enrollment_list.records.find((r) => r.request_id === request.request_id);
-            rec.status = "approved";
-            if (request.name) rec.device_name = request.name;
-            data.enrollment_list.audit.push({
-              timestamp_ms: 1733000200000,
-              action: "approved",
-              actor: "admin",
-              target_device: rec.device_id,
-              target_name: rec.device_name,
-              request_id: rec.request_id,
-              detail: "批准入网并签发授权 grant-01",
-            });
-            reply.data = { record: rec, roster_version: 2, delivered: true, delivery_error: null };
+            const operationId = "a".repeat(32);
+            data.testApprove = { rec, name: request.name, operationId, polls: 0 };
+            reply.data = { operation_id: operationId };
+          } else if (request.operation === "enrollment_approve_progress") {
+            const op = data.testApprove;
+            if (op && request.operation_id === op.operationId && op.polls++ < 2) {
+              reply.data = {
+                operation_id: op.operationId,
+                phase: "connecting",
+                message: "正在向发现服务投递裁决，等待申请方取回（最长约 15 秒）…",
+                history: ["preparing", "writing_roster", "connecting"],
+                done: false,
+                result: null,
+                error: null,
+              };
+            } else if (op && request.operation_id === op.operationId) {
+              const rec = op.rec;
+              rec.status = "approved";
+              if (op.name) rec.device_name = op.name;
+              data.enrollment_list.audit.push({
+                timestamp_ms: 1733000200000,
+                action: "approved",
+                actor: "admin",
+                target_device: rec.device_id,
+                target_name: rec.device_name,
+                request_id: rec.request_id,
+                detail: "批准入网并签发授权 grant-01",
+              });
+              reply.data = {
+                operation_id: op.operationId,
+                phase: "done",
+                message: `已批准：${rec.device_name}，名册版本 2`,
+                history: ["preparing", "writing_roster", "connecting", "broadcasting", "done"],
+                done: true,
+                result: { record: rec, roster_version: 2, delivered: true, delivery_error: null },
+                error: null,
+              };
+            } else {
+              reply.data = { error: { code: "not_found", message: "批准操作已过期或不存在，请刷新队列查看最新状态" } };
+            }
           } else if (request.operation === "enrollment_reject") {
             const rec = data.enrollment_list.records.find((r) => r.request_id === request.request_id);
             rec.status = "rejected";
@@ -781,8 +809,10 @@ test("manages enrollment invite, request, five-state queue, approve/reject/revok
     assert.match(await queue.innerText(), /平台\s+android/);
     assert.match(await queue.innerText(), /发现提供方\s+http:\/\/127\.0\.0\.1:8080/);
 
-    // Approve pixel-9
+    // Approve pixel-9: start returns an operation id, then poll shows stages and result.
     await queue.getByRole("button", { name: "批准入网" }).click();
+    await page.locator('[data-phase="connecting"]').waitFor();
+    await page.getByText("正在向发现服务投递裁决，等待申请方取回（最长约 15 秒）…").waitFor();
     await page.getByRole("status").filter({ hasText: "已批准 pixel-9 入网" }).waitFor();
 
     // Reject stranger-box with explicit reason

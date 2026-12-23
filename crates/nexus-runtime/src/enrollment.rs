@@ -5,7 +5,7 @@
 //! - 管理员侧：签发邀请、发布网络碰头记录、轮询发现服务待审批队列、批准/拒绝/撤销并推送名册、迁移发现服务；
 //! - 申请端：凭邀请提交 PoP 签名入网申请、轮询裁决并在批准后自动校验 `MembershipGrant` + `SignedRoster` 完成入网与持久化重连。
 
-use super::{err, internal, save, Node, KEY_ADDRS, KEY_ROOT_PUB, KEY_ROSTER, REQUEST_TIMEOUT};
+use super::{err, internal, save, CtlServer, Node, KEY_ADDRS, KEY_ROOT_PUB, KEY_ROSTER, REQUEST_TIMEOUT};
 use nexus_core_proto::crypto::{PublicKey, SecretKey};
 use nexus_core_proto::enrollment::{
     discovery_url_with_pin, normalize_discovery_url, split_discovery_pin, valid_discovery_url,
@@ -22,8 +22,9 @@ use nexus_core_proto::{NodeId, Timestamp};
 use nexus_fabric::Transport;
 use nexus_sys::System;
 use nexus_wire::{
-    CtlResponse, DiscoveryConfigReport, EnrollmentDecisionReport, EnrollmentInviteReport,
-    EnrollmentListReport, EnrollmentRequestReport, ErrorCode, MembershipReport, Response, WireError,
+    CtlResponse, DiscoveryConfigReport, EnrollmentApproveStatus, EnrollmentDecisionReport,
+    EnrollmentInviteReport, EnrollmentListReport, EnrollmentRequestReport, ErrorCode,
+    MembershipReport, Response, WireError,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -179,6 +180,147 @@ fn normalize_pin_sha256(pin: &str) -> Result<String, WireError> {
         ));
     }
     Ok(cleaned.to_ascii_lowercase())
+}
+
+/// 管理端批准操作快照的保留时长（R274）：完成后供页面轮询取走结果。
+pub(crate) const ENROLLMENT_APPROVAL_TTL_MS: u64 = 60_000;
+/// 运行中操作无进展的租约（R274）：超过该时长未推进阶段即视为失联并清理，避免表被卡死。
+pub(crate) const ENROLLMENT_APPROVAL_RUNNING_TTL_MS: u64 = 300_000;
+const ENROLLMENT_APPROVAL_MAX_OPS: usize = 16;
+const ENROLLMENT_APPROVAL_PHASE_PREPARING: &str = "preparing";
+const ENROLLMENT_APPROVAL_PHASE_WRITING: &str = "writing_roster";
+const ENROLLMENT_APPROVAL_PHASE_CONNECTING: &str = "connecting";
+const ENROLLMENT_APPROVAL_PHASE_BROADCASTING: &str = "broadcasting";
+const ENROLLMENT_APPROVAL_PHASE_DONE: &str = "done";
+
+#[derive(Clone)]
+enum EnrollmentApprovalOutcome {
+    Running,
+    Succeeded(EnrollmentDecisionReport),
+    Failed(WireError),
+}
+
+#[derive(Clone)]
+struct EnrollmentApprovalOp {
+    id: [u8; 16],
+    request_id: RequestId,
+    phase: String,
+    message: String,
+    history: Vec<String>,
+    outcome: EnrollmentApprovalOutcome,
+    expires_at: Timestamp,
+}
+
+impl EnrollmentApprovalOp {
+    fn status(&self) -> EnrollmentApproveStatus {
+        let (done, result, error) = match &self.outcome {
+            EnrollmentApprovalOutcome::Running => (false, None, None),
+            EnrollmentApprovalOutcome::Succeeded(report) => (true, Some(report.clone()), None),
+            EnrollmentApprovalOutcome::Failed(error) => (true, None, Some(error.clone())),
+        };
+        EnrollmentApproveStatus {
+            operation_id: nexus_wire::hex_encode(&self.id),
+            phase: self.phase.clone(),
+            message: self.message.clone(),
+            history: self.history.clone(),
+            done,
+            result,
+            error,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct EnrollmentApprovalOps {
+    ops: Vec<EnrollmentApprovalOp>,
+}
+
+impl EnrollmentApprovalOps {
+    fn prune(&mut self, now: Timestamp) {
+        self.ops.retain(|op| now.0 < op.expires_at.0);
+    }
+
+    fn begin(&mut self, request_id: RequestId, id: [u8; 16], now: Timestamp) -> Result<bool, WireError> {
+        self.prune(now);
+        if self.ops.iter().any(|op| op.request_id == request_id && matches!(op.outcome, EnrollmentApprovalOutcome::Running)) {
+            return Ok(false);
+        }
+        if self.ops.len() >= ENROLLMENT_APPROVAL_MAX_OPS {
+            let Some(index) = self.ops.iter().position(|op| !matches!(op.outcome, EnrollmentApprovalOutcome::Running)) else {
+                return Err(err(ErrorCode::InvalidState, "同时进行的批准操作过多，请稍后重试"));
+            };
+            self.ops.remove(index);
+        }
+        self.ops.push(EnrollmentApprovalOp {
+            id,
+            request_id,
+            phase: ENROLLMENT_APPROVAL_PHASE_PREPARING.into(),
+            message: "正在校验管理员身份与入网申请…".into(),
+            history: vec![ENROLLMENT_APPROVAL_PHASE_PREPARING.into()],
+            outcome: EnrollmentApprovalOutcome::Running,
+            expires_at: Timestamp(now.0.saturating_add(ENROLLMENT_APPROVAL_RUNNING_TTL_MS)),
+        });
+        Ok(true)
+    }
+
+    fn running_for(&mut self, request_id: RequestId, now: Timestamp) -> Option<[u8; 16]> {
+        self.prune(now);
+        self.ops
+            .iter()
+            .find(|op| op.request_id == request_id && matches!(op.outcome, EnrollmentApprovalOutcome::Running))
+            .map(|op| op.id)
+    }
+
+    fn advance(&mut self, id: [u8; 16], phase: &str, message: &str, now: Timestamp) {
+        if let Some(op) = self.ops.iter_mut().find(|op| op.id == id) {
+            if op.phase != phase {
+                op.phase = phase.to_string();
+                op.history.push(phase.to_string());
+            }
+            op.message = message.to_string();
+            op.expires_at = Timestamp(now.0.saturating_add(ENROLLMENT_APPROVAL_RUNNING_TTL_MS));
+        }
+    }
+
+    fn finish(&mut self, id: [u8; 16], outcome: Result<EnrollmentDecisionReport, WireError>, now: Timestamp) {
+        let Some(op) = self.ops.iter_mut().find(|op| op.id == id) else { return };
+        op.phase = ENROLLMENT_APPROVAL_PHASE_DONE.into();
+        if op.history.last().map(String::as_str) != Some(ENROLLMENT_APPROVAL_PHASE_DONE) {
+            op.history.push(ENROLLMENT_APPROVAL_PHASE_DONE.into());
+        }
+        op.expires_at = Timestamp(now.0.saturating_add(ENROLLMENT_APPROVAL_TTL_MS));
+        match outcome {
+            Ok(report) => {
+                op.message = format!(
+                    "已批准：{}，名册版本 {}",
+                    report.record.device_name,
+                    report.roster_version.map(|version| version.to_string()).unwrap_or_else(|| "-".into())
+                );
+                op.outcome = EnrollmentApprovalOutcome::Succeeded(report);
+            }
+            Err(error) => {
+                op.message = format!("批准失败：{}", error.message);
+                op.outcome = EnrollmentApprovalOutcome::Failed(error);
+            }
+        }
+    }
+
+    fn status(&mut self, operation_id: &str, now: Timestamp) -> Result<EnrollmentApproveStatus, WireError> {
+        let Some(id) = parse_operation_id(operation_id) else {
+            return Err(err(ErrorCode::InvalidInput, "operation_id 应为 32 位十六进制字符"));
+        };
+        self.prune(now);
+        self.ops
+            .iter()
+            .find(|op| op.id == id)
+            .map(EnrollmentApprovalOp::status)
+            .ok_or_else(|| err(ErrorCode::NotFound, "批准操作已过期或不存在，请刷新队列查看最新状态"))
+    }
+}
+
+fn parse_operation_id(text: &str) -> Option<[u8; 16]> {
+    let bytes = nexus_wire::hex_decode(text)?;
+    bytes.try_into().ok()
 }
 
 impl<T: Transport, S: System> Node<T, S> {
@@ -829,6 +971,81 @@ impl<T: Transport, S: System> Node<T, S> {
         request_id_str: &str,
         override_name: Option<String>,
     ) -> Result<CtlResponse, WireError> {
+        self.enrollment_approve_inner(request_id_str, override_name, None).await
+    }
+
+    /// 启动一次带进度快照的批准（R274）：先回 `operation_id`，随后在这个控制任务里继续执行。
+    /// 控制连接断开不影响批准继续；客户端用 `EnrollmentApproveProgress` 轮询快照。
+    pub(crate) async fn enrollment_approve_start(
+        &self,
+        request_id_str: String,
+        override_name: Option<String>,
+        server: CtlServer,
+    ) {
+        let req_id = match RequestId::from_hex(&request_id_str) {
+            Some(id) => id,
+            None => {
+                let _ = server.tx.send(CtlResponse::Error(err(ErrorCode::InvalidInput, "request_id 应为 32 位十六进制字符"))).await;
+                return;
+            }
+        };
+        if let Err(error) = self.admin_key().and_then(|_| {
+            self.roster().map(|_| ()).ok_or_else(|| err(ErrorCode::InvalidState, "本机没有名册"))
+        }) {
+            let _ = server.tx.send(CtlResponse::Error(error)).await;
+            return;
+        }
+        let now = self.system.now();
+        let begin = {
+            let mut ops = self.enrollment_approvals.borrow_mut();
+            if let Some(existing) = ops.running_for(req_id, now) {
+                Ok((existing, false))
+            } else {
+                let mut id = [0u8; 16];
+                self.system.random(&mut id);
+                ops.begin(req_id, id, now).map(|_| (id, true))
+            }
+        };
+        let (operation_id, started) = match begin {
+            Ok(value) => value,
+            Err(error) => {
+                let _ = server.tx.send(CtlResponse::Error(error)).await;
+                return;
+            }
+        };
+        let _ = server.tx.send(CtlResponse::EnrollmentApproveStart {
+            operation_id: nexus_wire::hex_encode(&operation_id),
+        }).await;
+        if !started {
+            return;
+        }
+        let result = self.enrollment_approve_inner(&request_id_str, override_name, Some(operation_id)).await;
+        let outcome = match result {
+            Ok(CtlResponse::EnrollmentDecision(report)) => Ok(report),
+            Ok(_) => Err(internal("入网批准返回了意外的回应")),
+            Err(error) => Err(error),
+        };
+        self.enrollment_approvals.borrow_mut().finish(operation_id, outcome, self.system.now());
+    }
+
+    pub(crate) fn enrollment_approve_progress(&self, operation_id: &str) -> Result<CtlResponse, WireError> {
+        self.enrollment_approvals.borrow_mut()
+            .status(operation_id, self.system.now())
+            .map(CtlResponse::EnrollmentApproveStatus)
+    }
+
+    fn advance_enrollment_approval(&self, operation_id: Option<[u8; 16]>, phase: &str, message: &str) {
+        if let Some(id) = operation_id {
+            self.enrollment_approvals.borrow_mut().advance(id, phase, message, self.system.now());
+        }
+    }
+
+    async fn enrollment_approve_inner(
+        &self,
+        request_id_str: &str,
+        override_name: Option<String>,
+        operation_id: Option<[u8; 16]>,
+    ) -> Result<CtlResponse, WireError> {
         let write = self.roster_write.lock().await;
         let root = self.admin_key()?;
         let roster = self
@@ -838,15 +1055,19 @@ impl<T: Transport, S: System> Node<T, S> {
             .ok_or_else(|| err(ErrorCode::InvalidInput, "request_id 应为 32 位十六进制字符"))?;
 
         if !self.enrollment.borrow().queue.records.contains_key(&req_id) {
+            self.advance_enrollment_approval(operation_id, ENROLLMENT_APPROVAL_PHASE_PREPARING, "正在从发现服务同步待审批队列…");
             self.sync_enrollment_requests(&root, roster.root).await?;
         }
 
+        self.advance_enrollment_approval(operation_id, ENROLLMENT_APPROVAL_PHASE_WRITING, "正在签发成员授权并写入签名名册…");
         let (signed_roster, record) = self.approve_pending_enrollment(
             &EnrollmentTransaction { _write: &write, delegated_phone: None }, req_id, override_name, &root, &roster, self.system.now(),
         )?;
         drop(write);
 
+        self.advance_enrollment_approval(operation_id, ENROLLMENT_APPROVAL_PHASE_CONNECTING, "正在向发现服务投递裁决，等待申请方取回（最长约 15 秒）…");
         let delivery_error = self.send_enrollment_decision(req_id).await.err();
+        self.advance_enrollment_approval(operation_id, ENROLLMENT_APPROVAL_PHASE_BROADCASTING, "裁决已处理，正在向其他在线设备同步名册…");
         let _ = self.broadcast_roster(Some(record.device_id)).await;
         Ok(CtlResponse::EnrollmentDecision(EnrollmentDecisionReport {
             record,
@@ -1128,5 +1349,36 @@ impl<T: Transport, S: System> Node<T, S> {
             (report.peers_notified, report.peers_unreachable) = self.broadcast_roster(None).await;
         }
         Ok(CtlResponse::DiscoveryConfig(report))
+    }
+}
+
+#[cfg(test)]
+mod approval_ops_tests {
+    use super::*;
+
+    fn req(n: u8) -> RequestId {
+        RequestId::from_hex(&format!("{n:032x}")).unwrap()
+    }
+
+    #[test]
+    fn running_ops_expire_after_lease_and_full_table_refuses_new_work() {
+        let mut ops = EnrollmentApprovalOps::default();
+        let now = Timestamp(1_000);
+        for i in 0..ENROLLMENT_APPROVAL_MAX_OPS {
+            assert!(ops.begin(req(i as u8 + 1), [i as u8; 16], now).unwrap());
+        }
+        let full = ops.begin(req(99), [99; 16], now).unwrap_err();
+        assert_eq!(full.code, ErrorCode::InvalidState);
+
+        // 推进阶段会续租，不推进的运行中操作在租约到期后被清理。
+        let first_expiring = [1u8; 16];
+        ops.advance([0u8; 16], ENROLLMENT_APPROVAL_PHASE_CONNECTING, "working", Timestamp(now.0 + ENROLLMENT_APPROVAL_RUNNING_TTL_MS - 1));
+        let after_first_expiry = Timestamp(now.0 + ENROLLMENT_APPROVAL_RUNNING_TTL_MS + 1);
+        let first = nexus_wire::hex_encode(&first_expiring);
+        assert_eq!(ops.status(&first, after_first_expiry).unwrap_err().code, ErrorCode::NotFound);
+        let renewed = nexus_wire::hex_encode(&[0u8; 16]);
+        assert_eq!(ops.status(&renewed, after_first_expiry).unwrap().phase, ENROLLMENT_APPROVAL_PHASE_CONNECTING);
+        let after_renewed_expiry = Timestamp(after_first_expiry.0 + ENROLLMENT_APPROVAL_RUNNING_TTL_MS);
+        assert_eq!(ops.status(&renewed, after_renewed_expiry).unwrap_err().code, ErrorCode::NotFound);
     }
 }
