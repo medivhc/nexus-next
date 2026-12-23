@@ -83,3 +83,16 @@
 
 - 开发修订不必等上一提交的完整 CI 结束。保持证据绑定具体提交；新提交用 [快速验收工作流](.github/workflows/fast-acceptance.yml) 先验证改动路径：共享管理页 Chromium、真实本机管理 IPC、Android APK 或已接入的入网专项。
 - 进入交付或请求合并前，对最终提交保留完整 Required CI 和目标环境验收。快速通过不等于可发版；无关基线失败单列，不阻止继续修本功能，也不标成通过。
+
+## 8. 规则必须有自动检查（效能原则）
+
+- 新的文字规范/流程规则，必须同时给出可执行的检查、测试、lint 或 CI job；找不到自动检查的规则不要写成硬性要求，改为评审提示或删除。
+- 每次现场/真实 bug 修复至少沉淀一项可重复执行的守卫：回归测试、`tools/check.py` 规则（含 `--self-test` 负向用例）、clippy/clippy.toml 规则或带预算的基准检查。
+- 已有规则的执行入口：
+  - 分层依赖、纯逻辑层禁用 API、需求 `covers` 追溯、许可证：`python3 tools/check.py` 与 `--self-test`。
+  - 影响范围与测试选择：`tools/ci_plan.py`（CI）与 `tools/verify_changed.py`（本地）。
+  - 产物体积/性能预算：`tools/budget_check.py`、`docs/measurements/budgets.json`。
+  - 格式、编译、clippy、L1–L3：`tools/ci.sh`、`.github/workflows/ci.yml`。
+  - 并发/协议状态机试点规格：`specs/*.tla` 与 `tools/formal_check.sh`（见 `docs/formal-verification.md`）。
+- 外部模型/AI 审查是只读补充，不是合并门禁替代品；优先把 token 花在实测、回归测试和形式验证上。
+- 任务卡遵循 `.github/ISSUE_TEMPLATE/agent-task.md` / PR 模板：目标、可判定完成条件、证据、已知线索、真实限制；不写“具体怎么做”和“猜的原因”。
