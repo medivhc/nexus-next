@@ -170,8 +170,8 @@ pub enum Cmd {
         #[arg(long)]
         serve_relay: bool,
         /// 成员中继的监听地址
-        #[arg(long, value_name = "地址:端口", default_value = "0.0.0.0:3340")]
-        relay_bind: String,
+        #[arg(long, value_name = "地址:端口", help = "成员中继监听地址（默认 0.0.0.0:3340；未指定且端口占用时自动换端口）")]
+        relay_bind: Option<String>,
         /// 转接 UDP 数据面（R183）：本机作为转接节点时在这个地址上收发 UDP，经本机转接的设备把数据直接作为
         /// UDP 包发过来，没有 TCP 的队头阻塞。默认 0.0.0.0:34342（R188，被占用时换随机端口）；off 关闭。
         /// 公网服务器要在防火墙/安全组放行这个 UDP 端口
