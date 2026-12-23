@@ -196,7 +196,7 @@ const ENROLLMENT_APPROVAL_PHASE_DONE: &str = "done";
 #[derive(Clone)]
 enum EnrollmentApprovalOutcome {
     Running,
-    Succeeded(EnrollmentDecisionReport),
+    Succeeded(Box<EnrollmentDecisionReport>),
     Failed(WireError),
 }
 
@@ -215,7 +215,7 @@ impl EnrollmentApprovalOp {
     fn status(&self) -> EnrollmentApproveStatus {
         let (done, result, error) = match &self.outcome {
             EnrollmentApprovalOutcome::Running => (false, None, None),
-            EnrollmentApprovalOutcome::Succeeded(report) => (true, Some(report.clone()), None),
+            EnrollmentApprovalOutcome::Succeeded(report) => (true, Some(report.as_ref().clone()), None),
             EnrollmentApprovalOutcome::Failed(error) => (true, None, Some(error.clone())),
         };
         EnrollmentApproveStatus {
@@ -296,7 +296,7 @@ impl EnrollmentApprovalOps {
                     report.record.device_name,
                     report.roster_version.map(|version| version.to_string()).unwrap_or_else(|| "-".into())
                 );
-                op.outcome = EnrollmentApprovalOutcome::Succeeded(report);
+                op.outcome = EnrollmentApprovalOutcome::Succeeded(Box::new(report));
             }
             Err(error) => {
                 op.message = format!("批准失败：{}", error.message);
