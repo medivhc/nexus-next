@@ -59,6 +59,7 @@ fn start(
     relay: String,
     discovery: bool,
     rendezvous: String,
+    power_mode: nexus_net_core::power::PowerMode,
     adapters: StartAdapters,
 ) -> Result<(), String> {
     let mut stop = STOP.lock().map_err(|_| "状态损坏".to_string())?;
@@ -116,6 +117,7 @@ fn start(
                             exit_to_own_addresses: false,
                             mesh: Default::default(),
                             host: Default::default(),
+                            power_mode: Some(power_mode),
                         };
                         daemon::run_with_managed_platform(opts, async {
                             let _ = rx.await;
@@ -320,6 +322,7 @@ pub extern "system" fn Java_link_bewith_nexus_NexusVpnService_nativeStart(
     relay: JString,
     discovery: jboolean,
     rendezvous: JString,
+    power_mode: JString,
     full_capture: jboolean,
     strict_app_mode: jboolean,
     adaptive_cellular: jboolean,
@@ -346,6 +349,7 @@ pub extern "system" fn Java_link_bewith_nexus_NexusVpnService_nativeStart(
     }
     let (data_dir, name, relay) = (string(&mut env, &data_dir), string(&mut env, &name), string(&mut env, &relay));
     let rendezvous = string(&mut env, &rendezvous);
+    let power_mode = nexus_net_core::power::PowerMode::parse(&string(&mut env, &power_mode));
     let native_lib_dir = string(&mut env, &native_lib_dir);
     if !native_lib_dir.trim().is_empty() {
         nexus_cli::proxy_engine::set_native_lib_dir(PathBuf::from(native_lib_dir.trim()));
@@ -383,6 +387,7 @@ pub extern "system" fn Java_link_bewith_nexus_NexusVpnService_nativeStart(
         relay,
         discovery != 0,
         rendezvous,
+        power_mode,
         observers,
     ) {
         Ok(()) => 0,

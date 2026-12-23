@@ -182,17 +182,30 @@ fn power_policy_defaults_to_balanced_without_cellular_keepalive() {
     let balanced = PowerPolicy::for_mode(PowerMode::Balanced);
     assert!(!balanced.keep_cellular_with_wifi);
     assert!(!balanced.allow_multipath_redundancy);
-    assert_eq!(balanced.idle_probe_interval_secs, 60);
+    assert_eq!(balanced.path_keep_alive_secs, 25);
+    assert_eq!(balanced.path_idle_timeout_secs, 125);
+    assert_eq!(balanced.connection_keep_alive_secs, 25);
+    assert_eq!(balanced.connection_idle_timeout_secs, 125);
 
     let powersave = PowerPolicy::for_mode(PowerMode::PowerSave);
     assert!(!powersave.keep_cellular_with_wifi);
     assert!(!powersave.allow_multipath_redundancy);
-    assert_eq!(powersave.idle_probe_interval_secs, 180);
+    assert_eq!(powersave.path_keep_alive_secs, 60);
+    assert_eq!(powersave.path_idle_timeout_secs, 300);
+    assert_eq!(powersave.connection_keep_alive_secs, 60);
+    assert_eq!(powersave.connection_idle_timeout_secs, 300);
 
     let realtime = PowerPolicy::for_mode(PowerMode::Realtime);
     assert!(realtime.keep_cellular_with_wifi);
     assert!(realtime.allow_multipath_redundancy);
-    assert_eq!(realtime.idle_probe_interval_secs, 15);
+    assert_eq!(realtime.path_keep_alive_secs, 1);
+    assert_eq!(realtime.path_idle_timeout_secs, 5);
+    assert_eq!(realtime.connection_keep_alive_secs, 5);
+    assert_eq!(realtime.connection_idle_timeout_secs, 30);
+    // 桌面/服务器默认保持 1s/5s 心跳与空闲超时。
+    let desktop = PowerPolicy::desktop_default();
+    assert_eq!((desktop.path_keep_alive_secs, desktop.path_idle_timeout_secs), (1, 5));
+    assert_eq!((desktop.connection_keep_alive_secs, desktop.connection_idle_timeout_secs), (5, 30));
 }
 
 // covers: R270

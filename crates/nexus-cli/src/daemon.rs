@@ -30,7 +30,7 @@ pub fn transport_config(local_only: bool, relay: &[String], no_discovery: bool) 
     }
     let relay = parse_relay(relay)?;
     let rendezvous = (!no_discovery).then(|| nexus_fabric_iroh::rendezvous::DEFAULT_URL.to_string());
-    Ok(Config { relay, discovery: !no_discovery, bind: None, direct: true, scheduling: true, rendezvous, allow_virtual_direct: false, egress_proxy: nexus_fabric_iroh::EgressProxy::Direct })
+    Ok(Config { relay, discovery: !no_discovery, bind: None, direct: true, scheduling: true, rendezvous, allow_virtual_direct: false, keepalive: None, egress_proxy: nexus_fabric_iroh::EgressProxy::Direct })
 }
 
 fn parse_relay(relay: &[String]) -> Result<Relay, String> {
@@ -148,6 +148,9 @@ pub struct Options {
     pub mesh: MeshOptions,
     /// 同机归属与能力标签（R148）。
     pub host: HostOptions,
+    /// 移动端电源模式（R270）：`Some` 时按 `PowerPolicy` 注入传输层路径心跳/空闲超时；
+    /// `None` 是桌面/服务器默认（保持 1s/5s）。
+    pub power_mode: Option<nexus_net_core::power::PowerMode>,
 }
 
 /// `daemon` 的同机归属与能力标签参数（R148）。
@@ -223,6 +226,20 @@ pub struct MeshOptions {
     pub transit_udp_public: Vec<std::net::SocketAddr>,
 }
 
+/// 把移动端电源模式（R270）翻译成传输层端点参数。
+/// `None` 是桌面/服务器默认：不改 `Config`，保持现有 1s/5s 心跳与默认连接级参数。
+pub fn apply_power_mode(config: &mut Config, power_mode: Option<nexus_net_core::power::PowerMode>) {
+    if let Some(mode) = power_mode {
+        let policy = nexus_net_core::power::PowerPolicy::for_mode(mode);
+        config.keepalive = Some(nexus_fabric_iroh::PathKeepAlive {
+            path_keep_alive: Duration::from_secs(policy.path_keep_alive_secs),
+            path_idle_timeout: Duration::from_secs(policy.path_idle_timeout_secs),
+            connection_keep_alive: Duration::from_secs(policy.connection_keep_alive_secs),
+            connection_idle_timeout: Duration::from_secs(policy.connection_idle_timeout_secs),
+        });
+    }
+}
+
 /// 运行常驻程序，直到节点停止或 `stop` 完成。
 pub async fn run(opts: Options, stop: impl std::future::Future<Output = ()>) -> io::Result<()> {
     run_inner(opts, stop, None).await
@@ -243,10 +260,11 @@ async fn run_inner(
     platform: Option<ManagedPlatform>,
 ) -> io::Result<()> {
     let Options {
-        data_dir, agent_socket, name, config, proxy, tun, exit_to_own_addresses, mesh, host,
+        data_dir, agent_socket, name, mut config, proxy, tun, exit_to_own_addresses, mesh, host, power_mode,
         #[cfg(target_os = "linux")]
         managed_services,
     } = opts;
+    apply_power_mode(&mut config, power_mode);
     let (data_dir, agent_socket) = (data_dir.as_path(), agent_socket.as_path());
     // 连接诊断日志（R174）：数据目录里的 diag.jsonl；桌面上同时写一行到标准错误（Android 的标准错误本来就是 daemon.log）。
     nexus_fabric::diag::init(data_dir.join(nexus_fabric::diag::FILE_NAME), !cfg!(target_os = "android"));
@@ -1136,5 +1154,36 @@ mod mix_tests {
         assert_eq!(parse_rendezvous(&strings(&["disabled", "disabled"])).unwrap(), Some((None, Vec::new())));
         assert!(parse_rendezvous(&strings(&["disabled", "default"])).is_err());
         assert!(parse_rendezvous(&strings(&["https://pkarr.example", "disabled"])).is_err());
+    }
+}
+
+#[cfg(test)]
+mod power_mode_tests {
+    // covers: R270
+    use super::*;
+
+    #[test]
+    fn mobile_power_mode_is_consumed_by_transport_config_and_desktop_is_unchanged() {
+        let mut desktop = transport_config(true, &[], true).unwrap();
+        apply_power_mode(&mut desktop, None);
+        assert_eq!(desktop.keepalive, None, "桌面/服务器默认必须保持 1s/5s");
+
+        use nexus_net_core::power::PowerMode;
+        let mut balanced = transport_config(true, &[], true).unwrap();
+        apply_power_mode(&mut balanced, Some(PowerMode::Balanced));
+        let k = balanced.keepalive.expect("balanced 档位必须接线到传输层");
+        assert_eq!((k.path_keep_alive.as_secs(), k.path_idle_timeout.as_secs()), (25, 125));
+        assert_eq!((k.connection_keep_alive.as_secs(), k.connection_idle_timeout.as_secs()), (25, 125));
+
+        let mut powersave = transport_config(true, &[], true).unwrap();
+        apply_power_mode(&mut powersave, Some(PowerMode::PowerSave));
+        let k = powersave.keepalive.unwrap();
+        assert_eq!((k.path_keep_alive.as_secs(), k.path_idle_timeout.as_secs()), (60, 300));
+
+        let mut realtime = transport_config(true, &[], true).unwrap();
+        apply_power_mode(&mut realtime, Some(PowerMode::Realtime));
+        let k = realtime.keepalive.unwrap();
+        assert_eq!((k.path_keep_alive.as_secs(), k.path_idle_timeout.as_secs()), (1, 5));
+        assert_eq!((k.connection_keep_alive.as_secs(), k.connection_idle_timeout.as_secs()), (5, 30));
     }
 }

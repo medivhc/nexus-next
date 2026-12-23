@@ -503,6 +503,20 @@ impl QuicTransportConfigBuilder {
         self
     }
 
+    /// NEXUS: R270 电源模式：移动端需要把路径心跳放宽到 25–60 秒，绕过上游 5 秒上限。
+    /// 默认构建仍走 `default_path_keep_alive_interval` 的保守上限，只有显式调用本方法才放宽。
+    pub fn default_path_keep_alive_interval_relaxed(mut self, interval: Duration) -> Self {
+        self.0.default_path_keep_alive_interval(Some(interval));
+        self
+    }
+
+    /// NEXUS: R270 电源模式：与 [`Self::default_path_keep_alive_interval_relaxed`] 配套，
+    /// 允许空闲路径超时与放宽后的心跳成比例放宽，绕过上游 15 秒钳制。
+    pub fn default_path_max_idle_timeout_relaxed(mut self, timeout: Duration) -> Self {
+        self.0.default_path_max_idle_timeout(Some(timeout));
+        self
+    }
+
     /// Sets a default per-path keep alive interval.
     ///
     /// Note that this does not interact with the connection-wide

@@ -55,6 +55,17 @@ pub mod transit_udp;
 const PATH_KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(1);
 /// 一条路径这么久没有回应就放弃它。
 const PATH_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// 桌面默认与移动端电源模式（R270）的路径保活参数。
+/// 桌面默认由 `Config::keepalive = None` 保持现有 1s/5s 行为；移动端由常驻程序按
+/// `PowerPolicy` 注入（见 `nexus-net-core::power` 的 NAT/中继论证）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PathKeepAlive {
+    pub path_keep_alive: std::time::Duration,
+    pub path_idle_timeout: std::time::Duration,
+    pub connection_keep_alive: std::time::Duration,
+    pub connection_idle_timeout: std::time::Duration,
+}
 /// 发起 Rpc/数据连接时的总超时：网络黑洞、NAT 限制、对端 crash 未清理等场景下，
 /// dial 的 QUIC 握手没有上限时间保护，这里给一个兜底。
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
@@ -152,6 +163,8 @@ pub struct Config {
     /// 默认 `false`：隧道地址经转发到达，延迟丢包与中继同级，还会和中继路径反复切换；
     /// 物理网卡上的私网地址不受影响。显式打开才恢复旧行为。
     pub allow_virtual_direct: bool,
+    /// 移动端电源模式路径保活（R270）；`None` 保持桌面默认 1s/5s。
+    pub keepalive: Option<PathKeepAlive>,
     /// 出站代理（R197）：中继、PKARR、发现服务等全部出站 HTTP(S) 共用。
     /// 默认直连；`NEXUS_RELAY_PROXY_FROM_ENV=1` 兼容等价于 `Env`。
     #[cfg(not(target_arch = "wasm32"))]
@@ -161,7 +174,7 @@ pub struct Config {
 impl Config {
     /// 只在本机回环地址上通信，不连任何外部服务。用于测试。
     pub fn local_only() -> Self {
-        Self { relay: Relay::Disabled, discovery: false, bind: Some(([127, 0, 0, 1], 0).into()), direct: true, scheduling: true, rendezvous: None, allow_virtual_direct: true, #[cfg(not(target_arch = "wasm32"))] egress_proxy: EgressProxy::Off }
+        Self { relay: Relay::Disabled, discovery: false, bind: Some(([127, 0, 0, 1], 0).into()), direct: true, scheduling: true, rendezvous: None, allow_virtual_direct: true, keepalive: None, #[cfg(not(target_arch = "wasm32"))] egress_proxy: EgressProxy::Off }
     }
 }
 
@@ -178,6 +191,7 @@ impl Default for Config {
             #[cfg(target_arch = "wasm32")]
             rendezvous: None,
             allow_virtual_direct: false,
+            keepalive: None,
             #[cfg(not(target_arch = "wasm32"))]
             egress_proxy: EgressProxy::Direct,
         }
@@ -375,11 +389,23 @@ impl IrohTransport {
         {
             builder = builder.add_custom_transport(std::sync::Arc::new(transit.clone()));
         }
-        // 多路径（M5.1）：每条路径每秒一次心跳，5 秒没有回应就放弃这条路径。
+        // 多路径（M5.1）：桌面默认每条路径每秒一次心跳，5 秒没有回应就放弃这条路径。
         // 路径断了不靠它发现（丢的包在别的路径上重传），它让空闲的路径保持打开、让死掉的路径及时关掉。
-        let mut quic = QuicTransportConfig::builder()
-            .default_path_keep_alive_interval(PATH_KEEP_ALIVE)
-            .default_path_max_idle_timeout(PATH_IDLE_TIMEOUT);
+        // R270：移动端电源模式由 `Config::keepalive` 注入分档值，走 vendored iroh 的放宽接口
+        // （上游 builder 默认把路径心跳钳在 5s、空闲钳在 15s）；桌面 `None` 保持原样。
+        let mut quic = QuicTransportConfig::builder();
+        quic = match config.keepalive {
+            Some(k) => quic
+                .default_path_keep_alive_interval_relaxed(k.path_keep_alive)
+                .default_path_max_idle_timeout_relaxed(k.path_idle_timeout)
+                .keep_alive_interval(k.connection_keep_alive)
+                .max_idle_timeout(Some(
+                    iroh::endpoint::IdleTimeout::try_from(k.connection_idle_timeout).map_err(io_err)?,
+                )),
+            None => quic
+                .default_path_keep_alive_interval(PATH_KEEP_ALIVE)
+                .default_path_max_idle_timeout(PATH_IDLE_TIMEOUT),
+        };
         if config.scheduling {
             // 默认的拥塞控制（CUBIC）一直加大发送量直到丢包，排队就推到了瓶颈处的缓冲里：
             // 大下载时终端的每个字都要排在几百毫秒的队尾。BBR 按测得的带宽和最小时延发送，队列留在本端，

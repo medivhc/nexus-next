@@ -224,7 +224,7 @@ public class NexusVpnService extends VpnService {
     }
 
     private native int nativeStart(String dataDir, String name, int tunFd, String relay, boolean discovery, String rendezvous,
-                                   boolean fullCapture, boolean strictAppMode, boolean adaptiveCellular,
+                                   String powerMode, boolean fullCapture, boolean strictAppMode, boolean adaptiveCellular,
                                    long activationGeneration, String nativeLibDir);
     private static native void nativeStop();
     private static native boolean nativeStopping();
@@ -591,7 +591,7 @@ public class NexusVpnService extends VpnService {
             }
             selectCapture(next);
             try {
-                startCaptureRuntime();
+                startCaptureRuntime(powerMode);
             } catch (IOException | RuntimeException e) {
                 if (!capture.activating) {
                     throw e;
@@ -689,7 +689,7 @@ public class NexusVpnService extends VpnService {
         closeTun(previous);
     }
 
-    private void startCaptureRuntime() throws IOException {
+    private void startCaptureRuntime(String powerMode) throws IOException {
         // Keep one Java descriptor open. Packets on a replacement are held or dropped
         // while the native runtime validates the pending configuration or restores it.
         int ownedFd = tun.dup().detachFd();
@@ -701,7 +701,7 @@ public class NexusVpnService extends VpnService {
         ShellDiag.handExitReasonToCore(this, profileDirectory());
         // 蜂窝网络按电源模式保持（R104），不用核心的流量采样，所以 adaptiveCellular 为 false。
         nativeStart(profileDirectory().getAbsolutePath(), lastName, ownedFd, lastRelay, lastDiscovery, lastRendezvous,
-            capture.full, capture.strictApps, false, capture.activating ? captureGeneration : 0, nativeLibDir);
+            powerMode, capture.full, capture.strictApps, false, capture.activating ? captureGeneration : 0, nativeLibDir);
         sRunning = true;
         setVpnState(STATE_CONNECTED);
     }
@@ -768,7 +768,7 @@ public class NexusVpnService extends VpnService {
         }
         pendingStart = null;
         try {
-            startCaptureRuntime();
+            startCaptureRuntime(sPowerMode);
             report();
         } catch (IOException | RuntimeException e) {
             if (capture.activating) {
@@ -1697,7 +1697,7 @@ public class NexusVpnService extends VpnService {
         try {
             Log.i(TAG, "重启核心运行时（第 " + reconnectAttempt + " 次）");
             ShellDiag.event(this, "runtime.restart", "attempt", reconnectAttempt);
-            startCaptureRuntime();
+            startCaptureRuntime(sPowerMode);
         } catch (IOException | RuntimeException e) {
             Log.w(TAG, "重启核心运行时失败", e);
             ShellDiag.event(this, "runtime.restart_failed", "attempt", reconnectAttempt, "error", String.valueOf(e));
