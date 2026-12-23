@@ -1,0 +1,122 @@
+// covers: R270
+//! 移动端省电四件套的运行时部分（R270）：缓存列表不探测名册；离线探测退避与显式绕过。
+use super::*;
+use nexus_core_proto::roster::{Device, DeviceRole, Roster};
+use nexus_fabric::{Connection, Proto, Transport};
+use std::cell::Cell;
+use tokio::io::DuplexStream;
+
+/// 只统计拨号次数、不真的联网的传输层。
+struct CountingTransport {
+    id: u8,
+    connects: Rc<Cell<u32>>,
+    active: Vec<(NodeId, &'static str, Option<u32>)>,
+}
+
+impl Transport for CountingTransport {
+    type Conn = CountingConn;
+    fn node_id(&self) -> NodeId {
+        NodeId([self.id; 32])
+    }
+    fn local_hint(&self) -> String {
+        String::new()
+    }
+    fn add_hint(&self, _: NodeId, _: &str) {}
+    async fn connect(&self, _: NodeId, _: Proto) -> io::Result<CountingConn> {
+        self.connects.set(self.connects.get() + 1);
+        Err(io::Error::new(io::ErrorKind::ConnectionRefused, "offline"))
+    }
+    async fn accept(&self) -> io::Result<(CountingConn, Proto)> {
+        unreachable!()
+    }
+    fn active_peers(&self) -> Vec<(NodeId, &'static str, Option<u32>)> {
+        self.active.clone()
+    }
+}
+
+struct CountingConn;
+impl Connection for CountingConn {
+    type Stream = DuplexStream;
+    fn remote(&self) -> NodeId {
+        unreachable!()
+    }
+    fn path_kind(&self) -> Option<nexus_core_proto::PathKind> {
+        None
+    }
+    async fn open_bi(&self) -> io::Result<DuplexStream> {
+        unreachable!()
+    }
+    async fn accept_bi(&self) -> io::Result<Option<DuplexStream>> {
+        unreachable!()
+    }
+}
+
+fn node_with_roster(
+    active: Vec<(NodeId, &'static str, Option<u32>)>,
+) -> (Node<CountingTransport, TestSystem>, Rc<Cell<u32>>, Vec<(NodeId, String)>) {
+    let connects = Rc::new(Cell::new(0));
+    let node = Node::new(
+        CountingTransport { id: 1, connects: connects.clone(), active },
+        TestSystem(Rc::new(TestState::default())),
+        "phone",
+    )
+    .unwrap();
+    let key = SecretKey::from_seed([3; 32]);
+    let devices = [
+        ("phone", node.me(), DeviceRole::Admin),
+        ("laptop", NodeId([2; 32]), DeviceRole::Member),
+        ("nas", NodeId([3; 32]), DeviceRole::Member),
+    ];
+    let roster = Roster {
+        root: key.public(),
+        version: 1,
+        anchor: None,
+        web_keys: Vec::new(),
+        revoked_agents: Vec::new(),
+        devices: devices
+            .iter()
+            .map(|(name, id, role)| Device { node_id: *id, name: (*name).into(), role: *role, added_at: Timestamp(0) })
+            .collect::<Vec<_>>()
+            .into(),
+    };
+    node.trust.borrow_mut().roster = Some(roster.sign(&key));
+    (node, connects, devices.iter().map(|(n, id, _)| (*id, (*n).to_string())).collect())
+}
+
+#[test]
+fn cached_list_reads_cache_without_probing_and_merges_active_and_last_seen() {
+    let laptop = NodeId([2; 32]);
+    let nas = NodeId([3; 32]);
+    let (node, connects, _) = node_with_roster(vec![(laptop, "direct", Some(37))]);
+    node.last_seen.borrow_mut().insert(laptop, Timestamp(1_234));
+    node.probe_cache.borrow_mut().insert(
+        laptop,
+        StatusReport {
+            name: "laptop".into(),
+            node_id: laptop,
+            info: None,
+            online: false,
+            rtt_ms: None,
+            path: None,
+            role: Some(DeviceRole::Member),
+            profile: None,
+            last_seen: None,
+        },
+    );
+    let entries = node.cached_list(None);
+    assert_eq!(connects.get(), 0, "缓存查询不能探测任何对端");
+    let phone = entries.iter().find(|e| e.is_self).expect("self in list");
+    assert!(phone.report.online);
+    let l = entries.iter().find(|e| e.report.node_id == laptop).unwrap();
+    // 活跃连接提供在线证据；缓存合并后 last_seen 仍可见。
+    assert!(l.report.online);
+    assert_eq!(l.report.path, Some(nexus_core_proto::PathKind::Direct));
+    assert_eq!(l.report.rtt_ms, Some(37));
+    assert_eq!(l.report.last_seen, Some(Timestamp(1_234)));
+    let n = entries.iter().find(|e| e.report.node_id == nas).unwrap();
+    assert!(!n.report.online, "没有任何证据的设备保持离线，不因缓存变成在线");
+    assert_eq!(n.report.name, "nas");
+    assert_eq!(n.report.role, Some(DeviceRole::Member));
+    // 输出排序：本机第一。
+    assert!(entries[0].is_self);
+}

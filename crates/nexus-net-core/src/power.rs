@@ -47,6 +47,17 @@ pub struct PowerPolicy {
     pub idle_probe_interval_secs: u64,
     /// 是否允许交互流量多路径冗余发送。
     pub allow_multipath_redundancy: bool,
+    /// Android 前台通知/状态本地缓存轮询间隔（毫秒，R270）：只读缓存，不探测名册。
+    pub status_poll_interval_ms: u64,
+    /// 连接中/重连中状态轮询的起始间隔（毫秒，R270）。
+    pub busy_poll_base_ms: u64,
+    /// 连接中/重连中状态轮询退避的上限（毫秒，R270）：不能永远停在 5 秒。
+    pub busy_poll_max_ms: u64,
+}
+
+/// 连接中/重连中状态轮询间隔（R270）：第 `round` 轮起按 2 倍退避，封顶 `max_ms`。
+pub fn busy_poll_interval_ms(base_ms: u64, max_ms: u64, round: u32) -> u64 {
+    base_ms.saturating_mul(1u64 << round.min(16)).min(max_ms)
 }
 
 impl PowerPolicy {
@@ -57,18 +68,27 @@ impl PowerPolicy {
                 keep_cellular_with_wifi: false,
                 idle_probe_interval_secs: 60,
                 allow_multipath_redundancy: false,
+                status_poll_interval_ms: 60_000,
+                busy_poll_base_ms: 5_000,
+                busy_poll_max_ms: 60_000,
             },
             PowerMode::PowerSave => Self {
                 mode,
                 keep_cellular_with_wifi: false,
                 idle_probe_interval_secs: 180,
                 allow_multipath_redundancy: false,
+                status_poll_interval_ms: 180_000,
+                busy_poll_base_ms: 5_000,
+                busy_poll_max_ms: 120_000,
             },
             PowerMode::Realtime => Self {
                 mode,
                 keep_cellular_with_wifi: true,
                 idle_probe_interval_secs: 15,
                 allow_multipath_redundancy: true,
+                status_poll_interval_ms: 10_000,
+                busy_poll_base_ms: 5_000,
+                busy_poll_max_ms: 30_000,
             },
         }
     }

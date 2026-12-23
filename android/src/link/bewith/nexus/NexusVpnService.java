@@ -309,6 +309,8 @@ public class NexusVpnService extends VpnService {
     private volatile String lastState;
     private String lastText;
     private volatile int reconnectAttempt;
+    /** R270：连接中/重连中已连续刷新几轮，给核心做有上限的轮询退避。 */
+    private volatile int busyRound;
     private volatile boolean hadNetwork;
     private volatile boolean networkBack;
     private Runnable pendingRestart;
@@ -1575,8 +1577,11 @@ public class NexusVpnService extends VpnService {
             }
             if (networkBack) {
                 networkBack = false;
+                busyRound = 0;
                 trigger = "network_available";
             }
+            boolean busyState = "connecting".equals(lastState) || "reconnecting".equals(lastState);
+            busyRound = busyState ? Math.min(busyRound + 1, 16) : 0;
             String dataDir = profileDirectory().getAbsolutePath();
             JSONObject facts = new JSONObject()
                 .put("user_enabled", settings(this).getBoolean(VPN_ENABLED, true))
@@ -1585,6 +1590,7 @@ public class NexusVpnService extends VpnService {
                 .put("proxy_engine", NexusCore.nativeProxyEngineEnabled(dataDir))
                 .put("managed_activating", current != null && current.activating)
                 .put("attempt", reconnectAttempt)
+                .put("busy_round", busyRound)
                 .put("trigger", trigger)
                 .put("power_mode", sPowerMode);
             String prev = lastState;

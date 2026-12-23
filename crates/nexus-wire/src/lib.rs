@@ -1822,6 +1822,9 @@ pub enum CtlRequest {
     JobComplete { job_id: String, worker: String, result: Vec<u8> },
     /// worker 报告失败（R261，仅本机）。回应 `Job`。
     JobFail { job_id: String, worker: String, code: String, message: String, retryable: bool },
+    /// 只读缓存设备列表（R270）：不发起任何探测，返回最近一次探测结果、传输层活跃连接和最后在线时间。
+    /// Android 通知/状态刷新据此显示在线数（允许分钟级陈旧）；显式 `List` 仍实时探测。回应 `List`。
+    CachedList,
 }
 
 /// 一台登记的签名审批设备（R137），给人看。

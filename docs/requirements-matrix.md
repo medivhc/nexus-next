@@ -276,3 +276,5 @@
 
 | R261 | 统一异步任务：提交、查询、结果、取消、列表与本地 worker | 已实现（MVP，待跨节点/真机验收） | 用户要求 2026-12-17 | `feat/async-jobs` | 沙盒 submit → work → status/result 闭环 PASS；跨节点与真机 NOT_RUN。见 `feature-points/jobs.md` |
 | R269 | loopback 中继不作 home relay：存在未隔离的非 loopback 候选时排除 loopback（localhost / 127.0.0.0/8 / ::1，含 `--anchor-dev` 与 `--relay` 回环）；仅 loopback 候选或非 loopback 全隔离时保留作最后手段；`relay ls` 文本/JSON 与 `doctor` `relay_home` 明示外部设备无法经此 home 到达本机（未改 wire 协议） | 已实现 | 实测 2026-12-23（tencent-vps home=localhost 导致手机视角长期离线） | `fix/loopback-home-relay` | `pool::preferred_tests`、`connectivity_cli::loopback_home_tests`、`doctor::tests`、`anchor::tests` 单测 PASS；真机/公网 `NOT_RUN`。[验收](feature-points/loopback-home-relay.md) |
+| R270 | 移动端省电四件套：状态缓存轮询、心跳接线电源模式、离线探测退避、转接 tick 降频 | 已实现（待真机耗电验收） | 用户要求（2026-12-23 实测 k60 6 peer 耗电） | `fix/android-power-save` | 纯逻辑/单测与编译证据见 [验收](feature-points/android-power-save.md)；真机耗电 `NOT_RUN`。 |
+

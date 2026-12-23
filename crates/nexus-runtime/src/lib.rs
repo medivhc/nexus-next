@@ -827,6 +827,8 @@ pub struct Node<T, S: System> {
     metered: RefCell<BTreeMap<String, bool>>,
     /// 每台对端上一次探测是否在线：变化时记诊断事件（R174）。
     peer_online: RefCell<HashMap<NodeId, bool>>,
+    /// 每台对端最近一次探测结果（R270）：只读缓存查询使用，不发起高频任务。
+    probe_cache: RefCell<HashMap<NodeId, StatusReport>>,
     /// 每台对端上次与本机成功通信的时间（R193），持久化在数据目录；
     /// `nexus ls` 据此给离线设备标「最后在线 …前」。只记名册内的设备。
     last_seen: RefCell<BTreeMap<NodeId, Timestamp>>,
@@ -965,6 +967,7 @@ impl<T: Transport, S: System> Node<T, S> {
             vault,
             metered,
             peer_online: RefCell::default(),
+            probe_cache: RefCell::default(),
             last_seen,
             last_seen_persisted_at: Cell::new(None),
             exit_to_own_addresses: Cell::new(false),
@@ -1951,6 +1954,7 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::Recover { code } => self.recover(&code).await.map(CtlResponse::Membership),
             CtlRequest::RootRotate => self.rotate_root().await.map(CtlResponse::RootRotated),
             CtlRequest::List => Ok(CtlResponse::List(self.list(agent_ref).await)),
+            CtlRequest::CachedList => Ok(CtlResponse::List(self.cached_list(agent_ref))),
             CtlRequest::SessionList { node } => self.remote_session_list(&node, agent_ref).await.map(CtlResponse::Sessions),
             CtlRequest::SessionKill { node, session } => {
                 self.remote_session_kill(&node, &session, agent_ref).await.map(|()| CtlResponse::Ok)
@@ -2314,7 +2318,7 @@ impl<T: Transport, S: System> Node<T, S> {
         let roster = self.roster().ok_or_else(|| err(ErrorCode::InvalidState, "本机还没有加入任何网络"))?;
         // 发现接口以设备身份探测，不能把未经验证的 grants 当作可见性凭证。
         // 执行和会话请求仍交给目标设备完整判定并审计，包括无效凭据的拒绝。
-        if matches!(req, CtlRequest::Status | CtlRequest::RemoteStatus { .. } | CtlRequest::Paths { .. } | CtlRequest::List | CtlRequest::SshHostKey { .. }) {
+        if matches!(req, CtlRequest::Status | CtlRequest::RemoteStatus { .. } | CtlRequest::Paths { .. } | CtlRequest::List | CtlRequest::CachedList | CtlRequest::SshHostKey { .. }) {
             agent.cert.validate(&roster, self.system.now()).map_err(|reason| denied(&reason))?;
         }
         if SecretKey::from_seed(agent.secret).public() != agent.cert.cert.agent {
@@ -5232,7 +5236,7 @@ impl<T: Transport, S: System> Node<T, S> {
             last_seen: self.last_seen_of(device.node_id),
         };
         self.note_probe(device, &reply, rtt_ms);
-        match reply {
+        let result = match reply {
             Ok(Ok((Response::NodeInfo(info), path))) if info.node_id == device.node_id => Ok(StatusReport {
                 info: Some(info),
                 online: true,
@@ -5247,7 +5251,12 @@ impl<T: Transport, S: System> Node<T, S> {
             )),
             // 超时、连接失败、或对端自称是别的节点：一律视为不可达。
             _ => Ok(offline),
+        };
+        // R270：记下最近一次探测结果供只读缓存查询（`CachedList`）使用，不新起任务。
+        if let Ok(report) = &result {
+            self.probe_cache.borrow_mut().insert(device.node_id, report.clone());
         }
+        result
     }
 
     /// 对端在线与否变化时记一条诊断事件，带上探测失败的原因（R174）。
@@ -5329,6 +5338,52 @@ impl<T: Transport, S: System> Node<T, S> {
             return Ok(self.local_status());
         }
         self.probe(&device).await
+    }
+
+    /// 只读缓存设备列表（R270）：不探测任何对端。
+    /// 合并最近一次 probe 结果、传输层当前活跃连接（`active_peers`，提供在线/路径/RTT）
+    /// 和持久化的 `last_seen`；没有证据的设备保持最近结果，不因缓存刷新改变「在线」语义。
+    fn cached_list(&self, agent: Option<&AgentCredential>) -> Vec<ListEntry> {
+        let Some(roster) = self.roster() else {
+            return vec![ListEntry { report: self.local_status(), is_self: true }];
+        };
+        let active: HashMap<NodeId, (&'static str, Option<u32>)> =
+            self.transport.active_peers().into_iter().map(|(n, k, r)| (n, (k, r))).collect();
+        let cached = self.probe_cache.borrow().clone();
+        let devices = roster.devices.iter().filter(|d| agent.is_none_or(|a| visible(a, &d.name)));
+        let mut reports: Vec<ListEntry> = devices
+            .map(|d| {
+                if d.node_id == self.me() {
+                    return ListEntry { report: self.local_status(), is_self: true };
+                }
+                let mut report = cached.get(&d.node_id).cloned().unwrap_or_else(|| StatusReport {
+                    name: d.name.clone(),
+                    node_id: d.node_id,
+                    info: None,
+                    online: false,
+                    rtt_ms: None,
+                    path: None,
+                    role: Some(d.role),
+                    profile: None,
+                    last_seen: None,
+                });
+                report.name = d.name.clone();
+                report.role = Some(d.role);
+                if let Some((kind, rtt)) = active.get(&d.node_id) {
+                    // 有活跃连接的证据即可认为在线；路径与 RTT 取当前选中路径。
+                    report.online = true;
+                    report.rtt_ms = rtt.map(u64::from);
+                    report.path = Some(match *kind {
+                        "direct" => nexus_core_proto::PathKind::Direct,
+                        _ => nexus_core_proto::PathKind::Relay,
+                    });
+                }
+                report.last_seen = self.last_seen_of(d.node_id);
+                ListEntry { report, is_self: false }
+            })
+            .collect();
+        nexus_wire::sort_list_entries(&mut reports);
+        reports
     }
 
     async fn list(&self, agent: Option<&AgentCredential>) -> Vec<ListEntry> {
@@ -5446,6 +5501,7 @@ mod tests {
     mod managed_capture;
     mod proxy_udp;
     mod port_groups;
+    mod power_save;
 
     #[derive(Default)]
     struct TestState {

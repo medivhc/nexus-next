@@ -110,7 +110,7 @@ fn connected_subtitle(f: &TileFacts) -> String {
         Some(State::Stopped) | None => "已连接".to_string(),
         Some(State::Connected) if f.others == 0 => "已连接".to_string(),
         Some(State::Connected) if f.online == 0 => "其他设备不在线".to_string(),
-        Some(State::Connected) => format!("{} 台在线", f.online),
+        Some(State::Connected) => format!("约 {} 台在线", f.online),
     }
 }
 
@@ -184,7 +184,7 @@ mod tests {
             })
             .subtitle
         };
-        assert_eq!(with(State::Connected, 4, 3), "3 台在线");
+        assert_eq!(with(State::Connected, 4, 3), "约 3 台在线");
         assert_eq!(with(State::Connected, 2, 0), "其他设备不在线");
         assert_eq!(with(State::Connected, 0, 0), "已连接");
         assert_eq!(with(State::NotJoined, 0, 0), "未入网 · 长按打开");
@@ -201,7 +201,7 @@ mod tests {
             online: 2,
             ..facts(Service::Connected)
         });
-        assert_eq!(v.description, "Nexus 个人网络，2 台在线，点按断开");
+        assert_eq!(v.description, "Nexus 个人网络，约 2 台在线，点按断开");
         assert_eq!(
             tile_view(&facts(Service::Connecting)).description,
             "Nexus 个人网络，连接中…，点按取消连接"
@@ -221,7 +221,7 @@ mod tests {
         .unwrap();
         assert_eq!(out["state"], "active");
         assert_eq!(out["click"], "stop");
-        assert_eq!(out["subtitle"], "1 台在线");
+        assert_eq!(out["subtitle"], "约 1 台在线");
         assert_eq!(out["unlock_first"], true);
         let bad: serde_json::Value = serde_json::from_str(&tile_view_json("not json")).unwrap();
         assert_eq!(bad["click"], "consent");

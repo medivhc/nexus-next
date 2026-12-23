@@ -58,7 +58,7 @@
 状态回到 `connected` 或 `not_joined`（核心健康）时外壳把 `attempt` 清零。
 重启只重启核心运行时，**不**拆 VPN 网卡：重启窗口内流量保持被 VPN 接住而不转发（fail-closed），不会漏到系统网络。
 
-**刷新周期**（`next_poll_ms`）：`reconnecting`/`connecting` 5 秒；其余按电源模式（R104）：实时 10 秒、平衡 15 秒、省电 30 秒。
+**刷新周期**（`next_poll_ms`，R270）：`reconnecting`/`connecting` 从 5 秒起按轮次翻倍并封顶（平衡/实时 60/30 秒、省电 120 秒）；其余只读本地缓存，按电源模式：实时 10 秒、平衡 60 秒、省电 180 秒。
 外壳另外在网络回调（`onLost`/`onCapabilitiesChanged`/`onLinkPropertiesChanged`）时立即刷新一次。
 刷新用 `Handler.postDelayed`（不持有唤醒锁），设备进入 Doze 时自然暂停。
 
@@ -138,7 +138,7 @@
 - 网络切换时**不**主动重建 VPN 或重启健康的运行时：现有会话的路径迁移由运行时负责（R57/R86），这里只在运行时已经退出时恢复。
   不能声称任意 TCP 流可无损迁移。
 - 状态判断分两步（2026-12-10 真机日志修正）：先用本机 `Status`（3 秒）判断是否入网；已入网再用 `List`（8 秒）数在线设备。
-  `List` 会对每台设备探测（离线设备要等满 5 秒），所以 `List` 超时或失败时显示「已连接 · 正在检查其他设备…」，
+  R270 起通知状态读 `CachedList` 本地缓存（不探测名册，在线数写“约”）；缓存查询失败或核心未就绪时显示「已连接 · 正在检查其他设备…」，
   不再判成「控制套接字连不上 / 正在连接」。只有本机 `Status` 也不通时才是 `connecting`，且不触发重启
   （避免与正在执行的受管 VPN 重建冲突）。测试：`vpn_state::tests::joined_phone_is_connected_even_when_the_device_list_times_out`。
 - 前台服务类型保持 `specialUse`（`PROPERTY_SPECIAL_USE_FGS_SUBTYPE=vpn`）。Android 15 起 `BOOT_COMPLETED` 不能启动

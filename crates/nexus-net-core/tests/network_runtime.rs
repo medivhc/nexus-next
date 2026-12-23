@@ -195,6 +195,25 @@ fn power_policy_defaults_to_balanced_without_cellular_keepalive() {
     assert_eq!(realtime.idle_probe_interval_secs, 15);
 }
 
+// covers: R270
+#[test]
+fn status_poll_and_busy_backoff_follow_power_mode() {
+    let balanced = PowerPolicy::for_mode(PowerMode::Balanced);
+    let powersave = PowerPolicy::for_mode(PowerMode::PowerSave);
+    let realtime = PowerPolicy::for_mode(PowerMode::Realtime);
+    // 稳定状态轮询只读本地缓存：平衡 ≥60s 量级、省电更长、实时较短。
+    assert_eq!(balanced.status_poll_interval_ms, 60_000);
+    assert_eq!(powersave.status_poll_interval_ms, 180_000);
+    assert_eq!(realtime.status_poll_interval_ms, 10_000);
+    assert!(powersave.status_poll_interval_ms > balanced.status_poll_interval_ms);
+    // 连接中/重连中：5 秒起翻倍，封顶不是无限 5 秒。
+    assert_eq!(nexus_net_core::power::busy_poll_interval_ms(balanced.busy_poll_base_ms, balanced.busy_poll_max_ms, 0), 5_000);
+    assert_eq!(nexus_net_core::power::busy_poll_interval_ms(balanced.busy_poll_base_ms, balanced.busy_poll_max_ms, 1), 10_000);
+    assert_eq!(nexus_net_core::power::busy_poll_interval_ms(balanced.busy_poll_base_ms, balanced.busy_poll_max_ms, 10), 60_000);
+    assert_eq!(nexus_net_core::power::busy_poll_interval_ms(powersave.busy_poll_base_ms, powersave.busy_poll_max_ms, 10), 120_000);
+    assert_eq!(nexus_net_core::power::busy_poll_interval_ms(realtime.busy_poll_base_ms, realtime.busy_poll_max_ms, 10), 30_000);
+}
+
 #[test]
 fn target_parse_rejects_invalid_hosts_and_zero_port() {
     assert!(Target::parse("example.com:443").is_some());
