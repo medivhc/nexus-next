@@ -316,6 +316,8 @@ pub enum StateView {
     Exits,
     /// Daemon launch parameters and restart-pending markers (19.14, R154). Appended last.
     Runtime,
+    /// 本机代理引擎诊断状态（19.32，R273 / 现场问题 F22③）。Appended last.
+    Proxy,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -366,6 +368,58 @@ pub enum ManagedState {
         /// Why no launch parameters are available (for example an in-app Android runtime).
         unavailable: Option<String>,
     },
+    /// 19.32, R273（F22③）。Appended last so earlier variants keep their encoding.
+    Proxy {
+        observed_at: Timestamp,
+        proxy: Option<ProxyEngineObservation>,
+        /// Why no proxy state is available (for example an in-app Android runtime).
+        unavailable: Option<String>,
+    },
+}
+
+/// 目标本机代理引擎的远程诊断摘要（R273 / F22③）。
+///
+/// 只含运行状态、生效模式、规则数、订阅名、策略组选中节点与脱敏后的最近错误；
+/// 不含订阅 URL（可能带 token query）、控制器 secret、流量明细与源地址。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyEngineObservation {
+    /// 订阅是否已启用（fail-closed 开关）。
+    pub enabled: bool,
+    /// 引擎进程是否确实在运行（状态为 running 且 PID/监听地址齐全、PID 存活）。
+    pub running: bool,
+    /// 落盘运行态：`stopped` / `starting` / `running` / `error` 等；空串由目标归一为 `stopped`。
+    pub state: String,
+    /// 清洗后实际生效的引擎模式（`rule` / `global` / `direct`）；旧订阅未回填时为 `None`。
+    pub mode: Option<String>,
+    /// 订阅是否带 rules 段。
+    pub has_rules: bool,
+    /// 实际规则条数；`mode` 非 rule 时规则不会被引擎执行，需要与模式一起展示。
+    pub rule_count: usize,
+    /// 订阅名称（用户导入时填写或文件名），不含订阅地址。
+    pub subscription_name: Option<String>,
+    /// 策略组当前选中节点；仅引擎运行且本地控制面可达时采集，其余情况为空。
+    pub selections: Vec<ProxySelection>,
+    /// 选中节点来源：`controller`（本地引擎 API）或 `unavailable`（未运行/超时/平台不支持）。
+    pub selections_source: String,
+    /// 引擎崩溃/重启计数。
+    pub restart_count: u32,
+    /// 引擎本次启动时间（Unix 毫秒）。
+    pub started_at_ms: Option<u64>,
+    /// 订阅配置最近更新时间（Unix 毫秒）。
+    pub updated_at_ms: Option<u64>,
+    /// 最近一次启动/订阅应用错误的固定提示；原始错误留在目标本机。
+    pub last_error: Option<String>,
+}
+
+/// 一个策略组当前生效的选择（R273）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxySelection {
+    /// 策略组名。
+    pub group: String,
+    /// 当前选中的节点/策略名。
+    pub node: String,
+    /// 引擎返回的组类型（`Selector` / `URLTest` / `Fallback` 等）。
+    pub kind: String,
 }
 
 /// Read-only summary of how the target's daemon was started (R154). Sensitive values are redacted
@@ -882,6 +936,51 @@ mod tests {
         });
         let bytes = postcard::to_allocvec(&response).unwrap();
         assert_eq!(postcard::from_bytes::<ManagedResponse>(&bytes).unwrap(), response);
+    }
+
+    #[test]
+    fn proxy_state_requires_diagnostics_and_round_trips() {
+        // covers: R273
+        let request = ManagedRequest::GetState {
+            view: StateView::Proxy,
+            limit: 50,
+            flow_cursor: None,
+        };
+        assert_eq!(request.required_scope(), Some(ManagementScope::ReadDiagnostics));
+        let bytes = postcard::to_allocvec(&request).unwrap();
+        assert_eq!(postcard::from_bytes::<ManagedRequest>(&bytes).unwrap(), request);
+
+        let state = ManagedState::Proxy {
+            observed_at: Timestamp(5_000),
+            proxy: Some(ProxyEngineObservation {
+                enabled: true,
+                running: false,
+                state: "stopped".into(),
+                mode: Some("global".into()),
+                has_rules: false,
+                rule_count: 0,
+                subscription_name: Some("demo".into()),
+                selections: vec![],
+                selections_source: "unavailable".into(),
+                restart_count: 0,
+                started_at_ms: None,
+                updated_at_ms: Some(4_000),
+                last_error: Some("boom".into()),
+            }),
+            unavailable: None,
+        };
+        let response = ManagedResponse::State(state.clone());
+        let bytes = postcard::to_allocvec(&response).unwrap();
+        assert_eq!(postcard::from_bytes::<ManagedResponse>(&bytes).unwrap(), response);
+
+        // 未注入提供者时的不可用回应同样可往返。
+        let unavailable = ManagedResponse::State(ManagedState::Proxy {
+            observed_at: Timestamp(5_000),
+            proxy: None,
+            unavailable: Some("android".into()),
+        });
+        let bytes = postcard::to_allocvec(&unavailable).unwrap();
+        assert_eq!(postcard::from_bytes::<ManagedResponse>(&bytes).unwrap(), unavailable);
     }
 
     #[test]
