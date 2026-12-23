@@ -95,7 +95,8 @@ def _dependency_names(manifest: dict) -> set[str]:
     names: set[str] = set()
     sections = ("dependencies", "dev-dependencies", "build-dependencies")
     for section in sections:
-        names.update(manifest.get(section, {}))
+        for alias, spec in manifest.get(section, {}).items():
+            names.add(spec.get("package", alias) if isinstance(spec, dict) else alias)
     for target in manifest.get("target", {}).values():
         if isinstance(target, dict):
             names.update(_dependency_names(target))
@@ -116,8 +117,8 @@ def reverse_dependencies(root: Path, crates: set[str]) -> dict[str, set[str]]:
         manifest_path = root / "crates" / crate / "Cargo.toml"
         try:
             manifest = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
-        except (OSError, tomllib.TOMLDecodeError):
-            continue
+        except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
+            raise ValueError(f"无法读取依赖图 {manifest_path}: {exc}") from exc
         for dep in _dependency_names(manifest):
             if dep in crates:
                 reverse[dep].add(crate)
@@ -185,8 +186,8 @@ def dependency_closure(targets: set[str], root: Path) -> set[str]:
         manifest_path = root / "crates" / crate / "Cargo.toml"
         try:
             manifest = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
-        except (OSError, tomllib.TOMLDecodeError):
-            continue
+        except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
+            raise ValueError(f"无法读取依赖图 {manifest_path}: {exc}") from exc
         forward[crate] = {d for d in _dependency_names(manifest) if d in workspace}
     result: set[str] = set()
     stack = [t for t in targets if t in workspace]

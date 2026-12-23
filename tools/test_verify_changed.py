@@ -38,6 +38,36 @@ class ChangePlanReExportTests(unittest.TestCase):
         self.assertIs(vc.WIRE_CRATES, change_plan.WIRE_CRATES)
 
 
+class DependencyGraphSafetyTests(unittest.TestCase):
+    def test_malformed_manifest_is_not_silently_skipped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, data in (("a", '[package]\nname = "a"\n'), ("b", '[dependencies\n')):
+                manifest = root / "crates" / name / "Cargo.toml"
+                manifest.parent.mkdir(parents=True)
+                manifest.write_text(data, encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Cargo.toml"):
+                vc.affected_crates(["crates/a/src/lib.rs"], root)
+            with self.assertRaisesRegex(ValueError, "Cargo.toml"):
+                vc.dependency_closure({"b"}, root)
+            err = io.StringIO()
+            rc = vc.main(["--paths-json", '["crates/a/src/lib.rs"]'], root=root,
+                         out=io.StringIO(), err=err)
+            self.assertEqual(rc, 2)
+            self.assertIn("Cargo.toml", err.getvalue())
+
+    def test_renamed_dependency_is_included_in_both_closures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, data in (("a", '[package]\nname = "a"\n'),
+                               ("b", '[dependencies]\nrenamed = { package = "a", path = "../a" }\n')):
+                manifest = root / "crates" / name / "Cargo.toml"
+                manifest.parent.mkdir(parents=True)
+                manifest.write_text(data, encoding="utf-8")
+            self.assertEqual(vc.affected_crates(["crates/a/src/lib.rs"], root), ({"a"}, {"a", "b"}))
+            self.assertEqual(vc.dependency_closure({"b"}, root), {"a", "b"})
+
+
 class PlanStepTests(unittest.TestCase):
     def test_docs_only_runs_only_l0(self):
         plan = vc.build_plan(["README.md", "docs/testing.md"], ROOT)
