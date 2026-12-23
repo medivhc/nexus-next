@@ -1424,6 +1424,8 @@ pub enum ErrorCode {
     ApprovalDenied,
     /// 审批超时，按拒绝处理（M12.1，R95）。
     ApprovalTimeout,
+    /// 连接目标节点超时（F12②/R270）：执行通道还没建立，命令尚未开始；与 ExecResult.timed_out（命令已启动但未返回）区分。
+    ConnectTimeout,
     /// 对方给的错误码本机不认识（对方版本较新，M7.1）。永远是最后一个：新的错误码加在它前面，它从不发出去。
     #[serde(other)]
     Unknown,

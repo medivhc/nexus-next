@@ -1310,3 +1310,9 @@
 - vendor `nexus_home_allowed` 同步收紧回退：local-only 地址在 `preferred` 显式包含它、或本 endpoint 实测（`measured`）非空且全部为 local-only 且它在 measured 中时允许（同进程多 endpoint 全局 preferred 覆写场景下 loopback 池内 failover 必须工作；非本机中继测到后的下一轮 report 立即拒绝切换）；`measured` 混合且它不在 `preferred` 时拒绝；`preferred` 为空时 measured 仅 loopback 允许、混合拒绝 loopback/unspecified 但允许非本机。仅 loopback 自有候选时保留 loopback 档，公共后备只在自有候选为空/全隔离时接管（R182）。
 - `nexus relay ls`（文本末尾提示与 `--json` 的 `loopback_home_notice`）和 `nexus doctor`（`relay_home` 警告）在只有 loopback 候选、或 home 实际落在 loopback 时明示：外部设备无法经此 home 到达本机，仅本机开发/测试可用。
 - 诚实边界：`--serve-relay` / `--anchor-dev` 提供中继、LAN 候选、R191 分档与故障转移、R268 告警语义不变；vendor 在优先集合全部未测到延迟时仍可能暂选其他已测非本机中继（沿用 R191「备份可暂当 home」语义）；未加方括号 IPv6 由 `RelayUrl` 上游拒绝，不进入候选集；真机和公网部署需另行验收。
+
+### R270 exec 超时区分「连接超时」与「命令未返回」（F12②）
+- 状态：已实现（wire 新增 `ErrorCode::ConnectTimeout`，本机控制通道；单测 3 项 PASS，cargo check/test PASS。见 [需求与验收](docs/feature-points/exec-timeout-distinction.md)）
+- 连接目标节点超时（5 秒内未建立执行通道、命令尚未开始）返回 `ErrorCode::ConnectTimeout`（`--json` 的 `error: "connect_timeout"`，退出码 124）；命令启动后超过 `--timeout` 未返回仍是 `ExecResult.timed_out`（`timed_out: true`），文案明确「命令已启动，与连接超时不同」。
+- `nexus-wire/tests/compat.rs` 同步新增错误码序列化样例。
+- 诚实边界：连接超时只覆盖建连/打开流/等回应阶段；命令一旦启动，其超时仍由 `--timeout` 在目标节点侧判定。
