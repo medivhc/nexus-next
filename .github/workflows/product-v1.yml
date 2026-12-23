@@ -49,6 +49,7 @@ concurrency:
 
 jobs:
   netns:
+    if: ${{ github.event_name != 'workflow_dispatch' }}
     name: Product V1 Linux network fixtures
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -163,6 +164,25 @@ jobs:
             if boot=$(timeout 5 adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null) &&
                 test "${boot//$'\r'/}" = 1; then break; fi
             sleep 3
+          done
+          # A boot_completed property can precede stable adb root transport.
+          # Retry only readiness on the dedicated emulator; never retry a test assertion.
+          root_deadline=$((SECONDS + 90))
+          while true; do
+            if ! kill -0 "$emulator_pid" 2>/dev/null || (( SECONDS >= root_deadline )); then
+              adb devices -l
+              tail -80 target/product-v1-emulator.log
+              exit 1
+            fi
+            qemu=$(timeout 5 adb -s emulator-5554 shell getprop ro.boot.qemu 2>/dev/null || true)
+            kind=$(timeout 5 adb -s emulator-5554 shell getprop ro.build.type 2>/dev/null || true)
+            if [[ "${qemu//$'\r'/}" == 1 && ( "${kind//$'\r'/}" == userdebug || "${kind//$'\r'/}" == eng ) ]]; then
+              uid=$(timeout 5 adb -s emulator-5554 shell id -u 2>/dev/null || true)
+              if [[ "${uid//$'\r'/}" == 0 ]]; then break; fi
+              timeout 8 adb -s emulator-5554 root || true
+              timeout 8 adb -s emulator-5554 wait-for-device || true
+            fi
+            sleep 2
           done
           # The disposable AVD only needs local fixture traffic. Avoid relying on public Internet validation.
           adb -s emulator-5554 shell settings put global captive_portal_mode 0
@@ -294,9 +314,11 @@ jobs:
           fi
           # Pinned Workspace download: real Android UI and independent app-private on-disk hash verification.
           workspace_download=0
-          if [[ "$IS_PULL_REQUEST" == true ]] &&
+          if [[ "$IS_PULL_REQUEST" != true ]] || {
+            [[ "$IS_PULL_REQUEST" == true ]] &&
              git diff --name-only HEAD^1 HEAD > target/product-v1-workspace-download-changed.txt &&
-             grep -Exq 'tools/android_workspace_download_e2e\.py|android/src/link/bewith/nexus/(WorkspaceDownloadActivity|NexusCore)\.java|crates/nexus-cli/src/drive_delivery\.rs|crates/nexus-android/src/lib\.rs' target/product-v1-workspace-download-changed.txt; then
+             grep -Exq 'tools/android_workspace_download_e2e\.py|android/src/link/bewith/nexus/(WorkspaceDownloadActivity|NexusCore)\.java|crates/nexus-cli/src/drive_delivery\.rs|crates/nexus-android/src/lib\.rs' target/product-v1-workspace-download-changed.txt
+          }; then
             {
               { adb -s emulator-5554 uninstall link.bewith.nexus || true; } &&
               python3 -u tools/android_workspace_download_e2e.py --serial emulator-5554 \
@@ -328,6 +350,7 @@ jobs:
             target/product-v1-push-wake.log
 
   desktop:
+    if: ${{ github.event_name != 'workflow_dispatch' }}
     name: Product V1 desktop window (${{ matrix.os }})
     strategy:
       fail-fast: false
