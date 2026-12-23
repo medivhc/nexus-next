@@ -569,7 +569,7 @@ pub fn status(data_dir: &Path) -> EngineStatusView {
 ///
 /// 选中节点只在引擎确实运行、且本地控制面在短超时内响应时采集；引擎停止、控制面超时
 /// 或平台不支持时 `selections` 为空、`selections_source = "unavailable"`，不因此让整个
-/// 状态请求失败。错误文本先经 [`redact_remote_error`] 去除 URL 凭据。
+/// 状态请求失败。错误文本仅返回固定提示，详情留在本机。
 pub async fn remote_observation(
     data_dir: &Path,
 ) -> nexus_wire::management::ProxyEngineObservation {
@@ -609,67 +609,14 @@ pub async fn remote_observation(
         restart_count: view.restart_count,
         started_at_ms: view.started_at_ms,
         updated_at_ms: view.updated_at_ms,
-        last_error: view.last_error.map(|error| redact_remote_error(&error)),
+        last_error: view.last_error.map(|error| remote_error_summary(&error)),
     }
 }
 
-/// 远程诊断错误文本脱敏（R273）：订阅导入/引擎错误里可能直接带出带 token 的订阅 URL
-/// （userinfo 或 `?token=` query）。去掉 http(s) URL 的 userinfo、query 与 fragment，
-/// 并按字符截断，避免管理端远程读取时把订阅凭据带离目标。
-pub(crate) fn redact_remote_error(raw: &str) -> String {
-    const MAX_CHARS: usize = 500;
-
-    fn sanitize_url_token(token: &str) -> String {
-        let Some((scheme, rest)) = token.split_once("://") else {
-            return token.to_string();
-        };
-        if !matches!(scheme, "http" | "https") {
-            return token.to_string();
-        }
-        let (authority, tail) = match rest.find('/') {
-            Some(i) => (&rest[..i], &rest[i..]),
-            None => (rest, ""),
-        };
-        // userinfo 以最后一个 `@` 为界（权威段里 `@` 只可能是 userinfo 分隔符）。
-        let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
-        let path = tail
-            .find(['?', '#'])
-            .map_or(tail, |cut| &tail[..cut]);
-        format!("{scheme}://{host}{path}")
-    }
-
-    let mut out = String::with_capacity(raw.len().min(MAX_CHARS * 2));
-    let mut cursor = 0usize;
-    while cursor < raw.len() {
-        let tail = &raw[cursor..];
-        let next_http = tail.find("http://");
-        let next_https = tail.find("https://");
-        let relative = match (next_http, next_https) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
-        let Some(relative) = relative else {
-            out.push_str(tail);
-            break;
-        };
-        let start = cursor + relative;
-        out.push_str(&raw[cursor..start]);
-        let url_tail = &raw[start..];
-        let end = url_tail
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`'))
-            .unwrap_or(url_tail.len());
-        out.push_str(&sanitize_url_token(&url_tail[..end]));
-        cursor = start + end;
-    }
-
-    if out.chars().count() > MAX_CHARS {
-        let truncated: String = out.chars().take(MAX_CHARS).collect();
-        format!("{truncated}…")
-    } else {
-        out
-    }
+/// Remote status must not export unstructured local error strings. Credentials
+/// may occur in paths, query strings or arbitrary engine output.
+fn remote_error_summary(_raw: &str) -> String {
+    "代理引擎报告错误；请在目标本机查看详情".to_string()
 }
 
 /// 验证并保存一份 Clash/Mihomo YAML 订阅（仅清洗校验通过后才覆盖缓存；默认拒绝空订阅覆盖已有有效配置）。
@@ -4042,26 +3989,24 @@ mod r271_remote_observation_tests {
     use super::*;
 
     #[test]
-    fn redacts_subscription_credentials_in_errors() {
-        let raw = "导入失败：Get \"https://user:secret-token@sub.example.com/api/v1?token=abc123&flag=1#frag\": dial error";
-        let out = redact_remote_error(raw);
-        assert!(!out.contains("secret-token"), "userinfo 必须去除：{out}");
-        assert!(!out.contains("abc123"), "query token 必须去除：{out}");
-        assert!(!out.contains("frag"), "fragment 必须去除：{out}");
-        assert!(out.contains("https://sub.example.com/api/v1"), "保留 scheme/host/path：{out}");
-        assert!(out.contains("dial error"), "保留错误上下文：{out}");
-
-        // 非 http(s) 文本与普通错误不受影响。
-        let plain = redact_remote_error("引擎退出：Address already in use");
-        assert_eq!(plain, "引擎退出：Address already in use");
-    }
-
-    #[test]
-    fn truncates_long_error_by_chars() {
-        let raw = "错".repeat(800);
-        let out = redact_remote_error(&raw);
-        assert!(out.chars().count() <= 501, "应截断到 500 字符加省略号");
-        assert!(out.ends_with('…'));
+    fn remote_errors_never_export_unstructured_credentials() {
+        for raw in [
+            "Get https://host?token=secret",
+            "https://user:secret@host/path?token=secret#frag",
+            "HTTPS://host/secret",
+            "Authorization: Bearer secret",
+            "proxy error: secret",
+            "普通错误",
+        ] {
+            assert_eq!(
+                remote_error_summary(raw),
+                "代理引擎报告错误；请在目标本机查看详情"
+            );
+        }
+        assert_eq!(
+            remote_error_summary(&"错".repeat(800)),
+            "代理引擎报告错误；请在目标本机查看详情"
+        );
     }
 
     #[tokio::test]

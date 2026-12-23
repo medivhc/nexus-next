@@ -1825,6 +1825,10 @@ pub enum CtlRequest {
     JobComplete { job_id: String, worker: String, result: Vec<u8> },
     /// worker 报告失败（R261，仅本机）。回应 `Job`。
     JobFail { job_id: String, worker: String, code: String, message: String, retryable: bool },
+    /// 启动一次带进度快照的入网批准（R274）。立即回应 `EnrollmentApproveStart`，后台继续执行。
+    EnrollmentApproveStart { request_id: String, name: Option<String> },
+    /// 查询一次入网批准操作的当前阶段与结果（R274）。回应 `EnrollmentApproveStatus`。
+    EnrollmentApproveProgress { operation_id: String },
 }
 
 /// 一台登记的签名审批设备（R137），给人看。
@@ -2126,6 +2130,10 @@ pub enum CtlResponse {
     JobResult { job: nexus_core_proto::job::Job, result: Option<Vec<u8>> },
     /// 见 [`CtlRequest::JobList`]（R261）。
     Jobs(Vec<nexus_core_proto::job::Job>),
+    /// 见 [`CtlRequest::EnrollmentApproveStart`]（R274）。
+    EnrollmentApproveStart { operation_id: String },
+    /// 见 [`CtlRequest::EnrollmentApproveProgress`]（R274）。
+    EnrollmentApproveStatus(EnrollmentApproveStatus),
 }
 
 /// 一次测速的结果（R196）。字节数不含每个方向的第一帧，时长从第一帧到结束帧。
@@ -2294,6 +2302,19 @@ pub struct EnrollmentDecisionReport {
     pub roster_version: Option<u64>,
     pub delivered: bool,
     pub delivery_error: Option<String>,
+}
+
+/// 一次带进度快照的入网批准操作状态（R274）。
+/// 轮询到 `done == true` 后，`result` 或 `error` 至少有一个非空。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentApproveStatus {
+    pub operation_id: String,
+    pub phase: String,
+    pub message: String,
+    pub history: Vec<String>,
+    pub done: bool,
+    pub result: Option<EnrollmentDecisionReport>,
+    pub error: Option<WireError>,
 }
 
 /// 发现服务状态与迁移结果报告（R123）。
@@ -2887,6 +2908,8 @@ mod tests {
             CtlRequest::EnrollmentStatus { request_id: Some("00112233445566778899aabbccddeeff".into()) },
             CtlRequest::EnrollmentList,
             CtlRequest::EnrollmentApprove { request_id: "00112233445566778899aabbccddeeff".into(), name: Some("phone".into()) },
+            CtlRequest::EnrollmentApproveStart { request_id: "00112233445566778899aabbccddeeff".into(), name: Some("phone".into()) },
+            CtlRequest::EnrollmentApproveProgress { operation_id: "a".repeat(32) },
             CtlRequest::EnrollmentReject { request_id: "00112233445566778899aabbccddeeff".into(), reason: Some("unknown".into()) },
             CtlRequest::EnrollmentRevoke { device: "phone".into(), reason: Some("lost".into()) },
             CtlRequest::DiscoveryStatus,

@@ -32,7 +32,7 @@
 - CLI 新增 `proxy_engine::remote_observation(data_dir)`：
   - 复用 `status()` 的 PID 校验与旧订阅模式回填；
   - 仅在 `running` 时以 2 秒超时调用 `list_groups()`，采集有 `now` 的策略组；超时/停止/控制面错误一律降级为 `selections_source="unavailable"`，不返回错误；
-  - `last_error` 经 `redact_remote_error()` 去除 http(s) URL 的 userinfo、query 与 fragment 并按 500 字符截断。
+  - `last_error` 仅表示目标报告了错误；始终返回固定提示，原始详情留在目标本机。
 
 ### 管理端（nexus-cli）
 
@@ -45,8 +45,7 @@
 - `NEXUS_BLESS=1 cargo test -p nexus-wire --test compat` 后普通 `compat` 测试通过：新增 `request.managed_state_proxy`、`response.managed_state_proxy(_unavailable)` 样例与 `tests/fixtures/19.32.txt`，旧 fixtures 字节不变。
 - `cargo test -p nexus-cli --lib proxy`：
   - `proxy_view_request_and_text_render_diagnostics`：视图映射、运行/模式/规则数/选中组/重启/错误渲染、rule 无 rules 风险提示、停止态与 unavailable 文案；
-  - `redacts_subscription_credentials_in_errors`：userinfo/query/fragment 去除且保留 host/path 与错误上下文；
-  - `truncates_long_error_by_chars`：按字符截断；
+  - `remote_errors_never_export_unstructured_credentials`：无路径 URL、路径凭据、大小写变体、Bearer、任意错误及长文本均不会带出原始字符串（修复后等待 CI）；
   - `empty_data_dir_yields_safe_stopped_observation`：空数据目录返回 stopped/unavailable 默认值。
 - `cargo check -p nexus-runtime --tests` 通过。
 - `python3 tools/check.py --no-license` 与 `--self-test`：需求追溯包含 R273。
@@ -64,7 +63,7 @@ boxd-l1 的代理引擎：运行中（落盘状态 running）
   GLOBAL → hk-01 [Selector]
 重启次数：2
 本次启动：2026-12-23 01:20:11
-最近错误：新订阅应用失败，保留旧配置运行
+最近错误：代理引擎报告错误；请在目标本机查看详情
 ```
 
 引擎停止或控制面超时时：
@@ -78,5 +77,5 @@ boxd-l1 的代理引擎：运行中（落盘状态 running）
 - **选中节点只在引擎运行且本地控制面 2 秒内响应时可得**；mihomo 的选择持久化在自身 cache 中，停止状态不解析该文件，因此停止态不显示历史选中节点。
 - 不包含实时流量、延迟探测与规则命中（后者由 `nexus manage hits` / R190 提供）；本视图是配置与进程级诊断快照。
 - Android 应用内运行时没有桌面版 `proxy-engine` 数据目录，返回 `unavailable` 与 App 内查看提示；App 代理页的模式/规则数展示属于 F22②，不在本需求内。
-- `last_error` 脱敏只处理 http(s) URL 形态的凭据；非 URL 形式的密钥若被引擎自行写入错误文本，需要引擎侧日志脱敏配合（现有 `diagnose_engine_exit` 已对常见 Bearer 串处理）。
+- `last_error` 不导出原始错误详情，因为无法可靠识别任意错误中的密钥；详情使用目标本机的 `nexus proxy-engine status` 查看。
 - 远程读取需要目标授予 `read-diagnostics`；不新增写操作，不能远程切换节点或模式。

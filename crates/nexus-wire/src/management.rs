@@ -407,7 +407,7 @@ pub struct ProxyEngineObservation {
     pub started_at_ms: Option<u64>,
     /// 订阅配置最近更新时间（Unix 毫秒）。
     pub updated_at_ms: Option<u64>,
-    /// 最近一次启动/订阅应用错误；目标侧已去除 URL 凭据与 query 并截断长度。
+    /// 最近一次启动/订阅应用错误的固定提示；原始错误留在目标本机。
     pub last_error: Option<String>,
 }
 

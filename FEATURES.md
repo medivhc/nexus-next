@@ -1311,16 +1311,16 @@
 - `nexus relay ls`（文本末尾提示与 `--json` 的 `loopback_home_notice`）和 `nexus doctor`（`relay_home` 警告）在只有 loopback 候选、或 home 实际落在 loopback 时明示：外部设备无法经此 home 到达本机，仅本机开发/测试可用。
 - 诚实边界：`--serve-relay` / `--anchor-dev` 提供中继、LAN 候选、R191 分档与故障转移、R268 告警语义不变；vendor 在优先集合全部未测到延迟时仍可能暂选其他已测非本机中继（沿用 R191「备份可暂当 home」语义）；未加方括号 IPv6 由 `RelayUrl` 上游拒绝，不进入候选集；真机和公网部署需另行验收。
 
-### R271 成员中继端口冲突处理（F7）
-- 状态：待实现（代码及真实 TCP 端口冲突回归测试已准备；待 Rust CI 验收。见 [需求与验收](docs/feature-points/relay-bind-conflict.md)）
-- 仅未指定 `--relay-bind` 时，默认 `0.0.0.0:3340` 遇到真实 AddrInUse 后自动换空闲端口，打印实际监听地址。
-- 显式指定包括默认值，冲突则报错指路；非端口占用错误不重试、不误报。绑定成功才发布成员中继状态。
-
 ### R270 exec 超时区分「连接超时」与「命令未返回」（F12②）
 - 状态：已实现（wire 新增 `ErrorCode::ConnectTimeout`，本机控制通道；单测 3 项 PASS，cargo check/test PASS。见 [需求与验收](docs/feature-points/exec-timeout-distinction.md)）
 - 连接目标节点超时（5 秒内未建立执行通道、命令尚未开始）返回 `ErrorCode::ConnectTimeout`（`--json` 的 `error: "connect_timeout"`，退出码 124）；命令启动后超过 `--timeout` 未返回仍是 `ExecResult.timed_out`（`timed_out: true`），文案明确「命令已启动，与连接超时不同」。
 - `nexus-wire/tests/compat.rs` 同步新增错误码序列化样例。
 - 诚实边界：连接超时只覆盖建连/打开流/等回应阶段；命令一旦启动，其超时仍由 `--timeout` 在目标节点侧判定。
+
+### R271 成员中继端口冲突处理（F7）
+- 状态：已实现（仅改 nexus-cli；未改 wire/协议；真实 TCP 端口冲突回归测试 2 项 PASS，cargo check PASS。见 [需求与验收](docs/feature-points/relay-bind-conflict.md)）
+- 仅未指定 `--relay-bind` 时，默认 `0.0.0.0:3340` 遇到真实 AddrInUse 后自动换空闲端口，打印实际监听地址。
+- 显式指定包括默认值，冲突则报错指路；非端口占用错误不重试、不误报。绑定成功才发布成员中继状态。
 
 ### R272 Android 私有 Workspace 下载
 - 状态：已实现（固定提交私有下载；Linux 核心、Java 状态测试、x86_64 APK 构建及 AOSP 实际下载通过；不含跨进程恢复和多路径竞速。见 [需求与验收](docs/feature-points/android-workspace-download.md)）
@@ -1330,5 +1330,10 @@
 - 状态：已实现（协议 19.32：`StateView::Proxy`/`ManagedState::Proxy` 末尾追加；覆盖渲染/脱敏/空目录等用例，wire `proxy_state` 1 项、compat 2 项（含 19.32 fixture）、CLI `proxy` 过滤 25 项测试 PASS，runtime `cargo check -p nexus-runtime --tests` PASS，`tools/check.py` 218/218 与 `--self-test` PASS。见 [需求与验收](docs/feature-points/proxy-remote-state.md)）
 - `nexus manage state <node> --view proxy`（需 `read-diagnostics`）返回引擎运行状态、生效模式、规则数、订阅名、策略组选中节点、重启次数、启动/更新时间与最近错误；`--json` 输出同一结构。
 - runtime 不持有 data_dir，沿用 R190 注入模式由 daemon 提供异步状态读取；选中节点仅在引擎运行且本地控制面 2 秒内响应时采集，否则标记 `unavailable`，不拖垮整个状态请求。
-- 最近错误在离开目标前去除 http(s) URL 的 userinfo/query/fragment 并截断；不返回订阅地址、控制器 secret 与流量明细。
+- 最近错误只返回固定提示，原始错误留在目标本机，避免未知格式凭据泄露；不返回订阅地址、控制器 secret 与流量明细。
 - 诚实边界：选中节点依赖运行中引擎的本地控制面，停止态不解析 mihomo cache；Android 应用内运行时返回不可用说明（App 代理页展示属 F22②）；本需求不含远程切换/延迟探测，命中明细见 R190 `manage hits`。
+
+### R274 管理端入网审批进度快照（F3 后续）
+- 状态：已实现（本地复测与 VM 实测通过，见 [需求与验收](docs/feature-points/enrollment-approval-progress.md)）
+- 共享管理页「入网审批」改用 `enrollment_approve_start` 立即取 `operation_id`，再轮询 `enrollment_approve_progress` 读取阶段快照（preparing / writing_roster / connecting / broadcasting / done）；桌面 Tauri、`nexus ui`、Android 复用同一 React 页面，无需消息流改造。
+- 旧同步 `enrollment_approve` 保留；同一申请运行中重复 start 复用操作；快照仅内存保留：完成/失败保留 60 秒、最多 16 条；运行中操作 5 分钟无进展清理，表满拒绝新操作且不驱逐运行中快照。

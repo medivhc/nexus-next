@@ -35,7 +35,7 @@ test("browses a device, reads only its observed flow, and probes on explicit req
       args: ["--no-sandbox"],
     });
     const page = await browser.newPage({ viewport: { width: 385, height: 740 } });
-    // covers: D4, R155. The bridge is a fixture; native CAS has a real IPC test.
+    // covers: D4, R155, R274. The bridge is a fixture; native CAS has a real IPC test.
     const fixture = {
       devices: {
         readAt: 1733000000000,
@@ -96,6 +96,7 @@ test("browses a device, reads only its observed flow, and probes on explicit req
       window.testRequests = [];
       window.flowFixture = data.flows;
       window.deviceFixture = data.devices;
+      window.healthFixture = data.health;
       window.addEventListener("DOMContentLoaded", () => {
         const channel = new MessageChannel();
         channel.port1.onmessage = ({ data: raw }) => {
@@ -106,7 +107,10 @@ test("browses a device, reads only its observed flow, and probes on explicit req
           if (kind === "open") {
             reply.data = { address: "http://web.home.internal", launched: true };
           } else if (request.operation === "service_health") {
-            reply.data = { health: request.probe ? data.health : { ...data.health, probe_type: "tcp_connect", state: "unknown", observed_at: null, reachable: null } };
+            // Like the daemon: an unprobed read keeps the publisher's probe type but carries no timings.
+            const health = window.healthFixture;
+            reply.data = { health: request.probe ? health : { ...health, state: "unknown", observed_at: null, reachable: null,
+              connect_ms: null, ttfb_ms: null, total_ms: null } };
           } else if (request.operation === "services" && request.device === "laptop-id") {
             reply = { id, ok: false, error: { code: "unreachable", message: "设备离线" } };
           } else if (request.operation === "local_service_publish") {
@@ -207,12 +211,31 @@ test("browses a device, reads only its observed flow, and probes on explicit req
     assert.match(await page.getByRole("region", { name: "设备列表" }).innerText(), /同机：nas/);
     assert.match(await page.locator("main").innerText(), /路径往返时间估计\s+39 毫秒/);
     assert.match(await health.innerText(), /HTTP 首字节耗时\s+未测/);
-    assert.equal(await health.getByText("HTTP 首字节耗时", { exact: true }).locator("xpath=following-sibling::dd").getAttribute("title"), "仅 HTTP 探测提供");
+    assert.match(await health.innerText(), /HTTP 总耗时\s+未测/);
+    // R119：已登记 HTTP 检查、只是还没检查时，不提示去登记。
+    assert.equal(await health.getByRole("note").count(), 0);
     assert.equal(await page.evaluate(() => testRequests.filter((entry) => entry.request.probe).length), 0);
     await page.getByRole("button", { name: "检查服务" }).click();
     await health.getByText("123 毫秒", { exact: true }).waitFor();
     assert.equal(await page.evaluate(() => testRequests.filter((entry) => entry.request.probe).length), 1);
     assert.match(await health.innerText(), /服务观测设备\s+phone/);
+    assert.match(await health.innerText(), /HTTP 总耗时\s+128 毫秒/);
+    // covers: R119, R121 — 发布方没登记 HTTP 健康检查时，只测建连；首字节和总耗时为何没结果要直接显示
+    // （Android WebView 触屏看不到 title 悬停提示）。
+    await page.evaluate(() => {
+      window.healthFixture = { ...window.healthFixture, probe_type: "tcp_connect", ttfb_ms: null, total_ms: null };
+    });
+    await page.getByRole("button", { name: "检查服务" }).click();
+    const note = health.getByRole("note");
+    await note.waitFor();
+    assert.match(await note.innerText(), /没有为这个服务登记 HTTP 健康检查路径/);
+    assert.match(await note.innerText(), /nexus service health-check web --http-path \/health/);
+    assert.match(await health.innerText(), /服务连接耗时\s+55 毫秒/);
+    assert.match(await health.innerText(), /HTTP 首字节耗时\s+未测/);
+    assert.match(await health.innerText(), /HTTP 总耗时\s+未测/);
+    await page.evaluate(() => {
+      window.healthFixture = { ...window.healthFixture, probe_type: "http_head", ttfb_ms: 123, total_ms: 128 };
+    });
     await page.getByRole("button", { name: "打开服务" }).click();
     await page.getByText("http://web.home.internal", { exact: true }).waitFor();
     // Device list stays mounted while navigating away. Returning must see the new daemon snapshot.
@@ -631,20 +654,48 @@ test("manages enrollment invite, request, five-state queue, approve/reject/revok
               roster_version: 8,
               note: "管理员已批准，本机已加入网络",
             };
-          } else if (request.operation === "enrollment_approve") {
+          } else if (request.operation === "enrollment_approve_start") {
             const rec = data.enrollment_list.records.find((r) => r.request_id === request.request_id);
-            rec.status = "approved";
-            if (request.name) rec.device_name = request.name;
-            data.enrollment_list.audit.push({
-              timestamp_ms: 1733000200000,
-              action: "approved",
-              actor: "admin",
-              target_device: rec.device_id,
-              target_name: rec.device_name,
-              request_id: rec.request_id,
-              detail: "批准入网并签发授权 grant-01",
-            });
-            reply.data = { record: rec, roster_version: 2, delivered: true, delivery_error: null };
+            const operationId = "a".repeat(32);
+            data.testApprove = { rec, name: request.name, operationId, polls: 0 };
+            reply.data = { operation_id: operationId };
+          } else if (request.operation === "enrollment_approve_progress") {
+            const op = data.testApprove;
+            if (op && request.operation_id === op.operationId && op.polls++ < 2) {
+              reply.data = {
+                operation_id: op.operationId,
+                phase: "connecting",
+                message: "正在向发现服务投递裁决，等待申请方取回（最长约 15 秒）…",
+                history: ["preparing", "writing_roster", "connecting"],
+                done: false,
+                result: null,
+                error: null,
+              };
+            } else if (op && request.operation_id === op.operationId) {
+              const rec = op.rec;
+              rec.status = "approved";
+              if (op.name) rec.device_name = op.name;
+              data.enrollment_list.audit.push({
+                timestamp_ms: 1733000200000,
+                action: "approved",
+                actor: "admin",
+                target_device: rec.device_id,
+                target_name: rec.device_name,
+                request_id: rec.request_id,
+                detail: "批准入网并签发授权 grant-01",
+              });
+              reply.data = {
+                operation_id: op.operationId,
+                phase: "done",
+                message: `已批准：${rec.device_name}，名册版本 2`,
+                history: ["preparing", "writing_roster", "connecting", "broadcasting", "done"],
+                done: true,
+                result: { record: rec, roster_version: 2, delivered: true, delivery_error: null },
+                error: null,
+              };
+            } else {
+              reply.data = { error: { code: "not_found", message: "批准操作已过期或不存在，请刷新队列查看最新状态" } };
+            }
           } else if (request.operation === "enrollment_reject") {
             const rec = data.enrollment_list.records.find((r) => r.request_id === request.request_id);
             rec.status = "rejected";
@@ -758,8 +809,10 @@ test("manages enrollment invite, request, five-state queue, approve/reject/revok
     assert.match(await queue.innerText(), /平台\s+android/);
     assert.match(await queue.innerText(), /发现提供方\s+http:\/\/127\.0\.0\.1:8080/);
 
-    // Approve pixel-9
+    // Approve pixel-9: start returns an operation id, then poll shows stages and result.
     await queue.getByRole("button", { name: "批准入网" }).click();
+    await page.locator('[data-phase="connecting"]').waitFor();
+    await page.getByText("正在向发现服务投递裁决，等待申请方取回（最长约 15 秒）…").waitFor();
     await page.getByRole("status").filter({ hasText: "已批准 pixel-9 入网" }).waitFor();
 
     // Reject stranger-box with explicit reason
