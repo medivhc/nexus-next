@@ -165,6 +165,7 @@ impl<T: Transport, S: System> Node<T, S> {
             }
             DriveRequest::Mkdir { path } => self.drive_mkdir(&path),
             DriveRequest::Rename { from, to } => self.drive_rename(&from, &to),
+            DriveRequest::Copy { from, to } => self.drive_copy(&from, &to),
             DriveRequest::Chmod { path, exec } => self.drive_chmod(&path, exec),
             DriveRequest::Stamp { ws } => self.ws(&ws).map(|w| DriveResponse::Stamp { tree: w.work.0 }),
             DriveRequest::Record { ws, name } => self.drive_record(&ws, name).await,
@@ -173,6 +174,7 @@ impl<T: Transport, S: System> Node<T, S> {
             DriveRequest::Status { ws } => self.drive_status(&ws),
             DriveRequest::Commit { ws, message } => self.drive_commit(&ws, message).await,
             DriveRequest::Log { ws } => self.drive_log(&ws),
+            DriveRequest::Delete { ws, force } => self.drive_delete(&ws, force),
         };
         let resp = match result {
             Ok(r) => CtlResponse::Drive(r),
@@ -487,6 +489,35 @@ impl<T: Transport, S: System> Node<T, S> {
         Ok(DriveResponse::Done { path: b.to_string() })
     }
 
+    /// 复制文件或目录（R258）。内容按对象共享，目录是整棵树的引用，复制不搬字节。源不变。
+    fn drive_copy(&self, from: &str, to: &str) -> Result<DriveResponse, WireError> {
+        let (a, b) = (parse(from)?, parse(to)?);
+        if a.ws != b.ws {
+            return Err(err(ErrorCode::InvalidInput, "只能在同一个工作区里复制"));
+        }
+        if a.parts.is_empty() || b.parts.is_empty() {
+            return Err(err(ErrorCode::InvalidInput, "不能复制工作区的根"));
+        }
+        if a.parts == b.parts {
+            return Err(err(ErrorCode::InvalidInput, format!("{a} 和目标 {b} 是同一个路径")));
+        }
+        if b.parts.len() > a.parts.len() && b.parts[..a.parts.len()] == a.parts[..] {
+            return Err(err(ErrorCode::InvalidInput, format!("不能把 {a} 复制到它自己里面")));
+        }
+        let ws = self.ws(&a.ws)?;
+        let mut cas = Cas::new(&self.system);
+        let entry = tree::lookup(&cas, ws.work, &a.parts).map_err(|e| tree_err(e, &a))?.ok_or_else(|| tree_err(DriveError::NotFound, &a))?;
+        if let Some(Entry::Dir { tree }) = tree::lookup(&cas, ws.work, &b.parts).map_err(|e| tree_err(e, &b))? {
+            if !tree::load(&cas, tree).map_err(|e| tree_err(e, &b))?.entries.is_empty() {
+                return Err(err(ErrorCode::InvalidInput, format!("{b} 是非空目录")));
+            }
+        }
+        let work = tree::set(&mut cas, ws.work, &b.parts, entry).map_err(|e| tree_err(e, &b))?;
+        cas.finish()?;
+        self.update_ws(&a.ws, |w| w.work = work)?;
+        Ok(DriveResponse::Done { path: b.to_string() })
+    }
+
     fn drive_chmod(&self, path: &str, exec: bool) -> Result<DriveResponse, WireError> {
         let p = parse(path)?;
         let ws = self.ws(&p.ws)?;
@@ -498,6 +529,31 @@ impl<T: Transport, S: System> Node<T, S> {
             Some(_) => Err(err(ErrorCode::InvalidInput, format!("{p} 不是文件"))),
             None => Err(tree_err(DriveError::NotFound, &p)),
         }
+    }
+
+    /// 删掉工作区的登记（R259）。有未提交的改动时要 `force` 才删。
+    ///
+    /// 只动本机的登记和预读清单：对象存储里的内容和已经推给存储设备的提交都不回收，
+    /// 所以这一步不会让别的设备的副本失效，也不会删掉别人的未提交改动。
+    fn drive_delete(&self, name: &str, force: bool) -> Result<DriveResponse, WireError> {
+        let ws = self.ws(name)?;
+        if !force {
+            let changes = self.changes(&ws)?;
+            if !changes.is_empty() {
+                return Err(err(
+                    ErrorCode::InvalidInput,
+                    format!("工作区 {name} 有 {} 处未提交的改动：先提交，或者加 --force 一起丢掉", changes.len()),
+                ));
+            }
+        }
+        let mut state = self.drive_state.borrow_mut();
+        state.workspaces.remove(name);
+        state.recording.remove(name);
+        if state.profiles.remove(name).is_some() {
+            save(&self.system, KEY_PROFILES, &state.profiles).map_err(internal)?;
+        }
+        save(&self.system, KEY_DRIVE, &*state).map_err(internal)?;
+        Ok(DriveResponse::Deleted { ws: name.to_string() })
     }
 
     fn drive_status(&self, name: &str) -> Result<DriveResponse, WireError> {
@@ -549,7 +605,9 @@ impl<T: Transport, S: System> Node<T, S> {
         }
         let ws_of = |p: &str| p.split_once(':').map_or(p.to_string(), |(w, _)| w.to_string());
         match req {
-            DriveRequest::Create { .. } | DriveRequest::Serve { .. } => Err(err(ErrorCode::Denied, "agent 不能执行管理操作")),
+            DriveRequest::Create { .. } | DriveRequest::Serve { .. } | DriveRequest::Delete { .. } => {
+                Err(err(ErrorCode::Denied, "agent 不能执行管理操作"))
+            }
             DriveRequest::List => Ok(()),
             DriveRequest::Ls { path, .. } | DriveRequest::Cat { path, .. } | DriveRequest::Where { path } => {
                 self.drive_agent_may(agent, &ws_of(path), false).await
@@ -563,7 +621,7 @@ impl<T: Transport, S: System> Node<T, S> {
             | DriveRequest::Rm { path, .. }
             | DriveRequest::Mkdir { path }
             | DriveRequest::Chmod { path, .. } => self.drive_agent_may(agent, &ws_of(path), true).await,
-            DriveRequest::Rename { from, to } => {
+            DriveRequest::Rename { from, to } | DriveRequest::Copy { from, to } => {
                 self.drive_agent_may(agent, &ws_of(from), true).await?;
                 self.drive_agent_may(agent, &ws_of(to), true).await
             }
@@ -728,18 +786,24 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     /// 存储设备上这个工作区的头；没有存储设备或都连不上时为空。
-    async fn remote_head(&self, ws: &str, replicas: &[String]) -> Result<Option<Option<Hash>>, WireError> {
+    /// 存储设备那边的情况：连不上、在线但没有这个工作区，或者它的头。
+    ///
+    /// 「没有这个工作区」和「连不上」要分开：前者是对方真的没有（比如在存储设备上删掉了），
+    /// 不能报成离线，否则用户会以为等网络恢复就好。
+    async fn remote_head(&self, ws: &str, replicas: &[String]) -> Result<RemoteHead, WireError> {
+        let mut reachable = false;
         for r in replicas {
             let Ok(device) = self.resolve(r) else { continue };
             if let Ok(Ok((Response::DriveInfo { workspaces, .. }, _))) =
                 tokio::time::timeout(PROBE_TIMEOUT, self.request(&device, Request::DriveInfo, None)).await
             {
+                reachable = true;
                 if let Some((_, head)) = workspaces.into_iter().find(|(n, _)| n == ws) {
-                    return Ok(Some(head.map(Hash)));
+                    return Ok(RemoteHead::Head(head.map(Hash)));
                 }
             }
         }
-        Ok(None)
+        Ok(if reachable { RemoteHead::Missing } else { RemoteHead::Unreachable })
     }
 
     async fn drive_sync(&self, name: &str) -> Result<DriveSyncReport, WireError> {
@@ -750,7 +814,7 @@ impl<T: Transport, S: System> Node<T, S> {
         if self.ws(name).is_err() {
             let mut found = Vec::new();
             for r in self.storage_devices().await {
-                if let Ok(Some(_)) = self.remote_head(name, std::slice::from_ref(&r)).await {
+                if let Ok(RemoteHead::Head(_)) = self.remote_head(name, std::slice::from_ref(&r)).await {
                     found.push(r);
                 }
             }
@@ -763,8 +827,18 @@ impl<T: Transport, S: System> Node<T, S> {
         if ws.replicas.is_empty() {
             return Ok(report("local", ws.head, None, "没有存储设备：只在本机"));
         }
-        let Some(remote) = self.remote_head(name, &ws.replicas).await? else {
-            return Ok(report("offline", ws.head, ws.remote, "存储设备都连不上"));
+        let remote = match self.remote_head(name, &ws.replicas).await? {
+            RemoteHead::Unreachable => return Ok(report("offline", ws.head, ws.remote, "存储设备都连不上")),
+            RemoteHead::Missing => {
+                let _ = self.update_ws(name, |w| w.remote = None);
+                return Ok(report(
+                    "missing",
+                    ws.head,
+                    None,
+                    &format!("存储设备上已经没有工作区 {name}：本机的副本还在，可以 nexus drive delete {name} 删掉本机登记"),
+                ));
+            }
+            RemoteHead::Head(h) => h,
         };
         let Some(remote) = remote else {
             // 存储设备上还没有提交。
@@ -1093,6 +1167,13 @@ impl<T: Transport, S: System> Node<T, S> {
         let _ = write_response(&mut stream, &resp).await;
         let _ = stream.shutdown().await;
     }
+}
+
+/// 存储设备那边的情况。`Missing` 是对方在线、但名册里已经没有这个工作区。
+enum RemoteHead {
+    Unreachable,
+    Missing,
+    Head(Option<Hash>),
 }
 
 fn report(state: &str, head: Option<Hash>, remote: Option<Hash>, message: &str) -> DriveSyncReport {

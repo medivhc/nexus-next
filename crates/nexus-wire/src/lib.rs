@@ -21,7 +21,7 @@ pub use service_health::{ServiceHealth, ServiceHealthCheck, ServiceHealthError, 
 /// 规则见 docs/protocol.md。
 pub const WIRE_VERSION: u16 = 19;
 /// 次版本：同一主版本内只增加请求、回应和错误码，已有的编码不变（M7.1）。
-pub const WIRE_MINOR: u16 = 29;
+pub const WIRE_MINOR: u16 = 31;
 /// 单帧上限。超过即视为协议错误。
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -372,7 +372,37 @@ pub enum Request {
     WebPushRegister { endpoint: String, p256dh: String, auth: String, vapid_key: String, handle: String },
     /// 网页推送（19.28，R173）：删除这把通行密钥在这台设备上、推送地址为 `endpoint` 的登记（没有也算成功）。回应 `Ok`。
     WebPushUnregister { endpoint: String },
+    /// 设备间测速（19.30，R196）。授权与 `NodeInfo` 相同（`node.info`）。对端把时长限制在
+    /// [`SPEED_TEST_MIN_MS`]–[`SPEED_TEST_MAX_MS`]，同时只服务一次（正在测时回应 `InvalidState`）。回应 `Ok` 之后：
+    /// 对端连续发 `Vec<u8>` 帧（[`SPEED_TEST_CHUNK`] 字节）满时长，再发一个空帧（下载）；然后调用方同样发满时长再发空帧（上传），
+    /// 对端按收到的第一帧到空帧计时，回应 `SpeedTestReceived`。旧设备回应 `UnsupportedVersion`。网页节点不编译。
+    #[cfg(not(target_arch = "wasm32"))]
+    SpeedTest { duration_ms: u32 },
+    /// 统一异步任务（19.31，R261）：提交一个任务，立即返回 `Job`（202 语义，`status` 为 `queued`）。
+    /// 权限复用 `svc.connect@<设备>/svc/<能力名>`；同一调用方、能力与幂等键重复提交返回原任务。网页节点不编译。
+    #[cfg(not(target_arch = "wasm32"))]
+    JobSubmit { capability: String, input: Vec<u8>, idempotency_key: Option<String>, ttl_ms: u64 },
+    /// 查询任务状态（R261）。只有任务所有者能查；回应 `Job`。
+    #[cfg(not(target_arch = "wasm32"))]
+    JobStatus { job_id: String },
+    /// 取任务结果（R261）。只有任务所有者能取；回应 `JobResult`（未完成时 `result` 为空）。
+    #[cfg(not(target_arch = "wasm32"))]
+    JobResult { job_id: String },
+    /// 取消任务（R261）。只有任务所有者能取消；回应 `Job`。
+    #[cfg(not(target_arch = "wasm32"))]
+    JobCancel { job_id: String },
+    /// 列出调用方自己的任务（R261），可按能力过滤；回应 `Jobs`。
+    #[cfg(not(target_arch = "wasm32"))]
+    JobList { capability: Option<String> },
 }
+
+/// 测速（R196）：对端接受的时长范围（毫秒）。
+pub const SPEED_TEST_MIN_MS: u32 = 1_000;
+pub const SPEED_TEST_MAX_MS: u32 = 10_000;
+/// 测速默认每个方向的秒数（省流量）。
+pub const SPEED_TEST_DEFAULT_SECS: u32 = 4;
+/// 测速每帧填充的字节数。
+pub const SPEED_TEST_CHUNK: usize = 64 * 1024;
 
 /// 推送唤醒（R136）：唤醒句柄是 32 字节随机数的十六进制（64 个字符）。
 pub const PUSH_HANDLE_LEN: usize = 64;
@@ -944,6 +974,15 @@ impl Request {
             | Request::WebSignerRemove
             | Request::ApprovalDecideWebSigned { .. } => TrafficClass::Interactive,
             Request::WebPushRegister { .. } | Request::WebPushUnregister { .. } => TrafficClass::Interactive,
+            #[cfg(not(target_arch = "wasm32"))]
+            Request::SpeedTest { .. } => TrafficClass::Bulk,
+            #[cfg(not(target_arch = "wasm32"))]
+            Request::JobSubmit { .. }
+            | Request::JobStatus { .. }
+            | Request::JobCancel { .. }
+            | Request::JobList { .. } => TrafficClass::Interactive,
+            #[cfg(not(target_arch = "wasm32"))]
+            Request::JobResult { .. } => TrafficClass::Normal,
             #[cfg(target_arch = "wasm32")]
             _ => TrafficClass::Interactive,
         }
@@ -989,6 +1028,10 @@ pub enum DriveRequest {
     Status { ws: String },
     Commit { ws: String, message: String },
     Log { ws: String },
+    /// 删掉本机的工作区登记。在存储设备上删掉后，网络里就查不到这个工作区了；内容对象不回收。
+    Delete { ws: String, force: bool },
+    /// 复制文件或目录（同一个工作区里），目标是已存在的文件时被替换，已存在的非空目录拒绝。
+    Copy { from: String, to: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1013,6 +1056,7 @@ pub enum DriveResponse {
     Synced(DriveSyncReport),
     Merged { commit: String, conflicts: Vec<String>, sync: DriveSyncReport },
     Where(DriveWhere),
+    Deleted { ws: String },
 }
 
 /// 一次同步的结果。
@@ -1336,6 +1380,18 @@ pub enum Response {
     WebSigner { enrolled: bool },
     /// 见 [`Request::WebSignPrepare`]（19.27，R172）：`challenge` 是 32 字节。
     WebSignChallenge { signed_at: Timestamp, not_after: Timestamp, challenge: Vec<u8> },
+    /// 见 [`Request::SpeedTest`]（19.30，R196）：对端收到的上传字节（不含第一帧）与从第一帧到结束帧的时长（微秒）。
+    #[cfg(not(target_arch = "wasm32"))]
+    SpeedTestReceived { bytes: u64, elapsed_us: u64 },
+    /// 见 [`Request::JobSubmit`]、[`Request::JobStatus`]、[`Request::JobCancel`]（19.31，R261）。
+    #[cfg(not(target_arch = "wasm32"))]
+    Job(nexus_core_proto::job::Job),
+    /// 见 [`Request::JobResult`]（R261）。
+    #[cfg(not(target_arch = "wasm32"))]
+    JobResult { job: nexus_core_proto::job::Job, result: Option<Vec<u8>> },
+    /// 见 [`Request::JobList`]（R261）。
+    #[cfg(not(target_arch = "wasm32"))]
+    Jobs(Vec<nexus_core_proto::job::Job>),
 }
 
 /// 网页签名挑战的用途（19.27，R172）。
@@ -1368,6 +1424,8 @@ pub enum ErrorCode {
     ApprovalDenied,
     /// 审批超时，按拒绝处理（M12.1，R95）。
     ApprovalTimeout,
+    /// 连接目标节点超时（F12②/R270）：执行通道还没建立，命令尚未开始；与 ExecResult.timed_out（命令已启动但未返回）区分。
+    ConnectTimeout,
     /// 对方给的错误码本机不认识（对方版本较新，M7.1）。永远是最后一个：新的错误码加在它前面，它从不发出去。
     #[serde(other)]
     Unknown,
@@ -1746,6 +1804,26 @@ pub enum CtlRequest {
     PushSet { endpoint: Option<String> },
     /// 推送到达（手机 App 收到 UnifiedPush 消息，测试里由命令行扮演）：核对唤醒句柄。回应 `PushWoken`。agent 不能用。
     PushWake { message: String },
+    /// 测速（R196）：对 `device`（为空时选在线、往返最小的其他设备，见 [`lowest_rtt_peer`]）各测下载、上传 `seconds` 秒
+    /// （0 为默认 [`SPEED_TEST_DEFAULT_SECS`]）。回应 `SpeedTest`。
+    #[cfg(not(target_arch = "wasm32"))]
+    SpeedTest { device: Option<String>, seconds: u32 },
+    /// 统一异步任务（R261）：提交任务。`node` 为空时提交到本机；回应 `Job`。
+    JobSubmit { node: Option<String>, capability: String, input: Vec<u8>, idempotency_key: Option<String>, ttl_ms: u64 },
+    /// 查询任务状态（R261）。回应 `Job`。
+    JobStatus { node: Option<String>, job_id: String },
+    /// 取任务结果（R261）。回应 `JobResult`。
+    JobResult { node: Option<String>, job_id: String },
+    /// 取消任务（R261）。回应 `Job`。
+    JobCancel { node: Option<String>, job_id: String },
+    /// 列出任务（R261）。回应 `Jobs`。
+    JobList { node: Option<String>, capability: Option<String> },
+    /// worker 领取一个任务（R261，仅本机）。回应 `Job`；没有任务时回应 `Ok`。
+    JobClaim { capability: String, worker: String, lease_ms: u64 },
+    /// worker 完成任务（R261，仅本机）。回应 `Job`。
+    JobComplete { job_id: String, worker: String, result: Vec<u8> },
+    /// worker 报告失败（R261，仅本机）。回应 `Job`。
+    JobFail { job_id: String, worker: String, code: String, message: String, retryable: bool },
 }
 
 /// 一台登记的签名审批设备（R137），给人看。
@@ -2038,6 +2116,51 @@ pub enum CtlResponse {
     PushStatus(PushStatus),
     /// 见 [`CtlRequest::PushWake`]（R136）：`known` 为假时这条推送不是本机发出的句柄（旧句柄或伪造），应忽略。
     PushWoken { known: bool, node: Option<String> },
+    /// 见 [`CtlRequest::SpeedTest`]（R196）。
+    #[cfg(not(target_arch = "wasm32"))]
+    SpeedTest(SpeedTestReport),
+    /// 见 [`CtlRequest::JobSubmit`] 等（R261）。
+    Job(nexus_core_proto::job::Job),
+    /// 见 [`CtlRequest::JobResult`]（R261）。
+    JobResult { job: nexus_core_proto::job::Job, result: Option<Vec<u8>> },
+    /// 见 [`CtlRequest::JobList`]（R261）。
+    Jobs(Vec<nexus_core_proto::job::Job>),
+}
+
+/// 一次测速的结果（R196）。字节数不含每个方向的第一帧，时长从第一帧到结束帧。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpeedTestReport {
+    pub device: String,
+    pub path: Option<PathKind>,
+    /// 开始前探测到的往返时间。
+    pub rtt_ms: Option<u64>,
+    pub down_bytes: u64,
+    pub down_ms: u64,
+    pub up_bytes: u64,
+    pub up_ms: u64,
+}
+
+impl SpeedTestReport {
+    pub fn down_mbps(&self) -> Option<f64> {
+        mbps(self.down_bytes, self.down_ms)
+    }
+
+    pub fn up_mbps(&self) -> Option<f64> {
+        mbps(self.up_bytes, self.up_ms)
+    }
+}
+
+/// 字节数和毫秒数算出 Mbit/s；时长为 0 时不知道。
+pub fn mbps(bytes: u64, ms: u64) -> Option<f64> {
+    (ms > 0).then(|| bytes as f64 * 8.0 / (ms as f64 * 1000.0))
+}
+
+/// 延迟与测速选哪台设备（R196）：在线、不是本机、有往返时间的设备里往返最小的；相同时按名字。
+pub fn lowest_rtt_peer(entries: &[ListEntry]) -> Option<&ListEntry> {
+    entries
+        .iter()
+        .filter(|e| !e.is_self && e.report.online && e.report.rtt_ms.is_some())
+        .min_by(|a, b| a.report.rtt_ms.cmp(&b.report.rtt_ms).then_with(|| a.report.name.cmp(&b.report.name)))
 }
 
 /// 收件箱里的一台设备（本机控制通道，R140）。

@@ -60,6 +60,9 @@ step "手机传感器（R141）" cargo test --locked --quiet -p nexus-cli --test
 step "审批与询问的推送唤醒（R136）" cargo test --locked --quiet -p nexus-cli --test push_wake
 step "分享 SSH 服务：浏览器内终端（R164）" cargo test --locked --quiet -p nexus-web-ssh -p nexus-cli --test client --test share_ssh
 step "L3 真实场景"             cargo test --quiet --test scenarios --test terminal --test agent --test ssh --test web --test anchor --test services --test proxy --test exit $FULLNODE --test drive --test drive_sync --test drive_mount --test drive_prefetch --test join_short --test recover --test root_rotate --test mcp --test versions --test session_restart --test upgrade --test open --test web_drive --test vault --test share --test web_service --test web_hardware --test network_runtime --test n3_dns_diag --test n6_http_rewrite --test approval --test web_approval --test web_desktop --test exit_policy --test adaptive_path -- real
+if [ "$(uname -s)" = Linux ]; then
+  step "Workspace 目录增量交付" cargo test --locked --quiet -p nexus-cli --test drive_delivery
+fi
 step "L3 用户手册"             python3 tools/manual_check.py
 step "L3 新旧混跑（自检）"     python3 tools/compat_check.py --old-bin target/debug/nexus
 # 需要 root、ip、tc；不满足时跳过（脚本自己说明原因）。

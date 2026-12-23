@@ -45,6 +45,7 @@ mod management_publications;
 pub mod node_management;
 mod flow_diagnostics;
 mod host_labels;
+mod jobs;
 pub use host_labels::RouteSource;
 mod managed_policy;
 pub use managed_policy::{
@@ -64,6 +65,7 @@ mod recovery;
 mod recovery_shares;
 mod service_health;
 mod share;
+mod speed_test;
 mod transit_auto;
 mod vault;
 
@@ -122,6 +124,8 @@ enum Dispatch {
     ExitDatagram { target: Target },
     DriveGet { hashes: Vec<[u8; 32]> },
     DrivePush { ws: String, head: [u8; 32], count: u32 },
+    /// 测速（R196）：已拿到本机的测速占位。
+    SpeedTest { duration: Duration, slot: speed_test::SpeedSlot },
     WebEnroll { token: [u8; 16], credential: NewCredential },
     ShareSession { name: String, size: Size, token: [u8; 16], expires_at: Timestamp },
     /// 访客经临时分享连原始 TCP 服务（R160、R161）：撤销或到期时断开，只读时过滤 VNC 输入。
@@ -360,6 +364,21 @@ enum OpenError {
     Io(io::Error),
 }
 
+/// R270 / F12②: 把打开执行通道的失败归类成 wire 错误。
+/// 连接超时（5 秒内没建立通道，命令尚未开始）单独标 `ConnectTimeout`，
+/// 与命令启动后超过 `--timeout` 未返回的 `ExecResult.timed_out` 区分开。
+fn exec_open_error(name: &str, e: OpenError) -> WireError {
+    match e {
+        OpenError::StaleRoster => internal("对方的名册始终比本机旧"),
+        OpenError::Remote(e) => e,
+        OpenError::Io(e) if e.kind() == io::ErrorKind::TimedOut => err(
+            ErrorCode::ConnectTimeout,
+            format!("连接 {name} 超时（{} 秒内未建立执行通道，命令尚未开始执行）；检查网络或中继、稍后重试", REQUEST_TIMEOUT.as_secs()),
+        ),
+        OpenError::Io(e) => err(ErrorCode::Unreachable, format!("连不上 {name}：{e}")),
+    }
+}
+
 /// 等待对端响应的上限。
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -492,7 +511,7 @@ const AUDIT_LOG_MAX: u64 = 8 << 20;
 /// 调用方和被调用方用同一个函数算，agent 签署的动作因此与被调用方判定的动作一致。
 fn required_action(body: &Request, node: &str) -> Result<Option<Action>, WireError> {
     let (capability, session) = match body {
-        Request::NodeInfo | Request::NodeProfile => ("node.info", None),
+        Request::NodeInfo | Request::NodeProfile | Request::SpeedTest { .. } => ("node.info", None),
         Request::EnrollmentApproverInbox | Request::EnrollmentApproverDecide(_) => return Err(err(ErrorCode::Denied, "手机入网审批使用独立的设备授权")),
         Request::Managed(_) => return Err(err(ErrorCode::Denied, "设备管理只允许设备身份和本机专门授权")),
         Request::RosterSync => ("roster.sync", None),
@@ -539,6 +558,16 @@ fn required_action(body: &Request, node: &str) -> Result<Option<Action>, WireErr
             }));
         }
         Request::SvcGroups => ("node.info", None),
+        Request::JobSubmit { capability, .. } => {
+            if !valid_segment(capability) {
+                return Err(err(ErrorCode::InvalidInput, format!("能力名 {capability:?} 不合法：只能用字母、数字、- 和 _")));
+            }
+            return Ok(Some(Action {
+                capability: Capability::parse("svc.connect").expect("内置能力名合法"),
+                resource: ResourcePath::parse(&format!("{node}/svc/{capability}")).map_err(|_| internal("本机不在名册里"))?,
+            }));
+        }
+        Request::JobStatus { .. } | Request::JobResult { .. } | Request::JobCancel { .. } | Request::JobList { .. } => ("node.info", None),
         Request::SvcGroupConnect { name, .. } | Request::SvcGroupDatagram { name, .. } => {
             return port_groups::group_action(name, node).map(Some);
         }
@@ -778,6 +807,8 @@ pub struct Node<T, S: System> {
     service_health: service_health::HealthState,
     /// 本机是否开放出口（M3.3）。
     exit_enabled: Cell<bool>,
+    /// 正在服务一次测速（R196）：同时只服务一次。
+    speed_test_busy: Rc<Cell<bool>>,
     /// 本机的路由规则（M3.2）。
     routes: RefCell<RouteTable>,
     /// 未命中显式路由规则时的默认公网出站（R142）。
@@ -845,6 +876,8 @@ pub struct Node<T, S: System> {
     host_labels: RefCell<host_labels::HostLabels>,
     /// 恢复码门限分片（R162）：放片请求与收集会话，只在内存里。
     recovery_shares: RefCell<recovery_shares::SharesState>,
+    /// 统一异步任务（R261）：任务簿，持久化在数据目录。
+    jobs: RefCell<jobs::JobStore>,
 }
 
 impl<T: Transport, S: System> Node<T, S> {
@@ -904,6 +937,7 @@ impl<T: Transport, S: System> Node<T, S> {
         let management_access = RefCell::new(node_management::ManagementAccess::load(&system)?);
         let managed_observations = managed_observations::ManagedObservations::new(&system);
         let management_publications = RefCell::new(management_publications::ManagementPublications::load(&system)?);
+        let jobs = RefCell::new(jobs::JobStore::load(&system)?);
         let mut flow_salt = [0; 32];
         system.random(&mut flow_salt);
         let mut policy_epoch = [0; 16];
@@ -937,6 +971,7 @@ impl<T: Transport, S: System> Node<T, S> {
             managed_policy: RefCell::new(managed_policy),
             managed_policy_flows: RefCell::default(),
             exit_enabled: Cell::new(exit_enabled),
+            speed_test_busy: Rc::default(),
             proxy_tx,
             proxy_rx: RefCell::new(Some(proxy_rx)),
             tun: RefCell::new(None),
@@ -973,6 +1008,7 @@ impl<T: Transport, S: System> Node<T, S> {
             push_tx,
             push_rx: RefCell::new(Some(push_rx)),
             recovery_shares: RefCell::default(),
+            jobs,
         })
     }
 
@@ -1322,6 +1358,7 @@ impl<T: Transport, S: System> Node<T, S> {
             Dispatch::ExitDatagram { target } => return self.serve_exit_datagram(stream, target).await,
             Dispatch::DriveGet { hashes } => return self.serve_drive_get(stream, hashes).await,
             Dispatch::DrivePush { ws, head, count } => return self.serve_drive_push(stream, ws, head, count).await,
+            Dispatch::SpeedTest { duration, slot } => return self.serve_speed_test(stream, duration, slot).await,
             Dispatch::WebEnroll { token, credential } => match self.web_enroll_finish(token, credential).await {
                 Ok(label) => Response::WebEnrolled { label },
                 Err(e) => Response::Error(e),
@@ -1574,10 +1611,21 @@ impl<T: Transport, S: System> Node<T, S> {
                     }
                 }
             }
+            Request::SpeedTest { duration_ms } => match speed_test::SpeedSlot::take(&self.speed_test_busy) {
+                Some(slot) => return Dispatch::SpeedTest { duration: speed_test::clamp_duration(duration_ms), slot },
+                None => Response::Error(err(ErrorCode::InvalidState, format!("{me} 正在进行另一次测速，请稍后再试"))),
+            },
             Request::SessionKill { name } => match self.session_kill(&name) {
                 Ok(()) => Response::Ok,
                 Err(e) => Response::Error(e),
             },
+            Request::JobSubmit { capability, input, idempotency_key, ttl_ms } => {
+                self.job_rpc_submit(peer, &header.principal, &roster, capability, input, idempotency_key, ttl_ms)
+            }
+            Request::JobStatus { job_id } => self.job_rpc_status(peer, &header.principal, &roster, &job_id),
+            Request::JobResult { job_id } => self.job_rpc_result(peer, &header.principal, &roster, &job_id),
+            Request::JobCancel { job_id } => self.job_rpc_cancel(peer, &header.principal, &roster, &job_id),
+            Request::JobList { capability } => self.job_rpc_list(peer, &header.principal, &roster, capability),
             _ => Response::Roster {
                 roster: (mine > header.roster_version).then(|| self.trust.borrow().roster.clone()).flatten(),
                 addrs: self.addr_hints(),
@@ -1739,6 +1787,8 @@ impl<T: Transport, S: System> Node<T, S> {
         body: Request,
     ) -> io::Result<(Response, Option<nexus_core_proto::PathKind>)> {
         // 建连和发送有自己的时限；等回应的时限由调用方定（agent 的请求可能要等审批，M12.1）。
+        // R253：失败时若连接已被新连接取代，或淘汰掉这条（可能已僵尸的）缓存连接，
+        // 就重新拨号重试一次；新拨连接再失败则如实报错，不无限重试。
         for retry_on_replace in [proto == Proto::Rpc, false] {
             let conn = tokio::time::timeout(REQUEST_TIMEOUT, self.transport.connect(to, proto))
                 .await
@@ -1753,14 +1803,14 @@ impl<T: Transport, S: System> Node<T, S> {
             };
             let mut stream = match tokio::time::timeout(REQUEST_TIMEOUT, send).await {
                 Ok(Ok(stream)) => stream,
-                Ok(Err(_)) if retry_on_replace && self.transport.connection_replaced(to, &conn) => continue,
+                Ok(Err(_)) if retry_on_replace && (self.transport.connection_replaced(to, &conn) || self.transport.evict_connection(to, &conn)) => continue,
                 Ok(Err(e)) => return Err(e),
-                Err(_) if retry_on_replace && self.transport.connection_replaced(to, &conn) => continue,
+                Err(_) if retry_on_replace && (self.transport.connection_replaced(to, &conn) || self.transport.evict_connection(to, &conn)) => continue,
                 Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "超时")),
             };
             let resp = match read_response(&mut stream).await {
                 Ok(resp) => resp,
-                Err(_) if retry_on_replace && self.transport.connection_replaced(to, &conn) => continue,
+                Err(_) if retry_on_replace && (self.transport.connection_replaced(to, &conn) || self.transport.evict_connection(to, &conn)) => continue,
                 Err(e) => return Err(e),
             };
             drain(&mut stream).await;
@@ -1882,6 +1932,18 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::SensorSet { kind, enabled, agents } => self.ctl_sensor_set(kind, enabled, agents),
             CtlRequest::SensorHostPoll { available } => Ok(self.ctl_sensor_host_poll(available)),
             CtlRequest::SensorHostFulfil { id, result } => self.ctl_sensor_host_fulfil(&id, result),
+            CtlRequest::JobSubmit { node, capability, input, idempotency_key, ttl_ms } => {
+                Box::pin(self.ctl_job_submit(agent_ref, node, capability, input, idempotency_key, ttl_ms)).await
+            }
+            CtlRequest::JobStatus { node, job_id } => Box::pin(self.ctl_job_status(agent_ref, node, job_id)).await,
+            CtlRequest::JobResult { node, job_id } => Box::pin(self.ctl_job_result(agent_ref, node, job_id)).await,
+            CtlRequest::JobCancel { node, job_id } => Box::pin(self.ctl_job_cancel(agent_ref, node, job_id)).await,
+            CtlRequest::JobList { node, capability } => Box::pin(self.ctl_job_list(agent_ref, node, capability)).await,
+            CtlRequest::JobClaim { capability, worker, lease_ms } => self.ctl_job_claim(capability, worker, lease_ms),
+            CtlRequest::JobComplete { job_id, worker, result } => self.ctl_job_complete(job_id, worker, result),
+            CtlRequest::JobFail { job_id, worker, code, message, retryable } => {
+                self.ctl_job_fail(job_id, worker, code, message, retryable)
+            }
             CtlRequest::PushStatus => Ok(CtlResponse::PushStatus(self.push_status())),
             CtlRequest::PushSet { endpoint } => Box::pin(self.ctl_push_set(endpoint)).await,
             CtlRequest::PushWake { message } => Ok(self.ctl_push_wake(&message)),
@@ -2118,6 +2180,7 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::NodeProfile => Ok(CtlResponse::NodeProfile(self.node_profile())),
             CtlRequest::HostGroupSet { label } => self.ctl_host_group_set(label),
             CtlRequest::LocalNetwork => Ok(CtlResponse::LocalNetwork(self.local_network())),
+            CtlRequest::SpeedTest { device, seconds } => Box::pin(self.ctl_speed_test(device.as_deref(), seconds, agent_ref)).await,
             CtlRequest::DnsProbe { name, full_capture } => self
                 .dns_probe(&name, full_capture, DNS_PROBE_TIMEOUT)
                 .await
@@ -2224,6 +2287,9 @@ impl<T: Transport, S: System> Node<T, S> {
                 | CtlRequest::PushStatus
                 | CtlRequest::PushSet { .. }
                 | CtlRequest::PushWake { .. }
+                | CtlRequest::JobClaim { .. }
+                | CtlRequest::JobComplete { .. }
+                | CtlRequest::JobFail { .. }
         );
         if admin {
             return Err(err(ErrorCode::Denied, "agent 不能执行管理操作"));
@@ -2664,9 +2730,7 @@ impl<T: Transport, S: System> Node<T, S> {
                     reason = None;
                     continue;
                 }
-                Err(OpenError::StaleRoster) => internal("对方的名册始终比本机旧"),
-                Err(OpenError::Remote(e)) => e,
-                Err(OpenError::Io(e)) => err(ErrorCode::Unreachable, format!("连不上 {}：{e}", device.name)),
+                Err(e) => exec_open_error(&device.name, e),
             };
             let _ = server.tx.send(CtlResponse::Error(failure)).await;
             return;
@@ -5024,17 +5088,26 @@ impl<T: Transport, S: System> Node<T, S> {
         rotations.push((signed_rotation.clone(), signed_roster.clone()));
         // Vault 条目按「根密钥 × 设备密钥」加密：先在内存里重新加密好，和新根一起落盘。
         let vault = self.vault_resealed(&old_root, &new_root)?;
+        // 连接配置由根签名：内容原样以新根重签，和新根一起落盘（R126）。
+        // 不重签的话换根后旧签名失效，全网静默回落默认策略，显式 disabled/deny 会被翻转。
+        let connectivity = self.resign_connectivity_for_rotation(&old_root, &new_root, signed_roster.roster.version)?;
         let persist = || -> io::Result<()> {
             save(&self.system, KEY_ROOT_KEY, &new_seed)?;
             save(&self.system, KEY_ROOT_PUB, &new_pub)?;
             save(&self.system, KEY_ROSTER, &signed_roster)?;
             save(&self.system, KEY_ROTATIONS, &rotations)?;
             save(&self.system, vault::KEY_VAULT, &vault)?;
+            if let Some(config) = &connectivity {
+                save(&self.system, connectivity::KEY_CONNECTIVITY, config)?;
+            }
             self.recovery_record(new_pub, nexus_wire::RecoveryCheck::Unconfirmed, Some(self.system.now()))?;
             Ok(())
         };
         persist().map_err(internal)?;
         *self.vault.borrow_mut() = vault;
+        if let Some(config) = &connectivity {
+            self.connectivity.borrow_mut().config = Some(config.clone());
+        }
         {
             let mut t = self.trust.borrow_mut();
             t.root = Some(new_pub);
@@ -5044,7 +5117,16 @@ impl<T: Transport, S: System> Node<T, S> {
         }
         self.roster_epoch.send_modify(|v| *v += 1);
         drop(_write);
+        if connectivity.is_some() {
+            self.apply_connectivity().await;
+        }
+        // 先广播名册（节点先认新根），再广播新根重签的连接配置；
+        // push_roster 本身也会在名册后跟推配置，这里再推一次补上那次的静默失败。
+        // 离线节点上线时经名册补推与 ConfigSync 轮询拿到新配置。
         let (pushed, unreachable) = self.broadcast_roster(None).await;
+        if connectivity.is_some() {
+            let _ = self.broadcast_connectivity().await;
+        }
         self.vault_repush_all(&unreachable).await;
         Ok(nexus_wire::RootRotateReport {
             old_root: old_pub,
@@ -5131,7 +5213,13 @@ impl<T: Transport, S: System> Node<T, S> {
     async fn probe(&self, device: &Device) -> Result<StatusReport, WireError> {
         let started = self.system.now();
         // 探测总是以本机设备的身份进行；agent 能看到什么，由调用方按授权过滤。
-        let reply = tokio::time::timeout(REQUEST_TIMEOUT, self.request(device, Request::NodeInfo, None)).await;
+        // R253：探针超时先淘汰缓存连接再重探一次——超时可能只是缓存连接已僵尸
+        // （路径黑洞但未被空闲超时关闭），直接判离线会让后续探针反复复用它横跳。
+        // 淘汰只影响后续取连接，不关闭连接本身，在途流不受影响。
+        let mut reply = tokio::time::timeout(REQUEST_TIMEOUT, self.request(device, Request::NodeInfo, None)).await;
+        if reply.is_err() && self.transport.evict_cached_connection(device.node_id) {
+            reply = tokio::time::timeout(REQUEST_TIMEOUT, self.request(device, Request::NodeInfo, None)).await;
+        }
         let rtt_ms = self.system.now().millis_since(started);
         // 节点自述的补充（R148）：在线时在已建好的连接上再问一次（不计入往返时间），只等一个按往返时间算的短超时：
         // 旧版本立即回应「不认识」，慢的对方最多拖 PROFILE_TIMEOUT_MAX，都当作没有上报。
@@ -5943,5 +6031,24 @@ fn sanitize_error_echo(raw: &str) -> String {
         format!("{prefix}…")
     } else {
         escaped
+    }
+}
+
+#[cfg(test)]
+mod exec_open_error_tests {
+    // covers: R270
+    use super::*;
+
+    #[test]
+    fn open_timeout_is_connect_timeout_not_unreachable() {
+        let e = exec_open_error("home", OpenError::Io(io::Error::new(io::ErrorKind::TimedOut, "超时")));
+        assert_eq!(e.code, ErrorCode::ConnectTimeout);
+        assert!(e.message.contains("命令尚未开始执行"), "{}", e.message);
+
+        let e = exec_open_error("home", OpenError::Io(io::Error::new(io::ErrorKind::ConnectionRefused, "拒绝")));
+        assert_eq!(e.code, ErrorCode::Unreachable);
+
+        let e = exec_open_error("home", OpenError::Remote(WireError::new(ErrorCode::Denied, "不行")));
+        assert_eq!(e.code, ErrorCode::Denied);
     }
 }

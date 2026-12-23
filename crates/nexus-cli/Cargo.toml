@@ -62,6 +62,8 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["e
 # 挂载（M4.3）：只在 Linux 上。纯 Rust，挂载时调用系统的 fusermount3。
 [target.'cfg(target_os = "linux")'.dependencies]
 fuser = { version = "0.15", default-features = false }
+tempfile.workspace = true
+rustix = { version = "1", features = ["fs"] }
 libc = "0.2"
 ring = "0.17"
 nix = { workspace = true, features = ["sched"] }

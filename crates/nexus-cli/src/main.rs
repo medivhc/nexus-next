@@ -1,5 +1,5 @@
 use nexus_cli::daemon::{self, parse_tun_net, transport_config};
-use nexus_cli::{load_agent, parse, run_client, ssh, ssh_args, ssh_fail, Cli, Cmd, Sink, EXIT_INTERNAL, EXIT_USAGE};
+use nexus_cli::{load_agent, parse, run_client, ssh, ssh_args, ssh_fail, Cli, Cmd, RouteCmd, Sink, EXIT_INTERNAL, EXIT_USAGE};
 use nexus_fabric_iroh::Relay;
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
@@ -67,7 +67,7 @@ fn main() {
         match &cli.cmd {
             Cmd::Daemon {
                 action: _,
-                name, local_only, preflight, relay, relay_only, allow_virtual_direct, no_discovery, rendezvous, serve_relay, relay_bind, transit_udp, transit_udp_public, gateway,
+                name, local_only, preflight, relay, relay_only, egress_proxy, allow_virtual_direct, no_discovery, rendezvous, serve_relay, relay_bind, transit_udp, transit_udp_public, gateway,
                 no_scheduling, agent_socket, proxy, tun, tun_net, host_group, anchor: anchor_args,
                 #[cfg(target_os = "linux")]
                 managed_services,
@@ -130,6 +130,15 @@ fn main() {
                     config.direct = false;
                 }
                 config.allow_virtual_direct = *allow_virtual_direct;
+                if let Some(spec) = egress_proxy.as_deref() {
+                    match nexus_fabric_iroh::EgressProxy::parse(spec) {
+                        Ok(parsed) => config.egress_proxy = parsed,
+                        Err(e) => {
+                            Terminal.err(format!("{}\n", serde_json::json!({ "error": "invalid_input", "message": format!("--egress-proxy {e}") })).as_bytes());
+                            return nexus_cli::EXIT_INVALID_INPUT;
+                        }
+                    }
+                }
                 config.scheduling = !*no_scheduling;
                 let mut extra_rendezvous = Vec::new();
                 match daemon::parse_rendezvous(rendezvous) {
@@ -145,6 +154,7 @@ fn main() {
                 }
                 // 成员中继（R129）、LAN Gateway（R135）。
                 let serve_relay = if *serve_relay {
+                    let relay_bind = relay_bind.as_deref().unwrap_or("0.0.0.0:3340");
                     match relay_bind.parse::<std::net::SocketAddr>() {
                         Ok(a) => Some(a),
                         Err(_) => {
@@ -180,7 +190,7 @@ fn main() {
                         Err(code) => return code,
                     }
                 }
-                let mesh = daemon::MeshOptions { extra_rendezvous, serve_relay, gateway: *gateway, transit_udp, transit_udp_fallback, transit_udp_public: udp_public };
+                let mesh = daemon::MeshOptions { extra_rendezvous, serve_relay, serve_relay_fallback: relay_bind.is_none(), gateway: *gateway, transit_udp, transit_udp_fallback, transit_udp_public: udp_public };
                 // 锚点：先起中继和页面，本机也用自己的中继。
                 let _anchor = if anchor_args.enabled() {
                     if let Err(e) = std::fs::create_dir_all(&data_dir) {
@@ -267,21 +277,50 @@ fn main() {
             Cmd::Discovery { cmd: nexus_cli::enrollment::DiscoveryCmd::Serve { listen, mode } } => {
                 nexus_cli::enrollment::run_discovery_serve(&mut Terminal, listen, mode).await
             }
+            Cmd::Route { cmd: RouteCmd::Optimize { apply, json } } => {
+                let ctl = UnixCtl::new(&data_dir, agent.clone()).with_reason(cli.reason.clone());
+                nexus_cli::route_optimize_cli::run_route_optimize(&ctl, *apply, *json, &mut Terminal).await
+            }
+            Cmd::Route { cmd: RouteCmd::Explain { target, deep: true, json, .. } } => {
+                let ctl = UnixCtl::new(&data_dir, agent.clone()).with_reason(cli.reason.clone());
+                nexus_cli::deep_explain_cli::run_deep_explain_main(&data_dir, &ctl, target, *json, &mut Terminal).await
+            }
             Cmd::ProxyEngine { cmd } => nexus_cli::run_proxy_engine(&data_dir, cmd, &mut Terminal).await,
-            Cmd::SshConfig => {
+            Cmd::Policy { cmd: nexus_cli::PolicyCmd::Validate { file, json } } => {
+                nexus_cli::policy_validate::run_file(file, *json, &mut Terminal)
+            }
+            Cmd::SshConfig { install } => {
                 let exe = std::env::current_exe().unwrap_or_else(|_| "nexus".into());
                 let dir = std::fs::canonicalize(&data_dir).unwrap_or(data_dir.clone());
-                print!(
-                    "\n# Nexus：ssh <设备名>.nexus（由 nexus ssh-config 生成）\n\
-                     Host *.nexus\n\
-                     \x20   ProxyCommand \"{exe}\" --data-dir \"{dir}\" ssh-proxy %h\n\
-                     \x20   UserKnownHostsFile \"{dir}/ssh_known_hosts\"\n\
-                     \x20   StrictHostKeyChecking accept-new\n\
-                     \x20   LogLevel ERROR\n",
-                    exe = exe.display(),
-                    dir = dir.display(),
-                );
-                0
+                let block = nexus_cli::ssh_config_block(&exe, &dir);
+                if !install {
+                    print!("{block}");
+                    0
+                } else {
+                    match nexus_cli::ssh_config_path() {
+                        None => {
+                            eprintln!("找不到 HOME/USERPROFILE，无法定位 ~/.ssh/config");
+                            1
+                        }
+                        Some(path) => match nexus_cli::install_ssh_config_at(&path, &block) {
+                            Ok((true, backup)) => {
+                                println!("已写入 {}", path.display());
+                                if let Some(b) = backup {
+                                    println!("原文件已备份到 {}", b.display());
+                                }
+                                0
+                            }
+                            Ok((false, _)) => {
+                                println!("{} 已包含 Nexus 配置，未改动", path.display());
+                                0
+                            }
+                            Err(e) => {
+                                eprintln!("写入 {} 失败：{e}", path.display());
+                                1
+                            }
+                        },
+                    }
+                }
             }
             #[cfg(target_os = "linux")]
             Cmd::Drive { cmd: nexus_cli::drive::DriveCmd::Mount { path, dir, record } } => {

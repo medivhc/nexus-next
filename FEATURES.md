@@ -3,13 +3,15 @@
 本文档只描述系统对外可观察的行为，不描述实现方式。每条需求有一个稳定的编号，
 测试用 `covers` 标注它验证了哪些编号，`tools/check.py` 检查两者是否对得上。
 
-范围：阶段 0–5（节点与设备、终端、agent、网页节点、统一网络、文件、多路径），以及之后的易用性改进（M6）、日常可用（M7）、网页节点补齐（M8：网页里浏览工作区、打开网页服务、硬件能力）、分享与凭据（M9：临时分享、Vault）、根密钥轮换与完整 MCP（M10）、远程桌面（M11.1）、Android 应用内加入（M11.2）、macOS / Windows 版本（M11.3）、多路径补齐（M11.4）和零散的已知限制（M11.5），跨设备随需审批（M12，R95–R99；M12.1 命令行、M12.2 网页、M12.3 Android 已实现；M12.4 审批补齐与 Vault 注入进程，R116–R118），网页服务里的 WebSocket 和流式回应（M13.1，R114、R115），网络运行时的日常替代与省电（N1、N2，R100–R104），DNS 改写、连接记录、HTTP 调试与选路（N3、N5、N6，R105–R110），经 SOCKS5 转发 UDP 和 Android 按应用选择出口（R111、R112），Product V1 的服务健康、单流归因与跨平台管理（R119–R121），设备审批入网与官方兼容/自建发现服务（R122–R123），跨平台节点管理与策略下发（R124–R125），连通性韧性：中继网格、Peer Transit、LAN Gateway 与连通性诊断（R126–R135），本地代理引擎与 Android 后台保活引导（R142–R143），以及实测需求补齐（R144–R149：恢复码抄写校验与恢复就绪、daemon 保活安装、Android VPN 真实状态与自动恢复、同机归属与能力标签、本机网段自检；R150–R151：应用 × 域名/地址段交叉规则与遮蔽审计；R152–R154：远程单条规则快捷命令、Android 策略到达提示、启动参数可观测；R155–R156：Android DNS 解析探测、管理界面终端标签；R157–R158：管理界面补齐规则编辑/Vault/网络参数、无头 `nexus ui`；R159：设备级 `.internal` 多端口服务组；R160–R161：临时分享原始 TCP 服务的浏览器 VNC 与命令行访客；R162：恢复码门限分片），管理端七大分区导航与总览（R163），临时分享 SSH 服务的浏览器内端到端终端（R164），管理界面的恢复码门限分片卡片（R165），Android 应用以访客身份打开临时分享链接（R166），Android 应用分流的读取应用列表受限修复与「一个应用一种走法」（R167、R168），桌面管理界面的应用分流与本机 SOCKS5 上游测试（R175、R177），手机 Agent 增强（R136–R141；其中 R137–R138 本人签名审批与 Vault 签名释放、R139 `ask_human` 结构化询问、R140 agent 收件箱、R141 手机传感器、R136 推送唤醒（UnifiedPush）已实现），连接诊断日志与手机日志导出（R174），入网可选中继并测速（R180），手机离开当前网络并换名字重新加入（R181），自动优先用网络自有的中继作 home（R182），经中继的连接超过 EasyTier：转接 UDP 数据面、自动转接、抗随机丢包与对照测量（R183–R186），Android 通知栏显示本地代理引擎当前节点（R187），所有节点默认开启转接（R188），中继优先级分档决定 home relay（R191），管理界面发布本机端口入口在设备页直接可达（R192），离线设备显示最后在线时间（R193），设备列表排序（R194），转接凭证时钟容差（R195），共 195 条需求，全部已实现。R113 没有使用。状态注明对应的里程碑。
+范围：阶段 0–5（节点与设备、终端、agent、网页节点、统一网络、文件、多路径），以及之后的易用性改进（M6）、日常可用（M7）、网页节点补齐（M8：网页里浏览工作区、打开网页服务、硬件能力）、分享与凭据（M9：临时分享、Vault）、根密钥轮换与完整 MCP（M10）、远程桌面（M11.1）、Android 应用内加入（M11.2）、macOS / Windows 版本（M11.3）、多路径补齐（M11.4）和零散的已知限制（M11.5），跨设备随需审批（M12，R95–R99；M12.1 命令行、M12.2 网页、M12.3 Android 已实现；M12.4 审批补齐与 Vault 注入进程，R116–R118），网页服务里的 WebSocket 和流式回应（M13.1，R114、R115），网络运行时的日常替代与省电（N1、N2，R100–R104），DNS 改写、连接记录、HTTP 调试与选路（N3、N5、N6，R105–R110），经 SOCKS5 转发 UDP 和 Android 按应用选择出口（R111、R112），Product V1 的服务健康、单流归因与跨平台管理（R119–R121），设备审批入网与官方兼容/自建发现服务（R122–R123），跨平台节点管理与策略下发（R124–R125），连通性韧性：中继网格、Peer Transit、LAN Gateway 与连通性诊断（R126–R135），本地代理引擎与 Android 后台保活引导（R142–R143），以及实测需求补齐（R144–R149：恢复码抄写校验与恢复就绪、daemon 保活安装、Android VPN 真实状态与自动恢复、同机归属与能力标签、本机网段自检；R150–R151：应用 × 域名/地址段交叉规则与遮蔽审计；R152–R154：远程单条规则快捷命令、Android 策略到达提示、启动参数可观测；R155–R156：Android DNS 解析探测、管理界面终端标签；R157–R158：管理界面补齐规则编辑/Vault/网络参数、无头 `nexus ui`；R159：设备级 `.internal` 多端口服务组；R160–R161：临时分享原始 TCP 服务的浏览器 VNC 与命令行访客；R162：恢复码门限分片），管理端七大分区导航与总览（R163），临时分享 SSH 服务的浏览器内端到端终端（R164），管理界面的恢复码门限分片卡片（R165），Android 应用以访客身份打开临时分享链接（R166），Android 应用分流的读取应用列表受限修复与「一个应用一种走法」（R167、R168），桌面管理界面的应用分流与本机 SOCKS5 上游测试（R175、R177），手机 Agent 增强（R136–R141；其中 R137–R138 本人签名审批与 Vault 签名释放、R139 `ask_human` 结构化询问、R140 agent 收件箱、R141 手机传感器、R136 推送唤醒（UnifiedPush）已实现），连接诊断日志与手机日志导出（R174），入网可选中继并测速（R180），手机离开当前网络并换名字重新加入（R181），自动优先用网络自有的中继作 home（R182），经中继的连接超过 EasyTier：转接 UDP 数据面、自动转接、抗随机丢包与对照测量（R183–R186），Android 通知栏显示本地代理引擎当前节点（R187），所有节点默认开启转接（R188），中继优先级分档决定 home relay（R191），管理界面发布本机端口入口在设备页直接可达（R192），离线设备显示最后在线时间（R193），设备列表排序（R194），转接凭证时钟容差（R195），Android 首页实测延迟与一键测吞吐（R196），常驻程序上次怎么结束与重启后恢复了什么（R250），Android 下拉快捷开关（R251），Android 打开 HTTP 服务映射到本机回环端口（R209），路径层自动最低延迟选路（R252），peer 横跳自激振荡修复（R253），出站代理参数收拢全部出站连接（R197），探针不隔离已连接的 home relay（R254），规则集等价精简建议与应用（R255），`nexus exec --script` 脚本文件透传执行（R256），`nexus status --all` 全网健康一屏（R257），工作区改名、复制、建目录与可执行位的命令行入口（R258），工作区删除与「存储设备上已经没有这个工作区」的区分（R259），两段决策的统一诊断（R260），统一异步任务：提交/查询/结果/取消/列表与本地 worker（R261），共 210 条需求，全部已实现。R113 没有使用。状态注明对应的里程碑。
+
+
 用法见 `docs/manual.md`，各里程碑的功能点见 `docs/feature-points/`。
 
 ## 需求追踪入口（2026-12-02）
 
 - **[完整需求矩阵](docs/requirements-matrix.md)**：逐 R 编号关联 Issue、PR 和验收限制；本文件每条 `- 状态：` 是唯一权威实现状态，矩阵不得独立变更其定义。
-- 本交付实现 **195 条需求**。Product V1 的 R119–R121 在 [PR #65](https://github.com/medivhc/nexus-next/pull/65) 合入 `main`，各环境结果见 [验收记录](docs/feature-points/Product-v1-acceptance.md)；R122–R123 设计见 [PR #66](https://github.com/medivhc/nexus-next/pull/66)，实现与验收已在 [PR #67](https://github.com/medivhc/nexus-next/pull/67) 合入 `main@c150f07`（官方生产托管发现服务尚未部署，验收基于官方兼容模拟实例与自建发现实例）；R124–R125 在 [PR #71](https://github.com/medivhc/nexus-next/pull/71) 合入；R126–R135（连通性韧性）见 [PR #72 设计](docs/design-relay-mesh.md) 与 [功能点与验收](docs/feature-points/relay-mesh.md)；R142–R143 本地代理引擎（精简 `clash-rs`）与 Android 后台保活引导见 [需求与验收](docs/feature-points/local-proxy-engine.md)（实体手机 8h Doze/OEM 后台保活仍为 `BLOCKED(real-device)`）；R147 Android VPN 真实连接状态与断线自动恢复见 [需求与验收](docs/feature-points/android-vpn-state.md)（Android 外壳接线 `NOT_RUN`，真机 `BLOCKED(real-device)`）。- 本交付实现 **195 条需求**。
+- 本交付实现 **208 条需求**。Product V1 的 R119–R121 在 [PR #65](https://github.com/medivhc/nexus-next/pull/65) 合入 `main`，各环境结果见 [验收记录](docs/feature-points/Product-v1-acceptance.md)；R122–R123 设计见 [PR #66](https://github.com/medivhc/nexus-next/pull/66)，实现与验收已在 [PR #67](https://github.com/medivhc/nexus-next/pull/67) 合入 `main@c150f07`（官方生产托管发现服务尚未部署，验收基于官方兼容模拟实例与自建发现实例）；R124–R125 在 [PR #71](https://github.com/medivhc/nexus-next/pull/71) 合入；R126–R135（连通性韧性）见 [PR #72 设计](docs/design-relay-mesh.md) 与 [功能点与验收](docs/feature-points/relay-mesh.md)；R142–R143 本地代理引擎（精简 `clash-rs`）与 Android 后台保活引导见 [需求与验收](docs/feature-points/local-proxy-engine.md)（实体手机 8h Doze/OEM 后台保活仍为 `BLOCKED(real-device)`）；R147 Android VPN 真实连接状态与断线自动恢复见 [需求与验收](docs/feature-points/android-vpn-state.md)（Android 外壳接线 `NOT_RUN`，真机 `BLOCKED(real-device)`）。R258 改名、复制、建目录与可执行位见 [需求与验收](docs/feature-points/drive-file-ops.md)。- 本交付实现 **208 条需求**。
 - **已有自动化基线**：[#46](https://github.com/medivhc/nexus-next/pull/46) 的 Android AOSP 模拟器双 App/切网回归已于 2026-11-29 合入；[#47](https://github.com/medivhc/nexus-next/issues/47) 跟踪出口与自适应选路安全测试；后续优先复用 sim、Linux netns、redroid、AOSP、CI runner 及可选 VPS。
 - **下一阶段开发与验收**：Product V1 的服务级测量、连接归因与统一 UI 见 [开发方案](docs/feature-points/Product-v1-diagnostics.md) / [#62](https://github.com/medivhc/nexus-next/issues/62)；设备审批入网与发现服务见 [规格与验收](docs/feature-points/device-enrollment-discovery.md) / [PR #67](https://github.com/medivhc/nexus-next/pull/67)；本期仅将可复现的模拟器、redroid、netns、容器、CI runner 和可选 VPS 测试作为完成门槛，不安排实体设备测试。
 - 新需求先注册 R 编号与验收行为，再关联开发 Issue、PR 和执行证据；不要仅凭 Issue 关闭或 PR 合并推断全量验收通过。
@@ -69,7 +71,7 @@
 ### R126 根签名的连接配置
 - 状态：已实现（relay-mesh P1）
 - 中继候选、碰头服务候选和转接策略组成一份带递增版本号的连接配置，由网络根密钥签名，只能在管理设备上修改；管理设备修改后推送给在线设备；已入网设备有界轮询名册内在线成员补拉根签名配置，不要求原签发者在线。成员只能转交，不能签发。
-- 设备只接受本网络根签名、版本号严格更大的配置；伪造、过期、回退版本一律拒绝，不改变本机已在使用的配置。观察到同一根、同一修订号包含不同有效配置时不选任一冲突候选，等待更高有效修订。配置不改变设备身份、名册成员关系和任何授权。
+- 设备只接受本网络根签名、版本号严格更大的配置；伪造、过期、回退版本一律拒绝，不改变本机已在使用的配置。观察到同一根、同一修订号包含不同有效配置时不选任一冲突候选，等待更高有效修订。配置不改变设备身份、名册成员关系和任何授权。根轮换时连接配置内容保留并以新根重签下发（修订号严格递增），显式转接策略不回落默认。
 - 验收：管理设备 `relay add`/`rm` 后成员看到同一份配置；成员修改得到“只有管理设备能修改”；单元测试覆盖签名、篡改、回退。
 
 ### R127 中继候选池与故障切换
@@ -232,7 +234,7 @@
 
 ### R75 根密钥轮换
 - 状态：已实现（M10.1）
-- 恢复码或管理设备泄露时，在管理设备上执行 `nexus rotate-root` 即可用旧根与新根的双重签名平滑轮换网络根密钥并给出新恢复码，不需要重建网络或重新加入设备；轮换后旧恢复码和旧根签发的 agent 凭据立即失效，离线设备恢复通信时自动同步新根。
+- 恢复码或管理设备泄露时，在管理设备上执行 `nexus rotate-root` 即可用旧根与新根的双重签名平滑轮换网络根密钥并给出新恢复码，不需要重建网络或重新加入设备；轮换后旧恢复码和旧根签发的 agent 凭据立即失效，离线设备恢复通信时自动同步新根。连接配置（R126）内容在轮换时保留并以新根重签下发，不回落默认策略；没有连接配置时不凭空签发。
 
 ### R65 新旧版本互通
 - 状态：已实现（M7.1；GitHub 的 CI 用同一主版本的上一个发布实测混跑）
@@ -1155,9 +1157,175 @@
 - 状态：已实现（待真机验收。未改线上协议，凭证格式不变，只改校验。`nexus-core-proto` 单测 `transit_capability_tolerates_issuer_clock_ahead_within_leeway` 以虚拟时间覆盖亚秒/数秒偏移、容差边界与过期边界，沙盒 `cargo test -p nexus-core-proto` 96/96、`cargo clippy -p nexus-core-proto --all-targets` 无警告、`python3 tools/check.py` 195/195 与 `--self-test` 均 `PASS`；真机 `NOT_RUN`。见 [需求与验收](docs/feature-points/transit-clock-leeway.md)）
 - 转接凭证由转接节点签发、发起方校验；两台机器时钟可以差一点。`issued_at` 在发起方看来最多在未来 30 秒内时，凭证照常接受，不再报「转接凭证尚未生效」；超出 30 秒仍拒绝。
 - 过期侧不给容差：`not_after` 一到即过期，与 agent 凭据生效侧放宽、过期侧严格的既有做法一致。签名、网络归属与最长有效期（15 分钟）校验不变。
-### R198 Drive 的 MCP 工具补齐：历史、改动对比、同步、合并、建目录、移动
-- 状态：已实现（**未改线上协议**，只在 `nexus mcp` 和命令行里包装已有请求。沙盒仿真场景 `PASS(sim)`，真机 `NOT_RUN`。见 [需求与验收](docs/feature-points/drive-mcp-tools.md)）
-- `nexus mcp` 新增 `nexus_drive_log`（提交历史）、`nexus_drive_diff`（按行比较一个文件的两个版本）、`nexus_drive_sync`、`nexus_drive_merge`、`nexus_drive_mkdir`、`nexus_drive_mv`，agent 不用命令行也能看历史、参与同步和分叉合并、整理目录。
-- `nexus_drive_diff` 默认比较工作区当前的提交和工作树（还没提交的改动）；可指定两边各看哪次提交，或用 `base_path` 把旧的一边换成另一个文件（例如合并留下的 `<文件>.conflict-<设备>`）。返回统一格式文本和增删行数；超过 1 MiB 不逐行比较（`too_large`），二进制只说是否相同。
-- `nexus_drive_mv` 目标已经存在时拒绝，`overwrite: true` 才替换；命令行同样新增 `nexus drive mkdir`、`nexus drive mv [--force]`。
-- 授权与审批照旧：历史和对比按 `drive.read`，建目录、移动、同步、合并按 `drive.write`，命中 `ask` 时挂起等本人批准；新工具都接受可选的 `reason`（R116）。
+### R250 常驻程序上次怎么结束，重启后恢复了什么
+- 状态：已实现（**未改线上协议**。`last_exit` 单测 9 项、`doctor` 单测、真实进程验收（`kill -9`、SIGTERM、Ctrl-C、持有进程被杀后会话恢复、崩溃循环退避、`nexus mcp` 的 `nexus_last_exit`、`doctor --bundle`）`PASS(sim)`；卡死看门狗只有单测；Android 系统退出原因交接 `NOT_RUN`（真机）。编号从 R250 起，避开在途 PR 的 R196–R233。见 [需求与验收](docs/feature-points/last-exit.md)）
+- 被 `kill -9`、内存不足、断电、手机后台清理结束时进程来不及留下任何话，所以靠对账：常驻程序启动时写 `run.json`（进程号、版本、启动时间、开机号），每 30 秒刷新最后存活时间，能正常结束时补上原因；下次启动读上一份判断上次怎么结束。
+- 原因是固定英文枚举：`clean_stop`、`terminated`、`interrupted`、`upgrade`、`error`、`stall_watchdog`、`panic`、`reboot`、`power_loss`、`killed`、`low_memory`、`system_killed`、`user_force_stop`、`crash`、`anr`、`unknown`；附 `confidence`（`recorded` 进程自己记的 / `system` 系统给的 / `inferred` 推断）与建议的下一步 `hint`（`none`、`retry`、`check_memory`、`report_bug`、`wait_user:battery_whitelist`）。
+- 重启后恢复了什么、没恢复什么：终端会话持有进程还活着的原样接管，只剩状态的重新启动 shell，列为 `terminal:<会话>` 已恢复、`terminal:<会话>:programs` 没能恢复（里面原来运行的程序已经没了）。
+- 10 分钟内异常结束 3 次是崩溃循环：结论里 `crash_loop: true`、`hint: report_bug`，`nexus doctor` 判失败；桌面常驻程序先等 30 秒再启动。
+- 查看：`nexus last-exit [--all] [--json]`（不经常驻程序，没起来时也能看）、`nexus status --json` 与 `nexus doctor --json` 的 `last_exit`、`nexus doctor` 的 `last_exit` 检查项、MCP 工具 `nexus_last_exit`；`nexus doctor --bundle <文件>` 导出历次结论和每次结束前 5 分钟到之后 1 分钟的诊断日志。诊断日志里另记一条 `daemon.last_exit`。
+- Android：外壳启动核心前按上次的进程号查 `ApplicationExitInfo`，交给核心（`process-exit.json`），得到低内存、厂商清理、强行停止、崩溃、ANR 等系统原因。
+
+## 首页实测延迟与吞吐（R196）
+
+### R196 Android 首页「当前网络」显示实测延迟，并可一键测吞吐
+- 状态：已实现（协议 19.30。`crates/nexus-cli/tests/speedtest.rs` 两个场景 `PASS(sim)`、`PASS(real)`（本机真实常驻程序：两个方向字节 > 0、同时只服务一次、秒数越界）；`speed_test` 单测（时长限制、旧对端「对方版本太旧，不支持测速」、接收方计时）、`vpn_state` 延迟选择与各状态、命令行输出、`SpeedPanelTest` `PASS`；Android 外壳本地 `javac`（android-34）通过；AOSP `android_proxy_e2e.py` 断言未连接态，以及 VPN 开着时只如实显示「没有在线设备」或「未入网」（前者再点测速须给出失败原因），由 CI 跑；连着对端的手机首页与真机测速 `NOT_RUN`；与旧二进制混跑 `NOT_RUN`。见 [需求与验收](docs/feature-points/home-speedtest.md)。Stitch `50f53883…`）
+- 首页「当前网络」卡片里的测量面板有两行，取代原来写死的「延迟：未测 · 吞吐：未测」。**没测过的一律显示「未测」，不编造数字**。
+- **延迟**：每次状态刷新时取设备列表里在线、往返时间最小的那台其他设备，显示 `38 ms` 与说明「到 <设备> · 直连/中继」，前面的圆点 <150 ms 绿、<400 ms 黄、其余橙。VPN 没连上显示「未连接」；VPN 在跑但本机还没入网显示「未入网」；设备列表还在检查（探测没回来）显示「检查中…」；没有在线的其他设备显示「没有在线设备」。延迟是到对端的节点往返（与 `nexus ls` 相同），不代表应用延迟。
+- **吞吐**：右侧「测速」按钮（VPN 连上时可点）对上面那台设备（同一规则：在线、往返最小）各测下载、上传默认 4 秒（省流量），显示 `↓ 42.1 Mbit/s  ↑ 18.3 Mbit/s` 与说明「到 <设备> · <路径> · 2 分钟前」（刚刚 / N 分钟前 / N 小时前 / N 天前）。测速中显示「测速中…」且按钮不可点；VPN 没连上显示「未连接」且按钮不可点；从没测过显示「未测」；失败显示橙色「测速失败：<原因>」，按钮变「重试」。对端版本太旧不认识测速请求时原因是「对方版本太旧，不支持测速」。最近一次结果（数值、设备、路径、时间）保存在本机，重启 App 后仍显示。
+- 测速经 Nexus 通道在两台设备之间传真实数据：对端先发 N 秒（下载），再收本机发的 N 秒（上传）；上传速率由**接收方**按第一个到最后一个字节计时，下载由本机按同样方式计时，不按发送方缓冲计。对端每次只接受一个测速，第二个立即被拒并说明「正在进行另一次测速」；时长限制在 1–10 秒。授权与查看设备状态相同（`node.info`）。
+- 命令行 `nexus speedtest [设备] [--seconds N] [--json]`：省略设备时同上规则自动选；输出如 `到 laptop（直连，往返 38 ms）：下载 42.1 Mbit/s，上传 18.3 Mbit/s`。`--seconds` 只接受 1–10。
+
+### R251 Android 下拉快捷开关
+- 状态：已实现（待真机验收。未改协议、未改常驻程序。图块样子与点按动作由核心纯函数 `nexus-android::quick_tile` 给出，单测覆盖四态、锁屏解锁、无授权与不合法输入；redroid（Android 14）走查授权后连接、点按启停、长按开首页、首页一键添加、锁屏先解锁均 `PASS(redroid)`，真机 `NOT_RUN`。见 [需求与验收](docs/feature-points/android-quick-tile.md)）
+- 系统下拉的快捷设置里可以添加「Nexus」图块：点按连接 / 断开 VPN（与首页「启动 / 停止 VPN」同一动作），长按打开 Nexus 首页。
+- 图块第二行显示状态：未连接、连接中…、N 台在线、其他设备不在线、正在重连、未入网 · 长按打开、点按授权并连接；与常驻通知同源，不含设备名。
+- 从未授权 VPN 时点按弹出系统授权框，同意后直接连接；锁屏时连接可直接点，断开与授权需先解锁。
+- 首页 VPN 卡片下有「添加到下拉快捷开关」：Android 13 起由系统弹框一键添加，更早的系统给出手动添加三步；已添加后按钮隐藏。
+
+### R252 路径层自动最低延迟选路：转接与直连/中继按实测 RTT 竞争
+- 状态：已实现（**未改线上协议**。`transit_auto::r252_tests` 虚拟时间单测与 vendor iroh 路径选择器单测 `PASS`；真机 `NOT_RUN`。见 [需求与验收](docs/feature-points/auto-route-transit.md)）
+- 当前选中路径（中继或直连）持续偏慢（RTT ≥50ms 满 5 秒）时，按可达性通告评估经共同邻居转接的预测往返，收益 ≥ max(20ms, 当前 20%) 才自动申请转接；收益不达标不拨号并冷却，当前路径明显恶化可提前重评。快路径不评估、不占用转接节点。
+- 数据面转接路径与直连同层按实测 biased RTT 竞争（UDP 转接 +10ms、可靠流转接 +50ms 惩罚，往返相近优先直连；不是无条件选最低：滞回、10 秒最小驻留与层级提升守卫会让明显更快的中继继续承载、避免振荡），中继保持后备层但严重劣化时可接管；每 5 秒周期重选，驻留到期与劣化不会等路径事件。
+- 不断联：转接路径只加入已有连接、旧路径保留为后备（make-before-break）；申请或建连失败只退避，现有连接不受影响；转接节点掉线或路径严重劣化时立即回退中继/直连，控制面回收自动路由并评估其他转接节点（via 名额靠授权 TTL 释放，无撤销通知）。自动路由续期只在转接仍承载（持续判定）时进行；手动路由不被自动回收。
+- 手动 `nexus transit connect [--via]` 不受收益门限制、不被自动回收；`NEXUS_TRANSIT_AUTO=0` 时不评估/不回收/不续期，已有路由靠 TTL 到期。单跳 via，多跳未做。
+
+### R253 Peer 横跳自激振荡修复：僵尸缓存淘汰重拨与拨号 singleflight
+- 状态：已实现（未改线上协议。`nexus-fabric-iroh` 集成测试与平局裁决单测覆盖；真机 `NOT_RUN`。见 [需求与验收](docs/feature-points/flap-zombie-conn.md)）
+- 探针超时先淘汰到该 peer 的缓存连接再重探一次；RPC 发送/读取失败时若缓存仍是失败的那条，淘汰后重新拨号重试一次，新拨再失败如实报错。淘汰只影响后续取连接，不关闭连接本身，在途流不受影响——路径黑洞但未被 QUIC 空闲超时关闭的僵尸连接不再被后续探针反复复用。
+- 同一 peer 并发 connect 只拨一条，其余等待后复用；拨号失败等待方拿到同一错误。双边同时拨号按 node id 大小裁决保留方向（较小方出站胜出），落败连接只服务、不进缓存。
+
+## 手机安全上下文（R209）
+
+### R209 Android 打开已发布的 HTTP 服务：映射到本机回环端口
+- 状态：已实现（未改线上协议、未改常驻程序；每个连接仍是 `svc.connect@<设备>/svc/<服务>` 授权与审计。`nexus-cli` 回环转发表由 `crates/nexus-cli/tests/local_forward.rs` 两个场景 `PASS(real)`（`sim` 不适用：要真的绑本机端口）覆盖：127.0.0.1 端口与内容、复用端口并刷新到期、非 http/不存在服务预检失败不开端口、并发上限 `too_many_services`、停止与到期关端口、撤销发布后新连接被拒且 `last_error` 有值、复用路径同样先预检；`nexus-android` 单测 `local_forward::tests` `PASS`；管理页 `tsc --noEmit` + `vite build` `PASS`；Android 外壳 `javac` 与 AOSP/真机 `isSecureContext` 断言 `NOT_RUN`（本环境没有 Android SDK）。见 [设计与验收](docs/feature-points/android-localhost-forward.md)）
+- 在 Android 应用里对 `--proto http` 的服务点「打开服务」，Nexus 在本机 `127.0.0.1` 上开一个端口并打开 `http://127.0.0.1:<端口>`：浏览器把它当安全上下文（Service Worker / PWA 安装、`crypto.subtle`、摄像头、剪贴板等可用）。`http://<服务>.<设备>.internal` 直连仍可用，只是不是安全上下文。
+- 点开前先预检（服务存在、有授权、发布方在线），失败立即报错且不开端口；复用已开着的端口时也一样预检，撤销发布或授权后再点一次立即报错，不会拿到刷新的有效期。只映射 `http`；`tcp` / `vnc` / `rdp` / `ssh` / `udp` 仍返回原来的 `.internal` 地址；网页节点、临时分享、`nexus open`、`nexus connect` 不变。
+- 同一 `(设备, 服务)` 再点一次复用同一个本机端口并从当前时刻重新算 30 分钟；最多同时 4 个（超出 `too_many_services`）；停止 VPN、切换网络、点管理页「停止本机转发」或到期后端口立即关闭。管理页显示本机端口、剩余时间、停止按钮与最近一次连接被拒的原因。
+- 边界：`Host` 头不改写（只认自己域名的服务可能拒绝；绝对地址重定向到 `*.internal` 会离开安全上下文）；不做 TLS；回环端口不按调用方鉴权（手机上其他应用也能连，远端授权仍是本机身份）。
+
+### R197 出站代理参数：全部出站连接共用一个代理配置
+- 状态：已实现（待真机验收。未改线上协议。`egress_proxy` 单测覆盖 CONNECT 认证/拒绝不回退/三种参数形态，`discovery` 回归断言入网申请经代理 CONNECT 到达发现服务、代理不可达明确报错；真机沙箱 enroll 全流程 `NOT_RUN`。见 [需求与验收](docs/feature-points/egress-proxy.md)）
+- `nexus daemon --egress-proxy <env|off|http://[user:pass@]host:port>`：一个参数收拢节点全部出站 HTTP(S)——iroh 中继、PKARR 碰头/地址发现、发现服务客户端（审批入网提交/轮询/裁决）、UnifiedPush 推送、中继健康检查与探测，共用一份解析/认证/CONNECT/超时预算。`env` 读 `http_proxy`/`https_proxy` 环境变量；不给直连；旧开关 `NEXUS_RELAY_PROXY_FROM_ENV=1` 兼容等价于 `env`。
+- 给了代理就必须经代理：参数写错启动报错，代理变量缺失、代理不可达或 CONNECT 被拒明确报错，不静默回退直连。https 目标隧道内仍做 TLS 与证书指纹校验。启动参数摘要只记脱敏形态。
+
+## 规则集等价优化（R255）
+
+### R254 探针不隔离已连接的 home relay
+- 状态：已实现（待真机验收。未改线上协议。判定纯函数 `should_quarantine` 单测覆盖已连接不隔离/未连接满 grace 隔离/无备选不隔离；真机 htch-m33 部署验收见 PR。见 [需求与验收](docs/feature-points/relay-home-no-quarantine.md)）
+- 经出站代理时 home relay 处于 connected，应用层 ping 连续失败不触发隔离与 home 切换，ping 累计清零；ping 每次新建 CONNECT+TLS，代理慢时失败与已建立连接是否在转发无关。直连时 ping 失败仍是黑洞信号、照常隔离（R127 不变）。
+- 连接本身断开/报错后持续失败满 grace 且有备选，照常隔离故障切换（R127 不变）。
+
+### R255 规则集优化器：等价精简建议与应用
+- 状态：已实现（纯逻辑 + CLI 预览；未改 wire 协议、未改规则执行与 fail-closed；cargo test 7 项 PASS，cargo check PASS；真机/应用落地 NOT_RUN。见 docs/feature-points/route-set-optimizer.md）
+- nexus route optimize 读取当前规则表与默认出站，输出等价精简建议：规范化域名/CIDR、删除被前序同出口规则遮蔽的死规则、合并相邻同出口 CIDR；给出逐条变更与等价性判定，--json 输出结构化字段。
+- 等价性由结构化保证（只删同出口遮蔽、只合并严格相邻 CIDR）+ 样本目标出口比对双重验证；不等价时明确放弃优化。
+- 默认只读预览；`nexus route optimize --apply` 在等价性通过时复用现有 `CtlRequest::RouteImport{replace:true}` 原子替换整表并自动保存 LKG，可用 `nexus route rollback` 回滚；不等价时拒绝应用。无需新增 wire 请求。
+
+### R256 exec --script：脚本文件透传执行（F12①）
+- 状态：已实现（纯 CLI 改动；未改 wire 协议、未改 runtime、未改规则执行；`nexus-cli` 单测 `PASS`，`cargo check` `PASS`；真机端到端 `NOT_RUN`。见 [需求与验收](docs/feature-points/exec-script.md)）
+- `nexus exec <节点> --script <文件>`：从本地文件读脚本字节，作为标准输入喂给远端 `sh` 执行（`program="sh"`, `args=[]`）。脚本内容不进命令行参数，从根本上规避复杂引号嵌套导致的间歇超时/解析错误（F12）；远端只需 POSIX `sh`，无需 base64 等额外工具。
+- 与 `command` 二选一：同时给出或都不给均报 usage 错；复用既有 stdin 转发通道，零 wire 改动。
+- 纯函数 `script_exec_spec` 单测覆盖规格构造与脚本字节原样透传（含引号/换行）；`--script` 仅本机 CLI 生效，MCP/JSON 的 `exec` 仍用 `command` 数组（改 wire 属后续需求）。
+### R257 status --all：全网健康一屏（F17）
+- 状态：已实现（纯 CLI 聚合；未改 wire/runtime/规则执行；单测 6 项 PASS，cargo check PASS；真机多节点 NOT_RUN。见 [需求与验收](docs/feature-points/status-all.md)）
+- `nexus status --all`（与 --node 互斥）：发一次 List 请求，每设备一行聚合版本/在线/路径/RTT/角色/告警；告警从现有字段派生（版本不同/离线超 24h/走中继），排序复用 R194（本机第一、在线其次、离线最后）；--json 输出结构化字段。
+- 解决 F17 核心痛点：排障不再在 ls / state --view / relay ls / manage events 间来回切。走中继的告警信号间接覆盖 F5 的异常中继提醒意图。
+- 诚实边界：零 wire 改动，故 F17 原文的"具体中继名"和"策略 revision"两列不在本实现（StatusReport 无此数据、无批量查询接口），需 wire 扩展另立需求；告警是派生信号非设备主动事件。
+### R258 改名、复制、建目录与可执行位：`nexus drive mv|cp|mkdir|chmod`
+- 状态：已实现（未改节点间协议；`DriveRequest::Copy` 加在控制通道枚举末尾，`DriveResponse` 没有新增取值。`crates/nexus-cli/tests/drive_file_ops.rs` 两个场景在仿真与真实后端各跑一遍，4/4 `PASS`（2026-12-20，boxd 预热机）。见 [需求与验收](docs/feature-points/drive-file-ops.md)）
+- `mv` / `cp` 在同一工作区内改名、移动、复制文件或整棵树；复制按对象共享，不搬字节。目标是已存在的非空目录、复制或移动到自己里面、跨工作区一律拒绝，源不存在报「找不到」。
+- `mkdir` 建多层目录，`chmod <路径> --exec|--off` 设/清可执行位——这两个请求在挂载通道里早就有，这轮补上命令行入口。
+- 边界：跨工作区不能直接复制（要 `put` 出来再 `import`）；网页管理界面与 MCP 还没有这几个入口。
+
+## 工作区生命周期（R259）
+
+### R259 删除工作区：`nexus drive delete <工作区> [--force]`
+- 状态：已实现（未改节点间协议；`DriveRequest::Delete` / `DriveResponse::Deleted` 加在控制通道枚举末尾，本地控制通道与常驻程序同版本才需要。`crates/nexus-cli/tests/drive_delete.rs` 两个场景已写但执行 `NOT_RUN`（本地验证环境先被 rustc OOM、再被磁盘写满打断）：本地删除拒绝脏工作区、提交后可删、删后 `ls`/`cat`/`status` 一律 109、名字可复用、`--force` 丢掉未提交改动、命令行文案；两节点场景覆盖存储设备上删除后名册消失、对端 `drive sync` 报 `missing` 而不是 `offline`、本机副本仍可读。`cargo check -p nexus-wire -p nexus-runtime -p nexus-cli --tests` `PASS`；`cargo test -p nexus-cli --test drive_delete`、`tools/check.py --no-license` `NOT_RUN`，留待 CI。见 [需求与验收](docs/feature-points/drive-delete.md)）
+- `nexus drive delete <工作区>` 删掉本机这条工作区登记（`drive-v2` 里的一项）以及它的预读清单；有未提交的改动时默认拒绝（提示先 `commit` 或加 `--force`），删除后同名工作区可以重新 `create`。
+- 在存储设备上执行即从网络名册消失：其它设备 `drive sync` 报 `state=missing`「存储设备上已经没有工作区 X」，不再误报成「存储设备都连不上」；本机副本不受影响，要清掉再在自己的设备上 `drive delete`。
+- 边界：内容对象（`cas`）不回收，删除只解决登记；回收需要独立的 `drive gc`（未实现）。agent 凭据不能执行删除（与 `create`/`serve` 一样属管理操作）。
+
+## 两段决策的统一诊断（R260）
+
+### R260 深度路由解释：nexus 决策与本地代理引擎命中的统一视图
+- 状态：已实现（未改线上协议、未改规则执行与 fail-closed；`nexus-net-core` 纯逻辑单测 `PASS`，`cargo check -p nexus-cli` `PASS`，CLI 参数解析与降级路径实测 `PASS`；真实 clash-rs 命中链关联 `NOT_RUN(real-device)`。见 [需求与验收](docs/feature-points/deep-route-explain.md)）
+- `nexus route explain <target> --deep` 在原有 nexus 决策之外，追加本地代理引擎（clash-rs）侧同一目标的命中链与两段一致性判定：nexus 出口是否为代理引擎、引擎是否命中、方向是否一致。`--json` 输出结构化字段。
+- 关联用「目标 + 时间窗口」推断（默认 5s），不引入跨进程连接 ID；无法配对时显示"未观测"，不伪造一致性，也不宣称"一次决策"。
+- 只统一诊断可见性，不统一规则执行：规则匹配仍分两段，本需求以对抗分析结论为前提，不触碰 RULE-SET/GEOIP 的静态展开与 fail-closed 红线。
+
+## 任务与作业（R261）
+
+### R261 统一异步任务
+
+- 状态：已实现（MVP，待真机验收）。任务支持提交、查询、结果、取消、列表和本地 worker，见 `docs/feature-points/jobs.md`。原 R209 已用于 Android localhost 转发，异步任务重新编号为 R261。
+
+### R262 exec 超时提示救援通道（F11③）
+- 状态：已实现（纯 CLI 渲染改动；未改 wire/runtime/规则执行；单测 2 项 PASS，cargo check PASS。见 [需求与验收](docs/feature-points/exec-timeout-hint.md)）
+- `nexus exec` 超时时，文本模式提示"可试 nexus ssh <节点> 进入常驻会话排查（长任务建议用 sandbox_exec_async / --script）"，JSON 模式在输出对象增加 `hint` 字段。
+- 提高 F11 救援通道（nexus ssh 常驻会话）的发现性：agent 超时后不再只知道"被杀了"，而是知道下一步怎么排查。JSON 模式不在 stderr 重复输出提示。
+- 诚实边界：提示是引导性的，不保证 ssh 一定可达（daemon 全灭且无隧道仍需其他手段）；不改超时判定本身（F12② 属另一需求）。
+
+### R263 ssh-config --install：一键写入 ~/.ssh/config（F11②）
+- 状态：已实现（纯 CLI；未改 wire/runtime/规则执行；单测 4 项 PASS，cargo check PASS。见 [需求与验收](docs/feature-points/ssh-config-install.md)）
+- `nexus ssh-config --install`：把 Nexus 的 `Host *.nexus` 配置块写入 `~/.ssh/config`。已有 Nexus 段则跳过（幂等）；原文件非空时先备份为 `config.nexus-bak`；Unix 下目录 0700、文件 0600；写临时文件再 rename。
+- 不加 `--install` 时行为不变：仍只打印配置块到 stdout（可 `>> ~/.ssh/config` 手工追加）。
+- 配套 F11 救援通道发现性（③已由 R262 exec 超时提示覆盖）：不用再手动复制粘贴 `ssh-config` 输出。
+
+### R264 policy validate 与策略 JSON 错误指路（F13①②）
+- 状态：已实现（纯 CLI；未改 wire/runtime/规则执行；单测 6 项 PASS，cargo check PASS。见 [需求与验收](docs/feature-points/policy-validate.md)）
+- 新增 `nexus policy validate <文件|-> [--json]`：本地校验远程管理策略 JSON，输出规模摘要或带修正建议的错误（退出码 107），不连接节点。
+- `nexus manage preview/apply` 等策略解析失败时附带修正提示（如 `domain 应为 Domain`、`{"exit":…}` → `{"Exit":…}`、`action` 的 `{"route":{"Exit":"home"}}` / `"bypass_capture"` 写法）。
+- `validate` 额外拒绝无法识别的字段（serde 默认忽略），避免拼错字段名后配置静默失效。未发布独立 JSON Schema 文件（F13③）。
+
+### R265 device approve 失败按阶段归因（F1③）
+- 状态：已实现（纯 CLI 文案归因；未改 wire/runtime；单测 5 项 PASS，cargo check PASS。见 [需求与验收](docs/feature-points/join-error-attribution.md)）
+- `nexus device approve` 失败时按阶段归类并给下一步提示：`code_format`、`code_expired`、`rendezvous_unavailable` / `rendezvous_unreachable` / `rendezvous_record_invalid`、`device_offline`、`code_mismatch` / `device_not_waiting` 等；文本模式输出 `错误：<阶段>：<原始说明>` + `提示：…`。
+- `--json` 错误对象保留 `error`/`message`，新增 `stage` 与 `hint`；退出码不变。
+- 诚实边界：按 daemon 返回的错误码/文案归类，不二次探测；短码「过期/已用/输错」同为记录不存在，合并为 `code_expired`。
+
+### R266 成员中继准入拒绝可见：last_denied 透出（F6③）
+- 状态：已实现（wire 仅新增本机控制通道请求/回应；未改设备间协议；单测 3 项 PASS，cargo check PASS。见 [需求与验收](docs/feature-points/relay-admission-observability.md)）
+- `nexus relay ls` 追加本机成员中继准入统计：已拒绝次数与最近一次拒绝的端点/原因；`--json` 增加 `member_relay: { serving, denied, last_denied }`。
+- 新增准入拒绝记连通性事件 `relay.admission.denied`（`nexus doctor --events` / 管理端 events 可见）；`MemberRelay::spawn/shutdown` 维护 serving，`Admission::denials()` 经 `Transport::member_relay_admission()` 透出。
+- 诚实边界：设备间 `Diagnostics` 协议未改，远端诊断暂不含成员中继准入统计（在提供成员中继的设备本机 `relay ls` 或查其 events）。
+
+### R267 连接配置 revision 到位回执（F18）
+- 状态：已实现（纯 CLI 聚合，复用已有的远程诊断；未改 wire/runtime；单测 1 项 PASS，cargo test/check PASS。见 [需求与验收](docs/feature-points/config-revision-receipts.md)）
+- `nexus status --all --revisions`：以本机 `config_revision` 为基准，逐设备显示已应用的配置 revision，滞后设备标 `⚠ revision`；`--json` 顶层加 `baseline_revision`、每行加 `revision`。
+- 离线或读不到诊断的设备显示 `-`，不误判为滞后；不加 `--revisions` 时 `status --all` 行为与输出完全不变。
+- 诚实边界：revision 是设备自述的已应用签名配置版本，不是逐条 `relay add` 的确认回执；改动间隔很短时只看到最终版本。
+
+
+
+### R268 成员走非预期中继显式告警（F5）
+- 状态：已实现（仅 runtime 事件；未改 wire/设备间协议；单测 1 项 PASS，cargo check PASS。见 [需求与验收](docs/feature-points/unexpected-relay-alert.md)）
+- 存在自有中继候选、但本机 home 落在公共后备中继（如 iroh EU 公共中继）上时，记连通性事件 `relay.unexpected`（Warning），切回自有中继记 `relay.unexpected.recovered`（Info）；`nexus doctor --events` 与管理端 events 可见。
+- 纯公共模式（无自有候选）不告警；用集合差集去重，只在状态变化时记事件。
+- 诚实边界：判定基于传输层 `fallback` 标记（iroh 官方 EU/NA/AP 公共中继），不识别第三方公共中继；远端诊断需管理设备或 manage-diagnostics 权限。
+
+### R269 loopback 中继不作 home relay（S 级 bugfix）
+- 状态：已实现（**未改线上/wire 协议**。`nexus-fabric-iroh` `pool::preferred_tests`、`nexus-cli` `connectivity_cli::loopback_home_tests` / `doctor::tests` / `anchor::tests` 单测 PASS；`cargo check --workspace --all-targets` PASS；真机 / 公网 VPS `NOT_RUN`。见 [需求与验收](docs/feature-points/loopback-home-relay.md)）
+- 存在未隔离的非 loopback 中继候选时，本机不可达候选（host 为 `localhost`、`127.0.0.0/8`、`::1`、IPv4-mapped IPv6 回环，以及 unspecified 监听地址 `0.0.0.0`/`::`；包括 `--anchor-dev` 自带候选与 `cli --relay` 回环）不进入 home 优先集，不参与 R191 档内延迟竞争（即使同为 0 档或优先级数值更小）；只有这类候选，或非 loopback 候选全部被隔离时，仍保留可用作最后手段。
+- vendor `nexus_home_allowed` 同步收紧回退：local-only 地址在 `preferred` 显式包含它、或本 endpoint 实测（`measured`）非空且全部为 local-only 且它在 measured 中时允许（同进程多 endpoint 全局 preferred 覆写场景下 loopback 池内 failover 必须工作；非本机中继测到后的下一轮 report 立即拒绝切换）；`measured` 混合且它不在 `preferred` 时拒绝；`preferred` 为空时 measured 仅 loopback 允许、混合拒绝 loopback/unspecified 但允许非本机。仅 loopback 自有候选时保留 loopback 档，公共后备只在自有候选为空/全隔离时接管（R182）。
+- `nexus relay ls`（文本末尾提示与 `--json` 的 `loopback_home_notice`）和 `nexus doctor`（`relay_home` 警告）在只有 loopback 候选、或 home 实际落在 loopback 时明示：外部设备无法经此 home 到达本机，仅本机开发/测试可用。
+- 诚实边界：`--serve-relay` / `--anchor-dev` 提供中继、LAN 候选、R191 分档与故障转移、R268 告警语义不变；vendor 在优先集合全部未测到延迟时仍可能暂选其他已测非本机中继（沿用 R191「备份可暂当 home」语义）；未加方括号 IPv6 由 `RelayUrl` 上游拒绝，不进入候选集；真机和公网部署需另行验收。
+
+### R270 exec 超时区分「连接超时」与「命令未返回」（F12②）
+- 状态：已实现（wire 新增 `ErrorCode::ConnectTimeout`，本机控制通道；单测 3 项 PASS，cargo check/test PASS。见 [需求与验收](docs/feature-points/exec-timeout-distinction.md)）
+- 连接目标节点超时（5 秒内未建立执行通道、命令尚未开始）返回 `ErrorCode::ConnectTimeout`（`--json` 的 `error: "connect_timeout"`，退出码 124）；命令启动后超过 `--timeout` 未返回仍是 `ExecResult.timed_out`（`timed_out: true`），文案明确「命令已启动，与连接超时不同」。
+- `nexus-wire/tests/compat.rs` 同步新增错误码序列化样例。
+- 诚实边界：连接超时只覆盖建连/打开流/等回应阶段；命令一旦启动，其超时仍由 `--timeout` 在目标节点侧判定。
+
+### R271 成员中继端口冲突处理（F7）
+- 状态：已实现（仅改 nexus-cli；未改 wire/协议；真实 TCP 端口冲突回归测试 2 项 PASS，cargo check PASS。见 [需求与验收](docs/feature-points/relay-bind-conflict.md)）
+- 仅未指定 `--relay-bind` 时，默认 `0.0.0.0:3340` 遇到真实 AddrInUse 后自动换空闲端口，打印实际监听地址。
+- 显式指定包括默认值，冲突则报错指路；非端口占用错误不重试、不误报。绑定成功才发布成员中继状态。
+
+### R272 Android 私有 Workspace 下载
+- 状态：已实现（固定提交私有下载；Linux 核心、Java 状态测试、x86_64 APK 构建及 AOSP 实际下载通过；不含跨进程恢复和多路径竞速。见 [需求与验收](docs/feature-points/android-workspace-download.md)）
+- Android 在用户授权网络的应用私有目录下载已提交的工作区文件或目录，校验完整后才显示可用；不覆盖旧任务。失败明确反馈。
+
+### R274 工作区 MCP 历史、同步、合并、建目录
+- 状态：待实现（已准备复用现有 CLI 和权限的四项 MCP 工具及测试；本版本须实际通过 CI。对比与安全移动另行设计。）
+- 新工具 nexus_drive_log（读）、nexus_drive_sync / nexus_drive_merge / nexus_drive_mkdir（写），沿用常驻程序授权、审批及审计。不更改线上协议、持久化或默认同步行为。

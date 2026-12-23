@@ -126,3 +126,83 @@ scenario! {
         assert_eq!(w.cli_ok("home", &["vault", "get", "api_key"]).await["value"], "sk-after");
     },
 }
+
+scenario! {
+    name: rotate_root_keeps_connectivity_config,
+    covers: "R75, R126, R132",
+    nodes: ["laptop", "home", "office"],
+    real: (pending "真实后端的 relay/rendezvous add 要探测真实服务"),
+    run: |w: World| async move {
+        network(&w, &["home", "office"]).await;
+
+        // 非默认连接配置：中继候选 + 碰头候选 + 显式 disabled 且带 deny 名单的转接策略。
+        w.cli_ok("laptop", &["relay", "add", "https://relay-keep.example.net", "--id", "keep-relay"]).await;
+        w.cli_ok("laptop", &["rendezvous", "add", "https://pkarr-keep.example.net", "--id", "keep-pkarr"]).await;
+        w.cli_ok("laptop", &["transit", "policy", "--servers", "disabled"]).await;
+        w.cli_ok("laptop", &["transit", "policy", "--deny", "home"]).await;
+        let before = w.cli_ok("home", &["doctor", "--node", "home"]).await["Doctor"]["config_revision"].as_u64().expect("轮换前应有连接配置修订号");
+        assert_eq!(w.cli_ok("home", &["transit", "status"]).await["Transit"]["admin_authorized"], false);
+
+        // office 离线时轮换根：在线设备立即拿到新根重签的同一份配置，修订号严格递增。
+        w.take_offline("office");
+        let rot = w.cli_ok("laptop", &["rotate-root", "--skip-recovery-check"]).await;
+        assert_eq!(rot["pushed"], 1, "{rot}");
+        for node in ["laptop", "home"] {
+            let d = w.cli_ok(node, &["doctor", "--node", node]).await;
+            assert_eq!(d["Doctor"]["config_revision"].as_u64(), Some(before + 1), "{node} 轮换后配置修订号应递增：{d}");
+            let relays = w.cli_ok(node, &["relay", "ls"]).await;
+            assert!(
+                relays["Relays"].as_array().unwrap().iter().any(|r| r["id"] == "keep-relay" && r["source"] == "config"),
+                "{node} 轮换后中继候选应保留：{relays}"
+            );
+            let rendezvous = w.cli_ok(node, &["rendezvous", "ls"]).await;
+            assert!(
+                rendezvous["Rendezvous"].as_array().unwrap().iter().any(|r| r["id"] == "keep-pkarr" && r["source"] == "config"),
+                "{node} 轮换后碰头候选应保留：{rendezvous}"
+            );
+        }
+        // 显式 disabled/deny 不得被默认策略翻成允许。
+        assert_eq!(w.cli_ok("home", &["transit", "status"]).await["Transit"]["admin_authorized"], false);
+
+        // 错过轮换的 office 上线后补拉到新根签发的配置。
+        w.bring_online("office");
+        let out = w.cli("laptop", &["exec", "office", "--", "true"]).await;
+        assert_eq!(out.code, 0, "{}", out.stderr);
+        let mut caught_up = false;
+        for _ in 0..30 {
+            let d = w.cli_ok("office", &["doctor", "--node", "office"]).await;
+            if d["Doctor"]["config_revision"].as_u64() == Some(before + 1) {
+                caught_up = true;
+                break;
+            }
+            w.run_for(Duration::from_secs(1)).await;
+        }
+        assert!(caught_up, "office 上线后应补拉到轮换后重签的连接配置");
+        let relays = w.cli_ok("office", &["relay", "ls"]).await;
+        assert!(
+            relays["Relays"].as_array().unwrap().iter().any(|r| r["id"] == "keep-relay" && r["source"] == "config"),
+            "office 补拉后中继候选应保留：{relays}"
+        );
+        assert_eq!(w.cli_ok("office", &["transit", "status"]).await["Transit"]["admin_authorized"], false);
+    },
+}
+
+scenario! {
+    name: rotate_root_without_connectivity_config_issues_none,
+    covers: "R75, R126",
+    nodes: ["laptop", "home"],
+    real: yes,
+    run: |w: World| async move {
+        network(&w, &["home"]).await;
+        for node in ["laptop", "home"] {
+            let d = w.cli_ok(node, &["doctor", "--node", node]).await;
+            assert!(d["Doctor"]["config_revision"].is_null(), "{node} 轮换前不应有连接配置：{d}");
+        }
+        w.cli_ok("laptop", &["rotate-root", "--skip-recovery-check"]).await;
+        // 没有配置时轮换不凭空签发一份空配置。
+        for node in ["laptop", "home"] {
+            let d = w.cli_ok(node, &["doctor", "--node", node]).await;
+            assert!(d["Doctor"]["config_revision"].is_null(), "{node} 轮换后不应凭空产生连接配置：{d}");
+        }
+    },
+}

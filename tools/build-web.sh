@@ -26,7 +26,8 @@ cargo build --locked --profile wasm --target wasm32-unknown-unknown -p nexus-web
 out=web/dist
 mkdir -p "$out/vendor"
 wasm-bindgen --target web --no-typescript --out-dir "$out/pkg" target/wasm32-unknown-unknown/wasm/nexus_web.wasm
-"${WASM_OPT:-wasm-opt}" -Oz --enable-bulk-memory --enable-nontrapping-float-to-int -o "$out/pkg/nexus_web_bg.wasm" "$out/pkg/nexus_web_bg.wasm"
+# 对主模块重复缩小优化直到收敛，保留浏览器 E2E 的原体积门禁。
+"${WASM_OPT:-wasm-opt}" -Oz --converge --enable-bulk-memory --enable-nontrapping-float-to-int -o "$out/pkg/nexus_web_bg.wasm" "$out/pkg/nexus_web_bg.wasm"
 # 网页 SSH 终端（R164）：单独的模块，访客点开 SSH 终端时才加载，不计入主模块的体积预算。
 wasm-bindgen --target web --no-typescript --out-dir "$out/ssh-pkg" target/wasm32-unknown-unknown/wasm/nexus_web_ssh.wasm
 "${WASM_OPT:-wasm-opt}" -Oz --enable-bulk-memory --enable-nontrapping-float-to-int -o "$out/ssh-pkg/nexus_web_ssh_bg.wasm" "$out/ssh-pkg/nexus_web_ssh_bg.wasm"

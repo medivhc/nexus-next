@@ -77,6 +77,8 @@ pub enum ConnectivityCtl {
     GatewaySet { on: bool },
     /// 经网关入网（R135），`via` 是网关票据。回应是 [`crate::CtlResponse::JoinCode`]。
     JoinVia { via: String },
+    /// 本机成员中继的准入统计（R266，F6③）：`relay ls` 的补充。
+    MemberRelayStatus,
 }
 
 /// 命令行给出的转接服务授权：设备用名字。
@@ -122,6 +124,8 @@ pub enum ConnectivityCtlResponse {
     Events(Vec<ConnectivityEvent>),
     Reachability(Vec<ReachabilityView>),
     GatewayTicket { ticket: String, enabled: bool, name: String },
+    /// 本机成员中继准入统计（R266）。
+    MemberRelay(MemberRelayAdmission),
 }
 
 /// 一个探测步骤（TCP/TLS 握手、中继分配、真实转发、发布、查询）。
@@ -166,6 +170,17 @@ pub struct RelayStatusInfo {
     pub connected: bool,
     pub last_error: Option<String>,
     pub last_probe: Option<ProbeReport>,
+}
+
+/// 本机成员中继（`daemon --serve-relay`）的准入统计（R266 / 现场问题 F6③）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberRelayAdmission {
+    /// 本机是否正在提供成员中继（`--serve-relay`）。
+    pub serving: bool,
+    /// 累计拒绝的连接次数（名册外设备或超过每台设备连接上限）。
+    pub denied: u64,
+    /// 最近一次被拒的端点与原因，例如 `abcd1234：不是本网络名册里的设备：成员中继不提供匿名转发`。
+    pub last_denied: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

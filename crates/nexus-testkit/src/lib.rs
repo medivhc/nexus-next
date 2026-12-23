@@ -51,6 +51,28 @@ enum Inner {
     Real(RealWorld),
 }
 
+/// A successful status command is not itself proof of peer reachability or of a fresh daemon.
+fn peer_status_matches(status: &serde_json::Value, node_id: &str, started_at: u64) -> bool {
+    status["online"].as_bool() == Some(true)
+        && status["node_id"].as_str() == Some(node_id)
+        && status["started_at_ms"].as_u64() == Some(started_at)
+}
+
+#[cfg(test)]
+mod readiness_tests {
+    use super::peer_status_matches;
+    use serde_json::json;
+
+    #[test]
+    fn peer_status_requires_online_and_current_daemon() {
+        assert!(!peer_status_matches(&json!({"online": false, "node_id": "home", "started_at_ms": null}), "home", 2));
+        assert!(!peer_status_matches(&json!({"online": true, "node_id": "home", "started_at_ms": 1}), "home", 2));
+        assert!(!peer_status_matches(&json!({"online": true, "node_id": "other", "started_at_ms": 2}), "home", 2));
+        assert!(!peer_status_matches(&json!({"node_id": "home", "started_at_ms": 2}), "home", 2));
+        assert!(peer_status_matches(&json!({"online": true, "node_id": "home", "started_at_ms": 2}), "home", 2));
+    }
+}
+
 impl World {
     /// 在节点上运行一个只监听本机的服务，返回它的端口。
     pub async fn serve(&self, node: &str, service: Service) -> u16 {
@@ -312,6 +334,10 @@ impl World {
             assert!(tokio::time::Instant::now() < deadline, "{peer} local status never answered: {}", started.stderr());
             self.run_for(Duration::from_millis(20)).await;
         }
+        let local: serde_json::Value = serde_json::from_str(&started.stdout()).expect("local status must return JSON");
+        assert_eq!(local["online"], true, "{peer} local daemon is not online: {local}");
+        let node_id = local["node_id"].as_str().expect("local status has node_id");
+        let started_at = local["started_at_ms"].as_u64().expect("local status has started_at_ms");
         let mut attempts = 0;
         loop {
             assert!(tokio::time::Instant::now() < deadline, "{from} -> {peer} readiness exhausted its {budget:?} budget");
@@ -329,11 +355,17 @@ impl World {
                 self.run_for(Duration::from_millis(20)).await;
             };
             if code == 0 {
-                return;
+                // status reports an offline peer with exit code 0 and online:false.
+                // Compare the running incarnation too, in case a restart left a stale connection.
+                let remote: serde_json::Value = serde_json::from_str(&probe.stdout()).expect("remote status must return JSON");
+                if peer_status_matches(&remote, node_id, started_at) {
+                    return;
+                }
+            } else {
+                assert_eq!(code, nexus_cli::EXIT_UNREACHABLE, "{from} -> {peer} status failed: {}", probe.stderr());
             }
-            assert_eq!(code, nexus_cli::EXIT_UNREACHABLE, "{from} -> {peer} status failed: {}", probe.stderr());
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-            assert!(left > Duration::from_millis(100), "{from} -> {peer} stayed unreachable after {attempts} probes: {}", probe.stderr());
+            assert!(left > Duration::from_millis(100), "{from} -> {peer} stayed unreachable after {attempts} probes: {} {}", probe.stdout(), probe.stderr());
             self.run_for(Duration::from_millis(100)).await;
         }
     }
@@ -569,6 +601,7 @@ impl World {
             scheduling: true,
             rendezvous: None,
             allow_virtual_direct: false,
+            egress_proxy: nexus_fabric_iroh::EgressProxy::Off,
         };
         let t = nexus_fabric_iroh::IrohTransport::bind(seed, config).await.expect("浏览器的传输无法启动");
         self.trace.borrow_mut().push("browser".into());

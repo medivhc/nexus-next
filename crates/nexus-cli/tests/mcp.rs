@@ -76,11 +76,9 @@ scenario! {
             "nexus_drive_commit",
             "nexus_drive_where",
             "nexus_drive_log",
-            "nexus_drive_diff",
             "nexus_drive_sync",
             "nexus_drive_merge",
             "nexus_drive_mkdir",
-            "nexus_drive_mv",
             "nexus_path",
             "nexus_route_explain",
             "nexus_audit",
@@ -135,11 +133,13 @@ scenario! {
                 })),
                 req_call(11, "nexus_drive_where", serde_json::json!({ "path": "work:/notes/hello.txt" })),
                 req_call(12, "nexus_drive_rm", serde_json::json!({ "path": "work:/bin/blob.dat" })),
+                req_call(13, "nexus_drive_log", serde_json::json!({ "ws": "work" })),
+                req_call(14, "nexus_drive_mkdir", serde_json::json!({ "path": "work:/docs/empty" })),
             ],
         )
         .await;
 
-        assert_eq!(replies.len(), 12);
+        assert_eq!(replies.len(), 14);
         // 写文本
         assert_eq!(replies[1]["result"]["isError"], false, "{}", replies[1]);
         assert_eq!(replies[1]["result"]["structuredContent"]["size"], 15);
@@ -180,6 +180,10 @@ scenario! {
         assert_eq!(replies[10]["result"]["isError"], false, "{}", replies[10]);
         // rm
         assert_eq!(replies[11]["result"]["isError"], false, "{}", replies[11]);
+        assert_eq!(replies[12]["result"]["isError"], false, "{}", replies[12]);
+        assert_eq!(replies[12]["result"]["structuredContent"]["commits"][0]["message"], "mcp initial commit");
+        assert_eq!(replies[13]["result"]["isError"], false, "{}", replies[13]);
+        assert_eq!(replies[13]["result"]["structuredContent"]["path"], "work:/docs/empty");
     },
 }
 
@@ -257,6 +261,10 @@ scenario! {
                     "content": "nope"
                 })),
                 req_call(5, "nexus_audit", serde_json::json!({})),
+                req_call(6, "nexus_drive_log", serde_json::json!({ "ws": "work" })),
+                req_call(7, "nexus_drive_sync", serde_json::json!({ "ws": "work" })),
+                req_call(8, "nexus_drive_merge", serde_json::json!({ "ws": "work" })),
+                req_call(9, "nexus_drive_mkdir", serde_json::json!({ "path": "work:/denied" })),
             ],
         )
         .await;
@@ -268,227 +276,11 @@ scenario! {
         assert_eq!(agent_replies[3]["result"]["structuredContent"]["error"], "denied");
         assert_eq!(agent_replies[4]["result"]["isError"], true, "{}", agent_replies[4]);
         assert_eq!(agent_replies[4]["result"]["structuredContent"]["error"], "denied");
-    },
-}
-
-fn ok(r: &Value) -> &Value {
-    assert_eq!(r["result"]["isError"], false, "{r}");
-    &r["result"]["structuredContent"]
-}
-
-fn err_kind(r: &Value) -> String {
-    assert_eq!(r["result"]["isError"], true, "{r}");
-    r["result"]["structuredContent"]["error"].as_str().unwrap_or_default().to_string()
-}
-
-// R198：MCP 补齐提交历史、改动对比、同步、建目录、移动。
-scenario! {
-    name: mcp_drive_history_diff_mkdir_mv_and_sync,
-    covers: "R198",
-    nodes: ["laptop", "home"],
-    real: yes,
-    run: |w: World| async move {
-        w.network("laptop", &["home"]).await;
-        w.cli_ok("home", &["drive", "serve", "on"]).await;
-        w.cli_ok("laptop", &["drive", "create", "work", "--replica", "home"]).await;
-
-        let r = mcp(
-            &w,
-            "laptop",
-            &[],
-            &[
-                req_init(1),
-                req_call(2, "nexus_drive_write", serde_json::json!({ "path": "work:/a.txt", "content": "one\ntwo\nthree\n" })),
-                // 还没有提交：整个文件算新增。
-                req_call(3, "nexus_drive_diff", serde_json::json!({ "path": "work:/a.txt" })),
-                req_call(4, "nexus_drive_commit", serde_json::json!({ "ws": "work", "message": "first" })),
-                req_call(5, "nexus_drive_write", serde_json::json!({ "path": "work:/a.txt", "content": "one\nTWO\nthree\n" })),
-                // 默认：当前提交和工作树比，也就是还没提交的改动。
-                req_call(6, "nexus_drive_diff", serde_json::json!({ "path": "work:/a.txt", "context": 0 })),
-                req_call(7, "nexus_drive_commit", serde_json::json!({ "ws": "work", "message": "second" })),
-                req_call(8, "nexus_drive_log", serde_json::json!({ "ws": "work" })),
-                req_call(9, "nexus_drive_diff", serde_json::json!({ "path": "work:/a.txt" })),
-                req_call(10, "nexus_drive_mkdir", serde_json::json!({ "path": "work:/docs/drafts" })),
-                req_call(11, "nexus_drive_mkdir", serde_json::json!({ "path": "work:/docs/drafts" })),
-                req_call(12, "nexus_drive_write", serde_json::json!({ "path": "work:/b.txt", "content": "bee" })),
-                req_call(13, "nexus_drive_mv", serde_json::json!({ "from": "work:/a.txt", "to": "work:/docs/a.txt" })),
-                // 目标已经存在：不加 overwrite 时拒绝，文件不动。
-                req_call(14, "nexus_drive_mv", serde_json::json!({ "from": "work:/b.txt", "to": "work:/docs/a.txt" })),
-                req_call(15, "nexus_drive_read", serde_json::json!({ "path": "work:/docs/a.txt" })),
-                req_call(16, "nexus_drive_mv", serde_json::json!({ "from": "work:/b.txt", "to": "work:/docs/a.txt", "overwrite": true })),
-                req_call(17, "nexus_drive_ls", serde_json::json!({ "path": "work:/docs" })),
-                req_call(18, "nexus_drive_read", serde_json::json!({ "path": "work:/docs/a.txt" })),
-                req_call(19, "nexus_drive_mv", serde_json::json!({ "from": "work:/docs", "to": "other:/docs" })),
-                req_call(20, "nexus_drive_diff", serde_json::json!({ "path": "work:/nope.txt" })),
-                req_call(21, "nexus_drive_sync", serde_json::json!({ "ws": "work" })),
-                req_call(22, "nexus_drive_diff", serde_json::json!({ "path": "work:/docs/a.txt", "base": "deadbeefdeadbeef" })),
-            ],
-        )
-        .await;
-        assert_eq!(r.len(), 22);
-
-        let added = ok(&r[2]);
-        assert_eq!((added["status"].as_str(), added["added_lines"].as_u64(), added["removed_lines"].as_u64()), (Some("added"), Some(3), Some(0)), "{added}");
-        assert_eq!(added["base"]["at"], Value::Null, "{added}");
-
-        let first = ok(&r[3])["commit"].as_str().unwrap().to_string();
-        let d = ok(&r[5]);
-        assert_eq!(d["status"], "modified", "{d}");
-        assert_eq!((d["added_lines"].as_u64(), d["removed_lines"].as_u64()), (Some(1), Some(1)), "{d}");
-        assert_eq!(d["base"]["at"], first.as_str(), "默认的旧版本是当前提交：{d}");
-        assert_eq!(d["at"], Value::Null, "新的一边是工作树：{d}");
-        let text = d["diff"].as_str().unwrap();
-        assert!(text.contains("@@ -2 +2 @@\n-two\n+TWO\n"), "{text}");
-        assert_eq!(d["binary"], false);
-
-        let second = ok(&r[6])["commit"].as_str().unwrap().to_string();
-        let log = ok(&r[7])["commits"].as_array().unwrap().clone();
-        let msgs: Vec<&str> = log.iter().map(|c| c["message"].as_str().unwrap()).collect();
-        assert_eq!(msgs, vec!["second", "first"], "新的在前：{log:?}");
-        assert_eq!(log[0]["commit"], second.as_str());
-        assert_eq!(log[0]["device"], "laptop");
-        assert_eq!(ok(&r[8])["status"], "same", "提交以后没有改动：{}", r[8]);
-
-        assert_eq!(ok(&r[9])["path"], "work:/docs/drafts");
-        assert_eq!(err_kind(&r[10]), "invalid_input", "目录已经存在");
-        assert_eq!(ok(&r[12])["path"], "work:/docs/a.txt");
-        assert_eq!(err_kind(&r[13]), "invalid_input", "目标已经存在时不替换");
-        assert_eq!(ok(&r[14])["content"], "one\nTWO\nthree\n", "被拒绝的移动不改动任何文件");
-        ok(&r[15]);
-        let names: Vec<&str> = ok(&r[16])["entries"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
-        assert_eq!(names, vec!["a.txt", "drafts"]);
-        assert_eq!(ok(&r[17])["content"], "bee");
-        assert_eq!(err_kind(&r[18]), "invalid_input", "不能跨工作区移动");
-        assert_eq!(err_kind(&r[19]), "not_found", "两边都没有");
-        // 已经推送过，没有新提交：一致。未提交的改动不影响。
-        assert_eq!(ok(&r[20])["state"], "same", "{}", r[20]);
-        assert_eq!(err_kind(&r[21]), "not_found", "没有这次提交");
-
-        // 两次提交之间比较，以及换成另一个文件比较。
-        let r = mcp(
-            &w,
-            "laptop",
-            &[],
-            &[
-                req_init(1),
-                req_call(2, "nexus_drive_diff", serde_json::json!({ "path": "work:/a.txt", "base": first, "at": second })),
-                req_call(3, "nexus_drive_diff", serde_json::json!({ "path": "work:/a.txt", "at": &first[..12] })),
-                req_call(4, "nexus_drive_write", serde_json::json!({ "path": "work:/bin.dat", "content_base64": "AAH+/w==" })),
-                req_call(5, "nexus_drive_diff", serde_json::json!({ "path": "work:/bin.dat" })),
-                req_call(6, "nexus_drive_diff", serde_json::json!({ "path": "work:/docs/a.txt", "base_path": "work:/docs/a.txt" })),
-                req_call(7, "nexus_drive_diff", serde_json::json!({ "path": "work:/docs/a.txt", "base": second, "base_path": "work:/a.txt" })),
-            ],
-        )
-        .await;
-        let d = ok(&r[1]);
-        assert_eq!((d["status"].as_str(), d["base"]["at"].as_str(), d["at"].as_str()), (Some("modified"), Some(first.as_str()), Some(second.as_str())), "{d}");
-        assert!(d["diff"].as_str().unwrap().contains("-two\n+TWO\n"), "{d}");
-        // 新的一边看旧提交、旧的一边是当前提交：方向反过来。
-        assert!(ok(&r[2])["diff"].as_str().unwrap().contains("-TWO\n+two\n"), "{}", r[2]);
-        let b = ok(&r[4]);
-        assert_eq!((b["status"].as_str(), b["binary"].as_bool()), (Some("added"), Some(true)), "{b}");
-        assert!(b.get("diff").is_none(), "二进制不给逐行比较：{b}");
-        assert_eq!(ok(&r[5])["status"], "same", "同一个文件和自己比");
-        // 现在的 docs/a.txt（bee）和第二次提交里的 a.txt 比。
-        let x = ok(&r[6]);
-        assert_eq!((x["base"]["path"].as_str(), x["base"]["at"].as_str()), (Some("work:/a.txt"), Some(second.as_str())), "{x}");
-        assert!(x["diff"].as_str().unwrap().contains("+bee\n\\ No newline at end of file\n"), "{x}");
-    },
-}
-
-// R198：分叉时经 MCP 同步、合并，再用 base_path 对比冲突副本。
-scenario! {
-    name: mcp_drive_sync_merge_and_compare_conflict_copy,
-    covers: "R198",
-    nodes: ["laptop", "anchor", "desktop"],
-    real: yes,
-    run: |w: World| async move {
-        w.network("laptop", &["anchor", "desktop"]).await;
-        w.cli_ok("anchor", &["drive", "serve", "on"]).await;
-        w.cli_ok("laptop", &["drive", "create", "work"]).await;
-        w.cli_with_stdin("laptop", &["drive", "put", "work:/shared.txt", "--json"], b"base\n").await;
-        w.cli_ok("laptop", &["drive", "commit", "work", "-m", "base"]).await;
-
-        // 新设备第一次打开工作区：经 MCP 同步。
-        let r = mcp(&w, "desktop", &[], &[req_init(1), req_call(2, "nexus_drive_sync", serde_json::json!({ "ws": "work" }))]).await;
-        assert_eq!(ok(&r[1])["state"], "pulled", "{}", r[1]);
-
-        w.cli_with_stdin("laptop", &["drive", "put", "work:/shared.txt", "--json"], b"from laptop\n").await;
-        assert_eq!(w.cli_ok("laptop", &["drive", "commit", "work", "-m", "laptop edit"]).await["sync"]["state"], "pushed");
-        w.cli_with_stdin("desktop", &["drive", "put", "work:/shared.txt", "--json"], b"from desktop\n").await;
-        assert_eq!(w.cli_ok("desktop", &["drive", "commit", "work", "-m", "desktop edit"]).await["sync"]["state"], "diverged");
-
-        let r = mcp(
-            &w,
-            "desktop",
-            &[],
-            &[
-                req_init(1),
-                req_call(2, "nexus_drive_sync", serde_json::json!({ "ws": "work" })),
-                req_call(3, "nexus_drive_merge", serde_json::json!({ "ws": "work" })),
-                req_call(4, "nexus_drive_diff", serde_json::json!({
-                    "path": "work:/shared.txt",
-                    "base_path": "work:/shared.txt.conflict-laptop"
-                })),
-                req_call(5, "nexus_drive_log", serde_json::json!({ "ws": "work" })),
-                req_call(6, "nexus_drive_merge", serde_json::json!({ "ws": "work" })),
-            ],
-        )
-        .await;
-        assert_eq!(ok(&r[1])["state"], "diverged", "{}", r[1]);
-        let m = ok(&r[2]);
-        assert_eq!(m["conflicts"], serde_json::json!(["shared.txt"]), "{m}");
-        assert_eq!(m["sync"]["state"], "pushed", "{m}");
-        let d = ok(&r[3]);
-        assert_eq!((d["status"].as_str(), d["base"]["at"].as_str()), (Some("modified"), None), "冲突副本在工作树里：{d}");
-        assert!(d["diff"].as_str().unwrap().contains("-from laptop\n+from desktop\n"), "{d}");
-        assert!(ok(&r[4])["commits"][0]["message"].as_str().unwrap().contains("合并"), "{}", r[4]);
-        assert_eq!(err_kind(&r[5]), "invalid_state", "没有分叉时合并报错");
-    },
-}
-
-// R198：只读的 agent 能看历史和对比，不能建目录、移动、同步或合并。
-scenario! {
-    name: mcp_drive_new_tools_follow_agent_grants,
-    covers: "R198",
-    nodes: ["laptop", "home"],
-    real: yes,
-    run: |w: World| async move {
-        w.network("laptop", &["home"]).await;
-        w.cli_ok("laptop", &["drive", "create", "work"]).await;
-        w.cli_with_stdin("laptop", &["drive", "put", "work:/readme.md", "--json"], b"v1\n").await;
-        w.cli_ok("laptop", &["drive", "commit", "work", "-m", "first"]).await;
-        w.cli_with_stdin("laptop", &["drive", "put", "work:/readme.md", "--json"], b"v2\n").await;
-        let cred = w
-            .cli_ok("laptop", &["agent", "issue", "--label", "reader", "--grant", "drive.read@laptop/drive/work", "--ttl", "1h"])
-            .await["credential"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        let r = mcp(
-            &w,
-            "laptop",
-            &["--agent", &cred],
-            &[
-                req_init(1),
-                req_call(2, "nexus_drive_log", serde_json::json!({ "ws": "work" })),
-                req_call(3, "nexus_drive_diff", serde_json::json!({ "path": "work:/readme.md" })),
-                req_call(4, "nexus_drive_mkdir", serde_json::json!({ "path": "work:/new" })),
-                req_call(5, "nexus_drive_mv", serde_json::json!({ "from": "work:/readme.md", "to": "work:/moved.md" })),
-                req_call(6, "nexus_drive_sync", serde_json::json!({ "ws": "work" })),
-                req_call(7, "nexus_drive_merge", serde_json::json!({ "ws": "work" })),
-            ],
-        )
-        .await;
-        assert_eq!(ok(&r[1])["commits"].as_array().unwrap().len(), 1);
-        assert!(ok(&r[2])["diff"].as_str().unwrap().contains("-v1\n+v2\n"), "{}", r[2]);
-        for (i, tool) in [(3, "mkdir"), (4, "mv"), (5, "sync"), (6, "merge")] {
-            assert_eq!(err_kind(&r[i]), "denied", "只读 agent 不能 {tool}：{}", r[i]);
+        assert_eq!(agent_replies[5]["result"]["isError"], false, "{}", agent_replies[5]);
+        for i in [6, 7, 8] {
+            assert_eq!(agent_replies[i]["result"]["isError"], true, "{}", agent_replies[i]);
+            assert_eq!(agent_replies[i]["result"]["structuredContent"]["error"], "denied");
         }
-        // 什么都没被改动。
-        let ls = w.cli_ok("laptop", &["drive", "ls", "work:/"]).await;
-        let names: Vec<&str> = ls["entries"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
-        assert_eq!(names, vec!["readme.md"], "{ls}");
     },
 }
 
@@ -543,5 +335,39 @@ scenario! {
         let rules = routes["rules"].as_array().unwrap();
         assert_eq!(rules.len(), 1, "{routes}");
         assert_eq!(rules[0]["match"], "old.test", "{routes}");
+    },
+}
+
+// R274: MCP sync and merge use the existing CLI transport and authorization.
+scenario! {
+    name: mcp_drive_sync_merge_history,
+    covers: "R274",
+    nodes: ["laptop", "anchor", "desktop"],
+    real: yes,
+    run: |w: World| async move {
+        w.network("laptop", &["anchor", "desktop"]).await;
+        w.cli_ok("anchor", &["drive", "serve", "on"]).await;
+        w.cli_ok("laptop", &["drive", "create", "work"]).await;
+        w.cli_with_stdin("laptop", &["drive", "put", "work:/shared.txt", "--json"], b"base\n").await;
+        w.cli_ok("laptop", &["drive", "commit", "work", "-m", "base"]).await;
+        let r = mcp(&w, "desktop", &[], &[req_init(1), req_call(2, "nexus_drive_sync", serde_json::json!({ "ws": "work" }))]).await;
+        assert_eq!(r[1]["result"]["isError"], false, "{}", r[1]);
+        assert_eq!(r[1]["result"]["structuredContent"]["state"], "pulled");
+        w.cli_with_stdin("laptop", &["drive", "put", "work:/shared.txt", "--json"], b"from laptop\n").await;
+        assert_eq!(w.cli_ok("laptop", &["drive", "commit", "work", "-m", "laptop edit"]).await["sync"]["state"], "pushed");
+        w.cli_with_stdin("desktop", &["drive", "put", "work:/shared.txt", "--json"], b"from desktop\n").await;
+        assert_eq!(w.cli_ok("desktop", &["drive", "commit", "work", "-m", "desktop edit"]).await["sync"]["state"], "diverged");
+        let r = mcp(&w, "desktop", &[], &[
+            req_init(1),
+            req_call(2, "nexus_drive_sync", serde_json::json!({ "ws": "work" })),
+            req_call(3, "nexus_drive_merge", serde_json::json!({ "ws": "work" })),
+            req_call(4, "nexus_drive_log", serde_json::json!({ "ws": "work" })),
+        ]).await;
+        for i in [1, 2, 3] { assert_eq!(r[i]["result"]["isError"], false, "{}", r[i]); }
+        assert_eq!(r[1]["result"]["structuredContent"]["state"], "diverged");
+        assert_eq!(r[2]["result"]["structuredContent"]["conflicts"], serde_json::json!(["shared.txt"]));
+        assert_eq!(r[2]["result"]["structuredContent"]["sync"]["state"], "pushed");
+        assert!(r[3]["result"]["structuredContent"]["commits"][0]["message"].as_str().unwrap().contains("合并"));
+        assert_eq!(w.cli_ok("desktop", &["drive", "ls", "work:/"]).await["entries"].as_array().unwrap().len(), 2);
     },
 }

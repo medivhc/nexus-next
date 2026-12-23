@@ -2,8 +2,8 @@
 <!-- Nexus 的 Android 外壳：一个 VpnService 和完整的 N1/N2 控制界面。核心在 libnexus_android.so 里。 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="link.bewith.nexus"
-    android:versionCode="15"
-    android:versionName="0.6.9">
+    android:versionCode="18"
+    android:versionName="0.6.12">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
@@ -63,6 +63,10 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="nexus" android:host="join" />
             </intent-filter>
+            <!-- 长按下拉快捷开关（R251）时由系统打开首页。 -->
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE_PREFERENCES" />
+            </intent-filter>
             <!-- 长按图标的快捷方式：诊断日志（R174）。 -->
             <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />
         </activity>
@@ -90,6 +94,11 @@
             android:targetActivity=".MainActivity"
             android:exported="true"
             android:permission="android.permission.DUMP" />
+        <!-- 固定提交下载仅由本机 UI 发起，无外部 Intent 参数或存储权限。 -->
+        <activity
+            android:name=".WorkspaceDownloadActivity"
+            android:exported="false"
+            android:label="Workspace 下载" />
         <activity
             android:name=".ManagementActivity"
             android:exported="false"
@@ -140,6 +149,25 @@
             </intent-filter>
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="vpn" />
         </service>
+        <!-- 下拉快捷开关（R251）：系统快捷设置里的「Nexus」图块，点按连接/断开，长按打开首页。
+             只有系统（持 BIND_QUICK_SETTINGS_TILE）能绑定它。 -->
+        <service android:name=".NexusTileService"
+            android:exported="true"
+            android:label="Nexus"
+            android:icon="@drawable/ic_stat_nexus"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+            <meta-data android:name="android.service.quicksettings.TOGGLEABLE_TILE" android:value="true" />
+        </service>
+        <!-- 快捷开关的不可见启动页（R251）：需要时弹系统 VPN 授权，同意后启动 VPN。不导出。 -->
+        <activity
+            android:name=".QuickTileActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
         <!-- 手机传感器（R141）：一次采集的页面与采集期间的前台服务（不导出）。 -->
         <activity
             android:name=".SensorCaptureActivity"

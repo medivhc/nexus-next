@@ -5,8 +5,8 @@ use crate::{call, fail, fail_wire, parse_ttl, Ctl, Sink, EXIT_DAEMON_UNREACHABLE
 use clap::Subcommand;
 use nexus_core_proto::connectivity::{RelayScope, TransitLimits};
 use nexus_wire::connectivity::{
-    ConnectivityCtl, ConnectivityCtlResponse, ConnectivityDiagnostics, ConnectivityEvent, ProbeReport, RelayAddSpec,
-    RendezvousAddSpec, TransitServersSpec,
+    ConnectivityCtl, ConnectivityCtlResponse, ConnectivityDiagnostics, ConnectivityEvent, MemberRelayAdmission,
+    ProbeReport, RelayAddSpec, RelayStatusInfo, RendezvousAddSpec, TransitServersSpec,
 };
 use nexus_wire::{CtlRequest, CtlResponse};
 use serde_json::{json, Value};
@@ -254,7 +254,20 @@ pub(crate) async fn run<C: Ctl, K: Sink>(op: Op<'_>, json_out: bool, ctl: &C, si
         }
         other => return fail(sink, crate::EXIT_INTERNAL, "internal", &format!("常驻程序的回应无法理解：{other:?}")),
     };
+    // relay ls 顺带读本机成员中继准入统计（R266，F6③）；老常驻程序不认识时忽略。
+    let member_relay = if matches!(&r, ConnectivityCtlResponse::Relays(_)) {
+        match call(ctl, CtlRequest::Connectivity(ConnectivityCtl::MemberRelayStatus)).await {
+            Ok(CtlResponse::Connectivity(ConnectivityCtlResponse::MemberRelay(a))) => Some(a),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let failed_probe = matches!(&r, ConnectivityCtlResponse::Probe(p) if !p.ok);
+    let loopback_notice = match &r {
+        ConnectivityCtlResponse::Relays(list) => loopback_home_notice(list),
+        _ => None,
+    };
     if json_out {
         let mut v = serde_json::to_value(&r).unwrap_or(Value::Null);
         if let Value::Object(m) = &mut v {
@@ -262,9 +275,19 @@ pub(crate) async fn run<C: Ctl, K: Sink>(op: Op<'_>, json_out: bool, ctl: &C, si
         } else {
             v = json!({ "schema": JSON_SCHEMA, "result": v });
         }
+        if let Some(a) = &member_relay {
+            attach_member_relay(&mut v, a);
+        }
+        if matches!(&r, ConnectivityCtlResponse::Relays(_)) {
+            attach_loopback_notice(&mut v, &loopback_notice);
+        }
         sink.out(format!("{v}\n").as_bytes());
     } else {
-        sink.out(human(&r).as_bytes());
+        let mut text = human(&r);
+        if let Some(line) = member_relay.as_ref().and_then(relay_admission_line) {
+            text.push_str(&line);
+        }
+        sink.out(text.as_bytes());
     }
     if failed_probe {
         crate::EXIT_UNREACHABLE
@@ -355,6 +378,51 @@ fn diagnostics_text(d: &ConnectivityDiagnostics) -> String {
     out
 }
 
+/// loopback home 状态提示（R269）：只有 loopback 中继候选，或 home 实际落在 loopback 上时，
+/// 明示外部设备无法经此 home 到达本机。判定统一复用 `nexus_fabric::relay_url_is_loopback`。
+pub(crate) fn loopback_home_notice(relays: &[RelayStatusInfo]) -> Option<String> {
+    if relays.is_empty() {
+        return None;
+    }
+    const REASON: &str = "外部设备无法经此回环 home 到达本机，仅本机开发/测试可用";
+    if relays.iter().all(|r| nexus_fabric::relay_url_is_loopback(&r.url)) {
+        let urls = relays.iter().map(|r| r.url.as_str()).collect::<Vec<_>>().join(", ");
+        return Some(format!("中继候选只有本机回环地址（loopback）：{urls}；{REASON}；请配置可被其他设备访问的非回环中继"));
+    }
+    if let Some(r) = relays.iter().find(|r| r.home && nexus_fabric::relay_url_is_loopback(&r.url)) {
+        return Some(format!("当前 home 使用本机回环中继（loopback）：{}；{REASON}；请配置或恢复可被其他设备访问的非回环中继", r.url));
+    }
+    None
+}
+
+fn attach_loopback_notice(value: &mut Value, notice: &Option<String>) {
+    if let (Value::Object(map), Some(notice)) = (value, notice) {
+        map.insert("loopback_home_notice".into(), json!(notice));
+    }
+}
+
+fn relay_admission_line(a: &MemberRelayAdmission) -> Option<String> {
+    if !a.serving && a.denied == 0 {
+        return None;
+    }
+    let mut line = if a.serving {
+        format!("本机成员中继：运行中，已拒绝 {} 次", a.denied)
+    } else {
+        format!("本机成员中继：已拒绝 {} 次", a.denied)
+    };
+    if let Some(last) = &a.last_denied {
+        line.push_str(&format!("，最近拒绝：{last}"));
+    }
+    line.push('\n');
+    Some(line)
+}
+
+fn attach_member_relay(value: &mut Value, admission: &MemberRelayAdmission) {
+    if let Value::Object(map) = value {
+        map.insert("member_relay".into(), json!(admission));
+    }
+}
+
 fn human(r: &ConnectivityCtlResponse) -> String {
     match r {
         ConnectivityCtlResponse::Relays(list) => {
@@ -383,6 +451,9 @@ fn human(r: &ConnectivityCtlResponse) -> String {
             }
             if list.is_empty() {
                 out.push_str("没有中继候选\n");
+            }
+            if let Some(notice) = loopback_home_notice(list) {
+                out.push_str(&format!("注意：{notice}\n"));
             }
             out
         }
@@ -450,6 +521,9 @@ fn human(r: &ConnectivityCtlResponse) -> String {
             }
             out
         }
+        ConnectivityCtlResponse::MemberRelay(a) => {
+            relay_admission_line(a).unwrap_or_else(|| "本机没有提供成员中继\n".into())
+        }
         ConnectivityCtlResponse::GatewayTicket { ticket, enabled, name } => {
             if *enabled {
                 format!("{name} 是 LAN Gateway。新设备在局域网里运行：\n\n    nexus join --via lan\n\n或者直接给出网关票据：\n\n    nexus join --via {ticket}\n")
@@ -472,5 +546,82 @@ mod tests {
         assert_eq!(parse_amount("50Mbit"), Some(6_250_000));
         assert_eq!(parse_amount("1GB"), Some(1_000_000_000));
         assert_eq!(parse_amount("1 parsec"), None);
+    }
+}
+
+#[cfg(test)]
+mod relay_admission_tests {
+    // covers: R266
+    use super::*;
+
+    #[test]
+    fn relay_ls_shows_member_relay_admission_denials() {
+        let none = MemberRelayAdmission::default();
+        assert_eq!(relay_admission_line(&none), None);
+        let running = MemberRelayAdmission { serving: true, denied: 0, last_denied: None };
+        let line = relay_admission_line(&running).unwrap();
+        assert!(line.contains("运行中") && line.contains("0 次"), "{line}");
+        let denied = MemberRelayAdmission {
+            serving: true,
+            denied: 2,
+            last_denied: Some("abcd1234：不是本网络名册里的设备：成员中继不提供匿名转发".into()),
+        };
+        let line = relay_admission_line(&denied).unwrap();
+        assert!(line.contains("已拒绝 2 次") && line.contains("最近拒绝：abcd1234：不是本网络名册里的设备"), "{line}");
+        let mut value = json!({ "Relays": [] });
+        attach_member_relay(&mut value, &denied);
+        assert_eq!(value["member_relay"]["serving"], true);
+        assert_eq!(value["member_relay"]["denied"], 2);
+        assert!(value["member_relay"]["last_denied"].as_str().unwrap().contains("不是本网络名册里的设备"));
+    }
+}
+
+#[cfg(test)]
+mod loopback_home_tests {
+    // covers: R269
+    use super::*;
+
+    fn relay(url: &str, home: bool) -> RelayStatusInfo {
+        RelayStatusInfo {
+            id: url.into(),
+            url: url.into(),
+            region: None,
+            scope: RelayScope::Wan,
+            insecure: url.starts_with("http://"),
+            priority: 0,
+            source: "cli".into(),
+            served_by: None,
+            dialable: true,
+            excluded: None,
+            home,
+            connected: home,
+            last_error: None,
+            last_probe: None,
+        }
+    }
+
+    #[test]
+    fn relay_ls_notes_loopback_only_candidates_and_loopback_home() {
+        assert_eq!(loopback_home_notice(&[]), None);
+        assert_eq!(loopback_home_notice(&[relay("https://signal.example", true)]), None);
+        // 只有 loopback 候选（哪怕尚未选出 home）也要明示。
+        let only = loopback_home_notice(&[relay("http://localhost:3340", false)]).expect("只有 loopback 候选应给提示");
+        assert!(only.contains("loopback") && only.contains("外部设备无法经此") && only.contains("仅本机开发"), "{only}");
+        // 混合候选里 loopback 实际被选为 home：同样明示。
+        let selected = loopback_home_notice(&[relay("http://localhost:3340", true), relay("https://signal.example", false)]);
+        let selected = selected.expect("loopback 被选为 home 应给提示");
+        assert!(selected.contains("http://localhost:3340") && selected.contains("外部设备无法经此"), "{selected}");
+        // 混合候选里非 loopback 当 home：loopback 只是普通候选，不告警。
+        assert_eq!(loopback_home_notice(&[relay("http://localhost:3340", false), relay("https://signal.example", true)]), None);
+        // 文本输出带提示、JSON 增加字段。
+        let list = vec![relay("http://localhost:3340", true)];
+        let text = human(&ConnectivityCtlResponse::Relays(list.clone()));
+        assert!(text.contains("注意：") && text.contains("loopback") && text.contains("外部设备无法经此"), "{text}");
+        let mut value = json!({ "Relays": list });
+        attach_loopback_notice(&mut value, &loopback_home_notice(&list));
+        assert!(value["loopback_home_notice"].as_str().unwrap().contains("外部设备无法经此"));
+        let mut healthy = json!({ "Relays": [] });
+        attach_loopback_notice(&mut healthy, &None);
+        assert!(healthy.get("loopback_home_notice").is_none());
     }
 }

@@ -1,14 +1,21 @@
-//! 自动转接（R184）：与某台设备只有中继路径时，自动请求经共同邻居转接；授权到期前续期；
-//! 候选按「本机→转接节点」与「转接节点→目标」往返之和排序。
+//! 自动转接与自动选路（R184/R252）：当前选中路径（中继或直连）持续偏慢时，
+//! 评估经共同邻居转接的预测往返，收益达标才自动申请；授权到期前续期；
+//! 转接路径不再承载流量时放弃路由、释放转接节点名额。候选按「本机→转接节点」
+//! 与「转接节点→目标」往返之和排序，数据面由路径选择器按实测 RTT 裁决
+//! （make-before-break：旧路径全程保留，选路失败不影响现有连接）。
 //!
-//! 这里只做决定（纯状态机，便于测试）；发请求、记事件在 `connectivity.rs`。
+//! 这里只做决定（纯状态机，便于虚拟时间测试）；发请求、记事件在 `connectivity.rs`。
+//! 所有计时只用本地 `now` 且用 saturating 运算：时钟回拨只会延长等待、
+//! 不会提前切换；候选 RTT 是时长量，与通告发布者的时钟无关。
 
 use nexus_core_proto::NodeId;
 use std::collections::{HashMap, HashSet};
 
 /// 自动转接的参数。默认值可由环境变量覆盖（测试与现场调参用）：
 /// `NEXUS_TRANSIT_AUTO=0` 关闭；`NEXUS_TRANSIT_AUTO_PERIOD_MS` 检查间隔；
-/// `NEXUS_TRANSIT_AUTO_GRACE_MS` 只有中继路径多久后才转接；`NEXUS_TRANSIT_TTL_MS` 请求的授权时长。
+/// `NEXUS_TRANSIT_AUTO_GRACE_MS` 当前路径持续偏慢多久后才评估；
+/// `NEXUS_TRANSIT_AUTO_MIN_RTT_MS` 当前 RTT 低于此值不评估（收益不可能达标）；
+/// `NEXUS_TRANSIT_TTL_MS` 请求的授权时长。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TransitAutoSettings {
     pub enabled: bool,
@@ -17,6 +24,17 @@ pub(crate) struct TransitAutoSettings {
     pub ttl_ms: u64,
     pub backoff_min_ms: u64,
     pub backoff_max_ms: u64,
+    /// R252：当前选中路径 RTT 低于此值不评估转接。
+    pub min_current_rtt_ms: u32,
+    /// R252：预测收益至少这么多毫秒、且至少占当前 RTT 的 `benefit_percent`% 才拨号。
+    pub benefit_min_ms: u32,
+    pub benefit_percent: u32,
+    /// R252：路由因未被选用而放弃后，同一目标多久内不再评估（防抖驻留）。
+    pub dwell_ms: u64,
+    /// R252：评估后收益不达标，多久内不重复查询候选（当前路径明显恶化可提前）。
+    pub eval_cooldown_ms: u64,
+    /// R252：选中路径持续不是转接多久后放弃路由（须大于选择器驻留，避免误杀刚建的路径）。
+    pub unused_drop_ms: u64,
 }
 
 impl Default for TransitAutoSettings {
@@ -28,6 +46,12 @@ impl Default for TransitAutoSettings {
             ttl_ms: 10 * 60_000,
             backoff_min_ms: 30_000,
             backoff_max_ms: 5 * 60_000,
+            min_current_rtt_ms: 50,
+            benefit_min_ms: 20,
+            benefit_percent: 20,
+            dwell_ms: 60_000,
+            eval_cooldown_ms: 60_000,
+            unused_drop_ms: 30_000,
         }
     }
 }
@@ -49,6 +73,9 @@ impl TransitAutoSettings {
         if let Some(v) = num("NEXUS_TRANSIT_AUTO_GRACE_MS") {
             s.relay_grace_ms = v;
         }
+        if let Some(v) = num("NEXUS_TRANSIT_AUTO_MIN_RTT_MS") {
+            s.min_current_rtt_ms = v.min(u64::from(u32::MAX)) as u32;
+        }
         if let Some(v) = num("NEXUS_TRANSIT_TTL_MS") {
             s.ttl_ms = v.max(1_000);
         }
@@ -59,11 +86,11 @@ impl TransitAutoSettings {
 /// 一次检查的结论。
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct TransitPlan {
-    /// 需要自动请求转接的目标（转接节点自动选）。
-    pub dial: Vec<NodeId>,
+    /// R252：需要评估转接收益的目标及当前选中路径 RTT（收益达标才真正拨号）。
+    pub evaluate: Vec<(NodeId, Option<u32>)>,
     /// 需要续期的 (目标, 转接节点)。
     pub renew: Vec<(NodeId, NodeId)>,
-    /// 目标已不再连着本机：放弃这条转接（不再续期）。
+    /// 放弃这条转接路由（不再续期、释放转接节点名额；现有连接不受影响）。
     pub drop: Vec<NodeId>,
 }
 
@@ -77,14 +104,23 @@ struct Grant {
 
 #[derive(Default, Debug)]
 pub(crate) struct TransitAuto {
-    /// 目标从什么时候起只有中继路径（毫秒时间戳）。
-    relay_since: HashMap<NodeId, u64>,
+    /// 目标的选中路径从什么时候起持续偏慢（中继/直连且 RTT 达评估门限）。
+    slow_since: HashMap<NodeId, u64>,
+    /// 有转接路由、但选中路径从什么时候起持续不是转接（转接没在承载）。
+    unused_since: HashMap<NodeId, u64>,
+    /// 评估冷却：(下次可再评估的时刻, 评估时的当前 RTT)。
+    eval_cooldown: HashMap<NodeId, (u64, Option<u32>)>,
+    /// 防抖驻留：目标在此时刻前不再评估。
+    dwell_until: HashMap<NodeId, u64>,
     /// 失败退避：(下次可以再试的时刻, 当前退避时长)。
     backoff: HashMap<NodeId, (u64, u64)>,
     /// 本机作为发起方拿到的转接授权。
     grants: HashMap<NodeId, Grant>,
-    /// 正在请求中的目标（避免重复发起）。
+    /// 正在评估/请求中的目标（避免重复发起）。
     pending: HashSet<NodeId>,
+    /// R252：自动评估建立的路由。回收（unused/via 掉线）只作用于这些；
+    /// 手动 `transit connect` 的路由不被自动拆掉，只按原逻辑续期。
+    auto_routes: HashSet<NodeId>,
 }
 
 impl TransitAuto {
@@ -100,78 +136,222 @@ impl TransitAuto {
         routes: &HashMap<NodeId, NodeId>,
     ) -> TransitPlan {
         let mut plan = TransitPlan::default();
-        let active: HashMap<NodeId, &str> = peers.iter().map(|(n, k, _)| (*n, *k)).collect();
-        self.relay_since.retain(|n, _| active.get(n) == Some(&"relay"));
-        for (n, kind) in &active {
-            if *kind == "relay" {
-                self.relay_since.entry(*n).or_insert(now);
+        // R252：自动选路关闭（NEXUS_TRANSIT_AUTO=0 或策略不允许发起）时
+        // 不评估、不回收、不做续期判定；已有路由靠授权 TTL 自然到期，
+        // 手动路由同样如此（文档已注明）。
+        if !settings.enabled {
+            return plan;
+        }
+        let active: HashMap<NodeId, (&str, Option<u32>)> =
+            peers.iter().map(|(n, k, r)| (*n, (*k, *r))).collect();
+        // R252：慢路径 = 选中中继或直连且 RTT 达门限（中继 RTT 未知也评估，
+        // 收益门会用预测值兜底）；快路径/转接路径不评估。
+        let slow = |kind: &str, rtt: Option<u32>| match kind {
+            "relay" => rtt.is_none_or(|r| r >= settings.min_current_rtt_ms),
+            "direct" => rtt.is_some_and(|r| r >= settings.min_current_rtt_ms),
+            _ => false,
+        };
+        self.slow_since
+            .retain(|n, _| active.get(n).is_some_and(|(k, r)| slow(k, *r)));
+        for (n, (kind, rtt)) in &active {
+            if slow(kind, *rtt) {
+                self.slow_since.entry(*n).or_insert(now);
             }
         }
         // 手动建立（`nexus transit connect`）后才知道的路由也纳入续期，但没有授权时间时按刚授权计。
         for (target, via) in routes {
-            self.grants.entry(*target).or_insert(Grant { via: *via, granted_at: now, ttl_ms: settings.ttl_ms, renewing: false });
+            self.grants.entry(*target).or_insert(Grant {
+                via: *via,
+                granted_at: now,
+                ttl_ms: settings.ttl_ms,
+                renewing: false,
+            });
         }
         self.grants.retain(|t, _| routes.contains_key(t));
 
-        for (target, g) in self.grants.iter_mut() {
-            if g.renewing || now < g.granted_at + g.ttl_ms * 7 / 10 {
+        // R252：自动路由重评估（手动路由不回收）。选中路径不是转接 =
+        // 选择器已按实测 RTT 选走（直连/中继更快，或转接路径已死），流量
+        // 早已回退、不断联；这里只负责回收本机路由记录，via 侧名额靠
+        // 授权 TTL 到期释放（无撤销通知协议）。via 本身不在线时立即回收
+        // 且不罚驻留，可马上评估其他 via；via 还在但路径未被选用时等
+        // unused_drop_ms（>选择器驻留）再回收并进入驻留（绝对防抖，与
+        // 评估冷却分工：冷却只管收益不达标、可因恶化提前重评）。
+        self.unused_since.retain(|t, _| routes.contains_key(t));
+        self.auto_routes.retain(|t| routes.contains_key(t));
+        for (target, via) in routes {
+            if !self.auto_routes.contains(target) {
                 continue;
             }
-            // 到了续期时刻：目标还连着、且没有直连就续；不连了或直连已恢复就放弃（不为闲置的转接占着转接节点的名额）。
-            if active.get(target).is_some_and(|k| *k != "direct") {
+            let Some((kind, _)) = active.get(target) else {
+                self.unused_since.remove(target);
+                continue;
+            };
+            if *kind == "transit" {
+                self.unused_since.remove(target);
+                continue;
+            }
+            if !active.contains_key(via) {
+                plan.drop.push(*target);
+                self.unused_since.remove(target);
+                continue;
+            }
+            let since = *self.unused_since.entry(*target).or_insert(now);
+            if now.saturating_sub(since) >= settings.unused_drop_ms {
+                plan.drop.push(*target);
+                self.unused_since.remove(target);
+                self.dwell_until
+                    .insert(*target, now.saturating_add(settings.dwell_ms));
+            }
+        }
+
+        for (target, g) in self.grants.iter_mut() {
+            if g.renewing || plan.drop.contains(target) {
+                continue;
+            }
+            if now < g.granted_at.saturating_add(g.ttl_ms * 7 / 10) {
+                continue;
+            }
+            // 到了续期时刻。手动路由：目标还连着就续（不因选择器选走而
+            // 拆用户的显式路由），不连了才放弃。自动路由：转接还在承载、
+            // 或未被选用尚未持续满 unused_drop_ms（与 unused 回收同一
+            // 持续判定，避免续期时刻单点采样误杀）才续；持续未被选用或
+            // 目标不连了就放弃，不为闲置转接占 via 名额（名额靠 TTL 释放）。
+            let is_auto = self.auto_routes.contains(target);
+            let unused_sustained = self
+                .unused_since
+                .get(target)
+                .is_some_and(|since| now.saturating_sub(*since) >= settings.unused_drop_ms);
+            let renew = match active.get(target) {
+                None => false,
+                Some((kind, _)) => !is_auto || *kind == "transit" || !unused_sustained,
+            };
+            if renew {
                 g.renewing = true;
                 plan.renew.push((*target, g.via));
             } else {
                 plan.drop.push(*target);
+                if is_auto {
+                    if let Some((_, rtt)) = active.get(target) {
+                        self.eval_cooldown.insert(
+                            *target,
+                            (now.saturating_add(settings.eval_cooldown_ms), *rtt),
+                        );
+                    }
+                }
             }
         }
         for t in &plan.drop {
             self.grants.remove(t);
+            self.auto_routes.remove(t);
         }
 
-        if settings.enabled {
-            for (target, since) in &self.relay_since {
-                if *target == me || !members.contains(target) || routes.contains_key(target) || self.pending.contains(target) {
+        {
+
+            for (target, since) in &self.slow_since {
+                if *target == me
+                    || !members.contains(target)
+                    || routes.contains_key(target)
+                    || self.pending.contains(target)
+                {
                     continue;
                 }
                 if now.saturating_sub(*since) < settings.relay_grace_ms {
                     continue;
                 }
-                if self.backoff.get(target).is_some_and(|(next, _)| now < *next) {
+                if self
+                    .backoff
+                    .get(target)
+                    .is_some_and(|(next, _)| now < *next)
+                {
                     continue;
                 }
-                plan.dial.push(*target);
+                if self
+                    .dwell_until
+                    .get(target)
+                    .is_some_and(|until| now < *until)
+                {
+                    continue;
+                }
+                let current_rtt = active.get(target).and_then(|(_, r)| *r);
+                if let Some((until, at_eval)) = self.eval_cooldown.get(target) {
+                    if now < *until {
+                        // 冷却内只在当前路径明显恶化时提前重评（≥25% 且 ≥20ms）。
+                        let worsened = match (current_rtt, at_eval) {
+                            (Some(c), Some(e)) => u64::from(c) >= u64::from(*e) * 5 / 4 + 20,
+                            _ => false,
+                        };
+                        if !worsened {
+                            continue;
+                        }
+                    }
+                }
+                plan.evaluate.push((*target, current_rtt));
             }
-            plan.dial.sort_by_key(|n| n.0);
-            for t in &plan.dial {
+            plan.evaluate.sort_by_key(|(n, _)| n.0);
+            for (t, _) in &plan.evaluate {
                 self.pending.insert(*t);
             }
         }
         plan.drop.sort_by_key(|n| n.0);
+        plan.drop.dedup();
         plan.renew.sort_by_key(|(n, _)| n.0);
         plan
     }
 
-    /// 自动请求（或续期）成功：记下授权，清退避。
+    /// 自动请求（或续期）成功：记下授权，清退避与冷却。
     pub(crate) fn granted(&mut self, now: u64, target: NodeId, via: NodeId, ttl_ms: u64) {
         self.pending.remove(&target);
         self.backoff.remove(&target);
-        self.grants.insert(target, Grant { via, granted_at: now, ttl_ms: ttl_ms.max(1_000), renewing: false });
+        self.eval_cooldown.remove(&target);
+        self.unused_since.remove(&target);
+        self.grants.insert(
+            target,
+            Grant {
+                via,
+                granted_at: now,
+                ttl_ms: ttl_ms.max(1_000),
+                renewing: false,
+            },
+        );
     }
 
-    /// 自动请求失败：退避 30 秒起、每次翻倍、最多 5 分钟。
+    /// R252：评估完成但预测收益不达标（或无可用候选）：进入评估冷却，
+    /// 当前路径保持不变、不拨号。
+    pub(crate) fn evaluated_no_benefit(
+        &mut self,
+        now: u64,
+        settings: &TransitAutoSettings,
+        target: NodeId,
+        current_rtt: Option<u32>,
+    ) {
+        self.pending.remove(&target);
+        self.eval_cooldown.insert(
+            target,
+            (now.saturating_add(settings.eval_cooldown_ms), current_rtt),
+        );
+    }
+
+    /// 自动请求失败：退避 30 秒起、每次翻倍、最多 5 分钟。旧路径全程保留。
     pub(crate) fn dial_failed(&mut self, now: u64, settings: &TransitAutoSettings, target: NodeId) {
         self.pending.remove(&target);
         let delay = match self.backoff.get(&target) {
             Some((_, d)) => (d.saturating_mul(2)).min(settings.backoff_max_ms),
             None => settings.backoff_min_ms,
         };
-        self.backoff.insert(target, (now + delay, delay));
+        self.backoff
+            .insert(target, (now.saturating_add(delay), delay));
+    }
+
+    /// R252：标记这条路由是自动评估建立的（可被自动回收）。
+    pub(crate) fn mark_auto(&mut self, target: NodeId) {
+        self.auto_routes.insert(target);
     }
 
     /// 续期被拒或失败：放弃这条转接。
     pub(crate) fn renew_failed(&mut self, target: NodeId) {
         self.grants.remove(&target);
+        self.auto_routes.remove(&target);
+        self.unused_since.remove(&target);
     }
 
     #[cfg(test)]
@@ -180,14 +360,49 @@ impl TransitAuto {
     }
 }
 
-/// 转接候选排序：`(候选, 本机→候选 RTT, 候选→目标 RTT)`。按两段之和升序；
-/// 本机到候选的 RTT 未知的排在已知的后面；目标段 RTT 未知按最大计。
-pub(crate) fn rank_transit_candidates(mut c: Vec<(NodeId, Option<u32>, Option<u32>)>) -> Vec<NodeId> {
+/// R252 收益门：预测转接往返（两腿之和）相对当前选中路径 RTT 的收益是否达标。
+/// 预测未知（任一腿 RTT 未知）不拨号——证明不了收益就不占用转接节点；
+/// 当前 RTT 未知（仅中继）时要求预测低于评估门限。手动 `--via` 不受此门限制。
+pub(crate) fn predicted_benefit_ok(
+    settings: &TransitAutoSettings,
+    current_rtt: Option<u32>,
+    predicted_rtt: Option<u32>,
+) -> bool {
+    let Some(predicted) = predicted_rtt else {
+        return false;
+    };
+    match current_rtt {
+        Some(current) => {
+            let need = settings
+                .benefit_min_ms
+                .max(current.saturating_mul(settings.benefit_percent) / 100);
+            current >= predicted.saturating_add(need)
+        }
+        None => predicted < settings.min_current_rtt_ms,
+    }
+}
+
+/// 转接候选排序：`(候选, 本机→候选 RTT, 候选→目标 RTT)`。按两段之和升序，
+/// 返回 `(候选, 预测往返)`；任一腿 RTT 未知时预测为 `None`（R252 收益门
+/// 据此拒绝自动拨号），排序上排在已知候选后面。
+pub(crate) fn rank_transit_candidates(
+    mut c: Vec<(NodeId, Option<u32>, Option<u32>)>,
+) -> Vec<(NodeId, Option<u32>)> {
+    let predicted = |ab: Option<u32>, bc: Option<u32>| match (ab, bc) {
+        (Some(a), Some(b)) => Some(a.saturating_add(b)),
+        _ => None,
+    };
     c.sort_by_key(|(n, ab, bc)| {
-        let bc = u64::from(bc.unwrap_or(u32::MAX));
-        (ab.is_none(), u64::from(ab.unwrap_or(0)) + bc, n.0)
+        (
+            predicted(*ab, *bc).is_none(),
+            ab.is_none(),
+            predicted(*ab, *bc).unwrap_or(u32::MAX),
+            n.0,
+        )
     });
-    c.into_iter().map(|(n, _, _)| n).collect()
+    c.into_iter()
+        .map(|(n, ab, bc)| (n, predicted(ab, bc)))
+        .collect()
 }
 
 /// 拿到某个候选的转接授权后怎么办（R188）。
@@ -236,17 +451,40 @@ mod r188_tests {
 
     #[test]
     fn admin_upgrades_only_the_legacy_default_policy_once() {
-        let legacy = TransitPolicy { servers: TransitServers::Disabled, ..TransitPolicy::default() };
+        let legacy = TransitPolicy {
+            servers: TransitServers::Disabled,
+            ..TransitPolicy::default()
+        };
         assert!(needs_transit_default_migration(false, true, Some(&legacy)));
         // 已检查过（含管理员显式设置过策略）、不是管理设备、没有配置、策略已被定制：都不动。
         assert!(!needs_transit_default_migration(true, true, Some(&legacy)));
-        assert!(!needs_transit_default_migration(false, false, Some(&legacy)));
+        assert!(!needs_transit_default_migration(
+            false,
+            false,
+            Some(&legacy)
+        ));
         assert!(!needs_transit_default_migration(false, true, None));
-        assert!(!needs_transit_default_migration(false, true, Some(&TransitPolicy::default())));
-        let custom = TransitPolicy { servers: TransitServers::Disabled, denied_servers: vec![NodeId([9; 32])], ..TransitPolicy::default() };
+        assert!(!needs_transit_default_migration(
+            false,
+            true,
+            Some(&TransitPolicy::default())
+        ));
+        let custom = TransitPolicy {
+            servers: TransitServers::Disabled,
+            denied_servers: vec![NodeId([9; 32])],
+            ..TransitPolicy::default()
+        };
         assert!(!needs_transit_default_migration(false, true, Some(&custom)));
-        let no_requests = TransitPolicy { requests_allowed: false, servers: TransitServers::Disabled, denied_servers: vec![] };
-        assert!(!needs_transit_default_migration(false, true, Some(&no_requests)));
+        let no_requests = TransitPolicy {
+            requests_allowed: false,
+            servers: TransitServers::Disabled,
+            denied_servers: vec![],
+        };
+        assert!(!needs_transit_default_migration(
+            false,
+            true,
+            Some(&no_requests)
+        ));
     }
 }
 
@@ -265,49 +503,84 @@ mod tests {
     }
 
     fn settings() -> TransitAutoSettings {
-        TransitAutoSettings { ttl_ms: 10_000, ..TransitAutoSettings::default() }
+        TransitAutoSettings {
+            ttl_ms: 10_000,
+            ..TransitAutoSettings::default()
+        }
     }
 
     #[test]
-    fn auto_dials_only_after_relay_only_grace() {
+    fn auto_evaluates_only_after_slow_path_grace() {
         let s = settings();
         let mut a = TransitAuto::default();
         let routes = HashMap::new();
         let peers = [(C, "relay", Some(70)), (B, "direct", Some(40))];
-        assert!(a.plan(0, &s, ME, &peers, &members(), &routes).dial.is_empty(), "刚变成只有中继路径，先等一会儿");
-        assert!(a.plan(4_000, &s, ME, &peers, &members(), &routes).dial.is_empty());
-        assert_eq!(a.plan(5_000, &s, ME, &peers, &members(), &routes).dial, vec![C]);
+        assert!(
+            a.plan(0, &s, ME, &peers, &members(), &routes)
+                .evaluate
+                .is_empty(),
+            "刚变成只有中继路径，先等一会儿"
+        );
+        assert!(a
+            .plan(4_000, &s, ME, &peers, &members(), &routes)
+            .evaluate
+            .is_empty());
+        assert_eq!(
+            a.plan(5_000, &s, ME, &peers, &members(), &routes).evaluate,
+            vec![(C, Some(70))]
+        );
         // 请求进行中不重复发起。
-        assert!(a.plan(6_000, &s, ME, &peers, &members(), &routes).dial.is_empty());
+        assert!(a
+            .plan(6_000, &s, ME, &peers, &members(), &routes)
+            .evaluate
+            .is_empty());
     }
 
     #[test]
-    fn no_dial_for_direct_existing_route_non_member_or_self_or_disabled() {
+    fn no_evaluate_for_fast_direct_existing_route_non_member_or_self_or_disabled() {
         let s = settings();
         let mut a = TransitAuto::default();
-        let peers = [(C, "direct", Some(10)), (D, "relay", Some(70)), (ME, "relay", None), (NodeId([9; 32]), "relay", None)];
+        let peers = [
+            (C, "direct", Some(10)),
+            (D, "relay", Some(70)),
+            (ME, "relay", None),
+            (NodeId([9; 32]), "relay", None),
+        ];
         let routes: HashMap<_, _> = [(D, B)].into_iter().collect();
         a.plan(0, &s, ME, &peers, &members(), &routes);
         let p = a.plan(60_000, &s, ME, &peers, &members(), &routes);
-        assert!(p.dial.is_empty(), "{p:?}");
+        assert!(p.evaluate.is_empty(), "{p:?}");
 
-        let off = TransitAutoSettings { enabled: false, ..s };
+        let off = TransitAutoSettings {
+            enabled: false,
+            ..s
+        };
         let mut a = TransitAuto::default();
         let peers = [(C, "relay", Some(70))];
         a.plan(0, &off, ME, &peers, &members(), &HashMap::new());
-        assert!(a.plan(60_000, &off, ME, &peers, &members(), &HashMap::new()).dial.is_empty());
+        assert!(a
+            .plan(60_000, &off, ME, &peers, &members(), &HashMap::new())
+            .evaluate
+            .is_empty());
     }
 
     #[test]
-    fn relay_timer_resets_when_path_changes() {
+    fn slow_timer_resets_when_path_changes() {
         let s = settings();
         let mut a = TransitAuto::default();
         let routes = HashMap::new();
         a.plan(0, &s, ME, &[(C, "relay", None)], &members(), &routes);
         a.plan(3_000, &s, ME, &[(C, "direct", None)], &members(), &routes);
         a.plan(4_000, &s, ME, &[(C, "relay", None)], &members(), &routes);
-        assert!(a.plan(8_000, &s, ME, &[(C, "relay", None)], &members(), &routes).dial.is_empty());
-        assert_eq!(a.plan(9_000, &s, ME, &[(C, "relay", None)], &members(), &routes).dial, vec![C]);
+        assert!(a
+            .plan(8_000, &s, ME, &[(C, "relay", None)], &members(), &routes)
+            .evaluate
+            .is_empty());
+        assert_eq!(
+            a.plan(9_000, &s, ME, &[(C, "relay", None)], &members(), &routes)
+                .evaluate,
+            vec![(C, None)]
+        );
     }
 
     #[test]
@@ -320,10 +593,16 @@ mod tests {
         let mut now = 5_000;
         let mut expect = 30_000;
         for _ in 0..6 {
-            assert_eq!(a.plan(now, &s, ME, &peers, &members(), &routes).dial, vec![C]);
+            assert_eq!(
+                a.plan(now, &s, ME, &peers, &members(), &routes).evaluate,
+                vec![(C, None)]
+            );
             a.dial_failed(now, &s, C);
             assert_eq!(a.backoff_of(C), Some(expect));
-            assert!(a.plan(now + expect - 1, &s, ME, &peers, &members(), &routes).dial.is_empty());
+            assert!(a
+                .plan(now + expect - 1, &s, ME, &peers, &members(), &routes)
+                .evaluate
+                .is_empty());
             now += expect;
             expect = (expect * 2).min(300_000);
         }
@@ -341,14 +620,29 @@ mod tests {
         let peers = [(C, "transit", Some(75))];
         let routes: HashMap<_, _> = [(C, B)].into_iter().collect();
         a.granted(1_000, C, B, 10_000);
-        assert!(a.plan(7_999, &s, ME, &peers, &members(), &routes).renew.is_empty());
-        assert_eq!(a.plan(8_000, &s, ME, &peers, &members(), &routes).renew, vec![(C, B)]);
+        assert!(a
+            .plan(7_999, &s, ME, &peers, &members(), &routes)
+            .renew
+            .is_empty());
+        assert_eq!(
+            a.plan(8_000, &s, ME, &peers, &members(), &routes).renew,
+            vec![(C, B)]
+        );
         // 续期进行中不重复。
-        assert!(a.plan(8_500, &s, ME, &peers, &members(), &routes).renew.is_empty());
+        assert!(a
+            .plan(8_500, &s, ME, &peers, &members(), &routes)
+            .renew
+            .is_empty());
         // 续期成功：从新时刻重新计时。
         a.granted(9_000, C, B, 10_000);
-        assert!(a.plan(15_999, &s, ME, &peers, &members(), &routes).renew.is_empty());
-        assert_eq!(a.plan(16_000, &s, ME, &peers, &members(), &routes).renew, vec![(C, B)]);
+        assert!(a
+            .plan(15_999, &s, ME, &peers, &members(), &routes)
+            .renew
+            .is_empty());
+        assert_eq!(
+            a.plan(16_000, &s, ME, &peers, &members(), &routes).renew,
+            vec![(C, B)]
+        );
         // 续期被拒：不再续。
         a.renew_failed(C);
         let routes_after: HashMap<NodeId, NodeId> = HashMap::new();
@@ -362,10 +656,17 @@ mod tests {
         let mut a = TransitAuto::default();
         let routes: HashMap<_, _> = [(C, B)].into_iter().collect();
         a.plan(0, &s, ME, &[(C, "transit", None)], &members(), &routes);
-        assert_eq!(a.plan(7_000, &s, ME, &[(C, "transit", None)], &members(), &routes).renew, vec![(C, B)]);
+        assert_eq!(
+            a.plan(7_000, &s, ME, &[(C, "transit", None)], &members(), &routes)
+                .renew,
+            vec![(C, B)]
+        );
         a.granted(8_000, C, B, 10_000);
         // 目标暂时不在活跃列表里不立即放弃；到续期时刻仍不在才放弃。
-        assert!(a.plan(9_000, &s, ME, &[], &members(), &routes).drop.is_empty());
+        assert!(a
+            .plan(9_000, &s, ME, &[], &members(), &routes)
+            .drop
+            .is_empty());
         let p = a.plan(15_000, &s, ME, &[], &members(), &routes);
         assert_eq!(p.drop, vec![C]);
         assert!(p.renew.is_empty());
@@ -383,7 +684,10 @@ mod tests {
             (b3, None, Some(1)),       // 本机到它的 RTT 未知
             (b4, Some(30), None),      // 目标段未知
         ]);
-        assert_eq!(ranked, vec![b2, b1, b4, b3]);
+        assert_eq!(
+            ranked,
+            vec![(b2, Some(70)), (b1, Some(210)), (b4, None), (b3, None)]
+        );
     }
 
     #[test]
@@ -397,6 +701,227 @@ mod tests {
         assert!(!s.enabled);
         assert_eq!(s.period_ms, 250);
         assert_eq!(s.ttl_ms, 5_000);
-        assert_eq!(TransitAutoSettings::from_lookup(|_| None), TransitAutoSettings::default());
+        assert_eq!(
+            TransitAutoSettings::from_lookup(|_| None),
+            TransitAutoSettings::default()
+        );
+    }
+}
+
+#[cfg(test)]
+mod r252_tests {
+    // covers: R252
+    use super::*;
+
+    const ME: NodeId = NodeId([1; 32]);
+    const B: NodeId = NodeId([2; 32]);
+    const C: NodeId = NodeId([3; 32]);
+    const D: NodeId = NodeId([4; 32]);
+
+    fn members() -> HashSet<NodeId> {
+        [B, C, D].into_iter().collect()
+    }
+    fn settings() -> TransitAutoSettings {
+        TransitAutoSettings {
+            ttl_ms: 10_000,
+            ..TransitAutoSettings::default()
+        }
+    }
+
+    #[test]
+    fn benefit_gate_picks_lowest_latency_and_rejects_small_gains() {
+        let s = settings();
+        // 矩阵例：tencent→proxy-tw 中继 827，经 hermes 预测 77 → 拨。
+        assert!(predicted_benefit_ok(&s, Some(827), Some(77)));
+        // anchor→k60 直连 235，预测 165：收益 70 ≥ max(20, 47) → 拨。
+        assert!(predicted_benefit_ok(&s, Some(235), Some(165)));
+        // 收益不足：300→270 只省 30 < 20%（60）→ 不拨（滞回）。
+        assert!(!predicted_benefit_ok(&s, Some(300), Some(270)));
+        // 小 RTT：60→45 省 15 < 20ms 下限 → 不拨。
+        assert!(!predicted_benefit_ok(&s, Some(60), Some(45)));
+        // 预测未知不拨；当前未知（中继）只接受预测低于门限。
+        assert!(!predicted_benefit_ok(&s, Some(827), None));
+        assert!(predicted_benefit_ok(&s, None, Some(40)));
+        assert!(!predicted_benefit_ok(&s, None, Some(80)));
+    }
+
+    #[test]
+    fn slow_direct_evaluates_fast_paths_do_not() {
+        let s = settings();
+        let mut a = TransitAuto::default();
+        let routes = HashMap::new();
+        // 慢直连 235 与慢中继 827 都评估；快中继 15、快直连 14 不评估。
+        let peers = [
+            (C, "direct", Some(235)),
+            (D, "relay", Some(827)),
+            (B, "relay", Some(15)),
+        ];
+        a.plan(0, &s, ME, &peers, &members(), &routes);
+        let p = a.plan(5_000, &s, ME, &peers, &members(), &routes);
+        assert_eq!(p.evaluate, vec![(C, Some(235)), (D, Some(827))]);
+        let mut a = TransitAuto::default();
+        let peers = [(C, "direct", Some(14)), (D, "relay", Some(15))];
+        a.plan(0, &s, ME, &peers, &members(), &routes);
+        assert!(a
+            .plan(60_000, &s, ME, &peers, &members(), &routes)
+            .evaluate
+            .is_empty());
+    }
+
+    #[test]
+    fn no_benefit_cooldown_and_worsening_reopens() {
+        let s = settings();
+        let mut a = TransitAuto::default();
+        let routes = HashMap::new();
+        let peers = [(C, "relay", Some(300))];
+        a.plan(0, &s, ME, &peers, &members(), &routes);
+        assert_eq!(
+            a.plan(5_000, &s, ME, &peers, &members(), &routes).evaluate,
+            vec![(C, Some(300))]
+        );
+        a.evaluated_no_benefit(5_000, &s, C, Some(300));
+        // 冷却内同等 RTT 不重复评估。
+        assert!(a
+            .plan(30_000, &s, ME, &peers, &members(), &routes)
+            .evaluate
+            .is_empty());
+        // 当前路径明显恶化（300→400 ≥ 300*1.25+20）提前重评。
+        let worse = [(C, "relay", Some(400))];
+        assert_eq!(
+            a.plan(31_000, &s, ME, &worse, &members(), &routes).evaluate,
+            vec![(C, Some(400))]
+        );
+        a.evaluated_no_benefit(31_000, &s, C, Some(400));
+        // 冷却到期后正常重评。
+        assert_eq!(
+            a.plan(91_000, &s, ME, &worse, &members(), &routes).evaluate,
+            vec![(C, Some(400))]
+        );
+    }
+
+    #[test]
+    fn via_offline_drops_immediately_and_reevaluates_without_dwell() {
+        let s = settings();
+        let mut a = TransitAuto::default();
+        let routes: HashMap<_, _> = [(C, B)].into_iter().collect();
+        a.granted(0, C, B, 600_000);
+        a.mark_auto(C);
+        // via B 不在活跃集、选中已回退中继 350：立即 drop（流量早已回退，不断联）。
+        let peers = [(C, "relay", Some(350))];
+        let p = a.plan(1_000, &s, ME, &peers, &members(), &routes);
+        assert_eq!(p.drop, vec![C]);
+        // 无驻留惩罚：慢路径持续满 grace 后立即评估其他 via。
+        let p = a.plan(6_000, &s, ME, &peers, &members(), &HashMap::new());
+        assert_eq!(p.evaluate, vec![(C, Some(350))]);
+    }
+
+    #[test]
+    fn unused_route_drops_after_delay_then_dwells() {
+        let s = settings();
+        let mut a = TransitAuto::default();
+        let routes: HashMap<_, _> = [(C, B)].into_iter().collect();
+        a.granted(0, C, B, 600_000);
+        a.mark_auto(C);
+        // via 还在、但选择器选了直连 200（转接实测更差）：30s 内不回收
+        // （刚建路径可能还在选择器驻留期），满 30s 回收并驻留。
+        let peers = [(C, "direct", Some(200)), (B, "direct", Some(20))];
+        assert!(a
+            .plan(0, &s, ME, &peers, &members(), &routes)
+            .drop
+            .is_empty());
+        assert!(a
+            .plan(29_999, &s, ME, &peers, &members(), &routes)
+            .drop
+            .is_empty());
+        assert_eq!(
+            a.plan(30_000, &s, ME, &peers, &members(), &routes).drop,
+            vec![C]
+        );
+        // 驻留 60s 内不重新评估同一目标（防抖），到期后才评估。
+        assert!(a
+            .plan(60_000, &s, ME, &peers, &members(), &HashMap::new())
+            .evaluate
+            .is_empty());
+        assert_eq!(
+            a.plan(95_000, &s, ME, &peers, &members(), &HashMap::new())
+                .evaluate,
+            vec![(C, Some(200))]
+        );
+    }
+
+    #[test]
+    fn renew_only_while_transit_carries_sustained() {
+        let s = settings();
+        let routes: HashMap<_, _> = [(C, B)].into_iter().collect();
+        let peers = [(C, "relay", Some(90)), (B, "direct", Some(20))];
+        // 续期时刻单点采样选中中继、但未被选用未持续满 unused_drop_ms：
+        // 照常续期（与 unused 回收同一持续判定，不单点误杀）。
+        let mut a = TransitAuto::default();
+        a.granted(0, C, B, 10_000);
+        a.mark_auto(C);
+        let p = a.plan(7_000, &s, ME, &peers, &members(), &routes);
+        assert_eq!(p.renew, vec![(C, B)]);
+        assert!(p.drop.is_empty());
+        // 未被选用持续满 unused_drop_ms：回收、不续期。
+        let mut a = TransitAuto::default();
+        a.granted(0, C, B, 600_000);
+        a.mark_auto(C);
+        assert!(a.plan(0, &s, ME, &peers, &members(), &routes).drop.is_empty());
+        let p = a.plan(30_000, &s, ME, &peers, &members(), &routes);
+        assert_eq!(p.drop, vec![C]);
+        assert!(p.renew.is_empty());
+    }
+
+    #[test]
+    fn manual_route_never_auto_reclaimed_and_disabled_means_noop() {
+        let s = settings();
+        let routes: HashMap<_, _> = [(C, B)].into_iter().collect();
+        // 手动路由：选中直连持续 60 秒、via 不在线，也不回收；续期照常。
+        let mut a = TransitAuto::default();
+        a.granted(0, C, B, 10_000);
+        let peers = [(C, "direct", Some(200))];
+        assert!(a.plan(0, &s, ME, &peers, &members(), &routes).drop.is_empty());
+        let p = a.plan(60_000, &s, ME, &peers, &members(), &routes);
+        assert!(p.drop.is_empty(), "手动路由不被自动回收: {p:?}");
+        assert_eq!(p.renew, vec![(C, B)]);
+        // enabled=false：不评估、不回收、不续期判定（路由靠 TTL 到期）。
+        let off = TransitAutoSettings { enabled: false, ..s };
+        let mut a = TransitAuto::default();
+        a.granted(0, C, B, 10_000);
+        a.mark_auto(C);
+        let peers = [(C, "relay", Some(827))];
+        let p = a.plan(60_000, &off, ME, &peers, &members(), &routes);
+        assert_eq!(p, TransitPlan::default());
+        let p = a.plan(60_000, &off, ME, &peers, &members(), &HashMap::new());
+        assert_eq!(p, TransitPlan::default());
+    }
+
+    #[test]
+    fn clock_stepping_back_never_switches_early() {
+        let s = settings();
+        let mut a = TransitAuto::default();
+        let routes = HashMap::new();
+        let peers = [(C, "relay", Some(827))];
+        a.plan(100_000, &s, ME, &peers, &members(), &routes);
+        // 时钟回拨：saturating 运算使 grace 未满，不提前评估。
+        assert!(a
+            .plan(50_000, &s, ME, &peers, &members(), &routes)
+            .evaluate
+            .is_empty());
+        assert!(a
+            .plan(104_999, &s, ME, &peers, &members(), &routes)
+            .evaluate
+            .is_empty());
+        assert_eq!(
+            a.plan(105_000, &s, ME, &peers, &members(), &routes)
+                .evaluate,
+            vec![(C, Some(827))]
+        );
+        // 拨号失败退避同样不受回拨影响（旧路径保留、只是更晚重试）。
+        a.dial_failed(105_000, &s, C);
+        assert!(a
+            .plan(60_000, &s, ME, &peers, &members(), &routes)
+            .evaluate
+            .is_empty());
     }
 }

@@ -11,7 +11,7 @@ use nexus_wire::connectivity::{
 use nexus_wire::management::{
     AppDomainRule, AppSelector,
     EventCursor, EventLevel, ManagedRequest, ManagedResponse, ManagedState, ManagementScope, PolicyConfig,
-    PolicyPreview, StateView, MAX_POLICY_BYTES,
+    PolicyPreview, StateView,
 };
 use nexus_wire::{CtlRequest, CtlResponse, ServiceInfo};
 use serde::{Deserialize, Serialize};
@@ -958,23 +958,7 @@ pub(crate) fn managed_node(node: String) -> Result<String, Error> {
 }
 
 pub(crate) fn policy_config(raw: &str) -> Result<PolicyConfig, Error> {
-    if raw.len() > MAX_POLICY_BYTES {
-        return Err(Error::new("invalid_input", "策略文件超过大小上限"));
-    }
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Config {
-        routes: Vec<Rule>,
-        dns_rules: Vec<nexus_net_core::dns_policy::DnsRule>,
-        exit_policies: std::collections::BTreeMap<String, nexus_net_core::policy::PolicyConstraint>,
-        app_routes: Option<Vec<nexus_wire::management::ManagedAppRule>>,
-        /// R150：应用 × 域名/地址段交叉规则，可省略。
-        #[serde(default)]
-        app_domain_routes: Vec<AppDomainRule>,
-    }
-    let Config { routes, dns_rules, exit_policies, app_routes, app_domain_routes } =
-        serde_json::from_str(raw).map_err(|e| Error::new("invalid_input", format!("策略 JSON 格式有误（{e}）")))?;
-    Ok(PolicyConfig { routes, dns_rules, exit_policies, app_routes, app_domain_routes })
+    crate::policy_validate::parse_policy(raw).map_err(|e| Error::new("invalid_input", e.detail()))
 }
 
 pub(crate) fn event_cursor(value: &str) -> Result<EventCursor, Error> {
@@ -1628,6 +1612,7 @@ fn connectivity_json(resp: ConnectivityCtlResponse, read_at: Option<u64>) -> Res
             Ok(value)
         }
         ConnectivityCtlResponse::Relays(relays) => Ok(json!({ "relays": relays, "readAt": read_at })),
+        ConnectivityCtlResponse::MemberRelay(admission) => Ok(json!({ "member_relay": admission, "readAt": read_at })),
         ConnectivityCtlResponse::Rendezvous(rendezvous) => Ok(json!({ "rendezvous": rendezvous, "readAt": read_at })),
         ConnectivityCtlResponse::Probe(probe) => Ok(json!({ "probe": probe })),
         ConnectivityCtlResponse::Changed { revision, pushed, unreachable, probe } => Ok(json!({
