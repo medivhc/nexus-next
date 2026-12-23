@@ -1337,3 +1337,7 @@
 - 状态：已实现（本地复测与 VM 实测通过，见 [需求与验收](docs/feature-points/enrollment-approval-progress.md)）
 - 共享管理页「入网审批」改用 `enrollment_approve_start` 立即取 `operation_id`，再轮询 `enrollment_approve_progress` 读取阶段快照（preparing / writing_roster / connecting / broadcasting / done）；桌面 Tauri、`nexus ui`、Android 复用同一 React 页面，无需消息流改造。
 - 旧同步 `enrollment_approve` 保留；同一申请运行中重复 start 复用操作；快照仅内存保留：完成/失败保留 60 秒、最多 16 条；运行中操作 5 分钟无进展清理，表满拒绝新操作且不驱逐运行中快照。
+
+### R280 工作区 MCP 历史、同步、合并、建目录
+- 状态：待实现（已准备复用现有 CLI 和权限的四项 MCP 工具及测试；本版本须实际通过 CI。对比与安全移动另行设计。）
+- 新工具 nexus_drive_log（读）、nexus_drive_sync / nexus_drive_merge / nexus_drive_mkdir（写），沿用常驻程序授权、审批及审计。不更改线上协议、持久化或默认同步行为。
