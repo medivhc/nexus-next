@@ -64,7 +64,10 @@ class PlanStepTests(unittest.TestCase):
         wire_test = find_step(plan, "test:nexus-wire")
         self.assertEqual(
             wire_test.command,
-            ("cargo", "test", "--locked", "--quiet", "-p", "nexus-wire", "--lib", "--test", "class"),
+            (
+                "cargo", "test", "--locked", "--quiet", "-p", "nexus-wire",
+                "--lib", "--test", "class", "--test", "framing_properties",
+            ),
         )
         protocol = find_step(plan, "protocol:wire-compat-fixtures")
         self.assertEqual(
