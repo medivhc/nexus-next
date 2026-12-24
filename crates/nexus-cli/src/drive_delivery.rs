@@ -15,14 +15,14 @@ use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
-    path::{Path, PathBuf},
+    io::{self, Read},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    path::Path,
     time::Duration,
 };
 
 #[cfg(target_os = "linux")]
-use std::{io::Read, os::unix::fs::{MetadataExt, PermissionsExt}, path::Component, sync::Arc};
+use std::{os::unix::fs::MetadataExt, path::{Component, PathBuf}, sync::Arc};
 
 const MAX_FILE: u64 = 128 * 1024 * 1024;
 // Racing keeps two complete bodies in flight; leave larger files sequential.
@@ -44,6 +44,7 @@ enum AttemptFailure {
     Timeout,
     Transport,
     Integrity,
+    Rejected,
 }
 
 impl AttemptFailure {
@@ -52,6 +53,7 @@ impl AttemptFailure {
             Self::Timeout => "timeout",
             Self::Transport => "transport",
             Self::Integrity => "integrity",
+            Self::Rejected => "rejected",
         }
     }
 }
@@ -68,6 +70,38 @@ async fn checked_attempt(
         Ok(Err(failure)) => Err(failure),
         Ok(Ok(bytes)) if matches(&bytes, file) => Ok(bytes),
         Ok(Ok(_)) => Err(AttemptFailure::Integrity),
+    }
+}
+
+// Retry transient source failures while the current private job is alive.
+// Integrity failures are terminal; do not hide corruption behind retries.
+// All attempts share one size-derived budget (the JNI caller may have a
+// shorter whole-job deadline). The file is still published only after full
+// verification and the complete directory rename.
+async fn retry_private_file<F, Fut>(
+    file: &File, budget: Duration, delays: &[Duration], mut fetch: F,
+) -> Result<Vec<u8>, AttemptFailure>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<u8>, AttemptFailure>>,
+{
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut delays = delays.iter();
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(AttemptFailure::Timeout);
+        }
+        match checked_attempt(file, remaining, fetch()).await {
+            Err(AttemptFailure::Transport) => {
+                let Some(delay) = delays.next() else { return Err(AttemptFailure::Transport) };
+                if *delay >= deadline.saturating_duration_since(tokio::time::Instant::now()) {
+                    return Err(AttemptFailure::Timeout);
+                }
+                tokio::time::sleep(*delay).await;
+            }
+            result => return result,
+        }
     }
 }
 
@@ -283,6 +317,13 @@ fn dir_identity(dest: &Path) -> Result<Option<(u64, u64)>, Failure> {
     }
 }
 
+fn workspace_error(error: nexus_wire::WireError) -> AttemptFailure {
+    match error.code {
+        nexus_wire::ErrorCode::Unreachable | nexus_wire::ErrorCode::ConnectTimeout => AttemptFailure::Transport,
+        _ => AttemptFailure::Rejected,
+    }
+}
+
 async fn workspace<C: Ctl>(ctl: &C, locator: &str, size: u64) -> Result<Vec<u8>, AttemptFailure> {
     let (path, at) = locator.rsplit_once('@').ok_or(AttemptFailure::Transport)?;
     let _: DrivePath = path.parse().map_err(|_| AttemptFailure::Transport)?;
@@ -292,10 +333,14 @@ async fn workspace<C: Ctl>(ctl: &C, locator: &str, size: u64) -> Result<Vec<u8>,
         at: Some(at.to_owned()),
         offset: 0,
         length: Some(size + 1),
-    })).await.map_err(|_| AttemptFailure::Transport)?;
+    })).await.map_err(|error| if error.kind() == io::ErrorKind::PermissionDenied {
+        AttemptFailure::Rejected
+    } else {
+        AttemptFailure::Transport
+    })?;
     match s.rx.recv().await {
         Some(CtlResponse::Ok) => {}
-        Some(CtlResponse::Error(_)) => return Err(AttemptFailure::Transport),
+        Some(CtlResponse::Error(error)) => return Err(workspace_error(error)),
         _ => return Err(AttemptFailure::Transport),
     }
     let mut bytes = Vec::new();
@@ -304,7 +349,7 @@ async fn workspace<C: Ctl>(ctl: &C, locator: &str, size: u64) -> Result<Vec<u8>,
             Some(CtlResponse::PipeData(b)) if bytes.len() as u64 + b.len() as u64 <= size => bytes.extend(b),
             Some(CtlResponse::PipeEnd) => return Ok(bytes),
             Some(CtlResponse::PipeData(_)) => return Err(AttemptFailure::Integrity),
-            Some(CtlResponse::Error(_)) => return Err(AttemptFailure::Transport),
+            Some(CtlResponse::Error(error)) => return Err(workspace_error(error)),
             _ => return Err(AttemptFailure::Transport),
         }
     }
@@ -602,6 +647,123 @@ pub(super) async fn deliver<C: Ctl>(
     Ok(Report { snapshot: at.to_owned(), transferred, reused: plan.already_present, transferred_bytes })
 }
 
+// The caller controls this app-private storage root. Reject symlinks and
+// unexpected entries rather than repairing or deleting anything outside a job.
+fn private_dir(path: &Path) -> Result<(), Failure> {
+    match fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(local(e)),
+    }
+    let meta = fs::symlink_metadata(path).map_err(local)?;
+    if !meta.is_dir() || meta.permissions().mode() & 0o777 != 0o700 {
+        return Err(invalid("私有下载目录无效"));
+    }
+    Ok(())
+}
+
+fn private_regular(path: &Path) -> Result<fs::File, Failure> {
+    let f = fs::OpenOptions::new().read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).map_err(local)?;
+    let meta = f.metadata().map_err(local)?;
+    if !meta.is_file() || meta.permissions().mode() & 0o777 != 0o600 {
+        return Err(invalid("私有下载文件无效"));
+    }
+    Ok(f)
+}
+
+fn private_job_lock(owner: &Path) -> Result<nix::fcntl::Flock<fs::File>, Failure> {
+    use nix::fcntl::{Flock, FlockArg};
+    let lock = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(owner.join(".lock")).map_err(local)?;
+    let meta = lock.metadata().map_err(local)?;
+    if !meta.is_file() || meta.permissions().mode() & 0o777 != 0o600 {
+        return Err(invalid("私有下载任务锁无效"));
+    }
+    // The open descriptor owns this nonblocking exclusive lock. Dropping it
+    // (including process death) releases the lock; never unlink the lock file.
+    Flock::lock(lock, FlockArg::LockExclusiveNonblock)
+        .map_err(|(_, errno)| local(io::Error::from_raw_os_error(errno as i32)))
+}
+
+fn private_job_request(owner: &Path, path: &str, at: &str) -> Result<(), Failure> {
+    use std::io::Write;
+    let marker = owner.join(".request");
+    let tmp = owner.join(".request.tmp");
+    let request = serde_json::to_vec(&serde_json::json!({"path": path, "snapshot": at}))
+        .map_err(|e| invalid(e.to_string()))?;
+    if request.len() > 65536 { return Err(invalid("下载请求过大")); }
+    match fs::symlink_metadata(&marker) {
+        Ok(_) => {
+            let mut old = Vec::new();
+            private_regular(&marker)?.take(request.len() as u64 + 1).read_to_end(&mut old).map_err(local)?;
+            if old != request { return Err(invalid("下载任务已绑定其他路径或快照")); }
+            return Ok(());
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(local(e)),
+    }
+    // A process can die before the initial marker rename. No data is admitted
+    // until the marker exists. Legacy or otherwise unknown jobs are not reused.
+    for entry in fs::read_dir(owner).map_err(local)? {
+        let entry = entry.map_err(local)?;
+        if entry.file_name() == ".request.tmp" {
+            private_regular(&entry.path())?;
+            fs::remove_file(entry.path()).map_err(local)?;
+        } else if entry.file_name() != ".lock" {
+            return Err(invalid("无匹配请求记录的旧下载任务不能恢复"));
+        }
+    }
+    let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+        .open(&tmp).map_err(local)?;
+    f.write_all(&request).map_err(local)?;
+    f.sync_all().map_err(local)?;
+    fs::rename(&tmp, &marker).map_err(local)?;
+    fs::File::open(owner).and_then(|f| f.sync_all()).map_err(local)
+}
+
+fn private_tree_state(root: &Path, desired: &Snapshot, published: bool) -> Result<BTreeSet<String>, Failure> {
+    let root_meta = fs::symlink_metadata(root).map_err(local)?;
+    if !root_meta.is_dir() || root_meta.permissions().mode() & 0o777 != 0o700 {
+        return Err(invalid("私有下载树无效"));
+    }
+    let mut complete = BTreeSet::new();
+    let mut dirs = 0;
+    let mut pending = vec![String::new()];
+    while let Some(prefix) = pending.pop() {
+        for entry in fs::read_dir(root.join(&prefix)).map_err(local)? {
+            let entry = entry.map_err(local)?;
+            let name = entry.file_name().into_string().map_err(|_| invalid("无效的下载文件名"))?;
+            let rel = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
+            let meta = fs::symlink_metadata(entry.path()).map_err(local)?;
+            if meta.is_dir() && desired.dirs.contains(&rel) && meta.permissions().mode() & 0o777 == 0o700 {
+                dirs += 1;
+                pending.push(rel);
+            } else if let Some(file) = desired.files.get(&rel).filter(|_| meta.is_file()) {
+                let mut bytes = Vec::new();
+                let handle = private_regular(&entry.path())?;
+                handle.take(file.size + 1).read_to_end(&mut bytes).map_err(local)?;
+                if matches(&bytes, file) {
+                    complete.insert(rel);
+                } else if published {
+                    return Err(invalid("已发布下载内容校验失败"));
+                } else {
+                    // Interrupted writes may leave an exact expected filename
+                    // with arbitrary bytes. Never treat this as a checkpoint.
+                    fs::remove_file(entry.path()).map_err(local)?;
+                }
+            } else {
+                return Err(invalid("下载树包含未授权的条目"));
+            }
+        }
+    }
+    if published && (complete.len() != desired.files.len() || dirs != desired.dirs.len()) {
+        return Err(invalid("已发布下载内容不完整"));
+    }
+    Ok(complete)
+}
+
 /** Download a fixed snapshot into an exclusive app-owned job directory.
  * Only the existing Workspace control channel is used (never direct HTTP).
  * The caller must supply its own canonical app-private root, not a remote path.
@@ -643,44 +805,52 @@ pub(super) async fn private_download<C: Ctl>(
     if total > 512 * 1024 * 1024 || desired.files.len().saturating_add(desired.dirs.len()) > 10000 {
         return Err(invalid("本版任务上限为 512 MiB / 10000 条目"));
     }
-    let root = fs::canonicalize(root).map_err(local)?;
-    let root = root.join("downloads");
-    match fs::DirBuilder::new().mode(0o700).create(&root) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(local(e)),
-    }
-    if !fs::symlink_metadata(&root).map_err(local)?.is_dir() {
-        return Err(invalid("下载根目录不是普通目录"));
-    }
+    let root = fs::canonicalize(root).map_err(local)?.join("downloads");
+    private_dir(&root)?;
     let owner = root.join(job);
-    fs::DirBuilder::new().mode(0o700).create(&owner).map_err(local)?;
-    struct Guard { path: PathBuf, committed: bool }
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            if !self.committed { let _ = fs::remove_dir_all(&self.path); }
-        }
-    }
-    let mut guard = Guard { path: owner.clone(), committed: false };
+    private_dir(&owner)?;
+    let _lock = private_job_lock(&owner)?;
+    private_job_request(&owner, path, at)?;
     let stage = owner.join(".partial");
-    fs::DirBuilder::new().mode(0o700).create(&stage).map_err(local)?;
+    let result = owner.join("content");
+    let published = match fs::symlink_metadata(&result) {
+        Ok(_) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(local(e)),
+    };
+    if published {
+        match fs::symlink_metadata(&stage) {
+            Ok(_) => return Err(invalid("已发布下载仍存在临时目录")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(local(e)),
+        }
+        private_tree_state(&result, &desired, true)?;
+        return Ok(serde_json::json!({"ok": true, "snapshot": at, "job": job,
+            "files": desired.files.len(), "bytes": total, "path": result,
+            "reused_files": desired.files.len()}));
+    }
+    private_dir(&stage)?;
+    let complete = private_tree_state(&stage, &desired, false)?;
     for rel in &desired.dirs {
-        fs::DirBuilder::new().mode(0o700).create(stage.join(rel)).map_err(local)?;
+        private_dir(&stage.join(rel))?;
     }
     for (rel, file) in &desired.files {
+        if complete.contains(rel) { continue; }
         let locator = format!("{}@{at}", remote_path(&base, rel));
-        let bytes = checked_attempt(file, source_deadline(file.size), workspace(ctl, &locator, file.size))
+        let bytes = retry_private_file(file, source_deadline(file.size),
+            &[Duration::from_millis(250), Duration::from_secs(1)], || workspace(ctl, &locator, file.size))
             .await.map_err(|failure| invalid(format!("文件下载失败：{} ({})", rel, failure.label())))?;
         let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
             .open(stage.join(rel)).map_err(local)?;
         f.write_all(&bytes).map_err(local)?;
         f.sync_all().map_err(local)?;
     }
-    let result = owner.join("content");
+    private_tree_state(&stage, &desired, true)?;
     fs::rename(&stage, &result).map_err(local)?;
-    guard.committed = true;
+    fs::File::open(&owner).and_then(|f| f.sync_all()).map_err(local)?;
     Ok(serde_json::json!({"ok": true, "snapshot": at, "job": job,
-        "files": desired.files.len(), "bytes": total, "path": result}))
+        "files": desired.files.len(), "bytes": total, "path": result,
+        "reused_files": complete.len()}))
 
 }
 
@@ -801,6 +971,74 @@ mod tests {
         assert_eq!(source_deadline(8 * 1024 * 1024).as_secs(), 158);
         assert_eq!(source_deadline(MAX_FILE).as_secs(), 2078);
         assert_eq!(source_deadline(u64::MAX), source_deadline(MAX_FILE));
+    }
+
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn private_job_lock_is_exclusive_and_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = private_job_lock(dir.path()).ok().expect("job lock should be available");
+        assert!(private_job_lock(dir.path()).is_err());
+        drop(first);
+        let next = private_job_lock(dir.path()).ok().expect("job lock should be available");
+        drop(next);
+        fs::remove_file(dir.path().join(".lock")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("other"), dir.path().join(".lock")).unwrap();
+        assert!(private_job_lock(dir.path()).is_err());
+        assert!(!dir.path().join("other").exists());
+    }
+
+    #[test]
+    fn private_wire_retry_classification_is_fail_closed() {
+        use nexus_wire::{ErrorCode, WireError};
+        assert_eq!(workspace_error(WireError::new(ErrorCode::Unreachable, "")), AttemptFailure::Transport);
+        assert_eq!(workspace_error(WireError::new(ErrorCode::ConnectTimeout, "")), AttemptFailure::Transport);
+        for code in [ErrorCode::Denied, ErrorCode::ApprovalDenied, ErrorCode::ApprovalTimeout,
+            ErrorCode::InvalidState, ErrorCode::Internal, ErrorCode::Unknown] {
+            assert_eq!(workspace_error(WireError::new(code, "")), AttemptFailure::Rejected);
+        }
+    }
+
+    #[tokio::test]
+    async fn private_retries_transport_but_not_integrity_and_respects_budget() {
+        let bytes = b"expected";
+        let file = File { size: bytes.len() as u64, content: identity(bytes), exec: false };
+        let mut attempts = 0;
+        let result = retry_private_file(&file, Duration::from_secs(1), &[Duration::ZERO, Duration::ZERO], || {
+            attempts += 1;
+            std::future::ready(if attempts == 1 { Err(AttemptFailure::Transport) } else { Ok(bytes.to_vec()) })
+        }).await;
+        assert_eq!(result, Ok(bytes.to_vec()));
+        assert_eq!(attempts, 2);
+
+        let mut attempts = 0;
+        let result = retry_private_file(&file, Duration::from_secs(1), &[Duration::ZERO], || {
+            attempts += 1;
+            std::future::ready(Ok(b"corrupt".to_vec()))
+        }).await;
+        assert_eq!(result, Err(AttemptFailure::Integrity));
+        assert_eq!(attempts, 1);
+
+        let mut attempts = 0;
+        let result = retry_private_file(&file, Duration::from_secs(1), &[Duration::ZERO], || {
+            attempts += 1;
+            std::future::ready(Err(AttemptFailure::Rejected))
+        }).await;
+        assert_eq!(result, Err(AttemptFailure::Rejected));
+        assert_eq!(attempts, 1);
+
+        let mut attempts = 0;
+        let result = retry_private_file(&file, Duration::from_secs(1), &[Duration::ZERO, Duration::ZERO], || {
+            attempts += 1;
+            std::future::ready(Err(AttemptFailure::Transport))
+        }).await;
+        assert_eq!(result, Err(AttemptFailure::Transport));
+        assert_eq!(attempts, 3);
+
+        let result = retry_private_file(&file, Duration::from_millis(10), &[Duration::from_secs(1)], ||
+            std::future::ready(Err(AttemptFailure::Transport))).await;
+        assert_eq!(result, Err(AttemptFailure::Timeout));
     }
 
     #[tokio::test]
