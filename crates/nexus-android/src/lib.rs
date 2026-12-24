@@ -16,6 +16,7 @@ mod security_overview;
 mod signed_approval;
 mod sensors;
 mod push_wake;
+pub mod egress;
 pub mod policy_notice;
 pub mod quick_tile;
 pub mod vpn_state;
@@ -413,6 +414,10 @@ pub extern "system" fn Java_link_bewith_nexus_NexusVpnService_nativeStart(
     let native_lib_dir = string(&mut env, &native_lib_dir);
     if !native_lib_dir.trim().is_empty() {
         nexus_cli::proxy_engine::set_native_lib_dir(PathBuf::from(native_lib_dir.trim()));
+    }
+    #[cfg(target_os = "android")]
+    {
+        egress::android_jni::install(&mut env, &_this);
     }
     // SAFETY: Java passes ownership of its open VPN descriptor via detachFd().
     let tun_fd = unsafe { OwnedFd::from_raw_fd(tun_fd) };

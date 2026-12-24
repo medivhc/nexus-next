@@ -673,10 +673,10 @@ async fn relay_pool_shared_keeps_all_relays_connected_and_survives_one_exit() {
                 .await
                 .expect("R288：池内三个中继应全部保持已连接");
             }
-            for i in 0..nodes.len() {
-                for j in 0..nodes.len() {
+            for (i, node) in nodes.iter().enumerate() {
+                for (j, id) in ids.iter().enumerate() {
                     if i != j {
-                        echo_within(&nodes[i], ids[j], Duration::from_secs(8)).await;
+                        echo_within(node, *id, Duration::from_secs(8)).await;
                     }
                 }
             }
@@ -700,10 +700,10 @@ async fn relay_pool_shared_keeps_all_relays_connected_and_survives_one_exit() {
                 .await
                 .expect("R288：单中继失效后其余已连接中继应可用，不出现零已连接中继");
             }
-            for i in 0..nodes.len() {
-                for j in 0..nodes.len() {
+            for (i, node) in nodes.iter().enumerate() {
+                for (j, id) in ids.iter().enumerate() {
                     if i != j {
-                        echo_within(&nodes[i], ids[j], Duration::from_secs(10)).await;
+                        echo_within(node, *id, Duration::from_secs(10)).await;
                     }
                 }
             }
@@ -776,10 +776,10 @@ async fn public_relay_fallback_takes_over_when_own_relay_exits() {
                 .await
                 .expect("公共后备与自有中继均应保持连接");
             }
-            for i in 0..nodes.len() {
-                for j in 0..nodes.len() {
+            for (i, node) in nodes.iter().enumerate() {
+                for (j, id) in ids.iter().enumerate() {
                     if i != j {
-                        echo_within(&nodes[i], ids[j], Duration::from_secs(8)).await;
+                        echo_within(node, *id, Duration::from_secs(8)).await;
                     }
                 }
             }
@@ -801,12 +801,91 @@ async fn public_relay_fallback_takes_over_when_own_relay_exits() {
                 .await
                 .expect("自有中继全部失效后公共后备应在 10 秒内接管且无零中继窗口");
             }
-            for i in 0..nodes.len() {
-                for j in 0..nodes.len() {
+            for (i, node) in nodes.iter().enumerate() {
+                for (j, id) in ids.iter().enumerate() {
                     if i != j {
-                        echo_within(&nodes[i], ids[j], Duration::from_secs(10)).await;
+                        echo_within(node, *id, Duration::from_secs(10)).await;
                     }
                 }
+            }
+        })
+        .await;
+}
+
+// covers: R292 F292-3, F292-4
+#[tokio::test(flavor = "current_thread")]
+async fn relay_probe_reports_segment_detail_and_loopback_budget() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (_r, url) = local_relay().await;
+            let a = relay_only(51, vec![url.clone()]).await;
+            let mut handshakes = Vec::new();
+            let mut echoes = Vec::new();
+            let mut overheads = Vec::new();
+            for i in 0..20u8 {
+                let probe = a.probe_relay(&url, [[i.wrapping_add(1); 32], [i.wrapping_add(90); 32]]).await;
+                assert!(probe.ok, "第 {i} 次回环探测失败：{probe:?}");
+                let names: Vec<&str> = probe.steps.iter().map(|s| s.name.as_str()).collect();
+                assert_eq!(names, ["tcp", "relay_handshake", "relay_forward"], "既有 wire 步骤名与顺序不得改变");
+                let tcp = &probe.steps[0].detail;
+                assert!(tcp.contains("dns_ms=") && tcp.contains("resolver_source=ip-literal") && tcp.contains("tcp_ms="), "{tcp}");
+                assert!(tcp.contains("relay_scheme=http"), "{tcp}");
+                let handshake = &probe.steps[1].detail;
+                assert!(handshake.contains("tls_ms=") && handshake.contains("upgrade_ms=") && handshake.contains("register_ms="), "{handshake}");
+                let forward = &probe.steps[2].detail;
+                assert!(
+                    forward.contains("forward_connect_ms=")
+                        && forward.contains("path_rtt_ms=")
+                        && forward.contains("overhead_ms="),
+                    "{forward}"
+                );
+                handshakes.push(probe.steps[1].elapsed_ms.unwrap_or(u32::MAX) as u64);
+                echoes.push(probe.rtt_ms.unwrap_or(u32::MAX) as u64);
+                if let Some(v) = forward
+                    .split_whitespace()
+                    .find_map(|t| t.strip_prefix("overhead_ms="))
+                    .and_then(|v| v.parse::<u64>().ok())
+                {
+                    overheads.push(v);
+                }
+            }
+            let p95 = |mut v: Vec<u64>| {
+                v.sort_unstable();
+                let idx = ((v.len() as f64 * 0.95).ceil() as usize).saturating_sub(1).min(v.len() - 1);
+                v[idx]
+            };
+            assert!(p95(handshakes.clone()) <= 1_000, "loopback 握手 p95 应 ≤1s: {handshakes:?}");
+            assert!(p95(echoes.clone()) <= 100, "loopback echo p95 应 ≤100ms: {echoes:?}");
+            assert_eq!(overheads.len(), 20, "20 个有效样本都应有 overhead_ms 数值");
+            assert!(p95(overheads.clone()) <= 50, "loopback overhead p95 应 ≤50ms: {overheads:?}");
+        })
+        .await;
+}
+
+// covers: R292 F292-4
+#[tokio::test(flavor = "current_thread")]
+async fn relay_connection_is_reused_under_steady_pool() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (_r, url) = local_relay().await;
+            let a = relay_only(61, vec![url.clone()]).await;
+            let b = std::rc::Rc::new(relay_only(62, vec![url]).await);
+            spawn_echo(b.clone());
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            a.add_hint(b.node_id(), &b.local_hint());
+            let first = a.connect(b.node_id(), Proto::Rpc).await.unwrap();
+            let stable = first.stable_id();
+            drop(first);
+            for i in 0..10u32 {
+                let conn = a.connect(b.node_id(), Proto::Rpc).await.unwrap();
+                assert_eq!(conn.stable_id(), stable, "稳态复用同一条 QUIC 连接，不重复握手（第 {i} 次）");
+                let mut s = conn.open_bi().await.unwrap();
+                let frame = i.to_be_bytes();
+                s.write_all(&frame).await.unwrap();
+                s.write_all(&[0xC2]).await.unwrap();
+                let mut back = [0u8; 5];
+                s.read_exact(&mut back).await.unwrap();
+                assert_eq!(back[4], 0xC2);
             }
         })
         .await;

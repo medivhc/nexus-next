@@ -39,6 +39,8 @@ mod metered;
 #[cfg(not(target_arch = "wasm32"))]
 pub use metered::set_system_networks;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod egress_guard;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod egress_proxy;
 #[cfg(not(target_arch = "wasm32"))]
 pub use egress_proxy::EgressProxy;

@@ -1,5 +1,6 @@
 //! 中继池与碰头服务池（R127–R130）：多候选中继的探测、成员中继的准入、多碰头服务的发布与查询。
 
+use crate::egress_guard;
 use crate::egress_proxy::{self, ProxyEndpoint};
 use crate::rendezvous;
 use iroh::endpoint::presets;
@@ -53,17 +54,105 @@ pub async fn probe_relay(url: &str, seeds: [[u8; 32]; 2], extra_roots: &[rustls_
         steps.push(ProbeStep { name: "parse".into(), ok: false, elapsed_ms: None, detail: "地址里没有主机".into() });
         return EndpointProbe { ok: false, steps, rtt_ms: None };
     };
+    let scheme = url.scheme().to_string();
     let step_timeout = egress_proxy::probe_timeout(proxy, PROBE_STEP_TIMEOUT);
     let started = Instant::now();
-    match tokio::time::timeout(step_timeout, egress_proxy::connect(proxy, &host, port)).await {
-        Ok(Ok(_)) => steps.push(step("tcp", true, started, format!("{host}:{port}"))),
-        Ok(Err(e)) => {
-            steps.push(step("tcp", false, started, format!("{host}:{port}：{e}")));
-            return EndpointProbe { ok: false, steps, rtt_ms: None };
+    let egress_marker = if egress_guard::egress_protection_installed() { "vpn-protect" } else { "self-disallowed" };
+    if let Some(proxy) = proxy {
+        let tcp_started = Instant::now();
+        let resolution = egress_guard::DnsResolution { addrs: Vec::new(), resolver_source: "proxy", dns_server: None };
+        match tokio::time::timeout(step_timeout, egress_proxy::connect(Some(proxy), &host, port)).await {
+            Ok(Ok(_)) => {
+                let tcp_ms = tcp_started.elapsed().as_millis();
+                steps.push(step(
+                    "tcp",
+                    true,
+                    started,
+                    format!("{host}:{port} dns_ms=- resolver_source=proxy dns_server=- tcp_ms={tcp_ms} relay_scheme={scheme} via_caddy_hint=false"),
+                ));
+                egress_guard::emit_relay_egress(url.as_str(), &host, port, &resolution, true, egress_marker);
+            }
+            Ok(Err(e)) => {
+                steps.push(step("tcp", false, started, format!("{host}:{port} dns_ms=- resolver_source=proxy dns_server=- tcp_ms=- relay_scheme={scheme}：{e}")));
+                egress_guard::emit_relay_egress(url.as_str(), &host, port, &resolution, true, egress_marker);
+                return finish_probe(&url, steps, false, None);
+            }
+            Err(_) => {
+                steps.push(step("tcp", false, started, format!("{host}:{port} dns_ms=- resolver_source=proxy dns_server=- tcp_ms=- relay_scheme={scheme}：超时（黑洞或被丢弃）")));
+                egress_guard::emit_relay_egress(url.as_str(), &host, port, &resolution, true, egress_marker);
+                return finish_probe(&url, steps, false, None);
+            }
         }
-        Err(_) => {
-            steps.push(step("tcp", false, started, format!("{host}:{port}：超时（黑洞或被丢弃）")));
-            return EndpointProbe { ok: false, steps, rtt_ms: None };
+    } else {
+        let dns_started = Instant::now();
+        let resolved = tokio::time::timeout(step_timeout, egress_guard::resolve_host_addrs(&host, port)).await;
+        match resolved {
+            Ok(Ok((addrs, resolution))) => {
+                let dns_ms = dns_started.elapsed().as_millis();
+                egress_guard::emit_relay_egress(url.as_str(), &host, port, &resolution, false, egress_marker);
+                let tcp_started = Instant::now();
+                let mut last_err: Option<String> = None;
+                let mut ok = false;
+                for addr in addrs {
+                    match tokio::time::timeout(step_timeout, egress_guard::connect_addr(addr)).await {
+                        Ok(Ok(_)) => {
+                            ok = true;
+                            break;
+                        }
+                        Ok(Err(e)) => {
+                            if e.to_string().contains("relay_egress_blocked") {
+                                let tcp_ms = tcp_started.elapsed().as_millis();
+                                steps.push(step(
+                                    "tcp",
+                                    false,
+                                    started,
+                                    format!(
+                                        "{host}:{port} dns_ms={dns_ms} resolver_source={} dns_server={} tcp_ms={tcp_ms} relay_scheme={scheme}：{e}",
+                                        resolution.resolver_source,
+                                        fmt_dns_server(resolution.dns_server)
+                                    ),
+                                ));
+                                return finish_probe(&url, steps, false, None);
+                            }
+                            last_err = Some(e.to_string());
+                        }
+                        Err(_) => last_err = Some("超时（黑洞或被丢弃）".into()),
+                    }
+                }
+                let tcp_ms = tcp_started.elapsed().as_millis();
+                let detail_base = format!(
+                    "{host}:{port} dns_ms={dns_ms} resolver_source={} dns_server={} tcp_ms={tcp_ms} relay_scheme={scheme} via_caddy_hint=false",
+                    resolution.resolver_source,
+                    fmt_dns_server(resolution.dns_server)
+                );
+                if ok {
+                    steps.push(step("tcp", true, started, detail_base));
+                } else {
+                    steps.push(step("tcp", false, started, format!("{detail_base}：{}", last_err.unwrap_or_else(|| "连接失败".into()))));
+                    return finish_probe(&url, steps, false, None);
+                }
+            }
+            Ok(Err(e)) => {
+                let dns_ms = dns_started.elapsed().as_millis();
+                let source = if e.to_string().contains("relay_egress_blocked") { "vpn-rejected" } else { "underlying-dns" };
+                steps.push(step(
+                    "tcp",
+                    false,
+                    started,
+                    format!("{host}:{port} dns_ms={dns_ms} resolver_source={source} dns_server=- tcp_ms=- relay_scheme={scheme}：{e}"),
+                ));
+                return finish_probe(&url, steps, false, None);
+            }
+            Err(_) => {
+                let dns_ms = dns_started.elapsed().as_millis();
+                steps.push(step(
+                    "tcp",
+                    false,
+                    started,
+                    format!("{host}:{port} dns_ms={dns_ms} resolver_source=underlying-dns dns_server=- tcp_ms=- relay_scheme={scheme}：DNS 解析超时"),
+                ));
+                return finish_probe(&url, steps, false, None);
+            }
         }
     }
     let started = Instant::now();
@@ -87,8 +176,8 @@ pub async fn probe_relay(url: &str, seeds: [[u8; 32]; 2], extra_roots: &[rustls_
     let (a, b) = match tokio::join!(bind(seeds[0]), bind(seeds[1])) {
         (Ok(a), Ok(b)) => (a, b),
         (Err(e), _) | (_, Err(e)) => {
-            steps.push(step("relay_handshake", false, started, format!("临时端点创建失败：{e}")));
-            return EndpointProbe { ok: false, steps, rtt_ms: None };
+            steps.push(step("relay_handshake", false, started, format!("临时端点创建失败：{e} tls_ms=- upgrade_ms=- register_ms=-")));
+            return finish_probe(&url, steps, false, None);
         }
     };
     let homed = |ep: &Endpoint| {
@@ -110,18 +199,26 @@ pub async fn probe_relay(url: &str, seeds: [[u8; 32]; 2], extra_roots: &[rustls_
     };
     let handshake = tokio::time::timeout(step_timeout, async { tokio::try_join!(homed(&a), homed(&b)) }).await;
     match handshake {
-        Ok(Ok(_)) => steps.push(step("relay_handshake", true, started, "两个临时端点都以它为 home relay")),
+        Ok(Ok(_)) => {
+            let handshake_ms = started.elapsed().as_millis();
+            steps.push(step(
+                "relay_handshake",
+                true,
+                started,
+                format!("两个临时端点都完成中继握手 tls_ms=- upgrade_ms=- register_ms={handshake_ms} handshake_ms={handshake_ms} relay_scheme={scheme}"),
+            ));
+        }
         Ok(Err(e)) => {
-            steps.push(step("relay_handshake", false, started, e));
+            steps.push(step("relay_handshake", false, started, format!("{e} tls_ms=- upgrade_ms=- register_ms=- relay_scheme={scheme}")));
             a.close().await;
             b.close().await;
-            return EndpointProbe { ok: false, steps, rtt_ms: None };
+            return finish_probe(&url, steps, false, None);
         }
         Err(_) => {
-            steps.push(step("relay_handshake", false, started, "超时：中继没有完成握手（TLS 或中继协议）"));
+            steps.push(step("relay_handshake", false, started, format!("超时：中继没有完成握手（TLS 或中继协议） tls_ms=- upgrade_ms=- register_ms=- relay_scheme={scheme}")));
             a.close().await;
             b.close().await;
-            return EndpointProbe { ok: false, steps, rtt_ms: None };
+            return finish_probe(&url, steps, false, None);
         }
     }
     let started = Instant::now();
@@ -138,44 +235,93 @@ pub async fn probe_relay(url: &str, seeds: [[u8; 32]; 2], extra_roots: &[rustls_
     };
     let client = async {
         let addr = EndpointAddr::new(b.id()).with_relay_url(url.clone());
+        let connect_started = Instant::now();
         let conn = a.connect(addr, PROBE_ALPN).await.map_err(io_err)?;
+        let forward_connect_ms = connect_started.elapsed().as_millis() as u64;
         let (mut send, mut recv) = conn.open_bi().await.map_err(io_err)?;
         let ping = Instant::now();
         send.write_all(b"nexus-relay-prob").await.map_err(io_err)?;
         let mut buf = [0u8; 16];
         recv.read_exact(&mut buf).await.map_err(io_err)?;
         let rtt = ping.elapsed();
+        let path_rtt_ms = conn
+            .paths()
+            .iter()
+            .find(|p| p.is_selected())
+            .map(|p| p.stats().rtt.as_millis() as u64);
         conn.close(0u32.into(), b"done");
         if &buf != b"nexus-relay-prob" {
             return Err(io_err("回显内容不一致"));
         }
-        Ok(rtt)
+        Ok((rtt, path_rtt_ms, forward_connect_ms))
     };
     let forward = tokio::time::timeout(step_timeout, async {
         tokio::select! {
             r = client => r,
-            r = server => r.and(Err(io_err("对端提前结束"))),
+            r = server => match r {
+                Ok(()) => Err(io_err("对端提前结束")),
+                Err(e) => Err(e),
+            },
         }
     })
     .await;
-    let result = match forward {
-        Ok(Ok(rtt)) => {
+    match forward {
+        Ok(Ok((rtt, path_rtt_ms, forward_connect_ms))) => {
             let ms = rtt.as_millis().min(u32::MAX as u128) as u32;
-            steps.push(step("relay_forward", true, started, format!("端到端加密往返 {ms}ms")));
-            EndpointProbe { ok: true, steps, rtt_ms: Some(ms) }
+            let echo_ms = rtt.as_millis() as u64;
+            let path_text = path_rtt_ms.map(|v| v.to_string()).unwrap_or_else(|| "-".into());
+            let overhead_text = path_rtt_ms
+                .map(|p| echo_ms.saturating_sub(p).to_string())
+                .unwrap_or_else(|| "-".into());
+            steps.push(step(
+                "relay_forward",
+                true,
+                started,
+                format!(
+                    "端到端加密往返 {ms}ms forward_connect_ms={forward_connect_ms} path_rtt_ms={path_text} overhead_ms={overhead_text} relay_scheme={scheme}"
+                ),
+            ));
+            finish_probe(&url, steps, true, Some(ms))
         }
         Ok(Err(e)) => {
-            steps.push(step("relay_forward", false, started, format!("转发失败：{e}")));
-            EndpointProbe { ok: false, steps, rtt_ms: None }
+            steps.push(step("relay_forward", false, started, format!("转发失败：{e} forward_connect_ms=- path_rtt_ms=- overhead_ms=- relay_scheme={scheme}")));
+            finish_probe(&url, steps, false, None)
         }
         Err(_) => {
-            steps.push(step("relay_forward", false, started, "超时：中继没有转发数据（可能拒绝了未授权端点）"));
-            EndpointProbe { ok: false, steps, rtt_ms: None }
+            steps.push(step("relay_forward", false, started, format!("超时：中继没有转发数据（可能拒绝了未授权端点） forward_connect_ms=- path_rtt_ms=- overhead_ms=- relay_scheme={scheme}")));
+            finish_probe(&url, steps, false, None)
         }
-    };
-    a.close().await;
-    b.close().await;
-    result
+    }
+}
+
+fn fmt_dns_server(ip: Option<std::net::IpAddr>) -> String {
+    ip.map(|ip| ip.to_string()).unwrap_or_else(|| "-".into())
+}
+
+fn finish_probe(url: &RelayUrl, steps: Vec<ProbeStep>, ok: bool, rtt_ms: Option<u32>) -> EndpointProbe {
+    let mut facts = serde_json::Map::new();
+    for s in &steps {
+        for token in s.detail.split_whitespace() {
+            if let Some((k, v)) = token.split_once('=') {
+                facts.entry(k.to_string()).or_insert_with(|| serde_json::json!(v));
+            }
+        }
+    }
+    let mut event = serde_json::json!({
+        "relay": url.to_string(),
+        "ok": ok,
+        "rtt_ms": rtt_ms,
+        "steps": steps.iter().map(|s| serde_json::json!({
+            "name": s.name, "ok": s.ok, "elapsed_ms": s.elapsed_ms, "detail": s.detail
+        })).collect::<Vec<_>>(),
+    });
+    if let Some(obj) = event.as_object_mut() {
+        for (k, v) in facts {
+            obj.entry(k).or_insert(v);
+        }
+    }
+    nexus_fabric::diag::emit("relay.probe.breakdown", event);
+    EndpointProbe { ok, steps, rtt_ms }
 }
 
 /// 成员中继的准入名单（R129）：名册里的设备和管理设备临时准入的探测端点。
@@ -647,6 +793,13 @@ pub(crate) fn update_probe_ewma(previous: Option<f64>, sample_ms: f64) -> f64 {
 /// 探测间隔：不短于 5s，且不短于该候选当前探测超时，避免长超时期间重叠。
 pub(crate) fn probe_interval(timeout: Duration) -> Duration {
     timeout.max(RELAY_PING_MIN_INTERVAL)
+}
+
+/// R292：已连接且 30s 内有选中路径活动证据的候选跳过新建 TCP/TLS `/ping`。
+pub(crate) fn skip_probe_while_active(connected: bool, last_activity: Option<Instant>, now: Instant) -> bool {
+    connected
+        && last_activity
+            .is_some_and(|at| now.saturating_duration_since(at) <= RELAY_PATH_ACTIVE_WINDOW)
 }
 
 /// R289-A3：恢复连续成功迟滞与退避（纯函数，虚拟时间可测）。
@@ -1309,6 +1462,17 @@ pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>
                     continue;
                 }
                 let timeout = probe_timeout_for(h.ping_ewma_ms.get(&url).copied(), proxied);
+                let connected = statuses
+                    .iter()
+                    .find(|s| s.url() == &url)
+                    .is_some_and(|s| s.is_connected());
+                if skip_probe_while_active(connected, h.last_activity.get(&url).copied(), now) {
+                    let next = h.next_probe.entry(url.clone()).or_insert(now + probe_interval(timeout));
+                    if *next <= now {
+                        *next = now + probe_interval(timeout);
+                    }
+                    continue;
+                }
                 let due = h.next_probe.get(&url).is_none_or(|t| *t <= now);
                 if due {
                     h.probing.insert(url.clone());
@@ -1586,7 +1750,7 @@ mod preferred_tests {
         }
     }
 
-    // covers: R289 F289-4
+    // covers: R289 F289-4, R292 F292-2, F292-4
     #[test]
     fn dns_failure_keeps_connected_and_isolates_unconnected_with_dns_reason() {
         let url_a: RelayUrl = "https://relay-a.example".parse().unwrap();
@@ -1998,4 +2162,16 @@ mod pool_selection_tests {
         assert!(over.is_empty());
     }
 }
+
+    // covers: R292 F292-4
+    #[test]
+    fn active_path_activity_skips_new_ping_until_idle() {
+        let now = Instant::now();
+        assert!(skip_probe_while_active(true, Some(now - Duration::from_secs(29)), now));
+        assert!(skip_probe_while_active(true, Some(now), now));
+        assert!(!skip_probe_while_active(true, Some(now - Duration::from_secs(31)), now));
+        assert!(!skip_probe_while_active(false, Some(now), now), "未连接候选不能被活动路径跳过检查");
+        assert!(!skip_probe_while_active(true, None, now));
+    }
+
 }

@@ -382,6 +382,17 @@ fn diagnostics_text(d: &ConnectivityDiagnostics) -> String {
             "连接中".to_string()
         };
         out.push_str(&format!("  {} {} 来源={} 优先级={} 状态={}{}\n", r.id, r.url, r.source, r.priority, state, r.last_error.as_ref().map(|e| format!(" 最近错误：{e}")).unwrap_or_default()));
+        if let Some(p) = &r.last_probe {
+            for s in &p.steps {
+                out.push_str(&format!(
+                    "    探测[{}] {} {}ms {}\n",
+                    if s.ok { "OK" } else { "FAIL" },
+                    s.name,
+                    s.elapsed_ms.map(|m| m.to_string()).unwrap_or_else(|| "-".into()),
+                    s.detail
+                ));
+            }
+        }
     }
     let (fallback_on, notice) = fallback_notice_from_relays(&d.relays);
     out.push_str(&format!("公共中继后备：{}\n{}\n", if fallback_on { "on" } else { "off" }, notice));

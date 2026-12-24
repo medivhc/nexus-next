@@ -166,6 +166,30 @@ fn check_relay_home(relays: &[RelayStatusInfo]) -> Option<CheckItem> {
     ))
 }
 
+/// R292：最近一次中继探测的分段摘要（dns/tcp/TLS/转发/overhead；缺项保留 `-`）。
+fn check_relay_egress_probe(relays: &[RelayStatusInfo]) -> Option<CheckItem> {
+    let latest = relays
+        .iter()
+        .filter_map(|r| r.last_probe.as_ref().map(|p| (r, p)))
+        .max_by_key(|(_, p)| p.at.0)?;
+    let (r, p) = latest;
+    let mut parts = Vec::new();
+    for s in &p.steps {
+        let ms = s.elapsed_ms.map(|m| format!("{m}ms")).unwrap_or_else(|| "-".into());
+        parts.push(format!("{}={} {}", s.name, ms, s.detail));
+    }
+    Some(CheckItem::ok(
+        "relay_egress",
+        format!(
+            "最近中继探测 {}（{}，{}）：{}",
+            r.url,
+            if p.ok { "通过" } else { "失败" },
+            p.rtt_ms.map(|ms| format!("真实转发往返 {ms}ms")).unwrap_or_else(|| "往返 -".into()),
+            parts.join("；")
+        ),
+    ))
+}
+
 /// R291：公共后备状态诊断（开关、公共 URL 数、是否接管/全部不可用/关闭）。
 fn check_relay_public_fallback(status: &PublicRelayFallbackStatus) -> CheckItem {
     let mut detail = format!(
@@ -293,7 +317,10 @@ pub fn evaluate(snap: &DoctorSnapshot) -> DoctorReport {
     checks.extend(snap.subscription_hits.as_ref().map(check_subscription_hits));
     checks.extend(snap.last_exit.as_ref().map(|e| check_last_exit(e, crate::last_exit::now_ms())));
     match &snap.relays {
-        Some(Ok(relays)) => checks.extend(check_relay_home(relays)),
+        Some(Ok(relays)) => {
+            checks.extend(check_relay_home(relays));
+            checks.extend(check_relay_egress_probe(relays));
+        }
         Some(Err(err)) => checks.push(CheckItem::warn(
             "relay_home",
             format!("无法读取中继候选列表（{err}），不能确认中继是否只有回环候选或全部失败"),

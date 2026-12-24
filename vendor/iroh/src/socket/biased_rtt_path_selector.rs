@@ -719,4 +719,29 @@ mod tests {
         let v4 = v4(1);
         assert_eq!(select_with_default(Some(&v4), vec![]), None);
     }
+
+    // covers: R291 F291-1, R292 F292-4
+    #[test]
+    fn nexus_public_relay_penalty_keeps_own_relay_ahead_of_faster_public() {
+        let own = relay(1);
+        let public = relay(2);
+        let own_url = match &own {
+            FourTuple::Relay { url, .. } => url.clone(),
+            _ => unreachable!(),
+        };
+        let selector = BiasedRttPathSelector::nexus_with_own_relays(Arc::new(RwLock::new(
+            HashSet::from([own_url]),
+        )));
+        let ctx = PathSelectionContext::for_test(
+            None,
+            vec![psd(&own, 300), psd(&public, 10)],
+        );
+        let chosen = selector.select(&ctx).selected().cloned();
+        assert_eq!(chosen.as_ref(), Some(&own), "公共后备不得因延迟更低压过自有候选");
+        // 清空自有集合（纯公共模式）后按实测延迟选更快者。
+        let plain = BiasedRttPathSelector::default();
+        let chosen = plain.select(&ctx).selected().cloned();
+        assert_eq!(chosen.as_ref(), Some(&public));
+    }
+
 }

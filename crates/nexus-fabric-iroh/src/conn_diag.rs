@@ -62,7 +62,34 @@ pub(crate) fn watch(conn: &IrohConnection, dir: &'static str) {
         let mut events = conn.path_events();
         let mut last_kind = selected.map(|s| s.0);
         let mut switches = 0u32;
-        while let Some(event) = events.next().await {
+        // R292：每 30s 最多采一次选中路径 RTT/rx，用于区分链路慢与排队/overhead。
+        let mut rtt_tick = tokio::time::interval(std::time::Duration::from_secs(30));
+        rtt_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        rtt_tick.tick().await;
+        loop {
+            let event = tokio::select! {
+                event = events.next() => event,
+                _ = rtt_tick.tick() => {
+                    if let Some(path) = conn.paths().into_iter().find(|p| p.is_selected()) {
+                        let stats = path.stats();
+                        let remote = path.remote_addr();
+                        let relay = match &remote {
+                            TransportAddr::Relay(url) => Some(url.to_string()),
+                            _ => None,
+                        };
+                        diag::emit(
+                            "path.rtt",
+                            json!({
+                                "peer": peer, "conn": id, "path": addr_kind(remote),
+                                "relay": relay, "rtt_ms": stats.rtt.as_millis() as u64,
+                                "rx_bytes": stats.udp_rx.bytes,
+                            }),
+                        );
+                    }
+                    continue;
+                }
+            };
+            let Some(event) = event else { break };
             match event {
                 PathEvent::Selected { remote_addr, .. } => {
                     let kind = addr_kind(&remote_addr);
