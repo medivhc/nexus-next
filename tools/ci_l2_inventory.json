@@ -28,6 +28,7 @@
     "approval::ttl_approval_skips_later_asks_until_revoked::sim",
     "drive::changes_are_committed_and_history_is_kept::sim",
     "drive::reading_a_range_returns_just_that_part::sim",
+    "drive::single_file_import_is_binary_safe_and_rejects_existing_entry::sim",
     "drive::workspaces_can_be_created_imported_and_listed::sim",
     "drive_prefetch::a_new_device_prefetches_what_was_recorded::sim",
     "drive_prefetch::prefetch_and_record_need_grants::sim",
