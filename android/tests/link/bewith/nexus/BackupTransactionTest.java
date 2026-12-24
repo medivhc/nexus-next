@@ -1,0 +1,381 @@
+package link.bewith.nexus;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+
+// covers: R286 F286-1 F286-3 F286-4
+public final class BackupTransactionTest {
+    private static void check(boolean ok, String message) {
+        if (!ok) throw new AssertionError(message);
+    }
+
+    static final class FakePrefs implements BackupPrefs {
+        Map<String, String> managed = new TreeMap<>();
+        String connectionJson = "{\"old\":true}";
+        String powerMode = "balanced";
+        boolean policyNoticeOff = false;
+        @Override public Map<String, String> snapshotManaged() { return new TreeMap<>(managed); }
+        @Override public void restoreManaged(Map<String, String> values) { managed = new TreeMap<>(values); }
+        @Override public String connectionJson() { return connectionJson; }
+        @Override public void setConnectionJson(String json) { connectionJson = json; }
+        @Override public String powerMode() { return powerMode; }
+        @Override public void setPowerMode(String value) { powerMode = value; }
+        @Override public boolean policyNoticeOff() { return policyNoticeOff; }
+        @Override public void setPolicyNoticeOff(boolean off) { policyNoticeOff = off; }
+    }
+
+    static final class RealLabels implements BackupLabels {
+        @Override public void restoreActiveLabels(Path filesDir, String expectedProfileId, String networkName, String deviceName)
+                throws IOException {
+            new NetworkProfiles(filesDir).restoreActiveLabels(filesDir, expectedProfileId, networkName, deviceName);
+        }
+    }
+
+    static final class FaultHook implements BackupHooks {
+        final String failAt;
+        FaultHook(String failAt) { this.failAt = failAt; }
+        @Override public void beforeStep(String step) throws IOException {
+            if (failAt.equals(step)) throw new IOException("injected failure at " + step);
+        }
+    }
+
+    static final class CrashHook implements BackupHooks {
+        final String crashAt;
+        CrashHook(String crashAt) { this.crashAt = crashAt; }
+        @Override public void beforeStep(String step) {
+            if (crashAt.equals(step)) throw new AssertionError("simulated process kill at " + step);
+        }
+    }
+
+    private static BackupHooks noHooks() {
+        return new BackupHooks() { @Override public void beforeStep(String step) { } };
+    }
+
+    private static Path tempDir() throws IOException {
+        return Files.createTempDirectory("nexus-backup-tx-");
+    }
+
+    private static Map<String, byte[]> newFilesFixture(String rootKey) {
+        Map<String, byte[]> files = new HashMap<>();
+        files.put("device_key.bin", bytes("new-device"));
+        files.put("root_pub.bin", bytes("new-root-pub"));
+        files.put("roster.bin", bytes("new-roster"));
+        files.put("proxy-engine/config.json", bytes("{\"enabled\":false}"));
+        files.put("proxy-engine/subscription.raw.yaml", bytes("proxies: []"));
+        if (rootKey != null) files.put("root_key.bin", bytes(rootKey));
+        return files;
+    }
+
+    private static byte[] bytes(String s) { return s.getBytes(StandardCharsets.UTF_8); }
+    private static String text(Path p) throws IOException { return new String(Files.readAllBytes(p), StandardCharsets.UTF_8); }
+
+    private static void write(Path path, String content) throws IOException {
+        Files.createDirectories(path.getParent());
+        Files.write(path, bytes(content));
+    }
+
+    public static void main(String[] args) throws Exception {
+        applySuccessAndCleanup();
+        rollbackEachStep();
+        existingIndexRollback();
+        crashRecovery();
+        committedJournalAndCorruptFailClosed();
+        staleFilesAndPathSafety();
+        System.out.println("BackupTransactionTest OK");
+    }
+
+    private static void applySuccessAndCleanup() throws Exception {
+        Path files = tempDir();
+        Path data = files;
+        write(data.resolve("root_key.bin"), "old-root-key");
+        write(data.resolve("connectivity-v1.bin"), "old-connectivity");
+        write(data.resolve("proxy-engine/engine.log"), "diagnostic-log");
+        write(data.resolve("proxy-engine/runtime.yaml"), "derived");
+        write(data.resolve("proxy-engine/controller.secret"), "secret");
+        write(files.resolve("app_bypass.txt"), "com.example.old\n");
+        FakePrefs prefs = new FakePrefs();
+        prefs.managed.put("app_route:com.example.app", "direct");
+        prefs.managed.put("socks5_upstreams", "127.0.0.1:1080");
+        Map<String, String> newManaged = new TreeMap<>();
+        newManaged.put("app_route:com.example.imported", "direct");
+        Map<String, byte[]> newFiles = newFilesFixture(null); // 不含 root_key/connectivity → 必须删除旧文件
+        BackupTransaction.apply(files, data, NetworkProfiles.LEGACY, newFiles,
+            new HashSet<>(BackupTransaction.ALLOWED_TARGETS), "我的网络", "phone", newManaged,
+            "{\"imported\":true}", "powersave", "com.example.bypass\n", true,
+            prefs, new RealLabels(), noHooks());
+        check(text(data.resolve("device_key.bin")).equals("new-device"), "写入新身份");
+        check(!Files.exists(data.resolve("root_key.bin")), "备份无 root_key 时删除旧 root_key");
+        check(!Files.exists(data.resolve("connectivity-v1.bin")), "备份无 connectivity 时删除旧文件");
+        check(Files.exists(data.resolve("proxy-engine/engine.log")), "保留 engine.log 诊断");
+        check(!Files.exists(data.resolve("proxy-engine/runtime.yaml")), "清理派生 runtime.yaml");
+        check(!Files.exists(data.resolve("proxy-engine/controller.secret")), "清理 controller.secret");
+        check(prefs.managed.equals(newManaged), "受管 vpn prefs 整体替换");
+        check(prefs.connectionJson.equals("{\"imported\":true}"), "替换连接设置");
+        check(prefs.powerMode.equals("powersave"), "写入电源模式");
+        check(prefs.policyNoticeOff, "写入 policy_notice_off");
+        check(text(data.resolve("app_bypass.txt")).trim().equals("com.example.bypass"), "写入绕过包");
+        check(Files.exists(files.resolve("network-profiles.properties")), "legacy 无索引时创建索引");
+        NetworkProfiles.Profile saved = new NetworkProfiles(files).snapshot().profile("legacy");
+        check(saved.networkName.equals("我的网络") && saved.deviceName.equals("phone"), "索引标签");
+        check(!Files.exists(files.resolve(".backup-import")), "提交后清理事务目录");
+        check(!Files.exists(files.resolve(".backup-work")), "清理工作目录");
+    }
+
+    private static void rollbackEachStep() throws Exception {
+        for (String step : new String[] {"staging", "files", "labels", "prefs", "proxy_cleanup", "commit"}) {
+            Path files = tempDir();
+            Path data = files;
+            write(data.resolve("device_key.bin"), "old-device");
+            write(data.resolve("root_key.bin"), "old-root-key");
+            write(data.resolve("app_bypass.txt"), "old.bypass\n");
+            write(data.resolve("proxy-engine/runtime.yaml"), "old-runtime");
+            FakePrefs prefs = new FakePrefs();
+            prefs.managed.put("app_route:old", "direct");
+            String oldConn = prefs.connectionJson;
+            Map<String, byte[]> newFiles = newFilesFixture("new-root-key");
+            boolean threw = false;
+            try {
+                BackupTransaction.apply(files, data, NetworkProfiles.LEGACY, newFiles,
+                    new HashSet<>(BackupTransaction.ALLOWED_TARGETS), "新网络", "新设备",
+                    Collections.singletonMap("app_route:new", "direct"),
+                    "{\"new\":true}", "realtime", "new.bypass\n", true,
+                    prefs, new RealLabels(), new FaultHook(step));
+            } catch (BackupException e) {
+                threw = true;
+                check("io".equals(e.code), "故障映射 io：" + e.code);
+            }
+            check(threw, "步骤 " + step + " 应失败");
+            check(text(data.resolve("device_key.bin")).equals("old-device"), step + ": 回滚旧 device_key");
+            check(text(data.resolve("root_key.bin")).equals("old-root-key"), step + ": 回滚旧 root_key");
+            check(!Files.exists(data.resolve("roster.bin")), step + ": 删除新增可选文件 roster");
+            check(!Files.exists(data.resolve("proxy-engine/config.json")), step + ": 删除新增代理配置");
+            check(text(data.resolve("app_bypass.txt")).trim().equals("old.bypass"), step + ": 回滚 app_bypass");
+            if (!step.equals("commit")) check(Files.exists(data.resolve("proxy-engine/runtime.yaml")), step + ": 旧派生文件保持");
+            check(prefs.managed.containsKey("app_route:old") && !prefs.managed.containsKey("app_route:new"), step + ": 回滚受管 prefs");
+            check(prefs.connectionJson.equals(oldConn), step + ": 回滚连接设置");
+            check(!prefs.policyNoticeOff, step + ": 回滚 policy_notice_off");
+            check(!Files.exists(files.resolve("network-profiles.properties")), step + ": legacy 无索引回滚删除新建索引");
+            check(!Files.exists(files.resolve(".backup-import")), step + ": 清理事务目录");
+        }
+    }
+
+    private static void existingIndexRollback() throws Exception {
+        Path files = tempDir();
+        String uuid = "01234567-89ab-cdef-0123-456789abcdef";
+        Path data = files.resolve("network-profiles").resolve(uuid);
+        Files.createDirectories(data);
+        String indexBefore = "version=1\nactive=" + uuid + "\nids=legacy," + uuid + "\n"
+            + uuid + ".network=旧网络\n" + uuid + ".device=旧手机\nlegacy.network=\nlegacy.device=\n";
+        write(files.resolve("network-profiles.properties"), indexBefore);
+        write(data.resolve("device_key.bin"), "old-device");
+        FakePrefs prefs = new FakePrefs();
+        boolean threw = false;
+        try {
+            BackupTransaction.apply(files, data, uuid, newFilesFixture("new-root"), new HashSet<>(BackupTransaction.ALLOWED_TARGETS),
+                "被覆盖网络", "新手机", Collections.singletonMap("k", "v"), "{}", "balanced", null, false,
+                prefs, new RealLabels(), new FaultHook("prefs"));
+        } catch (BackupException e) {
+            threw = true;
+        }
+        check(threw, "已有索引失败");
+        check(text(files.resolve("network-profiles.properties")).equals(indexBefore), "已有索引恢复原始字节/active/labels");
+        check(text(data.resolve("device_key.bin")).equals("old-device"), "UUID profile 旧文件恢复");
+        check(!Files.exists(data.resolve("root_key.bin")), "UUID profile 新增文件删除");
+    }
+
+    private static void crashRecovery() throws Exception {
+        Path files = tempDir();
+        Path data = files;
+        write(data.resolve("device_key.bin"), "old-device");
+        write(data.resolve("root_key.bin"), "old-root");
+        FakePrefs prefs = new FakePrefs();
+        prefs.managed.put("app_route:old", "direct");
+        String oldConn = prefs.connectionJson;
+        boolean crashed = false;
+        try {
+            BackupTransaction.apply(files, data, NetworkProfiles.LEGACY, newFilesFixture("new-root"),
+                new HashSet<>(BackupTransaction.ALLOWED_TARGETS), "崩溃测试", "phone",
+                Collections.singletonMap("app_route:new", "direct"), "{\"crash\":true}", "powersave", "new\n", true,
+                prefs, new RealLabels(), new CrashHook("commit"));
+        } catch (AssertionError expected) {
+            crashed = true;
+        }
+        check(crashed, "模拟进程被杀");
+        check(Files.exists(files.resolve(".backup-import/journal.json")), "崩溃后保留 journal");
+        check(text(data.resolve("device_key.bin")).equals("new-device"), "崩溃时文件处于新状态");
+        // 模拟被杀遗留的 ciphertext 工作目录
+        write(files.resolve(".backup-work/temp.cipher"), "ciphertext");
+        BackupTransaction.RecoveryResult r = BackupTransaction.recoverIfNeeded(files, prefs, new RealLabels(), noHooks());
+        check("rolled_back".equals(r.state), "applying journal 恢复 rolled_back：" + r.state);
+        check(text(data.resolve("device_key.bin")).equals("old-device"), "恢复旧 device_key");
+        check(text(data.resolve("root_key.bin")).equals("old-root"), "恢复旧 root_key");
+        check(!Files.exists(data.resolve("roster.bin")), "删除新 roster");
+        check(prefs.managed.containsKey("app_route:old") && !prefs.managed.containsKey("app_route:new"), "恢复旧 prefs");
+        check(prefs.connectionJson.equals(oldConn), "恢复旧 connectionJson");
+        check(!Files.exists(files.resolve("network-profiles.properties")), "回滚删除新建 legacy 索引");
+        check(!Files.exists(files.resolve(".backup-import")), "恢复后删除事务目录");
+        check(!Files.exists(files.resolve(".backup-work")), "恢复后清理 .backup-work");
+        // 幂等
+        check("clean".equals(BackupTransaction.recoverIfNeeded(files, prefs, new RealLabels(), noHooks()).state), "幂等 clean");
+    }
+
+    private static Map<String, Object> baseJournal(Path files, String state) {
+        Map<String, Object> journal = new LinkedHashMap<>();
+        journal.put("version", 1L);
+        journal.put("state", state);
+        journal.put("profile_id", "legacy");
+        journal.put("index_existed", false);
+        journal.put("index_before", null);
+        journal.put("active_before", "legacy");
+        journal.put("targets", Collections.singletonList("device_key.bin"));
+        Map<String, Object> entry = new LinkedHashMap<>();
+        entry.put("existed", false);
+        entry.put("backup_path", "backup/device_key.bin");
+        Map<String, Object> filesBefore = new LinkedHashMap<>();
+        filesBefore.put("device_key.bin", entry);
+        journal.put("files_before", filesBefore);
+        Map<String, Object> labels = new LinkedHashMap<>();
+        labels.put("network_name", "");
+        labels.put("device_name", "");
+        journal.put("labels_before", labels);
+        Map<String, Object> prefs = new LinkedHashMap<>();
+        prefs.put("vpn_managed", new LinkedHashMap<String, Object>());
+        prefs.put("nexus_connection", null);
+        prefs.put("power_mode", null);
+        prefs.put("app_bypass", null);
+        prefs.put("policy_notice_off", false);
+        journal.put("prefs_before", prefs);
+        return journal;
+    }
+
+    private static void committedJournalAndCorruptFailClosed() throws Exception {
+        // committed journal：清理并保留新状态
+        Path files = tempDir();
+        Path data = files;
+        write(data.resolve("device_key.bin"), "new-state");
+        Path importDir = files.resolve(".backup-import");
+        Files.createDirectories(importDir.resolve("staging"));
+        Files.write(importDir.resolve("journal.json"),
+            MiniJson.stringify(baseJournal(files, "committed")).getBytes(StandardCharsets.UTF_8));
+        write(files.resolve(".backup-work/left.cipher"), "cipher");
+        BackupTransaction.RecoveryResult r = BackupTransaction.recoverIfNeeded(files);
+        check("committed".equals(r.state), "committed 清理：" + r.state);
+        check(text(data.resolve("device_key.bin")).equals("new-state"), "committed 保留新状态");
+        check(!Files.exists(importDir) && !Files.exists(files.resolve(".backup-work")), "committed 清理事务与工作目录");
+
+        // 损坏 journal -> blocked/corrupt_journal，保留证据
+        Path files2 = tempDir();
+        Path data2 = files2;
+        write(data2.resolve("device_key.bin"), "old");
+        Path import2 = files2.resolve(".backup-import");
+        Files.createDirectories(import2.resolve("staging"));
+        Files.write(import2.resolve("journal.json"), "{broken".getBytes(StandardCharsets.UTF_8));
+        write(import2.resolve("staging/device_key.bin"), "staged");
+        write(files2.resolve(".backup-work/tmp.cipher"), "cipher");
+        r = BackupTransaction.recoverIfNeeded(files2);
+        check("blocked".equals(r.state) && "corrupt_journal".equals(r.errorCode), "损坏 journal 阻塞");
+        check(r.message.equals(BackupTransaction.CORRUPT_JOURNAL_MESSAGE), "corrupt_journal 固定文案");
+        check(Files.exists(import2.resolve("journal.json")) && Files.exists(import2.resolve("staging/device_key.bin")), "保留 journal 与证据");
+        check(text(data2.resolve("device_key.bin")).equals("old"), "损坏 journal 不改目标");
+        check(!Files.exists(files2.resolve(".backup-work")), "损坏 journal 清理工作目录");
+
+        // 版本不支持 / targets 越界 / 缺少 backup 文件 -> corrupt_journal
+        for (String mutation : new String[] {"version", "target", "missing-backup"}) {
+            Path f = tempDir();
+            Files.createDirectories(f.resolve("legacy"));
+            Path imp = f.resolve(".backup-import");
+            Files.createDirectories(imp.resolve("backup"));
+            Map<String, Object> j = baseJournal(f, "applying");
+            if (mutation.equals("version")) j.put("version", 2L);
+            if (mutation.equals("target")) {
+                j.put("targets", Collections.singletonList("../escape"));
+                Map<String, Object> fb = new LinkedHashMap<>();
+                fb.put("../escape", new LinkedHashMap<String, Object>());
+                j.put("files_before", fb);
+            }
+            if (mutation.equals("missing-backup")) {
+                Map<String, Object> fb = new LinkedHashMap<>();
+                Map<String, Object> entry = new LinkedHashMap<>();
+                entry.put("existed", true);
+                entry.put("backup_path", "backup/device_key.bin");
+                fb.put("device_key.bin", entry);
+                j.put("files_before", fb);
+                j.put("targets", Collections.singletonList("device_key.bin"));
+            }
+            Files.write(imp.resolve("journal.json"), MiniJson.stringify(j).getBytes(StandardCharsets.UTF_8));
+            BackupTransaction.RecoveryResult bad = BackupTransaction.recoverIfNeeded(f);
+            check("blocked".equals(bad.state) && "corrupt_journal".equals(bad.errorCode), mutation + " 应 corrupt_journal");
+            check(Files.exists(imp.resolve("journal.json")), mutation + " 保留 journal");
+        }
+
+        // 回滚失败：合法 journal 但目标父路径被普通文件占用无法恢复 -> blocked/rollback_failed
+        Path files3 = tempDir();
+        write(files3.resolve("proxy-engine"), "not-a-directory");
+        Path import3 = files3.resolve(".backup-import");
+        Files.createDirectories(import3.resolve("backup"));
+        Map<String, Object> j3 = baseJournal(files3, "applying");
+        j3.put("targets", Collections.singletonList("proxy-engine/config.json"));
+        Map<String, Object> fb3 = new LinkedHashMap<>();
+        Map<String, Object> e3 = new LinkedHashMap<>();
+        e3.put("existed", true);
+        e3.put("backup_path", "backup/proxy-engine/config.json");
+        fb3.put("proxy-engine/config.json", e3);
+        j3.put("files_before", fb3);
+        Files.createDirectories(import3.resolve("backup/proxy-engine"));
+        Files.write(import3.resolve("backup/proxy-engine/config.json"), bytes("old-config"));
+        Files.write(import3.resolve("journal.json"), MiniJson.stringify(j3).getBytes(StandardCharsets.UTF_8));
+        BackupTransaction.RecoveryResult failed = BackupTransaction.recoverIfNeeded(files3);
+        check("blocked".equals(failed.state) && "rollback_failed".equals(failed.errorCode), "回滚失败阻塞：" + failed.state + "/" + failed.errorCode);
+        check(failed.message.equals(BackupTransaction.ROLLBACK_FAILED_MESSAGE), "rollback_failed 固定文案");
+        check(Files.exists(import3.resolve("journal.json")), "回滚失败保留 journal");
+    }
+
+    private static void staleFilesAndPathSafety() throws Exception {
+        Path files = tempDir();
+        Path data = files;
+        // 非法 target 名称/越界
+        for (String bad : new String[] {"../escape.bin", "/etc/passwd", "unknown.bin", "proxy-engine/../device_key.bin"}) {
+            Map<String, byte[]> nf = new HashMap<>();
+            nf.put(bad, bytes("x"));
+            boolean threw = false;
+            try {
+                BackupTransaction.apply(files, data, NetworkProfiles.LEGACY, nf,
+                    new HashSet<>(BackupTransaction.ALLOWED_TARGETS), "n", "d",
+                    new HashMap<String, String>(), "{}", "balanced", null, false,
+                    new FakePrefs(), new RealLabels(), noHooks());
+            } catch (BackupException e) {
+                threw = true;
+                check("invalid_payload".equals(e.code), "非法路径返回 invalid_payload");
+            }
+            check(threw, "拒绝非法 target：" + bad);
+        }
+        // 目标符号链接拒绝
+        Files.createDirectories(data);
+        Path outside = tempDir().resolve("outside.bin");
+        write(outside, "outside");
+        Files.createSymbolicLink(data.resolve("device_key.bin"), outside);
+        boolean threw = false;
+        try {
+            BackupTransaction.apply(files, data, NetworkProfiles.LEGACY, newFilesFixture(null),
+                new HashSet<>(BackupTransaction.ALLOWED_TARGETS), "n", "d",
+                new HashMap<String, String>(), "{}", "balanced", null, false,
+                new FakePrefs(), new RealLabels(), noHooks());
+        } catch (BackupException e) {
+            threw = true;
+            check("invalid_payload".equals(e.code), "符号链接目标 invalid_payload");
+        }
+        check(threw, "拒绝符号链接目标");
+        check(text(outside).equals("outside"), "符号链接目标未被改写");
+    }
+}

@@ -44,3 +44,25 @@
   - 覆盖：`ConnectionSettingsTest.java`、`ConnectionStoreTest.java`、`crates/nexus-android/src/lib.rs` 测试、`tools/android_upgrade_continuity_e2e.py --connection`（模拟器 e2e `NOT_RUN`）、`RelayChoiceTest`（未改 R180 行为）。
 
 测试命令（本地实际执行见交付报告）；真实手机公网 signal/碰头地址可达性与短码往返：`NOT_RUN`。
+
+## R286 身份与配置口令加密导出/导入
+
+来源：Android 卸载会清空身份/名册/连接/代理配置；R285 `ConnectionSettings`/`ConnectionStore` 为前置依赖。设计稿：Stitch MCP 不可用，Android M7「安全设置 → 身份与配置备份」与导出/导入确认页标 **设计待更新**，不宣称对齐。
+
+功能点与验收：
+
+- **F286-1 导出范围与无明文临时文件**
+  - Given 已入网且含根密钥/连接/代理订阅/App 设置的当前 profile 且 VPN 完全停止；When 导出到 SAF；Then 单个 `NEXUSBKP` v1 容器，解密后含 payload schema 全部要求字段与白名单文件；`.backup-work/` 清理后/缓存中无明文 `device_key`/`root_key`/订阅内容/口令，日志无秘密；SAF 中途失败清理私有临时文件且目标仅可能残留 ciphertext 前缀（S17）。
+  - 覆盖：`crates/nexus-core-proto/src/backup.rs` 测试、`crates/nexus-android/src/backup.rs` 测试、`BackupTransactionTest.java`。
+- **F286-2 加密格式/错误**
+  - Given 固定 salt/nonce；When `seal_backup`/`open_backup`；Then C1 checksum 为 header 后 32 字节 `SHA-256(ciphertext||tag)` 且 AAD 为 `0..(14+H)`；header 参数严格、重复 key → `corrupt`；错误口令（checksum 合法）→ `bad_password`；翻转 header/checksum/密文/tag/截断 → `corrupt`；outer version 2 → `unsupported_version`；>16 MiB/17 MiB 错 magic 按 S14 → `too_large`；口令 11/12/1024/1025 UTF-8 字节边界及 4 中文字符（12 字节）通过。
+  - 覆盖：`crates/nexus-core-proto/src/backup.rs`、`crates/nexus-android/src/backup.rs`、`BackupPayloadTest.java`。
+- **F286-3 导入语义与确认**
+  - Given 未入网目标导入已入网备份；Then `overwriteConfirmationsRequired=1`，0 次确认 `confirm_required` 且无变化，1 次成功恢复 device_key/roster/根/入网/连接/代理/App 设置，节点号与原备份一致；已入网目标显示覆盖警告并要求两次确认，一次/取消不修改，两次成功且其他 profile 不变（S16）。inspect 后切换 profile 返回 `target_changed`，源文件变化返回 `backup_changed`（C12/S12）。
+  - 覆盖：`BackupTransactionTest.java`、`BackupPayloadTest.java`、`tools/android_upgrade_continuity_e2e.py --backup`（模拟器/真机 `NOT_RUN`）。
+- **F286-4 原子提交/恢复**
+  - Given `BackupTransaction` 注入 staging/files/labels/prefs/proxy_cleanup/commit 各步失败；Then 完整回滚旧文件/prefs/labels，legacy 无索引时删除新建 `network-profiles.properties`，已有索引恢复原始字节/active（C13）；journal=`applying` 模拟被杀后下次 `recoverIfNeeded` 回滚旧状态并可继续，`committed` 清理并保留新状态；损坏 journal/版本/字段/targets/缺 backup 文件 fail-closed `blocked/corrupt_journal` 且保留证据；回滚失败 `blocked/rollback_failed`；`.backup-work` 残留恢复后清空（C2）。
+  - 覆盖：`BackupTransactionTest.java`。
+- **F286-5 保密边界与文档**
+  - `BackupActivity` 顶部固定警告文案与排除项；`docs/android.md`/`docs/manual.md` 说明备份等同身份私钥、排除项与口令丢失后果；JNI 签名只收 `byte[]`、不含 `GetStringUTFChars` 读密码；口令解码严格 UTF-8 拒绝未配对代理项、NUL 字节不截断。真实手机 SAF 导出/卸载重装恢复/覆盖确认/代理启动全部 `NOT_RUN`。
+  - 覆盖：`crates/nexus-android/src/backup.rs`、`BackupPayloadTest.java`、`docs/feature-points/android-upgrade-continuity.md`。

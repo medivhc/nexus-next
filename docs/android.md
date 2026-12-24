@@ -84,6 +84,14 @@ DNS 引流的公网域名同时支持 TCP 和 UDP。设备出口的 UDP 要求�
 
 「代理规则」可查看、添加和删除域名规则，并选择 Nexus 设备出口或 SOCKS5 上游。也可以粘贴 Clash/Mihomo 的 `rules` 或 `payload` 中的 `DOMAIN-SUFFIX` 条目。`DIRECT` 和 `REJECT` 保持原义，一个命名策略及未写策略的条目使用所填出口。导入按原顺序追加，已有规则先匹配。遇到其他规则类型、多个命名策略或无等价行为的内置策略，界面标出原因，整批保留原来的配置。
 
+## 身份与配置加密备份（R286）
+
+安全设置原生卡片中有「身份与配置备份」入口（`BackupActivity`，不导出、不接收外部 Intent 数据）。它只备份**当前选中网络 profile**，导出为单个 `NEXUSBKP` v1 加密文件（Argon2id 19 MiB/2 轮/1 并行 + AES-256-GCM，口令按 UTF-8 字节 12..1024，不 trim/不规范化），建议文件名 `nexus-backup-YYYYMMDD-HHmmss.nxbak`；通过系统 SAF 选择位置，不申请存储权限，不经过分享 Provider，导出/导入都不写明文临时文件（导入的 payload 只在进程内存中处理并清零）。备份口令丢失无法恢复，没有后门。
+
+**备份文件可恢复本机设备身份、网络根材料、代理订阅等秘密，等同于身份私钥**；只应保存在可信离线位置，不要发给不可信的人。不包含 Vault、工作区/下载任务、诊断日志、Android Keystore 签名审批硬件密钥、推送登记、`VPN_ENABLED`、快捷开关标记、测速历史、`proxy-engine/runtime.*`/`controller.secret`/`hits.json`/`engine.log` 以及其他网络 profile。导入不自动启动 VPN，`VPN_ENABLED` 不恢复；其他 profile 不变。代理 `config.json` 中的 `binary_path` 在导入时被丢弃，只使用应用私有 bundled 引擎。
+
+导出要求当前 profile 已有 `device_key.bin`（32 字节）且 VPN/核心完全停止、无待处理入网申请、无未恢复导入事务；否则报 `not_initialized`/`vpn_running`/`pending_enrollment` 等固定错误且不改数据。导入先完整解密/校验并展示摘要：未入网目标确认一次，已入网目标显示覆盖警告（不会撤销管理员端记录，旧身份未备份无法恢复）并连续确认两次；导入采用 `staging/backup/journal` 事务与原子替换，失败或进程被杀后下次启动自动回滚，损坏 journal 或回滚失败会阻塞 VPN/备份入口并提示保留证据。失败恢复时旧的可选文件（如旧 `root_key.bin`/`connectivity-v1.bin`/代理订阅）必须被删除或恢复，不留下半状态。
+
 ## 实测
 
 - `tools/android_join_e2e.py`：只通过原生界面加入网络（读短码或 `--no-rendezvous` 读二维码，管理员批准后确认已加入）。

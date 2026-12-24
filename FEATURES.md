@@ -1395,3 +1395,9 @@
 - 任一既有 `nexus_relay` 键、core 文件（`connectivity-v1.bin`/`roster.bin`/`enrollment-v1.bin`/`device_key.bin`）、`network-profiles.properties` 普通文件（含仅 legacy）或 `network-profiles/` 子目录存在时不注入默认：旧 prefs 迁移保留旧语义且保留原 prefs；既有 profile 保存空候选 + 公共后备 true；之后清空候选绝不重新注入。
 - 「中继与碰头」设置页同时编辑中继/碰头候选（添加/编辑/删除/清空、公共后备开关、HTTP 非阻断提示、空态文案），保存失败回滚原设置；损坏配置不覆写并显示固定横幅，Java 启动传 `publicFallbackOnly()` 合法 JSON 给核心，非法 JSON 直接拒绝。
 - 核心启动接收 `connectionJson` 与可选 `relayOverride`/`rendezvousOverride`（自动化 `.Automation` 覆盖对应侧），按候选顺序展开多候选与公共后备，空且无后备用 `disabled`；不改桌面/CLI 全局默认与根签名配置语义。
+
+### R286 Android 身份与配置口令加密导出/导入
+- 状态：已实现（本地 Rust/JDK 单测与静态门见 [需求与验收](docs/feature-points/android-upgrade-continuity.md)；模拟器 e2e、真机 SAF 导出/卸载重装导入/真机代理启动 `NOT_RUN`）
+- 安全设置新增「身份与配置备份」入口（`BackupActivity`，`exported=false`、`FLAG_SECURE`），顶部固定警告“备份文件……等同于身份私钥”；导出当前选中 profile 的 `device_key.bin`、根/名册/成员授权/网络连接配置/代理引擎原始配置与订阅/App 设置（白名单），排除 Vault、工作区、诊断日志、Android Keystore 签名审批、推送登记、`VPN_ENABLED` 与其他 profile。
+- 单文件 `NEXUSBKP` v1 容器：Argon2id（19456 KiB/2/1）派生 32 字节密钥 + AES-256-GCM（12B 随机 nonce、16B tag），header 固定参数严格校验并拒绝重复 key，header 后 32 字节 `SHA-256(ciphertext||tag)` checksum 不参与 AAD（C1）；口令按 UTF-8 字节 12..1024、不 trim/不规范化；导出与导入均不落明文临时文件，payload 只在内存并清零（C2/C14）；JNI 只接收 `byte[]` 口令/payload 并抛 `BackupException`。
+- 未入网目标确认一次、已入网目标显示覆盖警告并必须两次确认（S16）；inspect 绑定 active profile 与 canonical dataDir（C12），apply 重读并校验源文件 SHA-256（S12 `backup_changed`）。导入事务写入 staging/backup/journal，原子替换、失败回滚、启动/服务/备份入口幂等恢复（S18），损坏 journal 或回滚失败阻塞 VPN/备份入口并保留证据（S19）；备份缺失的可选根密钥/连接/代理文件会删除旧目标，代理运行态派生文件清理，`binary_path` 只保留 schema、导入丢弃（S21）。

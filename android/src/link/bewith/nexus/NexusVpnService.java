@@ -108,6 +108,11 @@ public class NexusVpnService extends VpnService {
         return sRunning;
     }
 
+    /** R286：备份导出/导入要求核心与 VPN 完全停止。 */
+    static boolean backupRuntimeStopped() {
+        return getVpnState() == STATE_DISCONNECTED && !sRunning && !nativeRuntimeAlive() && !nativeStopping();
+    }
+
     /** 下拉快捷开关（R251）：常驻通知上一次显示的状态与台数；VPN 停了就清掉。 */
     private static volatile String sLastStatusState;
     private static volatile int sLastOthers;
@@ -363,6 +368,16 @@ public class NexusVpnService extends VpnService {
             shutdown();
             stopSelf();
             return START_NOT_STICKY;
+        }
+        if (!ACTION_STOP.equals(action)) {
+            BackupTransaction.RecoveryResult recovery = BackupAndroid.recover(this);
+            if ("blocked".equals(recovery.state)) {
+                startError = recovery.message == null || recovery.message.isEmpty()
+                    ? BackupTransaction.ROLLBACK_FAILED_MESSAGE : recovery.message;
+                ShellDiag.event(this, "vpn.start_failed", "error", startError);
+                stopSelf();
+                return START_NOT_STICKY;
+            }
         }
         if (ACTION_POWER_MODE.equals(action)) {
             String requested = intent.getStringExtra("power_mode");

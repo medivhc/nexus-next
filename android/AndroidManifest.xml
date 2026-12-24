@@ -40,6 +40,7 @@
     <!-- 应用分流（R167）：小米/HyperOS、OPPO、vivo 等国产系统另有「读取应用列表」运行时权限，未授予时只返回系统应用。 -->
     <uses-permission android:name="com.android.permission.GET_INSTALLED_APPS" />
     <application
+        android:name=".NexusApplication"
         android:label="Nexus"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher"
@@ -105,6 +106,11 @@
             android:name=".SecurityOverviewActivity"
             android:exported="false"
             android:label="Agent 审批与 Vault" />
+        <!-- 身份与配置加密备份（R286）：仅从安全设置进入，不导出、不接收外部 Intent 数据。 -->
+        <activity
+            android:name=".BackupActivity"
+            android:exported="false"
+            android:label="身份与配置备份" />
         <!-- 签名审批（R137、R138）：登记签名审批设备；通知上需本人签名的审批单在这里经生物识别签名。 -->
         <activity
             android:name=".SignedApprovalActivity"

@@ -3,12 +3,13 @@
 
 用法：
   python3 tools/android_upgrade_continuity_e2e.py --serial <adb-serial> --connection [--apk target/android/nexus-debug.apk]
+  python3 tools/android_upgrade_continuity_e2e.py --serial <adb-serial> --backup [--apk target/android/nexus-debug.apk]
 
 需要已安装/可安装 debug APK 的模拟器或 redroid；本仓库开发环境没有设备时必须以
 NOT_RUN 记录，不能用 JDK/Rust 单测替代。脚本不访问公网默认地址：自动化启动用本地
 relay/rendezvous 覆盖参数验证参数传递与持久化。
 """
-# covers: R285 F285-1 F285-2 F285-3
+# covers: R285 F285-1 F285-2 F285-3 R286 F286-1 F286-2 F286-3 F286-4 F286-5
 import argparse
 import pathlib
 import subprocess
@@ -96,15 +97,50 @@ def connection_flow(serial, apk):
     print("PASS(device): connection settings preseed/edit/clear persistence")
 
 
+def backup_flow(serial, apk):
+    install_if_needed(serial, apk)
+    # 打开安全设置里的备份入口，检查警告文案与不导出 Activity 存在；随后导出/导入手动需 SAF。
+    adb(serial, "shell", "am", "force-stop", PKG, check=False)
+    adb(serial, "shell", "am", "start", "-n", f"{PKG}/.MainActivity")
+    import time
+    time.sleep(2)
+    nodes = ui_nodes(serial)
+    # 切到安全设置 tab（contentDescription tab_4），再寻找备份入口。
+    tab = find_desc(nodes, "tab_4")
+    if tab is not None:
+        tap(serial, tab)
+        time.sleep(1)
+        nodes = ui_nodes(serial)
+    entry = find_desc(nodes, "r286_backup_entry")
+    if entry is None:
+        raise AssertionError("安全设置缺少身份与配置备份入口")
+    tap(serial, entry)
+    time.sleep(1)
+    nodes = ui_nodes(serial)
+    warning = find_desc(nodes, "r286_backup_warning")
+    if warning is None:
+        raise AssertionError("备份页缺少警告文案")
+    text = warning.get("text") or ""
+    if "等同于身份私钥" not in text:
+        raise AssertionError("备份警告未说明等同身份私钥")
+    # SAF 文件选择与真实导出/导入需要设备上的文件管理器与测试夹具；本脚本不冒充完成。
+    print("NOT_RUN: 备份加密导出/导入与卸载重装恢复需要 SAF 交互夹具；已检查入口与警告文案")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--serial", required=True)
     parser.add_argument("--apk", type=pathlib.Path, default=ROOT / "target/android/nexus-debug.apk")
-    parser.add_argument("--connection", action="store_true", required=True)
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--connection", action="store_true")
+    group.add_argument("--backup", action="store_true")
     args = parser.parse_args()
     if not require_device(args.serial):
         return 77
-    connection_flow(args.serial, args.apk)
+    if args.connection:
+        connection_flow(args.serial, args.apk)
+    else:
+        backup_flow(args.serial, args.apk)
     return 0
 
 

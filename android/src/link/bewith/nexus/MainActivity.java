@@ -268,6 +268,13 @@ public class MainActivity extends Activity {
         int systemBars = !night && Build.VERSION.SDK_INT >= 23 ? View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR : 0;
         if (!night && Build.VERSION.SDK_INT >= 26) systemBars |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
         getWindow().getDecorView().setSystemUiVisibility(systemBars);
+        BackupTransaction.RecoveryResult recovery = BackupAndroid.recover(this);
+        if ("blocked".equals(recovery.state)) {
+            Toast.makeText(this, recovery.message == null || recovery.message.isEmpty()
+                ? BackupTransaction.ROLLBACK_FAILED_MESSAGE : recovery.message, Toast.LENGTH_LONG).show();
+            finish();
+            return;
+        }
         try {
             NetworkProfiles.Selection selection = new NetworkProfiles(getFilesDir().toPath()).activeSelection();
             networkDataDir = selection.dataDir.toFile();
@@ -1755,6 +1762,14 @@ public class MainActivity extends Activity {
             }
         }).setContentDescription("r136_entry");
         security.addView(pushRow);
+        // R286：身份与配置备份入口只在安全设置原生卡片内，不放进 WebView。
+        LinearLayout backupRow = new LinearLayout(this);
+        makeActionBtn(backupRow, "身份与配置备份", COLOR_CARD, COLOR_TEXT, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                startActivity(new Intent(MainActivity.this, BackupActivity.class));
+            }
+        }).setContentDescription("r286_backup_entry");
+        security.addView(backupRow);
         securityContent = new FrameLayout(this);
         security.addView(securityContent, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));

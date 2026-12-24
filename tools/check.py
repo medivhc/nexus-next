@@ -25,7 +25,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 # 纯逻辑层：crate 名 -> 允许的依赖
 PURE = {
     # argon2、blake3：短加入码的密钥派生和加密（M6.1），纯计算。
-    "nexus-core-proto": {"serde", "postcard", "ed25519-dalek", "p256", "sha2", "serde_json", "argon2", "blake3"},
+    "nexus-core-proto": {"serde", "postcard", "ed25519-dalek", "p256", "sha2", "serde_json", "argon2", "blake3", "aes-gcm", "base64"},
     "nexus-wire": {"nexus-core-proto", "nexus-term-proto", "nexus-net-core", "serde", "postcard"},
     "nexus-term-proto": {"serde", "vt100"},
     # des：VNC 密码认证（R78），纯计算；sha1：WebSocket 握手的 Accept（R114），纯计算；
@@ -361,6 +361,9 @@ def self_test():
     expect("纯逻辑层新增依赖",
            append("crates/nexus-core-proto/Cargo.toml", 'tokio = "1"\n'),
            check_arch, "不允许依赖 tokio")
+    expect("纯逻辑层绕过加密白名单新增依赖",
+           append("crates/nexus-core-proto/Cargo.toml", 'getrandom = "0.3"\n'),
+           check_arch, "不允许依赖 getrandom")
     expect("运行时直接依赖具体传输",
            append("crates/nexus-runtime/Cargo.toml", 'turmoil = "0.7"\n'),
            check_arch, "不允许直接依赖 turmoil")
@@ -400,7 +403,7 @@ def main():
         failures = self_test()
         for f in failures:
             print(f"自检失败  {f}")
-        print("自检通过：10 类故意制造的违规都被拦住" if not failures else f"自检失败：{len(failures)} 项")
+        print("自检通过：11 类故意制造的违规都被拦住" if not failures else f"自检失败：{len(failures)} 项")
         return 1 if failures else 0
 
     errors = check_arch(ROOT) + check_trace(ROOT) + check_notes(ROOT) + check_stale_apk_paths(ROOT)
