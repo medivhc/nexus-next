@@ -335,18 +335,19 @@ fn events_text(events: &[ConnectivityEvent]) -> String {
 fn diagnostics_text(d: &ConnectivityDiagnostics) -> String {
     let mut out = format!("连通性诊断：{}（连接配置版本 {}）\n", d.node, opt(&d.config_revision));
     out.push_str(&format!("网络接口：{}\n", if d.interfaces.is_empty() { "-".into() } else { d.interfaces.join(", ") }));
-    out.push_str("中继候选：\n");
+    let connected = d.relays.iter().filter(|r| r.connected).count();
+    out.push_str(&format!("中继池：共 {} 个候选，已连接 {} 个\n", d.relays.len(), connected));
     for r in &d.relays {
-        out.push_str(&format!(
-            "  {} {} 来源={} 可拨号={} 活跃={} 已连接={}{}\n",
-            r.id,
-            r.url,
-            r.source,
-            r.dialable,
-            r.home,
-            r.connected,
-            r.last_error.as_ref().map(|e| format!(" 最近失败：{e}")).unwrap_or_default()
-        ));
+        let state = if !r.dialable {
+            format!("未连接（{}）", r.excluded.clone().unwrap_or_else(|| "不可拨号".into()))
+        } else if r.connected {
+            "已连接".to_string()
+        } else if let Some(e) = &r.last_error {
+            format!("暂不可用（{e}）")
+        } else {
+            "连接中".to_string()
+        };
+        out.push_str(&format!("  {} {} 来源={} 优先级={} 状态={}{}\n", r.id, r.url, r.source, r.priority, state, r.last_error.as_ref().map(|e| format!(" 最近错误：{e}")).unwrap_or_default()));
     }
     out.push_str("碰头服务：\n");
     for r in &d.rendezvous {
@@ -378,19 +379,32 @@ fn diagnostics_text(d: &ConnectivityDiagnostics) -> String {
     out
 }
 
-/// loopback home 状态提示（R269）：只有 loopback 中继候选，或 home 实际落在 loopback 上时，
-/// 明示外部设备无法经此 home 到达本机。判定统一复用 `nexus_fabric::relay_url_is_loopback`。
+/// 中继回环/全部失败提示（R269/R288）：只有 loopback 中继候选、内部首选标记落在
+/// loopback 上，或全部外部可达候选都有失败记录时，明示外部设备无法经回环地址到达本机，
+/// 或所有中继不可用。人类可读文案不使用 home/主中继措辞；JSON 键 `loopback_home_notice`
+/// 仅作旧脚本兼容保留。判定统一复用 `nexus_fabric::relay_url_is_loopback`。
 pub(crate) fn loopback_home_notice(relays: &[RelayStatusInfo]) -> Option<String> {
     if relays.is_empty() {
         return None;
     }
-    const REASON: &str = "外部设备无法经此回环 home 到达本机，仅本机开发/测试可用";
+    const REASON: &str = "外部设备无法经此回环地址到达本机，仅本机开发/测试可用";
     if relays.iter().all(|r| nexus_fabric::relay_url_is_loopback(&r.url)) {
         let urls = relays.iter().map(|r| r.url.as_str()).collect::<Vec<_>>().join(", ");
-        return Some(format!("中继候选只有本机回环地址（loopback）：{urls}；{REASON}；请配置可被其他设备访问的非回环中继"));
+        return Some(format!("中继池仅含本机回环地址（loopback）：{urls}；{REASON}；请配置可被其他设备访问的非回环中继"));
     }
     if let Some(r) = relays.iter().find(|r| r.home && nexus_fabric::relay_url_is_loopback(&r.url)) {
-        return Some(format!("当前 home 使用本机回环中继（loopback）：{}；{REASON}；请配置或恢复可被其他设备访问的非回环中继", r.url));
+        return Some(format!("当前选中的中继是本机回环地址（loopback）：{}；{REASON}；请配置或恢复可被其他设备访问的非回环中继", r.url));
+    }
+    let dialable: Vec<&RelayStatusInfo> = relays.iter().filter(|r| r.dialable).collect();
+    if !dialable.is_empty()
+        && dialable.iter().all(|r| !r.connected && r.last_error.as_deref().is_some_and(|e| !e.contains("超出每端点")))
+    {
+        let failed = dialable
+            .iter()
+            .map(|r| format!("{}（{}）", r.url, r.last_error.as_deref().unwrap_or("失败")))
+            .collect::<Vec<_>>()
+            .join("；");
+        return Some(format!("全部中继不可用：{failed}；请检查网络、代理或中继配置"));
     }
     None
 }
@@ -427,26 +441,48 @@ fn human(r: &ConnectivityCtlResponse) -> String {
     match r {
         ConnectivityCtlResponse::Relays(list) => {
             let mut out = String::new();
+            let connected = list.iter().filter(|r| r.connected).count();
+            out.push_str(&format!("中继池：共 {} 个候选，已连接 {} 个\n", list.len(), connected));
             for r in list {
-                let state = if r.home && r.connected {
-                    "当前活跃"
-                } else if r.last_error.is_some() {
-                    "最近失败"
-                } else if r.dialable {
-                    "可拨号"
+                let state = if !r.dialable {
+                    format!("未连接（{}）", r.excluded.clone().unwrap_or_else(|| "不可拨号".into()))
+                } else if r.connected {
+                    "已连接".to_string()
+                } else if let Some(e) = &r.last_error {
+                    if e.contains("超出每端点") {
+                        format!("未连接（{e}）")
+                    } else {
+                        format!("暂不可用（{e}）")
+                    }
                 } else {
-                    "已配置"
+                    "连接中".to_string()
                 };
+                let latency = r
+                    .last_probe
+                    .as_ref()
+                    .and_then(|p| p.rtt_ms)
+                    .map(|ms| format!(" 最近延迟：{ms}ms"))
+                    .unwrap_or_default();
+                let mut error = r
+                    .last_error
+                    .as_ref()
+                    .map(|e| format!(" 最近错误：{e}"))
+                    .unwrap_or_default();
+                if error.is_empty() {
+                    if let Some(p) = &r.last_probe {
+                        if !p.ok {
+                            error = format!(" 最近探测失败：{}", p.steps.iter().find(|s| !s.ok).map(|s| s.detail.as_str()).unwrap_or("失败"));
+                        }
+                    }
+                }
+                let probe = r
+                    .last_probe
+                    .as_ref()
+                    .map(|p| format!(" 上次探测：{}", if p.ok { "通过" } else { "失败" }))
+                    .unwrap_or_default();
                 out.push_str(&format!(
-                    "{} {} {:?} 优先级={} 来源={} 状态={}{}{}\n",
-                    r.id,
-                    r.url,
-                    r.scope,
-                    r.priority,
-                    r.source,
-                    state,
-                    r.excluded.as_ref().map(|e| format!("（{e}）")).unwrap_or_default(),
-                    r.last_probe.as_ref().map(|p| format!(" 上次探测：{}", if p.ok { "通过" } else { "失败" })).unwrap_or_default(),
+                    "  {} {} {:?} 优先级={} 来源={} 状态={}{}{}{}\n",
+                    r.id, r.url, r.scope, r.priority, r.source, state, latency, error, probe,
                 ));
             }
             if list.is_empty() {
@@ -623,5 +659,35 @@ mod loopback_home_tests {
         let mut healthy = json!({ "Relays": [] });
         attach_loopback_notice(&mut healthy, &None);
         assert!(healthy.get("loopback_home_notice").is_none());
+    }
+
+    // covers: R288 F288-2
+    #[test]
+    fn relay_ls_human_text_has_no_home_wording_and_lists_pool_states() {
+        let mut connected = relay("https://relay-a.example", true);
+        connected.last_probe = Some(ProbeReport {
+            kind: "relay".into(),
+            target: "a".into(),
+            url: "https://relay-a.example".into(),
+            ok: true,
+            steps: vec![],
+            rtt_ms: Some(42),
+            at: nexus_core_proto::Timestamp(1),
+        });
+        let mut failed = relay("https://relay-b.example", false);
+        failed.connected = false;
+        failed.last_error = Some("DNS 解析失败".into());
+        let mut over = relay("https://relay-c.example", false);
+        over.connected = false;
+        over.last_error = Some("超出每端点 16 条上限未连接".into());
+        let human_text = human(&ConnectivityCtlResponse::Relays(vec![connected.clone(), failed.clone(), over.clone()]));
+        let lower = human_text.to_lowercase();
+        assert!(!lower.contains("home") && !human_text.contains("主中继"), "人类可读文案不应出现 home/主中继：{human_text}");
+        assert!(human_text.contains("中继池：共 3 个候选，已连接 1 个"), "{human_text}");
+        assert!(human_text.contains("已连接") && human_text.contains("DNS 解析失败") && human_text.contains("超出每端点 16 条上限未连接"), "{human_text}");
+        assert!(human_text.contains("最近延迟：42ms"), "{human_text}");
+        // JSON 兼容字段保留（home 标记弃用语义，不改结构）。
+        let value = serde_json::to_value(&connected).unwrap();
+        assert_eq!(value["home"], true);
     }
 }

@@ -22,7 +22,8 @@ use crate::endpoint::RelayStatus;
 mod actor;
 
 pub(crate) use self::actor::{
-    Config as RelayActorConfig, HomeRelayWatch, RelayConnectionFailure, RelayConnectionState,
+    Config as RelayActorConfig, HomeRelayWatch, PoolRelayWatch, RelayConnectionFailure,
+    RelayConnectionState,
 };
 use self::actor::{RelayActor, RelayActorMessage, RelayRecvDatagram, RelaySendItem};
 
@@ -40,6 +41,7 @@ pub(crate) struct RelayTransport {
     actor_sender: mpsc::Sender<RelayActorMessage>,
     _actor_handle: AbortOnDropHandle<()>,
     my_relay: HomeRelayWatch,
+    pool_relay: PoolRelayWatch,
     my_endpoint_id: EndpointId,
 }
 
@@ -59,6 +61,7 @@ impl RelayTransport {
 
         let my_endpoint_id = config.secret_key.public();
         let my_relay = config.my_relay.clone();
+        let pool_relay = config.pool_relay.clone();
 
         let relay_actor = RelayActor::new(config, relay_datagram_recv_tx, cancel_token);
 
@@ -78,6 +81,7 @@ impl RelayTransport {
             actor_sender,
             _actor_handle: actor_handle,
             my_relay,
+            pool_relay,
             my_endpoint_id,
         }
     }
@@ -216,6 +220,12 @@ impl RelayTransport {
         self.my_relay.watch()
     }
 
+    pub(super) fn my_pool_relay_status(
+        &self,
+    ) -> n0_watcher::Direct<std::collections::BTreeMap<RelayUrl, RelayStatus>> {
+        self.pool_relay.watch()
+    }
+
     pub(super) fn create_network_change_sender(&self) -> RelayNetworkChangeSender {
         RelayNetworkChangeSender {
             sender: self.actor_sender.clone(),
@@ -254,6 +264,13 @@ impl RelayNetworkChangeSender {
     // NEXUS: preserve ordering before requesting QUIC path validation.
     pub(super) async fn set_nexus_standby(&self, relay: Option<RelayUrl>) {
         self.sender.send(RelayActorMessage::SetNexusStandby(relay)).await.ok();
+    }
+
+    pub(super) async fn set_nexus_pool_relays(&self, relays: Vec<RelayUrl>) {
+        self.sender
+            .send(RelayActorMessage::SetNexusPoolRelays(relays))
+            .await
+            .ok();
     }
 
     pub(super) fn on_network_change(&self, report: &crate::socket::Report) {
@@ -438,6 +455,7 @@ mod tests {
     fn test_relay_transport() -> (RelayTransport, mpsc::Sender<RelayRecvDatagram>) {
         let config = RelayActorConfig {
             my_relay: HomeRelayWatch::default(),
+            pool_relay: Default::default(),
             secret_key: SecretKey::from_bytes(&[7u8; 32]),
             dns_resolver: DnsResolver::new(),
             proxy_url: None,

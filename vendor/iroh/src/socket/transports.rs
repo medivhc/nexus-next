@@ -36,7 +36,8 @@ pub(crate) use self::ip::Config as IpConfig;
 #[cfg(not(wasm_browser))]
 use self::ip::{IpNetworkChangeSender, IpTransports, IpTransportsSender};
 pub(crate) use self::relay::{
-    HomeRelayWatch, RelayActorConfig, RelayConnectionFailure, RelayConnectionState, RelayTransport,
+    HomeRelayWatch, RelayActorConfig, RelayConnectionFailure, RelayConnectionState,
+    RelayTransport,
 };
 
 /// How many times all transports may error on `poll_recv` before we give up.
@@ -72,6 +73,15 @@ type RelayTransportsWatcher = n0_watcher::Join<
 
 pub(super) type HomeRelayWatcher = n0_watcher::Map<
     n0_watcher::Join<Option<RelayStatus>, n0_watcher::Direct<Option<RelayStatus>>>,
+    Vec<RelayStatus>,
+>;
+
+/// NEXUS (R288): all relays in the shared pool with their real connection state.
+pub(super) type PoolRelayWatcher = n0_watcher::Map<
+    n0_watcher::Join<
+        std::collections::BTreeMap<RelayUrl, RelayStatus>,
+        n0_watcher::Direct<std::collections::BTreeMap<RelayUrl, RelayStatus>>,
+    >,
     Vec<RelayStatus>,
 >;
 
@@ -379,6 +389,15 @@ impl Transports {
             .map(|v| v.into_iter().flatten().collect())
     }
 
+    pub(super) fn pool_relay_watch(&self) -> PoolRelayWatcher {
+        n0_watcher::Join::new(self.relay.iter().map(|t| t.my_pool_relay_status()))
+            .map(|v| {
+                v.into_iter()
+                    .flat_map(|m| m.into_values())
+                    .collect()
+            })
+    }
+
     #[cfg(not(wasm_browser))]
     /// Watch for all currently known local addresses, including IP based transports.
     pub(crate) fn local_addrs_watch(&self) -> LocalAddrsWatch {
@@ -509,6 +528,12 @@ impl NetworkChangeSender {
     pub(crate) async fn set_nexus_standby(&self, standby: Option<RelayUrl>) {
         for relay in &self.relay {
             relay.set_nexus_standby(standby.clone()).await;
+        }
+    }
+
+    pub(crate) async fn set_nexus_pool_relays(&self, relays: Vec<RelayUrl>) {
+        for relay in &self.relay {
+            relay.set_nexus_pool_relays(relays.clone()).await;
         }
     }
 

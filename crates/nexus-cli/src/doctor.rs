@@ -157,6 +157,7 @@ fn check_recent_drops(d: &DiagSnapshot) -> CheckItem {
 fn check_relay_home(relays: &[RelayStatusInfo]) -> Option<CheckItem> {
     let notice = crate::connectivity_cli::loopback_home_notice(relays)?;
     Some(CheckItem::warn(
+        // 检查 ID 保留兼容旧脚本；人类可读文本不使用 home/主中继措辞。
         "relay_home",
         notice,
         "配置可被其他设备访问的非回环中继（例如 nexus daemon --relay https://… 或 nexus relay add）；--anchor-dev / 回环中继只用于本机开发",
@@ -268,7 +269,7 @@ pub fn evaluate(snap: &DoctorSnapshot) -> DoctorReport {
         Some(Ok(relays)) => checks.extend(check_relay_home(relays)),
         Some(Err(err)) => checks.push(CheckItem::warn(
             "relay_home",
-            format!("无法读取中继候选列表（{err}），不能确认 home 是否落在回环中继"),
+            format!("无法读取中继候选列表（{err}），不能确认中继是否只有回环候选或全部失败"),
             "确认本机常驻程序可响应 nexus relay ls 后重试 nexus doctor",
         )),
         None => {}
@@ -749,7 +750,9 @@ pub fn format_text(report: &DoctorReport) -> String {
             CheckStatus::Warn => warn += 1,
             CheckStatus::Fail => fail += 1,
         }
-        out.push_str(&format!("[{:<4}] {:<18} {}\n", item.status.badge(), item.name, item.detail));
+        // JSON/脚本兼容保留检查 ID `relay_home`，但人类可读文本不使用 home 措辞。
+        let display_name = if item.name == "relay_home" { "relay_loopback" } else { item.name.as_str() };
+        out.push_str(&format!("[{:<4}] {:<18} {}\n", item.status.badge(), display_name, item.detail));
         if let Some(suggestion) = &item.suggestion {
             out.push_str(&format!("       建议：{suggestion}\n"));
         }
@@ -1495,6 +1498,33 @@ mod tests {
         let item = report.checks.iter().find(|c| c.name == "relay_home").expect("读取失败不应静默");
         assert_eq!(item.status, CheckStatus::Warn);
         assert!(item.detail.contains("无法读取中继候选列表") && item.detail.contains("不能确认"), "{item:?}");
+        // R288：中继检查的人类可读文本不含 home/主中继（JSON 检查 ID 保留兼容），全部外部候选失败也告警。
+        let relay_text = format!("{:?} {:?}", item.detail, item.suggestion).to_lowercase();
+        assert!(!relay_text.contains("home") && !relay_text.contains("主中继"), "{relay_text}");
+        let rendered = format_text(&report);
+        let relay_line = rendered.lines().find(|l| l.contains("relay_loopback")).expect("显示为 relay_loopback");
+        assert!(!relay_line.to_lowercase().contains("home") && !relay_line.contains("主中继"), "{relay_line}");
+        snap.relays = Some(Ok(vec![
+            {
+                let mut s = status("https://relay-a.example", false);
+                s.connected = false;
+                s.last_error = Some("DNS 解析失败".into());
+                s
+            },
+            {
+                let mut s = status("https://relay-b.example", false);
+                s.connected = false;
+                s.last_error = Some("连接失败".into());
+                s
+            },
+        ]));
+        let report = evaluate(&snap);
+        let item = report.checks.iter().find(|c| c.name == "relay_home").expect("外部候选全部失败应给提示");
+        assert!(item.detail.contains("全部中继不可用"), "{item:?}");
+        let json = format_json(&report);
+        assert!(json.contains("\"relay_home\""), "JSON 保留检查 ID 兼容：{json}");
+        let relay_text = format!("{:?} {:?}", item.detail, item.suggestion).to_lowercase();
+        assert!(!relay_text.contains("home") && !relay_text.contains("主中继"), "{relay_text}");
     }
 
     fn enrollment_report(

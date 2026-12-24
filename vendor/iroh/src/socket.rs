@@ -78,7 +78,7 @@ use crate::{
     socket::{
         concurrent_read_map::ReadOnlyMap,
         remote_map::{MappedAddrs, PathSelector, PathStateReceiver, RemoteInfo},
-        transports::{HomeRelayWatch, HomeRelayWatcher},
+        transports::{HomeRelayWatch, HomeRelayWatcher, PoolRelayWatcher},
     },
     tls::{
         self,
@@ -359,6 +359,7 @@ pub(crate) struct Socket {
     /// Local addresses
     local_addrs_watch: LocalAddrsWatch,
     home_relay_watch: HomeRelayWatcher,
+    pool_relay_watch: PoolRelayWatcher,
     /// Currently bound IP addresses of all sockets
     #[cfg(not(wasm_browser))]
     ip_bind_addrs: Vec<SocketAddr>,
@@ -504,6 +505,13 @@ impl Socket {
 
     pub(crate) fn home_relay_status(&self) -> impl Watcher<Value = Vec<RelayStatus>> + use<> {
         self.home_relay_watch.clone()
+    }
+
+    /// NEXUS (R288): connection status of every relay pinned in the shared pool.
+    pub(crate) fn nexus_relay_pool_status(
+        &self,
+    ) -> impl Watcher<Value = Vec<RelayStatus>> + use<> {
+        self.pool_relay_watch.clone()
     }
 
     /// Stores a new set of direct addresses.
@@ -922,6 +930,7 @@ impl EndpointInner {
 
         let relay_actor_config = RelayActorConfig {
             my_relay: HomeRelayWatch::default(),
+            pool_relay: Default::default(),
             secret_key: secret_key.clone(),
             #[cfg(not(wasm_browser))]
             dns_resolver: dns_resolver.clone(),
@@ -984,6 +993,7 @@ impl EndpointInner {
         };
 
         let home_relay_watch = transports.home_relay_watch();
+        let pool_relay_watch = transports.pool_relay_watch();
 
         let sock = Arc::new(Socket {
             remote_actors: remote_map.senders(),
@@ -1001,6 +1011,7 @@ impl EndpointInner {
             metrics: metrics.clone(),
             local_addrs_watch: transports.local_addrs_watch(),
             home_relay_watch,
+            pool_relay_watch,
             #[cfg(not(wasm_browser))]
             ip_bind_addrs: transports.ip_bind_addrs(),
             tls_config: tls_config.clone(),
@@ -1259,6 +1270,14 @@ impl EndpointInner {
         self.actor_sender.send(ActorMessage::NexusRelayContinuity { standby, hot_home, failed }).await.ok();
     }
 
+    /// NEXUS (R288): pin relays in the shared pool so all stay connected.
+    pub(crate) async fn nexus_set_pool_relays(&self, relays: Vec<RelayUrl>) {
+        self.actor_sender
+            .send(ActorMessage::NexusPoolRelays(relays))
+            .await
+            .ok();
+    }
+
     /// Adds an external address to advertise to peers.
     pub(crate) async fn add_external_addr(&self, addr: SocketAddr) {
         self.sock
@@ -1383,6 +1402,7 @@ impl EndpointInner {
 enum ActorMessage {
     NetworkChange,
     NexusRelayContinuity { standby: Option<RelayUrl>, hot_home: Option<RelayUrl>, failed: Vec<RelayUrl> },
+    NexusPoolRelays(Vec<RelayUrl>),
     RelayMapChange,
     #[debug("ResolveRemote(..)")]
     ResolveRemote(
@@ -1800,6 +1820,11 @@ impl Actor {
             ActorMessage::NexusRelayContinuity { standby, hot_home, failed } => {
                 self.transports_network_change.set_nexus_standby(standby.clone()).await;
                 self.remote_map.set_nexus_relay_continuity(standby, hot_home, failed);
+            }
+            ActorMessage::NexusPoolRelays(relays) => {
+                self.transports_network_change
+                    .set_nexus_pool_relays(relays)
+                    .await;
             }
             ActorMessage::RelayMapChange => {
                 self.handle_relay_map_change();

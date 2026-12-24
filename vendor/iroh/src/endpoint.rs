@@ -1422,6 +1422,18 @@ impl Endpoint {
         self.inner.home_relay_status()
     }
 
+    /// NEXUS (R288): status of every relay currently pinned in the shared pool.
+    pub fn nexus_relay_pool_status(&self) -> impl Watcher<Value = Vec<RelayStatus>> + use<> {
+        self.inner.nexus_relay_pool_status()
+    }
+
+    /// NEXUS (R288): pin the shared relay pool on this endpoint so every
+    /// listed relay keeps an active connection, independent of which single
+    /// relay happens to be selected as home.
+    pub async fn nexus_set_pool_relays(&self, relays: Vec<RelayUrl>) {
+        self.inner.nexus_set_pool_relays(relays).await;
+    }
+
     /// Returns a [`Watcher`] for any net report runs from this [`Endpoint`].
     ///
     /// <div class="warning">

@@ -497,13 +497,15 @@ pub(crate) struct RelayHealth {
     pub(crate) events: Vec<nexus_fabric::FabricEvent>,
     /// 连着、但 `/ping` 连续失败的次数（网络黑洞：连接还在，什么也过不去）。
     pub(crate) ping_failures: HashMap<RelayUrl, u32>,
+    /// R288：因超出每端点 16 条上限而未连接的候选（含原因）。
+    pub(crate) over_limit: Vec<PoolCandidate>,
+    /// R288：已 pin 到 vendor 共享池、当前应保持连接的中继集合。
+    pub(crate) pool_pinned: Vec<RelayUrl>,
+    /// R288：当前登记在 Endpoint RelayMap 里的候选（隔离时移除、恢复时放回）。
+    pub(crate) inserted: Vec<RelayUrl>,
 }
 
 impl RelayHealth {
-    pub(crate) fn is_quarantined(&self, url: &RelayUrl) -> bool {
-        self.quarantined.contains_key(url)
-    }
-
     pub(crate) fn is_configured(&self, url: &RelayUrl) -> bool {
         self.configured.iter().any(|(u, _)| u == url)
     }
@@ -524,8 +526,11 @@ impl RelayHealth {
     }
 }
 
+/// R288：每端点同时保持的活跃中继连接上限。超过的候选不连接，但在诊断中列出。
+pub const RELAY_POOL_MAX_ACTIVE: usize = 16;
 /// 中继持续失败多久后移出候选。
 const RELAY_FAIL_GRACE: Duration = Duration::from_millis(1500);
+const RELAY_BACKOFF_MIN: Duration = Duration::from_secs(2);
 const RELAY_BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// home relay 的应用层健康检查间隔、超时和判定失败的连续次数。
 const RELAY_PING_EVERY: Duration = Duration::from_millis(1500);
@@ -537,6 +542,57 @@ const RELAY_CONNECTED_STABLE: Duration = Duration::from_secs(10);
 /// flap 累计窗口（R254）：两次不稳定断开相隔超过窗口不算 flap，
 /// 累计过期清掉，避免陈旧计数在数小时后误隔离。
 const RELAY_FLAP_WINDOW: Duration = Duration::from_secs(60);
+
+/// R288：一个候选中继在池选择阶段的状态（用于 relay ls / doctor 展示）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PoolCandidate {
+    pub url: RelayUrl,
+    pub priority: Option<u8>,
+    pub fixed: bool,
+    pub fallback: bool,
+    pub over_limit: bool,
+}
+
+/// R288：按确定性顺序在 16 条活跃上限内选取自有中继与公共后备。
+/// `config` 是签名连接配置下发的自有候选（按 `(priority, URL)` 排序且在本地候选之前），
+/// `local` 是启动参数/锚点候选（同排序在配置之后）；`fallback` 是公共后备候选。
+/// 公共后备占用的名额最多为 16，剩余名额给自有候选；超出的自有候选带原因列出。
+pub(crate) fn select_pool(
+    config: &[(RelayUrl, u8)],
+    local: &[(RelayUrl, u8)],
+    fallback: &[RelayUrl],
+) -> (Vec<(RelayUrl, u8)>, Vec<RelayUrl>, Vec<PoolCandidate>) {
+    let sort_list = |list: &[(RelayUrl, u8)]| {
+        let mut v: Vec<(RelayUrl, u8)> = list.to_vec();
+        v.sort_by(|(ua, pa), (ub, pb)| (*pa, ua.as_str()).cmp(&(*pb, ub.as_str())));
+        v
+    };
+    let mut own: Vec<(RelayUrl, u8)> = Vec::new();
+    let mut seen: HashSet<RelayUrl> = HashSet::new();
+    for (url, priority) in sort_list(config).into_iter().chain(sort_list(local)) {
+        if seen.insert(url.clone()) {
+            own.push((url, priority));
+        }
+    }
+    let mut fb: Vec<RelayUrl> = Vec::new();
+    for url in fallback {
+        if seen.insert(url.clone()) {
+            fb.push(url.clone());
+        }
+    }
+    let reserved = fb.len().min(RELAY_POOL_MAX_ACTIVE);
+    let own_limit = RELAY_POOL_MAX_ACTIVE.saturating_sub(reserved);
+    let active_own: Vec<(RelayUrl, u8)> = own.iter().take(own_limit).cloned().collect();
+    let active_fb: Vec<RelayUrl> = fb.iter().take(reserved).cloned().collect();
+    let mut over = Vec::new();
+    for (url, priority) in own.into_iter().skip(own_limit) {
+        over.push(PoolCandidate { url, priority: Some(priority), fixed: false, fallback: false, over_limit: true });
+    }
+    for url in fb.into_iter().skip(reserved) {
+        over.push(PoolCandidate { url, priority: None, fixed: false, fallback: true, over_limit: true });
+    }
+    (active_own, active_fb, over)
+}
 
 /// 健康检查超时：经代理时 CONNECT+TLS 可能几秒，1.5 秒会把活中继误判死并隔离。
 fn ping_timeout(proxy: Option<&ProxyEndpoint>) -> Duration {
@@ -804,11 +860,41 @@ pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>
             }
             applied_preferred = Some(selection);
         }
-        let statuses = ep.home_relay_status().get();
+        // R288：所有池内候选都保持连接；连接状态来自共享池 watcher（附带 home 兼容状态）。
+        let home_statuses = ep.home_relay_status().get();
+        let mut statuses = ep.nexus_relay_pool_status().get();
+        for s in &home_statuses {
+            if !statuses.iter().any(|x| x.url() == s.url()) {
+                statuses.push(s.clone());
+            }
+        }
+        // R288：在 vendor 层 pin 住全部活跃候选（隔离中的除外），不依赖单一 home。
+        let desired_pin: Vec<RelayUrl> = {
+            let h = health.lock().unwrap_or_else(|e| e.into_inner());
+            h.configured
+                .iter()
+                .map(|(u, _)| u.clone())
+                .chain(h.fallback.iter().cloned())
+                .filter(|u| !h.quarantined.contains_key(u))
+                .collect()
+        };
+        let pin_changed = {
+            let h = health.lock().unwrap_or_else(|e| e.into_inner());
+            h.pool_pinned != desired_pin
+        };
+        if pin_changed {
+            ep.nexus_set_pool_relays(desired_pin.clone()).await;
+            health.lock().unwrap_or_else(|e| e.into_inner()).pool_pinned = desired_pin.clone();
+        }
         // Home is where peers are told to find us, not necessarily where a
         // live connection sends. Track the actual selected relay on each active
         // connection, even if we never observed it as our own home.
-        let mut monitored: HashSet<RelayUrl> = statuses.iter().map(|s| s.url().clone()).collect();
+        let mut monitored: HashSet<RelayUrl> = desired_pin.iter().cloned().collect();
+        for s in &statuses {
+            if health.lock().unwrap_or_else(|e| e.into_inner()).is_candidate(s.url()) {
+                monitored.insert(s.url().clone());
+            }
+        }
         {
             let mut h = health.lock().unwrap_or_else(|e| e.into_inner());
             h.connections.retain(|_, weak| {
@@ -832,11 +918,9 @@ pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>
         if ping_due.elapsed() >= ping_timeout(proxy.as_ref()).max(RELAY_PING_EVERY) {
             ping_due = Instant::now();
             let tls = ep.tls_config();
-            // R254：经代理已连接的 home 不 ping——结果会被豁免逻辑丢弃，
-            // 还白白阻塞 monitor 一个探针预算（经代理最长 15 秒）。
-            let results = futures_util::future::join_all(monitored.iter().filter(|url|
-                !statuses.iter().any(|s| s.url() == *url && (!s.is_connected() || proxy.is_some()))
-            ).map(|url| {
+            // R288/R289：所有池内候选都独立探测；原 R254 对非 connected 候选跳过
+            // 探测会让一直在握手的候选永远无法被发现不可用。
+            let results = futures_util::future::join_all(monitored.iter().map(|url| {
                 let proxy = proxy.clone();
                 async move {
                     (url, crate::discovery::relay_ping(url.as_str(), tls, ping_timeout(proxy.as_ref()), proxy.as_ref()).await.is_ok())
@@ -883,6 +967,7 @@ pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>
                     h.connected_since.remove(&url);
                     h.flap.remove(&url);
                     h.quarantined.insert(url.clone(), (now + Duration::from_secs(1), Duration::from_secs(1)));
+                    h.inserted.retain(|u| u != &url);
                     h.events.push(health_event("relay.candidate.unhealthy", &url, "failed", detail));
                     to_remove.push(url);
                 }
@@ -902,7 +987,7 @@ pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>
                 // allowed alternate on the same QUIC connection.
                 h.candidates().iter().find(|u| !h.quarantined.contains_key(*u)).cloned()
             } else if h.hot_standby {
-                h.candidates().iter().find(|u| !statuses.iter().any(|s| s.url() == *u)).cloned()
+                h.candidates().iter().find(|u| !home_statuses.iter().any(|s| s.url() == *u)).cloned()
             } else {
                 None
             };
@@ -910,7 +995,7 @@ pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>
             // established connection: it need not match that connection's
             // incumbent. Probe it in addition to the pinned alternate.
             let hot_home = if h.hot_standby && failed.is_empty() && h.candidates().len() > 1 {
-                statuses.iter().find(|s| s.is_connected() && h.is_candidate(s.url())).map(|s| s.url().clone())
+                home_statuses.iter().find(|s| s.is_connected() && h.is_candidate(s.url())).map(|s| s.url().clone())
             } else {
                 None
             };
@@ -942,6 +1027,9 @@ pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>
                 if alive || !configured {
                     h.quarantined.remove(&url);
                     if configured {
+                        if !h.inserted.contains(&url) {
+                            h.inserted.push(url.clone());
+                        }
                         h.events.push(health_event("relay.candidate.recovered", &url, "recovered", None));
                     }
                 } else if let Some((next, backoff)) = h.quarantined.get_mut(&url) {
@@ -1448,4 +1536,46 @@ mod admission_tests {
         admission.clear_serving();
         assert!(!admission.serving());
     }
+
+
+#[cfg(test)]
+mod pool_selection_tests {
+    use super::*;
+
+    fn url(i: usize) -> RelayUrl {
+        format!("https://relay-{i:02}.example").parse().unwrap()
+    }
+
+    // covers: R288 F288-1, F288-3
+    #[test]
+    fn pool_selection_is_deterministic_capped_and_reserves_public_fallback() {
+        let config: Vec<(RelayUrl, u8)> = (0..20).map(|i| (url(i), (i % 5) as u8)).collect();
+        let local: Vec<(RelayUrl, u8)> = (100..103).map(|i| (url(i), 0)).collect();
+        let fallback: Vec<RelayUrl> = (200..204).map(url).collect();
+        let (own, fb, over) = select_pool(&config, &local, &fallback);
+        assert_eq!(own.len(), 12, "公共后备 4 条预留后，自有最多 12 条");
+        assert_eq!(fb.len(), 4);
+        assert_eq!(over.len(), (20 + 3) - 12, "超出上限的自有候选全部列出而非静默丢弃");
+        assert!(over.iter().all(|c| c.over_limit && !c.fallback));
+        assert!(own.iter().all(|(u, _)| config.iter().any(|(c, _)| c == u)), "配置候选优先于本地启动参数");
+        // 同输入任意顺序得到同一确定性选择。
+        let mut reversed = config.clone();
+        reversed.reverse();
+        let mut local_rev = local.clone();
+        local_rev.reverse();
+        let (own2, fb2, _) = select_pool(&reversed, &local_rev, &fallback);
+        assert_eq!(own, own2);
+        assert_eq!(fb, fb2);
+        // 公共后备关闭（fallback 空）时 16 个名额全部给自有，集合仍确定。
+        let (own, fb, over) = select_pool(&config, &local, &[]);
+        assert_eq!(own.len(), 16);
+        assert!(fb.is_empty());
+        assert_eq!(over.len(), 20 + 3 - 16);
+        // 去重：同一地址同时来自配置与本地只占一个名额。
+        let dup = vec![(url(0), 0)];
+        let (own, _, over) = select_pool(&dup, &dup, &[]);
+        assert_eq!(own.len(), 1);
+        assert!(over.is_empty());
+    }
+}
 }

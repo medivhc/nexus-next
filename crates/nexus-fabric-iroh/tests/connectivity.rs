@@ -18,7 +18,7 @@ async fn local_relay() -> (iroh_relay::server::Server, String) {
 
 /// 只经中继的节点（没有 UDP 直连），中继池是 `relays`。
 async fn relay_only(seed: u8, relays: Vec<String>) -> IrohTransport {
-    IrohTransport::bind([seed; 32], Config { relay: Relay::Pool(relays), discovery: false, bind: None, direct: false, scheduling: true, rendezvous: None, allow_virtual_direct: false, keepalive: None, egress_proxy: nexus_fabric_iroh::EgressProxy::Off })
+    IrohTransport::bind([seed; 32], Config { relay: Relay::Pool(relays), discovery: false, bind: None, direct: false, scheduling: true, rendezvous: None, allow_virtual_direct: false, keepalive: None, public_relay_fallback: false, public_relay_urls: None,  egress_proxy: nexus_fabric_iroh::EgressProxy::Off })
         .await
         .unwrap()
 }
@@ -619,6 +619,94 @@ async fn evicting_cached_connection_forces_a_fresh_dial() {
             );
             let fresh = a.connect(b.node_id(), Proto::Rpc).await.unwrap();
             assert_ne!(first.stable_id(), fresh.stable_id(), "淘汰后应重新拨号");
+        })
+        .await;
+}
+
+// covers: R288 F288-1, F288-3
+#[tokio::test(flavor = "current_thread")]
+async fn relay_pool_shared_keeps_all_relays_connected_and_survives_one_exit() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (r1, u1) = local_relay().await;
+            let (_r2, u2) = local_relay().await;
+            let (_r3, u3) = local_relay().await;
+            let pool = vec![u1.clone(), u2.clone(), u3.clone()];
+            let mut nodes = Vec::new();
+            for (seed, order) in [(1u8, 0usize), (2, 1), (3, 2), (4, 0)] {
+                let t = std::rc::Rc::new(relay_only(seed, pool.clone()).await);
+                // 每个节点的优先级偏好不同，但池内全部中继仍须保持连接。
+                let urls = [u1.clone(), u2.clone(), u3.clone()];
+                let choices: Vec<RelayChoice> = (0..3)
+                    .map(|i| {
+                        let idx = (i + order) % 3;
+                        RelayChoice::new(urls[idx].clone(), idx as u8)
+                    })
+                    .collect();
+                t.set_relays(&choices).await.unwrap();
+                spawn_echo(t.clone());
+                nodes.push(t);
+            }
+            let ids: Vec<NodeId> = nodes.iter().map(|t| t.node_id()).collect();
+            for i in 0..nodes.len() {
+                for j in 0..nodes.len() {
+                    if i != j {
+                        nodes[i].add_hint(ids[j], &nodes[j].local_hint());
+                    }
+                }
+            }
+            for t in &nodes {
+                tokio::time::timeout(Duration::from_secs(12), async {
+                    loop {
+                        let runtime = t.relay_runtime();
+                        if [&u1, &u2, &u3].iter().all(|u| {
+                            runtime
+                                .iter()
+                                .find(|r| r.url.trim_end_matches('/') == u.trim_end_matches('/'))
+                                .is_some_and(|r| r.connected)
+                        }) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                })
+                .await
+                .expect("R288：池内三个中继应全部保持已连接");
+            }
+            for i in 0..nodes.len() {
+                for j in 0..nodes.len() {
+                    if i != j {
+                        echo_within(&nodes[i], ids[j], Duration::from_secs(8)).await;
+                    }
+                }
+            }
+            // 杀掉 R1：其余池内中继立即承载，10 秒内所有两两通信仍通且无节点报告零已连接中继。
+            r1.shutdown().await.unwrap();
+            for t in &nodes {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        let runtime = t.relay_runtime();
+                        let r2_ok = runtime
+                            .iter()
+                            .find(|r| r.url.trim_end_matches('/') == u2.trim_end_matches('/'))
+                            .is_some_and(|r| r.connected);
+                        let any_connected = runtime.iter().any(|r| r.connected);
+                        if r2_ok && any_connected {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                })
+                .await
+                .expect("R288：单中继失效后其余已连接中继应可用，不出现零已连接中继");
+            }
+            for i in 0..nodes.len() {
+                for j in 0..nodes.len() {
+                    if i != j {
+                        echo_within(&nodes[i], ids[j], Duration::from_secs(10)).await;
+                    }
+                }
+            }
         })
         .await;
 }

@@ -586,7 +586,7 @@ impl World {
             scheduling: true,
             rendezvous: None,
             allow_virtual_direct: false,
-            keepalive: None,
+            keepalive: None, public_relay_fallback: false, public_relay_urls: None, 
             egress_proxy: nexus_fabric_iroh::EgressProxy::Off,
         };
         let t = nexus_fabric_iroh::IrohTransport::bind(seed, config).await.expect("浏览器的传输无法启动");

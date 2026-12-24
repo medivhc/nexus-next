@@ -30,7 +30,7 @@ pub fn transport_config(local_only: bool, relay: &[String], no_discovery: bool) 
     }
     let relay = parse_relay(relay)?;
     let rendezvous = (!no_discovery).then(|| nexus_fabric_iroh::rendezvous::DEFAULT_URL.to_string());
-    Ok(Config { relay, discovery: !no_discovery, bind: None, direct: true, scheduling: true, rendezvous, allow_virtual_direct: false, keepalive: None, egress_proxy: nexus_fabric_iroh::EgressProxy::Direct })
+    Ok(Config { relay, discovery: !no_discovery, bind: None, direct: true, scheduling: true, rendezvous, allow_virtual_direct: false, keepalive: None, public_relay_fallback: false, public_relay_urls: None,  egress_proxy: nexus_fabric_iroh::EgressProxy::Direct })
 }
 
 fn parse_relay(relay: &[String]) -> Result<Relay, String> {

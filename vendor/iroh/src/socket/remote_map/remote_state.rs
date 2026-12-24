@@ -407,9 +407,21 @@ impl RemoteStateActor {
                         _ => None,
                     })
                     .collect();
-                self.state.handle_msg_resolve_remote(addrs, tx);
+                        self.state.handle_msg_resolve_remote(addrs, tx);
                 for open in &customs {
                     self.open_path_on_all_conns(open);
+                }
+                // NEXUS (R288): when a peer advertises several shared relays, open
+                // paths on all of them, not only on the selected home relay.
+                let relays: Vec<transports::FourTuple> = self
+                    .state
+                    .paths
+                    .addrs()
+                    .filter(|addr| addr.is_relay())
+                    .map(|addr| transports::FourTuple::from_remote(addr.clone()))
+                    .collect();
+                for open in relays {
+                    self.open_path_on_all_conns(&open);
                 }
             }
             RemoteStateMessage::RemoteInfo(tx) => {
@@ -472,12 +484,11 @@ impl RemoteStateActor {
                 .state
                 .register_and_configure_path(conn_id, conn_state, &path);
 
-            if let Some(path_remote) = path_remote
-                && !path_remote.is_relay()
-                && conn.side().is_client()
-            {
-                // We may have raced this with a relay address.  Try and add any
-                // relay addresses we have back.
+            // NEXUS (R288): keep relay paths open on all relays both sides
+            // share in the pool, regardless of which one carried the first
+            // packet; a single relay failure then never leaves zero paths.
+            if conn.side().is_client() {
+                let _ = path_remote;
                 let relays = self
                     .state
                     .paths
