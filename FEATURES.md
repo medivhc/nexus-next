@@ -1388,3 +1388,10 @@
 - APK 的 `versionName` 来自 `Cargo.toml` workspace 版本、`versionCode` 按 `major*1_000_000+minor*1_000+patch` 派生并在 `aapt2 link` 注入；非法版本退出 2。
 - `tools/android_release.py verify-apk` 校验 v2/v3 签名、唯一签名者、证书 SHA-256 等于公开变量 `ANDROID_CERT_SHA256`、包名/版本/label/SDK/非 debuggable/ABI；发布 workflow 在 `build-android` 自身校验 tag 与 Cargo 版本、secrets/变量、临时 keystore 清理与只上传 release APK。
 - 交付文档明确列出 keystore 生成、离线备份、secrets/变量名、验证命令、丢失/泄露后果，以及 0.6.12 → 第一个固定签名版必须最后一次卸载且 0.6.12 无法先备份。
+
+### R285 Android 新装默认中继与碰头预置
+- 状态：已实现（本地 JDK/Rust/Android 逻辑验证见 [需求与验收](docs/feature-points/android-upgrade-continuity.md)；真实手机公网 signal/碰头可达性、模拟器 e2e `NOT_RUN`）
+- 新装首次启动且当前网络 profile 无既有连接/入网/身份文件、无旧 `nexus_relay` prefs 时，写入默认中继候选 `https://signal.bewith.link` 与碰头候选 `https://signal.bewith.link/pkarr`、`http://124.221.50.187:3341/pkarr`（按序，公共后备均 false）；`seeded=true` 一次性写盘（`commit()` 同步）。
+- 任一既有 `nexus_relay` 键、core 文件（`connectivity-v1.bin`/`roster.bin`/`enrollment-v1.bin`/`device_key.bin`）、`network-profiles.properties` 普通文件（含仅 legacy）或 `network-profiles/` 子目录存在时不注入默认：旧 prefs 迁移保留旧语义且保留原 prefs；既有 profile 保存空候选 + 公共后备 true；之后清空候选绝不重新注入。
+- 「中继与碰头」设置页同时编辑中继/碰头候选（添加/编辑/删除/清空、公共后备开关、HTTP 非阻断提示、空态文案），保存失败回滚原设置；损坏配置不覆写并显示固定横幅，Java 启动传 `publicFallbackOnly()` 合法 JSON 给核心，非法 JSON 直接拒绝。
+- 核心启动接收 `connectionJson` 与可选 `relayOverride`/`rendezvousOverride`（自动化 `.Automation` 覆盖对应侧），按候选顺序展开多候选与公共后备，空且无后备用 `disabled`；不改桌面/CLI 全局默认与根签名配置语义。

@@ -77,7 +77,7 @@
         <activity
             android:name=".RelayPickerActivity"
             android:exported="false"
-            android:label="选择中继" />
+            android:label="中继与碰头" />
         <!-- 分享诊断日志的只读文件（不导出，分享时临时授权）。 -->
         <provider
             android:name=".DiagFileProvider"

@@ -23,3 +23,24 @@
 
 验证记录：
 - 本地单测/静态门见最终交付报告；真实发布密钥生成、GitHub secrets/vars 注入、tag 发布、真机卸载后覆盖升级链：`NOT_RUN`。
+
+## R285 新装默认中继与碰头预置
+
+来源：Android 默认中继是公共 `default`、默认碰头是 `dns.iroh.link`；现网需预置出厂中继/碰头候选但保持普通可编辑配置。设计稿：Stitch MCP 在本环境不可用，受影响 Android M1「我的网络」及新「中继与碰头」页标 **设计待更新**；保留旧 R180 稿 `56599fbf78ba4e75855fa3fb307f8e5c` 作历史，待有设计稿后再登记新屏幕 ID，不宣称已对齐。
+
+功能点与验收：
+
+- **F285-1 首次预置**
+  - Given 清空应用数据的新装（无 `nexus_relay`、`nexus_connection`、身份/入网文件）；When 首次启动/读取连接设置；Then 持久化 JSON 严格为默认值（中继 `https://signal.bewith.link`，碰头两条按序，两个 fallback=false，`seeded=true`），`effectiveRelays()`/`effectiveRendezvous()` 对应；`commit()` 成功。
+  - 覆盖：`ConnectionSettingsTest.java`、`ConnectionStoreTest.java`（`covers: R285 F285-1 F285-2 F285-3`）。
+- **F285-2 既有迁移与不重种**
+  - Given 旧 `nexus_relay` 的 `selected`/`custom`；When ensureInitialized；Then 有效选择为 URL 时迁移为 `[selected]+旧列表其余` 且 relay fallback=false；有效选择 default 时旧列表 + relay fallback=true；碰头空 + public fallback=true；保留旧 prefs；之后清空不重种。
+  - Given 已有 core 文件 / legacy-only `network-profiles.properties` / UUID profile 目录与索引；Then 不注入 signal 默认，保存空候选 + 公共后备 true，已有 `connectivity-v1.bin` 字节不变。
+  - 覆盖：`ConnectionStoreTest.java`。
+- **F285-3 编辑/清空及核心生效**
+  - Given 首次预置；When UI 编辑/删除/清空候选并关闭两个公共后备保存；Then 新 JSON 落盘 `seeded=true`，空态显示「不使用中继（仅能直连）」/「不使用碰头服务（短加入码不可用）」，VPN 运行时发送带 JSON 的 `ACTION_RELAY` 重建，核心收到 `disabled` 而非 signal。
+  - 候选校验器拒绝 query/fragment/userinfo/控制字符/非法端口且保留 `/ping`；规范化后重复候选在 `fromJson`/load 为 `reason=field` 损坏、Rust 解析拒绝且 `seeded=false` 拒绝；保存 `commit()` 失败/IOException 不改变原磁盘设置且 UI 回滚。损坏配置不覆写，Java 传 `publicFallbackOnly().toJson()`，Rust 接受并记录 `default`；直接向核心传非法 JSON 拒绝。
+  - Rust `start_transport` 按序构造中继池、碰头主/额外候选，自动化 override 仅覆盖对应侧；桌面/CLI 默认不变。
+  - 覆盖：`ConnectionSettingsTest.java`、`ConnectionStoreTest.java`、`crates/nexus-android/src/lib.rs` 测试、`tools/android_upgrade_continuity_e2e.py --connection`（模拟器 e2e `NOT_RUN`）、`RelayChoiceTest`（未改 R180 行为）。
+
+测试命令（本地实际执行见交付报告）；真实手机公网 signal/碰头地址可达性与短码往返：`NOT_RUN`。

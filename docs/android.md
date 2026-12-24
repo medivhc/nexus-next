@@ -3,6 +3,15 @@
 Android 上的 Nexus 是一个应用（`link.bewith.nexus`）：系统的 VPN 是入口，核心和命令行的常驻程序是同一份代码，
 在应用进程里运行。功能点和已知限制见 `docs/feature-points/M3.6.md`。
 
+## 连接设置（R285）
+
+新装首次启动时预置本机连接候选（普通可编辑配置，可清空）：
+- 中继候选按序：`https://signal.bewith.link`
+- 碰头候选按序：`https://signal.bewith.link/pkarr`、`http://124.221.50.187:3341/pkarr`
+- 公共后备（iroh 公共中继 / `dns.iroh.link`）默认关闭；开启后核心把 `default` 追加在后备。
+
+首页「我的网络」卡入口为「中继与碰头：<摘要>（更改）」，打开「中继与碰头」设置页可添加/编辑/删除/清空两类候选、单独开关公共后备并保存（`commit()` 同步写 `nexus_connection` 的 `config_v1`）。候选为空且公共后备关闭时显示「不使用中继（仅能直连）」/「不使用碰头服务（短加入码不可用）」，核心收到 `disabled`，绝不偷偷回退默认。`http://` 候选有非阻断风险提示。既有 `nexus_relay` prefs 或已入网/已有身份文件的 profile 升级时不注入新默认，分别迁移旧行为或保持空候选 + 公共后备，并一次性写 `seeded=true`；之后清空不再重种。损坏的 `config_v1` 不覆写原值、显示损坏横幅并临时以公共后备启动（核心仍拒绝直接传入的非法 JSON）。
+
 ## 构建
 
 需要 JDK 17+（JDK 21 建议使用 `build-tools;35.0.0` 及以上）、Android SDK（`platforms;android-34`、`build-tools`、NDK）、Node.js 22+ / npm（用于构建内嵌的 `apps/nexus-management` 前端）以及 rustup 的 Android 目标：
