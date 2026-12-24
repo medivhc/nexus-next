@@ -29,7 +29,9 @@ public final class ConnectionStoreTest {
         @Override public Map<String, ?> getAll() { return new HashMap<>(data); }
         @Override public String getString(String key, String defValue) {
             Object v = data.get(key);
-            return v instanceof String ? (String) v : defValue;
+            if (v instanceof String) return (String) v;
+            if (data.containsKey(key)) throw new ClassCastException("SharedPreferences value is " + v.getClass().getName());
+            return defValue;
         }
         @Override public Set<String> getStringSet(String key, Set<String> defValues) { return defValues; }
         @Override public int getInt(String key, int defValue) { return data.get(key) instanceof Integer ? (Integer) data.get(key) : defValue; }
@@ -70,6 +72,7 @@ public final class ConnectionStoreTest {
         legacyMigration();
         existingProfilesNotOverwritten();
         corruptedLoadDoesNotOverwrite();
+        nonStringConfigTreatedAsCorrupted();
         saveFailureKeepsOldValue();
         System.out.println("ConnectionStoreTest OK");
     }
@@ -213,6 +216,22 @@ public final class ConnectionStoreTest {
         r = ConnectionStore.load(conn, files, files);
         check(!r.corrupted && r.reason.isEmpty() && r.errorMessage.isEmpty(), "正常 load");
         check(r.settings.equals(ConnectionSettings.defaults()), "正常 settings");
+    }
+
+    private static void nonStringConfigTreatedAsCorrupted() throws Exception {
+        File files = tempDir();
+        File data = new File(files, "legacy");
+        for (Object bad : new Object[] {Long.valueOf(7L), Boolean.TRUE, Arrays.asList("x")}) {
+            FakePrefs conn = new FakePrefs();
+            conn.data.put(ConnectionSettings.KEY_JSON, bad);
+            ConnectionStore.LoadResult r = ConnectionStore.load(conn, files, data);
+            check(r.corrupted && "parse".equals(r.reason), "非 String 配置走损坏分类");
+            check(r.settings.equals(ConnectionSettings.publicFallbackOnly()), "损坏返回公共后备模型");
+            ConnectionSettings ensured = ConnectionStore.ensureInitialized(conn, new FakePrefs(), files, data);
+            check(ensured.equals(ConnectionSettings.publicFallbackOnly()), "ensure 不因非 String 抛异常");
+            check(conn.commits == 0, "损坏配置不被覆写");
+            check(bad.equals(conn.data.get(ConnectionSettings.KEY_JSON)), "原非 String 值不被改写");
+        }
     }
 
     private static void saveFailureKeepsOldValue() throws Exception {

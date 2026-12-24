@@ -43,8 +43,8 @@ final class ConnectionStore {
         if (connectionPrefs.contains(ConnectionSettings.KEY_JSON)) {
             try {
                 return ConnectionSettings.fromJson(connectionPrefs.getString(ConnectionSettings.KEY_JSON, ""));
-            } catch (ConnectionSettings.ParseException e) {
-                // 损坏不注入默认、不覆写原值；调用方用 load 获取 corrupted 分类。
+            } catch (ConnectionSettings.ParseException | ClassCastException e) {
+                // 损坏（含类型不是 String）不注入默认、不覆写原值；调用方用 load 获取 corrupted 分类。
                 return ConnectionSettings.publicFallbackOnly();
             }
         }
@@ -71,6 +71,9 @@ final class ConnectionStore {
             ConnectionSettings parsed = ConnectionSettings.fromJson(
                 connectionPrefs.getString(ConnectionSettings.KEY_JSON, ""));
             return new LoadResult(parsed, false, "", "");
+        } catch (ClassCastException e) {
+            return new LoadResult(ConnectionSettings.publicFallbackOnly(), true, "parse",
+                "连接设置不是字符串");
         } catch (ConnectionSettings.ParseException e) {
             return new LoadResult(ConnectionSettings.publicFallbackOnly(), true, e.reason, e.getMessage());
         }
