@@ -43,6 +43,8 @@ pub struct ShellFacts {
     pub trigger: Trigger,
     /// 电源模式（R104）：balanced / powersave / realtime。
     pub power_mode: String,
+    /// 连接中/重连中已经连续刷新了几轮（R281）：外壳据此做有上限的退避，避免永远每 5 秒唤醒。
+    pub busy_round: u32,
 }
 
 /// 核心运行时（`nexus` 线程）的状况。
@@ -266,15 +268,20 @@ pub fn should_alert(prev: Option<State>, next: State) -> bool {
     prev == Some(State::Connected) && next == State::Reconnecting
 }
 
-/// 下一次刷新的间隔：连接中/重连中 5 秒；其余按电源模式，实时 10 秒、平衡 15 秒、省电 30 秒。
-pub fn poll_interval_ms(state: State, power_mode: &str) -> u64 {
+/// 下一次刷新的间隔（R281）：档位统一由 [`nexus_net_core::power::PowerPolicy`] 决定。
+/// 状态刷新只读本地缓存（不探测名册），因此稳定状态按分钟级：
+/// 平衡 60 秒、省电 180 秒、实时 10 秒；连接中/重连中从 5 秒起按轮次翻倍并封顶
+/// （平衡/实时 60/30 秒、省电 120 秒），不会永远每 5 秒唤醒一次。
+pub fn poll_interval_ms(state: State, power_mode: &str, busy_round: u32) -> u64 {
+    let mode = power_mode.trim();
+    let policy = nexus_net_core::power::PowerPolicy::for_mode(nexus_net_core::power::PowerMode::parse(mode));
     match state {
-        State::Connecting | State::Reconnecting => 5_000,
-        _ => match power_mode.trim() {
-            "realtime" => 10_000,
-            "powersave" => 30_000,
-            _ => 15_000,
-        },
+        State::Connecting | State::Reconnecting => nexus_net_core::power::busy_poll_interval_ms(
+            policy.busy_poll_base_ms,
+            policy.busy_poll_max_ms,
+            busy_round,
+        ),
+        _ => policy.status_poll_interval_ms,
     }
 }
 
@@ -371,7 +378,7 @@ const NAME_CHARS: usize = 16;
 
 fn path_label(peer: &Peer) -> &'static str {
     match (peer.online, peer.path) {
-        (false, _) => "不在线",
+        (false, _) => "暂未在线",
         (true, Some(nexus_core_proto::PathKind::Direct)) => "直连",
         (true, Some(nexus_core_proto::PathKind::Relay)) => "中继",
         (true, None) => "连接中",
@@ -414,7 +421,7 @@ fn online_line(peers: &[Peer], online: u32, direct: u32, relay: u32) -> String {
     parts.join(" · ")
 }
 
-/// 展开后的逐台列表：每行 `名字 · 直连/中继/连接中/不在线`，最多 8 行，多出的合成一行。
+/// 展开后的逐台列表：每行 `名字 · 直连/中继/连接中/暂未在线`，最多 8 行，多出的合成一行。
 fn peer_lines(peers: &[Peer]) -> Option<String> {
     if peers.is_empty() {
         return None;
@@ -502,11 +509,11 @@ pub fn view_with_proxy(facts: &ShellFacts, runtime: &Runtime, core: &Core, proxy
         State::Connected if others == 0 => (Level::Ok, "已连接".to_string(), "网络里暂无其他设备".to_string()),
         State::Connected if online == 0 => {
             big_text = peer_lines(peers);
-            (Level::Info, "已入网 · 其他设备都不在线".to_string(), format!("{others} 台设备均不在线"))
+            (Level::Info, "已入网 · 暂未看到其他设备在线".to_string(), format!("暂未看到 {others} 台设备在线"))
         }
         State::Connected => {
             big_text = peer_lines(peers);
-            (Level::Ok, format!("已连接 · {online}/{others} 台在线"), online_line(peers, online, direct, relay))
+            (Level::Ok, format!("已连接 · 约 {online}/{others} 台在线"), online_line(peers, online, direct, relay))
         }
     };
     let proxy = proxy.filter(|_| facts.proxy_engine && state != State::Stopped);
@@ -560,7 +567,7 @@ pub fn view_with_proxy(facts: &ShellFacts, runtime: &Runtime, core: &Core, proxy
         alert,
         alert_text,
         action,
-        next_poll_ms: poll_interval_ms(state, &facts.power_mode),
+        next_poll_ms: poll_interval_ms(state, &facts.power_mode, facts.busy_round),
         runtime: runtime.label(),
         others,
         online,
@@ -756,17 +763,17 @@ mod tests {
     fn connected_text_counts_devices_and_paths() {
         let v = view(&facts(), &Runtime::Running, &joined(3, 2, 1, 1));
         assert_eq!((v.state, v.level), (State::Connected, Level::Ok));
-        assert_eq!((v.title.as_str(), v.text.as_str()), ("已连接 · 2/3 台在线", "直连 1 · 中继 1"));
+        assert_eq!((v.title.as_str(), v.text.as_str()), ("已连接 · 约 2/3 台在线", "直连 1 · 中继 1"));
         assert_eq!((v.others, v.online, v.direct, v.relay), (3, 2, 1, 1));
         let v = view(&facts(), &Runtime::Running, &joined(1, 1, 1, 0));
-        assert_eq!((v.title.as_str(), v.text.as_str()), ("已连接 · 1/1 台在线", "直连 1"));
+        assert_eq!((v.title.as_str(), v.text.as_str()), ("已连接 · 约 1/1 台在线", "直连 1"));
         let v = view(&facts(), &Runtime::Running, &joined(2, 1, 0, 1));
-        assert_eq!((v.title.as_str(), v.text.as_str()), ("已连接 · 1/2 台在线", "中继 1"));
+        assert_eq!((v.title.as_str(), v.text.as_str()), ("已连接 · 约 1/2 台在线", "中继 1"));
         let v = view(&facts(), &Runtime::Running, &joined(0, 0, 0, 0));
         assert_eq!((v.level, v.title.as_str(), v.text.as_str()), (Level::Ok, "已连接", "网络里暂无其他设备"));
         let v = view(&facts(), &Runtime::Running, &joined(3, 0, 0, 0));
-        assert_eq!((v.level, v.title.as_str()), (Level::Info, "已入网 · 其他设备都不在线"));
-        assert_eq!(v.text, "3 台设备均不在线");
+        assert_eq!((v.level, v.title.as_str()), (Level::Info, "已入网 · 暂未看到其他设备在线"));
+        assert_eq!(v.text, "暂未看到 3 台设备在线");
         // R142/R143 的本地代理引擎提示保留，R176 起放在通知头部。
         let v = view(&ShellFacts { proxy_engine: true, ..facts() }, &Runtime::Running, &joined(1, 1, 0, 1));
         assert_eq!(v.sub_text.as_deref(), Some("本地代理引擎"));
@@ -788,9 +795,9 @@ mod tests {
         ];
         let core = Core::Joined { others: 3, online: 2, direct: 1, relay: 1, peers };
         let v = view(&facts(), &Runtime::Running, &core);
-        assert_eq!(v.title, "已连接 · 2/3 台在线");
+        assert_eq!(v.title, "已连接 · 约 2/3 台在线");
         assert_eq!(v.text, "macbook 直连 · nas 中继");
-        assert_eq!(v.big_text.as_deref(), Some("macbook · 直连\nnas · 中继\nold-phone · 不在线"));
+        assert_eq!(v.big_text.as_deref(), Some("macbook · 直连\nnas · 中继\nold-phone · 暂未在线"));
         // 在线但路径未知的写“连接中”；超过 3 台在线时折叠行只点名前 3 台。
         let peers: Vec<Peer> = ["a", "b", "c", "d", "e"].iter().map(|n| peer(n, true, None)).collect();
         let core = Core::Joined { others: 5, online: 5, direct: 0, relay: 0, peers };
@@ -804,9 +811,9 @@ mod tests {
         assert_eq!(big.lines().count(), 9);
         assert_eq!(big.lines().last(), Some("…另有 3 台"));
         assert!(big.lines().next().unwrap().starts_with("device-with-a-ve…"), "{big}");
-        // 都不在线时展开也列出来。
+        // 暂未看到在线时展开也列出来。
         let core = Core::Joined { others: 1, online: 0, direct: 0, relay: 0, peers: vec![peer("nas", false, None)] };
-        assert_eq!(view(&facts(), &Runtime::Running, &core).big_text.as_deref(), Some("nas · 不在线"));
+        assert_eq!(view(&facts(), &Runtime::Running, &core).big_text.as_deref(), Some("nas · 暂未在线"));
     }
 
     fn route(chain: &[&str], delay_ms: Option<u32>) -> CurrentRoute {
@@ -827,7 +834,7 @@ mod tests {
         let r = route(&["节点选择", "自动选择", "香港 01"], Some(86));
         let v = view_with_proxy(&f, &Runtime::Running, &core, Some(&r));
         assert_eq!(v.sub_text.as_deref(), Some("代理 · 香港 01"));
-        assert_eq!(v.title, "已连接 · 1/1 台在线", "标题仍是连接状态");
+        assert_eq!(v.title, "已连接 · 约 1/1 台在线", "标题仍是连接状态");
         assert_eq!(v.big_text.as_deref(), Some("macbook · 直连\n\n代理节点：节点选择 → 自动选择 → 香港 01 · 86 ms"));
         // 锁屏版本不含节点名（外壳也不给锁屏版本设 sub_text）。
         assert!(!v.public_title.contains("香港") && !v.public_text.contains("香港"), "{v:?}");
@@ -855,7 +862,7 @@ mod tests {
     fn lock_screen_version_hides_device_names() {
         let core = Core::Joined { others: 1, online: 1, direct: 1, relay: 0, peers: vec![peer("macbook", true, Some(PathKind::Direct))] };
         let v = view(&facts(), &Runtime::Running, &core);
-        assert_eq!((v.public_title.as_str(), v.public_text.as_str()), ("已连接 · 1/1 台在线", ""));
+        assert_eq!((v.public_title.as_str(), v.public_text.as_str()), ("已连接 · 约 1/1 台在线", ""));
         assert!(!v.public_title.contains("macbook"));
         let v = view(&facts(), &Runtime::Running, &Core::NotJoined);
         assert_eq!((v.public_title.as_str(), v.public_text.as_str()), ("未入网", "打开 Nexus 用加入码加入网络"));
@@ -971,15 +978,32 @@ mod tests {
         assert_eq!(view(&f, &Runtime::Running, &joined(1, 1, 1, 0)).action, Action::None);
     }
 
+    // covers: R104, R281
     #[test]
     fn poll_interval_follows_state_and_power_mode() {
-        assert_eq!(poll_interval_ms(State::Reconnecting, "powersave"), 5_000);
-        assert_eq!(poll_interval_ms(State::Connecting, "balanced"), 5_000);
-        assert_eq!(poll_interval_ms(State::Connected, "realtime"), 10_000);
-        assert_eq!(poll_interval_ms(State::Connected, "balanced"), 15_000);
-        assert_eq!(poll_interval_ms(State::NotJoined, "powersave"), 30_000);
-        assert_eq!(poll_interval_ms(State::Connected, "??"), 15_000);
-        assert_eq!(view(&facts(), &Runtime::Running, &joined(1, 1, 1, 0)).next_poll_ms, 15_000);
+        // 稳定状态只读缓存，轮询放宽到分钟级；模式切换立即反映在下一次间隔。
+        assert_eq!(poll_interval_ms(State::Connected, "balanced", 0), 60_000);
+        assert_eq!(poll_interval_ms(State::Connected, "powersave", 0), 180_000);
+        assert_eq!(poll_interval_ms(State::NotJoined, "powersave", 0), 180_000);
+        assert_eq!(poll_interval_ms(State::Connected, "realtime", 0), 10_000);
+        assert_eq!(poll_interval_ms(State::Connected, "??", 0), 60_000);
+        // 连接中/重连中从 5 秒起按轮次翻倍并有上限，不会无限停在 5 秒。
+        assert_eq!(poll_interval_ms(State::Connecting, "balanced", 0), 5_000);
+        assert_eq!(poll_interval_ms(State::Reconnecting, "powersave", 0), 5_000);
+        assert_eq!(poll_interval_ms(State::Reconnecting, "balanced", 1), 10_000);
+        assert_eq!(poll_interval_ms(State::Reconnecting, "balanced", 3), 40_000);
+        assert_eq!(poll_interval_ms(State::Reconnecting, "balanced", 9), 60_000);
+        assert_eq!(poll_interval_ms(State::Connecting, "powersave", 9), 120_000);
+        assert_eq!(poll_interval_ms(State::Connecting, "realtime", 9), 30_000);
+        // 模式切换：同一状态不同档位得到不同间隔。
+        assert!(poll_interval_ms(State::Connected, "powersave", 0) > poll_interval_ms(State::Connected, "balanced", 0));
+        assert!(poll_interval_ms(State::Connected, "balanced", 0) > poll_interval_ms(State::Connected, "realtime", 0));
+        // view 带上 facts 的轮次与电源模式。
+        assert_eq!(view(&facts(), &Runtime::Running, &joined(1, 1, 1, 0)).next_poll_ms, 60_000);
+        let busy = ShellFacts { busy_round: 2, ..facts() };
+        assert_eq!(view(&busy, &Runtime::Running, &joined(1, 1, 1, 0)).next_poll_ms, 60_000);
+        let reconnect = ShellFacts { prev_state: Some(State::Connected), busy_round: 2, ..facts() };
+        assert_eq!(view(&reconnect, &exited(), &Core::Unreachable).next_poll_ms, 20_000);
     }
 
     // FP-R147-05：开机 / Always-on / 粘性重启

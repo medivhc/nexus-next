@@ -98,6 +98,7 @@ fn config(rendezvous_url: String, egress_proxy: EgressProxy) -> Config {
         scheduling: true,
         rendezvous: Some(rendezvous_url),
         allow_virtual_direct: false,
+        keepalive: None,
         egress_proxy,
     }
 }

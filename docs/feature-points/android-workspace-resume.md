@@ -10,9 +10,11 @@
 | 场景 | 检查 | 当前状态 |
 |---|---|---|
 | Java 控制器重启、同 UUID、异网络拒绝、无自动执行、坏记录允许新建 | WorkspaceDownloadJobTest | PASS（JDK 21 host；非 APK） |
-| Native 短暂传输失败、拒绝/完整性终止、有界预算 | cargo test --locked -p nexus-cli --lib drive::delivery::tests | NOT_RUN |
-| 真实 daemon 控制边界注入尾文件断线，首文件保留；同任务重新开始只取缺失，损坏检查点重取；错误路径拒绝，原成功任务幂等 | cargo test --locked -p nexus-cli --test drive_delivery | NOT_RUN |
-| AOSP 固定提交原验收 + force-stop 已完成任务，重开后需显式 Resume 同 UUID；VPN 停止时实际提交正常路径，未发布；force-stop 后以同身份联网，显式恢复成功 | tools/android_workspace_download_e2e.py / Product V1 | NOT_RUN |
+| Native 短暂传输失败、拒绝/完整性终止、有界预算 | cargo test --locked -p nexus-cli --lib drive::delivery::tests | 完整 CI PASS |
+| 真实 daemon 控制边界注入尾文件断线，首文件保留；同任务重新开始只取缺失，损坏检查点重取；错误路径拒绝，原成功任务幂等 | cargo test --locked -p nexus-cli --test drive_delivery | 完整 CI PASS |
+| AOSP 固定提交原验收 + force-stop 已完成任务，重开后需显式 Resume 同 UUID；VPN 停止时实际提交正常路径，未发布；force-stop 后以同身份联网，显式恢复成功 | tools/android_workspace_download_e2e.py / Product V1 | AOSP PASS（实际 UI/断网重启） |
 | 真机实际进程被杀时正在传输的文件、路径切换与断点字节级传输 | 另行验收 | NOT_RUN |
 
 AOSP 的离线提交发生在下载数据前；不得把它表述为 AOSP 实际传到一半时的中断复用。Native 集成故障用例覆盖真实 daemon 控制边界上的中断与完整文件复用。
+
+2026-12-24：在提交 `6c1e44ee` 上 [完整 CI 8/8](https://github.com/medivhc/nexus-next/actions/runs/51470923649) 与 [Product V1 4/4](https://github.com/medivhc/nexus-next/actions/runs/51470923603) 通过。实际 AOSP 验证记录包含离线时 VPN 和控制 socket 已关闭、未发布内容、恢复同 UUID、哈希正确；未验证真机、传输中途断网或断电。
