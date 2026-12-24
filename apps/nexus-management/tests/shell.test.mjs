@@ -266,3 +266,18 @@ test("Android embedded sections show real child destinations without a second pr
     assert.deepEqual(errors, []);
   });
 });
+
+test("Android 代理订阅二级面板只渲染代理订阅且不绘制二级导航", async () => {
+  await withPage({ width: 360, height: 640 }, false, async (page, errors) => {
+    const url = new URL(page.url());
+    url.searchParams.set("case", "mobile-proxy");
+    url.hash = "#mobile-proxy";
+    await page.goto(url.href);
+    await page.getByRole("heading", { name: "代理订阅", exact: true, level: 1 }).waitFor();
+    await page.getByRole("region", { name: "统一分流预检" }).waitFor();
+    assert.equal(await page.getByRole("navigation", { name: "本栏功能" }).count(), 0);
+    assert.equal(await page.getByRole("navigation", { name: "管理导航" }).count(), 0);
+    assert.equal(await page.getByRole("heading", { name: "应用分流", exact: true, level: 1 }).count(), 0);
+    assert.deepEqual(errors, []);
+  });
+});

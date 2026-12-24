@@ -257,6 +257,12 @@ class Runner:
             sel = next(n for n in nodes if n["cd"] == cd)
             check(sel["selected"], f"{cd} 处于选中态")
             self.shot(f"0{TABS.index((cd, label))+1}-{label}-light.png")
+        # 代理订阅分段点进去必须是代理订阅（统一分流预检），不能串到应用分流。
+        self.open_tab("tab_2", "路由")
+        self.d.tap_cd("route_proxy")
+        _, nodes = self.d.wait_node(lambda x: x["text"] == "统一分流预检", "代理订阅显示统一分流预检")
+        texts = {n["text"] for n in nodes}
+        check("统一分流预检" in texts, "点代理订阅后 WebView 展示「统一分流预检」（非应用分流）")
         # 旧入口已从首页/安全页移走
         nodes = self.d.open_tab("tab_0", "连接")
         cds = {n["cd"] for n in nodes}

@@ -46,6 +46,8 @@ const mobileSections: Record<string, { pages: Tab[]; start: Tab }> = {
   "#mobile-devices": { pages: ["devices", "terminal", "managed"], start: "devices" },
   "#mobile-topology": { pages: ["devices", "terminal", "managed"], start: "devices" },
   "#mobile-routes": { pages: ["apps", "rules", "dns", "proxy"], start: "apps" },
+  // 原生「路由 → 代理订阅」独立入口：只放代理订阅（ProxyEnginePanel 含统一分流预检）。
+  "#mobile-proxy": { pages: ["proxy"], start: "proxy" },
   "#mobile-diagnostics": { pages: ["flows", "connectivity"], start: "flows" },
   "#mobile-security": { pages: ["enrollment", "inbox", "questions", "signed", "vault", "recovery", "managed"], start: "enrollment" },
   // R140：Android 审批与提问通知点进来落在收件箱。
@@ -214,7 +216,7 @@ export function App() {
         </div>
       </aside>}
       <main>
-        {mobile && <nav className="mobile-pane-nav" aria-label="本栏功能">
+        {mobile && mobile.pages.length > 1 && <nav className="mobile-pane-nav" aria-label="本栏功能">
           {mobile.pages.filter((id) => !(mobile.start === "enrollment" && id === "managed")).map((id) => {
             const label = sections.flatMap((group) => group.pages).find((page) => page.id === id)!.title;
             return <button type="button" key={id} aria-current={tab === id && !confirmFocus ? "page" : undefined}

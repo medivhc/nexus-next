@@ -1989,7 +1989,8 @@ public class MainActivity extends Activity {
         styleButton(appsSegment, COLOR_CARD, COLOR_MUTED);
         styleButton(rulesSegment, COLOR_CARD, COLOR_MUTED);
         styleButton(proxySegment, navSelected, navInk);
-        if (routePane == null) routePane = attachManagement(routeManagement, "mobile-routes");
+        // 代理订阅只渲染代理订阅面板（mobile-proxy 起始页为 proxy），不再复用 mobile-routes 的首页。
+        if (routePane == null) routePane = attachManagement(routeManagement, "mobile-proxy");
         else routePane.activate();
     }
 
