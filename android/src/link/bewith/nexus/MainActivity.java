@@ -1899,11 +1899,23 @@ public class MainActivity extends Activity {
     private void showSettingsPage() {
         if (settingsPage == null) return;
         for (View page : tabPages) page.setVisibility(View.GONE);
-        for (Button b : tabButtons) if (b != null) b.setSelected(false);
+        // 设置页不属于任一底栏，全部标签回到未选中样式（含背景/选中态）。
+        applyTabSelection(-1);
         settingsPage.setVisibility(View.VISIBLE);
         pageSubtitle.setText("设置");
         // 刷新电池/通知权限状态文案（这些方法原本在首页更新）。
         updateKeepaliveUi();
+    }
+
+    /** 统一刷新底栏 5 个标签的选中态与胶囊底色；idx < 0 表示无选中（设置页）。 */
+    private void applyTabSelection(int idx) {
+        for (int i = 0; i < TAB_LABELS.length; i++) {
+            Button b = tabButtons[i];
+            if (b == null) continue;
+            b.setSelected(i == idx);
+            styleButton(b, i == idx ? navSelected : COLOR_CARD, i == idx ? navInk : COLOR_MUTED);
+            b.setPadding(dp(2), dp(4), dp(2), dp(4));
+        }
     }
 
     private void switchTab(int idx) {
@@ -1912,10 +1924,8 @@ public class MainActivity extends Activity {
         pageSubtitle.setText(idx == HOME ? "连接" : TAB_LABELS[idx]);
         for (int i = 0; i < TAB_LABELS.length; i++) {
             tabPages[i].setVisibility(i == idx ? View.VISIBLE : View.GONE);
-            tabButtons[i].setSelected(i == idx);
-            styleButton(tabButtons[i], i == idx ? navSelected : COLOR_CARD, i == idx ? navInk : COLOR_MUTED);
-            tabButtons[i].setPadding(dp(2), dp(4), dp(2), dp(4));
         }
+        applyTabSelection(idx);
         if (idx == ROUTES) {
             if (showingProxy) showProxySection();
             else setRuleSection(showingRules);
