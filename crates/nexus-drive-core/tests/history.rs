@@ -157,3 +157,50 @@ fn merge_keeps_empty_directories() {
     assert_eq!(got, ["deep/a/b", "fill2", "keep", "mine", "theirs"], "gone 被本机删掉；fill 里有了文件");
     assert!(tree::files(&s, merged).unwrap().contains_key("fill/new"));
 }
+
+fn commit_at(s: &mut MemStore, tree: Hash, parents: Vec<Hash>, msg: &str, time_ms: u64) -> Hash {
+    s.put(Commit { tree, parents, device: "d".into(), time_ms, message: msg.into() }.encode())
+}
+
+// covers: R286
+#[test]
+fn log_shows_both_parents_and_obeys_topology_despite_clock_skew() {
+    let mut s = MemStore::default();
+    let t = tree::empty(&mut s);
+    let a = commit_at(&mut s, t, vec![], "base", 100);
+    let b = commit_at(&mut s, t, vec![a], "b", 2);
+    let x = commit_at(&mut s, t, vec![a], "x", 3);
+    let y = commit_at(&mut s, t, vec![x], "y", 4);
+    let m = commit_at(&mut s, t, vec![b, y], "merge", 1);
+    let actual: Vec<_> = history::log(&get(&s), m).unwrap().into_iter().map(|(h, _)| h).collect();
+    assert_eq!(actual, [m, y, x, b, a]);
+}
+
+// covers: R286
+#[test]
+fn log_fails_closed_on_missing_cycle_and_budgets() {
+    use history::LogError;
+    let a = Hash([1; 32]);
+    let b = Hash([2; 32]);
+    let fixture = |parents: Vec<Hash>, message: String| Commit {
+        tree: Hash([0; 32]), parents, device: "d".into(), time_ms: 0, message
+    };
+    assert_eq!(history::log(&|h| (*h == a).then(|| fixture(vec![b], String::new())), a),
+        Err(LogError::Missing(b)));
+    assert_eq!(history::log(&|h| Some(fixture(vec![if *h == a { b } else { a }], String::new())), a),
+        Err(LogError::InvalidGraph));
+    assert_eq!(history::log(&|_| Some(fixture(vec![], "x".repeat(512 * 1024))), a),
+        Err(LogError::TooLarge));
+    assert_eq!(history::log(&|_| Some(fixture(vec![b; 16385], String::new())), a),
+        Err(LogError::TooLarge));
+
+    let number = |i: u64| {
+        let mut bytes = [0; 32];
+        bytes[..8].copy_from_slice(&i.to_le_bytes());
+        Hash(bytes)
+    };
+    assert_eq!(history::log(&|h| {
+        let i = u64::from_le_bytes(h.0[..8].try_into().unwrap());
+        Some(fixture(vec![number(i + 1)], String::new()))
+    }, number(0)), Err(LogError::TooLarge));
+}

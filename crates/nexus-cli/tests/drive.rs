@@ -98,6 +98,55 @@ scenario! {
 }
 
 scenario! {
+    name: cat_rejects_corrupt_chunk_without_deleting_it,
+    covers: "R48",
+    nodes: ["laptop"],
+    sim: (pending "需要直接修改真实对象文件"),
+    real: yes,
+    run: |w: World| async move {
+        let content = b"single chunk integrity fixture";
+        w.cli_ok("laptop", &["drive", "create", "data"]).await;
+        let put = w.cli_with_stdin("laptop", &["drive", "put", "data:/fixture.txt", "--json"], content).await;
+        assert_eq!(put.code, 0, "{}", put.stderr);
+        let good = w.cli("laptop", &["drive", "cat", "data:/fixture.txt"]).await;
+        assert_eq!(good.code, 0);
+        assert_eq!(good.stdout_raw.as_slice(), content);
+        let mut found = Vec::new();
+        for bucket in std::fs::read_dir(w.data_dir("laptop").join("cas")).unwrap() {
+            let bucket = bucket.unwrap();
+            if !bucket.file_type().unwrap().is_dir() {
+                continue;
+            }
+            for object in std::fs::read_dir(bucket.path()).unwrap() {
+                let path = object.unwrap().path();
+                if std::fs::read(&path).ok().as_deref() == Some(content.as_slice()) {
+                    found.push(path);
+                }
+            }
+        }
+        assert_eq!(found.len(), 1, "fixture should have exactly one content chunk");
+        let path = &found[0];
+        let mut same_length = content.to_vec();
+        same_length[0] ^= 1;
+        for corrupted in [same_length, b"short".to_vec()] {
+            std::fs::write(path, &corrupted).unwrap();
+            for args in [vec!["drive", "cat", "data:/fixture.txt"],
+                         vec!["drive", "cat", "data:/fixture.txt", "--offset", "0", "--length", "1"]] {
+                let bad = w.cli("laptop", &args).await;
+                assert_ne!(bad.code, 0);
+                assert!(bad.stdout_raw.is_empty());
+                assert!(bad.stderr.contains("内容校验失败"), "{}", bad.stderr);
+                assert_eq!(std::fs::read(path).unwrap(), corrupted, "no automatic removal or repair");
+            }
+        }
+        std::fs::write(path, content).unwrap();
+        let restored = w.cli("laptop", &["drive", "cat", "data:/fixture.txt"]).await;
+        assert_eq!(restored.code, 0);
+        assert_eq!(restored.stdout_raw.as_slice(), content);
+    },
+}
+
+scenario! {
     name: changes_are_committed_and_history_is_kept,
     covers: "R49",
     nodes: ["laptop"],
@@ -138,5 +187,32 @@ scenario! {
 
         let ws = w.cli_ok("laptop", &["drive", "ls"]).await;
         assert_eq!((ws["workspaces"][0]["head"].as_str(), ws["workspaces"][0]["changes"].as_u64()), (Some(c2.as_str()), Some(0)));
+    },
+}
+
+scenario! {
+    name: single_file_import_is_binary_safe_and_rejects_existing_entry,
+    covers: "R47",
+    nodes: ["laptop"],
+    real: yes,
+    run: |w: World| async move {
+        let payload = [0, 255, 1, 13, 10, 0, 7];
+        let dir = local_tree(&[("photo.bin", &payload)]);
+        let local = dir.path().join("photo.bin");
+        let p = local.to_str().unwrap();
+        w.cli_ok("laptop", &["drive", "create", "work"]).await;
+        let d = w.cli_ok("laptop", &["drive", "import", p, "work:/", "--dry-run"]).await;
+        assert_eq!(d["files"], 1);
+        assert_eq!(d["bytes"], 7);
+        let excluded = w.cli_ok("laptop", &["drive", "import", p, "work:/", "--exclude", "*.bin"]).await;
+        assert_eq!(excluded["files"], 0);
+        assert_eq!(excluded["excluded_entries"], 1);
+        assert_eq!(w.cli("laptop", &["drive", "cat", "work:/photo.bin"]).await.code, 109);
+        w.cli_ok("laptop", &["drive", "import", p, "work:/"]).await;
+        assert_eq!(w.cli("laptop", &["drive", "cat", "work:/photo.bin"]).await.stdout_raw, payload);
+        assert_ne!(w.cli("laptop", &["drive", "import", p, "work:/photo.bin"]).await.code, 0);
+        w.cli_ok("laptop", &["drive", "import", p, "work:/nested/copy.bin"]).await;
+        assert_eq!(w.cli("laptop", &["drive", "cat", "work:/nested/copy.bin"]).await.stdout_raw, payload);
+        assert_ne!(w.cli("laptop", &["drive", "import", p, "work:/nested"]).await.code, 0);
     },
 }

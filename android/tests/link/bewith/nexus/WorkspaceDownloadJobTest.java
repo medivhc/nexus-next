@@ -19,6 +19,18 @@ public final class WorkspaceDownloadJobTest {
         Executor deferred = command -> queue.add(command);
         WorkspaceDownloadJob jobs = new WorkspaceDownloadJob(deferred);
         check(jobs.snapshot() == null);
+        check(WorkspaceDownloadJob.Result.success(1, 7).payloadSummary().isEmpty());
+        WorkspaceDownloadJob.Result split = WorkspaceDownloadJob.Result.successWithPayload(2, 7, true, 3, true, 4L);
+        check(split.reusedPayloadBytes == 3 && split.materializedPayloadBytes == 4);
+        check(split.payloadSummary().contains("非网络流量"));
+        check(WorkspaceDownloadJob.Result.successWithPayload(2, 7, true, 7L, true, 0L).materializedPayloadBytes == 0);
+        reject(() -> WorkspaceDownloadJob.Result.successWithPayload(2, 7, true, 3, false, null));
+        reject(() -> WorkspaceDownloadJob.Result.successWithPayload(2, 7, true, null, true, 7));
+        reject(() -> WorkspaceDownloadJob.Result.successWithPayload(2, 7, true, "3", true, 4));
+        reject(() -> WorkspaceDownloadJob.Result.successWithPayload(2, 7, true, 3.0, true, 4));
+        reject(() -> WorkspaceDownloadJob.Result.successWithPayload(2, 7, true, -1, true, 8));
+        reject(() -> WorkspaceDownloadJob.Result.successWithPayload(2, 7, true, 3, true, 5));
+        reject(() -> WorkspaceDownloadJob.Result.successWithPayload(2, 7, true, Long.MAX_VALUE, true, Long.MAX_VALUE));
         reject(() -> jobs.start("net", own, "demo:/", "latest", r -> null));
         reject(() -> jobs.start("net", own, "demo:/", "abcd", r -> null));
         reject(() -> jobs.start("net", own, "/tmp/file", COMMIT, r -> null));

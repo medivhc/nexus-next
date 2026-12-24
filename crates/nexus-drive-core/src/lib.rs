@@ -391,6 +391,75 @@ pub mod history {
         }
         Ok(Relation::Diverged { base: None })
     }
+
+    /// A complete, read-only ancestry walk has bounded metadata and graph work.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum LogError {
+        Missing(Hash),
+        TooLarge,
+        InvalidGraph,
+    }
+
+    pub const MAX_LOG_COMMITS: usize = 4096;
+    const MAX_LOG_EDGES: usize = 16384;
+    const MAX_LOG_TEXT_BYTES: usize = 512 * 1024;
+
+    /// All reachable ancestors, with each child before every parent.
+    /// Ties among eligible commits use timestamp then hash, independent of
+    /// traversal order. Return an explicit error rather than an incomplete log.
+    pub fn log(get: &impl Fn(&Hash) -> Option<Commit>, head: Hash) -> Result<Vec<(Hash, Commit)>, LogError> {
+        use std::collections::BTreeMap;
+        let mut commits = BTreeMap::new();
+        let mut pending = BTreeMap::<Hash, usize>::new();
+        let mut queue = VecDeque::from([head]);
+        let mut edges = 0usize;
+        let mut text_bytes = 0usize;
+        while let Some(h) = queue.pop_front() {
+            if commits.contains_key(&h) {
+                continue;
+            }
+            if commits.len() >= MAX_LOG_COMMITS {
+                return Err(LogError::TooLarge);
+            }
+            let c = get(&h).ok_or(LogError::Missing(h))?;
+            edges = edges.saturating_add(c.parents.len());
+            text_bytes = text_bytes.saturating_add(c.message.len()).saturating_add(c.device.len());
+            if edges > MAX_LOG_EDGES || text_bytes > MAX_LOG_TEXT_BYTES {
+                return Err(LogError::TooLarge);
+            }
+            pending.entry(h).or_default();
+            for p in &c.parents {
+                *pending.entry(*p).or_default() += 1;
+                queue.push_back(*p);
+            }
+            commits.insert(h, c);
+        }
+
+        let mut ready = BTreeSet::new();
+        for (h, c) in &commits {
+            if pending[h] == 0 {
+                ready.insert((c.time_ms, *h));
+            }
+        }
+        let total = commits.len();
+        let mut out = Vec::with_capacity(total);
+        while let Some((_, h)) = ready.pop_last() {
+            let c = commits.remove(&h).ok_or(LogError::InvalidGraph)?;
+            for p in &c.parents {
+                let n = pending.get_mut(p).ok_or(LogError::InvalidGraph)?;
+                *n = n.checked_sub(1).ok_or(LogError::InvalidGraph)?;
+                if *n == 0 {
+                    let parent = commits.get(p).ok_or(LogError::InvalidGraph)?;
+                    ready.insert((parent.time_ms, *p));
+                }
+            }
+            out.push((h, c));
+        }
+        if out.len() != total {
+            return Err(LogError::InvalidGraph);
+        }
+        Ok(out)
+    }
 }
 
 /// 路径：`<工作区>:/<路径>`。

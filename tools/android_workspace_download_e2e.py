@@ -123,17 +123,26 @@ def check_ui(device, ws, pin, expected_hash, relay):
         job = wait_for("download status " + expected_state, complete, timeout=330)
         return f"{DATA}/downloads/{job}"
 
+    def assert_payload(reused, materialized):
+        expected = f"本次复用 {reused} 字节，新写入 {materialized} 字节（内容大小，非网络流量）"
+        wait_for("Android receipt separates logical payload from network traffic",
+                 lambda: expected in field_text(device, "workspace_download_detail"), timeout=25)
+
     file_job = submit(ws + ":/nested/payload.bin", "下载完成")
     assert_file(device, file_job + "/content/payload.bin", expected_hash)
+    payload_bytes = int(device.shell("stat", "-c", "%s", file_job + "/content/payload.bin"))
+    assert_payload(0, payload_bytes)
     assert device.shell("stat", "-c", "%a", file_job + "/content") == "700"
     dir_job = submit(ws + ":/", "下载完成")
     assert_file(device, dir_job + "/content/nested/payload.bin", expected_hash)
     assert device.shell("stat", "-c", "%a", dir_job + "/content/empty") == "700"
+    assert_payload(0, payload_bytes)
     # Verify real process-death recovery of the already published receipt. Its
     # immutable ID and contents survive, and an explicit retry is idempotent.
     force_stop_reconnect()
     resume(dir_job)
     assert_file(device, dir_job + "/content/nested/payload.bin", expected_hash)
+    assert_payload(payload_bytes, 0)
     assert device.adb("shell", f"test ! -e {dir_job}/.partial && echo absent") == "absent"
 
     # Submit while the VPN/daemon is stopped. This is an actual offline task
@@ -166,6 +175,7 @@ def check_ui(device, ws, pin, expected_hash, relay):
     empty_job = submit(ws + ":/empty", "下载完成")
     assert device.shell("stat", "-c", "%a", empty_job + "/content") == "700"
     assert device.shell("ls", "-A", empty_job + "/content") == "", "empty directory not empty"
+    assert_payload(0, 0)
     bad_job = submit(ws + ":/not-present", "下载失败")
     # test -e prints no output; explicitly ask the shell to report the result.
     assert device.adb("shell", f"test ! -e {bad_job}/content && echo absent") == "absent"
