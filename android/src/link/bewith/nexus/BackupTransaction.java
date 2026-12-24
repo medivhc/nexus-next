@@ -52,6 +52,7 @@ final class BackupTransaction {
         "transit-local-v1.bin"
     ));
     private static final Set<String> ALLOWED = new HashSet<>(ALLOWED_TARGETS);
+    static final int MAX_JOURNAL_BYTES = 1024 * 1024;
 
     private BackupTransaction() {}
 
@@ -76,12 +77,12 @@ final class BackupTransaction {
         return error("io", "读取或写入备份失败：" + reason);
     }
 
-    static RecoveryResult recoverIfNeeded(Path filesDir) {
-        return recoverIfNeeded(filesDir, null, null, null);
-    }
-
     static RecoveryResult recoverIfNeeded(
             Path filesDir, BackupPrefs prefs, BackupLabels labels, BackupHooks hooks) {
+        if (prefs == null || labels == null) {
+            // 禁止只恢复文件/prefs 一半；缺适配器直接 fail-closed。
+            return new RecoveryResult("blocked", "rollback_failed", ROLLBACK_FAILED_MESSAGE);
+        }
         Path workDir = filesDir.resolve(WORK_DIR);
         cleanupWork(workDir);
         Path importDir = filesDir.resolve(IMPORT_DIR);
@@ -315,13 +316,50 @@ final class BackupTransaction {
 
     private static Path journalDataDir(Path filesDir, Map<String, Object> journal) {
         String profileId = (String) journal.get("profile_id");
-        if (NetworkProfiles.LEGACY.equals(profileId)) return filesDir;
-        return filesDir.resolve("network-profiles").resolve(profileId).normalize();
+        Path dir = profileDataDir(filesDir, profileId);
+        if (dir == null) throw new IllegalArgumentException("invalid profile id");
+        return dir;
+    }
+
+    /** journal 的 profile_id 对应数据目录（legacy 或小写 UUID），不信任路径穿越。 */
+    static Path profileDataDir(Path filesDir, String profileId) {
+        Path root = filesDir.toAbsolutePath().normalize();
+        if (NetworkProfiles.LEGACY.equals(profileId)) return root;
+        if (profileId == null || !profileId.matches("[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}")) {
+            return null;
+        }
+        Path parent = root.resolve("network-profiles").normalize();
+        Path dir = parent.resolve(profileId).normalize();
+        return dir.startsWith(parent) ? dir : null;
+    }
+
+    /**
+     * 恢复 prefs 适配器必须绑定 journal 中的 profile 数据目录，而不是恢复时当前 active profile。
+     * journal 缺失/损坏时返回 fallback（此时不会进入回滚路径）。
+     */
+    static Path recoveryDataDir(Path filesDir, Path fallback) {
+        Path root = filesDir.toAbsolutePath().normalize();
+        Path fallbackDir = fallback == null ? root : fallback.toAbsolutePath().normalize();
+        Path journalPath = root.resolve(IMPORT_DIR).resolve("journal.json");
+        try {
+            if (!Files.isRegularFile(journalPath, LinkOption.NOFOLLOW_LINKS)
+                    || Files.size(journalPath) > MAX_JOURNAL_BYTES) {
+                return fallbackDir;
+            }
+            Map<String, Object> journal = MiniJson.parseObject(
+                new String(Files.readAllBytes(journalPath), StandardCharsets.UTF_8));
+            Object profile = journal.get("profile_id");
+            if (!(profile instanceof String)) return fallbackDir;
+            Path dir = profileDataDir(root, (String) profile);
+            return dir == null ? fallbackDir : dir;
+        } catch (IOException | RuntimeException ignored) {
+            return fallbackDir;
+        }
     }
 
     private static Map<String, Object> readValidatedJournal(Path filesDir, Path journalPath, Path importDir)
             throws IOException {
-        if (!Files.isRegularFile(journalPath, LinkOption.NOFOLLOW_LINKS) || Files.size(journalPath) > 1024 * 1024) {
+        if (!Files.isRegularFile(journalPath, LinkOption.NOFOLLOW_LINKS) || Files.size(journalPath) > MAX_JOURNAL_BYTES) {
             throw new IOException("journal 不可读");
         }
         Map<String, Object> j;

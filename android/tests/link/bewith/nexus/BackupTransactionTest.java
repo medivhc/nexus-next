@@ -93,7 +93,77 @@ public final class BackupTransactionTest {
         committedJournalAndCorruptFailClosed();
         staleFilesAndPathSafety();
         atomicWriteFsyncsRenamedDirectory();
+        rollbackUsesJournalProfileAndRequiresPrefs();
         System.out.println("BackupTransactionTest OK");
+    }
+
+    private static void rollbackUsesJournalProfileAndRequiresPrefs() throws Exception {
+        Path files = tempDir();
+        String uuid = "01234567-89ab-cdef-0123-456789abcdef";
+        Path uuidDir = files.resolve("network-profiles").resolve(uuid);
+        Files.createDirectories(uuidDir);
+        String index = "version=1\nactive=" + uuid + "\nids=legacy," + uuid + "\n"
+            + uuid + ".network=UUID网络\n" + uuid + ".device=UUID设备\nlegacy.network=\nlegacy.device=\n";
+        write(files.resolve(NetworkProfiles.INDEX), index);
+        write(files.resolve("device_key.bin"), "legacy-stay");
+        write(uuidDir.resolve("device_key.bin"), "uuid-new");
+        Path importDir = files.resolve(".backup-import");
+        Files.createDirectories(importDir.resolve("backup"));
+        Files.write(importDir.resolve("backup/device_key.bin"), bytes("uuid-old"));
+        Map<String, Object> journal = baseJournal(files, "applying");
+        journal.put("profile_id", uuid);
+        journal.put("index_existed", true);
+        journal.put("index_before", java.util.Base64.getEncoder().encodeToString(bytes(index)));
+        journal.put("active_before", uuid);
+        Map<String, Object> entry = new LinkedHashMap<>();
+        entry.put("existed", true);
+        entry.put("backup_path", "backup/device_key.bin");
+        Map<String, Object> filesBefore = new LinkedHashMap<>();
+        filesBefore.put("device_key.bin", entry);
+        journal.put("files_before", filesBefore);
+        Map<String, Object> prefsBefore = new LinkedHashMap<>();
+        prefsBefore.put("vpn_managed", new LinkedHashMap<String, Object>());
+        prefsBefore.put("nexus_connection", "{\"old\":true}");
+        prefsBefore.put("power_mode", "powersave");
+        prefsBefore.put("app_bypass", null);
+        prefsBefore.put("policy_notice_off", false);
+        journal.put("prefs_before", prefsBefore);
+        Files.write(importDir.resolve("journal.json"),
+            MiniJson.stringify(journal).getBytes(StandardCharsets.UTF_8));
+        check(BackupTransaction.recoveryDataDir(files, files.resolve("other")).equals(uuidDir.toAbsolutePath().normalize()),
+            "recoveryDataDir 按 journal profile 绑定 UUID 目录");
+        check(BackupTransaction.recoveryDataDir(files, files.resolve("other")).equals(
+            files.toAbsolutePath().normalize().resolve("network-profiles").resolve(uuid).normalize()), "UUID 目录精确");
+        FakePrefs prefs = new FakePrefs();
+        prefs.managed.put("app_route:new", "direct");
+        prefs.connectionJson = "{\"new\":true}";
+        prefs.powerMode = "balanced";
+        BackupTransaction.RecoveryResult r = BackupTransaction.recoverIfNeeded(
+            files, prefs, new RealLabels(), noHooks());
+        check("rolled_back".equals(r.state), "UUID profile journal 恢复：" + r.state);
+        check(text(uuidDir.resolve("device_key.bin")).equals("uuid-old"), "恢复 journal profile 的旧文件");
+        check(text(files.resolve("device_key.bin")).equals("legacy-stay"), "其他 profile 文件不受影响");
+        check(text(files.resolve(NetworkProfiles.INDEX)).equals(index), "索引恢复原字节");
+        check(prefs.connectionJson.equals("{\"old\":true}") && prefs.powerMode.equals("powersave")
+            && prefs.managed.isEmpty(), "prefs 随 journal 完整恢复");
+        // legacy journal 即使当前 active 是 UUID，recoveryDataDir 也绑定 legacy（files 根）。
+        Map<String, Object> legacyJournal = baseJournal(files, "applying");
+        Files.createDirectories(files.resolve(".backup-import"));
+        Files.write(files.resolve(".backup-import/journal.json"),
+            MiniJson.stringify(legacyJournal).getBytes(StandardCharsets.UTF_8));
+        check(BackupTransaction.recoveryDataDir(files, uuidDir).equals(files.toAbsolutePath().normalize()),
+            "legacy journal 绑定 legacy 根目录而非当前 active UUID");
+        // 传 null prefs 不得半恢复文件。
+        write(uuidDir.resolve("device_key.bin"), "uuid-new-2");
+        Files.createDirectories(importDir.resolve("backup"));
+        Files.write(importDir.resolve("journal.json"), MiniJson.stringify(journal).getBytes(StandardCharsets.UTF_8));
+        Files.write(importDir.resolve("backup/device_key.bin"), bytes("uuid-old"));
+        BackupTransaction.RecoveryResult nullPrefs = BackupTransaction.recoverIfNeeded(files, null, new RealLabels(), noHooks());
+        check("blocked".equals(nullPrefs.state) && "rollback_failed".equals(nullPrefs.errorCode), "缺 prefs 适配器 fail-closed");
+        check(text(uuidDir.resolve("device_key.bin")).equals("uuid-new-2"), "缺 prefs 时不半恢复目标文件");
+        String androidSrc = new String(Files.readAllBytes(
+            java.nio.file.Paths.get("android/src/link/bewith/nexus/BackupAndroid.java")), StandardCharsets.UTF_8);
+        check(androidSrc.contains("BackupTransaction.recoveryDataDir("), "Android 恢复按 journal 取 prefs 目录");
     }
 
     private static void atomicWriteFsyncsRenamedDirectory() throws Exception {

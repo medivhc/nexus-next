@@ -103,12 +103,14 @@ final class BackupAndroid {
 
     static BackupTransaction.RecoveryResult recover(Context context) {
         Path filesDir = context.getFilesDir().toPath();
-        File dataDir;
+        Path fallback;
         try {
-            dataDir = new NetworkProfiles(filesDir).activeSelection().dataDir.toFile();
+            fallback = new NetworkProfiles(filesDir).activeSelection().dataDir;
         } catch (IOException | RuntimeException e) {
-            dataDir = context.getFilesDir();
+            fallback = filesDir;
         }
-        return BackupTransaction.recoverIfNeeded(filesDir, prefs(context, dataDir), labels(context), noHooks());
+        // prefs 必须绑定 journal 的 profile 目录，而非恢复时当前 active profile。
+        Path dataDir = BackupTransaction.recoveryDataDir(filesDir, fallback);
+        return BackupTransaction.recoverIfNeeded(filesDir, prefs(context, dataDir.toFile()), labels(context), noHooks());
     }
 }
