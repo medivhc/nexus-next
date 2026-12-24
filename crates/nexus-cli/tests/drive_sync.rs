@@ -265,3 +265,41 @@ scenario! {
         assert_eq!(entries(&w, "laptop", "work:/").await, want);
     },
 }
+
+
+scenario! {
+    name: workspace_discovery_is_read_only_and_distinguishes_unknown,
+    covers: "R284 FP-R284-01",
+    nodes: ["laptop", "anchor", "desktop"],
+    real: yes,
+    run: |w: World| async move {
+        setup(&w).await;
+        // New device has never synced any workspace. Online empty and non-serving are distinct.
+        let v = w.cli_ok("desktop", &["drive", "discover"]).await;
+        assert_eq!(v["nodes"][0], serde_json::json!({"device":"anchor","state":"serving","workspaces":[]}));
+        assert_eq!(v["nodes"][1], serde_json::json!({"device":"laptop","state":"not_serving","workspaces":[]}));
+        w.cli_ok("laptop", &["drive", "create", "shared"]).await;
+        w.cli_with_stdin("laptop", &["drive", "put", "shared:/a", "--json"], b"hello").await;
+        let c = w.cli_ok("laptop", &["drive", "commit", "shared", "-m", "fixed"]).await;
+        let v = w.cli_ok("desktop", &["drive", "discover"]).await;
+        assert_eq!(v["nodes"][0], serde_json::json!({"device":"anchor","state":"serving","workspaces":[{"name":"shared","head":c["commit"]}]}));
+        assert_eq!(v["nodes"][1]["workspaces"], serde_json::json!([]));
+        assert_eq!(w.cli_ok("desktop", &["drive", "ls"]).await["workspaces"], serde_json::json!([]));
+        assert_eq!(w.cli("desktop", &["drive", "cat", "shared:/a"]).await.code, 109);
+
+        // A valid agent that can do normal local reads may not elevate to the device identity.
+        let cred = w.cli_ok("laptop", &["agent", "issue", "--label", "reader", "--ttl", "4h",
+            "--grant", "drive.read@*/drive/shared"]).await["credential"].as_str().unwrap().to_string();
+        assert_eq!(w.cli("desktop", &["--agent", &cred, "drive", "ls"]).await.code, 0);
+        let denied = w.cli("desktop", &["--agent", &cred, "drive", "discover", "--json"]).await;
+        assert_eq!(denied.code, 105, "{}", denied.stderr);
+        assert!(denied.stdout.is_empty(), "{}", denied.stdout);
+
+        // Device went offline: never replace this with "serving, no workspaces".
+        w.take_offline("anchor");
+        let v = w.cli_ok("desktop", &["drive", "discover"]).await;
+        assert_eq!(v["nodes"][0]["state"], "unreachable");
+        assert_eq!(v["nodes"][0]["workspaces"], serde_json::json!([]));
+        assert_eq!(w.cli_ok("desktop", &["drive", "ls"]).await["workspaces"], serde_json::json!([]));
+    },
+}

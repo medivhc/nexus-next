@@ -14,7 +14,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use nexus_sys::System;
 use nexus_wire::{
     AgentCredential, CtlResponse, DriveChange, DriveCommitInfo, DriveEntryInfo, DriveRequest, DriveResponse, DriveSyncReport, DriveWhere,
-    ErrorCode, Input, Request, Response, WireError, WorkspaceInfo,
+    DriveDiscoveryNode, DriveDiscoveryState, DriveDiscoveryWorkspace, ErrorCode, Input, Request, Response, WireError, WorkspaceInfo,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -155,6 +155,7 @@ impl<T: Transport, S: System> Node<T, S> {
             DriveRequest::Put { path, exec } => self.drive_put(&path, exec, &mut server).await,
             DriveRequest::Create { ws, replicas } => self.drive_create(&ws, replicas).await,
             DriveRequest::List => self.drive_list(agent.as_ref()),
+            DriveRequest::Discover => self.drive_discover().await,
             DriveRequest::Serve { on } => self.drive_serve(on),
             DriveRequest::Sync { ws } => self.drive_sync(&ws).await.map(DriveResponse::Synced),
             DriveRequest::Merge { ws } => self.drive_merge(&ws).await,
@@ -292,6 +293,37 @@ impl<T: Transport, S: System> Node<T, S> {
             out.push(WorkspaceInfo { name, head: ws.head.map(|h| h.to_string()), changes });
         }
         Ok(DriveResponse::Workspaces(out))
+    }
+
+    /// 显式发现其他存储设备：只取现有 DriveInfo 元数据，不创建登记、不触发同步。
+    /// 该方法只允许本机所有者（drive_allowed），因此可以用本机设备身份查询。
+    async fn drive_discover(&self) -> Result<DriveResponse, WireError> {
+        let roster = self.roster().ok_or_else(|| err(ErrorCode::InvalidState, "尚未入网，无法发现远端工作区"))?;
+        let mut others: Vec<_> = roster.devices.into_iter().filter(|d| d.node_id != self.me()).collect();
+        others.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut nodes = Vec::with_capacity(others.len());
+        for batch in others.chunks(8) {
+            nodes.extend(futures_util::future::join_all(batch.iter().map(|d| async move {
+                let (state, mut workspaces) = match tokio::time::timeout(PROBE_TIMEOUT, self.request(d, Request::DriveInfo, None)).await {
+                    Ok(Ok((Response::DriveInfo { serving: true, workspaces }, _))) => {
+                        let mut names = std::collections::BTreeSet::new();
+                        if workspaces.iter().any(|(name, _)| !valid_workspace(name) || !names.insert(name.clone())) {
+                            (DriveDiscoveryState::Error, Vec::new())
+                        } else {
+                            let list = workspaces.into_iter()
+                                .map(|(name, head)| DriveDiscoveryWorkspace { name, head: head.map(|h| Hash(h).to_string()) }).collect::<Vec<_>>();
+                            (DriveDiscoveryState::Serving, list)
+                        }
+                    }
+                    Ok(Ok((Response::DriveInfo { serving: false, .. }, _))) => (DriveDiscoveryState::NotServing, Vec::new()),
+                    Ok(Ok(_)) => (DriveDiscoveryState::Error, Vec::new()),
+                    Ok(Err(_)) | Err(_) => (DriveDiscoveryState::Unreachable, Vec::new()),
+                };
+                workspaces.sort_by(|a, b| a.name.cmp(&b.name));
+                DriveDiscoveryNode { device: d.name.clone(), state, workspaces }
+            })).await);
+        }
+        Ok(DriveResponse::Discovered(nodes))
     }
 
     /// 在提交历史里按前缀找提交（从头沿父提交往回走）。
@@ -605,7 +637,7 @@ impl<T: Transport, S: System> Node<T, S> {
         }
         let ws_of = |p: &str| p.split_once(':').map_or(p.to_string(), |(w, _)| w.to_string());
         match req {
-            DriveRequest::Create { .. } | DriveRequest::Serve { .. } | DriveRequest::Delete { .. } => {
+            DriveRequest::Create { .. } | DriveRequest::Serve { .. } | DriveRequest::Delete { .. } | DriveRequest::Discover => {
                 Err(err(ErrorCode::Denied, "agent 不能执行管理操作"))
             }
             DriveRequest::List => Ok(()),

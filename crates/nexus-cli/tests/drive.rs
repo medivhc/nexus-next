@@ -140,3 +140,30 @@ scenario! {
         assert_eq!((ws["workspaces"][0]["head"].as_str(), ws["workspaces"][0]["changes"].as_u64()), (Some(c2.as_str()), Some(0)));
     },
 }
+
+scenario! {
+    name: single_file_import_is_binary_safe_and_rejects_existing_entry,
+    covers: "R47",
+    nodes: ["laptop"],
+    real: yes,
+    run: |w: World| async move {
+        let payload = [0, 255, 1, 13, 10, 0, 7];
+        let dir = local_tree(&[("photo.bin", &payload)]);
+        let local = dir.path().join("photo.bin");
+        let p = local.to_str().unwrap();
+        w.cli_ok("laptop", &["drive", "create", "work"]).await;
+        let d = w.cli_ok("laptop", &["drive", "import", p, "work:/", "--dry-run"]).await;
+        assert_eq!(d["files"], 1);
+        assert_eq!(d["bytes"], 7);
+        let excluded = w.cli_ok("laptop", &["drive", "import", p, "work:/", "--exclude", "*.bin"]).await;
+        assert_eq!(excluded["files"], 0);
+        assert_eq!(excluded["excluded_entries"], 1);
+        assert_eq!(w.cli("laptop", &["drive", "cat", "work:/photo.bin"]).await.code, 109);
+        w.cli_ok("laptop", &["drive", "import", p, "work:/"]).await;
+        assert_eq!(w.cli("laptop", &["drive", "cat", "work:/photo.bin"]).await.stdout_raw, payload);
+        assert_ne!(w.cli("laptop", &["drive", "import", p, "work:/photo.bin"]).await.code, 0);
+        w.cli_ok("laptop", &["drive", "import", p, "work:/nested/copy.bin"]).await;
+        assert_eq!(w.cli("laptop", &["drive", "cat", "work:/nested/copy.bin"]).await.stdout_raw, payload);
+        assert_ne!(w.cli("laptop", &["drive", "import", p, "work:/nested"]).await.code, 0);
+    },
+}
