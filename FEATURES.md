@@ -1303,3 +1303,52 @@
 - 存在自有中继候选、但本机 home 落在公共后备中继（如 iroh EU 公共中继）上时，记连通性事件 `relay.unexpected`（Warning），切回自有中继记 `relay.unexpected.recovered`（Info）；`nexus doctor --events` 与管理端 events 可见。
 - 纯公共模式（无自有候选）不告警；用集合差集去重，只在状态变化时记事件。
 - 诚实边界：判定基于传输层 `fallback` 标记（iroh 官方 EU/NA/AP 公共中继），不识别第三方公共中继；远端诊断需管理设备或 manage-diagnostics 权限。
+
+### R269 loopback 中继不作 home relay（S 级 bugfix）
+- 状态：已实现（**未改线上/wire 协议**。`nexus-fabric-iroh` `pool::preferred_tests`、`nexus-cli` `connectivity_cli::loopback_home_tests` / `doctor::tests` / `anchor::tests` 单测 PASS；`cargo check --workspace --all-targets` PASS；真机 / 公网 VPS `NOT_RUN`。见 [需求与验收](docs/feature-points/loopback-home-relay.md)）
+- 存在未隔离的非 loopback 中继候选时，本机不可达候选（host 为 `localhost`、`127.0.0.0/8`、`::1`、IPv4-mapped IPv6 回环，以及 unspecified 监听地址 `0.0.0.0`/`::`；包括 `--anchor-dev` 自带候选与 `cli --relay` 回环）不进入 home 优先集，不参与 R191 档内延迟竞争（即使同为 0 档或优先级数值更小）；只有这类候选，或非 loopback 候选全部被隔离时，仍保留可用作最后手段。
+- vendor `nexus_home_allowed` 同步收紧回退：local-only 地址在 `preferred` 显式包含它、或本 endpoint 实测（`measured`）非空且全部为 local-only 且它在 measured 中时允许（同进程多 endpoint 全局 preferred 覆写场景下 loopback 池内 failover 必须工作；非本机中继测到后的下一轮 report 立即拒绝切换）；`measured` 混合且它不在 `preferred` 时拒绝；`preferred` 为空时 measured 仅 loopback 允许、混合拒绝 loopback/unspecified 但允许非本机。仅 loopback 自有候选时保留 loopback 档，公共后备只在自有候选为空/全隔离时接管（R182）。
+- `nexus relay ls`（文本末尾提示与 `--json` 的 `loopback_home_notice`）和 `nexus doctor`（`relay_home` 警告）在只有 loopback 候选、或 home 实际落在 loopback 时明示：外部设备无法经此 home 到达本机，仅本机开发/测试可用。
+- 诚实边界：`--serve-relay` / `--anchor-dev` 提供中继、LAN 候选、R191 分档与故障转移、R268 告警语义不变；vendor 在优先集合全部未测到延迟时仍可能暂选其他已测非本机中继（沿用 R191「备份可暂当 home」语义）；未加方括号 IPv6 由 `RelayUrl` 上游拒绝，不进入候选集；真机和公网部署需另行验收。
+
+### R270 exec 超时区分「连接超时」与「命令未返回」（F12②）
+- 状态：已实现（wire 新增 `ErrorCode::ConnectTimeout`，本机控制通道；单测 3 项 PASS，cargo check/test PASS。见 [需求与验收](docs/feature-points/exec-timeout-distinction.md)）
+- 连接目标节点超时（5 秒内未建立执行通道、命令尚未开始）返回 `ErrorCode::ConnectTimeout`（`--json` 的 `error: "connect_timeout"`，退出码 124）；命令启动后超过 `--timeout` 未返回仍是 `ExecResult.timed_out`（`timed_out: true`），文案明确「命令已启动，与连接超时不同」。
+- `nexus-wire/tests/compat.rs` 同步新增错误码序列化样例。
+- 诚实边界：连接超时只覆盖建连/打开流/等回应阶段；命令一旦启动，其超时仍由 `--timeout` 在目标节点侧判定。
+
+### R271 成员中继端口冲突处理（F7）
+- 状态：已实现（仅改 nexus-cli；未改 wire/协议；真实 TCP 端口冲突回归测试 2 项 PASS，cargo check PASS。见 [需求与验收](docs/feature-points/relay-bind-conflict.md)）
+- 仅未指定 `--relay-bind` 时，默认 `0.0.0.0:3340` 遇到真实 AddrInUse 后自动换空闲端口，打印实际监听地址。
+- 显式指定包括默认值，冲突则报错指路；非端口占用错误不重试、不误报。绑定成功才发布成员中继状态。
+
+### R272 Android 私有 Workspace 下载
+- 状态：已实现（固定提交私有下载；Linux 核心、Java 状态测试、x86_64 APK 构建及 AOSP 实际下载通过；不含跨进程恢复和多路径竞速。见 [需求与验收](docs/feature-points/android-workspace-download.md)）
+- Android 在用户授权网络的应用私有目录下载已提交的工作区文件或目录，校验完整后才显示可用；不覆盖旧任务。失败明确反馈。
+
+### R273 远程代理引擎状态视图（F22③）
+- 状态：已实现（协议 19.32：`StateView::Proxy`/`ManagedState::Proxy` 末尾追加；覆盖渲染/脱敏/空目录等用例，wire `proxy_state` 1 项、compat 2 项（含 19.32 fixture）、CLI `proxy` 过滤 25 项测试 PASS，runtime `cargo check -p nexus-runtime --tests` PASS，`tools/check.py` 218/218 与 `--self-test` PASS。见 [需求与验收](docs/feature-points/proxy-remote-state.md)）
+- `nexus manage state <node> --view proxy`（需 `read-diagnostics`）返回引擎运行状态、生效模式、规则数、订阅名、策略组选中节点、重启次数、启动/更新时间与最近错误；`--json` 输出同一结构。
+- runtime 不持有 data_dir，沿用 R190 注入模式由 daemon 提供异步状态读取；选中节点仅在引擎运行且本地控制面 2 秒内响应时采集，否则标记 `unavailable`，不拖垮整个状态请求。
+- 最近错误只返回固定提示，原始错误留在目标本机，避免未知格式凭据泄露；不返回订阅地址、控制器 secret 与流量明细。
+- 诚实边界：选中节点依赖运行中引擎的本地控制面，停止态不解析 mihomo cache；Android 应用内运行时返回不可用说明（App 代理页展示属 F22②）；本需求不含远程切换/延迟探测，命中明细见 R190 `manage hits`。
+
+### R274 管理端入网审批进度快照（F3 后续）
+- 状态：已实现（本地复测与 VM 实测通过，见 [需求与验收](docs/feature-points/enrollment-approval-progress.md)）
+- 共享管理页「入网审批」改用 `enrollment_approve_start` 立即取 `operation_id`，再轮询 `enrollment_approve_progress` 读取阶段快照（preparing / writing_roster / connecting / broadcasting / done）；桌面 Tauri、`nexus ui`、Android 复用同一 React 页面，无需消息流改造。
+- 旧同步 `enrollment_approve` 保留；同一申请运行中重复 start 复用操作；快照仅内存保留：完成/失败保留 60 秒、最多 16 条；运行中操作 5 分钟无进展清理，表满拒绝新操作且不驱逐运行中快照。
+
+### R279 本机控制入口 marker 竞态与单实例自愈（S 级 bugfix）
+- 状态：已实现（仅改 nexus-cli Linux 本机控制入口；未改 wire/设备间协议；`ctl_tcp` 单测 9 项 PASS，见 [需求与验收](docs/feature-points/ctl-tcp-marker-self-heal.md)）
+- 同一数据目录只允许一个 daemon：`bind` 先持有 `ctl.sock.lock` 的 `flock` 实例锁；marker 被外部删除后第二个实例仍被拒绝，且不写 marker。
+- 活 daemon 的 marker 被删除或被其他端口/key 覆盖时，`accept` 循环 500ms 内重建/原子替换回自己的 marker；`Drop` 只删除属于自己 `(dev, ino)` 的 marker。
+- 强杀残留 marker（死端口、过期半截、认证不符）仍按原探测逻辑回收；端口有人监听但不完成认证握手时保守拒绝并保留 marker。
+
+### R280 工作区 MCP 历史、同步、合并、建目录
+- 状态：已实现（#198 完整 CI 8 项通过；复用现有 CLI 和权限的四项 MCP 工具。实际 Agent 宿主接入待验证；对比与安全移动另行设计。）
+- 新工具 nexus_drive_log（读）、nexus_drive_sync / nexus_drive_merge / nexus_drive_mkdir（写），沿用常驻程序授权、审批及审计。不更改线上协议、持久化或默认同步行为。
+
+### R282 Android Workspace 下载：断线与跨进程显式续接
+- 状态：待实现（实现候选已准备；纯 Java 状态测试通过，Rust 完整 CI / AOSP 新场景待验证。见 [需求与验收](docs/feature-points/android-workspace-resume.md)）
+- 同网络固定路径、提交和任务号持久保存；进程重启后手动继续，不能自动执行。已校验的完整文件可复用，损坏检查点重新取数；完整目录校验后原子发布，不覆盖旧结果。短时网络异常有界重试，审批拒绝/完整性错误不重试。
+- 仅 app 私有存储，单文件 128 MiB、单任务 512 MiB / 10000 条目、JNI 300 秒限制不变；不含单文件分块续传、多网络竞速、自动后台恢复或跨断电保证。

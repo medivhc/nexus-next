@@ -11,6 +11,8 @@ nexus service health home/web --json
 
 HTTP 发布方在本机登记一个专门用于健康检查的 HEAD 路径。没有设置时只检查 TCP 建连。
 
+管理界面和网页节点在 HTTP 服务未登记检查路径时，会在耗时下方直接写明只测了建连、首字节和总耗时因此为“未测”，并给出登记命令；不依赖悬停提示（Android 触屏没有悬停）。
+
 ```sh
 nexus publish web --port 8080 --proto http
 nexus service health-check web --http-path /health

@@ -129,3 +129,221 @@ fn pinned_directory_delivery() {
         server.abort();
     });
 }
+
+// covers: R272
+#[test]
+fn private_android_download_core() {
+    run_real(&["laptop"], env!("CARGO_BIN_EXE_nexus"), |w| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let data = w.data_dir("laptop");
+        let ctl = nexus_cli::UnixCtl::new(&data, None);
+        w.cli_ok("laptop", &["drive", "create", "work"]).await;
+        w.cli_ok("laptop", &["drive", "mkdir", "work:/empty"]).await;
+        assert_eq!(w.cli_with_stdin("laptop", &["drive", "put", "work:/nested/payload"], b"old").await.code, 0);
+        let old = w.cli_ok("laptop", &["drive", "commit", "work", "-m", "old"]).await;
+        let pin = old["commit"].as_str().unwrap();
+        assert_eq!(w.cli_with_stdin("laptop", &["drive", "put", "work:/nested/payload"], b"dirty").await.code, 0);
+        macro_rules! run { ($job:literal, $path:literal) => { nexus_cli::drive::download_private(&ctl, dir.path(), $job, $path, pin) }; }
+        let file = run!("file-1", "work:/nested/payload").await;
+        assert_eq!(file["ok"], true, "{file}");
+        let content = dir.path().join("downloads/file-1/content/payload");
+        assert_eq!(fs::read(&content).unwrap(), b"old");
+        assert_eq!(fs::metadata(&content).unwrap().permissions().mode() & 0o777, 0o600);
+        let tree = run!("tree-1", "work:/").await;
+        assert_eq!(tree["ok"], true, "{tree}");
+        assert_eq!(fs::read(dir.path().join("downloads/tree-1/content/nested/payload")).unwrap(), b"old");
+        assert!(dir.path().join("downloads/tree-1/content/empty").is_dir());
+        assert_eq!(run!("file-1", "work:/").await["ok"], false);
+        assert_eq!(fs::read(&content).unwrap(), b"old");
+        assert_eq!(run!("../escape", "work:/").await["ok"], false);
+        assert_eq!(run!("bad", "work:/missing").await["ok"], false);
+        assert!(!dir.path().join("downloads/bad/content").exists());
+    });
+}
+
+#[test]
+fn opt_in_http_race_cancels_loser_and_rejects_bad_content() {
+    run_real(&["laptop"], env!("CARGO_BIN_EXE_nexus"), |w| async move {
+        use tokio::io::AsyncReadExt;
+        use std::{sync::Arc, time::Duration};
+        use tokio::sync::Notify;
+        let dir = tempfile::tempdir().unwrap();
+        let sources = dir.path().join("sources.json");
+        w.cli_ok("laptop", &["drive", "create", "work"]).await;
+        assert_eq!(w.cli_with_stdin("laptop", &["drive", "put", "work:/file"], b"new").await.code, 0);
+        assert_eq!(w.cli_with_stdin("laptop", &["drive", "put", "work:/z-tail"], b"new").await.code, 0);
+        let v = w.cli_ok("laptop", &["drive", "commit", "work", "-m", "race"]).await;
+        let pin = v["commit"].as_str().unwrap();
+        let hash = content(&w, pin, "work:/file").await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let slow_seen = Arc::new(Notify::new());
+        let bad_seen = Arc::new(Notify::new());
+        let close_seen = Arc::new(Notify::new());
+        let (requests_tx, mut requests) = mpsc::unbounded_channel();
+        let (closed_tx, mut closed) = mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let slow_seen = slow_seen.clone();
+                let bad_seen = bad_seen.clone();
+                let close_seen = close_seen.clone();
+                let requests_tx = requests_tx.clone();
+                let closed_tx = closed_tx.clone();
+                tokio::spawn(async move {
+                    let mut stream = BufReader::new(stream);
+                    let mut line = String::new();
+                    stream.read_line(&mut line).await.unwrap();
+                    let Some(name) = line.split_whitespace().nth(1).map(str::to_owned) else { return };
+                    while !line.is_empty() && line != "\r\n" {
+                        line.clear();
+                        stream.read_line(&mut line).await.unwrap();
+                    }
+                    requests_tx.send(name.clone()).unwrap();
+                    let mut stream = stream.into_inner();
+                    if name == "/hold" {
+                        // No response completion until the client cancels.
+                        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nn").await.unwrap();
+                        slow_seen.notify_one();
+                        let mut byte = [0u8; 1];
+                        let result = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut byte)).await;
+                        let cancelled = matches!(&result, Ok(Ok(0)))
+                            || matches!(&result, Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionReset);
+                        if cancelled { close_seen.notify_one(); }
+                        closed_tx.send(cancelled).unwrap();
+                        return;
+                    }
+                    if name == "/winner" {
+                        slow_seen.notified().await;
+                    } else if name == "/good" {
+                        bad_seen.notified().await;
+                    } else if name == "/tail" {
+                        // This later file cannot finish until the loser socket closes,
+                        // so the CLI process itself must still be alive at cancellation.
+                        close_seen.notified().await;
+                    }
+                    let body = if name.starts_with("/bad") { b"bad" } else { b"new" };
+                    // Ensure the response leaves the socket before notifying /good.
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n").await;
+                    let _ = stream.write_all(body).await;
+                    if name == "/bad" { bad_seen.notify_one(); }
+                });
+            }
+        });
+        let http = |name: &str| json!({"kind":"http","locator":format!("http://{endpoint}/{name}"),"content":hash});
+        let deliver = |dest: &Path| dest.to_str().unwrap().to_owned();
+        let output = dir.path().join("fast");
+        write_sources(&sources, json!({"file":[http("hold"), http("winner")], "z-tail":[http("tail")]}));
+        let result = tokio::time::timeout(Duration::from_secs(10),
+            w.cli_ok("laptop", &["drive", "deliver", "work:/", &deliver(&output), "--at", pin, "--sources", sources.to_str().unwrap(), "--race"])).await.unwrap();
+        assert_eq!(result["transferred_bytes"], 6);
+        assert_eq!(fs::read(output.join("file")).unwrap(), b"new");
+        assert_eq!(fs::read(output.join("z-tail")).unwrap(), b"new");
+        assert!(tokio::time::timeout(Duration::from_secs(5), closed.recv()).await.unwrap().unwrap(),
+            "the unfinished HTTP body must be disconnected, not just ignored by the caller");
+        let mut seen = vec![requests.try_recv().unwrap(), requests.try_recv().unwrap(), requests.try_recv().unwrap()];
+        seen.sort();
+        assert_eq!(seen, vec!["/hold", "/tail", "/winner"]);
+        assert!(requests.try_recv().is_err());
+
+        let output = dir.path().join("verified");
+        write_sources(&sources, json!({"file":[http("bad"), http("bad"), http("good")]}));
+        w.cli_ok("laptop", &["drive", "deliver", "work:/", &deliver(&output), "--at", pin, "--sources", sources.to_str().unwrap(), "--race"]).await;
+        assert_eq!(fs::read(output.join("file")).unwrap(), b"new");
+        let mut seen = vec![requests.try_recv().unwrap(), requests.try_recv().unwrap()];
+        seen.sort();
+        assert_eq!(seen, vec!["/bad", "/good"]);
+        assert!(requests.try_recv().is_err(), "duplicate locator must not be requested twice");
+
+        // Both HTTP replies are corrupt. Only then may the pinned Workspace
+        // fallback run, and its content must remain the exact target snapshot.
+        let output = dir.path().join("fallback");
+        write_sources(&sources, json!({"file":[http("bad1"), http("bad2")]}));
+        w.cli_ok("laptop", &["drive", "deliver", "work:/", &deliver(&output), "--at", pin, "--sources", sources.to_str().unwrap(), "--race"]).await;
+        assert_eq!(fs::read(output.join("file")).unwrap(), b"new");
+        let mut seen = vec![requests.try_recv().unwrap(), requests.try_recv().unwrap()];
+        seen.sort();
+        assert_eq!(seen, vec!["/bad1", "/bad2"]);
+        assert!(requests.try_recv().is_err());
+        server.abort();
+    });
+}
+
+// covers: R282
+// Recovery is exercised at the delivery API, with a fault injected at the
+// real daemon control boundary. All other operations use the real backend.
+#[test]
+fn private_download_recovers_verified_files_after_interruption() {
+    use nexus_cli::Ctl;
+    use nexus_runtime::CtlClient;
+    use nexus_wire::{CtlRequest, DriveRequest};
+    use std::{io, sync::atomic::{AtomicUsize, Ordering}};
+    struct FaultCtl<'a> {
+        inner: &'a nexus_cli::UnixCtl,
+        block_tail: bool,
+        first: AtomicUsize,
+        tail: AtomicUsize,
+    }
+    impl Ctl for FaultCtl<'_> {
+        async fn open(&self, req: CtlRequest) -> io::Result<CtlClient> {
+            if let CtlRequest::Drive(DriveRequest::Cat { path, .. }) = &req {
+                if path == "work:/a" {
+                    self.first.fetch_add(1, Ordering::SeqCst);
+                } else if path == "work:/z" {
+                    self.tail.fetch_add(1, Ordering::SeqCst);
+                    if self.block_tail {
+                        return Err(io::Error::new(io::ErrorKind::ConnectionReset, "injected disconnect"));
+                    }
+                }
+            }
+            self.inner.open(req).await
+        }
+    }
+    run_real(&["laptop"], env!("CARGO_BIN_EXE_nexus"), |w| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let ctl = nexus_cli::UnixCtl::new(&w.data_dir("laptop"), None);
+        w.cli_ok("laptop", &["drive", "create", "work"]).await;
+        assert_eq!(w.cli_with_stdin("laptop", &["drive", "put", "work:/a"], b"old").await.code, 0);
+        assert_eq!(w.cli_with_stdin("laptop", &["drive", "put", "work:/z"], b"tail").await.code, 0);
+        let commit = w.cli_ok("laptop", &["drive", "commit", "work", "-m", "pinned"]).await;
+        let pin = commit["commit"].as_str().unwrap();
+        let disconnected = FaultCtl { inner: &ctl, block_tail: true,
+            first: AtomicUsize::new(0), tail: AtomicUsize::new(0) };
+        let interrupted = nexus_cli::drive::download_private(&disconnected, dir.path(), "resume", "work:/", pin).await;
+        assert_eq!(interrupted["ok"], false);
+        let owner = dir.path().join("downloads/resume");
+        assert!(!owner.join("content").exists());
+        assert_eq!(fs::read(owner.join(".partial/a")).unwrap(), b"old");
+        assert_eq!(disconnected.first.load(Ordering::SeqCst), 1);
+        assert_eq!(disconnected.tail.load(Ordering::SeqCst), 3);
+
+        let reconnected = FaultCtl { inner: &ctl, block_tail: false,
+            first: AtomicUsize::new(0), tail: AtomicUsize::new(0) };
+        // Different path under same job is never accepted.
+        let mismatch = nexus_cli::drive::download_private(&reconnected, dir.path(), "resume", "work:/a", pin).await;
+        assert_eq!(mismatch["ok"], false);
+        assert!(!owner.join("content").exists());
+        // New controller is a fresh invocation; existing bytes must be verified.
+        let receipt = nexus_cli::drive::download_private(&reconnected, dir.path(), "resume", "work:/", pin).await;
+        assert_eq!(receipt["ok"], true, "{receipt}");
+        assert_eq!(receipt["reused_files"], 1);
+        assert_eq!(reconnected.first.load(Ordering::SeqCst), 0, "verified file must not be fetched again");
+        assert_eq!(reconnected.tail.load(Ordering::SeqCst), 1);
+        assert_eq!(fs::read(owner.join("content/a")).unwrap(), b"old");
+        assert_eq!(fs::read(owner.join("content/z")).unwrap(), b"tail");
+        assert!(!owner.join(".partial").exists());
+        let duplicate = nexus_cli::drive::download_private(&reconnected, dir.path(), "resume", "work:/", pin).await;
+        assert_eq!(duplicate["ok"], true, "{duplicate}");
+        assert_eq!(reconnected.tail.load(Ordering::SeqCst), 1, "lost success receipt must not fetch again");
+
+        let interrupted = nexus_cli::drive::download_private(&disconnected, dir.path(), "corrupt", "work:/", pin).await;
+        assert_eq!(interrupted["ok"], false);
+        let owner = dir.path().join("downloads/corrupt");
+        fs::write(owner.join(".partial/a"), b"bad").unwrap();
+        let receipt = nexus_cli::drive::download_private(&reconnected, dir.path(), "corrupt", "work:/", pin).await;
+        assert_eq!(receipt["ok"], true, "{receipt}");
+        assert_eq!(receipt["reused_files"], 0);
+        assert_eq!(fs::read(owner.join("content/a")).unwrap(), b"old");
+        assert_eq!(reconnected.first.load(Ordering::SeqCst), 1);
+    });
+}

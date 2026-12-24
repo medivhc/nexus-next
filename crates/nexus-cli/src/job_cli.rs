@@ -156,6 +156,7 @@ fn code_text(code: nexus_wire::ErrorCode) -> &'static str {
         nexus_wire::ErrorCode::NotFound => "not_found",
         nexus_wire::ErrorCode::ApprovalDenied => "approval_denied",
         nexus_wire::ErrorCode::ApprovalTimeout => "approval_timeout",
+        nexus_wire::ErrorCode::ConnectTimeout => "connect_timeout",
         nexus_wire::ErrorCode::Unknown => "unknown",
     }
 }

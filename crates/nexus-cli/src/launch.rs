@@ -71,7 +71,7 @@ pub fn params(cmd: &Cmd) -> Option<Vec<LaunchParam>> {
         param("allow_virtual_direct", flag(*allow_virtual_direct)),
         param("discovery", if *no_discovery || *local_only { OFF } else { "default" }),
         param("rendezvous", list(rendezvous, "default")),
-        param("serve_relay", if *serve_relay { relay_bind.clone() } else { OFF.into() }),
+        param("serve_relay", if *serve_relay { relay_bind.clone().unwrap_or_else(|| "0.0.0.0:3340".into()) } else { OFF.into() }),
         param("gateway", flag(*gateway)),
         param("proxy", proxy.clone().unwrap_or_else(|| OFF.into())),
         param("tun", tun.clone().unwrap_or_else(|| OFF.into())),

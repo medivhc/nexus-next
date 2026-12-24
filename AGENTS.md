@@ -23,6 +23,8 @@
 - 每个实施 PR 应关联对应 R 编号与 Issue、说明改动范围、实际执行的测试及尚未覆盖的环境。禁止把“实现代码”和“用真实网络验证”混成同一个未加说明的完成状态。
 - `FEATURES.md` 中每条 `- 状态：` 是实现状态的唯一权威来源；`docs/requirements-matrix.md` 是索引，不独立决定需求状态。代码/验收状态变化时，同步矩阵、相应 Issue、PR 及证据链接；如果只是补测试，保留原来的功能实现状态。
 - 既有 `tools/check.py` 使用 `covers: Rxx` 做需求到测试的基础追溯。新增或修改相关测试时维护 `covers`，保证编号存在、覆盖有意义；`covers` 不是某个硬件环境通过的证明。
+- 功能点级追溯：feature-point 文档中声明的 `Fxxx-n` / `FP-Rxxx-nn` 需要被测试的 `covers` 行覆盖（例如 `// covers: R279 F279-1, F279-2`）。历史 R 暂列在 `tools/check_trace_baseline.json`，新 R 不要加入基线；未覆盖的功能点会被 `python3 tools/check.py` 拦下，确需真机验收的写 `NOT_RUN` / `BLOCKED(real-device)` 并在验收表说明，而不是假造测试。
+- `TODO` / `FIXME` / `HACK` 必须带 `Rxx` 或 `#issue` 号；无票据号的临时补丁注释由 `tools/check.py` 拦截。
 - 未确定的扩展（如完整 DoH/DoQ、完整 IPv6 AAAA/FakeIPv6、跨设备策略分发）不得假定被现有 R 定义全部覆盖；必须先明确行为与边界，再新增需求。
 - 涉及用户界面或交互的需求，先依 [Stitch 设计先行流程](docs/design/stitch-workflow.md) 更新受影响页面的工作稿并登记版本，之后才改实现。历史 19 屏是参考，不覆盖最新确认的需求；无交互变化的修复、内部重构及回归测试不必等设计稿。
 
@@ -83,3 +85,16 @@
 
 - 开发修订不必等上一提交的完整 CI 结束。保持证据绑定具体提交；新提交用 [快速验收工作流](.github/workflows/fast-acceptance.yml) 先验证改动路径：共享管理页 Chromium、真实本机管理 IPC、Android APK 或已接入的入网专项。
 - 进入交付或请求合并前，对最终提交保留完整 Required CI 和目标环境验收。快速通过不等于可发版；无关基线失败单列，不阻止继续修本功能，也不标成通过。
+
+## 8. 规则必须有自动检查（效能原则）
+
+- 新的文字规范/流程规则，必须同时给出可执行的检查、测试、lint 或 CI job；找不到自动检查的规则不要写成硬性要求，改为评审提示或删除。
+- 每次现场/真实 bug 修复至少沉淀一项可重复执行的守卫：回归测试、`tools/check.py` 规则（含 `--self-test` 负向用例）、clippy/clippy.toml 规则或带预算的基准检查。
+- 已有规则的执行入口：
+  - 分层依赖、纯逻辑层禁用 API、需求 `covers` 追溯、许可证：`python3 tools/check.py` 与 `--self-test`。
+  - 影响范围与测试选择：`tools/ci_plan.py`（CI）与 `tools/verify_changed.py`（本地）。
+  - 产物体积/性能预算：`tools/budget_check.py`、`docs/measurements/budgets.json`。
+  - 格式、编译、clippy、L1–L3：`tools/ci.sh`、`.github/workflows/ci.yml`。
+  - 并发/协议状态机试点规格：`specs/*.tla` 与 `tools/formal_check.sh`（见 `docs/formal-verification.md`）。
+- 外部模型/AI 审查是只读补充，不是合并门禁替代品；优先把 token 花在实测、回归测试和形式验证上。
+- 任务卡遵循 `.github/ISSUE_TEMPLATE/agent-task.md` / PR 模板：目标、可判定完成条件、证据、已知线索、真实限制；不写“具体怎么做”和“猜的原因”。

@@ -191,6 +191,10 @@ impl Transport for SimTransport {
         decision: &nexus_core_proto::enrollment::SignedEnrollmentDecision,
         auth: &nexus_core_proto::enrollment::SignedDiscoveryAuth,
     ) -> io::Result<()> {
+        let delay_ms = sim_discovery_deliver_delay_ms(provider_url);
+        if delay_ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        }
         sim_discovery_deliver_decision(provider_url, decision, auth)
     }
 
@@ -219,6 +223,7 @@ struct SimDiscoveryBucket {
 #[derive(Default)]
 struct SimDiscoveryProviderState {
     offline: bool,
+    deliver_delay_ms: u64,
     networks: std::collections::BTreeMap<[u8; 32], SimDiscoveryBucket>,
 }
 
@@ -238,6 +243,21 @@ pub fn sim_discovery_set_offline(provider_url: &str, offline: bool) {
     SIM_DISCOVERY_REGISTRY.with(|reg| {
         reg.borrow_mut().entry(key).or_default().offline = offline;
     });
+}
+
+/// 测试辅助：让裁决投递在返回前等待 `delay_ms`（仿真时间），用于观察 `connecting` 阶段与重复启动复用。
+pub fn sim_discovery_set_deliver_delay_ms(provider_url: &str, delay_ms: u64) {
+    let key = sim_provider_key(provider_url);
+    SIM_DISCOVERY_REGISTRY.with(|reg| {
+        reg.borrow_mut().entry(key).or_default().deliver_delay_ms = delay_ms;
+    });
+}
+
+fn sim_discovery_deliver_delay_ms(provider_url: &str) -> u64 {
+    let key = sim_provider_key(provider_url);
+    SIM_DISCOVERY_REGISTRY.with(|reg| {
+        reg.borrow().get(&key).map(|state| state.deliver_delay_ms).unwrap_or(0)
+    })
 }
 
 fn sim_probe(url: &str, last: &str) -> nexus_fabric::EndpointProbe {

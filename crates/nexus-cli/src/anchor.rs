@@ -41,6 +41,11 @@ enum Tls {
     Acme { domain: String, contact: Option<String>, staging: bool, cache: PathBuf },
 }
 
+/// 开发用锚点（`--anchor-dev`）的本机中继地址：回环 localhost（R269）。
+fn dev_anchor_url(addr: SocketAddr) -> String {
+    format!("http://localhost:{}", addr.port())
+}
+
 /// 检查参数，起中继和前端。`data_dir` 用来缓存证书。
 pub async fn start(args: &AnchorArgs, data_dir: &Path) -> Result<Result<Anchor, io::Error>, BadArgs> {
     // 依赖里可能同时编进了几种加密实现：明确使用 ring。
@@ -56,7 +61,7 @@ pub async fn start(args: &AnchorArgs, data_dir: &Path) -> Result<Result<Anchor, 
         if !addr.ip().is_loopback() {
             return Err(BadArgs(format!("开发用的锚点只能监听本机地址：{dev}")));
         }
-        (addr, None, Tls::Dev, format!("http://localhost:{}", addr.port()))
+        (addr, None, Tls::Dev, dev_anchor_url(addr))
     } else {
         let domain = args.anchor.clone().ok_or_else(|| BadArgs("缺少 --anchor 或 --anchor-dev".into()))?;
         let url = format!("https://{domain}");
@@ -280,6 +285,15 @@ mod tests {
         for p in ["/", "/index.html", "/relayx", "/pkg/relay", "/app.js"] {
             assert!(!is_relay_path(p), "{p}");
         }
+    }
+
+    #[test]
+    fn dev_anchor_url_is_a_loopback_candidate() {
+        // covers: R269
+        let addr: SocketAddr = "127.0.0.1:3340".parse().unwrap();
+        let url = dev_anchor_url(addr);
+        assert_eq!(url, "http://localhost:3340");
+        assert!(nexus_fabric::relay_url_is_loopback(&url), "anchor-dev 生成的中继地址必须是 loopback，供选 home 时排除");
     }
 
     #[test]

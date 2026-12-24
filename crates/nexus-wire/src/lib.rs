@@ -21,7 +21,8 @@ pub use service_health::{ServiceHealth, ServiceHealthCheck, ServiceHealthError, 
 /// 规则见 docs/protocol.md。
 pub const WIRE_VERSION: u16 = 19;
 /// 次版本：同一主版本内只增加请求、回应和错误码，已有的编码不变（M7.1）。
-pub const WIRE_MINOR: u16 = 31;
+/// 19.32（R273）：`StateView::Proxy` 与 `ManagedState::Proxy` 追加在末尾。
+pub const WIRE_MINOR: u16 = 32;
 /// 单帧上限。超过即视为协议错误。
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -1424,6 +1425,8 @@ pub enum ErrorCode {
     ApprovalDenied,
     /// 审批超时，按拒绝处理（M12.1，R95）。
     ApprovalTimeout,
+    /// 连接目标节点超时（F12②/R270）：执行通道还没建立，命令尚未开始；与 ExecResult.timed_out（命令已启动但未返回）区分。
+    ConnectTimeout,
     /// 对方给的错误码本机不认识（对方版本较新，M7.1）。永远是最后一个：新的错误码加在它前面，它从不发出去。
     #[serde(other)]
     Unknown,
@@ -1822,6 +1825,10 @@ pub enum CtlRequest {
     JobComplete { job_id: String, worker: String, result: Vec<u8> },
     /// worker 报告失败（R261，仅本机）。回应 `Job`。
     JobFail { job_id: String, worker: String, code: String, message: String, retryable: bool },
+    /// 启动一次带进度快照的入网批准（R274）。立即回应 `EnrollmentApproveStart`，后台继续执行。
+    EnrollmentApproveStart { request_id: String, name: Option<String> },
+    /// 查询一次入网批准操作的当前阶段与结果（R274）。回应 `EnrollmentApproveStatus`。
+    EnrollmentApproveProgress { operation_id: String },
 }
 
 /// 一台登记的签名审批设备（R137），给人看。
@@ -2123,6 +2130,10 @@ pub enum CtlResponse {
     JobResult { job: nexus_core_proto::job::Job, result: Option<Vec<u8>> },
     /// 见 [`CtlRequest::JobList`]（R261）。
     Jobs(Vec<nexus_core_proto::job::Job>),
+    /// 见 [`CtlRequest::EnrollmentApproveStart`]（R274）。
+    EnrollmentApproveStart { operation_id: String },
+    /// 见 [`CtlRequest::EnrollmentApproveProgress`]（R274）。
+    EnrollmentApproveStatus(EnrollmentApproveStatus),
 }
 
 /// 一次测速的结果（R196）。字节数不含每个方向的第一帧，时长从第一帧到结束帧。
@@ -2291,6 +2302,19 @@ pub struct EnrollmentDecisionReport {
     pub roster_version: Option<u64>,
     pub delivered: bool,
     pub delivery_error: Option<String>,
+}
+
+/// 一次带进度快照的入网批准操作状态（R274）。
+/// 轮询到 `done == true` 后，`result` 或 `error` 至少有一个非空。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentApproveStatus {
+    pub operation_id: String,
+    pub phase: String,
+    pub message: String,
+    pub history: Vec<String>,
+    pub done: bool,
+    pub result: Option<EnrollmentDecisionReport>,
+    pub error: Option<WireError>,
 }
 
 /// 发现服务状态与迁移结果报告（R123）。
@@ -2600,9 +2624,9 @@ pub fn decode_body<T: DeserializeOwned>(body: &[u8]) -> Result<T, FrameError> {
 ///
 /// 性能：取出一帧后不再从头部 `drain`（那是 O(剩余字节) 的搬移，缓冲里
 /// 积压多帧时逐帧取会退化成二次方），而是记一个读游标。全部消费完时直接
-/// 清空复用容量；积压未读时，只在已消费量达到阈值且不小于剩余未读量时才
-/// 把未读部分压缩到缓冲区头部——每次压缩拷贝的字节数不超过此前已消费的
-/// 字节数，摊还成本为每字节 O(1)。
+/// 清空复用容量；积压未读时，正常取帧只在已消费量达到阈值且不小于未读量时
+/// 压缩到缓冲区头部。追加字节若需要扩容，可提前压缩，但仍要求已消费量不小于
+/// 未读量且能避免扩容。每次压缩拷贝的字节数不超过此前已消费的字节数，摊还成本为每字节 O(1)。
 #[derive(Default)]
 pub struct FrameDecoder {
     buf: Vec<u8>,
@@ -2615,10 +2639,11 @@ const DECODER_COMPACT_THRESHOLD: usize = 64 * 1024;
 
 impl FrameDecoder {
     pub fn push(&mut self, bytes: &[u8]) {
-        // 尾部装不下、且压缩腾出的空间足够装下时先压缩，避免扩容再整体搬移；
-        // 已消费前缀比缺口还小时压缩救不了扩容，只会白拷一遍，不做。
-        let deficit = (self.buf.len() + bytes.len()).saturating_sub(self.buf.capacity());
-        if deficit > 0 && self.pos >= deficit {
+        // 追加空间不足时，只有压缩能避免扩容、且拷贝未读数据的成本
+        // 不超过已消费前缀时才压缩。否则交错消费小帧和补充输入会反复搬移
+        // 大量未读数据，破坏读游标的摊还成本。先减尾部空间，避免长度相加溢出。
+        let deficit = bytes.len().saturating_sub(self.buf.capacity() - self.buf.len());
+        if deficit > 0 && self.pos >= deficit && self.pos >= self.buf.len() - self.pos {
             self.compact();
         }
         self.buf.extend_from_slice(bytes);
@@ -2918,6 +2943,8 @@ mod tests {
             CtlRequest::EnrollmentStatus { request_id: Some("00112233445566778899aabbccddeeff".into()) },
             CtlRequest::EnrollmentList,
             CtlRequest::EnrollmentApprove { request_id: "00112233445566778899aabbccddeeff".into(), name: Some("phone".into()) },
+            CtlRequest::EnrollmentApproveStart { request_id: "00112233445566778899aabbccddeeff".into(), name: Some("phone".into()) },
+            CtlRequest::EnrollmentApproveProgress { operation_id: "a".repeat(32) },
             CtlRequest::EnrollmentReject { request_id: "00112233445566778899aabbccddeeff".into(), reason: Some("unknown".into()) },
             CtlRequest::EnrollmentRevoke { device: "phone".into(), reason: Some("lost".into()) },
             CtlRequest::DiscoveryStatus,
@@ -2983,6 +3010,54 @@ mod tests {
         assert_eq!(got, msgs);
         assert_eq!(dec.pos, 0);
         assert!(dec.buf.is_empty());
+    }
+
+    #[test]
+    fn frame_decoder_refill_does_not_compact_large_unread_backlog() {
+        let message = CtlResponse::PipeData(b"x".to_vec());
+        let frame = encode(&message).unwrap();
+        let mut dec = FrameDecoder {
+            buf: Vec::with_capacity(4 * DECODER_COMPACT_THRESHOLD),
+            pos: 0,
+        };
+        let capacity = dec.buf.capacity();
+        let rounds = 16;
+        // Use the actual allocator capacity, not an assumption about its rounding.
+        // The last byte can end mid-frame; refills continue the same byte stream.
+        let stream: Vec<u8> = frame
+            .iter()
+            .copied()
+            .cycle()
+            .take(capacity + rounds * frame.len())
+            .collect();
+        dec.push(&stream[..capacity]);
+        assert_eq!(dec.buf.len(), dec.buf.capacity());
+        for i in 0..rounds {
+            assert_eq!(
+                dec.next_frame::<CtlResponse>().unwrap(),
+                Some(message.clone())
+            );
+            let cursor = (i + 1) * frame.len();
+            assert!(cursor < DECODER_COMPACT_THRESHOLD);
+            assert!(cursor < dec.buf.len() - cursor);
+            dec.push(&stream[capacity + i * frame.len()..capacity + cursor]);
+            // In particular the first refill has no tail room. Old push compacted
+            // a nearly full buffer after consuming a single small frame.
+            assert_eq!(
+                dec.pos, cursor,
+                "small refill must not copy a large backlog"
+            );
+        }
+        // Full frames remain in order, and a final partial frame is still pending.
+        let remaining = capacity / frame.len();
+        for _ in 0..remaining {
+            assert_eq!(
+                dec.next_frame::<CtlResponse>().unwrap(),
+                Some(message.clone())
+            );
+        }
+        assert_eq!(dec.next_frame::<CtlResponse>().unwrap(), None);
+        assert_eq!(dec.buf.len() - dec.pos, capacity % frame.len());
     }
 
     #[test]

@@ -170,8 +170,8 @@ pub enum Cmd {
         #[arg(long)]
         serve_relay: bool,
         /// 成员中继的监听地址
-        #[arg(long, value_name = "地址:端口", default_value = "0.0.0.0:3340")]
-        relay_bind: String,
+        #[arg(long, value_name = "地址:端口", help = "成员中继监听地址（默认 0.0.0.0:3340；未指定且端口占用时自动换端口）")]
+        relay_bind: Option<String>,
         /// 转接 UDP 数据面（R183）：本机作为转接节点时在这个地址上收发 UDP，经本机转接的设备把数据直接作为
         /// UDP 包发过来，没有 TCP 的队头阻塞。默认 0.0.0.0:34342（R188，被占用时换随机端口）；off 关闭。
         /// 公网服务器要在防火墙/安全组放行这个 UDP 端口
@@ -1989,6 +1989,7 @@ pub(crate) fn exit_for(code: ErrorCode) -> (i32, &'static str) {
         ErrorCode::InvalidState => (EXIT_INVALID_STATE, "invalid_state"),
         ErrorCode::InvalidInput => (EXIT_INVALID_INPUT, "invalid_input"),
         ErrorCode::Unreachable => (EXIT_UNREACHABLE, "unreachable"),
+        ErrorCode::ConnectTimeout => (EXIT_TIMED_OUT, "connect_timeout"),
         ErrorCode::SpawnFailed => (EXIT_SPAWN_FAILED, "spawn_failed"),
         ErrorCode::NotFound => (EXIT_NOT_FOUND, "not_found"),
         ErrorCode::UnsupportedVersion => (EXIT_VERSION, "version"),
@@ -2824,6 +2825,9 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             }
         }
         CtlResponse::EnrollmentDecision(r) => enrollment::decision_output(&r, json),
+        CtlResponse::EnrollmentApproveStart { .. } | CtlResponse::EnrollmentApproveStatus(_) => {
+            return fail(sink, EXIT_INTERNAL, "internal", "本机管理请求得到了不相符的回应");
+        }
         CtlResponse::DiscoveryConfig(r) if r.publish_error.is_some() => {
             sink.out(enrollment::discovery_output(&r, json).as_bytes());
             return EXIT_UNREACHABLE;
@@ -4545,6 +4549,10 @@ pub const MCP_REASON_TOOLS: &[&str] = &[
     "nexus_drive_status",
     "nexus_drive_commit",
     "nexus_drive_where",
+    "nexus_drive_log",
+    "nexus_drive_sync",
+    "nexus_drive_merge",
+    "nexus_drive_mkdir",
     "ask_human",
     "phone_capture_photo",
     "phone_record_audio",
@@ -4741,6 +4749,26 @@ fn mcp_tool_list() -> Value {
         {
             "name": "nexus_drive_where",
             "description": "查看工作区或路径的数据分布、副本列表、同步状态与本机缓存量。",
+            "inputSchema": { "type": "object", "properties": { "path": drive_path }, "required": ["path"] },
+        },
+        {
+            "name": "nexus_drive_log",
+            "description": "工作区的提交历史，新的在前：提交号、说明、提交设备和时间。",
+            "inputSchema": { "type": "object", "properties": { "ws": ws }, "required": ["ws"] },
+        },
+        {
+            "name": "nexus_drive_sync",
+            "description": "和存储设备同步工作区：取回目录结构、推送本机提交或报告分叉。需要写权限；有冲突时不自动覆盖未提交修改。",
+            "inputSchema": { "type": "object", "properties": { "ws": ws }, "required": ["ws"] },
+        },
+        {
+            "name": "nexus_drive_merge",
+            "description": "显式合并分叉的工作区提交并推送；冲突保留副本，使用前确认分叉且没有未提交修改。",
+            "inputSchema": { "type": "object", "properties": { "ws": ws }, "required": ["ws"] },
+        },
+        {
+            "name": "nexus_drive_mkdir",
+            "description": "在工作区新建空目录及必要的父目录，改动需另外提交。",
             "inputSchema": { "type": "object", "properties": { "path": drive_path }, "required": ["path"] },
         },
         {
@@ -5076,6 +5104,22 @@ async fn mcp_call<C: Ctl>(ctl: &C, name: &str, args: &Value) -> (Value, bool) {
         },
         "nexus_drive_where" => match text("path") {
             Some(path) => Cmd::Drive { cmd: drive::DriveCmd::Where { path, json: true } },
+            None => return (json!({ "error": "usage", "message": "缺少 path" }), true),
+        },
+        "nexus_drive_log" => match text("ws") {
+            Some(ws) => Cmd::Drive { cmd: drive::DriveCmd::Log { ws, json: true } },
+            None => return (json!({ "error": "usage", "message": "缺少 ws" }), true),
+        },
+        "nexus_drive_sync" => match text("ws") {
+            Some(ws) => Cmd::Drive { cmd: drive::DriveCmd::Sync { ws, json: true } },
+            None => return (json!({ "error": "usage", "message": "缺少 ws" }), true),
+        },
+        "nexus_drive_merge" => match text("ws") {
+            Some(ws) => Cmd::Drive { cmd: drive::DriveCmd::Merge { ws, json: true } },
+            None => return (json!({ "error": "usage", "message": "缺少 ws" }), true),
+        },
+        "nexus_drive_mkdir" => match text("path") {
+            Some(path) => Cmd::Drive { cmd: drive::DriveCmd::Mkdir { path, json: true } },
             None => return (json!({ "error": "usage", "message": "缺少 path" }), true),
         },
         "nexus_path" => Cmd::Path { device: text("device"), json: true },
@@ -5733,7 +5777,7 @@ async fn exec<C: Ctl, R: AsyncRead + Unpin, K: Sink>(ctl: &C, req: CtlRequest, j
             "stderr_base64": stderr_b64,
         });
         if result.timed_out {
-            v["hint"] = json!("命令超时：可试 nexus ssh <节点> 进入常驻会话排查（长任务建议用 sandbox_exec_async / --script）");
+            v["hint"] = json!("命令已启动但未在 --timeout 内返回：可试 nexus ssh <节点> 进入常驻会话排查（长任务建议用 sandbox_exec_async / --script）");
         }
         sink.out(doc(v).as_bytes());
     }
@@ -5747,7 +5791,7 @@ fn exec_exit_code<K: Sink>(r: &ExecResult, json: bool, sink: &mut K) -> i32 {
         }
     };
     if r.timed_out {
-        note(sink, "timed_out", format!("命令在 {} 毫秒后因超时被终止；可试 nexus ssh <节点> 进入常驻会话排查（长任务建议用 sandbox_exec_async / --script）", r.duration_ms));
+        note(sink, "timed_out", format!("命令已启动，但在 {} 毫秒后仍未返回，已被终止（与连接超时不同）；可试 nexus ssh <节点> 进入常驻会话排查（长任务建议用 sandbox_exec_async / --script）", r.duration_ms));
         return EXIT_TIMED_OUT;
     }
     if r.truncated {
@@ -7520,5 +7564,26 @@ mod tests {
         assert!(speedtest_json(&r)["up_mbps"].is_null());
         let relay = nexus_wire::SpeedTestReport { path: Some(PathKind::Relay), ..r };
         assert!(speedtest_text(&relay).starts_with("到 laptop（中继）："));
+    }
+}
+
+#[cfg(test)]
+mod exec_timeout_distinction {
+    // covers: R270
+    use super::*;
+
+    #[test]
+    fn connect_timeout_and_command_timeout_are_distinct() {
+        // 连接超时：error=connect_timeout，退出码与"命令未返回"同为超时但 kind 不同。
+        assert_eq!(exit_for(ErrorCode::ConnectTimeout), (EXIT_TIMED_OUT, "connect_timeout"));
+        assert_eq!(exit_for(ErrorCode::Unreachable), (EXIT_UNREACHABLE, "unreachable"));
+
+        // 命令已启动但未返回：timed_out 提示明确区分"与连接超时不同"并引导救援通道。
+        let r = nexus_wire::ExecResult { exit_code: None, signal: None, timed_out: true, truncated: false, duration_ms: 300_000 };
+        let mut sink = Captured::default();
+        let code = exec_exit_code(&r, false, &mut sink);
+        assert_eq!(code, EXIT_TIMED_OUT);
+        let err = String::from_utf8_lossy(&sink.stderr);
+        assert!(err.contains("连接超时") && err.contains("nexus ssh"), "{err}");
     }
 }

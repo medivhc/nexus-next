@@ -364,6 +364,21 @@ enum OpenError {
     Io(io::Error),
 }
 
+/// R270 / F12②: 把打开执行通道的失败归类成 wire 错误。
+/// 连接超时（5 秒内没建立通道，命令尚未开始）单独标 `ConnectTimeout`，
+/// 与命令启动后超过 `--timeout` 未返回的 `ExecResult.timed_out` 区分开。
+fn exec_open_error(name: &str, e: OpenError) -> WireError {
+    match e {
+        OpenError::StaleRoster => internal("对方的名册始终比本机旧"),
+        OpenError::Remote(e) => e,
+        OpenError::Io(e) if e.kind() == io::ErrorKind::TimedOut => err(
+            ErrorCode::ConnectTimeout,
+            format!("连接 {name} 超时（{} 秒内未建立执行通道，命令尚未开始执行）；检查网络或中继、稍后重试", REQUEST_TIMEOUT.as_secs()),
+        ),
+        OpenError::Io(e) => err(ErrorCode::Unreachable, format!("连不上 {name}：{e}")),
+    }
+}
+
 /// 等待对端响应的上限。
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -850,6 +865,8 @@ pub struct Node<T, S: System> {
     exit_policy: RefCell<exit_policy::ExitPolicyState>,
     /// 设备审批入网与发现服务状态（R122、R123）。
     enrollment: RefCell<enrollment::EnrollmentState>,
+    /// 管理端入网批准操作的进度快照（R274），只在内存里，完成后保留 60 秒。
+    enrollment_approvals: RefCell<enrollment::EnrollmentApprovalOps>,
     enrollment_request_lock: tokio::sync::Mutex<()>,
     discovery_config_lock: tokio::sync::Mutex<()>,
     enrollment_delivery_lock: tokio::sync::Mutex<()>,
@@ -919,6 +936,7 @@ impl<T: Transport, S: System> Node<T, S> {
         let approvals = RefCell::new(approval::ApprovalState::load(&system)?);
         let exit_policy = RefCell::new(exit_policy::ExitPolicyState::from_config(managed_policy.exit_config()));
         let enrollment = RefCell::new(enrollment::EnrollmentState::load(&system)?);
+        let enrollment_approvals = RefCell::new(enrollment::EnrollmentApprovalOps::default());
         let management_access = RefCell::new(node_management::ManagementAccess::load(&system)?);
         let managed_observations = managed_observations::ManagedObservations::new(&system);
         let management_publications = RefCell::new(management_publications::ManagementPublications::load(&system)?);
@@ -934,6 +952,7 @@ impl<T: Transport, S: System> Node<T, S> {
             push_wake: RefCell::new(push_wake::PushState::load(&system)?),
             exit_policy,
             enrollment,
+            enrollment_approvals,
             enrollment_request_lock: tokio::sync::Mutex::new(()),
             discovery_config_lock: tokio::sync::Mutex::new(()),
             enrollment_delivery_lock: tokio::sync::Mutex::new(()),
@@ -2120,6 +2139,11 @@ impl<T: Transport, S: System> Node<T, S> {
                 self.submit_mobile_enrollment_decision(&signer, &request_id, decision).await
             }
             CtlRequest::EnrollmentApprove { request_id, name } => self.enrollment_approve(&request_id, name).await,
+            CtlRequest::EnrollmentApproveStart { request_id, name } => {
+                self.enrollment_approve_start(request_id, name, server).await;
+                return;
+            }
+            CtlRequest::EnrollmentApproveProgress { operation_id } => self.enrollment_approve_progress(&operation_id),
             CtlRequest::EnrollmentReject { request_id, reason } => self.enrollment_reject(&request_id, reason).await,
             CtlRequest::EnrollmentRevoke { device, reason } => {
                 self.enrollment_revoke(&device, reason).await.map(CtlResponse::Membership)
@@ -2247,6 +2271,8 @@ impl<T: Transport, S: System> Node<T, S> {
                 | CtlRequest::EnrollmentApproverReadInbox { .. }
                 | CtlRequest::EnrollmentApproverSubmit { .. }
                 | CtlRequest::EnrollmentApprove { .. }
+                | CtlRequest::EnrollmentApproveStart { .. }
+                | CtlRequest::EnrollmentApproveProgress { .. }
                 | CtlRequest::EnrollmentReject { .. }
                 | CtlRequest::EnrollmentRevoke { .. }
                 | CtlRequest::ManagedNode { .. }
@@ -2715,9 +2741,7 @@ impl<T: Transport, S: System> Node<T, S> {
                     reason = None;
                     continue;
                 }
-                Err(OpenError::StaleRoster) => internal("对方的名册始终比本机旧"),
-                Err(OpenError::Remote(e)) => e,
-                Err(OpenError::Io(e)) => err(ErrorCode::Unreachable, format!("连不上 {}：{e}", device.name)),
+                Err(e) => exec_open_error(&device.name, e),
             };
             let _ = server.tx.send(CtlResponse::Error(failure)).await;
             return;
@@ -6018,5 +6042,24 @@ fn sanitize_error_echo(raw: &str) -> String {
         format!("{prefix}…")
     } else {
         escaped
+    }
+}
+
+#[cfg(test)]
+mod exec_open_error_tests {
+    // covers: R270
+    use super::*;
+
+    #[test]
+    fn open_timeout_is_connect_timeout_not_unreachable() {
+        let e = exec_open_error("home", OpenError::Io(io::Error::new(io::ErrorKind::TimedOut, "超时")));
+        assert_eq!(e.code, ErrorCode::ConnectTimeout);
+        assert!(e.message.contains("命令尚未开始执行"), "{}", e.message);
+
+        let e = exec_open_error("home", OpenError::Io(io::Error::new(io::ErrorKind::ConnectionRefused, "拒绝")));
+        assert_eq!(e.code, ErrorCode::Unreachable);
+
+        let e = exec_open_error("home", OpenError::Remote(WireError::new(ErrorCode::Denied, "不行")));
+        assert_eq!(e.code, ErrorCode::Denied);
     }
 }

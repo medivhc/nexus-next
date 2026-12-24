@@ -1492,3 +1492,36 @@ mod diag_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeDriveDownload(
+    mut env: JNIEnv, _class: JClass, data_dir: JString, job: JString, path: JString, commit: JString,
+) -> jstring {
+    let dir = string(&mut env, &data_dir);
+    let job = string(&mut env, &job);
+    let path = string(&mut env, &path);
+    let commit = string(&mut env, &commit);
+    let result = drive_download_json(std::path::Path::new(&dir), &job, &path, &commit);
+    env.new_string(result).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
+}
+
+/// Synchronous native bridge. Java must use a worker thread.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn drive_download_json(data_dir: &std::path::Path, job: &str, path: &str, commit: &str) -> String {
+    let ctl = nexus_cli::UnixCtl::new(data_dir, None);
+    match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        Ok(rt) => rt.block_on(async {
+            match tokio::time::timeout(std::time::Duration::from_secs(300),
+                nexus_cli::drive::download_private(&ctl, data_dir, job, path, commit)).await {
+                Ok(result) => result.to_string(),
+                Err(_) => serde_json::json!({"ok": false, "error": "下载任务超时"}).to_string(),
+            }
+        }),
+        Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn drive_download_json(_data_dir: &std::path::Path, _job: &str, _path: &str, _commit: &str) -> String {
+    serde_json::json!({"ok": false, "error": "该平台不支持 Android 私有下载"}).to_string()
+}
