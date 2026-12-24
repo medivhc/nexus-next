@@ -98,6 +98,55 @@ scenario! {
 }
 
 scenario! {
+    name: cat_rejects_corrupt_chunk_without_deleting_it,
+    covers: "R48",
+    nodes: ["laptop"],
+    sim: (pending "需要直接修改真实对象文件"),
+    real: yes,
+    run: |w: World| async move {
+        let content = b"single chunk integrity fixture";
+        w.cli_ok("laptop", &["drive", "create", "data"]).await;
+        let put = w.cli_with_stdin("laptop", &["drive", "put", "data:/fixture.txt", "--json"], content).await;
+        assert_eq!(put.code, 0, "{}", put.stderr);
+        let good = w.cli("laptop", &["drive", "cat", "data:/fixture.txt"]).await;
+        assert_eq!(good.code, 0);
+        assert_eq!(good.stdout_raw.as_slice(), content);
+        let mut found = Vec::new();
+        for bucket in std::fs::read_dir(w.data_dir("laptop").join("cas")).unwrap() {
+            let bucket = bucket.unwrap();
+            if !bucket.file_type().unwrap().is_dir() {
+                continue;
+            }
+            for object in std::fs::read_dir(bucket.path()).unwrap() {
+                let path = object.unwrap().path();
+                if std::fs::read(&path).ok().as_deref() == Some(content.as_slice()) {
+                    found.push(path);
+                }
+            }
+        }
+        assert_eq!(found.len(), 1, "fixture should have exactly one content chunk");
+        let path = &found[0];
+        let mut same_length = content.to_vec();
+        same_length[0] ^= 1;
+        for corrupted in [same_length, b"short".to_vec()] {
+            std::fs::write(path, &corrupted).unwrap();
+            for args in [vec!["drive", "cat", "data:/fixture.txt"],
+                         vec!["drive", "cat", "data:/fixture.txt", "--offset", "0", "--length", "1"]] {
+                let bad = w.cli("laptop", &args).await;
+                assert_ne!(bad.code, 0);
+                assert!(bad.stdout_raw.is_empty());
+                assert!(bad.stderr.contains("内容校验失败"), "{}", bad.stderr);
+                assert_eq!(std::fs::read(path).unwrap(), corrupted, "no automatic removal or repair");
+            }
+        }
+        std::fs::write(path, content).unwrap();
+        let restored = w.cli("laptop", &["drive", "cat", "data:/fixture.txt"]).await;
+        assert_eq!(restored.code, 0);
+        assert_eq!(restored.stdout_raw.as_slice(), content);
+    },
+}
+
+scenario! {
     name: changes_are_committed_and_history_is_kept,
     covers: "R49",
     nodes: ["laptop"],

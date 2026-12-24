@@ -362,7 +362,17 @@ impl<T: Transport, S: System> Node<T, S> {
         }
         // 本机没有的块从存储设备取（只取这个范围用到的）。
         let spans = manifest.spans(offset, length.unwrap_or(u64::MAX));
-        let missing: Vec<Hash> = spans.iter().map(|s| s.hash).filter(|h| !self.system.cas_has(&h.0).unwrap_or(false)).collect();
+        let mut missing = Vec::new();
+        for span in &spans {
+            match self.system.cas_has(&span.hash.0) {
+                Ok(true) => {}
+                Ok(false) => missing.push(span.hash),
+                Err(e) => {
+                    let _ = server.tx.send(CtlResponse::Error(internal(format!("检查块 {} 失败：{e}", span.hash.short())))).await;
+                    return;
+                }
+            }
+        }
         if !missing.is_empty() {
             let ws = path.split_once(':').map(|(w, _)| w.to_string()).unwrap_or_default();
             if let Err(e) = self.fetch(&ws, &missing).await {
@@ -374,11 +384,28 @@ impl<T: Transport, S: System> Node<T, S> {
             return;
         }
         for span in spans {
-            let Some(chunk) = self.system.cas_get(&span.hash.0).ok().flatten() else {
-                let _ = server.tx.send(CtlResponse::Error(internal(format!("本机缺少块 {}", span.hash.short())))).await;
+            let chunk = match self.system.cas_get(&span.hash.0) {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => {
+                    let _ = server.tx.send(CtlResponse::Error(internal(format!("本机缺少块 {}", span.hash.short())))).await;
+                    return;
+                }
+                Err(e) => {
+                    let _ = server.tx.send(CtlResponse::Error(internal(format!("读取块 {} 失败：{e}", span.hash.short())))).await;
+                    return;
+                }
+            };
+            // Verify the entire addressed chunk before emitting any bytes from it.
+            // Corruption is not absence; preserve the local object for explicit repair.
+            if Hash::of(&chunk) != span.hash {
+                let _ = server.tx.send(CtlResponse::Error(internal(format!("本机块 {} 内容校验失败", span.hash.short())))).await;
+                return;
+            }
+            let Some(part) = chunk.get(span.from as usize..span.to as usize) else {
+                let _ = server.tx.send(CtlResponse::Error(internal(format!("本机块 {} 范围不合法", span.hash.short())))).await;
                 return;
             };
-            let part = chunk.get(span.from as usize..span.to as usize).unwrap_or_default().to_vec();
+            let part = part.to_vec();
             if server.tx.send(CtlResponse::PipeData(part)).await.is_err() {
                 return;
             }
