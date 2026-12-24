@@ -313,7 +313,15 @@ class Runner:
             if cd == "tab_0":
                 continue
             self.d.open_tab(cd, label)
-            time.sleep(0.8)
+            # WebView 在深色切换后首帧可能尚未绘制：等内容区不再是纯黑过渡帧再截图。
+            deadline = time.time() + 10
+            while True:
+                w, h, rgba = self.d.raw_screen()
+                b = avg_brightness(w, h, rgba, 0.15, 0.55, step=24)
+                if b > 6 or time.time() > deadline:
+                    break
+                time.sleep(0.5)
+            check(b > 6, f"{label} 页深色内容已渲染（内容区平均亮度 {b:.1f} > 6）")
             self.shot(f"1{i+1}-{label}-dark.png")
         # WebView 内容随原生转深色：路由页（整页 WebView）下半区平均亮度应显著降低
         self.d.open_tab("tab_2", "路由"); time.sleep(1.2)
