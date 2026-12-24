@@ -45,12 +45,13 @@
 | 编号 | 场景 | 期望 | 证据 |
 | --- | --- | --- | --- |
 | FP-R261-01 | 提交任务、worker 领取、完成 | 状态按 `queued → running → succeeded` 变化，结果可取 | `nexus-core-proto` 单测 `job_lifecycle_claim_complete` |
-| FP-R261-02 | 租约过期 | `failed` / `outcome_unknown`，不重新领取 | 候选单测 `job_expired_running_attempt_has_unknown_outcome`，待 CI |
-| FP-R261-03 | worker 报告可重试/不可重试失败 | 均不自动重试任意命令 | 候选单测 `job_retryable_failure_is_not_requeued`，待 CI |
-| FP-R261-04 | 非当前 worker 或同名旧代次完成任务 | 拒绝，任务保持运行 | `job_wrong_worker_cannot_complete`、候选 `job_same_name_stale_attempt_cannot_settle`，待 CI |
-| FP-R261-05 | 任务过期、运行中取消、超限输入、非法有效期 | 未领取过期变为 `expired`，运行中取消结果不确定；非法输入被拒绝 | `job_expires_and_rejects_bad_input`、候选 `running_cancel_is_unknown_and_late_completion_rejected`，待 CI |
+| FP-R261-02 | 租约过期 | `failed` / `outcome_unknown`，不重新领取 | 单测 `job_expired_running_attempt_has_unknown_outcome`（提交 3c66450 完整 CI 8/8 通过，新增真实 CLI 验收待跑） |
+| FP-R261-03 | worker 报告可重试/不可重试失败 | 均不自动重试任意命令 | 单测 `job_retryable_failure_is_not_requeued`（提交 3c66450 完整 CI 8/8 通过，新增真实 CLI 验收待跑） |
+| FP-R261-04 | 非当前 worker 或同名旧代次完成任务 | 拒绝，任务保持运行 | `job_wrong_worker_cannot_complete`、`job_same_name_stale_attempt_cannot_settle`（提交 3c66450 完整 CI 8/8 通过，新增真实 CLI 验收待跑） |
+| FP-R261-05 | 任务过期、运行中取消、超限输入、非法有效期 | 未领取过期变为 `expired`，运行中取消结果不确定；非法输入被拒绝 | `job_expires_and_rejects_bad_input`、`running_cancel_is_unknown_and_late_completion_rejected`（提交 3c66450 完整 CI 8/8 通过，新增真实 CLI 验收待跑） |
 | FP-R261-06 | 协议兼容 | 19.31 新消息编码固定，旧消息编码不变 | `cargo test -p nexus-wire --test compat`（fixtures/19.31.txt） |
 | FP-R261-07 | 真实常驻程序 + 本地 worker | 提交、领取、完成、取结果闭环 | 沙盒实测 `PASS`（临时数据目录启动 `nexus daemon --local-only`，提交 `echo` 任务、`nexus job work echo --once -- cat`、`job status/result/ls` 均符合预期）；跨节点证据另见 FP-R261-10，真机 `NOT_RUN` |
 | FP-R261-08 | 网页节点构建 | 新变体都是 `cfg(not(wasm32))`，网页节点不受影响 | `bash tools/build-web.sh --check` 在本环境 `BLOCKED`（未安装 `wasm32-unknown-unknown`）；未执行 |
-| FP-R261-09 | 存储替换前/后故障注入、重启与幂等重试 | 不返回成功、不暴露未确认状态；重启重新读取实际写入结果 | 新增运行时单测；原修复提交 `9865f14` 完整 CI 51489575138（8/8）通过，整合新版 main 后待复测：`job_submit_store_error_never_acknowledges_or_exposes_unconfirmed_state`、`job_mutation_and_refresh_store_errors_fail_closed_until_restart`、`corrupt_jobs_store_does_not_reopen_as_empty`、`poison_latch_does_not_change_jobs_v1_encoding` |
+| FP-R261-09 | 存储替换前/后故障注入、重启与幂等重试 | 不返回成功、不暴露未确认状态；重启重新读取实际写入结果 | 新增运行时单测；原修复提交 `9865f14` 完整 CI 51489575138（8/8）通过，整合新版 main 提交 b33a6844 完整 CI 8/8 通过并已合并 #258：`job_submit_store_error_never_acknowledges_or_exposes_unconfirmed_state`、`job_mutation_and_refresh_store_errors_fail_closed_until_restart`、`corrupt_jobs_store_does_not_reopen_as_empty`、`poison_latch_does_not_change_jobs_v1_encoding` |
 | FP-R261-10 | 两台独立 Linux 主机，目标 worker 未运行/daemon 停止、双方重启 | daemon 在线时可排队，重复提交同一幂等键仍为同一任务；停止目标 daemon 后，另一次提交明确拒绝（CLI exit 107 `unreachable`，非外层测试进程超时），重启未出现额外任务；worker 执行一次、结果字节一致，双方重启仍可取回结果及同幂等键任务 | 2026-12-24 v0.6.12 实际双主机 Linux（独立内核启动）`PASS`。只验证已有版本的远端任务路径；不表示新修复已验收、目标 daemon 离线可排队、硬件断电持久性或 Android/Codex 自动续接。 |
+| FP-R261-11 | 真实本机 worker 非零退出、过期回执及新旧 CLI/daemon | 正常一次执行；失败和不确定回执非零退出；过期和重启不得重复执行；旧控制协议不能启动命令 | 新增 `tools/job_worker_e2e.py`，接入完整 CI 和旧版混跑；待实际运行。 |
