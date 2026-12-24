@@ -349,6 +349,7 @@ pub struct IrohTransport {
 
 /// R253/R290：singleflight 拨号清理守卫。拨号方 future 被外层超时取消时也移除
 /// `dialing` 条目并唤醒等待方，避免残留条目让后续连接永远等待已取消的拨号。
+#[cfg(not(target_arch = "wasm32"))]
 struct DialCleanup<'a> {
     dialing: &'a std::cell::RefCell<HashMap<NodeId, (u64, DialDone)>>,
     to: NodeId,
@@ -356,6 +357,7 @@ struct DialCleanup<'a> {
     tx: Option<DialDone>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl DialCleanup<'_> {
     fn finish(&mut self, outcome: Result<(), String>) {
         if let Some(tx) = self.tx.take() {
@@ -369,6 +371,7 @@ impl DialCleanup<'_> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for DialCleanup<'_> {
     fn drop(&mut self) {
         self.finish(Err("拨号已取消或已超时".into()));

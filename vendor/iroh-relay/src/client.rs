@@ -143,6 +143,7 @@ pub enum DialError {
 /// 在创建 TCP socket 后、connect 前调用；返回 `Err(reason)` 时必须 fail-closed
 /// 不发起连接。句柄在 Unix 是文件描述符、Windows 是 socket 句柄。
 #[derive(Clone)]
+#[allow(dead_code)]
 pub struct DialSocketHook(Arc<dyn Fn(i64) -> Result<(), String> + Send + Sync>);
 
 impl std::fmt::Debug for DialSocketHook {
@@ -157,6 +158,7 @@ impl DialSocketHook {
         Self(Arc::new(authorize))
     }
 
+    #[allow(dead_code)]
     pub(crate) fn authorize(&self, handle: i64) -> Result<(), String> {
         (self.0)(handle)
     }
