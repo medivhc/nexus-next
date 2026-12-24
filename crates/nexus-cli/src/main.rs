@@ -253,6 +253,8 @@ fn main() {
                         anchor_url: _anchor.as_ref().map(|a| a.url.clone()),
                         launch: nexus_cli::launch::params(&cli.cmd),
                     },
+                    // 桌面/服务器默认（R281）：不注入移动端电源模式档位，传输层保持 1s/5s。
+                    power_mode: None,
                 };
                 match daemon::run(opts, daemon::signalled()).await {
                     Ok(()) => 0,

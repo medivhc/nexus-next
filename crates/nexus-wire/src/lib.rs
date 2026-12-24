@@ -22,7 +22,8 @@ pub use service_health::{ServiceHealth, ServiceHealthCheck, ServiceHealthError, 
 pub const WIRE_VERSION: u16 = 19;
 /// 次版本：同一主版本内只增加请求、回应和错误码，已有的编码不变（M7.1）。
 /// 19.32（R273）：`StateView::Proxy` 与 `ManagedState::Proxy` 追加在末尾。
-pub const WIRE_MINOR: u16 = 32;
+/// 19.33（R281）：本机控制新增缓存列表、后台列表、电源档位。
+pub const WIRE_MINOR: u16 = 33;
 /// 单帧上限。超过即视为协议错误。
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -1829,6 +1830,17 @@ pub enum CtlRequest {
     EnrollmentApproveStart { request_id: String, name: Option<String> },
     /// 查询一次入网批准操作的当前阶段与结果（R274）。回应 `EnrollmentApproveStatus`。
     EnrollmentApproveProgress { operation_id: String },
+    /// 只读缓存设备列表（19.33，R281）：不发起任何探测，返回最近一次探测结果、传输层活跃连接和最后在线时间。
+    /// Android 通知/状态刷新据此显示在线数（无活跃连接时正向缓存 5 分钟过期，明确拒绝优先，在线数带“约”）；显式 `List` 仍实时探测。回应 `List`。
+    CachedList,
+    /// 后台主动探测设备列表（19.33，R281）：对处于失败退避期的 peer 跳过探测、返回最近结果+`last_seen`；
+    /// 面向可接受退避期内陈旧结果的后台探测调用方（受 `ProbeMode::Background` 退避约束），不得用于有截止时间的
+    /// 确认流程。当前无生产调用方：桌面升级确认走显式 `List` 以豁免退避。显式 `List` / `RemoteStatus`
+    /// 强制探测、不受退避阻挡。回应 `List`。
+    BackgroundList,
+    /// 运行时更新电源模式档位（19.33，R281）：Android 外壳切换模式时调用，更新探测退避与自动转接
+    /// tick 周期等动态策略（传输层心跳配置在下次运行时启动/重连生效）。回应 `Ok`。
+    SetPowerMode { mode: String },
 }
 
 /// 一台登记的签名审批设备（R137），给人看。
