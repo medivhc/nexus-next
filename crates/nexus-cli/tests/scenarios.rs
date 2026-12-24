@@ -30,21 +30,22 @@ fn error_kind(stderr: &str) -> String {
 }
 
 // R148 加了 capabilities、host、profile_observed_at_ms（只增不改，schema 不变）；
-// R193 加了 last_seen_ms，JSON_SCHEMA 递增到 3。
-const STATUS_KEYS: [&str; 15] = [
-    "capabilities", "host", "last_seen_ms", "name", "node_id", "online", "path", "profile_observed_at_ms", "role", "roster_version", "rtt_ms",
+// R193 加了 last_seen_ms，JSON_SCHEMA 递增到 3；
+// R294 加了 degraded（在线但慢），只增不改，schema 保持 3。
+const STATUS_KEYS: [&str; 16] = [
+    "capabilities", "degraded", "host", "last_seen_ms", "name", "node_id", "online", "path", "profile_observed_at_ms", "role", "roster_version", "rtt_ms",
     "schema", "started_at_ms", "uptime_ms", "version",
 ];
 // 查看本机时还有本机网段与监听端口自检（R149）和守护方式（R146）。
-const LOCAL_STATUS_KEYS: [&str; 20] = [
-    "capabilities", "host", "last_seen_ms", "local_network", "name", "node_id", "online", "path", "profile_observed_at_ms", "role",
+const LOCAL_STATUS_KEYS: [&str; 21] = [
+    "capabilities", "degraded", "host", "last_seen_ms", "local_network", "name", "node_id", "online", "path", "profile_observed_at_ms", "role",
     "roster_version", "rtt_ms", "schema", "started_at_ms", "supervisor", "supervisor_definition", "supervisor_linger", "supervisor_next_steps",
     "uptime_ms", "version",
 ];
 
 scenario! {
     name: node_reports_itself,
-    covers: "R00, R19, R20",
+    covers: "R00, R19, R20, R294 F294-2",
     nodes: ["laptop"],
     real: yes,
     run: |w: World| async move {
@@ -66,6 +67,7 @@ scenario! {
         assert_eq!(v["schema"], 3);
         assert_eq!(v["name"], "laptop");
         assert_eq!(v["online"], true);
+        assert_eq!(v["degraded"], false);
         assert_eq!(v["role"], Value::Null);
         assert_eq!(v["roster_version"], Value::Null);
         let id = v["node_id"].as_str().unwrap();
@@ -204,7 +206,7 @@ scenario! {
 
 scenario! {
     name: node_sees_peer_status,
-    covers: "R03, R22",
+    covers: "R03, R22, R294 F294-2",
     nodes: ["laptop", "home"],
     real: yes,
     run: |w: World| async move {
@@ -216,6 +218,7 @@ scenario! {
         assert_eq!(keys(&v), STATUS_KEYS);
         assert_eq!(v["name"], "home");
         assert_eq!(v["online"], true);
+        assert_eq!(v["degraded"], false);
         assert_eq!(v["path"], "direct");
         assert!(v["rtt_ms"].is_u64(), "应当报告往返时间：{v}");
         assert_ne!(v["node_id"], me["node_id"]);
