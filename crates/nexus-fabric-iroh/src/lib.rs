@@ -347,6 +347,34 @@ pub struct IrohTransport {
     egress_proxy: Option<egress_proxy::ProxyEndpoint>,
 }
 
+/// R253/R290：singleflight 拨号清理守卫。拨号方 future 被外层超时取消时也移除
+/// `dialing` 条目并唤醒等待方，避免残留条目让后续连接永远等待已取消的拨号。
+struct DialCleanup<'a> {
+    dialing: &'a std::cell::RefCell<HashMap<NodeId, (u64, DialDone)>>,
+    to: NodeId,
+    gen: u64,
+    tx: Option<DialDone>,
+}
+
+impl DialCleanup<'_> {
+    fn finish(&mut self, outcome: Result<(), String>) {
+        if let Some(tx) = self.tx.take() {
+            if let Ok(mut dialing) = self.dialing.try_borrow_mut() {
+                if dialing.get(&self.to).is_some_and(|(cur, _)| *cur == self.gen) {
+                    dialing.remove(&self.to);
+                }
+            }
+            let _ = tx.send(Some(outcome));
+        }
+    }
+}
+
+impl Drop for DialCleanup<'_> {
+    fn drop(&mut self) {
+        self.finish(Err("拨号已取消或已超时".into()));
+    }
+}
+
 fn io_err(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
@@ -1051,9 +1079,19 @@ impl Transport for IrohTransport {
     }
 
     fn add_hint(&self, node: NodeId, hint: &str) {
+        // 名册/加入码的地址刷新不能抹掉已经在用的转接自定义路径（R290）。
+        let existing_customs: Vec<iroh::TransportAddr> = self
+            .hints
+            .borrow()
+            .get(&node)
+            .map(|old| old.addrs.iter().filter(|a| matches!(a, iroh::TransportAddr::Custom(_))).cloned().collect())
+            .unwrap_or_default();
         let Some(mut addr) = decode_hint(node, hint) else { return };
         if self.relay_only {
-            addr.addrs.retain(|a| a.is_relay());
+            addr.addrs.retain(|a| a.is_relay() || matches!(a, iroh::TransportAddr::Custom(_)));
+        }
+        for c in existing_customs {
+            addr.addrs.insert(c);
         }
         // R189：对端通告了虚拟网段里的地址也不尝试（经隧道才够得着，不是真直连）。
         strip_virtual_addrs(&mut addr, &self.virtual_filter().1);
@@ -1121,14 +1159,9 @@ impl Transport for IrohTransport {
             let gen = self.next_connection_generation.get() + 1;
             self.next_connection_generation.set(gen);
             self.dialing.borrow_mut().insert(to, (gen, tx.clone()));
+            let mut cleanup = DialCleanup { dialing: &self.dialing, to, gen, tx: Some(tx) };
             let result = self.dial(to, proto).await;
-            {
-                let mut dialing = self.dialing.borrow_mut();
-                if dialing.get(&to).is_some_and(|(cur, _)| *cur == gen) {
-                    dialing.remove(&to);
-                }
-            }
-            let _ = tx.send(Some(result.as_ref().map(|_| ()).map_err(|e| e.to_string())));
+            cleanup.finish(result.as_ref().map(|_| ()).map_err(|e| e.to_string()));
             return result;
         }
     }

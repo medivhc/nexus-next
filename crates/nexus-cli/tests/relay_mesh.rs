@@ -373,3 +373,129 @@ scenario! {
         }
     },
 }
+
+
+/// 只准入指定节点 ID 的回环中继，用来模拟 A/C 没有共同可拨号中继：即使对端通告了
+/// 自己的中继 URL，另一方也无法使用它建立路径，只能由同时准入的 B 承担转接。
+#[derive(Debug)]
+struct RelayAllowlist(Vec<[u8; 32]>);
+
+impl iroh_relay::server::AccessControl for RelayAllowlist {
+    async fn on_connect(&self, request: &iroh_relay::server::ClientRequest) -> iroh_relay::server::Access {
+        let id = request.endpoint_id();
+        if self.0.iter().any(|allowed| allowed == id.as_bytes()) {
+            iroh_relay::server::Access::Allow
+        } else {
+            iroh_relay::server::Access::Deny { reason: Some("not in test relay allowlist".into()) }
+        }
+    }
+}
+
+async fn restricted_local_relay(allowed: Vec<[u8; 32]>) -> (iroh_relay::server::Server, String) {
+    let mut relay = iroh_relay::server::RelayConfig::new(([127, 0, 0, 1], 0));
+    relay.access = std::sync::Arc::new(RelayAllowlist(allowed));
+    let mut config = iroh_relay::server::ServerConfig::default();
+    config.relay = Some(relay);
+    let server = iroh_relay::server::Server::spawn(config).await.expect("本机测试中继启动失败");
+    let url = format!("http://{}", server.http_addr().expect("测试中继应有 HTTP 地址"));
+    (server, url)
+}
+
+async fn node_identity(w: &World, name: &str) -> [u8; 32] {
+    let status = w.cli_ok(name, &["status"]).await;
+    status["node_id"]
+        .as_str()
+        .expect("status 应有 node_id")
+        .parse::<nexus_core_proto::NodeId>()
+        .expect("合法节点标识")
+        .0
+}
+
+scenario! {
+    name: r290_missing_path_auto_transit_uses_shared_member,
+    covers: "R290",
+    nodes: ["a", "b", "c", "d"],
+    sim: (pending "该场景用真实本机 iroh 中继与受限准入验证无共同中继自动转接"),
+    real: yes,
+    run: |w: World| async move {
+        // 节点标识在首次 local-only 启动时已经生成；先取回，再启动带准入表的回环中继。
+        let id_a = node_identity(&w, "a").await;
+        let id_b = node_identity(&w, "b").await;
+        let id_c = node_identity(&w, "c").await;
+        let id_d = node_identity(&w, "d").await;
+        // R1 只准入 A/B/D（C 不可拨号）；R2 只准入 B/C（A/D 不可拨号）。
+        let (r1, r1_url) = restricted_local_relay(vec![id_a, id_b, id_d]).await;
+        let (r2, r2_url) = restricted_local_relay(vec![id_b, id_c]).await;
+
+        // A 只配置 R1；C 只配置 R2；B 两者都有；D 只配置 R1。--relay-only 阻断 UDP 直连。
+        let base = ["--relay-only", "--public-relay-fallback", "off", "--no-discovery"];
+        let a_args = vec!["--relay", r1_url.as_str(), base[0], base[1], base[2], base[3]];
+        let b_args = vec!["--relay", r1_url.as_str(), "--relay", r2_url.as_str(), base[0], base[1], base[2], base[3]];
+        let c_args = vec!["--relay", r2_url.as_str(), base[0], base[1], base[2], base[3]];
+        let d_args = vec!["--relay", r1_url.as_str(), base[0], base[1], base[2], base[3]];
+        w.restart("a", &a_args).await;
+        w.restart("b", &b_args).await;
+        w.restart("c", &c_args).await;
+        w.restart("d", &d_args).await;
+
+        // B（同时连 R1/R2）作为管理设备建网；成员加入并确认该版本名册。
+        w.network("b", &["a", "c", "d"]).await;
+
+        // 先建立 A–B（经 R1）与 B–C（经 R2）两条活跃路径；A–C 没有共同可拨号中继。
+        w.wait_for_peer_status("a", "b", Duration::from_secs(30)).await;
+        w.wait_for_peer_status("b", "c", Duration::from_secs(30)).await;
+
+        // 等待 A 在 missing grace（默认 15s）后自动经 B 建立到 C 的转接（不手动 transit connect）。
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(55);
+        loop {
+            let d = w.cli_ok("a", &["doctor", "--node", "a"]).await;
+            let doc = &d["Doctor"];
+            let established = doc["events"].as_array().is_some_and(|events| events.iter().any(|e|
+                e["kind"] == "transit.established"
+                    && e["node"] == "c"
+                    && e["path"] == "transit"
+            ));
+            if established {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "A 应在 missing grace 后自动经 B 转接到 C；当前诊断：{d}"
+            );
+            w.run_for(Duration::from_millis(500)).await;
+        }
+
+        // A–C 真实 echo 经转接成功（A 只配置 R1，C 只配置 R2，没有共同可拨号中继）。
+        let exec_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let out = w.cli("a", &["exec", "c", "--", "echo", "via-transit"]).await;
+            if out.code == 0 && out.stdout.trim() == "via-transit" {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < exec_deadline,
+                "A→C 自动转接 echo 未成功：{:?}；a_doc={}",
+                out,
+                w.cli_ok("a", &["doctor", "--node", "a"]).await
+            );
+            w.run_for(Duration::from_millis(500)).await;
+        }
+
+        // 诊断应显示 A–C 活跃路径为 transit，且 B 承担方记到转发字节。
+        let d = w.cli_ok("a", &["doctor", "--node", "a"]).await;
+        let peers = d["Doctor"]["peers"].as_array().expect("Doctor.peers 为数组");
+        let c_peer = peers.iter().find(|p| p["name"] == "c").expect("诊断应包含 C");
+        assert_eq!(c_peer["active_path"], "transit", "A–C 应为 transit 路径：{d}");
+        assert_eq!(c_peer["online"], true, "{d}");
+        let b_transit = w.cli_ok("b", &["transit", "status"]).await;
+        assert!(
+            b_transit["Transit"]["active"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|s| s["requester"] == "a" && s["target"] == "c" && s["bytes"].as_u64().unwrap_or(0) > 0)),
+            "B 应记录 A→C 转接转发字节：{b_transit}"
+        );
+
+        let _ = r1.shutdown().await;
+        let _ = r2.shutdown().await;
+    },
+}
