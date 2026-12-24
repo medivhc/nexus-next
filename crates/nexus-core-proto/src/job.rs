@@ -194,9 +194,30 @@ impl Job {
         }
         self.status = JobStatus::Running;
         self.worker = Some(worker);
-        self.lease_until = Some(Timestamp(now.0.saturating_add(lease_ms)));
+        self.lease_until = Some(Timestamp(now.0.saturating_add(lease_ms).min(self.expires_at.0)));
         self.attempts = self.attempts.saturating_add(1);
         self.updated_at = now;
+        Ok(())
+    }
+
+    /// Extend the currently fenced lease without changing its generation.
+    /// Server time is authoritative; expiry or cancellation is never reversible.
+    pub fn renew(&mut self, worker: &str, attempt: u32, now: Timestamp, lease_ms: u64) -> Result<(), String> {
+        self.refresh(now);
+        if !(MIN_LEASE_MS..=MAX_LEASE_MS).contains(&lease_ms) {
+            return Err(format!("租约必须在 {MIN_LEASE_MS} 到 {MAX_LEASE_MS} 毫秒之间"));
+        }
+        if self.status != JobStatus::Running
+            || self.worker.as_deref() != Some(worker) || self.attempts != attempt
+        {
+            return Err("不是当前持有租约的 worker".into());
+        }
+        let current = self.lease_until.ok_or("任务没有有效租约")?;
+        let next = Timestamp(current.0.max(now.0.saturating_add(lease_ms)).min(self.expires_at.0));
+        if next != current {
+            self.lease_until = Some(next);
+            self.updated_at = now;
+        }
         Ok(())
     }
 
@@ -290,6 +311,40 @@ mod tests {
         assert_eq!(j.result.as_deref(), Some(b"ok".as_slice()));
         assert!(j.status.is_terminal());
         assert!(j.cancel(Timestamp(1_300)).is_err());
+    }
+
+    #[test]
+    fn renew_preserves_generation_and_cannot_shorten_or_exceed_ttl() {
+        let mut j = job();
+        j.expires_at = Timestamp(5_000);
+        j.claim("worker".into(), Timestamp(1_100), 2_000).unwrap();
+        let before = j.clone();
+        assert!(j.renew("wrong", 1, Timestamp(1_200), 2_000).is_err());
+        assert!(j.renew("worker", 2, Timestamp(1_200), 2_000).is_err());
+        assert!(j.renew("worker", 1, Timestamp(1_200), 999).is_err());
+        assert_eq!(j, before);
+        j.renew("worker", 1, Timestamp(1_200), 1_000).unwrap();
+        assert_eq!(j, before);
+        j.renew("worker", 1, Timestamp(2_000), 4_000).unwrap();
+        assert_eq!(j.lease_until, Some(Timestamp(5_000)));
+        assert_eq!(j.attempts, 1);
+        assert!(j.renew("worker", 1, Timestamp(5_000), 1_000).is_err());
+        assert_eq!(j.status, JobStatus::Failed);
+        assert_eq!(j.error.as_ref().map(|e| e.code.as_str()), Some("outcome_unknown"));
+    }
+
+    #[test]
+    fn renew_cannot_resurrect_expired_or_canceled_job() {
+        let mut j = job();
+        j.claim("worker".into(), Timestamp(1_100), 1_000).unwrap();
+        assert!(j.renew("worker", 1, Timestamp(2_100), 1_000).is_err());
+        assert_eq!(j.status, JobStatus::Failed);
+        let mut canceled = job();
+        canceled.claim("worker".into(), Timestamp(1_100), 1_000).unwrap();
+        canceled.cancel(Timestamp(1_200)).unwrap();
+        let before = canceled.clone();
+        assert!(canceled.renew("worker", 1, Timestamp(1_300), 1_000).is_err());
+        assert_eq!(canceled, before);
     }
 
     #[test]

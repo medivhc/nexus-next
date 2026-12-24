@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 from drive_delivery_two_nodes import Node
 
@@ -69,23 +70,49 @@ def one_version(binary, root):
         require(p.returncode != 0 and mark.read_text() == "x", "nonzero child reported success")
         status(node, failed, "failed", 1, "exit_4")
 
+        long_job = submit(node, "renewed")
+        long_mark = root / "renewal-marker"
+        p = worker(node, mark_command(long_mark, delay=7), lease="3s")
+        require(p.returncode == 0 and long_mark.read_text() == "x", "long job did not renew its lease")
+        status(node, long_job, "succeeded", 1)
+        require(node.cli("job", "result", long_job)["result_text"] == PAYLOAD, "renewed result mismatch")
+
         expired = submit(node, "expired")
         mark = root / "expiry-marker"
-        p = worker(node, mark_command(mark, delay=2.2), lease="1s")
-        require(p.returncode != 0 and mark.read_text() == "x", "late result reported success")
-        status(node, expired, "failed", 1, "outcome_unknown")
-        # Same worker name, a new invocation: never repeat ambiguous effects.
-        worker(node, mark_command(mark))
-        require(mark.read_text() == "x", "expired job was executed twice")
-        status(node, expired, "failed", 1, "outcome_unknown")
+        # A real daemon outage during execution, not an artificial sleep with
+        # heartbeat disabled, is the negative renewal case.
+        started = subprocess.Popen([*node.prefix, "job", "work", CAP, "--worker", "fixture-worker",
+                                    "--lease", "3s", "--once", "--", *mark_command(mark, delay=12)],
+                                   cwd=node.root, env=node.env, stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            deadline = time.monotonic() + 6
+            while (not mark.exists() or mark.read_text() != "x") and started.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.05)
+            require(mark.exists() and mark.read_text() == "x", "worker never started")
+        except BaseException:
+            started.kill()
+            started.communicate(timeout=5)
+            raise
+    # Daemon has actually been stopped by the context manager.
+    try:
+        started.communicate(timeout=15)
+        require(started.returncode != 0 and mark.read_text() == "x", "lost heartbeat reported success")
+    finally:
+        if started.poll() is None:
+            started.kill()
+            started.communicate(timeout=5)
+    # Ensure the authority's last possible 3s lease has elapsed.
+    time.sleep(3.2)
     with node.daemon("loopback"):
         status(node, success, "succeeded", 1)
         status(node, failed, "failed", 1, "exit_4")
+        status(node, long_job, "succeeded", 1)
         status(node, expired, "failed", 1, "outcome_unknown")
         require(node.cli("job", "result", success)["result_text"] == PAYLOAD, "restart lost result")
         worker(node, mark_command(mark))
         require(mark.read_text() == "x", "restart repeated ambiguous job")
-    print("PASS: real local worker success, failed exit, expired lease, no duplicate, restart")
+    print("PASS: real local worker success, failed exit, renewed long task, lost heartbeat, no duplicate, restart")
 
 
 def old_compat(new, old, root):

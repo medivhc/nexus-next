@@ -132,7 +132,10 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     fn job_refresh_persist(&self) -> Result<(), WireError> {
-        let now = self.job_now();
+        self.job_refresh_persist_at(self.job_now())
+    }
+
+    fn job_refresh_persist_at(&self, now: Timestamp) -> Result<(), WireError> {
         let mut store = self.jobs.borrow_mut();
         store.ensure_healthy()?;
         if store.refresh_all(now) {
@@ -294,6 +297,25 @@ impl<T: Transport, S: System> Node<T, S> {
         let out = job.clone();
         store.persist(&self.system)?;
         Ok(Some(out))
+    }
+
+    fn job_renew_inner(&self, job_id: &str, worker: &str, attempt: u32, lease_ms: u64) -> Result<Job, WireError> {
+        let lease_ms = if lease_ms == 0 { DEFAULT_LEASE_MS } else { lease_ms };
+        if !(MIN_LEASE_MS..=MAX_LEASE_MS).contains(&lease_ms) {
+            return Err(job_err(ErrorCode::InvalidInput, format!("租约必须在 {MIN_LEASE_MS} 到 {MAX_LEASE_MS} 毫秒之间")));
+        }
+        let now = self.job_now();
+        self.job_refresh_persist_at(now)?;
+        let mut store = self.jobs.borrow_mut();
+        let job = store.jobs.get_mut(job_id)
+            .ok_or_else(|| job_err(ErrorCode::NotFound, format!("没有任务 {job_id}")))?;
+        let previous = job.lease_until;
+        job.renew(worker, attempt, now, lease_ms).map_err(|why| job_err(ErrorCode::InvalidState, why))?;
+        let out = job.clone();
+        if out.lease_until != previous {
+            store.persist(&self.system)?;
+        }
+        Ok(out)
     }
 
     fn job_complete_inner(&self, job_id: &str, worker: &str, attempt: u32, result: Vec<u8>) -> Result<Job, WireError> {
@@ -526,6 +548,10 @@ impl<T: Transport, S: System> Node<T, S> {
             Some(job) => Ok(CtlResponse::Job(job)),
             None => Ok(CtlResponse::Ok),
         }
+    }
+
+    pub(crate) fn ctl_job_renew(&self, job_id: String, worker: String, attempt: u32, lease_ms: u64) -> Result<CtlResponse, WireError> {
+        Ok(CtlResponse::Job(self.job_renew_inner(&job_id, &worker, attempt, lease_ms)?))
     }
 
     pub(crate) fn ctl_job_complete(&self, job_id: String, worker: String, attempt: u32, result: Vec<u8>) -> Result<CtlResponse, WireError> {
