@@ -308,6 +308,21 @@ def _android_steps(paths: list[str], affected: set[str], root: Path) -> list[Ste
     return []
 
 
+def _vendor_steps(paths: list[str], root: Path) -> list[Step]:
+    """vendor/iroh 被 workspace exclude；改到它或其 vendored 依赖时跑路径选择单测门禁。"""
+    watched = ("vendor/iroh/", "vendor/iroh-relay/", "vendor/noq/", "vendor/noq-proto/", "vendor/noq-udp/")
+    if not any(p.startswith(watched) for p in paths):
+        return []
+    if not (root / "vendor/iroh/Cargo.toml").exists():
+        return []
+    return [Step(
+        "vendor:iroh-path-selector-tests",
+        ("cargo", "test", "--locked", "--quiet", "--manifest-path", "vendor/iroh/Cargo.toml",
+         "--lib", "socket::biased_rtt_path_selector::"),
+        "test",
+    )]
+
+
 def _protocol_steps(plan: Plan, affected: set[str], root: Path) -> list[Step]:
     protocol = plan.compat or bool(affected & WIRE_CRATES)
     if not protocol:
@@ -344,6 +359,7 @@ def build_plan(paths: list[str], root: Path = ROOT) -> VerifyPlan:
         for crate in ordered:
             steps.extend(_crate_test_steps(crate, sorted(p for p in paths if p.startswith(f"crates/{crate}/")), root))
 
+    steps.extend(_vendor_steps(paths, root))
     steps.extend(_web_steps(paths, plan, affected, root))
     steps.extend(_android_steps(paths, affected, root))
     steps.extend(_protocol_steps(plan, affected, root))
