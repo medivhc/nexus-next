@@ -64,16 +64,29 @@ impl JobStore {
         changed
     }
 
-    /// 丢掉最旧的已结束任务，避免任务簿无限增长。
-    fn trim(&mut self) {
+    /// Keep keyed terminal receipts at least through the accepted expiry and
+    /// one day after settlement. Active jobs are never eligible for eviction.
+    fn evictable(job: &Job, now: Timestamp) -> bool {
+        job.status.is_terminal()
+            && (job.idempotency_key.is_none()
+                || now.0 >= job.expires_at.0.max(job.updated_at.0.saturating_add(DEFAULT_TTL_MS)))
+    }
+
+    fn has_room(&self, now: Timestamp) -> bool {
+        self.jobs.len() < MAX_STORED_JOBS
+            || self.jobs.values().filter(|job| !Self::evictable(job, now)).count() < MAX_STORED_JOBS
+    }
+
+    /// Only a new accepted submission may evict old eligible receipts.
+    fn trim_for_submit(&mut self, now: Timestamp) {
         if self.jobs.len() <= MAX_STORED_JOBS {
             return;
         }
         let mut terminal: Vec<(Timestamp, String)> = self
             .jobs
             .iter()
-            .filter(|(_, j)| j.status.is_terminal())
-            .map(|(id, j)| (j.updated_at, id.clone()))
+            .filter(|(_, job)| Self::evictable(job, now))
+            .map(|(id, job)| (job.updated_at, id.clone()))
             .collect();
         terminal.sort();
         let remove = self.jobs.len().saturating_sub(MAX_STORED_JOBS);
@@ -183,8 +196,18 @@ impl<T: Transport, S: System> Node<T, S> {
                 if let Some(existing) = store.jobs.values().find(|j| {
                     j.owner == owner && j.capability == capability && j.idempotency_key.as_deref() == Some(key.as_str())
                 }) {
+                    // A key identifies one accepted request, not any later request
+                    // for the same capability. 0 TTL has already been normalized.
+                    if existing.input != input
+                        || existing.expires_at.0.saturating_sub(existing.created_at.0) != ttl_ms
+                    {
+                        return Err(job_err(ErrorCode::InvalidInput, "幂等键已用于不同任务输入或有效期"));
+                    }
                     return Ok(existing.clone());
                 }
+            }
+            if !store.has_room(now) {
+                return Err(job_err(ErrorCode::InvalidState, "任务簿已满；请稍后重试，保留原幂等键"));
             }
         }
         let id = self.new_job_id();
@@ -192,7 +215,7 @@ impl<T: Transport, S: System> Node<T, S> {
             .map_err(|why| job_err(ErrorCode::InvalidInput, why))?;
         let mut store = self.jobs.borrow_mut();
         store.jobs.insert(job.id.clone(), job.clone());
-        store.trim();
+        store.trim_for_submit(now);
         store.persist(&self.system)?;
         Ok(job)
     }
@@ -232,7 +255,6 @@ impl<T: Transport, S: System> Node<T, S> {
         }
         job.cancel(now).map_err(|why| job_err(ErrorCode::InvalidState, why))?;
         let out = job.clone();
-        store.trim();
         store.persist(&self.system)?;
         Ok(out)
     }
@@ -270,7 +292,6 @@ impl<T: Transport, S: System> Node<T, S> {
         let job = store.jobs.get_mut(&id).expect("刚找到的任务还在");
         job.claim(worker, now, lease_ms).map_err(|why| job_err(ErrorCode::InvalidInput, why))?;
         let out = job.clone();
-        store.trim();
         store.persist(&self.system)?;
         Ok(Some(out))
     }
@@ -288,7 +309,6 @@ impl<T: Transport, S: System> Node<T, S> {
             .ok_or_else(|| job_err(ErrorCode::NotFound, format!("没有任务 {job_id}")))?;
         job.complete(worker, attempt, result, now).map_err(|why| job_err(ErrorCode::InvalidState, why))?;
         let out = job.clone();
-        store.trim();
         store.persist(&self.system)?;
         Ok(out)
     }
@@ -303,7 +323,6 @@ impl<T: Transport, S: System> Node<T, S> {
             .ok_or_else(|| job_err(ErrorCode::NotFound, format!("没有任务 {job_id}")))?;
         job.fail(worker, attempt, error, now).map_err(|why| job_err(ErrorCode::InvalidState, why))?;
         let out = job.clone();
-        store.trim();
         store.persist(&self.system)?;
         Ok(out)
     }
@@ -551,6 +570,22 @@ impl<T: Transport, S: System> Node<T, S> {
 #[cfg(test)]
 mod persistence_format_tests {
     use super::*;
+
+    // covers: R261
+    #[test]
+    fn keyed_terminal_receipt_has_minimum_retention_window() {
+        let mut keyed = Job::new("keyed".into(), "echo".into(), "local".into(), vec![],
+            Some("key".into()), Timestamp(0), DEFAULT_TTL_MS).unwrap();
+        keyed.cancel(Timestamp(100)).unwrap();
+        assert!(!JobStore::evictable(&keyed, Timestamp(DEFAULT_TTL_MS)));
+        assert!(!JobStore::evictable(&keyed, Timestamp(DEFAULT_TTL_MS + 99)));
+        assert!(JobStore::evictable(&keyed, Timestamp(DEFAULT_TTL_MS + 100)));
+        let mut active = Job::new("active".into(), "echo".into(), "local".into(), vec![],
+            None, Timestamp(0), DEFAULT_TTL_MS).unwrap();
+        assert!(!JobStore::evictable(&active, Timestamp(u64::MAX)));
+        active.cancel(Timestamp(100)).unwrap();
+        assert!(JobStore::evictable(&active, Timestamp(100)));
+    }
 
     // covers: R261
     #[test]
