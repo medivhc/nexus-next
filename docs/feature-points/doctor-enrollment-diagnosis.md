@@ -57,21 +57,23 @@
 
 ## 验收与实测
 
-VM：`vm-f78e59e607`（boxd Firecracker，源码 `/data/workspace`，基线 e6f8c77）。
+VM：`vm-e9837ddad8`（boxd Firecracker，源码 `/data/workspace`，基线 `88e1117`；2026-12-24 rebased 到 `origin/main` 后复测）。
 
-已真实运行并通过：
+本轮真实运行并通过（日志 `/data/workspace/logs/r277_gate.log`、`/data/workspace/logs/r277_extra.log`）：
 
-- `cargo test -p nexus-wire --all-features`：14 + 2 + 2 passed，`WIRE_EXIT=0`（日志 `/data/r277_wire.log`）。
-- `cargo test -p nexus-cli --lib enrollment_diagnosis`：11 passed，`CLI_DIAG_EXIT=0`（日志 `/data/r277_test.log`）。
-- `cargo test -p nexus-cli --lib doctor`：19 passed，`CLI_DOCTOR_EXIT=0`（日志 `/data/r277_test.log`）。
-- `cargo check -p nexus-wire -p nexus-cli --all-targets`：`CHECK_EXIT=0`（日志 `/data/r277_check.log`）。
+- `cargo check --workspace --all-targets`：EXIT=0。
+- `cargo test -p nexus-wire --lib enrollment_diagnosis`：EXIT=0（该 wire 模块为纯 serde 结构、无内嵌单测，过滤器命中 0 项；wire 全量回归见下条）。
+- `cargo test -p nexus-cli --lib doctor`：19 passed，0 failed，EXIT=0。
+- `cargo test -p nexus-cli --lib enrollment_diagnosis`：11 passed，0 failed，EXIT=0。
+- `python3 tools/check.py --no-license`：EXIT=0（226/226 需求追溯通过）。
+- `python3 tools/check.py --no-license --self-test`：EXIT=0（9 类故意制造的违规全部被拦住）。
+- 补充回归：`cargo test -p nexus-wire --all-targets` 15 passed，0 failed；`cargo test -p nexus-cli --test doctor`、`--test enrollment`、`--test management` 均 EXIT=0、0 failed（分项计数见 `r277_extra.log`）。
 
 未完成 / 未验证（诚实边界）：
 
-- `cargo test -p nexus-cli --test doctor|enrollment|management` 与 `-p nexus-testkit`：编译进行中被预算中断，未拿到结果（`/data/r277_cli.log`，仅到 Compiling 阶段）。
-- `python3 tools/check.py --no-license` 与 `--self-test`：未在本轮运行。
-- 管理端 UI 测试 `npm --prefix apps/nexus-management test`：VM 无 `node_modules`、无 Chromium / playwright 缓存，未运行；`ui.test.mjs` 已补 `pending_approval`/`ok` 诊断摘要断言与 `// covers: R277`。
-- 真实二进制 E2E（本地 `nexus discovery serve` + 邀请/申请/审批/注入故障观测 `nexus doctor` 文本与 JSON）：未完成；本轮未启动任何发现服务或常驻 daemon。
+- 管理端浏览器测试 `node --test apps/nexus-management/tests/ui.test.mjs`：BLOCKED —— VM 无 `node_modules`（缺 `playwright-core`），也无 Chromium / headless-shell 与 playwright 浏览器缓存，未能执行；`ui.test.mjs` 中 R277 诊断摘要断言（`pending_approval` / `ok`、`data-stage`）未在浏览器内跑过。
+- 真实二进制 E2E（本地 `nexus discovery serve` + 邀请/申请/审批/注入故障观测 `nexus doctor` 文本与 JSON）：未完成；本轮未启动发现服务或常驻 daemon。
+- 环境备注：复测中两台旧 VM（`vm-f78e59e607`、`vm-1db9d9f40d`）在编译后重启陷入崩溃循环（vsock 不可达）；改用全新 VM `vm-e9837ddad8`，重新部署 `88e1117` 基线并同步 R277 改动后完成上述验证。
 
 ## 合并注意
 
