@@ -39,6 +39,8 @@ fn map_backup(e: BackupError) -> NativeError {
 
 /// 在 JNI 层生成随机 salt/nonce 并加密写新文件（create_new + 0600）；失败删除部分文件。
 pub fn seal_to_file(output: &Path, password: &[u8], payload_json: &[u8]) -> Result<(), NativeError> {
+    // 与导入同一 validate_payload：不合 schema 的本地状态不得导出“成功但无法导入”的备份。
+    validate_payload(payload_json).map_err(map_backup)?;
     let mut salt = [0u8; SALT_BYTES];
     let mut nonce = [0u8; NONCE_BYTES];
     getrandom::fill(&mut salt).map_err(|e| NativeError::Io(format!("随机源不可用：{e}")))?;
@@ -241,6 +243,26 @@ mod tests {
         assert_eq!(seal_to_file(missing, password, &payload).unwrap_err().code(), "io");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
         let _ = std::fs::remove_dir_all(path2.parent().unwrap());
+    }
+
+    #[test]
+    fn native_seal_rejects_invalid_payload_before_output() {
+        let path = temp_path("invalid-payload");
+        let mut bad: serde_json::Value = serde_json::from_slice(&payload_json()).unwrap();
+        bad["connection"]["settings"]["seeded"] = serde_json::json!(false);
+        let bytes = serde_json::to_vec(&bad).unwrap();
+        let err = seal_to_file(&path, b"correct password", &bytes).unwrap_err();
+        assert_eq!(err.code(), "invalid_payload");
+        assert!(!path.exists(), "非法 payload 不得创建输出文件");
+        // 未知字段 / 重复候选同样在 seal 前拒绝
+        let mut dup: serde_json::Value = serde_json::from_slice(&payload_json()).unwrap();
+        dup["connection"]["settings"]["relay_candidates"] =
+            serde_json::json!(["https://a.example", "https://a.example"]);
+        let dup_bytes = serde_json::to_vec(&dup).unwrap();
+        let err = seal_to_file(&path, b"correct password", &dup_bytes).unwrap_err();
+        assert_eq!(err.code(), "invalid_payload");
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
