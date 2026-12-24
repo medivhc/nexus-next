@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""Experimental Linux HTTP egress binding test, not Nexus delivery implementation.
+Run as root in an isolated test VM: python3 tools/drive_http_bound_paths.py
+No DNS, proxy, TLS, external peers or changes to host routing. Two transient netns.
+"""
+import concurrent.futures
+import hashlib
+import http.client
+import json
+import os
+import random
+import socket
+import subprocess
+import sys
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+BODY = random.Random(261).randbytes(256 * 1024)
+HASH = hashlib.sha256(BODY).hexdigest()
+ROUTES = (("nx-a", "192.0.2.2"), ("nx-b", "198.51.100.2"))
+PORT = 18881
+
+def run(*args):
+    return subprocess.check_output(args, text=True, stderr=subprocess.STDOUT, timeout=20)
+
+class Origin(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path != "/content":
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(BODY)))
+        self.end_headers()
+        self.wfile.write(BODY)
+    def log_message(self, *_):
+        pass
+
+def get(interface, endpoint, allowed):
+    if (interface, endpoint) not in allowed:
+        raise PermissionError("path not allowed")
+    # Explicit test fixture numeric destination; no DNS/proxy/redirect code.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as conn:
+        conn.settimeout(4)
+        conn.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, interface.encode() + b"\0")
+        actual = conn.getsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, 16).rstrip(b"\0").decode()
+        assert actual == interface
+        conn.connect((endpoint, PORT))
+        conn.sendall(b"GET /content HTTP/1.1\r\nHost: fixture\r\nConnection: close\r\n\r\n")
+        with http.client.HTTPResponse(conn) as response:
+            response.begin()
+            assert response.status == 200
+            data = response.read(len(BODY) + 1)
+        assert len(data) == len(BODY) and hashlib.sha256(data).hexdigest() == HASH
+
+def counters():
+    out = {}
+    for dev, _ in ROUTES:
+        info = json.loads(run("ip", "-j", "-s", "link", "show", "dev", dev))[0]
+        stats = info.get("stats64", info.get("stats"))
+        out[dev] = stats["rx"]["bytes"]
+    return out
+
+def measured(paths, allowed):
+    before = counters()
+    start = time.monotonic()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(get, dev, endpoint, allowed) for dev, endpoint in paths]
+        for f in futures:
+            f.result(timeout=10)
+    after = counters()
+    delta = {k: after[k] - v for k, v in before.items()}
+    chosen = {p[0] for p in paths}
+    for dev, _ in ROUTES:
+        assert delta[dev] >= len(BODY) if dev in chosen else delta[dev] < len(BODY) // 10, delta
+    print(json.dumps({"selected": sorted(chosen), "rx_interface_bytes": delta,
+                      "sha256": HASH, "elapsed_seconds": time.monotonic()-start}), flush=True)
+
+def client():
+    allowed = frozenset(ROUTES)
+    for path in ROUTES:
+        measured([path], allowed)
+    measured(ROUTES, allowed)
+    before = counters()
+    try:
+        get(*ROUTES[1], frozenset([ROUTES[0]]))
+        raise AssertionError("disallowed path opened")
+    except PermissionError:
+        pass
+    try:
+        # A stale authorized interface disappears: bind must fail, no default fallback.
+        get("nx-missing", ROUTES[0][1], frozenset([("nx-missing", ROUTES[0][1])]))
+        raise AssertionError("absent interface accepted")
+    except OSError as exc:
+        print("Expected missing interface bind failure:", exc, flush=True)
+    after = counters()
+    assert all(after[k] - v < len(BODY) // 10 for k,v in before.items()), (before, after)
+    print("PASS: two explicitly bound paths, bytes on selected interfaces, authorization and stale bind fail closed", flush=True)
+
+def main():
+    if os.geteuid() != 0:
+        raise SystemExit("root and CAP_NET_ADMIN required in isolated Linux test VM")
+    tag = uuid.uuid4().hex[:8]
+    a, b = "nxc"+tag, "nxs"+tag
+    created = []
+    origin = None
+    try:
+        for name in (a,b):
+            run("ip", "netns", "add", name)
+            created.append(name)
+            run("ip", "-n", name, "link", "set", "lo", "up")
+        for i, (base, dev) in enumerate((("192.0.2", "nx-a"), ("198.51.100", "nx-b"))):
+            va, vb = "na"+tag+str(i), "nb"+tag+str(i)
+            # Create both endpoints directly in owned namespaces, not host.
+            run("ip", "-n", a, "link", "add", va, "type", "veth", "peer", "name", vb, "netns", b)
+            for ns, old, new, host in ((a,va,dev,1), (b,vb,"srv-"+str(i),2)):
+                run("ip", "-n", ns, "link", "set", old, "name", new)
+                run("ip", "-n", ns, "addr", "add", f"{base}.{host}/24", "dev", new)
+                run("ip", "-n", ns, "link", "set", new, "up")
+        origin = subprocess.Popen(["ip","netns","exec",b,sys.executable,os.path.abspath(__file__),"--server"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        import select
+        assert select.select([origin.stdout], [], [], 8)[0], "origin timeout"
+        assert origin.stdout.readline().strip() == "READY", "origin failed"
+        subprocess.run(["ip","netns","exec",a,sys.executable,os.path.abspath(__file__),"--client"],
+                       check=True, timeout=60)
+    finally:
+        if origin is not None:
+            origin.terminate()
+            try:
+                origin.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                origin.kill()
+                origin.wait()
+        for name in reversed(created):
+            run("ip", "netns", "del", name)
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--server"]:
+        with ThreadingHTTPServer(("0.0.0.0", PORT), Origin) as server:
+            print("READY", flush=True)
+            server.serve_forever()
+    elif sys.argv[1:] == ["--client"]:
+        client()
+    elif not sys.argv[1:]:
+        main()
+    else:
+        raise SystemExit("unexpected arguments")
