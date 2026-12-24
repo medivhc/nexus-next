@@ -284,14 +284,14 @@ class Runner:
                   f"{t['cd']} 设置页下为未选中白底（#{c[0]:02X}{c[1]:02X}{c[2]:02X}）")
         self.shot("06-settings-light.png")
         # 设置页下半部（滚动后）：推送唤醒 / 分享链接 / 使用说明
-        self.d.shell("input swipe 360 950 360 350 300")
+        self.d.shell("input swipe 12 950 12 350 500")
         time.sleep(1.2)
         nodes = self.d.dump()
         cds = {n["cd"] for n in nodes}
         for m in ["r136_entry", "r166_entry", "help_button"]:
             check(m in cds, f"设置页包含 {m}")
         self.shot("07-settings-tools-light.png")
-        self.d.shell("input swipe 360 400 360 950 300")
+        self.d.shell("input swipe 12 400 12 950 500")
         time.sleep(0.8)
 
     def case_theme_dark(self):
