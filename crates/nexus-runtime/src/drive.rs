@@ -583,14 +583,15 @@ impl<T: Transport, S: System> Node<T, S> {
 
     fn drive_log(&self, name: &str) -> Result<DriveResponse, WireError> {
         let ws = self.ws(name)?;
-        let mut out = Vec::new();
-        let mut next = ws.head;
-        while let Some(h) = next {
-            let c = self.commit(h)?;
-            next = c.parents.first().copied();
-            out.push(DriveCommitInfo { commit: h.to_string(), message: c.message, device: c.device, time_ms: c.time_ms });
-        }
-        Ok(DriveResponse::Log(out))
+        let Some(head) = ws.head else { return Ok(DriveResponse::Log(Vec::new())) };
+        let commits = history::log(&|h| self.commit(*h).ok(), head).map_err(|error| match error {
+            history::LogError::Missing(h) => internal(format!("本机缺少提交 {}", h.short())),
+            history::LogError::TooLarge => err(ErrorCode::InvalidInput, "提交历史超过本次完整列表的容量上限"),
+            history::LogError::InvalidGraph => internal("提交历史图无效"),
+        })?;
+        Ok(DriveResponse::Log(commits.into_iter().map(|(h, c)| DriveCommitInfo {
+            commit: h.to_string(), message: c.message, device: c.device, time_ms: c.time_ms
+        }).collect()))
     }
 }
 

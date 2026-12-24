@@ -96,7 +96,7 @@ scenario! {
 
 scenario! {
     name: diverged_heads_are_reported_and_merged,
-    covers: "R50",
+    covers: "R50, R286",
     nodes: ["laptop", "anchor", "desktop"],
     real: yes,
     run: |w: World| async move {
@@ -139,6 +139,13 @@ scenario! {
         assert_eq!(cat("work:/shared.txt.conflict-laptop").await, "from laptop");
         let log = w.cli_ok("desktop", &["drive", "log", "work"]).await;
         assert!(log["commits"][0]["message"].as_str().unwrap().contains("合并"), "{log}");
+        let entries = log["commits"].as_array().unwrap();
+        assert_eq!(entries.len(), 4, "{log}");
+        assert_eq!(entries[0]["commit"], merged);
+        assert!(entries[1..3].iter().any(|e| e["commit"] == lap_commit), "{log}");
+        assert!(entries[1..3].iter().any(|e| e["commit"] == desk_commit), "{log}");
+        assert_eq!(entries[3]["message"], "base", "{log}");
+        assert_eq!(w.cli("desktop", &["drive", "status", "work", "--json"]).await.code, 0);
 
         // laptop 同步后快进到合并提交。
         let s = w.cli_ok("laptop", &["drive", "sync", "work"]).await;

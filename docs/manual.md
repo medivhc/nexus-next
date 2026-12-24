@@ -1167,7 +1167,7 @@ nexus drive ls work:/
 nexus drive status work                          # 还没提交的改动
 nexus drive commit work -m "整理目录"
 nexus drive cat work:/notes/hi.txt
-nexus drive log work
+nexus drive log work                        # 所有可达提交（合并双方）；容量超限明确失败
 ```
 
 ```sh
