@@ -6,9 +6,12 @@ use crate::connection_settings::{
 };
 use crate::connectivity::{SignedConnectivityConfig, TransitLimits};
 use crate::crypto::{PublicKey, SecretKey};
-use crate::enrollment::{EnrollmentQueue, EnrollmentRecord, RequestId, SignedEnrollmentRequest, SignedMembershipGrant};
+use crate::enrollment::{
+    EnrollmentQueue, EnrollmentRecord, RequestId, SignedEnrollmentDecision, SignedEnrollmentRequest,
+    SignedMembershipGrant,
+};
 use crate::roster::{SignedRoster, SignedRootRotation};
-use crate::NodeId;
+use crate::{NodeId, Timestamp};
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine;
@@ -479,7 +482,7 @@ struct MirrorTransitLocal {
 }
 
 #[allow(dead_code)]
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct MirrorOutgoing {
     request_id: RequestId,
     network_id: PublicKey,
@@ -492,7 +495,7 @@ struct MirrorOutgoing {
 }
 
 #[allow(dead_code)]
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct MirrorEnrollmentState {
     queue: EnrollmentQueue,
     discovery_url: Option<String>,
@@ -500,6 +503,57 @@ struct MirrorEnrollmentState {
     record_revision: u64,
     outgoing: Option<MirrorOutgoing>,
     membership_grant: Option<SignedMembershipGrant>,
+}
+
+// EnrollmentState::save 在兼容前缀后追加私有 auxiliary postcard 段（legacy 仍可只读前缀）；
+// 这里镜像其格式，允许“前缀 + 恰好一段合法 auxiliary”，拒绝其余任何尾随字节。
+#[allow(dead_code)]
+#[derive(Serialize, Deserialize, Default)]
+struct MirrorEnrollmentAuxiliary {
+    deliveries: BTreeMap<RequestId, MirrorEnrollmentDelivery>,
+    previous_providers: BTreeMap<String, Timestamp>,
+}
+
+#[allow(dead_code)]
+#[derive(Serialize, Deserialize)]
+struct MirrorEnrollmentDelivery {
+    provider: String,
+    decision: SignedEnrollmentDecision,
+    expires_at: Timestamp,
+    next_attempt_at: Timestamp,
+}
+
+fn validate_enrollment_bytes(bytes: &[u8]) -> Result<(), BackupError> {
+    let (_, rest) = postcard::take_from_bytes::<MirrorEnrollmentState>(bytes)
+        .map_err(|_| BackupError::InvalidPayload("enrollment decode"))?;
+    if !rest.is_empty() {
+        let (_, tail) = postcard::take_from_bytes::<MirrorEnrollmentAuxiliary>(rest)
+            .map_err(|_| BackupError::InvalidPayload("enrollment trailing"))?;
+        if !tail.is_empty() {
+            return Err(BackupError::InvalidPayload("enrollment trailing"));
+        }
+    }
+    Ok(())
+}
+
+// spec 仅定义 `app_route:<包名>` 未展开字符集；按 Android 应用包名常规补充：
+// 至少两个点分段，每段以 ASCII 字母开头，后续仅 ASCII 字母/数字/下划线。
+fn is_valid_android_package_name(name: &str) -> bool {
+    let mut segments = 0usize;
+    for segment in name.split('.') {
+        let mut bytes = segment.bytes();
+        let Some(first) = bytes.next() else {
+            return false;
+        };
+        if !first.is_ascii_alphabetic() {
+            return false;
+        }
+        if !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return false;
+        }
+        segments += 1;
+    }
+    segments >= 2
 }
 
 fn is_lower_uuid(s: &str) -> bool {
@@ -674,7 +728,8 @@ fn validate_payload_struct(payload: &BackupPayload) -> Result<(), BackupError> {
     }
     if let Some(bytes) = payload.identity.files.get("roster.bin") {
         let roster = SignedRoster::decode_stored(bytes).ok_or(BackupError::InvalidPayload("roster decode"))?;
-        let trusted = root_pub.unwrap_or(roster.roster.root);
+        // 不接受 roster 内嵌 root 自签锚定：必须由备份内的 root_pub.bin 明确锚定。
+        let trusted = root_pub.ok_or(BackupError::InvalidPayload("roster without root_pub"))?;
         if roster.roster.root != trusted || roster.verify(&trusted).is_err() {
             return Err(BackupError::InvalidPayload("roster verify"));
         }
@@ -690,8 +745,7 @@ fn validate_payload_struct(payload: &BackupPayload) -> Result<(), BackupError> {
         }
     }
     if let Some(bytes) = payload.identity.files.get("enrollment-v1.bin") {
-        postcard::take_from_bytes::<MirrorEnrollmentState>(bytes)
-            .map_err(|_| BackupError::InvalidPayload("enrollment decode"))?;
+        validate_enrollment_bytes(bytes)?;
     }
 
     for key in payload.connection.files.keys() {
@@ -758,7 +812,7 @@ fn validate_payload_struct(payload: &BackupPayload) -> Result<(), BackupError> {
     for (key, value) in &settings.vpn_prefs {
         let allowed = key == "app_route_peer_names"
             || key == "socks5_upstreams"
-            || (key.starts_with("app_route:") && key.len() > "app_route:".len());
+            || key.strip_prefix("app_route:").is_some_and(is_valid_android_package_name);
         if !allowed || key.chars().count() > 256 || key.chars().any(char::is_control) {
             return Err(BackupError::InvalidPayload("vpn_prefs key"));
         }
@@ -1003,6 +1057,114 @@ mod tests {
         let mut bad = payload.clone();
         bad["app_settings"]["vpn_prefs"] = serde_json::json!({"unknown":"x"});
         assert!(matches!(validate_payload(&serde_json::to_vec(&bad).unwrap()), Err(BackupError::InvalidPayload(_))));
+    }
+
+    #[test]
+    fn payload_enrollment_rejects_trailing_bytes() {
+        let prefix = postcard::to_allocvec(&MirrorEnrollmentState {
+            queue: EnrollmentQueue::default(),
+            discovery_url: None,
+            pinned_ca_sha256: None,
+            record_revision: 0,
+            outgoing: None,
+            membership_grant: None,
+        })
+        .unwrap();
+        let auxiliary = postcard::to_allocvec(&MirrorEnrollmentAuxiliary::default()).unwrap();
+        // 当前 runtime 保存格式：兼容前缀 + 恰好一段 auxiliary。
+        let mut current = prefix.clone();
+        current.extend_from_slice(&auxiliary);
+        let mut payload = minimal_payload();
+        payload["identity"]["files"]["enrollment-v1.bin"] = serde_json::json!(b64_encode(&current));
+        assert!(validate_payload(&serde_json::to_vec(&payload).unwrap()).is_ok());
+        // 旧版仅前缀仍可解析。
+        payload["identity"]["files"]["enrollment-v1.bin"] = serde_json::json!(b64_encode(&prefix));
+        assert!(validate_payload(&serde_json::to_vec(&payload).unwrap()).is_ok());
+        // 合法 enrollment 后追加任意字节必须拒绝。
+        let mut trailing = current.clone();
+        trailing.push(0);
+        payload["identity"]["files"]["enrollment-v1.bin"] = serde_json::json!(b64_encode(&trailing));
+        assert_eq!(
+            validate_payload(&serde_json::to_vec(&payload).unwrap()),
+            Err(BackupError::InvalidPayload("enrollment trailing"))
+        );
+        payload["identity"]["files"]["enrollment-v1.bin"] = serde_json::json!(b64_encode(&prefix));
+        let mut prefix_trailing = prefix.clone();
+        prefix_trailing.push(0);
+        payload["identity"]["files"]["enrollment-v1.bin"] = serde_json::json!(b64_encode(&prefix_trailing));
+        assert_eq!(
+            validate_payload(&serde_json::to_vec(&payload).unwrap()),
+            Err(BackupError::InvalidPayload("enrollment trailing"))
+        );
+    }
+
+    #[test]
+    fn payload_roster_requires_root_pub() {
+        use crate::roster::{Device, DeviceRole, Roster};
+        let root = SecretKey::from_seed([5u8; 32]);
+        let device_pub = SecretKey::from_seed([3u8; 32]).public();
+        let roster = Roster {
+            root: root.public(),
+            version: 1,
+            devices: vec![Device { node_id: NodeId(device_pub.0), name: "phone".into(), role: DeviceRole::Member, added_at: Timestamp(1) }],
+            revoked_agents: vec![],
+            web_keys: vec![],
+            anchor: None,
+        }.sign(&root);
+        let roster_bytes = postcard::to_allocvec(&roster).unwrap();
+        let mut payload = minimal_payload();
+        payload["identity"]["files"]["roster.bin"] = serde_json::json!(b64_encode(&roster_bytes));
+        // 同时移除 root_pub 与 root_key，只剩 roster 内嵌 root；旧逻辑会自签通过，必须拒绝。
+        payload["identity"]["files"].as_object_mut().unwrap().remove("root_pub.bin");
+        payload["identity"]["files"].as_object_mut().unwrap().remove("root_key.bin");
+        assert_eq!(
+            validate_payload(&serde_json::to_vec(&payload).unwrap()),
+            Err(BackupError::InvalidPayload("roster without root_pub"))
+        );
+        // 即使 roster 由任意攻击者 root 自洽签名，缺 root_pub 同样拒绝。
+        let other = SecretKey::from_seed([6u8; 32]);
+        let evil = Roster {
+            root: other.public(),
+            version: 1,
+            devices: vec![Device { node_id: NodeId(device_pub.0), name: "phone".into(), role: DeviceRole::Member, added_at: Timestamp(1) }],
+            revoked_agents: vec![],
+            web_keys: vec![],
+            anchor: None,
+        }.sign(&other);
+        payload["identity"]["files"]["roster.bin"] = serde_json::json!(b64_encode(&postcard::to_allocvec(&evil).unwrap()));
+        assert_eq!(
+            validate_payload(&serde_json::to_vec(&payload).unwrap()),
+            Err(BackupError::InvalidPayload("roster without root_pub"))
+        );
+    }
+
+    #[test]
+    fn payload_app_route_keys_validate_android_package() {
+        let mut payload = minimal_payload();
+        payload["app_settings"]["vpn_prefs"] = serde_json::json!({
+            "app_route:com.example.app": "exit:home",
+            "app_route_peer_names": "home=家中",
+            "socks5_upstreams": "socks5:127.0.0.1:9050"
+        });
+        assert!(validate_payload(&serde_json::to_vec(&payload).unwrap()).is_ok());
+        for bad in [
+            "app_route:../x",
+            "app_route:bad pkg",
+            "app_route:com..app",
+            "app_route:.com.app",
+            "app_route:com.app.",
+            "app_route:1com.app",
+            "app_route:com.app-x",
+            "app_route:com/app",
+            "app_route:single",
+        ] {
+            payload["app_settings"]["vpn_prefs"] = serde_json::json!({ bad: "direct" });
+            assert_eq!(
+                validate_payload(&serde_json::to_vec(&payload).unwrap()),
+                Err(BackupError::InvalidPayload("vpn_prefs key")),
+                "应拒绝包名键 {bad}"
+            );
+        }
     }
 
     #[test]
