@@ -11,3 +11,12 @@
   - Given 当前路径相对最优 gap ≥max(200ms, 当前 RTT 的 50%) 且连续两个选择周期；Then 可逃逸驻留切换；Given 当前路径从候选消失/黑洞；Then 立即回退，不受驻留/预算阻挡；真实双中继杀/黑洞当前路径 10s 内接管原流不断。
 - **F293-3 切换诊断**
   - Given 任一实际切换（初始、严重劣化、层级提升、同档迟滞、转接数据面升级、路径消失）；When 写 `path.selected` diag；Then 事件带 `rtt_ms` 与非空 `reason`。
+
+## R294 online 判定一致性（G2）
+
+- **F294-1 自适应探针超时**
+  - Given 历史 RTT EWMA 为 None/100ms/1s/2s/5s/20s；When 计算 peer 探针超时；Then 为 `clamp(4×EWMA,5s,20s)`（5s/5s/5s/8s/20s/20s），成功样本更新 EWMA。
+- **F294-2 degraded 状态与 doctor/ls 区分**
+  - Given 有选中路径且近 X（30s）秒 rx 字节增长；When 探针超时；Then 进入 degraded（`online=true, degraded=true`）不翻离线，连续 ≥3 次失败才 offline；`ls`/`status`/`doctor` 与 JSON 分别显示「在线」「在线但慢」「离线」。
+- **F294-3 6s RTT 不横跳与真死有界离线**
+  - Given 6s RTT peer 在自适应超时内响应或探针超时但选中路径仍有 rx 增长；Then 不横跳判离线；Given 连续 3 次失败或路径无增长；Then 有界判离线；「selected 活跃而 online 恒 0」在状态机与运行时列表断言不可复现。

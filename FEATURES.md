@@ -1514,3 +1514,7 @@
 - 状态：已实现（vendor iroh 路径选择器改动 + 真实中继接管回归；本地单测/回环回归 PASS，真机/现网 `NOT_RUN`。见 [需求与验收](docs/feature-points/relay-rootfix-gaps.md#r293-路径选择驻留与切换预算g1)）
 - 同档切换改相对迟滞：收益 ≥max(20ms, 当前 RTT 20%) 且连续 3 个样本；驻留 60s；`switched_at` 无记录按刚切换处理；每 peer 滚动 6 次/10 分钟切换预算。
 - 严重劣化逃逸 gap ≥max(200ms, 当前 50%) 且连续两周期；当前路径消失/黑洞立即回退（≤10s），不受驻留/预算阻挡；`path.selected` diag 带 `rtt_ms` 与切换原因。
+
+### R294 online 判定一致性（G2）
+- 状态：已实现（运行时探针健康状态机 + CLI/doctor 渲染；单测与运行时缓存测试 PASS，真机 `NOT_RUN`。见 [需求与验收](docs/feature-points/relay-rootfix-gaps.md#r294-online-判定一致性g2)）
+- peer 探针超时按历史 RTT EWMA 缩放 `clamp(4×EWMA,5s,20s)`；选中路径存在且近 30s rx 增长时，探针超时只记 degraded（在线但慢），连续 ≥3 次失败才离线；`ls`/`status`/`doctor` 与 JSON 区分在线、在线但慢（`degraded`）、离线，并记 `peer.degraded` 事件。

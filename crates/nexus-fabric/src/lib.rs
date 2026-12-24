@@ -218,6 +218,11 @@ pub trait Transport {
         let _ = peer;
         false
     }
+    /// R294：到 `node` 的当前选中路径已接收字节数（没有活跃选中路径时 None）。
+    /// 运行时在 peer 探针超时时用它判断「选中路径仍活跃、rx 在增长」的 degraded 状态。
+    fn peer_rx_bytes(&self, _node: NodeId) -> Option<u64> {
+        None
+    }
     /// 到 `node` 的连接现在的路径（M5.1）。没有连接时为空；不区分路径的传输（仿真）给出一条。
     fn paths(&self, node: NodeId) -> Vec<nexus_wire::PathInfo> {
         let _ = node;

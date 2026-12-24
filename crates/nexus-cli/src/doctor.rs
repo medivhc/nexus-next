@@ -362,11 +362,23 @@ pub fn evaluate(snap: &DoctorSnapshot) -> DoctorReport {
             } else {
                 for peer in &peers {
                     if peer.report.online {
-                        let detail = match peer.report.rtt_ms {
-                            Some(ms) => format!("设备 {} 在线（往返 {ms} ms）", peer.report.name),
-                            None => format!("设备 {} 在线", peer.report.name),
-                        };
-                        checks.push(CheckItem::ok(format!("device:{}", peer.report.name), detail));
+                        if peer.report.degraded {
+                            let detail = match peer.report.rtt_ms {
+                                Some(ms) => format!("设备 {} 在线但慢（往返 {ms} ms，探针超时但选中路径仍有流量增长）", peer.report.name),
+                                None => format!("设备 {} 在线但慢（探针超时但选中路径仍有流量增长）", peer.report.name),
+                            };
+                            checks.push(CheckItem::warn(
+                                format!("device:{}", peer.report.name),
+                                detail,
+                                format!("网络较慢但连接仍在传输；持续观察或检查 {} 的链路质量", peer.report.name),
+                            ));
+                        } else {
+                            let detail = match peer.report.rtt_ms {
+                                Some(ms) => format!("设备 {} 在线（往返 {ms} ms）", peer.report.name),
+                                None => format!("设备 {} 在线", peer.report.name),
+                            };
+                            checks.push(CheckItem::ok(format!("device:{}", peer.report.name), detail));
+                        }
                         online_peers.push(peer);
                     } else {
                         checks.push(CheckItem::fail(
@@ -1051,6 +1063,7 @@ mod tests {
             role: joined.then_some(DeviceRole::Member),
             profile: None,
             last_seen: None,
+            degraded: false,
         }
     }
 
@@ -1736,6 +1749,23 @@ mod tests {
         assert!(off_no_own.contains("公共后备中继已关闭，且没有自建中继：中继已禁用"));
         let android = nexus_core_proto::connectivity::relay_fallback_notice(true, true, 4, "android", false, false, false);
         assert!(android.contains("公共中继后备") && !android.contains("--public-relay-fallback"));
+    }
+
+
+    // covers: R294 F294-2
+    #[test]
+    fn r294_doctor_reports_degraded_peer_as_slow_online() {
+        let mut snap = healthy_snapshot();
+        if let Some(Ok(entries)) = snap.list.as_mut() {
+            let peer = entries.iter_mut().find(|e| !e.is_self).unwrap();
+            peer.report.degraded = true;
+            peer.report.rtt_ms = Some(6_000);
+        }
+        let report = evaluate(&snap);
+        let device = report.checks.iter().find(|c| c.name == "device:home").expect("device:home check");
+        assert_eq!(device.status, CheckStatus::Warn, "{device:?}");
+        assert!(device.detail.contains("在线但慢"), "{device:?}");
+        assert!(!device.detail.contains("离线"), "{device:?}");
     }
 
 }

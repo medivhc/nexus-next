@@ -282,3 +282,4 @@
 | R284 | Workspace 远端只读发现 | 已实现（待验证） | 用户需求：入网后列出工作区 | `feat/drive-discovery` | CLI 场景已编写，仿真与真实 `NOT_RUN`。[验收](feature-points/drive-discovery.md) |
 | R286 | Drive 完整提交祖先历史（只读，容量有界，无协议改动） | 候选实现 | 从 #199 R214 独立拆分 | `fix/drive-full-history-r286` | 纯逻辑及既有真实/仿真场景新增断言，待 CI。[验收](feature-points/drive-full-history.md) |
 | R293 | 路径选择驻留与切换预算（G1）：同档相对迟滞 max(20ms,20%) 持续样本、驻留 60s、切换预算 ≤6/10min、严重劣化 max(200ms,50%) 两周期、消失立即回退、path.selected 带 rtt_ms/原因 | 已实现（真机/现网 NOT_RUN） | 全节点取证 G1 | 本 run gap-fix | vendor iroh selector 单测（含 300↔900 交替 10 分钟 ≤6 次）与双中继原流接管回归 PASS；真机 `NOT_RUN`。[验收](feature-points/relay-rootfix-gaps.md#r293-路径选择驻留与切换预算g1) |
+| R294 | online 判定一致性（G2）：peer 探针超时 clamp(4×EWMA,5s,20s)，选中路径+rx 增长时超时记 degraded≤2 次、≥3 次离线，doctor/ls/JSON 区分在线/在线但慢/离线 | 已实现（真机 NOT_RUN） | 全节点取证 G2 | 本 run gap-fix | peer_health 状态机单测、runtime 缓存断言与 CLI/doctor 渲染测试 PASS；真机 `NOT_RUN`。[验收](feature-points/relay-rootfix-gaps.md#r294-online-判定一致性g2) |

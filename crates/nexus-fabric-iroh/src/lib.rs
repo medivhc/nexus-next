@@ -1775,6 +1775,16 @@ impl Transport for IrohTransport {
         events
     }
 
+    fn peer_rx_bytes(&self, node: NodeId) -> Option<u64> {
+        let cached = self.conns.borrow().get(&node).cloned()?;
+        if cached.conn.close_reason().is_some() {
+            return None;
+        }
+        let paths = cached.conn.paths();
+        let selected = paths.iter().find(|p| p.is_selected())?;
+        Some(selected.stats().udp_rx.bytes)
+    }
+
     fn active_peers(&self) -> Vec<(NodeId, &'static str, Option<u32>)> {
         let conns: Vec<(NodeId, IrohConnection)> =
             self.conns.borrow().iter().filter(|(_, c)| c.conn.close_reason().is_none()).map(|(n, c)| (*n, c.conn.clone())).collect();

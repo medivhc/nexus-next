@@ -283,6 +283,7 @@ mod tests {
                 role: Some(DeviceRole::Member),
                 profile: None,
                 last_seen: last_seen.map(Timestamp),
+                degraded: false,
             },
             is_self,
         }
