@@ -38,7 +38,30 @@ public final class ConnectionSettingsTest {
         setterDuplicateCandidates();
         effectiveCombinations();
         invalidJsonReasons();
+        restorePresetCandidates();
         System.out.println("ConnectionSettingsTest OK");
+    }
+
+    private static void restorePresetCandidates() throws Exception {
+        ConnectionSettings edited = ConnectionSettings.of(true,
+            Arrays.asList("https://custom.example"), false, new ArrayList<String>());
+        ConnectionSettings restored = edited.withPresetCandidates();
+        check(restored.getRelayCandidates().equals(Arrays.asList(ConnectionSettings.DEFAULT_RELAY)), "恢复预置中继");
+        check(restored.getRendezvousCandidates().equals(Arrays.asList(
+            ConnectionSettings.DEFAULT_RENDEZVOUS_1, ConnectionSettings.DEFAULT_RENDEZVOUS_2)), "恢复预置碰头");
+        check(restored.relayPublicFallback(), "恢复预置保留公共中继后备开关");
+        check(!restored.rendezvousPublicFallback(), "恢复预置保留公共碰头后备开关");
+        check(edited.getRelayCandidates().equals(Arrays.asList("https://custom.example")), "原编辑对象不变");
+        String src = new String(java.nio.file.Files.readAllBytes(
+            java.nio.file.Paths.get("android/src/link/bewith/nexus/RelayPickerActivity.java")),
+            java.nio.charset.StandardCharsets.UTF_8);
+        int marker = src.indexOf("r285_restore_presets");
+        check(marker >= 0, "存在恢复预置候选入口");
+        int handlerEnd = src.indexOf("content.addView(restorePresets)", marker);
+        check(handlerEnd > marker, "恢复预置候选 handler 完整");
+        String handler = src.substring(marker, handlerEnd);
+        check(handler.contains("working.withPresetCandidates()"), "恢复预置候选填入 working");
+        check(!handler.contains("ConnectionStore.save"), "恢复预置候选不得自动保存");
     }
 
     private static void defaultsAndRoundTrip() {

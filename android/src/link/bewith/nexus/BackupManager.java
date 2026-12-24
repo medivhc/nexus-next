@@ -139,6 +139,38 @@ final class BackupManager {
         currentSelection(context, activeDataDir);
     }
 
+    private static NetworkProfiles.Selection requireExportIdentity(Context context, File activeDataDir)
+            throws BackupException {
+        checkPreconditions(context, activeDataDir);
+        NetworkProfiles.Selection selection = currentSelection(context, activeDataDir);
+        File deviceKey = new File(selection.dataDir.toFile(), "device_key.bin");
+        if (!deviceKey.isFile() || deviceKey.length() != 32) {
+            throw error("not_initialized", NOT_INITIALIZED_MESSAGE);
+        }
+        return selection;
+    }
+
+    /** 在 SAF 文件选择器之前完成导出前置检查（R286 产品修复）。 */
+    static void preflightExport(Context context, File activeDataDir) throws BackupException {
+        requireExportIdentity(context, activeDataDir);
+    }
+
+    /** 导出失败时 best-effort 清理已创建目标，避免留下 0 字节 .nxbak。 */
+    static void discardFailedExport(Context context, Uri destination) {
+        if (context == null || destination == null) return;
+        final ContentResolver resolver = context.getContentResolver();
+        BackupRules.discardFailedExport(new BackupRules.ExportDestination() {
+            @Override public boolean delete() {
+                return resolver.delete(destination, null, null) > 0;
+            }
+            @Override public void truncate() throws IOException {
+                try (OutputStream out = resolver.openOutputStream(destination, "wt")) {
+                    if (out == null) throw new IOException("无法打开目标文件");
+                }
+            }
+        });
+    }
+
     private static Path workDir(Context context) throws BackupException {
         Path dir = context.getFilesDir().toPath().resolve(BackupTransaction.WORK_DIR);
         try {
@@ -314,14 +346,11 @@ final class BackupManager {
         byte[] passwordBytes = encodePassword(password);
         Path cipherFile = null;
         byte[] payloadBytes = null;
+        boolean completed = false;
         try {
-            checkPreconditions(context, activeDataDir);
-            NetworkProfiles.Selection selection = currentSelection(context, activeDataDir);
+            NetworkProfiles.Selection selection = requireExportIdentity(context, activeDataDir);
             File dataDir = selection.dataDir.toFile();
             File deviceKey = new File(dataDir, "device_key.bin");
-            if (!deviceKey.isFile() || deviceKey.length() != 32) {
-                throw error("not_initialized", NOT_INITIALIZED_MESSAGE);
-            }
             Map<String, Object> root = new LinkedHashMap<>();
             root.put("format", "nexus-backup-payload");
             root.put("version", 1L);
@@ -420,17 +449,17 @@ final class BackupManager {
                 while ((n = in.read(buf)) >= 0) out.write(buf, 0, n);
                 out.flush();
             } catch (IOException e) {
-                // S17: best-effort 清理残留在 SAF 目标的 ciphertext；绝不含明文。
-                try { resolver.delete(destination, null, null); } catch (RuntimeException ignored) { }
-                try (OutputStream truncate = resolver.openOutputStream(destination, "wt")) { }
-                catch (IOException | RuntimeException ignored) { }
                 throw error("io", "读取或写入备份失败：" + (e.getMessage() == null ? "写入备份失败" : e.getMessage()));
             }
+            completed = true;
         } catch (BackupException e) {
             throw e;
         } catch (IOException e) {
             throw error("io", "读取或写入备份失败：读取文件失败");
+        } catch (RuntimeException e) {
+            throw error("io", "读取或写入备份失败：写入备份失败");
         } finally {
+            if (!completed) discardFailedExport(context, destination);
             if (payloadBytes != null) Arrays.fill(payloadBytes, (byte) 0);
             Arrays.fill(passwordBytes, (byte) 0);
             if (cipherFile != null) try { Files.deleteIfExists(cipherFile); } catch (IOException ignored) { }

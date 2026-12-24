@@ -19,8 +19,8 @@
 - **F287-4 发布表单主机字段、非回环风险确认、列表/撤销 host 显示与旧默认行为**
   - Given 浏览器打开管理页「设备与服务」；When 查看「发布本机服务」表单；Then 存在可访问名 `目标主机` 的文本输入初值 `127.0.0.1`；填 `fixture-web`/`8081`/HTTP 预览并确认时请求省略 `host`，预览仍 `fixture-web → 127.0.0.1:8081（HTTP）`，空态文案 `本机暂无可取消发布的 HTTP/TCP 服务。`；填 `192.168.1.20` 预览显示 `fixture-web → 192.168.1.20:8081（HTTP）` 与非回环完整风险文案，确认请求含 `"host":"192.168.1.20"`，列表/取消确认显示地址；非法输入在预览前 `role="alert"` 显示固定文案且请求数为 0；IPv6 `::1` 显示 `[::1]:8081`。
   - 覆盖：`apps/nexus-management/tests/ui.test.mjs`（`covers: R287 F287-4 F287-5`；本地无 Chromium/node_modules，实际运行 `NOT_RUN`，不冒充通过）。
-- **F287-5 无线调试 ADB 配对/连接两步引导文案**
-  - Given 本机名 `phone`；When 查看 ADB 引导段；Then 可见区分两步：配对包含 `nexus connect phone/adb-pair --listen 127.0.0.1:15556`、`adb pair 127.0.0.1:15556` 并说明配对端口只监听局域网地址/目标主机须填对话框局域网 IP；连接包含 `nexus connect phone/adb --listen 127.0.0.1:15555`、`adb connect 127.0.0.1:15555` 并说明连接端口可用 `127.0.0.1`（也可填局域网 IP）；保留调试风险与端口变化需重新发布提示。
+- **F287-5 无线调试 ADB 配对/连接两步引导文案（字段级）**
+  - Given 本机名 `phone`；When 查看 ADB 引导段；Then 可见区分两步：配对写明服务名 `adb-pair`、目标主机填手机对话框显示的局域网 IP（只填 IP，不带 `:端口`）、本机端口填对话框里的配对端口、协议从默认 HTTP 改为 TCP，并给出 `nexus connect phone/adb-pair --listen 127.0.0.1:15556` 与 `adb pair 127.0.0.1:15556`；连接写明服务名 `adb`、目标主机保持 `127.0.0.1`（也可填局域网 IP）、本机端口填「无线调试」主页面显示的端口、协议同样选 TCP，并给出 `nexus connect phone/adb --listen 127.0.0.1:15555` 与 `adb connect 127.0.0.1:15555`；明确调试完成后在下方「已登记的本机服务」取消发布 `adb-pair` 与 `adb`；保留调试风险与端口变化需重新发布提示。
   - 覆盖：`apps/nexus-management/tests/ui.test.mjs`（`NOT_RUN` 同 UI 环境说明）。
 
 ## 环境标记

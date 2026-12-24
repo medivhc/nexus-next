@@ -377,6 +377,13 @@ test("browses a device, reads only its observed flow, and probes on explicit req
     await publisher.getByText(/nexus connect phone\/adb --listen 127\.0\.0\.1:15555/).waitFor();
     await publisher.getByText(/adb connect 127\.0\.0\.1:15555/).waitFor();
     await publisher.getByText(/配对端口只监听局域网地址/).waitFor();
+    await publisher.getByText(/目标主机填该对话框显示的局域网 IP（只填 IP，不要带 :端口）/).waitFor();
+    await publisher.getByText(/本机端口填对话框里的配对端口/).waitFor();
+    await publisher.getByText(/协议从默认 HTTP 改为 TCP/).waitFor();
+    await publisher.getByText(/目标主机保持 127\.0\.0\.1/).waitFor();
+    await publisher.getByText(/本机端口填「无线调试」主页面显示的端口/).waitFor();
+    await publisher.getByText(/协议同样选 TCP/).waitFor();
+    await publisher.getByText(/配对\/调试完成后，请在下方「已登记的本机服务」取消发布/).waitFor();
     await publisher.getByText(/发布 ADB 端口意味着获授权设备可以调试本机/).waitFor();
     await publisher.getByText(/无线调试端口每次重新开启都会变化，端口变化后需要重新发布/).waitFor();
     assert.equal(await publisher.getByRole("textbox", { name: "目标主机" }).inputValue(), "127.0.0.1");

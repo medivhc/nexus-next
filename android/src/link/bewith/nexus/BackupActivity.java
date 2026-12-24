@@ -41,12 +41,31 @@ public final class BackupActivity extends Activity {
     private EditText importPassword;
     private TextView status;
     private TextView error;
+    private TextView vpnStatus;
+    private Button stopVpnButton;
     private Button exportButton;
     private Button importButton;
     private char[] pendingPassword;
     private Uri pendingUri;
     private BackupInspection pendingInspection;
     private boolean blocked;
+    private int vpnPollCount;
+    private final Runnable vpnPoll = new Runnable() {
+        @Override public void run() {
+            if (isFinishing() || isDestroyed()) return;
+            refreshVpnStatus();
+            if (NexusVpnService.backupRuntimeStopped()) {
+                stopVpnButton.setEnabled(true);
+                return;
+            }
+            if (++vpnPollCount >= 80) {
+                vpnStatus.setText("VPN 状态：未在 20 秒内停止，请回到首页关闭 VPN 后重试。");
+                stopVpnButton.setEnabled(true);
+                return;
+            }
+            main.postDelayed(this, 250);
+        }
+    };
 
     @Override
     protected void onCreate(Bundle state) {
@@ -97,6 +116,32 @@ public final class BackupActivity extends Activity {
             return;
         }
 
+        TextView vpnHint = new TextView(this);
+        vpnHint.setText(BackupRules.VPN_STOP_HINT);
+        vpnHint.setTextColor(0xFFBA1A1A);
+        vpnHint.setContentDescription("r286_vpn_hint");
+        content.addView(vpnHint);
+        vpnStatus = new TextView(this);
+        vpnStatus.setTextColor(0xFF171C1F);
+        vpnStatus.setContentDescription("r286_vpn_status");
+        content.addView(vpnStatus);
+        stopVpnButton = new Button(this);
+        stopVpnButton.setText("停止 VPN");
+        stopVpnButton.setContentDescription("r286_stop_vpn");
+        stopVpnButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                stopVpnButton.setEnabled(false);
+                vpnStatus.setText("VPN 状态：正在停止，请稍候。");
+                startService(new Intent(BackupActivity.this, NexusVpnService.class)
+                    .setAction(NexusVpnService.ACTION_STOP));
+                vpnPollCount = 0;
+                main.removeCallbacks(vpnPoll);
+                main.postDelayed(vpnPoll, 250);
+            }
+        });
+        content.addView(stopVpnButton);
+        refreshVpnStatus();
+
         TextView exportTitle = new TextView(this);
         exportTitle.setText("导出加密备份");
         exportTitle.setTextSize(16);
@@ -138,6 +183,20 @@ public final class BackupActivity extends Activity {
         status.setContentDescription("r286_backup_status");
         content.addView(status);
         setContentView(scroll);
+    }
+
+    private void refreshVpnStatus() {
+        if (vpnStatus == null || stopVpnButton == null) return;
+        boolean running = NexusVpnService.isVpnRunning();
+        boolean stopped = NexusVpnService.backupRuntimeStopped();
+        vpnStatus.setText(BackupRules.vpnStatusText(running, stopped));
+        stopVpnButton.setVisibility(stopped ? View.GONE : View.VISIBLE);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        refreshVpnStatus();
     }
 
     private EditText passwordField(String hint, String desc) {
@@ -190,18 +249,57 @@ public final class BackupActivity extends Activity {
             BackupManager.encodePassword(first);
             clearPending();
             pendingPassword = first;
+            final char[] password = pendingPassword;
             first = null;
+            // R286 产品修复：VPN/核心已停、已初始化、无 pending、恢复状态检查必须在 SAF 选择器之前完成。
+            exportButton.setEnabled(false);
+            status.setText("正在检查导出条件…");
+            worker.execute(new Runnable() {
+                @Override public void run() {
+                    BackupException failure = null;
+                    try {
+                        BackupManager.preflightExport(BackupActivity.this, activeDataDir());
+                    } catch (BackupException e) {
+                        failure = e;
+                    } catch (IOException | RuntimeException e) {
+                        failure = new BackupException("io", "读取或写入备份失败：无法确认当前网络");
+                    }
+                    final BackupException err = failure;
+                    main.post(new Runnable() {
+                        @Override public void run() {
+                            if (isFinishing() || isDestroyed()) return;
+                            exportButton.setEnabled(true);
+                            status.setText("");
+                            if (err != null) {
+                                clearPending();
+                                showError(err);
+                                return;
+                            }
+                            if (pendingPassword != password) return;
+                            launchExportPicker();
+                        }
+                    });
+                }
+            });
+        } catch (BackupException e) {
+            showError(e);
+        } finally {
+            if (first != null) Arrays.fill(first, '\0');
+            Arrays.fill(second, '\0');
+        }
+    }
+
+    private void launchExportPicker() {
+        try {
             Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT)
                 .addCategory(Intent.CATEGORY_OPENABLE)
                 .setType("application/octet-stream")
                 .putExtra(Intent.EXTRA_TITLE,
                     "nexus-backup-" + new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date()) + ".nxbak");
             startActivityForResult(intent, REQ_EXPORT);
-        } catch (BackupException e) {
-            showError(e);
-        } finally {
-            if (first != null) Arrays.fill(first, '\0');
-            Arrays.fill(second, '\0');
+        } catch (RuntimeException e) {
+            clearPending();
+            showError("io", "无法打开系统文件选择器。");
         }
     }
 
@@ -253,8 +351,10 @@ public final class BackupActivity extends Activity {
                     BackupManager.exportTo(BackupActivity.this, activeDataDir(), uri, password);
                 } catch (BackupException e) {
                     errorMessage = e.message;
+                    BackupManager.discardFailedExport(BackupActivity.this, uri);
                 } catch (IOException | RuntimeException e) {
                     errorMessage = "读取或写入备份失败：无法确认当前网络";
+                    BackupManager.discardFailedExport(BackupActivity.this, uri);
                 } finally {
                     if (password != null) Arrays.fill(password, '\0');
                 }
@@ -268,8 +368,11 @@ public final class BackupActivity extends Activity {
                             showError("io", message);
                         } else {
                             clearError();
-                            status.setText("加密备份已导出。");
-                            Toast.makeText(BackupActivity.this, "加密备份已导出。", Toast.LENGTH_SHORT).show();
+                            String fileName = uri.getLastPathSegment();
+                            String shown = BackupRules.EXPORT_SUCCESS_MESSAGE
+                                + (fileName == null || fileName.isEmpty() ? "" : "\n文件：" + fileName);
+                            status.setText(shown);
+                            Toast.makeText(BackupActivity.this, BackupRules.EXPORT_SUCCESS_MESSAGE, Toast.LENGTH_LONG).show();
                             setResult(RESULT_OK);
                         }
                     }
@@ -379,8 +482,8 @@ public final class BackupActivity extends Activity {
                             showError("io", message);
                         } else {
                             clearError();
-                            status.setText("导入完成。请手动重新启动 VPN；其他 profile 未改变。");
-                            Toast.makeText(BackupActivity.this, "导入完成，请手动启动 VPN。", Toast.LENGTH_LONG).show();
+                            status.setText(BackupRules.IMPORT_SUCCESS_MESSAGE);
+                            Toast.makeText(BackupActivity.this, BackupRules.IMPORT_SUCCESS_MESSAGE, Toast.LENGTH_LONG).show();
                             setResult(RESULT_OK);
                         }
                     }
@@ -391,6 +494,7 @@ public final class BackupActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        main.removeCallbacks(vpnPoll);
         clearPending();
         worker.shutdownNow();
         super.onDestroy();

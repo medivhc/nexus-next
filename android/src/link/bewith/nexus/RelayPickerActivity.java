@@ -143,6 +143,18 @@ public final class RelayPickerActivity extends Activity {
         errorText = text("", 13, true, COLOR_ERROR);
         errorText.setVisibility(View.GONE);
         content.addView(errorText);
+        Button restorePresets = flatButton("恢复预置候选");
+        restorePresets.setContentDescription("r285_restore_presets");
+        restorePresets.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                // 只填入表单默认候选，不自动保存；用户点「保存并应用」才落盘生效。
+                working = working.withPresetCandidates();
+                errorText.setVisibility(View.GONE);
+                render();
+                Toast.makeText(RelayPickerActivity.this, "已填入预置候选，点击「保存并应用」后生效", Toast.LENGTH_SHORT).show();
+            }
+        });
+        content.addView(restorePresets);
 
         // 中继区
         content.addView(text("中继候选", 16, true, COLOR_TEXT));

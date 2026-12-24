@@ -12,6 +12,16 @@
 > 0.6.12 本身没有备份功能，无法在卸载前导出备份。只有装上了第一个固定签名版本之后，后续由同一发布密钥
 > 签名的版本才能覆盖安装；R286 的身份与配置加密备份也只能从包含 R286 的版本开始创建。
 > **不得宣称“换成固定签名后可直接覆盖升级”。**
+>
+> **首个固定签名版版本号（强制）**：发布前必须先把 `Cargo.toml` 的 `[workspace.package] version` 递增为新的版本号
+> （例如从当前基线 `0.6.12` 递增到 `0.6.13`），再推送与该版本一致的 tag（如 `v0.6.13`）。
+> **不得重发、复用或重打 `v0.6.12` / tag `v0.6.12`**：同名同版本号会让用户无法分辨自己装的是旧 debug 版还是
+> 首个固定签名版，且已存在的 tag 会冲突。本仓库当前 `Cargo.toml` 仍保持 `0.6.12`，版本号只在发布时递增，
+> 本清单不代改 `Cargo.toml`。
+>
+> **面向终端用户的公告**：发布前必须按 [Android 首个固定签名版本升级公告模板](android-upgrade-announcement.md)
+> 填写实际版本号，并同步到下载页/群公告等用户渠道；公告必须明确写出“必须卸载旧版一次、卸载会清空数据、
+> 0.6.12 无法先备份、之后同签名版本可覆盖升级”。
 
 ## 1. 在离线可信机器生成发布 keystore
 
@@ -70,8 +80,11 @@ keytool -list -alias nexus-release -keystore <离线副本路径>
 
 ## 5. 发布与验证
 
-1. 推送 `vX.Y.Z` tag 前确认 `Cargo.toml` 的 `[workspace.package] version` 与 tag 一致（`v0.6.12` ↔ `0.6.12`），
-   且远程 secrets/vars 已设置。`release.yml` 的 `build-android` job 自身会校验 tag 与 Cargo 版本，不一致时不构建、不产出 APK。
+1. **先递增版本号，再推送 tag**：首个固定签名版必须先把 `Cargo.toml` 的 `[workspace.package] version` 从 `0.6.12`
+   递增为新版本（例如 `0.6.13`），然后推送与递增后版本一致的 tag（例如 `v0.6.13` ↔ `0.6.13`）；**不得重发、复用
+   或重打 `v0.6.12` / tag `v0.6.12`**。后续每次发布同样先递增版本再打对应 tag；远程 secrets/vars 必须已设置。
+   `release.yml` 的 `build-android` job 自身会校验 tag 与 Cargo 版本，不一致时不构建、不产出 APK。
+   发布前还要把 [升级公告模板](android-upgrade-announcement.md) 填入实际版本号并同步到面向用户的渠道。
 2. 发布 workflow 在构建前校验 secrets/变量存在与 `ANDROID_CERT_SHA256` 格式；把 `ANDROID_KEYSTORE_BASE64`
    解码到 `$RUNNER_TEMP` 的 `0600` 文件并用 `keytool -list -alias` 验证，再以
    `NEXUS_ANDROID_SIGNING=release tools/build-android.sh arm64-v8a x86_64` 构建。
@@ -87,7 +100,7 @@ aapt2 dump badging nexus-<版本>-android.apk
 
 对照 `ANDROID_CERT_SHA256`、versionCode/versionName 与 ABI。
 5. 版本号唯一来源是 `Cargo.toml` 的 `workspace.package.version`；`AndroidManifest.xml` 不再手写版本。
-   `versionCode = major*1_000_000 + minor*1_000 + patch`（当前 0.6.12 → 6012）；非法版本（前导零、预发布/构建后缀、
+   `versionCode = major*1_000_000 + minor*1_000 + patch`（当前基线 0.6.12 → 6012；首个固定签名版示例 0.6.13 → 6013）；非法版本（前导零、预发布/构建后缀、
    超界等）使本地/发布构建在编译前失败。
 6. 临时解码的 keystore 无论成功失败都由 `if: always()` 清理步骤删除，不缓存、不上传。
 

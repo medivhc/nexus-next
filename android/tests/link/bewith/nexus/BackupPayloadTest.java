@@ -4,8 +4,10 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 // covers: R286 F286-1 F286-2 F286-5
@@ -19,7 +21,61 @@ public final class BackupPayloadTest {
         bindingAndConfirmationRules();
         backupWarningAndMessages();
         passwordPolicyPure();
+        exportPreflightAndCleanupGuard();
         System.out.println("BackupPayloadTest OK");
+    }
+
+    private static void exportPreflightAndCleanupGuard() throws Exception {
+        check(BackupRules.VPN_STOP_HINT.equals("导出/导入前需先停止 VPN。"), "VPN 停止提示文案");
+        check(BackupRules.vpnStatusText(true, false).contains("请先停止 VPN"), "VPN 运行状态文案");
+        check(BackupRules.vpnStatusText(false, true).contains("已停止"), "VPN 已停状态文案");
+        check(BackupRules.vpnStatusText(false, false).contains("正在停止"), "VPN 停止中状态文案");
+        check(BackupRules.EXPORT_SUCCESS_MESSAGE.contains("口令遗失无法恢复")
+            && BackupRules.EXPORT_SUCCESS_MESSAGE.contains("可信离线位置")
+            && BackupRules.EXPORT_SUCCESS_MESSAGE.contains("建议实际导入验证一次可恢复"), "导出成功提示");
+        check(BackupRules.IMPORT_SUCCESS_MESSAGE.contains("旧设备已停用或清除数据")
+            && BackupRules.IMPORT_SUCCESS_MESSAGE.contains("避免两台设备共用同一身份"), "导入成功提示");
+
+        final List<String> calls = new ArrayList<>();
+        BackupRules.discardFailedExport(new BackupRules.ExportDestination() {
+            @Override public boolean delete() { calls.add("delete"); return true; }
+            @Override public void truncate() { calls.add("truncate"); }
+        });
+        check(calls.equals(Arrays.asList("delete")), "删除成功不截断");
+        calls.clear();
+        BackupRules.discardFailedExport(new BackupRules.ExportDestination() {
+            @Override public boolean delete() throws Exception { calls.add("delete"); throw new IOException("deny"); }
+            @Override public void truncate() { calls.add("truncate"); }
+        });
+        check(calls.equals(Arrays.asList("delete", "truncate", "delete")), "删除失败回退截断并重试删除");
+        calls.clear();
+        BackupRules.discardFailedExport(new BackupRules.ExportDestination() {
+            @Override public boolean delete() { calls.add("delete"); return false; }
+            @Override public void truncate() throws Exception { calls.add("truncate"); throw new IOException("deny"); }
+        });
+        check(calls.equals(Arrays.asList("delete", "truncate", "delete")), "删除返回 false 仍尝试清理");
+        BackupRules.discardFailedExport(null);
+
+        String activity = new String(Files.readAllBytes(
+            java.nio.file.Paths.get("android/src/link/bewith/nexus/BackupActivity.java")),
+            StandardCharsets.UTF_8);
+        int start = activity.indexOf("private void startExport()");
+        int end = activity.indexOf("private void launchExportPicker()", start);
+        check(start >= 0 && end > start, "startExport 存在");
+        String startExport = activity.substring(start, end);
+        int preflight = startExport.indexOf("BackupManager.preflightExport(");
+        int picker = startExport.indexOf("launchExportPicker()");
+        check(preflight >= 0 && picker > preflight, "前置检查必须先于 SAF 选择器");
+        check(activity.contains("BackupManager.discardFailedExport(BackupActivity.this, uri)"), "失败分支清理 SAF 目标");
+        check(activity.contains("NexusVpnService.ACTION_STOP"), "提供一键停止 VPN");
+        check(activity.contains("BackupRules.EXPORT_SUCCESS_MESSAGE"), "导出成功提示");
+        check(activity.contains("BackupRules.IMPORT_SUCCESS_MESSAGE"), "导入成功提示");
+
+        String manager = new String(readSource(), StandardCharsets.UTF_8);
+        check(manager.contains("static void preflightExport("), "BackupManager 提供 preflightExport");
+        check(manager.contains("if (!completed) discardFailedExport(context, destination)"),
+            "exportTo 失败路径清理目标");
+        check(manager.contains("static void discardFailedExport(Context context, Uri destination)"), "SAF 目标清理实现");
     }
 
     private static void miniJsonStrictAndRoundTrip() {

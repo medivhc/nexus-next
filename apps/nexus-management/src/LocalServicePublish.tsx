@@ -96,10 +96,10 @@ export function LocalServicePublish({ onPublished, selfName }: { onPublished: ()
   }
 
   const adbGuide: ReactNode = <>
-    无线调试 ADB 分两步发布（服务名和转发端口只是示例）：<br />
-    1. 配对：手机「无线调试 → 使用配对码配对设备」弹出的端口只监听局域网地址。发布为 TCP 服务（如 adb-pair）时，目标主机必须填该对话框显示的局域网 IP；其它设备先运行 <code>nexus connect {machineName}/adb-pair --listen 127.0.0.1:15556</code>（保持前台运行），再运行 <code>adb pair 127.0.0.1:15556 &lt;配对码&gt;</code>。<br />
-    2. 连接：手机「无线调试」主页面的端口在手机回环也可连。发布为 TCP 服务（如 adb）时，目标主机可保持 127.0.0.1（也可填该局域网 IP）；其它设备先运行 <code>nexus connect {machineName}/adb --listen 127.0.0.1:15555</code>（保持前台运行），再运行 <code>adb connect 127.0.0.1:15555</code>。<br />
-    注意：发布 ADB 端口意味着获授权设备可以调试本机，请只在需要时发布；无线调试端口每次重新开启都会变化，端口变化后需要重新发布（局域网 IP 变化时也需重新发布）。
+    无线调试 ADB 分两步发布（按表单字段填写，服务名和转发端口只是示例）：<br />
+    1. 配对（手机「无线调试 → 使用配对码配对设备」弹出的对话框）：服务名填 <code>adb-pair</code>；目标主机填该对话框显示的局域网 IP（只填 IP，不要带 <code>:端口</code>）；本机端口填对话框里的配对端口；协议从默认 HTTP 改为 <strong>TCP</strong>。配对端口只监听局域网地址。其它设备先运行 <code>nexus connect {machineName}/adb-pair --listen 127.0.0.1:15556</code>（保持前台运行），再运行 <code>adb pair 127.0.0.1:15556 &lt;配对码&gt;</code>。<br />
+    2. 连接（手机「无线调试」主页面）：服务名填 <code>adb</code>；目标主机保持 <code>127.0.0.1</code>（也可填该局域网 IP），因为连接端口在手机回环可达；本机端口填「无线调试」主页面显示的端口；协议同样选 <strong>TCP</strong>。其它设备先运行 <code>nexus connect {machineName}/adb --listen 127.0.0.1:15555</code>（保持前台运行），再运行 <code>adb connect 127.0.0.1:15555</code>。<br />
+    注意：发布 ADB 端口意味着获授权设备可以调试本机，请只在需要时发布；配对/调试完成后，请在下方「已登记的本机服务」取消发布 <code>adb-pair</code> 与 <code>adb</code>，避免端口长期暴露；无线调试端口每次重新开启都会变化，端口变化后需要重新发布（局域网 IP 变化时也需重新发布）。
   </>;
 
   return <section className="panel" aria-label="发布本机服务">

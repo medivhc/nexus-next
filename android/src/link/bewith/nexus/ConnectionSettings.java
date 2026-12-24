@@ -55,6 +55,12 @@ final class ConnectionSettings {
         return s;
     }
 
+    /** 恢复预置候选项（R285）：只替换候选列表并保留公共后备开关，不自动保存。 */
+    ConnectionSettings withPresetCandidates() {
+        return of(relayPublicFallback, Arrays.asList(DEFAULT_RELAY),
+            rendezvousPublicFallback, Arrays.asList(DEFAULT_RENDEZVOUS_1, DEFAULT_RENDEZVOUS_2));
+    }
+
     static ConnectionSettings of(boolean relayFallback, List<String> relays,
                                  boolean rendezvousFallback, List<String> rendezvous) {
         ConnectionSettings s = publicFallbackOnly();
