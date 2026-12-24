@@ -812,6 +812,122 @@ async fn public_relay_fallback_takes_over_when_own_relay_exits() {
         .await;
 }
 
+// covers: R289 F289-3
+#[tokio::test(flavor = "current_thread")]
+async fn relay_quarantine_then_recovery_rebuilds_peer_path() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            // CR-2：真实回环中继 + 黑洞夹具。R1 对 A/B 均不可用（黑洞），R2 仅 A 可用，
+            // 所以 B 只能经 R1 与 A 通信：A 必须把 R1 隔离 → 解除黑洞 → 连续恢复成功 →
+            // 重建到 B 的 peer 路径并恢复 echo，不能出现“recovered 事件但 peer 永久离线”。
+            let (r1_server, _) = local_relay().await;
+            let (r1_url, hole) = blackholable(r1_server.http_addr().unwrap()).await;
+            hole.store(true, std::sync::atomic::Ordering::SeqCst);
+            // A、B 各有自己的备选中继（互不相同，确保二者只有共同中继 R1）。
+            let (a2_server, a2_url) = local_relay().await;
+            let (b2_server, b2_url) = local_relay().await;
+            let a = relay_only(31, vec![r1_url.clone(), a2_url.clone()]).await;
+            let b = std::rc::Rc::new(relay_only(32, vec![r1_url.clone(), b2_url.clone()]).await);
+            let same = |x: &str, y: &str| x.trim_end_matches('/') == y.trim_end_matches('/');
+            spawn_echo(b.clone());
+            // A 只拿到 B 的 R1 提示（不告知 B 的私有备选 B2），保证二者唯一共同中继是 R1。
+            let b_id = b.node_id();
+            let mut addrs = std::collections::BTreeSet::new();
+            addrs.insert(iroh::TransportAddr::Relay(r1_url.parse::<iroh::RelayUrl>().unwrap()));
+            let mut hint_bytes = vec![0xa2u8];
+            hint_bytes.extend(postcard::to_allocvec(&addrs).unwrap());
+            let b_hint = nexus_wire::hex_encode(&hint_bytes);
+            a.add_hint(b_id, &b_hint);
+            // 两端各自的备选中继保持连接（隔离需要 alternatives>0）。
+            tokio::time::timeout(Duration::from_secs(12), async {
+                loop {
+                    let a_ok = a.relay_runtime()
+                        .iter()
+                        .any(|r| same(&r.url, &a2_url) && r.connected);
+                    let b_ok = b.relay_runtime()
+                        .iter()
+                        .any(|r| same(&r.url, &b2_url) && r.connected);
+                    if a_ok && b_ok {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .expect("夹具：A/B 各自备选中继应已连接");
+            // 等待 A 隔离 R1 并产生唯一 unhealthy 事件。
+            let mut events = Vec::new();
+            tokio::time::timeout(Duration::from_secs(45), async {
+                loop {
+                    events.extend(a.take_events());
+                    if events.iter().any(|e|
+                        e.kind == "relay.candidate.unhealthy"
+                            && e.candidate.as_deref().is_some_and(|u| same(u, &r1_url))
+                    ) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .expect("A 应在黑洞下隔离 R1 并记录 relay.candidate.unhealthy");
+            assert!(
+                a.relay_runtime()
+                    .iter()
+                    .find(|r| same(&r.url, &r1_url))
+                    .and_then(|r| r.last_error.as_deref())
+                    .is_some_and(|e| e.contains("已暂时移出候选")),
+                "隔离中的 R1 应显示隔离退避原因：{:?}",
+                a.relay_runtime()
+            );
+            assert!(a.active_peers().is_empty(), "隔离且共同中继 R1 不可用时 A–B 不应已有活跃路径");
+            // 解除黑洞：R1 恢复连续两次成功检查，A 记录 recovered 并重新 insert_relay。
+            hole.store(false, std::sync::atomic::Ordering::SeqCst);
+            let mut b_events = Vec::new();
+            tokio::time::timeout(Duration::from_secs(25), async {
+                loop {
+                    events.extend(a.take_events());
+                    b_events.extend(b.take_events());
+                    let a_recovered = events.iter().any(|e|
+                        e.kind == "relay.candidate.recovered"
+                            && e.candidate.as_deref().is_some_and(|u| same(u, &r1_url))
+                    );
+                    let b_recovered = b_events.iter().any(|e|
+                        e.kind == "relay.candidate.recovered"
+                            && e.candidate.as_deref().is_some_and(|u| same(u, &r1_url))
+                    );
+                    if a_recovered && b_recovered {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .expect("解除黑洞后 A/B 应在连续两次恢复成功后记录 relay.candidate.recovered");
+            // peer 路径重建：recovered 后 10 秒内 A–B 真实 echo 必须恢复（不走 transit）。
+            let took = echo_within(&a, b.node_id(), Duration::from_secs(10)).await;
+            assert!(
+                a.active_peers()
+                    .iter()
+                    .any(|(n, kind, _)| *n == b.node_id() && *kind != "transit"),
+                "恢复后的 A–B 路径应为普通池内中继路径而非 transit：{:?}",
+                a.active_peers()
+            );
+            assert!(
+                events.iter().filter(|e|
+                    e.kind == "relay.candidate.recovered"
+                        && e.candidate.as_deref().is_some_and(|u| same(u, &r1_url))
+                ).count() == 1,
+                "一次隔离恢复迁移只应产生一条 recovered 事件"
+            );
+            eprintln!("CR-2 quarantine recovered and peer echo rebuilt in {took:?}");
+            a2_server.shutdown().await.unwrap();
+            b2_server.shutdown().await.unwrap();
+            r1_server.shutdown().await.unwrap();
+        })
+        .await;
+}
+
 // covers: R292 F292-3, F292-4
 #[tokio::test(flavor = "current_thread")]
 async fn relay_probe_reports_segment_detail_and_loopback_budget() {
@@ -890,3 +1006,4 @@ async fn relay_connection_is_reused_under_steady_pool() {
         })
         .await;
 }
+

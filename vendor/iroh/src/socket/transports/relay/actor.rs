@@ -1363,6 +1363,11 @@ impl RelayActor {
                     .collect();
                 self.nexus_pool = wanted;
                 for url in added {
+                    // NEXUS: R289 CR-2 恢复/重新加入池时重启该中继的 ActiveRelayActor，
+                    // 丢弃隔离期间累计的退避与卡在旧连接上的拨号，立即重建池连接。
+                    if let Some(old) = self.active_relays.remove(&url) {
+                        old.stop_token.cancel();
+                    }
                     self.config.pool_relay.set_status(
                         &url,
                         RelayConnectionState::Connecting,
@@ -1561,6 +1566,7 @@ impl RelayActor {
         let (prio_inbox_tx, prio_inbox_rx) = mpsc::channel(32);
         let (inbox_tx, inbox_rx) = mpsc::channel(64);
         let span = info_span!("active-relay", %url);
+        let stop_token = self.cancel_token.child_token();
         let opts = ActiveRelayActorOptions {
             url,
             prio_inbox_: prio_inbox_rx,
@@ -1568,7 +1574,7 @@ impl RelayActor {
             relay_datagrams_send: send_datagram_rx,
             relay_datagrams_recv: self.relay_datagram_recv_queue.clone(),
             connection_opts,
-            stop_token: self.cancel_token.child_token(),
+            stop_token: stop_token.clone(),
             metrics: self.config.metrics.clone(),
             my_relay: self.config.my_relay.clone(),
             pool_relay: self.config.pool_relay.clone(),
@@ -1584,6 +1590,7 @@ impl RelayActor {
             prio_inbox_addr: prio_inbox_tx,
             inbox_addr: inbox_tx,
             datagrams_send_queue: send_datagram_tx,
+            stop_token,
         };
         self.log_active_relay();
         handle
@@ -1700,6 +1707,7 @@ struct ActiveRelayHandle {
     prio_inbox_addr: mpsc::Sender<ActiveRelayPrioMessage>,
     inbox_addr: mpsc::Sender<ActiveRelayMessage>,
     datagrams_send_queue: mpsc::Sender<RelaySendItem>,
+    stop_token: CancellationToken,
 }
 
 /// A single datagram received from a relay server.
