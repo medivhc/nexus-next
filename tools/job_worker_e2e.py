@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """R261: real local daemon/CLI worker receipts, no production identity or network."""
 import argparse
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -8,7 +9,7 @@ import sys
 import tempfile
 import time
 
-from drive_delivery_two_nodes import Node
+from drive_delivery_two_nodes import Node, until
 
 CAP = "job-fixture"
 PAYLOAD = "synthetic-worker-input"
@@ -115,6 +116,58 @@ def one_version(binary, root):
     print("PASS: real local worker success, failed exit, renewed long task, lost heartbeat, no duplicate, restart")
 
 
+def remote_owner_replacement(binary, root):
+    # Three fresh data dirs on the same host. No public relay, real daemon
+    # RPC, no production identity or network. Reuse display name, not key.
+    authority = Node(binary, root / "authority", "job-authority")
+    original = Node(binary, root / "original", "job-owner")
+    replacement = Node(binary, root / "replacement", "job-owner")
+
+    def join(client):
+        code = client.cli("join", budget=90)["code"]
+        authority.cli("device", "approve", code, "--name", client.name, budget=90)
+        until("remote job authority reachable",
+              lambda: client.cli("status", authority.name, budget=5).get("online"), seconds=60)
+
+    def remote_submit(client):
+        return client.cli("job", "submit", authority.name + "/" + CAP,
+                          "--input", PAYLOAD, "--idempotency-key", "same-key", "--ttl", "5m")
+
+    with authority.daemon("loopback"):
+        authority.cli("init", "--name", authority.name, "--skip-recovery-check")
+        with original.daemon("loopback"):
+            join(original)
+            first = remote_submit(original)
+            require(first["status"] == "queued" and first["attempts"] == 0, "remote task not queued")
+            require(first["owner"].startswith("v2:") and ":device:" in first["owner"], "unstable remote owner")
+            require(remote_submit(original)["id"] == first["id"], "remote same-key retry produced another job")
+            authority.cli("device", "revoke", original.name)
+            revoked = status(authority, first["id"], "failed", 0, "owner_unverified")
+            require(revoked["owner"] == first["owner"], "revoked task was reassigned")
+
+        with replacement.daemon("loopback"):
+            join(replacement)
+            # Reusing the display name does not grant access to the old task.
+            denied = subprocess.run([*replacement.prefix, "job", "status", first["id"],
+                                     "--node", authority.name, "--json"], cwd=replacement.root,
+                                    env=replacement.env, capture_output=True, timeout=35, check=False)
+            require(denied.returncode == 105 and json.loads(denied.stderr)["error"] == "denied",
+                    "replacement device was not denied old task")
+            second = remote_submit(replacement)
+            require(second["id"] != first["id"] and second["owner"] != first["owner"],
+                    "same name/key reused revoked task identity")
+            require(second["status"] == "queued" and remote_submit(replacement)["id"] == second["id"],
+                    "replacement receipt is not stable")
+            marker = authority.root / "remote-owner-marker"
+            p = worker(authority, mark_command(marker))
+            require(p.returncode == 0 and marker.read_text() == "x", "remote worker did not execute exactly one normal attempt")
+            status(authority, second["id"], "succeeded", 1)
+            result = replacement.cli("job", "result", second["id"], "--node", authority.name)
+            require(result["result_text"] == PAYLOAD, "remote result mismatch")
+            status(authority, first["id"], "failed", 0, "owner_unverified")
+    print("PASS: real remote owner replacement, same-key isolation, revoked queued job quarantined, new owner result")
+
+
 def old_compat(new, old, root):
     # Both directions use different fresh data dirs, no unsafe downgrade of a live store.
     for daemon_bin, worker_bin, label in ((new, old, "old-worker"), (old, new, "old-daemon")):
@@ -140,6 +193,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="nx-job-e2e-") as tmp:
         root = Path(tmp)
         one_version(binary, root / "current")
+        remote_owner_replacement(binary, root / "remote-owner")
         if args.legacy_old_bin:
             old_compat(binary, args.legacy_old_bin.resolve(strict=True), root / "compat")
 

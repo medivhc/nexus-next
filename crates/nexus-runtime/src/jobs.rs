@@ -107,15 +107,79 @@ fn valid_job_capability(capability: &str) -> Result<(), WireError> {
     Ok(())
 }
 
-fn principal_owner(roster: &Roster, peer: NodeId, principal: &Principal) -> String {
-    match principal {
-        Principal::Device => {
-            let name = roster.device(peer).map(|d| d.name.clone()).unwrap_or_else(|| peer.short());
-            format!("device:{name}")
-        }
-        Principal::Agent { cert, .. } => format!("agent:{}", cert.cert.label),
-        Principal::Web { session } => format!("web:{}", session.session.label),
+/// Root rotation is deliberately fail-closed until durable lineage migration exists.
+fn scoped_owner(root: &PublicKey, kind: &str, subject: &[u8]) -> String {
+    format!("v2:{}:{kind}:{}", nexus_wire::hex_encode(&root.0), nexus_wire::hex_encode(subject))
+}
+
+fn web_subject(key: &WebKey) -> [u8; 32] {
+    use sha2_webpush::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"nexus/job-owner/web-credential/v2");
+    for part in [&key.credential_id[..], &key.public_key.0[..], key.rp_id.as_bytes()] {
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(part);
     }
+    let mut subject = [0; 32];
+    subject.copy_from_slice(&hash.finalize());
+    subject
+}
+
+fn principal_owner(roster: &Roster, peer: NodeId, principal: &Principal) -> Result<String, WireError> {
+    Ok(match principal {
+        Principal::Device => {
+            roster.device(peer).ok_or_else(|| job_err(ErrorCode::Denied, "任务身份无法验证"))?;
+            scoped_owner(&roster.root, "device", &peer.0)
+        }
+        Principal::Agent { cert, .. } => scoped_owner(&roster.root, "agent", &cert.cert.agent.0),
+        Principal::Web { session } => {
+            let key = roster.web_key(&session.session.label)
+                .filter(|key| key.credential_id == session.session.credential_id)
+                .ok_or_else(|| job_err(ErrorCode::Denied, "任务身份无法验证"))?;
+            scoped_owner(&roster.root, "web", &web_subject(key))
+        }
+    })
+}
+
+fn current_owner_namespace(owner: &str, roster: Option<&Roster>) -> bool {
+    if owner == "local" { return true; }
+    let Some(roster) = roster else { return false };
+    let root = nexus_wire::hex_encode(&roster.root.0);
+    let mut parts = owner.split(':');
+    if parts.next() != Some("v2") || parts.next() != Some(root.as_str()) {
+        return false;
+    }
+    if !matches!(parts.next(), Some("device" | "agent" | "web")) { return false; }
+    let Some(subject) = parts.next() else { return false; };
+    subject.len() == 64 && subject.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) && parts.next().is_none()
+}
+
+/// This checks live membership and explicit revocation, not a new authorization
+/// decision. Agent grant/expiry reauthorization needs durable admission proof.
+fn active_owner(job: &Job, roster: Option<&Roster>) -> bool {
+    if job.owner == "local" { return true; }
+    let Some(roster) = roster else { return false; };
+    if !current_owner_namespace(&job.owner, Some(roster)) { return false; }
+    match job.owner.split(':').nth(2) {
+        Some("device") => roster.devices.iter().any(|d| scoped_owner(&roster.root, "device", &d.node_id.0) == job.owner),
+        Some("agent") => !roster.revoked_agents.iter().any(|r| scoped_owner(&roster.root, "agent", &r.agent.0) == job.owner),
+        // Membership only. Do not pretend to reauthorize previously approved
+        // ask/sign grants without a durable admission proof.
+        Some("web") => roster.web_keys.iter().any(|key| scoped_owner(&roster.root, "web", &web_subject(key)) == job.owner),
+        _ => false,
+    }
+}
+
+fn quarantine_unverified(job: &mut Job, now: Timestamp) -> bool {
+    if job.status.is_terminal() { return false; }
+    let started = job.status == JobStatus::Running || job.attempts != 0;
+    let code = if started { "outcome_unknown" } else { "owner_unverified" };
+    job.status = JobStatus::Failed;
+    job.error = Some(JobError::new(code, "任务身份无法验证；请本机管理员检查，不会自动执行", false));
+    job.worker = None;
+    job.lease_until = None;
+    job.updated_at = now;
+    true
 }
 
 fn principal_ref(peer: NodeId, principal: &Principal) -> PrincipalRef {
@@ -136,9 +200,17 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     fn job_refresh_persist_at(&self, now: Timestamp) -> Result<(), WireError> {
+        let roster = self.verified_job_roster();
         let mut store = self.jobs.borrow_mut();
         store.ensure_healthy()?;
-        if store.refresh_all(now) {
+        let mut changed = false;
+        for job in store.jobs.values_mut() {
+            if !active_owner(job, roster.as_ref()) {
+                changed |= quarantine_unverified(job, now);
+            }
+        }
+        changed |= store.refresh_all(now);
+        if changed {
             store.persist(&self.system)?;
         }
         Ok(())
@@ -155,9 +227,28 @@ impl<T: Transport, S: System> Node<T, S> {
         }
     }
 
-    /// 本机调用方身份：普通本机用户为 `local`，经本机 agent 套接字调用为 `agent:<标签>`。
-    fn ctl_job_owner(&self, agent: Option<&AgentCredential>) -> Option<String> {
-        agent.map(|a| format!("agent:{}", a.cert.cert.label))
+    fn verified_job_roster(&self) -> Option<Roster> {
+        let trust = self.trust.borrow();
+        let root = trust.root.as_ref()?;
+        let roster = trust.roster.as_ref()?.verify(root).ok()?;
+        roster.device(self.me())?;
+        Some(roster.clone())
+    }
+
+    /// Local admin remains unrestricted. Local agents use the remote namespace.
+    fn ctl_job_owner(&self, agent: Option<&AgentCredential>) -> Result<Option<String>, WireError> {
+        let Some(agent) = agent else { return Ok(None); };
+        let roster = self.verified_job_roster().ok_or_else(|| job_err(ErrorCode::Denied, "任务身份无法验证"))?;
+        agent.cert.validate(&roster, self.job_now()).map_err(|_| job_err(ErrorCode::Denied, "任务身份无法验证"))?;
+        Ok(Some(scoped_owner(&roster.root, "agent", &agent.cert.cert.agent.0)))
+    }
+
+    fn rpc_job_owner(&self, roster: &Roster, peer: NodeId, principal: &Principal) -> Result<String, WireError> {
+        let current = self.verified_job_roster().ok_or_else(|| job_err(ErrorCode::Denied, "任务身份无法验证"))?;
+        if current != *roster {
+            return Err(job_err(ErrorCode::Denied, "任务授权期间名册已变化，请重新请求"));
+        }
+        principal_owner(&current, peer, principal)
     }
 
     fn audit_job(&self, roster: &Roster, peer: NodeId, principal: &Principal, capability: &str, resource: &str, outcome: Outcome) {
@@ -192,10 +283,21 @@ impl<T: Transport, S: System> Node<T, S> {
             return Err(job_err(ErrorCode::InvalidInput, format!("任务有效期必须在 {MIN_TTL_MS} 到 {MAX_TTL_MS} 毫秒之间")));
         }
         let now = self.job_now();
-        self.job_refresh_persist()?;
+        self.job_refresh_persist_at(now)?;
+        let roster = self.verified_job_roster();
+        if !current_owner_namespace(&owner, roster.as_ref()) {
+            return Err(job_err(ErrorCode::Denied, "任务身份无法验证"));
+        }
         {
             let store = self.jobs.borrow();
             if let Some(key) = &idempotency_key {
+                // Reject rather than expose receipt or re-execute an old key.
+                if owner != "local" && store.jobs.values().any(|j| {
+                    j.capability == capability && j.idempotency_key.as_deref() == Some(key.as_str())
+                        && !current_owner_namespace(&j.owner, roster.as_ref())
+                }) {
+                    return Err(job_err(ErrorCode::InvalidState, "任务幂等键需要管理员核对"));
+                }
                 if let Some(existing) = store.jobs.values().find(|j| {
                     j.owner == owner && j.capability == capability && j.idempotency_key.as_deref() == Some(key.as_str())
                 }) {
@@ -363,7 +465,10 @@ impl<T: Transport, S: System> Node<T, S> {
         ttl_ms: u64,
     ) -> Response {
         let me = roster.device(self.me()).map(|d| d.name.clone()).unwrap_or_default();
-        let owner = principal_owner(roster, peer, principal);
+        let owner = match self.rpc_job_owner(roster, peer, principal) {
+            Ok(owner) => owner,
+            Err(e) => return Response::Error(e),
+        };
         match self.job_submit_inner(owner, capability, input, idempotency_key, ttl_ms) {
             Ok(job) => {
                 self.audit_job(roster, peer, principal, "job.submit", &format!("{me}/job/{}", job.id), Outcome::Allow);
@@ -374,7 +479,10 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     pub(crate) fn job_rpc_status(&self, peer: NodeId, principal: &Principal, roster: &Roster, job_id: &str) -> Response {
-        let owner = principal_owner(roster, peer, principal);
+        let owner = match self.rpc_job_owner(roster, peer, principal) {
+            Ok(owner) => owner,
+            Err(e) => return Response::Error(e),
+        };
         match self.job_owned(job_id, Some(&owner)) {
             Ok(job) => {
                 self.audit_job(roster, peer, principal, "job.read", &format!("{}/job/{}", self.name(), job.id), Outcome::Allow);
@@ -385,7 +493,10 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     pub(crate) fn job_rpc_result(&self, peer: NodeId, principal: &Principal, roster: &Roster, job_id: &str) -> Response {
-        let owner = principal_owner(roster, peer, principal);
+        let owner = match self.rpc_job_owner(roster, peer, principal) {
+            Ok(owner) => owner,
+            Err(e) => return Response::Error(e),
+        };
         match self.job_owned(job_id, Some(&owner)) {
             Ok(job) => {
                 self.audit_job(roster, peer, principal, "job.read", &format!("{}/job/{}", self.name(), job.id), Outcome::Allow);
@@ -396,7 +507,10 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     pub(crate) fn job_rpc_cancel(&self, peer: NodeId, principal: &Principal, roster: &Roster, job_id: &str) -> Response {
-        let owner = principal_owner(roster, peer, principal);
+        let owner = match self.rpc_job_owner(roster, peer, principal) {
+            Ok(owner) => owner,
+            Err(e) => return Response::Error(e),
+        };
         match self.job_cancel_inner(job_id, Some(&owner)) {
             Ok(job) => {
                 self.audit_job(roster, peer, principal, "job.cancel", &format!("{}/job/{}", self.name(), job.id), Outcome::Allow);
@@ -407,7 +521,10 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     pub(crate) fn job_rpc_list(&self, peer: NodeId, principal: &Principal, roster: &Roster, capability: Option<String>) -> Response {
-        let owner = principal_owner(roster, peer, principal);
+        let owner = match self.rpc_job_owner(roster, peer, principal) {
+            Ok(owner) => owner,
+            Err(e) => return Response::Error(e),
+        };
         match self.job_list_inner(Some(&owner), capability.as_deref()) {
             Ok(jobs) => {
                 self.audit_job(roster, peer, principal, "job.list", &self.name(), Outcome::Allow);
@@ -445,7 +562,7 @@ impl<T: Transport, S: System> Node<T, S> {
             ttl_ms,
         })
         .await?;
-        let owner = self.ctl_job_owner(agent).unwrap_or_else(|| "local".into());
+        let owner = self.ctl_job_owner(agent)?.unwrap_or_else(|| "local".into());
         let job = self.job_submit_inner(owner, capability, input, idempotency_key, ttl_ms)?;
         self.audit_local_job(agent, "job.submit", &job.id);
         Ok(CtlResponse::Job(job))
@@ -468,7 +585,7 @@ impl<T: Transport, S: System> Node<T, S> {
             }
         }
         self.authorize_local_wait(agent, &Request::JobStatus { job_id: job_id.clone() }).await?;
-        let owner = self.ctl_job_owner(agent);
+        let owner = self.ctl_job_owner(agent)?;
         let job = self.job_owned(&job_id, owner.as_deref())?;
         self.audit_local_job(agent, "job.read", &job.id);
         Ok(CtlResponse::Job(job))
@@ -491,7 +608,7 @@ impl<T: Transport, S: System> Node<T, S> {
             }
         }
         self.authorize_local_wait(agent, &Request::JobResult { job_id: job_id.clone() }).await?;
-        let owner = self.ctl_job_owner(agent);
+        let owner = self.ctl_job_owner(agent)?;
         let job = self.job_owned(&job_id, owner.as_deref())?;
         self.audit_local_job(agent, "job.read", &job.id);
         Ok(CtlResponse::JobResult { result: job.result.clone(), job })
@@ -514,7 +631,7 @@ impl<T: Transport, S: System> Node<T, S> {
             }
         }
         self.authorize_local_wait(agent, &Request::JobCancel { job_id: job_id.clone() }).await?;
-        let owner = self.ctl_job_owner(agent);
+        let owner = self.ctl_job_owner(agent)?;
         let job = self.job_cancel_inner(&job_id, owner.as_deref())?;
         self.audit_local_job(agent, "job.cancel", &job.id);
         Ok(CtlResponse::Job(job))
@@ -537,7 +654,7 @@ impl<T: Transport, S: System> Node<T, S> {
             }
         }
         self.authorize_local_wait(agent, &Request::JobList { capability: capability.clone() }).await?;
-        let owner = self.ctl_job_owner(agent);
+        let owner = self.ctl_job_owner(agent)?;
         let jobs = self.job_list_inner(owner.as_deref(), capability.as_deref())?;
         self.audit_local_job(agent, "job.list", "list");
         Ok(CtlResponse::Jobs(jobs))
@@ -596,6 +713,73 @@ impl<T: Transport, S: System> Node<T, S> {
 #[cfg(test)]
 mod persistence_format_tests {
     use super::*;
+
+    // covers: R261
+    #[test]
+    fn owner_identifiers_ignore_labels_and_bind_web_credential() {
+        let root = SecretKey::from_seed([1; 32]);
+        let peer = NodeId([2; 32]);
+        let other = NodeId([3; 32]);
+        let mut roster = Roster {
+            root: root.public(), version: 1,
+            devices: vec![Device { node_id: peer, name: "phone".into(), role: DeviceRole::Member, added_at: Timestamp(0) }],
+            revoked_agents: vec![], web_keys: vec![], anchor: None,
+        };
+        let old = principal_owner(&roster, peer, &Principal::Device).unwrap();
+        let device_job = Job::new("device-job".into(), "echo".into(), old.clone(), vec![], None,
+            Timestamp(0), DEFAULT_TTL_MS).unwrap();
+        assert!(active_owner(&device_job, Some(&roster)));
+        roster.devices[0].name = "renamed".into();
+        assert_eq!(principal_owner(&roster, peer, &Principal::Device).unwrap(), old);
+        assert!(active_owner(&device_job, Some(&roster)));
+        roster.devices[0].node_id = other;
+        assert!(!active_owner(&device_job, Some(&roster)));
+        assert_ne!(principal_owner(&roster, other, &Principal::Device).unwrap(), old);
+        assert!(principal_owner(&roster, peer, &Principal::Device).is_err());
+        let agent_a = SecretKey::from_seed([4; 32]);
+        let agent_b = SecretKey::from_seed([5; 32]);
+        let principal = |agent: &SecretKey| {
+            let cert = AgentCert { agent: agent.public(), label: "same".into(),
+                not_before: Timestamp(0), not_after: Timestamp(100), grants: vec![] }.issue(&root);
+            let assertion = Assertion { target: other, action: Action {
+                capability: Capability::parse("svc.connect").unwrap(),
+                resource: ResourcePath::parse("renamed/svc/echo").unwrap(),
+            }, issued_at: Timestamp(0), nonce: [0; 16] };
+            let signature = assertion.sign(agent);
+            Principal::Agent { cert, assertion, signature }
+        };
+        assert_ne!(principal_owner(&roster, other, &principal(&agent_a)).unwrap(),
+                   principal_owner(&roster, other, &principal(&agent_b)).unwrap());
+        assert_eq!(principal_owner(&roster, other, &principal(&agent_a)).unwrap(),
+                   scoped_owner(&roster.root, "agent", &agent_a.public().0));
+        let agent_job = Job::new("agent-job".into(), "echo".into(),
+            principal_owner(&roster, other, &principal(&agent_a)).unwrap(), vec![], None,
+            Timestamp(0), DEFAULT_TTL_MS).unwrap();
+        assert!(active_owner(&agent_job, Some(&roster)));
+        roster.revoked_agents.push(nexus_core_proto::roster::RevokedAgent {
+            agent: agent_a.public(), revoked_at: Timestamp(1)
+        });
+        assert!(!active_owner(&agent_job, Some(&roster)));
+
+        roster.web_keys.push(WebKey { label: "browser".into(), credential_id: vec![1, 2],
+            public_key: P256Key(vec![9]), rp_id: "example.test".into(), grants: vec![], added_at: Timestamp(0) });
+        let session = |browser: NodeId, time: u64| Principal::Web { session: WebSession {
+            credential_id: vec![1, 2], browser, label: "browser".into(), issuer: other,
+            issued_at: Timestamp(time), not_after: Timestamp(time + 10),
+        }.sign(&root) };
+        let web = principal_owner(&roster, peer, &session(peer, 1)).unwrap();
+        let web_job = Job::new("web-job".into(), "echo".into(), web.clone(), vec![], None,
+            Timestamp(0), DEFAULT_TTL_MS).unwrap();
+        assert!(active_owner(&web_job, Some(&roster)));
+        assert_eq!(web, principal_owner(&roster, other, &session(other, 2)).unwrap());
+        roster.web_keys[0].public_key = P256Key(vec![8]);
+        assert!(!active_owner(&web_job, Some(&roster)));
+        assert_ne!(web, principal_owner(&roster, other, &session(other, 2)).unwrap());
+        roster.web_keys[0].credential_id = vec![3];
+        assert!(principal_owner(&roster, other, &session(other, 2)).is_err());
+        roster.root = agent_a.public();
+        assert!(!current_owner_namespace(&old, Some(&roster)));
+    }
 
     // covers: R261
     #[test]
