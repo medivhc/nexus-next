@@ -727,6 +727,16 @@ fn walk(root: &Path, matcher: &nexus_drive_core::exclude::Exclude, out: &mut Vec
     Ok(excluded)
 }
 
+/// Download to the caller's app-private root, never changing the pinned snapshot.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub async fn download_private<C: Ctl>(ctl: &C, root: &Path, job: &str, path: &str, at: &str) -> serde_json::Value {
+    match delivery::private_download(ctl, root, job, path, at).await {
+        Ok(value) => value,
+        Err(Failure::Wire(e)) => json!({"ok": false, "error": e.message}),
+        Err(Failure::Other(_, _, message)) => json!({"ok": false, "error": message}),
+    }
+}
+
 #[cfg(test)]
 mod import_tests {
     use super::*;
@@ -758,15 +768,5 @@ mod import_tests {
         assert!(matches!(result, Ok((1, 2, 1))));
         assert!(import(&NoCtl, dir.path().to_str().unwrap(), "bad name:/", &ex, true).await.is_err());
         assert_eq!(std::fs::read(dir.path().join("target/large")).unwrap(), b"ignored");
-    }
-}
-
-/// Download to the caller's app-private root, never changing the pinned snapshot.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-pub async fn download_private<C: Ctl>(ctl: &C, root: &Path, job: &str, path: &str, at: &str) -> serde_json::Value {
-    match delivery::private_download(ctl, root, job, path, at).await {
-        Ok(value) => value,
-        Err(Failure::Wire(e)) => json!({"ok": false, "error": e.message}),
-        Err(Failure::Other(_, _, message)) => json!({"ok": false, "error": message}),
     }
 }
