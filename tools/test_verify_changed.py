@@ -203,7 +203,8 @@ class PlanStepTests(unittest.TestCase):
         plan = vc.build_plan(["vendor/iroh/src/lib.rs"], ROOT)
         self.assertEqual(
             find_step(plan, "vendor:iroh-path-selector-tests").command,
-            ("cargo", "test", "--locked", "--quiet", "--manifest-path", "vendor/iroh/Cargo.toml",
+            ("env", "CARGO_TARGET_DIR=target/vendor-iroh",
+             "cargo", "test", "--locked", "--quiet", "--manifest-path", "vendor/iroh/Cargo.toml",
              "--lib", "socket::biased_rtt_path_selector::"),
         )
         self.assertIn(("bash", "tools/build-web.sh", "--check"), commands(plan))

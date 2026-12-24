@@ -317,7 +317,8 @@ def _vendor_steps(paths: list[str], root: Path) -> list[Step]:
         return []
     return [Step(
         "vendor:iroh-path-selector-tests",
-        ("cargo", "test", "--locked", "--quiet", "--manifest-path", "vendor/iroh/Cargo.toml",
+        ("env", "CARGO_TARGET_DIR=target/vendor-iroh",
+         "cargo", "test", "--locked", "--quiet", "--manifest-path", "vendor/iroh/Cargo.toml",
          "--lib", "socket::biased_rtt_path_selector::"),
         "test",
     )]
