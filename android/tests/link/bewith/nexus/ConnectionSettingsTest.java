@@ -35,6 +35,7 @@ public final class ConnectionSettingsTest {
         defaultsAndRoundTrip();
         normalizers();
         fieldValidation();
+        setterDuplicateCandidates();
         effectiveCombinations();
         invalidJsonReasons();
         System.out.println("ConnectionSettingsTest OK");
@@ -80,6 +81,19 @@ public final class ConnectionSettingsTest {
         expectInvalid("https://signal.bewith.link", true, "碰头服务地址需要");
         expectInvalid("https://u:p@signal.bewith.link/pkarr", true, "碰头服务地址需要");
         expectInvalid("https://signal.bewith.link/pkarr?x=1", true, "碰头服务地址需要");
+    }
+
+    private static void setterDuplicateCandidates() {
+        ConnectionSettings s = ConnectionSettings.defaults();
+        for (String candidate : new String[] {"https://a.example", "https://A.EXAMPLE/"}) {
+            try {
+                s.setRelayCandidates(java.util.Arrays.asList(candidate, candidate));
+                throw new AssertionError("setter 必须拒绝规范化后重复项");
+            } catch (IllegalArgumentException e) {
+                if (!"该地址已在列表中".equals(e.getMessage())) throw new AssertionError(e.getMessage());
+            }
+        }
+        if (s.toJson().contains("https://a.example")) throw new AssertionError("拒绝后原设置不变且不写出重复项");
     }
 
     private static void fieldValidation() {

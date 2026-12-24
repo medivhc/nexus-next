@@ -794,7 +794,7 @@ fn validate_engine_config(value: &serde_json::Value) -> Result<(), BackupError> 
         .chain(num_fields.iter())
         .chain(opt_str.iter())
         .copied()
-        .chain(["updated_at_ms", "stripped_keys"].into_iter())
+        .chain(["updated_at_ms", "stripped_keys"])
         .collect();
     for (key, val) in obj {
         if !known.contains(key.as_str()) {

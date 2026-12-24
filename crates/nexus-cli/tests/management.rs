@@ -309,7 +309,7 @@ scenario! {
 
 scenario! {
     name: native_management_publishes_confirmed_loopback_service_without_overwriting,
-    covers: "R37, R121",
+    covers: "R37, R121, R287 F287-1 F287-3",
     nodes: ["home", "laptop"],
     sim: (pending "the native adapter opens an operating-system control endpoint"),
     real: yes,
@@ -320,6 +320,10 @@ scenario! {
         let publish = |port, protocol, confirmed| request(json!({
             "operation": "local_service_publish", "name": "local-web",
             "port": port, "protocol": protocol, "confirmed": confirmed
+        }));
+        let publish_host = |name: &str, host: &str, port: u16| request(json!({
+            "operation": "local_service_publish", "name": name,
+            "host": host, "port": port, "protocol": "tcp", "confirmed": true
         }));
         assert!(query(&owner, publish(port, "http", false)).await.is_err());
         assert!(query(&owner, publish(0, "http", true)).await.is_err());
@@ -352,6 +356,35 @@ scenario! {
         assert_ne!(current, revision);
         assert_eq!(query(&owner, cancel(current, true)).await.unwrap(), json!({"name":"local-web", "removed":true}));
         assert_eq!(query(&owner, list()).await.unwrap()["services"], json!([]));
+
+        // R287：默认回环、host:null 兼容、局域网私有 host 真正传给运行时并可由 V2 revision 撤销
+        assert_eq!(query(&owner, publish_host("adb", "127.0.0.1", 15555)).await.unwrap(), json!({"path":"home/adb"}));
+        assert_eq!(query(&owner, publish_host("adb-pair", "192.168.1.23", 37099)).await.unwrap(), json!({"path":"home/adb-pair"}));
+        let v2 = query(&owner, Request::LocalServiceRegistrations {}).await.unwrap();
+        let rows = v2["services"].as_array().unwrap();
+        let pair = rows.iter().find(|row| row["name"] == "adb-pair").unwrap();
+        assert_eq!(pair["host"], "192.168.1.23");
+        let loopback = rows.iter().find(|row| row["name"] == "adb").unwrap();
+        assert_eq!(loopback["host"], "127.0.0.1");
+        // 旧运行时列表仍只列回环，且与 V2 revision 相同
+        let old_rows = match call(&owner, CtlRequest::LocalServiceRegistrations).await.unwrap() {
+            CtlResponse::LocalServiceRegistrations(rows) => rows,
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(old_rows.len(), 1);
+        assert_eq!(old_rows[0].name, "adb");
+        assert_eq!(old_rows[0].revision.to_string(), loopback["revision"].as_str().unwrap());
+        let pair_rev = pair["revision"].as_str().unwrap();
+        assert_eq!(query(&owner, Request::LocalServiceRemove { name: "adb-pair".into(), revision: pair_rev.into(), confirmed: true }).await.unwrap(), json!({"name":"adb-pair", "removed":true}));
+        let after = query(&owner, Request::LocalServiceRegistrations {}).await.unwrap();
+        assert_eq!(after["services"].as_array().unwrap().len(), 1);
+        // 负向：危险 host 固定文案、不产生记录
+        for (host, needle) in [("169.254.169.254", "不能发布链路本地或云元数据地址"), ("0.0.0.0", "不能发布未指定地址"), ("8.8.8.8", "只能发布本机回环或局域网私有地址"), ("localhost", "目标主机须为 IPv4 或 IPv6 字面地址")] {
+            let err = query(&owner, publish_host("evil", host, 80)).await.unwrap_err();
+            assert_eq!(err.code, "invalid_input");
+            assert!(err.message.contains(needle), "{host}: {}", err.message);
+        }
+        assert_eq!(query(&owner, Request::LocalServiceRegistrations {}).await.unwrap()["services"].as_array().unwrap().len(), 1);
     },
 }
 

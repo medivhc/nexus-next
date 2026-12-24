@@ -1401,3 +1401,10 @@
 - 安全设置新增「身份与配置备份」入口（`BackupActivity`，`exported=false`、`FLAG_SECURE`），顶部固定警告“备份文件……等同于身份私钥”；导出当前选中 profile 的 `device_key.bin`、根/名册/成员授权/网络连接配置/代理引擎原始配置与订阅/App 设置（白名单），排除 Vault、工作区、诊断日志、Android Keystore 签名审批、推送登记、`VPN_ENABLED` 与其他 profile。
 - 单文件 `NEXUSBKP` v1 容器：Argon2id（19456 KiB/2/1）派生 32 字节密钥 + AES-256-GCM（12B 随机 nonce、16B tag），header 固定参数严格校验并拒绝重复 key，header 后 32 字节 `SHA-256(ciphertext||tag)` checksum 不参与 AAD（C1）；口令按 UTF-8 字节 12..1024、不 trim/不规范化；导出与导入均不落明文临时文件，payload 只在内存并清零（C2/C14）；JNI 只接收 `byte[]` 口令/payload 并抛 `BackupException`。
 - 未入网目标确认一次、已入网目标显示覆盖警告并必须两次确认（S16）；inspect 绑定 active profile 与 canonical dataDir（C12），apply 重读并校验源文件 SHA-256（S12 `backup_changed`）。导入事务写入 staging/backup/journal，原子替换、失败回滚、启动/服务/备份入口幂等恢复（S18），损坏 journal 或回滚失败阻塞 VPN/备份入口并保留证据（S19）；备份缺失的可选根密钥/连接/代理文件会删除旧目标，代理运行态派生文件清理，`binary_path` 只保留 schema、导入丢弃（S21）。
+
+### R287 本机服务发布可指定局域网目标主机（含无线调试配对端口）
+- 状态：已实现（本地 Rust 纯逻辑/管理/运行时/真实 daemon 定向测试与静态门见 [需求与验收](docs/feature-points/local-service-lan-publish.md)；管理页浏览器 UI 与真机配对 `NOT_RUN` / `BLOCKED(real-device)`）
+- 管理页「发布本机服务」新增「目标主机」字段（默认 `127.0.0.1`，可填 `127/8`、RFC1918 私有 IPv4 或 `::1`；拒绝公网、未指定、广播/组播、链路本地/云元数据、主机名与非法格式）；默认 `127.0.0.1` 时省略 `host` 兼容旧管理层，旧请求（无 `host`/`host:null`）仍发布到 `127.0.0.1:port` 且响应 `{"path":...}` 不变；非回环确认区逐字显示实际 `host:port` 与风险文案。
+- 统一纯逻辑校验 `nexus-net-core::publish_host`（管理/运行时/CLI `publish --host` 共用、无 `std::net`、共享向量 `publish_host_vectors.json`），固定五类中文错误；运行时 `publish` 在保存前拒绝 `port=0` 与非法/危险地址并返回 `InvalidInput`，不写 `services`；历史已存非法记录不被加载期删除，仍可列出/撤销。
+- 本机控制通道末尾追加 `LocalServiceRegistrationsV2`/`LocalServiceRegistrationV2`（含 `host`）与回应，旧 `LocalServiceRegistrations` 编码/语义不变且只列回环，新旧共用 revision 缓存，agent 调用 V2 被拒；`WIRE_MINOR` 33→34，旧 compat fixtures 不变，`docs/protocol.md` 记录 19.34。
+- 「已登记的本机服务」列表/取消确认显示实际 `host:port`；ADB 引导改为配对（局域网 IP）与连接（可用回环）两步；`docs/requirements-matrix.md` 不随本 commit 修改，由 Lead 串行同步。

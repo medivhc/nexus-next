@@ -673,7 +673,7 @@ type Commands = {
   devices: { args: {}; result: { devices: Device[]; readAt: number | null } };
   local_shares: { args: {}; result: { shares: LocalShare[] } };
   local_service_publish: {
-    args: { name: string; port: number; protocol: "http" | "tcp"; confirmed: true };
+    args: { name: string; port: number; protocol: "http" | "tcp"; host?: string; confirmed: true };
     result: { path: string };
   };
   local_share_services: { args: {}; result: { services: Service[] } };
@@ -682,7 +682,7 @@ type Commands = {
     result: CreatedShare;
   };
   local_share_revoke: { args: { id: string; confirmed: boolean }; result: { id: string; revoked: true } };
-  local_service_registrations: { args: {}; result: { services: { name: string; port: number; protocol: string; revision: string }[] } };
+  local_service_registrations: { args: {}; result: { services: { name: string; host?: string; port: number; protocol: string; revision: string }[] } };
   local_service_remove: { args: { name: string; revision: string; confirmed: true }; result: { name: string; removed: true } };
   paths: { args: { device: string }; result: { paths: Path[]; readAt: number | null } };
   services: { args: { device: string }; result: { services: Service[]; readAt: number | null } };

@@ -57,7 +57,14 @@ pub enum Request {
     Paths { device: String },
     Services { device: String },
     LocalShares {},
-    LocalServicePublish { name: String, port: u16, protocol: String, confirmed: bool },
+    LocalServicePublish {
+        name: String,
+        port: u16,
+        protocol: String,
+        confirmed: bool,
+        #[serde(default)]
+        host: Option<String>,
+    },
     LocalShareRevoke { id: String, confirmed: bool },
     /// R160、R161：本机已发布、可选来分享的服务（名字与协议；UDP 由界面标为不能分享）。
     LocalShareServices {},
@@ -423,7 +430,7 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
         Request::Devices {} => CtlRequest::List,
         Request::LocalRecoveryReadiness {} => CtlRequest::RecoveryStatus,
         Request::LocalShares {} => return read_local_shares(ctl).await,
-        Request::LocalServicePublish { name, port, protocol, confirmed } => {
+        Request::LocalServicePublish { name, port, protocol, confirmed, host } => {
             let valid_name = name.len() <= 63
                 && name.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
                 && name.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric)
@@ -431,9 +438,12 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
             if !confirmed || !valid_name || port == 0 || !matches!(protocol.as_str(), "http" | "tcp") {
                 return Err(Error::new("invalid_input", "请确认服务名、TCP/HTTP 及 1–65535 的本机端口"));
             }
+            let host_text = host.as_deref().unwrap_or("127.0.0.1");
+            let ip = nexus_net_core::publish_host::parse_publish_host(host_text)
+                .map_err(|e| Error::new("invalid_input", e.message()))?;
             return match call_local(ctl, CtlRequest::Publish {
                 name: name.clone(),
-                addr: std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                addr: std::net::SocketAddr::new(ip, port),
                 proto: protocol,
                 env: Vec::new(),
             }).await? {
@@ -442,7 +452,7 @@ pub async fn query_in_dir<C: Ctl>(data_dir: &std::path::Path, ctl: &C, request: 
                 _ => Err(Error::new("invalid_state", "未能确认登记结果，请刷新本机服务列表")),
             };
         }
-        Request::LocalServiceRegistrations {} => CtlRequest::LocalServiceRegistrations,
+        Request::LocalServiceRegistrations {} => CtlRequest::LocalServiceRegistrationsV2,
         Request::LocalServiceRemove { name, revision, confirmed } => {
             if !confirmed {
                 return Err(Error::new("invalid_input", "请确认取消发布"));
@@ -1488,7 +1498,13 @@ async fn read<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<Value, Error> {
         }
         CtlResponse::LocalServiceRegistrations(rows) => Ok(json!({
             "services": rows.into_iter().map(|row| json!({
-                "name": row.name, "port": row.port, "protocol": row.protocol,
+                "name": row.name, "host": "127.0.0.1", "port": row.port, "protocol": row.protocol,
+                "revision": row.revision.to_string(),
+            })).collect::<Vec<_>>(),
+        })),
+        CtlResponse::LocalServiceRegistrationsV2(rows) => Ok(json!({
+            "services": rows.into_iter().map(|row| json!({
+                "name": row.name, "host": row.host.to_string(), "port": row.port, "protocol": row.protocol,
                 "revision": row.revision.to_string(),
             })).collect::<Vec<_>>(),
         })),
@@ -2048,6 +2064,75 @@ mod tests {
                 CtlRequest::SessionKill { node: "home".into(), session: "main".into() },
             ]
         );
+    }
+
+    // covers: R287 F287-1 F287-2
+    #[tokio::test]
+    async fn local_service_publish_host_validation_and_v2_registration_output() {
+        struct Recorder(std::sync::Mutex<Vec<CtlRequest>>);
+        impl Ctl for Recorder {
+            async fn open(&self, req: CtlRequest) -> std::io::Result<nexus_runtime::CtlClient> {
+                let response = match &req {
+                    CtlRequest::Publish { name, .. } => CtlResponse::Published { path: format!("phone/{name}") },
+                    CtlRequest::LocalServiceRegistrationsV2 => CtlResponse::LocalServiceRegistrationsV2(vec![
+                        nexus_wire::LocalServiceRegistrationV2 {
+                            name: "adb-pair".into(), protocol: "tcp".into(),
+                            host: "192.168.1.23".parse().unwrap(), port: 37099,
+                            revision: NodeId([7u8; 32]),
+                        }
+                    ]),
+                    _ => CtlResponse::Ok,
+                };
+                self.0.lock().unwrap().push(req);
+                let (tx, _) = tokio::sync::mpsc::channel(1);
+                let (resp_tx, rx) = tokio::sync::mpsc::channel(1);
+                resp_tx.try_send(response).unwrap();
+                Ok(nexus_runtime::CtlClient { tx, rx })
+            }
+        }
+        use nexus_core_proto::NodeId;
+        let ctl = Recorder(Default::default());
+        let dir = std::path::Path::new("/nonexistent");
+        // 旧请求无 host、host:null 都默认 127.0.0.1
+        let old: Request = serde_json::from_str(r#"{"operation":"local_service_publish","name":"web","port":8081,"protocol":"http","confirmed":true}"#).unwrap();
+        assert_eq!(query_in_dir(dir, &ctl, old).await.unwrap(), json!({"path":"phone/web"}));
+        let null_host: Request = serde_json::from_str(r#"{"operation":"local_service_publish","name":"web2","port":8081,"protocol":"http","confirmed":true,"host":null}"#).unwrap();
+        query_in_dir(dir, &ctl, null_host).await.unwrap();
+        let lan: Request = serde_json::from_str(r#"{"operation":"local_service_publish","name":"adb-pair","host":"192.168.1.23","port":37099,"protocol":"tcp","confirmed":true}"#).unwrap();
+        assert_eq!(query_in_dir(dir, &ctl, lan).await.unwrap(), json!({"path":"phone/adb-pair"}));
+        let recorded = ctl.0.lock().unwrap().clone();
+        assert_eq!(recorded[0], CtlRequest::Publish { name: "web".into(), addr: "127.0.0.1:8081".parse().unwrap(), proto: "http".into(), env: vec![] });
+        assert_eq!(recorded[1], CtlRequest::Publish { name: "web2".into(), addr: "127.0.0.1:8081".parse().unwrap(), proto: "http".into(), env: vec![] });
+        assert_eq!(recorded[2], CtlRequest::Publish { name: "adb-pair".into(), addr: "192.168.1.23:37099".parse().unwrap(), proto: "tcp".into(), env: vec![] });
+        // 负向：危险/非法 host 固定文案且不调用 daemon；未知字段/未确认仍拒绝
+        for (host, needle) in [
+            ("169.254.169.254", "不能发布链路本地或云元数据地址"),
+            ("0.0.0.0", "不能发布未指定地址"),
+            ("255.255.255.255", "不能发布广播或组播地址"),
+            ("8.8.8.8", "只能发布本机回环或局域网私有地址"),
+            ("localhost", "目标主机须为 IPv4 或 IPv6 字面地址"),
+            ("192.168.023.1", "目标主机须为 IPv4 或 IPv6 字面地址"),
+            ("", "目标主机须为 IPv4 或 IPv6 字面地址"),
+            ("   ", "目标主机须为 IPv4 或 IPv6 字面地址"),
+        ] {
+            let before = ctl.0.lock().unwrap().len();
+            let req: Request = serde_json::from_str(&format!(r#"{{"operation":"local_service_publish","name":"evil","host":"{host}","port":80,"protocol":"tcp","confirmed":true}}"#)).unwrap();
+            let err = query_in_dir(dir, &ctl, req).await.unwrap_err();
+            assert_eq!(err.code, "invalid_input", "{host}");
+            assert!(err.message.contains(needle), "{host}: {}", err.message);
+            assert_eq!(ctl.0.lock().unwrap().len(), before, "{host} 不应调用 daemon");
+        }
+        assert!(serde_json::from_str::<Request>(r#"{"operation":"local_service_publish","name":"web","port":8081,"protocol":"http","confirmed":true,"extra":1}"#).is_err());
+        let unconfirmed: Request = serde_json::from_str(r#"{"operation":"local_service_publish","name":"web","port":8081,"protocol":"http","confirmed":false}"#).unwrap();
+        assert!(query_in_dir(dir, &ctl, unconfirmed).await.is_err());
+        // 登记列表调用 V2 并输出 host
+        let listed = query_in_dir(dir, &ctl, Request::LocalServiceRegistrations {}).await.unwrap();
+        assert_eq!(listed["services"][0]["host"], "192.168.1.23");
+        assert!(matches!(ctl.0.lock().unwrap().last().unwrap(), CtlRequest::LocalServiceRegistrationsV2));
+        // CLI 原始 --host 由纯逻辑解析（不先走 clap IpAddr）
+        for bad in ["localhost", "http://192.168.1.23", "192.168.001.023", "8.8.8.8"] {
+            assert!(nexus_net_core::publish_host::parse_publish_host(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

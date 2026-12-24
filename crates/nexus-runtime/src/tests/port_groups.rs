@@ -332,3 +332,74 @@ async fn an_old_publisher_is_named_and_nothing_is_opened() {
     let records = phone.flow_records(0);
     assert!(records.iter().any(|f| f.decision_detail.as_deref().is_some_and(|d| d.contains("升级 home"))), "{records:?}");
 }
+
+// covers: R287 F287-2 F287-3
+#[test]
+fn publish_validates_port_zero_and_host_whitelist_and_v2_lists_hosts() {
+    use nexus_wire::ErrorCode;
+    let (_, home, _) = pair();
+    let err = home.publish("zero".into(), "127.0.0.1:0".parse().unwrap(), "tcp".into(), vec![]).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidInput);
+    assert_eq!(err.message, "请确认服务名、TCP/HTTP 及 1–65535 的本机端口");
+    for (addr, needle) in [
+        ("169.254.169.254:80", "不能发布链路本地或云元数据地址"),
+        ("8.8.8.8:80", "只能发布本机回环或局域网私有地址"),
+        ("0.0.0.0:80", "不能发布未指定地址"),
+    ] {
+        let err = home.publish("evil".into(), addr.parse().unwrap(), "tcp".into(), vec![]).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert!(err.message.contains(needle), "{addr}: {}", err.message);
+    }
+    assert!(home.services.borrow().is_empty(), "拒绝不应写 services");
+    assert!(home.system.0.store.borrow().get(crate::KEY_SERVICES).is_none());
+    // 允许 127.0.0.2 与 RFC1918 私有地址
+    home.publish("loop2".into(), "127.0.0.2:8080".parse().unwrap(), "http".into(), vec![]).unwrap();
+    home.publish("lan".into(), "192.168.1.23:37099".parse().unwrap(), "tcp".into(), vec![]).unwrap();
+    home.publish("local".into(), "127.0.0.1:8081".parse().unwrap(), "http".into(), vec![]).unwrap();
+    let v2 = home.local_service_registrations_v2();
+    assert_eq!(v2.len(), 3);
+    let lan = v2.iter().find(|r| r.name == "lan").unwrap();
+    assert_eq!(lan.host.to_string(), "192.168.1.23");
+    assert_eq!(lan.port, 37099);
+    let local_v2 = v2.iter().find(|r| r.name == "local").unwrap();
+    // 旧列表只列 127.0.0.1 且与 V2 共用 revision
+    let old = home.local_service_registrations();
+    assert_eq!(old.len(), 1);
+    assert_eq!(old[0].name, "local");
+    assert_eq!(old[0].revision, local_v2.revision);
+    // 用 V2 revision 撤销非回环服务
+    home.local_service_remove("lan", lan.revision).unwrap();
+    assert_eq!(home.local_service_registrations_v2().len(), 2);
+    // 历史已存储的非法地址记录加载后保留，可列出/撤销，但再次发布同地址被拒
+    home.services.borrow_mut().push(PublishedService {
+        name: "legacy-evil".into(), addr: "8.8.8.8:80".parse().unwrap(), proto: "tcp".into(), env: vec![],
+    });
+    let listed = home.local_service_registrations_v2();
+    assert!(listed.iter().any(|r| r.name == "legacy-evil" && r.host.to_string() == "8.8.8.8"));
+    assert!(!home.local_service_registrations().iter().any(|r| r.name == "legacy-evil"));
+    assert_eq!(home.publish("legacy-evil2".into(), "8.8.8.8:80".parse().unwrap(), "tcp".into(), vec![]).unwrap_err().code, ErrorCode::InvalidInput);
+    let rev = listed.iter().find(|r| r.name == "legacy-evil").unwrap().revision;
+    home.local_service_remove("legacy-evil", rev).unwrap();
+    assert!(!home.local_service_registrations_v2().iter().any(|r| r.name == "legacy-evil"));
+}
+
+// covers: R287 F287-3
+#[test]
+fn agent_credentials_are_denied_local_service_registrations_v2() {
+    use nexus_core_proto::authz::AgentCert;
+    use nexus_wire::{AgentCredential, ErrorCode};
+    let (_, home, _) = pair();
+    let root = SecretKey::from_seed([3; 32]);
+    let agent_key = SecretKey::from_seed([4; 32]);
+    let cert = AgentCert {
+        agent: agent_key.public(),
+        label: "bot".into(),
+        not_before: Timestamp(0),
+        not_after: Timestamp(1_000_000),
+        grants: Vec::new(),
+    }
+    .issue(&root);
+    let valid = AgentCredential { cert, secret: [4; 32] };
+    let err = home.check_credential(&valid, &CtlRequest::LocalServiceRegistrationsV2).unwrap_err();
+    assert_eq!(err.code, ErrorCode::Denied);
+}

@@ -254,6 +254,10 @@ M7.1 起，同一协议主版本内的任何两个版本互相连得上（R65）
 本机控制通道追加 `CtlRequest::SpeedTest { device: Option<String>, seconds: u32 }` 与 `CtlResponse::SpeedTest(SpeedTestReport)`
 （`device` 为空时选在线、往返最小的其他设备；`seconds` 为 0 时取 4）。新增 fixtures `19.30.txt`。
 
+### 19.34：本机服务发布登记含目标主机（R287）
+
+本机控制通道末尾追加 `CtlRequest::LocalServiceRegistrationsV2` 与 `CtlResponse::LocalServiceRegistrationsV2(Vec<LocalServiceRegistrationV2>)`（结构在 `LocalServiceRegistration` 之后，含 `name`、`protocol`、`host: core::net::IpAddr`、`port`、`revision`）。旧 `LocalServiceRegistrations` 变体序号/字段/语义不变（仍只列 `127.0.0.1` 的 http/tcp 服务），新旧列表共用 `local_service_revisions` 缓存，agent 凭据调用 V2 仍 `Denied`。`WIRE_MINOR` 33→34；未新增节点间 `Request`/`Response`，旧兼容 fixtures 不变。
+
 ### 19.17：多端口服务组（R159）
 
 请求末尾追加 `SvcGroups`（授权同 `SvcList`，即 `node.info`；回应 `SvcGroups(Vec<ServiceGroupInfo>)`，只含调用者有 `svc.connect@<设备>/svc/<组>` 的组，不含发布方本机地址）、
