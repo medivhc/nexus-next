@@ -22,8 +22,13 @@
 
 ```sh
 export RUN_ROOT="/tmp/nexus-real-$(date +%Y%m%d-%H%M%S)"
-mkdir -p "$RUN_ROOT/evidence"
+mkdir -p "$RUN_ROOT/evidence" "$RUN_ROOT/laptop" "$RUN_ROOT/home"
 export NEXUS_BIN="target/release/nexus"
+# 管理/成员节点 laptop、home 用如下隔离数据目录（启动 daemon 的方式见 acceptance-and-environment 的隔离片段；
+# 首次启动 daemon 会创建数据目录）。手机用自己的应用数据目录。
+export NODE="${NODE:-laptop}"                      # 当前执行命令的节点名：laptop/home/vps/phone
+export NODE_DATA="${NODE_DATA:-$RUN_ROOT/$NODE/data}"
+export ADMIN_DATA="${ADMIN_DATA:-$RUN_ROOT/laptop/data}"
 git rev-parse HEAD > "$RUN_ROOT/evidence/commit.txt"
 git status --short >> "$RUN_ROOT/evidence/commit.txt"
 adb devices -l > "$RUN_ROOT/evidence/adb-devices-before.txt"
@@ -102,12 +107,12 @@ done
 
 | 发起方 | 目标 | 终端/执行结果 | `status.path` | `status.rtt_ms` | `path` 关键字段 | 证据文件 |
 | --- | --- | --- | --- | --- | --- | --- |
-| phone | home | 回显 `matrix-phone-home-ok`；会话断开后仍在 | `direct`/`relay` | 实测值或 `null` | `local`/`remote`/`kind`/`rtt_us` | UI 截图 + `pair-*.json` |
+| phone | home | 回显 `matrix-phone-home-ok`；会话断开后仍在 | `direct`/`relay` | 实测值或 `null` | `local`/`remote`/`kind`/`rtt_ms` | UI 截图 + `pair-*.json` |
 | home | phone | `exec` `exit_code: 0`，`stdout` 含 `matrix-ok` | 同上 | 同上 | 同上 | `pair-home-phone-*.json` |
 
 - 真机 UI 路径（管理界面终端）必须有人工/截图证据；根调试 CLI 只能作为补充，不替代 UI 截图。
 - `status.path`、`path[].kind` 是节点/链路级证据，**不是** HTTP 首字节延迟；不要把 `rtt_ms` 写成服务响应时间。
-- 若某对走 `relay` 或 `transit`，在记录里注明实际中继/转接设备；需要原连接/原流连续性时另按
+  它们只有 `direct`/`relay` 两值，**不呈现 transit**；若某对走 `relay` 或可能经转接，需另跑 `transit status`/`transit reachability` 判定并把 `direct`/`relay` 与实际转接设备分开记录，不能把 transit 直接记成 relay。需要原连接/原流连续性时另按
   [公网原流连续性验收](../../../../docs/feature-points/relay-field-acceptance.md) 执行，不能用重新执行成功冒充。
 
 ### 4. ADB 发布配对（真机）
@@ -140,20 +145,21 @@ adb -s 127.0.0.1:15555 shell echo nexus-adb-ok | tee "$RUN_ROOT/evidence/adb-she
 
 ### 5. 现网 pairwise 连通矩阵（所有在线节点）
 
-在每台节点上执行（每台节点的数据目录用 `--data-dir` 或 `NEXUS_DATA_DIR` 隔离）：
+在每台节点上执行（每台节点的数据目录用 `--data-dir` 或 `NEXUS_DATA_DIR` 隔离；每换一台节点就更新 `NODE`/`NODE_DATA`，例如 `NODE=home NODE_DATA="$RUN_ROOT/home/data"`）：
 
 ```sh
-"$NEXUS_BIN" --data-dir "$NODE_DATA" ls --json > "$RUN_ROOT/evidence/$NODE-ls.json"
-"$NEXUS_BIN" --data-dir "$NODE_DATA" status --json > "$RUN_ROOT/evidence/$NODE-status.json"
-"$NEXUS_BIN" --data-dir "$NODE_DATA" doctor --json > "$RUN_ROOT/evidence/$NODE-doctor.json"
-"$NEXUS_BIN" --data-dir "$NODE_DATA" relay ls --json > "$RUN_ROOT/evidence/$NODE-relay.json"
-"$NEXUS_BIN" --data-dir "$NODE_DATA" transit status --json > "$RUN_ROOT/evidence/$NODE-transit.json"
+: "${NODE:?先设置 NODE}"; : "${NODE_DATA:?先设置 NODE_DATA}"  # §0 已给出赋值示例
+"$NEXUS_BIN" --data-dir "$NODE_DATA" ls --json > "$RUN_ROOT/evidence/${NODE}-ls.json"
+"$NEXUS_BIN" --data-dir "$NODE_DATA" status --json > "$RUN_ROOT/evidence/${NODE}-status.json"
+"$NEXUS_BIN" --data-dir "$NODE_DATA" doctor --json > "$RUN_ROOT/evidence/${NODE}-doctor.json"
+"$NEXUS_BIN" --data-dir "$NODE_DATA" relay ls --json > "$RUN_ROOT/evidence/${NODE}-relay.json"
+"$NEXUS_BIN" --data-dir "$NODE_DATA" transit status --json > "$RUN_ROOT/evidence/${NODE}-transit.json"
 
-for peer in $(jq -r '.devices[] | select(.self == false) | .name' "$RUN_ROOT/evidence/$NODE-ls.json"); do
-  "$NEXUS_BIN" --data-dir "$NODE_DATA" status "$peer" --json > "$RUN_ROOT/evidence/$NODE-$peer-status.json"
-  "$NEXUS_BIN" --data-dir "$NODE_DATA" path "$peer" --json > "$RUN_ROOT/evidence/$NODE-$peer-path.json"
+for peer in $(jq -r '.devices[] | select(.self == false) | .name' "$RUN_ROOT/evidence/${NODE}-ls.json"); do
+  "$NEXUS_BIN" --data-dir "$NODE_DATA" status "$peer" --json > "$RUN_ROOT/evidence/${NODE}-${peer}-status.json"
+  "$NEXUS_BIN" --data-dir "$NODE_DATA" path "$peer" --json > "$RUN_ROOT/evidence/${NODE}-${peer}-path.json"
   "$NEXUS_BIN" --data-dir "$NODE_DATA" exec "$peer" --json -- sh -c 'printf "ok\n"' \
-    > "$RUN_ROOT/evidence/$NODE-$peer-exec.json" || true
+    > "$RUN_ROOT/evidence/${NODE}-${peer}-exec.json" || true
 done
 ```
 
@@ -169,10 +175,12 @@ done
 不带 `--probe` 只读已有观测（超过 5 分钟的样本视为过期/未知）：
 
 ```sh
+peer="${peer:-phone}"           # 目标设备名（按实际替换）
+service="${service:-web}"       # 已发布的服务名（按实际替换）
 "$NEXUS_BIN" --data-dir "$NODE_DATA" service health "$peer/$service" --json \
-  > "$RUN_ROOT/evidence/$NODE-$peer-$service-health.json"
+  > "$RUN_ROOT/evidence/${NODE}-${peer}-${service}-health.json"
 "$NEXUS_BIN" --data-dir "$NODE_DATA" service health "$peer/$service" --probe --json \
-  > "$RUN_ROOT/evidence/$NODE-$peer-$service-probe.json"
+  > "$RUN_ROOT/evidence/${NODE}-${peer}-${service}-probe.json"
 ```
 
 - 记录 `state`、`reachable`、`source`、`observed_at`、`connect_ms`；HTTP 另记 `ttfb_ms`/`total_ms`，UDP 另记
@@ -188,8 +196,10 @@ done
 ## Gotchas
 - **真机标签只给物理手机**：redroid、AOSP 模拟器、Linux netns、GitHub runner、`PASS(real)` 的本地多进程都不是
   `PASS(real-device)`；模拟器结果不能清掉真机未验项（尤其功耗、蜂窝切换、Doze/OEM 后台、无线调试配对）。
-- **WebAuthn 开发锚点用 localhost**：`--anchor-dev` 页面和登记 URL 要用 `http://localhost:<端口>`；
-  `http://127.0.0.1` 不是安全上下文，通行密钥仪式会失败。
+- **WebAuthn 开发锚点页面用 localhost**：`--anchor-dev` 的页面、`anchor set` 与登记 URL 要用
+  `http://localhost:<端口>`；`http://127.0.0.1` 虽是浏览器安全上下文，但通行密钥 RP ID 会变成 `127.0.0.1`，
+  而 HTTP 开发锚点只接受 RP ID `localhost`，仪式会失败。`--relay` 与 `curl` 仍可用 `http://127.0.0.1:<端口>`
+  与 `--anchor-dev` 的监听地址保持一致（避免 `localhost` 先解析 `::1`）。
 - **status 没有 `code` 字段**：当前 `status --json` 用 `online`/`path`/`rtt_ms`/`roster_version`/`last_seen_ms`；
   旧脚本里的 `.code == 0` 判断已过时。
 - **无线调试端口会变**：每次重新打开无线调试端口都可能不同，必须在手机上重新“确认发布”；取消发布只撤回
@@ -197,6 +207,6 @@ done
 - **ADB 配对是授权面**：发布 `adb` 后所有获现有规则授权的设备都能调试手机；验收结束必须取消发布。
 - **`service health --probe` 是显式操作**：会真实发包并受发布节点/发起侧的频控与计费限制；移动端省电模式
   下不要循环探测。`--probe` 失败时按退出码与 JSON 错误分类记录，不把未知写成失败或成功。
-- **路径 RTT ≠ 服务延迟**：`path --json` 的 `rtt_us` 是节点/路径往返；`service health` 的 `connect_ms`、
+- **路径 RTT ≠ 服务延迟**：`path --json` 的 `rtt_ms` 是节点/路径往返；`service health` 的 `connect_ms`、
   `ttfb_ms`、`total_ms` 是服务级观测，来源与时间必须一起记录。
 - **不要贴秘密**：恢复码、agent 凭据、Vault 值、短加入码的记录和完整原始日志只放本地证据，公开报告用脱敏摘要。

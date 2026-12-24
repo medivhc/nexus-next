@@ -39,12 +39,13 @@
 
 ```yaml
 # 示例片段：后续 PR 才创建 .github/workflows/routines.yml；本 PR 不落地。
+# 仅示意触发分流；各 job 的检查步骤按第 2/3/4 节实现，只读写 $GITHUB_STEP_SUMMARY / artifact。
 name: Maintenance routines
 on:
   schedule:
     - cron: '0 4 1 * *'      # 每月 1 日 04:00 UTC：死代码清理报告
     - cron: '0 3 * * 0'      # 每周日 03:00 UTC：属性/模糊测试
-    - cron: '30 2 * * 1'     # 每周一 02:30 UTC：依赖与 CI 健康巡检
+    - cron: '30 5 * * 1'     # 每周一 05:30 UTC：依赖与 CI 健康巡检（尽量避开每日 02:17 nightly）
   workflow_dispatch:
     inputs:
       routine:
@@ -57,16 +58,55 @@ concurrency:
   group: nexus-routine-${{ inputs.routine || github.event.schedule }}
   cancel-in-progress: false
 jobs:
-  report:
+  route:
+    runs-on: ubuntu-24.04
+    outputs:
+      routine: ${{ steps.pick.outputs.routine }}
+    steps:
+      - id: pick
+        env:
+          DISPATCH: ${{ inputs.routine }}
+          SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          key="${DISPATCH:-$SCHEDULE}"
+          case "$key" in
+            dead-code|"0 4 1 * *") id=dead-code ;;
+            fuzz|"0 3 * * 0") id=fuzz ;;
+            dependency-ci|"30 5 * * 1") id=dependency-ci ;;
+            *) echo "未知 routine 触发：$key" >&2; exit 1 ;;
+          esac
+          echo "routine=$id" >> "$GITHUB_OUTPUT"
+  dead-code:
+    needs: route
+    if: needs.route.outputs.routine == 'dead-code'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      # 只读检查并写 $GITHUB_STEP_SUMMARY / artifact；
-      # 需要开草稿 PR 的独立 job 再显式申请 contents: write + pull-requests: write，
-      # 并且只允许推 routine/* 分支，禁止 auto-merge。
+      # 第 2 节：只读扫描与报告；需要开草稿 PR 的独立 job 再显式申请
+      # contents: write + pull-requests: write，并且只允许推 routine/* 分支，禁止 auto-merge。
+  fuzz:
+    needs: route
+    if: needs.route.outputs.routine == 'fuzz'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      # 第 3 节：只读属性测试/模糊测试与报告。
+  dependency-ci:
+    needs: route
+    if: needs.route.outputs.routine == 'dependency-ci'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      # 第 4 节：只读依赖与 CI 健康巡检。
 ```
 
 ## 2. Routine A：死代码清理
@@ -152,7 +192,7 @@ cargo +nightly fuzz run frame_decoder -- -max_total_time=300 -timeout=5 -rss_lim
 ## 4. Routine C：依赖与 CI 健康巡检
 
 ### 频率与触发
-- **每周一次**：`schedule` 建议 `30 2 * * 1`（周一 UTC，避开现有每日 `ci.yml` 的 `17 2 * * *` 时段）；加 `workflow_dispatch`。
+- **每周一次**：`schedule` 建议 `30 5 * * 1`（周一 UTC，尽量避开现有每日 `ci.yml` 的 `17 2 * * *` 启动窗口；全量 CI 可能运行较久，若仍重叠以独立只读运行与下方 concurrency 为准）；加 `workflow_dispatch`。
 - 只读巡检现有 `main` 最近 7 天的 scheduled/main CI 运行结论（失败、取消、flaky、超时）与本仓库静态门禁；不主动触发昂贵全量测试，需要时附 `workflow_dispatch` 建议。
 
 ### 执行内容（只读检查 + 报告）

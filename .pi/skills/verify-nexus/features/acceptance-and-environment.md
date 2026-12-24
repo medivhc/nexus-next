@@ -14,19 +14,30 @@
 
 ## How to get to it (user POV)
 
-### 1. 标注规则（强制条款）
+### 1. 标注规则（证据门槛与报告口径，细化 AGENTS.md §6.3）
 
 | 标签 | 什么证据才能标 | 典型环境 |
 | --- | --- | --- |
 | `PASS(sim)` | 纯逻辑/仿真/假传输/虚拟时钟测试真实运行且退出码 0；有命令、提交、测试名/断言输出 | `cargo test --lib`、`cargo test --test scenarios -- sim`、仿真后端 |
 | `PASS(real)` | 同一主机上真实二进制/真实 OS 套接字/真实 iroh 回环/真实本地服务运行通过；**不含物理手机** | 本机多进程、`nexus` 真 IPC、真实 iroh 回环 |
-| `PASS(netns)` / `PASS(container)` | Linux netns/veth/tc 或容器内运行通过，记录镜像/内核/命令；不能冒充真机 | `linux_netns`、`enrollment_netns_e2e.py`、Docker |
+| `PASS(netns)` / `PASS(container)` | Linux netns/veth/tc 或容器内运行通过，记录镜像/内核/命令；不能冒充真机 | `tools/enrollment_netns_e2e.py`、`.github/workflows/product-v1.yml` 的 `netns` job、Docker |
 | `PASS(redroid)` / `PASS(AOSP)` | Android 容器或 AOSP 模拟器真实运行通过，记录镜像/ABI/系统版本；**仍不是真机** | redroid、AOSP emulator、`tools/android_*_e2e.py` |
 | `PASS(chromium)` | 真实无头/有头 Chromium 驱动页面通过，记录构建产物和浏览器路径 | `web/` 单测、`tools/web-e2e/*.mjs`、管理页 |
 | `PASS(real-device)` | 在**物理设备**（写明型号、Android/OS 版本、构建 SHA、网络环境）按用户路径执行通过；有 UI 截图/录音/抓包/JSON 证据 | 真实 Android 手机、真实 Wi-Fi/蜂窝、实际异网 |
 | `NOT_RUN` | 尚未执行、前置条件不具备或环境缺少依赖；必须写明原因与剩余步骤 | 无真机、无 SDK、无 VPS、未触发 workflow |
 | `BLOCKED(real-device)` | 实现与自动/模拟证据存在，但必须物理设备/真实网络/硬件才能确认，当前无法执行 | Android 真机功耗/蜂窝/Doze/OEM、真实无线调试 |
 | `FAIL` | 实际运行过且失败；必须给出命令、退出码、日志位置，不得用“已知问题”掩盖 | 任何环境 |
+
+**与 AGENTS.md §6.3 的标签关系（细化，不放松）**
+
+本表是 [AGENTS.md](../../../../AGENTS.md) §6.3 既有标签集的细化，不新增通过口径、也不把任何模拟/容器/浏览器结果升级为真机。在单独 PR 把这些细化标签及自动检查同步进 AGENTS.md §6.3 之前，本表作为报告与评审口径（review hint），不单独作为新增硬门禁：
+
+| 本表标签 | 对应 AGENTS.md §6.3 | 说明 |
+| --- | --- | --- |
+| `PASS(sim)` / `PASS(redroid)` / `PASS(AOSP)` / `PASS(real-device)` / `NOT_RUN` / `BLOCKED(real-device)` / `FAIL` | 同名 | 完全沿用既定标签 |
+| `PASS(real)` | `PASS(sim)`（更细的环境说明） | 本机真实二进制/回环，仍非物理真机 |
+| `PASS(netns)` / `PASS(container)` | `PASS(sim)`（更细的环境说明） | Linux netns/容器结果，必须记录环境，不能标真机 |
+| `PASS(chromium)` | `PASS(sim)`（更细的环境说明） | 真实浏览器驱动结果，必须记录浏览器路径与产物，不能标真机 |
 
 **判定红线**
 - 模拟器、redroid、AOSP、netns、loopback、GitHub runner、`PASS(real)` 的本地多进程**一律不能标成**
@@ -57,31 +68,49 @@ verify_env() {
 }
 verify_env
 
-# 单节点命令的隔离写法（任选其一，整次运行保持一致）
-NEXUS_DATA_DIR="$NEXUS_VERIFY_ROOT/laptop/data" "$NEXUS_BIN" init --name laptop --skip-recovery-check --json
-"$NEXUS_BIN" --data-dir "$NEXUS_VERIFY_ROOT/home/data" join --json
-
-# 启动两个隔离常驻程序（daemon 不继承别的节点的数据目录）
+# 先启动两个隔离常驻程序（init/join/approve 都经本机 ctl 通道发给 daemon，必须先起 daemon）
 "$NEXUS_BIN" --data-dir "$NEXUS_VERIFY_ROOT/laptop/data" daemon --name laptop \
   --anchor-dev 127.0.0.1:8080 --page-dir web/dist --no-discovery \
   --agent-socket "$NEXUS_VERIFY_ROOT/laptop/agent.sock" \
   > "$NEXUS_VERIFY_ROOT/laptop/daemon.log" 2>&1 &
+echo $! > "$NEXUS_VERIFY_ROOT/laptop/daemon.pid"
 "$NEXUS_BIN" --data-dir "$NEXUS_VERIFY_ROOT/home/data" daemon --name home \
   --relay http://127.0.0.1:8080 --no-discovery \
   --agent-socket "$NEXUS_VERIFY_ROOT/home/agent.sock" \
   > "$NEXUS_VERIFY_ROOT/home/daemon.log" 2>&1 &
+echo $! > "$NEXUS_VERIFY_ROOT/home/daemon.pid"
 
 # 就绪判断（status --json 用 online，不是 code）
 for node in laptop home; do
   "$NEXUS_BIN" --data-dir "$NEXUS_VERIFY_ROOT/$node/data" status --json | jq -e '.online == true' >/dev/null
 done
+
+# 建立网络：init 的 --json 输出含 recovery_code；只写 0600 私有文件，脱敏后再进 evidence
+umask 077
+INIT_JSON=$("$NEXUS_BIN" --data-dir "$NEXUS_VERIFY_ROOT/laptop/data" \
+  init --name laptop --skip-recovery-check --json)
+printf '%s\n' "$INIT_JSON" | jq -e '.recovery_code' >/dev/null
+printf '%s\n' "$INIT_JSON" | jq -r '.recovery_code' > "$NEXUS_VERIFY_ROOT/laptop/recovery-code.txt"
+printf '%s\n' "$INIT_JSON" | jq 'del(.recovery_code)' > "$NEXUS_VERIFY_ROOT/evidence/cli/init-laptop.json"
+unset INIT_JSON
+
+# home 申请入网；必须由管理设备 device approve 后才真正入网
+JOIN_JSON=$("$NEXUS_BIN" --data-dir "$NEXUS_VERIFY_ROOT/home/data" join --json)
+JOIN_CODE=$(printf '%s\n' "$JOIN_JSON" | jq -r '.code')
+unset JOIN_JSON
+"$NEXUS_BIN" --data-dir "$NEXUS_VERIFY_ROOT/laptop/data" device approve "$JOIN_CODE" \
+  --name home --json > "$NEXUS_VERIFY_ROOT/evidence/cli/approve-home.json"
+unset JOIN_CODE
+"$NEXUS_BIN" --data-dir "$NEXUS_VERIFY_ROOT/laptop/data" ls --json \
+  > "$NEXUS_VERIFY_ROOT/evidence/cli/ls-laptop.json"
 # 隔离 HOME 时还可以给每个进程加：HOME="$NEXUS_VERIFY_ROOT/$node"（避免默认数据目录/配置被读到）
 ```
 
 - `--json` 的 `init`/`rotate-root`/`recover --from-shares` 必须显式 `--skip-recovery-check`（否则退出 102）；
-  终端交互运行请按提示抄写恢复码。不要把恢复码存进证据仓库或 Vault（`vault put` 会拒绝恢复码）。
+  终端交互运行请按提示抄写恢复码。`--json` 输出里的 `recovery_code` 会直接进 stdout/日志，务必重定向到
+  `0600` 私有文件或剥离后再保存证据；不要把恢复码存进证据仓库或 Vault（`vault put` 会拒绝恢复码）。
 - Agent 凭据访问本机时，调用方需要同时隔离 `NEXUS_AGENT_SOCKET`（与 daemon 启动的 `--agent-socket` 一致），
-  否则会连到用户真实入口；验收结束按 PID 文件杀进程，禁止 `pkill nexus`。
+  否则会连到用户真实入口；验收结束按上面写入的 PID 文件（`$NEXUS_VERIFY_ROOT/*/daemon.pid`）杀进程，禁止 `pkill nexus`。
 - 真机/现网节点也必须各自用独立 `--data-dir`/`NEXUS_DATA_DIR`；不要把验收数据写进用户日常数据目录。
 - 沙盒（不能开 Unix 域套接字、仅允许 IPv4 回环 TCP）另按 [sandbox-node](../../../../docs/sandbox-node.md)：
   显式 `NEXUS_DATA_DIR` + `NEXUS_LOCAL_CONTROL_TCP=1`，只跑允许的 `--local-only`/回环验证；控制入口 marker
@@ -101,7 +130,7 @@ done
 
 ### 4. 每类改动对应的最小验收集
 
-“最小”指提交前至少实际运行并记录下列项；有可用环境时再加对应目标环境。全部命令/路径均已在仓库实查。
+“最小”指提交前至少实际运行并记录下列项；有可用环境时再加对应目标环境。下表命令/路径已对照仓库实查（2026-12-24 复核）。
 
 | 改动类型 | 沙盒/本地必做（fast） | 定向/完整补充 | 目标环境（真机/现网） |
 | --- | --- | --- | --- |

@@ -60,7 +60,7 @@ NEXUS_BIN=target/release/nexus               # adjust for dev profile
 RUN_ROOT=$(mktemp -d -t nexus-verify-XXXXXX)   # on Windows: $env:TEMP\nexus-verify-$(Get-Random)
 mkdir -p "$RUN_ROOT/laptop" "$RUN_ROOT/home"
 
-# laptop = anchor (serves web UI + relay on localhost:8080)
+# laptop = anchor (serves web UI + relay on 127.0.0.1:8080; page/enroll URLs use localhost)
 $NEXUS_BIN --data-dir "$RUN_ROOT/laptop/data" daemon --name laptop \
   --anchor-dev 127.0.0.1:8080 --page-dir web/dist \
   --no-discovery --agent-socket "$RUN_ROOT/laptop/agent.sock" &
@@ -320,7 +320,7 @@ The skill ships these executables in `.pi/skills/verify-nexus/helpers/`:
 
 - `launch-daemons.sh` / `doctor.sh` 检查 `status --json` 的 `.code == 0`，但当前 `status --json` 字段是 `{schema, name, node_id, online, role, roster_version, version, started_at_ms, uptime_ms, rtt_ms, path, last_seen_ms, ...}`，没有 `code`；应判 `online == true`（见 `features/acceptance-and-environment.md` 的直接命令）。
 - `cli-drive.sh` 给 `init` 自动追加 `--json` 但没有 `--skip-recovery-check`；当前 CLI 对带 `--json` 的 `init` 会以退出码 102 拒绝，必须显式加 `--skip-recovery-check`（或在终端交互回填）。
-- `features/anchor-relay.md` 已把开发锚点 URL 统一为 `http://localhost:8080`（WebAuthn 安全上下文要求；`127.0.0.1` 不是 `localhost`）。
+- `features/anchor-relay.md` 把开发锚点的页面/`anchor set`/`web enroll` URL 用 `http://localhost:8080`（通行密钥 RP ID 只接受 `https://<域名>` 或开发用 `http://localhost`；`http://127.0.0.1` 虽是安全上下文，但 RP ID `127.0.0.1` 会被 HTTP 拒绝），而 `--relay`/`curl` 用 `http://127.0.0.1:8080` 与 `--anchor-dev` 监听地址一致、避免 `localhost` 先解析 `::1`。
 
 在这些脚本修正前，以本文的直接命令和新 feature 文档为准；不要用它们产出的失败/跳过结果冒充 `PASS`。
 
@@ -369,7 +369,7 @@ for i in $(seq 1 50); do curl -sf http://127.0.0.1:8080 >/dev/null && break; sle
 
 # 3. Drive CLI flow (see features/acceptance-and-environment.md for the direct commands;
 #    helpers/cli-drive.sh currently needs the drift fixes listed above)
-# 4. Drive web flow (localhost origin is required for WebAuthn)
+# 4. Drive web flow (page/enroll origin must be http://localhost for WebAuthn RP ID)
 node .pi/skills/verify-nexus/helpers/web-drive.mjs \
   --nexus "$NEXUS_BIN" --dist web/dist --run-root "$RUN_ROOT" \
   > "$RUN_ROOT/evidence/web/evidence.json"

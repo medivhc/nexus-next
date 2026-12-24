@@ -18,13 +18,13 @@
 | **网络根密钥 / 恢复码**（`root_key.bin`） | **只在管理设备上**；`init` 生成的恢复码就是根密钥种子本身，终端交互要求抄写回填，非交互必须显式 `--skip-recovery-check`（`crates/nexus-cli/src/lib.rs:218-233`、`crates/nexus-runtime/src/lib.rs:4890-4924`） | 管理设备 + 用户离线保存的恢复码副本 | **整个网络被接管**：重签名名册、签发/撤销 agent、登记网页通行密钥、改锚点/转接策略、读取/重加密 Vault；旧恢复码在 `rotate-root` 后立即失效（`crates/nexus-runtime/src/lib.rs:5113-5170`） |
 | **名册**（`roster.bin`、`root_pub.bin`） | 根密钥 Ed25519 签名；版本单调递增；校验根、严格签名和内容自洽后才采用（`crates/nexus-core-proto/src/roster.rs:147-244,299-312`） | 所有已入网设备持有签名副本 | 无法伪造/降级；**但名册内容对成员设备可见**：设备名、角色、撤销记录、网页通行密钥公钥与授权、锚点地址 |
 | **加入码**（长码 `nxj2-…` / 短码 `XXXXX-XXXXX`） | 一次性随机数 + 设备地址提示，默认 10 分钟过期；短码 50 位随机，经 Argon2id 派生碰头服务位置与加密密钥，记录加密后放碰头服务（`crates/nexus-core-proto/src/joincode.rs:1-143`、`crates/nexus-runtime/src/lib.rs:392-397,4926-5009`） | 新设备展示、管理设备输入；短码内容在碰头服务上是密文 | 有效期内拿到加入码可让该新设备接受另一套名册；短码/长码都不应进公开渠道或日志。批准仍需管理设备根密钥 |
-| **Agent 凭据**（`nxa1-…`） | 管理设备根密钥签发的 `SignedAgentCert` + agent 自己的私钥；含 `label`、`not_before/not_after`、能力/资源授权（`crates/nexus-core-proto/src/authz.rs:94-137`、`crates/nexus-wire/src/lib.rs:2474-2497`） | 用户/agent 持有凭据文本；管理设备记录签发与撤销 | 泄露后在他人在场期间可做凭据授权的事；可被 `nexus agent revoke` 撤销进名册，过期与撤销在每次请求复查。高危动作可用 `ask.` / `sign.` 授权改为本人即时/签名批准 |
+| **Agent 凭据**（`nxa1-…`） | 管理设备根密钥签发的 `SignedAgentCert` + agent 自己的私钥；含 `label`、`not_before/not_after`、能力/资源授权（`crates/nexus-core-proto/src/authz.rs:94-137`、`crates/nexus-wire/src/lib.rs:2474-2497`） | 用户/agent 持有凭据文本；管理设备记录签发与撤销 | 泄露后在有效期内可做凭据授权的事；可被 `nexus agent revoke` 撤销进名册，过期与撤销在每次请求复查。高危动作可用 `ask.` / `sign.` 授权改为本人即时/签名批准 |
 | **网页通行密钥与网页会话** | 私钥在浏览器/认证器，公钥+授权登记进名册；网页会话由设备密钥签名、最长 12 小时，按 `credential_id`/浏览器/标签匹配（`crates/nexus-core-proto/src/authz.rs:18-46,385-409`、`crates/nexus-runtime/src/lib.rs:2511-2578`） | 用户浏览器/认证器；服务端/设备验证签名 | 拿到通行密钥或已登录浏览器可访问被授权的设备/终端/Drive；`nexus web revoke` 可撤销。网页默认授权含 `term.session.*@**` 与 `node.info@**`（`DEFAULT_WEB_GRANTS`），见 `crates/nexus-runtime/src/lib.rs:186` 与 `docs/drive-security.md` |
 | **Vault 秘密** | `vault-v1.bin` 只存认证密文；密钥由「根私钥 × 设备公钥」X25519 共享秘密 + 条目名经 BLAKE3 派生，每台授权设备一份密文，带 16 字节随机盐和 16 字节认证标签（`crates/nexus-core-proto/src/vault.rs:29-82`、`crates/nexus-runtime/src/vault.rs:389-433`） | 管理设备写入；只有被列入 `devices` 的设备持有对应密文；管理设备根密钥可解；本机本人可读（记审计） | 任一获授权设备被攻陷，该设备上已授权的条目即泄露；发现设备失陷后需 `rotate-needed` 并重新 `vault put`。恢复码被禁止写入 Vault（`crates/nexus-runtime/src/vault.rs:248-260`） |
 | **Drive 工作区内容** | 传输端到端加密；**磁盘明文**（CAS 对象 + `drive-v2.bin`），见 [docs/drive-security.md](docs/drive-security.md) | 存储设备持有全部内容；其他设备只持有同步/取回过的对象 | 存储设备磁盘、完整节点 TUN 或终端权限可读到内容；Drive 授权按工作区/设备计算，不能替代磁盘加密；已知对象隔离/无 GC 等限制以 `docs/drive-security.md` 为准 |
 | **本地控制入口** | Unix 本人入口 `ctl.sock` 权限 `0600`；agent 入口 `agent.sock` `0666`但必须带凭据；Linux 沙盒 TCP 入口用 `0600` marker 内随机密钥做 HMAC 双向认证并持实例锁（`crates/nexus-cli/src/ctl_endpoint.rs:1-10,60-108`、`crates/nexus-cli/src/ctl_tcp.rs:30-67,137-154,202-228,367-425`） | 与数据目录同一 OS 用户的进程；agent 凭据持有者 | 同一 OS 用户或 root 可连本人入口，等价于控制该节点；agent 入口只凭凭据，不能做管理操作（`crates/nexus-runtime/src/lib.rs:2234-2384`） |
 | **网页管理入口 `nexus ui`** | 只监听回环；每次启动随机一次性登录令牌，会话 Cookie HttpOnly/SameSite；每请求校验 Host（防 DNS 重绑定），写请求校验同源 Origin；严格 CSP（`crates/nexus-cli/src/ui_server.rs:1-9,107-127,174-209,267-269`） | 本机用户终端打印的登录链接 | 同机可访问回环端口者若拿到一次性令牌或会话 Cookie 可操作管理面；令牌只在终端打印一次 |
-| **Android VPN/分流策略** | `VpnService` 不导出（`BIND_VPN_SERVICE` 权限）；`.Automation` 入口要求 `DUMP` 权限；管理 Activity 不导出；默认禁止明文 HTTP，仅放行本机回环开发页（`android/AndroidManifest.xml`、`android/res/xml/network_security_config.xml`） | 手机系统授予的 VPN 权限 + 本机核心 | 见第 4.10 节：按应用归属未知/共享 UID 冲突/策略冲突时关闭连接（fail-closed）；停用/被其他 VPN 取代后不再自启 |
+| **Android VPN/分流策略** | `VpnService` 不导出（`BIND_VPN_SERVICE` 权限）；`.Automation` 入口要求 `DUMP` 权限；管理 Activity 不导出；默认禁止明文 HTTP，仅放行本机回环开发页（`android/AndroidManifest.xml`、`android/res/xml/network_security_config.xml`） | 手机系统授予的 VPN 权限 + 本机核心 | 见第 2 节「Android VPN 与按应用分流的 fail-closed」：按应用归属未知/共享 UID 冲突/策略冲突时关闭连接（fail-closed）；停用/被其他 VPN 取代后不再自启 |
 
 **不在仓库内的信任材料**：官方生产托管发现服务与官方推送中继均**未部署**（`crates/nexus-runtime/src/enrollment.rs:1301`、`crates/nexus-wire/src/lib.rs:2342`、`crates/nexus-runtime/src/push_wake.rs:40`）。当前审批入网需要用户自建或托管兼容发现实例；不存在可被当作既有线上根信任的官方托管端点。
 
@@ -80,7 +80,8 @@ Agent 模型默认只拥有管理设备签发时写明的 `能力@资源`，而�
 - **Peer Transit（转接）**：默认策略允许成员发起且任何成员设备可承担（R188），但承担者还必须**本机显式打开**且管理策略授权；目标/发起方必须在名册；转接节点签发最长 15 分钟的短期 `TransitCapability`，绑定网络、请求方、目标、转接节点和有效期（30 秒签发时钟容差、过期严格），并受并发、带宽、总字节、时长上限约束；转接节点只搬运加密 QUIC 包，看不到 A–C 的会话密钥，但能看到转发元数据和流量大小；所有请求/拒绝写 `net.transit` 审计（`crates/nexus-core-proto/src/connectivity.rs:102-149,367-453`、`crates/nexus-runtime/src/connectivity.rs:990-1054,1158-1215`、`crates/nexus-fabric-iroh/src/transit.rs:293-354,416-447`）。
 - **Agent 凭据不能使用连通性/转接接口**：连通性 RPC 只接受设备身份，agent 凭据发起 `TransitDial` 会被拒绝并记拒绝事件（`crates/nexus-runtime/src/connectivity.rs:774-780`）。
 - **不防**：被授权/被盗的转接节点可以看到谁在何时经它连接、用了多少流量，并可选择拒绝服务；带宽上限按 1 秒窗口计，可能短暂超出（见 `docs/feature-points/relay-mesh.md`）；公共中继不可用或被打洞失败时只能按设计留在中继或报错，不保证匿名性和抗 DDoS。
-- **未实现**：完整可达性矩阵只对管理设备/管理诊断权限开放（`crates/nexus-runtime/src/connectivity.rs:797-815,1730-1768`）；没有匿名化、混淆或隐藏元数据的中继协议。
+- **受限（已实现）**：完整可达性矩阵只对管理设备/管理诊断权限开放（`crates/nexus-runtime/src/connectivity.rs:797-815,1730-1768`）。
+- **未实现**：没有匿名化、混淆或隐藏元数据的中继协议。
 
 ### P2 — Vault 与 Drive 的隐私边界
 
@@ -143,7 +144,7 @@ Agent 模型默认只拥有管理设备签发时写明的 `能力@资源`，而�
 - 名册/根/签名/版本校验失败，对端不在名册、已被吊销、报名册版本落后且未更新；任何“先放行再补验证”都违反现有模型。
 - 设备级/agent 级授权检查失败、证书过期/未生效/撤销、断言目标或动作不匹配、时钟偏斜超限、重放；审批超时、被拒、取消或缺少签名裁决；`ask`/`sign` 被旧代码当成永不匹配能力是**预期的拒绝**，不要改成放行。
 - 固定出口/地域/稳定出口约束不满足、出口设备拒绝/不可达、SOCKS5 上游拒绝 `UDP ASSOCIATE`、FakeIP 缓存规则已删除、DNS 拦截规则命中：必须阻断，禁止回退 Direct 或换一条未授权出口。
-- 入网: 发现服务不可达/签名/证书 pin 不符、邀请过期/网络不符、PoS 公钥不匹配、未核对 SAS、委托审批授权不属于该设备/已过期/已撤销，必须拒绝并记审计；发现服务本身不能当作放行依据。
+- 入网: 发现服务不可达/签名/证书 pin 不符、邀请过期/网络不符、PoP 公钥不匹配、未核对 SAS、委托审批授权不属于该设备/已过期/已撤销，必须拒绝并记审计；发现服务本身不能当作放行依据。
 - Android 未知 UID、共享 UID 冲突、按应用归属失败且配置了应用规则、全量接管但无法归因、VPN 授权失败：关闭或拒绝该流，不放到默认网络。
 - Vault 写入恢复码、agent 写 Vault/改策略/改授权、未授权设备拉取或读取条目、`vault.read` 命中 `ask`/签名释放但未获批准：拒绝。
 - 本地控制入口认证失败（marker 非 0600/内容不符/HMAC 失败/实例冲突）、`nexus ui` 非回环/错误 Host/Origin/无令牌、`nexus --agent ... ui`：拒绝启动或拒绝请求；不要临时放宽文件权限或关掉认证来“让它先跑”。
@@ -159,8 +160,8 @@ Agent 模型默认只拥有管理设备签发时写明的 `能力@资源`，而�
 ## 6. 漏洞报告方式
 
 当前仓库**尚未声明正式安全报告渠道**（没有 `SECURITY` 联系邮箱，也未在文档中启用 GitHub Private Vulnerability Reporting 的承诺）：
-渠道待维护者确定并补充。在此之前：
+渠道待维护者确定并补充，当前**没有可直接使用的私有报告入口**。在此之前：
 
 - 不要在公开 Issue、PR、Discussion 或聊天群贴出可利用细节、恢复码、设备私钥、agent 凭据、Vault 明文、加入码、原始日志或未脱敏抓包。
-- 先通过仓库维护者的私有渠道协调（由维护者确认后更新本节）；报告中提供最小复现、影响版本/提交、环境与脱敏证据。
+- 维护者补充正式渠道前，不要假设已有“私有渠道”可达：若你与维护者已有私下联系方式，可用它协调；没有的话，先保留脱敏证据、暂缓公开技术细节，或只开一个不含漏洞细节的公开 issue 请维护者补充报告渠道。提交内容包含最小复现、影响版本/提交、环境与脱敏证据。
 - 若怀疑根密钥、恢复码、agent 凭据或 Vault 条目已泄露：先在管理设备轮换/撤销（`nexus rotate-root`、`nexus agent revoke`、`nexus device revoke`，Vault 用 `nexus vault rotate-needed` 检查并重新 `nexus vault put`），再处理报告与证据保留；不要在修复前公开披露。
