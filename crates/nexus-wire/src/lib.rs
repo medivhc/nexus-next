@@ -1842,6 +1842,10 @@ pub enum CtlRequest {
     /// 运行时更新电源模式档位（19.33，R281）：Android 外壳切换模式时调用，更新探测退避与自动转接
     /// tick 周期等动态策略（传输层心跳配置在下次运行时启动/重连生效）。回应 `Ok`。
     SetPowerMode { mode: String },
+    /// Local-only fenced job worker requests. Legacy unfenced variants are rejected by the new daemon.
+    JobClaimV2 { capability: String, worker: String, lease_ms: u64 },
+    JobCompleteV2 { job_id: String, worker: String, attempt: u32, result: Vec<u8> },
+    JobFailV2 { job_id: String, worker: String, attempt: u32, code: String, message: String, retryable: bool },
 }
 
 /// 一台登记的签名审批设备（R137），给人看。

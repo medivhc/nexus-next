@@ -25,7 +25,7 @@ pub const MAX_ERROR_CHARS: usize = 512;
 pub const DEFAULT_LEASE_MS: u64 = 60 * 1000;
 pub const MIN_LEASE_MS: u64 = 1_000;
 pub const MAX_LEASE_MS: u64 = 10 * 60 * 1000;
-/// 同一个任务最多领取多少次；租约超时后重新入队，超过后失败。
+/// 旧任务曾允许最多领取三次；保留常量供兼容，不自动重试任意命令。
 pub const MAX_ATTEMPTS: u32 = 3;
 
 /// 任务状态。进入 `Succeeded`、`Failed`、`Canceled`、`Expired` 后不再改变。
@@ -33,7 +33,7 @@ pub const MAX_ATTEMPTS: u32 = 3;
 pub enum JobStatus {
     /// 等待 worker 领取。
     Queued,
-    /// 已被 worker 领取，租约有效；`lease_until` 过期后重新入队。
+    /// 已被 worker 领取，租约有效；到期后结果不确定，不自动重试。
     Running,
     Succeeded,
     Failed,
@@ -154,6 +154,16 @@ impl Job {
         if self.status.is_terminal() {
             return false;
         }
+        // A recovered legacy queued task with a prior claim may already have effects.
+        // An expired running attempt is never proof that it did not execute.
+        if (self.status == JobStatus::Queued && self.attempts > 0)
+            || (self.status == JobStatus::Running
+                && (now.0 >= self.expires_at.0
+                    || self.lease_until.is_none_or(|until| now.0 >= until.0)))
+        {
+            self.unknown_outcome(now);
+            return true;
+        }
         if now.0 >= self.expires_at.0 {
             self.status = JobStatus::Expired;
             self.worker = None;
@@ -161,19 +171,15 @@ impl Job {
             self.updated_at = now;
             return true;
         }
-        if self.status == JobStatus::Running && self.lease_until.is_some_and(|until| now.0 >= until.0) {
-            self.worker = None;
-            self.lease_until = None;
-            self.updated_at = now;
-            if self.attempts >= MAX_ATTEMPTS {
-                self.status = JobStatus::Failed;
-                self.error = Some(JobError::new("lease_expired", "worker 多次未在租约内完成任务", false));
-            } else {
-                self.status = JobStatus::Queued;
-            }
-            return true;
-        }
         false
+    }
+
+    fn unknown_outcome(&mut self, now: Timestamp) {
+        self.status = JobStatus::Failed;
+        self.error = Some(JobError::new("outcome_unknown", "任务可能已经执行；请人工确认，不自动重新执行", false));
+        self.worker = None;
+        self.lease_until = None;
+        self.updated_at = now;
     }
 
     /// 一个 worker 领取任务。只有排队中的任务能被领取；租约由调用方决定。
@@ -195,12 +201,12 @@ impl Job {
     }
 
     /// 当前持有租约的 worker 完成任务。
-    pub fn complete(&mut self, worker: &str, result: Vec<u8>, now: Timestamp) -> Result<(), String> {
+    pub fn complete(&mut self, worker: &str, attempt: u32, result: Vec<u8>, now: Timestamp) -> Result<(), String> {
         self.refresh(now);
         if self.status != JobStatus::Running {
             return Err("任务不在运行状态".into());
         }
-        if self.worker.as_deref() != Some(worker) {
+        if self.worker.as_deref() != Some(worker) || self.attempts != attempt {
             return Err("不是当前领取任务的 worker".into());
         }
         if result.len() > MAX_RESULT_BYTES {
@@ -214,27 +220,25 @@ impl Job {
         Ok(())
     }
 
-    /// 当前持有租约的 worker 报告失败。可重试且未超过次数时重新排队，否则失败。
-    pub fn fail(&mut self, worker: &str, error: JobError, now: Timestamp) -> Result<(), String> {
+    /// 当前持有租约及领取代次的 worker 报告失败，不自动重试任意命令。
+    pub fn fail(&mut self, worker: &str, attempt: u32, error: JobError, now: Timestamp) -> Result<(), String> {
         self.refresh(now);
         if self.status != JobStatus::Running {
             return Err("任务不在运行状态".into());
         }
-        if self.worker.as_deref() != Some(worker) {
+        if self.worker.as_deref() != Some(worker) || self.attempts != attempt {
             return Err("不是当前领取任务的 worker".into());
         }
         let mut error = error;
-        error.code.truncate(MAX_NAME_CHARS);
-        error.message.truncate(MAX_ERROR_CHARS);
-        self.error = Some(error.clone());
+        error.code = error.code.chars().take(MAX_NAME_CHARS).collect();
+        error.message = error.message.chars().take(MAX_ERROR_CHARS).collect();
+        // No generic worker can establish that its arbitrary command had no side effects.
+        error.retryable = false;
+        self.error = Some(error);
         self.worker = None;
         self.lease_until = None;
         self.updated_at = now;
-        if error.retryable && self.attempts < MAX_ATTEMPTS {
-            self.status = JobStatus::Queued;
-        } else {
-            self.status = JobStatus::Failed;
-        }
+        self.status = JobStatus::Failed;
         Ok(())
     }
 
@@ -243,6 +247,10 @@ impl Job {
         self.refresh(now);
         if self.status.is_terminal() {
             return Err("任务已经结束，不能取消".into());
+        }
+        if self.status == JobStatus::Running {
+            self.unknown_outcome(now);
+            return Ok(());
         }
         self.status = JobStatus::Canceled;
         self.worker = None;
@@ -277,7 +285,7 @@ mod tests {
         j.claim("w1".into(), Timestamp(1_100), DEFAULT_LEASE_MS).unwrap();
         assert_eq!(j.status, JobStatus::Running);
         assert_eq!(j.attempts, 1);
-        j.complete("w1", b"ok".to_vec(), Timestamp(1_200)).unwrap();
+        j.complete("w1", 1, b"ok".to_vec(), Timestamp(1_200)).unwrap();
         assert_eq!(j.status, JobStatus::Succeeded);
         assert_eq!(j.result.as_deref(), Some(b"ok".as_slice()));
         assert!(j.status.is_terminal());
@@ -285,39 +293,74 @@ mod tests {
     }
 
     #[test]
-    fn job_lease_expiry_requeues_then_fails() {
+    fn job_expired_running_attempt_has_unknown_outcome() {
         let mut j = job();
-        for attempt in 1..=MAX_ATTEMPTS {
-            j.claim(format!("w{attempt}"), Timestamp(1_100 + attempt as u64 * 1_000), DEFAULT_LEASE_MS).unwrap();
-            let after = Timestamp(1_100 + attempt as u64 * 1_000 + DEFAULT_LEASE_MS + 1);
-            assert!(j.refresh(after));
-            if attempt < MAX_ATTEMPTS {
-                assert_eq!(j.status, JobStatus::Queued);
-            } else {
-                assert_eq!(j.status, JobStatus::Failed);
-                assert_eq!(j.error.as_ref().map(|e| e.code.as_str()), Some("lease_expired"));
-            }
-        }
+        j.claim("worker".into(), Timestamp(1_100), DEFAULT_LEASE_MS).unwrap();
+        assert!(j.refresh(Timestamp(1_100 + DEFAULT_LEASE_MS)));
+        assert_eq!(j.status, JobStatus::Failed);
+        assert_eq!(j.error.as_ref().map(|e| e.code.as_str()), Some("outcome_unknown"));
+        assert!(j.claim("worker".into(), Timestamp(1_200 + DEFAULT_LEASE_MS), DEFAULT_LEASE_MS).is_err());
     }
 
     #[test]
-    fn job_retryable_failure_requeues_until_limit() {
+    fn job_retryable_failure_is_not_requeued() {
         let mut j = job();
-        j.claim("w1".into(), Timestamp(1_100), DEFAULT_LEASE_MS).unwrap();
-        j.fail("w1", JobError::new("busy", "稍后再试", true), Timestamp(1_200)).unwrap();
-        assert_eq!(j.status, JobStatus::Queued);
-        j.claim("w2".into(), Timestamp(1_300), DEFAULT_LEASE_MS).unwrap();
-        j.fail("w2", JobError::new("bad_input", "输入不合法", false), Timestamp(1_400)).unwrap();
+        j.claim("worker".into(), Timestamp(1_100), DEFAULT_LEASE_MS).unwrap();
+        j.fail("worker", 1, JobError::new("busy", "稍后再试", true), Timestamp(1_200)).unwrap();
         assert_eq!(j.status, JobStatus::Failed);
-        assert_eq!(j.error.as_ref().map(|e| e.code.as_str()), Some("bad_input"));
+        assert!(!j.error.unwrap().retryable);
+    }
+
+    #[test]
+    fn job_same_name_stale_attempt_cannot_settle() {
+        let mut j = job();
+        j.claim("worker".into(), Timestamp(1_100), DEFAULT_LEASE_MS).unwrap();
+        // Fixture models a later authorized generation without enabling automatic retry.
+        j.attempts = 2;
+        assert!(j.complete("worker", 1, b"old".to_vec(), Timestamp(1_200)).is_err());
+        assert!(j.fail("worker", 1, JobError::new("old", "old", false), Timestamp(1_200)).is_err());
+        assert_eq!(j.status, JobStatus::Running);
+        j.complete("worker", 2, b"new".to_vec(), Timestamp(1_300)).unwrap();
+        assert_eq!(j.result.as_deref(), Some(b"new".as_slice()));
+    }
+
+    #[test]
+    fn running_cancel_is_unknown_and_late_completion_rejected() {
+        let mut j = job();
+        j.claim("worker".into(), Timestamp(1_100), DEFAULT_LEASE_MS).unwrap();
+        j.cancel(Timestamp(1_200)).unwrap();
+        assert_eq!(j.status, JobStatus::Failed);
+        assert_eq!(j.error.as_ref().map(|e| e.code.as_str()), Some("outcome_unknown"));
+        assert!(j.complete("worker", 1, vec![], Timestamp(1_300)).is_err());
     }
 
     #[test]
     fn job_wrong_worker_cannot_complete() {
         let mut j = job();
         j.claim("w1".into(), Timestamp(1_100), DEFAULT_LEASE_MS).unwrap();
-        assert!(j.complete("w2", b"ok".to_vec(), Timestamp(1_200)).is_err());
+        assert!(j.complete("w2", 1, b"ok".to_vec(), Timestamp(1_200)).is_err());
         assert_eq!(j.status, JobStatus::Running);
+    }
+
+    #[test]
+    fn legacy_requeued_task_is_not_executed_again() {
+        let mut j = job();
+        j.attempts = 1;
+        assert!(j.refresh(Timestamp(1_200)));
+        assert_eq!(j.status, JobStatus::Failed);
+        assert_eq!(j.error.as_ref().map(|e| e.code.as_str()), Some("outcome_unknown"));
+        assert!(j.claim("worker".into(), Timestamp(1_300), DEFAULT_LEASE_MS).is_err());
+    }
+
+    #[test]
+    fn job_error_truncation_preserves_utf8() {
+        let mut j = job();
+        j.claim("worker".into(), Timestamp(1_100), DEFAULT_LEASE_MS).unwrap();
+        j.fail("worker", 1, JobError::new("错".repeat(MAX_NAME_CHARS + 1), "误".repeat(MAX_ERROR_CHARS + 1), true), Timestamp(1_200)).unwrap();
+        let error = j.error.unwrap();
+        assert_eq!(error.code.chars().count(), MAX_NAME_CHARS);
+        assert_eq!(error.message.chars().count(), MAX_ERROR_CHARS);
+        assert!(!error.retryable);
     }
 
     #[test]
