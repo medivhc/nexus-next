@@ -49,7 +49,7 @@
 
 - WebView：`npm ci && npm run build`（`apps/nexus-management/dist`）。
 - 原生库：`cargo build --release --target x86_64-linux-android -p nexus-android --lib`（NDK r27c，2m15s）。
-- 打包：`javac -source 8 -target 8`（JDK 21 + `android-34/android.jar`）→ `d8` → `aapt2 compile/link` → 合并 dex/so/WebView assets → `zipalign` → `apksigner`（调试密钥），产物 `nexus.apk` 15,013,131 B（versionCode 18 / 0.6.12）。
+- 打包：`javac -source 8 -target 8`（JDK 21 + `android-34/android.jar`）→ `d8` → `aapt2 compile/link` → 合并 dex/so/WebView assets → `zipalign` → `apksigner`（调试密钥），产物 `nexus.apk` 15,049,995 B（versionCode 18 / 0.6.12，含合入最新 main `c713e79` 与 `#mobile-proxy` 修复）。
 - 安装到 InstaBox `android-761q`（Android 14 redroid 容器，x86_64，720×1280 @320dpi）并通过 adb 驱动。
 
 ### 自动化用例（`tools/android_ia_theme_e2e.py`，9 组 / ALL PASS）
@@ -57,14 +57,14 @@
 | 用例 | 覆盖 | 断言要点 |
 | --- | --- | --- |
 | C1 底栏 5 标签布局与比例 | 标签文案/顺序/布局 | `tab_0..tab_4`=连接/设备/路由/安全/诊断，同排不重叠；左右留白 38px/38px 对称；宽度 125–126px 一致；触控高 96px（48dp @2x） |
-| C2 新 IA 五页内容与旧入口迁移 | 各页内容标识 | 连接含 `selected_network`/`vpn_toggle`/`m1_speedtest`；路由含 `route_apps`/`route_rules`/`route_proxy`/`apps_title`；安全含 `m7_agent_vault_open`/`local_sensor_pilot`/`phone_sensors_entry`；诊断含 `health_check_btn`/`copy_diag_btn`/`dns_probe_title`/`dns_probe_input`；首页不再有电池/使用说明，安全页不再有推送唤醒/分享链接 |
+| C2 新 IA 五页内容与旧入口迁移 | 各页内容标识 + 代理订阅定位 | 连接含 `selected_network`/`vpn_toggle`/`m1_speedtest`；路由含 `route_apps`/`route_rules`/`route_proxy`/`apps_title`；安全含 `m7_agent_vault_open`/`local_sensor_pilot`/`phone_sensors_entry`；诊断含 `health_check_btn`/`copy_diag_btn`/`dns_probe_title`/`dns_probe_input`；首页不再有电池/使用说明，安全页不再有推送唤醒/分享链接；点 `route_proxy` 后展示「统一分流预检」（非应用分流） |
 | C3 右上角设置页入口 | 设置页控件 | `theme_system/light/dark`、`battery_exemption_button`，滚动后 `r136_entry`/`r166_entry`/`help_button`；打开设置页 5 个底栏标签像素均为白底未选中 |
 | C4 夜间主题与 WebView 同步 | 深色 token 与 WebView | 画布 `#0B0F17`、主按钮 `#3B9EFF`；路由页 WebView 内容区平均亮度 44（<95）；深色 5 页 + 设置页内容区均非黑屏过渡帧 |
 | C5 主题偏好跨进程持久化 | 重启保持 | 深色杀进程重启仍深色；切日间画布 `#F4F6FA`、主按钮 `#0071E3`；杀进程重启仍日间 |
 | C6 SYSTEM 跟随系统 | 系统深浅切换 | `cmd uimode night yes/no` 下自动切换深/浅 |
 | C7 旋转重建保留当前 tab | 重建状态 | 横屏 1280×720 重建后标题仍「路由」，转回竖屏 720×1280 仍「路由」 |
-| C8 320dp 窄屏不换行不溢出 | 640×1136 窄屏 | 5 标签同排、不重叠、不越界；设置按钮/主题按钮不溢出；产出 320dp 浅/深截图 |
-| C9 截图比例与覆盖 | 产物一致性 | 16 张截图：720×1280（13 张）与 640×1136（3 张）均为 9:16；≥12 张 |
+| C8 320dp 窄屏不换行不溢出 | `wm density 360`（720px 物理宽不变，逻辑宽 320dp） | 5 标签同排、不重叠、右边界 72/130/188/245/303dp（≤320.5dp）；设置按钮/主题按钮不溢出 |
+| C9 截图比例与覆盖 | 产物一致性 | 单轮 16 张截图均为 720×1280、9:16，且每张内容区平均亮度 > 5（排除黑屏未绘制过渡帧） |
 
 ### 截图回归（`target/android-ia-shots` / 本次同步 16 张）
 
@@ -72,17 +72,21 @@
 | --- | --- |
 | 浅色 | `01-连接-light`、`02-设备-light`、`03-路由-light`、`04-安全-light`、`05-诊断-light`、`06-settings-light`、`07-settings-tools-light` |
 | 深色 | `11-连接-dark`、`12-设备-dark`、`13-路由-dark`、`14-安全-dark`、`15-诊断-dark`、`16-settings-dark` |
-| 320dp | `21-连接-320dp-light`、`22-settings-320dp-light`、`23-连接-320dp-dark` |
+| 320dp（逻辑宽，`wm density 360`） | `21-连接-320dp-light`、`22-settings-320dp-light`、`23-连接-320dp-dark`（截图分辨率同为 720×1280） |
 
-截图核对：浅/深色文本与卡片可读；浮动底栏 5 标签单行等宽；320dp 无横向溢出；WebView 随原生转深色；设置页按钮/主题分段/输入框样式统一。验证中发现并修复 2 个 UI 缺陷：设置页「推送唤醒/打开分享链接」放进竖向卡片时 `makeActionBtn` 权重导致宽度 0 不可见（改横向按钮行）；打开设置页时底栏残留高亮胶囊（统一重刷未选中样式）。
+截图核对：浅/深色文本与卡片可读；浮动底栏 5 标签单行等宽；320dp 逻辑宽下无横向溢出且比例协调；WebView 随原生转深色；设置页按钮/主题分段/输入框样式统一。本轮验证中发现并修复 3 个真实缺陷：
+1. 设置页「推送唤醒/打开分享链接」放进竖向卡片时 `makeActionBtn` 权重导致宽度 0 不可见（改横向按钮行）；
+2. 打开设置页时底栏残留高亮胶囊（统一重刷 `applyTabSelection(-1)`）；
+3. **点原生「路由 → 代理订阅」（`route_proxy`）打开的是应用分流而不是代理订阅**：因 `routePane` 加载的 `mobile-routes` 起始页被改为 `apps`。改为独立加载 `mobile-proxy`（`pages:["proxy"], start:"proxy"`），单页 WebView 不绘制二级导航；WebView 单测新增对应断言（`shell.test.mjs` 共 46 项 PASS），E2E C2 新增「点 `route_proxy` 后展示统一分流预检」断言，并且 GitHub CI 的 **Product V1 Android AOSP network fixtures**（AOSP 模拟器跑 `tools/android_proxy_e2e.py`）在该修复后通过（commit `855c06b7`）。
+- 测试脚本本身针对 redroid 抖动做了加固：`uiautomator` 输出写到 `/data/local/tmp`（避开 `/sdcard` FUSE 偶发 `Invalid argument`），`dump` 内置对 `null root node` 的短重试，点击前确保前台焦点，320dp 用改密度而非 `wm size`（避免 InputReader 重配置导致 `input tap` 失焦）；最终单轮 **9/9 ALL PASS**（零重试日志）。
 
 ### 仓库门禁
 
-- 本地 `python3 tools/check.py --self-test`：9 类自检通过；`--no-license`：需求追溯 229/229、许可证 PASS。
+- 本地 `python3 tools/check.py --self-test`：9 类自检通过；`--no-license`：检查通过、许可证 PASS（合入最新 main 后 main 上自带 R286 标注待实现，其余需求全追溯）。
 
 ### 未执行 / 诚实边界
 
 - `PASS(android-container)`：InstaBox Android 14 redroid 容器（`android-761q`，x86_64），**非实体手机**。
 - `tools/android_proxy_e2e.py`（需 AOSP userdebug 模拟器 Wi-Fi/蜂窝切换）、`android_join_e2e.py`、`android_management_e2e.py`（需宿主 Nexus 节点与中继）已同步新底栏标签/索引断言，但未在本轮容器内重跑；本轮以专用 IA/主题/截图套件覆盖。
 - 系统弹窗类交互（VPN 授权、电池优化豁免、系统 VPN 设置、通知权限授予）未在容器内逐项点击；传感器/相机等硬件页面未在容器实测。
-- 真机功耗/性能、厂商 ROM 差异未测；WebView 单测已在本地跑过 45/45（`apps/nexus-management`，含新增原生主题同步场景），本轮容器内未重跑。
+- 真机功耗/性能、厂商 ROM 差异未测；WebView 单测 `apps/nexus-management` 46/46 PASS（合入最新 main 后重跑）。
