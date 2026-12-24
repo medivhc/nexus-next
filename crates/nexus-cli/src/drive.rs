@@ -92,11 +92,12 @@ pub enum DriveCmd {
         #[arg(long)]
         json: bool,
     },
-    /// 把本地目录导入工作区（文件、子目录、符号链接，保留可执行位）
+    /// 把本地目录或单个普通文件导入工作区（保留可执行位；目录内符号链接不跟随）
     ///
-    /// 例：nexus drive import ~/src/nexus-next work:/
+    /// 单文件的目标写完整的新文件路径；work:/ 使用源文件名；操作前检查目标不存在（要求独占工作树）。
+    /// 例：nexus drive import ~/src/nexus-next work:/；nexus drive import ./photo.jpg work:/photos/photo.jpg
     Import {
-        /// 本地目录
+        /// 本地目录或单个普通文件
         dir: String,
         /// 放到工作区的哪里，例如 work:/ 或 work:/vendor/x
         dest: String,
@@ -648,8 +649,38 @@ async fn import<C: Ctl>(
     let base: nexus_drive_core::path::DrivePath =
         dest.parse().map_err(|m: String| Failure::Other(EXIT_INVALID_INPUT, "invalid_input", m))?;
     let root = Path::new(dir);
+    if root.is_file() {
+        let md = std::fs::symlink_metadata(root).map_err(|e| Failure::Other(EXIT_INVALID_INPUT, "invalid_input", format!("{}：{e}", root.display())))?;
+        if !md.is_file() {
+            return Err(Failure::Other(EXIT_INVALID_INPUT, "invalid_input", "单文件导入不跟随符号链接".into()));
+        }
+        let name = root.file_name().and_then(|n| n.to_str()).filter(|n| nexus_drive_core::path::valid_part(n))
+            .ok_or_else(|| Failure::Other(EXIT_INVALID_INPUT, "invalid_input", "无效或非 UTF-8 的工作区文件名".into()))?;
+        if matcher.matches(name, false) {
+            return Ok((0, 0, 1));
+        }
+        let mut target = base;
+        if target.parts.is_empty() {
+            target.parts.push(name.to_owned());
+        }
+        if !dry_run {
+            ask(ctl, DriveRequest::Ls { path: format!("{}:/", target.ws), at: None }).await?;
+            match ask(ctl, DriveRequest::Ls { path: target.to_string(), at: None }).await {
+                Ok(_) => return Err(Failure::Other(EXIT_INVALID_INPUT, "invalid_input", format!("目标已经存在：{target}；单文件导入不覆盖"))),
+                Err(Failure::Wire(e)) if e.code == nexus_wire::ErrorCode::NotFound => {},
+                Err(e) => return Err(e),
+            }
+            #[cfg(unix)]
+            let exec = { use std::os::unix::fs::PermissionsExt; md.permissions().mode() & 0o111 != 0 };
+            #[cfg(windows)]
+            let exec = false;
+            let f = std::fs::File::open(root).map_err(|e| Failure::Other(EXIT_INVALID_INPUT, "invalid_input", format!("{}：{e}", root.display())))?;
+            put::<C, tokio::io::Empty>(ctl, &target.to_string(), exec, Source::File(f)).await?;
+        }
+        return Ok((1, md.len(), 0));
+    }
     if !root.is_dir() {
-        return Err(Failure::Other(EXIT_INVALID_INPUT, "invalid_input", format!("不是本地目录：{dir}")));
+        return Err(Failure::Other(EXIT_INVALID_INPUT, "invalid_input", format!("不是本地目录或普通文件：{dir}")));
     }
     let mut files = Vec::new();
     let excluded = walk(root, matcher, &mut files).map_err(|e| Failure::Other(EXIT_INVALID_INPUT, "invalid_input", format!("读不了 {dir}：{e}")))?;
@@ -745,6 +776,25 @@ mod import_tests {
     impl Ctl for NoCtl {
         async fn open(&self, _: CtlRequest) -> std::io::Result<crate::CtlClient> {
             panic!("dry-run must not contact daemon");
+        }
+    }
+
+    #[tokio::test]
+    async fn single_file_dry_run_preserves_exclude_and_no_daemon_contract() {
+        // covers: R283
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("keep.txt");
+        std::fs::write(&p, b"hello").unwrap();
+        let file = p.to_str().unwrap();
+        let empty = nexus_drive_core::exclude::Exclude::new(vec![]).unwrap();
+        assert!(matches!(import(&NoCtl, file, "work:/out.txt", &empty, true).await, Ok((1, 5, 0))));
+        let ex = nexus_drive_core::exclude::Exclude::new(vec!["*.txt".into()]).unwrap();
+        assert!(matches!(import(&NoCtl, file, "work:/", &ex, true).await, Ok((0, 0, 1))));
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&p, &link).unwrap();
+            assert!(import(&NoCtl, link.to_str().unwrap(), "work:/", &empty, true).await.is_err());
         }
     }
 

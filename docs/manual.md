@@ -1172,6 +1172,7 @@ nexus drive log work
 
 ```sh
 nexus drive import ~/src/project work:/          # 导入本地目录（保留可执行位和符号链接）
+nexus drive import ./photo.bin work:/photo.bin   # 新文件：二进制直接导入，不经过 shell 管道；预检目标不存在，要求独占工作树
 nexus drive cat work:/big.bin --offset 1048576 --length 4096   # 只读一段
 nexus drive cat work:/notes/hi.txt --at 56f005ed # 读旧版本：提交号（nexus drive log 里的）开头几位
 nexus drive rm -r work:/tmp
