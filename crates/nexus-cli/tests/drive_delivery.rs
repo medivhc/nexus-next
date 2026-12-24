@@ -344,6 +344,9 @@ fn private_download_recovers_verified_files_after_interruption() {
         let receipt = nexus_cli::drive::download_private(&reconnected, dir.path(), "resume", "work:/", pin).await;
         assert_eq!(receipt["ok"], true, "{receipt}");
         assert_eq!(receipt["reused_files"], 1);
+        assert_eq!(receipt["bytes"], 7);
+        assert_eq!(receipt["reused_payload_bytes"], 3);
+        assert_eq!(receipt["materialized_payload_bytes"], 4);
         assert_eq!(reconnected.first.load(Ordering::SeqCst), 0, "verified file must not be fetched again");
         assert_eq!(reconnected.tail.load(Ordering::SeqCst), 1);
         assert_eq!(fs::read(owner.join("content/a")).unwrap(), b"old");
@@ -351,6 +354,9 @@ fn private_download_recovers_verified_files_after_interruption() {
         assert!(!owner.join(".partial").exists());
         let duplicate = nexus_cli::drive::download_private(&reconnected, dir.path(), "resume", "work:/", pin).await;
         assert_eq!(duplicate["ok"], true, "{duplicate}");
+        assert_eq!(duplicate["bytes"], 7);
+        assert_eq!(duplicate["reused_payload_bytes"], 7);
+        assert_eq!(duplicate["materialized_payload_bytes"], 0);
         assert_eq!(reconnected.tail.load(Ordering::SeqCst), 1, "lost success receipt must not fetch again");
 
         let interrupted = nexus_cli::drive::download_private(&disconnected, dir.path(), "corrupt", "work:/", pin).await;
@@ -360,6 +366,8 @@ fn private_download_recovers_verified_files_after_interruption() {
         let receipt = nexus_cli::drive::download_private(&reconnected, dir.path(), "corrupt", "work:/", pin).await;
         assert_eq!(receipt["ok"], true, "{receipt}");
         assert_eq!(receipt["reused_files"], 0);
+        assert_eq!(receipt["reused_payload_bytes"], 0);
+        assert_eq!(receipt["materialized_payload_bytes"], 7);
         assert_eq!(fs::read(owner.join("content/a")).unwrap(), b"old");
         assert_eq!(reconnected.first.load(Ordering::SeqCst), 1);
     });

@@ -14,7 +14,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use nexus_sys::System;
 use nexus_wire::{
     AgentCredential, CtlResponse, DriveChange, DriveCommitInfo, DriveEntryInfo, DriveRequest, DriveResponse, DriveSyncReport, DriveWhere,
-    ErrorCode, Input, Request, Response, WireError, WorkspaceInfo,
+    DriveDiscoveryNode, DriveDiscoveryState, DriveDiscoveryWorkspace, ErrorCode, Input, Request, Response, WireError, WorkspaceInfo,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -155,6 +155,7 @@ impl<T: Transport, S: System> Node<T, S> {
             DriveRequest::Put { path, exec } => self.drive_put(&path, exec, &mut server).await,
             DriveRequest::Create { ws, replicas } => self.drive_create(&ws, replicas).await,
             DriveRequest::List => self.drive_list(agent.as_ref()),
+            DriveRequest::Discover => self.drive_discover().await,
             DriveRequest::Serve { on } => self.drive_serve(on),
             DriveRequest::Sync { ws } => self.drive_sync(&ws).await.map(DriveResponse::Synced),
             DriveRequest::Merge { ws } => self.drive_merge(&ws).await,
@@ -294,6 +295,37 @@ impl<T: Transport, S: System> Node<T, S> {
         Ok(DriveResponse::Workspaces(out))
     }
 
+    /// 显式发现其他存储设备：只取现有 DriveInfo 元数据，不创建登记、不触发同步。
+    /// 该方法只允许本机所有者（drive_allowed），因此可以用本机设备身份查询。
+    async fn drive_discover(&self) -> Result<DriveResponse, WireError> {
+        let roster = self.roster().ok_or_else(|| err(ErrorCode::InvalidState, "尚未入网，无法发现远端工作区"))?;
+        let mut others: Vec<_> = roster.devices.into_iter().filter(|d| d.node_id != self.me()).collect();
+        others.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut nodes = Vec::with_capacity(others.len());
+        for batch in others.chunks(8) {
+            nodes.extend(futures_util::future::join_all(batch.iter().map(|d| async move {
+                let (state, mut workspaces) = match tokio::time::timeout(PROBE_TIMEOUT, self.request(d, Request::DriveInfo, None)).await {
+                    Ok(Ok((Response::DriveInfo { serving: true, workspaces }, _))) => {
+                        let mut names = std::collections::BTreeSet::new();
+                        if workspaces.iter().any(|(name, _)| !valid_workspace(name) || !names.insert(name.clone())) {
+                            (DriveDiscoveryState::Error, Vec::new())
+                        } else {
+                            let list = workspaces.into_iter()
+                                .map(|(name, head)| DriveDiscoveryWorkspace { name, head: head.map(|h| Hash(h).to_string()) }).collect::<Vec<_>>();
+                            (DriveDiscoveryState::Serving, list)
+                        }
+                    }
+                    Ok(Ok((Response::DriveInfo { serving: false, .. }, _))) => (DriveDiscoveryState::NotServing, Vec::new()),
+                    Ok(Ok(_)) => (DriveDiscoveryState::Error, Vec::new()),
+                    Ok(Err(_)) | Err(_) => (DriveDiscoveryState::Unreachable, Vec::new()),
+                };
+                workspaces.sort_by(|a, b| a.name.cmp(&b.name));
+                DriveDiscoveryNode { device: d.name.clone(), state, workspaces }
+            })).await);
+        }
+        Ok(DriveResponse::Discovered(nodes))
+    }
+
     /// 在提交历史里按前缀找提交（从头沿父提交往回走）。
     fn find_commit(&self, ws: &WsState, prefix: &str) -> Result<Commit, WireError> {
         let prefix = prefix.to_ascii_lowercase();
@@ -362,7 +394,17 @@ impl<T: Transport, S: System> Node<T, S> {
         }
         // 本机没有的块从存储设备取（只取这个范围用到的）。
         let spans = manifest.spans(offset, length.unwrap_or(u64::MAX));
-        let missing: Vec<Hash> = spans.iter().map(|s| s.hash).filter(|h| !self.system.cas_has(&h.0).unwrap_or(false)).collect();
+        let mut missing = Vec::new();
+        for span in &spans {
+            match self.system.cas_has(&span.hash.0) {
+                Ok(true) => {}
+                Ok(false) => missing.push(span.hash),
+                Err(e) => {
+                    let _ = server.tx.send(CtlResponse::Error(internal(format!("检查块 {} 失败：{e}", span.hash.short())))).await;
+                    return;
+                }
+            }
+        }
         if !missing.is_empty() {
             let ws = path.split_once(':').map(|(w, _)| w.to_string()).unwrap_or_default();
             if let Err(e) = self.fetch(&ws, &missing).await {
@@ -374,11 +416,28 @@ impl<T: Transport, S: System> Node<T, S> {
             return;
         }
         for span in spans {
-            let Some(chunk) = self.system.cas_get(&span.hash.0).ok().flatten() else {
-                let _ = server.tx.send(CtlResponse::Error(internal(format!("本机缺少块 {}", span.hash.short())))).await;
+            let chunk = match self.system.cas_get(&span.hash.0) {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => {
+                    let _ = server.tx.send(CtlResponse::Error(internal(format!("本机缺少块 {}", span.hash.short())))).await;
+                    return;
+                }
+                Err(e) => {
+                    let _ = server.tx.send(CtlResponse::Error(internal(format!("读取块 {} 失败：{e}", span.hash.short())))).await;
+                    return;
+                }
+            };
+            // Verify the entire addressed chunk before emitting any bytes from it.
+            // Corruption is not absence; preserve the local object for explicit repair.
+            if Hash::of(&chunk) != span.hash {
+                let _ = server.tx.send(CtlResponse::Error(internal(format!("本机块 {} 内容校验失败", span.hash.short())))).await;
+                return;
+            }
+            let Some(part) = chunk.get(span.from as usize..span.to as usize) else {
+                let _ = server.tx.send(CtlResponse::Error(internal(format!("本机块 {} 范围不合法", span.hash.short())))).await;
                 return;
             };
-            let part = chunk.get(span.from as usize..span.to as usize).unwrap_or_default().to_vec();
+            let part = part.to_vec();
             if server.tx.send(CtlResponse::PipeData(part)).await.is_err() {
                 return;
             }
@@ -583,14 +642,15 @@ impl<T: Transport, S: System> Node<T, S> {
 
     fn drive_log(&self, name: &str) -> Result<DriveResponse, WireError> {
         let ws = self.ws(name)?;
-        let mut out = Vec::new();
-        let mut next = ws.head;
-        while let Some(h) = next {
-            let c = self.commit(h)?;
-            next = c.parents.first().copied();
-            out.push(DriveCommitInfo { commit: h.to_string(), message: c.message, device: c.device, time_ms: c.time_ms });
-        }
-        Ok(DriveResponse::Log(out))
+        let Some(head) = ws.head else { return Ok(DriveResponse::Log(Vec::new())) };
+        let commits = history::log(&|h| self.commit(*h).ok(), head).map_err(|error| match error {
+            history::LogError::Missing(h) => internal(format!("本机缺少提交 {}", h.short())),
+            history::LogError::TooLarge => err(ErrorCode::InvalidInput, "提交历史超过本次完整列表的容量上限"),
+            history::LogError::InvalidGraph => internal("提交历史图无效"),
+        })?;
+        Ok(DriveResponse::Log(commits.into_iter().map(|(h, c)| DriveCommitInfo {
+            commit: h.to_string(), message: c.message, device: c.device, time_ms: c.time_ms
+        }).collect()))
     }
 }
 
@@ -605,7 +665,7 @@ impl<T: Transport, S: System> Node<T, S> {
         }
         let ws_of = |p: &str| p.split_once(':').map_or(p.to_string(), |(w, _)| w.to_string());
         match req {
-            DriveRequest::Create { .. } | DriveRequest::Serve { .. } | DriveRequest::Delete { .. } => {
+            DriveRequest::Create { .. } | DriveRequest::Serve { .. } | DriveRequest::Delete { .. } | DriveRequest::Discover => {
                 Err(err(ErrorCode::Denied, "agent 不能执行管理操作"))
             }
             DriveRequest::List => Ok(()),
