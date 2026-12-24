@@ -182,17 +182,49 @@ fn power_policy_defaults_to_balanced_without_cellular_keepalive() {
     let balanced = PowerPolicy::for_mode(PowerMode::Balanced);
     assert!(!balanced.keep_cellular_with_wifi);
     assert!(!balanced.allow_multipath_redundancy);
-    assert_eq!(balanced.idle_probe_interval_secs, 60);
+    assert_eq!(balanced.path_keep_alive_secs, 25);
+    assert_eq!(balanced.path_idle_timeout_secs, 125);
+    assert_eq!(balanced.connection_keep_alive_secs, 25);
+    assert_eq!(balanced.connection_idle_timeout_secs, 125);
 
     let powersave = PowerPolicy::for_mode(PowerMode::PowerSave);
     assert!(!powersave.keep_cellular_with_wifi);
     assert!(!powersave.allow_multipath_redundancy);
-    assert_eq!(powersave.idle_probe_interval_secs, 180);
+    assert_eq!(powersave.path_keep_alive_secs, 60);
+    assert_eq!(powersave.path_idle_timeout_secs, 300);
+    assert_eq!(powersave.connection_keep_alive_secs, 60);
+    assert_eq!(powersave.connection_idle_timeout_secs, 300);
 
     let realtime = PowerPolicy::for_mode(PowerMode::Realtime);
     assert!(realtime.keep_cellular_with_wifi);
     assert!(realtime.allow_multipath_redundancy);
-    assert_eq!(realtime.idle_probe_interval_secs, 15);
+    assert_eq!(realtime.path_keep_alive_secs, 1);
+    assert_eq!(realtime.path_idle_timeout_secs, 5);
+    assert_eq!(realtime.connection_keep_alive_secs, 5);
+    assert_eq!(realtime.connection_idle_timeout_secs, 30);
+    // 桌面/服务器默认保持 1s/5s 心跳与空闲超时。
+    let desktop = PowerPolicy::desktop_default();
+    assert_eq!((desktop.path_keep_alive_secs, desktop.path_idle_timeout_secs), (1, 5));
+    assert_eq!((desktop.connection_keep_alive_secs, desktop.connection_idle_timeout_secs), (5, 30));
+}
+
+// covers: R281
+#[test]
+fn status_poll_and_busy_backoff_follow_power_mode() {
+    let balanced = PowerPolicy::for_mode(PowerMode::Balanced);
+    let powersave = PowerPolicy::for_mode(PowerMode::PowerSave);
+    let realtime = PowerPolicy::for_mode(PowerMode::Realtime);
+    // 稳定状态轮询只读本地缓存：平衡 ≥60s 量级、省电更长、实时较短。
+    assert_eq!(balanced.status_poll_interval_ms, 60_000);
+    assert_eq!(powersave.status_poll_interval_ms, 180_000);
+    assert_eq!(realtime.status_poll_interval_ms, 10_000);
+    assert!(powersave.status_poll_interval_ms > balanced.status_poll_interval_ms);
+    // 连接中/重连中：5 秒起翻倍，封顶不是无限 5 秒。
+    assert_eq!(nexus_net_core::power::busy_poll_interval_ms(balanced.busy_poll_base_ms, balanced.busy_poll_max_ms, 0), 5_000);
+    assert_eq!(nexus_net_core::power::busy_poll_interval_ms(balanced.busy_poll_base_ms, balanced.busy_poll_max_ms, 1), 10_000);
+    assert_eq!(nexus_net_core::power::busy_poll_interval_ms(balanced.busy_poll_base_ms, balanced.busy_poll_max_ms, 10), 60_000);
+    assert_eq!(nexus_net_core::power::busy_poll_interval_ms(powersave.busy_poll_base_ms, powersave.busy_poll_max_ms, 10), 120_000);
+    assert_eq!(nexus_net_core::power::busy_poll_interval_ms(realtime.busy_poll_base_ms, realtime.busy_poll_max_ms, 10), 30_000);
 }
 
 #[test]
@@ -233,4 +265,37 @@ fn audit_rules_flags_overbroad_and_loopback_reject_is_protected() {
     // 非回环公网 IP 仍被 /0 REJECT 命中
     let pub_ip = Target::parse("1.1.1.1:443").unwrap();
     assert_eq!(decide(&pub_ip, &rules), Decision::Rule { index: 0, outbound: Outbound::Reject });
+}
+
+// covers: R281
+#[test]
+fn probe_failure_backoff_starts_at_15s_doubles_and_caps_at_5min() {
+    use nexus_net_core::power::probe_backoff_secs;
+    let base = 15;
+    let max = 300;
+    assert_eq!(probe_backoff_secs(0, base, max), 0);
+    assert_eq!(probe_backoff_secs(1, base, max), 15);
+    assert_eq!(probe_backoff_secs(2, base, max), 30);
+    assert_eq!(probe_backoff_secs(3, base, max), 60);
+    assert_eq!(probe_backoff_secs(4, base, max), 120);
+    assert_eq!(probe_backoff_secs(5, base, max), 240);
+    assert_eq!(probe_backoff_secs(6, base, max), 300);
+    assert_eq!(probe_backoff_secs(u32::MAX, base, max), 300);
+    let balanced = PowerPolicy::for_mode(PowerMode::Balanced);
+    let powersave = PowerPolicy::for_mode(PowerMode::PowerSave);
+    assert_eq!(probe_backoff_secs(1, balanced.probe_backoff_base_secs, balanced.probe_backoff_max_secs), 15);
+    assert_eq!(probe_backoff_secs(7, powersave.probe_backoff_base_secs, powersave.probe_backoff_max_secs), 300);
+}
+
+// covers: R281
+#[test]
+fn transit_auto_tick_follows_power_mode_and_desktop_stays_5s() {
+    let balanced = PowerPolicy::for_mode(PowerMode::Balanced);
+    let powersave = PowerPolicy::for_mode(PowerMode::PowerSave);
+    let realtime = PowerPolicy::for_mode(PowerMode::Realtime);
+    assert_eq!(balanced.transit_auto_period_ms, 30_000);
+    assert_eq!(powersave.transit_auto_period_ms, 90_000);
+    assert_eq!(realtime.transit_auto_period_ms, 5_000);
+    assert!(powersave.transit_auto_period_ms > balanced.transit_auto_period_ms);
+    assert_eq!(PowerPolicy::desktop_default().transit_auto_period_ms, 5_000);
 }

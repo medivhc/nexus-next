@@ -42,6 +42,13 @@ static STOP: Mutex<Option<DaemonStop>> = Mutex::new(None);
 /// 核心运行时上一次异常退出的原因（R147）：重新启动时清掉。
 static LAST_EXIT: Mutex<Option<String>> = Mutex::new(None);
 
+struct StartNetwork {
+    relay: String,
+    discovery: bool,
+    rendezvous: String,
+    power_mode: nexus_net_core::power::PowerMode,
+}
+
 struct StartAdapters {
     router: Option<AppRouter>,
     traffic: Option<TrafficObserver>,
@@ -56,11 +63,10 @@ fn start(
     data_dir: PathBuf,
     name: String,
     tun_fd: OwnedFd,
-    relay: String,
-    discovery: bool,
-    rendezvous: String,
+    network: StartNetwork,
     adapters: StartAdapters,
 ) -> Result<(), String> {
+    let StartNetwork { relay, discovery, rendezvous, power_mode } = network;
     let mut stop = STOP.lock().map_err(|_| "状态损坏".to_string())?;
     if stop.is_some() {
         return Err("已经在运行".into());
@@ -116,6 +122,7 @@ fn start(
                             exit_to_own_addresses: false,
                             mesh: Default::default(),
                             host: Default::default(),
+                            power_mode: Some(power_mode),
                         };
                         daemon::run_with_managed_platform(opts, async {
                             let _ = rx.await;
@@ -320,6 +327,7 @@ pub extern "system" fn Java_link_bewith_nexus_NexusVpnService_nativeStart(
     relay: JString,
     discovery: jboolean,
     rendezvous: JString,
+    power_mode: JString,
     full_capture: jboolean,
     strict_app_mode: jboolean,
     adaptive_cellular: jboolean,
@@ -346,6 +354,7 @@ pub extern "system" fn Java_link_bewith_nexus_NexusVpnService_nativeStart(
     }
     let (data_dir, name, relay) = (string(&mut env, &data_dir), string(&mut env, &name), string(&mut env, &relay));
     let rendezvous = string(&mut env, &rendezvous);
+    let power_mode = nexus_net_core::power::PowerMode::parse(&string(&mut env, &power_mode));
     let native_lib_dir = string(&mut env, &native_lib_dir);
     if !native_lib_dir.trim().is_empty() {
         nexus_cli::proxy_engine::set_native_lib_dir(PathBuf::from(native_lib_dir.trim()));
@@ -380,9 +389,7 @@ pub extern "system" fn Java_link_bewith_nexus_NexusVpnService_nativeStart(
         data_dir.into(),
         name,
         tun_fd,
-        relay,
-        discovery != 0,
-        rendezvous,
+        StartNetwork { relay, discovery: discovery != 0, rendezvous, power_mode },
         observers,
     ) {
         Ok(()) => 0,
@@ -412,8 +419,9 @@ pub fn runtime_state() -> vpn_state::Runtime {
 /// 只在运行时在跑时经控制套接字发只读的 `List`（3 秒超时），不会生成加入码，也不写数据目录。
 /// 状态刷新问本机核心的超时：本机状态不联网，应当立即回应。
 const STATUS_LOCAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
-/// 状态刷新等设备列表的超时：逐台探测最长 5 秒（`REQUEST_TIMEOUT`），再加节点自述最多 1.5 秒。
-const STATUS_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+/// 状态刷新读本地缓存设备列表的超时（R281）：`CachedList` 不探测，正常立即回应；
+/// 给 3 秒只是状态刷新问本机控制通道的兜底，不再承担逐台探测的 5 秒 × N。
+const STATUS_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 pub fn vpn_status_json(data_dir: &std::path::Path, facts: &str) -> String {
     let facts: vpn_state::ShellFacts = match serde_json::from_str(facts) {
@@ -422,12 +430,15 @@ pub fn vpn_status_json(data_dir: &std::path::Path, facts: &str) -> String {
     };
     let runtime = runtime_state();
     let core = if facts.service_active && runtime == vpn_state::Runtime::Running && data_dir.exists() {
-        // 先问本机（不联网，立即回应）：核心在不在、入没入网。再取设备列表：列表要逐台探测，
-        // 有离线设备时要等满探测超时（5 秒），等不到只是“还在检查设备”，不是核心连不上。
+        // 先问本机（不联网，立即回应）：核心在不在、入没入网。再读本地缓存设备列表（R281：
+        // `CachedList` 不逐台探测，不因离线设备等满 5 秒 × N；缓存只在显式探测时写入，
+        // 没有后台探测源；无活跃连接时正向探测缓存 5 分钟过期；明确拒绝优先。
+        // 在线数写“约”，零在线/逐台离线文案写“暂未看到/暂未在线”，不对陈旧或空缓存断言全部离线）。
+        // 全台探测只在用户打开 App 界面或显式命令（`CtlRequest::List`）时发生。
         match ctl_request_timeout(data_dir, nexus_wire::CtlRequest::Status, STATUS_LOCAL_TIMEOUT) {
             Ok(nexus_wire::CtlResponse::Status(local)) if local.role.is_none() => vpn_state::core_from_status(&local, None),
             Ok(nexus_wire::CtlResponse::Status(local)) => {
-                let core = match ctl_request_timeout(data_dir, nexus_wire::CtlRequest::List, STATUS_LIST_TIMEOUT) {
+                let core = match ctl_request_timeout(data_dir, nexus_wire::CtlRequest::CachedList, STATUS_LIST_TIMEOUT) {
                     Ok(nexus_wire::CtlResponse::List(entries)) => vpn_state::core_from_status(&local, Some(&entries)),
                     _ => vpn_state::core_from_status(&local, None),
                 };
@@ -698,6 +709,28 @@ pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeScreen(
     env.new_string(json).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
 }
 
+
+/// R281：通知运行中的核心切换电源模式档位（探测退避与自动转接 tick 即时生效；
+/// 传输层心跳在下次运行时启动/重连生效）。核心未运行或切换失败返回 false，外壳记录原因。
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeSetPowerMode(
+    mut env: JNIEnv,
+    _class: JClass,
+    data_dir: JString,
+    power_mode: JString,
+) -> jboolean {
+    let dir = string(&mut env, &data_dir);
+    let mode = string(&mut env, &power_mode);
+    if dir.trim().is_empty() {
+        return jboolean::from(false);
+    }
+    let result = ctl_request_timeout(
+        std::path::Path::new(dir.trim()),
+        nexus_wire::CtlRequest::SetPowerMode { mode },
+        std::time::Duration::from_secs(2),
+    );
+    jboolean::from(matches!(result, Ok(nexus_wire::CtlResponse::Ok)))
+}
 
 /// N2 电源模式查询：判断当前模式在有 Wi-Fi 时是否需要主动请求蜂窝网络。
 #[unsafe(no_mangle)]

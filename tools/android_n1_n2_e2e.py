@@ -7,7 +7,7 @@
   3. U07/U12 Clash 规则子集导入（DOMAIN 精确匹配 + REJECT 拦截 + 忽略 SCRIPT）、静态审计与 LKG 一键回滚
   4. U02 Android app_bypass.txt 应用绕过 VPN 真实流量生效（含防环路自排除）
   5. U10/N2 5 秒内快速停止 VPN 回退
-  6. R147/R176 前台通知标题显示真实状态（正在连接… → 已连接 · x/y 台在线），不是写死的“Nexus”；
+  6. R147/R176 前台通知标题显示真实状态（正在连接… → 已连接 · 约 x/y 台在线），不是写死的“Nexus”；
      用户停用后发开机广播不自启；开着 VPN 时开机广播与应用升级（install -r）后自启
 
 用法：python3 tools/android_n1_n2_e2e.py [--serial emulator-5554]
@@ -277,7 +277,7 @@ class Runner:
 
         # 0. R147：通知文字随真实状态变化（setup 里已入网、home 在线）
         # R176 起日志是“通知：<标题>｜<正文>”，标题就是状态。
-        connected = re.compile(r"通知：已连接 · (\d+)/(\d+) 台在线｜")
+        connected = re.compile(r"通知：已连接 · (?:约 )?(\d+)/(\d+) 台在线｜")
         log0 = ""
         deadline = time.time() + 40
         while time.time() < deadline:
@@ -289,12 +289,12 @@ class Runner:
         first = log0.find("通知：正在连接…")
         self.check(
             first >= 0 and m is not None and first < m.start(),
-            "R147/R176 通知先显示“正在连接…”，入网后标题变为“已连接 · x/y 台在线”",
+            "R147/R176 通知先显示“正在连接…”，入网后标题变为“已连接 · 约 x/y 台在线”",
             log0[-600:],
         )
         titles = self.nexus_notification_texts("title")
         self.check(
-            any(re.match(r"已连接 · \d+/\d+ 台在线", t) for t in titles) and "Nexus" not in titles,
+            any(re.match(r"已连接 · (?:约 )?\d+/\d+ 台在线", t) for t in titles) and "Nexus" not in titles,
             "R147/R176 dumpsys notification 里常驻通知的标题是真实状态（不是写死的“Nexus”/“已连接”）",
             str(titles),
         )
