@@ -369,7 +369,7 @@ final class BackupTransaction {
             if (!(entry.get("existed") instanceof Boolean)) throw new IOException("existed");
             String backupPath = requireString(entry.get("backup_path"));
             if (!backupPath.equals("backup/" + target)) throw new IOException("backup_path");
-            if (Boolean.TRUE.equals(entry.get("existed"))) {
+            if ("applying".equals(state) && Boolean.TRUE.equals(entry.get("existed"))) {
                 Path backup = importDir.resolve(backupPath).normalize();
                 if (!backup.startsWith(importDir.resolve("backup").normalize())
                         || !Files.isRegularFile(backup, LinkOption.NOFOLLOW_LINKS)) {

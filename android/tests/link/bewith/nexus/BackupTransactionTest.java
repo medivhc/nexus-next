@@ -278,19 +278,36 @@ public final class BackupTransactionTest {
     }
 
     private static void committedJournalAndCorruptFailClosed() throws Exception {
-        // committed journal：清理并保留新状态
+        // committed journal：即使部分清理已删除 backup 文件，也必须继续清理并保留新状态，不得误判 corrupt_journal。
         Path files = tempDir();
         Path data = files;
         write(data.resolve("device_key.bin"), "new-state");
         Path importDir = files.resolve(".backup-import");
         Files.createDirectories(importDir.resolve("staging"));
+        Map<String, Object> committedJournal = baseJournal(files, "committed");
+        Map<String, Object> committedEntry = new LinkedHashMap<>();
+        committedEntry.put("existed", true);
+        committedEntry.put("backup_path", "backup/device_key.bin");
+        Map<String, Object> committedFilesBefore = new LinkedHashMap<>();
+        committedFilesBefore.put("device_key.bin", committedEntry);
+        committedJournal.put("files_before", committedFilesBefore);
         Files.write(importDir.resolve("journal.json"),
-            MiniJson.stringify(baseJournal(files, "committed")).getBytes(StandardCharsets.UTF_8));
+            MiniJson.stringify(committedJournal).getBytes(StandardCharsets.UTF_8));
         write(files.resolve(".backup-work/left.cipher"), "cipher");
-        BackupTransaction.RecoveryResult r = BackupTransaction.recoverIfNeeded(files);
-        check("committed".equals(r.state), "committed 清理：" + r.state);
+        BackupTransaction.RecoveryResult r = BackupTransaction.recoverIfNeeded(files, new FakePrefs(), new RealLabels(), noHooks());
+        check("committed".equals(r.state), "committed 部分清理后应继续清理而非阻塞：" + r.state + "/" + r.errorCode);
         check(text(data.resolve("device_key.bin")).equals("new-state"), "committed 保留新状态");
         check(!Files.exists(importDir) && !Files.exists(files.resolve(".backup-work")), "committed 清理事务与工作目录");
+        // committed 仍保留完整校验，损坏 version 仍 fail-closed。
+        Path filesBad = tempDir();
+        Path importBad = filesBad.resolve(".backup-import");
+        Files.createDirectories(importBad);
+        Map<String, Object> badCommitted = baseJournal(filesBad, "committed");
+        badCommitted.put("version", 9L);
+        Files.write(importBad.resolve("journal.json"),
+            MiniJson.stringify(badCommitted).getBytes(StandardCharsets.UTF_8));
+        BackupTransaction.RecoveryResult badR = BackupTransaction.recoverIfNeeded(filesBad, new FakePrefs(), new RealLabels(), noHooks());
+        check("blocked".equals(badR.state) && "corrupt_journal".equals(badR.errorCode), "损坏 committed journal 仍阻塞");
 
         // 损坏 journal -> blocked/corrupt_journal，保留证据
         Path files2 = tempDir();
@@ -301,7 +318,7 @@ public final class BackupTransactionTest {
         Files.write(import2.resolve("journal.json"), "{broken".getBytes(StandardCharsets.UTF_8));
         write(import2.resolve("staging/device_key.bin"), "staged");
         write(files2.resolve(".backup-work/tmp.cipher"), "cipher");
-        r = BackupTransaction.recoverIfNeeded(files2);
+        r = BackupTransaction.recoverIfNeeded(files2, new FakePrefs(), new RealLabels(), noHooks());
         check("blocked".equals(r.state) && "corrupt_journal".equals(r.errorCode), "损坏 journal 阻塞");
         check(r.message.equals(BackupTransaction.CORRUPT_JOURNAL_MESSAGE), "corrupt_journal 固定文案");
         check(Files.exists(import2.resolve("journal.json")) && Files.exists(import2.resolve("staging/device_key.bin")), "保留 journal 与证据");
@@ -332,7 +349,7 @@ public final class BackupTransactionTest {
                 j.put("targets", Collections.singletonList("device_key.bin"));
             }
             Files.write(imp.resolve("journal.json"), MiniJson.stringify(j).getBytes(StandardCharsets.UTF_8));
-            BackupTransaction.RecoveryResult bad = BackupTransaction.recoverIfNeeded(f);
+            BackupTransaction.RecoveryResult bad = BackupTransaction.recoverIfNeeded(f, new FakePrefs(), new RealLabels(), noHooks());
             check("blocked".equals(bad.state) && "corrupt_journal".equals(bad.errorCode), mutation + " 应 corrupt_journal");
             check(Files.exists(imp.resolve("journal.json")), mutation + " 保留 journal");
         }
@@ -353,7 +370,7 @@ public final class BackupTransactionTest {
         Files.createDirectories(import3.resolve("backup/proxy-engine"));
         Files.write(import3.resolve("backup/proxy-engine/config.json"), bytes("old-config"));
         Files.write(import3.resolve("journal.json"), MiniJson.stringify(j3).getBytes(StandardCharsets.UTF_8));
-        BackupTransaction.RecoveryResult failed = BackupTransaction.recoverIfNeeded(files3);
+        BackupTransaction.RecoveryResult failed = BackupTransaction.recoverIfNeeded(files3, new FakePrefs(), new RealLabels(), noHooks());
         check("blocked".equals(failed.state) && "rollback_failed".equals(failed.errorCode), "回滚失败阻塞：" + failed.state + "/" + failed.errorCode);
         check(failed.message.equals(BackupTransaction.ROLLBACK_FAILED_MESSAGE), "rollback_failed 固定文案");
         check(Files.exists(import3.resolve("journal.json")), "回滚失败保留 journal");
