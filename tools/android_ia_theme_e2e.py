@@ -189,6 +189,7 @@ class Runner:
 
     # ---- 用例 ----
     def baseline(self):
+        self.d.shell("svc power stayon true; input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard")
         self.d.clear()
         self.d.start()
         self.d.wait_node(lambda x: x["cd"] == "tab_0", "底栏渲染")
@@ -196,6 +197,7 @@ class Runner:
     def norm(self):
         self.d.shell("wm size reset; wm density reset; settings put system accelerometer_rotation 1; settings put system user_rotation 0")
         self.d.shell("cmd uimode night no")
+        self.d.shell("svc power stayon true; input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard")
 
     def case_tabs_layout(self):
         self.baseline()
