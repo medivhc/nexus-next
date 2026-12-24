@@ -239,12 +239,21 @@ class Runner:
         self.d.tap_cd("settings_button")
         nodes = self.d.wait_subtitle("设置")
         cds = {n["cd"] for n in nodes}
-        for m in ["theme_system", "theme_light", "theme_dark", "battery_exemption_button",
-                  "r136_entry", "r166_entry", "help_button"]:
+        for m in ["theme_system", "theme_light", "theme_dark", "battery_exemption_button"]:
             check(m in cds, f"设置页包含 {m}")
         tabs = [n for n in nodes if n["cd"] in {c for c, _ in TABS}]
         check(all(not t["selected"] for t in tabs), "设置页打开时底栏无选中态")
         self.shot("06-settings-light.png")
+        # 设置页下半部（滚动后）：推送唤醒 / 分享链接 / 使用说明
+        self.d.shell("input swipe 360 950 360 350 300")
+        time.sleep(1.2)
+        nodes = self.d.dump()
+        cds = {n["cd"] for n in nodes}
+        for m in ["r136_entry", "r166_entry", "help_button"]:
+            check(m in cds, f"设置页包含 {m}")
+        self.shot("07-settings-tools-light.png")
+        self.d.shell("input swipe 360 400 360 950 300")
+        time.sleep(0.8)
 
     def case_theme_dark(self):
         self.d.tap_cd("tab_0"); self.d.wait_subtitle("连接")
