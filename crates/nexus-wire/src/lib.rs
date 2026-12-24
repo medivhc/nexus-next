@@ -1846,6 +1846,10 @@ pub enum CtlRequest {
     JobClaimV2 { capability: String, worker: String, lease_ms: u64 },
     JobCompleteV2 { job_id: String, worker: String, attempt: u32, result: Vec<u8> },
     JobFailV2 { job_id: String, worker: String, attempt: u32, code: String, message: String, retryable: bool },
+    /// Same claim semantics as V2; a V3 ACK also establishes daemon renewal support.
+    JobClaimV3 { capability: String, worker: String, lease_ms: u64 },
+    /// Local-only renewal of the exact running generation.
+    JobRenewV2 { job_id: String, worker: String, attempt: u32, lease_ms: u64 },
 }
 
 /// 一台登记的签名审批设备（R137），给人看。
@@ -2178,7 +2182,11 @@ impl SpeedTestReport {
 
 /// 字节数和毫秒数算出 Mbit/s；时长为 0 时不知道。
 pub fn mbps(bytes: u64, ms: u64) -> Option<f64> {
-    (ms > 0).then(|| bytes as f64 * 8.0 / (ms as f64 * 1000.0))
+    if ms > 0 {
+        Some(bytes as f64 * 8.0 / (ms as f64 * 1000.0))
+    } else {
+        None
+    }
 }
 
 /// 延迟与测速选哪台设备（R196）：在线、不是本机、有往返时间的设备里往返最小的；相同时按名字。
