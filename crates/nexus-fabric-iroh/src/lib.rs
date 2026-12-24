@@ -729,7 +729,9 @@ impl IrohTransport {
         }
         let (own, fb, mut over) = pool::select_pool(&config, &local, &fallback);
         for c in &mut over {
-            if c.fixed || self.relay.borrow().contains(&c.url) {
+            // 本地启动参数/锚点候选（fixed 来源）即使超出上限也明确标成 fixed，
+            // 供诊断区分“超限的是启动参数”还是“配置池候选”。
+            if !c.fixed && self.relay.borrow().contains(&c.url) {
                 c.fixed = true;
             }
         }
