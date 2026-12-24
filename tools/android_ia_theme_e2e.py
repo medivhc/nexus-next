@@ -250,7 +250,7 @@ class Runner:
             "tab_4": ["health_check_btn", "copy_diag_btn", "dns_probe_title", "dns_probe_input"],
         }
         for cd, label in TABS:
-            nodes = self.open_tab(cd, label)
+            nodes = self.d.open_tab(cd, label)
             cds = {n["cd"] for n in nodes}
             for m in markers[cd]:
                 check(m in cds, f"{label} 页包含 {m}")
@@ -258,18 +258,18 @@ class Runner:
             check(sel["selected"], f"{cd} 处于选中态")
             self.shot(f"0{TABS.index((cd, label))+1}-{label}-light.png")
         # 旧入口已从首页/安全页移走
-        nodes = self.open_tab("tab_0", "连接")
+        nodes = self.d.open_tab("tab_0", "连接")
         cds = {n["cd"] for n in nodes}
         check("battery_exemption_button" not in cds and "help_button" not in cds,
               "首页不再承载电池优化/使用说明（迁移到设置）")
-        nodes = self.open_tab("tab_3", "安全")
+        nodes = self.d.open_tab("tab_3", "安全")
         cds = {n["cd"] for n in nodes}
         check("r136_entry" not in cds and "r166_entry" not in cds,
               "安全页不再承载推送唤醒/分享链接（迁移到设置）")
         check("m7_agent_vault_open" in cds, "安全页保留审批与 Vault")
 
     def case_settings_light(self):
-        nodes = self.open_settings()
+        nodes = self.d.open_settings()
         cds = {n["cd"] for n in nodes}
         for m in ["theme_system", "theme_light", "theme_dark", "battery_exemption_button"]:
             check(m in cds, f"设置页包含 {m}")
@@ -295,8 +295,8 @@ class Runner:
         time.sleep(0.8)
 
     def case_theme_dark(self):
-        self.open_tab("tab_0", "连接")
-        self.open_settings()
+        self.d.open_tab("tab_0", "连接")
+        self.d.open_settings()
         self.d.tap_cd("theme_dark")
         time.sleep(2.0)
         self.d.wait_subtitle("连接", timeout=20)
@@ -312,15 +312,15 @@ class Runner:
         for i, (cd, label) in enumerate(TABS):
             if cd == "tab_0":
                 continue
-            self.open_tab(cd, label)
+            self.d.open_tab(cd, label)
             time.sleep(0.8)
             self.shot(f"1{i+1}-{label}-dark.png")
         # WebView 内容随原生转深色：路由页（整页 WebView）下半区平均亮度应显著降低
-        self.open_tab("tab_2", "路由"); time.sleep(1.2)
+        self.d.open_tab("tab_2", "路由"); time.sleep(1.2)
         w, h, rgba = self.d.raw_screen()
         bright = avg_brightness(w, h, rgba, 0.45, 0.9)
         check(bright < 95, f"路由页 WebView 在深色主题下为暗底（平均亮度 {bright:.0f} < 95）")
-        self.open_settings()
+        self.d.open_settings()
         self.shot("16-settings-dark.png")
 
     def case_theme_persist(self):
@@ -330,7 +330,7 @@ class Runner:
         w, h, rgba = self.d.raw_screen()
         c = pixel(w, h, rgba, 6, int(h * 0.30))
         check(near(c, DARK_CANVAS), "杀进程重启后仍为深色")
-        self.open_settings()
+        self.d.open_settings()
         self.d.tap_cd("theme_light"); time.sleep(2.0)
         self.d.wait_subtitle("连接", timeout=20)
         w, h, rgba = self.d.raw_screen()
@@ -348,7 +348,7 @@ class Runner:
         check(near(c, LIGHT_CANVAS), "杀进程重启后仍为日间")
 
     def case_follow_system(self):
-        self.open_settings()
+        self.d.open_settings()
         self.d.tap_cd("theme_system"); time.sleep(1.5)
         self.d.wait_subtitle("连接", timeout=20)
         self.d.shell("cmd uimode night yes")
@@ -363,7 +363,7 @@ class Runner:
         check(near(c, LIGHT_CANVAS), "SYSTEM 模式跟随系统切回浅色")
 
     def case_recreate_keeps_tab(self):
-        self.open_tab("tab_2", "路由")
+        self.d.open_tab("tab_2", "路由")
         self.d.shell("settings put system accelerometer_rotation 0; settings put system user_rotation 1")
         time.sleep(3.0)
         nodes = self.d.dump()
@@ -393,7 +393,7 @@ class Runner:
         s, _ = self.d.wait_node(lambda x: x["cd"] == "settings_button", "设置按钮")
         check(s["bounds"][2] <= 640, "320dp 下设置按钮不溢出")
         self.shot("21-连接-320dp-light.png")
-        self.open_settings()
+        self.d.open_settings()
         nodes = self.d.dump()
         theme = next(n for n in nodes if n["cd"] == "theme_dark")
         check(theme["bounds"][2] <= 640, "320dp 设置页主题按钮不溢出")
