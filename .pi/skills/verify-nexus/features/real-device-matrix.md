@@ -7,7 +7,7 @@
 - Android 真机覆盖安装：在已安装旧版的物理手机上 `adb install -r`，保留旧数据目录或记录 clean install。
 - Android 入网：应用内短码/长码/二维码加入，或审批入网（邀请 + PoP + SAS）；最终由管理设备批准。
 - 终端 pairwise 矩阵：每台在线设备（含手机）到其他每台在线设备的终端/结构化执行与路径记录。
-- ADB 发布配对：手机把无线调试端口发布为 `adb` 服务，另一台已入网设备经 `nexus connect` 配对后 `adb connect`。
+- ADB 发布配对：手机把无线调试的**配对端口**与**连接端口**分步发布为 `adb` 服务，另一台已入网设备先 `adb pair` 配对、再 `adb connect` 连接（两个端口不同，不可混用）。
 - 现网矩阵观测：用 `status` / `path` / `doctor` / `service health` / `relay ls` / `transit status` / `transit reachability` 记录。
 
 ## How to get to it (user POV)
@@ -61,7 +61,7 @@ adb shell am start -n link.bewith.nexus/.Automation --es name phone
 ```sh
 "$NEXUS_BIN" --data-dir "$RUN_ROOT/laptop/data" ls --json > "$RUN_ROOT/evidence/ls-after-join.json"
 "$NEXUS_BIN" --data-dir "$RUN_ROOT/laptop/data" status phone --json > "$RUN_ROOT/evidence/phone-status.json"
-"$NEXUS_BIN" --data-dir "$RUN_ROOT/laptop/data" doctor --json > "$RUN_ROOT/evidence/phone-doctor.json"
+"$NEXUS_BIN" --data-dir "$RUN_ROOT/laptop/data" doctor --node phone --json > "$RUN_ROOT/evidence/phone-doctor.json"  # 诊断对象是 phone，证据归属与文件名一致
 ```
 
 调试版本需要核对手机侧数据时（只在专用测试机、需 root）：
@@ -117,20 +117,31 @@ done
 
 ### 4. ADB 发布配对（真机）
 
-前提：手机已入网并在线；手机开启“无线调试”，记下系统显示的端口；另一台已入网设备（例如 laptop）能运行
-`nexus` 和 `adb`。注意：**发布 ADB 端口意味着获授权设备可以调试手机**，只在验收期间发布，结束后取消。
+前提：手机已入网并在线；手机开启“无线调试”；另一台已入网设备（例如 laptop）能运行 `nexus` 和 `adb`。
+注意：**发布 ADB 端口意味着获授权设备可以调试手机**，只在验收期间发布，结束后取消。
 
-1. 手机打开“设备与服务 → 发布本机服务”面板（位于设备列表下方；不要求先选中本机）：
-   - 服务名填 `adb`，本机端口填无线调试端口，协议选 `TCP`；
-   - 点“预览发布”，核对 `adb → 127.0.0.1:<端口>（TCP）`，再点“确认发布”。
-2. 在另一台设备上转发并配对（保持 `connect` 前台运行）：
+**配对端口 ≠ 连接端口（2026-12-24 真机实测教训）**：无线调试有两个不同的端口——
+“使用配对码配对设备”弹窗显示的是**配对端口**（配对码只对它有效），无线调试主页面显示的是
+**连接端口**。首次连接必须先对配对端口 `adb pair`，之后才对连接端口 `adb connect`；
+未配对过的机器直接 `adb connect` 必然失败，不得把这种失败记成产品问题。
+另注意配对监听绑手机的**局域网 IP**、不绑 loopback：发布目标只填 `127.0.0.1:<配对端口>` 够不着它
+（真机实测连接被拒）。配对一步的发布目标须填手机局域网 IP，依赖“发布服务可填局域网 IP”
+（PR #276，未合并前此步标 `BLOCKED(real-device)`，不要用 loopback 发布冒充已验）。
+
+1. 配对（仅首次/换机器时；已配对过的 laptop 跳到第 2 步）：
+   - 手机打开“无线调试 → 使用配对码配对设备”，记下配对端口与配对码，保持弹窗打开；
+   - 手机“设备与服务 → 发布本机服务”：服务名 `adb`，目标主机填手机局域网 IP、端口填配对端口，
+     协议 `TCP`，预览核对后“确认发布”；
+   - laptop 转发后配对（`connect` 保持前台，另开终端执行 pair）：
 
 ```sh
-# 在 laptop 的隔离数据目录下；手机名按实际替换
 "$NEXUS_BIN" --data-dir "$RUN_ROOT/laptop/data" connect phone/adb --listen 127.0.0.1:15555
+# 另开终端：
+adb pair 127.0.0.1:15555 <配对码> | tee "$RUN_ROOT/evidence/adb-pair.txt"
 ```
 
-另开终端执行并保存证据：
+2. 连接：手机把 `adb` 服务改发布到无线调试**连接端口**（主页面显示的端口；目标主机按实际监听填写，
+   loopback 可达时用 `127.0.0.1`），laptop 重新转发后连接并保存证据：
 
 ```sh
 adb connect 127.0.0.1:15555 | tee "$RUN_ROOT/evidence/adb-connect.txt"
@@ -138,9 +149,9 @@ adb devices -l | tee "$RUN_ROOT/evidence/adb-devices-after.txt"
 adb -s 127.0.0.1:15555 shell echo nexus-adb-ok | tee "$RUN_ROOT/evidence/adb-shell.txt"
 ```
 
-3. 结束：先在手机面板点该服务行的“取消发布 add”，再“确认取消发布”；在 laptop 上终止 `nexus connect`
+3. 结束：先在手机面板点该服务行的“取消发布”，再“确认取消发布”；在 laptop 上终止 `nexus connect`
    并执行 `adb disconnect 127.0.0.1:15555`。记录取消发布后新连接失败（服务不存在/被拒）。
-4. 验收证据：面板发布/取消截图、`adb devices -l` 显示 `127.0.0.1:15555 device`、shell 回显 `nexus-adb-ok`、
+4. 验收证据：面板发布/取消截图、配对成功输出（首次时）、`adb devices -l` 显示 `127.0.0.1:15555 device`、shell 回显 `nexus-adb-ok`、
    取消后连接失败的结果。只有模拟器/redroid 的 ADB 结果时标 `PASS(redroid)`/`PASS(AOSP)`，不标真机。
 
 ### 5. 现网 pairwise 连通矩阵（所有在线节点）

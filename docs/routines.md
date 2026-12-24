@@ -54,6 +54,7 @@ on:
         options: [dead-code, fuzz, dependency-ci]
 permissions:
   contents: read
+  actions: read  # Routine C 读最近 7 天 CI 运行结论需要；只跑 A/B 时可去掉
 concurrency:
   group: nexus-routine-${{ inputs.routine || github.event.schedule }}
   cancel-in-progress: false

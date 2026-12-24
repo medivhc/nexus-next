@@ -68,6 +68,8 @@ verify_env() {
 }
 verify_env
 
+# 前置：web/dist 必须已构建（tools/build-web.sh），否则 laptop daemon 因缺 index.html 直接退出，
+# 后续命令全报 daemon_unreachable——先查 daemon.log 再怀疑片段。
 # 先启动两个隔离常驻程序（init/join/approve 都经本机 ctl 通道发给 daemon，必须先起 daemon）
 "$NEXUS_BIN" --data-dir "$NEXUS_VERIFY_ROOT/laptop/data" daemon --name laptop \
   --anchor-dev 127.0.0.1:8080 --page-dir web/dist --no-discovery \
@@ -80,9 +82,16 @@ echo $! > "$NEXUS_VERIFY_ROOT/laptop/daemon.pid"
   > "$NEXUS_VERIFY_ROOT/home/daemon.log" 2>&1 &
 echo $! > "$NEXUS_VERIFY_ROOT/home/daemon.pid"
 
-# 就绪判断（status --json 用 online，不是 code）
+# 就绪判断：init/join 之前只查 ctl 可达（status 能返回合法 JSON），不断言 online
+# （未入网时 online 语义不成立）；带重试消除 daemon 刚起的竞态
 for node in laptop home; do
-  "$NEXUS_BIN" --data-dir "$NEXUS_VERIFY_ROOT/$node/data" status --json | jq -e '.online == true' >/dev/null
+  for i in $(seq 1 50); do
+    out=$("$NEXUS_BIN" --data-dir "$NEXUS_VERIFY_ROOT/$node/data" status --json 2>/dev/null) \
+      && printf '%s' "$out" | jq -e 'type == "object" and (has("error") | not)' >/dev/null && break
+    # 注意：不能写成 status | jq -e ...——daemon 未起时 status 无 stdout，jq 空输入退出码为 0，会假就绪
+    [ "$i" = 50 ] && { echo "$node ctl 未就绪" >&2; exit 1; }
+    sleep 0.2
+  done
 done
 
 # 建立网络：init 的 --json 输出含 recovery_code；只写 0600 私有文件，脱敏后再进 evidence
@@ -103,6 +112,15 @@ unset JOIN_JSON
 unset JOIN_CODE
 "$NEXUS_BIN" --data-dir "$NEXUS_VERIFY_ROOT/laptop/data" ls --json \
   > "$NEXUS_VERIFY_ROOT/evidence/cli/ls-laptop.json"
+# online 断言放在 init/approve 之后（status --json 用 online，不是 code），同样带重试
+for node in laptop home; do
+  for i in $(seq 1 50); do
+    out=$("$NEXUS_BIN" --data-dir "$NEXUS_VERIFY_ROOT/$node/data" status --json 2>/dev/null) \
+      && printf '%s' "$out" | jq -e '.online == true' >/dev/null && break
+    [ "$i" = 50 ] && { echo "$node 未 online" >&2; exit 1; }
+    sleep 0.2
+  done
+done
 # 隔离 HOME 时还可以给每个进程加：HOME="$NEXUS_VERIFY_ROOT/$node"（避免默认数据目录/配置被读到）
 ```
 

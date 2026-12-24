@@ -86,7 +86,7 @@ $NEXUS_BIN --data-dir "$RUN_ROOT/laptop/data" status --json
 $NEXUS_BIN --data-dir "$RUN_ROOT/home/data" status --json
 ```
 
-**Ready =** anchor HTTP 200 + both `status --json` return `code=0` with `online=true`.
+**Ready (pre-init) =** anchor HTTP 200 + both `status --json` return valid JSON (ctl reachable). Do not assert `online=true` before init/join/approve — it is not meaningful pre-enrollment; assert it (with retry) only after approval. `status --json` has no `code` field.
 
 ---
 
@@ -100,8 +100,12 @@ nexus_doctor() {
   local run_root=$1
   local bin=$2
   curl -sf http://127.0.0.1:8080 >/dev/null || return 1
-  "$bin" --data-dir "$run_root/laptop/data" status --json | jq -e '.code == 0 and .online == true' >/dev/null || return 1
-  "$bin" --data-dir "$run_root/home/data" status --json | jq -e '.code == 0 and .online == true' >/dev/null || return 1
+  # ctl reachable = status returns valid JSON; online is only asserted post-approve, not here
+  # capture first: piping empty stdout into jq exits 0 and fakes readiness
+  out=$("$bin" --data-dir "$run_root/laptop/data" status --json 2>/dev/null) || return 1
+  printf '%s' "$out" | jq -e 'type == "object" and (has("error") | not)' >/dev/null || return 1
+  out=$("$bin" --data-dir "$run_root/home/data" status --json 2>/dev/null) || return 1
+  printf '%s' "$out" | jq -e 'type == "object" and (has("error") | not)' >/dev/null || return 1
   # Verify ports held by our processes (optional, best-effort)
   return 0
 }
