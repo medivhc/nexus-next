@@ -719,7 +719,7 @@
   目录里放进了文件时随文件存在。
 
 ### R286 完整提交历史（只读）
-- 状态：候选实现，待 CI 与 sim/real 验收（[验收](docs/feature-points/drive-full-history.md)）。
+- 状态：待实现（已有候选代码，待 CI 与 sim/real 验收）（[验收](docs/feature-points/drive-full-history.md)）。
 - `nexus drive log` 列出所有可达提交，包括合并的另一边；子提交排在父提交之前，不更改工作树、提交或本机/节点间协议。容量超限或历史缺失时明确失败，不冒充完整结果。
 
 ### R54 预读
