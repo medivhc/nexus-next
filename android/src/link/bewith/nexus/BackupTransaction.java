@@ -477,8 +477,17 @@ final class BackupTransaction {
             } catch (AtomicMoveNotSupportedException e) {
                 Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
             }
+            fsyncDirectory(parent);
         } finally {
             Files.deleteIfExists(tmp);
+        }
+    }
+
+    /** rename 后 fsync 父目录，保证断电后不会只看到半恢复的目录项。 */
+    private static void fsyncDirectory(Path dir) throws IOException {
+        if (dir == null) return;
+        try (FileChannel channel = FileChannel.open(dir, StandardOpenOption.READ)) {
+            channel.force(true);
         }
     }
 

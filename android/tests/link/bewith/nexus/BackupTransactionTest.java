@@ -92,7 +92,25 @@ public final class BackupTransactionTest {
         crashRecovery();
         committedJournalAndCorruptFailClosed();
         staleFilesAndPathSafety();
+        atomicWriteFsyncsRenamedDirectory();
         System.out.println("BackupTransactionTest OK");
+    }
+
+    private static void atomicWriteFsyncsRenamedDirectory() throws Exception {
+        Path files = tempDir();
+        Path target = files.resolve("nested/device_key.bin");
+        BackupTransaction.atomicWritePrivate(target, bytes("durable"));
+        check(text(target).equals("durable"), "原子写内容正确");
+        // 实际执行了父目录 fsync（Linux 支持目录 FileChannel.force）；静态钉住 rename 后调用顺序。
+        String src = new String(Files.readAllBytes(
+            java.nio.file.Paths.get("android/src/link/bewith/nexus/BackupTransaction.java")), StandardCharsets.UTF_8);
+        int atom = src.indexOf("static void atomicWritePrivate");
+        int end = src.indexOf("private static void fsyncDirectory", atom);
+        check(atom >= 0 && end > atom, "atomicWritePrivate 与 fsyncDirectory 存在");
+        String body = src.substring(atom, end);
+        int move = body.indexOf("Files.move(tmp, target");
+        int sync = body.indexOf("fsyncDirectory(parent)", move);
+        check(move >= 0 && sync > move, "rename 后 fsync 父目录");
     }
 
     private static void applySuccessAndCleanup() throws Exception {
