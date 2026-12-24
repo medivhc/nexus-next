@@ -2598,9 +2598,11 @@ pub fn decode_body<T: DeserializeOwned>(body: &[u8]) -> Result<T, FrameError> {
 
 /// 增量解码器：可以分多次喂入字节。
 ///
-/// 性能：取出一帧后不再从头部 `drain`（那是 O(剩余字节) 的搬移，一帧到达前
-/// 可能已缓冲多帧，逐帧取会退化成二次方），而是记一个读游标；只有当剩余
-/// 未读字节少于一页时才把未读部分压缩到缓冲区头部，摊还成本为 O(1)。
+/// 性能：取出一帧后不再从头部 `drain`（那是 O(剩余字节) 的搬移，缓冲里
+/// 积压多帧时逐帧取会退化成二次方），而是记一个读游标。全部消费完时直接
+/// 清空复用容量；积压未读时，只在已消费量达到阈值且不小于剩余未读量时才
+/// 把未读部分压缩到缓冲区头部——每次压缩拷贝的字节数不超过此前已消费的
+/// 字节数，摊还成本为每字节 O(1)。
 #[derive(Default)]
 pub struct FrameDecoder {
     buf: Vec<u8>,
@@ -2608,13 +2610,15 @@ pub struct FrameDecoder {
     pos: usize,
 }
 
-/// 压缩缓冲区前先回收闲置容量的阈值：超过这个长度的前缀才会被搬走。
+/// 已消费前缀达到这个长度（且不小于剩余未读量）时才压缩缓冲区。
 const DECODER_COMPACT_THRESHOLD: usize = 64 * 1024;
 
 impl FrameDecoder {
     pub fn push(&mut self, bytes: &[u8]) {
-        // 尾部空间不够时先压缩，避免 extend 反复触发成倍扩容后再整体搬移。
-        if self.pos > 0 && self.buf.len() + bytes.len() > self.buf.capacity() {
+        // 尾部装不下、且压缩腾出的空间足够装下时先压缩，避免扩容再整体搬移；
+        // 已消费前缀比缺口还小时压缩救不了扩容，只会白拷一遍，不做。
+        let deficit = (self.buf.len() + bytes.len()).saturating_sub(self.buf.capacity());
+        if deficit > 0 && self.pos >= deficit {
             self.compact();
         }
         self.buf.extend_from_slice(bytes);
@@ -2632,20 +2636,13 @@ impl FrameDecoder {
         }
         let msg = decode_body(&rest[4..4 + n])?;
         self.pos += 4 + n;
-        if self.pos >= DECODER_COMPACT_THRESHOLD {
+        if self.pos == self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+        } else if self.pos >= DECODER_COMPACT_THRESHOLD && self.pos >= self.buf.len() - self.pos {
             self.compact();
         }
         Ok(Some(msg))
-    }
-
-    /// 还有未消费的字节吗（含不完整帧头）。
-    pub fn is_empty(&self) -> bool {
-        self.pos >= self.buf.len()
-    }
-
-    /// 当前未消费的字节数。
-    pub fn buffered(&self) -> usize {
-        self.buf.len() - self.pos.min(self.buf.len())
     }
 
     /// 把未读部分移到缓冲区头部，保留已分配的容量供后续喂入复用。
@@ -2954,7 +2951,7 @@ mod tests {
 
     #[test]
     fn frame_decoder_streams_many_frames_and_partial_reads() {
-        // 一次喂入大量帧、逐帧取出（读游标路径），再按单字节喂入（压缩路径），
+        // 一次喂入大量帧、逐帧取出（读游标路径），再按单字节喂入（部分帧续接），
         // 结果必须与整块输入一致。
         let msgs: Vec<CtlResponse> = (0..200u32)
             .map(|i| CtlResponse::PipeData(format!("tick-{i}").into_bytes()))
@@ -2970,9 +2967,11 @@ mod tests {
             got.push(m);
         }
         assert_eq!(got, msgs);
-        assert!(dec.is_empty() && dec.buffered() == 0);
+        // 全部消费完后缓冲被清空（容量保留复用），不留已消费前缀。
+        assert_eq!(dec.pos, 0);
+        assert!(dec.buf.is_empty());
 
-        // 逐字节喂入：跨越压缩阈值后仍能正确续接不完整帧。
+        // 逐字节喂入：不完整帧头/帧体跨多次 push 仍能正确续接。
         let mut dec = FrameDecoder::default();
         let mut got = Vec::new();
         for b in &all {
@@ -2982,20 +2981,45 @@ mod tests {
             }
         }
         assert_eq!(got, msgs);
+        assert_eq!(dec.pos, 0);
+        assert!(dec.buf.is_empty());
     }
 
     #[test]
     fn frame_decoder_compacts_across_threshold() {
-        // 消费掉的前缀超过压缩阈值后，缓冲区应被压缩（不无限增长），且后续帧仍可解出。
+        // 一次积压远超压缩阈值的多帧再逐帧取：已消费量达到阈值且不小于剩余
+        // 未读量时应压缩，内部缓冲随之收缩到只剩未读部分，而不是保留陈旧前缀。
         let big: Vec<CtlResponse> = (0..40u32)
             .map(|i| CtlResponse::PipeData((format!("{:0<8}", i).as_str().repeat(512)).into_bytes()))
             .collect();
+        let mut all = Vec::new();
+        for m in &big {
+            all.extend(encode(m).unwrap());
+        }
+        assert!(all.len() > 2 * DECODER_COMPACT_THRESHOLD);
+        let mut dec = FrameDecoder::default();
+        dec.push(&all);
+        let mut got = Vec::new();
+        // 取走一半（已消费 > 64KiB 且恰好等于剩余未读）时压缩必然已发生：
+        // 游标归零，内部缓冲只剩未读的一半。
+        for _ in 0..20 {
+            got.push(dec.next_frame::<CtlResponse>().unwrap().unwrap());
+        }
+        assert_eq!(dec.pos, 0);
+        assert_eq!(dec.buf.len(), all.len() / 2);
+        while let Some(x) = dec.next_frame::<CtlResponse>().unwrap() {
+            got.push(x);
+        }
+        assert_eq!(got, big);
+        assert_eq!(dec.pos, 0);
+        assert!(dec.buf.is_empty());
+
+        // 交错喂取（隔几帧才取）同样正确，且不靠压缩也能保持缓冲有界。
         let mut dec = FrameDecoder::default();
         let mut got = Vec::new();
-        for m in &big {
+        for (i, m) in big.iter().enumerate() {
             dec.push(&encode(m).unwrap());
-            // 每次只喂一帧但隔几帧才取，制造多帧积压后再连续取出的场景。
-            if got.len() % 7 != 5 {
+            if i % 7 != 6 {
                 continue;
             }
             while let Some(x) = dec.next_frame::<CtlResponse>().unwrap() {
@@ -3005,9 +3029,8 @@ mod tests {
         while let Some(x) = dec.next_frame::<CtlResponse>().unwrap() {
             got.push(x);
         }
-        assert_eq!(got.len(), big.len());
-        assert!(dec.is_empty());
-        // 压缩生效：未读为 0 时内部缓冲不应保留数倍于流量的陈旧前缀。
-        assert_eq!(dec.buffered(), 0);
+        assert_eq!(got, big);
+        assert_eq!(dec.pos, 0);
+        assert!(dec.buf.is_empty());
     }
 }
