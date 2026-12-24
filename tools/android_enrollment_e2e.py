@@ -426,7 +426,7 @@ def check_delegated_enrollment(stack, args, work, device, r_url, disc_url, admin
     enable_notice_on_phone()
     # Check the unlocked overview using the same authenticated inbox observation.
     device.shell("am", "start", "-n", f"{APP}/.MainActivity")
-    device.wait_tap("返回总览", lambda v: v == "tab_0", timeout=25)
+    device.wait_tap("返回连接", lambda v: v == "tab_0", timeout=25)
     wait_for("总览显示 1 条由签发端核验的待审申请",
              lambda: "待审入网申请 · 1（查看）" in device.ui_values(), timeout=25)
     device.wait_tap("总览待办跳到安全设置", lambda v: v == "m1_pending_enrollment", timeout=25)
@@ -448,13 +448,13 @@ def check_delegated_enrollment(stack, args, work, device, r_url, disc_url, admin
     device.wait_tap("关闭已存在的提醒", lambda v: v == "关闭入网提醒", timeout=25)
     # Reopen from home to reset the signer picker and re-arm the watcher.
     device.shell("input", "keyevent", "KEYCODE_BACK")
-    device.wait_tap("从 Android 底栏重新打开安全设置", lambda v: v == "tab_4", timeout=25)
+    device.wait_tap("从 Android 底栏重新打开安全", lambda v: v == "tab_3", timeout=25)
     enable_notice_on_phone()
     wait_for("撤销前确认通知仍在系统通知栏", notice, timeout=25)
     admin("enroll", "approver", "revoke", "phone")
     assert device.nexus_raw("enroll", "approver", "inbox", "admin").returncode != 0
     wait_for("管理员撤授权后通知消失", lambda: not notice(), timeout=85)
-    device.wait_tap("撤销后返回总览", lambda v: v == "tab_0", timeout=25)
+    device.wait_tap("撤销后返回连接", lambda v: v == "tab_0", timeout=25)
     wait_for("总览清掉已撤权的角标", lambda: "m1_pending_enrollment" not in device.ui_values(), timeout=25)
     print("通过  Android 委托提醒：授权后显式开启、系统记录隐藏锁屏、点击不裁决、撤权后清除")
 
@@ -672,7 +672,7 @@ def run(args, work):
         print("通过  2. Android 提交 PoP 入网申请（platform=android）")
 
         # 3. 从底栏安全设置打开真实 WebView 的入网审批，经 JNI 查询状态
-        device.wait_tap("从 Android 底栏打开安全设置", lambda v: v == "tab_4", timeout=60)
+        device.wait_tap("从 Android 底栏打开安全", lambda v: v == "tab_3", timeout=60)
 
         def shows_enrollment_page():
             vals = device.ui_values()

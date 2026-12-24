@@ -41,6 +41,23 @@ export function useTheme() {
     root.style.colorScheme = resolved;
   }, [resolved]);
 
+  // 原生 Activity 主题变化时经 ManagementPane 派发此事件，让 Android 内 WebView 跟随原生主题。
+  useEffect(() => {
+    const onNativeTheme = (event: Event) => {
+      const detail = (event as CustomEvent<{ resolved?: string }>).detail;
+      if (detail?.resolved === "dark" || detail?.resolved === "light") {
+        setPreferenceState(detail.resolved);
+        try {
+          window.localStorage.setItem(STORAGE_KEY, detail.resolved);
+        } catch {
+          // Ignore storage failures in ephemeral WebView sessions.
+        }
+      }
+    };
+    window.addEventListener("nexus-native-theme", onNativeTheme);
+    return () => window.removeEventListener("nexus-native-theme", onNativeTheme);
+  }, []);
+
   function setPreference(next: ThemePreference) {
     setPreferenceState(next);
     try {

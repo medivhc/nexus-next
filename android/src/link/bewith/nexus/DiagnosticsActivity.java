@@ -55,6 +55,7 @@ public final class DiagnosticsActivity extends Activity {
 
     @Override
     protected void onCreate(Bundle state) {
+        NexusTheme.apply(this);
         super.onCreate(state);
         ScrollView scroll = new ScrollView(this);
         LinearLayout content = new LinearLayout(this);

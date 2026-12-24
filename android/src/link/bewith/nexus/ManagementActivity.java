@@ -13,6 +13,7 @@ public final class ManagementActivity extends Activity {
 
     @Override
     protected void onCreate(Bundle state) {
+        NexusTheme.apply(this);
         super.onCreate(state);
         try {
             String dir = new NetworkProfiles(getFilesDir().toPath()).activeSelection().dataDir.toString();

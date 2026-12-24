@@ -51,6 +51,7 @@ public final class WorkspaceDownloadActivity extends Activity {
     };
 
     @Override protected void onCreate(Bundle saved) {
+        NexusTheme.apply(this);
         super.onCreate(saved);
         try {
             selection = activeSelection();
