@@ -21,7 +21,7 @@ packages=('platform-tools' 'platforms;android-34' 'build-tools;34.0.0' 'ndk;27.3
 if [[ "$mode" != apk ]]; then packages+=('emulator' 'system-images;android-34;google_apis;x86_64'); fi
 "$manager" --sdk_root="$sdk" "${packages[@]}"
 tools/build-android.sh x86_64
-test -s target/android/nexus.apk
+test -s target/android/nexus-debug.apk
 if [[ "$mode" = apk ]]; then exit 0; fi
 
 export ANDROID_AVD_HOME="$RUNNER_TEMP/fast-acceptance-avd"

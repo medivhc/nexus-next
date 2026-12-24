@@ -14,7 +14,7 @@
 
 注：本测试运行于 Android 14 容器（redroid），标注为 PASS(android-container)，不等同于真机实测。
 用法：python3 tools/android_enrollment_e2e.py --serial 127.0.0.1:5555 --relay-host <宿主机可达IP>
-      --apk target/android/nexus.apk --bin /var/tmp/nexus-target/debug/nexus
+      --apk target/android/nexus-debug.apk --bin /var/tmp/nexus-target/debug/nexus
       --android-bin target/android/x86_64/nexus --relay-bin /var/tmp/nexus-target/debug/examples/local_relay
 可加 --delegated-notice 实测委托通知；此脚本会卸载测试设备上的 Nexus，只能运行在专用容器/模拟器。
 """
@@ -779,7 +779,7 @@ def main():
     parser.add_argument("--serial", default="127.0.0.1:5555", help="ADB 设备序列号")
     parser.add_argument("--relay-host", required=True, type=IPv4Address, help="宿主机且 Android 容器可达的 IPv4 地址")
     parser.add_argument("--adb", type=Path, help="ADB 路径")
-    parser.add_argument("--apk", type=Path, default=ROOT / "target/android/nexus.apk")
+    parser.add_argument("--apk", type=Path, default=ROOT / "target/android/nexus-debug.apk")
     parser.add_argument("--bin", type=Path, default=ROOT / "target/debug/nexus")
     parser.add_argument("--android-bin", type=Path, default=ROOT / "target/android/x86_64/nexus")
     parser.add_argument("--relay-bin", type=Path, default=ROOT / "target/debug/examples/local_relay")

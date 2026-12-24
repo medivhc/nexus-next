@@ -11,6 +11,7 @@
 """
 # covers: R25
 import json
+import os
 import pathlib
 import re
 import shutil
@@ -273,6 +274,47 @@ def check_licenses(root):
     return errors
 
 
+
+STALE_APK_PATH = "target/android/nexus" + ".apk"
+STALE_APK_SCAN_PREFIXES = ("tools/", ".github/", "android/", "crates/", "apps/", "docs/")
+STALE_APK_ALLOW_PREFIXES = ("docs/evidence/",)
+STALE_APK_ALLOW_FILES = {"tools/check.py", "tools/test_android_release.py"}
+
+
+def _controlled_files(root):
+    """Return repo-controlled relative paths; fall back to walking scan dirs in self-test copies."""
+    if (root / ".git").exists():
+        out = subprocess.run(["git", "ls-files", "-z"], cwd=root, capture_output=True)
+        if out.returncode == 0:
+            return [os.fsdecode(raw) for raw in out.stdout.split(b"\0") if raw]
+    found = []
+    for prefix in STALE_APK_SCAN_PREFIXES:
+        base = root / prefix.rstrip("/")
+        if base.is_dir():
+            for path in base.rglob("*"):
+                if path.is_file() and not ({"node_modules", "target", "__pycache__"} & set(path.parts)) and path.suffix != ".pyc":
+                    found.append(path.relative_to(root).as_posix())
+    return found
+
+
+def check_stale_apk_paths(root):
+    errors = []
+    for rel in _controlled_files(root):
+        if not rel.startswith(STALE_APK_SCAN_PREFIXES):
+            continue
+        if rel in STALE_APK_ALLOW_FILES or rel.startswith(STALE_APK_ALLOW_PREFIXES):
+            continue
+        path = root / rel
+        if not path.is_file():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if STALE_APK_PATH in text:
+            errors.append(f"{rel}: 活动内容仍引用旧混合 APK 路径 {STALE_APK_PATH}（改用 nexus-debug.apk / nexus-release.apk）")
+    return errors
+
 def self_test():
     """故意制造违规，确认每一类都能被拦住。"""
     failures = []
@@ -280,7 +322,7 @@ def self_test():
     def scratch():
         tmp = pathlib.Path(tempfile.mkdtemp(prefix="nexus-check-"))
         shutil.copytree(ROOT / "crates", tmp / "crates", ignore=shutil.ignore_patterns("target"))
-        shutil.copytree(ROOT / "tools", tmp / "tools")
+        shutil.copytree(ROOT / "tools", tmp / "tools", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         for tests in (ROOT / "apps").glob("*/tests"):
             shutil.copytree(tests, tmp / "apps" / tests.parent.name / "tests")
         if (ROOT / "android" / "tests").is_dir():
@@ -343,6 +385,9 @@ def self_test():
     expect("TODO 没有票据号",
            append("crates/nexus-core-proto/src/lib.rs", "\n// TODO 以后清理\n"),
            check_notes, "TODO/FIXME/HACK")
+    expect("活动脚本引用旧 APK 路径",
+           append("tools/build-android.sh", "\n# target/android/nexus.apk\n"),
+           check_stale_apk_paths, "旧混合 APK 路径")
 
     if license_ok("GPL-3.0") or not license_ok("MIT OR Apache-2.0") or license_ok("MIT AND GPL-3.0"):
         failures.append("许可证表达式的判断不正确")
@@ -355,10 +400,10 @@ def main():
         failures = self_test()
         for f in failures:
             print(f"自检失败  {f}")
-        print("自检通过：9 类故意制造的违规都被拦住" if not failures else f"自检失败：{len(failures)} 项")
+        print("自检通过：10 类故意制造的违规都被拦住" if not failures else f"自检失败：{len(failures)} 项")
         return 1 if failures else 0
 
-    errors = check_arch(ROOT) + check_trace(ROOT) + check_notes(ROOT)
+    errors = check_arch(ROOT) + check_trace(ROOT) + check_notes(ROOT) + check_stale_apk_paths(ROOT)
     if "--no-license" not in args:
         errors += check_licenses(ROOT)
     for e in errors:

@@ -12,7 +12,7 @@ far.test（在 /etc/hosts 里临时加一行，结束时删掉；需要免密 su
   - echo hello | nc echo.home.internal → 发完就关闭写方向，回应照样回来（半关闭，M11.5 R89）
   - nc -u game.home.internal         → UDP 数据报到 home 上的 UDP 服务，回应送回（M11.5 R91）
 
-用法：tools/android_e2e.py [--serial 127.0.0.1:5555] [--apk target/android/nexus.apk]
+用法：tools/android_e2e.py [--serial 127.0.0.1:5555] [--apk target/android/nexus-debug.apk]
       [--cli target/android/x86_64/nexus] [--home-bin target/debug/nexus]
 先运行 tools/build-android.sh 和 cargo build -p nexus-cli。
 """
@@ -499,7 +499,7 @@ class E2E:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--serial", default="127.0.0.1:5555")
-    ap.add_argument("--apk", default=os.path.join(ROOT, "target/android/nexus.apk"))
+    ap.add_argument("--apk", default=os.path.join(ROOT, "target/android/nexus-debug.apk"))
     ap.add_argument("--cli", default=os.path.join(ROOT, "target/android/x86_64/nexus"))
     ap.add_argument("--home-bin", default=os.path.join(ROOT, "target/debug/nexus"))
     ap.add_argument("--far-ip", default="172.17.0.1", help="far.test 的地址：本机的一个非本机回环地址")

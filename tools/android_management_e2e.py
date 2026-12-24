@@ -674,7 +674,7 @@ def main():
     parser.add_argument("--sdk", type=Path, default=os.environ.get("ANDROID_HOME", Path.home() / "android-sdk"))
     parser.add_argument("--build-tools", type=Path, default=os.environ.get("ANDROID_BUILD_TOOLS"))
     parser.add_argument("--adb", type=Path, help="ADB 可执行文件，默认优先使用 Android SDK 中的版本")
-    parser.add_argument("--apk", type=Path, default=ROOT / "target/android/nexus.apk")
+    parser.add_argument("--apk", type=Path, default=ROOT / "target/android/nexus-debug.apk")
     parser.add_argument("--bin", type=Path, default=ROOT / "target/release/nexus")
     parser.add_argument("--android-bin", type=Path, default=ROOT / "target/android/x86_64/nexus")
     parser.add_argument("--relay-bin", type=Path, default=ROOT / "target/release/examples/local_relay")

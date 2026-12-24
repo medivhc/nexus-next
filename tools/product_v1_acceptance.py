@@ -84,8 +84,8 @@ def prerequisites(case, args, planned):
         if probe(check).returncode:
             return "内核或执行权限无法建立 veth 和 netem 测试拓扑"
     if case in {"redroid", "aosp"}:
-        if not (ROOT / "target/android/nexus.apk").is_file():
-            return "缺少 target/android/nexus.apk"
+        if not (ROOT / "target/android/nexus-debug.apk").is_file():
+            return "缺少 target/android/nexus-debug.apk"
         if not shutil.which("adb"):
             return "缺少 adb"
         if not args.serial:

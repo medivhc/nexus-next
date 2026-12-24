@@ -12,7 +12,7 @@
 --no-rendezvous：手机不用碰头服务（没有短码），改用二维码里的文字批准（界面上二维码的说明文字，
 有 zbarimg 时从截图里真的扫出来，并检查和说明文字一致）。
 
-用法：tools/android_join_e2e.py [--serial 127.0.0.1:5555] [--apk target/android/nexus.apk]
+用法：tools/android_join_e2e.py [--serial 127.0.0.1:5555] [--apk target/android/nexus-debug.apk]
       [--home-bin target/debug/nexus] [--no-rendezvous]
 先运行 tools/build-android.sh 和 cargo build -p nexus-cli。
 默认在本机起一个碰头服务（只存取记录；签名由两端自己检查），手机经 adb reverse 连它；
@@ -234,7 +234,7 @@ class E2E:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--serial", default="127.0.0.1:5555")
-    ap.add_argument("--apk", default=os.path.join(ROOT, "target/android/nexus.apk"))
+    ap.add_argument("--apk", default=os.path.join(ROOT, "target/android/nexus-debug.apk"))
     ap.add_argument("--home-bin", default=os.path.join(ROOT, "target/debug/nexus"))
     ap.add_argument("--no-rendezvous", action="store_true", help="不用碰头服务：用二维码里的长加入码批准")
     ap.add_argument("--public-rendezvous", action="store_true", help="用公共的碰头服务，不在本机起一个")

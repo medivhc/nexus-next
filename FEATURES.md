@@ -1382,3 +1382,9 @@
 - 状态：已实现（候选源码，仿真/真实 CLI 与完整 CI 未运行；见 [需求与验收](docs/feature-points/drive-discovery.md)）
 - `nexus drive discover` / `--json` 显式查询名册里的其他存储设备，返回可发现的工作区名、提交号和逐节点状态，不同步或改变本机工作树。未能联系和查询失败明确表示未知。
 - 复用线上已有 DriveInfo；只追加本机控制请求/回应，不变更线上协议及默认 `drive ls`/MCP。由于查询使用设备身份，本命令只允许本机所有者，agent 凭据一律拒绝（未来如支持，需逐远端授权和适配工具）。
+### R284 Android 固定发布签名与版本号自动派生
+- 状态：已实现（本地单测/构建/验签见 [需求与验收](docs/feature-points/android-upgrade-continuity.md)；真实发布密钥、GitHub secrets/vars、tag 发布与真机 0.6.12 卸载升级链 `NOT_RUN`）
+- `tools/build-android.sh` 未设置 `NEXUS_ANDROID_SIGNING` 时走 debug，只产出 `target/android/nexus-debug.apk`；显式空串/非法值退出 2；`release` 必须从外部 keystore 读取全部签名材料，缺项/非法/路径/权限/alias/口令失败在编译前非零退出，绝不现场生成密钥或回退 debug，只产出 `target/android/nexus-release.apk`。
+- APK 的 `versionName` 来自 `Cargo.toml` workspace 版本、`versionCode` 按 `major*1_000_000+minor*1_000+patch` 派生并在 `aapt2 link` 注入；非法版本退出 2。
+- `tools/android_release.py verify-apk` 校验 v2/v3 签名、唯一签名者、证书 SHA-256 等于公开变量 `ANDROID_CERT_SHA256`、包名/版本/label/SDK/非 debuggable/ABI；发布 workflow 在 `build-android` 自身校验 tag 与 Cargo 版本、secrets/变量、临时 keystore 清理与只上传 release APK。
+- 交付文档明确列出 keystore 生成、离线备份、secrets/变量名、验证命令、丢失/泄露后果，以及 0.6.12 → 第一个固定签名版必须最后一次卸载且 0.6.12 无法先备份。

@@ -15,7 +15,7 @@ HTTP 服务并创建分享；模拟器经 `adb reverse` 在 localhost 上访问�
 
 只运行在可丢弃的专用模拟器上：会安装并卸载 Nexus。标注为 PASS(AOSP)，不等同于真机。
 用法：python3 tools/android_share_link_e2e.py --serial emulator-5554 --bin target/release/nexus \
-      --dist web/dist --apk target/android/nexus.apk
+      --dist web/dist --apk target/android/nexus-debug.apk
 """
 # covers: R166
 import argparse
@@ -186,7 +186,7 @@ def main():
     parser.add_argument("--serial", required=True)
     parser.add_argument("--bin", type=Path, required=True, help="宿主机 nexus 可执行文件")
     parser.add_argument("--dist", type=Path, default=ROOT / "web/dist", help="tools/build-web.sh 构建的访客页")
-    parser.add_argument("--apk", type=Path, default=ROOT / "target/android/nexus.apk")
+    parser.add_argument("--apk", type=Path, default=ROOT / "target/android/nexus-debug.apk")
     parser.add_argument("--adb", type=Path, default=Path(os.environ.get("ANDROID_HOME", str(Path.home() / "android-sdk"))) / "platform-tools/adb")
     args = parser.parse_args()
     for key in ("bin", "dist", "apk", "adb"):

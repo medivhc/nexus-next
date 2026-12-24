@@ -13,12 +13,16 @@ ANDROID_HOME=~/android-sdk tools/build-android.sh arm64-v8a          # 真机；
 ANDROID_HOME=~/android-sdk tools/build-android.sh arm64-v8a x86_64   # 同时包含真机与模拟器的通用 APK
 ```
 
-产物：`target/android/nexus.apk`（调试密钥签名），以及 `target/android/<abi>/nexus`（Android 上的命令行，调试用）。
+产物：`target/android/nexus-debug.apk`（调试密钥签名，默认只用于本地调试/测试），以及 `target/android/<abi>/nexus`（Android 上的命令行，调试用）。
+
+发布签名使用 `NEXUS_ANDROID_SIGNING=release`，输出 `target/android/nexus-release.apk`，缺少外部签名材料会硬失败，绝不回退 debug；完整密钥生成、离线备份、GitHub secrets/变量、验证与丢失/泄露处置见 [Android 发布签名交付清单](android-release-signing.md)。
+
+**一次性卸载说明**：0.6.12 及之前是临时 debug 签名；升级到第一个固定 release 签名版本前必须先卸载旧版（会清空身份与配置，且 0.6.12 无法先导出备份）。此后同一发布密钥签名的版本才可覆盖安装；从包含 R286 的版本起可用应用内“身份与配置备份”加密导出/导入。
 
 ## 装到手机上并加入网络
 
 ```sh
-adb install -r target/android/nexus.apk
+adb install -r target/android/nexus-debug.apk
 adb shell am start -n link.bewith.nexus/.Automation --es name phone   # 第一次会弹出 VPN 授权
 ```
 

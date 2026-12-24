@@ -122,7 +122,7 @@ def main():
     parser.add_argument("--relay-host", required=True, type=IPv4Address)
     parser.add_argument("--relay-bin", type=Path, required=True)
     parser.add_argument("--bin", type=Path, required=True)
-    parser.add_argument("--apk", type=Path, default=ROOT / "target/android/nexus.apk")
+    parser.add_argument("--apk", type=Path, default=ROOT / "target/android/nexus-debug.apk")
     parser.add_argument("--android-bin", type=Path, default=ROOT / "target/android/x86_64/nexus")
     parser.add_argument("--adb", type=Path, default=Path(os.environ.get("ANDROID_HOME", str(Path.home() / "android-sdk"))) / "platform-tools/adb")
     args = parser.parse_args()

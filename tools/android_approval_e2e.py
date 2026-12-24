@@ -8,7 +8,7 @@
   2. 手机通知栏出现「ci 想在 home 上 term.exec」，点「放行一次」：agent 输出 ok，通知撤掉
   3. 再来一次，点「拒绝」，在通知里写说明并发送：agent 得到 105 / denied_by_user
 
-用法：tools/android_approval_e2e.py [--serial 127.0.0.1:5555] [--apk target/android/nexus.apk]
+用法：tools/android_approval_e2e.py [--serial 127.0.0.1:5555] [--apk target/android/nexus-debug.apk]
       [--home-bin target/debug/nexus]
 先运行 tools/build-android.sh 和 cargo build -p nexus-cli。
 """
@@ -148,7 +148,7 @@ class E2E(JoinE2E):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--serial", default="127.0.0.1:5555")
-    ap.add_argument("--apk", default=os.path.join(ROOT, "target/android/nexus.apk"))
+    ap.add_argument("--apk", default=os.path.join(ROOT, "target/android/nexus-debug.apk"))
     ap.add_argument("--home-bin", default=os.path.join(ROOT, "target/debug/nexus"))
     ap.add_argument("--shot", help="把通知栏截图存到这里（.png）")
     ap.add_argument("--keep", action="store_true", help="结束后不清理（调试用）")
