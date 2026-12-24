@@ -2182,7 +2182,11 @@ impl SpeedTestReport {
 
 /// 字节数和毫秒数算出 Mbit/s；时长为 0 时不知道。
 pub fn mbps(bytes: u64, ms: u64) -> Option<f64> {
-    (ms > 0).then(|| bytes as f64 * 8.0 / (ms as f64 * 1000.0))
+    if ms > 0 {
+        Some(bytes as f64 * 8.0 / (ms as f64 * 1000.0))
+    } else {
+        None
+    }
 }
 
 /// 延迟与测速选哪台设备（R196）：在线、不是本机、有往返时间的设备里往返最小的；相同时按名字。
