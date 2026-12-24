@@ -529,8 +529,11 @@ nexus device revoke home                 # 把一台设备移出名册
 > **注意**：官方生产托管发现服务**尚未部署**（`nexus discovery status` 中 `official_default_deployed` 为 `false`）。当前使用自建或托管兼容发现服务，部署与 TLS 反代见 `docs/discovery-self-hosted.md`。
 
 ```sh
-# 1. 启动自建发现服务（单二进制或 deploy/discovery Docker Compose，同端口兼容 /pkarr/*）
-nexus discovery serve --listen 0.0.0.0:8080 --mode self-hosted
+# 1. 一键自建（R276）：Docker Compose + Caddy 自动 TLS，或 --mode binary 单二进制 + Caddy；
+#    脚本等待 /v1/health 就绪后打印叶证书指纹与迁移命令（详见 docs/discovery-self-hosted.md）
+deploy/discovery/selfhost.sh --domain discovery.example.com --email admin@example.com
+# 也可以手动启动后端（单二进制；同端口兼容 /pkarr/*）：
+nexus discovery serve --listen 127.0.0.1:8080 --mode self-hosted
 
 # 2. 管理设备生成私有网络邀请
 nexus enroll invite --discovery https://discovery.example.com --ttl 86400
@@ -545,11 +548,17 @@ nexus enroll approve <request_id>
 nexus enroll reject <request_id> --reason "未核对指纹"
 nexus enroll revoke home --reason "设备已停用"
 
-# 5. 查看发现服务配置或迁移到新的发现地址（不改变 network_id，不作废现有授权）
+# 5. 查看发现服务配置与端点自检（可达性/TLS/指纹/耗时/健康），或迁移到新的发现地址
+#    （不改变 network_id，不作废现有授权）
 nexus discovery status
 nexus discovery migrate https://discovery-new.example.com --pin-sha256 <64位十六进制指纹>
 ```
 
+- `nexus discovery status` 会本地探测已配置端点：区分不可达、TLS 证书错误、指纹不匹配、
+  HTTP 错误与健康检查异常；`--json` 的 `endpoint_check` 透出结构化诊断与建议，异常退出码
+  `108`。未配置端点时保持原文案。
+- 一键自建默认后端只绑回环、由 Caddy 对外；公网只放行 80/443。无域名/离线环境无法自动
+  签发公网证书，`--no-tls` 仅限本机隔离测试；私有 CA 需在各端配置 `SSL_CERT_FILE`。
 - 发现服务只中转信令，不能签发成员授权、不能修改名册，也不提供公开网络列表（防枚举）。
 - 入网卡在哪一步可用 `nexus doctor` 的 `enrollment` 诊断定位（发现/TLS/邀请码/审批/拒绝/名册/中继分阶段归因，见第 17 节「入网链路分阶段诊断」）。
 - 发现服务宕机期间，已获批且授权未过期的设备仍可凭本地缓存授权继续连接与重连；缓存授权过期或设备被撤销后严格 fail-closed（退出码 `105`）。

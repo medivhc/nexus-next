@@ -1,0 +1,16 @@
+# Nexus 自建发现服务反向代理模板（R276）。
+# 本文件由 deploy/discovery/selfhost.sh 按域名生成最终 Caddyfile，请勿直接编辑生成物。
+# 占位符：{{ACME_EMAIL}}（可为空，空则由脚本删除该行）、{{DOMAIN}}、{{BACKEND_PORT}}、
+# {{HTTP_PORT}}、{{HTTPS_PORT}}。
+
+{
+  {{ACME_EMAIL}}
+  skip_install_trust
+  http_port {{HTTP_PORT}}
+  https_port {{HTTPS_PORT}}
+}
+
+{{DOMAIN}} {
+    # 后端只绑定回环地址；Caddy 是唯一对外入口，不额外暴露后端端口。
+    reverse_proxy 127.0.0.1:{{BACKEND_PORT}}
+}

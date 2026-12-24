@@ -236,3 +236,37 @@ scenario! {
         if let Some(server) = server { server.abort(); }
     },
 }
+
+scenario! {
+    name: discovery_status_endpoint_self_check,
+    covers: "R276",
+    nodes: ["admin"],
+    real: yes,
+    run: |w: World| async move {
+        let (url, server) = if w.is_real() {
+            let (u, s) = spawn_real_discovery(discovery::DiscoveryMode::SelfHosted).await;
+            (u, Some(s))
+        } else {
+            ("http://disc-check.sim".to_string(), None)
+        };
+        w.cli_ok("admin", &["init", "--skip-recovery-check", "--name", "admin"]).await;
+        w.cli_ok("admin", &["discovery", "migrate", &url]).await;
+
+        let out = w.cli("admin", &["discovery", "status", "--json"]).await;
+        let report: Value = serde_json::from_str(&out.stdout).unwrap();
+        let check = &report["endpoint_check"];
+        assert!(check.is_object(), "endpoint_check 缺失：{}", out.stdout);
+        if w.is_real() {
+            assert_eq!(out.code, 0, "status 正常应退出 0：{}", out.stderr);
+            assert_eq!(check["status"], "ok");
+            assert_eq!(check["reachable"], true);
+            assert_eq!(check["health"]["ok"], serde_json::Value::Bool(true));
+            assert!(check["latency_ms"].is_u64());
+            assert!(check["health"]["mode"].is_string());
+        } else {
+            // 仿真后端没有真实 TCP 端点；探测归为不可达，配置报告本身不受影响。
+            assert!(check["status"].is_string());
+        }
+        if let Some(h) = server { h.abort(); }
+    },
+}
