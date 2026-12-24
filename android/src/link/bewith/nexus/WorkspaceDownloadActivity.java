@@ -36,6 +36,7 @@ public final class WorkspaceDownloadActivity extends Activity {
     private EditText path;
     private EditText commit;
     private Button start;
+    private Button resume;
     private TextView state;
     private TextView detail;
     private TextView jobId;
@@ -57,6 +58,13 @@ public final class WorkspaceDownloadActivity extends Activity {
             Toast.makeText(this, "无法读取当前网络身份", Toast.LENGTH_LONG).show();
             finish();
             return;
+        }
+        try {
+            JOBS.restore(selection.profile.id, selection.dataDir);
+        } catch (IOException error) {
+            // A corrupt/unreadable record must not lock the user out of a new task.
+            // Existing native download directories and published files are untouched.
+            Toast.makeText(this, "无法恢复旧任务记录，可重新提交新任务；旧下载文件会保留", Toast.LENGTH_LONG).show();
         }
         ScrollView scroll = new ScrollView(this);
         LinearLayout column = new LinearLayout(this);
@@ -84,6 +92,14 @@ public final class WorkspaceDownloadActivity extends Activity {
             @Override public void onClick(View v) { submit(); }
         });
         column.addView(start);
+        resume = new Button(this);
+        resume.setAllCaps(false);
+        resume.setText("继续上次下载");
+        resume.setContentDescription("workspace_download_resume");
+        resume.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { resumeDownload(); }
+        });
+        column.addView(resume);
 
         addText(column, "当前网络最近一次下载");
         progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
@@ -99,7 +115,7 @@ public final class WorkspaceDownloadActivity extends Activity {
         jobId.setContentDescription("workspace_download_job");
         detail = addText(column, "");
         detail.setContentDescription("workspace_download_detail");
-        addText(column, "下载到应用私有存储；此版不提供系统目录导出或文件浏览。离开页面后可继续查看本进程中的任务，应用进程结束后不会自动恢复。");
+        addText(column, "下载到应用私有存储；此版不提供系统目录导出或文件浏览。离开页面后可继续查看本进程中的任务，应用进程结束后可手动继续上次固定版本任务，不会自动执行。");
         setContentView(scroll);
 
         WorkspaceDownloadJob.Snapshot job = JOBS.snapshot();
@@ -168,6 +184,25 @@ public final class WorkspaceDownloadActivity extends Activity {
         }
     }
 
+    private void resumeDownload() {
+        try {
+            NetworkProfiles.Selection current = activeSelection();
+            if (!sameSelection(current)) {
+                Toast.makeText(this, "当前网络已变更，请重新打开下载页", Toast.LENGTH_LONG).show();
+                finish();
+                return;
+            }
+            WorkspaceDownloadJob.Request request = JOBS.resume(current.profile.id, current.dataDir, RUNNER);
+            path.setText(request.path);
+            commit.setText(request.commit);
+            render();
+        } catch (IllegalStateException validation) {
+            Toast.makeText(this, validation.getMessage(), Toast.LENGTH_LONG).show();
+        } catch (IOException error) {
+            Toast.makeText(this, "无法读取当前网络身份", Toast.LENGTH_LONG).show();
+        }
+    }
+
     /** No Activity reference crosses onto the worker; it reads only the pinned request. */
     private static WorkspaceDownloadJob.Result download(WorkspaceDownloadJob.Request request) throws Exception {
         String raw = NexusCore.nativeDriveDownload(request.dataDir.toString(), request.jobId,
@@ -200,6 +235,8 @@ public final class WorkspaceDownloadActivity extends Activity {
         path.setEnabled(!running);
         commit.setEnabled(!running);
         start.setEnabled(!running);
+        resume.setEnabled(own && job.result.phase == WorkspaceDownloadJob.Phase.FAILED);
+        resume.setVisibility(own && job.result.phase == WorkspaceDownloadJob.Phase.FAILED ? View.VISIBLE : View.GONE);
         progress.setVisibility(running && own ? View.VISIBLE : View.GONE);
         if (!own) {
             state.setText("等待下载");
@@ -221,7 +258,7 @@ public final class WorkspaceDownloadActivity extends Activity {
             break;
         default:
             state.setText("下载失败");
-            detail.setText(pinned + "\n" + job.result.error + "\n可重新提交，将生成新任务号。");
+            detail.setText(pinned + "\n" + job.result.error + "\n可以继续原任务，或重新提交一个新任务。");
         }
     }
 
