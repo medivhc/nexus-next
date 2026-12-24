@@ -24,6 +24,7 @@ public final class ConnectionStoreTest {
     static final class FakePrefs implements SharedPreferences {
         final Map<String, Object> data = new TreeMap<>();
         boolean commitOk = true;
+        boolean applyOnFailedCommit = false;
         int commits = 0;
 
         @Override public Map<String, ?> getAll() { return new HashMap<>(data); }
@@ -52,12 +53,18 @@ public final class ConnectionStoreTest {
                 @Override public Editor putBoolean(String key, boolean value) { pending.put(key, value); removed.remove(key); return this; }
                 @Override public Editor remove(String key) { pending.remove(key); removed.add(key); return this; }
                 @Override public Editor clear() { clear = true; return this; }
-                @Override public boolean commit() {
-                    commits++;
-                    if (!commitOk) return false;
+                private void applyPending() {
                     if (clear) data.clear();
                     for (String k : removed) data.remove(k);
                     data.putAll(pending);
+                }
+                @Override public boolean commit() {
+                    commits++;
+                    if (!commitOk) {
+                        if (applyOnFailedCommit) applyPending();
+                        return false;
+                    }
+                    applyPending();
                     return true;
                 }
                 @Override public void apply() { commit(); }
@@ -74,6 +81,7 @@ public final class ConnectionStoreTest {
         corruptedLoadDoesNotOverwrite();
         nonStringConfigTreatedAsCorrupted();
         saveFailureKeepsOldValue();
+        freshPresetWriteFailureRetries();
         System.out.println("ConnectionStoreTest OK");
     }
 
@@ -237,6 +245,7 @@ public final class ConnectionStoreTest {
     private static void saveFailureKeepsOldValue() throws Exception {
         File files = tempDir();
         FakePrefs conn = new FakePrefs();
+        conn.applyOnFailedCommit = true; // 模拟 Android：commit 返回 false 前已改内存 map
         ConnectionSettings initial = ConnectionSettings.defaults();
         ConnectionStore.save(conn, initial);
         String before = conn.getString(ConnectionSettings.KEY_JSON, "");
@@ -250,7 +259,41 @@ public final class ConnectionStoreTest {
         }
         check(threw, "commit 失败抛 IOException");
         conn.commitOk = true;
-        check(conn.getString(ConnectionSettings.KEY_JSON, "").equals(before), "保存失败原磁盘值不变");
+        check(conn.getString(ConnectionSettings.KEY_JSON, "").equals(before), "保存失败回滚内存与磁盘原值");
         check(ConnectionStore.load(conn, files, files).settings.equals(initial), "load 仍为原设置");
+        // 原值为损坏的非 String 时，失败保存也恢复原类型，不把新配置留在内存。
+        FakePrefs corrupt = new FakePrefs();
+        corrupt.applyOnFailedCommit = true;
+        corrupt.data.put(ConnectionSettings.KEY_JSON, Long.valueOf(9L));
+        corrupt.commitOk = false;
+        boolean threwCorrupt = false;
+        try {
+            ConnectionStore.save(corrupt, changed);
+        } catch (IOException e) {
+            threwCorrupt = true;
+        }
+        check(threwCorrupt, "损坏原值保存失败也抛 IOException");
+        check(Long.valueOf(9L).equals(corrupt.data.get(ConnectionSettings.KEY_JSON)), "损坏原值类型恢复");
+        check(ConnectionStore.load(corrupt, files, files).corrupted, "核心仍读到损坏公共后备，不读到新值");
+    }
+
+    private static void freshPresetWriteFailureRetries() throws Exception {
+        File files = tempDir();
+        File data = new File(files, "legacy");
+        FakePrefs conn = new FakePrefs();
+        conn.applyOnFailedCommit = true;
+        conn.commitOk = false;
+        boolean threw = false;
+        try {
+            ConnectionStore.ensureInitialized(conn, new FakePrefs(), files, data);
+        } catch (IOException e) {
+            threw = true;
+        }
+        check(threw, "新装预置落盘失败抛 IOException");
+        check(!conn.contains(ConnectionSettings.KEY_JSON), "写失败内存不留下新预置");
+        conn.commitOk = true;
+        ConnectionSettings retry = ConnectionStore.ensureInitialized(conn, new FakePrefs(), files, data);
+        check(retry.equals(ConnectionSettings.defaults()), "下次启动重试注入预置不永久丢失");
+        check(conn.getString(ConnectionSettings.KEY_JSON, "").equals(retry.toJson()), "重试后落盘默认 JSON");
     }
 }

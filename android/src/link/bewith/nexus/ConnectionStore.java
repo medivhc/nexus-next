@@ -8,6 +8,7 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 
 /**
  * 连接设置的持久化与首次迁移（R285）。显式注入 nexus_connection 与旧 nexus_relay 两份 prefs，
@@ -81,8 +82,49 @@ final class ConnectionStore {
 
     static void save(SharedPreferences connectionPrefs, ConnectionSettings value) throws IOException {
         if (connectionPrefs == null || value == null) throw new IOException("连接设置为空");
-        boolean ok = connectionPrefs.edit().putString(ConnectionSettings.KEY_JSON, value.toJson()).commit();
-        if (!ok) throw new IOException("保存连接设置失败");
+        boolean existed = connectionPrefs.contains(ConnectionSettings.KEY_JSON);
+        Object previous = existed ? connectionPrefs.getAll().get(ConnectionSettings.KEY_JSON) : null;
+        boolean ok;
+        try {
+            ok = connectionPrefs.edit().putString(ConnectionSettings.KEY_JSON, value.toJson()).commit();
+        } catch (RuntimeException e) {
+            restorePrevious(connectionPrefs, existed, previous);
+            throw new IOException("保存连接设置失败", e);
+        }
+        if (!ok) {
+            restorePrevious(connectionPrefs, existed, previous);
+            throw new IOException("保存连接设置失败");
+        }
+    }
+
+    /** commit() 失败时把内存中的 SharedPreferences 恢复为原值（Android 失败仍会先改内存 map）。 */
+    private static void restorePrevious(SharedPreferences connectionPrefs, boolean existed, Object previous) {
+        if (connectionPrefs == null) return;
+        try {
+            SharedPreferences.Editor editor = connectionPrefs.edit();
+            if (!existed || previous == null) {
+                editor.remove(ConnectionSettings.KEY_JSON);
+            } else if (previous instanceof String) {
+                editor.putString(ConnectionSettings.KEY_JSON, (String) previous);
+            } else if (previous instanceof Boolean) {
+                editor.putBoolean(ConnectionSettings.KEY_JSON, (Boolean) previous);
+            } else if (previous instanceof Integer) {
+                editor.putInt(ConnectionSettings.KEY_JSON, (Integer) previous);
+            } else if (previous instanceof Long) {
+                editor.putLong(ConnectionSettings.KEY_JSON, (Long) previous);
+            } else if (previous instanceof Float) {
+                editor.putFloat(ConnectionSettings.KEY_JSON, (Float) previous);
+            } else if (previous instanceof Set) {
+                @SuppressWarnings("unchecked")
+                Set<String> values = (Set<String>) previous;
+                editor.putStringSet(ConnectionSettings.KEY_JSON, values);
+            } else {
+                editor.remove(ConnectionSettings.KEY_JSON);
+            }
+            editor.commit();
+        } catch (RuntimeException ignored) {
+            // 磁盘写入失败时无法修复磁盘；尽力恢复内存原值。
+        }
     }
 
     private static ConnectionSettings migrateLegacy(SharedPreferences legacy) {
