@@ -551,6 +551,7 @@ nexus discovery migrate https://discovery-new.example.com --pin-sha256 <64位十
 ```
 
 - 发现服务只中转信令，不能签发成员授权、不能修改名册，也不提供公开网络列表（防枚举）。
+- 入网卡在哪一步可用 `nexus doctor` 的 `enrollment` 诊断定位（发现/TLS/邀请码/审批/拒绝/名册/中继分阶段归因，见第 17 节「入网链路分阶段诊断」）。
 - 发现服务宕机期间，已获批且授权未过期的设备仍可凭本地缓存授权继续连接与重连；缓存授权过期或设备被撤销后严格 fail-closed（退出码 `105`）。
 - 上述全部 9 项入网与发现管理操作均禁止 agent 凭据调用。
 
@@ -1476,6 +1477,10 @@ nexus doctor --json
 
 每项检查显示 `ok`、`warn` 或 `fail`；没有 `fail` 时退出码为 `0`（只有 `warn` 仍为 `0`），存在 `fail` 时退出码为 `1`。其中 `subscription_hits` 一项汇总本地代理引擎的订阅命中（引擎状态、记录开关、总决策、Top 规则/域名、直连占比；引擎未启用时明确标注）。
 
+### 入网链路分阶段诊断（R277）
+
+`nexus doctor` 额外给出一条有记录依据的 `enrollment` 诊断：过期、等待审批、被拒绝、授权撤销、名册未同步、未在流程中、状态未知或已确认入网，并给出下一步。`--json` 顶层 `enrollment` 透出同一结构（`stage / status / label / detail / suggestion / reason`）；`fail` 影响退出码，`info`/`warn` 不影响。旧 daemon、权限或状态查询失败统一标记 `unavailable`，不误报网络失败。发现不可达/TLS、短码、中继不可达阶段标识仅预留，当前不从配置查询错误、错误文案或中继候选推断这些结论；它们需要特定端点、实际请求和结构化错误的直接证据。管理端申请区只展示相同记录级诊断。
+
 ### 订阅命中：流量命中了哪条规则、走了哪个节点（R190）
 
 启用本地代理引擎（机场订阅）后，daemon 每秒采样引擎连接，记录每条流量的命中规则、策略组链与实际节点（采样采集，短连接可能漏采；只记域名/IP 与规则归因，不记 URL 与内容）。管理页「代理订阅 → 订阅命中」有同样的统计、规则列表（从未命中的规则会标出）、域名测试与记录开关。
@@ -1500,6 +1505,7 @@ nexus manage hits phone                 # 远程看另一台设备的命中（�
 | 管理设备报「连不上碰头服务」（108） | 用长码，或者让两边都用锚点的碰头服务 |
 | `enroll request` 提示未配置发现服务或连接失败 | 官方生产托管发现服务尚未部署：按 `docs/discovery-self-hosted.md` 启动自建服务，并在邀请或申请时用 `--discovery <地址>` 指定 |
 | `enroll request` 或 `enroll approve` 报 106 | 邀请/申请已过期、重复审批已被防重放拦截，或本机已加入网络；重新签发邀请或检查 `nexus enroll list` |
+| 入网卡在哪一步、该找谁处理 | 跑 `nexus doctor` 看 `enrollment` 诊断阶段：`pending_approval` 等管理员批准，`rejected` 看拒绝原因，`roster_not_synced` 重启 daemon 复查，`discovery_unreachable`/`tls_invalid` 先核对发现服务地址与证书指纹，`relay_unreachable` 检查中继/碰头配置 |
 | 设备被 `enroll revoke` 后报 105 | 设备已从名册移除或缓存 `MembershipGrant` 已过期（fail-closed）；需管理员重新批准入网 |
 | 一直走中继、延迟高 | `nexus status <设备>` 看路径；两边都是对称 NAT 时打洞会失败，把中继（锚点）放在离两边近的地方 |
 | 想知道连接走了哪条路 | `nexus path <设备>` |

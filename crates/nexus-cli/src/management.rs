@@ -1575,12 +1575,21 @@ async fn read<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<Value, Error> {
             "discovery_url": rep.discovery_url,
             "expires_at_ms": rep.expires_at.0,
         })),
-        CtlResponse::EnrollmentRequest(rep) => Ok(json!({
-            "record": crate::enrollment::record_json(&rep.record),
-            "joined": rep.joined,
-            "roster_version": rep.roster_version,
-            "note": rep.note,
-        })),
+        CtlResponse::EnrollmentRequest(rep) => {
+            // R277：复用 CLI/doctor 同一套入网阶段归类，透出诊断摘要给管理端 UI。
+            let diagnosis = crate::enrollment_diagnosis::classify(&crate::enrollment_diagnosis::DiagnosisInput {
+                snapshot: crate::enrollment_diagnosis::EnrollmentSnapshot::Record(Box::new(rep.clone())),
+                joined: rep.joined,
+                now_ms: read_at.unwrap_or(0),
+            });
+            Ok(json!({
+                "record": crate::enrollment::record_json(&rep.record),
+                "joined": rep.joined,
+                "roster_version": rep.roster_version,
+                "note": rep.note,
+                "diagnosis": serde_json::to_value(&diagnosis).unwrap_or(Value::Null),
+            }))
+        }
         CtlResponse::EnrollmentList(rep) => Ok(json!({
             "discovery_url": rep.discovery_url,
             "sync_error": rep.sync_error,
