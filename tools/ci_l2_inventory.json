@@ -37,6 +37,7 @@
     "drive_sync::diverged_heads_are_reported_and_merged::sim",
     "drive_sync::merging_diverged_heads_keeps_empty_directories::sim",
     "drive_sync::other_devices_read_on_demand::sim",
+    "drive_sync::workspace_discovery_is_read_only_and_distinguishes_unknown::sim",
     "exit::an_exit_does_not_reach_its_own_local_addresses::sim",
     "exit::exits_must_be_other_devices_in_the_roster::sim",
     "exit::traffic_can_be_handed_to_an_upstream_socks5_proxy::sim",

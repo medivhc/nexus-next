@@ -67,6 +67,11 @@ pub enum DriveCmd {
         #[arg(long)]
         json: bool,
     },
+    /// 发现网络里其他已知存储设备的工作区；只查询，不同步（仅本机所有者）
+    Discover {
+        #[arg(long)]
+        json: bool,
+    },
     /// 输出文件内容（可以只读一段）
     ///
     /// 例：nexus drive cat work:/src/main.rs；nexus drive cat work:/big.bin --offset 1048576 --length 4096
@@ -396,6 +401,7 @@ pub(crate) async fn run<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &DriveCmd, c
         DriveCmd::Sync { ws, json } => (ask(ctl, DriveRequest::Sync { ws: ws.clone() }).await, *json),
         DriveCmd::Merge { ws, json } => (ask(ctl, DriveRequest::Merge { ws: ws.clone() }).await, *json),
         DriveCmd::Where { path, json } => (ask(ctl, DriveRequest::Where { path: path.clone() }).await, *json),
+        DriveCmd::Discover { json } => (ask(ctl, DriveRequest::Discover).await, *json),
         DriveCmd::Ls { path: None, json, .. } => (ask(ctl, DriveRequest::List).await, *json),
         DriveCmd::Ls { path: Some(path), at, json } => {
             (ask(ctl, DriveRequest::Ls { path: path.clone(), at: at.clone() }).await, *json)
@@ -454,6 +460,31 @@ fn render(r: &DriveResponse, json: bool) -> String {
                     .collect();
             }
             json!({ "workspaces": list.iter().map(|w| json!({ "name": w.name, "head": w.head, "changes": w.changes })).collect::<Vec<_>>() })
+        }
+        DriveResponse::Discovered(nodes) => {
+            if !json {
+                use nexus_wire::DriveDiscoveryState;
+                if nodes.is_empty() {
+                    return "名册里没有其他设备；未查询本机工作区（nexus drive ls）\n".into();
+                }
+                let mut text = String::new();
+                for node in nodes {
+                    let state = match node.state {
+                        DriveDiscoveryState::Serving if node.workspaces.is_empty() => "在线，没有可发现的工作区",
+                        DriveDiscoveryState::Serving => "在线，提供工作区副本",
+                        DriveDiscoveryState::NotServing => "在线，未开启存储服务",
+                        DriveDiscoveryState::Unreachable => "未能联系（结果未知）",
+                        DriveDiscoveryState::Error => "查询失败（结果未知）",
+                    };
+                    text.push_str(&format!("{}：{}\n", node.device, state));
+                    for ws in &node.workspaces {
+                        let head = ws.head.as_deref().unwrap_or("（没有提交）");
+                        text.push_str(&format!("  {}  {}\n", ws.name, head));
+                    }
+                }
+                return text;
+            }
+            json!({ "nodes": nodes })
         }
         DriveResponse::Entries { path, entries } => {
             if !json {
