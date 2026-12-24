@@ -165,6 +165,26 @@ def remote_owner_replacement(binary, root):
             result = replacement.cli("job", "result", second["id"], "--node", authority.name)
             require(result["result_text"] == PAYLOAD, "remote result mismatch")
             status(authority, first["id"], "failed", 0, "owner_unverified")
+            # Four maximum-sized local inputs overflow an unpaged response.
+            # Same capability as the remote task verifies filtering precedes sizing.
+            payload = authority.root / "max-input"
+            payload.write_bytes(b"x" * (256 * 1024))
+            local_ids = []
+            for i in range(4):
+                row = authority.cli("job", "submit", CAP, "--input-file", str(payload),
+                                    "--idempotency-key", f"large-{i}", "--ttl", "5m")
+                local_ids.append(row["id"])
+            listing = subprocess.run([*authority.prefix, "job", "ls", "--capability", CAP, "--json"],
+                                     cwd=authority.root, env=authority.env, capture_output=True,
+                                     timeout=35, check=False)
+            require(listing.returncode != 0 and "单帧上限" in listing.stderr.decode(),
+                    "oversized local listing did not return explicit frame-limit error")
+            remote_listing = json.dumps(replacement.cli("job", "ls", "--node", authority.name,
+                                                         "--capability", CAP))
+            require(second["id"] in remote_listing and all(i not in remote_listing for i in local_ids),
+                    "remote list did not isolate owners before applying the limit")
+            status(authority, local_ids[0], "queued", 0)
+            print("PASS: oversized legacy list rejected, remote ownership filter preserved, task status intact")
     print("PASS: real remote owner replacement, same-key isolation, revoked queued job quarantined, new owner result")
 
 
