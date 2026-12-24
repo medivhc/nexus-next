@@ -34,6 +34,14 @@ else
       ;;
   esac
 fi
+# 签名材料只保存在未 export 的 shell 变量中；进行任何第三方构建前从子进程环境移除。
+RELEASE_KS_PATH="${NEXUS_ANDROID_KEYSTORE_PATH:-}"
+RELEASE_ALIAS="${NEXUS_ANDROID_KEY_ALIAS:-}"
+RELEASE_STORE_PASS="${NEXUS_ANDROID_KEYSTORE_PASSWORD:-}"
+RELEASE_KEY_PASS="${NEXUS_ANDROID_KEY_PASSWORD:-}"
+RELEASE_CERT_SHA256="${NEXUS_ANDROID_CERT_SHA256:-}"
+unset NEXUS_ANDROID_SIGNING NEXUS_ANDROID_KEYSTORE_PATH NEXUS_ANDROID_KEY_ALIAS \
+  NEXUS_ANDROID_KEYSTORE_PASSWORD NEXUS_ANDROID_KEY_PASSWORD NEXUS_ANDROID_CERT_SHA256 || true
 
 # 版本来自 Cargo.toml 的 [workspace.package] version；非法版本在编译前退出 2。
 if ! version_json=$(python3 tools/android_release.py version-info --cargo-toml Cargo.toml); then
@@ -44,29 +52,29 @@ VERSION_CODE=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["versi
 
 if [ "$SIGNING_MODE" = debug ]; then
   # debug 忽略任何发布签名环境变量；不打印值。
-  if [ -n "${NEXUS_ANDROID_KEYSTORE_PATH:-}" ] || [ -n "${NEXUS_ANDROID_KEY_ALIAS:-}" ] \
-     || [ -n "${NEXUS_ANDROID_KEYSTORE_PASSWORD:-}" ] || [ -n "${NEXUS_ANDROID_KEY_PASSWORD:-}" ] \
-     || [ -n "${NEXUS_ANDROID_CERT_SHA256:-}" ]; then
+  if [ -n "$RELEASE_KS_PATH" ] || [ -n "$RELEASE_ALIAS" ] \
+     || [ -n "$RELEASE_STORE_PASS" ] || [ -n "$RELEASE_KEY_PASS" ] \
+     || [ -n "$RELEASE_CERT_SHA256" ]; then
     echo "ignoring release signing environment in debug mode" >&2
   fi
   KS_PATH="$OUT/debug.keystore"
   ALIAS=debug
-  export NEXUS_ANDROID_KEYSTORE_PASSWORD=android
-  export NEXUS_ANDROID_KEY_PASSWORD=android
+  STORE_PASS=android
+  KEY_PASS=android
   FINAL="$OUT/nexus-debug.apk"
 else
   # release：先验证所有签名材料，全部通过前不编译、不生成 debug.keystore、不写任何 APK。
   missing=()
-  [ -n "${NEXUS_ANDROID_KEYSTORE_PATH:-}" ] || missing+=(NEXUS_ANDROID_KEYSTORE_PATH)
-  [ -n "${NEXUS_ANDROID_KEY_ALIAS:-}" ] || missing+=(NEXUS_ANDROID_KEY_ALIAS)
-  [ -n "${NEXUS_ANDROID_KEYSTORE_PASSWORD:-}" ] || missing+=(NEXUS_ANDROID_KEYSTORE_PASSWORD)
-  [ -n "${NEXUS_ANDROID_KEY_PASSWORD:-}" ] || missing+=(NEXUS_ANDROID_KEY_PASSWORD)
-  [ -n "${NEXUS_ANDROID_CERT_SHA256:-}" ] || missing+=(NEXUS_ANDROID_CERT_SHA256)
+  [ -n "$RELEASE_KS_PATH" ] || missing+=(NEXUS_ANDROID_KEYSTORE_PATH)
+  [ -n "$RELEASE_ALIAS" ] || missing+=(NEXUS_ANDROID_KEY_ALIAS)
+  [ -n "$RELEASE_STORE_PASS" ] || missing+=(NEXUS_ANDROID_KEYSTORE_PASSWORD)
+  [ -n "$RELEASE_KEY_PASS" ] || missing+=(NEXUS_ANDROID_KEY_PASSWORD)
+  [ -n "$RELEASE_CERT_SHA256" ] || missing+=(NEXUS_ANDROID_CERT_SHA256)
   if [ "${#missing[@]}" -gt 0 ]; then
     echo "signing_material_missing: missing required environment: ${missing[*]}" >&2
     exit 2
   fi
-  if ! python3 - "$NEXUS_ANDROID_CERT_SHA256" <<'PY' >/dev/null 2>&1
+  if ! python3 - "$RELEASE_CERT_SHA256" <<'PY' >/dev/null 2>&1
 import re, sys
 v = sys.argv[1].replace(":", "")
 sys.exit(0 if re.fullmatch(r"[0-9a-fA-F]{64}", v) else 1)
@@ -75,8 +83,10 @@ PY
     echo "signing_material_invalid: NEXUS_ANDROID_CERT_SHA256 must be 64 hex characters (optional colons)" >&2
     exit 2
   fi
-  KS_PATH="$NEXUS_ANDROID_KEYSTORE_PATH"
-  ALIAS="$NEXUS_ANDROID_KEY_ALIAS"
+  KS_PATH="$RELEASE_KS_PATH"
+  ALIAS="$RELEASE_ALIAS"
+  STORE_PASS="$RELEASE_STORE_PASS"
+  KEY_PASS="$RELEASE_KEY_PASS"
   if [[ "$KS_PATH" != /* ]]; then
     echo "signing_material_invalid: keystore path must be absolute" >&2
     exit 2
@@ -105,16 +115,17 @@ PY
     echo "signing_material_invalid: NEXUS_ANDROID_KEY_ALIAS must be 1..256 bytes" >&2
     exit 2
   fi
-  if [ "$NEXUS_ANDROID_KEY_PASSWORD" != "$NEXUS_ANDROID_KEYSTORE_PASSWORD" ]; then
+  if [ "$KEY_PASS" != "$STORE_PASS" ]; then
     echo "signing_material_invalid: PKCS12 key password must match store password" >&2
     exit 2
   fi
-  if ! keytool -list -alias "$ALIAS" -keystore "$KS_PATH" \
+  if ! env NEXUS_ANDROID_KEYSTORE_PASSWORD="$STORE_PASS" keytool -list -alias "$ALIAS" -keystore "$KS_PATH" \
        -storepass:env NEXUS_ANDROID_KEYSTORE_PASSWORD >/dev/null 2>&1; then
     echo "signing_material_invalid: keystore alias or password verification failed" >&2
     exit 2
   fi
-  if ! keytool -certreq -alias "$ALIAS" -keystore "$KS_PATH" \
+  if ! env NEXUS_ANDROID_KEYSTORE_PASSWORD="$STORE_PASS" NEXUS_ANDROID_KEY_PASSWORD="$KEY_PASS" \
+       keytool -certreq -alias "$ALIAS" -keystore "$KS_PATH" \
        -storepass:env NEXUS_ANDROID_KEYSTORE_PASSWORD -keypass:env NEXUS_ANDROID_KEY_PASSWORD \
        -file /dev/null >/dev/null 2>&1; then
     echo "signing_material_invalid: key password verification failed" >&2
@@ -173,10 +184,13 @@ PY
 "$BT/zipalign" -f -p 4 "$OUT/unsigned.apk" "$OUT/aligned.apk"
 if [ "$SIGNING_MODE" = debug ]; then
   KEY=$OUT/debug.keystore
-  [ -f "$KEY" ] || keytool -genkeypair -keystore "$KEY" -storepass android -keypass android -alias debug \
+  [ -f "$KEY" ] || env NEXUS_ANDROID_KEYSTORE_PASSWORD="$STORE_PASS" NEXUS_ANDROID_KEY_PASSWORD="$KEY_PASS" \
+    keytool -genkeypair -keystore "$KEY" -storepass:env NEXUS_ANDROID_KEYSTORE_PASSWORD \
+    -keypass:env NEXUS_ANDROID_KEY_PASSWORD -alias debug \
     -dname "CN=Nexus Debug" -keyalg RSA -keysize 2048 -validity 10000 >/dev/null 2>&1
 fi
-"$BT/apksigner" sign --ks "$KS_PATH" --ks-key-alias "$ALIAS" \
+env NEXUS_ANDROID_KEYSTORE_PASSWORD="$STORE_PASS" NEXUS_ANDROID_KEY_PASSWORD="$KEY_PASS" \
+  "$BT/apksigner" sign --ks "$KS_PATH" --ks-key-alias "$ALIAS" \
   --ks-pass env:NEXUS_ANDROID_KEYSTORE_PASSWORD --key-pass env:NEXUS_ANDROID_KEY_PASSWORD \
   --out "$FINAL" "$OUT/aligned.apk"
 if [ -e "$OUT/nexus.apk" ]; then

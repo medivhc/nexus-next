@@ -161,12 +161,13 @@ class BuildScriptValidationTests(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def run_build(self, env_extra, version=None):
+    def run_build(self, env_extra, version=None, path_prefix=None):
         if version is not None:
             (self.repo / "Cargo.toml").write_text(f'[workspace.package]\nversion = "{version}"\n', encoding="utf-8")
         env = {k: v for k, v in os.environ.items() if not k.startswith("NEXUS_ANDROID_")}
         env.update(env_extra)
-        env["PATH"] = str(pathlib.Path(sys.executable).parent) + os.pathsep + env.get("PATH", "")
+        prefix = str(path_prefix) + os.pathsep if path_prefix is not None else ""
+        env["PATH"] = prefix + str(pathlib.Path(sys.executable).parent) + os.pathsep + env.get("PATH", "")
         return subprocess.run(
             ["bash", str(self.repo / "tools/build-android.sh"), "x86_64"],
             cwd=self.repo, env=env, capture_output=True, text=True, timeout=20,
@@ -240,6 +241,56 @@ class BuildScriptValidationTests(unittest.TestCase):
                 self.assertNotIn("placeholder-key-password", res.stderr)
                 self.assert_no_apk()
 
+    def test_signing_secrets_not_in_third_party_child_env(self):
+        fakebin = self.tmp / "fakebin"
+        fakebin.mkdir(exist_ok=True)
+        capture = self.tmp / "npm-env.txt"
+        npm = fakebin / "npm"
+        npm.write_text(f'#!/bin/sh\nenv > "{capture}"\nexit 1\n', encoding="utf-8")
+        npm.chmod(0o755)
+        # debug 模式即使环境里带了发布签名变量，也必须在 npm/cargo 前清除且不泄漏。
+        res = self.run_build({
+            "NEXUS_ANDROID_KEYSTORE_PATH": str(self.tmp / "unused.p12"),
+            "NEXUS_ANDROID_KEY_ALIAS": "leak-alias",
+            "NEXUS_ANDROID_KEYSTORE_PASSWORD": "leak-store-secret",
+            "NEXUS_ANDROID_KEY_PASSWORD": "leak-key-secret",
+            "NEXUS_ANDROID_CERT_SHA256": "ab" * 32,
+        }, path_prefix=fakebin)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertTrue(capture.is_file(), res.stderr)
+        child_env = capture.read_text(encoding="utf-8")
+        for forbidden in ("NEXUS_ANDROID_KEYSTORE_PASSWORD=", "NEXUS_ANDROID_KEY_PASSWORD=",
+                          "NEXUS_ANDROID_KEYSTORE_PATH=", "leak-store-secret", "leak-key-secret"):
+            self.assertNotIn(forbidden, child_env)
+        # release 模式校验通过后也不得把口令/keystore 路径留在子进程环境。
+        ks = self.tmp / "release-leak.p12"
+        subprocess.run([
+            "keytool", "-genkeypair", "-storetype", "PKCS12", "-keystore", str(ks),
+            "-storepass", "release-leak-pass", "-keypass", "release-leak-pass",
+            "-alias", "release-alias", "-keyalg", "RSA", "-keysize", "2048", "-validity", "1",
+            "-dname", "CN=Test Only", "-noprompt",
+        ], check=True, capture_output=True)
+        ks.chmod(0o600)
+        capture.unlink()
+        res = self.run_build({
+            "NEXUS_ANDROID_SIGNING": "release",
+            "NEXUS_ANDROID_KEYSTORE_PATH": str(ks),
+            "NEXUS_ANDROID_KEY_ALIAS": "release-alias",
+            "NEXUS_ANDROID_KEYSTORE_PASSWORD": "release-leak-pass",
+            "NEXUS_ANDROID_KEY_PASSWORD": "release-leak-pass",
+            "NEXUS_ANDROID_CERT_SHA256": "ab" * 32,
+        }, path_prefix=fakebin)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertTrue(capture.is_file(), res.stderr)
+        child_env = capture.read_text(encoding="utf-8")
+        for forbidden in ("NEXUS_ANDROID_KEYSTORE_PASSWORD=", "NEXUS_ANDROID_KEY_PASSWORD=",
+                          "NEXUS_ANDROID_KEYSTORE_PATH=", "release-leak-pass"):
+            self.assertNotIn(forbidden, child_env)
+        script = (self.repo / "tools/build-android.sh").read_text(encoding="utf-8")
+        self.assertNotIn("export NEXUS_ANDROID_KEYSTORE_PASSWORD", script)
+        self.assertNotIn("export NEXUS_ANDROID_KEY_PASSWORD", script)
+        self.assertIn('env NEXUS_ANDROID_KEYSTORE_PASSWORD="$STORE_PASS"', script)
+
     def test_release_alias_and_password_validation_no_secret_output(self):
         ks = self.tmp / "test-release.p12"
         subprocess.run([
@@ -295,6 +346,10 @@ class StaticContractTests(unittest.TestCase):
         self.assertIn("verify-apk", android_job)
         self.assertIn("apksigner\" verify --print-certs", android_job)
         self.assertIn("target/android/nexus-release.apk", android_job)
+        self.assertLess(android_job.index("Build bundled clash-rs proxy engine"),
+                        android_job.index("Decode release keystore into RUNNER_TEMP"))
+        self.assertLess(android_job.index("Decode release keystore into RUNNER_TEMP"),
+                        android_job.index("Build release Android APK"))
         self.assertNotIn("nexus-debug.apk", android_job)
         self.assertNotIn(OLD_APK, android_job)
         self.assertNotIn("set -x", android_job)

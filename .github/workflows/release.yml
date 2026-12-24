@@ -275,6 +275,13 @@ jobs:
             "$SDK/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358"
           fi
 
+      - name: Build bundled clash-rs proxy engine (arm64-v8a + x86_64)
+        run: |
+          CLASH_RS_SRC_DIR="$RUNNER_TEMP/clash-rs-src" \
+            bash tools/build-clash-rs.sh android-arm64-v8a android-x86_64
+          rm -rf "$RUNNER_TEMP/clash-rs-src"
+          ls -lh target/clash-rs/arm64-v8a/libclashrs.so target/clash-rs/x86_64/libclashrs.so
+
       - name: Decode release keystore into RUNNER_TEMP
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -286,13 +293,6 @@ jobs:
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/nexus-release.p12"
           chmod 600 "$RUNNER_TEMP/nexus-release.p12"
           keytool -list -alias "$ANDROID_KEY_ALIAS" -keystore "$RUNNER_TEMP/nexus-release.p12"             -storepass:env ANDROID_KEYSTORE_PASSWORD > /dev/null
-
-      - name: Build bundled clash-rs proxy engine (arm64-v8a + x86_64)
-        run: |
-          CLASH_RS_SRC_DIR="$RUNNER_TEMP/clash-rs-src" \
-            bash tools/build-clash-rs.sh android-arm64-v8a android-x86_64
-          rm -rf "$RUNNER_TEMP/clash-rs-src"
-          ls -lh target/clash-rs/arm64-v8a/libclashrs.so target/clash-rs/x86_64/libclashrs.so
 
       - name: Build release Android APK
         env:
