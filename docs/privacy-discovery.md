@@ -34,7 +34,7 @@ Nexus 的发现服务（无论官方托管还是用户自建）只负责**入网
 1. **对照**：配置 `NEXUS_OFFICIAL_DISCOVERY_URL=<哨兵>`、不带 `--no-discovery` → `enroll invite` 必须让哨兵收到 ≥1 个请求（证明哨兵有效、默认路径确实联系托管端点），邀请 `discovery_url` 为哨兵地址、`official_hosted=true`。
 2. **关闭**：同一哨兵地址、daemon 带 `--no-discovery` → `init` / `enroll invite` 全程哨兵 **0 个请求**，邀请不带发现服务地址、`official_hosted=false`。
 3. **未部署**：不设置环境变量 → 同样 0 个请求，行为与旧版一致。
-4. **可选 netns 隔离**（需要 root + `unshare`）：在无外网的网络命名空间内启动并尝试联系哨兵，哨兵 0 个请求；非 root 或无 `unshare` 时记为 `NOT_RUN`/`SKIPPED`。
+4. **netns 隔离**（需要 root + `unshare`）：在无外网的网络命名空间内启动并尝试联系哨兵，哨兵 0 个请求；非 root 或无 `unshare` 时记为 `NOT_RUN`/`SKIPPED`。R278 实测 VM（root + `unshare`）内该路径 PASS：隔离命名空间内哨兵 0 请求，邀请因端点不可达而失败。
 
 运行：
 

@@ -139,23 +139,33 @@ class Node:
         return e
 
     def _base(self):
-        cmd = [self.bin, "--data-dir", str(self.data)]
-        if self.use_netns:
-            cmd = ["unshare", "-n", "--", "bash", "-c", f"ip link set lo up; exec {' '.join(cmd)}"]
-        return cmd
+        return [self.bin, "--data-dir", str(self.data)]
+
+    def _wrap(self, cmd):
+        # netns 隔离：整条命令（含 daemon 子命令与全部参数）必须在 bash -c 串内，
+        # 否则 unshare/bash 只会把后续 argv 当作 $0/$1，子命令被丢失。
+        if not self.use_netns:
+            return cmd
+        joined = " ".join(cmd)
+        return [
+            "unshare", "-n", "--",
+            "bash", "-c",
+            f"ip link set lo up 2>/dev/null || ifconfig lo up 2>/dev/null || true; {joined}",
+        ]
 
     def start(self):
         sock = self.data / "ctl.sock"
         if sock.exists():
             sock.unlink()
-        daemon_cmd = self._base() + [
+        inner = self._base() + [
             "daemon",
             "--name", self.name,
             "--relay", "disabled",
             "--rendezvous", "disabled",
         ]
         if self.no_discovery:
-            daemon_cmd.append("--no-discovery")
+            inner.append("--no-discovery")
+        daemon_cmd = self._wrap(inner)
         log = open(self.log, "ab")
         self.proc = subprocess.Popen(
             daemon_cmd, env=self.env(), stdin=subprocess.DEVNULL, stdout=log, stderr=log,
@@ -171,7 +181,7 @@ class Node:
         raise SystemExit(f"[{self.name}] 等待常驻程序就绪超时")
 
     def run(self, *args, timeout=45):
-        cmd = self._base() + list(args) + ["--json"]
+        cmd = self._wrap(self._base() + list(args) + ["--json"])
         res = subprocess.run(cmd, env=self.env(), capture_output=True, text=True, timeout=timeout)
         return res
 
