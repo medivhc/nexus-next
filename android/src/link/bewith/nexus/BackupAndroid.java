@@ -111,6 +111,11 @@ final class BackupAndroid {
         }
         // prefs 必须绑定 journal 的 profile 目录，而非恢复时当前 active profile。
         Path dataDir = BackupTransaction.recoveryDataDir(filesDir, fallback);
-        return BackupTransaction.recoverIfNeeded(filesDir, prefs(context, dataDir.toFile()), labels(context), noHooks());
+        BackupLock.lockForBackup();
+        try {
+            return BackupTransaction.recoverIfNeeded(filesDir, prefs(context, dataDir.toFile()), labels(context), noHooks());
+        } finally {
+            BackupLock.unlockForBackup();
+        }
     }
 }

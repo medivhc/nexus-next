@@ -23,7 +23,6 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -183,23 +182,6 @@ final class BackupManager {
         }
     }
 
-    static void cleanupWork(Context context) {
-        Path dir = context.getFilesDir().toPath().resolve(BackupTransaction.WORK_DIR);
-        try {
-            if (Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) {
-                List<Path> paths = new ArrayList<>();
-                try (java.util.stream.Stream<Path> walk = Files.walk(dir)) {
-                    java.util.Iterator<Path> it = walk.iterator();
-                    while (it.hasNext()) paths.add(it.next());
-                }
-                Collections.sort(paths, Collections.<Path>reverseOrder());
-                for (Path p : paths) {
-                    try { Files.deleteIfExists(p); } catch (IOException ignored) { }
-                }
-            }
-        } catch (IOException ignored) { }
-    }
-
     private static byte[] readSource(Context context, Uri source, Path workFile) throws BackupException {
         byte[] chunk = new byte[64 * 1024];
         long total = 0;
@@ -289,7 +271,9 @@ final class BackupManager {
         byte[] passwordBytes = encodePassword(password);
         Path workFile = null;
         byte[] payload = null;
+        BackupLock.lockForBackup();
         try {
+            try {
             checkPreconditions(context, activeDataDir);
             NetworkProfiles.Selection selection = currentSelection(context, activeDataDir);
             Path dir = workDir(context);
@@ -319,11 +303,13 @@ final class BackupManager {
             throw e;
         } catch (IOException e) {
             throw error("io", "读取或写入备份失败：" + (e.getMessage() == null ? "检查备份失败" : e.getMessage()));
+            } finally {
+                if (payload != null) Arrays.fill(payload, (byte) 0);
+                Arrays.fill(passwordBytes, (byte) 0);
+                if (workFile != null) try { Files.deleteIfExists(workFile); } catch (IOException ignored) { }
+            }
         } finally {
-            if (payload != null) Arrays.fill(payload, (byte) 0);
-            Arrays.fill(passwordBytes, (byte) 0);
-            if (workFile != null) try { Files.deleteIfExists(workFile); } catch (IOException ignored) { }
-            cleanupWork(context);
+            BackupLock.unlockForBackup();
         }
     }
 
@@ -347,7 +333,9 @@ final class BackupManager {
         Path cipherFile = null;
         byte[] payloadBytes = null;
         boolean completed = false;
+        BackupLock.lockForBackup();
         try {
+            try {
             NetworkProfiles.Selection selection = requireExportIdentity(context, activeDataDir);
             File dataDir = selection.dataDir.toFile();
             File deviceKey = new File(dataDir, "device_key.bin");
@@ -458,12 +446,14 @@ final class BackupManager {
             throw error("io", "读取或写入备份失败：读取文件失败");
         } catch (RuntimeException e) {
             throw error("io", "读取或写入备份失败：写入备份失败");
+            } finally {
+                if (!completed) discardFailedExport(context, destination);
+                if (payloadBytes != null) Arrays.fill(payloadBytes, (byte) 0);
+                Arrays.fill(passwordBytes, (byte) 0);
+                if (cipherFile != null) try { Files.deleteIfExists(cipherFile); } catch (IOException ignored) { }
+            }
         } finally {
-            if (!completed) discardFailedExport(context, destination);
-            if (payloadBytes != null) Arrays.fill(payloadBytes, (byte) 0);
-            Arrays.fill(passwordBytes, (byte) 0);
-            if (cipherFile != null) try { Files.deleteIfExists(cipherFile); } catch (IOException ignored) { }
-            cleanupWork(context);
+            BackupLock.unlockForBackup();
         }
     }
 
@@ -474,7 +464,9 @@ final class BackupManager {
         byte[] passwordBytes = encodePassword(password);
         Path workFile = null;
         byte[] payload = null;
+        BackupLock.lockForBackup();
         try {
+            try {
             checkPreconditions(context, activeDataDir);
             NetworkProfiles.Selection selection = currentSelection(context, activeDataDir);
             if (!BackupRules.targetMatches(inspection.targetProfileId, inspection.targetDataDirPath,
@@ -556,11 +548,13 @@ final class BackupManager {
             throw e;
         } catch (IOException e) {
             throw error("io", "读取或写入备份失败：无法读取当前网络");
+            } finally {
+                if (payload != null) Arrays.fill(payload, (byte) 0);
+                Arrays.fill(passwordBytes, (byte) 0);
+                if (workFile != null) try { Files.deleteIfExists(workFile); } catch (IOException ignored) { }
+            }
         } finally {
-            if (payload != null) Arrays.fill(payload, (byte) 0);
-            Arrays.fill(passwordBytes, (byte) 0);
-            if (workFile != null) try { Files.deleteIfExists(workFile); } catch (IOException ignored) { }
-            cleanupWork(context);
+            BackupLock.unlockForBackup();
         }
     }
 

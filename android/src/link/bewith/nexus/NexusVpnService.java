@@ -368,6 +368,14 @@ public class NexusVpnService extends VpnService {
             stopSelf();
             return START_NOT_STICKY;
         }
+        boolean vpnLockAcquired = BackupLock.tryLockForVpnStart();
+        if (!vpnLockAcquired) {
+            startError = "备份操作进行中，请稍后启动 VPN";
+            ShellDiag.event(this, "vpn.start_failed", "error", startError);
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        try {
         if (!ACTION_STOP.equals(action)) {
             BackupTransaction.RecoveryResult recovery = BackupAndroid.recover(this);
             if ("blocked".equals(recovery.state)) {
@@ -487,6 +495,9 @@ public class NexusVpnService extends VpnService {
             return START_NOT_STICKY;
         }
         return START_STICKY;
+        } finally {
+            BackupLock.unlockForVpnStart();
+        }
     }
 
     /** Selection never disconnects a VPN and never modifies system VPN settings. */
@@ -590,8 +601,8 @@ public class NexusVpnService extends VpnService {
             Log.w(TAG, "保留现有受管 VPN 接管范围", e);
         }
         String connectionJson = relayState.consumePendingConnectionJson(currentConnectionJson());
-        if (!startTunnel(lastName != null ? lastName : defaultName(), relayState.lastRelayOverride(),
-                relayState.lastRendezvousOverride(), connectionJson, lastDiscovery, sPowerMode)) {
+        if (!startTunnel(lastName != null ? lastName : defaultName(), relayState.relayOverride(),
+                relayState.rendezvousOverride(), connectionJson, lastDiscovery, sPowerMode)) {
             stopSelf();
         }
     }
@@ -628,6 +639,12 @@ public class NexusVpnService extends VpnService {
 
     private boolean startTunnel(String name, String relayOverride, String rendezvousOverride,
                                 String connectionJson, boolean discovery, String powerMode) {
+        if (!BackupLock.tryLockForVpnStart()) {
+            startError = "备份操作进行中，请稍后启动 VPN";
+            ShellDiag.event(this, "vpn.start_failed", "error", startError);
+            return false;
+        }
+        try {
         lastName = name;
         relayState.started(relayOverride, rendezvousOverride);
         lastConnectionJson = connectionJson;
@@ -680,6 +697,9 @@ public class NexusVpnService extends VpnService {
             ShellDiag.event(this, "vpn.start_failed", "error", String.valueOf(e));
             shutdown();
             return false;
+        }
+        } finally {
+            BackupLock.unlockForVpnStart();
         }
     }
 
@@ -759,8 +779,8 @@ public class NexusVpnService extends VpnService {
         // 上次运行核心的进程是怎么结束的（R250）：系统的记录交给核心对账。
         ShellDiag.handExitReasonToCore(this, profileDirectory());
         // 蜂窝网络按电源模式保持（R104），不用核心的流量采样，所以 adaptiveCellular 为 false。
-        nativeStart(profileDirectory().getAbsolutePath(), lastName, ownedFd, relayState.lastRelayOverride(),
-            relayState.lastRendezvousOverride(), lastConnectionJson, lastDiscovery,
+        nativeStart(profileDirectory().getAbsolutePath(), lastName, ownedFd, relayState.relayOverride(),
+            relayState.rendezvousOverride(), lastConnectionJson, lastDiscovery,
             powerMode, capture.full, capture.strictApps, false, capture.activating ? captureGeneration : 0, nativeLibDir);
         sRunning = true;
         setVpnState(STATE_CONNECTED);
