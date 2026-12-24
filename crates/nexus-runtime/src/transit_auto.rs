@@ -37,6 +37,10 @@ pub(crate) struct TransitAutoSettings {
     pub eval_cooldown_ms: u64,
     /// R252：选中路径持续不是转接多久后放弃路由（须大于选择器驻留，避免误杀刚建的路径）。
     pub unused_drop_ms: u64,
+    /// R290：无任何活跃路径的目标观察满多久后进入可用性恢复评估。
+    pub missing_grace_ms: u64,
+    /// R290：每个 tick 最多处理的缺失路径目标数。
+    pub missing_targets_per_tick: usize,
 }
 
 impl Default for TransitAutoSettings {
@@ -55,6 +59,8 @@ impl Default for TransitAutoSettings {
             dwell_ms: 60_000,
             eval_cooldown_ms: 60_000,
             unused_drop_ms: 30_000,
+            missing_grace_ms: 15_000,
+            missing_targets_per_tick: 2,
         }
     }
 }
@@ -83,6 +89,9 @@ impl TransitAutoSettings {
         if let Some(v) = num("NEXUS_TRANSIT_TTL_MS") {
             s.ttl_ms = v.max(1_000);
         }
+        if let Some(v) = num("NEXUS_TRANSIT_AUTO_MISSING_GRACE_MS") {
+            s.missing_grace_ms = v;
+        }
         s
     }
 }
@@ -110,6 +119,8 @@ pub(crate) struct TransitPlan {
     pub renew: Vec<(NodeId, NodeId)>,
     /// 放弃这条转接路由（不再续期、释放转接节点名额；现有连接不受影响）。
     pub drop: Vec<NodeId>,
+    /// R290：当前没有任何活跃路径的成员目标（已过 missing grace，每 tick 有界）。
+    pub missing: Vec<NodeId>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -139,6 +150,9 @@ pub(crate) struct TransitAuto {
     /// R252：自动评估建立的路由。回收（unused/via 掉线）只作用于这些；
     /// 手动 `transit connect` 的路由不被自动拆掉，只按原逻辑续期。
     auto_routes: HashSet<NodeId>,
+    /// R290：无活跃路径成员的连续观察起点与轮转游标（有界每 tick 处理数）。
+    missing_since: HashMap<NodeId, u64>,
+    missing_cursor: usize,
 }
 
 impl TransitAuto {
@@ -310,10 +324,83 @@ impl TransitAuto {
                 self.pending.insert(*t);
             }
         }
+        // R290：无任何活跃路径的成员（绕过 R252 活跃慢路径收益门，走可用性恢复）。
+        let active_set: HashSet<NodeId> = active.keys().copied().collect();
+        plan.missing = self.plan_missing(now, settings, me, &active_set, members, routes);
         plan.drop.sort_by_key(|n| n.0);
         plan.drop.dedup();
         plan.renew.sort_by_key(|(n, _)| n.0);
         plan
+    }
+
+    /// R290：无活跃路径目标的有界轮转选择。更新 missing_since，过滤退避/冷却/驻留/
+    /// 已有路由/已 pending，按 NodeId 排序后最多取 `missing_targets_per_tick` 个。
+    pub(crate) fn plan_missing(
+        &mut self,
+        now: u64,
+        settings: &TransitAutoSettings,
+        me: NodeId,
+        active: &HashSet<NodeId>,
+        members: &HashSet<NodeId>,
+        routes: &HashMap<NodeId, NodeId>,
+    ) -> Vec<NodeId> {
+        self.missing_since
+            .retain(|n, _| *n != me && members.contains(n) && !active.contains(n));
+        for n in members {
+            if *n != me && !active.contains(n) {
+                self.missing_since.entry(*n).or_insert(now);
+            }
+        }
+        let mut eligible: Vec<NodeId> = self
+            .missing_since
+            .iter()
+            .filter(|(_, since)| now.saturating_sub(**since) >= settings.missing_grace_ms)
+            .map(|(n, _)| *n)
+            .filter(|n| {
+                !self.pending.contains(n)
+                    && !routes.contains_key(n)
+                    && !self.backoff.get(n).is_some_and(|(next, _)| now < *next)
+                    && !self.dwell_until.get(n).is_some_and(|until| now < *until)
+                    && !self.eval_cooldown.get(n).is_some_and(|(until, _)| now < *until)
+            })
+            .collect();
+        eligible.sort_by_key(|n| n.0);
+        if eligible.is_empty() {
+            return Vec::new();
+        }
+        let max = settings.missing_targets_per_tick.max(1);
+        let start = if eligible.len() > max { self.missing_cursor % eligible.len() } else { 0 };
+        let chosen: Vec<NodeId> = (0..max.min(eligible.len()))
+            .map(|i| eligible[(start + i) % eligible.len()])
+            .collect();
+        if eligible.len() > max {
+            self.missing_cursor = (start + max) % eligible.len();
+        }
+        for t in &chosen {
+            self.pending.insert(*t);
+        }
+        chosen
+    }
+
+    /// R290：当本 tick 不能发请求（无活跃连接/策略关闭/自动关闭）时清除 pending，
+    /// 不占用退避窗口，等条件恢复即可立即重试。
+    pub(crate) fn clear_pending(&mut self, target: NodeId) {
+        self.pending.remove(&target);
+    }
+
+    /// R290：诊断读取目标当前失败退避到期时刻。
+    pub(crate) fn backoff_until(&self, target: NodeId) -> Option<u64> {
+        self.backoff.get(&target).map(|(next, _)| *next)
+    }
+
+    /// R290：可用性恢复不套用优化收益门；活跃慢路径仍受 R252 收益门约束。
+    pub(crate) fn auto_candidate_allowed(
+        recovery: bool,
+        settings: &TransitAutoSettings,
+        current_rtt: Option<u32>,
+        predicted_rtt: Option<u32>,
+    ) -> bool {
+        recovery || predicted_benefit_ok(settings, current_rtt, predicted_rtt)
     }
 
     /// 自动请求（或续期）成功：记下授权，清退避与冷却。
@@ -322,6 +409,7 @@ impl TransitAuto {
         self.backoff.remove(&target);
         self.eval_cooldown.remove(&target);
         self.unused_since.remove(&target);
+        self.missing_since.remove(&target);
         self.grants.insert(
             target,
             Grant {
@@ -972,5 +1060,104 @@ mod r281_tests {
         }
         assert_eq!(renew_checkpoint_gap_ms(ttl, PowerPolicy::for_mode(PowerMode::PowerSave).transit_auto_period_ms), 90_000);
         assert_eq!(renew_checkpoint_gap_ms(ttl, PowerPolicy::desktop_default().transit_auto_period_ms), 175_000);
+    }
+}
+
+#[cfg(test)]
+mod r290_tests {
+    // covers: R290 F290-1, F290-3
+    use super::*;
+
+    const ME: NodeId = NodeId([1; 32]);
+    const B: NodeId = NodeId([2; 32]);
+    const C: NodeId = NodeId([3; 32]);
+    const D: NodeId = NodeId([4; 32]);
+    const E: NodeId = NodeId([5; 32]);
+
+    fn members() -> HashSet<NodeId> {
+        [B, C, D, E].into_iter().collect()
+    }
+
+    #[test]
+    fn missing_targets_wait_grace_and_are_bounded_with_rotation() {
+        let s = TransitAutoSettings::default();
+        let mut a = TransitAuto::default();
+        let routes = HashMap::new();
+        let peers: Vec<(NodeId, &str, Option<u32>)> = vec![];
+        assert!(a.plan(0, &s, ME, &peers, &members(), &routes).missing.is_empty());
+        assert!(
+            a.plan(14_999, &s, ME, &peers, &members(), &routes).missing.is_empty(),
+            "missing grace 未满不评估"
+        );
+        let first = a.plan(15_000, &s, ME, &peers, &members(), &routes).missing;
+        assert_eq!(first, vec![B, C], "按 NodeId 排序且每 tick 最多 2 个");
+        // pending 防止同一目标在同 tick 重复；清理后下一 tick 轮转到 C/D/E 顺序中的后两个。
+        for t in &first {
+            a.evaluated_no_benefit(15_000, &s, *t, None);
+        }
+        let second = a.plan(15_001, &s, ME, &peers, &members(), &routes).missing;
+        assert_eq!(second, vec![D, E]);
+        for t in &second {
+            a.evaluated_no_benefit(15_001, &s, *t, None);
+        }
+        // 冷却期内不再重复询问无候选目标。
+        assert!(a.plan(16_000, &s, ME, &peers, &members(), &routes).missing.is_empty());
+        // 已有活跃路径的成员不进入 missing，即使出现连接回调也不重复。
+        let peers = vec![(B, "direct", Some(20))];
+        assert!(a.plan(30_000, &s, ME, &peers, &members(), &routes).missing.is_empty());
+        // 目标已有路由时不再作为 missing 重拨。
+        let routes: HashMap<NodeId, NodeId> = [(C, B)].into_iter().collect();
+        let later = a.plan(200_000, &s, ME, &peers, &members(), &routes).missing;
+        assert!(!later.contains(&C));
+    }
+
+    #[test]
+    fn missing_failures_back_off_30s_doubling_to_5min() {
+        let s = TransitAutoSettings { missing_grace_ms: 0, ..Default::default() };
+        let mut a = TransitAuto::default();
+        let routes = HashMap::new();
+        let peers: Vec<(NodeId, &str, Option<u32>)> = vec![];
+        let one: HashSet<NodeId> = [B].into_iter().collect();
+        assert_eq!(a.plan(0, &s, ME, &peers, &one, &routes).missing, vec![B]);
+        a.dial_failed(0, &s, B);
+        assert_eq!(a.backoff_until(B), Some(30_000));
+        let mut now = 30_000;
+        let mut expected = 60_000;
+        for _ in 0..5 {
+            assert_eq!(a.plan(now, &s, ME, &peers, &one, &routes).missing, vec![B]);
+            a.dial_failed(now, &s, B);
+            assert_eq!(a.backoff_until(B), Some(now + expected));
+            now += expected;
+            expected = (expected * 2).min(300_000);
+        }
+        assert_eq!(a.backoff_until(B).unwrap() - now.saturating_sub(expected), 300_000);
+    }
+
+    #[test]
+    fn recovery_bypasses_benefit_gate_while_active_slow_path_keeps_r252_gate() {
+        let s = TransitAutoSettings::default();
+        assert!(
+            TransitAuto::auto_candidate_allowed(true, &s, None, Some(500)),
+            "无路径恢复允许预测 500ms 候选，不套 R252 收益门"
+        );
+        assert!(
+            TransitAuto::auto_candidate_allowed(true, &s, Some(100), Some(500)),
+            "恢复路径即使比当前慢也不因收益门放弃"
+        );
+        assert!(
+            !TransitAuto::auto_candidate_allowed(false, &s, None, Some(500)),
+            "活跃慢路径仍遵守 R252 收益门（未知当前 RTT 要求预测 <50ms）"
+        );
+        assert!(!TransitAuto::auto_candidate_allowed(false, &s, Some(100), Some(95)));
+        assert!(TransitAuto::auto_candidate_allowed(false, &s, Some(100), Some(50)));
+    }
+
+    #[test]
+    fn missing_grace_env_override_is_read() {
+        let s = TransitAutoSettings::from_lookup(|k| {
+            (k == "NEXUS_TRANSIT_AUTO_MISSING_GRACE_MS").then(|| "25000".to_string())
+        });
+        assert_eq!(s.missing_grace_ms, 25_000);
+        assert_eq!(s.missing_targets_per_tick, 2);
     }
 }
