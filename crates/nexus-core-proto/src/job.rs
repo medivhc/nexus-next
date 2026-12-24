@@ -80,7 +80,7 @@ pub struct Job {
     pub id: String,
     /// 目标能力（发布的服务名或 worker 注册的能力名）。
     pub capability: String,
-    /// 调用方身份：本机为 `local`，远端设备为 `device:<设备名>`，agent 为 `agent:<标签>`。
+    /// 调用方身份：本机为 `local`；远端身份为根作用域内的稳定标识，旧标签仅作历史记录。
     pub owner: String,
     pub status: JobStatus,
     pub input: Vec<u8>,
