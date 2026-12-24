@@ -69,6 +69,10 @@ jobs:
           python3 tools/check.py --self-test
           bash -n tools/ci.sh tools/ci-fast.sh
           python3 -m unittest discover -s tools -p 'test_ci_plan.py' -q
+          python3 -m unittest discover -s tools -p 'test_budget_check.py' -q
+          python3 tools/budget_check.py --self-test
+          python3 tools/budget_check.py --config-only
+          tools/formal_check.sh --static-only
 
   smoke:
     # Smaller Rust signal, parallel to Full CI; this is not a substitute for L0–L3.

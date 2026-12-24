@@ -1339,8 +1339,14 @@
 - 共享管理页「入网审批」改用 `enrollment_approve_start` 立即取 `operation_id`，再轮询 `enrollment_approve_progress` 读取阶段快照（preparing / writing_roster / connecting / broadcasting / done）；桌面 Tauri、`nexus ui`、Android 复用同一 React 页面，无需消息流改造。
 - 旧同步 `enrollment_approve` 保留；同一申请运行中重复 start 复用操作；快照仅内存保留：完成/失败保留 60 秒、最多 16 条；运行中操作 5 分钟无进展清理，表满拒绝新操作且不驱逐运行中快照。
 
+### R279 本机控制入口 marker 竞态与单实例自愈（S 级 bugfix）
+- 状态：已实现（仅改 nexus-cli Linux 本机控制入口；未改 wire/设备间协议；`ctl_tcp` 单测 9 项 PASS，见 [需求与验收](docs/feature-points/ctl-tcp-marker-self-heal.md)）
+- 同一数据目录只允许一个 daemon：`bind` 先持有 `ctl.sock.lock` 的 `flock` 实例锁；marker 被外部删除后第二个实例仍被拒绝，且不写 marker。
+- 活 daemon 的 marker 被删除或被其他端口/key 覆盖时，`accept` 循环 500ms 内重建/原子替换回自己的 marker；`Drop` 只删除属于自己 `(dev, ino)` 的 marker。
+- 强杀残留 marker（死端口、过期半截、认证不符）仍按原探测逻辑回收；端口有人监听但不完成认证握手时保守拒绝并保留 marker。
+
 ### R280 工作区 MCP 历史、同步、合并、建目录
-- 状态：待实现（已准备复用现有 CLI 和权限的四项 MCP 工具及测试；本版本须实际通过 CI。对比与安全移动另行设计。）
+- 状态：已实现（#198 完整 CI 8 项通过；复用现有 CLI 和权限的四项 MCP 工具。实际 Agent 宿主接入待验证；对比与安全移动另行设计。）
 - 新工具 nexus_drive_log（读）、nexus_drive_sync / nexus_drive_merge / nexus_drive_mkdir（写），沿用常驻程序授权、审批及审计。不更改线上协议、持久化或默认同步行为。
 
 ### R281 移动端省电四件套：状态缓存轮询、心跳接线电源模式、离线探测退避、转接 tick 降频
