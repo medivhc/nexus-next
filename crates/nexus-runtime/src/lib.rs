@@ -1965,7 +1965,9 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::JobClaim { .. } | CtlRequest::JobComplete { .. } | CtlRequest::JobFail { .. } => {
                 Err(err(ErrorCode::UnsupportedVersion, "旧版 worker 不支持领取代次；请升级 CLI"))
             }
-            CtlRequest::JobClaimV2 { capability, worker, lease_ms } => self.ctl_job_claim(capability, worker, lease_ms),
+            CtlRequest::JobClaimV2 { capability, worker, lease_ms }
+            | CtlRequest::JobClaimV3 { capability, worker, lease_ms } => self.ctl_job_claim(capability, worker, lease_ms),
+            CtlRequest::JobRenewV2 { job_id, worker, attempt, lease_ms } => self.ctl_job_renew(job_id, worker, attempt, lease_ms),
             CtlRequest::JobCompleteV2 { job_id, worker, attempt, result } => self.ctl_job_complete(job_id, worker, attempt, result),
             CtlRequest::JobFailV2 { job_id, worker, attempt, code, message, retryable } => {
                 self.ctl_job_fail(job_id, worker, attempt, code, message, retryable)
@@ -2335,6 +2337,8 @@ impl<T: Transport, S: System> Node<T, S> {
                 | CtlRequest::JobClaimV2 { .. }
                 | CtlRequest::JobCompleteV2 { .. }
                 | CtlRequest::JobFailV2 { .. }
+                | CtlRequest::JobClaimV3 { .. }
+                | CtlRequest::JobRenewV2 { .. }
                 | CtlRequest::SetPowerMode { .. }
         );
         if admin {
@@ -5891,6 +5895,62 @@ mod tests {
                     assert_eq!(observed.result.as_deref(), Some(b"done".as_slice()));
                 }
             }
+        }
+    }
+
+    // covers: R261
+    #[tokio::test]
+    async fn job_renewal_is_fenced_and_persisted() {
+        let state = Rc::new(TestState::default());
+        let node = Node::new(TestTransport::default(), TestSystem(state.clone()), "home").unwrap();
+        let CtlResponse::Job(job) = node.ctl_job_submit(None, None, "echo".into(),
+            vec![], Some("renew".into()), 60_000).await.unwrap()
+            else { panic!("expected queued task") };
+        let id = job.id;
+        node.ctl_job_claim("echo".into(), "worker".into(), 1_000).unwrap();
+        state.now_ms.set(800);
+        let original = state.store.borrow().get("jobs-v1").cloned();
+        for (worker, attempt) in [("wrong", 1), ("worker", 2)] {
+            assert!(matches!(node.ctl_job_renew(id.clone(), worker.into(), attempt, 1_000),
+                Err(e) if e.code == ErrorCode::InvalidState));
+            assert_eq!(state.store.borrow().get("jobs-v1").cloned(), original);
+        }
+        let CtlResponse::Job(renewed) = node.ctl_job_renew(id.clone(), "worker".into(), 1, 1_000).unwrap()
+            else { panic!("expected renewed task") };
+        assert_eq!(renewed.lease_until, Some(Timestamp(1_800)));
+        assert_eq!(renewed.attempts, 1);
+        drop(node);
+        state.now_ms.set(1_200);
+        let node = Node::new(TestTransport::default(), TestSystem(state.clone()), "home").unwrap();
+        let CtlResponse::Job(observed) = node.ctl_job_status(None, None, id.clone()).await.unwrap()
+            else { panic!("expected recovered task") };
+        assert_eq!(observed, renewed);
+        node.ctl_job_complete(id, "worker".into(), 1, b"done".to_vec()).unwrap();
+    }
+
+    // covers: R261
+    #[tokio::test]
+    async fn job_renewal_storage_failure_never_acknowledges() {
+        for mode in [1, 2] {
+            let state = Rc::new(TestState::default());
+            let node = Node::new(TestTransport::default(), TestSystem(state.clone()), "home").unwrap();
+            let CtlResponse::Job(job) = node.ctl_job_submit(None, None, "echo".into(), vec![],
+                Some("renew".into()), 60_000).await.unwrap()
+                else { panic!("expected task") };
+            let id = job.id;
+            node.ctl_job_claim("echo".into(), "worker".into(), 1_000).unwrap();
+            state.now_ms.set(800);
+            state.fail_job_write.set(mode);
+            assert!(matches!(node.ctl_job_renew(id.clone(), "worker".into(), 1, 1_000),
+                Err(e) if e.code == ErrorCode::Internal));
+            assert!(matches!(node.ctl_job_status(None, None, id.clone()).await,
+                Err(e) if e.code == ErrorCode::Internal));
+            state.fail_job_write.set(0);
+            drop(node);
+            let node = Node::new(TestTransport::default(), TestSystem(state.clone()), "home").unwrap();
+            let CtlResponse::Job(observed) = node.ctl_job_status(None, None, id).await.unwrap()
+                else { panic!("expected reconciled task") };
+            assert_eq!(observed.lease_until, Some(Timestamp(if mode == 1 { 1_000 } else { 1_800 })));
         }
     }
 

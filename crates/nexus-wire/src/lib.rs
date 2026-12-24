@@ -1846,6 +1846,10 @@ pub enum CtlRequest {
     JobClaimV2 { capability: String, worker: String, lease_ms: u64 },
     JobCompleteV2 { job_id: String, worker: String, attempt: u32, result: Vec<u8> },
     JobFailV2 { job_id: String, worker: String, attempt: u32, code: String, message: String, retryable: bool },
+    /// Same claim semantics as V2; a V3 ACK also establishes daemon renewal support.
+    JobClaimV3 { capability: String, worker: String, lease_ms: u64 },
+    /// Local-only renewal of the exact running generation.
+    JobRenewV2 { job_id: String, worker: String, attempt: u32, lease_ms: u64 },
 }
 
 /// 一台登记的签名审批设备（R137），给人看。
