@@ -47,7 +47,7 @@ class Device:
             time.sleep(1.5 + attempt)
         raise last
 
-    def shell(self, script, timeout=60):
+    def shell(self, script, timeout=25):
         return self.run(["shell", script], timeout=timeout)
 
     def start(self):
@@ -61,8 +61,8 @@ class Device:
         self.shell("pm clear link.bewith.nexus >/dev/null")
 
     def dump(self):
-        self.shell("uiautomator dump /sdcard/ia_ui.xml >/dev/null 2>&1")
-        xml = self.shell("cat /sdcard/ia_ui.xml")
+        self.shell("uiautomator dump /sdcard/ia_ui.xml >/dev/null 2>&1", timeout=25)
+        xml = self.shell("cat /sdcard/ia_ui.xml", timeout=15)
         try:
             root = ET.fromstring(xml)
         except ET.ParseError:
@@ -106,7 +106,7 @@ class Device:
         return f"input tap {(x1 + x2) // 2} {(y1 + y2) // 2}"
 
     def tap(self, n):
-        self.shell(self.tap_node(n))
+        self.shell(self.tap_node(n), timeout=15)
         time.sleep(0.6)
 
     def tap_cd(self, cd, timeout=30):
@@ -258,7 +258,7 @@ class Runner:
             check(sel["selected"], f"{cd} 处于选中态")
             self.shot(f"0{TABS.index((cd, label))+1}-{label}-light.png")
         # 代理订阅分段点进去必须是代理订阅（统一分流预检），不能串到应用分流。
-        self.open_tab("tab_2", "路由")
+        self.d.open_tab("tab_2", "路由")
         self.d.tap_cd("route_proxy")
         _, nodes = self.d.wait_node(lambda x: x["text"] == "统一分流预检", "代理订阅显示统一分流预检")
         texts = {n["text"] for n in nodes}
@@ -393,11 +393,18 @@ class Runner:
 
     def case_narrow_320dp(self):
         self.d.shell("wm size 640x1136")
-        time.sleep(1.5)
+        time.sleep(2.0)
         self.d.stop(); self.d.start()
-        nodes = self.d.wait_node(lambda x: x["cd"] == "tab_0", "320dp 底栏", timeout=30)
-        nodes = self.d.dump()
-        tabs = [next((n for n in nodes if n["cd"] == cd), None) for cd, _ in TABS]
+        # 等待窗口真正按 640 宽布局完成，避免抓到改尺寸前的 720 宽坐标。
+        deadline = time.time() + 30
+        tabs = []
+        while time.time() < deadline:
+            self.d.wait_node(lambda x: x["cd"] == "tab_0", "320dp 底栏", timeout=20)
+            nodes = self.d.dump()
+            tabs = [next((n for n in nodes if n["cd"] == cd), None) for cd, _ in TABS]
+            if all(t is not None and t["bounds"][2] <= 640 for t in tabs):
+                break
+            time.sleep(1.0)
         check(all(t is not None for t in tabs), "320dp 下 5 个底栏标签均存在")
         check(len({t["bounds"][1] for t in tabs}) == 1, "320dp 下底栏标签不换行")
         for t, (cd, label) in zip(tabs, TABS):
