@@ -46,22 +46,54 @@ final class WorkspaceDownloadJob {
         final Phase phase;
         final long files;
         final long bytes;
+        final long reusedPayloadBytes;
+        final long materializedPayloadBytes;
         final String error;
 
-        private Result(Phase phase, long files, long bytes, String error) {
+        private Result(Phase phase, long files, long bytes, long reused, long materialized, String error) {
             this.phase = phase;
             this.files = files;
             this.bytes = bytes;
+            this.reusedPayloadBytes = reused;
+            this.materializedPayloadBytes = materialized;
             this.error = error;
         }
 
-        static Result running() { return new Result(Phase.RUNNING, 0, 0, ""); }
+        static Result running() { return new Result(Phase.RUNNING, 0, 0, -1, -1, ""); }
         static Result success(long files, long bytes) {
-            if (files < 0 || bytes < 0) throw new IllegalArgumentException("无效下载回执");
-            return new Result(Phase.SUCCEEDED, files, bytes, "");
+            return successWithPayload(files, bytes, false, null, false, null);
         }
+
+        // Optional pair for compatibility with older native receipts. Reject partial,
+        // non-integer or inconsistent accounting rather than guessing.
+        static Result successWithPayload(long files, long bytes, boolean hasReused, Object reused,
+                boolean hasMaterialized, Object materialized) {
+            if (files < 0 || bytes < 0) throw new IllegalArgumentException("无效下载回执");
+            if (!hasReused && !hasMaterialized) {
+                return new Result(Phase.SUCCEEDED, files, bytes, -1, -1, "");
+            }
+            if (!hasReused || !hasMaterialized
+                    || !(reused instanceof Integer || reused instanceof Long)
+                    || !(materialized instanceof Integer || materialized instanceof Long)) {
+                throw new IllegalArgumentException("无效内容字节统计");
+            }
+            long r = ((Number) reused).longValue();
+            long m = ((Number) materialized).longValue();
+            // Subtract instead of adding, to avoid overflow from an invalid receipt.
+            if (r < 0 || m < 0 || r > bytes || m != bytes - r) {
+                throw new IllegalArgumentException("内容字节统计与下载回执不一致");
+            }
+            return new Result(Phase.SUCCEEDED, files, bytes, r, m, "");
+        }
+
+        String payloadSummary() {
+            if (phase != Phase.SUCCEEDED || reusedPayloadBytes < 0) return "";
+            return "\n本次复用 " + reusedPayloadBytes + " 字节，新写入 " + materializedPayloadBytes
+                    + " 字节（内容大小，非网络流量）。";
+        }
+
         static Result failed(String error) {
-            return new Result(Phase.FAILED, 0, 0, error);
+            return new Result(Phase.FAILED, 0, 0, -1, -1, error);
         }
     }
 

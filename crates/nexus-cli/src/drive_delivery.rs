@@ -827,10 +827,14 @@ pub(super) async fn private_download<C: Ctl>(
         private_tree_state(&result, &desired, true)?;
         return Ok(serde_json::json!({"ok": true, "snapshot": at, "job": job,
             "files": desired.files.len(), "bytes": total, "path": result,
-            "reused_files": desired.files.len()}));
+            "reused_files": desired.files.len(), "reused_payload_bytes": total,
+            "materialized_payload_bytes": 0u64}));
     }
     private_dir(&stage)?;
     let complete = private_tree_state(&stage, &desired, false)?;
+    // Verified worktree payload reused on this invocation; not bytes on a NIC.
+    // total was checked and complete is a subset of desired.files.
+    let reused_payload_bytes: u64 = complete.iter().map(|rel| desired.files[rel].size).sum();
     for rel in &desired.dirs {
         private_dir(&stage.join(rel))?;
     }
@@ -850,7 +854,8 @@ pub(super) async fn private_download<C: Ctl>(
     fs::File::open(&owner).and_then(|f| f.sync_all()).map_err(local)?;
     Ok(serde_json::json!({"ok": true, "snapshot": at, "job": job,
         "files": desired.files.len(), "bytes": total, "path": result,
-        "reused_files": complete.len()}))
+        "reused_files": complete.len(), "reused_payload_bytes": reused_payload_bytes,
+        "materialized_payload_bytes": total - reused_payload_bytes}))
 
 }
 

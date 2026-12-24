@@ -1167,11 +1167,12 @@ nexus drive ls work:/
 nexus drive status work                          # 还没提交的改动
 nexus drive commit work -m "整理目录"
 nexus drive cat work:/notes/hi.txt
-nexus drive log work
+nexus drive log work                        # 所有可达提交（合并双方）；容量超限明确失败
 ```
 
 ```sh
 nexus drive import ~/src/project work:/          # 导入本地目录（保留可执行位和符号链接）
+nexus drive import ./photo.bin work:/photo.bin   # 新文件：二进制直接导入，不经过 shell 管道；预检目标不存在，要求独占工作树
 nexus drive cat work:/big.bin --offset 1048576 --length 4096   # 只读一段
 nexus drive cat work:/notes/hi.txt --at 56f005ed # 读旧版本：提交号（nexus drive log 里的）开头几位
 nexus drive rm -r work:/tmp
@@ -1186,6 +1187,8 @@ nexus drive commit work -m "..."         # 提交后自动推到存储设备
 nexus drive sync work                    # 别的设备：取回历史和目录结构（内容用到时再取），或推送本机的提交
 nexus drive where work:/data             # 副本在哪、是否已同步、本机有多少内容；只在本机时明确写出来
 ```
+
+刚入网时不知道工作区名，可以使用 `nexus drive discover --json`，逐台列出其他已知设备的存储服务状态、工作区名和提交号。只查询，不会创建本机工作区或同步内容；发现后仍需显式 `nexus drive sync <名字>`。本机工作区仍用 `nexus drive ls`。未能联系或查询失败表示结果未知，不等于没有工作区。该命令只供本机所有者使用，不接受 agent 凭据。
 
 没有存储设备时提交只在本机，`commit` 和 `where` 会写明「只在本机」。
 

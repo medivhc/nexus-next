@@ -1965,7 +1965,9 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::JobClaim { .. } | CtlRequest::JobComplete { .. } | CtlRequest::JobFail { .. } => {
                 Err(err(ErrorCode::UnsupportedVersion, "旧版 worker 不支持领取代次；请升级 CLI"))
             }
-            CtlRequest::JobClaimV2 { capability, worker, lease_ms } => self.ctl_job_claim(capability, worker, lease_ms),
+            CtlRequest::JobClaimV2 { capability, worker, lease_ms }
+            | CtlRequest::JobClaimV3 { capability, worker, lease_ms } => self.ctl_job_claim(capability, worker, lease_ms),
+            CtlRequest::JobRenewV2 { job_id, worker, attempt, lease_ms } => self.ctl_job_renew(job_id, worker, attempt, lease_ms),
             CtlRequest::JobCompleteV2 { job_id, worker, attempt, result } => self.ctl_job_complete(job_id, worker, attempt, result),
             CtlRequest::JobFailV2 { job_id, worker, attempt, code, message, retryable } => {
                 self.ctl_job_fail(job_id, worker, attempt, code, message, retryable)
@@ -2335,6 +2337,8 @@ impl<T: Transport, S: System> Node<T, S> {
                 | CtlRequest::JobClaimV2 { .. }
                 | CtlRequest::JobCompleteV2 { .. }
                 | CtlRequest::JobFailV2 { .. }
+                | CtlRequest::JobClaimV3 { .. }
+                | CtlRequest::JobRenewV2 { .. }
                 | CtlRequest::SetPowerMode { .. }
         );
         if admin {
@@ -5892,6 +5896,130 @@ mod tests {
                 }
             }
         }
+    }
+
+    // covers: R261
+    #[tokio::test]
+    async fn job_renewal_is_fenced_and_persisted() {
+        let state = Rc::new(TestState::default());
+        let node = Node::new(TestTransport::default(), TestSystem(state.clone()), "home").unwrap();
+        let CtlResponse::Job(job) = node.ctl_job_submit(None, None, "echo".into(),
+            vec![], Some("renew".into()), 60_000).await.unwrap()
+            else { panic!("expected queued task") };
+        let id = job.id;
+        node.ctl_job_claim("echo".into(), "worker".into(), 1_000).unwrap();
+        state.now_ms.set(800);
+        let original = state.store.borrow().get("jobs-v1").cloned();
+        for (worker, attempt) in [("wrong", 1), ("worker", 2)] {
+            assert!(matches!(node.ctl_job_renew(id.clone(), worker.into(), attempt, 1_000),
+                Err(e) if e.code == ErrorCode::InvalidState));
+            assert_eq!(state.store.borrow().get("jobs-v1").cloned(), original);
+        }
+        let CtlResponse::Job(renewed) = node.ctl_job_renew(id.clone(), "worker".into(), 1, 1_000).unwrap()
+            else { panic!("expected renewed task") };
+        assert_eq!(renewed.lease_until, Some(Timestamp(1_800)));
+        assert_eq!(renewed.attempts, 1);
+        drop(node);
+        state.now_ms.set(1_200);
+        let node = Node::new(TestTransport::default(), TestSystem(state.clone()), "home").unwrap();
+        let CtlResponse::Job(observed) = node.ctl_job_status(None, None, id.clone()).await.unwrap()
+            else { panic!("expected recovered task") };
+        assert_eq!(observed, renewed);
+        node.ctl_job_complete(id, "worker".into(), 1, b"done".to_vec()).unwrap();
+    }
+
+    // covers: R261
+    #[tokio::test]
+    async fn job_renewal_storage_failure_never_acknowledges() {
+        for mode in [1, 2] {
+            let state = Rc::new(TestState::default());
+            let node = Node::new(TestTransport::default(), TestSystem(state.clone()), "home").unwrap();
+            let CtlResponse::Job(job) = node.ctl_job_submit(None, None, "echo".into(), vec![],
+                Some("renew".into()), 60_000).await.unwrap()
+                else { panic!("expected task") };
+            let id = job.id;
+            node.ctl_job_claim("echo".into(), "worker".into(), 1_000).unwrap();
+            state.now_ms.set(800);
+            state.fail_job_write.set(mode);
+            assert!(matches!(node.ctl_job_renew(id.clone(), "worker".into(), 1, 1_000),
+                Err(e) if e.code == ErrorCode::Internal));
+            assert!(matches!(node.ctl_job_status(None, None, id.clone()).await,
+                Err(e) if e.code == ErrorCode::Internal));
+            state.fail_job_write.set(0);
+            drop(node);
+            let node = Node::new(TestTransport::default(), TestSystem(state.clone()), "home").unwrap();
+            let CtlResponse::Job(observed) = node.ctl_job_status(None, None, id).await.unwrap()
+                else { panic!("expected reconciled task") };
+            assert_eq!(observed.lease_until, Some(Timestamp(if mode == 1 { 1_000 } else { 1_800 })));
+        }
+    }
+
+    // covers: R261
+    #[tokio::test]
+    async fn job_idempotency_conflict_does_not_mutate_accepted_request() {
+        use nexus_core_proto::job::DEFAULT_TTL_MS;
+        let state = Rc::new(TestState::default());
+        let node = Node::new(TestTransport::default(), TestSystem(state.clone()), "home").unwrap();
+        let CtlResponse::Job(original) = node.ctl_job_submit(None, None, "echo".into(),
+            b"hello".to_vec(), Some("key".into()), 0).await.unwrap()
+            else { panic!("expected accepted task") };
+        let disk = state.store.borrow().get("jobs-v1").cloned();
+        for (input, ttl) in [(b"other".to_vec(), DEFAULT_TTL_MS), (b"hello".to_vec(), 60_000)] {
+            assert!(matches!(node.ctl_job_submit(None, None, "echo".into(), input, Some("key".into()), ttl).await,
+                Err(e) if e.code == ErrorCode::InvalidInput));
+            assert_eq!(state.store.borrow().get("jobs-v1").cloned(), disk);
+        }
+        let CtlResponse::Job(retry) = node.ctl_job_submit(None, None, "echo".into(),
+            b"hello".to_vec(), Some("key".into()), DEFAULT_TTL_MS).await.unwrap()
+            else { panic!("expected original task") };
+        assert_eq!(retry.id, original.id);
+        assert_eq!(state.store.borrow().get("jobs-v1").cloned(), disk);
+    }
+
+    // covers: R261
+    #[tokio::test]
+    async fn full_job_store_rejects_new_but_keeps_retry_and_keyed_receipt() {
+        use nexus_core_proto::job::{Job, DEFAULT_TTL_MS};
+        #[derive(Serialize)]
+        struct LegacyStore {
+            jobs: BTreeMap<String, Job>,
+        }
+        let state = Rc::new(TestState::default());
+        let mut rows = BTreeMap::new();
+        for i in 0..1024 {
+            let id = format!("fixture-{i}");
+            let key = (i == 0).then(|| "original".to_string());
+            let mut job = Job::new(id.clone(), "echo".into(), "local".into(),
+                b"hello".to_vec(), key, Timestamp(0), DEFAULT_TTL_MS).unwrap();
+            if i == 0 {
+                job.cancel(Timestamp(0)).unwrap();
+            }
+            rows.insert(id, job);
+        }
+        let disk = postcard::to_allocvec(&LegacyStore { jobs: rows }).unwrap();
+        state.store.borrow_mut().insert("jobs-v1".into(), disk.clone());
+        let node = Node::new(TestTransport::default(), TestSystem(state.clone()), "home").unwrap();
+        assert!(matches!(node.ctl_job_submit(None, None, "echo".into(), vec![], Some("new".into()), 0).await,
+            Err(e) if e.code == ErrorCode::InvalidState));
+        assert_eq!(state.store.borrow().get("jobs-v1"), Some(&disk));
+        let CtlResponse::Job(retry) = node.ctl_job_submit(None, None, "echo".into(),
+            b"hello".to_vec(), Some("original".into()), 0).await.unwrap()
+            else { panic!("expected retained receipt") };
+        assert_eq!(retry.id, "fixture-0");
+        node.ctl_job_cancel(None, None, "fixture-1".into()).await.unwrap();
+        let CtlResponse::Job(new) = node.ctl_job_submit(None, None, "echo".into(), vec![], Some("new".into()), 0).await.unwrap()
+            else { panic!("expected newly freed room") };
+        let CtlResponse::Jobs(list) = node.ctl_job_list(None, None, None).await.unwrap()
+            else { panic!("expected job list") };
+        assert_eq!(list.len(), 1024);
+        assert!(list.iter().any(|j| j.id == retry.id));
+        assert!(list.iter().any(|j| j.id == new.id));
+        assert!(!list.iter().any(|j| j.id == "fixture-1"));
+        drop(node);
+        let reopened = Node::new(TestTransport::default(), TestSystem(state), "home").unwrap();
+        let CtlResponse::Jobs(after) = reopened.ctl_job_list(None, None, None).await.unwrap()
+            else { panic!("expected persisted job list") };
+        assert_eq!(after, list);
     }
 
     // covers: R261

@@ -8,10 +8,12 @@
 
 use crate::{base64, call, fail, fail_wire, parse_ttl, Ctl, Sink, EXIT_DAEMON_UNREACHABLE, EXIT_INTERNAL, EXIT_INVALID_INPUT, EXIT_USAGE};
 use clap::Subcommand;
-use nexus_core_proto::job::{Job, JobStatus};
+use nexus_core_proto::job::{Job, JobStatus, MAX_RESULT_BYTES, MIN_LEASE_MS, MAX_LEASE_MS, DEFAULT_LEASE_MS};
 use nexus_wire::{CtlRequest, CtlResponse, WireError};
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use std::time::Duration;
+use tokio::time::Instant;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 #[derive(Subcommand, Debug)]
@@ -216,6 +218,80 @@ fn parse_target(target: &str) -> (Option<String>, String) {
     }
 }
 
+// Bound retained output; drain stderr even after the diagnostic prefix fills.
+async fn read_bounded(mut reader: impl AsyncRead + Unpin, cap: usize, strict: bool) -> std::io::Result<Vec<u8>> {
+    let mut data = Vec::new();
+    let mut buf = [0; 8192];
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 { return Ok(data); }
+        let room = cap.saturating_sub(data.len());
+        if strict && n > room {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "worker output exceeds result limit"));
+        }
+        data.extend_from_slice(&buf[..n.min(room)]);
+    }
+}
+
+async fn collect_child(child: &mut tokio::process::Child, input: &[u8]) -> std::io::Result<std::process::Output> {
+    let mut stdin = child.stdin.take().ok_or_else(|| std::io::Error::other("missing worker stdin"))?;
+    let stdout = child.stdout.take().ok_or_else(|| std::io::Error::other("missing worker stdout"))?;
+    let stderr = child.stderr.take().ok_or_else(|| std::io::Error::other("missing worker stderr"))?;
+    let write = async move {
+        stdin.write_all(input).await?;
+        stdin.shutdown().await
+    };
+    // Drive all pipes and the wait concurrently; a child may write before reading.
+    let (status, (), stdout, stderr) = tokio::try_join!(
+        child.wait(), write, read_bounded(stdout, MAX_RESULT_BYTES, true), read_bounded(stderr, 4096, false)
+    )?;
+    Ok(std::process::Output { status, stdout, stderr })
+}
+
+fn receipt_deadline(job: &Job, request_started: Instant) -> Option<Instant> {
+    let until = job.lease_until?;
+    if until.0 > job.expires_at.0 { return None; }
+    let duration = until.0.checked_sub(job.updated_at.0)?;
+    if duration == 0 || duration > MAX_LEASE_MS { return None; }
+    // A round trip consumes lease time; never start the clock at response receipt.
+    request_started.checked_add(Duration::from_millis(duration))
+}
+
+async fn keep_lease<C: Ctl>(ctl: &C, job: &Job, worker: &str, lease_ms: u64, mut deadline: Instant) -> &'static str {
+    let mut until = job.lease_until;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining <= Duration::from_millis(30) { return "租约已到期或无法确认续期"; }
+        tokio::time::sleep(remaining / 3).await;
+        let started = Instant::now();
+        let budget = deadline.saturating_duration_since(started) / 2;
+        if budget <= Duration::from_millis(10) { return "租约已到期或无法确认续期"; }
+        let reply = tokio::time::timeout(budget.min(Duration::from_secs(5)), call(ctl, CtlRequest::JobRenewV2 {
+            job_id: job.id.clone(), worker: worker.to_owned(), attempt: job.attempts, lease_ms,
+        })).await;
+        let Ok(Ok(CtlResponse::Job(renewed))) = reply else { return "续期未获确认"; };
+        if renewed.id != job.id || renewed.capability != job.capability
+            || renewed.attempts != job.attempts || renewed.worker.as_deref() != Some(worker)
+            || renewed.status != JobStatus::Running || renewed.expires_at != job.expires_at
+            || renewed.lease_until.is_none() || renewed.lease_until < until
+        {
+            return "续期回执不匹配";
+        }
+        if renewed.lease_until == until {
+            // No-op renewal does not reset local time. At the TTL limit the
+            // current deadline is final, no additional heartbeats needed.
+            if renewed.lease_until == Some(renewed.expires_at) {
+                tokio::time::sleep_until(deadline).await;
+                return "任务有效期已到期";
+            }
+        } else {
+            let Some(next) = receipt_deadline(&renewed, started) else { return "续期时间无效"; };
+            deadline = next;
+            until = renewed.lease_until;
+        }
+    }
+}
+
 pub async fn run<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &JobCmd, ctl: &C, stdin: &mut R, sink: &mut K) -> i32 {
     match cmd {
         JobCmd::Submit { target, input, input_file, idempotency_key, ttl, wait, poll_interval, json } => {
@@ -358,8 +434,21 @@ pub async fn run<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &JobCmd, ctl: &C, s
             let Some(lease_ms) = parse_ttl(lease) else {
                 return fail(sink, EXIT_USAGE, "usage", &format!("--lease 的格式应为 数字加单位（s、m、h、d），例如 60s：{lease}"));
             };
+            let lease_ms = if lease_ms == 0 { DEFAULT_LEASE_MS } else { lease_ms };
+            if !(MIN_LEASE_MS..=MAX_LEASE_MS).contains(&lease_ms) {
+                return fail(sink, EXIT_USAGE, "usage", "租约超出允许范围");
+            }
             loop {
-                let claim = call(ctl, CtlRequest::JobClaimV2 { capability: capability.clone(), worker: worker.clone(), lease_ms }).await;
+                let claim_started = Instant::now();
+                // V3 is the compatibility handshake: unsupported daemons cannot
+                // acquire the job, and the worker never downgrades to V2.
+                let claim = match tokio::time::timeout(
+                    Duration::from_millis(lease_ms / 2).min(Duration::from_secs(5)),
+                    call(ctl, CtlRequest::JobClaimV3 { capability: capability.clone(), worker: worker.clone(), lease_ms })
+                ).await {
+                    Ok(result) => result,
+                    Err(_) => return fail(sink, EXIT_INTERNAL, "outcome_unknown", "领取回执超时；不启动命令"),
+                };
                 let job = match claim {
                     Ok(CtlResponse::Job(job)) => job,
                     Ok(CtlResponse::Ok) => {
@@ -382,6 +471,12 @@ pub async fn run<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &JobCmd, ctl: &C, s
                 {
                     return fail(sink, EXIT_INTERNAL, "invalid_claim", "领取回执不匹配；不启动命令");
                 }
+                let Some(deadline) = receipt_deadline(&job, claim_started) else {
+                    return fail(sink, EXIT_INTERNAL, "invalid_claim", "领取租约无效；不启动命令");
+                };
+                if deadline <= Instant::now() {
+                    return fail(sink, EXIT_INTERNAL, "outcome_unknown", "领取租约已经到期；不启动命令");
+                }
                 sink.out(format!("领取任务 {}\n", job.id).as_bytes());
                 let mut child = match tokio::process::Command::new(&command[0])
                     .args(&command[1..])
@@ -390,6 +485,7 @@ pub async fn run<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &JobCmd, ctl: &C, s
                     .stdin(std::process::Stdio::piped())
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::piped())
+                    .kill_on_drop(true)
                     .spawn()
                 {
                     Ok(c) => c,
@@ -409,13 +505,17 @@ pub async fn run<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &JobCmd, ctl: &C, s
                         continue;
                     }
                 };
-                if let Some(mut stdin_pipe) = child.stdin.take() {
-                    let _ = stdin_pipe.write_all(&job.input).await;
-                    let _ = stdin_pipe.shutdown().await;
-                }
-                let output = match child.wait_with_output().await {
+                let execution = tokio::select! {
+                    output = collect_child(&mut child, &job.input) => output,
+                    reason = keep_lease(ctl, &job, worker, lease_ms, deadline) => {
+                        // kill-on-drop is best effort; a child may have effects.
+                        return fail(sink, EXIT_INTERNAL, "outcome_unknown", reason);
+                    }
+                };
+                let output = match execution {
                     Ok(o) => o,
                     Err(e) => {
+                        let _ = child.start_kill();
                         let reply = call(ctl, CtlRequest::JobFailV2 {
                             job_id: job.id.clone(), worker: worker.clone(), attempt: job.attempts,
                             code: "outcome_unknown".into(), message: e.to_string(), retryable: false,
@@ -470,7 +570,7 @@ mod fenced_worker_tests {
     // covers: R261
     use super::*;
     use crate::Captured;
-    use nexus_core_proto::{job::{JobError, DEFAULT_TTL_MS, DEFAULT_LEASE_MS}, Timestamp};
+    use nexus_core_proto::{job::{JobError, DEFAULT_TTL_MS}, Timestamp};
     use nexus_runtime::CtlClient;
     use std::{cell::RefCell, collections::VecDeque, io};
     use tokio::sync::mpsc;
@@ -523,7 +623,7 @@ mod fenced_worker_tests {
         assert_ne!(code, 0);
         assert!(String::from_utf8_lossy(&sink.stderr).contains("invalid_claim"));
         assert_eq!(requests.len(), 1);
-        assert!(matches!(&requests[0], CtlRequest::JobClaimV2 { .. }));
+        assert!(matches!(&requests[0], CtlRequest::JobClaimV3 { .. }));
     }
 
     #[tokio::test]
@@ -545,6 +645,25 @@ mod fenced_worker_tests {
         assert_ne!(code, 0);
         assert!(String::from_utf8_lossy(&sink.stderr).contains("outcome_unknown"));
         assert_eq!(requests.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn child_io_is_concurrent_and_rejects_oversized_stdout() {
+        let mut child = tokio::process::Command::new("sh")
+            .args(["-c", "head -c 131072 /dev/zero; cat >/dev/null; printf done"])
+            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+        let output = tokio::time::timeout(Duration::from_secs(5), collect_child(&mut child, &vec![b'x'; 131072]))
+            .await.unwrap().unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), 131076);
+        assert!(output.stdout.ends_with(b"done"));
+        let mut child = tokio::process::Command::new("sh")
+            .args(["-c", "head -c 262145 /dev/zero"])
+            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), collect_child(&mut child, &[])).await.unwrap();
+        assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::InvalidData));
     }
 
     #[tokio::test]

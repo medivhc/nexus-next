@@ -222,7 +222,13 @@ public final class WorkspaceDownloadActivity extends Activity {
                 || !Files.isDirectory(expected, LinkOption.NOFOLLOW_LINKS)) {
             return WorkspaceDownloadJob.Result.failed("下载回执与当前任务不一致");
         }
-        return WorkspaceDownloadJob.Result.success(receipt.getLong("files"), receipt.getLong("bytes"));
+        try {
+            return WorkspaceDownloadJob.Result.successWithPayload(receipt.getLong("files"), receipt.getLong("bytes"),
+                    receipt.has("reused_payload_bytes"), receipt.opt("reused_payload_bytes"),
+                    receipt.has("materialized_payload_bytes"), receipt.opt("materialized_payload_bytes"));
+        } catch (IllegalArgumentException invalid) {
+            return WorkspaceDownloadJob.Result.failed("下载回执的内容字节统计无效");
+        }
     }
 
     private void render() {
@@ -255,7 +261,7 @@ public final class WorkspaceDownloadActivity extends Activity {
         case SUCCEEDED:
             state.setText("下载完成");
             detail.setText(pinned + "\n已校验 " + job.result.files + " 个文件，"
-                    + job.result.bytes + " 字节。已写入应用私有存储。");
+                    + job.result.bytes + " 字节。已写入应用私有存储。" + job.result.payloadSummary());
             break;
         default:
             state.setText("下载失败");
