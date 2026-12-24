@@ -132,8 +132,22 @@ def main():
             except subprocess.TimeoutExpired:
                 origin.kill()
                 origin.wait()
+        cleanup_errors = []
         for name in reversed(created):
-            run("ip", "netns", "del", name)
+            try:
+                run("ip", "netns", "del", name)
+            except (subprocess.SubprocessError, OSError) as exc:
+                cleanup_errors.append(f"{name}: {exc}")
+        try:
+            existing = {line.split()[0] for line in run("ip", "netns", "list").splitlines() if line.split()}
+            remaining = existing.intersection(created)
+            if remaining:
+                cleanup_errors.append(f"owned namespaces remain: {sorted(remaining)}")
+        except (subprocess.SubprocessError, OSError) as exc:
+            cleanup_errors.append(f"cleanup verification failed: {exc}")
+        if cleanup_errors:
+            raise RuntimeError("; ".join(cleanup_errors))
+        print("PASS: all owned network namespaces removed and absent", flush=True)
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--server"]:

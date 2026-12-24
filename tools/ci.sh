@@ -73,6 +73,8 @@ step "L3 多路径"               $SUDO python3 tools/multipath_check.py
 # HTTP path-binding proof: test-only, do not confuse with Nexus delivery support.
 if [ "$(uname -s)" = Linux ] && { [ "$(id -u)" = 0 ] || [ -n "$SUDO" ]; }; then
   step "HTTP 显式网卡绑定实验" $SUDO python3 tools/drive_http_bound_paths.py
+  # Synthetic fixture evidence only; no private traffic or credentials.
+  cat /tmp/nexus-ci.log
 else
   echo "跳过 HTTP 显式网卡绑定实验：需要 Linux root/CAP_NET_ADMIN（未验证）"
 fi
