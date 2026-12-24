@@ -117,7 +117,7 @@ pub enum DriveCmd {
         /// JSON 文件：按快照相对路径列出可选的 HTTP 或 Workspace 来源
         #[arg(long)]
         sources: Option<std::path::PathBuf>,
-        /// 仅对不超过 16 MiB 的相邻 HTTP 候选，最多两路竞速
+        /// 仅对不超过 16 MiB 的相邻 HTTP 候选，首路连续 3 秒无数据时最多两路竞速
         #[arg(long)]
         race: bool,
         #[arg(long)]

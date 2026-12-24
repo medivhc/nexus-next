@@ -201,12 +201,20 @@ fn opt_in_http_race_cancels_loser_and_rejects_bad_content() {
                     }
                     requests_tx.send(name.clone()).unwrap();
                     let mut stream = stream.into_inner();
+                    if name == "/steady" {
+                        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nn").await.unwrap();
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        stream.write_all(b"e").await.unwrap();
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        stream.write_all(b"w").await.unwrap();
+                        return;
+                    }
                     if name == "/hold" {
                         // No response completion until the client cancels.
                         stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nn").await.unwrap();
                         slow_seen.notify_one();
                         let mut byte = [0u8; 1];
-                        let result = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut byte)).await;
+                        let result = tokio::time::timeout(Duration::from_secs(15), stream.read(&mut byte)).await;
                         let cancelled = matches!(&result, Ok(Ok(0)))
                             || matches!(&result, Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionReset);
                         if cancelled { close_seen.notify_one(); }
@@ -245,6 +253,15 @@ fn opt_in_http_race_cancels_loser_and_rejects_bad_content() {
         seen.sort();
         assert_eq!(seen, vec!["/hold", "/tail", "/winner"]);
         assert!(requests.try_recv().is_err());
+
+        // Actual body progress spans longer than the startup grace period but
+        // never stalls for that duration. Do not contact the alternate mirror.
+        let output = dir.path().join("steady");
+        write_sources(&sources, json!({"file":[http("steady"), http("must-not-reach")]}));
+        w.cli_ok("laptop", &["drive", "deliver", "work:/", &deliver(&output), "--at", pin, "--sources", sources.to_str().unwrap(), "--race"]).await;
+        assert_eq!(fs::read(output.join("file")).unwrap(), b"new");
+        assert_eq!(requests.try_recv().unwrap(), "/steady");
+        assert!(requests.try_recv().is_err(), "steady progress must not duplicate a download");
 
         let output = dir.path().join("verified");
         write_sources(&sources, json!({"file":[http("bad"), http("bad"), http("good")]}));
