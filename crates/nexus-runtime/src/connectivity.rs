@@ -9,8 +9,8 @@ use nexus_core_proto::connectivity::{
 };
 use nexus_wire::connectivity::{
     ConnectivityCtl, ConnectivityCtlResponse, ConnectivityDiagnostics, ConnectivityEvent, ConnectivityRequest,
-    ConnectivityResponse, MemberRelayAdmission, PeerConnectivity, ProbeReport, ProbeStep, ReachabilityView, RelayAddSpec, RelayStatusInfo,
-    RendezvousAddSpec, RendezvousStatusInfo, TransitReport, TransitSessionInfo,
+    ConnectivityResponse, MemberRelayAdmission, PeerConnectivity, ProbeReport, ProbeStep, PublicRelayFallbackStatus,
+    ReachabilityView, RelayAddSpec, RelayStatusInfo, RendezvousAddSpec, RendezvousStatusInfo, TransitReport, TransitSessionInfo,
 };
 use std::collections::{BTreeSet, HashSet, VecDeque};
 
@@ -705,7 +705,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 Some("relay"),
                 Some(url.clone()),
                 "unexpected",
-                Some("当前 home 是公共后备中继，不在下发的自有中继池里；请检查私有中继健康或连接配置下发".into()),
+                Some("自建中继全部不可用，公共后备接管（公共后备档低于自有候选；自有恢复后新路径回自有优先档）".into()),
             );
         }
         for url in old_unexpected_relay.difference(&unexpected_relay) {
@@ -1503,6 +1503,69 @@ impl<T: Transport, S: System> Node<T, S> {
         }
     }
 
+    fn public_relay_fallback_status(&self) -> PublicRelayFallbackStatus {
+        let enabled = self.transport.public_relay_fallback_enabled();
+        let configured: Vec<String> = self.transport.public_relay_fallback_urls();
+        let relays = self.relay_status_list();
+        let own: Vec<&RelayStatusInfo> = relays
+            .iter()
+            .filter(|r| r.dialable && r.source != "public")
+            .collect();
+        let public: Vec<&RelayStatusInfo> = relays
+            .iter()
+            .filter(|r| r.dialable && r.source == "public")
+            .collect();
+        let own_all_failed = !own.is_empty() && own.iter().all(|r| !r.connected && r.last_error.is_some());
+        let active_public: Vec<String> = public.iter().filter(|r| r.connected).map(|r| r.url.clone()).collect();
+        let public_took_over = own_all_failed && !active_public.is_empty();
+        let all_unavailable = !relays.is_empty()
+            && relays
+                .iter()
+                .filter(|r| r.dialable)
+                .all(|r| !r.connected && r.last_error.is_some());
+        let public_count = if configured.is_empty() { public.len() } else { configured.len() };
+        let notice = if !enabled && own.is_empty() && public.is_empty() {
+            nexus_core_proto::connectivity::relay_fallback_notice(false, false, 0, "cli", false, false, false)
+        } else if !enabled && own.is_empty() && !public.is_empty() {
+            // 关闭开关只停自动注入，不抹掉显式 default / 显式公共 URL。
+            format!(
+                "公共后备中继已关闭：显式指定的公共中继仍生效（当前 {} 个公共中继候选）。",
+                public.len()
+            )
+        } else if !enabled {
+            nexus_core_proto::connectivity::relay_fallback_notice(
+                false,
+                !own.is_empty(),
+                public_count,
+                "cli",
+                own_all_failed,
+                public_took_over,
+                all_unavailable,
+            )
+        } else {
+            nexus_core_proto::connectivity::relay_fallback_notice(
+                true,
+                !own.is_empty(),
+                public_count,
+                "cli",
+                own_all_failed,
+                public_took_over,
+                all_unavailable,
+            )
+        };
+        PublicRelayFallbackStatus {
+            enabled,
+            public_urls: public_count,
+            configured_public_urls: configured,
+            active_public_urls: active_public,
+            own_candidates: own.len(),
+            own_all_failed,
+            public_took_over,
+            all_unavailable,
+            notice,
+        }
+    }
+
     fn transit_report(&self) -> TransitReport {
         let cfg = self.connectivity_config();
         let st = self.connectivity.borrow();
@@ -1558,7 +1621,7 @@ impl<T: Transport, S: System> Node<T, S> {
                     scope: c.scope,
                     insecure: c.insecure,
                     priority: c.priority,
-                    source: "config".into(),
+                    source: if rt.is_some_and(|r| r.fallback) { "public".into() } else { "config".into() },
                     served_by: c.served_by.map(name),
                     dialable: excluded.is_none(),
                     excluded,
@@ -1759,6 +1822,7 @@ impl<T: Transport, S: System> Node<T, S> {
             }
             ConnectivityCtl::RelayList => ok(ConnectivityCtlResponse::Relays(self.relay_status_list())),
             ConnectivityCtl::MemberRelayStatus => ok(ConnectivityCtlResponse::MemberRelay(self.transport.member_relay_admission())),
+            ConnectivityCtl::PublicRelayFallbackStatus => ok(ConnectivityCtlResponse::PublicRelayFallback(self.public_relay_fallback_status())),
             ConnectivityCtl::RelayProbe { target } => {
                 let cfg = self.connectivity_config();
                 let cand = cfg.as_ref().and_then(|c| c.relay(&target).cloned());

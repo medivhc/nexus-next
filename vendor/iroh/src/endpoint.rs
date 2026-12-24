@@ -146,6 +146,7 @@ pub struct Builder {
     max_tls_tickets: usize,
     hooks: EndpointHooksList,
     path_selector: Arc<dyn PathSelector>,
+    nexus_own_relays: Arc<std::sync::RwLock<std::collections::HashSet<iroh_base::RelayUrl>>>,
     portmapper_config: PortmapperConfig,
     net_report_config: NetReportConfig,
     crypto_provider: Option<Arc<rustls::crypto::CryptoProvider>>,
@@ -191,6 +192,9 @@ impl Builder {
 
     /// Creates an empty builder with no address lookup services, and [`RelayMode::Disabled`].
     pub fn empty() -> Self {
+        let nexus_own_relays: Arc<
+            std::sync::RwLock<std::collections::HashSet<iroh_base::RelayUrl>>,
+        > = Arc::new(std::sync::RwLock::new(std::collections::HashSet::new()));
         let transports = vec![
             #[cfg(not(wasm_browser))]
             TransportConfig::default_ipv4(),
@@ -213,7 +217,10 @@ impl Builder {
             max_tls_tickets: DEFAULT_MAX_TLS_TICKETS,
             transports,
             hooks: Default::default(),
-            path_selector: Arc::new(BiasedRttPathSelector::default()),
+            path_selector: Arc::new(BiasedRttPathSelector::nexus_with_own_relays(
+                nexus_own_relays.clone(),
+            )),
+            nexus_own_relays,
             portmapper_config: Default::default(),
             net_report_config: Default::default(),
             crypto_provider: None,
@@ -280,6 +287,7 @@ impl Builder {
             metrics,
             hooks: self.hooks,
             path_selector: self.path_selector,
+            nexus_own_relays: self.nexus_own_relays,
             portmapper_config: self.portmapper_config,
             net_report_config: self.net_report_config,
             static_config,
@@ -1439,6 +1447,12 @@ impl Endpoint {
         self.inner.nexus_set_home_degraded(degraded);
     }
 
+
+    /// NEXUS (R291): mark which relay URLs are own candidates (public fallback
+    /// relays stay a strictly lower priority tier for new/selected paths).
+    pub fn nexus_set_own_relays(&self, relays: Vec<RelayUrl>) {
+        BiasedRttPathSelector::nexus_set_own_relays(&self.inner.nexus_own_relays, relays);
+    }
 
     /// Returns a [`Watcher`] for any net report runs from this [`Endpoint`].
     ///

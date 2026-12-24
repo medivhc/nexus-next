@@ -1,4 +1,4 @@
-use nexus_cli::daemon::{self, parse_tun_net, transport_config};
+use nexus_cli::daemon::{self, parse_tun_net, transport_config_with_public_fallback};
 use nexus_cli::{load_agent, parse, run_client, ssh, ssh_args, ssh_fail, Cli, Cmd, RouteCmd, Sink, EXIT_INTERNAL, EXIT_USAGE};
 use nexus_fabric_iroh::Relay;
 use std::io::{self, IsTerminal, Write};
@@ -67,7 +67,7 @@ fn main() {
         match &cli.cmd {
             Cmd::Daemon {
                 action: _,
-                name, local_only, preflight, job_admission_budget, relay, relay_only, egress_proxy, allow_virtual_direct, no_discovery, rendezvous, serve_relay, relay_bind, transit_udp, transit_udp_public, gateway,
+                name, local_only, preflight, job_admission_budget, relay, relay_only, public_relay_fallback, egress_proxy, allow_virtual_direct, no_discovery, rendezvous, serve_relay, relay_bind, transit_udp, transit_udp_public, gateway,
                 no_scheduling, agent_socket, proxy, tun, tun_net, host_group, anchor: anchor_args,
                 #[cfg(target_os = "linux")]
                 managed_services,
@@ -119,7 +119,17 @@ fn main() {
                     },
                 };
                 let agent_socket = agent_socket.clone().unwrap_or_else(|| data_dir.join("agent.sock"));
-                let mut config = match transport_config(*local_only, relay, *no_discovery) {
+                let public_fallback = match daemon::resolve_public_relay_fallback(
+                    public_relay_fallback.as_deref(),
+                    std::env::var("NEXUS_PUBLIC_RELAY_FALLBACK").ok().as_deref(),
+                ) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        Terminal.err(format!("{}\n", serde_json::json!({ "error": "invalid_input", "message": msg })).as_bytes());
+                        return nexus_cli::EXIT_INVALID_INPUT;
+                    }
+                };
+                let mut config = match transport_config_with_public_fallback(*local_only, relay, *no_discovery, public_fallback, None) {
                     Ok(c) => c,
                     Err(msg) => {
                         Terminal.err(format!("{}\n", serde_json::json!({ "error": "invalid_input", "message": msg })).as_bytes());

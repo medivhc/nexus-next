@@ -710,3 +710,104 @@ async fn relay_pool_shared_keeps_all_relays_connected_and_survives_one_exit() {
         })
         .await;
 }
+
+// covers: R291 F291-1
+#[tokio::test(flavor = "current_thread")]
+async fn public_relay_fallback_takes_over_when_own_relay_exits() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (own, own_url) = local_relay().await;
+            let (_fb1, fb1_url) = local_relay().await;
+            let (_fb2, fb2_url) = local_relay().await;
+            let make = |seed: u8| {
+                let own_url = own_url.clone();
+                let fallback = vec![fb1_url.clone(), fb2_url.clone()];
+                async move {
+                    IrohTransport::bind(
+                        [seed; 32],
+                        Config {
+                            relay: Relay::Pool(vec![own_url]),
+                            discovery: false,
+                            bind: None,
+                            direct: false,
+                            scheduling: true,
+                            rendezvous: None,
+                            allow_virtual_direct: false,
+                            keepalive: None,
+                            public_relay_fallback: true,
+                            public_relay_urls: Some(fallback),
+                            egress_proxy: nexus_fabric_iroh::EgressProxy::Off,
+                        },
+                    )
+                    .await
+                    .unwrap()
+                }
+            };
+            let nodes = [
+                std::rc::Rc::new(make(31).await),
+                std::rc::Rc::new(make(32).await),
+                std::rc::Rc::new(make(33).await),
+            ];
+            let ids: Vec<NodeId> = nodes.iter().map(|t| t.node_id()).collect();
+            for i in 0..nodes.len() {
+                for j in 0..nodes.len() {
+                    if i != j {
+                        nodes[i].add_hint(ids[j], &nodes[j].local_hint());
+                    }
+                }
+            }
+            for t in &nodes {
+                spawn_echo(t.clone());
+            }
+            for t in &nodes {
+                tokio::time::timeout(Duration::from_secs(12), async {
+                    loop {
+                        let rt = t.relay_runtime();
+                        let own_ok = rt.iter().any(|r| r.url.trim_end_matches('/') == own_url.trim_end_matches('/') && r.connected);
+                        let fb_ok = [&fb1_url, &fb2_url].iter().all(|u| {
+                            rt.iter().any(|r| r.url.trim_end_matches('/') == u.trim_end_matches('/') && r.connected)
+                        });
+                        if own_ok && fb_ok {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                })
+                .await
+                .expect("公共后备与自有中继均应保持连接");
+            }
+            for i in 0..nodes.len() {
+                for j in 0..nodes.len() {
+                    if i != j {
+                        echo_within(&nodes[i], ids[j], Duration::from_secs(8)).await;
+                    }
+                }
+            }
+            // 自有中继退出：公共后备立即接管，不出现零已连接中继，10 秒内两两仍通。
+            own.shutdown().await.unwrap();
+            for t in &nodes {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        let rt = t.relay_runtime();
+                        let fb_connected = [&fb1_url, &fb2_url].iter().filter(|u| {
+                            rt.iter().any(|r| r.url.trim_end_matches('/') == u.trim_end_matches('/') && r.connected)
+                        }).count();
+                        if fb_connected == 2 && rt.iter().any(|r| r.connected) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                })
+                .await
+                .expect("自有中继全部失效后公共后备应在 10 秒内接管且无零中继窗口");
+            }
+            for i in 0..nodes.len() {
+                for j in 0..nodes.len() {
+                    if i != j {
+                        echo_within(&nodes[i], ids[j], Duration::from_secs(10)).await;
+                    }
+                }
+            }
+        })
+        .await;
+}

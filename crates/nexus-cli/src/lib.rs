@@ -152,6 +152,10 @@ pub enum Cmd {
         /// 只经中继通信，不打开 UDP 直连套接字（适用于禁用 UDP 的沙箱或受限网络）
         #[arg(long)]
         relay_only: bool,
+        /// 公共中继默认作为共享池后备（R291）：on（默认）自动注入 4 个公共地区地址；
+        /// off 仅关闭自动注入，不改变显式 default/公共 URL/disabled 语义。非法值报 invalid_input。
+        #[arg(long = "public-relay-fallback", value_name = "on|off")]
+        public_relay_fallback: Option<String>,
         /// 出站代理（R197）：节点全部出站连接（中继、碰头、发现服务、推送）共用一个 HTTP CONNECT 代理。
         /// env 读 http_proxy/https_proxy 环境变量；off 显式直连；也可直接给 http://[user:pass@]host:port。
         /// 不给时直连（旧开关 NEXUS_RELAY_PROXY_FROM_ENV=1 仍等价于 env）。给了就必须经代理，

@@ -79,6 +79,8 @@ pub enum ConnectivityCtl {
     JoinVia { via: String },
     /// 本机成员中继的准入统计（R266，F6③）：`relay ls` 的补充。
     MemberRelayStatus,
+    /// R291：公共中继后备开关与当前参与情况的诊断补充（仅 CLI/doctor 使用）。
+    PublicRelayFallbackStatus,
 }
 
 /// 命令行给出的转接服务授权：设备用名字。
@@ -126,6 +128,22 @@ pub enum ConnectivityCtlResponse {
     GatewayTicket { ticket: String, enabled: bool, name: String },
     /// 本机成员中继准入统计（R266）。
     MemberRelay(MemberRelayAdmission),
+    /// R291：公共中继后备状态与统一告知文案。
+    PublicRelayFallback(PublicRelayFallbackStatus),
+}
+
+/// R291：公共后备中继诊断（开关、公共 URL 数与原因；文案与 Android/CLI 同源）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicRelayFallbackStatus {
+    pub enabled: bool,
+    pub public_urls: usize,
+    pub configured_public_urls: Vec<String>,
+    pub active_public_urls: Vec<String>,
+    pub own_candidates: usize,
+    pub own_all_failed: bool,
+    pub public_took_over: bool,
+    pub all_unavailable: bool,
+    pub notice: String,
 }
 
 /// 一个探测步骤（TCP/TLS 握手、中继分配、真实转发、发布、查询）。

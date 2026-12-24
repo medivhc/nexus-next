@@ -5,7 +5,8 @@
 //! selector is provided.
 
 use std::{
-    sync::{Arc, Mutex},
+    collections::HashSet,
+    sync::{Arc, Mutex, RwLock},
     time::Duration,
 };
 
@@ -36,6 +37,9 @@ const NEXUS_UDP_TRANSIT_RTT_PENALTY: Duration = Duration::from_millis(10);
 /// NEXUS (R252): 同层切换的最小驻留时间。切到一条路径后，驻留期内不再因
 /// 一般性的 RTT 差异切走，避免抖动下来回跳；逃逸条件见 `select`。
 const NEXUS_SWITCH_DWELL: Duration = Duration::from_secs(10);
+/// NEXUS (R291): 公共后备中继相对自建候选的 RTT 惩罚：只要自有路径可用，
+/// 不因公共延迟更低而把新数据路径切到公共后备（自有全部失败时由 assist/standby 接管）。
+const NEXUS_PUBLIC_RELAY_PENALTY: Duration = Duration::from_secs(60);
 
 /// NEXUS (R252): 严重劣化逃逸：当前路径 biased RTT 比全场最优差 ≥100ms 且
 /// ≥1.5 倍、或差 ≥50ms 且 ≥2 倍时，不等驻留与层级、立即切换（转接节点
@@ -125,6 +129,8 @@ impl TransportBias {
 #[derive(Debug, Clone)]
 pub(crate) struct BiasedRttPathSelector {
     biases: Arc<FxHashMap<AddrKind, TransportBias>>,
+    /// NEXUS (R291): 本端点当前活跃的自有中继 URL 集合；不为空时其它中继视为公共后备。
+    nexus_own_relays: Arc<RwLock<HashSet<iroh_base::RelayUrl>>>,
     /// NEXUS (R252): when each path was last switched to, for the dwell check.
     /// Keyed by the path tuple itself: distinct remotes have distinct tuples, and a
     /// rare tuple reuse only delays an optimization switch, never a fallback.
@@ -153,12 +159,22 @@ impl Default for BiasedRttPathSelector {
         );
         Self {
             biases: Arc::new(map),
+            nexus_own_relays: Arc::new(RwLock::new(HashSet::new())),
             switched_at: Arc::new(Mutex::new(FxHashMap::default())),
         }
     }
 }
 
 impl BiasedRttPathSelector {
+    /// NEXUS (R291): construct with a shared own-relay set handle.
+    pub(crate) fn nexus_with_own_relays(
+        own_relays: Arc<RwLock<HashSet<iroh_base::RelayUrl>>>,
+    ) -> Self {
+        let mut this = Self::default();
+        this.nexus_own_relays = own_relays;
+        this
+    }
+
     /// Returns a new selector with the given bias added or updated for `kind`.
     #[cfg(all(test, feature = "unstable-custom-transports"))]
     pub(crate) fn with_bias(self, kind: AddrKind, bias: TransportBias) -> Self {
@@ -166,6 +182,7 @@ impl BiasedRttPathSelector {
         map.insert(kind, bias);
         Self {
             biases: Arc::new(map),
+            nexus_own_relays: self.nexus_own_relays,
             switched_at: self.switched_at,
         }
     }
@@ -181,8 +198,23 @@ impl BiasedRttPathSelector {
     /// Computes the sort key for a path: lower is better.
     fn sort_key(&self, addr: &FourTuple, rtt: Duration) -> (TransportType, i128) {
         let bias = self.bias_for(addr);
-        let biased_rtt = (rtt.as_nanos() as i128).saturating_add(bias.rtt_bias);
+        let mut biased_rtt = (rtt.as_nanos() as i128).saturating_add(bias.rtt_bias);
+        if let FourTuple::Relay { url, .. } = addr {
+            let own = self.nexus_own_relays.read().unwrap_or_else(|e| e.into_inner());
+            if !own.is_empty() && !own.contains(url) {
+                biased_rtt = biased_rtt
+                    .saturating_add(NEXUS_PUBLIC_RELAY_PENALTY.as_nanos() as i128);
+            }
+        }
         (bias.transport_type, biased_rtt)
+    }
+
+    /// NEXUS (R291): update the own relay set used to keep public fallback lower priority.
+    pub(crate) fn nexus_set_own_relays(
+        own_relays: &Arc<RwLock<HashSet<iroh_base::RelayUrl>>>,
+        relays: Vec<iroh_base::RelayUrl>,
+    ) {
+        *own_relays.write().unwrap_or_else(|e| e.into_inner()) = relays.into_iter().collect();
     }
 }
 

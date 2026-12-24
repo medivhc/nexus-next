@@ -1187,6 +1187,15 @@ pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>
         };
         if pin_changed {
             ep.nexus_set_pool_relays(desired_pin.clone()).await;
+            let own: Vec<RelayUrl> = {
+                let h = health.lock().unwrap_or_else(|e| e.into_inner());
+                h.configured
+                    .iter()
+                    .map(|(u, _)| u.clone())
+                    .filter(|u| !h.quarantined.contains_key(u))
+                    .collect()
+            };
+            ep.nexus_set_own_relays(own);
             health.lock().unwrap_or_else(|e| e.into_inner()).pool_pinned = desired_pin.clone();
         }
         let now = Instant::now();
@@ -1245,8 +1254,8 @@ pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>
             }
             let stale: Vec<RelayUrl> = h.path_rx.keys().filter(|u| !selected_now.contains(*u)).cloned().collect();
             for url in stale {
+                // 保留疑似黑洞标签直到该中继恢复/被隔离清除，避免切走后因陈旧低 RTT 又切回黑洞路径。
                 h.path_rx.remove(&url);
-                h.blackhole_evidence.remove(&url);
             }
             monitored.retain(|url| h.is_candidate(url) && !h.quarantined.contains_key(url));
             prune_health(&mut h);
@@ -1957,7 +1966,7 @@ mod pool_selection_tests {
         format!("https://relay-{i:02}.example").parse().unwrap()
     }
 
-    // covers: R288 F288-1, F288-3
+    // covers: R288 F288-1, F288-3, R291 F291-1, F291-3
     #[test]
     fn pool_selection_is_deterministic_capped_and_reserves_public_fallback() {
         let config: Vec<(RelayUrl, u8)> = (0..20).map(|i| (url(i), (i % 5) as u8)).collect();

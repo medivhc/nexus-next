@@ -263,6 +263,15 @@ pub(crate) async fn run<C: Ctl, K: Sink>(op: Op<'_>, json_out: bool, ctl: &C, si
     } else {
         None
     };
+    // R291：relay ls 同时读公共后备开关/告知文案；老常驻程序不支持时从候选列表近似推导。
+    let fallback_status = if matches!(&r, ConnectivityCtlResponse::Relays(_)) {
+        match call(ctl, CtlRequest::Connectivity(ConnectivityCtl::PublicRelayFallbackStatus)).await {
+            Ok(CtlResponse::Connectivity(ConnectivityCtlResponse::PublicRelayFallback(st))) => Some(st),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let failed_probe = matches!(&r, ConnectivityCtlResponse::Probe(p) if !p.ok);
     let loopback_notice = match &r {
         ConnectivityCtlResponse::Relays(list) => loopback_home_notice(list),
@@ -280,12 +289,37 @@ pub(crate) async fn run<C: Ctl, K: Sink>(op: Op<'_>, json_out: bool, ctl: &C, si
         }
         if matches!(&r, ConnectivityCtlResponse::Relays(_)) {
             attach_loopback_notice(&mut v, &loopback_notice);
+            let enabled = fallback_status
+                .as_ref()
+                .map(|st| st.enabled)
+                .unwrap_or(true);
+            if let Value::Object(map) = &mut v {
+                map.insert("public_relay_fallback".into(), json!(if enabled { "on" } else { "off" }));
+                if let Some(st) = &fallback_status {
+                    map.insert("public_relay_fallback_notice".into(), json!(st.notice));
+                    map.insert("public_relay_fallback_urls".into(), json!(st.public_urls));
+                }
+            }
         }
         sink.out(format!("{v}\n").as_bytes());
     } else {
         let mut text = human(&r);
         if let Some(line) = member_relay.as_ref().and_then(relay_admission_line) {
             text.push_str(&line);
+        }
+        if let ConnectivityCtlResponse::Relays(list) = &r {
+            if let Some(st) = &fallback_status {
+                text.push_str(&format!(
+                    "公共中继后备：{}（{} 个公共 URL，已连接 {} 个）\n{}\n",
+                    if st.enabled { "on" } else { "off" },
+                    st.public_urls,
+                    st.active_public_urls.len(),
+                    st.notice
+                ));
+            } else {
+                let (enabled, notice) = fallback_notice_from_relays(list);
+                text.push_str(&format!("公共中继后备：{}\n{}\n", if enabled { "on" } else { "off" }, notice));
+            }
         }
         sink.out(text.as_bytes());
     }
@@ -349,6 +383,8 @@ fn diagnostics_text(d: &ConnectivityDiagnostics) -> String {
         };
         out.push_str(&format!("  {} {} 来源={} 优先级={} 状态={}{}\n", r.id, r.url, r.source, r.priority, state, r.last_error.as_ref().map(|e| format!(" 最近错误：{e}")).unwrap_or_default()));
     }
+    let (fallback_on, notice) = fallback_notice_from_relays(&d.relays);
+    out.push_str(&format!("公共中继后备：{}\n{}\n", if fallback_on { "on" } else { "off" }, notice));
     out.push_str("碰头服务：\n");
     for r in &d.rendezvous {
         out.push_str(&format!("  {} {}{}\n", r.id, r.url, r.last_error.as_ref().map(|e| format!(" 最近失败：{e}")).unwrap_or_default()));
@@ -377,6 +413,30 @@ fn diagnostics_text(d: &ConnectivityDiagnostics) -> String {
         out.push_str(&events_text(&d.events));
     }
     out
+}
+
+/// R291：当常驻程序不支持状态查询或远端诊断时，从候选列表推导公共后备文案。
+pub(crate) fn fallback_notice_from_relays(relays: &[RelayStatusInfo]) -> (bool, String) {
+    let public: Vec<&RelayStatusInfo> = relays.iter().filter(|r| r.source == "public").collect();
+    let own: Vec<&RelayStatusInfo> = relays.iter().filter(|r| r.source != "public" && r.dialable).collect();
+    let enabled = !public.is_empty();
+    let own_all_failed = !own.is_empty() && own.iter().all(|r| !r.connected && r.last_error.is_some());
+    let public_active = public.iter().any(|r| r.connected);
+    let all_unavailable = !relays.is_empty()
+        && relays
+            .iter()
+            .filter(|r| r.dialable)
+            .all(|r| !r.connected && r.last_error.is_some());
+    let notice = nexus_core_proto::connectivity::relay_fallback_notice(
+        enabled,
+        !own.is_empty(),
+        public.len(),
+        "cli",
+        own_all_failed,
+        own_all_failed && public_active,
+        all_unavailable,
+    );
+    (enabled, notice)
 }
 
 /// 中继回环/全部失败提示（R269/R288）：只有 loopback 中继候选、内部首选标记落在
@@ -560,6 +620,14 @@ fn human(r: &ConnectivityCtlResponse) -> String {
         ConnectivityCtlResponse::MemberRelay(a) => {
             relay_admission_line(a).unwrap_or_else(|| "本机没有提供成员中继\n".into())
         }
+        ConnectivityCtlResponse::PublicRelayFallback(st) => format!(
+            "公共中继后备：{}（{} 个公共 URL，已连接 {} 个，自有候选 {} 个）\n{}\n",
+            if st.enabled { "on" } else { "off" },
+            st.public_urls,
+            st.active_public_urls.len(),
+            st.own_candidates,
+            st.notice
+        ),
         ConnectivityCtlResponse::GatewayTicket { ticket, enabled, name } => {
             if *enabled {
                 format!("{name} 是 LAN Gateway。新设备在局域网里运行：\n\n    nexus join --via lan\n\n或者直接给出网关票据：\n\n    nexus join --via {ticket}\n")
@@ -690,4 +758,29 @@ mod loopback_home_tests {
         let value = serde_json::to_value(&connected).unwrap();
         assert_eq!(value["home"], true);
     }
+
+    // covers: R291 F291-3
+    #[test]
+    fn fallback_notice_derived_from_relays_matches_switch_and_takeover_states() {
+        let mut own = relay("https://own.example", false);
+        own.source = "cli".into();
+        own.connected = false;
+        own.last_error = Some("连接失败".into());
+        let mut fb = relay("http://127.0.0.1:4001", false);
+        fb.source = "public".into();
+        fb.connected = true;
+        let (enabled, notice) = fallback_notice_from_relays(&[own.clone(), fb.clone()]);
+        assert!(enabled);
+        assert!(notice.contains("公共后备中继已开启") && notice.contains("已由公共后备接管"), "{notice}");
+        // 关闭开关且没有公共候选项 -> on/off 推断为关闭文案。
+        let mut own_ok = own.clone();
+        own_ok.connected = true;
+        own_ok.last_error = None;
+        own_ok.source = "config".into();
+        let (enabled, notice) = fallback_notice_from_relays(&[own_ok]);
+        assert!(!enabled);
+        assert!(notice.contains("公共后备中继已关闭"), "{notice}");
+        assert!(!notice.to_lowercase().contains("home"), "{notice}");
+    }
+
 }

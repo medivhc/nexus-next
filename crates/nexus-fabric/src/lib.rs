@@ -335,6 +335,14 @@ pub trait Transport {
     fn relay_runtime(&self) -> Vec<RelayRuntime> {
         Vec::new()
     }
+    /// R291：公共中继后备开关当前是否开启（默认 on，可 CLI/env/Android 显式关闭）。
+    fn public_relay_fallback_enabled(&self) -> bool {
+        true
+    }
+    /// R291：生效的公共后备中继 URL 列表（规范化后的唯一来源）。
+    fn public_relay_fallback_urls(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// 本机成员中继（`--serve-relay`）的准入统计（R266，F6③）。不提供成员中继的传输为零值。
     fn member_relay_admission(&self) -> nexus_wire::connectivity::MemberRelayAdmission {
         nexus_wire::connectivity::MemberRelayAdmission::default()

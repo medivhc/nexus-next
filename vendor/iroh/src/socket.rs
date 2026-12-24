@@ -188,6 +188,9 @@ pub(crate) struct Options {
     pub(crate) metrics: EndpointMetrics,
     pub(crate) hooks: EndpointHooksList,
     pub(crate) path_selector: Arc<dyn PathSelector>,
+    pub(crate) nexus_own_relays: Arc<
+        std::sync::RwLock<std::collections::HashSet<iroh_base::RelayUrl>>,
+    >,
     pub(crate) portmapper_config: portmapper::PortmapperConfig,
     pub(crate) net_report_config: crate::net_report::NetReportConfig,
 
@@ -378,6 +381,10 @@ pub(crate) struct Socket {
     pub(crate) tls_config: rustls::ClientConfig,
     /// The proxy for HTTP(S) traffic, if any.
     pub(crate) proxy_url: Option<Url>,
+    /// NEXUS (R291): own relay URLs shared with the default path selector.
+    pub(crate) nexus_own_relays: Arc<
+        std::sync::RwLock<std::collections::HashSet<iroh_base::RelayUrl>>,
+    >,
 
     /// Metrics
     pub(crate) metrics: EndpointMetrics,
@@ -894,6 +901,7 @@ impl EndpointInner {
             metrics,
             hooks,
             path_selector,
+            nexus_own_relays,
             portmapper_config,
             net_report_config,
             static_config,
@@ -1017,6 +1025,7 @@ impl EndpointInner {
             tls_config: tls_config.clone(),
             proxy_url: proxy_url.clone(),
             hooks,
+            nexus_own_relays,
             span: span.clone(),
         });
 
@@ -2246,6 +2255,7 @@ mod tests {
             metrics: Default::default(),
             hooks: Default::default(),
             path_selector: Arc::new(BiasedRttPathSelector::default()),
+            nexus_own_relays: Arc::new(std::sync::RwLock::new(std::collections::HashSet::new())),
             portmapper_config: Default::default(),
             net_report_config: Default::default(),
             static_config,
@@ -2662,6 +2672,7 @@ mod tests {
             metrics: Default::default(),
             hooks: Default::default(),
             path_selector: Arc::new(BiasedRttPathSelector::default()),
+            nexus_own_relays: Arc::new(std::sync::RwLock::new(std::collections::HashSet::new())),
             portmapper_config: Default::default(),
             net_report_config: Default::default(),
             static_config,
