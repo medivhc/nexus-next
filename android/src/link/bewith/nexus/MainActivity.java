@@ -1870,16 +1870,20 @@ public class MainActivity extends Activity {
         // 通知与唤醒 / 工具 / 帮助与关于
         LinearLayout tools = makeCard(col);
         makeText(tools, "settings_tools_heading", 15, true, COLOR_TEXT).setText("通知与唤醒 · 工具 · 关于");
-        makeActionBtn(tools, "推送唤醒", COLOR_CARD, COLOR_TEXT, new View.OnClickListener() {
+        // makeActionBtn 的权重布局用于横向按钮行；竖向卡片里必须放进横向 row，否则宽度为 0 不可见。
+        LinearLayout toolsRow = new LinearLayout(this);
+        toolsRow.setOrientation(LinearLayout.HORIZONTAL);
+        makeActionBtn(toolsRow, "推送唤醒", COLOR_BG, COLOR_TEXT, new View.OnClickListener() {
             @Override public void onClick(View v) {
                 startActivity(new Intent(MainActivity.this, PushWakeActivity.class));
             }
         }).setContentDescription("r136_entry");
-        makeActionBtn(tools, "打开分享链接", COLOR_CARD, COLOR_TEXT, new View.OnClickListener() {
+        makeActionBtn(toolsRow, "打开分享链接", COLOR_BG, COLOR_TEXT, new View.OnClickListener() {
             @Override public void onClick(View v) {
                 startActivity(new Intent(MainActivity.this, GuestShareActivity.class));
             }
         }).setContentDescription("r166_entry");
+        tools.addView(toolsRow);
         Button helpBtn = new Button(this);
         helpBtn.setText("使用说明");
         helpBtn.setAllCaps(false);
