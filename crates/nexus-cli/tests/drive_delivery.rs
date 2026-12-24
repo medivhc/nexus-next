@@ -268,3 +268,82 @@ fn opt_in_http_race_cancels_loser_and_rejects_bad_content() {
         server.abort();
     });
 }
+
+// covers: R282
+// Recovery is exercised at the delivery API, with a fault injected at the
+// real daemon control boundary. All other operations use the real backend.
+#[test]
+fn private_download_recovers_verified_files_after_interruption() {
+    use nexus_cli::Ctl;
+    use nexus_runtime::CtlClient;
+    use nexus_wire::{CtlRequest, DriveRequest};
+    use std::{io, sync::atomic::{AtomicUsize, Ordering}};
+    struct FaultCtl<'a> {
+        inner: &'a nexus_cli::UnixCtl,
+        block_tail: bool,
+        first: AtomicUsize,
+        tail: AtomicUsize,
+    }
+    impl Ctl for FaultCtl<'_> {
+        async fn open(&self, req: CtlRequest) -> io::Result<CtlClient> {
+            if let CtlRequest::Drive(DriveRequest::Cat { path, .. }) = &req {
+                if path == "work:/a" {
+                    self.first.fetch_add(1, Ordering::SeqCst);
+                } else if path == "work:/z" {
+                    self.tail.fetch_add(1, Ordering::SeqCst);
+                    if self.block_tail {
+                        return Err(io::Error::new(io::ErrorKind::ConnectionReset, "injected disconnect"));
+                    }
+                }
+            }
+            self.inner.open(req).await
+        }
+    }
+    run_real(&["laptop"], env!("CARGO_BIN_EXE_nexus"), |w| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let ctl = nexus_cli::UnixCtl::new(&w.data_dir("laptop"), None);
+        w.cli_ok("laptop", &["drive", "create", "work"]).await;
+        assert_eq!(w.cli_with_stdin("laptop", &["drive", "put", "work:/a"], b"old").await.code, 0);
+        assert_eq!(w.cli_with_stdin("laptop", &["drive", "put", "work:/z"], b"tail").await.code, 0);
+        let commit = w.cli_ok("laptop", &["drive", "commit", "work", "-m", "pinned"]).await;
+        let pin = commit["commit"].as_str().unwrap();
+        let disconnected = FaultCtl { inner: &ctl, block_tail: true,
+            first: AtomicUsize::new(0), tail: AtomicUsize::new(0) };
+        let interrupted = nexus_cli::drive::download_private(&disconnected, dir.path(), "resume", "work:/", pin).await;
+        assert_eq!(interrupted["ok"], false);
+        let owner = dir.path().join("downloads/resume");
+        assert!(!owner.join("content").exists());
+        assert_eq!(fs::read(owner.join(".partial/a")).unwrap(), b"old");
+        assert_eq!(disconnected.first.load(Ordering::SeqCst), 1);
+        assert_eq!(disconnected.tail.load(Ordering::SeqCst), 3);
+
+        let reconnected = FaultCtl { inner: &ctl, block_tail: false,
+            first: AtomicUsize::new(0), tail: AtomicUsize::new(0) };
+        // Different path under same job is never accepted.
+        let mismatch = nexus_cli::drive::download_private(&reconnected, dir.path(), "resume", "work:/a", pin).await;
+        assert_eq!(mismatch["ok"], false);
+        assert!(!owner.join("content").exists());
+        // New controller is a fresh invocation; existing bytes must be verified.
+        let receipt = nexus_cli::drive::download_private(&reconnected, dir.path(), "resume", "work:/", pin).await;
+        assert_eq!(receipt["ok"], true, "{receipt}");
+        assert_eq!(receipt["reused_files"], 1);
+        assert_eq!(reconnected.first.load(Ordering::SeqCst), 0, "verified file must not be fetched again");
+        assert_eq!(reconnected.tail.load(Ordering::SeqCst), 1);
+        assert_eq!(fs::read(owner.join("content/a")).unwrap(), b"old");
+        assert_eq!(fs::read(owner.join("content/z")).unwrap(), b"tail");
+        assert!(!owner.join(".partial").exists());
+        let duplicate = nexus_cli::drive::download_private(&reconnected, dir.path(), "resume", "work:/", pin).await;
+        assert_eq!(duplicate["ok"], true, "{duplicate}");
+        assert_eq!(reconnected.tail.load(Ordering::SeqCst), 1, "lost success receipt must not fetch again");
+
+        let interrupted = nexus_cli::drive::download_private(&disconnected, dir.path(), "corrupt", "work:/", pin).await;
+        assert_eq!(interrupted["ok"], false);
+        let owner = dir.path().join("downloads/corrupt");
+        fs::write(owner.join(".partial/a"), b"bad").unwrap();
+        let receipt = nexus_cli::drive::download_private(&reconnected, dir.path(), "corrupt", "work:/", pin).await;
+        assert_eq!(receipt["ok"], true, "{receipt}");
+        assert_eq!(receipt["reused_files"], 0);
+        assert_eq!(fs::read(owner.join("content/a")).unwrap(), b"old");
+        assert_eq!(reconnected.first.load(Ordering::SeqCst), 1);
+    });
+}

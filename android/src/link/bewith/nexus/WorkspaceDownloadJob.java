@@ -1,11 +1,20 @@
 package link.bewith.nexus;
 
+import java.io.IOException;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.nio.channels.FileChannel;
+import java.util.Properties;
 import java.util.Locale;
 import java.util.UUID;
 import java.util.concurrent.Executor;
 
-/** Process-local, single-flight download state. It makes no claim of recovery after process death. */
+/** Single-flight download with one durable request per network. Resume is explicit. */
 final class WorkspaceDownloadJob {
     enum Phase { RUNNING, SUCCEEDED, FAILED }
 
@@ -17,11 +26,15 @@ final class WorkspaceDownloadJob {
         final String jobId;
 
         Request(String networkId, Path dataDir, String path, String commit) {
+            this(networkId, dataDir, path, commit, UUID.randomUUID().toString());
+        }
+
+        Request(String networkId, Path dataDir, String path, String commit, String jobId) {
             this.networkId = networkId;
             this.dataDir = dataDir;
             this.path = path;
             this.commit = commit;
-            this.jobId = UUID.randomUUID().toString();
+            this.jobId = UUID.fromString(jobId).toString();
         }
 
         boolean belongsTo(String networkId, Path dataDir) {
@@ -83,11 +96,84 @@ final class WorkspaceDownloadJob {
 
     static String workspacePath(String value) {
         // Native DrivePath remains authoritative; do not silently rewrite legitimate filename spaces.
-        if (value.length() == 0 || value.indexOf(":/") <= 0 || value.indexOf('\0') >= 0
+        if (value.length() == 0 || value.length() > 4096 || value.indexOf(":/") <= 0 || value.indexOf('\0') >= 0
                 || value.indexOf('\n') >= 0 || value.indexOf('\r') >= 0) {
             throw new IllegalArgumentException("请输入工作区路径，例如 demo:/folder");
         }
         return value;
+    }
+
+    private static Path record(Path dir) { return dir.resolve("workspace-download.request"); }
+
+    private static void persist(Request request) throws IOException {
+        Properties p = new Properties();
+        p.setProperty("network", request.networkId);
+        p.setProperty("path", request.path);
+        p.setProperty("commit", request.commit);
+        p.setProperty("job", request.jobId);
+        Path temp = Files.createTempFile(request.dataDir, ".workspace-download-", ".tmp");
+        try {
+            try (FileOutputStream out = new FileOutputStream(temp.toFile())) {
+                p.store(out, null);
+                out.getFD().sync();
+            }
+            Files.move(temp, record(request.dataDir),
+                    StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            // Best effort directory sync: Android providers may not open a directory
+            // as a FileChannel. Atomic rename is mandatory; power-loss durability is
+            // not claimed where the parent cannot be synced.
+            try (FileChannel parent = FileChannel.open(request.dataDir, StandardOpenOption.READ)) {
+                parent.force(true);
+            } catch (IOException | UnsupportedOperationException ignored) {}
+        } finally {
+            Files.deleteIfExists(temp);
+        }
+    }
+
+    synchronized void restore(String network, Path dir) throws IOException {
+        if (latest != null && latest.result.phase == Phase.RUNNING) return;
+        Snapshot previous = latest;
+        latest = null;
+        Path file = record(dir);
+        if (!Files.exists(file, LinkOption.NOFOLLOW_LINKS)) {
+            latest = null;
+            return;
+        }
+        if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) || Files.size(file) > 65536) {
+            latest = null;
+            throw new IOException("下载任务记录无效");
+        }
+        Properties p = new Properties();
+        try {
+            try (InputStream in = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
+                p.load(in);
+            }
+            if (!network.equals(p.getProperty("network"))) throw new IllegalArgumentException();
+            Request request = new Request(network, dir, workspacePath(p.getProperty("path")),
+                    pinnedCommit(p.getProperty("commit")), p.getProperty("job"));
+            if (previous != null && previous.request.belongsTo(network, dir)
+                    && previous.request.jobId.equals(request.jobId)) {
+                latest = previous;
+                return;
+            }
+            latest = new Snapshot(request, Result.failed("上次任务状态待确认，请继续下载"));
+        } catch (IllegalArgumentException | NullPointerException | UnsupportedOperationException error) {
+            latest = null;
+            throw new IOException("下载任务记录无效", error);
+        } catch (IOException error) {
+            latest = null;
+            throw error;
+        }
+    }
+
+    synchronized Request resume(String network, Path dir, Runner runner) {
+        if (latest == null || !latest.request.belongsTo(network, dir)
+                || latest.result.phase != Phase.FAILED) {
+            throw new IllegalStateException("没有当前网络可以恢复的任务");
+        }
+        Request request = latest.request;
+        launch(request, runner);
+        return request;
     }
 
     synchronized Request start(String networkId, Path dataDir, String path, String commit, Runner runner) {
@@ -95,6 +181,16 @@ final class WorkspaceDownloadJob {
             throw new IllegalStateException("已有下载任务正在运行");
         }
         final Request request = new Request(networkId, dataDir, workspacePath(path), pinnedCommit(commit));
+        try {
+            persist(request);
+        } catch (IOException e) {
+            throw new IllegalStateException("无法保存下载任务", e);
+        }
+        launch(request, runner);
+        return request;
+    }
+
+    private void launch(final Request request, Runner runner) {
         latest = new Snapshot(request, Result.running());
         try {
             executor.execute(new Runnable() {
@@ -114,7 +210,6 @@ final class WorkspaceDownloadJob {
         } catch (RuntimeException error) {
             latest = new Snapshot(request, Result.failed("无法启动下载线程"));
         }
-        return request;
     }
 
     private synchronized void complete(Request request, Result result) {

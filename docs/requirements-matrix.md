@@ -278,4 +278,4 @@
 | R269 | loopback 中继不作 home relay：存在未隔离的非 loopback 候选时排除 loopback（localhost / 127.0.0.0/8 / ::1，含 `--anchor-dev` 与 `--relay` 回环）；仅 loopback 候选或非 loopback 全隔离时保留作最后手段；`relay ls` 文本/JSON 与 `doctor` `relay_home` 明示外部设备无法经此 home 到达本机（未改 wire 协议） | 已实现 | 实测 2026-12-23（tencent-vps home=localhost 导致手机视角长期离线） | `fix/loopback-home-relay` | `pool::preferred_tests`、`connectivity_cli::loopback_home_tests`、`doctor::tests`、`anchor::tests` 单测 PASS；真机/公网 `NOT_RUN`。[验收](feature-points/loopback-home-relay.md) |
 | R279 | 本机控制入口 marker 单实例自愈：实例锁拒绝双开，marker 被删/覆盖后 accept 循环重建，Drop 只删自己的 marker（未改 wire 协议） | 已实现 | 现场 2026-12-23（sandbox-vm-boxd marker 端口不一致） | `fix/ctl-tcp-marker-race` | `ctl_tcp` 单测（实例锁/重建/覆盖/残留回收）PASS；容器重启后真机 `NOT_RUN`。[验收](feature-points/ctl-tcp-marker-self-heal.md) |
 | R281 | 移动端省电四件套：状态缓存轮询、心跳接线电源模式、离线探测退避、转接 tick 降频 | 已实现（待真机耗电验收） | 用户要求（2026-12-23 实测 k60 6 peer 耗电） | `fix/android-power-save` | 纯逻辑/单测与编译证据见 [验收](feature-points/android-power-save.md)；真机耗电 `NOT_RUN`。 |
-
+| R282 | Android Workspace 固定版本下载断线与跨进程显式续接 | 已实现（待真机验收） | 用户需求 | [#255](https://github.com/medivhc/nexus-next/pull/255) | 完整 CI 8/8、真实 AOSP 离线重启恢复 PASS；断电、真机和字节级续传未验。 |

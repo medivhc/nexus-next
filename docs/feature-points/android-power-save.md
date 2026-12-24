@@ -24,3 +24,6 @@
 - 构建与检查：`cargo check --workspace --all-targets` `PASS`；`tools/check.py`（含许可证）与 `--self-test` 均 `PASS`（本机 python3.8 无 `tomllib`，用 `/tmp` 下 `tomli` 兼容垫片经 `PYTHONPATH` 运行，未改仓库脚本；218/218 需求、自检 7 类违规全拦住）；Android `android/src` 全量 `javac -source 8 -target 8 -bootclasspath android-34/android.jar` `PASS`（本次未改 Java，仅回归复验）。
 - 真机耗电 %/h、CPU/射频占比、修复后 A/B：`NOT_RUN`（需要真实手机与异网长时对照）。桌面/服务器传输层默认参数未变（`keepalive: None`）；桌面升级确认走显式 `List`，不受后台探测退避影响；显式命令同样强制探测。
 - 远端对端仍按桌面默认 1s/5s 发自己的心跳，手机侧只降低本机发送节奏；跨端实际射频唤醒收益需真机电流/耗电 A/B 验证，不能由单测推断。
+
+## 2026-12-24 复验
+修复后的 `a1a718df` [完整 CI 8/8](https://github.com/medivhc/nexus-next/actions/runs/51470963488) 与 [Product V1 4/4](https://github.com/medivhc/nexus-next/actions/runs/51470963518) PASS，含真实 AOSP 一般网络验收；专门省电模式、真机耗电 A/B 仍为 NOT_RUN。最终整合 R282 后重新跑完整 CI 与产品验收。
