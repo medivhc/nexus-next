@@ -5791,6 +5791,59 @@ mod tests {
 
 
     // covers: R261
+    #[tokio::test]
+    async fn old_owner_quarantine_never_claims_or_reexecutes_and_persists() {
+        use nexus_core_proto::job::{Job, JobStatus, DEFAULT_TTL_MS};
+        #[derive(Serialize)]
+        struct LegacyStore { jobs: BTreeMap<String, Job> }
+        for mode in [0, 1, 2] {
+            let state = Rc::new(TestState::default());
+            let node = Node::new(TestTransport::default(), TestSystem(state.clone()), "home").unwrap();
+            node.init(None).unwrap();
+            let roster = node.roster().unwrap();
+            drop(node);
+
+            let queued = Job::new("queued".into(), "echo".into(), "device:home".into(), vec![],
+                Some("old".into()), Timestamp(0), DEFAULT_TTL_MS).unwrap();
+            let mut running = Job::new("running".into(), "echo".into(), "agent:old".into(), vec![],
+                None, Timestamp(0), DEFAULT_TTL_MS).unwrap();
+            running.claim("worker".into(), Timestamp(1), 60_000).unwrap();
+            let initial = postcard::to_allocvec(&LegacyStore {
+                jobs: BTreeMap::from([(queued.id.clone(), queued), (running.id.clone(), running)]),
+            }).unwrap();
+            state.store.borrow_mut().insert("jobs-v1".into(), initial.clone());
+            state.now_ms.set(2);
+            let node = Node::new(TestTransport::default(), TestSystem(state.clone()), "home").unwrap();
+            state.fail_job_write.set(mode);
+            let claim = node.ctl_job_claim("echo".into(), "worker".into(), 60_000);
+            if mode == 0 {
+                assert!(matches!(claim, Ok(CtlResponse::Ok)));
+            } else {
+                assert!(matches!(claim, Err(e) if e.code == ErrorCode::Internal));
+                state.fail_job_write.set(0);
+                assert!(matches!(node.ctl_job_status(None, None, "queued".into()).await,
+                    Err(e) if e.code == ErrorCode::Internal));
+                assert_eq!(state.store.borrow().get("jobs-v1").unwrap() == &initial, mode == 1);
+            }
+            drop(node);
+            let node = Node::new(TestTransport::default(), TestSystem(state.clone()), "home").unwrap();
+            assert!(matches!(node.ctl_job_claim("echo".into(), "worker".into(), 60_000), Ok(CtlResponse::Ok)));
+            for (id, error) in [("queued", "owner_unverified"), ("running", "outcome_unknown")] {
+                let CtlResponse::Job(job) = node.ctl_job_status(None, None, id.into()).await.unwrap()
+                    else { panic!("admin inspection") };
+                assert_eq!(job.status, JobStatus::Failed);
+                assert_eq!(job.error.unwrap().code, error);
+                assert!(matches!(node.job_rpc_status(node.me(), &Principal::Device, &roster, id),
+                    Response::Error(e) if e.code == ErrorCode::Denied));
+            }
+            assert!(matches!(node.job_rpc_submit(node.me(), &Principal::Device, &roster, "echo".into(),
+                vec![], Some("old".into()), DEFAULT_TTL_MS), Response::Error(e) if e.code == ErrorCode::InvalidState));
+            assert!(matches!(node.ctl_job_complete("running".into(), "worker".into(), 1, vec![]),
+                Err(e) if e.code == ErrorCode::InvalidState));
+        }
+    }
+
+    // covers: R261
     #[test]
     fn job_submit_store_error_never_acknowledges_or_exposes_unconfirmed_state() {
         for mode in [1, 2] {
