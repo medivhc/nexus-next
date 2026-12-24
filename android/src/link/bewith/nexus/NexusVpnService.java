@@ -301,11 +301,9 @@ public class NexusVpnService extends VpnService {
     private long captureGeneration;
     private ConnectivityManager cm;
     private String lastName;
-    private String lastRelayOverride;
+    private final RelayRebuildState relayState = new RelayRebuildState();
     private boolean lastDiscovery = true;
-    private String lastRendezvousOverride;
     private String lastConnectionJson;
-    private String pendingConnectionJson;
     /** 系统的每个网络（不含 VPN）：接口名、是否计费。 */
     private final Map<Network, String> ifaces = new HashMap<>();
     private final Map<Network, Boolean> meteredNets = new HashMap<>();
@@ -365,6 +363,7 @@ public class NexusVpnService extends VpnService {
         }
         if (ACTION_STOP.equals(action)) {
             settings(this).edit().putBoolean(VPN_ENABLED, false).apply();
+            relayState.stopped();
             shutdown();
             stopSelf();
             return START_NOT_STICKY;
@@ -392,13 +391,14 @@ public class NexusVpnService extends VpnService {
         }
         if (ACTION_RELAY.equals(action)) {
             String supplied = intent.getStringExtra(EXTRA_CONNECTION_JSON);
-            if (supplied != null) pendingConnectionJson = supplied;
+            if (supplied != null) relayState.savedConnectionJson(supplied);
             ShellDiag.event(this, "relay.apply", "from", lastConnectionJson != null ? "saved" : "none",
                 "to", supplied != null ? "saved" : "current", "running", sRunning);
             action = ACTION_REBUILD;
         }
         if (ACTION_REBUILD.equals(action)) {
             if (!sRunning) {
+                relayState.stopped();
                 return START_NOT_STICKY;
             }
             if (stagedCapture != null || pendingStart != null) {
@@ -589,10 +589,9 @@ public class NexusVpnService extends VpnService {
             startError = e.getMessage();
             Log.w(TAG, "保留现有受管 VPN 接管范围", e);
         }
-        String connectionJson = pendingConnectionJson != null ? pendingConnectionJson : currentConnectionJson();
-        pendingConnectionJson = null;
-        if (!startTunnel(lastName != null ? lastName : defaultName(), lastRelayOverride, lastRendezvousOverride,
-                connectionJson, lastDiscovery, sPowerMode)) {
+        String connectionJson = relayState.consumePendingConnectionJson(currentConnectionJson());
+        if (!startTunnel(lastName != null ? lastName : defaultName(), relayState.lastRelayOverride(),
+                relayState.lastRendezvousOverride(), connectionJson, lastDiscovery, sPowerMode)) {
             stopSelf();
         }
     }
@@ -630,8 +629,7 @@ public class NexusVpnService extends VpnService {
     private boolean startTunnel(String name, String relayOverride, String rendezvousOverride,
                                 String connectionJson, boolean discovery, String powerMode) {
         lastName = name;
-        lastRelayOverride = relayOverride;
-        lastRendezvousOverride = rendezvousOverride;
+        relayState.started(relayOverride, rendezvousOverride);
         lastConnectionJson = connectionJson;
         lastDiscovery = discovery;
         try {
@@ -761,8 +759,8 @@ public class NexusVpnService extends VpnService {
         // 上次运行核心的进程是怎么结束的（R250）：系统的记录交给核心对账。
         ShellDiag.handExitReasonToCore(this, profileDirectory());
         // 蜂窝网络按电源模式保持（R104），不用核心的流量采样，所以 adaptiveCellular 为 false。
-        nativeStart(profileDirectory().getAbsolutePath(), lastName, ownedFd, lastRelayOverride,
-            lastRendezvousOverride, lastConnectionJson, lastDiscovery,
+        nativeStart(profileDirectory().getAbsolutePath(), lastName, ownedFd, relayState.lastRelayOverride(),
+            relayState.lastRendezvousOverride(), lastConnectionJson, lastDiscovery,
             powerMode, capture.full, capture.strictApps, false, capture.activating ? captureGeneration : 0, nativeLibDir);
         sRunning = true;
         setVpnState(STATE_CONNECTED);

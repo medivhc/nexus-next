@@ -15,8 +15,10 @@ on:
       - 'android/tests/link/bewith/nexus/RelayChoiceTest.java'
       - 'android/src/link/bewith/nexus/ConnectionSettings.java'
       - 'android/src/link/bewith/nexus/ConnectionStore.java'
+      - 'android/src/link/bewith/nexus/RelayRebuildState.java'
       - 'android/tests/link/bewith/nexus/ConnectionSettingsTest.java'
       - 'android/tests/link/bewith/nexus/ConnectionStoreTest.java'
+      - 'android/tests/link/bewith/nexus/RelayRebuildStateTest.java'
       - 'android/tests/stubs/android/content/SharedPreferences.java'
       - 'android/src/link/bewith/nexus/MiniJson.java'
       - 'android/src/link/bewith/nexus/BackupException.java'
@@ -91,10 +93,13 @@ jobs:
             android/src/link/bewith/nexus/RelayChoice.java \
             android/src/link/bewith/nexus/ConnectionSettings.java \
             android/src/link/bewith/nexus/ConnectionStore.java \
+            android/src/link/bewith/nexus/RelayRebuildState.java \
             android/tests/link/bewith/nexus/ConnectionSettingsTest.java \
-            android/tests/link/bewith/nexus/ConnectionStoreTest.java
+            android/tests/link/bewith/nexus/ConnectionStoreTest.java \
+            android/tests/link/bewith/nexus/RelayRebuildStateTest.java
           java -cp "$dir" link.bewith.nexus.ConnectionSettingsTest
           java -cp "$dir" link.bewith.nexus.ConnectionStoreTest
+          java -cp "$dir" link.bewith.nexus.RelayRebuildStateTest
       - name: Backup transaction and payload rules (R286)
         run: |
           set -euo pipefail
