@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""R261: real local daemon/CLI worker receipts, no production identity or network."""
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+from drive_delivery_two_nodes import Node
+
+CAP = "job-fixture"
+PAYLOAD = "synthetic-worker-input"
+
+
+def require(value, label):
+    if not value:
+        raise RuntimeError(label)
+
+
+def submit(node, key):
+    row = node.cli("job", "submit", CAP, "--input", PAYLOAD, "--idempotency-key", key, "--ttl", "5m")
+    require(row["status"] == "queued" and row["attempts"] == 0, "submit did not return queued")
+    return row["id"]
+
+
+def status(node, job_id, state, attempt, error=None):
+    row = node.cli("job", "status", job_id)
+    require(row["id"] == job_id and row["status"] == state and row["attempts"] == attempt, "unexpected job state")
+    if error:
+        require(row["error"]["code"] == error, "unexpected job error")
+    return row
+
+
+def worker(node, command, lease="60s", binary=None):
+    prefix = node.prefix if binary is None else [str(binary), *node.prefix[1:]]
+    return subprocess.run([*prefix, "job", "work", CAP, "--worker", "fixture-worker",
+                           "--lease", lease, "--once", "--", *command],
+                          cwd=node.root, env=node.env, stdin=subprocess.DEVNULL,
+                          capture_output=True, timeout=35, check=False)
+
+
+def mark_command(marker, delay=0, code=0):
+    return [sys.executable, "-c", (
+        "import pathlib,sys,time; "
+        "p=pathlib.Path(sys.argv[1]); "
+        "f=p.open('a'); f.write('x'); f.close(); "
+        "time.sleep(float(sys.argv[2])); "
+        "sys.stdout.write(sys.stdin.read()); "
+        "sys.exit(int(sys.argv[3]))"
+    ), str(marker), str(delay), str(code)]
+
+
+def one_version(binary, root):
+    node = Node(binary, root, "job-fixture")
+    with node.daemon("loopback"):
+        node.cli("init", "--name", "job-fixture", "--skip-recovery-check")
+        success = submit(node, "success")
+        mark = root / "success-marker"
+        p = worker(node, mark_command(mark))
+        require(p.returncode == 0 and mark.read_text() == "x", "normal worker failed or ran twice")
+        status(node, success, "succeeded", 1)
+        result = node.cli("job", "result", success)
+        require(result["result_text"] == PAYLOAD, "result content mismatch")
+
+        failed = submit(node, "failure")
+        mark = root / "failure-marker"
+        p = worker(node, mark_command(mark, code=4))
+        require(p.returncode != 0 and mark.read_text() == "x", "nonzero child reported success")
+        status(node, failed, "failed", 1, "exit_4")
+
+        expired = submit(node, "expired")
+        mark = root / "expiry-marker"
+        p = worker(node, mark_command(mark, delay=2.2), lease="1s")
+        require(p.returncode != 0 and mark.read_text() == "x", "late result reported success")
+        status(node, expired, "failed", 1, "outcome_unknown")
+        # Same worker name, a new invocation: never repeat ambiguous effects.
+        worker(node, mark_command(mark))
+        require(mark.read_text() == "x", "expired job was executed twice")
+        status(node, expired, "failed", 1, "outcome_unknown")
+    with node.daemon("loopback"):
+        status(node, success, "succeeded", 1)
+        status(node, failed, "failed", 1, "exit_4")
+        status(node, expired, "failed", 1, "outcome_unknown")
+        require(node.cli("job", "result", success)["result_text"] == PAYLOAD, "restart lost result")
+        worker(node, mark_command(mark))
+        require(mark.read_text() == "x", "restart repeated ambiguous job")
+    print("PASS: real local worker success, failed exit, expired lease, no duplicate, restart")
+
+
+def old_compat(new, old, root):
+    # Both directions use different fresh data dirs, no unsafe downgrade of a live store.
+    for daemon_bin, worker_bin, label in ((new, old, "old-worker"), (old, new, "old-daemon")):
+        node = Node(daemon_bin, root / label, "job-compat")
+        marker = node.root / "must-not-run"
+        with node.daemon("loopback"):
+            node.cli("init", "--name", "job-compat", "--skip-recovery-check")
+            job_id = submit(node, label)
+            p = worker(node, mark_command(marker), binary=worker_bin)
+            require(p.returncode != 0 and not marker.exists(), "incompatible worker executed a command")
+            status(node, job_id, "queued", 0)
+        print("PASS: " + label + " rejected before execution")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--bin", type=Path, required=True)
+    parser.add_argument("--legacy-old-bin", type=Path, help="only a release with jobs but no local V2 claim")
+    args = parser.parse_args()
+    if os.name != "posix":
+        parser.error("this fixture needs a Unix local daemon")
+    binary = args.bin.resolve(strict=True)
+    with tempfile.TemporaryDirectory(prefix="nx-job-e2e-") as tmp:
+        root = Path(tmp)
+        one_version(binary, root / "current")
+        if args.legacy_old_bin:
+            old_compat(binary, args.legacy_old_bin.resolve(strict=True), root / "compat")
+
+
+if __name__ == "__main__":
+    main()

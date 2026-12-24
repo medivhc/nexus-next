@@ -1962,10 +1962,13 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::JobResult { node, job_id } => Box::pin(self.ctl_job_result(agent_ref, node, job_id)).await,
             CtlRequest::JobCancel { node, job_id } => Box::pin(self.ctl_job_cancel(agent_ref, node, job_id)).await,
             CtlRequest::JobList { node, capability } => Box::pin(self.ctl_job_list(agent_ref, node, capability)).await,
-            CtlRequest::JobClaim { capability, worker, lease_ms } => self.ctl_job_claim(capability, worker, lease_ms),
-            CtlRequest::JobComplete { job_id, worker, result } => self.ctl_job_complete(job_id, worker, result),
-            CtlRequest::JobFail { job_id, worker, code, message, retryable } => {
-                self.ctl_job_fail(job_id, worker, code, message, retryable)
+            CtlRequest::JobClaim { .. } | CtlRequest::JobComplete { .. } | CtlRequest::JobFail { .. } => {
+                Err(err(ErrorCode::UnsupportedVersion, "旧版 worker 不支持领取代次；请升级 CLI"))
+            }
+            CtlRequest::JobClaimV2 { capability, worker, lease_ms } => self.ctl_job_claim(capability, worker, lease_ms),
+            CtlRequest::JobCompleteV2 { job_id, worker, attempt, result } => self.ctl_job_complete(job_id, worker, attempt, result),
+            CtlRequest::JobFailV2 { job_id, worker, attempt, code, message, retryable } => {
+                self.ctl_job_fail(job_id, worker, attempt, code, message, retryable)
             }
             CtlRequest::PushStatus => Ok(CtlResponse::PushStatus(self.push_status())),
             CtlRequest::PushSet { endpoint } => Box::pin(self.ctl_push_set(endpoint)).await,
@@ -2329,6 +2332,9 @@ impl<T: Transport, S: System> Node<T, S> {
                 | CtlRequest::JobClaim { .. }
                 | CtlRequest::JobComplete { .. }
                 | CtlRequest::JobFail { .. }
+                | CtlRequest::JobClaimV2 { .. }
+                | CtlRequest::JobCompleteV2 { .. }
+                | CtlRequest::JobFailV2 { .. }
                 | CtlRequest::SetPowerMode { .. }
         );
         if admin {
@@ -5844,8 +5850,8 @@ mod tests {
                 state.fail_job_write.set(mode);
                 let rejected = match op {
                     "claim" => node.ctl_job_claim("echo".into(), "worker".into(), 1_000),
-                    "complete" => node.ctl_job_complete(id.clone(), "worker".into(), b"done".to_vec()),
-                    "fail" => node.ctl_job_fail(id.clone(), "worker".into(), "err".into(), "failed".into(), false),
+                    "complete" => node.ctl_job_complete(id.clone(), "worker".into(), 1, b"done".to_vec()),
+                    "fail" => node.ctl_job_fail(id.clone(), "worker".into(), 1, "err".into(), "failed".into(), false),
                     "cancel" => node.ctl_job_cancel(None, None, id.clone()).await,
                     "refresh" => {
                         state.now_ms.set(1_001);
@@ -5871,7 +5877,7 @@ mod tests {
                 let reopened = Node::new(TestTransport::default(), TestSystem(state.clone()), "home").unwrap();
                 let CtlResponse::Job(observed) = reopened.ctl_job_status(None, None, id).await.unwrap()
                     else { panic!("expected reconciled task") };
-                let expected = if op == "refresh" { JobStatus::Queued } else if mode == 1 { pre } else {
+                let expected = if op == "refresh" { JobStatus::Failed } else if mode == 1 { pre } else {
                     match op {
                         "claim" => JobStatus::Running,
                         "complete" => JobStatus::Succeeded,

@@ -169,10 +169,6 @@ fn job_from(resp: CtlResponse) -> Result<Job, String> {
     }
 }
 
-fn wire_err_text(e: &WireError) -> String {
-    format!("{}: {}", code_text(e.code), e.message)
-}
-
 fn write_result<K: Sink>(sink: &mut K, job: &Job, out: Option<&PathBuf>, json_out: bool) -> i32 {
     if job.status != JobStatus::Succeeded {
         let why = match &job.error {
@@ -329,7 +325,7 @@ pub async fn run<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &JobCmd, ctl: &C, s
                     if *json {
                         sink.out(format!("{}\n", job_json(&job, false)).as_bytes());
                     } else {
-                        sink.out(format!("已取消任务 {}\n", job_line(&job).trim_end()).as_bytes());
+                        sink.out(format!("任务状态 {}\n", job_line(&job).trim_end()).as_bytes());
                     }
                     0
                 }
@@ -363,7 +359,7 @@ pub async fn run<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &JobCmd, ctl: &C, s
                 return fail(sink, EXIT_USAGE, "usage", &format!("--lease 的格式应为 数字加单位（s、m、h、d），例如 60s：{lease}"));
             };
             loop {
-                let claim = call(ctl, CtlRequest::JobClaim { capability: capability.clone(), worker: worker.clone(), lease_ms }).await;
+                let claim = call(ctl, CtlRequest::JobClaimV2 { capability: capability.clone(), worker: worker.clone(), lease_ms }).await;
                 let job = match claim {
                     Ok(CtlResponse::Job(job)) => job,
                     Ok(CtlResponse::Ok) => {
@@ -377,6 +373,15 @@ pub async fn run<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &JobCmd, ctl: &C, s
                     Ok(other) => return fail(sink, EXIT_INTERNAL, "internal", &format!("常驻程序的回应无法理解：{other:?}")),
                     Err(e) => return fail(sink, EXIT_DAEMON_UNREACHABLE, "daemon_unreachable", &format!("连不上本机的常驻程序（{e}）")),
                 };
+                if job.status != JobStatus::Running
+                    || job.worker.as_deref() != Some(worker.as_str())
+                    || job.capability != *capability
+                    || job.id.is_empty()
+                    || job.lease_until.is_none()
+                    || job.attempts == 0
+                {
+                    return fail(sink, EXIT_INTERNAL, "invalid_claim", "领取回执不匹配；不启动命令");
+                }
                 sink.out(format!("领取任务 {}\n", job.id).as_bytes());
                 let mut child = match tokio::process::Command::new(&command[0])
                     .args(&command[1..])
@@ -389,18 +394,18 @@ pub async fn run<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &JobCmd, ctl: &C, s
                 {
                     Ok(c) => c,
                     Err(e) => {
-                        let _ = call(ctl, CtlRequest::JobFail {
-                            job_id: job.id.clone(),
-                            worker: worker.clone(),
-                            code: "spawn_failed".into(),
-                            message: e.to_string(),
-                            retryable: false,
-                        })
-                        .await;
-                        sink.err(format!("启动 worker 命令失败：{e}\n").as_bytes());
-                        if *once {
-                            return 1;
+                        let reply = call(ctl, CtlRequest::JobFailV2 {
+                            job_id: job.id.clone(), worker: worker.clone(), attempt: job.attempts,
+                            code: "spawn_failed".into(), message: e.to_string(), retryable: false,
+                        }).await;
+                        if !matches!(reply, Ok(CtlResponse::Job(ref done)) if done.id == job.id
+                            && done.capability == job.capability
+                            && done.attempts == job.attempts && done.status == JobStatus::Failed
+                            && done.error.as_ref().is_some_and(|error| error.code == "spawn_failed")) {
+                            return fail(sink, EXIT_INTERNAL, "outcome_unknown", "未确认启动失败回执；请查询任务，不重新执行");
                         }
+                        sink.err(format!("启动 worker 命令失败：{e}\n").as_bytes());
+                        if *once { return 1; }
                         continue;
                     }
                 };
@@ -411,45 +416,145 @@ pub async fn run<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &JobCmd, ctl: &C, s
                 let output = match child.wait_with_output().await {
                     Ok(o) => o,
                     Err(e) => {
-                        let _ = call(ctl, CtlRequest::JobFail {
-                            job_id: job.id.clone(),
-                            worker: worker.clone(),
-                            code: "worker_failed".into(),
-                            message: e.to_string(),
-                            retryable: true,
-                        })
-                        .await;
-                        sink.err(format!("等待 worker 命令失败：{e}\n").as_bytes());
-                        if *once {
-                            return 1;
+                        let reply = call(ctl, CtlRequest::JobFailV2 {
+                            job_id: job.id.clone(), worker: worker.clone(), attempt: job.attempts,
+                            code: "outcome_unknown".into(), message: e.to_string(), retryable: false,
+                        }).await;
+                        if !matches!(reply, Ok(CtlResponse::Job(ref done)) if done.id == job.id
+                            && done.capability == job.capability
+                            && done.attempts == job.attempts && done.status == JobStatus::Failed
+                            && done.error.as_ref().is_some_and(|error| error.code == "outcome_unknown")) {
+                            return fail(sink, EXIT_INTERNAL, "outcome_unknown", "未确认执行结果；请查询任务，不重新执行");
                         }
-                        continue;
+                        sink.err(format!("等待 worker 命令失败：{e}\n").as_bytes());
+                        return 1;
                     }
                 };
                 if output.status.success() {
-                    match call(ctl, CtlRequest::JobComplete { job_id: job.id.clone(), worker: worker.clone(), result: output.stdout }).await {
-                        Ok(CtlResponse::Job(done)) => sink.out(format!("完成任务 {}\n", done.id).as_bytes()),
-                        Ok(CtlResponse::Error(e)) => sink.err(format!("提交结果失败：{}\n", wire_err_text(&e)).as_bytes()),
-                        _ => {}
+                    let expected = output.stdout.clone();
+                    let reply = call(ctl, CtlRequest::JobCompleteV2 {
+                        job_id: job.id.clone(), worker: worker.clone(), attempt: job.attempts, result: output.stdout,
+                    }).await;
+                    if !matches!(reply, Ok(CtlResponse::Job(ref done)) if done.id == job.id
+                        && done.capability == job.capability
+                        && done.attempts == job.attempts && done.status == JobStatus::Succeeded
+                        && done.result.as_deref() == Some(expected.as_slice())) {
+                        return fail(sink, EXIT_INTERNAL, "outcome_unknown", "未确认完成回执；请查询任务，不重新执行");
                     }
+                    sink.out(format!("完成任务 {}\n", job.id).as_bytes());
+                    if *once { return 0; }
                 } else {
                     let code = output.status.code().map_or_else(|| "killed".to_string(), |c| format!("exit_{c}"));
                     let message = String::from_utf8_lossy(&output.stderr).trim().chars().take(500).collect::<String>();
                     let message = if message.is_empty() { format!("worker 命令退出码 {code}") } else { message };
-                    let _ = call(ctl, CtlRequest::JobFail {
-                        job_id: job.id.clone(),
-                        worker: worker.clone(),
-                        code,
-                        message,
-                        retryable: false,
-                    })
-                    .await;
+                    let reply = call(ctl, CtlRequest::JobFailV2 {
+                        job_id: job.id.clone(), worker: worker.clone(), attempt: job.attempts,
+                        code: code.clone(), message, retryable: false,
+                    }).await;
+                    if !matches!(reply, Ok(CtlResponse::Job(ref done)) if done.id == job.id
+                        && done.capability == job.capability
+                        && done.attempts == job.attempts && done.status == JobStatus::Failed
+                        && done.error.as_ref().is_some_and(|error| error.code == code)) {
+                        return fail(sink, EXIT_INTERNAL, "outcome_unknown", "未确认失败回执；请查询任务，不重新执行");
+                    }
                     sink.err(format!("任务 {} 失败\n", job.id).as_bytes());
-                }
-                if *once {
-                    return 0;
+                    if *once { return 1; }
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod fenced_worker_tests {
+    // covers: R261
+    use super::*;
+    use crate::Captured;
+    use nexus_core_proto::{job::{JobError, DEFAULT_TTL_MS, DEFAULT_LEASE_MS}, Timestamp};
+    use nexus_runtime::CtlClient;
+    use std::{cell::RefCell, collections::VecDeque, io};
+    use tokio::sync::mpsc;
+
+    struct Replies {
+        replies: RefCell<VecDeque<Option<CtlResponse>>>,
+        requests: RefCell<Vec<CtlRequest>>,
+    }
+
+    impl Ctl for Replies {
+        async fn open(&self, req: CtlRequest) -> io::Result<CtlClient> {
+            self.requests.borrow_mut().push(req);
+            let reply = self.replies.borrow_mut().pop_front().expect("unexpected request");
+            let (tx, _) = mpsc::channel(1);
+            let (resp, rx) = mpsc::channel(1);
+            if let Some(reply) = reply {
+                resp.try_send(reply).unwrap();
+            }
+            drop(resp);
+            Ok(CtlClient { tx, rx })
+        }
+    }
+
+    fn claimed() -> Job {
+        let mut job = Job::new("job".into(), "build".into(), "local".into(), vec![], None, Timestamp(1000), DEFAULT_TTL_MS).unwrap();
+        job.claim("worker".into(), Timestamp(1100), DEFAULT_LEASE_MS).unwrap();
+        job
+    }
+
+    async fn work(replies: Vec<Option<CtlResponse>>, command: &str) -> (i32, Captured, Vec<CtlRequest>) {
+        let ctl = Replies {
+            replies: RefCell::new(replies.into()),
+            requests: RefCell::new(Vec::new()),
+        };
+        let cmd = JobCmd::Work {
+            capability: "build".into(), worker: "worker".into(), lease: "60s".into(),
+            once: true, command: vec!["sh".into(), "-c".into(), command.into()],
+        };
+        let mut sink = Captured::default();
+        let code = run(&cmd, &ctl, &mut tokio::io::empty(), &mut sink).await;
+        assert!(ctl.replies.borrow().is_empty());
+        (code, sink, ctl.requests.into_inner())
+    }
+
+    #[tokio::test]
+    async fn wrong_capability_claim_does_not_start_command() {
+        let mut job = claimed();
+        job.capability = "other".into();
+        let (code, sink, requests) = work(vec![Some(CtlResponse::Job(job))], "exit 0").await;
+        assert_ne!(code, 0);
+        assert!(String::from_utf8_lossy(&sink.stderr).contains("invalid_claim"));
+        assert_eq!(requests.len(), 1);
+        assert!(matches!(&requests[0], CtlRequest::JobClaimV2 { .. }));
+    }
+
+    #[tokio::test]
+    async fn exact_completion_ack_only() {
+        let job = claimed();
+        let mut done = job.clone();
+        done.complete("worker", 1, b"ok".to_vec(), Timestamp(1200)).unwrap();
+        let (code, sink, requests) = work(vec![Some(CtlResponse::Job(job.clone())), Some(CtlResponse::Job(done.clone()))], "printf ok").await;
+        assert_eq!(code, 0);
+        assert!(String::from_utf8_lossy(&sink.stdout).contains("完成任务"));
+        assert!(matches!(&requests[1], CtlRequest::JobCompleteV2 { attempt: 1, result, .. } if result.as_slice() == b"ok"));
+        done.attempts = 2;
+        let (code, sink, requests) = work(vec![Some(CtlResponse::Job(job.clone())), Some(CtlResponse::Job(done))], "printf ok").await;
+        assert_ne!(code, 0);
+        assert!(String::from_utf8_lossy(&sink.stderr).contains("outcome_unknown"));
+        assert!(!String::from_utf8_lossy(&sink.stdout).contains("完成任务"));
+        assert_eq!(requests.len(), 2);
+        let (code, sink, requests) = work(vec![Some(CtlResponse::Job(job)), None], "printf ok").await;
+        assert_ne!(code, 0);
+        assert!(String::from_utf8_lossy(&sink.stderr).contains("outcome_unknown"));
+        assert_eq!(requests.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn confirmed_command_failure_returns_nonzero() {
+        let job = claimed();
+        let mut done = job.clone();
+        done.fail("worker", 1, JobError::new("exit_4", "failed", false), Timestamp(1200)).unwrap();
+        let (code, sink, requests) = work(vec![Some(CtlResponse::Job(job)), Some(CtlResponse::Job(done))], "exit 4").await;
+        assert_ne!(code, 0);
+        assert!(!String::from_utf8_lossy(&sink.stdout).contains("完成任务"));
+        assert!(matches!(&requests[1], CtlRequest::JobFailV2 { attempt: 1, code, .. } if code == "exit_4"));
     }
 }

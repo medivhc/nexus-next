@@ -275,7 +275,7 @@ impl<T: Transport, S: System> Node<T, S> {
         Ok(Some(out))
     }
 
-    fn job_complete_inner(&self, job_id: &str, worker: &str, result: Vec<u8>) -> Result<Job, WireError> {
+    fn job_complete_inner(&self, job_id: &str, worker: &str, attempt: u32, result: Vec<u8>) -> Result<Job, WireError> {
         if result.len() > MAX_RESULT_BYTES {
             return Err(job_err(ErrorCode::InvalidInput, format!("任务结果超过上限（{MAX_RESULT_BYTES} 字节）")));
         }
@@ -286,14 +286,14 @@ impl<T: Transport, S: System> Node<T, S> {
             .jobs
             .get_mut(job_id)
             .ok_or_else(|| job_err(ErrorCode::NotFound, format!("没有任务 {job_id}")))?;
-        job.complete(worker, result, now).map_err(|why| job_err(ErrorCode::InvalidState, why))?;
+        job.complete(worker, attempt, result, now).map_err(|why| job_err(ErrorCode::InvalidState, why))?;
         let out = job.clone();
         store.trim();
         store.persist(&self.system)?;
         Ok(out)
     }
 
-    fn job_fail_inner(&self, job_id: &str, worker: &str, error: JobError) -> Result<Job, WireError> {
+    fn job_fail_inner(&self, job_id: &str, worker: &str, attempt: u32, error: JobError) -> Result<Job, WireError> {
         let now = self.job_now();
         self.job_refresh_persist()?;
         let mut store = self.jobs.borrow_mut();
@@ -301,7 +301,7 @@ impl<T: Transport, S: System> Node<T, S> {
             .jobs
             .get_mut(job_id)
             .ok_or_else(|| job_err(ErrorCode::NotFound, format!("没有任务 {job_id}")))?;
-        job.fail(worker, error, now).map_err(|why| job_err(ErrorCode::InvalidState, why))?;
+        job.fail(worker, attempt, error, now).map_err(|why| job_err(ErrorCode::InvalidState, why))?;
         let out = job.clone();
         store.trim();
         store.persist(&self.system)?;
@@ -509,19 +509,20 @@ impl<T: Transport, S: System> Node<T, S> {
         }
     }
 
-    pub(crate) fn ctl_job_complete(&self, job_id: String, worker: String, result: Vec<u8>) -> Result<CtlResponse, WireError> {
-        Ok(CtlResponse::Job(self.job_complete_inner(&job_id, &worker, result)?))
+    pub(crate) fn ctl_job_complete(&self, job_id: String, worker: String, attempt: u32, result: Vec<u8>) -> Result<CtlResponse, WireError> {
+        Ok(CtlResponse::Job(self.job_complete_inner(&job_id, &worker, attempt, result)?))
     }
 
     pub(crate) fn ctl_job_fail(
         &self,
         job_id: String,
         worker: String,
+        attempt: u32,
         code: String,
         message: String,
         retryable: bool,
     ) -> Result<CtlResponse, WireError> {
-        let job = self.job_fail_inner(&job_id, &worker, JobError::new(code, message, retryable))?;
+        let job = self.job_fail_inner(&job_id, &worker, attempt, JobError::new(code, message, retryable))?;
         Ok(CtlResponse::Job(job))
     }
 
