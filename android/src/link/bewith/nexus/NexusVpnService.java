@@ -399,7 +399,7 @@ public class NexusVpnService extends VpnService {
         }
         if (ACTION_RELAY.equals(action)) {
             String supplied = intent.getStringExtra(EXTRA_CONNECTION_JSON);
-            if (supplied != null) relayState.savedConnectionJson(supplied);
+            relayState.savedConnectionJson(supplied);
             ShellDiag.event(this, "relay.apply", "from", lastConnectionJson != null ? "saved" : "none",
                 "to", supplied != null ? "saved" : "current", "running", sRunning);
             action = ACTION_REBUILD;
@@ -506,39 +506,52 @@ public class NexusVpnService extends VpnService {
         android.os.ResultReceiver callback = intent.getParcelableExtra(EXTRA_SELECTION_CALLBACK);
         boolean running = sRunning || tun != null || pendingStart != null || pendingRestart != null
             || nativeRuntimeAlive() || nativeStopping();
+        if (!BackupLock.tryLockForVpnStart()) {
+            if (!running) stopSelfResult(startId);
+            if (callback != null) {
+                android.os.Bundle result = new android.os.Bundle();
+                result.putString("error", "备份操作进行中，请稍后再切换网络");
+                callback.send(1, result);
+            }
+            return running ? START_STICKY : START_NOT_STICKY;
+        }
         String error = null;
         try {
-            if (callback == null) error = "无效的网络选择请求";
-            else if (running) error = "VPN 还在运行或正在退出，断开后再选择网络";
-            else if (Build.VERSION.SDK_INT < 29 || isAlwaysOn() || isLockdownEnabled()) {
-                error = "当前 Android 或系统 VPN 设置不允许切换网络";
-            } else {
-                NetworkProfiles store = new NetworkProfiles(getFilesDir().toPath());
-                NetworkProfiles.Selection current = store.activeSelection();
-                String expected = intent.getStringExtra(EXTRA_EXPECTED_NETWORK);
-                String target = intent.getStringExtra(EXTRA_TARGET_NETWORK);
-                if (!current.profile.id.equals(expected)) throw new IOException("当前网络已经改变，请重新选择");
-                File destination = store.dataDir(target).toFile();
-                if (isManagedProfile(current.dataDir.toString()) || isManagedProfile(destination.getAbsolutePath())) {
-                    error = "受管理的 VPN 不支持在这里切换，请联系网络管理员";
+            try {
+                if (callback == null) error = "无效的网络选择请求";
+                else if (running) error = "VPN 还在运行或正在退出，断开后再选择网络";
+                else if (Build.VERSION.SDK_INT < 29 || isAlwaysOn() || isLockdownEnabled()) {
+                    error = "当前 Android 或系统 VPN 设置不允许切换网络";
                 } else {
-                    store.commitActive(expected, target);
-                    profile = null;
-                    approvals = null;
-                    policyNotices = null;
+                    NetworkProfiles store = new NetworkProfiles(getFilesDir().toPath());
+                    NetworkProfiles.Selection current = store.activeSelection();
+                    String expected = intent.getStringExtra(EXTRA_EXPECTED_NETWORK);
+                    String target = intent.getStringExtra(EXTRA_TARGET_NETWORK);
+                    if (!current.profile.id.equals(expected)) throw new IOException("当前网络已经改变，请重新选择");
+                    File destination = store.dataDir(target).toFile();
+                    if (isManagedProfile(current.dataDir.toString()) || isManagedProfile(destination.getAbsolutePath())) {
+                        error = "受管理的 VPN 不支持在这里切换，请联系网络管理员";
+                    } else {
+                        store.commitActive(expected, target);
+                        profile = null;
+                        approvals = null;
+                        policyNotices = null;
+                    }
                 }
+            } catch (IOException | RuntimeException e) {
+                Log.w(TAG, "网络选择失败", e);
+                error = "无法选择这个网络，原选择未改变";
             }
-        } catch (IOException | RuntimeException e) {
-            Log.w(TAG, "网络选择失败", e);
-            error = "无法选择这个网络，原选择未改变";
+            if (!running) stopSelfResult(startId);
+            if (callback != null) {
+                android.os.Bundle result = new android.os.Bundle();
+                if (error != null) result.putString("error", error);
+                callback.send(error == null ? 0 : 1, result);
+            }
+            return running ? START_STICKY : START_NOT_STICKY;
+        } finally {
+            BackupLock.unlockForVpnStart();
         }
-        if (!running) stopSelfResult(startId);
-        if (callback != null) {
-            android.os.Bundle result = new android.os.Bundle();
-            if (error != null) result.putString("error", error);
-            callback.send(error == null ? 0 : 1, result);
-        }
-        return running ? START_STICKY : START_NOT_STICKY;
     }
 
     static String enrollmentLocalBlockReason() {

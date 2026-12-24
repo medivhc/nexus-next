@@ -10,11 +10,9 @@ final class RelayRebuildState {
     private String pendingConnectionJson;
 
     void savedConnectionJson(String suppliedJson) {
-        if (suppliedJson != null) {
-            pendingConnectionJson = suppliedJson;
-            relayOverride = null;
-            rendezvousOverride = null;
-        }
+        if (suppliedJson != null) pendingConnectionJson = suppliedJson;
+        relayOverride = null;
+        rendezvousOverride = null;
     }
 
     void stopped() {

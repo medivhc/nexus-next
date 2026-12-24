@@ -135,6 +135,7 @@ public final class BackupLockTest {
         check(service.contains("BackupLock.tryLockForVpnStart()"), "VPN 启动尝试互斥锁");
         check(service.contains("BackupLock.unlockForVpnStart()"), "VPN 启动释放锁");
         check(service.contains("备份操作进行中"), "备份中拒绝 VPN 启动错误文案");
+        check(service.contains("请稍后再切换网络"), "备份中拒绝切换 active 网络");
         String android = read("android/src/link/bewith/nexus/BackupAndroid.java");
         check(android.contains("BackupLock.lockForBackup()"), "恢复入口持锁避免清理并发备份工作目录");
     }

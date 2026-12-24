@@ -30,6 +30,12 @@ public final class RelayRebuildStateTest {
         check(state.pendingConnectionJson() == null, "消费后清空 pending");
         check(state.consumePendingConnectionJson("{\"disk\":true}").equals("{\"disk\":true}"),
             "再次重建读取磁盘最新配置而不是旧 override");
+        // 旧版无 EXTRA_CONNECTION_JSON 的 RELAY 动作也清 override，重建读磁盘。
+        state.started("https://override.example", "https://pk-override.example/pkarr");
+        state.savedConnectionJson(null);
+        check(state.relayOverride() == null && state.rendezvousOverride() == null,
+            "无 JSON 的 RELAY 动作也清旧 override");
+        check(state.pendingConnectionJson() == null, "无 JSON 不伪造 pending");
     }
 
     private static void stopClearsPendingRebuildJson() {
