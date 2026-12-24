@@ -276,11 +276,37 @@ export interface EnrollmentInviteResult {
   expires_at_ms: number;
 }
 
+/** R277 入网分阶段诊断阶段（与 nexus-wire `EnrollmentStage` 同一份稳定英文标识）。 */
+export type EnrollmentStage =
+  | "discovery_unreachable"
+  | "tls_invalid"
+  | "bad_short_code"
+  | "expired"
+  | "pending_approval"
+  | "rejected"
+  | "revoked"
+  | "roster_not_synced"
+  | "relay_unreachable"
+  | "idle"
+  | "unavailable"
+  | "ok";
+
+/** R277 入网分阶段诊断摘要（与 nexus-wire `EnrollmentDiagnosis` 同结构，旧 daemon 缺字段时为 null）。 */
+export interface EnrollmentDiagnosis {
+  stage: EnrollmentStage;
+  status: "ok" | "info" | "warn" | "fail";
+  label: string;
+  detail: string;
+  suggestion: string | null;
+  reason: string | null;
+}
+
 export interface EnrollmentRequestResult {
   record: EnrollmentRecord;
   joined: boolean;
   roster_version: number | null;
   note: string | null;
+  diagnosis?: EnrollmentDiagnosis | null;
 }
 
 export interface EnrollmentListResult {

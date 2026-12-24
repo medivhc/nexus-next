@@ -685,6 +685,18 @@ export function EnrollmentPanel({ refresh }: { refresh: number }) {
         </div>
         {reqResult && (
           <div className="service-address">
+            {reqResult.diagnosis && (
+              <div
+                className={`enrollment-diagnosis diagnosis-${reqResult.diagnosis.status}`}
+                role="status"
+                aria-label="入网分阶段诊断"
+                data-stage={reqResult.diagnosis.stage}
+              >
+                <strong>{reqResult.diagnosis.label}</strong>
+                <span>{reqResult.diagnosis.detail}</span>
+                {reqResult.diagnosis.suggestion && <span>建议：{reqResult.diagnosis.suggestion}</span>}
+              </div>
+            )}
             <dl className="facts">
               <dt>当前状态</dt>
               <dd>

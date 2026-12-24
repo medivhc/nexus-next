@@ -28,6 +28,10 @@ const MAX_FILE: u64 = 128 * 1024 * 1024;
 // Racing keeps two complete bodies in flight; leave larger files sequential.
 #[cfg(target_os = "linux")]
 const MAX_RACE_FILE: u64 = 16 * 1024 * 1024;
+// A second HTTP source is a hedge for a stalled first source, not a duplicate
+// stream while the first body is making progress. Bound both startup and idle.
+#[cfg(target_os = "linux")]
+const HTTP_HEDGE_IDLE: Duration = Duration::from_secs(3);
 
 // Allow 30s for connection/setup, plus one second for every partial 64 KiB.
 // At the 128 MiB maximum this is bounded at 34m38s per source.
@@ -367,6 +371,7 @@ async fn delivery_http1<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin 
     stream: S,
     request: hyper::Request<http_body_util::Full<hyper::body::Bytes>>,
     max: usize,
+    progress: Option<&tokio::sync::watch::Sender<usize>>,
 ) -> Result<Vec<u8>, String> {
     use http_body_util::{BodyExt, Limited};
     use hyper_util::rt::TokioIo;
@@ -376,12 +381,31 @@ async fn delivery_http1<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin 
     let _abort = AbortDriver(driver.abort_handle());
     let resp = sender.send_request(request).await.map_err(|e| e.to_string())?;
     let status = resp.status().as_u16();
-    let collected = Limited::new(resp.into_body(), max).collect().await.map_err(|e| e.to_string())?;
-    if status == 200 { Ok(collected.to_bytes().to_vec()) } else { Err(format!("HTTP {status}")) }
+    if progress.is_none() {
+        // Preserve the default sequential and alternate HTTP collector.
+        let collected = Limited::new(resp.into_body(), max).collect().await.map_err(|e| e.to_string())?;
+        return if status == 200 { Ok(collected.to_bytes().to_vec()) } else { Err(format!("HTTP {status}")) };
+    }
+    if status != 200 { return Err(format!("HTTP {status}")); }
+    // Limited still rejects overlong bodies. Only nonempty actual DATA frames
+    // count as progress (headers, trailers and empty frames do not reset idle).
+    let mut body = Limited::new(resp.into_body(), max);
+    let mut bytes = Vec::new();
+    while let Some(frame) = body.frame().await {
+        if let Ok(data) = frame.map_err(|e| e.to_string())?.into_data() {
+            if !data.is_empty() {
+                bytes.extend_from_slice(&data);
+                if let Some(progress) = progress {
+                    progress.send_replace(bytes.len());
+                }
+            }
+        }
+    }
+    Ok(bytes)
 }
 
 #[cfg(target_os = "linux")]
-async fn http(locator: &str, size: u64) -> Result<Vec<u8>, String> {
+async fn http(locator: &str, size: u64, progress: Option<&tokio::sync::watch::Sender<usize>>) -> Result<Vec<u8>, String> {
     use http_body_util::Full;
     use hyper::{body::Bytes, header, Request};
     use crate::proxy_engine::webpki_tls_config;
@@ -408,9 +432,9 @@ async fn http(locator: &str, size: u64) -> Result<Vec<u8>, String> {
         let name = rustls_pki_types::ServerName::try_from(host.to_owned()).map_err(|e| e.to_string())?;
         let tls = tokio_rustls::TlsConnector::from(Arc::new(webpki_tls_config()?))
             .connect(name, stream).await.map_err(|e| e.to_string())?;
-        delivery_http1(tls, request, size as usize).await
+        delivery_http1(tls, request, size as usize, progress).await
     } else {
-        delivery_http1(stream, request, size as usize).await
+        delivery_http1(stream, request, size as usize, progress).await
     }
 }
 
@@ -449,10 +473,44 @@ async fn race_two(
 }
 
 #[cfg(target_os = "linux")]
-async fn attempt_source<C: Ctl>(ctl: &C, file: &File, source: &Source) -> Result<Vec<u8>, AttemptFailure> {
+async fn hedge_two(
+    first: impl std::future::Future<Output = Result<Vec<u8>, AttemptFailure>>,
+    second: impl std::future::Future<Output = Result<Vec<u8>, AttemptFailure>>,
+    mut progress: tokio::sync::watch::Receiver<usize>,
+    idle: Duration,
+) -> Result<Vec<u8>, (AttemptFailure, AttemptFailure)> {
+    tokio::pin!(first, second);
+    let timer = tokio::time::sleep(idle);
+    tokio::pin!(timer);
+    loop {
+        // At an exact deadline boundary prefer a verified completion or a
+        // just-arrived data frame over starting another full transfer.
+        tokio::select! {
+            biased;
+            a = &mut first => return match a {
+                Ok(bytes) => Ok(bytes),
+                Err(a) => second.await.map_err(|b| (a, b)),
+            },
+            change = progress.changed() => {
+                if change.is_err() { break; }
+                timer.as_mut().reset(tokio::time::Instant::now() + idle);
+            },
+            _ = &mut timer => break,
+        }
+    }
+    // At most one alternate starts. Both individual source deadlines and
+    // verification remain intact; the verified winner cancels the loser.
+    race_two(first, second).await
+}
+
+#[cfg(target_os = "linux")]
+async fn attempt_source<C: Ctl>(
+    ctl: &C, file: &File, source: &Source,
+    progress: Option<&tokio::sync::watch::Sender<usize>>,
+) -> Result<Vec<u8>, AttemptFailure> {
     let attempt = async {
         match source.kind {
-            SourceKind::Http => http(&source.locator, file.size).await.map_err(|_| AttemptFailure::Transport),
+            SourceKind::Http => http(&source.locator, file.size, progress).await.map_err(|_| AttemptFailure::Transport),
             SourceKind::Workspace => workspace(ctl, &source.locator, file.size).await,
         }
     };
@@ -539,7 +597,12 @@ pub(super) async fn deliver<C: Ctl>(
             // chunks before answering Cat, so dropping a Workspace client's
             // future is not sufficient to cancel that underlying transfer.
             if let Some(second) = sources.get(index + 1).filter(|s| can_race(race, file.size, source, s)) {
-                match race_two(attempt_source(ctl, file, source), attempt_source(ctl, file, second)).await {
+                let (progress_tx, progress_rx) = tokio::sync::watch::channel(0);
+                match hedge_two(
+                    attempt_source(ctl, file, source, Some(&progress_tx)),
+                    attempt_source(ctl, file, second, None),
+                    progress_rx, HTTP_HEDGE_IDLE,
+                ).await {
                     Ok(bytes) => {
                         accepted = Some(bytes);
                         break;
@@ -551,7 +614,7 @@ pub(super) async fn deliver<C: Ctl>(
                 }
                 index += 2;
             } else {
-                match attempt_source(ctl, file, source).await {
+                match attempt_source(ctl, file, source, None).await {
                     Ok(bytes) => {
                         accepted = Some(bytes);
                         break;
@@ -835,6 +898,70 @@ mod tests {
         assert!(dropped.load(Ordering::SeqCst));
         assert_eq!(race_two(async { Err(AttemptFailure::Transport) }, async { Err(AttemptFailure::Integrity) }).await,
             Err((AttemptFailure::Transport, AttemptFailure::Integrity)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn steady_progress_avoids_duplicate_body() {
+        let (tx, rx) = tokio::sync::watch::channel(0);
+        let expected = b"verified";
+        let file = File { size: expected.len() as u64, content: identity(expected), exec: false };
+        let idle = Duration::from_secs(3);
+        let first = checked_attempt(&file, Duration::from_secs(20), async {
+            for offset in 1..=4 {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                tx.send_replace(offset);
+            }
+            Ok(expected.to_vec())
+        });
+        let started = std::sync::atomic::AtomicBool::new(false);
+        let alternate = async {
+            started.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(expected.to_vec())
+        };
+        let before = tokio::time::Instant::now();
+        assert_eq!(hedge_two(first, alternate, rx, idle).await.unwrap(), expected.to_vec());
+        assert_eq!(before.elapsed(), Duration::from_secs(8));
+        assert!(!started.load(std::sync::atomic::Ordering::SeqCst));
+
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn blocked_or_stalled_source_starts_one_bounded_hedge() {
+        let expected = b"verified";
+        let file = File { size: expected.len() as u64, content: identity(expected), exec: false };
+        let idle = Duration::from_secs(3);
+        for progress_before_stall in [false, true] {
+            let (tx, rx) = tokio::sync::watch::channel(0);
+            let before = tokio::time::Instant::now();
+            let first = checked_attempt(&file, Duration::from_secs(20), async {
+                if progress_before_stall {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    tx.send_replace(1);
+                }
+                std::future::pending().await
+            });
+            let second = checked_attempt(&file, Duration::from_secs(20), async {
+                assert_eq!(before.elapsed(), Duration::from_secs(if progress_before_stall { 5 } else { 3 }));
+                Ok(expected.to_vec())
+            });
+            assert_eq!(hedge_two(first, second, rx, idle).await.unwrap(), expected.to_vec());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn first_failure_does_not_wait_for_hedge_timer() {
+        let (_tx, rx) = tokio::sync::watch::channel(0);
+        let before = tokio::time::Instant::now();
+        let result = hedge_two(
+            async { Err(AttemptFailure::Integrity) },
+            async { Err(AttemptFailure::Transport) },
+            rx, Duration::from_secs(3),
+        ).await;
+        assert_eq!(result, Err((AttemptFailure::Integrity, AttemptFailure::Transport)));
+        assert_eq!(before.elapsed(), Duration::ZERO);
     }
 
     #[test]

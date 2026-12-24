@@ -471,6 +471,7 @@ test("browses a device, reads only its observed flow, and probes on explicit req
   }
 });
 
+// covers: R277
 test("manages enrollment invite, request, five-state queue, approve/reject/revoke, audit, and discovery migration", async () => {
   const server = createServer(async (request, response) => {
     const path = new URL(request.url, "http://127.0.0.1").pathname;
@@ -644,6 +645,14 @@ test("manages enrollment invite, request, five-state queue, approve/reject/revok
               joined: false,
               roster_version: null,
               note: "已提交入网申请，等待管理员核对短认证串（SAS）后批准",
+              diagnosis: {
+                stage: "pending_approval",
+                status: "info",
+                label: "等待管理员审批",
+                detail: "申请已提交，等待管理员核对 SAS（MNPQ-RSTV）与公钥指纹后批准",
+                suggestion: "在管理设备上运行 nexus enroll list 查看待审批记录",
+                reason: null,
+              },
             };
             data.enrollment_status = reply.data;
           } else if (request.operation === "enrollment_status" && data.enrollment_status) {
@@ -653,6 +662,14 @@ test("manages enrollment invite, request, five-state queue, approve/reject/revok
               joined: true,
               roster_version: 8,
               note: "管理员已批准，本机已加入网络",
+              diagnosis: {
+                stage: "ok",
+                status: "ok",
+                label: "入网链路正常",
+                detail: "已批准并入网，名册版本 8",
+                suggestion: null,
+                reason: null,
+              },
             };
           } else if (request.operation === "enrollment_approve_start") {
             const rec = data.enrollment_list.records.find((r) => r.request_id === request.request_id);
@@ -844,6 +861,10 @@ test("manages enrollment invite, request, five-state queue, approve/reject/revok
     await reqSection.getByRole("textbox", { name: "自定义发现地址" }).fill("https://self-disc.example.com");
     await reqSection.getByRole("button", { name: "提交入网申请" }).click();
     await reqSection.getByText("MNPQ-RSTV", { exact: true }).waitFor();
+    // R277：管理端透出与 CLI 同一结构的入网诊断摘要（待审批或已入网两种阶段）。
+    const enrollmentDiagnosis = reqSection.locator('[aria-label="入网分阶段诊断"]');
+    await enrollmentDiagnosis.waitFor();
+    assert.ok(["pending_approval", "ok"].includes(await enrollmentDiagnosis.getAttribute("data-stage")));
     await reqSection.getByText(/已加入（名册版本 8）/).waitFor();
 
     // Check discovery status (official default not deployed) and execute migration
