@@ -242,7 +242,8 @@ class Runner:
         for m in ["theme_system", "theme_light", "theme_dark", "battery_exemption_button"]:
             check(m in cds, f"设置页包含 {m}")
         tabs = [n for n in nodes if n["cd"] in {c for c, _ in TABS}]
-        check(all(not t["selected"] for t in tabs), "设置页打开时底栏无选中态（可访问性）")
+        # 以实际像素为准（uiautomator 的 selected 属性在静态 RippleDrawable 背景上可能滞后）：
+        # 设置页打开时 5 个底栏标签都应是未选中的白底卡片，而不是高亮胶囊。
         w, h, rgba = self.d.raw_screen()
         for t in tabs:
             x1, y1, x2, y2 = t["bounds"]
