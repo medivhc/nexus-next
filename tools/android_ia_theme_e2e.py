@@ -33,11 +33,24 @@ class Device:
         self.serial = serial
         self.prefix = ["adb"] + (["-s", serial] if serial else [])
 
-    def run(self, args, binary=False, timeout=60):
-        p = subprocess.run(self.prefix + args, capture_output=True, timeout=timeout)
-        if p.returncode != 0:
-            raise Failure(f"{' '.join(args)}: {p.stderr.decode(errors='replace')[:300]}")
-        return p.stdout if binary else p.stdout.decode(errors="replace")
+    def run(self, args, binary=False, timeout=60, attempts=4):
+        last = None
+        for attempt in range(attempts):
+            try:
+                p = subprocess.run(self.prefix + args, capture_output=True, timeout=timeout)
+                if p.returncode == 0:
+                    return p.stdout if binary else p.stdout.decode(errors="replace")
+                last = Failure(f"{' '.join(args)}: {p.stderr.decode(errors='replace')[:300]}")
+            except subprocess.TimeoutExpired:
+                last = Failure(f"{' '.join(args)}: timeout {timeout}s")
+            # redroid 的 adbd 会周期性 offline / 卡住：重连一次 TCP adb 再重试同一短命令。
+            try:
+                subprocess.run(["adb", "connect", "127.0.0.1:5555"], capture_output=True, timeout=15)
+                subprocess.run(["adb", "reconnect"], capture_output=True, timeout=15)
+            except Exception:
+                pass
+            time.sleep(1.5 + attempt)
+        raise last
 
     def shell(self, script, timeout=60):
         return self.run(["shell", script], timeout=timeout)
