@@ -14,6 +14,10 @@ disable-model-invocation: true
 
 **When to reach for this skill:** Any change to CLI commands, daemon lifecycle, networking (iroh/fabric), terminal proxy, SSH proxy, web enrollment/login, passkey flows, anchor relay, drive sync, or mount. The skill drives the **real binary** and **real browser** — not mocks — and captures evidence (terminal transcripts, screenshots, JSON outputs, session listings) that survives cleanup.
 
+**验收口径入口（2026-12-24 增补）：**
+- [真机与现网 pairwise 矩阵](features/real-device-matrix.md)：Android 覆盖安装/入网/终端矩阵/ADB 发布配对，以及 `doctor`/`path`/`service health` 的现网矩阵记录方式。
+- [验收标注、隔离环境与最小验收集](features/acceptance-and-environment.md)：`PASS(sim|redroid|AOSP|real-device)` / `NOT_RUN` / `BLOCKED(real-device)` 的证据门槛、`NEXUS_DATA_DIR` 隔离写法、沙盒快车道与真机（xc）分工、按改动类型的最小验收集。
+
 ---
 
 ## Launch
@@ -35,7 +39,7 @@ disable-model-invocation: true
 ### Build the web assets (required for web flows)
 
 ```bash
-cd /c/Users/xiangcui/nexus-next
+cd <仓库根目录>
 tools/build-web.sh   # produces web/dist with WASM, xterm.js, index.html
 ```
 
@@ -56,7 +60,7 @@ NEXUS_BIN=target/release/nexus               # adjust for dev profile
 RUN_ROOT=$(mktemp -d -t nexus-verify-XXXXXX)   # on Windows: $env:TEMP\nexus-verify-$(Get-Random)
 mkdir -p "$RUN_ROOT/laptop" "$RUN_ROOT/home"
 
-# laptop = anchor (serves web UI + relay on localhost:8080)
+# laptop = anchor (serves web UI + relay on 127.0.0.1:8080; page/enroll URLs use localhost)
 $NEXUS_BIN --data-dir "$RUN_ROOT/laptop/data" daemon --name laptop \
   --anchor-dev 127.0.0.1:8080 --page-dir web/dist \
   --no-discovery --agent-socket "$RUN_ROOT/laptop/agent.sock" &
@@ -82,7 +86,7 @@ $NEXUS_BIN --data-dir "$RUN_ROOT/laptop/data" status --json
 $NEXUS_BIN --data-dir "$RUN_ROOT/home/data" status --json
 ```
 
-**Ready =** anchor HTTP 200 + both `status --json` return `code=0` with `online=true`.
+**Ready (pre-init) =** anchor HTTP 200 + both `status --json` return valid JSON (ctl reachable). Do not assert `online=true` before init/join/approve — it is not meaningful pre-enrollment; assert it (with retry) only after approval. `status --json` has no `code` field.
 
 ---
 
@@ -96,8 +100,12 @@ nexus_doctor() {
   local run_root=$1
   local bin=$2
   curl -sf http://127.0.0.1:8080 >/dev/null || return 1
-  "$bin" --data-dir "$run_root/laptop/data" status --json | jq -e '.code == 0 and .online == true' >/dev/null || return 1
-  "$bin" --data-dir "$run_root/home/data" status --json | jq -e '.code == 0 and .online == true' >/dev/null || return 1
+  # ctl reachable = status returns valid JSON; online is only asserted post-approve, not here
+  # capture first: piping empty stdout into jq exits 0 and fakes readiness
+  out=$("$bin" --data-dir "$run_root/laptop/data" status --json 2>/dev/null) || return 1
+  printf '%s' "$out" | jq -e 'type == "object" and (has("error") | not)' >/dev/null || return 1
+  out=$("$bin" --data-dir "$run_root/home/data" status --json 2>/dev/null) || return 1
+  printf '%s' "$out" | jq -e 'type == "object" and (has("error") | not)' >/dev/null || return 1
   # Verify ports held by our processes (optional, best-effort)
   return 0
 }
@@ -310,6 +318,18 @@ The skill ships these executables in `.pi/skills/verify-nexus/helpers/`:
 
 ---
 
+## 已知脚本漂移（2026-12-24 实查，未在本任务改脚本）
+
+`.pi/skills/verify-nexus/helpers/` 的 `launch-daemons.sh`、`doctor.sh` 与 `cli-drive.sh` 是早期 CLI 版本写的，直接照跑会与当前 CLI 不一致：
+
+- `launch-daemons.sh` / `doctor.sh` 检查 `status --json` 的 `.code == 0`，但当前 `status --json` 字段是 `{schema, name, node_id, online, role, roster_version, version, started_at_ms, uptime_ms, rtt_ms, path, last_seen_ms, ...}`，没有 `code`；应判 `online == true`（见 `features/acceptance-and-environment.md` 的直接命令）。
+- `cli-drive.sh` 给 `init` 自动追加 `--json` 但没有 `--skip-recovery-check`；当前 CLI 对带 `--json` 的 `init` 会以退出码 102 拒绝，必须显式加 `--skip-recovery-check`（或在终端交互回填）。
+- `features/anchor-relay.md` 把开发锚点的页面/`anchor set`/`web enroll` URL 用 `http://localhost:8080`（通行密钥 RP ID 只接受 `https://<域名>` 或开发用 `http://localhost`；`http://127.0.0.1` 虽是安全上下文，但 RP ID `127.0.0.1` 会被 HTTP 拒绝），而 `--relay`/`curl` 用 `http://127.0.0.1:8080` 与 `--anchor-dev` 监听地址一致、避免 `localhost` 先解析 `::1`。
+
+在这些脚本修正前，以本文的直接命令和新 feature 文档为准；不要用它们产出的失败/跳过结果冒充 `PASS`。
+
+---
+
 ## Feature Map
 
 See `.pi/skills/verify-nexus/features/` for the maintained map. Each feature file answers:
@@ -333,28 +353,35 @@ See `.pi/skills/verify-nexus/features/` for the maintained map. Each feature fil
 # 0. Prerequisites: Rust, wasm tools, Node, Playwright Chromium (see Launch)
 # 1. Build
 cargo build --profile release -p nexus-cli
-.pie/skills/verify-nexus/helpers/build-web.sh
+.pi/skills/verify-nexus/helpers/build-web.sh
 NEXUS_BIN=target/release/nexus
 
-# 2. Launch isolated daemons
+# 2. Isolated daemons (standard isolation: NEXUS_DATA_DIR or --data-dir; there is no NEXUS_HOME)
 RUN_ROOT=$(mktemp -d -t nexus-verify-XXXXXX)
-.pie/skills/verify-nexus/helpers/launch-daemons.sh "$RUN_ROOT" "$NEXUS_BIN"
+mkdir -p "$RUN_ROOT/laptop" "$RUN_ROOT/home" "$RUN_ROOT/evidence/web"
+"$NEXUS_BIN" --data-dir "$RUN_ROOT/laptop/data" daemon --name laptop \
+  --anchor-dev 127.0.0.1:8080 --page-dir web/dist --no-discovery \
+  --agent-socket "$RUN_ROOT/laptop/agent.sock" > "$RUN_ROOT/laptop/daemon.log" 2>&1 &
+echo $! > "$RUN_ROOT/laptop/daemon.pid"
+"$NEXUS_BIN" --data-dir "$RUN_ROOT/home/data" daemon --name home \
+  --relay http://127.0.0.1:8080 --no-discovery \
+  --agent-socket "$RUN_ROOT/home/agent.sock" > "$RUN_ROOT/home/daemon.log" 2>&1 &
+echo $! > "$RUN_ROOT/home/daemon.pid"
+for i in $(seq 1 50); do curl -sf http://127.0.0.1:8080 >/dev/null && break; sleep 0.2; done
+"$NEXUS_BIN" --data-dir "$RUN_ROOT/laptop/data" status --json | jq -e '.online == true'
+"$NEXUS_BIN" --data-dir "$RUN_ROOT/home/data" status --json | jq -e '.online == true'
 
-# 3. Doctor
-.pie/skills/verify-nexus/helpers/doctor.sh "$RUN_ROOT" "$NEXUS_BIN" || exit 1
-
-# 4. Drive CLI flow
-.pie/skills/verify-nexus/helpers/cli-drive.sh "$RUN_ROOT" "$NEXUS_BIN" "$RUN_ROOT/evidence/cli"
-
-# 5. Drive web flow
+# 3. Drive CLI flow (see features/acceptance-and-environment.md for the direct commands;
+#    helpers/cli-drive.sh currently needs the drift fixes listed above)
+# 4. Drive web flow (page/enroll origin must be http://localhost for WebAuthn RP ID)
 node .pi/skills/verify-nexus/helpers/web-drive.mjs \
   --nexus "$NEXUS_BIN" --dist web/dist --run-root "$RUN_ROOT" \
   > "$RUN_ROOT/evidence/web/evidence.json"
 
-# 6. Cleanup (evidence survives)
-.pie/skills/verify-nexus/helpers/cleanup.sh "$RUN_ROOT"
+# 5. Cleanup (evidence survives)
+.pi/skills/verify-nexus/helpers/cleanup.sh "$RUN_ROOT"
 
-# 7. Evidence at $RUN_ROOT/evidence/
+# 6. Evidence at $RUN_ROOT/evidence/
 ```
 
 ---
