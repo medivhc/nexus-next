@@ -1035,6 +1035,8 @@ pub enum DriveRequest {
     Delete { ws: String, force: bool },
     /// 复制文件或目录（同一个工作区里），目标是已存在的文件时被替换，已存在的非空目录拒绝。
     Copy { from: String, to: String },
+    /// 本机所有者主动查询其他存储设备；只复用已有的节点间 DriveInfo。
+    Discover,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1060,6 +1062,30 @@ pub enum DriveResponse {
     Merged { commit: String, conflicts: Vec<String>, sync: DriveSyncReport },
     Where(DriveWhere),
     Deleted { ws: String },
+    Discovered(Vec<DriveDiscoveryNode>),
+}
+
+/// 一次只读的远端工作区发现。每台设备分别保留状态，绝不把未回应当成空目录。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveDiscoveryNode {
+    pub device: String,
+    pub state: DriveDiscoveryState,
+    pub workspaces: Vec<DriveDiscoveryWorkspace>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DriveDiscoveryState {
+    Serving,
+    NotServing,
+    Unreachable,
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveDiscoveryWorkspace {
+    pub name: String,
+    pub head: Option<String>,
 }
 
 /// 一次同步的结果。
