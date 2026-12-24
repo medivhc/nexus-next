@@ -172,8 +172,21 @@ pub fn valid_discovery_url(url: &str) -> bool {
     let Some(rest) = base.strip_prefix("https://").or_else(|| base.strip_prefix("http://")) else {
         return false;
     };
-    let host_part = rest.split('/').next().unwrap_or("");
-    !host_part.is_empty() && !host_part.contains('@')
+    let authority = rest.split('/').next().unwrap_or("");
+    // Keep raw-authority checks before parsing: URL parsers may normalize
+    // omitted hosts, empty ports or percent-encoded authority characters.
+    if authority.is_empty() || authority.contains(['@', '%']) || authority.ends_with(':') {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(base) else {
+        return false;
+    };
+    parsed.host().is_some()
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.query().is_none()
+        && parsed.fragment().is_none()
+        && parsed.port() != Some(0)
 }
 
 /// 规范化发现服务基地址（去除末尾 `/`）。
@@ -971,6 +984,28 @@ mod tests {
             expires_at: Timestamp(expires_at),
         }
         .sign(device)
+    }
+
+    #[test]
+    fn discovery_url_rejects_malformed_authority_preserving_custom_endpoints() {
+        for address in [
+            "https://:443", "https://host:abc", "http://localhost:65536",
+            "https://host:", "https://host:0", "https://[::1]tail",
+            "https://[::1", "https://::1", "https:///host/path", "https://a@host",
+            "https://%68ost", "https://host?query", "https://host#fragment",
+        ] {
+            assert!(!valid_discovery_url(address), "accepted {address}");
+        }
+        for address in [
+            "https://disc.example.test", "https://disc.example.test:8443/prefix",
+            "http://localhost:8080", "http://127.0.0.1:8080",
+            "http://[::1]:8080/path", "http://192.168.1.10:8080",
+        ] {
+            assert!(valid_discovery_url(address), "rejected {address}");
+        }
+        let pinned = format!("https://disc.example.test/prefix#nexus-pin-sha256={}", "ab".repeat(32));
+        assert!(valid_discovery_url(&pinned));
+        assert_eq!(normalize_discovery_url(&pinned), pinned);
     }
 
     #[test]
