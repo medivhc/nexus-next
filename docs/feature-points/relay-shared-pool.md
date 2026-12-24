@@ -37,7 +37,7 @@
 - **F291-1 公共后备默认入池与故障自动接管**
   - Given 未关闭公共后备；When 未给中继、只给 `default`、只给自建、混写、显式公共 URL、配置候选+CLI+锚点等组合；Then 公共后备按上文矩阵默认入池且规范化去重，属于严格低于自有候选的最低档（预留 4/16 名额）；自有全部不可用时公共后备自动接管且无零中继窗口，自有恢复后新路径回自有档且不拆已有流。
 - **F291-2 关闭开关一致性与兼容**
-  - CLI `--public-relay-fallback on|off` > 环境 `NEXUS_PUBLIC_RELAY_FALLBACK` > 默认 `on`，非法值报 `invalid_input` 非零；关闭只停止自动注入，不抹掉显式 `default`/公共 URL；`disabled` 永不复活；Android R285 `ConnectionSettings.relay_public_fallback` 默认 true 且 false 必须显式传给核心（本 run 只做核心侧解析契约，不触碰 Android Java/UI/持久化）；公共后备关闭且无自有候选时如实显示中继禁用。
+  - CLI `--public-relay-fallback on|off` > 环境 `NEXUS_PUBLIC_RELAY_FALLBACK` > 默认 `on`，非法值报 `invalid_input` 并退出 107（仓库 `EXIT_INVALID_INPUT`；订正 spec 中“退出 2”的旧口径）；关闭只停止自动注入，不抹掉显式 `default`/公共 URL；`disabled` 永不复活；Android R285 `ConnectionSettings.relay_public_fallback` 默认 true 且 false 必须显式传给核心（本 run 只做核心侧解析契约，不触碰 Android Java/UI/持久化）；公共后备关闭且无自有候选时如实显示中继禁用。
 - **F291-3 告知文案、诊断与隐私/可用性边界**
   - Given 开关 on/off × 有/无自有 × 接管/全部不可用；When `relay ls`/`relay ls --json`/`doctor`/`doctor --node`；Then 展示对应中文告知（公共后备开启/关闭、元数据告知、关闭方式、接管原因），不含 home/主中继；Android 文案指向 R285 公共中继后备开关不引用 CLI 旗标；不泄露凭据；真实公网/蜂窝可达性与移动耗电 `NOT_RUN`。
 
