@@ -20,3 +20,10 @@
   - Given 有选中路径且近 X（30s）秒 rx 字节增长；When 探针超时；Then 进入 degraded（`online=true, degraded=true`）不翻离线，连续 ≥3 次失败才 offline；`ls`/`status`/`doctor` 与 JSON 分别显示「在线」「在线但慢」「离线」。
 - **F294-3 6s RTT 不横跳与真死有界离线**
   - Given 6s RTT peer 在自适应超时内响应或探针超时但选中路径仍有 rx 增长；Then 不横跳判离线；Given 连续 3 次失败或路径无增长；Then 有界判离线；「selected 活跃而 online 恒 0」在状态机与运行时列表断言不可复现。
+
+## R295 地址通告双侧过滤（G3）
+
+- **F295-1 通告侧过滤与 EasyTier 虚拟网卡覆盖**
+  - Given 候选含 `127.0.0.1:3341`/unspecified relay URL，或本机虚拟网卡（含 EasyTier tun `10.144.144.x`）；When `current_addr()`/`local_hint()` 生成通告；Then 通告不含 loopback/unspecified relay URL，也不含虚拟网卡 IP；`allow_loopback_relays=true`（显式 local-only/测试）保留 loopback relay；R189 EasyTier tun 被判为虚拟并剥离。
+- **F295-2 接收侧毒 hint 过滤与 virtual_direct=true 回归**
+  - Given 对端 hint 含 loopback relay 与虚拟网段 IP；When `add_hint()`/`hint_addr()` 接收并拨号；Then loopback relay 与 `virtual_direct=false` 时虚拟网段 IP 被剥离，真实连接不产生 loopback relay/虚拟 IP 的 `path.opened`；Given `virtual_direct=true`；Then 虚拟地址保留行为不变；复用 `relay_url_is_loopback` 与虚拟网段判定，不写第二份。

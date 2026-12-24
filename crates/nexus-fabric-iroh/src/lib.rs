@@ -205,6 +205,8 @@ pub struct Config {
     pub public_relay_fallback: bool,
     /// 测试/私有部署注入公共后备地址集合；`None` 使用 iroh 官方 4 个公共地区地址。
     pub public_relay_urls: Option<Vec<String>>,
+    /// R295：显式保留 loopback/unspecified 中继 URL 用于本机开发/测试（默认 false，通告与接收双侧过滤）。
+    pub allow_loopback_relays: bool,
     /// 出站代理（R197）：中继、PKARR、发现服务等全部出站 HTTP(S) 共用。
     /// 默认直连；`NEXUS_RELAY_PROXY_FROM_ENV=1` 兼容等价于 `Env`。
     #[cfg(not(target_arch = "wasm32"))]
@@ -214,7 +216,7 @@ pub struct Config {
 impl Config {
     /// 只在本机回环地址上通信，不连任何外部服务。用于测试。
     pub fn local_only() -> Self {
-        Self { relay: Relay::Disabled, discovery: false, bind: Some(([127, 0, 0, 1], 0).into()), direct: true, scheduling: true, rendezvous: None, allow_virtual_direct: true, keepalive: None, public_relay_fallback: false, public_relay_urls: None, #[cfg(not(target_arch = "wasm32"))] egress_proxy: EgressProxy::Off }
+        Self { relay: Relay::Disabled, discovery: false, bind: Some(([127, 0, 0, 1], 0).into()), direct: true, scheduling: true, rendezvous: None, allow_virtual_direct: true, keepalive: None, public_relay_fallback: false, public_relay_urls: None, allow_loopback_relays: true, #[cfg(not(target_arch = "wasm32"))] egress_proxy: EgressProxy::Off }
     }
 }
 
@@ -234,6 +236,7 @@ impl Default for Config {
             keepalive: None,
             public_relay_fallback: true,
             public_relay_urls: None,
+            allow_loopback_relays: false,
             #[cfg(not(target_arch = "wasm32"))]
             egress_proxy: EgressProxy::Direct,
         }
@@ -319,6 +322,8 @@ pub struct IrohTransport {
     /// 通告时不带本机虚拟地址，拨号时不用落在虚拟网段里的对端地址。
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     allow_virtual_direct: bool,
+    /// R295：显式允许 loopback/unspecified 中继 URL（默认 false：通告与接收双侧过滤）。
+    allow_loopback_relays: bool,
     /// 虚拟网段缓存（R189）：接口扫描读 sysfs，5 秒内复用。
     /// 内容是（本机虚拟地址，虚拟网段）。
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -697,6 +702,7 @@ impl IrohTransport {
             own_rx: RefCell::new(Some(own_rx)),
             relay_only: !config.direct,
             allow_virtual_direct: config.allow_virtual_direct,
+            allow_loopback_relays: config.allow_loopback_relays,
             virtual_nets_cache: RefCell::default(),
             offline,
             scheduling: config.scheduling,
@@ -909,6 +915,7 @@ impl IrohTransport {
     /// hint 入库后隧道才起来时，入库时的过滤看不见新接口。
     fn hint_addr(&self, node: NodeId) -> Option<EndpointAddr> {
         let mut addr = self.hints.borrow().get(&node).cloned()?;
+        strip_unusable_relays(&mut addr, self.allow_loopback_relays);
         strip_virtual_addrs(&mut addr, &self.virtual_filter().1);
         Some(addr)
     }
@@ -937,11 +944,15 @@ impl IrohTransport {
                 addr = addr.with_ip_addr(sock);
             }
         }
-        // R189：不通告本机虚拟网卡上的地址（对端拿它当直连会和中继路径反复切换）。
-        // 精确匹配本机虚拟地址，不按网段，免得误剥重叠网段里的物理地址。
-        let own = self.virtual_filter().0;
-        if !own.is_empty() {
-            addr.addrs.retain(|a| !matches!(a, iroh::TransportAddr::Ip(s) if own.contains(&s.ip())));
+        // R295：通告侧同样过滤 loopback/unspecified relay URL（与接收侧共用 relay_url_is_loopback）。
+        strip_unusable_relays(&mut addr, self.allow_loopback_relays);
+        // R189/R295：不通告本机虚拟网卡上的地址（含 EasyTier tun），同时按本机虚拟网段兜底过滤。
+        let (own, nets) = self.virtual_filter();
+        if !own.is_empty() || !nets.is_empty() {
+            addr.addrs.retain(|a| match a {
+                iroh::TransportAddr::Ip(s) => !own.contains(&s.ip()) && !metered::in_virtual_net(s.ip(), &nets),
+                _ => true,
+            });
         }
         addr
     }
@@ -969,6 +980,22 @@ async fn dial_timeout<F: std::future::Future>(dur: std::time::Duration, fut: F) 
         let _ = dur;
         Ok(fut.await)
     }
+}
+
+/// R295：去掉 loopback/unspecified relay URL（复用 `nexus_fabric::relay_url_is_loopback`）。
+fn strip_unusable_relays(addr: &mut EndpointAddr, allow_loopback: bool) {
+    if !allow_loopback {
+        addr.addrs.retain(|a| !matches!(
+            a,
+            iroh::TransportAddr::Relay(u) if nexus_fabric::relay_url_is_loopback(u.as_str())
+        ));
+    }
+}
+
+/// R295：接收侧一次性过滤（loopback relay + virtual_direct=false 时的虚拟网段 IP），供 add_hint 与单测共用。
+fn filter_hint_addrs(addr: &mut EndpointAddr, nets: &[(std::net::IpAddr, u8)], allow_loopback: bool) {
+    strip_unusable_relays(addr, allow_loopback);
+    strip_virtual_addrs(addr, nets);
 }
 
 /// 去掉落在虚拟网段里的 IP 地址（R189）；中继与自定义传输地址不动。
@@ -1098,8 +1125,9 @@ impl Transport for IrohTransport {
         for c in existing_customs {
             addr.addrs.insert(c);
         }
-        // R189：对端通告了虚拟网段里的地址也不尝试（经隧道才够得着，不是真直连）。
-        strip_virtual_addrs(&mut addr, &self.virtual_filter().1);
+        // R295：接收侧一次过滤 loopback/unspecified relay URL 与虚拟网段 IP
+        // （virtual_direct=true 时 virtual_filter 为空，行为不变）。
+        filter_hint_addrs(&mut addr, &self.virtual_filter().1, self.allow_loopback_relays);
         if node != self.me {
             self.hints.borrow_mut().insert(node, addr);
         }
@@ -2093,4 +2121,70 @@ mod tests {
         assert!(!should_replace_cached(small, large, true, true));
         assert!(!should_replace_cached(large, small, false, false));
     }
+
+    // covers: R295 F295-1, F295-2
+    #[test]
+    fn r295_filter_hint_strips_loopback_relay_and_virtual_net_reusing_existing_checks() {
+        let node = NodeId(*SecretKey::from_bytes(&[11; 32]).public().as_bytes());
+        let id = iroh::EndpointId::from_bytes(&node.0).unwrap();
+        let mut addr = EndpointAddr::new(id)
+            .with_relay_url("http://127.0.0.1:3341".parse().unwrap())
+            .with_relay_url("https://signal.bewith.link".parse().unwrap())
+            .with_ip_addr("10.144.144.11:4433".parse().unwrap())
+            .with_ip_addr("192.168.1.20:4433".parse().unwrap());
+        let nets = vec![("10.144.144.0".parse().unwrap(), 24u8)];
+        filter_hint_addrs(&mut addr, &nets, false);
+        let relays: Vec<String> = addr.addrs.iter().filter_map(|a| match a {
+            iroh::TransportAddr::Relay(u) => Some(u.to_string()),
+            _ => None,
+        }).collect();
+        assert_eq!(relays, vec!["https://signal.bewith.link/".to_string()], "loopback relay 必须被剥离");
+        let ips: Vec<String> = addr.ip_addrs().map(|a| a.to_string()).collect();
+        assert_eq!(ips, vec!["192.168.1.20:4433".to_string()], "虚拟网段 IP 必须被剥离");
+
+        // 显式 local-only（allow_loopback=true）保留 loopback relay，但 virtual_direct=false 仍剥离虚拟 IP。
+        let mut addr2 = EndpointAddr::new(id)
+            .with_relay_url("http://127.0.0.1:3341".parse().unwrap())
+            .with_ip_addr("10.144.144.11:4433".parse().unwrap());
+        filter_hint_addrs(&mut addr2, &nets, true);
+        assert!(addr2.addrs.iter().any(|a| matches!(a, iroh::TransportAddr::Relay(u) if u.as_str().contains("127.0.0.1"))));
+        assert_eq!(addr2.ip_addrs().count(), 0);
+
+        // virtual_direct=true 回归：nets 为空时虚拟网段 IP 原样保留。
+        let mut addr3 = EndpointAddr::new(id)
+            .with_relay_url("http://127.0.0.1:3341".parse().unwrap())
+            .with_ip_addr("10.144.144.11:4433".parse().unwrap());
+        filter_hint_addrs(&mut addr3, &[], false);
+        assert_eq!(addr3.ip_addrs().count(), 1);
+        assert!(!addr3.addrs.iter().any(|a| matches!(a, iroh::TransportAddr::Relay(_))));
+    }
+
+    // covers: R295 F295-1
+    #[tokio::test(flavor = "current_thread")]
+    async fn r295_current_addr_hides_loopback_relay_unless_explicit_local_only() {
+        let config = |allow_loopback_relays| Config {
+            relay: Relay::Pool(vec!["http://127.0.0.1:3341".to_string()]),
+            discovery: false,
+            bind: Some(([127, 0, 0, 1], 0).into()),
+            direct: true,
+            scheduling: true,
+            rendezvous: None,
+            allow_virtual_direct: false,
+            keepalive: None,
+            public_relay_fallback: false,
+            public_relay_urls: None,
+            allow_loopback_relays,
+            egress_proxy: EgressProxy::Off,
+        };
+        let t = IrohTransport::bind([12; 32], config(false)).await.unwrap();
+        let hint = t.local_hint();
+        let decoded = decode_hint(t.node_id(), &hint).unwrap();
+        assert!(!decoded.addrs.iter().any(|a| matches!(a, iroh::TransportAddr::Relay(u) if nexus_fabric::relay_url_is_loopback(u.as_str()))),
+            "通告侧 local_hint/current_addr 不得含 loopback relay");
+        // local-only 显式开关保留 loopback relay（本机开发/测试）。
+        let t2 = IrohTransport::bind([13; 32], config(true)).await.unwrap();
+        let decoded2 = decode_hint(t2.node_id(), &t2.local_hint()).unwrap();
+        assert!(decoded2.addrs.iter().any(|a| matches!(a, iroh::TransportAddr::Relay(u) if u.as_str().contains("127.0.0.1"))));
+    }
+
 }

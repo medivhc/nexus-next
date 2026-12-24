@@ -18,7 +18,7 @@ async fn local_relay() -> (iroh_relay::server::Server, String) {
 
 /// 只经中继的节点（没有 UDP 直连），中继池是 `relays`。
 async fn relay_only(seed: u8, relays: Vec<String>) -> IrohTransport {
-    IrohTransport::bind([seed; 32], Config { relay: Relay::Pool(relays), discovery: false, bind: None, direct: false, scheduling: true, rendezvous: None, allow_virtual_direct: false, keepalive: None, public_relay_fallback: false, public_relay_urls: None,  egress_proxy: nexus_fabric_iroh::EgressProxy::Off })
+    IrohTransport::bind([seed; 32], Config { relay: Relay::Pool(relays), discovery: false, bind: None, direct: false, scheduling: true, rendezvous: None, allow_virtual_direct: false, keepalive: None, public_relay_fallback: false, public_relay_urls: None, allow_loopback_relays: true,  egress_proxy: nexus_fabric_iroh::EgressProxy::Off })
         .await
         .unwrap()
 }
@@ -736,6 +736,7 @@ async fn public_relay_fallback_takes_over_when_own_relay_exits() {
                             keepalive: None,
                             public_relay_fallback: true,
                             public_relay_urls: Some(fallback),
+                            allow_loopback_relays: true,
                             egress_proxy: nexus_fabric_iroh::EgressProxy::Off,
                         },
                     )
@@ -1027,5 +1028,57 @@ async fn relay_connection_is_reused_under_steady_pool() {
             }
         })
         .await;
+}
+
+// covers: R295 F295-1, F295-2
+#[tokio::test(flavor = "current_thread")]
+async fn r295_poison_hint_never_opens_loopback_or_virtual_path() {
+    tokio::task::LocalSet::new().run_until(async {
+        let (_relay, loopback_relay) = local_relay().await;
+        let config = || Config {
+            relay: Relay::Disabled,
+            discovery: false,
+            bind: Some(([127, 0, 0, 1], 0).into()),
+            direct: true,
+            scheduling: true,
+            rendezvous: None,
+            allow_virtual_direct: false,
+            keepalive: None,
+            public_relay_fallback: false,
+            public_relay_urls: None,
+            allow_loopback_relays: false,
+            egress_proxy: nexus_fabric_iroh::EgressProxy::Off,
+        };
+        let a = IrohTransport::bind([41; 32], config()).await.unwrap();
+        let b = std::rc::Rc::new(IrohTransport::bind([42; 32], config()).await.unwrap());
+        spawn_echo(b.clone());
+        let b_hint = b.local_hint();
+        let raw = nexus_wire::hex_decode(&b_hint).expect("b hint hex");
+        assert_eq!(raw.first(), Some(&0xa2));
+        let mut addrs: std::collections::BTreeSet<iroh::TransportAddr> =
+            postcard::from_bytes(&raw[1..]).expect("b hint addrs");
+        addrs.insert(iroh::TransportAddr::Relay(loopback_relay.parse().unwrap()));
+        addrs.insert(iroh::TransportAddr::Ip("10.144.144.11:4433".parse().unwrap()));
+        let mut bytes = vec![0xa2];
+        bytes.extend(postcard::to_allocvec(&addrs).unwrap());
+        let poison = nexus_wire::hex_encode(&bytes);
+        a.add_hint(b.node_id(), &poison);
+        let before = nexus_fabric::diag::recent_in_memory().len();
+        echo_once(&a, b.node_id()).await.expect("毒 hint 不应阻止经合法直连地址连上");
+        // 等路径事件落盘（连接建立后 path.opened 已同步/异步发出）。
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let events = nexus_fabric::diag::recent_in_memory();
+        let peer = b.node_id().short();
+        let opened: Vec<_> = events[before.min(events.len())..]
+            .iter()
+            .filter(|e| e.kind == "path.opened" && e.str("peer") == Some(peer.as_str()))
+            .collect();
+        assert!(!opened.iter().any(|e| e.str("path") == Some("relay") && e.str("remote").is_some_and(|r| r.contains("127.0.0.1"))),
+            "毒 hint 的 loopback relay 不得产生 path.opened：{opened:?}");
+        assert!(!opened.iter().any(|e| e.str("remote").is_some_and(|r| r.contains("10.144.144"))),
+            "虚拟网段 IP 不得产生 path.opened：{opened:?}");
+        assert!(a.managed_paths(b.node_id()).iter().all(|p| p.path.kind == nexus_core_proto::PathKind::Direct),
+            "毒 hint 后只应保留合法直连路径");
+    }).await;
 }
 

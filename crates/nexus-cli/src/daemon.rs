@@ -53,6 +53,7 @@ pub fn transport_config_with_public_fallback(
         keepalive: None,
         public_relay_fallback: public_fallback,
         public_relay_urls: public_urls.map(|v| v.to_vec()),
+        allow_loopback_relays: false,
         egress_proxy: nexus_fabric_iroh::EgressProxy::Direct,
     })
 }

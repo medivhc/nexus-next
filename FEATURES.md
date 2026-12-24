@@ -1518,3 +1518,7 @@
 ### R294 online 判定一致性（G2）
 - 状态：已实现（运行时探针健康状态机 + CLI/doctor 渲染；单测与运行时缓存测试 PASS，真机 `NOT_RUN`。见 [需求与验收](docs/feature-points/relay-rootfix-gaps.md#r294-online-判定一致性g2)）
 - peer 探针超时按历史 RTT EWMA 缩放 `clamp(4×EWMA,5s,20s)`；选中路径存在且近 30s rx 增长时，探针超时只记 degraded（在线但慢），连续 ≥3 次失败才离线；`ls`/`status`/`doctor` 与 JSON 区分在线、在线但慢（`degraded`）、离线，并记 `peer.degraded` 事件。
+
+### R295 地址通告双侧过滤（G3）
+- 状态：已实现（通告/接收双侧过滤 + EasyTier tun 分类回归；本地单测与毒 hint 回环集成测试 PASS，真机 `NOT_RUN`。见 [需求与验收](docs/feature-points/relay-rootfix-gaps.md#r295-地址通告双侧过滤g3)）
+- 通告侧 `current_addr()`/`local_hint()` 排除 loopback/unspecified relay URL 与虚拟网卡 IP（含 EasyTier tun，按虚拟网段兜底）；接收侧 `add_hint()`/`hint_addr()` 剥离 loopback relay 与 `virtual_direct=false` 时的虚拟网段 IP；复用既有 `relay_url_is_loopback` 与虚拟网段判定；显式 `allow_loopback_relays` local-only/测试开关保留；`virtual_direct=true` 行为不变。

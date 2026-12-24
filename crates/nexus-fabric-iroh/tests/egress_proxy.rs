@@ -101,6 +101,7 @@ fn config(rendezvous_url: String, egress_proxy: EgressProxy) -> Config {
         keepalive: None,
         public_relay_fallback: false,
         public_relay_urls: None,
+        allow_loopback_relays: true,
         egress_proxy,
     }
 }
