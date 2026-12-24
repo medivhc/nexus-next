@@ -1391,7 +1391,7 @@
 
 ### R285 Android 新装默认中继与碰头预置
 - 状态：已实现（本地 JDK/Rust/Android 逻辑验证见 [需求与验收](docs/feature-points/android-upgrade-continuity.md)；真实手机公网 signal/碰头可达性、模拟器 e2e `NOT_RUN`）
-- 新装首次启动且当前网络 profile 无既有连接/入网/身份文件、无旧 `nexus_relay` prefs 时，写入默认中继候选 `https://signal.bewith.link` 与碰头候选 `https://signal.bewith.link/pkarr`、`http://124.221.50.187:3341/pkarr`（按序，公共后备均 false）；`seeded=true` 一次性写盘（`commit()` 同步）。
+- 新装首次启动且当前网络 profile 无既有连接/入网/身份文件、无旧 `nexus_relay` prefs 时，写入默认中继候选 `https://signal.bewith.link`（`relay_public_fallback=true`，R291 默认中继公共后备开启）与碰头候选 `https://signal.bewith.link/pkarr`、`http://124.221.50.187:3341/pkarr`（按序，`rendezvous_public_fallback=false`）；`seeded=true` 一次性写盘（`commit()` 同步）；用户可关闭中继公共后备，已保存 JSON 的显式 false 不被默认值覆盖。
 - 任一既有 `nexus_relay` 键、core 文件（`connectivity-v1.bin`/`roster.bin`/`enrollment-v1.bin`/`device_key.bin`）、`network-profiles.properties` 普通文件（含仅 legacy）或 `network-profiles/` 子目录存在时不注入默认：旧 prefs 迁移保留旧语义且保留原 prefs；既有 profile 保存空候选 + 公共后备 true；之后清空候选绝不重新注入。
 - 「中继与碰头」设置页同时编辑中继/碰头候选（添加/编辑/删除/清空、公共后备开关、HTTP 非阻断提示、空态文案），保存失败回滚原设置；损坏配置不覆写并显示固定横幅，Java 启动传 `publicFallbackOnly()` 合法 JSON 给核心，非法 JSON 直接拒绝。
 - 核心启动接收 `connectionJson` 与可选 `relayOverride`/`rendezvousOverride`（自动化 `.Automation` 覆盖对应侧），按候选顺序展开多候选与公共后备，空且无后备用 `disabled`；不改桌面/CLI 全局默认与根签名配置语义。

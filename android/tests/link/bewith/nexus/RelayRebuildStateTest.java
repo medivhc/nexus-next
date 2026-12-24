@@ -57,7 +57,7 @@ public final class RelayRebuildStateTest {
         check(stop >= 0 && stopEnd > stop, "ACTION_STOP 分支存在");
         check(src.substring(stop, stopEnd).contains("relayState.stopped()"), "停止分支清空待重建状态");
         check(src.contains("relayState.consumePendingConnectionJson("), "重建消费 pending 连接 JSON");
-        check(src.contains("relayState.lastRelayOverride()"), "nativeStart 使用状态中的 override");
+        check(src.contains("relayState.relayOverride()"), "nativeStart 使用状态中的 override");
         check(src.contains("relayState.started("), "启动时更新状态 override");
     }
 }

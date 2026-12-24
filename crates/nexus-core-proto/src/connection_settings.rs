@@ -31,7 +31,8 @@ impl Default for ConnectionSettings {
             version: PREFS_KEY_VERSION,
             seeded: true,
             relay_candidates: vec![DEFAULT_RELAY.to_string()],
-            relay_public_fallback: false,
+            // R291：新装中继默认允许公共中继后备；碰头公共后备仍默认关闭（用户可关/开）。
+            relay_public_fallback: true,
             rendezvous_candidates: vec![
                 DEFAULT_RENDEZVOUS_1.to_string(),
                 DEFAULT_RENDEZVOUS_2.to_string(),
@@ -284,9 +285,15 @@ mod tests {
         let s = ConnectionSettings::default();
         assert_eq!(s.relay_candidates, vec![DEFAULT_RELAY]);
         assert_eq!(s.rendezvous_candidates, vec![DEFAULT_RENDEZVOUS_1, DEFAULT_RENDEZVOUS_2]);
-        assert_eq!(s.effective_relays(), vec![DEFAULT_RELAY]);
+        assert!(s.relay_public_fallback, "R291 新装中继公共后备默认 true");
+        assert!(!s.rendezvous_public_fallback, "碰头公共后备默认仍 false");
+        assert_eq!(s.effective_relays(), vec![DEFAULT_RELAY, "default"]);
+        assert_eq!(s.effective_rendezvous(), vec![DEFAULT_RENDEZVOUS_1, DEFAULT_RENDEZVOUS_2]);
         let json = s.to_json();
         assert_eq!(ConnectionSettings::from_json(&json).unwrap(), s);
+        let explicit_off = ConnectionSettings::from_json(&s.to_json().replace("\"relay_public_fallback\":true", "\"relay_public_fallback\":false")).unwrap();
+        assert!(!explicit_off.relay_public_fallback, "已保存显式 false 不得被默认值覆盖");
+        assert_eq!(explicit_off.effective_relays(), vec![DEFAULT_RELAY]);
         let empty = ConnectionSettings::public_fallback_only();
         assert_eq!(empty.effective_relays(), vec!["default"]);
         let off = ConnectionSettings { relay_public_fallback: false, rendezvous_public_fallback: false, relay_candidates: vec![], rendezvous_candidates: vec![], ..empty };

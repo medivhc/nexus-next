@@ -1624,7 +1624,9 @@ mod connection_settings_tests {
         use nexus_core_proto::connection_settings::ConnectionSettings;
         let defaults = ConnectionSettings::default().to_json();
         let (cfg, extra) = start_transport(None, None, Some(&defaults), true).unwrap();
-        assert_eq!(cfg.relay, nexus_fabric_iroh::Relay::Custom("https://signal.bewith.link".into()));
+        let nexus_fabric_iroh::Relay::Pool(pool) = cfg.relay else { panic!("R291 默认中继含公共后备，应为池") };
+        assert_eq!(pool[0], "https://signal.bewith.link");
+        assert!(pool.len() > 1);
         assert_eq!(cfg.rendezvous.as_deref(), Some("https://signal.bewith.link/pkarr"));
         assert_eq!(extra, vec!["http://124.221.50.187:3341/pkarr".to_string()]);
         // relay override 只影响中继侧，碰头仍来自连接配置
@@ -1634,9 +1636,14 @@ mod connection_settings_tests {
         assert_eq!(extra.len(), 1);
         // rendezvous override 只影响碰头侧：disabled 为空，不偷偷切回默认
         let (cfg, extra) = start_transport(None, Some("disabled"), Some(&defaults), true).unwrap();
-        assert_eq!(cfg.relay, nexus_fabric_iroh::Relay::Custom("https://signal.bewith.link".into()));
+        let nexus_fabric_iroh::Relay::Pool(pool) = cfg.relay else { panic!("默认中继池") };
+        assert_eq!(pool[0], "https://signal.bewith.link");
         assert_eq!(cfg.rendezvous, None);
         assert!(extra.is_empty());
+        // 已保存显式 relay false 不被新默认 true 覆盖：只走预置中继。
+        let explicit_off = defaults.replace("\"relay_public_fallback\":true", "\"relay_public_fallback\":false");
+        let (cfg, _) = start_transport(None, None, Some(&explicit_off), true).unwrap();
+        assert_eq!(cfg.relay, nexus_fabric_iroh::Relay::Custom("https://signal.bewith.link".into()));
         let (cfg, extra) = start_transport(Some("disabled"), Some("default"), Some(&defaults), true).unwrap();
         assert_eq!(cfg.relay, nexus_fabric_iroh::Relay::Disabled);
         assert_eq!(cfg.rendezvous.as_deref(), Some(nexus_fabric_iroh::rendezvous::DEFAULT_URL));

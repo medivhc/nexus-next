@@ -100,6 +100,13 @@ public final class ConnectionStoreTest {
         check(conn.commits == 1, "一次性 commit 写入");
         check(conn.getString(ConnectionSettings.KEY_JSON, "").equals(ConnectionSettings.defaults().toJson()), "持久化 JSON 精确");
         check(legacy.data.isEmpty(), "不写旧 prefs");
+        // 已保存的显式 relay_public_fallback=false 不得被新默认 true 覆盖。
+        ConnectionSettings explicitOff = ConnectionSettings.fromJson(
+            ConnectionSettings.defaults().toJson().replace("\"relay_public_fallback\":true", "\"relay_public_fallback\":false"));
+        ConnectionStore.save(conn, explicitOff);
+        ConnectionSettings reloadedOff = ConnectionStore.ensureInitialized(conn, legacy, files, data);
+        check(!reloadedOff.relayPublicFallback(), "显式 relay false 重读保持 false");
+        check(reloadedOff.toJson().equals(explicitOff.toJson()), "显式 false JSON 不改写");
         // 用户清空候选并保存后，再次 ensureInitialized 绝不重新注入默认。
         ConnectionSettings cleared = ConnectionSettings.of(false, new ArrayList<String>(), false, new ArrayList<String>());
         ConnectionStore.save(conn, cleared);

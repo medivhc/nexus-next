@@ -43,6 +43,8 @@ final class ConnectionSettings {
     static ConnectionSettings defaults() {
         ConnectionSettings s = new ConnectionSettings();
         s.relayCandidates.add(DEFAULT_RELAY);
+        // R291：新装中继默认允许公共中继后备；碰头公共后备仍默认关闭（用户可关/开）。
+        s.relayPublicFallback = true;
         s.rendezvousCandidates.add(DEFAULT_RENDEZVOUS_1);
         s.rendezvousCandidates.add(DEFAULT_RENDEZVOUS_2);
         return s;

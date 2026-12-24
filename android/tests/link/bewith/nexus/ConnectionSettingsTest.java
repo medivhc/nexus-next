@@ -69,14 +69,24 @@ public final class ConnectionSettingsTest {
         check(s.getRelayCandidates().equals(Arrays.asList("https://signal.bewith.link")), "默认中继");
         check(s.getRendezvousCandidates().equals(Arrays.asList(
             "https://signal.bewith.link/pkarr", "http://124.221.50.187:3341/pkarr")), "默认碰头两条");
-        check(!s.relayPublicFallback() && !s.rendezvousPublicFallback(), "默认公共后备关闭");
+        check(s.relayPublicFallback() && !s.rendezvousPublicFallback(), "R291 默认中继后备 true、碰头后备 false");
+        check(s.effectiveRelays().equals(Arrays.asList("https://signal.bewith.link", "default")),
+            "默认中继有效列表含公共后备");
+        check(s.effectiveRendezvous().equals(Arrays.asList(
+            "https://signal.bewith.link/pkarr", "http://124.221.50.187:3341/pkarr")),
+            "默认碰头有效列表不含公共后备");
         String expected = "{\"version\":1,\"seeded\":true,"
-            + "\"relay_candidates\":[\"https://signal.bewith.link\"],\"relay_public_fallback\":false,"
+            + "\"relay_candidates\":[\"https://signal.bewith.link\"],\"relay_public_fallback\":true,"
             + "\"rendezvous_candidates\":[\"https://signal.bewith.link/pkarr\",\"http://124.221.50.187:3341/pkarr\"],"
             + "\"rendezvous_public_fallback\":false}";
         check(s.toJson().equals(expected), "默认 JSON 精确：" + s.toJson());
         ConnectionSettings parsed = ConnectionSettings.fromJson(expected);
         check(parsed.equals(s), "JSON 往返");
+        ConnectionSettings explicitOff = ConnectionSettings.fromJson(
+            expected.replace("\"relay_public_fallback\":true", "\"relay_public_fallback\":false"));
+        check(!explicitOff.relayPublicFallback(), "已保存显式 false 不得被默认值覆盖");
+        check(explicitOff.effectiveRelays().equals(Arrays.asList("https://signal.bewith.link")),
+            "显式关闭后备时有效列表只含候选");
         ConnectionSettings fallback = ConnectionSettings.publicFallbackOnly();
         check(fallback.getRelayCandidates().isEmpty() && fallback.relayPublicFallback(), "公共后备模型");
         check(ConnectionSettings.fromJson(fallback.toJson()).equals(fallback), "公共后备往返");
@@ -154,7 +164,7 @@ public final class ConnectionSettingsTest {
         expectParse(base.replace("\"version\":1", "\"version\":2"), "version");
         expectParse(base.replace("\"version\":1,", ""), "version");
         expectParse(base.replace("\"seeded\":true,", ""), "field");
-        expectParse(base.replace("\"relay_public_fallback\":false", "\"relay_public_fallback\":\"false\""), "field");
+        expectParse(base.replace("\"relay_public_fallback\":true", "\"relay_public_fallback\":\"false\""), "field");
         expectParse(base.replace("}", ",\"extra\":1}"), "field");
         expectParse(base.replace("\"version\":1", "\"version\":1,\"version\":1"), "field");
         expectParse("not json", "parse");

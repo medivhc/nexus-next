@@ -32,7 +32,7 @@
 功能点与验收：
 
 - **F285-1 首次预置**
-  - Given 清空应用数据的新装（无 `nexus_relay`、`nexus_connection`、身份/入网文件）；When 首次启动/读取连接设置；Then 持久化 JSON 严格为默认值（中继 `https://signal.bewith.link`，碰头两条按序，两个 fallback=false，`seeded=true`），`effectiveRelays()`/`effectiveRendezvous()` 对应；`commit()` 成功。
+  - Given 清空应用数据的新装（无 `nexus_relay`、`nexus_connection`、身份/入网文件）；When 首次启动/读取连接设置；Then 持久化 JSON 严格为默认值（中继 `https://signal.bewith.link`、`relay_public_fallback=true`，碰头两条按序、`rendezvous_public_fallback=false`，`seeded=true`），`effectiveRelays()` 含 `default`、`effectiveRendezvous()` 为两条；`commit()` 成功；用户仍可关闭中继公共后备，已保存的显式 `false` 重读/升级后保持 `false` 不被默认值覆盖（R291 同步）。
   - 覆盖：`ConnectionSettingsTest.java`、`ConnectionStoreTest.java`（`covers: R285 F285-1 F285-2 F285-3`）。
 - **F285-2 既有迁移与不重种**
   - Given 旧 `nexus_relay` 的 `selected`/`custom`；When ensureInitialized；Then 有效选择为 URL 时迁移为 `[selected]+旧列表其余` 且 relay fallback=false；有效选择 default 时旧列表 + relay fallback=true；碰头空 + public fallback=true；保留旧 prefs；之后清空不重种。
