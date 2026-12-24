@@ -10,6 +10,7 @@ M11.5 起完整节点和 Android 的用户态协议栈 ipstack 1.0.1 也在这�
 
 | 改动 | 位置 | 原因 |
 | --- | --- | --- |
+| NEXUS: R281 电源模式路径心跳/空闲超时放宽：仅显式调用 `default_path_keep_alive_interval_relaxed` / `default_path_max_idle_timeout_relaxed` 时绕过 5s/15s 上限 | iroh `src/endpoint/quic.rs` | 移动端平衡/省电心跳 25s/60s、空闲超时按比例放宽；桌面默认仍 1s/5s |
 | 发出的接口跟源地址走（`IP_PKTINFO` 的接口编号） | noq-udp `src/unix.rs`、`src/nexus_ifindex.rs` | 一个套接字上的多条路径分别从各自的网络接口出去（有线、5G） |
 | 直连路径都保留、都是 Available；任一连接上的直连路径在到同一设备的所有连接上打开 | iroh `src/socket/remote_map/remote_state.rs`（`NEXUS_SINGLE_IP_PATH`） | 原来只保留一条直连路径，其余关掉 |
 | 多路径时每 5 秒检查，本机地址没有路径就重新打洞 | 同上（`check_connections`） | 断过又恢复的接口重新用上 |
