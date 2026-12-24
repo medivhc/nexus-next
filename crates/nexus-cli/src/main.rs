@@ -140,6 +140,12 @@ fn main() {
                     config.direct = false;
                 }
                 config.allow_virtual_direct = *allow_virtual_direct;
+                // R295：显式本机回环中继开发/测试开关（testkit 真机夹具经环境变量打开；默认严格过滤）。
+                config.allow_loopback_relays = *local_only
+                    || matches!(
+                        std::env::var("NEXUS_ALLOW_LOOPBACK_RELAYS").ok().as_deref(),
+                        Some("1") | Some("true") | Some("on")
+                    );
                 if let Some(spec) = egress_proxy.as_deref() {
                     match nexus_fabric_iroh::EgressProxy::parse(spec) {
                         Ok(parsed) => config.egress_proxy = parsed,

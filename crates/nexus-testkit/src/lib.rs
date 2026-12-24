@@ -2156,6 +2156,8 @@ impl RealWorld {
             .env("NEXUS_EXIT_TO_OWN_ADDRESSES", "1")
             // 推送唤醒（R136）的假推送中继在本机回环上，用明文 http。
             .env("NEXUS_PUSH_ALLOW_LOOPBACK_HTTP", "1")
+            // R295：本机回环中继测试夹具显式允许 loopback relay 通告/接收。
+            .env("NEXUS_ALLOW_LOOPBACK_RELAYS", "1")
             .env_remove("ENV")
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())

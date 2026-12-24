@@ -200,6 +200,7 @@ impl TransitAuto {
         limit == 0 || self.new_grants.len() + reserved < limit
     }
 
+    #[cfg(test)]
     fn can_auto_establish(&mut self, now: u64, settings: &TransitAutoSettings, target: NodeId) -> bool {
         self.can_auto_establish_with(now, settings, target, 0)
     }
@@ -415,6 +416,7 @@ impl TransitAuto {
 
     /// R290：无活跃路径目标的有界轮转选择。更新 missing_since，过滤退避/冷却/驻留/
     /// 已有路由/已 pending，按 NodeId 排序后最多取 `missing_targets_per_tick` 个。
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn plan_missing(
         &mut self,
         now: u64,

@@ -5352,7 +5352,7 @@ impl<T: Transport, S: System> Node<T, S> {
             reply = tokio::time::timeout(timeout, self.request(device, Request::NodeInfo, None)).await;
         }
         let rtt_ms = self.system.now().millis_since(started);
-        let timed_out = matches!(reply, Err(_))
+        let timed_out = reply.is_err()
             || matches!(&reply, Ok(Err(e)) if e.kind() == io::ErrorKind::TimedOut);
         // 节点自述的补充（R148）：在线时在已建好的连接上再问一次（不计入往返时间），只等一个按往返时间算的短超时：
         // 旧版本立即回应「不认识」，慢的对方最多拖 PROFILE_TIMEOUT_MAX，都当作没有上报。

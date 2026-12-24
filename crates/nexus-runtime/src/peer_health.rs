@@ -183,6 +183,6 @@ mod tests {
             assert!(h.degraded());
         }
         // A selected active connection with rx growth can never be reported offline on a single timeout.
-        assert_ne!(h.degraded(), false);
+        assert!(h.degraded());
     }
 }
