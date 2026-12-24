@@ -946,14 +946,15 @@ impl IrohTransport {
         }
         // R295：通告侧同样过滤 loopback/unspecified relay URL（与接收侧共用 relay_url_is_loopback）。
         strip_unusable_relays(&mut addr, self.allow_loopback_relays);
-        // R189/R295：不通告本机虚拟网卡上的地址（含 EasyTier tun），同时按本机虚拟网段兜底过滤。
+        // R189/R295：不通告本机虚拟网卡上的地址（含 EasyTier tun），按本机虚拟地址与虚拟网段兜底过滤。
         let (own, nets) = self.virtual_filter();
-        if !own.is_empty() || !nets.is_empty() {
-            addr.addrs.retain(|a| match a {
-                iroh::TransportAddr::Ip(s) => !own.contains(&s.ip()) && !metered::in_virtual_net(s.ip(), &nets),
-                _ => true,
-            });
+        #[cfg(target_arch = "wasm32")]
+        let _ = &own;
+        #[cfg(not(target_arch = "wasm32"))]
+        if !own.is_empty() {
+            addr.addrs.retain(|a| !matches!(a, iroh::TransportAddr::Ip(s) if own.contains(&s.ip())));
         }
+        strip_virtual_addrs(&mut addr, &nets);
         addr
     }
 }
