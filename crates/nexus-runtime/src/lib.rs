@@ -5895,6 +5895,74 @@ mod tests {
     }
 
     // covers: R261
+    #[tokio::test]
+    async fn job_idempotency_conflict_does_not_mutate_accepted_request() {
+        use nexus_core_proto::job::DEFAULT_TTL_MS;
+        let state = Rc::new(TestState::default());
+        let node = Node::new(TestTransport::default(), TestSystem(state.clone()), "home").unwrap();
+        let CtlResponse::Job(original) = node.ctl_job_submit(None, None, "echo".into(),
+            b"hello".to_vec(), Some("key".into()), 0).await.unwrap()
+            else { panic!("expected accepted task") };
+        let disk = state.store.borrow().get("jobs-v1").cloned();
+        for (input, ttl) in [(b"other".to_vec(), DEFAULT_TTL_MS), (b"hello".to_vec(), 60_000)] {
+            assert!(matches!(node.ctl_job_submit(None, None, "echo".into(), input, Some("key".into()), ttl).await,
+                Err(e) if e.code == ErrorCode::InvalidInput));
+            assert_eq!(state.store.borrow().get("jobs-v1").cloned(), disk);
+        }
+        let CtlResponse::Job(retry) = node.ctl_job_submit(None, None, "echo".into(),
+            b"hello".to_vec(), Some("key".into()), DEFAULT_TTL_MS).await.unwrap()
+            else { panic!("expected original task") };
+        assert_eq!(retry.id, original.id);
+        assert_eq!(state.store.borrow().get("jobs-v1").cloned(), disk);
+    }
+
+    // covers: R261
+    #[tokio::test]
+    async fn full_job_store_rejects_new_but_keeps_retry_and_keyed_receipt() {
+        use nexus_core_proto::job::{Job, DEFAULT_TTL_MS};
+        #[derive(Serialize)]
+        struct LegacyStore {
+            jobs: BTreeMap<String, Job>,
+        }
+        let state = Rc::new(TestState::default());
+        let mut rows = BTreeMap::new();
+        for i in 0..1024 {
+            let id = format!("fixture-{i}");
+            let key = (i == 0).then(|| "original".to_string());
+            let mut job = Job::new(id.clone(), "echo".into(), "local".into(),
+                b"hello".to_vec(), key, Timestamp(0), DEFAULT_TTL_MS).unwrap();
+            if i == 0 {
+                job.cancel(Timestamp(0)).unwrap();
+            }
+            rows.insert(id, job);
+        }
+        let disk = postcard::to_allocvec(&LegacyStore { jobs: rows }).unwrap();
+        state.store.borrow_mut().insert("jobs-v1".into(), disk.clone());
+        let node = Node::new(TestTransport::default(), TestSystem(state.clone()), "home").unwrap();
+        assert!(matches!(node.ctl_job_submit(None, None, "echo".into(), vec![], Some("new".into()), 0).await,
+            Err(e) if e.code == ErrorCode::InvalidState));
+        assert_eq!(state.store.borrow().get("jobs-v1"), Some(&disk));
+        let CtlResponse::Job(retry) = node.ctl_job_submit(None, None, "echo".into(),
+            b"hello".to_vec(), Some("original".into()), 0).await.unwrap()
+            else { panic!("expected retained receipt") };
+        assert_eq!(retry.id, "fixture-0");
+        node.ctl_job_cancel(None, None, "fixture-1".into()).await.unwrap();
+        let CtlResponse::Job(new) = node.ctl_job_submit(None, None, "echo".into(), vec![], Some("new".into()), 0).await.unwrap()
+            else { panic!("expected newly freed room") };
+        let CtlResponse::Jobs(list) = node.ctl_job_list(None, None, None).await.unwrap()
+            else { panic!("expected job list") };
+        assert_eq!(list.len(), 1024);
+        assert!(list.iter().any(|j| j.id == retry.id));
+        assert!(list.iter().any(|j| j.id == new.id));
+        assert!(!list.iter().any(|j| j.id == "fixture-1"));
+        drop(node);
+        let reopened = Node::new(TestTransport::default(), TestSystem(state), "home").unwrap();
+        let CtlResponse::Jobs(after) = reopened.ctl_job_list(None, None, None).await.unwrap()
+            else { panic!("expected persisted job list") };
+        assert_eq!(after, list);
+    }
+
+    // covers: R261
     #[test]
     fn corrupt_jobs_store_does_not_reopen_as_empty() {
         let state = Rc::new(TestState::default());
