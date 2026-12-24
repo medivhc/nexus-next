@@ -96,9 +96,22 @@ pub(crate) fn watch(conn: &IrohConnection, dir: &'static str) {
                     if last_kind != Some(kind) {
                         switches += 1;
                     }
+                    let switch_info = iroh::nexus_last_path_switch_info(&remote_addr);
+                    let live_rtt = conn
+                        .paths()
+                        .into_iter()
+                        .find(|p| p.is_selected())
+                        .map(|p| p.stats().rtt.as_millis().min(u64::MAX as u128) as u64);
+                    let rtt_ms = switch_info.as_ref().map(|(_, rtt)| *rtt).or(live_rtt);
+                    let reason = switch_info
+                        .map(|(reason, _)| reason)
+                        .unwrap_or_else(|| "observed".to_string());
                     diag::emit(
                         "path.selected",
-                        json!({ "peer": peer, "conn": id, "path": kind, "from": last_kind, "remote": remote_addr.to_string() }),
+                        json!({
+                            "peer": peer, "conn": id, "path": kind, "from": last_kind,
+                            "remote": remote_addr.to_string(), "rtt_ms": rtt_ms, "reason": reason,
+                        }),
                     );
                     last_kind = Some(kind);
                 }

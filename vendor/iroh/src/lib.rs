@@ -305,6 +305,13 @@ pub mod unstable_net_report {
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_utils;
 
+/// NEXUS (R293): last path-selector switch reason and RTT for a remote address, for diag.
+pub fn nexus_last_path_switch_info(
+    remote: &TransportAddr,
+) -> Option<(String, u64)> {
+    crate::socket::biased_rtt_path_selector::nexus_last_switch_info(remote)
+}
+
 /// NEXUS: Peer Transit（R132）自定义传输的标识。这种地址的路径按 backup 选择，排在中继之后。
 pub const NEXUS_TRANSIT_TRANSPORT_ID: u64 = 0x6e78_7472;
 

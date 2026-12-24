@@ -281,3 +281,4 @@
 | R282 | Android Workspace 固定版本下载断线与跨进程显式续接 | 已实现（待真机验收） | 用户需求 | [#255](https://github.com/medivhc/nexus-next/pull/255) | 完整 CI 8/8、真实 AOSP 离线重启恢复 PASS；断电、真机和字节级续传未验。 |
 | R284 | Workspace 远端只读发现 | 已实现（待验证） | 用户需求：入网后列出工作区 | `feat/drive-discovery` | CLI 场景已编写，仿真与真实 `NOT_RUN`。[验收](feature-points/drive-discovery.md) |
 | R286 | Drive 完整提交祖先历史（只读，容量有界，无协议改动） | 候选实现 | 从 #199 R214 独立拆分 | `fix/drive-full-history-r286` | 纯逻辑及既有真实/仿真场景新增断言，待 CI。[验收](feature-points/drive-full-history.md) |
+| R293 | 路径选择驻留与切换预算（G1）：同档相对迟滞 max(20ms,20%) 持续样本、驻留 60s、切换预算 ≤6/10min、严重劣化 max(200ms,50%) 两周期、消失立即回退、path.selected 带 rtt_ms/原因 | 已实现（真机/现网 NOT_RUN） | 全节点取证 G1 | 本 run gap-fix | vendor iroh selector 单测（含 300↔900 交替 10 分钟 ≤6 次）与双中继原流接管回归 PASS；真机 `NOT_RUN`。[验收](feature-points/relay-rootfix-gaps.md#r293-路径选择驻留与切换预算g1) |

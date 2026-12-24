@@ -382,7 +382,7 @@ async fn relay_stream_continuity(mode: StandbyMode, fault: RelayFault) {
     r2.shutdown().await.unwrap();
 }
 
-// covers: R127
+// covers: R127 R293 F293-1, F293-2, F293-3
 #[tokio::test(flavor = "current_thread")]
 async fn relay_stream_continuity_on_demand_exit() {
     tokio::task::LocalSet::new()

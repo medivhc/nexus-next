@@ -1509,3 +1509,8 @@
 - 验证核心中继/DNS 是否真绕过 VPN 与统一分流：自身 UID 排除在所有 capture/受管策略/代理引擎模式下保持；iroh Android 解析器不得把 VPN 假 DNS（198.18.0.0/16，如 198.18.0.2）当中继解析目标，改走底层物理 DNS、IP literal 或有界非 VPN 缓存（≤300s），失败按候选归类切换并保持已连接候选；保护失败 fail-closed；`--egress-proxy` 边界不回退直连；Clash/代理引擎规则不得捕获核心中继流量。见 [需求与验收](docs/feature-points/relay-shared-pool.md)。
 - 可观测与预算：保持既有 probe 三步骤 wire 结构，在 detail/本地 diag/doctor 暴露 DNS/TCP/TLS/升级/注册/forward connect/echo/path RTT/overhead 与出口路径；预算：DNS 健康 p95≤300ms（0 次假 DNS 目标）、握手 p50≤1.5s/p95≤2.5s（loopback p95≤1s）、转发 echo 较 798ms 基线 p50 下降≥30%（≤500ms）、overhead p95≤100ms（loopback echo≤50ms）。优化按收益：DNS/出口修复、连接复用/预连接、探测与数据面分离（活跃路径 30s 内不新建 `/ping`）、就近中继优选（不单点）、Caddy 路径按测量优化；跨境地理延迟只记录不承诺软件消除。
 - 验收：分段字段/诊断单测、Android fake DNS/自身排除/fail-closed/代理边界测试、弱网 R289 联动回归、本地 loopback/延迟注入优化测试；真机/AOSP 脚本、现网信号/Caddy 实测与移动端耗电流量 `NOT_RUN`。
+
+### R293 路径选择驻留与切换预算（G1）
+- 状态：已实现（vendor iroh 路径选择器改动 + 真实中继接管回归；本地单测/回环回归 PASS，真机/现网 `NOT_RUN`。见 [需求与验收](docs/feature-points/relay-rootfix-gaps.md#r293-路径选择驻留与切换预算g1)）
+- 同档切换改相对迟滞：收益 ≥max(20ms, 当前 RTT 20%) 且连续 3 个样本；驻留 60s；`switched_at` 无记录按刚切换处理；每 peer 滚动 6 次/10 分钟切换预算。
+- 严重劣化逃逸 gap ≥max(200ms, 当前 50%) 且连续两周期；当前路径消失/黑洞立即回退（≤10s），不受驻留/预算阻挡；`path.selected` diag 带 `rtt_ms` 与切换原因。
