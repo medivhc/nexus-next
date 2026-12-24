@@ -140,10 +140,23 @@ def check_ui(device, ws, pin, expected_hash, relay):
     # submission (not a fake stage), followed by app process death/reconnect.
     # Completed-file reuse after an interruption *mid-directory* is covered
     # separately by the native fault-injection integration test.
-    device.shell("am", "start", "-n", f"{APP}/.Automation", "--es", "action", "stop")
-    wait_for("VPN core stopped", lambda: not device.nexus("status", check=False).get("name"), timeout=45)
+    # Match the proven stop fixture in android_proxy_e2e.py: clear the task so
+    # MainActivity.onCreate receives the DUMP-authorized alias stop intent even
+    # when WorkspaceDownloadActivity is on top.
+    device.shell("am", "start", "-f", "0x10008000", "-n", f"{APP}/.Automation", "--es", "action", "stop")
+
+    def core_stopped():
+        connectivity = device.shell("dumpsys", "connectivity")
+        vpn = any("ni{VPN CONNECTED" in line and "sessionId=Nexus" in line
+                  for line in connectivity.splitlines())
+        socket = device.adb("shell", f"if [ -S {DATA}/ctl.sock ]; then echo present; else echo absent; fi")
+        return not vpn and socket == "absent" and not device.nexus("status", check=False).get("name")
+
+    wait_for("VPN and actual control socket stopped", core_stopped, timeout=45)
     open_page()
+    assert core_stopped(), "opening the download UI must not restart the VPN"
     offline_job = submit(ws + ":/nested/payload.bin", "下载失败")
+    assert core_stopped(), "offline submission must not restart the VPN"
     assert device.adb("shell", f"test ! -e {offline_job}/content && echo absent") == "absent"
     force_stop_reconnect()
     # Before explicit Resume the offline task still has no published content.
