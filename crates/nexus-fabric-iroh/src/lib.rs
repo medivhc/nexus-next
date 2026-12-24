@@ -1755,6 +1755,26 @@ impl Transport for IrohTransport {
     fn transit_sessions(&self) -> Vec<nexus_fabric::TransitRuntime> {
         self.transit.sessions()
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn transit_queued(&self) -> u32 {
+        self.transit.queue_status().queued as u32
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn transit_release(&self, target: NodeId) {
+        // R296：撤下 hints 里到 target 的转接自定义地址并释放端点 UDP 会话标记；
+        // 已选中的其他路径不受影响，后续新连接不再带这条转接候选。
+        {
+            let mut hints = self.hints.borrow_mut();
+            if let Some(addr) = hints.get_mut(&target) {
+                addr.addrs.retain(|a| {
+                    !matches!(a, iroh::TransportAddr::Custom(c)
+                        if transit::parse_transit_addr(c).is_some_and(|(_, peer)| peer == target))
+                });
+            }
+        }
+        self.transit.release_peer(target);
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     async fn transit_route(&self, target: NodeId, via: NodeId) -> io::Result<()> {

@@ -27,3 +27,12 @@
   - Given 候选含 `127.0.0.1:3341`/unspecified relay URL，或本机虚拟网卡（含 EasyTier tun `10.144.144.x`）；When `current_addr()`/`local_hint()` 生成通告；Then 通告不含 loopback/unspecified relay URL，也不含虚拟网卡 IP；`allow_loopback_relays=true`（显式 local-only/测试）保留 loopback relay；R189 EasyTier tun 被判为虚拟并剥离。
 - **F295-2 接收侧毒 hint 过滤与 virtual_direct=true 回归**
   - Given 对端 hint 含 loopback relay 与虚拟网段 IP；When `add_hint()`/`hint_addr()` 接收并拨号；Then loopback relay 与 `virtual_direct=false` 时虚拟网段 IP 被剥离，真实连接不产生 loopback relay/虚拟 IP 的 `path.opened`；Given `virtual_direct=true`；Then 虚拟地址保留行为不变；复用 `relay_url_is_loopback` 与虚拟网段判定，不写第二份。
+
+## R296 transit 扇出节流与软上限排队（G5a）
+
+- **F296-1 自动 transit 全局节流与同对端冷却**
+  - Given 多条缺失/慢路径同时触发自动 transit；When 一个 tick 及一分钟内超过新建上限（默认 4，可环境变量覆盖）；Then 仅派发预算内的目标，超出者等待滑动窗口；同一对端新建后默认 120s 冷却内不再重拨；拒绝/排队退避在目标间共享（30s 起翻倍封顶 5min，任一成功清除）。
+- **F296-2 承担方软上限 + 排队与可观测**
+  - Given 承担方 `max_connections` 已满；When 新转接请求到达；Then 进入有界队列并返回 WouldBlock/排队原因，记 `transit.queued` 而非 `transit.denied`，`TransitReport.queued` 与 `transit status` 可见；队列满才拒绝；关闭服务清空队列。
+- **F296-3 路径质量恢复主动回收 transit**
+  - Given 自动建立的 transit 路由而选中路径恢复为更快直连/中继或 via 不可达；When 自动回收判定成立；Then 路由从 `routes` 删除、撤下到目标的转接候选地址并释放端点 UDP 会话标记；pairwise 全断注入下建立数有界、无 denied 风暴，恢复后 transit 归零。

@@ -605,7 +605,7 @@ fn human(r: &ConnectivityCtlResponse) -> String {
             for s in &t.active {
                 out.push_str(&format!("  {} → {} 已转发 {} 字节\n", s.requester, s.target, s.bytes));
             }
-            out.push_str(&format!("已拒绝 {} 次{}\n", t.denied, t.last_denial.as_ref().map(|d| format!("，最近：{d}")).unwrap_or_default()));
+            out.push_str(&format!("已拒绝 {} 次{}；排队 {}\n", t.denied, t.last_denial.as_ref().map(|d| format!("，最近：{d}")).unwrap_or_default(), t.queued));
             out
         }
         ConnectivityCtlResponse::TransitConnected { target, via, path } => format!("已经经 {via} 转接到 {target}（路径 {path}）\n"),

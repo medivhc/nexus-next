@@ -515,7 +515,7 @@ impl<T: Transport, S: System> Node<T, S> {
             let missing = {
                 let mut st = self.connectivity.borrow_mut();
                 let routes = st.routes.clone();
-                st.auto.plan_missing(now, &settings, me, &active_ids, &members, &routes)
+                st.auto.plan_missing(now, &settings, me, &active_ids, &members, &routes, 0)
             };
             for target in missing {
                 let detail = if !settings.enabled {
@@ -535,6 +535,9 @@ impl<T: Transport, S: System> Node<T, S> {
         };
         for target in plan.drop {
             self.connectivity.borrow_mut().routes.remove(&target);
+            // R296：路径质量恢复后主动回收 transit（撤下转接候选地址，后续连接不再选用）。
+            self.transport.transit_release(target);
+            self.record_connectivity_event("transit.released", Some(target), Some("transit"), None, "released", Some("路径质量恢复，主动回收转接".into()));
         }
         // R290-A5：没有任何活跃 peer 时不发 RPC/不空转，只记录原因并释放 pending。
         if peers.is_empty() {
@@ -572,10 +575,13 @@ impl<T: Transport, S: System> Node<T, S> {
                     let settings = st.auto_settings;
                     st.auto.evaluated_no_benefit(now, &settings, target, current_rtt);
                 }
-                Err(_) => {
+                Err(e) => {
                     let mut st = self.connectivity.borrow_mut();
                     let settings = st.auto_settings;
                     st.auto.dial_failed(now, &settings, target);
+                    if e.code == ErrorCode::Denied || e.message.contains("拒绝") || e.message.contains("排队") || e.message.contains("软上限") {
+                        st.auto.note_shared_denial(now, &settings);
+                    }
                 }
             }
         }
@@ -587,10 +593,13 @@ impl<T: Transport, S: System> Node<T, S> {
                     let settings = st.auto_settings;
                     st.auto.evaluated_no_benefit(now, &settings, target, None);
                 }
-                Err(_) => {
+                Err(e) => {
                     let mut st = self.connectivity.borrow_mut();
                     let settings = st.auto_settings;
                     st.auto.dial_failed(now, &settings, target);
+                    if e.code == ErrorCode::Denied || e.message.contains("拒绝") || e.message.contains("排队") || e.message.contains("软上限") {
+                        st.auto.note_shared_denial(now, &settings);
+                    }
                 }
             }
         }
@@ -601,6 +610,7 @@ impl<T: Transport, S: System> Node<T, S> {
                     st.auto.renew_failed(target);
                     st.routes.remove(&target);
                 }
+                self.transport.transit_release(target);
                 self.record_connectivity_event("transit.denied", Some(target), Some("transit"), None, "renew_failed", Some(e.message.clone()));
             }
         }
@@ -1132,6 +1142,18 @@ impl<T: Transport, S: System> Node<T, S> {
         }
         let ttl_ms = ttl_ms.clamp(1_000, TRANSIT_CAPABILITY_MAX_TTL_MS);
         if let Err(e) = self.transport.transit_authorize(peer, target, ttl_ms) {
+            if e.kind() == io::ErrorKind::WouldBlock || e.to_string().contains("排队") {
+                // R296：软上限排队不是拒绝，不递增 denied、不发 transit.denied 风暴。
+                self.record_connectivity_event(
+                    "transit.queued",
+                    Some(peer),
+                    Some("transit"),
+                    Some(target.short()),
+                    "queued",
+                    Some(e.to_string()),
+                );
+                return Response::Error(err(ErrorCode::Unreachable, e.to_string()));
+            }
             return deny(&e.to_string());
         }
         let Ok(key) = self.device_key() else { return Response::Error(internal("读不到本机设备密钥")) };
@@ -1286,9 +1308,12 @@ impl<T: Transport, S: System> Node<T, S> {
         if !recovery && !udp {
             let predicted = predicted_of.get(&via).copied().flatten().map(|p| p.saturating_add(50));
             if !crate::transit_auto::predicted_benefit_ok(&settings, current_rtt, predicted) {
-                let mut st = self.connectivity.borrow_mut();
-                st.routes.remove(&target);
-                st.auto.renew_failed(target);
+                {
+                    let mut st = self.connectivity.borrow_mut();
+                    st.routes.remove(&target);
+                    st.auto.renew_failed(target);
+                }
+                self.transport.transit_release(target);
                 return Ok(false);
             }
         }
@@ -1369,8 +1394,13 @@ impl<T: Transport, S: System> Node<T, S> {
         {
             let at = self.system.now().0;
             let mut st = self.connectivity.borrow_mut();
+            let is_new = !st.routes.contains_key(&target);
+            let settings = st.auto_settings;
             st.routes.insert(target, via);
             st.auto.granted(at, target, via, granted_ttl);
+            if is_new {
+                st.auto.note_new_establishment(at, &settings, target);
+            }
             // R290：成功建立后清理该目标的过期拒绝原因。
             st.requester_denials.remove(&target);
             if st.requester_denials.is_empty() && st.last_denial_scope == DenialScope::Requester {
@@ -1590,6 +1620,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 .collect(),
             denied: st.transit_denied,
             last_denial: st.last_denial.clone(),
+            queued: self.transport.transit_queued(),
         }
     }
 

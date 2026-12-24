@@ -235,6 +235,9 @@ pub struct TransitReport {
     pub active: Vec<TransitSessionInfo>,
     pub denied: u64,
     pub last_denial: Option<String>,
+    /// R296：软上限满时排队等待的请求数（0 表示无排队）。
+    #[serde(default)]
+    pub queued: u32,
 }
 
 /// 到一台设备的连通性和有证据支持的归因。

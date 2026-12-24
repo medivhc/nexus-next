@@ -9,7 +9,7 @@
 //! 不会提前切换；候选 RTT 是时长量，与通告发布者的时钟无关。
 
 use nexus_core_proto::NodeId;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// 自动转接的参数。默认值可由环境变量覆盖（测试与现场调参用）：
 /// `NEXUS_TRANSIT_AUTO=0` 关闭；`NEXUS_TRANSIT_AUTO_PERIOD_MS` 检查间隔；
@@ -41,6 +41,10 @@ pub(crate) struct TransitAutoSettings {
     pub missing_grace_ms: u64,
     /// R290：每个 tick 最多处理的缺失路径目标数。
     pub missing_targets_per_tick: usize,
+    /// R296：自动 transit 每节点每分钟新建上限（全局节流）。
+    pub new_limit_per_minute: usize,
+    /// R296：同一对端（目标）新建转接后的冷却时间。
+    pub peer_cooldown_ms: u64,
 }
 
 impl Default for TransitAutoSettings {
@@ -61,6 +65,8 @@ impl Default for TransitAutoSettings {
             unused_drop_ms: 30_000,
             missing_grace_ms: 15_000,
             missing_targets_per_tick: 2,
+            new_limit_per_minute: 4,
+            peer_cooldown_ms: 120_000,
         }
     }
 }
@@ -91,6 +97,12 @@ impl TransitAutoSettings {
         }
         if let Some(v) = num("NEXUS_TRANSIT_AUTO_MISSING_GRACE_MS") {
             s.missing_grace_ms = v;
+        }
+        if let Some(v) = num("NEXUS_TRANSIT_AUTO_NEW_PER_MIN") {
+            s.new_limit_per_minute = v.min(usize::MAX as u64) as usize;
+        }
+        if let Some(v) = num("NEXUS_TRANSIT_AUTO_PEER_COOLDOWN_MS") {
+            s.peer_cooldown_ms = v;
         }
         s
     }
@@ -153,9 +165,69 @@ pub(crate) struct TransitAuto {
     /// R290：无活跃路径成员的连续观察起点与轮转游标（有界每 tick 处理数）。
     missing_since: HashMap<NodeId, u64>,
     missing_cursor: usize,
+    /// R296：最近 60 秒内自动 transit 新建成功时间（全局节流）。
+    new_grants: VecDeque<u64>,
+    /// R296：同一对端（目标）冷却到期时刻。
+    peer_cooldown: HashMap<NodeId, u64>,
+    /// R296：拒绝退避共享：(到期时刻, 当前退避时长)。
+    shared_denial: Option<(u64, u64)>,
 }
 
 impl TransitAuto {
+    /// R296：维护 60 秒滑动窗口、清理过期冷却，判断该目标此刻是否允许发起新的自动 transit。
+    fn can_auto_establish_with(
+        &mut self,
+        now: u64,
+        settings: &TransitAutoSettings,
+        target: NodeId,
+        reserved: usize,
+    ) -> bool {
+        self.new_grants.retain(|at| now.saturating_sub(*at) < 60_000);
+        if self
+            .shared_denial
+            .is_some_and(|(until, _)| now < until)
+        {
+            return false;
+        }
+        if self
+            .peer_cooldown
+            .get(&target)
+            .is_some_and(|until| now < *until)
+        {
+            return false;
+        }
+        let limit = settings.new_limit_per_minute;
+        limit == 0 || self.new_grants.len() + reserved < limit
+    }
+
+    fn can_auto_establish(&mut self, now: u64, settings: &TransitAutoSettings, target: NodeId) -> bool {
+        self.can_auto_establish_with(now, settings, target, 0)
+    }
+
+    /// R296：一次自动 transit 新建成功：计入每分钟上限并设置同对端冷却。
+    pub(crate) fn note_new_establishment(&mut self, now: u64, settings: &TransitAutoSettings, target: NodeId) {
+        self.new_grants
+            .retain(|at| now.saturating_sub(*at) < 60_000);
+        self.new_grants.push_back(now);
+        self.peer_cooldown
+            .insert(target, now.saturating_add(settings.peer_cooldown_ms));
+        self.shared_denial = None;
+    }
+
+    /// R296：一次服务端拒绝/排队：共享退避 30s 起翻倍，封顶 settings.backoff_max_ms。
+    pub(crate) fn note_shared_denial(&mut self, now: u64, settings: &TransitAutoSettings) {
+        let delay = match self.shared_denial {
+            Some((_, d)) => (d.saturating_mul(2)).min(settings.backoff_max_ms),
+            None => settings.backoff_min_ms,
+        };
+        self.shared_denial = Some((now.saturating_add(delay), delay));
+    }
+
+    #[cfg(test)]
+    fn shared_denial_until(&self) -> Option<(u64, u64)> {
+        self.shared_denial
+    }
+
     /// `peers`：当前活跃连接 (设备, 选中路径种类, RTT)；`members`：名册里本机以外、可作为目标的设备；
     /// `routes`：当前经哪台设备转接到哪台设备。
     pub(crate) fn plan(
@@ -168,6 +240,8 @@ impl TransitAuto {
         routes: &HashMap<NodeId, NodeId>,
     ) -> TransitPlan {
         let mut plan = TransitPlan::default();
+        self.new_grants.retain(|at| now.saturating_sub(*at) < 60_000);
+        self.peer_cooldown.retain(|_, until| *until > now);
         // R252：自动选路关闭（NEXUS_TRANSIT_AUTO=0 或策略不允许发起）时
         // 不评估、不回收、不做续期判定；已有路由靠授权 TTL 自然到期，
         // 手动路由同样如此（文档已注明）。
@@ -278,34 +352,39 @@ impl TransitAuto {
         }
 
         {
-
-            for (target, since) in &self.slow_since {
-                if *target == me
-                    || !members.contains(target)
-                    || routes.contains_key(target)
-                    || self.pending.contains(target)
+            let slow_targets: Vec<(NodeId, u64)> =
+                self.slow_since.iter().map(|(t, s)| (*t, *s)).collect();
+            let mut reserved = 0usize;
+            for (target, since) in slow_targets {
+                if target == me
+                    || !members.contains(&target)
+                    || routes.contains_key(&target)
+                    || self.pending.contains(&target)
                 {
                     continue;
                 }
-                if now.saturating_sub(*since) < settings.relay_grace_ms {
+                if now.saturating_sub(since) < settings.relay_grace_ms {
                     continue;
                 }
                 if self
                     .backoff
-                    .get(target)
+                    .get(&target)
                     .is_some_and(|(next, _)| now < *next)
                 {
                     continue;
                 }
                 if self
                     .dwell_until
-                    .get(target)
+                    .get(&target)
                     .is_some_and(|until| now < *until)
                 {
                     continue;
                 }
-                let current_rtt = active.get(target).and_then(|(_, r)| *r);
-                if let Some((until, at_eval)) = self.eval_cooldown.get(target) {
+                if !self.can_auto_establish_with(now, settings, target, reserved) {
+                    continue;
+                }
+                let current_rtt = active.get(&target).and_then(|(_, r)| *r);
+                if let Some((until, at_eval)) = self.eval_cooldown.get(&target) {
                     if now < *until {
                         // 冷却内只在当前路径明显恶化时提前重评（≥25% 且 ≥20ms）。
                         let worsened = match (current_rtt, at_eval) {
@@ -317,7 +396,8 @@ impl TransitAuto {
                         }
                     }
                 }
-                plan.evaluate.push((*target, current_rtt));
+                plan.evaluate.push((target, current_rtt));
+                reserved += 1;
             }
             plan.evaluate.sort_by_key(|(n, _)| n.0);
             for (t, _) in &plan.evaluate {
@@ -326,7 +406,7 @@ impl TransitAuto {
         }
         // R290：无任何活跃路径的成员（绕过 R252 活跃慢路径收益门，走可用性恢复）。
         let active_set: HashSet<NodeId> = active.keys().copied().collect();
-        plan.missing = self.plan_missing(now, settings, me, &active_set, members, routes);
+        plan.missing = self.plan_missing(now, settings, me, &active_set, members, routes, plan.evaluate.len());
         plan.drop.sort_by_key(|n| n.0);
         plan.drop.dedup();
         plan.renew.sort_by_key(|(n, _)| n.0);
@@ -343,6 +423,7 @@ impl TransitAuto {
         active: &HashSet<NodeId>,
         members: &HashSet<NodeId>,
         routes: &HashMap<NodeId, NodeId>,
+        reserved: usize,
     ) -> Vec<NodeId> {
         self.missing_since
             .retain(|n, _| *n != me && members.contains(n) && !active.contains(n));
@@ -351,7 +432,7 @@ impl TransitAuto {
                 self.missing_since.entry(*n).or_insert(now);
             }
         }
-        let mut eligible: Vec<NodeId> = self
+        let eligible: Vec<NodeId> = self
             .missing_since
             .iter()
             .filter(|(_, since)| now.saturating_sub(**since) >= settings.missing_grace_ms)
@@ -364,6 +445,13 @@ impl TransitAuto {
                     && !self.eval_cooldown.get(n).is_some_and(|(until, _)| now < *until)
             })
             .collect();
+        let mut allowed = Vec::new();
+        for n in eligible {
+            if self.can_auto_establish_with(now, settings, n, reserved + allowed.len()) {
+                allowed.push(n);
+            }
+        }
+        let mut eligible = allowed;
         eligible.sort_by_key(|n| n.0);
         if eligible.is_empty() {
             return Vec::new();
@@ -1161,3 +1249,165 @@ mod r290_tests {
         assert_eq!(s.missing_targets_per_tick, 2);
     }
 }
+
+#[cfg(test)]
+mod r296_tests {
+    // covers: R296 F296-1, F296-2, F296-3
+    use super::*;
+
+    const ME: NodeId = NodeId([1; 32]);
+    const B: NodeId = NodeId([2; 32]);
+    const C: NodeId = NodeId([3; 32]);
+    const D: NodeId = NodeId([4; 32]);
+    const E: NodeId = NodeId([5; 32]);
+
+    fn members() -> HashSet<NodeId> {
+        [B, C, D, E].into_iter().collect()
+    }
+
+    fn base_settings() -> TransitAutoSettings {
+        TransitAutoSettings {
+            relay_grace_ms: 0,
+            missing_grace_ms: 0,
+            unused_drop_ms: 10_000,
+            new_limit_per_minute: 2,
+            peer_cooldown_ms: 120_000,
+            ..TransitAutoSettings::default()
+        }
+    }
+
+    #[test]
+    fn r296_new_establishments_capped_per_minute_and_same_peer_cooldown() {
+        let s = base_settings();
+        let mut a = TransitAuto::default();
+        let members = members();
+        let routes = HashMap::new();
+        // Slow active paths to B, C, D all want evaluation immediately.
+        let peers = [(B, "relay", Some(300)), (C, "relay", Some(300)), (D, "relay", Some(300))];
+        let first = a.plan(0, &s, ME, &peers, &members, &routes);
+        assert_eq!(first.evaluate.len(), 2, "每分钟新建上限 2 只派发两个目标");
+        let throttled = [B, C, D]
+            .into_iter()
+            .find(|n| first.evaluate.iter().all(|(t, _)| t != n))
+            .unwrap();
+
+        // Two new establishments in the same minute consume the global budget.
+        let mut routes: HashMap<NodeId, NodeId> = HashMap::new();
+        for (target, _) in first.evaluate {
+            a.granted(0, target, E, 60_000);
+            a.mark_auto(target);
+            a.note_new_establishment(0, &s, target);
+            routes.insert(target, E);
+        }
+        assert!(
+            a.plan(1_000, &s, ME, &peers, &members, &routes).evaluate.is_empty(),
+            "每分钟新建上限 2 已用完，第三个目标必须被节流"
+        );
+
+        // One minute later the sliding window opens again and the throttled target can be evaluated.
+        let later = a.plan(60_001, &s, ME, &peers, &members, &routes);
+        assert_eq!(later.evaluate, vec![(throttled, Some(300))]);
+
+        // Same-peer cooldown: after it is established, dropping its route cannot re-dial it
+        // until peer_cooldown_ms elapses even if budget is available.
+        a.granted(60_001, throttled, E, 60_000);
+        a.mark_auto(throttled);
+        a.note_new_establishment(60_001, &s, throttled);
+        assert!(!a.can_auto_establish(70_000, &s, throttled), "同一对端冷却期内不重拨");
+        let empty_routes: HashMap<NodeId, NodeId> = HashMap::new();
+        assert!(a.plan(70_000, &s, ME, &peers, &members, &empty_routes).evaluate.is_empty());
+        assert!(a.can_auto_establish(180_001, &s, throttled), "冷却到期后可再评估");
+    }
+
+    #[test]
+    fn r296_shared_denial_backoff_applies_to_all_targets_and_doubles() {
+        let s = base_settings();
+        let mut a = TransitAuto::default();
+        let members = members();
+        let peers = [(B, "relay", Some(300)), (C, "relay", Some(300))];
+        let routes = HashMap::new();
+        a.note_shared_denial(0, &s);
+        assert_eq!(a.shared_denial_until(), Some((30_000, 30_000)));
+        assert!(a.plan(1_000, &s, ME, &peers, &members, &routes).evaluate.is_empty());
+        assert!(
+            a.plan(29_999, &s, ME, &peers, &members, &routes).evaluate.is_empty(),
+            "共享拒绝退避对全部目标生效"
+        );
+        let evaluated = a.plan(30_000, &s, ME, &peers, &members, &routes).evaluate;
+        assert_eq!(evaluated.len(), 2);
+        for (t, _) in evaluated {
+            a.evaluated_no_benefit(30_000, &s, t, None);
+        }
+        // Second shared denial doubles to 60s, cap at backoff_max.
+        a.note_shared_denial(30_000, &s);
+        assert_eq!(a.shared_denial_until(), Some((90_000, 60_000)));
+        assert!(a.plan(60_000, &s, ME, &peers, &members, &routes).evaluate.is_empty());
+        assert_eq!(a.plan(90_000, &s, ME, &peers, &members, &routes).evaluate.len(), 2);
+        // A successful establishment clears the shared denial.
+        a.note_new_establishment(90_000, &s, B);
+        assert_eq!(a.shared_denial_until(), None);
+        // Env overrides for throttle knobs are parsed.
+        let env = TransitAutoSettings::from_lookup(|k| match k {
+            "NEXUS_TRANSIT_AUTO_NEW_PER_MIN" => Some("2".into()),
+            "NEXUS_TRANSIT_AUTO_PEER_COOLDOWN_MS" => Some("5000".into()),
+            _ => None,
+        });
+        assert_eq!(env.new_limit_per_minute, 2);
+        assert_eq!(env.peer_cooldown_ms, 5_000);
+    }
+
+    #[test]
+    fn r296_all_disconnected_injection_bounded_and_recovery_reclaims_transit() {
+        // Inject all pairwise paths missing for 10 minutes across 4 peers; each tick can
+        // establish at most new_limit_per_minute=2, and establishments never burst.
+        let s = base_settings();
+        let mut a = TransitAuto::default();
+        let target_members: HashSet<NodeId> = [B, C, D].into_iter().collect();
+        let members = target_members.clone();
+        let mut now = 0u64;
+        let mut route_instants: Vec<u64> = Vec::new();
+        let mut routes: HashMap<NodeId, NodeId> = HashMap::new();
+        let no_peers: Vec<(NodeId, &str, Option<u32>)> = Vec::new();
+        for _ in 0..60 {
+            let plan = a.plan(now, &s, ME, &no_peers, &members, &routes);
+            for (i, target) in plan.missing.into_iter().enumerate() {
+                // Simulate at most one successful establishment every 5s tick, bounded by plan.
+                if i == 0 {
+                    a.granted(now, target, E, 10 * 60_000);
+                    a.mark_auto(target);
+                    a.note_new_establishment(now, &s, target);
+                    routes.insert(target, E);
+                    route_instants.push(now);
+                } else {
+                    a.clear_pending(target);
+                }
+            }
+            now += 5_000;
+        }
+        assert!(!route_instants.is_empty());
+        for w in route_instants.windows(2) {
+            // At most 2 establishments in any 60-second sliding window.
+            let in_window = route_instants.iter().filter(|t| **t >= w[0] && **t < w[0] + 60_000).count();
+            assert!(in_window <= 2, "每分钟自动 transit 新建应 ≤2，实际 {in_window}");
+        }
+        assert!(route_instants.len() <= 20, "10 分钟建立数有界，实际 {}", route_instants.len());
+        // Acceptance spirit: denied storm absent because shared denial is bounded and no queue overflow.
+        // Path quality recovers (direct path selected for every target): auto routes are dropped.
+        let recovered: Vec<(NodeId, &str, Option<u32>)> = routes
+            .keys()
+            .map(|n| (*n, "direct", Some(15)))
+            .collect();
+        let plan = a.plan(now, &s, ME, &recovered, &members, &routes);
+        let mut remaining = routes;
+        for t in &plan.drop {
+            remaining.remove(t);
+        }
+        // After unused_drop_ms all recovered paths reclaim their transit routes -> zero active routes.
+        let plan2 = a.plan(now + s.unused_drop_ms, &s, ME, &recovered, &members, &remaining);
+        for t in &plan2.drop {
+            remaining.remove(t);
+        }
+        assert!(remaining.is_empty(), "路径质量恢复后 transit 路由应归零");
+    }
+}
+

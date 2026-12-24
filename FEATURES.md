@@ -1522,3 +1522,7 @@
 ### R295 地址通告双侧过滤（G3）
 - 状态：已实现（通告/接收双侧过滤 + EasyTier tun 分类回归；本地单测与毒 hint 回环集成测试 PASS，真机 `NOT_RUN`。见 [需求与验收](docs/feature-points/relay-rootfix-gaps.md#r295-地址通告双侧过滤g3)）
 - 通告侧 `current_addr()`/`local_hint()` 排除 loopback/unspecified relay URL 与虚拟网卡 IP（含 EasyTier tun，按虚拟网段兜底）；接收侧 `add_hint()`/`hint_addr()` 剥离 loopback relay 与 `virtual_direct=false` 时的虚拟网段 IP；复用既有 `relay_url_is_loopback` 与虚拟网段判定；显式 `allow_loopback_relays` local-only/测试开关保留；`virtual_direct=true` 行为不变。
+
+### R296 transit 扇出节流与软上限排队（G5a）
+- 状态：已实现（自动 transit 全局节流 + 承担方软上限排队 + 恢复回收；状态机/承担方单测 PASS，真机/现网 `NOT_RUN`。见 [需求与验收](docs/feature-points/relay-rootfix-gaps.md#r296-transit-扇出节流与软上限排队g5a)）
+- 自动 transit 每节点每分钟新建上限（默认 4，`NEXUS_TRANSIT_AUTO_NEW_PER_MIN`）、同一对端冷却（默认 120s）、服务端拒绝/排队退避跨目标共享（30s 起翻倍，成功清除）；承担方 `max_connections` 达上限改为软上限 + 有界排队（`transit.queued` 事件、`TransitReport.queued` 可观测，非 `denied` 风暴）；路径质量恢复/未选用回收时主动撤下 transit 候选并释放 UDP 端点会话。

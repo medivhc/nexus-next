@@ -223,6 +223,12 @@ pub trait Transport {
     fn peer_rx_bytes(&self, _node: NodeId) -> Option<u64> {
         None
     }
+    /// R296：承担方软上限排队数（默认 0）。
+    fn transit_queued(&self) -> u32 {
+        0
+    }
+    /// R296：路径质量恢复/主动回收时撤下到 `target` 的转接候选地址与端点会话。
+    fn transit_release(&self, _target: NodeId) {}
     /// 到 `node` 的连接现在的路径（M5.1）。没有连接时为空；不区分路径的传输（仿真）给出一条。
     fn paths(&self, node: NodeId) -> Vec<nexus_wire::PathInfo> {
         let _ = node;
