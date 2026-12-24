@@ -53,6 +53,14 @@ final class BackupTransaction {
     ));
     private static final Set<String> ALLOWED = new HashSet<>(ALLOWED_TARGETS);
     static final int MAX_JOURNAL_BYTES = 1024 * 1024;
+    static final int MAX_INDEX_SNAPSHOT_BYTES = 256 * 1024;
+    static final int MAX_PREFS_SNAPSHOT_KEYS = 4096;
+    static final int MAX_PREFS_KEY_CHARS = 256;
+    static final int MAX_PREFS_SNAPSHOT_CHARS = 256 * 1024;
+    static final int MAX_CONNECTION_SNAPSHOT_CHARS = 256 * 1024;
+    static final int MAX_BYPASS_SNAPSHOT_BYTES = 256 * 1024;
+    static final int MAX_POWER_MODE_CHARS = 64;
+    static final int MAX_LABEL_SNAPSHOT_CHARS = 1024;
 
     private BackupTransaction() {}
 
@@ -177,18 +185,33 @@ final class BackupTransaction {
                     atomicWritePrivate(stagingDir.resolve(target), newFiles.get(target));
                 }
             }
-            boolean indexExisted = Files.isRegularFile(filesAbs.resolve(INDEX), LinkOption.NOFOLLOW_LINKS);
-            byte[] indexBefore = indexExisted ? Files.readAllBytes(filesAbs.resolve(INDEX)) : null;
-            if (Files.isSymbolicLink(filesAbs.resolve(INDEX))) throw error("invalid_payload", "不支持符号链接索引");
+            Path indexPath = filesAbs.resolve(INDEX);
+            if (Files.isSymbolicLink(indexPath)) throw error("invalid_payload", "不支持符号链接索引");
+            boolean indexExisted = Files.isRegularFile(indexPath, LinkOption.NOFOLLOW_LINKS);
+            byte[] indexBefore = null;
+            if (indexExisted) {
+                if (Files.size(indexPath) > MAX_INDEX_SNAPSHOT_BYTES) throw snapshotTooLarge();
+                indexBefore = Files.readAllBytes(indexPath);
+                if (indexBefore.length > MAX_INDEX_SNAPSHOT_BYTES) throw snapshotTooLarge();
+            }
             String activeBefore = indexExisted ? indexActive(indexBefore, profileId) : NetworkProfiles.LEGACY;
             Map<String, Object> labelsBefore = indexExisted
                 ? indexLabels(indexBefore, profileId) : emptyLabels();
+            validateLabelSnapshot(labelsBefore.get("network_name"));
+            validateLabelSnapshot(labelsBefore.get("device_name"));
             Map<String, Object> prefsBefore = new LinkedHashMap<>();
             Map<String, String> oldManaged = new TreeMap<>(prefs.snapshotManaged());
+            validateManagedSnapshot(oldManaged);
             prefsBefore.put("vpn_managed", new TreeMap<String, Object>(oldManaged));
-            prefsBefore.put("nexus_connection", prefs.connectionJson());
-            prefsBefore.put("power_mode", prefs.powerMode());
-            String oldBypass = readOptionalText(dataAbs.resolve("app_bypass.txt"));
+            String oldConnectionJson = prefs.connectionJson();
+            if (oldConnectionJson != null && oldConnectionJson.length() > MAX_CONNECTION_SNAPSHOT_CHARS) {
+                throw snapshotTooLarge();
+            }
+            prefsBefore.put("nexus_connection", oldConnectionJson);
+            String oldPowerMode = prefs.powerMode();
+            if (oldPowerMode != null && oldPowerMode.length() > MAX_POWER_MODE_CHARS) throw snapshotTooLarge();
+            prefsBefore.put("power_mode", oldPowerMode);
+            String oldBypass = readOptionalTextLimited(dataAbs.resolve("app_bypass.txt"), MAX_BYPASS_SNAPSHOT_BYTES);
             prefsBefore.put("app_bypass", oldBypass);
             prefsBefore.put("policy_notice_off", prefs.policyNoticeOff());
 
@@ -204,7 +227,11 @@ final class BackupTransaction {
             journal.put("files_before", filesBefore);
             journal.put("labels_before", labelsBefore);
             journal.put("prefs_before", prefsBefore);
-            atomicWritePrivate(journalPath, MiniJson.stringify(journal).getBytes(StandardCharsets.UTF_8));
+            byte[] journalBytes = encodeJournal(journal);
+            Map<String, Object> committedJournal = new LinkedHashMap<>(journal);
+            committedJournal.put("state", "committed");
+            byte[] committedJournalBytes = encodeJournal(committedJournal);
+            atomicWritePrivate(journalPath, journalBytes);
 
             if (hooks != null) hooks.beforeStep("files");
             for (String target : targetList) {
@@ -228,9 +255,7 @@ final class BackupTransaction {
             if (hooks != null) hooks.beforeStep("proxy_cleanup");
             cleanupProxyRuntime(dataAbs);
             if (hooks != null) hooks.beforeStep("commit");
-            Map<String, Object> committed = new LinkedHashMap<>(journal);
-            committed.put("state", "committed");
-            atomicWritePrivate(journalPath, MiniJson.stringify(committed).getBytes(StandardCharsets.UTF_8));
+            atomicWritePrivate(journalPath, committedJournalBytes);
             cleanupDir(importDir);
         } catch (BackupException e) {
             rollbackAfterFailure(filesAbs, dataAbs, journalPath, importDir, prefs, e);
@@ -536,6 +561,43 @@ final class BackupTransaction {
         } catch (IOException e) {
             return null;
         }
+    }
+
+    private static BackupException snapshotTooLarge() {
+        return error("too_large", "备份文件超过大小上限（16 MiB）。");
+    }
+
+    private static byte[] encodeJournal(Map<String, Object> journal) throws BackupException {
+        String text = MiniJson.stringify(journal);
+        if (text.length() > MAX_JOURNAL_BYTES) throw snapshotTooLarge();
+        byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+        if (bytes.length > MAX_JOURNAL_BYTES) throw snapshotTooLarge();
+        return bytes;
+    }
+
+    private static void validateManagedSnapshot(Map<String, String> managed) throws BackupException {
+        if (managed.size() > MAX_PREFS_SNAPSHOT_KEYS) throw snapshotTooLarge();
+        long total = 0;
+        for (Map.Entry<String, String> entry : managed.entrySet()) {
+            String key = entry.getKey();
+            String value = entry.getValue();
+            if (key == null || key.length() > MAX_PREFS_KEY_CHARS || value == null) throw snapshotTooLarge();
+            total += (long) key.length() + (long) value.length();
+            if (total > MAX_PREFS_SNAPSHOT_CHARS) throw snapshotTooLarge();
+        }
+    }
+
+    private static void validateLabelSnapshot(Object value) throws BackupException {
+        if (!(value instanceof String)) throw snapshotTooLarge();
+        if (((String) value).length() > MAX_LABEL_SNAPSHOT_CHARS) throw snapshotTooLarge();
+    }
+
+    private static String readOptionalTextLimited(Path path, int maxBytes) throws IOException, BackupException {
+        if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) return null;
+        if (Files.size(path) > maxBytes) throw snapshotTooLarge();
+        byte[] bytes = Files.readAllBytes(path);
+        if (bytes.length > maxBytes) throw snapshotTooLarge();
+        return new String(bytes, StandardCharsets.UTF_8);
     }
 
     private static Map<String, Object> emptyLabels() {

@@ -94,7 +94,55 @@ public final class BackupTransactionTest {
         staleFilesAndPathSafety();
         atomicWriteFsyncsRenamedDirectory();
         rollbackUsesJournalProfileAndRequiresPrefs();
+        oversizedSnapshotRejectedBeforeJournalWrite();
         System.out.println("BackupTransactionTest OK");
+    }
+
+    private static void oversizedSnapshotRejectedBeforeJournalWrite() throws Exception {
+        // 单项快照超上限（connection JSON）→ 未写 journal、未改目标、事务目录清理。
+        for (String kind : new String[] {"connection", "managed", "index", "bypass", "journal-total"}) {
+            Path files = tempDir();
+            Path data = files;
+            write(data.resolve("device_key.bin"), "old-device");
+            FakePrefs prefs = new FakePrefs();
+            if (kind.equals("connection")) {
+                prefs.connectionJson = repeat('x', 300 * 1024);
+            } else if (kind.equals("managed")) {
+                prefs.managed.put("app_route:com.example.app", repeat('v', 300 * 1024));
+            } else if (kind.equals("index")) {
+                Files.write(files.resolve(NetworkProfiles.INDEX), repeat('i', 300 * 1024).getBytes(StandardCharsets.UTF_8));
+            } else if (kind.equals("bypass")) {
+                write(files.resolve("app_bypass.txt"), repeat('b', 300 * 1024));
+            } else {
+                // 各项都在单项上限内，但合计 journal 超过 1MiB。
+                prefs.connectionJson = repeat('c', 250 * 1024);
+                prefs.managed.put("app_route:com.example.app", repeat('m', 250 * 1024));
+                write(files.resolve("app_bypass.txt"), repeat('b', 250 * 1024));
+                Files.write(files.resolve(NetworkProfiles.INDEX), repeat('i', 250 * 1024).getBytes(StandardCharsets.UTF_8));
+            }
+            boolean threw = false;
+            try {
+                BackupTransaction.apply(files, data, NetworkProfiles.LEGACY, newFilesFixture(null),
+                    new HashSet<>(BackupTransaction.ALLOWED_TARGETS), "n", "d",
+                    new HashMap<String, String>(), "{}", "balanced", null, false,
+                    prefs, new RealLabels(), noHooks());
+            } catch (BackupException e) {
+                threw = true;
+                check("too_large".equals(e.code), kind + " 应因快照上限失败：" + e.code);
+            }
+            check(threw, kind + " 超限快照必须拒绝");
+            check(text(data.resolve("device_key.bin")).equals("old-device"), kind + ": 目标不变");
+            check(!Files.exists(files.resolve(".backup-import")), kind + ": 不残留事务目录/journal");
+            BackupTransaction.RecoveryResult r = BackupTransaction.recoverIfNeeded(
+                files, new FakePrefs(), new RealLabels(), noHooks());
+            check("clean".equals(r.state), kind + ": 后续恢复不得被 corrupt_journal 阻塞：" + r.state + "/" + r.errorCode);
+        }
+    }
+
+    private static String repeat(char c, int count) {
+        char[] out = new char[count];
+        Arrays.fill(out, c);
+        return new String(out);
     }
 
     private static void rollbackUsesJournalProfileAndRequiresPrefs() throws Exception {
