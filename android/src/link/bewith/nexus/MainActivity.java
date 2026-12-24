@@ -300,6 +300,7 @@ public class MainActivity extends Activity {
             return;
         }
         final EditText nameInput = new EditText(this);
+        styleInput(nameInput);
         nameInput.setSingleLine(true);
         nameInput.setHint("新名字");
         nameInput.setContentDescription("r181_name");
@@ -737,6 +738,7 @@ public class MainActivity extends Activity {
     // R122: paste and offline verification never submit enrollment or select a network.
     private void showNetworkInvitePreview() {
         EditText field = new EditText(this);
+        styleInput(field);
         field.setHint("粘贴 nxi1- 开头的邀请码");
         field.setContentDescription("preview_network_invite_input");
         field.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
@@ -865,11 +867,13 @@ public class MainActivity extends Activity {
         LinearLayout fields = new LinearLayout(this);
         fields.setOrientation(LinearLayout.VERTICAL);
         EditText network = new EditText(this);
+        styleInput(network);
         network.setSingleLine(true);
         network.setHint("给网络取一个本机显示名");
         network.setContentDescription("staged_network_label");
         network.setFilters(new android.text.InputFilter[] {new android.text.InputFilter.LengthFilter(64)});
         EditText device = new EditText(this);
+        styleInput(device);
         device.setSingleLine(true);
         device.setHint("设备名（英文、数字、- 或 _）");
         device.setContentDescription("staged_device_label");
@@ -1735,8 +1739,12 @@ public class MainActivity extends Activity {
         // 电池、系统 VPN、应用权限、推送唤醒、分享链接统一迁移到右上角设置页。
         LinearLayout security = new LinearLayout(this);
         security.setOrientation(LinearLayout.VERTICAL);
-        security.addView(LocalSensorPilot.entry(this));
-        security.addView(PhoneSensors.entry(this));
+        View sensorPilotEntry = LocalSensorPilot.entry(this);
+        if (sensorPilotEntry instanceof Button) styleButton((Button) sensorPilotEntry, COLOR_CARD, COLOR_TEXT);
+        security.addView(sensorPilotEntry);
+        View phoneSensorsEntry = PhoneSensors.entry(this);
+        if (phoneSensorsEntry instanceof Button) styleButton((Button) phoneSensorsEntry, COLOR_CARD, COLOR_TEXT);
+        security.addView(phoneSensorsEntry);
         LinearLayout agentSecurityRow = new LinearLayout(this);
         makeActionBtn(agentSecurityRow, "审批与 Vault", COLOR_CARD, COLOR_TEXT, new View.OnClickListener() {
             @Override public void onClick(View v) {
@@ -1891,6 +1899,7 @@ public class MainActivity extends Activity {
     private void showSettingsPage() {
         if (settingsPage == null) return;
         for (View page : tabPages) page.setVisibility(View.GONE);
+        for (Button b : tabButtons) if (b != null) b.setSelected(false);
         settingsPage.setVisibility(View.VISIBLE);
         pageSubtitle.setText("设置");
         // 刷新电池/通知权限状态文案（这些方法原本在首页更新）。
@@ -2490,6 +2499,7 @@ public class MainActivity extends Activity {
         card.addView(socksCard, socksLp);
 
         appSearchInput = new EditText(this);
+        styleInput(appSearchInput);
         appSearchInput.setHint("搜索应用名或包名");
         appSearchInput.setSingleLine(true);
         appSearchInput.setContentDescription("apps_search");
@@ -2999,6 +3009,7 @@ public class MainActivity extends Activity {
 
     private void promptExitName(final AppRouting.App app, String current) {
         final EditText input = new EditText(this);
+        styleInput(input);
         input.setSingleLine(true);
         input.setHint("设备名，例如 home-linux");
         input.setContentDescription("app_exit_input");
@@ -3130,6 +3141,7 @@ public class MainActivity extends Activity {
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(20), dp(8), dp(20), 0);
         final EditText input = new EditText(this);
+        styleInput(input);
         input.setSingleLine(true);
         input.setHint("主机:端口，例如 127.0.0.1:7890");
         input.setContentDescription("socks5_input");
@@ -3260,17 +3272,20 @@ public class MainActivity extends Activity {
             .setText("支持 DOMAIN、DOMAIN-SUFFIX、IP-CIDR、IP-CIDR6；自动拦截并报告 SCRIPT/MITM 等不支持项，导入前自动保存 LKG 快照。");
 
         importViaInput = new EditText(this);
+        styleInput(importViaInput);
         importViaInput.setHint("代理组默认出口设备名（例如 home，留空则用下方 SOCKS5）");
         importViaInput.setText("home");
         importViaInput.setSingleLine(true);
         impCard.addView(importViaInput);
 
         importSocks5Input = new EditText(this);
+        styleInput(importSocks5Input);
         importSocks5Input.setHint("或上游 SOCKS5 地址（例如 127.0.0.1:7890）");
         importSocks5Input.setSingleLine(true);
         impCard.addView(importSocks5Input);
 
         importYamlInput = new EditText(this);
+        styleInput(importYamlInput);
         importYamlInput.setHint("在此粘贴 Clash YAML rules: 片段…");
         importYamlInput.setMinLines(4);
         importYamlInput.setTypeface(Typeface.MONOSPACE);
@@ -3564,6 +3579,7 @@ public class MainActivity extends Activity {
         makeText(dnsCard, "dns_probe_hint", 12, false, COLOR_MUTED).setText(
             "某个 App 连不上内网名字时，在这里输入它用的地址，看 Nexus 会怎样解析、原因和下一步。");
         dnsProbeInput = new EditText(this);
+        styleInput(dnsProbeInput);
         dnsProbeInput.setHint("例如 web.home.internal，可直接粘贴 App 里的地址");
         dnsProbeInput.setSingleLine(true);
         dnsProbeInput.setContentDescription("dns_probe_input");
@@ -3593,6 +3609,7 @@ public class MainActivity extends Activity {
         LinearLayout expCard = makeCard(col);
         makeText(expCard, "exp_title", 16, true, COLOR_TEXT).setText("路由去向解释（route explain）");
         explainInput = new EditText(this);
+        styleInput(explainInput);
         explainInput.setHint("输入域名或 主机:端口，例如 claude.ai:443");
         explainInput.setText("web.home.internal:80");
         explainInput.setSingleLine(true);
@@ -4159,6 +4176,15 @@ public class MainActivity extends Activity {
         lp.setMargins(4, 8, 4, 4);
         row.addView(b, lp);
         return b;
+    }
+
+    /** 阶段 3：统一输入框样式（圆角、border、内边距、字号与主题色），避免默认下划线/大字号失衡。 */
+    private void styleInput(EditText input) {
+        input.setBackground(rounded(night ? 0xFF161E2C : 0xFFFFFFFF, COLOR_BORDER, 12));
+        input.setPadding(dp(12), dp(10), dp(12), dp(10));
+        input.setTextSize(14);
+        input.setTextColor(COLOR_TEXT);
+        input.setHintTextColor(COLOR_MUTED);
     }
 
     private static void styleButton(Button b, int bgColor, int textColor) {
