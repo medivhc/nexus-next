@@ -10,11 +10,11 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EnrollmentStage {
-    /// 发现端点未配置，或 TCP/HTTP 连不上。
+    /// 预留：有特定发现端点不可达的直接证据时才产出。
     DiscoveryUnreachable,
-    /// 发现端点 TLS / 证书固定指纹校验失败。
+    /// 预留：有类型化 TLS / 证书固定指纹校验失败证据时才产出。
     TlsInvalid,
-    /// 邀请码/短码解析失败（格式错误、网络标识不匹配、邀请不存在或已被使用）。
+    /// 预留：实际邀请码解析失败时才产出。
     BadShortCode,
     /// 邀请或入网申请已过期。
     Expired,
@@ -26,13 +26,13 @@ pub enum EnrollmentStage {
     Revoked,
     /// 申请已批准，但本机尚未入册 / 成员授权未生效。
     RosterNotSynced,
-    /// 中继/碰头不可达，审批结果或名册无法同步。
+    /// 预留：有实际中继/碰头不可达证据时才产出。
     RelayUnreachable,
     /// 不在入网流程中（尚未开始，或已正常入网）。
     Idle,
     /// 诊断所需数据拿不到（旧 daemon / 查询失败），未猜造。
     Unavailable,
-    /// 入网链路正常。
+    /// 入网状态已确认；不证明当前链路可达。
     Ok,
 }
 
@@ -68,7 +68,7 @@ impl EnrollmentStage {
             Self::RelayUnreachable => "中继/碰头不可达",
             Self::Idle => "未在入网流程中",
             Self::Unavailable => "入网状态未知",
-            Self::Ok => "入网链路正常",
+            Self::Ok => "已确认入网",
         }
     }
 

@@ -3,6 +3,7 @@
 //! 回应 `Ok` 之后：对端发 `Vec<u8>` 填充帧满时长再发空帧（下载），调用方同样发满时长再发空帧（上传）；
 //! 每个方向都由**接收方**从第一帧到空帧计时，字节数不含第一帧，发送方缓冲里的字节不会把速率算高。
 
+use crate::ProbeMode;
 use crate::{drain, err, Node, OpenError};
 use nexus_fabric::{read_response, write_response, Transport};
 use nexus_sys::System;
@@ -155,7 +156,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 if target.node_id == self.me() {
                     return Err(err(ErrorCode::InvalidInput, "不能对本机测速"));
                 }
-                let report = self.probe(&target).await?;
+                let report = self.probe(&target, ProbeMode::Explicit).await?;
                 if !report.online {
                     return Err(err(
                         ErrorCode::Unreachable,
@@ -165,7 +166,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 (target, report.rtt_ms, report.path)
             }
             None => {
-                let list = self.list(agent).await;
+                let list = self.list(agent, ProbeMode::Explicit).await;
                 let best = nexus_wire::lowest_rtt_peer(&list)
                     .ok_or_else(|| err(ErrorCode::NotFound, "没有在线的其他设备可以测速"))?;
                 let target = self

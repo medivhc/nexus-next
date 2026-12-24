@@ -3,7 +3,7 @@ use nexus_core_proto::PathKind;
 use nexus_wire::connectivity::{ConnectivityCtl, ConnectivityCtlResponse, RelayStatusInfo};
 use nexus_wire::enrollment_diagnosis::EnrollmentDiagnosis;
 use nexus_wire::{
-    CtlRequest, CtlResponse, DevicePaths, DiscoveryConfigReport, ErrorCode, ListEntry, LocalNetworkReport, PathInfo, RouteExplanation, StatusReport, TunReport,
+    CtlRequest, CtlResponse, DevicePaths, ErrorCode, ListEntry, LocalNetworkReport, PathInfo, RouteExplanation, StatusReport, TunReport,
     WIRE_MINOR, WIRE_VERSION,
 };
 use crate::enrollment_diagnosis::{EnrollmentSnapshot, DiagnosisInput, classify as classify_enrollment, to_check_item};
@@ -95,8 +95,6 @@ pub struct DoctorSnapshot {
     pub relays: Option<Result<Vec<RelayStatusInfo>, String>>,
     /// R277：本机入网申请快照；取不到时为 `None`（未向 daemon 查询）。
     pub enrollment: Option<EnrollmentSnapshot>,
-    /// R277：发现服务配置报告；取不到时为 `None`。
-    pub discovery: Option<Result<DiscoveryConfigReport, String>>,
     /// 本机连接诊断日志（R174）：日志路径、最近的事件与现在的时间（毫秒）；读不到本人日志时为空。
     pub diag: Option<DiagSnapshot>,
     /// 本机订阅命中摘要（R190）；不知道本机数据目录（agent/远端入口）时为空，不显示这一项。
@@ -354,8 +352,6 @@ pub fn evaluate(snap: &DoctorSnapshot) -> DoctorReport {
         classify_enrollment(&DiagnosisInput {
             snapshot: snapshot.clone(),
             joined,
-            discovery: snap.discovery.clone(),
-            relays: snap.relays.clone(),
             now_ms: crate::last_exit::now_ms(),
         })
     });
@@ -840,7 +836,6 @@ pub async fn run_with<C: Ctl, K: Sink>(ctl: &C, json_out: bool, bundle: Option<&
             local_network: None,
             relays: None,
             enrollment: None,
-            discovery: None,
             diag,
             subscription_hits: subscription_hits.clone(),
             last_exit: last_exit.clone(),
@@ -908,19 +903,13 @@ pub async fn run_with<C: Ctl, K: Sink>(ctl: &C, json_out: bool, bundle: Option<&
                 Ok(_) => Some(Err("常驻程序的回应无法理解".to_string())),
                 Err(e) => Some(Err(e.to_string())),
             };
-            // R277：本机入网申请与发现服务配置；旧 daemon 不支持时降级为 Unavailable/None，不误报失败。
+            // R277：只查询本机入网申请记录；无法取得记录时标明未知。
             let enrollment = match call(ctl, CtlRequest::EnrollmentStatus { request_id: None }).await {
-                Ok(CtlResponse::EnrollmentRequest(rep)) => Some(EnrollmentSnapshot::Record(rep)),
+                Ok(CtlResponse::EnrollmentRequest(rep)) => Some(EnrollmentSnapshot::Record(Box::new(rep))),
                 Ok(CtlResponse::Error(e)) if e.code == ErrorCode::NotFound => Some(EnrollmentSnapshot::Idle),
                 Ok(CtlResponse::Error(e)) => Some(EnrollmentSnapshot::Error(e.message)),
                 Ok(_) => Some(EnrollmentSnapshot::Error("常驻程序的回应无法理解".to_string())),
                 Err(e) => Some(EnrollmentSnapshot::Error(e.to_string())),
-            };
-            let discovery = match call(ctl, CtlRequest::DiscoveryStatus).await {
-                Ok(CtlResponse::DiscoveryConfig(r)) => Some(Ok(r)),
-                Ok(CtlResponse::Error(e)) => Some(Err(e.message)),
-                Ok(_) => Some(Err("常驻程序的回应无法理解".to_string())),
-                Err(e) => Some(Err(e.to_string())),
             };
             DoctorSnapshot {
                 recovery,
@@ -929,7 +918,6 @@ pub async fn run_with<C: Ctl, K: Sink>(ctl: &C, json_out: bool, bundle: Option<&
                 local_network: Some(local_network),
                 relays,
                 enrollment,
-                discovery,
                 diag,
                 subscription_hits,
                 last_exit,
@@ -1012,7 +1000,6 @@ mod tests {
             local_network: Some(Ok(LocalNetworkReport { tun: None, listeners: vec![], notes: vec![], conflicts: vec![] })),
             relays: None,
             enrollment: None,
-            discovery: None,
             diag: None,
             subscription_hits: None,
             last_exit: None,
@@ -1098,7 +1085,6 @@ mod tests {
             local_network: None,
             relays: None,
             enrollment: None,
-            discovery: None,
             diag: None,
             subscription_hits: None,
             last_exit: None,
@@ -1344,7 +1330,6 @@ mod tests {
             local_network: Some(Ok(LocalNetworkReport { tun: None, listeners: vec![], notes: vec![], conflicts: vec![] })),
             relays: None,
             enrollment: None,
-            discovery: None,
             diag: None,
             subscription_hits: None,
             last_exit: None,
@@ -1549,12 +1534,12 @@ mod tests {
     #[test]
     fn pending_enrollment_renders_diagnosis_item_and_json_stage() {
         let mut snap = healthy_snapshot();
-        snap.enrollment = Some(EnrollmentSnapshot::Record(enrollment_report(
+        snap.enrollment = Some(EnrollmentSnapshot::Record(Box::new(enrollment_report(
             nexus_core_proto::enrollment::EnrollmentStatus::Pending,
             false,
             None,
             None,
-        )));
+        ))));
         let report = evaluate(&snap);
         let item = report.checks.iter().find(|c| c.name == "enrollment").expect("应有入网诊断项");
         assert_eq!(item.status, CheckStatus::Info);
@@ -1564,18 +1549,23 @@ mod tests {
         assert_eq!(json["enrollment"]["stage"], "pending_approval");
         assert!(json["enrollment"]["suggestion"].as_str().unwrap().contains("nexus enroll approve"));
         assert_eq!(exit_code(&report), 0);
+        // A direct-only node can have no relay candidate. Other doctor checks remain independent.
+        snap.relays = Some(Ok(Vec::new()));
+        let report = evaluate(&snap);
+        assert_eq!(report.enrollment.as_ref().unwrap().stage, EnrollmentStage::PendingApproval);
+        assert_eq!(report.checks.iter().find(|c| c.name == "enrollment").unwrap().status, CheckStatus::Info);
     }
 
     // covers: R277
     #[test]
     fn rejected_enrollment_fails_doctor_with_unique_stage() {
         let mut snap = healthy_snapshot();
-        snap.enrollment = Some(EnrollmentSnapshot::Record(enrollment_report(
+        snap.enrollment = Some(EnrollmentSnapshot::Record(Box::new(enrollment_report(
             nexus_core_proto::enrollment::EnrollmentStatus::Rejected,
             false,
             None,
             Some("未核对指纹".into()),
-        )));
+        ))));
         let report = evaluate(&snap);
         let item = report.checks.iter().find(|c| c.name == "enrollment").unwrap();
         assert_eq!(item.status, CheckStatus::Fail);
@@ -1588,11 +1578,13 @@ mod tests {
     #[test]
     fn enrollment_unavailable_is_info_not_failure() {
         let mut snap = healthy_snapshot();
-        snap.enrollment = Some(EnrollmentSnapshot::Error("旧 daemon 不认识这个请求".into()));
-        let report = evaluate(&snap);
-        let item = report.checks.iter().find(|c| c.name == "enrollment").unwrap();
-        assert_eq!(item.status, CheckStatus::Info);
-        assert_eq!(report.enrollment.as_ref().unwrap().stage, EnrollmentStage::Unavailable);
-        assert_eq!(exit_code(&report), 0);
+        for error in ["旧 daemon 不认识这个请求", "permission denied", "TLS handshake failed"] {
+            snap.enrollment = Some(EnrollmentSnapshot::Error(error.into()));
+            let report = evaluate(&snap);
+            let item = report.checks.iter().find(|c| c.name == "enrollment").unwrap();
+            assert_eq!(item.status, CheckStatus::Info);
+            assert_eq!(report.enrollment.as_ref().unwrap().stage, EnrollmentStage::Unavailable);
+            assert_eq!(exit_code(&report), 0);
+        }
     }
 }

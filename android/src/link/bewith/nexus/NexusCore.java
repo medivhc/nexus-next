@@ -29,6 +29,8 @@ final class NexusCore {
     static native String nativeLocalForwardStop(String dataDir, String device, String service);
     /** N2：判断给定电源模式（balanced / powersave / realtime）是否需要在有 Wi-Fi 时保持蜂窝在线。 */
     static native boolean nativeShouldKeepCellular(String powerMode);
+    /** R281：把电源模式切换通知运行中的核心（探测退避/转接 tick 即时生效；心跳下次启动生效）。 */
+    static native boolean nativeSetPowerMode(String dataDir, String powerMode);
 
     /** N1：将用户配置的绕过应用文本归一化为换行分隔包名，并强制包含自身包名防 VPN 环路。 */
     static native String nativeEffectiveBypass(String selfPackage, String rawLines);

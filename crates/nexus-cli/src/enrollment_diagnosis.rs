@@ -5,9 +5,8 @@
 //! 阶段枚举与可序列化结果结构定义在 `nexus-wire::enrollment_diagnosis`，CLI 与管理端共用。
 
 use nexus_core_proto::enrollment::EnrollmentStatus;
-use nexus_wire::connectivity::RelayStatusInfo;
 use nexus_wire::enrollment_diagnosis::{EnrollmentDiagnosis, EnrollmentDiagnosisStatus, EnrollmentStage};
-use nexus_wire::{DiscoveryConfigReport, EnrollmentRequestReport};
+use nexus_wire::EnrollmentRequestReport;
 
 /// 本机入网申请快照：取不到时区分“没有进行中申请”和“查询失败”。
 #[derive(Clone, Debug)]
@@ -15,7 +14,7 @@ pub enum EnrollmentSnapshot {
     /// daemon 返回 NotFound：本机当前没有进行中的入网申请。
     Idle,
     /// 读到了本机申请记录。
-    Record(EnrollmentRequestReport),
+    Record(Box<EnrollmentRequestReport>),
     /// 查询失败 / 旧 daemon 不支持：保留原始错误。
     Error(String),
 }
@@ -26,8 +25,6 @@ pub struct DiagnosisInput {
     pub snapshot: EnrollmentSnapshot,
     /// 本机是否已入册（status report 的 roster_version 存在）。
     pub joined: bool,
-    pub discovery: Option<Result<DiscoveryConfigReport, String>>,
-    pub relays: Option<Result<Vec<RelayStatusInfo>, String>>,
     pub now_ms: u64,
 }
 
@@ -38,7 +35,7 @@ pub fn classify(input: &DiagnosisInput) -> EnrollmentDiagnosis {
             EnrollmentStage::Unavailable,
             EnrollmentDiagnosisStatus::Info,
             format!("无法读取本机入网申请状态（{msg}）"),
-            Some("常驻程序较旧或暂不可达：升级本机 daemon 后重试 nexus enroll status，再运行 nexus doctor".to_string()),
+            Some("检查本机常驻程序版本、连接及当前身份的查询权限；重试 nexus enroll status，再运行 nexus doctor".to_string()),
             Some(msg.clone()),
         ),
         EnrollmentSnapshot::Idle => {
@@ -69,20 +66,9 @@ fn classify_record(rep: &EnrollmentRequestReport, input: &DiagnosisInput) -> Enr
     match record.status {
         EnrollmentStatus::Pending => {
             if input.now_ms >= record.expires_at.0 {
-                return expired(Some("申请已超过有效期"));
+                return expired(Some("按本机时钟，申请已超过有效期；请用最新申请状态确认"));
             }
-            if let Some((stage, detail)) = discovery_signal(input) {
-                return discovery_diagnosis(stage, detail);
-            }
-            if !relay_reachable(input) {
-                return EnrollmentDiagnosis::new(
-                    EnrollmentStage::RelayUnreachable,
-                    EnrollmentDiagnosisStatus::Warn,
-                    "没有可达的中继/碰头候选，审批结果与名册可能无法同步",
-                    Some("运行 nexus relay ls / nexus rendezvous ls 检查候选；配置可达的自有中继或锚点，必要时用 --relay <地址> 重新启动 daemon".to_string()),
-                    None,
-                );
-            }
+            // 申请记录才是本阶段证据；发现状态与中继候选不能证明此申请失败。
             EnrollmentDiagnosis::new(
                 EnrollmentStage::PendingApproval,
                 EnrollmentDiagnosisStatus::Info,
@@ -145,72 +131,6 @@ fn expired(note: Option<&str>) -> EnrollmentDiagnosis {
     )
 }
 
-fn discovery_diagnosis(stage: EnrollmentStage, detail: String) -> EnrollmentDiagnosis {
-    match stage {
-        EnrollmentStage::TlsInvalid => EnrollmentDiagnosis::new(
-            EnrollmentStage::TlsInvalid,
-            EnrollmentDiagnosisStatus::Fail,
-            format!("发现服务 TLS/证书校验失败：{detail}"),
-            Some("核对 pinned_ca_sha256 与服务端证书指纹是否一致；发现服务需使用受信任 CA 证书，或用 nexus discovery migrate 修正固定指纹".to_string()),
-            Some(detail),
-        ),
-        _ => EnrollmentDiagnosis::new(
-            EnrollmentStage::DiscoveryUnreachable,
-            EnrollmentDiagnosisStatus::Fail,
-            format!("发现服务不可达：{detail}"),
-            Some("检查发现服务地址（nexus discovery status；邀请/申请时的 --discovery）是否正确、本机网络能否连通；自建服务用 nexus discovery serve 启动".to_string()),
-            Some(detail),
-        ),
-    }
-}
-
-/// 从常驻程序读到的发现服务错误/状态里归类发现阶段；没有信号时返回 `None`。
-fn discovery_signal(input: &DiagnosisInput) -> Option<(EnrollmentStage, String)> {
-    match &input.discovery {
-        Some(Err(msg)) => Some((classify_discovery_error(msg), msg.clone())),
-        Some(Ok(report)) => report
-            .publish_error
-            .as_ref()
-            .map(|err| (classify_discovery_error(err), err.clone())),
-        None => None,
-    }
-}
-
-/// 把发现服务相关错误文案归类为 TLS 问题还是不可达问题。
-pub fn classify_discovery_error(message: &str) -> EnrollmentStage {
-    let lower = message.to_lowercase();
-    let tls_keywords = ["证书", "指纹", "pin", "tls", "certificate", "rustls", "webpki", "handshake", "issuer", "expired certificate", "self-signed"];
-    if tls_keywords.iter().any(|k| lower.contains(k)) {
-        EnrollmentStage::TlsInvalid
-    } else {
-        EnrollmentStage::DiscoveryUnreachable
-    }
-}
-
-/// 把 `enroll request` 阶段的邀请码/解析错误归类到阶段（供 CLI 错误归因复用）。
-pub fn classify_invite_error(message: &str) -> EnrollmentStage {
-    if message.contains("过期") || message.to_lowercase().contains("expired") {
-        return EnrollmentStage::Expired;
-    }
-    let bad_code = [
-        "格式", "邀请码", "邀请", "不认识", "无法解析", "network", "网络标识", "指纹不一致",
-        "不匹配", "签名无效", "公钥不匹配", "不存在", "已被使用", "used",
-    ];
-    if bad_code.iter().any(|k| message.contains(k) || message.to_lowercase().contains(k)) {
-        EnrollmentStage::BadShortCode
-    } else {
-        EnrollmentStage::BadShortCode
-    }
-}
-
-/// 是否有可达的中继候选；读不到中继列表时按“可达”处理（不误报，交由现有 relay_home 检查）。
-fn relay_reachable(input: &DiagnosisInput) -> bool {
-    match &input.relays {
-        Some(Ok(list)) => list.iter().any(|r| r.dialable && !r.excluded.is_some()),
-        _ => true,
-    }
-}
-
 /// 诊断级别转 doctor 检查状态。
 pub fn status_to_check(status: EnrollmentDiagnosisStatus) -> crate::doctor::CheckStatus {
     match status {
@@ -236,7 +156,6 @@ mod tests {
     use super::*;
     use nexus_core_proto::enrollment::{EnrollmentRecord, RequestId};
     use nexus_core_proto::{NodeId, PublicKey, Timestamp};
-    use nexus_wire::connectivity::RelayStatusInfo;
 
     fn record(status: EnrollmentStatus, expires_at_ms: u64, reason: Option<String>) -> EnrollmentRequestReport {
         EnrollmentRequestReport {
@@ -268,28 +187,7 @@ mod tests {
         DiagnosisInput {
             snapshot,
             joined,
-            discovery: None,
-            relays: None,
             now_ms: 2_000_000_000_000,
-        }
-    }
-
-    fn dialable_relay() -> RelayStatusInfo {
-        RelayStatusInfo {
-            id: "r1".into(),
-            url: "https://relay.example".into(),
-            region: None,
-            scope: nexus_core_proto::connectivity::RelayScope::Wan,
-            insecure: false,
-            priority: 0,
-            source: "anchor".into(),
-            served_by: None,
-            dialable: true,
-            excluded: None,
-            home: false,
-            connected: false,
-            last_error: None,
-            last_probe: None,
         }
     }
 
@@ -320,9 +218,7 @@ mod tests {
     fn pending_is_a_waiting_hint_with_unique_stage() {
         // covers: R277
         let rep = record(EnrollmentStatus::Pending, 2_000_000_100_000, None);
-        let mut inp = input(EnrollmentSnapshot::Record(rep), false);
-        inp.relays = Some(Ok(vec![dialable_relay()]));
-        let d = classify(&inp);
+        let d = classify(&input(EnrollmentSnapshot::Record(Box::new(rep)), false));
         assert_eq!(d.stage, EnrollmentStage::PendingApproval);
         assert_eq!(d.status, EnrollmentDiagnosisStatus::Info);
         assert!(d.detail.contains("7KQ4-9XZ2"));
@@ -333,13 +229,13 @@ mod tests {
     fn expired_request_is_warn_with_new_invite_hint() {
         // covers: R277
         let rep = record(EnrollmentStatus::Pending, 1_000, None);
-        let d = classify(&input(EnrollmentSnapshot::Record(rep), false));
+        let d = classify(&input(EnrollmentSnapshot::Record(Box::new(rep)), false));
         assert_eq!(d.stage, EnrollmentStage::Expired);
         assert_eq!(d.status, EnrollmentDiagnosisStatus::Warn);
         assert!(d.suggestion.as_deref().unwrap().contains("重新签发邀请"));
 
         let rep = record(EnrollmentStatus::Expired, 1_000, Some("申请超时未审批".into()));
-        let d = classify(&input(EnrollmentSnapshot::Record(rep), false));
+        let d = classify(&input(EnrollmentSnapshot::Record(Box::new(rep)), false));
         assert_eq!(d.stage, EnrollmentStage::Expired);
     }
 
@@ -347,14 +243,14 @@ mod tests {
     fn rejected_and_revoked_fail_with_reason() {
         // covers: R277
         let rep = record(EnrollmentStatus::Rejected, 2_000_000_100_000, Some("未核对指纹".into()));
-        let d = classify(&input(EnrollmentSnapshot::Record(rep), false));
+        let d = classify(&input(EnrollmentSnapshot::Record(Box::new(rep)), false));
         assert_eq!(d.stage, EnrollmentStage::Rejected);
         assert_eq!(d.status, EnrollmentDiagnosisStatus::Fail);
         assert!(d.detail.contains("未核对指纹"));
         assert!(d.suggestion.is_some());
 
         let rep = record(EnrollmentStatus::Revoked, 2_000_000_100_000, Some("设备停用".into()));
-        let d = classify(&input(EnrollmentSnapshot::Record(rep), false));
+        let d = classify(&input(EnrollmentSnapshot::Record(Box::new(rep)), false));
         assert_eq!(d.stage, EnrollmentStage::Revoked);
         assert_eq!(d.status, EnrollmentDiagnosisStatus::Fail);
     }
@@ -363,82 +259,26 @@ mod tests {
     fn approved_not_joined_is_roster_not_synced() {
         // covers: R277
         let rep = record(EnrollmentStatus::Approved, 2_000_000_100_000, None);
-        let d = classify(&input(EnrollmentSnapshot::Record(rep.clone()), false));
+        let d = classify(&input(EnrollmentSnapshot::Record(Box::new(rep.clone())), false));
         assert_eq!(d.stage, EnrollmentStage::RosterNotSynced);
         assert_eq!(d.status, EnrollmentDiagnosisStatus::Warn);
 
         let mut joined = rep;
         joined.joined = true;
         joined.roster_version = Some(8);
-        let d = classify(&input(EnrollmentSnapshot::Record(joined), true));
+        let d = classify(&input(EnrollmentSnapshot::Record(Box::new(joined)), true));
         assert_eq!(d.stage, EnrollmentStage::Ok);
         assert_eq!(d.status, EnrollmentDiagnosisStatus::Ok);
     }
 
     #[test]
-    fn discovery_unreachable_blocks_pending_request() {
+    fn status_error_does_not_claim_network_or_tls_failure() {
         // covers: R277
-        let rep = record(EnrollmentStatus::Pending, 2_000_000_100_000, None);
-        let mut inp = input(EnrollmentSnapshot::Record(rep), false);
-        inp.discovery = Some(Err("connection refused".into()));
-        let d = classify(&inp);
-        assert_eq!(d.stage, EnrollmentStage::DiscoveryUnreachable);
-        assert_eq!(d.status, EnrollmentDiagnosisStatus::Fail);
-        assert!(d.suggestion.as_deref().unwrap().contains("nexus discovery serve"));
-    }
-
-    #[test]
-    fn tls_failure_is_classified_separately() {
-        // covers: R277
-        assert_eq!(
-            classify_discovery_error("证书指纹不匹配：pin 与服务端证书不一致"),
-            EnrollmentStage::TlsInvalid
-        );
-        assert_eq!(
-            classify_discovery_error("rustls handshake failed: UnknownIssuer"),
-            EnrollmentStage::TlsInvalid
-        );
-        assert_eq!(
-            classify_discovery_error("连接超时：connection refused"),
-            EnrollmentStage::DiscoveryUnreachable
-        );
-
-        let rep = record(EnrollmentStatus::Pending, 2_000_000_100_000, None);
-        let mut inp = input(EnrollmentSnapshot::Record(rep), false);
-        inp.discovery = Some(Ok(DiscoveryConfigReport {
-            discovery_url: Some("https://discovery.example".into()),
-            pinned_ca_sha256: Some("ab".repeat(32)),
-            official_default_deployed: false,
-            revision: 1,
-            published: false,
-            publish_error: Some("证书指纹不匹配".into()),
-            peers_notified: 0,
-            peers_unreachable: vec![],
-        }));
-        let d = classify(&inp);
-        assert_eq!(d.stage, EnrollmentStage::TlsInvalid);
-        assert_eq!(d.status, EnrollmentDiagnosisStatus::Fail);
-    }
-
-    #[test]
-    fn bad_invite_code_is_attributed_to_bad_short_code() {
-        // covers: R277
-        assert_eq!(classify_invite_error("邀请码格式不对"), EnrollmentStage::BadShortCode);
-        assert_eq!(classify_invite_error("网络标识与邀请不匹配"), EnrollmentStage::BadShortCode);
-        assert_eq!(classify_invite_error("邀请已过期"), EnrollmentStage::Expired);
-    }
-
-    #[test]
-    fn no_dialable_relay_is_relay_unreachable() {
-        // covers: R277
-        let rep = record(EnrollmentStatus::Pending, 2_000_000_100_000, None);
-        let mut inp = input(EnrollmentSnapshot::Record(rep), false);
-        let mut relay = dialable_relay();
-        relay.dialable = false;
-        inp.relays = Some(Ok(vec![relay]));
-        let d = classify(&inp);
-        assert_eq!(d.stage, EnrollmentStage::RelayUnreachable);
-        assert_eq!(d.status, EnrollmentDiagnosisStatus::Warn);
+        for error in ["permission denied", "unsupported", "rustls handshake failed", "connection refused"] {
+            let d = classify(&input(EnrollmentSnapshot::Error(error.into()), false));
+            assert_eq!(d.stage, EnrollmentStage::Unavailable);
+            assert_eq!(d.status, EnrollmentDiagnosisStatus::Info);
+        }
     }
 
     #[test]

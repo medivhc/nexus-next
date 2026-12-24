@@ -1578,10 +1578,8 @@ async fn read<C: Ctl>(ctl: &C, request: CtlRequest) -> Result<Value, Error> {
         CtlResponse::EnrollmentRequest(rep) => {
             // R277：复用 CLI/doctor 同一套入网阶段归类，透出诊断摘要给管理端 UI。
             let diagnosis = crate::enrollment_diagnosis::classify(&crate::enrollment_diagnosis::DiagnosisInput {
-                snapshot: crate::enrollment_diagnosis::EnrollmentSnapshot::Record(rep.clone()),
+                snapshot: crate::enrollment_diagnosis::EnrollmentSnapshot::Record(Box::new(rep.clone())),
                 joined: rep.joined,
-                discovery: None,
-                relays: None,
                 now_ms: read_at.unwrap_or(0),
             });
             Ok(json!({

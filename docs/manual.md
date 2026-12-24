@@ -1479,7 +1479,7 @@ nexus doctor --json
 
 ### 入网链路分阶段诊断（R277）
 
-`nexus doctor` 额外按入网旅程给出一条 `enrollment` 诊断：把发现不可达、TLS/证书校验失败、短码解析失败、邀请/申请过期、等待审批、被拒绝、授权撤销、名册未同步、中继不可达、未在流程中、状态未知或正常归类到**唯一阶段**，并给出可执行下一步。`nexus doctor --json` 的顶层 `enrollment` 字段透出同一结构（`stage / status / label / detail / suggestion / reason`）；阶段标识为稳定英文枚举（如 `pending_approval`、`rejected`、`roster_not_synced`）。失败级别沿用上述退出码规则：`fail` 影响退出码，`info`/`warn` 不影响；本机还没开始入网时只给信息引导，不报失败。读不到入网状态（旧常驻程序或查询失败）时标 `unavailable` 并说明原因，不猜造记录。管理端「入网审批」页的申请区也展示同一份诊断摘要。
+`nexus doctor` 额外给出一条有记录依据的 `enrollment` 诊断：过期、等待审批、被拒绝、授权撤销、名册未同步、未在流程中、状态未知或已确认入网，并给出下一步。`--json` 顶层 `enrollment` 透出同一结构（`stage / status / label / detail / suggestion / reason`）；`fail` 影响退出码，`info`/`warn` 不影响。旧 daemon、权限或状态查询失败统一标记 `unavailable`，不误报网络失败。发现不可达/TLS、短码、中继不可达阶段标识仅预留，当前不从配置查询错误、错误文案或中继候选推断这些结论；它们需要特定端点、实际请求和结构化错误的直接证据。管理端申请区只展示相同记录级诊断。
 
 ### 订阅命中：流量命中了哪条规则、走了哪个节点（R190）
 
