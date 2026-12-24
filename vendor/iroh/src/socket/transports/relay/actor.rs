@@ -931,6 +931,8 @@ impl ConnectedRelayState {
 pub(super) enum RelayActorMessage {
     SetNexusStandby(Option<RelayUrl>),
     SetNexusPoolRelays(Vec<RelayUrl>),
+    SetNexusFailedRelays(Vec<RelayUrl>),
+    SetNexusHomeDegraded(Option<RelayUrl>),
     MaybeCloseRelaysOnRebind,
     NetworkChange {
         report: Report,
@@ -1185,6 +1187,10 @@ impl PoolRelayWatch {
     pub(crate) fn watch(&self) -> n0_watcher::Direct<BTreeMap<RelayUrl, RelayStatus>> {
         self.inner.watch()
     }
+
+    fn get(&self) -> BTreeMap<RelayUrl, RelayStatus> {
+        self.inner.get()
+    }
 }
 
 impl RelayActor {
@@ -1275,6 +1281,54 @@ impl RelayActor {
                     // Always open the exact configured relay, never substitute a learned home route.
                     let handle = self.active_relay_handle(url);
                     handle.inbox_addr.send(ActiveRelayMessage::SetNexusStandby(true)).await.ok();
+                }
+            }
+            RelayActorMessage::SetNexusHomeDegraded(degraded) => {
+                if let Some(degraded) = degraded {
+                    if self
+                        .config
+                        .my_relay
+                        .get()
+                        .as_ref()
+                        .is_some_and(|s| s.url() == &degraded)
+                    {
+                        let statuses = self.config.pool_relay.get();
+                        let alt = statuses
+                            .values()
+                            .find(|s| s.is_connected() && s.url() != &degraded)
+                            .map(|s| s.url().clone());
+                        if let Some(alt) = alt {
+                            self.config
+                                .my_relay
+                                .set(alt.clone(), RelayConnectionState::Connected);
+                            self.set_home_relay(alt).await;
+                        }
+                    }
+                }
+            }
+            RelayActorMessage::SetNexusFailedRelays(failed) => {
+                // NEXUS (R288/R289): when the incumbent home relay's path is
+                // failed, pick another connected pool relay immediately instead
+                // of waiting for quarantine or periodic net-report.
+                let current = self.config.my_relay.get();
+                let current_bad = current
+                    .as_ref()
+                    .is_none_or(|s| !s.is_connected() || failed.contains(s.url()));
+                if current_bad {
+                    let statuses = self.config.pool_relay.get();
+                    if let Some(alt) = statuses
+                        .values()
+                        .find(|s| s.is_connected() && !failed.contains(s.url()))
+                    {
+                        let url = alt.url().clone();
+                        let same = current.as_ref().is_some_and(|s| s.url() == &url);
+                        if !same {
+                            self.config
+                                .my_relay
+                                .set(url.clone(), RelayConnectionState::Connected);
+                            self.set_home_relay(url).await;
+                        }
+                    }
                 }
             }
             RelayActorMessage::SetNexusPoolRelays(urls) => {

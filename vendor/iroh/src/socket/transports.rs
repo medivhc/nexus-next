@@ -537,6 +537,18 @@ impl NetworkChangeSender {
         }
     }
 
+    pub(crate) async fn set_nexus_failed_relays(&self, failed: Vec<RelayUrl>) {
+        for relay in &self.relay {
+            relay.set_nexus_failed_relays(failed.clone()).await;
+        }
+    }
+
+    pub(crate) async fn set_nexus_home_degraded(&self, degraded: Option<RelayUrl>) {
+        for relay in &self.relay {
+            relay.set_nexus_home_degraded(degraded.clone()).await;
+        }
+    }
+
     pub(crate) fn on_network_change(&self, report: &Report) {
         #[cfg(not(wasm_browser))]
         for ip in &self.ip {

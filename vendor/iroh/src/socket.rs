@@ -1278,6 +1278,14 @@ impl EndpointInner {
             .ok();
     }
 
+    /// NEXUS (R289): home relay connection alive but app-level probes degraded;
+    /// switch only the internal home marker without isolating or dropping paths.
+    pub(crate) fn nexus_set_home_degraded(&self, degraded: Option<RelayUrl>) {
+        let _ = self
+            .actor_sender
+            .try_send(ActorMessage::NexusHomeDegraded(degraded));
+    }
+
     /// Adds an external address to advertise to peers.
     pub(crate) async fn add_external_addr(&self, addr: SocketAddr) {
         self.sock
@@ -1403,6 +1411,7 @@ enum ActorMessage {
     NetworkChange,
     NexusRelayContinuity { standby: Option<RelayUrl>, hot_home: Option<RelayUrl>, failed: Vec<RelayUrl> },
     NexusPoolRelays(Vec<RelayUrl>),
+    NexusHomeDegraded(Option<RelayUrl>),
     RelayMapChange,
     #[debug("ResolveRemote(..)")]
     ResolveRemote(
@@ -1819,11 +1828,20 @@ impl Actor {
             }
             ActorMessage::NexusRelayContinuity { standby, hot_home, failed } => {
                 self.transports_network_change.set_nexus_standby(standby.clone()).await;
+                self.transports_network_change
+                    .set_nexus_failed_relays(failed.clone())
+                    .await;
                 self.remote_map.set_nexus_relay_continuity(standby, hot_home, failed);
             }
             ActorMessage::NexusPoolRelays(relays) => {
                 self.transports_network_change
-                    .set_nexus_pool_relays(relays)
+                    .set_nexus_pool_relays(relays.clone())
+                    .await;
+                self.remote_map.set_nexus_pool_relays(relays);
+            }
+            ActorMessage::NexusHomeDegraded(degraded) => {
+                self.transports_network_change
+                    .set_nexus_home_degraded(degraded)
                     .await;
             }
             ActorMessage::RelayMapChange => {

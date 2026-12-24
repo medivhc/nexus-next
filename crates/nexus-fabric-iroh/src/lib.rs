@@ -1473,9 +1473,15 @@ impl Transport for IrohTransport {
                 .or_else(|| home_statuses.iter().find(|s| s.url() == url))
         };
         let home_selected = |url: &RelayUrl| home_statuses.iter().any(|s| s.url() == url);
-        let (configured, fallback, over_limit, quarantined): (Vec<(RelayUrl, u8)>, Vec<RelayUrl>, Vec<pool::PoolCandidate>, HashSet<RelayUrl>) = {
+        let (configured, fallback, over_limit, quarantined, degraded) = {
             let h = self.health.lock().unwrap_or_else(|e| e.into_inner());
-            (h.configured.clone(), h.fallback.clone(), h.over_limit.clone(), h.quarantined.keys().cloned().collect())
+            (
+                h.configured.clone(),
+                h.fallback.clone(),
+                h.over_limit.clone(),
+                h.quarantined.keys().cloned().collect::<HashSet<RelayUrl>>(),
+                h.degraded_detail.clone(),
+            )
         };
         let fixed_set: HashSet<RelayUrl> = self.relay.borrow().iter().cloned().collect();
         let config_priorities: HashMap<RelayUrl, u8> = self.pool_relays.borrow().iter().cloned().collect();
@@ -1490,6 +1496,8 @@ impl Transport for IrohTransport {
             let priority = if fixed { Some(0) } else { config_priorities.get(&url).copied().or(Some(priority)) };
             let last_error = if quarantined.contains(&url) {
                 Some("持续失败，已暂时移出候选，正在退避探测".to_string())
+            } else if status.is_some_and(|s| s.is_connected()) && degraded.contains_key(&url) {
+                degraded.get(&url).cloned()
             } else {
                 status.and_then(|s| s.last_error().map(|e| format!("{e:#}")))
             };

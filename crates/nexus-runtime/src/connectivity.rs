@@ -600,23 +600,10 @@ impl<T: Transport, S: System> Node<T, S> {
         }
         self.connectivity.borrow_mut().unexpected_relay = unexpected_relay;
         let home_changed = home != old_home && !home.is_empty() && !old_home.is_empty();
-        if home != old_home && !home.is_empty() {
-            self.record_connectivity_event(
-                "relay.home.changed",
-                None,
-                Some("relay"),
-                home.iter().next().cloned(),
-                "changed",
-                Some(format!("{} → {}", old_home.iter().cloned().collect::<Vec<_>>().join(","), home.iter().cloned().collect::<Vec<_>>().join(","))),
-            );
-        }
-        for url in unhealthy.difference(&old_unhealthy) {
-            let detail = runtime.iter().find(|r| &r.url == url).and_then(|r| r.last_error.clone());
-            self.record_connectivity_event("relay.candidate.unhealthy", None, Some("relay"), Some(url.clone()), "failed", detail);
-        }
-        for url in old_unhealthy.difference(&unhealthy) {
-            self.record_connectivity_event("relay.candidate.recovered", None, Some("relay"), Some(url.clone()), "recovered", None);
-        }
+        // R289：`relay.home.changed` 事件类型保留于 wire/JSON 兼容，但池/故障路径不再发出
+        // （内部无用户可见 home 单点）；候选 unhealthy/recovered 只由传输层状态迁移各记一次，
+        // 这里不再从运行时快照重复合成，避免同一迁移双事件。
+        let _ = (&old_unhealthy, &unhealthy);
         let rv = self.transport.rendezvous_runtime();
         let down: BTreeSet<String> = rv
             .iter()

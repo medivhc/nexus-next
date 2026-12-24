@@ -273,6 +273,20 @@ impl RelayNetworkChangeSender {
             .ok();
     }
 
+    pub(super) async fn set_nexus_failed_relays(&self, failed: Vec<RelayUrl>) {
+        self.sender
+            .send(RelayActorMessage::SetNexusFailedRelays(failed))
+            .await
+            .ok();
+    }
+
+    pub(super) async fn set_nexus_home_degraded(&self, degraded: Option<RelayUrl>) {
+        self.sender
+            .send(RelayActorMessage::SetNexusHomeDegraded(degraded))
+            .await
+            .ok();
+    }
+
     pub(super) fn on_network_change(&self, report: &crate::socket::Report) {
         self.send_relay_actor(RelayActorMessage::NetworkChange {
             report: report.clone(),

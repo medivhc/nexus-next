@@ -121,6 +121,8 @@ type AddrEvents = MergeUnbounded<
 /// and select the best path etc.
 pub(super) struct RemoteStateActor {
     nexus_relay_assist: n0_watcher::Direct<super::NexusRelayAssist>,
+    /// NEXUS (R288): shared relay pool URLs kept connected by this endpoint.
+    nexus_pool_relays: n0_watcher::Direct<Vec<iroh_base::RelayUrl>>,
     /// All connections we have to this remote endpoint.
     connections: FxHashMap<ConnId, ConnectionState>,
     /// State of the actor and hooks into the rest of the remote endpoint.
@@ -204,9 +206,11 @@ impl RemoteStateActor {
         address_lookup: AddressLookupServices,
         path_selector: Arc<dyn PathSelector>,
         nexus_relay_assist: n0_watcher::Direct<super::NexusRelayAssist>,
+    nexus_pool_relays: n0_watcher::Direct<Vec<iroh_base::RelayUrl>>,
     ) -> Self {
         Self {
             nexus_relay_assist,
+            nexus_pool_relays,
             connections: FxHashMap::default(),
             state: State {
                 endpoint_id,
@@ -345,6 +349,12 @@ impl RemoteStateActor {
                 changed = self.nexus_relay_assist.updated() => {
                     if changed.is_ok() {
                         self.refresh_nexus_relay_path();
+                        self.select_path();
+                    }
+                }
+                changed = self.nexus_pool_relays.updated() => {
+                    if changed.is_ok() && !self.connections.is_empty() {
+                        self.refresh_nexus_pool_paths();
                         self.select_path();
                     }
                 }
@@ -497,6 +507,17 @@ impl RemoteStateActor {
                     .map(|addr| transports::FourTuple::from_remote(addr.clone()))
                     .collect::<Vec<_>>();
                 for open_addr in relays {
+                    self.state
+                        .open_path_on_conn(conn_id, conn_state, &conn, &open_addr);
+                }
+                // NEXUS (R288): also open paths over every relay in the local
+                // shared pool, so any relay both sides keep connected can carry
+                // the connection without waiting for a failure or standby.
+                for url in self.nexus_pool_relays.get() {
+                    let open_addr = transports::FourTuple::Relay {
+                        url,
+                        endpoint_id: self.state.endpoint_id,
+                    };
                     self.state
                         .open_path_on_conn(conn_id, conn_state, &conn, &open_addr);
                 }
@@ -856,6 +877,15 @@ impl RemoteStateActor {
                 url,
                 endpoint_id: self.state.endpoint_id,
             });
+        }
+    }
+
+    /// NEXUS (R288): open paths on every relay in the shared pool for all connections.
+    fn refresh_nexus_pool_paths(&mut self) {
+        let endpoint_id = self.state.endpoint_id;
+        let relays: Vec<iroh_base::RelayUrl> = self.nexus_pool_relays.get();
+        for url in relays {
+            self.open_path_on_all_conns(&transports::FourTuple::Relay { url, endpoint_id });
         }
     }
 

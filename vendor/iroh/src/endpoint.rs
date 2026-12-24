@@ -1433,6 +1433,12 @@ impl Endpoint {
     pub async fn nexus_set_pool_relays(&self, relays: Vec<RelayUrl>) {
         self.inner.nexus_set_pool_relays(relays).await;
     }
+    /// NEXUS (R289): inform the relay actor that the internal home relay is
+    /// degraded at the probe layer alone (no connection/path isolation).
+    pub fn nexus_set_home_degraded(&self, degraded: Option<RelayUrl>) {
+        self.inner.nexus_set_home_degraded(degraded);
+    }
+
 
     /// Returns a [`Watcher`] for any net report runs from this [`Endpoint`].
     ///
