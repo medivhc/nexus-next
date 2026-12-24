@@ -58,21 +58,6 @@ fn peer_status_matches(status: &serde_json::Value, node_id: &str, started_at: u6
         && status["started_at_ms"].as_u64() == Some(started_at)
 }
 
-#[cfg(test)]
-mod readiness_tests {
-    use super::peer_status_matches;
-    use serde_json::json;
-
-    #[test]
-    fn peer_status_requires_online_and_current_daemon() {
-        assert!(!peer_status_matches(&json!({"online": false, "node_id": "home", "started_at_ms": null}), "home", 2));
-        assert!(!peer_status_matches(&json!({"online": true, "node_id": "home", "started_at_ms": 1}), "home", 2));
-        assert!(!peer_status_matches(&json!({"online": true, "node_id": "other", "started_at_ms": 2}), "home", 2));
-        assert!(!peer_status_matches(&json!({"node_id": "home", "started_at_ms": 2}), "home", 2));
-        assert!(peer_status_matches(&json!({"online": true, "node_id": "home", "started_at_ms": 2}), "home", 2));
-    }
-}
-
 impl World {
     /// 在节点上运行一个只监听本机的服务，返回它的端口。
     pub async fn serve(&self, node: &str, service: Service) -> u16 {
@@ -2980,5 +2965,20 @@ async fn run_test_service(service: Service, mut s: tokio::net::TcpStream) {
             let _ = s.write_all(reply.as_bytes()).await;
             let _ = s.shutdown().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod readiness_tests {
+    use super::peer_status_matches;
+    use serde_json::json;
+
+    #[test]
+    fn peer_status_requires_online_and_current_daemon() {
+        assert!(!peer_status_matches(&json!({"online": false, "node_id": "home", "started_at_ms": null}), "home", 2));
+        assert!(!peer_status_matches(&json!({"online": true, "node_id": "home", "started_at_ms": 1}), "home", 2));
+        assert!(!peer_status_matches(&json!({"online": true, "node_id": "other", "started_at_ms": 2}), "home", 2));
+        assert!(!peer_status_matches(&json!({"node_id": "home", "started_at_ms": 2}), "home", 2));
+        assert!(peer_status_matches(&json!({"online": true, "node_id": "home", "started_at_ms": 2}), "home", 2));
     }
 }
