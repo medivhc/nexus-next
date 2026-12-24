@@ -5638,6 +5638,8 @@ mod tests {
         store: RefCell<BTreeMap<String, Vec<u8>>>,
         logs: RefCell<BTreeMap<String, Vec<u8>>>,
         fail_route_write: Cell<bool>,
+        // 1: fail before writing; 2: write then report an error (unknown commit outcome).
+        fail_job_write: Cell<u8>,
         /// 测试时钟（毫秒）；默认 0，需要推进时间的测试自己拨。
         now_ms: Cell<u64>,
     }
@@ -5750,7 +5752,13 @@ mod tests {
             if (key == managed_policy::KEY_MANAGED_POLICY || key == KEY_UNIFIED_ROUTES) && self.0.fail_route_write.get() {
                 return Err(io::Error::other("写入失败"));
             }
+            if key == "jobs-v1" && self.0.fail_job_write.get() == 1 {
+                return Err(io::Error::other("job write failed before replacement"));
+            }
             self.0.store.borrow_mut().insert(key.to_owned(), value.to_vec());
+            if key == "jobs-v1" && self.0.fail_job_write.get() == 2 {
+                return Err(io::Error::other("job write failed after replacement"));
+            }
             Ok(())
         }
         fn append_log(&self, name: &str, frame: &[u8], _: u64) -> io::Result<()> {
@@ -5769,6 +5777,123 @@ mod tests {
         fn spawn_pty(&self, _: &str, _: Size, _: Timestamp) -> io::Result<TestPty> {
             unreachable!()
         }
+    }
+
+
+    // covers: R261
+    #[test]
+    fn job_submit_store_error_never_acknowledges_or_exposes_unconfirmed_state() {
+        for mode in [1, 2] {
+            let state = Rc::new(TestState::default());
+            let node = Node::new(TestTransport::default(), TestSystem(state.clone()), "home").unwrap();
+            node.init(None).unwrap();
+            let roster = node.roster().unwrap();
+            let submit = |n: &Node<TestTransport, TestSystem>| {
+                n.job_rpc_submit(n.me(), &Principal::Device, &roster, "echo".into(),
+                    b"hello".to_vec(), Some("one".into()), 60_000)
+            };
+
+            state.fail_job_write.set(mode);
+            assert!(matches!(submit(&node), Response::Error(e) if e.code == ErrorCode::Internal));
+            let written = state.store.borrow().get("jobs-v1").cloned();
+            assert_eq!(written.is_some(), mode == 2);
+            // Even after the underlying fault clears, the daemon must not
+            // answer from ambiguous memory or overwrite the actual disk state.
+            state.fail_job_write.set(0);
+            assert!(matches!(submit(&node), Response::Error(e) if e.code == ErrorCode::Internal));
+            assert!(matches!(node.job_rpc_list(node.me(), &Principal::Device, &roster, None),
+                Response::Error(e) if e.code == ErrorCode::Internal));
+            assert!(matches!(node.ctl_job_claim("echo".into(), "worker".into(), 60_000),
+                Err(e) if e.code == ErrorCode::Internal));
+            assert_eq!(state.store.borrow().get("jobs-v1").cloned(), written);
+            drop(node);
+
+            let reopened = Node::new(TestTransport::default(), TestSystem(state.clone()), "home").unwrap();
+            let Response::Jobs(before) = reopened.job_rpc_list(reopened.me(), &Principal::Device, &roster, None)
+                else { panic!("reopened store must be readable") };
+            assert_eq!(before.len(), if mode == 2 { 1 } else { 0 });
+            let Response::Job(retry) = submit(&reopened) else { panic!("retry must succeed") };
+            if let Some(original) = before.first() {
+                assert_eq!(retry.id, original.id);
+                assert_eq!(state.store.borrow().get("jobs-v1").cloned(), written);
+            }
+            let Response::Jobs(after) = reopened.job_rpc_list(reopened.me(), &Principal::Device, &roster, None)
+                else { panic!("list after retry") };
+            assert_eq!(after.len(), 1);
+            assert_eq!(after[0].id, retry.id);
+        }
+    }
+
+    // covers: R261
+    #[tokio::test]
+    async fn job_mutation_and_refresh_store_errors_fail_closed_until_restart() {
+        use nexus_core_proto::job::JobStatus;
+        for mode in [1, 2] {
+            for op in ["claim", "complete", "fail", "cancel", "refresh"] {
+                let state = Rc::new(TestState::default());
+                let node = Node::new(TestTransport::default(), TestSystem(state.clone()), "home").unwrap();
+                let CtlResponse::Job(job) = node.ctl_job_submit(None, None, "echo".into(),
+                    b"hello".to_vec(), Some("one".into()), 60_000).await.unwrap()
+                    else { panic!("expected queued task") };
+                let id = job.id;
+                let pre = if op == "claim" || op == "cancel" { JobStatus::Queued } else {
+                    node.ctl_job_claim("echo".into(), "worker".into(), 1_000).unwrap();
+                    JobStatus::Running
+                };
+                let original = state.store.borrow().get("jobs-v1").cloned().unwrap();
+                state.fail_job_write.set(mode);
+                let rejected = match op {
+                    "claim" => node.ctl_job_claim("echo".into(), "worker".into(), 1_000),
+                    "complete" => node.ctl_job_complete(id.clone(), "worker".into(), b"done".to_vec()),
+                    "fail" => node.ctl_job_fail(id.clone(), "worker".into(), "err".into(), "failed".into(), false),
+                    "cancel" => node.ctl_job_cancel(None, None, id.clone()).await,
+                    "refresh" => {
+                        state.now_ms.set(1_001);
+                        node.ctl_job_status(None, None, id.clone()).await
+                    }
+                    _ => unreachable!(),
+                };
+                assert!(matches!(rejected, Err(e) if e.code == ErrorCode::Internal), "{op}/{mode}");
+                let disk = state.store.borrow().get("jobs-v1").cloned().unwrap();
+                assert_eq!(disk == original, mode == 1, "{op}/{mode}");
+                state.fail_job_write.set(0);
+                assert!(matches!(node.ctl_job_status(None, None, id.clone()).await,
+                    Err(e) if e.code == ErrorCode::Internal));
+                assert!(matches!(node.ctl_job_list(None, None, None).await,
+                    Err(e) if e.code == ErrorCode::Internal));
+                assert!(matches!(node.ctl_job_result(None, None, id.clone()).await,
+                    Err(e) if e.code == ErrorCode::Internal));
+                assert!(matches!(node.ctl_job_claim("echo".into(), "worker".into(), 1_000),
+                    Err(e) if e.code == ErrorCode::Internal));
+                assert_eq!(state.store.borrow().get("jobs-v1").cloned().unwrap(), disk);
+                drop(node);
+
+                let reopened = Node::new(TestTransport::default(), TestSystem(state.clone()), "home").unwrap();
+                let CtlResponse::Job(observed) = reopened.ctl_job_status(None, None, id).await.unwrap()
+                    else { panic!("expected reconciled task") };
+                let expected = if op == "refresh" { JobStatus::Queued } else if mode == 1 { pre } else {
+                    match op {
+                        "claim" => JobStatus::Running,
+                        "complete" => JobStatus::Succeeded,
+                        "fail" => JobStatus::Failed,
+                        "cancel" => JobStatus::Canceled,
+                        _ => unreachable!(),
+                    }
+                };
+                assert_eq!(observed.status, expected, "{op}/{mode}");
+                if expected == JobStatus::Succeeded {
+                    assert_eq!(observed.result.as_deref(), Some(b"done".as_slice()));
+                }
+            }
+        }
+    }
+
+    // covers: R261
+    #[test]
+    fn corrupt_jobs_store_does_not_reopen_as_empty() {
+        let state = Rc::new(TestState::default());
+        state.store.borrow_mut().insert("jobs-v1".into(), vec![0xff]);
+        assert!(Node::new(TestTransport::default(), TestSystem(state), "home").is_err());
     }
 
     // covers: R193

@@ -17,6 +17,11 @@ const MAX_STORED_JOBS: usize = 1024;
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct JobStore {
     jobs: BTreeMap<String, Job>,
+    // A failed store_put has an unknown on-disk outcome. Never expose or
+    // overwrite this in-memory state until a fresh daemon loads the store.
+    // Not persisted: preserve the jobs-v1 postcard encoding.
+    #[serde(skip)]
+    poisoned: bool,
 }
 
 impl JobStore {
@@ -28,9 +33,27 @@ impl JobStore {
         }
     }
 
-    fn persist<S: System>(&self, system: &S) -> io::Result<()> {
-        let bytes = postcard::to_allocvec(self).map_err(io::Error::other)?;
-        system.store_put(KEY_JOBS, &bytes)
+    fn ensure_healthy(&self) -> Result<(), WireError> {
+        if self.poisoned {
+            return Err(job_err(ErrorCode::Internal, "任务存储写入结果不确定；请检查存储并重启常驻程序后查询任务"));
+        }
+        Ok(())
+    }
+
+    /// The synchronous control path holds the only mutable store borrow. Until
+    /// this succeeds no caller can observe the mutation. Even an error after
+    /// replacement is ambiguous, so do not automatically roll back or retry.
+    fn persist<S: System>(&mut self, system: &S) -> Result<(), WireError> {
+        self.ensure_healthy()?;
+        let result = postcard::to_allocvec(self)
+            .map_err(io::Error::other)
+            .and_then(|bytes| system.store_put(KEY_JOBS, &bytes));
+        if let Err(e) = result {
+            self.poisoned = true;
+            nexus_fabric::diag::emit("job.persist", nexus_fabric::diag::json!({ "error": e.to_string() }));
+            return self.ensure_healthy();
+        }
+        Ok(())
     }
 
     fn refresh_all(&mut self, now: Timestamp) -> bool {
@@ -95,20 +118,14 @@ impl<T: Transport, S: System> Node<T, S> {
         self.system.now()
     }
 
-    fn job_refresh_persist(&self) {
+    fn job_refresh_persist(&self) -> Result<(), WireError> {
         let now = self.job_now();
         let mut store = self.jobs.borrow_mut();
+        store.ensure_healthy()?;
         if store.refresh_all(now) {
-            let _ = store.persist(&self.system);
+            store.persist(&self.system)?;
         }
-    }
-
-    fn job_persist(&self) {
-        let mut store = self.jobs.borrow_mut();
-        store.trim();
-        if let Err(e) = store.persist(&self.system) {
-            nexus_fabric::diag::emit("job.persist", nexus_fabric::diag::json!({ "error": e.to_string() }));
-        }
+        Ok(())
     }
 
     fn new_job_id(&self) -> String {
@@ -159,7 +176,7 @@ impl<T: Transport, S: System> Node<T, S> {
             return Err(job_err(ErrorCode::InvalidInput, format!("任务有效期必须在 {MIN_TTL_MS} 到 {MAX_TTL_MS} 毫秒之间")));
         }
         let now = self.job_now();
-        self.job_refresh_persist();
+        self.job_refresh_persist()?;
         {
             let store = self.jobs.borrow();
             if let Some(key) = &idempotency_key {
@@ -173,17 +190,15 @@ impl<T: Transport, S: System> Node<T, S> {
         let id = self.new_job_id();
         let job = Job::new(id, capability, owner, input, idempotency_key, now, ttl_ms)
             .map_err(|why| job_err(ErrorCode::InvalidInput, why))?;
-        let job = {
-            let mut store = self.jobs.borrow_mut();
-            store.jobs.insert(job.id.clone(), job.clone());
-            job
-        };
-        self.job_persist();
+        let mut store = self.jobs.borrow_mut();
+        store.jobs.insert(job.id.clone(), job.clone());
+        store.trim();
+        store.persist(&self.system)?;
         Ok(job)
     }
 
     fn job_lookup(&self, job_id: &str) -> Result<Job, WireError> {
-        self.job_refresh_persist();
+        self.job_refresh_persist()?;
         self.jobs
             .borrow()
             .jobs
@@ -204,7 +219,7 @@ impl<T: Transport, S: System> Node<T, S> {
 
     fn job_cancel_inner(&self, job_id: &str, owner: Option<&str>) -> Result<Job, WireError> {
         let now = self.job_now();
-        self.job_refresh_persist();
+        self.job_refresh_persist()?;
         let mut store = self.jobs.borrow_mut();
         let job = store
             .jobs
@@ -217,13 +232,13 @@ impl<T: Transport, S: System> Node<T, S> {
         }
         job.cancel(now).map_err(|why| job_err(ErrorCode::InvalidState, why))?;
         let out = job.clone();
-        drop(store);
-        self.job_persist();
+        store.trim();
+        store.persist(&self.system)?;
         Ok(out)
     }
 
-    fn job_list_inner(&self, owner: Option<&str>, capability: Option<&str>) -> Vec<Job> {
-        self.job_refresh_persist();
+    fn job_list_inner(&self, owner: Option<&str>, capability: Option<&str>) -> Result<Vec<Job>, WireError> {
+        self.job_refresh_persist()?;
         let store = self.jobs.borrow();
         let mut list: Vec<Job> = store
             .jobs
@@ -233,7 +248,7 @@ impl<T: Transport, S: System> Node<T, S> {
             .cloned()
             .collect();
         list.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
-        list
+        Ok(list)
     }
 
     fn job_claim_inner(&self, capability: &str, worker: String, lease_ms: u64) -> Result<Option<Job>, WireError> {
@@ -243,7 +258,7 @@ impl<T: Transport, S: System> Node<T, S> {
             return Err(job_err(ErrorCode::InvalidInput, format!("租约必须在 {MIN_LEASE_MS} 到 {MAX_LEASE_MS} 毫秒之间")));
         }
         let now = self.job_now();
-        self.job_refresh_persist();
+        self.job_refresh_persist()?;
         let mut store = self.jobs.borrow_mut();
         let candidate = store
             .jobs
@@ -255,8 +270,8 @@ impl<T: Transport, S: System> Node<T, S> {
         let job = store.jobs.get_mut(&id).expect("刚找到的任务还在");
         job.claim(worker, now, lease_ms).map_err(|why| job_err(ErrorCode::InvalidInput, why))?;
         let out = job.clone();
-        drop(store);
-        self.job_persist();
+        store.trim();
+        store.persist(&self.system)?;
         Ok(Some(out))
     }
 
@@ -265,7 +280,7 @@ impl<T: Transport, S: System> Node<T, S> {
             return Err(job_err(ErrorCode::InvalidInput, format!("任务结果超过上限（{MAX_RESULT_BYTES} 字节）")));
         }
         let now = self.job_now();
-        self.job_refresh_persist();
+        self.job_refresh_persist()?;
         let mut store = self.jobs.borrow_mut();
         let job = store
             .jobs
@@ -273,14 +288,14 @@ impl<T: Transport, S: System> Node<T, S> {
             .ok_or_else(|| job_err(ErrorCode::NotFound, format!("没有任务 {job_id}")))?;
         job.complete(worker, result, now).map_err(|why| job_err(ErrorCode::InvalidState, why))?;
         let out = job.clone();
-        drop(store);
-        self.job_persist();
+        store.trim();
+        store.persist(&self.system)?;
         Ok(out)
     }
 
     fn job_fail_inner(&self, job_id: &str, worker: &str, error: JobError) -> Result<Job, WireError> {
         let now = self.job_now();
-        self.job_refresh_persist();
+        self.job_refresh_persist()?;
         let mut store = self.jobs.borrow_mut();
         let job = store
             .jobs
@@ -288,8 +303,8 @@ impl<T: Transport, S: System> Node<T, S> {
             .ok_or_else(|| job_err(ErrorCode::NotFound, format!("没有任务 {job_id}")))?;
         job.fail(worker, error, now).map_err(|why| job_err(ErrorCode::InvalidState, why))?;
         let out = job.clone();
-        drop(store);
-        self.job_persist();
+        store.trim();
+        store.persist(&self.system)?;
         Ok(out)
     }
 
@@ -352,9 +367,13 @@ impl<T: Transport, S: System> Node<T, S> {
 
     pub(crate) fn job_rpc_list(&self, peer: NodeId, principal: &Principal, roster: &Roster, capability: Option<String>) -> Response {
         let owner = principal_owner(roster, peer, principal);
-        let jobs = self.job_list_inner(Some(&owner), capability.as_deref());
-        self.audit_job(roster, peer, principal, "job.list", &self.name(), Outcome::Allow);
-        Response::Jobs(jobs)
+        match self.job_list_inner(Some(&owner), capability.as_deref()) {
+            Ok(jobs) => {
+                self.audit_job(roster, peer, principal, "job.list", &self.name(), Outcome::Allow);
+                Response::Jobs(jobs)
+            }
+            Err(e) => Response::Error(e),
+        }
     }
 
     // ------------------------------------------------------------ 本机控制通道（R261）
@@ -478,7 +497,7 @@ impl<T: Transport, S: System> Node<T, S> {
         }
         self.authorize_local_wait(agent, &Request::JobList { capability: capability.clone() }).await?;
         let owner = self.ctl_job_owner(agent);
-        let jobs = self.job_list_inner(owner.as_deref(), capability.as_deref());
+        let jobs = self.job_list_inner(owner.as_deref(), capability.as_deref())?;
         self.audit_local_job(agent, "job.list", "list");
         Ok(CtlResponse::Jobs(jobs))
     }
@@ -525,5 +544,28 @@ impl<T: Transport, S: System> Node<T, S> {
                 outcome: Outcome::Allow,
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod persistence_format_tests {
+    use super::*;
+
+    // covers: R261
+    #[test]
+    fn poison_latch_does_not_change_jobs_v1_encoding() {
+        #[derive(Serialize)]
+        struct LegacyStore {
+            jobs: BTreeMap<String, Job>,
+        }
+        let job = Job::new("id".into(), "echo".into(), "local".into(), b"hello".to_vec(),
+            Some("key".into()), Timestamp(0), DEFAULT_TTL_MS).unwrap();
+        let old = LegacyStore { jobs: BTreeMap::from([(job.id.clone(), job)]) };
+        let bytes = postcard::to_allocvec(&old).unwrap();
+        let mut new: JobStore = postcard::from_bytes(&bytes).unwrap();
+        assert!(!new.poisoned);
+        assert_eq!(new.jobs, old.jobs);
+        new.poisoned = true;
+        assert_eq!(postcard::to_allocvec(&new).unwrap(), bytes);
     }
 }
