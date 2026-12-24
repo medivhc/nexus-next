@@ -904,8 +904,30 @@ async fn relay_quarantine_then_recovery_rebuilds_peer_path() {
             })
             .await
             .expect("解除黑洞后 A/B 应在连续两次恢复成功后记录 relay.candidate.recovered");
+            let recovered_at = std::time::Instant::now();
+            // 等两端池内 R1 连接实际重建为 connected，再要求 recovered 后 10 秒内真实 echo 恢复。
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let a_ok = a.relay_runtime()
+                        .iter()
+                        .any(|r| same(&r.url, &r1_url) && r.connected);
+                    let b_ok = b.relay_runtime()
+                        .iter()
+                        .any(|r| same(&r.url, &r1_url) && r.connected);
+                    if a_ok && b_ok {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("恢复后 A/B 池内 R1 应重新 connected");
+            // 让监控下一 tick 完成 recovered 后的池引脚刷新/actor 重启再拨号，避免连接刚建就被重建打断。
+            tokio::time::sleep(Duration::from_millis(700)).await;
             // peer 路径重建：recovered 后 10 秒内 A–B 真实 echo 必须恢复（不走 transit）。
-            let took = echo_within(&a, b.node_id(), Duration::from_secs(10)).await;
+            let remaining = Duration::from_secs(10).saturating_sub(recovered_at.elapsed());
+            assert!(remaining > Duration::from_millis(200), "恢复后 10 秒预算已耗尽");
+            let took = echo_within(&a, b.node_id(), remaining).await;
             assert!(
                 a.active_peers()
                     .iter()
