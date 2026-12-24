@@ -1168,3 +1168,157 @@ async fn real_iroh_enrollment_hosted_self_hosted_migration_outage_and_security()
         })
         .await;
 }
+
+fn spawn_official_test_node(
+    sim: &mut turmoil::Sim,
+    host: &'static str,
+    seed: u64,
+    clock: SimClock,
+    official: Option<&'static str>,
+    disabled: bool,
+    tx_out: mpsc::Sender<mpsc::Sender<CtlCall>>,
+) {
+    sim.host(host, move || {
+        let clk = clock.clone();
+        let tx_out = tx_out.clone();
+        async move {
+            let sys = SimSystem::new(SimDisk::default(), seed, clk);
+            let key = load_or_create_device_key(&sys).unwrap();
+            let me = NodeId(key.public().0);
+            let tr = SimTransport::bind(me, host).await.unwrap();
+            let node = Node::new(tr, sys, host).unwrap();
+            node.set_official_discovery_url(official.map(str::to_string));
+            node.set_discovery_disabled(disabled);
+            let (ctl_tx, mut ctl_rx) = mpsc::channel(32);
+            let _ = tx_out.send(ctl_tx).await;
+            let _ = node.run(&mut ctl_rx).await;
+            Ok::<(), Box<dyn std::error::Error>>(())
+        }
+    });
+}
+
+#[test]
+fn sim_official_hosted_discovery_default_opt_out_and_explicit_override() {
+    // covers: R275
+    sim_discovery_reset();
+    let clock = SimClock::default();
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(300))
+        .build();
+
+    let (admin_tx, mut admin_rx) = mpsc::channel::<mpsc::Sender<CtlCall>>(2);
+    let (optout_tx, mut optout_rx) = mpsc::channel::<mpsc::Sender<CtlCall>>(2);
+    let (fail_tx, mut fail_rx) = mpsc::channel::<mpsc::Sender<CtlCall>>(2);
+    let (dev_ok_tx, mut dev_ok_rx) = mpsc::channel::<mpsc::Sender<CtlCall>>(2);
+    let (dev_none_tx, mut dev_none_rx) = mpsc::channel::<mpsc::Sender<CtlCall>>(2);
+
+    spawn_official_test_node(&mut sim, "admin", 11, clock.clone(), Some("http://official.sim"), false, admin_tx);
+    spawn_official_test_node(&mut sim, "optout", 12, clock.clone(), Some("http://official.sim"), true, optout_tx);
+    spawn_official_test_node(&mut sim, "adminfail", 13, clock.clone(), Some("http://official-fail.sim"), false, fail_tx);
+    spawn_official_test_node(&mut sim, "devok", 14, clock.clone(), Some("http://official.sim"), false, dev_ok_tx);
+    spawn_official_test_node(&mut sim, "devnone", 15, clock.clone(), None, false, dev_none_tx);
+
+    sim.client("driver", async move {
+        let admin = admin_rx.recv().await.unwrap();
+        let optout = optout_rx.recv().await.unwrap();
+        let adminfail = fail_rx.recv().await.unwrap();
+        let dev_ok = dev_ok_rx.recv().await.unwrap();
+        let dev_none = dev_none_rx.recv().await.unwrap();
+
+        for (node, name) in [(&admin, "admin"), (&optout, "optout"), (&adminfail, "adminfail")] {
+            match ctl(node, CtlRequest::Init { name: Some(name.into()) }, None).await {
+                CtlResponse::Init(_) => {}
+                other => panic!("expected Init, got {other:?}"),
+            }
+        }
+
+        // 1. 配置了官方托管地址就报告 official_default_deployed，并在未显式给 --discovery 时作为默认。
+        match ctl(&admin, CtlRequest::DiscoveryStatus, None).await {
+            CtlResponse::DiscoveryConfig(cfg) => {
+                assert!(cfg.official_default_deployed);
+                assert!(cfg.discovery_url.is_none());
+            }
+            other => panic!("expected DiscoveryConfig, got {other:?}"),
+        }
+        match ctl(&admin, CtlRequest::EnrollmentInvite { ttl_secs: Some(600), discovery_url: None }, None).await {
+            CtlResponse::EnrollmentInvite(rep) => {
+                assert_eq!(rep.discovery_url.as_deref(), Some("http://official.sim"));
+            }
+            other => panic!("expected EnrollmentInvite, got {other:?}"),
+        }
+        // 显式 --discovery 仍优先（即使已发布过官方托管地址）。
+        match ctl(
+            &admin,
+            CtlRequest::EnrollmentInvite { ttl_secs: Some(600), discovery_url: Some("http://selfhosted.sim/".into()) },
+            None,
+        )
+        .await
+        {
+            CtlResponse::EnrollmentInvite(rep) => {
+                assert_eq!(rep.discovery_url.as_deref(), Some("http://selfhosted.sim"));
+            }
+            other => panic!("expected EnrollmentInvite, got {other:?}"),
+        }
+
+        // 2. --no-discovery 关闭托管默认：邀请不填发现服务，申请端未启用托管默认时给出可执行提示。
+        let inv_optout = match ctl(&optout, CtlRequest::EnrollmentInvite { ttl_secs: Some(600), discovery_url: None }, None).await {
+            CtlResponse::EnrollmentInvite(rep) => {
+                assert!(rep.discovery_url.is_none());
+                rep
+            }
+            other => panic!("expected EnrollmentInvite, got {other:?}"),
+        };
+        match ctl(
+            &dev_none,
+            CtlRequest::EnrollmentRequest {
+                invite: inv_optout.invite.clone(),
+                name: Some("devnone".into()),
+                platform: Some("linux".into()),
+                discovery_url: None,
+            },
+            None,
+        )
+        .await
+        {
+            CtlResponse::Error(e) => {
+                assert_eq!(e.code, ErrorCode::InvalidInput);
+                assert!(e.message.contains("官方托管发现"), "{}", e.message);
+                assert!(e.message.contains("--discovery"), "{}", e.message);
+            }
+            other => panic!("request without discovery must fail when official default is disabled, got {other:?}"),
+        }
+        // 申请端启用了官方托管默认时，邀请里没带地址也能提交申请。
+        match ctl(
+            &dev_ok,
+            CtlRequest::EnrollmentRequest {
+                invite: inv_optout.invite.clone(),
+                name: Some("devok".into()),
+                platform: Some("linux".into()),
+                discovery_url: None,
+            },
+            None,
+        )
+        .await
+        {
+            CtlResponse::EnrollmentRequest(r) => {
+                assert_eq!(r.record.provider_url, "http://official.sim");
+                assert_eq!(r.record.status, EnrollmentStatus::Pending);
+                assert!(!r.joined);
+            }
+            other => panic!("expected EnrollmentRequest, got {other:?}"),
+        }
+
+        // 3. 托管默认不可达时，错误信息点明是官方托管并提示 --discovery 逃生通道。
+        sim_discovery_set_offline("http://official-fail.sim", true);
+        match ctl(&adminfail, CtlRequest::EnrollmentInvite { ttl_secs: Some(600), discovery_url: None }, None).await {
+            CtlResponse::Error(e) => {
+                assert_eq!(e.code, ErrorCode::Unreachable);
+                assert!(e.message.contains("无法访问官方托管发现服务"), "{}", e.message);
+                assert!(e.message.contains("--discovery"), "{}", e.message);
+            }
+            other => panic!("expected unreachable official discovery error, got {other:?}"),
+        }
+        sim_discovery_set_offline("http://official-fail.sim", false);
+        Ok(())
+    });
+}

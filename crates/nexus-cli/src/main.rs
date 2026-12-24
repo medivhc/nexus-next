@@ -240,6 +240,7 @@ fn main() {
                     agent_socket,
                     name: name.clone(),
                     config,
+                    no_discovery: *no_discovery,
                     proxy,
                     tun: tun.map(|(name, pool)| daemon::Tun::Named { name, pool }),
                     #[cfg(target_os = "linux")]

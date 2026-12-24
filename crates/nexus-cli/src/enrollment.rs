@@ -199,19 +199,26 @@ pub fn audit_json(a: &EnrollmentAuditEntry) -> Value {
     })
 }
 
-pub fn invite_output(r: &EnrollmentInviteReport, json_mode: bool) -> String {
+pub fn invite_output(r: &EnrollmentInviteReport, official_hosted: bool, json_mode: bool) -> String {
     if json_mode {
         doc(json!({
             "schema": JSON_SCHEMA,
             "invite": r.invite,
             "network_id": r.network_id,
             "discovery_url": r.discovery_url,
+            "official_hosted": official_hosted,
             "expires_at_ms": r.expires_at.0,
         }))
     } else {
         let disc = r.discovery_url.as_deref().unwrap_or("未配置（申请端需用 --discovery 指定）");
+        let hosted = if official_hosted {
+            "\n说明：本次使用官方托管发现服务——只中转入网信令与碰头记录，不承载、不查看你的数据流量。\
+不想用可在生成邀请时加 --discovery <自建地址>（见 docs/discovery-self-hosted.md）。"
+        } else {
+            ""
+        };
         format!(
-            "已生成入网邀请（有效期至 {}）：\n\n  {}\n\n网络 ID：{}\n发现服务：{disc}\n在新设备上运行：nexus enroll request {}\n",
+            "已生成入网邀请（有效期至 {}）：\n\n  {}\n\n网络 ID：{}\n发现服务：{disc}{hosted}\n在新设备上运行：nexus enroll request {}\n",
             local_time(r.expires_at.0),
             r.invite,
             r.network_id,
@@ -349,7 +356,7 @@ pub fn discovery_output(r: &DiscoveryConfigReport, json_mode: bool) -> String {
         let url = r.discovery_url.as_deref().unwrap_or("未配置");
         let pin = r.pinned_ca_sha256.as_deref().unwrap_or("未设置");
         let official = if r.official_default_deployed {
-            "已部署"
+            "已部署（未显式配置发现服务时默认使用）"
         } else {
             "尚未部署（需使用自建或托管兼容地址）"
         };
@@ -358,6 +365,12 @@ pub fn discovery_output(r: &DiscoveryConfigReport, json_mode: bool) -> String {
             r.revision,
             if r.published { "是" } else { "否" }
         );
+        if r.official_default_deployed {
+            s.push_str(
+                "说明：官方托管发现服务只中转入网信令与碰头记录，不承载、不查看数据流量；\
+不想用可用 nexus discovery migrate <自建地址> 切换（见 docs/discovery-self-hosted.md）。\n",
+            );
+        }
         if let Some(err) = &r.publish_error {
             s.push_str(&format!("发布提示：{err}\n"));
         }

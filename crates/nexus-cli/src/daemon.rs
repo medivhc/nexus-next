@@ -137,6 +137,8 @@ pub struct Options {
     pub agent_socket: PathBuf,
     pub name: Option<String>,
     pub config: Config,
+    /// `--no-discovery`（R275）：关闭公共发现/碰头，托管发现默认也不自动使用。
+    pub no_discovery: bool,
     /// 已经在监听的统一入口。
     pub proxy: Option<tokio::net::TcpListener>,
     pub tun: Option<Tun>,
@@ -263,7 +265,7 @@ async fn run_inner(
     platform: Option<ManagedPlatform>,
 ) -> io::Result<()> {
     let Options {
-        data_dir, agent_socket, name, config, proxy, tun, exit_to_own_addresses, mesh, host,
+        data_dir, agent_socket, name, config, no_discovery, proxy, tun, exit_to_own_addresses, mesh, host,
         #[cfg(target_os = "linux")]
         managed_services,
     } = opts;
@@ -318,6 +320,13 @@ async fn run_inner(
         .unwrap_or_else(|| "node".to_string());
     let name: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(64).collect();
     let name = if name.is_empty() { "node".to_string() } else { name };
+    // R275：官方托管发现默认——运行时环境变量优先，其次编译期内置地址；都未给出则保持未部署。
+    let official_discovery_url = nexus_core_proto::enrollment::parse_official_discovery_url(
+        std::env::var(nexus_core_proto::enrollment::OFFICIAL_DISCOVERY_URL_ENV)
+            .ok()
+            .as_deref()
+            .or(nexus_core_proto::enrollment::BUILTIN_OFFICIAL_DISCOVERY_URL),
+    );
     let mut transport = IrohTransport::bind(key.to_seed(), config).await?;
     for url in &mesh.extra_rendezvous {
         transport.add_fixed_rendezvous(url)?;
@@ -360,6 +369,9 @@ async fn run_inner(
     diag_config["name"] = nexus_fabric::diag::json!(name);
     nexus_fabric::diag::emit("daemon.start", diag_config);
     let node = Node::new(transport, system, &name)?;
+    node.set_official_discovery_url(official_discovery_url);
+    // `--no-discovery`（R275）：托管默认值只用于未显式配置且未关闭发现的情况。
+    node.set_discovery_disabled(no_discovery);
     // R188：电脑和服务器上的 daemon 默认承担转接（手机应用默认不承担）；nexus transit disable 显式关掉的优先。
     node.set_transit_default(true);
     // 同机归属与能力标签（R148）：不进名册，只在节点自述里。

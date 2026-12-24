@@ -1352,3 +1352,10 @@
 - 状态：待实现（实现候选已准备；纯 Java 状态测试通过，Rust 完整 CI / AOSP 新场景待验证。见 [需求与验收](docs/feature-points/android-workspace-resume.md)）
 - 同网络固定路径、提交和任务号持久保存；进程重启后手动继续，不能自动执行。已校验的完整文件可复用，损坏检查点重新取数；完整目录校验后原子发布，不覆盖旧结果。短时网络异常有界重试，审批拒绝/完整性错误不重试。
 - 仅 app 私有存储，单文件 128 MiB、单任务 512 MiB / 10000 条目、JNI 300 秒限制不变；不含单文件分块续传、多网络竞速、自动后台恢复或跨断电保证。
+
+### R275 官方托管发现默认可配置（P0-1 / P0-4 代码侧）
+- 状态：已实现（默认仍安全关闭；未改 wire。见 [需求与验收](docs/feature-points/official-discovery-default.md)）
+- `NEXUS_OFFICIAL_DISCOVERY_URL`（运行时环境变量优先，其次编译期内置）启用官方托管发现默认：只接受 HTTPS（回环地址允许 HTTP 供本机预发/测试）；未设置、非法或明文公网地址视为未部署，`official_default_deployed=false`。
+- `nexus enroll invite` 未给 `--discovery` 且尚未配置/发布发现服务时自动使用官方托管默认并发布网络记录；`nexus enroll request` 在邀请未带地址时同样回退；显式 `--discovery` 与已配置地址始终优先；`nexus daemon --no-discovery` 关闭托管默认；官方托管不可达时报错点明并提示 `--discovery`。
+- `nexus discovery status` 启用时显示「已部署（未显式配置发现服务时默认使用）」并给出隐私说明（只中转入网信令与碰头记录，不承载、不查看数据流量）；`enroll invite` 文本追加同样的托管说明，`--json` 增加 `official_hosted`。
+- 诚实边界：官方生产托管实例与域名尚未提供，本需求只交付开关与默认解析（部署方需部署实例并设置地址）；未含 P0-2/P0-3 与抓包级验收。
