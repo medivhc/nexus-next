@@ -14,6 +14,94 @@ use nexus_core_proto::authz::PrincipalRef;
 const KEY_JOBS: &str = "jobs-v1";
 const MAX_STORED_JOBS: usize = 1024;
 
+#[derive(Serialize, Deserialize)]
+struct JobPageCursor {
+    owner: Option<String>,
+    capability: Option<String>,
+    created_at: Timestamp,
+    id: String,
+}
+
+fn invalid_page_cursor() -> WireError {
+    job_err(ErrorCode::InvalidInput, "任务分页游标无效或已过期；请从第一页重新查询")
+}
+
+// Keyset traversal over the current visible set, not a frozen snapshot. An
+// evicted anchor fails explicitly rather than silently skipping tasks.
+fn job_summary_page<'a>(
+    jobs: impl Iterator<Item = &'a Job>,
+    owner: Option<&str>,
+    capability: Option<&str>,
+    limit: u16,
+    cursor: Option<&str>,
+) -> Result<nexus_wire::JobPage, WireError> {
+    use nexus_wire::{JobPage, JobSummary, JOB_PAGE_MAX_CURSOR, JOB_PAGE_MAX_LIMIT};
+    if !(1..=JOB_PAGE_MAX_LIMIT).contains(&limit) {
+        return Err(job_err(ErrorCode::InvalidInput, "任务分页大小必须在 1 到 128 之间"));
+    }
+    if let Some(capability) = capability {
+        if capability.len() > 64 {
+            return Err(job_err(ErrorCode::InvalidInput, "任务能力名过长"));
+        }
+        valid_job_capability(capability)?;
+    }
+    let cursor = cursor.map(|encoded| {
+        if encoded.is_empty() || encoded.len() > JOB_PAGE_MAX_CURSOR
+            || !encoded.len().is_multiple_of(2)
+            || !encoded.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
+            return Err(invalid_page_cursor());
+        }
+        let bytes = nexus_wire::hex_decode(encoded).ok_or_else(invalid_page_cursor)?;
+        let c: JobPageCursor = postcard::from_bytes(&bytes).map_err(|_| invalid_page_cursor())?;
+        if c.owner.as_deref() != owner || c.capability.as_deref() != capability
+            || c.id.len() != 32 || !c.id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            || postcard::to_allocvec(&c).map_err(|_| invalid_page_cursor())? != bytes
+        {
+            return Err(invalid_page_cursor());
+        }
+        Ok(c)
+    }).transpose()?;
+    let mut visible: Vec<&Job> = jobs.filter(|j| owner.is_none_or(|o| j.owner == o))
+        .filter(|j| capability.is_none_or(|c| j.capability == c)).collect();
+    visible.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+    let start = match cursor {
+        Some(c) => visible.binary_search_by(|j| j.created_at.cmp(&c.created_at).then_with(|| j.id.cmp(&c.id)))
+            .map_err(|_| invalid_page_cursor())? + 1,
+        None => 0,
+    };
+    let end = visible.len().min(start + usize::from(limit));
+    let mut summaries = Vec::with_capacity(end - start);
+    for j in &visible[start..end] {
+        // Legacy/corrupt records must not bypass the fixed metadata bound.
+        if j.id.len() != 32 || !j.id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            || j.capability.len() > 64 || valid_job_capability(&j.capability).is_err()
+        {
+            return Err(job_err(ErrorCode::InvalidState, "任务元数据无效；请按任务编号查询"));
+        }
+        summaries.push(JobSummary { id: j.id.clone(), capability: j.capability.clone(), status: j.status,
+            attempts: j.attempts, created_at: j.created_at, updated_at: j.updated_at, expires_at: j.expires_at });
+    }
+    let next_cursor = if end < visible.len() {
+        let last = visible[end - 1];
+        let c = JobPageCursor { owner: owner.map(str::to_owned), capability: capability.map(str::to_owned),
+            created_at: last.created_at, id: last.id.clone() };
+        let token = nexus_wire::hex_encode(&postcard::to_allocvec(&c)
+            .map_err(|_| job_err(ErrorCode::Internal, "任务游标编码失败"))?);
+        if token.len() > JOB_PAGE_MAX_CURSOR {
+            return Err(job_err(ErrorCode::InvalidState, "任务游标超过上限"));
+        }
+        Some(token)
+    } else { None };
+    let page = JobPage { jobs: summaries, next_cursor };
+    let size = postcard::experimental::serialized_size(&page)
+        .map_err(|_| job_err(ErrorCode::Internal, "任务分页编码失败"))?;
+    if size > nexus_wire::MAX_FRAME - JOB_LIST_ENVELOPE_RESERVE {
+        return Err(job_err(ErrorCode::InvalidState, "任务分页超过单帧上限"));
+    }
+    Ok(page)
+}
+
 // Reserve space for the postcard vector length, enum tags and peer envelope
 // (minor + body length). Both local CtlResponse and peer Response fit.
 const JOB_LIST_ENVELOPE_RESERVE: usize = 64;
@@ -398,6 +486,13 @@ impl<T: Transport, S: System> Node<T, S> {
         bounded_job_list(store.jobs.values(), owner, capability)
     }
 
+    fn job_list_page_inner(&self, owner: Option<&str>, capability: Option<&str>,
+        limit: u16, cursor: Option<&str>) -> Result<nexus_wire::JobPage, WireError> {
+        self.job_refresh_persist()?;
+        let store = self.jobs.borrow();
+        job_summary_page(store.jobs.values(), owner, capability, limit, cursor)
+    }
+
     fn job_claim_inner(&self, capability: &str, worker: String, lease_ms: u64) -> Result<Option<Job>, WireError> {
         valid_job_capability(capability)?;
         let lease_ms = if lease_ms == 0 { DEFAULT_LEASE_MS } else { lease_ms };
@@ -554,6 +649,22 @@ impl<T: Transport, S: System> Node<T, S> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn job_rpc_list_page(&self, peer: NodeId, principal: &Principal, roster: &Roster,
+        capability: Option<String>, limit: u16, cursor: Option<String>) -> Response {
+        let owner = match self.rpc_job_owner(roster, peer, principal) {
+            Ok(owner) => owner,
+            Err(e) => return Response::Error(e),
+        };
+        match self.job_list_page_inner(Some(&owner), capability.as_deref(), limit, cursor.as_deref()) {
+            Ok(page) => {
+                self.audit_job(roster, peer, principal, "job.list", &self.name(), Outcome::Allow);
+                Response::JobListPage(page)
+            }
+            Err(e) => Response::Error(e),
+        }
+    }
+
     // ------------------------------------------------------------ 本机控制通道（R261）
 
     pub(crate) async fn ctl_job_submit(
@@ -680,6 +791,25 @@ impl<T: Transport, S: System> Node<T, S> {
         Ok(CtlResponse::Jobs(jobs))
     }
 
+    pub(crate) async fn ctl_job_list_page(&self, agent: Option<&AgentCredential>, node: Option<String>,
+        capability: Option<String>, limit: u16, cursor: Option<String>) -> Result<CtlResponse, WireError> {
+        if let Some(node) = node {
+            let device = self.resolve_for(&node, agent)?;
+            if device.node_id != self.me() {
+                let body = Request::JobListPage { capability, limit, cursor };
+                return match self.call_node(&device, body, agent).await? {
+                    Response::JobListPage(page) => Ok(CtlResponse::JobListPage(page)),
+                    other => Err(internal(format!("对方的分页回应无法理解：{other:?}"))),
+                };
+            }
+        }
+        self.authorize_local_wait(agent, &Request::JobListPage { capability: capability.clone(), limit, cursor: cursor.clone() }).await?;
+        let owner = self.ctl_job_owner(agent)?;
+        let page = self.job_list_page_inner(owner.as_deref(), capability.as_deref(), limit, cursor.as_deref())?;
+        self.audit_local_job(agent, "job.list", "list");
+        Ok(CtlResponse::JobListPage(page))
+    }
+
     pub(crate) fn ctl_job_claim(&self, capability: String, worker: String, lease_ms: u64) -> Result<CtlResponse, WireError> {
         match self.job_claim_inner(&capability, worker, lease_ms)? {
             Some(job) => Ok(CtlResponse::Job(job)),
@@ -799,6 +929,40 @@ mod persistence_format_tests {
         assert!(principal_owner(&roster, other, &session(other, 2)).is_err());
         roster.root = agent_a.public();
         assert!(!current_owner_namespace(&old, Some(&roster)));
+    }
+
+    // covers: R261
+    #[test]
+    fn task_summary_pages_are_bounded_ordered_scoped_and_reject_stale_cursor() {
+        let make = |id: u8, owner: &str, capability: &str, at| {
+            Job::new(format!("{id:032x}"), capability.into(), owner.into(), vec![b'x'; MAX_INPUT_BYTES],
+                Some("private-key".into()), Timestamp(at), DEFAULT_TTL_MS).unwrap()
+        };
+        let jobs = [make(3, "owner-a", "echo", 2), make(2, "owner-a", "echo", 1),
+            make(1, "owner-a", "echo", 1), make(4, "owner-b", "echo", 0),
+            make(5, "owner-a", "other", 0)];
+        let first = job_summary_page(jobs.iter(), Some("owner-a"), Some("echo"), 2, None).unwrap();
+        assert_eq!(first.jobs.iter().map(|j| j.id.as_str()).collect::<Vec<_>>(),
+            [jobs[2].id.as_str(), jobs[1].id.as_str()]);
+        let cursor = first.next_cursor.as_deref().unwrap();
+        let second = job_summary_page(jobs.iter(), Some("owner-a"), Some("echo"), 2, Some(cursor)).unwrap();
+        assert_eq!(second.jobs.len(), 1);
+        assert_eq!(second.jobs[0].id, jobs[0].id);
+        assert!(second.next_cursor.is_none());
+        for (owner, cap) in [(Some("owner-b"), Some("echo")), (Some("owner-a"), None)] {
+            assert_eq!(job_summary_page(jobs.iter(), owner, cap, 2, Some(cursor)).unwrap_err().code,
+                ErrorCode::InvalidInput);
+        }
+        let without_anchor = jobs.iter().filter(|j| j.id != jobs[1].id);
+        assert_eq!(job_summary_page(without_anchor, Some("owner-a"), Some("echo"), 2, Some(cursor)).unwrap_err().code,
+            ErrorCode::InvalidInput);
+        assert!(job_summary_page(jobs.iter(), None, None, 0, None).is_err());
+        assert!(job_summary_page(jobs.iter(), None, None, 129, None).is_err());
+        assert!(job_summary_page(jobs.iter(), None, None, 2, Some("ab00")).is_err());
+        assert!(job_summary_page(jobs.iter(), None, None, 2, Some(&"0".repeat(1026))).is_err());
+        let encoded = postcard::to_allocvec(&CtlResponse::JobListPage(first)).unwrap();
+        assert!(encoded.len() < 2048);
+        assert!(!encoded.windows(b"private-key".len()).any(|w| w == b"private-key"));
     }
 
     // covers: R261

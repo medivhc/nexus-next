@@ -39,6 +39,7 @@
   - `nexus job result <job_id> [--node 设备] [--out 文件] [--json]`
   - `nexus job cancel <job_id> [--node 设备] [--json]`
   - `nexus job ls [--node 设备] [--capability 能力] [--json]`
+  - `nexus job ls-page [--node 设备] [--capability 能力] [--limit 1..128] [--cursor 游标] [--json]`：仅返回任务编号、能力、状态、领取次数、时间；不返回输入、结果、幂等键、错误说明。按 (created_at,id) 排序，游标绑定当前调用身份和能力条件；原锚点不存在则明确失败，从第一页重查。每页读取当前状态，不保证跨页快照一致；新插入、删除可能影响遍历。旧版 daemon 或远端不支持时明确失败，不退回旧列表。
   - `nexus job work <能力> [--worker 名称] [--lease 60s] [--once] -- <命令...>`
 - MCP：`nexus_job_submit`、`nexus_job_status`、`nexus_job_result`、`nexus_job_cancel`、`nexus_job_ls`。
 - 节点间协议 19.31 新增 `JobSubmit` / `JobStatus` / `JobResult` / `JobCancel` / `JobList`，回应 `Job` / `JobResult` / `Jobs`；追加在末尾，旧版本回应“版本较旧”。

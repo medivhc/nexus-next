@@ -84,6 +84,19 @@ pub enum JobCmd {
         #[arg(long)]
         json: bool,
     },
+    /// 分页列出任务元数据；兼容的新版 daemon 才支持，不退回旧列表
+    LsPage {
+        #[arg(long)]
+        node: Option<String>,
+        #[arg(long)]
+        capability: Option<String>,
+        #[arg(long, default_value_t = 64)]
+        limit: u16,
+        #[arg(long)]
+        cursor: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// 作为 worker 领取并执行任务：执行给定命令，任务输入走标准输入，标准输出作为结果
     Work {
         /// 领取哪个能力的任务
@@ -428,6 +441,44 @@ pub async fn run<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &JobCmd, ctl: &C, s
                 }
                 CtlResponse::Error(e) => fail_wire(sink, &e),
                 other => fail(sink, EXIT_INTERNAL, "internal", &format!("常驻程序的回应无法理解：{other:?}")),
+            }
+        }
+        JobCmd::LsPage { node, capability, limit, cursor, json } => {
+            if !(1..=nexus_wire::JOB_PAGE_MAX_LIMIT).contains(limit)
+                || cursor.as_ref().is_some_and(|c| c.len() > nexus_wire::JOB_PAGE_MAX_CURSOR)
+            {
+                return fail(sink, EXIT_INVALID_INPUT, "invalid_input", "任务分页大小或游标长度超限");
+            }
+            let resp = match call(ctl, CtlRequest::JobListPage {
+                node: node.clone(), capability: capability.clone(), limit: *limit, cursor: cursor.clone(),
+            }).await {
+                Ok(r) => r,
+                Err(e) => return fail(sink, EXIT_DAEMON_UNREACHABLE, "daemon_unreachable",
+                    &format!("分页请求失败（{e}）；需要支持分页的新版常驻程序，不退回旧版列表")),
+            };
+            match resp {
+                CtlResponse::JobListPage(page) => {
+                    if *json {
+                        let jobs: Vec<Value> = page.jobs.iter().map(|j| json!({
+                            "id": j.id, "capability": j.capability, "status": j.status.as_str(),
+                            "attempts": j.attempts, "created_at_ms": j.created_at.0,
+                            "updated_at_ms": j.updated_at.0, "expires_at_ms": j.expires_at.0,
+                        })).collect();
+                        sink.out(format!("{}\n", json!({"schema": "nexus.job_page.v1",
+                            "jobs": jobs, "next_cursor": page.next_cursor})).as_bytes());
+                    } else {
+                        for job in &page.jobs {
+                            sink.out(format!("{}\t{}\t{}\tattempts={}\n", job.id, job.capability,
+                                job.status.as_str(), job.attempts).as_bytes());
+                        }
+                        if let Some(cursor) = page.next_cursor {
+                            sink.out(format!("next_cursor={cursor}\n").as_bytes());
+                        }
+                    }
+                    0
+                }
+                CtlResponse::Error(e) => fail_wire(sink, &e),
+                _ => fail(sink, EXIT_INTERNAL, "internal", "不支持任务分页的回应；请升级常驻程序，不退回旧版列表"),
             }
         }
         JobCmd::Work { capability, worker, lease, once, command } => {

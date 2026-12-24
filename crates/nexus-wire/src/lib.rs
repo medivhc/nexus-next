@@ -24,7 +24,8 @@ pub const WIRE_VERSION: u16 = 19;
 /// 次版本：同一主版本内只增加请求、回应和错误码，已有的编码不变（M7.1）。
 /// 19.32（R273）：`StateView::Proxy` 与 `ManagedState::Proxy` 追加在末尾。
 /// 19.33（R281）：本机控制新增缓存列表、后台列表、电源档位。
-pub const WIRE_MINOR: u16 = 33;
+/// 19.34 (R261): append-only metadata task pagination.
+pub const WIRE_MINOR: u16 = 34;
 /// 单帧上限。超过即视为协议错误。
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -397,6 +398,9 @@ pub enum Request {
     /// 列出调用方自己的任务（R261），可按能力过滤；回应 `Jobs`。
     #[cfg(not(target_arch = "wasm32"))]
     JobList { capability: Option<String> },
+    /// Metadata-only, bounded page; no payloads or idempotency key.
+    #[cfg(not(target_arch = "wasm32"))]
+    JobListPage { capability: Option<String>, limit: u16, cursor: Option<String> },
 }
 
 /// 测速（R196）：对端接受的时长范围（毫秒）。
@@ -983,7 +987,7 @@ impl Request {
             Request::JobSubmit { .. }
             | Request::JobStatus { .. }
             | Request::JobCancel { .. }
-            | Request::JobList { .. } => TrafficClass::Interactive,
+            | Request::JobList { .. } | Request::JobListPage { .. } => TrafficClass::Interactive,
             #[cfg(not(target_arch = "wasm32"))]
             Request::JobResult { .. } => TrafficClass::Normal,
             #[cfg(target_arch = "wasm32")]
@@ -1421,7 +1425,29 @@ pub enum Response {
     /// 见 [`Request::JobList`]（R261）。
     #[cfg(not(target_arch = "wasm32"))]
     Jobs(Vec<nexus_core_proto::job::Job>),
+    #[cfg(not(target_arch = "wasm32"))]
+    JobListPage(JobPage),
 }
+
+/// Metadata only: obtain payload or detailed error through the authorized exact-ID API.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobSummary {
+    pub id: String,
+    pub capability: String,
+    pub status: nexus_core_proto::job::JobStatus,
+    pub attempts: u32,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+    pub expires_at: Timestamp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobPage {
+    pub jobs: Vec<JobSummary>,
+    pub next_cursor: Option<String>,
+}
+pub const JOB_PAGE_MAX_LIMIT: u16 = 128;
+pub const JOB_PAGE_MAX_CURSOR: usize = 1024;
 
 /// 网页签名挑战的用途（19.27，R172）。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1876,6 +1902,7 @@ pub enum CtlRequest {
     JobClaimV3 { capability: String, worker: String, lease_ms: u64 },
     /// Local-only renewal of the exact running generation.
     JobRenewV2 { job_id: String, worker: String, attempt: u32, lease_ms: u64 },
+    JobListPage { node: Option<String>, capability: Option<String>, limit: u16, cursor: Option<String> },
 }
 
 /// 一台登记的签名审批设备（R137），给人看。
@@ -2181,6 +2208,7 @@ pub enum CtlResponse {
     EnrollmentApproveStart { operation_id: String },
     /// 见 [`CtlRequest::EnrollmentApproveProgress`]（R274）。
     EnrollmentApproveStatus(EnrollmentApproveStatus),
+    JobListPage(JobPage),
 }
 
 /// 一次测速的结果（R196）。字节数不含每个方向的第一帧，时长从第一帧到结束帧。

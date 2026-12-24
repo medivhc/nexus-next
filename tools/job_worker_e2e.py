@@ -184,6 +184,57 @@ def remote_owner_replacement(binary, root):
             require(second["id"] in remote_listing and all(i not in remote_listing for i in local_ids),
                     "remote list did not isolate owners before applying the limit")
             status(authority, local_ids[0], "queued", 0)
+            # Metadata pages traverse every visible record without carrying
+            # input/result data, even though the legacy list cannot encode them.
+            collected = []
+            cursor = None
+            for _ in range(8):
+                args = ["job", "ls-page", "--capability", CAP, "--limit", "2"]
+                if cursor:
+                    args += ["--cursor", cursor]
+                page = authority.cli(*args)
+                require(page["schema"] == "nexus.job_page.v1" and len(page["jobs"]) <= 2, "bad page")
+                for row in page["jobs"]:
+                    require(set(row) == {"id", "capability", "status", "attempts", "created_at_ms",
+                                         "updated_at_ms", "expires_at_ms"}, "page contains unexpected fields")
+                    collected.append((row["created_at_ms"], row["id"]))
+                cursor = page["next_cursor"]
+                if not cursor:
+                    break
+            require(not cursor and collected == sorted(set(collected)), "page ordering/repetition")
+            require(set(i for _, i in collected) == set(local_ids + [first["id"], second["id"]]),
+                    "local metadata pages omitted tasks")
+            page = replacement.cli("job", "ls-page", "--node", authority.name, "--capability", CAP, "--limit", "1")
+            require([j["id"] for j in page["jobs"]] == [second["id"]] and page["next_cursor"] is None,
+                    "remote page disclosed another owner")
+            remote_payload = replacement.root / "max-input"
+            remote_payload.write_bytes(payload.read_bytes())
+            remote_ids = []
+            for i in range(4):
+                row = replacement.cli("job", "submit", authority.name + "/" + CAP, "--input-file",
+                                      str(remote_payload), "--idempotency-key", f"remote-large-{i}", "--ttl", "5m")
+                remote_ids.append(row["id"])
+            collected = []
+            cursor = None
+            for _ in range(8):
+                args = ["job", "ls-page", "--node", authority.name, "--capability", CAP, "--limit", "2"]
+                if cursor:
+                    args += ["--cursor", cursor]
+                page = replacement.cli(*args)
+                require(len(page["jobs"]) <= 2, "remote page overflow")
+                collected.extend((j["created_at_ms"], j["id"]) for j in page["jobs"])
+                cursor = page["next_cursor"]
+                if not cursor:
+                    break
+                if len(collected) == 2:
+                    wrong_scope = subprocess.run([*authority.prefix, "job", "ls-page", "--capability", CAP,
+                                                  "--cursor", cursor, "--json"], cwd=authority.root,
+                                                  env=authority.env, capture_output=True, timeout=35, check=False)
+                    require(wrong_scope.returncode != 0 and json.loads(wrong_scope.stderr)["error"] == "invalid_input",
+                            "remote cursor accepted with local scope")
+            require(not cursor and collected == sorted(set(collected)) and
+                    set(i for _, i in collected) == set(remote_ids + [second["id"]]), "remote page traversal mismatch")
+            print("PASS: metadata pages traverse oversized local/remote lists in order, remote pages isolate owners")
             print("PASS: oversized legacy list rejected, remote ownership filter preserved, task status intact")
     print("PASS: real remote owner replacement, same-key isolation, revoked queued job quarantined, new owner result")
 
@@ -199,6 +250,11 @@ def old_compat(new, old, root):
             p = worker(node, mark_command(marker), binary=worker_bin)
             require(p.returncode != 0 and not marker.exists(), "incompatible worker executed a command")
             status(node, job_id, "queued", 0)
+            if label == "old-daemon":
+                page = subprocess.run([str(new), *node.prefix[1:], "job", "ls-page", "--json"],
+                                      cwd=node.root, env=node.env, capture_output=True, timeout=35, check=False)
+                require(page.returncode != 0 and b"nexus.job_list.v1" not in page.stdout,
+                        "new paginated CLI silently downgraded on old daemon")
         print("PASS: " + label + " rejected before execution")
 
 

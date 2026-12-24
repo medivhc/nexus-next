@@ -567,7 +567,7 @@ fn required_action(body: &Request, node: &str) -> Result<Option<Action>, WireErr
                 resource: ResourcePath::parse(&format!("{node}/svc/{capability}")).map_err(|_| internal("本机不在名册里"))?,
             }));
         }
-        Request::JobStatus { .. } | Request::JobResult { .. } | Request::JobCancel { .. } | Request::JobList { .. } => ("node.info", None),
+        Request::JobStatus { .. } | Request::JobResult { .. } | Request::JobCancel { .. } | Request::JobList { .. } | Request::JobListPage { .. } => ("node.info", None),
         Request::SvcGroupConnect { name, .. } | Request::SvcGroupDatagram { name, .. } => {
             return port_groups::group_action(name, node).map(Some);
         }
@@ -1649,6 +1649,7 @@ impl<T: Transport, S: System> Node<T, S> {
             Request::JobResult { job_id } => self.job_rpc_result(peer, &header.principal, &roster, &job_id),
             Request::JobCancel { job_id } => self.job_rpc_cancel(peer, &header.principal, &roster, &job_id),
             Request::JobList { capability } => self.job_rpc_list(peer, &header.principal, &roster, capability),
+            Request::JobListPage { capability, limit, cursor } => self.job_rpc_list_page(peer, &header.principal, &roster, capability, limit, cursor),
             _ => Response::Roster {
                 roster: (mine > header.roster_version).then(|| self.trust.borrow().roster.clone()).flatten(),
                 addrs: self.addr_hints(),
@@ -1962,6 +1963,7 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::JobResult { node, job_id } => Box::pin(self.ctl_job_result(agent_ref, node, job_id)).await,
             CtlRequest::JobCancel { node, job_id } => Box::pin(self.ctl_job_cancel(agent_ref, node, job_id)).await,
             CtlRequest::JobList { node, capability } => Box::pin(self.ctl_job_list(agent_ref, node, capability)).await,
+            CtlRequest::JobListPage { node, capability, limit, cursor } => Box::pin(self.ctl_job_list_page(agent_ref, node, capability, limit, cursor)).await,
             CtlRequest::JobClaim { .. } | CtlRequest::JobComplete { .. } | CtlRequest::JobFail { .. } => {
                 Err(err(ErrorCode::UnsupportedVersion, "旧版 worker 不支持领取代次；请升级 CLI"))
             }
