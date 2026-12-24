@@ -2028,6 +2028,22 @@ pub async fn call<C: Ctl>(ctl: &C, req: CtlRequest) -> io::Result<CtlResponse> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "常驻程序没有回应"))
 }
 
+/// R278：本机发现服务在官方托管默认上的可见状态（只读 DiscoveryStatus，不改 wire）。
+#[derive(Clone, Copy, Debug, Default)]
+struct DiscoveryDefaultView {
+    /// 本次将默认使用官方托管发现：官方已部署且未显式/持久化其他发现服务。
+    available: bool,
+}
+
+async fn discovery_default_view<C: Ctl>(ctl: &C) -> DiscoveryDefaultView {
+    match call(ctl, CtlRequest::DiscoveryStatus).await {
+        Ok(CtlResponse::DiscoveryConfig(d)) => DiscoveryDefaultView {
+            available: d.official_default_deployed && d.discovery_url.is_none(),
+        },
+        _ => DiscoveryDefaultView::default(),
+    }
+}
+
 /// 执行一条客户端命令，返回退出码。`stdin` 只有 `exec` 会读取。
 pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &C, stdin: &mut R, sink: &mut K) -> i32 {
     let (req, json) = match cmd {
@@ -2744,16 +2760,28 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         }
     };
     let plain = plain_errors(cmd);
+    // R278：首装/入网路径读取一次发现服务视图，判断是否将默认使用官方托管发现（只读 DiscoveryStatus，不改 wire）。
+    let discovery_view = match cmd {
+        Cmd::Init { .. } | Cmd::Join { .. }
+        | Cmd::Enroll { cmd: enrollment::EnrollCmd::Invite { .. } | enrollment::EnrollCmd::Request { .. } } => {
+            discovery_default_view(ctl).await
+        }
+        _ => DiscoveryDefaultView::default(),
+    };
+    // R278：申请端是否带了显式 --discovery，以及邀请本身是否携带发现服务地址（用于判断是否真的走了官方托管默认）。
+    let (request_invite, request_override) = match cmd {
+        Cmd::Enroll { cmd: enrollment::EnrollCmd::Request { invite, discovery, .. } } => {
+            (Some(invite.as_str()), discovery.is_some())
+        }
+        _ => (None, false),
+    };
     // R275：本次 `enroll invite` 若未显式给 --discovery，且当前未配置发现服务、官方托管默认已部署，
     // 服务端才会落到官方托管发现。是否真的落到官方托管要结合邀请结果是否带上了地址判断：
     // `--no-discovery` 时服务端仍如实报告「已部署」，但不会自动使用（邀请不带发现服务地址）。
     let invite_official_available = matches!(
         cmd,
         Cmd::Enroll { cmd: enrollment::EnrollCmd::Invite { discovery: None, .. } }
-    ) && matches!(
-        call(ctl, CtlRequest::DiscoveryStatus).await,
-        Ok(CtlResponse::DiscoveryConfig(d)) if d.discovery_url.is_none() && d.official_default_deployed
-    );
+    ) && discovery_view.available;
     let resp = match call(ctl, req).await {
         Err(e) => {
             let message = format!("连不上本机的常驻程序（{e}）{DAEMON_HINT}");
@@ -2794,7 +2822,15 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             let via_official = invite_official_available && r.discovery_url.is_some();
             enrollment::invite_output(&r, via_official, json)
         }
-        CtlResponse::EnrollmentRequest(r) => enrollment::request_output(&r, json),
+        CtlResponse::EnrollmentRequest(r) => {
+            // R278：未显式 --discovery 且邀请本身未带地址时，申请才可能经官方托管默认提交。
+            let invite_had_url = request_invite
+                .and_then(|invite| nexus_core_proto::enrollment::SignedNetworkInvite::decode(invite).ok())
+                .map(|decoded| decoded.invite.discovery_url.is_some())
+                .unwrap_or(false);
+            let via_official = discovery_view.available && !request_override && !invite_had_url;
+            enrollment::request_output(&r, via_official, json)
+        }
         CtlResponse::EnrollmentList(r) => enrollment::list_output(&r, json),
         CtlResponse::EnrollmentApproverInbox(inbox) => {
             if json {
@@ -4055,6 +4091,8 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         CtlResponse::Init(r) => {
             // 走到这里说明显式跳过了抄写校验（R144）：记下来，`nexus status` 里可见。
             let _ = call(ctl, CtlRequest::RecoveryAck { code: None }).await;
+            // R278：首装引导时说明本次将默认使用官方托管发现及其信任边界。
+            let hosted = discovery_view.available;
             let v = json!({
                 "schema": JSON_SCHEMA,
                 "name": r.name,
@@ -4062,13 +4100,22 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                 "root": nexus_core_proto::NodeId(r.root.0).to_string(),
                 "recovery_code": r.recovery_code,
                 "recovery_check": "skipped",
+                "official_hosted": hosted,
             });
             if json {
                 doc(v)
             } else {
+                let hosted_notice = hosted.then(|| {
+                    format!(
+                        "说明：本次将默认使用{}；{}。\n",
+                        enrollment::OFFICIAL_HOSTED_TRUST_NOTICE,
+                        enrollment::OFFICIAL_HOSTED_OPT_OUT_NOTICE
+                    )
+                }).unwrap_or_default();
                 format!(
-                    "{}\n已按 --skip-recovery-check 跳过抄写校验；保存好之后可以用 `nexus recovery confirm` 补做确认。\n\n{}",
+                    "{}\n已按 --skip-recovery-check 跳过抄写校验；保存好之后可以用 `nexus recovery confirm` 补做确认。\n\n{}{}",
                     init_code_text(&r.name, &r.recovery_code),
+                    hosted_notice,
                     INIT_NEXT_STEP
                 )
             }
@@ -4076,17 +4123,24 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         CtlResponse::JoinCode { code, short_code, short_code_error, expires_at } => if json {
             doc(json!({
                 "schema": JSON_SCHEMA, "code": code, "short_code": short_code, "short_code_error": short_code_error,
-                "expires_at_ms": expires_at.0,
+                "expires_at_ms": expires_at.0, "official_hosted": discovery_view.available,
             }))
         } else {
+            let hosted_notice = discovery_view.available.then(|| {
+                format!(
+                    "说明：本次将默认使用{}；{}。\n",
+                    enrollment::OFFICIAL_HOSTED_TRUST_NOTICE,
+                    enrollment::OFFICIAL_HOSTED_OPT_OUT_NOTICE
+                )
+            }).unwrap_or_default();
             match (short_code, short_code_error) {
                 (Some(short), _) => format!(
                     "加入码（10 分钟内有效）：\n\n    {short}\n\n在管理设备上运行：nexus device approve {short}\n\n\
-                     管理设备连不上碰头服务时，改用长加入码：\n{code}\n"
+                     管理设备连不上碰头服务时，改用长加入码：\n{code}\n{hosted_notice}"
                 ),
                 (None, why) => format!(
                     "加入码（10 分钟内有效）：\n\n{code}\n\n在管理设备上运行：nexus device approve <加入码>\n\n\
-                     只能用长加入码：{}\n",
+                     只能用长加入码：{}\n{hosted_notice}",
                     why.unwrap_or_default()
                 ),
             }
@@ -6433,7 +6487,7 @@ pub async fn run_recovery_interactive<C: Ctl, K: Sink>(
         Cmd::RotateRoot { .. } => CtlRequest::RootRotate,
         _ => return fail(sink, EXIT_USAGE, "usage", "只有 init、rotate-root 和 recover --from-shares 需要抄写校验"),
     };
-    let shown = match call(ctl, req).await {
+    let mut shown = match call(ctl, req).await {
         Err(e) => {
             return fail(sink, EXIT_DAEMON_UNREACHABLE, "daemon_unreachable", &format!("连不上本机的常驻程序（{e}）{DAEMON_HINT}"))
         }
@@ -6442,6 +6496,14 @@ pub async fn run_recovery_interactive<C: Ctl, K: Sink>(
         Ok(CtlResponse::RootRotated(r)) => rotate_code_text(&r),
         Ok(_) => return fail(sink, EXIT_INTERNAL, "internal", "常驻程序的回应无法理解"),
     };
+    // R278：终端交互的首装（init）路径同样说明官方托管发现的信任边界。
+    if matches!(cmd, Cmd::Init { .. }) && discovery_default_view(ctl).await.available {
+        shown.push_str(&format!(
+            "\n说明：本次将默认使用{}；{}。\n",
+            enrollment::OFFICIAL_HOSTED_TRUST_NOTICE,
+            enrollment::OFFICIAL_HOSTED_OPT_OUT_NOTICE
+        ));
+    }
     confirm_recovery_interactive(cmd, &shown, ctl, sink, ask).await
 }
 

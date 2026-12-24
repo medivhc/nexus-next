@@ -1359,3 +1359,9 @@
 - `nexus enroll invite` 未给 `--discovery` 且尚未配置/发布发现服务时自动使用官方托管默认并发布网络记录；`nexus enroll request` 在邀请未带地址时同样回退；显式 `--discovery` 与已配置地址始终优先；`nexus daemon --no-discovery` 关闭托管默认；官方托管不可达时报错点明并提示 `--discovery`。
 - `nexus discovery status` 启用时显示「已部署（未显式配置发现服务时默认使用）」并给出隐私说明（只中转入网信令与碰头记录，不承载、不查看数据流量）；`enroll invite` 文本追加同样的托管说明，`--json` 增加 `official_hosted`。
 - 诚实边界：官方生产托管实例与域名尚未提供，本需求只交付开关与默认解析（部署方需部署实例并设置地址）；未含 P0-2/P0-3 与抓包级验收。
+### R278 默认不泄露与可关闭（P0-4）
+- 状态：已实现（首装引导隐私说明 + CLI 稳定字段 `official_hosted`；自建/离线优先级回归；回环哨兵出站零请求验收；未改 wire。VM `vm-6b5e4a7f4e` gate 实测：`cargo check --workspace --all-targets`、core-proto 78/3/2/4/8/7、CLI 集成 2、testkit 仿真 1+1、build、`check.py` 227/227、self-test、出站四路径均 PASS，日志 `/data/workspace/logs/r278_gate.log`。见 [需求与验收](docs/feature-points/privacy-no-discovery.md)）
+- `nexus init`、`nexus join`、`nexus enroll request` 在本次将默认使用官方托管发现时打印信任边界说明（只中转入网信令与碰头记录，不承载、不查看数据流量）；`--json` 增加稳定字段 `official_hosted`（CLI 输出字段，不进 wire）；未部署、显式 `--discovery`、已持久化地址或 `--no-discovery` 时为 `false`、不打印说明，既有字段语义不变。
+- 优先级回归：显式 `--discovery` > 已持久化/已发布地址 > 官方托管默认 > 不带地址；托管地址永远不会覆盖显式或持久化配置；`--no-discovery` 关闭托管默认（仿真 + 单测覆盖）。
+- 出站验收：`tools/no_discovery_egress_check.py` 回环哨兵对照（默认路径 ≥1 请求）与 `--no-discovery`/未部署路径（0 请求），root `unshare -n` 离线命名空间隔离在 VM 内 PASS；真实 tcpdump/strace 抓包 NOT_RUN（VM 无该工具）。
+- 诚实边界：官方生产托管实例与域名尚未提供；CLI 侧经 `DiscoveryStatus` 推断托管默认可用，不读取 daemon 内存中的运行时 `--no-discovery` 标志；验收为哨兵计数 + netns 级别，不是包级流量审计。

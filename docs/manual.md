@@ -371,7 +371,7 @@ nexus daemon --name home
 | `--name <名字>` | 设备名（字母、数字、`-`、`_`），默认取主机名 |
 | `--data-dir <目录>` | 数据目录，默认 `$NEXUS_DATA_DIR` 或 `~/.local/share/nexus`。命令行要用同一个（同样的选项或环境变量） |
 | `--relay default\|disabled\|<地址>` | 中继：iroh 的公共中继（默认）、不用，或自建的中继。可重复组候选池；`default` 可与自建地址混写，公共中继只作后备、自建优先；`disabled` 只能单独用，混写报错 |
-| `--no-discovery` | 不用公共地址发现服务（也就默认不用公共的碰头服务） |
+| `--no-discovery` | 不用公共地址发现服务（也就默认不用公共的碰头服务）；同时关闭官方托管发现默认——即使设置了 `NEXUS_OFFICIAL_DISCOVERY_URL`，本机也不会自动使用它（R278） |
 | `--relay-only` | 只经中继通信，不开 UDP 直连（禁用 UDP 的沙箱、受限网络） |
 | `--allow-virtual-direct` | 允许虚拟网卡（TUN/TAP、WireGuard 等，如 EasyTier/Tailscale）上的地址作直连候选。默认排除：隧道地址经转发到达、与中继同级，还会和中继路径反复切换；物理网卡上的局域网地址不受影响（R189） |
 | `--rendezvous default\|disabled\|<地址>` | 短加入码用的碰头服务：公共的（用了地址发现时的默认）、不用，或自建的（锚点的 `https://<锚点>/pkarr`）。可重复，`default` 可与自建混写；`disabled` 只能单独用，混写报错 |
@@ -527,6 +527,8 @@ nexus device revoke home                 # 把一台设备移出名册
 除了上述短/长加入码，也可以由管理设备签发私有网络邀请（`nxi1-...`），新设备提交带私钥持有证明（PoP）与 8 位 SAS 校验串的入网申请，管理员在 CLI 或跨平台本机管理界面（`apps/nexus-management` 的「入网审批」页）核对后批准，新设备自动校验设备绑定授权（`MembershipGrant`）并入网。
 
 > **注意**：官方生产托管发现服务默认**尚未部署**（`nexus discovery status` 中 `official_default_deployed` 为 `false`）。部署方可用 `NEXUS_OFFICIAL_DISCOVERY_URL`（HTTPS，或回环 HTTP 供本机测试）开启托管默认：开启后 `enroll invite` 未给 `--discovery` 且未配置发现服务时默认使用该地址，并提示「只中转入网信令与碰头记录，不承载、不查看数据流量」；`nexus daemon --no-discovery` 可关闭默认。未开启时使用自建或托管兼容发现服务，部署与 TLS 反代见 `docs/discovery-self-hosted.md`。
+>
+> **首装引导与隐私说明（R278）**：当本次将默认使用官方托管发现时，`nexus init`、`nexus join`、`nexus enroll request` 的文本输出会打印信任边界说明（只中转入网信令与碰头记录，不承载、不查看数据流量），`--json` 输出带稳定字段 `official_hosted`（布尔）；显式 `--discovery`、已持久化地址或 `--no-discovery` 时该字段为 `false`、不打印托管说明。信任边界、关闭方式与可重复的出站零请求验收见 `docs/privacy-discovery.md`。
 
 ```sh
 # 1. 启动自建发现服务（单二进制或 deploy/discovery Docker Compose，同端口兼容 /pkarr/*）

@@ -280,3 +280,45 @@ fn official_hosted_invite_and_discovery_status_notice() {
     assert!(undeployed.contains("官方生产默认服务：尚未部署（需使用自建或托管兼容地址）"), "{undeployed}");
     assert!(!undeployed.contains("不承载"), "{undeployed}");
 }
+
+#[test]
+fn r278_request_output_official_hosted_notice() {
+    // covers: R278
+    use nexus_cli::enrollment::request_output;
+    use nexus_core_proto::enrollment::{EnrollmentRecord, EnrollmentStatus, RequestId};
+    use nexus_core_proto::{PublicKey, Timestamp};
+    use nexus_wire::EnrollmentRequestReport;
+
+    let record = EnrollmentRecord {
+        request_id: RequestId([3; 16]),
+        network_id: PublicKey([1; 32]),
+        device_id: nexus_core_proto::NodeId([2; 32]),
+        fingerprint: "fp".into(),
+        device_name: "phone".into(),
+        platform: "android".into(),
+        addr_hint: String::new(),
+        provider_url: "https://official.example.com".into(),
+        challenge_sas: "ABC-12345".into(),
+        created_at: Timestamp(1),
+        expires_at: Timestamp(100),
+        status: EnrollmentStatus::Pending,
+        decided_at: None,
+        decided_by: None,
+        reason: None,
+        grant_id: None,
+    };
+    let report = EnrollmentRequestReport { record, joined: false, roster_version: None, note: None };
+
+    let hosted_text = request_output(&report, true, false);
+    assert!(hosted_text.contains("官方托管"), "{hosted_text}");
+    assert!(hosted_text.contains("不承载、不查看你的数据流量"), "{hosted_text}");
+    assert!(hosted_text.contains("--no-discovery"), "{hosted_text}");
+    let hosted_json: Value = serde_json::from_str(&request_output(&report, true, true)).unwrap();
+    assert_eq!(hosted_json["official_hosted"], true);
+    assert_eq!(hosted_json["record"]["provider_url"], "https://official.example.com");
+
+    let plain = request_output(&report, false, false);
+    assert!(!plain.contains("官方托管"), "{plain}");
+    let plain_json: Value = serde_json::from_str(&request_output(&report, false, true)).unwrap();
+    assert_eq!(plain_json["official_hosted"], false);
+}

@@ -13,6 +13,14 @@ use nexus_wire::{
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
+/// R278：官方托管发现服务的信任边界说明——只中转入网信令与碰头记录，不承载、不查看数据流量。
+pub const OFFICIAL_HOSTED_TRUST_NOTICE: &str =
+    "官方托管发现服务只中转入网信令与碰头记录，不承载、不查看你的数据流量";
+
+/// R278：关闭/自建逃生说明（`--no-discovery` 关闭托管默认，`--discovery` 指定自建）。
+pub const OFFICIAL_HOSTED_OPT_OUT_NOTICE: &str =
+    "不想用可在常驻程序启动时加 --no-discovery 关闭，或用 --discovery 指定自建地址（见 docs/discovery-self-hosted.md）";
+
 #[derive(Subcommand, Debug)]
 pub enum EnrollCmd {
     /// 管理普通设备入网的审批员（仅管理设备）。
@@ -212,10 +220,9 @@ pub fn invite_output(r: &EnrollmentInviteReport, official_hosted: bool, json_mod
     } else {
         let disc = r.discovery_url.as_deref().unwrap_or("未配置（申请端需用 --discovery 指定）");
         let hosted = if official_hosted {
-            "\n说明：本次使用官方托管发现服务——只中转入网信令与碰头记录，不承载、不查看你的数据流量。\
-不想用可在生成邀请时加 --discovery <自建地址>（见 docs/discovery-self-hosted.md）。"
+            format!("\n说明：本次使用{OFFICIAL_HOSTED_TRUST_NOTICE}。不想用可在生成邀请时加 --discovery <自建地址>（见 docs/discovery-self-hosted.md）。")
         } else {
-            ""
+            "".to_string()
         };
         format!(
             "已生成入网邀请（有效期至 {}）：\n\n  {}\n\n网络 ID：{}\n发现服务：{disc}{hosted}\n在新设备上运行：nexus enroll request {}\n",
@@ -227,7 +234,7 @@ pub fn invite_output(r: &EnrollmentInviteReport, official_hosted: bool, json_mod
     }
 }
 
-pub fn request_output(r: &EnrollmentRequestReport, json_mode: bool) -> String {
+pub fn request_output(r: &EnrollmentRequestReport, official_hosted: bool, json_mode: bool) -> String {
     if json_mode {
         doc(json!({
             "schema": JSON_SCHEMA,
@@ -235,6 +242,7 @@ pub fn request_output(r: &EnrollmentRequestReport, json_mode: bool) -> String {
             "joined": r.joined,
             "roster_version": r.roster_version,
             "note": r.note,
+            "official_hosted": official_hosted,
         }))
     } else {
         let mut s = format!(
@@ -259,6 +267,9 @@ pub fn request_output(r: &EnrollmentRequestReport, json_mode: bool) -> String {
         }
         if let Some(note) = &r.note {
             s.push_str(&format!("  说明：{note}\n"));
+        }
+        if official_hosted {
+            s.push_str(&format!("  说明：本次申请经{OFFICIAL_HOSTED_TRUST_NOTICE}；{OFFICIAL_HOSTED_OPT_OUT_NOTICE}。\n"));
         }
         s
     }
@@ -416,7 +427,7 @@ pub async fn run_enroll_status_wait<C: Ctl, K: Sink>(
             CtlResponse::Error(e) => return fail_wire(sink, &e),
             CtlResponse::EnrollmentRequest(report) => {
                 if report.joined || report.record.status != EnrollmentStatus::Pending || Instant::now() >= deadline {
-                    let text = request_output(&report, json_mode);
+                    let text = request_output(&report, false, json_mode);
                     sink.out(text.as_bytes());
                     return 0;
                 }
