@@ -181,12 +181,13 @@ pub fn valid_discovery_url(url: &str) -> bool {
 /// IPv6. Reject ambiguous special-host numeric spelling before downstream
 /// HTTP clients can reinterpret it (e.g. hexadecimal, octal or short IPv4).
 fn valid_discovery_authority(authority: &str) -> bool {
+    // core::net address values and FromStr are pure parsing; no sockets or OS I/O.
     if authority.is_empty() || authority.contains(['@', '%']) {
         return false;
     }
     let (host, port) = if let Some(ip) = authority.strip_prefix('[') {
         let Some((ip, suffix)) = ip.split_once(']') else { return false };
-        if ip.parse::<std::net::Ipv6Addr>().is_err() {
+        if ip.parse::<core::net::Ipv6Addr>().is_err() {
             return false;
         }
         let port = if suffix.is_empty() {
@@ -211,7 +212,7 @@ fn valid_discovery_authority(authority: &str) -> bool {
         return false;
     }
     let Some(host) = host else { return true };
-    if host.parse::<std::net::Ipv4Addr>().is_ok() {
+    if host.parse::<core::net::Ipv4Addr>().is_ok() {
         return true;
     }
     let name = host.strip_suffix('.').unwrap_or(host);
