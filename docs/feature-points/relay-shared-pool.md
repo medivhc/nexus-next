@@ -44,9 +44,9 @@
 ## R292 中继出口绕过 VPN、DNS 修复与 RTT 分解/优化
 
 - **F292-1 出口验证、自身排除不变量与 socket 保护 fail-closed**
-  - 核心自身 UID 在所有 capture/受管策略/代理引擎模式下保持 disallowed；出口契约按 socket 创建点分类：A Nexus 平台层 `EgressProtector`/`NetworkBinder` 接口（fake provider 可返回 `Protected`/`ProtectFailed`/`NoUnderlyingNetwork`），B vendored iroh 拨号/探针经注入接缝绑定底层 Network，C 外部 DNS 解析器改走物理 DNS/禁假 DNS/IP literal/300s 缓存；保护失败或物理 DNS 不可达且无兜底时 fail-closed：不拨号/不发送、记录 `relay_egress_blocked` 并切换候选。
+  - 核心自身 UID 在所有 capture/受管策略/代理引擎模式下保持 disallowed；出口契约按 socket 创建点分类：A Nexus 平台层 `EgressProtector`/`NetworkBinder` 接口（fake provider 可返回 `Protected`/`ProtectFailed`/`NoUnderlyingNetwork`），B vendored iroh/iroh-relay 拨号 socket 经 `RelayDialSocketHook` 在创建后 connect 前注入保护/绑定（中继真实拨号路径已接入，失败不 connect），C 外部 DNS 解析器改走物理 DNS/禁假 DNS/IP literal/300s 缓存且 endpoint 传入自定义 `dns_resolver`；保护失败或物理 DNS 不可达且无兜底时 fail-closed：不拨号/不发送、记录 `relay_egress_blocked` 并切换候选。真机 JNI 读取非 VPN network 物理 DNS 的 `AndroidJniDnsResolver` 随 protector 在 `nativeStart` 安装；真机/AOSP 行为 `NOT_RUN`。
 - **F292-2 中继 DNS 解析来源修复与单候选失败切换**
-  - 拒绝 `198.18.0.0/16` 与 VPN 自身假 DNS，优先非 VPN 物理网络 DNS、IP literal、非 VPN 缓存（TTL≤300s，网络/代理变更失效）；单候选 DNS 失败不拖累其他候选、不拆已连接候选；配置 `--egress-proxy` 时目标域名经代理 CONNECT，绝不回退直连；解析 socket 仅依赖 self disallowed，不向假 DNS 查询。
+  - 拒绝 `198.18.0.0/16` 与 VPN 自身假 DNS，优先非 VPN 物理网络 DNS、IP literal、非 VPN 缓存（TTL≤300s，网络/代理变更失效）；Android 生产解析器经 JNI 读 `NET_CAPABILITY_NOT_VPN` network 的 `LinkProperties.getDnsServers()`，`nativeStart` 随 protector 一起 `set_global_dns_resolver`；endpoint 自定义 `dns_resolver` 使中继 dial 不查询假 DNS；单候选 DNS 失败不拖累其他候选、不拆已连接候选；配置 `--egress-proxy` 时目标域名经代理 CONNECT，绝不回退直连；解析 socket 仅依赖 self disallowed，不向假 DNS 查询。
 - **F292-3 分段 RTT 可观测与数值预算**
   - Given 本机 loopback 真实中继与延迟/失败注入；When `relay probe`/端到端 echo；Then wire 三步 `tcp/relay_handshake/relay_forward` 名称和顺序不变、`ProbeReport` 不新增必需字段，`detail` 带稳定 `key=value` 分段（`dns_ms/resolver_source/tls_ms/upgrade_ms/register_ms/forward_connect_ms/path_rtt_ms/overhead_ms` 等，缺项标 `-` 不造数），本地 diag 事件 `relay.egress`/`relay.probe.breakdown`/`path.rtt`（采样有界）；loopback ≥20 样本硬门：握手 p95≤1s、echo p95≤100ms、overhead p95≤50ms；现场预算仅以真机同条件实测为准，`NOT_RUN`。
 - **F292-4 复用/预连接、探测与数据面分离、就近优选与弱网联动**

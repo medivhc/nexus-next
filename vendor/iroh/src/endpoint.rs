@@ -121,6 +121,30 @@ use crate::socket::transports::IpConfig;
 use crate::socket::transports::TransportConfig;
 pub use crate::{net_report::NetReportConfig, portmapper::PortmapperConfig};
 
+/// NEXUS: R292 中继拨号 socket 注入钩子（保护/绑定底层物理网络）。
+///
+/// 在 vendored iroh-relay 创建 TCP socket 后、connect 前调用；返回 `Err(reason)`
+/// 时 fail-closed 不连接。`handle` 为 Unix fd / Windows socket 句柄。
+#[derive(Clone)]
+pub struct RelayDialSocketHook(std::sync::Arc<dyn Fn(i64) -> Result<(), String> + Send + Sync>);
+
+impl std::fmt::Debug for RelayDialSocketHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RelayDialSocketHook")
+    }
+}
+
+impl RelayDialSocketHook {
+    /// 创建钩子。
+    pub fn new(authorize: impl Fn(i64) -> Result<(), String> + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(authorize))
+    }
+
+    pub(crate) fn authorize(&self, handle: i64) -> Result<(), String> {
+        (self.0)(handle)
+    }
+}
+
 /// Builder for [`Endpoint`].
 ///
 /// By default the endpoint will generate a new random [`SecretKey`], which will result in a
@@ -142,6 +166,7 @@ pub struct Builder {
     ca_tls_config: Option<CaTlsConfig>,
     #[cfg(not(wasm_browser))]
     dns_resolver: Option<DnsResolver>,
+    relay_dial_socket_hook: Option<RelayDialSocketHook>,
     transports: Vec<TransportConfig>,
     max_tls_tickets: usize,
     hooks: EndpointHooksList,
@@ -214,6 +239,7 @@ impl Builder {
             ca_tls_config: None,
             #[cfg(not(wasm_browser))]
             dns_resolver: None,
+            relay_dial_socket_hook: None,
             max_tls_tickets: DEFAULT_MAX_TLS_TICKETS,
             transports,
             hooks: Default::default(),
@@ -282,6 +308,7 @@ impl Builder {
             proxy_url: self.proxy_url,
             #[cfg(not(wasm_browser))]
             dns_resolver,
+            relay_dial_socket_hook: self.relay_dial_socket_hook,
             server_config,
             tls_config,
             metrics,
@@ -700,6 +727,15 @@ impl Builder {
     #[cfg(not(wasm_browser))]
     pub fn dns_resolver(mut self, dns_resolver: DnsResolver) -> Self {
         self.dns_resolver = Some(dns_resolver);
+        self
+    }
+
+    /// NEXUS: R292 设置中继拨号 socket 的保护/绑定钩子。
+    ///
+    /// 中继 TCP 拨号 socket 创建后、connect 前调用；失败即不连接（fail-closed）。
+    #[cfg(not(wasm_browser))]
+    pub fn relay_dial_socket_hook(mut self, hook: RelayDialSocketHook) -> Self {
+        self.relay_dial_socket_hook = Some(hook);
         self
     }
 

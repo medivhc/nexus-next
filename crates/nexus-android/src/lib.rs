@@ -417,6 +417,7 @@ pub extern "system" fn Java_link_bewith_nexus_NexusVpnService_nativeStart(
     }
     #[cfg(target_os = "android")]
     {
+        // R292：随 protector 一起安装生产 DNS 解析器（非 VPN 物理 DNS，拒绝假 DNS）。
         egress::android_jni::install(&mut env, &_this);
     }
     // SAFETY: Java passes ownership of its open VPN descriptor via detachFd().

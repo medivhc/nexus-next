@@ -8,11 +8,14 @@
 
 use std::collections::HashMap;
 use std::fmt::Debug;
+use std::future::Future;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use n0_future::boxed::BoxFuture;
 use tokio::net::TcpSocket;
 
 /// 底层非 VPN Network 的不透明句柄（Android 实现映射到 `Network` 对象）。
@@ -65,13 +68,49 @@ impl DnsResolution {
 }
 
 /// R292：可注入 DNS 解析器（Android 侧用底层非 VPN 物理 DNS 实现）。
+///
+/// 解析失败返回 `relay_egress_blocked`（VPN 假 DNS/无物理 DNS/超时）或 DNS
+/// 原因；绝不回退到 `198.18.0.0/16` 假 DNS。
 pub trait RelayDnsResolver: Send + Sync + Debug {
-    fn resolve(&self, host: &str, port: u16) -> Result<DnsResolution, String>;
+    fn resolve<'a>(
+        &'a self,
+        host: &'a str,
+        port: u16,
+    ) -> Pin<Box<dyn Future<Output = Result<DnsResolution, String>> + Send + 'a>>;
+
+    /// 当前允许的底层非 VPN 物理 DNS 服务器（供 endpoint 自建 TXT 查询使用）。
+    fn physical_dns_servers(&self) -> Vec<IpAddr> {
+        Vec::new()
+    }
 }
 
 static PROTECTOR: RwLock<Option<Arc<dyn EgressProtector>>> = RwLock::new(None);
 static BINDER: RwLock<Option<Arc<dyn NetworkBinder>>> = RwLock::new(None);
 static DNS_RESOLVER: RwLock<Option<Arc<dyn RelayDnsResolver>>> = RwLock::new(None);
+/// R292：按主机记录最近一次 DNS/出口保护失败原因（供诊断补全 `relay_egress_blocked`）。
+static LAST_DNS_ERRORS: RwLock<Option<HashMap<String, String>>> = RwLock::new(None);
+
+fn record_dns_failure(host: &str, reason: &str) {
+    if let Ok(mut guard) = LAST_DNS_ERRORS.write() {
+        let map = guard.get_or_insert_with(HashMap::new);
+        map.insert(host.to_ascii_lowercase(), reason.to_string());
+    }
+    nexus_fabric::diag::emit(
+        "relay.egress_blocked",
+        nexus_fabric::diag::json!({
+            "host": host,
+            "reason": reason,
+        }),
+    );
+}
+
+/// R292：查询某主机最近一次 DNS/出口失败原因（无则 None）。
+pub fn last_dns_error_for(host: &str) -> Option<String> {
+    LAST_DNS_ERRORS
+        .read()
+        .ok()
+        .and_then(|g| g.as_ref().and_then(|m| m.get(&host.to_ascii_lowercase()).cloned()))
+}
 
 pub fn set_global_protector(protector: Option<Arc<dyn EgressProtector>>) {
     *PROTECTOR.write().unwrap_or_else(|e| e.into_inner()) = protector;
@@ -92,8 +131,186 @@ fn global_protector() -> Option<Arc<dyn EgressProtector>> {
 fn global_binder() -> Option<Arc<dyn NetworkBinder>> {
     BINDER.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
-fn global_dns_resolver() -> Option<Arc<dyn RelayDnsResolver>> {
+pub fn global_dns_resolver() -> Option<Arc<dyn RelayDnsResolver>> {
     DNS_RESOLVER.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// R292：把注入的 Nexus DNS 解析器接成 iroh endpoint 的 `DnsResolver`，使中继拨号
+/// （RelayActor → ClientBuilder）与 discovery/地址解析都走同一来源，不再用系统
+/// active-network（Android 上可能是 VPN 假 DNS）。
+#[cfg(not(target_arch = "wasm32"))]
+pub fn iroh_dns_resolver() -> Option<iroh::dns::DnsResolver> {
+    global_dns_resolver().map(|resolver| {
+        iroh::dns::DnsResolver::custom(EgressIrohResolver { resolver })
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+struct EgressIrohResolver {
+    resolver: Arc<dyn RelayDnsResolver>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn dns_resolve_error(reason: String) -> iroh::dns::DnsError {
+    n0_error::e!(
+        iroh::dns::DnsError::Resolve,
+        n0_error::AnyError::from_display(reason)
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl iroh::dns::Resolver for EgressIrohResolver {
+    fn lookup_ipv4(&self, host: String) -> BoxFuture<Result<iroh::dns::BoxIter<Ipv4Addr>, iroh::dns::DnsError>> {
+        let resolver = self.resolver.clone();
+        Box::pin(async move {
+            let resolution = match resolver.resolve(&host, 53).await {
+                Ok(resolution) => resolution,
+                Err(reason) => {
+                    record_dns_failure(&host, &reason);
+                    return Err(dns_resolve_error(reason));
+                }
+            };
+            let label = resolution.label();
+            let addrs: Vec<Ipv4Addr> = resolution
+                .addrs
+                .into_iter()
+                .filter_map(|ip| match ip {
+                    IpAddr::V4(ip) => Some(ip),
+                    IpAddr::V6(_) => None,
+                })
+                .collect();
+            if addrs.is_empty() {
+                return Err(dns_resolve_error(format!(
+                    "DNS 解析没有 IPv4 结果：{label}"
+                )));
+            }
+            Ok(Box::new(addrs.into_iter()) as iroh::dns::BoxIter<Ipv4Addr>)
+        })
+    }
+
+    fn lookup_ipv6(&self, host: String) -> BoxFuture<Result<iroh::dns::BoxIter<Ipv6Addr>, iroh::dns::DnsError>> {
+        let resolver = self.resolver.clone();
+        Box::pin(async move {
+            let resolution = match resolver.resolve(&host, 53).await {
+                Ok(resolution) => resolution,
+                Err(reason) => {
+                    record_dns_failure(&host, &reason);
+                    return Err(dns_resolve_error(reason));
+                }
+            };
+            let label = resolution.label();
+            let addrs: Vec<Ipv6Addr> = resolution
+                .addrs
+                .into_iter()
+                .filter_map(|ip| match ip {
+                    IpAddr::V6(ip) => Some(ip),
+                    IpAddr::V4(_) => None,
+                })
+                .collect();
+            if addrs.is_empty() {
+                return Err(dns_resolve_error(format!(
+                    "DNS 解析没有 IPv6 结果：{label}"
+                )));
+            }
+            Ok(Box::new(addrs.into_iter()) as iroh::dns::BoxIter<Ipv6Addr>)
+        })
+    }
+
+    fn lookup_txt(
+        &self,
+        host: String,
+    ) -> BoxFuture<Result<iroh::dns::BoxIter<iroh::dns::TxtRecordData>, iroh::dns::DnsError>> {
+        let servers: Vec<IpAddr> = self
+            .resolver
+            .physical_dns_servers()
+            .into_iter()
+            .filter(|ip| !is_vpn_fake_dns(*ip))
+            .collect();
+        Box::pin(async move {
+            if servers.is_empty() {
+                return Err(dns_resolve_error(
+                    "relay_egress_blocked: 没有可用的底层非 VPN 物理 DNS（拒绝 TXT 查询假 DNS）".into(),
+                ));
+            }
+            let mut builder = iroh::dns::DnsResolver::builder().disable_fallback();
+            for ip in servers {
+                builder = builder.add_nameserver_config(iroh::dns::NameserverConfig::udp(ip));
+            }
+            let resolver = builder.build();
+            let records = resolver
+                .lookup_txt(host, iroh::dns::DNS_TIMEOUT)
+                .await
+                .map_err(|e| dns_resolve_error(format!("DNS TXT 解析失败：{e}")))?;
+            let records: Vec<_> = records.collect();
+            Ok(Box::new(records.into_iter()) as iroh::dns::BoxIter<iroh::dns::TxtRecordData>)
+        })
+    }
+
+    fn clear_cache(&self) {}
+
+    fn reset(&self) -> Box<dyn iroh::dns::Resolver> {
+        Box::new(EgressIrohResolver { resolver: self.resolver.clone() })
+    }
+}
+
+/// R292：用底层物理 DNS 服务器执行真实解析（C 层不逐 socket protect，仅依赖
+/// self-disallowed UID 且目标只可能是物理 DNS）。
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn resolve_with_physical_dns(
+    host: &str,
+    nameservers: &[IpAddr],
+) -> Result<Vec<IpAddr>, String> {
+    let servers: Vec<IpAddr> = nameservers
+        .iter()
+        .copied()
+        .filter(|ip| !is_vpn_fake_dns(*ip))
+        .collect();
+    if servers.is_empty() {
+        return Err("relay_egress_blocked: 没有可用的底层物理 DNS".into());
+    }
+    let mut builder = iroh::dns::DnsResolver::builder().disable_fallback();
+    for ip in &servers {
+        builder = builder.add_nameserver_config(iroh::dns::NameserverConfig::udp(*ip));
+    }
+    let resolver = builder.build();
+    let timeout = iroh::dns::DNS_TIMEOUT;
+    let (v4, v6) = tokio::join!(
+        resolver.lookup_ipv4(host, timeout),
+        resolver.lookup_ipv6(host, timeout)
+    );
+    let mut addrs = Vec::new();
+    if let Ok(list) = v4 {
+        addrs.extend(list);
+    }
+    if let Ok(list) = v6 {
+        addrs.extend(list);
+    }
+    if addrs.is_empty() {
+        let reason = format!("relay_egress_blocked: 物理 DNS {servers:?} 无法解析 {host}");
+        record_dns_failure(host, &reason);
+        return Err(reason);
+    }
+    Ok(addrs)
+}
+
+/// R292：构造 vendored iroh 中继拨号 socket 保护/绑定钩子。钩子每次拨号动态读取
+/// 全局 protector/binder；未安装时放行（桌面行为），安装后失败即 fail-closed。
+#[cfg(not(target_arch = "wasm32"))]
+pub fn relay_dial_socket_hook() -> iroh::endpoint::RelayDialSocketHook {
+    iroh::endpoint::RelayDialSocketHook::new(|handle| {
+        if handle < 0 || handle > i32::MAX as i64 {
+            return Err(format!("relay_egress_blocked: 无法识别的 socket fd {handle}"));
+        }
+        let protector = global_protector();
+        let binder = global_binder();
+        if protector.is_none() && binder.is_none() {
+            return Ok(());
+        }
+        authorize_socket(protector.as_deref(), binder.as_deref(), handle as i32)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    })
 }
 
 /// `relay_egress_blocked` 统一错误：保护失败/无底层网络/无可用物理 DNS 时 fail-closed。
@@ -102,16 +319,20 @@ pub fn egress_blocked(reason: impl std::fmt::Display) -> io::Error {
 }
 
 /// 在创建 socket 后、connect/send 前执行保护与绑定；任一失败返回 `relay_egress_blocked`，
-/// 调用方不得继续拨号。
-pub fn authorize_socket(
+/// 调用方不得继续拨号。返回实际执行的保护方式标签（供真实观测诊断）。
+pub fn authorize_socket_observed(
     protector: Option<&dyn EgressProtector>,
     binder: Option<&dyn NetworkBinder>,
     fd: i32,
-) -> io::Result<Option<NetworkHandle>> {
+) -> io::Result<(Option<NetworkHandle>, &'static str)> {
     let mut handle = None;
+    let mut mode = "unknown";
     if let Some(binder) = binder {
         match binder.bind_socket(fd) {
-            ProtectOutcome::Protected(h) => handle = Some(h),
+            ProtectOutcome::Protected(h) => {
+                handle = Some(h);
+                mode = "underlying-network-bind";
+            }
             ProtectOutcome::ProtectFailed(reason) => {
                 return Err(egress_blocked(format!("底层网络绑定失败：{reason}")));
             }
@@ -122,7 +343,10 @@ pub fn authorize_socket(
     }
     if let Some(protector) = protector {
         match protector.protect_socket(fd) {
-            ProtectOutcome::Protected(h) => handle = Some(h),
+            ProtectOutcome::Protected(h) => {
+                handle = Some(h);
+                mode = "vpn-protect";
+            }
             ProtectOutcome::ProtectFailed(reason) => {
                 return Err(egress_blocked(format!("socket 保护失败：{reason}")));
             }
@@ -131,7 +355,16 @@ pub fn authorize_socket(
             }
         }
     }
-    Ok(handle)
+    Ok((handle, mode))
+}
+
+/// 兼容入口：详见 [`authorize_socket_observed`]。
+pub fn authorize_socket(
+    protector: Option<&dyn EgressProtector>,
+    binder: Option<&dyn NetworkBinder>,
+    fd: i32,
+) -> io::Result<Option<NetworkHandle>> {
+    authorize_socket_observed(protector, binder, fd).map(|(handle, _)| handle)
 }
 
 /// 可注入的“先保护、再拨号”helper：保护失败时不调用 `dial`（拨号计数保持 0），
@@ -338,7 +571,17 @@ pub async fn resolve_host_addrs(host: &str, port: u16) -> io::Result<(Vec<Socket
         ));
     }
     if let Some(resolver) = global_dns_resolver() {
-        let res = resolver.resolve(host, port).map_err(egress_blocked)?;
+        let res = resolver
+            .resolve(host, port)
+            .await
+            .map_err(|reason| {
+                record_dns_failure(host, &reason);
+                if reason.contains("relay_egress_blocked") {
+                    io::Error::new(io::ErrorKind::PermissionDenied, reason)
+                } else {
+                    egress_blocked(reason)
+                }
+            })?;
         let addrs = res.addrs.iter().map(|ip| SocketAddr::new(*ip, port)).collect();
         return Ok((addrs, res));
     }
@@ -360,19 +603,31 @@ pub async fn resolve_host_addrs(host: &str, port: u16) -> io::Result<(Vec<Socket
     ))
 }
 
-/// 创建一个受保护的 TCP socket、绑定底层网络（若配置）后 connect；保护失败不拨号。
-async fn connect_socket(addr: SocketAddr) -> io::Result<TcpSocket> {
+async fn connect_socket_observed(addr: SocketAddr) -> io::Result<(TcpSocket, &'static str)> {
     let socket = if addr.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
     let protector = global_protector();
     let binder = global_binder();
-    authorize_socket(protector.as_deref(), binder.as_deref(), std::os::fd::AsRawFd::as_raw_fd(&socket))?;
-    Ok(socket)
+    let (_, mode) = authorize_socket_observed(
+        protector.as_deref(),
+        binder.as_deref(),
+        std::os::fd::AsRawFd::as_raw_fd(&socket),
+    )?;
+    Ok((socket, mode))
+}
+
+/// 连接已解析地址；保护/绑定失败立即返回 `relay_egress_blocked`，不执行 connect。
+/// 返回实际观测到的 socket 保护方式标签。
+pub async fn connect_addr_observed(
+    addr: SocketAddr,
+) -> io::Result<(tokio::net::TcpStream, &'static str)> {
+    let (socket, mode) = connect_socket_observed(addr).await?;
+    let stream = socket.connect(addr).await?;
+    Ok((stream, mode))
 }
 
 /// 连接已解析地址；保护/绑定失败立即返回 `relay_egress_blocked`，不执行 connect。
 pub async fn connect_addr(addr: SocketAddr) -> io::Result<tokio::net::TcpStream> {
-    let socket = connect_socket(addr).await?;
-    socket.connect(addr).await
+    connect_addr_observed(addr).await.map(|(stream, _)| stream)
 }
 
 /// 出口保护/解析的统一拨号入口，返回实际使用的目标地址与解析来源。
@@ -411,6 +666,8 @@ pub fn emit_relay_egress(
     proxy_configured: bool,
     socket_bypass: &str,
 ) {
+    // S4：socket_bypass 只填本次拨号实际观测到的保护方式（未观测/未执行时为 unknown）；
+    // TUN 是否被进入无法从用户态可靠观测，按时诚实标 unknown，不硬编码 false。
     nexus_fabric::diag::emit(
         "relay.egress",
         nexus_fabric::diag::json!({
@@ -421,7 +678,7 @@ pub fn emit_relay_egress(
             "dns_server": resolution.dns_server.map(|ip| ip.to_string()).unwrap_or_else(|| "-".into()),
             "egress": egress_kind(proxy_configured),
             "socket_bypass": socket_bypass,
-            "tun_entered": false,
+            "tun_entered": "unknown",
         }),
     );
 }

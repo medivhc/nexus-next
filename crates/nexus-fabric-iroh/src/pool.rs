@@ -57,7 +57,6 @@ pub async fn probe_relay(url: &str, seeds: [[u8; 32]; 2], extra_roots: &[rustls_
     let scheme = url.scheme().to_string();
     let step_timeout = egress_proxy::probe_timeout(proxy, PROBE_STEP_TIMEOUT);
     let started = Instant::now();
-    let egress_marker = if egress_guard::egress_protection_installed() { "vpn-protect" } else { "self-disallowed" };
     if let Some(proxy) = proxy {
         let tcp_started = Instant::now();
         let resolution = egress_guard::DnsResolution { addrs: Vec::new(), resolver_source: "proxy", dns_server: None };
@@ -70,16 +69,16 @@ pub async fn probe_relay(url: &str, seeds: [[u8; 32]; 2], extra_roots: &[rustls_
                     started,
                     format!("{host}:{port} dns_ms=- resolver_source=proxy dns_server=- tcp_ms={tcp_ms} relay_scheme={scheme} via_caddy_hint=false"),
                 ));
-                egress_guard::emit_relay_egress(url.as_str(), &host, port, &resolution, true, egress_marker);
+                egress_guard::emit_relay_egress(url.as_str(), &host, port, &resolution, true, "unknown");
             }
             Ok(Err(e)) => {
                 steps.push(step("tcp", false, started, format!("{host}:{port} dns_ms=- resolver_source=proxy dns_server=- tcp_ms=- relay_scheme={scheme}：{e}")));
-                egress_guard::emit_relay_egress(url.as_str(), &host, port, &resolution, true, egress_marker);
+                egress_guard::emit_relay_egress(url.as_str(), &host, port, &resolution, true, "unknown");
                 return finish_probe(&url, steps, false, None);
             }
             Err(_) => {
                 steps.push(step("tcp", false, started, format!("{host}:{port} dns_ms=- resolver_source=proxy dns_server=- tcp_ms=- relay_scheme={scheme}：超时（黑洞或被丢弃）")));
-                egress_guard::emit_relay_egress(url.as_str(), &host, port, &resolution, true, egress_marker);
+                egress_guard::emit_relay_egress(url.as_str(), &host, port, &resolution, true, "unknown");
                 return finish_probe(&url, steps, false, None);
             }
         }
@@ -89,13 +88,14 @@ pub async fn probe_relay(url: &str, seeds: [[u8; 32]; 2], extra_roots: &[rustls_
         match resolved {
             Ok(Ok((addrs, resolution))) => {
                 let dns_ms = dns_started.elapsed().as_millis();
-                egress_guard::emit_relay_egress(url.as_str(), &host, port, &resolution, false, egress_marker);
                 let tcp_started = Instant::now();
                 let mut last_err: Option<String> = None;
                 let mut ok = false;
+                let mut bypass_observation = "unknown";
                 for addr in addrs {
-                    match tokio::time::timeout(step_timeout, egress_guard::connect_addr(addr)).await {
-                        Ok(Ok(_)) => {
+                    match tokio::time::timeout(step_timeout, egress_guard::connect_addr_observed(addr)).await {
+                        Ok(Ok((_, mode))) => {
+                            bypass_observation = mode;
                             ok = true;
                             break;
                         }
@@ -125,6 +125,7 @@ pub async fn probe_relay(url: &str, seeds: [[u8; 32]; 2], extra_roots: &[rustls_
                     resolution.resolver_source,
                     fmt_dns_server(resolution.dns_server)
                 );
+                egress_guard::emit_relay_egress(url.as_str(), &host, port, &resolution, false, bypass_observation);
                 if ok {
                     steps.push(step("tcp", true, started, detail_base));
                 } else {

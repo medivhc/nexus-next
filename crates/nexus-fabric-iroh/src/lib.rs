@@ -434,6 +434,15 @@ impl IrohTransport {
         #[cfg(not(target_arch = "wasm32"))]
         alpns.push(transit::TRANSIT_ALPN.to_vec());
         builder = builder.secret_key(SecretKey::from_bytes(&seed)).alpns(alpns);
+        // R292：中继拨号/地址解析不走 Android active-network 假 DNS；socket 保护/绑定由
+        // vendor iroh-relay 的拨号钩子执行，失败 fail-closed。
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(resolver) = egress_guard::iroh_dns_resolver() {
+                builder = builder.dns_resolver(resolver);
+            }
+            builder = builder.relay_dial_socket_hook(egress_guard::relay_dial_socket_hook());
+        }
         #[cfg(not(target_arch = "wasm32"))]
         let transit = transit::Transit::new();
         #[cfg(not(target_arch = "wasm32"))]
@@ -1534,7 +1543,15 @@ impl Transport for IrohTransport {
             } else if status.is_some_and(|s| s.is_connected()) && degraded.contains_key(&url) {
                 degraded.get(&url).cloned()
             } else {
-                status.and_then(|s| s.last_error().map(|e| format!("{e:#}")))
+                status.and_then(|s| s.last_error().map(|e| {
+                    let mut text = format!("{e:#}");
+                    if text.contains("Failed to resolve") || text.contains("Resolve failed") {
+                        if let Some(reason) = url.host_str().and_then(egress_guard::last_dns_error_for) {
+                            text.push_str(&format!("（{reason}）"));
+                        }
+                    }
+                    text
+                }))
             };
             out.push(nexus_fabric::RelayRuntime {
                 url: url.to_string(),

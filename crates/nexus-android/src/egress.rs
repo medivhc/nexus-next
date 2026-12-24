@@ -9,6 +9,9 @@ pub use nexus_fabric_iroh::egress_guard::{
     plan_relay_dns, DnsFacts, DnsPlan, DnsResolution, EgressProtector, NetworkBinder, NetworkHandle,
     ProtectOutcome, RelayDnsResolver, RelayIpCache,
 };
+use std::future::Future;
+use std::net::IpAddr;
+use std::pin::Pin;
 
 /// 自身 UID 是否在所有 capture 模式/受管策略/代理引擎下始终排除（R292 不变量）。
 /// 静态契约：Java `NexusVpnService.applyDisallowedApps` 无条件 `addDisallowedApplication(self)`，
@@ -39,19 +42,32 @@ pub fn resolve_plan_from_facts(facts: &DnsFacts) -> DnsPlan {
 pub struct FakeAndroidDnsFacts(pub DnsFacts);
 
 impl RelayDnsResolver for FakeAndroidDnsFacts {
-    fn resolve(&self, _host: &str, _port: u16) -> Result<DnsResolution, String> {
-        plan_relay_dns(&self.0).ensure_allowed()
+    fn resolve<'a>(
+        &'a self,
+        _host: &'a str,
+        _port: u16,
+    ) -> Pin<Box<dyn Future<Output = Result<DnsResolution, String>> + Send + 'a>> {
+        let facts = self.0.clone();
+        Box::pin(async move { plan_relay_dns(&facts).ensure_allowed() })
+    }
+
+    fn physical_dns_servers(&self) -> Vec<IpAddr> {
+        self.0
+            .physical_dns
+            .iter()
+            .copied()
+            .filter(|ip| !is_vpn_fake_dns(*ip))
+            .collect()
     }
 }
 
 /// R292 真机 JNI 保护适配器：`VpnService.protect(fd)` 作为 socket 级第一/第二层兜底；
 /// 失败返回 ProtectFailed，由传输层 fail-closed 不拨号。只在 target_os=android 编译。
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", test))]
 pub mod android_jni {
     use super::{EgressProtector, NetworkBinder, NetworkHandle, ProtectOutcome};
     use jni::objects::{GlobalRef, JObject, JValue};
     use jni::JavaVM;
-    use std::sync::OnceLock;
 
     pub struct AndroidJniProtector {
         vm: JavaVM,
@@ -109,14 +125,315 @@ pub mod android_jni {
         }
     }
 
+    /// Android 生产 DNS 解析器（R292）：通过 JNI 读取 `ConnectivityManager` 中
+    /// `NET_CAPABILITY_NOT_VPN` 网络的 `LinkProperties.getDnsServers()` 作为物理 DNS，
+    /// 拒绝 `198.18.0.0/16` 与 VPN active DNS；缓存 ≤300s 物理网络解析结果；查询只发往
+    /// 物理 DNS（socket 不逐包 protect，依赖 self-disallowed UID 不进入 TUN）。
+    pub struct AndroidJniDnsResolver {
+        vm: JavaVM,
+        service: GlobalRef,
+        cache: std::sync::Mutex<super::RelayIpCache>,
+        last_servers: std::sync::Mutex<Vec<std::net::IpAddr>>,
+    }
+
+    impl std::fmt::Debug for AndroidJniDnsResolver {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("AndroidJniDnsResolver")
+        }
+    }
+
+    impl AndroidJniDnsResolver {
+        pub fn new(env: &mut jni::JNIEnv, service: &JObject) -> jni::errors::Result<Self> {
+            let vm = env.get_java_vm()?;
+            let service = env.new_global_ref(service)?;
+            Ok(Self {
+                vm,
+                service,
+                cache: std::sync::Mutex::new(super::RelayIpCache::default()),
+                last_servers: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        fn has_capability(env: &mut jni::JNIEnv, caps: &JObject, capability: i32) -> bool {
+            env.call_method(
+                caps,
+                "hasCapability",
+                "(I)Z",
+                &[jni::objects::JValue::Int(capability)],
+            )
+            .and_then(|v| v.z())
+            .unwrap_or(false)
+        }
+
+        fn read_dns_servers(
+            env: &mut jni::JNIEnv,
+            manager: &JObject,
+            network: &JObject,
+        ) -> Vec<std::net::IpAddr> {
+            use jni::objects::{JObject, JString, JValue};
+            let Ok(lp_val) = env.call_method(
+                manager,
+                "getLinkProperties",
+                "(Landroid/net/Network;)Landroid/net/LinkProperties;",
+                &[JValue::Object(network)],
+            ) else {
+                return Vec::new();
+            };
+            let Ok(lp) = lp_val.l() else { return Vec::new() };
+            if lp.is_null() {
+                return Vec::new();
+            }
+            let Ok(list_val) = env.call_method(&lp, "getDnsServers", "()Ljava/util/List;", &[]) else {
+                return Vec::new();
+            };
+            let Ok(list) = list_val.l() else { return Vec::new() };
+            if list.is_null() {
+                return Vec::new();
+            }
+            let Ok(len_val) = env.call_method(&list, "size", "()I", &[]) else {
+                return Vec::new();
+            };
+            let len = len_val.i().unwrap_or(0).max(0);
+            let mut out = Vec::new();
+            for i in 0..len {
+                let Ok(item_val) = env.call_method(
+                    &list,
+                    "get",
+                    "(I)Ljava/lang/Object;",
+                    &[JValue::Int(i)],
+                ) else {
+                    continue;
+                };
+                let Ok(addr) = item_val.l() else { continue };
+                if addr.is_null() {
+                    continue;
+                }
+                let Ok(host_val) = env.call_method(&addr, "getHostAddress", "()Ljava/lang/String;", &[]) else {
+                    continue;
+                };
+                let Ok(host_obj) = host_val.l() else { continue };
+                let obj: JObject = host_obj;
+                let host_string = JString::from(obj);
+                let Ok(host) = env.get_string(&host_string) else { continue };
+                let host: String = host.into();
+                let host = host.split('%').next().unwrap_or(&host).trim().trim_matches(['[', ']']);
+                if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+                    if !super::is_vpn_fake_dns(ip) {
+                        out.push(ip);
+                    }
+                }
+            }
+            out
+        }
+
+        fn read_facts(&self, host: &str) -> super::DnsFacts {
+            use jni::objects::{JObject, JObjectArray, JValue};
+            let trimmed = host.trim().trim_matches(['[', ']']);
+            let literal = trimmed.parse::<std::net::IpAddr>().ok();
+            let mut facts = super::DnsFacts {
+                host_is_ip_literal: literal.is_some(),
+                literal_ip: literal,
+                vpn_running: true,
+                ..Default::default()
+            };
+            let Ok(mut env) = self.vm.attach_current_thread() else {
+                return facts;
+            };
+            let Ok(key) = env.new_string("connectivity") else { return facts };
+            let key_obj: JObject = key.into();
+            let Ok(manager_val) = env.call_method(
+                self.service.as_obj(),
+                "getSystemService",
+                "(Ljava/lang/String;)Ljava/lang/Object;",
+                &[JValue::Object(&key_obj)],
+            ) else {
+                return facts;
+            };
+            let Ok(manager) = manager_val.l() else { return facts };
+            if manager.is_null() {
+                return facts;
+            }
+            // active network：区分 VPN 与底层非 VPN；active 的 DNS 单独记录为可能假 DNS。
+            if let Ok(active_val) = env.call_method(
+                &manager,
+                "getActiveNetwork",
+                "()Landroid/net/Network;",
+                &[],
+            ) {
+                if let Ok(active) = active_val.l() {
+                    if !active.is_null() {
+                        let dns = Self::read_dns_servers(&mut env, &manager, &active);
+                        if let Ok(caps_val) = env.call_method(
+                            &manager,
+                            "getNetworkCapabilities",
+                            "(Landroid/net/Network;)Landroid/net/NetworkCapabilities;",
+                            &[JValue::Object(&active)],
+                        ) {
+                            if let Ok(caps) = caps_val.l() {
+                                if !caps.is_null() {
+                                    if Self::has_capability(&mut env, &caps, 15 /* NOT_VPN */) {
+                                        facts.physical_dns.extend(dns.iter().copied());
+                                        facts.vpn_running = false;
+                                    } else {
+                                        facts.active_dns.extend(dns.iter().copied());
+                                        facts.vpn_running = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // 枚举全部网络：读取所有满足 INTERNET + NET_CAPABILITY_NOT_VPN 的物理 DNS。
+            if let Ok(nets_val) = env.call_method(
+                &manager,
+                "getAllNetworks",
+                "()[Landroid/net/Network;",
+                &[],
+            ) {
+                if let Ok(nets_obj) = nets_val.l() {
+                    let nets = JObjectArray::from(nets_obj);
+                    let n = env.get_array_length(&nets).unwrap_or(0).max(0);
+                    for i in 0..n {
+                        let Ok(net) = env.get_object_array_element(&nets, i) else { continue };
+                        if net.is_null() {
+                            continue;
+                        }
+                        let Ok(caps_val) = env.call_method(
+                            &manager,
+                            "getNetworkCapabilities",
+                            "(Landroid/net/Network;)Landroid/net/NetworkCapabilities;",
+                            &[JValue::Object(&net)],
+                        ) else {
+                            continue;
+                        };
+                        let Ok(caps) = caps_val.l() else { continue };
+                        if caps.is_null() {
+                            continue;
+                        }
+                        if Self::has_capability(&mut env, &caps, 12 /* INTERNET */)
+                            && Self::has_capability(&mut env, &caps, 15 /* NOT_VPN */)
+                        {
+                            facts.physical_dns.extend(Self::read_dns_servers(&mut env, &manager, &net));
+                        }
+                    }
+                }
+            }
+            facts.physical_dns.retain(|ip| !super::is_vpn_fake_dns(*ip));
+            facts.physical_dns.sort();
+            facts.physical_dns.dedup();
+            facts.active_dns.sort();
+            facts.active_dns.dedup();
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            // 物理 DNS 变化（切网/代理变更）立即清空非 VPN IP 缓存。
+            if let Ok(mut last) = self.last_servers.lock() {
+                if *last != facts.physical_dns {
+                    *last = facts.physical_dns.clone();
+                    if let Ok(mut cache) = self.cache.lock() {
+                        cache.invalidate_all();
+                    }
+                }
+            }
+            if let Ok(cache) = self.cache.lock() {
+                if let Some(entry) = cache.get(host, now_ms) {
+                    facts.cached_ip = Some(entry.ip);
+                    facts.cached_age_ms = Some(now_ms.saturating_sub(entry.stored_at_ms));
+                }
+            }
+            facts
+        }
+    }
+
+    impl super::RelayDnsResolver for AndroidJniDnsResolver {
+        fn resolve<'a>(
+            &'a self,
+            host: &'a str,
+            _port: u16,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<super::DnsResolution, String>> + Send + 'a>,
+        > {
+            let host = host.to_string();
+            Box::pin(async move {
+                let facts = self.read_facts(&host);
+                if facts.literal_ip.is_some() {
+                    let plan = super::plan_relay_dns(&facts);
+                    return plan.ensure_allowed();
+                }
+                if let Some(ip) = facts.cached_ip {
+                    if !super::is_vpn_fake_dns(ip) {
+                        return Ok(super::DnsResolution {
+                            addrs: vec![ip],
+                            resolver_source: "cached-ip",
+                            dns_server: None,
+                        });
+                    }
+                }
+                // 只依据物理 DNS 规划；无物理 DNS 或仅假 DNS 时 fail-closed。
+                let mut plan_facts = facts.clone();
+                plan_facts.cached_ip = None;
+                plan_facts.physical_dns_reachable = !facts.physical_dns.is_empty();
+                let plan = super::plan_relay_dns(&plan_facts);
+                if let Some(reason) = plan.blocked {
+                    return Err(format!("relay_egress_blocked: {reason}"));
+                }
+                if let Some(ip) = plan.target_ip {
+                    return Ok(super::DnsResolution {
+                        addrs: vec![ip],
+                        resolver_source: plan.resolver_source,
+                        dns_server: plan.dns_server,
+                    });
+                }
+                let servers = facts.physical_dns;
+                match nexus_fabric_iroh::egress_guard::resolve_with_physical_dns(&host, &servers).await {
+                    Ok(addrs) => {
+                        let first = addrs[0];
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0);
+                        if let Ok(mut cache) = self.cache.lock() {
+                            cache.insert(&host, first, "underlying-dns", now_ms);
+                        }
+                        Ok(super::DnsResolution {
+                            addrs,
+                            resolver_source: "underlying-dns",
+                            dns_server: servers.first().copied(),
+                        })
+                    }
+                    Err(e) => Err(format!(
+                        "relay_egress_blocked: 物理 DNS {servers:?} 解析 {host} 失败：{e}"
+                    )),
+                }
+            })
+        }
+
+        fn physical_dns_servers(&self) -> Vec<std::net::IpAddr> {
+            let facts = self.read_facts("");
+            facts
+                .physical_dns
+                .into_iter()
+                .filter(|ip| !super::is_vpn_fake_dns(*ip))
+                .collect()
+        }
+    }
+
     static INSTALLED: std::sync::Once = std::sync::Once::new();
 
-    /// 在 nativeStart 中安装一次；安装后所有中继/proxy/探针 socket 均在 connect 前 protect。
+    /// 在 nativeStart 中安装一次；安装后中继拨号/proxy/探针 socket 均在 connect 前
+    /// protect，且中继 DNS 解析只走非 VPN 物理网络 DNS。
     pub fn install(env: &mut jni::JNIEnv, service: &JObject) {
         INSTALLED.call_once(|| {
             if let Ok(protector) = AndroidJniProtector::new(env, service) {
                 nexus_fabric_iroh::egress_guard::set_global_protector(Some(
                     std::sync::Arc::new(protector),
+                ));
+            }
+            if let Ok(resolver) = AndroidJniDnsResolver::new(env, service) {
+                nexus_fabric_iroh::egress_guard::set_global_dns_resolver(Some(
+                    std::sync::Arc::new(resolver),
                 ));
             }
         });

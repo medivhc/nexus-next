@@ -163,6 +163,9 @@ pub(crate) struct Options {
     /// The configuration for the different transports.
     pub(crate) transports: Vec<TransportConfig>,
 
+    /// NEXUS: R292 中继拨号 socket 保护/绑定钩子。
+    pub(crate) relay_dial_socket_hook: Option<crate::endpoint::RelayDialSocketHook>,
+
     /// Secret key for this endpoint.
     pub(crate) secret_key: SecretKey,
 
@@ -895,6 +898,7 @@ impl EndpointInner {
             address_lookup_user_data,
             #[cfg(not(wasm_browser))]
             dns_resolver,
+            relay_dial_socket_hook,
             proxy_url,
             server_config,
             tls_config,
@@ -942,6 +946,7 @@ impl EndpointInner {
             secret_key: secret_key.clone(),
             #[cfg(not(wasm_browser))]
             dns_resolver: dns_resolver.clone(),
+            relay_dial_socket_hook,
             proxy_url: proxy_url.clone(),
             ipv6_reported: ipv6_reported.clone(),
             tls_config: tls_config.clone(),
@@ -2245,6 +2250,7 @@ mod tests {
             ],
             secret_key,
             proxy_url: None,
+            relay_dial_socket_hook: None,
             dns_resolver: DnsResolver::new(),
             server_config,
             tls_config: CaTlsConfig::default()
@@ -2664,6 +2670,7 @@ mod tests {
             secret_key: secret_key.clone(),
             address_lookup_user_data: None,
             dns_resolver,
+            relay_dial_socket_hook: None,
             proxy_url: None,
             server_config,
             tls_config: CaTlsConfig::default()

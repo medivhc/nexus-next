@@ -215,6 +215,7 @@ struct RelayConnectionOptions {
     secret_key: SecretKey,
     #[cfg(not(wasm_browser))]
     dns_resolver: DnsResolver,
+    relay_dial_socket_hook: Option<crate::endpoint::RelayDialSocketHook>,
     proxy_url: Option<Url>,
     prefer_ipv6: Arc<AtomicBool>,
     tls_config: rustls::ClientConfig,
@@ -308,6 +309,7 @@ impl ActiveRelayActor {
             secret_key,
             #[cfg(not(wasm_browser))]
             dns_resolver,
+            relay_dial_socket_hook,
             proxy_url,
             prefer_ipv6,
             tls_config,
@@ -328,6 +330,11 @@ impl ActiveRelayActor {
 
         if let Some(token) = auth_token {
             builder = builder.auth_token(token);
+        }
+        if let Some(hook) = relay_dial_socket_hook {
+            builder = builder.dial_socket_hook(iroh_relay::client::DialSocketHook::new(move |handle| {
+                hook.authorize(handle)
+            }));
         }
         builder
     }
@@ -977,6 +984,8 @@ pub(crate) struct Config {
     pub secret_key: SecretKey,
     #[cfg(not(wasm_browser))]
     pub dns_resolver: DnsResolver,
+    /// NEXUS: R292 中继拨号 socket 保护/绑定钩子。
+    pub relay_dial_socket_hook: Option<crate::endpoint::RelayDialSocketHook>,
     /// Proxy
     pub proxy_url: Option<Url>,
     /// If the last net_report report, reports IPv6 to be available.
@@ -1540,6 +1549,7 @@ impl RelayActor {
             secret_key: self.config.secret_key.clone(),
             #[cfg(not(wasm_browser))]
             dns_resolver: self.config.dns_resolver.clone(),
+            relay_dial_socket_hook: self.config.relay_dial_socket_hook.clone(),
             proxy_url: self.config.proxy_url.clone(),
             prefer_ipv6: self.config.ipv6_reported.clone(),
             tls_config: self.config.tls_config.clone(),
@@ -1739,6 +1749,7 @@ mod tests {
             pool_relay: Default::default(),
             secret_key: SecretKey::from_bytes(&[0u8; 32]),
             dns_resolver: DnsResolver::new(),
+            relay_dial_socket_hook: None,
             proxy_url: None,
             ipv6_reported: Arc::new(AtomicBool::new(false)),
             tls_config: CaTlsConfig::insecure_skip_verify()
@@ -1782,6 +1793,7 @@ mod tests {
             connection_opts: RelayConnectionOptions {
                 secret_key,
                 dns_resolver: DnsResolver::new(),
+                relay_dial_socket_hook: None,
                 proxy_url: None,
                 prefer_ipv6: Arc::new(AtomicBool::new(true)),
                 tls_config: CaTlsConfig::insecure_skip_verify()
@@ -2148,6 +2160,7 @@ mod tests {
             connection_opts: RelayConnectionOptions {
                 secret_key,
                 dns_resolver: DnsResolver::new(),
+                relay_dial_socket_hook: None,
                 proxy_url: None,
                 prefer_ipv6: Arc::new(AtomicBool::new(true)),
                 tls_config: CaTlsConfig::insecure_skip_verify()
