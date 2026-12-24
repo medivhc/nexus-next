@@ -14,6 +14,34 @@ use nexus_core_proto::authz::PrincipalRef;
 const KEY_JOBS: &str = "jobs-v1";
 const MAX_STORED_JOBS: usize = 1024;
 
+// Reserve space for the postcard vector length, enum tags and peer envelope
+// (minor + body length). Both local CtlResponse and peer Response fit.
+const JOB_LIST_ENVELOPE_RESERVE: usize = 64;
+
+fn bounded_job_list<'a>(
+    jobs: impl Iterator<Item = &'a Job>,
+    owner: Option<&str>,
+    capability: Option<&str>,
+) -> Result<Vec<Job>, WireError> {
+    let mut remaining = nexus_wire::MAX_FRAME - JOB_LIST_ENVELOPE_RESERVE;
+    let mut matches = Vec::new();
+    for job in jobs
+        .filter(|j| owner.is_none_or(|o| j.owner == o))
+        .filter(|j| capability.is_none_or(|c| j.capability == c))
+    {
+        // Count serialized bytes without allocating input/result copies.
+        let size = postcard::experimental::serialized_size(job)
+            .map_err(|_| job_err(ErrorCode::Internal, "任务列表编码失败"))?;
+        remaining = remaining.checked_sub(size).ok_or_else(|| {
+            job_err(ErrorCode::InvalidState, "任务列表超过单帧上限；请按能力筛选，或按任务编号查询")
+        })?;
+        matches.push(job);
+    }
+    matches.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+    Ok(matches.into_iter().cloned().collect())
+}
+
+
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct JobStore {
     jobs: BTreeMap<String, Job>,
@@ -367,15 +395,7 @@ impl<T: Transport, S: System> Node<T, S> {
     fn job_list_inner(&self, owner: Option<&str>, capability: Option<&str>) -> Result<Vec<Job>, WireError> {
         self.job_refresh_persist()?;
         let store = self.jobs.borrow();
-        let mut list: Vec<Job> = store
-            .jobs
-            .values()
-            .filter(|j| owner.is_none_or(|o| j.owner == o))
-            .filter(|j| capability.is_none_or(|c| j.capability == c))
-            .cloned()
-            .collect();
-        list.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
-        Ok(list)
+        bounded_job_list(store.jobs.values(), owner, capability)
     }
 
     fn job_claim_inner(&self, capability: &str, worker: String, lease_ms: u64) -> Result<Option<Job>, WireError> {
@@ -779,6 +799,36 @@ mod persistence_format_tests {
         assert!(principal_owner(&roster, other, &session(other, 2)).is_err());
         roster.root = agent_a.public();
         assert!(!current_owner_namespace(&old, Some(&roster)));
+    }
+
+    // covers: R261
+    #[test]
+    fn legacy_job_list_bounds_payload_after_owner_and_capability_filters() {
+        let make = |id: &str, owner: &str, capability: &str, at| {
+            Job::new(id.into(), capability.into(), owner.into(), vec![b'x'; MAX_INPUT_BYTES],
+                     None, Timestamp(at), DEFAULT_TTL_MS).unwrap()
+        };
+        let jobs = [
+            make("c", "owner-a", "echo", 2),
+            make("b", "owner-a", "echo", 1),
+            make("a", "owner-a", "echo", 1),
+            make("d", "owner-b", "other", 0),
+        ];
+        let filtered = bounded_job_list(jobs.iter(), Some("owner-a"), None).unwrap();
+        assert_eq!(filtered.iter().map(|j| j.id.as_str()).collect::<Vec<_>>(), ["a", "b", "c"]);
+        let peer = nexus_wire::ResponseEnvelope::new(&Response::Jobs(filtered.clone()));
+        assert!(postcard::to_allocvec(&peer).unwrap().len() <= nexus_wire::MAX_FRAME);
+        assert!(postcard::to_allocvec(&CtlResponse::Jobs(filtered)).unwrap().len() <= nexus_wire::MAX_FRAME);
+        assert_eq!(bounded_job_list(jobs.iter(), None, Some("other")).unwrap(), [jobs[3].clone()]);
+        assert!(bounded_job_list(jobs.iter(), Some("owner-b"), Some("echo")).unwrap().is_empty());
+        let error = bounded_job_list(jobs.iter(), None, None).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidState);
+        assert!(error.message.contains("单帧上限"));
+        let mut terminal = jobs[0].clone();
+        terminal.claim("worker".into(), Timestamp(3), DEFAULT_LEASE_MS).unwrap();
+        terminal.complete("worker", 1, vec![0; MAX_RESULT_BYTES], Timestamp(4)).unwrap();
+        let terminal_jobs = [terminal.clone(), terminal];
+        assert_eq!(bounded_job_list(terminal_jobs.iter(), None, None).unwrap_err().code, ErrorCode::InvalidState);
     }
 
     // covers: R261
