@@ -173,20 +173,64 @@ pub fn valid_discovery_url(url: &str) -> bool {
         return false;
     };
     let authority = rest.split('/').next().unwrap_or("");
-    // Keep raw-authority checks before parsing: URL parsers may normalize
-    // omitted hosts, empty ports or percent-encoded authority characters.
-    if authority.is_empty() || authority.contains(['@', '%']) || authority.ends_with(':') {
+    valid_discovery_authority(authority)
+}
+
+/// A deliberately restricted host/port grammar, not a general URL parser.
+/// Accept ASCII DNS names (including punycode), canonical IPv4 and bracketed
+/// IPv6. Reject ambiguous special-host numeric spelling before downstream
+/// HTTP clients can reinterpret it (e.g. hexadecimal, octal or short IPv4).
+fn valid_discovery_authority(authority: &str) -> bool {
+    if authority.is_empty() || authority.contains(['@', '%']) {
         return false;
     }
-    let Ok(parsed) = url::Url::parse(base) else {
-        return false;
+    let (host, port) = if let Some(ip) = authority.strip_prefix('[') {
+        let Some((ip, suffix)) = ip.split_once(']') else { return false };
+        if ip.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        let port = if suffix.is_empty() {
+            None
+        } else if let Some(port) = suffix.strip_prefix(':') {
+            Some(port)
+        } else {
+            return false;
+        };
+        (None, port)
+    } else {
+        let (host, port) = match authority.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        };
+        (Some(host), port)
     };
-    parsed.host().is_some()
-        && parsed.username().is_empty()
-        && parsed.password().is_none()
-        && parsed.query().is_none()
-        && parsed.fragment().is_none()
-        && parsed.port() != Some(0)
+    if port.is_some_and(|port| {
+        port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit())
+            || !matches!(port.parse::<u16>(), Ok(1..=u16::MAX))
+    }) {
+        return false;
+    }
+    let Some(host) = host else { return true };
+    if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return true;
+    }
+    let name = host.strip_suffix('.').unwrap_or(host);
+    if name.is_empty() || name.len() > 253 {
+        return false;
+    }
+    if name.split('.').any(|label| {
+        label.is_empty() || label.len() > 63
+            || label.starts_with('-') || label.ends_with('-')
+            || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    }) {
+        return false;
+    }
+    let last = name.rsplit('.').next().unwrap_or("");
+    let hex = last.strip_prefix("0x").or_else(|| last.strip_prefix("0X"));
+    // DNS names with a numeric final label are interpreted as IPv4 candidates
+    // by some HTTP clients. Only the canonical IPv4 form above is accepted.
+    !last.bytes().all(|b| b.is_ascii_digit())
+        && !hex.is_some_and(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// 规范化发现服务基地址（去除末尾 `/`）。
@@ -993,6 +1037,12 @@ mod tests {
             "https://host:", "https://host:0", "https://[::1]tail",
             "https://[::1", "https://::1", "https:///host/path", "https://a@host",
             "https://%68ost", "https://host?query", "https://host#fragment",
+            "http://127.1", "http://2130706433", "http://0177.0.0.1",
+            "http://0x7f000001", "http://example.0Xf", "http://example.0x",
+            "http://127.0.0.1.", "http://example.123", "http://256.1.2.3",
+            "https://-host", "https://host-", "https://a..b", "https://a_b",
+            "https://例子.test", "https://[::1]:", "https://[fe80::1%25eth0]",
+            "https://host:+443", "https://host:443:9",
         ] {
             assert!(!valid_discovery_url(address), "accepted {address}");
         }
@@ -1000,6 +1050,8 @@ mod tests {
             "https://disc.example.test", "https://disc.example.test:8443/prefix",
             "http://localhost:8080", "http://127.0.0.1:8080",
             "http://[::1]:8080/path", "http://192.168.1.10:8080",
+            "https://local-box", "https://xn--bcher-kva.example.",
+            "https://[2001:db8::1]", "https://HOST.example:65535",
         ] {
             assert!(valid_discovery_url(address), "rejected {address}");
         }
