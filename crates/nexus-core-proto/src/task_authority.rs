@@ -30,6 +30,9 @@ pub struct View<'a> {
     pub members: &'a BTreeSet<NodeId>,
     pub grants: &'a BTreeSet<Grant>,
     pub policy_revision: u64,
+    /// Monotonic version and digest of the exact verified signed roster.
+    pub roster_version: u64,
+    pub roster_digest: [u8; 32],
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,6 +75,9 @@ pub struct AuthorityState {
     authority: NodeId,
     revision: u64,
     grants: BTreeSet<Grant>,
+    roster_version: u64,
+    roster_digest: [u8; 32],
+    members: BTreeSet<NodeId>,
     records: BTreeMap<String, Record>,
 }
 
@@ -79,16 +85,19 @@ pub struct AuthorityState {
 /// No eviction: retention and production capacity policy are separate work.
 pub const MAX_RECORDS: usize = 64;
 pub const MAX_GRANTS: usize = 64;
+pub const MAX_MEMBERS: usize = 4096;
 
 impl AuthorityState {
     pub fn new(view: &View<'_>) -> Result<Self, String> {
         Self::validate_view(view)?;
         Ok(Self { version: 1, root: view.root, authority: view.authority,
-            revision: view.policy_revision, grants: view.grants.clone(), records: BTreeMap::new() })
+            revision: view.policy_revision, grants: view.grants.clone(), roster_version: view.roster_version,
+            roster_digest: view.roster_digest, members: view.members.clone(), records: BTreeMap::new() })
     }
 
     fn validate_view(view: &View<'_>) -> Result<(), String> {
-        if view.policy_revision == 0 || !view.members.contains(&view.authority)
+        if view.policy_revision == 0 || view.roster_version == 0 || view.roster_digest == [0; 32]
+            || view.members.len() > MAX_MEMBERS || !view.members.contains(&view.authority)
             || view.grants.len() > MAX_GRANTS || view.grants.iter().any(|g| !valid_capability(&g.capability)) {
             return Err("invalid authority policy or roster".into());
         }
@@ -100,18 +109,83 @@ impl AuthorityState {
             && view.members.contains(&grant.target)
     }
 
+    /// Validate a decoded snapshot before use. The adapter must additionally
+    /// enforce a byte limit before decoding and authenticate the local state.
+    pub fn validate_decoded_state(&self, root: PublicKey, authority: NodeId) -> Result<(), String> {
+        use crate::job::{MAX_TTL_MS, MIN_TTL_MS, MAX_NAME_CHARS, MAX_ERROR_CHARS,
+            MAX_IDEMPOTENCY_KEY_CHARS, MAX_INPUT_BYTES, MAX_RESULT_BYTES};
+        if self.version != 1 || self.root != root || self.authority != authority
+            || self.revision == 0 || self.roster_version == 0 || self.roster_digest == [0; 32]
+            || self.members.len() > MAX_MEMBERS || !self.members.contains(&authority)
+            || self.grants.len() > MAX_GRANTS || self.records.len() > MAX_RECORDS
+            || self.grants.iter().any(|g| !valid_capability(&g.capability)) {
+            return Err("invalid authority snapshot".into());
+        }
+        let mut keys = BTreeSet::new();
+        for (id, record) in &self.records {
+            let job = &record.job;
+            let key = job.idempotency_key.as_ref().ok_or("missing idempotency key")?;
+            let worker_valid = job.worker.as_ref().is_some_and(|w| !w.is_empty()
+                && w.chars().count() <= MAX_NAME_CHARS);
+            if id != &job.id || id.is_empty() || id.len() > 64
+                || !valid_capability(&record.grant.capability) || job.capability != record.grant.capability
+                || job.owner != record.grant.submitter.to_string()
+                || record.epoch == 0 || record.epoch > self.revision
+                || !(MIN_TTL_MS..=MAX_TTL_MS).contains(&record.ttl_ms)
+                || job.expires_at.0 != job.created_at.0.saturating_add(record.ttl_ms)
+                || job.updated_at < job.created_at || job.attempts > 1
+                || key.is_empty() || key.chars().count() > MAX_IDEMPOTENCY_KEY_CHARS
+                || !keys.insert((&record.grant, key))
+                || job.input.len() > MAX_INPUT_BYTES
+                || job.result.as_ref().is_some_and(|r| r.len() > MAX_RESULT_BYTES)
+                || job.error.as_ref().is_some_and(|e| e.retryable || e.code.chars().count() > MAX_NAME_CHARS
+                    || e.message.chars().count() > MAX_ERROR_CHARS)
+                || (!job.status.is_terminal() && (record.epoch != self.revision
+                    || !self.grants.contains(&record.grant) || !self.members.contains(&record.grant.submitter)
+                    || !self.members.contains(&record.grant.target))) {
+                return Err("invalid authority job snapshot".into());
+            }
+            let valid_status = match job.status {
+                JobStatus::Queued => job.attempts == 0 && job.worker.is_none()
+                    && job.lease_until.is_none() && job.result.is_none() && job.error.is_none(),
+                JobStatus::Running => job.attempts == 1 && worker_valid
+                    && job.lease_until.is_some_and(|l| l > job.updated_at && l <= job.expires_at)
+                    && job.result.is_none() && job.error.is_none(),
+                JobStatus::Succeeded => job.attempts == 1 && worker_valid
+                    && job.lease_until.is_none() && job.result.is_some() && job.error.is_none(),
+                JobStatus::Failed => job.worker.is_none() && job.lease_until.is_none()
+                    && job.result.is_none() && job.error.is_some(),
+                JobStatus::Canceled | JobStatus::Expired => job.attempts == 0 && job.worker.is_none()
+                    && job.lease_until.is_none() && job.result.is_none() && job.error.is_none(),
+            };
+            if !valid_status || (job.status == JobStatus::Running) != record.token.is_some()
+                || record.token == Some([0; 32]) {
+                return Err("invalid authority claim snapshot".into());
+            }
+        }
+        Ok(())
+    }
+
     /// Refresh even when a later request fails. A policy revision change
     /// conservatively quarantines all outstanding jobs. An A→B→A policy
     /// cannot reactivate the earlier records.
     pub fn refresh(&mut self, view: &View<'_>, now: Timestamp) -> Result<(), String> {
         Self::validate_view(view)?;
+        self.validate_decoded_state(view.root, view.authority)?;
         if self.version != 1 || self.root != view.root || self.authority != view.authority
             || view.policy_revision < self.revision
+            || view.roster_version < self.roster_version
+            || (view.roster_version == self.roster_version
+                && (view.roster_digest != self.roster_digest || self.members != *view.members))
+            || self.records.values().any(|r| now < r.job.updated_at)
             || (view.policy_revision == self.revision && self.grants != *view.grants) {
             return Err("authority binding or policy revision mismatch".into());
         }
         self.revision = view.policy_revision;
         self.grants = view.grants.clone();
+        self.roster_version = view.roster_version;
+        self.roster_digest = view.roster_digest;
+        self.members = view.members.clone();
         for record in self.records.values_mut() {
             if !record.job.status.is_terminal()
                 && (record.epoch != self.revision || !Self::live(view, &record.grant)) {
@@ -249,7 +323,8 @@ mod tests {
 
     fn grant() -> Grant { Grant { submitter: S, target: T, capability: "echo".into() } }
     fn view<'a>(members: &'a BTreeSet<NodeId>, grants: &'a BTreeSet<Grant>, revision: u64) -> View<'a> {
-        View { root: PublicKey([9; 32]), authority: A, members, grants, policy_revision: revision }
+        View { root: PublicKey([9; 32]), authority: A, members, grants, policy_revision: revision,
+            roster_version: 1, roster_digest: [1; 32] }
     }
     fn submit(s: &mut AuthorityState, v: &View<'_>, input: &[u8], key: &str, id: &str) -> Result<Receipt, String> {
         s.submit(v, S, T, "echo".into(), input.to_vec(), key.into(), id.into(), 0, Timestamp(10))
@@ -316,12 +391,45 @@ mod tests {
         submit(&mut s, &v, b"a", "a", "id").unwrap();
         s.claim(&v, T, "id", "w".into(), [7; 32], Timestamp(20), 1000).unwrap();
         let fence = Fence { job_id: "id", worker: "w", attempt: 1, token: [7; 32] };
-        assert!(s.complete(&view(&revoked, &grants, 1), T, &fence, vec![], Timestamp(21)).is_err());
-        assert_eq!(s.status(&v, S, "id", Timestamp(22)).unwrap().job.error.unwrap().code, "outcome_unknown");
-        submit(&mut s, &v, b"b", "b", "id2").unwrap();
-        s.claim(&v, T, "id2", "w".into(), [9; 32], Timestamp(30), 1000).unwrap();
+        let revoked_view = View { roster_version: 2, roster_digest: [2; 32], ..view(&revoked, &grants, 1) };
+        assert!(s.complete(&revoked_view, T, &fence, vec![], Timestamp(21)).is_err());
+        assert!(s.status(&v, S, "id", Timestamp(22)).is_err());
+        assert_eq!(s.status(&revoked_view, S, "id", Timestamp(22)).unwrap().job.error.unwrap().code, "outcome_unknown");
+        let restored = View { roster_version: 3, roster_digest: [3; 32], ..view(&members, &grants, 1) };
+        s.submit(&restored, S, T, "echo".into(), b"b".to_vec(), "b".into(), "id2".into(), 0, Timestamp(23)).unwrap();
+        s.claim(&restored, T, "id2", "w".into(), [9; 32], Timestamp(30), 1000).unwrap();
         let late = Fence { job_id: "id2", token: [9; 32], ..fence };
-        assert!(s.renew(&v, T, &late, Timestamp(1030), 1000).is_err());
-        assert_eq!(s.status(&v, S, "id2", Timestamp(1030)).unwrap().job.error.unwrap().code, "outcome_unknown");
+        assert!(s.renew(&restored, T, &late, Timestamp(1030), 1000).is_err());
+        assert_eq!(s.status(&restored, S, "id2", Timestamp(1030)).unwrap().job.error.unwrap().code, "outcome_unknown");
     }
+    #[test]
+    fn invalid_decoded_state_and_roster_rollback_rejected() {
+        let members = BTreeSet::from([A, S, T]);
+        let grants = BTreeSet::from([grant()]);
+        let v = view(&members, &grants, 1);
+        let mut s = AuthorityState::new(&v).unwrap();
+        submit(&mut s, &v, b"a", "a", "id").unwrap();
+        assert!(s.validate_decoded_state(v.root, A).is_ok());
+        assert!(s.validate_decoded_state(v.root, X).is_err());
+        let mut corrupt = s.clone();
+        corrupt.records.get_mut("id").unwrap().job.owner = X.to_string();
+        assert!(corrupt.validate_decoded_state(v.root, A).is_err());
+        let mut corrupt = s.clone();
+        corrupt.records.get_mut("id").unwrap().token = Some([7; 32]);
+        assert!(corrupt.validate_decoded_state(v.root, A).is_err());
+        let mut corrupt = s.clone();
+        let mut duplicate = corrupt.records["id"].clone();
+        duplicate.job.id = "duplicate".into();
+        corrupt.records.insert("duplicate".into(), duplicate);
+        assert!(corrupt.validate_decoded_state(v.root, A).is_err());
+        let altered = View { roster_digest: [2; 32], ..view(&members, &grants, 1) };
+        assert!(s.refresh(&altered, Timestamp(11)).is_err());
+        let newer = View { roster_version: 2, roster_digest: [2; 32], ..view(&members, &grants, 1) };
+        s.refresh(&newer, Timestamp(11)).unwrap();
+        assert!(s.refresh(&v, Timestamp(12)).is_err());
+        let mut corrupt = s.clone();
+        corrupt.version = 2;
+        assert!(corrupt.validate_decoded_state(v.root, A).is_err());
+    }
+
 }
