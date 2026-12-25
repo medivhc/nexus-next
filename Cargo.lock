@@ -3237,6 +3237,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexus-mesh-core"
+version = "0.6.12"
+dependencies = [
+ "blake3",
+ "curve25519-dalek",
+ "ed25519-dalek",
+ "postcard",
+ "proptest",
+ "ring",
+ "serde",
+ "zeroize",
+]
+
+[[package]]
 name = "nexus-net-core"
 version = "0.6.12"
 dependencies = [
