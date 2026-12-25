@@ -244,6 +244,8 @@ def quota_saturation(binary, root):
     default_node = Node(binary, root / "default", "quota-default")
     with default_node.daemon("loopback"):
         default_node.cli("init", "--name", default_node.name, "--skip-recovery-check")
+        require("experimental job admission budget enabled" not in (default_node.root / "daemon.log").read_text(errors="replace"),
+                "default daemon unexpectedly enabled experimental budget")
         payload = default_node.root / "max-input"
         payload.write_bytes(b"x" * (256 * 1024))
         default_ids = []
@@ -261,13 +263,17 @@ def quota_saturation(binary, root):
         p = subprocess.run([*node.prefix, "job", "submit", CAP, "--input-file", str(payload),
                             "--idempotency-key", "quota-31", "--ttl", "5m", "--json"],
                            cwd=node.root, env=node.env, capture_output=True, timeout=35, check=False)
-        require(p.returncode != 0, "quota admitted the 32nd max-sized task")
+        diagnostic = p.stderr.decode("utf-8", errors="replace")[:512]
+        print(f"quota synthetic rejection exit={p.returncode} stderr={diagnostic!r}", flush=True)
+        require(p.returncode == 106, "quota must return the structured InvalidState exit")
         error = json.loads(p.stderr)
         require(error["error"] == "invalid_state" and "所有者字节" in error["message"],
                 "quota admission did not return structured owner-limit error")
 
     with node.daemon("loopback", daemon_args=flags):
         node.cli("init", "--name", node.name, "--skip-recovery-check")
+        require("experimental job admission budget enabled" in (node.root / "daemon.log").read_text(errors="replace"),
+                "opt-in daemon did not announce budget enablement")
         payload = node.root / "max-input"
         payload.write_bytes(b"x" * (256 * 1024))
         accepted = []
@@ -277,6 +283,8 @@ def quota_saturation(binary, root):
             accepted.append(row["id"])
         expect_rejected()
     with node.daemon("loopback", daemon_args=flags):
+        require("experimental job admission budget enabled" in (node.root / "daemon.log").read_text(errors="replace"),
+                "restart lost experimental budget opt-in")
         expect_rejected()
         retry = node.cli("job", "submit", CAP, "--input-file", str(payload),
                          "--idempotency-key", "quota-0", "--ttl", "5m")
