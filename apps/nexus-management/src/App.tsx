@@ -608,7 +608,7 @@ function Flows({ refresh, active, onDoctor }: { refresh: number; active: boolean
                   <ul className="choices" aria-label="连接列表">
                     {matches.map((flow) => (
                       <li key={String(flow.flow_id)}>
-                        <button type="button" className="choice" aria-pressed={flow.flow_id === selected?.flow_id} onClick={() => {
+                        <button type="button" className="choice" aria-label={`连接 #${flow.flow_id} · ${flow.target || "目标未记录"} · ${flow.protocol} · ${flow.outcome}`} aria-pressed={String(flow.flow_id) === String(selected?.flow_id)} onClick={() => {
                           setSelection(String(flow.flow_id));
                           if (window.matchMedia("(max-width: 540px)").matches) {
                             window.requestAnimationFrame(() => {

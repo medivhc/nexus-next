@@ -75,6 +75,18 @@ async function withPage(viewport, failDoctor, run, hash = "", hasForwarding = fa
             { name: "pixel-9", online: false, active_path: null, path_count: 1, rtt_ms: null, verdict: "unknown", evidence: "" },
           ], events: [],
         },
+        flows: { source: "observed", flows: [
+          { flow_id: 201, observed_at: now, ingress: "tun", target: "ip#fixture:19182", protocol: "tcp",
+            app_id: "fixture.direct", matched_rule_id: null, matched_rule_kind: null, policy_version: 7,
+            decision: "direct", decision_reason: "no_matching_rule", decision_detail: null, fallback_reason: null,
+            exit_identity: null, exit_device: null, path_kind: "direct", path_id: null, path_scope: "target",
+            path_observed_at: now, outcome: "established", error_code: null },
+          { flow_id: 202, observed_at: now, ingress: "tun", target: "ip#fixture:19182", protocol: "tcp",
+            app_id: "fixture.proxy", matched_rule_id: null, matched_rule_kind: null, policy_version: 7,
+            decision: "socks5_upstream", decision_reason: "android_application_policy", decision_detail: null,
+            fallback_reason: null, exit_identity: null, exit_device: null, path_kind: null, path_id: null,
+            path_scope: null, path_observed_at: null, outcome: "established", error_code: null },
+        ] },
         local_recovery_readiness: { readiness: failDoctor ? null : {
           state: "unconfirmed", generated_at: now, checked_at: null,
         } },
@@ -312,4 +324,21 @@ test("native theme snapshot on cold page and subsequent theme changes do not per
       assert.equal(await page.evaluate(() => localStorage.getItem("nexus-management-theme")), "light");
     }
   });
+});
+
+
+test("mobile diagnostics selects exact flow ID even when target protocol and result are identical", async () => {
+  await withPage({ width: 320, height: 640 }, false, async (page) => {
+    await page.getByRole("button", { name: "暂停自动刷新", exact: true }).click();
+    const proxy = page.getByRole("button", { name: "连接 #202 · ip#fixture:19182 · tcp · established", exact: true });
+    const direct = page.getByRole("button", { name: "连接 #201 · ip#fixture:19182 · tcp · established", exact: true });
+    await proxy.click();
+    assert.equal(await proxy.getAttribute("aria-pressed"), "true");
+    assert.equal(await direct.getAttribute("aria-pressed"), "false");
+    const detail = page.getByLabel("所选连接归因", { exact: true });
+    await detail.getByRole("heading", { name: "连接 #202", exact: true }).waitFor();
+    await detail.getByText("经上游 SOCKS5 代理", { exact: true }).waitFor();
+    await detail.getByText("fixture.proxy", { exact: true }).waitFor();
+    assert.equal(await detail.getByRole("heading", { name: "连接 #201", exact: true }).count(), 0);
+  }, "#mobile-diagnostics");
 });

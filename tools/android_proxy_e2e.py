@@ -448,7 +448,10 @@ class Emulator:
         self.select_primary_tab(4, "诊断")
         x, y = wait_for("进入诊断的实际连接", lambda: self.text_position("连接详情"))
         self.shell(f"input tap {x} {y}")
-        expected = {f["target"] for f in flows}
+        expected = {
+            f"连接 #{f['flow_id']} · {f['target']} · {f['protocol']} · {f['outcome']}": f
+            for f in flows
+        }
         ids = {f"连接 #{f['flow_id']}" for f in flows}
         region = f"{self.remote}/flow-evidence.xml"
 
@@ -459,76 +462,121 @@ class Emulator:
             except ET.ParseError:
                 return []
 
-        def target_position():
-            for node in ui():
-                labels = (node.get("text", ""), node.get("content-desc", ""))
-                if not any(label == target or label.startswith(target + " ")
-                           for label in labels for target in expected):
+        def bounds(node):
+            values = re.findall(r"-?\d+", node.get("bounds", ""))
+            return tuple(map(int, values)) if len(values) == 4 else None
+
+        def viewport(nodes):
+            return next((bounds(n) for n in nodes if n.get("class") == "android.webkit.WebView" and bounds(n)), None)
+
+        def labels(node):
+            return (node.get("text", ""), node.get("content-desc", ""))
+
+        def point(node, box, clickable):
+            b = bounds(node)
+            if not b or not box:
+                return None
+            x1, y1, x2, y2 = b
+            vx1, vy1, vx2, vy2 = box
+            # Reject stale/inverted/clipped accessibility rectangles outside the actual WebView.
+            left, top, right, bottom = max(x1, vx1), max(y1, vy1), min(x2, vx2), min(y2, vy2)
+            minimum = 20 if clickable else 4
+            return ((left + right) // 2, (top + bottom) // 2) if right - left >= minimum and bottom - top >= minimum else None
+
+        def find(names, clickable=False):
+            nodes = ui()
+            box = viewport(nodes)
+            for node in nodes:
+                label = next((v for v in labels(node) if v in names), None)
+                if label is None:
                     continue
-                bounds = re.findall(r"\d+", node.get("bounds", ""))
-                if len(bounds) == 4:
-                    x1, y1, x2, y2 = map(int, bounds)
-                    if x2 > x1 and y2 > y1:
-                        return (x1 + x2) // 2, (y1 + y2) // 2
+                if clickable and (node.get("clickable") != "true" or node.get("enabled") != "true"):
+                    continue
+                position = point(node, box, clickable)
+                if position:
+                    return label, position
             return None
 
-        # The connection list sits below the toolbar and filter; on narrow emulators it starts
-        # below the fold, where WebView nodes are absent from UIAutomator. Scroll the page in small steps.
-        size = re.findall(r"(\d+)x(\d+)", self.shell("wm size"))
-        width, height = map(int, size[-1]) if size else (720, 1280)
-        position = None
-        try:
-            position = wait_for("实际连接列表已加载", target_position, timeout=20)
-        except RuntimeError:
-            for _ in range(8):
-                self.shell(f"input swipe {width // 2} {height * 2 // 3} {width // 2} {height // 3} 400")
-                time.sleep(1)
-                position = target_position()
-                if position:
-                    break
-        if not position:
-            position = wait_for("实际连接列表出现已验证的脱敏目标", target_position, timeout=30)
-        print("通过  实际连接列表出现已验证的脱敏目标", flush=True)
-        x, y = position
-        self.shell(f"input tap {x} {y}")
-        def opened():
-            # WebView exposes the selected list button as a checked toggle, but not always the detail
-            # heading (CI dump, 320px AOSP). Either signal proves the same real flow was opened.
-            nodes = ui()
-            heading = any(node.get("text") in ids or node.get("content-desc") in ids for node in nodes)
-            chosen = any(node.get("checked") == "true" and any(
-                node.get("text", "") == target or node.get("text", "").startswith(target + " ") for target in expected)
-                for node in nodes)
-            detail = any(node.get("text") == "所选连接归因" or node.get("content-desc") == "所选连接归因" for node in nodes)
-            return heading or (chosen and detail)
+        def swipe(direction):
+            box = viewport(ui())
+            if not box or box[3] - box[1] < 80:
+                raise RuntimeError("实际连接 WebView 可见区域不可用")
+            x1, y1, x2, y2 = box
+            x, top, bottom = (x1 + x2) // 2, y1 + (y2 - y1) // 5, y2 - (y2 - y1) // 5
+            start, end = (bottom, top) if direction == "down" else (top, bottom)
+            self.shell(f"input swipe {x} {start} {x} {end} 400")
+            time.sleep(0.5)
 
-        # On narrow screens the detail panel follows the list; it is focused after the tap but may
-        # still sit partly below the fold, so look a few small scrolls further down before failing.
-        found = False
+        def seek(names, directions, clickable=False):
+            for direction in [None, *directions]:
+                if direction:
+                    swipe(direction)
+                match = find(names, clickable)
+                if match:
+                    return match
+            return None
+
         try:
-            found = wait_for("所选连接的归因已显示", opened, timeout=15)
-        except RuntimeError:
-            # The heading is at the top of the detail panel: look above first, then below.
-            up = f"input swipe {width // 2} {height // 3} {width // 2} {height * 2 // 3} 400"
-            down = f"input swipe {width // 2} {height * 2 // 3} {width // 2} {height // 3} 400"
-            for gesture in [up] * 8 + [down] * 16:
-                self.shell(gesture)
-                time.sleep(1)
-                if opened():
-                    found = True
-                    break
-        if not found:
-            labels = sorted({label for node in ui() for label in (node.get("text", ""), node.get("content-desc", ""))
-                             if "连接" in label or "#" in label})
-            print(f"诊断：期望 {sorted(ids)}，界面上相关文字 {labels[:40]}", flush=True)
-            # The acceptance wrapper only relays pass/fail lines, so keep the screen and tree as CI evidence.
+            # Freeze the same user-visible observation list before selecting. UIAutomator
+            # snapshots are slower than the live 3s refresh, so a target-only coordinate
+            # can otherwise refer to a different flow when the actual tap lands.
+            control = seek({"暂停自动刷新", "恢复自动刷新"}, ["up"] * 24, clickable=True)
+            if not control:
+                raise RuntimeError("未找到实际连接自动刷新控制")
+            if control[0] == "暂停自动刷新":
+                self.shell(f"input tap {control[1][0]} {control[1][1]}")
+            wait_for("真实连接列表已暂停自动刷新",
+                     lambda: find({"恢复自动刷新"}, clickable=True), timeout=20)
+            def last_read():
+                return next((v for node in ui() for v in labels(node)
+                             if v.startswith("自动刷新已暂停 · 上次读取：")), None)
+
+            before_read = wait_for("暂停列表已有成功读取时间", last_read, timeout=20)
+            # The displayed read timestamp has seconds precision.
+            time.sleep(1.2)
+            refresh = wait_for("已暂停列表可手动刷新",
+                               lambda: find({"刷新连接"}, clickable=True), timeout=20)
+            self.shell(f"input tap {refresh[1][0]} {refresh[1][1]}")
+            wait_for("读取已完成且保持暂停",
+                     lambda: (stamp := last_read()) and stamp != before_read
+                     and find({"刷新连接"}, clickable=True) and find({"恢复自动刷新"}, clickable=True),
+                     timeout=25)
+
+            chosen = seek(set(expected), ["down"] * 20, clickable=True)
+            if not chosen:
+                raise RuntimeError("未找到经 CLI 核对的准确连接 ID、目标、协议及结果")
+            label, (x, y) = chosen
+            flow = expected[label]
+            selected_id = f"连接 #{flow['flow_id']}"
+            print(f"通过  实际连接列表找到经验证的 {selected_id}", flush=True)
+            self.shell(f"input tap {x} {y}")
+
+            # Require an exact same-ID detail heading AND the expected SOCKS5 attribution,
+            # with no target-only or generic selected-detail fallback. Small screens
+            # expose different detail rows at different scroll offsets.
+            def selected():
+                return any(n.get("checked") == "true" and label in labels(n) for n in ui())
+
+            wait_for("真实连接按钮已选中准确 ID", selected, timeout=15)
+            if not seek({selected_id}, ["up"] * 8 + ["down"] * 20):
+                raise RuntimeError(f"未展示准确 {selected_id} 的详情标题")
+            if not seek({"经上游 SOCKS5 代理"}, ["down"] * 12):
+                raise RuntimeError(f"{selected_id} 未展示实际 SOCKS5 策略归因")
+            if not seek({PROXY}, ["up"] * 8 + ["down"] * 12):
+                raise RuntimeError(f"{selected_id} 未展示对应应用身份")
+            if not seek({selected_id}, ["up"] * 12 + ["down"] * 8):
+                raise RuntimeError("读取详情期间选择的准确连接 ID 发生变化")
+        except (RuntimeError, AssertionError):
+            nodes = ui()
+            related = sorted({v for n in nodes for v in labels(n) if "连接" in v or "#" in v})
+            print(f"诊断：期望 {sorted(ids)}，界面上相关文字 {related[:40]}", flush=True)
             evidence = ROOT / "target" / "android-m1"
             evidence.mkdir(parents=True, exist_ok=True)
             self.shell(f"screencap -p {self.remote}/flow-detail.png", check=False)
             self.adb("pull", f"{self.remote}/flow-detail.png", evidence / "flow-detail-failure.png", check=False)
             raw = self.shell(f"uiautomator dump {region} >/dev/null && cat {region}", check=False)
             (evidence / "flow-detail-failure.xml").write_text(f"<!-- expected {sorted(ids)} -->\n{raw}")
-            wait_for("打开同一条真实连接的归因", opened, timeout=10)
+            raise
         print("通过  打开同一条真实连接的归因", flush=True)
         assert self.vpn_id() == vpn, "读实际连接诊断不应重启 VPN"
         self.select_primary_tab(0, "连接")
