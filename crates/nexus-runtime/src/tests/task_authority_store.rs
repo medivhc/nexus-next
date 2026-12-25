@@ -298,3 +298,57 @@ fn typed_target_claim_next_restart_and_echo_settlement() {
     assert_eq!(done.job.attempts, 1);
     assert!(matches!(service.target(&sys, root.public(), A, &signed, T, &Principal::Device, next()), Ok(TargetReply::Claimed(None))));
 }
+
+ // covers: R261
+#[test]
+fn node_target_rpc_only_authenticated_device_can_claim_and_settle() {
+    use crate::task_authority::{AuthorityPolicy, StartupConfig, OpenMode, OwnerReply, OwnerRequest, TargetFence, TargetReply, TargetRequest};
+    use nexus_core_proto::roster::{Device, DeviceRole, Roster};
+    let sys = TestSystem(Rc::new(TestState::default()));
+    let root = SecretKey::from_seed([27;32]);
+    let signed = Roster { root: root.public(), version: 1,
+        devices: [A,S,T,X].into_iter().enumerate().map(|(i,node_id)| Device {
+            node_id, name: format!("node-{i}"), role: DeviceRole::Admin, added_at: Timestamp(0),
+        }).collect(), revoked_agents: vec![], web_keys: vec![], anchor: None,
+    }.sign(&root);
+    save(&sys, KEY_ROOT_PUB, &root.public()).unwrap();
+    save(&sys, KEY_ROSTER, &signed).unwrap();
+    let config = |mode| StartupConfig { policy: AuthorityPolicy {
+        root: root.public(), authority: A, revision: 1, grants: BTreeSet::from([grant()]),
+    }, mode };
+    let transport = || TestTransport { id: 1, network: None };
+    let rpc = |node: &Node<TestTransport, TestSystem>, peer, principal, body: Request| {
+        node.handle_rpc(peer, RequestHeader::new(1, principal, &body), body)
+    };
+    let node = Node::new_with_task_authority(transport(), sys.clone(), "authority", false,
+        Some(config(OpenMode::Initialize))).unwrap();
+    // No target Node exists during submission.
+    let submit = || Request::TaskAuthorityOwner(OwnerRequest::Submit { target: T, capability: "echo".into(),
+        input: b"payload".to_vec(), key: "rpc-key".into(), ttl_ms: 0 });
+    let Dispatch::Reply(Response::TaskAuthorityOwner(OwnerReply::Receipt(receipt))) =
+        rpc(&node,S,Principal::Device,submit()) else { panic!("owner receipt") };
+    assert_eq!(receipt.job.status, JobStatus::Queued);
+    drop(node);
+    let node = Node::new_with_task_authority(transport(), sys.clone(), "authority", false,
+        Some(config(OpenMode::Resume))).unwrap();
+    assert!(matches!(rpc(&node,S,Principal::Device,submit()), Dispatch::Reply(Response::TaskAuthorityOwner(OwnerReply::Receipt(ref r))) if r == &receipt));
+    let next = || Request::TaskAuthorityTarget(TargetRequest::ClaimNext { capability: "echo".into(), worker: "w".into(), lease_ms: 1000 });
+    assert!(matches!(rpc(&node,X,Principal::Device,next()), Dispatch::Reply(Response::Error(_))));
+    let web = Principal::Web { session: WebSession { credential_id: vec![1], browser: T, label: "browser".into(),
+        issuer: A, issued_at: Timestamp(0), not_after: Timestamp(1000) }.sign(&root) };
+    assert!(matches!(rpc(&node,T,web,next()), Dispatch::Reply(Response::Error(_))));
+    let Dispatch::Reply(Response::TaskAuthorityTarget(TargetReply::Claimed(Some(claim)))) =
+        rpc(&node,T,Principal::Device,next()) else { panic!("claim") };
+    assert_eq!(claim.receipt.target,T);
+    assert_eq!(claim.receipt.job.id,receipt.job.id);
+    let complete = || Request::TaskAuthorityTarget(TargetRequest::Complete { fence: TargetFence {
+        job_id: receipt.job.id.clone(), worker: "w".into(), attempt: 1, token: claim.token
+    }, result: claim.receipt.job.input.clone() });
+    assert!(matches!(rpc(&node,X,Principal::Device,complete()), Dispatch::Reply(Response::Error(_))));
+    assert!(matches!(rpc(&node,T,Principal::Device,complete()), Dispatch::Reply(Response::TaskAuthorityTarget(TargetReply::Accepted))));
+    assert!(matches!(rpc(&node,T,Principal::Device,complete()), Dispatch::Reply(Response::Error(_))));
+    let Dispatch::Reply(Response::TaskAuthorityOwner(OwnerReply::Receipt(done))) =
+        rpc(&node,S,Principal::Device,Request::TaskAuthorityOwner(OwnerRequest::Status { id: receipt.job.id.clone() })) else { panic!("done receipt") };
+    assert_eq!(done.job.result,Some(b"payload".to_vec()));
+    assert_eq!(done.job.attempts,1);
+}

@@ -284,6 +284,7 @@ fn request_samples() -> Vec<(&'static str, Request)> {
         Request::JobList { capability: Some("cartoon".into()) },
         Request::JobListPage { capability: None, limit: 2, cursor: None },
         Request::TaskAuthorityOwner(nexus_core_proto::task_authority::OwnerRequest::Status { id: "0102".into() }),
+        Request::TaskAuthorityTarget(nexus_core_proto::task_authority::TargetRequest::ClaimNext { capability: "echo".into(), worker: "w".into(), lease_ms: 1000 }),
     ];
     all.into_iter()
         .map(|r| {
@@ -367,6 +368,7 @@ fn request_samples() -> Vec<(&'static str, Request)> {
                 Request::JobList { .. } => "request.job_list",
                 Request::JobListPage { .. } => "request.job_list_page",
                 Request::TaskAuthorityOwner(_) => "request.task_authority_owner",
+                Request::TaskAuthorityTarget(_) => "request.task_authority_target",
             };
             (name, r)
         })
@@ -568,6 +570,7 @@ fn response_samples() -> Vec<(&'static str, Response)> {
         Response::Jobs(vec![job_sample()]),
         Response::JobListPage(nexus_wire::JobPage { jobs: vec![], next_cursor: None }),
         Response::TaskAuthorityOwner(nexus_core_proto::task_authority::OwnerReply::Canceled),
+        Response::TaskAuthorityTarget(nexus_core_proto::task_authority::TargetReply::Accepted),
     ];
     all.into_iter()
         .map(|r| {
@@ -617,6 +620,7 @@ fn response_samples() -> Vec<(&'static str, Response)> {
                 Response::Jobs(_) => "response.jobs",
                 Response::JobListPage(_) => "response.job_list_page",
                 Response::TaskAuthorityOwner(_) => "response.task_authority_owner",
+                Response::TaskAuthorityTarget(_) => "response.task_authority_target",
             };
             (name, r)
         })

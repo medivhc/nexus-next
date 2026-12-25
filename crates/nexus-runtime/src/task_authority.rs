@@ -5,8 +5,7 @@ use std::collections::BTreeSet;
 use nexus_core_proto::{NodeId, PublicKey, Timestamp};
 use nexus_core_proto::authz::Principal;
 use nexus_core_proto::roster::SignedRoster;
-use nexus_core_proto::task_authority::{Claim, Fence, Grant, View};
-use nexus_core_proto::job::JobError;
+use nexus_core_proto::task_authority::{Grant, View};
 use nexus_sys::System;
 use sha2_webpush::{Digest, Sha256};
 use crate::task_authority_store::{AuthorityStore, StoreError};
@@ -54,33 +53,7 @@ impl From<StoreError> for AuthorityError {
 
 pub use nexus_core_proto::task_authority::{OwnerRequest, OwnerReply};
 
-/// This is a typed library boundary only: no wire, IPC, or scheduler yet.
-/// Only the transport adapter may supply the authenticated target identity.
-/// Neither fence nor request implement Debug to avoid accidental token logging.
-pub struct TargetFence {
-    pub job_id: String,
-    pub worker: String,
-    pub attempt: u32,
-    pub token: [u8; 32],
-}
-
-impl TargetFence {
-    fn borrowed(&self) -> Fence<'_> {
-        Fence { job_id: &self.job_id, worker: &self.worker, attempt: self.attempt, token: self.token }
-    }
-}
-
-pub enum TargetRequest {
-    ClaimNext { capability: String, worker: String, lease_ms: u64 },
-    Renew { fence: TargetFence, lease_ms: u64 },
-    Complete { fence: TargetFence, result: Vec<u8> },
-    Fail { fence: TargetFence, error: JobError },
-}
-
-pub enum TargetReply {
-    Claimed(Option<Box<Claim>>),
-    Accepted,
-}
+pub use nexus_core_proto::task_authority::{TargetFence, TargetRequest, TargetReply};
 
 /// No generic closure invocation from callers. Exactly one such adapter may
 /// own a data directory. Daemon startup/disable lifecycle is still to be wired.

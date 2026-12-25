@@ -272,3 +272,7 @@ M7.1 起，同一协议主版本内的任何两个版本互相连得上（R65）
 ### 19.35：实验 Task Authority 所有者接口（R261）
 
 Native-only `TaskAuthorityOwner` request/response and local control variants are appended; a 19.34 peer rejects the unknown request explicitly. Exact authority ID and target ID, Device identity only; no direct-job fallback. Owner receipt never includes a claim token. See `docs/design/task-authority-owner-daemon.md` for local opt-in and limits.
+
+### 19.36: experimental Task Authority target RPC (R261)
+
+Native target ClaimNext/Renew/Complete/Fail and local control append-only. Control calls pin an exact enrolled root and authority ID and accept only native Device callers. Remote peer identity comes from authenticated transport, not request payload. No jobs-v1 fallback, shell command, or automatic worker. Claim tokens and result bytes are redacted from target Debug. An ambiguous claim/settlement response is not permission to execute or replay effects.

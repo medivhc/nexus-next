@@ -67,10 +67,50 @@ pub enum OwnerReply {
 }
 
 /// Returned only to the authenticated target on a successful claim.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Claim {
     pub receipt: Receipt,
     pub token: [u8; 32],
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetFence {
+    pub job_id: String,
+    pub worker: String,
+    pub attempt: u32,
+    pub token: [u8; 32],
+}
+
+impl TargetFence {
+    pub fn borrowed(&self) -> Fence<'_> {
+        Fence { job_id: &self.job_id, worker: &self.worker, attempt: self.attempt, token: self.token }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TargetRequest {
+    ClaimNext { capability: String, worker: String, lease_ms: u64 },
+    Renew { fence: TargetFence, lease_ms: u64 },
+    Complete { fence: TargetFence, result: Vec<u8> },
+    Fail { fence: TargetFence, error: JobError },
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TargetReply {
+    Claimed(Option<Box<Claim>>),
+    Accepted,
+}
+
+// The outer wire enums derive Debug; never print claim tokens or task bytes.
+impl core::fmt::Debug for TargetRequest {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self { Self::ClaimNext { .. } => "ClaimNext(redacted)", Self::Renew { .. } => "Renew(redacted)", Self::Complete { .. } => "Complete(redacted)", Self::Fail { .. } => "Fail(redacted)" })
+    }
+}
+impl core::fmt::Debug for TargetReply {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self { Self::Claimed(Some(_)) => "Claimed(redacted)", Self::Claimed(None) => "Claimed(None)", Self::Accepted => "Accepted" })
+    }
 }
 
 /// The adapter must obtain a fresh cryptographically random token on claim.

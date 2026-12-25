@@ -5,7 +5,7 @@
 
 use nexus_core_proto::authz::{AuditEvent, Principal, SignedAgentCert};
 use nexus_core_proto::roster::{DeviceRole, SignedRoster};
-use nexus_core_proto::{NodeId, NodeInfo, PathKind, Timestamp};
+use nexus_core_proto::{NodeId, NodeInfo, PathKind, PublicKey, Timestamp};
 pub use nexus_term_proto::{ClientMsg, Size};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -26,7 +26,8 @@ pub const WIRE_VERSION: u16 = 19;
 /// 19.33（R281）：本机控制新增缓存列表、后台列表、电源档位。
 /// 19.34 (R261): append-only metadata task pagination.
 /// 19.35: experimental Task Authority owner operations (native only).
-pub const WIRE_MINOR: u16 = 35;
+/// 19.36: native typed Task Authority target operations.
+pub const WIRE_MINOR: u16 = 36;
 /// 单帧上限。超过即视为协议错误。
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -404,6 +405,8 @@ pub enum Request {
     JobListPage { capability: Option<String>, limit: u16, cursor: Option<String> },
     #[cfg(not(target_arch = "wasm32"))]
     TaskAuthorityOwner(nexus_core_proto::task_authority::OwnerRequest),
+    #[cfg(not(target_arch = "wasm32"))]
+    TaskAuthorityTarget(nexus_core_proto::task_authority::TargetRequest),
 }
 
 /// 测速（R196）：对端接受的时长范围（毫秒）。
@@ -990,7 +993,7 @@ impl Request {
             Request::JobSubmit { .. }
             | Request::JobStatus { .. }
             | Request::JobCancel { .. }
-            | Request::JobList { .. } | Request::JobListPage { .. } | Request::TaskAuthorityOwner(_) => TrafficClass::Interactive,
+            | Request::JobList { .. } | Request::JobListPage { .. } | Request::TaskAuthorityOwner(_) | Request::TaskAuthorityTarget(_) => TrafficClass::Interactive,
             #[cfg(not(target_arch = "wasm32"))]
             Request::JobResult { .. } => TrafficClass::Normal,
             #[cfg(target_arch = "wasm32")]
@@ -1432,6 +1435,8 @@ pub enum Response {
     JobListPage(JobPage),
     #[cfg(not(target_arch = "wasm32"))]
     TaskAuthorityOwner(nexus_core_proto::task_authority::OwnerReply),
+    #[cfg(not(target_arch = "wasm32"))]
+    TaskAuthorityTarget(nexus_core_proto::task_authority::TargetReply),
 }
 
 /// Metadata only: obtain payload or detailed error through the authorized exact-ID API.
@@ -1911,6 +1916,7 @@ pub enum CtlRequest {
     /// 本机所有已发布 http/tcp 服务的登记（19.34，R300）：含非回环目标主机，供管理页显示与安全撤销。
     LocalServiceRegistrationsV2,
     TaskAuthorityOwner { authority: NodeId, request: nexus_core_proto::task_authority::OwnerRequest },
+    TaskAuthorityTarget { root: PublicKey, authority: NodeId, request: nexus_core_proto::task_authority::TargetRequest },
 }
 
 /// 一台登记的签名审批设备（R137），给人看。
@@ -2230,6 +2236,7 @@ pub enum CtlResponse {
     /// 见 [`CtlRequest::LocalServiceRegistrationsV2`]（R300）。
     LocalServiceRegistrationsV2(Vec<LocalServiceRegistrationV2>),
     TaskAuthorityOwner(nexus_core_proto::task_authority::OwnerReply),
+    TaskAuthorityTarget(nexus_core_proto::task_authority::TargetReply),
 }
 
 /// 一次测速的结果（R196）。字节数不含每个方向的第一帧，时长从第一帧到结束帧。

@@ -3,8 +3,8 @@ use nexus_core_proto::NodeId;
 use nexus_wire::{CtlRequest, CtlResponse, LocalServiceRegistrationV2, WIRE_MINOR};
 
 #[test]
-fn wire_minor_is_35_and_v2_ctl_variants_roundtrip() {
-    assert_eq!(WIRE_MINOR, 35);
+fn wire_minor_is_36_and_v2_ctl_variants_roundtrip() {
+    assert_eq!(WIRE_MINOR, 36);
     let req = CtlRequest::LocalServiceRegistrationsV2;
     let bytes = postcard::to_allocvec(&req).unwrap();
     assert_eq!(postcard::from_bytes::<CtlRequest>(&bytes).unwrap(), req);
@@ -66,4 +66,17 @@ fn task_authority_owner_ctl_variants_roundtrip() {
         let bytes = postcard::to_allocvec(&resp).unwrap();
         assert_eq!(postcard::from_bytes::<CtlResponse>(&bytes).unwrap(), resp);
     }
+}
+
+#[test]
+fn authority_target_wire_and_ctl_roundtrip_redacts_tokens() {
+    use nexus_core_proto::{PublicKey, task_authority::{TargetFence, TargetRequest, TargetReply}};
+    let request = TargetRequest::Renew { fence: TargetFence { job_id: "job".into(), worker: "worker".into(), attempt: 1, token: [99; 32] }, lease_ms: 1000 };
+    let ctl = CtlRequest::TaskAuthorityTarget { root: PublicKey([1;32]), authority: NodeId([2;32]), request: request.clone() };
+    assert_eq!(postcard::from_bytes::<CtlRequest>(&postcard::to_allocvec(&ctl).unwrap()).unwrap(), ctl);
+    let rpc = nexus_wire::Request::TaskAuthorityTarget(request);
+    assert_eq!(postcard::from_bytes::<nexus_wire::Request>(&postcard::to_allocvec(&rpc).unwrap()).unwrap(), rpc);
+    assert!(!format!("{rpc:?}").contains("99"));
+    let reply = CtlResponse::TaskAuthorityTarget(TargetReply::Accepted);
+    assert_eq!(postcard::from_bytes::<CtlResponse>(&postcard::to_allocvec(&reply).unwrap()).unwrap(), reply);
 }

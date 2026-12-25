@@ -582,6 +582,7 @@ fn required_action(body: &Request, node: &str) -> Result<Option<Action>, WireErr
         Request::RosterPush { .. }
         | Request::Connectivity(_)
         | Request::TaskAuthorityOwner(_)
+        | Request::TaskAuthorityTarget(_)
         | Request::RootRotate { .. }
         | Request::JoinOffer { .. }
         | Request::WebEnroll { .. }
@@ -1490,6 +1491,11 @@ impl<T: Transport, S: System> Node<T, S> {
                 Ok(reply) => Response::TaskAuthorityOwner(reply), Err(e) => Response::Error(e),
             });
         }
+        if let Request::TaskAuthorityTarget(request) = body {
+            return Dispatch::Reply(match self.authority_target(peer, &header.principal, request) {
+                Ok(reply) => Response::TaskAuthorityTarget(reply), Err(e) => Response::Error(e),
+            });
+        }
         if matches!(&body, Request::EnrollmentApproverInbox) {
             if !matches!(header.principal, Principal::Device) || roster.device(peer).is_none() {
                 return Dispatch::Reply(Response::Error(err(ErrorCode::Denied, "入网收件箱只接受已入网的授权设备")));
@@ -1708,6 +1714,40 @@ impl<T: Transport, S: System> Node<T, S> {
         }
         match self.call_node(device, Request::TaskAuthorityOwner(request), None).await? {
             Response::TaskAuthorityOwner(reply) => Ok(CtlResponse::TaskAuthorityOwner(reply)),
+            _ => Err(err(ErrorCode::UnsupportedVersion, "Task Authority response unsupported")),
+        }
+    }
+
+    fn authority_target(&self, peer: NodeId, principal: &Principal, request: task_authority::TargetRequest)
+        -> Result<task_authority::TargetReply, WireError> {
+        let trust = self.trust.borrow();
+        let root = trust.root.ok_or_else(|| err(ErrorCode::Denied, "Authority requires enrollment"))?;
+        let signed = trust.roster.as_ref().ok_or_else(|| err(ErrorCode::Denied, "Authority requires roster"))?;
+        let mut service = self.task_authority.borrow_mut();
+        let service = service.as_mut().ok_or_else(|| err(ErrorCode::InvalidState, "Task Authority disabled"))?;
+        service.target(&self.system, root, self.me(), signed, peer, principal, request)
+            .map_err(|error| match error {
+                task_authority::AuthorityError::Denied | task_authority::AuthorityError::Rejected =>
+                    err(ErrorCode::Denied, "Task Authority request rejected"),
+                _ => err(ErrorCode::InvalidState, "Task Authority storage unavailable or write uncertain"),
+            })
+    }
+
+    async fn ctl_authority_target(&self, root: PublicKey, authority: NodeId, request: task_authority::TargetRequest)
+        -> Result<CtlResponse, WireError> {
+        if self.trust.borrow().root != Some(root) { return Err(err(ErrorCode::Denied, "Task Authority root pin mismatch")); }
+        let roster = self.roster().ok_or_else(|| err(ErrorCode::Denied, "Authority requires enrollment"))?;
+        let device = roster.device(authority).ok_or_else(|| err(ErrorCode::Denied, "Authority not in roster"))?;
+        if authority == self.me() {
+            self.verify_cached_grant_if_present()?;
+            return self.authority_target(self.me(), &Principal::Device, request).map(CtlResponse::TaskAuthorityTarget);
+        }
+        let response = self.call_node(device, Request::TaskAuthorityTarget(request), None).await?;
+        if self.trust.borrow().root != Some(root) || !self.roster().is_some_and(|r| r.device(authority).is_some()) {
+            return Err(err(ErrorCode::Denied, "Task Authority pin changed during call"));
+        }
+        match response {
+            Response::TaskAuthorityTarget(reply) => Ok(CtlResponse::TaskAuthorityTarget(reply)),
             _ => Err(err(ErrorCode::UnsupportedVersion, "Task Authority response unsupported")),
         }
     }
@@ -2015,6 +2055,10 @@ impl<T: Transport, S: System> Node<T, S> {
                 if agent_ref.is_some() { Err(err(ErrorCode::Denied, "Task Authority requires Device")) }
                 else { Box::pin(self.ctl_authority_owner(authority, request)).await }
             }
+            CtlRequest::TaskAuthorityTarget { root, authority, request } => {
+                if agent_ref.is_some() { Err(err(ErrorCode::Denied, "Task Authority requires Device")) }
+                else { Box::pin(self.ctl_authority_target(root, authority, request)).await }
+            }
             CtlRequest::JobSubmit { node, capability, input, idempotency_key, ttl_ms } => {
                 Box::pin(self.ctl_job_submit(agent_ref, node, capability, input, idempotency_key, ttl_ms)).await
             }
@@ -2296,7 +2340,7 @@ impl<T: Transport, S: System> Node<T, S> {
 
     /// 带凭据的控制调用：凭据必须属于本网络，而且 agent 不能做管理操作。
     fn check_credential(&self, agent: &AgentCredential, req: &CtlRequest) -> Result<(), WireError> {
-        if matches!(req, CtlRequest::TaskAuthorityOwner { .. }) {
+        if matches!(req, CtlRequest::TaskAuthorityOwner { .. } | CtlRequest::TaskAuthorityTarget { .. }) {
             return Err(err(ErrorCode::Denied, "Task Authority requires Device"));
         }
         if matches!(req, CtlRequest::FlowDecisions { .. } | CtlRequest::FlowDecision { .. }) {
