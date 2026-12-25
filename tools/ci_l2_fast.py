@@ -22,11 +22,15 @@ def check_suite_membership():
     """Do not silently miss a new target in the existing L2 lane."""
     original = [
         line for line in (ROOT / "tools/ci.sh").read_text().splitlines()
-        if line.startswith('step "L2 仿真场景"')
+        if line.startswith('L2_SIM_') or line.startswith('step "L2 仿真场景')
     ]
-    if len(original) != 1:
+    if not original:
         raise AssertionError("could not locate the original L2 suite list")
-    all_targets = set(re.findall(r"--test ([a-z0-9_]+)", original[0]))
+    targets = [target for line in original
+               for target in re.findall(r"--test ([a-z0-9_]+)", line)]
+    if len(targets) != len(set(targets)):
+        raise AssertionError("duplicate target in split L2 suite")
+    all_targets = set(targets)
     bundled = set(re.findall(
         r'(?m)^#\[path = "\.\./tests/([a-z0-9_]+)\.rs"\]$',
         (ROOT / "crates/nexus-cli/ci/l2_sim.rs").read_text(),
