@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+"""Policy/unit tests for the Full CI shard map and timing helper."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+import ci_shards
+
+
+class ShardMapTests(unittest.TestCase):
+    def test_ci_shard_coverage_has_no_drift(self):
+        self.assertEqual(ci_shards.coverage_errors(), [])
+        self.assertEqual(
+            set(ci_shards.ci_sh_step_names()),
+            set(ci_shards.STEP_TO_SHARD),
+        )
+
+    def test_expected_shards_and_build_ownership(self):
+        self.assertEqual(
+            list(ci_shards.SHARD_NAMES),
+            ["build", "l0", "l1-core", "l2-sim", "l3-core", "l3-real", "l3-infra"],
+        )
+        self.assertEqual(ci_shards.STEP_TO_SHARD["编译测试"], "build")
+        self.assertEqual(ci_shards.STEP_TO_SHARD["构建运行二进制"], "build")
+        self.assertEqual(ci_shards.STEP_TO_SHARD["L0 clippy"], "l0")
+
+    def test_every_step_belongs_to_exactly_one_shard(self):
+        seen: dict[str, str] = {}
+        for shard, steps in ci_shards.SHARD_STEPS.items():
+            for step in steps:
+                self.assertNotIn(step, seen, f"{step} assigned twice")
+                seen[step] = shard
+        self.assertEqual(seen, ci_shards.STEP_TO_SHARD)
+
+    def test_should_run_matches_mapping(self):
+        self.assertTrue(ci_shards.should_run("all", "编译测试"))
+        self.assertTrue(ci_shards.should_run("build", "编译测试"))
+        self.assertFalse(ci_shards.should_run("l1-core", "编译测试"))
+        self.assertTrue(ci_shards.should_run("l3-infra", "L3 多路径（延迟）"))
+        self.assertFalse(ci_shards.should_run("l3-real", "L3 多路径（延迟）"))
+
+    def test_unknown_group_or_step_fails_closed(self):
+        with self.assertRaises(ValueError):
+            ci_shards.should_run("nope", "编译测试")
+        with self.assertRaises(ValueError):
+            ci_shards.should_run("build", "不存在的步骤")
+
+    def test_record_appends_jsonl(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "nested" / "timings.jsonl"
+            ci_shards.record(str(path), "编译测试", 1.23456, 0, ["cargo", "test"])
+            ci_shards.record(str(path), "构建运行二进制", 2.0, 1, ["cargo", "build"])
+            rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["name"], "编译测试")
+        self.assertEqual(rows[0]["seconds"], 1.235)
+        self.assertEqual(rows[0]["status"], 0)
+        self.assertEqual(rows[0]["command"], ["cargo", "test"])
+        self.assertEqual(rows[1]["status"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

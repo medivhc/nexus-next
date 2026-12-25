@@ -8,7 +8,9 @@ import sys
 
 # The exact set of jobs the gate job declares in needs:. Anything else means
 # the workflow changed without updating this gate, which must fail closed.
-EXPECTED_JOBS = {"plan", "sanity", "smoke", "ci", "compat", "web", "platforms"}
+EXPECTED_JOBS = {
+    "plan", "sanity", "smoke", "ci-lint", "ci-build", "ci-test", "compat", "web", "platforms"
+}
 
 
 def check(needs: dict) -> list[str]:
@@ -21,8 +23,9 @@ def check(needs: dict) -> list[str]:
     if needs.get("plan", {}).get("result") != "success":
         return errors + ["CI plan failed; cannot trust selective skips"]
     for job, key in (
-        ("sanity", None), ("smoke", "smoke"), ("ci", "full"),
-        ("compat", "compat"), ("web", "web"), ("platforms", "platforms")
+        ("sanity", None), ("smoke", "smoke"),
+        ("ci-lint", "full"), ("ci-build", "full"), ("ci-test", "full"),
+        ("compat", "compat"), ("web", "web"), ("platforms", "platforms"),
     ):
         actual = needs.get(job, {}).get("result")
         value = needs["plan"].get("outputs", {}).get(key) if key else "true"
