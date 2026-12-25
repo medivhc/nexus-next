@@ -66,13 +66,13 @@ public final class RelayPickerActivity extends Activity {
     private CheckBox rendezvousFallback;
     private boolean rendering;
 
-    private static final int COLOR_BG = 0xFFF0F4F8;
-    private static final int COLOR_CARD = 0xFFFFFFFF;
-    private static final int COLOR_PRIMARY = 0xFF2563EB;
-    private static final int COLOR_TEXT = 0xFF171C1F;
-    private static final int COLOR_MUTED = 0xFF434655;
-    private static final int COLOR_BORDER = 0xFFC3C6D7;
-    private static final int COLOR_ERROR = 0xFFBA1A1A;
+    private int COLOR_BG;
+    private int COLOR_CARD;
+    private int COLOR_PRIMARY;
+    private int COLOR_TEXT;
+    private int COLOR_MUTED;
+    private int COLOR_BORDER;
+    private int COLOR_ERROR;
 
     static String selected(Context context) {
         ConnectionStore.LoadResult loaded = ConnectionStore.load(
@@ -92,6 +92,14 @@ public final class RelayPickerActivity extends Activity {
 
     @Override
     protected void onCreate(Bundle state) {
+        NexusTheme.Palette pal = NexusTheme.apply(this);
+        COLOR_BG = pal.canvas;
+        COLOR_CARD = pal.card;
+        COLOR_PRIMARY = pal.primary;
+        COLOR_TEXT = pal.text;
+        COLOR_MUTED = pal.textSecondary;
+        COLOR_BORDER = pal.border;
+        COLOR_ERROR = pal.danger;
         super.onCreate(state);
         SharedPreferences connectionPrefs = getSharedPreferences(ConnectionSettings.PREFS, MODE_PRIVATE);
         SharedPreferences legacyPrefs = getSharedPreferences(PREFS, MODE_PRIVATE);
