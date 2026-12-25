@@ -650,6 +650,9 @@ pub(crate) struct RelayHealth {
     pub(crate) over_limit: Vec<PoolCandidate>,
     /// R288：已 pin 到 vendor 共享池、当前应保持连接的中继集合。
     pub(crate) pool_pinned: Vec<RelayUrl>,
+    /// R291：已下发 vendor 的池 path 集合（configured 健康中继子集）；
+    /// 与 pool_pinned 分开记，任一变化都要重新下发。
+    pub(crate) pool_path_relays: Vec<RelayUrl>,
     /// R288：当前登记在 Endpoint RelayMap 里的候选（隔离时移除、恢复时放回）。
     pub(crate) inserted: Vec<RelayUrl>,
     /// R289：成功 `/ping` 样本的 EWMA（毫秒）；仅成功样本更新。
@@ -1335,12 +1338,25 @@ pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>
             }
             out
         };
+        // R291：池 path 只开 configured 健康中继；公共后备只 pin 保持
+        // 连接，隔离/移除的 configured 中继离开 path 集合后 vendor
+        // 关闭其已开 path，把配额还给直连/custom。
+        let desired_path: Vec<RelayUrl> = {
+            let h = health.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::new();
+            for (u, _) in h.configured.iter() {
+                if !h.quarantined.contains_key(u) && !out.contains(u) {
+                    out.push(u.clone());
+                }
+            }
+            out
+        };
         let pin_changed = {
             let h = health.lock().unwrap_or_else(|e| e.into_inner());
-            h.pool_pinned != desired_pin
+            h.pool_pinned != desired_pin || h.pool_path_relays != desired_path
         };
         if pin_changed {
-            ep.nexus_set_pool_relays(desired_pin.clone()).await;
+            ep.nexus_set_pool_relays(desired_pin.clone(), desired_path.clone()).await;
             let own: Vec<RelayUrl> = {
                 let h = health.lock().unwrap_or_else(|e| e.into_inner());
                 h.configured
@@ -1350,7 +1366,9 @@ pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>
                     .collect()
             };
             ep.nexus_set_own_relays(own);
-            health.lock().unwrap_or_else(|e| e.into_inner()).pool_pinned = desired_pin.clone();
+            let mut h = health.lock().unwrap_or_else(|e| e.into_inner());
+            h.pool_pinned = desired_pin.clone();
+            h.pool_path_relays = desired_path.clone();
         }
         let now = Instant::now();
         // 连接路径活动证据：选中中继路径 rx_bytes 5s 无增长 → 疑似黑洞（只在连接仍 connected 时作为隔离门槛）。

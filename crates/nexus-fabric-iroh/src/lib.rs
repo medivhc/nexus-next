@@ -671,7 +671,7 @@ impl IrohTransport {
             let initial_pool: Vec<RelayUrl> = relay.iter().cloned().chain(fallback_relays.iter().cloned()).collect();
             if tokio::runtime::Handle::try_current().is_ok() {
                 // 立即 pin 全部初始活跃中继（R288），不必等监控第一拍。
-                ep.nexus_set_pool_relays(initial_pool.clone()).await;
+                ep.nexus_set_pool_relays(initial_pool.clone(), relay.clone()).await;
                 ep.nexus_set_own_relays(relay.clone());
                 tokio::spawn(pool::monitor_relays(ep.clone(), h.clone(), egress_proxy.clone()));
                 tokio::spawn(conn_diag::watch_home_relay(ep.clone()));
@@ -750,7 +750,8 @@ impl IrohTransport {
         h.over_limit = over;
     }
 
-    /// R288：当前应保持连接的中继（活跃自有+公共后备，去掉已隔离的）。
+    /// R288/R291：当前应保持连接（pin）的中继（活跃自有+公共后备，去掉
+    /// 已隔离的）。公共后备只保持中继连接待命，不在此开 QUIC path。
     #[cfg(not(target_arch = "wasm32"))]
     fn active_pool_urls(&self) -> Vec<RelayUrl> {
         let h = self.health.lock().unwrap_or_else(|e| e.into_inner());
@@ -764,6 +765,9 @@ impl IrohTransport {
     }
 
     /// R291：当前活跃自有中继 URL（公共后备不参与自有优先档）。
+    /// 同时是池 path 集合：只有 configured 健康中继在每条连接上常开
+    /// path，公共后备/已隔离中继不开，配额留给直连/custom 路径；
+    /// 自有全失效时 standby 机制按需打开一条后备 path。
     #[cfg(not(target_arch = "wasm32"))]
     fn active_own_urls(&self) -> Vec<RelayUrl> {
         let h = self.health.lock().unwrap_or_else(|e| e.into_inner());
@@ -1066,6 +1070,8 @@ fn strip_unusable_relays(addr: &mut EndpointAddr, allow_loopback: bool) {
 /// R291：hint 通告哪些中继。自有/configured 全部通告（含暂时隔离的，
 /// 恢复后对端照旧能找到）；公共后备不通告。没有自有时通告单个后备：
 /// 优先当前 home，否则后备表第一个——纯公共节点的 hint 不能没有中继。
+/// （wasm 节点无池健康状态，current_addr 直接保留 ep.addr() 的 home。）
+#[cfg(not(target_arch = "wasm32"))]
 fn select_advertised_relays(
     own: &[RelayUrl],
     fallback: &[RelayUrl],
@@ -1608,7 +1614,9 @@ impl Transport for IrohTransport {
         #[cfg(target_arch = "wasm32")]
         self.ep.insert_relay(url.clone(), std::sync::Arc::new(iroh::RelayConfig::new(url.clone(), None))).await;
         #[cfg(not(target_arch = "wasm32"))]
-        self.ep.nexus_set_pool_relays(self.active_pool_urls()).await;
+        self.ep
+            .nexus_set_pool_relays(self.active_pool_urls(), self.active_own_urls())
+            .await;
         #[cfg(not(target_arch = "wasm32"))]
         self.apply_own_relay_priority();
         Ok(())
@@ -1677,7 +1685,9 @@ impl Transport for IrohTransport {
             let mut h = self.health.lock().unwrap_or_else(|e| e.into_inner());
             h.inserted = new_active.iter().filter(|u| !h.quarantined.contains_key(*u)).cloned().collect();
         }
-        self.ep.nexus_set_pool_relays(self.active_pool_urls()).await;
+        self.ep
+            .nexus_set_pool_relays(self.active_pool_urls(), self.active_own_urls())
+            .await;
         self.apply_own_relay_priority();
         let _ = old_active;
         Ok(())

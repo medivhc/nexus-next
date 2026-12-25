@@ -1471,11 +1471,18 @@ impl Endpoint {
         self.inner.nexus_relay_pool_status()
     }
 
-    /// NEXUS (R288): pin the shared relay pool on this endpoint so every
+    /// NEXUS (R288/R291): pin the shared relay pool on this endpoint so every
     /// listed relay keeps an active connection, independent of which single
     /// relay happens to be selected as home.
-    pub async fn nexus_set_pool_relays(&self, relays: Vec<RelayUrl>) {
-        self.inner.nexus_set_pool_relays(relays).await;
+    ///
+    /// `pinned` relays stay connected (public fallback included, so failover
+    /// never waits for a fresh relay connection); `path_relays` is the subset
+    /// (configured/own healthy relays only) that additionally gets a QUIC
+    /// path opened on every connection. Opening paths over every pinned
+    /// relay would let unreachable public fallback relays exhaust the
+    /// multipath path budget and starve direct/custom paths.
+    pub async fn nexus_set_pool_relays(&self, pinned: Vec<RelayUrl>, path_relays: Vec<RelayUrl>) {
+        self.inner.nexus_set_pool_relays(pinned, path_relays).await;
     }
     /// NEXUS (R289): inform the relay actor that the internal home relay is
     /// degraded at the probe layer alone (no connection/path isolation).

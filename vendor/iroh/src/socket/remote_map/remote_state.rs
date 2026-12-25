@@ -35,7 +35,7 @@ use crate::{
     address_lookup::{AddressLookupFailed, AddressLookupServices, Item as AddressLookupItem},
     endpoint::DirectAddr,
     socket::{
-        Metrics as SocketMetrics, RELAY_PATH_MAX_IDLE_TIMEOUT,
+        MAX_MULTIPATH_PATHS, Metrics as SocketMetrics, RELAY_PATH_MAX_IDLE_TIMEOUT,
         remote_map::remote_state::path_watcher::PathStateSender,
         transports::{self, OwnedTransmit, TransportsSender},
     },
@@ -47,6 +47,33 @@ mod remote_info;
 
 /// NEXUS: 为 true 时恢复 iroh 原来的行为（只保留并使用一条直连路径）。
 const NEXUS_SINGLE_IP_PATH: bool = false;
+
+/// NEXUS (R291): multipath slots always reserved for direct/custom paths.
+/// Relay paths opened for the shared pool must never consume these, or a
+/// pool full of (possibly unreachable) relays starves a later direct path.
+const NEXUS_POOL_PATH_RESERVE: usize = 3;
+
+/// NEXUS (R291): maximum relay paths per connection, pool-opened and
+/// otherwise. With `MAX_MULTIPATH_PATHS = 8` this leaves 3 slots for
+/// direct/custom paths at all times.
+const NEXUS_MAX_RELAY_PATHS: usize =
+    (MAX_MULTIPATH_PATHS as usize).saturating_sub(NEXUS_POOL_PATH_RESERVE);
+
+/// NEXUS (R291): pool relays to newly open on a connection that already has
+/// relay paths to `existing_relay_urls`, honoring the relay-path budget.
+/// Already-open pool relays and non-pool relay paths (initial/standby)
+/// both count against the budget.
+fn nexus_pool_paths_to_open(
+    pool: &[iroh_base::RelayUrl],
+    existing_relay_urls: &[iroh_base::RelayUrl],
+) -> Vec<iroh_base::RelayUrl> {
+    let slots = NEXUS_MAX_RELAY_PATHS.saturating_sub(existing_relay_urls.len());
+    pool.iter()
+        .filter(|url| !existing_relay_urls.contains(url))
+        .take(slots)
+        .cloned()
+        .collect()
+}
 
 /// NEXUS: 按流量计费的本机地址（由 Nexus 按网络接口判断后设置，见 [`crate::nexus_set_metered_ips`]）。
 /// 从这些地址出去的直连路径是 Backup：只在没有别的直连路径时承担数据；交互冗余照样用它。
@@ -121,8 +148,14 @@ type AddrEvents = MergeUnbounded<
 /// and select the best path etc.
 pub(super) struct RemoteStateActor {
     nexus_relay_assist: n0_watcher::Direct<super::NexusRelayAssist>,
-    /// NEXUS (R288): shared relay pool URLs kept connected by this endpoint.
-    nexus_pool_relays: n0_watcher::Direct<Vec<iroh_base::RelayUrl>>,
+    /// NEXUS (R288/R291): configured healthy pool relays that get a QUIC
+    /// path on every connection. Public fallback relays are pinned at the
+    /// relay layer only and never appear here, so they cannot exhaust the
+    /// multipath budget; failover opens one on demand via standby.
+    nexus_pool_path_relays: n0_watcher::Direct<Vec<iroh_base::RelayUrl>>,
+    /// NEXUS (R291): pool path relays already applied to connections, so a
+    /// relay leaving the set (quarantine/removal) gets its paths closed.
+    nexus_pool_path_relays_applied: Vec<iroh_base::RelayUrl>,
     /// All connections we have to this remote endpoint.
     connections: FxHashMap<ConnId, ConnectionState>,
     /// State of the actor and hooks into the rest of the remote endpoint.
@@ -206,11 +239,12 @@ impl RemoteStateActor {
         address_lookup: AddressLookupServices,
         path_selector: Arc<dyn PathSelector>,
         nexus_relay_assist: n0_watcher::Direct<super::NexusRelayAssist>,
-    nexus_pool_relays: n0_watcher::Direct<Vec<iroh_base::RelayUrl>>,
+        nexus_pool_path_relays: n0_watcher::Direct<Vec<iroh_base::RelayUrl>>,
     ) -> Self {
         Self {
             nexus_relay_assist,
-            nexus_pool_relays,
+            nexus_pool_path_relays,
+            nexus_pool_path_relays_applied: Vec::new(),
             connections: FxHashMap::default(),
             state: State {
                 endpoint_id,
@@ -352,10 +386,12 @@ impl RemoteStateActor {
                         self.select_path();
                     }
                 }
-                changed = self.nexus_pool_relays.updated() => {
-                    if changed.is_ok() && !self.connections.is_empty() {
+                changed = self.nexus_pool_path_relays.updated() => {
+                    if changed.is_ok() {
                         self.refresh_nexus_pool_paths();
-                        self.select_path();
+                        if !self.connections.is_empty() {
+                            self.select_path();
+                        }
                     }
                 }
                 _ = nexus_retry.tick(), if !self.connections.is_empty() && self.nexus_relay_assist.get().standby.is_some() => {
@@ -494,32 +530,40 @@ impl RemoteStateActor {
                 .state
                 .register_and_configure_path(conn_id, conn_state, &path);
 
-            // NEXUS (R288): keep relay paths open on all relays both sides
-            // share in the pool, regardless of which one carried the first
+            // NEXUS (R288/R291): keep relay paths open on the configured
+            // healthy pool relays, regardless of which one carried the first
             // packet; a single relay failure then never leaves zero paths.
+            // Relay addresses merely known for the peer (old hints, public
+            // fallback) do not get paths opened here: unreachable fallback
+            // relays would exhaust the multipath budget and starve direct
+            // paths. The initial path stays, and standby failover opens a
+            // fallback path on demand when configured relays fail.
             if conn.side().is_client() {
                 let _ = path_remote;
-                let relays = self
-                    .state
+                let pool = self.nexus_pool_path_relays.get();
+                let existing: Vec<iroh_base::RelayUrl> = conn_state
                     .paths
-                    .addrs()
-                    .filter(|addr| addr.is_relay())
-                    .map(|addr| transports::FourTuple::from_remote(addr.clone()))
-                    .collect::<Vec<_>>();
-                for open_addr in relays {
-                    self.state
-                        .open_path_on_conn(conn_id, conn_state, &conn, &open_addr);
-                }
-                // NEXUS (R288): also open paths over every relay in the local
-                // shared pool, so any relay both sides keep connected can carry
-                // the connection without waiting for a failure or standby.
-                for url in self.nexus_pool_relays.get() {
+                    .values()
+                    .filter_map(|addr| match addr {
+                        transports::FourTuple::Relay { url, .. } => Some(url.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                for url in nexus_pool_paths_to_open(&pool, &existing) {
                     let open_addr = transports::FourTuple::Relay {
                         url,
                         endpoint_id: self.state.endpoint_id,
                     };
                     self.state
                         .open_path_on_conn(conn_id, conn_state, &conn, &open_addr);
+                }
+                // Remember what was applied (union: older connections may
+                // still carry relays from a previous, larger set) so a
+                // later removal closes those paths in refresh.
+                for url in pool {
+                    if !self.nexus_pool_path_relays_applied.contains(&url) {
+                        self.nexus_pool_path_relays_applied.push(url);
+                    }
                 }
             }
         }
@@ -880,13 +924,72 @@ impl RemoteStateActor {
         }
     }
 
-    /// NEXUS (R288): open paths on every relay in the shared pool for all connections.
+    /// NEXUS (R288/R291): reconcile pool relay paths on all connections
+    /// with the configured healthy pool set: close paths for relays that
+    /// left the set (quarantined/removed, freeing multipath slots), and
+    /// open paths for relays in the set within the relay-path budget that
+    /// reserves slots for direct/custom paths.
     fn refresh_nexus_pool_paths(&mut self) {
         let endpoint_id = self.state.endpoint_id;
-        let relays: Vec<iroh_base::RelayUrl> = self.nexus_pool_relays.get();
-        for url in relays {
-            self.open_path_on_all_conns(&transports::FourTuple::Relay { url, endpoint_id });
+        let relays: Vec<iroh_base::RelayUrl> = self.nexus_pool_path_relays.get();
+        let removed: Vec<iroh_base::RelayUrl> = self
+            .nexus_pool_path_relays_applied
+            .iter()
+            .filter(|url| !relays.contains(url))
+            .cloned()
+            .collect();
+        if !removed.is_empty() {
+            // Queued opens for removed relays must not resurrect them.
+            self.state.pending_open_paths.retain(|addr| {
+                !matches!(addr, transports::FourTuple::Relay { url, .. } if removed.contains(url))
+            });
+            for (conn_id, conn_state) in self.connections.iter() {
+                let Some(conn) = conn_state.handle.upgrade() else {
+                    continue;
+                };
+                // Only the client closes paths (see apply_selected_path).
+                if conn.side().is_server() {
+                    continue;
+                }
+                for (path_id, addr) in conn_state.paths.iter() {
+                    let transports::FourTuple::Relay { url, .. } = addr else {
+                        continue;
+                    };
+                    if !removed.contains(url) {
+                        continue;
+                    }
+                    if let Some(path) = conn.path(*path_id) {
+                        // LastOpenPath: keep it; standby failover adds an
+                        // alternative and selection moves off it.
+                        if let Err(err) = path.close() {
+                            trace!(%err, %conn_id, %path_id, ?url, "NEXUS: closing removed pool relay path failed");
+                        }
+                    }
+                }
+            }
         }
+        for (conn_id, conn_state) in self.connections.iter() {
+            let Some(conn) = conn_state.handle.upgrade() else {
+                continue;
+            };
+            let existing: Vec<iroh_base::RelayUrl> = conn_state
+                .paths
+                .values()
+                .filter_map(|addr| match addr {
+                    transports::FourTuple::Relay { url, .. } => Some(url.clone()),
+                    _ => None,
+                })
+                .collect();
+            for url in nexus_pool_paths_to_open(&relays, &existing) {
+                self.state.open_path_on_conn(
+                    *conn_id,
+                    conn_state,
+                    &conn,
+                    &transports::FourTuple::Relay { url, endpoint_id },
+                );
+            }
+        }
+        self.nexus_pool_path_relays_applied = relays;
     }
 
     fn open_path_on_all_conns(&mut self, open_addr: &transports::FourTuple) {
@@ -1755,6 +1858,31 @@ async fn maybe_next<S: Stream + Unpin>(maybe_stream: Option<&mut S>) -> Option<O
 #[cfg(all(test, not(wasm_browser)))]
 mod tests {
     use super::*;
+
+    fn relay_url(n: u8) -> iroh_base::RelayUrl {
+        format!("https://relay-{n}.example").parse().unwrap()
+    }
+
+    // NEXUS (R291): pool relay paths reserve multipath slots for
+    // direct/custom paths and never reopen already-open relays.
+    #[test]
+    fn nexus_pool_path_budget_reserves_direct_slots() {
+        assert_eq!(NEXUS_MAX_RELAY_PATHS + NEXUS_POOL_PATH_RESERVE, MAX_MULTIPATH_PATHS as usize);
+        let pool: Vec<_> = (0..8).map(relay_url).collect();
+        // No existing relay paths: at most the relay budget opens,
+        // leaving the reserve for direct/custom paths.
+        let opened = nexus_pool_paths_to_open(&pool, &[]);
+        assert_eq!(opened.len(), NEXUS_MAX_RELAY_PATHS);
+        assert_eq!(opened, pool[..NEXUS_MAX_RELAY_PATHS].to_vec());
+        // Existing pool + standby relay paths count against the budget.
+        let existing = vec![pool[0].clone(), relay_url(99)];
+        let opened = nexus_pool_paths_to_open(&pool, &existing);
+        assert_eq!(opened.len(), NEXUS_MAX_RELAY_PATHS - 2);
+        assert!(!opened.contains(&pool[0]));
+        // Budget exhausted by relay paths: nothing more opens.
+        let full: Vec<_> = (0..NEXUS_MAX_RELAY_PATHS as u8).map(|n| relay_url(50 + n)).collect();
+        assert!(nexus_pool_paths_to_open(&pool, &full).is_empty());
+    }
 
     #[tokio::test]
     async fn blocked_relay_does_not_delay_direct_initial() {

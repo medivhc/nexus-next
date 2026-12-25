@@ -1284,10 +1284,15 @@ impl EndpointInner {
         self.actor_sender.send(ActorMessage::NexusRelayContinuity { standby, hot_home, failed }).await.ok();
     }
 
-    /// NEXUS (R288): pin relays in the shared pool so all stay connected.
-    pub(crate) async fn nexus_set_pool_relays(&self, relays: Vec<RelayUrl>) {
+    /// NEXUS (R288/R291): pin relays in the shared pool so all stay
+    /// connected; only `path_relays` get paths opened per connection.
+    pub(crate) async fn nexus_set_pool_relays(
+        &self,
+        pinned: Vec<RelayUrl>,
+        path_relays: Vec<RelayUrl>,
+    ) {
         self.actor_sender
-            .send(ActorMessage::NexusPoolRelays(relays))
+            .send(ActorMessage::NexusPoolRelays { pinned, path_relays })
             .await
             .ok();
     }
@@ -1424,7 +1429,7 @@ impl EndpointInner {
 enum ActorMessage {
     NetworkChange,
     NexusRelayContinuity { standby: Option<RelayUrl>, hot_home: Option<RelayUrl>, failed: Vec<RelayUrl> },
-    NexusPoolRelays(Vec<RelayUrl>),
+    NexusPoolRelays { pinned: Vec<RelayUrl>, path_relays: Vec<RelayUrl> },
     NexusHomeDegraded(Option<RelayUrl>),
     RelayMapChange,
     #[debug("ResolveRemote(..)")]
@@ -1847,11 +1852,13 @@ impl Actor {
                     .await;
                 self.remote_map.set_nexus_relay_continuity(standby, hot_home, failed);
             }
-            ActorMessage::NexusPoolRelays(relays) => {
+            ActorMessage::NexusPoolRelays { pinned, path_relays } => {
+                // Pinned relays (public fallback included) only keep their
+                // relay connection; path relays additionally open QUIC paths.
                 self.transports_network_change
-                    .set_nexus_pool_relays(relays.clone())
+                    .set_nexus_pool_relays(pinned)
                     .await;
-                self.remote_map.set_nexus_pool_relays(relays);
+                self.remote_map.set_nexus_pool_path_relays(path_relays);
             }
             ActorMessage::NexusHomeDegraded(degraded) => {
                 self.transports_network_change
