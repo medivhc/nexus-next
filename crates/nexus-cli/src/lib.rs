@@ -2791,6 +2791,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         | CtlResponse::Jobs(_)
         | CtlResponse::JobListPage(_)
         | CtlResponse::TaskAuthorityOwner(_)
+        | CtlResponse::TaskAuthorityTarget(_)
         | CtlResponse::Drive(_) => {
             return fail(sink, EXIT_INTERNAL, "internal", "常驻程序的回应无法理解")
         }
