@@ -141,6 +141,18 @@ scenario! {
         use nexus_core_proto::job::JobStatus;
         use nexus_core_proto::task_authority::{Grant, OwnerReply, OwnerRequest, TargetFence, TargetReply, TargetRequest};
         use nexus_wire::{CtlRequest, CtlResponse};
+        // Local-only uses ephemeral loopback addresses and no discovery. Use a disposable
+        // authenticated Iroh transport relay on loopback so independent daemon restarts
+        // still have one stable rendezvous path; disable public discovery explicitly.
+        let mut relay_config = iroh_relay::server::ServerConfig::default();
+        relay_config.relay = Some(iroh_relay::server::RelayConfig::new(([127, 0, 0, 1], 0)));
+        let relay = iroh_relay::server::Server::spawn(relay_config).await.expect("fixture relay");
+        let relay_url = format!("http://{}", relay.http_addr().expect("fixture relay address"));
+        let daemon_args = ["--no-discovery", "--relay", relay_url.as_str()];
+        for node in ["authority", "owner", "target"] {
+            w.restart(node, &daemon_args).await;
+        }
+        eprintln!("R261 phase: enroll three independent daemons using loopback relay");
         let init = w.cli_ok("authority", &["init", "--skip-recovery-check", "--name", "authority"]).await;
         let root = PublicKey(init["root"].as_str().unwrap().parse::<NodeId>().unwrap().0);
         let authority = init["node_id"].as_str().unwrap().parse::<NodeId>().unwrap();
@@ -156,9 +168,10 @@ scenario! {
             "revision":1,"grants":[Grant {submitter: owner,target,capability:"echo".into()}]}});
         let path = w.data_dir("authority").join("task-authority.json");
         std::fs::write(&path, serde_json::to_vec(&config("initialize")).unwrap()).unwrap();
-        w.restart("authority", &["--local-only"]).await;
+        w.restart("authority", &daemon_args).await;
         w.wait_for_peer_status("owner", "authority", Duration::from_secs(20)).await;
         w.take_offline("target");
+        eprintln!("R261 phase: target stopped, owner submitting");
         // Native IPC goes to the owner's daemon; there is no target daemon to receive it.
         let submit = |key: &str| CtlRequest::TaskAuthorityOwner {authority,request:OwnerRequest::Submit{
             target,capability:"echo".into(),input:b"isolated-echo".to_vec(),key:key.into(),ttl_ms:0}};
@@ -167,18 +180,20 @@ scenario! {
         assert_eq!(queued.job.status, JobStatus::Queued);
         assert_eq!(queued.job.attempts,0);
         std::fs::write(&path, serde_json::to_vec(&config("resume")).unwrap()).unwrap();
-        w.restart("authority", &["--local-only"]).await;
+        w.restart("authority", &daemon_args).await;
         w.wait_for_peer_status("owner", "authority", Duration::from_secs(20)).await;
+        eprintln!("R261 phase: authority restarted, checking same receipt");
         let CtlResponse::TaskAuthorityOwner(OwnerReply::Receipt(same)) =
             authority_ctl(&w,"owner",submit("fixture-offline")).await else {panic!("reopened receipt")};
         assert!(same == queued,"idempotent receipt changed across process restart");
         let request = |lease_ms| TargetRequest::ClaimNext{capability:"echo".into(),worker:"fixture-echo".into(),lease_ms};
         let target_ctl = |request| CtlRequest::TaskAuthorityTarget{root,authority,request};
         assert!(matches!(authority_ctl(&w,"owner",target_ctl(request(30_000))).await,CtlResponse::Error(_)));
-        w.bring_online("target");
+        w.restart("target", &daemon_args).await;
         w.wait_for_peer_status("target", "authority", Duration::from_secs(20)).await;
         assert!(matches!(authority_ctl(&w,"target",CtlRequest::TaskAuthorityTarget{
             root: PublicKey([0;32]),authority,request:request(30_000)}).await,CtlResponse::Error(_)));
+        eprintln!("R261 phase: target restarted, claiming with pinned authority");
         let CtlResponse::TaskAuthorityTarget(TargetReply::Claimed(Some(claim))) =
             authority_ctl(&w,"target",target_ctl(request(30_000))).await else {panic!("target claim")};
         assert_eq!(claim.receipt.job.id,queued.job.id);
@@ -196,6 +211,7 @@ scenario! {
             authority_ctl(&w,"owner",status(queued.job.id.clone())).await else {panic!("result receipt")};
         assert_eq!(done.job.result,Some(b"isolated-echo".to_vec()));
         assert_eq!(done.job.attempts,1);
+        eprintln!("R261 phase: fenced completion verified");
         // Model a lost claim response / crashed client: never execute the claimed bytes.
         let CtlResponse::TaskAuthorityOwner(OwnerReply::Receipt(second)) =
             authority_ctl(&w,"owner",submit("fixture-uncertain")).await else {panic!("second receipt")};
@@ -209,7 +225,7 @@ scenario! {
             authority_ctl(&w,"owner",status(second.job.id)).await else {panic!("expiry receipt")};
         assert_eq!(unknown.job.status,JobStatus::Failed);
         assert_eq!(unknown.job.error.unwrap().code,"outcome_unknown");
-        w.bring_online("target");
+        w.restart("target", &daemon_args).await;
         w.wait_for_peer_status("target", "authority", Duration::from_secs(20)).await;
         assert!(matches!(authority_ctl(&w,"target",target_ctl(request(30_000))).await,
             CtlResponse::TaskAuthorityTarget(TargetReply::Claimed(None))));
