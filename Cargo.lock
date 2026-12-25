@@ -3237,6 +3237,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexus-mesh"
+version = "0.6.12"
+dependencies = [
+ "base64 0.22.1",
+ "blake3",
+ "bytes",
+ "ed25519-dalek",
+ "getrandom 0.3.4",
+ "nexus-mesh-core",
+ "noq",
+ "postcard",
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "sha1",
+ "socket2",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
 name = "nexus-mesh-core"
 version = "0.6.12"
 dependencies = [

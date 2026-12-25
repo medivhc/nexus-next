@@ -57,6 +57,7 @@ FORBIDDEN_DEPS = {
     # 接缝和 nexus-fabric 一样可以用 tokio 的读写接口（本机 TCP 连接的类型），不能碰仿真和网络实现。
     "nexus-sys": {"turmoil", "iroh"},
     "nexus-fabric": {"turmoil", "iroh"},
+    "nexus-mesh": {"turmoil", "iroh", "nexus-runtime"},
     "nexus-cli": {"turmoil", "nexus-sys-sim", "nexus-fabric-sim"},
     # Android 应用里的核心：和命令行一样只用真实的驱动。
     "nexus-android": {"turmoil", "nexus-sys-sim", "nexus-fabric-sim", "nexus-testkit"},

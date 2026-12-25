@@ -93,7 +93,7 @@ jobs:
         with:
           key: smoke
       - name: Unit tests for core protocol and network logic
-        run: cargo test --locked --quiet -p nexus-core-proto -p nexus-wire -p nexus-term-proto -p nexus-net-core -p nexus-mesh-core -p nexus-drive-core -p nexus-sys-sim -p nexus-web-core -p nexus-web
+        run: cargo test --locked --quiet -p nexus-core-proto -p nexus-wire -p nexus-term-proto -p nexus-net-core -p nexus-mesh-core -p nexus-mesh -p nexus-drive-core -p nexus-sys-sim -p nexus-web-core -p nexus-web
       - name: Clippy for nexus-web
         # crates/nexus-web is not covered by tools/ci.sh in PR mode: the
         # planner sends nexus-web-only PRs to smoke+web, skipping the ci job

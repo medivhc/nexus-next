@@ -20,6 +20,7 @@ nexus-web = { path = "crates/nexus-web" }
 nexus-web-ssh = { path = "crates/nexus-web-ssh" }
 nexus-net-core = { path = "crates/nexus-net-core" }
 nexus-mesh-core = { path = "crates/nexus-mesh-core" }
+nexus-mesh = { path = "crates/nexus-mesh" }
 nexus-drive-core = { path = "crates/nexus-drive-core" }
 nexus-sys = { path = "crates/nexus-sys" }
 nexus-sys-real = { path = "crates/nexus-sys-real" }
