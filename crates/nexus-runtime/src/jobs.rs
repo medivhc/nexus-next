@@ -229,14 +229,16 @@ impl JobStore {
     /// Plan exactly the existing count-based eviction, then account the
     /// candidate and all retained records. No mutation until all checks pass.
     /// Byte pressure alone must not evict any additional terminal receipt.
-    fn admission_plan(&self, job: &Job, now: Timestamp, global: usize, per_owner: usize)
+    fn admission_plan(&self, job: &Job, now: Timestamp, limits: Option<(usize, usize)>)
         -> Result<Vec<String>, WireError>
     {
         let remove_count = self.jobs.len().saturating_add(1).saturating_sub(MAX_STORED_JOBS);
-        let mut terminal: Vec<_> = self.jobs.iter()
-            .filter(|(_, job)| Self::evictable(job, now))
-            .map(|(id, job)| (job.updated_at, id.as_str()))
-            .collect();
+        let mut terminal: Vec<_> = if remove_count == 0 {
+            Vec::new()
+        } else {
+            self.jobs.iter().filter(|(_, job)| Self::evictable(job, now))
+                .map(|(id, job)| (job.updated_at, id.as_str())).collect()
+        };
         if terminal.len() < remove_count {
             return Err(quota_error("任务簿已满；请稍后重试，保留原幂等键"));
         }
@@ -244,6 +246,10 @@ impl JobStore {
         let remove: std::collections::BTreeSet<&str> = terminal.into_iter()
             .take(remove_count).map(|(_, id)| id).collect();
 
+        // Direct-job mode preserves the original count-only admission semantics.
+        let Some((global, per_owner)) = limits else {
+            return Ok(remove.into_iter().map(str::to_owned).collect());
+        };
         let new_bytes = entry_reservation(&job.id, job)?;
         let mut total = JOB_MAP_HEADER_RESERVE.checked_add(new_bytes)
             .ok_or_else(|| quota_error("任务存储字节计量溢出"))?;
@@ -486,7 +492,8 @@ impl<T: Transport, S: System> Node<T, S> {
         let job = Job::new(id, capability, owner, input, idempotency_key, now, ttl_ms)
             .map_err(|why| job_err(ErrorCode::InvalidInput, why))?;
         let mut store = self.jobs.borrow_mut();
-        let remove = store.admission_plan(&job, now, MAX_JOB_STORE_BYTES, MAX_JOB_OWNER_BYTES)?;
+        let limits = self.job_admission_budget.then_some((MAX_JOB_STORE_BYTES, MAX_JOB_OWNER_BYTES));
+        let remove = store.admission_plan(&job, now, limits)?;
         for id in remove {
             store.jobs.remove(&id);
         }
@@ -1086,13 +1093,14 @@ mod persistence_format_tests {
         let total = JOB_MAP_HEADER_RESERVE + new_bytes + old_bytes + active_bytes;
         let owner = new_bytes + old_bytes;
         let before = postcard::to_allocvec(&store).unwrap();
-        assert!(store.admission_plan(&new, Timestamp(2), total, owner).unwrap().is_empty());
-        let global_err = store.admission_plan(&new, Timestamp(2), total - 1, owner).unwrap_err();
+        assert!(store.admission_plan(&new, Timestamp(2), Some((total, owner))).unwrap().is_empty());
+        let global_err = store.admission_plan(&new, Timestamp(2), Some((total - 1, owner))).unwrap_err();
         assert!(global_err.message.contains("全局字节"));
-        let owner_err = store.admission_plan(&new, Timestamp(2), total, owner - 1).unwrap_err();
+        let owner_err = store.admission_plan(&new, Timestamp(2), Some((total, owner - 1))).unwrap_err();
         assert!(owner_err.message.contains("所有者字节"));
         assert_eq!(postcard::to_allocvec(&store).unwrap(), before);
-        assert!(store.admission_plan(&new, Timestamp(2), 0, usize::MAX).is_err());
+        assert!(store.admission_plan(&new, Timestamp(2), Some((0, usize::MAX))).is_err());
+        assert!(store.admission_plan(&new, Timestamp(2), None).unwrap().is_empty());
     }
 
     // covers: R261
@@ -1111,9 +1119,9 @@ mod persistence_format_tests {
         let candidate = Job::new("candidate".into(), "echo".into(), "local".into(), vec![],
             None, Timestamp(2000), DEFAULT_TTL_MS).unwrap();
         let before = postcard::to_allocvec(&store).unwrap();
-        assert!(store.admission_plan(&candidate, Timestamp(2000), 1, MAX_JOB_OWNER_BYTES).is_err());
+        assert!(store.admission_plan(&candidate, Timestamp(2000), Some((1, MAX_JOB_OWNER_BYTES))).is_err());
         assert_eq!(postcard::to_allocvec(&store).unwrap(), before);
-        let planned = store.admission_plan(&candidate, Timestamp(2000), MAX_JOB_STORE_BYTES, MAX_JOB_OWNER_BYTES).unwrap();
+        let planned = store.admission_plan(&candidate, Timestamp(2000), Some((MAX_JOB_STORE_BYTES, MAX_JOB_OWNER_BYTES))).unwrap();
         assert_eq!(planned, ["fixture-0000"]);
         assert_eq!(postcard::to_allocvec(&store).unwrap(), before);
     }

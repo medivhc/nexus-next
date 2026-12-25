@@ -97,7 +97,7 @@ class Node:
         return json.loads(p.stdout)
 
     @contextmanager
-    def daemon(self, network, rendezvous=None, relay_only=None, proxy_from_env=False):
+    def daemon(self, network, rendezvous=None, relay_only=None, proxy_from_env=False, daemon_args=()):
         policy = {
             "loopback": ["--local-only"],
             "direct": ["--relay", "disabled", "--no-discovery", "--rendezvous", "disabled"],
@@ -111,7 +111,7 @@ class Node:
             policy.extend(["--rendezvous", rendezvous])
         with (self.root / "daemon.log").open("wb") as log:
             child = subprocess.Popen(
-                [*self.prefix, "daemon", "--name", self.name, *policy],
+                [*self.prefix, "daemon", "--name", self.name, *policy, *daemon_args],
                 stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=self.root, env=self.env,
             )
             try:

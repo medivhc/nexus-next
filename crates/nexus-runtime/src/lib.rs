@@ -895,10 +895,17 @@ pub struct Node<T, S: System> {
     recovery_shares: RefCell<recovery_shares::SharesState>,
     /// 统一异步任务（R261）：任务簿，持久化在数据目录。
     jobs: RefCell<jobs::JobStore>,
+    /// Explicit startup-only experimental budgeting; defaults to count-only admission.
+    job_admission_budget: bool,
 }
 
 impl<T: Transport, S: System> Node<T, S> {
     pub fn new(transport: T, system: S, name: &str) -> io::Result<Self> {
+        Self::new_with_job_admission_budget(transport, system, name, false)
+    }
+
+    /// Startup-only opt-in for experiments; no persisted state or remote mutation.
+    pub fn new_with_job_admission_budget(transport: T, system: S, name: &str, job_admission_budget: bool) -> io::Result<Self> {
         let trust = Trust {
             root: load(&system, KEY_ROOT_PUB)?,
             roster: match system.store_get(KEY_ROSTER)? {
@@ -1032,6 +1039,7 @@ impl<T: Transport, S: System> Node<T, S> {
             push_rx: RefCell::new(Some(push_rx)),
             recovery_shares: RefCell::default(),
             jobs,
+            job_admission_budget,
         })
     }
 
@@ -6043,13 +6051,10 @@ mod tests {
         let mut rows = BTreeMap::new();
         for i in 0..1024 {
             let id = format!("fixture-{i}");
-            // 1023 protected small terminal records and a single active
-            // unkeyed job exercise the count ceiling independently of bytes.
-            let key = if i == 0 { Some("original".to_string()) }
-                else if i == 1 { None } else { Some(format!("protected-{i}")) };
+            let key = (i == 0).then(|| "original".to_string());
             let mut job = Job::new(id.clone(), "echo".into(), "local".into(),
                 b"hello".to_vec(), key, Timestamp(0), DEFAULT_TTL_MS).unwrap();
-            if i != 1 {
+            if i == 0 {
                 job.cancel(Timestamp(0)).unwrap();
             }
             rows.insert(id, job);
@@ -6100,7 +6105,7 @@ mod tests {
         }
         let disk = postcard::to_allocvec(&LegacyStore { jobs: rows }).unwrap();
         state.store.borrow_mut().insert("jobs-v1".into(), disk.clone());
-        let node = Node::new(TestTransport::default(), TestSystem(state.clone()), "home").unwrap();
+        let node = Node::new_with_job_admission_budget(TestTransport::default(), TestSystem(state.clone()), "home", true).unwrap();
         assert!(matches!(node.ctl_job_submit(None, None, "echo".into(), vec![], Some("new".into()), 0).await,
             Err(e) if e.code == ErrorCode::InvalidState && e.message.contains("所有者字节")));
         assert_eq!(state.store.borrow().get("jobs-v1"), Some(&disk));
@@ -6115,7 +6120,7 @@ mod tests {
             else { panic!("expected completion") };
         assert_eq!(done.result, Some(result));
         drop(node);
-        let reopened = Node::new(TestTransport::default(), TestSystem(state), "home").unwrap();
+        let reopened = Node::new_with_job_admission_budget(TestTransport::default(), TestSystem(state), "home", true).unwrap();
         let CtlResponse::Job(after) = reopened.ctl_job_submit(None, None, "echo".into(), vec![],
             Some("key-0".into()), 0).await.unwrap() else { panic!("expected retained receipt") };
         assert_eq!(after, done);

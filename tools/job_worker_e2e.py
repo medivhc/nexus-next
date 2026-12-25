@@ -240,26 +240,44 @@ def remote_owner_replacement(binary, root):
 
 
 def quota_saturation(binary, root):
-    # Real CLI, default limits, no test-only quota switch. 256 KiB input plus
-    # reserved max result means the per-owner 16 MiB cap rejects by 32 jobs.
-    node = Node(binary, root, "quota-fixture")
-    with node.daemon("loopback"):
+    # Ordinary direct mode must retain the existing count-only contract.
+    default_node = Node(binary, root / "default", "quota-default")
+    with default_node.daemon("loopback"):
+        default_node.cli("init", "--name", default_node.name, "--skip-recovery-check")
+        payload = default_node.root / "max-input"
+        payload.write_bytes(b"x" * (256 * 1024))
+        default_ids = []
+        for i in range(32):
+            row = default_node.cli("job", "submit", CAP, "--input-file", str(payload),
+                                   "--idempotency-key", f"default-{i}", "--ttl", "5m")
+            default_ids.append(row["id"])
+        require(len(set(default_ids)) == 32, "default admission changed with experimental quota")
+    print("PASS: default direct queue accepts 32 max-size inputs without opt-in")
+
+    # Only the explicit startup flag enables the experimental policy.
+    node = Node(binary, root / "opt-in", "quota-fixture")
+    flags = ["--job-admission-budget"]
+    def expect_rejected():
+        p = subprocess.run([*node.prefix, "job", "submit", CAP, "--input-file", str(payload),
+                            "--idempotency-key", "quota-31", "--ttl", "5m", "--json"],
+                           cwd=node.root, env=node.env, capture_output=True, timeout=35, check=False)
+        require(p.returncode != 0, "quota admitted the 32nd max-sized task")
+        error = json.loads(p.stderr)
+        require(error["error"] == "invalid_state" and "所有者字节" in error["message"],
+                "quota admission did not return structured owner-limit error")
+
+    with node.daemon("loopback", daemon_args=flags):
         node.cli("init", "--name", node.name, "--skip-recovery-check")
         payload = node.root / "max-input"
         payload.write_bytes(b"x" * (256 * 1024))
         accepted = []
-        for i in range(32):
-            args = ["job", "submit", CAP, "--input-file", str(payload),
-                    "--idempotency-key", f"quota-{i}", "--ttl", "5m"]
-            p = subprocess.run([*node.prefix, *args, "--json"], cwd=node.root,
-                               env=node.env, capture_output=True, timeout=35, check=False)
-            if p.returncode:
-                error = json.loads(p.stderr)
-                require(error["error"] == "invalid_state" and "所有者字节" in error["message"],
-                        "quota admission did not return structured owner-limit error")
-                break
-            accepted.append(json.loads(p.stdout)["id"])
-        require(len(accepted) == 31, "unexpected default quota boundary")
+        for i in range(31):
+            row = node.cli("job", "submit", CAP, "--input-file", str(payload),
+                           "--idempotency-key", f"quota-{i}", "--ttl", "5m")
+            accepted.append(row["id"])
+        expect_rejected()
+    with node.daemon("loopback", daemon_args=flags):
+        expect_rejected()
         retry = node.cli("job", "submit", CAP, "--input-file", str(payload),
                          "--idempotency-key", "quota-0", "--ttl", "5m")
         require(retry["id"] == accepted[0], "saturated retry changed accepted receipt")
@@ -273,7 +291,7 @@ def quota_saturation(binary, root):
         require(len(end) == 1, "expected a settled accepted task")
         result = node.cli("job", "result", end[0]["id"])
         require(result["result_text"] == payload.read_text(), "max-size result lost under quota")
-    print("PASS: real CLI quota threshold, retained same-key retry, accepted max-size settlement, no eviction")
+    print("PASS: explicit CLI quota threshold after restart, retained same-key retry, accepted max-size settlement, no eviction")
 
 
 def old_compat(new, old, root):

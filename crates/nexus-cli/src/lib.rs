@@ -140,6 +140,9 @@ pub enum Cmd {
         /// 只检查能不能读数据目录，然后退出（升级时检查新版本用）
         #[arg(long, hide = true)]
         preflight: bool,
+        /// 实验性任务字节准入额度（默认关闭；不自动清理终态回执）
+        #[arg(long)]
+        job_admission_budget: bool,
         /// 中继：default（公共中继）、disabled，或自建中继的地址。可重复：多个候选组成中继候选池，
         /// home relay 故障时自动切换到下一个（R127）。default 可以和自建地址混写，公共中继只作后备、
         /// 自建优先；disabled 只能单独用，混写报错
