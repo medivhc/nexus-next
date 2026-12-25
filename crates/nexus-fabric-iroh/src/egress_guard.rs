@@ -603,6 +603,17 @@ pub async fn resolve_host_addrs(host: &str, port: u16) -> io::Result<(Vec<Socket
     ))
 }
 
+
+#[cfg(unix)]
+fn raw_socket_handle(socket: &TcpSocket) -> i32 {
+    std::os::fd::AsRawFd::as_raw_fd(socket)
+}
+
+#[cfg(windows)]
+fn raw_socket_handle(socket: &TcpSocket) -> i32 {
+    std::os::windows::io::AsRawSocket::as_raw_socket(socket) as i32
+}
+
 async fn connect_socket_observed(addr: SocketAddr) -> io::Result<(TcpSocket, &'static str)> {
     let socket = if addr.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
     let protector = global_protector();
@@ -610,7 +621,7 @@ async fn connect_socket_observed(addr: SocketAddr) -> io::Result<(TcpSocket, &'s
     let (_, mode) = authorize_socket_observed(
         protector.as_deref(),
         binder.as_deref(),
-        std::os::fd::AsRawFd::as_raw_fd(&socket),
+        raw_socket_handle(&socket),
     )?;
     Ok((socket, mode))
 }
