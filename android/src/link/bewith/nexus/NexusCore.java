@@ -26,6 +26,9 @@ final class NexusCore {
         private final android.net.Network network;
 
         StagedNetwork(android.content.Context context) throws java.io.IOException {
+            // Second-profile staging is already restricted to Android 10+ by the VPN service.
+            if (android.os.Build.VERSION.SDK_INT < 29)
+                throw new java.io.IOException("此 Android 版本不支持在这里申请第二个网络。");
             manager = (android.net.ConnectivityManager) context.getApplicationContext()
                 .getSystemService(android.content.Context.CONNECTIVITY_SERVICE);
             network = manager == null ? null : manager.getActiveNetwork();
@@ -45,16 +48,25 @@ final class NexusCore {
         }
 
         // Duplicate only the descriptor. Closing it does not close the Rust socket.
-        public boolean bind(int fd) {
-            if (!eligible()) return false;
+        public long bind(int fd) {
+            if (!eligible()) return 0;
             try (android.os.ParcelFileDescriptor pfd = android.os.ParcelFileDescriptor.fromFd(fd)) {
                 network.bindSocket(pfd.getFileDescriptor());
-                return eligible();
-            } catch (java.io.IOException | RuntimeException e) { return false; }
+                return eligible() ? network.getNetworkHandle() : 0;
+            } catch (java.io.IOException | RuntimeException e) { return 0; }
         }
 
         public String resolve(String hostname) {
-            if (!eligible()) return null;
+            if (android.os.Build.VERSION.SDK_INT < 29 || !eligible()) return null;
+            String answer = Api29Dns.resolve(network, hostname);
+            return eligible() ? answer : null;
+        }
+    }
+
+    // Keep Android 10 API references out of StagedNetwork's class body so older
+    // devices can load the ordinary app without resolving DnsResolver classes.
+    private static final class Api29Dns {
+        static String resolve(android.net.Network network, String hostname) {
             try {
                 android.os.CancellationSignal cancellation = new android.os.CancellationSignal();
                 java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
@@ -71,7 +83,7 @@ final class NexusCore {
                                 done.countDown();
                             }
                         });
-                    if (!done.await(5, java.util.concurrent.TimeUnit.SECONDS) || !eligible()) return null;
+                    if (!done.await(5, java.util.concurrent.TimeUnit.SECONDS)) return null;
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                     return null;

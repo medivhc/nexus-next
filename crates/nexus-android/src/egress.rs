@@ -449,8 +449,8 @@ pub mod android_jni {
             let Ok(mut env) = self.vm.attach_current_thread() else {
                 return ProtectOutcome::NoUnderlyingNetwork;
             };
-            match env.call_method(self.network.as_obj(), "bind", "(I)Z", &[JValue::Int(fd)]).and_then(|v| v.z()) {
-                Ok(true) => ProtectOutcome::Protected(NetworkHandle(0)),
+            match env.call_method(self.network.as_obj(), "bind", "(I)J", &[JValue::Int(fd)]).and_then(|v| v.j()) {
+                Ok(handle) if handle != 0 => ProtectOutcome::Protected(NetworkHandle(handle as u64)),
                 _ => {
                     let _ = env.exception_clear();
                     ProtectOutcome::NoUnderlyingNetwork
