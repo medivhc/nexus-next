@@ -74,9 +74,10 @@ fn authority_target_wire_and_ctl_roundtrip_redacts_tokens() {
     let request = TargetRequest::Renew { fence: TargetFence { job_id: "job".into(), worker: "worker".into(), attempt: 1, token: [99; 32] }, lease_ms: 1000 };
     let ctl = CtlRequest::TaskAuthorityTarget { root: PublicKey([1;32]), authority: NodeId([2;32]), request: request.clone() };
     assert_eq!(postcard::from_bytes::<CtlRequest>(&postcard::to_allocvec(&ctl).unwrap()).unwrap(), ctl);
-    let rpc = nexus_wire::Request::TaskAuthorityTarget(request);
+    let rpc = nexus_wire::Request::TaskAuthorityTarget { root: PublicKey([1;32]), authority: NodeId([2;32]), request };
     assert_eq!(postcard::from_bytes::<nexus_wire::Request>(&postcard::to_allocvec(&rpc).unwrap()).unwrap(), rpc);
-    assert!(!format!("{rpc:?}").contains("99"));
+    assert!(format!("{rpc:?}").contains("Renew(redacted)"));
+    assert!(!format!("{rpc:?}").contains("token"));
     let reply = CtlResponse::TaskAuthorityTarget(TargetReply::Accepted);
     assert_eq!(postcard::from_bytes::<CtlResponse>(&postcard::to_allocvec(&reply).unwrap()).unwrap(), reply);
 }

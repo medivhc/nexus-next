@@ -275,4 +275,4 @@ Native-only `TaskAuthorityOwner` request/response and local control variants are
 
 ### 19.36: experimental Task Authority target RPC (R261)
 
-Native target ClaimNext/Renew/Complete/Fail and local control append-only. Control calls pin an exact enrolled root and authority ID and accept only native Device callers. Remote peer identity comes from authenticated transport, not request payload. No jobs-v1 fallback, shell command, or automatic worker. Claim tokens and result bytes are redacted from target Debug. An ambiguous claim/settlement response is not permission to execute or replay effects.
+Native target ClaimNext/Renew/Complete/Fail and local control append-only. Wire and control calls pin an exact enrolled root and authority ID before mutation and accept only native Device callers. Remote peer identity comes from authenticated transport, not request payload. No jobs-v1 fallback, shell command, or automatic worker. Claim tokens and result bytes are redacted from target Debug. An ambiguous claim/settlement response is not permission to execute or replay effects.

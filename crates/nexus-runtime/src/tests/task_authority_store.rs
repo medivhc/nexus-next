@@ -332,7 +332,9 @@ fn node_target_rpc_only_authenticated_device_can_claim_and_settle() {
     let node = Node::new_with_task_authority(transport(), sys.clone(), "authority", false,
         Some(config(OpenMode::Resume))).unwrap();
     assert!(matches!(rpc(&node,S,Principal::Device,submit()), Dispatch::Reply(Response::TaskAuthorityOwner(OwnerReply::Receipt(ref r))) if r == &receipt));
-    let next = || Request::TaskAuthorityTarget(TargetRequest::ClaimNext { capability: "echo".into(), worker: "w".into(), lease_ms: 1000 });
+    let next = || Request::TaskAuthorityTarget { root: root.public(), authority: A, request: TargetRequest::ClaimNext { capability: "echo".into(), worker: "w".into(), lease_ms: 1000 } };
+    let wrong_pin = Request::TaskAuthorityTarget { root: root.public(), authority: X, request: TargetRequest::ClaimNext { capability: "echo".into(), worker: "w".into(), lease_ms: 1000 } };
+    assert!(matches!(rpc(&node,T,Principal::Device,wrong_pin), Dispatch::Reply(Response::Error(_))));
     assert!(matches!(rpc(&node,X,Principal::Device,next()), Dispatch::Reply(Response::Error(_))));
     let web = Principal::Web { session: WebSession { credential_id: vec![1], browser: T, label: "browser".into(),
         issuer: A, issued_at: Timestamp(0), not_after: Timestamp(1000) }.sign(&root) };
@@ -341,9 +343,9 @@ fn node_target_rpc_only_authenticated_device_can_claim_and_settle() {
         rpc(&node,T,Principal::Device,next()) else { panic!("claim") };
     assert_eq!(claim.receipt.target,T);
     assert_eq!(claim.receipt.job.id,receipt.job.id);
-    let complete = || Request::TaskAuthorityTarget(TargetRequest::Complete { fence: TargetFence {
+    let complete = || Request::TaskAuthorityTarget { root: root.public(), authority: A, request: TargetRequest::Complete { fence: TargetFence {
         job_id: receipt.job.id.clone(), worker: "w".into(), attempt: 1, token: claim.token
-    }, result: claim.receipt.job.input.clone() });
+    }, result: claim.receipt.job.input.clone() } };
     assert!(matches!(rpc(&node,X,Principal::Device,complete()), Dispatch::Reply(Response::Error(_))));
     assert!(matches!(rpc(&node,T,Principal::Device,complete()), Dispatch::Reply(Response::TaskAuthorityTarget(TargetReply::Accepted))));
     assert!(matches!(rpc(&node,T,Principal::Device,complete()), Dispatch::Reply(Response::Error(_))));

@@ -284,7 +284,7 @@ fn request_samples() -> Vec<(&'static str, Request)> {
         Request::JobList { capability: Some("cartoon".into()) },
         Request::JobListPage { capability: None, limit: 2, cursor: None },
         Request::TaskAuthorityOwner(nexus_core_proto::task_authority::OwnerRequest::Status { id: "0102".into() }),
-        Request::TaskAuthorityTarget(nexus_core_proto::task_authority::TargetRequest::ClaimNext { capability: "echo".into(), worker: "w".into(), lease_ms: 1000 }),
+        Request::TaskAuthorityTarget { root: nexus_core_proto::PublicKey([1;32]), authority: NodeId([2;32]), request: nexus_core_proto::task_authority::TargetRequest::ClaimNext { capability: "echo".into(), worker: "w".into(), lease_ms: 1000 } },
     ];
     all.into_iter()
         .map(|r| {
@@ -368,7 +368,7 @@ fn request_samples() -> Vec<(&'static str, Request)> {
                 Request::JobList { .. } => "request.job_list",
                 Request::JobListPage { .. } => "request.job_list_page",
                 Request::TaskAuthorityOwner(_) => "request.task_authority_owner",
-                Request::TaskAuthorityTarget(_) => "request.task_authority_target",
+                Request::TaskAuthorityTarget { .. } => "request.task_authority_target",
             };
             (name, r)
         })

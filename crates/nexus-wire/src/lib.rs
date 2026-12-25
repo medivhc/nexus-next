@@ -406,7 +406,7 @@ pub enum Request {
     #[cfg(not(target_arch = "wasm32"))]
     TaskAuthorityOwner(nexus_core_proto::task_authority::OwnerRequest),
     #[cfg(not(target_arch = "wasm32"))]
-    TaskAuthorityTarget(nexus_core_proto::task_authority::TargetRequest),
+    TaskAuthorityTarget { root: PublicKey, authority: NodeId, request: nexus_core_proto::task_authority::TargetRequest },
 }
 
 /// 测速（R196）：对端接受的时长范围（毫秒）。
@@ -993,7 +993,7 @@ impl Request {
             Request::JobSubmit { .. }
             | Request::JobStatus { .. }
             | Request::JobCancel { .. }
-            | Request::JobList { .. } | Request::JobListPage { .. } | Request::TaskAuthorityOwner(_) | Request::TaskAuthorityTarget(_) => TrafficClass::Interactive,
+            | Request::JobList { .. } | Request::JobListPage { .. } | Request::TaskAuthorityOwner(_) | Request::TaskAuthorityTarget { .. } => TrafficClass::Interactive,
             #[cfg(not(target_arch = "wasm32"))]
             Request::JobResult { .. } => TrafficClass::Normal,
             #[cfg(target_arch = "wasm32")]

@@ -582,7 +582,7 @@ fn required_action(body: &Request, node: &str) -> Result<Option<Action>, WireErr
         Request::RosterPush { .. }
         | Request::Connectivity(_)
         | Request::TaskAuthorityOwner(_)
-        | Request::TaskAuthorityTarget(_)
+        | Request::TaskAuthorityTarget { .. }
         | Request::RootRotate { .. }
         | Request::JoinOffer { .. }
         | Request::WebEnroll { .. }
@@ -1491,7 +1491,10 @@ impl<T: Transport, S: System> Node<T, S> {
                 Ok(reply) => Response::TaskAuthorityOwner(reply), Err(e) => Response::Error(e),
             });
         }
-        if let Request::TaskAuthorityTarget(request) = body {
+        if let Request::TaskAuthorityTarget { root, authority, request } = body {
+            if self.trust.borrow().root != Some(root) || self.me() != authority {
+                return Dispatch::Reply(Response::Error(err(ErrorCode::Denied, "Task Authority pin mismatch")));
+            }
             return Dispatch::Reply(match self.authority_target(peer, &header.principal, request) {
                 Ok(reply) => Response::TaskAuthorityTarget(reply), Err(e) => Response::Error(e),
             });
@@ -1742,7 +1745,7 @@ impl<T: Transport, S: System> Node<T, S> {
             self.verify_cached_grant_if_present()?;
             return self.authority_target(self.me(), &Principal::Device, request).map(CtlResponse::TaskAuthorityTarget);
         }
-        let response = self.call_node(device, Request::TaskAuthorityTarget(request), None).await?;
+        let response = self.call_node(device, Request::TaskAuthorityTarget { root, authority, request }, None).await?;
         if self.trust.borrow().root != Some(root) || !self.roster().is_some_and(|r| r.device(authority).is_some()) {
             return Err(err(ErrorCode::Denied, "Task Authority pin changed during call"));
         }
