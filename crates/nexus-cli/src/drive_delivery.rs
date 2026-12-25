@@ -885,33 +885,20 @@ mod tests {
         host: String, port: u16, iface: &str, endpoint: std::net::SocketAddr,
         allowed: &[(&str, std::net::SocketAddr)],
     ) -> Result<tokio::net::TcpStream, String> {
-        use std::os::fd::AsRawFd;
         if !allowed.contains(&(iface, endpoint)) ||
             host.parse::<std::net::IpAddr>().ok() != Some(endpoint.ip()) || port != endpoint.port() {
             return Err("test path not allowed".into());
         }
-        let device = std::ffi::CString::new(iface).map_err(|e| e.to_string())?;
-        if iface.is_empty() || device.as_bytes_with_nul().len() > libc::IFNAMSIZ {
+        if iface.is_empty() || iface.len() >= libc::IFNAMSIZ || iface.as_bytes().contains(&0) {
             return Err("invalid test interface name".into());
         }
         let sock = if endpoint.is_ipv4() { tokio::net::TcpSocket::new_v4() }
                    else { tokio::net::TcpSocket::new_v6() }.map_err(|e| e.to_string())?;
-        let fd = sock.as_raw_fd();
-        // SAFETY: fd belongs to the live socket; pointers refer to initialized
-        // input storage and a writable fixed-size output buffer respectively.
-        let rc = unsafe {
-            libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_BINDTODEVICE,
-                device.as_ptr().cast(), device.as_bytes_with_nul().len() as libc::socklen_t)
-        };
-        if rc != 0 { return Err(format!("bind failed: {}", std::io::Error::last_os_error())); }
-        let mut actual = [0u8; libc::IFNAMSIZ];
-        let mut len = actual.len() as libc::socklen_t;
-        let rc = unsafe {
-            libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_BINDTODEVICE,
-                actual.as_mut_ptr().cast(), &mut len)
-        };
-        if rc != 0 { return Err(format!("bind readback failed: {}", std::io::Error::last_os_error())); }
-        if actual.get(..len as usize) != Some(device.as_bytes_with_nul()) {
+        // Tokio's safe SO_BINDTODEVICE interface preserves forbid(unsafe_code)
+        // and permits reading back the kernel's actual binding before connect.
+        sock.bind_device(Some(iface.as_bytes())).map_err(|e| format!("bind failed: {e}"))?;
+        let actual = sock.device().map_err(|e| format!("bind readback failed: {e}"))?;
+        if actual.as_deref() != Some(iface.as_bytes()) {
             return Err("test interface bind readback differs".into());
         }
         tokio::time::timeout(Duration::from_secs(4), sock.connect(endpoint)).await
