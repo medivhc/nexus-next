@@ -10,6 +10,7 @@ pub mod ctl_endpoint;
 pub mod daemon;
 pub mod last_exit;
 pub mod desktop;
+pub mod discovery_check;
 pub mod doctor;
 pub mod drive;
 pub mod enrollment;
@@ -2841,11 +2842,19 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         CtlResponse::EnrollmentApproveStart { .. } | CtlResponse::EnrollmentApproveStatus(_) => {
             return fail(sink, EXIT_INTERNAL, "internal", "本机管理请求得到了不相符的回应");
         }
-        CtlResponse::DiscoveryConfig(r) if r.publish_error.is_some() => {
-            sink.out(enrollment::discovery_output(&r, json).as_bytes());
-            return EXIT_UNREACHABLE;
+        CtlResponse::DiscoveryConfig(r) => {
+            // R276：只有 `discovery status` 做本地端点自检；migrate 保持原有行为。
+            if matches!(cmd, Cmd::Discovery { cmd: enrollment::DiscoveryCmd::Status { .. } }) {
+                let (text, code) = enrollment::discovery_status_output(&r, json).await;
+                sink.out(text.as_bytes());
+                return code;
+            }
+            if r.publish_error.is_some() {
+                sink.out(enrollment::discovery_output(&r, json).as_bytes());
+                return EXIT_UNREACHABLE;
+            }
+            enrollment::discovery_output(&r, json)
         }
-        CtlResponse::DiscoveryConfig(r) => enrollment::discovery_output(&r, json),
         CtlResponse::Connectivity(_) | CtlResponse::Managed(_) | CtlResponse::ManagedGrants(_) | CtlResponse::ManagedPolicyPending(_)
         | CtlResponse::ManagedPolicyStatus(_) => {
             return fail(sink, EXIT_INTERNAL, "internal", "本机管理请求得到了不相符的回应");
