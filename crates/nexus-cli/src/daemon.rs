@@ -262,12 +262,12 @@ pub fn apply_power_mode(config: &mut Config, power_mode: Option<nexus_net_core::
 
 /// 运行常驻程序，直到节点停止或 `stop` 完成。
 pub async fn run(opts: Options, stop: impl std::future::Future<Output = ()>) -> io::Result<()> {
-    run_inner(opts, stop, None, false).await
+    run_inner(opts, stop, None, false, false).await
 }
 
 /// Explicit CLI startup flag only; embedded and ordinary callers remain count-only.
 pub async fn run_with_job_admission_budget(opts: Options, stop: impl std::future::Future<Output = ()>, enabled: bool) -> io::Result<()> {
-    run_inner(opts, stop, None, enabled).await
+    run_inner(opts, stop, None, enabled, true).await
 }
 
 /// Run with an application-owned platform adapter, such as Android's VpnService.
@@ -276,7 +276,7 @@ pub async fn run_with_managed_platform(
     stop: impl std::future::Future<Output = ()>,
     platform: ManagedPlatform,
 ) -> io::Result<()> {
-    run_inner(opts, stop, Some(platform), false).await
+    run_inner(opts, stop, Some(platform), false, false).await
 }
 
 async fn run_inner(
@@ -284,6 +284,7 @@ async fn run_inner(
     stop: impl std::future::Future<Output = ()>,
     platform: Option<ManagedPlatform>,
     job_admission_budget: bool,
+    load_authority_config: bool,
 ) -> io::Result<()> {
     let Options {
         data_dir, agent_socket, name, mut config, proxy, tun, exit_to_own_addresses, mesh, host, power_mode,
@@ -383,7 +384,21 @@ async fn run_inner(
     diag_config["node"] = nexus_fabric::diag::json!(nexus_fabric::Transport::node_id(&transport).short());
     diag_config["name"] = nexus_fabric::diag::json!(name);
     nexus_fabric::diag::emit("daemon.start", diag_config);
-    let node = Node::new_with_job_admission_budget(transport, system, &name, job_admission_budget)?;
+    // Local administrator opt-in file; embedded clients never load it.
+    let authority_config = if load_authority_config {
+        use std::io::Read;
+        match std::fs::File::open(data_dir.join("task-authority.json")) {
+            Ok(file) => {
+                let mut bytes = Vec::new();
+                file.take(64 * 1024 + 1).read_to_end(&mut bytes)?;
+                if bytes.len() > 64 * 1024 { return Err(io::Error::other("Task Authority configuration too large")); }
+                Some(serde_json::from_slice(&bytes).map_err(|_| io::Error::other("Invalid Task Authority configuration"))?)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        }
+    } else { None };
+    let node = Node::new_with_task_authority(transport, system, &name, job_admission_budget, authority_config)?;
     if job_admission_budget {
         eprintln!("nexus daemon: experimental job admission budget enabled (64 MiB total / 16 MiB owner; no automatic byte eviction)");
     }

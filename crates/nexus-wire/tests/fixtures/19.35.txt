@@ -1,0 +1,3 @@
+# 协议 19.35 新增的消息的编码（待实际 compat 测试确认）
+request.task_authority_owner 4d010430313032
+response.task_authority_owner 2c01
