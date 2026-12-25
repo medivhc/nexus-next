@@ -1,4 +1,4 @@
-//! Experimental, test-scoped Task Authority persistence seam.
+//! Experimental Task Authority persistence seam, compiled for the typed owner adapter.
 //! The caller owns verified View construction, authentication, and a single
 //! writer per data directory. No listener/CLI or legacy jobs-v1 integration.
 //! System::store_put has ambiguous failure; success is process-restart
@@ -85,7 +85,7 @@ impl AuthorityStore {
     /// A write error poisons this instance permanently; no read/renew/receipt
     /// is trustworthy until the caller opens the persisted key afresh.
     ///
-    /// Trusted, test-only operation closure; future serving code must expose
+    /// Trusted internal operation closure; serving code must expose
     /// typed methods, authenticate principals and pass exactly the same View
     /// to the inner core operation. Never expose this as a generic RPC.
     pub(super) fn apply<S: System, R>(

@@ -46,8 +46,8 @@ pub mod node_management;
 mod flow_diagnostics;
 mod host_labels;
 mod jobs;
-#[cfg(test)]
 mod task_authority_store;
+pub mod task_authority;
 pub use host_labels::RouteSource;
 mod managed_policy;
 pub use managed_policy::{

@@ -141,3 +141,59 @@ fn malformed_oversized_or_wrong_identity_never_reinitialize() {
     trailing.push(0);
     assert!(matches!(AuthorityStore::decode(&trailing, &v), Err(StoreError::InvalidSnapshot)));
 }
+
+// covers: R261
+#[test]
+fn typed_owner_uses_signed_roster_and_local_policy_not_reachability() {
+    use crate::task_authority::{AuthorityError, AuthorityPolicy, AuthorityService, OpenMode, OwnerReply, OwnerRequest};
+    use nexus_core_proto::roster::{Device, DeviceRole, Roster};
+    let sys = TestSystem(Rc::new(TestState::default()));
+    let root = SecretKey::from_seed([19; 32]);
+    let make_roster = |version, devices: Vec<NodeId>| Roster {
+        root: root.public(), version, devices: devices.into_iter().enumerate().map(|(i, node_id)| Device {
+            node_id, name: format!("node-{i}"), role: DeviceRole::Admin, added_at: Timestamp(0),
+        }).collect(), revoked_agents: vec![], web_keys: vec![], anchor: None,
+    }.sign(&root);
+    let signed = make_roster(1, vec![A, S, T, X]);
+    let policy = || AuthorityPolicy { root: root.public(), authority: A, revision: 1,
+        grants: BTreeSet::from([grant()]) };
+    let submit = || OwnerRequest::Submit { target: T, capability: "echo".into(),
+        input: b"payload".to_vec(), key: "key".into(), ttl_ms: 0 };
+    let mut service = AuthorityService::open(&sys, policy(), root.public(), A, &signed, OpenMode::Initialize).unwrap();
+    let web = Principal::Web { session: WebSession {
+        credential_id: vec![1], browser: S, label: "browser".into(), issuer: A,
+        issued_at: Timestamp(0), not_after: Timestamp(1000),
+    }.sign(&root) };
+    assert_eq!(service.owner(&sys, root.public(), A, &signed, S, &web, submit()),
+        Err(AuthorityError::Denied));
+    // Roster member X is an administrator, but does not have this exact task grant.
+    assert_eq!(service.owner(&sys, root.public(), A, &signed, X, &Principal::Device, submit()),
+        Err(AuthorityError::Rejected));
+    assert_eq!(service.owner(&sys, PublicKey([0; 32]), A, &signed, S, &Principal::Device, submit()),
+        Err(AuthorityError::Denied));
+    sys.0.fail_authority_write.set(2);
+    assert_eq!(service.owner(&sys, root.public(), A, &signed, S, &Principal::Device, submit()),
+        Err(AuthorityError::WriteUncertain));
+    sys.0.fail_authority_write.set(0);
+    assert_eq!(service.owner(&sys, root.public(), A, &signed, S, &Principal::Device, submit()),
+        Err(AuthorityError::WriteUncertain));
+    drop(service);
+    let mut service = AuthorityService::open(&sys, policy(), root.public(), A, &signed, OpenMode::Resume).unwrap();
+    let OwnerReply::Receipt(receipt) = service.owner(&sys, root.public(), A, &signed, S, &Principal::Device, submit()).unwrap() else {
+        panic!("expected receipt")
+    };
+    assert_eq!(receipt.job.status, JobStatus::Queued);
+    assert_eq!(receipt.target, T);
+    let status = || OwnerRequest::Status { id: receipt.job.id.clone() };
+    assert_eq!(service.owner(&sys, root.public(), A, &signed, S, &Principal::Device, status()),
+        Ok(OwnerReply::Receipt(receipt.clone())));
+    assert_eq!(service.owner(&sys, root.public(), A, &signed, X, &Principal::Device, status()),
+        Err(AuthorityError::Rejected));
+    let revoked = make_roster(2, vec![A, S, X]);
+    let OwnerReply::Receipt(rejected) = service.owner(&sys, root.public(), A, &revoked, S, &Principal::Device, status()).unwrap() else {
+        panic!("expected receipt")
+    };
+    assert_eq!(rejected.job.error.unwrap().code, "grant_unverified");
+    assert_eq!(service.owner(&sys, root.public(), A, &signed, S, &Principal::Device, status()),
+        Err(AuthorityError::Rejected));
+}
