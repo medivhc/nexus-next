@@ -1,0 +1,88 @@
+name: Android scoped path fixture
+on:
+  pull_request:
+    paths:
+      - .github/workflows/android-workspace-scope.yml
+      - tools/android-scope-probe/**
+      - tools/android_scope_fixture.py
+      - android/src/link/bewith/nexus/WorkspaceNetworkScope.java
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  scope:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare SDK (disposable API 34 AVD)
+        run: |
+          sdk_manager=$(find -L "$ANDROID_HOME/cmdline-tools" -path '*/bin/sdkmanager' -type f | sort -V | tail -1)
+          test -n "$sdk_manager"
+          (set +o pipefail; yes | "$sdk_manager" --licenses >/dev/null)
+          "$sdk_manager" 'platform-tools' 'platforms;android-34' 'build-tools;34.0.0' 'emulator' 'system-images;android-34;google_apis;x86_64'
+          echo ANDROID_AVD_HOME="$RUNNER_TEMP/scope-avd" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/scope-avd"
+          ANDROID_AVD_HOME="$RUNNER_TEMP/scope-avd" "${sdk_manager%/*}/avdmanager" create avd -n scope -p "$RUNNER_TEMP/scope-avd/scope.avd" -k 'system-images;android-34;google_apis;x86_64' <<< no
+      - name: Build separate instrumentation APK (no production manifest or Rust)
+        run: |
+          mkdir -p target/scope/classes target/scope/dex
+          bt="$ANDROID_HOME/build-tools/34.0.0"
+          jar="$ANDROID_HOME/platforms/android-34/android.jar"
+          javac -source 8 -target 8 -bootclasspath "$jar" -d target/scope/classes \
+            tools/android-scope-probe/ScopeProbe.java android/src/link/bewith/nexus/WorkspaceNetworkScope.java
+          "$bt/d8" --min-api 26 --lib "$jar" --output target/scope/dex $(find target/scope/classes -name '*.class')
+          "$bt/aapt2" link --manifest tools/android-scope-probe/AndroidManifest.xml -I "$jar" -o target/scope/unsigned.apk
+          (cd target/scope/dex && zip -q ../unsigned.apk classes.dex)
+          "$bt/zipalign" -f 4 target/scope/unsigned.apk target/scope/aligned.apk
+          keytool -genkeypair -keystore target/scope/debug.jks -storepass android -keypass android -alias scope -keyalg RSA -keysize 2048 -validity 1 -dname 'CN=Disposable Fixture'
+          "$bt/apksigner" sign --ks target/scope/debug.jks --ks-pass pass:android --out target/scope/test.apk target/scope/aligned.apk
+          "$bt/apksigner" verify target/scope/test.apk
+      - name: Real callback, scoped DNS, active VPN and TCP fixture
+        run: |
+          set -euo pipefail
+          host=$(ip -4 route get 192.0.2.1 | awk '{for(i=1;i<=NF;i++) if ($i=="src") {print $(i+1); exit}}')
+          test -n "$host"
+          if test -c /dev/kvm; then sudo chmod a+rw /dev/kvm; fi
+          adb="$ANDROID_HOME/platform-tools/adb"
+          # Host-only synthetic DNS and TCP server, no external download.
+          sudo python3 -u tools/android_scope_fixture.py --host "$host" --ready "$PWD/target/scope/ready" > target/scope/fixture.log 2>&1 &
+          fixture_pid=$!
+          emulator_pid=
+          cleanup() {
+            if test -n "$emulator_pid"; then kill "$emulator_pid" 2>/dev/null || true; fi
+            sudo kill "$fixture_pid" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          for i in $(seq 1 50); do test -s target/scope/ready && break; sleep .2; done
+          test -s target/scope/ready || { cat target/scope/fixture.log; exit 1; }
+          port=$(cat target/scope/ready)
+          accel=()
+          if ! "$ANDROID_HOME/emulator/emulator" -accel-check; then
+            export ANDROID_I_WANT_MY_TCG=yes
+            accel=(-accel off)
+          fi
+          "$adb" start-server
+          "$ANDROID_HOME/emulator/emulator" -avd scope -port 5554 -no-window -no-snapshot -no-audio -no-boot-anim -no-metrics -gpu swiftshader -memory 2048 -cores 2 -dns-server "$host" "${accel[@]}" > target/scope/emulator.log 2>&1 &
+          emulator_pid=$!
+          deadline=$((SECONDS + 900))
+          while true; do
+            if ! kill -0 "$emulator_pid" 2>/dev/null || (( SECONDS >= deadline )); then exit 1; fi
+            if boot=$(timeout 5 "$adb" -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null) && test "${boot//$'\r'/}" = 1; then break; fi
+            sleep 3
+          done
+          "$adb" -s emulator-5554 shell settings put global captive_portal_mode 0
+          "$adb" -s emulator-5554 shell settings put global private_dns_mode off
+          "$adb" -s emulator-5554 shell svc wifi enable
+          "$adb" -s emulator-5554 install target/scope/test.apk
+          "$adb" -s emulator-5554 shell appops set link.bewith.nexus.scopeprobe ACTIVATE_VPN allow
+          "$adb" -s emulator-5554 shell am instrument -w -e host scope-fixture.test -e route "$host" -e port "$port" link.bewith.nexus.scopeprobe/link.bewith.nexus.ScopeProbe | tee target/scope/instrument.log
+          grep -Fxq 'INSTRUMENTATION_RESULT: scope_probe=PASS' target/scope/instrument.log
+          grep -Fxq DNS_FIXTURE_A target/scope/fixture.log
+          test "$(grep -c '^TCP_FIXTURE_Q$' target/scope/fixture.log)" -eq 1
+      - name: Save non-secret fixture evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-scope-evidence
+          path: target/scope/*.log
