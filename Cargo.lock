@@ -3292,6 +3292,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexus-proxy"
+version = "0.6.12"
+dependencies = [
+ "blake3",
+ "getrandom 0.3.4",
+ "nexus-proxy-core",
+ "rcgen",
+ "ring",
+ "rustls",
+ "sha2 0.10.9",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
 name = "nexus-proxy-core"
 version = "0.6.12"
 dependencies = [
