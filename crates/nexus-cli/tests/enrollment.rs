@@ -238,7 +238,7 @@ scenario! {
 }
 
 scenario! {
-    name: discovery_status_endpoint_self_check,
+    name: discovery_status_config_only_when_endpoint_offline,
     covers: "R276",
     nodes: ["admin"],
     real: yes,
@@ -251,22 +251,41 @@ scenario! {
         };
         w.cli_ok("admin", &["init", "--skip-recovery-check", "--name", "admin"]).await;
         w.cli_ok("admin", &["discovery", "migrate", &url]).await;
-
-        let out = w.cli("admin", &["discovery", "status", "--json"]).await;
-        let report: Value = serde_json::from_str(&out.stdout).unwrap();
-        let check = &report["endpoint_check"];
-        assert!(check.is_object(), "endpoint_check 缺失：{}", out.stdout);
-        if w.is_real() {
-            assert_eq!(out.code, 0, "status 正常应退出 0：{}", out.stderr);
-            assert_eq!(check["status"], "ok");
-            assert_eq!(check["reachable"], true);
-            assert_eq!(check["health"]["ok"], serde_json::Value::Bool(true));
-            assert!(check["latency_ms"].is_u64());
-            assert!(check["health"]["mode"].is_string());
-        } else {
-            // 仿真后端没有真实 TCP 端点；探测归为不可达，配置报告本身不受影响。
-            assert!(check["status"].is_string());
+        if let Some(h) = server {
+            h.abort();
+            let _ = h.await;
         }
-        if let Some(h) = server { h.abort(); }
+        let out = w.cli("admin", &["discovery", "status", "--json"]).await;
+        assert_eq!(out.code, 0, "offline endpoint must not fail a configuration read: {}", out.stderr);
+        let report: Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(report["discovery_url"], url);
+        assert_eq!(report["official_default_deployed"], false);
+        assert!(report.get("endpoint_check").is_none(), "configuration-only JSON schema changed");
+        let out = w.cli("admin", &["discovery", "status"]).await;
+        assert_eq!(out.code, 0);
     },
+}
+
+#[cfg(unix)]
+#[test]
+fn experimental_selfhost_is_fail_closed() {
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../deploy/discovery/selfhost.sh");
+    let state = std::env::temp_dir().join(format!("nexus-selfhost-disabled-{}", std::process::id()));
+    assert!(!state.exists(), "unexpected pre-existing test directory");
+    let help = std::process::Command::new("bash").arg(&script).arg("--help").output().unwrap();
+    assert!(help.status.success());
+    for args in [
+        vec![],
+        vec!["--mode", "docker"],
+        vec!["--mode", "binary", "--no-tls"],
+        vec!["--stop"],
+        vec!["--help", "--stop"],
+    ] {
+        let result = std::process::Command::new("bash").arg(&script)
+            .args(args).arg("--state-dir").arg(&state).output().unwrap();
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("disabled"));
+        assert!(!state.exists(), "disabled selfhost must not create state");
+    }
 }

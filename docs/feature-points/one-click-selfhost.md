@@ -10,63 +10,16 @@
 编号说明：R270–R274 已被其它分支占用，R275 为官方托管发现默认，R277/R278 为并行任务；
 本需求编号 R276，未改号。
 
-## 行为合同
+## 当前行为合同（安全隔离）
 
-### 一键自建脚本（`deploy/discovery/selfhost.sh` + `Caddyfile.tmpl`）
-
-- 两条路径：
-  1. Docker Compose + Caddy：后端容器只发布 `127.0.0.1:<backend-port>`，Caddy 容器对外
-     80/443，自动申请并续期 TLS 证书，反代到后端；
-  2. 无 Docker：`nexus discovery serve --listen 127.0.0.1:<backend-port> --mode self-hosted`
-     + 本机 `caddy` 读取生成的 Caddyfile。
-- 脚本流程：参数校验 → 生成 Caddyfile / Compose 覆盖编排 → 启动后端 → 轮询
-  `http://127.0.0.1:<port>/v1/health` 就绪 →（TLS 模式）等待
-  `https://<domain>/v1/health` → 提取叶证书 SHA-256 指纹 → 打印迁移命令。
-- 默认安全：后端只绑回环；不对外暴露无关端口；不内置域名、ACME 邮箱或任何密钥；邮箱仅
-  作为可选 `--email` 传入。
-- 失败回滚：后端健康检查不过、TLS 端点未就绪时，清理本次启动的后端进程/容器与 Caddy，
-  给出明确错误与日志位置；`--stop` 停止记录在 state 目录 pidfile / Compose 中的服务。
-- `--no-tls` 仅用于本机/隔离测试（纯回环 HTTP，不起 Caddy），文档明确不可用于生产。
-
-### 端点自检（`nexus discovery status`）
-
-- CLI 本地对报告中的 `discovery_url` 做只读 `GET /v1/health`，不携带 `X-Nexus-Auth`，
-  不读写入网信令记录；建连 / TLS / 响应读取各 5 秒超时。请求的 `Host` 使用端点自身的
-  authority（域名，非默认端口时带端口），以兼容 Caddy 按域名匹配站点；TLS 信任库包含
-  WebPKI 公共根与 `SSL_CERT_FILE` 指定的私有 CA 根。
-- 结果分类互斥且不误报：
-  | 状态 | 触发条件 |
-  | --- | --- |
-  | `ok` | TCP 可达、TLS（如适用）通过、HTTP 2xx 且健康体 `ok: true` |
-  | `unreachable` | TCP 连接失败/超时（拒绝连接、网络不可达、DNS 失败） |
-  | `tls_error` | TLS 握手失败：链不受信任、过期、主机名不匹配等；TCP 层已建立 |
-  | `pin_mismatch` | 握手成功，但叶证书指纹与配置 pin 不一致 |
-  | `http_error` | HTTP 状态码非 2xx |
-  | `unhealthy` | 2xx 但健康体未返回 `ok: true` |
-  | `config_error` | 协议/URL 格式无效 |
-  | `not_configured` | 未配置端点，跳过探测，保持原有文案 |
-- `--json` 的 `endpoint_check` 透出 `status`、`reachable`、`latency_ms`、`http_status`、
-  `tls`（叶证书指纹、`not_after_ms`、配置 pin、错误）、`health`（`ok`/`mode`/`version`）、
-  `suggestions`。文本模式追加一行摘要 + 指纹/到期时间/可执行建议。
-- 退出码：`ok` / `not_configured` 为 0；其余异常为 `108`（EXIT_UNREACHABLE）。
-- 不改 wire 协议：探测与合并结果全部在 CLI 本地完成；`DiscoveryConfigReport` 字段与
-  本机控制通道序列化不变，未升 `WIRE_MINOR`。
-
-## 改动清单
-
-- `crates/nexus-cli/src/discovery_check.rs`：探测客户端、TLS/指纹/健康分类、JSON 与文本
-  渲染、证书有效期最小 DER 解析；含单元测试（`// covers: R276`）。
-- `crates/nexus-cli/src/enrollment.rs`：`discovery_status_output()` 在配置报告上叠加自检结果；
-  `migrate` 路径保持原行为。
-- `crates/nexus-cli/src/lib.rs`：`discovery status` 响应分支调用自检输出。
-- `deploy/discovery/selfhost.sh`、`deploy/discovery/Caddyfile.tmpl`：一键自建脚本与模板；
-  `http_port`/`https_port` 由脚本按路径写入，非默认端口同时用于健康检查与迁移命令；
-  `skip_install_trust` 避免 Caddy 自动改写系统信任库。
-- `docs/discovery-self-hosted.md`、`docs/manual.md`：5 分钟自建、端点自检、离线/无域名说明。
-- `crates/nexus-cli/tests/enrollment.rs`：`discovery_status_endpoint_self_check` 场景
-  （`covers: R276`）。
+- R276 实验脚本仅接受单独的 `--help` 或 `-h`；启动、停止、修改状态与网络操作全部拒绝，不接管已有服务。
+- `nexus discovery status` 只读取配置报告，保持旧文本、JSON 与退出语义，不探测端点；实验自检代码保留供独立测试，不提供 CLI 入口。
+- 重新开放：须先实现 Compose 项目隔离与容器服务寻址、可信健康检查、进程身份与原子状态、错误及信号回滚、模板验证、证书验证与出站策略授权，并通过真实 Docker 和负向用例。无生产部署授权。
+- 本轮验收：真实/仿真端点停止后配置读取成功，JSON 不新增 `endpoint_check`；Linux 脚本帮助成功，所有启动/停止模式拒绝且不创建状态目录。实际测试结果由新 CI 确认。
 
 ## 验收与实测
+
+> 以下是暂停之前的历史实验记录，不代表当前功能可用或通过本轮验收。
 
 > 2026-12-24，基线 `origin/main@677a827`（分支 `feat/r276-oneclick-selfhost-v2`），本机 Linux（2 vCPU / 4 GiB，cargo/rustc 1.100.1，Caddy v2.11.7，OpenSSL 3.x）；未在 boxd VM 内执行。以下命令与结果均真实执行。
 

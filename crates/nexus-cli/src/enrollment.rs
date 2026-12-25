@@ -332,41 +332,6 @@ pub fn decision_output(r: &EnrollmentDecisionReport, json_mode: bool) -> String 
     }
 }
 
-/// `nexus discovery status`：在原有配置报告基础上做一次本地端点自检（R276）。
-///
-/// 探测由 CLI 本地发起，不改 wire 协议；返回 (输出文本, 退出码)。未配置端点或自检正常时
-/// 退出码为 0，端点不可达/证书错误/指纹不匹配等按不可达退出（108）。
-pub async fn discovery_status_output(r: &DiscoveryConfigReport, json_mode: bool) -> (String, i32) {
-    let check = crate::discovery_check::probe(
-        r.discovery_url.as_deref(),
-        r.pinned_ca_sha256.as_deref(),
-    )
-    .await;
-    let exit = check.status.exit_code().unwrap_or(0);
-    if json_mode {
-        let mut v = json!({
-            "schema": JSON_SCHEMA,
-            "discovery_url": r.discovery_url,
-            "pinned_ca_sha256": r.pinned_ca_sha256,
-            "official_default_deployed": r.official_default_deployed,
-            "revision": r.revision,
-            "published": r.published,
-            "publish_error": r.publish_error,
-            "peers_notified": r.peers_notified,
-            "peers_unreachable": r.peers_unreachable,
-        });
-        v["endpoint_check"] = crate::discovery_check::check_json(&check);
-        (doc(v), exit)
-    } else {
-        let mut s = discovery_output(r, false);
-        for line in crate::discovery_check::check_text_lines(&check) {
-            s.push_str(&line);
-            s.push('\n');
-        }
-        (s, exit)
-    }
-}
-
 pub fn discovery_output(r: &DiscoveryConfigReport, json_mode: bool) -> String {
     if json_mode {
         doc(json!({
