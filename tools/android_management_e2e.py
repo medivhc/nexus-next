@@ -624,22 +624,31 @@ def run(args, work):
             if not box or box[3] - box[1] < 80:
                 return False
             x1, y1, x2, y2 = box
-            direction = "down"
             for node in nodes:
                 if "检查服务" not in (node.get("text", "").strip(), node.get("content-desc", "").strip()):
                     continue
                 b = bounds(node)
+                seen["button_bounds"] = b
                 if not b:
                     continue
                 l, t, r, bottom = b
+                left, top, right, visible_bottom = max(x1, l), max(y1, t), min(x2, r), min(y2, bottom)
                 if (node.get("clickable") == "true" and node.get("enabled") == "true"
-                        and x1 <= l < r <= x2 and y1 <= t < bottom <= y2
-                        and r - l >= 20 and bottom - t >= 20):
-                    device.shell("input", "tap", (l + r) // 2, (t + bottom) // 2)
-                    print(f"服务检查按钮实际 WebView 内可见点击 bounds={b}", flush=True)
+                        and r > l and bottom > t
+                        and right - left >= 24 and visible_bottom - top >= 24):
+                    device.shell("input", "tap", (left + right) // 2, (top + visible_bottom) // 2)
+                    print(f"服务检查按钮实际 WebView 内可见点击 bounds={b}, intersection={(left, top, right, visible_bottom)}", flush=True)
                     return True
-                if bottom <= y1:
-                    direction = "up"
+            # An offscreen WebView node may be reported as [0,0][0,0];
+            # it provides no direction. The exact AOSP failure artifact
+            # showed this sentinel while the screen was already at the top.
+            # Reset towards the top (bounded), then search down through the
+            # actual WebView until a fresh, clickable visible intersection.
+            attempts = seen.get("scroll_attempts", 0)
+            if attempts >= 24:
+                return False
+            seen["scroll_attempts"] = attempts + 1
+            direction = "up" if attempts < 4 else "down"
             x = (x1 + x2) // 2
             top, bottom = y1 + (y2 - y1) // 5, y2 - (y2 - y1) // 5
             start, end = (bottom, top) if direction == "down" else (top, bottom)
@@ -666,6 +675,8 @@ def run(args, work):
             last = seen.get("health", {})
             print("健康检查超时诊断:", {
                 "head_requests": records.count("head-health"),
+                "scroll_attempts": seen.get("scroll_attempts", 0),
+                "button_bounds": seen.get("button_bounds"),
                 "cli_state": last.get("state"),
                 "cli_reachable": last.get("reachable"),
                 "cli_error": last.get("error"),
