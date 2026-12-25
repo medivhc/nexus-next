@@ -6043,10 +6043,13 @@ mod tests {
         let mut rows = BTreeMap::new();
         for i in 0..1024 {
             let id = format!("fixture-{i}");
-            let key = (i == 0).then(|| "original".to_string());
+            // 1023 protected small terminal records and a single active
+            // unkeyed job exercise the count ceiling independently of bytes.
+            let key = if i == 0 { Some("original".to_string()) }
+                else if i == 1 { None } else { Some(format!("protected-{i}")) };
             let mut job = Job::new(id.clone(), "echo".into(), "local".into(),
                 b"hello".to_vec(), key, Timestamp(0), DEFAULT_TTL_MS).unwrap();
-            if i == 0 {
+            if i != 1 {
                 job.cancel(Timestamp(0)).unwrap();
             }
             rows.insert(id, job);
@@ -6075,6 +6078,47 @@ mod tests {
         let CtlResponse::Jobs(after) = reopened.ctl_job_list(None, None, None).await.unwrap()
             else { panic!("expected persisted job list") };
         assert_eq!(after, list);
+    }
+
+    // covers: R261
+    #[tokio::test]
+    async fn oversized_legacy_job_store_allows_completion_and_same_key_receipt() {
+        use nexus_core_proto::job::{Job, DEFAULT_TTL_MS, DEFAULT_LEASE_MS, MAX_RESULT_BYTES};
+        #[derive(Serialize)]
+        struct LegacyStore {
+            jobs: BTreeMap<String, Job>,
+        }
+        let state = Rc::new(TestState::default());
+        let mut rows = BTreeMap::new();
+        // 65 active reservations exceed the new per-owner limit even with
+        // empty input; they predate this admission guard.
+        for i in 0..65 {
+            let id = format!("fixture-{i:03}");
+            let job = Job::new(id.clone(), "echo".into(), "local".into(), vec![],
+                Some(format!("key-{i}")), Timestamp(0), DEFAULT_TTL_MS).unwrap();
+            rows.insert(id, job);
+        }
+        let disk = postcard::to_allocvec(&LegacyStore { jobs: rows }).unwrap();
+        state.store.borrow_mut().insert("jobs-v1".into(), disk.clone());
+        let node = Node::new(TestTransport::default(), TestSystem(state.clone()), "home").unwrap();
+        assert!(matches!(node.ctl_job_submit(None, None, "echo".into(), vec![], Some("new".into()), 0).await,
+            Err(e) if e.code == ErrorCode::InvalidState && e.message.contains("所有者字节")));
+        assert_eq!(state.store.borrow().get("jobs-v1"), Some(&disk));
+        let CtlResponse::Job(retry) = node.ctl_job_submit(None, None, "echo".into(), vec![],
+            Some("key-0".into()), 0).await.unwrap() else { panic!("expected receipt") };
+        assert_eq!(retry.id, "fixture-000");
+        let CtlResponse::Job(claimed) = node.ctl_job_claim("echo".into(), "worker".into(), DEFAULT_LEASE_MS).unwrap()
+            else { panic!("expected claim") };
+        assert_eq!(claimed.id, retry.id);
+        let result = vec![0; MAX_RESULT_BYTES];
+        let CtlResponse::Job(done) = node.ctl_job_complete(claimed.id, "worker".into(), claimed.attempts, result.clone()).unwrap()
+            else { panic!("expected completion") };
+        assert_eq!(done.result, Some(result));
+        drop(node);
+        let reopened = Node::new(TestTransport::default(), TestSystem(state), "home").unwrap();
+        let CtlResponse::Job(after) = reopened.ctl_job_submit(None, None, "echo".into(), vec![],
+            Some("key-0".into()), 0).await.unwrap() else { panic!("expected retained receipt") };
+        assert_eq!(after, done);
     }
 
     // covers: R261

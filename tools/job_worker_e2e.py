@@ -239,6 +239,43 @@ def remote_owner_replacement(binary, root):
     print("PASS: real remote owner replacement, same-key isolation, revoked queued job quarantined, new owner result")
 
 
+def quota_saturation(binary, root):
+    # Real CLI, default limits, no test-only quota switch. 256 KiB input plus
+    # reserved max result means the per-owner 16 MiB cap rejects by 32 jobs.
+    node = Node(binary, root, "quota-fixture")
+    with node.daemon("loopback"):
+        node.cli("init", "--name", node.name, "--skip-recovery-check")
+        payload = node.root / "max-input"
+        payload.write_bytes(b"x" * (256 * 1024))
+        accepted = []
+        for i in range(32):
+            args = ["job", "submit", CAP, "--input-file", str(payload),
+                    "--idempotency-key", f"quota-{i}", "--ttl", "5m"]
+            p = subprocess.run([*node.prefix, *args, "--json"], cwd=node.root,
+                               env=node.env, capture_output=True, timeout=35, check=False)
+            if p.returncode:
+                error = json.loads(p.stderr)
+                require(error["error"] == "invalid_state" and "所有者字节" in error["message"],
+                        "quota admission did not return structured owner-limit error")
+                break
+            accepted.append(json.loads(p.stdout)["id"])
+        require(len(accepted) == 31, "unexpected default quota boundary")
+        retry = node.cli("job", "submit", CAP, "--input-file", str(payload),
+                         "--idempotency-key", "quota-0", "--ttl", "5m")
+        require(retry["id"] == accepted[0], "saturated retry changed accepted receipt")
+        marker = node.root / "quota-worker-marker"
+        p = worker(node, mark_command(marker))
+        require(p.returncode == 0 and marker.read_text() == "x", "saturation prevented accepted job settling")
+        page = node.cli("job", "ls-page", "--limit", "128", "--capability", CAP)
+        require({j["id"] for j in page["jobs"]} == set(accepted) and page["next_cursor"] is None,
+                "quota admission silently evicted or added records")
+        end = [j for j in page["jobs"] if j["status"] == "succeeded"]
+        require(len(end) == 1, "expected a settled accepted task")
+        result = node.cli("job", "result", end[0]["id"])
+        require(result["result_text"] == payload.read_text(), "max-size result lost under quota")
+    print("PASS: real CLI quota threshold, retained same-key retry, accepted max-size settlement, no eviction")
+
+
 def old_compat(new, old, root):
     # Both directions use different fresh data dirs, no unsafe downgrade of a live store.
     for daemon_bin, worker_bin, label in ((new, old, "old-worker"), (old, new, "old-daemon")):
@@ -270,6 +307,7 @@ def main():
         root = Path(tmp)
         one_version(binary, root / "current")
         remote_owner_replacement(binary, root / "remote-owner")
+        quota_saturation(binary, root / "quota")
         if args.legacy_old_bin:
             old_compat(binary, args.legacy_old_bin.resolve(strict=True), root / "compat")
 
