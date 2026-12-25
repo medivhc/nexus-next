@@ -190,8 +190,13 @@ impl FecWireReceiver {
 
     /// 喂入一条线缆 `FecShard`，返回本次立即可交付上层的 0..=k 个原始报文。
     pub fn on_wire_shard(&mut self, raw: &[u8]) -> Vec<Vec<u8>> {
+        self.on_wire_shard_with_stats(raw).0
+    }
+
+    /// 喂入一条线缆 `FecShard`，返回 `(交付的原始报文列表, 其中经 RS-FEC 擦除恢复的报文数)`。
+    pub fn on_wire_shard_with_stats(&mut self, raw: &[u8]) -> (Vec<Vec<u8>>, usize) {
         let Some(shard) = FecWireShard::decode(raw) else {
-            return Vec::new();
+            return (Vec::new(), 0);
         };
         let k = shard.data_shards as usize;
         let m = shard.parity_shards as usize;
@@ -218,18 +223,19 @@ impl FecWireReceiver {
         }
 
         let Some(blk) = self.blocks.get_mut(&shard.block_id) else {
-            return Vec::new();
+            return (Vec::new(), 0);
         };
         if blk.k != k || blk.m != m || idx >= blk.shards.len() {
-            return Vec::new();
+            return (Vec::new(), 0);
         }
         if blk.shards[idx].is_some() {
-            return Vec::new();
+            return (Vec::new(), 0);
         }
         blk.max_len = blk.max_len.max(shard.body.len());
         blk.shards[idx] = Some(shard.body);
 
         let mut out = Vec::new();
+        let mut recovered_count = 0usize;
 
         // 1. 数据片立即零等待交付
         if idx < k && !blk.delivered[idx] {
@@ -263,13 +269,14 @@ impl FecWireReceiver {
                     if !blk.delivered[d_idx] {
                         if let Some(orig) = strip_framed_len(&rec_body) {
                             blk.delivered[d_idx] = true;
+                            recovered_count += 1;
                             out.push(orig);
                         }
                     }
                 }
             }
         }
-        out
+        (out, recovered_count)
     }
 }
 

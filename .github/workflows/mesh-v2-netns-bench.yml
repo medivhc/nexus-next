@@ -1,0 +1,70 @@
+name: Mesh v2 vs EasyTier (Linux netns L3 TUN)
+
+on:
+  workflow_dispatch:
+    inputs:
+      losses:
+        description: "Comma-separated packet loss rates"
+        required: false
+        default: "0,0.05,0.10,0.15"
+      secs:
+        description: "Seconds per measurement"
+        required: false
+        default: "8"
+  pull_request:
+    paths:
+      - "crates/nexus-mesh-core/**"
+      - "crates/nexus-mesh/**"
+      - "tools/mesh_v2_netns_bench.py"
+      - "tools/bench_vs_easytier_mihomo.py"
+      - "docs/measurements/mesh-v2-gates.json"
+
+jobs:
+  netns-vs-easytier:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: mesh-v2-bench
+
+      - name: Build release nexus-mesh and nexus-relay
+        run: cargo build --release --locked -p nexus-mesh --bin nexus-mesh --bin nexus-relay
+
+      - name: Install EasyTier v2.7.1 baseline binary
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/easytier.zip \
+            https://github.com/EasyTier/EasyTier/releases/download/v2.7.1/easytier-linux-x86_64-v2.7.1.zip
+          unzip -o /tmp/easytier.zip -d /tmp/easytier
+          sudo install -m 0755 /tmp/easytier/easytier-linux-x86_64/easytier-core /usr/local/bin/easytier-core
+          easytier-core --version
+
+      - name: Run 3-node Linux netns L3 TUN benchmark (nexus-mesh vs easytier-core)
+        run: |
+          sudo python3 tools/mesh_v2_netns_bench.py \
+            --nexus-mesh-bin target/release/nexus-mesh \
+            --easytier-bin /usr/local/bin/easytier-core \
+            --loss "${{ github.event.inputs.losses || '0,0.05,0.10,0.15' }}" \
+            --secs "${{ github.event.inputs.secs || '8' }}" \
+            --out target/mesh-v2-netns-measurements.json \
+            --require
+
+      - name: Evaluate R400 KPI gates and publish scorecard
+        run: |
+          python3 tools/bench_vs_easytier_mihomo.py \
+            --evaluate target/mesh-v2-netns-measurements.json \
+            --markdown target/mesh-v2-scorecard.md
+          cat target/mesh-v2-scorecard.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mesh-v2-netns-scorecard
+          path: |
+            target/mesh-v2-netns-measurements.json
+            target/mesh-v2-scorecard.md
