@@ -1,0 +1,21 @@
+[package]
+name = "nexus-mesh-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# 纯逻辑层（Phase 1 / M1.1）：Noise_IKpsk2 会话、统一 24B 帧头、2048-bit 防重放、
+# 熵检测 LZ4 压缩、会话迁移状态机、NAT 穿透规划、自适应 GF(2^8) RS-FEC、
+# 确定性虚拟 IPv4/IPv6 分配与去中心化零信任 OSPF 多跳路由。
+# 严格遵守 tools/check.py PURE 约束：无 unsafe、无 I/O、无系统时钟、无运行时。
+[dependencies]
+serde.workspace = true
+postcard.workspace = true
+ed25519-dalek.workspace = true
+blake3 = { version = "1", default-features = false, features = ["std"] }
+curve25519-dalek = { version = "5", default-features = false }
+ring = "0.17"
+zeroize = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+proptest.workspace = true

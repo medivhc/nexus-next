@@ -483,9 +483,18 @@ class Emulator:
             minimum = 20 if clickable else 4
             return ((left + right) // 2, (top + bottom) // 2) if right - left >= minimum and bottom - top >= minimum else None
 
-        def find(names, clickable=False):
+        def list_box(nodes):
+            view = viewport(nodes)
+            listing = next((bounds(n) for n in nodes if n.get("class") == "android.widget.ListView"
+                            and "连接列表" in labels(n)), None)
+            if not view or not listing:
+                return None
+            return (max(view[0], listing[0]), max(view[1], listing[1]),
+                    min(view[2], listing[2]), min(view[3], listing[3]))
+
+        def find(names, clickable=False, in_list=False):
             nodes = ui()
-            box = viewport(nodes)
+            box = list_box(nodes) if in_list else viewport(nodes)
             for node in nodes:
                 label = next((v for v in labels(node) if v in names), None)
                 if label is None:
@@ -497,8 +506,9 @@ class Emulator:
                     return label, position
             return None
 
-        def swipe(direction):
-            box = viewport(ui())
+        def swipe(direction, in_list=False):
+            nodes = ui()
+            box = list_box(nodes) if in_list else viewport(nodes)
             if not box or box[3] - box[1] < 80:
                 raise RuntimeError("实际连接 WebView 可见区域不可用")
             x1, y1, x2, y2 = box
@@ -507,11 +517,11 @@ class Emulator:
             self.shell(f"input swipe {x} {start} {x} {end} 400")
             time.sleep(0.5)
 
-        def seek(names, directions, clickable=False):
+        def seek(names, directions, clickable=False, in_list=False):
             for direction in [None, *directions]:
                 if direction:
-                    swipe(direction)
-                match = find(names, clickable)
+                    swipe(direction, in_list)
+                match = find(names, clickable, in_list)
                 if match:
                     return match
             return None
@@ -542,7 +552,18 @@ class Emulator:
                      and find({"刷新连接"}, clickable=True) and find({"恢复自动刷新"}, clickable=True),
                      timeout=25)
 
-            chosen = seek(set(expected), ["down"] * 20, clickable=True)
+            # The inner list has its own scroll clipping. UIAutomator can report
+            # child bounds under the sibling detail card, outside the ListView.
+            # First expose the list on the page, then scroll only inside its
+            # actual visible intersection; never tap a row beneath that card.
+            for _ in range(20):
+                box = list_box(ui())
+                if box and box[3] - box[1] >= 80 and box[2] - box[0] >= 20:
+                    break
+                swipe("down")
+            else:
+                raise RuntimeError("实际连接列表可见区域不足")
+            chosen = seek(set(expected), ["down"] * 20, clickable=True, in_list=True)
             if not chosen:
                 raise RuntimeError("未找到经 CLI 核对的准确连接 ID、目标、协议及结果")
             label, (x, y) = chosen

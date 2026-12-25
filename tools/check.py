@@ -33,6 +33,8 @@ PURE = {
     "nexus-net-core": {"serde", "des", "sha1", "sha2"},
     # 哈希和分块是纯计算：不读系统时间、不做 I/O。
     "nexus-drive-core": {"serde", "postcard", "blake3", "fastcdc"},
+    # Mesh v2 纯逻辑内核（R401–R405）：加密/哈希/DH 均由外部注入熵与时间戳，零 I/O、零 unsafe。
+    "nexus-mesh-core": {"serde", "postcard", "blake3", "curve25519-dalek", "ed25519-dalek", "ring", "zeroize"},
 }
 PURE_DEV_EXTRA = {"proptest"}
 
@@ -55,6 +57,7 @@ FORBIDDEN_DEPS = {
     # 接缝和 nexus-fabric 一样可以用 tokio 的读写接口（本机 TCP 连接的类型），不能碰仿真和网络实现。
     "nexus-sys": {"turmoil", "iroh"},
     "nexus-fabric": {"turmoil", "iroh"},
+    "nexus-mesh": {"turmoil", "iroh", "nexus-runtime"},
     "nexus-cli": {"turmoil", "nexus-sys-sim", "nexus-fabric-sim"},
     # Android 应用里的核心：和命令行一样只用真实的驱动。
     "nexus-android": {"turmoil", "nexus-sys-sim", "nexus-fabric-sim", "nexus-testkit"},
