@@ -1,0 +1,1147 @@
+//! 可运行多线程 `MeshDaemon`：整合 Noise_IKpsk2、多传输/443 中继迁移、实时丢包自适应 RS-FEC、
+//! 零信任 OSPF 多跳路由与真实 OS L3 TUN 网卡转发（Phase 1 M1.4 闭环，R401–R405）。
+
+use std::collections::{BTreeMap, HashMap};
+use std::io;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use ed25519_dalek::SigningKey;
+use nexus_mesh_core::fec::AdaptiveFecPolicy;
+use nexus_mesh_core::frame::{
+    FrameHeader, FrameType, HopHeader, FLAG_REDUNDANT_DUP, HEADER_LEN, WIRE_VERSION,
+};
+use nexus_mesh_core::ipam::{NodeAddress, VirtualIpAllocator};
+use nexus_mesh_core::noise::{
+    initiate_handshake, respond_handshake, HandshakeInit, HandshakePolicy, HandshakeResp,
+    InitiatorState, MembershipProof, MeshSession, StaticKeypair,
+};
+use nexus_mesh_core::ospf::{
+    Ipv4Cidr, LinkStateAdvertisement, LinkStateDb, NeighborLink, RoutingTable, SubnetAnnouncement,
+    SubnetRouteDecision,
+};
+use nexus_mesh_core::types::{HardwareCaps, NetworkId, NodeId, NodeRole, NodeShortId, SessionId};
+use serde::{Deserialize, Serialize};
+use tokio::net::UdpSocket;
+use tokio::sync::{watch, Mutex, RwLock};
+
+use crate::control::{check_lsa_seq_safe, sign_lsa, verify_lsa_signature, ControlEnvelope};
+use crate::engine::now_ms;
+use crate::fec_wire::{FecWireReceiver, FecWireSender};
+use crate::l3::{check_subnet_acl_fail_closed, parse_l3_packet, L3PacketMeta, DEFAULT_HOP_TTL};
+use crate::relay::{decode_relay_packet, encode_forward, encode_signed_register_now, RelayPacket};
+use crate::tun_device::L3TunInterface;
+use crate::udp::bind_udp_socket;
+
+const MAGIC_HS_INIT: [u8; 4] = *b"NHI1";
+const MAGIC_HS_RESP: [u8; 4] = *b"NHR1";
+const PING_KIND: u8 = 0x50;
+const PONG_KIND: u8 = 0x51;
+
+/// FEC 模式配置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FecMode {
+    /// 按跳实时丢包自动启停（>3% 开启，归零 10s 关闭）。
+    Auto,
+    /// 关闭 RS-FEC。
+    Off,
+    /// 强制按高丢包档位（15% -> k=10, m=4）启用，便于压测对照。
+    ForceHigh,
+}
+
+/// 静态对端配置（引导直连地址或经 443 中继可达）。
+#[derive(Debug, Clone)]
+pub struct PeerBootstrap {
+    pub name: String,
+    pub node_id: NodeId,
+    pub x25519_public: [u8; 32],
+    pub direct_addr: Option<SocketAddr>,
+}
+
+/// `MeshDaemon` 启动配置。
+#[derive(Clone)]
+pub struct MeshDaemonConfig {
+    pub node_name: String,
+    pub node_seed: [u8; 32],
+    pub root_seed: [u8; 32],
+    pub network_id: NetworkId,
+    pub role: NodeRole,
+    pub public_backbone: bool,
+    pub listen_udp: SocketAddr,
+    pub relay_udp: Option<SocketAddr>,
+    pub peers: Vec<PeerBootstrap>,
+    pub all_member_ids: Vec<NodeId>,
+    pub proxy_subnets: Vec<Ipv4Cidr>,
+    pub fec_mode: FecMode,
+    pub status_file: Option<PathBuf>,
+}
+
+/// 节点运行状态 JSON 快照（供自动化 E2E 与对比基准读取）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonStatusSnapshot {
+    pub node_name: String,
+    pub virtual_ipv4: String,
+    pub virtual_ipv6: String,
+    pub role: String,
+    pub listen_udp: String,
+    pub established_peers: Vec<String>,
+    pub route_count: usize,
+    pub tx_l3_packets: u64,
+    pub rx_l3_packets: u64,
+    pub forwarded_hops: u64,
+    pub fec_recovered_packets: u64,
+}
+
+#[derive(Default)]
+struct DaemonMetrics {
+    tx_l3: AtomicU64,
+    rx_l3: AtomicU64,
+    forwarded_hops: AtomicU64,
+    fec_recovered: AtomicU64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActivePath {
+    Direct(SocketAddr),
+    Relay,
+}
+
+struct PeerRuntime {
+    bootstrap: PeerBootstrap,
+    session: Option<MeshSession>,
+    pending_init: Option<(InitiatorState, HandshakeInit)>,
+    direct_addr: Option<SocketAddr>,
+    active_path: Option<ActivePath>,
+    last_direct_rx_ms: u64,
+    last_any_rx_ms: u64,
+    rtt_ms: f32,
+    loss_rate: f32,
+    remote_loss_rate: f32,
+    rx_expected_counter: Option<u64>,
+    rx_received_window: u32,
+    rx_lost_window: u32,
+    fec_sender: FecWireSender,
+    fec_receiver: FecWireReceiver,
+}
+
+impl PeerRuntime {
+    fn new(bootstrap: PeerBootstrap, fec_mode: FecMode) -> Self {
+        let mut fec_sender = FecWireSender::new();
+        if fec_mode == FecMode::ForceHigh {
+            fec_sender.update_loss(0.15, 0);
+        }
+        let direct_addr = bootstrap.direct_addr;
+        let active_path = direct_addr.map(ActivePath::Direct);
+        Self {
+            bootstrap,
+            session: None,
+            pending_init: None,
+            direct_addr,
+            active_path,
+            last_direct_rx_ms: 0,
+            last_any_rx_ms: 0,
+            rtt_ms: 20.0,
+            loss_rate: 0.0,
+            remote_loss_rate: 0.0,
+            rx_expected_counter: None,
+            rx_received_window: 0,
+            rx_lost_window: 0,
+            fec_sender,
+            fec_receiver: FecWireReceiver::new(),
+        }
+    }
+
+    fn effective_tx_loss(&self) -> f32 {
+        self.remote_loss_rate.max(self.loss_rate)
+    }
+
+    fn note_rx_counter(&mut self, counter: u64, fec_mode: FecMode, now: u64) {
+        if let Some(exp) = self.rx_expected_counter {
+            if counter > exp {
+                let gap = (counter - exp).min(64) as u32;
+                self.rx_lost_window = self.rx_lost_window.saturating_add(gap);
+            }
+            if counter >= exp {
+                self.rx_expected_counter = Some(counter + 1);
+            }
+        } else {
+            self.rx_expected_counter = Some(counter + 1);
+        }
+        self.rx_received_window = self.rx_received_window.saturating_add(1);
+        if self.rx_received_window + self.rx_lost_window >= 12 {
+            let total = (self.rx_received_window + self.rx_lost_window) as f32;
+            let sample = (self.rx_lost_window as f32) / total;
+            self.loss_rate = self.loss_rate * 0.4 + sample * 0.6;
+            self.rx_received_window = 0;
+            self.rx_lost_window = 0;
+            if fec_mode == FecMode::Auto {
+                let eff = self.effective_tx_loss();
+                self.fec_sender.update_loss(eff, now);
+            }
+        }
+    }
+}
+
+struct SharedState {
+    cfg: MeshDaemonConfig,
+    policy: HandshakePolicy,
+    keypair: StaticKeypair,
+    local_proof: MembershipProof,
+    local_addr: NodeAddress,
+    udp_socket: Arc<UdpSocket>,
+    tun: Arc<L3TunInterface>,
+    peers: RwLock<HashMap<NodeId, Arc<Mutex<PeerRuntime>>>>,
+    session_to_peer: RwLock<HashMap<SessionId, NodeId>>,
+    short_to_node: RwLock<HashMap<NodeShortId, NodeId>>,
+    ipam: Arc<VirtualIpAllocator>,
+    lsdb: RwLock<LinkStateDb>,
+    last_lsa_seq: RwLock<HashMap<NodeId, u64>>,
+    routing: RwLock<Arc<RoutingTable>>,
+    lsa_seq: AtomicU64,
+    metrics: DaemonMetrics,
+}
+
+/// 正在运行的完整 Phase 1 L3 组网守护进程句柄。
+pub struct MeshDaemon {
+    shared: Arc<SharedState>,
+    listen_addr: SocketAddr,
+    shutdown_tx: Option<watch::Sender<bool>>,
+}
+
+impl MeshDaemon {
+    /// 启动守护进程（绑定真实 UDP 套接字、注册中继、拉起握手/心跳/OSPF/TUN 四条异步管线）。
+    pub async fn start(cfg: MeshDaemonConfig, tun: L3TunInterface) -> io::Result<Self> {
+        let keypair = StaticKeypair::from_ed25519_seed(cfg.node_seed);
+        let root_pub = SigningKey::from_bytes(&cfg.root_seed)
+            .verifying_key()
+            .to_bytes();
+        let policy = HandshakePolicy {
+            network_id: cfg.network_id,
+            root_pub,
+            min_epoch: 1,
+        };
+        let local_proof = MembershipProof::issue(
+            &cfg.root_seed,
+            cfg.network_id,
+            keypair.node_id(),
+            keypair.x25519_public(),
+            1,
+            u64::MAX,
+        );
+
+        let mut members = cfg.all_member_ids.clone();
+        members.push(keypair.node_id());
+        for p in &cfg.peers {
+            members.push(p.node_id);
+        }
+        members.sort();
+        members.dedup();
+
+        let ipam = Arc::new(
+            VirtualIpAllocator::assign_all(cfg.network_id, &members, &BTreeMap::new())
+                .map_err(|e| io::Error::other(format!("ipam assign: {e:?}")))?,
+        );
+        let local_addr = ipam
+            .get(&keypair.node_id())
+            .ok_or_else(|| io::Error::other("local virtual IP missing"))?;
+
+        let udp_socket = Arc::new(bind_udp_socket(cfg.listen_udp, true)?);
+        let listen_addr = udp_socket.local_addr()?;
+
+        let mut peer_map = HashMap::new();
+        let mut short_map = HashMap::new();
+        for &m in &members {
+            short_map.insert(m.short_id(), m);
+        }
+        for pb in &cfg.peers {
+            if pb.node_id == keypair.node_id() {
+                continue;
+            }
+            peer_map.insert(
+                pb.node_id,
+                Arc::new(Mutex::new(PeerRuntime::new(pb.clone(), cfg.fec_mode))),
+            );
+        }
+
+        let lsdb = LinkStateDb::new(keypair.node_id(), members.iter().copied());
+        let routing = Arc::new(lsdb.compute_routing_table());
+
+        let shared = Arc::new(SharedState {
+            cfg,
+            policy,
+            keypair,
+            local_proof,
+            local_addr,
+            udp_socket,
+            tun: Arc::new(tun),
+            peers: RwLock::new(peer_map),
+            session_to_peer: RwLock::new(HashMap::new()),
+            short_to_node: RwLock::new(short_map),
+            ipam,
+            lsdb: RwLock::new(lsdb),
+            last_lsa_seq: RwLock::new(HashMap::new()),
+            routing: RwLock::new(routing),
+            lsa_seq: AtomicU64::new(0),
+            metrics: DaemonMetrics::default(),
+        });
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        // 若配置了 443 复用中继，立即用 Ed25519 签名注册本机 NodeId
+        if let Some(relay_addr) = shared.cfg.relay_udp {
+            let reg = encode_signed_register_now(&shared.cfg.node_seed);
+            let _ = shared.udp_socket.send_to(&reg, relay_addr).await;
+        }
+
+        // 1. UDP 入站收包循环（握手 + 加密 DataL3 + RS-FEC + Control OSPF + Keepalive）
+        {
+            let st = Arc::clone(&shared);
+            let mut rx = shutdown_rx.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                loop {
+                    tokio::select! {
+                        _ = rx.changed() => break,
+                        res = st.udp_socket.recv_from(&mut buf) => {
+                            let Ok((n, src)) = res else { continue };
+                            handle_udp_datagram(&st, &buf[..n], src).await;
+                        }
+                    }
+                }
+            });
+        }
+
+        // 2. TUN / L3 出站读包循环
+        {
+            let st = Arc::clone(&shared);
+            let mut rx = shutdown_rx.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = rx.changed() => break,
+                        res = st.tun.read_packet() => {
+                            match res {
+                                Ok(Some(pkt)) => {
+                                    let _ = route_and_send_l3(&st, st.keypair.node_id(), &pkt, None).await;
+                                }
+                                _ => break,
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        // 3. 握手重试 / 中继保活 / RTT 探活 / OSPF LSA 周期同步循环
+        {
+            let st = Arc::clone(&shared);
+            let mut rx = shutdown_rx.clone();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_millis(200));
+                let mut round: u64 = 0;
+                loop {
+                    tokio::select! {
+                        _ = rx.changed() => break,
+                        _ = tick.tick() => {
+                            round += 1;
+                            maintenance_tick(&st, round).await;
+                        }
+                    }
+                }
+            });
+        }
+
+        // 4. FEC 部分块冲刷循环（10ms）：避免小窗口 TCP 在丢包时因凑不满 k 片触发 200ms+ RTO
+        {
+            let st = Arc::clone(&shared);
+            let mut rx = shutdown_rx.clone();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_millis(10));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        _ = rx.changed() => break,
+                        _ = tick.tick() => {
+                            flush_pending_fec(&st).await;
+                        }
+                    }
+                }
+            });
+        }
+
+        Ok(Self {
+            shared,
+            listen_addr,
+            shutdown_tx: Some(shutdown_tx),
+        })
+    }
+
+    pub fn node_id(&self) -> NodeId {
+        self.shared.keypair.node_id()
+    }
+
+    pub fn virtual_address(&self) -> NodeAddress {
+        self.shared.local_addr
+    }
+
+    pub fn listen_addr(&self) -> SocketAddr {
+        self.listen_addr
+    }
+
+    /// 模拟/触发直连链路断开（供 `<300ms` 切中继/备路径测试调用）。
+    pub async fn drop_direct_path_for_peer(&self, peer_id: NodeId) {
+        if let Some(p) = self.shared.peers.read().await.get(&peer_id).cloned() {
+            let mut guard = p.lock().await;
+            guard.direct_addr = None;
+            if self.shared.cfg.relay_udp.is_some() {
+                guard.active_path = Some(ActivePath::Relay);
+            }
+        }
+    }
+
+    pub async fn status(&self) -> DaemonStatusSnapshot {
+        let mut established = Vec::new();
+        let peers_snapshot: Vec<Arc<Mutex<PeerRuntime>>> =
+            self.shared.peers.read().await.values().cloned().collect();
+        for p in peers_snapshot {
+            let g = p.lock().await;
+            if g.session.is_some() {
+                established.push(g.bootstrap.name.clone());
+            }
+        }
+        established.sort();
+        let route_count = self.shared.routing.read().await.routes.len();
+        DaemonStatusSnapshot {
+            node_name: self.shared.cfg.node_name.clone(),
+            virtual_ipv4: Ipv4Addr::from(self.shared.local_addr.ipv4.0).to_string(),
+            virtual_ipv6: std::net::Ipv6Addr::from(self.shared.local_addr.ipv6.0).to_string(),
+            role: format!("{:?}", self.shared.cfg.role),
+            listen_udp: self.listen_addr.to_string(),
+            established_peers: established,
+            route_count,
+            tx_l3_packets: self.shared.metrics.tx_l3.load(Ordering::Relaxed),
+            rx_l3_packets: self.shared.metrics.rx_l3.load(Ordering::Relaxed),
+            forwarded_hops: self.shared.metrics.forwarded_hops.load(Ordering::Relaxed),
+            fec_recovered_packets: self.shared.metrics.fec_recovered.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn shutdown(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(true);
+        }
+    }
+}
+
+impl Drop for MeshDaemon {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+async fn send_bytes_to_peer(
+    st: &SharedState,
+    peer_id: NodeId,
+    path: Option<ActivePath>,
+    direct_addr: Option<SocketAddr>,
+    bytes: &[u8],
+) -> io::Result<()> {
+    match path {
+        Some(ActivePath::Direct(addr)) => {
+            st.udp_socket.send_to(bytes, addr).await?;
+            Ok(())
+        }
+        Some(ActivePath::Relay) => {
+            if let Some(relay) = st.cfg.relay_udp {
+                let env = encode_forward(peer_id, bytes);
+                st.udp_socket.send_to(&env, relay).await?;
+                Ok(())
+            } else if let Some(addr) = direct_addr {
+                st.udp_socket.send_to(bytes, addr).await?;
+                Ok(())
+            } else {
+                Err(io::Error::new(io::ErrorKind::NotConnected, "no peer path"))
+            }
+        }
+        None => {
+            if let Some(addr) = direct_addr {
+                st.udp_socket.send_to(bytes, addr).await?;
+                Ok(())
+            } else if let Some(relay) = st.cfg.relay_udp {
+                let env = encode_forward(peer_id, bytes);
+                st.udp_socket.send_to(&env, relay).await?;
+                Ok(())
+            } else {
+                Err(io::Error::new(io::ErrorKind::NotConnected, "no peer path"))
+            }
+        }
+    }
+}
+
+async fn maintenance_tick(st: &SharedState, round: u64) {
+    let now = now_ms();
+    if round % 25 == 1 {
+        if let Some(relay) = st.cfg.relay_udp {
+            let _ = st
+                .udp_socket
+                .send_to(&encode_signed_register_now(&st.cfg.node_seed), relay)
+                .await;
+        }
+    }
+
+    let peer_list: Vec<(NodeId, Arc<Mutex<PeerRuntime>>)> = st
+        .peers
+        .read()
+        .await
+        .iter()
+        .map(|(&id, p)| (id, Arc::clone(p)))
+        .collect();
+
+    let mut neighbors = Vec::new();
+    let mut any_established = false;
+
+    for (peer_id, peer_arc) in peer_list {
+        let mut guard = peer_arc.lock().await;
+        if guard.session.is_none() {
+            // 确定性发起规则：
+            // - NodeId 较小一侧在有直连或中继时立即主动发起（优先避免双侧同时握手）；
+            // - NodeId 较大一侧若显式配置了直连地址（例如连向无出站地址的被动路由器/中继汇聚节点），
+            //   自第 2 个 tick 起主动发起，兼容非对称/被动路由器拓扑。
+            let should_initiate = if st.keypair.node_id() < peer_id {
+                guard.direct_addr.is_some() || st.cfg.relay_udp.is_some()
+            } else {
+                guard.direct_addr.is_some() && round >= 2
+            };
+            if should_initiate {
+                let mut entropy = [0u8; 32];
+                if getrandom::fill(&mut entropy).is_ok() {
+                    let mut sid_bytes = [0u8; 8];
+                    let _ = getrandom::fill(&mut sid_bytes);
+                    let local_sid = SessionId(u64::from_be_bytes(sid_bytes).max(1));
+                    let caps = HardwareCaps {
+                        aes_hw: true,
+                        allow_plaintext_intra_vpc: false,
+                    };
+                    if let Ok((init_st, init_msg)) = initiate_handshake(
+                        st.policy,
+                        &st.keypair,
+                        st.local_proof.clone(),
+                        caps,
+                        local_sid,
+                        guard.bootstrap.x25519_public,
+                        entropy,
+                    ) {
+                        if let Ok(encoded) = postcard::to_allocvec(&init_msg) {
+                            let mut pkt = Vec::with_capacity(4 + encoded.len());
+                            pkt.extend_from_slice(&MAGIC_HS_INIT);
+                            pkt.extend_from_slice(&encoded);
+                            let direct = guard.direct_addr;
+                            let path = guard.active_path;
+                            guard.pending_init = Some((init_st, init_msg));
+                            drop(guard);
+                            st.session_to_peer.write().await.insert(local_sid, peer_id);
+                            // 每次 tick 仅发单条 HandshakeInit，奇数轮优先直连、偶数轮经中继，
+                            // 防止同轮双发导致响应端覆写已建会话。
+                            let try_relay = st.cfg.relay_udp.is_some()
+                                && (direct.is_none() || round.is_multiple_of(2));
+                            if try_relay {
+                                let _ = send_bytes_to_peer(
+                                    st,
+                                    peer_id,
+                                    Some(ActivePath::Relay),
+                                    None,
+                                    &pkt,
+                                )
+                                .await;
+                            } else {
+                                let _ = send_bytes_to_peer(st, peer_id, path, direct, &pkt).await;
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        any_established = true;
+        // 故障切换检测：若当前走 Direct 但直连静默 > 300ms 且有 Relay，立即切至 Relay
+        if matches!(guard.active_path, Some(ActivePath::Direct(_)))
+            && st.cfg.relay_udp.is_some()
+            && guard.last_direct_rx_ms > 0
+            && now.saturating_sub(guard.last_direct_rx_ms) > 300
+        {
+            guard.active_path = Some(ActivePath::Relay);
+        }
+
+        neighbors.push(NeighborLink {
+            peer: peer_id,
+            rtt_ms: guard.rtt_ms,
+            loss_rate: guard.effective_tx_loss(),
+            metered: false,
+            up: true,
+        });
+
+        // 每 400ms 发一次加密 Keepalive Ping（附带本端观测到的对端下行丢包千分比，驱动双向按跳 FEC）
+        if round.is_multiple_of(2) {
+            let mut ping = [0u8; 11];
+            ping[0] = PING_KIND;
+            ping[1..9].copy_from_slice(&now.to_be_bytes());
+            let loss_pm = (guard.loss_rate.clamp(0.0, 1.0) * 1000.0).round() as u16;
+            ping[9..11].copy_from_slice(&loss_pm.to_be_bytes());
+            if let Some(sess) = guard.session.as_mut() {
+                if let Ok(pkt) = sess.seal_packet(FrameType::Keepalive, 0, None, &ping) {
+                    let path = guard.active_path;
+                    let direct = guard.direct_addr;
+                    drop(guard);
+                    let _ = send_bytes_to_peer(st, peer_id, path, direct, &pkt).await;
+                }
+            }
+        }
+    }
+
+    // 每 600ms 发布并同步一次 OSPF LSA
+    if any_established && round % 3 == 1 {
+        let seq = st.lsa_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let proxy_subnets: Vec<SubnetAnnouncement> = st
+            .cfg
+            .proxy_subnets
+            .iter()
+            .map(|&cidr| SubnetAnnouncement {
+                cidr,
+                // 默认 fail-closed：未显式配置来源白名单时拒绝所有跨节点子网代理流量
+                allowed_sources: Some(std::collections::BTreeSet::new()),
+            })
+            .collect();
+        let lsa = LinkStateAdvertisement {
+            origin: st.keypair.node_id(),
+            seq,
+            role: st.cfg.role,
+            public_backbone: st.cfg.public_backbone,
+            neighbors,
+            proxy_subnets,
+        };
+        let _ = st.lsdb.write().await.apply_lsa(lsa.clone());
+        st.last_lsa_seq.write().await.insert(lsa.origin, lsa.seq);
+        let new_rt = Arc::new(st.lsdb.read().await.compute_routing_table());
+        *st.routing.write().await = new_rt;
+        if let Some((sig_lo, sig_hi)) = sign_lsa(&st.cfg.node_seed, &lsa) {
+            flood_signed_lsa_to_peers(st, &lsa, sig_lo, sig_hi, None).await;
+        }
+    }
+
+    // 若配置了 status_file，每 1 秒刷新 JSON 状态文件
+    if round.is_multiple_of(5) {
+        if let Some(ref path) = st.cfg.status_file {
+            let mut established = Vec::new();
+            let peers_snap: Vec<Arc<Mutex<PeerRuntime>>> =
+                st.peers.read().await.values().cloned().collect();
+            for p in peers_snap {
+                let g = p.lock().await;
+                if g.session.is_some() {
+                    established.push(g.bootstrap.name.clone());
+                }
+            }
+            established.sort();
+            let snap = DaemonStatusSnapshot {
+                node_name: st.cfg.node_name.clone(),
+                virtual_ipv4: Ipv4Addr::from(st.local_addr.ipv4.0).to_string(),
+                virtual_ipv6: std::net::Ipv6Addr::from(st.local_addr.ipv6.0).to_string(),
+                role: format!("{:?}", st.cfg.role),
+                listen_udp: st
+                    .udp_socket
+                    .local_addr()
+                    .map(|a| a.to_string())
+                    .unwrap_or_default(),
+                established_peers: established,
+                route_count: st.routing.read().await.routes.len(),
+                tx_l3_packets: st.metrics.tx_l3.load(Ordering::Relaxed),
+                rx_l3_packets: st.metrics.rx_l3.load(Ordering::Relaxed),
+                forwarded_hops: st.metrics.forwarded_hops.load(Ordering::Relaxed),
+                fec_recovered_packets: st.metrics.fec_recovered.load(Ordering::Relaxed),
+            };
+            if let Ok(json) = serde_json::to_string_pretty(&snap) {
+                let _ = std::fs::write(path, json);
+            }
+        }
+    }
+}
+
+async fn flood_signed_lsa_to_peers(
+    st: &SharedState,
+    lsa: &LinkStateAdvertisement,
+    sig_lo: [u8; 32],
+    sig_hi: [u8; 32],
+    exclude: Option<NodeId>,
+) {
+    let Ok(ctrl_bytes) = ControlEnvelope::SignedLsa {
+        lsa: lsa.clone(),
+        sig_lo,
+        sig_hi,
+    }
+    .encode() else {
+        return;
+    };
+    let peers: Vec<(NodeId, Arc<Mutex<PeerRuntime>>)> = st
+        .peers
+        .read()
+        .await
+        .iter()
+        .filter(|(&id, _)| Some(id) != exclude && id != lsa.origin)
+        .map(|(&id, p)| (id, Arc::clone(p)))
+        .collect();
+    for (pid, p) in peers {
+        let mut g = p.lock().await;
+        let path = g.active_path;
+        let direct = g.direct_addr;
+        if let Some(sess) = g.session.as_mut() {
+            if let Ok(pkt) = sess.seal_packet(FrameType::Control, 0, None, &ctrl_bytes) {
+                drop(g);
+                let _ = send_bytes_to_peer(st, pid, path, direct, &pkt).await;
+            }
+        }
+    }
+}
+
+async fn handle_udp_datagram(st: &SharedState, data: &[u8], src: SocketAddr) {
+    let now = now_ms();
+    let from_relay = st.cfg.relay_udp == Some(src);
+
+    if decode_relay_packet(data) == Some(RelayPacket::RegisteredAck) {
+        return;
+    }
+
+    // 1. HandshakeInit
+    if data.len() > 4 && data[0..4] == MAGIC_HS_INIT {
+        let Ok(init_msg) = postcard::from_bytes::<HandshakeInit>(&data[4..]) else {
+            return;
+        };
+        let mut entropy = [0u8; 32];
+        let mut sid_bytes = [0u8; 8];
+        if getrandom::fill(&mut entropy).is_err() || getrandom::fill(&mut sid_bytes).is_err() {
+            return;
+        }
+        let local_sid = SessionId(u64::from_be_bytes(sid_bytes).max(1));
+        let caps = HardwareCaps {
+            aes_hw: true,
+            allow_plaintext_intra_vpc: false,
+        };
+        let Ok((sess, resp_msg)) = respond_handshake(
+            st.policy,
+            &st.keypair,
+            st.local_proof.clone(),
+            caps,
+            local_sid,
+            &init_msg,
+            entropy,
+            now,
+        ) else {
+            return;
+        };
+        let peer_id = sess.peer_node_id();
+        let peer_arc = st.peers.read().await.get(&peer_id).cloned();
+        let Some(peer_arc) = peer_arc else { return };
+        {
+            let mut g = peer_arc.lock().await;
+            // 已有活跃会话且近 2 秒内收到过包，忽略重复/乱序到达的 HandshakeInit，防止覆写会话密钥
+            if g.session.is_some() && now.saturating_sub(g.last_any_rx_ms) < 2_000 {
+                return;
+            }
+            // 同时发起握手时由 NodeId 较小的一侧保持发起方身份，忽略较大一侧的并行 Init
+            if g.session.is_none() && g.pending_init.is_some() && st.keypair.node_id() < peer_id {
+                return;
+            }
+            g.session = Some(sess);
+            g.pending_init = None;
+            g.last_any_rx_ms = now;
+            if from_relay {
+                if g.active_path.is_none() {
+                    g.active_path = Some(ActivePath::Relay);
+                }
+            } else {
+                g.direct_addr = Some(src);
+                g.active_path = Some(ActivePath::Direct(src));
+                g.last_direct_rx_ms = now;
+            }
+        }
+        st.session_to_peer.write().await.insert(local_sid, peer_id);
+
+        if let Ok(encoded) = postcard::to_allocvec(&resp_msg) {
+            let mut pkt = Vec::with_capacity(4 + 32 + encoded.len());
+            pkt.extend_from_slice(&MAGIC_HS_RESP);
+            pkt.extend_from_slice(&st.keypair.node_id().0);
+            pkt.extend_from_slice(&encoded);
+            if from_relay {
+                let _ = send_bytes_to_peer(st, peer_id, Some(ActivePath::Relay), None, &pkt).await;
+            } else {
+                let _ = st.udp_socket.send_to(&pkt, src).await;
+            }
+        }
+        return;
+    }
+
+    // 2. HandshakeResp（4B magic + 32B responder NodeId + postcard(HandshakeResp)）
+    if data.len() > 36 && data[0..4] == MAGIC_HS_RESP {
+        let mut responder_bytes = [0u8; 32];
+        responder_bytes.copy_from_slice(&data[4..36]);
+        let responder_id = NodeId(responder_bytes);
+        let Ok(resp_msg) = postcard::from_bytes::<HandshakeResp>(&data[36..]) else {
+            return;
+        };
+        let Some(peer_arc) = st.peers.read().await.get(&responder_id).cloned() else {
+            return;
+        };
+        let mut g = peer_arc.lock().await;
+        if g.session.is_some() && now.saturating_sub(g.last_any_rx_ms) < 2_000 {
+            return;
+        }
+        if let Some((init_st, _)) = g.pending_init.take() {
+            if let Ok(sess) = init_st.finish(&resp_msg, now) {
+                let local_sid = sess.local_session();
+                g.session = Some(sess);
+                g.last_any_rx_ms = now;
+                if from_relay {
+                    if g.active_path.is_none() {
+                        g.active_path = Some(ActivePath::Relay);
+                    }
+                } else {
+                    g.direct_addr = Some(src);
+                    g.active_path = Some(ActivePath::Direct(src));
+                    g.last_direct_rx_ms = now;
+                }
+                drop(g);
+                st.session_to_peer
+                    .write()
+                    .await
+                    .insert(local_sid, responder_id);
+            }
+        }
+        return;
+    }
+
+    // 3. 24B 定长加密帧（按 SessionId 查表，支持跨路径/切网无缝迁移）
+    if data.len() < HEADER_LEN || (data[0] >> 4) != WIRE_VERSION {
+        return;
+    }
+    let Ok(peek) = FrameHeader::decode(data) else {
+        return;
+    };
+    let Some(peer_id) = st
+        .session_to_peer
+        .read()
+        .await
+        .get(&peek.session_id)
+        .copied()
+    else {
+        return;
+    };
+    let Some(peer_arc) = st.peers.read().await.get(&peer_id).cloned() else {
+        return;
+    };
+
+    let (hdr, payload, recovered_l3) = {
+        let mut g = peer_arc.lock().await;
+        let Some(sess) = g.session.as_mut() else {
+            return;
+        };
+        let Ok((hdr, payload)) = sess.open_packet(data) else {
+            return;
+        };
+        g.last_any_rx_ms = now;
+        if from_relay {
+            // 若对端切到了中继且直连无回包，同步回程也切到中继
+            if g.last_direct_rx_ms == 0 || now.saturating_sub(g.last_direct_rx_ms) > 250 {
+                g.active_path = Some(ActivePath::Relay);
+            }
+        } else {
+            g.direct_addr = Some(src);
+            g.active_path = Some(ActivePath::Direct(src));
+            g.last_direct_rx_ms = now;
+        }
+        g.note_rx_counter(hdr.counter, st.cfg.fec_mode, now);
+
+        let mut recovered = Vec::new();
+        if hdr.frame_type == FrameType::FecShard {
+            let (items, rec_cnt) = g.fec_receiver.on_wire_shard_with_stats(&payload);
+            if rec_cnt > 0 {
+                st.metrics
+                    .fec_recovered
+                    .fetch_add(rec_cnt as u64, Ordering::Relaxed);
+            }
+            recovered = items;
+        }
+        (hdr, payload, recovered)
+    };
+
+    match hdr.frame_type {
+        FrameType::DataL3 => {
+            handle_inbound_l3(st, peer_id, hdr.hop, &payload).await;
+        }
+        FrameType::FecShard => {
+            for inner in recovered_l3 {
+                // FEC 分片内嵌了完整的内部包（首 4 字节可选 hop_ttl+dst 或直接原始 IP）
+                if inner.len() >= 5 && inner[0] == 0xff {
+                    let hop = HopHeader {
+                        ttl: inner[1],
+                        dst: NodeShortId([inner[2], inner[3], inner[4]]),
+                    };
+                    handle_inbound_l3(st, peer_id, Some(hop), &inner[5..]).await;
+                } else {
+                    handle_inbound_l3(st, peer_id, hdr.hop, &inner).await;
+                }
+            }
+        }
+        FrameType::Control => {
+            if let Ok(ControlEnvelope::SignedLsa {
+                lsa,
+                sig_lo,
+                sig_hi,
+            }) = ControlEnvelope::decode(&payload)
+            {
+                if !verify_lsa_signature(&lsa, &sig_lo, &sig_hi) {
+                    return;
+                }
+                let last_seq = st.last_lsa_seq.read().await.get(&lsa.origin).copied();
+                if !check_lsa_seq_safe(last_seq, lsa.seq) {
+                    return;
+                }
+                let should_flood = st.lsdb.write().await.apply_lsa(lsa.clone());
+                if should_flood {
+                    st.last_lsa_seq.write().await.insert(lsa.origin, lsa.seq);
+                }
+                let new_rt = Arc::new(st.lsdb.read().await.compute_routing_table());
+                *st.routing.write().await = new_rt;
+                if should_flood && st.cfg.role == NodeRole::Router {
+                    flood_signed_lsa_to_peers(st, &lsa, sig_lo, sig_hi, Some(peer_id)).await;
+                }
+            }
+        }
+        FrameType::Keepalive if payload.len() >= 9 => {
+            let ts = u64::from_be_bytes(payload[1..9].try_into().unwrap());
+            let remote_loss = if payload.len() >= 11 {
+                Some(f32::from(u16::from_be_bytes([payload[9], payload[10]])) / 1000.0)
+            } else {
+                None
+            };
+            if payload[0] == PING_KIND {
+                let mut g = peer_arc.lock().await;
+                if let Some(rl) = remote_loss {
+                    g.remote_loss_rate = rl;
+                    if st.cfg.fec_mode == FecMode::Auto {
+                        let eff = g.effective_tx_loss();
+                        g.fec_sender.update_loss(eff, now);
+                    }
+                }
+                let mut pong = [0u8; 11];
+                pong[0] = PONG_KIND;
+                pong[1..9].copy_from_slice(&ts.to_be_bytes());
+                let loss_pm = (g.loss_rate.clamp(0.0, 1.0) * 1000.0).round() as u16;
+                pong[9..11].copy_from_slice(&loss_pm.to_be_bytes());
+                let path = g.active_path;
+                let direct = g.direct_addr;
+                if let Some(sess) = g.session.as_mut() {
+                    if let Ok(pkt) = sess.seal_packet(FrameType::Keepalive, 0, None, &pong) {
+                        drop(g);
+                        let _ = send_bytes_to_peer(st, peer_id, path, direct, &pkt).await;
+                    }
+                }
+            } else if payload[0] == PONG_KIND {
+                let rtt = now.saturating_sub(ts) as f32;
+                let mut g = peer_arc.lock().await;
+                g.rtt_ms = g.rtt_ms * 0.7 + rtt.max(0.5) * 0.3;
+                if let Some(rl) = remote_loss {
+                    g.remote_loss_rate = rl;
+                    if st.cfg.fec_mode == FecMode::Auto {
+                        let eff = g.effective_tx_loss();
+                        g.fec_sender.update_loss(eff, now);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+async fn handle_inbound_l3(
+    st: &SharedState,
+    from_peer: NodeId,
+    hop: Option<HopHeader>,
+    raw_ip: &[u8],
+) {
+    let local_short = st.keypair.node_id().short_id();
+    if let Some(h) = hop {
+        if h.dst != local_short {
+            if st.cfg.role != NodeRole::Router || h.ttl <= 1 {
+                return;
+            }
+            let next_hop = HopHeader {
+                ttl: h.ttl - 1,
+                dst: h.dst,
+            };
+            st.metrics.forwarded_hops.fetch_add(1, Ordering::Relaxed);
+            let _ = route_and_send_l3(st, from_peer, raw_ip, Some(next_hop)).await;
+            return;
+        }
+    }
+    // 交付本地 TUN 前强制核验：非网内虚拟 IP 目标（如代理子网）必须经过统一 fail-closed 源节点 ACL 检查，
+    // 防止任意已入网节点伪造指向网关的 HopHeader 或 hop=None 绕过子网 ACL。
+    let rt = st.routing.read().await.clone();
+    if !check_subnet_acl_fail_closed(&st.ipam, &rt, raw_ip, from_peer) {
+        return;
+    }
+    st.metrics.rx_l3.fetch_add(1, Ordering::Relaxed);
+    let _ = st.tun.write_packet(raw_ip).await;
+}
+
+async fn route_and_send_l3(
+    st: &SharedState,
+    src_node: NodeId,
+    raw_ip: &[u8],
+    existing_hop: Option<HopHeader>,
+) -> io::Result<()> {
+    let Some(meta) = parse_l3_packet(raw_ip) else {
+        return Ok(());
+    };
+    let local_id = st.keypair.node_id();
+
+    let (dst_node, next_hop_id) = if let Some(h) = existing_hop {
+        let Some(dst) = st.short_to_node.read().await.get(&h.dst).copied() else {
+            return Ok(());
+        };
+        let rt = st.routing.read().await.clone();
+        // 对非网内虚拟地址的转发包统一调用共享 fail-closed 子网 ACL 门禁。
+        if !check_subnet_acl_fail_closed(&st.ipam, &rt, raw_ip, src_node) {
+            return Ok(());
+        }
+        let nh = rt.next_hop_for(&dst).map(|r| r.next_hop).unwrap_or(dst);
+        (dst, nh)
+    } else {
+        let mesh_dst = match meta {
+            L3PacketMeta::Ipv4 { dst, .. } => st.ipam.lookup_v4(dst),
+            L3PacketMeta::Ipv6 { dst, .. } => st.ipam.lookup_v6(dst),
+        };
+        if let Some(dst) = mesh_dst {
+            if dst == local_id {
+                return st.tun.write_packet(raw_ip).await;
+            }
+            let rt = st.routing.read().await.clone();
+            let nh = rt.next_hop_for(&dst).map(|r| r.next_hop).unwrap_or(dst);
+            (dst, nh)
+        } else if let L3PacketMeta::Ipv4 { dst, .. } = meta {
+            let rt = st.routing.read().await.clone();
+            match rt.lookup_subnet(dst.0, &src_node) {
+                SubnetRouteDecision::Forward {
+                    gateway_node,
+                    next_hop,
+                    ..
+                } => (gateway_node, next_hop),
+                _ => return Ok(()),
+            }
+        } else {
+            return Ok(());
+        }
+    };
+
+    let Some(peer_arc) = st.peers.read().await.get(&next_hop_id).cloned() else {
+        return Ok(());
+    };
+
+    let hop = existing_hop.unwrap_or(HopHeader {
+        ttl: DEFAULT_HOP_TTL,
+        dst: dst_node.short_id(),
+    });
+
+    let (pkts_to_send, path, direct) = {
+        let mut g = peer_arc.lock().await;
+        let path = g.active_path;
+        let direct = g.direct_addr;
+        let loss = g.effective_tx_loss();
+        let fec_enabled = g.fec_sender.config().enabled;
+        let dup_small = st.cfg.fec_mode != FecMode::ForceHigh
+            && AdaptiveFecPolicy::should_duplicate_small_packet(raw_ip.len(), loss);
+
+        let mut out = Vec::new();
+        if dup_small {
+            // 交互小包（<=300B，如 TCP ACK/SYN/64B echo）在丢包时直接冗余发包，
+            // 避免等待大块 RS-FEC 校验片导致尾延迟升高；对端 2048-bit 防重放窗口自动零重复交付。
+            if let Some(sess) = g.session.as_mut() {
+                if let Ok(pkt) = sess.seal_packet(FrameType::DataL3, 0, Some(hop), raw_ip) {
+                    let _ = FLAG_REDUNDANT_DUP;
+                    let copies = if loss >= 0.08 {
+                        4
+                    } else if loss >= 0.03 {
+                        3
+                    } else {
+                        2
+                    };
+                    for _ in 0..copies {
+                        out.push(pkt.clone());
+                    }
+                }
+            }
+        } else if fec_enabled {
+            let mut wrapped = Vec::with_capacity(5 + raw_ip.len());
+            wrapped.push(0xff);
+            wrapped.push(hop.ttl);
+            wrapped.extend_from_slice(&hop.dst.0);
+            wrapped.extend_from_slice(raw_ip);
+            let shards = g.fec_sender.push_packet(&wrapped);
+            if let Some(sess) = g.session.as_mut() {
+                for s in shards {
+                    if let Ok(pkt) = sess.seal_packet(FrameType::FecShard, 0, Some(hop), &s) {
+                        out.push(pkt);
+                    }
+                }
+            }
+        } else if let Some(sess) = g.session.as_mut() {
+            if let Ok(pkt) = sess.seal_packet(FrameType::DataL3, 0, Some(hop), raw_ip) {
+                out.push(pkt);
+            }
+        }
+        (out, path, direct)
+    };
+
+    if !pkts_to_send.is_empty() && existing_hop.is_none() {
+        st.metrics.tx_l3.fetch_add(1, Ordering::Relaxed);
+    }
+    for pkt in pkts_to_send {
+        let _ = send_bytes_to_peer(st, next_hop_id, path, direct, &pkt).await;
+    }
+    Ok(())
+}
+
+async fn flush_pending_fec(st: &SharedState) {
+    let peers: Vec<(NodeId, Arc<Mutex<PeerRuntime>>)> = st
+        .peers
+        .read()
+        .await
+        .iter()
+        .map(|(&id, p)| (id, Arc::clone(p)))
+        .collect();
+    for (peer_id, peer_arc) in peers {
+        let (pkts, path, direct) = {
+            let mut g = peer_arc.lock().await;
+            if !g.fec_sender.has_pending() {
+                continue;
+            }
+            let path = g.active_path;
+            let direct = g.direct_addr;
+            let shards = g.fec_sender.flush_partial();
+            let mut out = Vec::with_capacity(shards.len());
+            if let Some(sess) = g.session.as_mut() {
+                for s in shards {
+                    if let Ok(pkt) = sess.seal_packet(FrameType::FecShard, 0, None, &s) {
+                        out.push(pkt);
+                    }
+                }
+            }
+            (out, path, direct)
+        };
+        for pkt in pkts {
+            let _ = send_bytes_to_peer(st, peer_id, path, direct, &pkt).await;
+        }
+    }
+}

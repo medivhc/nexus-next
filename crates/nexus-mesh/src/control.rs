@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::sync::Arc;
 
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use nexus_mesh_core::frame::FrameType;
 use nexus_mesh_core::ipam::{
     MagicDnsTable, NodeAddress, VirtualIpAllocator, VirtualIpv4, VirtualIpv6,
@@ -21,11 +22,78 @@ use tokio::sync::RwLock;
 
 use crate::engine::MultiTransportPeer;
 
+const LSA_SIGN_DOMAIN: &[u8] = b"nexus/ospf-lsa/v1\0";
+/// 防止恶意节点通过极大 `seq`（如 `u64::MAX`）永久毒化路由表。
+pub const MAX_LSA_SEQ_JUMP: u64 = 1_024;
+
+/// 计算待签名的规范化 LSA 字节串。
+fn lsa_signable_bytes(lsa: &LinkStateAdvertisement) -> Option<Vec<u8>> {
+    let encoded = postcard::to_allocvec(lsa).ok()?;
+    let mut out = Vec::with_capacity(LSA_SIGN_DOMAIN.len() + encoded.len());
+    out.extend_from_slice(LSA_SIGN_DOMAIN);
+    out.extend_from_slice(&encoded);
+    Some(out)
+}
+
+/// 用来源节点的 Ed25519 私钥种子签署 LSA。
+pub fn sign_lsa(
+    node_seed: &[u8; 32],
+    lsa: &LinkStateAdvertisement,
+) -> Option<([u8; 32], [u8; 32])> {
+    let sk = SigningKey::from_bytes(node_seed);
+    if NodeId(sk.verifying_key().to_bytes()) != lsa.origin {
+        return None;
+    }
+    let msg = lsa_signable_bytes(lsa)?;
+    let sig = sk.sign(&msg).to_bytes();
+    let mut lo = [0u8; 32];
+    let mut hi = [0u8; 32];
+    lo.copy_from_slice(&sig[..32]);
+    hi.copy_from_slice(&sig[32..]);
+    Some((lo, hi))
+}
+
+/// 校验 LSA 的 Ed25519 签名（公钥即 `lsa.origin.0`）。
+pub fn verify_lsa_signature(
+    lsa: &LinkStateAdvertisement,
+    sig_lo: &[u8; 32],
+    sig_hi: &[u8; 32],
+) -> bool {
+    let Ok(vk) = VerifyingKey::from_bytes(&lsa.origin.0) else {
+        return false;
+    };
+    let mut sig_bytes = [0u8; 64];
+    sig_bytes[..32].copy_from_slice(sig_lo);
+    sig_bytes[32..].copy_from_slice(sig_hi);
+    let sig = Signature::from_bytes(&sig_bytes);
+    let Some(msg) = lsa_signable_bytes(lsa) else {
+        return false;
+    };
+    vk.verify(&msg, &sig).is_ok()
+}
+
+/// 校验 LSA 序号跳变是否安全（拒绝 `seq == 0` 或相对上次已接受序号跳变超过 `MAX_LSA_SEQ_JUMP`）。
+pub fn check_lsa_seq_safe(last_seq: Option<u64>, incoming_seq: u64) -> bool {
+    if incoming_seq == 0 {
+        return false;
+    }
+    match last_seq {
+        Some(prev) => incoming_seq > prev && incoming_seq.saturating_sub(prev) <= MAX_LSA_SEQ_JUMP,
+        None => incoming_seq <= MAX_LSA_SEQ_JUMP,
+    }
+}
+
 /// 控制面报文封装（走端到端加密 `FrameType::Control`）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ControlEnvelope {
-    /// 链路状态通告（OSPF LSA）。
+    /// 链路状态通告（OSPF LSA；仅在 `from_peer == lsa.origin` 的单跳受信任场景下接受）。
     Lsa(LinkStateAdvertisement),
+    /// 经来源节点 Ed25519 签名的零信任 OSPF LSA（可安全多跳泛洪并防伪造/防投毒）。
+    SignedLsa {
+        lsa: LinkStateAdvertisement,
+        sig_lo: [u8; 32],
+        sig_hi: [u8; 32],
+    },
     /// 向新接入邻居请求其已知全量 LSA 摘要。
     SyncRequest,
 }
@@ -53,11 +121,13 @@ type StaticOverrideMap = BTreeMap<NodeId, (Option<VirtualIpv4>, Option<VirtualIp
 /// 零信任 OSPF 拓扑控制面节点（`Send + Sync`）。
 pub struct OspfControlPlane {
     local_id: NodeId,
+    local_seed: Option<[u8; 32]>,
     role: NodeRole,
     public_backbone: bool,
     network_id: NetworkId,
     seq: RwLock<u64>,
     lsdb: RwLock<LinkStateDb>,
+    last_lsa_seq: RwLock<HashMap<NodeId, u64>>,
     local_neighbors: RwLock<Vec<NeighborLink>>,
     local_subnets: RwLock<Vec<SubnetAnnouncement>>,
     peers: RwLock<HashMap<NodeId, Arc<MultiTransportPeer>>>,
@@ -84,11 +154,13 @@ impl OspfControlPlane {
         let snapshot = TopologySnapshot { routing, ipam, dns };
         Ok(Self {
             local_id,
+            local_seed: None,
             role,
             public_backbone,
             network_id,
             seq: RwLock::new(0),
             lsdb: RwLock::new(lsdb),
+            last_lsa_seq: RwLock::new(HashMap::new()),
             local_neighbors: RwLock::new(Vec::new()),
             local_subnets: RwLock::new(Vec::new()),
             peers: RwLock::new(HashMap::new()),
@@ -96,6 +168,12 @@ impl OspfControlPlane {
             static_overrides: RwLock::new(BTreeMap::new()),
             snapshot: RwLock::new(snapshot),
         })
+    }
+
+    /// 配置本机 Ed25519 私钥种子以签署外发 `SignedLsa`（支持零信任多跳泛洪）。
+    pub fn with_signing_seed(mut self, seed: [u8; 32]) -> Self {
+        self.local_seed = Some(seed);
+        self
     }
 
     pub fn local_id(&self) -> NodeId {
@@ -142,9 +220,21 @@ impl OspfControlPlane {
             proxy_subnets,
         };
         let _ = self.lsdb.write().await.apply_lsa(lsa.clone());
+        self.last_lsa_seq.write().await.insert(lsa.origin, lsa.seq);
         self.rebuild_snapshot().await;
 
-        // 将本机 LSA 发给直连邻居（Leaf 仅通知其锚点邻居，不参与下游泛洪）。
+        // 将本机 LSA 发给直连邻居（若配置签名种子则发送 SignedLsa，支持安全多跳泛洪）。
+        if let Some(ref seed) = self.local_seed {
+            if let Some((sig_lo, sig_hi)) = sign_lsa(seed, &lsa) {
+                let env = ControlEnvelope::SignedLsa {
+                    lsa: lsa.clone(),
+                    sig_lo,
+                    sig_hi,
+                };
+                self.flood_envelope(&env, lsa.origin, None).await;
+                return Ok(lsa);
+            }
+        }
         self.flood_lsa(&lsa, None).await;
         Ok(lsa)
     }
@@ -155,8 +245,44 @@ impl OspfControlPlane {
             io::Error::new(io::ErrorKind::InvalidData, format!("control decode: {e}"))
         })?;
         match env {
-            ControlEnvelope::Lsa(lsa) => {
+            ControlEnvelope::SignedLsa {
+                lsa,
+                sig_lo,
+                sig_hi,
+            } => {
+                if !verify_lsa_signature(&lsa, &sig_lo, &sig_hi) {
+                    return Ok(false);
+                }
+                let last_seq = self.last_lsa_seq.read().await.get(&lsa.origin).copied();
+                if !check_lsa_seq_safe(last_seq, lsa.seq) {
+                    return Ok(false);
+                }
                 let should_flood = self.lsdb.write().await.apply_lsa(lsa.clone());
+                if should_flood {
+                    self.last_lsa_seq.write().await.insert(lsa.origin, lsa.seq);
+                }
+                self.rebuild_snapshot().await;
+                if should_flood && self.role == NodeRole::Router {
+                    let env_bytes = ControlEnvelope::SignedLsa {
+                        lsa: lsa.clone(),
+                        sig_lo,
+                        sig_hi,
+                    };
+                    self.flood_envelope(&env_bytes, lsa.origin, Some(from_peer))
+                        .await;
+                }
+                Ok(should_flood)
+            }
+            ControlEnvelope::Lsa(lsa) => {
+                // 未签名 LSA 仅允许单跳来源自报（lsa.origin == from_peer），防止任意 peer 伪造其他节点 origin。
+                let last_seq = self.last_lsa_seq.read().await.get(&lsa.origin).copied();
+                if lsa.origin != from_peer || !check_lsa_seq_safe(last_seq, lsa.seq) {
+                    return Ok(false);
+                }
+                let should_flood = self.lsdb.write().await.apply_lsa(lsa.clone());
+                if should_flood {
+                    self.last_lsa_seq.write().await.insert(lsa.origin, lsa.seq);
+                }
                 self.rebuild_snapshot().await;
                 if should_flood && self.role == NodeRole::Router {
                     self.flood_lsa(&lsa, Some(from_peer)).await;
@@ -187,7 +313,12 @@ impl OspfControlPlane {
     }
 
     async fn flood_lsa(&self, lsa: &LinkStateAdvertisement, exclude: Option<NodeId>) {
-        let Ok(bytes) = ControlEnvelope::Lsa(lsa.clone()).encode() else {
+        self.flood_envelope(&ControlEnvelope::Lsa(lsa.clone()), lsa.origin, exclude)
+            .await;
+    }
+
+    async fn flood_envelope(&self, env: &ControlEnvelope, origin: NodeId, exclude: Option<NodeId>) {
+        let Ok(bytes) = env.encode() else {
             return;
         };
         let targets: Vec<(NodeId, Arc<MultiTransportPeer>)> = self
@@ -195,7 +326,7 @@ impl OspfControlPlane {
             .read()
             .await
             .iter()
-            .filter(|(&id, _)| Some(id) != exclude && id != lsa.origin)
+            .filter(|(&id, _)| Some(id) != exclude && id != origin)
             .map(|(&id, p)| (id, Arc::clone(p)))
             .collect();
         for (_id, peer) in targets {

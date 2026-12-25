@@ -12,7 +12,10 @@ nexus-mesh-core.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 postcard.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+ed25519-dalek.workspace = true
 getrandom.workspace = true
+tun-rs.workspace = true
 bytes = "1"
 socket2 = "0.6"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
@@ -24,9 +27,10 @@ sha1 = { version = "0.11", default-features = false }
 base64 = "0.22"
 blake3 = { version = "1", default-features = false, features = ["std"] }
 
-[dev-dependencies]
-ed25519-dalek.workspace = true
-
 [[bin]]
 name = "nexus-relay"
 path = "src/bin/nexus_relay.rs"
+
+[[bin]]
+name = "nexus-mesh"
+path = "src/bin/nexus_mesh.rs"

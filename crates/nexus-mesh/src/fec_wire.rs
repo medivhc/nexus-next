@@ -22,6 +22,8 @@ pub struct FecWireShard {
     pub shard_idx: u8,
     pub data_shards: u8,
     pub parity_shards: u8,
+    /// 非零时表示提前冲刷的部分块：高字节语义为实际发送的数据片数量 `1..k`（其余槽位隐式全零）。
+    pub flags: u8,
     pub orig_len: u16,
     pub body: Vec<u8>,
 }
@@ -33,7 +35,7 @@ impl FecWireShard {
         out.push(self.shard_idx);
         out.push(self.data_shards);
         out.push(self.parity_shards);
-        out.push(0u8);
+        out.push(self.flags);
         out.extend_from_slice(&self.orig_len.to_be_bytes());
         out.extend_from_slice(&self.body);
         out
@@ -47,6 +49,7 @@ impl FecWireShard {
         let shard_idx = raw[4];
         let data_shards = raw[5];
         let parity_shards = raw[6];
+        let flags = raw[7];
         let orig_len = u16::from_be_bytes([raw[8], raw[9]]);
         if data_shards == 0
             || parity_shards == 0
@@ -59,6 +62,7 @@ impl FecWireShard {
             shard_idx,
             data_shards,
             parity_shards,
+            flags,
             orig_len,
             body: raw[FEC_WIRE_HDR_LEN..].to_vec(),
         })
@@ -90,14 +94,21 @@ impl FecWireSender {
     pub fn update_loss(&mut self, loss_rate: f32, now_ms: u64) -> FecConfig {
         let prev = self.policy.current();
         let next = self.policy.update(loss_rate, now_ms);
-        if prev != next {
+        if prev != next && !self.pending_data.is_empty() {
+            // 档位切换丢弃旧未满块时必须推进 block_id，否则接收端因 (k,m) 不匹配会永久丢弃该 block_id！
             self.pending_data.clear();
+            self.next_block_id = self.next_block_id.wrapping_add(1).max(1);
         }
         next
     }
 
     pub fn config(&self) -> FecConfig {
         self.policy.current()
+    }
+
+    /// 是否存在尚未凑满 `k` 片、等待校验分片的在途数据片。
+    pub fn has_pending(&self) -> bool {
+        !self.pending_data.is_empty()
     }
 
     /// 推入一个待发报文：
@@ -120,6 +131,7 @@ impl FecWireSender {
             shard_idx: idx as u8,
             data_shards: cfg.data_shards as u8,
             parity_shards: cfg.parity_shards as u8,
+            flags: 0,
             orig_len: payload.len() as u16,
             body: framed.clone(),
         }
@@ -128,15 +140,37 @@ impl FecWireSender {
 
         let mut emitted = vec![data_wire];
         if self.pending_data.len() == cfg.data_shards {
-            emitted.extend(self.emit_parities(block_id, cfg.data_shards, cfg.parity_shards));
+            emitted.extend(self.emit_parities(block_id, cfg.data_shards, cfg.parity_shards, 0));
             self.pending_data.clear();
-            self.next_block_id = self.next_block_id.wrapping_add(1);
+            self.next_block_id = self.next_block_id.wrapping_add(1).max(1);
         }
         emitted
     }
 
-    fn emit_parities(&self, block_id: u32, k: usize, m: usize) -> Vec<Vec<u8>> {
+    /// 冲刷未凑满 `k` 片的部分块：以虚拟零片补齐到 `k` 并立即发出 `m` 片校验分片，
+    /// 避免小窗口 TCP 在丢包时因凑不满 `k` 片而触发 200ms+ RTO。
+    pub fn flush_partial(&mut self) -> Vec<Vec<u8>> {
+        let cfg = self.policy.current();
+        let actual_n = self.pending_data.len();
+        if !cfg.enabled || actual_n == 0 {
+            return Vec::new();
+        }
+        let block_id = self.next_block_id;
+        let emitted = if actual_n < cfg.data_shards {
+            self.emit_parities(block_id, cfg.data_shards, cfg.parity_shards, actual_n as u8)
+        } else {
+            self.emit_parities(block_id, cfg.data_shards, cfg.parity_shards, 0)
+        };
+        self.pending_data.clear();
+        self.next_block_id = self.next_block_id.wrapping_add(1).max(1);
+        emitted
+    }
+
+    fn emit_parities(&self, block_id: u32, k: usize, m: usize, partial_n: u8) -> Vec<Vec<u8>> {
         let max_len = self.pending_data.iter().map(|p| p.len()).max().unwrap_or(0);
+        if max_len == 0 {
+            return Vec::new();
+        }
         let mut padded: Vec<Vec<u8>> = self
             .pending_data
             .iter()
@@ -146,6 +180,9 @@ impl FecWireSender {
                 v
             })
             .collect();
+        while padded.len() < k {
+            padded.push(vec![0u8; max_len]);
+        }
         let refs: Vec<&[u8]> = padded.iter_mut().map(|v| v.as_slice()).collect();
         let Ok(parities) = encode_parity(&refs, m) else {
             return Vec::new();
@@ -159,6 +196,7 @@ impl FecWireSender {
                     shard_idx: (k + r) as u8,
                     data_shards: k as u8,
                     parity_shards: m as u8,
+                    flags: partial_n,
                     orig_len: 0,
                     body,
                 }
@@ -190,8 +228,13 @@ impl FecWireReceiver {
 
     /// 喂入一条线缆 `FecShard`，返回本次立即可交付上层的 0..=k 个原始报文。
     pub fn on_wire_shard(&mut self, raw: &[u8]) -> Vec<Vec<u8>> {
+        self.on_wire_shard_with_stats(raw).0
+    }
+
+    /// 喂入一条线缆 `FecShard`，返回 `(交付的原始报文列表, 其中经 RS-FEC 擦除恢复的报文数)`。
+    pub fn on_wire_shard_with_stats(&mut self, raw: &[u8]) -> (Vec<Vec<u8>>, usize) {
         let Some(shard) = FecWireShard::decode(raw) else {
-            return Vec::new();
+            return (Vec::new(), 0);
         };
         let k = shard.data_shards as usize;
         let m = shard.parity_shards as usize;
@@ -218,18 +261,33 @@ impl FecWireReceiver {
         }
 
         let Some(blk) = self.blocks.get_mut(&shard.block_id) else {
-            return Vec::new();
+            return (Vec::new(), 0);
         };
         if blk.k != k || blk.m != m || idx >= blk.shards.len() {
-            return Vec::new();
+            return (Vec::new(), 0);
         }
         if blk.shards[idx].is_some() {
-            return Vec::new();
+            return (Vec::new(), 0);
         }
         blk.max_len = blk.max_len.max(shard.body.len());
         blk.shards[idx] = Some(shard.body);
 
+        // 若该校验分片标记了部分块冲刷（flags = actual_n < k），补齐尾部虚拟全零槽位并标记无需交付。
+        if idx >= k && shard.flags > 0 {
+            let actual_n = shard.flags as usize;
+            if actual_n < k {
+                let zlen = blk.max_len;
+                for slot in actual_n..k {
+                    if blk.shards[slot].is_none() {
+                        blk.shards[slot] = Some(vec![0u8; zlen]);
+                    }
+                    blk.delivered[slot] = true;
+                }
+            }
+        }
+
         let mut out = Vec::new();
+        let mut recovered_count = 0usize;
 
         // 1. 数据片立即零等待交付
         if idx < k && !blk.delivered[idx] {
@@ -263,13 +321,14 @@ impl FecWireReceiver {
                     if !blk.delivered[d_idx] {
                         if let Some(orig) = strip_framed_len(&rec_body) {
                             blk.delivered[d_idx] = true;
+                            recovered_count += 1;
                             out.push(orig);
                         }
                     }
                 }
             }
         }
-        out
+        (out, recovered_count)
     }
 }
 

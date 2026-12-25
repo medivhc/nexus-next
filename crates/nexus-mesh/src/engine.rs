@@ -2,8 +2,8 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use nexus_mesh_core::frame::{FrameHeader, FrameType, HopHeader};
 use nexus_mesh_core::mobility::{LinkState, MigrationDecision, PathMobilityState};
@@ -12,12 +12,12 @@ use nexus_mesh_core::ospf::RoutingTable;
 use nexus_mesh_core::types::{LinkId, NodeId, NodeShortId, TransportKind};
 use tokio::sync::{mpsc, Mutex};
 
-/// 获取单调近似的毫秒时间戳（仅位于 I/O 层，纯逻辑层不碰系统时钟）。
+const SEND_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// 获取进程内严格单调递增的毫秒时间戳（不受系统墙上时钟跳变影响）。
 pub fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
 /// 统一异步底层链路发送端（`Send + Sync`，屏蔽 UDP / QUIC / TCP+TLS / WSS / Relay 差异）。
@@ -40,9 +40,9 @@ impl LinkHandle {
     }
 
     pub async fn send_raw(&self, frame: Vec<u8>) -> io::Result<()> {
-        self.tx
-            .send(frame)
+        tokio::time::timeout(SEND_TIMEOUT, self.tx.send(frame))
             .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "transport link send timeout"))?
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "transport link closed"))
     }
 }

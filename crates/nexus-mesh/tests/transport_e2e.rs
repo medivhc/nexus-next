@@ -12,7 +12,8 @@ use ed25519_dalek::SigningKey;
 use nexus_mesh::engine::{LinkHandle, MultiHopForwarder, MultiTransportPeer};
 use nexus_mesh::quic::{bind_quic_endpoint, QuicDatagramLink};
 use nexus_mesh::relay::{
-    decode_relay_packet, encode_forward, encode_register, RelayPacket, RelayServer,
+    decode_relay_packet, encode_forward, encode_register, encode_signed_register_now, RelayPacket,
+    RelayServer,
 };
 use nexus_mesh::tcp_tls::{
     accept_tcp_tls, connect_tcp_tls, read_length_prefixed, write_length_prefixed,
@@ -249,12 +250,15 @@ async fn f403_3_single_port_443_mux_relay_cross_protocol_blind_e2e() {
     assert_eq!(relay.udp_addr().port(), relay.tcp_addr().port());
 
     let (node_a, node_b, mut sess_a, mut sess_b) = make_session_pair(0x41, 0x42);
+    let seed_a = [0x41u8; 32];
+    let seed_b = [0x42u8; 32];
+    let seed_c = [0x43u8; 32];
 
-    // 节点 A 经 WSS（443 伪装）接入中继
+    // 节点 A 经 WSS（443 伪装）用 Ed25519 签名接入中继
     let mut cli_a_wss = connect_wss(relay.tcp_addr(), "nexus.relay", "/mesh-v2")
         .await
         .unwrap();
-    write_ws_binary(&mut cli_a_wss, &encode_register(node_a), true)
+    write_ws_binary(&mut cli_a_wss, &encode_signed_register_now(&seed_a), true)
         .await
         .unwrap();
     let ack_a = read_ws_binary(&mut cli_a_wss).await.unwrap();
@@ -263,10 +267,10 @@ async fn f403_3_single_port_443_mux_relay_cross_protocol_blind_e2e() {
         Some(RelayPacket::RegisteredAck)
     );
 
-    // 节点 B 经 Raw UDP 接入同一个中继端口
+    // 节点 B 经 Raw UDP 用 Ed25519 签名接入同一个中继端口
     let sock_b = bind_udp_socket("127.0.0.1:0".parse().unwrap(), false).unwrap();
     sock_b
-        .send_to(&encode_register(node_b), relay.udp_addr())
+        .send_to(&encode_signed_register_now(&seed_b), relay.udp_addr())
         .await
         .unwrap();
     let mut buf = [0u8; 4096];
@@ -276,7 +280,23 @@ async fn f403_3_single_port_443_mux_relay_cross_protocol_blind_e2e() {
         Some(RelayPacket::RegisteredAck)
     );
 
-    // A(WSS) -> Relay(443 mux) -> B(UDP) 端到端加密消息互通
+    // 负向验证：攻击者尝试用无签名 OP_REGISTER 抢注 node_b 必须被拒绝
+    let attacker_sock = bind_udp_socket("127.0.0.1:0".parse().unwrap(), false).unwrap();
+    attacker_sock
+        .send_to(&encode_register(node_b), relay.udp_addr())
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(80),
+            attacker_sock.recv_from(&mut buf)
+        )
+        .await
+        .is_err(),
+        "unsigned Register must be rejected"
+    );
+
+    // A(WSS) -> Relay(443 mux) -> B(UDP) 端到端加密消息互通（且未被攻击者劫持）
     let e2e_a2b = sess_a
         .seal_packet(FrameType::DataL3, 0, None, b"wss-to-udp-via-relay")
         .unwrap();
@@ -299,12 +319,12 @@ async fn f403_3_single_port_443_mux_relay_cross_protocol_blind_e2e() {
     let (_, pt_a) = sess_a.open_packet(&got_a).unwrap();
     assert_eq!(pt_a, b"udp-to-wss-via-relay");
 
-    // 节点 C 经 TCP+TLS (ALPN nexus-mesh-v2/tls) 同端口接入并给 A 发加密帧
-    let (node_c, _, mut sess_c, mut sess_a_for_c) = make_session_pair(0x43, 0x41);
+    // 节点 C 经 TCP+TLS (ALPN nexus-mesh-v2/tls) 同端口签名接入并给 A 发加密帧
+    let (_node_c, _, mut sess_c, mut sess_a_for_c) = make_session_pair(0x43, 0x41);
     let mut cli_c_tls = connect_tcp_tls(relay.tcp_addr(), "nexus.relay")
         .await
         .unwrap();
-    write_length_prefixed(&mut cli_c_tls, &encode_register(node_c))
+    write_length_prefixed(&mut cli_c_tls, &encode_signed_register_now(&seed_c))
         .await
         .unwrap();
     let ack_c = read_length_prefixed(&mut cli_c_tls).await.unwrap();
@@ -322,6 +342,35 @@ async fn f403_3_single_port_443_mux_relay_cross_protocol_blind_e2e() {
     let got_a_from_c = read_ws_binary(&mut cli_a_wss).await.unwrap();
     let (_, pt_ac) = sess_a_for_c.open_packet(&got_a_from_c).unwrap();
     assert_eq!(pt_ac, b"tls-to-wss-same-port");
+
+    // 负向验证：A 建立新 WSS 连接重注册后断开旧连接，新连接仍必须保持可达（owner_id 校验）。
+    let mut cli_a_wss_new = connect_wss(relay.tcp_addr(), "nexus.relay", "/mesh-v2")
+        .await
+        .unwrap();
+    write_ws_binary(
+        &mut cli_a_wss_new,
+        &encode_signed_register_now(&seed_a),
+        true,
+    )
+    .await
+    .unwrap();
+    let ack_new = read_ws_binary(&mut cli_a_wss_new).await.unwrap();
+    assert_eq!(
+        decode_relay_packet(&ack_new),
+        Some(RelayPacket::RegisteredAck)
+    );
+    drop(cli_a_wss);
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let e2e_b2a_new = sess_b
+        .seal_packet(FrameType::DataL3, 0, None, b"after-old-disconnect")
+        .unwrap();
+    sock_b
+        .send_to(&encode_forward(node_a, &e2e_b2a_new), relay.udp_addr())
+        .await
+        .unwrap();
+    let got_a_new = read_ws_binary(&mut cli_a_wss_new).await.unwrap();
+    let (_, pt_a_new) = sess_a.open_packet(&got_a_new).unwrap();
+    assert_eq!(pt_a_new, b"after-old-disconnect");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

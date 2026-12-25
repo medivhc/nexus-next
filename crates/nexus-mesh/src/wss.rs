@@ -148,36 +148,55 @@ pub async fn write_ws_binary<W: AsyncWrite + Unpin>(
     writer.flush().await
 }
 
-/// 读取单条 RFC 6455 二进制帧（自动忽略/回应控制帧，遇到 Close 返回 `UnexpectedEof`）。
+/// 读取单条 RFC 6455 二进制帧（自动重组分片 continuation、回应 Ping、遇到 Close 返回 `UnexpectedEof`）。
 pub async fn read_ws_binary<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
 ) -> io::Result<Vec<u8>> {
+    read_ws_binary_checked(stream, None).await
+}
+
+/// 读取单条 RFC 6455 二进制帧并可选强制校验掩码方向（服务端应传 `Some(true)`，客户端应传 `Some(false)`）。
+pub async fn read_ws_binary_checked<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    expect_masked: Option<bool>,
+) -> io::Result<Vec<u8>> {
+    let mut assembled: Option<Vec<u8>> = None;
     loop {
         let mut b2 = [0u8; 2];
         stream.read_exact(&mut b2).await?;
+        let fin = (b2[0] & 0x80) != 0;
         let opcode = b2[0] & 0x0f;
         let masked = (b2[1] & 0x80) != 0;
-        let len7 = (b2[1] & 0x7f) as usize;
-        let len = match len7 {
+        if let Some(req) = expect_masked {
+            if masked != req {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unexpected ws mask bit for role",
+                ));
+            }
+        }
+        let len7 = (b2[1] & 0x7f) as u64;
+        let len_u64 = match len7 {
             0..=125 => len7,
             126 => {
                 let mut ext = [0u8; 2];
                 stream.read_exact(&mut ext).await?;
-                u16::from_be_bytes(ext) as usize
+                u16::from_be_bytes(ext) as u64
             }
             127 => {
                 let mut ext = [0u8; 8];
                 stream.read_exact(&mut ext).await?;
-                u64::from_be_bytes(ext) as usize
+                u64::from_be_bytes(ext)
             }
             _ => unreachable!(),
         };
-        if len > MAX_STREAM_FRAME_LEN {
+        if len_u64 > MAX_STREAM_FRAME_LEN as u64 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "ws frame too large",
             ));
         }
+        let len = len_u64 as usize;
         let mask = if masked {
             let mut m = [0u8; 4];
             stream.read_exact(&mut m).await?;
@@ -195,7 +214,36 @@ pub async fn read_ws_binary<S: AsyncRead + AsyncWrite + Unpin>(
             }
         }
         match opcode {
-            OP_BINARY => return Ok(data),
+            OP_BINARY => {
+                if fin {
+                    if assembled.is_some() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "unexpected new binary frame during fragmentation",
+                        ));
+                    }
+                    return Ok(data);
+                }
+                assembled = Some(data);
+            }
+            0x0 => {
+                let Some(buf) = assembled.as_mut() else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unexpected continuation frame",
+                    ));
+                };
+                if buf.len().saturating_add(data.len()) > MAX_STREAM_FRAME_LEN {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "reassembled ws message too large",
+                    ));
+                }
+                buf.extend_from_slice(&data);
+                if fin {
+                    return Ok(assembled.take().unwrap_or_default());
+                }
+            }
             OP_PING => {
                 // 回应 Pong（无掩码）
                 let mut pong = Vec::with_capacity(2 + data.len());
