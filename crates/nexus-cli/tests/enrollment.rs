@@ -236,3 +236,56 @@ scenario! {
         if let Some(server) = server { server.abort(); }
     },
 }
+
+scenario! {
+    name: discovery_status_config_only_when_endpoint_offline,
+    covers: "R276",
+    nodes: ["admin"],
+    real: yes,
+    run: |w: World| async move {
+        let (url, server) = if w.is_real() {
+            let (u, s) = spawn_real_discovery(discovery::DiscoveryMode::SelfHosted).await;
+            (u, Some(s))
+        } else {
+            ("http://disc-check.sim".to_string(), None)
+        };
+        w.cli_ok("admin", &["init", "--skip-recovery-check", "--name", "admin"]).await;
+        w.cli_ok("admin", &["discovery", "migrate", &url]).await;
+        if let Some(h) = server {
+            h.abort();
+            let _ = h.await;
+        }
+        let out = w.cli("admin", &["discovery", "status", "--json"]).await;
+        assert_eq!(out.code, 0, "offline endpoint must not fail a configuration read: {}", out.stderr);
+        let report: Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(report["discovery_url"], url);
+        assert_eq!(report["official_default_deployed"], false);
+        assert!(report.get("endpoint_check").is_none(), "configuration-only JSON schema changed");
+        let out = w.cli("admin", &["discovery", "status"]).await;
+        assert_eq!(out.code, 0);
+    },
+}
+
+#[cfg(unix)]
+#[test]
+fn experimental_selfhost_is_fail_closed() {
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../deploy/discovery/selfhost.sh");
+    let state = std::env::temp_dir().join(format!("nexus-selfhost-disabled-{}", std::process::id()));
+    assert!(!state.exists(), "unexpected pre-existing test directory");
+    let help = std::process::Command::new("bash").arg(&script).arg("--help").output().unwrap();
+    assert!(help.status.success());
+    for args in [
+        vec![],
+        vec!["--mode", "docker"],
+        vec!["--mode", "binary", "--no-tls"],
+        vec!["--stop"],
+        vec!["--help", "--stop"],
+    ] {
+        let result = std::process::Command::new("bash").arg(&script)
+            .args(args).arg("--state-dir").arg(&state).output().unwrap();
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("disabled"));
+        assert!(!state.exists(), "disabled selfhost must not create state");
+    }
+}

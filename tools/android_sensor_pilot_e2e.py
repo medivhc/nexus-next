@@ -24,7 +24,7 @@ def check_local_sensor_pilot(device, poll, package, vpn):
         tap("local_sensor_start")
         poll("只有手动开始后才显示真实三轴采样", active_sample, timeout=12)
 
-    device.select_primary_tab(4, "安全设置")
+    device.select_primary_tab(3, "安全")
     tap("local_sensor_pilot")
     try:
         poll("传感器默认为关闭", lambda: by_id("local_sensor_status", "未采样"), timeout=12)
@@ -53,6 +53,6 @@ def check_local_sensor_pilot(device, poll, package, vpn):
         close = by_id("local_sensor_close")
         if close:
             device.shell(f"input tap {close[0]} {close[1]}")
-    device.select_primary_tab(0, "总览")
+    device.select_primary_tab(0, "连接")
     if not vpn or device.vpn_id() != vpn:
         raise RuntimeError("本机传感器试验不应重启 VPN")

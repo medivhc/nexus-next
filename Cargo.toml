@@ -22,6 +22,9 @@ nexus-net-core = { path = "crates/nexus-net-core" }
 nexus-mesh-core = { path = "crates/nexus-mesh-core" }
 nexus-mesh = { path = "crates/nexus-mesh" }
 nexus-dataplane = { path = "crates/nexus-dataplane" }
+nexus-proxy-core = { path = "crates/nexus-proxy-core" }
+nexus-proxy = { path = "crates/nexus-proxy" }
+nexus-mobile-core = { path = "crates/nexus-mobile-core" }
 nexus-drive-core = { path = "crates/nexus-drive-core" }
 nexus-sys = { path = "crates/nexus-sys" }
 nexus-sys-real = { path = "crates/nexus-sys-real" }

@@ -42,12 +42,13 @@ PR 的 Full CI 仍执行 Clippy、L1、L2、L3，但跳过独立的 cargo test -
 ## 门禁与风险
 
 - tools/ci_plan.py 若无法计算 merge-base diff，计划 Job 失败；未知改动默认跑全部。
-- tools/ci_gate.py 验证每个应执行的 Job 为 success；不应执行的 Job 必须明确 skipped；任何失败、取消、未按计划执行、非法布尔输出均失败；`needs` 的键集合必须恰好是 plan/sanity/smoke/ci/compat/web 六个，多一个少一个都失败。
+- tools/ci_gate.py 验证每个应执行的 Job 为 success；不应执行的 Job 必须明确 skipped；任何失败、取消、未按计划执行、非法布尔输出均失败；`needs` 的键集合必须恰好是 plan/sanity/smoke/ci-lint/ci-build/ci-test/compat/web/platforms，多一个少一个都失败。
+- **Full CI 分片**：`full=true` 时 `ci-lint` 与 `ci-test` 立即并行执行，`ci-test` 的 matrix 分为 `l1-core`/`l2-sim-a`/`l2-sim-b`/`l3-core-a`/`l3-core-b`/`l3-core-c`/`l3-real-a`/`l3-real-b`/`l3-infra`，每个 shard 直接编译并执行自己拥有的 `tools/ci.sh` 步骤，不再等待一个集中的编译 job。`ci-lint` 跑 L0 与全量 clippy；`ci-build` 只在 main/nightly/manual 运行，保留原有的 compile-only 覆盖并保存供后续运行的 target cache，PR 模式下明确跳过（original PR 行为）。步骤到分片的唯一映射在 `tools/ci_shards.py`，新增步骤未登记时 sanity/脚本都会失败，不静默漏测。`sched_bench`、`multipath` 等全局资源步骤固定在独占的 `l3-infra` 分片；`l3-real-a`/`l3-real-b` 在运行各自场景前按精确 cargo test 命令预编译并 `setcap`，避免测试阶段重建二进制丢掉 CAP_NET_ADMIN。
 - **必须在 GitHub 的 main 分支保护 / ruleset 中将 Required CI gate 设为必需检查**，建议同时保留 Fast sanity (no compilation)。不要只依赖按需执行的 Full CI (tools/ci.sh)：被条件跳过的 Job 不能替代 Gate 对覆盖范围的校验。
 - 合并规则更新前，不应以“跳过的 Full CI 是绿色”作为放行理由。
 - concurrency.cancel-in-progress 只在 pull_request 事件时取消同一 ref 的旧 run；push 到 main 与 nightly schedule 不互相取消。gate 用 `if: ${{ !cancelled() }}`，被取代的 run 不再跑 gate 变红。
 - 仅根目录文档与 docs/ 下的 `.md` 算文档跳过；crate 内的 `.md` 不跳过（可能被 `include_str!` 内嵌或另有他用）。
-- nexus-web 的 Clippy 覆盖在 smoke Job 里（`cargo clippy -p nexus-web`）：planner 把 nexus-web 的 PR 只派给 smoke+web，`tools/ci.sh` 的 `clippy --all-targets` 在 PR 模式下跑不到它。
+- nexus-web 的 Clippy 覆盖在 smoke Job 里（`cargo clippy -p nexus-web`）：planner 把 nexus-web 的 PR 只派给 smoke+web，`ci-lint` 的 `clippy --all-targets` 在 PR 模式下跑不到它。
 
 ## 本地改动→验收计划器（tools/verify_changed.py）
 
@@ -86,7 +87,14 @@ PR 的 Full CI 仍执行 Clippy、L1、L2、L3，但跳过独立的 cargo test -
 
 ## 观测与后续收敛
 
-每次记录 plan 输出、各 Job 排队/执行时间、PR 反馈时间、CI 失败类别，以及 Full CI 的每个阶段耗时。至少对 5–10 次包含 Rust 改动的 PR 比较暖/冷缓存，并针对一次相同输入（非并行）做 PR 模式与完整模式对照。目标是普通文档/Web PR 不再等 44 分钟；网络/协议变更仍保留高风险测试。**在没有数据证明覆盖和耗时收益前，不应继续删除 L2/L3、兼容性、多路径与浏览器回归。**
+每次记录 plan 输出、各 Job 排队/执行时间、PR 反馈时间、CI 失败类别，以及 Full CI 的每个阶段耗时。`tools/ci.sh` 会把每个步骤的 `{name, seconds, status, command}` 追加到 `target/ci/timings-<group>.jsonl`，由 workflow 作为 artifact 上传（失败时也上传分片日志）。至少对 5–10 次包含 Rust 改动的 PR 比较暖/冷缓存，并针对一次相同输入（非并行）做 PR 模式与完整模式对照。目标是普通文档/Web PR 不再等 44 分钟；网络/协议变更仍保留高风险测试。**在没有数据证明覆盖和耗时收益前，不应继续删除 L2/L3、兼容性、多路径与浏览器回归。**
+
+### Full CI 构建与缓存说明
+
+- CI 设置 `CARGO_PROFILE_DEV_DEBUG=0`（只应用于 CI job，不改本地 `Cargo.toml` 的 dev profile，保留 debug assertions），减少 test binary 的链接和缓存传输开销。
+- `ci-build`（仅 main/nightly/manual）保留 compile-only 覆盖并保存精确 target cache，按 `git rev-parse HEAD`（PR 为合并提交）、Rust/Cargo 版本、OS/架构、CI profile 和 `Cargo.lock` 标识。同次或重跑可恢复精确缓存，不使用 target 前缀回退或修改 mtime；跨提交主要依赖 sccache。`Swatinem/rust-cache` 仅负责 cargo registry/git。各 shard 直接执行 Cargo 检查和构建，关键 L3 路径不允许因缺少辅助二进制、权限、网络实验前置条件而静默跳过。
+- 默认本地入口 `bash tools/ci.sh`（`NEXUS_CI_GROUP=all`）仍按原顺序运行全部步骤，不依赖 GitHub Actions 的权重；如果分片执行有问题，可直接回退 workflow 到单 `ci` job 调用同一脚本，测试覆盖不变。
+- 当前不降低 `opt-level`、不关闭 debug assertions，避免行为变化和时序测试失真；后续优化必须单独以实测前后耗时和测试覆盖证据评估。
 
 ## 机器红线预算（2026-12-23 增补）
 

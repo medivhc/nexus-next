@@ -35,6 +35,10 @@ PURE = {
     "nexus-drive-core": {"serde", "postcard", "blake3", "fastcdc"},
     # Mesh v2 纯逻辑内核（R401–R405）：加密/哈希/DH 均由外部注入熵与时间戳，零 I/O、零 unsafe。
     "nexus-mesh-core": {"serde", "postcard", "blake3", "curve25519-dalek", "ed25519-dalek", "ring", "zeroize"},
+    # Mesh v2 单进程原生代理纯逻辑核（R406–R408）：规则 Trie/MRS/SNI 嗅探/DNS/FakeIP/统一决策，零 I/O、零 unsafe。
+    "nexus-proxy-core": {"serde", "aho-corasick", "ring"},
+    # Mesh v2 移动端轻量纯逻辑内核（R409–R410）：4 档电源、单长连 Push、UID 缓存与 25 MiB 预算，零 I/O、零 unsafe。
+    "nexus-mobile-core": {"serde", "nexus-mesh-core"},
 }
 PURE_DEV_EXTRA = {"proptest"}
 
@@ -59,6 +63,7 @@ FORBIDDEN_DEPS = {
     "nexus-fabric": {"turmoil", "iroh"},
     "nexus-mesh": {"turmoil", "iroh", "nexus-runtime"},
     "nexus-dataplane": {"turmoil", "iroh", "nexus-runtime"},
+    "nexus-proxy": {"turmoil", "iroh", "nexus-runtime"},
     "nexus-cli": {"turmoil", "nexus-sys-sim", "nexus-fabric-sim"},
     # Android 应用里的核心：和命令行一样只用真实的驱动。
     "nexus-android": {"turmoil", "nexus-sys-sim", "nexus-fabric-sim", "nexus-testkit"},

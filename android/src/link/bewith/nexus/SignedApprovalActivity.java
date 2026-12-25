@@ -68,6 +68,7 @@ public final class SignedApprovalActivity extends Activity {
     private boolean handledIntent;
 
     @Override protected void onCreate(Bundle state) {
+        NexusTheme.apply(this);
         super.onCreate(state);
         // 审批单的 agent、资源名属于隐私。
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);

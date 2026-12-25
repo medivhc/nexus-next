@@ -74,6 +74,7 @@ public final class SensorCaptureActivity extends Activity {
 
     @Override
     protected void onCreate(Bundle state) {
+        NexusTheme.apply(this);
         super.onCreate(state);
         setTitle("手机传感器");
         LinearLayout box = new LinearLayout(this);

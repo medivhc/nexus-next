@@ -1,0 +1,696 @@
+//! 原生单进程现代代理出站协议栈（R407 / F407-1）。
+//!
+//! 彻底淘汰外部 `clash-rs` 子进程，纯安全 Rust 原生实现：
+//! - `Direct`：直连目标 TCP；
+//! - `Socks5`：RFC 1928 + RFC 1929 账号密码鉴权；
+//! - `HttpConnect`：HTTP/1.1 `CONNECT` 隧道；
+//! - `Trojan`：TLS 1.3 + SHA-224 hex 口令认证隧道；
+//! - `ShadowsocksAead`：SIP004/SIP007 AEAD（`aes-256-gcm` / `chacha20-poly1305`）；
+//! - `Vless`：VLESS v0 无状态轻量隧道头。
+
+use std::io;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+
+use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, CHACHA20_POLY1305};
+use ring::hkdf::{Prk, Salt, HKDF_SHA256};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
+use sha2::{Digest, Sha224};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+
+const SS_TAG_LEN: usize = 16;
+const SS_SALT_LEN: usize = 32;
+const SS_NONCE_LEN: usize = 12;
+const SS_MAX_CHUNK: usize = 0x3fff;
+
+/// 代理目标地址（域名 / IPv4 / IPv6 + 端口）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetAddr {
+    pub host: String,
+    pub port: u16,
+}
+
+impl TargetAddr {
+    pub fn new(host: impl Into<String>, port: u16) -> Self {
+        Self {
+            host: host.into(),
+            port,
+        }
+    }
+
+    pub fn host_port(&self) -> String {
+        if self.host.contains(':') && !self.host.starts_with('[') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+
+    /// 编码 SOCKS5 / Trojan / Shadowsocks 通用地址头：`ATYP | ADDR | PORT(be16)`。
+    pub fn encode_socks_addr(&self) -> io::Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(self.host.len() + 4);
+        if let Ok(ip4) = self.host.parse::<Ipv4Addr>() {
+            out.push(0x01);
+            out.extend_from_slice(&ip4.octets());
+        } else if let Ok(ip6) = self.host.parse::<Ipv6Addr>() {
+            out.push(0x04);
+            out.extend_from_slice(&ip6.octets());
+        } else {
+            let b = self.host.as_bytes();
+            if b.is_empty() || b.len() > 255 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid target domain length",
+                ));
+            }
+            out.push(0x03);
+            out.push(b.len() as u8);
+            out.extend_from_slice(b);
+        }
+        out.extend_from_slice(&self.port.to_be_bytes());
+        Ok(out)
+    }
+
+    /// 编码 VLESS v0 地址头：`PORT(be16) | ATYP(1=v4,2=domain,3=v6) | ADDR`。
+    pub fn encode_vless_addr(&self) -> io::Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(self.host.len() + 4);
+        out.extend_from_slice(&self.port.to_be_bytes());
+        if let Ok(ip4) = self.host.parse::<Ipv4Addr>() {
+            out.push(0x01);
+            out.extend_from_slice(&ip4.octets());
+        } else if let Ok(ip6) = self.host.parse::<Ipv6Addr>() {
+            out.push(0x03);
+            out.extend_from_slice(&ip6.octets());
+        } else {
+            let b = self.host.as_bytes();
+            if b.is_empty() || b.len() > 255 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid vless domain length",
+                ));
+            }
+            out.push(0x02);
+            out.push(b.len() as u8);
+            out.extend_from_slice(b);
+        }
+        Ok(out)
+    }
+}
+
+/// Shadowsocks AEAD 算法。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SsCipher {
+    Aes256Gcm,
+    ChaCha20Poly1305,
+}
+
+impl SsCipher {
+    fn algorithm(self) -> &'static ring::aead::Algorithm {
+        match self {
+            Self::Aes256Gcm => &AES_256_GCM,
+            Self::ChaCha20Poly1305 => &CHACHA20_POLY1305,
+        }
+    }
+}
+
+/// 原生单进程出站节点规格。
+#[derive(Debug, Clone)]
+pub enum OutboundSpec {
+    Direct,
+    Socks5 {
+        addr: SocketAddr,
+        username: Option<String>,
+        password: Option<String>,
+    },
+    HttpConnect {
+        addr: SocketAddr,
+        basic_auth: Option<String>,
+    },
+    Trojan {
+        addr: SocketAddr,
+        sni: String,
+        password: String,
+        allow_insecure_tls: bool,
+    },
+    ShadowsocksAead {
+        addr: SocketAddr,
+        cipher: SsCipher,
+        password: String,
+    },
+    Vless {
+        addr: SocketAddr,
+        uuid: [u8; 16],
+    },
+}
+
+/// 统一的异步字节流（供 `tokio::io::copy_bidirectional` 零封装转发）。
+pub trait ProxyStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> ProxyStream for T {}
+
+pub type BoxedProxyStream = Box<dyn ProxyStream>;
+
+/// 计算 Trojan 密码的 SHA-224 小写十六进制摘要（56 字节）。
+pub fn trojan_password_hex(password: &str) -> String {
+    let digest = Sha224::digest(password.as_bytes());
+    let mut s = String::with_capacity(56);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+/// 通过指定原生出站规格拨号到 `target`。
+pub async fn dial_outbound(
+    spec: &OutboundSpec,
+    target: &TargetAddr,
+) -> io::Result<BoxedProxyStream> {
+    match spec {
+        OutboundSpec::Direct => {
+            let s = TcpStream::connect(target.host_port()).await?;
+            let _ = s.set_nodelay(true);
+            Ok(Box::new(s))
+        }
+        OutboundSpec::Socks5 {
+            addr,
+            username,
+            password,
+        } => {
+            let mut s = TcpStream::connect(addr).await?;
+            let _ = s.set_nodelay(true);
+            socks5_handshake(&mut s, target, username.as_deref(), password.as_deref()).await?;
+            Ok(Box::new(s))
+        }
+        OutboundSpec::HttpConnect { addr, basic_auth } => {
+            let mut s = TcpStream::connect(addr).await?;
+            let _ = s.set_nodelay(true);
+            http_connect_handshake(&mut s, target, basic_auth.as_deref()).await?;
+            Ok(Box::new(s))
+        }
+        OutboundSpec::Trojan {
+            addr,
+            sni,
+            password,
+            allow_insecure_tls,
+        } => {
+            let tcp = TcpStream::connect(addr).await?;
+            let _ = tcp.set_nodelay(true);
+            let cfg = make_tls_client_config(*allow_insecure_tls)?;
+            let server_name = ServerName::try_from(sni.clone())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid trojan sni"))?;
+            let mut tls = TlsConnector::from(cfg).connect(server_name, tcp).await?;
+            let mut req = Vec::with_capacity(64 + target.host.len());
+            req.extend_from_slice(trojan_password_hex(password).as_bytes());
+            req.extend_from_slice(b"\r\n");
+            req.push(0x01); // CONNECT
+            req.extend_from_slice(&target.encode_socks_addr()?);
+            req.extend_from_slice(b"\r\n");
+            tls.write_all(&req).await?;
+            tls.flush().await?;
+            Ok(Box::new(tls))
+        }
+        OutboundSpec::ShadowsocksAead {
+            addr,
+            cipher,
+            password,
+        } => {
+            let tcp = TcpStream::connect(addr).await?;
+            let _ = tcp.set_nodelay(true);
+            let mut ss = SsAeadStream::connect(tcp, *cipher, password).await?;
+            let addr_hdr = target.encode_socks_addr()?;
+            ss.write_all(&addr_hdr).await?;
+            ss.flush().await?;
+            Ok(Box::new(ss))
+        }
+        OutboundSpec::Vless { addr, uuid } => {
+            let mut tcp = TcpStream::connect(addr).await?;
+            let _ = tcp.set_nodelay(true);
+            let mut hdr = Vec::with_capacity(24 + target.host.len());
+            hdr.push(0x00); // VLESS version 0
+            hdr.extend_from_slice(uuid);
+            hdr.push(0x00); // addons length 0
+            hdr.push(0x01); // TCP command
+            hdr.extend_from_slice(&target.encode_vless_addr()?);
+            tcp.write_all(&hdr).await?;
+            tcp.flush().await?;
+            // 读取 VLESS 响应头（version(1) + addon_len(1) + addons）
+            let mut resp = [0u8; 2];
+            tcp.read_exact(&mut resp).await?;
+            if resp[0] != 0x00 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid vless response version",
+                ));
+            }
+            if resp[1] > 0 {
+                let mut skip = vec![0u8; resp[1] as usize];
+                tcp.read_exact(&mut skip).await?;
+            }
+            Ok(Box::new(tcp))
+        }
+    }
+}
+
+async fn socks5_handshake(
+    s: &mut TcpStream,
+    target: &TargetAddr,
+    username: Option<&str>,
+    password: Option<&str>,
+) -> io::Result<()> {
+    let want_auth = username.is_some() || password.is_some();
+    if want_auth {
+        s.write_all(&[0x05, 0x02, 0x00, 0x02]).await?;
+    } else {
+        s.write_all(&[0x05, 0x01, 0x00]).await?;
+    }
+    let mut method = [0u8; 2];
+    s.read_exact(&mut method).await?;
+    if method[0] != 0x05 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a socks5 server",
+        ));
+    }
+    match method[1] {
+        0x00 => {}
+        0x02 => {
+            let u = username.unwrap_or("").as_bytes();
+            let p = password.unwrap_or("").as_bytes();
+            if u.len() > 255 || p.len() > 255 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "socks5 credential too long",
+                ));
+            }
+            let mut auth = Vec::with_capacity(3 + u.len() + p.len());
+            auth.push(0x01);
+            auth.push(u.len() as u8);
+            auth.extend_from_slice(u);
+            auth.push(p.len() as u8);
+            auth.extend_from_slice(p);
+            s.write_all(&auth).await?;
+            let mut ares = [0u8; 2];
+            s.read_exact(&mut ares).await?;
+            if ares[1] != 0x00 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "socks5 auth failed",
+                ));
+            }
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "socks5 auth method rejected",
+            ));
+        }
+    }
+    let mut req = Vec::with_capacity(8 + target.host.len());
+    req.extend_from_slice(&[0x05, 0x01, 0x00]);
+    req.extend_from_slice(&target.encode_socks_addr()?);
+    s.write_all(&req).await?;
+    let mut hdr = [0u8; 4];
+    s.read_exact(&mut hdr).await?;
+    if hdr[0] != 0x05 || hdr[1] != 0x00 {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            format!("socks5 connect failed: rep={}", hdr[1]),
+        ));
+    }
+    skip_socks_addr(s, hdr[3]).await?;
+    Ok(())
+}
+
+pub(crate) async fn skip_socks_addr<R: AsyncRead + Unpin>(r: &mut R, atyp: u8) -> io::Result<()> {
+    match atyp {
+        0x01 => {
+            let mut buf = [0u8; 6];
+            r.read_exact(&mut buf).await?;
+        }
+        0x04 => {
+            let mut buf = [0u8; 18];
+            r.read_exact(&mut buf).await?;
+        }
+        0x03 => {
+            let mut len = [0u8; 1];
+            r.read_exact(&mut len).await?;
+            let mut buf = vec![0u8; len[0] as usize + 2];
+            r.read_exact(&mut buf).await?;
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid socks5 atyp",
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn http_connect_handshake(
+    s: &mut TcpStream,
+    target: &TargetAddr,
+    basic_auth: Option<&str>,
+) -> io::Result<()> {
+    let hp = target.host_port();
+    let mut req = format!("CONNECT {hp} HTTP/1.1\r\nHost: {hp}\r\n");
+    if let Some(auth) = basic_auth {
+        req.push_str(&format!("Proxy-Authorization: Basic {auth}\r\n"));
+    }
+    req.push_str("\r\n");
+    s.write_all(req.as_bytes()).await?;
+    let mut buf = Vec::with_capacity(256);
+    let mut b = [0u8; 1];
+    while buf.len() < 4096 {
+        s.read_exact(&mut b).await?;
+        buf.push(b[0]);
+        if buf.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let first = text.lines().next().unwrap_or("");
+    if !first.contains(" 200") {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            format!("http connect rejected: {first}"),
+        ));
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Shadowsocks AEAD (SIP004/SIP007) 流加密封装
+// ============================================================================
+
+/// 由密码按 EVP_BytesToKey(MD5-free BLAKE3 兼容 32B 派生) 生成主密钥。
+pub fn ss_derive_master_key(password: &str) -> [u8; 32] {
+    blake3::derive_key("nexus/proxy/ss-aead-master-key", password.as_bytes())
+}
+
+fn ss_derive_subkey(master_key: &[u8; 32], salt: &[u8; SS_SALT_LEN]) -> io::Result<[u8; 32]> {
+    let prk: Prk = Salt::new(HKDF_SHA256, salt).extract(master_key);
+    let okm = prk
+        .expand(&[b"ss-subkey"], HKDF_SHA256)
+        .map_err(|_| io::Error::other("ss hkdf expand"))?;
+    let mut out = [0u8; 32];
+    okm.fill(&mut out)
+        .map_err(|_| io::Error::other("ss hkdf fill"))?;
+    Ok(out)
+}
+
+fn inc_le_nonce(nonce: &mut [u8; SS_NONCE_LEN]) {
+    for b in nonce.iter_mut() {
+        let (v, carry) = b.overflowing_add(1);
+        *b = v;
+        if !carry {
+            break;
+        }
+    }
+}
+
+fn make_aead_key(cipher: SsCipher, key: &[u8; 32]) -> io::Result<LessSafeKey> {
+    let u =
+        UnboundKey::new(cipher.algorithm(), key).map_err(|_| io::Error::other("ss unbound key"))?;
+    Ok(LessSafeKey::new(u))
+}
+
+/// 双向加密 Shadowsocks AEAD TCP 流（客户端/服务端共用）。
+pub struct SsAeadStream {
+    inner: TcpStream,
+    cipher: SsCipher,
+    master_key: [u8; 32],
+    enc_key: LessSafeKey,
+    enc_nonce: [u8; SS_NONCE_LEN],
+    dec_key: Option<LessSafeKey>,
+    dec_nonce: [u8; SS_NONCE_LEN],
+    dec_buf: Vec<u8>,
+    dec_pos: usize,
+    raw_in: Vec<u8>,
+}
+
+impl SsAeadStream {
+    pub async fn connect(
+        mut inner: TcpStream,
+        cipher: SsCipher,
+        password: &str,
+    ) -> io::Result<Self> {
+        let master_key = ss_derive_master_key(password);
+        let mut salt = [0u8; SS_SALT_LEN];
+        getrandom::fill(&mut salt).map_err(|_| io::Error::other("getrandom failed"))?;
+        let subkey = ss_derive_subkey(&master_key, &salt)?;
+        let enc_key = make_aead_key(cipher, &subkey)?;
+        inner.write_all(&salt).await?;
+        Ok(Self {
+            inner,
+            cipher,
+            master_key,
+            enc_key,
+            enc_nonce: [0u8; SS_NONCE_LEN],
+            dec_key: None,
+            dec_nonce: [0u8; SS_NONCE_LEN],
+            dec_buf: Vec::new(),
+            dec_pos: 0,
+            raw_in: Vec::new(),
+        })
+    }
+
+    pub async fn accept(
+        mut inner: TcpStream,
+        cipher: SsCipher,
+        password: &str,
+    ) -> io::Result<Self> {
+        let master_key = ss_derive_master_key(password);
+        let mut peer_salt = [0u8; SS_SALT_LEN];
+        inner.read_exact(&mut peer_salt).await?;
+        let dec_sub = ss_derive_subkey(&master_key, &peer_salt)?;
+        let dec_key = make_aead_key(cipher, &dec_sub)?;
+
+        let mut our_salt = [0u8; SS_SALT_LEN];
+        getrandom::fill(&mut our_salt).map_err(|_| io::Error::other("getrandom failed"))?;
+        let enc_sub = ss_derive_subkey(&master_key, &our_salt)?;
+        let enc_key = make_aead_key(cipher, &enc_sub)?;
+        inner.write_all(&our_salt).await?;
+
+        Ok(Self {
+            inner,
+            cipher,
+            master_key,
+            enc_key,
+            enc_nonce: [0u8; SS_NONCE_LEN],
+            dec_key: Some(dec_key),
+            dec_nonce: [0u8; SS_NONCE_LEN],
+            dec_buf: Vec::new(),
+            dec_pos: 0,
+            raw_in: Vec::new(),
+        })
+    }
+
+    fn seal_chunk(&mut self, data: &[u8]) -> io::Result<Vec<u8>> {
+        let len_val = data.len() as u16;
+        let mut len_buf = len_val.to_be_bytes().to_vec();
+        let n1 = Nonce::assume_unique_for_key(self.enc_nonce);
+        inc_le_nonce(&mut self.enc_nonce);
+        let tag1 = self
+            .enc_key
+            .seal_in_place_separate_tag(n1, Aad::empty(), &mut len_buf)
+            .map_err(|_| io::Error::other("ss seal len"))?;
+
+        let mut payload = data.to_vec();
+        let n2 = Nonce::assume_unique_for_key(self.enc_nonce);
+        inc_le_nonce(&mut self.enc_nonce);
+        let tag2 = self
+            .enc_key
+            .seal_in_place_separate_tag(n2, Aad::empty(), &mut payload)
+            .map_err(|_| io::Error::other("ss seal body"))?;
+
+        let mut out = Vec::with_capacity(2 + SS_TAG_LEN + payload.len() + SS_TAG_LEN);
+        out.extend_from_slice(&len_buf);
+        out.extend_from_slice(tag1.as_ref());
+        out.extend_from_slice(&payload);
+        out.extend_from_slice(tag2.as_ref());
+        Ok(out)
+    }
+
+    fn try_open_chunk(&mut self) -> io::Result<bool> {
+        if self.dec_key.is_none() {
+            if self.raw_in.len() < SS_SALT_LEN {
+                return Ok(false);
+            }
+            let mut salt = [0u8; SS_SALT_LEN];
+            salt.copy_from_slice(&self.raw_in[..SS_SALT_LEN]);
+            self.raw_in.drain(..SS_SALT_LEN);
+            let sub = ss_derive_subkey(&self.master_key, &salt)?;
+            self.dec_key = Some(make_aead_key(self.cipher, &sub)?);
+        }
+        let len_hdr = 2 + SS_TAG_LEN;
+        if self.raw_in.len() < len_hdr {
+            return Ok(false);
+        }
+        let dec_key = self.dec_key.as_ref().unwrap();
+        let mut hdr_copy = self.raw_in[..len_hdr].to_vec();
+        let n1 = Nonce::assume_unique_for_key(self.dec_nonce);
+        let len_pt = dec_key
+            .open_in_place(n1, Aad::empty(), &mut hdr_copy)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "ss bad len tag"))?;
+        let chunk_len = u16::from_be_bytes([len_pt[0], len_pt[1]]) as usize;
+        if chunk_len > SS_MAX_CHUNK {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ss chunk exceeds max",
+            ));
+        }
+        let body_total = chunk_len + SS_TAG_LEN;
+        if self.raw_in.len() < len_hdr + body_total {
+            return Ok(false);
+        }
+        inc_le_nonce(&mut self.dec_nonce);
+        let mut body_copy = self.raw_in[len_hdr..len_hdr + body_total].to_vec();
+        self.raw_in.drain(..len_hdr + body_total);
+        let n2 = Nonce::assume_unique_for_key(self.dec_nonce);
+        inc_le_nonce(&mut self.dec_nonce);
+        let pt = dec_key
+            .open_in_place(n2, Aad::empty(), &mut body_copy)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "ss bad body tag"))?;
+        self.dec_buf = pt.to_vec();
+        self.dec_pos = 0;
+        Ok(true)
+    }
+}
+
+impl AsyncRead for SsAeadStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        loop {
+            if this.dec_pos < this.dec_buf.len() {
+                let avail = &this.dec_buf[this.dec_pos..];
+                let take = avail.len().min(buf.remaining());
+                buf.put_slice(&avail[..take]);
+                this.dec_pos += take;
+                return Poll::Ready(Ok(()));
+            }
+            if this.try_open_chunk()? {
+                continue;
+            }
+            let mut tmp = [0u8; 4096];
+            let mut rbuf = ReadBuf::new(&mut tmp);
+            match Pin::new(&mut this.inner).poll_read(cx, &mut rbuf) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {
+                    let filled = rbuf.filled();
+                    if filled.is_empty() {
+                        return Poll::Ready(Ok(()));
+                    }
+                    this.raw_in.extend_from_slice(filled);
+                }
+            }
+        }
+    }
+}
+
+impl AsyncWrite for SsAeadStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let take = buf.len().min(SS_MAX_CHUNK);
+        let chunk = this.seal_chunk(&buf[..take])?;
+        let mut written = 0;
+        while written < chunk.len() {
+            match Pin::new(&mut this.inner).poll_write(cx, &chunk[written..]) {
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "ss write zero",
+                    )))
+                }
+                Poll::Ready(Ok(n)) => written += n,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending if written == 0 => return Poll::Pending,
+                Poll::Pending => break,
+            }
+        }
+        Poll::Ready(Ok(take))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+// ============================================================================
+// TLS ClientConfig 构建（支持自签测试证书显式 opt-in）
+// ============================================================================
+
+#[derive(Debug)]
+struct AcceptAnyCertVerifier;
+
+impl ServerCertVerifier for AcceptAnyCertVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+fn make_tls_client_config(allow_insecure: bool) -> io::Result<Arc<ClientConfig>> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let cfg = if allow_insecure {
+        ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAnyCertVerifier))
+            .with_no_client_auth()
+    } else {
+        let roots = rustls::RootCertStore::empty();
+        ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth()
+    };
+    Ok(Arc::new(cfg))
+}

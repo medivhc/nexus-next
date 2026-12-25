@@ -10,19 +10,25 @@ Nexus Next 的官方兼容托管发现服务与用户自建发现服务共用同
 - 管理员接口要求网络根密钥 PoP 签名（`X-Nexus-Auth`）；申请设备查询裁决要求设备私钥 PoP 签名，防止第三方窥探。
 - 同端口继续兼容 `/pkarr/*`（R62 短加入码）。
 
-## Docker 容器部署
+## 一键自建（R276，暂停开放）
+
+实验脚本 `deploy/discovery/selfhost.sh` 暂只支持 `--help` / `-h`；所有启动、停止、
+覆盖编排和网络探测操作在任何副作用前明确失败。不会接管或清理已有服务。
+待验证容器反代、进程/编排归属、失败回滚及 TLS 信任后再开放。已有手动管理接口保持原样。
+
+## 手动：Docker 容器部署
 ```bash
 cd deploy/discovery
 docker compose up -d --build
 curl http://127.0.0.1:8080/v1/health
 ```
 
-## 单二进制直接启动（无需 Docker）
+## 手动：单二进制直接启动（无需 Docker）
 已编译的 `nexus` 可直接作为发现服务运行（官方兼容模拟与自建共用同一子命令）：
 ```bash
-nexus discovery serve --listen 0.0.0.0:8080 --mode self-hosted
+nexus discovery serve --listen 127.0.0.1:8080 --mode self-hosted
 # 或官方兼容协议模式（用于兼容测试）：
-# nexus discovery serve --listen 0.0.0.0:8080 --mode hosted
+# nexus discovery serve --listen 127.0.0.1:8080 --mode hosted
 ```
 
 ## TLS 与固定信任配置（Pinned Trust）
@@ -40,6 +46,12 @@ nexus discovery migrate https://discovery.example.com --pin-sha256 <sha256>
 ```
 
 固定指纹会随签名邀请传给申请设备。续签或更换叶证书后，请更新管理员配置并重新签发仍需使用的邀请。容器或本机隔离测试可直接使用 HTTP。
+
+## 查看发现服务配置：`nexus discovery status`
+
+只读取常驻程序配置报告，保持原有文本及 JSON 结构和退出语义，不因配置的远端离线而
+失败，不发起 CLI 端点连接。R276 实验端点自检暂不提供用户入口，待授权、出站策略及
+信任验证完成后再开放。
 
 ## 发现服务迁移与离线行为
 - `nexus discovery migrate <new-url>` 在新端点确认发布签名碰头记录后切换默认地址。发布失败时仍可使用原配置。迁移沿用原网络根、签名名册和设备授权。

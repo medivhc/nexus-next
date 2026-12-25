@@ -68,7 +68,9 @@ jobs:
           python3 tools/check.py
           python3 tools/check.py --self-test
           bash -n tools/ci.sh tools/ci-fast.sh
+          python3 tools/ci_shards.py verify-coverage
           python3 -m unittest discover -s tools -p 'test_ci_plan.py' -q
+          python3 -m unittest discover -s tools -p 'test_ci_shards.py' -q
           python3 -m unittest discover -s tools -p 'test_budget_check.py' -q
           python3 tools/budget_check.py --self-test
           python3 tools/budget_check.py --config-only
@@ -93,26 +95,25 @@ jobs:
         with:
           key: smoke
       - name: Unit tests for core protocol and network logic
-        run: cargo test --locked --quiet -p nexus-core-proto -p nexus-wire -p nexus-term-proto -p nexus-net-core -p nexus-mesh-core -p nexus-mesh -p nexus-drive-core -p nexus-sys-sim -p nexus-web-core -p nexus-web
+        run: cargo test --locked --quiet -p nexus-core-proto -p nexus-wire -p nexus-term-proto -p nexus-net-core -p nexus-mesh-core -p nexus-mesh -p nexus-proxy-core -p nexus-mobile-core -p nexus-drive-core -p nexus-sys-sim -p nexus-web-core -p nexus-web
       - name: Clippy for nexus-web
         # crates/nexus-web is not covered by tools/ci.sh in PR mode: the
-        # planner sends nexus-web-only PRs to smoke+web, skipping the ci job
-        # that runs clippy --all-targets. Smoke is where it gets linted.
+        # planner sends nexus-web-only PRs to smoke+web, skipping the full-CI jobs
+        # that run clippy --all-targets. Smoke is where it gets linted.
         run: cargo clippy --locked -p nexus-web -- -D warnings
 
-  ci:
-    name: Full CI (tools/ci.sh)
+  ci-lint:
+    name: Full CI lint (tools/ci.sh)
     needs: plan
     if: ${{ needs.plan.outputs.full == 'true' }}
     runs-on: ubuntu-24.04
-    # main 分支的完整 CI 比 PR 模式多一遍全量测试编译（cargo test --no-run），
-    # 2026-12-16 #196 合入后 sccache 命中率因大量合并改动只有 38%，
-    # 编译测试一步就花了 79.5 分钟，整轮在 120 分钟超时被取消，Required CI gate 变红。
-    # 放宽到 180 分钟（runner 上限 360），给全量编译 + 全部 L1-L3 留余量。
-    timeout-minutes: 180
+    timeout-minutes: 60
     env:
       NEXUS_CI_PR_MODE: ${{ github.event_name == 'pull_request' && '1' || '0' }}
-      # Compilation-object cache across commits; complements existing Cargo target cache.
+      NEXUS_CI_GROUP: l0
+      NEXUS_CI_LOG: /tmp/nexus-ci-l0.log
+      NEXUS_CI_TIMINGS: target/ci/timings-l0.jsonl
+      CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
@@ -121,12 +122,187 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Free disk space
-        # 2026-11-17: main run 44029489521 died with ENOSPC (72 MB left)
-        # while writing the iroh rlib. ubuntu-24.04 runners start with
-        # ~14 GB free; the restored cargo cache plus a full test compile
-        # exceeds it. Remove preinstalled toolchains this repo never uses
-        # (Android SDK, .NET, GHC, CodeQL) and prune Docker images.
-        # Keep node/python in the toolcache: later actions run on them.
+        run: |
+          df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker system prune -af || true
+          sudo apt-get clean || true
+          df -h /
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache cargo registry and git (restore only)
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v0-ci-full-v1
+          shared-key: ci-full-registry
+          add-job-id-key: false
+          cache-targets: false
+          cache-all-crates: true
+          save-if: false
+
+      - name: Identify exact checkout and toolchain for target cache
+        id: target-key
+        shell: bash
+        run: |
+          set -euo pipefail
+          # PR checkout is the synthetic merge, not the PR head.
+          checkout="$(git rev-parse HEAD)"
+          identity="$( { rustc -vV; cargo -V; printf '%s\n' "$RUNNER_OS" "$RUNNER_ARCH" "$CARGO_PROFILE_DEV_DEBUG" "$CARGO_INCREMENTAL"; sha256sum Cargo.lock; } | sha256sum | cut -d ' ' -f 1 )"
+          echo "key=ci-full-target-v2-${checkout}-${identity}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore cargo target cache
+        uses: actions/cache/restore@v4
+        with:
+          path: target
+          key: ${{ steps.target-key.outputs.key }}
+
+      - name: Install compiler object cache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Run full CI lint
+        run: bash tools/ci.sh
+
+      - name: Compiler cache statistics
+        if: always()
+        run: sccache --show-stats || true
+
+      - name: Upload lint timing
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-timing-lint
+          path: target/ci/timings-l0.jsonl
+          if-no-files-found: ignore
+
+      - name: Upload lint log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nexus-ci-log-lint
+          path: /tmp/nexus-ci-l0.log
+          if-no-files-found: ignore
+
+  ci-build:
+    name: Full CI compile-only (main/nightly)
+    needs: plan
+    # PR full CI keeps the original policy: shards compile the targets they
+    # execute; compile-only coverage stays on main/nightly/manual runs.
+    if: ${{ needs.plan.outputs.full == 'true' && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      NEXUS_CI_PR_MODE: ${{ github.event_name == 'pull_request' && '1' || '0' }}
+      NEXUS_CI_GROUP: build
+      NEXUS_CI_LOG: /tmp/nexus-ci-build.log
+      NEXUS_CI_TIMINGS: target/ci/timings-build.jsonl
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: sccache
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker system prune -af || true
+          sudo apt-get clean || true
+          df -h /
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry and git
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v0-ci-full-v1
+          shared-key: ci-full-registry
+          add-job-id-key: false
+          cache-targets: false
+          cache-all-crates: true
+          save-if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+
+      - name: Identify exact checkout and toolchain for target cache
+        id: target-key
+        shell: bash
+        run: |
+          set -euo pipefail
+          # PR checkout is the synthetic merge, not the PR head.
+          checkout="$(git rev-parse HEAD)"
+          identity="$( { rustc -vV; cargo -V; printf '%s\n' "$RUNNER_OS" "$RUNNER_ARCH" "$CARGO_PROFILE_DEV_DEBUG" "$CARGO_INCREMENTAL"; sha256sum Cargo.lock; } | sha256sum | cut -d ' ' -f 1 )"
+          echo "key=ci-full-target-v2-${checkout}-${identity}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore cargo target cache
+        id: target-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: target
+          key: ${{ steps.target-key.outputs.key }}
+
+      - name: Install compiler object cache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Build test binaries and helpers once
+        run: bash tools/ci.sh
+
+      - name: Save cargo target cache for test shards
+        if: success() && steps.target-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: target
+          key: ${{ steps.target-key.outputs.key }}
+
+      - name: Compiler cache statistics
+        if: always()
+        run: sccache --show-stats || true
+
+      - name: Upload build timing
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-timing-build
+          path: target/ci/timings-build.jsonl
+          if-no-files-found: ignore
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nexus-ci-log-build
+          path: /tmp/nexus-ci-build.log
+          if-no-files-found: ignore
+
+  ci-test:
+    name: Full CI test (${{ matrix.group }})
+    needs: [plan]
+    if: ${{ needs.plan.outputs.full == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [l1-core, l2-sim-a, l2-sim-b, l3-core-a, l3-core-b, l3-core-c, l3-real-a, l3-real-b, l3-infra]
+    env:
+      NEXUS_CI_PR_MODE: ${{ github.event_name == 'pull_request' && '1' || '0' }}
+      NEXUS_CI_GROUP: ${{ matrix.group }}
+      NEXUS_CI_LOG: /tmp/nexus-ci-${{ matrix.group }}.log
+      NEXUS_CI_TIMINGS: target/ci/timings-${{ matrix.group }}.jsonl
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: sccache
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Free disk space
         run: |
           df -h /
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
@@ -135,7 +311,7 @@ jobs:
           df -h /
 
       - name: Install FUSE
-        # M4.3: the mount scenarios mount through fusermount3 (setuid) as the runner user.
+        # M4.3: mount scenarios in l3 shards need fusermount3 as the runner user.
         run: |
           sudo apt-get install -y fuse3
           sudo chmod 666 /dev/fuse
@@ -143,38 +319,67 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
 
-      - name: Cache cargo registry and target
+      - name: Cache cargo registry and git (restore only)
         uses: Swatinem/rust-cache@v2
         with:
-          # Also keep crates that are not dependencies of the current lockfile
-          # (rust-cache prunes workspace crates from the cached target dir).
+          prefix-key: v0-ci-full-v1
+          shared-key: ci-full-registry
+          add-job-id-key: false
+          cache-targets: false
           cache-all-crates: true
+          save-if: false
+
+      - name: Identify exact checkout and toolchain for target cache
+        id: target-key
+        shell: bash
+        run: |
+          set -euo pipefail
+          # PR checkout is the synthetic merge, not the PR head.
+          checkout="$(git rev-parse HEAD)"
+          identity="$( { rustc -vV; cargo -V; printf '%s\n' "$RUNNER_OS" "$RUNNER_ARCH" "$CARGO_PROFILE_DEV_DEBUG" "$CARGO_INCREMENTAL"; sha256sum Cargo.lock; } | sha256sum | cut -d ' ' -f 1 )"
+          echo "key=ci-full-target-v2-${checkout}-${identity}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore cargo target cache
+        id: target-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: target
+          key: ${{ steps.target-key.outputs.key }}
+
+      # Cargo validates restored fingerprints normally; no mtime rewriting.
 
       - name: Install compiler object cache
         uses: mozilla-actions/sccache-action@v0.0.11
 
-      - name: Run full CI
+      - name: Run full CI shard ${{ matrix.group }}
         run: bash tools/ci.sh
 
-      - name: Compiler cache statistics
-        if: always()
-        run: sccache --show-stats || true
-
       - name: Public rendezvous service (informational)
+        if: matrix.group == 'l3-core-b'
         # M6.1: short join codes go through https://dns.iroh.link/pkarr by default.
         # The sandbox cannot reach it, the runner can. An outage there must not block a commit.
         continue-on-error: true
         run: cargo test --quiet -p nexus-fabric-iroh --test public_rendezvous -- --ignored
 
-      - name: Upload CI log on failure
+      - name: Compiler cache statistics
+        if: always()
+        run: sccache --show-stats || true
+
+      - name: Upload shard timing
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-timing-${{ matrix.group }}
+          path: target/ci/timings-${{ matrix.group }}.jsonl
+          if-no-files-found: ignore
+
+      - name: Upload shard log on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: nexus-ci-log
-          path: /tmp/nexus-ci.log
+          name: nexus-ci-log-${{ matrix.group }}
+          path: /tmp/nexus-ci-${{ matrix.group }}.log
           if-no-files-found: ignore
 
   compat:
@@ -369,10 +574,10 @@ jobs:
 
   gate:
     name: Required CI gate
-    needs: [plan, sanity, smoke, ci, compat, web, platforms]
+    needs: [plan, sanity, smoke, ci-lint, ci-build, ci-test, compat, web, platforms]
     # always() would also run on superseded runs and turn the gate red for a
     # run that was replaced, not for a real failure. !cancelled() still runs
-    # the gate when a needed job fails, but not when the run itself was cut.
+    # the gate when a needed job fails, but not when the run was cut.
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -381,5 +586,6 @@ jobs:
         uses: actions/checkout@v4
       - name: Verify all expected jobs succeeded
         env:
+          CI_EVENT_NAME: ${{ github.event_name }}
           CI_NEEDS_JSON: ${{ toJSON(needs) }}
         run: python3 tools/ci_gate.py
