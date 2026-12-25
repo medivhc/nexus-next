@@ -32,7 +32,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
 
-/** 身份与配置加密导出/导入编排（R286，Android 层）。 */
+/** 身份与配置加密导出/导入编排（R299，Android 层）。 */
 final class BackupManager {
     static final String PASSWORD_POLICY_MESSAGE = "备份口令需要 12 到 1024 个 UTF-8 字节。";
     static final String BAD_PASSWORD_MESSAGE = "备份口令错误，或文件已被篡改。";
@@ -149,7 +149,7 @@ final class BackupManager {
         return selection;
     }
 
-    /** 在 SAF 文件选择器之前完成导出前置检查（R286 产品修复）。 */
+    /** 在 SAF 文件选择器之前完成导出前置检查（R299 产品修复）。 */
     static void preflightExport(Context context, File activeDataDir) throws BackupException {
         requireExportIdentity(context, activeDataDir);
     }

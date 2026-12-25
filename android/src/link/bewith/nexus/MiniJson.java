@@ -6,7 +6,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
-/** 最小严格 JSON 读写（R286 纯 JDK 事务日志/元数据用；拒绝重复 key 与尾随内容）。 */
+/** 最小严格 JSON 读写（R299 纯 JDK 事务日志/元数据用；拒绝重复 key 与尾随内容）。 */
 final class MiniJson {
     private MiniJson() {}
 

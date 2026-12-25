@@ -30,7 +30,7 @@ import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-/** 身份与配置备份（R286）：SAF 单文件加密导出/导入、摘要与覆盖二次确认。 */
+/** 身份与配置备份（R299）：SAF 单文件加密导出/导入、摘要与覆盖二次确认。 */
 public final class BackupActivity extends Activity {
     private static final int REQ_EXPORT = 2861;
     private static final int REQ_IMPORT = 2862;
@@ -251,7 +251,7 @@ public final class BackupActivity extends Activity {
             pendingPassword = first;
             final char[] password = pendingPassword;
             first = null;
-            // R286 产品修复：VPN/核心已停、已初始化、无 pending、恢复状态检查必须在 SAF 选择器之前完成。
+            // R299 产品修复：VPN/核心已停、已初始化、无 pending、恢复状态检查必须在 SAF 选择器之前完成。
             exportButton.setEnabled(false);
             status.setText("正在检查导出条件…");
             worker.execute(new Runnable() {

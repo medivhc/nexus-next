@@ -3,7 +3,7 @@
 Android 上的 Nexus 是一个应用（`link.bewith.nexus`）：系统的 VPN 是入口，核心和命令行的常驻程序是同一份代码，
 在应用进程里运行。功能点和已知限制见 `docs/feature-points/M3.6.md`。
 
-## 连接设置（R285）
+## 连接设置（R298）
 
 新装首次启动时预置本机连接候选（普通可编辑配置，可清空）：
 - 中继候选按序：`https://signal.bewith.link`
@@ -26,7 +26,7 @@ ANDROID_HOME=~/android-sdk tools/build-android.sh arm64-v8a x86_64   # 同时包
 
 发布签名使用 `NEXUS_ANDROID_SIGNING=release`，输出 `target/android/nexus-release.apk`，缺少外部签名材料会硬失败，绝不回退 debug；完整密钥生成、离线备份、GitHub secrets/变量、验证与丢失/泄露处置见 [Android 发布签名交付清单](android-release-signing.md)。
 
-**一次性卸载说明**：0.6.12 及之前是临时 debug 签名；升级到第一个固定 release 签名版本前必须先卸载旧版（会清空身份与配置，且 0.6.12 无法先导出备份）。首个固定签名版发布前必须先递增 `Cargo.toml` 版本号（例如 0.6.13），不得重发 `v0.6.12`；面向用户的卸载/清空数据/无法先备份/之后可覆盖升级说明必须按 [发布公告模板](android-upgrade-announcement.md) 发到下载页或群公告等渠道。此后同一发布密钥签名的版本才可覆盖安装；从包含 R286 的版本起可用应用内“身份与配置备份”加密导出/导入。
+**一次性卸载说明**：0.6.12 及之前是临时 debug 签名；升级到第一个固定 release 签名版本前必须先卸载旧版（会清空身份与配置，且 0.6.12 无法先导出备份）。首个固定签名版发布前必须先递增 `Cargo.toml` 版本号（例如 0.6.13），不得重发 `v0.6.12`；面向用户的卸载/清空数据/无法先备份/之后可覆盖升级说明必须按 [发布公告模板](android-upgrade-announcement.md) 发到下载页或群公告等渠道。此后同一发布密钥签名的版本才可覆盖安装；从包含 R299 的版本起可用应用内“身份与配置备份”加密导出/导入。
 
 ## 装到手机上并加入网络
 
@@ -84,7 +84,7 @@ DNS 引流的公网域名同时支持 TCP 和 UDP。设备出口的 UDP 要求�
 
 「代理规则」可查看、添加和删除域名规则，并选择 Nexus 设备出口或 SOCKS5 上游。也可以粘贴 Clash/Mihomo 的 `rules` 或 `payload` 中的 `DOMAIN-SUFFIX` 条目。`DIRECT` 和 `REJECT` 保持原义，一个命名策略及未写策略的条目使用所填出口。导入按原顺序追加，已有规则先匹配。遇到其他规则类型、多个命名策略或无等价行为的内置策略，界面标出原因，整批保留原来的配置。
 
-## 身份与配置加密备份（R286）
+## 身份与配置加密备份（R299）
 
 安全设置原生卡片中有「身份与配置备份」入口（`BackupActivity`，不导出、不接收外部 Intent 数据）。它只备份**当前选中网络 profile**，导出为单个 `NEXUSBKP` v1 加密文件（Argon2id 19 MiB/2 轮/1 并行 + AES-256-GCM，口令按 UTF-8 字节 12..1024，不 trim/不规范化），建议文件名 `nexus-backup-YYYYMMDD-HHmmss.nxbak`；通过系统 SAF 选择位置，不申请存储权限，不经过分享 Provider，导出/导入都不写明文临时文件（导入的 payload 只在进程内存中处理并清零）。备份口令丢失无法恢复，没有后门。
 

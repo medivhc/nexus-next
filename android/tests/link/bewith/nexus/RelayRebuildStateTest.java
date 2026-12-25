@@ -4,7 +4,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 
-// covers: R285 F285-3
+// covers: R298 F298-3
 public final class RelayRebuildStateTest {
     private static void check(boolean ok, String message) {
         if (!ok) throw new AssertionError(message);

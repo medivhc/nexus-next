@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Android 覆盖升级连续性端到端验收脚本（R285，条件运行）。
+"""Android 覆盖升级连续性端到端验收脚本（R298，条件运行）。
 
 用法：
   python3 tools/android_upgrade_continuity_e2e.py --serial <adb-serial> --connection [--apk target/android/nexus-debug.apk]
@@ -9,7 +9,7 @@
 NOT_RUN 记录，不能用 JDK/Rust 单测替代。脚本不访问公网默认地址：自动化启动用本地
 relay/rendezvous 覆盖参数验证参数传递与持久化。
 """
-# covers: R285 F285-1 F285-2 F285-3 R286 F286-1 F286-2 F286-3 F286-4 F286-5
+# covers: R298 F298-1 F298-2 F298-3 R299 F299-1 F299-2 F299-3 F299-4 F299-5
 import argparse
 import pathlib
 import subprocess

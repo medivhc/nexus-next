@@ -7,7 +7,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-// covers: R286 F286-4
+// covers: R299 F299-4
 public final class BackupLockTest {
     private static void check(boolean ok, String message) {
         if (!ok) throw new AssertionError(message);

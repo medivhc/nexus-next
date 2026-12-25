@@ -309,7 +309,7 @@ scenario! {
 
 scenario! {
     name: native_management_publishes_confirmed_loopback_service_without_overwriting,
-    covers: "R37, R121, R287 F287-1 F287-3",
+    covers: "R37, R121, R300 F300-1 F300-3",
     nodes: ["home", "laptop"],
     sim: (pending "the native adapter opens an operating-system control endpoint"),
     real: yes,
@@ -357,7 +357,7 @@ scenario! {
         assert_eq!(query(&owner, cancel(current, true)).await.unwrap(), json!({"name":"local-web", "removed":true}));
         assert_eq!(query(&owner, list()).await.unwrap()["services"], json!([]));
 
-        // R287：默认回环、host:null 兼容、局域网私有 host 真正传给运行时并可由 V2 revision 撤销
+        // R300：默认回环、host:null 兼容、局域网私有 host 真正传给运行时并可由 V2 revision 撤销
         assert_eq!(query(&owner, publish_host("adb", "127.0.0.1", 15555)).await.unwrap(), json!({"path":"home/adb"}));
         assert_eq!(query(&owner, publish_host("adb-pair", "192.168.1.23", 37099)).await.unwrap(), json!({"path":"home/adb-pair"}));
         let v2 = query(&owner, Request::LocalServiceRegistrations {}).await.unwrap();

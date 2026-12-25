@@ -15,7 +15,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 
-// covers: R285 F285-1 F285-2 F285-3
+// covers: R298 F298-1 F298-2 F298-3
 public final class ConnectionStoreTest {
     private static void check(boolean ok, String message) {
         if (!ok) throw new AssertionError(message);

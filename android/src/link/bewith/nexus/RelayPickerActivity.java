@@ -39,7 +39,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * 「中继与碰头」设置页（R285）：中继/碰头候选可编辑、删除、添加、清空与公共后备开关。
+ * 「中继与碰头」设置页（R298）：中继/碰头候选可编辑、删除、添加、清空与公共后备开关。
  * 保存前只改表单；保存用 commit 同步落盘，VPN 运行中才触发重建。保留中继 /ping 测速。
  */
 public final class RelayPickerActivity extends Activity {

@@ -1,4 +1,4 @@
-// covers: R287 F287-3
+// covers: R300 F300-3
 use nexus_core_proto::NodeId;
 use nexus_wire::{CtlRequest, CtlResponse, LocalServiceRegistrationV2, WIRE_MINOR};
 

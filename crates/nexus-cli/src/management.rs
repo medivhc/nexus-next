@@ -2066,7 +2066,7 @@ mod tests {
         );
     }
 
-    // covers: R287 F287-1 F287-2
+    // covers: R300 F300-1 F300-2
     #[tokio::test]
     async fn local_service_publish_host_validation_and_v2_registration_output() {
         struct Recorder(std::sync::Mutex<Vec<CtlRequest>>);

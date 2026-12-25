@@ -1,4 +1,4 @@
-//! R286 Android JNI 备份文件读写：口令/payload 用 byte[]，不落明文临时文件。
+//! R299 Android JNI 备份文件读写：口令/payload 用 byte[]，不落明文临时文件。
 use jni::objects::{JByteArray, JClass, JString, JThrowable, JValue};
 use jni::sys::jbyteArray;
 use jni::JNIEnv;
@@ -205,7 +205,7 @@ mod tests {
         .unwrap()
     }
 
-    // covers: R286 F286-1 F286-2 F286-4
+    // covers: R299 F299-1 F299-2 F299-4
     #[test]
     fn native_seal_open_roundtrip_bytes_and_file_rules() {
         let path = temp_path("roundtrip");

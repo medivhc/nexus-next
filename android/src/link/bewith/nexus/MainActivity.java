@@ -285,7 +285,7 @@ public class MainActivity extends Activity {
             return;
         }
         loadSavedPowerMode();
-        // R285：首次启动/升级在这里完成一次性连接设置迁移或默认注入，再显示入口摘要。
+        // R298：首次启动/升级在这里完成一次性连接设置迁移或默认注入，再显示入口摘要。
         currentConnectionSettings();
         buildRootUi();
         if (state != null) {
@@ -1762,7 +1762,7 @@ public class MainActivity extends Activity {
             }
         }).setContentDescription("r136_entry");
         security.addView(pushRow);
-        // R286：身份与配置备份入口只在安全设置原生卡片内，不放进 WebView。
+        // R299：身份与配置备份入口只在安全设置原生卡片内，不放进 WebView。
         LinearLayout backupRow = new LinearLayout(this);
         makeActionBtn(backupRow, "身份与配置备份", COLOR_CARD, COLOR_TEXT, new View.OnClickListener() {
             @Override public void onClick(View v) {

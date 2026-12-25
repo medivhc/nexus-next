@@ -14,7 +14,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 
-// covers: R286 F286-1 F286-3 F286-4
+// covers: R299 F299-1 F299-3 F299-4
 public final class BackupTransactionTest {
     private static void check(boolean ok, String message) {
         if (!ok) throw new AssertionError(message);

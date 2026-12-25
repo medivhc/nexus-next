@@ -86,7 +86,7 @@ jobs:
           trap 'rm -rf -- "$dir"' EXIT
           javac -d "$dir" android/src/link/bewith/nexus/RelayChoice.java android/tests/link/bewith/nexus/RelayChoiceTest.java
           java -cp "$dir" link.bewith.nexus.RelayChoiceTest
-      - name: Connection settings and store logic (R285)
+      - name: Connection settings and store logic (R298)
         run: |
           set -euo pipefail
           dir=$(mktemp -d)
@@ -102,7 +102,7 @@ jobs:
           java -cp "$dir" link.bewith.nexus.ConnectionSettingsTest
           java -cp "$dir" link.bewith.nexus.ConnectionStoreTest
           java -cp "$dir" link.bewith.nexus.RelayRebuildStateTest
-      - name: Backup transaction and payload rules (R286)
+      - name: Backup transaction and payload rules (R299)
         run: |
           set -euo pipefail
           dir=$(mktemp -d)

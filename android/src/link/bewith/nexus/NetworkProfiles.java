@@ -339,7 +339,7 @@ final class NetworkProfiles {
         }
     }
 
-    /** R286：导入事务写当前 active profile 的标签；保留其他 profile 与 active id。 */
+    /** R299：导入事务写当前 active profile 的标签；保留其他 profile 与 active id。 */
     void restoreActiveLabels(Path appFilesDir, String expectedProfileId, String networkName, String deviceName)
             throws IOException {
         synchronized (NetworkProfiles.class) {

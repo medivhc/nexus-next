@@ -1,4 +1,4 @@
-// covers: R287 F287-2
+// covers: R300 F300-2
 use nexus_net_core::publish_host::{parse_publish_host, PublishHostError};
 use std::net::IpAddr;
 

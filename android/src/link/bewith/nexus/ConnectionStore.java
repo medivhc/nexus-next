@@ -11,7 +11,7 @@ import java.util.List;
 import java.util.Set;
 
 /**
- * 连接设置的持久化与首次迁移（R285）。显式注入 nexus_connection 与旧 nexus_relay 两份 prefs，
+ * 连接设置的持久化与首次迁移（R298）。显式注入 nexus_connection 与旧 nexus_relay 两份 prefs，
  * JDK 测试可传入 fake；写入必须 commit() 同步成功。
  */
 final class ConnectionStore {

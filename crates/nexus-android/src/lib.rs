@@ -172,7 +172,7 @@ fn start(
     Ok(())
 }
 
-/// 把 Android 连接配置（R285）与自动化 override 转成传输层启动参数。
+/// 把 Android 连接配置（R298）与自动化 override 转成传输层启动参数。
 /// `connection_json` 为 null/空串按 publicFallbackOnly 处理；非空非法 JSON 直接拒绝。
 pub fn start_transport(
     relay_override: Option<&str>,
@@ -1618,7 +1618,7 @@ fn drive_download_json(_data_dir: &std::path::Path, _job: &str, _path: &str, _co
 mod connection_settings_tests {
     use super::*;
 
-    // covers: R285 F285-3
+    // covers: R298 F298-3
     #[test]
     fn connection_settings_start_plan_and_overrides() {
         use nexus_core_proto::connection_settings::ConnectionSettings;

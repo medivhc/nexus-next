@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Unit tests for Android release versioning, signing validation and workflow guards (R284)."""
-# covers: R284 F284-1 F284-2 F284-3
+"""Unit tests for Android release versioning, signing validation and workflow guards (R297)."""
+# covers: R297 F297-1 F297-2 F297-3
 from __future__ import annotations
 
 import json

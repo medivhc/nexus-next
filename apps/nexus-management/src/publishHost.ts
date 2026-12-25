@@ -1,4 +1,4 @@
-// R287 本机服务发布目标主机校验（纯逻辑）：与 Rust nexus-net-core::publish_host
+// R300 本机服务发布目标主机校验（纯逻辑）：与 Rust nexus-net-core::publish_host
 // 共用 crates/nexus-net-core/tests/fixtures/publish_host_vectors.json 的输入/结果/文案。
 
 export type PublishHostResult =

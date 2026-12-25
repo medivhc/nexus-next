@@ -1,6 +1,6 @@
 package link.bewith.nexus;
 
-/** R286 纯逻辑绑定/确认规则（JDK 可测）：C12 目标绑定、S16 确认次数、S12 源文件变化。 */
+/** R299 纯逻辑绑定/确认规则（JDK 可测）：C12 目标绑定、S16 确认次数、S12 源文件变化。 */
 final class BackupRules {
     static final String VPN_STOP_HINT = "导出/导入前需先停止 VPN。";
     static final String EXPORT_SUCCESS_MESSAGE =

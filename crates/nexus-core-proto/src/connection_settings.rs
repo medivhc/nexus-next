@@ -1,4 +1,4 @@
-//! Android 连接设置（R285）：中继/碰头候选池的纯逻辑 schema 与校验。
+//! Android 连接设置（R298）：中继/碰头候选池的纯逻辑 schema 与校验。
 //!
 //! 同一份 JSON 由 Android `ConnectionSettings` 写入 `nexus_connection`/备份 payload，
 //! Rust 核心在启动与恢复时复核；不信任 Java 已校验，也不静默修复非法输入。

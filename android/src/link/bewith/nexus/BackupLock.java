@@ -3,7 +3,7 @@ package link.bewith.nexus;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
- * R286 备份/恢复与 VPN 启动的进程内互斥锁（纯 JDK 可测）：
+ * R299 备份/恢复与 VPN 启动的进程内互斥锁（纯 JDK 可测）：
  * 备份解密+提交期间独占，VPN 启动使用 tryLock fail-closed，不阻塞主线程；
  * 同一线程的重入（VPN onStartCommand -> recover -> startTunnel）允许。
  */

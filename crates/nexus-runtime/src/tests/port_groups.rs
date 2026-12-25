@@ -333,7 +333,7 @@ async fn an_old_publisher_is_named_and_nothing_is_opened() {
     assert!(records.iter().any(|f| f.decision_detail.as_deref().is_some_and(|d| d.contains("升级 home"))), "{records:?}");
 }
 
-// covers: R287 F287-2 F287-3
+// covers: R300 F300-2 F300-3
 #[test]
 fn publish_validates_port_zero_and_host_whitelist_and_v2_lists_hosts() {
     use nexus_wire::ErrorCode;
@@ -383,7 +383,7 @@ fn publish_validates_port_zero_and_host_whitelist_and_v2_lists_hosts() {
     assert!(!home.local_service_registrations_v2().iter().any(|r| r.name == "legacy-evil"));
 }
 
-// covers: R287 F287-3
+// covers: R300 F300-3
 #[test]
 fn agent_credentials_are_denied_local_service_registrations_v2() {
     use nexus_core_proto::authz::AgentCert;

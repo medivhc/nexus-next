@@ -11,7 +11,7 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * Android 连接设置（R285）：中继/碰头候选池与公共后备开关的纯逻辑模型。
+ * Android 连接设置（R298）：中继/碰头候选池与公共后备开关的纯逻辑模型。
  * 不依赖 Android API，可用普通 JDK 测试；持久化与迁移由 ConnectionStore 负责。
  */
 final class ConnectionSettings {
@@ -57,7 +57,7 @@ final class ConnectionSettings {
         return s;
     }
 
-    /** 恢复预置候选项（R285）：只替换候选列表并保留公共后备开关，不自动保存。 */
+    /** 恢复预置候选项（R298）：只替换候选列表并保留公共后备开关，不自动保存。 */
     ConnectionSettings withPresetCandidates() {
         return of(relayPublicFallback, Arrays.asList(DEFAULT_RELAY),
             rendezvousPublicFallback, Arrays.asList(DEFAULT_RENDEZVOUS_1, DEFAULT_RENDEZVOUS_2));

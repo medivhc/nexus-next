@@ -1,6 +1,6 @@
-//! 身份与配置加密备份（R286）：v1 单文件容器、Argon2id + AES-256-GCM 与 payload 严格校验。
+//! 身份与配置加密备份（R299）：v1 单文件容器、Argon2id + AES-256-GCM 与 payload 严格校验。
 //! 纯逻辑层：不读时间/随机源/文件系统，salt/nonce 由调用方传入。
-// covers: R286 F286-1 F286-2
+// covers: R299 F299-1 F299-2
 use crate::connection_settings::{
     normalize_relay_candidate, normalize_rendezvous_candidate, ConnectionSettings,
 };

@@ -63,7 +63,7 @@ public class NexusVpnService extends VpnService {
     static final String ACTION_REBUILD = "link.bewith.nexus.REBUILD";
     /** 用户在「选择中继」里换了中继（R180）：用新中继重建核心，VPN 网卡同 REBUILD 一样重建。 */
     static final String ACTION_RELAY = "link.bewith.nexus.RELAY";
-    /** 保存连接设置时随 ACTION_RELAY 带来的新 JSON（R285）。 */
+    /** 保存连接设置时随 ACTION_RELAY 带来的新 JSON（R298）。 */
     static final String EXTRA_CONNECTION_JSON = "connection_json";
     static final String ACTION_POWER_MODE = "link.bewith.nexus.POWER_MODE";
     static final String BYPASS_FILE = "app_bypass.txt";
@@ -108,7 +108,7 @@ public class NexusVpnService extends VpnService {
         return sRunning;
     }
 
-    /** R286：备份导出/导入要求核心与 VPN 完全停止。 */
+    /** R299：备份导出/导入要求核心与 VPN 完全停止。 */
     static boolean backupRuntimeStopped() {
         return getVpnState() == STATE_DISCONNECTED && !sRunning && !nativeRuntimeAlive() && !nativeStopping();
     }

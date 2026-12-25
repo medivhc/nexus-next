@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Android 发布版本派生与 APK 验收（R284）。
+"""Android 发布版本派生与 APK 验收（R297）。
 
 纯逻辑函数可被单测导入；CLI 由 `tools/build-android.sh` 与发布 workflow 调用：
   python3 tools/android_release.py version-info --cargo-toml Cargo.toml
   python3 tools/android_release.py verify-apk --apk ... --build-tools ... \
       --expected-sha256 ... --expected-version-name ... --expected-version-code ...
 """
-# covers: R284 F284-1 F284-2 F284-3
+# covers: R297 F297-1 F297-2 F297-3
 from __future__ import annotations
 
 import argparse

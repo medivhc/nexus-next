@@ -10,7 +10,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-// covers: R286 F286-1 F286-2 F286-5
+// covers: R299 F299-1 F299-2 F299-5
 public final class BackupPayloadTest {
     private static void check(boolean ok, String message) {
         if (!ok) throw new AssertionError(message);

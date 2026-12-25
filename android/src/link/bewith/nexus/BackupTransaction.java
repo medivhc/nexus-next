@@ -28,7 +28,7 @@ import java.util.Set;
 import java.util.TreeMap;
 
 /**
- * 导入事务（R286，纯 JDK）：journal + staging/backup + 原子替换 + 启动恢复。
+ * 导入事务（R299，纯 JDK）：journal + staging/backup + 原子替换 + 启动恢复。
  * 不引用 Android API；Android 适配器通过 BackupPrefs/BackupLabels/BackupHooks 注入。
  */
 final class BackupTransaction {

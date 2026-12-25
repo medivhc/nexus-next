@@ -106,7 +106,7 @@
             android:name=".SecurityOverviewActivity"
             android:exported="false"
             android:label="Agent 审批与 Vault" />
-        <!-- 身份与配置加密备份（R286）：仅从安全设置进入，不导出、不接收外部 Intent 数据。 -->
+        <!-- 身份与配置加密备份（R299）：仅从安全设置进入，不导出、不接收外部 Intent 数据。 -->
         <activity
             android:name=".BackupActivity"
             android:exported="false"

@@ -413,7 +413,7 @@ test("browses a device, reads only its observed flow, and probes on explicit req
     await publisher.getByRole("button", { name: "确认取消发布", exact: true }).click();
     await publisher.getByRole("status").filter({ hasText: "已取消发布 fixture-web" }).waitFor();
     await publisher.getByText("本机暂无可取消发布的 HTTP/TCP 服务。").waitFor();
-    // R287：非法目标主机在预览前被拒绝，不发请求；各类固定文案
+    // R300：非法目标主机在预览前被拒绝，不发请求；各类固定文案
     const publishCount = () => page.evaluate(() => window.testRequests.filter(({ request }) => request?.operation === "local_service_publish").length);
     const beforeInvalid = await publishCount();
     for (const [host, message] of [
@@ -1097,8 +1097,8 @@ test("toggles light/dark theme with persistence and completes D3 safe rule delet
 
 
 
-test("R287 shared publish host vectors and parser match Rust", async () => {
-  // covers: R287 F287-4 F287-5
+test("R300 shared publish host vectors and parser match Rust", async () => {
+  // covers: R300 F300-4 F300-5
   const source = await readFile(new URL("../src/publishHost.ts", import.meta.url), "utf8");
   const compiled = ts.transpileModule(source, {
     compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2020 },
