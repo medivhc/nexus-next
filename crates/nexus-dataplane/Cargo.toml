@@ -11,3 +11,22 @@ license.workspace = true
 [dependencies]
 nexus-mesh-core.workspace = true
 ring = "0.17"
+
+# Lab-only: the current per-worker counters/replay state are not safe across workers or restarts.
+[features]
+insecure-dataplane-lab = []
+
+[[bin]]
+name = "dataplane_bench"
+path = "src/bin/dataplane_bench.rs"
+required-features = ["insecure-dataplane-lab"]
+
+[[test]]
+name = "dataplane_spec"
+path = "tests/dataplane_spec.rs"
+required-features = ["insecure-dataplane-lab"]
+
+[[test]]
+name = "m32_udp_e2e"
+path = "tests/m32_udp_e2e.rs"
+required-features = ["insecure-dataplane-lab"]

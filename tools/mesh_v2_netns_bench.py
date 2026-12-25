@@ -206,14 +206,14 @@ class NetnsBench:
         bin_path = str(self.args.nexus_mesh_bin)
         st_a = self.tmp / "st_a.json"
         st_c = self.tmp / "st_c.json"
-        self.spawn("B", bin_path, "--network", "bench", "--node", "bob", "--listen", "0.0.0.0:34400",
+        self.spawn("B", bin_path, "--insecure-isolated-lab", "--network", "bench", "--node", "bob", "--listen", "0.0.0.0:34400",
                    "--members", "alice,bob,charlie", "--peer", "alice=relay", "--peer", "charlie=relay",
                    "--no-tun", "--public-backbone", "--fec", "auto", name="nx-B")
         time.sleep(0.3)
-        self.spawn("A", bin_path, "--network", "bench", "--node", "alice", "--listen", "0.0.0.0:34400",
+        self.spawn("A", bin_path, "--insecure-isolated-lab", "--network", "bench", "--node", "alice", "--listen", "0.0.0.0:34400",
                    "--members", "alice,bob,charlie", "--peer", f"bob={NET['B']}.2:34400",
                    "--tun", "nm0", "--fec", "auto", "--status-file", str(st_a), name="nx-A")
-        self.spawn("C", bin_path, "--network", "bench", "--node", "charlie", "--listen", "0.0.0.0:34400",
+        self.spawn("C", bin_path, "--insecure-isolated-lab", "--network", "bench", "--node", "charlie", "--listen", "0.0.0.0:34400",
                    "--members", "alice,bob,charlie", "--peer", f"bob={NET['B']}.2:34400",
                    "--tun", "nm0", "--fec", "auto", "--status-file", str(st_c), name="nx-C")
 

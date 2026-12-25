@@ -35,6 +35,12 @@ impl SplitDnsServer {
         pool: Arc<RwLock<DualStackFakeIpPool>>,
         magic_dns: Option<MagicDnsResolver>,
     ) -> io::Result<Self> {
+        if !bind_addr.ip().is_loopback() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "experimental DNS listener requires loopback",
+            ));
+        }
         let socket = Arc::new(UdpSocket::bind(bind_addr).await?);
         let listen_addr = socket.local_addr()?;
         let cfg = Arc::new(cfg);
@@ -139,10 +145,16 @@ async fn forward_udp_dns(
     upstream: SocketAddr,
     timeout: Duration,
 ) -> io::Result<Vec<u8>> {
+    if !upstream.ip().is_loopback() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "experimental DNS upstream requires loopback",
+        ));
+    }
     let bind: SocketAddr = if upstream.is_ipv4() {
-        "0.0.0.0:0".parse().expect("valid v4 bind")
+        "127.0.0.1:0".parse().expect("valid v4 bind")
     } else {
-        "[::]:0".parse().expect("valid v6 bind")
+        "[::1]:0".parse().expect("valid v6 bind")
     };
     let sock = UdpSocket::bind(bind).await?;
     sock.send_to(query, upstream).await?;
@@ -209,4 +221,28 @@ fn build_rcode_response(query: &[u8], tx_id: u16, rcode: u8) -> Vec<u8> {
     out.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT
     out.extend_from_slice(&query[12..q_end]);
     out
+}
+
+#[cfg(test)]
+mod quarantine_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn lab_dns_rejects_public_listener_and_upstream() {
+        for addr in ["0.0.0.0:0", "[::]:0"] {
+            let cfg = SplitDnsConfig {
+                nameservers: Vec::new(),
+                fallback: Vec::new(),
+                nameserver_policy: Default::default(),
+                fake_ip_filter: Vec::new(),
+            };
+            let pool = Arc::new(RwLock::new(DualStackFakeIpPool::new(8)));
+            match SplitDnsServer::bind(addr.parse().unwrap(), cfg, pool, None).await {
+                Err(e) => assert_eq!(e.kind(), io::ErrorKind::PermissionDenied),
+                Ok(_) => panic!("non-loopback listener allowed"),
+            }
+        }
+        let result = forward_udp_dns(&[], "192.0.2.1:53".parse().unwrap(), Duration::from_secs(1)).await;
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    }
 }

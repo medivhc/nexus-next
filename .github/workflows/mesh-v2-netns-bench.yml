@@ -33,7 +33,7 @@ jobs:
           key: mesh-v2-bench
 
       - name: Build release nexus-mesh and nexus-relay
-        run: cargo build --release --locked -p nexus-mesh --bin nexus-mesh --bin nexus-relay
+        run: cargo build --release --locked -p nexus-mesh --features insecure-mesh-lab --bin nexus-mesh --bin nexus-relay
 
       - name: Install EasyTier v2.7.1 baseline binary
         run: |

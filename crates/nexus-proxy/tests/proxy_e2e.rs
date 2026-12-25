@@ -1,6 +1,6 @@
 //! Phase 2 M2.2 单进程原生代理运行时端到端测试（R406–R408）：
 //! - 混合入站（SOCKS5 + HTTP CONNECT）直连与策略分发；
-//! - 原生 Trojan (TLS 1.3)、Shadowsocks AEAD (AES-256-GCM & ChaCha20-Poly1305)、VLESS v0 全协议回环互通（零外部 `clash-rs` 子进程）；
+//! - Direct/VLESS loopback and fail-closed Trojan/Shadowsocks containment;
 //! - 非阻塞健康缓存（过期/离线不阻塞用户连接）；
 //! - Layer 0 `.internal` / `Reject` / R107 fail-closed 严格拦截。
 // covers: R406 F406-1, F406-2
@@ -9,21 +9,17 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nexus_proxy::health::HealthCache;
 use nexus_proxy::listener::NativeProxyEngine;
 use nexus_proxy::outbound::{
-    dial_outbound, trojan_password_hex, OutboundSpec, SsAeadStream, SsCipher, TargetAddr,
+    dial_outbound, OutboundSpec, SsCipher, TargetAddr,
 };
 use nexus_proxy_core::pipeline::{R107HardPolicy, UnifiedPolicyEngine};
 use nexus_proxy_core::rules::{CachedHealth, CompiledRuleEngine};
-use rustls::pki_types::PrivateKeyDer;
-use rustls::ServerConfig;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio_rustls::TlsAcceptor;
 
 async fn spawn_echo_server() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -70,7 +66,7 @@ fn empty_policy(default_action: &str) -> UnifiedPolicyEngine {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn f407_1_native_protocols_trojan_ss_vless_direct_e2e() {
+async fn f407_1_native_protocols_vless_direct_e2e() {
     let echo_addr = spawn_echo_server().await;
     let target = TargetAddr::new(echo_addr.ip().to_string(), echo_addr.port());
 
@@ -83,86 +79,7 @@ async fn f407_1_native_protocols_trojan_ss_vless_direct_e2e() {
         assert_eq!(&buf[..n], b"direct-ok");
     }
 
-    // 2. Native Trojan TLS 1.3 loopback
-    {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let cert = rcgen::generate_simple_self_signed(vec!["trojan.local".to_string()]).unwrap();
-        let cert_der = cert.cert.der().clone();
-        let key_der = PrivateKeyDer::try_from(cert.signing_key.serialize_der()).unwrap();
-        let srv_cfg = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert_der], key_der)
-            .unwrap();
-        let acceptor = TlsAcceptor::from(Arc::new(srv_cfg));
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let trojan_addr = listener.local_addr().unwrap();
-        let expected_hash = trojan_password_hex("secret-pw");
-
-        tokio::spawn(async move {
-            let (tcp, _) = listener.accept().await.unwrap();
-            let mut tls = acceptor.accept(tcp).await.unwrap();
-            let mut hdr = vec![0u8; 58];
-            tls.read_exact(&mut hdr).await.unwrap();
-            assert_eq!(&hdr[..56], expected_hash.as_bytes());
-            assert_eq!(&hdr[56..58], b"\r\n");
-            let mut cmd_atyp = [0u8; 2];
-            tls.read_exact(&mut cmd_atyp).await.unwrap();
-            assert_eq!(cmd_atyp, [0x01, 0x01]);
-            let mut ip_port_crlf = [0u8; 8];
-            tls.read_exact(&mut ip_port_crlf).await.unwrap();
-            let mut up = TcpStream::connect(echo_addr).await.unwrap();
-            let _ = tokio::io::copy_bidirectional(&mut tls, &mut up).await;
-        });
-
-        let mut s = dial_outbound(
-            &OutboundSpec::Trojan {
-                addr: trojan_addr,
-                sni: "trojan.local".to_string(),
-                password: "secret-pw".to_string(),
-                allow_insecure_tls: true,
-            },
-            &target,
-        )
-        .await
-        .unwrap();
-        s.write_all(b"trojan-tls13-ok").await.unwrap();
-        let mut buf = [0u8; 32];
-        let n = s.read(&mut buf).await.unwrap();
-        assert_eq!(&buf[..n], b"trojan-tls13-ok");
-    }
-
-    // 3. Native Shadowsocks AEAD (AES-256-GCM & ChaCha20-Poly1305)
-    for cipher in [SsCipher::Aes256Gcm, SsCipher::ChaCha20Poly1305] {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let ss_addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let (tcp, _) = listener.accept().await.unwrap();
-            let mut ss = SsAeadStream::accept(tcp, cipher, "ss-pw").await.unwrap();
-            // Skip atyp(1) + ipv4(4) + port(2)
-            let mut addr_hdr = [0u8; 7];
-            ss.read_exact(&mut addr_hdr).await.unwrap();
-            assert_eq!(addr_hdr[0], 0x01);
-            let mut up = TcpStream::connect(echo_addr).await.unwrap();
-            let _ = tokio::io::copy_bidirectional(&mut ss, &mut up).await;
-        });
-
-        let mut s = dial_outbound(
-            &OutboundSpec::ShadowsocksAead {
-                addr: ss_addr,
-                cipher,
-                password: "ss-pw".to_string(),
-            },
-            &target,
-        )
-        .await
-        .unwrap();
-        s.write_all(b"ss-aead-ok").await.unwrap();
-        let mut buf = [0u8; 32];
-        let n = s.read(&mut buf).await.unwrap();
-        assert_eq!(&buf[..n], b"ss-aead-ok");
-    }
-
-    // 4. Native VLESS v0
+    // 2. Native VLESS v0
     {
         let uuid = [0x11u8; 16];
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -276,4 +193,35 @@ async fn f407_2_non_blocking_health_cache() {
     );
     let _snap = cache.snapshot().await;
     assert!(t0.elapsed() < Duration::from_millis(50));
+}
+
+#[tokio::test]
+async fn quarantined_outbounds_do_not_connect() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let target = TargetAddr::new("fixture.invalid", 443);
+    for spec in [
+        OutboundSpec::Trojan { addr, sni: "fixture.invalid".into(), password: "test".into(), allow_insecure_tls: true },
+        OutboundSpec::Trojan { addr, sni: "fixture.invalid".into(), password: "test".into(), allow_insecure_tls: false },
+        OutboundSpec::ShadowsocksAead { addr, cipher: SsCipher::Aes256Gcm, password: "test".into() },
+        OutboundSpec::ShadowsocksAead { addr, cipher: SsCipher::ChaCha20Poly1305, password: "test".into() },
+    ] {
+        match dial_outbound(&spec, &target).await {
+            Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::Unsupported),
+            Ok(_) => panic!("quarantined outbound unexpectedly succeeded"),
+        }
+    }
+    assert!(tokio::time::timeout(Duration::from_millis(50), listener.accept()).await.is_err());
+}
+
+#[tokio::test]
+async fn native_listener_rejects_non_loopback_before_bind() {
+    for address in ["0.0.0.0:0", "[::]:0", "192.0.2.1:0", "[2001:db8::1]:0"] {
+        let result = NativeProxyEngine::bind(address.parse().unwrap(), empty_policy("DIRECT"),
+            BTreeMap::new(), vec![], HealthCache::new()).await;
+        match result {
+            Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied),
+            Ok(_) => panic!("non-loopback listener accepted"),
+        }
+    }
 }
