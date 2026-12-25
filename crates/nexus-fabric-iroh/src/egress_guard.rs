@@ -304,10 +304,7 @@ pub fn relay_dial_socket_hook() -> iroh::endpoint::RelayDialSocketHook {
         }
         let protector = global_protector();
         let binder = global_binder();
-        if protector.is_none() && binder.is_none() {
-            return Ok(());
-        }
-        authorize_socket(protector.as_deref(), binder.as_deref(), handle as i32)
+        authorize_socket_for_platform(protector.as_deref(), binder.as_deref(), handle as i32, cfg!(target_os = "android"))
             .map(|_| ())
             .map_err(|e| e.to_string())
     })
@@ -325,6 +322,18 @@ pub fn authorize_socket_observed(
     binder: Option<&dyn NetworkBinder>,
     fd: i32,
 ) -> io::Result<(Option<NetworkHandle>, &'static str)> {
+    authorize_socket_for_platform(protector, binder, fd, cfg!(target_os = "android"))
+}
+
+fn authorize_socket_for_platform(
+    protector: Option<&dyn EgressProtector>,
+    binder: Option<&dyn NetworkBinder>,
+    fd: i32,
+    require_provider: bool,
+) -> io::Result<(Option<NetworkHandle>, &'static str)> {
+    if require_provider && protector.is_none() && binder.is_none() {
+        return Err(egress_blocked("Android socket protection provider unavailable"));
+    }
     let mut handle = None;
     let mut mode = "unknown";
     if let Some(binder) = binder {
@@ -585,6 +594,9 @@ pub async fn resolve_host_addrs(host: &str, port: u16) -> io::Result<(Vec<Socket
         let addrs = res.addrs.iter().map(|ip| SocketAddr::new(*ip, port)).collect();
         return Ok((addrs, res));
     }
+    if cfg!(target_os = "android") {
+        return Err(egress_blocked("Android DNS provider unavailable"));
+    }
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
         .await
         .map_err(|e| io::Error::new(e.kind(), format!("DNS 解析失败：{e}")))?
@@ -763,6 +775,12 @@ mod tests {
         .expect("保护成功应允许拨号");
         assert_eq!(seen.load(Ordering::SeqCst), 42);
         assert!(ok.calls.load(Ordering::SeqCst) > 0);
+    }
+
+    #[test]
+    fn absent_provider_is_denied_on_android_not_desktop() {
+        assert_eq!(authorize_socket_for_platform(None, None, 9, true).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(authorize_socket_for_platform(None, None, 9, false).unwrap(), (None, "unknown"));
     }
 
     // covers: R292 F292-2

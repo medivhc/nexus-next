@@ -666,9 +666,8 @@ pub(crate) struct RelayHealth {
     /// R289：每条候选的下次探测时刻与正在探测标记（防重叠）。
     pub(crate) next_probe: HashMap<RelayUrl, Instant>,
     pub(crate) probing: HashSet<RelayUrl>,
-    /// R289：路径活动证据：疑似黑洞候选与最近一次选中路径 rx 增长。
-    pub(crate) blackhole_evidence: HashSet<RelayUrl>,
-    pub(crate) path_rx: HashMap<RelayUrl, (Instant, u64, u64)>,
+    /// Positive RX evidence only, scoped to a connection and relay. Never use cumulative counters for destructive isolation.
+    pub(crate) path_rx: HashMap<(usize, RelayUrl), u64>,
     pub(crate) last_activity: HashMap<RelayUrl, Instant>,
     /// R289：恢复连续成功计数、最近成功时刻与恢复检查中标记。
     pub(crate) recovery_successes: HashMap<RelayUrl, u32>,
@@ -716,7 +715,6 @@ const RELAY_RECOVERY_INTERVAL: Duration = Duration::from_secs(2);
 /// R292：已连接且有选中路径活动时跳过新建 `/ping` 的活动窗口。
 const RELAY_PATH_ACTIVE_WINDOW: Duration = Duration::from_secs(30);
 /// R289：路径活动无增长多久算疑似黑洞（与 vendor PATH_IDLE_TIMEOUT 一致）。
-const RELAY_PATH_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// R288：一个候选中继在池选择阶段的状态（用于 relay ls / doctor 展示）。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -797,6 +795,11 @@ pub(crate) fn update_probe_ewma(previous: Option<f64>, sample_ms: f64) -> f64 {
 /// 探测间隔：不短于 5s，且不短于该候选当前探测超时，避免长超时期间重叠。
 pub(crate) fn probe_interval(timeout: Duration) -> Duration {
     timeout.max(RELAY_PING_MIN_INTERVAL)
+}
+
+/// A new/reset counter is a baseline, never positive activity or evidence of failure.
+fn fresh_rx(baselines: &mut HashMap<(usize, RelayUrl), u64>, key: (usize, RelayUrl), rx: u64) -> bool {
+    baselines.insert(key, rx).is_some_and(|previous| rx > previous)
 }
 
 /// R292：已连接且 30s 内有选中路径活动证据的候选跳过新建 TCP/TLS `/ping`。
@@ -975,8 +978,8 @@ fn prune_health(h: &mut RelayHealth) {
     h.degraded.retain(|u| candidates.contains(u));
     h.degraded_detail.retain(|u, _| candidates.contains(u));
     h.next_probe.retain(|u, _| candidates.contains(u));
-    h.blackhole_evidence.retain(|u| candidates.contains(u));
-    h.path_rx.retain(|u, _| candidates.contains(u));
+    h.path_rx.retain(|(_, u), _| candidates.contains(u));
+    h.last_activity.retain(|u, _| candidates.contains(u));
     h.recovery_successes.retain(|u, _| candidates.contains(u));
     h.last_recovery_success.retain(|u, _| candidates.contains(u));
     h.probing.retain(|u| candidates.contains(u));
@@ -1138,8 +1141,8 @@ pub(crate) fn quarantine_candidate(
     h.connected_since.remove(url);
     h.flap.remove(url);
     h.degraded.remove(url);
-    h.blackhole_evidence.remove(url);
-    h.path_rx.remove(url);
+    h.path_rx.retain(|(_, u), _| u != url);
+    h.last_activity.remove(url);
     h.recovery_successes.remove(url);
     h.last_recovery_success.remove(url);
     h.inserted.retain(|u| u != url);
@@ -1178,8 +1181,8 @@ pub(crate) fn apply_recovery_result(
         h.flap.remove(url);
         h.failing_since.remove(url);
         h.ping_failures.remove(url);
-        h.blackhole_evidence.remove(url);
-        h.path_rx.remove(url);
+        h.path_rx.retain(|(_, u), _| u != url);
+        h.last_activity.remove(url);
         h.degraded.remove(url);
         h.degraded_detail.remove(url);
         h.next_probe.remove(url);
@@ -1371,7 +1374,7 @@ pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>
             h.pool_path_relays = desired_path.clone();
         }
         let now = Instant::now();
-        // 连接路径活动证据：选中中继路径 rx_bytes 5s 无增长 → 疑似黑洞（只在连接仍 connected 时作为隔离门槛）。
+        // Only a fresh receive delta on the same connection is positive evidence. Silence/cumulative TX cannot prove a blackhole.
         let mut monitored: HashSet<RelayUrl> = desired_pin.iter().cloned().collect();
         for s in &statuses {
             if health.lock().unwrap_or_else(|e| e.into_inner()).is_candidate(s.url()) {
@@ -1380,55 +1383,27 @@ pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>
         }
         {
             let mut h = health.lock().unwrap_or_else(|e| e.into_inner());
-            let mut selected_now: HashSet<RelayUrl> = HashSet::new();
-            let mut rx_seen: Vec<(RelayUrl, u64, u64)> = Vec::new();
-            h.connections.retain(|_, weak| {
+            let mut rx_seen = Vec::new();
+            h.connections.retain(|id, weak| {
                 let Some(conn) = weak.upgrade() else { return false };
                 if conn.close_reason().is_some() {
                     return false;
                 }
                 for path in conn.paths().iter().filter(|p| p.is_selected()) {
                     if let iroh::TransportAddr::Relay(url) = path.remote_addr() {
-                        selected_now.insert(url.clone());
-                        let stats = path.stats();
-                        rx_seen.push((url.clone(), stats.udp_rx.bytes, stats.udp_tx.bytes));
+                        rx_seen.push(((*id, url.clone()), path.stats().udp_rx.bytes));
                     }
                 }
                 true
             });
-            for (url, rx, tx) in rx_seen {
-                match h.path_rx.get(&url).copied() {
-                    Some((_at, prev_rx, _prev_tx)) if rx > prev_rx => {
-                        h.path_rx.insert(url.clone(), (now, rx, tx));
-                        h.last_activity.insert(url.clone(), now);
-                        h.blackhole_evidence.remove(&url);
-                    }
-                    Some((at, prev_rx, _prev_tx)) if tx > 0 => {
-                        // 有发送但 5s 无接收增长：路径疑似黑洞（空闲连接不误判）。
-                        let (base_at, base_rx) = (at, prev_rx);
-                        if now.duration_since(base_at) >= RELAY_PATH_IDLE_TIMEOUT {
-                            h.blackhole_evidence.insert(url.clone());
-                        }
-                        h.path_rx.insert(url.clone(), (base_at, base_rx, tx));
-                    }
-                    Some((at, prev_rx, _)) if !h.blackhole_evidence.contains(&url) => {
-                        // 没有新流量：重置活动基线，不把空闲误当黑洞。
-                        h.path_rx.insert(url.clone(), (now, prev_rx, tx));
-                        let _ = at;
-                    }
-                    Some(_) => {}
-                    None => {
-                        h.path_rx.insert(url.clone(), (now, rx, tx));
-                        h.last_activity.insert(url.clone(), now);
-                        h.blackhole_evidence.remove(&url);
-                    }
+            let mut selected_now = HashSet::new();
+            for (key, rx) in rx_seen {
+                if fresh_rx(&mut h.path_rx, key.clone(), rx) {
+                    h.last_activity.insert(key.1.clone(), now);
                 }
+                selected_now.insert(key);
             }
-            let stale: Vec<RelayUrl> = h.path_rx.keys().filter(|u| !selected_now.contains(*u)).cloned().collect();
-            for url in stale {
-                // 保留疑似黑洞标签直到该中继恢复/被隔离清除，避免切走后因陈旧低 RTT 又切回黑洞路径。
-                h.path_rx.remove(&url);
-            }
+            h.path_rx.retain(|key, _| selected_now.contains(key));
             monitored.retain(|url| h.is_candidate(url) && !h.quarantined.contains_key(url));
             prune_health(&mut h);
         }
@@ -1448,7 +1423,8 @@ pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>
                     .iter()
                     .filter(|u| *u != url && !h.quarantined.contains_key(*u))
                     .count();
-                let blackhole = h.blackhole_evidence.contains(url);
+                // No authenticated request/response evidence for blackhole isolation yet.
+                let blackhole = false;
                 let verdict = evaluate_relay(
                     &mut h,
                     url,
@@ -1543,7 +1519,6 @@ pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>
         let assist = {
             let h = health.lock().unwrap_or_else(|e| e.into_inner());
             let mut failed: HashSet<RelayUrl> = h.quarantined.keys().cloned().collect();
-            failed.extend(h.blackhole_evidence.iter().cloned());
             for s in &statuses {
                 if h.is_candidate(s.url()) && !s.is_connected() && s.last_error().is_some() {
                     failed.insert(s.url().clone());
@@ -2185,6 +2160,14 @@ mod pool_selection_tests {
     // covers: R292 F292-4
     #[test]
     fn active_path_activity_skips_new_ping_until_idle() {
+        let url: RelayUrl = "https://relay.example/".parse().unwrap();
+        let mut baselines = HashMap::new();
+        assert!(!fresh_rx(&mut baselines, (1, url.clone()), 1000));
+        assert!(!fresh_rx(&mut baselines, (1, url.clone()), 1000)); // idle
+        assert!(!fresh_rx(&mut baselines, (2, url.clone()), 9000)); // other peer
+        assert!(!fresh_rx(&mut baselines, (1, url.clone()), 1)); // reset
+        assert!(fresh_rx(&mut baselines, (1, url.clone()), 2));
+        assert!(!fresh_rx(&mut baselines, (2, url.clone()), 9000));
         let now = Instant::now();
         assert!(skip_probe_while_active(true, Some(now - Duration::from_secs(29)), now));
         assert!(skip_probe_while_active(true, Some(now), now));
