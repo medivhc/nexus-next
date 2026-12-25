@@ -1070,7 +1070,13 @@ async fn route_and_send_l3(
             if let Some(sess) = g.session.as_mut() {
                 if let Ok(pkt) = sess.seal_packet(FrameType::DataL3, 0, Some(hop), raw_ip) {
                     let _ = FLAG_REDUNDANT_DUP;
-                    let copies = if loss >= 0.03 { 3 } else { 2 };
+                    let copies = if loss >= 0.08 {
+                        4
+                    } else if loss >= 0.03 {
+                        3
+                    } else {
+                        2
+                    };
                     for _ in 0..copies {
                         out.push(pkt.clone());
                     }
