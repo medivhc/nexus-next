@@ -70,6 +70,18 @@ step "L3 新旧混跑（自检）"     python3 tools/compat_check.py --old-bin t
 step "L3 满载测量"             $SUDO python3 tools/sched_bench.py --only-scheduled --attempts 3
 step "编译测试用中继"           cargo build --quiet -p nexus-fabric-iroh --example local_relay
 step "L3 多路径"               $SUDO python3 tools/multipath_check.py
+# Exercise the Python primitive and actual private Rust HTTP collector under
+# the same isolated two-veth topology; build the test binary without sudo.
+if [ "$(uname -s)" = Linux ] && { [ "$(id -u)" = 0 ] || [ -n "$SUDO" ]; }; then
+  step "HTTP 显式网卡绑定实验" $SUDO python3 tools/drive_http_bound_paths.py
+  cat /tmp/nexus-ci.log
+  step "HTTP Rust 测试程序构建" cargo test --locked -p nexus-cli --lib --no-run --message-format=json
+  NX_HTTP_TEST_BIN=$(python3 -c 'import json,sys; rows=[json.loads(x) for x in sys.stdin if x.startswith("{")]; hits=[r["executable"] for r in rows if r.get("reason")=="compiler-artifact" and r.get("executable") and r.get("target",{}).get("name")=="nexus_cli" and r.get("profile",{}).get("test")]; assert len(hits)==1,hits; print(hits[0])' </tmp/nexus-ci.log)
+  step "Rust HTTP 显式网卡绑定实验" $SUDO python3 tools/drive_http_bound_paths.py --rust-bin "$NX_HTTP_TEST_BIN"
+  cat /tmp/nexus-ci.log
+else
+  echo "跳过 HTTP 显式网卡绑定实验：需要 Linux root/CAP_NET_ADMIN（未验证）"
+fi
 # 有延迟的链路（需要 netem，GitHub 的 runner 上有；没有时跳过）。
 step "L3 多路径（延迟）"       $SUDO python3 tools/multipath_check.py --delay-ms 20 --only failover,redundancy,relay,bulk
 echo "全部通过"

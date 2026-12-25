@@ -406,6 +406,21 @@ async fn delivery_http1<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin 
 
 #[cfg(target_os = "linux")]
 async fn http(locator: &str, size: u64, progress: Option<&tokio::sync::watch::Sender<usize>>) -> Result<Vec<u8>, String> {
+    http_with_connector(locator, size, progress, |host, port| async move {
+        tokio::net::TcpStream::connect((host.as_str(), port)).await.map_err(|e| e.to_string())
+    }).await
+}
+
+// Keep request construction, TLS name and body handling identical. The
+// injectable connector is private; no user-facing path policy exists yet.
+#[cfg(target_os = "linux")]
+async fn http_with_connector<F, Fut>(
+    locator: &str, size: u64, progress: Option<&tokio::sync::watch::Sender<usize>>, connect: F,
+) -> Result<Vec<u8>, String>
+where
+    F: FnOnce(String, u16) -> Fut,
+    Fut: std::future::Future<Output = Result<tokio::net::TcpStream, String>>,
+{
     use http_body_util::Full;
     use hyper::{body::Bytes, header, Request};
     use crate::proxy_engine::webpki_tls_config;
@@ -427,7 +442,7 @@ async fn http(locator: &str, size: u64, progress: Option<&tokio::sync::watch::Se
     };
     let request = Request::get(target).header(header::HOST, authority).body(Full::new(Bytes::new())).map_err(|e| e.to_string())?;
     let host = host.trim_matches(['[', ']']);
-    let stream = tokio::net::TcpStream::connect((host, port)).await.map_err(|e| e.to_string())?;
+    let stream = connect(host.to_owned(), port).await?;
     if scheme == "https" {
         let name = rustls_pki_types::ServerName::try_from(host.to_owned()).map_err(|e| e.to_string())?;
         let tls = tokio_rustls::TlsConnector::from(Arc::new(webpki_tls_config()?))
@@ -862,6 +877,99 @@ pub(super) async fn private_download<C: Ctl>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Test-only numeric endpoint and trusted interface allowlist. No public
+    // setting, DNS resolution, fallback or global transport changes.
+    #[cfg(target_os = "linux")]
+    async fn bound_http_test_connect(
+        host: String, port: u16, iface: &str, endpoint: std::net::SocketAddr,
+        allowed: &[(&str, std::net::SocketAddr)],
+    ) -> Result<tokio::net::TcpStream, String> {
+        use std::os::fd::AsRawFd;
+        if !allowed.contains(&(iface, endpoint)) ||
+            host.parse::<std::net::IpAddr>().ok() != Some(endpoint.ip()) || port != endpoint.port() {
+            return Err("test path not allowed".into());
+        }
+        let device = std::ffi::CString::new(iface).map_err(|e| e.to_string())?;
+        if iface.is_empty() || device.as_bytes_with_nul().len() > libc::IFNAMSIZ {
+            return Err("invalid test interface name".into());
+        }
+        let sock = if endpoint.is_ipv4() { tokio::net::TcpSocket::new_v4() }
+                   else { tokio::net::TcpSocket::new_v6() }.map_err(|e| e.to_string())?;
+        let fd = sock.as_raw_fd();
+        // SAFETY: fd belongs to the live socket; pointers refer to initialized
+        // input storage and a writable fixed-size output buffer respectively.
+        let rc = unsafe {
+            libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_BINDTODEVICE,
+                device.as_ptr().cast(), device.as_bytes_with_nul().len() as libc::socklen_t)
+        };
+        if rc != 0 { return Err(format!("bind failed: {}", std::io::Error::last_os_error())); }
+        let mut actual = [0u8; libc::IFNAMSIZ];
+        let mut len = actual.len() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_BINDTODEVICE,
+                actual.as_mut_ptr().cast(), &mut len)
+        };
+        if rc != 0 { return Err(format!("bind readback failed: {}", std::io::Error::last_os_error())); }
+        if actual.get(..len as usize) != Some(device.as_bytes_with_nul()) {
+            return Err("test interface bind readback differs".into());
+        }
+        tokio::time::timeout(Duration::from_secs(4), sock.connect(endpoint)).await
+            .map_err(|e| e.to_string())?.map_err(|e| e.to_string())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires the isolated root-owned two-veth namespace fixture"]
+    async fn bound_http_namespace_fixture() {
+        let mode = std::env::var("NEXUS_HTTP_BOUND_CASE").unwrap();
+        let expected = std::fs::read(std::env::var_os("NEXUS_HTTP_BOUND_EXPECTED").unwrap()).unwrap();
+        assert_eq!(expected.len(), 256 * 1024);
+        let file = File { content: identity(&expected), size: expected.len() as u64, exec: false };
+        let a = ("nx-a", "192.0.2.2:18881".parse::<std::net::SocketAddr>().unwrap());
+        let b = ("nx-b", "198.51.100.2:18881".parse::<std::net::SocketAddr>().unwrap());
+        let both = [a, b];
+        let size = file.size;
+        let run = |(iface, endpoint): (&'static str, std::net::SocketAddr)| {
+            async move {
+                let locator = format!("http://{endpoint}/content");
+                http_with_connector(&locator, size, None, |host, port| async move {
+                    bound_http_test_connect(host, port, iface, endpoint, &both).await
+                }).await
+            }
+        };
+        match mode.as_str() {
+            "a" => {
+                let result = run(a).await.unwrap();
+                assert!(matches(&result, &file) && result == expected);
+            }
+            "b" => {
+                let result = run(b).await.unwrap();
+                assert!(matches(&result, &file) && result == expected);
+            }
+            "parallel" => {
+                let (left, right) = tokio::join!(run(a), run(b));
+                assert!(matches(&left.unwrap(), &file));
+                assert!(matches(&right.unwrap(), &file));
+            }
+            "deny" => {
+                let locator = format!("http://{}/content", b.1);
+                let denied = http_with_connector(&locator, file.size, None, |host, port| async move {
+                    bound_http_test_connect(host, port, b.0, b.1, &[a]).await
+                }).await.unwrap_err();
+                assert_eq!(denied, "test path not allowed");
+                let absent = ("nx-missing", a.1);
+                let locator = format!("http://{}/content", a.1);
+                let allowed = [absent];
+                let err = http_with_connector(&locator, file.size, None, |host, port|
+                    bound_http_test_connect(host, port, absent.0, absent.1, &allowed)).await.unwrap_err();
+                assert!(err.starts_with("bind failed: "), "{err}");
+                println!("Expected missing interface: {err}");
+            }
+            _ => panic!("unknown test mode"),
+        }
+        println!("PASS Rust HTTP bound connector {mode}");
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
