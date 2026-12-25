@@ -1,8 +1,10 @@
-//! Noise_IKpsk2 1-RTT 握手、Ed25519 零信任成员凭证校验与会话数据面（R401 / F401-1, F401-2）。
+//! 类 `Noise_IKpsk2` 1-RTT 握手（Nexus 自定义 BLAKE3 变体）、Ed25519 零信任成员凭证校验与会话数据面（R401 / F401-1, F401-2）。
 //!
 //! 关键设计：
 //! - 静态 X25519 密钥由节点 Ed25519 种子域分隔派生，并在握手载荷中携带根公钥签署的 `MembershipProof`；
 //! - 任何未授权、已过期、低于撤销纪元或签名篡改的节点在握手阶段即 fail-closed 拒绝；
+//! - **密码学说明**：当前 KDF 为 Nexus 自定义 `BLAKE3` 变体（并非标准 `Noise_IKpsk2` 规范字节级等价实现），
+//!   `derive_network_psk(network_id)` 仅作为公开网络域分隔绑定值而非保密预共享密钥（机密性由 X25519 静态+临时 DH 与 `MembershipProof` 签名共同保证）；
 //! - 所有临时熵字节与当前时间戳（毫秒）由调用方显式传入，零系统时钟/零 RNG，100% 确定性；
 //! - `SessionKeys` 与 `StaticKeypair` 均实现 `ZeroizeOnDrop`。
 

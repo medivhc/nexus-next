@@ -31,7 +31,7 @@ use tokio::sync::{watch, Mutex, RwLock};
 use crate::control::{check_lsa_seq_safe, sign_lsa, verify_lsa_signature, ControlEnvelope};
 use crate::engine::now_ms;
 use crate::fec_wire::{FecWireReceiver, FecWireSender};
-use crate::l3::{parse_l3_packet, L3PacketMeta, DEFAULT_HOP_TTL};
+use crate::l3::{check_subnet_acl_fail_closed, parse_l3_packet, L3PacketMeta, DEFAULT_HOP_TTL};
 use crate::relay::{decode_relay_packet, encode_forward, encode_signed_register_now, RelayPacket};
 use crate::tun_device::L3TunInterface;
 use crate::udp::bind_udp_socket;
@@ -986,33 +986,11 @@ async fn handle_inbound_l3(
             return;
         }
     }
-    // 交付本地 TUN 前强制核验：非网内虚拟 IP 目标（如代理子网）必须经过 fail-closed 源节点 ACL 检查，
+    // 交付本地 TUN 前强制核验：非网内虚拟 IP 目标（如代理子网）必须经过统一 fail-closed 源节点 ACL 检查，
     // 防止任意已入网节点伪造指向网关的 HopHeader 或 hop=None 绕过子网 ACL。
-    let Some(meta) = parse_l3_packet(raw_ip) else {
+    let rt = st.routing.read().await.clone();
+    if !check_subnet_acl_fail_closed(&st.ipam, &rt, raw_ip, from_peer) {
         return;
-    };
-    let is_local_mesh_dst = match meta {
-        L3PacketMeta::Ipv4 { dst, .. } => st.ipam.lookup_v4(dst) == Some(st.keypair.node_id()),
-        L3PacketMeta::Ipv6 { dst, .. } => st.ipam.lookup_v6(dst) == Some(st.keypair.node_id()),
-    };
-    if !is_local_mesh_dst {
-        match meta {
-            L3PacketMeta::Ipv4 { src, dst, .. } => {
-                // 校验源节点 ACL：若包内源 IP 属于已知节点，且被子网 ACL 拒绝，则立即 fail-closed 丢弃。
-                let effective_src = st.ipam.lookup_v4(src).unwrap_or(from_peer);
-                let rt = st.routing.read().await.clone();
-                if !matches!(
-                    rt.lookup_subnet(dst.0, &effective_src),
-                    SubnetRouteDecision::Forward { .. }
-                ) || !matches!(
-                    rt.lookup_subnet(dst.0, &from_peer),
-                    SubnetRouteDecision::Forward { .. }
-                ) {
-                    return;
-                }
-            }
-            L3PacketMeta::Ipv6 { .. } => return,
-        }
     }
     st.metrics.rx_l3.fetch_add(1, Ordering::Relaxed);
     let _ = st.tun.write_packet(raw_ip).await;
@@ -1034,23 +1012,9 @@ async fn route_and_send_l3(
             return Ok(());
         };
         let rt = st.routing.read().await.clone();
-        // 对非网内虚拟地址的转发包同样执行 fail-closed 子网 ACL 校验。
-        if let L3PacketMeta::Ipv4 {
-            src, dst: ip_dst, ..
-        } = meta
-        {
-            if st.ipam.lookup_v4(ip_dst).is_none() {
-                let effective_src = st.ipam.lookup_v4(src).unwrap_or(src_node);
-                if !matches!(
-                    rt.lookup_subnet(ip_dst.0, &effective_src),
-                    SubnetRouteDecision::Forward { .. }
-                ) || !matches!(
-                    rt.lookup_subnet(ip_dst.0, &src_node),
-                    SubnetRouteDecision::Forward { .. }
-                ) {
-                    return Ok(());
-                }
-            }
+        // 对非网内虚拟地址的转发包统一调用共享 fail-closed 子网 ACL 门禁。
+        if !check_subnet_acl_fail_closed(&st.ipam, &rt, raw_ip, src_node) {
+            return Ok(());
         }
         let nh = rt.next_hop_for(&dst).map(|r| r.next_hop).unwrap_or(dst);
         (dst, nh)

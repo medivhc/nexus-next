@@ -20,7 +20,7 @@ use tokio::sync::{mpsc, RwLock};
 use crate::tcp_tls::{accept_tcp_tls, read_length_prefixed, write_length_prefixed};
 use crate::tls::{generate_ephemeral_cert, make_server_config, ALPN_HTTP11, ALPN_TLS};
 use crate::udp::bind_udp_socket;
-use crate::wss::{accept_wss_upgrade, read_ws_binary, write_ws_binary};
+use crate::wss::{accept_wss_upgrade, read_ws_binary_checked, write_ws_binary};
 
 pub const RELAY_MAGIC: [u8; 2] = *b"NR";
 pub const OP_REGISTER: u8 = 1;
@@ -329,7 +329,7 @@ async fn serve_stream_peer(
             }
             maybe_in = async {
                 if is_wss {
-                    read_ws_binary(&mut stream).await
+                    read_ws_binary_checked(&mut stream, Some(true)).await
                 } else {
                     read_length_prefixed(&mut stream).await
                 }

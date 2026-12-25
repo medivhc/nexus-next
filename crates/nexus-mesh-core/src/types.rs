@@ -64,7 +64,7 @@ pub struct HardwareCaps {
 }
 
 /// 按双方硬件与策略能力确定性协商密码套件：
-/// 1. 仅当双方均显式允许 `allow_plaintext_intra_vpc` 时才启用 `PlaintextIntraVpc`；
+/// 1. 仅当双方均显式允许 `allow_plaintext_intra_vpc` 时才启用 `PlaintextIntraVpc`（调用方必须仅在受信任直连 LAN/VPC 链路启用）；
 /// 2. 否则双方均有 AES 硬件指令时选 `Aes256Gcm`；
 /// 3. 否则回退 `ChaCha20Poly1305`。
 pub fn negotiate_cipher(local: HardwareCaps, remote: HardwareCaps) -> CipherSuite {
@@ -74,6 +74,17 @@ pub fn negotiate_cipher(local: HardwareCaps, remote: HardwareCaps) -> CipherSuit
         CipherSuite::Aes256Gcm
     } else {
         CipherSuite::ChaCha20Poly1305
+    }
+}
+
+/// 会话迁移到新传输链路时的强制加密升级保护：
+/// 若迁移目标为 `Relay443` / `Wss443` / `TcpTls` / `QuicDatagram`，禁止继续使用 `PlaintextIntraVpc`，
+/// 自动升级为恒定时间 AEAD（`ChaCha20Poly1305`）。
+pub fn cipher_for_migrated_link(current: CipherSuite, target: TransportKind) -> CipherSuite {
+    if current == CipherSuite::PlaintextIntraVpc && !matches!(target, TransportKind::RawUdp) {
+        CipherSuite::ChaCha20Poly1305
+    } else {
+        current
     }
 }
 

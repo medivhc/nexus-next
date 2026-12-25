@@ -251,3 +251,34 @@ impl L3Router {
         Ok(L3Dispatch::DroppedNoRoute)
     }
 }
+
+/// 统一 fail-closed 子网 ACL 校验（供 `L3Router` 与 `MeshDaemon` 共享同一套门禁逻辑）：
+/// - 若目的地址是网内节点虚拟 IP，返回 `true`（不走子网 ACL）；
+/// - 若目的地址是外部 IPv4（如 `--proxy-subnet`），要求数据包声明的源节点与实际上一跳 `from_peer` 均被路由表 ACL 明确放行；
+/// - 非法报文或非 IPv4 外部目的地址一律 fail-closed 返回 `false`。
+pub fn check_subnet_acl_fail_closed(
+    ipam: &nexus_mesh_core::ipam::VirtualIpAllocator,
+    routing: &nexus_mesh_core::ospf::RoutingTable,
+    raw_ip: &[u8],
+    from_peer: NodeId,
+) -> bool {
+    let Some(meta) = parse_l3_packet(raw_ip) else {
+        return false;
+    };
+    match meta {
+        L3PacketMeta::Ipv4 { src, dst, .. } => {
+            if ipam.lookup_v4(dst).is_some() {
+                return true;
+            }
+            let effective_src = ipam.lookup_v4(src).unwrap_or(from_peer);
+            matches!(
+                routing.lookup_subnet(dst.0, &effective_src),
+                SubnetRouteDecision::Forward { .. }
+            ) && matches!(
+                routing.lookup_subnet(dst.0, &from_peer),
+                SubnetRouteDecision::Forward { .. }
+            )
+        }
+        L3PacketMeta::Ipv6 { dst, .. } => ipam.lookup_v6(dst).is_some(),
+    }
+}
