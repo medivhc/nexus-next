@@ -1,0 +1,199 @@
+//! TestSystem tests of the experimental authority store; no live serving path.
+use super::*;
+use crate::task_authority_store::{AuthorityStore, StoreError, KEY_AUTHORITY, MAX_SNAPSHOT_BYTES};
+use nexus_core_proto::job::JobStatus;
+use nexus_core_proto::task_authority::{Grant, Receipt, Fence, View};
+use std::collections::BTreeSet;
+
+const A: NodeId = NodeId([1; 32]);
+const S: NodeId = NodeId([2; 32]);
+const T: NodeId = NodeId([3; 32]);
+const X: NodeId = NodeId([4; 32]);
+
+fn grant() -> Grant {
+    Grant { submitter: S, target: T, capability: "echo".into() }
+}
+
+fn view<'a>(members: &'a BTreeSet<NodeId>, grants: &'a BTreeSet<Grant>, version: u64) -> View<'a> {
+    View { root: PublicKey([9; 32]), authority: A, members, grants,
+        policy_revision: 1, roster_version: version, roster_digest: [version as u8; 32] }
+}
+
+fn submit(store: &mut AuthorityStore, sys: &TestSystem, v: &View<'_>, id: &str, now: Timestamp)
+    -> Result<Receipt, StoreError> {
+    store.apply(sys, v, now, |s|
+        s.submit(v, S, T, "echo".into(), b"payload".to_vec(), "key".into(), id.into(), 0, now))
+}
+
+// covers: R261
+#[test]
+fn restart_preserves_receipt_and_fenced_claim_without_direct_store_touch() {
+    let sys = TestSystem(Rc::new(TestState::default()));
+    sys.store_put("jobs-v1", b"legacy sentinel").unwrap();
+    let members = BTreeSet::from([A, S, T, X]);
+    let grants = BTreeSet::from([grant()]);
+    let v = view(&members, &grants, 1);
+    assert!(matches!(AuthorityStore::open(&sys, &v, Timestamp(0)), Err(StoreError::Missing)));
+    let mut store = AuthorityStore::create(&sys, &v).unwrap();
+    let accepted = submit(&mut store, &sys, &v, "job", Timestamp(1)).unwrap();
+    assert_eq!(accepted.job.status, JobStatus::Queued);
+    drop(store);
+    let mut store = AuthorityStore::open(&sys, &v, Timestamp(2)).unwrap();
+    assert_eq!(submit(&mut store, &sys, &v, "other", Timestamp(2)).unwrap(), accepted);
+    let claimed = store.apply(&sys, &v, Timestamp(3), |s|
+        s.claim(&v, T, "job", "worker".into(), [7; 32], Timestamp(3), 1000)).unwrap();
+    drop(store);
+    let mut store = AuthorityStore::open(&sys, &v, Timestamp(4)).unwrap();
+    let bad = Fence { job_id: "job", worker: "worker", attempt: 1, token: [8; 32] };
+    assert!(matches!(store.apply(&sys, &v, Timestamp(4), |s|
+        s.complete(&v, T, &bad, b"bad".to_vec(), Timestamp(4))), Err(StoreError::Rejected(_))));
+    let good = Fence { token: claimed.token, ..bad };
+    store.apply(&sys, &v, Timestamp(5), |s|
+        s.complete(&v, T, &good, b"ok".to_vec(), Timestamp(5))).unwrap();
+    drop(store);
+    let mut store = AuthorityStore::open(&sys, &v, Timestamp(6)).unwrap();
+    let receipt = store.apply(&sys, &v, Timestamp(6), |s| s.status(&v, S, "job", Timestamp(6))).unwrap();
+    assert_eq!(receipt.job.result, Some(b"ok".to_vec()));
+    assert_eq!(sys.store_get("jobs-v1").unwrap(), Some(b"legacy sentinel".to_vec()));
+}
+
+// covers: R261
+#[test]
+fn ambiguous_submit_and_claim_failures_poison_until_reopen() {
+    let members = BTreeSet::from([A, S, T]);
+    let grants = BTreeSet::from([grant()]);
+    let v = view(&members, &grants, 1);
+    for mode in [1, 2] {
+        let sys = TestSystem(Rc::new(TestState::default()));
+        let mut store = AuthorityStore::create(&sys, &v).unwrap();
+        sys.0.fail_authority_write.set(mode);
+        assert_eq!(submit(&mut store, &sys, &v, "first", Timestamp(1)), Err(StoreError::WriteUncertain));
+        sys.0.fail_authority_write.set(0);
+        assert_eq!(submit(&mut store, &sys, &v, "retry", Timestamp(2)), Err(StoreError::WriteUncertain));
+        drop(store);
+        let mut store = AuthorityStore::open(&sys, &v, Timestamp(2)).unwrap();
+        let retry = submit(&mut store, &sys, &v, "retry", Timestamp(2)).unwrap();
+        assert_eq!(retry.job.id, if mode == 1 { "retry" } else { "first" });
+        sys.0.fail_authority_write.set(mode);
+        assert!(matches!(store.apply(&sys, &v, Timestamp(3), |s|
+            s.claim(&v, T, &retry.job.id, "worker".into(), [7; 32], Timestamp(3), 1000)),
+            Err(StoreError::WriteUncertain)));
+        sys.0.fail_authority_write.set(0);
+        assert!(matches!(store.apply(&sys, &v, Timestamp(4), |s|
+            s.status(&v, S, &retry.job.id, Timestamp(4))), Err(StoreError::WriteUncertain)));
+        drop(store);
+        let mut store = AuthorityStore::open(&sys, &v, Timestamp(1003)).unwrap();
+        let receipt = store.apply(&sys, &v, Timestamp(1003), |s|
+            s.status(&v, S, &retry.job.id, Timestamp(1003))).unwrap();
+        if mode == 1 {
+            assert_eq!(receipt.job.status, JobStatus::Queued);
+            assert_eq!(receipt.job.attempts, 0);
+        } else {
+            assert_eq!(receipt.job.status, JobStatus::Failed);
+            assert_eq!(receipt.job.attempts, 1);
+            assert_eq!(receipt.job.error.unwrap().code, "outcome_unknown");
+            assert!(matches!(store.apply(&sys, &v, Timestamp(1004), |s|
+                s.claim(&v, T, &retry.job.id, "worker".into(), [8; 32], Timestamp(1004), 1000)),
+                Err(StoreError::Rejected(_))));
+        }
+    }
+}
+
+// covers: R261
+#[test]
+fn rejected_operation_persists_verified_revocation_and_prevents_old_roster() {
+    let sys = TestSystem(Rc::new(TestState::default()));
+    let members = BTreeSet::from([A, S, T]);
+    let revoked = BTreeSet::from([A, S]);
+    let grants = BTreeSet::from([grant()]);
+    let v = view(&members, &grants, 1);
+    let newer = view(&revoked, &grants, 2);
+    let mut store = AuthorityStore::create(&sys, &v).unwrap();
+    submit(&mut store, &sys, &v, "job", Timestamp(1)).unwrap();
+    assert!(matches!(store.apply(&sys, &newer, Timestamp(2), |s|
+        s.claim(&newer, T, "job", "worker".into(), [7; 32], Timestamp(2), 1000)),
+        Err(StoreError::Rejected(_))));
+    drop(store);
+    assert!(matches!(AuthorityStore::open(&sys, &v, Timestamp(3)), Err(StoreError::Rejected(_))));
+    let mut store = AuthorityStore::open(&sys, &newer, Timestamp(3)).unwrap();
+    let receipt = store.apply(&sys, &newer, Timestamp(3), |s| s.status(&newer, S, "job", Timestamp(3))).unwrap();
+    assert_eq!(receipt.job.attempts, 0);
+    assert_eq!(receipt.job.error.unwrap().code, "grant_unverified");
+}
+
+// covers: R261
+#[test]
+fn malformed_oversized_or_wrong_identity_never_reinitialize() {
+    let sys = TestSystem(Rc::new(TestState::default()));
+    let members = BTreeSet::from([A, S, T]);
+    let grants = BTreeSet::from([grant()]);
+    let v = view(&members, &grants, 1);
+    assert!(matches!(AuthorityStore::decode(&vec![0; MAX_SNAPSHOT_BYTES + 1], &v), Err(StoreError::TooLarge)));
+    sys.store_put(KEY_AUTHORITY, b"not postcard").unwrap();
+    assert!(matches!(AuthorityStore::open(&sys, &v, Timestamp(0)), Err(StoreError::InvalidSnapshot)));
+    assert!(matches!(AuthorityStore::create(&sys, &v), Err(StoreError::AlreadyExists)));
+    assert_eq!(sys.store_get(KEY_AUTHORITY).unwrap(), Some(b"not postcard".to_vec()));
+    sys.0.store.borrow_mut().remove(KEY_AUTHORITY);
+    AuthorityStore::create(&sys, &v).unwrap();
+    let wrong = View { root: PublicKey([8; 32]), ..view(&members, &grants, 1) };
+    assert!(matches!(AuthorityStore::open(&sys, &wrong, Timestamp(0)), Err(StoreError::InvalidSnapshot)));
+    let mut trailing = sys.store_get(KEY_AUTHORITY).unwrap().unwrap();
+    trailing.push(0);
+    assert!(matches!(AuthorityStore::decode(&trailing, &v), Err(StoreError::InvalidSnapshot)));
+}
+
+// covers: R261
+#[test]
+fn typed_owner_uses_signed_roster_and_local_policy_not_reachability() {
+    use crate::task_authority::{AuthorityError, AuthorityPolicy, AuthorityService, OpenMode, OwnerReply, OwnerRequest};
+    use nexus_core_proto::roster::{Device, DeviceRole, Roster};
+    let sys = TestSystem(Rc::new(TestState::default()));
+    let root = SecretKey::from_seed([19; 32]);
+    let make_roster = |version, devices: Vec<NodeId>| Roster {
+        root: root.public(), version, devices: devices.into_iter().enumerate().map(|(i, node_id)| Device {
+            node_id, name: format!("node-{i}"), role: DeviceRole::Admin, added_at: Timestamp(0),
+        }).collect(), revoked_agents: vec![], web_keys: vec![], anchor: None,
+    }.sign(&root);
+    let signed = make_roster(1, vec![A, S, T, X]);
+    let policy = || AuthorityPolicy { root: root.public(), authority: A, revision: 1,
+        grants: BTreeSet::from([grant()]) };
+    let submit = || OwnerRequest::Submit { target: T, capability: "echo".into(),
+        input: b"payload".to_vec(), key: "key".into(), ttl_ms: 0 };
+    let mut service = AuthorityService::open(&sys, policy(), root.public(), A, &signed, OpenMode::Initialize).unwrap();
+    let web = Principal::Web { session: WebSession {
+        credential_id: vec![1], browser: S, label: "browser".into(), issuer: A,
+        issued_at: Timestamp(0), not_after: Timestamp(1000),
+    }.sign(&root) };
+    assert_eq!(service.owner(&sys, root.public(), A, &signed, S, &web, submit()),
+        Err(AuthorityError::Denied));
+    // Roster member X is an administrator, but does not have this exact task grant.
+    assert_eq!(service.owner(&sys, root.public(), A, &signed, X, &Principal::Device, submit()),
+        Err(AuthorityError::Rejected));
+    assert_eq!(service.owner(&sys, PublicKey([0; 32]), A, &signed, S, &Principal::Device, submit()),
+        Err(AuthorityError::Denied));
+    sys.0.fail_authority_write.set(2);
+    assert_eq!(service.owner(&sys, root.public(), A, &signed, S, &Principal::Device, submit()),
+        Err(AuthorityError::WriteUncertain));
+    sys.0.fail_authority_write.set(0);
+    assert_eq!(service.owner(&sys, root.public(), A, &signed, S, &Principal::Device, submit()),
+        Err(AuthorityError::WriteUncertain));
+    drop(service);
+    let mut service = AuthorityService::open(&sys, policy(), root.public(), A, &signed, OpenMode::Resume).unwrap();
+    let OwnerReply::Receipt(receipt) = service.owner(&sys, root.public(), A, &signed, S, &Principal::Device, submit()).unwrap() else {
+        panic!("expected receipt")
+    };
+    assert_eq!(receipt.job.status, JobStatus::Queued);
+    assert_eq!(receipt.target, T);
+    let status = || OwnerRequest::Status { id: receipt.job.id.clone() };
+    assert_eq!(service.owner(&sys, root.public(), A, &signed, S, &Principal::Device, status()),
+        Ok(OwnerReply::Receipt(receipt.clone())));
+    assert_eq!(service.owner(&sys, root.public(), A, &signed, X, &Principal::Device, status()),
+        Err(AuthorityError::Rejected));
+    let revoked = make_roster(2, vec![A, S, X]);
+    let OwnerReply::Receipt(rejected) = service.owner(&sys, root.public(), A, &revoked, S, &Principal::Device, status()).unwrap() else {
+        panic!("expected receipt")
+    };
+    assert_eq!(rejected.job.error.unwrap().code, "grant_unverified");
+    assert_eq!(service.owner(&sys, root.public(), A, &signed, S, &Principal::Device, status()),
+        Err(AuthorityError::Rejected));
+}

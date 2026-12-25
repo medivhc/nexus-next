@@ -351,7 +351,18 @@ def check_delegated_enrollment(stack, args, work, device, r_url, disc_url, admin
     if args.delegated_approval:
         open_delegated_inbox()
         print("通过  Android 选择签发设备并通过真实委托收件箱读取待审申请")
-        device.wait_tap_scrolling("在手机收件箱核对并批准", lambda v: v == "核对并批准", timeout=30)
+        try:
+            device.wait_tap_scrolling("在手机收件箱核对并批准", lambda v: v == "核对并批准", timeout=30)
+        except RuntimeError:
+            tokens = device.ui_values()
+            print("委托收件箱超时诊断:", {
+                "panel_visible": "受委托审批普通设备" in tokens,
+                "signer_visible": "选择签发设备 admin" in tokens,
+                "applicant_visible": "notice-applicant" in tokens,
+                "approve_visible": "核对并批准" in tokens,
+                "busy_visible": "正在联系签发设备…" in tokens,
+            }, flush=True)
+            raise
         # WebView may omit the DOM id on the accessibility EditText. Limit any
         # fallback to the unique password field in the visible approval form.
         diagnostics = {"tree": False, "confirm": False, "exact_field": False, "password_field": False}
@@ -426,7 +437,7 @@ def check_delegated_enrollment(stack, args, work, device, r_url, disc_url, admin
     enable_notice_on_phone()
     # Check the unlocked overview using the same authenticated inbox observation.
     device.shell("am", "start", "-n", f"{APP}/.MainActivity")
-    device.wait_tap("返回总览", lambda v: v == "tab_0", timeout=25)
+    device.wait_tap("返回连接", lambda v: v == "tab_0", timeout=25)
     wait_for("总览显示 1 条由签发端核验的待审申请",
              lambda: "待审入网申请 · 1（查看）" in device.ui_values(), timeout=25)
     device.wait_tap("总览待办跳到安全设置", lambda v: v == "m1_pending_enrollment", timeout=25)
@@ -448,13 +459,13 @@ def check_delegated_enrollment(stack, args, work, device, r_url, disc_url, admin
     device.wait_tap("关闭已存在的提醒", lambda v: v == "关闭入网提醒", timeout=25)
     # Reopen from home to reset the signer picker and re-arm the watcher.
     device.shell("input", "keyevent", "KEYCODE_BACK")
-    device.wait_tap("从 Android 底栏重新打开安全设置", lambda v: v == "tab_4", timeout=25)
+    device.wait_tap("从 Android 底栏重新打开安全", lambda v: v == "tab_3", timeout=25)
     enable_notice_on_phone()
     wait_for("撤销前确认通知仍在系统通知栏", notice, timeout=25)
     admin("enroll", "approver", "revoke", "phone")
     assert device.nexus_raw("enroll", "approver", "inbox", "admin").returncode != 0
     wait_for("管理员撤授权后通知消失", lambda: not notice(), timeout=85)
-    device.wait_tap("撤销后返回总览", lambda v: v == "tab_0", timeout=25)
+    device.wait_tap("撤销后返回连接", lambda v: v == "tab_0", timeout=25)
     wait_for("总览清掉已撤权的角标", lambda: "m1_pending_enrollment" not in device.ui_values(), timeout=25)
     print("通过  Android 委托提醒：授权后显式开启、系统记录隐藏锁屏、点击不裁决、撤权后清除")
 
@@ -610,6 +621,29 @@ def check_profile_enrollment(stack, args, work, device, old_admin, original_rela
     print("通过  多网络真入网：旧身份不变、已签名才保存、只手动切换并连接真实第二网络")
 
 
+def check_joined_topology_navigation(device):
+    """Topology is available only after a real signed roster has been joined."""
+    def vpn_id():
+        dump = device.shell("dumpsys", "connectivity")
+        agent = next((line for line in dump.splitlines()
+                      if "ni{VPN CONNECTED" in line and "sessionId=Nexus" in line), "")
+        match = re.search(r"network\{(\d+)\}", agent)
+        return match[1] if match else None
+
+    vpn = wait_for("已入网的真实 VPN 会话", vpn_id, timeout=25)
+
+    for case in ("cold", "warm"):
+        device.wait_tap(f"{case} 返回连接首页", lambda v: v == "tab_0", timeout=30)
+        device.wait_tap_scrolling(f"{case} 已入网首页拓扑入口", lambda v: v == "m1_topology", timeout=45)
+        wait_for(f"{case} 实际拓扑面板", lambda: "本机观测拓扑" in device.ui_values(), timeout=35)
+        assert vpn_id() == vpn, "拓扑导航不应重启 VPN"
+        print(f"PASS Android joined {case} home topology", flush=True)
+        if case == "cold":
+            device.wait_tap_scrolling("进入同栏终端", lambda v: v == "终端", timeout=30)
+            wait_for("已离开拓扑页面", lambda: "本机观测拓扑" not in device.ui_values(), timeout=30)
+    device.wait_tap("拓扑验收完成后回连接首页", lambda v: v == "tab_0", timeout=30)
+
+
 def run(args, work):
     proof = "nexus-android-enroll-" + secrets.token_hex(6)
     remote = "/data/local/tmp/" + proof
@@ -672,7 +706,7 @@ def run(args, work):
         print("通过  2. Android 提交 PoP 入网申请（platform=android）")
 
         # 3. 从底栏安全设置打开真实 WebView 的入网审批，经 JNI 查询状态
-        device.wait_tap("从 Android 底栏打开安全设置", lambda v: v == "tab_4", timeout=60)
+        device.wait_tap("从 Android 底栏打开安全", lambda v: v == "tab_3", timeout=60)
 
         def shows_enrollment_page():
             vals = device.ui_values()
@@ -753,6 +787,7 @@ def run(args, work):
         if args.delegated_notice or args.delegated_approval:
             check_delegated_enrollment(stack, args, work, device, r_url, disc_url, admin, inv["invite"])
         if args.profile_enrollment:
+            check_joined_topology_navigation(device)
             check_profile_enrollment(stack, args, work, device, admin, r_url)
 
         # 7. 宿主机管理员撤销 Android 设备 -> 验证 Android fail-closed

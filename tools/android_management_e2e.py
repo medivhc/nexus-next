@@ -604,48 +604,95 @@ def run(args, work):
         device.wait_tap_scroll("选择 home/web", lambda value: value == "web" or value.startswith("web HTTP"))
         assert "head-health" not in records, "页面读取缓存时不应发送探测请求"
 
-        # R192 起设备页在详情前多了「发布本机服务」面板，服务控制更靠下：每次找不到就再往上滑一屏，
-        # 直到按钮离开系统导航区可点（WebView 屏外节点不在 UIAutomator 里）。
+        # Use the actual WebView's visible bounds, not the screen's configured
+        # size or a clipped accessibility rectangle. Keep one explicit click;
+        # a coordinate dispatch alone is not proof that the probe was accepted.
         seen = {}
+
+        def bounds(node):
+            values = re.findall(r"-?\d+", node.get("bounds", ""))
+            return tuple(map(int, values)) if len(values) == 4 else None
 
         def tap_health_check():
             tree = device.ui()
-            if device.tap(tree, lambda value: value == "检查服务"):
-                return True
             seen["tree"] = tree
-            # 按实际屏幕高度滑：wm size 不一定生效（CI 上曾是 1864 高），固定的 y=2820 会落在屏外、滑不动。
-            height = 0
-            if tree is not None:
-                for node in tree.iter("node"):
-                    numbers = re.findall(r"\d+", node.get("bounds", ""))
-                    if len(numbers) == 4:
-                        height = max(height, int(numbers[3]))
-            height = height or 1600
-            device.shell("input", "swipe", 360, height * 4 // 5, 360, height * 3 // 10, 450)
+            if tree is None:
+                return False
+            nodes = list(tree.iter("node"))
+            box = next((bounds(node) for node in nodes
+                        if node.get("class") == "android.webkit.WebView" and bounds(node)), None)
+            if not box or box[3] - box[1] < 80:
+                return False
+            x1, y1, x2, y2 = box
+            for node in nodes:
+                if "检查服务" not in (node.get("text", "").strip(), node.get("content-desc", "").strip()):
+                    continue
+                b = bounds(node)
+                seen["button_bounds"] = b
+                if not b:
+                    continue
+                l, t, r, bottom = b
+                left, top, right, visible_bottom = max(x1, l), max(y1, t), min(x2, r), min(y2, bottom)
+                if (node.get("clickable") == "true" and node.get("enabled") == "true"
+                        and r > l and bottom > t
+                        and right - left >= 24 and visible_bottom - top >= 24):
+                    device.shell("input", "tap", (left + right) // 2, (top + visible_bottom) // 2)
+                    print(f"服务检查按钮实际 WebView 内可见点击 bounds={b}, intersection={(left, top, right, visible_bottom)}", flush=True)
+                    return True
+            # An offscreen WebView node may be reported as [0,0][0,0];
+            # it provides no direction. The exact AOSP failure artifact
+            # showed this sentinel while the screen was already at the top.
+            # Reset towards the top (bounded), then search down through the
+            # actual WebView until a fresh, clickable visible intersection.
+            attempts = seen.get("scroll_attempts", 0)
+            if attempts >= 24:
+                return False
+            seen["scroll_attempts"] = attempts + 1
+            direction = "up" if attempts < 4 else "down"
+            x = (x1 + x2) // 2
+            top, bottom = y1 + (y2 - y1) // 5, y2 - (y2 - y1) // 5
+            start, end = (bottom, top) if direction == "down" else (top, bottom)
+            device.shell("input", "swipe", x, start, x, end, 400)
             return False
-
-        try:
-            wait_for("用户触发服务健康检查", tap_health_check, timeout=75)
-        except RuntimeError:
-            # 留下最后一屏可见的按钮与文字（含是否可点），便于定位是屏外、置灰还是页面没到服务详情。
-            tree = seen.get("tree")
-            if tree is not None:
-                for node in tree.iter("node"):
-                    label = (node.get("text") or node.get("content-desc") or "").strip()
-                    if label:
-                        print(f"  界面：{label[:60]!r} enabled={node.get('enabled')} clickable={node.get('clickable')} "
-                              f"bounds={node.get('bounds')}", flush=True)
-            raise
 
         def health_observation():
             health = device.nexus("service", "health", "home/web", check=False)
+            seen["health"] = health
             if health.get("state") != "observed":
                 return None
             if health.get("reachable") is not True:
                 raise RuntimeError(f"健康检查报告失败（{health.get('error') or '未知'}）")
             return health
 
-        health = wait_for("CLI 读到界面触发的健康检查", health_observation, timeout=45)
+        try:
+            wait_for("用户触发服务健康检查", tap_health_check, timeout=75)
+            wait_for("界面已进入检查中或宿主收到真实 HEAD 请求",
+                     lambda: records.count("head-health") > 0 or "检查中…" in ui_values(device.ui()), timeout=25)
+            health = wait_for("CLI 读到界面触发的健康检查", health_observation, timeout=45)
+        except RuntimeError:
+            # Synthetic fixture only. Preserve evidence without retrying a potentially
+            # accepted probe or pretending a successful adb tap is an HTTP request.
+            last = seen.get("health", {})
+            print("健康检查超时诊断:", {
+                "head_requests": records.count("head-health"),
+                "scroll_attempts": seen.get("scroll_attempts", 0),
+                "button_bounds": seen.get("button_bounds"),
+                "cli_state": last.get("state"),
+                "cli_reachable": last.get("reachable"),
+                "cli_error": last.get("error"),
+                "visible_labels": [v for v in ui_values(device.ui())
+                                   if "检查" in v or "服务" in v or "耗时" in v][:25],
+            }, flush=True)
+            evidence = ROOT / "target" / "android-m1"
+            evidence.mkdir(parents=True, exist_ok=True)
+            case = "push" if args.check_push else "sensors" if args.check_sensors else "inbox" if args.check_inbox else "management"
+            png = f"{device.remote}/health-failure.png"
+            device.shell("screencap", "-p", png, check=False)
+            device.adb("pull", png, evidence / f"health-{case}-failure.png", check=False)
+            raw = device.adb("shell", f"uiautomator dump {device.remote}/ui.xml >/dev/null && cat {device.remote}/ui.xml",
+                             timeout=18, check=False)
+            (evidence / f"health-{case}-failure.xml").write_text(raw)
+            raise
         assert records.count("head-health") == 1, records
         assert health["connect_ms"] is not None and health["ttfb_ms"] >= 100 and health["total_ms"] >= health["ttfb_ms"], health
 

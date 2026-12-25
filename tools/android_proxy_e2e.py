@@ -272,16 +272,83 @@ class Emulator:
         self.shell(f"input tap {x} {y}")
 
     def open_management(self):
-        self.select_primary_tab(1, "设备终端")
+        self.select_primary_tab(1, "设备")
         wait_for("管理界面显示来自本机控制接口的节点", lambda: "proxy-e2e" in self.shell(
             f"uiautomator dump {self.remote}/management.xml >/dev/null && cat {self.remote}/management.xml",
             check=False,
         ))
 
+    def check_lazy_webview_themes(self, vpn):
+        # Explicit, adb-root-only marker on the disposable AOSP emulator.
+        # Native probe reads the rendered DOM dataset and CSS root color,
+        # not the intended theme value or a frame-wide brightness average.
+        marker = f"{APP}/files/.nexus-test-theme-probe"
+        pref = f"{APP}/shared_prefs/nexus_theme.xml"
+        if self.shell("getprop ro.hardware") not in ("ranchu", "goldfish"):
+            raise RuntimeError("主题 DOM 验收只支持专用 AOSP 模拟器硬件")
+        if self.shell(f"[ ! -e {marker} ] && echo clean", check=False) != "clean":
+            raise RuntimeError("主题测试标记已存在，拒绝覆盖")
+        previous_night = self.shell("cmd uimode night").strip().rsplit(" ", 1)[-1].lower()
+        if previous_night not in ("yes", "no", "auto", "custom"):
+            raise RuntimeError("无法读取模拟器夜间模式")
+        previous_mode = "system"
+        if self.shell(f"[ -f {pref} ] && echo exists", check=False) == "exists":
+            root = ET.fromstring(self.shell(f"cat {pref}"))
+            entry = root.find("./string[@name='mode']")
+            if entry is not None and entry.text in ("system", "light", "dark"):
+                previous_mode = entry.text
+
+        def tap_cd(cd):
+            x, y = wait_for(f"显示 {cd}", lambda: self.text_position(None, content_description=cd))
+            self.shell(f"input tap {x} {y}")
+
+        def select_theme(mode):
+            self.select_primary_tab(0, "连接")
+            tap_cd("settings_button")
+            tap_cd(f"theme_{mode}")
+            wait_for("主题切换后返回连接页", lambda: self.text_position("连接", content_description="m1_subtitle"))
+
+        def count(probe, theme):
+            rgb = "11, 15, 23" if theme == "dark" else "244, 246, 250"
+            line = f'{probe} "{theme}|rgb({rgb})"'
+            return self.shell("logcat -d -s NexusThemeProbe:D '*:S'").count(line)
+
+        def check_pane(probe, theme, tab, label, action, content):
+            before = count(probe, theme)
+            self.select_primary_tab(tab, label)
+            if action == "route_proxy":
+                tap_cd(action)
+            else:
+                x, y = wait_for("诊断连接详情入口", lambda: self.text_position(action))
+                self.shell(f"input tap {x} {y}")
+            wait_for(f"{probe} 实际 WebView 内容", lambda: self.text_position(content))
+            wait_for(f"{probe} {theme} 实际 DOM 与 CSS 主题", lambda: count(probe, theme) > before, timeout=25)
+            if self.vpn_id() != vpn:
+                raise RuntimeError("主题验证不应改变 VPN 会话")
+            print(f"通过  Android {probe} {theme} DOM dataset 与 CSS 根背景色一致", flush=True)
+
+        try:
+            self.shell(f"set -e; touch {marker}; chown \"$(stat -c %u:%g {APP}/files)\" {marker}; chmod 600 {marker}; restorecon {marker}")
+            for theme, system in (("dark", "no"), ("light", "yes")):
+                self.shell(f"cmd uimode night {system}")
+                select_theme(theme)
+                check_pane("proxy", theme, 2, "路由", "route_proxy", "统一分流预检")
+                check_pane("diagnostics", theme, 4, "诊断", "连接详情", "实际连接")
+                check_pane("proxy", theme, 2, "路由", "route_proxy", "统一分流预检")
+                check_pane("diagnostics", theme, 4, "诊断", "连接详情", "实际连接")
+        finally:
+            # Remove opt-in before returning app/system preference to its prior values.
+            self.shell(f"rm -f {marker}; cmd uimode night {previous_night}")
+            select_theme(previous_mode)
+            if self.shell(f"[ ! -e {marker} ] && echo clean") != "clean":
+                raise RuntimeError("主题测试标记清理失败")
+        if self.vpn_id() != vpn:
+            raise RuntimeError("主题恢复不应改变 VPN 会话")
+
     def check_primary_navigation(self, vpn):
-        self.select_primary_tab(1, "设备终端")
+        self.select_primary_tab(1, "设备")
         wait_for("设备栏内嵌终端入口", lambda: self.text_position("终端"))
-        self.select_primary_tab(2, "分流规则")
+        self.select_primary_tab(2, "路由")
         x, y = wait_for("分流规则内显示本机规则", lambda: self.text_position(None, content_description="route_rules"))
         self.shell(f"input tap {x} {y}")
         x, y = wait_for("同一栏内可进代理订阅", lambda: self.text_position(None, content_description="route_proxy"))
@@ -289,13 +356,14 @@ class Emulator:
         # The subscription screen places the real unified routing panel first. On narrow
         # emulators the engine status (second panel) is below the fold and absent from UIAutomator.
         wait_for("代理订阅的内嵌页面已加载", lambda: self.text_position("统一分流预检"))
-        self.select_primary_tab(3, "诊断")
+        self.select_primary_tab(4, "诊断")
         wait_for("诊断保留 DNS 真包探针", lambda: self.text_position(None, content_description="dns_probe_title"))
-        self.select_primary_tab(4, "安全设置")
-        wait_for("安全设置显示入网审批", lambda: self.text_position("入网审批"))
-        wait_for("安全设置显示本机确认入口", lambda: self.text_position("本机确认"))
-        self.select_primary_tab(0, "总览")
-        wait_for("回到总览保留原网络与 VPN 会话", lambda: self.vpn_id() == vpn
+        self.select_primary_tab(3, "安全")
+        wait_for("安全显示入网审批", lambda: self.text_position("入网审批"))
+        wait_for("安全显示本机确认入口", lambda: self.text_position("本机确认"))
+        wait_for("安全保留身份与配置备份入口", lambda: self.text_position(None, content_description="r286_backup_entry"))
+        self.select_primary_tab(0, "连接")
+        wait_for("回到连接保留原网络与 VPN 会话", lambda: self.vpn_id() == vpn
                  and self.text_position(None, content_description="selected_network"))
         print("通过  Android 五栏功能入口可达，切换不重启 VPN", flush=True)
         self.check_home_measurements(vpn)
@@ -377,10 +445,13 @@ class Emulator:
 
     def check_observed_flow_ui(self, flows, vpn):
         self.shell("am start -n link.bewith.nexus/.MainActivity")
-        self.select_primary_tab(3, "诊断")
+        self.select_primary_tab(4, "诊断")
         x, y = wait_for("进入诊断的实际连接", lambda: self.text_position("连接详情"))
         self.shell(f"input tap {x} {y}")
-        expected = {f["target"] for f in flows}
+        expected = {
+            f"连接 #{f['flow_id']} · {f['target']} · {f['protocol']} · {f['outcome']}": f
+            for f in flows
+        }
         ids = {f"连接 #{f['flow_id']}" for f in flows}
         region = f"{self.remote}/flow-evidence.xml"
 
@@ -391,79 +462,142 @@ class Emulator:
             except ET.ParseError:
                 return []
 
-        def target_position():
-            for node in ui():
-                labels = (node.get("text", ""), node.get("content-desc", ""))
-                if not any(label == target or label.startswith(target + " ")
-                           for label in labels for target in expected):
+        def bounds(node):
+            values = re.findall(r"-?\d+", node.get("bounds", ""))
+            return tuple(map(int, values)) if len(values) == 4 else None
+
+        def viewport(nodes):
+            return next((bounds(n) for n in nodes if n.get("class") == "android.webkit.WebView" and bounds(n)), None)
+
+        def labels(node):
+            return (node.get("text", ""), node.get("content-desc", ""))
+
+        def point(node, box, clickable):
+            b = bounds(node)
+            if not b or not box:
+                return None
+            x1, y1, x2, y2 = b
+            vx1, vy1, vx2, vy2 = box
+            # Reject stale/inverted/clipped accessibility rectangles outside the actual WebView.
+            left, top, right, bottom = max(x1, vx1), max(y1, vy1), min(x2, vx2), min(y2, vy2)
+            minimum = 20 if clickable else 4
+            return ((left + right) // 2, (top + bottom) // 2) if right - left >= minimum and bottom - top >= minimum else None
+
+        def list_box(nodes):
+            view = viewport(nodes)
+            listing = next((bounds(n) for n in nodes if n.get("class") == "android.widget.ListView"
+                            and "连接列表" in labels(n)), None)
+            if not view or not listing:
+                return None
+            return (max(view[0], listing[0]), max(view[1], listing[1]),
+                    min(view[2], listing[2]), min(view[3], listing[3]))
+
+        def find(names, clickable=False, in_list=False):
+            nodes = ui()
+            box = list_box(nodes) if in_list else viewport(nodes)
+            for node in nodes:
+                label = next((v for v in labels(node) if v in names), None)
+                if label is None:
                     continue
-                bounds = re.findall(r"\d+", node.get("bounds", ""))
-                if len(bounds) == 4:
-                    x1, y1, x2, y2 = map(int, bounds)
-                    if x2 > x1 and y2 > y1:
-                        return (x1 + x2) // 2, (y1 + y2) // 2
+                if clickable and (node.get("clickable") != "true" or node.get("enabled") != "true"):
+                    continue
+                position = point(node, box, clickable)
+                if position:
+                    return label, position
             return None
 
-        # The connection list sits below the toolbar and filter; on narrow emulators it starts
-        # below the fold, where WebView nodes are absent from UIAutomator. Scroll the page in small steps.
-        size = re.findall(r"(\d+)x(\d+)", self.shell("wm size"))
-        width, height = map(int, size[-1]) if size else (720, 1280)
-        position = None
-        try:
-            position = wait_for("实际连接列表已加载", target_position, timeout=20)
-        except RuntimeError:
-            for _ in range(8):
-                self.shell(f"input swipe {width // 2} {height * 2 // 3} {width // 2} {height // 3} 400")
-                time.sleep(1)
-                position = target_position()
-                if position:
-                    break
-        if not position:
-            position = wait_for("实际连接列表出现已验证的脱敏目标", target_position, timeout=30)
-        print("通过  实际连接列表出现已验证的脱敏目标", flush=True)
-        x, y = position
-        self.shell(f"input tap {x} {y}")
-        def opened():
-            # WebView exposes the selected list button as a checked toggle, but not always the detail
-            # heading (CI dump, 320px AOSP). Either signal proves the same real flow was opened.
+        def swipe(direction, in_list=False):
             nodes = ui()
-            heading = any(node.get("text") in ids or node.get("content-desc") in ids for node in nodes)
-            chosen = any(node.get("checked") == "true" and any(
-                node.get("text", "") == target or node.get("text", "").startswith(target + " ") for target in expected)
-                for node in nodes)
-            detail = any(node.get("text") == "所选连接归因" or node.get("content-desc") == "所选连接归因" for node in nodes)
-            return heading or (chosen and detail)
+            box = list_box(nodes) if in_list else viewport(nodes)
+            if not box or box[3] - box[1] < 80:
+                raise RuntimeError("实际连接 WebView 可见区域不可用")
+            x1, y1, x2, y2 = box
+            x, top, bottom = (x1 + x2) // 2, y1 + (y2 - y1) // 5, y2 - (y2 - y1) // 5
+            start, end = (bottom, top) if direction == "down" else (top, bottom)
+            self.shell(f"input swipe {x} {start} {x} {end} 400")
+            time.sleep(0.5)
 
-        # On narrow screens the detail panel follows the list; it is focused after the tap but may
-        # still sit partly below the fold, so look a few small scrolls further down before failing.
-        found = False
+        def seek(names, directions, clickable=False, in_list=False):
+            for direction in [None, *directions]:
+                if direction:
+                    swipe(direction, in_list)
+                match = find(names, clickable, in_list)
+                if match:
+                    return match
+            return None
+
         try:
-            found = wait_for("所选连接的归因已显示", opened, timeout=15)
-        except RuntimeError:
-            # The heading is at the top of the detail panel: look above first, then below.
-            up = f"input swipe {width // 2} {height // 3} {width // 2} {height * 2 // 3} 400"
-            down = f"input swipe {width // 2} {height * 2 // 3} {width // 2} {height // 3} 400"
-            for gesture in [up] * 8 + [down] * 16:
-                self.shell(gesture)
-                time.sleep(1)
-                if opened():
-                    found = True
+            # Freeze the same user-visible observation list before selecting. UIAutomator
+            # snapshots are slower than the live 3s refresh, so a target-only coordinate
+            # can otherwise refer to a different flow when the actual tap lands.
+            control = seek({"暂停自动刷新", "恢复自动刷新"}, ["up"] * 24, clickable=True)
+            if not control:
+                raise RuntimeError("未找到实际连接自动刷新控制")
+            if control[0] == "暂停自动刷新":
+                self.shell(f"input tap {control[1][0]} {control[1][1]}")
+            wait_for("真实连接列表已暂停自动刷新",
+                     lambda: find({"恢复自动刷新"}, clickable=True), timeout=20)
+            def last_read():
+                return next((v for node in ui() for v in labels(node)
+                             if v.startswith("自动刷新已暂停 · 上次读取：")), None)
+
+            before_read = wait_for("暂停列表已有成功读取时间", last_read, timeout=20)
+            # The displayed read timestamp has seconds precision.
+            time.sleep(1.2)
+            refresh = wait_for("已暂停列表可手动刷新",
+                               lambda: find({"刷新连接"}, clickable=True), timeout=20)
+            self.shell(f"input tap {refresh[1][0]} {refresh[1][1]}")
+            wait_for("读取已完成且保持暂停",
+                     lambda: (stamp := last_read()) and stamp != before_read
+                     and find({"刷新连接"}, clickable=True) and find({"恢复自动刷新"}, clickable=True),
+                     timeout=25)
+
+            # The inner list has its own scroll clipping. UIAutomator can report
+            # child bounds under the sibling detail card, outside the ListView.
+            # First expose the list on the page, then scroll only inside its
+            # actual visible intersection; never tap a row beneath that card.
+            for _ in range(20):
+                box = list_box(ui())
+                if box and box[3] - box[1] >= 80 and box[2] - box[0] >= 20:
                     break
-        if not found:
-            labels = sorted({label for node in ui() for label in (node.get("text", ""), node.get("content-desc", ""))
-                             if "连接" in label or "#" in label})
-            print(f"诊断：期望 {sorted(ids)}，界面上相关文字 {labels[:40]}", flush=True)
-            # The acceptance wrapper only relays pass/fail lines, so keep the screen and tree as CI evidence.
+                swipe("down")
+            else:
+                raise RuntimeError("实际连接列表可见区域不足")
+            chosen = seek(set(expected), ["down"] * 20, clickable=True, in_list=True)
+            if not chosen:
+                raise RuntimeError("未找到经 CLI 核对的准确连接 ID、目标、协议及结果")
+            label, (x, y) = chosen
+            flow = expected[label]
+            selected_id = f"连接 #{flow['flow_id']}"
+            print(f"通过  实际连接列表找到经验证的 {selected_id}", flush=True)
+            self.shell(f"input tap {x} {y}")
+
+            # WebView accessibility can expose a focusable detail card as one
+            # region rather than individual headings/fields. Its exact accessible
+            # name is derived from the same selected object rendered by FlowDetail.
+            # Never accept a generic detail region or a target-only match.
+            def selected():
+                return any(n.get("checked") == "true" and label in labels(n) for n in ui())
+
+            wait_for("真实连接按钮已选中准确 ID", selected, timeout=15)
+            detail = f"所选连接归因 · {selected_id} · 经上游 SOCKS5 代理 · {PROXY}"
+            if not seek({detail}, ["up"] * 8 + ["down"] * 20):
+                raise RuntimeError(f"未展示准确 {selected_id} 的 SOCKS5 策略和应用归因区域")
+            print(f"通过  {selected_id} 实际详情区域同时显示 SOCKS5 归因与应用身份", flush=True)
+        except (RuntimeError, AssertionError):
+            nodes = ui()
+            related = sorted({v for n in nodes for v in labels(n) if "连接" in v or "#" in v})
+            print(f"诊断：期望 {sorted(ids)}，界面上相关文字 {related[:40]}", flush=True)
             evidence = ROOT / "target" / "android-m1"
             evidence.mkdir(parents=True, exist_ok=True)
             self.shell(f"screencap -p {self.remote}/flow-detail.png", check=False)
             self.adb("pull", f"{self.remote}/flow-detail.png", evidence / "flow-detail-failure.png", check=False)
             raw = self.shell(f"uiautomator dump {region} >/dev/null && cat {region}", check=False)
             (evidence / "flow-detail-failure.xml").write_text(f"<!-- expected {sorted(ids)} -->\n{raw}")
-            wait_for("打开同一条真实连接的归因", opened, timeout=10)
+            raise
         print("通过  打开同一条真实连接的归因", flush=True)
         assert self.vpn_id() == vpn, "读实际连接诊断不应重启 VPN"
-        self.select_primary_tab(0, "总览")
+        self.select_primary_tab(0, "连接")
         print("通过  Android 诊断页面打开真实 VPN 流的脱敏连接归因", flush=True)
 
     def probe(self, package, name, port, tcp, udp, host=GUEST_HOST, dns=None):
@@ -623,6 +757,7 @@ def check_disconnected_network_selection(device, evidence_dir=None):
         wait_for("新档案的核心在独立目录就绪", lambda: device.vpn_id() and
                  device.shell(f"[ -S {directory}/ctl.sock ] && echo ready", check=False) == "ready")
         active_vpn = device.vpn_id()
+        device.check_lazy_webview_themes(active_vpn)
         device.check_primary_navigation(active_vpn)
         check_local_sensor_pilot(device, wait_for, NEXUS, active_vpn)
         open_profile_list("Fixture")
