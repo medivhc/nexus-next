@@ -1,9 +1,8 @@
 //! 发现服务端点本地自检（R276）。
 //!
-//! `nexus discovery status` 在拿到常驻程序的配置报告后，由 CLI 本地对已配置的发现服务
-//! 端点做一次只读探测（`GET /v1/health`），区分连接失败/超时、TLS 证书错误、固定指纹
-//! 不匹配、HTTP 错误与健康检查失败。探测不改动 wire 协议：结果只合并进 CLI 的文本/JSON
-//! 输出。
+//! Experimental probe implementation retained for isolated tests; not connected to CLI.
+//! No user-facing status or check command may perform this direct egress until
+//! daemon authorization and network policy enforcement have been validated.
 //!
 //! 行为边界：
 //! - 只探测 `/v1/health`，不读取、不写入任何入网信令记录；

@@ -2843,12 +2843,7 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             return fail(sink, EXIT_INTERNAL, "internal", "本机管理请求得到了不相符的回应");
         }
         CtlResponse::DiscoveryConfig(r) => {
-            // R276：只有 `discovery status` 做本地端点自检；migrate 保持原有行为。
-            if matches!(cmd, Cmd::Discovery { cmd: enrollment::DiscoveryCmd::Status { .. } }) {
-                let (text, code) = enrollment::discovery_status_output(&r, json).await;
-                sink.out(text.as_bytes());
-                return code;
-            }
+            // R276: status remains configuration-only; no implicit CLI egress.
             if r.publish_error.is_some() {
                 sink.out(enrollment::discovery_output(&r, json).as_bytes());
                 return EXIT_UNREACHABLE;

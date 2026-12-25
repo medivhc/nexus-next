@@ -1481,9 +1481,5 @@
 - 将既有 SSH / Drive / Vault / Approval / Desktop / MCP 平滑接入 `v2` 多传输流复用层，保留精简 `iroh`/WS 边缘适配层服务浏览器 WebNode 与旧版过渡；待全部 KPI 红线与全量 CI/真机验收通过后，将 `v2` 切换为默认并安全移除外部 `clash-rs` 托管与旧热路径。
 
 ### R276 一键自建部署与端点自检
-- 状态：已实现（初测基线 `origin/main@677a827`；2026-12-25 rebase 至 `origin/main@b8f992d` 后复测 `cargo check -p nexus-cli --all-targets` 与 `discovery_check` 11 项 lib 单测通过，`enrollment` 2 项真实/仿真场景此前通过；真实二进制 + 本机 Caddy 一键自建 E2E 覆盖 TLS 指纹、状态自检 `ok`/`pin_mismatch`/`tls_error`/`http_error`/`unhealthy`/`unreachable` 与失败回滚；Docker Compose 路径与公网 CA 签发未在当前环境实测。**未改 wire 协议**。见 [需求与验收](docs/feature-points/one-click-selfhost.md)）
-- `deploy/discovery/selfhost.sh` + `Caddyfile.tmpl`：Docker Compose + Caddy 与单二进制 + Caddy 两条路径；后端只绑回环、等待 `/v1/health` 就绪，打印叶证书 SHA-256 指纹与 `nexus discovery migrate https://<域名> --pin-sha256 <指纹>`；失败回滚本次启动的进程/容器；脚本不内置域名、邮箱或密钥。
-- `nexus discovery status` 本地只读探测已配置端点：区分不可达、TLS 证书错误、指纹不匹配、HTTP 错误、健康检查异常；`--json` 的 `endpoint_check` 透出可达性、耗时、TLS 指纹/到期时间/配置 pin、健康字段与建议；文本模式给出可执行建议；未配置端点保持原文案；自检异常退出码 108。
-- 文档：`docs/discovery-self-hosted.md`「5 分钟一键自建」与端点自检章节、`docs/manual.md` 审批入网章节；覆盖离线/无域名、私有 CA、防火墙端口与证书续期。
-- 诚实边界：公网真实域名 TLS 签发、Caddy 容器镜像拉取、Docker Compose 路径未在当前环境实测；指纹提取依赖 OpenSSL 握手可读；探测只打 `/v1/health`，不读写入网信令记录。
-
+- 状态：待实现（实验功能暂停开放）。现有配置查询与手动管理接口保持原语义。脚本只提供帮助，启动/停止均在副作用前失败；端点探测代码保留供测试，不接入 CLI。见 [需求与验收](docs/feature-points/one-click-selfhost.md)。
+- 重新开放需验证容器反代、进程及编排归属、失败回滚、TLS 信任及出站授权。Docker Compose 和公网 CA 尚未实测。
