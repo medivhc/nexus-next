@@ -72,6 +72,8 @@ pub struct MeshDaemonConfig {
     pub public_backbone: bool,
     pub listen_udp: SocketAddr,
     pub relay_udp: Option<SocketAddr>,
+    /// 可选 WSS(443) 盲转中继地址：当 UDP 被企业防火墙封锁时自动建立加密长连承载握手与 L3 转发。
+    pub relay_wss: Option<SocketAddr>,
     pub peers: Vec<PeerBootstrap>,
     pub all_member_ids: Vec<NodeId>,
     pub proxy_subnets: Vec<Ipv4Cidr>,
@@ -89,6 +91,7 @@ pub struct DaemonStatusSnapshot {
     pub listen_udp: String,
     pub established_peers: Vec<String>,
     pub route_count: usize,
+    pub ospf_convergence_ms: Option<u64>,
     pub tx_l3_packets: u64,
     pub rx_l3_packets: u64,
     pub forwarded_hops: u64,
@@ -101,6 +104,7 @@ struct DaemonMetrics {
     rx_l3: AtomicU64,
     forwarded_hops: AtomicU64,
     fec_recovered: AtomicU64,
+    ospf_converged_ms: AtomicU64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -201,6 +205,9 @@ struct SharedState {
     last_lsa_seq: RwLock<HashMap<NodeId, u64>>,
     routing: RwLock<Arc<RoutingTable>>,
     lsa_seq: AtomicU64,
+    started_at_ms: u64,
+    expected_routes: usize,
+    relay_wss_tx: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
     metrics: DaemonMetrics,
 }
 
@@ -268,6 +275,14 @@ impl MeshDaemon {
 
         let lsdb = LinkStateDb::new(keypair.node_id(), members.iter().copied());
         let routing = Arc::new(lsdb.compute_routing_table());
+        let expected_routes = members.len().saturating_sub(1);
+        let started_at_ms = now_ms();
+        let (wss_tx, wss_rx) = if cfg.relay_wss.is_some() {
+            let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(512);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
 
         let shared = Arc::new(SharedState {
             cfg,
@@ -285,6 +300,9 @@ impl MeshDaemon {
             last_lsa_seq: RwLock::new(HashMap::new()),
             routing: RwLock::new(routing),
             lsa_seq: AtomicU64::new(0),
+            started_at_ms,
+            expected_routes,
+            relay_wss_tx: wss_tx,
             metrics: DaemonMetrics::default(),
         });
 
@@ -294,6 +312,52 @@ impl MeshDaemon {
         if let Some(relay_addr) = shared.cfg.relay_udp {
             let reg = encode_signed_register_now(&shared.cfg.node_seed);
             let _ = shared.udp_socket.send_to(&reg, relay_addr).await;
+        }
+
+        // 若配置了 WSS(443) 中继回退通道，拉起加密长连收发循环（UDP 被封时无缝接管）
+        if let (Some(wss_addr), Some(mut out_rx)) = (shared.cfg.relay_wss, wss_rx) {
+            let st = Arc::clone(&shared);
+            let mut rx = shutdown_rx.clone();
+            tokio::spawn(async move {
+                loop {
+                    if *rx.borrow() {
+                        break;
+                    }
+                    let Ok(mut stream) =
+                        crate::wss::connect_wss(wss_addr, "nexus.relay", "/mesh-v2").await
+                    else {
+                        tokio::select! {
+                            _ = rx.changed() => break,
+                            _ = tokio::time::sleep(Duration::from_millis(200)) => continue,
+                        }
+                    };
+                    let reg = encode_signed_register_now(&st.cfg.node_seed);
+                    if crate::wss::write_ws_binary(&mut stream, &reg, true)
+                        .await
+                        .is_err()
+                    {
+                        tokio::select! {
+                            _ = rx.changed() => break,
+                            _ = tokio::time::sleep(Duration::from_millis(200)) => continue,
+                        }
+                    }
+                    loop {
+                        tokio::select! {
+                            _ = rx.changed() => return,
+                            maybe_out = out_rx.recv() => {
+                                let Some(frame) = maybe_out else { return };
+                                if crate::wss::write_ws_binary(&mut stream, &frame, true).await.is_err() {
+                                    break;
+                                }
+                            }
+                            maybe_in = crate::wss::read_ws_binary_checked(&mut stream, Some(false)) => {
+                                let Ok(frame) = maybe_in else { break };
+                                handle_udp_datagram(&st, &frame, wss_addr).await;
+                            }
+                        }
+                    }
+                }
+            });
         }
 
         // 1. UDP 入站收包循环（握手 + 加密 DataL3 + RS-FEC + Control OSPF + Keepalive）
@@ -414,6 +478,11 @@ impl MeshDaemon {
         }
         established.sort();
         let route_count = self.shared.routing.read().await.routes.len();
+        let conv = self
+            .shared
+            .metrics
+            .ospf_converged_ms
+            .load(Ordering::Relaxed);
         DaemonStatusSnapshot {
             node_name: self.shared.cfg.node_name.clone(),
             virtual_ipv4: Ipv4Addr::from(self.shared.local_addr.ipv4.0).to_string(),
@@ -422,6 +491,7 @@ impl MeshDaemon {
             listen_udp: self.listen_addr.to_string(),
             established_peers: established,
             route_count,
+            ospf_convergence_ms: (conv > 0).then_some(conv),
             tx_l3_packets: self.shared.metrics.tx_l3.load(Ordering::Relaxed),
             rx_l3_packets: self.shared.metrics.rx_l3.load(Ordering::Relaxed),
             forwarded_hops: self.shared.metrics.forwarded_hops.load(Ordering::Relaxed),
@@ -457,8 +527,23 @@ async fn send_bytes_to_peer(
         Some(ActivePath::Relay) => {
             if let Some(relay) = st.cfg.relay_udp {
                 let env = encode_forward(peer_id, bytes);
-                st.udp_socket.send_to(&env, relay).await?;
-                Ok(())
+                if st.udp_socket.send_to(&env, relay).await.is_ok() {
+                    return Ok(());
+                }
+                if let Some(ref wss_tx) = st.relay_wss_tx {
+                    return wss_tx.try_send(env).map_err(|_| {
+                        io::Error::new(io::ErrorKind::WouldBlock, "wss relay queue full")
+                    });
+                }
+                Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "udp relay send failed",
+                ))
+            } else if let Some(ref wss_tx) = st.relay_wss_tx {
+                let env = encode_forward(peer_id, bytes);
+                wss_tx
+                    .try_send(env)
+                    .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "wss relay queue full"))
             } else if let Some(addr) = direct_addr {
                 st.udp_socket.send_to(bytes, addr).await?;
                 Ok(())
@@ -472,8 +557,23 @@ async fn send_bytes_to_peer(
                 Ok(())
             } else if let Some(relay) = st.cfg.relay_udp {
                 let env = encode_forward(peer_id, bytes);
-                st.udp_socket.send_to(&env, relay).await?;
-                Ok(())
+                if st.udp_socket.send_to(&env, relay).await.is_ok() {
+                    return Ok(());
+                }
+                if let Some(ref wss_tx) = st.relay_wss_tx {
+                    return wss_tx.try_send(env).map_err(|_| {
+                        io::Error::new(io::ErrorKind::WouldBlock, "wss relay queue full")
+                    });
+                }
+                Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "udp relay send failed",
+                ))
+            } else if let Some(ref wss_tx) = st.relay_wss_tx {
+                let env = encode_forward(peer_id, bytes);
+                wss_tx
+                    .try_send(env)
+                    .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "wss relay queue full"))
             } else {
                 Err(io::Error::new(io::ErrorKind::NotConnected, "no peer path"))
             }
@@ -510,8 +610,9 @@ async fn maintenance_tick(st: &SharedState, round: u64) {
             // - NodeId 较小一侧在有直连或中继时立即主动发起（优先避免双侧同时握手）；
             // - NodeId 较大一侧若显式配置了直连地址（例如连向无出站地址的被动路由器/中继汇聚节点），
             //   自第 2 个 tick 起主动发起，兼容非对称/被动路由器拓扑。
+            let has_relay = st.cfg.relay_udp.is_some() || st.cfg.relay_wss.is_some();
             let should_initiate = if st.keypair.node_id() < peer_id {
-                guard.direct_addr.is_some() || st.cfg.relay_udp.is_some()
+                guard.direct_addr.is_some() || has_relay
             } else {
                 guard.direct_addr.is_some() && round >= 2
             };
@@ -545,8 +646,8 @@ async fn maintenance_tick(st: &SharedState, round: u64) {
                             st.session_to_peer.write().await.insert(local_sid, peer_id);
                             // 每次 tick 仅发单条 HandshakeInit，奇数轮优先直连、偶数轮经中继，
                             // 防止同轮双发导致响应端覆写已建会话。
-                            let try_relay = st.cfg.relay_udp.is_some()
-                                && (direct.is_none() || round.is_multiple_of(2));
+                            let try_relay =
+                                has_relay && (direct.is_none() || round.is_multiple_of(2));
                             if try_relay {
                                 let _ = send_bytes_to_peer(
                                     st,
@@ -570,7 +671,7 @@ async fn maintenance_tick(st: &SharedState, round: u64) {
         any_established = true;
         // 故障切换检测：若当前走 Direct 但直连静默 > 300ms 且有 Relay，立即切至 Relay
         if matches!(guard.active_path, Some(ActivePath::Direct(_)))
-            && st.cfg.relay_udp.is_some()
+            && (st.cfg.relay_udp.is_some() || st.cfg.relay_wss.is_some())
             && guard.last_direct_rx_ms > 0
             && now.saturating_sub(guard.last_direct_rx_ms) > 300
         {
@@ -627,7 +728,17 @@ async fn maintenance_tick(st: &SharedState, round: u64) {
         let _ = st.lsdb.write().await.apply_lsa(lsa.clone());
         st.last_lsa_seq.write().await.insert(lsa.origin, lsa.seq);
         let new_rt = Arc::new(st.lsdb.read().await.compute_routing_table());
+        let rlen = new_rt.routes.len();
         *st.routing.write().await = new_rt;
+        if st.expected_routes > 0 && rlen >= st.expected_routes {
+            let elapsed = now_ms().saturating_sub(st.started_at_ms).max(1);
+            let _ = st.metrics.ospf_converged_ms.compare_exchange(
+                0,
+                elapsed,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
         if let Some((sig_lo, sig_hi)) = sign_lsa(&st.cfg.node_seed, &lsa) {
             flood_signed_lsa_to_peers(st, &lsa, sig_lo, sig_hi, None).await;
         }
@@ -646,6 +757,7 @@ async fn maintenance_tick(st: &SharedState, round: u64) {
                 }
             }
             established.sort();
+            let conv = st.metrics.ospf_converged_ms.load(Ordering::Relaxed);
             let snap = DaemonStatusSnapshot {
                 node_name: st.cfg.node_name.clone(),
                 virtual_ipv4: Ipv4Addr::from(st.local_addr.ipv4.0).to_string(),
@@ -658,6 +770,7 @@ async fn maintenance_tick(st: &SharedState, round: u64) {
                     .unwrap_or_default(),
                 established_peers: established,
                 route_count: st.routing.read().await.routes.len(),
+                ospf_convergence_ms: (conv > 0).then_some(conv),
                 tx_l3_packets: st.metrics.tx_l3.load(Ordering::Relaxed),
                 rx_l3_packets: st.metrics.rx_l3.load(Ordering::Relaxed),
                 forwarded_hops: st.metrics.forwarded_hops.load(Ordering::Relaxed),
@@ -708,7 +821,7 @@ async fn flood_signed_lsa_to_peers(
 
 async fn handle_udp_datagram(st: &SharedState, data: &[u8], src: SocketAddr) {
     let now = now_ms();
-    let from_relay = st.cfg.relay_udp == Some(src);
+    let from_relay = st.cfg.relay_udp == Some(src) || st.cfg.relay_wss == Some(src);
 
     if decode_relay_packet(data) == Some(RelayPacket::RegisteredAck) {
         return;
@@ -913,7 +1026,17 @@ async fn handle_udp_datagram(st: &SharedState, data: &[u8], src: SocketAddr) {
                     st.last_lsa_seq.write().await.insert(lsa.origin, lsa.seq);
                 }
                 let new_rt = Arc::new(st.lsdb.read().await.compute_routing_table());
+                let rlen = new_rt.routes.len();
                 *st.routing.write().await = new_rt;
+                if st.expected_routes > 0 && rlen >= st.expected_routes {
+                    let elapsed = now_ms().saturating_sub(st.started_at_ms).max(1);
+                    let _ = st.metrics.ospf_converged_ms.compare_exchange(
+                        0,
+                        elapsed,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    );
+                }
                 if should_flood && st.cfg.role == NodeRole::Router {
                     flood_signed_lsa_to_peers(st, &lsa, sig_lo, sig_hi, Some(peer_id)).await;
                 }

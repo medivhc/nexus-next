@@ -231,6 +231,18 @@ class NetnsBench:
             raise RuntimeError("nexus-mesh C did not write status file")
         self.wait_ping("A", vip_c, 20.0)
 
+        # 读取真实多线程守护进程上报的 OSPF 多跳收敛耗时（毫秒）
+        conv_samples: list[float] = []
+        for sf in (st_a, st_c):
+            if sf.is_file():
+                try:
+                    val = json.loads(sf.read_text(encoding="utf-8")).get("ospf_convergence_ms")
+                    if isinstance(val, (int, float)) and val > 0:
+                        conv_samples.append(float(val))
+                except Exception:
+                    pass
+        ospf_conv_ms = max(conv_samples) if conv_samples else None
+
         rows = []
         for loss in losses:
             self.write_emu(loss)
@@ -240,7 +252,7 @@ class NetnsBench:
             m["mode"] = "nexus-mesh-v2"
             rows.append(m)
         self.down()
-        return rows
+        return rows, ospf_conv_ms
 
     def run_easytier(self, losses: list[float]) -> list[dict[str, float]]:
         self.up()
@@ -295,7 +307,7 @@ def main() -> int:
     losses = [float(x) for x in args.loss.split(",") if x.strip()]
     bench = NetnsBench(args)
     try:
-        nx_rows = bench.run_nexus_mesh_v2(losses)
+        nx_rows, ospf_conv_ms = bench.run_nexus_mesh_v2(losses)
         et_rows = bench.run_easytier(losses)
     finally:
         bench.down()
@@ -306,13 +318,17 @@ def main() -> int:
     tp_ratios = [by_nx[l]["bulk_mbit"] / max(0.01, by_et[l]["bulk_mbit"]) for l in loss_points]
     p99_ratios = [by_nx[l]["echo_p99_ms"] / max(0.01, by_et[l]["echo_p99_ms"]) for l in loss_points]
 
+    metrics: dict[str, dict[str, object]] = {
+        "mesh_loss_throughput_ratio": {"value": round(min(tp_ratios), 4), "env": "netns"},
+        "mesh_loss_p99_ratio": {"value": round(max(p99_ratios), 4), "env": "netns"},
+    }
+    if ospf_conv_ms is not None:
+        metrics["mesh_ospf_convergence_ms"] = {"value": round(ospf_conv_ms, 2), "env": "netns"}
+
     bundle = {
         "env": "netns",
         "raw": {"nexus_mesh_v2": nx_rows, "easytier": et_rows},
-        "metrics": {
-            "mesh_loss_throughput_ratio": {"value": round(min(tp_ratios), 4), "env": "netns"},
-            "mesh_loss_p99_ratio": {"value": round(max(p99_ratios), 4), "env": "netns"},
-        },
+        "metrics": metrics,
     }
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(bundle, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

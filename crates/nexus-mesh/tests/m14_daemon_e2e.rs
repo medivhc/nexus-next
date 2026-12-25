@@ -65,6 +65,7 @@ async fn m14_three_node_multihop_ospf_l3_ipv4_ipv6_live_udp() {
             public_backbone: true,
             listen_udp: "127.0.0.1:0".parse().unwrap(),
             relay_udp: None,
+            relay_wss: None,
             peers: vec![
                 PeerBootstrap {
                     name: "alice".into(),
@@ -104,6 +105,7 @@ async fn m14_three_node_multihop_ospf_l3_ipv4_ipv6_live_udp() {
             public_backbone: false,
             listen_udp: "127.0.0.1:0".parse().unwrap(),
             relay_udp: None,
+            relay_wss: None,
             peers: vec![PeerBootstrap {
                 name: "bob".into(),
                 node_id: kpb.node_id(),
@@ -130,6 +132,7 @@ async fn m14_three_node_multihop_ospf_l3_ipv4_ipv6_live_udp() {
             public_backbone: false,
             listen_udp: "127.0.0.1:0".parse().unwrap(),
             relay_udp: None,
+            relay_wss: None,
             peers: vec![PeerBootstrap {
                 name: "bob".into(),
                 node_id: kpb.node_id(),
@@ -211,6 +214,7 @@ async fn m14_live_lossy_udp_21pct_drop_rs_fec_100pct_recovery() {
             public_backbone: false,
             listen_udp: "127.0.0.1:0".parse().unwrap(),
             relay_udp: None,
+            relay_wss: None,
             peers: vec![PeerBootstrap {
                 name: "fec-a".into(),
                 node_id: kpa.node_id(),
@@ -269,6 +273,7 @@ async fn m14_live_lossy_udp_21pct_drop_rs_fec_100pct_recovery() {
             public_backbone: false,
             listen_udp: "127.0.0.1:0".parse().unwrap(),
             relay_udp: None,
+            relay_wss: None,
             peers: vec![PeerBootstrap {
                 name: "fec-b".into(),
                 node_id: kpb.node_id(),
@@ -347,6 +352,7 @@ async fn m14_direct_udp_to_443_relay_failover_under_300ms() {
             public_backbone: false,
             listen_udp: "127.0.0.1:0".parse().unwrap(),
             relay_udp: Some(relay.udp_addr()),
+            relay_wss: None,
             peers: vec![PeerBootstrap {
                 name: "fo-a".into(),
                 node_id: kpa.node_id(),
@@ -374,6 +380,7 @@ async fn m14_direct_udp_to_443_relay_failover_under_300ms() {
             public_backbone: false,
             listen_udp: "127.0.0.1:0".parse().unwrap(),
             relay_udp: Some(relay.udp_addr()),
+            relay_wss: None,
             peers: vec![PeerBootstrap {
                 name: "fo-b".into(),
                 node_id: kpb.node_id(),
@@ -418,4 +425,97 @@ async fn m14_direct_udp_to_443_relay_failover_under_300ms() {
         .unwrap();
     assert_eq!(got2, p2);
     assert!(t0.elapsed() < Duration::from_millis(300));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m15_wss_443_relay_fallback_when_udp_blocked() {
+    let relay = RelayServer::start("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let wss_addr = relay.tcp_addr();
+
+    let root_seed = seed_for("root-wss-fb");
+    let net_id = NetworkId(seed_for("net-wss-fb"));
+    let sa = seed_for("wss-a");
+    let sb = seed_for("wss-b");
+    let kpa = StaticKeypair::from_ed25519_seed(sa);
+    let kpb = StaticKeypair::from_ed25519_seed(sb);
+    let all = vec![kpa.node_id(), kpb.node_id()];
+
+    let (tun_b, _tx_b, mut rx_b) = L3TunInterface::open_virtual(64);
+    let node_b = MeshDaemon::start(
+        MeshDaemonConfig {
+            node_name: "wss-b".into(),
+            node_seed: sb,
+            root_seed,
+            network_id: net_id,
+            role: NodeRole::Router,
+            public_backbone: false,
+            listen_udp: "127.0.0.1:0".parse().unwrap(),
+            relay_udp: None,
+            relay_wss: Some(wss_addr),
+            peers: vec![PeerBootstrap {
+                name: "wss-a".into(),
+                node_id: kpa.node_id(),
+                x25519_public: kpa.x25519_public(),
+                direct_addr: None,
+            }],
+            all_member_ids: all.clone(),
+            proxy_subnets: vec![],
+            fec_mode: FecMode::Off,
+            status_file: None,
+        },
+        tun_b,
+    )
+    .await
+    .unwrap();
+
+    let (tun_a, tx_a, _rx_a) = L3TunInterface::open_virtual(64);
+    let node_a = MeshDaemon::start(
+        MeshDaemonConfig {
+            node_name: "wss-a".into(),
+            node_seed: sa,
+            root_seed,
+            network_id: net_id,
+            role: NodeRole::Router,
+            public_backbone: false,
+            listen_udp: "127.0.0.1:0".parse().unwrap(),
+            relay_udp: None,
+            relay_wss: Some(wss_addr),
+            peers: vec![PeerBootstrap {
+                name: "wss-b".into(),
+                node_id: kpb.node_id(),
+                x25519_public: kpb.x25519_public(),
+                direct_addr: None,
+            }],
+            all_member_ids: all,
+            proxy_subnets: vec![],
+            fec_mode: FecMode::Off,
+            status_file: None,
+        },
+        tun_a,
+    )
+    .await
+    .unwrap();
+
+    // 全程零直连 UDP，仅经 WSS(443) 盲转中继完成 Ed25519 签名注册、Noise 握手与 OSPF 收敛！
+    wait_for_established(&node_a, 1, 1).await;
+    wait_for_established(&node_b, 1, 1).await;
+
+    let conv_a = node_a
+        .status()
+        .await
+        .ospf_convergence_ms
+        .expect("ospf_convergence_ms should be recorded");
+    assert!(conv_a <= 1000, "OSPF convergence too slow: {conv_a}ms");
+
+    let va = node_a.virtual_address().ipv4;
+    let vb = node_b.virtual_address().ipv4;
+    let pkt = build_ipv4_packet(va, vb, 1, b"over-wss-443-only");
+    tx_a.send(pkt.clone()).await.unwrap();
+    let got = timeout(Duration::from_secs(2), rx_b.recv())
+        .await
+        .expect("timeout receiving L3 packet over WSS relay")
+        .unwrap();
+    assert_eq!(got, pkt);
 }

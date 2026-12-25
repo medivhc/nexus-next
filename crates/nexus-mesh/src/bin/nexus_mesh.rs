@@ -25,6 +25,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut node_name = "node-a".to_string();
     let mut listen_udp: SocketAddr = "0.0.0.0:34400".parse()?;
     let mut relay_udp: Option<SocketAddr> = None;
+    let mut relay_wss: Option<SocketAddr> = None;
     let mut role = NodeRole::Router;
     let mut public_backbone = false;
     let mut tun_name: Option<String> = Some("nm0".to_string());
@@ -52,6 +53,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--relay" => {
                 i += 1;
                 relay_udp = Some(args[i].parse()?);
+            }
+            "--relay-wss" => {
+                i += 1;
+                relay_wss = Some(args[i].parse()?);
             }
             "--role" => {
                 i += 1;
@@ -176,6 +181,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         public_backbone,
         listen_udp,
         relay_udp,
+        relay_wss,
         peers,
         all_member_ids,
         proxy_subnets,
