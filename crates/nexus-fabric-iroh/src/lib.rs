@@ -2388,11 +2388,11 @@ mod tests {
     fn supplement_fallback_only_when_all_hint_relays_failed() {
         let own: RelayUrl = "https://signal.bewith.link".parse().unwrap();
         let other: RelayUrl = "https://relay-b.example".parse().unwrap();
-        assert!(!should_supplement_fallback(&[], &[own.clone()]));
-        assert!(!should_supplement_fallback(&[own.clone()], &[]));
+        assert!(!should_supplement_fallback(&[], std::slice::from_ref(&own)));
+        assert!(!should_supplement_fallback(std::slice::from_ref(&own), &[]));
         assert!(!should_supplement_fallback(
             &[own.clone(), other.clone()],
-            &[own.clone()]
+            std::slice::from_ref(&own)
         ));
         assert!(should_supplement_fallback(
             &[own.clone(), other.clone()],
