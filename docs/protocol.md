@@ -267,3 +267,8 @@ M7.1 起，同一协议主版本内的任何两个版本互相连得上（R65）
 本机控制通道追加 `CtlRequest::PublishGroup`、`ServiceGroups`、`ConnectGroup`，`CtlResponse::ServiceGroups`，`RouteExplanation::Device`。
 （19.16 未使用：原留给 #141，合并时改为 19.20。）
 
+
+
+### 19.35：实验 Task Authority 所有者接口（R261）
+
+Native-only `TaskAuthorityOwner` request/response and local control variants are appended; a 19.34 peer rejects the unknown request explicitly. Exact authority ID and target ID, Device identity only; no direct-job fallback. Owner receipt never includes a claim token. See `docs/design/task-authority-owner-daemon.md` for local opt-in and limits.

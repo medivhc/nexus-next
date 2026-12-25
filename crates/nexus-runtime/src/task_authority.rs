@@ -5,12 +5,14 @@ use std::collections::BTreeSet;
 use nexus_core_proto::{NodeId, PublicKey, Timestamp};
 use nexus_core_proto::authz::Principal;
 use nexus_core_proto::roster::SignedRoster;
-use nexus_core_proto::task_authority::{Grant, Receipt, View};
+use nexus_core_proto::task_authority::{Grant, View};
 use nexus_sys::System;
 use sha2_webpush::{Digest, Sha256};
 use crate::task_authority_store::{AuthorityStore, StoreError};
 
 /// Local administrator policy, not a remotely mutable object.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuthorityPolicy {
     pub root: PublicKey,
     pub authority: NodeId,
@@ -18,9 +20,18 @@ pub struct AuthorityPolicy {
     pub grants: BTreeSet<Grant>,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum OpenMode {
     Initialize,
     Resume,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartupConfig {
+    pub policy: AuthorityPolicy,
+    pub mode: OpenMode,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -40,18 +51,7 @@ impl From<StoreError> for AuthorityError {
     }
 }
 
-/// Owner operations intentionally cannot specify an owner, job ID for submit,
-/// supplied timestamp, roster, policy, or claim token.
-pub enum OwnerRequest {
-    Submit { target: NodeId, capability: String, input: Vec<u8>, key: String, ttl_ms: u64 },
-    Status { id: String },
-    Cancel { id: String },
-}
-#[derive(Debug, PartialEq, Eq)]
-pub enum OwnerReply {
-    Receipt(Box<Receipt>),
-    Canceled,
-}
+pub use nexus_core_proto::task_authority::{OwnerRequest, OwnerReply};
 
 /// No generic closure invocation from callers. Exactly one such adapter may
 /// own a data directory. Daemon startup/disable lifecycle is still to be wired.
@@ -81,6 +81,26 @@ impl AuthorityPolicy {
 }
 
 impl AuthorityService {
+    /// Startup only: before accepting any requests. Missing config disables
+    /// earlier grants in the same atomic snapshot. A future re-enable must use
+    /// a strictly newer revision; stale queued work remains quarantined.
+    pub fn startup<S: System>(system: &S, config: Option<StartupConfig>,
+        root: Option<PublicKey>, id: NodeId, signed: Option<&SignedRoster>) -> Result<Option<Self>, AuthorityError> {
+        if let Some(config) = config {
+            if config.policy.grants.is_empty() { return Err(AuthorityError::Denied); }
+            return Self::open(system, config.policy, root.ok_or(AuthorityError::Denied)?,
+                id, signed.ok_or(AuthorityError::Denied)?, config.mode).map(Some);
+        }
+        let Some(bytes) = system.store_get(crate::task_authority_store::KEY_AUTHORITY)
+            .map_err(|_| AuthorityError::StorageUnavailable)? else { return Ok(None); };
+        let root = root.ok_or(AuthorityError::Denied)?;
+        let signed = signed.ok_or(AuthorityError::Denied)?;
+        let revision = AuthorityStore::disabled_revision(&bytes, root, id)?;
+        let policy = AuthorityPolicy { root, authority: id, revision, grants: BTreeSet::new() };
+        Self::open(system, policy, root, id, signed, OpenMode::Resume)?;
+        Ok(None)
+    }
+
     /// Explicit local startup; never infer initialization from a missing key.
     pub fn open<S: System>(system: &S, policy: AuthorityPolicy, local_root: PublicKey,
         local_id: NodeId, signed: &SignedRoster, mode: OpenMode) -> Result<Self, AuthorityError> {

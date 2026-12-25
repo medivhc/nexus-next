@@ -197,3 +197,54 @@ fn typed_owner_uses_signed_roster_and_local_policy_not_reachability() {
     assert_eq!(service.owner(&sys, root.public(), A, &signed, S, &Principal::Device, status()),
         Err(AuthorityError::Rejected));
 }
+
+// covers: R261
+#[test]
+fn node_owner_rpc_startup_disable_and_reenable_fence_old_queue() {
+    use crate::task_authority::{AuthorityPolicy, StartupConfig, OpenMode, OwnerReply, OwnerRequest};
+    use nexus_core_proto::roster::{Device, DeviceRole, Roster};
+    let sys = TestSystem(Rc::new(TestState::default()));
+    let root = SecretKey::from_seed([23; 32]);
+    let signed = Roster { root: root.public(), version: 1,
+        devices: [A, S, T, X].into_iter().enumerate().map(|(i, node_id)| Device {
+            node_id, name: format!("node-{i}"), role: DeviceRole::Admin, added_at: Timestamp(0),
+        }).collect(), revoked_agents: vec![], web_keys: vec![], anchor: None,
+    }.sign(&root);
+    save(&sys, KEY_ROOT_PUB, &root.public()).unwrap();
+    save(&sys, KEY_ROSTER, &signed).unwrap();
+    let policy = |revision, mode| StartupConfig { policy: AuthorityPolicy {
+        root: root.public(), authority: A, revision, grants: BTreeSet::from([grant()]),
+    }, mode };
+    let transport = || TestTransport { id: 1, network: None };
+    let submit = || OwnerRequest::Submit { target: T, capability: "echo".into(),
+        input: b"payload".to_vec(), key: "key".into(), ttl_ms: 0 };
+    let rpc = |node: &Node<TestTransport, TestSystem>, peer, request| {
+        let body = Request::TaskAuthorityOwner(request);
+        node.handle_rpc(peer, RequestHeader::new(1, Principal::Device, &body), body)
+    };
+    let node = Node::new_with_task_authority(transport(), sys.clone(), "authority", false,
+        Some(policy(1, OpenMode::Initialize))).unwrap();
+    assert!(matches!(rpc(&node, X, submit()), Dispatch::Reply(Response::Error(_))));
+    let Dispatch::Reply(Response::TaskAuthorityOwner(OwnerReply::Receipt(receipt))) = rpc(&node, S, submit()) else {
+        panic!("expected queued owner receipt")
+    };
+    assert_eq!(receipt.job.status, JobStatus::Queued);
+    drop(node);
+    let node = Node::new_with_task_authority(transport(), sys.clone(), "authority", false,
+        Some(policy(1, OpenMode::Resume))).unwrap();
+    assert!(matches!(rpc(&node, S, submit()), Dispatch::Reply(Response::TaskAuthorityOwner(OwnerReply::Receipt(ref r))) if r == &receipt));
+    drop(node);
+    let node = Node::new(transport(), sys.clone(), "authority").unwrap();
+    assert!(matches!(rpc(&node, S, submit()), Dispatch::Reply(Response::Error(_))));
+    drop(node);
+    assert!(Node::new_with_task_authority(transport(), sys.clone(), "authority", false,
+        Some(policy(1, OpenMode::Resume))).is_err());
+    assert!(Node::new_with_task_authority(transport(), sys.clone(), "authority", false,
+        Some(policy(2, OpenMode::Resume))).is_err());
+    let node = Node::new_with_task_authority(transport(), sys, "authority", false,
+        Some(policy(3, OpenMode::Resume))).unwrap();
+    let Dispatch::Reply(Response::TaskAuthorityOwner(OwnerReply::Receipt(rejected))) = rpc(&node, S,
+        OwnerRequest::Status { id: receipt.job.id.clone() }) else { panic!("expected terminal receipt") };
+    assert_eq!(rejected.job.status, JobStatus::Failed);
+    assert_eq!(rejected.job.error.unwrap().code, "grant_unverified");
+}

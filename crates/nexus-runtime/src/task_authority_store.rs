@@ -56,6 +56,14 @@ impl AuthorityStore {
         Ok(store)
     }
 
+    pub(super) fn disabled_revision(bytes: &[u8], root: nexus_core_proto::PublicKey, authority: nexus_core_proto::NodeId) -> Result<u64, StoreError> {
+        if bytes.len() > MAX_SNAPSHOT_BYTES { return Err(StoreError::TooLarge); }
+        let (state, rest) = postcard::take_from_bytes::<AuthorityState>(bytes).map_err(|_| StoreError::InvalidSnapshot)?;
+        if !rest.is_empty() { return Err(StoreError::InvalidSnapshot); }
+        state.validate_decoded_state(root, authority).map_err(|_| StoreError::InvalidSnapshot)?;
+        state.disabled_revision().ok_or(StoreError::InvalidSnapshot)
+    }
+
     pub(super) fn decode(bytes: &[u8], view: &View<'_>) -> Result<AuthorityState, StoreError> {
         if bytes.len() > MAX_SNAPSHOT_BYTES {
             return Err(StoreError::TooLarge);

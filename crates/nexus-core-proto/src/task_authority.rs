@@ -45,11 +45,25 @@ struct Record {
 }
 
 /// Owner receipt intentionally excludes claim token.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Receipt {
     pub authority: NodeId,
     pub target: NodeId,
     pub job: Job,
+}
+
+/// Owner operations intentionally cannot specify an owner, job ID for submit,
+/// supplied timestamp, roster, policy, or claim token.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OwnerRequest {
+    Submit { target: NodeId, capability: String, input: Vec<u8>, key: String, ttl_ms: u64 },
+    Status { id: String },
+    Cancel { id: String },
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OwnerReply {
+    Receipt(Box<Receipt>),
+    Canceled,
 }
 
 /// Returned only to the authenticated target on a successful claim.
@@ -88,6 +102,11 @@ pub const MAX_GRANTS: usize = 64;
 pub const MAX_MEMBERS: usize = 4096;
 
 impl AuthorityState {
+    /// Local startup lifecycle; an empty grant set records durable disablement.
+    pub fn disabled_revision(&self) -> Option<u64> {
+        if self.grants.is_empty() { Some(self.revision) } else { self.revision.checked_add(1) }
+    }
+
     pub fn new(view: &View<'_>) -> Result<Self, String> {
         Self::validate_view(view)?;
         Ok(Self { version: 1, root: view.root, authority: view.authority,
