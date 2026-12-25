@@ -21,7 +21,7 @@ class ShardMapTests(unittest.TestCase):
     def test_expected_shards_and_build_ownership(self):
         self.assertEqual(
             list(ci_shards.SHARD_NAMES),
-            ["build", "l0", "l1-core", "l2-sim", "l3-core-a", "l3-core-b", "l3-core-c", "l3-real", "l3-infra"],
+            ["build", "l0", "l1-core", "l2-sim-a", "l2-sim-b", "l3-core-a", "l3-core-b", "l3-core-c", "l3-real-a", "l3-real-b", "l3-infra"],
         )
         self.assertEqual(ci_shards.STEP_TO_SHARD["编译测试"], "build")
         self.assertEqual(ci_shards.STEP_TO_SHARD["构建运行二进制"], "build")
@@ -40,7 +40,7 @@ class ShardMapTests(unittest.TestCase):
         self.assertTrue(ci_shards.should_run("build", "编译测试"))
         self.assertFalse(ci_shards.should_run("l1-core", "编译测试"))
         self.assertTrue(ci_shards.should_run("l3-infra", "L3 多路径（延迟）"))
-        self.assertFalse(ci_shards.should_run("l3-real", "L3 多路径（延迟）"))
+        self.assertFalse(ci_shards.should_run("l3-real-b", "L3 多路径（延迟）"))
 
     def test_unknown_group_or_step_fails_closed(self):
         with self.assertRaises(ValueError):

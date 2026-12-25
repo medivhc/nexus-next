@@ -272,7 +272,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [l1-core, l2-sim, l3-core-a, l3-core-b, l3-core-c, l3-real, l3-infra]
+        group: [l1-core, l2-sim-a, l2-sim-b, l3-core-a, l3-core-b, l3-core-c, l3-real-a, l3-real-b, l3-infra]
     env:
       NEXUS_CI_PR_MODE: ${{ github.event_name == 'pull_request' && '1' || '0' }}
       NEXUS_CI_GROUP: ${{ matrix.group }}
