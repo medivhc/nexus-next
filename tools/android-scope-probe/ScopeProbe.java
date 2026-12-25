@@ -1,0 +1,249 @@
+package link.bewith.nexus;
+
+import android.app.Activity;
+import android.app.Instrumentation;
+import android.content.Context;
+import android.content.Intent;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.LinkProperties;
+import android.net.NetworkRequest;
+import android.net.VpnService;
+import android.os.Bundle;
+import android.os.ParcelFileDescriptor;
+import android.os.SystemClock;
+import java.io.IOException;
+import java.io.File;
+import java.nio.file.Files;
+import java.util.Arrays;
+import java.net.Socket;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+
+/** Test-only APK. Never included in the actual Nexus application. */
+public final class ScopeProbe extends Instrumentation {
+    private Bundle args;
+    public static final class TestVpn extends VpnService {
+        static final CountDownLatch ready = new CountDownLatch(1);
+        static volatile TestVpn instance;
+        static volatile Throwable failure;
+        private ParcelFileDescriptor tun;
+        @Override public int onStartCommand(Intent intent, int flags, int startId) {
+            try {
+                tun = new Builder().setSession("scope-fixture")
+                        .addAddress("198.18.0.1", 32)
+                        .addRoute(intent.getStringExtra("host"), 32).establish();
+                if (tun == null) throw new IOException("VPN establish returned null");
+                instance = this;
+            } catch (Throwable t) {
+                failure = t;
+            } finally {
+                ready.countDown();
+            }
+            return START_NOT_STICKY;
+        }
+        @Override public void onDestroy() {
+            if (tun != null) try { tun.close(); } catch (IOException ignored) {}
+            super.onDestroy();
+        }
+    }
+
+    @Override public void onCreate(Bundle arguments) {
+        super.onCreate(arguments);
+        args = arguments;
+        start();
+    }
+    private static void require(boolean ok, String why) {
+        if (!ok) throw new AssertionError(why);
+    }
+    private static void rejected(WorkspaceNetworkScope scope, long handle) throws IOException {
+        try {
+            scope.authorize("fixture", handle, false, false);
+        } catch (IOException expected) { return; }
+        throw new AssertionError("unapproved handle unexpectedly accepted");
+    }
+    private static void rejectedConnect(WorkspaceNetworkScope scope, WorkspaceNetworkScope.Grant grant,
+                                        String host, int port) throws IOException {
+        try (WorkspaceNetworkScope.Connection ignored = scope.connect(grant, host, port, 1000)) {
+            throw new AssertionError("stale grant unexpectedly connected");
+        } catch (IOException expected) { /* fail closed */ }
+    }
+
+    private static final class NetworkEvidence extends ConnectivityManager.NetworkCallback {
+        private final StringBuilder events = new StringBuilder();
+        synchronized void add(String msg) {
+            if (events.length() < 4000) events.append(msg).append("; ");
+        }
+        synchronized String summary() { return events.toString(); }
+        @Override public void onAvailable(Network n) { add("available"); }
+        @Override public void onLost(Network n) { add("lost"); }
+        @Override public void onBlockedStatusChanged(Network n, boolean blocked) { add("blocked=" + blocked); }
+        @Override public void onLinkPropertiesChanged(Network n, LinkProperties p) {
+            add("link=true dnsCount=" + p.getDnsServers().size());
+        }
+        @Override public void onCapabilitiesChanged(Network n, NetworkCapabilities c) {
+            add("wifi=" + c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                    + " cell=" + c.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                    + " vpn=" + c.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                    + " internet=" + c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    + " validated=" + c.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                    + " unmetered=" + c.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+                    + " notVpn=" + c.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN));
+        }
+    }
+
+    @Override public void onStart() {
+        Context ctx = getTargetContext();
+        Bundle result = new Bundle();
+        Intent service = new Intent(ctx, TestVpn.class).putExtra("host", args.getString("route"));
+        int code = Activity.RESULT_CANCELED;
+        ConnectivityManager cm = (ConnectivityManager)ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+        NetworkEvidence evidence = new NetworkEvidence();
+        boolean observing = false;
+        try {
+            cm.registerNetworkCallback(new NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build(), evidence);
+            observing = true;
+            // Observe a real validated Wi-Fi before establishing the non-forwarding test VPN.
+            // Preserve the original post-VPN adapter admission check independently.
+            long validationEnd = SystemClock.elapsedRealtime() + 60000;
+            boolean validated = false;
+            while (!validated && SystemClock.elapsedRealtime() < validationEnd) {
+                for (Network network : cm.getAllNetworks()) {
+                    NetworkCapabilities caps = cm.getNetworkCapabilities(network);
+                    if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                            && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                            && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)) {
+                        validated = true;
+                        break;
+                    }
+                }
+                if (!validated) SystemClock.sleep(500);
+            }
+            result.putString("pre_vpn_validation", validated ? "PASS" : "NOT_RUN");
+            require(validated, "NOT_RUN: no validated Wi-Fi before VPN startup");
+            require(VpnService.prepare(ctx) == null, "test VPN permission not granted");
+            ctx.startService(service);
+            require(TestVpn.ready.await(20, TimeUnit.SECONDS), "test VPN did not start");
+            require(TestVpn.failure == null && TestVpn.instance != null, "VPN establish " + TestVpn.failure);
+            String hostname = args.getString("host");
+            int port = Integer.parseInt(args.getString("port"));
+            try (WorkspaceNetworkScope scope = new WorkspaceNetworkScope(TestVpn.instance)) {
+                rejected(scope, 0);
+                rejected(scope, Long.MAX_VALUE);
+                WorkspaceNetworkScope.Grant grant = null;
+                long end = SystemClock.elapsedRealtime() + 60000;
+                while (grant == null && SystemClock.elapsedRealtime() < end) {
+                    for (Network network : cm.getAllNetworks()) {
+                        NetworkCapabilities caps = cm.getNetworkCapabilities(network);
+                        if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) continue;
+                        try { grant = scope.authorize("fixture", network.getNetworkHandle(), false, false); }
+                        catch (IOException ignored) { /* still awaiting full callback state */ }
+                        if (grant != null) break;
+                    }
+                    if (grant == null) SystemClock.sleep(500);
+                }
+                require(grant != null, "NOT_RUN: no eligible unmetered validated Wi-Fi network after callbacks");
+                try (WorkspaceNetworkScope.Connection connection = scope.connect(grant, hostname, port, 8000)) {
+                    Socket socket = connection.socket();
+                    socket.setSoTimeout(8000);
+                    socket.getOutputStream().write(81);
+                    socket.getOutputStream().flush();
+                    require(socket.getInputStream().read() == 82, "wrong fixture reply");
+                    result.putString("bound_socket", "PASS: approved Wi-Fi path reached controlled TCP fixture through active test VPN");
+                    File dir = new File(ctx.getFilesDir(), "scope-delivery");
+                    require(dir.mkdir(), "fresh fixture directory required");
+                    File good = new File(dir, "good.bin");
+                    File corrupt = new File(dir, "corrupt.bin");
+                    File partial = new File(dir, "partial.bin");
+                    byte[] bytes = PinnedFixtureDelivery.content();
+                    byte[] digest = PinnedFixtureDelivery.sha256().digest(bytes);
+                    final WorkspaceNetworkScope.Grant selected = grant;
+                    try {
+                        PinnedFixtureDelivery.deliver(scope, selected, "other", hostname, port, port,
+                                corrupt, bytes.length, digest, 'P', null);
+                        throw new AssertionError("unauthorized task accepted");
+                    } catch (IOException expected) { /* before socket */ }
+                    try {
+                        PinnedFixtureDelivery.deliver(scope, selected, "fixture", "not-allowed.test", port, port,
+                                corrupt, bytes.length, digest, 'P', null);
+                        throw new AssertionError("unauthorized source accepted");
+                    } catch (IOException expected) { /* before socket */ }
+                    PinnedFixtureDelivery.deliver(scope, selected, "fixture", hostname, port, port,
+                            good, bytes.length, digest, 'P', null);
+                    require(Arrays.equals(Files.readAllBytes(good.toPath()), bytes), "published bytes mismatch");
+                    try {
+                        PinnedFixtureDelivery.deliver(scope, selected, "fixture", hostname, port, port,
+                                corrupt, bytes.length, digest, 'C', null);
+                        throw new AssertionError("corrupt fixture published");
+                    } catch (IOException expected) {
+                        require("fixture hash mismatch".equals(expected.getMessage()), "unexpected corrupt result " + expected);
+                    }
+                    require(!corrupt.exists(), "corrupt file visible");
+                    try {
+                        PinnedFixtureDelivery.deliver(scope, selected, "fixture", hostname, port, port,
+                                good, bytes.length, digest, 'P', null);
+                        throw new AssertionError("existing file overwrite accepted");
+                    } catch (IOException expected) { /* before socket */ }
+                    final File collision = new File(dir, "collision.bin");
+                    final byte[] sentinel = {9, 8, 7};
+                    try {
+                        PinnedFixtureDelivery.deliver(scope, selected, "fixture", hostname, port, port,
+                                collision, bytes.length, digest, 'P', new PinnedFixtureDelivery.Checkpoint() {
+                            @Override public void afterFirstChunk() throws IOException {
+                                Files.write(collision.toPath(), sentinel, java.nio.file.StandardOpenOption.CREATE_NEW);
+                            }
+                        });
+                        throw new AssertionError("late destination collision overwritten");
+                    } catch (IOException expected) {
+                        require("fixture destination occupied at publish".equals(expected.getMessage()),
+                                "unexpected collision result " + expected);
+                    }
+                    require(Arrays.equals(Files.readAllBytes(collision.toPath()), sentinel), "collision replaced");
+                    Files.delete(collision.toPath());
+                    final boolean[] partialReceived = {false};
+                    try {
+                        PinnedFixtureDelivery.deliver(scope, selected, "fixture", hostname, port, port,
+                                partial, bytes.length, digest, 'L', new PinnedFixtureDelivery.Checkpoint() {
+                            @Override public void afterFirstChunk() throws IOException {
+                                partialReceived[0] = true;
+                                // Actual network invalidation while bytes are staged and not published.
+                                try (ParcelFileDescriptor pfd = getUiAutomation().executeShellCommand("svc wifi disable");
+                                     java.io.FileInputStream in = new java.io.FileInputStream(pfd.getFileDescriptor())) {
+                                    while (in.read() != -1) {}
+                                }
+                            }
+                        });
+                        throw new AssertionError("interrupted fixture published");
+                    } catch (IOException expected) {
+                        require(partialReceived[0], "loss fixture never received bytes: " + expected);
+                    }
+                    require(!partial.exists(), "partial file visible");
+                    require(Arrays.equals(Files.readAllBytes(good.toPath()), bytes), "good file replaced");
+                    require(dir.list() != null && dir.list().length == 1, "temporary files leaked");
+                    result.putString("pinned_delivery", "PASS: 32768 exact bytes, corrupt and interrupted denied, no overwrite or partial publish");
+                    Files.delete(good.toPath());
+                    Files.delete(dir.toPath());
+                    // Existing tracked Q connection must close on the same network loss.
+                    long lossEnd = SystemClock.elapsedRealtime() + 20000;
+                    while (!socket.isClosed() && SystemClock.elapsedRealtime() < lossEnd) SystemClock.sleep(250);
+                    require(socket.isClosed(), "network loss/reclassification failed to close tracked socket");
+                    rejectedConnect(scope, grant, hostname, port);
+                    result.putString("loss", "PASS: callback invalidated connection and denied old grant");
+                }
+                scope.close();
+                rejectedConnect(scope, grant, hostname, port);
+                result.putString("scope_probe", "PASS");
+                code = Activity.RESULT_OK;
+            }
+        } catch (Throwable t) {
+            result.putString("scope_probe", "FAIL: " + android.util.Log.getStackTraceString(t));
+        } finally {
+            if (observing) cm.unregisterNetworkCallback(evidence);
+            result.putString("network_callbacks", evidence.summary());
+            ctx.stopService(service);
+            finish(code, result);
+        }
+    }
+}

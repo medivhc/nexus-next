@@ -599,12 +599,18 @@ impl World {
     /// 以新的参数（`daemon` 之后的部分，替换默认的 `--local-only`）重启节点的常驻程序，保留数据目录。
     /// 只在真实后端：用于锚点这样需要真实网络服务的设备。
     pub async fn restart(&self, node: &str, args: &[&str]) {
+        self.restart_with_ready_timeout(node, args, Duration::from_secs(10)).await;
+    }
+
+    /// Real restart with an explicit readiness budget, e.g. for the daemon's
+    /// deliberate 30-second crash-loop backoff. The old process is still killed.
+    pub async fn restart_with_ready_timeout(&self, node: &str, args: &[&str], ready_timeout: Duration) {
         let Inner::Real(real) = &self.inner else { panic!("restart 只用于真实后端") };
         real.kill(node);
         // 被杀掉的常驻程序留下的控制套接字文件不代表新的已经就绪。
         let _ = std::fs::remove_file(real.dirs[node].join("ctl.sock"));
         real.spawn_daemon(node, args);
-        real.wait_ready(node, args);
+        real.wait_ready_with_timeout(node, args, ready_timeout);
     }
 
     /// 模拟设备重启：结束常驻程序和所有终端会话的持有进程（连同会话里的程序），再以 `args` 启动常驻程序。
@@ -2182,8 +2188,12 @@ impl RealWorld {
     /// 等常驻程序就绪。`extra` 和启动时的相同：统一入口的端口被别的进程抢先占了时，换一个端口重启
     /// （端口是先绑定再放开选出来的，并行的测试之间难免撞上）。
     fn wait_ready(&self, name: &str, extra: &[&str]) {
+        self.wait_ready_with_timeout(name, extra, Duration::from_secs(10));
+    }
+
+    fn wait_ready_with_timeout(&self, name: &str, extra: &[&str], ready_timeout: Duration) {
         let dir = &self.dirs[name];
-        let mut deadline = Instant::now() + Duration::from_secs(10);
+        let mut deadline = Instant::now() + ready_timeout;
         let mut retries = 0;
         let log_len = || std::fs::metadata(dir.join("daemon.log")).map(|m| m.len()).unwrap_or(0);
         let mut log_from = 0;
@@ -2197,7 +2207,7 @@ impl RealWorld {
                     log_from = log_len();
                     self.proxy_ports.borrow_mut().remove(name);
                     self.spawn_daemon(name, extra);
-                    deadline = Instant::now() + Duration::from_secs(10);
+                    deadline = Instant::now() + ready_timeout;
                     continue;
                 }
                 panic!("节点 {name} 没有就绪（{exited:?}）。日志：\n{log}");
