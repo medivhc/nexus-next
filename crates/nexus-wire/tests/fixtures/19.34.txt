@@ -1,0 +1,3 @@
+# 协议 19.34 新增的消息的编码（待实际 compat 测试确认）
+request.job_list_page 4c000200
+response.job_list_page 2b0000

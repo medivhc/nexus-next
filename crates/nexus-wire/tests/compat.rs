@@ -282,6 +282,7 @@ fn request_samples() -> Vec<(&'static str, Request)> {
         Request::JobResult { job_id: "0102".into() },
         Request::JobCancel { job_id: "0102".into() },
         Request::JobList { capability: Some("cartoon".into()) },
+        Request::JobListPage { capability: None, limit: 2, cursor: None },
     ];
     all.into_iter()
         .map(|r| {
@@ -363,6 +364,7 @@ fn request_samples() -> Vec<(&'static str, Request)> {
                 Request::JobResult { .. } => "request.job_result",
                 Request::JobCancel { .. } => "request.job_cancel",
                 Request::JobList { .. } => "request.job_list",
+                Request::JobListPage { .. } => "request.job_list_page",
             };
             (name, r)
         })
@@ -562,6 +564,7 @@ fn response_samples() -> Vec<(&'static str, Response)> {
         Response::Job(job_sample()),
         Response::JobResult { job: job_sample(), result: Some(b"ok".to_vec()) },
         Response::Jobs(vec![job_sample()]),
+        Response::JobListPage(nexus_wire::JobPage { jobs: vec![], next_cursor: None }),
     ];
     all.into_iter()
         .map(|r| {
@@ -609,6 +612,7 @@ fn response_samples() -> Vec<(&'static str, Response)> {
                 Response::Job(_) => "response.job",
                 Response::JobResult { .. } => "response.job_result",
                 Response::Jobs(_) => "response.jobs",
+                Response::JobListPage(_) => "response.job_list_page",
             };
             (name, r)
         })
