@@ -21,7 +21,7 @@ class ShardMapTests(unittest.TestCase):
     def test_expected_shards_and_build_ownership(self):
         self.assertEqual(
             list(ci_shards.SHARD_NAMES),
-            ["build", "l0", "l1-core", "l2-sim", "l3-core-a", "l3-core-b", "l3-core-c", "l3-real", "l3-infra"],
+            ["build", "l0", "l1-core", "l2-sim-a", "l2-sim-b", "l3-core-a", "l3-core-b", "l3-core-c", "l3-real-a", "l3-real-b", "l3-infra"],
         )
         self.assertEqual(ci_shards.STEP_TO_SHARD["编译测试"], "build")
         self.assertEqual(ci_shards.STEP_TO_SHARD["构建运行二进制"], "build")
@@ -34,6 +34,19 @@ class ShardMapTests(unittest.TestCase):
         self.assertEqual(len(groups), 1)
         self.assertEqual([group.strip() for group in groups[0].split(",")],
                          [name for name in ci_shards.SHARD_NAMES if name not in ("build", "l0")])
+
+    def test_split_target_inventory_unchanged(self):
+        import re
+        script = ci_shards.CI_SH.read_text()
+        for prefix, expected in (
+            ("L2_SIM_", ["adaptive_path","agent","anchor","approval","drive","drive_mount","drive_prefetch","drive_sync","exit","exit_policy","fullnode","join_short","mcp","n3_dns_diag","n6_http_rewrite","network_runtime","open","proxy","recover","root_rotate","scenarios","services","session_restart","share","terminal","upgrade","vault","versions","web","web_approval","web_desktop","web_drive","web_hardware","web_service"]),
+            ("L3_REAL_", ["adaptive_path","agent","anchor","approval","drive","drive_mount","drive_prefetch","drive_sync","exit","exit_policy","fullnode","join_short","mcp","n3_dns_diag","n6_http_rewrite","network_runtime","open","proxy","recover","root_rotate","scenarios","services","session_restart","share","ssh","terminal","upgrade","vault","versions","web","web_approval","web_desktop","web_drive","web_hardware","web_service"]),
+        ):
+            actual = [target for line in script.splitlines()
+                      if line.strip().startswith(prefix)
+                      for target in re.findall(r"--test ([a-z0-9_]+)", line)]
+            self.assertCountEqual(actual, expected)
+            self.assertEqual(len(actual), len(set(actual)))
 
     def test_every_step_belongs_to_exactly_one_shard(self):
         seen: dict[str, str] = {}
