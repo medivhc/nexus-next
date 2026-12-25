@@ -158,6 +158,8 @@ fn classify_pool(
 }
 
 /// R288/R291：把候选 URL 规范化为 RelayUrl；公共 URL 统一走 `canonical_public_relay`。
+/// 浏览器节点只有一个中继、没有候选池，不编这套池清单解析（守 WASM 体积预算）。
+#[cfg(not(target_arch = "wasm32"))]
 fn parse_pool_urls(urls: &[String]) -> io::Result<Vec<RelayUrl>> {
     let mut out = Vec::new();
     for raw in urls {
@@ -513,10 +515,15 @@ impl IrohTransport {
             quic = quic.congestion_controller_factory(std::sync::Arc::new(bbr));
         }
         builder = builder.transport_config(quic.build());
+        // 浏览器节点没有候选池/公共后备注入：known_public 恒空，公共中继的
+        // 识别只靠 canonical_public_relay（Relay::Custom 分类与通告剥离都走它）。
+        #[cfg(not(target_arch = "wasm32"))]
         let known_public: Vec<RelayUrl> = {
             let public_raw = config.public_relay_urls.clone().unwrap_or_else(public_relay_urls);
             parse_pool_urls(&public_raw).unwrap_or_default()
         };
+        #[cfg(target_arch = "wasm32")]
+        let known_public: Vec<RelayUrl> = Vec::new();
         let mut relay = Vec::new();
         #[allow(unused_mut, unused_variables)]
         let mut fallback_relays: Vec<RelayUrl> = Vec::new();

@@ -3392,6 +3392,7 @@ dependencies = [
  "nexus-wire",
  "serde_json",
  "tokio",
+ "tracing",
  "wasm-bindgen",
  "wasm-bindgen-futures",
 ]
@@ -3422,6 +3423,7 @@ dependencies = [
  "ring",
  "russh",
  "tokio",
+ "tracing",
  "wasm-bindgen",
  "wasm-bindgen-futures",
 ]
