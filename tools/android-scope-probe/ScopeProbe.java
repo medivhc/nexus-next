@@ -138,6 +138,22 @@ public final class ScopeProbe extends Instrumentation {
                                 good, bytes.length, digest, 'P', null);
                         throw new AssertionError("existing file overwrite accepted");
                     } catch (IOException expected) { /* before socket */ }
+                    final File collision = new File(dir, "collision.bin");
+                    final byte[] sentinel = {9, 8, 7};
+                    try {
+                        PinnedFixtureDelivery.deliver(scope, selected, "fixture", hostname, port, port,
+                                collision, bytes.length, digest, 'P', new PinnedFixtureDelivery.Checkpoint() {
+                            @Override public void afterFirstChunk() throws IOException {
+                                Files.write(collision.toPath(), sentinel, java.nio.file.StandardOpenOption.CREATE_NEW);
+                            }
+                        });
+                        throw new AssertionError("late destination collision overwritten");
+                    } catch (IOException expected) {
+                        require("fixture destination occupied at publish".equals(expected.getMessage()),
+                                "unexpected collision result " + expected);
+                    }
+                    require(Arrays.equals(Files.readAllBytes(collision.toPath()), sentinel), "collision replaced");
+                    Files.delete(collision.toPath());
                     final boolean[] partialReceived = {false};
                     try {
                         PinnedFixtureDelivery.deliver(scope, selected, "fixture", hostname, port, port,

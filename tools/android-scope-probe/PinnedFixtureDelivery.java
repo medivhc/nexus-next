@@ -7,6 +7,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.Socket;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 
@@ -16,6 +18,7 @@ final class PinnedFixtureDelivery {
     static final String HOST = "scope-fixture.test";
     static final int SIZE = 32768;
     private static final int LIMIT_MS = 8000;
+    private static final Object PUBLISH_LOCK = new Object();
 
     interface Checkpoint { void afterFirstChunk() throws IOException; }
 
@@ -44,7 +47,7 @@ final class PinnedFixtureDelivery {
         if (!TASK.equals(task) || !HOST.equals(host) || port != allowedPort || port <= 0
                 || length != SIZE || expected == null || expected.length != 32
                 || (operation != 'P' && operation != 'C' && operation != 'L')
-                || destination.exists()) throw new IOException("fixture admission denied");
+                || !Files.notExists(destination.toPath(), LinkOption.NOFOLLOW_LINKS)) throw new IOException("fixture admission denied");
         byte[] expectedDigest = expected.clone();
         long deadline = SystemClock.elapsedRealtime() + LIMIT_MS;
         check(scope, grant, task, deadline);
@@ -83,10 +86,17 @@ final class PinnedFixtureDelivery {
                 }
                 output.getFD().sync();
                 // Commit point serialized against the scope's callback invalidation.
-                // link() is an atomic no-replace publish on the same private filesystem.
-                synchronized (scope) {
-                    check(scope, grant, task, deadline);
-                    Files.createLink(destination.toPath(), temporary.toPath());
+                // Android app domains can deny hardlinks. This disposable private directory
+                // has a single cooperating publisher; serialize all fixture commits and
+                // recheck absence under its lock. No general filesystem no-replace claim.
+                synchronized (PUBLISH_LOCK) {
+                    synchronized (scope) {
+                        check(scope, grant, task, deadline);
+                        if (!Files.notExists(destination.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                            throw new IOException("fixture destination occupied at publish");
+                        }
+                        Files.move(temporary.toPath(), destination.toPath(), StandardCopyOption.ATOMIC_MOVE);
+                    }
                 }
             }
         } finally {
