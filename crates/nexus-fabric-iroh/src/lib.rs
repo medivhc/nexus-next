@@ -917,25 +917,95 @@ impl IrohTransport {
         let mut addr = self.hints.borrow().get(&node).cloned()?;
         strip_unusable_relays(&mut addr, self.allow_loopback_relays);
         strip_virtual_addrs(&mut addr, &self.virtual_filter().1);
+        // R291：hint 只通告自有中继，公共后备不进 hint（见 current_addr）；
+        // 接收端在拨号时自行补齐——但只在 hint 里的中继本机已确认全部失效
+        // （隔离中，或候选连接已断且有错误）时才补，避免自有中继健康时
+        // 拨号先绕道公共后备。补齐只作用于本次拨号地址，不回写 hint。
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let hint_relays: Vec<RelayUrl> = addr
+                .addrs
+                .iter()
+                .filter_map(|a| match a {
+                    iroh::TransportAddr::Relay(u) => Some(u.clone()),
+                    _ => None,
+                })
+                .collect();
+            if !hint_relays.is_empty() {
+                let (failed, supplement) = {
+                    let h = self.health.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut failed: Vec<RelayUrl> = h.quarantined.keys().cloned().collect();
+                    for status in self.ep.nexus_relay_pool_status().get() {
+                        if h.is_candidate(status.url())
+                            && !status.is_connected()
+                            && status.last_error().is_some()
+                            && !failed.contains(status.url())
+                        {
+                            failed.push(status.url().clone());
+                        }
+                    }
+                    let supplement: Vec<RelayUrl> = h
+                        .fallback
+                        .iter()
+                        .filter(|u| !h.quarantined.contains_key(*u) && !hint_relays.contains(u))
+                        .cloned()
+                        .collect();
+                    (failed, supplement)
+                };
+                if should_supplement_fallback(&hint_relays, &failed) {
+                    for url in supplement {
+                        addr = addr.with_relay_url(url);
+                    }
+                }
+            }
+        }
         Some(addr)
     }
 
     /// 本端点当前的完整地址。直连地址在没有外部服务时也包含绑定的本地套接字。
     fn current_addr(&self) -> EndpointAddr {
         let mut addr = self.ep.addr();
-        // 全部有效池内中继都放进地址提示：中继故障切换后对端照样能在新的中继上找到本端。
+        // R291：地址提示只通告自有/configured 中继，不通告公共后备。
+        // 公共后备是人人可知的默认池，接收端拨号时自行补齐（见 hint_addr）；
+        // 写进 hint 只会撑长邀请码，并让按集合序取第一个中继的入口
+        // （网页登录 hint_relay）绕道字母序靠前的公共地区中继。
+        // 例外：完全没有自有中继时通告单个后备（优先当前 home），
+        // 否则纯公共节点 hint 里一个中继都没有、入口无从拨号。
         #[cfg(target_arch = "wasm32")]
-        for url in self.relay.borrow().iter() {
-            addr = addr.with_relay_url(url.clone());
+        {
+            let own: Vec<RelayUrl> = self.relay.borrow().clone();
+            if own.is_empty() {
+                // ep.addr() 里至多带当前 home 一个中继；无自有时原样保留它。
+            } else {
+                strip_public_fallback_relays(&mut addr, &self.known_public_urls, None);
+                for url in own {
+                    addr = addr.with_relay_url(url);
+                }
+            }
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let h = self.health.lock().unwrap_or_else(|e| e.into_inner());
-            for (url, _) in h.configured.iter() {
-                addr = addr.with_relay_url(url.clone());
-            }
-            for url in h.fallback.iter() {
-                addr = addr.with_relay_url(url.clone());
+            let (own, fallback): (Vec<RelayUrl>, Vec<RelayUrl>) = {
+                let h = self.health.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    h.configured.iter().map(|(u, _)| u.clone()).collect(),
+                    h.fallback.clone(),
+                )
+            };
+            let home = self
+                .ep
+                .home_relay_status()
+                .get()
+                .into_iter()
+                .find(|s| s.is_connected())
+                .map(|s| s.url().clone());
+            let advertised = select_advertised_relays(&own, &fallback, home.as_ref());
+            let keep_fallback = if own.is_empty() { advertised.first() } else { None };
+            strip_public_fallback_relays(&mut addr, &fallback, keep_fallback);
+            // ep.addr() 可能带一个已不在池内的公共 home；known_public 兜底再剥一次。
+            strip_public_fallback_relays(&mut addr, &self.known_public_urls, keep_fallback);
+            for url in advertised {
+                addr = addr.with_relay_url(url);
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -991,6 +1061,46 @@ fn strip_unusable_relays(addr: &mut EndpointAddr, allow_loopback: bool) {
             iroh::TransportAddr::Relay(u) if nexus_fabric::relay_url_is_loopback(u.as_str())
         ));
     }
+}
+
+/// R291：hint 通告哪些中继。自有/configured 全部通告（含暂时隔离的，
+/// 恢复后对端照旧能找到）；公共后备不通告。没有自有时通告单个后备：
+/// 优先当前 home，否则后备表第一个——纯公共节点的 hint 不能没有中继。
+fn select_advertised_relays(
+    own: &[RelayUrl],
+    fallback: &[RelayUrl],
+    home: Option<&RelayUrl>,
+) -> Vec<RelayUrl> {
+    if !own.is_empty() {
+        return own.to_vec();
+    }
+    match home.filter(|u| fallback.contains(u)).or_else(|| fallback.first()) {
+        Some(url) => vec![url.clone()],
+        None => Vec::new(),
+    }
+}
+
+/// R291：剥掉地址里的公共后备中继（在 `fallback` 表内、或规范化后是
+/// iroh 公共中继），`keep` 是无自有时唯一通告的那个后备，不剥。
+fn strip_public_fallback_relays(
+    addr: &mut EndpointAddr,
+    fallback: &[RelayUrl],
+    keep: Option<&RelayUrl>,
+) {
+    addr.addrs.retain(|a| match a {
+        iroh::TransportAddr::Relay(u) => {
+            Some(u) == keep || !(fallback.contains(u) || is_public_relay(u))
+        }
+        _ => true,
+    });
+}
+
+/// R291：拨号补齐判定。hint 里有中继且本机已确认它们全部失效时，
+/// 才把本机公共后备补进拨号地址；hint 无中继（对端直连/禁用中继）
+/// 或任一 hint 中继未确认失效时不补，避免健康自有中继被公共后备抢先。
+#[cfg(not(target_arch = "wasm32"))]
+fn should_supplement_fallback(hint_relays: &[RelayUrl], failed: &[RelayUrl]) -> bool {
+    !hint_relays.is_empty() && hint_relays.iter().all(|u| failed.contains(u))
 }
 
 /// R295：接收侧一次性过滤（loopback relay + virtual_direct=false 时的虚拟网段 IP），供 add_hint 与单测共用。
@@ -1894,15 +2004,25 @@ pub fn relay_hint(node: NodeId, relay: &str) -> Result<String, String> {
     Ok(encode_hint(&EndpointAddr::new(id).with_relay_url(url)))
 }
 
-/// 地址提示里的中继地址（有多个时取第一个）。
+/// 地址提示里的中继地址。优先自有/非公共中继（R291 防御纵深）：
+/// 旧 hint 可能仍带公共后备，地址集合按序排列时字母序靠前的公共
+/// 地区中继（如 aps1）会胜过自有中继，入口拨号便绕道远方。
+/// 只有公共中继时才取公共的第一个。
 pub fn hint_relay(hint: &str) -> Option<String> {
     let bytes = nexus_wire::hex_decode(hint)?;
     let addrs = decode_addrs(&bytes).or_else(|| postcard::from_bytes::<EndpointAddr>(&bytes).ok().map(|a| a.addrs))?;
-    let first = addrs.iter().find_map(|a| match a {
-        iroh::TransportAddr::Relay(u) => Some(u.to_string()),
-        _ => None,
-    });
-    first
+    let relays: Vec<&RelayUrl> = addrs
+        .iter()
+        .filter_map(|a| match a {
+            iroh::TransportAddr::Relay(u) => Some(u),
+            _ => None,
+        })
+        .collect();
+    relays
+        .iter()
+        .find(|u| !is_public_relay(u))
+        .or_else(|| relays.first())
+        .map(|u| u.to_string())
 }
 
 /// 地址提示的第一个字节：之后只有地址，不带设备标识（M6.1，标识在提示之外总是已知的）。
@@ -2206,6 +2326,114 @@ mod tests {
         let t2 = IrohTransport::bind([13; 32], config(true)).await.unwrap();
         let decoded2 = decode_hint(t2.node_id(), &t2.local_hint()).unwrap();
         assert!(decoded2.addrs.iter().any(|a| matches!(a, iroh::TransportAddr::Relay(u) if u.as_str().contains("127.0.0.1"))));
+    }
+
+    // covers: R291
+    #[test]
+    fn hint_relay_prefers_own_over_public_fallback() {
+        // 旧 hint 同时带自有与公共后备：集合序里 aps1 公共中继排在
+        // signal 自有中继前面，hint_relay 仍必须取自有的。
+        let node = NodeId(*SecretKey::from_bytes(&[21; 32]).public().as_bytes());
+        let id = iroh::EndpointId::from_bytes(&node.0).unwrap();
+        let addr = EndpointAddr::new(id)
+            .with_relay_url("https://aps1-1.relay.n0.iroh.link".parse().unwrap())
+            .with_relay_url("https://signal.bewith.link".parse().unwrap())
+            .with_relay_url("https://use1-1.relay.n0.iroh.link".parse().unwrap());
+        assert_eq!(
+            hint_relay(&encode_hint(&addr)).as_deref(),
+            Some("https://signal.bewith.link/")
+        );
+        // 只有公共中继时取公共的（纯公共节点入口仍可用）。
+        let public_only = EndpointAddr::new(id)
+            .with_relay_url("https://use1-1.relay.n0.iroh.link".parse().unwrap())
+            .with_relay_url("https://aps1-1.relay.n0.iroh.link".parse().unwrap());
+        let picked = hint_relay(&encode_hint(&public_only)).unwrap();
+        assert!(canonical_public_relay(&picked).is_some(), "{picked}");
+    }
+
+    // covers: R291
+    #[test]
+    fn advertised_relays_exclude_public_fallback_unless_no_own() {
+        let own: Vec<RelayUrl> = vec!["https://signal.bewith.link".parse().unwrap()];
+        let fallback: Vec<RelayUrl> = public_relay_urls()
+            .iter()
+            .map(|u| u.parse().unwrap())
+            .collect();
+        assert_eq!(select_advertised_relays(&own, &fallback, Some(&fallback[0])), own);
+        // 无自有：只通告单个后备，优先当前 home。
+        assert_eq!(
+            select_advertised_relays(&[], &fallback, Some(&fallback[2])),
+            vec![fallback[2].clone()]
+        );
+        assert_eq!(
+            select_advertised_relays(&[], &fallback, None),
+            vec![fallback[0].clone()]
+        );
+        assert!(select_advertised_relays(&[], &[], None).is_empty());
+    }
+
+    // covers: R291
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn supplement_fallback_only_when_all_hint_relays_failed() {
+        let own: RelayUrl = "https://signal.bewith.link".parse().unwrap();
+        let other: RelayUrl = "https://relay-b.example".parse().unwrap();
+        assert!(!should_supplement_fallback(&[], &[own.clone()]));
+        assert!(!should_supplement_fallback(&[own.clone()], &[]));
+        assert!(!should_supplement_fallback(
+            &[own.clone(), other.clone()],
+            &[own.clone()]
+        ));
+        assert!(should_supplement_fallback(
+            &[own.clone(), other.clone()],
+            &[own, other]
+        ));
+    }
+
+    // covers: R291
+    #[tokio::test(flavor = "current_thread")]
+    async fn current_addr_hint_excludes_public_fallback() {
+        let config = |relay: Relay| Config {
+            relay,
+            discovery: false,
+            bind: Some(([127, 0, 0, 1], 0).into()),
+            direct: true,
+            scheduling: true,
+            rendezvous: None,
+            allow_virtual_direct: false,
+            keepalive: None,
+            public_relay_fallback: true,
+            public_relay_urls: Some(vec![
+                "http://127.0.0.1:3343".to_string(),
+                "http://127.0.0.1:3344".to_string(),
+            ]),
+            allow_loopback_relays: true,
+            egress_proxy: EgressProxy::Off,
+        };
+        let relays_of = |t: &IrohTransport| -> Vec<String> {
+            decode_hint(t.node_id(), &t.local_hint())
+                .unwrap()
+                .addrs
+                .iter()
+                .filter_map(|a| match a {
+                    iroh::TransportAddr::Relay(u) => Some(u.to_string()),
+                    _ => None,
+                })
+                .collect()
+        };
+        // 有自有中继：hint 只带自有，注入的公共后备一个都不通告。
+        let t = IrohTransport::bind(
+            [22; 32],
+            config(Relay::Pool(vec!["http://127.0.0.1:3341".to_string()])),
+        )
+        .await
+        .unwrap();
+        assert_eq!(relays_of(&t), vec!["http://127.0.0.1:3341/".to_string()]);
+        // 无自有中继：hint 只带单个后备，不把整个后备池写进去。
+        let t2 = IrohTransport::bind([23; 32], config(Relay::Pool(vec![])))
+            .await
+            .unwrap();
+        assert_eq!(relays_of(&t2).len(), 1, "{:?}", relays_of(&t2));
     }
 
 }
