@@ -38,6 +38,7 @@ public final class PushWakeActivity extends Activity {
     };
 
     @Override protected void onCreate(Bundle saved) {
+        NexusTheme.Palette theme = NexusTheme.apply(this);
         super.onCreate(saved);
         ScrollView scroll = new ScrollView(this);
         LinearLayout content = new LinearLayout(this);
@@ -62,7 +63,7 @@ public final class PushWakeActivity extends Activity {
         text(content, "通道：UnifiedPush（开放标准，可自建，例如 ntfy）");
         unavailable = text(content, "");
         unavailable.setContentDescription("r136_unavailable");
-        unavailable.setBackgroundColor(0xFFFEF3C7);
+        unavailable.setBackgroundColor(theme.night ? theme.primarySoft : 0xFFFEF3C7);
         choices = new RadioGroup(this);
         content.addView(choices);
         state = text(content, "");
@@ -84,7 +85,7 @@ public final class PushWakeActivity extends Activity {
         content.addView(disable);
         text(content, "关闭后本机发出的唤醒句柄全部失效，各设备删除登记。");
         TextView official = text(content, "官方推送中继未部署，线上默认不可用；可用自建的 ntfy 服务器。");
-        official.setTextColor(0xFF64748B);
+        official.setTextColor(theme.textSecondary);
         official.setContentDescription("r136_official");
 
         title(content, "各设备的登记结果");

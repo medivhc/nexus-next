@@ -52,6 +52,7 @@ public final class SecurityOverviewActivity extends Activity {
     private static native String nativeVaultSummary(String dataDir);
 
     @Override protected void onCreate(Bundle state) {
+        NexusTheme.apply(this);
         super.onCreate(state);
         // Agent reasons/resource labels are private, even though no secret material is shown.
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);

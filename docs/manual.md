@@ -529,8 +529,9 @@ nexus device revoke home                 # 把一台设备移出名册
 > **注意**：官方生产托管发现服务**尚未部署**（`nexus discovery status` 中 `official_default_deployed` 为 `false`）。当前使用自建或托管兼容发现服务，部署与 TLS 反代见 `docs/discovery-self-hosted.md`。
 
 ```sh
-# 1. 启动自建发现服务（单二进制或 deploy/discovery Docker Compose，同端口兼容 /pkarr/*）
-nexus discovery serve --listen 0.0.0.0:8080 --mode self-hosted
+# 1. 手动启动后端（单二进制；同端口兼容 /pkarr/*）
+# R276 一键自建脚本暂不开放启动/停止。
+nexus discovery serve --listen 127.0.0.1:8080 --mode self-hosted
 
 # 2. 管理设备生成私有网络邀请
 nexus enroll invite --discovery https://discovery.example.com --ttl 86400
@@ -545,11 +546,14 @@ nexus enroll approve <request_id>
 nexus enroll reject <request_id> --reason "未核对指纹"
 nexus enroll revoke home --reason "设备已停用"
 
-# 5. 查看发现服务配置或迁移到新的发现地址（不改变 network_id，不作废现有授权）
+# 5. 查看发现服务配置（不发起端点探测），或迁移到新的发现地址
+#    （不改变 network_id，不作废现有授权）
 nexus discovery status
 nexus discovery migrate https://discovery-new.example.com --pin-sha256 <64位十六进制指纹>
 ```
 
+- `nexus discovery status` 只读本机配置，保持原有 JSON 和退出语义；实验端点自检暂停。
+- R276 一键自建启动/停止暂不可用，不会改变任何现存服务。手动部署见独立指南。
 - 发现服务只中转信令，不能签发成员授权、不能修改名册，也不提供公开网络列表（防枚举）。
 - 入网卡在哪一步可用 `nexus doctor` 的 `enrollment` 诊断定位（发现/TLS/邀请码/审批/拒绝/名册/中继分阶段归因，见第 17 节「入网链路分阶段诊断」）。
 - 发现服务宕机期间，已获批且授权未过期的设备仍可凭本地缓存授权继续连接与重连；缓存授权过期或设备被撤销后严格 fail-closed（退出码 `105`）。
