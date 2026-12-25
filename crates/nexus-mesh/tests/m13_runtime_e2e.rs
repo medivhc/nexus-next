@@ -239,6 +239,44 @@ async fn f404_live_wire_rs_fec_recovers_heavy_loss_and_auto_disables() {
     assert!(sender.push_packet(b"clean-link").is_empty());
 }
 
+#[test]
+fn f404_tier_change_no_block_id_collision_and_partial_flush() {
+    let mut sender = FecWireSender::new();
+    let mut receiver = FecWireReceiver::new();
+
+    // 1. 5% 丢包开启 k=12, m=2，只发 2 个包后立即升档至 10% (k=12, m=3)
+    sender.update_loss(0.05, 1_000);
+    for s in sender.push_packet(b"before-switch-1") {
+        let _ = receiver.on_wire_shard(&s);
+    }
+    for s in sender.push_packet(b"before-switch-2") {
+        let _ = receiver.on_wire_shard(&s);
+    }
+    sender.update_loss(0.10, 1_200);
+
+    // 升档后的新包绝不能复用旧 block_id 而被接收端静默丢弃！
+    let mut delivered = Vec::new();
+    for i in 0..3u8 {
+        let msg = vec![0x42 + i; 128];
+        for s in sender.push_packet(&msg) {
+            if i == 1 {
+                // 故意丢掉第 2 个数据片，依赖 partial flush 的校验片恢复
+                continue;
+            }
+            delivered.extend(receiver.on_wire_shard(&s));
+        }
+    }
+    let flushed = sender.flush_partial();
+    assert_eq!(flushed.len(), 3); // k=12, m=3
+    for s in flushed {
+        delivered.extend(receiver.on_wire_shard(&s));
+    }
+    assert_eq!(delivered.len(), 3);
+    assert!(delivered.contains(&vec![0x42; 128]));
+    assert!(delivered.contains(&vec![0x43; 128]));
+    assert!(delivered.contains(&vec![0x44; 128]));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn f405_live_ospf_control_convergence_l3_ipv4_ipv6_and_subnet_acl() {
     let net_id = NetworkId([0xcd; 32]);

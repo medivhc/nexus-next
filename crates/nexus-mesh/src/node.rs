@@ -352,6 +352,24 @@ impl MeshDaemon {
             });
         }
 
+        // 4. FEC 部分块冲刷循环（10ms）：避免小窗口 TCP 在丢包时因凑不满 k 片触发 200ms+ RTO
+        {
+            let st = Arc::clone(&shared);
+            let mut rx = shutdown_rx.clone();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_millis(10));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        _ = rx.changed() => break,
+                        _ = tick.tick() => {
+                            flush_pending_fec(&st).await;
+                        }
+                    }
+                }
+            });
+        }
+
         Ok(Self {
             shared,
             listen_addr,
@@ -1014,7 +1032,7 @@ async fn route_and_send_l3(
             if let Some(sess) = g.session.as_mut() {
                 if let Ok(pkt) = sess.seal_packet(FrameType::DataL3, 0, Some(hop), raw_ip) {
                     let _ = FLAG_REDUNDANT_DUP;
-                    let copies = if loss >= 0.08 { 3 } else { 2 };
+                    let copies = if loss >= 0.03 { 3 } else { 2 };
                     for _ in 0..copies {
                         out.push(pkt.clone());
                     }
@@ -1049,4 +1067,37 @@ async fn route_and_send_l3(
         let _ = send_bytes_to_peer(st, next_hop_id, path, direct, &pkt).await;
     }
     Ok(())
+}
+
+async fn flush_pending_fec(st: &SharedState) {
+    let peers: Vec<(NodeId, Arc<Mutex<PeerRuntime>>)> = st
+        .peers
+        .read()
+        .await
+        .iter()
+        .map(|(&id, p)| (id, Arc::clone(p)))
+        .collect();
+    for (peer_id, peer_arc) in peers {
+        let (pkts, path, direct) = {
+            let mut g = peer_arc.lock().await;
+            if !g.fec_sender.has_pending() {
+                continue;
+            }
+            let path = g.active_path;
+            let direct = g.direct_addr;
+            let shards = g.fec_sender.flush_partial();
+            let mut out = Vec::with_capacity(shards.len());
+            if let Some(sess) = g.session.as_mut() {
+                for s in shards {
+                    if let Ok(pkt) = sess.seal_packet(FrameType::FecShard, 0, None, &s) {
+                        out.push(pkt);
+                    }
+                }
+            }
+            (out, path, direct)
+        };
+        for pkt in pkts {
+            let _ = send_bytes_to_peer(st, peer_id, path, direct, &pkt).await;
+        }
+    }
 }
