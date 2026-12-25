@@ -1,0 +1,16 @@
+[package]
+name = "nexus-proxy-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Phase 2 M2.1 纯逻辑层（R406–R408）：
+# - 反序域名 Trie + Radix IPv4/IPv6 CIDR Trie + Aho-Corasick Keyword + 只读 mmap MRS/Geo 索引；
+# - Clash/Mihomo YAML + proxy-providers + rule-providers 清洗审计；
+# - TLS SNI / HTTP Host / QUIC v1 Initial SNI 嗅探；
+# - DoH/DoT/DoQ 分流 DNS + FakeIPv4/v6 + 全 RR 透传；
+# - App × 域名/SNI × 子网 × R107 硬约束 × 无阻塞 R108 统一单次决策。
+[dependencies]
+serde.workspace = true
+aho-corasick = "1.1"
+ring = "0.17"

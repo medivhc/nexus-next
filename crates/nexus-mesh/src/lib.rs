@@ -5,9 +5,13 @@
 //! - 底层外层传输与端到端 `Noise_IKpsk2` 会话完全解耦，支持 `< 300 ms` 切网与故障无感迁移；
 //! - 随包提供单二进制无状态 443 端口复用中继 `nexus-relay`。
 
+pub mod control;
 pub mod engine;
+pub mod fec_wire;
+pub mod l3;
 pub mod quic;
 pub mod relay;
+pub mod stun;
 pub mod tcp_tls;
 pub mod tls;
 pub mod udp;
