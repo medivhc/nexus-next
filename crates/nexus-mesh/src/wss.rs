@@ -157,27 +157,28 @@ pub async fn read_ws_binary<S: AsyncRead + AsyncWrite + Unpin>(
         stream.read_exact(&mut b2).await?;
         let opcode = b2[0] & 0x0f;
         let masked = (b2[1] & 0x80) != 0;
-        let len7 = (b2[1] & 0x7f) as usize;
-        let len = match len7 {
+        let len7 = (b2[1] & 0x7f) as u64;
+        let len_u64 = match len7 {
             0..=125 => len7,
             126 => {
                 let mut ext = [0u8; 2];
                 stream.read_exact(&mut ext).await?;
-                u16::from_be_bytes(ext) as usize
+                u16::from_be_bytes(ext) as u64
             }
             127 => {
                 let mut ext = [0u8; 8];
                 stream.read_exact(&mut ext).await?;
-                u64::from_be_bytes(ext) as usize
+                u64::from_be_bytes(ext)
             }
             _ => unreachable!(),
         };
-        if len > MAX_STREAM_FRAME_LEN {
+        if len_u64 > MAX_STREAM_FRAME_LEN as u64 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "ws frame too large",
             ));
         }
+        let len = len_u64 as usize;
         let mask = if masked {
             let mut m = [0u8; 4];
             stream.read_exact(&mut m).await?;

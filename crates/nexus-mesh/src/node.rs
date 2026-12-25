@@ -28,11 +28,11 @@ use serde::{Deserialize, Serialize};
 use tokio::net::UdpSocket;
 use tokio::sync::{watch, Mutex, RwLock};
 
-use crate::control::ControlEnvelope;
+use crate::control::{check_lsa_seq_safe, sign_lsa, verify_lsa_signature, ControlEnvelope};
 use crate::engine::now_ms;
 use crate::fec_wire::{FecWireReceiver, FecWireSender};
 use crate::l3::{parse_l3_packet, L3PacketMeta, DEFAULT_HOP_TTL};
-use crate::relay::{decode_relay_packet, encode_forward, encode_register, RelayPacket};
+use crate::relay::{decode_relay_packet, encode_forward, encode_signed_register_now, RelayPacket};
 use crate::tun_device::L3TunInterface;
 use crate::udp::bind_udp_socket;
 
@@ -198,6 +198,7 @@ struct SharedState {
     short_to_node: RwLock<HashMap<NodeShortId, NodeId>>,
     ipam: Arc<VirtualIpAllocator>,
     lsdb: RwLock<LinkStateDb>,
+    last_lsa_seq: RwLock<HashMap<NodeId, u64>>,
     routing: RwLock<Arc<RoutingTable>>,
     lsa_seq: AtomicU64,
     metrics: DaemonMetrics,
@@ -281,6 +282,7 @@ impl MeshDaemon {
             short_to_node: RwLock::new(short_map),
             ipam,
             lsdb: RwLock::new(lsdb),
+            last_lsa_seq: RwLock::new(HashMap::new()),
             routing: RwLock::new(routing),
             lsa_seq: AtomicU64::new(0),
             metrics: DaemonMetrics::default(),
@@ -288,9 +290,9 @@ impl MeshDaemon {
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-        // 若配置了 443 复用中继，立即注册本机 NodeId
+        // 若配置了 443 复用中继，立即用 Ed25519 签名注册本机 NodeId
         if let Some(relay_addr) = shared.cfg.relay_udp {
-            let reg = encode_register(shared.keypair.node_id());
+            let reg = encode_signed_register_now(&shared.cfg.node_seed);
             let _ = shared.udp_socket.send_to(&reg, relay_addr).await;
         }
 
@@ -485,7 +487,7 @@ async fn maintenance_tick(st: &SharedState, round: u64) {
         if let Some(relay) = st.cfg.relay_udp {
             let _ = st
                 .udp_socket
-                .send_to(&encode_register(st.keypair.node_id()), relay)
+                .send_to(&encode_signed_register_now(&st.cfg.node_seed), relay)
                 .await;
         }
     }
@@ -610,7 +612,8 @@ async fn maintenance_tick(st: &SharedState, round: u64) {
             .iter()
             .map(|&cidr| SubnetAnnouncement {
                 cidr,
-                allowed_sources: None,
+                // 默认 fail-closed：未显式配置来源白名单时拒绝所有跨节点子网代理流量
+                allowed_sources: Some(std::collections::BTreeSet::new()),
             })
             .collect();
         let lsa = LinkStateAdvertisement {
@@ -622,9 +625,12 @@ async fn maintenance_tick(st: &SharedState, round: u64) {
             proxy_subnets,
         };
         let _ = st.lsdb.write().await.apply_lsa(lsa.clone());
+        st.last_lsa_seq.write().await.insert(lsa.origin, lsa.seq);
         let new_rt = Arc::new(st.lsdb.read().await.compute_routing_table());
         *st.routing.write().await = new_rt;
-        flood_lsa_to_peers(st, &lsa, None).await;
+        if let Some((sig_lo, sig_hi)) = sign_lsa(&st.cfg.node_seed, &lsa) {
+            flood_signed_lsa_to_peers(st, &lsa, sig_lo, sig_hi, None).await;
+        }
     }
 
     // 若配置了 status_file，每 1 秒刷新 JSON 状态文件
@@ -664,12 +670,19 @@ async fn maintenance_tick(st: &SharedState, round: u64) {
     }
 }
 
-async fn flood_lsa_to_peers(
+async fn flood_signed_lsa_to_peers(
     st: &SharedState,
     lsa: &LinkStateAdvertisement,
+    sig_lo: [u8; 32],
+    sig_hi: [u8; 32],
     exclude: Option<NodeId>,
 ) {
-    let Ok(ctrl_bytes) = ControlEnvelope::Lsa(lsa.clone()).encode() else {
+    let Ok(ctrl_bytes) = ControlEnvelope::SignedLsa {
+        lsa: lsa.clone(),
+        sig_lo,
+        sig_hi,
+    }
+    .encode() else {
         return;
     };
     let peers: Vec<(NodeId, Arc<Mutex<PeerRuntime>>)> = st
@@ -882,12 +895,27 @@ async fn handle_udp_datagram(st: &SharedState, data: &[u8], src: SocketAddr) {
             }
         }
         FrameType::Control => {
-            if let Ok(ControlEnvelope::Lsa(lsa)) = ControlEnvelope::decode(&payload) {
+            if let Ok(ControlEnvelope::SignedLsa {
+                lsa,
+                sig_lo,
+                sig_hi,
+            }) = ControlEnvelope::decode(&payload)
+            {
+                if !verify_lsa_signature(&lsa, &sig_lo, &sig_hi) {
+                    return;
+                }
+                let last_seq = st.last_lsa_seq.read().await.get(&lsa.origin).copied();
+                if !check_lsa_seq_safe(last_seq, lsa.seq) {
+                    return;
+                }
                 let should_flood = st.lsdb.write().await.apply_lsa(lsa.clone());
+                if should_flood {
+                    st.last_lsa_seq.write().await.insert(lsa.origin, lsa.seq);
+                }
                 let new_rt = Arc::new(st.lsdb.read().await.compute_routing_table());
                 *st.routing.write().await = new_rt;
                 if should_flood && st.cfg.role == NodeRole::Router {
-                    flood_lsa_to_peers(st, &lsa, Some(peer_id)).await;
+                    flood_signed_lsa_to_peers(st, &lsa, sig_lo, sig_hi, Some(peer_id)).await;
                 }
             }
         }
@@ -958,6 +986,34 @@ async fn handle_inbound_l3(
             return;
         }
     }
+    // 交付本地 TUN 前强制核验：非网内虚拟 IP 目标（如代理子网）必须经过 fail-closed 源节点 ACL 检查，
+    // 防止任意已入网节点伪造指向网关的 HopHeader 或 hop=None 绕过子网 ACL。
+    let Some(meta) = parse_l3_packet(raw_ip) else {
+        return;
+    };
+    let is_local_mesh_dst = match meta {
+        L3PacketMeta::Ipv4 { dst, .. } => st.ipam.lookup_v4(dst) == Some(st.keypair.node_id()),
+        L3PacketMeta::Ipv6 { dst, .. } => st.ipam.lookup_v6(dst) == Some(st.keypair.node_id()),
+    };
+    if !is_local_mesh_dst {
+        match meta {
+            L3PacketMeta::Ipv4 { src, dst, .. } => {
+                // 校验源节点 ACL：若包内源 IP 属于已知节点，且被子网 ACL 拒绝，则立即 fail-closed 丢弃。
+                let effective_src = st.ipam.lookup_v4(src).unwrap_or(from_peer);
+                let rt = st.routing.read().await.clone();
+                if !matches!(
+                    rt.lookup_subnet(dst.0, &effective_src),
+                    SubnetRouteDecision::Forward { .. }
+                ) || !matches!(
+                    rt.lookup_subnet(dst.0, &from_peer),
+                    SubnetRouteDecision::Forward { .. }
+                ) {
+                    return;
+                }
+            }
+            L3PacketMeta::Ipv6 { .. } => return,
+        }
+    }
     st.metrics.rx_l3.fetch_add(1, Ordering::Relaxed);
     let _ = st.tun.write_packet(raw_ip).await;
 }
@@ -978,6 +1034,24 @@ async fn route_and_send_l3(
             return Ok(());
         };
         let rt = st.routing.read().await.clone();
+        // 对非网内虚拟地址的转发包同样执行 fail-closed 子网 ACL 校验。
+        if let L3PacketMeta::Ipv4 {
+            src, dst: ip_dst, ..
+        } = meta
+        {
+            if st.ipam.lookup_v4(ip_dst).is_none() {
+                let effective_src = st.ipam.lookup_v4(src).unwrap_or(src_node);
+                if !matches!(
+                    rt.lookup_subnet(ip_dst.0, &effective_src),
+                    SubnetRouteDecision::Forward { .. }
+                ) || !matches!(
+                    rt.lookup_subnet(ip_dst.0, &src_node),
+                    SubnetRouteDecision::Forward { .. }
+                ) {
+                    return Ok(());
+                }
+            }
+        }
         let nh = rt.next_hop_for(&dst).map(|r| r.next_hop).unwrap_or(dst);
         (dst, nh)
     } else {

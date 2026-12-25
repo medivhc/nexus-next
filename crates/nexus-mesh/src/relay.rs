@@ -8,8 +8,11 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use nexus_mesh_core::types::NodeId;
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{mpsc, RwLock};
@@ -23,14 +26,73 @@ pub const RELAY_MAGIC: [u8; 2] = *b"NR";
 pub const OP_REGISTER: u8 = 1;
 pub const OP_FORWARD: u8 = 2;
 pub const OP_REGISTERED_ACK: u8 = 3;
+pub const OP_REGISTER_SIGNED: u8 = 4;
 
-/// 编码中继注册包：`b"NR" | OP_REGISTER(1) | node_id(32)`。
+const REGISTER_SIGN_DOMAIN: &[u8] = b"nexus/relay-register/v1\0";
+/// 签名注册允许的墙上时钟偏差窗口（秒）。
+const REGISTER_MAX_SKEW_SECS: u64 = 120;
+
+fn wall_time_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn register_signable_bytes(node_id: NodeId, ts_secs: u64) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(REGISTER_SIGN_DOMAIN.len() + 40);
+    msg.extend_from_slice(REGISTER_SIGN_DOMAIN);
+    msg.extend_from_slice(&node_id.0);
+    msg.extend_from_slice(&ts_secs.to_be_bytes());
+    msg
+}
+
+/// 编码无签名注册包（仅保留解码兼容；服务端默认拒绝无签名注册）。
 pub fn encode_register(node_id: NodeId) -> Vec<u8> {
     let mut out = Vec::with_capacity(35);
     out.extend_from_slice(&RELAY_MAGIC);
     out.push(OP_REGISTER);
     out.extend_from_slice(&node_id.0);
     out
+}
+
+/// 编码带 Ed25519 签名与时间戳的中继注册包（防公开 `NodeId` 抢注与旧包重放）：
+/// `b"NR" | OP_REGISTER_SIGNED(4) | node_id(32) | ts_secs(8) | sig(64)`（107 字节）。
+pub fn encode_signed_register(node_seed: &[u8; 32], ts_secs: u64) -> Vec<u8> {
+    let sk = SigningKey::from_bytes(node_seed);
+    let node_id = NodeId(sk.verifying_key().to_bytes());
+    let msg = register_signable_bytes(node_id, ts_secs);
+    let sig = sk.sign(&msg).to_bytes();
+    let mut out = Vec::with_capacity(107);
+    out.extend_from_slice(&RELAY_MAGIC);
+    out.push(OP_REGISTER_SIGNED);
+    out.extend_from_slice(&node_id.0);
+    out.extend_from_slice(&ts_secs.to_be_bytes());
+    out.extend_from_slice(&sig);
+    out
+}
+
+/// 使用当前系统时间编码签名注册包。
+pub fn encode_signed_register_now(node_seed: &[u8; 32]) -> Vec<u8> {
+    encode_signed_register(node_seed, wall_time_secs())
+}
+
+/// 校验签名注册包的 Ed25519 签名与时间戳窗口。
+pub fn verify_signed_register(
+    node_id: NodeId,
+    ts_secs: u64,
+    sig: &[u8; 64],
+    now_secs: u64,
+) -> bool {
+    if now_secs.abs_diff(ts_secs) > REGISTER_MAX_SKEW_SECS {
+        return false;
+    }
+    let Ok(vk) = VerifyingKey::from_bytes(&node_id.0) else {
+        return false;
+    };
+    let signature = Signature::from_bytes(sig);
+    let msg = register_signable_bytes(node_id, ts_secs);
+    vk.verify(&msg, &signature).is_ok()
 }
 
 /// 编码中继盲转包：`b"NR" | OP_FORWARD(2) | dst_node_id(32) | opaque_payload(...)`。
@@ -46,7 +108,15 @@ pub fn encode_forward(dst: NodeId, opaque_payload: &[u8]) -> Vec<u8> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum RelayPacket<'a> {
     Register(NodeId),
-    Forward { dst: NodeId, payload: &'a [u8] },
+    RegisterSigned {
+        node_id: NodeId,
+        ts_secs: u64,
+        signature: [u8; 64],
+    },
+    Forward {
+        dst: NodeId,
+        payload: &'a [u8],
+    },
     RegisteredAck,
 }
 
@@ -59,6 +129,19 @@ pub fn decode_relay_packet(buf: &[u8]) -> Option<RelayPacket<'_>> {
             let mut id = [0u8; 32];
             id.copy_from_slice(&buf[3..35]);
             Some(RelayPacket::Register(NodeId(id)))
+        }
+        OP_REGISTER_SIGNED if buf.len() == 107 => {
+            let mut id = [0u8; 32];
+            id.copy_from_slice(&buf[3..35]);
+            let mut ts_bytes = [0u8; 8];
+            ts_bytes.copy_from_slice(&buf[35..43]);
+            let mut sig = [0u8; 64];
+            sig.copy_from_slice(&buf[43..107]);
+            Some(RelayPacket::RegisterSigned {
+                node_id: NodeId(id),
+                ts_secs: u64::from_be_bytes(ts_bytes),
+                signature: sig,
+            })
         }
         OP_FORWARD if buf.len() > 35 => {
             let mut id = [0u8; 32];
@@ -74,10 +157,18 @@ pub fn decode_relay_packet(buf: &[u8]) -> Option<RelayPacket<'_>> {
 }
 
 #[derive(Clone)]
+struct RegisteredEntry {
+    owner_id: u64,
+    sink: PeerSink,
+}
+
+#[derive(Clone)]
 enum PeerSink {
     Udp(SocketAddr),
     Stream(mpsc::Sender<Vec<u8>>),
 }
+
+type RelayTable = Arc<RwLock<HashMap<NodeId, RegisteredEntry>>>;
 
 /// 443 复用中继运行实例（`Send + Sync`）。
 pub struct RelayServer {
@@ -100,13 +191,15 @@ impl RelayServer {
         let tls_cfg = make_server_config(certs, key, vec![ALPN_TLS.to_vec(), ALPN_HTTP11.to_vec()])
             .map_err(io::Error::other)?;
 
-        let table: Arc<RwLock<HashMap<NodeId, PeerSink>>> = Arc::new(RwLock::new(HashMap::new()));
+        let table: RelayTable = Arc::new(RwLock::new(HashMap::new()));
+        let next_owner = Arc::new(AtomicU64::new(1));
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
         // UDP 盲转任务
         {
             let sock = Arc::clone(&udp_socket);
             let tbl = Arc::clone(&table);
+            let owner_seq = Arc::clone(&next_owner);
             let mut rx = shutdown_rx.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 65536];
@@ -116,16 +209,23 @@ impl RelayServer {
                         res = sock.recv_from(&mut buf) => {
                             let Ok((n, src)) = res else { continue };
                             match decode_relay_packet(&buf[..n]) {
-                                Some(RelayPacket::Register(node_id)) => {
-                                    tbl.write().await.insert(node_id, PeerSink::Udp(src));
-                                    let _ = sock.send_to(&[RELAY_MAGIC[0], RELAY_MAGIC[1], OP_REGISTERED_ACK], src).await;
+                                Some(RelayPacket::RegisterSigned { node_id, ts_secs, signature }) => {
+                                    if verify_signed_register(node_id, ts_secs, &signature, wall_time_secs()) {
+                                        let owner_id = owner_seq.fetch_add(1, Ordering::Relaxed);
+                                        tbl.write().await.insert(node_id, RegisteredEntry {
+                                            owner_id,
+                                            sink: PeerSink::Udp(src),
+                                        });
+                                        let _ = sock.send_to(&[RELAY_MAGIC[0], RELAY_MAGIC[1], OP_REGISTERED_ACK], src).await;
+                                    }
                                 }
                                 Some(RelayPacket::Forward { dst, payload }) => {
-                                    let sink = tbl.read().await.get(&dst).cloned();
+                                    let sink = tbl.read().await.get(&dst).map(|e| e.sink.clone());
                                     if let Some(target) = sink {
                                         dispatch_to_sink(&sock, target, payload).await;
                                     }
                                 }
+                                // 拒绝未签名 Register，防止任意客户端抢注公开 NodeId。
                                 _ => {}
                             }
                         }
@@ -138,6 +238,7 @@ impl RelayServer {
         {
             let sock = Arc::clone(&udp_socket);
             let tbl = Arc::clone(&table);
+            let owner_seq = Arc::clone(&next_owner);
             let mut rx = shutdown_rx.clone();
             tokio::spawn(async move {
                 loop {
@@ -148,6 +249,7 @@ impl RelayServer {
                             let tls_cfg = Arc::clone(&tls_cfg);
                             let tbl = Arc::clone(&tbl);
                             let sock = Arc::clone(&sock);
+                            let owner_id = owner_seq.fetch_add(1, Ordering::Relaxed);
                             tokio::spawn(async move {
                                 let Ok(mut tls) = accept_tcp_tls(tcp, tls_cfg).await else { return };
                                 let alpn = tls.get_ref().1.alpn_protocol().map(|a| a.to_vec());
@@ -155,7 +257,7 @@ impl RelayServer {
                                 if is_wss && accept_wss_upgrade(&mut tls).await.is_err() {
                                     return;
                                 }
-                                serve_stream_peer(tls, is_wss, tbl, sock).await;
+                                serve_stream_peer(tls, is_wss, tbl, sock, owner_id).await;
                             });
                         }
                     }
@@ -205,8 +307,9 @@ async fn dispatch_to_sink(udp_socket: &UdpSocket, sink: PeerSink, opaque_payload
 async fn serve_stream_peer(
     mut stream: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
     is_wss: bool,
-    table: Arc<RwLock<HashMap<NodeId, PeerSink>>>,
+    table: RelayTable,
     udp_socket: Arc<UdpSocket>,
+    owner_id: u64,
 ) {
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(256);
     let mut registered: Option<NodeId> = None;
@@ -233,32 +336,45 @@ async fn serve_stream_peer(
             } => {
                 let Ok(frame) = maybe_in else { break };
                 match decode_relay_packet(&frame) {
-                    Some(RelayPacket::Register(node_id)) => {
-                        registered = Some(node_id);
-                        table.write().await.insert(node_id, PeerSink::Stream(tx.clone()));
-                        let ack = [RELAY_MAGIC[0], RELAY_MAGIC[1], OP_REGISTERED_ACK];
-                        let res = if is_wss {
-                            write_ws_binary(&mut stream, &ack, false).await
-                        } else {
-                            write_length_prefixed(&mut stream, &ack).await
-                        };
-                        if res.is_err() {
-                            break;
+                    Some(RelayPacket::RegisterSigned { node_id, ts_secs, signature }) => {
+                        if verify_signed_register(node_id, ts_secs, &signature, wall_time_secs()) {
+                            registered = Some(node_id);
+                            table.write().await.insert(
+                                node_id,
+                                RegisteredEntry {
+                                    owner_id,
+                                    sink: PeerSink::Stream(tx.clone()),
+                                },
+                            );
+                            let ack = [RELAY_MAGIC[0], RELAY_MAGIC[1], OP_REGISTERED_ACK];
+                            let res = if is_wss {
+                                write_ws_binary(&mut stream, &ack, false).await
+                            } else {
+                                write_length_prefixed(&mut stream, &ack).await
+                            };
+                            if res.is_err() {
+                                break;
+                            }
                         }
                     }
                     Some(RelayPacket::Forward { dst, payload }) => {
-                        let sink = table.read().await.get(&dst).cloned();
+                        let sink = table.read().await.get(&dst).map(|e| e.sink.clone());
                         if let Some(target) = sink {
                             dispatch_to_sink(&udp_socket, target, payload).await;
                         }
                     }
+                    // 拒绝未签名 Register，防止抢注公开 NodeId。
                     _ => {}
                 }
             }
         }
     }
 
+    // 仅删除仍属于本连接的表项，防止旧连接断开误删新连接注册。
     if let Some(id) = registered {
-        table.write().await.remove(&id);
+        let mut tbl = table.write().await;
+        if tbl.get(&id).is_some_and(|e| e.owner_id == owner_id) {
+            tbl.remove(&id);
+        }
     }
 }

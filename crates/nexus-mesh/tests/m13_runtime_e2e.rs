@@ -287,19 +287,30 @@ async fn f405_live_ospf_control_convergence_l3_ipv4_ipv6_and_subnet_acl() {
 
     let members = vec![id_a, id_b, id_c, id_d, id_leaf];
     let cp_a = Arc::new(
-        OspfControlPlane::new(id_a, NodeRole::Router, false, net_id, members.clone()).unwrap(),
+        OspfControlPlane::new(id_a, NodeRole::Router, false, net_id, members.clone())
+            .unwrap()
+            .with_signing_seed([0x71; 32]),
     );
     let cp_b = Arc::new(
-        OspfControlPlane::new(id_b, NodeRole::Router, true, net_id, members.clone()).unwrap(),
+        OspfControlPlane::new(id_b, NodeRole::Router, true, net_id, members.clone())
+            .unwrap()
+            .with_signing_seed([0x72; 32]),
     );
     let cp_c = Arc::new(
-        OspfControlPlane::new(id_c, NodeRole::Router, true, net_id, members.clone()).unwrap(),
+        OspfControlPlane::new(id_c, NodeRole::Router, true, net_id, members.clone())
+            .unwrap()
+            .with_signing_seed([0x73; 32]),
     );
     let cp_d = Arc::new(
-        OspfControlPlane::new(id_d, NodeRole::Router, false, net_id, members.clone()).unwrap(),
+        OspfControlPlane::new(id_d, NodeRole::Router, false, net_id, members.clone())
+            .unwrap()
+            .with_signing_seed([0x74; 32]),
     );
-    let cp_leaf =
-        Arc::new(OspfControlPlane::new(id_leaf, NodeRole::Leaf, false, net_id, members).unwrap());
+    let cp_leaf = Arc::new(
+        OspfControlPlane::new(id_leaf, NodeRole::Leaf, false, net_id, members)
+            .unwrap()
+            .with_signing_seed([0x75; 32]),
+    );
 
     for (cp, name, id) in [(&cp_a, "node-a", id_a), (&cp_a, "node-d", id_d)] {
         cp.register_device_name(id, name.to_string()).await;
