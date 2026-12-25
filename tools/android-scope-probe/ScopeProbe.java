@@ -141,12 +141,14 @@ public final class ScopeProbe extends Instrumentation {
                     final boolean[] partialReceived = {false};
                     try {
                         PinnedFixtureDelivery.deliver(scope, selected, "fixture", hostname, port, port,
-                                partial, bytes.length, digest, 'L', () -> {
-                            partialReceived[0] = true;
-                            // Actual network invalidation while bytes are staged and not published.
-                            try (ParcelFileDescriptor pfd = getUiAutomation().executeShellCommand("svc wifi disable");
-                                 java.io.FileInputStream in = new java.io.FileInputStream(pfd.getFileDescriptor())) {
-                                while (in.read() != -1) {}
+                                partial, bytes.length, digest, 'L', new PinnedFixtureDelivery.Checkpoint() {
+                            @Override public void afterFirstChunk() throws IOException {
+                                partialReceived[0] = true;
+                                // Actual network invalidation while bytes are staged and not published.
+                                try (ParcelFileDescriptor pfd = getUiAutomation().executeShellCommand("svc wifi disable");
+                                     java.io.FileInputStream in = new java.io.FileInputStream(pfd.getFileDescriptor())) {
+                                    while (in.read() != -1) {}
+                                }
                             }
                         });
                         throw new AssertionError("interrupted fixture published");
