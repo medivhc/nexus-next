@@ -221,6 +221,22 @@ pub struct MeshDaemon {
 impl MeshDaemon {
     /// 启动守护进程（绑定真实 UDP 套接字、注册中继、拉起握手/心跳/OSPF/TUN 四条异步管线）。
     pub async fn start(cfg: MeshDaemonConfig, tun: L3TunInterface) -> io::Result<Self> {
+        // Membership is self-issued from the shared root seed and outer TLS is
+        // unauthenticated. Default builds may exercise only loopback fixtures.
+        if !cfg!(feature = "insecure-mesh-lab")
+            && (!cfg.listen_udp.ip().is_loopback()
+                || cfg.relay_udp.is_some_and(|addr| !addr.ip().is_loopback())
+                || cfg.relay_wss.is_some_and(|addr| !addr.ip().is_loopback())
+                || cfg.peers.iter().any(|peer| {
+                    peer.direct_addr.is_some_and(|addr| !addr.ip().is_loopback())
+                })
+                || matches!(&tun, L3TunInterface::RealTun { .. }))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "experimental mesh daemon is restricted to loopback fixtures",
+            ));
+        }
         let keypair = StaticKeypair::from_ed25519_seed(cfg.node_seed);
         let root_pub = SigningKey::from_bytes(&cfg.root_seed)
             .verifying_key()

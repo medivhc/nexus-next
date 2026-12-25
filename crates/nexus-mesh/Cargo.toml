@@ -7,6 +7,10 @@ license.workspace = true
 # Phase 1 M1.2：多线程 Send+Sync 原生多传输引擎与 443 复用无状态中继 `nexus-relay`（R401–R405）。
 # 支持 Raw UDP (SO_REUSEPORT) / QUIC (RFC 9221 Datagram) / TCP+TLS 1.3 / WSS(443 伪装)，
 # 全部基于仓库已锁定依赖，零新增外部 crate，严格禁用 iroh / turmoil / unsafe。
+[features]
+# Explicitly opt into the insecure isolated netns benchmark, never a release feature.
+insecure-mesh-lab = []
+
 [dependencies]
 nexus-mesh-core.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }

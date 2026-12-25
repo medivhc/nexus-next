@@ -22,3 +22,12 @@ getrandom.workspace = true
 
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+
+# Synthetic DNS tests only, not a production resolver.
+[features]
+insecure-dns-lab = []
+
+[[test]]
+name = "m24_dns_groups_e2e"
+path = "tests/m24_dns_groups_e2e.rs"
+required-features = ["insecure-dns-lab"]

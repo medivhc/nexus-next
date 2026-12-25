@@ -45,6 +45,13 @@ impl DataPlaneUdpServer {
         workers: usize,
         slab_slots: usize,
     ) -> io::Result<Self> {
+        // Even an explicit lab build must not expose a public listener.
+        if !bind_addr.ip().is_loopback() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "experimental dataplane listener requires loopback",
+            ));
+        }
         let base_sock = UdpSocket::bind(bind_addr)?;
         base_sock.set_read_timeout(Some(Duration::from_millis(50)))?;
         let local_addr = base_sock.local_addr()?;
@@ -80,7 +87,7 @@ impl DataPlaneUdpServer {
                                     frame_len,
                                 } => {
                                     if let Some(dst) = worker.peer_addr(&next_session) {
-                                        if sock.send_to(&buf[..frame_len], dst).is_ok() {
+                                        if dst.ip().is_loopback() && sock.send_to(&buf[..frame_len], dst).is_ok() {
                                             fwd.fetch_add(1, Ordering::Relaxed);
                                         } else {
                                             drp.fetch_add(1, Ordering::Relaxed);
@@ -149,6 +156,26 @@ impl Drop for DataPlaneUdpServer {
         self.stop.store(true, Ordering::Relaxed);
         for h in self.handles.drain(..) {
             let _ = h.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod quarantine_tests {
+    use super::*;
+    use crate::fib::FibSnapshot;
+
+    #[test]
+    fn lab_server_rejects_wildcard_listener() {
+        let fib = Arc::new(FibStore::new(FibSnapshot::new(
+            std::collections::HashMap::new(),
+            std::collections::HashMap::new(),
+        )));
+        for addr in ["0.0.0.0:0", "[::]:0"] {
+            match DataPlaneUdpServer::bind(addr.parse().unwrap(), NodeShortId([0; 3]), Arc::clone(&fib), 2, 4) {
+                Err(e) => assert_eq!(e.kind(), io::ErrorKind::PermissionDenied),
+                Ok(_) => panic!("non-loopback listener allowed"),
+            }
         }
     }
 }
