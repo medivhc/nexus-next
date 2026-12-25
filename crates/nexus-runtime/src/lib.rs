@@ -895,10 +895,17 @@ pub struct Node<T, S: System> {
     recovery_shares: RefCell<recovery_shares::SharesState>,
     /// 统一异步任务（R261）：任务簿，持久化在数据目录。
     jobs: RefCell<jobs::JobStore>,
+    /// Explicit startup-only experimental budgeting; defaults to count-only admission.
+    job_admission_budget: bool,
 }
 
 impl<T: Transport, S: System> Node<T, S> {
     pub fn new(transport: T, system: S, name: &str) -> io::Result<Self> {
+        Self::new_with_job_admission_budget(transport, system, name, false)
+    }
+
+    /// Startup-only opt-in for experiments; no persisted state or remote mutation.
+    pub fn new_with_job_admission_budget(transport: T, system: S, name: &str, job_admission_budget: bool) -> io::Result<Self> {
         let trust = Trust {
             root: load(&system, KEY_ROOT_PUB)?,
             roster: match system.store_get(KEY_ROSTER)? {
@@ -1032,6 +1039,7 @@ impl<T: Transport, S: System> Node<T, S> {
             push_rx: RefCell::new(Some(push_rx)),
             recovery_shares: RefCell::default(),
             jobs,
+            job_admission_budget,
         })
     }
 
@@ -6099,6 +6107,47 @@ mod tests {
         let CtlResponse::Jobs(after) = reopened.ctl_job_list(None, None, None).await.unwrap()
             else { panic!("expected persisted job list") };
         assert_eq!(after, list);
+    }
+
+    // covers: R261
+    #[tokio::test]
+    async fn oversized_legacy_job_store_allows_completion_and_same_key_receipt() {
+        use nexus_core_proto::job::{Job, DEFAULT_TTL_MS, DEFAULT_LEASE_MS, MAX_RESULT_BYTES};
+        #[derive(Serialize)]
+        struct LegacyStore {
+            jobs: BTreeMap<String, Job>,
+        }
+        let state = Rc::new(TestState::default());
+        let mut rows = BTreeMap::new();
+        // 65 active reservations exceed the new per-owner limit even with
+        // empty input; they predate this admission guard.
+        for i in 0..65 {
+            let id = format!("fixture-{i:03}");
+            let job = Job::new(id.clone(), "echo".into(), "local".into(), vec![],
+                Some(format!("key-{i}")), Timestamp(0), DEFAULT_TTL_MS).unwrap();
+            rows.insert(id, job);
+        }
+        let disk = postcard::to_allocvec(&LegacyStore { jobs: rows }).unwrap();
+        state.store.borrow_mut().insert("jobs-v1".into(), disk.clone());
+        let node = Node::new_with_job_admission_budget(TestTransport::default(), TestSystem(state.clone()), "home", true).unwrap();
+        assert!(matches!(node.ctl_job_submit(None, None, "echo".into(), vec![], Some("new".into()), 0).await,
+            Err(e) if e.code == ErrorCode::InvalidState && e.message.contains("所有者字节")));
+        assert_eq!(state.store.borrow().get("jobs-v1"), Some(&disk));
+        let CtlResponse::Job(retry) = node.ctl_job_submit(None, None, "echo".into(), vec![],
+            Some("key-0".into()), 0).await.unwrap() else { panic!("expected receipt") };
+        assert_eq!(retry.id, "fixture-000");
+        let CtlResponse::Job(claimed) = node.ctl_job_claim("echo".into(), "worker".into(), DEFAULT_LEASE_MS).unwrap()
+            else { panic!("expected claim") };
+        assert_eq!(claimed.id, retry.id);
+        let result = vec![0; MAX_RESULT_BYTES];
+        let CtlResponse::Job(done) = node.ctl_job_complete(claimed.id, "worker".into(), claimed.attempts, result.clone()).unwrap()
+            else { panic!("expected completion") };
+        assert_eq!(done.result, Some(result));
+        drop(node);
+        let reopened = Node::new_with_job_admission_budget(TestTransport::default(), TestSystem(state), "home", true).unwrap();
+        let CtlResponse::Job(after) = reopened.ctl_job_submit(None, None, "echo".into(), vec![],
+            Some("key-0".into()), 0).await.unwrap() else { panic!("expected retained receipt") };
+        assert_eq!(after, done);
     }
 
     // covers: R261

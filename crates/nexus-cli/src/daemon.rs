@@ -262,7 +262,12 @@ pub fn apply_power_mode(config: &mut Config, power_mode: Option<nexus_net_core::
 
 /// 运行常驻程序，直到节点停止或 `stop` 完成。
 pub async fn run(opts: Options, stop: impl std::future::Future<Output = ()>) -> io::Result<()> {
-    run_inner(opts, stop, None).await
+    run_inner(opts, stop, None, false).await
+}
+
+/// Explicit CLI startup flag only; embedded and ordinary callers remain count-only.
+pub async fn run_with_job_admission_budget(opts: Options, stop: impl std::future::Future<Output = ()>, enabled: bool) -> io::Result<()> {
+    run_inner(opts, stop, None, enabled).await
 }
 
 /// Run with an application-owned platform adapter, such as Android's VpnService.
@@ -271,13 +276,14 @@ pub async fn run_with_managed_platform(
     stop: impl std::future::Future<Output = ()>,
     platform: ManagedPlatform,
 ) -> io::Result<()> {
-    run_inner(opts, stop, Some(platform)).await
+    run_inner(opts, stop, Some(platform), false).await
 }
 
 async fn run_inner(
     opts: Options,
     stop: impl std::future::Future<Output = ()>,
     platform: Option<ManagedPlatform>,
+    job_admission_budget: bool,
 ) -> io::Result<()> {
     let Options {
         data_dir, agent_socket, name, mut config, proxy, tun, exit_to_own_addresses, mesh, host, power_mode,
@@ -377,7 +383,10 @@ async fn run_inner(
     diag_config["node"] = nexus_fabric::diag::json!(nexus_fabric::Transport::node_id(&transport).short());
     diag_config["name"] = nexus_fabric::diag::json!(name);
     nexus_fabric::diag::emit("daemon.start", diag_config);
-    let node = Node::new(transport, system, &name)?;
+    let node = Node::new_with_job_admission_budget(transport, system, &name, job_admission_budget)?;
+    if job_admission_budget {
+        eprintln!("nexus daemon: experimental job admission budget enabled (64 MiB total / 16 MiB owner; no automatic byte eviction)");
+    }
     node.set_power_policy(match power_mode {
         Some(mode) => nexus_net_core::power::PowerPolicy::for_mode(mode),
         None => nexus_net_core::power::PowerPolicy::desktop_default(),
