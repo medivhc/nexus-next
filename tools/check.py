@@ -58,6 +58,7 @@ FORBIDDEN_DEPS = {
     "nexus-sys": {"turmoil", "iroh"},
     "nexus-fabric": {"turmoil", "iroh"},
     "nexus-mesh": {"turmoil", "iroh", "nexus-runtime"},
+    "nexus-dataplane": {"turmoil", "iroh", "nexus-runtime"},
     "nexus-cli": {"turmoil", "nexus-sys-sim", "nexus-fabric-sim"},
     # Android 应用里的核心：和命令行一样只用真实的驱动。
     "nexus-android": {"turmoil", "nexus-sys-sim", "nexus-fabric-sim", "nexus-testkit"},
