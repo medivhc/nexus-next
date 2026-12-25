@@ -1,0 +1,13 @@
+[package]
+name = "nexus-dataplane"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Phase 3 M3.1 服务端多核零堆分配高性能数据面（R411–R412）：
+# - 控制面 / 数据面彻底分离，无锁代际快照 FIB 热更新（零热路径 Mutex 争用）；
+# - 预分配定长 Slab 包缓冲池（稳态转发热路径 0 heap allocs/pkt）；
+# - Send + Sync 多核 worker 并行原地 AEAD 解封 + 防重放 + 多跳转发。
+[dependencies]
+nexus-mesh-core.workspace = true
+ring = "0.17"

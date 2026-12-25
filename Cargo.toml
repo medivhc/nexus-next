@@ -21,6 +21,7 @@ nexus-web-ssh = { path = "crates/nexus-web-ssh" }
 nexus-net-core = { path = "crates/nexus-net-core" }
 nexus-mesh-core = { path = "crates/nexus-mesh-core" }
 nexus-mesh = { path = "crates/nexus-mesh" }
+nexus-dataplane = { path = "crates/nexus-dataplane" }
 nexus-proxy-core = { path = "crates/nexus-proxy-core" }
 nexus-proxy = { path = "crates/nexus-proxy" }
 nexus-mobile-core = { path = "crates/nexus-mobile-core" }
