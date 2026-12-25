@@ -1020,7 +1020,7 @@ mod tests {
         let a = ("nx-a", "192.0.2.2:18881".parse::<std::net::SocketAddr>().unwrap());
         let b = ("nx-b", "198.51.100.2:18881".parse::<std::net::SocketAddr>().unwrap());
         let sources = dest.parent().unwrap().join("sources.json");
-        let route = if mode == "healthy" { "content" } else { "stalled" };
+        let route = if matches!(mode.as_str(), "healthy" | "shared_healthy_serial" | "shared_healthy_hedge") { "content" } else { "stalled" };
         let manifest = serde_json::json!({"change": [
             {"kind":"http", "locator":format!("http://{}/{route}", a.1), "content":content},
             {"kind":"http", "locator":format!("http://{}/content", b.1), "content":content}
@@ -1029,7 +1029,7 @@ mod tests {
         let policy = DeliveryHttp::Bound(if mode == "deny" { vec![] } else { vec![a,b] });
         let start = std::time::Instant::now();
         let result = deliver_with_http(&ctl, "bound-dir:/", &dest, &pin2, Some(&pin1), Some(&sources),
-            (mode != "serial", &policy)).await;
+            (!matches!(mode.as_str(), "serial" | "shared_serial" | "shared_healthy_serial"), &policy)).await;
         let elapsed = start.elapsed().as_secs_f64();
         if mode == "deny" {
             assert!(result.is_err());

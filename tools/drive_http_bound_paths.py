@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Experimental Linux HTTP egress binding test, not Nexus delivery implementation.
 Run as root in an isolated test VM: python3 tools/drive_http_bound_paths.py
-No DNS, proxy, TLS, external peers or changes to host routing. Two transient netns.
+No DNS, proxy, TLS, external peers or changes to host routing. Owned transient netns.
 """
 import concurrent.futures
 import hashlib
@@ -29,6 +29,10 @@ class Origin(BaseHTTPRequestHandler):
         if self.path not in ("/content", "/stalled"):
             self.send_error(404)
             return
+        if os.environ.get("NEXUS_BOUND_ORIGIN_LOG"):
+            # One append per accepted request; shared host filesystem, not network traffic.
+            with open(os.environ["NEXUS_BOUND_ORIGIN_LOG"], "a", encoding="utf-8") as log:
+                log.write(json.dumps({"endpoint":self.connection.getsockname()[0], "path":self.path}) + "\n")
         self.send_response(200)
         self.send_header("Content-Length", str(len(BODY)))
         self.end_headers()
@@ -145,7 +149,11 @@ def directory_client(binary, cli):
             pin2 = node.cli("drive", "commit", "bound-dir", "-m", "pinned payload")["commit"]
             content = node.cli("drive", "ls", "bound-dir:/change", "--at", pin2)["entries"][0]["content"]
             node.cli("drive", "put", "bound-dir:/change", stdin=b"uncommitted")
-            for case in ("serial", "hedge", "healthy", "deny"):
+            shared = os.environ.get("NEXUS_BOUND_SHARED") == "1"
+            log_path = os.environ.get("NEXUS_BOUND_ORIGIN_LOG")
+            cases = ("shared_healthy_serial", "shared_healthy_hedge", "shared_serial", "shared_hedge", "deny") if shared else ("serial", "hedge", "healthy", "deny")
+            for case in cases:
+                log_before = os.path.getsize(log_path) if log_path else 0
                 before = counters()
                 env = dict(os.environ, NEXUS_DIRECTORY_BOUND_CASE=case,
                            NEXUS_DIRECTORY_DATA=str(node.root/"data"), NEXUS_DIRECTORY_DEST=str(root/case),
@@ -155,55 +163,109 @@ def directory_client(binary, cli):
                                      check=True, capture_output=True, text=True, timeout=35, env=env)
                 assert "running 1 test" in res.stdout and f"PASS Rust pinned directory {case} elapsed=" in res.stdout, res.stdout
                 print(res.stdout, flush=True)
+                elapsed_line = next(line for line in res.stdout.splitlines() if line.startswith(f"PASS Rust pinned directory {case} elapsed="))
+                elapsed = float(elapsed_line.rsplit("=",1)[1])
+                if case in ("shared_healthy_serial","shared_healthy_hedge"):
+                    assert elapsed > 3.0, "healthy transfer must exceed hedge idle timer"
                 after = counters()
                 delta = {k: after[k] - v for k,v in before.items()}
-                selected = {"serial":"nx-a", "hedge":"nx-b", "healthy":"nx-a"}.get(case)
-                for dev,_ in ROUTES:
-                    assert delta[dev] >= len(BODY) if dev == selected else delta[dev] < len(BODY)//10, delta
+                selected = {"serial":"nx-a", "hedge":"nx-b", "healthy":"nx-a",
+                            "shared_healthy_serial":"nx-a", "shared_healthy_hedge":"nx-a",
+                            "shared_serial":"nx-a"}.get(case)
+                if case == "shared_hedge":
+                    # Both bodies contend on the common limiter: do not assert
+                    # a winning path or an improvement on this topology.
+                    assert all(delta[dev] > len(BODY)//10 for dev,_ in ROUTES), delta
+                    assert max(delta.values()) >= len(BODY), delta
+                else:
+                    for dev,_ in ROUTES:
+                        assert delta[dev] >= len(BODY) if dev == selected else delta[dev] < len(BODY)//10, delta
+                requests = []
+                if log_path:
+                    with open(log_path, encoding="utf-8") as log:
+                        log.seek(log_before)
+                        requests = [json.loads(line) for line in log if line.strip()]
+                    expected_requests = {
+                        "shared_healthy_serial": [{"endpoint":ROUTES[0][1],"path":"/content"}],
+                        "shared_healthy_hedge": [{"endpoint":ROUTES[0][1],"path":"/content"}],
+                        "shared_serial": [{"endpoint":ROUTES[0][1],"path":"/stalled"}],
+                        "shared_hedge": [{"endpoint":ROUTES[0][1],"path":"/stalled"},{"endpoint":ROUTES[1][1],"path":"/content"}],
+                        "deny": [],
+                    }[case]
+                    assert requests == expected_requests, requests
                 print(json.dumps({"directory_case":case,"rx_interface_bytes":delta,
-                                  "sha256":HASH,"pin":pin2}), flush=True)
+                                  "sha256":HASH,"pin":pin2,"elapsed_seconds":elapsed,"requests":requests if log_path else None}), flush=True)
                 # Allow canceled stalled origin handler to finish before taking
                 # the next baseline interface counter. No inter-trial overlap.
-                if case == "hedge":
+                if case in ("hedge", "shared_hedge"):
                     time.sleep(5)
-    print("PASS: pinned directory serial/hedge/healthy/deny, reuse and atomic publish", flush=True)
+    print("PASS: pinned directory " + ("shared bottleneck" if shared else "serial/hedge/healthy/deny") + ", reuse and atomic publish", flush=True)
 
-def main(rust_binary=None, cli_binary=None):
+def main(rust_binary=None, cli_binary=None, shared=False):
     if os.geteuid() != 0:
         raise SystemExit("root and CAP_NET_ADMIN required in isolated Linux test VM")
     tag = uuid.uuid4().hex[:8]
-    a, b = "nxc"+tag, "nxs"+tag
+    a, b, router = "nxc"+tag, "nxs"+tag, "nxr"+tag
+    import tempfile
+    origin_log = tempfile.NamedTemporaryFile(prefix="nx-shared-origin-") if shared else None
     created = []
     origin = None
     try:
-        for name in (a,b):
+        for name in ((a,b,router) if shared else (a,b)):
             run("ip", "netns", "add", name)
             created.append(name)
             run("ip", "-n", name, "link", "set", "lo", "up")
         for i, (base, dev) in enumerate((("192.0.2", "nx-a"), ("198.51.100", "nx-b"))):
             va, vb = "na"+tag+str(i), "nb"+tag+str(i)
             # Create both endpoints directly in owned namespaces, not host.
-            run("ip", "-n", a, "link", "add", va, "type", "veth", "peer", "name", vb, "netns", b)
-            for ns, old, new, host in ((a,va,dev,1), (b,vb,"srv-"+str(i),2)):
+            peer_ns = router if shared else b
+            run("ip", "-n", a, "link", "add", va, "type", "veth", "peer", "name", vb, "netns", peer_ns)
+            for ns, old, new, host in ((a,va,dev,1), (peer_ns,vb,"srv-"+str(i),254 if shared else 2)):
                 run("ip", "-n", ns, "link", "set", old, "name", new)
                 run("ip", "-n", ns, "addr", "add", f"{base}.{host}/24", "dev", new)
                 run("ip", "-n", ns, "link", "set", new, "up")
+            if shared:
+                run("ip", "-n", a, "route", "add", f"{base}.2/32", "via", f"{base}.254", "dev", dev)
+                run("ip", "-n", b, "addr", "add", f"{base}.2/32", "dev", "lo")
+        if shared:
+            # Both client interfaces converge at a router, then one server link.
+            run("ip", "-n", router, "link", "add", "common", "type", "veth", "peer", "name", "origin", "netns", b)
+            for ns,dev,host in ((router,"common",1),(b,"origin",2)):
+                run("ip", "-n", ns, "addr", "add", f"203.0.113.{host}/24", "dev",dev)
+                run("ip", "-n", ns, "link", "set",dev,"up")
+            run("ip","netns","exec",router,"sysctl","-w","net.ipv4.ip_forward=1")
+            for base in ("192.0.2","198.51.100"):
+                run("ip","-n",router,"route","add",f"{base}.2/32","via","203.0.113.2","dev","common")
+                run("ip","-n",b,"route","add",f"{base}.1/32","via","203.0.113.1","dev","origin")
+            run("ip","netns","exec",b,"tc","qdisc","add","dev","origin","root",
+                "tbf","rate","512kbit","burst","8kb","latency","500ms")
+        origin_env = dict(os.environ)
+        if shared:
+            origin_env.update(NEXUS_BOUND_SHARED="1", NEXUS_BOUND_ORIGIN_LOG=origin_log.name)
         origin = subprocess.Popen(["ip","netns","exec",b,sys.executable,os.path.abspath(__file__),"--server"],
-                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=origin_env)
         import select
         assert select.select([origin.stdout], [], [], 8)[0], "origin timeout"
         assert origin.stdout.readline().strip() == "READY", "origin failed"
         args = ["ip","netns","exec",a,sys.executable,os.path.abspath(__file__)]
         args.extend(["--rust-client", rust_binary] if rust_binary else ["--client"])
-        subprocess.run(args, check=True, timeout=100)
+        if not shared:
+            subprocess.run(args, check=True, timeout=100)
         if cli_binary:
             # Shape the isolated server egress on each distinct veth.
-            for i in range(2):
-                run("ip","netns","exec",b,"tc","qdisc","add","dev",f"srv-{i}","root",
-                    "tbf","rate","10mbit","burst","32kb","latency","100ms")
-            print("Directory fixture: two distinct veth egress limits 10mbit/s; stalled origin first body 5s", flush=True)
+            if not shared:
+                for i in range(2):
+                    run("ip","netns","exec",b,"tc","qdisc","add","dev",f"srv-{i}","root",
+                        "tbf","rate","10mbit","burst","32kb","latency","100ms")
+                print("Directory fixture: two distinct veth egress limits 10mbit/s; stalled origin first body 5s", flush=True)
+            else:
+                print("Directory fixture: two numeric origin endpoints share one isolated server egress 512kbit/s; stall 5s", flush=True)
             subprocess.run(["ip","netns","exec",a,sys.executable,os.path.abspath(__file__),
-                            "--directory-client",rust_binary,cli_binary], check=True, timeout=180)
+                            "--directory-client",rust_binary,cli_binary], check=True, timeout=180, env=origin_env)
+            if shared:
+                stats = run("ip","netns","exec",b,"tc","-s","qdisc","show","dev","origin")
+                print("Shared origin limiter statistics:\n" + stats, flush=True)
+                assert "tbf" in stats and "overlimits" in stats, stats
     finally:
         if origin is not None:
             origin.terminate()
@@ -225,6 +287,8 @@ def main(rust_binary=None, cli_binary=None):
                 cleanup_errors.append(f"owned namespaces remain: {sorted(remaining)}")
         except (subprocess.SubprocessError, OSError) as exc:
             cleanup_errors.append(f"cleanup verification failed: {exc}")
+        if origin_log:
+            origin_log.close()
         if cleanup_errors:
             raise RuntimeError("; ".join(cleanup_errors))
         print("PASS: all owned network namespaces removed and absent", flush=True)
@@ -244,6 +308,7 @@ if __name__ == "__main__":
         directory_client(sys.argv[2], sys.argv[3])
     elif len(sys.argv) == 4 and sys.argv[1] == "--directory-bin":
         main(os.path.abspath(sys.argv[2]), os.path.abspath(sys.argv[3]))
+        main(os.path.abspath(sys.argv[2]), os.path.abspath(sys.argv[3]), shared=True)
     elif not sys.argv[1:]:
         main()
     else:
