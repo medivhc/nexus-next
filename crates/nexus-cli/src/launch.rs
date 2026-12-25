@@ -46,6 +46,7 @@ fn list(values: &[String], default: &str) -> String {
 pub fn params(cmd: &Cmd) -> Option<Vec<LaunchParam>> {
     let Cmd::Daemon {
         action: None,
+        job_admission_budget,
         name, local_only, relay, relay_only, egress_proxy, allow_virtual_direct, no_discovery, rendezvous, serve_relay, relay_bind, gateway,
         no_scheduling, agent_socket, proxy, tun, tun_net, host_group, anchor,
         #[cfg(target_os = "linux")]
@@ -105,6 +106,9 @@ pub fn params(cmd: &Cmd) -> Option<Vec<LaunchParam>> {
     }
     if *no_scheduling {
         out.push(param("scheduling", OFF));
+    }
+    if *job_admission_budget {
+        out.push(param("job_admission_budget", "experimental"));
     }
     Some(out)
 }
@@ -266,6 +270,21 @@ mod tests {
         }
         assert_eq!(value(&p, "acme_contact"), "set");
         assert_eq!(value(&p, "anchor"), "bewith.link");
+    }
+
+    #[test]
+    fn experimental_job_budget_is_explicit_and_preserved_by_supervisor_args() {
+        let ordinary = parse(&["daemon"]);
+        assert!(!ordinary.iter().any(|p| p.key == "job_admission_budget"));
+        let flags = vec!["--job-admission-budget".to_string()];
+        assert!(autostart::validate_daemon_args(&flags).is_ok());
+        let installed_args = autostart::full_args(Path::new("/d"), &flags);
+        assert!(installed_args.iter().any(|arg| arg == "--job-admission-budget"));
+        let running = parse(&["daemon", "--job-admission-budget"]);
+        assert_eq!(value(&running, "job_admission_budget"), "experimental");
+        let record = json!({"manager":"systemd-user","args":installed_args});
+        assert!(pending_restart(&running, Some(&record), false).is_empty());
+        assert!(pending_restart(&ordinary, Some(&record), false)[0].detail.contains("job_admission_budget"));
     }
 
     #[test]

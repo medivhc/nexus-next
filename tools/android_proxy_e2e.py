@@ -551,21 +551,18 @@ class Emulator:
             print(f"通过  实际连接列表找到经验证的 {selected_id}", flush=True)
             self.shell(f"input tap {x} {y}")
 
-            # Require an exact same-ID detail heading AND the expected SOCKS5 attribution,
-            # with no target-only or generic selected-detail fallback. Small screens
-            # expose different detail rows at different scroll offsets.
+            # WebView accessibility can expose a focusable detail card as one
+            # region rather than individual headings/fields. Its exact accessible
+            # name is derived from the same selected object rendered by FlowDetail.
+            # Never accept a generic detail region or a target-only match.
             def selected():
                 return any(n.get("checked") == "true" and label in labels(n) for n in ui())
 
             wait_for("真实连接按钮已选中准确 ID", selected, timeout=15)
-            if not seek({selected_id}, ["up"] * 8 + ["down"] * 20):
-                raise RuntimeError(f"未展示准确 {selected_id} 的详情标题")
-            if not seek({"经上游 SOCKS5 代理"}, ["down"] * 12):
-                raise RuntimeError(f"{selected_id} 未展示实际 SOCKS5 策略归因")
-            if not seek({PROXY}, ["up"] * 8 + ["down"] * 12):
-                raise RuntimeError(f"{selected_id} 未展示对应应用身份")
-            if not seek({selected_id}, ["up"] * 12 + ["down"] * 8):
-                raise RuntimeError("读取详情期间选择的准确连接 ID 发生变化")
+            detail = f"所选连接归因 · {selected_id} · 经上游 SOCKS5 代理 · {PROXY}"
+            if not seek({detail}, ["up"] * 8 + ["down"] * 20):
+                raise RuntimeError(f"未展示准确 {selected_id} 的 SOCKS5 策略和应用归因区域")
+            print(f"通过  {selected_id} 实际详情区域同时显示 SOCKS5 归因与应用身份", flush=True)
         except (RuntimeError, AssertionError):
             nodes = ui()
             related = sorted({v for n in nodes for v in labels(n) if "连接" in v or "#" in v})

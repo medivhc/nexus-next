@@ -509,8 +509,8 @@ function ServiceDetail({ device, service }: { device: Device; service: Service }
         },
       }} />
       <div className="actions">
-        <button type="button" onClick={() => setProbe((n) => n + 1)} disabled={health.value === undefined && health.error === undefined}>
-          检查服务
+        <button type="button" onClick={() => setProbe((n) => n + 1)} disabled={health.refreshing || (health.value === undefined && health.error === undefined)}>
+          {probe > 0 && health.refreshing ? "检查中…" : "检查服务"}
         </button>
         <button className="primary" type="button" disabled={opening || !device.online} onClick={() => void open()}>
           {opening ? "连接中…" : "打开服务"}
@@ -624,7 +624,7 @@ function Flows({ refresh, active, onDoctor }: { refresh: number; active: boolean
                     ))}
                   </ul>
                 ) : <p className="muted">{flows.length ? "没有匹配的连接。" : "还没有可显示的连接记录。"}</p>}
-                {selected ? <div ref={detail} tabIndex={-1} aria-label="所选连接归因"><FlowDetail flow={selected} /></div> : selection !== undefined && <p className="muted">所选连接不在当前列表；请选择另一条连接。</p>}
+                {selected ? <div ref={detail} tabIndex={-1} role="region" aria-label={`所选连接归因 · 连接 #${selected.flow_id} · ${describeDecision(selected.decision)} · ${selected.app_id ?? "未归属"}`}><FlowDetail flow={selected} /></div> : selection !== undefined && <p className="muted">所选连接不在当前列表；请选择另一条连接。</p>}
               </div>
             </>
           );

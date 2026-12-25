@@ -14,6 +14,44 @@ use nexus_core_proto::authz::PrincipalRef;
 const KEY_JOBS: &str = "jobs-v1";
 const MAX_STORED_JOBS: usize = 1024;
 
+// Admission budgets for one persisted tasks authority (jobs-v1). These are
+// conservative accounting ceilings, not a guarantee of process RSS or disk
+// availability. Existing stores can be over-budget; they may settle but not
+// accept new work that would exceed the applicable limit.
+const MAX_JOB_STORE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_JOB_OWNER_BYTES: usize = 16 * 1024 * 1024;
+const JOB_MAP_HEADER_RESERVE: usize = 10;
+// Bound the mutable part: result length/tag, error code and message (each
+// Unicode scalar <= 4 bytes), worker name, status/attempt and time varints.
+// Result/error are exclusive for valid jobs, but reserve both conservatively.
+const JOB_OUTCOME_METADATA_RESERVE: usize = 4096;
+
+fn quota_error(message: &str) -> WireError {
+    job_err(ErrorCode::InvalidState, message)
+}
+
+fn entry_reservation(id: &str, job: &Job) -> Result<usize, WireError> {
+    // Postcard serializes map key and value consecutively, like this tuple.
+    let encoded = postcard::experimental::serialized_size(&(id, job))
+        .map_err(|_| job_err(ErrorCode::Internal, "任务存储字节计量失败"))?;
+    if job.status.is_terminal() {
+        return Ok(encoded);
+    }
+    // These fields are immutable throughout the accepted job lifecycle.
+    // The reservation does not grow when a queued job is claimed or renewed.
+    let immutable = postcard::experimental::serialized_size(&(
+        id, &job.id, &job.capability, &job.owner, &job.input, &job.idempotency_key,
+        job.created_at, job.expires_at,
+    )).map_err(|_| job_err(ErrorCode::Internal, "任务存储字节计量失败"))?;
+    let reserved = immutable.checked_add(MAX_RESULT_BYTES)
+        .and_then(|n| n.checked_add(JOB_OUTCOME_METADATA_RESERVE))
+        .ok_or_else(|| quota_error("任务存储字节计量溢出"))?;
+    // Old or malformed active records may already be larger than a normal
+    // reservation. Count at least their actual retained bytes.
+    Ok(encoded.max(reserved))
+}
+
+
 #[derive(Serialize, Deserialize)]
 struct JobPageCursor {
     owner: Option<String>,
@@ -188,27 +226,49 @@ impl JobStore {
                 || now.0 >= job.expires_at.0.max(job.updated_at.0.saturating_add(DEFAULT_TTL_MS)))
     }
 
-    fn has_room(&self, now: Timestamp) -> bool {
-        self.jobs.len() < MAX_STORED_JOBS
-            || self.jobs.values().filter(|job| !Self::evictable(job, now)).count() < MAX_STORED_JOBS
-    }
+    /// Plan exactly the existing count-based eviction, then account the
+    /// candidate and all retained records. No mutation until all checks pass.
+    /// Byte pressure alone must not evict any additional terminal receipt.
+    fn admission_plan(&self, job: &Job, now: Timestamp, limits: Option<(usize, usize)>)
+        -> Result<Vec<String>, WireError>
+    {
+        let remove_count = self.jobs.len().saturating_add(1).saturating_sub(MAX_STORED_JOBS);
+        let mut terminal: Vec<_> = if remove_count == 0 {
+            Vec::new()
+        } else {
+            self.jobs.iter().filter(|(_, job)| Self::evictable(job, now))
+                .map(|(id, job)| (job.updated_at, id.as_str())).collect()
+        };
+        if terminal.len() < remove_count {
+            return Err(quota_error("任务簿已满；请稍后重试，保留原幂等键"));
+        }
+        terminal.sort_unstable();
+        let remove: std::collections::BTreeSet<&str> = terminal.into_iter()
+            .take(remove_count).map(|(_, id)| id).collect();
 
-    /// Only a new accepted submission may evict old eligible receipts.
-    fn trim_for_submit(&mut self, now: Timestamp) {
-        if self.jobs.len() <= MAX_STORED_JOBS {
-            return;
+        // Direct-job mode preserves the original count-only admission semantics.
+        let Some((global, per_owner)) = limits else {
+            return Ok(remove.into_iter().map(str::to_owned).collect());
+        };
+        let new_bytes = entry_reservation(&job.id, job)?;
+        let mut total = JOB_MAP_HEADER_RESERVE.checked_add(new_bytes)
+            .ok_or_else(|| quota_error("任务存储字节计量溢出"))?;
+        let mut owner_bytes = new_bytes;
+        for (id, old) in &self.jobs {
+            if remove.contains(id.as_str()) { continue; }
+            let bytes = entry_reservation(id, old)?;
+            total = total.checked_add(bytes).ok_or_else(|| quota_error("任务存储字节计量溢出"))?;
+            if old.owner == job.owner {
+                owner_bytes = owner_bytes.checked_add(bytes).ok_or_else(|| quota_error("任务存储字节计量溢出"))?;
+            }
         }
-        let mut terminal: Vec<(Timestamp, String)> = self
-            .jobs
-            .iter()
-            .filter(|(_, job)| Self::evictable(job, now))
-            .map(|(id, job)| (job.updated_at, id.clone()))
-            .collect();
-        terminal.sort();
-        let remove = self.jobs.len().saturating_sub(MAX_STORED_JOBS);
-        for (_, id) in terminal.into_iter().take(remove) {
-            self.jobs.remove(&id);
+        if total > global {
+            return Err(quota_error("任务簿全局字节额度已满；保留原幂等键，等待任务结束释放预留或管理员处理"));
         }
+        if owner_bytes > per_owner {
+            return Err(quota_error("任务所有者字节额度已满；保留原幂等键，等待任务结束释放预留或管理员处理"));
+        }
+        Ok(remove.into_iter().map(str::to_owned).collect())
     }
 }
 
@@ -427,16 +487,17 @@ impl<T: Transport, S: System> Node<T, S> {
                     return Ok(existing.clone());
                 }
             }
-            if !store.has_room(now) {
-                return Err(job_err(ErrorCode::InvalidState, "任务簿已满；请稍后重试，保留原幂等键"));
-            }
         }
         let id = self.new_job_id();
         let job = Job::new(id, capability, owner, input, idempotency_key, now, ttl_ms)
             .map_err(|why| job_err(ErrorCode::InvalidInput, why))?;
         let mut store = self.jobs.borrow_mut();
+        let limits = self.job_admission_budget.then_some((MAX_JOB_STORE_BYTES, MAX_JOB_OWNER_BYTES));
+        let remove = store.admission_plan(&job, now, limits)?;
+        for id in remove {
+            store.jobs.remove(&id);
+        }
         store.jobs.insert(job.id.clone(), job.clone());
-        store.trim_for_submit(now);
         store.persist(&self.system)?;
         Ok(job)
     }
@@ -993,6 +1054,76 @@ mod persistence_format_tests {
         terminal.complete("worker", 1, vec![0; MAX_RESULT_BYTES], Timestamp(4)).unwrap();
         let terminal_jobs = [terminal.clone(), terminal];
         assert_eq!(bounded_job_list(terminal_jobs.iter(), None, None).unwrap_err().code, ErrorCode::InvalidState);
+    }
+
+    // covers: R261
+    #[test]
+    fn quota_reserves_maximum_settlement_and_counts_exact_terminal_bytes() {
+        let mut job = Job::new("job".into(), "echo".into(), "owner".into(), vec![0; MAX_INPUT_BYTES],
+            Some("key".into()), Timestamp(0), DEFAULT_TTL_MS).unwrap();
+        let reserved = entry_reservation(&job.id, &job).unwrap();
+        let worker = "😀".repeat(64);
+        job.claim(worker.clone(), Timestamp(1), DEFAULT_LEASE_MS).unwrap();
+        assert_eq!(entry_reservation(&job.id, &job).unwrap(), reserved);
+        let mut failed = job.clone();
+        job.renew(&worker, 1, Timestamp(2), DEFAULT_LEASE_MS).unwrap();
+        assert_eq!(entry_reservation(&job.id, &job).unwrap(), reserved);
+        job.complete(&worker, 1, vec![0; MAX_RESULT_BYTES], Timestamp(3)).unwrap();
+        failed.fail(&worker, 1, JobError::new("😀".repeat(64), "😀".repeat(512), false), Timestamp(3)).unwrap();
+        for terminal in [job, failed] {
+            let actual = postcard::to_allocvec(&(&terminal.id, &terminal)).unwrap().len();
+            assert_eq!(entry_reservation(&terminal.id, &terminal).unwrap(), actual);
+            assert!(actual <= reserved);
+        }
+    }
+
+    // covers: R261
+    #[test]
+    fn quota_plan_preserves_receipts_and_applies_both_limits() {
+        let make = |id: &str, owner: &str| Job::new(id.into(), "echo".into(), owner.into(), vec![],
+            None, Timestamp(0), DEFAULT_TTL_MS).unwrap();
+        let mut old = make("old", "same");
+        old.cancel(Timestamp(1)).unwrap(); // Eligible, but byte pressure alone cannot remove it.
+        let active = make("active", "other");
+        let new = make("new", "same");
+        let new_bytes = entry_reservation(&new.id, &new).unwrap();
+        let old_bytes = entry_reservation(&old.id, &old).unwrap();
+        let active_bytes = entry_reservation(&active.id, &active).unwrap();
+        let store = JobStore { jobs: BTreeMap::from([(old.id.clone(), old), (active.id.clone(), active)]), poisoned: false };
+        let total = JOB_MAP_HEADER_RESERVE + new_bytes + old_bytes + active_bytes;
+        let owner = new_bytes + old_bytes;
+        let before = postcard::to_allocvec(&store).unwrap();
+        assert!(store.admission_plan(&new, Timestamp(2), Some((total, owner))).unwrap().is_empty());
+        let global_err = store.admission_plan(&new, Timestamp(2), Some((total - 1, owner))).unwrap_err();
+        assert!(global_err.message.contains("全局字节"));
+        let owner_err = store.admission_plan(&new, Timestamp(2), Some((total, owner - 1))).unwrap_err();
+        assert!(owner_err.message.contains("所有者字节"));
+        assert_eq!(postcard::to_allocvec(&store).unwrap(), before);
+        assert!(store.admission_plan(&new, Timestamp(2), Some((0, usize::MAX))).is_err());
+        assert!(store.admission_plan(&new, Timestamp(2), None).unwrap().is_empty());
+    }
+
+    // covers: R261
+    #[test]
+    fn quota_checks_count_eviction_plan_before_any_receipt_removal() {
+        let mut jobs = BTreeMap::new();
+        for i in 0..MAX_STORED_JOBS {
+            let id = format!("fixture-{i:04}");
+            let key = (i > 1).then(|| format!("protected-{i}"));
+            let mut job = Job::new(id.clone(), "echo".into(), "local".into(), vec![], key,
+                Timestamp(0), DEFAULT_TTL_MS).unwrap();
+            job.cancel(Timestamp(i as u64)).unwrap();
+            jobs.insert(id, job);
+        }
+        let store = JobStore { jobs, poisoned: false };
+        let candidate = Job::new("candidate".into(), "echo".into(), "local".into(), vec![],
+            None, Timestamp(2000), DEFAULT_TTL_MS).unwrap();
+        let before = postcard::to_allocvec(&store).unwrap();
+        assert!(store.admission_plan(&candidate, Timestamp(2000), Some((1, MAX_JOB_OWNER_BYTES))).is_err());
+        assert_eq!(postcard::to_allocvec(&store).unwrap(), before);
+        let planned = store.admission_plan(&candidate, Timestamp(2000), Some((MAX_JOB_STORE_BYTES, MAX_JOB_OWNER_BYTES))).unwrap();
+        assert_eq!(planned, ["fixture-0000"]);
+        assert_eq!(postcard::to_allocvec(&store).unwrap(), before);
     }
 
     // covers: R261

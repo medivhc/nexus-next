@@ -335,7 +335,7 @@ test("mobile diagnostics selects exact flow ID even when target protocol and res
     await proxy.click();
     assert.equal(await proxy.getAttribute("aria-pressed"), "true");
     assert.equal(await direct.getAttribute("aria-pressed"), "false");
-    const detail = page.getByLabel("所选连接归因", { exact: true });
+    const detail = page.getByRole("region", { name: "所选连接归因 · 连接 #202 · 经上游 SOCKS5 代理 · fixture.proxy", exact: true });
     await detail.getByRole("heading", { name: "连接 #202", exact: true }).waitFor();
     await detail.getByText("经上游 SOCKS5 代理", { exact: true }).waitFor();
     await detail.getByText("fixture.proxy", { exact: true }).waitFor();
