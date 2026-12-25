@@ -1,12 +1,43 @@
 #!/usr/bin/env bash
 # 每次提交都要通过的全部检查（测试方案中的 L0 到 L3），并报告各自的耗时。
+#
+# NEXUS_CI_GROUP 为空/"all" 时保持原来的本地全量顺序执行；GitHub Actions 用
+# build/l0/l1-core/l2-sim/l3-core/l3-real/l3-infra 分组在不同 job 中执行。
+# 分组映射在 tools/ci_shards.py 中集中维护，未登记的步骤会 fail closed。
 set -euo pipefail
 cd "$(dirname "$0")/.."
+CI_GROUP="${NEXUS_CI_GROUP:-all}"
+CI_LOG="${NEXUS_CI_LOG:-/tmp/nexus-ci.log}"
+CI_TIMINGS="${NEXUS_CI_TIMINGS:-target/ci/timings-${CI_GROUP}.jsonl}"
+mkdir -p "$(dirname "$CI_LOG")" "$(dirname "$CI_TIMINGS")"
+
+shard_includes() {
+  local decision
+  decision="$(python3 tools/ci_shards.py should-run "$CI_GROUP" "$1")" || {
+    echo "CI shard 映射错误：$1" >&2
+    exit 2
+  }
+  [ "$decision" = run ]
+}
+
 step() {
   local name=$1; shift
+  if ! shard_includes "$name"; then
+    return 0
+  fi
   local start=$(date +%s.%N)
-  "$@" > /tmp/nexus-ci.log 2>&1 || { cat /tmp/nexus-ci.log; echo "失败：$name"; exit 1; }
-  printf '%-28s %6.1f 秒\n' "$name" "$(awk -v a="$(date +%s.%N)" -v b="$start" 'BEGIN { print a - b }')"
+  local status=0
+  "$@" > "$CI_LOG" 2>&1 || status=$?
+  local elapsed=$(awk -v a="$(date +%s.%N)" -v b="$start" 'BEGIN { print a - b }')
+  python3 tools/ci_shards.py record \
+    --file "$CI_TIMINGS" --name "$name" --seconds "$elapsed" --status "$status" -- "$@" \
+    >/dev/null 2>&1 || true
+  if [ "$status" -ne 0 ]; then
+    cat "$CI_LOG"
+    echo "失败：$name"
+    exit "$status"
+  fi
+  printf '%-28s %6.1f 秒\n' "$name" "$elapsed"
 }
 # PR checks run L0 in the mandatory independent sanity job.
 # Standalone, nightly and main-branch runs retain the entire L0-L3 suite.
@@ -18,12 +49,12 @@ else
 fi
 step "L0 clippy"               cargo clippy --all-targets --quiet -- -D warnings
 # cargo test --no-run also compiles tests not executed by L1-L3.
-# Keep compile-only coverage nightly/on main; PR compiles the actually executed suites.
-if [ "${NEXUS_CI_PR_MODE:-0}" = "1" ]; then
-  echo "PR mode: skip compile-only targets (nightly/main still compiles all)"
-else
+# The sharded CI build job compiles them once; local all-mode keeps the
+# original behavior (skipped for standalone PR mode, compiled otherwise).
+if [ "$CI_GROUP" = "build" ] || { [ "$CI_GROUP" = "all" ] && [ "${NEXUS_CI_PR_MODE:-0}" != "1" ]; }; then
   step "编译测试"              cargo test --no-run --quiet
 fi
+step "构建运行二进制"          cargo build --quiet -p nexus-cli --bin nexus
 step "L1 纯逻辑"               cargo test --quiet -p nexus-core-proto -p nexus-wire -p nexus-term-proto -p nexus-net-core -p nexus-mesh-core -p nexus-mesh -p nexus-drive-core -p nexus-sys-sim -p nexus-web-core
 step "统一分流预览" cargo test --locked --quiet -p nexus-cli --test unified_route_preview
 step "L1 命令行与运行时单元"   cargo test --quiet -p nexus-cli -p nexus-runtime -p nexus-fabric-iroh --lib --bins
@@ -36,7 +67,11 @@ SUDO=""
 if [ "$(id -u)" != 0 ]; then
   if sudo -n true 2>/dev/null; then
     SUDO="sudo -n"
-    sudo -n setcap cap_net_admin+ep target/debug/nexus
+    # ci-lint/l1/l2 shards may not have built target/debug/nexus; only grant
+    # the capability when the helper binary is present (l3 shards/build job).
+    if [ -x target/debug/nexus ]; then
+      sudo -n setcap cap_net_admin+ep target/debug/nexus || true
+    fi
   else
     echo "跳过完整节点的真实场景：不是 root，也不能免密 sudo（需要 CAP_NET_ADMIN 建虚拟网卡）"
     FULLNODE=""
@@ -72,13 +107,14 @@ step "编译测试用中继"           cargo build --quiet -p nexus-fabric-iroh 
 step "L3 多路径"               $SUDO python3 tools/multipath_check.py
 # Exercise the Python primitive and actual private Rust HTTP collector under
 # the same isolated two-veth topology; build the test binary without sudo.
-if [ "$(uname -s)" = Linux ] && { [ "$(id -u)" = 0 ] || [ -n "$SUDO" ]; }; then
+if [ "$(uname -s)" = Linux ] && { [ "$(id -u)" = 0 ] || [ -n "$SUDO" ]; } \
+   && shard_includes "HTTP 显式网卡绑定实验"; then
   step "HTTP 显式网卡绑定实验" $SUDO python3 tools/drive_http_bound_paths.py
-  cat /tmp/nexus-ci.log
+  cat "$CI_LOG"
   step "HTTP Rust 测试程序构建" cargo test --locked -p nexus-cli --lib --no-run --message-format=json
-  NX_HTTP_TEST_BIN=$(python3 -c 'import json,sys; rows=[json.loads(x) for x in sys.stdin if x.startswith("{")]; hits=[r["executable"] for r in rows if r.get("reason")=="compiler-artifact" and r.get("executable") and r.get("target",{}).get("name")=="nexus_cli" and r.get("profile",{}).get("test")]; assert len(hits)==1,hits; print(hits[0])' </tmp/nexus-ci.log)
+  NX_HTTP_TEST_BIN=$(python3 -c 'import json,sys; rows=[json.loads(x) for x in sys.stdin if x.startswith("{")]; hits=[r["executable"] for r in rows if r.get("reason")=="compiler-artifact" and r.get("executable") and r.get("target",{}).get("name")=="nexus_cli" and r.get("profile",{}).get("test")]; assert len(hits)==1,hits; print(hits[0])' <"$CI_LOG")
   step "Rust HTTP 显式网卡绑定实验" $SUDO python3 tools/drive_http_bound_paths.py --rust-bin "$NX_HTTP_TEST_BIN"
-  cat /tmp/nexus-ci.log
+  cat "$CI_LOG"
 else
   echo "跳过 HTTP 显式网卡绑定实验：需要 Linux root/CAP_NET_ADMIN（未验证）"
 fi

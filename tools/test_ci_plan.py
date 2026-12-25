@@ -85,10 +85,20 @@ class PolicyTests(unittest.TestCase):
 class GateTests(unittest.TestCase):
     def make_needs(self, *, smoke=False, full=False, compat=False, web=False, platforms=False):
         flags = {"smoke": smoke, "full": full, "compat": compat, "web": web, "platforms": platforms}
+        full_jobs = ("ci-lint", "ci-build", "ci-test")
         return {
             "plan": {"result": "success", "outputs": {k: str(v).lower() for k, v in flags.items()}},
             "sanity": {"result": "success"},
-            **{job: {"result": "success" if active else "skipped"} for job, active in (("smoke", smoke), ("ci", full), ("compat", compat), ("web", web), ("platforms", platforms))},
+            **{
+                job: {"result": "success" if active else "skipped"}
+                for job, active in (
+                    ("smoke", smoke),
+                    *((job, full) for job in full_jobs),
+                    ("compat", compat),
+                    ("web", web),
+                    ("platforms", platforms),
+                )
+            },
         }
 
     def test_all_skipped_intentionally(self):
@@ -108,8 +118,20 @@ class GateTests(unittest.TestCase):
         self.assertTrue(check(needs))
 
     def test_unexpected_skip_fails(self):
-        needs = self.make_needs(full=True)
-        needs["ci"]["result"] = "skipped"
+        for job in ("ci-lint", "ci-build", "ci-test"):
+            with self.subTest(job=job):
+                needs = self.make_needs(full=True)
+                needs[job]["result"] = "skipped"
+                self.assertTrue(check(needs))
+
+    def test_full_shard_failure_fails(self):
+        needs = self.make_needs(full=True, compat=True, platforms=True)
+        needs["ci-test"]["result"] = "failure"
+        self.assertTrue(check(needs))
+
+    def test_full_build_failure_fails_even_if_test_success(self):
+        needs = self.make_needs(full=True, compat=True, platforms=True)
+        needs["ci-build"]["result"] = "failure"
         self.assertTrue(check(needs))
 
     def test_failure_or_cancel_fails(self):
