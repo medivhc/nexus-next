@@ -1,8 +1,5 @@
-//! 可运行单二进制 Nexus Mesh v2 L3 组网节点（`nexus-mesh`，Phase 1 M1.4，R401–R405）。
-//!
-//! 示例：
-//!   nexus-mesh --network mynet --node alice --listen 0.0.0.0:34400 \
-//!     --peer bob=10.90.2.2:34400 --members alice,bob,charlie --tun nm0
+//! Experimental isolated mesh benchmark only; predictable lab identities are NOT credentials.
+//! Normal builds refuse to start. No production or public network use.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -21,6 +18,14 @@ fn derive_seed(domain: &str, name: &str) -> [u8; 32] {
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
+    if !cfg!(feature = "insecure-mesh-lab")
+        || args.get(1).map(String::as_str) != Some("--insecure-isolated-lab")
+    {
+        return Err(
+            "experimental mesh CLI quarantined: isolated lab build and explicit acknowledgement required".into(),
+        );
+    }
+    eprintln!("INSECURE EXPERIMENTAL MESH: isolated lab only");
     let mut network_name = "nexus-mesh-v2".to_string();
     let mut node_name = "node-a".to_string();
     let mut listen_udp: SocketAddr = "0.0.0.0:34400".parse()?;
@@ -35,7 +40,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut member_names: Vec<String> = Vec::new();
     let mut proxy_subnets: Vec<Ipv4Cidr> = Vec::new();
 
-    let mut i = 1usize;
+    let mut i = 2usize;
     while i < args.len() {
         match args[i].as_str() {
             "--network" => {
