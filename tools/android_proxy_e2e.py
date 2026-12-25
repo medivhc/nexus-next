@@ -311,6 +311,73 @@ class Emulator:
             self.shell(f"input swipe {width // 2} {height // 3} {width // 2} {height * 3 // 4} 350")
         print("通过  Android 首页冷/热拓扑导航均可达且 VPN 会话保持", flush=True)
 
+    def check_lazy_webview_themes(self, vpn):
+        # Explicit, adb-root-only marker on the disposable AOSP emulator.
+        # Native probe reads the rendered DOM dataset and CSS root color,
+        # not the intended theme value or a frame-wide brightness average.
+        marker = f"{APP}/files/.nexus-test-theme-probe"
+        pref = f"{APP}/shared_prefs/nexus_theme.xml"
+        if self.shell("getprop ro.hardware") not in ("ranchu", "goldfish"):
+            raise RuntimeError("主题 DOM 验收只支持专用 AOSP 模拟器硬件")
+        if self.shell(f"[ ! -e {marker} ] && echo clean", check=False) != "clean":
+            raise RuntimeError("主题测试标记已存在，拒绝覆盖")
+        previous_night = self.shell("cmd uimode night").strip().rsplit(" ", 1)[-1].lower()
+        if previous_night not in ("yes", "no", "auto", "custom"):
+            raise RuntimeError("无法读取模拟器夜间模式")
+        previous_mode = "system"
+        if self.shell(f"[ -f {pref} ] && echo exists", check=False) == "exists":
+            root = ET.fromstring(self.shell(f"cat {pref}"))
+            entry = root.find("./string[@name='mode']")
+            if entry is not None and entry.text in ("system", "light", "dark"):
+                previous_mode = entry.text
+
+        def tap_cd(cd):
+            x, y = wait_for(f"显示 {cd}", lambda: self.text_position(None, content_description=cd))
+            self.shell(f"input tap {x} {y}")
+
+        def select_theme(mode):
+            self.select_primary_tab(0, "连接")
+            tap_cd("settings_button")
+            tap_cd(f"theme_{mode}")
+            wait_for("主题切换后返回连接页", lambda: self.text_position("连接", content_description="m1_subtitle"))
+
+        def count(probe, theme):
+            rgb = "11, 15, 23" if theme == "dark" else "244, 246, 250"
+            line = f'{probe} "{theme}|rgb({rgb})"'
+            return self.shell("logcat -d -s NexusThemeProbe:D '*:S'").count(line)
+
+        def check_pane(probe, theme, tab, label, action, content):
+            before = count(probe, theme)
+            self.select_primary_tab(tab, label)
+            if action == "route_proxy":
+                tap_cd(action)
+            else:
+                x, y = wait_for("诊断连接详情入口", lambda: self.text_position(action))
+                self.shell(f"input tap {x} {y}")
+            wait_for(f"{probe} 实际 WebView 内容", lambda: self.text_position(content))
+            wait_for(f"{probe} {theme} 实际 DOM 与 CSS 主题", lambda: count(probe, theme) > before, timeout=25)
+            if self.vpn_id() != vpn:
+                raise RuntimeError("主题验证不应改变 VPN 会话")
+            print(f"通过  Android {probe} {theme} DOM dataset 与 CSS 根背景色一致", flush=True)
+
+        try:
+            self.shell(f"set -e; touch {marker}; chown \"$(stat -c %u:%g {APP}/files)\" {marker}; chmod 600 {marker}; restorecon {marker}")
+            for theme, system in (("dark", "no"), ("light", "yes")):
+                self.shell(f"cmd uimode night {system}")
+                select_theme(theme)
+                check_pane("proxy", theme, 2, "路由", "route_proxy", "统一分流预检")
+                check_pane("diagnostics", theme, 4, "诊断", "连接详情", "实际连接")
+                check_pane("proxy", theme, 2, "路由", "route_proxy", "统一分流预检")
+                check_pane("diagnostics", theme, 4, "诊断", "连接详情", "实际连接")
+        finally:
+            # Remove opt-in before returning app/system preference to its prior values.
+            self.shell(f"rm -f {marker}; cmd uimode night {previous_night}")
+            select_theme(previous_mode)
+            if self.shell(f"[ ! -e {marker} ] && echo clean") != "clean":
+                raise RuntimeError("主题测试标记清理失败")
+        if self.vpn_id() != vpn:
+            raise RuntimeError("主题恢复不应改变 VPN 会话")
+
     def check_primary_navigation(self, vpn):
         self.select_primary_tab(1, "设备")
         wait_for("设备栏内嵌终端入口", lambda: self.text_position("终端"))
@@ -657,6 +724,7 @@ def check_disconnected_network_selection(device, evidence_dir=None):
         wait_for("新档案的核心在独立目录就绪", lambda: device.vpn_id() and
                  device.shell(f"[ -S {directory}/ctl.sock ] && echo ready", check=False) == "ready")
         active_vpn = device.vpn_id()
+        device.check_lazy_webview_themes(active_vpn)
         device.check_primary_navigation(active_vpn)
         check_local_sensor_pilot(device, wait_for, NEXUS, active_vpn)
         open_profile_list("Fixture")

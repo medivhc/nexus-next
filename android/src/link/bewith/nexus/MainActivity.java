@@ -1940,6 +1940,7 @@ public class MainActivity extends Activity {
             else setRuleSection(showingRules);
         }
         else if (idx == DIAGNOSTICS) {
+            if (diagnosticPane != null && diagnosticManagement.getVisibility() == View.VISIBLE) diagnosticPane.activate();
             refreshFlowEvents();
             refreshDaemonLog();
         } else if (idx == DEVICES || idx == SECURITY) {
