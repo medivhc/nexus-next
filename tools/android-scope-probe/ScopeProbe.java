@@ -105,6 +105,24 @@ public final class ScopeProbe extends Instrumentation {
             cm.registerNetworkCallback(new NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                     .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build(), evidence);
             observing = true;
+            // Observe a real validated Wi-Fi before establishing the non-forwarding test VPN.
+            // Preserve the original post-VPN adapter admission check independently.
+            long validationEnd = SystemClock.elapsedRealtime() + 60000;
+            boolean validated = false;
+            while (!validated && SystemClock.elapsedRealtime() < validationEnd) {
+                for (Network network : cm.getAllNetworks()) {
+                    NetworkCapabilities caps = cm.getNetworkCapabilities(network);
+                    if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                            && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                            && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)) {
+                        validated = true;
+                        break;
+                    }
+                }
+                if (!validated) SystemClock.sleep(500);
+            }
+            result.putString("pre_vpn_validation", validated ? "PASS" : "NOT_RUN");
+            require(validated, "NOT_RUN: no validated Wi-Fi before VPN startup");
             require(VpnService.prepare(ctx) == null, "test VPN permission not granted");
             ctx.startService(service);
             require(TestVpn.ready.await(20, TimeUnit.SECONDS), "test VPN did not start");

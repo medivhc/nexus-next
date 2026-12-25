@@ -50,7 +50,14 @@ jobs:
           fixture_pid=$!
           emulator_pid=
           cleanup() {
-            if test -n "$emulator_pid"; then kill "$emulator_pid" 2>/dev/null || true; fi
+            if test -n "$emulator_pid"; then
+              # This fresh emulator contains only synthetic fixture data. Retain bounded platform
+              # validation history before teardown, including partial/failed probe reasons.
+              timeout 12 "$adb" -s emulator-5554 shell dumpsys network_stack 2>&1 | tail -n 700 > target/scope/network-stack.log || true
+              timeout 12 "$adb" -s emulator-5554 logcat -d -t 4000 2>&1 | grep -E 'NetworkMonitor|ConnectivityService|NetworkStack' | tail -n 400 > target/scope/validation.log || true
+              tail -n 80 target/scope/validation.log || true
+              kill "$emulator_pid" 2>/dev/null || true
+            fi
             sudo kill "$fixture_pid" 2>/dev/null || true
             cat target/scope/fixture.log || true
           }
@@ -77,7 +84,11 @@ jobs:
           "$adb" -s emulator-5554 shell svc data disable
           "$adb" -s emulator-5554 shell svc wifi disable
           "$adb" -s emulator-5554 shell settings put global captive_portal_mode 1
-          "$adb" -s emulator-5554 shell settings put global captive_portal_use_https 0
+          # Modular Android NetworkMonitor gets mUseHttps from DeviceConfig, not
+          # Settings.Global. Configure the intended real HTTP-only fixture before creating
+          # the new Wi-Fi NetworkMonitor; this does not disable validation or grant VALIDATED.
+          "$adb" -s emulator-5554 shell device_config put connectivity captive_portal_use_https 0
+          test "$("$adb" -s emulator-5554 shell device_config get connectivity captive_portal_use_https | tr -d '\r')" = 0
           "$adb" -s emulator-5554 shell settings put global captive_portal_http_url "http://$host:$port/scope-validation"
           "$adb" -s emulator-5554 shell settings put global private_dns_mode off
           "$adb" -s emulator-5554 shell svc wifi enable
