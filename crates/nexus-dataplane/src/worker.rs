@@ -48,27 +48,42 @@ pub struct DataPlaneWorker {
     fib_store: Arc<FibStore>,
     cached_gen: u64,
     cached_fib: Arc<FibSnapshot>,
-    replay: ReplayWindow,
+    replay_windows: std::collections::HashMap<SessionId, ReplayWindow>,
     tx_counter: u64,
 }
 
 impl DataPlaneWorker {
     pub fn new(local_short: NodeShortId, fib_store: Arc<FibStore>) -> Self {
         let (cached_gen, cached_fib) = fib_store.load();
+        let mut replay_windows =
+            std::collections::HashMap::with_capacity(cached_fib.session_count());
+        for &sid in cached_fib.session_ids() {
+            replay_windows.insert(sid, ReplayWindow::new());
+        }
         Self {
             local_short,
             fib_store,
             cached_gen,
             cached_fib,
-            replay: ReplayWindow::new(),
+            replay_windows,
             tx_counter: 1,
         }
+    }
+
+    #[inline]
+    pub fn peer_addr(&self, sid: &SessionId) -> Option<std::net::SocketAddr> {
+        self.cached_fib.peer_addr(sid)
     }
 
     #[inline]
     pub fn refresh_fib_if_needed(&mut self) {
         if let Some((new_gen, new_fib)) = self.fib_store.load_if_newer(self.cached_gen) {
             self.cached_gen = new_gen;
+            for &sid in new_fib.session_ids() {
+                self.replay_windows.entry(sid).or_default();
+            }
+            self.replay_windows
+                .retain(|sid, _| new_fib.get_session(sid).is_some());
             self.cached_fib = new_fib;
         }
     }
@@ -155,8 +170,11 @@ impl DataPlaneWorker {
             return ForwardResult::Dropped(DropReason::AuthFailed);
         }
 
-        // 2048-bit 防重放窗口检查（认证通过后再推进窗口，避免未认证包污染）
-        if self.replay.accept(hdr.counter).is_err() {
+        // 2048-bit 按会话隔离防重放窗口检查（认证通过后再推进窗口，零热路径堆分配）
+        let Some(replay) = self.replay_windows.get_mut(&hdr.session_id) else {
+            return ForwardResult::Dropped(DropReason::UnknownSession);
+        };
+        if replay.accept(hdr.counter).is_err() {
             return ForwardResult::Dropped(DropReason::Replay);
         }
 

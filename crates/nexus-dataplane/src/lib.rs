@@ -9,4 +9,5 @@
 
 pub mod fib;
 pub mod slab;
+pub mod udp_server;
 pub mod worker;
