@@ -40,12 +40,16 @@ const sections: Section[] = [
   { title: "网络设置", pages: [{ id: "network", title: "网络参数" }, { id: "connectivity", title: "连通韧性" }] },
 ];
 
+// 阶段 2：移动端 WebView 只渲染内容面板，底栏归属由原生「连接 / 设备 / 路由 / 安全 / 诊断」决定。
+// 原先嵌套在「代理订阅」里的规则/DNS 已提升到「路由」；跨节点管理归「设备」；连通性归「诊断」。
 const mobileSections: Record<string, { pages: Tab[]; start: Tab }> = {
-  "#mobile-devices": { pages: ["devices", "terminal", "overview"], start: "devices" },
-  "#mobile-topology": { pages: ["devices", "terminal", "overview"], start: "overview" },
-  "#mobile-routes": { pages: ["proxy", "dns", "rules"], start: "proxy" },
+  "#mobile-devices": { pages: ["devices", "terminal", "managed", "overview"], start: "devices" },
+  "#mobile-topology": { pages: ["devices", "terminal", "managed", "overview"], start: "overview" },
+  "#mobile-routes": { pages: ["apps", "rules", "dns", "proxy"], start: "apps" },
+  // 原生「路由 → 代理订阅」独立入口：只放代理订阅（ProxyEnginePanel 含统一分流预检）。
+  "#mobile-proxy": { pages: ["proxy"], start: "proxy" },
   "#mobile-diagnostics": { pages: ["flows", "connectivity"], start: "flows" },
-  "#mobile-security": { pages: ["enrollment", "inbox", "managed", "connectivity", "recovery"], start: "enrollment" },
+  "#mobile-security": { pages: ["enrollment", "inbox", "questions", "signed", "vault", "recovery", "managed"], start: "enrollment" },
   // R140：Android 审批与提问通知点进来落在收件箱。
   "#mobile-inbox": { pages: ["inbox", "questions"], start: "inbox" },
   // R141：Android「安全 → 手机传感器」打开的页面（放行仍在收件箱）。
@@ -162,9 +166,13 @@ export function App() {
       if (mobile?.start === "enrollment") selectTab("enrollment");
     };
     const onShowTopology = () => {
-      if (mobile?.pages.includes("overview")) selectTab("overview");
+      if (mobile?.pages.includes("overview")) {
+        (window as Window & { __nexusShowTopology?: boolean }).__nexusShowTopology = false;
+        selectTab("overview");
+      }
     };
     window.addEventListener("nexus-show-topology", onShowTopology);
+    if ((window as Window & { __nexusShowTopology?: boolean }).__nexusShowTopology) onShowTopology();
     window.addEventListener("hashchange", onHash);
     window.addEventListener("nexus-pane-activate", onActivate);
     window.addEventListener("nexus-show-enrollment", onShowEnrollment);
@@ -212,8 +220,8 @@ export function App() {
         </div>
       </aside>}
       <main>
-        {mobile && <nav className="mobile-pane-nav" aria-label="本栏功能">
-          {mobile.pages.map((id) => {
+        {mobile && mobile.pages.length > 1 && <nav className="mobile-pane-nav" aria-label="本栏功能">
+          {mobile.pages.filter((id) => !(mobile.start === "enrollment" && id === "managed")).map((id) => {
             const label = sections.flatMap((group) => group.pages).find((page) => page.id === id)!.title;
             return <button type="button" key={id} aria-current={tab === id && !confirmFocus ? "page" : undefined}
               onClick={() => selectTab(id)}>{label}</button>;

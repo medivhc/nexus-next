@@ -73,32 +73,35 @@ public class MainActivity extends Activity {
     private static final int REQUEST_APP_LIST = 7;
     private static final long REFRESH_MS = 2000;
 
-    // M1 tokens from the current Stitch working draft, with accessible night equivalents.
+    // 主题 token 统一来自 NexusTheme.Palette（对齐 docs/design/DESIGN.md）；
+    // 保留这些字段别名以最小化既有绘制代码的改动面。
     private boolean night;
-    private int COLOR_BG = 0xFFF0F4F8;
-    private int COLOR_CARD = 0xFFFFFFFF;
-    private int COLOR_PRIMARY = 0xFF2563EB;
-    private int COLOR_DANGER = 0xFFBA1A1A;
-    private int COLOR_SUCCESS = 0xFF14663C;
-    private int COLOR_WARN = 0xFF8A4700;
-    private int COLOR_MUTED = 0xFF434655;
-    private int COLOR_TEXT = 0xFF171C1F;
-    private int COLOR_BORDER = 0xFFC3C6D7;
-    private int navSelected = 0xFFDBE1FF;
-    private int navInk = 0xFF003EA8;
+    private int COLOR_BG;
+    private int COLOR_CARD;
+    private int COLOR_PRIMARY;
+    private int COLOR_DANGER;
+    private int COLOR_SUCCESS;
+    private int COLOR_WARN;
+    private int COLOR_MUTED;
+    private int COLOR_TEXT;
+    private int COLOR_BORDER;
+    private int navSelected;
+    private int navInk;
 
-    private void applyNightPalette() {
-        COLOR_BG = 0xFF151A20;
-        COLOR_CARD = 0xFF20262E;
-        COLOR_PRIMARY = 0xFF365ED2;
-        COLOR_DANGER = 0xFFB1262A;
-        COLOR_SUCCESS = 0xFF8EE1AD;
-        COLOR_WARN = 0xFFFFC083;
-        COLOR_MUTED = 0xFFBFC7D5;
-        COLOR_TEXT = 0xFFEAEFF6;
-        COLOR_BORDER = 0xFF414A5A;
-        navSelected = 0xFF283B69;
-        navInk = 0xFFC4D2FF;
+    /** 从统一主题调色板刷新所有颜色字段；主题偏好变化时调用。 */
+    private void applyPalette(NexusTheme.Palette p) {
+        night = p.night;
+        COLOR_BG = p.canvas;
+        COLOR_CARD = p.card;
+        COLOR_PRIMARY = p.primary;
+        COLOR_DANGER = p.danger;
+        COLOR_SUCCESS = p.success;
+        COLOR_WARN = p.warn;
+        COLOR_MUTED = p.textSecondary;
+        COLOR_TEXT = p.text;
+        COLOR_BORDER = p.border;
+        navSelected = p.navSelected;
+        navInk = p.navInk;
     }
 
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -148,9 +151,10 @@ public class MainActivity extends Activity {
         }
     };
 
-    // 底部导航与页面容器
-    private static final int HOME = 0, DEVICES = 1, ROUTES = 2, DIAGNOSTICS = 3, SECURITY = 4;
-    private static final String[] TAB_LABELS = {"总览", "设备终端", "分流规则", "诊断", "安全设置"};
+    // 底部导航与页面容器（阶段 2 新 IA：连接 / 设备 / 路由 / 安全 / 诊断）
+    // 常量语义名不变，仅安全/诊断的相对位置对调；tab_0..tab_4 contentDescription 保持稳定。
+    private static final int HOME = 0, DEVICES = 1, ROUTES = 2, SECURITY = 3, DIAGNOSTICS = 4;
+    private static final String[] TAB_LABELS = {"连接", "设备", "路由", "安全", "诊断"};
     private final View[] tabPages = new View[TAB_LABELS.length];
     private final Button[] tabButtons = new Button[TAB_LABELS.length];
     private final ManagementPane[] managementPanes = new ManagementPane[TAB_LABELS.length];
@@ -158,6 +162,8 @@ public class MainActivity extends Activity {
     private View localRulesPage;
     private Button appsSegment;
     private Button rulesSegment;
+    /** 阶段 2：右上角设置面板（承载低频系统配置）。 */
+    private View settingsPage;
     private Button proxySegment;
     private boolean showingProxy;
     private FrameLayout securityContent;
@@ -257,16 +263,9 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onCreate(Bundle state) {
-        night = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
-            == Configuration.UI_MODE_NIGHT_YES;
-        setTheme(night ? android.R.style.Theme_Material_NoActionBar : android.R.style.Theme_Material_Light_NoActionBar);
-        if (night) applyNightPalette();
+        NexusTheme.Palette palette = NexusTheme.apply(this);
+        applyPalette(palette);
         super.onCreate(state);
-        getWindow().setStatusBarColor(COLOR_CARD);
-        getWindow().setNavigationBarColor(COLOR_CARD);
-        int systemBars = !night && Build.VERSION.SDK_INT >= 23 ? View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR : 0;
-        if (!night && Build.VERSION.SDK_INT >= 26) systemBars |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
-        getWindow().getDecorView().setSystemUiVisibility(systemBars);
         try {
             NetworkProfiles.Selection selection = new NetworkProfiles(getFilesDir().toPath()).activeSelection();
             networkDataDir = selection.dataDir.toFile();
@@ -301,6 +300,7 @@ public class MainActivity extends Activity {
             return;
         }
         final EditText nameInput = new EditText(this);
+        styleInput(nameInput);
         nameInput.setSingleLine(true);
         nameInput.setHint("新名字");
         nameInput.setContentDescription("r181_name");
@@ -543,9 +543,40 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** 主题偏好变化时重建：onSaveInstanceState 已保存当前底栏与分段状态。 */
+    private void switchTheme(NexusTheme.Mode mode) {
+        NexusTheme.setMode(this, mode);
+        recreate();
+    }
+
+    /** All existing panes, including lazily created secondary panes. */
+    private void syncManagementThemes() {
+        for (ManagementPane pane : managementPanes) {
+            if (pane != null) pane.syncTheme();
+        }
+        if (routePane != null) routePane.syncTheme();
+        if (diagnosticPane != null) diagnosticPane.syncTheme();
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration config) {
+        super.onConfigurationChanged(config);
+        // 仅在 SYSTEM 模式跟随系统深浅色变化；强制浅/深色时不随系统切换。
+        if (NexusTheme.followsSystem(this) && night != NexusTheme.resolvedNight(this)) {
+            applyPalette(NexusTheme.palette(this));
+            recreate();
+        }
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
+        if (NexusTheme.followsSystem(this) && night != NexusTheme.resolvedNight(this)) {
+            applyPalette(NexusTheme.palette(this));
+            recreate();
+            return;
+        }
+        syncManagementThemes();
         updateRelayButton();
         updateQuickTileButton();
         refreshSavedNetworkRows();
@@ -707,6 +738,7 @@ public class MainActivity extends Activity {
     // R122: paste and offline verification never submit enrollment or select a network.
     private void showNetworkInvitePreview() {
         EditText field = new EditText(this);
+        styleInput(field);
         field.setHint("粘贴 nxi1- 开头的邀请码");
         field.setContentDescription("preview_network_invite_input");
         field.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
@@ -835,11 +867,13 @@ public class MainActivity extends Activity {
         LinearLayout fields = new LinearLayout(this);
         fields.setOrientation(LinearLayout.VERTICAL);
         EditText network = new EditText(this);
+        styleInput(network);
         network.setSingleLine(true);
         network.setHint("给网络取一个本机显示名");
         network.setContentDescription("staged_network_label");
         network.setFilters(new android.text.InputFilter[] {new android.text.InputFilter.LengthFilter(64)});
         EditText device = new EditText(this);
+        styleInput(device);
         device.setSingleLine(true);
         device.setHint("设备名（英文、数字、- 或 _）");
         device.setContentDescription("staged_device_label");
@@ -1679,77 +1713,70 @@ public class MainActivity extends Activity {
         brandBlock.addView(brand);
         pageSubtitle = makeText(brandBlock, "m1_subtitle", 12, false, COLOR_MUTED);
         topBar.addView(brandBlock, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        Button helpBtn = new Button(this);
-        helpBtn.setText("使用说明");
-        helpBtn.setAllCaps(false);
-        helpBtn.setContentDescription("help_button");
-        styleButton(helpBtn, COLOR_BG, COLOR_TEXT);
-        helpBtn.setOnClickListener(new View.OnClickListener() {
+        // 阶段 3：右上角 ⚙ 设置入口，承载低频系统配置（外观 / 后台与权限 / 通知与唤醒 / 工具 / 帮助）。
+        Button settingsBtn = new Button(this);
+        settingsBtn.setText("⚙ 设置");
+        settingsBtn.setTextSize(13);
+        settingsBtn.setAllCaps(false);
+        settingsBtn.setContentDescription("settings_button");
+        styleButton(settingsBtn, COLOR_BG, COLOR_TEXT);
+        settingsBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View view) {
-                showHelpDialog();
+                showSettingsPage();
             }
         });
+        topBar.addView(settingsBtn);
 
         root.addView(topBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         FrameLayout content = new FrameLayout(this);
-        tabPages[HOME] = buildHomeTab(helpBtn);
+        tabPages[HOME] = buildHomeTab();
         tabPages[DEVICES] = new FrameLayout(this);
         tabPages[ROUTES] = buildRouteSections();
         tabPages[DIAGNOSTICS] = buildDiagnosticsSections();
+        // 阶段 2：安全页只保留审批 / 收件箱 / Vault / 传感器 / 恢复分片；
+        // 电池、系统 VPN、应用权限、推送唤醒、分享链接统一迁移到右上角设置页。
         LinearLayout security = new LinearLayout(this);
         security.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout system = new LinearLayout(this);
-        makeActionBtn(system, "电池保活", COLOR_CARD, COLOR_TEXT, new View.OnClickListener() {
-            @Override public void onClick(View v) { requestBatteryExemption(); }
-        });
-        makeActionBtn(system, "系统 VPN", COLOR_CARD, COLOR_TEXT, new View.OnClickListener() {
-            @Override public void onClick(View v) { openSystemVpnSettings(); }
-        });
-        makeActionBtn(system, "应用权限", COLOR_CARD, COLOR_TEXT, new View.OnClickListener() {
-            @Override public void onClick(View v) { openAppDetailsSettings(); }
-        });
-        security.addView(LocalSensorPilot.entry(this));
-        security.addView(PhoneSensors.entry(this));
-        security.addView(system);
+        View sensorPilotEntry = LocalSensorPilot.entry(this);
+        if (sensorPilotEntry instanceof Button) styleButton((Button) sensorPilotEntry, COLOR_CARD, COLOR_TEXT);
+        security.addView(sensorPilotEntry);
+        View phoneSensorsEntry = PhoneSensors.entry(this);
+        if (phoneSensorsEntry instanceof Button) styleButton((Button) phoneSensorsEntry, COLOR_CARD, COLOR_TEXT);
+        security.addView(phoneSensorsEntry);
         LinearLayout agentSecurityRow = new LinearLayout(this);
-        makeActionBtn(agentSecurityRow, "Agent 审批与 Vault", COLOR_CARD, COLOR_TEXT, new View.OnClickListener() {
+        makeActionBtn(agentSecurityRow, "审批与 Vault", COLOR_CARD, COLOR_TEXT, new View.OnClickListener() {
             @Override public void onClick(View v) {
                 startActivity(new Intent(MainActivity.this, SecurityOverviewActivity.class));
             }
         }).setContentDescription("m7_agent_vault_open");
-        // R166：以访客身份打开别人发来的临时分享链接（单独进程，不用本机身份）。
-        makeActionBtn(agentSecurityRow, "打开分享链接", COLOR_CARD, COLOR_TEXT, new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                startActivity(new Intent(MainActivity.this, GuestShareActivity.class));
-            }
-        }).setContentDescription("r166_entry");
         security.addView(agentSecurityRow);
-        // R136：审批与询问的推送唤醒（UnifiedPush）。
-        LinearLayout pushRow = new LinearLayout(this);
-        makeActionBtn(pushRow, "推送唤醒", COLOR_CARD, COLOR_TEXT, new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                startActivity(new Intent(MainActivity.this, PushWakeActivity.class));
-            }
-        }).setContentDescription("r136_entry");
-        security.addView(pushRow);
         securityContent = new FrameLayout(this);
         security.addView(securityContent, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         tabPages[SECURITY] = security;
+        settingsPage = buildSettingsPage();
+        settingsPage.setVisibility(View.GONE);
         for (View page : tabPages) {
             content.addView(page, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         }
+        content.addView(settingsPage, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         root.addView(content, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
+        // 阶段 3：约 64dp 浮动圆角毛玻璃风格底栏，居中留白，选中态用 accent-soft 胶囊。
+        LinearLayout navHost = new LinearLayout(this);
+        navHost.setOrientation(LinearLayout.HORIZONTAL);
+        navHost.setGravity(Gravity.CENTER);
+        navHost.setPadding(dp(12), 0, dp(12), dp(10));
         LinearLayout bottomNav = new LinearLayout(this);
         bottomNav.setOrientation(LinearLayout.HORIZONTAL);
-        bottomNav.setBackgroundColor(COLOR_CARD);
-        bottomNav.setPadding(dp(4), dp(4), dp(4), dp(4));
-        bottomNav.setElevation(dp(5));
-        String[] marks = {"⌂", "▣", "⇄", "⌁", "◇"};
+        bottomNav.setBackground(rounded(COLOR_CARD, COLOR_BORDER, 20));
+        bottomNav.setPadding(dp(6), dp(6), dp(6), dp(6));
+        bottomNav.setElevation(dp(8));
+        String[] marks = {"⌂", "▣", "⇄", "◇", "⌁"};
         for (int i = 0; i < TAB_LABELS.length; i++) {
             final int tabIdx = i;
             Button b = new Button(this);
@@ -1778,22 +1805,136 @@ public class MainActivity extends Activity {
             blp.setMargins(dp(1), 0, dp(1), 0);
             bottomNav.addView(b, blp);
         }
-        root.addView(bottomNav, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        navHost.addView(bottomNav, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(64)));
+        root.addView(navHost, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         setContentView(root);
         setRuleSection(false);
         switchTab(HOME);
     }
 
+    /** 阶段 2 / 3：右上角设置页，承载低频系统配置，避免首页堆砌。 */
+    private View buildSettingsPage() {
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(dp(16), dp(12), dp(16), dp(24));
+
+        // 外观：跟随系统 / 日间 / 夜间
+        LinearLayout appearance = makeCard(col);
+        makeText(appearance, "settings_appearance_heading", 15, true, COLOR_TEXT).setText("外观");
+        LinearLayout themeRow = new LinearLayout(this);
+        themeRow.setOrientation(LinearLayout.HORIZONTAL);
+        final NexusTheme.Mode[] modes = {NexusTheme.Mode.SYSTEM, NexusTheme.Mode.LIGHT, NexusTheme.Mode.DARK};
+        String[] names = {"跟随系统", "日间", "夜间"};
+        NexusTheme.Mode current = NexusTheme.mode(this);
+        for (int i = 0; i < modes.length; i++) {
+            final NexusTheme.Mode mode = modes[i];
+            Button b = makeActionBtn(themeRow, names[i],
+                current == mode ? navSelected : COLOR_BG,
+                current == mode ? navInk : COLOR_TEXT,
+                new View.OnClickListener() {
+                    @Override public void onClick(View v) { switchTheme(mode); }
+                });
+            b.setContentDescription("theme_" + mode.name().toLowerCase(Locale.US));
+        }
+        appearance.addView(themeRow);
+
+        // 后台与权限
+        LinearLayout background = makeCard(col);
+        makeText(background, "settings_background_heading", 15, true, COLOR_TEXT).setText("后台与权限");
+        batteryStatusText = makeText(background, "battery_keepalive_status", 12, false, COLOR_MUTED);
+        batteryStatusText.setPadding(0, 8, 0, 0);
+        batteryOptimizeButton = new Button(this);
+        batteryOptimizeButton.setText("忽略电池优化（防后台被杀）");
+        batteryOptimizeButton.setAllCaps(false);
+        batteryOptimizeButton.setContentDescription("battery_exemption_button");
+        styleButton(batteryOptimizeButton, COLOR_BG, night ? COLOR_WARN : COLOR_DANGER);
+        batteryOptimizeButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { requestBatteryExemption(); }
+        });
+        background.addView(batteryOptimizeButton, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        notifyPermStatusText = makeText(background, "notify_perm_status", 12, false, COLOR_MUTED);
+        notifyPermStatusText.setPadding(0, 10, 0, 0);
+        LinearLayout permJumpRow = new LinearLayout(this);
+        permJumpRow.setOrientation(LinearLayout.HORIZONTAL);
+        makeActionBtn(permJumpRow, "系统 VPN 设置", COLOR_BG, COLOR_TEXT, new View.OnClickListener() {
+            @Override public void onClick(View v) { openSystemVpnSettings(); }
+        });
+        makeActionBtn(permJumpRow, "应用权限设置", COLOR_BG, COLOR_TEXT, new View.OnClickListener() {
+            @Override public void onClick(View v) { openAppDetailsSettings(); }
+        });
+        background.addView(permJumpRow);
+
+        // 通知与唤醒 / 工具 / 帮助与关于
+        LinearLayout tools = makeCard(col);
+        makeText(tools, "settings_tools_heading", 15, true, COLOR_TEXT).setText("通知与唤醒 · 工具 · 关于");
+        // makeActionBtn 的权重布局用于横向按钮行；竖向卡片里必须放进横向 row，否则宽度为 0 不可见。
+        LinearLayout toolsRow = new LinearLayout(this);
+        toolsRow.setOrientation(LinearLayout.HORIZONTAL);
+        makeActionBtn(toolsRow, "推送唤醒", COLOR_BG, COLOR_TEXT, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                startActivity(new Intent(MainActivity.this, PushWakeActivity.class));
+            }
+        }).setContentDescription("r136_entry");
+        makeActionBtn(toolsRow, "打开分享链接", COLOR_BG, COLOR_TEXT, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                startActivity(new Intent(MainActivity.this, GuestShareActivity.class));
+            }
+        }).setContentDescription("r166_entry");
+        tools.addView(toolsRow);
+        Button helpBtn = new Button(this);
+        helpBtn.setText("使用说明");
+        helpBtn.setAllCaps(false);
+        helpBtn.setContentDescription("help_button");
+        styleButton(helpBtn, COLOR_BG, COLOR_TEXT);
+        helpBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { showHelpDialog(); }
+        });
+        tools.addView(helpBtn, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        String version = "未知版本";
+        try {
+            String installed = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+            if (installed != null && !installed.isEmpty()) version = installed;
+        } catch (PackageManager.NameNotFoundException ignored) { }
+        makeText(tools, "settings_version", 12, false, COLOR_MUTED).setText("Nexus Next · " + version);
+
+        scroll.addView(col);
+        return scroll;
+    }
+
+    private void showSettingsPage() {
+        if (settingsPage == null) return;
+        for (View page : tabPages) page.setVisibility(View.GONE);
+        // 设置页不属于任一底栏，全部标签回到未选中样式（含背景/选中态）。
+        applyTabSelection(-1);
+        settingsPage.setVisibility(View.VISIBLE);
+        pageSubtitle.setText("设置");
+        // 刷新电池/通知权限状态文案（这些方法原本在首页更新）。
+        updateKeepaliveUi();
+    }
+
+    /** 统一刷新底栏 5 个标签的选中态与胶囊底色；idx < 0 表示无选中（设置页）。 */
+    private void applyTabSelection(int idx) {
+        for (int i = 0; i < TAB_LABELS.length; i++) {
+            Button b = tabButtons[i];
+            if (b == null) continue;
+            b.setSelected(i == idx);
+            styleButton(b, i == idx ? navSelected : COLOR_CARD, i == idx ? navInk : COLOR_MUTED);
+            b.setPadding(dp(2), dp(4), dp(2), dp(4));
+        }
+    }
+
     private void switchTab(int idx) {
         currentTab = idx;
-        pageSubtitle.setText(idx == HOME ? "我的网络" : TAB_LABELS[idx]);
+        if (settingsPage != null) settingsPage.setVisibility(View.GONE);
+        pageSubtitle.setText(idx == HOME ? "连接" : TAB_LABELS[idx]);
         for (int i = 0; i < TAB_LABELS.length; i++) {
             tabPages[i].setVisibility(i == idx ? View.VISIBLE : View.GONE);
-            tabButtons[i].setSelected(i == idx);
-            styleButton(tabButtons[i], i == idx ? navSelected : COLOR_CARD, i == idx ? navInk : COLOR_MUTED);
-            tabButtons[i].setPadding(dp(2), dp(4), dp(2), dp(4));
         }
+        applyTabSelection(idx);
         if (idx == ROUTES) {
             if (showingProxy) showProxySection();
             else setRuleSection(showingRules);
@@ -1853,7 +1994,8 @@ public class MainActivity extends Activity {
         styleButton(appsSegment, COLOR_CARD, COLOR_MUTED);
         styleButton(rulesSegment, COLOR_CARD, COLOR_MUTED);
         styleButton(proxySegment, navSelected, navInk);
-        if (routePane == null) routePane = attachManagement(routeManagement, "mobile-routes");
+        // 代理订阅只渲染代理订阅面板（mobile-proxy 起始页为 proxy），不再复用 mobile-routes 的首页。
+        if (routePane == null) routePane = attachManagement(routeManagement, "mobile-proxy");
         else routePane.activate();
     }
 
@@ -1914,7 +2056,7 @@ public class MainActivity extends Activity {
         return shell;
     }
 
-    private View buildHomeTab(Button helpBtn) {
+    private View buildHomeTab() {
         ScrollView scroll = new ScrollView(this);
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
@@ -2057,37 +2199,8 @@ public class MainActivity extends Activity {
         powerCard.addView(modeRow, rowLp);
         modeHint = makeText(powerCard, "mode_hint", 12, false, COLOR_MUTED);
         modeHint.setPadding(0, 12, 0, 0);
-        batteryStatusText = makeText(powerCard, "battery_keepalive_status", 12, false, COLOR_MUTED);
-        batteryStatusText.setPadding(0, 12, 0, 0);
-        batteryOptimizeButton = new Button(this);
-        batteryOptimizeButton.setText("忽略电池优化（防后台被杀）");
-        batteryOptimizeButton.setAllCaps(false);
-        batteryOptimizeButton.setContentDescription("battery_exemption_button");
-        styleButton(batteryOptimizeButton, COLOR_BG, night ? COLOR_WARN : COLOR_DANGER);
-        batteryOptimizeButton.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                requestBatteryExemption();
-            }
-        });
-        powerCard.addView(batteryOptimizeButton, btnLp);
-        notifyPermStatusText = makeText(powerCard, "notify_perm_status", 12, false, COLOR_MUTED);
-        notifyPermStatusText.setPadding(0, 10, 0, 0);
-        LinearLayout permJumpRow = new LinearLayout(this);
-        permJumpRow.setOrientation(LinearLayout.HORIZONTAL);
-        makeActionBtn(permJumpRow, "系统 VPN 设置", COLOR_BG, COLOR_TEXT, new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                openSystemVpnSettings();
-            }
-        });
-        makeActionBtn(permJumpRow, "应用权限设置", COLOR_BG, COLOR_TEXT, new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                openAppDetailsSettings();
-            }
-        });
-        powerCard.addView(permJumpRow);
+        // 电池保活、通知权限、系统 VPN / 应用权限设置迁移到右上角「设置 → 后台与权限」，
+        // 这些字段在 buildSettingsPage() 中初始化，update*Ui() 逻辑不变。
 
         LinearLayout advancedCard = makeCard(col);
         makeText(advancedCard, "m1_details_heading", 15, true, COLOR_TEXT).setText("连接详情");
@@ -2124,7 +2237,6 @@ public class MainActivity extends Activity {
             }
         });
         advancedCard.addView(policyNoticeSwitch);
-        advancedCard.addView(helpBtn);
         // 个人网络（保留原入网兜底和设备信息）
         LinearLayout netCard = makeCard(col);
         title = makeText(netCard, "title", 17, true, COLOR_TEXT);
@@ -2407,6 +2519,7 @@ public class MainActivity extends Activity {
         card.addView(socksCard, socksLp);
 
         appSearchInput = new EditText(this);
+        styleInput(appSearchInput);
         appSearchInput.setHint("搜索应用名或包名");
         appSearchInput.setSingleLine(true);
         appSearchInput.setContentDescription("apps_search");
@@ -2916,6 +3029,7 @@ public class MainActivity extends Activity {
 
     private void promptExitName(final AppRouting.App app, String current) {
         final EditText input = new EditText(this);
+        styleInput(input);
         input.setSingleLine(true);
         input.setHint("设备名，例如 home-linux");
         input.setContentDescription("app_exit_input");
@@ -3047,6 +3161,7 @@ public class MainActivity extends Activity {
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(20), dp(8), dp(20), 0);
         final EditText input = new EditText(this);
+        styleInput(input);
         input.setSingleLine(true);
         input.setHint("主机:端口，例如 127.0.0.1:7890");
         input.setContentDescription("socks5_input");
@@ -3177,17 +3292,20 @@ public class MainActivity extends Activity {
             .setText("支持 DOMAIN、DOMAIN-SUFFIX、IP-CIDR、IP-CIDR6；自动拦截并报告 SCRIPT/MITM 等不支持项，导入前自动保存 LKG 快照。");
 
         importViaInput = new EditText(this);
+        styleInput(importViaInput);
         importViaInput.setHint("代理组默认出口设备名（例如 home，留空则用下方 SOCKS5）");
         importViaInput.setText("home");
         importViaInput.setSingleLine(true);
         impCard.addView(importViaInput);
 
         importSocks5Input = new EditText(this);
+        styleInput(importSocks5Input);
         importSocks5Input.setHint("或上游 SOCKS5 地址（例如 127.0.0.1:7890）");
         importSocks5Input.setSingleLine(true);
         impCard.addView(importSocks5Input);
 
         importYamlInput = new EditText(this);
+        styleInput(importYamlInput);
         importYamlInput.setHint("在此粘贴 Clash YAML rules: 片段…");
         importYamlInput.setMinLines(4);
         importYamlInput.setTypeface(Typeface.MONOSPACE);
@@ -3481,6 +3599,7 @@ public class MainActivity extends Activity {
         makeText(dnsCard, "dns_probe_hint", 12, false, COLOR_MUTED).setText(
             "某个 App 连不上内网名字时，在这里输入它用的地址，看 Nexus 会怎样解析、原因和下一步。");
         dnsProbeInput = new EditText(this);
+        styleInput(dnsProbeInput);
         dnsProbeInput.setHint("例如 web.home.internal，可直接粘贴 App 里的地址");
         dnsProbeInput.setSingleLine(true);
         dnsProbeInput.setContentDescription("dns_probe_input");
@@ -3510,6 +3629,7 @@ public class MainActivity extends Activity {
         LinearLayout expCard = makeCard(col);
         makeText(expCard, "exp_title", 16, true, COLOR_TEXT).setText("路由去向解释（route explain）");
         explainInput = new EditText(this);
+        styleInput(explainInput);
         explainInput.setHint("输入域名或 主机:端口，例如 claude.ai:443");
         explainInput.setText("web.home.internal:80");
         explainInput.setSingleLine(true);
@@ -4042,8 +4162,8 @@ public class MainActivity extends Activity {
     private LinearLayout makeCard(LinearLayout parent) {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(16), dp(12), dp(16), dp(12));
-        card.setBackground(rounded(COLOR_CARD, COLOR_BORDER, 14));
+        card.setPadding(dp(16), dp(16), dp(16), dp(16));
+        card.setBackground(rounded(COLOR_CARD, COLOR_BORDER, 16));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.bottomMargin = dp(12);
@@ -4078,13 +4198,27 @@ public class MainActivity extends Activity {
         return b;
     }
 
+    /** 阶段 3：统一输入框样式（圆角、border、内边距、字号与主题色），避免默认下划线/大字号失衡。 */
+    private void styleInput(EditText input) {
+        input.setBackground(rounded(night ? 0xFF161E2C : 0xFFFFFFFF, COLOR_BORDER, 12));
+        input.setPadding(dp(12), dp(10), dp(12), dp(10));
+        input.setTextSize(14);
+        input.setTextColor(COLOR_TEXT);
+        input.setHintTextColor(COLOR_MUTED);
+    }
+
     private static void styleButton(Button b, int bgColor, int textColor) {
+        // 阶段 3：统一圆角、48dp 最小触控高度、RippleDrawable 按压态。
         GradientDrawable d = new GradientDrawable();
         d.setColor(bgColor);
         d.setCornerRadius(16);
-        b.setBackground(d);
+        android.content.res.ColorStateList rippleTint = android.content.res.ColorStateList.valueOf(textColor);
+        android.graphics.drawable.RippleDrawable ripple = new android.graphics.drawable.RippleDrawable(
+            rippleTint, d, null);
+        b.setBackground(ripple);
         b.setTextColor(textColor);
-        b.setPadding(16, 14, 16, 14);
+        b.setMinHeight(48);
+        b.setPadding(16, 12, 16, 12);
     }
 
     private void styleSegment(Button b, boolean active) {

@@ -57,13 +57,13 @@ public final class RelayPickerActivity extends Activity {
     private TextView inputError;
     private int generation;
 
-    // 与 MainActivity 的浅色样式一致。
-    private static final int COLOR_BG = 0xFFF0F4F8;
-    private static final int COLOR_CARD = 0xFFFFFFFF;
-    private static final int COLOR_PRIMARY = 0xFF2563EB;
-    private static final int COLOR_TEXT = 0xFF171C1F;
-    private static final int COLOR_MUTED = 0xFF434655;
-    private static final int COLOR_BORDER = 0xFFC3C6D7;
+    // 主题 token 来自 NexusTheme（对齐 MainActivity 与 DESIGN.md）。
+    private int COLOR_BG;
+    private int COLOR_CARD;
+    private int COLOR_PRIMARY;
+    private int COLOR_TEXT;
+    private int COLOR_MUTED;
+    private int COLOR_BORDER;
 
     /** 手机当前要用的中继（传给核心的字符串）：default 或一个自建地址。 */
     static String selected(Context context) {
@@ -74,6 +74,13 @@ public final class RelayPickerActivity extends Activity {
 
     @Override
     protected void onCreate(Bundle state) {
+        NexusTheme.Palette pal = NexusTheme.apply(this);
+        COLOR_BG = pal.canvas;
+        COLOR_CARD = pal.card;
+        COLOR_PRIMARY = pal.primary;
+        COLOR_TEXT = pal.text;
+        COLOR_MUTED = pal.textSecondary;
+        COLOR_BORDER = pal.border;
         super.onCreate(state);
         SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
         custom = RelayChoice.decodeList(p.getString(KEY_CUSTOM, ""));

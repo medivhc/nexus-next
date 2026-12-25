@@ -45,16 +45,24 @@ import android.widget.Toast;
 public final class GuestShareActivity extends Activity {
     /** 访客页据此把“手机 Nexus App”卡改成“你正在 Nexus App 里”。 */
     static final String UA_MARK = " NexusGuest/1";
-    private static final int COLOR_WARN_BG = Color.rgb(0xFF, 0xF4, 0xE5);
-    private static final int COLOR_WARN = Color.rgb(0x92, 0x40, 0x0E);
-    private static final int COLOR_ERR = Color.rgb(0xB9, 0x1C, 0x1C);
-    private static final int COLOR_MUTED = Color.rgb(0x47, 0x55, 0x69);
+    // 主题 token 来自 NexusTheme（对齐 DESIGN.md，深色模式下不再写死浅底深字）。
+    private int COLOR_TEXT;
+    private int COLOR_WARN_BG;
+    private int COLOR_WARN;
+    private int COLOR_ERR;
+    private int COLOR_MUTED;
 
     private GuestShareLink link;
     private boolean opened;
     private WebView web;
 
     @Override protected void onCreate(Bundle state) {
+        NexusTheme.Palette p = NexusTheme.apply(this);
+        COLOR_TEXT = p.text;
+        COLOR_WARN_BG = p.night ? p.primarySoft : Color.rgb(0xFF, 0xF4, 0xE5);
+        COLOR_WARN = p.warn;
+        COLOR_ERR = p.danger;
+        COLOR_MUTED = p.textSecondary;
         super.onCreate(state);
         if (Build.VERSION.SDK_INT >= 28) {
             try {
@@ -154,7 +162,7 @@ public final class GuestShareActivity extends Activity {
     private void showEntry(String problem) {
         setTitle("打开分享链接");
         LinearLayout content = page();
-        TextView title = text(content, "打开分享链接", 20, Color.BLACK);
+        TextView title = text(content, "打开分享链接", 20, COLOR_TEXT);
         if (Build.VERSION.SDK_INT >= 28) title.setAccessibilityHeading(true);
         text(content, "把别人发给你的 Nexus 临时分享链接粘贴到这里，以访客身份打开（不需要加入网络）。"
             + "也可以在浏览器或聊天里长按链接 → 分享 → Nexus，或在分享页上点「用 Nexus App 打开」。", 14, COLOR_MUTED);
@@ -197,9 +205,9 @@ public final class GuestShareActivity extends Activity {
     private void showConfirm() {
         setTitle("以访客身份打开");
         LinearLayout content = page();
-        TextView title = text(content, "以访客身份打开", 20, Color.BLACK);
+        TextView title = text(content, "以访客身份打开", 20, COLOR_TEXT);
         if (Build.VERSION.SDK_INT >= 28) title.setAccessibilityHeading(true);
-        text(content, "来源站点：" + link.site, 16, Color.BLACK).setContentDescription("r166_site");
+        text(content, "来源站点：" + link.site, 16, COLOR_TEXT).setContentDescription("r166_site");
         TextView warn = text(content, "链接即凭据：持有这条链接的人都能打开，不要转发；打开会用掉一次可用次数。"
             + "有效期、次数由分享者设定，对方可随时撤销。", 14, COLOR_WARN);
         warn.setBackgroundColor(COLOR_WARN_BG);
@@ -293,7 +301,7 @@ public final class GuestShareActivity extends Activity {
         LinearLayout content = page();
         TextView title = text(content, "打不开分享页面", 20, COLOR_ERR);
         if (Build.VERSION.SDK_INT >= 28) title.setAccessibilityHeading(true);
-        text(content, "连不上 " + link.site + "：" + reason, 14, Color.BLACK).setContentDescription("r166_load_failed");
+        text(content, "连不上 " + link.site + "：" + reason, 14, COLOR_TEXT).setContentDescription("r166_load_failed");
         text(content, "请检查网络，或向分享者确认链接是否完整。本机没有保存任何访客数据。", 14, COLOR_MUTED);
         button(content, "关闭", "r166_close", new View.OnClickListener() {
             @Override public void onClick(View v) { finish(); }

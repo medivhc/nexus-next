@@ -37,6 +37,8 @@ final class ManagementPane {
     private WebView view;
     private final String networkDataDir;
     private WebMessagePort bridge;
+    private boolean pageReady;
+    private boolean topologyRequested;
 
     private final Activity host;
     private final Runnable onNetworkChanged;
@@ -66,7 +68,12 @@ final class ManagementPane {
 
             @Override
             public void onPageFinished(WebView web, String url) {
-                if (url != null && (PAGE.equals(url) || url.startsWith(PAGE + "#")) && bridge == null) attachBridge(web);
+                if (url != null && (PAGE.equals(url) || url.startsWith(PAGE + "#"))) {
+                    if (bridge == null) attachBridge(web);
+                    pageReady = true;
+                    syncTheme();
+                    if (topologyRequested) showTopology();
+                }
             }
         });
     }
@@ -74,6 +81,8 @@ final class ManagementPane {
     WebView view() { return view; }
 
     void open(String section) {
+        pageReady = false;
+        topologyRequested = false;
         view.loadUrl(PAGE + "#" + section);
     }
 
@@ -83,11 +92,17 @@ final class ManagementPane {
     }
 
     void showTopology() {
-        if (view != null) view.evaluateJavascript(
-            "window.dispatchEvent(new Event('nexus-show-topology'))", null);
+        topologyRequested = !pageReady;
+        if (pageReady && view != null) view.evaluateJavascript(
+            "window.__nexusShowTopology=true;window.dispatchEvent(new Event('nexus-show-topology'))", null);
+    }
+
+    void syncTheme() {
+        if (view != null) view.evaluateJavascript(NexusTheme.webThemeJavascript(host), null);
     }
 
     void activate() {
+        syncTheme();
         if (view != null) view.evaluateJavascript(
             "window.dispatchEvent(new Event('nexus-pane-activate'))", null);
     }

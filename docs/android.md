@@ -71,6 +71,15 @@ DNS 引流的公网域名同时支持 TCP 和 UDP。设备出口的 UDP 要求�
 
 「代理规则」可查看、添加和删除域名规则，并选择 Nexus 设备出口或 SOCKS5 上游。也可以粘贴 Clash/Mihomo 的 `rules` 或 `payload` 中的 `DOMAIN-SUFFIX` 条目。`DIRECT` 和 `REJECT` 保持原义，一个命名策略及未写策略的条目使用所填出口。导入按原顺序追加，已有规则先匹配。遇到其他规则类型、多个命名策略或无等价行为的内置策略，界面标出原因，整批保留原来的配置。
 
+## 信息架构、日夜主题与 UI 美化（2026-12-25）
+
+界面按任务重组为 5 个底栏页 **连接 / 设备 / 路由 / 安全 / 诊断**，右上角 **⚙ 设置** 承载低频系统配置（外观、后台与权限、通知与唤醒、工具、帮助与关于）；旧的「总览 / 设备终端 / 分流规则 / 诊断 / 安全设置」及其重复入口已迁移（详见 `docs/design/android-primary-navigation.md`）。
+
+- 主题：`NexusTheme`（`android/src/link/bewith/nexus/NexusTheme.java`）提供 `SYSTEM / LIGHT / DARK` 偏好（`nexus_theme` SharedPreferences）与统一 light/dark token（对齐 `docs/design/DESIGN.md`）；所有 Activity 在 `onCreate` 前 `NexusTheme.apply(this)` 统一设置主题、状态栏/导航栏颜色与图标明暗。
+- WebView 同步：`MainActivity` 在 `onResume` 经 `nexus-native-theme` 事件通知内嵌管理页，`apps/nexus-management` 的 `theme.ts` 监听并同步 `data-theme`。
+- 卡片 16dp 圆角/16dp 内边距、按钮 RippleDrawable 与 48dp 最小触控高度、浮动圆角底栏（5 个标签等宽不换行）、输入框统一主题边框与字号；深色主色 `#3B9EFF`、画布 `#0B0F17`。
+- 回归：`python3 tools/android_ia_theme_e2e.py --serial <serial> --shots target/android-ia-shots` 覆盖新底栏、五页内容/旧入口迁移、设置页、浅/深主题与 WebView 同步、杀进程持久化、SYSTEM 跟随系统、旋转重建保留当前 tab、320dp 窄屏不溢出，并产出浅/深/320dp 截图（9:16 比例一致；320dp 用 `wm density 360` 逻辑宽测量）。在 Android 14 容器（InstaBox redroid，x86_64）上单轮 9 组用例全部 PASS（`PASS(android-container)`，不等同真机实测）；代理订阅分段加载独立 `#mobile-proxy`（只放代理订阅），与 `android_proxy_e2e.py` 的「统一分流预检」断言一致。
+
 ## 实测
 
 - `tools/android_join_e2e.py`：只通过原生界面加入网络（读短码或 `--no-rendezvous` 读二维码，管理员批准后确认已加入）。

@@ -272,16 +272,49 @@ class Emulator:
         self.shell(f"input tap {x} {y}")
 
     def open_management(self):
-        self.select_primary_tab(1, "设备终端")
+        self.select_primary_tab(1, "设备")
         wait_for("管理界面显示来自本机控制接口的节点", lambda: "proxy-e2e" in self.shell(
             f"uiautomator dump {self.remote}/management.xml >/dev/null && cat {self.remote}/management.xml",
             check=False,
         ))
 
+    def check_topology_navigation(self, vpn):
+        # First enter from the freshly created Home screen, then repeat when
+        # Devices already owns a WebView and its selected page is Terminal.
+        size = re.findall(r"(\d+)x(\d+)", self.shell("wm size"))
+        width, height = map(int, size[-1])
+
+        def scroll_find(text=None, cd=None):
+            for _ in range(5):
+                point = self.text_position(text, content_description=cd)
+                if point:
+                    return point
+                self.shell(f"input swipe {width // 2} {height * 3 // 4} {width // 2} {height // 3} 350")
+            return None
+
+        for case in ("cold", "warm"):
+            self.select_primary_tab(0, "连接")
+            x, y = wait_for(f"{case} 首页拓扑入口", lambda: scroll_find(cd="m1_topology"), timeout=45)
+            self.shell(f"input tap {x} {y}")
+            wait_for(f"{case} 首页进入真实拓扑面板", lambda: scroll_find("本机观测拓扑"), timeout=45)
+            if case == "cold":
+                # Topology content may be scrolled; restore top to reach nav.
+                for _ in range(3):
+                    self.shell(f"input swipe {width // 2} {height // 3} {width // 2} {height * 3 // 4} 350")
+                x, y = wait_for("拓扑同栏终端可达", lambda: self.text_position("终端"))
+                self.shell(f"input tap {x} {y}")
+                wait_for("离开拓扑到终端", lambda: not self.text_position("本机观测拓扑") and self.text_position("终端"))
+            if self.vpn_id() != vpn:
+                raise RuntimeError("拓扑导航不应改变 VPN 会话")
+        self.select_primary_tab(0, "连接")
+        for _ in range(3):
+            self.shell(f"input swipe {width // 2} {height // 3} {width // 2} {height * 3 // 4} 350")
+        print("通过  Android 首页冷/热拓扑导航均可达且 VPN 会话保持", flush=True)
+
     def check_primary_navigation(self, vpn):
-        self.select_primary_tab(1, "设备终端")
+        self.select_primary_tab(1, "设备")
         wait_for("设备栏内嵌终端入口", lambda: self.text_position("终端"))
-        self.select_primary_tab(2, "分流规则")
+        self.select_primary_tab(2, "路由")
         x, y = wait_for("分流规则内显示本机规则", lambda: self.text_position(None, content_description="route_rules"))
         self.shell(f"input tap {x} {y}")
         x, y = wait_for("同一栏内可进代理订阅", lambda: self.text_position(None, content_description="route_proxy"))
@@ -289,13 +322,13 @@ class Emulator:
         # The subscription screen places the real unified routing panel first. On narrow
         # emulators the engine status (second panel) is below the fold and absent from UIAutomator.
         wait_for("代理订阅的内嵌页面已加载", lambda: self.text_position("统一分流预检"))
-        self.select_primary_tab(3, "诊断")
+        self.select_primary_tab(4, "诊断")
         wait_for("诊断保留 DNS 真包探针", lambda: self.text_position(None, content_description="dns_probe_title"))
-        self.select_primary_tab(4, "安全设置")
-        wait_for("安全设置显示入网审批", lambda: self.text_position("入网审批"))
-        wait_for("安全设置显示本机确认入口", lambda: self.text_position("本机确认"))
-        self.select_primary_tab(0, "总览")
-        wait_for("回到总览保留原网络与 VPN 会话", lambda: self.vpn_id() == vpn
+        self.select_primary_tab(3, "安全")
+        wait_for("安全显示入网审批", lambda: self.text_position("入网审批"))
+        wait_for("安全显示本机确认入口", lambda: self.text_position("本机确认"))
+        self.select_primary_tab(0, "连接")
+        wait_for("回到连接保留原网络与 VPN 会话", lambda: self.vpn_id() == vpn
                  and self.text_position(None, content_description="selected_network"))
         print("通过  Android 五栏功能入口可达，切换不重启 VPN", flush=True)
         self.check_home_measurements(vpn)
@@ -377,7 +410,7 @@ class Emulator:
 
     def check_observed_flow_ui(self, flows, vpn):
         self.shell("am start -n link.bewith.nexus/.MainActivity")
-        self.select_primary_tab(3, "诊断")
+        self.select_primary_tab(4, "诊断")
         x, y = wait_for("进入诊断的实际连接", lambda: self.text_position("连接详情"))
         self.shell(f"input tap {x} {y}")
         expected = {f["target"] for f in flows}
@@ -463,7 +496,7 @@ class Emulator:
             wait_for("打开同一条真实连接的归因", opened, timeout=10)
         print("通过  打开同一条真实连接的归因", flush=True)
         assert self.vpn_id() == vpn, "读实际连接诊断不应重启 VPN"
-        self.select_primary_tab(0, "总览")
+        self.select_primary_tab(0, "连接")
         print("通过  Android 诊断页面打开真实 VPN 流的脱敏连接归因", flush=True)
 
     def probe(self, package, name, port, tcp, udp, host=GUEST_HOST, dns=None):
@@ -498,6 +531,7 @@ def check_scenarios(device, records, socks, refusal, echo, product_v1):
 
     vpn = device.start_vpn(socks)
     if product_v1:
+        device.check_topology_navigation(vpn)
         device.check_management_lifecycle(vpn)
         device.check_primary_navigation(vpn)
     for name, host, dns in (("wifi-v4", GUEST_HOST, None), ("wifi-v6", "2001:db8::42", None),
