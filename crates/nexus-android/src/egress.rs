@@ -420,6 +420,70 @@ pub mod android_jni {
         }
     }
 
+    /// Dedicated provider for a disconnected, explicit second-network enrollment.
+    /// No live VpnService or global registration; Java rechecks the selected Network.
+    pub struct StagedNetwork {
+        vm: JavaVM,
+        network: GlobalRef,
+    }
+
+    impl std::fmt::Debug for StagedNetwork {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("StagedNetwork")
+        }
+    }
+
+    impl StagedNetwork {
+        pub fn new(env: &mut jni::JNIEnv, network: &JObject) -> jni::errors::Result<Self> {
+            Ok(Self { vm: env.get_java_vm()?, network: env.new_global_ref(network)? })
+        }
+    }
+
+    impl NetworkBinder for StagedNetwork {
+        fn underlying_network(&self) -> ProtectOutcome {
+            // A network handle must only be granted after the descriptor actually binds.
+            ProtectOutcome::NoUnderlyingNetwork
+        }
+
+        fn bind_socket(&self, fd: i32) -> ProtectOutcome {
+            let Ok(mut env) = self.vm.attach_current_thread() else {
+                return ProtectOutcome::NoUnderlyingNetwork;
+            };
+            match env.call_method(self.network.as_obj(), "bind", "(I)Z", &[JValue::Int(fd)]).and_then(|v| v.z()) {
+                Ok(true) => ProtectOutcome::Protected(NetworkHandle(0)),
+                _ => {
+                    let _ = env.exception_clear();
+                    ProtectOutcome::NoUnderlyingNetwork
+                }
+            }
+        }
+    }
+
+    impl super::RelayDnsResolver for StagedNetwork {
+        fn resolve<'a>(&'a self, host: &'a str, _port: u16)
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<super::DnsResolution, String>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                let blocked = || "relay_egress_blocked: 入网所选物理网络无法解析".to_string();
+                let mut env = self.vm.attach_current_thread().map_err(|_| blocked())?;
+                let hostname: JObject = env.new_string(host).map_err(|_| blocked())?.into();
+                let result = env.call_method(self.network.as_obj(), "resolve", "(Ljava/lang/String;)Ljava/lang/String;",
+                    &[JValue::Object(&hostname)]).and_then(|v| v.l());
+                let obj = match result {
+                    Ok(value) if !value.is_null() => value,
+                    _ => { let _ = env.exception_clear(); return Err(blocked()); }
+                };
+                let value = jni::objects::JString::from(obj);
+                let raw: String = env.get_string(&value).map_err(|_| blocked())?.into();
+                let addrs: Vec<std::net::IpAddr> = raw.split(',').filter_map(|s| s.split('%').next()?.parse().ok())
+                    .filter(|ip| !super::is_vpn_fake_dns(*ip)).collect();
+                if addrs.is_empty() { return Err(blocked()); }
+                // No generic raw TXT fallback in this operation-local no-VPN scope.
+                Ok(super::DnsResolution { addrs, resolver_source: "staged-network", dns_server: None })
+            })
+        }
+    }
+
     /// Construct both providers before publishing either; each start owns new Service references.
     pub struct Providers {
         protector: std::sync::Arc<AndroidJniProtector>,

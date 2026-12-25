@@ -961,7 +961,7 @@ public class MainActivity extends Activity {
                     }
                     if (stage == null) throw new IOException("没有等待核对的申请");
                     json = NexusCore.nativeStagedNetworkEnrollment(stage.dataDir.toString(), stage.expectedNetworkId,
-                        stage.profile.deviceName, invite);
+                        stage.profile.deviceName, invite, new NexusCore.StagedNetwork(MainActivity.this));
                     JSONObject reply = new JSONObject(json == null ? "{}" : json);
                     if (reply.optBoolean("ok")) {
                         JSONObject result = reply.getJSONObject("data");

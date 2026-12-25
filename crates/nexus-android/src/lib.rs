@@ -79,6 +79,9 @@ fn start(
         connection_json.as_deref(),
         discovery,
     )?;
+    // Staged no-VPN enrollment owns an operation-local egress grant. Do not
+    // start the VPN daemon concurrently with its physical-network operation.
+    let _enrollment = network_invite::ENROLLMENT.try_lock().map_err(|_| "入网申请进行中")?;
     let mut stop = STOP.lock().map_err(|_| "状态损坏".to_string())?;
     if stop.is_some() {
         return Err("已经在运行".into());

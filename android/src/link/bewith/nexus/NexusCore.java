@@ -18,7 +18,77 @@ final class NexusCore {
     /** 离线核验 R122 原始邀请码；不入网、不联网、不保存凭据。 */
     static native String nativePreviewNetworkInvite(String invite);
     static native String nativeStagedNetworkEnrollment(String dataDir, String expectedNetworkId,
-        String deviceName, String inviteOrEmptyForStatus);
+        String deviceName, String inviteOrEmptyForStatus, StagedNetwork network);
+
+    /** One disconnected enrollment operation; never installs a Service or process-wide network. */
+    static final class StagedNetwork {
+        private final android.net.ConnectivityManager manager;
+        private final android.net.Network network;
+
+        StagedNetwork(android.content.Context context) throws java.io.IOException {
+            manager = (android.net.ConnectivityManager) context.getApplicationContext()
+                .getSystemService(android.content.Context.CONNECTIVITY_SERVICE);
+            network = manager == null ? null : manager.getActiveNetwork();
+            if (!eligible()) throw new java.io.IOException("没有可用的非 VPN 网络");
+        }
+
+        private boolean eligible() {
+            if (network == null || manager == null || NexusVpnService.enrollmentLocalBlockReason() != null)
+                return false;
+            try {
+                android.net.NetworkCapabilities caps = manager.getNetworkCapabilities(network);
+                return network.equals(manager.getActiveNetwork()) && caps != null
+                    && caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    && caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    && !caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN);
+            } catch (RuntimeException e) { return false; }
+        }
+
+        // Duplicate only the descriptor. Closing it does not close the Rust socket.
+        public boolean bind(int fd) {
+            if (!eligible()) return false;
+            try (android.os.ParcelFileDescriptor pfd = android.os.ParcelFileDescriptor.fromFd(fd)) {
+                network.bindSocket(pfd.getFileDescriptor());
+                return eligible();
+            } catch (java.io.IOException | RuntimeException e) { return false; }
+        }
+
+        public String resolve(String hostname) {
+            if (!eligible()) return null;
+            try {
+                android.os.CancellationSignal cancellation = new android.os.CancellationSignal();
+                java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
+                java.util.concurrent.atomic.AtomicReference<java.util.List<java.net.InetAddress>> answer =
+                    new java.util.concurrent.atomic.AtomicReference<>();
+                try {
+                    android.net.DnsResolver.getInstance().query(network, hostname, 0, Runnable::run,
+                        cancellation, new android.net.DnsResolver.Callback<java.util.List<java.net.InetAddress>>() {
+                            @Override public void onAnswer(java.util.List<java.net.InetAddress> addresses, int rcode) {
+                                if (rcode == 0) answer.set(addresses);
+                                done.countDown();
+                            }
+                            @Override public void onError(android.net.DnsResolver.DnsException error) {
+                                done.countDown();
+                            }
+                        });
+                    if (!done.await(5, java.util.concurrent.TimeUnit.SECONDS) || !eligible()) return null;
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return null;
+                } finally {
+                    cancellation.cancel();
+                }
+                java.util.List<java.net.InetAddress> addresses = answer.get();
+                if (addresses == null) return null;
+                StringBuilder list = new StringBuilder();
+                for (java.net.InetAddress address : addresses) {
+                    if (list.length() > 0) list.append(',');
+                    list.append(address.getHostAddress());
+                }
+                return list.toString();
+            } catch (RuntimeException e) { return null; }
+        }
+    }
     /** 管理界面只接收封闭的结构化请求。 */
     static native String nativeManagement(String dataDir, String requestJson);
     /** 根据已授权的服务说明构造系统应用的访问地址：http 服务映射到本机回环端口（R209）。 */
