@@ -336,7 +336,10 @@ impl MeshDaemon {
                         .await
                         .is_err()
                     {
-                        continue;
+                        tokio::select! {
+                            _ = rx.changed() => break,
+                            _ = tokio::time::sleep(Duration::from_millis(200)) => continue,
+                        }
                     }
                     loop {
                         tokio::select! {
@@ -524,8 +527,18 @@ async fn send_bytes_to_peer(
         Some(ActivePath::Relay) => {
             if let Some(relay) = st.cfg.relay_udp {
                 let env = encode_forward(peer_id, bytes);
-                st.udp_socket.send_to(&env, relay).await?;
-                Ok(())
+                if st.udp_socket.send_to(&env, relay).await.is_ok() {
+                    return Ok(());
+                }
+                if let Some(ref wss_tx) = st.relay_wss_tx {
+                    return wss_tx.try_send(env).map_err(|_| {
+                        io::Error::new(io::ErrorKind::WouldBlock, "wss relay queue full")
+                    });
+                }
+                Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "udp relay send failed",
+                ))
             } else if let Some(ref wss_tx) = st.relay_wss_tx {
                 let env = encode_forward(peer_id, bytes);
                 wss_tx
@@ -544,8 +557,18 @@ async fn send_bytes_to_peer(
                 Ok(())
             } else if let Some(relay) = st.cfg.relay_udp {
                 let env = encode_forward(peer_id, bytes);
-                st.udp_socket.send_to(&env, relay).await?;
-                Ok(())
+                if st.udp_socket.send_to(&env, relay).await.is_ok() {
+                    return Ok(());
+                }
+                if let Some(ref wss_tx) = st.relay_wss_tx {
+                    return wss_tx.try_send(env).map_err(|_| {
+                        io::Error::new(io::ErrorKind::WouldBlock, "wss relay queue full")
+                    });
+                }
+                Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "udp relay send failed",
+                ))
             } else if let Some(ref wss_tx) = st.relay_wss_tx {
                 let env = encode_forward(peer_id, bytes);
                 wss_tx
