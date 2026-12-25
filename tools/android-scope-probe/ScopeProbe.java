@@ -7,6 +7,8 @@ import android.content.Intent;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
+import android.net.LinkProperties;
+import android.net.NetworkRequest;
 import android.net.VpnService;
 import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
@@ -68,17 +70,45 @@ public final class ScopeProbe extends Instrumentation {
         } catch (IOException expected) { /* fail closed */ }
     }
 
+    private static final class NetworkEvidence extends ConnectivityManager.NetworkCallback {
+        private final StringBuilder events = new StringBuilder();
+        synchronized void add(String msg) {
+            if (events.length() < 4000) events.append(msg).append("; ");
+        }
+        synchronized String summary() { return events.toString(); }
+        @Override public void onAvailable(Network n) { add("available"); }
+        @Override public void onLost(Network n) { add("lost"); }
+        @Override public void onBlockedStatusChanged(Network n, boolean blocked) { add("blocked=" + blocked); }
+        @Override public void onLinkPropertiesChanged(Network n, LinkProperties p) {
+            add("link=true dnsCount=" + p.getDnsServers().size());
+        }
+        @Override public void onCapabilitiesChanged(Network n, NetworkCapabilities c) {
+            add("wifi=" + c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                    + " cell=" + c.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                    + " vpn=" + c.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                    + " internet=" + c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    + " validated=" + c.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                    + " unmetered=" + c.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+                    + " notVpn=" + c.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN));
+        }
+    }
+
     @Override public void onStart() {
         Context ctx = getTargetContext();
         Bundle result = new Bundle();
         Intent service = new Intent(ctx, TestVpn.class).putExtra("host", args.getString("route"));
         int code = Activity.RESULT_CANCELED;
+        ConnectivityManager cm = (ConnectivityManager)ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+        NetworkEvidence evidence = new NetworkEvidence();
+        boolean observing = false;
         try {
+            cm.registerNetworkCallback(new NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build(), evidence);
+            observing = true;
             require(VpnService.prepare(ctx) == null, "test VPN permission not granted");
             ctx.startService(service);
             require(TestVpn.ready.await(20, TimeUnit.SECONDS), "test VPN did not start");
             require(TestVpn.failure == null && TestVpn.instance != null, "VPN establish " + TestVpn.failure);
-            ConnectivityManager cm = (ConnectivityManager)ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
             String hostname = args.getString("host");
             int port = Integer.parseInt(args.getString("port"));
             try (WorkspaceNetworkScope scope = new WorkspaceNetworkScope(TestVpn.instance)) {
@@ -192,6 +222,8 @@ public final class ScopeProbe extends Instrumentation {
         } catch (Throwable t) {
             result.putString("scope_probe", "FAIL: " + android.util.Log.getStackTraceString(t));
         } finally {
+            if (observing) cm.unregisterNetworkCallback(evidence);
+            result.putString("network_callbacks", evidence.summary());
             ctx.stopService(service);
             finish(code, result);
         }

@@ -46,6 +46,19 @@ class TCP(socketserver.BaseRequestHandler):
     def handle(self):
         self.request.settimeout(35)
         operation = self.request.recv(1)
+        if operation == b"G":
+            # Android NetworkMonitor must really reach this endpoint. A bounded
+            # request parser serves only this test path; no public DNS forwarding.
+            request = operation
+            while b"\r\n\r\n" not in request and len(request) < 4096:
+                chunk = self.request.recv(min(512, 4096 - len(request)))
+                if not chunk:
+                    return
+                request += chunk
+            if request.split(b"\r\n", 1)[0] in (b"GET /scope-validation HTTP/1.1", b"GET /scope-validation HTTP/1.0"):
+                self.request.sendall(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                print("VALIDATION_FIXTURE_HTTP_204", flush=True)
+            return
         if operation == b"Q":
             print("TCP_FIXTURE_Q", flush=True)
             self.request.sendall(b"R")

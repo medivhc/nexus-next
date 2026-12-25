@@ -72,9 +72,17 @@ jobs:
             if boot=$(timeout 5 "$adb" -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null) && test "${boot//$'\r'/}" = 1; then break; fi
             sleep 3
           done
-          "$adb" -s emulator-5554 shell settings put global captive_portal_mode 0
+          # Exercise real NetworkMonitor HTTP validation against the isolated host fixture.
+          # Never mark a network validated, disable validation, or alter admission rules.
+          "$adb" -s emulator-5554 shell svc data disable
+          "$adb" -s emulator-5554 shell svc wifi disable
+          "$adb" -s emulator-5554 shell settings put global captive_portal_mode 1
+          "$adb" -s emulator-5554 shell settings put global captive_portal_use_https 0
+          "$adb" -s emulator-5554 shell settings put global captive_portal_http_url "http://$host:$port/scope-validation"
           "$adb" -s emulator-5554 shell settings put global private_dns_mode off
           "$adb" -s emulator-5554 shell svc wifi enable
+          for i in $(seq 1 90); do grep -Fxq VALIDATION_FIXTURE_HTTP_204 target/scope/fixture.log && break; sleep 1; done
+          grep -Fxq VALIDATION_FIXTURE_HTTP_204 target/scope/fixture.log || { echo 'NOT_RUN: Android NetworkMonitor did not reach controlled validation endpoint'; exit 1; }
           "$adb" -s emulator-5554 install target/scope/test.apk
           "$adb" -s emulator-5554 shell appops set link.bewith.nexus.scopeprobe ACTIVATE_VPN allow
           "$adb" -s emulator-5554 shell am instrument -w -e host scope-fixture.test -e route "$host" -e port "$port" link.bewith.nexus.scopeprobe/link.bewith.nexus.ScopeProbe | tee target/scope/instrument.log
