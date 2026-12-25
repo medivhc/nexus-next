@@ -3073,7 +3073,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-android"
-version = "0.6.12"
+version = "0.6.13"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.3.4",
@@ -3097,7 +3097,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-cli"
-version = "0.6.12"
+version = "0.6.13"
 dependencies = [
  "aes-gcm 0.11.1",
  "chrono",
@@ -3154,7 +3154,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-core-proto"
-version = "0.6.12"
+version = "0.6.13"
 dependencies = [
  "aes-gcm 0.11.1",
  "argon2",
@@ -3171,7 +3171,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-dataplane"
-version = "0.6.12"
+version = "0.6.13"
 dependencies = [
  "nexus-mesh-core",
  "ring",
@@ -3179,7 +3179,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-drive-core"
-version = "0.6.12"
+version = "0.6.13"
 dependencies = [
  "blake3",
  "fastcdc",
@@ -3190,7 +3190,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-fabric"
-version = "0.6.12"
+version = "0.6.13"
 dependencies = [
  "nexus-core-proto",
  "nexus-wire",
@@ -3201,7 +3201,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-fabric-iroh"
-version = "0.6.12"
+version = "0.6.13"
 dependencies = [
  "blake3",
  "futures-util",
@@ -3235,7 +3235,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-fabric-sim"
-version = "0.6.12"
+version = "0.6.13"
 dependencies = [
  "nexus-core-proto",
  "nexus-fabric",
@@ -3246,7 +3246,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-mesh"
-version = "0.6.12"
+version = "0.6.13"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -3270,7 +3270,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-mesh-core"
-version = "0.6.12"
+version = "0.6.13"
 dependencies = [
  "blake3",
  "curve25519-dalek",
@@ -3284,7 +3284,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-mobile-core"
-version = "0.6.12"
+version = "0.6.13"
 dependencies = [
  "nexus-mesh-core",
  "serde",
@@ -3292,7 +3292,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-net-core"
-version = "0.6.12"
+version = "0.6.13"
 dependencies = [
  "des",
  "proptest",
@@ -3303,7 +3303,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-proxy"
-version = "0.6.12"
+version = "0.6.13"
 dependencies = [
  "blake3",
  "getrandom 0.3.4",
@@ -3318,7 +3318,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-proxy-core"
-version = "0.6.12"
+version = "0.6.13"
 dependencies = [
  "aho-corasick",
  "ring",
@@ -3327,7 +3327,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-runtime"
-version = "0.6.12"
+version = "0.6.13"
 dependencies = [
  "aes-gcm 0.11.1",
  "blahaj",
@@ -3350,7 +3350,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-sys"
-version = "0.6.12"
+version = "0.6.13"
 dependencies = [
  "nexus-core-proto",
  "nexus-term-proto",
@@ -3359,7 +3359,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-sys-real"
-version = "0.6.12"
+version = "0.6.13"
 dependencies = [
  "getrandom 0.3.4",
  "nexus-core-proto",
@@ -3375,7 +3375,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-sys-sim"
-version = "0.6.12"
+version = "0.6.13"
 dependencies = [
  "nexus-core-proto",
  "nexus-net-core",
@@ -3386,7 +3386,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-term-proto"
-version = "0.6.12"
+version = "0.6.13"
 dependencies = [
  "proptest",
  "serde",
@@ -3395,7 +3395,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-testkit"
-version = "0.6.12"
+version = "0.6.13"
 dependencies = [
  "getrandom 0.3.4",
  "nexus-cli",
@@ -3422,7 +3422,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-web"
-version = "0.6.12"
+version = "0.6.13"
 dependencies = [
  "console_error_panic_hook",
  "getrandom 0.3.4",
@@ -3441,7 +3441,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-web-core"
-version = "0.6.12"
+version = "0.6.13"
 dependencies = [
  "futures-util",
  "n0-future",
@@ -3455,7 +3455,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-web-ssh"
-version = "0.6.12"
+version = "0.6.13"
 dependencies = [
  "console_error_panic_hook",
  "getrandom 0.3.4",
@@ -3472,7 +3472,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-wire"
-version = "0.6.12"
+version = "0.6.13"
 dependencies = [
  "nexus-core-proto",
  "nexus-net-core",

@@ -3951,7 +3951,7 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "nexus-cli"
-version = "0.6.12"
+version = "0.6.13"
 dependencies = [
  "chrono",
  "clap",
@@ -3999,7 +3999,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-core-proto"
-version = "0.6.12"
+version = "0.6.13"
 dependencies = [
  "aes-gcm 0.11.1",
  "argon2",
@@ -4015,7 +4015,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-drive-core"
-version = "0.6.12"
+version = "0.6.13"
 dependencies = [
  "blake3",
  "fastcdc",
@@ -4025,7 +4025,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-fabric"
-version = "0.6.12"
+version = "0.6.13"
 dependencies = [
  "nexus-core-proto",
  "nexus-wire",
@@ -4036,7 +4036,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-fabric-iroh"
-version = "0.6.12"
+version = "0.6.13"
 dependencies = [
  "blake3",
  "futures-util",
@@ -4080,7 +4080,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-net-core"
-version = "0.6.12"
+version = "0.6.13"
 dependencies = [
  "des",
  "serde",
@@ -4090,7 +4090,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-runtime"
-version = "0.6.12"
+version = "0.6.13"
 dependencies = [
  "aes-gcm 0.11.1",
  "blahaj",
@@ -4113,7 +4113,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-sys"
-version = "0.6.12"
+version = "0.6.13"
 dependencies = [
  "nexus-core-proto",
  "nexus-term-proto",
@@ -4122,7 +4122,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-sys-real"
-version = "0.6.12"
+version = "0.6.13"
 dependencies = [
  "getrandom 0.3.4",
  "nexus-core-proto",
@@ -4137,7 +4137,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-term-proto"
-version = "0.6.12"
+version = "0.6.13"
 dependencies = [
  "serde",
  "vt100",
@@ -4145,7 +4145,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-web-core"
-version = "0.6.12"
+version = "0.6.13"
 dependencies = [
  "futures-util",
  "n0-future",
@@ -4159,7 +4159,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-wire"
-version = "0.6.12"
+version = "0.6.13"
 dependencies = [
  "nexus-core-proto",
  "nexus-net-core",
