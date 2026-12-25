@@ -77,7 +77,7 @@ if [ "$(uname -s)" = Linux ] && { [ "$(id -u)" = 0 ] || [ -n "$SUDO" ]; }; then
   cat /tmp/nexus-ci.log
   step "HTTP Rust 测试程序构建" cargo test --locked -p nexus-cli --lib --no-run --message-format=json
   NX_HTTP_TEST_BIN=$(python3 -c 'import json,sys; rows=[json.loads(x) for x in sys.stdin if x.startswith("{")]; hits=[r["executable"] for r in rows if r.get("reason")=="compiler-artifact" and r.get("executable") and r.get("target",{}).get("name")=="nexus_cli" and r.get("profile",{}).get("test")]; assert len(hits)==1,hits; print(hits[0])' </tmp/nexus-ci.log)
-  step "Rust HTTP 显式网卡绑定实验" $SUDO python3 tools/drive_http_bound_paths.py --rust-bin "$NX_HTTP_TEST_BIN"
+  step "Rust HTTP 显式网卡绑定实验" $SUDO python3 tools/drive_http_bound_paths.py --directory-bin "$NX_HTTP_TEST_BIN" target/debug/nexus
   cat /tmp/nexus-ci.log
 else
   echo "跳过 HTTP 显式网卡绑定实验：需要 Linux root/CAP_NET_ADMIN（未验证）"

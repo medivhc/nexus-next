@@ -26,13 +26,19 @@ def run(*args):
 
 class Origin(BaseHTTPRequestHandler):
     def do_GET(self):
-        if self.path != "/content":
+        if self.path not in ("/content", "/stalled"):
             self.send_error(404)
             return
         self.send_response(200)
         self.send_header("Content-Length", str(len(BODY)))
         self.end_headers()
-        self.wfile.write(BODY)
+        self.wfile.flush()
+        if self.path == "/stalled":
+            time.sleep(5)
+        try:
+            self.wfile.write(BODY)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
     def log_message(self, *_):
         pass
 
@@ -119,7 +125,50 @@ def rust_client(binary):
                               "sha256": HASH, "elapsed_seconds": time.monotonic()-start}), flush=True)
     print("PASS: Rust verified HTTP content on explicitly bound paths; denied and stale paths fail closed", flush=True)
 
-def main(rust_binary=None):
+def directory_client(binary, cli):
+    import tempfile
+    from pathlib import Path
+    from drive_delivery_two_nodes import Node
+    with tempfile.TemporaryDirectory(prefix="nx-dir-") as root:
+        root = Path(root)
+        expected = root / "payload"
+        expected.write_bytes(BODY)
+        node = Node(Path(cli), root / "node", "bound-dir-fixture")
+        with node.daemon("loopback"):
+            node.cli("init", "--name", node.name, "--skip-recovery-check")
+            node.cli("drive", "create", "bound-dir")
+            node.cli("drive", "mkdir", "bound-dir:/empty")
+            node.cli("drive", "put", "bound-dir:/nested/keep", stdin=b"keep")
+            node.cli("drive", "put", "bound-dir:/change", stdin=b"old")
+            pin1 = node.cli("drive", "commit", "bound-dir", "-m", "baseline")["commit"]
+            node.cli("drive", "put", "bound-dir:/change", stdin=BODY)
+            pin2 = node.cli("drive", "commit", "bound-dir", "-m", "pinned payload")["commit"]
+            content = node.cli("drive", "ls", "bound-dir:/change", "--at", pin2)["entries"][0]["content"]
+            node.cli("drive", "put", "bound-dir:/change", stdin=b"uncommitted")
+            for case in ("serial", "hedge", "healthy", "deny"):
+                before = counters()
+                env = dict(os.environ, NEXUS_DIRECTORY_BOUND_CASE=case,
+                           NEXUS_DIRECTORY_DATA=str(node.root/"data"), NEXUS_DIRECTORY_DEST=str(root/case),
+                           NEXUS_DIRECTORY_PIN1=pin1, NEXUS_DIRECTORY_PIN2=pin2,
+                           NEXUS_DIRECTORY_CONTENT=content, NEXUS_HTTP_BOUND_EXPECTED=str(expected))
+                res = subprocess.run([binary, "bound_directory_delivery_fixture", "--ignored", "--nocapture"],
+                                     check=True, capture_output=True, text=True, timeout=35, env=env)
+                assert "running 1 test" in res.stdout and f"PASS Rust pinned directory {case} elapsed=" in res.stdout, res.stdout
+                print(res.stdout, flush=True)
+                after = counters()
+                delta = {k: after[k] - v for k,v in before.items()}
+                selected = {"serial":"nx-a", "hedge":"nx-b", "healthy":"nx-a"}.get(case)
+                for dev,_ in ROUTES:
+                    assert delta[dev] >= len(BODY) if dev == selected else delta[dev] < len(BODY)//10, delta
+                print(json.dumps({"directory_case":case,"rx_interface_bytes":delta,
+                                  "sha256":HASH,"pin":pin2}), flush=True)
+                # Allow canceled stalled origin handler to finish before taking
+                # the next baseline interface counter. No inter-trial overlap.
+                if case == "hedge":
+                    time.sleep(5)
+    print("PASS: pinned directory serial/hedge/healthy/deny, reuse and atomic publish", flush=True)
+
+def main(rust_binary=None, cli_binary=None):
     if os.geteuid() != 0:
         raise SystemExit("root and CAP_NET_ADMIN required in isolated Linux test VM")
     tag = uuid.uuid4().hex[:8]
@@ -147,6 +196,14 @@ def main(rust_binary=None):
         args = ["ip","netns","exec",a,sys.executable,os.path.abspath(__file__)]
         args.extend(["--rust-client", rust_binary] if rust_binary else ["--client"])
         subprocess.run(args, check=True, timeout=100)
+        if cli_binary:
+            # Shape the isolated server egress on each distinct veth.
+            for i in range(2):
+                run("ip","netns","exec",b,"tc","qdisc","add","dev",f"srv-{i}","root",
+                    "tbf","rate","10mbit","burst","32kb","latency","100ms")
+            print("Directory fixture: two distinct veth egress limits 10mbit/s; stalled origin first body 5s", flush=True)
+            subprocess.run(["ip","netns","exec",a,sys.executable,os.path.abspath(__file__),
+                            "--directory-client",rust_binary,cli_binary], check=True, timeout=180)
     finally:
         if origin is not None:
             origin.terminate()
@@ -183,6 +240,10 @@ if __name__ == "__main__":
         rust_client(sys.argv[2])
     elif len(sys.argv) == 3 and sys.argv[1] == "--rust-bin":
         main(os.path.abspath(sys.argv[2]))
+    elif len(sys.argv) == 4 and sys.argv[1] == "--directory-client":
+        directory_client(sys.argv[2], sys.argv[3])
+    elif len(sys.argv) == 4 and sys.argv[1] == "--directory-bin":
+        main(os.path.abspath(sys.argv[2]), os.path.abspath(sys.argv[3]))
     elif not sys.argv[1:]:
         main()
     else:
