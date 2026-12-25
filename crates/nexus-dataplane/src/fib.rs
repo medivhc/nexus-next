@@ -50,6 +50,7 @@ impl SessionKeyEntry {
 pub struct FibSnapshot {
     sessions: HashMap<SessionId, SessionKeyEntry>,
     routes: HashMap<NodeShortId, SessionId>,
+    peer_addrs: HashMap<SessionId, std::net::SocketAddr>,
 }
 
 impl FibSnapshot {
@@ -57,12 +58,30 @@ impl FibSnapshot {
         sessions: HashMap<SessionId, SessionKeyEntry>,
         routes: HashMap<NodeShortId, SessionId>,
     ) -> Self {
-        Self { sessions, routes }
+        Self {
+            sessions,
+            routes,
+            peer_addrs: HashMap::new(),
+        }
+    }
+
+    pub fn with_peer_addrs(mut self, peer_addrs: HashMap<SessionId, std::net::SocketAddr>) -> Self {
+        self.peer_addrs = peer_addrs;
+        self
     }
 
     #[inline]
     pub fn get_session(&self, sid: &SessionId) -> Option<&SessionKeyEntry> {
         self.sessions.get(sid)
+    }
+
+    #[inline]
+    pub fn peer_addr(&self, sid: &SessionId) -> Option<std::net::SocketAddr> {
+        self.peer_addrs.get(sid).copied()
+    }
+
+    pub fn session_ids(&self) -> impl Iterator<Item = &SessionId> {
+        self.sessions.keys()
     }
 
     #[inline]
