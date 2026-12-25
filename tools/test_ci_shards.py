@@ -21,7 +21,7 @@ class ShardMapTests(unittest.TestCase):
     def test_expected_shards_and_build_ownership(self):
         self.assertEqual(
             list(ci_shards.SHARD_NAMES),
-            ["build", "l0", "l1-core", "l2-sim", "l3-core", "l3-real", "l3-infra"],
+            ["build", "l0", "l1-core", "l2-sim", "l3-core-a", "l3-core-b", "l3-core-c", "l3-real", "l3-infra"],
         )
         self.assertEqual(ci_shards.STEP_TO_SHARD["编译测试"], "build")
         self.assertEqual(ci_shards.STEP_TO_SHARD["构建运行二进制"], "build")

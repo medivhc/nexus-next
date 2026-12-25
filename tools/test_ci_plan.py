@@ -134,6 +134,13 @@ class GateTests(unittest.TestCase):
         needs["ci-build"]["result"] = "failure"
         self.assertTrue(check(needs))
 
+    def test_pull_request_skips_compile_only_job(self):
+        needs = self.make_needs(full=True)
+        needs["ci-build"]["result"] = "skipped"
+        self.assertEqual(check(needs, "pull_request"), [])
+        needs["ci-build"]["result"] = "success"
+        self.assertTrue(check(needs, "pull_request"))
+
     def test_failure_or_cancel_fails(self):
         for result in ("failure", "cancelled"):
             needs = self.make_needs(smoke=True)

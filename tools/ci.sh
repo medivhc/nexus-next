@@ -48,13 +48,13 @@ else
   step "L0 检查脚本自检"       python3 tools/check.py --self-test
 fi
 step "L0 clippy"               cargo clippy --all-targets --quiet -- -D warnings
-# cargo test --no-run also compiles tests not executed by L1-L3.
-# The sharded CI build job compiles them once; local all-mode keeps the
-# original behavior (skipped for standalone PR mode, compiled otherwise).
+# Build the helper binary first, then compile-only targets last so a saved
+# target cache ends with the test-unified binary. PR shards compile only the
+# targets they execute; main/nightly/manual retain compile-only coverage.
+step "构建运行二进制"          cargo build --quiet -p nexus-cli --bin nexus
 if [ "$CI_GROUP" = "build" ] || { [ "$CI_GROUP" = "all" ] && [ "${NEXUS_CI_PR_MODE:-0}" != "1" ]; }; then
   step "编译测试"              cargo test --no-run --quiet
 fi
-step "构建运行二进制"          cargo build --quiet -p nexus-cli --bin nexus
 step "L1 纯逻辑"               cargo test --quiet -p nexus-core-proto -p nexus-wire -p nexus-term-proto -p nexus-net-core -p nexus-mesh-core -p nexus-mesh -p nexus-drive-core -p nexus-sys-sim -p nexus-web-core
 step "统一分流预览" cargo test --locked --quiet -p nexus-cli --test unified_route_preview
 step "L1 命令行与运行时单元"   cargo test --quiet -p nexus-cli -p nexus-runtime -p nexus-fabric-iroh --lib --bins
@@ -67,11 +67,6 @@ SUDO=""
 if [ "$(id -u)" != 0 ]; then
   if sudo -n true 2>/dev/null; then
     SUDO="sudo -n"
-    # ci-lint/l1/l2 shards may not have built target/debug/nexus; only grant
-    # the capability when the helper binary is present (l3 shards/build job).
-    if [ -x target/debug/nexus ]; then
-      sudo -n setcap cap_net_admin+ep target/debug/nexus || true
-    fi
   else
     echo "跳过完整节点的真实场景：不是 root，也不能免密 sudo（需要 CAP_NET_ADMIN 建虚拟网卡）"
     FULLNODE=""
@@ -94,11 +89,23 @@ step "硬件签名审批与 Vault 签名释放（R137、R138）" cargo test --lo
 step "手机传感器（R141）" cargo test --locked --quiet -p nexus-cli --test phone_sensors
 step "审批与询问的推送唤醒（R136）" cargo test --locked --quiet -p nexus-cli --test push_wake
 step "分享 SSH 服务：浏览器内终端（R164）" cargo test --locked --quiet -p nexus-web-ssh -p nexus-cli --test client --test share_ssh
-step "L3 真实场景"             cargo test --quiet --test scenarios --test terminal --test agent --test ssh --test web --test anchor --test services --test proxy --test exit $FULLNODE --test drive --test drive_sync --test drive_mount --test drive_prefetch --test join_short --test recover --test root_rotate --test mcp --test versions --test session_restart --test upgrade --test open --test web_drive --test vault --test share --test web_service --test web_hardware --test network_runtime --test n3_dns_diag --test n6_http_rewrite --test approval --test web_approval --test web_desktop --test exit_policy --test adaptive_path -- real
+L3_REAL_TESTS=(--test scenarios --test terminal --test agent --test ssh --test web --test anchor --test services --test proxy --test exit)
+if [ -n "$FULLNODE" ]; then
+  L3_REAL_TESTS+=(--test fullnode)
+fi
+L3_REAL_TESTS+=(--test drive --test drive_sync --test drive_mount --test drive_prefetch --test join_short --test recover --test root_rotate --test mcp --test versions --test session_restart --test upgrade --test open --test web_drive --test vault --test share --test web_service --test web_hardware --test network_runtime --test n3_dns_diag --test n6_http_rewrite --test approval --test web_approval --test web_desktop --test exit_policy --test adaptive_path)
+if [ -n "$SUDO" ] && { [ "$CI_GROUP" = "l3-real" ] || [ "$CI_GROUP" = "all" ]; }; then
+  # Cargo test may rebuild the bin for the test feature set; prebuild the exact
+  # targets and grant CAP_NET_ADMIN afterwards so fullnode restart keeps it.
+  step "准备 l3-real 完整节点二进制" cargo test --no-run --quiet "${L3_REAL_TESTS[@]}"
+  $SUDO setcap cap_net_admin+ep target/debug/nexus
+fi
+step "L3 真实场景"             cargo test --quiet "${L3_REAL_TESTS[@]}" -- real
 if [ "$(uname -s)" = Linux ]; then
   step "Workspace 目录增量交付" cargo test --locked --quiet -p nexus-cli --test drive_delivery
   step "R261 真实本机 worker 回执" python3 tools/job_worker_e2e.py --bin target/debug/nexus
 fi
+step "准备 l3-infra 辅助二进制" cargo build --quiet -p nexus-cli --bin nexus
 step "L3 用户手册"             python3 tools/manual_check.py
 step "L3 新旧混跑（自检）"     python3 tools/compat_check.py --old-bin target/debug/nexus
 # 需要 root、ip、tc；不满足时跳过（脚本自己说明原因）。

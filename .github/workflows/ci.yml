@@ -148,7 +148,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: target
-          key: ci-full-target-${{ github.event.pull_request.head.sha || github.sha }}-${{ hashFiles('Cargo.lock') }}
+          key: ci-full-target-${{ github.sha }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             ci-full-target-
 
@@ -179,9 +179,11 @@ jobs:
           if-no-files-found: ignore
 
   ci-build:
-    name: Full CI build (tests + helper binaries)
+    name: Full CI compile-only (main/nightly)
     needs: plan
-    if: ${{ needs.plan.outputs.full == 'true' }}
+    # PR full CI keeps the original policy: shards compile the targets they
+    # execute; compile-only coverage stays on main/nightly/manual runs.
+    if: ${{ needs.plan.outputs.full == 'true' && github.event_name != 'pull_request' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
@@ -223,7 +225,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: target
-          key: ci-full-target-${{ github.event.pull_request.head.sha || github.sha }}-${{ hashFiles('Cargo.lock') }}
+          key: ci-full-target-${{ github.sha }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             ci-full-target-
 
@@ -239,7 +241,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: target
-          key: ci-full-target-${{ github.event.pull_request.head.sha || github.sha }}-${{ hashFiles('Cargo.lock') }}
+          key: ci-full-target-${{ github.sha }}-${{ hashFiles('Cargo.lock') }}
 
       - name: Compiler cache statistics
         if: always()
@@ -263,14 +265,14 @@ jobs:
 
   ci-test:
     name: Full CI test (${{ matrix.group }})
-    needs: [plan, ci-build]
+    needs: [plan]
     if: ${{ needs.plan.outputs.full == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        group: [l1-core, l2-sim, l3-core, l3-real, l3-infra]
+        group: [l1-core, l2-sim, l3-core-a, l3-core-b, l3-core-c, l3-real, l3-infra]
     env:
       NEXUS_CI_PR_MODE: ${{ github.event_name == 'pull_request' && '1' || '0' }}
       NEXUS_CI_GROUP: ${{ matrix.group }}
@@ -312,12 +314,12 @@ jobs:
           cache-all-crates: true
           save-if: false
 
-      - name: Restore cargo target cache from ci-build
+      - name: Restore cargo target cache (main fallback)
         id: target-cache
         uses: actions/cache/restore@v4
         with:
           path: target
-          key: ci-full-target-${{ github.event.pull_request.head.sha || github.sha }}-${{ hashFiles('Cargo.lock') }}
+          key: ci-full-target-${{ github.sha }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             ci-full-target-
 
@@ -564,5 +566,6 @@ jobs:
         uses: actions/checkout@v4
       - name: Verify all expected jobs succeeded
         env:
+          CI_EVENT_NAME: ${{ github.event_name }}
           CI_NEEDS_JSON: ${{ toJSON(needs) }}
         run: python3 tools/ci_gate.py

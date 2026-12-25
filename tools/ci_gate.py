@@ -13,7 +13,7 @@ EXPECTED_JOBS = {
 }
 
 
-def check(needs: dict) -> list[str]:
+def check(needs: dict, event_name: str = "") -> list[str]:
     errors: list[str] = []
     if set(needs.keys()) != EXPECTED_JOBS:
         errors.append(
@@ -32,7 +32,12 @@ def check(needs: dict) -> list[str]:
         if value not in ("true", "false"):
             errors.append(f"{job}: invalid plan output {key}={value!r}")
             continue
-        expected = "success" if value == "true" else "skipped"
+        if job == "ci-build" and event_name == "pull_request":
+            # PR full CI intentionally skips compile-only coverage; the shards
+            # compile and execute the targets they own.
+            expected = "skipped"
+        else:
+            expected = "success" if value == "true" else "skipped"
         if actual != expected:
             errors.append(f"{job}: expected {expected}, got {actual}")
     return errors
@@ -40,7 +45,7 @@ def check(needs: dict) -> list[str]:
 
 def main() -> None:
     needs = json.loads(os.environ["CI_NEEDS_JSON"])
-    errors = check(needs)
+    errors = check(needs, os.environ.get("CI_EVENT_NAME", ""))
     if errors:
         print("CI gate FAILED: " + "; ".join(errors), file=sys.stderr)
         sys.exit(1)
