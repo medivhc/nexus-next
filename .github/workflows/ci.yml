@@ -187,9 +187,11 @@ jobs:
           if-no-files-found: ignore
 
   ci-build:
-    name: Full CI build (tests + helper binaries)
+    name: Full CI compile-only (main/nightly)
     needs: plan
-    if: ${{ needs.plan.outputs.full == 'true' }}
+    # PR full CI keeps the original policy: shards compile the targets they
+    # execute; compile-only coverage stays on main/nightly/manual runs.
+    if: ${{ needs.plan.outputs.full == 'true' && github.event_name != 'pull_request' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
@@ -279,14 +281,14 @@ jobs:
 
   ci-test:
     name: Full CI test (${{ matrix.group }})
-    needs: [plan, ci-build]
+    needs: [plan]
     if: ${{ needs.plan.outputs.full == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        group: [l1-core, l2-sim, l3-core, l3-real, l3-infra]
+        group: [l1-core, l2-sim, l3-core-a, l3-core-b, l3-core-c, l3-real, l3-infra]
     env:
       NEXUS_CI_PR_MODE: ${{ github.event_name == 'pull_request' && '1' || '0' }}
       NEXUS_CI_GROUP: ${{ matrix.group }}
@@ -338,7 +340,7 @@ jobs:
           identity="$( { rustc -vV; cargo -V; printf '%s\n' "$RUNNER_OS" "$RUNNER_ARCH" "$CARGO_PROFILE_DEV_DEBUG" "$CARGO_INCREMENTAL"; sha256sum Cargo.lock; } | sha256sum | cut -d ' ' -f 1 )"
           echo "key=ci-full-target-v2-${checkout}-${identity}" >> "$GITHUB_OUTPUT"
 
-      - name: Restore cargo target cache from ci-build
+      - name: Restore cargo target cache
         id: target-cache
         uses: actions/cache/restore@v4
         with:
@@ -354,7 +356,7 @@ jobs:
         run: bash tools/ci.sh
 
       - name: Public rendezvous service (informational)
-        if: matrix.group == 'l3-core'
+        if: matrix.group == 'l3-core-b'
         # M6.1: short join codes go through https://dns.iroh.link/pkarr by default.
         # The sandbox cannot reach it, the runner can. An outage there must not block a commit.
         continue-on-error: true
@@ -584,5 +586,6 @@ jobs:
         uses: actions/checkout@v4
       - name: Verify all expected jobs succeeded
         env:
+          CI_EVENT_NAME: ${{ github.event_name }}
           CI_NEEDS_JSON: ${{ toJSON(needs) }}
         run: python3 tools/ci_gate.py

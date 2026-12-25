@@ -21,9 +21,8 @@ CI_SH = ROOT / "tools" / "ci.sh"
 # mapping stays in lockstep with the script.
 SHARD_STEPS: dict[str, tuple[str, ...]] = {
     "build": (
-        "编译测试",
         "构建运行二进制",
-        "编译测试用中继",
+        "编译测试",
     ),
     "l0": (
         "L0 结构、追溯、许可证",
@@ -39,19 +38,22 @@ SHARD_STEPS: dict[str, tuple[str, ...]] = {
         "L2 仿真场景",
         "L2 运行时网络（出口 UDP、DNS）",
     ),
-    "l3-core": (
-        "L3 core 运行二进制准备",
-        "L3 core 发布包二进制校验",
+    "l3-core-a": (
         "设备审批入网与发现服务",
         "L3 本机中继",
         "Product V1 服务、流量与本机管理",
         "远程节点管理与策略发布",
         "实测第三批：端口组、分享 TCP 服务与恢复分片",
+    ),
+    "l3-core-b": (
         "补齐：此前未进 CI 的场景",
         "补齐：连通诊断（iroh 后端）",
+        "L3 core 发布包二进制校验",
         "nexus ui 发布包布局",
         "agent 结构化询问 ask_human（R139）",
         "管理界面恢复分片页（R165）",
+    ),
+    "l3-core-c": (
         "agent 收件箱（R140）",
         "硬件签名审批与 Vault 签名释放（R137、R138）",
         "手机传感器（R141）",
@@ -59,18 +61,18 @@ SHARD_STEPS: dict[str, tuple[str, ...]] = {
         "分享 SSH 服务：浏览器内终端（R164）",
     ),
     "l3-real": (
-        "L3 real 运行二进制准备",
-        "L3 real worker 二进制校验",
+        "准备 l3-real 完整节点二进制",
         "L3 真实场景",
         "Workspace 目录增量交付",
+        "L3 real worker 二进制校验",
         "R261 真实本机 worker 回执",
     ),
     "l3-infra": (
-        "L3 infra 运行二进制准备",
-        "L3 infra 中继二进制校验",
+        "准备 l3-infra 辅助二进制",
         "L3 用户手册",
         "L3 新旧混跑（自检）",
         "L3 满载测量",
+        "编译测试用中继",
         "L3 多路径",
         "HTTP 显式网卡绑定实验",
         "HTTP Rust 测试程序构建",
@@ -78,7 +80,6 @@ SHARD_STEPS: dict[str, tuple[str, ...]] = {
         "L3 多路径（延迟）",
     ),
 }
-
 SHARD_NAMES: tuple[str, ...] = tuple(SHARD_STEPS)
 
 STEP_TO_SHARD: dict[str, str] = {

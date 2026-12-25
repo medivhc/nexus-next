@@ -43,7 +43,7 @@ PR 的 Full CI 仍执行 Clippy、L1、L2、L3，但跳过独立的 cargo test -
 
 - tools/ci_plan.py 若无法计算 merge-base diff，计划 Job 失败；未知改动默认跑全部。
 - tools/ci_gate.py 验证每个应执行的 Job 为 success；不应执行的 Job 必须明确 skipped；任何失败、取消、未按计划执行、非法布尔输出均失败；`needs` 的键集合必须恰好是 plan/sanity/smoke/ci-lint/ci-build/ci-test/compat/web/platforms，多一个少一个都失败。
-- **Full CI 分片**：`full=true` 时 `ci-lint` 与 `ci-build` 并行，`ci-test` 在 `ci-build` 完成后按 matrix 并行执行。`ci-lint` 跑 L0 与全量 clippy；`ci-build` 编译测试和辅助二进制并保存共享 cargo cache；`ci-test` 通过 matrix 分片（`l1-core`/`l2-sim`/`l3-core`/`l3-real`/`l3-infra`）恢复同一 cache 后分别运行 `tools/ci.sh` 的步骤。步骤到分片的唯一映射在 `tools/ci_shards.py`，新增步骤未登记时 sanity/脚本都会失败，不静默漏测。`sched_bench`、`multipath` 等全局资源步骤固定在独占的 `l3-infra` 分片。
+- **Full CI 分片**：`full=true` 时 `ci-lint` 与 `ci-test` 立即并行执行，`ci-test` 的 matrix 分为 `l1-core`/`l2-sim`/`l3-core-a`/`l3-core-b`/`l3-core-c`/`l3-real`/`l3-infra`，每个 shard 直接编译并执行自己拥有的 `tools/ci.sh` 步骤，不再等待一个集中的编译 job。`ci-lint` 跑 L0 与全量 clippy；`ci-build` 只在 main/nightly/manual 运行，保留原有的 compile-only 覆盖并保存供后续运行的 target cache，PR 模式下明确跳过（original PR 行为）。步骤到分片的唯一映射在 `tools/ci_shards.py`，新增步骤未登记时 sanity/脚本都会失败，不静默漏测。`sched_bench`、`multipath` 等全局资源步骤固定在独占的 `l3-infra` 分片；`l3-real` 在运行 fullnode 前按精确 cargo test 命令预编译并 `setcap`，避免测试阶段重建二进制丢掉 CAP_NET_ADMIN。
 - **必须在 GitHub 的 main 分支保护 / ruleset 中将 Required CI gate 设为必需检查**，建议同时保留 Fast sanity (no compilation)。不要只依赖按需执行的 Full CI (tools/ci.sh)：被条件跳过的 Job 不能替代 Gate 对覆盖范围的校验。
 - 合并规则更新前，不应以“跳过的 Full CI 是绿色”作为放行理由。
 - concurrency.cancel-in-progress 只在 pull_request 事件时取消同一 ref 的旧 run；push 到 main 与 nightly schedule 不互相取消。gate 用 `if: ${{ !cancelled() }}`，被取代的 run 不再跑 gate 变红。
@@ -92,8 +92,7 @@ PR 的 Full CI 仍执行 Clippy、L1、L2、L3，但跳过独立的 cargo test -
 ### Full CI 构建与缓存说明
 
 - CI 设置 `CARGO_PROFILE_DEV_DEBUG=0`（只应用于 CI job，不改本地 `Cargo.toml` 的 dev profile，保留 debug assertions），减少 test binary 的链接和缓存传输开销。
-- `ci-build` 编译测试和辅助二进制后，通过 `actions/cache/save` 保存仅按实际 checkout commit（PR 为合并提交）、Rust/Cargo 版本、OS/架构、CI profile 与 `Cargo.lock` 标识的 v2 `target` cache；不使用前缀回退或改写 mtime。Cargo 正常验证 fingerprint；`ci-lint` 与 `ci-test` 只 restore 不 save。各 L3 消费者明确重新运行 Cargo build，确保缓存未命中、上传失败或 fork 时不存在旧/缺失的直接执行文件；必需的多路径与满载测试不允许前置条件不足而跳过。`Swatinem/rust-cache` 仅负责 cargo registry/git，使用固定的 `shared-key`；main/nightly 的受信任 cache 由 main 推送保存。
-- 验收待补：同一 PR head 在 base 变化且 lock 不变时不得命中旧 cache；cache 上传失败/fork 冷缓存时，各 L3 仍执行；比较冷/暖 gate 总耗时和 runner-minutes。此处不声称已完成实测。
+- `ci-build`（仅 main/nightly/manual）保留 compile-only 覆盖并保存精确 target cache，按 `git rev-parse HEAD`（PR 为合并提交）、Rust/Cargo 版本、OS/架构、CI profile 和 `Cargo.lock` 标识。同次或重跑可恢复精确缓存，不使用 target 前缀回退或修改 mtime；跨提交主要依赖 sccache。`Swatinem/rust-cache` 仅负责 cargo registry/git。各 shard 直接执行 Cargo 检查和构建，关键 L3 路径不允许因缺少辅助二进制、权限、网络实验前置条件而静默跳过。
 - 默认本地入口 `bash tools/ci.sh`（`NEXUS_CI_GROUP=all`）仍按原顺序运行全部步骤，不依赖 GitHub Actions 的权重；如果分片执行有问题，可直接回退 workflow 到单 `ci` job 调用同一脚本，测试覆盖不变。
 - 当前不降低 `opt-level`、不关闭 debug assertions，避免行为变化和时序测试失真；后续优化必须单独以实测前后耗时和测试覆盖证据评估。
 
